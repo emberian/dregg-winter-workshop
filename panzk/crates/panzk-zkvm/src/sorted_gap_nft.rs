@@ -33,7 +33,9 @@ use core::cmp::Ordering;
 use std::collections::HashMap;
 
 use dsig_binfield::{BinTarget, BinTranscript};
-use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_LEAF, DOMAIN_NODE, hash_leaf, hash_node};
+use dsig_field::keccak::{
+    DIGEST_BYTES, DOMAIN_LEAF, DOMAIN_NFT_STATE, DOMAIN_NODE, hash_leaf, hash_node, turboshake256,
+};
 use dsig_field::rng::XofRng;
 use dsig_slab::channel::{ChannelCo, ChannelPort, ChannelProof};
 use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, Variant as KeccakVariant};
@@ -47,6 +49,19 @@ use dsig_slab::{Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
 /// 400-bit (`50`-byte) `TurboShake12` digest and nullifier key domain.
 pub type Digest50 = dsig_field::keccak::Digest;
 
+/// 400-bit (`50`-byte) state commitment cryptographically binding BOTH `merkle_root` and
+/// `next_free_idx`:
+/// `TurboShake12("NFT_STATE_V1" || merkle_root_50 || next_free_idx_le8, DOMAIN_NFT_STATE, 50)`.
+pub type NftStateDigest = Digest50;
+
+/// Domain prefix inside the 70-byte [`NftStateDigest`] preimage.
+pub const NFT_STATE_TAG: [u8; 12] = *b"NFT_STATE_V1";
+/// Byte length of the [`NftStateDigest`] single-block TurboSHAKE256 preimage (`12 + 50 + 8 = 70`).
+pub const NFT_STATE_MSG_BYTES: usize = NFT_STATE_TAG.len() + DIGEST_BYTES + 8;
+
+const NFT_STATE_TAG_W0: u64 = u64::from_le_bytes(*b"NFT_STAT");
+const NFT_STATE_TAG_W1_LO: u64 = u32::from_le_bytes(*b"E_V1") as u64;
+
 /// Minimum sentinel key `0`.
 pub const KEY_MIN: Digest50 = [0x00; DIGEST_BYTES];
 /// Maximum sentinel key `2^400 - 1`.
@@ -54,7 +69,36 @@ pub const KEY_MAX: Digest50 = [0xFF; DIGEST_BYTES];
 /// Maximum supported Merkle tree depth (`2^40` leaves).
 pub const MAX_TREE_DEPTH: usize = 40;
 
-const PROTOCOL_GAP_NFT: &[u8] = b"panzk-zkvm/sorted-gap-nft/v1";
+const PROTOCOL_GAP_NFT: &[u8] = b"panzk-zkvm/sorted-gap-nft/v2";
+
+/// Encode the canonical 70-byte preimage `"NFT_STATE_V1" || merkle_root_50 || next_free_idx_le8`.
+#[inline]
+pub fn encode_nft_state_msg(merkle_root: &Digest50, next_free_idx: u64) -> [u8; NFT_STATE_MSG_BYTES] {
+    let mut msg = [0u8; NFT_STATE_MSG_BYTES];
+    msg[..12].copy_from_slice(&NFT_STATE_TAG);
+    msg[12..62].copy_from_slice(merkle_root);
+    msg[62..70].copy_from_slice(&next_free_idx.to_le_bytes());
+    msg
+}
+
+/// Compute the canonical 50-byte [`NftStateDigest`] committing both `merkle_root` and
+/// `next_free_idx` via one-block `TurboShake12` (`DOMAIN_NFT_STATE`).
+#[inline]
+pub fn nft_state_digest(merkle_root: &Digest50, next_free_idx: u64) -> NftStateDigest {
+    let msg = encode_nft_state_msg(merkle_root, next_free_idx);
+    let mut out = [0u8; DIGEST_BYTES];
+    turboshake256(&msg, DOMAIN_NFT_STATE, &mut out);
+    out
+}
+
+/// Pack [`encode_nft_state_msg`] (70 bytes) into 9 little-endian `u64` words (upper 16 bits of
+/// word 8 are zero), matching the in-circuit `state_keccak` input layout.
+#[inline]
+pub fn pack_nft_state_msg_words(merkle_root: &Digest50, next_free_idx: u64) -> [u64; 9] {
+    let mut buf = [0u8; 72];
+    buf[..NFT_STATE_MSG_BYTES].copy_from_slice(&encode_nft_state_msg(merkle_root, next_free_idx));
+    core::array::from_fn(|k| u64::from_le_bytes(buf[8 * k..8 * k + 8].try_into().unwrap()))
+}
 
 /// Unsigned 400-bit little-endian integer comparison on [`Digest50`].
 #[inline]
@@ -183,25 +227,25 @@ pub struct SlotUpdateWitness {
 }
 
 /// Public statement for a run-grouped sorted-gap nullifier batch insertion.
+///
+/// Validators retain a SINGLE `50 B` [`NftStateDigest`] commitment (`pre_state_digest ->
+/// post_state_digest`) that cryptographically binds BOTH the Merkle root and `next_free_idx` via
+/// `TurboShake12("NFT_STATE_V1" || merkle_root_50 || next_free_idx_le8, DOMAIN_NFT_STATE, 50)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchInsertStatement {
     pub depth: usize,
-    pub pre_root: Digest50,
-    pub post_root: Digest50,
-    pub pre_next_free_idx: u64,
-    pub post_next_free_idx: u64,
+    pub pre_state_digest: NftStateDigest,
+    pub post_state_digest: NftStateDigest,
     /// Strictly ascending block nullifiers `nf_0 < nf_1 < ... < nf_{B-1}`.
     pub nullifiers: Vec<Digest50>,
 }
 
 impl BatchInsertStatement {
-    fn to_bytes(&self, run_lengths: &[usize]) -> Vec<u8> {
+    pub fn to_bytes(&self, run_lengths: &[usize]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&(self.depth as u64).to_le_bytes());
-        out.extend_from_slice(&self.pre_root);
-        out.extend_from_slice(&self.post_root);
-        out.extend_from_slice(&self.pre_next_free_idx.to_le_bytes());
-        out.extend_from_slice(&self.post_next_free_idx.to_le_bytes());
+        out.extend_from_slice(&self.pre_state_digest);
+        out.extend_from_slice(&self.post_state_digest);
         out.extend_from_slice(&(self.nullifiers.len() as u64).to_le_bytes());
         for nf in &self.nullifiers {
             out.extend_from_slice(nf);
@@ -218,6 +262,10 @@ impl BatchInsertStatement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchInsertWitness {
     pub statement: BatchInsertStatement,
+    pub pre_root: Digest50,
+    pub post_root: Digest50,
+    pub pre_next_free_idx: u64,
+    pub post_next_free_idx: u64,
     pub runs: Vec<GapRun>,
     pub updates: Vec<SlotUpdateWitness>,
 }
@@ -272,6 +320,12 @@ impl SortedGapTree {
     #[inline]
     pub fn root(&self) -> Digest50 {
         self.node_hash(self.depth, 0)
+    }
+
+    /// Single `50 B` state commitment binding BOTH [`Self::root`] and [`Self::next_free_idx`].
+    #[inline]
+    pub fn state_digest(&self) -> NftStateDigest {
+        nft_state_digest(&self.root(), self.next_free_idx())
     }
 
     #[inline]
@@ -422,15 +476,23 @@ impl SortedGapTree {
         }
 
         let post_root = self.root();
+        let pre_state_digest = nft_state_digest(&pre_root, pre_next_free_idx);
+        let post_state_digest = nft_state_digest(&post_root, post_next_free_idx);
         let statement = BatchInsertStatement {
             depth: self.depth,
+            pre_state_digest,
+            post_state_digest,
+            nullifiers: sorted_nfs.to_vec(),
+        };
+        Ok(BatchInsertWitness {
+            statement,
             pre_root,
             post_root,
             pre_next_free_idx,
             post_next_free_idx,
-            nullifiers: sorted_nfs.to_vec(),
-        };
-        Ok(BatchInsertWitness { statement, runs, updates })
+            runs,
+            updates,
+        })
     }
 }
 
@@ -483,6 +545,10 @@ enum DeriveOp {
     Mux { dst: usize, mask: usize, if_one: usize, if_zero: usize },
     ShiftBit0 { dst: usize, src: usize, shift: u8 },
     PackJoin { dst: usize, lo_src: usize, hi_src: usize, lo_is_full_word: bool },
+    PackTagRoot0 { dst: usize, root0: usize },
+    PackShift32 { dst: usize, lo_src: usize, hi_src: usize },
+    PackRootTailIdx { dst: usize, r5: usize, r6: usize, idx: usize },
+    ShiftRight16 { dst: usize, src: usize },
 }
 
 fn eval_derive_ops(ops: &[DeriveOp], words: &mut [u64]) {
@@ -504,6 +570,18 @@ fn eval_derive_ops(ops: &[DeriveOp], words: &mut [u64]) {
             DeriveOp::PackJoin { dst, lo_src, hi_src, lo_is_full_word } => {
                 let lo = if lo_is_full_word { words[lo_src] >> 48 } else { words[lo_src] };
                 words[dst] = lo ^ (words[hi_src] << 16);
+            }
+            DeriveOp::PackTagRoot0 { dst, root0 } => {
+                words[dst] = NFT_STATE_TAG_W1_LO ^ (words[root0] << 32);
+            }
+            DeriveOp::PackShift32 { dst, lo_src, hi_src } => {
+                words[dst] = (words[lo_src] >> 32) ^ (words[hi_src] << 32);
+            }
+            DeriveOp::PackRootTailIdx { dst, r5, r6, idx } => {
+                words[dst] = (words[r5] >> 32) ^ (words[r6] << 32) ^ (words[idx] << 48);
+            }
+            DeriveOp::ShiftRight16 { dst, src } => {
+                words[dst] = words[src] >> 16;
             }
         }
     }
@@ -728,6 +806,65 @@ impl CircuitBuilder {
         out
     }
 
+    /// Pack `"NFT_STATE_V1" || root_50 || next_free_idx_le8` (70 bytes) into 9 little-endian `u64`
+    /// words (high 16 bits of word 8 are zero) for `KeccakSponge1BlockCo(TurboShake12)`.
+    fn pack_nft_state_msg(&mut self, root: [usize; 7], next_free_idx: usize) -> [usize; 9] {
+        let mut out = [0usize; 9];
+        // Word 0: bytes 0..8 = "NFT_STAT"
+        out[0] = self.alloc_const(NFT_STATE_TAG_W0);
+        // Word 1: bytes 8..12 = "E_V1", bytes 12..16 = root[0][0..4]
+        let w1 = self.alloc();
+        self.entries.push(BitAndEntry {
+            a: WordLin::zero(),
+            b: WordLin::zero(),
+            c: WordLin::word(w1)
+                .xor_with(&WordLin::from_const(NFT_STATE_TAG_W1_LO))
+                .xor_with(&WordLin::shifted(root[0], ShiftOp::Sll(32))),
+        });
+        self.ops.push(DeriveOp::PackTagRoot0 { dst: w1, root0: root[0] });
+        out[1] = w1;
+        // Words 2..7: `(root[k] >> 32) ^ (root[k + 1] << 32)` for `k = 0..5`.
+        for k in 0..5 {
+            let wk = self.alloc();
+            self.entries.push(BitAndEntry {
+                a: WordLin::zero(),
+                b: WordLin::zero(),
+                c: WordLin::word(wk)
+                    .xor_with(&WordLin::shifted(root[k], ShiftOp::Srl(32)))
+                    .xor_with(&WordLin::shifted(root[k + 1], ShiftOp::Sll(32))),
+            });
+            self.ops.push(DeriveOp::PackShift32 { dst: wk, lo_src: root[k], hi_src: root[k + 1] });
+            out[2 + k] = wk;
+        }
+        // Word 7: bytes 56..60 = root[5]>>32, bytes 60..62 = root[6]<<32, bytes 62..64 = idx<<48.
+        let w7 = self.alloc();
+        self.entries.push(BitAndEntry {
+            a: WordLin::zero(),
+            b: WordLin::zero(),
+            c: WordLin::word(w7)
+                .xor_with(&WordLin::shifted(root[5], ShiftOp::Srl(32)))
+                .xor_with(&WordLin::shifted(root[6], ShiftOp::Sll(32)))
+                .xor_with(&WordLin::shifted(next_free_idx, ShiftOp::Sll(48))),
+        });
+        self.ops.push(DeriveOp::PackRootTailIdx {
+            dst: w7,
+            r5: root[5],
+            r6: root[6],
+            idx: next_free_idx,
+        });
+        out[7] = w7;
+        // Word 8: bytes 64..70 = idx>>16 (upper 16 bits strictly zero).
+        let w8 = self.alloc();
+        self.entries.push(BitAndEntry {
+            a: WordLin::zero(),
+            b: WordLin::zero(),
+            c: WordLin::word(w8).xor_with(&WordLin::shifted(next_free_idx, ShiftOp::Srl(16))),
+        });
+        self.ops.push(DeriveOp::ShiftRight16 { dst: w8, src: next_free_idx });
+        out[8] = w8;
+        out
+    }
+
     fn finish(self) -> (WordSystem, Vec<DeriveOp>) {
         (WordSystem::from_entries(self.next_word, self.entries), self.ops)
     }
@@ -745,6 +882,10 @@ struct UpdatePortWords {
 struct BatchLogicSystem {
     sys: WordSystem,
     ops: Vec<DeriveOp>,
+    w_pre_state_digest: [usize; 7],
+    w_post_state_digest: [usize; 7],
+    w_pre_state_msg: [usize; 9],
+    w_post_state_msg: [usize; 9],
     w_pre_root: [usize; 7],
     w_post_root: [usize; 7],
     w_pre_next_free: usize,
@@ -763,12 +904,16 @@ fn build_batch_logic_system(depth: usize, run_lengths: &[usize]) -> BatchLogicSy
     let w_zero = b.alloc_const(0);
     let w_zero_digest = [w_zero; 7];
 
+    let w_pre_state_digest = b.alloc_digest50();
+    let w_post_state_digest = b.alloc_digest50();
     let w_pre_root = b.alloc_digest50();
     let w_post_root = b.alloc_digest50();
     let w_pre_next_free = b.alloc();
     let w_post_next_free = b.alloc();
     b.assert_low_bits(w_pre_next_free, depth);
     b.assert_le_u64_const(w_post_next_free, 1u64 << depth);
+    let w_pre_state_msg = b.pack_nft_state_msg(w_pre_root, w_pre_next_free);
+    let w_post_state_msg = b.pack_nft_state_msg(w_post_root, w_post_next_free);
 
     let total_nfs: usize = run_lengths.iter().sum();
     let mut w_nfs = Vec::with_capacity(total_nfs);
@@ -863,6 +1008,10 @@ fn build_batch_logic_system(depth: usize, run_lengths: &[usize]) -> BatchLogicSy
     BatchLogicSystem {
         sys,
         ops,
+        w_pre_state_digest,
+        w_post_state_digest,
+        w_pre_state_msg,
+        w_post_state_msg,
         w_pre_root,
         w_post_root,
         w_pre_next_free,
@@ -1010,24 +1159,44 @@ fn bridge_tuple_words() -> [usize; 21] {
     core::array::from_fn(|k| 1 + k)
 }
 
-/// Complete `dsig-slab` proof of a run-grouped batch nullifier insertion into [`SortedGapTree`].
+/// Coprocessor proofs for the Sorted-Gap Nullifier Tree embedded inside a `dsig-slab` table
+/// (used both standalone via [`BatchInsertProof`] and composed directly inside `dsig-sheetpan`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchInsertProof {
-    /// Contiguous target-gap run lengths `m_0, ..., m_{R-1}` (all `>= 1`, summing to `nullifiers.len()`).
-    pub run_lengths: Vec<usize>,
-    pub opening: SlabOpening,
+pub struct GapNftCoProofs {
     pub batch_logic: WordAndProof,
     pub merkle_step: SimdWordAndProof,
     pub leaf_keccak: SpongeProof,
     pub leaf_bridge: SimdWordAndProof,
     pub node_keccak: SpongeProof,
     pub node_bridge: SimdWordAndProof,
+    pub state_keccak: SpongeProof,
     pub update_chan: ChannelProof,
     pub hash_chan: ChannelProof,
+}
+
+/// Complete `dsig-slab` proof of a run-grouped batch nullifier insertion into [`SortedGapTree`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchInsertProof {
+    /// Contiguous target-gap run lengths `m_0, ..., m_{R-1}` (all `>= 1`, summing to `nullifiers.len()`).
+    pub run_lengths: Vec<usize>,
+    pub opening: SlabOpening,
+    pub co: GapNftCoProofs,
     pub wiring: WiringProof,
 }
 
-struct GapSpinePlan {
+#[inline]
+fn seg_name(prefix: &str, base: &str) -> String {
+    if prefix.is_empty() {
+        base.to_string()
+    } else {
+        format!("{prefix}{base}")
+    }
+}
+
+/// Composable `dsig-slab` circuit plan for run-grouped Sorted-Gap Nullifier Tree transitions
+/// (`pre_state_digest -> post_state_digest`).
+pub struct GapNftPlan {
+    depth: usize,
     batch: BatchLogicSystem,
     step: MerkleStepSystem,
     leaf_bridge_sys: WordSystem,
@@ -1035,182 +1204,659 @@ struct GapSpinePlan {
     step_lane_vars: usize,
     leaf_log_inst: usize,
     node_log_inst: usize,
-    layout: Layout,
 }
 
-fn build_gap_spine_plan(depth: usize, run_lengths: &[usize]) -> Result<GapSpinePlan, GapNftError> {
-    if depth == 0 || depth > MAX_TREE_DEPTH {
-        return Err(GapNftError::InvalidDepth);
-    }
-    if run_lengths.is_empty() || run_lengths.contains(&0) {
-        return Err(GapNftError::InvalidWitness("run_lengths must be non-empty positive counts".into()));
-    }
-    let total_nfs: usize = run_lengths.iter().sum();
-    let num_updates = run_lengths.len() + total_nfs;
-    let step_lane_vars = num_updates.next_power_of_two().trailing_zeros() as usize;
-    let leaf_log_inst = (2 * num_updates).next_power_of_two().trailing_zeros() as usize;
-    let node_log_inst = (2 * num_updates * depth).next_power_of_two().trailing_zeros() as usize;
-
-    let batch = build_batch_logic_system(depth, run_lengths);
-    let step = build_merkle_step_system(depth);
-    let leaf_bridge_sys = build_hash_bridge_system(DOMAIN_LEAF);
-    let node_bridge_sys = build_hash_bridge_system(DOMAIN_NODE);
-
-    let layout = Layout::new(&[
-        ("batch", WordAndCo::segment_vars(&batch.sys)),
-        ("step", SimdWordAndCo::segment_vars(&step.sys, step_lane_vars)),
-        ("leaf_k", KeccakCo::vars(1usize << leaf_log_inst)),
-        ("leaf_b", SimdWordAndCo::segment_vars(&leaf_bridge_sys, leaf_log_inst)),
-        ("node_k", KeccakCo::vars(1usize << node_log_inst)),
-        ("node_b", SimdWordAndCo::segment_vars(&node_bridge_sys, node_log_inst)),
-    ])
-    .map_err(|e| GapNftError::Layout(format!("{e:?}")))?;
-
-    Ok(GapSpinePlan {
-        batch,
-        step,
-        leaf_bridge_sys,
-        node_bridge_sys,
-        step_lane_vars,
-        leaf_log_inst,
-        node_log_inst,
-        layout,
-    })
-}
-
-fn build_gap_channels(plan: &GapSpinePlan) -> Result<(ChannelCo, ChannelCo), GapNftError> {
-    let map_e = |e| GapNftError::Layout(format!("channel: {e:?}"));
-    let batch_seg = plan.layout.id("batch").unwrap();
-    let step_seg = plan.layout.id("step").unwrap();
-    let leaf_b_seg = plan.layout.id("leaf_b").unwrap();
-    let node_b_seg = plan.layout.id("node_b").unwrap();
-
-    let batch_wv = plan.batch.sys.transparent_word_vars();
-    let step_wv = plan.step.sys.transparent_word_vars();
-    let step_lanes = 1usize << plan.step_lane_vars;
-    let bridge_wv = plan.leaf_bridge_sys.transparent_word_vars();
-
-    let mut upd_emit = Vec::with_capacity(plan.batch.update_ports.len());
-    for up in &plan.batch.update_ports {
-        upd_emit.push(
-            ChannelPort::from_word_layout(batch_seg, 1, batch_wv, up.en, 0, &up.tuple).map_err(map_e)?,
-        );
-    }
-    let upd_recv = vec![
-        ChannelPort::from_word_layout(
-            step_seg,
-            step_lanes,
-            step_wv,
-            plan.step.w_en,
-            0,
-            &plan.step.update_recv_tuple,
-        )
-        .map_err(map_e)?,
-    ];
-    let update_chan = ChannelCo::new(upd_emit, upd_recv).map_err(map_e)?;
-
-    let mut hash_emit = Vec::with_capacity(plan.step.hash_emit_tuples.len());
-    for ht in &plan.step.hash_emit_tuples {
-        hash_emit.push(
-            ChannelPort::from_word_layout(step_seg, step_lanes, step_wv, plan.step.w_en, 0, ht).map_err(map_e)?,
-        );
-    }
-    let bt = bridge_tuple_words();
-    let hash_recv = vec![
-        ChannelPort::from_word_layout(leaf_b_seg, 1usize << plan.leaf_log_inst, bridge_wv, 0, 0, &bt)
-            .map_err(map_e)?,
-        ChannelPort::from_word_layout(node_b_seg, 1usize << plan.node_log_inst, bridge_wv, 0, 0, &bt)
-            .map_err(map_e)?,
-    ];
-    let hash_chan = ChannelCo::new(hash_emit, hash_recv).map_err(map_e)?;
-    Ok((update_chan, hash_chan))
-}
-
-fn build_gap_wiring(plan: &GapSpinePlan, stmt: &BatchInsertStatement) -> Result<Wiring, GapNftError> {
-    let layout = &plan.layout;
-    let mut w = Wiring::default();
-
-    let batch_co = WordAndCo::new(layout, "batch", &plan.batch.sys)
-        .map_err(|e| GapNftError::Layout(format!("batch co: {e:?}")))?;
-    let pin_digest = |w: &mut Wiring, word_ids: [usize; 7], d: &Digest50| {
-        let vals = digest50_to_words(d);
-        for k in 0..7 {
-            w.fix_word(batch_co.bit_position(layout, word_ids[k], 0), vals[k], 64);
+impl GapNftPlan {
+    /// Build a composable Sorted-Gap Nullifier Tree plan for tree `depth` and positive `run_lengths`.
+    pub fn new(depth: usize, run_lengths: &[usize]) -> Result<Self, GapNftError> {
+        if depth == 0 || depth > MAX_TREE_DEPTH {
+            return Err(GapNftError::InvalidDepth);
         }
-    };
-    pin_digest(&mut w, plan.batch.w_pre_root, &stmt.pre_root);
-    pin_digest(&mut w, plan.batch.w_post_root, &stmt.post_root);
-    w.fix_word(batch_co.bit_position(layout, plan.batch.w_pre_next_free, 0), stmt.pre_next_free_idx, 64);
-    w.fix_word(batch_co.bit_position(layout, plan.batch.w_post_next_free, 0), stmt.post_next_free_idx, 64);
-    for (word_ids, nf) in plan.batch.w_nfs.iter().zip(&stmt.nullifiers) {
-        pin_digest(&mut w, *word_ids, nf);
+        if run_lengths.is_empty() || run_lengths.contains(&0) {
+            return Err(GapNftError::InvalidWitness(
+                "run_lengths must be non-empty positive counts".into(),
+            ));
+        }
+        let total_nfs: usize = run_lengths
+            .iter()
+            .try_fold(0usize, |acc, &m| acc.checked_add(m))
+            .ok_or(GapNftError::TreeFull)?;
+        if (total_nfs as u64) > (1u64 << depth) {
+            return Err(GapNftError::TreeFull);
+        }
+        let num_updates = run_lengths.len() + total_nfs;
+        let step_lane_vars = num_updates.next_power_of_two().trailing_zeros() as usize;
+        let leaf_log_inst = (2 * num_updates).next_power_of_two().trailing_zeros() as usize;
+        let node_log_inst = (2 * num_updates * depth).next_power_of_two().trailing_zeros() as usize;
+
+        let batch = build_batch_logic_system(depth, run_lengths);
+        let step = build_merkle_step_system(depth);
+        let leaf_bridge_sys = build_hash_bridge_system(DOMAIN_LEAF);
+        let node_bridge_sys = build_hash_bridge_system(DOMAIN_NODE);
+
+        Ok(Self {
+            depth,
+            batch,
+            step,
+            leaf_bridge_sys,
+            node_bridge_sys,
+            step_lane_vars,
+            leaf_log_inst,
+            node_log_inst,
+        })
     }
 
-    let wire_bridge = |w: &mut Wiring,
-                       k_seg: SegId,
-                       b_name: &str,
-                       b_sys: &WordSystem,
-                       log_inst: usize,
-                       domain: u8|
-     -> Result<(), GapNftError> {
-        let instances = 1usize << log_inst;
-        let keccak = KeccakSponge1BlockCo::new(KeccakVariant::TurboShake12, k_seg, instances, 100, domain)
-            .map_err(|e| GapNftError::Layout(format!("keccak: {e:?}")))?;
-        let bridge = SimdWordAndCo::new(layout, b_name, b_sys, log_inst)
-            .map_err(|e| GapNftError::Layout(format!("bridge {b_name}: {e:?}")))?;
-        for i in 0..instances {
-            // Input: 12 full u64 words + low 32 bits of word 12 = 100 bytes; high 32 bits of word 12 = 0.
-            for j in 0..12 {
+    /// Segment `(name, bit_vars)` entries required by this plan in a host `dsig-slab` [`Layout`].
+    pub fn segment_specs(&self, prefix: &str) -> Vec<(String, usize)> {
+        vec![
+            (seg_name(prefix, "batch"), WordAndCo::segment_vars(&self.batch.sys)),
+            (
+                seg_name(prefix, "step"),
+                SimdWordAndCo::segment_vars(&self.step.sys, self.step_lane_vars),
+            ),
+            (seg_name(prefix, "leaf_k"), KeccakCo::vars(1usize << self.leaf_log_inst)),
+            (
+                seg_name(prefix, "leaf_b"),
+                SimdWordAndCo::segment_vars(&self.leaf_bridge_sys, self.leaf_log_inst),
+            ),
+            (seg_name(prefix, "node_k"), KeccakCo::vars(1usize << self.node_log_inst)),
+            (
+                seg_name(prefix, "node_b"),
+                SimdWordAndCo::segment_vars(&self.node_bridge_sys, self.node_log_inst),
+            ),
+            (seg_name(prefix, "state_k"), KeccakCo::vars(2)),
+        ]
+    }
+
+    /// Build a standalone `dsig-slab` [`Layout`] containing only this plan's segments.
+    pub fn standalone_layout(&self) -> Result<Layout, GapNftError> {
+        let specs = self.segment_specs("");
+        let refs: Vec<(&str, usize)> = specs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        Layout::new(&refs).map_err(|e| GapNftError::Layout(format!("{e:?}")))
+    }
+
+    /// Bit position of word `word_idx` (`0..7`) of block nullifier `nf_idx` inside the committed
+    /// `batch` segment, allowing host circuits (such as `dsig-sheetpan`) to wire block transactions
+    /// directly onto the proved Sorted-Gap Nullifier Tree nullifiers.
+    pub fn batch_nullifier_bit_position(
+        &self,
+        layout: &Layout,
+        prefix: &str,
+        nf_idx: usize,
+        word_idx: usize,
+    ) -> Result<usize, GapNftError> {
+        if nf_idx >= self.batch.w_nfs.len() || word_idx >= 7 {
+            return Err(GapNftError::Layout("nullifier or word index out of bounds".into()));
+        }
+        let batch_name = seg_name(prefix, "batch");
+        let batch_co = WordAndCo::new(layout, &batch_name, &self.batch.sys)
+            .map_err(|e| GapNftError::Layout(format!("batch co: {e:?}")))?;
+        Ok(batch_co.bit_position(layout, self.batch.w_nfs[nf_idx][word_idx], 0))
+    }
+
+    fn build_channels(
+        &self,
+        layout: &Layout,
+        prefix: &str,
+    ) -> Result<(ChannelCo, ChannelCo), GapNftError> {
+        let map_e = |e| GapNftError::Layout(format!("channel: {e:?}"));
+        let seg_id = |base: &str| -> Result<SegId, GapNftError> {
+            let n = seg_name(prefix, base);
+            layout
+                .id(&n)
+                .ok_or_else(|| GapNftError::Layout(format!("missing segment {n}")))
+        };
+        let batch_seg = seg_id("batch")?;
+        let step_seg = seg_id("step")?;
+        let leaf_b_seg = seg_id("leaf_b")?;
+        let node_b_seg = seg_id("node_b")?;
+
+        let batch_wv = self.batch.sys.transparent_word_vars();
+        let step_wv = self.step.sys.transparent_word_vars();
+        let step_lanes = 1usize << self.step_lane_vars;
+        let bridge_wv = self.leaf_bridge_sys.transparent_word_vars();
+
+        let mut upd_emit = Vec::with_capacity(self.batch.update_ports.len());
+        for up in &self.batch.update_ports {
+            upd_emit.push(
+                ChannelPort::from_word_layout(batch_seg, 1, batch_wv, up.en, 0, &up.tuple)
+                    .map_err(map_e)?,
+            );
+        }
+        let upd_recv = vec![
+            ChannelPort::from_word_layout(
+                step_seg,
+                step_lanes,
+                step_wv,
+                self.step.w_en,
+                0,
+                &self.step.update_recv_tuple,
+            )
+            .map_err(map_e)?,
+        ];
+        let update_chan = ChannelCo::new(upd_emit, upd_recv).map_err(map_e)?;
+
+        let mut hash_emit = Vec::with_capacity(self.step.hash_emit_tuples.len());
+        for ht in &self.step.hash_emit_tuples {
+            hash_emit.push(
+                ChannelPort::from_word_layout(step_seg, step_lanes, step_wv, self.step.w_en, 0, ht)
+                    .map_err(map_e)?,
+            );
+        }
+        let bt = bridge_tuple_words();
+        let hash_recv = vec![
+            ChannelPort::from_word_layout(
+                leaf_b_seg,
+                1usize << self.leaf_log_inst,
+                bridge_wv,
+                0,
+                0,
+                &bt,
+            )
+            .map_err(map_e)?,
+            ChannelPort::from_word_layout(
+                node_b_seg,
+                1usize << self.node_log_inst,
+                bridge_wv,
+                0,
+                0,
+                &bt,
+            )
+            .map_err(map_e)?,
+        ];
+        let hash_chan = ChannelCo::new(hash_emit, hash_recv).map_err(map_e)?;
+        Ok((update_chan, hash_chan))
+    }
+
+    /// Append all Sorted-Gap Nullifier Tree public-statement pins, `NftStateDigest` sponge
+    /// bindings, and Merkle leaf/node Keccak bridge constraints onto `w`.
+    pub fn add_wiring(
+        &self,
+        layout: &Layout,
+        prefix: &str,
+        stmt: &BatchInsertStatement,
+        w: &mut Wiring,
+    ) -> Result<(), GapNftError> {
+        let batch_name = seg_name(prefix, "batch");
+        let batch_co = WordAndCo::new(layout, &batch_name, &self.batch.sys)
+            .map_err(|e| GapNftError::Layout(format!("batch co: {e:?}")))?;
+        let pin_digest = |w: &mut Wiring, word_ids: [usize; 7], d: &Digest50| {
+            let vals = digest50_to_words(d);
+            for k in 0..7 {
+                w.fix_word(batch_co.bit_position(layout, word_ids[k], 0), vals[k], 64);
+            }
+        };
+        // Pin ONLY the single 50 B `NftStateDigest` pre/post commitments and public nullifiers;
+        // `(pre_root, pre_next_free_idx)` and `(post_root, post_next_free_idx)` are authenticated
+        // in-circuit via `state_keccak`!
+        pin_digest(w, self.batch.w_pre_state_digest, &stmt.pre_state_digest);
+        pin_digest(w, self.batch.w_post_state_digest, &stmt.post_state_digest);
+        for (word_ids, nf) in self.batch.w_nfs.iter().zip(&stmt.nullifiers) {
+            pin_digest(w, *word_ids, nf);
+        }
+
+        // Wire `batch` packed 70-byte pre/post state preimages & digests directly to `state_k`.
+        let state_k_name = seg_name(prefix, "state_k");
+        let state_k_seg = layout
+            .id(&state_k_name)
+            .ok_or_else(|| GapNftError::Layout(format!("missing segment {state_k_name}")))?;
+        let state_keccak = KeccakSponge1BlockCo::new(
+            KeccakVariant::TurboShake12,
+            state_k_seg,
+            2,
+            NFT_STATE_MSG_BYTES,
+            DOMAIN_NFT_STATE,
+        )
+        .map_err(|e| GapNftError::Layout(format!("state_k: {e:?}")))?;
+        for (inst, msg_words, dig_words) in [
+            (0usize, &self.batch.w_pre_state_msg, &self.batch.w_pre_state_digest),
+            (1usize, &self.batch.w_post_state_msg, &self.batch.w_post_state_digest),
+        ] {
+            for j in 0..8 {
                 w.equal_run(
-                    bridge.bit_position(layout, i, 2 + j, 0),
-                    keccak.bit_position(layout, i, j * 64, false),
+                    batch_co.bit_position(layout, msg_words[j], 0),
+                    state_keccak.bit_position(layout, inst, j * 64, false),
                     64,
                 );
             }
             w.equal_run(
-                bridge.bit_position(layout, i, 14, 0),
-                keccak.bit_position(layout, i, 12 * 64, false),
-                32,
+                batch_co.bit_position(layout, msg_words[8], 0),
+                state_keccak.bit_position(layout, inst, 8 * 64, false),
+                48,
             );
-            w.fix_word(bridge.bit_position(layout, i, 14, 32), 0, 32);
+            w.fix_word(batch_co.bit_position(layout, msg_words[8], 48), 0, 16);
 
-            // Output: 6 full u64 words + low 16 bits of word 6 = 50 bytes; high 48 bits of word 6 = 0.
             for j in 0..6 {
                 w.equal_run(
-                    bridge.bit_position(layout, i, 15 + j, 0),
-                    keccak.bit_position(layout, i, j * 64, true),
+                    batch_co.bit_position(layout, dig_words[j], 0),
+                    state_keccak.bit_position(layout, inst, j * 64, true),
                     64,
                 );
             }
             w.equal_run(
-                bridge.bit_position(layout, i, 21, 0),
-                keccak.bit_position(layout, i, 6 * 64, true),
+                batch_co.bit_position(layout, dig_words[6], 0),
+                state_keccak.bit_position(layout, inst, 6 * 64, true),
                 16,
             );
-            w.fix_word(bridge.bit_position(layout, i, 21, 16), 0, 48);
+            w.fix_word(batch_co.bit_position(layout, dig_words[6], 16), 0, 48);
         }
+
+        let wire_bridge = |w: &mut Wiring,
+                           k_base: &str,
+                           b_base: &str,
+                           b_sys: &WordSystem,
+                           log_inst: usize,
+                           domain: u8|
+         -> Result<(), GapNftError> {
+            let k_name = seg_name(prefix, k_base);
+            let b_name = seg_name(prefix, b_base);
+            let k_seg = layout
+                .id(&k_name)
+                .ok_or_else(|| GapNftError::Layout(format!("missing segment {k_name}")))?;
+            let instances = 1usize << log_inst;
+            let keccak =
+                KeccakSponge1BlockCo::new(KeccakVariant::TurboShake12, k_seg, instances, 100, domain)
+                    .map_err(|e| GapNftError::Layout(format!("keccak: {e:?}")))?;
+            let bridge = SimdWordAndCo::new(layout, &b_name, b_sys, log_inst)
+                .map_err(|e| GapNftError::Layout(format!("bridge {b_name}: {e:?}")))?;
+            for i in 0..instances {
+                // Input: 12 full u64 words + low 32 bits of word 12 = 100 bytes; high 32 bits = 0.
+                for j in 0..12 {
+                    w.equal_run(
+                        bridge.bit_position(layout, i, 2 + j, 0),
+                        keccak.bit_position(layout, i, j * 64, false),
+                        64,
+                    );
+                }
+                w.equal_run(
+                    bridge.bit_position(layout, i, 14, 0),
+                    keccak.bit_position(layout, i, 12 * 64, false),
+                    32,
+                );
+                w.fix_word(bridge.bit_position(layout, i, 14, 32), 0, 32);
+
+                // Output: 6 full u64 words + low 16 bits of word 6 = 50 bytes; high 48 bits = 0.
+                for j in 0..6 {
+                    w.equal_run(
+                        bridge.bit_position(layout, i, 15 + j, 0),
+                        keccak.bit_position(layout, i, j * 64, true),
+                        64,
+                    );
+                }
+                w.equal_run(
+                    bridge.bit_position(layout, i, 21, 0),
+                    keccak.bit_position(layout, i, 6 * 64, true),
+                    16,
+                );
+                w.fix_word(bridge.bit_position(layout, i, 21, 16), 0, 48);
+            }
+            Ok(())
+        };
+
+        wire_bridge(w, "leaf_k", "leaf_b", &self.leaf_bridge_sys, self.leaf_log_inst, DOMAIN_LEAF)?;
+        wire_bridge(w, "node_k", "node_b", &self.node_bridge_sys, self.node_log_inst, DOMAIN_NODE)?;
         Ok(())
-    };
+    }
 
-    let leaf_k_seg = layout.id("leaf_k").unwrap();
-    let node_k_seg = layout.id("node_k").unwrap();
-    wire_bridge(&mut w, leaf_k_seg, "leaf_b", &plan.leaf_bridge_sys, plan.leaf_log_inst, DOMAIN_LEAF)?;
-    wire_bridge(&mut w, node_k_seg, "node_b", &plan.node_bridge_sys, plan.node_log_inst, DOMAIN_NODE)?;
+    /// Populate all Sorted-Gap Nullifier Tree witness segments inside `table_words`.
+    pub fn fill_table(
+        &self,
+        layout: &Layout,
+        prefix: &str,
+        witness: &BatchInsertWitness,
+        table_words: &mut [u64],
+        enforce_honest_check: bool,
+    ) -> Result<(), GapNftError> {
+        let stmt = &witness.statement;
+        if stmt.depth != self.depth {
+            return Err(GapNftError::InvalidDepth);
+        }
+        if witness.runs.len() != self.batch.w_run_slot.len() {
+            return Err(GapNftError::InvalidWitness("run count mismatch".into()));
+        }
+        if witness.updates.len() != self.batch.update_ports.len() {
+            return Err(GapNftError::InvalidWitness("update count mismatch".into()));
+        }
+        if enforce_honest_check {
+            if nft_state_digest(&witness.pre_root, witness.pre_next_free_idx)
+                != stmt.pre_state_digest
+            {
+                return Err(GapNftError::InvalidWitness(
+                    "pre_state_digest does not match (pre_root, pre_next_free_idx)".into(),
+                ));
+            }
+            if nft_state_digest(&witness.post_root, witness.post_next_free_idx)
+                != stmt.post_state_digest
+            {
+                return Err(GapNftError::InvalidWitness(
+                    "post_state_digest does not match (post_root, post_next_free_idx)".into(),
+                ));
+            }
+        }
 
-    Ok(w)
+        // 1. Fill `batch_logic` witness words.
+        let batch_name = seg_name(prefix, "batch");
+        let batch_co = WordAndCo::new(layout, &batch_name, &self.batch.sys)
+            .map_err(|e| GapNftError::Prove(format!("batch co: {e:?}")))?;
+        let mut batch_w = vec![0u64; self.batch.sys.word_count];
+        fill_digest50(&mut batch_w, self.batch.w_pre_state_digest, &stmt.pre_state_digest);
+        fill_digest50(&mut batch_w, self.batch.w_post_state_digest, &stmt.post_state_digest);
+        fill_digest50(&mut batch_w, self.batch.w_pre_root, &witness.pre_root);
+        fill_digest50(&mut batch_w, self.batch.w_post_root, &witness.post_root);
+        batch_w[self.batch.w_pre_next_free] = witness.pre_next_free_idx;
+        batch_w[self.batch.w_post_next_free] = witness.post_next_free_idx;
+        for (ids, nf) in self.batch.w_nfs.iter().zip(&stmt.nullifiers) {
+            fill_digest50(&mut batch_w, *ids, nf);
+        }
+        for (r_idx, run) in witness.runs.iter().enumerate() {
+            batch_w[self.batch.w_run_slot[r_idx]] = run.slot;
+            fill_digest50(&mut batch_w, self.batch.w_run_lo[r_idx], &run.pre_leaf.lo);
+            fill_digest50(&mut batch_w, self.batch.w_run_hi[r_idx], &run.pre_leaf.hi);
+        }
+        for (u_idx, upd) in witness.updates.iter().enumerate() {
+            fill_digest50(&mut batch_w, self.batch.w_update_new_roots[u_idx], &upd.new_root);
+        }
+        eval_derive_ops(&self.batch.ops, &mut batch_w);
+        if enforce_honest_check && !self.batch.sys.eval_check(&batch_w) {
+            return Err(GapNftError::InvalidWitness(
+                "batch_logic constraints not satisfied".into(),
+            ));
+        }
+        batch_co.fill(layout, &batch_w, table_words);
+
+        // 2. Fill `merkle_step` SIMD lanes and collect all leaf & node Keccak invocations.
+        let step_name = seg_name(prefix, "step");
+        let step_co = SimdWordAndCo::new(layout, &step_name, &self.step.sys, self.step_lane_vars)
+            .map_err(|e| GapNftError::Prove(format!("step co: {e:?}")))?;
+        let step_lanes = 1usize << self.step_lane_vars;
+        let mut step_lane_witnesses: Vec<Vec<u64>> = Vec::with_capacity(step_lanes);
+        let mut leaf_hashes_io: Vec<(Digest50, Digest50, Digest50)> =
+            Vec::with_capacity(2 * witness.updates.len());
+        let mut node_hashes_io: Vec<(Digest50, Digest50, Digest50)> =
+            Vec::with_capacity(2 * witness.updates.len() * stmt.depth);
+
+        for l in 0..step_lanes {
+            let mut lw = vec![0u64; self.step.sys.word_count];
+            if l < witness.updates.len() {
+                let upd = &witness.updates[l];
+                if upd.siblings.len() != stmt.depth {
+                    return Err(GapNftError::InvalidWitness(
+                        "sibling path length != depth".into(),
+                    ));
+                }
+                lw[self.step.w_en] = 1;
+                lw[self.step.w_idx] = upd.idx;
+                fill_digest50(&mut lw, self.step.w_old_lo, &upd.old_leaf.lo);
+                fill_digest50(&mut lw, self.step.w_old_hi, &upd.old_leaf.hi);
+                fill_digest50(&mut lw, self.step.w_new_lo, &upd.new_leaf.lo);
+                fill_digest50(&mut lw, self.step.w_new_hi, &upd.new_leaf.hi);
+                fill_digest50(&mut lw, self.step.w_old_root, &upd.old_root);
+                fill_digest50(&mut lw, self.step.w_new_root, &upd.new_root);
+
+                let old_lh = upd.old_leaf.hash();
+                let new_lh = upd.new_leaf.hash();
+                fill_digest50(&mut lw, self.step.w_old_leaf_h, &old_lh);
+                fill_digest50(&mut lw, self.step.w_new_leaf_h, &new_lh);
+                leaf_hashes_io.push((upd.old_leaf.lo, upd.old_leaf.hi, old_lh));
+                leaf_hashes_io.push((upd.new_leaf.lo, upd.new_leaf.hi, new_lh));
+
+                let mut old_cur = old_lh;
+                let mut new_cur = new_lh;
+                for level in 0..stmt.depth {
+                    let sib = upd.siblings[level];
+                    fill_digest50(&mut lw, self.step.w_sibs[level], &sib);
+                    let is_right = ((upd.idx >> level) & 1) == 1;
+                    let (ol, or) = if is_right { (sib, old_cur) } else { (old_cur, sib) };
+                    let (nl, nr) = if is_right { (sib, new_cur) } else { (new_cur, sib) };
+                    let old_p = hash_merkle_node(&ol, &or);
+                    let new_p = hash_merkle_node(&nl, &nr);
+                    fill_digest50(&mut lw, self.step.w_old_parents[level], &old_p);
+                    fill_digest50(&mut lw, self.step.w_new_parents[level], &new_p);
+                    node_hashes_io.push((ol, or, old_p));
+                    node_hashes_io.push((nl, nr, new_p));
+                    old_cur = old_p;
+                    new_cur = new_p;
+                }
+            }
+            eval_derive_ops(&self.step.ops, &mut lw);
+            if enforce_honest_check && !self.step.sys.eval_check(&lw) {
+                return Err(GapNftError::InvalidWitness(format!(
+                    "merkle_step lane {l} constraints not satisfied"
+                )));
+            }
+            step_lane_witnesses.push(lw);
+        }
+        step_co.fill(layout, &step_lane_witnesses, table_words);
+
+        // 3. Fill `leaf_keccak` + `leaf_bridge`, `node_keccak` + `node_bridge`, and `state_keccak`.
+        let leaf_k_seg = layout
+            .id(&seg_name(prefix, "leaf_k"))
+            .ok_or_else(|| GapNftError::Prove("missing leaf_k segment".into()))?;
+        let node_k_seg = layout
+            .id(&seg_name(prefix, "node_k"))
+            .ok_or_else(|| GapNftError::Prove("missing node_k segment".into()))?;
+        let state_k_seg = layout
+            .id(&seg_name(prefix, "state_k"))
+            .ok_or_else(|| GapNftError::Prove("missing state_k segment".into()))?;
+        fill_keccak_pair(
+            layout,
+            leaf_k_seg,
+            &seg_name(prefix, "leaf_b"),
+            &self.leaf_bridge_sys,
+            self.leaf_log_inst,
+            DOMAIN_LEAF,
+            &leaf_hashes_io,
+            table_words,
+        )?;
+        fill_keccak_pair(
+            layout,
+            node_k_seg,
+            &seg_name(prefix, "node_b"),
+            &self.node_bridge_sys,
+            self.node_log_inst,
+            DOMAIN_NODE,
+            &node_hashes_io,
+            table_words,
+        )?;
+
+        let state_keccak = KeccakSponge1BlockCo::new(
+            KeccakVariant::TurboShake12,
+            state_k_seg,
+            2,
+            NFT_STATE_MSG_BYTES,
+            DOMAIN_NFT_STATE,
+        )
+        .map_err(|e| GapNftError::Prove(format!("state_k: {e:?}")))?;
+        let pre_msg = encode_nft_state_msg(&witness.pre_root, witness.pre_next_free_idx).to_vec();
+        let post_msg = encode_nft_state_msg(&witness.post_root, witness.post_next_free_idx).to_vec();
+        state_keccak.fill(layout, &[pre_msg, post_msg], table_words);
+        Ok(())
+    }
+
+    /// Run all Sorted-Gap Nullifier Tree coprocessor provers on an active [`SlabProver`].
+    pub fn prove_coprocessors(
+        &self,
+        layout: &Layout,
+        prefix: &str,
+        sp: &mut SlabProver,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<GapNftCoProofs, GapNftError> {
+        let batch_co = WordAndCo::new(layout, &seg_name(prefix, "batch"), &self.batch.sys)
+            .map_err(|e| GapNftError::Prove(format!("batch co: {e:?}")))?;
+        let step_co = SimdWordAndCo::new(
+            layout,
+            &seg_name(prefix, "step"),
+            &self.step.sys,
+            self.step_lane_vars,
+        )
+        .map_err(|e| GapNftError::Prove(format!("step co: {e:?}")))?;
+        let leaf_k_co = KeccakSponge1BlockCo::new(
+            KeccakVariant::TurboShake12,
+            layout.id(&seg_name(prefix, "leaf_k")).unwrap(),
+            1usize << self.leaf_log_inst,
+            100,
+            DOMAIN_LEAF,
+        )
+        .map_err(|e| GapNftError::Prove(format!("leaf_k: {e:?}")))?;
+        let leaf_b_co = SimdWordAndCo::new(
+            layout,
+            &seg_name(prefix, "leaf_b"),
+            &self.leaf_bridge_sys,
+            self.leaf_log_inst,
+        )
+        .map_err(|e| GapNftError::Prove(format!("leaf_b: {e:?}")))?;
+        let node_k_co = KeccakSponge1BlockCo::new(
+            KeccakVariant::TurboShake12,
+            layout.id(&seg_name(prefix, "node_k")).unwrap(),
+            1usize << self.node_log_inst,
+            100,
+            DOMAIN_NODE,
+        )
+        .map_err(|e| GapNftError::Prove(format!("node_k: {e:?}")))?;
+        let node_b_co = SimdWordAndCo::new(
+            layout,
+            &seg_name(prefix, "node_b"),
+            &self.node_bridge_sys,
+            self.node_log_inst,
+        )
+        .map_err(|e| GapNftError::Prove(format!("node_b: {e:?}")))?;
+        let state_k_co = KeccakSponge1BlockCo::new(
+            KeccakVariant::TurboShake12,
+            layout.id(&seg_name(prefix, "state_k")).unwrap(),
+            2,
+            NFT_STATE_MSG_BYTES,
+            DOMAIN_NFT_STATE,
+        )
+        .map_err(|e| GapNftError::Prove(format!("state_k: {e:?}")))?;
+        let (update_chan, hash_chan) = self.build_channels(layout, prefix)?;
+
+        let batch_logic =
+            sp.run(&batch_co, rng, t).map_err(|e| GapNftError::Prove(format!("batch: {e:?}")))?;
+        let merkle_step =
+            sp.run(&step_co, rng, t).map_err(|e| GapNftError::Prove(format!("step: {e:?}")))?;
+        let leaf_keccak =
+            sp.run(&leaf_k_co, rng, t).map_err(|e| GapNftError::Prove(format!("leaf_k: {e:?}")))?;
+        let leaf_bridge =
+            sp.run(&leaf_b_co, rng, t).map_err(|e| GapNftError::Prove(format!("leaf_b: {e:?}")))?;
+        let node_keccak =
+            sp.run(&node_k_co, rng, t).map_err(|e| GapNftError::Prove(format!("node_k: {e:?}")))?;
+        let node_bridge =
+            sp.run(&node_b_co, rng, t).map_err(|e| GapNftError::Prove(format!("node_b: {e:?}")))?;
+        let state_keccak = sp
+            .run(&state_k_co, rng, t)
+            .map_err(|e| GapNftError::Prove(format!("state_k: {e:?}")))?;
+        let update_chan_p = sp
+            .run(&update_chan, rng, t)
+            .map_err(|e| GapNftError::Prove(format!("update_chan: {e:?}")))?;
+        let hash_chan_p = sp
+            .run(&hash_chan, rng, t)
+            .map_err(|e| GapNftError::Prove(format!("hash_chan: {e:?}")))?;
+
+        Ok(GapNftCoProofs {
+            batch_logic,
+            merkle_step,
+            leaf_keccak,
+            leaf_bridge,
+            node_keccak,
+            node_bridge,
+            state_keccak,
+            update_chan: update_chan_p,
+            hash_chan: hash_chan_p,
+        })
+    }
+
+    /// Run all Sorted-Gap Nullifier Tree coprocessor verifiers on an active [`SlabVerifier`].
+    pub fn verify_coprocessors(
+        &self,
+        layout: &Layout,
+        prefix: &str,
+        sv: &mut SlabVerifier,
+        proofs: &GapNftCoProofs,
+        t: &mut BinTranscript,
+    ) -> Result<(), GapNftError> {
+        let batch_co = WordAndCo::new(layout, &seg_name(prefix, "batch"), &self.batch.sys)
+            .map_err(|e| GapNftError::Verify(format!("batch co: {e:?}")))?;
+        let step_co = SimdWordAndCo::new(
+            layout,
+            &seg_name(prefix, "step"),
+            &self.step.sys,
+            self.step_lane_vars,
+        )
+        .map_err(|e| GapNftError::Verify(format!("step co: {e:?}")))?;
+        let leaf_k_co = KeccakSponge1BlockCo::new(
+            KeccakVariant::TurboShake12,
+            layout.id(&seg_name(prefix, "leaf_k")).unwrap(),
+            1usize << self.leaf_log_inst,
+            100,
+            DOMAIN_LEAF,
+        )
+        .map_err(|e| GapNftError::Verify(format!("leaf_k: {e:?}")))?;
+        let leaf_b_co = SimdWordAndCo::new(
+            layout,
+            &seg_name(prefix, "leaf_b"),
+            &self.leaf_bridge_sys,
+            self.leaf_log_inst,
+        )
+        .map_err(|e| GapNftError::Verify(format!("leaf_b: {e:?}")))?;
+        let node_k_co = KeccakSponge1BlockCo::new(
+            KeccakVariant::TurboShake12,
+            layout.id(&seg_name(prefix, "node_k")).unwrap(),
+            1usize << self.node_log_inst,
+            100,
+            DOMAIN_NODE,
+        )
+        .map_err(|e| GapNftError::Verify(format!("node_k: {e:?}")))?;
+        let node_b_co = SimdWordAndCo::new(
+            layout,
+            &seg_name(prefix, "node_b"),
+            &self.node_bridge_sys,
+            self.node_log_inst,
+        )
+        .map_err(|e| GapNftError::Verify(format!("node_b: {e:?}")))?;
+        let state_k_co = KeccakSponge1BlockCo::new(
+            KeccakVariant::TurboShake12,
+            layout.id(&seg_name(prefix, "state_k")).unwrap(),
+            2,
+            NFT_STATE_MSG_BYTES,
+            DOMAIN_NFT_STATE,
+        )
+        .map_err(|e| GapNftError::Verify(format!("state_k: {e:?}")))?;
+        let (update_chan, hash_chan) = self.build_channels(layout, prefix)?;
+
+        sv.run(&batch_co, &proofs.batch_logic, t)
+            .map_err(|e| GapNftError::Verify(format!("batch: {e:?}")))?;
+        sv.run(&step_co, &proofs.merkle_step, t)
+            .map_err(|e| GapNftError::Verify(format!("step: {e:?}")))?;
+        sv.run(&leaf_k_co, &proofs.leaf_keccak, t)
+            .map_err(|e| GapNftError::Verify(format!("leaf_k: {e:?}")))?;
+        sv.run(&leaf_b_co, &proofs.leaf_bridge, t)
+            .map_err(|e| GapNftError::Verify(format!("leaf_b: {e:?}")))?;
+        sv.run(&node_k_co, &proofs.node_keccak, t)
+            .map_err(|e| GapNftError::Verify(format!("node_k: {e:?}")))?;
+        sv.run(&node_b_co, &proofs.node_bridge, t)
+            .map_err(|e| GapNftError::Verify(format!("node_b: {e:?}")))?;
+        sv.run(&state_k_co, &proofs.state_keccak, t)
+            .map_err(|e| GapNftError::Verify(format!("state_k: {e:?}")))?;
+        sv.run(&update_chan, &proofs.update_chan, t)
+            .map_err(|e| GapNftError::Verify(format!("update_chan: {e:?}")))?;
+        sv.run(&hash_chan, &proofs.hash_chan, t)
+            .map_err(|e| GapNftError::Verify(format!("hash_chan: {e:?}")))?;
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill_keccak_pair<'a>(
+fn fill_keccak_pair(
     layout: &Layout,
     k_seg: SegId,
     b_name: &str,
-    b_sys: &'a WordSystem,
+    b_sys: &WordSystem,
     log_inst: usize,
     domain: u8,
     ios: &[(Digest50, Digest50, Digest50)],
     table_words: &mut [u64],
-) -> Result<(KeccakSponge1BlockCo, SimdWordAndCo<'a>), GapNftError> {
+) -> Result<(), GapNftError> {
     let instances = 1usize << log_inst;
     let keccak = KeccakSponge1BlockCo::new(KeccakVariant::TurboShake12, k_seg, instances, 100, domain)
         .map_err(|e| GapNftError::Prove(format!("keccak: {e:?}")))?;
@@ -1243,7 +1889,7 @@ fn fill_keccak_pair<'a>(
     }
     keccak.fill(layout, &msgs, table_words);
     bridge.fill(layout, &lanes, table_words);
-    Ok((keccak, bridge))
+    Ok(())
 }
 
 fn fill_digest50(buf: &mut [u64], ids: [usize; 7], d: &Digest50) {
@@ -1273,156 +1919,38 @@ fn prove_batch_nullifier_insert_inner(
     let run_lengths: Vec<usize> = witness.runs.iter().map(|r| r.nullifiers.len()).collect();
     let total_nfs: usize = run_lengths.iter().sum();
     if total_nfs == 0 || total_nfs != stmt.nullifiers.len() {
-        return Err(GapNftError::InvalidWitness("run_lengths sum does not match statement nullifiers".into()));
+        return Err(GapNftError::InvalidWitness(
+            "run_lengths sum does not match statement nullifiers".into(),
+        ));
     }
     if witness.updates.len() != witness.runs.len() + total_nfs {
         return Err(GapNftError::InvalidWitness("update count mismatch".into()));
     }
 
-    let plan = build_gap_spine_plan(stmt.depth, &run_lengths)?;
-    let layout = &plan.layout;
+    let plan = GapNftPlan::new(stmt.depth, &run_lengths)?;
+    let layout = plan.standalone_layout()?;
     let mut table_words = vec![0u64; layout.words()];
+    plan.fill_table(&layout, "", witness, &mut table_words, enforce_honest_check)?;
 
-    // 1. Fill `batch_logic` witness words.
-    let batch_co = WordAndCo::new(layout, "batch", &plan.batch.sys)
-        .map_err(|e| GapNftError::Prove(format!("batch co: {e:?}")))?;
-    let mut batch_w = vec![0u64; plan.batch.sys.word_count];
-    fill_digest50(&mut batch_w, plan.batch.w_pre_root, &stmt.pre_root);
-    fill_digest50(&mut batch_w, plan.batch.w_post_root, &stmt.post_root);
-    batch_w[plan.batch.w_pre_next_free] = stmt.pre_next_free_idx;
-    batch_w[plan.batch.w_post_next_free] = stmt.post_next_free_idx;
-    for (ids, nf) in plan.batch.w_nfs.iter().zip(&stmt.nullifiers) {
-        fill_digest50(&mut batch_w, *ids, nf);
-    }
-    for (r_idx, run) in witness.runs.iter().enumerate() {
-        batch_w[plan.batch.w_run_slot[r_idx]] = run.slot;
-        fill_digest50(&mut batch_w, plan.batch.w_run_lo[r_idx], &run.pre_leaf.lo);
-        fill_digest50(&mut batch_w, plan.batch.w_run_hi[r_idx], &run.pre_leaf.hi);
-    }
-    for (u_idx, upd) in witness.updates.iter().enumerate() {
-        fill_digest50(&mut batch_w, plan.batch.w_update_new_roots[u_idx], &upd.new_root);
-    }
-    eval_derive_ops(&plan.batch.ops, &mut batch_w);
-    if enforce_honest_check && !plan.batch.sys.eval_check(&batch_w) {
-        return Err(GapNftError::InvalidWitness("batch_logic constraints not satisfied".into()));
-    }
-    batch_co.fill(layout, &batch_w, &mut table_words);
-
-    // 2. Fill `merkle_step` SIMD lanes and collect all leaf & node Keccak invocations.
-    let step_co = SimdWordAndCo::new(layout, "step", &plan.step.sys, plan.step_lane_vars)
-        .map_err(|e| GapNftError::Prove(format!("step co: {e:?}")))?;
-    let step_lanes = 1usize << plan.step_lane_vars;
-    let mut step_lane_witnesses: Vec<Vec<u64>> = Vec::with_capacity(step_lanes);
-    let mut leaf_hashes_io: Vec<(Digest50, Digest50, Digest50)> = Vec::with_capacity(2 * witness.updates.len());
-    let mut node_hashes_io: Vec<(Digest50, Digest50, Digest50)> =
-        Vec::with_capacity(2 * witness.updates.len() * stmt.depth);
-
-    for l in 0..step_lanes {
-        let mut lw = vec![0u64; plan.step.sys.word_count];
-        if l < witness.updates.len() {
-            let upd = &witness.updates[l];
-            if upd.siblings.len() != stmt.depth {
-                return Err(GapNftError::InvalidWitness("sibling path length != depth".into()));
-            }
-            lw[plan.step.w_en] = 1;
-            lw[plan.step.w_idx] = upd.idx;
-            fill_digest50(&mut lw, plan.step.w_old_lo, &upd.old_leaf.lo);
-            fill_digest50(&mut lw, plan.step.w_old_hi, &upd.old_leaf.hi);
-            fill_digest50(&mut lw, plan.step.w_new_lo, &upd.new_leaf.lo);
-            fill_digest50(&mut lw, plan.step.w_new_hi, &upd.new_leaf.hi);
-            fill_digest50(&mut lw, plan.step.w_old_root, &upd.old_root);
-            fill_digest50(&mut lw, plan.step.w_new_root, &upd.new_root);
-
-            let old_lh = upd.old_leaf.hash();
-            let new_lh = upd.new_leaf.hash();
-            fill_digest50(&mut lw, plan.step.w_old_leaf_h, &old_lh);
-            fill_digest50(&mut lw, plan.step.w_new_leaf_h, &new_lh);
-            leaf_hashes_io.push((upd.old_leaf.lo, upd.old_leaf.hi, old_lh));
-            leaf_hashes_io.push((upd.new_leaf.lo, upd.new_leaf.hi, new_lh));
-
-            let mut old_cur = old_lh;
-            let mut new_cur = new_lh;
-            for level in 0..stmt.depth {
-                let sib = upd.siblings[level];
-                fill_digest50(&mut lw, plan.step.w_sibs[level], &sib);
-                let is_right = ((upd.idx >> level) & 1) == 1;
-                let (ol, or) = if is_right { (sib, old_cur) } else { (old_cur, sib) };
-                let (nl, nr) = if is_right { (sib, new_cur) } else { (new_cur, sib) };
-                let old_p = hash_merkle_node(&ol, &or);
-                let new_p = hash_merkle_node(&nl, &nr);
-                fill_digest50(&mut lw, plan.step.w_old_parents[level], &old_p);
-                fill_digest50(&mut lw, plan.step.w_new_parents[level], &new_p);
-                node_hashes_io.push((ol, or, old_p));
-                node_hashes_io.push((nl, nr, new_p));
-                old_cur = old_p;
-                new_cur = new_p;
-            }
-        }
-        eval_derive_ops(&plan.step.ops, &mut lw);
-        if enforce_honest_check && !plan.step.sys.eval_check(&lw) {
-            return Err(GapNftError::InvalidWitness(format!("merkle_step lane {l} constraints not satisfied")));
-        }
-        step_lane_witnesses.push(lw);
-    }
-    step_co.fill(layout, &step_lane_witnesses, &mut table_words);
-
-    // 3. Fill `leaf_keccak` + `leaf_bridge` and `node_keccak` + `node_bridge`.
-    let (leaf_k_co, leaf_b_co) = fill_keccak_pair(
-        layout,
-        layout.id("leaf_k").unwrap(),
-        "leaf_b",
-        &plan.leaf_bridge_sys,
-        plan.leaf_log_inst,
-        DOMAIN_LEAF,
-        &leaf_hashes_io,
-        &mut table_words,
-    )?;
-    let (node_k_co, node_b_co) = fill_keccak_pair(
-        layout,
-        layout.id("node_k").unwrap(),
-        "node_b",
-        &plan.node_bridge_sys,
-        plan.node_log_inst,
-        DOMAIN_NODE,
-        &node_hashes_io,
-        &mut table_words,
-    )?;
-
-    let (update_chan, hash_chan) = build_gap_channels(&plan)?;
-    let wiring = build_gap_wiring(&plan, stmt)?;
+    let mut wiring = Wiring::default();
+    plan.add_wiring(&layout, "", stmt, &mut wiring)?;
 
     let mut rng = XofRng::from_seed(seed);
     let mut t = BinTranscript::new(PROTOCOL_GAP_NFT);
     let stmt_bytes = stmt.to_bytes(&run_lengths);
     let mut sp = SlabProver::commit(layout.clone(), table_words, target, &stmt_bytes, &mut t)
-        .map_err(|e| GapNftError::Prove(format!("spine commit: {e:?}")))?;
+        .map_err(|e| GapNftError::Prove(format!("slab commit: {e:?}")))?;
 
-    let batch_logic = sp.run(&batch_co, &mut rng, &mut t).map_err(|e| GapNftError::Prove(format!("batch: {e:?}")))?;
-    let merkle_step = sp.run(&step_co, &mut rng, &mut t).map_err(|e| GapNftError::Prove(format!("step: {e:?}")))?;
-    let leaf_keccak = sp.run(&leaf_k_co, &mut rng, &mut t).map_err(|e| GapNftError::Prove(format!("leaf_k: {e:?}")))?;
-    let leaf_bridge = sp.run(&leaf_b_co, &mut rng, &mut t).map_err(|e| GapNftError::Prove(format!("leaf_b: {e:?}")))?;
-    let node_keccak = sp.run(&node_k_co, &mut rng, &mut t).map_err(|e| GapNftError::Prove(format!("node_k: {e:?}")))?;
-    let node_bridge = sp.run(&node_b_co, &mut rng, &mut t).map_err(|e| GapNftError::Prove(format!("node_b: {e:?}")))?;
-    let update_chan_p = sp
-        .run(&update_chan, &mut rng, &mut t)
-        .map_err(|e| GapNftError::Prove(format!("update_chan: {e:?}")))?;
-    let hash_chan_p = sp
-        .run(&hash_chan, &mut rng, &mut t)
-        .map_err(|e| GapNftError::Prove(format!("hash_chan: {e:?}")))?;
-    let wiring_p = sp.run(&wiring, &mut rng, &mut t).map_err(|e| GapNftError::Prove(format!("wiring: {e:?}")))?;
+    let co = plan.prove_coprocessors(&layout, "", &mut sp, &mut rng, &mut t)?;
+    let wiring_p = sp
+        .run(&wiring, &mut rng, &mut t)
+        .map_err(|e| GapNftError::Prove(format!("wiring: {e:?}")))?;
     let opening = sp.open(&mut t).map_err(|e| GapNftError::Prove(format!("open: {e:?}")))?;
 
     Ok(BatchInsertProof {
         run_lengths,
         opening,
-        batch_logic,
-        merkle_step,
-        leaf_keccak,
-        leaf_bridge,
-        node_keccak,
-        node_bridge,
-        update_chan: update_chan_p,
-        hash_chan: hash_chan_p,
+        co,
         wiring: wiring_p,
     })
 }
@@ -1438,59 +1966,27 @@ pub fn verify_batch_nullifier_insert(
     }
     let total_nfs: usize = proof.run_lengths.iter().sum();
     if total_nfs != stmt.nullifiers.len() || proof.run_lengths.contains(&0) {
-        return Err(GapNftError::Verify("run_lengths do not partition statement nullifiers".into()));
+        return Err(GapNftError::Verify(
+            "run_lengths do not partition statement nullifiers".into(),
+        ));
     }
-    let plan = build_gap_spine_plan(stmt.depth, &proof.run_lengths)?;
-    let layout = &plan.layout;
-
-    let batch_co = WordAndCo::new(layout, "batch", &plan.batch.sys)
-        .map_err(|e| GapNftError::Verify(format!("batch co: {e:?}")))?;
-    let step_co = SimdWordAndCo::new(layout, "step", &plan.step.sys, plan.step_lane_vars)
-        .map_err(|e| GapNftError::Verify(format!("step co: {e:?}")))?;
-    let leaf_k_co = KeccakSponge1BlockCo::new(
-        KeccakVariant::TurboShake12,
-        layout.id("leaf_k").unwrap(),
-        1usize << plan.leaf_log_inst,
-        100,
-        DOMAIN_LEAF,
-    )
-    .map_err(|e| GapNftError::Verify(format!("leaf_k: {e:?}")))?;
-    let leaf_b_co = SimdWordAndCo::new(layout, "leaf_b", &plan.leaf_bridge_sys, plan.leaf_log_inst)
-        .map_err(|e| GapNftError::Verify(format!("leaf_b: {e:?}")))?;
-    let node_k_co = KeccakSponge1BlockCo::new(
-        KeccakVariant::TurboShake12,
-        layout.id("node_k").unwrap(),
-        1usize << plan.node_log_inst,
-        100,
-        DOMAIN_NODE,
-    )
-    .map_err(|e| GapNftError::Verify(format!("node_k: {e:?}")))?;
-    let node_b_co = SimdWordAndCo::new(layout, "node_b", &plan.node_bridge_sys, plan.node_log_inst)
-        .map_err(|e| GapNftError::Verify(format!("node_b: {e:?}")))?;
-    let (update_chan, hash_chan) = build_gap_channels(&plan)?;
-    let wiring = build_gap_wiring(&plan, stmt)?;
+    let plan = GapNftPlan::new(stmt.depth, &proof.run_lengths)?;
+    let layout = plan.standalone_layout()?;
+    let mut wiring = Wiring::default();
+    plan.add_wiring(&layout, "", stmt, &mut wiring)?;
 
     let mut t = BinTranscript::new(PROTOCOL_GAP_NFT);
     let stmt_bytes = stmt.to_bytes(&proof.run_lengths);
-    let mut sv = SlabVerifier::new(layout.clone(), &proof.opening.commitment, target, &stmt_bytes, &mut t)
-        .map_err(|e| GapNftError::Verify(format!("spine verifier init: {e:?}")))?;
+    let mut sv = SlabVerifier::new(
+        layout.clone(),
+        &proof.opening.commitment,
+        target,
+        &stmt_bytes,
+        &mut t,
+    )
+    .map_err(|e| GapNftError::Verify(format!("slab verifier init: {e:?}")))?;
 
-    sv.run(&batch_co, &proof.batch_logic, &mut t)
-        .map_err(|e| GapNftError::Verify(format!("batch: {e:?}")))?;
-    sv.run(&step_co, &proof.merkle_step, &mut t)
-        .map_err(|e| GapNftError::Verify(format!("step: {e:?}")))?;
-    sv.run(&leaf_k_co, &proof.leaf_keccak, &mut t)
-        .map_err(|e| GapNftError::Verify(format!("leaf_k: {e:?}")))?;
-    sv.run(&leaf_b_co, &proof.leaf_bridge, &mut t)
-        .map_err(|e| GapNftError::Verify(format!("leaf_b: {e:?}")))?;
-    sv.run(&node_k_co, &proof.node_keccak, &mut t)
-        .map_err(|e| GapNftError::Verify(format!("node_k: {e:?}")))?;
-    sv.run(&node_b_co, &proof.node_bridge, &mut t)
-        .map_err(|e| GapNftError::Verify(format!("node_b: {e:?}")))?;
-    sv.run(&update_chan, &proof.update_chan, &mut t)
-        .map_err(|e| GapNftError::Verify(format!("update_chan: {e:?}")))?;
-    sv.run(&hash_chan, &proof.hash_chan, &mut t)
-        .map_err(|e| GapNftError::Verify(format!("hash_chan: {e:?}")))?;
+    plan.verify_coprocessors(&layout, "", &mut sv, &proof.co, &mut t)?;
     sv.run(&wiring, &proof.wiring, &mut t)
         .map_err(|e| GapNftError::Verify(format!("wiring: {e:?}")))?;
     sv.finish(&proof.opening.pcs, &mut t)
@@ -1505,15 +2001,24 @@ mod tests {
     fn single_insert_and_multi_insert_same_gap_four_nullifiers_verify_end_to_end() {
         let mut tree = SortedGapTree::new(4).unwrap();
         let genesis_root = tree.root();
+        let genesis_state = tree.state_digest();
+        assert_eq!(genesis_state, nft_state_digest(&genesis_root, 1));
+        assert_ne!(
+            genesis_state,
+            nft_state_digest(&genesis_root, 2),
+            "NftStateDigest must cryptographically bind next_free_idx"
+        );
 
         // 1. Single insert into genesis gap `(0, MAX)` -> splits into `(0, 1000)` and `(1000, MAX)`.
         let nf_first = digest50_from_u64(1000);
         let wit1 = tree.apply_batch(&[nf_first]).unwrap();
         assert_eq!(wit1.runs.len(), 1);
         assert_eq!(wit1.updates.len(), 2); // 1 in-place + 1 append
-        assert_eq!(wit1.statement.pre_root, genesis_root);
-        assert_eq!(wit1.statement.pre_next_free_idx, 1);
-        assert_eq!(wit1.statement.post_next_free_idx, 2);
+        assert_eq!(wit1.pre_root, genesis_root);
+        assert_eq!(wit1.pre_next_free_idx, 1);
+        assert_eq!(wit1.post_next_free_idx, 2);
+        assert_eq!(wit1.statement.pre_state_digest, genesis_state);
+        assert_eq!(wit1.statement.post_state_digest, tree.state_digest());
         assert!(tree.contains_nullifier(&nf_first));
 
         let proof1 = prove_batch_nullifier_insert(&wit1, BinTarget::Classical128, [0x11; 32]).unwrap();
@@ -1533,8 +2038,10 @@ mod tests {
         assert_eq!(wit4.runs[0].slot, 1);
         assert_eq!(wit4.runs[0].nullifiers.len(), 4);
         assert_eq!(wit4.updates.len(), 5, "1 in-place update + 4 monotonic tail appends");
-        assert_eq!(wit4.statement.pre_next_free_idx, 2);
-        assert_eq!(wit4.statement.post_next_free_idx, 6);
+        assert_eq!(wit4.pre_next_free_idx, 2);
+        assert_eq!(wit4.post_next_free_idx, 6);
+        assert_eq!(wit4.statement.pre_state_digest, wit1.statement.post_state_digest);
+        assert_eq!(wit4.statement.post_state_digest, tree.state_digest());
 
         // Verify post-state leaf table exact partition of (1000, MAX).
         assert_eq!(tree.leaf(1), GapLeaf { lo: nf_first, hi: batch4[0] });
@@ -1557,28 +2064,37 @@ mod tests {
         assert_eq!(wit_mr.runs[0].nullifiers.len(), 2);
         assert_eq!(wit_mr.runs[1].nullifiers.len(), 1);
         assert_eq!(wit_mr.updates.len(), 5); // 2 in-place + 3 appends
+        assert_eq!(wit_mr.statement.pre_state_digest, wit4.statement.post_state_digest);
+        assert_eq!(wit_mr.statement.post_state_digest, tree.state_digest());
         let proof_mr = prove_batch_nullifier_insert(&wit_mr, BinTarget::Classical128, [0x33; 32]).unwrap();
         verify_batch_nullifier_insert(&wit_mr.statement, &proof_mr, BinTarget::Classical128).unwrap();
 
-        // Wrong post_root rejected by verifier.
+        // Wrong post_state_digest (or mismatched next_free_idx) rejected by verifier.
         let mut wrong_stmt = wit4.statement.clone();
-        wrong_stmt.post_root[0] ^= 1;
+        wrong_stmt.post_state_digest[0] ^= 1;
         assert!(verify_batch_nullifier_insert(&wrong_stmt, &proof4, BinTarget::Classical128).is_err());
+
+        let mut wrong_idx_stmt = wit4.statement.clone();
+        wrong_idx_stmt.post_state_digest = nft_state_digest(&wit4.post_root, wit4.post_next_free_idx + 1);
+        assert!(
+            verify_batch_nullifier_insert(&wrong_idx_stmt, &proof4, BinTarget::Classical128).is_err(),
+            "forged next_free_idx inside post_state_digest MUST be rejected"
+        );
     }
 
     #[test]
-    fn adversarial_rejections_duplicate_already_spent_and_wide_bracket_forgery() {
+    fn adversarial_rejections_unconditional_hostile_prover_forgeries() {
         let mut tree = SortedGapTree::new(4).unwrap();
+        let n5 = digest50_from_u64(5);
         let n10 = digest50_from_u64(10);
         let n20 = digest50_from_u64(20);
         let n30 = digest50_from_u64(30);
         tree.apply_batch(&[n10, n30]).unwrap();
-        // Live leaves are now: slot 0 = (0, 10), slot 1 = (10, 30), slot 2 = (30, MAX).
+        // Live leaves are now: slot 0 = (0, 10), slot 1 = (10, 30), slot 2 = (30, MAX); next_free = 3.
 
-        // 1. Duplicate nullifier in-block (`nf_a == nf_b`) rejected by tree AND by circuit!
+        // 1. Duplicate nullifier in-block (`nf_a == nf_b`) rejected by tree AND unconditionally by verifier!
         assert_eq!(tree.apply_batch(&[n20, n20]), Err(GapNftError::DuplicateNullifier));
         {
-            // Forge a witness bypassing `SortedGapTree::group_runs` with duplicate `[20, 20]` inside `(10, 30)`.
             let mut fake_tree = tree.clone();
             let pre_root = fake_tree.root();
             let sib0 = fake_tree.merkle_path(1);
@@ -1599,12 +2115,14 @@ mod tests {
             let forged_wit = BatchInsertWitness {
                 statement: BatchInsertStatement {
                     depth: 4,
-                    pre_root,
-                    post_root,
-                    pre_next_free_idx: 3,
-                    post_next_free_idx: 5,
+                    pre_state_digest: nft_state_digest(&pre_root, 3),
+                    post_state_digest: nft_state_digest(&post_root, 5),
                     nullifiers: vec![n20, n20],
                 },
+                pre_root,
+                post_root,
+                pre_next_free_idx: 3,
+                post_next_free_idx: 5,
                 runs: vec![GapRun { slot: 1, pre_leaf: GapLeaf { lo: n10, hi: n30 }, nullifiers: vec![n20, n20] }],
                 updates: vec![
                     SlotUpdateWitness { idx: 1, old_leaf: GapLeaf { lo: n10, hi: n30 }, new_leaf: upd0_new, siblings: sib0, old_root: pre_root, new_root: r1 },
@@ -1614,17 +2132,17 @@ mod tests {
             };
             assert!(
                 prove_batch_nullifier_insert(&forged_wit, BinTarget::Classical128, [0x44; 32]).is_err(),
-                "duplicate nullifier in-block MUST fail batch_logic strict < check"
+                "duplicate nullifier in-block MUST fail honest batch_logic strict < check"
             );
-            if let Ok(hp) = prove_batch_nullifier_insert_inner(&forged_wit, BinTarget::Classical128, [0x44; 32], false) {
-                assert!(
-                    verify_batch_nullifier_insert(&forged_wit.statement, &hp, BinTarget::Classical128).is_err(),
-                    "hostile duplicate nullifier proof MUST be rejected by verifier"
-                );
-            }
+            let hp = prove_batch_nullifier_insert_inner(&forged_wit, BinTarget::Classical128, [0x44; 32], false)
+                .expect("hostile prover emits proof bypassing honest pre-checks");
+            assert!(
+                verify_batch_nullifier_insert(&forged_wit.statement, &hp, BinTarget::Classical128).is_err(),
+                "hostile duplicate nullifier proof MUST be unconditionally rejected by verifier"
+            );
         }
 
-        // 2. Already-spent nullifier (`nf == lo` or `nf == hi`) rejected by tree AND by circuit!
+        // 2. Already-spent nullifier (`nf == lo` or `nf == hi`) rejected unconditionally by verifier!
         assert_eq!(tree.apply_batch(&[n10]), Err(GapNftError::AlreadySpent));
         assert_eq!(tree.apply_batch(&[n30]), Err(GapNftError::AlreadySpent));
         for &(spent_nf, label) in &[(n10, "nf == lo"), (n30, "nf == hi")] {
@@ -1643,12 +2161,14 @@ mod tests {
             let forged_wit = BatchInsertWitness {
                 statement: BatchInsertStatement {
                     depth: 4,
-                    pre_root,
-                    post_root,
-                    pre_next_free_idx: 3,
-                    post_next_free_idx: 4,
+                    pre_state_digest: nft_state_digest(&pre_root, 3),
+                    post_state_digest: nft_state_digest(&post_root, 4),
                     nullifiers: vec![spent_nf],
                 },
+                pre_root,
+                post_root,
+                pre_next_free_idx: 3,
+                post_next_free_idx: 4,
                 runs: vec![GapRun { slot: 1, pre_leaf: GapLeaf { lo: n10, hi: n30 }, nullifiers: vec![spent_nf] }],
                 updates: vec![
                     SlotUpdateWitness { idx: 1, old_leaf: GapLeaf { lo: n10, hi: n30 }, new_leaf: upd0_new, siblings: sib0, old_root: pre_root, new_root: r1 },
@@ -1657,26 +2177,24 @@ mod tests {
             };
             assert!(
                 prove_batch_nullifier_insert(&forged_wit, BinTarget::Classical128, [0x45; 32]).is_err(),
-                "already-spent boundary ({label}) MUST be rejected by strict < check"
+                "already-spent boundary ({label}) MUST be rejected by honest strict < check"
             );
-            if let Ok(hp) = prove_batch_nullifier_insert_inner(&forged_wit, BinTarget::Classical128, [0x45; 32], false) {
-                assert!(
-                    verify_batch_nullifier_insert(&forged_wit.statement, &hp, BinTarget::Classical128).is_err(),
-                    "hostile already-spent boundary ({label}) proof MUST be rejected by verifier"
-                );
-            }
+            let hp = prove_batch_nullifier_insert_inner(&forged_wit, BinTarget::Classical128, [0x45; 32], false)
+                .expect("hostile prover emits proof bypassing honest pre-checks");
+            assert!(
+                verify_batch_nullifier_insert(&forged_wit.statement, &hp, BinTarget::Classical128).is_err(),
+                "hostile already-spent boundary ({label}) proof MUST be unconditionally rejected by verifier"
+            );
         }
 
         // 3. Wide-bracket non-adjacent gap forgery: try to re-spend `n10` by pretending slot 0 holds
-        //    non-adjacent wide gap `(KEY_MIN, n30)` instead of `(KEY_MIN, n10)`!
-        //    `batch_logic` ordering `0 < 10 < 30` PASSES, so ONLY the Merkle authentication path
-        //    (`merkle_step` + `KeccakSponge1BlockCo` + `ChannelCo`) catches the forgery!
+        //    non-adjacent wide gap `(KEY_MIN, n30)` instead of `(KEY_MIN, n10)`.
+        //    `batch_logic` ordering `0 < 10 < 30` passes, so ONLY Merkle auth catches the forgery!
         {
             let pre_root = tree.root();
             let wide_fake_leaf = GapLeaf { lo: KEY_MIN, hi: n30 };
             let sib0 = tree.merkle_path(0);
             let upd0_new = GapLeaf { lo: KEY_MIN, hi: n10 };
-            // Compute the post-root as if slot 0 became `(0, 10)` and slot 3 became `(10, 30)`:
             let mut fake_tree = tree.clone();
             fake_tree.leaves[0] = upd0_new;
             fake_tree.write_node_path(0, upd0_new.hash());
@@ -1690,12 +2208,14 @@ mod tests {
             let forged_wide = BatchInsertWitness {
                 statement: BatchInsertStatement {
                     depth: 4,
-                    pre_root,
-                    post_root,
-                    pre_next_free_idx: 3,
-                    post_next_free_idx: 4,
+                    pre_state_digest: nft_state_digest(&pre_root, 3),
+                    post_state_digest: nft_state_digest(&post_root, 4),
                     nullifiers: vec![n10],
                 },
+                pre_root,
+                post_root,
+                pre_next_free_idx: 3,
+                post_next_free_idx: 4,
                 runs: vec![GapRun { slot: 0, pre_leaf: wide_fake_leaf, nullifiers: vec![n10] }],
                 updates: vec![
                     SlotUpdateWitness { idx: 0, old_leaf: wide_fake_leaf, new_leaf: upd0_new, siblings: sib0, old_root: pre_root, new_root: r1 },
@@ -1706,17 +2226,131 @@ mod tests {
                 prove_batch_nullifier_insert(&forged_wide, BinTarget::Classical128, [0x46; 32]).is_err(),
                 "wide-bracket non-adjacent gap forgery MUST be rejected by honest prover check"
             );
-            // Even when a hostile prover bypasses local `eval_check` and emits a full `dsig-slab` proof,
-            // `verify_batch_nullifier_insert` MUST reject it!
-            if let Ok(hostile_proof) =
+            let hostile_proof =
                 prove_batch_nullifier_insert_inner(&forged_wide, BinTarget::Classical128, [0x47; 32], false)
-            {
-                assert!(
-                    verify_batch_nullifier_insert(&forged_wide.statement, &hostile_proof, BinTarget::Classical128)
-                        .is_err(),
-                    "hostile wide-bracket non-adjacent gap proof MUST be rejected by verifier"
-                );
-            }
+                    .expect("hostile prover emits proof bypassing honest pre-checks");
+            assert!(
+                verify_batch_nullifier_insert(&forged_wide.statement, &hostile_proof, BinTarget::Classical128)
+                    .is_err(),
+                "hostile wide-bracket non-adjacent gap proof MUST be unconditionally rejected by verifier"
+            );
+        }
+
+        // 4. Multi-run cross-gap boundary forgery (`hi_{r-1} > lo_r`):
+        //    Run 0 splits slot 1 `(10, 30)` with `n20`, and Run 1 splits slot 0 `(0, 10)` with `n5`.
+        //    Every individual Merkle proof and per-run ordering (`10 < 20 < 30`, `0 < 5 < 10`) is
+        //    valid, so ONLY the cross-run invariant `hi_0 <= lo_1` (`30 <= 0` false!) catches it!
+        {
+            let mut fake_tree = tree.clone();
+            let pre_root = fake_tree.root();
+            // Run 0: slot 1 `(10, 30) -> (10, 20)` + append slot 3 `(20, 30)`.
+            let sib0 = fake_tree.merkle_path(1);
+            let upd0_new = GapLeaf { lo: n10, hi: n20 };
+            fake_tree.leaves[1] = upd0_new;
+            fake_tree.write_node_path(1, upd0_new.hash());
+            let r1 = fake_tree.root();
+            let sib1 = fake_tree.merkle_path(3);
+            let upd1_new = GapLeaf { lo: n20, hi: n30 };
+            fake_tree.leaves.push(upd1_new);
+            fake_tree.write_node_path(3, upd1_new.hash());
+            let r2 = fake_tree.root();
+            // Run 1: slot 0 `(0, 10) -> (0, 5)` + append slot 4 `(5, 10)` (violates `hi_0 = 30 <= lo_1 = 0`!).
+            let sib2 = fake_tree.merkle_path(0);
+            let upd2_new = GapLeaf { lo: KEY_MIN, hi: n5 };
+            fake_tree.leaves[0] = upd2_new;
+            fake_tree.write_node_path(0, upd2_new.hash());
+            let r3 = fake_tree.root();
+            let sib3 = fake_tree.merkle_path(4);
+            let upd3_new = GapLeaf { lo: n5, hi: n10 };
+            fake_tree.leaves.push(upd3_new);
+            fake_tree.write_node_path(4, upd3_new.hash());
+            let post_root = fake_tree.root();
+
+            let forged_cross_gap = BatchInsertWitness {
+                statement: BatchInsertStatement {
+                    depth: 4,
+                    pre_state_digest: nft_state_digest(&pre_root, 3),
+                    post_state_digest: nft_state_digest(&post_root, 5),
+                    nullifiers: vec![n20, n5],
+                },
+                pre_root,
+                post_root,
+                pre_next_free_idx: 3,
+                post_next_free_idx: 5,
+                runs: vec![
+                    GapRun { slot: 1, pre_leaf: GapLeaf { lo: n10, hi: n30 }, nullifiers: vec![n20] },
+                    GapRun { slot: 0, pre_leaf: GapLeaf { lo: KEY_MIN, hi: n10 }, nullifiers: vec![n5] },
+                ],
+                updates: vec![
+                    SlotUpdateWitness { idx: 1, old_leaf: GapLeaf { lo: n10, hi: n30 }, new_leaf: upd0_new, siblings: sib0, old_root: pre_root, new_root: r1 },
+                    SlotUpdateWitness { idx: 3, old_leaf: GapLeaf::EMPTY, new_leaf: upd1_new, siblings: sib1, old_root: r1, new_root: r2 },
+                    SlotUpdateWitness { idx: 0, old_leaf: GapLeaf { lo: KEY_MIN, hi: n10 }, new_leaf: upd2_new, siblings: sib2, old_root: r2, new_root: r3 },
+                    SlotUpdateWitness { idx: 4, old_leaf: GapLeaf::EMPTY, new_leaf: upd3_new, siblings: sib3, old_root: r3, new_root: post_root },
+                ],
+            };
+            assert!(
+                prove_batch_nullifier_insert(&forged_cross_gap, BinTarget::Classical128, [0x48; 32]).is_err(),
+                "multi-run cross-gap boundary forgery (hi_0 > lo_1) MUST fail honest prover check"
+            );
+            let hp = prove_batch_nullifier_insert_inner(
+                &forged_cross_gap,
+                BinTarget::Classical128,
+                [0x48; 32],
+                false,
+            )
+            .expect("hostile prover emits proof bypassing honest pre-checks");
+            assert!(
+                verify_batch_nullifier_insert(&forged_cross_gap.statement, &hp, BinTarget::Classical128).is_err(),
+                "hostile multi-run cross-gap boundary forgery (hi_0 > lo_1) MUST be unconditionally rejected by verifier"
+            );
+        }
+
+        // 5. Forged `next_free_idx` smuggling against honest `NftStateDigest` commitment:
+        //    prover claims honest `pre_state_digest = NftStateDigest(pre_root, 3)` while feeding
+        //    forged witness `pre_next_free_idx = 4` (e.g. attempting to skip/corrupt monotonic tail).
+        //    Caught unconditionally by `state_keccak` + `Wiring`!
+        {
+            let mut honest_tree = tree.clone();
+            let honest_wit = honest_tree.apply_batch(&[n20]).unwrap();
+            let mut forged_idx_wit = honest_wit.clone();
+            // Claim `pre_next_free_idx = 4` -> `post_next_free_idx = 5` in witness while statement
+            // still commits to the honest `pre_state_digest = NftStateDigest(pre_root, 3)`.
+            let mut fake_tree = tree.clone();
+            let pre_root = fake_tree.root();
+            let sib0 = fake_tree.merkle_path(1);
+            let upd0_new = GapLeaf { lo: n10, hi: n20 };
+            fake_tree.leaves[1] = upd0_new;
+            fake_tree.write_node_path(1, upd0_new.hash());
+            let r1 = fake_tree.root();
+            let sib1 = fake_tree.merkle_path(4);
+            let upd1_new = GapLeaf { lo: n20, hi: n30 };
+            fake_tree.write_node_path(4, upd1_new.hash());
+            let post_root = fake_tree.root();
+            forged_idx_wit.pre_root = pre_root;
+            forged_idx_wit.post_root = post_root;
+            forged_idx_wit.pre_next_free_idx = 4;
+            forged_idx_wit.post_next_free_idx = 5;
+            forged_idx_wit.statement.pre_state_digest = nft_state_digest(&pre_root, 3);
+            forged_idx_wit.statement.post_state_digest = nft_state_digest(&post_root, 5);
+            forged_idx_wit.updates = vec![
+                SlotUpdateWitness { idx: 1, old_leaf: GapLeaf { lo: n10, hi: n30 }, new_leaf: upd0_new, siblings: sib0, old_root: pre_root, new_root: r1 },
+                SlotUpdateWitness { idx: 4, old_leaf: GapLeaf::EMPTY, new_leaf: upd1_new, siblings: sib1, old_root: r1, new_root: post_root },
+            ];
+            assert!(
+                prove_batch_nullifier_insert(&forged_idx_wit, BinTarget::Classical128, [0x49; 32]).is_err(),
+                "forged pre_next_free_idx against honest pre_state_digest MUST fail honest check"
+            );
+            let hp = prove_batch_nullifier_insert_inner(
+                &forged_idx_wit,
+                BinTarget::Classical128,
+                [0x49; 32],
+                false,
+            )
+            .expect("hostile prover emits proof bypassing honest pre-checks");
+            assert!(
+                verify_batch_nullifier_insert(&forged_idx_wit.statement, &hp, BinTarget::Classical128).is_err(),
+                "hostile forged next_free_idx proof MUST be unconditionally rejected by verifier"
+            );
         }
     }
 }

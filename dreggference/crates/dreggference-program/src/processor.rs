@@ -991,6 +991,9 @@ fn slash_operator_bond_indexed_inner(
         return Err(err(DreggError::MintMismatch));
     }
     let challenger_pk = *accounts[challenger_idx].address().as_array();
+    if use_ed448_split && &challenger_pk == expected_offender {
+        return Err(err(DreggError::OffenderCannotSelfChallenge));
+    }
     let tok_prog_addr = accounts[token_2022_idx].address().clone();
     verify_token_account(
         &accounts[challenger_dregg_idx],

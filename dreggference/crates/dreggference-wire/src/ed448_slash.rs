@@ -33,8 +33,14 @@ use dregg_id::x448::X448_LEN;
 
 /// `[SEED_NODE_ID, operator]`: the operator's on-chain `Ed448` / `X448` / PQ identity.
 pub const SEED_NODE_ID: &[u8] = b"nodeid";
-/// `[SEED_ED448_JOB, job_digest]`: temporary exclusive resumable verification job.
+/// `[SEED_ED448_JOB, job_digest, owner]`: temporary per-owner resumable verification job
+/// (`owner = operator` for PoP jobs, `owner = challenger` for fraud jobs). Scoping each job PDA by
+/// `owner` prevents `OPEN` slot-squatting while `[SEED_OPSLASH, operator, digest]` still enforces
+/// at-most-once slashing per `(operator, digest)`.
 pub const SEED_ED448_JOB: &[u8] = b"ed448job";
+/// `[SEED_SLASH_BURN_SINK]`: unspendable program-derived burn sink PDA. No instruction ever debits
+/// this account, so challenger anti-grief bonds forfeited on `REJECTED` are permanently burned.
+pub const SEED_SLASH_BURN_SINK: &[u8] = b"slash_burn";
 /// Discriminator of [`OperatorNodeIdentity`].
 pub const NODE_ID_DISC: [u8; 8] = *b"DRGNDID1";
 /// Discriminator of [`Ed448Job`].
@@ -53,8 +59,9 @@ pub const DEFAULT_STEP_UNITS: u16 = 56;
 /// Hard cap on a caller-chosen `STEP` budget.
 pub const MAX_STEP_UNITS: u16 = 64;
 /// Minimum anti-grief challenger bond (lamports, `0.05 SOL`) escrowed in `Ed448Job` on
-/// `OPEN_ED448_FRAUD_SLASH`. Returned to the challenger on `ACCEPTED`; forfeited to the accused
-/// operator on `REJECTED` so false-accusation bond-pinning griefs are strictly unprofitable.
+/// `OPEN_ED448_FRAUD_SLASH`. Returned to the challenger on `ACCEPTED`; forfeited to the
+/// unspendable `[SEED_SLASH_BURN_SINK]` burn PDA on `REJECTED` so false-accusation griefs are
+/// strictly unprofitable and never enrich the accused operator.
 pub const MIN_CHALLENGER_SLASH_BOND: u64 = 50_000_000;
 
 /// Instruction opcodes (`22..=25`).
@@ -198,7 +205,7 @@ impl OperatorNodeIdentity {
     }
 }
 
-/// Temporary exclusive resumable verification job (`[SEED_ED448_JOB, digest]`, disc `DRGEDJB1`).
+/// Temporary per-owner resumable verification job (`[SEED_ED448_JOB, digest, owner]`, disc `DRGEDJB1`).
 ///
 /// Byte layout: `disc(8) | purpose(1) | state(1) | sig_index(1) | bump(1) | owner(32) |`
 /// `operator(32) | digest(32) | challenger_bond(8) | stmt_b(121) | sig_b(114) | cursor(ED448_VERIFY_CURSOR_LEN)`.
@@ -223,7 +230,9 @@ pub mod job {
 /// Account size of an [`Ed448Job`] PDA.
 pub const ED448_JOB_LEN: usize = job::LEN;
 
-/// Fixed header view of an `Ed448Job` account (the cursor is accessed in place).
+/// Fixed header view of an `Ed448Job` account (`[SEED_ED448_JOB, digest, owner]`; the cursor is
+/// accessed in place). On `REJECTED`, `challenger_bond` is permanently forfeited to the
+/// unspendable `[SEED_SLASH_BURN_SINK]` PDA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ed448Job {
     pub purpose: u8,

@@ -19,7 +19,7 @@ use dreggference_wire::ed448_slash::{
     pop_message, purpose, verify_comp_fault_witness, Ed448Job, OpenEd448FraudArgs,
     OperatorNodeIdentity, RegisterNodeIdArgs, COMP_FAULT_MAGIC, DEFAULT_STEP_UNITS, ED448_JOB_LEN,
     MAX_COMP_FAULT_WITNESS_LEN, MAX_STEP_UNITS, MIN_CHALLENGER_SLASH_BOND, POP_CONTEXT,
-    SEED_ED448_JOB, SEED_NODE_ID, SIGNED_STATEMENT_LEN,
+    SEED_ED448_JOB, SEED_NODE_ID, SEED_SLASH_BURN_SINK, SIGNED_STATEMENT_LEN,
 };
 use dreggference_wire::protocol::DreggError;
 use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
@@ -60,7 +60,7 @@ fn load_node_id(acc: &AccountView, program: &Address) -> Result<OperatorNodeIden
 fn load_job(acc: &AccountView, program: &Address) -> Result<Ed448Job, ProgramError> {
     require_program_owned(acc, program)?;
     let h = Ed448Job::read_header(&acc.try_borrow()?).ok_or(err(DreggError::Ed448JobInvalid))?;
-    if verify_pda(acc.address(), &[SEED_ED448_JOB, &h.digest], program)? != h.bump {
+    if verify_pda(acc.address(), &[SEED_ED448_JOB, &h.digest, &h.owner], program)? != h.bump {
         return Err(err(DreggError::InvalidPda));
     }
     Ok(h)
@@ -81,6 +81,7 @@ fn create_job(
         &[
             Seed::from(SEED_ED448_JOB),
             Seed::from(&header.digest[..]),
+            Seed::from(&header.owner[..]),
             Seed::from(&bump_s),
         ],
     )?;
@@ -116,7 +117,7 @@ pub(crate) fn register_node_id(
         return Err(err(DreggError::NodeIdentityInvalid));
     }
     let digest = pop_job_digest(sha256, &op);
-    let job_bump = verify_pda(accounts[3].address(), &[SEED_ED448_JOB, &digest], program)?;
+    let job_bump = verify_pda(accounts[3].address(), &[SEED_ED448_JOB, &digest, &op], program)?;
 
     let pk = Ed448VerifyingKey(args.ed448_pk);
     let identity = OperatorNodeIdentity {
@@ -195,7 +196,7 @@ fn begin_pop_cursor(
 /// `WITHDRAW_UNBOND`), synchronously validates canonical Ed448 `R` decompression and `S < L` on
 /// every supplied signature before opening the job, and escrows [`MIN_CHALLENGER_SLASH_BOND`]
 /// lamports from `challenger` into `ed448_job_pda`; `FINALIZE` returns the bond on `ACCEPTED` or
-/// forfeits it to the accused operator on `REJECTED`.
+/// forfeits it to the unspendable `[SEED_SLASH_BURN_SINK]` burn PDA on `REJECTED`.
 #[inline(never)]
 pub(crate) fn open_fraud(
     program: &Address,
@@ -239,9 +240,15 @@ pub(crate) fn open_fraud(
     if challenger == bond.operator {
         return Err(err(DreggError::OffenderCannotSelfChallenge));
     }
-    // Exclusive digest-seeded job PDA (`[SEED_ED448_JOB, digest]`): the first valid `OPEN` tx
-    // locks the sole dispute slot for `digest` so no parallel sybil job can race STEP/FINALIZE.
-    let job_bump = verify_pda(accounts[3].address(), &[SEED_ED448_JOB, &digest], program)?;
+    // Per-challenger job PDA (`[SEED_ED448_JOB, digest, challenger]`): prevents a sybil from
+    // squatting on `digest` with a forged job to block an honest challenger from opening in
+    // parallel, while `opslash_pda([SEED_OPSLASH, operator, digest])` still enforces at-most-once
+    // slashing per `(operator, digest)`.
+    let job_bump = verify_pda(
+        accounts[3].address(),
+        &[SEED_ED448_JOB, &digest, &challenger],
+        program,
+    )?;
     if accounts[3].data_len() != 0 {
         return Err(err(DreggError::AlreadyInitialized));
     }
@@ -448,12 +455,12 @@ fn begin_second(data: &mut [u8], pk: &Ed448VerifyingKey) -> ProgramResult {
 /// `2: challenger_wallet(w) | 3: config(w) | 4: registry(w) | 5: offender_bond(w) |`
 /// `6: offender_vault(w) | 7: challenger_dregg(w) | 8: treasury_dregg(w) | 9: dregg_mint(ro) |`
 /// `10: token_2022_program(ro) | 11: opslash_pda(w) | 12: system_program(ro) |`
-/// `13: offender_wallet(w)`.
+/// `13: slash_burn_sink(w)`.
 /// Accepted (and not already slashed for this digest): writes the `opslash` replay marker,
 /// slashes `$DREGG` from the operator vault to challenger + treasury, and returns the challenger's
 /// anti-grief bond + rent. Rejected: no `$DREGG` slash, and the challenger's anti-grief bond is
-/// forfeited to `offender_wallet` (with remaining rent returned to `challenger_wallet`). In every
-/// outcome the bond's dispute pin is released and the job PDA is closed.
+/// permanently burned to `slash_burn_sink` (with remaining rent returned to `challenger_wallet`).
+/// In every outcome the bond's dispute pin is released and the job PDA is closed.
 #[inline(never)]
 pub(crate) fn finalize(
     program: &Address,
@@ -516,7 +523,10 @@ fn finalize_fraud(
     if accounts[2].address().as_array() != &header.owner {
         return Err(err(DreggError::Unauthorized));
     }
-    if accounts[13].address().as_array() != &header.operator {
+    verify_pda(accounts[13].address(), &[SEED_SLASH_BURN_SINK], program)?;
+    if accounts[13].address().as_array() == &header.operator
+        || accounts[13].address().as_array() == &header.owner
+    {
         return Err(err(DreggError::Unauthorized));
     }
     if header.owner == header.operator {

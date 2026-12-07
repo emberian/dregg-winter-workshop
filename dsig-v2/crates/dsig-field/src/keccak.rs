@@ -272,8 +272,10 @@ pub const DOMAIN_DESCRIPTOR_IR_CACHE: u8 = 0x25;
 pub const DOMAIN_CONDENSER_RECEIPT: u8 = 0x26;
 /// Deterministic seeded one-hot garbled-table labels and canary commitments.
 pub const DOMAIN_SEEDED_GARBLE: u8 = 0x27;
+/// Sorted-Gap Nullifier Tree state digest (`TurboSHAKE256("NFT_STATE_V1" || merkle_root_50 || next_free_idx_le8)`).
+pub const DOMAIN_NFT_STATE: u8 = 0x28;
 /// The registry, for the distinctness test.
-pub const DOMAINS: [u8; 14] = [
+pub const DOMAINS: [u8; 15] = [
     DOMAIN_LEAF,
     DOMAIN_NODE,
     DOMAIN_TRANSCRIPT,
@@ -288,6 +290,7 @@ pub const DOMAINS: [u8; 14] = [
     DOMAIN_DESCRIPTOR_IR_CACHE,
     DOMAIN_CONDENSER_RECEIPT,
     DOMAIN_SEEDED_GARBLE,
+    DOMAIN_NFT_STATE,
 ];
 
 /// A Merkle leaf: `TurboSHAKE256(data, DOMAIN_LEAF, 50)`.
