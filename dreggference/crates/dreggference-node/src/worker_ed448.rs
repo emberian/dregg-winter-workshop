@@ -985,6 +985,17 @@ impl WorkerEd448Signer {
         self.insert_record(receipt.channel, receipt.seq, rec);
         Ok(sig)
     }
+
+    /// Atomically sign a [`WorkerStreamReceipt`] (`DRGCHN/SATTS/v1`) AND its crash-persistent
+    /// anti-equivocation `CorruptStreamColumn` commitment (`DRGSLSH1`) under this signer's key.
+    pub fn sign_receipt_and_commitment(
+        &mut self,
+        receipt: WorkerStreamReceipt,
+    ) -> Result<(WorkerStreamReceipt, Ed448Signature), WorkerSignerError> {
+        let signed_receipt = receipt.sign(&self.sk);
+        let commit_sig = self.sign_commitment(&signed_receipt)?;
+        Ok((signed_receipt, commit_sig))
+    }
 }
 
 #[cfg(test)]

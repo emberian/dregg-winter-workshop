@@ -40,36 +40,42 @@ use bonsai_model::{
 use dark_3pc_core::mpc::ring::linear::Codes;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    default_packed_block_cols, ksk_upload_dispute58_root, pack_bits, unpack_bits,
-    DirectStreamSketch, KskUpload, PackedDirectStreamSketch, PackedPrestagedMask,
-    PackedStreamResponse, PackedStreamServerLayer, PrestagedMask, StreamLayerParams,
+    default_packed_block_cols, ksk_upload_dispute58_root, pack_bits, packed_h_matrix_roots_ntt,
+    unpack_bits, DirectStreamSketch, KskUpload, PackedDirectStreamSketch, PackedPrestagedMask,
+    PackedStreamLayerParams, PackedStreamServerLayer, PrestagedMask, StreamLayerParams,
     StreamMaskPublic, StreamParams, StreamQuery, StreamReject, StreamResponse, StreamServerLayer,
     StreamSession, WorkerReceipt, WORKER_MANIFEST_DOMAIN, WORKER_RECEIPT_WIRE_BYTES, Q_STREAM,
 };
+#[cfg(test)]
+use dark_pouw::stream_reinspire::PackedStreamResponse;
 use dark_pouw::xof::{ds, Digest, SeedSource, Ts};
 use dregg_id::ed448::{
-    Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN,
+    Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN,
 };
-use dreggference_wire::col_dispute::dispute58::CaseKind;
+use dreggference_wire::col_dispute::dispute58::host::build_w_mat_tree_from_ptq1_tiles;
+use dreggference_wire::col_dispute::dispute58::{CaseKind, ScaleMode};
 use dreggference_wire::tab_voucher::{
     CheckpointedTabPayer, Digest32 as TabDigest32, TabTickFrame, TabTickVerifier, TabTickVoucher,
     DEFAULT_MAX_STEP_TICKS,
 };
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature as Ed25519Signature, SigningKey, VerifyingKey as Ed25519VerifyingKey};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use solana_address::Address;
 
+use crate::binwire::{PayTabTickBinResp, QueryPackedCompactBinReq};
+use crate::channel::hex_decode_fixed;
 use crate::gguf_import::{
-    quantize_activations_absmax, quantize_ptq1_columns,
-    recombine_balanced_radix_i128, split_balanced_radix_i8, GgufHeader, PrismHadamardMeta,
-    QuantizedActivations, ScaleQuantMode,
+    quantize_activations_absmax, quantize_ptq1_columns, recombine_balanced_radix_i128,
+    split_balanced_radix_i8, transcode_tensor, GgufHeader, PrismHadamardMeta, QuantizedActivations,
+    ScaleQuantMode,
 };
-use crate::http_node::STREAM_CRS;
-use crate::inference::{InferenceError, SecurityTier};
+use crate::http_node::{HttpWorkerClient, STREAM_CRS};
+use crate::inference::{InferenceError, Ptq1MatrixWorker, SecurityTier};
 use crate::stream_dispute::{
-    produce_signed_stream_receipt, Dispute58CourtOutcome, PendingDispute58Evidence,
+    packed_row_open_statement, produce_signed_stream_receipt, Dispute58CourtOutcome,
+    PackedModelCommitments, PendingDispute58Evidence, PendingPackedDispute58Evidence,
     SignedStreamQueryAuth, SignedStreamReceipt, StreamDisputeChallenger, StreamModelCommitments,
     StreamWorkerDefense, WorkerCourtStrategy,
 };
@@ -3123,6 +3129,7 @@ impl InProcessStreamReinsPireBackend {
 
                 self.stats.stream_queries += 1;
                 self.stats.packed_queries += 1;
+                #[cfg(test)]
                 let query_index = self.stats.stream_queries;
                 #[cfg(test)]
                 let active_fault = self
@@ -3145,6 +3152,7 @@ impl InProcessStreamReinsPireBackend {
                     let (query, pending) =
                         st.session.query_packed_rows_i16(plp, chunk_slice, active_rows)?;
                     self.stats.query_bytes += query.wire_bytes();
+                    #[allow(unused_mut)]
                     let (mut resp, _record) = prep
                         .server
                         .apply_prestaged_scan(&prep.int_weight, &query, &pre)
@@ -3202,6 +3210,7 @@ impl InProcessStreamReinsPireBackend {
                     let (query, pending) =
                         sess.query_packed_rows_i16(plp, chunk_slice, active_rows)?;
                     self.stats.query_bytes += query.wire_bytes();
+                    #[allow(unused_mut)]
                     let (mut resp, _record, _mask) = prep
                         .server
                         .respond_packed_rows(&prep.int_weight, &query, &sess.upload()[0])
@@ -4041,12 +4050,223 @@ struct RegisteredTcpLayer {
     group_manifest_root: [u8; 32],
 }
 
-/// TCP client backend speaking the exact `DPW1` binary protocol to `llama-dark-pouw-worker`.
-///
-/// Every query verifies BOTH the strict Ed448 [`WorkerReceipt`] (`315 B`: pinned `57 B` worker
-/// pubkey, `query_sha256`, `b_star_sha256`, `layer_idx`, `114 B` RFC 8032 Ed448 sig) AND the
-/// pre-decrypt [`DirectStreamSketch`] before reading any secret key material (`sk_reads == 0` on
-/// tamper!).
+/// Convert a slice of Bonsai `PTQ1_0` projection weights into transcoded [`Ptq1MatrixWorker`]s
+/// matching `ColMaxNorm7` integer weights bit-for-bit, ready to host on [`crate::http_node::WorkerHttpServer`].
+pub fn ptq1_workers_from_bonsai_weights(
+    weights: &[&BonsaiPtq1Weight],
+) -> Result<Vec<Ptq1MatrixWorker>, InferenceError> {
+    weights
+        .par_iter()
+        .map(|w| {
+            let (tiles, _stats) = transcode_tensor(&w.raw_blocks, w.k, w.n)?;
+            Ptq1MatrixWorker::new_with_k(1, w.k as u32, w.n as u32)?.with_weight_tiles(tiles)
+        })
+        .collect()
+}
+
+/// Client-side post-quantum `Tab` / `PayWord` micropayment payer streaming `108 B`
+/// [`TabTickFrame`] (`DTIK0001`) frames over pooled `DRGBIN01` sockets (`OP_PAY_TAB_TICK`)
+/// strictly AFTER pre-decrypt [`PackedDirectStreamSketch`] verification succeeds.
+pub struct DrgBinTabPayer {
+    payer: CheckpointedTabPayer,
+    unit_price: u64,
+    sent_ticks: u32,
+    server_confirmed_ticks: u32,
+    blocked_on_tamper: u32,
+    last_tick: Option<TabTickFrame>,
+    last_ack: Option<PayTabTickBinResp>,
+}
+
+impl DrgBinTabPayer {
+    /// Construct a paired `(client_payer, server_verifier)` sharing `(tab_id, allowance_id, chain_id, pay_root)`
+    /// with zero shared mutable state between client and remote TCP worker.
+    pub fn new(
+        tab_id: TabDigest32,
+        allowance_id: TabDigest32,
+        chain_id: TabDigest32,
+        max_ticks: u32,
+        unit_price: u64,
+        pay_seed: TabDigest32,
+    ) -> Result<(Self, TabTickVerifier), InferenceError> {
+        let (payer, pay_root) =
+            CheckpointedTabPayer::new(tab_id, allowance_id, chain_id, max_ticks, pay_seed)
+                .map_err(|e| engine_err(format!("DrgBinTabPayer init failed: {e}")))?;
+        let verifier = TabTickVerifier::new(
+            tab_id,
+            allowance_id,
+            chain_id,
+            pay_root,
+            max_ticks,
+            unit_price,
+            DEFAULT_MAX_STEP_TICKS,
+        )
+        .map_err(|e| engine_err(format!("DrgBinTabPayer verifier init failed: {e}")))?;
+        Ok((
+            Self {
+                payer,
+                unit_price,
+                sent_ticks: 0,
+                server_confirmed_ticks: 0,
+                blocked_on_tamper: 0,
+                last_tick: None,
+                last_ack: None,
+            },
+            verifier,
+        ))
+    }
+
+    /// Construct a fresh OS-CSPRNG seeded `(client_payer, server_verifier)` pair.
+    pub fn ephemeral_os_seeded(
+        max_ticks: u32,
+        unit_price: u64,
+    ) -> Result<(Self, TabTickVerifier), InferenceError> {
+        let entropy = SeedSource::OsEntropy;
+        let tab_id = entropy.draw(b"dreggference/drgbin-tab/tab-id");
+        let allowance_id = entropy.draw(b"dreggference/drgbin-tab/allowance-id");
+        let chain_id = entropy.draw(b"dreggference/drgbin-tab/chain-id");
+        let pay_seed = entropy.draw(b"dreggference/drgbin-tab/pay-seed");
+        Self::new(tab_id, allowance_id, chain_id, max_ticks, unit_price, pay_seed)
+    }
+
+    #[inline]
+    pub fn tab_id(&self) -> TabDigest32 {
+        self.payer.tab_id()
+    }
+
+    #[inline]
+    pub fn allowance_id(&self) -> TabDigest32 {
+        self.payer.allowance_id()
+    }
+
+    #[inline]
+    pub fn chain_id(&self) -> TabDigest32 {
+        self.payer.chain_id()
+    }
+
+    #[inline]
+    pub fn pay_root(&self) -> TabDigest32 {
+        self.payer.pay_root()
+    }
+
+    #[inline]
+    pub fn max_ticks(&self) -> u32 {
+        self.payer.max_ticks()
+    }
+
+    #[inline]
+    pub fn unit_price(&self) -> u64 {
+        self.unit_price
+    }
+
+    #[inline]
+    pub fn sent_ticks(&self) -> u32 {
+        self.sent_ticks
+    }
+
+    #[inline]
+    pub fn server_confirmed_ticks(&self) -> u32 {
+        self.server_confirmed_ticks
+    }
+
+    #[inline]
+    pub fn blocked_on_tamper(&self) -> u32 {
+        self.blocked_on_tamper
+    }
+
+    #[inline]
+    pub fn remaining_ticks(&self) -> u32 {
+        self.payer.remaining_ticks()
+    }
+
+    #[inline]
+    pub fn last_tick(&self) -> Option<TabTickFrame> {
+        self.last_tick
+    }
+
+    #[inline]
+    pub fn last_ack(&self) -> Option<PayTabTickBinResp> {
+        self.last_ack
+    }
+}
+
+/// Configuration for packed multi-row `DRGBIN01` TCP execution on [`TcpDarkPouwWorkerBackend`].
+pub struct DrgBinPackedConfig {
+    pub channel: [u8; 32],
+    pub user_pk: [u8; 32],
+    pub deposit_cap: u64,
+    pub fee_per_query: u64,
+    /// Solana `Dispute58` court program ID bound into worker's per-row `DRGD58OP1` open signatures.
+    pub court_id: Address,
+    /// Client Ed448 signing key for pre-execution `WorkerQueryAuth` (`291 B`).
+    pub client_ed448_sk: Ed448SigningKey,
+    pub current_slot: u64,
+    pub max_slot_skew: u64,
+    /// When `true`, also retain full [`PendingPackedDispute58Evidence`] for honest projections.
+    pub retain_honest_evidence: bool,
+}
+
+impl std::fmt::Debug for DrgBinPackedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrgBinPackedConfig")
+            .field("deposit_cap", &self.deposit_cap)
+            .field("fee_per_query", &self.fee_per_query)
+            .field("court_id", &self.court_id)
+            .field("current_slot", &self.current_slot)
+            .field("max_slot_skew", &self.max_slot_skew)
+            .field("retain_honest_evidence", &self.retain_honest_evidence)
+            .field("client_ed448_pk", &self.client_ed448_sk.verifying_key())
+            .finish()
+    }
+}
+
+struct RegisteredPackedDrgBinLayer {
+    matrix_idx: u16,
+    layer_id: u64,
+    col_scale: Vec<f32>,
+    plp: PackedStreamLayerParams,
+    mask_public: StreamMaskPublic,
+    sketch: PackedDirectStreamSketch,
+    w_mat_root: [u8; 32],
+    h_mat_roots_per_row: Vec<[u8; 32]>,
+}
+
+struct ActiveDrgBinPackedStep {
+    session_id: String,
+    packed_rows: usize,
+    session: StreamSession,
+    used_layers: HashSet<String>,
+}
+
+struct DrgBinTransportState {
+    client: HttpWorkerClient,
+    worker_ed25519_pk: [u8; 32],
+    model_id: u64,
+    num_layers: usize,
+    packed_cfg: DrgBinPackedConfig,
+    matrix_indices: HashMap<String, u16>,
+    next_matrix_idx: u16,
+    packed_layers: HashMap<(String, usize), RegisteredPackedDrgBinLayer>,
+    packed_commitments: HashMap<(String, usize), Arc<PackedModelCommitments>>,
+    active_packed_step: Option<ActiveDrgBinPackedStep>,
+    tab_payer: Option<DrgBinTabPayer>,
+    next_seq: u64,
+    next_packed_sid: u64,
+    pending_packed_disputes: Vec<PendingPackedDispute58Evidence>,
+    honest_packed_evidence: Vec<PendingPackedDispute58Evidence>,
+}
+
+enum TcpWorkerTransport {
+    Dpw1(TcpStream),
+    DrgBin(Box<DrgBinTransportState>),
+}
+
+/// TCP client backend supporting BOTH:
+/// - `DPW1` binary protocol (`connect` / `connect_pinned`) to `llama-dark-pouw-worker`, AND
+/// - Pooled `TCP_NODELAY` `DRGBIN01` packed multi-row protocol (`connect_drgbin`) to
+///   [`crate::http_node::WorkerHttpServer`] with single-KSK `OP_STAGE_PACKED_KSK`,
+///   `OP_QUERY_PACKED_COMPACT` (`WorkerEd448Signer` receipt + per-row `DRGD58OP1` open sigs),
+///   strict pre-decrypt [`PackedDirectStreamSketch`] verification (`sk_reads == 0` on tamper),
+///   and post-verify `108 B` `OP_PAY_TAB_TICK` (`DTIK0001`) PQ PayWord tick streaming!
 struct ActiveTcpWavefrontStep {
     sid: u64,
     rows: usize,
@@ -4057,7 +4277,7 @@ struct ActiveTcpWavefrontStep {
 
 pub struct TcpDarkPouwWorkerBackend {
     pub cfg: BonsaiRunConfig,
-    stream: TcpStream,
+    transport: TcpWorkerTransport,
     broken: bool,
     pub worker_info: DpwWorkerInfo,
     /// Optional client-pinned global manifest root (when `None`, strictly enforces the
@@ -4131,7 +4351,7 @@ impl TcpDarkPouwWorkerBackend {
         }
         Ok(Self {
             cfg,
-            stream,
+            transport: TcpWorkerTransport::Dpw1(stream),
             broken: false,
             worker_info: DpwWorkerInfo {
                 backend,
@@ -4151,17 +4371,350 @@ impl TcpDarkPouwWorkerBackend {
         })
     }
 
+    /// Connect to a remote `WorkerHttpServer` over a pooled `TCP_NODELAY` `DRGBIN01` socket for
+    /// multi-row packed `StreamReinsPIRe` (`OP_STAGE_PACKED_KSK`, `OP_QUERY_PACKED_COMPACT`) and
+    /// PQ PayWord tick streaming (`OP_PAY_TAB_TICK`), pinning BOTH the worker's `57 B` Ed448 key
+    /// AND its `32 B` Solana Ed25519 bond key.
+    pub fn connect_drgbin(
+        base_url_or_addr: &str,
+        cfg: BonsaiRunConfig,
+        expected_worker_ed448_pk: [u8; ED448_PUBLIC_KEY_LEN],
+        expected_worker_ed25519_pk: [u8; 32],
+        expected_manifest_root: Option<[u8; 32]>,
+        packed_cfg: DrgBinPackedConfig,
+    ) -> Result<Self, InferenceError> {
+        cfg.validate()?;
+        if cfg.packed_batch_rows == 0 {
+            return Err(engine_err(
+                "connect_drgbin requires cfg.packed_batch_rows >= 1 (use 4 or 8 for packed multi-row)",
+            ));
+        }
+        Ed448VerifyingKey::from_bytes(expected_worker_ed448_pk)
+            .map_err(|_| engine_err("pinned DRGBIN01 worker Ed448 pubkey is non-canonical"))?;
+        Ed25519VerifyingKey::from_bytes(&expected_worker_ed25519_pk)
+            .map_err(|_| engine_err("pinned DRGBIN01 worker Ed25519 pubkey is invalid"))?;
+        let client = HttpWorkerClient::new(base_url_or_addr);
+        let info = client
+            .info_bin()
+            .map_err(|e| engine_err(format!("DRGBIN01 OP_INFO failed: {e}")))?;
+        if !info.drgbin_enabled {
+            return Err(engine_err("remote worker does not advertise DRGBIN01 support"));
+        }
+        let advertised_ed448_hex = info.ed448_pubkey_hex.as_deref().ok_or_else(|| {
+            engine_err("DRGBIN01 worker has no persistent WorkerEd448Signer configured")
+        })?;
+        let advertised_ed448 = hex_decode_fixed::<ED448_PUBLIC_KEY_LEN>(advertised_ed448_hex)
+            .map_err(engine_err)?;
+        if advertised_ed448 != expected_worker_ed448_pk {
+            return Err(engine_err(
+                "DRGBIN01 worker Ed448 pubkey mismatch against pinned key",
+            ));
+        }
+        let advertised_ed25519: Address = info
+            .worker_pubkey
+            .parse()
+            .map_err(|e| engine_err(format!("DRGBIN01 worker_pubkey parse error: {e}")))?;
+        if advertised_ed25519.to_bytes() != expected_worker_ed25519_pk {
+            return Err(engine_err(
+                "DRGBIN01 worker Ed25519 pubkey mismatch against pinned key",
+            ));
+        }
+        let manifest_root = hex_decode_fixed::<32>(&info.weight_root_hex).map_err(engine_err)?;
+        if let Some(pin_root) = expected_manifest_root {
+            if manifest_root != pin_root {
+                return Err(engine_err(
+                    "DRGBIN01 worker manifest_root mismatch against client-pinned root",
+                ));
+            }
+        }
+        let drgbin = DrgBinTransportState {
+            client,
+            worker_ed25519_pk: expected_worker_ed25519_pk,
+            model_id: info.model_id,
+            num_layers: info.num_layers as usize,
+            packed_cfg,
+            matrix_indices: HashMap::new(),
+            next_matrix_idx: 0,
+            packed_layers: HashMap::new(),
+            packed_commitments: HashMap::new(),
+            active_packed_step: None,
+            tab_payer: None,
+            next_seq: 1,
+            next_packed_sid: 1,
+            pending_packed_disputes: Vec::new(),
+            honest_packed_evidence: Vec::new(),
+        };
+        Ok(Self {
+            cfg,
+            transport: TcpWorkerTransport::DrgBin(Box::new(drgbin)),
+            broken: false,
+            worker_info: DpwWorkerInfo {
+                backend: "drgbin01-packed".into(),
+                worker_pubkey: expected_worker_ed448_pk,
+                manifest_root,
+            },
+            expected_manifest_root,
+            registered: HashMap::new(),
+            commitments: HashMap::new(),
+            worker_auth_recorder: None,
+            active_step: None,
+            next_gid: 1,
+            next_sid: 1,
+            last_receipt_seq: 0,
+            last_receipt: None,
+            stats: BonsaiProjStats::default(),
+        })
+    }
+
+    /// Attach a client-side post-quantum `Tab` / `PayWord` [`DrgBinTabPayer`] to stream `108 B`
+    /// `TabTickFrame`s via `OP_PAY_TAB_TICK` strictly after pre-decrypt verification succeeds.
+    pub fn enable_drgbin_tab_payer(&mut self, payer: DrgBinTabPayer) -> Result<(), InferenceError> {
+        match &mut self.transport {
+            TcpWorkerTransport::DrgBin(st) => {
+                st.tab_payer = Some(payer);
+                Ok(())
+            }
+            TcpWorkerTransport::Dpw1(_) => Err(engine_err(
+                "enable_drgbin_tab_payer requires a DRGBIN01 connection (connect_drgbin)",
+            )),
+        }
+    }
+
+    pub fn drgbin_tab_payer(&self) -> Option<&DrgBinTabPayer> {
+        match &self.transport {
+            TcpWorkerTransport::DrgBin(st) => st.tab_payer.as_ref(),
+            TcpWorkerTransport::Dpw1(_) => None,
+        }
+    }
+
+    pub fn drgbin_tcp_connections_opened(&self) -> Option<u64> {
+        match &self.transport {
+            TcpWorkerTransport::DrgBin(st) => Some(st.client.tcp_connections_opened()),
+            TcpWorkerTransport::Dpw1(_) => None,
+        }
+    }
+
+    pub fn drgbin_bin_uplink_bytes(&self) -> Option<u64> {
+        match &self.transport {
+            TcpWorkerTransport::DrgBin(st) => Some(st.client.bin_uplink_bytes()),
+            TcpWorkerTransport::Dpw1(_) => None,
+        }
+    }
+
+    pub fn drgbin_bin_downlink_bytes(&self) -> Option<u64> {
+        match &self.transport {
+            TcpWorkerTransport::DrgBin(st) => Some(st.client.bin_downlink_bytes()),
+            TcpWorkerTransport::Dpw1(_) => None,
+        }
+    }
+
+    pub fn pending_packed_disputes(&self) -> &[PendingPackedDispute58Evidence] {
+        match &self.transport {
+            TcpWorkerTransport::DrgBin(st) => &st.pending_packed_disputes,
+            TcpWorkerTransport::Dpw1(_) => &[],
+        }
+    }
+
+    pub fn take_pending_packed_disputes(&mut self) -> Vec<PendingPackedDispute58Evidence> {
+        match &mut self.transport {
+            TcpWorkerTransport::DrgBin(st) => std::mem::take(&mut st.pending_packed_disputes),
+            TcpWorkerTransport::Dpw1(_) => Vec::new(),
+        }
+    }
+
+    pub fn honest_packed_evidence(&self) -> &[PendingPackedDispute58Evidence] {
+        match &self.transport {
+            TcpWorkerTransport::DrgBin(st) => &st.honest_packed_evidence,
+            TcpWorkerTransport::Dpw1(_) => &[],
+        }
+    }
+
+    /// Map ordered Bonsai projection weights onto `WorkerHttpServer` `matrix_idx = 0..weights.len()`.
+    pub fn register_drgbin_weights(
+        &mut self,
+        weights: &[&BonsaiPtq1Weight],
+    ) -> Result<(), InferenceError> {
+        let TcpWorkerTransport::DrgBin(ref mut st) = self.transport else {
+            return Err(engine_err("register_drgbin_weights requires connect_drgbin"));
+        };
+        if weights.len() > st.num_layers {
+            return Err(engine_err(format!(
+                "cannot register {} weights against DRGBIN01 worker with {} matrices",
+                weights.len(),
+                st.num_layers
+            )));
+        }
+        for (idx, w) in weights.iter().enumerate() {
+            let m_idx = u16::try_from(idx)
+                .map_err(|_| engine_err("matrix_idx overflows u16"))?;
+            st.matrix_indices.insert(w.name.clone(), m_idx);
+            st.next_matrix_idx = st.next_matrix_idx.max(m_idx.saturating_add(1));
+        }
+        Ok(())
+    }
+
+    /// Pre-setup `PackedStreamServerLayer`, `PackedDirectStreamSketch`, and trusted client-side
+    /// `(w_mat_root, h_mat_roots_per_row)` commitments in parallel across all `weights` for a
+    /// `DRGBIN01` packed connection.
+    pub fn prepare_packed_all_parallel(
+        &mut self,
+        weights: &[&BonsaiPtq1Weight],
+        packed_rows: usize,
+    ) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        let t0 = Instant::now();
+        let params = self.cfg.stream_params();
+        let crs = self.cfg.crs_seed;
+        let missing: Vec<(u16, &BonsaiPtq1Weight)> = {
+            let TcpWorkerTransport::DrgBin(ref mut st) = self.transport else {
+                return Err(engine_err(
+                    "TcpDarkPouwWorkerBackend::prepare_packed_all_parallel requires connect_drgbin",
+                ));
+            };
+            let mut seen = HashSet::new();
+            let mut list = Vec::new();
+            for &w in weights {
+                let m_idx = if let Some(&existing) = st.matrix_indices.get(&w.name) {
+                    existing
+                } else {
+                    let next = st.next_matrix_idx;
+                    if usize::from(next) >= st.num_layers {
+                        return Err(engine_err(format!(
+                            "weight '{}' matrix_idx {next} >= worker num_layers {}",
+                            w.name, st.num_layers
+                        )));
+                    }
+                    st.next_matrix_idx = next.saturating_add(1);
+                    st.matrix_indices.insert(w.name.clone(), next);
+                    next
+                };
+                if !st.packed_layers.contains_key(&(w.name.clone(), packed_rows))
+                    && seen.insert(w.name.as_str())
+                {
+                    list.push((m_idx, w));
+                }
+            }
+            list
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let built: Result<Vec<(String, RegisteredPackedDrgBinLayer)>, InferenceError> = missing
+            .into_par_iter()
+            .map(|(matrix_idx, w)| {
+                let layer_id = u64::from(matrix_idx);
+                let block_cols = default_packed_block_cols(params.n, w.k, packed_rows)
+                    .ok_or_else(|| {
+                        engine_err(format!(
+                            "invalid packed_rows {packed_rows} for ring {}",
+                            params.n
+                        ))
+                    })?;
+                let iw = w.to_col_max_norm7_int_weight()?;
+                let (server, mask_public) = PackedStreamServerLayer::setup(
+                    &params,
+                    &crs,
+                    layer_id,
+                    &iw,
+                    packed_rows,
+                    block_cols,
+                )?;
+                let sketch =
+                    PackedDirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+                let (tiles, _stats) = transcode_tensor(&w.raw_blocks, w.k, w.n)?;
+                let (w_mat_tree, _, _) =
+                    build_w_mat_tree_from_ptq1_tiles(&tiles, w.k, w.n, true)
+                        .ok_or_else(|| engine_err("failed to build Dispute58 W root"))?;
+                let h_mat_roots_per_row = packed_h_matrix_roots_ntt(
+                    &params,
+                    &crs,
+                    layer_id,
+                    &iw,
+                    packed_rows,
+                    block_cols,
+                )?;
+                Ok((
+                    w.name.clone(),
+                    RegisteredPackedDrgBinLayer {
+                        matrix_idx,
+                        layer_id,
+                        col_scale: iw.col_scale,
+                        plp: server.public,
+                        mask_public,
+                        sketch,
+                        w_mat_root: w_mat_tree.root(),
+                        h_mat_roots_per_row,
+                    },
+                ))
+            })
+            .collect();
+        if let TcpWorkerTransport::DrgBin(ref mut st) = self.transport {
+            for (name, layer) in built? {
+                st.packed_layers.insert((name, packed_rows), layer);
+            }
+        }
+        self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Build (and cache) full [`PackedModelCommitments`] (`W` + per-row `H'_{W, packed, 0..R}`)
+    /// for a `DRGBIN01` packed weight so [`crate::stream_dispute::PackedStreamDisputeChallenger`]
+    /// can pinpoint any corrupted `(row_slot, col)` and convict the worker on `Dispute58`.
+    pub fn packed_commitments_for(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        packed_rows: usize,
+    ) -> Result<Arc<PackedModelCommitments>, InferenceError> {
+        self.prepare_packed_all_parallel(&[weight], packed_rows)?;
+        let (layer_id, block_cols) = {
+            let TcpWorkerTransport::DrgBin(ref st) = self.transport else {
+                return Err(engine_err("packed_commitments_for requires connect_drgbin"));
+            };
+            let key = (weight.name.clone(), packed_rows);
+            if let Some(c) = st.packed_commitments.get(&key) {
+                return Ok(Arc::clone(c));
+            }
+            let reg = st.packed_layers.get(&key).expect("prepared above");
+            (reg.layer_id, reg.plp.block_cols)
+        };
+        let iw = weight.to_col_max_norm7_int_weight()?;
+        let params = self.cfg.stream_params();
+        let commits = PackedModelCommitments::from_bonsai_ptq1_packed(
+            &weight.raw_blocks,
+            weight.k,
+            weight.n,
+            &iw,
+            &params,
+            &self.cfg.crs_seed,
+            layer_id,
+            packed_rows,
+            block_cols,
+        )
+        .map_err(engine_err)?;
+        let arc = Arc::new(commits);
+        if let TcpWorkerTransport::DrgBin(ref mut st) = self.transport {
+            st.packed_commitments
+                .insert((weight.name.clone(), packed_rows), Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
     /// Configure TCP socket read/write timeouts so hung remote workers fail fast instead of stalling.
     pub fn set_io_timeout(&self, timeout: Option<Duration>) -> Result<(), InferenceError> {
-        self.stream.set_read_timeout(timeout)?;
-        self.stream.set_write_timeout(timeout)?;
-        Ok(())
+        match &self.transport {
+            TcpWorkerTransport::Dpw1(stream) => {
+                stream.set_read_timeout(timeout)?;
+                stream.set_write_timeout(timeout)?;
+                Ok(())
+            }
+            TcpWorkerTransport::DrgBin(_) => Ok(()),
+        }
     }
 
     fn ensure_connected(&self) -> Result<(), InferenceError> {
         if self.broken {
             return Err(engine_err(
-                "DPW1 TCP connection closed after prior transport or framing error",
+                "TCP connection closed after prior transport or framing error",
             ));
         }
         Ok(())
@@ -4170,12 +4723,20 @@ impl TcpDarkPouwWorkerBackend {
     fn mark_broken(&mut self) {
         self.broken = true;
         self.active_step = None;
-        let _ = self.stream.shutdown(Shutdown::Both);
+        if let TcpWorkerTransport::Dpw1(ref stream) = self.transport {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     fn write_frame_checked(&mut self, msg_type: u32, payload: &[u8]) -> Result<(), InferenceError> {
         self.ensure_connected()?;
-        if let Err(err) = dpw_write_frame(&mut self.stream, msg_type, payload) {
+        let res = match &mut self.transport {
+            TcpWorkerTransport::Dpw1(stream) => dpw_write_frame(stream, msg_type, payload),
+            TcpWorkerTransport::DrgBin(_) => {
+                return Err(engine_err("DPW1 frame attempted on DRGBIN01 transport"));
+            }
+        };
+        if let Err(err) = res {
             self.mark_broken();
             return Err(err);
         }
@@ -4184,13 +4745,445 @@ impl TcpDarkPouwWorkerBackend {
 
     fn read_frame_checked(&mut self, max_len: usize) -> Result<(u32, Vec<u8>), InferenceError> {
         self.ensure_connected()?;
-        match dpw_read_frame_bounded(&mut self.stream, max_len) {
+        let res = match &mut self.transport {
+            TcpWorkerTransport::Dpw1(stream) => dpw_read_frame_bounded(stream, max_len),
+            TcpWorkerTransport::DrgBin(_) => {
+                return Err(engine_err("DPW1 read attempted on DRGBIN01 transport"));
+            }
+        };
+        match res {
             Ok(v) => Ok(v),
             Err(err) => {
                 self.mark_broken();
                 Err(err)
             }
         }
+    }
+
+    fn begin_step_drgbin(&mut self, rows: usize) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let packed_rows = self.cfg.packed_batch_rows.max(1);
+        let params = self.cfg.stream_params();
+        let crs = self.cfg.crs_seed;
+        let t0 = Instant::now();
+        let session = StreamSession::new_single(&params, &crs, &SeedSource::OsEntropy)?;
+        let ksk_bytes = session.upload_bytes();
+        let TcpWorkerTransport::DrgBin(ref mut st) = self.transport else {
+            return Err(engine_err("begin_step_drgbin requires DRGBIN01 transport"));
+        };
+        let sid_num = st.next_packed_sid;
+        st.next_packed_sid = sid_num.saturating_add(1);
+        let session_id = format!("drgbin-packed-{sid_num}");
+        st.client
+            .stage_packed_ksk_bin(0, &session_id, packed_rows as u32, 0, &session.upload()[0])
+            .map_err(|e| engine_err(format!("DRGBIN01 OP_STAGE_PACKED_KSK failed: {e}")))?;
+        st.active_packed_step = Some(ActiveDrgBinPackedStep {
+            session_id,
+            packed_rows,
+            session,
+            used_layers: HashSet::new(),
+        });
+        self.stats.ksk_upload_bytes += ksk_bytes;
+        self.stats.prestage_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    fn project_rotated_drgbin_packed(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let packed_rows = self.cfg.packed_batch_rows.max(1);
+        self.prepare_packed_all_parallel(&[weight], packed_rows)?;
+        let t0 = Instant::now();
+        let params = self.cfg.stream_params();
+        let crs = self.cfg.crs_seed;
+
+        let (matrix_idx, layer_id, plp, w_mat_root, h_mat_roots_per_row) = {
+            let TcpWorkerTransport::DrgBin(ref st) = self.transport else {
+                return Err(engine_err("project_rotated_drgbin_packed requires DRGBIN01"));
+            };
+            let reg = st
+                .packed_layers
+                .get(&(weight.name.clone(), packed_rows))
+                .expect("prepared above");
+            (
+                reg.matrix_idx,
+                reg.layer_id,
+                reg.plp,
+                reg.w_mat_root,
+                reg.h_mat_roots_per_row.clone(),
+            )
+        };
+
+        // 1. Exact per-token symmetric absmax quantization + direct i16 limb fusion.
+        let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
+        let (lmax, n_limbs, base) = public_balanced_radix_plan_i16(&plp.base, qa.q_max)?;
+        let limbs_i16 = split_balanced_radix_i16(&qa.data, rows, weight.k, lmax, n_limbs, base)?;
+        let limb_stride = rows * weight.k;
+        let out_limb_stride = rows * weight.n;
+        let mut y_limbs = vec![0i64; n_limbs * out_limb_stride];
+        let mut reads_delta = 0u64;
+        let expected_worker_ed448 = self.worker_info.worker_pubkey;
+
+        for p_idx in 0..n_limbs {
+            let limb_data = &limbs_i16[p_idx * limb_stride..(p_idx + 1) * limb_stride];
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let active_rows = (rows - r0).min(packed_rows);
+                let chunk_slice = &limb_data[r0 * weight.k..(r0 + active_rows) * weight.k];
+                self.stats.stream_queries += 1;
+                self.stats.packed_queries += 1;
+                let query_index = self.stats.stream_queries;
+
+                let TcpWorkerTransport::DrgBin(ref mut st) = self.transport else {
+                    unreachable!("checked above");
+                };
+                let use_wavefront = p_idx == 0
+                    && r0 == 0
+                    && st.active_packed_step.as_ref().is_some_and(|step| {
+                        step.packed_rows == packed_rows && !step.used_layers.contains(&weight.name)
+                    });
+
+                let (session_id, before_reads, query, pending, upload_ksk, one_shot_session) =
+                    if use_wavefront {
+                        let step = st.active_packed_step.as_mut().unwrap();
+                        step.used_layers.insert(weight.name.clone());
+                        let before_reads = step.session.sk_reads();
+                        let (query, pending) =
+                            step.session
+                                .query_packed_rows_i16(&plp, chunk_slice, active_rows)?;
+                        let upload_ksk = step.session.upload()[0].clone();
+                        (
+                            step.session_id.clone(),
+                            before_reads,
+                            query,
+                            pending,
+                            upload_ksk,
+                            None,
+                        )
+                    } else {
+                        let sess = StreamSession::new_single(&params, &crs, &SeedSource::OsEntropy)?;
+                        self.stats.ksk_upload_bytes += sess.upload_bytes();
+                        let sid_num = st.next_packed_sid;
+                        st.next_packed_sid = sid_num.saturating_add(1);
+                        let sid_str = format!("drgbin-packed-{sid_num}");
+                        let upload_ksk = sess.upload()[0].clone();
+                        st.client
+                            .stage_packed_ksk_bin(
+                                matrix_idx,
+                                &sid_str,
+                                packed_rows as u32,
+                                plp.block_cols as u32,
+                                &upload_ksk,
+                            )
+                            .map_err(|e| {
+                                engine_err(format!("DRGBIN01 one-shot OP_STAGE_PACKED_KSK failed: {e}"))
+                            })?;
+                        let before_reads = sess.sk_reads();
+                        let (query, pending) =
+                            sess.query_packed_rows_i16(&plp, chunk_slice, active_rows)?;
+                        (sid_str, before_reads, query, pending, upload_ksk, Some(sess))
+                    };
+
+                self.stats.query_bytes += query.wire_bytes();
+                let seq = st.next_seq;
+                st.next_seq = seq.saturating_add(1);
+                let q_batch_root = query
+                    .dispute58_query_root()
+                    .ok_or_else(|| engine_err("non-canonical packed query residues"))?;
+                let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&upload_ksk))
+                    .ok_or_else(|| engine_err("non-canonical packed KSK residues"))?;
+                let qauth = WorkerQueryAuth::sign(
+                    st.packed_cfg.channel,
+                    seq,
+                    q_batch_root,
+                    ksk_root,
+                    st.packed_cfg.current_slot,
+                    st.packed_cfg.fee_per_query,
+                    &st.packed_cfg.client_ed448_sk,
+                );
+                let req = QueryPackedCompactBinReq {
+                    channel: st.packed_cfg.channel,
+                    user: st.packed_cfg.user_pk,
+                    deposit_cap: st.packed_cfg.deposit_cap,
+                    seq,
+                    fee: st.packed_cfg.fee_per_query,
+                    court_id: st.packed_cfg.court_id.to_bytes(),
+                    min_slot: st.packed_cfg.current_slot,
+                    session_id,
+                    qauth: Some(qauth),
+                    query: query.clone(),
+                };
+
+                let (reply, _wire_bytes) = st
+                    .client
+                    .query_packed_compact_bin(matrix_idx, &req)
+                    .map_err(|e| engine_err(format!("DRGBIN01 OP_QUERY_PACKED_COMPACT failed: {e}")))?;
+                self.stats.response_bytes += reply.resp.wire_bytes();
+
+                // Strict pre-decrypt Ed448 WorkerStreamReceipt + anti-equivocation commitment +
+                // ALL `packed_rows` DRGD58OP1 Ed25519 open signatures verification (sk_reads == 0!).
+                let reject_receipt = |st: &mut DrgBinTransportState,
+                                      stats: &mut BonsaiProjStats,
+                                      use_wf: bool|
+                 -> InferenceError {
+                    if use_wf {
+                        st.active_packed_step = None;
+                    }
+                    stats.rejected_queries += 1;
+                    if let Some(ref mut payer) = st.tab_payer {
+                        payer.blocked_on_tamper = payer.blocked_on_tamper.saturating_add(1);
+                        stats.tab_ticks_blocked += 1;
+                    }
+                    InferenceError::StreamRejected(StreamReject::Direct)
+                };
+
+                let Some(ed448_bundle) = reply.ed448_bundle else {
+                    return Err(reject_receipt(st, &mut self.stats, use_wavefront));
+                };
+                let b_batch_root = match reply.resp.dispute58_b_star_root() {
+                    Some(r) => r,
+                    None => return Err(reject_receipt(st, &mut self.stats, use_wavefront)),
+                };
+                if ed448_bundle.receipt.worker.0 != expected_worker_ed448
+                    || ed448_bundle.receipt.model_id != st.model_id
+                    || ed448_bundle.receipt.matrix_idx != u32::from(matrix_idx)
+                    || ed448_bundle.receipt.m_rows != packed_rows as u32
+                    || ed448_bundle.receipt.y_root != reply.resp.y_root
+                    || ed448_bundle
+                        .receipt
+                        .verify_against_client_auth(
+                            &qauth,
+                            &b_batch_root,
+                            st.packed_cfg.current_slot,
+                            st.packed_cfg.max_slot_skew,
+                        )
+                        .is_err()
+                {
+                    return Err(reject_receipt(st, &mut self.stats, use_wavefront));
+                }
+                let commit_env = ed448_bundle.receipt.to_fraud_envelope(
+                    ed448_bundle.epoch,
+                    ed448_bundle.pq_root,
+                    Ed448Signature(ed448_bundle.commitment_sig),
+                    &[],
+                );
+                if crate::worker_ed448::verify_stream_column_envelope(&commit_env).is_err() {
+                    return Err(reject_receipt(st, &mut self.stats, use_wavefront));
+                }
+
+                // Verify ALL `packed_rows` per-row DRGD58OP1 Ed25519 open signatures against
+                // client-trusted `(w_mat_root, h_mat_roots_per_row)` BEFORE sketch or decryption!
+                if reply.per_row_y_roots.len() != packed_rows
+                    || reply.per_row_d58_open_sigs.len() != packed_rows
+                {
+                    return Err(reject_receipt(st, &mut self.stats, use_wavefront));
+                }
+                let worker_ed25519_vk = Ed25519VerifyingKey::from_bytes(&st.worker_ed25519_pk)
+                    .map_err(|_| engine_err("invalid worker Ed25519 pubkey"))?;
+                let rc_digest = ed448_bundle.receipt.digest();
+                let case_a_len = (params.ell * params.n) as u32;
+                for r in 0..packed_rows {
+                    let y_row_root = reply.per_row_y_roots[r];
+                    let Some(b_row_root) = reply.resp.dispute58_row_b_star_root(r) else {
+                        return Err(reject_receipt(st, &mut self.stats, use_wavefront));
+                    };
+                    let Some(q_row_root) = query.dispute58_row_query_root(r) else {
+                        return Err(reject_receipt(st, &mut self.stats, use_wavefront));
+                    };
+                    if y_row_root == [0u8; 32] || y_row_root == b_row_root {
+                        return Err(reject_receipt(st, &mut self.stats, use_wavefront));
+                    }
+                    let (_body, open_msg) = packed_row_open_statement(
+                        &st.packed_cfg.court_id,
+                        ScaleMode::ColMaxNorm7Int,
+                        0,
+                        &rc_digest,
+                        &st.worker_ed25519_pk,
+                        &w_mat_root,
+                        &h_mat_roots_per_row[r],
+                        &q_row_root,
+                        &ksk_root,
+                        &y_row_root,
+                        &b_row_root,
+                        weight.k as u32,
+                        weight.n as u32,
+                        case_a_len,
+                    );
+                    if worker_ed25519_vk
+                        .verify_strict(
+                            &open_msg,
+                            &Ed25519Signature::from_bytes(&reply.per_row_d58_open_sigs[r]),
+                        )
+                        .is_err()
+                    {
+                        return Err(reject_receipt(st, &mut self.stats, use_wavefront));
+                    }
+                }
+
+                // Strict pre-decrypt PackedDirectStreamSketch verification (`sk_reads == 0` on tamper)!
+                let (dec_res, delta) = {
+                    let sess_ref: &StreamSession = match one_shot_session.as_ref() {
+                        Some(s) => s,
+                        None => &st.active_packed_step.as_ref().expect("wavefront").session,
+                    };
+                    let reg = st
+                        .packed_layers
+                        .get(&(weight.name.clone(), packed_rows))
+                        .expect("prepared");
+                    let res = sess_ref.verify_and_decrypt_packed(
+                        pending,
+                        &reg.plp,
+                        &reply.resp,
+                        &reg.mask_public,
+                        &reg.sketch,
+                    );
+                    let delta = sess_ref.sk_reads() - before_reads;
+                    (res, delta)
+                };
+
+                let dec_chunk = match dec_res {
+                    Ok(v) => v,
+                    Err(reject) => {
+                        if use_wavefront {
+                            st.active_packed_step = None;
+                        }
+                        // Retire & refresh burned PackedDirectStreamSketch immediately!
+                        if let Ok(iw) = weight.to_col_max_norm7_int_weight() {
+                            if let Ok(fresh) = PackedDirectStreamSketch::build(
+                                &plp,
+                                &iw,
+                                &SeedSource::OsEntropy,
+                            ) {
+                                if let Some(reg) =
+                                    st.packed_layers.get_mut(&(weight.name.clone(), packed_rows))
+                                {
+                                    reg.sketch = fresh;
+                                }
+                            }
+                        }
+                        self.stats.rejected_queries += 1;
+                        self.stats.rejected_sk_reads += delta;
+                        // STRICT INVARIANT: 0 TabTickFrames sent on tamper!
+                        if let Some(ref mut payer) = st.tab_payer {
+                            payer.blocked_on_tamper = payer.blocked_on_tamper.saturating_add(1);
+                            self.stats.tab_ticks_blocked += 1;
+                        }
+                        st.pending_packed_disputes.push(PendingPackedDispute58Evidence {
+                            weight_name: weight.name.clone(),
+                            layer_id,
+                            model_id: st.model_id,
+                            matrix_idx: u32::from(matrix_idx),
+                            query_index,
+                            sk_reads_at_capture: delta,
+                            reject_reason: Some(reject),
+                            court_id: st.packed_cfg.court_id,
+                            worker_ed25519: st.worker_ed25519_pk,
+                            qauth,
+                            worker_receipt: ed448_bundle.receipt,
+                            ed448_commitment_sig: ed448_bundle.commitment_sig,
+                            ed448_epoch: ed448_bundle.epoch,
+                            ed448_pq_root: ed448_bundle.pq_root,
+                            query,
+                            upload_ksk,
+                            response: reply.resp,
+                            per_row_y_roots: reply.per_row_y_roots,
+                            per_row_d58_open_sigs: reply.per_row_d58_open_sigs,
+                            per_row_worker_defense: None,
+                        });
+                        return Err(InferenceError::StreamRejected(reject));
+                    }
+                };
+
+                // ONLY AFTER pre-decrypt PackedDirectStreamSketch passed: stream 108 B TabTickFrame
+                // (`DTIK0001`, `OP_PAY_TAB_TICK`) over the pooled DRGBIN01 TCP socket!
+                if let Some(ref mut payer) = st.tab_payer {
+                    let tick_frame = payer
+                        .payer
+                        .next_tick()
+                        .map_err(|e| engine_err(format!("DrgBinTabPayer exhausted/failed: {e}")))?;
+                    let ack = st
+                        .client
+                        .pay_tab_tick_bin(&tick_frame)
+                        .map_err(|e| engine_err(format!("DRGBIN01 OP_PAY_TAB_TICK failed: {e}")))?;
+                    if ack.delta_ticks != 1 || ack.highest_tick != tick_frame.tick {
+                        return Err(engine_err(format!(
+                            "DRGBIN01 OP_PAY_TAB_TICK ack mismatch: got delta={} highest={}, want delta=1 tick={}",
+                            ack.delta_ticks, ack.highest_tick, tick_frame.tick
+                        )));
+                    }
+                    payer.sent_ticks = payer.sent_ticks.saturating_add(1);
+                    payer.server_confirmed_ticks =
+                        payer.server_confirmed_ticks.saturating_add(ack.delta_ticks);
+                    payer.last_tick = Some(tick_frame);
+                    payer.last_ack = Some(ack);
+                    self.stats.tab_ticks_released += 1;
+                }
+
+                if st.packed_cfg.retain_honest_evidence {
+                    st.honest_packed_evidence.push(PendingPackedDispute58Evidence {
+                        weight_name: weight.name.clone(),
+                        layer_id,
+                        model_id: st.model_id,
+                        matrix_idx: u32::from(matrix_idx),
+                        query_index,
+                        sk_reads_at_capture: delta,
+                        reject_reason: None,
+                        court_id: st.packed_cfg.court_id,
+                        worker_ed25519: st.worker_ed25519_pk,
+                        qauth,
+                        worker_receipt: ed448_bundle.receipt,
+                        ed448_commitment_sig: ed448_bundle.commitment_sig,
+                        ed448_epoch: ed448_bundle.epoch,
+                        ed448_pq_root: ed448_bundle.pq_root,
+                        query,
+                        upload_ksk,
+                        response: reply.resp,
+                        per_row_y_roots: reply.per_row_y_roots,
+                        per_row_d58_open_sigs: reply.per_row_d58_open_sigs,
+                        per_row_worker_defense: None,
+                    });
+                }
+
+                self.stats.verified_stream_receipts += 1;
+                self.stats.verified_receipts += 1;
+                reads_delta += delta;
+                y_limbs[p_idx * out_limb_stride + r0 * weight.n
+                    ..p_idx * out_limb_stride + (r0 + active_rows) * weight.n]
+                    .copy_from_slice(&dec_chunk);
+                r0 += active_rows;
+            }
+        }
+
+        let col_scale = {
+            let TcpWorkerTransport::DrgBin(ref st) = self.transport else {
+                unreachable!();
+            };
+            &st.packed_layers
+                .get(&(weight.name.clone(), packed_rows))
+                .expect("prepared")
+                .col_scale
+        };
+        let y_int = recombine_balanced_radix_i128(&y_limbs, rows, weight.n, n_limbs, base);
+        let mut out = vec![0f32; rows * weight.n];
+        for r in 0..rows {
+            let asc = f64::from(qa.act_scales[r]);
+            for col in 0..weight.n {
+                out[r * weight.n + col] =
+                    (y_int[r * weight.n + col] as f64 * asc * f64::from(col_scale[col])) as f32;
+            }
+        }
+
+        self.stats.projections += 1;
+        self.stats.total_limbs += n_limbs;
+        self.stats.sk_reads += reads_delta;
+        self.stats.infer_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
     }
 
     /// Enable strict Ed448 `WorkerQueryAuth` (`DPW_MSG_STREAM_QUERY_AUTH`, `291 B`) +
@@ -4322,8 +5315,12 @@ impl TcpDarkPouwWorkerBackend {
     }
 
     /// Pre-setup and register all `weights` in one batched `StreamServerLayer::setup_layers` pass
-    /// before issuing `DPW_MSG_REGISTER` frames on the TCP worker.
+    /// before issuing `DPW_MSG_REGISTER` frames on the TCP worker (or packed layers on `DRGBIN01`).
     pub fn prepare_all_parallel(&mut self, weights: &[&BonsaiPtq1Weight]) -> Result<(), InferenceError> {
+        if matches!(self.transport, TcpWorkerTransport::DrgBin(_)) {
+            let packed_rows = self.cfg.packed_batch_rows.max(1);
+            return self.prepare_packed_all_parallel(weights, packed_rows);
+        }
         self.cfg.validate()?;
         self.ensure_connected()?;
         let t0 = Instant::now();
@@ -4400,6 +5397,10 @@ impl TcpDarkPouwWorkerBackend {
 
 impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
     fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        if matches!(self.transport, TcpWorkerTransport::DrgBin(_)) {
+            let packed_rows = self.cfg.packed_batch_rows.max(1);
+            return self.prepare_packed_all_parallel(&[weight], packed_rows);
+        }
         if self.registered.contains_key(&weight.name) {
             return Ok(());
         }
@@ -4453,6 +5454,9 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
     /// remote worker's background packer prestages masks ahead of layer queries (~N-layer KSK
     /// upload reduction per token). Each layer may consume the active session at most once.
     fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
+        if matches!(self.transport, TcpWorkerTransport::DrgBin(_)) {
+            return self.begin_step_drgbin(rows);
+        }
         self.cfg.validate()?;
         self.active_step = None;
         if self.registered.is_empty() || rows == 0 {
@@ -4500,6 +5504,9 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
         x_rot: &[f32],
         rows: usize,
     ) -> Result<Vec<f32>, InferenceError> {
+        if matches!(self.transport, TcpWorkerTransport::DrgBin(_)) {
+            return self.project_rotated_drgbin_packed(weight, x_rot, rows);
+        }
         self.ensure_connected()?;
         self.prepare_weight(weight)?;
         let t0 = Instant::now();
@@ -10711,4 +11718,501 @@ mod tests {
         );
     }
 
+    #[test]
+    fn drgbin_tcp_packed_r4_r8_bonsai_ptq1_and_tab_ticks_e2e() {
+        use crate::http_node::{
+            WorkerEd448PersistentConfig, WorkerHttpServer, WorkerServerConfig,
+        };
+        use crate::stream_dispute::{Verdict, DISPUTE58_STANDALONE_PROOF_MAX_BYTES};
+        use dreggference_wire::col_dispute::dispute58::DISPUTE58_CLOSED_MAGIC;
+        use solana_keypair::Keypair;
+        use solana_signer::Signer as SolSigner;
+
+        let mut seed = 0xD86B_1A48;
+        let model = synth_bonsai_model(false, &mut seed);
+        let trunk = model.trunk_weights();
+        assert_eq!(trunk.len(), 16, "4-layer Bonsai trunk has 16 fused PTQ1_0 projections");
+
+        let mut workers = ptq1_workers_from_bonsai_weights(&trunk).unwrap();
+        let w0 = workers.remove(0);
+        let program_id = Address::new_unique();
+        let court_id = Address::new_unique();
+        let worker_kp = Keypair::new();
+        let worker_ed25519_pk = worker_kp.pubkey().to_bytes();
+        let worker_ed448_sk = Ed448SigningKey::from_seed([0x71; 57]);
+        let worker_ed448_pk = worker_ed448_sk.verifying_key().0;
+        let client_ed448_sk = Ed448SigningKey::from_seed([0x72; 57]);
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("drgbin_honest_ed448.log");
+
+        let stream_params = StreamParams::insecure_test(128);
+        let server = WorkerHttpServer::start(
+            "127.0.0.1:0",
+            WorkerServerConfig {
+                program_id,
+                model_id: 42,
+                worker_keypair: worker_kp,
+                weights: w0,
+                extra_matrices: workers,
+                security: SecurityTier::Everyday80,
+                stream_params_override: Some(stream_params),
+                fee_per_prompt: 100,
+                rpc_url: None,
+                cheat_cell: None,
+                ed448_signer: Some(WorkerEd448PersistentConfig {
+                    signing_key: worker_ed448_sk,
+                    epoch: 3,
+                    pq_root: [0x9A; 32],
+                    journal_path,
+                    max_entries: 1024,
+                }),
+            },
+        )
+        .unwrap();
+
+        let local_lm = Some((ScaleQuantMode::ColMaxNorm7, 10u8));
+        let unit_price = 1_000u64;
+
+        // Exercise BOTH R = 4 (with multi-token greedy generation!) and R = 8 (full 8-token batch!)
+        for packed_rows in [4usize, 8usize] {
+            server.prepare_packed_layers(packed_rows).unwrap();
+            let prompt: Vec<u32> = (0..packed_rows).map(|i| ((i * 7 + 3) % 60) as u32).collect();
+
+            let run_cfg = BonsaiRunConfig {
+                security: SecurityTier::Everyday80,
+                stream_params_override: Some(stream_params),
+                chunk_w: 8,
+                decayed_ef: true,
+                act_bits: 10,
+                stream_lm_head: false,
+                crs_seed: STREAM_CRS,
+                max_session_rows: 64,
+                packed_batch_rows: packed_rows,
+            };
+
+            // 1. In-process packed reference
+            let mut ref_be = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+            ref_be.prepare_packed_all_parallel(&trunk, packed_rows).unwrap();
+            let mut st_ref =
+                BonsaiModelState::new_chunkbuf(&model.config, run_cfg.chunk_buf_config());
+            let (h_ref, logits_ref) = forward_tokens(
+                &model,
+                &mut ref_be,
+                &mut st_ref,
+                &prompt,
+                false,
+                local_lm,
+            )
+            .unwrap();
+            let gen_ref =
+                generate_greedy(&model, &mut ref_be, &prompt, 2, &run_cfg, false, local_lm)
+                    .unwrap();
+
+            // 2. Live multi-thread DRGBIN01 TCP worker backend + PQ TabTickFrame streaming!
+            let (tab_payer, tab_verifier) =
+                DrgBinTabPayer::ephemeral_os_seeded(1_024, unit_price).unwrap();
+            let tab_id = tab_payer.tab_id();
+            let allowance_id = tab_payer.allowance_id();
+            let chain_id = tab_payer.chain_id();
+            let pay_root = tab_payer.pay_root();
+            let max_ticks = tab_payer.max_ticks();
+            server.register_tab_verifier(tab_verifier).unwrap();
+
+            let mut tcp_be = TcpDarkPouwWorkerBackend::connect_drgbin(
+                &server.base_url(),
+                run_cfg.clone(),
+                worker_ed448_pk,
+                worker_ed25519_pk,
+                Some(server.manifest_root()),
+                DrgBinPackedConfig {
+                    channel: [0xA0 + packed_rows as u8; 32],
+                    user_pk: [0xB1; 32],
+                    deposit_cap: 10_000_000,
+                    fee_per_query: 100,
+                    court_id,
+                    client_ed448_sk: client_ed448_sk.clone(),
+                    current_slot: 50_000,
+                    max_slot_skew: 32,
+                    retain_honest_evidence: packed_rows == 4,
+                },
+            )
+            .unwrap();
+            tcp_be.enable_drgbin_tab_payer(tab_payer).unwrap();
+            tcp_be.register_drgbin_weights(&trunk).unwrap();
+            tcp_be.prepare_all_parallel(&trunk).unwrap();
+
+            let mut st_tcp =
+                BonsaiModelState::new_chunkbuf(&model.config, run_cfg.chunk_buf_config());
+            let (h_tcp, logits_tcp) = forward_tokens(
+                &model,
+                &mut tcp_be,
+                &mut st_tcp,
+                &prompt,
+                false,
+                local_lm,
+            )
+            .unwrap();
+            assert_eq!(
+                h_tcp, h_ref,
+                "DRGBIN01 TCP packed R={packed_rows} hidden state must match in-process bit-for-bit"
+            );
+            assert_eq!(
+                logits_tcp, logits_ref,
+                "DRGBIN01 TCP packed R={packed_rows} logits must match in-process bit-for-bit"
+            );
+
+            let gen_tcp =
+                generate_greedy(&model, &mut tcp_be, &prompt, 2, &run_cfg, false, local_lm)
+                    .unwrap();
+            assert_eq!(
+                gen_tcp.generated_tokens, gen_ref.generated_tokens,
+                "DRGBIN01 TCP packed R={packed_rows} generated tokens must match in-process exactly"
+            );
+            assert_eq!(
+                gen_tcp.final_logits, gen_ref.final_logits,
+                "DRGBIN01 TCP packed R={packed_rows} final logits must match in-process bit-for-bit"
+            );
+
+            // Single pooled TCP_NODELAY DRGBIN01 socket reused across all frames!
+            assert_eq!(
+                tcp_be.drgbin_tcp_connections_opened(),
+                Some(1),
+                "pooled DRGBIN01 socket must stay at 1 TCP connection"
+            );
+            // 16 projections (forward_tokens) + 16 (prefill) + 16 (decode 1) + 16 (decode 2) = 64
+            //Wait: generate_greedy runs prefill (16) + 1 decode step for 2 generated tokens (32 total)!
+            let expected_ticks = tcp_be.stats().packed_queries as u32;
+            assert!(expected_ticks >= 48, "expected >= 48 packed TCP projections, got {expected_ticks}");
+            assert_eq!(tcp_be.stats().tab_ticks_released, expected_ticks);
+            assert_eq!(tcp_be.stats().tab_ticks_blocked, 0);
+            assert_eq!(tcp_be.stats().rejected_queries, 0);
+            assert_eq!(tcp_be.stats().rejected_sk_reads, 0);
+            assert_eq!(tcp_be.stats().verified_stream_receipts, expected_ticks as usize);
+
+            let payer_ref = tcp_be.drgbin_tab_payer().unwrap();
+            assert_eq!(payer_ref.sent_ticks(), expected_ticks);
+            assert_eq!(payer_ref.server_confirmed_ticks(), expected_ticks);
+            assert_eq!(payer_ref.blocked_on_tamper(), 0);
+            assert_eq!(
+                server.tab_verifier_stats(&tab_id, &allowance_id),
+                Some((expected_ticks, u64::from(expected_ticks) * unit_price))
+            );
+            let voucher = server.tab_verifier_voucher(&tab_id, &allowance_id).unwrap();
+            assert_eq!(voucher.tick, expected_ticks);
+            voucher
+                .verify_against_root(&chain_id, &pay_root, max_ticks)
+                .expect("server PayWord settlement voucher must verify against root");
+
+            // Honest exoneration spot-check on captured live TCP packed receipt (zero framing risk!)
+            if packed_rows == 4 {
+                let mut honest_ev = tcp_be.honest_packed_evidence()[0].clone();
+                honest_ev.per_row_worker_defense =
+                    server.packed_defenses(&honest_ev.qauth.channel, honest_ev.qauth.seq);
+                assert!(honest_ev.per_row_worker_defense.is_some());
+                let commits = tcp_be.packed_commitments_for(trunk[0], packed_rows).unwrap();
+                let chal = honest_ev.challenger(&commits).unwrap();
+                assert_eq!(chal.locate_bad_cell(), None);
+                let out = chal
+                    .drive_standalone_dispute58(
+                        &honest_ev,
+                        Address::new_from_array([0xEE; 32]),
+                        50_020,
+                        50_005,
+                        32,
+                        WorkerCourtStrategy::BestDefense { lie_step: 0 },
+                        Some((2, 13)),
+                        Some(CaseKind::CaseAPacking),
+                    )
+                    .unwrap();
+                assert!(out.standalone_proof.legacy_tx_bytes <= DISPUTE58_STANDALONE_PROOF_MAX_BYTES);
+                assert_eq!(out.court_outcome.verdict, Verdict::ExonerateWorker);
+                assert_eq!(&out.court_outcome.tombstone[..8], &DISPUTE58_CLOSED_MAGIC);
+            }
+
+            println!(
+                "DRGBIN01_TCP_PACKED_PASS R={packed_rows}: queries={expected_ticks} ticks={} prestaged_hits={} up={}B dn={}B conns=1",
+                expected_ticks,
+                server.prestaged_hits(),
+                tcp_be.drgbin_bin_uplink_bytes().unwrap(),
+                tcp_be.drgbin_bin_downlink_bytes().unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn drgbin_tcp_packed_adversarial_cheat_rejects_zero_sk_zero_ticks_and_convicts_dispute58() {
+        use crate::http_node::{
+            PackedCheatMode, WorkerEd448PersistentConfig, WorkerHttpServer, WorkerServerConfig,
+        };
+        use crate::stream_dispute::{Verdict, DISPUTE58_STANDALONE_PROOF_MAX_BYTES};
+        use dreggference_wire::col_dispute::dispute58::{FaultKind, DISPUTE58_CLOSED_MAGIC};
+        use solana_keypair::Keypair;
+        use solana_signer::Signer as SolSigner;
+
+        let mut seed = 0xC8EA_7581;
+        let model = synth_bonsai_model(false, &mut seed);
+        let trunk = model.trunk_weights();
+        let w0 = trunk[0];
+        let w1 = trunk[1];
+        let mut workers = ptq1_workers_from_bonsai_weights(&[w0, w1]).unwrap();
+        let m0 = workers.remove(0);
+
+        let program_id = Address::new_unique();
+        let court_id = Address::new_unique();
+        let challenger = Address::new_from_array([0xDD; 32]);
+        let worker_kp = Keypair::new();
+        let worker_ed25519_pk = worker_kp.pubkey().to_bytes();
+        let worker_ed448_sk = Ed448SigningKey::from_seed([0x81; 57]);
+        let worker_ed448_pk = worker_ed448_sk.verifying_key().0;
+        let client_ed448_sk = Ed448SigningKey::from_seed([0x82; 57]);
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("drgbin_cheat_ed448.log");
+
+        let stream_params = StreamParams::insecure_test(128);
+        let packed_rows = 8usize;
+        // Start adversarial TCP worker with `--cheat` on packed (row=3, col=139) -> Case A packing fault!
+        let server = WorkerHttpServer::start(
+            "127.0.0.1:0",
+            WorkerServerConfig {
+                program_id,
+                model_id: 99,
+                worker_keypair: worker_kp,
+                weights: m0,
+                extra_matrices: workers,
+                security: SecurityTier::Everyday80,
+                stream_params_override: Some(stream_params),
+                fee_per_prompt: 250,
+                rpc_url: None,
+                cheat_cell: Some((3, 139)),
+                ed448_signer: Some(WorkerEd448PersistentConfig {
+                    signing_key: worker_ed448_sk,
+                    epoch: 11,
+                    pq_root: [0xAB; 32],
+                    journal_path,
+                    max_entries: 256,
+                }),
+            },
+        )
+        .unwrap();
+        server.prepare_packed_layers(packed_rows).unwrap();
+
+        let (tab_payer, tab_verifier) = DrgBinTabPayer::ephemeral_os_seeded(256, 500).unwrap();
+        let tab_id = tab_payer.tab_id();
+        let allowance_id = tab_payer.allowance_id();
+        let chain_id = tab_payer.chain_id();
+        let pay_root = tab_payer.pay_root();
+        let max_ticks = tab_payer.max_ticks();
+        server.register_tab_verifier(tab_verifier).unwrap();
+
+        let run_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(stream_params),
+            chunk_w: 8,
+            decayed_ef: true,
+            act_bits: 10,
+            stream_lm_head: false,
+            crs_seed: STREAM_CRS,
+            max_session_rows: 64,
+            packed_batch_rows: packed_rows,
+        };
+        let mut client = TcpDarkPouwWorkerBackend::connect_drgbin(
+            &server.base_url(),
+            run_cfg,
+            worker_ed448_pk,
+            worker_ed25519_pk,
+            Some(server.manifest_root()),
+            DrgBinPackedConfig {
+                channel: [0xC9; 32],
+                user_pk: [0xD1; 32],
+                deposit_cap: 1_000_000,
+                fee_per_query: 250,
+                court_id,
+                client_ed448_sk,
+                current_slot: 70_000,
+                max_slot_skew: 32,
+                retain_honest_evidence: false,
+            },
+        )
+        .unwrap();
+        client.enable_drgbin_tab_payer(tab_payer).unwrap();
+        client.register_drgbin_weights(&[w0, w1]).unwrap();
+        client.prepare_all_parallel(&[w0, w1]).unwrap();
+        client.begin_step(packed_rows).unwrap();
+
+        // 1. Adversarial `--cheat` (Case A: b*[3, 139] += 1 with honest Y) over live DRGBIN01 TCP!
+        let x0 = synth_f32_vec(packed_rows * w0.k, -1.2, 1.2, &mut seed);
+        let err_a = client.project_rotated(w0, &x0, packed_rows).unwrap_err();
+        assert!(
+            matches!(err_a, InferenceError::StreamRejected(StreamReject::Direct)),
+            "expected pre-decrypt StreamReject::Direct on --cheat, got {err_a:?}"
+        );
+        assert_eq!(client.stats().sk_reads, 0, "sk_reads MUST remain 0 on forged TCP call");
+        assert_eq!(client.stats().rejected_sk_reads, 0, "rejected_sk_reads MUST be 0");
+        assert_eq!(client.stats().tab_ticks_released, 0, "0 TabTickFrames sent on forged call");
+        assert_eq!(client.stats().tab_ticks_blocked, 1);
+        assert_eq!(client.drgbin_tab_payer().unwrap().sent_ticks(), 0);
+        assert_eq!(
+            server.total_tab_ticks_verified(),
+            0,
+            "server MUST receive 0 PayWord ticks for forged call"
+        );
+        assert_eq!(client.pending_packed_disputes().len(), 1);
+
+        // Pinpoint exact (3, 139), build standalone DRGD58OP1 (<= 1,198 B), verify ed448_slash,
+        // and convict worker in BOTH interactive 2-round Case A AND uncooperative WithholdY modes!
+        let mut ev_a = client.take_pending_packed_disputes().pop().unwrap();
+        assert_eq!(ev_a.sk_reads_at_capture, 0);
+        let commits0 = client.packed_commitments_for(w0, packed_rows).unwrap();
+        let chal_a = ev_a.challenger(&commits0).unwrap();
+        assert_eq!(chal_a.locate_bad_cell(), Some((3, 139)));
+
+        // Uncooperative remote TCP worker (WithholdY -> WorkerTimeoutY -> SlashWorker)
+        let out_timeout = chal_a
+            .drive_standalone_dispute58(
+                &ev_a,
+                challenger,
+                70_010,
+                70_002,
+                32,
+                WorkerCourtStrategy::WithholdY,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!((out_timeout.row_slot, out_timeout.col_j), (3, 139));
+        assert!(
+            out_timeout.standalone_proof.legacy_tx_bytes <= DISPUTE58_STANDALONE_PROOF_MAX_BYTES
+        );
+        assert_eq!(out_timeout.court_outcome.verdict, Verdict::SlashWorker);
+        assert_eq!(out_timeout.court_outcome.fault_kind, FaultKind::WorkerTimeoutY);
+
+        // Interactive 2-round (Coarse, Fine) conviction against worker's retained defense (Case A!)
+        ev_a.per_row_worker_defense = server.packed_defenses(&ev_a.qauth.channel, ev_a.qauth.seq);
+        let out_a = chal_a
+            .drive_standalone_dispute58(
+                &ev_a,
+                challenger,
+                70_020,
+                70_002,
+                32,
+                WorkerCourtStrategy::BestDefense { lie_step: 19 },
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!((out_a.row_slot, out_a.col_j), (3, 139));
+        assert!(
+            out_a.standalone_proof.legacy_tx_bytes <= DISPUTE58_STANDALONE_PROOF_MAX_BYTES,
+            "standalone DRGD58OP1 proof {} B exceeds {} B",
+            out_a.standalone_proof.legacy_tx_bytes,
+            DISPUTE58_STANDALONE_PROOF_MAX_BYTES
+        );
+        assert!(out_a.ed448_verification.cursor_steps > 0);
+        assert_eq!(out_a.court_outcome.verdict, Verdict::SlashWorker);
+        assert_eq!(out_a.court_outcome.case_kind, CaseKind::CaseAPacking);
+        assert_eq!(out_a.court_outcome.fault_kind, FaultKind::CaseAStepFault);
+        assert_eq!(&out_a.court_outcome.tombstone[..8], &DISPUTE58_CLOSED_MAGIC);
+
+        // 2. Adversarial Case B matmul cheat on matrix 1, packed row slot 5, col 77 (Y + b* += 23)!
+        server.set_packed_cheat_mode(PackedCheatMode::CorruptYAndBStar {
+            matrix_idx: Some(1),
+            row: 5,
+            col: 77,
+            delta: 23,
+        });
+        // Matrix 0 is now honest (CorruptYAndBStar targets matrix_idx == Some(1) only!):
+        // verify honest projection succeeds & streams 1 TabTickFrame!
+        let y0_ok = client.project_rotated(w0, &x0, packed_rows).unwrap();
+        let y0_ref = w0
+            .apply_col_quant_rows(&x0, packed_rows, ScaleQuantMode::ColMaxNorm7, 10)
+            .unwrap();
+        assert_eq!(y0_ok, y0_ref);
+        assert_eq!(server.total_tab_ticks_verified(), 1);
+        assert_eq!(client.drgbin_tab_payer().unwrap().sent_ticks(), 1);
+
+        // Now matrix 1 cheats on (5, 77) -> MUST reject pre-decrypt, sk_reads unchanged, 0 ticks sent!
+        let sk_before_b = client.stats().sk_reads;
+        let x1 = synth_f32_vec(packed_rows * w1.k, -1.2, 1.2, &mut seed);
+        let err_b = client.project_rotated(w1, &x1, packed_rows).unwrap_err();
+        assert!(matches!(
+            err_b,
+            InferenceError::StreamRejected(StreamReject::Direct)
+        ));
+        assert_eq!(client.stats().sk_reads, sk_before_b);
+        assert_eq!(client.stats().rejected_sk_reads, 0);
+        assert_eq!(
+            server.total_tab_ticks_verified(),
+            1,
+            "0 additional PayWord ticks sent on Case B cheat!"
+        );
+        assert_eq!(client.drgbin_tab_payer().unwrap().blocked_on_tamper(), 2);
+
+        let mut ev_b = client.take_pending_packed_disputes().pop().unwrap();
+        ev_b.per_row_worker_defense = server.packed_defenses(&ev_b.qauth.channel, ev_b.qauth.seq);
+        let commits1 = client.packed_commitments_for(w1, packed_rows).unwrap();
+        let chal_b = ev_b.challenger(&commits1).unwrap();
+        assert_eq!(chal_b.locate_bad_cell(), Some((5, 77)));
+        let out_b = chal_b
+            .drive_standalone_dispute58(
+                &ev_b,
+                challenger,
+                70_040,
+                70_002,
+                32,
+                WorkerCourtStrategy::BestDefense { lie_step: 7 },
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!((out_b.row_slot, out_b.col_j), (5, 77));
+        assert!(out_b.standalone_proof.legacy_tx_bytes <= DISPUTE58_STANDALONE_PROOF_MAX_BYTES);
+        assert_eq!(out_b.court_outcome.verdict, Verdict::SlashWorker);
+        assert_eq!(out_b.court_outcome.case_kind, CaseKind::CaseBMatmul);
+        assert_eq!(out_b.court_outcome.fault_kind, FaultKind::CaseBStepFault);
+
+        // Verify live wire negative checks on OP_PAY_TAB_TICK: replay & forged preimage MUST fail!
+        let probe_client = HttpWorkerClient::new(server.base_url());
+        let last_valid_tick = client.drgbin_tab_payer().unwrap().last_tick().unwrap();
+        assert!(
+            probe_client.pay_tab_tick_bin(&last_valid_tick).is_err(),
+            "replayed TabTickFrame must be rejected over DRGBIN01"
+        );
+        let mut forged_tick = last_valid_tick;
+        forged_tick.tick += 1;
+        forged_tick.preimage[0] ^= 0xFF;
+        assert!(
+            probe_client.pay_tab_tick_bin(&forged_tick).is_err(),
+            "forged PayWord preimage must be rejected over DRGBIN01"
+        );
+        assert_eq!(server.total_tab_ticks_verified(), 1);
+
+        // Verify settlement voucher on server accounts ONLY for the 1 honest call (never the 2 forged calls!)
+        let voucher1 = server.tab_verifier_voucher(&tab_id, &allowance_id).unwrap();
+        assert_eq!(voucher1.tick, 1);
+        voucher1
+            .verify_against_root(&chain_id, &pay_root, max_ticks)
+            .expect("PayWord settlement voucher must verify with exact honest tick count = 1");
+
+        // 3. Recovery after clearing cheat: fresh PackedDirectStreamSketch succeeds & streams tick #2!
+        server.set_packed_cheat_mode(PackedCheatMode::Honest);
+        let y1_ok = client.project_rotated(w1, &x1, packed_rows).unwrap();
+        let y1_ref = w1
+            .apply_col_quant_rows(&x1, packed_rows, ScaleQuantMode::ColMaxNorm7, 10)
+            .unwrap();
+        assert_eq!(y1_ok, y1_ref, "honest packed recovery after cheat must be bit-exact");
+        assert_eq!(server.total_tab_ticks_verified(), 2);
+        let voucher2 = server.tab_verifier_voucher(&tab_id, &allowance_id).unwrap();
+        assert_eq!(voucher2.tick, 2);
+        voucher2
+            .verify_against_root(&chain_id, &pay_root, max_ticks)
+            .expect("PayWord settlement voucher after recovery must verify at tick 2");
+
+        println!(
+            "DRGBIN01_TCP_PACKED_DISPUTE_PASS: CaseA(3,139)={}B CaseB(5,77)={}B (<= {}B), ed448_cursor_steps={}, sk_reads_on_tamper=0, forged_ticks_sent=0, recovered_ticks=2",
+            out_a.standalone_proof.legacy_tx_bytes,
+            out_b.standalone_proof.legacy_tx_bytes,
+            DISPUTE58_STANDALONE_PROOF_MAX_BYTES,
+            out_a.ed448_verification.cursor_steps,
+        );
+    }
 }

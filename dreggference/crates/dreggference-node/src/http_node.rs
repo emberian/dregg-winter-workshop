@@ -21,10 +21,15 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    KskUpload, PrestagedMask, StreamLayerParams, StreamMaskPublic, StreamParams, StreamResponse,
+    default_packed_block_cols, ksk_upload_dispute58_root, packed_h_matrix_roots_ntt, KskUpload,
+    PackedPrestagedMask, PackedStreamServerLayer, PrestagedMask, StreamLayerParams,
+    StreamMaskPublic, StreamParams, StreamResponse, Q_STREAM,
 };
-use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey};
+use dregg_id::ed448::{
+    Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, SIGNATURE_LEN as ED448_SIGNATURE_LEN,
+};
 use dreggference_sdk::channel::{
     build_open_anon_pool_v0_tx, decode_address_lookup_table_addresses, ix_channel_signatures,
     ix_checkpoint_channel, ix_verified_open_attestation, ChannelKeys, ChannelToken, Payees,
@@ -38,8 +43,16 @@ use dreggference_wire::channel::{
     manifest_aux_tag, manifest_root, nonce_open_slot, sha256, ChannelState, ManifestEntry,
     Projection, OPEN_WINDOW_SLOTS,
 };
+use dreggference_wire::col_dispute::dispute58::host::{
+    build_w_mat_tree_from_ptq1_tiles, build_y58_tree,
+};
+use dreggference_wire::col_dispute::dispute58::ScaleMode;
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
+use dreggference_wire::tab_voucher::{
+    AllowanceId, TabId, TabTickFrame, TabTickVerifier, TabTickVoucher,
+};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use solana_address::Address;
@@ -49,11 +62,15 @@ use solana_message::AddressLookupTableAccount;
 use solana_signer::Signer;
 
 use crate::binwire::{
-    decode_ack_bin_req, decode_cosigned_bin, decode_evidence_row_req, encode_ack_bin_req,
-    encode_cosigned_bin, encode_evidence_row_req, DrgBinFrame, EvidenceRowBinResp, QueryBinReq,
-    QueryCompactBinResp, QueryFullBinResp, StageKskBin, DRGBIN_MAGIC, FLAG_COMPACT_BSTAR_ONLY,
-    FLAG_MANIFEST_MATRIX, OP_ACK, OP_ERROR, OP_EVIDENCE_ROW, OP_INFO, OP_QUERY_COMPACT,
-    OP_QUERY_FULL, OP_RESP_BIT, OP_SETTLE, OP_STAGE_KSK, OP_STREAM_PARAMS,
+    decode_ack_bin_req, decode_cosigned_bin, decode_evidence_row_req, decode_pay_tab_tick_req,
+    encode_ack_bin_req, encode_cosigned_bin, encode_evidence_row_req, encode_pay_tab_tick_req,
+    DrgBinFrame, EvidenceRowBinResp, PackedEd448ReceiptBundle, PayTabTickBinResp, QueryBinReq,
+    QueryCompactBinResp, QueryFullBinResp, QueryPackedCompactBinReq, QueryPackedCompactBinResp,
+    StageKskBin, StagePackedKskBin, DRGBIN_MAGIC, FLAG_COMPACT_BSTAR_ONLY, FLAG_HAS_D58_OPEN_SIGS,
+    FLAG_HAS_ED448_RECEIPT, FLAG_MANIFEST_MATRIX, FLAG_PACKED_MULTI_ROW, OP_ACK, OP_ERROR,
+    OP_EVIDENCE_ROW, OP_INFO, OP_PAY_TAB_TICK, OP_QUERY_COMPACT, OP_QUERY_FULL,
+    OP_QUERY_PACKED_COMPACT, OP_RESP_BIT, OP_SETTLE, OP_STAGE_KSK, OP_STAGE_PACKED_KSK,
+    OP_STREAM_PARAMS,
 };
 use crate::chain::{derive_ata, ChainClient, RpcChainClient};
 use crate::channel::{
@@ -65,6 +82,7 @@ use crate::connections::Permit;
 use crate::inference::{
     stream_query_from_bytes, Ptq1MatrixWorker, SecurityTier, StreamReinsPireServer, PTJ1_Q5,
 };
+use crate::stream_dispute::{produce_packed_row_d58_sigs_and_defenses, StreamWorkerDefense};
 use crate::worker_ed448::{WorkerEd448Signer, WorkerSignerError, WorkerStreamReceipt};
 use crate::NodeError;
 
@@ -867,14 +885,55 @@ pub struct WorkerServerConfig {
     pub ed448_signer: Option<WorkerEd448PersistentConfig>,
 }
 
+/// Adversarial fault injection mode for packed multi-row `OP_QUERY_PACKED_COMPACT` testing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackedCheatMode {
+    /// Follow `WorkerServerConfig::cheat_cell` if configured, otherwise honest.
+    None,
+    /// Force honest packed execution on all matrices (overrides `WorkerServerConfig::cheat_cell`).
+    Honest,
+    /// Case A packing fault: corrupts `b*[row, col] += delta mod Q_STREAM` while keeping `Y` honest.
+    CorruptBStar {
+        matrix_idx: Option<usize>,
+        row: usize,
+        col: usize,
+        delta: u64,
+    },
+    /// Case B matmul fault: corrupts BOTH `Y[row, col] += delta` AND `b*[row, col] += delta mod Q_STREAM`.
+    CorruptYAndBStar {
+        matrix_idx: Option<usize>,
+        row: usize,
+        col: usize,
+        delta: u64,
+    },
+}
+
+struct PackedMatrixServer {
+    layer: PackedStreamServerLayer,
+    w_mat_root: [u8; 32],
+    h_mat_roots_per_row: Vec<[u8; 32]>,
+    case_a_len: u32,
+}
+
 struct MatrixSlot {
     weights: Ptq1MatrixWorker,
     stream: Option<Arc<StreamReinsPireServer>>,
+    int_weight: Option<Arc<IntWeight>>,
+    w_mat_root: Option<[u8; 32]>,
+    packed: Mutex<BTreeMap<(usize, usize), Arc<PackedMatrixServer>>>,
 }
 
 struct StagedSession {
     uploads: Vec<KskUpload>,
     prestaged: Arc<(Mutex<BTreeMap<usize, Result<Arc<PrestagedMask>, String>>>, Condvar)>,
+    started: Mutex<BTreeSet<usize>>,
+}
+
+struct StagedPackedSession {
+    packed_rows: usize,
+    explicit_block_cols: usize,
+    upload: KskUpload,
+    prestaged: Arc<(Mutex<BTreeMap<usize, Result<Arc<PackedPrestagedMask>, String>>>, Condvar)>,
     started: Mutex<BTreeSet<usize>>,
 }
 
@@ -889,17 +948,24 @@ struct WorkerState {
     model_id: u64,
     worker_kp: Keypair,
     worker_sk: SigningKey,
+    stream_params: StreamParams,
     matrices: Vec<MatrixSlot>,
     manifest_root: [u8; 32],
     security: SecurityTier,
     fee_per_prompt: u64,
     rpc_url: Option<String>,
     cheat_cell: Option<(usize, usize)>,
+    packed_cheat: Mutex<PackedCheatMode>,
     sessions: Mutex<BTreeMap<String, Arc<StagedSession>>>,
+    packed_sessions: Mutex<BTreeMap<String, Arc<StagedPackedSession>>>,
     channels: Mutex<BTreeMap<[u8; 32], WorkerChannel>>,
     evidence_cache: Mutex<BTreeMap<([u8; 32], u64), CachedEvidence>>,
+    packed_defense_cache: Mutex<BTreeMap<([u8; 32], u64), Vec<StreamWorkerDefense>>>,
+    tab_verifiers: Mutex<BTreeMap<(TabId, AllowanceId), TabTickVerifier>>,
     anon_pools: Mutex<BTreeMap<[u8; 32], Arc<Mutex<AnonPoolLedger>>>>,
     prestaged_hits: AtomicU64,
+    packed_queries_served: AtomicU64,
+    total_tab_ticks_verified: AtomicU64,
     ed448_signer: Option<Mutex<WorkerEd448Signer>>,
 }
 
@@ -1118,6 +1184,425 @@ impl WorkerState {
 
         Ok((attested, None))
     }
+
+    fn resolve_packed_block_cols(
+        &self,
+        matrix_idx: usize,
+        packed_rows: usize,
+        explicit_block_cols: usize,
+    ) -> Result<usize, String> {
+        let slot = self.matrix(matrix_idx)?;
+        let k = slot.weights.k_cols as usize;
+        if explicit_block_cols > 0 {
+            if packed_rows
+                .checked_mul(explicit_block_cols)
+                .is_none_or(|v| v > self.stream_params.n)
+            {
+                return Err(format!(
+                    "packed_rows ({packed_rows}) * block_cols ({explicit_block_cols}) exceeds ring_n {}",
+                    self.stream_params.n
+                ));
+            }
+            Ok(explicit_block_cols)
+        } else {
+            default_packed_block_cols(self.stream_params.n, k, packed_rows).ok_or_else(|| {
+                format!(
+                    "invalid packed_rows={packed_rows} for ring_n={} k={k}",
+                    self.stream_params.n
+                )
+            })
+        }
+    }
+
+    fn get_or_build_packed_server(
+        &self,
+        matrix_idx: usize,
+        packed_rows: usize,
+        block_cols: usize,
+    ) -> Result<(Arc<PackedMatrixServer>, Arc<IntWeight>), String> {
+        let slot = self.matrix(matrix_idx)?;
+        let iw = slot
+            .int_weight
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| format!("matrix {matrix_idx} has no IntWeight for packed stream"))?;
+        let w_mat_root = slot
+            .w_mat_root
+            .ok_or_else(|| format!("matrix {matrix_idx} has no Dispute58 W root"))?;
+        let key = (packed_rows, block_cols);
+        if let Some(existing) = slot.packed.lock().unwrap().get(&key).cloned() {
+            return Ok((existing, iw));
+        }
+        let (layer, _mask_pub) = PackedStreamServerLayer::setup(
+            &self.stream_params,
+            &STREAM_CRS,
+            matrix_idx as u64,
+            &iw,
+            packed_rows,
+            block_cols,
+        )
+        .map_err(|e| format!("PackedStreamServerLayer::setup(m={matrix_idx}): {e:?}"))?;
+        let h_mat_roots_per_row = packed_h_matrix_roots_ntt(
+            &self.stream_params,
+            &STREAM_CRS,
+            matrix_idx as u64,
+            &iw,
+            packed_rows,
+            block_cols,
+        )
+        .map_err(|e| format!("packed_h_matrix_roots_ntt(m={matrix_idx}): {e:?}"))?;
+        let case_a_len = (self.stream_params.ell * self.stream_params.n) as u32;
+        let built = Arc::new(PackedMatrixServer {
+            layer,
+            w_mat_root,
+            h_mat_roots_per_row,
+            case_a_len,
+        });
+        let mut map = slot.packed.lock().unwrap();
+        let entry = map.entry(key).or_insert_with(|| Arc::clone(&built));
+        Ok((Arc::clone(entry), iw))
+    }
+
+    fn trigger_wavefront_packed_prestage(
+        self: &Arc<Self>,
+        session: &Arc<StagedPackedSession>,
+        start_matrix: usize,
+    ) {
+        let mut indices = Vec::new();
+        {
+            let mut started = session.started.lock().unwrap();
+            for m_idx in start_matrix..self.matrices.len() {
+                if started.insert(m_idx) && self.matrices[m_idx].int_weight.is_some() {
+                    indices.push(m_idx);
+                }
+            }
+        }
+        if indices.is_empty() {
+            return;
+        }
+        let st = Arc::clone(self);
+        let sess = Arc::clone(session);
+        let run_work = move || {
+            for m_idx in indices {
+                let res = (|| -> Result<Arc<PackedPrestagedMask>, String> {
+                    let bc = st.resolve_packed_block_cols(
+                        m_idx,
+                        sess.packed_rows,
+                        sess.explicit_block_cols,
+                    )?;
+                    let (psrv, iw) = st.get_or_build_packed_server(m_idx, sess.packed_rows, bc)?;
+                    let pre = psrv
+                        .layer
+                        .prestage_mask(&iw, &sess.upload)
+                        .map_err(|e| format!("PackedStreamServerLayer::prestage_mask: {e:?}"))?;
+                    Ok(Arc::new(pre))
+                })();
+                let (lock, cv) = &*sess.prestaged;
+                let mut map = lock.lock().unwrap();
+                map.insert(m_idx, res);
+                cv.notify_all();
+            }
+        };
+        if let Some(slot) = ThreadSlot::try_acquire(&ACTIVE_PRESTAGE_THREADS, MAX_PRESTAGE_THREADS) {
+            thread::spawn(move || {
+                let _slot = slot;
+                run_work();
+            });
+        } else {
+            run_work();
+        }
+    }
+
+    fn stage_packed_session_ksk(
+        self: &Arc<Self>,
+        session_id: String,
+        packed_rows: usize,
+        explicit_block_cols: usize,
+        upload: KskUpload,
+        matrix_idx: usize,
+    ) {
+        let staged = Arc::new(StagedPackedSession {
+            packed_rows,
+            explicit_block_cols,
+            upload,
+            prestaged: Arc::new((Mutex::new(BTreeMap::new()), Condvar::new())),
+            started: Mutex::new(BTreeSet::new()),
+        });
+        {
+            let mut sessions = self.packed_sessions.lock().unwrap();
+            if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&session_id) {
+                if let Some(oldest) = sessions.keys().next().cloned() {
+                    sessions.remove(&oldest);
+                }
+            }
+            sessions.insert(session_id, Arc::clone(&staged));
+        }
+        self.trigger_wavefront_packed_prestage(
+            &staged,
+            matrix_idx.min(self.matrices.len().saturating_sub(1)),
+        );
+    }
+
+    fn wait_packed_prestaged(
+        self: &Arc<Self>,
+        session: &Arc<StagedPackedSession>,
+        matrix_idx: usize,
+    ) -> Result<Arc<PackedPrestagedMask>, String> {
+        self.trigger_wavefront_packed_prestage(session, matrix_idx);
+        let deadline = Instant::now() + PRESTAGE_WAIT_TIMEOUT;
+        let (lock, cv) = &*session.prestaged;
+        let mut map = lock.lock().unwrap();
+        loop {
+            if let Some(res) = map.get(&matrix_idx) {
+                return res.clone();
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(format!(
+                    "packed prestage timed out after {}s for matrix {matrix_idx}",
+                    PRESTAGE_WAIT_TIMEOUT.as_secs()
+                ));
+            };
+            let (next_map, wait_res) = cv.wait_timeout(map, remaining).unwrap();
+            map = next_map;
+            if wait_res.timed_out() && !map.contains_key(&matrix_idx) {
+                return Err(format!(
+                    "packed prestage timed out after {}s for matrix {matrix_idx}",
+                    PRESTAGE_WAIT_TIMEOUT.as_secs()
+                ));
+            }
+        }
+    }
+
+    fn execute_packed_query(
+        self: &Arc<Self>,
+        matrix_idx: usize,
+        req: QueryPackedCompactBinReq,
+    ) -> Result<QueryPackedCompactBinResp, String> {
+        if req.query.ring_n != self.stream_params.n {
+            return Err(format!(
+                "packed query ring_n {} != server ring_n {}",
+                req.query.ring_n, self.stream_params.n
+            ));
+        }
+        let staged = self
+            .packed_sessions
+            .lock()
+            .unwrap()
+            .get(&req.session_id)
+            .cloned()
+            .ok_or_else(|| "unknown packed session_id".to_string())?;
+        if staged.packed_rows != req.query.packed_rows {
+            return Err(format!(
+                "packed query rows {} != staged packed_rows {}",
+                req.query.packed_rows, staged.packed_rows
+            ));
+        }
+        let expected_bc =
+            self.resolve_packed_block_cols(matrix_idx, staged.packed_rows, staged.explicit_block_cols)?;
+        let (psrv, iw) = self.get_or_build_packed_server(
+            matrix_idx,
+            req.query.packed_rows,
+            req.query.block_cols,
+        )?;
+        let pre = if req.query.block_cols == expected_bc {
+            let p = self.wait_packed_prestaged(&staged, matrix_idx)?;
+            self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
+            p
+        } else {
+            Arc::new(
+                psrv.layer
+                    .prestage_mask(&iw, &staged.upload)
+                    .map_err(|e| format!("packed on-demand prestage failed: {e:?}"))?,
+            )
+        };
+
+        let query_root = req
+            .query
+            .dispute58_query_root()
+            .ok_or_else(|| "non-canonical packed query residues".to_string())?;
+        let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&staged.upload))
+            .ok_or_else(|| "non-canonical packed KSK residues".to_string())?;
+
+        if req.fee < self.fee_per_prompt {
+            return Err(format!(
+                "packed query fee {} below worker minimum {}",
+                req.fee, self.fee_per_prompt
+            ));
+        }
+
+        if let Some(ref auth) = req.qauth {
+            if !auth.verify() {
+                return Err("invalid Ed448 WorkerQueryAuth signature".into());
+            }
+            if auth.channel != req.channel
+                || auth.seq != req.seq
+                || auth.query_root != query_root
+                || auth.ksk_root != ksk_root
+                || auth.min_slot != req.min_slot
+                || auth.fee != req.fee
+            {
+                return Err("WorkerQueryAuth metadata mismatch against packed query".into());
+            }
+        }
+
+        let (mut resp, scan) = psrv
+            .layer
+            .apply_prestaged_scan(&iw, &req.query, &pre)
+            .ok_or_else(|| "PackedStreamServerLayer refused query".to_string())?;
+        let mut y_row_major = scan.y().to_vec();
+
+        // Apply configured adversarial cheat (explicit PackedCheatMode or WorkerServerConfig::cheat_cell).
+        let active_cheat = *self.packed_cheat.lock().unwrap();
+        match active_cheat {
+            PackedCheatMode::CorruptBStar {
+                matrix_idx: target_m,
+                row,
+                col,
+                delta,
+            } => {
+                if target_m.is_none_or(|m| m == matrix_idx) {
+                    let idx = row * resp.n_cols + col;
+                    if idx < resp.b_star.len() {
+                        resp.b_star[idx] = (resp.b_star[idx] + (delta % Q_STREAM)) % Q_STREAM;
+                    }
+                }
+            }
+            PackedCheatMode::CorruptYAndBStar {
+                matrix_idx: target_m,
+                row,
+                col,
+                delta,
+            } => {
+                if target_m.is_none_or(|m| m == matrix_idx) {
+                    let idx = row * resp.n_cols + col;
+                    if idx < resp.b_star.len() {
+                        let d = delta % Q_STREAM;
+                        y_row_major[idx] = (y_row_major[idx] + d) % Q_STREAM;
+                        resp.b_star[idx] = (resp.b_star[idx] + d) % Q_STREAM;
+                    }
+                }
+            }
+            PackedCheatMode::Honest => {}
+            PackedCheatMode::None => {
+                if let Some((row, col)) = self.cheat_cell {
+                    let idx = row * resp.n_cols + col;
+                    if idx < resp.b_star.len() {
+                        resp.b_star[idx] = (resp.b_star[idx] + 1) % Q_STREAM;
+                    }
+                }
+            }
+        }
+
+        let y_batch_root = build_y58_tree(&y_row_major)
+            .ok_or_else(|| "non-canonical packed Y residues".to_string())?
+            .root();
+        let b_batch_root = resp
+            .dispute58_b_star_root()
+            .ok_or_else(|| "non-canonical packed b* residues".to_string())?;
+        resp.y_root = y_batch_root;
+
+        let fee = req.fee;
+        let (ed448_bundle, receipt_digest) = match self.ed448_signer.as_ref() {
+            Some(signer_mtx) => {
+                let mut signer = signer_mtx.lock().unwrap();
+                let rc_unsigned = WorkerStreamReceipt {
+                    channel: req.channel,
+                    worker: signer.verifying_key(),
+                    model_id: self.model_id,
+                    matrix_idx: matrix_idx as u32,
+                    m_rows: req.query.packed_rows as u32,
+                    seq: req.seq,
+                    issued_slot: req.min_slot,
+                    query_root,
+                    ksk_root,
+                    y_root: y_batch_root,
+                    b_star_root: b_batch_root,
+                    fee,
+                    signature: Ed448Signature([0u8; ED448_SIGNATURE_LEN]),
+                };
+                let (signed_rc, commit_sig) = signer
+                    .sign_receipt_and_commitment(rc_unsigned)
+                    .map_err(|e| format!("WorkerEd448Signer refused packed receipt: {e}"))?;
+                let dig = signed_rc.digest();
+                let bundle = PackedEd448ReceiptBundle {
+                    receipt: signed_rc,
+                    commitment_sig: commit_sig.0,
+                    epoch: signer.epoch(),
+                    pq_root: signer.pq_root(),
+                };
+                (Some(bundle), dig)
+            }
+            None => {
+                let dig = sha256(&[
+                    b"DRGPACK/RCPT/v1",
+                    &req.channel,
+                    &req.seq.to_le_bytes(),
+                    &y_batch_root,
+                    &b_batch_root,
+                ]);
+                (None, dig)
+            }
+        };
+
+        let (per_row_y_roots, per_row_d58_open_sigs) = if req.court_id != [0u8; 32] {
+            let court_addr = Address::new_from_array(req.court_id);
+            let (y_roots, open_sigs, defenses) = produce_packed_row_d58_sigs_and_defenses(
+                &court_addr,
+                ScaleMode::ColMaxNorm7Int,
+                0,
+                &receipt_digest,
+                &psrv.w_mat_root,
+                &psrv.h_mat_roots_per_row,
+                psrv.case_a_len,
+                &req.query,
+                &staged.upload,
+                &resp,
+                &y_row_major,
+                &self.worker_sk,
+            )?;
+            let mut cache = self.packed_defense_cache.lock().unwrap();
+            if cache.len() >= MAX_EVIDENCE_CACHE_PER_CHANNEL * 8 {
+                if let Some(first_key) = cache.keys().next().copied() {
+                    cache.remove(&first_key);
+                }
+            }
+            cache.insert((req.channel, req.seq), defenses);
+            (y_roots, open_sigs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        self.packed_queries_served.fetch_add(1, Ordering::Relaxed);
+        Ok(QueryPackedCompactBinResp {
+            resp,
+            ed448_bundle,
+            per_row_y_roots,
+            per_row_d58_open_sigs,
+        })
+    }
+
+    fn verify_tab_tick_wire(&self, wire: &[u8]) -> Result<PayTabTickBinResp, String> {
+        let tick = decode_pay_tab_tick_req(wire).map_err(|e| e.to_string())?;
+        let mut map = self.tab_verifiers.lock().unwrap();
+        let verifier = map
+            .get_mut(&(tick.tab_id, tick.allowance_id))
+            .ok_or_else(|| "unknown (tab_id, allowance_id) PayWord verifier".to_string())?;
+        let delta = verifier
+            .verify_wire_tick(wire)
+            .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
+        let accrued_payout = verifier
+            .accrued_payout()
+            .map_err(|e| format!("TabTickVerifier payout overflow: {e}"))?;
+        let highest_tick = verifier.highest_tick();
+        drop(map);
+        self.total_tab_ticks_verified
+            .fetch_add(u64::from(delta), Ordering::Relaxed);
+        Ok(PayTabTickBinResp {
+            delta_ticks: delta,
+            highest_tick,
+            accrued_payout,
+        })
+    }
 }
 
 pub struct WorkerHttpServer {
@@ -1162,6 +1647,14 @@ impl WorkerHttpServer {
                 dim_n: w.n_cols,
                 matrix_ptq1_root: weight_root,
             });
+            let int_weight = w.to_int_weight(&format!("ptq1-layer-{idx}")).ok().map(Arc::new);
+            let w_mat_root = build_w_mat_tree_from_ptq1_tiles(
+                w.weight_tiles(),
+                w.k_cols as usize,
+                w.n_cols as usize,
+                true,
+            )
+            .map(|(t, _, _)| t.root());
             let stream = StreamReinsPireServer::setup(
                 &stream_params,
                 &STREAM_CRS,
@@ -1174,6 +1667,9 @@ impl WorkerHttpServer {
             matrices.push(MatrixSlot {
                 weights: w,
                 stream,
+                int_weight,
+                w_mat_root,
+                packed: Mutex::new(BTreeMap::new()),
             });
         }
         let mroot = manifest_root(sha256, &manifest_entries)
@@ -1184,17 +1680,24 @@ impl WorkerHttpServer {
             model_id: cfg.model_id,
             worker_kp: cfg.worker_keypair,
             worker_sk,
+            stream_params,
             matrices,
             manifest_root: mroot,
             security: cfg.security,
             fee_per_prompt: cfg.fee_per_prompt,
             rpc_url: cfg.rpc_url,
             cheat_cell: cfg.cheat_cell,
+            packed_cheat: Mutex::new(PackedCheatMode::None),
             sessions: Mutex::new(BTreeMap::new()),
+            packed_sessions: Mutex::new(BTreeMap::new()),
             channels: Mutex::new(BTreeMap::new()),
             evidence_cache: Mutex::new(BTreeMap::new()),
+            packed_defense_cache: Mutex::new(BTreeMap::new()),
+            tab_verifiers: Mutex::new(BTreeMap::new()),
             anon_pools: Mutex::new(BTreeMap::new()),
             prestaged_hits: AtomicU64::new(0),
+            packed_queries_served: AtomicU64::new(0),
+            total_tab_ticks_verified: AtomicU64::new(0),
             ed448_signer,
         });
         let listener = TcpListener::bind(bind_addr)?;
@@ -1250,6 +1753,86 @@ impl WorkerHttpServer {
 
     pub fn prestaged_hits(&self) -> u64 {
         self.state.prestaged_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn packed_queries_served(&self) -> u64 {
+        self.state.packed_queries_served.load(Ordering::Relaxed)
+    }
+
+    pub fn total_tab_ticks_verified(&self) -> u64 {
+        self.state.total_tab_ticks_verified.load(Ordering::Relaxed)
+    }
+
+    pub fn worker_ed25519_pubkey(&self) -> [u8; 32] {
+        self.state.worker_sk.verifying_key().to_bytes()
+    }
+
+    /// Eagerly pre-setup `PackedStreamServerLayer` and per-row `Dispute58` `H'_W` roots across
+    /// all hosted matrices in parallel for `packed_rows`-way negacyclic ring-slot packing.
+    pub fn prepare_packed_layers(&self, packed_rows: usize) -> Result<(), NodeError> {
+        let st = Arc::clone(&self.state);
+        let n = st.matrices.len();
+        let res: Result<Vec<()>, String> = (0..n)
+            .into_par_iter()
+            .map(|m_idx| {
+                let bc = st.resolve_packed_block_cols(m_idx, packed_rows, 0)?;
+                let _ = st.get_or_build_packed_server(m_idx, packed_rows, bc)?;
+                Ok(())
+            })
+            .collect();
+        res.map(|_| ()).map_err(NodeError::Serialization)
+    }
+
+    /// Register a post-quantum `Tab` / `PayWord` [`TabTickVerifier`] on this worker server so
+    /// incoming `OP_PAY_TAB_TICK` (`108 B` `DTIK0001`) frames are verified in `~114 ns`.
+    pub fn register_tab_verifier(&self, verifier: TabTickVerifier) -> Result<(), NodeError> {
+        let mut map = self.state.tab_verifiers.lock().unwrap();
+        if map.len() >= MAX_CHANNELS && !map.contains_key(&(verifier.tab_id(), verifier.allowance_id())) {
+            return Err(NodeError::Http("tab_verifiers capacity exceeded".into()));
+        }
+        map.insert((verifier.tab_id(), verifier.allowance_id()), verifier);
+        Ok(())
+    }
+
+    /// Snapshot the highest verified [`TabTickVoucher`] for `(tab_id, allowance_id)`.
+    pub fn tab_verifier_voucher(
+        &self,
+        tab_id: &TabId,
+        allowance_id: &AllowanceId,
+    ) -> Option<TabTickVoucher> {
+        self.state
+            .tab_verifiers
+            .lock()
+            .unwrap()
+            .get(&(*tab_id, *allowance_id))
+            .map(TabTickVerifier::current_voucher)
+    }
+
+    /// Current `(highest_tick, accrued_payout)` for `(tab_id, allowance_id)`.
+    pub fn tab_verifier_stats(
+        &self,
+        tab_id: &TabId,
+        allowance_id: &AllowanceId,
+    ) -> Option<(u32, u64)> {
+        let map = self.state.tab_verifiers.lock().unwrap();
+        let v = map.get(&(*tab_id, *allowance_id))?;
+        Some((v.highest_tick(), v.accrued_payout().ok()?))
+    }
+
+    /// Configure adversarial fault injection for packed multi-row `OP_QUERY_PACKED_COMPACT` calls.
+    pub fn set_packed_cheat_mode(&self, mode: PackedCheatMode) {
+        *self.state.packed_cheat.lock().unwrap() = mode;
+    }
+
+    /// Retrieve cached per-row [`StreamWorkerDefense`] bundles retained for `(channel, seq)` so
+    /// an interactive `Dispute58` court test can exercise worker defense & single-step conviction.
+    pub fn packed_defenses(&self, channel: &[u8; 32], seq: u64) -> Option<Vec<StreamWorkerDefense>> {
+        self.state
+            .packed_defense_cache
+            .lock()
+            .unwrap()
+            .get(&(*channel, seq))
+            .cloned()
     }
 
     pub fn latest_cosigned(&self, channel: &[u8; 32]) -> Option<CoSigned> {
@@ -1348,7 +1931,7 @@ impl Drop for WorkerHttpServer {
     }
 }
 
-fn serve_worker_connection(state: &WorkerState, mut stream: TcpStream) {
+fn serve_worker_connection(state: &Arc<WorkerState>, mut stream: TcpStream) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(240)));
@@ -1396,7 +1979,7 @@ fn serve_worker_connection(state: &WorkerState, mut stream: TcpStream) {
     }
 }
 
-fn handle_worker_bin_frame(state: &WorkerState, frame: DrgBinFrame) -> DrgBinFrame {
+fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgBinFrame {
     let sid = frame.stream_id;
     let m_idx = usize::from(frame.matrix_idx);
     match frame.op {
@@ -1528,6 +2111,66 @@ fn handle_worker_bin_frame(state: &WorkerState, frame: DrgBinFrame) -> DrgBinFra
                 Err((_, msg)) => DrgBinFrame::error(sid, msg),
             }
         }
+        OP_STAGE_PACKED_KSK => match StagePackedKskBin::decode(&frame.payload) {
+            Ok(staged) => {
+                state.stage_packed_session_ksk(
+                    staged.session_id,
+                    staged.packed_rows as usize,
+                    staged.block_cols as usize,
+                    staged.upload,
+                    m_idx,
+                );
+                DrgBinFrame::response(
+                    sid,
+                    OP_STAGE_PACKED_KSK,
+                    FLAG_PACKED_MULTI_ROW,
+                    frame.matrix_idx,
+                    vec![1],
+                )
+            }
+            Err(e) => DrgBinFrame::error(sid, e.to_string()),
+        },
+        OP_QUERY_PACKED_COMPACT => {
+            let req = match QueryPackedCompactBinReq::decode(&frame.payload) {
+                Ok(r) => r,
+                Err(e) => return DrgBinFrame::error(sid, e.to_string()),
+            };
+            match state.execute_packed_query(m_idx, req) {
+                Ok(reply) => {
+                    let mut flags = FLAG_COMPACT_BSTAR_ONLY | FLAG_PACKED_MULTI_ROW;
+                    if state.matrices.len() > 1 {
+                        flags |= FLAG_MANIFEST_MATRIX;
+                    }
+                    if reply.ed448_bundle.is_some() {
+                        flags |= FLAG_HAS_ED448_RECEIPT;
+                    }
+                    if !reply.per_row_d58_open_sigs.is_empty() {
+                        flags |= FLAG_HAS_D58_OPEN_SIGS;
+                    }
+                    match reply.encode() {
+                        Ok(payload) => DrgBinFrame::response(
+                            sid,
+                            OP_QUERY_PACKED_COMPACT,
+                            flags,
+                            frame.matrix_idx,
+                            payload,
+                        ),
+                        Err(e) => DrgBinFrame::error(sid, e.to_string()),
+                    }
+                }
+                Err(msg) => DrgBinFrame::error(sid, msg),
+            }
+        }
+        OP_PAY_TAB_TICK => match state.verify_tab_tick_wire(&frame.payload) {
+            Ok(ack) => DrgBinFrame::response(
+                sid,
+                OP_PAY_TAB_TICK,
+                0,
+                frame.matrix_idx,
+                ack.encode().to_vec(),
+            ),
+            Err(msg) => DrgBinFrame::error(sid, msg),
+        },
         other => DrgBinFrame::error(sid, format!("unknown DRGBIN01 opcode {other}")),
     }
 }
@@ -1607,7 +2250,7 @@ fn err_json(msg: impl std::fmt::Display) -> Vec<u8> {
 }
 
 fn handle_worker_http_req(
-    state: &WorkerState,
+    state: &Arc<WorkerState>,
     method: &str,
     path: &str,
     _content_type: &str,
@@ -3188,6 +3831,74 @@ impl HttpWorkerClient {
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let frame = DrgBinFrame { stream_id, op, flags: 0, matrix_idx: 0, payload: payload.to_vec() };
         Ok(self.send_bin_frame(&frame)?.0.payload)
+    }
+
+    /// Fetch [`WorkerInfoResponse`] directly over the pooled `TCP_NODELAY` `DRGBIN01` socket
+    /// (`OP_INFO`, zero HTTP/1.1 connection overhead).
+    pub fn info_bin(&self) -> Result<WorkerInfoResponse, NodeError> {
+        let raw = self.call_bin(OP_INFO, &[])?;
+        serde_json::from_slice(&raw).map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    /// Pre-stage ONE shared Galois key (`KskUpload`) for multi-row packed `StreamReinsPIRe`
+    /// (`OP_STAGE_PACKED_KSK`) over the pooled `DRGBIN01` socket, triggering background wavefront
+    /// `PackedStreamServerLayer::prestage_mask` across all hosted matrices.
+    pub fn stage_packed_ksk_bin(
+        &self,
+        matrix_idx: u16,
+        session_id: &str,
+        packed_rows: u32,
+        block_cols: u32,
+        upload: &KskUpload,
+    ) -> Result<usize, NodeError> {
+        let payload = StagePackedKskBin::encode(session_id, packed_rows, block_cols, upload)?;
+        let sent_bytes = payload.len();
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let frame = DrgBinFrame {
+            stream_id: sid,
+            op: OP_STAGE_PACKED_KSK,
+            flags: FLAG_PACKED_MULTI_ROW,
+            matrix_idx,
+            payload,
+        };
+        let _ = self.send_bin_frame(&frame)?;
+        Ok(sent_bytes)
+    }
+
+    /// Execute a multi-row packed [`PackedStreamBatchQuery`] (`OP_QUERY_PACKED_COMPACT`) over the
+    /// pooled `DRGBIN01` socket, returning `b*`-only [`QueryPackedCompactBinResp`] + wire bytes.
+    pub fn query_packed_compact_bin(
+        &self,
+        matrix_idx: u16,
+        req: &QueryPackedCompactBinReq,
+    ) -> Result<(QueryPackedCompactBinResp, usize), NodeError> {
+        let payload = req.encode()?;
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let frame = DrgBinFrame {
+            stream_id: sid,
+            op: OP_QUERY_PACKED_COMPACT,
+            flags: FLAG_COMPACT_BSTAR_ONLY | FLAG_PACKED_MULTI_ROW,
+            matrix_idx,
+            payload,
+        };
+        let (resp, wire_bytes) = self.send_bin_frame(&frame)?;
+        let decoded = QueryPackedCompactBinResp::decode(&resp.payload)?;
+        Ok((decoded, wire_bytes))
+    }
+
+    /// Stream one `108 B` post-quantum [`TabTickFrame`] (`DTIK0001`, `OP_PAY_TAB_TICK`) over the
+    /// pooled `DRGBIN01` socket for `~114 ns` server-side `TabTickVerifier` verification.
+    pub fn pay_tab_tick_bin(&self, tick: &TabTickFrame) -> Result<PayTabTickBinResp, NodeError> {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let frame = DrgBinFrame {
+            stream_id: sid,
+            op: OP_PAY_TAB_TICK,
+            flags: 0,
+            matrix_idx: 0,
+            payload: encode_pay_tab_tick_req(tick).to_vec(),
+        };
+        let (resp, _) = self.send_bin_frame(&frame)?;
+        PayTabTickBinResp::decode(&resp.payload)
     }
 
     pub fn info(&self) -> Result<WorkerInfoResponse, NodeError> {

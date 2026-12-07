@@ -5796,6 +5796,48 @@ pub struct PackedStreamBatchQuery {
 }
 
 impl PackedStreamBatchQuery {
+    /// Build canonical `Dispute58` query chunk Merkle tree (`DPW/Q58/CHUNK/v1` / `DPW/Q58/NODE/v1`)
+    /// across all `packed_rows` packed rows (`packed_rows * (k / 16)` leaves).
+    pub fn dispute58_query_tree(
+        &self,
+    ) -> Option<(
+        hfhss_wire::col_dispute::dispute58::host::MerkleTree58,
+        Vec<[u8; hfhss_wire::col_dispute::dispute58::PACKED58_SUB16_BYTES]>,
+    )> {
+        hfhss_wire::col_dispute::dispute58::host::build_q58_tree(
+            &self.b_packed,
+            self.packed_rows,
+            self.k,
+        )
+    }
+
+    /// Canonical `Dispute58` `query_root` across all `packed_rows` packed rows.
+    pub fn dispute58_query_root(&self) -> Option<[u8; 32]> {
+        self.dispute58_query_tree().map(|(t, _)| t.root())
+    }
+
+    /// Build canonical single-row `Dispute58` query chunk Merkle tree for packed row slot `row_slot < packed_rows`
+    /// (`m_rows = 1`, `k / 16` leaves).
+    pub fn dispute58_row_query_tree(
+        &self,
+        row_slot: usize,
+    ) -> Option<(
+        hfhss_wire::col_dispute::dispute58::host::MerkleTree58,
+        Vec<[u8; hfhss_wire::col_dispute::dispute58::PACKED58_SUB16_BYTES]>,
+    )> {
+        if row_slot >= self.packed_rows {
+            return None;
+        }
+        let start = row_slot.checked_mul(self.k)?;
+        let row = self.b_packed.get(start..start + self.k)?;
+        hfhss_wire::col_dispute::dispute58::host::build_q58_tree(row, 1, self.k)
+    }
+
+    /// Canonical single-row `Dispute58` `query_root` for packed row slot `row_slot < packed_rows`.
+    pub fn dispute58_row_query_root(&self, row_slot: usize) -> Option<[u8; 32]> {
+        self.dispute58_row_query_tree(row_slot).map(|(t, _)| t.root())
+    }
+
     /// Canonical framed wire byte length (`24 B` header + 58-bit packed `b_packed`).
     pub fn wire_bytes(&self) -> usize {
         24 + (self.b_packed.len() * STREAM_Q_BITS as usize).div_ceil(8)
@@ -5914,6 +5956,38 @@ pub struct PackedStreamResponse {
 }
 
 impl PackedStreamResponse {
+    /// Build canonical `Dispute58` `b*` cell Merkle tree (`DPW/B58/CELL/v1` / `DPW/B58/NODE/v1`)
+    /// across all `packed_rows * n_cols` packed outputs.
+    pub fn dispute58_b_star_tree(
+        &self,
+    ) -> Option<hfhss_wire::col_dispute::dispute58::host::MerkleTree58> {
+        hfhss_wire::col_dispute::dispute58::host::build_b58_tree(&self.b_star)
+    }
+
+    /// Canonical `Dispute58` `b_star_root` across all `packed_rows * n_cols` packed outputs.
+    pub fn dispute58_b_star_root(&self) -> Option<[u8; 32]> {
+        self.dispute58_b_star_tree().map(|t| t.root())
+    }
+
+    /// Build canonical single-row `Dispute58` `b*` cell Merkle tree for packed row slot `row_slot < packed_rows`
+    /// (`m_rows = 1`, `n_cols` leaves).
+    pub fn dispute58_row_b_star_tree(
+        &self,
+        row_slot: usize,
+    ) -> Option<hfhss_wire::col_dispute::dispute58::host::MerkleTree58> {
+        if row_slot >= self.packed_rows {
+            return None;
+        }
+        let start = row_slot.checked_mul(self.n_cols)?;
+        let row = self.b_star.get(start..start + self.n_cols)?;
+        hfhss_wire::col_dispute::dispute58::host::build_b58_tree(row)
+    }
+
+    /// Canonical single-row `Dispute58` `b_star_root` for packed row slot `row_slot < packed_rows`.
+    pub fn dispute58_row_b_star_root(&self, row_slot: usize) -> Option<[u8; 32]> {
+        self.dispute58_row_b_star_tree(row_slot).map(|t| t.root())
+    }
+
     /// Compact wire bytes: `8 B` shape + 58-bit packed `b*` + `32 B` `y_root`.
     pub fn wire_bytes(&self) -> usize {
         8 + (self.b_star.len() * STREAM_Q_BITS as usize).div_ceil(8) + 32
@@ -6274,6 +6348,99 @@ impl PackedStreamServerLayer {
         let (resp, record) = self.apply_prestaged_scan(w, query, &pre)?;
         Some((resp, record, pre.public))
     }
+}
+
+/// Extracts all `packed_rows * w.n` rows of the linear packing operator `H'_{W, packed}`
+/// (row-major by `(row_slot, col)`, each row of length `p.ell * p.n` canonical residues mod
+/// `Q_STREAM`, gadget-major matching [`KskUpload::flatten_gadget_major`]).
+///
+/// Row `r * w.n + col` satisfies:
+/// `b*_{packed}[r, col] - Y_{packed}[r, col] == <row, ksk_b> mod Q_STREAM`
+/// for the single shared session Galois key `ksk_b`.
+pub fn extract_packed_h_prime_rows_ntt(
+    p: &StreamParams,
+    seed: &Digest,
+    layer: u64,
+    w: &IntWeight,
+    packed_rows: usize,
+    block_cols: usize,
+) -> Result<Vec<Vec<u64>>, StreamError> {
+    p.validate()?;
+    if packed_rows == 0
+        || block_cols == 0
+        || w.k == 0
+        || w.n == 0
+        || packed_rows.checked_mul(block_cols).is_none_or(|v| v > p.n)
+    {
+        return Err(StreamError::Shape);
+    }
+    let total_live = packed_rows.checked_mul(w.n).ok_or(StreamError::Shape)?;
+    let n = p.n;
+    let eng = PackedEngine::new(p, seed, layer, w, packed_rows, block_cols);
+    let mut rows = Vec::with_capacity(total_live);
+    eng.for_packed_blocks(true, |jb, bc| {
+        let live = (total_live - jb * n).min(n);
+        let blk_rows = extract_h_prime_block_from_chains(&eng.chain_eng, &bc, live);
+        rows.extend(blk_rows);
+    });
+    if rows.len() != total_live {
+        return Err(StreamError::Shape);
+    }
+    Ok(rows)
+}
+
+/// Computes all `packed_rows` per-row-slot Level-2 `Dispute58` `h_matrix_root`s (`[h_mat_root_r; packed_rows]`)
+/// directly from `H'_{W, packed}` without materializing all rows at once beyond the bounded block batch.
+pub fn packed_h_matrix_roots_ntt(
+    p: &StreamParams,
+    seed: &Digest,
+    layer: u64,
+    w: &IntWeight,
+    packed_rows: usize,
+    block_cols: usize,
+) -> Result<Vec<[u8; 32]>, StreamError> {
+    p.validate()?;
+    if packed_rows == 0
+        || block_cols == 0
+        || w.k == 0
+        || w.n == 0
+        || packed_rows.checked_mul(block_cols).is_none_or(|v| v > p.n)
+    {
+        return Err(StreamError::Shape);
+    }
+    let total_live = packed_rows.checked_mul(w.n).ok_or(StreamError::Shape)?;
+    let n = p.n;
+    let eng = PackedEngine::new(p, seed, layer, w, packed_rows, block_cols);
+    let mut col_roots = Vec::with_capacity(total_live);
+    let mut first_err: Option<StreamError> = None;
+    eng.for_packed_blocks(true, |jb, bc| {
+        if first_err.is_some() {
+            return;
+        }
+        let live = (total_live - jb * n).min(n);
+        let blk_rows = extract_h_prime_block_from_chains(&eng.chain_eng, &bc, live);
+        let blk_roots: Vec<Result<[u8; 32], StreamError>> =
+            par_map(live, |j| h_col_root(&blk_rows[j]));
+        for r in blk_roots {
+            match r {
+                Ok(root) => col_roots.push(root),
+                Err(e) => {
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+    });
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    if col_roots.len() != total_live {
+        return Err(StreamError::Shape);
+    }
+    Ok(col_roots
+        .chunks_exact(w.n)
+        .map(h_matrix_root)
+        .collect())
 }
 
 /// Pre-decrypt Freivalds sketch for [`PackedStreamBatchQuery`] (`sk_reads == 0` on any worker tamper!).
