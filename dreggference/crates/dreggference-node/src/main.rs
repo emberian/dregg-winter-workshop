@@ -11,6 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dark_pouw::stream_reinspire::{DirectStreamSketch, StreamParams};
 use dark_pouw::xof::SeedSource;
+use dregg_id::ed448::Ed448SigningKey;
 use dreggference_node::binwire::QueryBinReq;
 use dreggference_node::cli_total;
 use dreggference_node::chain::{derive_ata, load_keypair_file, ChainClient, RpcChainClient};
@@ -20,12 +21,14 @@ use dreggference_node::channel::{
 };
 use dreggference_node::http_node::{
     HttpWatcherClient, HttpWorkerClient, QueryRequest, SettleChannelRequest, WatcherHttpServer,
-    WatcherServerConfig, WorkerHttpServer, WorkerServerConfig, STREAM_CRS,
+    WatcherServerConfig, WorkerEd448PersistentConfig, WorkerHttpServer, WorkerServerConfig,
+    STREAM_CRS,
 };
 use dreggference_node::inference::{
     ClientTier, MobileEdgeSpecRunner, ModelSketchBundle, Ptq1MatrixWorker, SecurityTier,
     StageSettledVerifier, StreamReinsPireClient, ThinClientHint, PTJ1_K,
 };
+use dreggference_node::worker_ed448::DEFAULT_SIGNER_CACHE_CAPACITY;
 use dreggference_sdk::channel::{
     ix_force_close_finalize, ix_force_close_init, ix_open_channel, ChannelKeys, ChannelToken,
 };
@@ -73,7 +76,8 @@ OFF-CHAIN PREPARATION:
                          Precompute zero-weight SSV1 pre-decrypt Settled verifier
 
 NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
-  serve                  Run GPU worker (--listen HOST:PORT --weights FILE [--matrix K:N:FILE ...] --keypair KP)
+  serve                  Run GPU worker (--listen HOST:PORT --weights FILE [--matrix K:N:FILE ...] --keypair KP
+                         [--ed448-key FILE --ed448-journal FILE [--ed448-epoch N] [--ed448-pq-root HEX] [--ed448-cache-capacity N]])
   query                  Stream verified confidential queries (--worker URL --channel PDA ...)
                          Tiers: --client-tier laptop (mmap --weights) | mobile (--sketch + EdgeSovereignHead/SpecBatcher T=8)
                                 | browser (--sketch only, 0 B weights, Watcher auto-slash on cheat).
@@ -132,6 +136,30 @@ fn parse_hex_fixed<const N: usize>(s: &str, name: &str) -> Result<[u8; N], Strin
 
 fn hex_of(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn load_ed448_signing_key(path: &std::path::Path) -> Result<Ed448SigningKey, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() == 57 {
+        let seed: [u8; 57] = raw.try_into().expect("57");
+        return Ok(Ed448SigningKey::from_seed(seed));
+    }
+    if let Ok(s) = std::str::from_utf8(&raw) {
+        let trimmed = s.trim();
+        if let Ok(seed) = parse_hex_fixed::<57>(trimmed, "ed448-key") {
+            return Ok(Ed448SigningKey::from_seed(seed));
+        }
+        if let Ok(bytes) = serde_json::from_str::<Vec<u8>>(trimmed) {
+            if bytes.len() == 57 || bytes.len() == 114 {
+                let seed: [u8; 57] = bytes[..57].try_into().expect("57");
+                return Ok(Ed448SigningKey::from_seed(seed));
+            }
+        }
+    }
+    Err(format!(
+        "{}: expected 57-byte Ed448 seed (57 raw bytes, 114 hex chars, or 57/114-byte JSON array)",
+        path.display()
+    ))
 }
 
 fn run() -> Result<(), String> {
@@ -849,6 +877,11 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
     let mut fee: u64 = 1_000;
     let mut cheat_cell: Option<(usize, usize)> = None;
     let mut test_ring_n: Option<usize> = None;
+    let mut ed448_key_path: Option<PathBuf> = None;
+    let mut ed448_journal_path: Option<PathBuf> = None;
+    let mut ed448_epoch: u64 = 0;
+    let mut ed448_pq_root = [0u8; 32];
+    let mut ed448_cache_capacity: usize = DEFAULT_SIGNER_CACHE_CAPACITY;
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
@@ -882,9 +915,48 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                         .map_err(|_| "bad test ring")?,
                 );
             }
+            "--ed448-key" => ed448_key_path = Some(PathBuf::from(p.take_val("--ed448-key")?)),
+            "--ed448-journal" => {
+                ed448_journal_path = Some(PathBuf::from(p.take_val("--ed448-journal")?))
+            }
+            "--ed448-epoch" => {
+                ed448_epoch = p
+                    .take_val("--ed448-epoch")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--ed448-pq-root" => {
+                ed448_pq_root = parse_hex_fixed::<32>(&p.take_val("--ed448-pq-root")?, "ed448-pq-root")?
+            }
+            "--ed448-cache-capacity" => {
+                ed448_cache_capacity = p
+                    .take_val("--ed448-cache-capacity")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             other => return Err(format!("unknown flag for serve: {other}")),
         }
     }
+
+    let ed448_signer = match (ed448_key_path, ed448_journal_path) {
+        (Some(_), None) => {
+            return Err(
+                "--ed448-key requires --ed448-journal for crash-persistent anti-equivocation journaling"
+                    .into(),
+            );
+        }
+        (None, Some(_)) => {
+            return Err("--ed448-journal requires --ed448-key".into());
+        }
+        (Some(key_path), Some(journal_path)) => Some(WorkerEd448PersistentConfig {
+            signing_key: load_ed448_signing_key(&key_path)?,
+            epoch: ed448_epoch,
+            pq_root: ed448_pq_root,
+            journal_path,
+            max_entries: ed448_cache_capacity,
+        }),
+        (None, None) => None,
+    };
 
     let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
         .map_err(|e| e.to_string())?;
@@ -916,13 +988,18 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
             fee_per_prompt: fee,
             rpc_url: Some(rpc_url),
             cheat_cell,
+            ed448_signer,
         },
     )
     .map_err(|e| e.to_string())?;
     println!(
-        "worker serving | url={} pubkey={} model_id={} layers={} dims={}x{} security={} root={} drgbin=true cheat={:?}",
+        "worker serving | url={} pubkey={} ed448_pubkey={} model_id={} layers={} dims={}x{} security={} root={} drgbin=true cheat={:?}",
         srv.base_url(),
         worker_pk,
+        srv.ed448_verifying_key()
+            .map(|vk| hex_of(vk.as_bytes()))
+            .as_deref()
+            .unwrap_or("disabled"),
         model_id,
         num_layers,
         dim_k,
@@ -1689,5 +1766,61 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_refuses_ed448_key_without_persistent_journal() {
+        let mut p = ArgParser::new(vec![
+            "--ed448-key".into(),
+            "worker.ed448".into(),
+        ]);
+        let err = cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "--ed448-key requires --ed448-journal for crash-persistent anti-equivocation journaling"
+        );
+
+        let mut p2 = ArgParser::new(vec![
+            "--ed448-journal".into(),
+            "worker.journal".into(),
+        ]);
+        let err2 = cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p2)
+            .unwrap_err();
+        assert_eq!(err2, "--ed448-journal requires --ed448-key");
+    }
+
+    #[test]
+    fn load_ed448_signing_key_parses_raw_hex_and_json_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = [0x3Au8; 57];
+        let expected_vk = Ed448SigningKey::from_seed(seed).verifying_key();
+
+        let raw_p = dir.path().join("raw.key");
+        std::fs::write(&raw_p, seed).unwrap();
+        assert_eq!(load_ed448_signing_key(&raw_p).unwrap().verifying_key(), expected_vk);
+
+        let hex_p = dir.path().join("hex.key");
+        std::fs::write(&hex_p, format!("0x{}\n", hex_of(&seed))).unwrap();
+        assert_eq!(load_ed448_signing_key(&hex_p).unwrap().verifying_key(), expected_vk);
+
+        let json57_p = dir.path().join("json57.key");
+        std::fs::write(&json57_p, serde_json::to_vec(&seed.to_vec()).unwrap()).unwrap();
+        assert_eq!(load_ed448_signing_key(&json57_p).unwrap().verifying_key(), expected_vk);
+
+        let mut kp114 = seed.to_vec();
+        kp114.extend_from_slice(expected_vk.as_bytes());
+        let json114_p = dir.path().join("json114.key");
+        std::fs::write(&json114_p, serde_json::to_vec(&kp114).unwrap()).unwrap();
+        assert_eq!(load_ed448_signing_key(&json114_p).unwrap().verifying_key(), expected_vk);
+
+        let bad_p = dir.path().join("bad.key");
+        std::fs::write(&bad_p, b"not-a-valid-key").unwrap();
+        assert!(load_ed448_signing_key(&bad_p).is_err());
     }
 }

@@ -212,6 +212,7 @@ fn http_stream_reinspire_everyday80_2tx_dregg_settlement_and_exact_recovery() {
             fee_per_prompt: 5_000,
             rpc_url: None,
             cheat_cell: None,
+            ed448_signer: None,
         },
     )
     .unwrap();
@@ -366,6 +367,7 @@ fn http_tch1_keygate_unix_socket_and_live_cheat_watcher_slash() {
             fee_per_prompt: 2_000,
             rpc_url: None,
             cheat_cell: Some((0, 17)),
+            ed448_signer: None,
         },
     )
     .unwrap();
@@ -558,6 +560,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
             fee_per_prompt: 3_000,
             rpc_url: None,
             cheat_cell: None,
+            ed448_signer: None,
         },
     )
     .unwrap();
@@ -692,6 +695,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
             fee_per_prompt: 3_000,
             rpc_url: None,
             cheat_cell: Some((0, 17)),
+            ed448_signer: None,
         },
     )
     .unwrap();

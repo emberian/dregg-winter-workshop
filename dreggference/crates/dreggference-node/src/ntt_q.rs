@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Negacyclic NTT over `Z_Q_STREAM[X] / (X^2048 + 1)`.
 //!
-//! `Q_STREAM = 1 mod 16384`, so the ring has a primitive `4096`-th root of unity and products are
-//! computed directly in `Z_Q`. A shard keeps `NTT(s^(v))`, `NTT(tau_{-1}(s^(v)))` and `NTT(A_1)`,
-//! `NTT(A_2)`, so one unmask is `2 N` pointwise products and one inverse transform.
+//! `Q_STREAM = 1 mod 16384`, so the ring has a primitive `4096`-th root of unity and negacyclic
+//! products are computed directly in `Z_Q`.
 //!
 //! Dispatches to runtime-detected AVX2 (`x86_64`) / NEON (`aarch64`) 62-bit Shoup butterflies
 //! (vectorized across all stages including `half == 2` and `half == 1`) and 4-mul Proth-58
@@ -15,7 +14,8 @@ use dark_pouw::stream_reinspire::ntt_q_simd::{
     self, NttQTables,
 };
 
-use crate::enclave_quorum::RING_N;
+/// Ring degree of the `Everyday80` `StreamReinsPIRe` profile.
+pub const RING_N: usize = 2048;
 
 #[inline]
 fn tables() -> &'static NttQTables {
@@ -77,8 +77,30 @@ pub fn ring_mul(a: &[u64], b: &[u64]) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enclave_quorum::seeded_words;
     use dark_pouw::stream_reinspire::{ring_mul_naive, Q_STREAM};
+    use sha2::{Digest, Sha256};
+
+    fn seeded_words(seed: &[u8]) -> impl FnMut() -> u64 {
+        let mut h = Sha256::new();
+        h.update(seed);
+        let key: [u8; 32] = h.finalize().into();
+        let mut ctr = 0u64;
+        let mut block = [0u8; 32];
+        let mut pos = 32usize;
+        move || {
+            if pos >= 32 {
+                let mut h = Sha256::new();
+                h.update(key);
+                h.update(ctr.to_le_bytes());
+                block = h.finalize().into();
+                ctr += 1;
+                pos = 0;
+            }
+            let word = u64::from_le_bytes(block[pos..pos + 8].try_into().expect("8"));
+            pos += 8;
+            word
+        }
+    }
 
     fn poly(seed: &[u8]) -> Vec<u64> {
         let mut next = seeded_words(seed);

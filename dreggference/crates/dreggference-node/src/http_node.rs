@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,6 +24,7 @@ use base64::Engine;
 use dark_pouw::stream_reinspire::{
     KskUpload, PrestagedMask, StreamLayerParams, StreamMaskPublic, StreamParams, StreamResponse,
 };
+use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey};
 use dreggference_sdk::channel::{
     build_open_anon_pool_v0_tx, decode_address_lookup_table_addresses, ix_channel_signatures,
     ix_checkpoint_channel, ix_verified_open_attestation, ChannelKeys, ChannelToken, Payees,
@@ -63,6 +65,7 @@ use crate::connections::Permit;
 use crate::inference::{
     stream_query_from_bytes, Ptq1MatrixWorker, SecurityTier, StreamReinsPireServer, PTJ1_Q5,
 };
+use crate::worker_ed448::{WorkerEd448Signer, WorkerSignerError, WorkerStreamReceipt};
 use crate::NodeError;
 
 const MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
@@ -194,6 +197,8 @@ pub struct WorkerInfoResponse {
     pub drgbin_enabled: bool,
     #[serde(default)]
     pub prestaged_hits: u64,
+    #[serde(default)]
+    pub ed448_pubkey_hex: Option<String>,
 }
 
 fn default_one_u32() -> u32 {
@@ -819,6 +824,31 @@ fn read_http_request_keepalive(
 // Real Worker Server (`dreggference-node serve`): Persistent `DRGBIN01` + HTTP/1.1 `Keep-Alive`
 // -----------------------------------------------------------------------------------------------
 
+/// Persistent Ed448 anti-equivocation signer configuration for [`WorkerHttpServer`].
+pub struct WorkerEd448PersistentConfig {
+    pub signing_key: Ed448SigningKey,
+    pub epoch: u64,
+    pub pq_root: [u8; 32],
+    pub journal_path: PathBuf,
+    pub max_entries: usize,
+}
+
+impl std::fmt::Debug for WorkerEd448PersistentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerEd448PersistentConfig")
+            .field(
+                "verifying_key",
+                &hex_encode(self.signing_key.verifying_key().as_bytes()),
+            )
+            .field("signing_key", &"<redacted>")
+            .field("epoch", &self.epoch)
+            .field("pq_root", &hex_encode(&self.pq_root))
+            .field("journal_path", &self.journal_path)
+            .field("max_entries", &self.max_entries)
+            .finish()
+    }
+}
+
 pub struct WorkerServerConfig {
     pub program_id: Address,
     pub model_id: u64,
@@ -832,6 +862,9 @@ pub struct WorkerServerConfig {
     pub rpc_url: Option<String>,
     /// Optional adversarial fault `(row, col)` adding `+1 mod Q5` (strictly for fraud-slashing tests).
     pub cheat_cell: Option<(usize, usize)>,
+    /// Optional crash-persistent Ed448 anti-equivocation signer opened via
+    /// [`WorkerEd448Signer::open_persistent`].
+    pub ed448_signer: Option<WorkerEd448PersistentConfig>,
 }
 
 struct MatrixSlot {
@@ -867,6 +900,7 @@ struct WorkerState {
     evidence_cache: Mutex<BTreeMap<([u8; 32], u64), CachedEvidence>>,
     anon_pools: Mutex<BTreeMap<[u8; 32], Arc<Mutex<AnonPoolLedger>>>>,
     prestaged_hits: AtomicU64,
+    ed448_signer: Option<Mutex<WorkerEd448Signer>>,
 }
 
 impl WorkerState {
@@ -1095,6 +1129,19 @@ pub struct WorkerHttpServer {
 
 impl WorkerHttpServer {
     pub fn start(bind_addr: &str, cfg: WorkerServerConfig) -> Result<Self, NodeError> {
+        let ed448_signer = match cfg.ed448_signer {
+            Some(edcfg) => Some(Mutex::new(
+                WorkerEd448Signer::open_persistent(
+                    edcfg.signing_key,
+                    edcfg.epoch,
+                    edcfg.pq_root,
+                    &edcfg.journal_path,
+                    edcfg.max_entries,
+                )
+                .map_err(|e| NodeError::Io(std::io::Error::other(e)))?,
+            )),
+            None => None,
+        };
         let seed: [u8; 32] = cfg.worker_keypair.to_bytes()[..32].try_into().unwrap();
         let worker_sk = SigningKey::from_bytes(&seed);
         let stream_params = cfg
@@ -1148,6 +1195,7 @@ impl WorkerHttpServer {
             evidence_cache: Mutex::new(BTreeMap::new()),
             anon_pools: Mutex::new(BTreeMap::new()),
             prestaged_hits: AtomicU64::new(0),
+            ed448_signer,
         });
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
@@ -1215,6 +1263,28 @@ impl WorkerHttpServer {
 
     pub fn stream_server(&self) -> Option<&StreamReinsPireServer> {
         self.state.matrices[0].stream.as_deref()
+    }
+
+    /// Returns the Ed448 verifying key if this worker was started with a persistent Ed448 signer.
+    pub fn ed448_verifying_key(&self) -> Option<Ed448VerifyingKey> {
+        self.state
+            .ed448_signer
+            .as_ref()
+            .map(|s| s.lock().unwrap().verifying_key())
+    }
+
+    /// Sign (or return the idempotently cached) `CorruptStreamColumn` commitment via the worker's
+    /// crash-persistent [`WorkerEd448Signer`].
+    pub fn sign_ed448_commitment(
+        &self,
+        receipt: &WorkerStreamReceipt,
+    ) -> Result<Ed448Signature, WorkerSignerError> {
+        let signer = self
+            .state
+            .ed448_signer
+            .as_ref()
+            .ok_or(WorkerSignerError::SignerNotConfigured)?;
+        signer.lock().unwrap().sign_commitment(receipt)
     }
 
     /// Start the worker HTTP server and register a `DRGPOOL2` anonymous Merkle pool in one call.
@@ -1478,6 +1548,10 @@ fn build_worker_info(state: &WorkerState) -> WorkerInfoResponse {
         stream_enabled: m0.stream.is_some(),
         drgbin_enabled: true,
         prestaged_hits: state.prestaged_hits.load(Ordering::Relaxed),
+        ed448_pubkey_hex: state
+            .ed448_signer
+            .as_ref()
+            .map(|s| hex_encode(s.lock().unwrap().verifying_key().as_bytes())),
     }
 }
 
@@ -3557,6 +3631,7 @@ mod tests {
                     fee_per_prompt: 1_000,
                     rpc_url: None,
                     cheat_cell: None,
+                    ed448_signer: None,
                 },
                 AnonPoolPolicyConfig {
                     pool_id,
@@ -3841,6 +3916,7 @@ mod tests {
                 fee_per_prompt: 1_000,
                 rpc_url: None,
                 cheat_cell: None,
+                ed448_signer: None,
             },
             AnonPoolPolicyConfig {
                 pool_id,
@@ -4250,6 +4326,7 @@ mod tests {
                 fee_per_prompt: 1_000,
                 rpc_url: None,
                 cheat_cell: None,
+                ed448_signer: None,
             },
             AnonPoolPolicyConfig {
                 pool_id,
@@ -4378,6 +4455,7 @@ mod tests {
                 fee_per_prompt: 1_000,
                 rpc_url: None,
                 cheat_cell: None,
+                ed448_signer: None,
             },
             AnonPoolPolicyConfig {
                 pool_id,
@@ -4799,5 +4877,113 @@ mod tests {
         let decoded: VersionedTransaction = bincode::deserialize(&wire).unwrap();
         assert!(matches!(decoded.message, solana_message::VersionedMessage::V0(_)));
         println!("k=5 v0 ALT wire tx size: {} B (MTU {SOLANA_PACKET_MTU} B)", wire.len());
+    }
+
+    #[test]
+    fn worker_http_server_persistent_ed448_signer_enforces_lock_and_restart_anti_equivocation() {
+        use dregg_id::ed448::SIGNATURE_LEN;
+
+        let program_id = Address::new_unique();
+        let worker_kp = Keypair::new();
+        let ed_sk = Ed448SigningKey::from_seed([0x51; 57]);
+        let pq_root = [0x6A; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("http_worker_ed448.log");
+
+        let mk_cfg = || {
+            let ed_cfg = WorkerEd448PersistentConfig {
+                signing_key: ed_sk.clone(),
+                epoch: 7,
+                pq_root,
+                journal_path: journal_path.clone(),
+                max_entries: 16,
+            };
+            // Verify Debug formatting redacts the secret seed.
+            let dbg = format!("{ed_cfg:?}");
+            assert!(dbg.contains("<redacted>"));
+            assert!(!dbg.contains(&hex_encode(ed_sk.as_seed())));
+            WorkerServerConfig {
+                program_id,
+                model_id: 1,
+                worker_keypair: worker_kp.insecure_clone(),
+                weights: tiny_worker_weights(),
+                extra_matrices: Vec::new(),
+                security: SecurityTier::Everyday80,
+                stream_params_override: Some(StreamParams::insecure_test(16)),
+                fee_per_prompt: 1_000,
+                rpc_url: None,
+                cheat_cell: None,
+                ed448_signer: Some(ed_cfg),
+            }
+        };
+
+        let srv1 = WorkerHttpServer::start("127.0.0.1:0", mk_cfg()).unwrap();
+        assert_eq!(srv1.ed448_verifying_key(), Some(ed_sk.verifying_key()));
+        let info = HttpWorkerClient::new(srv1.base_url()).info().unwrap();
+        assert_eq!(
+            info.ed448_pubkey_hex.as_deref(),
+            Some(hex_encode(ed_sk.verifying_key().as_bytes()).as_str())
+        );
+
+        // Concurrent server on the exact same journal MUST be blocked via OS flock (`JournalLocked`).
+        #[cfg(unix)]
+        {
+            let err = match WorkerHttpServer::start("127.0.0.1:0", mk_cfg()) {
+                Ok(_) => panic!("concurrent server must fail with JournalLocked"),
+                Err(e) => e,
+            };
+            match err {
+                NodeError::Io(io_err) => {
+                    let inner = io_err
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<WorkerSignerError>());
+                    assert_eq!(inner, Some(&WorkerSignerError::JournalLocked));
+                }
+                other => panic!("expected NodeError::Io(JournalLocked), got {other:?}"),
+            }
+        }
+
+        // Sign a commitment through srv1, verify idempotence and anti-equivocation.
+        let rc = WorkerStreamReceipt {
+            channel: [0xC7; 32],
+            worker: ed_sk.verifying_key(),
+            model_id: 1,
+            matrix_idx: 0,
+            m_rows: 1,
+            seq: 42,
+            issued_slot: 10_000,
+            query_root: [0x11; 32],
+            ksk_root: [0x22; 32],
+            y_root: [0x33; 32],
+            b_star_root: [0x44; 32],
+            fee: 1_000,
+            signature: Ed448Signature([0u8; SIGNATURE_LEN]),
+        }
+        .sign(&ed_sk);
+        let sig1 = srv1.sign_ed448_commitment(&rc).unwrap();
+        assert_eq!(srv1.sign_ed448_commitment(&rc).unwrap(), sig1);
+
+        let mut equiv = rc;
+        equiv.issued_slot += 1;
+        let equiv = equiv.sign(&ed_sk);
+        assert_eq!(
+            srv1.sign_ed448_commitment(&equiv),
+            Err(WorkerSignerError::EquivocationRefused {
+                channel: rc.channel,
+                seq: rc.seq,
+            })
+        );
+
+        // Restart server on the same journal: idempotent retry returns cached sig, equivocation stays blocked!
+        drop(srv1);
+        let srv2 = WorkerHttpServer::start("127.0.0.1:0", mk_cfg()).unwrap();
+        assert_eq!(srv2.sign_ed448_commitment(&rc).unwrap(), sig1);
+        assert_eq!(
+            srv2.sign_ed448_commitment(&equiv),
+            Err(WorkerSignerError::EquivocationRefused {
+                channel: rc.channel,
+                seq: rc.seq,
+            })
+        );
     }
 }
