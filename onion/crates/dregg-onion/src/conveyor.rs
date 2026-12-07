@@ -56,7 +56,7 @@ pub const CELL_HEADER_LEN: usize = 5;
 /// Every cohort locks one cell size to eliminate packet-size fingerprinting:
 /// - [`CellClass::Small4KiB`] (`4,096 B`): coded droplets, `dragon_dead_drop` DPF queries & `4 KiB` responses.
 /// - [`CellClass::Stream40KiB`] (`40,960 B`): 58-bit `StreamReinsPIRe` `K=5120` queries (`37,120 B`)
-///   + framing + `548 B` `SURB-AHDR` envelope in **1 single cell** with headroom!
+///   + framing + `596 B` `SURB-AHDR` envelope in **1 single cell** with headroom!
 /// - [`CellClass::Large64KiB`] (`65,536 B`): `StreamReinsPIRe` session `ksk` / multi-block payloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CellClass {
@@ -707,13 +707,14 @@ pub struct CoverCircuitPool {
     class: CellClass,
     cover_format: CoverPayloadFormat,
     r3_pk: Decaf448Point,
-    tokens: Vec<([u8; 32], [u8; FS_SEALED_LEN])>,
+    tokens: Vec<([u8; 32], [u8; FS_SEALED_LEN], [u8; 32])>,
 }
 
 impl Drop for CoverCircuitPool {
     fn drop(&mut self) {
-        for (k, _) in &mut self.tokens {
+        for (k, _, preauth) in &mut self.tokens {
             k.zeroize();
+            preauth.zeroize();
         }
     }
 }
@@ -734,10 +735,10 @@ impl CoverCircuitPool {
     ) -> Result<Self, HornetError> {
         let mut tokens = Vec::with_capacity(batch_size);
         for _ in 0..batch_size {
-            let (k_fwd, mut k_bwd, fs_fwd, _fs_bwd) =
+            let (k_fwd, mut k_bwd, fs_fwd, _fs_bwd, preauth_key) =
                 setup_single_hop_sphinx(r3, cohort_id, t_start, t_end, r2_id, worker_id, None)?;
             k_bwd.zeroize();
-            tokens.push((k_fwd, fs_fwd));
+            tokens.push((k_fwd, fs_fwd, preauth_key));
         }
         Ok(Self {
             cohort_id,
@@ -772,7 +773,7 @@ impl CoverCircuitPool {
         }
         let mut tokens = Vec::with_capacity(batch_size);
         for pass in passes.iter().take(batch_size) {
-            let (k_fwd, mut k_bwd, fs_fwd, _fs_bwd) = setup_single_hop_sphinx(
+            let (k_fwd, mut k_bwd, fs_fwd, _fs_bwd, preauth_key) = setup_single_hop_sphinx(
                 r3,
                 cohort_id,
                 t_start,
@@ -782,7 +783,7 @@ impl CoverCircuitPool {
                 Some((pass, r3_verifier)),
             )?;
             k_bwd.zeroize();
-            tokens.push((k_fwd, fs_fwd));
+            tokens.push((k_fwd, fs_fwd, preauth_key));
         }
         Ok(Self {
             cohort_id,
@@ -827,7 +828,10 @@ impl CoverCircuitPool {
     /// frame in a tick; payload matches the configured [`CoverPayloadFormat`] and is opaque to `R_3`,
     /// while `FS_wire` is freshly re-sealed under a CSPRNG ephemeral Decaf448 scalar).
     pub fn build_cover_frame(&self, tick_id: u64, idx: usize) -> Result<ForwardPacket, ConveyorError> {
-        let (k_cov, fs_cov) = self.tokens.get(idx).ok_or(ConveyorError::CoverPoolExhausted)?;
+        let (k_cov, fs_cov, preauth_key) = self
+            .tokens
+            .get(idx)
+            .ok_or(ConveyorError::CoverPoolExhausted)?;
         let cell = match self.cover_format {
             CoverPayloadFormat::UniformRandom => pack_opaque_cover_cell(self.class),
             CoverPayloadFormat::SealedDecaf448 => pack_opaque_sealed_cover_cell(self.class),
@@ -836,6 +840,7 @@ impl CoverCircuitPool {
             tick_id,
             self.cohort_id,
             &self.r3_pk,
+            preauth_key,
             k_cov,
             fs_cov,
             &cell,
@@ -848,18 +853,22 @@ impl CoverCircuitPool {
 /// Decaf448 Sphinx circuit setup (`ClientCircuit::setup` or `ClientCircuit::setup_with_epoch_passes`)
 /// so none of `R_1`, `R_2`, or `R_3` see cover-specific setup RPCs distinct from normal client circuits.
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub struct CoverReturnPool {
     cohort_id: u32,
     class: CellClass,
     relay_pks: [Decaf448Point; HOPS],
-    routes: Vec<([[u8; 32]; HOPS], [[u8; FS_SEALED_LEN]; HOPS])>,
+    routes: Vec<([[u8; 32]; HOPS], [[u8; FS_SEALED_LEN]; HOPS], [[u8; 32]; HOPS])>,
 }
 
 impl Drop for CoverReturnPool {
     fn drop(&mut self) {
-        for (keys, _) in &mut self.routes {
+        for (keys, _, preauth_keys) in &mut self.routes {
             for k in keys {
                 k.zeroize();
+            }
+            for pk in preauth_keys {
+                pk.zeroize();
             }
         }
     }
@@ -878,7 +887,7 @@ impl CoverReturnPool {
         let mut routes = Vec::with_capacity(count);
         for _ in 0..count {
             let circuit = ClientCircuit::setup(relays, 0, cohort_id, t_start, t_end)?;
-            routes.push((*circuit.keys_bwd(), circuit.fs_bwd));
+            routes.push((*circuit.keys_bwd(), circuit.fs_bwd, *circuit.preauth_keys()));
         }
         Ok(Self {
             cohort_id,
@@ -910,7 +919,7 @@ impl CoverReturnPool {
             let circuit = ClientCircuit::setup_with_epoch_passes(
                 relays, verifiers, hop_passes, 0, cohort_id, t_start, t_end,
             )?;
-            routes.push((*circuit.keys_bwd(), circuit.fs_bwd));
+            routes.push((*circuit.keys_bwd(), circuit.fs_bwd, *circuit.preauth_keys()));
         }
         Ok(Self {
             cohort_id,
@@ -930,9 +939,13 @@ impl CoverReturnPool {
 
     /// Build a fresh 3-hop cover [`SurbEnvelope`] for return slot `idx` at `tick_id`.
     pub fn build_cover_surb(&self, tick_id: u64, idx: usize) -> Result<SurbEnvelope, ConveyorError> {
-        let (keys, fs_bwd) = self.routes.get(idx).ok_or(ConveyorError::CoverPoolExhausted)?;
+        let (keys, fs_bwd, preauth_keys) = self
+            .routes
+            .get(idx)
+            .ok_or(ConveyorError::CoverPoolExhausted)?;
         Ok(build_surb_envelope_from_bwd_hops(
             &self.relay_pks,
+            preauth_keys,
             keys,
             fs_bwd,
             tick_id,
@@ -960,13 +973,14 @@ struct R1CoverBackwardPool {
     cohort_id: u32,
     class: CellClass,
     r1_pk: Decaf448Point,
-    tokens: Vec<([u8; 32], [u8; FS_SEALED_LEN])>,
+    tokens: Vec<([u8; 32], [u8; FS_SEALED_LEN], [u8; 32])>,
 }
 
 impl Drop for R1CoverBackwardPool {
     fn drop(&mut self) {
-        for (k, _) in &mut self.tokens {
+        for (k, _, preauth) in &mut self.tokens {
             k.zeroize();
+            preauth.zeroize();
         }
     }
 }
@@ -983,10 +997,10 @@ impl R1CoverBackwardPool {
     ) -> Result<Self, HornetError> {
         let mut tokens = Vec::with_capacity(count);
         for _ in 0..count {
-            let (mut k_fwd, k_bwd, _fs_fwd, fs_bwd) =
+            let (mut k_fwd, k_bwd, _fs_fwd, fs_bwd, preauth_key) =
                 setup_single_hop_sphinx(r1, cohort_id, t_start, t_end, 0, r2_id, None)?;
             k_fwd.zeroize();
-            tokens.push((k_bwd, fs_bwd));
+            tokens.push((k_bwd, fs_bwd, preauth_key));
         }
         Ok(Self {
             cohort_id,
@@ -1013,7 +1027,7 @@ impl R1CoverBackwardPool {
         }
         let mut tokens = Vec::with_capacity(count);
         for pass in passes.iter().take(count) {
-            let (mut k_fwd, k_bwd, _fs_fwd, fs_bwd) = setup_single_hop_sphinx(
+            let (mut k_fwd, k_bwd, _fs_fwd, fs_bwd, preauth_key) = setup_single_hop_sphinx(
                 r1,
                 cohort_id,
                 t_start,
@@ -1023,7 +1037,7 @@ impl R1CoverBackwardPool {
                 Some((pass, r1_verifier)),
             )?;
             k_fwd.zeroize();
-            tokens.push((k_bwd, fs_bwd));
+            tokens.push((k_bwd, fs_bwd, preauth_key));
         }
         Ok(Self {
             cohort_id,
@@ -1035,8 +1049,10 @@ impl R1CoverBackwardPool {
 
     fn build_r1_cover_backward(&self, tick_id: u64, idx: usize) -> BackwardPacket {
         let mut pkt = build_random_cover_backward(tick_id, self.cohort_id, self.class);
-        if let Some((k0, fs0)) = self.tokens.get(idx) {
-            if let Ok(wire_fs0) = seal_fs_wire(&self.r1_pk, fs0, 1, tick_id, self.cohort_id, &pkt.iv) {
+        if let Some((k0, fs0, preauth0)) = self.tokens.get(idx) {
+            if let Ok(wire_fs0) =
+                seal_fs_wire(&self.r1_pk, preauth0, fs0, 1, tick_id, self.cohort_id, &pkt.iv)
+            {
                 pkt.ahdr[..FS_WIRE_LEN].copy_from_slice(&wire_fs0);
                 // Honest replies reach R_1 with all-zero flags; covers must too.
                 pkt.ahdr[FS_WIRE_LEN + BWD_MAC_LEN..BWD_SLOT_LEN].fill(0);
@@ -1071,6 +1087,10 @@ fn build_random_cover_backward(tick_id: u64, cohort_id: u32, class: CellClass) -
 /// the entry relay's monotonic tick, and turn every honest cohort packet into a `StaleTick` for the
 /// rest of the epoch.
 pub const MAX_TICK_LEAD: u64 = 1;
+/// Bounded clock-skew tolerance (`1` tick behind `clock.now()`), giving an acceptance window of
+/// `[now - MAX_TICK_SKEW, now + MAX_TICK_LEAD]` (`[now - 1, now + 1]`) so an early `now + 1`
+/// arrival cannot evict in-flight `now` or `now - 1` cohort dedup sets.
+pub const MAX_TICK_SKEW: u64 = MAX_TICK_LEAD;
 
 /// Relay-local source of the current conveyor tick.
 ///
@@ -1123,21 +1143,26 @@ impl ManualTickClock {
     }
 }
 
-/// Entry relay (`R_1`) batching state enforcing strictly monotonic `tick_id` progression,
-/// cross-batch same-tick `slot_token_id` replay deduplication, and zero-panic packet handling.
+/// Entry relay (`R_1`) batching state enforcing a bounded `[now - MAX_TICK_SKEW, now + MAX_TICK_LEAD]`
+/// (`[now - 1, now + 1]`) clock-skew acceptance window, per-tick `slot_token_id` replay
+/// deduplication across all active window ticks (with zero heap growth after init), and zero-panic
+/// packet handling.
 ///
 /// Security invariants:
-/// - Rejects any batch or packet with `tick_id < current_tick_id` with [`ConveyorError::StaleTick`].
 /// - Rejects any batch or packet with `tick_id > clock.now() + MAX_TICK_LEAD` with
-///   [`ConveyorError::FutureTick`] before it can move `current_tick_id`.
-/// - Only calls `tick_seen.reset_tick()` when `tick_id > current_tick_id`.
-/// - Preserves `tick_seen` across multiple batches sharing the same `tick_id`, rejecting replayed
-///   packets with [`HornetError::DuplicateSlotInTick`].
+///   [`ConveyorError::FutureTick`] before touching `high_water_tick` or dedup state.
+/// - Rejects any batch or packet with `tick_id < min_accepted_tick()` (`max(now - MAX_TICK_SKEW,
+///   high_water_tick - (MAX_TICK_SKEW + MAX_TICK_LEAD))`) with [`ConveyorError::StaleTick`].
+/// - Preserves per-tick deduplication tables across the entire 3-tick skew window `[now - 1, now + 1]`
+///   so an early `now + 1` packet NEVER evicts `now` or `now - 1` cohort slots.
+/// - Only advances `high_water_tick` or allocates a window slot AFTER authenticating `FS_1` +
+///   Poly1305 AEAD, and rejects replayed packets within any active window tick with
+///   [`HornetError::DuplicateSlotInTick`].
 pub struct ConveyorEntryBatcher {
     relay: RelayNode,
     batch_size: usize,
-    current_tick_id: Option<u64>,
-    tick_seen: TickDedupSet,
+    high_water_tick: Option<u64>,
+    window_seen: [(Option<u64>, TickDedupSet); 3],
     work: Vec<u8>,
     clock: TickClock,
     stale_tick_rejected: u64,
@@ -1147,13 +1172,16 @@ pub struct ConveyorEntryBatcher {
 }
 
 impl ConveyorEntryBatcher {
-    pub fn new(relay: RelayNode, batch_size: usize, class: CellClass, clock: TickClock) -> Self {
+    pub fn new(mut relay: RelayNode, batch_size: usize, class: CellClass, clock: TickClock) -> Self {
+        let clk = clock.clone();
+        relay.attach_tick_clock(move || clk.now());
+        let _ = relay.advance_tick_from_clock();
         let cell_bytes = class.payload_bytes();
         Self {
             relay,
             batch_size,
-            current_tick_id: None,
-            tick_seen: TickDedupSet::with_capacity(batch_size),
+            high_water_tick: None,
+            window_seen: std::array::from_fn(|_| (None, TickDedupSet::with_capacity(batch_size))),
             work: Vec::with_capacity((FWD_AHDR_LEN - FWD_SLOT_LEN) + cell_bytes),
             clock,
             stale_tick_rejected: 0,
@@ -1167,18 +1195,128 @@ impl ConveyorEntryBatcher {
         self.future_tick_rejected
     }
 
-    /// Reject `tick` if it runs more than [`MAX_TICK_LEAD`] ahead of the relay-local clock.
-    fn check_tick_lead(&mut self, tick: u64) -> Result<(), ConveyorError> {
+    #[inline]
+    fn min_accepted_tick_at(&self, now: u64) -> Option<u64> {
+        self.high_water_tick.map(|hw| {
+            let clock_min = now.saturating_sub(MAX_TICK_SKEW);
+            let hw_min = hw.saturating_sub(MAX_TICK_SKEW + MAX_TICK_LEAD);
+            clock_min.max(hw_min)
+        })
+    }
+
+    /// Inclusive lower bound of the bounded `[now - MAX_TICK_SKEW, now + MAX_TICK_LEAD]` skew
+    /// window once at least one authentic tick has been accepted (`0` before the first tick).
+    pub fn min_accepted_tick(&self) -> u64 {
+        self.min_accepted_tick_at(self.clock.now()).unwrap_or(0)
+    }
+
+    /// Enforce `[min_accepted_tick, now + MAX_TICK_LEAD]` and synchronize `self.relay`'s live tick.
+    fn check_tick_window(&mut self, tick: u64) -> Result<u64, ConveyorError> {
         let now = self.clock.now();
+        let _ = self.relay.advance_tick_from_clock();
         if tick > now.saturating_add(MAX_TICK_LEAD) {
             self.future_tick_rejected += 1;
             return Err(ConveyorError::FutureTick { tick, now });
         }
-        Ok(())
+        if let Some(min_allowed) = self.min_accepted_tick_at(now) {
+            if tick < min_allowed {
+                self.stale_tick_rejected += 1;
+                let current_tick = self.high_water_tick.map_or(now, |hw| hw.max(now));
+                return Err(ConveyorError::StaleTick { tick, current_tick });
+            }
+            Ok(min_allowed)
+        } else {
+            Ok(0)
+        }
     }
 
+    #[inline]
+    fn find_window_slot(&self, tick: u64) -> Option<usize> {
+        self.window_seen
+            .iter()
+            .position(|(slot_tick, _)| *slot_tick == Some(tick))
+    }
+
+    /// Return the slot index tracking `tick`, recycling only an empty or expired (`< min_allowed`)
+    /// slot so active `[now - 1, now + 1]` dedup tables are never evicted.
+    fn ensure_window_slot(&mut self, tick: u64, min_allowed: u64) -> usize {
+        if let Some(idx) = self.find_window_slot(tick) {
+            return idx;
+        }
+        let idx = self
+            .window_seen
+            .iter()
+            .position(|(t, _)| t.is_none())
+            .or_else(|| {
+                self.window_seen
+                    .iter()
+                    .position(|(t, _)| t.is_some_and(|st| st < min_allowed))
+            })
+            .unwrap_or_else(|| {
+                self.window_seen
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (t, _))| t.unwrap_or(0))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            });
+        self.window_seen[idx].0 = Some(tick);
+        self.window_seen[idx].1.reset_tick();
+        idx
+    }
+
+    fn ingest_in_window(
+        &mut self,
+        tick: u64,
+        min_allowed: u64,
+        pkt: &mut ForwardPacket,
+    ) -> Result<u32, ConveyorError> {
+        if let Some(slot_idx) = self.find_window_slot(tick) {
+            match self.relay.process_forward_scratch(
+                pkt,
+                &mut self.window_seen[slot_idx].1,
+                &mut self.work,
+            ) {
+                Ok(next_hop) => Ok(next_hop),
+                Err(HornetError::DuplicateSlotInTick) => {
+                    self.replay_rejected += 1;
+                    Err(ConveyorError::Hornet(HornetError::DuplicateSlotInTick))
+                }
+                Err(e) => {
+                    self.malformed_rejected += 1;
+                    Err(ConveyorError::Hornet(e))
+                }
+            }
+        } else {
+            // Anti-DoS invariant: authenticate FS_1 + Poly1305 AEAD BEFORE allocating a window
+            // slot or advancing `high_water_tick`.
+            match self
+                .relay
+                .process_forward_scratch_untracked(pkt, &mut self.work)
+            {
+                Ok((next_hop, token)) => {
+                    let slot_idx = self.ensure_window_slot(tick, min_allowed);
+                    self.window_seen[slot_idx].1.insert(&token);
+                    self.high_water_tick =
+                        Some(self.high_water_tick.map_or(tick, |hw| hw.max(tick)));
+                    Ok(next_hop)
+                }
+                Err(e) => {
+                    self.malformed_rejected += 1;
+                    Err(ConveyorError::Hornet(e))
+                }
+            }
+        }
+    }
+
+    /// Highest authenticated tick accepted so far across the bounded skew window.
+    pub fn high_water_tick(&self) -> Option<u64> {
+        self.high_water_tick
+    }
+
+    /// Alias for [`Self::high_water_tick`].
     pub fn current_tick_id(&self) -> Option<u64> {
-        self.current_tick_id
+        self.high_water_tick
     }
 
     pub fn stale_tick_rejected(&self) -> u64 {
@@ -1193,50 +1331,40 @@ impl ConveyorEntryBatcher {
         self.malformed_rejected
     }
 
-    pub fn seen_in_current_tick(&self) -> usize {
-        self.tick_seen.len_in_tick()
+    /// Number of distinct authentic slots accepted so far for `tick` (if tracked in the active
+    /// `[now - MAX_TICK_SKEW, now + MAX_TICK_LEAD]` window).
+    pub fn seen_in_tick(&self, tick: u64) -> usize {
+        self.find_window_slot(tick)
+            .map(|idx| self.window_seen[idx].1.len_in_tick())
+            .unwrap_or(0)
     }
 
-    /// Begin or continue processing a batch for `tick_id`.
-    /// Rejects `tick_id < current_tick_id` with [`ConveyorError::StaleTick`], resets `tick_seen`
-    /// ONLY when `tick_id > current_tick_id`, and preserves `tick_seen` when `tick_id == current_tick_id`.
+    /// Number of distinct authentic slots accepted so far in the high-water tick.
+    pub fn seen_in_current_tick(&self) -> usize {
+        self.high_water_tick
+            .map(|hw| self.seen_in_tick(hw))
+            .unwrap_or(0)
+    }
+
+    /// Begin or continue processing a batch for `tick_id` within the bounded skew window.
+    /// Rejects ticks outside `[min_accepted_tick(), now + MAX_TICK_LEAD]` and preserves all
+    /// active in-window dedup sets without eviction.
     pub fn begin_batch(&mut self, tick_id: u64) -> Result<(), ConveyorError> {
-        self.check_tick_lead(tick_id)?;
-        match self.current_tick_id {
-            Some(cur) if tick_id < cur => {
-                self.stale_tick_rejected += 1;
-                Err(ConveyorError::StaleTick {
-                    tick: tick_id,
-                    current_tick: cur,
-                })
-            }
-            Some(cur) if tick_id == cur => Ok(()),
-            Some(_) | None => {
-                self.current_tick_id = Some(tick_id);
-                self.tick_seen.reset_tick();
-                Ok(())
-            }
-        }
+        let min_allowed = self.check_tick_window(tick_id)?;
+        let _ = self.ensure_window_slot(tick_id, min_allowed);
+        self.high_water_tick = Some(self.high_water_tick.map_or(tick_id, |hw| hw.max(tick_id)));
+        Ok(())
     }
 
     /// Verify and unwrap one forward packet belonging to an active batch of `batch_tick_id`.
-    /// Rejects stale packet ticks (`pkt.tick_id < current_tick_id`), cross-tick smuggling
-    /// (`pkt.tick_id != batch_tick_id`), same-tick duplicates, and tampered/malformed packets.
+    /// Rejects out-of-window ticks, cross-tick smuggling (`pkt.tick_id != batch_tick_id`),
+    /// same-tick duplicates, and tampered/malformed packets.
     pub fn ingest_batch_packet(
         &mut self,
         batch_tick_id: u64,
         pkt: &mut ForwardPacket,
     ) -> Result<u32, ConveyorError> {
-        self.check_tick_lead(pkt.tick_id)?;
-        if let Some(cur) = self.current_tick_id {
-            if pkt.tick_id < cur {
-                self.stale_tick_rejected += 1;
-                return Err(ConveyorError::StaleTick {
-                    tick: pkt.tick_id,
-                    current_tick: cur,
-                });
-            }
-        }
+        let min_allowed = self.check_tick_window(pkt.tick_id)?;
         if pkt.tick_id != batch_tick_id {
             self.malformed_rejected += 1;
             return Err(ConveyorError::TickMismatch {
@@ -1244,117 +1372,59 @@ impl ConveyorEntryBatcher {
                 batch_tick: batch_tick_id,
             });
         }
-        match self
-            .relay
-            .process_forward_scratch(pkt, &mut self.tick_seen, &mut self.work)
-        {
-            Ok(next_hop) => Ok(next_hop),
-            Err(HornetError::DuplicateSlotInTick) => {
-                self.replay_rejected += 1;
-                Err(ConveyorError::Hornet(HornetError::DuplicateSlotInTick))
-            }
-            Err(e) => {
-                self.malformed_rejected += 1;
-                Err(ConveyorError::Hornet(e))
-            }
-        }
+        self.ingest_in_window(pkt.tick_id, min_allowed, pkt)
     }
 
-    /// Verify and unwrap a standalone forward packet.
+    /// Verify and unwrap a standalone forward packet within `[now - MAX_TICK_SKEW, now + MAX_TICK_LEAD]`.
     ///
-    /// Anti-DoS invariant: when `pkt.tick_id > current_tick_id` (or `current_tick_id` is unset),
-    /// `FS_1` and Poly1305 AEAD MUST verify BEFORE advancing `current_tick_id` or clearing
-    /// `tick_seen`, so a single unauthenticated future-tick packet cannot lock out honest clients.
+    /// Anti-DoS invariant: when `pkt.tick_id` does not yet have a window slot, `FS_1` and Poly1305
+    /// AEAD MUST verify BEFORE allocating a slot or advancing `high_water_tick`, and an early
+    /// `now + 1` packet NEVER evicts active `now` or `now - 1` cohort dedup state.
     pub fn ingest_packet(&mut self, pkt: &mut ForwardPacket) -> Result<u32, ConveyorError> {
         let tick = pkt.tick_id;
-        self.check_tick_lead(tick)?;
-        match self.current_tick_id {
-            Some(cur) if tick < cur => {
-                self.stale_tick_rejected += 1;
-                Err(ConveyorError::StaleTick {
-                    tick,
-                    current_tick: cur,
-                })
-            }
-            Some(cur) if tick == cur => self.ingest_batch_packet(tick, pkt),
-            Some(_) | None => match self.relay.process_forward_scratch_untracked(pkt, &mut self.work) {
-                Ok((next_hop, token)) => {
-                    self.current_tick_id = Some(tick);
-                    self.tick_seen.reset_tick();
-                    self.tick_seen.insert(&token);
-                    Ok(next_hop)
-                }
-                Err(e) => {
-                    self.malformed_rejected += 1;
-                    Err(ConveyorError::Hornet(e))
-                }
-            },
-        }
+        let min_allowed = self.check_tick_window(tick)?;
+        self.ingest_in_window(tick, min_allowed, pkt)
     }
 
     /// Authenticate and unwrap one packet belonging to a candidate `batch_tick_id` batch without
-    /// advancing `current_tick_id` until an authentic packet verifies.
+    /// advancing `high_water_tick` or allocating a window slot until an authentic packet verifies.
     pub(crate) fn ingest_authenticated_batch_packet(
         &mut self,
         batch_tick_id: u64,
         pkt: &mut ForwardPacket,
     ) -> Result<u32, ConveyorError> {
-        self.check_tick_lead(batch_tick_id)?;
-        if let Some(cur) = self.current_tick_id {
-            if batch_tick_id < cur {
-                self.stale_tick_rejected += 1;
-                return Err(ConveyorError::StaleTick {
-                    tick: batch_tick_id,
-                    current_tick: cur,
-                });
-            }
-            if pkt.tick_id < cur {
-                self.stale_tick_rejected += 1;
-                return Err(ConveyorError::StaleTick {
-                    tick: pkt.tick_id,
-                    current_tick: cur,
-                });
-            }
-        }
+        let min_allowed = self.check_tick_window(batch_tick_id)?;
         if pkt.tick_id != batch_tick_id {
+            let _ = self.check_tick_window(pkt.tick_id)?;
             self.malformed_rejected += 1;
             return Err(ConveyorError::TickMismatch {
                 packet_tick: pkt.tick_id,
                 batch_tick: batch_tick_id,
             });
         }
-        if self.current_tick_id == Some(batch_tick_id) {
-            self.ingest_batch_packet(batch_tick_id, pkt)
-        } else {
-            self.ingest_packet(pkt)
-        }
+        self.ingest_in_window(batch_tick_id, min_allowed, pkt)
     }
 
-    /// Process a full batch for `batch_tick_id`, rejecting stale batches with [`ConveyorError::StaleTick`]
-    /// and silently dropping any duplicate, mismatched-tick, or malformed individual packets.
-    /// Does not advance `current_tick_id` unless at least one packet authenticates under `FS_1` + AEAD.
+    /// Process a full batch for `batch_tick_id`, rejecting out-of-window batches with
+    /// [`ConveyorError::StaleTick`] / [`ConveyorError::FutureTick`] and silently dropping any
+    /// duplicate, mismatched-tick, or malformed individual packets.
+    /// Does not advance `high_water_tick` unless at least one packet authenticates under `FS_1` + AEAD.
     pub fn process_batch(
         &mut self,
         batch_tick_id: u64,
         packets: Vec<ForwardPacket>,
     ) -> Result<Vec<ForwardPacket>, ConveyorError> {
-        self.check_tick_lead(batch_tick_id)?;
-        if let Some(cur) = self.current_tick_id {
-            if batch_tick_id < cur {
-                self.stale_tick_rejected += 1;
-                return Err(ConveyorError::StaleTick {
-                    tick: batch_tick_id,
-                    current_tick: cur,
-                });
-            }
-        }
+        let _ = self.check_tick_window(batch_tick_id)?;
         let mut accepted = Vec::with_capacity(packets.len().min(self.batch_size));
         for mut pkt in packets {
             if accepted.len() >= self.batch_size {
                 self.malformed_rejected += 1;
                 continue;
             }
-            if self.ingest_authenticated_batch_packet(batch_tick_id, &mut pkt).is_ok() {
+            if self
+                .ingest_authenticated_batch_packet(batch_tick_id, &mut pkt)
+                .is_ok()
+            {
                 accepted.push(pkt);
             }
         }
@@ -1362,8 +1432,8 @@ impl ConveyorEntryBatcher {
     }
 
     /// Check whether a candidate strictly-newer `batch_tick_id` wire submission passes
-    /// `check_tick_lead` and contains at least one authentic `FS_1 + Poly1305` packet for
-    /// `batch_tick_id`, WITHOUT advancing `current_tick_id` or clearing `tick_seen`.
+    /// `check_tick_window` and contains at least one authentic `FS_1 + Poly1305` packet for
+    /// `batch_tick_id`, WITHOUT advancing `high_water_tick` or mutating `window_seen`.
     ///
     /// Used by `R_1`'s tick-deadline mixer before flushing an in-flight earlier tick window so an
     /// unauthenticated or out-of-lead future-tick flood can never prematurely flush an open cohort
@@ -1373,9 +1443,11 @@ impl ConveyorEntryBatcher {
         batch_tick_id: u64,
         raw_frames: &[Vec<u8>],
     ) -> (bool, u64, u64) {
-        if self.check_tick_lead(batch_tick_id).is_err() {
-            return (false, 0, raw_frames.len() as u64);
-        }
+        let min_allowed = match self.check_tick_window(batch_tick_id) {
+            Ok(min_allowed) => min_allowed,
+            Err(ConveyorError::StaleTick { .. }) => return (false, raw_frames.len() as u64, 0),
+            Err(_) => return (false, 0, raw_frames.len() as u64),
+        };
         for raw in raw_frames {
             if let Ok(mut pkt) = ForwardPacket::from_wire(raw) {
                 if pkt.tick_id == batch_tick_id
@@ -1390,11 +1462,10 @@ impl ConveyorEntryBatcher {
         }
         let mut stales = 0u64;
         let mut drops = 0u64;
-        let cur = self.current_tick_id;
         for raw in raw_frames {
             match ForwardPacket::from_wire(raw) {
                 Ok(pkt) => {
-                    if cur.is_some_and(|c| pkt.tick_id < c) {
+                    if pkt.tick_id < min_allowed {
                         self.stale_tick_rejected += 1;
                         stales += 1;
                     } else {
@@ -1470,13 +1541,16 @@ impl ConveyorMiddleBatcher {
 
     /// Construct a middle batcher anchored to a relay-local [`TickClock`] so upstream ticks
     /// exceeding `clock.now() + MAX_TICK_LEAD` are rejected before mutating `current_tick_id`
-    /// or `last_flushed_tick`.
+    /// or `last_flushed_tick`, and attach `clock` onto `relay` for live tick enforcement.
     pub fn with_clock(
-        relay: RelayNode,
+        mut relay: RelayNode,
         batch_size: usize,
         cover_pool: CoverCircuitPool,
         clock: TickClock,
     ) -> Self {
+        let clk = clock.clone();
+        relay.attach_tick_clock(move || clk.now());
+        let _ = relay.advance_tick_from_clock();
         let mut s = Self::new(relay, batch_size, cover_pool);
         s.clock = Some(clock);
         s
@@ -1511,6 +1585,7 @@ impl ConveyorMiddleBatcher {
             });
         }
         if let Some(ref clock) = self.clock {
+            let _ = self.relay.advance_tick_from_clock();
             let now = clock.now();
             if tick_id > now.saturating_add(MAX_TICK_LEAD) {
                 self.future_tick_rejected += 1;
@@ -1998,7 +2073,7 @@ impl LiveTcpConveyor {
 
     #[allow(clippy::too_many_arguments)]
     fn start_with_pools<F>(
-        relays: [RelayNode; HOPS],
+        mut relays: [RelayNode; HOPS],
         cohort_id: u32,
         t_start: u32,
         t_end: u32,
@@ -2042,6 +2117,14 @@ impl LiveTcpConveyor {
         let r1_clock = config.r1_clock.unwrap_or_else(|| tick_clock.clock());
         let r2_clock = r1_clock.clone();
         let r3_clock = r1_clock.clone();
+
+        // Attach the live tick clock onto all 3 relays BEFORE cloning into worker threads so
+        // `self.relays[i].current_tick()` and each relay thread stay synchronized in lockstep.
+        for r in &mut relays {
+            let clk = r1_clock.clone();
+            r.attach_tick_clock(move || clk.now());
+            let _ = r.advance_tick_from_clock();
+        }
 
         // Worker W thread
         let stop_w = stop.clone();
@@ -2109,6 +2192,7 @@ impl LiveTcpConveyor {
                     break;
                 }
                 let batch_tick_id = u64::from_le_bytes(tick_hdr);
+                let _ = r3.advance_tick_from_clock();
                 // Enforce epoch bounds and relay-local MAX_TICK_LEAD at R_3 so a malicious
                 // upstream relay cannot poison `current_tick_id` with `u64::MAX`.
                 let future_or_oob = batch_tick_id < t_start as u64
@@ -2522,7 +2606,7 @@ impl LiveTcpConveyor {
                         }
 
                         if let Some(cur) = entry.current_tick_id() {
-                            if batch_tick_id < cur {
+                            if batch_tick_id < entry.min_accepted_tick() {
                                 r1_stale_ctr.fetch_add(1, Ordering::Relaxed);
                                 let _ = reply_tx.send(ClientOutcome::StaleTick {
                                     tick: batch_tick_id,
@@ -2538,6 +2622,16 @@ impl LiveTcpConveyor {
                                 let _ = reply_tx.send(ClientOutcome::StaleTick {
                                     tick: batch_tick_id,
                                     current_tick: cur,
+                                });
+                                continue;
+                            }
+                        }
+                        if let Some(ref win) = open_window {
+                            if batch_tick_id < win.tick_id {
+                                r1_stale_ctr.fetch_add(1, Ordering::Relaxed);
+                                let _ = reply_tx.send(ClientOutcome::StaleTick {
+                                    tick: batch_tick_id,
+                                    current_tick: win.tick_id,
                                 });
                                 continue;
                             }
@@ -2813,6 +2907,15 @@ impl LiveTcpConveyor {
         self.tick_clock.clone()
     }
 
+    /// Current live monotonic tick observed by each relay `[R_1, R_2, R_3]`.
+    pub fn relay_current_ticks(&self) -> [u64; HOPS] {
+        [
+            self.relays[0].current_tick(),
+            self.relays[1].current_tick(),
+            self.relays[2].current_tick(),
+        ]
+    }
+
     /// Connect an in-process scheduler client session to entry relay `R_1`.
     pub fn connect(&self) -> Result<TcpConveyorClient, ConveyorError> {
         let stream = TcpStream::connect_timeout(&self.entry_addr, TCP_IO_TIMEOUT)?;
@@ -3003,7 +3106,7 @@ fn read_client_bwd_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hornet::{SurbEnvelope, SURB_ENVELOPE_LEN};
+    use crate::hornet::{SurbEnvelope, DEFAULT_MAX_EPOCH_LEAD, FS_PREAUTH_TAG_LEN, SURB_ENVELOPE_LEN};
     use std::sync::Barrier;
 
     /// The middle relay's substitute replies toward `R_1` must be indistinguishable to `R_1` from
@@ -3024,10 +3127,10 @@ mod tests {
     #[test]
     fn cell_classes_fit_58bit_streamreinspire_k5120_and_surb_in_one_cell() {
         // 58-bit StreamReinsPIRe K=5120 query: 5120 * 58 / 8 = 37,120 B + 16 B header = 37,136 B.
-        // Embedded SURB-AHDR envelope: 548 B (3 ephemeral Decaf448 hop FSes + MACs + IV + flags).
-        // Total = 37,684 B < 40,927 B max E2E message in Stream40KiB!
+        // Embedded SURB-AHDR envelope: 596 B (3 ephemeral Decaf448 hop FSes w/ pre-screen MACs + MACs + IV + flags).
+        // Total = 37,732 B < 40,927 B max E2E message in Stream40KiB!
         let stream_58b_k5120 = (5120 * 58) / 8 + 16 + SURB_ENVELOPE_LEN;
-        assert_eq!(stream_58b_k5120, 37_684);
+        assert_eq!(stream_58b_k5120, 37_732);
         assert_eq!(CellClass::Stream40KiB.payload_bytes(), 40_960);
         assert!(stream_58b_k5120 <= CellClass::Stream40KiB.max_message_bytes());
         assert!(stream_58b_k5120 <= CellClass::Stream40KiB.max_sealed_e2e_message_bytes());
@@ -3288,7 +3391,9 @@ mod tests {
             Err(ConveyorError::Hornet(HornetError::DuplicateSlotInTick))
         );
 
-        // Advance tick to 11: `seen` resets cleanly so c0's fresh tick-11 packet succeeds.
+        // Advance tick to 11: tick 11 gets its own dedup slot while tick 10 stays preserved inside
+        // the bounded [now - 1, now + 1] = [10, 12] skew window, so replaying pkt_c0_t10 is still
+        // caught as DuplicateSlotInTick!
         clock.advance_to(11);
         let pkt_c0_t11 = c0.build_forward(
             11,
@@ -3298,13 +3403,22 @@ mod tests {
         assert_eq!(acc3.len(), 1);
         assert_eq!(entry.current_tick_id(), Some(11));
         assert_eq!(entry.seen_in_current_tick(), 1);
+        assert_eq!(entry.seen_in_tick(10), 2);
 
-        // Replaying an older tick (tick 10 < current_tick 11) MUST be rejected with StaleTick!
+        let mut dup_t10 = pkt_c0_t10.clone();
+        assert_eq!(
+            entry.ingest_packet(&mut dup_t10),
+            Err(ConveyorError::Hornet(HornetError::DuplicateSlotInTick))
+        );
+
+        // Advance clock to 12: tick 10 now falls below [now - 1, now + 1] = [11, 13] and MUST be
+        // rejected with StaleTick!
+        clock.advance_to(12);
         assert_eq!(
             entry.begin_batch(10),
             Err(ConveyorError::StaleTick {
                 tick: 10,
-                current_tick: 11,
+                current_tick: 12,
             })
         );
         let mut stale_pkt = pkt_c0_t10.clone();
@@ -3312,13 +3426,12 @@ mod tests {
             entry.ingest_packet(&mut stale_pkt),
             Err(ConveyorError::StaleTick {
                 tick: 10,
-                current_tick: 11,
+                current_tick: 12,
             })
         );
         assert!(entry.stale_tick_rejected() >= 2);
 
         // Smuggling a stale tick-10 packet inside a newer tick-12 batch MUST also be rejected!
-        clock.advance_to(12);
         entry.begin_batch(12).unwrap();
         let mut smuggled = pkt_c0_t10;
         assert_eq!(
@@ -4060,12 +4173,13 @@ mod tests {
         assert_eq!(entry.process_batch(6, vec![honest_t6]).unwrap().len(), 1);
         assert_eq!(entry.future_tick_rejected(), 2);
 
-        // Same attack over the live TCP conveyor driven by an external schedule clock.
-        let schedule = ManualTickClock::new(1);
+        // Same attack over the live TCP conveyor driven by an external schedule clock (starting at
+        // tick 10 >= relays[0].current_tick() = 6 from Phase 1).
+        let schedule = ManualTickClock::new(10);
         let conveyor = LiveTcpConveyor::start_with_clock(
             relays,
             cohort_id,
-            0,
+            10,
             100,
             999,
             CohortSize::B32.as_usize(),
@@ -4101,19 +4215,19 @@ mod tests {
         drop(att);
 
         let mut cli = conveyor.connect().unwrap();
-        let (surb, state) = honest.build_surb_envelope(1);
+        let (surb, state) = honest.build_surb_envelope(10);
         let mut body = surb.to_bytes().to_vec();
-        body.extend_from_slice(b"served-at-t1");
+        body.extend_from_slice(b"served-at-t10");
         let pkt = honest.build_forward(
-            1,
-            &pack_e2e_data_cell(&worker_key, 1, cohort_id, class, &body).unwrap(),
+            10,
+            &pack_e2e_data_cell(&worker_key, 10, cohort_id, class, &body).unwrap(),
         );
-        let rep = cli.send_tick(1, &[pkt]).expect("honest tick-1 batch must not be StaleTick");
+        let rep = cli.send_tick(10, &[pkt]).expect("honest tick-10 batch must not be StaleTick");
         let got: Vec<Vec<u8>> = rep
             .iter()
             .filter_map(|b| unpack_reply_cell(class, &honest.open_surb_reply(&state, b).ok()?).ok()?)
             .collect();
-        assert_eq!(got, vec![b"served-at-t1".to_vec()]);
+        assert_eq!(got, vec![b"served-at-t10".to_vec()]);
         drop(cli);
         conveyor.shutdown();
     }
@@ -4164,7 +4278,7 @@ mod tests {
         let conveyor = LiveTcpConveyor::start(
             relays,
             cohort_id,
-            0,
+            1,
             100,
             999,
             batch_b,
@@ -4693,7 +4807,7 @@ mod tests {
             &mut v2,
             &r3_passes,
             7,
-            0,
+            10,
             64,
             999,
             1,
@@ -4702,7 +4816,11 @@ mod tests {
         .unwrap();
         let mut cov_t10 = pool.build_cover_frame(10, 0).unwrap();
         let mut cov_t11 = pool.build_cover_frame(11, 0).unwrap();
-        assert_ne!(&cov_t10.ahdr[..ALPHA_LEN], &cov_t11.ahdr[..ALPHA_LEN]);
+        assert_ne!(&cov_t10.ahdr[..FS_PREAUTH_TAG_LEN], &cov_t11.ahdr[..FS_PREAUTH_TAG_LEN]);
+        assert_ne!(
+            &cov_t10.ahdr[FS_PREAUTH_TAG_LEN..FS_PREAUTH_TAG_LEN + ALPHA_LEN],
+            &cov_t11.ahdr[FS_PREAUTH_TAG_LEN..FS_PREAUTH_TAG_LEN + ALPHA_LEN]
+        );
         assert_ne!(&cov_t10.ahdr[..FS_WIRE_LEN], &cov_t11.ahdr[..FS_WIRE_LEN]);
         let mut seen = TickDedupSet::with_capacity(8);
         relays[2].process_forward_in_place(&mut cov_t10, &mut seen).unwrap();
@@ -4711,5 +4829,225 @@ mod tests {
 
         drop(cli);
         conv.shutdown();
+    }
+
+    #[test]
+    fn live_conveyor_and_batchers_advance_relay_current_ticks_live() {
+        let class = CellClass::Small4KiB;
+        let cohort_id = 63u32;
+        let worker_key = [0x91u8; 32];
+
+        // 1. ConveyorEntryBatcher and ConveyorMiddleBatcher attach the tick clock onto their relays.
+        let r_batch = [RelayNode::new(501), RelayNode::new(502), RelayNode::new(503)];
+        let r1_obs = r_batch[0].clone();
+        let r2_obs = r_batch[1].clone();
+        let pool = CoverCircuitPool::provision_via_sphinx(
+            &r_batch[2],
+            r_batch[1].id,
+            cohort_id,
+            0,
+            200,
+            999,
+            8,
+            class,
+        )
+        .unwrap();
+        let clk = ManualTickClock::new(15);
+        let mut entry = ConveyorEntryBatcher::new(r_batch[0].clone(), 8, class, clk.clock());
+        let mut middle = ConveyorMiddleBatcher::with_clock(r_batch[1].clone(), 8, pool, clk.clock());
+        assert_eq!(r1_obs.current_tick(), 15);
+        assert_eq!(r2_obs.current_tick(), 15);
+
+        clk.advance_to(24);
+        entry.begin_batch(24).unwrap();
+        middle.begin_batch(24).unwrap();
+        assert_eq!(r1_obs.current_tick(), 24);
+        assert_eq!(r2_obs.current_tick(), 24);
+
+        // 2. LiveTcpConveyor advances all 3 relays' live ticks in lockstep and enforces t_start >= live tick!
+        let relays = [RelayNode::new(511), RelayNode::new(512), RelayNode::new(513)];
+        let c0 =
+            ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 200, worker_key)
+                .unwrap();
+        let schedule = ManualTickClock::new(10);
+        let conveyor = LiveTcpConveyor::start_with_clock(
+            relays,
+            cohort_id,
+            0,
+            200,
+            999,
+            4,
+            class,
+            ConveyorFaults::default(),
+            schedule.clock(),
+            move |tick_id, cells| {
+                let mut replies = Vec::new();
+                for cell in cells {
+                    if let Ok(Some(msg)) =
+                        unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell)
+                    {
+                        if msg.len() >= SURB_ENVELOPE_LEN {
+                            if let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) {
+                                if let Ok(bpkt) = seal_reply_cell(
+                                    surb,
+                                    tick_id,
+                                    cohort_id,
+                                    class,
+                                    &msg[SURB_ENVELOPE_LEN..],
+                                ) {
+                                    replies.push(bpkt);
+                                }
+                            }
+                        }
+                    }
+                }
+                replies
+            },
+        )
+        .unwrap();
+
+        assert_eq!(conveyor.relay_current_ticks(), [10, 10, 10]);
+
+        schedule.advance_to(25);
+        let mut cli = conveyor.connect().unwrap();
+        let (surb, state) = c0.build_surb_envelope(25);
+        let mut body = surb.to_bytes().to_vec();
+        body.extend_from_slice(b"tick-25");
+        let pkt = c0.build_forward(
+            25,
+            &pack_e2e_data_cell(&worker_key, 25, cohort_id, class, &body).unwrap(),
+        );
+        let replies = cli.send_tick(25, &[pkt]).unwrap();
+        let opened: Vec<_> = replies
+            .iter()
+            .filter_map(|b| unpack_reply_cell(class, &c0.open_surb_reply(&state, b).ok()?).ok()?)
+            .collect();
+        assert_eq!(opened, vec![b"tick-25".to_vec()]);
+        assert_eq!(conveyor.relay_current_ticks(), [25, 25, 25]);
+
+        // Live Sphinx setup on conveyor.relays MUST reject t_start < 25 and accept t_start == 25!
+        assert_eq!(
+            ClientCircuit::setup(&conveyor.relays, 999, cohort_id, 24, 100).err(),
+            Some(HornetError::StartTickOutOfBounds {
+                t_start: 24,
+                current_tick: 25,
+                max_epoch_lead: DEFAULT_MAX_EPOCH_LEAD,
+            })
+        );
+        assert!(ClientCircuit::setup(&conveyor.relays, 999, cohort_id, 25, 100).is_ok());
+
+        drop(cli);
+        conveyor.shutdown();
+    }
+
+    #[test]
+    fn entry_batcher_bounded_one_tick_skew_window_preserves_cohort_without_eviction() {
+        let relays = [RelayNode::new(521), RelayNode::new(522), RelayNode::new(523)];
+        let class = CellClass::Small4KiB;
+        let cohort_id = 77u32;
+        let c0 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+        let c1 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+        let c2 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+        let c_early = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+
+        let mk_pkt = |c: &ClientCircuit, tick: u64, tag: &[u8]| {
+            let cell = pack_e2e_data_cell(c.worker_key(), tick, cohort_id, class, tag).unwrap();
+            c.build_forward(tick, &cell)
+        };
+
+        let clock = ManualTickClock::new(10);
+        let mut entry = ConveyorEntryBatcher::new(relays[0].clone(), 32, class, clock.clock());
+        assert_eq!(entry.high_water_tick(), None);
+
+        // 1. Accept c0 at tick 10 (now).
+        let pkt_c0_t10 = mk_pkt(&c0, 10, b"c0-t10");
+        let mut p = pkt_c0_t10.clone();
+        entry.ingest_packet(&mut p).unwrap();
+        assert_eq!(entry.high_water_tick(), Some(10));
+        assert_eq!(entry.seen_in_tick(10), 1);
+
+        // 2. Receive an early authentic packet from c_early at tick 11 (now + 1):
+        //    high_water_tick advances to Some(11) WITHOUT evicting tick 10's dedup set!
+        let pkt_early_t11 = mk_pkt(&c_early, 11, b"early-t11");
+        let mut p_early = pkt_early_t11.clone();
+        entry.ingest_packet(&mut p_early).unwrap();
+        assert_eq!(entry.high_water_tick(), Some(11));
+        assert_eq!(entry.seen_in_current_tick(), 1);
+        assert_eq!(entry.seen_in_tick(11), 1);
+        assert_eq!(entry.seen_in_tick(10), 1);
+
+        // 3. Subsequent honest c1 at tick 10 SUCCEEDS!
+        let mut pkt_c1_t10 = mk_pkt(&c1, 10, b"c1-t10");
+        entry.ingest_packet(&mut pkt_c1_t10).unwrap();
+        assert_eq!(entry.seen_in_tick(10), 2);
+        assert_eq!(entry.high_water_tick(), Some(11));
+
+        // 4. Replay of c0 at tick 10 STILL FAILS with DuplicateSlotInTick!
+        let mut replay_c0_t10 = pkt_c0_t10.clone();
+        assert_eq!(
+            entry.ingest_packet(&mut replay_c0_t10),
+            Err(ConveyorError::Hornet(HornetError::DuplicateSlotInTick))
+        );
+
+        // 5. 1-tick lagging honest c2 at tick 9 (now - 1) SUCCEEDS and deduplicates replays!
+        let pkt_c2_t9 = mk_pkt(&c2, 9, b"c2-t9");
+        let mut p_lag = pkt_c2_t9.clone();
+        entry.ingest_packet(&mut p_lag).unwrap();
+        assert_eq!(entry.seen_in_tick(9), 1);
+        assert_eq!(entry.seen_in_tick(10), 2);
+        assert_eq!(entry.seen_in_tick(11), 1);
+        assert_eq!(entry.high_water_tick(), Some(11));
+        let mut replay_c2_t9 = pkt_c2_t9;
+        assert_eq!(
+            entry.ingest_packet(&mut replay_c2_t9),
+            Err(ConveyorError::Hornet(HornetError::DuplicateSlotInTick))
+        );
+
+        // 6. Stale tick 8 (now - 2) FAILS with StaleTick!
+        let mut stale_t8 = mk_pkt(&c0, 8, b"stale-t8");
+        assert_eq!(
+            entry.ingest_packet(&mut stale_t8),
+            Err(ConveyorError::StaleTick {
+                tick: 8,
+                current_tick: 11,
+            })
+        );
+
+        // 7. Future tick 12 (now + 2) FAILS with FutureTick!
+        let mut future_t12 = mk_pkt(&c0, 12, b"future-t12");
+        assert_eq!(
+            entry.ingest_packet(&mut future_t12),
+            Err(ConveyorError::FutureTick { tick: 12, now: 10 })
+        );
+
+        // 8. Advance clock to 11 -> window shifts to [10, 12]: tick 9 expires (StaleTick),
+        //    tick 12 succeeds by recycling tick 9's slot, while ticks 10 and 11 stay intact!
+        clock.advance_to(11);
+        let mut stale_t9 = mk_pkt(&c1, 9, b"stale-t9");
+        assert_eq!(
+            entry.ingest_packet(&mut stale_t9),
+            Err(ConveyorError::StaleTick {
+                tick: 9,
+                current_tick: 11,
+            })
+        );
+        let mut ok_t12 = mk_pkt(&c0, 12, b"ok-t12");
+        entry.ingest_packet(&mut ok_t12).unwrap();
+        assert_eq!(entry.high_water_tick(), Some(12));
+        assert_eq!(entry.seen_in_tick(12), 1);
+        assert_eq!(entry.seen_in_tick(10), 2);
+        assert_eq!(entry.seen_in_tick(11), 1);
+
+        // Replays of tick 10 and tick 11 STILL fail with DuplicateSlotInTick after slot recycling!
+        let mut replay_t10 = pkt_c0_t10;
+        assert_eq!(
+            entry.ingest_packet(&mut replay_t10),
+            Err(ConveyorError::Hornet(HornetError::DuplicateSlotInTick))
+        );
+        let mut replay_t11 = pkt_early_t11;
+        assert_eq!(
+            entry.ingest_packet(&mut replay_t11),
+            Err(ConveyorError::Hornet(HornetError::DuplicateSlotInTick))
+        );
     }
 }

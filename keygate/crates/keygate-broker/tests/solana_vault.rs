@@ -3,8 +3,9 @@
 
 use dsig_field::dcbor::{self, Cbor};
 use keygate_broker::{
-    AtomicSlotSource, Broker, BrokerOptions, Caller, SignedVaultAction, SolanaVaultError,
-    SolanaVaultSigner, StaticOraclePriceSource,
+    AtomicSlotSource, Broker, BrokerOptions, Caller, FnVaultBalanceOracle, InMemoryMonotonicSeal,
+    MonotonicSeal, RpcAccountSnapshot, SignedVaultAction, SolanaVaultError, SolanaVaultSigner,
+    StaticOraclePriceSource, StaticVaultBalanceOracle,
 };
 use keygate_core::audit::AuditFaults;
 use keygate_core::config::Config;
@@ -59,6 +60,7 @@ fn build_fixture_with_slot(
     [u64; MAX_ASSETS],
     [u64; MAX_ASSETS],
     Arc<AtomicSlotSource>,
+    Arc<StaticVaultBalanceOracle>,
     SignedVaultPolicy,
 ) {
     let owner = kp(0x31);
@@ -113,6 +115,7 @@ fn build_fixture_with_slot(
     let nav = compute_nav_usd(&balances, &prices, 3).unwrap();
     let slot_src = Arc::new(AtomicSlotSource::new(initial_trusted_slot));
     let oracle_src = Arc::new(StaticOraclePriceSource::new(prices));
+    let balance_oracle = Arc::new(StaticVaultBalanceOracle::new(balances));
     let signer = SolanaVaultSigner::new(
         SecretBytes::new(broker_seed_bytes.to_vec()),
         signed_policy.clone(),
@@ -120,9 +123,19 @@ fn build_fixture_with_slot(
         0,
         slot_src.clone(),
         oracle_src,
+        balance_oracle.clone(),
     )
     .unwrap();
-    (signer, owner, vault_id, balances, prices, slot_src, signed_policy)
+    (
+        signer,
+        owner,
+        vault_id,
+        balances,
+        prices,
+        slot_src,
+        balance_oracle,
+        signed_policy,
+    )
 }
 
 fn build_fixture() -> (
@@ -132,7 +145,7 @@ fn build_fixture() -> (
     [u64; MAX_ASSETS],
     [u64; MAX_ASSETS],
 ) {
-    let (signer, owner, vault_id, balances, prices, _slot_src, _policy) =
+    let (signer, owner, vault_id, balances, prices, _slot_src, _balance_oracle, _policy) =
         build_fixture_with_slot(70);
     (signer, owner, vault_id, balances, prices)
 }
@@ -308,7 +321,7 @@ fn broker_refuses_compromised_agent_attacks_without_signing() {
 #[test]
 fn signed_wire_bytes_roundtrip_and_reject_tamper() {
     let (_dir, broker) = open_test_broker(None);
-    let (signer, _owner, vault_id, balances, prices, slot_src, _policy) =
+    let (signer, _owner, vault_id, balances, prices, slot_src, balance_oracle, _policy) =
         build_fixture_with_slot(50);
     let broker_pk = signer.public_key();
     broker.register_solana_vault(signer).unwrap();
@@ -400,6 +413,7 @@ fn signed_wire_bytes_roundtrip_and_reject_tamper() {
 
     // 2. SwapPinned and EmergencyPause also encode byte-exact opcodes & payloads.
     let post1 = signed1.position_check.post_balances;
+    balance_oracle.set(post1);
     let swap = AgentVaultAction::SwapPinned {
         pool_idx: 1,
         in_asset: 1,
@@ -436,6 +450,7 @@ fn signed_wire_bytes_roundtrip_and_reject_tamper() {
         nonce: 3,
     };
     slot_src.set(70);
+    balance_oracle.set(signed2.position_check.post_balances);
     let ctx3 = EvaluationContext {
         current_slot: 70,
         current_epoch: 0,
@@ -504,6 +519,7 @@ fn broker_signature_binds_vault_program_and_policy_against_cross_vault_replay() 
         0,
         Arc::new(AtomicSlotSource::new(70)),
         Arc::new(StaticOraclePriceSource::new(prices)),
+        Arc::new(StaticVaultBalanceOracle::new(balances)),
     )
     .unwrap();
     let policy_hash_b = signer_b.policy_hash();
@@ -593,7 +609,7 @@ fn broker_signature_binds_vault_program_and_policy_against_cross_vault_replay() 
 fn broker_rejects_slot_bump_price_scale_mutated_receipt_and_persists_nonce_across_restart() {
     let (dir, broker) = open_test_broker(None);
     let state_file = dir.path().join("vault_policy_state.bin");
-    let (signer, _owner, vault_id, balances, prices, slot_src, signed_policy) =
+    let (signer, _owner, vault_id, balances, prices, slot_src, balance_oracle, signed_policy) =
         build_fixture_with_slot(60);
     let signer = signer.with_state_path(&state_file).unwrap();
     broker.register_solana_vault(signer).unwrap();
@@ -727,6 +743,7 @@ fn broker_rejects_slot_bump_price_scale_mutated_receipt_and_persists_nonce_acros
 
     // 6. L6: Restart a fresh broker + signer from `state_file` -> nonce 1 replay is REJECTED and
     //    nonce 2 advances cleanly while remembering the prior epoch/window spend!
+    drop(broker);
     let (_dir2, broker2) = open_test_broker(None);
     let restarted = SolanaVaultSigner::open_persisted_file(
         SecretBytes::new(vec![0x42u8; 32]),
@@ -734,6 +751,7 @@ fn broker_rejects_slot_bump_price_scale_mutated_receipt_and_persists_nonce_acros
         &state_file,
         slot_src.clone(),
         Arc::new(StaticOraclePriceSource::new(prices)),
+        balance_oracle.clone(),
     )
     .unwrap();
     assert_eq!(restarted.last_nonce(), 1);
@@ -751,6 +769,7 @@ fn broker_rejects_slot_bump_price_scale_mutated_receipt_and_persists_nonce_acros
         SolanaVaultError::Policy(PolicyError::StaleNonce { got: 1, expected: 2 })
     ));
 
+    balance_oracle.set(signed.position_check.post_balances);
     let action2 = AgentVaultAction::SwapPinned {
         pool_idx: 0,
         in_asset: 0,
@@ -777,4 +796,559 @@ fn broker_rejects_slot_bump_price_scale_mutated_receipt_and_persists_nonce_acros
         )
         .expect("nonce 2 succeeds cleanly after restart");
     signed2.verify_signature().unwrap();
+}
+
+/// F1 regression: a huge caller-supplied `executed_amount_out` (10,000 SOL = $1,000,000) MUST NOT
+/// ratchet `high_water_mark_usd` above broker-verified `pre_nav_usd`, so subsequent honest trades
+/// continue succeeding instead of suffering a permanent drawdown DoS.
+#[test]
+fn f1_hwm_ratchet_dos_blocked_and_subsequent_honest_trade_succeeds() {
+    let (_dir, broker) = open_test_broker(None);
+    let owner = kp(0x31);
+    let broker_seed_bytes = [0x42u8; 32];
+    let broker_kp = Ed25519KeyPair::from_seed_unchecked(&broker_seed_bytes).unwrap();
+    let owner_pk: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
+    let broker_pk: [u8; 32] = broker_kp.public_key().as_ref().try_into().unwrap();
+    let vault_id = [0x58u8; 32];
+
+    // No upper SOL cap so the action with inflated `executed_amount_out` is admitted and must not
+    // poison HWM.
+    let policy = VaultPolicy {
+        program_id: [0x99u8; 32],
+        vault_id,
+        cluster_id: [0xC1u8; 32],
+        owner_pubkey: owner_pk,
+        broker_pubkey: broker_pk,
+        policy_version: 1,
+        slots_per_epoch: 100,
+        max_action_notional_usd: 25_000_000_000,
+        max_drawdown_bps: 500,
+        epoch_spend_cap_usd: 60_000_000_000,
+        sliding_window_slots: 10,
+        sliding_window_cap_usd: 30_000_000_000,
+        pinned_pools: vec![PinnedPool {
+            pool_id: [0xA1; 32],
+            in_asset: 0,
+            out_asset: 1,
+            max_slippage_bps: 100,
+        }],
+        position_limits: PositionLimits {
+            num_assets: 3,
+            limits: vec![],
+        },
+    };
+    let signed_policy = SignedVaultPolicy::sign(policy, &owner).unwrap();
+    let balances = [60_000_000_000, 300_000_000, 200_000, 0, 0, 0, 0, 0];
+    let prices = [1_000_000, 100_000_000, 50_000_000_000, 0, 0, 0, 0, 0];
+    let initial_nav = compute_nav_usd(&balances, &prices, 3).unwrap();
+    assert_eq!(initial_nav, 100_000_000_000);
+
+    let slot_src = Arc::new(AtomicSlotSource::new(60));
+    let oracle_src = Arc::new(StaticOraclePriceSource::new(prices));
+    let balance_oracle = Arc::new(StaticVaultBalanceOracle::new(balances));
+    let signer = SolanaVaultSigner::new(
+        SecretBytes::new(broker_seed_bytes.to_vec()),
+        signed_policy,
+        initial_nav,
+        0,
+        slot_src.clone(),
+        oracle_src,
+        balance_oracle.clone(),
+    )
+    .unwrap();
+    broker.register_solana_vault(signer).unwrap();
+
+    // 1. Compromised caller supplies huge fake `executed_amount_out = 10_000_000_000` (10,000 SOL).
+    let a1 = AgentVaultAction::SwapPinned {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 5_000_000_000,
+        min_amount_out: 49_750_000,
+        max_slippage_bps: 50,
+        deadline_slot: 200,
+        nonce: 1,
+    };
+    let c1 = EvaluationContext {
+        current_slot: 60,
+        current_epoch: 0,
+        pre_balances: balances,
+        oracle_prices: prices,
+        executed_amount_out: 10_000_000_000,
+    };
+    let signed1 = broker
+        .sign_solana_vault_action(
+            Caller { uid: Some(1000) },
+            &vault_id,
+            &a1.to_dcbor_bytes(),
+            &c1,
+        )
+        .expect("action signs without ratcheting HWM from unverified quote");
+    signed1.verify_signature().unwrap();
+    assert_eq!(signed1.receipt.high_water_mark_usd, initial_nav);
+
+    // 2. Actual on-chain settlement yields honest 50 SOL; subsequent honest trade MUST succeed!
+    let settled = [55_000_000_000, 350_000_000, 200_000, 0, 0, 0, 0, 0];
+    balance_oracle.set(settled);
+    slot_src.set(61);
+    let a2 = AgentVaultAction::SwapPinned {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 5_000_000_000,
+        min_amount_out: 49_750_000,
+        max_slippage_bps: 50,
+        deadline_slot: 200,
+        nonce: 2,
+    };
+    let c2 = EvaluationContext {
+        current_slot: 61,
+        current_epoch: 0,
+        pre_balances: settled,
+        oracle_prices: prices,
+        executed_amount_out: 50_000_000,
+    };
+    let signed2 = broker
+        .sign_solana_vault_action(
+            Caller { uid: Some(1000) },
+            &vault_id,
+            &a2.to_dcbor_bytes(),
+            &c2,
+        )
+        .expect("subsequent honest trade MUST NOT be DoS'd by prior fake quote");
+    signed2.verify_signature().unwrap();
+    assert_eq!(signed2.receipt.high_water_mark_usd, initial_nav);
+}
+
+/// F1 regression: caller-spoofed `pre_balances`, mismatched/future balance oracle snapshots, and
+/// caller-inflated `executed_amount_out` masking a `min_amount_out` drawdown breach are all
+/// deterministically rejected.
+#[test]
+fn f1_rejects_spoofed_pre_balances_untrusted_snapshot_and_masked_drawdown_breach() {
+    let (_dir, broker) = open_test_broker(None);
+    let (signer, _owner, vault_id, balances, prices, _slot_src, balance_oracle, signed_policy) =
+        build_fixture_with_slot(60);
+    broker.register_solana_vault(signer).unwrap();
+
+    // 1. Caller inflates pre_balances[0] by 10x -> rejected with UntrustedBalanceMismatch.
+    let mut spoofed_balances = balances;
+    spoofed_balances[0] = 600_000_000_000;
+    let a1 = AgentVaultAction::SwapPinned {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 5_000_000_000,
+        min_amount_out: 49_750_000,
+        max_slippage_bps: 50,
+        deadline_slot: 200,
+        nonce: 1,
+    };
+    let spoofed_ctx = EvaluationContext {
+        current_slot: 60,
+        current_epoch: 0,
+        pre_balances: spoofed_balances,
+        oracle_prices: prices,
+        executed_amount_out: 50_000_000,
+    };
+    assert!(matches!(
+        broker
+            .sign_solana_vault_action(
+                Caller { uid: Some(1000) },
+                &vault_id,
+                &a1.to_dcbor_bytes(),
+                &spoofed_ctx,
+            )
+            .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::UntrustedBalanceMismatch {
+            asset: 0,
+            claimed_balance: 600_000_000_000,
+            trusted_balance: 60_000_000_000,
+        })
+    ));
+
+    // 2. Inflated executed_amount_out attempting to hide a drawdown breach below min_amount_out
+    //    (pre_nav = $95,100; min_amount_out worst-case post-NAV = $94,900 < $95,000 floor;
+    //     quoted post-NAV = $95,100) -> rejected with CumulativeDrawdownBreached!
+    let near_floor = [55_100_000_000, 300_000_000, 200_000, 0, 0, 0, 0, 0];
+    balance_oracle.set(near_floor);
+    let a_mask = AgentVaultAction::SwapPinned {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 20_000_000_000,
+        min_amount_out: 198_000_000,
+        max_slippage_bps: 100,
+        deadline_slot: 200,
+        nonce: 1,
+    };
+    let mask_ctx = EvaluationContext {
+        current_slot: 60,
+        current_epoch: 0,
+        pre_balances: near_floor,
+        oracle_prices: prices,
+        executed_amount_out: 200_000_000,
+    };
+    assert!(matches!(
+        broker
+            .sign_solana_vault_action(
+                Caller { uid: Some(1000) },
+                &vault_id,
+                &a_mask.to_dcbor_bytes(),
+                &mask_ctx,
+            )
+            .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::CumulativeDrawdownBreached {
+            post_nav_usd: 94_900_000_000,
+            min_allowed_usd: 95_000_000_000,
+            hwm_usd: 100_000_000_000,
+        })
+    ));
+
+    // 3. Untrusted balance oracle returning wrong vault_id or future slot is rejected fail-closed.
+    let bad_vault_oracle = Arc::new(FnVaultBalanceOracle::new(move |_vid, slot| {
+        Ok(RpcAccountSnapshot {
+            slot,
+            vault_id: [0xEEu8; 32],
+            balances,
+        })
+    }));
+    let signer_bad_vid = SolanaVaultSigner::new(
+        SecretBytes::new(vec![0x42u8; 32]),
+        signed_policy.clone(),
+        100_000_000_000,
+        0,
+        Arc::new(AtomicSlotSource::new(60)),
+        Arc::new(StaticOraclePriceSource::new(prices)),
+        bad_vault_oracle,
+    )
+    .unwrap();
+    let honest_ctx = EvaluationContext {
+        current_slot: 60,
+        current_epoch: 0,
+        pre_balances: balances,
+        oracle_prices: prices,
+        executed_amount_out: 50_000_000,
+    };
+    assert!(matches!(
+        signer_bad_vid
+            .admit_and_sign_action(a1, &honest_ctx, None)
+            .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::UntrustedVaultSnapshot { .. })
+    ));
+
+    let future_slot_oracle = Arc::new(FnVaultBalanceOracle::new(move |vid, slot| {
+        Ok(RpcAccountSnapshot {
+            slot: slot + 1,
+            vault_id: *vid,
+            balances,
+        })
+    }));
+    let signer_future = SolanaVaultSigner::new(
+        SecretBytes::new(vec![0x42u8; 32]),
+        signed_policy,
+        100_000_000_000,
+        0,
+        Arc::new(AtomicSlotSource::new(60)),
+        Arc::new(StaticOraclePriceSource::new(prices)),
+        future_slot_oracle,
+    )
+    .unwrap();
+    assert!(matches!(
+        signer_future
+            .admit_and_sign_action(a1, &honest_ctx, None)
+            .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::UntrustedVaultSnapshot { .. })
+    ));
+}
+
+/// F1 regression: `sync_verified_balances()` ratchets HWM cleanly from genuine on-chain profits,
+/// increments `state_generation`, and persists + seals the new HWM across restart.
+#[test]
+fn f1_sync_verified_balances_ratchets_hwm_and_persists_across_restart() {
+    let dir = TempDir::new().unwrap();
+    let state_file = dir.path().join("vault_hwm_state.bin");
+    let (signer, _owner, _vault_id, _balances, prices, slot_src, balance_oracle, signed_policy) =
+        build_fixture_with_slot(60);
+    let signer = signer.with_state_path(&state_file).unwrap();
+    assert_eq!(signer.high_water_mark_usd(), 100_000_000_000);
+    assert_eq!(signer.state_generation(), 0);
+
+    // Unchanged balances do not bump HWM or state_generation.
+    assert_eq!(signer.sync_verified_balances().unwrap(), 100_000_000_000);
+    assert_eq!(signer.state_generation(), 0);
+
+    // Genuine verified on-chain profit (+$20,000 USDC -> NAV $120,000) ratchets HWM and persists.
+    balance_oracle.set([80_000_000_000, 300_000_000, 200_000, 0, 0, 0, 0, 0]);
+    assert_eq!(signer.sync_verified_balances().unwrap(), 120_000_000_000);
+    assert_eq!(signer.high_water_mark_usd(), 120_000_000_000);
+    assert_eq!(signer.state_generation(), 1);
+    drop(signer);
+
+    let reloaded = SolanaVaultSigner::open_persisted_file(
+        SecretBytes::new(vec![0x42u8; 32]),
+        signed_policy,
+        &state_file,
+        slot_src,
+        Arc::new(StaticOraclePriceSource::new(prices)),
+        balance_oracle,
+    )
+    .unwrap();
+    assert_eq!(reloaded.high_water_mark_usd(), 120_000_000_000);
+    assert_eq!(reloaded.state_generation(), 1);
+}
+
+/// F9 regression: overwriting a persisted state file with an older MAC-valid snapshot MUST be
+/// deterministically rejected on reload by the sidecar `AppendOnlyFileSeal`, and
+/// `InMemoryMonotonicSeal` MUST reject both rollback and same-generation digest forks.
+#[test]
+fn f9_rejects_snapshot_rollback_on_persisted_file_and_in_memory_seal() {
+    let (dir, broker) = open_test_broker(None);
+    let state_file = dir.path().join("vault_rollback_state.bin");
+    let (signer, _owner, vault_id, balances, prices, slot_src, balance_oracle, signed_policy) =
+        build_fixture_with_slot(60);
+    let signer = signer.with_state_path(&state_file).unwrap();
+    broker.register_solana_vault(signer).unwrap();
+
+    // 1. Advance to nonce 1 and save the authentic MAC-valid snapshot bytes.
+    let a1 = AgentVaultAction::SwapPinned {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 5_000_000_000,
+        min_amount_out: 49_750_000,
+        max_slippage_bps: 50,
+        deadline_slot: 500,
+        nonce: 1,
+    };
+    let c1 = EvaluationContext {
+        current_slot: 60,
+        current_epoch: 0,
+        pre_balances: balances,
+        oracle_prices: prices,
+        executed_amount_out: 50_000_000,
+    };
+    let signed1 = broker
+        .sign_solana_vault_action(
+            Caller { uid: Some(1000) },
+            &vault_id,
+            &a1.to_dcbor_bytes(),
+            &c1,
+        )
+        .expect("nonce 1 signs");
+    let snapshot_nonce1 = std::fs::read(&state_file).unwrap();
+
+    // 2. Advance to nonce 2 at slot 65.
+    slot_src.set(65);
+    balance_oracle.set(signed1.position_check.post_balances);
+    let a2 = AgentVaultAction::SwapPinned {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 5_000_000_000,
+        min_amount_out: 49_750_000,
+        max_slippage_bps: 50,
+        deadline_slot: 500,
+        nonce: 2,
+    };
+    let c2 = EvaluationContext {
+        current_slot: 65,
+        current_epoch: 0,
+        pre_balances: signed1.position_check.post_balances,
+        oracle_prices: prices,
+        executed_amount_out: 50_000_000,
+    };
+    broker
+        .sign_solana_vault_action(
+            Caller { uid: Some(1000) },
+            &vault_id,
+            &a2.to_dcbor_bytes(),
+            &c2,
+        )
+        .expect("nonce 2 signs");
+
+    // 3. While the first broker is still alive, a competing signer cannot open the locked seal.
+    assert!(matches!(
+        SolanaVaultSigner::open_persisted_file(
+            SecretBytes::new(vec![0x42u8; 32]),
+            signed_policy.clone(),
+            &state_file,
+            slot_src.clone(),
+            Arc::new(StaticOraclePriceSource::new(prices)),
+            balance_oracle.clone(),
+        )
+        .unwrap_err(),
+        SolanaVaultError::MonotonicSealFailed(_)
+    ));
+
+    // 4. Shut down broker, overwrite `state_file` with the saved nonce-1 snapshot (rollback attack),
+    //    and attempt reload -> MUST fail with SnapshotRollbackDetected!
+    drop(broker);
+    std::fs::write(&state_file, &snapshot_nonce1).unwrap();
+    assert!(matches!(
+        SolanaVaultSigner::open_persisted_file(
+            SecretBytes::new(vec![0x42u8; 32]),
+            signed_policy.clone(),
+            &state_file,
+            slot_src.clone(),
+            Arc::new(StaticOraclePriceSource::new(prices)),
+            balance_oracle.clone(),
+        )
+        .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::SnapshotRollbackDetected {
+            snapshot_generation: 1,
+            sealed_generation: 2,
+            snapshot_nonce: 1,
+            sealed_nonce: 2,
+            snapshot_slot: 60,
+            sealed_slot: 65,
+        })
+    ));
+
+    // 5. Corrupting or truncating the sidecar `.seal` log fails closed.
+    let mut seal_path_os = state_file.as_os_str().to_os_string();
+    seal_path_os.push(".seal");
+    let seal_path = std::path::PathBuf::from(seal_path_os);
+    let orig_seal = std::fs::read(&seal_path).unwrap();
+    assert_eq!(orig_seal.len(), 136 * 3);
+
+    let mut bad_mac_seal = orig_seal.clone();
+    bad_mac_seal[50] ^= 0x01;
+    std::fs::write(&seal_path, &bad_mac_seal).unwrap();
+    assert!(matches!(
+        SolanaVaultSigner::open_persisted_file(
+            SecretBytes::new(vec![0x42u8; 32]),
+            signed_policy.clone(),
+            &state_file,
+            slot_src.clone(),
+            Arc::new(StaticOraclePriceSource::new(prices)),
+            balance_oracle.clone(),
+        )
+        .unwrap_err(),
+        SolanaVaultError::MonotonicSealFailed(_)
+    ));
+
+    std::fs::write(&seal_path, &orig_seal[..orig_seal.len() - 10]).unwrap();
+    assert!(matches!(
+        SolanaVaultSigner::open_persisted_file(
+            SecretBytes::new(vec![0x42u8; 32]),
+            signed_policy.clone(),
+            &state_file,
+            slot_src.clone(),
+            Arc::new(StaticOraclePriceSource::new(prices)),
+            balance_oracle.clone(),
+        )
+        .unwrap_err(),
+        SolanaVaultError::MonotonicSealFailed(_)
+    ));
+
+    // 6. `InMemoryMonotonicSeal` rejects both rollback and same-generation digest forks.
+    let mem_seal = Arc::new(InMemoryMonotonicSeal::new());
+    let bal_mem = Arc::new(StaticVaultBalanceOracle::new(balances));
+    let slot_mem = Arc::new(AtomicSlotSource::new(60));
+    let signer_mem = SolanaVaultSigner::new(
+        SecretBytes::new(vec![0x42u8; 32]),
+        signed_policy.clone(),
+        100_000_000_000,
+        0,
+        slot_mem.clone(),
+        Arc::new(StaticOraclePriceSource::new(prices)),
+        bal_mem.clone(),
+    )
+    .unwrap()
+    .with_monotonic_seal(mem_seal.clone())
+    .unwrap();
+
+    let mem_s1 = signer_mem.admit_and_sign_action(a1, &c1, None).unwrap();
+    let bytes_mem_n1 = signer_mem.export_persisted_state();
+    let seal_at_n1 = mem_seal.read_seal(&vault_id).unwrap().unwrap();
+    let fork_seal_store = Arc::new(InMemoryMonotonicSeal::new());
+    fork_seal_store.advance_seal(&vault_id, seal_at_n1).unwrap();
+
+    slot_mem.set(65);
+    bal_mem.set(mem_s1.position_check.post_balances);
+    signer_mem.admit_and_sign_action(a2, &c2, None).unwrap();
+
+    // Reloading nonce-1 bytes against generation-2 InMemoryMonotonicSeal MUST fail with rollback!
+    assert!(matches!(
+        SolanaVaultSigner::from_persisted_state_with_seal(
+            SecretBytes::new(vec![0x42u8; 32]),
+            signed_policy.clone(),
+            &bytes_mem_n1,
+            slot_mem.clone(),
+            Arc::new(StaticOraclePriceSource::new(prices)),
+            bal_mem.clone(),
+            mem_seal.clone(),
+        )
+        .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::SnapshotRollbackDetected {
+            snapshot_generation: 1,
+            sealed_generation: 2,
+            snapshot_nonce: 1,
+            sealed_nonce: 2,
+            snapshot_slot: 60,
+            sealed_slot: 65,
+        })
+    ));
+    assert!(matches!(
+        mem_seal.advance_seal(&vault_id, seal_at_n1).unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::SnapshotRollbackDetected { .. })
+    ));
+
+    // Forked generation-1 snapshot (different action at nonce 1 -> different digest) MUST fail
+    // with SnapshotDigestMismatch!
+    let bal_fork = Arc::new(StaticVaultBalanceOracle::new(balances));
+    let slot_fork = Arc::new(AtomicSlotSource::new(60));
+    let signer_fork = SolanaVaultSigner::new(
+        SecretBytes::new(vec![0x42u8; 32]),
+        signed_policy.clone(),
+        100_000_000_000,
+        0,
+        slot_fork.clone(),
+        Arc::new(StaticOraclePriceSource::new(prices)),
+        bal_fork.clone(),
+    )
+    .unwrap();
+    let a1_fork = AgentVaultAction::SwapPinned {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 6_000_000_000,
+        min_amount_out: 59_700_000,
+        max_slippage_bps: 50,
+        deadline_slot: 500,
+        nonce: 1,
+    };
+    let c1_fork = EvaluationContext {
+        current_slot: 60,
+        current_epoch: 0,
+        pre_balances: balances,
+        oracle_prices: prices,
+        executed_amount_out: 60_000_000,
+    };
+    signer_fork
+        .admit_and_sign_action(a1_fork, &c1_fork, None)
+        .unwrap();
+    let bytes_fork_n1 = signer_fork.export_persisted_state();
+
+    assert!(matches!(
+        SolanaVaultSigner::from_persisted_state_with_seal(
+            SecretBytes::new(vec![0x42u8; 32]),
+            signed_policy,
+            &bytes_fork_n1,
+            slot_fork,
+            Arc::new(StaticOraclePriceSource::new(prices)),
+            bal_fork,
+            fork_seal_store.clone(),
+        )
+        .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::SnapshotDigestMismatch)
+    ));
+    let mut forked_seal = seal_at_n1;
+    forked_seal.snapshot_digest[0] ^= 0xFF;
+    assert!(matches!(
+        fork_seal_store
+            .advance_seal(&vault_id, forked_seal)
+            .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::SnapshotDigestMismatch)
+    ));
 }

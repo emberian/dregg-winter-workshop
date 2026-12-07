@@ -38,7 +38,9 @@ pub use transcript::BinTranscript;
 pub use zk_basefold::{
     CosetDomain, HvzkCoins, ZkBaseFoldCommitment, ZkBaseFoldError, ZkBaseFoldInnerOpening,
     ZkBaseFoldParams, ZkBaseFoldProof, ZkBaseFoldProverState, ZkBaseFoldStage0Opening,
-    commit_zk_basefold, open_zk_basefold, open_zk_basefold_interactive,
+    ZkBaseFoldTraceParams, ZkBaseFoldTraceState, commit_zk_basefold, commit_zk_basefold_trace,
+    open_zk_basefold, open_zk_basefold_interactive, open_zk_basefold_trace,
     simulate_zk_basefold_transcript, verify_zk_basefold, verify_zk_basefold_interactive,
+    verify_zk_basefold_trace,
 };
 pub use zk_ligero::BinZkProfile;

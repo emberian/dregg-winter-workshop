@@ -66,11 +66,30 @@ use crate::pcs::{PhiLut, dual_x_frob_tables, dual_y_frob_tables, proximity_radiu
 use crate::poly::{StreamingEq, eq_at_index, eq_table, fold, mobius_gf64, xor_transform_ext};
 use crate::transcript::BinTranscript;
 use crate::zk_bitpcs::lanes;
-use crate::zk_ligero::BinZkProfile;
+use crate::zk_ligero::{BinZkProfile, TraceLinearQuery};
 
 /// Constant auxiliary words for zero-constraint trace-zero bit-table opening:
 /// `320` `GF2_64` trace masks `t_trace` + `5` limbs of `r_trace` + `5` limbs of `b_trace = r_trace^2`.
 pub const TRACE_AUX_WORDS: usize = 320 + 5 + 5;
+
+/// Constant auxiliary words for unified slab trace-zero opening (`TRACE_AUX_WORDS` + `5` limbs of `p_otp`).
+pub const SLAB_TRACE_AUX_WORDS: usize = TRACE_AUX_WORDS + 5;
+
+#[inline(never)]
+fn zeroize_slice<T: Copy>(slice: &mut [T], zero: T) {
+    for slot in slice.iter_mut() {
+        // SAFETY: `slot` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { core::ptr::write_volatile(slot, zero) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_val<T: Copy>(val: &mut T, zero: T) {
+    // SAFETY: `val` is a valid, aligned, uniquely borrowed mutable reference.
+    unsafe { core::ptr::write_volatile(val, zero) };
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
 
 /// Default `[HKKTW26]` pre-query proof-of-work grinding bits.
 pub const DEFAULT_POW_BITS: u32 = 20;
@@ -216,51 +235,62 @@ impl ZkBaseFoldParams {
         }
         let mut best: Option<(f64, Self)> = None;
         for f0 in 1..=3usize {
-            // Probe baseline query count and `m` for `f0`.
-            let probe = match Self::compute_dimensions(bit_vars, log_inv_rate, f0, 2, profile, pow_bits) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let m = probe.0;
-            let fv_lo = 6usize.min(m.saturating_sub(f0));
-            let fv_hi = 10usize.min(m.saturating_sub(f0));
-            if fv_lo < 4 || fv_lo > fv_hi {
-                continue;
-            }
-            for final_vars in fv_lo..=fv_hi {
-                let rem = m - final_vars - f0;
-                let mut candidates = Vec::new();
-                if rem <= 14 {
-                    enumerate_inner_splits(rem, 4, &mut Vec::new(), &mut candidates);
-                } else {
-                    for chunk in 2..=4usize {
-                        let mut tail = Vec::new();
-                        let mut left = rem;
-                        while left > 0 {
-                            let step = left.min(chunk);
-                            tail.push(step);
-                            left -= step;
-                        }
-                        candidates.push(tail);
-                    }
+            // Probe exact `(num_trees, m)` for every reachable tree count (`1..=32`) so
+            // `challenge_rounds = 6 + m + num_trees + pow` always matches `sched.len()`.
+            for num_trees in 1..=32usize {
+                let Ok(probe) =
+                    Self::compute_dimensions(bit_vars, log_inv_rate, f0, num_trees, profile, pow_bits)
+                else {
+                    continue;
+                };
+                let m = probe.0;
+                let fv_lo = 6usize.min(m.saturating_sub(f0));
+                let fv_hi = 10usize.min(m.saturating_sub(f0));
+                if fv_lo < 4 || fv_lo > fv_hi {
+                    continue;
                 }
-                for tail in candidates {
-                    let mut sched = Vec::with_capacity(1 + tail.len());
-                    sched.push(f0);
-                    sched.extend_from_slice(&tail);
-                    let Ok(cand) = Self::new_with_schedule(
-                        bit_vars,
-                        log_inv_rate,
-                        sched,
-                        final_vars,
-                        profile,
-                        pow_bits,
-                    ) else {
+                let k_inner = num_trees - 1;
+                for final_vars in fv_lo..=fv_hi {
+                    let rem = m - final_vars - f0;
+                    if (k_inner == 0 && rem != 0) || (k_inner > 0 && (rem < k_inner || rem > 4 * k_inner)) {
                         continue;
-                    };
-                    let est = cand.estimated_proof_bytes();
-                    if best.as_ref().is_none_or(|(b_est, _)| est < *b_est) {
-                        best = Some((est, cand));
+                    }
+                    let mut candidates = Vec::new();
+                    if rem <= 14 {
+                        enumerate_inner_splits_exact(rem, k_inner, 4, &mut Vec::new(), &mut candidates);
+                    } else {
+                        for chunk in 2..=4usize {
+                            if rem.div_ceil(chunk) != k_inner {
+                                continue;
+                            }
+                            let mut tail = Vec::with_capacity(k_inner);
+                            let mut left = rem;
+                            while left > 0 {
+                                let step = left.min(chunk);
+                                tail.push(step);
+                                left -= step;
+                            }
+                            candidates.push(tail);
+                        }
+                    }
+                    for tail in candidates {
+                        let mut sched = Vec::with_capacity(num_trees);
+                        sched.push(f0);
+                        sched.extend_from_slice(&tail);
+                        let Ok(cand) = Self::new_with_schedule(
+                            bit_vars,
+                            log_inv_rate,
+                            sched,
+                            final_vars,
+                            profile,
+                            pow_bits,
+                        ) else {
+                            continue;
+                        };
+                        let est = cand.estimated_proof_bytes();
+                        if best.as_ref().is_none_or(|(b_est, _)| est < *b_est) {
+                            best = Some((est, cand));
+                        }
                     }
                 }
             }
@@ -337,65 +367,7 @@ impl ZkBaseFoldParams {
         let payload_need = data_words
             .checked_add(TRACE_AUX_WORDS)
             .ok_or(ZkBaseFoldError::Size)?;
-        let (target_qrom, log_t, target_cl, digest_bits) = profile_targets(profile);
-        let per_query_bits = -(1.0 - proximity_radius(log_inv_rate)).log2();
-        let pow_classical = pow_bits as f64;
-        let pow_qrom = 0.5 * pow_classical;
-
-        let mut m = (word_vars + 1).max(6);
-        for _ in 0..16 {
-            let d0 = m + log_inv_rate;
-            if d0 >= 64 {
-                return Err(ZkBaseFoldError::Size);
-            }
-            let challenge_rounds = 6 + m + num_trees + usize::from(pow_bits > 0);
-            let mca_bits = BIN_FIELD_BITS - d0 as f64;
-            let q_max = ((mca_bits + 64.0) / per_query_bits).ceil() as usize;
-            let max_rbr_q = sum_bits(q_max as f64 * per_query_bits + pow_qrom, mca_bits);
-            let max_rbr_c = sum_bits(q_max as f64 * per_query_bits + pow_classical, mca_bits);
-            if qrom_bits_at_budget(max_rbr_q, challenge_rounds, log_t, digest_bits) < target_qrom
-                || classical_bits_at_budget(max_rbr_c, digest_bits) < target_cl
-            {
-                return Err(ZkBaseFoldError::Size);
-            }
-            let mut q = 1usize;
-            while qrom_bits_at_budget(
-                sum_bits(q as f64 * per_query_bits + pow_qrom, mca_bits),
-                challenge_rounds,
-                log_t,
-                digest_bits,
-            ) < target_qrom
-                || classical_bits_at_budget(
-                    sum_bits(q as f64 * per_query_bits + pow_classical, mca_bits),
-                    digest_bits,
-                ) < target_cl
-            {
-                q += 1;
-            }
-            let w0 = 1usize << f0;
-            // Reserve `q * w0` symbols for opened stage-0 fibers plus `w0` extra pad degrees of
-            // freedom so every unopened leaf retains `w0 * 64` bits of pad entropy alongside salt.
-            let min_pads = q.checked_mul(w0).and_then(|x| x.checked_add(w0)).ok_or(ZkBaseFoldError::Size)?;
-            let pad_vars = min_pads.next_power_of_two().trailing_zeros() as usize;
-            let pad_len = 1usize << pad_vars;
-            let total_need = payload_need.checked_add(pad_len).ok_or(ZkBaseFoldError::Size)?;
-            let mut new_m = m.max(pad_vars + 1);
-            while (1usize << new_m) < total_need {
-                new_m += 1;
-                if new_m + log_inv_rate >= 64 {
-                    return Err(ZkBaseFoldError::Size);
-                }
-            }
-            if new_m == m {
-                let rbr_q = sum_bits(q as f64 * per_query_bits + pow_qrom, mca_bits);
-                let rbr_c = sum_bits(q as f64 * per_query_bits + pow_classical, mca_bits);
-                let qrom_bits = qrom_bits_at_budget(rbr_q, challenge_rounds, log_t, digest_bits);
-                let classical_bits = classical_bits_at_budget(rbr_c, digest_bits);
-                return Ok((m, pad_vars, q, rbr_q, qrom_bits, classical_bits));
-            }
-            m = new_m;
-        }
-        Err(ZkBaseFoldError::Size)
+        compute_dimensions_payload(word_vars, payload_need, log_inv_rate, f0, num_trees, profile, pow_bits)
     }
 
     /// Recompute canonical parameters matching `self`'s configuration for verifier validation.
@@ -471,50 +443,536 @@ impl ZkBaseFoldParams {
 
     /// Expected wire size in bytes (used by the deterministic schedule optimizer).
     pub fn estimated_proof_bytes(&self) -> f64 {
-        let fixed = 6
-            + 320 * GF2_64::BYTES
-            + 2 * BIN_EXT_BYTES
-            + 4 + self.total_folds() * 2 * BIN_EXT_BYTES
-            + 4 + (self.fold_schedule.len() - 1) * self.digest_bytes
-            + 4 + (1usize << self.final_vars) * BIN_EXT_BYTES
-            + 8
-            + 20;
-        let mut tot = fixed as f64;
-        let mut cur_q = self.queries as f64;
-        let mut d_cur = self.d0();
-        for (idx, &k) in self.fold_schedule.iter().enumerate() {
-            let leaves = 1usize << (d_cur - k);
-            if idx == 0 {
-                let w0 = 1usize << k;
-                tot += cur_q * (w0 * (GF2_64::BYTES + BIN_EXT_BYTES) + self.salt_bytes) as f64;
-                tot += octopus_expected_siblings(leaves, cur_q) * self.digest_bytes as f64;
-            } else {
-                let prev_q = cur_q;
-                cur_q = (leaves as f64) * (1.0 - (1.0 - 1.0 / (leaves as f64)).powf(prev_q));
-                let missing = (cur_q * ((1usize << k) as f64) - prev_q).max(0.0);
-                tot += 8.0 + missing * BIN_EXT_BYTES as f64;
-                tot += octopus_expected_siblings(leaves, cur_q) * self.digest_bytes as f64;
-            }
-            d_cur -= k;
+        estimated_proof_bytes_core(
+            self.code_word_vars,
+            self.log_inv_rate,
+            &self.fold_schedule,
+            self.final_vars,
+            self.queries,
+            self.digest_bytes,
+            self.salt_bytes,
+        )
+    }
+
+    #[inline]
+    fn core(&self) -> BaseFoldCore<'_> {
+        BaseFoldCore {
+            profile: self.profile,
+            code_word_vars: self.code_word_vars,
+            log_inv_rate: self.log_inv_rate,
+            fold_schedule: &self.fold_schedule,
+            final_vars: self.final_vars,
+            queries: self.queries,
+            pow_bits: self.pow_bits,
+            salt_bytes: self.salt_bytes,
+            coset_shift: self.coset_shift,
         }
-        tot
     }
 }
 
-fn enumerate_inner_splits(
+fn compute_dimensions_payload(
+    word_vars: usize,
+    payload_need: usize,
+    log_inv_rate: usize,
+    f0: usize,
+    num_trees: usize,
+    profile: BinZkProfile,
+    pow_bits: u32,
+) -> Result<(usize, usize, usize, f64, f64, f64), ZkBaseFoldError> {
+    let (target_qrom, log_t, target_cl, digest_bits) = profile_targets(profile);
+    let per_query_bits = -(1.0 - proximity_radius(log_inv_rate)).log2();
+    let pow_classical = pow_bits as f64;
+    let pow_qrom = 0.5 * pow_classical;
+
+    let mut m = (word_vars + 1).max(6);
+    for _ in 0..16 {
+        let d0 = m + log_inv_rate;
+        if d0 >= 64 {
+            return Err(ZkBaseFoldError::Size);
+        }
+        let challenge_rounds = 6 + m + num_trees + usize::from(pow_bits > 0);
+        let mca_bits = BIN_FIELD_BITS - d0 as f64;
+        let q_max = ((mca_bits + 64.0) / per_query_bits).ceil() as usize;
+        let max_rbr_q = sum_bits(q_max as f64 * per_query_bits + pow_qrom, mca_bits);
+        let max_rbr_c = sum_bits(q_max as f64 * per_query_bits + pow_classical, mca_bits);
+        if qrom_bits_at_budget(max_rbr_q, challenge_rounds, log_t, digest_bits) < target_qrom
+            || classical_bits_at_budget(max_rbr_c, digest_bits) < target_cl
+        {
+            return Err(ZkBaseFoldError::Size);
+        }
+        let mut q = 1usize;
+        while qrom_bits_at_budget(
+            sum_bits(q as f64 * per_query_bits + pow_qrom, mca_bits),
+            challenge_rounds,
+            log_t,
+            digest_bits,
+        ) < target_qrom
+            || classical_bits_at_budget(
+                sum_bits(q as f64 * per_query_bits + pow_classical, mca_bits),
+                digest_bits,
+            ) < target_cl
+        {
+            q += 1;
+        }
+        let w0 = 1usize << f0;
+        // Reserve `q * w0` symbols for opened stage-0 fibers plus `w0` extra pad degrees of
+        // freedom so every unopened leaf retains `w0 * 64` bits of pad entropy alongside salt.
+        let min_pads = q.checked_mul(w0).and_then(|x| x.checked_add(w0)).ok_or(ZkBaseFoldError::Size)?;
+        let pad_vars = min_pads.next_power_of_two().trailing_zeros() as usize;
+        let pad_len = 1usize << pad_vars;
+        let total_need = payload_need.checked_add(pad_len).ok_or(ZkBaseFoldError::Size)?;
+        let mut new_m = m.max(pad_vars + 1);
+        while (1usize << new_m) < total_need {
+            new_m += 1;
+            if new_m + log_inv_rate >= 64 {
+                return Err(ZkBaseFoldError::Size);
+            }
+        }
+        if new_m == m {
+            let rbr_q = sum_bits(q as f64 * per_query_bits + pow_qrom, mca_bits);
+            let rbr_c = sum_bits(q as f64 * per_query_bits + pow_classical, mca_bits);
+            let qrom_bits = qrom_bits_at_budget(rbr_q, challenge_rounds, log_t, digest_bits);
+            let classical_bits = classical_bits_at_budget(rbr_c, digest_bits);
+            return Ok((m, pad_vars, q, rbr_q, qrom_bits, classical_bits));
+        }
+        m = new_m;
+    }
+    Err(ZkBaseFoldError::Size)
+}
+
+fn estimated_proof_bytes_core(
+    code_word_vars: usize,
+    log_inv_rate: usize,
+    fold_schedule: &[usize],
+    final_vars: usize,
+    queries: usize,
+    digest_bytes: usize,
+    salt_bytes: usize,
+) -> f64 {
+    let total_folds = code_word_vars - final_vars;
+    let fixed = 6
+        + 320 * GF2_64::BYTES
+        + 2 * BIN_EXT_BYTES
+        + 4 + total_folds * 2 * BIN_EXT_BYTES
+        + 4 + (fold_schedule.len() - 1) * digest_bytes
+        + 4 + (1usize << final_vars) * BIN_EXT_BYTES
+        + 8
+        + 20;
+    let mut tot = fixed as f64;
+    let mut cur_q = queries as f64;
+    let mut d_cur = code_word_vars + log_inv_rate;
+    for (idx, &k) in fold_schedule.iter().enumerate() {
+        let leaves = 1usize << (d_cur - k);
+        if idx == 0 {
+            let w0 = 1usize << k;
+            tot += cur_q * (w0 * (GF2_64::BYTES + BIN_EXT_BYTES) + salt_bytes) as f64;
+            tot += octopus_expected_siblings(leaves, cur_q) * digest_bytes as f64;
+        } else {
+            let prev_q = cur_q;
+            cur_q = (leaves as f64) * (1.0 - (1.0 - 1.0 / (leaves as f64)).powf(prev_q));
+            let missing = (cur_q * ((1usize << k) as f64) - prev_q).max(0.0);
+            tot += 8.0 + missing * BIN_EXT_BYTES as f64;
+            tot += octopus_expected_siblings(leaves, cur_q) * digest_bytes as f64;
+        }
+        d_cur -= k;
+    }
+    tot
+}
+
+fn enumerate_inner_splits_exact(
     rem: usize,
+    parts: usize,
     max_part: usize,
     cur: &mut Vec<usize>,
     out: &mut Vec<Vec<usize>>,
 ) {
-    if rem == 0 {
-        out.push(cur.clone());
+    if parts == 0 {
+        if rem == 0 {
+            out.push(cur.clone());
+        }
         return;
     }
-    for k in 1..=rem.min(max_part) {
+    if rem < parts || rem > parts * max_part {
+        return;
+    }
+    let min_k = rem.saturating_sub((parts - 1) * max_part).max(1);
+    let max_k = (rem - (parts - 1)).min(max_part);
+    for k in min_k..=max_k {
         cur.push(k);
-        enumerate_inner_splits(rem - k, max_part, cur, out);
+        enumerate_inner_splits_exact(rem - k, parts - 1, max_part, cur, out);
         cur.pop();
+    }
+}
+
+/// Shared BaseFold schedule/codeword metadata used by both [`ZkBaseFoldParams`] and
+/// [`ZkBaseFoldTraceParams`].
+#[derive(Clone, Copy)]
+struct BaseFoldCore<'a> {
+    profile: BinZkProfile,
+    code_word_vars: usize,
+    log_inv_rate: usize,
+    fold_schedule: &'a [usize],
+    final_vars: usize,
+    queries: usize,
+    pow_bits: u32,
+    salt_bytes: usize,
+    coset_shift: GF2_64,
+}
+
+impl BaseFoldCore<'_> {
+    #[inline]
+    const fn d0(&self) -> usize {
+        self.code_word_vars + self.log_inv_rate
+    }
+
+    #[inline]
+    const fn total_folds(&self) -> usize {
+        self.code_word_vars - self.final_vars
+    }
+}
+
+/// Parameters for Unified Slab Trace-Bit-Packing over Disjoint-Coset Interleaved ZK BaseFold
+/// (`data_words`, sparse `b = 1` `blind_words`, Frigo–shelat trace masks, `p_otp`, and `MaskBank`
+/// committed together in ONE Octopus Merkle tree with polylogarithmic `O(m)` verifier folding).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZkBaseFoldTraceParams {
+    pub profile: BinZkProfile,
+    /// Number of packed data bit-table variables (`6..=54`, `data_words = 2^(bit_vars - 6)`).
+    pub bit_vars: usize,
+    /// `word_vars = bit_vars - 6`.
+    pub word_vars: usize,
+    /// Number of sparse `b = 1` blinding prefix words (`0 <= blind_words <= data_words`).
+    pub blind_words: usize,
+    /// Number of `BinExt` `MaskBank` slots committed alongside the bit-table.
+    pub num_masks: usize,
+    /// Committed hypercube word dimension `m` (`payload + 2^pad_vars <= 2^m`).
+    pub code_word_vars: usize,
+    /// Upper-subcube pad dimension `kappa`.
+    pub pad_vars: usize,
+    /// Inverse rate exponent (`rho = 2^-log_inv_rate`, `1..=4`).
+    pub log_inv_rate: usize,
+    /// Per-stage BaseFold folding schedule (`sum == code_word_vars - final_vars`).
+    pub fold_schedule: Vec<usize>,
+    /// Number of variables left unfolded in `final_coeffs` (`4..=12`).
+    pub final_vars: usize,
+    /// Number of distinct stage-0 fiber trajectories queried.
+    pub queries: usize,
+    /// `[HKKTW26]` pre-query proof-of-work grinding bits (`0..=63`).
+    pub pow_bits: u32,
+    /// Merkle digest width (`32` for `Everyday80`, `50` for `Standard128`).
+    pub digest_bytes: usize,
+    /// Per-leaf stage-0 salt width (`16` for `Everyday80`, `32` for `Standard128`).
+    pub salt_bytes: usize,
+    /// Disjoint affine coset shift `beta = X^d0 notin U^(0)`.
+    pub coset_shift: GF2_64,
+    pub rbr_bits: f64,
+    pub qrom_bits: f64,
+    pub classical_bits: f64,
+}
+
+impl ZkBaseFoldTraceParams {
+    /// Construct byte-optimal canonical parameters for `(bit_vars, blind_words, num_masks, profile)`
+    /// (`log_inv_rate = 3`, `pow_bits = 20`).
+    pub fn new(
+        bit_vars: usize,
+        blind_words: usize,
+        num_masks: usize,
+        profile: BinZkProfile,
+    ) -> Result<Self, ZkBaseFoldError> {
+        Self::new_with_pow(bit_vars, blind_words, num_masks, DEFAULT_LOG_INV_RATE, profile, DEFAULT_POW_BITS)
+    }
+
+    /// Construct byte-optimal canonical parameters for `(bit_vars, blind_words, num_masks, log_inv_rate, profile, pow_bits)`.
+    pub fn new_with_pow(
+        bit_vars: usize,
+        blind_words: usize,
+        num_masks: usize,
+        log_inv_rate: usize,
+        profile: BinZkProfile,
+        pow_bits: u32,
+    ) -> Result<Self, ZkBaseFoldError> {
+        if !(1..=4).contains(&log_inv_rate) || pow_bits > 63 || !(6..=54).contains(&bit_vars) {
+            return Err(ZkBaseFoldError::Size);
+        }
+        let mut best: Option<(f64, Self)> = None;
+        for f0 in 1..=3usize {
+            for num_trees in 1..=32usize {
+                let Ok(probe) = Self::compute_dimensions(
+                    bit_vars,
+                    blind_words,
+                    num_masks,
+                    log_inv_rate,
+                    f0,
+                    num_trees,
+                    profile,
+                    pow_bits,
+                ) else {
+                    continue;
+                };
+                let m = probe.0;
+                let fv_lo = 6usize.min(m.saturating_sub(f0));
+                let fv_hi = 10usize.min(m.saturating_sub(f0));
+                if fv_lo < 4 || fv_lo > fv_hi {
+                    continue;
+                }
+                let k_inner = num_trees - 1;
+                for final_vars in fv_lo..=fv_hi {
+                    let rem = m - final_vars - f0;
+                    if (k_inner == 0 && rem != 0) || (k_inner > 0 && (rem < k_inner || rem > 4 * k_inner)) {
+                        continue;
+                    }
+                    let mut candidates = Vec::new();
+                    if rem <= 14 {
+                        enumerate_inner_splits_exact(rem, k_inner, 4, &mut Vec::new(), &mut candidates);
+                    } else {
+                        for chunk in 2..=4usize {
+                            if rem.div_ceil(chunk) != k_inner {
+                                continue;
+                            }
+                            let mut tail = Vec::with_capacity(k_inner);
+                            let mut left = rem;
+                            while left > 0 {
+                                let step = left.min(chunk);
+                                tail.push(step);
+                                left -= step;
+                            }
+                            candidates.push(tail);
+                        }
+                    }
+                    for tail in candidates {
+                        let mut sched = Vec::with_capacity(num_trees);
+                        sched.push(f0);
+                        sched.extend_from_slice(&tail);
+                        let Ok(cand) = Self::new_with_schedule(
+                            bit_vars,
+                            blind_words,
+                            num_masks,
+                            log_inv_rate,
+                            sched,
+                            final_vars,
+                            profile,
+                            pow_bits,
+                        ) else {
+                            continue;
+                        };
+                        let est = cand.estimated_proof_bytes();
+                        if best.as_ref().is_none_or(|(b_est, _)| est < *b_est) {
+                            best = Some((est, cand));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, p)| p).ok_or(ZkBaseFoldError::Size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_schedule(
+        bit_vars: usize,
+        blind_words: usize,
+        num_masks: usize,
+        log_inv_rate: usize,
+        fold_schedule: Vec<usize>,
+        final_vars: usize,
+        profile: BinZkProfile,
+        pow_bits: u32,
+    ) -> Result<Self, ZkBaseFoldError> {
+        if !(1..=4).contains(&log_inv_rate)
+            || pow_bits > 63
+            || !(6..=54).contains(&bit_vars)
+            || !(4..=12).contains(&final_vars)
+            || fold_schedule.is_empty()
+            || fold_schedule.len() > 32
+            || fold_schedule.iter().any(|&k| !(1..=6).contains(&k))
+        {
+            return Err(ZkBaseFoldError::Size);
+        }
+        let f0 = fold_schedule[0];
+        let (code_word_vars, pad_vars, queries, rbr_bits, qrom_bits, classical_bits) =
+            Self::compute_dimensions(
+                bit_vars,
+                blind_words,
+                num_masks,
+                log_inv_rate,
+                f0,
+                fold_schedule.len(),
+                profile,
+                pow_bits,
+            )?;
+        let total_folds: usize = fold_schedule.iter().sum();
+        if code_word_vars <= final_vars || total_folds != code_word_vars - final_vars {
+            return Err(ZkBaseFoldError::Size);
+        }
+        let d0 = code_word_vars + log_inv_rate;
+        if d0 >= 64 {
+            return Err(ZkBaseFoldError::Size);
+        }
+        let top_fibers = 1usize << (d0 - f0);
+        if queries > top_fibers {
+            return Err(ZkBaseFoldError::Size);
+        }
+        let coset_shift = GF2_64::new(1u64 << d0);
+        Ok(Self {
+            profile,
+            bit_vars,
+            word_vars: bit_vars - 6,
+            blind_words,
+            num_masks,
+            code_word_vars,
+            pad_vars,
+            log_inv_rate,
+            fold_schedule,
+            final_vars,
+            queries,
+            pow_bits,
+            digest_bytes: profile.digest_bytes(),
+            salt_bytes: salt_bytes_for(profile),
+            coset_shift,
+            rbr_bits,
+            qrom_bits,
+            classical_bits,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_dimensions(
+        bit_vars: usize,
+        blind_words: usize,
+        num_masks: usize,
+        log_inv_rate: usize,
+        f0: usize,
+        num_trees: usize,
+        profile: BinZkProfile,
+        pow_bits: u32,
+    ) -> Result<(usize, usize, usize, f64, f64, f64), ZkBaseFoldError> {
+        let word_vars = bit_vars - 6;
+        let data_words = 1usize.checked_shl(word_vars as u32).ok_or(ZkBaseFoldError::Size)?;
+        if blind_words > data_words {
+            return Err(ZkBaseFoldError::Size);
+        }
+        let mask_words = num_masks.checked_mul(5).ok_or(ZkBaseFoldError::Size)?;
+        let payload_need = data_words
+            .checked_add(blind_words)
+            .and_then(|x| x.checked_add(SLAB_TRACE_AUX_WORDS))
+            .and_then(|x| x.checked_add(mask_words))
+            .ok_or(ZkBaseFoldError::Size)?;
+        compute_dimensions_payload(word_vars, payload_need, log_inv_rate, f0, num_trees, profile, pow_bits)
+    }
+
+    pub fn canonical(&self) -> Result<Self, ZkBaseFoldError> {
+        Self::new_with_schedule(
+            self.bit_vars,
+            self.blind_words,
+            self.num_masks,
+            self.log_inv_rate,
+            self.fold_schedule.clone(),
+            self.final_vars,
+            self.profile,
+            self.pow_bits,
+        )
+    }
+
+    #[inline]
+    fn core(&self) -> BaseFoldCore<'_> {
+        BaseFoldCore {
+            profile: self.profile,
+            code_word_vars: self.code_word_vars,
+            log_inv_rate: self.log_inv_rate,
+            fold_schedule: &self.fold_schedule,
+            final_vars: self.final_vars,
+            queries: self.queries,
+            pow_bits: self.pow_bits,
+            salt_bytes: self.salt_bytes,
+            coset_shift: self.coset_shift,
+        }
+    }
+
+    #[inline]
+    pub const fn d0(&self) -> usize {
+        self.code_word_vars + self.log_inv_rate
+    }
+
+    #[inline]
+    pub const fn data_words(&self) -> usize {
+        1usize << self.word_vars
+    }
+
+    #[inline]
+    pub const fn off_blind(&self) -> usize {
+        self.data_words()
+    }
+
+    #[inline]
+    pub const fn off_t(&self) -> usize {
+        self.data_words() + self.blind_words
+    }
+
+    #[inline]
+    pub const fn off_r(&self) -> usize {
+        self.off_t() + 320
+    }
+
+    #[inline]
+    pub const fn off_b(&self) -> usize {
+        self.off_r() + 5
+    }
+
+    #[inline]
+    pub const fn off_p(&self) -> usize {
+        self.off_b() + 5
+    }
+
+    #[inline]
+    pub const fn off_masks(&self) -> usize {
+        self.off_p() + 5
+    }
+
+    #[inline]
+    pub const fn pad_range(&self) -> Range<usize> {
+        pad_subcube_range(self.code_word_vars, self.pad_vars)
+    }
+
+    #[inline]
+    pub const fn total_folds(&self) -> usize {
+        self.code_word_vars - self.final_vars
+    }
+
+    pub fn descriptor(&self) -> Vec<u8> {
+        let mut out = b"dsig-zkbasefold-trace/v1".to_vec();
+        out.push(self.profile.id());
+        for x in [
+            self.bit_vars,
+            self.blind_words,
+            self.num_masks,
+            self.code_word_vars,
+            self.pad_vars,
+            self.log_inv_rate,
+            self.final_vars,
+            self.queries,
+            self.pow_bits as usize,
+            self.digest_bytes,
+            self.salt_bytes,
+        ] {
+            out.extend_from_slice(&(x as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&self.coset_shift.to_bytes());
+        out.extend_from_slice(&(self.fold_schedule.len() as u64).to_le_bytes());
+        for &k in &self.fold_schedule {
+            out.push(k as u8);
+        }
+        out
+    }
+
+    pub fn estimated_proof_bytes(&self) -> f64 {
+        estimated_proof_bytes_core(
+            self.code_word_vars,
+            self.log_inv_rate,
+            &self.fold_schedule,
+            self.final_vars,
+            self.queries,
+            self.digest_bytes,
+            self.salt_bytes,
+        )
     }
 }
 
@@ -1251,7 +1709,11 @@ fn build_psi_images(eq_lo_scaled: &[BinExt], gamma_scaled: &[BinExt; 320]) -> [B
     )
 }
 
-/// Fast trace-sum accumulation `S[k] ^= sum_{u=0..63} alpha[u] * sum_{v=0..63} bit_k(eq_lo_scaled[u] * lanes[v]) * X^v`.
+/// Constant-time trace-sum accumulation
+/// `S[k] ^= sum_{u=0..63} alpha[u] * sum_{v=0..63} bit_k(eq_lo_scaled[u] * lanes[v]) * X^v`.
+///
+/// Runs branchlessly over fixed 64-lane / 5-limb / 64-bit / 320-column bounds using bitwise
+/// masks (`0u64.wrapping_sub(bit)`), with zero secret-dependent branches or table lookups.
 fn accumulate_trace_sums(
     dst: &mut [GF2_64; 320],
     eq_lo_scaled: &[BinExt],
@@ -1263,6 +1725,7 @@ fn accumulate_trace_sums(
         4,
         || [GF2_64::ZERO; 320],
         |mut acc, u| {
+            // `eu` depends solely on public claim coordinates and public batching challenges.
             let eu = eq_lo_scaled[u];
             if eu == BinExt::ZERO {
                 return acc;
@@ -1270,25 +1733,19 @@ fn accumulate_trace_sums(
             let au = alpha[u];
             let mut col_words = [0u64; 320];
             for (v, &lv) in lane_vals.iter().enumerate() {
-                if lv == BinExt::ZERO {
-                    continue;
-                }
                 let prod = eu * lv;
                 let v_bit = 1u64 << v;
                 for limb in 0..5 {
-                    let mut bits = prod.0[limb].0;
+                    let bits = prod.0[limb].0;
                     let base = 64 * limb;
-                    while bits != 0 {
-                        let b = bits.trailing_zeros() as usize;
-                        col_words[base + b] |= v_bit;
-                        bits &= bits - 1;
+                    for b in 0..64 {
+                        let mask = 0u64.wrapping_sub((bits >> b) & 1);
+                        col_words[base + b] |= v_bit & mask;
                     }
                 }
             }
             for k in 0..320 {
-                if col_words[k] != 0 {
-                    acc[k] ^= au * GF2_64(col_words[k]);
-                }
+                acc[k] ^= au * GF2_64(col_words[k]);
             }
             acc
         },
@@ -1301,6 +1758,28 @@ fn accumulate_trace_sums(
     );
     for k in 0..320 {
         dst[k] ^= part[k];
+    }
+}
+
+/// Constant-time accumulation of the sparse `b = 1` blinding prefix into the 64 lane values.
+fn accumulate_blind_lanes_ct(
+    dst: &mut [BinExt; 64],
+    blind_words: &[u64],
+    z_hi: &[BinExt],
+    scale_blind: BinExt,
+) {
+    if blind_words.is_empty() || scale_blind == BinExt::ZERO {
+        return;
+    }
+    let eq_hi = StreamingEq::new(z_hi);
+    for (y, &w) in blind_words.iter().enumerate() {
+        let wy = scale_blind * eq_hi.eval_at(y);
+        for u in 0..64 {
+            let m = 0u64.wrapping_sub((w >> u) & 1);
+            for limb in 0..5 {
+                dst[u].0[limb].0 ^= wy.0[limb].0 & m;
+            }
+        }
     }
 }
 
@@ -1489,6 +1968,80 @@ impl ZkBaseFoldProverState {
     #[inline]
     pub fn commitment(&self) -> ZkBaseFoldCommitment {
         self.commitment
+    }
+
+    /// Explicitly wipe all secret witness, trace-mask, pad, codeword, and salt buffers in RAM.
+    fn zeroize_secrets(&mut self) {
+        zeroize_slice(&mut self.data_words, 0u64);
+        zeroize_slice(&mut self.t_trace, GF2_64::ZERO);
+        zeroize_val(&mut self.r_trace, BinExt::ZERO);
+        zeroize_slice(&mut self.p_m, GF2_64::ZERO);
+        zeroize_slice(&mut self.omega, BinExt::ZERO);
+        zeroize_slice(&mut self.code_m, GF2_64::ZERO);
+        zeroize_slice(&mut self.code_omega, BinExt::ZERO);
+        zeroize_slice(&mut self.salts, 0u8);
+    }
+}
+
+impl Drop for ZkBaseFoldProverState {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+/// Prover state for one unified slab trace-bit-packing commitment (`data_words`, `blind_words`,
+/// Frigo–shelat trace masks, `p_otp`, and `MaskBank`). Consumed on opening and wiped via `Drop`.
+pub struct ZkBaseFoldTraceState {
+    params: ZkBaseFoldTraceParams,
+    commitment: ZkBaseFoldCommitment,
+    data_words: Vec<u64>,
+    blind_words: Vec<u64>,
+    t_trace: [GF2_64; 320],
+    r_trace: BinExt,
+    p_otp: BinExt,
+    p_m: Vec<GF2_64>,
+    omega: Vec<BinExt>,
+    code_m: Vec<GF2_64>,
+    code_omega: Vec<BinExt>,
+    salts: Vec<u8>,
+    tree0: ZkMerkleTree,
+}
+
+impl ZkBaseFoldTraceState {
+    #[inline]
+    pub fn params(&self) -> &ZkBaseFoldTraceParams {
+        &self.params
+    }
+
+    #[inline]
+    pub fn commitment(&self) -> ZkBaseFoldCommitment {
+        self.commitment
+    }
+
+    /// The uniform one-time pad `p_otp` committed inside this state, used by callers (such as
+    /// `ZkSlabProver`) to mask `mu = m~(rho)` as `mu_blind = mu ^ p_otp`.
+    #[inline]
+    pub const fn p_otp(&self) -> BinExt {
+        self.p_otp
+    }
+
+    fn zeroize_secrets(&mut self) {
+        zeroize_slice(&mut self.data_words, 0u64);
+        zeroize_slice(&mut self.blind_words, 0u64);
+        zeroize_slice(&mut self.t_trace, GF2_64::ZERO);
+        zeroize_val(&mut self.r_trace, BinExt::ZERO);
+        zeroize_val(&mut self.p_otp, BinExt::ZERO);
+        zeroize_slice(&mut self.p_m, GF2_64::ZERO);
+        zeroize_slice(&mut self.omega, BinExt::ZERO);
+        zeroize_slice(&mut self.code_m, GF2_64::ZERO);
+        zeroize_slice(&mut self.code_omega, BinExt::ZERO);
+        zeroize_slice(&mut self.salts, 0u8);
+    }
+}
+
+impl Drop for ZkBaseFoldTraceState {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
     }
 }
 
@@ -1717,11 +2270,12 @@ fn next_ext(rng: &mut XofRng) -> BinExt {
     BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
 }
 
-/// Sample a uniform element of `ker(Tr_{GF(2^64)/GF(2)})` via exact 2-to-1 projection.
+/// Sample a uniform element of `ker(Tr_{GF(2^64)/GF(2)})` via branchless exact 2-to-1 projection.
 #[inline]
 fn sample_trace_zero(rng: &mut XofRng) -> GF2_64 {
     let x = GF2_64(rng.next_u64());
-    if x.trace_fast() == 1 { x ^ trace_one_elem() } else { x }
+    let m = 0u64.wrapping_sub(x.trace_fast() & 1);
+    GF2_64(x.0 ^ (trace_one_elem().0 & m))
 }
 
 fn sample_nonzero_ext(t: &mut BinTranscript) -> BinExt {
@@ -1733,10 +2287,10 @@ fn sample_nonzero_ext(t: &mut BinTranscript) -> BinExt {
     }
 }
 
-fn sample_distinct_queries(params: &ZkBaseFoldParams, t: &mut BinTranscript) -> Vec<usize> {
-    let bits = params.d0() - params.fold_schedule[0];
+fn sample_distinct_queries(core: BaseFoldCore<'_>, t: &mut BinTranscript) -> Vec<usize> {
+    let bits = core.d0() - core.fold_schedule[0];
     let mut seen = BTreeSet::new();
-    while seen.len() < params.queries {
+    while seen.len() < core.queries {
         seen.insert(t.challenge_index(bits));
     }
     seen.into_iter().collect()
@@ -1781,7 +2335,7 @@ pub fn commit_zk_basefold(
 
     let t_trace: [GF2_64; 320] = core::array::from_fn(|_| GF2_64(rng.next_u64()));
     let r_trace = next_ext(rng);
-    let b_trace = r_trace.square();
+    let mut b_trace = r_trace.square();
 
     let n_words = 1usize << params.code_word_vars;
     let mut p_m = vec![GF2_64::ZERO; n_words];
@@ -1791,6 +2345,7 @@ pub fn commit_zk_basefold(
     p_m[params.off_t()..params.off_t() + 320].copy_from_slice(&t_trace);
     p_m[params.off_r()..params.off_r() + 5].copy_from_slice(&r_trace.0);
     p_m[params.off_b()..params.off_b() + 5].copy_from_slice(&b_trace.0);
+    zeroize_val(&mut b_trace, BinExt::ZERO);
     for slot in &mut p_m[params.pad_range()] {
         *slot = GF2_64(rng.next_u64());
     }
@@ -1805,6 +2360,8 @@ pub fn commit_zk_basefold(
     let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
     let code_m = coset_additive_fft_gf64(&coeffs_m, params.d0(), &dom);
     let code_omega = coset_additive_fft_ext(&coeffs_omega, params.d0(), &dom, 0);
+    zeroize_slice(&mut coeffs_m, GF2_64::ZERO);
+    zeroize_slice(&mut coeffs_omega, BinExt::ZERO);
 
     let w0 = 1usize << params.fold_schedule[0];
     let num_fibers = code_m.len() / w0;
@@ -1872,19 +2429,19 @@ impl FoldDriver<'_> {
         }
     }
 
-    fn on_final(&mut self, params: &ZkBaseFoldParams, fc: &[BinExt]) -> (u64, Vec<usize>) {
+    fn on_final(&mut self, core: BaseFoldCore<'_>, fc: &[BinExt]) -> (u64, Vec<usize>) {
         match self {
             Self::Transcript(t) => {
                 t.absorb_ext(b"zkbf/final", fc);
-                let pow_nonce = if params.pow_bits > 0 {
+                let pow_nonce = if core.pow_bits > 0 {
                     let seed = [t.next_u64(), t.next_u64(), t.next_u64(), t.next_u64()];
-                    let nonce = grind_pow(&seed, params.pow_bits);
+                    let nonce = grind_pow(&seed, core.pow_bits);
                     t.absorb(b"zkbf/pow", &nonce.to_le_bytes());
                     nonce
                 } else {
                     0
                 };
-                let queries = sample_distinct_queries(params, t);
+                let queries = sample_distinct_queries(core, t);
                 (pow_nonce, queries)
             }
             Self::Fixed { queries, .. } => (0u64, queries.to_vec()),
@@ -1895,7 +2452,7 @@ impl FoldDriver<'_> {
 /// Run the lockstep Disjoint-Coset BaseFold folding phase on `(p_gamma, w_hyp, code_gamma)` and
 /// build the inner openings with known-slot elision.
 fn run_basefold_fold_and_inner(
-    params: &ZkBaseFoldParams,
+    core: BaseFoldCore<'_>,
     mut p_gamma: Vec<BinExt>,
     mut w_hyp: Vec<BinExt>,
     mut code: Vec<BinExt>,
@@ -1909,15 +2466,15 @@ fn run_basefold_fold_and_inner(
     Vec<usize>,
     Vec<ZkBaseFoldInnerOpening>,
 ) {
-    let total_folds = params.total_folds();
-    let n_stages = params.fold_schedule.len();
+    let total_folds = core.total_folds();
+    let n_stages = core.fold_schedule.len();
     let mut fold_sumcheck = Vec::with_capacity(total_folds);
     let mut inner_roots = Vec::with_capacity(n_stages - 1);
     let mut inner_trees: Vec<(Vec<BinExt>, ZkMerkleTree, usize)> = Vec::with_capacity(n_stages - 1);
 
     const SC_PAIRS: usize = 1 << 11;
     let mut step = 0usize;
-    for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
+    for (stage_idx, &k_fold) in core.fold_schedule.iter().enumerate() {
         for _ in 0..k_fold {
             let blocks = (p_gamma.len() / 2).div_ceil(SC_PAIRS);
             let msg = par::fold_range(
@@ -1940,10 +2497,10 @@ fn run_basefold_fold_and_inner(
             step += 1;
         }
         if stage_idx + 1 < n_stages {
-            let next_fold = params.fold_schedule[stage_idx + 1];
+            let next_fold = core.fold_schedule[stage_idx + 1];
             let width = 1usize << next_fold;
             let n_fib = code.len() / width;
-            let profile = params.profile;
+            let profile = core.profile;
             let tree = ZkMerkleTree::from_leaves(profile, n_fib, |j| {
                 hash_inner_leaf(profile, &code[j * width..(j + 1) * width])
             });
@@ -1956,7 +2513,7 @@ fn run_basefold_fold_and_inner(
 
     let mut final_coeffs = p_gamma;
     xor_transform_ext(&mut final_coeffs);
-    let (pow_nonce, queries) = driver.on_final(params, &final_coeffs);
+    let (pow_nonce, queries) = driver.on_final(core, &final_coeffs);
 
     // Build inner openings with known-slot elision: any offset already computed by folding the
     // previous stage's queried fibers is omitted from `missing_fibers`.
@@ -1990,26 +2547,14 @@ fn run_basefold_fold_and_inner(
     (fold_sumcheck, inner_roots, final_coeffs, pow_nonce, queries, inner)
 }
 
-/// Open `claims` `(z, M~(z))` in zero knowledge against `state`. Consumes `state`.
+/// Open `claims` `(z, M~(z))` in zero knowledge against `state`. Consumes and zeroizes `state`.
 pub fn open_zk_basefold(
     state: ZkBaseFoldProverState,
     claims: &[(Vec<BinExt>, BinExt)],
     t: &mut BinTranscript,
 ) -> Result<ZkBaseFoldProof, ZkBaseFoldError> {
-    let ZkBaseFoldProverState {
-        params,
-        commitment,
-        data_words,
-        t_trace,
-        r_trace,
-        p_m,
-        omega,
-        code_m,
-        code_omega,
-        salts,
-        tree0,
-    } = state;
-    bind_statement(&params, &commitment, claims, t)?;
+    let params = &state.params;
+    bind_statement(params, &state.commitment, claims, t)?;
 
     let alpha_batch = t.challenge_ext();
     let mut s_vals = [GF2_64::ZERO; 320];
@@ -2022,7 +2567,7 @@ pub fn open_zk_basefold(
             for slot in &mut eq_lo {
                 *slot *= alpha_pow;
             }
-            let lane_vals = lanes(&data_words, &z[6..]);
+            let lane_vals = lanes(&state.data_words, &z[6..]);
             accumulate_trace_sums(&mut s_vals, &eq_lo, &lane_vals);
         }
         alpha_pow *= alpha_batch;
@@ -2032,41 +2577,43 @@ pub fn open_zk_basefold(
     let mut u_trace = [GF2_64::ZERO; 320];
     for k in 0..320 {
         let ck_rho = if s_claim.bit(k) == 1 { rho } else { GF2_64::ZERO };
-        let tk = t_trace[k];
+        let tk = state.t_trace[k];
         u_trace[k] = s_vals[k] ^ ck_rho ^ tk.square() ^ tk;
         if u_trace[k].trace_fast() != 0 {
+            zeroize_slice(&mut s_vals, GF2_64::ZERO);
             return Err(ZkBaseFoldError::TraceNonZero);
         }
     }
+    zeroize_slice(&mut s_vals, GF2_64::ZERO);
     t.absorb_gf64(b"zkbf/u-trace", &u_trace);
 
     let delta_vec = t.challenge_exts(320);
     let delta: [BinExt; 320] = core::array::from_fn(|k| delta_vec[k]);
-    let a_trace = r_trace ^ dot_gf64(&delta, &t_trace);
+    let a_trace = state.r_trace ^ dot_gf64(&delta, &state.t_trace);
     t.absorb_ext(b"zkbf/a-trace", &[a_trace]);
 
     let eta_tr = t.challenge_ext();
     let (w_hyp, _s_total) =
-        build_dense_weight_and_target(&params, claims, alpha_batch, &u_trace, &delta, a_trace, eta_tr);
+        build_dense_weight_and_target(params, claims, alpha_batch, &u_trace, &delta, a_trace, eta_tr);
 
     // Protocol 7.1 Interleaved Mask Fold: send 1 `BinExt` mask claim, draw nonzero `gamma`, form
     // `P^gamma = (1 + gamma) * P_M + gamma * omega`.
-    let mask_claim = dot(&omega, &w_hyp);
+    let mask_claim = dot(&state.omega, &w_hyp);
     t.absorb_ext(b"zkbf/mask-claim", &[mask_claim]);
     let gamma = sample_nonzero_ext(t);
     let one_plus_gamma = BinExt::ONE ^ gamma;
 
-    let p_gamma: Vec<BinExt> = par::map_range(p_m.len(), 1 << 12, |i| {
-        one_plus_gamma.mul_gf64(p_m[i]) ^ (gamma * omega[i])
+    let p_gamma: Vec<BinExt> = par::map_range(state.p_m.len(), 1 << 12, |i| {
+        one_plus_gamma.mul_gf64(state.p_m[i]) ^ (gamma * state.omega[i])
     });
-    let code_gamma: Vec<BinExt> = par::map_range(code_m.len(), 1 << 12, |i| {
-        one_plus_gamma.mul_gf64(code_m[i]) ^ (gamma * code_omega[i])
+    let code_gamma: Vec<BinExt> = par::map_range(state.code_m.len(), 1 << 12, |i| {
+        one_plus_gamma.mul_gf64(state.code_m[i]) ^ (gamma * state.code_omega[i])
     });
 
     let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
     let mut driver = FoldDriver::Transcript(t);
     let (fold_sumcheck, inner_roots, final_coeffs, pow_nonce, queries, inner) =
-        run_basefold_fold_and_inner(&params, p_gamma, w_hyp, code_gamma, &dom, &mut driver);
+        run_basefold_fold_and_inner(params.core(), p_gamma, w_hyp, code_gamma, &dom, &mut driver);
 
     let w0 = 1usize << params.fold_schedule[0];
     let salt_len = params.salt_bytes;
@@ -2074,15 +2621,15 @@ pub fn open_zk_basefold(
     let mut fibers_omega = Vec::with_capacity(queries.len() * w0);
     let mut opened_salts = Vec::with_capacity(queries.len() * salt_len);
     for &q in &queries {
-        fibers_m.extend_from_slice(&code_m[q * w0..(q + 1) * w0]);
-        fibers_omega.extend_from_slice(&code_omega[q * w0..(q + 1) * w0]);
-        opened_salts.extend_from_slice(&salts[q * salt_len..(q + 1) * salt_len]);
+        fibers_m.extend_from_slice(&state.code_m[q * w0..(q + 1) * w0]);
+        fibers_omega.extend_from_slice(&state.code_omega[q * w0..(q + 1) * w0]);
+        opened_salts.extend_from_slice(&state.salts[q * salt_len..(q + 1) * salt_len]);
     }
     let stage0 = ZkBaseFoldStage0Opening {
         fibers_m,
         fibers_omega,
         salts: opened_salts,
-        siblings: tree0.open(&queries),
+        siblings: state.tree0.open(&queries),
     };
 
     Ok(ZkBaseFoldProof {
@@ -2099,17 +2646,15 @@ pub fn open_zk_basefold(
     })
 }
 
-/// Core verifier shared by non-interactive Fiat–Shamir (`verify_zk_basefold`) and interactive HVZK
-/// (`verify_zk_basefold_interactive`).
+/// Verify the BaseFold sumcheck, final codeword, and stage-0/inner Octopus Merkle openings given
+/// the already-folded verifier weight vector `w_final` and linear target `s_total`.
 #[allow(clippy::too_many_arguments)]
-fn verify_core(
-    params: &ZkBaseFoldParams,
+fn verify_basefold_after_weight(
+    core: BaseFoldCore<'_>,
     commitment: &ZkBaseFoldCommitment,
-    claims: &[(Vec<BinExt>, BinExt)],
     proof: &ZkBaseFoldProof,
-    alpha_batch: BinExt,
-    delta: &[BinExt; 320],
-    eta_tr: BinExt,
+    w_final: &[BinExt],
+    s_total: BinExt,
     gamma: BinExt,
     fold_challenges: &[BinExt],
     queries: &[usize],
@@ -2117,9 +2662,9 @@ fn verify_core(
     if gamma == BinExt::ZERO {
         return Err(ZkBaseFoldError::ZeroChallenge);
     }
-    if queries.len() != params.queries
+    if queries.len() != core.queries
         || queries.windows(2).any(|w| w[0] >= w[1])
-        || queries.iter().any(|&q| q >= (1usize << (params.d0() - params.fold_schedule[0])))
+        || queries.iter().any(|&q| q >= (1usize << (core.d0() - core.fold_schedule[0])))
     {
         return Err(ZkBaseFoldError::Shape);
     }
@@ -2127,16 +2672,6 @@ fn verify_core(
         return Err(ZkBaseFoldError::TraceNonZero);
     }
 
-    let (w_final, s_total) = eval_folded_weight_and_target(
-        params,
-        claims,
-        alpha_batch,
-        &proof.u_trace,
-        delta,
-        proof.a_trace,
-        eta_tr,
-        fold_challenges,
-    );
     let one_plus_gamma = BinExt::ONE ^ gamma;
     let mut cur_claim = (one_plus_gamma * s_total) ^ (gamma * proof.mask_claim);
     for (&[c0, c2], &r) in proof.fold_sumcheck.iter().zip(fold_challenges) {
@@ -2146,19 +2681,19 @@ fn verify_core(
 
     let mut final_hyp = proof.final_coeffs.clone();
     xor_transform_ext(&mut final_hyp);
-    if dot(&w_final, &final_hyp) != cur_claim {
+    if dot(w_final, &final_hyp) != cur_claim {
         return Err(ZkBaseFoldError::BaseFoldSumcheck);
     }
 
-    let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
-    let d_final = params.final_vars + params.log_inv_rate;
-    let final_code = coset_additive_fft_ext(&proof.final_coeffs, d_final, &dom, params.total_folds());
+    let dom = CosetDomain::new(core.d0(), core.code_word_vars, core.coset_shift);
+    let d_final = core.final_vars + core.log_inv_rate;
+    let final_code = coset_additive_fft_ext(&proof.final_coeffs, d_final, &dom, core.total_folds());
 
     // Stage 0: verify interleaved `(Enc_coset(P_M), Enc_coset(omega), salt)` Merkle opening and
     // emulate `Enc_coset(P^gamma) = (1 + gamma) * Enc_coset(P_M) + gamma * Enc_coset(omega)`.
-    let f0 = params.fold_schedule[0];
+    let f0 = core.fold_schedule[0];
     let w0 = 1usize << f0;
-    let salt_len = params.salt_bytes;
+    let salt_len = core.salt_bytes;
     let op0 = &proof.stage0;
     if op0.fibers_m.len() != queries.len() * w0
         || op0.fibers_omega.len() != queries.len() * w0
@@ -2173,7 +2708,7 @@ fn verify_core(
         let fm = &op0.fibers_m[idx * w0..(idx + 1) * w0];
         let fo = &op0.fibers_omega[idx * w0..(idx + 1) * w0];
         let salt = &op0.salts[idx * salt_len..(idx + 1) * salt_len];
-        leaves0.push((q, hash_stage0_leaf(params.profile, fm, fo, salt)));
+        leaves0.push((q, hash_stage0_leaf(core.profile, fm, fo, salt)));
         let g_fiber: Vec<BinExt> = fm
             .iter()
             .zip(fo)
@@ -2181,16 +2716,16 @@ fn verify_core(
             .collect();
         targets.push((q, coset_fold_fiber(g_fiber, q, 0, fold_challenges, &dom)));
     }
-    if !verify_merkle_opening(commitment.root, params.d0() - f0, &leaves0, &op0.siblings) {
+    if !verify_merkle_opening(commitment.root, core.d0() - f0, &leaves0, &op0.siblings) {
         return Err(ZkBaseFoldError::Merkle { tree: 0 });
     }
 
     // Inner stages: reconstruct full fibers by combining known folded targets with `missing_fibers`,
     // check Merkle opening (enforcing fold consistency), and fold to the next stage.
     let mut step0 = f0;
-    let mut d_cur = params.d0() - f0;
+    let mut d_cur = core.d0() - f0;
     for (stage_idx, inner) in proof.inner.iter().enumerate() {
-        let k_fold = params.fold_schedule[stage_idx + 1];
+        let k_fold = core.fold_schedule[stage_idx + 1];
         let width = 1usize << k_fold;
         let mask = width - 1;
         let mut next_q: Vec<usize> = targets.iter().map(|&(pos, _)| pos >> k_fold).collect();
@@ -2216,7 +2751,7 @@ fn verify_core(
                     miss_idx += 1;
                 }
             }
-            leaves.push((fib, hash_inner_leaf(params.profile, &full_fiber)));
+            leaves.push((fib, hash_inner_leaf(core.profile, &full_fiber)));
             new_targets.push((fib, coset_fold_fiber(full_fiber, fib, step0, fold_challenges, &dom)));
         }
         if miss_idx != inner.missing_fibers.len() {
@@ -2239,6 +2774,69 @@ fn verify_core(
     Ok(())
 }
 
+/// Core verifier shared by non-interactive Fiat–Shamir (`verify_zk_basefold`) and interactive HVZK
+/// (`verify_zk_basefold_interactive`).
+#[allow(clippy::too_many_arguments)]
+fn verify_core(
+    params: &ZkBaseFoldParams,
+    commitment: &ZkBaseFoldCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    proof: &ZkBaseFoldProof,
+    alpha_batch: BinExt,
+    delta: &[BinExt; 320],
+    eta_tr: BinExt,
+    gamma: BinExt,
+    fold_challenges: &[BinExt],
+    queries: &[usize],
+) -> Result<(), ZkBaseFoldError> {
+    if proof.u_trace.iter().any(|u| u.trace_fast() != 0) {
+        return Err(ZkBaseFoldError::TraceNonZero);
+    }
+    let (w_final, s_total) = eval_folded_weight_and_target(
+        params,
+        claims,
+        alpha_batch,
+        &proof.u_trace,
+        delta,
+        proof.a_trace,
+        eta_tr,
+        fold_challenges,
+    );
+    verify_basefold_after_weight(
+        params.core(),
+        commitment,
+        proof,
+        &w_final,
+        s_total,
+        gamma,
+        fold_challenges,
+        queries,
+    )
+}
+
+fn check_proof_shape_core(
+    core: BaseFoldCore<'_>,
+    commitment: &ZkBaseFoldCommitment,
+    proof: &ZkBaseFoldProof,
+) -> Result<(), ZkBaseFoldError> {
+    if commitment.profile != core.profile
+        || commitment.root.profile() != core.profile
+        || proof.profile != core.profile
+    {
+        return Err(ZkBaseFoldError::ProfileMismatch);
+    }
+    let n_stages = core.fold_schedule.len();
+    if proof.fold_sumcheck.len() != core.total_folds()
+        || proof.inner_roots.len() + 1 != n_stages
+        || proof.inner.len() + 1 != n_stages
+        || proof.final_coeffs.len() != (1usize << core.final_vars)
+        || proof.inner_roots.iter().any(|r| r.profile() != core.profile)
+    {
+        return Err(ZkBaseFoldError::Shape);
+    }
+    Ok(())
+}
+
 fn check_proof_shape(
     params: &ZkBaseFoldParams,
     commitment: &ZkBaseFoldCommitment,
@@ -2248,22 +2846,7 @@ fn check_proof_shape(
     if *params != canonical {
         return Err(ZkBaseFoldError::Shape);
     }
-    if commitment.profile != params.profile
-        || commitment.root.profile() != params.profile
-        || proof.profile != params.profile
-    {
-        return Err(ZkBaseFoldError::ProfileMismatch);
-    }
-    let n_stages = params.fold_schedule.len();
-    if proof.fold_sumcheck.len() != params.total_folds()
-        || proof.inner_roots.len() + 1 != n_stages
-        || proof.inner.len() + 1 != n_stages
-        || proof.final_coeffs.len() != (1usize << params.final_vars)
-        || proof.inner_roots.iter().any(|r| r.profile() != params.profile)
-    {
-        return Err(ZkBaseFoldError::Shape);
-    }
-    Ok(())
+    check_proof_shape_core(params.core(), commitment, proof)
 }
 
 /// Verify a non-interactive Disjoint-Coset Interleaved ZK BaseFold proof.
@@ -2314,7 +2897,7 @@ pub fn verify_zk_basefold(
     } else if proof.pow_nonce != 0 {
         return Err(ZkBaseFoldError::Shape);
     }
-    let queries = sample_distinct_queries(params, t);
+    let queries = sample_distinct_queries(params.core(), t);
 
     verify_core(
         params,
@@ -2324,6 +2907,594 @@ pub fn verify_zk_basefold(
         alpha_batch,
         &delta,
         eta_tr,
+        gamma,
+        &fold_challenges,
+        &queries,
+    )
+}
+
+// ================================================================================================
+// Unified Slab Trace-Bit-Packing over Disjoint-Coset Interleaved ZK BaseFold
+// ================================================================================================
+
+fn validate_trace_basefold_inputs(
+    params: &ZkBaseFoldTraceParams,
+    z: &[BinExt],
+    extra_queries: &[TraceLinearQuery],
+) -> Result<bool, ZkBaseFoldError> {
+    let has_top = if z.len() == params.bit_vars {
+        if params.blind_words != 0 {
+            return Err(ZkBaseFoldError::Shape);
+        }
+        false
+    } else if z.len() == params.bit_vars + 1 {
+        true
+    } else {
+        return Err(ZkBaseFoldError::Shape);
+    };
+    for q in extra_queries {
+        if q.mask_terms.iter().any(|&(slot, _)| slot >= params.num_masks) {
+            return Err(ZkBaseFoldError::Shape);
+        }
+    }
+    Ok(has_top)
+}
+
+fn bind_trace_basefold_statement(
+    params: &ZkBaseFoldTraceParams,
+    commitment: &ZkBaseFoldCommitment,
+    z: &[BinExt],
+    mu_blind: BinExt,
+    extra_queries: &[TraceLinearQuery],
+    t: &mut BinTranscript,
+) {
+    t.absorb(b"zkbf-trace/params", &params.descriptor());
+    t.absorb(b"zkbf-trace/root0", commitment.root.as_bytes());
+    t.absorb_ext(b"zkbf-trace/z", z);
+    t.absorb_ext(b"zkbf-trace/mu-blind", &[mu_blind]);
+    t.absorb(b"zkbf-trace/num-extra", &(extra_queries.len() as u64).to_le_bytes());
+    for q in extra_queries {
+        t.absorb_ext(b"zkbf-trace/extra-p", &[q.p_otp_coeff, q.value]);
+        let mut buf = Vec::with_capacity(8 + q.mask_terms.len() * (8 + BIN_EXT_BYTES));
+        buf.extend_from_slice(&(q.mask_terms.len() as u64).to_le_bytes());
+        for &(slot, coeff) in &q.mask_terms {
+            buf.extend_from_slice(&(slot as u64).to_le_bytes());
+            buf.extend_from_slice(&coeff.to_bytes());
+        }
+        t.absorb(b"zkbf-trace/extra-terms", &buf);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dense_trace_weight_and_target(
+    params: &ZkBaseFoldTraceParams,
+    z: &[BinExt],
+    has_top: bool,
+    mu_blind: BinExt,
+    u_trace: &[GF2_64; 320],
+    delta: &[BinExt; 320],
+    a_trace: BinExt,
+    eta_tr: BinExt,
+    eta_masks: BinExt,
+    extra_queries: &[TraceLinearQuery],
+) -> (Vec<BinExt>, BinExt) {
+    let gamma_tr: [BinExt; 320] = core::array::from_fn(|k| delta[k].square());
+    let mut gamma_scaled = [BinExt::ZERO; 320];
+    scale_slice(eta_tr, &gamma_tr, &mut gamma_scaled);
+
+    let eq_lo = eq_table(&z[..6]);
+    let z_hi = &z[6..params.bit_vars];
+    let (scale_data, scale_blind) = if has_top {
+        let z_top = z[params.bit_vars];
+        (BinExt::ONE ^ z_top, z_top)
+    } else {
+        (BinExt::ONE, BinExt::ZERO)
+    };
+
+    let mut w_total = vec![BinExt::ZERO; 1usize << params.code_word_vars];
+    let data_len = params.data_words();
+
+    if eta_tr != BinExt::ZERO {
+        let eq_hi = StreamingEq::new(z_hi);
+        if scale_data != BinExt::ZERO {
+            let eq_lo_data: Vec<BinExt> = eq_lo.iter().map(|&e| scale_data * e).collect();
+            let psi_data = PhiLut::new(&build_psi_images(&eq_lo_data, &gamma_scaled));
+            let lo_len = eq_hi.lo_len();
+            let lo_vars = eq_hi.lo_vars();
+            let lo_tab = eq_hi.lo_table();
+            let data_dst = &mut w_total[..data_len];
+            par::for_each_aligned_chunk_mut(data_dst, lo_len, 4, |start, chunk| {
+                for (sub_idx, sub) in chunk.chunks_exact_mut(lo_len).enumerate() {
+                    let blk_s = eq_hi.block_scale((start >> lo_vars) + sub_idx);
+                    if blk_s == BinExt::ZERO {
+                        continue;
+                    }
+                    for (slot, &e_lo) in sub.iter_mut().zip(lo_tab) {
+                        *slot ^= psi_data.apply(blk_s * e_lo);
+                    }
+                }
+            });
+        }
+        if params.blind_words > 0 && scale_blind != BinExt::ZERO {
+            let eq_lo_blind: Vec<BinExt> = eq_lo.iter().map(|&e| scale_blind * e).collect();
+            let psi_blind = PhiLut::new(&build_psi_images(&eq_lo_blind, &gamma_scaled));
+            let off_blind = params.off_blind();
+            for y in 0..params.blind_words {
+                let ey = eq_hi.eval_at(y);
+                if ey != BinExt::ZERO {
+                    w_total[off_blind + y] ^= psi_blind.apply(ey);
+                }
+            }
+        }
+    }
+
+    // Eq 1 (weight 1) + Eq 2 (weight eta_tr) on `t_trace`, `r_trace`, `b_trace`, `p_otp`.
+    let off_t = params.off_t();
+    for k in 0..320 {
+        w_total[off_t + k] ^= delta[k] ^ gamma_scaled[k];
+    }
+    let off_r = params.off_r();
+    accumulate_ext_limbs(&mut w_total[off_r..off_r + 5], BinExt::ONE);
+    let off_b = params.off_b();
+    accumulate_ext_limbs(&mut w_total[off_b..off_b + 5], eta_tr);
+
+    let alpha = dual_basis();
+    let off_p = params.off_p();
+    for limb in 0..5 {
+        let mut acc = BinExt::ZERO;
+        for b in 0..64 {
+            acc ^= gamma_tr[64 * limb + b].mul_gf64(alpha[b]);
+        }
+        w_total[off_p + limb] ^= eta_tr * acc;
+    }
+
+    let rho = trace_one_elem();
+    let mut s2 = a_trace.square();
+    for k in 0..320 {
+        let rhs_k = if mu_blind.bit(k) == 1 { u_trace[k] ^ rho } else { u_trace[k] };
+        s2 ^= gamma_tr[k].mul_gf64(rhs_k);
+    }
+    let mut s_total = a_trace ^ (eta_tr * s2);
+
+    // Eq 3 (weight `eta_tr^2`, batched by powers of `eta_masks`) on `(p_otp, mask_bank)`.
+    let off_masks = params.off_masks();
+    let mut weight = eta_tr.square();
+    for q in extra_queries {
+        if q.p_otp_coeff != BinExt::ZERO {
+            accumulate_ext_limbs(&mut w_total[off_p..off_p + 5], weight * q.p_otp_coeff);
+        }
+        for &(slot, coeff) in &q.mask_terms {
+            if coeff != BinExt::ZERO {
+                let m_off = off_masks + 5 * slot;
+                accumulate_ext_limbs(&mut w_total[m_off..m_off + 5], weight * coeff);
+            }
+        }
+        s_total ^= weight * q.value;
+        weight *= eta_masks;
+    }
+
+    debug_assert!(w_total[params.pad_range()].iter().all(|&x| x == BinExt::ZERO));
+    (w_total, s_total)
+}
+
+/// Evaluate the folded slab trace weight `W_total(fold_challenges, .)` on the remaining
+/// `2^final_vars` hypercube entries in polylogarithmic verifier time (`O((360 + |mask_terms|) * m)`).
+#[allow(clippy::too_many_arguments)]
+fn eval_folded_trace_weight_and_target(
+    params: &ZkBaseFoldTraceParams,
+    z: &[BinExt],
+    has_top: bool,
+    mu_blind: BinExt,
+    u_trace: &[GF2_64; 320],
+    delta: &[BinExt; 320],
+    a_trace: BinExt,
+    eta_tr: BinExt,
+    eta_masks: BinExt,
+    extra_queries: &[TraceLinearQuery],
+    fold_challenges: &[BinExt],
+) -> (Vec<BinExt>, BinExt) {
+    let total_folds = params.total_folds();
+    let gamma_tr: [BinExt; 320] = core::array::from_fn(|k| delta[k].square());
+    let mut gamma_scaled = [BinExt::ZERO; 320];
+    scale_slice(eta_tr, &gamma_tr, &mut gamma_scaled);
+
+    let eq_lo = eq_table(&z[..6]);
+    let z_hi = &z[6..params.bit_vars];
+    let (scale_data, scale_blind) = if has_top {
+        let z_top = z[params.bit_vars];
+        (BinExt::ONE ^ z_top, z_top)
+    } else {
+        (BinExt::ONE, BinExt::ZERO)
+    };
+
+    let mut w_final = vec![BinExt::ZERO; 1usize << params.final_vars];
+
+    if eta_tr != BinExt::ZERO && scale_data != BinExt::ZERO {
+        let eq_lo_data: Vec<BinExt> = eq_lo.iter().map(|&e| scale_data * e).collect();
+        let psi_img = build_psi_images(&eq_lo_data, &gamma_scaled);
+        let frob = FrobLinearCoeffs::from_basis_images(&psi_img);
+        frob.accumulate_folded(fold_challenges, z_hi, &mut w_final);
+    }
+
+    let lo_mask = (1usize << total_folds) - 1;
+    let mut fold_sparse = |idx: usize, coeff: BinExt| {
+        if coeff != BinExt::ZERO {
+            let hi = idx >> total_folds;
+            let lo = idx & lo_mask;
+            w_final[hi] ^= coeff * eq_at_index(fold_challenges, lo);
+        }
+    };
+
+    if eta_tr != BinExt::ZERO && params.blind_words > 0 && scale_blind != BinExt::ZERO {
+        let eq_lo_blind: Vec<BinExt> = eq_lo.iter().map(|&e| scale_blind * e).collect();
+        let psi_blind = PhiLut::new(&build_psi_images(&eq_lo_blind, &gamma_scaled));
+        let eq_hi = StreamingEq::new(z_hi);
+        let off_blind = params.off_blind();
+        for y in 0..params.blind_words {
+            let ey = eq_hi.eval_at(y);
+            if ey != BinExt::ZERO {
+                fold_sparse(off_blind + y, psi_blind.apply(ey));
+            }
+        }
+    }
+
+    let off_t = params.off_t();
+    for k in 0..320 {
+        fold_sparse(off_t + k, delta[k] ^ gamma_scaled[k]);
+    }
+    let mut r_limb_w = BinExt::ONE;
+    for limb in 0..5 {
+        fold_sparse(params.off_r() + limb, r_limb_w);
+        r_limb_w = r_limb_w.mul_y();
+    }
+    let mut b_limb_w = eta_tr;
+    for limb in 0..5 {
+        fold_sparse(params.off_b() + limb, b_limb_w);
+        b_limb_w = b_limb_w.mul_y();
+    }
+
+    let alpha = dual_basis();
+    let off_p = params.off_p();
+    for limb in 0..5 {
+        let mut acc = BinExt::ZERO;
+        for b in 0..64 {
+            acc ^= gamma_tr[64 * limb + b].mul_gf64(alpha[b]);
+        }
+        fold_sparse(off_p + limb, eta_tr * acc);
+    }
+
+    let rho = trace_one_elem();
+    let mut s2 = a_trace.square();
+    for k in 0..320 {
+        let rhs_k = if mu_blind.bit(k) == 1 { u_trace[k] ^ rho } else { u_trace[k] };
+        s2 ^= gamma_tr[k].mul_gf64(rhs_k);
+    }
+    let mut s_total = a_trace ^ (eta_tr * s2);
+
+    let off_masks = params.off_masks();
+    let mut weight = eta_tr.square();
+    for q in extra_queries {
+        if q.p_otp_coeff != BinExt::ZERO {
+            let mut pw = weight * q.p_otp_coeff;
+            for limb in 0..5 {
+                fold_sparse(off_p + limb, pw);
+                pw = pw.mul_y();
+            }
+        }
+        for &(slot, coeff) in &q.mask_terms {
+            if coeff != BinExt::ZERO {
+                let mut mw = weight * coeff;
+                let m_off = off_masks + 5 * slot;
+                for limb in 0..5 {
+                    fold_sparse(m_off + limb, mw);
+                    mw = mw.mul_y();
+                }
+            }
+        }
+        s_total ^= weight * q.value;
+        weight *= eta_masks;
+    }
+
+    (w_final, s_total)
+}
+
+/// Commit packed bit-table words, optional sparse `b = 1` blinding prefix, trace masks, `(r, r^2)`,
+/// `p_otp`, and `mask_bank` values in ONE unified Disjoint-Coset Interleaved ZK BaseFold tree.
+pub fn commit_zk_basefold_trace(
+    params: &ZkBaseFoldTraceParams,
+    data_words: &[u64],
+    blind_words: &[u64],
+    mask_bank: &[BinExt],
+    rng: &mut XofRng,
+) -> Result<(ZkBaseFoldCommitment, ZkBaseFoldTraceState), ZkBaseFoldError> {
+    let canonical = params.canonical()?;
+    if *params != canonical {
+        return Err(ZkBaseFoldError::Shape);
+    }
+    if data_words.len() != params.data_words()
+        || blind_words.len() != params.blind_words
+        || mask_bank.len() != params.num_masks
+    {
+        return Err(ZkBaseFoldError::Size);
+    }
+
+    let t_trace: [GF2_64; 320] = core::array::from_fn(|_| GF2_64(rng.next_u64()));
+    let r_trace = next_ext(rng);
+    let mut b_trace = r_trace.square();
+    let p_otp = next_ext(rng);
+
+    let n_words = 1usize << params.code_word_vars;
+    let mut p_m = vec![GF2_64::ZERO; n_words];
+    for (slot, &w) in p_m[..data_words.len()].iter_mut().zip(data_words) {
+        *slot = GF2_64(w);
+    }
+    for (slot, &w) in p_m[params.off_blind()..params.off_blind() + blind_words.len()]
+        .iter_mut()
+        .zip(blind_words)
+    {
+        *slot = GF2_64(w);
+    }
+    p_m[params.off_t()..params.off_t() + 320].copy_from_slice(&t_trace);
+    p_m[params.off_r()..params.off_r() + 5].copy_from_slice(&r_trace.0);
+    p_m[params.off_b()..params.off_b() + 5].copy_from_slice(&b_trace.0);
+    zeroize_val(&mut b_trace, BinExt::ZERO);
+    p_m[params.off_p()..params.off_p() + 5].copy_from_slice(&p_otp.0);
+    let off_masks = params.off_masks();
+    for (i, m) in mask_bank.iter().enumerate() {
+        p_m[off_masks + 5 * i..off_masks + 5 * (i + 1)].copy_from_slice(&m.0);
+    }
+    for slot in &mut p_m[params.pad_range()] {
+        *slot = GF2_64(rng.next_u64());
+    }
+
+    let omega: Vec<BinExt> = (0..n_words).map(|_| next_ext(rng)).collect();
+
+    let mut coeffs_m = p_m.clone();
+    mobius_gf64(&mut coeffs_m);
+    let mut coeffs_omega = omega.clone();
+    xor_transform_ext(&mut coeffs_omega);
+
+    let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
+    let code_m = coset_additive_fft_gf64(&coeffs_m, params.d0(), &dom);
+    let code_omega = coset_additive_fft_ext(&coeffs_omega, params.d0(), &dom, 0);
+    zeroize_slice(&mut coeffs_m, GF2_64::ZERO);
+    zeroize_slice(&mut coeffs_omega, BinExt::ZERO);
+
+    let w0 = 1usize << params.fold_schedule[0];
+    let num_fibers = code_m.len() / w0;
+    let salt_len = params.salt_bytes;
+    let mut salts = vec![0u8; num_fibers * salt_len];
+    for chunk in salts.chunks_exact_mut(8) {
+        chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+    }
+
+    let profile = params.profile;
+    let tree0 = ZkMerkleTree::from_leaves(profile, num_fibers, |j| {
+        hash_stage0_leaf(
+            profile,
+            &code_m[j * w0..(j + 1) * w0],
+            &code_omega[j * w0..(j + 1) * w0],
+            &salts[j * salt_len..(j + 1) * salt_len],
+        )
+    });
+    let commitment = ZkBaseFoldCommitment { profile, root: tree0.root() };
+    Ok((
+        commitment,
+        ZkBaseFoldTraceState {
+            params: params.clone(),
+            commitment,
+            data_words: data_words.to_vec(),
+            blind_words: blind_words.to_vec(),
+            t_trace,
+            r_trace,
+            p_otp,
+            p_m,
+            omega,
+            code_m,
+            code_omega,
+            salts,
+            tree0,
+        },
+    ))
+}
+
+/// Open `m~(z) ^ p_otp = mu_blind` together with `extra_queries` on `(p_otp, mask_bank)` in ONE
+/// Disjoint-Coset Interleaved ZK BaseFold opening. Consumes and zeroizes `state`.
+pub fn open_zk_basefold_trace(
+    state: ZkBaseFoldTraceState,
+    z: &[BinExt],
+    mu_blind: BinExt,
+    extra_queries: &[TraceLinearQuery],
+    t: &mut BinTranscript,
+) -> Result<ZkBaseFoldProof, ZkBaseFoldError> {
+    let params = &state.params;
+    let has_top = validate_trace_basefold_inputs(params, z, extra_queries)?;
+    bind_trace_basefold_statement(params, &state.commitment, z, mu_blind, extra_queries, t);
+
+    let eq_lo = eq_table(&z[..6]);
+    let z_hi = &z[6..params.bit_vars];
+    let (scale_data, scale_blind) = if has_top {
+        let z_top = z[params.bit_vars];
+        (BinExt::ONE ^ z_top, z_top)
+    } else {
+        (BinExt::ONE, BinExt::ZERO)
+    };
+
+    let mut lane_vals = if scale_data != BinExt::ZERO {
+        let mut s = lanes(&state.data_words, z_hi);
+        for slot in &mut s {
+            *slot *= scale_data;
+        }
+        s
+    } else {
+        [BinExt::ZERO; 64]
+    };
+    accumulate_blind_lanes_ct(&mut lane_vals, &state.blind_words, z_hi, scale_blind);
+
+    let mut s_vals = [GF2_64::ZERO; 320];
+    accumulate_trace_sums(&mut s_vals, &eq_lo, &lane_vals);
+    zeroize_slice(&mut lane_vals, BinExt::ZERO);
+
+    let alpha = dual_basis();
+    let rho = trace_one_elem();
+    let mut u_trace = [GF2_64::ZERO; 320];
+    for k in 0..320 {
+        let ck_rho = if mu_blind.bit(k) == 1 { rho } else { GF2_64::ZERO };
+        let tk = state.t_trace[k];
+        u_trace[k] = s_vals[k] ^ (alpha[k % 64] * state.p_otp.0[k / 64]) ^ ck_rho ^ tk.square() ^ tk;
+        if u_trace[k].trace_fast() != 0 {
+            zeroize_slice(&mut s_vals, GF2_64::ZERO);
+            return Err(ZkBaseFoldError::TraceNonZero);
+        }
+    }
+    zeroize_slice(&mut s_vals, GF2_64::ZERO);
+    t.absorb_gf64(b"zkbf-trace/u-trace", &u_trace);
+
+    let delta_vec = t.challenge_exts(320);
+    let delta: [BinExt; 320] = core::array::from_fn(|k| delta_vec[k]);
+    let a_trace = state.r_trace ^ dot_gf64(&delta, &state.t_trace);
+    t.absorb_ext(b"zkbf-trace/a-trace", &[a_trace]);
+
+    let eta_tr = t.challenge_ext();
+    let eta_masks = t.challenge_ext();
+    let (w_hyp, _s_total) = build_dense_trace_weight_and_target(
+        params,
+        z,
+        has_top,
+        mu_blind,
+        &u_trace,
+        &delta,
+        a_trace,
+        eta_tr,
+        eta_masks,
+        extra_queries,
+    );
+
+    let mask_claim = dot(&state.omega, &w_hyp);
+    t.absorb_ext(b"zkbf-trace/mask-claim", &[mask_claim]);
+    let gamma = sample_nonzero_ext(t);
+    let one_plus_gamma = BinExt::ONE ^ gamma;
+
+    let p_gamma: Vec<BinExt> = par::map_range(state.p_m.len(), 1 << 12, |i| {
+        one_plus_gamma.mul_gf64(state.p_m[i]) ^ (gamma * state.omega[i])
+    });
+    let code_gamma: Vec<BinExt> = par::map_range(state.code_m.len(), 1 << 12, |i| {
+        one_plus_gamma.mul_gf64(state.code_m[i]) ^ (gamma * state.code_omega[i])
+    });
+
+    let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
+    let mut driver = FoldDriver::Transcript(t);
+    let (fold_sumcheck, inner_roots, final_coeffs, pow_nonce, queries, inner) =
+        run_basefold_fold_and_inner(params.core(), p_gamma, w_hyp, code_gamma, &dom, &mut driver);
+
+    let w0 = 1usize << params.fold_schedule[0];
+    let salt_len = params.salt_bytes;
+    let mut fibers_m = Vec::with_capacity(queries.len() * w0);
+    let mut fibers_omega = Vec::with_capacity(queries.len() * w0);
+    let mut opened_salts = Vec::with_capacity(queries.len() * salt_len);
+    for &q in &queries {
+        fibers_m.extend_from_slice(&state.code_m[q * w0..(q + 1) * w0]);
+        fibers_omega.extend_from_slice(&state.code_omega[q * w0..(q + 1) * w0]);
+        opened_salts.extend_from_slice(&state.salts[q * salt_len..(q + 1) * salt_len]);
+    }
+    let stage0 = ZkBaseFoldStage0Opening {
+        fibers_m,
+        fibers_omega,
+        salts: opened_salts,
+        siblings: state.tree0.open(&queries),
+    };
+
+    Ok(ZkBaseFoldProof {
+        profile: params.profile,
+        u_trace,
+        a_trace,
+        mask_claim,
+        fold_sumcheck,
+        inner_roots,
+        final_coeffs,
+        pow_nonce,
+        stage0,
+        inner,
+    })
+}
+
+/// Verify a unified slab trace-bit-packing Disjoint-Coset Interleaved ZK BaseFold opening in
+/// polylogarithmic verifier time.
+pub fn verify_zk_basefold_trace(
+    params: &ZkBaseFoldTraceParams,
+    commitment: &ZkBaseFoldCommitment,
+    z: &[BinExt],
+    mu_blind: BinExt,
+    extra_queries: &[TraceLinearQuery],
+    proof: &ZkBaseFoldProof,
+    t: &mut BinTranscript,
+) -> Result<(), ZkBaseFoldError> {
+    let canonical = params.canonical()?;
+    if *params != canonical {
+        return Err(ZkBaseFoldError::Shape);
+    }
+    check_proof_shape_core(params.core(), commitment, proof)?;
+    let has_top = validate_trace_basefold_inputs(params, z, extra_queries)?;
+    bind_trace_basefold_statement(params, commitment, z, mu_blind, extra_queries, t);
+
+    if proof.u_trace.iter().any(|u| u.trace_fast() != 0) {
+        return Err(ZkBaseFoldError::TraceNonZero);
+    }
+    t.absorb_gf64(b"zkbf-trace/u-trace", &proof.u_trace);
+    let delta_vec = t.challenge_exts(320);
+    let delta: [BinExt; 320] = core::array::from_fn(|k| delta_vec[k]);
+    t.absorb_ext(b"zkbf-trace/a-trace", &[proof.a_trace]);
+    let eta_tr = t.challenge_ext();
+    let eta_masks = t.challenge_ext();
+
+    t.absorb_ext(b"zkbf-trace/mask-claim", &[proof.mask_claim]);
+    let gamma = sample_nonzero_ext(t);
+
+    let mut fold_challenges = Vec::with_capacity(params.total_folds());
+    let mut sc_idx = 0usize;
+    let n_stages = params.fold_schedule.len();
+    for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
+        for _ in 0..k_fold {
+            t.absorb_ext(b"zkbf/fold-sc", &proof.fold_sumcheck[sc_idx]);
+            fold_challenges.push(t.challenge_ext());
+            sc_idx += 1;
+        }
+        if stage_idx + 1 < n_stages {
+            t.absorb(b"zkbf/inner-root", proof.inner_roots[stage_idx].as_bytes());
+        }
+    }
+    t.absorb_ext(b"zkbf/final", &proof.final_coeffs);
+
+    if params.pow_bits > 0 {
+        let seed = [t.next_u64(), t.next_u64(), t.next_u64(), t.next_u64()];
+        if !pow_ok(&seed, proof.pow_nonce, params.pow_bits) {
+            return Err(ZkBaseFoldError::Pow);
+        }
+        t.absorb(b"zkbf/pow", &proof.pow_nonce.to_le_bytes());
+    } else if proof.pow_nonce != 0 {
+        return Err(ZkBaseFoldError::Shape);
+    }
+    let queries = sample_distinct_queries(params.core(), t);
+
+    let (w_final, s_total) = eval_folded_trace_weight_and_target(
+        params,
+        z,
+        has_top,
+        mu_blind,
+        &proof.u_trace,
+        &delta,
+        proof.a_trace,
+        eta_tr,
+        eta_masks,
+        extra_queries,
+        &fold_challenges,
+    );
+    verify_basefold_after_weight(
+        params.core(),
+        commitment,
+        proof,
+        &w_final,
+        s_total,
         gamma,
         &fold_challenges,
         &queries,
@@ -2378,25 +3549,13 @@ impl HvzkCoins {
 }
 
 /// Interactive honest prover driven by explicit verifier coins `coins` (used to directly compare
-/// the real prover distribution against [`simulate_zk_basefold_transcript`]).
+/// the real prover distribution against [`simulate_zk_basefold_transcript`]). Consumes and zeroizes `state`.
 pub fn open_zk_basefold_interactive(
     state: ZkBaseFoldProverState,
     claims: &[(Vec<BinExt>, BinExt)],
     coins: &HvzkCoins,
 ) -> Result<ZkBaseFoldProof, ZkBaseFoldError> {
-    let ZkBaseFoldProverState {
-        params,
-        data_words,
-        t_trace,
-        r_trace,
-        p_m,
-        omega,
-        code_m,
-        code_omega,
-        salts,
-        tree0,
-        ..
-    } = state;
+    let params = &state.params;
     if claims.is_empty()
         || claims.len() > 1024
         || claims.iter().any(|(z, _)| z.len() != params.bit_vars)
@@ -2423,7 +3582,7 @@ pub fn open_zk_basefold_interactive(
             for slot in &mut eq_lo {
                 *slot *= alpha_pow;
             }
-            let lane_vals = lanes(&data_words, &z[6..]);
+            let lane_vals = lanes(&state.data_words, &z[6..]);
             accumulate_trace_sums(&mut s_vals, &eq_lo, &lane_vals);
         }
         alpha_pow *= coins.alpha_batch;
@@ -2433,16 +3592,18 @@ pub fn open_zk_basefold_interactive(
     let mut u_trace = [GF2_64::ZERO; 320];
     for k in 0..320 {
         let ck_rho = if s_claim.bit(k) == 1 { rho } else { GF2_64::ZERO };
-        let tk = t_trace[k];
+        let tk = state.t_trace[k];
         u_trace[k] = s_vals[k] ^ ck_rho ^ tk.square() ^ tk;
         if u_trace[k].trace_fast() != 0 {
+            zeroize_slice(&mut s_vals, GF2_64::ZERO);
             return Err(ZkBaseFoldError::TraceNonZero);
         }
     }
+    zeroize_slice(&mut s_vals, GF2_64::ZERO);
 
-    let a_trace = r_trace ^ dot_gf64(&coins.delta, &t_trace);
+    let a_trace = state.r_trace ^ dot_gf64(&coins.delta, &state.t_trace);
     let (w_hyp, _s_total) = build_dense_weight_and_target(
-        &params,
+        params,
         claims,
         coins.alpha_batch,
         &u_trace,
@@ -2450,14 +3611,14 @@ pub fn open_zk_basefold_interactive(
         a_trace,
         coins.eta_tr,
     );
-    let mask_claim = dot(&omega, &w_hyp);
+    let mask_claim = dot(&state.omega, &w_hyp);
     let one_plus_gamma = BinExt::ONE ^ coins.gamma;
 
-    let p_gamma: Vec<BinExt> = par::map_range(p_m.len(), 1 << 12, |i| {
-        one_plus_gamma.mul_gf64(p_m[i]) ^ (coins.gamma * omega[i])
+    let p_gamma: Vec<BinExt> = par::map_range(state.p_m.len(), 1 << 12, |i| {
+        one_plus_gamma.mul_gf64(state.p_m[i]) ^ (coins.gamma * state.omega[i])
     });
-    let code_gamma: Vec<BinExt> = par::map_range(code_m.len(), 1 << 12, |i| {
-        one_plus_gamma.mul_gf64(code_m[i]) ^ (coins.gamma * code_omega[i])
+    let code_gamma: Vec<BinExt> = par::map_range(state.code_m.len(), 1 << 12, |i| {
+        one_plus_gamma.mul_gf64(state.code_m[i]) ^ (coins.gamma * state.code_omega[i])
     });
 
     let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
@@ -2467,7 +3628,7 @@ pub fn open_zk_basefold_interactive(
         idx: 0,
     };
     let (fold_sumcheck, inner_roots, final_coeffs, pow_nonce, queries, inner) =
-        run_basefold_fold_and_inner(&params, p_gamma, w_hyp, code_gamma, &dom, &mut driver);
+        run_basefold_fold_and_inner(params.core(), p_gamma, w_hyp, code_gamma, &dom, &mut driver);
 
     let w0 = 1usize << params.fold_schedule[0];
     let salt_len = params.salt_bytes;
@@ -2475,15 +3636,15 @@ pub fn open_zk_basefold_interactive(
     let mut fibers_omega = Vec::with_capacity(queries.len() * w0);
     let mut opened_salts = Vec::with_capacity(queries.len() * salt_len);
     for &q in &queries {
-        fibers_m.extend_from_slice(&code_m[q * w0..(q + 1) * w0]);
-        fibers_omega.extend_from_slice(&code_omega[q * w0..(q + 1) * w0]);
-        opened_salts.extend_from_slice(&salts[q * salt_len..(q + 1) * salt_len]);
+        fibers_m.extend_from_slice(&state.code_m[q * w0..(q + 1) * w0]);
+        fibers_omega.extend_from_slice(&state.code_omega[q * w0..(q + 1) * w0]);
+        opened_salts.extend_from_slice(&state.salts[q * salt_len..(q + 1) * salt_len]);
     }
     let stage0 = ZkBaseFoldStage0Opening {
         fibers_m,
         fibers_omega,
         salts: opened_salts,
-        siblings: tree0.open(&queries),
+        siblings: state.tree0.open(&queries),
     };
 
     Ok(ZkBaseFoldProof {
@@ -2609,7 +3770,7 @@ pub fn simulate_zk_basefold_transcript(
     };
     let (fold_sumcheck, inner_roots, final_coeffs, pow_nonce, queries, inner) =
         run_basefold_fold_and_inner(
-            params,
+            params.core(),
             p_gamma,
             w_hyp,
             code_gamma.clone(),
@@ -3437,6 +4598,180 @@ mod tests {
                 p128.estimated_proof_bytes() / 1024.0,
                 p128.fold_schedule,
                 p128.final_vars,
+            );
+        }
+    }
+
+    #[test]
+    fn parameter_probe_uses_exact_num_trees_and_drop_zeroizes_prover_secrets() {
+        let mut rng = XofRng::from_seed([0xA7; 32]);
+        for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+            for bit_vars in [10usize, 14, 20, 26, 32] {
+                let p = ZkBaseFoldParams::new_with_pow(bit_vars, 3, profile, 20).unwrap();
+                assert_eq!(p.canonical().unwrap(), p);
+                // Confirm that exact `num_trees = fold_schedule.len()` matches `compute_dimensions`.
+                let dims = ZkBaseFoldParams::compute_dimensions(
+                    bit_vars,
+                    3,
+                    p.fold_schedule[0],
+                    p.fold_schedule.len(),
+                    profile,
+                    20,
+                )
+                .unwrap();
+                assert_eq!(dims.0, p.code_word_vars);
+                assert_eq!(dims.1, p.pad_vars);
+                assert_eq!(dims.2, p.queries);
+            }
+        }
+
+        // Verify `zeroize_secrets` (invoked unconditionally by `Drop`) wipes every secret buffer.
+        let p = ZkBaseFoldParams::new_with_pow(12, 3, BinZkProfile::Everyday80, 0).unwrap();
+        let words: Vec<u64> = (0..p.data_words()).map(|_| rng.next_u64() | 1).collect();
+        let (_, mut st) = commit_zk_basefold(&p, &words, &mut rng).unwrap();
+        assert!(st.t_trace.iter().any(|&x| x != GF2_64::ZERO));
+        assert_ne!(st.r_trace, BinExt::ZERO);
+        assert!(st.omega.iter().any(|&x| x != BinExt::ZERO));
+        st.zeroize_secrets();
+        assert!(st.data_words.iter().all(|&w| w == 0));
+        assert!(st.t_trace.iter().all(|&x| x == GF2_64::ZERO));
+        assert_eq!(st.r_trace, BinExt::ZERO);
+        assert!(st.p_m.iter().all(|&x| x == GF2_64::ZERO));
+        assert!(st.omega.iter().all(|&x| x == BinExt::ZERO));
+        assert!(st.code_m.iter().all(|&x| x == GF2_64::ZERO));
+        assert!(st.code_omega.iter().all(|&x| x == BinExt::ZERO));
+        assert!(st.salts.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn unified_trace_basefold_folding_roundtrip_zeroize_and_soundness() {
+        let mut rng = XofRng::from_seed([0x8B; 32]);
+        for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+            let bit_vars = 13usize;
+            let blind_words = 16usize;
+            let num_masks = 48usize;
+            let params =
+                ZkBaseFoldTraceParams::new_with_pow(bit_vars, blind_words, num_masks, 3, profile, 8)
+                    .unwrap();
+            assert_eq!(params.canonical().unwrap(), params);
+
+            let data_words: Vec<u64> = (0..params.data_words()).map(|_| rng.next_u64()).collect();
+            let blind_prefix: Vec<u64> = (0..blind_words).map(|_| rng.next_u64()).collect();
+            let mask_bank: Vec<BinExt> = (0..num_masks).map(|_| next_ext(&mut rng)).collect();
+
+            let (com, mut st_check) =
+                commit_zk_basefold_trace(&params, &data_words, &blind_prefix, &mask_bank, &mut rng)
+                    .unwrap();
+            let _ = com;
+            assert_ne!(st_check.p_otp(), BinExt::ZERO);
+            st_check.zeroize_secrets();
+            assert_eq!(st_check.p_otp(), BinExt::ZERO);
+            assert!(st_check.blind_words.iter().all(|&w| w == 0));
+            assert!(st_check.omega.iter().all(|&x| x == BinExt::ZERO));
+
+            let (com, st) =
+                commit_zk_basefold_trace(&params, &data_words, &blind_prefix, &mask_bank, &mut rng)
+                    .unwrap();
+            let z: Vec<BinExt> = (0..bit_vars + 1).map(|_| next_ext(&mut rng)).collect();
+            let mut full_blind = vec![0u64; params.data_words()];
+            full_blind[..blind_words].copy_from_slice(&blind_prefix);
+            let m0 = mle_eval_bits(&data_words, &z[..bit_vars]);
+            let m1 = mle_eval_bits(&full_blind, &z[..bit_vars]);
+            let mu = ((BinExt::ONE ^ z[bit_vars]) * m0) ^ (z[bit_vars] * m1);
+            let p_otp = st.p_otp();
+            let mu_blind = mu ^ p_otp;
+
+            let q0_c0 = next_ext(&mut rng);
+            let q0_c1 = next_ext(&mut rng);
+            let q1_p = next_ext(&mut rng);
+            let q1_c = next_ext(&mut rng);
+            let extra = vec![
+                TraceLinearQuery {
+                    p_otp_coeff: BinExt::ZERO,
+                    mask_terms: vec![(0, q0_c0), (17, q0_c1)],
+                    value: (q0_c0 * mask_bank[0]) ^ (q0_c1 * mask_bank[17]),
+                },
+                TraceLinearQuery {
+                    p_otp_coeff: q1_p,
+                    mask_terms: vec![(num_masks - 1, q1_c)],
+                    value: (q1_p * p_otp) ^ (q1_c * mask_bank[num_masks - 1]),
+                },
+            ];
+
+            // Verify succinct polylog verifier folding matches dense table fold bit-for-bit!
+            let u_dbg = core::array::from_fn(|_| sample_trace_zero(&mut rng));
+            let d_dbg = core::array::from_fn(|_| next_ext(&mut rng));
+            let a_dbg = next_ext(&mut rng);
+            let et_dbg = next_ext(&mut rng);
+            let em_dbg = next_ext(&mut rng);
+            let fc_dbg: Vec<BinExt> = (0..params.total_folds()).map(|_| next_ext(&mut rng)).collect();
+            let (dense_w, dense_s) = build_dense_trace_weight_and_target(
+                &params, &z, true, mu_blind, &u_dbg, &d_dbg, a_dbg, et_dbg, em_dbg, &extra,
+            );
+            let dense_folded = fc_dbg.iter().fold(dense_w, |cur, &r| fold(&cur, r));
+            let (succ_w, succ_s) = eval_folded_trace_weight_and_target(
+                &params, &z, true, mu_blind, &u_dbg, &d_dbg, a_dbg, et_dbg, em_dbg, &extra, &fc_dbg,
+            );
+            assert_eq!(dense_s, succ_s);
+            assert_eq!(dense_folded, succ_w);
+
+            // Honest prove + verify + wire roundtrip.
+            let proof =
+                open_zk_basefold_trace(st, &z, mu_blind, &extra, &mut BinTranscript::new(b"zkbf-tr"))
+                    .unwrap();
+            let wire = proof.to_bytes();
+            assert_eq!(ZkBaseFoldProof::from_bytes(&wire), Some(proof.clone()));
+            verify_zk_basefold_trace(
+                &params,
+                &com,
+                &z,
+                mu_blind,
+                &extra,
+                &proof,
+                &mut BinTranscript::new(b"zkbf-tr"),
+            )
+            .unwrap();
+
+            // Negative controls: tampered mu_blind, tampered extra query, tampered u_trace.
+            assert!(
+                verify_zk_basefold_trace(
+                    &params,
+                    &com,
+                    &z,
+                    mu_blind ^ BinExt::ONE,
+                    &extra,
+                    &proof,
+                    &mut BinTranscript::new(b"zkbf-tr"),
+                )
+                .is_err()
+            );
+            let mut bad_extra = extra.clone();
+            bad_extra[1].value ^= BinExt::ONE;
+            assert!(
+                verify_zk_basefold_trace(
+                    &params,
+                    &com,
+                    &z,
+                    mu_blind,
+                    &bad_extra,
+                    &proof,
+                    &mut BinTranscript::new(b"zkbf-tr"),
+                )
+                .is_err()
+            );
+            let mut bad_u = proof.clone();
+            bad_u.u_trace[3] ^= trace_one_elem();
+            assert_eq!(
+                verify_zk_basefold_trace(
+                    &params,
+                    &com,
+                    &z,
+                    mu_blind,
+                    &extra,
+                    &bad_u,
+                    &mut BinTranscript::new(b"zkbf-tr"),
+                ),
+                Err(ZkBaseFoldError::TraceNonZero)
             );
         }
     }

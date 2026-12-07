@@ -2559,7 +2559,7 @@ mod ed448_slash_e2e {
         comp_fault_digest, ed448_job_pda, fraud_digest, ix_finalize_ed448_fraud_slash,
         ix_finalize_node_id, ix_open_ed448_comp_fault_slash, ix_open_ed448_fraud_slash,
         ix_register_operator_node_id, ix_step_ed448, node_id_pda, pop_job_pda,
-        register_node_id_args, signed_statement,
+        register_node_id_args, signed_statement, slash_burn_sink_pda,
     };
     use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
     use dreggference_wire::dregg_id::node::OperatorId;
@@ -2720,7 +2720,7 @@ mod ed448_slash_e2e {
         );
         log.push(cu);
         assert_eq!(bond(env, offender).active_disputes, 1, "bond pinned while job open");
-        let job_addr = ed448_job_pda(&pid, &digest).0;
+        let job_addr = ed448_job_pda(&pid, &digest, &ch.kp.pubkey()).0;
         let state = crank(env, &job_addr, &ch.kp, log);
         let treasury = env.treasury_dregg;
         let cu = send(
@@ -2920,14 +2920,16 @@ mod ed448_slash_e2e {
         }
 
         // 5. Forged signatures (first, or only the second, not by the operator's key): cranked
-        //    to REJECTED, finalize forfeits MIN_CHALLENGER_SLASH_BOND to offender_wallet, does
-        //    not slash $DREGG, and releases the bond pin.
+        //    to REJECTED, finalize burns MIN_CHALLENGER_SLASH_BOND to `slash_burn_sink_pda`,
+        //    sends 0 lamports to the accused operator, does not slash $DREGG, and releases the pin.
+        let burn_sink = slash_burn_sink_pda(&pid).0;
         for (label, forged) in [
             ("equivocation_first_sig_forged", equivocation(8, 0xf1, 0xf2, &other_sk, &sk)),
             ("equivocation_second_sig_forged", equivocation(9, 0xf1, 0xf2, &sk, &other_sk)),
         ] {
             let before = bond(&env, &op.pubkey());
             let op_lamports_before = env.svm.get_account(&op.pubkey()).unwrap().lamports;
+            let burn_lamports_before = env.svm.get_account(&burn_sink).map_or(0, |a| a.lamports);
             let ch_lamports_before = env.svm.get_account(&ch2.kp.pubkey()).unwrap().lamports;
             let mut log = CuLog::new(label);
             assert_eq!(prove(&mut env, &ch2, &op.pubkey(), &forged, &mut log), job_state::REJECTED);
@@ -2938,13 +2940,18 @@ mod ed448_slash_e2e {
             assert_eq!(token_balance(&env.svm, &ch2.dregg), 0);
             assert_eq!(
                 env.svm.get_account(&op.pubkey()).unwrap().lamports,
-                op_lamports_before + MIN_CHALLENGER_SLASH_BOND,
-                "M1: REJECTED grief must forfeit MIN_CHALLENGER_SLASH_BOND to accused operator"
+                op_lamports_before,
+                "REJECTED grief sends 0 lamports to accused operator"
+            );
+            assert_eq!(
+                env.svm.get_account(&burn_sink).unwrap().lamports,
+                burn_lamports_before + MIN_CHALLENGER_SLASH_BOND,
+                "REJECTED grief must burn MIN_CHALLENGER_SLASH_BOND to slash_burn_sink"
             );
             assert!(
                 env.svm.get_account(&ch2.kp.pubkey()).unwrap().lamports
                     <= ch_lamports_before - MIN_CHALLENGER_SLASH_BOND,
-                "M1: griefer loses at least MIN_CHALLENGER_SLASH_BOND"
+                "griefer loses at least MIN_CHALLENGER_SLASH_BOND"
             );
             let fd = fraud_digest(&forged).unwrap();
             assert!(env
@@ -2953,9 +2960,9 @@ mod ed448_slash_e2e {
                 .map_or(true, |a| a.data.is_empty()));
         }
 
-        // 5b. M1: Closing a REJECTED job frees the digest-seeded `[SEED_ED448_JOB, digest]` PDA so
-        //     a legitimate proof on the exact same slot (`round = 8`, identical `fraud_digest`)
-        //     can still open, verify, and slash with the 10% finder / 90% treasury split!
+        // 5b. Closing a REJECTED job leaves the slot unslashed so a legitimate proof on the exact
+        //     same slot (`round = 8`, identical `fraud_digest`) can verify and slash with the
+        //     10% finder / 90% treasury split!
         let honest_after_forged = equivocation(8, 0xf1, 0xf2, &sk, &sk);
         let ch_retry = new_challenger(&mut env);
         let before_retry = bond(&env, &op.pubkey());
@@ -2997,8 +3004,8 @@ mod ed448_slash_e2e {
             expect_custom(&f, DreggError::Ed448FraudInvalid);
         }
 
-        // 7. FINALIZE of a running job and an over-budget STEP are refused; the bond stays
-        //    pinned (no WITHDRAW_UNBOND) while the job is open.
+        // 7. FINALIZE of a running job, duplicate OPEN by the SAME challenger, and an over-budget
+        //    STEP are refused; the bond stays pinned while the job is open.
         let pending = equivocation(14, 0x91, 0x92, &sk, &sk);
         let pd = fraud_digest(&pending).unwrap();
         send(
@@ -3022,16 +3029,14 @@ mod ed448_slash_e2e {
             &ch2.kp,
         );
         expect_custom(&f, DreggError::Ed448VerifyPending);
-        // 7b. M1: Digest-seeded exclusive job PDA blocks a second challenger from opening a
-        //     parallel sybil job on the same fault digest and racing STEP/FINALIZE!
-        let sybil_racer = new_challenger(&mut env);
-        let race_err = send_err(
+        // Same challenger opening a duplicate job on the same digest IS rejected (`AlreadyInitialized`).
+        let dup_err = send_err(
             &mut env,
-            ix_open_ed448_fraud_slash(&pid, &sybil_racer.kp.pubkey(), &op.pubkey(), &pending),
-            &sybil_racer.kp,
+            ix_open_ed448_fraud_slash(&pid, &ch2.kp.pubkey(), &op.pubkey(), &pending),
+            &ch2.kp,
         );
-        expect_custom(&race_err, DreggError::AlreadyInitialized);
-        let job_addr = ed448_job_pda(&pid, &pd).0;
+        expect_custom(&dup_err, DreggError::AlreadyInitialized);
+        let job_addr = ed448_job_pda(&pid, &pd, &ch2.kp.pubkey()).0;
         let data = env.svm.get_account(&job_addr).unwrap().data;
         assert_eq!(data.len(), job::LEN);
         assert_eq!(data[job::STATE], job_state::RUNNING);
@@ -3043,6 +3048,132 @@ mod ed448_slash_e2e {
         expect_custom(&f, DreggError::InvalidInstruction);
         // While the job is open the operator cannot withdraw (bond pinned).
         assert_eq!(bond(&env, &op.pubkey()).active_disputes, 1);
+
+        // 7b. Anti-slot-squatting invariant (`[SEED_ED448_JOB, digest, owner]` + burn sink):
+        //     1) Sybil opens a forged/garbage job on `(op, squat_digest)`.
+        //     2) Honest challenger IMMEDIATELY opens a valid job on the exact same
+        //        `(op, squat_digest)` in parallel (succeeds!), cranks and finalizes to ACCEPTED,
+        //        and slashes `op`.
+        //     3) Cranking and finalizing the sybil's garbage job resolves to REJECTED, releases
+        //        `active_disputes`, burns `MIN_CHALLENGER_SLASH_BOND` to `slash_burn_sink_pda`,
+        //        and sends 0 lamports to `op` (strictly negative EV for sybil).
+        let sybil_racer = new_challenger(&mut env);
+        let honest_challenger = new_challenger(&mut env);
+        let sybil_garbage = equivocation(15, 0xd1, 0xd2, &other_sk, &other_sk);
+        let honest_valid = equivocation(15, 0xd1, 0xd2, &sk, &sk);
+        let squat_digest = fraud_digest(&honest_valid).unwrap();
+        assert_eq!(fraud_digest(&sybil_garbage).unwrap(), squat_digest);
+        let sybil_lamports_before = env.svm.get_account(&sybil_racer.kp.pubkey()).unwrap().lamports;
+
+        send(
+            &mut env,
+            ix_open_ed448_fraud_slash(&pid, &sybil_racer.kp.pubkey(), &op.pubkey(), &sybil_garbage),
+            &sybil_racer.kp,
+        );
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 2);
+
+        let before_squat_slash = bond(&env, &op.pubkey());
+        let treasury_before_squat = token_balance(&env.svm, &env.treasury_dregg);
+        send(
+            &mut env,
+            ix_open_ed448_fraud_slash(
+                &pid,
+                &honest_challenger.kp.pubkey(),
+                &op.pubkey(),
+                &honest_valid,
+            ),
+            &honest_challenger.kp,
+        );
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 3);
+
+        let honest_job_addr = ed448_job_pda(&pid, &squat_digest, &honest_challenger.kp.pubkey()).0;
+        let sybil_job_addr = ed448_job_pda(&pid, &squat_digest, &sybil_racer.kp.pubkey()).0;
+        assert_ne!(honest_job_addr, sybil_job_addr);
+
+        let mut honest_log = CuLog::new("anti_squat_honest_parallel_slash");
+        assert_eq!(
+            crank(&mut env, &honest_job_addr, &honest_challenger.kp, &mut honest_log),
+            job_state::ACCEPTED
+        );
+        let cu = send(
+            &mut env,
+            ix_finalize_ed448_fraud_slash(
+                &pid,
+                &honest_challenger.kp.pubkey(),
+                &honest_challenger.kp.pubkey(),
+                &op.pubkey(),
+                &squat_digest,
+                &honest_challenger.dregg,
+                &treasury,
+                &dregg_mint_address(),
+            ),
+            &honest_challenger.kp,
+        );
+        honest_log.push(cu);
+        honest_log.report();
+        assert!(env.svm.get_account(&honest_job_addr).map_or(true, |a| a.data.is_empty()));
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 2);
+        let slashed_squat =
+            cfg_slash(before_squat_slash.bonded_amount + before_squat_slash.unbonding_amount);
+        let finder_squat = slashed_squat * ED448_FRAUD_FINDER_BPS as u64 / 10_000;
+        assert!(slashed_squat > 0);
+        assert_eq!(
+            bond(&env, &op.pubkey()).bonded_amount,
+            before_squat_slash.bonded_amount - slashed_squat
+        );
+        assert_eq!(token_balance(&env.svm, &honest_challenger.dregg), finder_squat);
+        assert_eq!(
+            token_balance(&env.svm, &env.treasury_dregg),
+            treasury_before_squat + (slashed_squat - finder_squat)
+        );
+
+        let burn_before_sybil = env.svm.get_account(&burn_sink).map_or(0, |a| a.lamports);
+        let op_lamports_before_sybil = env.svm.get_account(&op.pubkey()).unwrap().lamports;
+        let op_bond_after_honest = bond(&env, &op.pubkey());
+        let mut sybil_log = CuLog::new("anti_squat_sybil_garbage_rejected_and_burned");
+        assert_eq!(
+            crank(&mut env, &sybil_job_addr, &honest_challenger.kp, &mut sybil_log),
+            job_state::REJECTED
+        );
+        let cu = send(
+            &mut env,
+            ix_finalize_ed448_fraud_slash(
+                &pid,
+                &honest_challenger.kp.pubkey(),
+                &sybil_racer.kp.pubkey(),
+                &op.pubkey(),
+                &squat_digest,
+                &sybil_racer.dregg,
+                &treasury,
+                &dregg_mint_address(),
+            ),
+            &honest_challenger.kp,
+        );
+        sybil_log.push(cu);
+        sybil_log.report();
+        assert!(env.svm.get_account(&sybil_job_addr).map_or(true, |a| a.data.is_empty()));
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 1);
+        assert_eq!(
+            bond(&env, &op.pubkey()).bonded_amount,
+            op_bond_after_honest.bonded_amount,
+            "sybil garbage job must not double-slash operator"
+        );
+        assert_eq!(token_balance(&env.svm, &sybil_racer.dregg), 0);
+        assert_eq!(
+            env.svm.get_account(&op.pubkey()).unwrap().lamports,
+            op_lamports_before_sybil,
+            "REJECTED sybil job sends 0 lamports to accused operator"
+        );
+        assert_eq!(
+            env.svm.get_account(&burn_sink).unwrap().lamports,
+            burn_before_sybil + MIN_CHALLENGER_SLASH_BOND,
+            "REJECTED sybil job burns MIN_CHALLENGER_SLASH_BOND to slash_burn_sink"
+        );
+        assert!(
+            env.svm.get_account(&sybil_racer.kp.pubkey()).unwrap().lamports
+                <= sybil_lamports_before - MIN_CHALLENGER_SLASH_BOND,
+            "sybil loses at least MIN_CHALLENGER_SLASH_BOND"
+        );
     }
 
     fn prove_comp_fault(
@@ -3059,7 +3190,7 @@ mod ed448_slash_e2e {
         let cu = send(env, open_ix, &ch.kp);
         log.push(cu);
         assert_eq!(bond(env, offender).active_disputes, 1, "bond pinned while job open");
-        let job_addr = ed448_job_pda(&pid, &digest).0;
+        let job_addr = ed448_job_pda(&pid, &digest, &ch.kp.pubkey()).0;
         let h = job_header(env, &job_addr).expect("comp fault job created");
         assert_eq!(h.purpose, purpose::COMPUTATIONAL_FAULT);
         let state = crank(env, &job_addr, &ch.kp, log);
@@ -3403,6 +3534,8 @@ mod ed448_slash_e2e {
             witness: forged_sc_wit,
         };
         let mut forged_log = CuLog::new("comp_fault_forged_sig_rejected");
+        let burn_sink = slash_burn_sink_pda(&pid).0;
+        let burn_before_comp = env.svm.get_account(&burn_sink).map_or(0, |a| a.lamports);
         let honest_lamports_before = env.svm.get_account(&honest_op.pubkey()).unwrap().lamports;
         assert_eq!(
             prove_comp_fault(&mut env, &ch_frame, &honest_op.pubkey(), &forged_args, &mut forged_log),
@@ -3413,8 +3546,13 @@ mod ed448_slash_e2e {
         assert_eq!(token_balance(&env.svm, &ch_frame.dregg), 0);
         assert_eq!(
             env.svm.get_account(&honest_op.pubkey()).unwrap().lamports,
-            honest_lamports_before + MIN_CHALLENGER_SLASH_BOND,
-            "M1: forged comp-fault REJECTED must forfeit MIN_CHALLENGER_SLASH_BOND to honest_op"
+            honest_lamports_before,
+            "forged comp-fault REJECTED sends 0 lamports to honest_op"
+        );
+        assert_eq!(
+            env.svm.get_account(&burn_sink).unwrap().lamports,
+            burn_before_comp + MIN_CHALLENGER_SLASH_BOND,
+            "forged comp-fault REJECTED must burn MIN_CHALLENGER_SLASH_BOND to slash_burn_sink"
         );
 
         // Non-canonical R / S on COMPUTATIONAL_FAULT is rejected synchronously at OPEN!

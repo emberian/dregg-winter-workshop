@@ -18,7 +18,8 @@
 
 use dsig_binfield::{BinTarget, BinZkProfile};
 use panzk_zkvm::sem_vm::{
-    CondSClkEnvelope, HashSpongeKind, RegionBuilder, SEM_AKITA_PROOF_MAGIC, SEM_BINPCS_PROOF_MAGIC,
+    ArenaShape, CondSClkEnvelope, EnvelopeBucket, HashSpongeKind, RegionBuilder,
+    SEM_AKITA_PROOF_MAGIC, SEM_BINPCS_PROOF_MAGIC,
     SemOpeningMode, SemOutcome, SemVmAkitaProof, SemVmBinPcsProof, SemVmProgram, StateRootMode,
 };
 
@@ -1023,16 +1024,28 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     assert_eq!(ca.leaf_sc.rounds.len(), cb.leaf_sc.rounds.len());
     assert_eq!(ca.linear_sc.rounds.len(), cb.linear_sc.rounds.len());
 
-    prog.verify_zk_oblivious(&exec_a.statement, &envelope, BinZkProfile::Everyday80, &proof_a)
+    let pub_stmt_a = envelope.quantize_statement(&prog, &exec_a.statement);
+    let pub_stmt_b = envelope.quantize_statement(&prog, &exec_b.statement);
+    // Raw `fuel_out` differs by 5 loop steps, while quantized statements carry the same bucket ceiling!
+    assert_ne!(exec_a.statement.fuel_out, exec_b.statement.fuel_out);
+    assert_eq!(pub_stmt_a.fuel_out, pub_stmt_b.fuel_out);
+
+    prog.verify_zk_oblivious(&pub_stmt_a, &envelope, BinZkProfile::Everyday80, &proof_a)
         .unwrap();
-    prog.verify_zk_oblivious(&exec_b.statement, &envelope, BinZkProfile::Everyday80, &proof_b)
+    prog.verify_zk_oblivious(&pub_stmt_b, &envelope, BinZkProfile::Everyday80, &proof_b)
         .unwrap();
 
     // Negative controls:
+    // 0. Unquantized cleartext `fuel_out` MUST be rejected by `verify_zk_oblivious`!
+    assert!(
+        prog.verify_zk_oblivious(&exec_a.statement, &envelope, BinZkProfile::Everyday80, &proof_a)
+            .is_err(),
+        "unquantized cleartext fuel_out MUST be rejected by verify_zk_oblivious"
+    );
     // 1. Wrong `CondSClkEnvelope` rejected by verifier.
     let wrong_env = CondSClkEnvelope::new(vec![0, 0, 0, 2], None, None);
     assert!(
-        prog.verify_zk_oblivious(&exec_a.statement, &wrong_env, BinZkProfile::Everyday80, &proof_a)
+        prog.verify_zk_oblivious(&pub_stmt_a, &wrong_env, BinZkProfile::Everyday80, &proof_a)
             .is_err(),
         "mismatched CondSClkEnvelope MUST be rejected"
     );
@@ -1045,8 +1058,118 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     // 3. Non-oblivious proof rejected by oblivious verifier (domain + shape separation).
     let non_obliv = prog.prove_zk(&exec_a, BinZkProfile::Everyday80, [0xD4; 32]).unwrap();
     assert!(
-        prog.verify_zk_oblivious(&exec_a.statement, &envelope, BinZkProfile::Everyday80, &non_obliv)
+        prog.verify_zk_oblivious(&pub_stmt_a, &envelope, BinZkProfile::Everyday80, &non_obliv)
             .is_err(),
         "non-oblivious proof MUST be rejected by verify_zk_oblivious"
+    );
+}
+
+#[test]
+fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
+    // Program whose loop trip count is read from the private write-once arena at address `arg0`
+    // (secret witness!), runs `secret_iters` iterations of `R_1`, and returns a public invariant
+    // (`arg1 ^ 0xCAFE_BABE`) so two runs with DIFFERENT secret trip counts inside the same
+    // `EnvelopeBucket` produce BIT-IDENTICAL public statements AND identical proof silhouettes!
+    let mut r0 = RegionBuilder::new(0, "secret_loop_entry", 2);
+    let one = r0.const_u64(1);
+    let r1_id = r0.const_u64(1);
+    let secret_iters = r0.arena_read_word(one, r0.arg0());
+    let (_loop_acc, _) = r0.call(one, r1_id, r0.arg1(), secret_iters);
+    let tag = r0.const_u64(0xCAFE_BABE);
+    let pub_ret = r0.xor(r0.arg1(), tag);
+    let reg0 = r0.finish(pub_ret).unwrap();
+
+    // `R_1` (`secret_countdown`, cost 3 per activation): loops `arg1` times (total `arg1 + 1` calls).
+    let mut r1 = RegionBuilder::new(1, "secret_countdown", 3);
+    let self_id = r1.const_u64(1);
+    let cont = r1.ne_zero_bit(r1.arg1());
+    let cont_mask = r1.bit0_to_mask(cont);
+    let next_n = r1.sub64_const(r1.arg1(), 1);
+    let rot_acc = r1.rotr64(r1.arg0(), 13);
+    let next_acc = r1.add64_const(rot_acc, 0x9E37_79B9);
+    let (rec_ret, _) = r1.call(cont, self_id, next_acc, next_n);
+    let out1 = r1.mux(cont_mask, rec_ret, r1.arg0());
+    let reg1 = r1.finish(out1).unwrap();
+
+    let prog = SemVmProgram::new(
+        "secret_trip_count_oblivious",
+        vec![reg0, reg1],
+        HashSpongeKind::TurboShake12,
+        StateRootMode::RetWord,
+    )
+    .unwrap();
+
+    let fuel_limit = 100u64;
+    let pre_root = [0x11, 0x22, 0x33, 0x44];
+    // Run 1: secret loop count = 1 (`R_1` runs 2 times -> actual fuel spent = 2 + 2*3 = 8, `fuel_out = 92`).
+    let exec_short = prog
+        .execute(0, 0, 0x1234_5678, fuel_limit, pre_root, vec![1, 0, 0, 0])
+        .unwrap();
+    // Run 2: secret loop count = 5 (`R_1` runs 6 times -> actual fuel spent = 2 + 6*3 = 20, `fuel_out = 80`).
+    let exec_long = prog
+        .execute(0, 0, 0x1234_5678, fuel_limit, pre_root, vec![5, 0, 0, 0])
+        .unwrap();
+
+    assert_eq!(exec_short.statement.outcome, SemOutcome::Ok);
+    assert_eq!(exec_long.statement.outcome, SemOutcome::Ok);
+    assert_eq!(exec_short.activation_counts, vec![1, 2]);
+    assert_eq!(exec_long.activation_counts, vec![1, 6]);
+    // Raw cleartext `fuel_out` differs (`92 != 80`) — exposing it would leak the secret loop count!
+    assert_eq!(exec_short.statement.fuel_out, 92);
+    assert_eq!(exec_long.statement.fuel_out, 80);
+    assert_ne!(exec_short.statement, exec_long.statement);
+
+    // Public `CondSClkEnvelope` with an explicit `EnvelopeBucket` ceiling of `32` fuel units!
+    let bucket = EnvelopeBucket::new(32);
+    let envelope = CondSClkEnvelope::new(vec![0, 3], Some(ArenaShape { log_k: 2, log_n: 1 }), None)
+        .with_fuel_bucket(bucket);
+
+    // Quantized public statements are BIT-IDENTICAL across both secret trip counts!
+    let pub_stmt_short = envelope.quantize_statement(&prog, &exec_short.statement);
+    let pub_stmt_long = envelope.quantize_statement(&prog, &exec_long.statement);
+    assert_eq!(pub_stmt_short, pub_stmt_long);
+    assert_eq!(pub_stmt_short.fuel_out, fuel_limit - bucket.fuel_envelope);
+
+    let proof_short = prog
+        .prove_zk_oblivious(&exec_short, &envelope, BinZkProfile::Everyday80, [0xE1; 32])
+        .unwrap();
+    let proof_long = prog
+        .prove_zk_oblivious(&exec_long, &envelope, BinZkProfile::Everyday80, [0xE2; 32])
+        .unwrap();
+
+    // Identical proof shapes & coprocessor silhouettes across both secret trip counts!
+    assert_eq!(proof_short.trace_shape, proof_long.trace_shape);
+    assert_eq!(proof_short.entry.byte_len(), proof_long.entry.byte_len());
+    assert_eq!(proof_short.regions.len(), proof_long.regions.len());
+    for (a, b) in proof_short.regions.iter().zip(&proof_long.regions) {
+        assert_eq!(a.byte_len(), b.byte_len());
+    }
+    assert_eq!(proof_short.exec_chan.byte_len(), proof_long.exec_chan.byte_len());
+    assert_eq!(proof_short.wiring.byte_len(), proof_long.wiring.byte_len());
+    assert_eq!(proof_short.opening.batch.byte_len(), proof_long.opening.batch.byte_len());
+
+    // BOTH proofs verify against the EXACT SAME quantized public statement!
+    prog.verify_zk_oblivious(&pub_stmt_short, &envelope, BinZkProfile::Everyday80, &proof_short)
+        .unwrap();
+    prog.verify_zk_oblivious(&pub_stmt_short, &envelope, BinZkProfile::Everyday80, &proof_long)
+        .unwrap();
+
+    // Negative control 1: unquantized statement rejected by verifier.
+    assert!(
+        prog.verify_zk_oblivious(&exec_short.statement, &envelope, BinZkProfile::Everyday80, &proof_short)
+            .is_err()
+    );
+    // Negative control 2: tighter `EnvelopeBucket` below actual fuel spent (`15 < 20`) rejected by prover.
+    let tight_env = envelope.clone().with_fuel_envelope(15);
+    assert!(
+        prog.prove_zk_oblivious(&exec_long, &tight_env, BinZkProfile::Everyday80, [0xE3; 32])
+            .is_err()
+    );
+    // Negative control 3: mismatched `EnvelopeBucket` rejected by verifier even with re-quantized statement.
+    let other_env = envelope.clone().with_fuel_envelope(40);
+    let other_stmt = other_env.quantize_statement(&prog, &exec_short.statement);
+    assert!(
+        prog.verify_zk_oblivious(&other_stmt, &other_env, BinZkProfile::Everyday80, &proof_short)
+            .is_err()
     );
 }

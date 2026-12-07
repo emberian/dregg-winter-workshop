@@ -172,9 +172,26 @@ pub fn blinding_spans(z: &[BinExt]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkBitCommitment(pub ZkCommitment);
 
+#[inline(never)]
+fn zeroize_u64_slice(slice: &mut [u64]) {
+    for slot in slice.iter_mut() {
+        // SAFETY: `slot` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { core::ptr::write_volatile(slot, 0u64) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+struct SecretWords(Vec<u64>);
+
+impl Drop for SecretWords {
+    fn drop(&mut self) {
+        zeroize_u64_slice(&mut self.0);
+    }
+}
+
 pub struct ZkBitState {
     params: ZkBitParams,
-    words: Vec<u64>,
+    words: SecretWords,
     commitment: ZkCommitment,
     pcs: ZkProverState,
 }
@@ -209,54 +226,53 @@ pub enum ZkBitError {
 
 /// The 64 lanes `s_u = m~(u, z_hi)` of the packed table at `z_hi`, computed in parallel with
 /// streaming factored `eq` (`<= 80 KiB` auxiliary RAM regardless of `z_hi.len()`).
+///
+/// Constant-time in the secret witness `words`: performs zero secret-dependent branches and zero
+/// witness-indexed table lookups, accumulating bit-sliced bitwise masks across each `StreamingEq`
+/// block and multiplying by the public `blk_scale` once per block.
 pub fn lanes(words: &[u64], z_hi: &[BinExt]) -> [BinExt; 64] {
     let eq_hi = StreamingEq::new(z_hi);
     assert_eq!(eq_hi.total_len(), words.len(), "one eq value per word");
     let lo_tab = eq_hi.lo_table();
-    let lo_vars = eq_hi.lo_vars();
-    let lo_mask = eq_hi.lo_len() - 1;
-    let n_words = words.len();
+    let lo_len = eq_hi.lo_len();
+    let n_blocks = words.len() / lo_len;
+    debug_assert_eq!(n_blocks * lo_len, words.len());
     par::fold_range(
-        n_words.div_ceil(8),
-        64,
+        n_blocks,
+        1,
         || [BinExt::ZERO; 64],
-        |mut acc, g| {
-            let lo = 8 * g;
-            let hi = (lo + 8).min(n_words);
-            let mut sums = [BinExt::ZERO; 256];
-            if hi - lo == 8 && lo_vars >= 3 {
-                let blk_scale = eq_hi.block_scale(lo >> lo_vars);
-                if blk_scale == BinExt::ZERO {
-                    return acc;
-                }
-                let sub_lo = lo & lo_mask;
-                for m in 1usize..256 {
-                    let b = m.trailing_zeros() as usize;
-                    sums[m] = sums[m & (m - 1)] ^ lo_tab[sub_lo + b];
-                }
+        |mut acc, blk| {
+            // `blk_scale` depends solely on the public query coordinates `z_hi`.
+            let blk_scale = eq_hi.block_scale(blk);
+            if blk_scale == BinExt::ZERO {
+                return acc;
+            }
+            let base = blk * lo_len;
+            let mut blk_acc = [[0u64; 64]; 5];
+            for k in 0..lo_len {
+                let w = words[base + k];
+                let mut masks = [0u64; 64];
                 for u in 0..64 {
-                    let mut mask = 0usize;
-                    for k in 0..8 {
-                        mask |= (((words[lo + k] >> u) & 1) as usize) << k;
-                    }
-                    if mask != 0 {
-                        acc[u] ^= blk_scale * sums[mask];
+                    masks[u] = 0u64.wrapping_sub((w >> u) & 1);
+                }
+                let e = lo_tab[k];
+                for limb in 0..5 {
+                    let el = e.0[limb].0;
+                    let dst = &mut blk_acc[limb];
+                    for u in 0..64 {
+                        dst[u] ^= el & masks[u];
                     }
                 }
-            } else {
-                for m in 1usize..1 << (hi - lo) {
-                    let b = m.trailing_zeros() as usize;
-                    sums[m] = sums[m & (m - 1)] ^ eq_hi.eval_at(lo + b);
-                }
-                for u in 0..64 {
-                    let mut mask = 0usize;
-                    for k in 0..(hi - lo) {
-                        mask |= (((words[lo + k] >> u) & 1) as usize) << k;
-                    }
-                    if mask != 0 {
-                        acc[u] ^= sums[mask];
-                    }
-                }
+            }
+            for u in 0..64 {
+                let lane_sum = BinExt([
+                    GF2_64(blk_acc[0][u]),
+                    GF2_64(blk_acc[1][u]),
+                    GF2_64(blk_acc[2][u]),
+                    GF2_64(blk_acc[3][u]),
+                    GF2_64(blk_acc[4][u]),
+                ]);
+                acc[u] ^= blk_scale * lane_sum;
             }
             acc
         },
@@ -317,7 +333,7 @@ pub fn commit(params: &ZkBitParams, words: &[u64], sample: impl FnMut() -> BinEx
     assert_eq!(words.len(), params.words(), "packed word count");
     let message: Vec<BinExt> = words.iter().map(|&w| BinExt::from_gf64(GF2_64(w))).collect();
     let (commitment, pcs) = zk_pcs::commit(&params.pcs, &message, sample);
-    ZkBitState { params: params.clone(), words: words.to_vec(), commitment, pcs }
+    ZkBitState { params: params.clone(), words: SecretWords(words.to_vec()), commitment, pcs }
 }
 
 /// Open `m~(z) = v`. Consumes the state: a second opening under one root would not be zero
@@ -330,7 +346,7 @@ pub fn open(state: ZkBitState, z: &[BinExt], v: BinExt, t: &mut BinTranscript) -
     if !blinding_spans(z) {
         return Err(ZkBitError::Blinding);
     }
-    let lanes = lanes(&state.words, &z[LANE_VARS..]);
+    let lanes = lanes(&state.words.0, &z[LANE_VARS..]);
     if lanes.iter().zip(&eq_table(&z[..LANE_VARS])).fold(BinExt::ZERO, |a, (&s, &e)| a ^ (s * e)) != v {
         return Err(ZkBitError::Lanes);
     }
@@ -439,5 +455,26 @@ mod tests {
         let mut z_bad = vec![BinExt::ZERO; 20];
         z_bad[19] = BinExt::ONE;
         assert!(!blinding_spans(&z_bad));
+    }
+
+    #[test]
+    fn constant_time_lanes_matches_reference_across_word_counts() {
+        let mut rng = XofRng::from_seed([0x77; 32]);
+        for z_hi_len in [0usize, 1, 2, 3, 5, 10, 11] {
+            let n_words = 1usize << z_hi_len;
+            let words: Vec<u64> = (0..n_words).map(|_| rng.next_u64()).collect();
+            let z_hi: Vec<BinExt> = (0..z_hi_len).map(|_| ext(&mut rng)).collect();
+            let got = lanes(&words, &z_hi);
+            let eq = eq_table(&z_hi);
+            let mut want = [BinExt::ZERO; 64];
+            for (w_idx, &w) in words.iter().enumerate() {
+                for u in 0..64 {
+                    if (w >> u) & 1 == 1 {
+                        want[u] ^= eq[w_idx];
+                    }
+                }
+            }
+            assert_eq!(got, want, "lanes mismatch at z_hi_len={z_hi_len}");
+        }
     }
 }

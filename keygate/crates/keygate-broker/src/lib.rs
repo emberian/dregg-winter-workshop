@@ -32,8 +32,10 @@ pub use guardrail::{
 pub use keygate_core as core;
 pub use keygate_solana_policy as solana_policy;
 pub use solana_vault::{
-    AtomicSlotSource, FnOraclePriceSource, FnSlotSource, OraclePriceSource, SignedVaultAction,
+    AppendOnlyFileSeal, AtomicSlotSource, FnOraclePriceSource, FnSlotSource, FnVaultBalanceOracle,
+    InMemoryMonotonicSeal, MonotonicSeal, OraclePriceSource, RpcAccountSnapshot, SignedVaultAction,
     SlotSource, SolanaVaultError, SolanaVaultSigner, StaticOraclePriceSource,
+    StaticVaultBalanceOracle, VaultBalanceOracle,
 };
 pub use vault::RowEpoch;
 

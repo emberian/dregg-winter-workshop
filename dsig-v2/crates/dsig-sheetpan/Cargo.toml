@@ -12,6 +12,7 @@ dsig-binfield = { path = "../dsig-binfield" }
 dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
 dsig-slab = { path = "../dsig-slab" }
 dsig-compress = { path = "../dsig-compress" }
+panzk-zkvm = { workspace = true }
 
 [lints]
 workspace = true

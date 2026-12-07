@@ -7,7 +7,7 @@ use dreggference_wire::dregg_id::slash::FraudStatement;
 use dreggference_wire::ed448_slash::{
     computational_fraud_digest, equivocation_fraud_digest, host_sha256, ix, pop_job_digest,
     pop_message, OpenEd448CompFaultArgs, OpenEd448FraudArgs, RegisterNodeIdArgs, POP_CONTEXT,
-    SEED_ED448_JOB, SEED_NODE_ID,
+    SEED_ED448_JOB, SEED_NODE_ID, SEED_SLASH_BURN_SINK,
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -22,15 +22,20 @@ pub fn node_id_pda(program: &Address, operator: &Address) -> (Address, u8) {
     Address::find_program_address(&[SEED_NODE_ID, operator.as_ref()], program)
 }
 
-/// `[SEED_ED448_JOB, digest]`: exclusive per-digest job PDA (first valid `OPEN` locks the slot).
-pub fn ed448_job_pda(program: &Address, digest: &[u8; 32]) -> (Address, u8) {
-    Address::find_program_address(&[SEED_ED448_JOB, digest], program)
+/// `[SEED_ED448_JOB, digest, owner]`: per-owner resumable verification job PDA.
+pub fn ed448_job_pda(program: &Address, digest: &[u8; 32], owner: &Address) -> (Address, u8) {
+    Address::find_program_address(&[SEED_ED448_JOB, digest, owner.as_ref()], program)
+}
+
+/// `[SEED_SLASH_BURN_SINK]`: unspendable burn sink PDA receiving forfeited challenger bonds.
+pub fn slash_burn_sink_pda(program: &Address) -> (Address, u8) {
+    Address::find_program_address(&[SEED_SLASH_BURN_SINK], program)
 }
 
 /// PoP job PDA of `operator`'s pending registration (`pop_job_digest` binds `operator`).
 pub fn pop_job_pda(program: &Address, operator: &Address) -> Address {
     let digest = pop_job_digest(host_sha256, operator.as_array());
-    ed448_job_pda(program, &digest).0
+    ed448_job_pda(program, &digest, operator).0
 }
 
 /// Replay / job digest of an equivocation proof (the equivocated slot).
@@ -95,7 +100,7 @@ pub fn ix_open_ed448_fraud_slash(
             AccountMeta::new(*challenger, true),
             AccountMeta::new(operator_bond_pda(program, offender).0, false),
             AccountMeta::new_readonly(node_id_pda(program, offender).0, false),
-            AccountMeta::new(ed448_job_pda(program, &digest).0, false),
+            AccountMeta::new(ed448_job_pda(program, &digest, challenger).0, false),
             AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
             AccountMeta::new_readonly(system_program::ID, false),
         ],
@@ -118,7 +123,7 @@ pub fn ix_open_ed448_comp_fault_slash(
             AccountMeta::new(*challenger, true),
             AccountMeta::new(operator_bond_pda(program, offender).0, false),
             AccountMeta::new_readonly(node_id_pda(program, offender).0, false),
-            AccountMeta::new(ed448_job_pda(program, &digest).0, false),
+            AccountMeta::new(ed448_job_pda(program, &digest, challenger).0, false),
             AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
             AccountMeta::new_readonly(system_program::ID, false),
         ],
@@ -175,7 +180,7 @@ pub fn ix_finalize_ed448_fraud_slash(
         program_id: *program,
         accounts: vec![
             AccountMeta::new(*caller, true),
-            AccountMeta::new(ed448_job_pda(program, digest).0, false),
+            AccountMeta::new(ed448_job_pda(program, digest, challenger).0, false),
             AccountMeta::new(*challenger, false),
             AccountMeta::new(config_pda(program).0, false),
             AccountMeta::new(registry_pda(program).0, false),
@@ -187,7 +192,7 @@ pub fn ix_finalize_ed448_fraud_slash(
             AccountMeta::new_readonly(token_2022_program_address(), false),
             AccountMeta::new(opslash_pda(program, offender, digest), false),
             AccountMeta::new_readonly(system_program::ID, false),
-            AccountMeta::new(*offender, false),
+            AccountMeta::new(slash_burn_sink_pda(program).0, false),
         ],
         data: vec![ix::FINALIZE_ED448_FRAUD_SLASH],
     }

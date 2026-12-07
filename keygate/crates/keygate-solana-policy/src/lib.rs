@@ -51,9 +51,9 @@ pub use limits::{
 pub use policy::{
     broker_action_signing_digest, compute_oracle_prices_commitment, EvaluationContext, PinnedPool,
     PolicyAdmissionReceipt, PolicyEngine, PolicyError, PreparedAction, SignedVaultPolicy,
-    VaultPolicy, ACTION_SIGN_DOMAIN, DEFAULT_SOLANA_SLOTS_PER_EPOCH, ORACLE_PRICES_DOMAIN,
-    PERSISTED_STATE_MAC_DOMAIN, PERSISTED_STATE_MAGIC, PERSISTED_STATE_VERSION, POLICY_SIGN_DOMAIN,
-    RECEIPT_DOMAIN,
+    StateSeal, VaultPolicy, ACTION_SIGN_DOMAIN, DEFAULT_SOLANA_SLOTS_PER_EPOCH,
+    ORACLE_PRICES_DOMAIN, PERSISTED_STATE_MAC_DOMAIN, PERSISTED_STATE_MAGIC,
+    PERSISTED_STATE_VERSION, POLICY_SIGN_DOMAIN, RECEIPT_DOMAIN,
 };
 pub use schema::{
     AgentVaultAction, DcborTreeAut, ExecuteTypedActionWire, SchemaError, BPS_DENOM,
@@ -806,6 +806,7 @@ mod tests {
         let persisted = engine.to_persisted_bytes(&auth_key);
         let mut reloaded =
             PolicyEngine::from_persisted_bytes(&persisted, signed.clone(), &auth_key).unwrap();
+        assert_eq!(reloaded.state_generation(), 1);
         assert_eq!(reloaded.last_nonce(), 1);
         assert_eq!(reloaded.last_slot(), 10);
         assert_eq!(reloaded.current_epoch(), 0);
@@ -845,17 +846,273 @@ mod tests {
             }
         );
 
-        // Tampering ANY byte of the persisted state (e.g. resetting last_nonce or epoch_spent) fails MAC!
-        let mut tampered = persisted.clone();
-        tampered[156] ^= 1;
-        assert!(matches!(
-            PolicyEngine::from_persisted_bytes(&tampered, signed.clone(), &auth_key),
-            Err(PolicyError::CorruptPersistedState("MAC verification failed"))
-        ));
+        // Tampering ANY byte of the persisted state (e.g. state_generation at 148 or last_nonce at 164) fails MAC!
+        for offset in [148usize, 164usize] {
+            let mut tampered = persisted.clone();
+            tampered[offset] ^= 1;
+            assert!(matches!(
+                PolicyEngine::from_persisted_bytes(&tampered, signed.clone(), &auth_key),
+                Err(PolicyError::CorruptPersistedState("MAC verification failed"))
+            ));
+        }
         // Wrong auth key fails MAC!
         assert!(matches!(
             PolicyEngine::from_persisted_bytes(&persisted, signed, &[0xCDu8; 32]),
             Err(PolicyError::CorruptPersistedState("MAC verification failed"))
         ));
+    }
+
+    #[test]
+    fn hwm_does_not_ratchet_from_inflated_executed_amount_out_and_masks_no_drawdown() {
+        let owner = deterministic_keypair(0x11);
+        let broker = deterministic_keypair(0x22);
+        let owner_pk: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
+        let broker_pk: [u8; 32] = broker.public_key().as_ref().try_into().unwrap();
+
+        let policy = VaultPolicy {
+            program_id: [0x91; 32],
+            vault_id: [0x77; 32],
+            cluster_id: [0xC1; 32],
+            owner_pubkey: owner_pk,
+            broker_pubkey: broker_pk,
+            policy_version: 1,
+            slots_per_epoch: 20,
+            max_action_notional_usd: 25_000_000_000,
+            max_drawdown_bps: 500, // 5% drawdown floor -> $95,000 from $100,000 HWM
+            epoch_spend_cap_usd: 80_000_000_000,
+            sliding_window_slots: 10,
+            sliding_window_cap_usd: 30_000_000_000,
+            pinned_pools: vec![PinnedPool {
+                pool_id: [0xA1; 32],
+                in_asset: 0,
+                out_asset: 1,
+                max_slippage_bps: 100,
+            }],
+            position_limits: PositionLimits {
+                num_assets: 3,
+                limits: vec![],
+            },
+        };
+        let signed = SignedVaultPolicy::sign(policy, &owner).unwrap();
+        let balances = [60_000_000_000, 300_000_000, 200_000, 0, 0, 0, 0, 0];
+        let prices = [1_000_000, 100_000_000, 50_000_000_000, 0, 0, 0, 0, 0];
+        let initial_nav = compute_nav_usd(&balances, &prices, 3).unwrap();
+        assert_eq!(initial_nav, 100_000_000_000);
+        let mut engine = PolicyEngine::new(signed, initial_nav, 0).unwrap();
+
+        // 1. Huge caller-supplied executed_amount_out (10,000 SOL = $1,000,000) MUST NOT ratchet
+        //    high_water_mark_usd above verified pre-trade NAV ($100,000).
+        let a1 = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 5_000_000_000,
+            min_amount_out: 49_750_000,
+            max_slippage_bps: 50,
+            deadline_slot: 50,
+            nonce: 1,
+        };
+        let c1 = EvaluationContext {
+            current_slot: 10,
+            current_epoch: 0,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 10_000_000_000,
+        };
+        let committed1 = engine
+            .evaluate_and_commit(a1, &c1)
+            .expect("swap with inflated quote still bounded by pre-trade HWM");
+        assert_eq!(engine.high_water_mark_usd(), initial_nav);
+        assert_eq!(committed1.receipt.high_water_mark_usd, initial_nav);
+
+        // 2. Subsequent honest trade at actual settled balances ($100,000 NAV) MUST still succeed.
+        let settled_balances = [55_000_000_000, 350_000_000, 200_000, 0, 0, 0, 0, 0];
+        let a2 = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 5_000_000_000,
+            min_amount_out: 49_750_000,
+            max_slippage_bps: 50,
+            deadline_slot: 60,
+            nonce: 2,
+        };
+        let c2 = EvaluationContext {
+            current_slot: 11,
+            current_epoch: 0,
+            pre_balances: settled_balances,
+            oracle_prices: prices,
+            executed_amount_out: 50_000_000,
+        };
+        engine
+            .evaluate_and_commit(a2, &c2)
+            .expect("subsequent honest trade must not be DoS'd");
+
+        // 3. Inflated executed_amount_out MUST NOT mask a drawdown breach below min_amount_out:
+        //    pre_balances NAV = $95,100; swapping $20,000 with 1% slip gives worst-case NAV $94,900
+        //    (< $95,000 drawdown floor), even if caller claims executed_amount_out = 200 SOL ($95,100).
+        let near_floor_balances = [55_100_000_000, 300_000_000, 200_000, 0, 0, 0, 0, 0];
+        let a3 = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 20_000_000_000,
+            min_amount_out: 198_000_000,
+            max_slippage_bps: 100,
+            deadline_slot: 80,
+            nonce: 3,
+        };
+        let c3 = EvaluationContext {
+            current_slot: 40,
+            current_epoch: 2,
+            pre_balances: near_floor_balances,
+            oracle_prices: prices,
+            executed_amount_out: 200_000_000,
+        };
+        assert_eq!(
+            engine.evaluate_and_commit(a3, &c3).unwrap_err(),
+            PolicyError::CumulativeDrawdownBreached {
+                post_nav_usd: 94_900_000_000,
+                min_allowed_usd: 95_000_000_000,
+                hwm_usd: 100_000_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn record_verified_settlement_ratchets_hwm_and_advances_state_generation() {
+        let (mut engine, _owner, balances, prices) = fixture_engine();
+        assert_eq!(engine.state_generation(), 0);
+        assert_eq!(engine.high_water_mark_usd(), 100_000_000_000);
+
+        // Unchanged / lower verified NAV leaves HWM and state_generation unchanged.
+        assert_eq!(
+            engine.record_verified_settlement(&balances, &prices).unwrap(),
+            100_000_000_000
+        );
+        assert_eq!(engine.state_generation(), 0);
+
+        // Genuine verified profit ratchets HWM and strictly increments state_generation.
+        let profitable = [80_000_000_000, 300_000_000, 200_000, 0, 0, 0, 0, 0];
+        assert_eq!(
+            engine
+                .record_verified_settlement(&profitable, &prices)
+                .unwrap(),
+            120_000_000_000
+        );
+        assert_eq!(engine.high_water_mark_usd(), 120_000_000_000);
+        assert_eq!(engine.state_generation(), 1);
+    }
+
+    #[test]
+    fn state_seal_rejects_rollback_and_same_generation_digest_fork() {
+        let (mut engine, owner, balances, prices) = fixture_engine();
+        let auth_key = [0xABu8; 32];
+        let signed = SignedVaultPolicy::sign(engine.policy().clone(), &owner).unwrap();
+
+        let a1 = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 5_000_000_000,
+            min_amount_out: 50_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 100,
+            nonce: 1,
+        };
+        let c1 = EvaluationContext {
+            current_slot: 10,
+            current_epoch: 0,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 50_000_000,
+        };
+        let post1 = engine
+            .evaluate_and_commit(a1, &c1)
+            .unwrap()
+            .position_check
+            .post_balances;
+        let bytes_gen1 = engine.to_persisted_bytes(&auth_key);
+        let seal_gen1 = engine.state_seal(&bytes_gen1);
+        assert_eq!(seal_gen1.generation, 1);
+        assert_eq!(seal_gen1.last_nonce, 1);
+
+        // Advance to generation 2 / nonce 2.
+        let a2 = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 5_000_000_000,
+            min_amount_out: 50_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 100,
+            nonce: 2,
+        };
+        let c2 = EvaluationContext {
+            current_slot: 11,
+            current_epoch: 0,
+            pre_balances: post1,
+            oracle_prices: prices,
+            executed_amount_out: 50_000_000,
+        };
+        engine.evaluate_and_commit(a2, &c2).unwrap();
+        let bytes_gen2 = engine.to_persisted_bytes(&auth_key);
+        let seal_gen2 = engine.state_seal(&bytes_gen2);
+        assert_eq!(seal_gen2.generation, 2);
+        assert_eq!(seal_gen2.last_nonce, 2);
+
+        // Old generation-1 snapshot MUST be rejected against generation-2 seal!
+        let rolled_back =
+            PolicyEngine::from_persisted_bytes(&bytes_gen1, signed.clone(), &auth_key).unwrap();
+        assert_eq!(
+            rolled_back
+                .verify_against_seal(&bytes_gen1, &seal_gen2)
+                .unwrap_err(),
+            PolicyError::SnapshotRollbackDetected {
+                snapshot_generation: 1,
+                sealed_generation: 2,
+                snapshot_nonce: 1,
+                sealed_nonce: 2,
+                snapshot_slot: 10,
+                sealed_slot: 11,
+            }
+        );
+
+        // Matching generation-1 snapshot passes generation-1 seal, and gen-2 passes gen-1 seal.
+        rolled_back
+            .verify_against_seal(&bytes_gen1, &seal_gen1)
+            .unwrap();
+        engine.verify_against_seal(&bytes_gen2, &seal_gen1).unwrap();
+        engine.verify_against_seal(&bytes_gen2, &seal_gen2).unwrap();
+
+        // A forked snapshot at the exact same generation/nonce with different state bytes MUST fail
+        // with SnapshotDigestMismatch!
+        let mut forked = PolicyEngine::new(signed, 100_000_000_000, 0).unwrap();
+        let a1_fork = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 6_000_000_000,
+            min_amount_out: 60_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 100,
+            nonce: 1,
+        };
+        let c1_fork = EvaluationContext {
+            current_slot: 10,
+            current_epoch: 0,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 60_000_000,
+        };
+        forked.evaluate_and_commit(a1_fork, &c1_fork).unwrap();
+        let bytes_fork = forked.to_persisted_bytes(&auth_key);
+        assert_eq!(forked.state_generation(), 1);
+        assert_eq!(
+            forked
+                .verify_against_seal(&bytes_fork, &seal_gen1)
+                .unwrap_err(),
+            PolicyError::SnapshotDigestMismatch
+        );
     }
 }
