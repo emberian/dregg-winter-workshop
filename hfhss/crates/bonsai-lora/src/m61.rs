@@ -3038,6 +3038,14 @@ impl OfflineDealer {
     }
 
     fn deal_matrix_pad_product(&mut self, a: &MaskedMatrix, b: &MaskedMatrix) -> Vec<Sh> {
+        assert!(
+            Rc::ptr_eq(&a.pad_lease.freed, &self.freed_queue),
+            "MaskedMatrix operand A belongs to a foreign MpcCtx offline dealer"
+        );
+        assert!(
+            Rc::ptr_eq(&b.pad_lease.freed, &self.freed_queue),
+            "MaskedMatrix operand B belongs to a foreign MpcCtx offline dealer"
+        );
         let (m, k, n) = (a.rows, a.cols, b.cols);
         let pa = self.matrix_pads[a.pad_lease.id].as_ref().expect("live pad A");
         let pb = self.matrix_pads[b.pad_lease.id].as_ref().expect("live pad B");
@@ -4060,10 +4068,28 @@ impl MpcCtx {
         MaskedMatrix { rows, cols, mask_share, opened, pad_lease, transposed: false }
     }
 
+    /// Returns `true` iff `m` was masked by THIS `MpcCtx`'s offline preprocessing dealer.
+    #[inline]
+    pub fn owns_masked_matrix(&self, m: &MaskedMatrix) -> bool {
+        Rc::ptr_eq(&m.pad_lease.freed, &self.offline.freed_queue)
+    }
+
     /// Raw (un-truncated) shared-mask matrix Beaver product `A (m x k) * B (k x n)` using ALREADY-MASKED operands.
     /// Allows callers to fuse multiple independent matrix products into ONE single batched truncation pass.
     pub fn matmul_masked_raw(&mut self, a: &MaskedMatrix, b: &MaskedMatrix) -> Vec<Sh> {
+        assert!(
+            self.owns_masked_matrix(a),
+            "MaskedMatrix operand A belongs to a foreign MpcCtx offline dealer"
+        );
+        assert!(
+            self.owns_masked_matrix(b),
+            "MaskedMatrix operand B belongs to a foreign MpcCtx offline dealer"
+        );
         assert_eq!(a.cols, b.rows, "matmul_masked dimension mismatch: {} != {}", a.cols, b.rows);
+        assert_eq!(a.opened.len(), a.rows * a.cols, "MaskedMatrix A opened buffer length mismatch");
+        assert_eq!(a.mask_share.len(), a.rows * a.cols, "MaskedMatrix A mask_share length mismatch");
+        assert_eq!(b.opened.len(), b.rows * b.cols, "MaskedMatrix B opened buffer length mismatch");
+        assert_eq!(b.mask_share.len(), b.rows * b.cols, "MaskedMatrix B mask_share length mismatch");
         let (m, k, n) = (a.rows, a.cols, b.cols);
         let c_shares = self.offline.deal_matrix_pad_product(a, b);
         let nh = self.holders();
@@ -5343,4 +5369,58 @@ const fn low_mask(n: u32) -> u64 {
 #[inline(always)]
 fn pow2_m61(e: i32) -> u64 {
     1u64 << e.rem_euclid(61)
+}
+
+#[cfg(test)]
+mod foreign_context_tests {
+    use super::*;
+
+    #[test]
+    fn owns_masked_matrix_distinguishes_local_and_foreign_contexts() {
+        let mut ctx_a = MpcCtx::new(0x101, 16);
+        let mut ctx_b = MpcCtx::new(0x202, 16);
+        let sh_a: Vec<Sh> = (0..6).map(|i| ctx_a.share_f64(i as f64 * 0.25, 16)).collect();
+        let sh_b: Vec<Sh> = (0..6).map(|i| ctx_b.share_f64(i as f64 * 0.5, 16)).collect();
+
+        let ma = ctx_a.mask_matrix(&sh_a, 2, 3);
+        let ma_t = ma.transpose();
+        let mb_foreign = ctx_b.mask_matrix(&sh_b, 3, 2);
+
+        assert!(ctx_a.owns_masked_matrix(&ma));
+        assert!(ctx_a.owns_masked_matrix(&ma_t));
+        assert!(!ctx_a.owns_masked_matrix(&mb_foreign));
+        assert!(ctx_b.owns_masked_matrix(&mb_foreign));
+
+        // Same-context multiplication succeeds and matches transposed dimensions (2x3) * (3x2) -> 2x2.
+        let prod = ctx_a.matmul_masked(&ma, &ma_t, 16);
+        assert_eq!(prod.len(), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "foreign MpcCtx offline dealer")]
+    fn matmul_masked_rejects_foreign_left_operand() {
+        let mut ctx_a = MpcCtx::new(0x303, 16);
+        let mut ctx_b = MpcCtx::new(0x404, 16);
+        let sh_foreign: Vec<Sh> = (0..6).map(|i| ctx_a.share_f64((i + 1) as f64, 16)).collect();
+        let sh_local: Vec<Sh> = (0..6).map(|i| ctx_b.share_f64((i + 2) as f64, 16)).collect();
+
+        // Populate matching pad slot index 0 in BOTH contexts so without the `Rc::ptr_eq` guard
+        // `ctx_b` would silently index its own `matrix_pads[0]` instead of panicking!
+        let foreign_a = ctx_a.mask_matrix(&sh_foreign, 2, 3);
+        let local_b = ctx_b.mask_matrix(&sh_local, 3, 2);
+        let _ = ctx_b.matmul_masked(&foreign_a, &local_b, 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "foreign MpcCtx offline dealer")]
+    fn matmul_masked_raw_rejects_foreign_transposed_right_operand() {
+        let mut ctx_a = MpcCtx::new(0x505, 16);
+        let mut ctx_b = MpcCtx::new(0x606, 16);
+        let sh_local: Vec<Sh> = (0..6).map(|i| ctx_a.share_f64((i + 1) as f64, 16)).collect();
+        let sh_foreign: Vec<Sh> = (0..6).map(|i| ctx_b.share_f64((i + 2) as f64, 16)).collect();
+
+        let local_a = ctx_a.mask_matrix(&sh_local, 2, 3);
+        let foreign_b_t = ctx_b.mask_matrix(&sh_foreign, 2, 3).transpose();
+        let _ = ctx_a.matmul_masked_raw(&local_a, &foreign_b_t);
+    }
 }

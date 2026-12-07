@@ -2442,8 +2442,8 @@ mod tests {
         check_envelope(&s, &eq, FraudKind::OffCodewordShare, g.e);
         let env = eq.to_fraud_envelope(&s.session_id, &s.roster).unwrap();
         let (stmt_b, sig_b) = env.equivocation_b.unwrap();
-        let pk = s.roster.member(0).unwrap().pk;
-        assert!(dregg_id::slash::verify_equivocation(&pk, &env.stmt_a, &env.sig_a, &stmt_b, &sig_b).is_ok());
+        let m0 = s.roster.member(0).unwrap();
+        assert!(dregg_id::slash::verify_equivocation(&m0.pk, &m0.pq_root, &env.stmt_a, &env.sig_a, &stmt_b, &sig_b).is_ok());
         let mut t = env.clone();
         t.equivocation_b = Some((env.stmt_a, env.sig_a));
         assert!(t.verify().is_err(), "same digest is not an equivocation");
@@ -2476,8 +2476,8 @@ mod tests {
         let a1 = s.sign_accusation(5, off.clone());
         let a2 = s.sign_accusation(5, eq.clone());
         let (st1, st2) = (a1.statement(&s.session_id, &s.roster).unwrap(), a2.statement(&s.session_id, &s.roster).unwrap());
-        let pk5 = s.roster.member(5).unwrap().pk;
-        assert!(dregg_id::slash::verify_equivocation(&pk5, &st1, &a1.sig, &st2, &a2.sig).is_err());
+        let m5 = s.roster.member(5).unwrap();
+        assert!(dregg_id::slash::verify_equivocation(&m5.pk, &m5.pq_root, &st1, &a1.sig, &st2, &a2.sig).is_err());
 
         // KingForgedRoot from a live forging King.
         let mut s2 = session(g, 11, 3);
