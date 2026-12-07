@@ -53,3 +53,4 @@ import Hfhss.LpnProfiles
 import Hfhss.RaaMvmdSound
 import Hfhss.PartialUplift
 import Hfhss.Dec5Cryptanalysis
+import Hfhss.ConsensusTicketSound

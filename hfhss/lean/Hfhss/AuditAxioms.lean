@@ -46,6 +46,7 @@ import Hfhss.ZeroCustodianRlwe
 import Hfhss.StreamReinsPire
 import Hfhss.ConcreteSecurity.Shipped.StreamReinsPire58
 import Hfhss.Dec5Cryptanalysis
+import Hfhss.ConsensusTicketSound
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -1869,3 +1870,72 @@ info: 'Hfhss.Dec5Cryptanalysis.scrape_separate_secret_mismatch_attack' depends o
 /-- info: 'Hfhss.Dec5Cryptanalysis.chunkBuf_fixedpoint_drift_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.Dec5Cryptanalysis.chunkBuf_fixedpoint_drift_bound
+
+-- Layerless committee-free DPWT consensus soundness (`ConsensusTicketSound.lean`)
+
+/-- info: 'Hfhss.ConsensusTicketSound.merkle_verify_sound_or_collision' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.merkle_verify_sound_or_collision
+
+/-- info: 'Hfhss.ConsensusTicketSound.ephemeral_miner_pk_rejected' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.ephemeral_miner_pk_rejected
+
+/-- info: 'Hfhss.ConsensusTicketSound.nonzero_eta_rejected_on_one_pass' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.nonzero_eta_rejected_on_one_pass
+
+/-- info: 'Hfhss.ConsensusTicketSound.bonded_one_pass_grinding_cap' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.bonded_one_pass_grinding_cap
+
+/-- info: 'Hfhss.ConsensusTicketSound.bonded_grinding_cost_lower_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.bonded_grinding_cost_lower_bound
+
+/--
+info: 'Hfhss.ConsensusTicketSound.distinct_sigma_requires_distinct_bonded_pk_or_collision' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.distinct_sigma_requires_distinct_bonded_pk_or_collision
+
+/-- info: 'Hfhss.ConsensusTicketSound.rejects_ephemeral_grinding_without_era_gate' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.rejects_ephemeral_grinding_without_era_gate
+
+/-- info: 'Hfhss.ConsensusTicketSound.asert_work_antitone_in_target' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.asert_work_antitone_in_target
+
+/-- info: 'Hfhss.ConsensusTicketSound.asert_halflife_jump_scales_work_down' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.asert_halflife_jump_scales_work_down
+
+/-- info: 'Hfhss.ConsensusTicketSound.asert_timestamp_jump_no_work_amplification' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.asert_timestamp_jump_no_work_amplification
+
+/-- info: 'Hfhss.ConsensusTicketSound.asert_chain_timestamp_jump_bound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.asert_chain_timestamp_jump_bound
+
+/-- info: 'Hfhss.ConsensusTicketSound.idle_work_strictly_discounted' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.idle_work_strictly_discounted
+
+/-- info: 'Hfhss.ConsensusTicketSound.idle_expected_work_strictly_less' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.idle_expected_work_strictly_less
+
+/-- info: 'Hfhss.ConsensusTicketSound.rejects_block_count_fork_choice_under_timestamp_jump' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.rejects_block_count_fork_choice_under_timestamp_jump
+
+/-- info: 'Hfhss.ConsensusTicketSound.dpwt_consensus_independent_of_custodian_escrow' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.dpwt_consensus_independent_of_custodian_escrow
+
+/-- info: 'Hfhss.ConsensusTicketSound.dpwt_public_verify_sound_or_collision' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ConsensusTicketSound.dpwt_public_verify_sound_or_collision

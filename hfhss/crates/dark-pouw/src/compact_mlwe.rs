@@ -28,6 +28,45 @@ use crate::xof::{ds, BatchCounter, Digest, SeedSource, Ts};
 pub const D_LWE: usize = 2560;
 /// Total rows one key `S` may ever encrypt (the sample count `m` of the security estimate).
 pub const SAMPLE_CAP: u64 = 1 << 16;
+
+/// Parameter error when a Matrix-LWE dimension `d_lwe` does not meet the `>= 128`-bit
+/// one-corrupt core-SVP floor for the chosen RNS plane count (`log2 Q`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MlweSecurityError {
+    pub d_lwe: usize,
+    pub num_planes: usize,
+    pub min_required_d_lwe: usize,
+}
+
+/// Minimum certified `d_lwe` achieving `>= 128`-bit one-corrupt security for `num_planes`
+/// 8-bit Ozaki prime planes (`Q = prod_{t < num_planes} p_t`, `SAMPLE_CAP = 2^16`), coupled
+/// directly to the machine-checked rows in `Hfhss.ConcreteSecurity.Shipped`:
+/// - `1..=5` planes (`log2 Q <= 39.49`): `d_lwe >= 2048` (shipped `D_LWE5 = 2560`),
+/// - `6` planes (`Q_PT6 ~ 2^47.32`): `d_lwe >= 2560` (`d_lwe = 2048` fails at `111.5` bits),
+/// - `7` planes (`log2 Q ~ 55.12`): `d_lwe >= 3072` (`d_lwe = 2560` fails at `123.5` bits),
+/// - `8` planes (`log2 Q ~ 62.84`): `d_lwe >= 3584` (`d_lwe = 2560` fails at `103.4` bits),
+/// - `9` planes (`log2 Q ~ 70.48`): `d_lwe >= 4096` (`d_lwe = 3072` fails at `113.9` bits),
+/// - `p >= 10` planes: `2560 + 512 * (p - 6)`.
+pub const fn min_secure_d_lwe_for_planes(num_planes: usize) -> Option<usize> {
+    match num_planes {
+        0 => None,
+        1..=5 => Some(2048),
+        6 => Some(2560),
+        7 => Some(3072),
+        8 => Some(3584),
+        9 => Some(4096),
+        p => Some(2560usize.saturating_add(512usize.saturating_mul(p - 6))),
+    }
+}
+
+/// Validates that `(d_lwe, num_planes)` meets the `>= 128`-bit one-corrupt security floor.
+pub const fn validate_d_lwe_for_planes(d_lwe: usize, num_planes: usize) -> Result<(), MlweSecurityError> {
+    match min_secure_d_lwe_for_planes(num_planes) {
+        Some(min_req) if d_lwe >= min_req => Ok(()),
+        Some(min_req) => Err(MlweSecurityError { d_lwe, num_planes, min_required_d_lwe: min_req }),
+        None => Err(MlweSecurityError { d_lwe, num_planes, min_required_d_lwe: 2048 }),
+    }
+}
 /// `A < Q_PT6 < 2^48` enters the `i32` kernels as `A = A_hi * 2^A_LIMB + A_lo`.
 const A_LIMB: u32 = 24;
 const BQ: Barrett = Barrett::new(Q_PT6);
@@ -129,6 +168,10 @@ impl CompactMlweKey {
         let req = t_tok as u64;
         self.rows_used.charge(req, SAMPLE_CAP).map_err(|rows_used| SampleCapExceeded { requested_rows: req, rows_used, cap: SAMPLE_CAP })?;
         let (seed_a, seed_e, batch) = (seeds.draw(b"cmlwe/seed_a"), seeds.draw3(b"cmlwe/seed_e"), self.batches.next());
+        assert!(
+            seed_e.iter().all(|se| *se != seed_a),
+            "MLWE encryption noise seed must never equal public seed_a"
+        );
 
         let at = a_limbs_t(&expand_a_matrix(&seed_a, batch, t_tok, D_LWE), t_tok);
         // Per-limb sums are `< D_LWE * 2^A_LIMB < 2^36` (ternary `S_p`); `|A S_p| < D_LWE * Q_PT6 < 2^60`.
@@ -252,6 +295,15 @@ impl CompactWeightHint {
 /// Largest `K` for which the decrypt limb sums `D_LWE * 2^A_LIMB * K * 128` stay below `2^63`.
 pub const MAX_K: usize = (1usize << (63 - A_LIMB - 7)) / D_LWE;
 
+/// Public `A in Z_{Q_PT6}^{t_tok x d_lwe}` of batch `batch`, rejecting any `(d_lwe, num_planes)`
+/// pair below the `>= 128`-bit one-corrupt lattice security floor.
+pub fn expand_a_matrix_for_planes(
+    seed_a: &Digest, batch: u64, t_tok: usize, d_lwe: usize, num_planes: usize,
+) -> Result<Vec<u64>, MlweSecurityError> {
+    validate_d_lwe_for_planes(d_lwe, num_planes)?;
+    Ok(expand_a_matrix(seed_a, batch, t_tok, d_lwe))
+}
+
 /// Public `A in Z_{Q_PT6}^{t_tok x d_lwe}` of batch `batch`.
 pub fn expand_a_matrix(seed_a: &Digest, batch: u64, t_tok: usize, d_lwe: usize) -> Vec<u64> {
     let mut a = vec![0u64; t_tok * d_lwe];
@@ -282,9 +334,18 @@ impl CompactMlweActCt {
     pub fn wan_upload_bytes(&self) -> usize { 32 + 8 + 6 * self.b_body.len() }
     pub fn wan_download_6p_bytes(&self, n: usize) -> usize { 6 * self.t_tok * n }
 
+    /// Checked version of [`Self::expand_planes_for_miner`] enforcing `(D_LWE, primes.len()) >= 128`-bit security.
+    pub fn try_expand_planes_for_miner(
+        &self, pad_multiple: usize, primes: &[Prime],
+    ) -> Result<(Vec<Vec<u8>>, Vec<i64>, usize), MlweSecurityError> {
+        validate_d_lwe_for_planes(D_LWE, primes.len())?;
+        Ok(self.expand_planes_for_miner(pad_multiple, primes))
+    }
+
     /// Zero-pads `b_body` (`T x K`) to `m_pad = ceil(T / pad_multiple) * pad_multiple` rows for `Dark-PoUW` mining.
     /// Returns the residue planes, the centered integer matrix (`|b| <= (Q_PT6 - 1) / 2`) and `m_pad`.
     pub fn expand_planes_for_miner(&self, pad_multiple: usize, primes: &[Prime]) -> (Vec<Vec<u8>>, Vec<i64>, usize) {
+        validate_d_lwe_for_planes(D_LWE, primes.len()).expect("D_LWE fails 128-bit security for plane count");
         debug_assert_eq!(&primes[..6].iter().map(|p| p.p).collect::<Vec<_>>()[..], &PRIMES6_PT);
         let m_pad = self.t_tok.div_ceil(pad_multiple) * pad_multiple;
         let len = m_pad * self.k;
@@ -495,5 +556,45 @@ mod tests {
         let ct = private.encrypt_3custodian_shares(&shares, t_tok, &SeedSource::OsEntropy).unwrap();
         let hits = attack(&ct).iter().zip(&x).filter(|(g, w)| g == w).count();
         assert!(hits <= 2, "an OS-entropy key leaked {hits} of {} entries to the label attacker", x.len());
+    }
+
+    /// `D_LWE` must be coupled to plane count for `>= 128`-bit one-corrupt security:
+    /// explicitly rejects `(2048, >= 6 planes)` as well as `(2560, >= 7 planes)` and `(3072, >= 9 planes)`.
+    #[test]
+    fn rejects_insecure_d_lwe_for_plane_count() {
+        // Explicit (2048, >= 6 planes) rejections (6 planes at d=2048 is 111.5 bits < 128).
+        for planes in 6..=10 {
+            let err = validate_d_lwe_for_planes(2048, planes).unwrap_err();
+            assert_eq!(err.d_lwe, 2048);
+            assert_eq!(err.num_planes, planes);
+            assert!(err.min_required_d_lwe >= 2560);
+            assert!(expand_a_matrix_for_planes(&[7u8; 32], 0, 1, 2048, planes).is_err());
+        }
+        // Higher-plane boundary rejections matching the certified Lean control rows.
+        assert_eq!(
+            validate_d_lwe_for_planes(2560, 7),
+            Err(MlweSecurityError { d_lwe: 2560, num_planes: 7, min_required_d_lwe: 3072 })
+        );
+        assert_eq!(
+            validate_d_lwe_for_planes(2560, 8),
+            Err(MlweSecurityError { d_lwe: 2560, num_planes: 8, min_required_d_lwe: 3584 })
+        );
+        assert_eq!(
+            validate_d_lwe_for_planes(3072, 9),
+            Err(MlweSecurityError { d_lwe: 3072, num_planes: 9, min_required_d_lwe: 4096 })
+        );
+        assert!(validate_d_lwe_for_planes(1536, 5).is_err());
+        assert!(validate_d_lwe_for_planes(2560, 0).is_err());
+
+        // Certified >= 128-bit configurations pass.
+        for &(d_lwe, planes) in &[(2048, 5), (2560, 5), (2560, 6), (3072, 7), (3584, 8), (4096, 9)] {
+            assert_eq!(validate_d_lwe_for_planes(d_lwe, planes), Ok(()), "({d_lwe}, {planes})");
+        }
+        // Expanding a CompactMlweActCt (D_LWE = 2560) into 7 planes is rejected while 6 planes succeeds.
+        let ct = CompactMlweActCt { t_tok: 1, k: 16, seed_a: [1u8; 32], batch: 0, b_body: vec![0u64; 16] };
+        let primes7 = crate::primes18()[..7].to_vec();
+        let primes6 = crate::primes18()[..6].to_vec();
+        assert!(ct.try_expand_planes_for_miner(16, &primes7).is_err());
+        assert!(ct.try_expand_planes_for_miner(16, &primes6).is_ok());
     }
 }
