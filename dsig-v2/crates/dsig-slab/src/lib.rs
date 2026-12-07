@@ -38,6 +38,7 @@
 #![deny(warnings)]
 
 pub mod binext_mul;
+pub mod blinded_port;
 pub mod channel;
 pub mod circuit;
 pub mod ext5;
@@ -75,8 +76,8 @@ pub use word_ops::{
     SimdWordAndProof, WordAndCo, WordAndProof, WordSystem,
 };
 pub use zk::{
-    Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkOpening, ZkProved, ZkSlabError, ZkSlabProver,
-    ZkSlabVerifier,
+    Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkCosetBaseFoldOpening, ZkOpening,
+    ZkPcsMode, ZkProved, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier,
 };
 /// Salted, hiding binary-table slab prover over [`dsig_binfield::zk_bitpcs`] and [`dsig_binfield::zk_pcs`].
 pub type HidingSlabProver = ZkSlabProver;

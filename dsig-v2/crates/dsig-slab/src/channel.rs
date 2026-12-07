@@ -34,14 +34,18 @@
 //!   prover RAM & work), followed by per-port degree-3 row sumcheck + `row_stride_vars`-round
 //!   degree-2 column sumcheck, emitting one [`Claim`] per active port and `0` claims for inactive
 //!   ports.
-//! * [`ChannelZkCo`] (hiding, [`ZkCoProver`] / [`ZkCoVerifier`]): packs all emit and receive ports
-//!   into ONE zero-knowledge [`bitz_gkr::prove_zk`] (`batch_vars = 2`) blinded by a committed random
-//!   factor `U = R_U(0, 0)`, followed by one masked degree-3 leaf sumcheck and one masked degree-2
-//!   linear sumcheck over [`ZkBits`], emitting ONE `Blinding::Table` [`ZkClaim`] without requiring
-//!   any extra per-segment blinding halves. In oblivious mode ([`ChannelZkCo::new_oblivious`]), every
-//!   port is fixed to its public `CondSClk` envelope (`row_vars_envelope`, never `num_rows == 0`),
-//!   disabled/untaken rows contribute factor `1`, and all witness/mask evaluations execute in
-//!   constant time with zero branches on `en == 0` or witness bits.
+//! * [`ChannelZkCo`] (hiding, [`ZkCoProver`] / [`ZkCoVerifier`]): folds all active emit and
+//!   receive ports of unequal depths `k_u <= n_max` in ONE zero-knowledge `OnePad_ν` ragged
+//!   grand-product GKR walk ([`bitz_gkr::prove_zk_from_layers`], `batch_vars = 2`, depth
+//!   `s_side + n_max`, `O(sum_u 2^{k_u} + 2^{s_side})` prover RAM and work with zero padded leaf
+//!   materialization), blinded by a committed random factor `U = R_U(0, 0)`, followed by one
+//!   ragged masked degree-3 leaf sumcheck (`OnePadBilinearOracle`) and one masked degree-2 linear
+//!   sumcheck over [`ZkBits`], emitting ONE `Blinding::Table` [`ZkClaim`] without requiring any
+//!   extra per-segment blinding halves. In oblivious mode ([`ChannelZkCo::new_oblivious`]), every
+//!   port is fixed to its public `CondSClk` bucket (`row_vars_envelope`, never `num_rows == 0`) so
+//!   private branch counts never leak through the public `OnePad_ν` pad weight `e_u`, disabled and
+//!   untaken rows contribute factor `1`, and all prover operations execute in constant time with
+//!   zero branches on `en == 0`, witness bits, or `== ONE`.
 
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
@@ -50,7 +54,8 @@ use dsig_field::Field;
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
 use dsig_ring_switch::bitz_gkr::{
-    self, ZkGkrMasks, ZkGrandProductProof, lde_mask_eval, zk_layer_degrees,
+    self, DenseOracle, LayerProdOracle, ZkGkrMasks, ZkGrandProductProof, fold_in_place_ct,
+    lde_mask_eval, pair_cubic, pair_cubic_right_one_ct, zk_layer_degrees,
 };
 
 use crate::layout::{Layout, SegId};
@@ -984,6 +989,17 @@ pub fn prove_ragged_grand_product(
 
 /// Verify a batched unequal-depth `OnePad_ν` grand-product GKR proof and return the unpadded
 /// nested per-port leaf claims `(rho_u, alpha_u)`.
+///
+/// # Soundness obligation on callers
+/// `proof.padded_leaf_evals` are prover-supplied evaluations at the shared GKR leaf challenge
+/// `rho`: this function checks their linear combination `sum_u eq(sigma, u) * padded_leaf_evals[u]`
+/// against the final GKR claim and strips each port's public `OnePad_ν` factor
+/// `e_u = eq(0^{n_max - k_u}, rho[..n_max - k_u])` to produce `(rho_u, alpha_u)`. Callers MUST
+/// discharge EVERY returned `(rho_u, alpha_u)` against the committed witness tables (in
+/// [`ChannelCo::verify`], this soundness obligation is discharged for every active emit and
+/// receive port by [`ChannelCo::verify_port_leaf`], which runs the per-port degree-3 row sumcheck
+/// and degree-2 column sumcheck into a committed [`Claim`]).
+#[must_use = "every returned (rho_u, alpha_u) discharges proof.padded_leaf_evals and must be verified against committed leaves"]
 pub fn verify_ragged_grand_product(
     depths: &[usize],
     outputs: &[BinExt],
@@ -1470,6 +1486,9 @@ impl CoVerifier for ChannelCo {
         all_prods.extend_from_slice(&emit_prods);
         all_prods.extend_from_slice(&recv_prods);
 
+        // Soundness of the prover-supplied `gkr.padded_leaf_evals` is discharged below: every
+        // returned `(rho_r, leaf_val)` claim is checked against its committed segment via
+        // `verify_port_leaf` (degree-3 row sumcheck + degree-2 column sumcheck -> `SlabVerifier` claim).
         let leaf_claims = verify_ragged_grand_product(&all_depths, &all_prods, LABEL_GKR, gkr, t)?;
         let (emit_leaf_claims, recv_leaf_claims) = leaf_claims.split_at(active_emit.len());
 
@@ -1485,60 +1504,498 @@ impl CoVerifier for ChannelCo {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Zero-knowledge coprocessor (`ChannelZkCo`)
+// Zero-knowledge coprocessor (`ChannelZkCo`) — `OnePad_ν` ragged multi-depth folding
 // ------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-struct PlacedPort {
+struct ZkRaggedPort {
     /// `0` = Emit, `1` = Recv.
     side: usize,
     /// Index into `self.emit` (if `side == 0`) or `self.recv` (if `side == 1`).
     port_idx: usize,
-    /// Aligned starting index (`>= 1`, multiple of `num_rows`) inside its batch.
-    base_idx: usize,
+    /// Port slot inside its side (`1..=M_side`; slot `0` is reserved for blinding factor `U`).
+    slot: usize,
     num_rows: usize,
     row_vars: usize,
 }
 
+/// Public `OnePad_ν` ragged geometry for [`ChannelZkCo`].
+///
+/// Each active emit port gets `(side = 0, slot = 1..=M_emit)`, each active recv port gets
+/// `(side = 1, slot = 1..=M_recv)`, and slot `0` on both sides holds the blinding factor
+/// `U = R_U(0, 0)` (depth `0`, `OnePad`-padded to `2^{n_max}`).
+///
+/// The virtual leaf table has coordinates `(r: n_max, slot: s_side, b0: 1, b1: 1)`, so:
+/// * `gkr_depth = s_side + n_max >= 1` (`s_side >= 1` whenever at least one port is active, even
+///   when `n_max == 0`);
+/// * the prover never materializes padded length-`2^{n_max}` leaf arrays — both GKR
+///   ([`OnePadZkLayerOracle`]) and the masked degree-3 leaf sumcheck ([`OnePadBilinearOracle`])
+///   run in `O(sum_u 2^{k_u} + 2^{s_side})` RAM and constant time with zero witness-dependent
+///   branches;
+/// * in oblivious mode, every `k_u = port.row_vars_envelope` is fixed by the public `CondSClk`
+///   bucket so `e_u = eq(z_node[k_u..n_max], 0)` depends strictly on public bucket geometry.
 #[derive(Clone, Debug)]
 struct ZkChannelPlan {
-    placed: Vec<PlacedPort>,
-    /// `0` when all ports are inactive; otherwise `>= 1` so `2^prod_vars >= 2`.
-    prod_vars: usize,
+    ports: Vec<ZkRaggedPort>,
+    /// `max_u k_u` across all active ports (`0` when all active ports have 1 row or none active).
+    n_max: usize,
+    /// Slot bits per side: `ceil(log2(max(M_emit, M_recv) + 1))` (`>= 1` when non-empty).
+    s_side: usize,
+    /// Total ZK GKR depth `s_side + n_max` (`0` when all ports are inactive, `>= 1` otherwise).
+    gkr_depth: usize,
+    /// Port-index bits in the Step-2 ragged leaf sumcheck: `ceil(log2(max(N, 2)))` (`>= 1`).
+    leaf_port_vars: usize,
 }
 
 impl ZkChannelPlan {
     fn build(emit: &[ChannelPort], recv: &[ChannelPort]) -> Self {
-        let mut placed = Vec::new();
-        let place_side = |ports: &[ChannelPort], side: usize, out: &mut Vec<PlacedPort>| -> usize {
-            let mut active: Vec<(usize, usize)> = ports
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| p.is_active())
-                .map(|(idx, p)| (p.num_rows, idx))
-                .collect();
-            active.sort_by_key(|&(n, idx)| (n, idx));
-            let mut cursor = 1usize; // index 0 reserved for blinding factor U = R_U(0, 0)
-            for (n, idx) in active {
-                let base = (cursor + n - 1) & !(n - 1);
-                out.push(PlacedPort {
-                    side,
-                    port_idx: idx,
-                    base_idx: base,
-                    num_rows: n,
-                    row_vars: n.trailing_zeros() as usize,
-                });
-                cursor = base + n;
+        let mut ports = Vec::new();
+        let mut n_emit = 0usize;
+        let mut n_recv = 0usize;
+        let mut n_max = 0usize;
+        for (idx, p) in emit.iter().enumerate() {
+            if p.is_active() {
+                n_emit += 1;
+                let k = p.row_vars();
+                n_max = n_max.max(k);
+                ports.push(ZkRaggedPort { side: 0, port_idx: idx, slot: n_emit, num_rows: p.num_rows, row_vars: k });
             }
-            cursor
-        };
-        let end_emit = place_side(emit, 0, &mut placed);
-        let end_recv = place_side(recv, 1, &mut placed);
-        if placed.is_empty() {
-            return Self { placed, prod_vars: 0 };
         }
-        let slots = end_emit.max(end_recv).max(2).next_power_of_two();
-        Self { placed, prod_vars: slots.trailing_zeros() as usize }
+        for (idx, p) in recv.iter().enumerate() {
+            if p.is_active() {
+                n_recv += 1;
+                let k = p.row_vars();
+                n_max = n_max.max(k);
+                ports.push(ZkRaggedPort { side: 1, port_idx: idx, slot: n_recv, num_rows: p.num_rows, row_vars: k });
+            }
+        }
+        if ports.is_empty() {
+            return Self { ports, n_max: 0, s_side: 0, gkr_depth: 0, leaf_port_vars: 0 };
+        }
+        let s_side = (n_emit.max(n_recv) + 1).max(2).next_power_of_two().trailing_zeros() as usize;
+        let leaf_port_vars = ports.len().max(2).next_power_of_two().trailing_zeros() as usize;
+        Self { ports, n_max, s_side, gkr_depth: s_side + n_max, leaf_port_vars }
+    }
+
+    #[inline]
+    fn leaf_vars(&self) -> usize {
+        self.n_max + self.leaf_port_vars + 1
+    }
+}
+
+/// Build an unpadded LSB-paired product tree for one port in constant time (`O(2^{k_u})` entries).
+/// `tree[0]` is the length-`2^{k_u}` leaf layer; `tree[k_u]` is `[port_prod]`.
+fn build_port_tree_ct(leaves: Vec<BinExt>) -> Vec<Vec<BinExt>> {
+    debug_assert!(leaves.len().is_power_of_two());
+    let k = leaves.len().trailing_zeros() as usize;
+    let mut tree = Vec::with_capacity(k + 1);
+    tree.push(leaves);
+    for _ in 0..k {
+        let prev = tree.last().expect("prev level");
+        let half = prev.len() / 2;
+        let mut next = Vec::with_capacity(half);
+        for j in 0..half {
+            next.push(prev[2 * j] * prev[2 * j + 1]);
+        }
+        tree.push(next);
+    }
+    tree
+}
+
+/// Per-slot state during the `d` node-binding rounds of a ragged `OnePad_ν` ZK GKR layer.
+enum RaggedSlotState {
+    /// Slot still has `rem_real >= 1` unpadded real node variables (`len = 2^{rem_real}`),
+    /// with `j_hi != 0` entries identically `(1, 1)` (weight `1 ^ suf_zero[m_u]`).
+    Real { sel: usize, m_u: usize, rem_real: usize, e_real: Vec<BinExt>, a: Vec<BinExt>, b: Vec<BinExt> },
+    /// Slot has folded all real variables down to `(a_cur, b_cur)` at `j_rem = 0`, while all
+    /// `j_rem >= 1` entries are structurally `(1, 1)`.
+    Pad { sel: usize, a_cur: BinExt, b_cur: BinExt },
+}
+
+/// Constant-time [`LayerProdOracle`] implementing one layer of a ragged `OnePad_ν` ZK GKR walk.
+///
+/// * For top selector layers (`m = 1..=s_side`) and the first node layer (`d = 0`), uses
+///   [`DenseOracle::new_ct`] over the compact `4 * 2^{s_side}` selector table.
+/// * For node layers `d = 1..n_max` (`m = s_side + 1 + d`), folds each active port's unpadded
+///   `2^{m_u}` real prefix in-place without materializing `2^d`-length `ONE`-padded arrays,
+///   transitions to [`DenseOracle::new_ct`] of size `4 * 2^{s_side}` once all `d` node rounds are
+///   bound, and runs the remaining `s_side + 2` selector rounds (including the degree-5 final
+///   round) through `DenseOracle`.
+enum OnePadZkLayerOracle {
+    Dense(DenseOracle),
+    Ragged {
+        vars: usize,
+        d: usize,
+        r_idx: usize,
+        z_node: Vec<BinExt>,
+        suf_zero: Vec<BinExt>,
+        eq_sel: Vec<BinExt>,
+        w_dummy: BinExt,
+        eq_prefix: BinExt,
+        slots: Vec<RaggedSlotState>,
+    },
+}
+
+impl OnePadZkLayerOracle {
+    /// Construct layer `m = s_side + 1 + d` (`d in 0..n_max`, `t = n_max - 1 - d`) directly from
+    /// unpadded per-port product trees `port_trees[u]` and blinding factor `u_val`.
+    fn for_node_layer(
+        plan: &ZkChannelPlan,
+        d: usize,
+        point: &[BinExt],
+        u_val: BinExt,
+        port_trees: &[Vec<Vec<BinExt>>],
+    ) -> Self {
+        let s_side = plan.s_side;
+        let n_max = plan.n_max;
+        let t = n_max - 1 - d;
+        debug_assert_eq!(point.len(), d + s_side + 2);
+        let z_node = &point[..d];
+        let eq_sel = eq_table(&point[d..]);
+        let num_sel = eq_sel.len();
+        debug_assert_eq!(num_sel, 4usize << s_side);
+
+        if d == 0 {
+            let mut a_sel = vec![BinExt::ONE; num_sel];
+            let mut b_sel = vec![BinExt::ONE; num_sel];
+            a_sel[0] = u_val;
+            a_sel[1usize << s_side] = u_val;
+            for (u, p) in plan.ports.iter().enumerate() {
+                let sel = (p.side << s_side) | p.slot;
+                if t < p.row_vars {
+                    let level = &port_trees[u][t];
+                    debug_assert_eq!(level.len(), 2);
+                    a_sel[sel] = level[0];
+                    b_sel[sel] = level[1];
+                } else {
+                    a_sel[sel] = port_trees[u][p.row_vars][0];
+                }
+            }
+            return Self::Dense(DenseOracle::new_ct(eq_sel, a_sel, b_sel));
+        }
+
+        let mut suf_zero = vec![BinExt::ONE; d + 1];
+        for i in (0..d).rev() {
+            suf_zero[i] = (BinExt::ONE ^ z_node[i]) * suf_zero[i + 1];
+        }
+
+        // Cache `eq_table(&z_node[..m])` per distinct `m_u` encountered.
+        let mut eq_node_cache: Vec<Option<Vec<BinExt>>> = vec![None; d + 1];
+        let mut slots = Vec::with_capacity(plan.ports.len() + 2);
+        let mut tracked_sel_sum = eq_sel[0] ^ eq_sel[1usize << s_side];
+        slots.push(RaggedSlotState::Pad { sel: 0, a_cur: u_val, b_cur: BinExt::ONE });
+        slots.push(RaggedSlotState::Pad { sel: 1usize << s_side, a_cur: u_val, b_cur: BinExt::ONE });
+
+        for (u, p) in plan.ports.iter().enumerate() {
+            let sel = (p.side << s_side) | p.slot;
+            tracked_sel_sum ^= eq_sel[sel];
+            if t < p.row_vars {
+                let m_u = p.row_vars - t - 1;
+                debug_assert!(m_u <= d);
+                let level = &port_trees[u][t];
+                debug_assert_eq!(level.len(), 2usize << m_u);
+                if m_u == 0 {
+                    slots.push(RaggedSlotState::Pad { sel, a_cur: level[0], b_cur: level[1] });
+                } else {
+                    let eq_m = eq_node_cache[m_u].get_or_insert_with(|| eq_table(&z_node[..m_u]));
+                    let scale = eq_sel[sel] * suf_zero[m_u];
+                    let e_real: Vec<BinExt> = eq_m.iter().map(|&v| scale * v).collect();
+                    let len = 1usize << m_u;
+                    let mut a = Vec::with_capacity(len);
+                    let mut b = Vec::with_capacity(len);
+                    for j in 0..len {
+                        a.push(level[2 * j]);
+                        b.push(level[2 * j + 1]);
+                    }
+                    slots.push(RaggedSlotState::Real { sel, m_u, rem_real: m_u, e_real, a, b });
+                }
+            } else {
+                let prod = port_trees[u][p.row_vars][0];
+                slots.push(RaggedSlotState::Pad { sel, a_cur: prod, b_cur: BinExt::ONE });
+            }
+        }
+
+        // `sum_{all sel} eq_sel[sel] == 1` in char 2, so `1 ^ tracked_sel_sum` is the exact
+        // total `eq_sel` weight of all untracked (structurally `(1, 1)`) selector slots.
+        let w_dummy = BinExt::ONE ^ tracked_sel_sum;
+        Self::Ragged {
+            vars: d + s_side + 2,
+            d,
+            r_idx: 0,
+            z_node: z_node.to_vec(),
+            suf_zero,
+            eq_sel,
+            w_dummy,
+            eq_prefix: BinExt::ONE,
+            slots,
+        }
+    }
+}
+
+impl LayerProdOracle for OnePadZkLayerOracle {
+    fn vars(&self) -> usize {
+        match self {
+            Self::Dense(dense) => dense.vars(),
+            Self::Ragged { vars, .. } => *vars,
+        }
+    }
+
+    fn round_cubic(&mut self) -> [BinExt; 4] {
+        match self {
+            Self::Dense(dense) => dense.round_cubic(),
+            Self::Ragged { r_idx, z_node, suf_zero, eq_sel, w_dummy, eq_prefix, slots, .. } => {
+                let z_cur = z_node[*r_idx];
+                let one_z = BinExt::ONE ^ z_cur;
+                let suf_next = suf_zero[*r_idx + 1];
+                let one_suf_next = BinExt::ONE ^ suf_next;
+
+                let mut acc = [BinExt::ZERO; 4];
+                let mut pad_sel_weight = *w_dummy;
+
+                for slot in slots.iter() {
+                    match slot {
+                        RaggedSlotState::Real { sel, m_u, e_real, a, b, .. } => {
+                            let half = e_real.len() / 2;
+                            for j in 0..half {
+                                let p = pair_cubic(
+                                    e_real[2 * j],
+                                    e_real[2 * j + 1],
+                                    a[2 * j],
+                                    a[2 * j + 1],
+                                    b[2 * j],
+                                    b[2 * j + 1],
+                                );
+                                acc[0] ^= p[0];
+                                acc[1] ^= p[1];
+                                acc[2] ^= p[2];
+                                acc[3] ^= p[3];
+                            }
+                            pad_sel_weight ^= eq_sel[*sel] * (BinExt::ONE ^ suf_zero[*m_u]);
+                        }
+                        RaggedSlotState::Pad { sel, a_cur, b_cur } => {
+                            let base = *eq_prefix * eq_sel[*sel] * suf_next;
+                            let p = pair_cubic_right_one_ct(base * one_z, base * z_cur, *a_cur, *b_cur);
+                            acc[0] ^= p[0];
+                            acc[1] ^= p[1];
+                            acc[2] ^= p[2];
+                            acc[3] ^= p[3];
+                            pad_sel_weight ^= eq_sel[*sel] * one_suf_next;
+                        }
+                    }
+                }
+
+                let pad_total = *eq_prefix * pad_sel_weight;
+                acc[0] ^= pad_total * one_z;
+                acc[1] ^= pad_total * z_cur;
+                acc
+            }
+        }
+    }
+
+    fn bind(&mut self, r: BinExt) {
+        let transition_dense = match self {
+            Self::Dense(dense) => {
+                dense.bind(r);
+                None
+            }
+            Self::Ragged { d, r_idx, z_node, eq_sel, eq_prefix, slots, .. } => {
+                let z_cur = z_node[*r_idx];
+                *eq_prefix *= bitz_gkr::eq1(z_cur, r);
+                for slot in slots.iter_mut() {
+                    match slot {
+                        RaggedSlotState::Real { sel, rem_real, e_real, a, b, .. } => {
+                            fold_in_place_ct(e_real, r);
+                            fold_in_place_ct(a, r);
+                            fold_in_place_ct(b, r);
+                            *rem_real -= 1;
+                            if *rem_real == 0 {
+                                *slot = RaggedSlotState::Pad { sel: *sel, a_cur: a[0], b_cur: b[0] };
+                            }
+                        }
+                        RaggedSlotState::Pad { a_cur, b_cur, .. } => {
+                            *a_cur ^= r * (*a_cur ^ BinExt::ONE);
+                            *b_cur ^= r * (*b_cur ^ BinExt::ONE);
+                        }
+                    }
+                }
+                *r_idx += 1;
+                if *r_idx == *d {
+                    let num_sel = eq_sel.len();
+                    let e_next: Vec<BinExt> = eq_sel.iter().map(|&v| *eq_prefix * v).collect();
+                    let mut a_sel = vec![BinExt::ONE; num_sel];
+                    let mut b_sel = vec![BinExt::ONE; num_sel];
+                    for slot in slots.iter() {
+                        match *slot {
+                            RaggedSlotState::Pad { sel, a_cur, b_cur } => {
+                                a_sel[sel] = a_cur;
+                                b_sel[sel] = b_cur;
+                            }
+                            RaggedSlotState::Real { .. } => {
+                                unreachable!("every real prefix satisfies m_u <= d");
+                            }
+                        }
+                    }
+                    Some(DenseOracle::new_ct(e_next, a_sel, b_sel))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(dense) = transition_dense {
+            *self = Self::Dense(dense);
+        }
+    }
+
+    fn last_round_pairs(&self) -> ([BinExt; 2], [BinExt; 2], [BinExt; 2]) {
+        match self {
+            Self::Dense(dense) => dense.last_round_pairs(),
+            Self::Ragged { .. } => unreachable!("final round always executes inside selector DenseOracle"),
+        }
+    }
+
+    fn final_children(&self) -> [BinExt; 2] {
+        match self {
+            Self::Dense(dense) => dense.final_children(),
+            Self::Ragged { .. } => unreachable!("final_children always executes inside selector DenseOracle"),
+        }
+    }
+}
+
+/// Constant-time ragged degree-3 sumcheck oracle for Step 2 over `(r: n_max, u: leaf_port_vars, rb: 1)`.
+///
+/// Stores only `O(sum_u 2^{k_u})` unpadded per-port `(e, a, b)` arrays during the first `n_max`
+/// row-folding rounds (zero-padded structurally for `r >= 2^{k_u}`), then materializes a compact
+/// `2 << leaf_port_vars` [`BilinearOracle`] for the final `leaf_port_vars + 1` selector rounds.
+struct OnePadBilinearOracle {
+    n_max: usize,
+    leaf_port_vars: usize,
+    round: usize,
+    ports: Vec<(usize, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>)>,
+    /// `rb = 1, u = 0, r = 0` blinding entry `(e = 1, a = r_q, b = 1)` scaled by `(1 ^ r_i)`.
+    rb1_u0: [BinExt; 3],
+    /// `rb = 1, u = 1, r = 0` blinding entry `(a = r_en, b = r_t)` scaled by `(1 ^ r_i)` (`e = 0`).
+    rb1_u1: [BinExt; 2],
+    dense: Option<BilinearOracle>,
+}
+
+impl OnePadBilinearOracle {
+    fn new(
+        n_max: usize,
+        leaf_port_vars: usize,
+        ports: Vec<(usize, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>)>,
+        r_q: BinExt,
+        r_en: BinExt,
+        r_t: BinExt,
+    ) -> Self {
+        let mut oracle = Self {
+            n_max,
+            leaf_port_vars,
+            round: 0,
+            ports,
+            rb1_u0: [BinExt::ONE, r_q, BinExt::ONE],
+            rb1_u1: [r_en, r_t],
+            dense: None,
+        };
+        if n_max == 0 {
+            oracle.materialize_dense();
+        }
+        oracle
+    }
+
+    fn materialize_dense(&mut self) {
+        let half = 1usize << self.leaf_port_vars;
+        let len = half << 1;
+        let mut e = vec![BinExt::ZERO; len];
+        let mut a = vec![BinExt::ZERO; len];
+        let mut b = vec![BinExt::ZERO; len];
+        for (u, (_, eu, au, bu)) in self.ports.iter().enumerate() {
+            debug_assert_eq!((eu.len(), au.len(), bu.len()), (1, 1, 1));
+            e[u] = eu[0];
+            a[u] = au[0];
+            b[u] = bu[0];
+        }
+        // `rb = 1`: `(u = 0, r = 0)` blinds `q_hat`; `(u = 1, r = 0)` blinds `[v_a, v_b]`.
+        e[half] = self.rb1_u0[0];
+        a[half] = self.rb1_u0[1];
+        b[half] = self.rb1_u0[2];
+        a[half + 1] = self.rb1_u1[0];
+        b[half + 1] = self.rb1_u1[1];
+        self.ports.clear();
+        self.dense = Some(BilinearOracle { e, a, b, constant_time: true });
+    }
+
+    fn finals(&self) -> [BinExt; 2] {
+        let dense = self.dense.as_ref().expect("dense finalized");
+        [dense.a[0], dense.b[0]]
+    }
+}
+
+impl RoundOracle for OnePadBilinearOracle {
+    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
+        debug_assert_eq!(degree, 3);
+        if let Some(dense) = &mut self.dense {
+            return dense.round_evals(degree);
+        }
+        let x2 = BinExt::domain_node(2);
+        let x3 = BinExt::domain_node(3);
+        let ox2 = BinExt::ONE ^ x2;
+        let ox3 = BinExt::ONE ^ x3;
+        let ox2_cube = ox2 * ox2 * ox2;
+        let ox3_cube = ox3 * ox3 * ox3;
+
+        let (mut s0, mut s1, mut s2, mut s3) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+        let mut zero_pad_sum = self.rb1_u0[0] * self.rb1_u0[1] * self.rb1_u0[2];
+
+        for (k_u, eu, au, bu) in &self.ports {
+            if self.round < *k_u {
+                let half = eu.len() / 2;
+                for j in 0..half {
+                    let (e0, e1) = (eu[2 * j], eu[2 * j + 1]);
+                    let (a0, a1) = (au[2 * j], au[2 * j + 1]);
+                    let (b0, b1) = (bu[2 * j], bu[2 * j + 1]);
+                    s0 ^= e0 * a0 * b0;
+                    s1 ^= e1 * a1 * b1;
+                    let (de, da, db) = (e0 ^ e1, a0 ^ a1, b0 ^ b1);
+                    s2 ^= (e0 ^ (x2 * de)) * (a0 ^ (x2 * da)) * (b0 ^ (x2 * db));
+                    s3 ^= (e0 ^ (x3 * de)) * (a0 ^ (x3 * da)) * (b0 ^ (x3 * db));
+                }
+            } else {
+                zero_pad_sum ^= eu[0] * au[0] * bu[0];
+            }
+        }
+
+        s0 ^= zero_pad_sum;
+        s2 ^= zero_pad_sum * ox2_cube;
+        s3 ^= zero_pad_sum * ox3_cube;
+        vec![s0, s1, s2, s3]
+    }
+
+    fn bind(&mut self, r: BinExt) {
+        if let Some(dense) = &mut self.dense {
+            dense.bind(r);
+            return;
+        }
+        let one_r = BinExt::ONE ^ r;
+        for (k_u, eu, au, bu) in &mut self.ports {
+            if self.round < *k_u {
+                *eu = fold_ct(eu, r);
+                *au = fold_ct(au, r);
+                *bu = fold_ct(bu, r);
+            } else {
+                eu[0] *= one_r;
+                au[0] *= one_r;
+                bu[0] *= one_r;
+            }
+        }
+        self.rb1_u0[0] *= one_r;
+        self.rb1_u0[1] *= one_r;
+        self.rb1_u0[2] *= one_r;
+        self.rb1_u1[0] *= one_r;
+        self.rb1_u1[1] *= one_r;
+        self.round += 1;
+        if self.round == self.n_max {
+            self.materialize_dense();
+        }
     }
 }
 
@@ -1754,13 +2211,13 @@ impl RoundOracle for ChannelLinearOracle<'_> {
 pub struct ChannelZkActiveProof {
     /// Blinded grand-product output `o_blind = U * P_emit = U * P_recv` (`!= 0`).
     pub o_blind: BinExt,
-    /// Zero-knowledge GKR over the 4-batch (`Emit, Recv, 1, 1`) grand product.
+    /// Zero-knowledge `OnePad_ν` ragged GKR over the 4-batch (`Emit, Recv, 1, 1`) grand product.
     pub gkr: ZkGrandProductProof,
-    /// First-coordinate mask splits `e_0` for the `prod_vars` GKR LDE masks.
+    /// First-coordinate mask splits `e_0` for the `gkr_depth = s_side + n_max` GKR LDE masks.
     pub gkr_lde_splits: Vec<BinExt>,
     /// Masked degree-3 leaf sum `q_hat = Q_all ^ R_Q(0, 0)`.
     pub q_hat: BinExt,
-    /// Masked degree-3 leaf sumcheck over `(idx: prod_vars, side: 1, rb: 1)`.
+    /// Masked degree-3 ragged leaf sumcheck over `(r: n_max, u: leaf_port_vars, rb: 1)`.
     pub leaf_sc: ZkSumcheckProof,
     /// Masked final evaluations `[v_a, v_b]` of the degree-3 leaf sumcheck.
     pub leaf_finals: [BinExt; 2],
@@ -1841,7 +2298,7 @@ impl ChannelZkCo {
         self.oblivious
     }
 
-    fn port(&self, p: &PlacedPort) -> &ChannelPort {
+    fn port(&self, p: &ZkRaggedPort) -> &ChannelPort {
         if p.side == 0 { &self.emit[p.port_idx] } else { &self.recv[p.port_idx] }
     }
 
@@ -1869,70 +2326,67 @@ impl ChannelZkCo {
 
     fn plan_mask_degrees(&self, layout: &Layout) -> Vec<Vec<usize>> {
         let plan = ZkChannelPlan::build(&self.emit, &self.recv);
-        if plan.placed.is_empty() {
+        if plan.ports.is_empty() {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(2 * plan.prod_vars + 6);
-        for m in 1..=plan.prod_vars {
+        let mut out = Vec::with_capacity(2 * plan.gkr_depth + 6);
+        for m in 1..=plan.gkr_depth {
             out.push(zk_layer_degrees(2, m));
         }
-        for _ in 0..plan.prod_vars {
+        for _ in 0..plan.gkr_depth {
             out.push(vec![1, 1]);
         }
         for _ in 0..4 {
             out.push(vec![1, 1]);
         }
-        out.push(vec![3; plan.prod_vars + 2]);
+        out.push(vec![3; plan.leaf_vars()]);
         out.push(vec![2; layout.bit_vars() + 1]);
         out
     }
 
-    fn eval_active_const(plan: &ZkChannelPlan, z_l_idx: &[BinExt], z_l_side: BinExt) -> BinExt {
+    fn eval_active_const(plan: &ZkChannelPlan, z_l_r: &[BinExt], z_l_u: &[BinExt]) -> BinExt {
         let mut acc = BinExt::ZERO;
-        for p in &plan.placed {
-            let side_w = eq1(z_l_side, p.side == 1);
-            let hi_w = eq_at_index(&z_l_idx[p.row_vars..], p.base_idx >> p.row_vars);
-            acc ^= side_w * hi_w;
+        for (u, p) in plan.ports.iter().enumerate() {
+            acc ^= eq_at_index(z_l_u, u) * eq_at_index(&z_l_r[p.row_vars..plan.n_max], 0);
         }
         acc
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_e_at_leaf(
         plan: &ZkChannelPlan,
-        z_idx: &[BinExt],
+        z_node: &[BinExt],
+        z_slot: &[BinExt],
         z_b0: BinExt,
         z_b1: BinExt,
-        z_l_idx: &[BinExt],
-        z_l_side: BinExt,
+        z_l_r: &[BinExt],
+        z_l_u: &[BinExt],
         z_l_rb: BinExt,
     ) -> BinExt {
-        let mut dot0 = BinExt::ZERO;
-        let mut dot1 = BinExt::ZERO;
-        for p in &plan.placed {
-            let hi = p.base_idx >> p.row_vars;
-            let term = eq_at_index(&z_idx[p.row_vars..], hi)
-                * eq_at_index(&z_l_idx[p.row_vars..], hi)
-                * eq_eval(&z_idx[..p.row_vars], &z_l_idx[..p.row_vars]);
-            if p.side == 0 {
-                dot0 ^= term;
-            } else {
-                dot1 ^= term;
-            }
+        let mut dot = BinExt::ZERO;
+        for (u, p) in plan.ports.iter().enumerate() {
+            let e_u = eq_at_index(&z_node[p.row_vars..plan.n_max], 0);
+            let term = eq_at_index(z_l_u, u)
+                * eq1(z_b0, p.side == 1)
+                * eq_at_index(z_slot, p.slot)
+                * e_u
+                * eq_at_index(&z_l_r[p.row_vars..plan.n_max], 0)
+                * eq_eval(&z_node[..p.row_vars], &z_l_r[..p.row_vars]);
+            dot ^= term;
         }
-        let data_part = (BinExt::ONE ^ z_l_rb)
-            * (BinExt::ONE ^ z_b1)
-            * ((eq1(z_b0, false) * eq1(z_l_side, false) * dot0) ^ (eq1(z_b0, true) * eq1(z_l_side, true) * dot1));
-        let blind_part = z_l_rb * (BinExt::ONE ^ z_l_side) * eq_at_index(z_l_idx, 0);
+        let data_part = (BinExt::ONE ^ z_l_rb) * (BinExt::ONE ^ z_b1) * dot;
+        let blind_part = z_l_rb * eq_at_index(z_l_u, 0) * eq_at_index(z_l_r, 0);
         data_part ^ blind_part
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_data_weight(
         &self,
         plan: &ZkChannelPlan,
         layout: &Layout,
         alpha_pows: &[BinExt],
-        z_l_idx: &[BinExt],
-        z_l_side: BinExt,
+        z_l_r: &[BinExt],
+        z_l_u: &[BinExt],
         z_l_rb: BinExt,
         beta: BinExt,
         rho_data: &[BinExt],
@@ -1940,15 +2394,15 @@ impl ChannelZkCo {
         let data_vars = layout.bit_vars();
         let scale_0 = BinExt::ONE ^ z_l_rb;
         let mut acc = BinExt::ZERO;
-        for p in &plan.placed {
+        for (u, p) in plan.ports.iter().enumerate() {
             let port = self.port(p);
             let seg = layout.segment(port.seg);
-            let c_p = scale_0 * eq1(z_l_side, p.side == 1) * eq_at_index(&z_l_idx[p.row_vars..], p.base_idx >> p.row_vars);
+            let c_u = scale_0 * eq_at_index(z_l_u, u) * eq_at_index(&z_l_r[p.row_vars..plan.n_max], 0);
             let seg_hi = eq_at_index(&rho_data[seg.vars..data_vars], seg.offset >> seg.vars);
             let pad_hi = eq_at_index(&rho_data[port.row_stride_vars + p.row_vars..seg.vars], 0);
-            let row_w = eq_eval(&z_l_idx[..p.row_vars], &rho_data[port.row_stride_vars..port.row_stride_vars + p.row_vars]);
+            let row_w = eq_eval(&z_l_r[..p.row_vars], &rho_data[port.row_stride_vars..port.row_stride_vars + p.row_vars]);
             let col_w = eval_col_weight(&rho_data[..port.row_stride_vars], beta, alpha_pows, port);
-            acc ^= c_p * seg_hi * pad_hi * row_w * col_w;
+            acc ^= c_u * seg_hi * pad_hi * row_w * col_w;
         }
         beta * acc
     }
@@ -1971,20 +2425,20 @@ impl ZkCoProver for ChannelZkCo {
     ) -> Result<ZkProved<ChannelZkProof>, ChannelError> {
         let plan = ZkChannelPlan::build(&self.emit, &self.recv);
         let (alpha_pows, gamma) = self.bind(table.layout, t)?;
-        if plan.placed.is_empty() {
+        if plan.ports.is_empty() {
             if !masks.is_empty() {
                 return Err(ChannelError::ProofShape);
             }
             return Ok((ChannelZkProof { active: None }, Vec::new(), Vec::new()));
         }
 
-        let prod_vars = plan.prod_vars;
-        let want_masks = 2 * prod_vars + 6;
+        let gkr_depth = plan.gkr_depth;
+        let want_masks = 2 * gkr_depth + 6;
         if masks.len() != want_masks {
             return Err(ChannelError::ProofShape);
         }
-        let (gkr_sc_masks, rest) = masks.split_at(prod_vars);
-        let (gkr_lde_masks, rest) = rest.split_at(prod_vars);
+        let (gkr_sc_masks, rest) = masks.split_at(gkr_depth);
+        let (gkr_lde_masks, rest) = rest.split_at(gkr_depth);
         let (extra_lde_masks, rest) = rest.split_at(4);
         let leaf_sc_mask = &rest[0];
         let linear_sc_mask = &rest[1];
@@ -2004,26 +2458,27 @@ impl ZkCoProver for ChannelZkCo {
         let r_en = lde_mask_eval(extra_abcs[2], BinExt::ZERO, BinExt::ZERO);
         let r_t = lde_mask_eval(extra_abcs[3], BinExt::ZERO, BinExt::ZERO);
 
-        // Step 1: Populate the 4-batch leaf table and run ONE zero-knowledge GKR.
-        let slots = 1usize << prod_vars;
-        let mut leaves = vec![BinExt::ONE; 4 * slots];
-        leaves[0] = u_val;
-        leaves[slots] = u_val;
+        // Step 1: Build unpadded per-port product trees (`O(sum_u 2^{k_u})`) and compact top
+        // selector layers (`O(2^{s_side})`), then run ONE zero-knowledge `OnePad_ν` ragged GKR.
+        let mut port_rows: Vec<(Vec<u64>, Vec<BinExt>)> = Vec::with_capacity(plan.ports.len());
+        let mut port_trees: Vec<Vec<Vec<BinExt>>> = Vec::with_capacity(plan.ports.len());
+        let mut port_prods_table = vec![BinExt::ONE; 4usize << plan.s_side];
+        port_prods_table[0] = u_val;
+        port_prods_table[1usize << plan.s_side] = u_val;
 
-        let mut port_rows: Vec<(Vec<u64>, Vec<BinExt>)> = Vec::with_capacity(plan.placed.len());
         let mut emit_prod = BinExt::ONE;
         let mut recv_prod = BinExt::ONE;
-        for p in &plan.placed {
+        for p in &plan.ports {
             let port = self.port(p);
             let seg_words = &table.data_words[table.layout.word_range(port.seg)];
             let (ens, ts, p_leaves, prod) = eval_port_rows_ct(port, seg_words, &alpha_pows, gamma);
-            let batch_base = (p.side << prod_vars) + p.base_idx;
-            leaves[batch_base..batch_base + p.num_rows].copy_from_slice(&p_leaves);
+            port_prods_table[(p.side << plan.s_side) | p.slot] = prod;
             if p.side == 0 {
                 emit_prod *= prod;
             } else {
                 recv_prod *= prod;
             }
+            port_trees.push(build_port_tree_ct(p_leaves));
             port_rows.push((ens, ts));
         }
 
@@ -2036,64 +2491,98 @@ impl ZkCoProver for ChannelZkCo {
         }
         t.absorb_ext(LABEL_ZK_OUT, &[o_blind]);
 
+        // Precompute the `s_side` top selector levels from `port_prods_table` (constant-time).
+        let mut top_layers: Vec<Vec<BinExt>> = Vec::with_capacity(plan.s_side);
+        top_layers.push(port_prods_table);
+        for _ in 1..plan.s_side {
+            let prev = top_layers.last().expect("top layer");
+            let half = prev.len() / 2;
+            let mut next = Vec::with_capacity(half);
+            for j in 0..half {
+                next.push(prev[2 * j] * prev[2 * j + 1]);
+            }
+            top_layers.push(next);
+        }
+
         let outputs = vec![o_blind, o_blind, BinExt::ONE, BinExt::ONE];
         let mut tv_gkr = t.clone();
-        let (_, gkr_proof, gkr_leaf) =
-            bitz_gkr::prove_zk(leaves, Some(outputs.clone()), 2, prod_vars, &gkr_masks, LABEL_ZK_GKR, t);
+        let (_, gkr_proof, gkr_leaf) = bitz_gkr::prove_zk_from_layers(
+            outputs.clone(),
+            2,
+            gkr_depth,
+            &gkr_masks,
+            LABEL_ZK_GKR,
+            t,
+            |m, point| {
+                if m <= plan.s_side {
+                    let level = &top_layers[plan.s_side - m];
+                    let half = level.len() / 2;
+                    let mut a = Vec::with_capacity(half);
+                    let mut b = Vec::with_capacity(half);
+                    for j in 0..half {
+                        a.push(level[2 * j]);
+                        b.push(level[2 * j + 1]);
+                    }
+                    OnePadZkLayerOracle::Dense(DenseOracle::new_ct(eq_table(point), a, b))
+                } else {
+                    let d = m - plan.s_side - 1;
+                    OnePadZkLayerOracle::for_node_layer(&plan, d, point, u_val, &port_trees)
+                }
+            },
+        );
         let (_, gkr_q) =
-            bitz_gkr::verify_zk(&outputs, 2, prod_vars, LABEL_ZK_GKR, &gkr_proof, &mut tv_gkr).ok_or(ChannelError::Gkr)?;
+            bitz_gkr::verify_zk(&outputs, 2, gkr_depth, LABEL_ZK_GKR, &gkr_proof, &mut tv_gkr)
+                .ok_or(ChannelError::Gkr)?;
 
-        // Step 2: Masked degree-3 leaf sumcheck over `(idx: prod_vars, side: 1, rb: 1)`.
-        let z_idx = &gkr_leaf.point[..prod_vars];
-        let z_b0 = gkr_leaf.point[prod_vars];
-        let z_b1 = gkr_leaf.point[prod_vars + 1];
-        let eq_z_idx = eq_table(z_idx);
+        // Step 2: Constant-time ragged masked degree-3 leaf sumcheck over
+        // `(r: n_max, u: leaf_port_vars, rb: 1)` in `O(sum_u 2^{k_u})` memory.
+        let z_node = &gkr_leaf.point[..plan.n_max];
+        let z_slot = &gkr_leaf.point[plan.n_max..gkr_depth];
+        let z_b0 = gkr_leaf.point[gkr_depth];
+        let z_b1 = gkr_leaf.point[gkr_depth + 1];
         let g1 = gamma ^ BinExt::ONE;
 
-        let leaf_vars = prod_vars + 2;
-        let leaf_size = 1usize << leaf_vars;
-        let leaf_half = leaf_size / 2;
-        let mut e_vec = vec![BinExt::ZERO; leaf_size];
-        let mut a_vec = vec![BinExt::ZERO; leaf_size];
-        let mut b_vec = vec![BinExt::ZERO; leaf_size];
+        let mut eq_node_cache: Vec<Option<Vec<BinExt>>> = vec![None; plan.n_max + 1];
+        let mut ragged_leaf_ports = Vec::with_capacity(plan.ports.len());
         let mut q_all = BinExt::ZERO;
 
-        for (p, (ens, ts)) in plan.placed.iter().zip(port_rows.iter()) {
-            let side_scale = (BinExt::ONE ^ z_b1) * eq1(z_b0, p.side == 1);
-            let side_off = p.side << prod_vars;
+        for (p, (ens, ts)) in plan.ports.iter().zip(port_rows.iter()) {
+            let e_u = eq_at_index(&z_node[p.row_vars..plan.n_max], 0);
+            let port_scale = (BinExt::ONE ^ z_b1) * eq1(z_b0, p.side == 1) * eq_at_index(z_slot, p.slot) * e_u;
+            let eq_k = eq_node_cache[p.row_vars].get_or_insert_with(|| eq_table(&z_node[..p.row_vars]));
+            let mut e_vec = Vec::with_capacity(p.num_rows);
+            let mut a_vec = Vec::with_capacity(p.num_rows);
+            let mut b_vec = Vec::with_capacity(p.num_rows);
             for r in 0..p.num_rows {
-                let idx = p.base_idx + r;
-                let pos = side_off | idx;
-                let e_val = side_scale * eq_z_idx[idx];
+                let e_val = port_scale * eq_k[r];
                 let en_bit = ens[r];
                 let a_val = ct_mask_ext(en_bit, BinExt::ONE);
                 let b_val = g1 ^ ts[r];
-                e_vec[pos] = e_val;
-                a_vec[pos] = a_val;
-                b_vec[pos] = b_val;
+                e_vec.push(e_val);
+                a_vec.push(a_val);
+                b_vec.push(b_val);
                 q_all ^= ct_mask_ext(en_bit, e_val * b_val);
             }
+            ragged_leaf_ports.push((p.row_vars, e_vec, a_vec, b_vec));
         }
-        // `rb = 1`: `(idx = 0, side = 0)` blinds `q_hat`; `(idx = 1, side = 0)` blinds `[v_a, v_b]`.
-        e_vec[leaf_half] = BinExt::ONE;
-        a_vec[leaf_half] = r_q;
-        b_vec[leaf_half] = BinExt::ONE;
-        a_vec[leaf_half + 1] = r_en;
-        b_vec[leaf_half + 1] = r_t;
 
         let q_hat = q_all ^ r_q;
         t.absorb_ext(LABEL_ZK_QHAT, &[q_hat]);
 
-        let mut leaf_oracle = BilinearOracle { e: e_vec, a: a_vec, b: b_vec, constant_time: true };
-        let leaf_deg = vec![3; leaf_vars];
+        let mut leaf_oracle =
+            OnePadBilinearOracle::new(plan.n_max, plan.leaf_port_vars, ragged_leaf_ports, r_q, r_en, r_t);
+        let leaf_deg = vec![3; plan.leaf_vars()];
         let (leaf_sc, z_leaf) = zk_sumcheck::prove(q_hat, &mut leaf_oracle, &leaf_deg, leaf_sc_mask, LABEL_ZK_LEAF, t);
-        let leaf_finals = [leaf_oracle.a[0], leaf_oracle.b[0]];
+        let leaf_finals = leaf_oracle.finals();
         t.absorb_ext(LABEL_ZK_LEAF_FINALS, &leaf_finals);
 
-        let z_l_idx = &z_leaf[..prod_vars];
-        let z_l_side = z_leaf[prod_vars];
-        let z_l_rb = z_leaf[prod_vars + 1];
-        if z_l_rb == BinExt::ZERO || z_l_side == BinExt::ONE || eq_at_index(z_l_idx, 1) == BinExt::ZERO {
+        let z_l_r = &z_leaf[..plan.n_max];
+        let z_l_u = &z_leaf[plan.n_max..plan.n_max + plan.leaf_port_vars];
+        let z_l_rb = z_leaf[plan.n_max + plan.leaf_port_vars];
+        let eq_zlr_0 = eq_at_index(z_l_r, 0);
+        let scale_rb1_u0 = z_l_rb * eq_at_index(z_l_u, 0) * eq_zlr_0;
+        let scale_rb1_u1 = z_l_rb * eq_at_index(z_l_u, 1) * eq_zlr_0;
+        if scale_rb1_u1 == BinExt::ZERO {
             return Err(ChannelError::Blinding);
         }
 
@@ -2101,26 +2590,23 @@ impl ZkCoProver for ChannelZkCo {
         let beta = t.challenge_ext();
         let beta2 = beta * beta;
         let scale_0 = BinExt::ONE ^ z_l_rb;
-        let scale_1 = z_l_rb * (BinExt::ONE ^ z_l_side);
-        let scale_u = (BinExt::ONE ^ z_b1) * eq_z_idx[0];
-        let eq_zl_0 = eq_at_index(z_l_idx, 0);
-        let eq_zl_1 = eq_at_index(z_l_idx, 1);
-        let active_const = Self::eval_active_const(&plan, z_l_idx, z_l_side);
+        let scale_u = (BinExt::ONE ^ z_b1) * eq_at_index(&gkr_leaf.point[..gkr_depth], 0);
+        let active_const = Self::eval_active_const(&plan, z_l_r, z_l_u);
 
         let lhs0 = gkr_leaf.value ^ BinExt::ONE ^ q_hat ^ scale_u;
         let lhs1 = leaf_finals[0];
-        let lhs2 = leaf_finals[1] ^ (scale_0 * g1 * active_const) ^ (scale_1 * eq_zl_0);
+        let lhs2 = leaf_finals[1] ^ (scale_0 * g1 * active_const) ^ scale_rb1_u0;
         let linear_target = lhs0 ^ (beta * lhs1) ^ (beta2 * lhs2);
 
         let data_vars = table.layout.bit_vars();
         let mut w_data = vec![BinExt::ZERO; 1usize << data_vars];
-        for p in &plan.placed {
+        for (u, p) in plan.ports.iter().enumerate() {
             let port = self.port(p);
             let seg_off = table.layout.segment(port.seg).offset;
-            let c_p = scale_0 * eq1(z_l_side, p.side == 1) * eq_at_index(&z_l_idx[p.row_vars..], p.base_idx >> p.row_vars);
-            let eq_r = eq_table(&z_l_idx[..p.row_vars]);
+            let c_u = scale_0 * eq_at_index(z_l_u, u) * eq_at_index(&z_l_r[p.row_vars..plan.n_max], 0);
+            let eq_r = eq_table(&z_l_r[..p.row_vars]);
             for r in 0..p.num_rows {
-                let row_w = c_p * eq_r[r];
+                let row_w = c_u * eq_r[r];
                 let row_base = seg_off + (r << port.row_stride_vars);
                 w_data[row_base | port.en_bit_offset] ^= beta * row_w;
                 let w_tuple_base = beta2 * row_w;
@@ -2133,10 +2619,10 @@ impl ZkCoProver for ChannelZkCo {
             }
         }
 
-        let last_lde_abc = gkr_masks.lde[prod_vars - 1];
-        let scale_q = BinExt::ONE ^ (beta * scale_1 * eq_zl_0);
-        let scale_en = beta * scale_1 * eq_zl_1;
-        let scale_t = beta2 * scale_1 * eq_zl_1;
+        let last_lde_abc = gkr_masks.lde[gkr_depth - 1];
+        let scale_q = BinExt::ONE ^ (beta * scale_rb1_u0);
+        let scale_en = beta * scale_rb1_u1;
+        let scale_t = beta2 * scale_rb1_u1;
         let zero01 = [BinExt::ZERO, BinExt::ZERO];
         let ldes = [
             LdeTerm::new(&gkr_leaf.point[..2], gkr_leaf.kappa, last_lde_abc),
@@ -2164,15 +2650,15 @@ impl ZkCoProver for ChannelZkCo {
             lde_mask_eval(extra_abcs[3], rho[0], rho[1]),
         ];
 
-        let mut gkr_lde_splits = vec![BinExt::ZERO; prod_vars];
-        let mut gkr_lde_queries = Vec::with_capacity(prod_vars);
+        let mut gkr_lde_splits = vec![BinExt::ZERO; gkr_depth];
+        let mut gkr_lde_queries = Vec::with_capacity(gkr_depth);
         for &(m, u, v, val) in &gkr_q.lde {
             let e0 = lde_split_from_mask(&gkr_lde_masks[m], u);
             gkr_lde_splits[m] = e0;
             gkr_lde_queries.push(lde_mask_query(u, v, val, e0));
         }
-        let last_e0 = lde_split_from_mask(&gkr_lde_masks[prod_vars - 1], rho[0]);
-        gkr_lde_splits[prod_vars - 1] = last_e0;
+        let last_e0 = lde_split_from_mask(&gkr_lde_masks[gkr_depth - 1], rho[0]);
+        gkr_lde_splits[gkr_depth - 1] = last_e0;
         gkr_lde_queries.push(lde_mask_query(rho[0], rho[1], opened_ldes[0], last_e0));
 
         let mut extra_lde_splits = [BinExt::ZERO; 4];
@@ -2233,7 +2719,7 @@ impl ZkCoVerifier for ChannelZkCo {
     ) -> Result<(Vec<ZkClaim>, Vec<MaskQueries>), ChannelError> {
         let plan = ZkChannelPlan::build(&self.emit, &self.recv);
         let (alpha_pows, gamma) = self.bind(layout, t)?;
-        if plan.placed.is_empty() {
+        if plan.ports.is_empty() {
             if proof.active.is_some() {
                 return Err(ChannelError::ProofShape);
             }
@@ -2243,8 +2729,8 @@ impl ZkCoVerifier for ChannelZkCo {
             return Err(ChannelError::ProofShape);
         };
 
-        let prod_vars = plan.prod_vars;
-        if p.gkr_lde_splits.len() != prod_vars {
+        let gkr_depth = plan.gkr_depth;
+        if p.gkr_lde_splits.len() != gkr_depth {
             return Err(ChannelError::ProofShape);
         }
         if p.o_blind == BinExt::ZERO {
@@ -2254,26 +2740,30 @@ impl ZkCoVerifier for ChannelZkCo {
 
         let outputs = [p.o_blind, p.o_blind, BinExt::ONE, BinExt::ONE];
         let (gkr_leaf, gkr_q) =
-            bitz_gkr::verify_zk(&outputs, 2, prod_vars, LABEL_ZK_GKR, &p.gkr, t).ok_or(ChannelError::Gkr)?;
+            bitz_gkr::verify_zk(&outputs, 2, gkr_depth, LABEL_ZK_GKR, &p.gkr, t).ok_or(ChannelError::Gkr)?;
 
-        let z_idx = &gkr_leaf.point[..prod_vars];
-        let z_b0 = gkr_leaf.point[prod_vars];
-        let z_b1 = gkr_leaf.point[prod_vars + 1];
+        let z_node = &gkr_leaf.point[..plan.n_max];
+        let z_slot = &gkr_leaf.point[plan.n_max..gkr_depth];
+        let z_b0 = gkr_leaf.point[gkr_depth];
+        let z_b1 = gkr_leaf.point[gkr_depth + 1];
         let g1 = gamma ^ BinExt::ONE;
 
         t.absorb_ext(LABEL_ZK_QHAT, &[p.q_hat]);
-        let leaf_deg = vec![3; prod_vars + 2];
+        let leaf_deg = vec![3; plan.leaf_vars()];
         let (z_leaf, f_leaf, leaf_mq) =
             zk_sumcheck::verify(p.q_hat, &p.leaf_sc, &leaf_deg, LABEL_ZK_LEAF, t).ok_or(ChannelError::ProofShape)?;
         t.absorb_ext(LABEL_ZK_LEAF_FINALS, &p.leaf_finals);
 
-        let z_l_idx = &z_leaf[..prod_vars];
-        let z_l_side = z_leaf[prod_vars];
-        let z_l_rb = z_leaf[prod_vars + 1];
-        if z_l_rb == BinExt::ZERO || z_l_side == BinExt::ONE || eq_at_index(z_l_idx, 1) == BinExt::ZERO {
+        let z_l_r = &z_leaf[..plan.n_max];
+        let z_l_u = &z_leaf[plan.n_max..plan.n_max + plan.leaf_port_vars];
+        let z_l_rb = z_leaf[plan.n_max + plan.leaf_port_vars];
+        let eq_zlr_0 = eq_at_index(z_l_r, 0);
+        let scale_rb1_u0 = z_l_rb * eq_at_index(z_l_u, 0) * eq_zlr_0;
+        let scale_rb1_u1 = z_l_rb * eq_at_index(z_l_u, 1) * eq_zlr_0;
+        if scale_rb1_u1 == BinExt::ZERO {
             return Err(ChannelError::Blinding);
         }
-        let e_at_leaf = Self::eval_e_at_leaf(&plan, z_idx, z_b0, z_b1, z_l_idx, z_l_side, z_l_rb);
+        let e_at_leaf = Self::eval_e_at_leaf(&plan, z_node, z_slot, z_b0, z_b1, z_l_r, z_l_u, z_l_rb);
         if e_at_leaf * p.leaf_finals[0] * p.leaf_finals[1] != f_leaf {
             return Err(ChannelError::LeafFinal);
         }
@@ -2281,15 +2771,12 @@ impl ZkCoVerifier for ChannelZkCo {
         let beta = t.challenge_ext();
         let beta2 = beta * beta;
         let scale_0 = BinExt::ONE ^ z_l_rb;
-        let scale_1 = z_l_rb * (BinExt::ONE ^ z_l_side);
-        let scale_u = (BinExt::ONE ^ z_b1) * eq_at_index(z_idx, 0);
-        let eq_zl_0 = eq_at_index(z_l_idx, 0);
-        let eq_zl_1 = eq_at_index(z_l_idx, 1);
-        let active_const = Self::eval_active_const(&plan, z_l_idx, z_l_side);
+        let scale_u = (BinExt::ONE ^ z_b1) * eq_at_index(&gkr_leaf.point[..gkr_depth], 0);
+        let active_const = Self::eval_active_const(&plan, z_l_r, z_l_u);
 
         let lhs0 = gkr_leaf.value ^ BinExt::ONE ^ p.q_hat ^ scale_u;
         let lhs1 = p.leaf_finals[0];
-        let lhs2 = p.leaf_finals[1] ^ (scale_0 * g1 * active_const) ^ (scale_1 * eq_zl_0);
+        let lhs2 = p.leaf_finals[1] ^ (scale_0 * g1 * active_const) ^ scale_rb1_u0;
         let linear_target = lhs0 ^ (beta * lhs1) ^ (beta2 * lhs2);
 
         let data_vars = layout.bit_vars();
@@ -2307,12 +2794,12 @@ impl ZkCoVerifier for ChannelZkCo {
         t.absorb_ext(LABEL_ZK_FINAL, &p.extra_lde_splits);
 
         let w_data_val =
-            self.eval_data_weight(&plan, layout, &alpha_pows, z_l_idx, z_l_side, z_l_rb, beta, &rho[..data_vars]);
+            self.eval_data_weight(&plan, layout, &alpha_pows, z_l_r, z_l_u, z_l_rb, beta, &rho[..data_vars]);
         let hi_zero = eq_at_index(&rho[2..], 0);
         let eq_rho_0 = eq_at_index(&rho, 0);
-        let scale_q = BinExt::ONE ^ (beta * scale_1 * eq_zl_0);
-        let scale_en = beta * scale_1 * eq_zl_1;
-        let scale_t = beta2 * scale_1 * eq_zl_1;
+        let scale_q = BinExt::ONE ^ (beta * scale_rb1_u0);
+        let scale_en = beta * scale_rb1_u1;
+        let scale_t = beta2 * scale_rb1_u1;
 
         let expected_lin = ((BinExt::ONE ^ rho[data_vars]) * w_data_val * p.table_val)
             ^ (hi_zero * gkr_leaf.kappa * eq_eval(&gkr_leaf.point[..2], &rho[..2]) * p.opened_ldes[0])
@@ -2325,21 +2812,21 @@ impl ZkCoVerifier for ChannelZkCo {
             return Err(ChannelError::LinearFinal);
         }
 
-        let mut gkr_lde_queries = Vec::with_capacity(prod_vars);
-        if gkr_q.lde.len() + 1 != prod_vars {
+        let mut gkr_lde_queries = Vec::with_capacity(gkr_depth);
+        if gkr_q.lde.len() + 1 != gkr_depth {
             return Err(ChannelError::ProofShape);
         }
         for &(m, u, v, val) in &gkr_q.lde {
             gkr_lde_queries.push(lde_mask_query(u, v, val, p.gkr_lde_splits[m]));
         }
-        gkr_lde_queries.push(lde_mask_query(rho[0], rho[1], p.opened_ldes[0], p.gkr_lde_splits[prod_vars - 1]));
+        gkr_lde_queries.push(lde_mask_query(rho[0], rho[1], p.opened_ldes[0], p.gkr_lde_splits[gkr_depth - 1]));
 
         let mut extra_lde_queries = Vec::with_capacity(4);
         for i in 0..4 {
             extra_lde_queries.push(lde_mask_query(rho[0], rho[1], p.opened_ldes[i + 1], p.extra_lde_splits[i]));
         }
 
-        let mut all_queries = Vec::with_capacity(2 * prod_vars + 6);
+        let mut all_queries = Vec::with_capacity(2 * gkr_depth + 6);
         all_queries.extend(gkr_q.sumcheck);
         all_queries.extend(gkr_lde_queries);
         all_queries.extend(extra_lde_queries);
@@ -2833,5 +3320,107 @@ mod tests {
                 "ChannelZkCo transcript statistic {stat} distinguished traces (chi2 = {chi2:.2})"
             );
         }
+    }
+
+    #[test]
+    fn channel_zk_co_onepad_ragged_unequal_depths_and_zero_max_depth() {
+        use dsig_binfield::BinZkProfile;
+
+        // Skewed multi-depth emit ports: depths 0, 1, 2 (3 ports -> `s_side = 2`) vs 1 recv port of depth 4 (`n_max = 4`).
+        // `OnePad_ν` ragged GKR depth is strictly `s_side + n_max = 2 + 4 = 6` and leaf sumcheck has
+        // `n_max + leaf_port_vars + 1 = 4 + 2 + 1 = 7` rounds (independent of flat sum-of-rows packing).
+        let layout = Layout::new(&[("e0", 8), ("e1", 9), ("e2", 10), ("r0", 12)]).unwrap();
+        let (se0, se1, se2, sr0) = (
+            layout.id("e0").unwrap(),
+            layout.id("e1").unwrap(),
+            layout.id("e2").unwrap(),
+            layout.id("r0").unwrap(),
+        );
+        let co = ChannelZkCo::new_oblivious(
+            vec![
+                ChannelPort::from_word_layout_envelope(se0, 0, 2, 0, 0, &[1, 2, 3]).unwrap(),
+                ChannelPort::from_word_layout_envelope(se1, 1, 2, 0, 0, &[1, 2, 3]).unwrap(),
+                ChannelPort::from_word_layout_envelope(se2, 2, 2, 0, 0, &[1, 2, 3]).unwrap(),
+            ],
+            vec![ChannelPort::from_word_layout_envelope(sr0, 4, 2, 0, 0, &[1, 2, 3]).unwrap()],
+        )
+        .unwrap();
+
+        let tuples: [[u64; 3]; 5] = [
+            [0x10, 100, 0xAAAA_0001],
+            [0x20, 200, 0xBBBB_0002],
+            [0x30, 300, 0xCCCC_0003],
+            [0x40, 400, 0xDDDD_0004],
+            [0x50, 500, 0xEEEE_0005],
+        ];
+        let mut tbl = vec![0u64; layout.words()];
+        set_word_row(&mut tbl, &layout, se0, 2, 0, true, &tuples[0]);
+        set_word_row(&mut tbl, &layout, se1, 2, 0, true, &tuples[1]);
+        set_word_row(&mut tbl, &layout, se1, 2, 1, false, &[9, 9, 9]);
+        set_word_row(&mut tbl, &layout, se2, 2, 0, true, &tuples[2]);
+        set_word_row(&mut tbl, &layout, se2, 2, 1, true, &tuples[3]);
+        set_word_row(&mut tbl, &layout, se2, 2, 2, false, &[8, 8, 8]);
+        set_word_row(&mut tbl, &layout, se2, 2, 3, true, &tuples[4]);
+
+        set_word_row(&mut tbl, &layout, sr0, 2, 2, true, &tuples[4]);
+        set_word_row(&mut tbl, &layout, sr0, 2, 5, true, &tuples[0]);
+        set_word_row(&mut tbl, &layout, sr0, 2, 9, true, &tuples[2]);
+        set_word_row(&mut tbl, &layout, sr0, 2, 11, true, &tuples[1]);
+        set_word_row(&mut tbl, &layout, sr0, 2, 15, true, &tuples[3]);
+
+        let pr = run_zk(&co, &layout, &tbl, [0x42; 32]).unwrap();
+        let act = pr.active.as_ref().unwrap();
+        assert_eq!(act.gkr.layers.len(), 6);
+        assert_eq!(act.gkr_lde_splits.len(), 6);
+        assert_eq!(act.leaf_sc.rounds.len(), 7);
+
+        // Cross-check the exact same ragged ChannelZkCo over the CosetZkBaseFold PCS backend.
+        let shapes = vec![ZkCoProver::mask_degrees(&co, &layout)];
+        let mut rng_bf = XofRng::from_seed([0x55; 32]);
+        let mut tp_bf = BinTranscript::new(b"ragged-coset-bf");
+        let mut sp_bf = ZkSlabProver::commit_coset_basefold(
+            layout.clone(),
+            &tbl,
+            &shapes,
+            b"rcbf",
+            BinZkProfile::Everyday80,
+            &mut rng_bf,
+            &mut tp_bf,
+        )
+        .unwrap();
+        let pr_bf = sp_bf.run(&co, &mut rng_bf, &mut tp_bf).unwrap();
+        let open_bf = sp_bf.open_coset_basefold(&mut tp_bf).unwrap();
+        let mut tv_bf = BinTranscript::new(b"ragged-coset-bf");
+        let mut sv_bf = ZkSlabVerifier::new_coset_basefold(
+            layout.clone(),
+            &shapes,
+            &open_bf,
+            b"rcbf",
+            BinZkProfile::Everyday80,
+            &mut tv_bf,
+        )
+        .unwrap();
+        sv_bf.run(&co, &pr_bf, &mut tv_bf).unwrap();
+        sv_bf.finish_coset_basefold(&open_bf, &mut tv_bf).unwrap();
+
+        // Degenerate all-depth-0 case (`n_max == 0`, 1 row per port, `s_side = 1`, `gkr_depth = 1`).
+        let z_layout = Layout::new(&[("ze", 8), ("zr", 8)]).unwrap();
+        let (ze, zr) = (z_layout.id("ze").unwrap(), z_layout.id("zr").unwrap());
+        let z_co = ChannelZkCo::new_oblivious(
+            vec![ChannelPort::from_word_layout_envelope(ze, 0, 2, 0, 0, &[1, 2, 3]).unwrap()],
+            vec![ChannelPort::from_word_layout_envelope(zr, 0, 2, 0, 0, &[1, 2, 3]).unwrap()],
+        )
+        .unwrap();
+        let mut z_tbl = vec![0u64; z_layout.words()];
+        set_word_row(&mut z_tbl, &z_layout, ze, 2, 0, true, &tuples[0]);
+        set_word_row(&mut z_tbl, &z_layout, zr, 2, 0, true, &tuples[0]);
+        let z_pr = run_zk(&z_co, &z_layout, &z_tbl, [0x77; 32]).unwrap();
+        let z_act = z_pr.active.as_ref().unwrap();
+        assert_eq!(z_act.gkr.layers.len(), 1);
+        assert_eq!(z_act.leaf_sc.rounds.len(), 2);
+
+        let mut z_bad = z_tbl.clone();
+        z_bad[z_layout.word_range(zr).start + 1] ^= 1;
+        assert_eq!(run_zk(&z_co, &z_layout, &z_bad, [0x88; 32]), Err(ChannelError::ProductMismatch));
     }
 }
