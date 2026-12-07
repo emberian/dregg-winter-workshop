@@ -17,7 +17,7 @@
 use std::sync::OnceLock;
 
 use dsig_binfield::ext::{dot, pair_products_c02};
-use dsig_binfield::poly::{eq_eval, eq_table, fold, mle_eval_bits};
+use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold, mle_eval_bits};
 use dsig_binfield::zk_bitpcs::eq_spans_gf320;
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
@@ -39,6 +39,8 @@ const BINEXT_BITS: usize = 320;
 const MIN_ROW_VARS: usize = 4;
 const MIN_ZK_SLOT_VARS: usize = 2;
 const MAX_SLOT_VARS: usize = 30;
+/// Maximum `slot_vars` for dense `eq_table(rho_slot)` materialization in [`eval_step_weight`].
+const MAX_DENSE_SLOT_EQ_VARS: usize = 14;
 
 const BXPR_MAGIC: &[u8; 4] = b"BXPR";
 const BXPR_VERSION: u32 = 1;
@@ -863,6 +865,10 @@ fn accumulate_step_weights(
 
 /// Evaluate `W_step~(rho_bit, rho_slot)` (algebraic rank-1 Frobenius terms + O(1) tail zeroing)
 /// analytically for the verifier.
+///
+/// Materializes `eq_table(rho_slot)` only when `slot_vars <= 14` and the system is dense
+/// (`terms.len() >= 2^(slot_vars - 1)`); otherwise evaluates `eq_at_index(rho_slot, term.slot)`
+/// with an 8-entry stack cache (0 bytes heap allocation even at `slot_vars = 30`).
 fn eval_step_weight(
     sys: &BinExtSystem,
     eq_r_i: &[BinExt],
@@ -870,7 +876,6 @@ fn eval_step_weight(
     tau_tail_slot: &[BinExt],
     rho_bit: &[BinExt],
     rho_slot: &[BinExt],
-    eq_rho_slot: &[BinExt],
     scale_data: BinExt,
     gamma: BinExt,
 ) -> BinExt {
@@ -890,6 +895,30 @@ fn eval_step_weight(
         }
     };
 
+    let eq_rho_slot_dense: Option<Vec<BinExt>> = if !sys.terms.is_empty()
+        && sys.slot_vars <= MAX_DENSE_SLOT_EQ_VARS
+        && sys.terms.len() >= (1usize << sys.slot_vars) / 2
+    {
+        Some(eq_table(rho_slot))
+    } else {
+        None
+    };
+    let mut slot_cache: [(u32, BinExt); 8] = [(u32::MAX, BinExt::ZERO); 8];
+    let mut get_eq_slot = |slot: u32| -> BinExt {
+        if let Some(ref tbl) = eq_rho_slot_dense {
+            tbl[slot as usize]
+        } else {
+            let bucket = (slot as usize) & 7;
+            if slot_cache[bucket].0 == slot {
+                slot_cache[bucket].1
+            } else {
+                let v = eq_at_index(rho_slot, slot as usize);
+                slot_cache[bucket] = (slot, v);
+                v
+            }
+        }
+    };
+
     let mut alg_acc = BinExt::ZERO;
     for i in 0..sys.num_rows() {
         let ei = scale_data * eq_r_i[i];
@@ -900,7 +929,7 @@ fn eval_step_weight(
         for (side, &coeff) in coeffs.iter().enumerate() {
             let mut side_sum = BinExt::ZERO;
             for &term in sys.row_terms(i, side) {
-                side_sum ^= eq_rho_slot[term.slot as usize] * get_beta(term.frob);
+                side_sum ^= get_eq_slot(term.slot) * get_beta(term.frob);
             }
             if side_sum != BinExt::ZERO {
                 alg_acc ^= coeff * side_sum;
@@ -1293,7 +1322,6 @@ impl CoVerifier for BinExtMulCo<'_> {
 
         let rho_bit = &rho[..SLOT_BIT_VARS];
         let rho_slot = &rho[SLOT_BIT_VARS..];
-        let eq_rho_slot = eq_table(rho_slot);
         let w_rho = eval_step_weight(
             self.system,
             &eq_r_i,
@@ -1301,7 +1329,6 @@ impl CoVerifier for BinExtMulCo<'_> {
             &tau_tail_slot,
             rho_bit,
             rho_slot,
-            &eq_rho_slot,
             BinExt::ONE,
             gamma,
         );
@@ -1596,7 +1623,6 @@ impl CoVerifier for SimdBinExtMulCo<'_> {
 
         let rho_bit = &rho_step[..SLOT_BIT_VARS];
         let rho_slot = &rho_step[SLOT_BIT_VARS..];
-        let eq_rho_slot = eq_table(rho_slot);
         let w_rho = eval_step_weight(
             self.system,
             &eq_r_i,
@@ -1604,7 +1630,6 @@ impl CoVerifier for SimdBinExtMulCo<'_> {
             &tau_tail_slot,
             rho_bit,
             rho_slot,
-            &eq_rho_slot,
             BinExt::ONE,
             gamma,
         );
@@ -2026,7 +2051,6 @@ impl ZkCoVerifier for BinExtMulZkCo<'_> {
         let rho_bit = &rho[..SLOT_BIT_VARS];
         let rho_slot = &rho[SLOT_BIT_VARS..SLOT_BIT_VARS + sv];
         let rho_b = rho[SLOT_BIT_VARS + sv];
-        let eq_rho_slot = eq_table(rho_slot);
 
         let w_data = eval_step_weight(
             self.system,
@@ -2035,7 +2059,6 @@ impl ZkCoVerifier for BinExtMulZkCo<'_> {
             &tau_tail_slot,
             rho_bit,
             rho_slot,
-            &eq_rho_slot,
             scale_data,
             gamma,
         );
@@ -2062,7 +2085,6 @@ mod tests {
     use crate::wiring::WordWiring;
     use crate::zk::{ZkSpineProver, ZkSpineVerifier};
     use dsig_binfield::BinTarget;
-    use dsig_binfield::poly::eq_at_index;
     use dsig_binfield::zk_ligero::BinZkProfile;
     use std::time::Instant;
 
@@ -2507,5 +2529,92 @@ mod tests {
         let mut tv_tail = BinTranscript::new(b"test-zk-bad-tail");
         let mut sv_tail = ZkSpineVerifier::new(layout, &shapes, &op_tail, b"zk-bx", &mut tv_tail).unwrap();
         assert_eq!(sv_tail.run(&co, &pr_tail, &mut tv_tail), Err(crate::zk::ZkSpineError::Coprocessor(BinExtMulError::InnerFinal)));
+    }
+
+    #[test]
+    fn sparse_high_slot_vars_eval_step_weight_zero_oom_and_exact() {
+        let mut rng = XofRng::from_seed([0x99; 32]);
+        let slot_vars = 28usize; // Dense `eq_table` would allocate 2^28 * 40 B = 10.7 GB!
+        let mut sys = BinExtSystem::new(slot_vars);
+        let max_slot = (1u32 << slot_vars) - 1;
+        sys.push_mul_eq(
+            BinExtLin::slot_frob(0, 0).with_term(13, 63),
+            BinExtLin::slot_frob(1 << 20, 64).with_term(max_slot, 193),
+            BinExtLin::slot_frob(max_slot - 7, 319).with_term(13, 1),
+        );
+        sys.push_linear_eq(BinExtLin::slot_frob(max_slot, 128).with_term(0, 255));
+        assert!(sys.validate().is_ok());
+
+        let rv = sys.row_vars();
+        let r_i: Vec<BinExt> = (0..rv).map(|_| rand_ext(&mut rng)).collect();
+        let eq_r_i = eq_table(&r_i);
+        let tau_tail_bit: Vec<BinExt> = (0..SLOT_BIT_VARS).map(|_| rand_ext(&mut rng)).collect();
+        let tau_tail_slot: Vec<BinExt> = (0..slot_vars).map(|_| rand_ext(&mut rng)).collect();
+        let rho_bit: Vec<BinExt> = (0..SLOT_BIT_VARS).map(|_| rand_ext(&mut rng)).collect();
+        let rho_slot: Vec<BinExt> = (0..slot_vars).map(|_| rand_ext(&mut rng)).collect();
+        let scale_data = rand_ext(&mut rng);
+        let gamma = rand_ext(&mut rng);
+
+        let t0 = Instant::now();
+        let got = eval_step_weight(
+            &sys,
+            &eq_r_i,
+            &tau_tail_bit,
+            &tau_tail_slot,
+            &rho_bit,
+            &rho_slot,
+            scale_data,
+            gamma,
+        );
+        let dt = t0.elapsed();
+
+        // Independent direct algebraic reference using `eq_at_index` and `tilde_beta_frob`.
+        let g2 = gamma.square();
+        let g3 = g2 * gamma;
+        let mut want = BinExt::ZERO;
+        for i in 0..sys.num_rows() {
+            let ei = scale_data * eq_r_i[i];
+            for (side, c) in [ei, ei * gamma, ei * g2].into_iter().enumerate() {
+                for &term in sys.row_terms(i, side) {
+                    want ^= c * eq_at_index(&rho_slot, term.slot as usize) * tilde_beta_frob(term.frob, &rho_bit);
+                }
+            }
+        }
+        let low6_dot = (0..6).fold(BinExt::ONE, |acc, u| acc * (BinExt::ONE ^ tau_tail_bit[u] ^ rho_bit[u]));
+        let eq_tau_k = eq3_array(&tau_tail_bit[6..9]);
+        let eq_rho_k = eq3_array(&rho_bit[6..9]);
+        let high3_dot = (eq_tau_k[5] * eq_rho_k[5]) ^ (eq_tau_k[6] * eq_rho_k[6]) ^ (eq_tau_k[7] * eq_rho_k[7]);
+        want ^= scale_data * g3 * eq_eval(&tau_tail_slot, &rho_slot) * low6_dot * high3_dot;
+
+        assert_eq!(got, want);
+        assert!(dt.as_millis() < 50, "sparse slot_vars=28 eval_step_weight took {dt:?}");
+
+        // Also verify dense vs sparse path agreement at `slot_vars = 6`.
+        let mut dense_sys = BinExtSystem::new(6);
+        for s in 0..32u32 {
+            dense_sys.push_mul_eq(
+                BinExtLin::slot_frob(s, (s as u16 * 7) % 320),
+                BinExtLin::slot_frob(s + 32, (s as u16 * 13 + 5) % 320),
+                BinExtLin::slot_frob((s * 3) & 63, (s as u16 * 19 + 1) % 320),
+            );
+        }
+        assert!(dense_sys.terms.len() >= (1usize << 6) / 2);
+        let r_d: Vec<BinExt> = (0..dense_sys.row_vars()).map(|_| rand_ext(&mut rng)).collect();
+        let eq_rd = eq_table(&r_d);
+        let tt_s6: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
+        let rh_s6: Vec<BinExt> = (0..6).map(|_| rand_ext(&mut rng)).collect();
+        let got_dense = eval_step_weight(&dense_sys, &eq_rd, &tau_tail_bit, &tt_s6, &rho_bit, &rh_s6, scale_data, gamma);
+        let eq_s6 = eq_table(&rh_s6);
+        let mut want_dense = BinExt::ZERO;
+        for i in 0..dense_sys.num_rows() {
+            let ei = scale_data * eq_rd[i];
+            for (side, c) in [ei, ei * gamma, ei * g2].into_iter().enumerate() {
+                for &term in dense_sys.row_terms(i, side) {
+                    want_dense ^= c * eq_s6[term.slot as usize] * tilde_beta_frob(term.frob, &rho_bit);
+                }
+            }
+        }
+        want_dense ^= scale_data * g3 * eq_eval(&tt_s6, &rh_s6) * low6_dot * high3_dot;
+        assert_eq!(got_dense, want_dense);
     }
 }

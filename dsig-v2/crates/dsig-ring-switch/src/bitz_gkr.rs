@@ -44,7 +44,53 @@ fn next_claim(claim: BinExt, [c0, c2, c3]: [BinExt; 3], r: BinExt) -> BinExt {
     c0 ^ (r * (c1 ^ (r * (c2 ^ (r * c3)))))
 }
 
+/// Constant-time bitmask: `u64::MAX` when `bit & 1 == 1`, `0` otherwise.
+#[inline(always)]
+pub(crate) fn ct_bit_mask(bit: u64) -> u64 {
+    0u64.wrapping_sub(bit & 1)
+}
+
+/// Constant-time equality mask: `u64::MAX` when `a == b`, `0` otherwise.
+#[inline(always)]
+pub(crate) fn ct_eq_mask(a: usize, b: usize) -> u64 {
+    let d = (a ^ b) as u64;
+    let nz = (d | d.wrapping_neg()) >> 63;
+    nz.wrapping_sub(1)
+}
+
+/// Constant-time select: returns `if_one` when `bit & 1 == 1`, `if_zero` otherwise.
+#[inline(always)]
+pub(crate) fn ct_select(bit: u64, if_one: BinExt, if_zero: BinExt) -> BinExt {
+    let m = ct_bit_mask(bit);
+    BinExt(core::array::from_fn(|k| {
+        let z = if_zero.0[k].0;
+        dsig_binfield::GF2_64(z ^ ((if_one.0[k].0 ^ z) & m))
+    }))
+}
+
+/// Constant-time conditional XOR: returns `acc ^ val` when `bit & 1 == 1`, `acc` otherwise.
+#[inline(always)]
+pub(crate) fn ct_xor_if(bit: u64, acc: BinExt, val: BinExt) -> BinExt {
+    let m = ct_bit_mask(bit);
+    BinExt(core::array::from_fn(|k| dsig_binfield::GF2_64(acc.0[k].0 ^ (val.0[k].0 & m))))
+}
+
+/// Constant-time lookup into a small fixed-size table (scans every entry with bitwise masks).
+#[inline(always)]
+pub(crate) fn ct_lookup<const N: usize>(tab: &[BinExt; N], idx: usize) -> BinExt {
+    let mut out = [0u64; 5];
+    for (i, entry) in tab.iter().enumerate() {
+        let m = ct_eq_mask(i, idx);
+        for k in 0..5 {
+            out[k] |= entry.0[k].0 & m;
+        }
+    }
+    BinExt(out.map(dsig_binfield::GF2_64))
+}
+
 /// Multiply two `BinExt` elements, skipping multiplication when either operand is `BinExt::ONE`.
+///
+/// Only for transparent (non-ZK) provers; ZK provers must execute `a * b` unconditionally.
 #[inline(always)]
 pub(crate) fn mul_skip_one(a: BinExt, b: BinExt) -> BinExt {
     if a == BinExt::ONE {
@@ -56,13 +102,22 @@ pub(crate) fn mul_skip_one(a: BinExt, b: BinExt) -> BinExt {
     }
 }
 
-/// `V_{m-1}` from `V_m`.
-fn halve(v: &[BinExt]) -> Vec<BinExt> {
+/// `V_{m-1}` from `V_m` (transparent non-ZK mode).
+fn halve_plain(v: &[BinExt]) -> Vec<BinExt> {
     par::map_range(v.len() / 2, 1 << 12, |y| mul_skip_one(v[2 * y], v[2 * y + 1]))
+}
+
+/// Constant-time `V_{m-1}` from `V_m` for ZK provers: executes every `BinExt` multiply
+/// unconditionally without branching on secret `BinExt::ONE` entries.
+fn halve_ct(v: &[BinExt]) -> Vec<BinExt> {
+    par::map_range(v.len() / 2, 1 << 12, |y| v[2 * y] * v[2 * y + 1])
 }
 
 /// Fold `v` in-place (for small buffers) or into a half-sized buffer (for large parallel buffers),
 /// avoiding allocating a full-sized copy alongside the original and skipping `lo == hi` multiplies.
+///
+/// Only for transparent (non-ZK) provers and public tables; ZK secret witness/mask buffers must
+/// use [`fold_in_place_ct`].
 pub(crate) fn fold_in_place(v: &mut Vec<BinExt>, r: BinExt) {
     let half = v.len() / 2;
     if half <= (1 << 13) {
@@ -77,6 +132,25 @@ pub(crate) fn fold_in_place(v: &mut Vec<BinExt>, r: BinExt) {
             let lo = v[2 * j];
             let diff = lo ^ v[2 * j + 1];
             if diff == BinExt::ZERO { lo } else { lo ^ (r * diff) }
+        });
+        *v = next;
+    }
+}
+
+/// Constant-time in-place fold for ZK provers: executes `lo ^ (r * (lo ^ hi))` unconditionally
+/// without branching on `lo == hi`.
+pub(crate) fn fold_in_place_ct(v: &mut Vec<BinExt>, r: BinExt) {
+    let half = v.len() / 2;
+    if half <= (1 << 13) {
+        for j in 0..half {
+            let lo = v[2 * j];
+            v[j] = lo ^ (r * (lo ^ v[2 * j + 1]));
+        }
+        v.truncate(half);
+    } else {
+        let next = par::map_range(half, 1 << 12, |j| {
+            let lo = v[2 * j];
+            lo ^ (r * (lo ^ v[2 * j + 1]))
         });
         *v = next;
     }
@@ -120,6 +194,7 @@ pub(crate) struct DenseOracle {
     pub(crate) a: Vec<BinExt>,
     pub(crate) b: Vec<BinExt>,
     vars: usize,
+    constant_time: bool,
 }
 
 impl DenseOracle {
@@ -127,7 +202,14 @@ impl DenseOracle {
         let len = e.len();
         debug_assert!(len.is_power_of_two() && a.len() == len && b.len() == len);
         let vars = len.trailing_zeros() as usize;
-        Self { e, a, b, vars }
+        Self { e, a, b, vars, constant_time: false }
+    }
+
+    pub(crate) fn new_ct(e: Vec<BinExt>, a: Vec<BinExt>, b: Vec<BinExt>) -> Self {
+        let len = e.len();
+        debug_assert!(len.is_power_of_two() && a.len() == len && b.len() == len);
+        let vars = len.trailing_zeros() as usize;
+        Self { e, a, b, vars, constant_time: true }
     }
 }
 
@@ -153,8 +235,9 @@ pub(crate) fn pair_cubic(
     [c0, eval1, c2, c3]
 }
 
-/// Specialized [`pair_cubic`] when `a1 == ONE && b1 == ONE`, using 4 multiplications (or 0 when
-/// `a0 == ONE && b0 == ONE`): `c2 = c0 ^ e0 ^ e1 * (a0 ^ b0)`, `c3 = de * (ab0 ^ a0 ^ b0 ^ 1)`.
+/// Specialized [`pair_cubic`] when `a1 == ONE && b1 == ONE` (transparent non-ZK mode), using
+/// 4 multiplications (or 0 when `a0 == ONE && b0 == ONE`): `c2 = c0 ^ e0 ^ e1 * (a0 ^ b0)`,
+/// `c3 = de * (ab0 ^ a0 ^ b0 ^ 1)`.
 #[inline(always)]
 pub(crate) fn pair_cubic_right_one(e0: BinExt, e1: BinExt, a0: BinExt, b0: BinExt) -> [BinExt; 4] {
     if a0 == BinExt::ONE && b0 == BinExt::ONE {
@@ -168,8 +251,23 @@ pub(crate) fn pair_cubic_right_one(e0: BinExt, e1: BinExt, a0: BinExt, b0: BinEx
     [c0, e1, c2, c3]
 }
 
+/// Constant-time [`pair_cubic`] when the right operand `(a1, b1)` is publicly known structural
+/// `ONE` padding: executes 4 multiplications unconditionally without branching on secret `(a0, b0)`.
+#[inline(always)]
+pub(crate) fn pair_cubic_right_one_ct(e0: BinExt, e1: BinExt, a0: BinExt, b0: BinExt) -> [BinExt; 4] {
+    let ab0 = a0 * b0;
+    let c0 = e0 * ab0;
+    let s = a0 ^ b0;
+    let c3 = (e0 ^ e1) * (ab0 ^ s ^ BinExt::ONE);
+    let c2 = c0 ^ e0 ^ (e1 * s);
+    [c0, e1, c2, c3]
+}
+
 /// [`pair_cubic`] with fast-paths for `ONE`-padded sparse layers (`0` muls when all four are
 /// `ONE`, `4` muls when `a1 == b1 == ONE`, `8` muls otherwise).
+///
+/// Only for transparent (non-ZK) provers; ZK provers must use [`pair_cubic`] unconditionally
+/// (or [`pair_cubic_right_one_ct`] when the right operand is publicly known structural padding).
 #[inline(always)]
 pub(crate) fn pair_cubic_sparse(
     e0: BinExt,
@@ -216,9 +314,15 @@ impl LayerProdOracle for DenseOracle {
     }
 
     fn bind(&mut self, r: BinExt) {
-        fold_in_place(&mut self.e, r);
-        fold_in_place(&mut self.a, r);
-        fold_in_place(&mut self.b, r);
+        if self.constant_time {
+            fold_in_place_ct(&mut self.e, r);
+            fold_in_place_ct(&mut self.a, r);
+            fold_in_place_ct(&mut self.b, r);
+        } else {
+            fold_in_place(&mut self.e, r);
+            fold_in_place(&mut self.a, r);
+            fold_in_place(&mut self.b, r);
+        }
     }
 
     fn last_round_pairs(&self) -> ([BinExt; 2], [BinExt; 2], [BinExt; 2]) {
@@ -291,7 +395,7 @@ pub fn prove(
     let mut layers_v = Vec::with_capacity(prod_vars + 1);
     layers_v.push(leaves);
     for _ in 0..prod_vars {
-        let next = halve(layers_v.last().expect("layer"));
+        let next = halve_plain(layers_v.last().expect("layer"));
         layers_v.push(next);
     }
     let actual = layers_v.pop().expect("outputs");
@@ -666,7 +770,7 @@ pub fn prove_zk(
     let mut layers_v = Vec::with_capacity(prod_vars + 1);
     layers_v.push(leaves);
     for _ in 0..prod_vars {
-        let next = halve(layers_v.last().expect("layer"));
+        let next = halve_ct(layers_v.last().expect("layer"));
         layers_v.push(next);
     }
     let actual = layers_v.pop().expect("outputs");
@@ -674,7 +778,7 @@ pub fn prove_zk(
     prove_zk_from_layers(outputs, batch_vars, prod_vars, masks, label, t, |_m, point| {
         let v = layers_v.pop().expect("layer");
         let (a, b) = split_even_odd(v);
-        DenseOracle::new(eq_table(point), a, b)
+        DenseOracle::new_ct(eq_table(point), a, b)
     })
 }
 
@@ -692,7 +796,7 @@ pub(crate) fn zk_layer_witness(
 ) -> Vec<(Vec<Vec<BinExt>>, [BinExt; 2])> {
     let mut layers_v = vec![leaves];
     for _ in 0..prod_vars {
-        let next = halve(layers_v.last().expect("layer"));
+        let next = halve_ct(layers_v.last().expect("layer"));
         layers_v.push(next);
     }
     layers_v.pop();
@@ -702,7 +806,7 @@ pub(crate) fn zk_layer_witness(
     while let Some(v) = layers_v.pop() {
         let vars = z[m].len();
         let (a0, a1) = split_even_odd(v);
-        let prod = DenseOracle::new(eq_table(&z[m]), a0, a1);
+        let prod = DenseOracle::new_ct(eq_table(&z[m]), a0, a1);
         let prev_lde_coefs = (m > 0).then(|| masks.lde[m - 1]);
         let mut oracle = ZkLayerOracle::new(prod, &z[m], kappa_prev, prev_lde_coefs, masks.lde[m]);
         let rounds = zk_layer_degrees(batch_vars, m + 1)
@@ -789,6 +893,43 @@ mod tests {
                 BinExt([limb(), limb(), limb(), limb(), limb()])
             })
             .collect()
+    }
+
+    #[test]
+    fn ct_helpers_match_plain_equivalents() {
+        let mut rng = ext_rng(123);
+        let tab: [BinExt; 16] = core::array::from_fn(|_| rng());
+        for idx in 0..16 {
+            assert_eq!(ct_lookup(&tab, idx), tab[idx]);
+        }
+        for _ in 0..32 {
+            let (e0, e1, a0, b0) = (rng(), rng(), rng(), rng());
+            assert_eq!(ct_select(0, a0, b0), b0);
+            assert_eq!(ct_select(1, a0, b0), a0);
+            assert_eq!(ct_xor_if(0, a0, b0), a0);
+            assert_eq!(ct_xor_if(1, a0, b0), a0 ^ b0);
+            assert_eq!(pair_cubic_right_one_ct(e0, e1, a0, b0), pair_cubic(e0, e1, a0, BinExt::ONE, b0, BinExt::ONE));
+            assert_eq!(
+                pair_cubic_right_one_ct(e0, e1, BinExt::ONE, BinExt::ONE),
+                pair_cubic_right_one(e0, e1, BinExt::ONE, BinExt::ONE)
+            );
+            assert_eq!(
+                pair_cubic_right_one_ct(e0, e1, BinExt::ONE, b0),
+                pair_cubic_right_one(e0, e1, BinExt::ONE, b0)
+            );
+            assert_eq!(
+                pair_cubic_right_one_ct(e0, e1, a0, BinExt::ONE),
+                pair_cubic_right_one(e0, e1, a0, BinExt::ONE)
+            );
+        }
+        let mut v1 = leaves(64, 91);
+        v1[1] = v1[0];
+        v1[11] = v1[10];
+        let mut v2 = v1.clone();
+        let r = rng();
+        fold_in_place(&mut v1, r);
+        fold_in_place_ct(&mut v2, r);
+        assert_eq!(v1, v2);
     }
 
     #[test]

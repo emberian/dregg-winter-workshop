@@ -751,19 +751,18 @@ pub struct MaskedRound {
     pub eps: [U256; COORDS],
 }
 
-/// Column sums `mu[j][k]` (index `5 j + k`) of `bits` under `U1`.
+/// Column sums `mu[j][k]` (index `5 j + k`) of `bits` under `U1` (constant-time over secret witness bits).
 fn column_sums(params: &BitzParams, public: &Public, words: &[u64]) -> Vec<u128> {
     let (l1, l2) = (params.l1(), params.l2());
     let per_j: Vec<[u128; COORDS]> = par::map_range(l2, 1, |j| {
         let mut acc = [0u128; COORDS];
         for (w, &word) in words[l1 * j / 64..l1 * (j + 1) / 64].iter().enumerate() {
-            let mut bits = word;
-            while bits != 0 {
-                let i = 64 * w + bits.trailing_zeros() as usize;
+            for bit in 0..64usize {
+                let mask = 0u64.wrapping_sub((word >> bit) & 1);
+                let i = 64 * w + bit;
                 for (k, a) in acc.iter_mut().enumerate() {
-                    *a += public.u1_int[COORDS * i + k] as u128;
+                    *a += (public.u1_int[COORDS * i + k] & mask) as u128;
                 }
-                bits &= bits - 1;
             }
         }
         acc

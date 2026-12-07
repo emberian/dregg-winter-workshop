@@ -492,12 +492,15 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
         let mut tr_p = BinTranscript::new(b"labinius71-gt-tamper");
         bind_spine_labinius71(&params, &tampered_cstate.root, &mut tr_p).unwrap();
         let (pw_t, claims_t) = word_co.prove(&bits, &mut rng, &mut tr_p).unwrap();
-        let forged = prove_spine_labinius71(&params, &bits, &tampered_cstate, &claims_t, &mut tr_p).unwrap();
+        let forged = prove_spine_labinius71(&params, &bits, tampered_cstate, &claims_t, &mut tr_p).unwrap();
         let mut tr_v = BinTranscript::new(b"labinius71-gt-tamper");
         bind_spine_labinius71(&params, &forged.root, &mut tr_v).unwrap();
         let vclaims = word_co.verify(&inst.layout, &pw_t, &mut tr_v).unwrap();
         assert!(
-            matches!(verify_spine_labinius71(&params, &vclaims, &forged, &mut tr_v), Err(LaBinius71Error::Tail(_))),
+            matches!(
+                verify_spine_labinius71(&params, &forged.root, &vclaims, &forged, &mut tr_v),
+                Err(LaBinius71Error::Tail(_))
+            ),
             "tampered Tier-0 g_t commitment must fail OuterLab verification"
         );
         let _ = claims;
@@ -553,13 +556,13 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
         let cs_a = commit_raw_r243_leaves(&params, &raw_leaves, &mut rng, &mut tr_a).unwrap();
         let (pw_a, claims_a) = word_co.prove(&bits, &mut rng, &mut tr_a).unwrap();
         let proof_a =
-            prove_spine_labinius71_raw_leaves(&params, &inst.words, &raw_leaves, true, &cs_a, &claims_a, &mut tr_a)
+            prove_spine_labinius71_raw_leaves(&params, &inst.words, &raw_leaves, true, cs_a, &claims_a, &mut tr_a)
                 .unwrap();
         let mut tv_a = BinTranscript::new(b"labinius71-pad128-A");
         bind_spine_labinius71(&params, &proof_a.root, &mut tv_a).unwrap();
         let vc_a = word_co.verify(&inst.layout, &pw_a, &mut tv_a).unwrap();
         assert_eq!(
-            verify_spine_labinius71(&params, &vc_a, &proof_a, &mut tv_a),
+            verify_spine_labinius71(&params, &proof_a.root, &vc_a, &proof_a, &mut tv_a),
             Err(LaBinius71Error::RingSwitchFinalCheck),
             "Strategy A: nonzero coeff in 128..161 must fail RingSwitchFinalCheck"
         );
@@ -570,13 +573,13 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
         let cs_b = commit_raw_r243_leaves(&params, &raw_leaves, &mut rng, &mut tr_b).unwrap();
         let (pw_b, claims_b) = word_co.prove(&bits, &mut rng, &mut tr_b).unwrap();
         let proof_b =
-            prove_spine_labinius71_raw_leaves(&params, &inst.words, &raw_leaves, false, &cs_b, &claims_b, &mut tr_b)
+            prove_spine_labinius71_raw_leaves(&params, &inst.words, &raw_leaves, false, cs_b, &claims_b, &mut tr_b)
                 .unwrap();
         let mut tv_b = BinTranscript::new(b"labinius71-pad128-B");
         bind_spine_labinius71(&params, &proof_b.root, &mut tv_b).unwrap();
         let vc_b = word_co.verify(&inst.layout, &pw_b, &mut tv_b).unwrap();
         assert_eq!(
-            verify_spine_labinius71(&params, &vc_b, &proof_b, &mut tv_b),
+            verify_spine_labinius71(&params, &proof_b.root, &vc_b, &proof_b, &mut tv_b),
             Err(LaBinius71Error::ParityMismatch),
             "Strategy B: nonzero coeff in 128..161 must fail ParityMismatch"
         );
@@ -618,4 +621,90 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
     bad_nonce.row_fold_nonce = 64;
     let bn_wire = bad_nonce.to_bytes(&params);
     assert!(SpineLaBinius71Proof::from_bytes(&params, &bn_wire).is_none());
+
+    // --------------------------------------------------------------------------------------------
+    // Falsifier 6 (Root-Swap Regression): verifier binds `trusted_root` (table A), while attacker
+    // commits a different valid witness `other_words` (table B) to `other_root != trusted_root`,
+    // runs all coprocessor provers on table B under the verifier's `trusted_root` transcript,
+    // and opens table B against `other_root`. Both `SpineLaBinius71Verifier::finish` and
+    // `verify_spine_labinius71` MUST reject with `LaBinius71Error::RootMismatch`.
+    // --------------------------------------------------------------------------------------------
+    let mut other_words = inst.words.clone();
+    let other_msgs: Vec<Vec<u8>> = (0..inst.sponge_instances)
+        .map(|i| (0..inst.sponge_msg_bytes).map(|b| (((i * 53 + b * 17 + 19) ^ 0xA5) & 0xff) as u8).collect())
+        .collect();
+    sponge_co.fill(&inst.layout, &other_msgs, &mut other_words);
+    assert_ne!(other_words, inst.words);
+
+    let mut rng_trust = XofRng::from_seed([0xD1; 32]);
+    let mut tp_atk = BinTranscript::new(b"labinius71-root-swap");
+    let sp_trust = SpineLaBinius71Prover::commit(
+        params.clone(),
+        inst.layout.clone(),
+        inst.words.clone(),
+        b"root-swap-stmt",
+        &mut rng_trust,
+        &mut tp_atk,
+    )
+    .unwrap();
+    let trusted_root = sp_trust.root().clone();
+
+    let mut rng_other = XofRng::from_seed([0xD2; 32]);
+    let mut tp_dummy = BinTranscript::new(b"labinius71-root-swap-dummy");
+    let mut sp_other = SpineLaBinius71Prover::commit(
+        params.clone(),
+        inst.layout.clone(),
+        other_words.clone(),
+        b"root-swap-stmt",
+        &mut rng_other,
+        &mut tp_dummy,
+    )
+    .unwrap();
+    assert_ne!(sp_other.root(), &trusted_root);
+
+    let p_word_atk = sp_other.run(&word_co, &mut rng_other, &mut tp_atk).unwrap();
+    let p_be_atk = sp_other.run(&binext_co, &mut rng_other, &mut tp_atk).unwrap();
+    let p_sp_atk = sp_other.run(&sponge_co, &mut rng_other, &mut tp_atk).unwrap();
+    let swapped = sp_other.open(&mut tp_atk).unwrap();
+    assert_ne!(swapped.root, trusted_root);
+
+    let mut tv_swap = BinTranscript::new(b"labinius71-root-swap");
+    let mut sv_swap = SpineLaBinius71Verifier::new(
+        params.clone(),
+        inst.layout.clone(),
+        &trusted_root,
+        b"root-swap-stmt",
+        &mut tv_swap,
+    )
+    .unwrap();
+    sv_swap.run(&word_co, &p_word_atk, &mut tv_swap).unwrap();
+    sv_swap.run(&binext_co, &p_be_atk, &mut tv_swap).unwrap();
+    sv_swap.run(&sponge_co, &p_sp_atk, &mut tv_swap).unwrap();
+    assert_eq!(sv_swap.finish(&swapped, &mut tv_swap), Err(LaBinius71Error::RootMismatch));
+
+    // Low-level `verify_spine_labinius71` defense-in-depth check: exact same forged opening passes
+    // cryptographically against `swapped_low.root`, but fails with `RootMismatch` against `trusted_root`.
+    let other_bits = Bits { layout: &inst.layout, words: &other_words };
+    let mut tp_low_dummy = BinTranscript::new(b"labinius71-low-dummy");
+    let other_cs = commit_spine_labinius71(&params, &other_bits, &mut rng_other, &mut tp_low_dummy).unwrap();
+    assert_ne!(other_cs.root(), &trusted_root);
+    let mut tp_low_atk = BinTranscript::new(b"labinius71-low-swap");
+    bind_spine_labinius71(&params, &trusted_root, &mut tp_low_atk).unwrap();
+    let (pw_atk, mut claims_atk) = word_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
+    let (pb_atk, cb_atk) = binext_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
+    let (ps_atk, cs_atk) = sponge_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
+    claims_atk.extend(cb_atk);
+    claims_atk.extend(cs_atk);
+    let swapped_low = prove_spine_labinius71(&params, &other_bits, other_cs, &claims_atk, &mut tp_low_atk).unwrap();
+
+    let mut tv_low_swap = BinTranscript::new(b"labinius71-low-swap");
+    bind_spine_labinius71(&params, &trusted_root, &mut tv_low_swap).unwrap();
+    let mut vclaims_atk = word_co.verify(&inst.layout, &pw_atk, &mut tv_low_swap).unwrap();
+    vclaims_atk.extend(binext_co.verify(&inst.layout, &pb_atk, &mut tv_low_swap).unwrap());
+    vclaims_atk.extend(sponge_co.verify(&inst.layout, &ps_atk, &mut tv_low_swap).unwrap());
+    assert_eq!(
+        verify_spine_labinius71(&params, &trusted_root, &vclaims_atk, &swapped_low, &mut tv_low_swap.clone()),
+        Err(LaBinius71Error::RootMismatch)
+    );
+    verify_spine_labinius71(&params, &swapped_low.root, &vclaims_atk, &swapped_low, &mut tv_low_swap).unwrap();
 }
