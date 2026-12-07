@@ -325,7 +325,7 @@ theorem fakeVal_g : fakeVal ⟨["g"]⟩ tBBB = constFalse := by
     dite_eq_right (fun h => absurd h.1 (by decide)), dite_eq_left ⟨rfl, rfl⟩]
   rfl
 
-def wtF : Wt [] vF tBB := Wt.fvar [] _ _ 0
+private def wtVarF : Wt [] vF tBB := Wt.fvar [] _ _ 0
 
 def wtG : Wt [] vG tBBB := Wt.fvar [] _ _ 0
 
@@ -333,9 +333,9 @@ def wtA : Wt [] vA tB := Wt.fvar [] _ _ 0
 
 def wtK : Wt [] vK tBB := Wt.fvar [] _ _ 0
 
-def wtH₁ : Wt [] fakeH₁ tB :=
+private def wtH₁ : Wt [] fakeH₁ tB :=
   Wt.app [] _ vG tBBB tB 0 0
-    (Wt.app [] _ vF tBB (arrowAt 0 tBBB tB) 0 0 (Wt.const [] _ _ _ 0) wtF) wtG
+    (Wt.app [] _ vF tBB (arrowAt 0 tBBB tB) 0 0 (Wt.const [] _ _ _ 0) wtVarF) wtG
 
 def wtH₂ : Wt [] fakeH₂ tB :=
   Wt.app [] _ vK tBB tB 0 0
@@ -365,7 +365,7 @@ theorem appThm_needs_eq_type :
     cases hm with
     | inl h' => exact h' ▸ h₁
     | inr h' => exact h' ▸ h₂))
-  rw [denote_unique fakeModel wl (Wt.app [] vF vA tB tB 0 0 wtF wtA) (),
+  rw [denote_unique fakeModel wl (Wt.app [] vF vA tB tB 0 0 wtVarF wtA) (),
     denote_unique fakeModel wr (Wt.app [] vG vK tBB tB 0 0 wtG wtK) ()] at he
   have he' : asProp ((fakeVal ⟨["f"]⟩ tBB : uSem tB → uSem tB) (fakeVal ⟨["a"]⟩ tB)) =
       asProp ((fakeVal ⟨["g"]⟩ tBBB : uSem tBB → uSem tB) (fakeVal ⟨["k"]⟩ tBB)) := he
