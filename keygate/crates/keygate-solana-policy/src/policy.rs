@@ -26,6 +26,8 @@ pub const POLICY_SIGN_DOMAIN: &str = "keygate-solana-policy/vault-policy/v1";
 pub const ACTION_SIGN_DOMAIN: &str = "keygate-solana-policy/broker-action/v1";
 /// Domain separation prefix for `keygate` policy admission receipts.
 pub const RECEIPT_DOMAIN: &str = "keygate-solana-policy/admission-receipt/v1";
+/// Standard Solana epoch length in slots (`432,000` slots).
+pub const DEFAULT_SOLANA_SLOTS_PER_EPOCH: u64 = 432_000;
 
 /// An owner-pinned liquidity pool entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,10 +52,13 @@ impl PinnedPool {
 /// `owner_pubkey`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultPolicy {
+    pub program_id: [u8; 32],
     pub vault_id: [u8; 32],
     pub owner_pubkey: [u8; 32],
     pub broker_pubkey: [u8; 32],
     pub policy_version: u64,
+    /// Number of Solana slots per spend-cap epoch (`epoch = slot / slots_per_epoch`; must be `> 0`).
+    pub slots_per_epoch: u64,
     pub max_action_notional_usd: u64,
     pub max_drawdown_bps: u16,
     pub epoch_spend_cap_usd: u64,
@@ -64,13 +69,25 @@ pub struct VaultPolicy {
 }
 
 impl VaultPolicy {
+    /// Canonical epoch derived deterministically from `slot` and `self.slots_per_epoch`.
+    #[inline]
+    pub fn epoch_for_slot(&self, slot: u64) -> u64 {
+        slot / self.slots_per_epoch
+    }
+
     /// Validate internal policy invariants (bounds, pool asset indices, shape).
     pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.program_id == [0u8; 32] {
+            return Err(PolicyError::InvalidPolicy("zero program_id"));
+        }
         if self.owner_pubkey == [0u8; 32] || self.broker_pubkey == [0u8; 32] {
             return Err(PolicyError::InvalidPolicy("zero owner or broker pubkey"));
         }
         if self.policy_version == 0 {
             return Err(PolicyError::InvalidPolicy("policy_version must be >= 1"));
+        }
+        if self.slots_per_epoch == 0 {
+            return Err(PolicyError::InvalidPolicy("slots_per_epoch must be >= 1"));
         }
         if (self.max_drawdown_bps as u64) > BPS_DENOM {
             return Err(PolicyError::InvalidPolicy("max_drawdown_bps > 10_000"));
@@ -106,11 +123,13 @@ impl VaultPolicy {
 
     /// Canonical little-endian wire encoding of `VaultPolicy`.
     pub fn to_canonical_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(512);
+        let mut out = Vec::with_capacity(560);
+        out.extend_from_slice(&self.program_id);
         out.extend_from_slice(&self.vault_id);
         out.extend_from_slice(&self.owner_pubkey);
         out.extend_from_slice(&self.broker_pubkey);
         out.extend_from_slice(&self.policy_version.to_le_bytes());
+        out.extend_from_slice(&self.slots_per_epoch.to_le_bytes());
         out.extend_from_slice(&self.max_action_notional_usd.to_le_bytes());
         out.extend_from_slice(&self.max_drawdown_bps.to_le_bytes());
         out.extend_from_slice(&self.epoch_spend_cap_usd.to_le_bytes());
@@ -250,15 +269,26 @@ impl PolicyAdmissionReceipt {
 }
 
 /// Canonical domain-separated 32-byte digest signed by the broker Ed25519 key
-/// over an admitted action, position check, and receipt.
+/// over an admitted action, binding `(program_id, vault_id, policy_hash,
+/// instruction_data, action, position_check, receipt)` under [`ACTION_SIGN_DOMAIN`].
+///
+/// Binding `program_id`, `vault_id`, and `policy_hash` prevents cross-vault and
+/// cross-program replay even when multiple vaults share a broker signing key.
 pub fn broker_action_signing_digest(
+    program_id: &[u8; 32],
     vault_id: &[u8; 32],
+    policy_hash: &[u8; 32],
+    instruction_data: &[u8],
     action: &AgentVaultAction,
     position_check: &PositionCheckResult,
     receipt: &PolicyAdmissionReceipt,
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(32 + 64 + 32 + 32);
+    let instruction_hash = *blake3::hash(instruction_data).as_bytes();
+    let mut buf = Vec::with_capacity(32 * 6 + 64);
+    buf.extend_from_slice(program_id);
     buf.extend_from_slice(vault_id);
+    buf.extend_from_slice(policy_hash);
+    buf.extend_from_slice(&instruction_hash);
     buf.extend_from_slice(&action.to_wire_bytes());
     buf.extend_from_slice(&position_check.digest());
     buf.extend_from_slice(&receipt.receipt_digest);
@@ -295,6 +325,19 @@ pub enum PolicyError {
     },
     #[error("slot regression: current_slot {current_slot} < last_slot {last_slot}")]
     SlotRegression { current_slot: u64, last_slot: u64 },
+    #[error(
+        "epoch/slot mismatch: claimed epoch {claimed_epoch} != slot-derived epoch {derived_epoch} at slot {slot}"
+    )]
+    EpochSlotMismatch {
+        claimed_epoch: u64,
+        derived_epoch: u64,
+        slot: u64,
+    },
+    #[error("claimed slot {claimed_slot} exceeds trusted slot ceiling {trusted_slot}")]
+    UntrustedFutureSlot {
+        claimed_slot: u64,
+        trusted_slot: u64,
+    },
     #[error("unpinned pool index {pool_idx} (registry has {num_pools} pools)")]
     UnpinnedPoolIndex { pool_idx: u8, num_pools: usize },
     #[error("pool asset pair mismatch for pool {pool_idx}")]
@@ -403,12 +446,13 @@ impl PolicyEngine {
             ));
         }
         let policy_hash = signed_policy.policy.signing_digest();
+        let initial_last_slot = initial_epoch.saturating_mul(signed_policy.policy.slots_per_epoch);
         Ok(Self {
             signed_policy,
             policy_hash,
             high_water_mark_usd: initial_high_water_mark_usd,
             last_nonce: 0,
-            last_slot: 0,
+            last_slot: initial_last_slot,
             current_epoch: initial_epoch,
             epoch_spent_usd: 0,
             window_log: VecDeque::new(),
@@ -448,7 +492,8 @@ impl PolicyEngine {
     /// same `vault_id` and `owner_pubkey`). Also unpauses the vault if paused.
     pub fn update_policy(&mut self, next: SignedVaultPolicy) -> Result<(), PolicyError> {
         next.verify()?;
-        if next.policy.vault_id != self.signed_policy.policy.vault_id
+        if next.policy.program_id != self.signed_policy.policy.program_id
+            || next.policy.vault_id != self.signed_policy.policy.vault_id
             || next.policy.owner_pubkey != self.signed_policy.policy.owner_pubkey
         {
             return Err(PolicyError::PolicyIdentityMismatch);
@@ -497,6 +542,22 @@ impl PolicyEngine {
                 last_slot: self.last_slot,
             });
         }
+        // Derive the epoch strictly from `ctx.current_slot` so a caller cannot reset epoch spend
+        // caps by bumping `ctx.current_epoch` without advancing the slot across an epoch boundary.
+        let derived_epoch = policy.epoch_for_slot(ctx.current_slot);
+        if ctx.current_epoch != derived_epoch {
+            return Err(PolicyError::EpochSlotMismatch {
+                claimed_epoch: ctx.current_epoch,
+                derived_epoch,
+                slot: ctx.current_slot,
+            });
+        }
+        if derived_epoch < self.current_epoch {
+            return Err(PolicyError::SlotRegression {
+                current_slot: ctx.current_slot,
+                last_slot: self.last_slot,
+            });
+        }
         if ctx.current_slot > action.deadline_slot() {
             return Err(PolicyError::DeadlineExpired {
                 current_slot: ctx.current_slot,
@@ -518,13 +579,13 @@ impl PolicyEngine {
                     action.action_digest(),
                     position_check.digest(),
                     ctx.current_slot,
-                    ctx.current_epoch,
+                    derived_epoch,
                     expected_nonce,
                     0,
                     nav,
                     self.high_water_mark_usd,
                 );
-                let next_epoch_spent = if ctx.current_epoch > self.current_epoch {
+                let next_epoch_spent = if derived_epoch > self.current_epoch {
                     0
                 } else {
                     self.epoch_spent_usd
@@ -541,7 +602,7 @@ impl PolicyEngine {
                     executed_amount_out: 0,
                     next_nonce: expected_nonce,
                     next_slot: ctx.current_slot,
-                    next_epoch: ctx.current_epoch.max(self.current_epoch),
+                    next_epoch: derived_epoch,
                     next_epoch_spent_usd: next_epoch_spent,
                     next_hwm_usd: self.high_water_mark_usd,
                     notional_usd: 0,
@@ -647,8 +708,8 @@ impl PolicyEngine {
                     });
                 }
 
-                // Per-epoch cumulative spend cap.
-                let base_epoch_spent = if ctx.current_epoch > self.current_epoch {
+                // Per-epoch cumulative spend cap (resets ONLY on slot-derived epoch rollover).
+                let base_epoch_spent = if derived_epoch > self.current_epoch {
                     0
                 } else {
                     self.epoch_spent_usd
@@ -697,7 +758,7 @@ impl PolicyEngine {
                     action.action_digest(),
                     position_check.digest(),
                     ctx.current_slot,
-                    ctx.current_epoch,
+                    derived_epoch,
                     expected_nonce,
                     notional_usd,
                     post_nav_usd,
@@ -716,7 +777,7 @@ impl PolicyEngine {
                     executed_amount_out: ctx.executed_amount_out,
                     next_nonce: expected_nonce,
                     next_slot: ctx.current_slot,
-                    next_epoch: ctx.current_epoch.max(self.current_epoch),
+                    next_epoch: derived_epoch,
                     next_epoch_spent_usd: projected_epoch,
                     next_hwm_usd,
                     notional_usd,

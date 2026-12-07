@@ -60,12 +60,15 @@ fn build_fixture() -> (
     let owner_pk: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
     let broker_pk: [u8; 32] = broker_kp.public_key().as_ref().try_into().unwrap();
     let vault_id = [0x55u8; 32];
+    let program_id = [0x99u8; 32];
 
     let policy = VaultPolicy {
+        program_id,
         vault_id,
         owner_pubkey: owner_pk,
         broker_pubkey: broker_pk,
         policy_version: 1,
+        slots_per_epoch: 100,
         max_action_notional_usd: 25_000_000_000,
         max_drawdown_bps: 500,
         epoch_spend_cap_usd: 60_000_000_000,
@@ -103,7 +106,7 @@ fn build_fixture() -> (
         SecretBytes::new(broker_seed_bytes.to_vec()),
         signed_policy,
         nav,
-        1,
+        0,
     )
     .unwrap();
     (signer, owner, vault_id, balances, prices)
@@ -135,7 +138,7 @@ fn broker_signs_admitted_dcbor_action_and_redacts_secret_material() {
     let raw_dcbor = action.to_dcbor_bytes();
     let ctx = EvaluationContext {
         current_slot: 50,
-        current_epoch: 1,
+        current_epoch: 0,
         pre_balances: balances,
         oracle_prices: prices,
         executed_amount_out: 100_000_000,
@@ -178,7 +181,7 @@ fn audit_before_effect_fails_closed_without_signing_or_mutating_nonce() {
     let raw_dcbor = action.to_dcbor_bytes();
     let ctx = EvaluationContext {
         current_slot: 50,
-        current_epoch: 1,
+        current_epoch: 0,
         pre_balances: balances,
         oracle_prices: prices,
         executed_amount_out: 50_000_000,
@@ -205,7 +208,7 @@ fn broker_refuses_compromised_agent_attacks_without_signing() {
 
     let ctx = EvaluationContext {
         current_slot: 50,
-        current_epoch: 1,
+        current_epoch: 0,
         pre_balances: balances,
         oracle_prices: prices,
         executed_amount_out: 250_000_000,
@@ -297,7 +300,7 @@ fn signed_wire_bytes_roundtrip_and_reject_tamper() {
     };
     let ctx1 = EvaluationContext {
         current_slot: 50,
-        current_epoch: 1,
+        current_epoch: 0,
         pre_balances: balances,
         oracle_prices: prices,
         executed_amount_out: 100_000_000,
@@ -312,11 +315,18 @@ fn signed_wire_bytes_roundtrip_and_reject_tamper() {
         .expect("rebalance signs");
     signed1.verify_signature().expect("verify_signature passes");
 
-    // Verify broker Ed25519 signature directly over the canonical wire bytes.
+    // Verify broker Ed25519 signature directly over the domain-separated signing_digest
+    // (NOT raw instruction_data, which lacks vault_id/program_id/policy_hash binding).
     let raw = &signed1.instruction_data;
     signature::UnparsedPublicKey::new(&signature::ED25519, &broker_pk)
-        .verify(raw, &signed1.signature)
-        .expect("Ed25519 verifies directly over signed wire bytes");
+        .verify(&signed1.signing_digest, &signed1.signature)
+        .expect("Ed25519 verifies directly over domain-separated signing_digest");
+    assert!(
+        signature::UnparsedPublicKey::new(&signature::ED25519, &broker_pk)
+            .verify(raw, &signed1.signature)
+            .is_err(),
+        "signature must NOT verify over raw unbound instruction_data"
+    );
 
     // Exact byte-offset layout check: 208 + 16 * num_limits (2 limits => 240 bytes).
     assert_eq!(raw.len(), 208 + 16 * 2);
@@ -376,7 +386,7 @@ fn signed_wire_bytes_roundtrip_and_reject_tamper() {
     };
     let ctx2 = EvaluationContext {
         current_slot: 65,
-        current_epoch: 1,
+        current_epoch: 0,
         pre_balances: post1,
         oracle_prices: prices,
         executed_amount_out: 5_000_000_000,
@@ -400,7 +410,7 @@ fn signed_wire_bytes_roundtrip_and_reject_tamper() {
     };
     let ctx3 = EvaluationContext {
         current_slot: 70,
-        current_epoch: 1,
+        current_epoch: 0,
         pre_balances: signed2.position_check.post_balances,
         oracle_prices: prices,
         executed_amount_out: 0,
@@ -418,4 +428,204 @@ fn signed_wire_bytes_roundtrip_and_reject_tamper() {
     assert_eq!(decoded3.pool_id, [0u8; 32]);
     assert_eq!(decoded3.amount_in, 0);
     assert_eq!(decoded3.nonce, 3);
+}
+
+/// Regression test: broker Ed25519 signatures bind `(program_id, vault_id, policy_hash)` via
+/// `broker_action_signing_digest`, so a signature admitted for Vault A can NEVER be replayed onto
+/// Vault B sharing the same broker key, onto another program, or under another policy hash.
+#[test]
+fn broker_signature_binds_vault_program_and_policy_against_cross_vault_replay() {
+    let (_dir, broker) = open_test_broker(None);
+    let (signer_a, owner, vault_a, balances, prices) = build_fixture();
+    let program_a = signer_a.program_id();
+    let policy_hash_a = signer_a.policy_hash();
+
+    // Register a second vault (Vault B) sharing the EXACT same broker keypair.
+    let vault_b = [0x66u8; 32];
+    let policy_b = VaultPolicy {
+        program_id: program_a,
+        vault_id: vault_b,
+        owner_pubkey: owner.public_key().as_ref().try_into().unwrap(),
+        broker_pubkey: signer_a.public_key(),
+        policy_version: 1,
+        slots_per_epoch: 100,
+        max_action_notional_usd: 25_000_000_000,
+        max_drawdown_bps: 500,
+        epoch_spend_cap_usd: 60_000_000_000,
+        sliding_window_slots: 10,
+        sliding_window_cap_usd: 30_000_000_000,
+        pinned_pools: vec![PinnedPool {
+            pool_id: [0xA1; 32],
+            in_asset: 0,
+            out_asset: 1,
+            max_slippage_bps: 100,
+        }],
+        position_limits: PositionLimits {
+            num_assets: 3,
+            limits: vec![],
+        },
+    };
+    let signed_policy_b = SignedVaultPolicy::sign(policy_b, &owner).unwrap();
+    let nav = compute_nav_usd(&balances, &prices, 3).unwrap();
+    let signer_b = SolanaVaultSigner::new(
+        SecretBytes::new(vec![0x42u8; 32]),
+        signed_policy_b,
+        nav,
+        0,
+    )
+    .unwrap();
+    let policy_hash_b = signer_b.policy_hash();
+    assert_eq!(signer_a.public_key(), signer_b.public_key());
+
+    broker.register_solana_vault(signer_a).unwrap();
+    broker.register_solana_vault(signer_b).unwrap();
+
+    let action = AgentVaultAction::SwapPinned {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 5_000_000_000,
+        min_amount_out: 49_750_000,
+        max_slippage_bps: 50,
+        deadline_slot: 100,
+        nonce: 1,
+    };
+    let ctx = EvaluationContext {
+        current_slot: 50,
+        current_epoch: 0,
+        pre_balances: balances,
+        oracle_prices: prices,
+        executed_amount_out: 50_000_000,
+    };
+    let signed_a = broker
+        .sign_solana_vault_action(
+            Caller { uid: Some(1000) },
+            &vault_a,
+            &action.to_dcbor_bytes(),
+            &ctx,
+        )
+        .expect("vault A signs");
+
+    // Verifies strictly for Vault A / Program A / Policy A.
+    signed_a
+        .verify_for_vault(&program_a, &vault_a, &policy_hash_a)
+        .expect("honest verification passes");
+
+    // Cross-vault replay against Vault B fails!
+    assert!(matches!(
+        signed_a
+            .verify_for_vault(&program_a, &vault_b, &policy_hash_a)
+            .unwrap_err(),
+        SolanaVaultError::InvalidBrokerSignature
+    ));
+    let mut swapped_vault = signed_a.clone();
+    swapped_vault.vault_id = vault_b;
+    swapped_vault.receipt.vault_id = vault_b;
+    assert!(matches!(
+        swapped_vault.verify_signature().unwrap_err(),
+        SolanaVaultError::InvalidBrokerSignature
+    ));
+
+    // Cross-program replay fails!
+    let other_program = [0xAA; 32];
+    let mut swapped_program = signed_a.clone();
+    swapped_program.program_id = other_program;
+    assert!(matches!(
+        swapped_program.verify_signature().unwrap_err(),
+        SolanaVaultError::InvalidBrokerSignature
+    ));
+
+    // Cross-policy replay fails!
+    let mut swapped_policy = signed_a;
+    swapped_policy.receipt.policy_hash = policy_hash_b;
+    assert!(matches!(
+        swapped_policy.verify_signature().unwrap_err(),
+        SolanaVaultError::InvalidBrokerSignature
+    ));
+}
+
+/// Regression test: broker rejects caller-bumped `current_epoch` and spoofed future slots exceeding
+/// a trusted slot ceiling without writing an audit entry or consuming the vault nonce.
+#[test]
+fn broker_rejects_caller_bumped_epoch_and_untrusted_future_slot() {
+    let (_dir, broker) = open_test_broker(None);
+    let (signer, _owner, vault_id, balances, prices) = build_fixture();
+    let signer = signer.with_trusted_slot_source(|| 60);
+    broker.register_solana_vault(signer).unwrap();
+
+    let action = AgentVaultAction::SwapPinned {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 5_000_000_000,
+        min_amount_out: 49_750_000,
+        max_slippage_bps: 50,
+        deadline_slot: 500,
+        nonce: 1,
+    };
+
+    // 1. Caller bumps current_epoch=1 at slot 50 (derived epoch is 0): REJECTED!
+    let bumped_epoch_ctx = EvaluationContext {
+        current_slot: 50,
+        current_epoch: 1,
+        pre_balances: balances,
+        oracle_prices: prices,
+        executed_amount_out: 50_000_000,
+    };
+    assert!(matches!(
+        broker
+            .sign_solana_vault_action(
+                Caller { uid: Some(1000) },
+                &vault_id,
+                &action.to_dcbor_bytes(),
+                &bumped_epoch_ctx,
+            )
+            .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::EpochSlotMismatch {
+            claimed_epoch: 1,
+            derived_epoch: 0,
+            slot: 50,
+        })
+    ));
+
+    // 2. Caller spoofs slot 150 > trusted ceiling 60 to jump into epoch 1: REJECTED!
+    let future_slot_ctx = EvaluationContext {
+        current_slot: 150,
+        current_epoch: 1,
+        pre_balances: balances,
+        oracle_prices: prices,
+        executed_amount_out: 50_000_000,
+    };
+    assert!(matches!(
+        broker
+            .sign_solana_vault_action(
+                Caller { uid: Some(1000) },
+                &vault_id,
+                &action.to_dcbor_bytes(),
+                &future_slot_ctx,
+            )
+            .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::UntrustedFutureSlot {
+            claimed_slot: 150,
+            trusted_slot: 60,
+        })
+    ));
+
+    // 3. Honest request within trusted slot ceiling (slot 50, derived epoch 0) STILL succeeds at nonce 1!
+    let honest_ctx = EvaluationContext {
+        current_slot: 50,
+        current_epoch: 0,
+        pre_balances: balances,
+        oracle_prices: prices,
+        executed_amount_out: 50_000_000,
+    };
+    let signed = broker
+        .sign_solana_vault_action(
+            Caller { uid: Some(1000) },
+            &vault_id,
+            &action.to_dcbor_bytes(),
+            &honest_ctx,
+        )
+        .expect("honest action signs at nonce 1");
+    signed.verify_signature().unwrap();
 }

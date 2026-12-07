@@ -517,6 +517,7 @@ impl<T: WireTransport, W: DurableWal> IsolatedQuorumParty<T, W> {
         let cert = LatchCertificate::assemble(&record, acks);
         let certified_by = self.custodian.verify_certificate(&cert)?;
         let mut openings = Vec::new();
+        let mut pre_blamed = Vec::new();
         if openers.contains(&me) {
             let own = self.custodian.open(leaf, msg, &cert)?;
             let wire = encode_opening(&own);
@@ -525,19 +526,28 @@ impl<T: WireTransport, W: DurableWal> IsolatedQuorumParty<T, W> {
             }
             openings.push(own);
         }
+        let mut seen_peers = Vec::with_capacity(peers.len());
         for &peer in peers.iter().filter(|p| openers.contains(p)) {
-            if let Ok(raw) = recv_from(&mut self.transport, peer, ROUND_SHAMIR_SHARE)
-                && let Some(opening) = decode_opening(peer, &raw)
-            {
-                openings.push(opening);
+            if seen_peers.contains(&peer) {
+                continue;
+            }
+            seen_peers.push(peer);
+            if let Ok(raw) = recv_from(&mut self.transport, peer, ROUND_SHAMIR_SHARE) {
+                match decode_opening(peer, &raw) {
+                    Some(opening) if opening.leaf == record.leaf => openings.push(opening),
+                    _ => pre_blamed.push(peer),
+                }
             }
         }
-        let (signature, blamed) = combine_shamir_robust(
+        let (signature, mut blamed) = combine_shamir_robust(
             self.custodian.config(),
             self.custodian.tree(),
             &record,
             &openings,
         )?;
+        blamed.extend(pre_blamed);
+        blamed.sort_unstable();
+        blamed.dedup();
         if !quorum_jorts_verify(self.custodian.tree().public_key(), msg, &signature) {
             return Err(NodeError::Quorum(QuorumError::SignatureVerifyFailed));
         }
@@ -2879,6 +2889,41 @@ mod tests {
             }
             let outcome = result.as_ref().unwrap();
             assert!(quorum_jorts_verify(&pk, b"msg", &outcome.signature));
+            assert_eq!(outcome.blamed, vec![4]);
+        }
+    }
+
+    /// Regression test: corrupt custodian 4 acks honestly and then sends a wire opening with
+    /// `leaf ^ 1`. Every honest party MUST exclude and blame custodian 4 and still produce the
+    /// verified signature cleanly (never aborting with `MalformedOpening`).
+    #[test]
+    fn corrupt_leaf_opening_on_the_wire_is_excluded_and_blamed_without_abort() {
+        let staged = staged_3_of_7();
+        let pk = *staged.tree.public_key();
+        let online = [0usize, 1, 2, 3, 4];
+        let corrupt_leaf = |p: usize| -> Option<Tamper> {
+            (p == 4).then(|| {
+                Box::new(|_: usize, tag: u32, payload: &mut Vec<u8>| {
+                    if tag == ROUND_SHAMIR_SHARE && payload.len() >= 8 {
+                        // Flip LSB of big-endian `leaf` (`leaf ^= 1`).
+                        payload[7] ^= 1;
+                    }
+                }) as Tamper
+            })
+        };
+        let (nodes, _) = quorum_nodes(SESSION, custodians_of(&staged, &online), corrupt_leaf);
+        let results = run_quorum(nodes, &online, &[1, 2, 3, 4], 0, b"leaf-xor-1");
+        for (result, custodian) in &results {
+            if custodian.party() == 4 {
+                continue;
+            }
+            let outcome = result.as_ref().unwrap_or_else(|e| {
+                panic!(
+                    "honest party {} aborted on corrupt leaf ^ 1 opening: {e:?}",
+                    custodian.party()
+                )
+            });
+            assert!(quorum_jorts_verify(&pk, b"leaf-xor-1", &outcome.signature));
             assert_eq!(outcome.blamed, vec![4]);
         }
     }
