@@ -24,5 +24,6 @@ pub mod channel;
 pub mod ed25519_strict;
 pub mod ed448_slash;
 pub mod protocol;
+pub mod tab_voucher;
 
 pub use dregg_id;

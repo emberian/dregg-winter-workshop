@@ -40,16 +40,21 @@ use bonsai_model::{
 use dark_3pc_core::mpc::ring::linear::Codes;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    ksk_upload_dispute58_root, pack_bits, unpack_bits, DirectStreamSketch, KskUpload,
-    PrestagedMask, StreamLayerParams, StreamMaskPublic, StreamParams, StreamQuery, StreamReject,
-    StreamResponse, StreamServerLayer, StreamSession, WorkerReceipt, WORKER_MANIFEST_DOMAIN,
-    WORKER_RECEIPT_WIRE_BYTES, Q_STREAM,
+    default_packed_block_cols, ksk_upload_dispute58_root, pack_bits, unpack_bits,
+    DirectStreamSketch, KskUpload, PackedDirectStreamSketch, PackedPrestagedMask,
+    PackedStreamResponse, PackedStreamServerLayer, PrestagedMask, StreamLayerParams,
+    StreamMaskPublic, StreamParams, StreamQuery, StreamReject, StreamResponse, StreamServerLayer,
+    StreamSession, WorkerReceipt, WORKER_MANIFEST_DOMAIN, WORKER_RECEIPT_WIRE_BYTES, Q_STREAM,
 };
 use dark_pouw::xof::{ds, Digest, SeedSource, Ts};
 use dregg_id::ed448::{
     Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN,
 };
 use dreggference_wire::col_dispute::dispute58::CaseKind;
+use dreggference_wire::tab_voucher::{
+    CheckpointedTabPayer, Digest32 as TabDigest32, TabTickFrame, TabTickVerifier, TabTickVoucher,
+    DEFAULT_MAX_STEP_TICKS,
+};
 use ed25519_dalek::SigningKey;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -166,6 +171,10 @@ pub struct BonsaiRunConfig {
     pub crs_seed: Digest,
     /// Upper bound on rows per `StreamSession` query (accounts for prefill * limbs).
     pub max_session_rows: usize,
+    /// Multi-row ring-slot batch packing width (`0` or `1` uses unpacked single-row queries;
+    /// `R >= 2` enables `PackedStreamBatchQuery` packing `R` activation rows into disjoint
+    /// negacyclic coefficient slots under one Galois key with direct `i16` limb fusion).
+    pub packed_batch_rows: usize,
 }
 
 impl Default for BonsaiRunConfig {
@@ -179,6 +188,7 @@ impl Default for BonsaiRunConfig {
             stream_lm_head: false,
             crs_seed: STREAM_CRS,
             max_session_rows: 64,
+            packed_batch_rows: 0,
         }
     }
 }
@@ -202,6 +212,15 @@ impl BonsaiRunConfig {
             return Err(InferenceError::InvalidMatrixDims(
                 "max_session_rows must be >= 1".into(),
             ));
+        }
+        if self.packed_batch_rows > 1 {
+            let ring_n = self.stream_params().n;
+            if self.packed_batch_rows > ring_n {
+                return Err(InferenceError::InvalidMatrixDims(format!(
+                    "packed_batch_rows {} exceeds ring degree {ring_n}",
+                    self.packed_batch_rows
+                )));
+            }
         }
         Ok(())
     }
@@ -232,14 +251,23 @@ impl BonsaiRunConfig {
 pub struct BonsaiProjStats {
     pub projections: usize,
     pub stream_queries: usize,
+    pub packed_queries: usize,
     pub total_limbs: usize,
     /// Encrypted activation query bytes sent (session key uploads excluded).
     pub query_bytes: usize,
+    /// Session Galois key (`KskUpload`) bytes sent.
+    pub ksk_upload_bytes: usize,
+    /// Compact `b*` + `y_root` response bytes received from worker.
+    pub response_bytes: usize,
     pub sk_reads: u64,
     pub verified_receipts: usize,
     pub verified_stream_receipts: usize,
     pub rejected_queries: usize,
     pub rejected_sk_reads: u64,
+    /// Post-quantum `Tab` PayWord ticks released strictly after `DirectStreamSketch` verification.
+    pub tab_ticks_released: u32,
+    /// Projections where `0` `Tab` PayWord ticks were released due to tamper/rejection.
+    pub tab_ticks_blocked: u32,
     pub setup_ms: f64,
     pub prestage_ms: f64,
     pub infer_ms: f64,
@@ -1915,6 +1943,250 @@ struct ActiveWavefrontStep {
     prestaged: HashMap<String, PrestagedMask>,
 }
 
+/// Public worst-case `i16` balanced-radix plan derived strictly from `(lp, q_max)` (zero secret
+/// activation dependence). Unlike the `i8`-clamped plan, encodes `q_max` directly in `n_limbs = 1`
+/// whenever `q_max` fits `lp.msg_abs_max`, halving both uplink and downlink traffic on real Bonsai
+/// `ColMaxNorm7` layers at `act_bits = 10` (`q_max = 511`).
+pub fn public_balanced_radix_plan_i16(
+    lp: &StreamLayerParams,
+    q_max: i32,
+) -> Result<(i16, usize, i64), InferenceError> {
+    let window = u128::try_from(lp.msg_abs_max).unwrap_or(0);
+    if window == 0 || q_max <= 0 || q_max > i32::from(i16::MAX) {
+        return Err(engine_err("StreamReinsPIRe invalid public i16 window or q_max"));
+    }
+    let k_u = lp.k as u128;
+    let l1_u = u128::from(lp.col_l1_max);
+    let l2_u = u128::from(lp.col_l2sq_max);
+    let w2 = window.saturating_mul(window);
+    let fits = |cand: i32| -> bool {
+        let c = cand as u128;
+        c.saturating_mul(l1_u) <= window || k_u.saturating_mul(c * c).saturating_mul(l2_u) <= w2
+    };
+    let lmax = if fits(q_max) {
+        q_max as i16
+    } else {
+        let (mut lo, mut hi) = (0i32, q_max);
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return Err(engine_err(format!(
+                "StreamReinsPIRe public i16 window too small for layer {} (K={}, msg_abs_max={})",
+                lp.layer, lp.k, lp.msg_abs_max
+            )));
+        }
+        lo as i16
+    };
+    let lm = i64::from(lmax);
+    let base = 2 * lm + 1;
+    let mut n_limbs = 1usize;
+    let mut cap = lm;
+    while cap < i64::from(q_max) {
+        n_limbs += 1;
+        cap = cap.saturating_mul(base).saturating_add(lm);
+    }
+    Ok((lmax, n_limbs, base))
+}
+
+/// Split quantized `i16` activations (`rows x k`) into `n_limbs` balanced-radix `i16` slices
+/// (`limb_idx * rows * k + r * k + c`). Zero-division fast path when `n_limbs == 1`.
+pub fn split_balanced_radix_i16(
+    data: &[i16],
+    rows: usize,
+    k: usize,
+    lmax: i16,
+    n_limbs: usize,
+    base: i64,
+) -> Result<Vec<i16>, InferenceError> {
+    if data.len() != rows * k || n_limbs == 0 {
+        return Err(engine_err("split_balanced_radix_i16 shape mismatch"));
+    }
+    if n_limbs == 1 {
+        return Ok(data.to_vec());
+    }
+    let lm = i64::from(lmax);
+    let stride = rows * k;
+    let mut out = vec![0i16; n_limbs * stride];
+    for idx in 0..stride {
+        let mut v = i64::from(data[idx]);
+        for p in 0..n_limbs {
+            let rem = v.rem_euclid(base);
+            let d = if rem > lm { rem - base } else { rem };
+            out[p * stride + idx] = d as i16;
+            v = (v - d) / base;
+        }
+        if v != 0 {
+            return Err(engine_err("split_balanced_radix_i16 residual overflow"));
+        }
+    }
+    Ok(out)
+}
+
+struct PreparedPackedStreamLayer {
+    int_weight: IntWeight,
+    server: PackedStreamServerLayer,
+    mask_public: StreamMaskPublic,
+    sketch: Mutex<PackedDirectStreamSketch>,
+}
+
+struct ActivePackedStep {
+    packed_rows: usize,
+    session: StreamSession,
+    prestaged: HashMap<String, PackedPrestagedMask>,
+}
+
+/// Stateful post-quantum `Tab` / `PayWord` micropayment tick session coupled to a confidential
+/// `StreamReinsPIRe` backend.
+///
+/// Releases exactly `1` `TurboSHAKE256` `32 B` PayWord preimage (`108 B` canonical wire frame,
+/// `< 100 ns` worker verify, zero per-layer elliptic-curve signatures) **strictly after**
+/// `DirectStreamSketch` / `PackedDirectStreamSketch` pre-decrypt verification passes, and releases
+/// `0` ticks whenever a worker response is tampered or rejected.
+pub struct TabTickSession {
+    payer: CheckpointedTabPayer,
+    verifier: TabTickVerifier,
+    released_ticks: u32,
+    verified_ticks: u32,
+    blocked_on_tamper: u32,
+    last_tick: Option<TabTickFrame>,
+}
+
+impl TabTickSession {
+    /// Construct a paired payer + verifier PayWord session bound to `(tab_id, allowance_id, chain_id)`.
+    pub fn new(
+        tab_id: TabDigest32,
+        allowance_id: TabDigest32,
+        chain_id: TabDigest32,
+        max_ticks: u32,
+        unit_price: u64,
+        pay_seed: TabDigest32,
+    ) -> Result<Self, InferenceError> {
+        let (payer, pay_root) =
+            CheckpointedTabPayer::new(tab_id, allowance_id, chain_id, max_ticks, pay_seed)
+                .map_err(|e| engine_err(format!("TabTickSession payer init failed: {e}")))?;
+        let verifier = TabTickVerifier::new(
+            tab_id,
+            allowance_id,
+            chain_id,
+            pay_root,
+            max_ticks,
+            unit_price,
+            DEFAULT_MAX_STEP_TICKS,
+        )
+        .map_err(|e| engine_err(format!("TabTickSession verifier init failed: {e}")))?;
+        Ok(Self {
+            payer,
+            verifier,
+            released_ticks: 0,
+            verified_ticks: 0,
+            blocked_on_tamper: 0,
+            last_tick: None,
+        })
+    }
+
+    /// Construct a fresh OS-CSPRNG seeded `TabTickSession` with `max_ticks` ticks at `unit_price`.
+    pub fn ephemeral_os_seeded(max_ticks: u32, unit_price: u64) -> Result<Self, InferenceError> {
+        let entropy = SeedSource::OsEntropy;
+        let tab_id = entropy.draw(b"dreggference/tab-session/tab-id");
+        let allowance_id = entropy.draw(b"dreggference/tab-session/allowance-id");
+        let chain_id = entropy.draw(b"dreggference/tab-session/chain-id");
+        let pay_seed = entropy.draw(b"dreggference/tab-session/pay-seed");
+        Self::new(tab_id, allowance_id, chain_id, max_ticks, unit_price, pay_seed)
+    }
+
+    /// Release 1 sequential PayWord tick preimage after a layer response passes pre-decrypt
+    /// `DirectStreamSketch` verification, and verify its `108 B` wire frame on the worker side.
+    pub fn release_verified_tick(&mut self) -> Result<TabTickFrame, InferenceError> {
+        let frame = self
+            .payer
+            .next_tick()
+            .map_err(|e| engine_err(format!("TabTickSession payer exhausted/failed: {e}")))?;
+        let wire = frame.to_wire_bytes();
+        let delta = self
+            .verifier
+            .verify_wire_tick(&wire)
+            .map_err(|e| engine_err(format!("TabTickSession worker verify failed: {e}")))?;
+        debug_assert_eq!(delta, 1);
+        self.released_ticks = self.released_ticks.saturating_add(1);
+        self.verified_ticks = self.verified_ticks.saturating_add(delta);
+        self.last_tick = Some(frame);
+        Ok(frame)
+    }
+
+    /// Record a tampered/rejected worker response without emitting any PayWord preimage (`0` ticks).
+    pub fn record_tamper_blocked(&mut self) {
+        self.blocked_on_tamper = self.blocked_on_tamper.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn released_ticks(&self) -> u32 {
+        self.released_ticks
+    }
+
+    #[inline]
+    pub fn verified_ticks(&self) -> u32 {
+        self.verified_ticks
+    }
+
+    #[inline]
+    pub fn blocked_on_tamper(&self) -> u32 {
+        self.blocked_on_tamper
+    }
+
+    #[inline]
+    pub fn remaining_ticks(&self) -> u32 {
+        self.payer.remaining_ticks()
+    }
+
+    #[inline]
+    pub fn pay_root(&self) -> TabDigest32 {
+        self.payer.pay_root()
+    }
+
+    #[inline]
+    pub fn chain_id(&self) -> TabDigest32 {
+        self.payer.chain_id()
+    }
+
+    #[inline]
+    pub fn max_ticks(&self) -> u32 {
+        self.payer.max_ticks()
+    }
+
+    #[inline]
+    pub fn unit_price(&self) -> u64 {
+        self.verifier.unit_price()
+    }
+
+    #[inline]
+    pub fn accrued_payout(&self) -> Result<u64, InferenceError> {
+        self.verifier
+            .accrued_payout()
+            .map_err(|e| engine_err(format!("TabTickSession payout overflow: {e}")))
+    }
+
+    #[inline]
+    pub fn current_voucher(&self) -> TabTickVoucher {
+        self.verifier.current_voucher()
+    }
+
+    #[inline]
+    pub fn last_tick(&self) -> Option<TabTickFrame> {
+        self.last_tick
+    }
+
+    #[inline]
+    pub fn verifier(&self) -> &TabTickVerifier {
+        &self.verifier
+    }
+}
+
 // -----------------------------------------------------------------------------------------------
 // `Dispute58` `QAUTH` + `SignedStreamReceipt` Recording & Court Evidence Capture
 // -----------------------------------------------------------------------------------------------
@@ -2443,10 +2715,13 @@ impl InProcessFaultInjection {
 pub struct InProcessStreamReinsPireBackend {
     pub cfg: BonsaiRunConfig,
     prepared: HashMap<String, Arc<PreparedStreamLayer>>,
+    packed_prepared: HashMap<(String, usize), Arc<PreparedPackedStreamLayer>>,
     commitments: HashMap<String, Arc<StreamModelCommitments>>,
     next_layer_id: u64,
     active_step: Option<ActiveWavefrontStep>,
+    active_packed_step: Option<ActivePackedStep>,
     dispute: Option<InProcessDisputeHook>,
+    tab_session: Option<TabTickSession>,
     /// Test-only fault injection (absent in production builds).
     #[cfg(test)]
     fault_injection: Option<InProcessFaultInjection>,
@@ -2458,14 +2733,36 @@ impl InProcessStreamReinsPireBackend {
         Self {
             cfg,
             prepared: HashMap::new(),
+            packed_prepared: HashMap::new(),
             commitments: HashMap::new(),
             next_layer_id: 1,
             active_step: None,
+            active_packed_step: None,
             dispute: None,
+            tab_session: None,
             #[cfg(test)]
             fault_injection: None,
             stats: BonsaiProjStats::default(),
         }
+    }
+
+    /// Attach a post-quantum `Tab` / `PayWord` micropayment tick session (builder form).
+    pub fn with_tab_tick_session(mut self, session: TabTickSession) -> Self {
+        self.tab_session = Some(session);
+        self
+    }
+
+    /// Enable post-quantum `Tab` / `PayWord` micropayment tick metering on this backend.
+    pub fn enable_tab_tick_session(&mut self, session: TabTickSession) {
+        self.tab_session = Some(session);
+    }
+
+    pub fn tab_tick_session(&self) -> Option<&TabTickSession> {
+        self.tab_session.as_ref()
+    }
+
+    pub fn tab_tick_session_mut(&mut self) -> Option<&mut TabTickSession> {
+        self.tab_session.as_mut()
     }
 
     /// Attach a `Dispute58` `QAUTH` + `SignedStreamReceipt` recorder (builder form).
@@ -2631,6 +2928,7 @@ impl InProcessStreamReinsPireBackend {
         }
         let params = self.cfg.stream_params();
         let session = StreamSession::new(&params, &self.cfg.crs_seed, sess_rows, &SeedSource::OsEntropy)?;
+        self.stats.ksk_upload_bytes += session.upload_bytes();
         let upload = session.upload();
 
         let entries: Vec<(String, Arc<PreparedStreamLayer>)> = self
@@ -2656,6 +2954,330 @@ impl InProcessStreamReinsPireBackend {
         });
         self.stats.prestage_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(())
+    }
+
+    /// Pre-setup one `PTQ1_0` projection for `packed_rows`-way negacyclic ring-slot packing.
+    pub fn prepare_packed_weight(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        packed_rows: usize,
+    ) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        let key = (weight.name.clone(), packed_rows);
+        if self.packed_prepared.contains_key(&key) {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let layer_id = self.next_layer_id;
+        self.next_layer_id += 1;
+        let params = self.cfg.stream_params();
+        let block_cols = default_packed_block_cols(params.n, weight.k, packed_rows)
+            .ok_or_else(|| engine_err(format!("invalid packed_rows {packed_rows} for ring {}", params.n)))?;
+        let iw = weight.to_col_max_norm7_int_weight()?;
+        let (server, mask_public) = PackedStreamServerLayer::setup(
+            &params,
+            &self.cfg.crs_seed,
+            layer_id,
+            &iw,
+            packed_rows,
+            block_cols,
+        )?;
+        let sketch = PackedDirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+        self.packed_prepared.insert(
+            key,
+            Arc::new(PreparedPackedStreamLayer {
+                int_weight: iw,
+                server,
+                mask_public,
+                sketch: Mutex::new(sketch),
+            }),
+        );
+        self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Pre-setup all `weights` in parallel for `packed_rows`-way ring-slot packing.
+    pub fn prepare_packed_all_parallel(
+        &mut self,
+        weights: &[&BonsaiPtq1Weight],
+        packed_rows: usize,
+    ) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        let t0 = Instant::now();
+        let mut seen = HashSet::new();
+        let mut missing: Vec<(u64, &BonsaiPtq1Weight)> = Vec::new();
+        for &w in weights {
+            let key = (w.name.clone(), packed_rows);
+            if !self.packed_prepared.contains_key(&key) && seen.insert(w.name.as_str()) {
+                let id = self.next_layer_id;
+                self.next_layer_id += 1;
+                missing.push((id, w));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let params = self.cfg.stream_params();
+        let crs = self.cfg.crs_seed;
+        let built: Result<Vec<(String, PreparedPackedStreamLayer)>, InferenceError> = missing
+            .into_par_iter()
+            .map(|(layer_id, w)| {
+                let block_cols = default_packed_block_cols(params.n, w.k, packed_rows).ok_or_else(|| {
+                    engine_err(format!("invalid packed_rows {packed_rows} for ring {}", params.n))
+                })?;
+                let iw = w.to_col_max_norm7_int_weight()?;
+                let (server, mask_public) = PackedStreamServerLayer::setup(
+                    &params,
+                    &crs,
+                    layer_id,
+                    &iw,
+                    packed_rows,
+                    block_cols,
+                )?;
+                let sketch =
+                    PackedDirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+                Ok((
+                    w.name.clone(),
+                    PreparedPackedStreamLayer {
+                        int_weight: iw,
+                        server,
+                        mask_public,
+                        sketch: Mutex::new(sketch),
+                    },
+                ))
+            })
+            .collect();
+        for (name, layer) in built? {
+            self.packed_prepared.insert((name, packed_rows), Arc::new(layer));
+        }
+        self.stats.setup_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Prestage one shared single-KSK [`StreamSession`] across every prepared packed projection
+    /// at `packed_rows` (`1` Galois key covers all `packed_rows` rows across all layers!).
+    pub fn prestage_packed_step_parallel(&mut self, packed_rows: usize) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        let entries: Vec<(String, Arc<PreparedPackedStreamLayer>)> = self
+            .packed_prepared
+            .iter()
+            .filter_map(|((name, r), prep)| (*r == packed_rows).then(|| (name.clone(), Arc::clone(prep))))
+            .collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let params = self.cfg.stream_params();
+        let session = StreamSession::new_single(&params, &self.cfg.crs_seed, &SeedSource::OsEntropy)?;
+        self.stats.ksk_upload_bytes += session.upload_bytes();
+        let single_ksk = &session.upload()[0];
+
+        let masks: Result<Vec<(String, PackedPrestagedMask)>, InferenceError> = entries
+            .into_par_iter()
+            .map(|(name, prep)| {
+                let pre = prep.server.prestage_mask(&prep.int_weight, single_ksk)?;
+                Ok((name, pre))
+            })
+            .collect();
+        let prestaged: HashMap<String, PackedPrestagedMask> = masks?.into_iter().collect();
+        self.active_packed_step = Some(ActivePackedStep {
+            packed_rows,
+            session,
+            prestaged,
+        });
+        self.stats.prestage_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    fn project_rotated_packed(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+        packed_rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        self.prepare_packed_weight(weight, packed_rows)?;
+        let t0 = Instant::now();
+        let prep = Arc::clone(
+            self.packed_prepared
+                .get(&(weight.name.clone(), packed_rows))
+                .expect("packed prepared"),
+        );
+        let plp = &prep.server.public;
+
+        // 1. Exact per-token symmetric absmax quantization (NO sigma-clamping!).
+        let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
+        let (lmax, n_limbs, base) = public_balanced_radix_plan_i16(&plp.base, qa.q_max)?;
+        let limbs_i16 = split_balanced_radix_i16(&qa.data, rows, weight.k, lmax, n_limbs, base)?;
+        let limb_stride = rows * weight.k;
+        let out_limb_stride = rows * weight.n;
+        let mut y_limbs = vec![0i64; n_limbs * out_limb_stride];
+        let mut reads_delta = 0u64;
+
+        for p_idx in 0..n_limbs {
+            let limb_data = &limbs_i16[p_idx * limb_stride..(p_idx + 1) * limb_stride];
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let active_rows = (rows - r0).min(packed_rows);
+                let chunk_slice = &limb_data[r0 * weight.k..(r0 + active_rows) * weight.k];
+
+                self.stats.stream_queries += 1;
+                self.stats.packed_queries += 1;
+                let query_index = self.stats.stream_queries;
+                #[cfg(test)]
+                let active_fault = self
+                    .fault_injection
+                    .as_ref()
+                    .filter(|f| f.matches(&weight.name, query_index))
+                    .map(|f| f.mode.clone());
+
+                let use_prestaged = r0 == 0
+                    && p_idx == 0
+                    && self
+                        .active_packed_step
+                        .as_ref()
+                        .is_some_and(|st| st.packed_rows == packed_rows && st.prestaged.contains_key(&weight.name));
+
+                let (dec_chunk, delta) = if use_prestaged {
+                    let st = self.active_packed_step.as_mut().unwrap();
+                    let pre = st.prestaged.remove(&weight.name).unwrap();
+                    let before_reads = st.session.sk_reads();
+                    let (query, pending) =
+                        st.session.query_packed_rows_i16(plp, chunk_slice, active_rows)?;
+                    self.stats.query_bytes += query.wire_bytes();
+                    let (mut resp, _record) = prep
+                        .server
+                        .apply_prestaged_scan(&prep.int_weight, &query, &pre)
+                        .ok_or_else(|| engine_err("PackedStreamServerLayer::apply_prestaged_scan refused query"))?;
+                    #[cfg(test)]
+                    if let Some(ref mode) = active_fault {
+                        apply_in_process_packed_fault(mode, &mut resp);
+                    }
+                    self.stats.response_bytes += resp.wire_bytes();
+                    let dec_res = {
+                        let mut sk_guard = prep
+                            .sketch
+                            .lock()
+                            .map_err(|_| engine_err("PreparedPackedStreamLayer sketch mutex poisoned"))?;
+                        let res = st.session.verify_and_decrypt_packed(
+                            pending,
+                            plp,
+                            &resp,
+                            &prep.mask_public,
+                            &sk_guard,
+                        );
+                        if res.is_err() {
+                            if let Ok(fresh) = PackedDirectStreamSketch::build(
+                                plp,
+                                &prep.int_weight,
+                                &SeedSource::OsEntropy,
+                            ) {
+                                *sk_guard = fresh;
+                            }
+                        }
+                        res
+                    };
+                    let delta = st.session.sk_reads() - before_reads;
+                    match dec_res {
+                        Ok(v) => (v, delta),
+                        Err(reject) => {
+                            self.stats.rejected_queries += 1;
+                            self.stats.rejected_sk_reads += delta;
+                            if let Some(ref mut tab) = self.tab_session {
+                                tab.record_tamper_blocked();
+                                self.stats.tab_ticks_blocked += 1;
+                            }
+                            self.active_packed_step = None;
+                            return Err(InferenceError::StreamRejected(reject));
+                        }
+                    }
+                } else {
+                    let sess = StreamSession::new_single(
+                        &self.cfg.stream_params(),
+                        &self.cfg.crs_seed,
+                        &SeedSource::OsEntropy,
+                    )?;
+                    self.stats.ksk_upload_bytes += sess.upload_bytes();
+                    let before_reads = sess.sk_reads();
+                    let (query, pending) =
+                        sess.query_packed_rows_i16(plp, chunk_slice, active_rows)?;
+                    self.stats.query_bytes += query.wire_bytes();
+                    let (mut resp, _record, _mask) = prep
+                        .server
+                        .respond_packed_rows(&prep.int_weight, &query, &sess.upload()[0])
+                        .ok_or_else(|| engine_err("PackedStreamServerLayer::respond_packed_rows refused query"))?;
+                    #[cfg(test)]
+                    if let Some(ref mode) = active_fault {
+                        apply_in_process_packed_fault(mode, &mut resp);
+                    }
+                    self.stats.response_bytes += resp.wire_bytes();
+                    let dec_res = {
+                        let mut sk_guard = prep
+                            .sketch
+                            .lock()
+                            .map_err(|_| engine_err("PreparedPackedStreamLayer sketch mutex poisoned"))?;
+                        let res = sess.verify_and_decrypt_packed(
+                            pending,
+                            plp,
+                            &resp,
+                            &prep.mask_public,
+                            &sk_guard,
+                        );
+                        if res.is_err() {
+                            if let Ok(fresh) = PackedDirectStreamSketch::build(
+                                plp,
+                                &prep.int_weight,
+                                &SeedSource::OsEntropy,
+                            ) {
+                                *sk_guard = fresh;
+                            }
+                        }
+                        res
+                    };
+                    let delta = sess.sk_reads() - before_reads;
+                    match dec_res {
+                        Ok(v) => (v, delta),
+                        Err(reject) => {
+                            self.stats.rejected_queries += 1;
+                            self.stats.rejected_sk_reads += delta;
+                            if let Some(ref mut tab) = self.tab_session {
+                                tab.record_tamper_blocked();
+                                self.stats.tab_ticks_blocked += 1;
+                            }
+                            return Err(InferenceError::StreamRejected(reject));
+                        }
+                    }
+                };
+
+                // Release 1 PQ PayWord tick strictly AFTER pre-decrypt PackedDirectStreamSketch passed!
+                if let Some(ref mut tab) = self.tab_session {
+                    tab.release_verified_tick()?;
+                    self.stats.tab_ticks_released += 1;
+                }
+                reads_delta += delta;
+                y_limbs[p_idx * out_limb_stride + r0 * weight.n
+                    ..p_idx * out_limb_stride + (r0 + active_rows) * weight.n]
+                    .copy_from_slice(&dec_chunk);
+                r0 += active_rows;
+            }
+        }
+
+        let y_int = recombine_balanced_radix_i128(&y_limbs, rows, weight.n, n_limbs, base);
+        let mut out = vec![0f32; rows * weight.n];
+        for r in 0..rows {
+            let asc = f64::from(qa.act_scales[r]);
+            for col in 0..weight.n {
+                out[r * weight.n + col] =
+                    (y_int[r * weight.n + col] as f64 * asc * f64::from(prep.int_weight.col_scale[col]))
+                        as f32;
+            }
+        }
+
+        self.stats.projections += 1;
+        self.stats.total_limbs += n_limbs;
+        self.stats.sk_reads += reads_delta;
+        self.stats.infer_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
     }
 }
 
@@ -2686,7 +3308,11 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
     }
 
     fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
-        self.prestage_step_parallel(rows)
+        if self.cfg.packed_batch_rows > 1 {
+            self.prestage_packed_step_parallel(self.cfg.packed_batch_rows)
+        } else {
+            self.prestage_step_parallel(rows)
+        }
     }
 
     fn project_rotated(
@@ -2695,6 +3321,9 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
         x_rot: &[f32],
         rows: usize,
     ) -> Result<Vec<f32>, InferenceError> {
+        if self.cfg.packed_batch_rows > 1 {
+            return self.project_rotated_packed(weight, x_rot, rows, self.cfg.packed_batch_rows);
+        }
         self.prepare_weight(weight)?;
         let t0 = Instant::now();
         let prep = Arc::clone(self.prepared.get(&weight.name).expect("prepared"));
@@ -2769,6 +3398,10 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                     if let Err(err) = hook.recorder.verify_receipt_pre_decrypt(&auth, &signed, &resp) {
                         self.stats.rejected_queries += 1;
                         self.stats.rejected_sk_reads += st.session.sk_reads() - before_reads;
+                        if let Some(ref mut tab) = self.tab_session {
+                            tab.record_tamper_blocked();
+                            self.stats.tab_ticks_blocked += 1;
+                        }
                         self.active_step = None;
                         return Err(err);
                     }
@@ -2777,6 +3410,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                 }
                 _ => None,
             };
+            self.stats.response_bytes += resp.wire_bytes();
             let dec_res = {
                 let mut sk_guard = prep
                     .sketch
@@ -2824,11 +3458,19 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                         self.stats.verified_stream_receipts += 1;
                         self.stats.verified_receipts += 1;
                     }
+                    if let Some(ref mut tab) = self.tab_session {
+                        tab.release_verified_tick()?;
+                        self.stats.tab_ticks_released += 1;
+                    }
                     v
                 }
                 Err(reject) => {
                     self.stats.rejected_queries += 1;
                     self.stats.rejected_sk_reads += delta;
+                    if let Some(ref mut tab) = self.tab_session {
+                        tab.record_tamper_blocked();
+                        self.stats.tab_ticks_blocked += 1;
+                    }
                     if let (Some(hook), Some((auth, matrix_idx, signed, defense))) =
                         (self.dispute.as_mut(), receipt_and_defense)
                     {
@@ -2870,6 +3512,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                 sess_rows,
                 &SeedSource::OsEntropy,
             )?;
+            self.stats.ksk_upload_bytes += sess.upload_bytes();
             let before_reads = sess.sk_reads();
             let (query, pending) = sess.encrypt(lp, &limbs)?;
             self.stats.query_bytes += query.wire_bytes();
@@ -2915,6 +3558,10 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                     if let Err(err) = hook.recorder.verify_receipt_pre_decrypt(&auth, &signed, &resp) {
                         self.stats.rejected_queries += 1;
                         self.stats.rejected_sk_reads += sess.sk_reads() - before_reads;
+                        if let Some(ref mut tab) = self.tab_session {
+                            tab.record_tamper_blocked();
+                            self.stats.tab_ticks_blocked += 1;
+                        }
                         return Err(err);
                     }
                     resp.y_root = signed.receipt.y_root;
@@ -2922,6 +3569,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                 }
                 _ => None,
             };
+            self.stats.response_bytes += resp.wire_bytes();
             let dec_res = {
                 let mut sk_guard = prep
                     .sketch
@@ -2966,11 +3614,19 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                         self.stats.verified_stream_receipts += 1;
                         self.stats.verified_receipts += 1;
                     }
+                    if let Some(ref mut tab) = self.tab_session {
+                        tab.release_verified_tick()?;
+                        self.stats.tab_ticks_released += 1;
+                    }
                     v
                 }
                 Err(reject) => {
                     self.stats.rejected_queries += 1;
                     self.stats.rejected_sk_reads += delta;
+                    if let Some(ref mut tab) = self.tab_session {
+                        tab.record_tamper_blocked();
+                        self.stats.tab_ticks_blocked += 1;
+                    }
                     if let (Some(hook), Some((auth, matrix_idx, signed, defense))) =
                         (self.dispute.as_mut(), receipt_and_defense)
                     {
@@ -3047,6 +3703,22 @@ fn apply_in_process_fault(
             resp.b_star[idx] = addq58(resp.b_star[idx], delta % Q_STREAM);
         }
     }
+}
+
+#[cfg(test)]
+fn apply_in_process_packed_fault(mode: &InProcessFaultMode, resp: &mut PackedStreamResponse) {
+    use dreggference_wire::col_dispute::dispute58::addq58;
+    if resp.packed_rows == 0 || resp.n_cols == 0 || resp.b_star.is_empty() {
+        return;
+    }
+    let (row, col, delta) = match *mode {
+        InProcessFaultMode::CorruptY { row, col, delta }
+        | InProcessFaultMode::CorruptBStarPacking { row, col, delta } => (row, col, delta),
+    };
+    let r = row % resp.packed_rows;
+    let c = col % resp.n_cols;
+    let idx = r * resp.n_cols + c;
+    resp.b_star[idx] = addq58(resp.b_star[idx], delta % Q_STREAM);
 }
 
 /// First-class `Dispute58`-backed confidential `StreamReinsPIRe` backend for `BonsaiEngine`.
@@ -6555,6 +7227,7 @@ mod tests {
             stream_lm_head: true,
             crs_seed: STREAM_CRS,
             max_session_rows: 64,
+            ..BonsaiRunConfig::default()
         };
         let prompt = [1u32, 5, 11, 23, 7, 19, 3, 29, 2]; // 9 tokens -> crosses W=8 flush!
 
@@ -7454,6 +8127,7 @@ mod tests {
             stream_lm_head: false, // tied token_embd on client with ColMaxNorm7 + B_act=10
             crs_seed: STREAM_CRS,
             max_session_rows: 64,
+            ..BonsaiRunConfig::default()
         };
         let sp = run_cfg.stream_params();
         if run_cfg.stream_params_override.is_none() {
@@ -7807,6 +8481,7 @@ mod tests {
             stream_lm_head: false,
             crs_seed: STREAM_CRS,
             max_session_rows: 64,
+            ..BonsaiRunConfig::default()
         };
         let prompt = [1u32, 5, 11]; // 3 tokens -> m_rows = 3 * n_limbs >= 3
         let local_lm = Some((ScaleQuantMode::ColMaxNorm7, run_cfg.act_bits));
@@ -8498,6 +9173,7 @@ mod tests {
             stream_lm_head: false,
             crs_seed: STREAM_CRS,
             max_session_rows: 64,
+            ..BonsaiRunConfig::default()
         };
         let prompt = [1u32, 5, 11];
         let local_lm = Some((ScaleQuantMode::ColMaxNorm7, run_cfg.act_bits));
@@ -9700,6 +10376,339 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn packed_multi_row_bonsai_ptq1_parity_and_tamper_sk_reads_zero_and_tab_ticks() {
+        let mut seed = 0x547A_B05A;
+        let model = synth_bonsai_model(false, &mut seed);
+        let trunk = model.trunk_weights();
+        assert_eq!(trunk.len(), 16, "4-layer Bonsai trunk has 16 fused PTQ1_0 projections");
+
+        let prompt = [1u32, 5, 11, 23, 7, 19, 3, 29]; // T = 8 MTP/prefill batch
+        let local_lm = Some((ScaleQuantMode::ColMaxNorm7, 10u8));
+
+        // 1. Unpacked reference confidential run (B_act = 10 -> n_limbs = 2, 16 KSKs)
+        let unpacked_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(StreamParams::insecure_test(128)),
+            chunk_w: 8,
+            decayed_ef: true,
+            act_bits: 10,
+            stream_lm_head: false,
+            crs_seed: STREAM_CRS,
+            max_session_rows: 64,
+            packed_batch_rows: 0,
+        };
+        let mut unpacked_backend = InProcessStreamReinsPireBackend::new(unpacked_cfg.clone());
+        unpacked_backend.prepare_all_parallel(&trunk).unwrap();
+        let mut st_unpacked =
+            BonsaiModelState::new_chunkbuf(&model.config, unpacked_cfg.chunk_buf_config());
+        let (h_unpacked, logits_unpacked) = forward_tokens(
+            &model,
+            &mut unpacked_backend,
+            &mut st_unpacked,
+            &prompt,
+            false,
+            local_lm,
+        )
+        .unwrap();
+
+        // 2. Packed multi-row ring-slot run (R = 8, 1 shared KSK, direct i16 limb fusion -> n_limbs = 1!)
+        //    with PQ Tab/PayWord micropayment tick meter attached.
+        let packed_cfg = BonsaiRunConfig {
+            packed_batch_rows: 8,
+            ..unpacked_cfg.clone()
+        };
+        let unit_price = 1_000u64;
+        let tab = TabTickSession::ephemeral_os_seeded(1_024, unit_price).unwrap();
+        let mut packed_backend = InProcessStreamReinsPireBackend::new(packed_cfg.clone())
+            .with_tab_tick_session(tab);
+        packed_backend.prepare_packed_all_parallel(&trunk, 8).unwrap();
+        let mut st_packed =
+            BonsaiModelState::new_chunkbuf(&model.config, packed_cfg.chunk_buf_config());
+        let (h_packed, logits_packed) = forward_tokens(
+            &model,
+            &mut packed_backend,
+            &mut st_packed,
+            &prompt,
+            false,
+            local_lm,
+        )
+        .unwrap();
+
+        // Exact bit-for-bit numerical parity between packed multi-row and unpacked StreamReinsPIRe!
+        assert_eq!(h_packed, h_unpacked, "packed hidden state must match unpacked bit-for-bit");
+        assert_eq!(logits_packed, logits_unpacked, "packed logits must match unpacked bit-for-bit");
+
+        let us = unpacked_backend.stats();
+        let ps = packed_backend.stats();
+        assert_eq!(ps.projections, 16);
+        assert_eq!(ps.packed_queries, 16);
+        assert_eq!(ps.total_limbs, 16, "direct i16 limb fusion runs 1 limb per projection");
+        assert!(us.total_limbs >= 32, "unpacked i8 splits act_bits=10 into >= 2 limbs");
+        // Payload bytes (excluding fixed 8B vs 24B framing headers) drop by exact 2.0x;
+        // total uplink (query + KSK) drops > 2.3x on this 16-projection trunk!
+        let packed_payload = ps.query_bytes - 16 * 24;
+        let unpacked_payload = us.query_bytes - 16 * 8;
+        assert_eq!(
+            packed_payload * 2,
+            unpacked_payload,
+            "packed i16 payload ({packed_payload}) must be exact half of unpacked ({unpacked_payload})"
+        );
+        assert!(
+            (ps.query_bytes + ps.ksk_upload_bytes) * 2 < (us.query_bytes + us.ksk_upload_bytes),
+            "packed total uplink ({}) must be < half unpacked ({})",
+            ps.query_bytes + ps.ksk_upload_bytes,
+            us.query_bytes + us.ksk_upload_bytes
+        );
+        assert!(
+            ps.response_bytes * 2 <= us.response_bytes + 16 * 40,
+            "packed response_bytes ({}) must be ~half unpacked ({})",
+            ps.response_bytes,
+            us.response_bytes
+        );
+        assert_eq!(
+            us.ksk_upload_bytes / ps.ksk_upload_bytes,
+            16,
+            "single-KSK packed step cuts KSK upload by 16x for T=8, limbs=2"
+        );
+
+        // Verify PQ Tab PayWord ticks: exactly 1 tick released per verified projection!
+        assert_eq!(ps.tab_ticks_released, 16);
+        assert_eq!(ps.tab_ticks_blocked, 0);
+        let tab_ref = packed_backend.tab_tick_session().unwrap();
+        assert_eq!(tab_ref.released_ticks(), 16);
+        assert_eq!(tab_ref.verified_ticks(), 16);
+        assert_eq!(tab_ref.blocked_on_tamper(), 0);
+        assert_eq!(tab_ref.accrued_payout().unwrap(), 16 * unit_price);
+        let voucher = tab_ref.current_voucher();
+        voucher
+            .verify_against_root(&tab_ref.chain_id(), &tab_ref.pay_root(), tab_ref.max_ticks())
+            .expect("PayWord settlement voucher verifies against root");
+
+        // 3. Tampered worker reply on packed path: MUST reject pre-decrypt (sk_reads == 0)
+        //    AND release 0 PayWord ticks!
+        let w0 = trunk[0];
+        let x0 = synth_f32_vec(8 * w0.k, -1.0, 1.0, &mut seed);
+        let ticks_before = packed_backend.tab_tick_session().unwrap().released_ticks();
+        let sk_before = packed_backend.stats().sk_reads;
+        packed_backend.set_detailed_fault_for_test(Some(InProcessFaultInjection {
+            target_weight: Some(w0.name.clone()),
+            target_query_1based: None,
+            mode: InProcessFaultMode::CorruptBStarPacking {
+                row: 5,
+                col: 13,
+                delta: 1,
+            },
+        }));
+        let err = packed_backend.project_rotated(w0, &x0, 8).unwrap_err();
+        assert!(
+            matches!(err, InferenceError::StreamRejected(StreamReject::Direct)),
+            "expected StreamReject::Direct on tampered packed reply, got {err:?}"
+        );
+        assert_eq!(
+            packed_backend.stats().sk_reads,
+            sk_before,
+            "sk_reads MUST NOT increase on tampered packed reply"
+        );
+        assert_eq!(packed_backend.stats().rejected_sk_reads, 0, "rejected_sk_reads MUST be 0");
+        assert_eq!(
+            packed_backend.tab_tick_session().unwrap().released_ticks(),
+            ticks_before,
+            "0 PayWord ticks released on tamper!"
+        );
+        assert_eq!(packed_backend.tab_tick_session().unwrap().blocked_on_tamper(), 1);
+        assert_eq!(packed_backend.stats().tab_ticks_blocked, 1);
+
+        // 4. Subsequent honest packed query succeeds with freshly refreshed sketch and advances tick by +1
+        packed_backend.set_detailed_fault_for_test(None);
+        let y_ok = packed_backend.project_rotated(w0, &x0, 8).unwrap();
+        let y_ref = w0
+            .apply_col_quant_rows(&x0, 8, ScaleQuantMode::ColMaxNorm7, 10)
+            .unwrap();
+        assert_eq!(y_ok, y_ref, "honest packed recovery after sketch refresh is exact");
+        assert_eq!(
+            packed_backend.tab_tick_session().unwrap().released_ticks(),
+            ticks_before + 1
+        );
+    }
+
+    #[test]
+    fn packed_vs_unpacked_wan_bandwidth_measurement_t_4_8_16() {
+        // 1. Live Everyday80 (n = 2048, 58-bit Q_STREAM) real PTQ1_0 ColMaxNorm7 tile parity at T = 8
+        //    (8 rows x 256 cols packed into ONE single n = 2048 ring ciphertext + ONE n = 2048 output block!)
+        let mut seed = 0xE80_5427;
+        let tile = synth_ptq1_weight("bonsai.tile.256x256", 256, 256, 0.05, true, &mut seed);
+        let x8 = synth_f32_vec(8 * 256, -1.5, 1.5, &mut seed);
+
+        let unpacked_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            stream_params_override: None, // PRODUCTION Everyday80 (n = 2048, q = 58b, ell = 8)
+            act_bits: 10,
+            max_session_rows: 32,
+            packed_batch_rows: 0,
+            ..BonsaiRunConfig::default()
+        };
+        let packed_cfg = BonsaiRunConfig {
+            packed_batch_rows: 8,
+            ..unpacked_cfg.clone()
+        };
+
+        let mut u_be = InProcessStreamReinsPireBackend::new(unpacked_cfg);
+        let y_u = u_be.project_rotated(&tile, &x8, 8).unwrap();
+
+        let tab = TabTickSession::ephemeral_os_seeded(256, 100).unwrap();
+        let mut p_be = InProcessStreamReinsPireBackend::new(packed_cfg).with_tab_tick_session(tab);
+        let y_p = p_be.project_rotated(&tile, &x8, 8).unwrap();
+        let y_clear = tile
+            .apply_col_quant_rows(&x8, 8, ScaleQuantMode::ColMaxNorm7, 10)
+            .unwrap();
+        assert_eq!(y_p, y_u, "Production Everyday80 (n=2048) packed == unpacked bit-for-bit!");
+        assert_eq!(y_p, y_clear, "Production Everyday80 (n=2048) packed == clear ColMaxNorm7 exact!");
+        assert_eq!(p_be.tab_tick_session().unwrap().released_ticks(), 1);
+
+        let u_total_up = u_be.stats().query_bytes + u_be.stats().ksk_upload_bytes;
+        let p_total_up = p_be.stats().query_bytes + p_be.stats().ksk_upload_bytes;
+        let ratio_live = u_total_up as f64 / p_total_up as f64;
+        assert!(
+            ratio_live > 10.0,
+            "Everyday80 T=8 tile uplink reduction should exceed 10x, got {ratio_live:.2}x ({u_total_up} -> {p_total_up})"
+        );
+
+        // 2. Exact full-model per-token WAN byte table for T = 4, 8, 16 on Bonsai 2.5 2B & 27B
+        //    plus single-tile ring-slot packing (K = 128 on Everyday80, K = 256 on Standard128).
+        let cfg_2b = BonsaiConfig::bonsai_2b();
+        let cfg_27b = BonsaiConfig::bonsai_27b();
+        let model_dims = |c: &BonsaiConfig| -> (usize, usize, usize) {
+            let d = c.hidden_size;
+            let inter = c.intermediate_size;
+            let qkv_d = c.qkv_dim();
+            let v_d = c.val_dim();
+            let nh = c.num_attention_heads;
+            let nkv = c.num_key_value_heads;
+            let ahd = c.head_dim;
+            let mut k_sum = 0usize;
+            let mut n_sum = 0usize;
+            let mut n_proj = 0usize;
+            for l in 0..c.num_layers {
+                if c.is_full_attention(l) {
+                    k_sum += d + nh * ahd + d + inter;
+                    n_sum += (2 * nh * ahd + 2 * nkv * ahd) + d + 2 * inter + d;
+                } else {
+                    k_sum += d + v_d + d + inter;
+                    n_sum += (qkv_d + v_d) + d + 2 * inter + d;
+                }
+                n_proj += 4;
+            }
+            (k_sum, n_sum, n_proj)
+        };
+
+        let p_ev80 = SecurityTier::Everyday80.stream_profile().params();
+        let ksk_bytes = p_ev80.upload_bytes_per_row();
+        for (label, c) in [("Bonsai-2.5-2B", &cfg_2b), ("Bonsai-2.5-27B", &cfg_27b)] {
+            let (k_sum, n_sum, n_proj) = model_dims(c);
+            for t in [4usize, 8, 16] {
+                // Unpacked (i8 limbs=2, T*2 independent KSKs per step)
+                let u_q_tok = (2 * k_sum * 58).div_ceil(8) + n_proj * 16 / t;
+                let u_ksk_tok = 2 * ksk_bytes;
+                let u_dn_tok = (2 * n_sum * 58).div_ceil(8) + n_proj * 40 / t;
+                // Packed (direct i16 limb-fused limbs=1, 1 shared KSK across all T tokens)
+                let p_q_tok = (k_sum * 58).div_ceil(8) + n_proj * 24 / t;
+                let p_ksk_tok = ksk_bytes / t;
+                let p_dn_tok = (n_sum * 58).div_ceil(8) + n_proj * 40 / t;
+                println!(
+                    "WAN_TABLE {label} T={t:2}: unpacked_up={:.3} MB/tok (q={:.3}+ksk={:.3}) -> packed_up={:.3} MB/tok (q={:.3}+ksk={:.4}) | unpacked_dn={:.3} -> packed_dn={:.3} MB/tok | ksk_cut={}x",
+                    (u_q_tok + u_ksk_tok) as f64 / 1e6,
+                    u_q_tok as f64 / 1e6,
+                    u_ksk_tok as f64 / 1e6,
+                    (p_q_tok + p_ksk_tok) as f64 / 1e6,
+                    p_q_tok as f64 / 1e6,
+                    p_ksk_tok as f64 / 1e6,
+                    u_dn_tok as f64 / 1e6,
+                    p_dn_tok as f64 / 1e6,
+                    (2 * t),
+                );
+            }
+        }
+        println!(
+            "LIVE_TILE Everyday80(n=2048) 256x256 T=8: unpacked_up={} B ({:.1} B/tok) -> packed_up={} B ({:.1} B/tok) ({:.2}x cut) | unpacked_dn={} B -> packed_dn={} B ({:.2}x cut)",
+            u_total_up,
+            u_total_up as f64 / 8.0,
+            p_total_up,
+            p_total_up as f64 / 8.0,
+            ratio_live,
+            u_be.stats().response_bytes,
+            p_be.stats().response_bytes,
+            u_be.stats().response_bytes as f64 / p_be.stats().response_bytes as f64,
+        );
+
+        // 1b. Live Everyday80 (n = 2048) PTQ1_0 ColMaxNorm7 tile measurements across T = 4, 8, 16
+        for t_rows in [4usize, 8, 16] {
+            let k_t = 128usize;
+            let n_t = 128usize;
+            let w_t = synth_ptq1_weight(
+                &format!("bonsai.tile.ev80.t{t_rows}"),
+                k_t,
+                n_t,
+                0.05,
+                true,
+                &mut seed,
+            );
+            let x_t = synth_f32_vec(t_rows * k_t, -1.5, 1.5, &mut seed);
+            let u_cfg_t = BonsaiRunConfig {
+                security: SecurityTier::Everyday80,
+                stream_params_override: None,
+                act_bits: 10,
+                max_session_rows: 64,
+                packed_batch_rows: 0,
+                ..BonsaiRunConfig::default()
+            };
+            let p_cfg_t = BonsaiRunConfig {
+                packed_batch_rows: t_rows,
+                ..u_cfg_t.clone()
+            };
+            let mut ub = InProcessStreamReinsPireBackend::new(u_cfg_t);
+            let yu = ub.project_rotated(&w_t, &x_t, t_rows).unwrap();
+            let mut pb = InProcessStreamReinsPireBackend::new(p_cfg_t);
+            let yp = pb.project_rotated(&w_t, &x_t, t_rows).unwrap();
+            assert_eq!(yp, yu, "Everyday80 128x128 T={t_rows} packed == unpacked bit-for-bit");
+            let u_up = ub.stats().query_bytes + ub.stats().ksk_upload_bytes;
+            let p_up = pb.stats().query_bytes + pb.stats().ksk_upload_bytes;
+            let u_dn = ub.stats().response_bytes;
+            let p_dn = pb.stats().response_bytes;
+            println!(
+                "LIVE_TILE_SWEEP Everyday80(n=2048) 128x128 T={t_rows:2}: unpacked_up={} B ({:.1} B/tok) -> packed_up={} B ({:.1} B/tok) ({:.2}x cut) | unpacked_dn={} B ({:.1} B/tok) -> packed_dn={} B ({:.1} B/tok) ({:.2}x cut)",
+                u_up,
+                u_up as f64 / t_rows as f64,
+                p_up,
+                p_up as f64 / t_rows as f64,
+                u_up as f64 / p_up as f64,
+                u_dn,
+                u_dn as f64 / t_rows as f64,
+                p_dn,
+                p_dn as f64 / t_rows as f64,
+                u_dn as f64 / p_dn as f64,
+            );
+        }
+
+        // 3. Sub-microsecond PQ PayWord tick verification benchmark (10,000 sequential ticks)
+        let mut bench_tab = TabTickSession::ephemeral_os_seeded(10_000, 1).unwrap();
+        let mut frames = Vec::with_capacity(10_000);
+        for _ in 0..10_000 {
+            frames.push(bench_tab.payer.next_tick().unwrap().to_wire_bytes());
+        }
+        let t_start = Instant::now();
+        for w in &frames {
+            assert_eq!(bench_tab.verifier.verify_wire_tick(w).unwrap(), 1);
+        }
+        let elapsed_ns = t_start.elapsed().as_nanos() as f64;
+        let ns_per_tick = elapsed_ns / 10_000.0;
+        println!("TAB_PAYWORD_VERIFY: 10000 ticks in {:.2} us ({:.1} ns/tick)", elapsed_ns / 1e3, ns_per_tick);
+        assert!(
+            ns_per_tick < 1000.0,
+            "expected sub-microsecond sequential PayWord verify, got {ns_per_tick:.1} ns/tick"
+        );
     }
 
 }
