@@ -31,8 +31,8 @@ use crate::cpi::{
     writable_data,
 };
 use crate::processor::{
-    load_bond, release_bond_dispute_count, require_program_owned, slash_operator_bond_indexed,
-    store_bond,
+    load_bond, release_bond_dispute_count, require_program_owned,
+    slash_operator_bond_ed448_indexed, store_bond,
 };
 
 #[inline(always)]
@@ -60,7 +60,7 @@ fn load_node_id(acc: &AccountView, program: &Address) -> Result<OperatorNodeIden
 fn load_job(acc: &AccountView, program: &Address) -> Result<Ed448Job, ProgramError> {
     require_program_owned(acc, program)?;
     let h = Ed448Job::read_header(&acc.try_borrow()?).ok_or(err(DreggError::Ed448JobInvalid))?;
-    if verify_pda(acc.address(), &[SEED_ED448_JOB, &h.owner, &h.digest], program)? != h.bump {
+    if verify_pda(acc.address(), &[SEED_ED448_JOB, &h.digest], program)? != h.bump {
         return Err(err(DreggError::InvalidPda));
     }
     Ok(h)
@@ -80,7 +80,6 @@ fn create_job(
         program,
         &[
             Seed::from(SEED_ED448_JOB),
-            Seed::from(&header.owner[..]),
             Seed::from(&header.digest[..]),
             Seed::from(&bump_s),
         ],
@@ -117,7 +116,7 @@ pub(crate) fn register_node_id(
         return Err(err(DreggError::NodeIdentityInvalid));
     }
     let digest = pop_job_digest(sha256, &op);
-    let job_bump = verify_pda(accounts[3].address(), &[SEED_ED448_JOB, &op, &digest], program)?;
+    let job_bump = verify_pda(accounts[3].address(), &[SEED_ED448_JOB, &digest], program)?;
 
     let pk = Ed448VerifyingKey(args.ed448_pk);
     let identity = OperatorNodeIdentity {
@@ -237,11 +236,15 @@ pub(crate) fn open_fraud(
     validate_open_signatures(job_purpose, body)?;
 
     let challenger = *accounts[0].address().as_array();
-    let job_bump = verify_pda(
-        accounts[3].address(),
-        &[SEED_ED448_JOB, &challenger, &digest],
-        program,
-    )?;
+    if challenger == bond.operator {
+        return Err(err(DreggError::OffenderCannotSelfChallenge));
+    }
+    // Exclusive digest-seeded job PDA (`[SEED_ED448_JOB, digest]`): the first valid `OPEN` tx
+    // locks the sole dispute slot for `digest` so no parallel sybil job can race STEP/FINALIZE.
+    let job_bump = verify_pda(accounts[3].address(), &[SEED_ED448_JOB, &digest], program)?;
+    if accounts[3].data_len() != 0 {
+        return Err(err(DreggError::AlreadyInitialized));
+    }
     bond.active_disputes = bond
         .active_disputes
         .checked_add(1)
@@ -516,6 +519,9 @@ fn finalize_fraud(
     if accounts[13].address().as_array() != &header.operator {
         return Err(err(DreggError::Unauthorized));
     }
+    if header.owner == header.operator {
+        return Err(err(DreggError::OffenderCannotSelfChallenge));
+    }
     let opslash_bump = verify_pda(
         accounts[11].address(),
         &[SEED_OPSLASH, &header.operator, &header.digest],
@@ -544,7 +550,7 @@ fn finalize_fraud(
             marker[8] = header.purpose;
             marker[9..16].fill(0);
         }
-        slash_operator_bond_indexed(
+        slash_operator_bond_ed448_indexed(
             program,
             accounts,
             2,

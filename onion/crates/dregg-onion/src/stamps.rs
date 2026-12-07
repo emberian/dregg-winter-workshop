@@ -56,32 +56,63 @@ pub const STAMP_ENVELOPE_WIRE_BYTES: usize = STAMP_MSG_BYTES + RSA_MOD_BYTES;
 pub const EPOCH_PASS_WIRE_BYTES: usize = STAMP_ENVELOPE_WIRE_BYTES + 4;
 /// Default relay-enforced denomination ceiling for one Mode A [`EpochPass`] signature.
 ///
-/// While [`EpochPass::authorized_ticks`] is cryptographically bound into the signed
-/// [`EPOCH_PASS_DST`] message (preventing post-issuance tampering), Chaumian Blind RSA prevents
-/// the mint from inspecting the blinded payload during signing, so relays ALSO enforce a
-/// mint-key-bound denomination ceiling (`max_epoch_pass_ticks`).
+/// Each Mode A [`StampTier`] maps deterministically to a fixed denomination via
+/// [`StampTier::max_authorized_ticks`] and is signed under its own distinct RSA-2048 modulus in
+/// [`TierMintKeys`], so a client can never blind an arbitrary denomination against a cheaper key.
 pub const DEFAULT_MAX_EPOCH_PASS_TICKS: u32 = 4096;
+/// Fixed tick denomination of [`StampTier::ConveyorEpochPassShort`].
+pub const SHORT_EPOCH_PASS_TICKS: u32 = 64;
+/// Fixed tick denomination of [`StampTier::ConveyorEpochPassMedium`].
+pub const MEDIUM_EPOCH_PASS_TICKS: u32 = 512;
 
 /// Bandwidth stamp service tier bound into the blinded message.
+///
+/// Each tier is signed by a distinct epoch RSA-2048 key in [`TierMintKeys`] so blinding cannot
+/// escalate a cheaper tier into a higher-denomination epoch pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum StampTier {
-    /// Mode A: epoch pass verified once during 1-RTT Sphinx setup to issue a tick-capped `FS_i`.
+    /// Mode A: full epoch pass (`4096` ticks) verified once during 1-RTT Sphinx setup.
     ConveyorEpochPass = 1,
     /// Mode B: stateless single-packet stamp for `dragon_dead_drop` PIR pickup or post.
     StatelessDeadDropPir = 2,
     /// Mode B: stateless single-packet stamp for ad-hoc coded droplet transport.
     StatelessDroplet = 3,
+    /// Mode A: short epoch pass (`64` ticks), priced under its own distinct mint RSA key.
+    ConveyorEpochPassShort = 4,
+    /// Mode A: medium epoch pass (`512` ticks), priced under its own distinct mint RSA key.
+    ConveyorEpochPassMedium = 5,
 }
 
 impl StampTier {
+    /// Total number of distinct service tiers.
+    pub const COUNT: usize = 5;
+
     pub fn from_u8(v: u8) -> Result<Self, StampError> {
         match v {
             1 => Ok(Self::ConveyorEpochPass),
             2 => Ok(Self::StatelessDeadDropPir),
             3 => Ok(Self::StatelessDroplet),
+            4 => Ok(Self::ConveyorEpochPassShort),
+            5 => Ok(Self::ConveyorEpochPassMedium),
             _ => Err(StampError::InvalidTier(v)),
         }
+    }
+
+    /// Canonical tick denomination authorized by one Mode A [`EpochPass`] signed under this tier's
+    /// dedicated mint key, or `None` for Mode B stateless single-packet tiers.
+    pub const fn max_authorized_ticks(self) -> Option<u32> {
+        match self {
+            Self::ConveyorEpochPass => Some(DEFAULT_MAX_EPOCH_PASS_TICKS),
+            Self::ConveyorEpochPassShort => Some(SHORT_EPOCH_PASS_TICKS),
+            Self::ConveyorEpochPassMedium => Some(MEDIUM_EPOCH_PASS_TICKS),
+            Self::StatelessDeadDropPir | Self::StatelessDroplet => None,
+        }
+    }
+
+    /// Returns `true` if this tier is a Mode A [`EpochPass`] denomination.
+    pub const fn is_epoch_pass(self) -> bool {
+        self.max_authorized_ticks().is_some()
     }
 }
 
@@ -310,6 +341,17 @@ impl EpochPass {
         let envelope = StampEnvelope::from_bytes(&b[..STAMP_ENVELOPE_WIRE_BYTES])?;
         let t = &b[STAMP_ENVELOPE_WIRE_BYTES..];
         let authorized_ticks = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+        let tier = StampTier::from_u8(envelope.msg.tier)?;
+        let expected_ticks = tier.max_authorized_ticks().ok_or(StampError::WrongTier {
+            have: envelope.msg.tier,
+            want: StampTier::ConveyorEpochPass as u8,
+        })?;
+        if authorized_ticks != expected_ticks {
+            return Err(StampError::TickCapExceeded {
+                requested: authorized_ticks,
+                authorized: expected_ticks,
+            });
+        }
         Ok(Self {
             envelope,
             authorized_ticks,
@@ -673,13 +715,19 @@ impl BlindRsaPublicKey {
         self.blind_fdh_limbs(&msg.fdh_limbs())
     }
 
-    /// Blind a Mode A [`EpochPass`] message binding `authorized_ticks` inside the signed digest.
+    /// Blind a Mode A [`EpochPass`] message, deriving `authorized_ticks` deterministically from
+    /// `msg.tier`'s [`StampTier::max_authorized_ticks`] so the client cannot choose an arbitrary
+    /// denomination under this tier's mint key.
     pub fn client_blind_epoch_pass(
         &self,
         msg: &StampMsg,
-        authorized_ticks: u32,
-    ) -> ([u8; RSA_MOD_BYTES], BlindFactor) {
-        self.blind_fdh_limbs(&msg.fdh_epoch_pass_limbs(authorized_ticks))
+    ) -> Result<([u8; RSA_MOD_BYTES], BlindFactor), StampError> {
+        let tier = StampTier::from_u8(msg.tier)?;
+        let authorized_ticks = tier.max_authorized_ticks().ok_or(StampError::WrongTier {
+            have: msg.tier,
+            want: StampTier::ConveyorEpochPass as u8,
+        })?;
+        Ok(self.blind_fdh_limbs(&msg.fdh_epoch_pass_limbs(authorized_ticks)))
     }
 
     /// Unblind the mint's blind signature `s_blind` and verify the resulting stamp before returning.
@@ -701,14 +749,19 @@ impl BlindRsaPublicKey {
         Ok(StampEnvelope { msg: *msg, sig })
     }
 
-    /// Unblind and verify a Mode A [`EpochPass`] whose `authorized_ticks` is bound into the signature.
+    /// Unblind and verify a Mode A [`EpochPass`], deriving `authorized_ticks` deterministically
+    /// from `msg.tier`'s [`StampTier::max_authorized_ticks`].
     pub fn client_unblind_epoch_pass(
         &self,
         msg: &StampMsg,
-        authorized_ticks: u32,
         s_blind_be: &[u8; RSA_MOD_BYTES],
         factor: &BlindFactor,
     ) -> Result<EpochPass, StampError> {
+        let tier = StampTier::from_u8(msg.tier)?;
+        let authorized_ticks = tier.max_authorized_ticks().ok_or(StampError::WrongTier {
+            have: msg.tier,
+            want: StampTier::ConveyorEpochPass as u8,
+        })?;
         let s_blind = bytes_be_to_limbs(s_blind_be);
         if is_zero_limbs(&s_blind) || ge_limbs(&s_blind, &self.n) {
             return Err(StampError::NonCanonicalInteger);
@@ -733,11 +786,21 @@ impl BlindRsaPublicKey {
     }
 
     /// Pure-Rust zero-unsafe CIOS Montgomery RSA-2048 verification for a Mode A [`EpochPass`],
-    /// checking `sig^{65537} mod N == FDH_EPOCH_PASS(msg, authorized_ticks)`.
+    /// checking that `pass.authorized_ticks` matches its [`StampTier::max_authorized_ticks`] and
+    /// `sig^{65537} mod N == FDH_EPOCH_PASS(msg, authorized_ticks)`.
     #[inline]
     pub fn verify_epoch_pass_signature(&self, pass: &EpochPass) -> bool {
+        let Ok(tier) = StampTier::from_u8(pass.envelope.msg.tier) else {
+            return false;
+        };
+        let Some(expected_ticks) = tier.max_authorized_ticks() else {
+            return false;
+        };
+        if pass.authorized_ticks != expected_ticks {
+            return false;
+        }
         self.verify_fdh_limbs(
-            &pass.envelope.msg.fdh_epoch_pass_limbs(pass.authorized_ticks),
+            &pass.envelope.msg.fdh_epoch_pass_limbs(expected_ticks),
             &pass.envelope.sig,
         )
     }
@@ -940,16 +1003,11 @@ impl BlindRsaMint {
     }
 
     /// Convenience helper for local tests/ceremonies: blind, mint-sign, and unblind one Mode A
-    /// [`EpochPass`] with `authorized_ticks` cryptographically bound into the signed message.
-    pub fn issue_epoch_pass(
-        &self,
-        msg: &StampMsg,
-        authorized_ticks: u32,
-    ) -> Result<EpochPass, StampError> {
-        let (blinded, factor) = self.public.client_blind_epoch_pass(msg, authorized_ticks);
+    /// [`EpochPass`], deriving `authorized_ticks` deterministically from `msg.tier`.
+    pub fn issue_epoch_pass(&self, msg: &StampMsg) -> Result<EpochPass, StampError> {
+        let (blinded, factor) = self.public.client_blind_epoch_pass(msg)?;
         let s_blind = self.mint_blind_sign(&blinded)?;
-        self.public
-            .client_unblind_epoch_pass(msg, authorized_ticks, &s_blind, &factor)
+        self.public.client_unblind_epoch_pass(msg, &s_blind, &factor)
     }
 }
 
@@ -1126,7 +1184,7 @@ impl ExactNullifierTable {
 /// and no two tiers may share a modulus.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct TierMintKeys {
-    keys: [Option<BlindRsaPublicKey>; 3],
+    keys: [Option<BlindRsaPublicKey>; StampTier::COUNT],
 }
 
 impl TierMintKeys {
@@ -1304,28 +1362,40 @@ impl RelayStampVerifier {
         Ok(())
     }
 
-    /// Verify and spend a Mode A [`EpochPass`], enforcing BOTH the relay's key-bound denomination
-    /// ceiling (`pass.authorized_ticks <= self.max_epoch_pass_ticks`) and the client's signed
-    /// tick budget (`1 <= requested_ticks <= pass.authorized_ticks`, with `authorized_ticks`
-    /// bound inside the signed [`EPOCH_PASS_DST`] digest).
+    /// Verify and spend a Mode A [`EpochPass`], deriving the pass's authorized tick denomination
+    /// deterministically from its [`StampTier`] (`tier.max_authorized_ticks()`), verifying the
+    /// signature strictly under that tier's distinct mint key in [`TierMintKeys`], and enforcing
+    /// both the relay's denomination ceiling (`tier_ticks <= self.max_epoch_pass_ticks`) and the
+    /// setup request's tick budget (`1 <= requested_ticks <= tier_ticks`).
     pub fn verify_and_spend_epoch_pass(
         &mut self,
         pass: &EpochPass,
         requested_ticks: u32,
     ) -> Result<(), StampError> {
-        if self.max_epoch_pass_ticks == 0 || pass.authorized_ticks > self.max_epoch_pass_ticks {
+        let env = &pass.envelope;
+        let tier = StampTier::from_u8(env.msg.tier)?;
+        let tier_ticks = tier.max_authorized_ticks().ok_or(StampError::WrongTier {
+            have: env.msg.tier,
+            want: StampTier::ConveyorEpochPass as u8,
+        })?;
+        if pass.authorized_ticks != tier_ticks {
             return Err(StampError::TickCapExceeded {
                 requested: pass.authorized_ticks,
+                authorized: tier_ticks,
+            });
+        }
+        if self.max_epoch_pass_ticks == 0 || tier_ticks > self.max_epoch_pass_ticks {
+            return Err(StampError::TickCapExceeded {
+                requested: tier_ticks,
                 authorized: self.max_epoch_pass_ticks,
             });
         }
-        if requested_ticks == 0 || requested_ticks > pass.authorized_ticks {
+        if requested_ticks == 0 || requested_ticks > tier_ticks {
             return Err(StampError::TickCapExceeded {
                 requested: requested_ticks,
-                authorized: pass.authorized_ticks,
+                authorized: tier_ticks,
             });
         }
-        let env = &pass.envelope;
         if env.msg.epoch != self.epoch {
             return Err(StampError::WrongEpoch {
                 have: env.msg.epoch,
@@ -1338,18 +1408,10 @@ impl RelayStampVerifier {
                 want: self.relay_id,
             });
         }
-        if env.msg.tier != StampTier::ConveyorEpochPass as u8 {
-            return Err(StampError::WrongTier {
-                have: env.msg.tier,
-                want: StampTier::ConveyorEpochPass as u8,
-            });
-        }
         let mint_pk = self
             .mint_keys
-            .get(StampTier::ConveyorEpochPass)
-            .ok_or(StampError::NoMintKeyForTier(
-                StampTier::ConveyorEpochPass as u8,
-            ))?;
+            .get(tier)
+            .ok_or(StampError::NoMintKeyForTier(tier as u8))?;
         if self.nullifiers.contains(&env.msg.nonce) {
             return Err(StampError::DoubleSpend);
         }
@@ -1530,88 +1592,139 @@ mod tests {
     }
 
     #[test]
-    fn epoch_pass_enforces_tick_cap_and_single_spend() {
+    fn epoch_pass_enforces_tier_derived_tick_cap_and_single_spend() {
         let mint = BlindRsaMint::keygen_from_seed([0x77u8; 32]);
         let pk = mint.public_key().clone();
-        let msg = StampMsg::random(5, 1, StampTier::ConveyorEpochPass);
-        let pass = mint.issue_epoch_pass(&msg, 1024).unwrap();
+        let msg = StampMsg::random(5, 1, StampTier::ConveyorEpochPassMedium);
+        let pass = mint.issue_epoch_pass(&msg).unwrap();
+        assert_eq!(pass.authorized_ticks, MEDIUM_EPOCH_PASS_TICKS);
         let rt = EpochPass::from_bytes(&pass.to_bytes()).unwrap();
         assert_eq!(rt, pass);
 
         let mut verifier = RelayStampVerifier::new(
             1,
             5,
-            TierMintKeys::single(StampTier::ConveyorEpochPass, pk),
+            TierMintKeys::single(StampTier::ConveyorEpochPassMedium, pk),
             64,
             1024,
         );
         assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&rt, 1025),
+            verifier.verify_and_spend_epoch_pass(&rt, MEDIUM_EPOCH_PASS_TICKS + 1),
             Err(StampError::TickCapExceeded {
-                requested: 1025,
-                authorized: 1024
+                requested: MEDIUM_EPOCH_PASS_TICKS + 1,
+                authorized: MEDIUM_EPOCH_PASS_TICKS,
             })
         );
         assert_eq!(verifier.spent_count(), 0);
 
-        // Tampering `authorized_ticks` even while staying below `max_epoch_pass_ticks` MUST fail
-        // signature verification because `authorized_ticks` is bound into the signed FDH digest.
+        // Tampering `authorized_ticks` away from the tier's fixed denomination is rejected both on
+        // wire decode and by the relay verifier without burning the honest nonce.
         let mut tampered_ticks = rt;
         tampered_ticks.authorized_ticks = 2048;
         assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&tampered_ticks, 1024),
-            Err(StampError::InvalidSignature)
+            EpochPass::from_bytes(&tampered_ticks.to_bytes()),
+            Err(StampError::TickCapExceeded {
+                requested: 2048,
+                authorized: MEDIUM_EPOCH_PASS_TICKS,
+            })
+        );
+        assert_eq!(
+            verifier.verify_and_spend_epoch_pass(&tampered_ticks, MEDIUM_EPOCH_PASS_TICKS),
+            Err(StampError::TickCapExceeded {
+                requested: 2048,
+                authorized: MEDIUM_EPOCH_PASS_TICKS,
+            })
         );
         assert_eq!(verifier.spent_count(), 0, "tampered pass must not burn honest nonce");
 
-        verifier.verify_and_spend_epoch_pass(&rt, 1024).unwrap();
+        verifier
+            .verify_and_spend_epoch_pass(&rt, MEDIUM_EPOCH_PASS_TICKS)
+            .unwrap();
         assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&rt, 512),
+            verifier.verify_and_spend_epoch_pass(&rt, 64),
             Err(StampError::DoubleSpend)
         );
     }
 
     #[test]
-    fn epoch_pass_rejects_forged_authorized_ticks_above_relay_denomination_cap() {
-        let mint = BlindRsaMint::keygen_from_seed([0x88u8; 32]);
-        let pk = mint.public_key().clone();
-        let msg = StampMsg::random(7, 3, StampTier::ConveyorEpochPass);
-        let valid = mint.issue_epoch_pass(&msg, 512).unwrap();
+    fn epoch_pass_rejects_client_blinded_denomination_inflation_and_cross_tier_escalation() {
+        let short_mint = BlindRsaMint::keygen_from_seed([0x88u8; 32]);
+        let full_mint = BlindRsaMint::keygen_from_seed([0x89u8; 32]);
+        let short_pk = short_mint.public_key().clone();
+        let full_pk = full_mint.public_key().clone();
 
-        let mut verifier = RelayStampVerifier::new(
-            3,
-            7,
-            TierMintKeys::single(StampTier::ConveyorEpochPass, pk),
-            64,
-            1024,
-        )
-        .with_max_epoch_pass_ticks(512);
+        let keys = TierMintKeys::single(StampTier::ConveyorEpochPassShort, short_pk.clone())
+            .with(StampTier::ConveyorEpochPass, full_pk.clone())
+            .unwrap();
+        let mut verifier = RelayStampVerifier::new(3, 7, keys, 64, 1024);
 
-        // Attacker inflates `authorized_ticks` to u32::MAX (above denomination cap).
-        let inflated = EpochPass {
-            envelope: valid.envelope,
-            authorized_ticks: u32::MAX,
+        // Attack 1: client pays for a 64-tick Short key, manually blinds an FDH claiming 4096 ticks
+        // under `ConveyorEpochPassShort`, and gets it signed by `short_mint`. Rejected!
+        let short_msg = StampMsg::random(7, 3, StampTier::ConveyorEpochPassShort);
+        let (blinded_inflated, factor) =
+            short_pk.blind_fdh_limbs(&short_msg.fdh_epoch_pass_limbs(DEFAULT_MAX_EPOCH_PASS_TICKS));
+        let s_blind = short_mint.mint_blind_sign(&blinded_inflated).unwrap();
+        let s_limbs = mont_product_mod(
+            &bytes_be_to_limbs(&s_blind),
+            &factor.r_inv,
+            &short_pk.n,
+            &short_pk.r2,
+            short_pk.n0_prime,
+        );
+        let inflated_short = EpochPass {
+            envelope: StampEnvelope {
+                msg: short_msg,
+                sig: limbs_to_bytes_be(&s_limbs),
+            },
+            authorized_ticks: DEFAULT_MAX_EPOCH_PASS_TICKS,
         };
         assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&inflated, 10_000),
+            verifier.verify_and_spend_epoch_pass(&inflated_short, DEFAULT_MAX_EPOCH_PASS_TICKS),
             Err(StampError::TickCapExceeded {
-                requested: u32::MAX,
-                authorized: 512,
+                requested: DEFAULT_MAX_EPOCH_PASS_TICKS,
+                authorized: SHORT_EPOCH_PASS_TICKS,
             })
         );
-        // Even requesting 1 tick with an inflated header is rejected without burning the nonce.
+        // Even lowering `authorized_ticks` back to 64 fails signature check because the blinded FDH
+        // committed to 4096, not 64.
+        let mut downgraded = inflated_short;
+        downgraded.authorized_ticks = SHORT_EPOCH_PASS_TICKS;
         assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&inflated, 1),
-            Err(StampError::TickCapExceeded {
-                requested: u32::MAX,
-                authorized: 512,
-            })
+            verifier.verify_and_spend_epoch_pass(&downgraded, SHORT_EPOCH_PASS_TICKS),
+            Err(StampError::InvalidSignature)
+        );
+
+        // Attack 2: client pays at the Short desk (64-tick key) but blinds `tier = ConveyorEpochPass`
+        // (4096 ticks). The relay looks up the Full tier's distinct modulus -> InvalidSignature!
+        let escalated_msg = StampMsg::random(7, 3, StampTier::ConveyorEpochPass);
+        let (blinded_esc, esc_factor) = short_pk.client_blind_epoch_pass(&escalated_msg).unwrap();
+        let s_esc = short_mint.mint_blind_sign(&blinded_esc).unwrap();
+        let esc_pass = short_pk
+            .client_unblind_epoch_pass(&escalated_msg, &s_esc, &esc_factor)
+            .unwrap();
+        assert_eq!(
+            verifier.verify_and_spend_epoch_pass(&esc_pass, DEFAULT_MAX_EPOCH_PASS_TICKS),
+            Err(StampError::InvalidSignature)
         );
         assert_eq!(verifier.spent_count(), 0);
 
-        // Legitimate pass within the denomination ceiling spends cleanly once.
-        verifier.verify_and_spend_epoch_pass(&valid, 512).unwrap();
-        assert_eq!(verifier.spent_count(), 1);
+        // Honest Short pass works up to 64 ticks and rejects 65 ticks; honest Full pass works up to 4096.
+        let valid_short = short_mint.issue_epoch_pass(&short_msg).unwrap();
+        assert_eq!(
+            verifier.verify_and_spend_epoch_pass(&valid_short, SHORT_EPOCH_PASS_TICKS + 1),
+            Err(StampError::TickCapExceeded {
+                requested: SHORT_EPOCH_PASS_TICKS + 1,
+                authorized: SHORT_EPOCH_PASS_TICKS,
+            })
+        );
+        verifier
+            .verify_and_spend_epoch_pass(&valid_short, SHORT_EPOCH_PASS_TICKS)
+            .unwrap();
+        let valid_full = full_mint.issue_epoch_pass(&escalated_msg).unwrap();
+        verifier
+            .verify_and_spend_epoch_pass(&valid_full, DEFAULT_MAX_EPOCH_PASS_TICKS)
+            .unwrap();
+        assert_eq!(verifier.spent_count(), 2);
     }
 
     /// Regression test: `(lo, hi)` and `(lo ^ 2^127, hi ^ 2^127)` MUST be treated as distinct
@@ -1702,10 +1815,10 @@ mod tests {
 
         // Attacker blinds an EpochPass message and has it signed at the droplet desk.
         let forged_msg = StampMsg::random(77, 9, StampTier::ConveyorEpochPass);
-        let (blinded, factor) = droplet_pk.client_blind_epoch_pass(&forged_msg, 64);
+        let (blinded, factor) = droplet_pk.client_blind_epoch_pass(&forged_msg).unwrap();
         let s_blind = droplet_mint.mint_blind_sign(&blinded).unwrap();
         let forged_pass = droplet_pk
-            .client_unblind_epoch_pass(&forged_msg, 64, &s_blind, &factor)
+            .client_unblind_epoch_pass(&forged_msg, &s_blind, &factor)
             .unwrap();
         assert_eq!(
             verifier.verify_and_spend_epoch_pass(&forged_pass, 64),
@@ -1721,7 +1834,7 @@ mod tests {
             .verify_and_spend_compact(&droplet.to_compact(), StampTier::StatelessDroplet)
             .unwrap();
         let pass = pass_mint
-            .issue_epoch_pass(&StampMsg::random(77, 9, StampTier::ConveyorEpochPass), 64)
+            .issue_epoch_pass(&StampMsg::random(77, 9, StampTier::ConveyorEpochPass))
             .unwrap();
         verifier.verify_and_spend_epoch_pass(&pass, 64).unwrap();
         assert_eq!(verifier.spent_count(), 2);

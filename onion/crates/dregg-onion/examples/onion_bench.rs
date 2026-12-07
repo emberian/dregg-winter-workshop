@@ -41,7 +41,7 @@ fn main() {
     let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
     let mint = BlindRsaMint::keygen_from_seed([7u8; 32]);
     let pk = mint.public_key().clone();
-    let pass_keys = TierMintKeys::single(StampTier::ConveyorEpochPass, pk.clone());
+    let pass_keys = TierMintKeys::single(StampTier::ConveyorEpochPassShort, pk.clone());
 
     // Primitive costs.
     let s = Decaf448Scalar::random(&mut OsRng);
@@ -53,7 +53,7 @@ fn main() {
         .issue_blind_stamp(&StampMsg::random(
             EPOCH,
             ids[0],
-            StampTier::ConveyorEpochPass,
+            StampTier::ConveyorEpochPassShort,
         ))
         .unwrap();
     let rsa_us = per_op_us(iters, |_| {
@@ -64,10 +64,11 @@ fn main() {
     let passes: Vec<[EpochPass; HOPS]> = (0..iters + 64)
         .map(|_| {
             std::array::from_fn(|h| {
-                mint.issue_epoch_pass(
-                    &StampMsg::random(EPOCH, ids[h], StampTier::ConveyorEpochPass),
-                    64,
-                )
+                mint.issue_epoch_pass(&StampMsg::random(
+                    EPOCH,
+                    ids[h],
+                    StampTier::ConveyorEpochPassShort,
+                ))
                 .unwrap()
             })
         })
@@ -118,7 +119,7 @@ fn main() {
         sig[0] = 0;
         EpochPass {
             envelope: StampEnvelope {
-                msg: StampMsg::random(EPOCH, ids[h], StampTier::ConveyorEpochPass),
+                msg: StampMsg::random(EPOCH, ids[h], StampTier::ConveyorEpochPassShort),
                 sig,
             },
             authorized_ticks: 64,

@@ -5,9 +5,10 @@ use dreggference_wire::pouw::{
     TileDisputeBundle, TileOpeningKind,
 };
 use dreggference_wire::protocol::{
-    compute_channel_split, compute_reputation_weight, compute_slash_split,
-    ptq1_inadmissible_minor_noalloc, registry, InitConfigArgs, ModelRecord, OperatorBond,
-    ProtocolConfig, RegisterModelArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
+    compute_channel_split, compute_ed448_fraud_slash_split, compute_reputation_weight,
+    compute_slash_split, ptq1_inadmissible_minor_noalloc, registry, InitConfigArgs, ModelRecord,
+    OperatorBond, ProtocolConfig, RegisterModelArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
+    ED448_FRAUD_FINDER_BPS,
 };
 use dreggference_wire::{merkle_verify, Prime, PRIMES18};
 
@@ -40,7 +41,15 @@ fn slash_split_and_reputation_weight_invariants() {
         let (slash, bounty, treasury) = compute_slash_split(total, DEFAULT_SLASH_BPS).unwrap();
         assert_eq!(bounty + treasury, slash);
         assert!(slash <= total);
+
+        let (ed_slash, finder, ed_treasury) =
+            compute_ed448_fraud_slash_split(total, DEFAULT_SLASH_BPS).unwrap();
+        assert_eq!(ed_slash, slash);
+        assert_eq!(finder + ed_treasury, ed_slash);
+        assert_eq!(finder, ((ed_slash as u128) * (ED448_FRAUD_FINDER_BPS as u128) / 10_000) as u64);
+        assert!(ed_treasury >= finder * 9);
     }
+    assert!(compute_ed448_fraud_slash_split(10_000, 10_001).is_none());
     assert_eq!(compute_reputation_weight(100, 50, 0), 50);
     assert_eq!(compute_reputation_weight(100, 50, 15), 200);
     assert_eq!(compute_reputation_weight(100, 50, 100), 200);

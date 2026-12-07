@@ -49,9 +49,11 @@ pub use limits::{
     LimitError, PositionCheckResult, PositionLimit, PositionLimits,
 };
 pub use policy::{
-    broker_action_signing_digest, EvaluationContext, PinnedPool, PolicyAdmissionReceipt,
-    PolicyEngine, PolicyError, PreparedAction, SignedVaultPolicy, VaultPolicy, ACTION_SIGN_DOMAIN,
-    DEFAULT_SOLANA_SLOTS_PER_EPOCH, POLICY_SIGN_DOMAIN, RECEIPT_DOMAIN,
+    broker_action_signing_digest, compute_oracle_prices_commitment, EvaluationContext, PinnedPool,
+    PolicyAdmissionReceipt, PolicyEngine, PolicyError, PreparedAction, SignedVaultPolicy,
+    VaultPolicy, ACTION_SIGN_DOMAIN, DEFAULT_SOLANA_SLOTS_PER_EPOCH, ORACLE_PRICES_DOMAIN,
+    PERSISTED_STATE_MAC_DOMAIN, PERSISTED_STATE_MAGIC, PERSISTED_STATE_VERSION, POLICY_SIGN_DOMAIN,
+    RECEIPT_DOMAIN,
 };
 pub use schema::{
     AgentVaultAction, DcborTreeAut, ExecuteTypedActionWire, SchemaError, BPS_DENOM,
@@ -104,6 +106,7 @@ mod tests {
         let policy = VaultPolicy {
             program_id: [0x91; 32],
             vault_id: [0x77; 32],
+            cluster_id: [0xC1; 32],
             owner_pubkey: owner_pk,
             broker_pubkey: broker_pk,
             policy_version: 1,
@@ -646,6 +649,7 @@ mod tests {
         let policy = VaultPolicy {
             program_id: [0x91; 32],
             vault_id: [0x77; 32],
+            cluster_id: [0xC1; 32],
             owner_pubkey: owner_pk,
             broker_pubkey: broker_pk,
             policy_version: 1,
@@ -768,5 +772,90 @@ mod tests {
             .evaluate_and_commit(a2, &c_next_epoch)
             .expect("slot-derived epoch rollover resets spend cap cleanly");
         assert_eq!(engine.epoch_spent_usd(), 60_000_000_000);
+    }
+
+    #[test]
+    fn persisted_state_preserves_nonce_epoch_spend_window_and_rejects_tamper() {
+        let (mut engine, owner, balances, prices) = fixture_engine();
+        let auth_key = [0xABu8; 32];
+        let policy = engine.policy().clone();
+        let signed = SignedVaultPolicy::sign(policy, &owner).unwrap();
+
+        let a1 = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 15_000_000_000,
+            min_amount_out: 150_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 100,
+            nonce: 1,
+        };
+        let c1 = EvaluationContext {
+            current_slot: 10,
+            current_epoch: 0,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 150_000_000,
+        };
+        let committed = engine.evaluate_and_commit(a1, &c1).unwrap();
+        let post1 = committed.position_check.post_balances;
+        committed.receipt.verify_digest().unwrap();
+
+        // Persist and reload across simulated restart.
+        let persisted = engine.to_persisted_bytes(&auth_key);
+        let mut reloaded =
+            PolicyEngine::from_persisted_bytes(&persisted, signed.clone(), &auth_key).unwrap();
+        assert_eq!(reloaded.last_nonce(), 1);
+        assert_eq!(reloaded.last_slot(), 10);
+        assert_eq!(reloaded.current_epoch(), 0);
+        assert_eq!(reloaded.epoch_spent_usd(), 15_000_000_000);
+        assert_eq!(reloaded.window_log().len(), 1);
+
+        // Replaying nonce 1 after restart MUST fail!
+        assert_eq!(
+            reloaded.evaluate_and_commit(a1, &c1).unwrap_err(),
+            PolicyError::StaleNonce { got: 1, expected: 2 }
+        );
+
+        // Sliding-window cap ($30k) remembers the $15k spent before restart ($15k + $20k > $30k).
+        let a2_over_window = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 20_000_000_000,
+            min_amount_out: 200_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 100,
+            nonce: 2,
+        };
+        let c2 = EvaluationContext {
+            current_slot: 12,
+            current_epoch: 0,
+            pre_balances: post1,
+            oracle_prices: prices,
+            executed_amount_out: 200_000_000,
+        };
+        assert_eq!(
+            reloaded.evaluate_and_commit(a2_over_window, &c2).unwrap_err(),
+            PolicyError::SlidingWindowVelocityExceeded {
+                projected_usd: 35_000_000_000,
+                cap_usd: 30_000_000_000,
+                window_slots: 10,
+            }
+        );
+
+        // Tampering ANY byte of the persisted state (e.g. resetting last_nonce or epoch_spent) fails MAC!
+        let mut tampered = persisted.clone();
+        tampered[156] ^= 1;
+        assert!(matches!(
+            PolicyEngine::from_persisted_bytes(&tampered, signed.clone(), &auth_key),
+            Err(PolicyError::CorruptPersistedState("MAC verification failed"))
+        ));
+        // Wrong auth key fails MAC!
+        assert!(matches!(
+            PolicyEngine::from_persisted_bytes(&persisted, signed, &[0xCDu8; 32]),
+            Err(PolicyError::CorruptPersistedState("MAC verification failed"))
+        ));
     }
 }

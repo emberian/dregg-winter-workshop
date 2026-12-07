@@ -122,7 +122,7 @@ struct Court {
 }
 
 impl Court {
-    fn new(receipt_digest: [u8; 32]) -> Self {
+    fn new() -> Self {
         let mut svm = LiteSVM::new();
         install_ed25519_precompile(&mut svm);
         let path = std::env::var_os("DISPUTE58_SO")
@@ -137,18 +137,25 @@ impl Court {
         let worker = Keypair::new_from_array([0x11; 32]);
         svm.airdrop(&challenger.pubkey(), 5_000_000_000).unwrap();
         svm.airdrop(&worker.pubkey(), 5_000_000_000).unwrap();
-        let pda = Address::find_program_address(
-            &[SEED_DISPUTE58, worker.pubkey().as_ref(), &receipt_digest],
-            &COURT,
-        )
-        .0;
         Self {
             svm,
             challenger,
             worker,
-            pda,
+            pda: Address::new_from_array([0u8; 32]),
             cu: Vec::new(),
         }
+    }
+
+    fn set_pda_for_open(&mut self, open_data: &[u8]) -> Address {
+        let body: &[u8; OPEN_STMT_BODY_LEN] = open_data[2..276].try_into().unwrap();
+        let seed = standalone_open_seed_digest(sha256v, body);
+        let pda = Address::find_program_address(
+            &[SEED_DISPUTE58, self.worker.pubkey().as_ref(), &seed],
+            &COURT,
+        )
+        .0;
+        self.pda = pda;
+        pda
     }
 
     fn tx_ixs(&mut self, by_worker: bool, ixs: &[Instruction]) -> Transaction {
@@ -256,9 +263,14 @@ fn open_args(
     a
 }
 
-fn sign_open_ix_compact(signer: &Keypair, open_data: &[u8], open_ix_index: u16) -> Instruction {
+fn sign_open_ix_compact_for_court(
+    court: &Address,
+    signer: &Keypair,
+    open_data: &[u8],
+    open_ix_index: u16,
+) -> Instruction {
     let body: &[u8; OPEN_STMT_BODY_LEN] = open_data[2..276].try_into().unwrap();
-    let msg = open_statement_message(sha256v, body);
+    let msg = open_statement_message(sha256v, court.as_array(), body);
     let sig: [u8; 64] = signer.sign_message(&msg).into();
     Instruction {
         program_id: ED25519_PROG,
@@ -267,9 +279,13 @@ fn sign_open_ix_compact(signer: &Keypair, open_data: &[u8], open_ix_index: u16) 
     }
 }
 
+fn sign_open_ix_compact(signer: &Keypair, open_data: &[u8], open_ix_index: u16) -> Instruction {
+    sign_open_ix_compact_for_court(&COURT, signer, open_data, open_ix_index)
+}
+
 fn sign_open_ix_inline(signer: &Keypair, open_data: &[u8]) -> Instruction {
     let body: &[u8; OPEN_STMT_BODY_LEN] = open_data[2..276].try_into().unwrap();
-    let msg = open_statement_message(sha256v, body);
+    let msg = open_statement_message(sha256v, COURT.as_array(), body);
     let sig: [u8; 64] = signer.sign_message(&msg).into();
     Instruction {
         program_id: ED25519_PROG,
@@ -280,24 +296,21 @@ fn sign_open_ix_inline(signer: &Keypair, open_data: &[u8]) -> Instruction {
 
 /// Pre-fund the not-yet-created PDA (the classic `CreateAccount` liveness grief), then open.
 fn open_prefunded(c: &mut Court, args: Vec<u8>) {
-    // A griefer can only park a rent-exempt balance on a fresh address (sub-rent dust is rejected).
-    let grief = c.svm.minimum_balance_for_rent_exemption(0);
-    c.svm.airdrop(&c.pda, grief).unwrap();
-    let accts = vec![
-        AccountMeta::new(c.challenger.pubkey(), true),
-        AccountMeta::new(c.pda, false),
-        AccountMeta::new_readonly(SYSTEM, false),
-        AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS, false),
-    ];
-
     // A malformed open (zero `y_root`, even when validly worker-signed) is refused before
     // `CreateAccount` / bond transfer run.
     let mut bad = args.clone();
     bad[196..228].fill(0);
+    let bad_pda = c.set_pda_for_open(&bad);
+    let bad_accts = vec![
+        AccountMeta::new(c.challenger.pubkey(), true),
+        AccountMeta::new(bad_pda, false),
+        AccountMeta::new_readonly(SYSTEM, false),
+        AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS, false),
+    ];
     let bad_ed = sign_open_ix_compact(&c.worker, &bad, 1);
     let bad_open = Instruction {
         program_id: COURT,
-        accounts: accts.clone(),
+        accounts: bad_accts,
         data: bad,
     };
     let tx = c.tx_ixs(false, &[bad_ed, bad_open]);
@@ -311,6 +324,16 @@ fn open_prefunded(c: &mut Court, args: Vec<u8>) {
         err.meta.logs.join("\n")
     );
 
+    c.set_pda_for_open(&args);
+    // A griefer can only park a rent-exempt balance on a fresh address (sub-rent dust is rejected).
+    let grief = c.svm.minimum_balance_for_rent_exemption(0);
+    c.svm.airdrop(&c.pda, grief).unwrap();
+    let accts = vec![
+        AccountMeta::new(c.challenger.pubkey(), true),
+        AccountMeta::new(c.pda, false),
+        AccountMeta::new_readonly(SYSTEM, false),
+        AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS, false),
+    ];
     let ed_ix = sign_open_ix_compact(&c.worker, &args, 1);
     let open_ix = Instruction {
         program_id: COURT,
@@ -418,7 +441,7 @@ fn case_a_standard128_worst_depth_slashes_on_sbf_under_cu_ceiling() {
     let _ = honest_prefix;
 
     let receipt = [0xA5; 32];
-    let mut c = Court::new(receipt);
+    let mut c = Court::new();
     // Case A never opens W or the query, but the receipt still commits to non-zero roots for both.
     let roots = [
         [0x57; 32],
@@ -537,7 +560,7 @@ fn case_b_max_k_max_rows_worst_depth_slashes_on_sbf_under_cu_ceiling() {
     let b_tree = build_b58_tree(&b_star).unwrap();
 
     let receipt = [0xB5; 32];
-    let mut c = Court::new(receipt);
+    let mut c = Court::new();
     let roots = [
         w_mat_tree.root(),
         [0u8; 32],
@@ -601,7 +624,7 @@ fn standalone_open_dispute_rejects_missing_or_tampered_worker_signature() {
     let b_tree = build_b58_tree(&b_star).unwrap();
 
     let receipt = [0xC7; 32];
-    let mut c = Court::new(receipt);
+    let mut c = Court::new();
     let roots = [
         [0x51; 32],
         [0u8; 32],
@@ -619,6 +642,7 @@ fn standalone_open_dispute_rejects_missing_or_tampered_worker_signature() {
         (0, 0, b_star[0]),
         &b_tree.prove_bytes(0),
     );
+    c.set_pda_for_open(&honest_args);
     let accts = vec![
         AccountMeta::new(c.challenger.pubkey(), true),
         AccountMeta::new(c.pda, false),
@@ -715,7 +739,73 @@ fn standalone_open_dispute_rejects_missing_or_tampered_worker_signature() {
         "wrong signer (challenger instead of worker)",
     );
 
-    // 6. Valid inline worker-signed standalone open succeeds cleanly!
+    // 5b. L2: Signature signed for a DIFFERENT court program ID MUST be rejected (no cross-deployment replay)!
+    let other_court = Address::new_from_array([0xD6; 32]);
+    let other_court_ed = sign_open_ix_compact_for_court(&other_court, &c.worker, &honest_args, 1);
+    assert_rejected_no_cpi(
+        &mut c,
+        &[
+            other_court_ed,
+            Instruction {
+                program_id: COURT,
+                accounts: accts.clone(),
+                data: honest_args.clone(),
+            },
+        ],
+        "cross-deployment court_program_id replay",
+    );
+
+    // 5c. L2: Worker squatting the victim's `receipt_digest` with a dummy self-exonerating body
+    //     occupies `(worker, sha256(dummy_body))` and CANNOT block the victim's real body PDA!
+    let dummy_roots = [
+        [0x99; 32], // fabricated w_matrix_root (different from victim's statement)
+        [0u8; 32],
+        [0x9A; 32],
+        [0u8; 32],
+        [0x9B; 32], // distinct dummy y_root != b_star_root
+        b_tree.root(),
+    ];
+    let dummy_args = open_args(
+        ScaleMode::ColMaxNorm7Int,
+        receipt, // SAME receipt_digest as victim!
+        c.worker.pubkey().to_bytes(),
+        dummy_roots,
+        [m_rows as u32, dim_k as u32, dim_n as u32, 0],
+        (0, 0, b_star[0]),
+        &b_tree.prove_bytes(0),
+    );
+    let dummy_body: &[u8; OPEN_STMT_BODY_LEN] = dummy_args[2..276].try_into().unwrap();
+    let dummy_seed = standalone_open_seed_digest(sha256v, dummy_body);
+    let dummy_pda = Address::find_program_address(
+        &[SEED_DISPUTE58, c.worker.pubkey().as_ref(), &dummy_seed],
+        &COURT,
+    )
+    .0;
+    assert_ne!(
+        dummy_pda, c.pda,
+        "dummy body sharing receipt_digest must not collide with real statement PDA"
+    );
+    let dummy_ed = sign_open_ix_compact(&c.worker, &dummy_args, 1);
+    let dummy_accts = vec![
+        AccountMeta::new(c.challenger.pubkey(), true),
+        AccountMeta::new(dummy_pda, false),
+        AccountMeta::new_readonly(SYSTEM, false),
+        AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS, false),
+    ];
+    c.send_ixs(
+        "OPEN_DISPUTE(dummy_squat)",
+        false,
+        &[
+            dummy_ed,
+            Instruction {
+                program_id: COURT,
+                accounts: dummy_accts,
+                data: dummy_args,
+            },
+        ],
+    );
+
+    // 6. Victim's valid inline worker-signed standalone open STILL succeeds cleanly on its own PDA!
     let valid_inline_ed = sign_open_ix_inline(&c.worker, &honest_args);
     c.send_ixs(
         "OPEN_DISPUTE(inline)",

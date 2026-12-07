@@ -31,7 +31,10 @@ pub use guardrail::{
 };
 pub use keygate_core as core;
 pub use keygate_solana_policy as solana_policy;
-pub use solana_vault::{SignedVaultAction, SolanaVaultError, SolanaVaultSigner};
+pub use solana_vault::{
+    AtomicSlotSource, FnOraclePriceSource, FnSlotSource, OraclePriceSource, SignedVaultAction,
+    SlotSource, SolanaVaultError, SolanaVaultSigner, StaticOraclePriceSource,
+};
 pub use vault::RowEpoch;
 
 use std::net::SocketAddr;

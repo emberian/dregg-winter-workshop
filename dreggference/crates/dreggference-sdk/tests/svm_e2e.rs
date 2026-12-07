@@ -14,8 +14,9 @@ use dreggference_sdk::channel::{
     ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
 };
 use dreggference_sdk::{
-    anon_pool_pda, anon_pool_vault_pda, config_pda, d58_open_statement_message, dispute58_pda,
-    dispute58_program_pda, dregg_mint_address, ix_advance_operator_epoch, ix_bond_operator,
+    anon_pool_pda, anon_pool_vault_pda, config_pda, d58_open_statement_message,
+    d58_standalone_pda, dispute58_program_pda, dregg_mint_address, ix_advance_operator_epoch,
+    ix_bond_operator,
     ix_compute_unit_limit, ix_d58_challenger_pick_chunk, ix_d58_close_dispute, ix_d58_open_dispute,
     ix_d58_open_statement_sig, ix_d58_resolve_case_b_step, ix_d58_select_case_b,
     ix_d58_worker_open_y, ix_d58_worker_post_coarse, ix_d58_worker_post_fine,
@@ -60,7 +61,7 @@ use dreggference_wire::pouw::{TileDisputeBundle, TileOpeningKind};
 use dreggference_wire::protocol::{
     compute_reputation_weight, DisputeWinningTileArgs, DreggError, InitConfigArgs, ModelRecord,
     OperatorBond, OperatorRegistry, ProtocolConfig, RegisterModelArgs, RegisterStreamModelArgs,
-    COLUMN_REVIEW_SLOTS, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
+    COLUMN_REVIEW_SLOTS, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, ED448_FRAUD_FINDER_BPS,
     NATIVE_SOL_MINT,
 };
 use ed25519_dalek::{Signer as EdSigner, SigningKey};
@@ -1119,7 +1120,6 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
     // or `scale_mode` against an honest signature) MUST be rejected by standalone `OP_OPEN_DISPUTE`.
     let squatter = Keypair::new();
     env.svm.airdrop(&squatter.pubkey(), 5_000_000_000).unwrap();
-    let (standalone_pda, _) = dispute58_pda(&env.court_id, &worker_kp.pubkey(), &digest);
     let squat_args = D58OpenDisputeArgs {
         scale_mode: ScaleMode::ColMaxNorm7Int,
         scale_shift_s: 0,
@@ -1140,6 +1140,7 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
         b_star_val: bad_fix.b_star[bad_fix.cell()],
         b_star_path: bad_fix.b_tree.prove_bytes(bad_fix.cell()),
     };
+    let (standalone_pda, _) = d58_standalone_pda(&env.court_id, &squat_args);
     let _ = send_tx_err(
         &mut env.svm,
         &[ix_d58_open_dispute(&env.court_id, &squatter.pubkey(), &squat_args)],
@@ -1149,14 +1150,14 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
     assert!(env.svm.get_account(&standalone_pda).is_none());
 
     let collude_sig = worker_sk
-        .sign(&d58_open_statement_message(&squat_args))
+        .sign(&d58_open_statement_message(&env.court_id, &squat_args))
         .to_bytes();
     let mut forged_y_args = squat_args.clone();
     forged_y_args.y_root[0] ^= 1;
     let _ = send_tx_err(
         &mut env.svm,
         &[
-            ix_d58_open_statement_sig(&squat_args, &collude_sig, 1),
+            ix_d58_open_statement_sig(&env.court_id, &squat_args, &collude_sig, 1),
             ix_d58_open_dispute(&env.court_id, &squatter.pubkey(), &forged_y_args),
         ],
         &squatter,
@@ -1167,7 +1168,7 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
     let _ = send_tx_err(
         &mut env.svm,
         &[
-            ix_d58_open_statement_sig(&squat_args, &collude_sig, 1),
+            ix_d58_open_statement_sig(&env.court_id, &squat_args, &collude_sig, 1),
             ix_d58_open_dispute(&env.court_id, &squatter.pubkey(), &forged_scale_args),
         ],
         &squatter,
@@ -1176,11 +1177,11 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
     assert!(env.svm.get_account(&standalone_pda).is_none());
 
     // Even when a guilty worker colludes with `squatter` by signing the standalone statement to
-    // squat `[b"dispute58", worker, digest]`, the victim STILL opens cleanly on the 5-seed CPI PDA!
+    // open `[b"dispute58", worker, sha256(open_body)]`, the victim STILL opens cleanly on the 5-seed CPI PDA!
     send_tx(
         &mut env.svm,
         &[
-            ix_d58_open_statement_sig(&squat_args, &collude_sig, 1),
+            ix_d58_open_statement_sig(&env.court_id, &squat_args, &collude_sig, 1),
             ix_d58_open_dispute(&env.court_id, &squatter.pubkey(), &squat_args),
         ],
         &squatter,
@@ -2719,7 +2720,7 @@ mod ed448_slash_e2e {
         );
         log.push(cu);
         assert_eq!(bond(env, offender).active_disputes, 1, "bond pinned while job open");
-        let job_addr = ed448_job_pda(&pid, &ch.kp.pubkey(), &digest).0;
+        let job_addr = ed448_job_pda(&pid, &digest).0;
         let state = crank(env, &job_addr, &ch.kp, log);
         let treasury = env.treasury_dregg;
         let cu = send(
@@ -2858,8 +2859,17 @@ mod ed448_slash_e2e {
         );
         assert_eq!(bond(&env, &op.pubkey()).active_disputes, 0);
 
+        // 2e. M1: Offender cannot self-challenge its own fraud proof (`OffenderCannotSelfChallenge`).
+        let self_err = send_err(
+            &mut env,
+            ix_open_ed448_fraud_slash(&pid, &op.pubkey(), &op.pubkey(), &valid_sample),
+            &op,
+        );
+        expect_custom(&self_err, DreggError::OffenderCannotSelfChallenge);
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 0);
+
         // 3. Dual-signature equivocation: two conflicting operator-signed statements for one slot
-        //    -> real $DREGG slash to challenger + treasury, and challenger bond returned in full.
+        //    -> real $DREGG slash with 10% finder / 90% treasury split, and challenger bond returned.
         let ch = new_challenger(&mut env);
         let equiv = equivocation(7, 0xe1, 0xe2, &sk, &sk);
         let before = bond(&env, &op.pubkey());
@@ -2875,14 +2885,15 @@ mod ed448_slash_e2e {
         );
         let after = bond(&env, &op.pubkey());
         let slashed = cfg_slash(before.bonded_amount + before.unbonding_amount);
+        let expected_finder = slashed * ED448_FRAUD_FINDER_BPS as u64 / 10_000;
         assert!(slashed > 0);
         assert_eq!(after.slashed_count, before.slashed_count + 1);
         assert_eq!(after.total_slashed, before.total_slashed + slashed);
         assert_eq!(after.bonded_amount, before.bonded_amount - slashed);
-        assert_eq!(token_balance(&env.svm, &ch.dregg), slashed / 2);
+        assert_eq!(token_balance(&env.svm, &ch.dregg), expected_finder);
         assert_eq!(
             token_balance(&env.svm, &env.treasury_dregg),
-            treasury_before + (slashed - slashed / 2)
+            treasury_before + (slashed - expected_finder)
         );
         let digest = fraud_digest(&equiv).unwrap();
         assert!(env
@@ -2942,6 +2953,27 @@ mod ed448_slash_e2e {
                 .map_or(true, |a| a.data.is_empty()));
         }
 
+        // 5b. M1: Closing a REJECTED job frees the digest-seeded `[SEED_ED448_JOB, digest]` PDA so
+        //     a legitimate proof on the exact same slot (`round = 8`, identical `fraud_digest`)
+        //     can still open, verify, and slash with the 10% finder / 90% treasury split!
+        let honest_after_forged = equivocation(8, 0xf1, 0xf2, &sk, &sk);
+        let ch_retry = new_challenger(&mut env);
+        let before_retry = bond(&env, &op.pubkey());
+        let treasury_before_retry = token_balance(&env.svm, &env.treasury_dregg);
+        let mut retry_log = CuLog::new("equivocation_after_rejected_slot_freed");
+        assert_eq!(
+            prove(&mut env, &ch_retry, &op.pubkey(), &honest_after_forged, &mut retry_log),
+            job_state::ACCEPTED
+        );
+        retry_log.report();
+        let slashed_retry = cfg_slash(before_retry.bonded_amount + before_retry.unbonding_amount);
+        let finder_retry = slashed_retry * ED448_FRAUD_FINDER_BPS as u64 / 10_000;
+        assert_eq!(token_balance(&env.svm, &ch_retry.dregg), finder_retry);
+        assert_eq!(
+            token_balance(&env.svm, &env.treasury_dregg),
+            treasury_before_retry + (slashed_retry - finder_retry)
+        );
+
         // 6. Structurally invalid proofs are refused at OPEN: statements about another
         //    OperatorId, identical digests (no conflict), and mismatched slots.
         let mut other_op = equivocation(10, 0xa1, 0xa2, &sk, &sk);
@@ -2990,7 +3022,16 @@ mod ed448_slash_e2e {
             &ch2.kp,
         );
         expect_custom(&f, DreggError::Ed448VerifyPending);
-        let job_addr = ed448_job_pda(&pid, &ch2.kp.pubkey(), &pd).0;
+        // 7b. M1: Digest-seeded exclusive job PDA blocks a second challenger from opening a
+        //     parallel sybil job on the same fault digest and racing STEP/FINALIZE!
+        let sybil_racer = new_challenger(&mut env);
+        let race_err = send_err(
+            &mut env,
+            ix_open_ed448_fraud_slash(&pid, &sybil_racer.kp.pubkey(), &op.pubkey(), &pending),
+            &sybil_racer.kp,
+        );
+        expect_custom(&race_err, DreggError::AlreadyInitialized);
+        let job_addr = ed448_job_pda(&pid, &pd).0;
         let data = env.svm.get_account(&job_addr).unwrap().data;
         assert_eq!(data.len(), job::LEN);
         assert_eq!(data[job::STATE], job_state::RUNNING);
@@ -3018,7 +3059,7 @@ mod ed448_slash_e2e {
         let cu = send(env, open_ix, &ch.kp);
         log.push(cu);
         assert_eq!(bond(env, offender).active_disputes, 1, "bond pinned while job open");
-        let job_addr = ed448_job_pda(&pid, &ch.kp.pubkey(), &digest).0;
+        let job_addr = ed448_job_pda(&pid, &digest).0;
         let h = job_header(env, &job_addr).expect("comp fault job created");
         assert_eq!(h.purpose, purpose::COMPUTATIONAL_FAULT);
         let state = crank(env, &job_addr, &ch.kp, log);
@@ -3119,6 +3160,14 @@ mod ed448_slash_e2e {
             sig: liar_f_sig,
             witness: liar_f_wit,
         };
+        // M1: Offender cannot self-challenge its own computational fault either!
+        let self_comp_err = send_err(
+            &mut env,
+            ix_open_ed448_comp_fault_slash(&pid, &liar_op.pubkey(), &liar_op.pubkey(), &liar_f_args)
+                .unwrap(),
+            &liar_op,
+        );
+        expect_custom(&self_comp_err, DreggError::OffenderCannotSelfChallenge);
         let ch1 = new_challenger(&mut env);
         let before1 = bond(&env, &liar_op.pubkey());
         let treas_before1 = token_balance(&env.svm, &env.treasury_dregg);
@@ -3129,14 +3178,15 @@ mod ed448_slash_e2e {
         );
         log1.report();
         let slashed1 = cfg_slash(before1.bonded_amount + before1.unbonding_amount);
+        let finder1 = slashed1 * ED448_FRAUD_FINDER_BPS as u64 / 10_000;
         assert!(slashed1 > 0);
         let after1 = bond(&env, &liar_op.pubkey());
         assert_eq!(after1.bonded_amount, before1.bonded_amount - slashed1);
         assert_eq!(after1.slashed_count, before1.slashed_count + 1);
-        assert_eq!(token_balance(&env.svm, &ch1.dregg), slashed1 / 2);
+        assert_eq!(token_balance(&env.svm, &ch1.dregg), finder1);
         assert_eq!(
             token_balance(&env.svm, &env.treasury_dregg),
-            treas_before1 + (slashed1 - slashed1 / 2)
+            treas_before1 + (slashed1 - finder1)
         );
         let d1 = comp_fault_digest(&liar_f_args).unwrap();
         let marker1 = env.svm.get_account(&opslash_pda(&pid, &liar_op.pubkey(), &d1)).unwrap();
@@ -3423,8 +3473,9 @@ mod ed448_slash_e2e {
         );
         log3.report();
         let slashed3 = cfg_slash(before3.bonded_amount + before3.unbonding_amount);
+        let finder3 = slashed3 * ED448_FRAUD_FINDER_BPS as u64 / 10_000;
         assert_eq!(bond(&env, &liar_op.pubkey()).bonded_amount, before3.bonded_amount - slashed3);
-        assert_eq!(token_balance(&env.svm, &ch3.dregg), slashed3 / 2);
+        assert_eq!(token_balance(&env.svm, &ch3.dregg), finder3);
 
         // Replaying with a different d+2 subset [1, 3, 4, 5] for the same statement -> refused!
         let subset_replay = OpenEd448CompFaultArgs {

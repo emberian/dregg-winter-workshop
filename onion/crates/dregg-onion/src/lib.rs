@@ -5,12 +5,12 @@
 //! Three protocol layers compose into a zero-flow-RAM, mid-path tamper-resistant transport plane:
 //!
 //! - [`hornet`] (**`DRGHOR02`**): 1-RTT cofactor-free Decaf448 (`dregg-id`) Sphinx 3-hop setup issuing
-//!   `92 B` `ChaCha20-Poly1305(SV_i)` forwarding segments (`0 B` per-flow relay RAM; relays retain
-//!   only rotating `SV_e, SV_{e-1}` = `64 B`) with independent forward/backward hop keys, `336 B`
-//!   `AHDR_fwd` with wire-masked per-tick `FS` headers, backward-precomputed RFC 8439 Poly1305
-//!   active-tagging rejection, chained unlinkable IVs, per-tick PRF dedup tokens, end-to-end
-//!   `worker_key` forward payload encryption, and `336 B` `SURB-AHDR` return onions whose every hop
-//!   verifies a header MAC over the remaining slots.
+//!   `76 B` `ChaCha20-Poly1305(SV_i)` forwarding segments (`0 B` per-flow relay RAM; relays retain
+//!   only rotating `SV_e, SV_{e-1}` = `64 B`) with independent forward/backward hop keys, `504 B`
+//!   `AHDR_fwd` with freshly re-sealed per-tick ephemeral Decaf448 `FS_wire` headers (`148 B`/hop),
+//!   backward-precomputed RFC 8439 Poly1305 active-tagging rejection, chained unlinkable IVs,
+//!   per-tick PRF dedup tokens, end-to-end `worker_key` forward payload encryption, and `504 B`
+//!   `SURB-AHDR` return onions whose every hop verifies a header MAC over the remaining slots.
 //! - [`conveyor`] (**`DRGCONV01`**): Fixed-size cell classes (`4 KiB` droplets/PIR, `40 KiB` 58-bit
 //!   `StreamReinsPIRe` queries/responses with `SURB-AHDR` headroom, `64 KiB` session keys),
 //!   `worker_key`-encrypted single-circuit pacing ([`conveyor::EpochLockedPacer`]), middle-relay

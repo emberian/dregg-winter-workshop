@@ -11,8 +11,8 @@ use hfhss_wire::col_dispute::dispute58::{
     apply_resolve_case_b_step, apply_select_case, apply_worker_open_y, apply_worker_post_coarse,
     apply_worker_post_fine, check_state_magic, ed25519_ix_verifies_open_statement_with,
     ed25519_y_is_canonical, init_dispute_state, off, op, open_statement_message,
-    validate_open_params, verify_b_star_opening, Dispute58Error, Dispute58Status,
-    OpenDisputeParams, ScaleMode, CHALLENGER_BOND_LAMPORTS, DISPUTE58_CLOSED_MAGIC,
+    standalone_open_seed_digest, validate_open_params, verify_b_star_opening, Dispute58Error,
+    Dispute58Status, OpenDisputeParams, ScaleMode, CHALLENGER_BOND_LAMPORTS, DISPUTE58_CLOSED_MAGIC,
     DISPUTE58_STATE_LEN, DISPUTE58_TOMBSTONE_LEN, ED25519_PROGRAM_ID, OPEN_STMT_BODY_LEN,
     SEED_DISPUTE58,
 };
@@ -64,7 +64,8 @@ fn strict_ed25519_point(bytes: &[u8; 32]) -> bool {
 
 /// Verify via `sysvar::instructions` that the immediately preceding instruction is an
 /// `Ed25519SigVerify` precompile carrying `worker`'s valid signature over the canonical
-/// standalone `OP_OPEN_DISPUTE` statement `b"DRGD58OP1" || SHA-256(b"DRGD58OP1" || args[1..275])`.
+/// standalone `OP_OPEN_DISPUTE` statement
+/// `b"DRGD58OP1" || SHA-256(b"DRGD58OP1" || court_program_id || args[1..275])`.
 #[inline(never)]
 fn require_standalone_open_sig(
     program_id: &Address,
@@ -90,7 +91,7 @@ fn require_standalone_open_sig(
         return Err(ProgramError::MissingRequiredSignature);
     }
     let open_body: &[u8; OPEN_STMT_BODY_LEN] = args[1..275].try_into().unwrap();
-    let expected_msg = open_statement_message(sha256, open_body);
+    let expected_msg = open_statement_message(sha256, program_id.as_array(), open_body);
     if !ed25519_ix_verifies_open_statement_with(
         precompile.get_instruction_data(),
         worker,
@@ -126,11 +127,11 @@ fn r_32(b: &[u8], at: usize) -> [u8; 32] {
 fn verify_dispute58_pda(
     pda: &Address,
     worker: &[u8; 32],
-    receipt_digest: &[u8; 32],
+    statement_seed: &[u8; 32],
     program_id: &Address,
 ) -> Result<u8, ProgramError> {
     let (derived, bump) =
-        Address::find_program_address(&[SEED_DISPUTE58, worker, receipt_digest], program_id);
+        Address::find_program_address(&[SEED_DISPUTE58, worker, statement_seed], program_id);
     if &derived != pda {
         return Err(ProgramError::InvalidSeeds);
     }
@@ -270,6 +271,12 @@ fn handle_open(
     };
 
     let challenger_pk = *challenger.address().as_array();
+    let open_body: &[u8; OPEN_STMT_BODY_LEN] = args[1..275].try_into().unwrap();
+    let standalone_seed = if source_program.is_none() {
+        standalone_open_seed_digest(sha256, open_body)
+    } else {
+        [0u8; 32]
+    };
     let bump = match source_program {
         Some(src_prog) => verify_dispute58_program_pda(
             pda.address(),
@@ -279,7 +286,7 @@ fn handle_open(
             &challenger_pk,
             program_id,
         )?,
-        None => verify_dispute58_pda(pda.address(), &worker, &receipt_digest, program_id)?,
+        None => verify_dispute58_pda(pda.address(), &worker, &standalone_seed, program_id)?,
     };
     let params = OpenDisputeParams {
         bump,
@@ -324,7 +331,7 @@ fn handle_open(
         let seeds = [
             Seed::from(SEED_DISPUTE58),
             Seed::from(&worker[..]),
-            Seed::from(&receipt_digest[..]),
+            Seed::from(&standalone_seed[..]),
             Seed::from(&bump_s),
         ];
         create.invoke_signed(&[Signer::from(&seeds)])?;

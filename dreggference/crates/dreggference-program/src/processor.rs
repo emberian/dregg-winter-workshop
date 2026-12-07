@@ -16,11 +16,11 @@ use dreggference_wire::col_dispute::{
     ptq1_block_leaf_hash, COL_DISPUTE_MAX_K, COL_DISPUTE_MAX_N, PTQ1_BLOCK_BYTES, TILE,
 };
 use dreggference_wire::protocol::{
-    compute_reputation_weight, compute_slash_split, ix, ptq1_check_defect_noalloc, registry,
-    seeds, BondOperatorArgs, DisputeWinningTileArgs, DreggError, InitConfigArgs, ModelRecord,
-    OperatorBond, ProtocolConfig, RegisterModelArgs, RegisterStreamModelArgs, BPS_DENOM,
-    LOADER_ID, MAX_CLEAN_EPOCHS, MAX_MANIFEST_MATRICES, MAX_ROYALTY_BPS, NATIVE_SOL_MINT,
-    TOKEN_2022_PROGRAM_ID,
+    compute_ed448_fraud_slash_split, compute_reputation_weight, compute_slash_split, ix,
+    ptq1_check_defect_noalloc, registry, seeds, BondOperatorArgs, DisputeWinningTileArgs,
+    DreggError, InitConfigArgs, ModelRecord, OperatorBond, ProtocolConfig, RegisterModelArgs,
+    RegisterStreamModelArgs, BPS_DENOM, LOADER_ID, MAX_CLEAN_EPOCHS, MAX_MANIFEST_MATRICES,
+    MAX_ROYALTY_BPS, NATIVE_SOL_MINT, TOKEN_2022_PROGRAM_ID,
 };
 use dreggference_wire::{node_hash, Prime, PRIMES18};
 use pinocchio::{
@@ -895,7 +895,7 @@ fn handle_advance_operator_epoch(
     store_bond(&mut accounts[2], &bond)
 }
 
-/// Shared `50/50` bond slashing routine operating directly on indexed accounts slice.
+/// Shared `50/50` bond slashing routine operating directly on indexed accounts slice (channels).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn slash_operator_bond_indexed(
@@ -911,6 +911,75 @@ pub(crate) fn slash_operator_bond_indexed(
     dregg_mint_idx: usize,
     token_2022_idx: usize,
     expected_offender: &[u8; 32],
+) -> ProgramResult {
+    slash_operator_bond_indexed_inner(
+        program_id,
+        accounts,
+        challenger_idx,
+        config_idx,
+        registry_idx,
+        offender_bond_idx,
+        offender_vault_idx,
+        challenger_dregg_idx,
+        treasury_dregg_idx,
+        dregg_mint_idx,
+        token_2022_idx,
+        expected_offender,
+        false,
+    )
+}
+
+/// `10%` finder / `90%` treasury bond slashing routine for `Ed448` fraud court convictions
+/// (`ed448_slash`), ensuring even a front-running offender suffers a `90%` net stake loss.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn slash_operator_bond_ed448_indexed(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    challenger_idx: usize,
+    config_idx: usize,
+    registry_idx: usize,
+    offender_bond_idx: usize,
+    offender_vault_idx: usize,
+    challenger_dregg_idx: usize,
+    treasury_dregg_idx: usize,
+    dregg_mint_idx: usize,
+    token_2022_idx: usize,
+    expected_offender: &[u8; 32],
+) -> ProgramResult {
+    slash_operator_bond_indexed_inner(
+        program_id,
+        accounts,
+        challenger_idx,
+        config_idx,
+        registry_idx,
+        offender_bond_idx,
+        offender_vault_idx,
+        challenger_dregg_idx,
+        treasury_dregg_idx,
+        dregg_mint_idx,
+        token_2022_idx,
+        expected_offender,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn slash_operator_bond_indexed_inner(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    challenger_idx: usize,
+    config_idx: usize,
+    registry_idx: usize,
+    offender_bond_idx: usize,
+    offender_vault_idx: usize,
+    challenger_dregg_idx: usize,
+    treasury_dregg_idx: usize,
+    dregg_mint_idx: usize,
+    token_2022_idx: usize,
+    expected_offender: &[u8; 32],
+    use_ed448_split: bool,
 ) -> ProgramResult {
     check_registry(&accounts[registry_idx], program_id)?;
     if !is_token_2022_program(accounts[token_2022_idx].address()) {
@@ -947,9 +1016,12 @@ pub(crate) fn slash_operator_bond_indexed(
         .bonded_amount
         .checked_add(bond.unbonding_amount)
         .ok_or(err(DreggError::ArithmeticOverflow))?;
-    let (slash_total, challenger_bounty, treasury_cut) =
+    let (slash_total, challenger_bounty, treasury_cut) = if use_ed448_split {
+        compute_ed448_fraud_slash_split(total_at_risk, cfg.slash_bps)
+    } else {
         compute_slash_split(total_at_risk, cfg.slash_bps)
-            .ok_or(err(DreggError::ArithmeticOverflow))?;
+    }
+    .ok_or(err(DreggError::ArithmeticOverflow))?;
     if slash_total > 0 {
         let bump_s = [bond.bump];
         let signer_seeds = [
