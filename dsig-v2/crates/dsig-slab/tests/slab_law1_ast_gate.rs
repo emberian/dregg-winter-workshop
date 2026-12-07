@@ -40,7 +40,6 @@ const SLAB_LAW1_ALLOWLIST: &[(&str, usize)] = &[
     ("panzk/crates/panzk-zkvm/src/residual_membrane.rs", 28),
     ("panzk/crates/panzk-zkvm/src/sem_vm.rs", 61),
     ("panzk/crates/panzk-zkvm/src/sorted_gap_nft.rs", 20),
-    ("panzk/crates/panzk-zkvm/src/zkhol_circuit.rs", 2),
     ("panzk/crates/panzk-zkvm/src/zklean.rs", 2),
 ];
 
