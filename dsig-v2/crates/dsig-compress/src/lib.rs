@@ -37,7 +37,7 @@ pub use bridge::{
     sample_bridge_masks, verify_bridge,
 };
 pub use labinius71::{
-    AGG_SMUDGE_HALF_BOUND, AggregatedClientCommitState, AggregatedLaBinius71Bytes,
+    AggregatedClientCommitState, AggregatedLaBinius71Bytes,
     AggregatedLaBinius71Params, AggregatedLaBinius71Proof, AggregatedLaBinius71Shape,
     BLINDED_PARITY_BITS, BinExtChar2Mask, Gf162, Gf162Char2Mask, Gf162MaskedProver,
     LABINIUS71_AGG_CRS_SEED, LABINIUS71_CRS_SEED, LABINIUS71_ZK_CRS_SEED, LaBinius71Error,
@@ -48,15 +48,15 @@ pub use labinius71::{
     SlabLaBinius71Verifier, SlabLaBinius71ZkBytes, SlabLaBinius71ZkCommitState,
     SlabLaBinius71ZkParams, SlabLaBinius71ZkProof, SlabLaBinius71ZkProver,
     SlabLaBinius71ZkShape, SlabLaBinius71ZkVerifier, Tier0ClientTranscript,
-    Tier0FoldedSubmission, ZK_BLINDED_PARITY_BITS, ZK_PARITY_MASK_MAX, ZkBinaryCoins, ZkBinaryView,
-    aggregate_labinius71_into_single_outer_lab, bind_slab_labinius71, bind_slab_labinius71_zk,
+    Tier0FoldedSubmission, ZK_PARITY_ABORT_LOG2, ZkBinaryCoins, ZkBinaryView,
+    aggregate_labinius71_into_single_outer_lab, aggregate_valid_subset, bind_slab_labinius71, bind_slab_labinius71_zk,
     bind_tier0_for_aggregation, commit_raw_r243_leaves, commit_raw_r243_leaves_zk,
     commit_slab_labinius71, commit_slab_labinius71_os, commit_slab_labinius71_zk,
-    commit_slab_labinius71_zk_os, commit_tier0_for_aggregation, commit_tier0_for_aggregation_os,
+    commit_slab_labinius71_zk_os, commit_tier0_for_aggregation,
     gf162_mask_value, prove_slab_labinius71, prove_slab_labinius71_raw_leaves,
     prove_slab_labinius71_zk, prove_slab_labinius71_zk_raw_leaves, root_hermite_delta0_ring243,
     simulate_zk_binary_view, sis_rank_ring243_for_tier, submit_tier0_folded_opening,
-    verify_aggregated_labinius71, verify_slab_labinius71, verify_slab_labinius71_zk,
+    verify_aggregated_labinius71, verify_aggregated_labinius71_subset, verify_slab_labinius71, verify_slab_labinius71_zk,
 };
 pub use wrap::{
     DEFAULT_SLAB_BRIDGE_L2, SLAB_AKITA_MAGIC, SlabAkitaBytes, SlabAkitaCommitState,
