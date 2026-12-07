@@ -32,15 +32,25 @@ pub mod threshold_mldsa_shamir;
 pub mod voprf_spdz;
 pub use tab::{
     ALLOWANCE_WIRE_MAGIC, Allowance, AllowanceId, AllowancePayeeVerifier, AllowancePayer,
-    AllowanceRecord, AllowanceScope, AllowanceTick, CloseKind, ClosedAllowanceRecord, Digest32,
-    EARLY_CLOSE_WIRE_MAGIC, EarlyCloseReceipt, FANOUT_SLOTS, FANOUT_TREE_HEIGHT,
-    MlDsaAuthorityKey, PartyId, PayTick, PayeeVoucher, PqScheme, PqSignature, PqVerifierKey,
-    ReclaimSettlement, SUBTAB_WIRE_MAGIC, SignedAllowance, SignedSubTabGrant, SubTabGrant,
-    SubTabScopeCeiling, TAB_WIRE_MAGIC, TICK_WIRE_MAGIC, Tab, TabAuthorityKey, TabError, TabId,
-    TabSigner, VOUCHER_WIRE_MAGIC, WotsFanoutSig, derive_allowance_id, derive_sub_tab_id,
-    payword_iterate, payword_step, tool_allowlist_digest, verify_delegation_chain,
-    verify_wots_fanout64,
+    AllowanceScope, AllowanceTick, CloseKind, ClosedAllowanceRecord, ClosedSubTabRecord,
+    DEFAULT_MAX_STEP_TICKS, Digest32, EARLY_CLOSE_WIRE_MAGIC, ESCROW_WIRE_MAGIC, EarlyCloseReceipt,
+    EraRevocationSet, EquivocationEvidence, EscrowAllowanceRecord, FANOUT_SLOTS, FANOUT_SUBTREES,
+    FANOUT_TOTAL_SIGNATURES, FANOUT_TREE_HEIGHT, IntervalKind, MAX_ALLOWANCE_TICKS,
+    MIN_CLAIM_GRACE_ERAS, MlDsaAuthorityKey, PartyId, PayTick, PayeeVoucher, PqScheme,
+    PqSignature, PqVerifierKey, ProgressMilestone, ProgressVerifier, ReclaimSettlement,
+    RegisteredInterval, RequestContext, RevocationCheck, RollingLeasePolicy, SUBTAB_WIRE_MAGIC,
+    SignedAllowance, SignedMilestoneVerifier, SignedRevocation, SignedSubTabGrant,
+    SlashSettlement, SubTabCloseKind, SubTabEscrowRecord, SubTabGrant, SubTabRelease,
+    SubTabScopeCeiling, SubTabSettlement, TAB_WIRE_MAGIC, TICK_WIRE_MAGIC, Tab, TabAuthorityKey,
+    TabError, TabEscrowState, TabEscrowTerms, TabId, TabSigner, TickVerifyLimits,
+    VOUCHER_WIRE_MAGIC, WotsFanoutSig, WotsLeafSig, WotsSlotStore, canonical_tool_allowlist,
+    derive_allowance_id, derive_payword_domain, derive_sub_tab_id, derive_tab_id, payword_iterate,
+    payword_step, tool_allowlist_digest, verify_delegation_chain, verify_wots_fanout64,
 };
+#[cfg(any(test, feature = "std"))]
+pub use tab::FileSlotStore;
+#[cfg(any(test, feature = "volatile-slot-store"))]
+pub use tab::InMemorySlotStore;
 pub use fips204_ntt::{
     MLDSA_D, MLDSA_N, MLDSA_Q, MlDsaLevel, MlDsaParams, MlDsaSigningKey, Poly256,
     ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, ml_dsa_verify, pk_decode, pk_encode,

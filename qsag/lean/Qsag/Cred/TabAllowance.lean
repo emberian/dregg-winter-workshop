@@ -2,15 +2,30 @@ module
 import Qsag.Tactic.AssuranceKit
 
 /-!
-# Post-Quantum Rolling `Tab` & `Allowance` Transition System
+# Post-Quantum Rolling `Tab` & `Allowance` Channels Settled by a Neutral Escrow
 
-Formalizes the stateful `Tab` budget ledger (`grant`, `payeeClaimVoucher`,
-`earlyCloseWithPayeeSig`, `expireReclaim`), its iterated `TurboSHAKE256` PayWord
-micro-streaming chain, and the negative separation tooth proving that trusting a worker's
-unilateral early-close signature breaks spend conservation.
+Models the neutral `TabEscrowState` adjudicator of `qsag-cred/src/tab.rs`: a consensus clock
+(`advanceEra`, monotone), an append-only registry of budget intervals that every allowance and
+sub-tab must occupy disjointly (`register`, `grantSubTab`), payee vouchers and payee-signed
+cooperative closes accepted for as long as an allowance is open, a two-phase expiry reclaim
+(`initiateReclaim` after `eraTtl + claimGrace`, `finalizeReclaim` at least `minClaimGrace` eras
+after the initiation), and sub-tab reclaim returning `budget - childPaid`.
 
-Every definition and proof is strictly constructive (`{propext, Quot.sound}` only;
-no `Classical.choice`, no `sorry`, no `native_decide`).
+Main results:
+* `disjoint_budget_intervals_prevent_cross_payee_overcommit`: pairwise disjoint intervals inside
+  `[0, B)` have total length at most `B`; with `sibling_equivocation_rejected` and
+  `escrow_registry_never_overcommits` this bounds every sibling allowance a stateless signer emits.
+* `tab_conservation_invariant`: paid + released + locked budget never exceeds the escrow budget,
+  and settled spend equals payee payouts including sub-tab payouts.
+* `malicious_payer_cannot_steal_within_grace`: across any adversarial trace whose clock stays
+  within `eraTtl + claimGrace`, the payee's voucher still lands and is protected forever after, or
+  the allowance was closed paying at least the voucher, or the payee's signature was forged.
+* `honest_payee_never_underpaid`, `crashed_worker_lockup_bounded`,
+  `finalize_reclaim_requires_public_challenge_window`, `sub_tab_reclaim_after_child_run_succeeds`.
+* Teeth: a worker-signed close, a payer-clocked single-phase reclaim, and a registry without the
+  disjointness check each break the corresponding guarantee on an explicit trace.
+
+Every proof uses only `propext` and `Quot.sound`.
 -/
 
 public section
@@ -116,30 +131,6 @@ def payword_chain_trichotomy {D : Type} [DecidableEq D]
         rw [← iterHash_succ H (k - maxTicks - 1) preimage, hPred]
         exact hSeed
       Sum.inr (Sum.inl ⟨iterHash H (k - maxTicks - 1) preimage, hPre⟩)
-
-/-- **Constructive PayWord Chain Soundness (`payword_chain_sound_or_collision`)**:
-    When `seed` has no preimage under `H`, any `(k, preimage)` authenticating against
-    `payRoot = H^{maxTicks}(seed)` constructively satisfies either
-    `k ≤ maxTicks ∧ preimage = H^{maxTicks - k}(seed)` or yields an explicit `HashCollision H`. -/
-def payword_chain_sound_or_collision {D : Type} [DecidableEq D]
-    (H : D → D) (maxTicks k : Nat) (seed preimage : D)
-    (hNoSeedPre : ∀ x, H x ≠ seed)
-    (hValid : iterHash H k preimage = iterHash H maxTicks seed) :
-    PLift (k ≤ maxTicks ∧ preimage = iterHash H (maxTicks - k) seed) ⊕ HashCollision H :=
-  match payword_chain_trichotomy H maxTicks k seed preimage hValid with
-  | Sum.inl ok => Sum.inl ok
-  | Sum.inr (Sum.inl ⟨pre, hPre⟩) => False.elim (hNoSeedPre pre hPre)
-  | Sum.inr (Sum.inr col) => Sum.inr col
-
-/-- Direct `k ≤ maxTicks ⊕ HashCollision` projection of `payword_chain_sound_or_collision`. -/
-def payword_chain_k_le_or_collision {D : Type} [DecidableEq D]
-    (H : D → D) (maxTicks k : Nat) (seed preimage : D)
-    (hNoSeedPre : ∀ x, H x ≠ seed)
-    (hValid : iterHash H k preimage = iterHash H maxTicks seed) :
-    PLift (k ≤ maxTicks) ⊕ HashCollision H :=
-  match payword_chain_sound_or_collision H maxTicks k seed preimage hNoSeedPre hValid with
-  | Sum.inl ⟨h⟩ => Sum.inl (PLift.up h.1)
-  | Sum.inr col => Sum.inr col
 
 /-- Two distinct valid preimages for the same tick `k` directly yield a `HashCollision H`. -/
 def payword_distinct_preimages_collision {D : Type} [DecidableEq D]
@@ -360,9 +351,178 @@ private theorem uniqueIds_updateById {α : Type} (getId : α → Nat) (id : Nat)
         exact hFresh z hz
       · exact hFresh y hyMem
 
-/-! ## 3. Stateful `Tab` & `Allowance` Transition System -/
+private theorem findById_updateById_self {α : Type} (getId : α → Nat) (id : Nat) (f : α → α)
+    (hf : ∀ y, getId (f y) = getId y) :
+    ∀ (xs : List α) {x : α}, findById getId id xs = some x →
+      findById getId id (updateById getId id f xs) = some (f x)
+  | [], _, h => nomatch h
+  | y :: ys, x, h => by
+    unfold findById at h
+    unfold updateById
+    by_cases hy : getId y = id
+    · simp only [hy, ↓reduceIte, Option.some.injEq] at h ⊢
+      subst h
+      unfold findById
+      simp only [hf, hy, ↓reduceIte]
+    · simp only [hy, ↓reduceIte] at h ⊢
+      unfold findById
+      simp only [hy, ↓reduceIte]
+      exact findById_updateById_self getId id f hf ys h
 
-/-- Specification of an individual `Allowance` partitioned from a `Tab`. -/
+private theorem bind_some {α β : Type} {o : Option α} {f : α → Option β} {b : β}
+    (h : o.bind f = some b) : ∃ a, o = some a ∧ f a = some b := by
+  cases o with
+  | none => cases h
+  | some a => exact ⟨a, rfl, h⟩
+
+private theorem ite_some {α : Type} {p : Prop} [Decidable p] {x y : α}
+    (h : (if p then some x else none) = some y) : p ∧ x = y := by
+  split at h
+  · rename_i hp
+    injection h with h
+    exact ⟨hp, h⟩
+  · cases h
+
+/-! ## 3. Budget Interval Packing -/
+
+/-- Half-open budget interval `[lo, lo + len)`. -/
+structure Interval where
+  lo : Nat
+  len : Nat
+  deriving DecidableEq, Repr
+
+/-- Exclusive end of an interval. -/
+def Interval.hi (i : Interval) : Nat := i.lo + i.len
+
+/-- Two intervals share no budget unit. -/
+def Interval.Disjoint (a b : Interval) : Prop := a.hi ≤ b.lo ∨ b.hi ≤ a.lo
+
+instance (a b : Interval) : Decidable (Interval.Disjoint a b) :=
+  inferInstanceAs (Decidable (a.hi ≤ b.lo ∨ b.hi ≤ a.lo))
+
+theorem Interval.disjoint_symm {a b : Interval} (h : a.Disjoint b) : b.Disjoint a := h.symm
+
+/-- Every pair of list entries is disjoint. -/
+def PairwiseDisjoint : List Interval → Prop
+  | [] => True
+  | x :: xs => (∀ y ∈ xs, Interval.Disjoint x y) ∧ PairwiseDisjoint xs
+
+/-- Total budget covered by a list of intervals. -/
+def totalLen (xs : List Interval) : Nat := sumBy (fun i => i.len) xs
+
+/-- `Σ_{n < B} f n`. -/
+def rangeSum (f : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => rangeSum f n + f n
+
+/-- Indicator of budget unit `n` inside interval `i`. -/
+def cover (i : Interval) (n : Nat) : Nat := if i.lo ≤ n then (if n < i.hi then 1 else 0) else 0
+
+private theorem rangeSum_cover (i : Interval) :
+    ∀ B, rangeSum (cover i) B = min B i.hi - i.lo
+  | 0 => by simp [rangeSum]
+  | B + 1 => by
+    rw [rangeSum, rangeSum_cover i B]
+    unfold cover
+    rw [Nat.min_def, Nat.min_def]
+    repeat' split
+    all_goals omega
+
+private theorem rangeSum_add (f g : Nat → Nat) :
+    ∀ B, rangeSum (fun n => f n + g n) B = rangeSum f B + rangeSum g B
+  | 0 => rfl
+  | B + 1 => by
+    simp only [rangeSum, rangeSum_add f g B]
+    omega
+
+private theorem rangeSum_zero : ∀ B, rangeSum (fun _ => 0) B = 0
+  | 0 => rfl
+  | B + 1 => by simp only [rangeSum, rangeSum_zero B]
+
+private theorem rangeSum_le_of_le_one (f : Nat → Nat) (hf : ∀ n, f n ≤ 1) :
+    ∀ B, rangeSum f B ≤ B
+  | 0 => Nat.le_refl 0
+  | B + 1 => by
+    have ih := rangeSum_le_of_le_one f hf B
+    have h1 := hf B
+    simp only [rangeSum]
+    omega
+
+private theorem rangeSum_sumBy_cover (B : Nat) :
+    ∀ xs : List Interval,
+      rangeSum (fun n => sumBy (fun i => cover i n) xs) B = sumBy (fun i => rangeSum (cover i) B) xs
+  | [] => rangeSum_zero B
+  | x :: xs => by
+    have h := rangeSum_add (cover x) (fun n => sumBy (fun i => cover i n) xs) B
+    simp only [sumBy]
+    rw [h, rangeSum_sumBy_cover B xs]
+
+private theorem sumBy_cover_zero (n : Nat) :
+    ∀ xs : List Interval, (∀ y ∈ xs, cover y n = 0) → sumBy (fun i => cover i n) xs = 0
+  | [], _ => rfl
+  | x :: xs, h => by
+    simp only [sumBy]
+    rw [h x (List.Mem.head _), sumBy_cover_zero n xs (fun y hy => h y (List.Mem.tail _ hy))]
+
+private theorem sumBy_cover_le_one (n : Nat) :
+    ∀ xs : List Interval, PairwiseDisjoint xs → sumBy (fun i => cover i n) xs ≤ 1
+  | [], _ => Nat.zero_le _
+  | x :: xs, ⟨hFresh, hRest⟩ => by
+    simp only [sumBy]
+    have ih := sumBy_cover_le_one n xs hRest
+    by_cases h1 : x.lo ≤ n
+    · by_cases h2 : n < x.hi
+      · have hz : sumBy (fun i => cover i n) xs = 0 := by
+          refine sumBy_cover_zero n xs (fun y hy => ?_)
+          have hd := hFresh y hy
+          unfold Interval.Disjoint Interval.hi at hd
+          unfold Interval.hi at h2
+          show (if y.lo ≤ n then (if n < y.hi then 1 else 0) else 0) = 0
+          by_cases g1 : y.lo ≤ n
+          · rw [ite_eq_left g1, ite_eq_right (fun g2 => by unfold Interval.hi at g2; omega)]
+          · rw [ite_eq_right g1]
+        have hc : cover x n = 1 := by
+          show (if x.lo ≤ n then (if n < x.hi then 1 else 0) else 0) = 1
+          rw [ite_eq_left h1, ite_eq_left h2]
+        omega
+      · have hc : cover x n = 0 := by
+          show (if x.lo ≤ n then (if n < x.hi then 1 else 0) else 0) = 0
+          rw [ite_eq_left h1, ite_eq_right h2]
+        omega
+    · have hc : cover x n = 0 := by
+        show (if x.lo ≤ n then (if n < x.hi then 1 else 0) else 0) = 0
+        rw [ite_eq_right h1]
+      omega
+
+private theorem sumBy_rangeSum_cover_eq (B : Nat) :
+    ∀ xs : List Interval, (∀ i ∈ xs, i.hi ≤ B) → sumBy (fun i => rangeSum (cover i) B) xs = totalLen xs
+  | [], _ => rfl
+  | x :: xs, h => by
+    have hx := h x (List.Mem.head _)
+    have ih := sumBy_rangeSum_cover_eq B xs (fun i hi => h i (List.Mem.tail _ hi))
+    unfold totalLen at ih ⊢
+    simp only [sumBy]
+    rw [ih, rangeSum_cover x B]
+    unfold Interval.hi at hx ⊢
+    rw [Nat.min_def]
+    split <;> omega
+
+/-- **Budget partitions cannot overcommit (`disjoint_budget_intervals_prevent_cross_payee_overcommit`)**:
+    any family of pairwise disjoint budget intervals inside `[0, B)` (sibling allowances and
+    sub-tabs of one escrow, however many a stateless signer issues) has total length at most `B`. -/
+theorem disjoint_budget_intervals_prevent_cross_payee_overcommit
+    (B : Nat) (xs : List Interval)
+    (hDisj : PairwiseDisjoint xs) (hIn : ∀ i ∈ xs, i.hi ≤ B) :
+    totalLen xs ≤ B := by
+  rw [← sumBy_rangeSum_cover_eq B xs hIn, ← rangeSum_sumBy_cover B xs]
+  exact rangeSum_le_of_le_one _ (fun n => sumBy_cover_le_one n xs hDisj) B
+
+/-! ## 4. Neutral Escrow Transition System -/
+
+/-- Minimum claim grace and minimum post-initiation challenge window (`MIN_CLAIM_GRACE_ERAS`). -/
+def minClaimGrace : Nat := 1
+
+/-- An allowance occupying `[offset, offset + cap)` of the escrow budget. -/
 structure AllowanceSpec (D : Type) where
   id : Nat
   payee : Nat
@@ -371,32 +531,33 @@ structure AllowanceSpec (D : Type) where
   maxTicks : Nat
   eraTtl : Nat
   claimGrace : Nat
+  offset : Nat
   payRoot : D
   deriving DecidableEq, Repr
 
-/-- Exact budget cap locked by an allowance (`unitPrice * maxTicks`). -/
+/-- Exact budget cap (`unitPrice * maxTicks`). -/
 def AllowanceSpec.cap {D : Type} (a : AllowanceSpec D) : Nat :=
   a.unitPrice * a.maxTicks
 
-/-- Inclusive deadline `eraTtl + claimGrace` during which payee vouchers and early-close
-    receipts are accepted. -/
+/-- `eraTtl + claimGrace`: no reclaim can be initiated at or before this era. -/
 def AllowanceSpec.claimDeadline {D : Type} (a : AllowanceSpec D) : Nat :=
   a.eraTtl + a.claimGrace
 
-/-- An active (not yet closed) allowance tracked inside `TabState.active`. -/
+/-- Open allowance with its highest settled voucher and pending reclaim initiation. -/
 structure ActiveAllowance (D : Type) where
   spec : AllowanceSpec D
   highestClaimedTick : Nat
   highestClaimedPreimage : D
+  reclaimInit : Option Nat
   deriving DecidableEq, Repr
 
-/-- Reason an allowance transitioned from active to closed. -/
+/-- Reason an allowance was closed. -/
 inductive CloseReason where
-  | earlyPayeeSigned
+  | cooperativePayeeSigned
   | expiredReclaim
   deriving DecidableEq, Repr
 
-/-- Immutable final settlement record for a closed allowance. -/
+/-- Final settlement record of an allowance. -/
 structure ClosedAllowance (D : Type) where
   spec : AllowanceSpec D
   finalTick : Nat
@@ -405,140 +566,171 @@ structure ClosedAllowance (D : Type) where
   reason : CloseReason
   deriving DecidableEq, Repr
 
-/-- Full state of a rolling post-quantum `Tab`. -/
+/-- A sub-tab occupying `[offset, offset + budget)`; its child escrow is a separate `TabState`. -/
+structure SubTabSpec where
+  id : Nat
+  offset : Nat
+  budget : Nat
+  eraExpiry : Nat
+  claimGrace : Nat
+  deriving DecidableEq, Repr
+
+/-- A sub-tab returned to its parent: `childPaid` went to payees, `refunded` back to the parent. -/
+structure ClosedSubTab where
+  spec : SubTabSpec
+  childPaid : Nat
+  refunded : Nat
+  deriving DecidableEq, Repr
+
+/-- Full escrow state. -/
 structure TabState (D : Type) where
   totalBudget : Nat
   eraExpiry : Nat
+  era : Nat
   settledSpent : Nat
+  released : Nat
+  registry : List Interval
   active : List (ActiveAllowance D)
   closed : List (ClosedAllowance D)
+  subTabs : List SubTabSpec
+  closedSubTabs : List ClosedSubTab
   nextId : Nat
   deriving DecidableEq, Repr
 
-/-- Initial empty `TabState` with `totalBudget` locked through `eraExpiry`. -/
+/-- Empty escrow holding `totalBudget` until `eraExpiry`, clock at era `0`. -/
 def TabState.init {D : Type} (totalBudget eraExpiry : Nat) : TabState D :=
   { totalBudget := totalBudget
     eraExpiry := eraExpiry
+    era := 0
     settledSpent := 0
+    released := 0
+    registry := []
     active := []
     closed := []
+    subTabs := []
+    closedSubTabs := []
     nextId := 0 }
 
-/-- Total budget currently locked across all active allowances. -/
+/-- Budget held by open allowances and open sub-tabs. -/
 def lockedBudget {D : Type} (st : TabState D) : Nat :=
-  sumBy (fun a => a.spec.cap) st.active
+  sumBy (fun a => a.spec.cap) st.active + sumBy (fun s => s.budget) st.subTabs
 
-/-- Total payee payouts settled across all closed allowances. -/
+/-- Total paid to payees: closed allowance payouts plus payouts inside closed sub-tabs. -/
 def totalPayeePayouts {D : Type} (st : TabState D) : Nat :=
-  sumBy (fun c => c.payout) st.closed
+  sumBy (fun c => c.payout) st.closed + sumBy (fun c => c.childPaid) st.closedSubTabs
 
-/-- Uncommitted budget currently available to grant new allowances. -/
-def TabState.availableBudget {D : Type} (st : TabState D) : Nat :=
-  st.totalBudget - (st.settledSpent + lockedBudget st)
+/-- Record a verified voucher. -/
+def setClaim {D : Type} (tick : Nat) (pre : D) (x : ActiveAllowance D) : ActiveAllowance D :=
+  { x with highestClaimedTick := tick, highestClaimedPreimage := pre }
 
-/-- Transitions of the stateful `Tab` ledger. -/
+/-- Record a reclaim initiation at era `e`. -/
+def setReclaim {D : Type} (e : Nat) (x : ActiveAllowance D) : ActiveAllowance D :=
+  { x with reclaimInit := some e }
+
+/-- Close open allowance `a` at `ft` ticks: pay `ft * unitPrice`, release the slack. -/
+abbrev TabState.closeWith {D : Type} (st : TabState D) (a : ActiveAllowance D) (ft : Nat)
+    (reason : CloseReason) : TabState D :=
+  { st with
+    settledSpent := st.settledSpent + ft * a.spec.unitPrice
+    released := st.released + (a.spec.cap - ft * a.spec.unitPrice)
+    active := removeById (fun x => x.spec.id) a.spec.id st.active
+    closed :=
+      { spec := a.spec, finalTick := ft, payout := ft * a.spec.unitPrice,
+        slackReclaimed := a.spec.cap - ft * a.spec.unitPrice, reason := reason } :: st.closed }
+
+/-- Escrow transitions. Only `advanceEra` reads a caller-supplied era (the consensus clock). -/
 inductive TabAction (D Sig : Type) where
-  | grant (payee worker unitPrice maxTicks eraTtl claimGrace : Nat) (payRoot : D) (eraNow : Nat)
-  | payeeClaimVoucher (aid tick : Nat) (preimage : D) (eraNow : Nat)
-  | earlyCloseWithPayeeSig (aid finalTick : Nat) (finalPreimage : D) (eraNow : Nat) (payeeSig : Sig)
-  | expireReclaim (aid eraNow : Nat)
+  | advanceEra (newEra : Nat)
+  | register (payee worker unitPrice maxTicks eraTtl claimGrace offset : Nat) (payRoot : D)
+  | grantSubTab (offset budget eraExpiry claimGrace : Nat)
+  | payeeClaimVoucher (aid tick : Nat) (preimage : D)
+  | cooperativeClose (aid finalTick : Nat) (finalPreimage : D) (payeeSig : Sig)
+  | initiateReclaim (aid : Nat)
+  | finalizeReclaim (aid : Nat)
+  | reclaimSubTab (sid childPaid : Nat)
   deriving DecidableEq, Repr
 
-/-- Deterministic state transition function `tabStep` for `Grant`, `PayeeClaimVoucher`,
-    `EarlyCloseWithPayeeSig`, and `ExpireReclaim`.
-
-    `payeeSigVerify payee aid finalTick finalPreimage sig` authenticates the bound payee's
-    post-quantum signature over the early-close receipt. -/
+/-- Deterministic escrow step. `payeeSigVerify payee aid finalTick finalPreimage sig`
+    authenticates the bound payee's signature on a cooperative close. -/
 def tabStep {D Sig : Type} [DecidableEq D]
     (H : D → D)
     (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
     (st : TabState D) : TabAction D Sig → Option (TabState D)
-  | .grant payee worker unitPrice maxTicks eraTtl claimGrace payRoot eraNow =>
-    let cap := unitPrice * maxTicks
-    if eraNow ≤ eraTtl ∧ eraTtl ≤ st.eraExpiry ∧
-        st.settledSpent + lockedBudget st + cap ≤ st.totalBudget then
-      let spec : AllowanceSpec D :=
-        { id := st.nextId
-          payee := payee
-          worker := worker
-          unitPrice := unitPrice
-          maxTicks := maxTicks
-          eraTtl := eraTtl
-          claimGrace := claimGrace
-          payRoot := payRoot }
-      let recActive : ActiveAllowance D :=
-        { spec := spec
-          highestClaimedTick := 0
-          highestClaimedPreimage := payRoot }
+  | .advanceEra e => if st.era ≤ e then some { st with era := e } else none
+  | .register payee worker unitPrice maxTicks eraTtl claimGrace offset payRoot =>
+    if st.era ≤ eraTtl ∧ eraTtl ≤ st.eraExpiry ∧ minClaimGrace ≤ claimGrace ∧
+        offset + unitPrice * maxTicks ≤ st.totalBudget ∧
+        (∀ r ∈ st.registry, Interval.Disjoint r ⟨offset, unitPrice * maxTicks⟩) then
       some
         { st with
-          active := recActive :: st.active
+          registry := ⟨offset, unitPrice * maxTicks⟩ :: st.registry
+          active :=
+            { spec := { id := st.nextId, payee := payee, worker := worker, unitPrice := unitPrice,
+                        maxTicks := maxTicks, eraTtl := eraTtl, claimGrace := claimGrace,
+                        offset := offset, payRoot := payRoot }
+              highestClaimedTick := 0
+              highestClaimedPreimage := payRoot
+              reclaimInit := none } :: st.active
           nextId := st.nextId + 1 }
     else
       none
-  | .payeeClaimVoucher aid tick preimage eraNow =>
-    match findById (fun a => a.spec.id) aid st.active with
-    | none => none
-    | some a =>
-      if eraNow ≤ a.spec.claimDeadline ∧ tick ≤ a.spec.maxTicks ∧
-          iterHash H tick preimage = a.spec.payRoot then
-        if a.highestClaimedTick < tick then
-          let updated :=
-            updateById (fun x => x.spec.id) aid
-              (fun x => { x with highestClaimedTick := tick, highestClaimedPreimage := preimage })
-              st.active
-          some { st with active := updated }
-        else
-          some st
+  | .grantSubTab offset budget eraExpiry claimGrace =>
+    if st.era ≤ eraExpiry ∧ eraExpiry ≤ st.eraExpiry ∧ minClaimGrace ≤ claimGrace ∧
+        offset + budget ≤ st.totalBudget ∧
+        (∀ r ∈ st.registry, Interval.Disjoint r ⟨offset, budget⟩) then
+      some
+        { st with
+          registry := ⟨offset, budget⟩ :: st.registry
+          subTabs :=
+            { id := st.nextId, offset := offset, budget := budget, eraExpiry := eraExpiry,
+              claimGrace := claimGrace } :: st.subTabs
+          nextId := st.nextId + 1 }
+    else
+      none
+  | .payeeClaimVoucher aid tick preimage =>
+    (findById (fun a => a.spec.id) aid st.active).bind fun a =>
+      if tick ≤ a.spec.maxTicks ∧ iterHash H tick preimage = a.spec.payRoot then
+        some
+          (if a.highestClaimedTick < tick then
+            { st with active := updateById (fun x => x.spec.id) aid (setClaim tick preimage) st.active }
+          else st)
       else
         none
-  | .earlyCloseWithPayeeSig aid finalTick finalPreimage eraNow payeeSig =>
-    match findById (fun a => a.spec.id) aid st.active with
-    | none => none
-    | some a =>
-      if eraNow ≤ a.spec.claimDeadline ∧
-          a.highestClaimedTick ≤ finalTick ∧
-          finalTick ≤ a.spec.maxTicks ∧
+  | .cooperativeClose aid finalTick finalPreimage payeeSig =>
+    (findById (fun a => a.spec.id) aid st.active).bind fun a =>
+      if a.highestClaimedTick ≤ finalTick ∧ finalTick ≤ a.spec.maxTicks ∧
           iterHash H finalTick finalPreimage = a.spec.payRoot ∧
           payeeSigVerify a.spec.payee aid finalTick finalPreimage payeeSig = true then
-        let payout := finalTick * a.spec.unitPrice
-        let slack := a.spec.cap - payout
-        let closedRec : ClosedAllowance D :=
-          { spec := a.spec
-            finalTick := finalTick
-            payout := payout
-            slackReclaimed := slack
-            reason := .earlyPayeeSigned }
-        some
-          { st with
-            settledSpent := st.settledSpent + payout
-            active := removeById (fun x => x.spec.id) aid st.active
-            closed := closedRec :: st.closed }
+        some (st.closeWith a finalTick .cooperativePayeeSigned)
       else
         none
-  | .expireReclaim aid eraNow =>
-    match findById (fun a => a.spec.id) aid st.active with
-    | none => none
-    | some a =>
-      if a.spec.claimDeadline < eraNow then
-        let finalTick := a.highestClaimedTick
-        let payout := finalTick * a.spec.unitPrice
-        let slack := a.spec.cap - payout
-        let closedRec : ClosedAllowance D :=
-          { spec := a.spec
-            finalTick := finalTick
-            payout := payout
-            slackReclaimed := slack
-            reason := .expiredReclaim }
+  | .initiateReclaim aid =>
+    (findById (fun a => a.spec.id) aid st.active).bind fun a =>
+      if a.spec.claimDeadline < st.era ∧ a.reclaimInit = none then
+        some { st with active := updateById (fun x => x.spec.id) aid (setReclaim st.era) st.active }
+      else
+        none
+  | .finalizeReclaim aid =>
+    (findById (fun a => a.spec.id) aid st.active).bind fun a =>
+      a.reclaimInit.bind fun e0 =>
+        if a.spec.claimDeadline < st.era ∧ e0 + minClaimGrace ≤ st.era then
+          some (st.closeWith a a.highestClaimedTick .expiredReclaim)
+        else
+          none
+  | .reclaimSubTab sid childPaid =>
+    (findById (fun s => s.id) sid st.subTabs).bind fun s =>
+      if s.eraExpiry + s.claimGrace < st.era ∧ childPaid ≤ s.budget then
         some
           { st with
-            settledSpent := st.settledSpent + payout
-            active := removeById (fun x => x.spec.id) aid st.active
-            closed := closedRec :: st.closed }
+            settledSpent := st.settledSpent + childPaid
+            released := st.released + (s.budget - childPaid)
+            subTabs := removeById (fun x => x.id) sid st.subTabs
+            closedSubTabs := { spec := s, childPaid := childPaid, refunded := s.budget - childPaid } ::
+              st.closedSubTabs }
       else
         none
 
-/-- Execute a finite trace of `TabAction` transitions from `st`. -/
+/-- Execute a finite trace. -/
 def runTrace {D Sig : Type} [DecidableEq D]
     (H : D → D)
     (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool) :
@@ -549,35 +741,49 @@ def runTrace {D Sig : Type} [DecidableEq D]
     | none => none
     | some st' => runTrace H payeeSigVerify st' rest
 
-/-! ## 4. Spend Conservation & Honest Payee Payout Invariants -/
+/-! ## 5. Conservation Invariant -/
 
-/-- Structural and financial invariant preserved across every valid `Tab` transition. -/
+/-- Well-formedness of an open allowance relative to the escrow's clock and counters. -/
+def ActiveWf {D : Type} (H : D → D) (st : TabState D) (a : ActiveAllowance D) : Prop :=
+  a.highestClaimedTick ≤ a.spec.maxTicks ∧
+  iterHash H a.highestClaimedTick a.highestClaimedPreimage = a.spec.payRoot ∧
+  a.spec.eraTtl ≤ st.eraExpiry ∧
+  a.spec.id < st.nextId ∧
+  ∀ e, a.reclaimInit = some e → a.spec.claimDeadline < e ∧ e ≤ st.era
+
+/-- Invariant preserved by every escrow transition. -/
 structure TabInvariant {D : Type} (H : D → D) (st : TabState D) : Prop where
-  budgetBound : st.settledSpent + lockedBudget st ≤ st.totalBudget
+  packed : PairwiseDisjoint st.registry
+  inRange : ∀ r ∈ st.registry, r.hi ≤ st.totalBudget
+  ledgerEq : st.settledSpent + st.released + lockedBudget st = totalLen st.registry
   settledEqPayouts : st.settledSpent = totalPayeePayouts st
-  activeWf : ∀ a ∈ st.active,
-    a.highestClaimedTick ≤ a.spec.maxTicks ∧
-    iterHash H a.highestClaimedTick a.highestClaimedPreimage = a.spec.payRoot ∧
-    a.spec.eraTtl ≤ st.eraExpiry ∧
-    a.spec.id < st.nextId
+  activeWf : ∀ a ∈ st.active, ActiveWf H st a
   closedWf : ∀ c ∈ st.closed,
     c.finalTick ≤ c.spec.maxTicks ∧
     c.payout = c.finalTick * c.spec.unitPrice ∧
     c.payout + c.slackReclaimed = c.spec.cap ∧
     c.spec.id < st.nextId
+  subWf : ∀ s ∈ st.subTabs, s.id < st.nextId
+  closedSubWf : ∀ c ∈ st.closedSubTabs, c.childPaid + c.refunded = c.spec.budget
   activeUnique : UniqueIds (fun a => a.spec.id) st.active
   closedUnique : UniqueIds (fun c => c.spec.id) st.closed
   disjointIds : ∀ a ∈ st.active, ∀ c ∈ st.closed, a.spec.id ≠ c.spec.id
+  subUnique : UniqueIds (fun s => s.id) st.subTabs
 
 theorem tab_init_invariant {D : Type} (H : D → D) (totalBudget eraExpiry : Nat) :
     TabInvariant H (TabState.init (D := D) totalBudget eraExpiry) where
-  budgetBound := by simp [TabState.init, lockedBudget, sumBy]
-  settledEqPayouts := by simp [TabState.init, totalPayeePayouts, sumBy]
+  packed := trivial
+  inRange := fun _ h => nomatch h
+  ledgerEq := rfl
+  settledEqPayouts := rfl
   activeWf := fun _ h => nomatch h
   closedWf := fun _ h => nomatch h
+  subWf := fun _ h => nomatch h
+  closedSubWf := fun _ h => nomatch h
   activeUnique := trivial
   closedUnique := trivial
   disjointIds := fun _ h => nomatch h
+  subUnique := trivial
 
 private theorem mul_le_cap {D : Type} (s : AllowanceSpec D) {k : Nat} (hk : k ≤ s.maxTicks) :
     k * s.unitPrice ≤ s.cap := by
@@ -585,7 +791,98 @@ private theorem mul_le_cap {D : Type} (s : AllowanceSpec D) {k : Nat} (hk : k �
   rw [Nat.mul_comm]
   exact Nat.mul_le_mul_left s.unitPrice hk
 
-/-- Every accepted `tabStep` transition preserves `TabInvariant`. -/
+private theorem closeWith_preserves {D : Type} (H : D → D) {st : TabState D}
+    {a : ActiveAllowance D} {ft : Nat} (reason : CloseReason)
+    (hInv : TabInvariant H st)
+    (hFind : findById (fun x => x.spec.id) a.spec.id st.active = some a)
+    (hft : ft ≤ a.spec.maxTicks) :
+    TabInvariant H (st.closeWith a ft reason) := by
+  obtain ⟨hMem, _⟩ := findById_some_mem (fun x => x.spec.id) a.spec.id st.active a hFind
+  have hSumRem : sumBy (fun x => x.spec.cap) (removeById (fun x => x.spec.id) a.spec.id st.active) +
+      a.spec.cap = sumBy (fun x => x.spec.cap) st.active :=
+    sumBy_removeById (fun x => x.spec.id) (fun x => x.spec.cap) a.spec.id st.active a hFind
+  have hPay : ft * a.spec.unitPrice ≤ a.spec.cap := mul_le_cap a.spec hft
+  have hLedger := hInv.ledgerEq
+  have hSettled := hInv.settledEqPayouts
+  unfold lockedBudget at hLedger
+  unfold totalPayeePayouts at hSettled
+  refine
+    { packed := hInv.packed
+      inRange := hInv.inRange
+      ledgerEq := ?_
+      settledEqPayouts := ?_
+      activeWf := fun b hb => hInv.activeWf b (mem_removeById_mem (fun x => x.spec.id) a.spec.id st.active hb)
+      closedWf := ?_
+      subWf := hInv.subWf
+      closedSubWf := hInv.closedSubWf
+      activeUnique := uniqueIds_removeById (fun x => x.spec.id) a.spec.id st.active hInv.activeUnique
+      closedUnique := ⟨fun c hc => (hInv.disjointIds a hMem c hc).symm, hInv.closedUnique⟩
+      disjointIds := ?_
+      subUnique := hInv.subUnique }
+  · unfold lockedBudget
+    dsimp only [TabState.closeWith]
+    omega
+  · unfold totalPayeePayouts
+    dsimp only [TabState.closeWith, sumBy]
+    omega
+  · intro c hc
+    cases hc with
+    | head =>
+      obtain ⟨_, _, _, hLt, _⟩ := hInv.activeWf a hMem
+      exact ⟨hft, rfl, by dsimp only; omega, hLt⟩
+    | tail _ ht => exact hInv.closedWf c ht
+  · intro b hb c hc
+    cases hc with
+    | head => exact mem_removeById_ne (fun x => x.spec.id) a.spec.id st.active hInv.activeUnique hb
+    | tail _ ht =>
+      exact hInv.disjointIds b (mem_removeById_mem (fun x => x.spec.id) a.spec.id st.active hb) c ht
+
+private theorem update_preserves {D : Type} (H : D → D) {st : TabState D}
+    {aid : Nat} {a : ActiveAllowance D} (f : ActiveAllowance D → ActiveAllowance D)
+    (hf : ∀ x, (f x).spec = x.spec)
+    (hInv : TabInvariant H st)
+    (hFind : findById (fun x => x.spec.id) aid st.active = some a)
+    (hfa : ActiveWf H st (f a)) :
+    TabInvariant H { st with active := updateById (fun x => x.spec.id) aid f st.active } := by
+  obtain ⟨hMem, hIdEq⟩ := findById_some_mem (fun x => x.spec.id) aid st.active a hFind
+  have hIdf : ∀ y, (f y).spec.id = y.spec.id := fun y => by rw [hf y]
+  have hLockEq : sumBy (fun x => x.spec.cap) (updateById (fun x => x.spec.id) aid f st.active) =
+      sumBy (fun x => x.spec.cap) st.active :=
+    sumBy_updateById (fun x => x.spec.id) (fun x => x.spec.cap) aid f (fun y => by rw [hf y]) st.active
+  refine
+    { packed := hInv.packed
+      inRange := hInv.inRange
+      ledgerEq := ?_
+      settledEqPayouts := hInv.settledEqPayouts
+      activeWf := ?_
+      closedWf := hInv.closedWf
+      subWf := hInv.subWf
+      closedSubWf := hInv.closedSubWf
+      activeUnique := uniqueIds_updateById (fun x => x.spec.id) aid f hIdf st.active hInv.activeUnique
+      closedUnique := hInv.closedUnique
+      disjointIds := ?_
+      subUnique := hInv.subUnique }
+  · have h := hInv.ledgerEq
+    unfold lockedBudget at h ⊢
+    dsimp only
+    rw [hLockEq]
+    exact h
+  · intro b hb
+    rcases mem_updateById_unique (fun x => x.spec.id) aid f st.active hInv.activeUnique hb with
+      ⟨x, hx, hxid, rfl⟩ | ⟨hbMem, _⟩
+    · have hxa : x = a :=
+        uniqueIds_eq_of_id_eq (fun z => z.spec.id) st.active hInv.activeUnique hx hMem (hxid.trans hIdEq.symm)
+      subst hxa
+      exact hfa
+    · exact hInv.activeWf b hbMem
+  · intro b hb c hc
+    rcases mem_updateById_unique (fun x => x.spec.id) aid f st.active hInv.activeUnique hb with
+      ⟨x, hx, _, rfl⟩ | ⟨hbMem, _⟩
+    · rw [hIdf x]
+      exact hInv.disjointIds x hx c hc
+    · exact hInv.disjointIds b hbMem c hc
+
+/-- Every accepted escrow transition preserves `TabInvariant`. -/
 theorem tab_step_preserves_invariant {D Sig : Type} [DecidableEq D]
     (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
     {st st' : TabState D} {act : TabAction D Sig}
@@ -593,294 +890,382 @@ theorem tab_step_preserves_invariant {D Sig : Type} [DecidableEq D]
     (hStep : tabStep H payeeSigVerify st act = some st') :
     TabInvariant H st' := by
   cases act with
-  | grant payee worker unitPrice maxTicks eraTtl claimGrace payRoot eraNow =>
-    dsimp only [tabStep] at hStep
-    split at hStep
-    · rename_i hCond
-      injection hStep with hEq
-      subst hEq
-      refine
-        { budgetBound := ?_
-          settledEqPayouts := hInv.settledEqPayouts
-          activeWf := ?_
-          closedWf := ?_
-          activeUnique := ?_
-          closedUnique := hInv.closedUnique
-          disjointIds := ?_ }
-      · change st.settledSpent + (unitPrice * maxTicks + lockedBudget st) ≤ st.totalBudget
-        have hB := hCond.2.2
-        omega
-      · intro a ha
-        cases ha with
-        | head =>
-          refine ⟨Nat.zero_le _, rfl, hCond.2.1, Nat.lt_succ_self _⟩
-        | tail _ ht =>
-          obtain ⟨h1, h2, h3, h4⟩ := hInv.activeWf a ht
-          exact ⟨h1, h2, h3, Nat.lt_trans h4 (Nat.lt_succ_self _)⟩
-      · intro c hc
-        obtain ⟨h1, h2, h3, h4⟩ := hInv.closedWf c hc
-        exact ⟨h1, h2, h3, Nat.lt_trans h4 (Nat.lt_succ_self _)⟩
-      · refine ⟨fun y hy => ?_, hInv.activeUnique⟩
+  | advanceEra e =>
+    obtain ⟨hle, rfl⟩ := ite_some hStep
+    refine
+      { packed := hInv.packed, inRange := hInv.inRange, ledgerEq := hInv.ledgerEq
+        settledEqPayouts := hInv.settledEqPayouts, activeWf := ?_, closedWf := hInv.closedWf
+        subWf := hInv.subWf, closedSubWf := hInv.closedSubWf, activeUnique := hInv.activeUnique
+        closedUnique := hInv.closedUnique, disjointIds := hInv.disjointIds
+        subUnique := hInv.subUnique }
+    intro a ha
+    obtain ⟨h1, h2, h3, h4, h5⟩ := hInv.activeWf a ha
+    exact ⟨h1, h2, h3, h4, fun e0 he => ⟨(h5 e0 he).1, Nat.le_trans (h5 e0 he).2 hle⟩⟩
+  | register payee worker unitPrice maxTicks eraTtl claimGrace offset payRoot =>
+    obtain ⟨hCond, rfl⟩ := ite_some hStep
+    obtain ⟨_, hTtl, _, hFit, hFree⟩ := hCond
+    refine
+      { packed := ⟨fun y hy => Interval.disjoint_symm (hFree y hy), hInv.packed⟩
+        inRange := ?_
+        ledgerEq := ?_
+        settledEqPayouts := hInv.settledEqPayouts
+        activeWf := ?_
+        closedWf := ?_
+        subWf := fun s hs => Nat.lt_succ_of_lt (hInv.subWf s hs)
+        closedSubWf := hInv.closedSubWf
+        activeUnique := ⟨fun y hy => ?_, hInv.activeUnique⟩
+        closedUnique := hInv.closedUnique
+        disjointIds := ?_
+        subUnique := hInv.subUnique }
+    · intro r hr
+      cases hr with
+      | head => exact hFit
+      | tail _ ht => exact hInv.inRange r ht
+    · have h := hInv.ledgerEq
+      unfold lockedBudget totalLen at h ⊢
+      dsimp only [sumBy, AllowanceSpec.cap] at h ⊢
+      omega
+    · intro a ha
+      cases ha with
+      | head => exact ⟨Nat.zero_le _, rfl, hTtl, Nat.lt_succ_self _, fun e h => nomatch h⟩
+      | tail _ ht =>
+        obtain ⟨h1, h2, h3, h4, h5⟩ := hInv.activeWf a ht
+        exact ⟨h1, h2, h3, Nat.lt_succ_of_lt h4, h5⟩
+    · intro c hc
+      obtain ⟨h1, h2, h3, h4⟩ := hInv.closedWf c hc
+      exact ⟨h1, h2, h3, Nat.lt_succ_of_lt h4⟩
+    · have hlt := (hInv.activeWf y hy).2.2.2.1
+      dsimp only
+      omega
+    · intro a ha c hc
+      cases ha with
+      | head =>
+        have hlt := (hInv.closedWf c hc).2.2.2
         dsimp only
-        have hlt := (hInv.activeWf y hy).2.2.2
         omega
-      · intro a ha c hc
-        cases ha with
-        | head =>
-          dsimp only
-          have hlt := (hInv.closedWf c hc).2.2.2
-          omega
-        | tail _ ht => exact hInv.disjointIds a ht c hc
-    · cases hStep
-  | payeeClaimVoucher aid tick preimage eraNow =>
-    dsimp only [tabStep] at hStep
-    cases hFind : findById (fun a => a.spec.id) aid st.active with
-    | none =>
-      rw [hFind] at hStep
-      cases hStep
-    | some a =>
-      rw [hFind] at hStep
-      dsimp only at hStep
-      obtain ⟨hMem, hIdEq⟩ := findById_some_mem (fun a => a.spec.id) aid st.active a hFind
-      split at hStep
-      · rename_i hValid
-        split at hStep
-        · rename_i hGt
-          injection hStep with hEq
-          subst hEq
-          let f : ActiveAllowance D → ActiveAllowance D :=
-            fun x => { x with highestClaimedTick := tick, highestClaimedPreimage := preimage }
-          have hLockEq : lockedBudget { st with active := updateById (fun x => x.spec.id) aid f st.active } =
-              lockedBudget st := by
-            unfold lockedBudget
-            exact sumBy_updateById (fun x => x.spec.id) (fun x => x.spec.cap) aid f (fun _ => rfl) st.active
-          refine
-            { budgetBound := by rw [hLockEq]; exact hInv.budgetBound
-              settledEqPayouts := hInv.settledEqPayouts
-              activeWf := ?_
-              closedWf := hInv.closedWf
-              activeUnique := uniqueIds_updateById (fun x => x.spec.id) aid f (fun _ => rfl) st.active hInv.activeUnique
-              closedUnique := hInv.closedUnique
-              disjointIds := ?_ }
-          · intro b hb
-            rcases mem_updateById_unique (fun x => x.spec.id) aid f st.active hInv.activeUnique hb with
-              ⟨x, hx, hxid, rfl⟩ | ⟨hbMem, _⟩
-            · have hxa : x = a := uniqueIds_eq_of_id_eq (fun z => z.spec.id) st.active hInv.activeUnique hx hMem (hxid.trans hIdEq.symm)
-              subst hxa
-              obtain ⟨_, _, hEra, hLt⟩ := hInv.activeWf x hMem
-              exact ⟨hValid.2.1, hValid.2.2, hEra, hLt⟩
-            · exact hInv.activeWf b hbMem
-          · intro b hb c hc
-            rcases mem_updateById_unique (fun x => x.spec.id) aid f st.active hInv.activeUnique hb with
-              ⟨x, hx, _, rfl⟩ | ⟨hbMem, _⟩
-            · exact hInv.disjointIds x hx c hc
-            · exact hInv.disjointIds b hbMem c hc
-        · injection hStep with hEq
-          subst hEq
-          exact hInv
-      · cases hStep
-  | earlyCloseWithPayeeSig aid finalTick finalPreimage eraNow payeeSig =>
-    dsimp only [tabStep] at hStep
-    cases hFind : findById (fun a => a.spec.id) aid st.active with
-    | none =>
-      rw [hFind] at hStep
-      cases hStep
-    | some a =>
-      rw [hFind] at hStep
-      dsimp only at hStep
-      obtain ⟨hMem, hIdEq⟩ := findById_some_mem (fun a => a.spec.id) aid st.active a hFind
-      split at hStep
-      · rename_i hCond
-        injection hStep with hEq
-        subst hEq
-        have hSumRem : sumBy (fun x => x.spec.cap) (removeById (fun x => x.spec.id) aid st.active) + a.spec.cap =
-            lockedBudget st :=
-          sumBy_removeById (fun x => x.spec.id) (fun x => x.spec.cap) aid st.active a hFind
-        have hPayoutLeCap : finalTick * a.spec.unitPrice ≤ a.spec.cap :=
-          mul_le_cap a.spec hCond.2.2.1
-        refine
-          { budgetBound := ?_
-            settledEqPayouts := ?_
-            activeWf := fun b hb => hInv.activeWf b (mem_removeById_mem (fun x => x.spec.id) aid st.active hb)
-            closedWf := ?_
-            activeUnique := uniqueIds_removeById (fun x => x.spec.id) aid st.active hInv.activeUnique
-            closedUnique := ?_
-            disjointIds := ?_ }
-        · unfold lockedBudget
-          dsimp only
-          have hB := hInv.budgetBound
-          omega
-        · unfold totalPayeePayouts sumBy
-          dsimp only
-          have hEq := hInv.settledEqPayouts
-          unfold totalPayeePayouts at hEq
-          omega
-        · intro c hc
-          cases hc with
-          | head =>
-            obtain ⟨_, _, _, hLt⟩ := hInv.activeWf a hMem
-            exact ⟨hCond.2.2.1, rfl, by dsimp only; omega, hLt⟩
-          | tail _ ht => exact hInv.closedWf c ht
-        · refine ⟨fun c hc => ?_, hInv.closedUnique⟩
-          exact (hInv.disjointIds a hMem c hc).symm
-        · intro b hb c hc
-          cases hc with
-          | head =>
-            have hNeAid := mem_removeById_ne (fun x => x.spec.id) aid st.active hInv.activeUnique hb
-            rw [hIdEq]
-            exact hNeAid
-          | tail _ ht =>
-            exact hInv.disjointIds b (mem_removeById_mem (fun x => x.spec.id) aid st.active hb) c ht
-      · cases hStep
-  | expireReclaim aid eraNow =>
-    dsimp only [tabStep] at hStep
-    cases hFind : findById (fun a => a.spec.id) aid st.active with
-    | none =>
-      rw [hFind] at hStep
-      cases hStep
-    | some a =>
-      rw [hFind] at hStep
-      dsimp only at hStep
-      obtain ⟨hMem, hIdEq⟩ := findById_some_mem (fun a => a.spec.id) aid st.active a hFind
-      split at hStep
-      · injection hStep with hEq
-        subst hEq
-        obtain ⟨hTickLe, _, _, hLt⟩ := hInv.activeWf a hMem
-        have hSumRem : sumBy (fun x => x.spec.cap) (removeById (fun x => x.spec.id) aid st.active) + a.spec.cap =
-            lockedBudget st :=
-          sumBy_removeById (fun x => x.spec.id) (fun x => x.spec.cap) aid st.active a hFind
-        have hPayoutLeCap : a.highestClaimedTick * a.spec.unitPrice ≤ a.spec.cap :=
-          mul_le_cap a.spec hTickLe
-        refine
-          { budgetBound := ?_
-            settledEqPayouts := ?_
-            activeWf := fun b hb => hInv.activeWf b (mem_removeById_mem (fun x => x.spec.id) aid st.active hb)
-            closedWf := ?_
-            activeUnique := uniqueIds_removeById (fun x => x.spec.id) aid st.active hInv.activeUnique
-            closedUnique := ?_
-            disjointIds := ?_ }
-        · unfold lockedBudget
-          dsimp only
-          have hB := hInv.budgetBound
-          omega
-        · unfold totalPayeePayouts sumBy
-          dsimp only
-          have hEq := hInv.settledEqPayouts
-          unfold totalPayeePayouts at hEq
-          omega
-        · intro c hc
-          cases hc with
-          | head => exact ⟨hTickLe, rfl, by dsimp only; omega, hLt⟩
-          | tail _ ht => exact hInv.closedWf c ht
-        · refine ⟨fun c hc => ?_, hInv.closedUnique⟩
-          exact (hInv.disjointIds a hMem c hc).symm
-        · intro b hb c hc
-          cases hc with
-          | head =>
-            have hNeAid := mem_removeById_ne (fun x => x.spec.id) aid st.active hInv.activeUnique hb
-            rw [hIdEq]
-            exact hNeAid
-          | tail _ ht =>
-            exact hInv.disjointIds b (mem_removeById_mem (fun x => x.spec.id) aid st.active hb) c ht
-      · cases hStep
+      | tail _ ht => exact hInv.disjointIds a ht c hc
+  | grantSubTab offset budget eraExpiry claimGrace =>
+    obtain ⟨hCond, rfl⟩ := ite_some hStep
+    obtain ⟨_, _, _, hFit, hFree⟩ := hCond
+    refine
+      { packed := ⟨fun y hy => Interval.disjoint_symm (hFree y hy), hInv.packed⟩
+        inRange := ?_
+        ledgerEq := ?_
+        settledEqPayouts := hInv.settledEqPayouts
+        activeWf := ?_
+        closedWf := ?_
+        subWf := ?_
+        closedSubWf := hInv.closedSubWf
+        activeUnique := hInv.activeUnique
+        closedUnique := hInv.closedUnique
+        disjointIds := hInv.disjointIds
+        subUnique := ⟨fun y hy => ?_, hInv.subUnique⟩ }
+    · intro r hr
+      cases hr with
+      | head => exact hFit
+      | tail _ ht => exact hInv.inRange r ht
+    · have h := hInv.ledgerEq
+      unfold lockedBudget totalLen at h ⊢
+      dsimp only [sumBy] at h ⊢
+      omega
+    · intro a ha
+      obtain ⟨h1, h2, h3, h4, h5⟩ := hInv.activeWf a ha
+      exact ⟨h1, h2, h3, Nat.lt_succ_of_lt h4, h5⟩
+    · intro c hc
+      obtain ⟨h1, h2, h3, h4⟩ := hInv.closedWf c hc
+      exact ⟨h1, h2, h3, Nat.lt_succ_of_lt h4⟩
+    · intro s hs
+      cases hs with
+      | head => exact Nat.lt_succ_self _
+      | tail _ ht => exact Nat.lt_succ_of_lt (hInv.subWf s ht)
+    · have hlt := hInv.subWf y hy
+      dsimp only
+      omega
+  | payeeClaimVoucher aid tick preimage =>
+    obtain ⟨a, hFind, h2⟩ := bind_some hStep
+    obtain ⟨hCond, rfl⟩ := ite_some h2
+    obtain ⟨hMem, _⟩ := findById_some_mem (fun x => x.spec.id) aid st.active a hFind
+    split
+    · obtain ⟨_, _, h3, h4, h5⟩ := hInv.activeWf a hMem
+      exact update_preserves H (setClaim tick preimage) (fun _ => rfl) hInv hFind
+        ⟨hCond.1, hCond.2, h3, h4, h5⟩
+    · exact hInv
+  | cooperativeClose aid finalTick finalPreimage payeeSig =>
+    obtain ⟨a, hFind, h2⟩ := bind_some hStep
+    obtain ⟨hCond, rfl⟩ := ite_some h2
+    obtain ⟨_, hIdEq⟩ := findById_some_mem (fun x => x.spec.id) aid st.active a hFind
+    rw [← hIdEq] at hFind
+    exact closeWith_preserves H _ hInv hFind hCond.2.1
+  | initiateReclaim aid =>
+    obtain ⟨a, hFind, h2⟩ := bind_some hStep
+    obtain ⟨hCond, rfl⟩ := ite_some h2
+    obtain ⟨hMem, _⟩ := findById_some_mem (fun x => x.spec.id) aid st.active a hFind
+    obtain ⟨h1, h2, h3, h4, _⟩ := hInv.activeWf a hMem
+    refine update_preserves H (setReclaim st.era) (fun _ => rfl) hInv hFind
+      ⟨h1, h2, h3, h4, fun e he => ?_⟩
+    injection he with he
+    subst he
+    exact ⟨hCond.1, Nat.le_refl _⟩
+  | finalizeReclaim aid =>
+    obtain ⟨a, hFind, h2⟩ := bind_some hStep
+    obtain ⟨e0, _, h3⟩ := bind_some h2
+    obtain ⟨_, rfl⟩ := ite_some h3
+    obtain ⟨hMem, hIdEq⟩ := findById_some_mem (fun x => x.spec.id) aid st.active a hFind
+    rw [← hIdEq] at hFind
+    exact closeWith_preserves H _ hInv hFind (hInv.activeWf a hMem).1
+  | reclaimSubTab sid childPaid =>
+    obtain ⟨s, hFind, h2⟩ := bind_some hStep
+    obtain ⟨hCond, rfl⟩ := ite_some h2
+    have hSumRem : sumBy (fun x => x.budget) (removeById (fun x => x.id) sid st.subTabs) + s.budget =
+        sumBy (fun x => x.budget) st.subTabs :=
+      sumBy_removeById (fun x => x.id) (fun x => x.budget) sid st.subTabs s hFind
+    have hLedger := hInv.ledgerEq
+    have hSettled := hInv.settledEqPayouts
+    unfold lockedBudget at hLedger
+    unfold totalPayeePayouts at hSettled
+    refine
+      { packed := hInv.packed, inRange := hInv.inRange, ledgerEq := ?_
+        settledEqPayouts := ?_, activeWf := hInv.activeWf, closedWf := hInv.closedWf
+        subWf := fun x hx => hInv.subWf x (mem_removeById_mem (fun x => x.id) sid st.subTabs hx)
+        closedSubWf := ?_
+        activeUnique := hInv.activeUnique, closedUnique := hInv.closedUnique
+        disjointIds := hInv.disjointIds
+        subUnique := uniqueIds_removeById (fun x => x.id) sid st.subTabs hInv.subUnique }
+    · unfold lockedBudget
+      dsimp only
+      have := hCond.2
+      omega
+    · unfold totalPayeePayouts
+      dsimp only [sumBy]
+      omega
+    · intro c hc
+      cases hc with
+      | head =>
+        have := hCond.2
+        dsimp only
+        omega
+      | tail _ ht => exact hInv.closedSubWf c ht
+
+/-- Frame facts of every step: budget and expiry fixed, clock monotone, closed records kept. -/
+theorem tab_step_frame {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    {st st' : TabState D} {act : TabAction D Sig}
+    (hStep : tabStep H payeeSigVerify st act = some st') :
+    st'.totalBudget = st.totalBudget ∧ st'.eraExpiry = st.eraExpiry ∧ st.era ≤ st'.era ∧
+    ∀ c ∈ st.closed, c ∈ st'.closed := by
+  cases act with
+  | advanceEra e =>
+    obtain ⟨hle, rfl⟩ := ite_some hStep
+    exact ⟨rfl, rfl, hle, fun _ hc => hc⟩
+  | register =>
+    obtain ⟨_, rfl⟩ := ite_some hStep
+    exact ⟨rfl, rfl, Nat.le_refl _, fun _ hc => hc⟩
+  | grantSubTab =>
+    obtain ⟨_, rfl⟩ := ite_some hStep
+    exact ⟨rfl, rfl, Nat.le_refl _, fun _ hc => hc⟩
+  | payeeClaimVoucher aid tick preimage =>
+    obtain ⟨a, _, h2⟩ := bind_some hStep
+    obtain ⟨_, rfl⟩ := ite_some h2
+    split
+    · exact ⟨rfl, rfl, Nat.le_refl _, fun _ hc => hc⟩
+    · exact ⟨rfl, rfl, Nat.le_refl _, fun _ hc => hc⟩
+  | cooperativeClose =>
+    obtain ⟨a, _, h2⟩ := bind_some hStep
+    obtain ⟨_, rfl⟩ := ite_some h2
+    exact ⟨rfl, rfl, Nat.le_refl _, fun _ hc => List.Mem.tail _ hc⟩
+  | initiateReclaim =>
+    obtain ⟨a, _, h2⟩ := bind_some hStep
+    obtain ⟨_, rfl⟩ := ite_some h2
+    exact ⟨rfl, rfl, Nat.le_refl _, fun _ hc => hc⟩
+  | finalizeReclaim =>
+    obtain ⟨a, _, h2⟩ := bind_some hStep
+    obtain ⟨_, _, h3⟩ := bind_some h2
+    obtain ⟨_, rfl⟩ := ite_some h3
+    exact ⟨rfl, rfl, Nat.le_refl _, fun _ hc => List.Mem.tail _ hc⟩
+  | reclaimSubTab =>
+    obtain ⟨s, _, h2⟩ := bind_some hStep
+    obtain ⟨_, rfl⟩ := ite_some h2
+    exact ⟨rfl, rfl, Nat.le_refl _, fun _ hc => hc⟩
 
 theorem tab_trace_preserves_invariant {D Sig : Type} [DecidableEq D]
     (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
     {st st' : TabState D} (acts : List (TabAction D Sig))
     (hInv : TabInvariant H st)
     (hRun : runTrace H payeeSigVerify st acts = some st') :
-    TabInvariant H st' ∧ st'.totalBudget = st.totalBudget ∧ st'.eraExpiry = st.eraExpiry := by
+    TabInvariant H st' ∧ st'.totalBudget = st.totalBudget ∧ st'.eraExpiry = st.eraExpiry ∧
+      st.era ≤ st'.era := by
   induction acts generalizing st with
   | nil =>
     unfold runTrace at hRun
     injection hRun with hEq
     subst hEq
-    exact ⟨hInv, rfl, rfl⟩
+    exact ⟨hInv, rfl, rfl, Nat.le_refl _⟩
   | cons act rest ih =>
     unfold runTrace at hRun
     cases hStep : tabStep H payeeSigVerify st act with
-    | none =>
-      rw [hStep] at hRun
-      cases hRun
+    | none => rw [hStep] at hRun; cases hRun
     | some stMid =>
       rw [hStep] at hRun
-      have hInvMid := tab_step_preserves_invariant H payeeSigVerify hInv hStep
-      have hConst : stMid.totalBudget = st.totalBudget ∧ stMid.eraExpiry = st.eraExpiry := by
-        cases act with
-        | grant _ _ _ _ _ _ _ _ =>
-          dsimp only [tabStep] at hStep
-          split at hStep
-          · injection hStep with h; subst h; exact ⟨rfl, rfl⟩
-          · cases hStep
-        | payeeClaimVoucher aid tick preimage eraNow =>
-          dsimp only [tabStep] at hStep
-          cases hF : findById (fun a => a.spec.id) aid st.active with
-          | none => rw [hF] at hStep; cases hStep
-          | some a =>
-            rw [hF] at hStep; dsimp only at hStep
-            split at hStep
-            · split at hStep
-              · injection hStep with h; subst h; exact ⟨rfl, rfl⟩
-              · injection hStep with h; subst h; exact ⟨rfl, rfl⟩
-            · cases hStep
-        | earlyCloseWithPayeeSig aid _ _ _ _ =>
-          dsimp only [tabStep] at hStep
-          cases hF : findById (fun a => a.spec.id) aid st.active with
-          | none => rw [hF] at hStep; cases hStep
-          | some a =>
-            rw [hF] at hStep; dsimp only at hStep
-            split at hStep
-            · injection hStep with h; subst h; exact ⟨rfl, rfl⟩
-            · cases hStep
-        | expireReclaim aid _ =>
-          dsimp only [tabStep] at hStep
-          cases hF : findById (fun a => a.spec.id) aid st.active with
-          | none => rw [hF] at hStep; cases hStep
-          | some a =>
-            rw [hF] at hStep; dsimp only at hStep
-            split at hStep
-            · injection hStep with h; subst h; exact ⟨rfl, rfl⟩
-            · cases hStep
-      obtain ⟨hInvEnd, hTB, hEE⟩ := ih hInvMid hRun
-      exact ⟨hInvEnd, hTB.trans hConst.1, hEE.trans hConst.2⟩
+      obtain ⟨hTB, hEE, hEra, _⟩ := tab_step_frame H payeeSigVerify hStep
+      obtain ⟨hInvEnd, hTB', hEE', hEra'⟩ :=
+        ih (tab_step_preserves_invariant H payeeSigVerify hInv hStep) hRun
+      exact ⟨hInvEnd, hTB'.trans hTB, hEE'.trans hEE, Nat.le_trans hEra hEra'⟩
 
-/-- **Spend Conservation Invariant (`tab_conservation_invariant`)**:
-    Across ANY finite trace of `Grant`, `PayeeClaimVoucher`, `EarlyCloseWithPayeeSig`, and
-    `ExpireReclaim` starting from `TabState.init totalBudget eraExpiry`, the sum of settled
-    spend (exact sum of closed payee payouts) plus all currently locked active allowance caps
-    never exceeds `totalBudget`. -/
+/-- **Spend Conservation (`tab_conservation_invariant`)**: across ANY finite trace from
+    `TabState.init totalBudget eraExpiry`, payee payouts plus released slack plus locked budget
+    never exceed `totalBudget`, and settled spend equals payouts including sub-tab payouts. -/
 theorem tab_conservation_invariant {D Sig : Type} [DecidableEq D]
     (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
     (totalBudget eraExpiry : Nat) (acts : List (TabAction D Sig)) (st : TabState D)
     (hRun : runTrace H payeeSigVerify (TabState.init totalBudget eraExpiry) acts = some st) :
     TabInvariant H st ∧
-    st.settledSpent + lockedBudget st ≤ totalBudget ∧
-    totalPayeePayouts st + lockedBudget st ≤ totalBudget := by
-  obtain ⟨hInv, hTB, _⟩ :=
+    st.settledSpent + st.released + lockedBudget st ≤ totalBudget ∧
+    totalPayeePayouts st + st.released + lockedBudget st ≤ totalBudget := by
+  obtain ⟨hInv, hTB, _, _⟩ :=
     tab_trace_preserves_invariant H payeeSigVerify acts (tab_init_invariant H totalBudget eraExpiry) hRun
+  have hPack := disjoint_budget_intervals_prevent_cross_payee_overcommit st.totalBudget st.registry
+    hInv.packed hInv.inRange
+  have hEq := hInv.ledgerEq
+  have hSet := hInv.settledEqPayouts
   dsimp only [TabState.init] at hTB
-  refine ⟨hInv, ?_, ?_⟩
-  · rw [← hTB]; exact hInv.budgetBound
-  · rw [← hTB, ← hInv.settledEqPayouts]; exact hInv.budgetBound
+  refine ⟨hInv, ?_, ?_⟩ <;> omega
 
-/-- **Total Payee Payout Bound (`total_payee_payout_le_total_budget`)**:
-    Across ANY finite trace, total settled payee payouts never exceed `totalBudget`. -/
+/-- **Total Payee Payout Bound (`total_payee_payout_le_total_budget`)**. -/
 theorem total_payee_payout_le_total_budget {D Sig : Type} [DecidableEq D]
     (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
     (totalBudget eraExpiry : Nat) (acts : List (TabAction D Sig)) (st : TabState D)
     (hRun : runTrace H payeeSigVerify (TabState.init totalBudget eraExpiry) acts = some st) :
     totalPayeePayouts st ≤ totalBudget := by
-  obtain ⟨_, _, hSum⟩ := tab_conservation_invariant H payeeSigVerify totalBudget eraExpiry acts st hRun
+  obtain ⟨_, _, h⟩ := tab_conservation_invariant H payeeSigVerify totalBudget eraExpiry acts st hRun
   omega
 
-/-! ## 5. Honest Payee Never Underpaid -/
+/-- **Sibling equivocation is refused (`sibling_equivocation_rejected`)**: a registration is
+    accepted only if its interval lies in the budget and misses every registered interval. -/
+theorem sibling_equivocation_rejected {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (st st' : TabState D) (payee worker unitPrice maxTicks eraTtl claimGrace offset : Nat) (payRoot : D)
+    (hStep : tabStep H payeeSigVerify st
+      (.register payee worker unitPrice maxTicks eraTtl claimGrace offset payRoot) = some st') :
+    (⟨offset, unitPrice * maxTicks⟩ : Interval).hi ≤ st.totalBudget ∧
+    ∀ r ∈ st.registry, Interval.Disjoint r ⟨offset, unitPrice * maxTicks⟩ := by
+  obtain ⟨hCond, _⟩ := ite_some hStep
+  exact ⟨hCond.2.2.2.1, hCond.2.2.2.2⟩
 
-/-- State predicate: allowance `spec` has guaranteed payout floor `k * spec.unitPrice`, either
-    still active with `highestClaimedTick ≥ k` (or protected by unforgeable honest payee policy),
-    or already closed with `payout ≥ k * spec.unitPrice`. -/
+/-- **Registry never overcommits (`escrow_registry_never_overcommits`)**: after ANY trace, the
+    registered intervals are pairwise disjoint, inside the budget, and cover at most `totalBudget`. -/
+theorem escrow_registry_never_overcommits {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (totalBudget eraExpiry : Nat) (acts : List (TabAction D Sig)) (st : TabState D)
+    (hRun : runTrace H payeeSigVerify (TabState.init totalBudget eraExpiry) acts = some st) :
+    PairwiseDisjoint st.registry ∧ (∀ r ∈ st.registry, r.hi ≤ totalBudget) ∧
+    totalLen st.registry ≤ totalBudget := by
+  obtain ⟨hInv, hTB, _, _⟩ :=
+    tab_trace_preserves_invariant H payeeSigVerify acts (tab_init_invariant H totalBudget eraExpiry) hRun
+  dsimp only [TabState.init] at hTB
+  rw [← hTB]
+  exact ⟨hInv.packed, hInv.inRange,
+    disjoint_budget_intervals_prevent_cross_payee_overcommit _ _ hInv.packed hInv.inRange⟩
+
+/-! ## 6. Fate of an Open Allowance -/
+
+/-- One step either keeps `a` open (with a voucher no lower) or closes it, and a close is either a
+    cooperative close carrying the bound payee's verified signature at a final tick no lower than
+    `a`'s voucher, or a finalized reclaim at `a`'s voucher strictly after `a.spec.claimDeadline`. -/
+theorem active_allowance_fate {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    {st st' : TabState D} {act : TabAction D Sig} {a : ActiveAllowance D}
+    (hInv : TabInvariant H st) (hMem : a ∈ st.active)
+    (hStep : tabStep H payeeSigVerify st act = some st') :
+    (∃ a' ∈ st'.active, a'.spec = a.spec ∧ a.highestClaimedTick ≤ a'.highestClaimedTick) ∨
+    (∃ c ∈ st'.closed, c.spec = a.spec ∧ c.payout = c.finalTick * a.spec.unitPrice ∧
+      ((∃ (fp : D) (sig : Sig),
+          payeeSigVerify a.spec.payee a.spec.id c.finalTick fp sig = true ∧
+          a.highestClaimedTick ≤ c.finalTick) ∨
+       (a.spec.claimDeadline < st.era ∧ c.finalTick = a.highestClaimedTick))) := by
+  have keep : a ∈ st.active → (∃ a' ∈ st.active, a'.spec = a.spec ∧
+      a.highestClaimedTick ≤ a'.highestClaimedTick) := fun h => ⟨a, h, rfl, Nat.le_refl _⟩
+  cases act with
+  | advanceEra e =>
+    obtain ⟨_, rfl⟩ := ite_some hStep
+    exact Or.inl (keep hMem)
+  | register =>
+    obtain ⟨_, rfl⟩ := ite_some hStep
+    exact Or.inl ⟨a, List.Mem.tail _ hMem, rfl, Nat.le_refl _⟩
+  | grantSubTab =>
+    obtain ⟨_, rfl⟩ := ite_some hStep
+    exact Or.inl (keep hMem)
+  | reclaimSubTab =>
+    obtain ⟨s, _, h2⟩ := bind_some hStep
+    obtain ⟨_, rfl⟩ := ite_some h2
+    exact Or.inl (keep hMem)
+  | payeeClaimVoucher aid tick preimage =>
+    obtain ⟨b, hFind, h2⟩ := bind_some hStep
+    obtain ⟨_, rfl⟩ := ite_some h2
+    obtain ⟨hbMem, hbId⟩ := findById_some_mem (fun x => x.spec.id) aid st.active b hFind
+    split
+    · rename_i hLt
+      by_cases hEq : a.spec.id = aid
+      · have hba : b = a := uniqueIds_eq_of_id_eq (fun z => z.spec.id) st.active hInv.activeUnique
+          hbMem hMem (hbId.trans hEq.symm)
+        rw [hba] at hFind hLt
+        exact Or.inl ⟨setClaim tick preimage a,
+          mem_updateById_of_find (fun x => x.spec.id) aid (setClaim tick preimage) st.active hFind,
+          rfl, Nat.le_of_lt hLt⟩
+      · exact Or.inl ⟨a, mem_updateById_of_ne (fun x => x.spec.id) aid (setClaim tick preimage)
+          st.active hMem hEq, rfl, Nat.le_refl _⟩
+    · exact Or.inl (keep hMem)
+  | initiateReclaim aid =>
+    obtain ⟨b, hFind, h2⟩ := bind_some hStep
+    obtain ⟨_, rfl⟩ := ite_some h2
+    obtain ⟨hbMem, hbId⟩ := findById_some_mem (fun x => x.spec.id) aid st.active b hFind
+    by_cases hEq : a.spec.id = aid
+    · have hba : b = a := uniqueIds_eq_of_id_eq (fun z => z.spec.id) st.active hInv.activeUnique
+        hbMem hMem (hbId.trans hEq.symm)
+      rw [hba] at hFind
+      exact Or.inl ⟨setReclaim st.era a,
+        mem_updateById_of_find (fun x => x.spec.id) aid (setReclaim st.era) st.active hFind,
+        rfl, Nat.le_refl _⟩
+    · exact Or.inl ⟨a, mem_updateById_of_ne (fun x => x.spec.id) aid (setReclaim st.era)
+        st.active hMem hEq, rfl, Nat.le_refl _⟩
+  | cooperativeClose aid finalTick finalPreimage payeeSig =>
+    obtain ⟨b, hFind, h2⟩ := bind_some hStep
+    obtain ⟨hCond, rfl⟩ := ite_some h2
+    obtain ⟨hbMem, hbId⟩ := findById_some_mem (fun x => x.spec.id) aid st.active b hFind
+    by_cases hEq : a.spec.id = aid
+    · have hba : b = a := uniqueIds_eq_of_id_eq (fun z => z.spec.id) st.active hInv.activeUnique
+        hbMem hMem (hbId.trans hEq.symm)
+      rw [hba] at hCond ⊢
+      refine Or.inr ⟨_, List.Mem.head _, rfl, rfl, Or.inl ⟨finalPreimage, payeeSig, ?_, hCond.1⟩⟩
+      rw [hEq]
+      exact hCond.2.2.2
+    · exact Or.inl ⟨a, mem_removeById_of_ne (fun x => x.spec.id) b.spec.id st.active hMem
+        (fun h => hEq (h.trans hbId)), rfl, Nat.le_refl _⟩
+  | finalizeReclaim aid =>
+    obtain ⟨b, hFind, h2⟩ := bind_some hStep
+    obtain ⟨_, _, h3⟩ := bind_some h2
+    obtain ⟨hCond, rfl⟩ := ite_some h3
+    obtain ⟨hbMem, hbId⟩ := findById_some_mem (fun x => x.spec.id) aid st.active b hFind
+    by_cases hEq : a.spec.id = aid
+    · have hba : b = a := uniqueIds_eq_of_id_eq (fun z => z.spec.id) st.active hInv.activeUnique
+        hbMem hMem (hbId.trans hEq.symm)
+      rw [hba] at hCond ⊢
+      exact Or.inr ⟨_, List.Mem.head _, rfl, rfl, Or.inr ⟨hCond.1, rfl⟩⟩
+    · exact Or.inl ⟨a, mem_removeById_of_ne (fun x => x.spec.id) b.spec.id st.active hMem
+        (fun h => hEq (h.trans hbId)), rfl, Nat.le_refl _⟩
+
+/-! ## 7. Honest Payee Never Underpaid -/
+
+/-- Allowance `spec` is guaranteed to pay at least `k` ticks: still open with a voucher of at least
+    `k` on record, or closed with `payout ≥ k * unitPrice`. -/
 def PayeeClaimProtected {D : Type} (spec : AllowanceSpec D) (k : Nat) (st : TabState D) : Prop :=
   (∃ a ∈ st.active, a.spec = spec ∧ k ≤ a.highestClaimedTick) ∨
   (∃ c ∈ st.closed, c.spec = spec ∧ k * spec.unitPrice ≤ c.payout)
+
+/-- An accepted payee signature on a close at a tick the honest payee never signed. -/
+def PayeeForgery {D Sig : Type} (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (honestLog : List (Nat × Nat)) (spec : AllowanceSpec D) : Prop :=
+  ∃ (ft : Nat) (fp : D) (sig : Sig),
+    payeeSigVerify spec.payee spec.id ft fp sig = true ∧ (spec.id, ft) ∉ honestLog
 
 private theorem payeeClaimProtected_step {D Sig : Type} [DecidableEq D]
     (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
@@ -889,116 +1274,20 @@ private theorem payeeClaimProtected_step {D Sig : Type} [DecidableEq D]
     (hProt : PayeeClaimProtected spec k st)
     (hStep : tabStep H payeeSigVerify st act = some st') :
     PayeeClaimProtected spec k st' := by
-  cases hProt with
-  | inr hClosed =>
-    obtain ⟨c, hcMem, hcSpec, hcPay⟩ := hClosed
-    refine Or.inr ⟨c, ?_, hcSpec, hcPay⟩
-    cases act with
-    | grant _ _ _ _ _ _ _ _ =>
-      dsimp only [tabStep] at hStep
-      split at hStep
-      · injection hStep with h; subst h; exact hcMem
-      · cases hStep
-    | payeeClaimVoucher aid _ _ _ =>
-      dsimp only [tabStep] at hStep
-      cases hF : findById (fun a => a.spec.id) aid st.active with
-      | none => rw [hF] at hStep; cases hStep
-      | some a =>
-        rw [hF] at hStep; dsimp only at hStep
-        split at hStep
-        · split at hStep
-          · injection hStep with h; subst h; exact hcMem
-          · injection hStep with h; subst h; exact hcMem
-        · cases hStep
-    | earlyCloseWithPayeeSig aid _ _ _ _ =>
-      dsimp only [tabStep] at hStep
-      cases hF : findById (fun a => a.spec.id) aid st.active with
-      | none => rw [hF] at hStep; cases hStep
-      | some a =>
-        rw [hF] at hStep; dsimp only at hStep
-        split at hStep
-        · injection hStep with h; subst h; exact List.Mem.tail _ hcMem
-        · cases hStep
-    | expireReclaim aid _ =>
-      dsimp only [tabStep] at hStep
-      cases hF : findById (fun a => a.spec.id) aid st.active with
-      | none => rw [hF] at hStep; cases hStep
-      | some a =>
-        rw [hF] at hStep; dsimp only at hStep
-        split at hStep
-        · injection hStep with h; subst h; exact List.Mem.tail _ hcMem
-        · cases hStep
-  | inl hAct =>
-    obtain ⟨a, haMem, haSpec, haTick⟩ := hAct
-    cases act with
-    | grant _ _ _ _ _ _ _ _ =>
-      dsimp only [tabStep] at hStep
-      split at hStep
-      · injection hStep with h; subst h
-        exact Or.inl ⟨a, List.Mem.tail _ haMem, haSpec, haTick⟩
-      · cases hStep
-    | payeeClaimVoucher aid tick preimage eraNow =>
-      dsimp only [tabStep] at hStep
-      cases hF : findById (fun x => x.spec.id) aid st.active with
-      | none => rw [hF] at hStep; cases hStep
-      | some b =>
-        rw [hF] at hStep; dsimp only at hStep
-        obtain ⟨hbMem, hbId⟩ := findById_some_mem (fun x => x.spec.id) aid st.active b hF
-        split at hStep
-        · split at hStep
-          · rename_i hValid hGt
-            injection hStep with h; subst h
-            by_cases hEqId : a.spec.id = aid
-            · have hba : b = a :=
-                uniqueIds_eq_of_id_eq (fun x => x.spec.id) st.active hInv.activeUnique hbMem haMem (hbId.trans hEqId.symm)
-              subst hba
-              let f : ActiveAllowance D → ActiveAllowance D :=
-                fun x => { x with highestClaimedTick := tick, highestClaimedPreimage := preimage }
-              exact Or.inl ⟨f b, mem_updateById_of_find (fun x => x.spec.id) aid f st.active hF, haSpec, by dsimp only [f]; omega⟩
-            · let f : ActiveAllowance D → ActiveAllowance D :=
-                fun x => { x with highestClaimedTick := tick, highestClaimedPreimage := preimage }
-              exact Or.inl ⟨a, mem_updateById_of_ne (fun x => x.spec.id) aid f st.active haMem hEqId, haSpec, haTick⟩
-          · injection hStep with h; subst h
-            exact Or.inl ⟨a, haMem, haSpec, haTick⟩
-        · cases hStep
-    | earlyCloseWithPayeeSig aid finalTick finalPreimage eraNow payeeSig =>
-      dsimp only [tabStep] at hStep
-      cases hF : findById (fun x => x.spec.id) aid st.active with
-      | none => rw [hF] at hStep; cases hStep
-      | some b =>
-        rw [hF] at hStep; dsimp only at hStep
-        obtain ⟨hbMem, hbId⟩ := findById_some_mem (fun x => x.spec.id) aid st.active b hF
-        split at hStep
-        · rename_i hCond
-          injection hStep with h; subst h
-          by_cases hEqId : a.spec.id = aid
-          · have hba : b = a :=
-              uniqueIds_eq_of_id_eq (fun x => x.spec.id) st.active hInv.activeUnique hbMem haMem (hbId.trans hEqId.symm)
-            subst hba
-            refine Or.inr ⟨_, List.Mem.head _, haSpec, ?_⟩
-            rw [← haSpec]
-            have hKLe : k ≤ finalTick := Nat.le_trans haTick hCond.2.1
-            exact Nat.mul_le_mul_right b.spec.unitPrice hKLe
-          · exact Or.inl ⟨a, mem_removeById_of_ne (fun x => x.spec.id) aid st.active haMem hEqId, haSpec, haTick⟩
-        · cases hStep
-    | expireReclaim aid eraNow =>
-      dsimp only [tabStep] at hStep
-      cases hF : findById (fun x => x.spec.id) aid st.active with
-      | none => rw [hF] at hStep; cases hStep
-      | some b =>
-        rw [hF] at hStep; dsimp only at hStep
-        obtain ⟨hbMem, hbId⟩ := findById_some_mem (fun x => x.spec.id) aid st.active b hF
-        split at hStep
-        · injection hStep with h; subst h
-          by_cases hEqId : a.spec.id = aid
-          · have hba : b = a :=
-              uniqueIds_eq_of_id_eq (fun x => x.spec.id) st.active hInv.activeUnique hbMem haMem (hbId.trans hEqId.symm)
-            subst hba
-            refine Or.inr ⟨_, List.Mem.head _, haSpec, ?_⟩
-            rw [← haSpec]
-            exact Nat.mul_le_mul_right b.spec.unitPrice haTick
-          · exact Or.inl ⟨a, mem_removeById_of_ne (fun x => x.spec.id) aid st.active haMem hEqId, haSpec, haTick⟩
-        · cases hStep
+  rcases hProt with ⟨a, haMem, haSpec, haTick⟩ | ⟨c, hc, hcSpec, hcPay⟩
+  · subst haSpec
+    rcases active_allowance_fate H payeeSigVerify hInv haMem hStep with
+      ⟨a', ha', hs, hle⟩ | ⟨c, hc, hcs, hpay, hwhy⟩
+    · exact Or.inl ⟨a', ha', hs, Nat.le_trans haTick hle⟩
+    · refine Or.inr ⟨c, hc, hcs, ?_⟩
+      have hkft : k ≤ c.finalTick := by
+        rcases hwhy with ⟨_, _, _, hle⟩ | ⟨_, heq⟩
+        · exact Nat.le_trans haTick hle
+        · rw [heq]
+          exact haTick
+      rw [hpay]
+      exact Nat.mul_le_mul_right _ hkft
+  · exact Or.inr ⟨c, (tab_step_frame H payeeSigVerify hStep).2.2.2 c hc, hcSpec, hcPay⟩
 
 private theorem payeeClaimProtected_trace {D Sig : Type} [DecidableEq D]
     (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
@@ -1017,260 +1306,462 @@ private theorem payeeClaimProtected_trace {D Sig : Type} [DecidableEq D]
     | none => rw [hStep] at hRun; cases hRun
     | some stMid =>
       rw [hStep] at hRun
-      exact ih
-        (tab_step_preserves_invariant H payeeSigVerify hInv hStep)
-        (payeeClaimProtected_step H payeeSigVerify hInv hProt hStep)
-        hRun
+      exact ih (tab_step_preserves_invariant H payeeSigVerify hInv hStep)
+        (payeeClaimProtected_step H payeeSigVerify hInv hProt hStep) hRun
 
-/-- **Honest Payee Never Underpaid (`honest_payee_never_underpaid`)**:
-    Suppose an active allowance `a ∈ st₁.active` is valid under `TabInvariant H st₁`, and the
-    honest payee holds a valid PayWord voucher `(k, preimage)` (`k ≤ a.spec.maxTicks`,
-    `iterHash H k preimage = a.spec.payRoot`).
-    1. If the honest payee submits `payeeClaimVoucher` at any `eraClaim ≤ a.spec.claimDeadline`,
-       the submission ALWAYS succeeds (`= some stClaim`), and across ANY subsequent finite trace
-       `acts` ending in `stEnd`, the allowance is either still active with
-       `highestClaimedTick ≥ k` or closed with `payout ≥ k * a.spec.unitPrice`.
-    2. Even during an arbitrary pre-submission race where `earlyCloseWithPayeeSig` fires BEFORE
-       `payeeClaimVoucher`, under unforgeability of the payee's signature (`hHonestSig`: any
-       accepted signature for `(a.spec.payee, a.spec.id, finalTick, ...)` satisfies `k ≤ finalTick`),
-       any resulting closed record satisfies `k * a.spec.unitPrice ≤ c.payout`! -/
+/-- **Honest Payee Never Underpaid (`honest_payee_never_underpaid`)**: let the payee of an open
+    allowance `a` hold a valid voucher `(k, preimage)` and sign cooperative closes for `a` only at
+    ticks `≥ k` (its `honestLog`).
+    1. Submitting the voucher ALWAYS succeeds, at any era, and across ANY later trace the payee is
+       guaranteed `k` ticks (`PayeeClaimProtected`).
+    2. If a cooperative close of `a` fires first, it pays at least `k * unitPrice`, or the accepted
+       payee signature is a forgery on a message the honest payee never signed. -/
 theorem honest_payee_never_underpaid {D Sig : Type} [DecidableEq D]
     (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
-    (st₁ : TabState D) (a : ActiveAllowance D)
-    (k : Nat) (preimage : D) (eraClaim : Nat)
+    (honestLog : List (Nat × Nat))
+    (st₁ : TabState D) (a : ActiveAllowance D) (k : Nat) (preimage : D)
     (hInv : TabInvariant H st₁)
     (hMem : a ∈ st₁.active)
     (hk : k ≤ a.spec.maxTicks)
     (hPre : iterHash H k preimage = a.spec.payRoot)
-    (hBeforeDeadline : eraClaim ≤ a.spec.claimDeadline) :
+    (hHonest : ∀ ft, (a.spec.id, ft) ∈ honestLog → k ≤ ft) :
     (∃ stClaim : TabState D,
-      tabStep H payeeSigVerify st₁ (.payeeClaimVoucher a.spec.id k preimage eraClaim) = some stClaim ∧
+      tabStep H payeeSigVerify st₁ (.payeeClaimVoucher a.spec.id k preimage) = some stClaim ∧
       ∀ (acts : List (TabAction D Sig)) (stEnd : TabState D),
         runTrace H payeeSigVerify stClaim acts = some stEnd →
         PayeeClaimProtected a.spec k stEnd) ∧
-    (∀ (finalTick : Nat) (finalPreimage : D) (eraClose : Nat) (sig : Sig) (stClosed : TabState D),
-      (∀ ft fp s, payeeSigVerify a.spec.payee a.spec.id ft fp s = true → k ≤ ft) →
-      tabStep H payeeSigVerify st₁ (.earlyCloseWithPayeeSig a.spec.id finalTick finalPreimage eraClose sig) = some stClosed →
-      ∃ c ∈ stClosed.closed, c.spec = a.spec ∧ k * a.spec.unitPrice ≤ c.payout) := by
+    (∀ (finalTick : Nat) (finalPreimage : D) (sig : Sig) (stClosed : TabState D),
+      tabStep H payeeSigVerify st₁ (.cooperativeClose a.spec.id finalTick finalPreimage sig) =
+        some stClosed →
+      (∃ c ∈ stClosed.closed, c.spec = a.spec ∧ k * a.spec.unitPrice ≤ c.payout) ∨
+      PayeeForgery payeeSigVerify honestLog a.spec) := by
   have hFind : findById (fun x => x.spec.id) a.spec.id st₁.active = some a :=
     findById_of_mem (fun x => x.spec.id) st₁.active hInv.activeUnique hMem
-  constructor
-  · by_cases hGt : a.highestClaimedTick < k
-    · let f : ActiveAllowance D → ActiveAllowance D :=
-        fun x => { x with highestClaimedTick := k, highestClaimedPreimage := preimage }
-      let stClaim : TabState D := { st₁ with active := updateById (fun x => x.spec.id) a.spec.id f st₁.active }
-      have hStep : tabStep H payeeSigVerify st₁ (.payeeClaimVoucher a.spec.id k preimage eraClaim) = some stClaim := by
-        dsimp only [tabStep]
-        rw [hFind]
-        simp only [hBeforeDeadline, hk, hPre, and_self, ↓reduceIte, hGt]
-        rfl
-      refine ⟨stClaim, hStep, fun acts stEnd hRun => ?_⟩
-      have hInvC := tab_step_preserves_invariant H payeeSigVerify hInv hStep
-      have hProt : PayeeClaimProtected a.spec k stClaim :=
-        Or.inl ⟨f a, mem_updateById_of_find (fun x => x.spec.id) a.spec.id f st₁.active hFind, rfl, Nat.le_refl k⟩
-      exact payeeClaimProtected_trace H payeeSigVerify acts hInvC hProt hRun
-    · have hStep : tabStep H payeeSigVerify st₁ (.payeeClaimVoucher a.spec.id k preimage eraClaim) = some st₁ := by
-        dsimp only [tabStep]
-        rw [hFind]
-        simp only [hBeforeDeadline, hk, hPre, and_self, ↓reduceIte, hGt]
-      refine ⟨st₁, hStep, fun acts stEnd hRun => ?_⟩
-      have hProt : PayeeClaimProtected a.spec k st₁ :=
-        Or.inl ⟨a, hMem, rfl, by omega⟩
-      exact payeeClaimProtected_trace H payeeSigVerify acts hInv hProt hRun
-  · intro finalTick finalPreimage eraClose sig stClosed hHonestSig hClose
-    dsimp only [tabStep] at hClose
-    rw [hFind] at hClose
-    dsimp only at hClose
-    split at hClose
-    · rename_i hCond
-      injection hClose with hEq
-      subst hEq
-      have hkLe : k ≤ finalTick := hHonestSig finalTick finalPreimage sig hCond.2.2.2.2
-      refine ⟨_, List.Mem.head _, rfl, Nat.mul_le_mul_right a.spec.unitPrice hkLe⟩
-    · cases hClose
+  have hStep : tabStep H payeeSigVerify st₁ (.payeeClaimVoucher a.spec.id k preimage) =
+      some (if a.highestClaimedTick < k then
+        { st₁ with active := updateById (fun x => x.spec.id) a.spec.id (setClaim k preimage) st₁.active }
+        else st₁) := by
+    show (findById (fun x => x.spec.id) a.spec.id st₁.active).bind _ = _
+    rw [hFind]
+    exact ite_eq_left ⟨hk, hPre⟩
+  refine ⟨⟨_, hStep, fun acts stEnd hRun => ?_⟩, ?_⟩
+  · have hInvC := tab_step_preserves_invariant H payeeSigVerify hInv hStep
+    have hProt : PayeeClaimProtected a.spec k (if a.highestClaimedTick < k then
+        { st₁ with active := updateById (fun x => x.spec.id) a.spec.id (setClaim k preimage) st₁.active }
+        else st₁) := by
+      split
+      · exact Or.inl ⟨setClaim k preimage a,
+          mem_updateById_of_find (fun x => x.spec.id) a.spec.id (setClaim k preimage) st₁.active hFind,
+          rfl, Nat.le_refl k⟩
+      · rename_i hNot
+        exact Or.inl ⟨a, hMem, rfl, Nat.le_of_not_lt hNot⟩
+    exact payeeClaimProtected_trace H payeeSigVerify acts hInvC hProt hRun
+  · intro ft fp sig stClosed hClose
+    obtain ⟨b, hFindB, h2⟩ := bind_some hClose
+    rw [hFind] at hFindB
+    injection hFindB with hab
+    subst hab
+    obtain ⟨hCond, rfl⟩ := ite_some h2
+    rcases Decidable.em ((a.spec.id, ft) ∈ honestLog) with hIn | hOut
+    · exact Or.inl ⟨_, List.Mem.head _, rfl, Nat.mul_le_mul_right _ (hHonest ft hIn)⟩
+    · exact Or.inr ⟨ft, fp, sig, hCond.2.2.2, hOut⟩
 
-/-! ## 6. Bounded Lockup for Crashed or Silent Workers -/
+/-! ## 8. Adversarial Payer Within the Claim Grace -/
 
-/-- **Crashed Worker Lockup Bounded (`crashed_worker_lockup_bounded`)**:
-    For ANY active allowance `a ∈ st.active` with cap `b = a.spec.cap` and rolling expiry `eraTtl`,
-    even if the worker crashes or withholds all messages forever, invoking `expireReclaim` at
-    `era = a.spec.eraTtl + a.spec.claimGrace + 1` ALWAYS succeeds with zero worker interaction,
-    preserves `TabInvariant`, settles `claimed = a.highestClaimedTick * a.spec.unitPrice ≤ b`,
-    removes `a.spec.id` from `active`, and returns `b - claimed` directly to `availableBudget`. -/
+private def PayeeStatus {D Sig : Type} (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (honestLog : List (Nat × Nat)) (spec : AllowanceSpec D) (k : Nat) (st : TabState D) : Prop :=
+  (∃ a ∈ st.active, a.spec = spec) ∨
+  (∃ c ∈ st.closed, c.spec = spec ∧ k * spec.unitPrice ≤ c.payout) ∨
+  PayeeForgery payeeSigVerify honestLog spec
+
+private theorem payeeStatus_step {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (honestLog : List (Nat × Nat)) {spec : AllowanceSpec D} {k : Nat}
+    {st st' : TabState D} {act : TabAction D Sig}
+    (hInv : TabInvariant H st)
+    (hS : PayeeStatus payeeSigVerify honestLog spec k st)
+    (hStep : tabStep H payeeSigVerify st act = some st')
+    (hEra : st'.era ≤ spec.claimDeadline)
+    (hHonest : ∀ ft, (spec.id, ft) ∈ honestLog → k ≤ ft) :
+    PayeeStatus payeeSigVerify honestLog spec k st' := by
+  obtain ⟨_, _, hMono, hKeep⟩ := tab_step_frame H payeeSigVerify hStep
+  rcases hS with ⟨a, haMem, haSpec⟩ | ⟨c, hc, hcs, hcp⟩ | hForge
+  · subst haSpec
+    rcases active_allowance_fate H payeeSigVerify hInv haMem hStep with
+      ⟨a', ha', hs, _⟩ | ⟨c, hc, hcs, hpay, hwhy⟩
+    · exact Or.inl ⟨a', ha', hs⟩
+    · rcases hwhy with ⟨fp, sig, hVer, _⟩ | ⟨hLate, _⟩
+      · rcases Decidable.em ((a.spec.id, c.finalTick) ∈ honestLog) with hIn | hOut
+        · refine Or.inr (Or.inl ⟨c, hc, hcs, ?_⟩)
+          rw [hpay]
+          exact Nat.mul_le_mul_right _ (hHonest _ hIn)
+        · exact Or.inr (Or.inr ⟨c.finalTick, fp, sig, hVer, hOut⟩)
+      · exact absurd (Nat.lt_of_lt_of_le hLate (Nat.le_trans hMono hEra)) (Nat.lt_irrefl _)
+  · exact Or.inr (Or.inl ⟨c, hKeep c hc, hcs, hcp⟩)
+  · exact Or.inr (Or.inr hForge)
+
+private theorem payeeStatus_trace {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (honestLog : List (Nat × Nat)) {spec : AllowanceSpec D} {k : Nat}
+    (hHonest : ∀ ft, (spec.id, ft) ∈ honestLog → k ≤ ft)
+    {st₁ : TabState D} :
+    ∀ (acts : List (TabAction D Sig)) (st : TabState D), TabInvariant H st →
+      PayeeStatus payeeSigVerify honestLog spec k st →
+      runTrace H payeeSigVerify st acts = some st₁ → st₁.era ≤ spec.claimDeadline →
+      PayeeStatus payeeSigVerify honestLog spec k st₁
+  | [], st, _, hS, hRun, _ => by
+    unfold runTrace at hRun; injection hRun with h; subst h; exact hS
+  | act :: rest, st, hInv, hS, hRun, hEra => by
+    unfold runTrace at hRun
+    cases hStep : tabStep H payeeSigVerify st act with
+    | none => rw [hStep] at hRun; cases hRun
+    | some stMid =>
+      rw [hStep] at hRun
+      have hInvMid := tab_step_preserves_invariant H payeeSigVerify hInv hStep
+      obtain ⟨_, _, _, hEraMid⟩ := tab_trace_preserves_invariant H payeeSigVerify rest hInvMid hRun
+      exact payeeStatus_trace H payeeSigVerify honestLog hHonest rest stMid hInvMid
+        (payeeStatus_step H payeeSigVerify honestLog hInv hS hStep (Nat.le_trans hEraMid hEra) hHonest)
+        hRun hEra
+
+/-- **A malicious payer cannot steal within the grace (`malicious_payer_cannot_steal_within_grace`)**:
+    let the payee of an open allowance `a` hold a valid voucher `(k, preimage)` and sign closes
+    only at ticks `≥ k`. For EVERY adversarial trace `acts₁` (arbitrary registrations, clock
+    advances, reclaim attempts, closes) ending at a state whose consensus era is still at most
+    `eraTtl + claimGrace`, either
+    * the payee's voucher submission now succeeds and protects `k` ticks across every later trace,
+    * or `a` was already closed paying at least `k * unitPrice`,
+    * or the adversary forged a payee signature the honest payee never produced. -/
+theorem malicious_payer_cannot_steal_within_grace {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (honestLog : List (Nat × Nat))
+    (st₀ : TabState D) (a : ActiveAllowance D) (k : Nat) (preimage : D)
+    (hInv : TabInvariant H st₀)
+    (hMem : a ∈ st₀.active)
+    (hk : k ≤ a.spec.maxTicks)
+    (hPre : iterHash H k preimage = a.spec.payRoot)
+    (hHonest : ∀ ft, (a.spec.id, ft) ∈ honestLog → k ≤ ft)
+    (acts₁ : List (TabAction D Sig)) (st₁ : TabState D)
+    (hRun₁ : runTrace H payeeSigVerify st₀ acts₁ = some st₁)
+    (hGrace : st₁.era ≤ a.spec.claimDeadline) :
+    PayeeForgery payeeSigVerify honestLog a.spec ∨
+    (∃ c ∈ st₁.closed, c.spec = a.spec ∧ k * a.spec.unitPrice ≤ c.payout) ∨
+    (∃ stClaim : TabState D,
+      tabStep H payeeSigVerify st₁ (.payeeClaimVoucher a.spec.id k preimage) = some stClaim ∧
+      ∀ (acts₂ : List (TabAction D Sig)) (stEnd : TabState D),
+        runTrace H payeeSigVerify stClaim acts₂ = some stEnd →
+        PayeeClaimProtected a.spec k stEnd) := by
+  obtain ⟨hInv₁, _⟩ := tab_trace_preserves_invariant H payeeSigVerify acts₁ hInv hRun₁
+  have hS := payeeStatus_trace H payeeSigVerify honestLog hHonest acts₁ st₀ hInv
+    (Or.inl ⟨a, hMem, rfl⟩) hRun₁ hGrace
+  rcases hS with ⟨a', ha', hs⟩ | hClosed | hForge
+  · refine Or.inr (Or.inr ?_)
+    have h := (honest_payee_never_underpaid H payeeSigVerify honestLog st₁ a' k preimage hInv₁ ha'
+      (by rw [hs]; exact hk) (by rw [hs]; exact hPre) (by rw [hs]; exact hHonest)).1
+    rw [hs] at h
+    exact h
+  · exact Or.inr (Or.inl hClosed)
+  · exact Or.inl hForge
+
+/-- **Reclaim needs a public challenge window (`finalize_reclaim_requires_public_challenge_window`)**:
+    a finalized reclaim was initiated at an era `e0` strictly after `eraTtl + claimGrace`, and at
+    least `minClaimGrace` eras before the finalizing era. -/
+theorem finalize_reclaim_requires_public_challenge_window {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    {st st' : TabState D} {aid : Nat}
+    (hInv : TabInvariant H st)
+    (hStep : tabStep H payeeSigVerify st (.finalizeReclaim aid) = some st') :
+    ∃ a ∈ st.active, a.spec.id = aid ∧ ∃ e0, a.reclaimInit = some e0 ∧
+      a.spec.claimDeadline < e0 ∧ e0 + minClaimGrace ≤ st.era := by
+  obtain ⟨a, hFind, h2⟩ := bind_some hStep
+  obtain ⟨e0, hR, h3⟩ := bind_some h2
+  obtain ⟨hCond, _⟩ := ite_some h3
+  obtain ⟨hMem, hId⟩ := findById_some_mem (fun x => x.spec.id) aid st.active a hFind
+  exact ⟨a, hMem, hId, e0, hR, ((hInv.activeWf a hMem).2.2.2.2 e0 hR).1, hCond.2⟩
+
+/-! ## 9. Bounded Lockup & Sub-Tab Reclaim -/
+
+/-- **Crashed Worker Lockup Bounded (`crashed_worker_lockup_bounded`)**: for any open allowance
+    with no pending reclaim, the four-step permissionless trace
+    `advanceEra e₁, initiateReclaim, advanceEra (e₁ + minClaimGrace), finalizeReclaim` with
+    `e₁ = era + eraTtl + claimGrace + 1` always succeeds with zero worker interaction, pays the
+    voucher on record, releases `cap - claimed`, and removes the allowance. -/
 theorem crashed_worker_lockup_bounded {D Sig : Type} [DecidableEq D]
     (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
     (st : TabState D) (a : ActiveAllowance D)
     (hInv : TabInvariant H st)
-    (hMem : a ∈ st.active) :
-    let era := a.spec.eraTtl + a.spec.claimGrace + 1
-    let claimed := a.highestClaimedTick * a.spec.unitPrice
+    (hMem : a ∈ st.active)
+    (hNone : a.reclaimInit = none) :
     ∃ st' : TabState D,
-      tabStep H payeeSigVerify st (.expireReclaim a.spec.id era) = some st' ∧
+      runTrace H payeeSigVerify st
+        [.advanceEra (st.era + a.spec.claimDeadline + 1), .initiateReclaim a.spec.id,
+         .advanceEra (st.era + a.spec.claimDeadline + 1 + minClaimGrace), .finalizeReclaim a.spec.id] =
+        some st' ∧
       TabInvariant H st' ∧
-      claimed ≤ a.spec.cap ∧
-      st'.availableBudget = st.availableBudget + (a.spec.cap - claimed) ∧
+      a.highestClaimedTick * a.spec.unitPrice ≤ a.spec.cap ∧
+      st'.settledSpent = st.settledSpent + a.highestClaimedTick * a.spec.unitPrice ∧
+      st'.released = st.released + (a.spec.cap - a.highestClaimedTick * a.spec.unitPrice) ∧
       (∀ a' ∈ st'.active, a'.spec.id ≠ a.spec.id) := by
-  intro era claimed
   have hFind : findById (fun x => x.spec.id) a.spec.id st.active = some a :=
     findById_of_mem (fun x => x.spec.id) st.active hInv.activeUnique hMem
-  have hPast : a.spec.claimDeadline < era := by
-    show a.spec.eraTtl + a.spec.claimGrace < a.spec.eraTtl + a.spec.claimGrace + 1
-    omega
-  obtain ⟨hTickLe, _, _, _⟩ := hInv.activeWf a hMem
-  have hClaimedLe : claimed ≤ a.spec.cap := mul_le_cap a.spec hTickLe
-  let closedRec : ClosedAllowance D :=
-    { spec := a.spec
-      finalTick := a.highestClaimedTick
-      payout := claimed
-      slackReclaimed := a.spec.cap - claimed
-      reason := .expiredReclaim }
-  let st' : TabState D :=
-    { st with
-      settledSpent := st.settledSpent + claimed
-      active := removeById (fun x => x.spec.id) a.spec.id st.active
-      closed := closedRec :: st.closed }
-  have hStep : tabStep H payeeSigVerify st (.expireReclaim a.spec.id era) = some st' := by
-    dsimp only [tabStep]
+  have h1 : tabStep H payeeSigVerify st (.advanceEra (st.era + a.spec.claimDeadline + 1)) =
+      some { st with era := st.era + a.spec.claimDeadline + 1 } :=
+    ite_eq_left (by omega)
+  have h2 : tabStep H payeeSigVerify { st with era := st.era + a.spec.claimDeadline + 1 }
+      (.initiateReclaim a.spec.id) =
+      some { st with
+        era := st.era + a.spec.claimDeadline + 1
+        active := updateById (fun x => x.spec.id) a.spec.id
+          (setReclaim (st.era + a.spec.claimDeadline + 1)) st.active } := by
+    show (findById (fun x => x.spec.id) a.spec.id st.active).bind _ = _
     rw [hFind]
-    simp only [hPast, ↓reduceIte]
-    rfl
-  have hInv' := tab_step_preserves_invariant H payeeSigVerify hInv hStep
-  have hSumRem : lockedBudget st' + a.spec.cap = lockedBudget st :=
-    sumBy_removeById (fun x => x.spec.id) (fun x => x.spec.cap) a.spec.id st.active a hFind
-  have hAvail : st'.availableBudget = st.availableBudget + (a.spec.cap - claimed) := by
-    unfold TabState.availableBudget
-    have hBound := hInv.budgetBound
-    have hStSettled : st'.settledSpent = st.settledSpent + claimed := rfl
-    have hStTotal : st'.totalBudget = st.totalBudget := rfl
+    exact ite_eq_left ⟨by show a.spec.claimDeadline < st.era + a.spec.claimDeadline + 1; omega, hNone⟩
+  have hFind3 : findById (fun x => x.spec.id) a.spec.id
+      (updateById (fun x => x.spec.id) a.spec.id (setReclaim (st.era + a.spec.claimDeadline + 1)) st.active) =
+      some (setReclaim (st.era + a.spec.claimDeadline + 1) a) :=
+    findById_updateById_self (fun x => x.spec.id) a.spec.id (setReclaim (st.era + a.spec.claimDeadline + 1))
+      (fun _ => rfl) st.active hFind
+  have h3 : tabStep H payeeSigVerify
+      { st with
+        era := st.era + a.spec.claimDeadline + 1
+        active := updateById (fun x => x.spec.id) a.spec.id
+          (setReclaim (st.era + a.spec.claimDeadline + 1)) st.active }
+      (.advanceEra (st.era + a.spec.claimDeadline + 1 + minClaimGrace)) =
+      some { st with
+        era := st.era + a.spec.claimDeadline + 1 + minClaimGrace
+        active := updateById (fun x => x.spec.id) a.spec.id
+          (setReclaim (st.era + a.spec.claimDeadline + 1)) st.active } :=
+    ite_eq_left (Nat.le_add_right _ _)
+  have h4 : tabStep H payeeSigVerify
+      { st with
+        era := st.era + a.spec.claimDeadline + 1 + minClaimGrace
+        active := updateById (fun x => x.spec.id) a.spec.id
+          (setReclaim (st.era + a.spec.claimDeadline + 1)) st.active }
+      (.finalizeReclaim a.spec.id) =
+      some (TabState.closeWith
+        { st with
+          era := st.era + a.spec.claimDeadline + 1 + minClaimGrace
+          active := updateById (fun x => x.spec.id) a.spec.id
+            (setReclaim (st.era + a.spec.claimDeadline + 1)) st.active }
+        (setReclaim (st.era + a.spec.claimDeadline + 1) a)
+        (setReclaim (st.era + a.spec.claimDeadline + 1) a).highestClaimedTick .expiredReclaim) := by
+    show (findById (fun x => x.spec.id) a.spec.id
+      (updateById (fun x => x.spec.id) a.spec.id (setReclaim (st.era + a.spec.claimDeadline + 1)) st.active)).bind _ = _
+    rw [hFind3]
+    exact ite_eq_left ⟨by show a.spec.claimDeadline < st.era + a.spec.claimDeadline + 1 + minClaimGrace; omega,
+      Nat.le_refl _⟩
+  have hI1 := tab_step_preserves_invariant H payeeSigVerify hInv h1
+  have hI2 := tab_step_preserves_invariant H payeeSigVerify hI1 h2
+  have hI3 := tab_step_preserves_invariant H payeeSigVerify hI2 h3
+  have hI4 := tab_step_preserves_invariant H payeeSigVerify hI3 h4
+  refine ⟨_, ?_, hI4, mul_le_cap a.spec (hInv.activeWf a hMem).1, rfl, rfl, fun a' ha' => ?_⟩
+  · simp only [runTrace, h1, h2, h3, h4]
+  · exact mem_removeById_ne (fun x : ActiveAllowance D => x.spec.id) a.spec.id _ hI3.activeUnique ha'
+
+/-- **Sub-tab reclaim composes with the child escrow (`sub_tab_reclaim_after_child_run_succeeds`)**:
+    whatever trace the child escrow of sub-tab `s` ran from `TabState.init s.budget s.eraExpiry`,
+    its total payout is at most `s.budget`, so after `eraExpiry + claimGrace` the parent's reclaim
+    at that payout succeeds, preserves the invariant, and returns `budget - childPaid`. -/
+theorem sub_tab_reclaim_after_child_run_succeeds {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (st : TabState D) (s : SubTabSpec)
+    (hInv : TabInvariant H st)
+    (hMem : s ∈ st.subTabs)
+    (hLate : s.eraExpiry + s.claimGrace < st.era)
+    (childActs : List (TabAction D Sig)) (child : TabState D)
+    (hChild : runTrace H payeeSigVerify (TabState.init s.budget s.eraExpiry) childActs = some child) :
+    ∃ st' : TabState D,
+      tabStep H payeeSigVerify st (.reclaimSubTab s.id child.settledSpent) = some st' ∧
+      TabInvariant H st' ∧
+      st'.settledSpent = st.settledSpent + child.settledSpent ∧
+      st'.released = st.released + (s.budget - child.settledSpent) := by
+  have hPaid : child.settledSpent ≤ s.budget := by
+    have h := (tab_conservation_invariant H payeeSigVerify s.budget s.eraExpiry childActs child hChild).2.1
     omega
-  refine ⟨st', hStep, hInv', hClaimedLe, hAvail, fun a' ha' =>
-    mem_removeById_ne (fun x => x.spec.id) a.spec.id st.active hInv.activeUnique ha'⟩
+  have hFind : findById (fun x => x.id) s.id st.subTabs = some s :=
+    findById_of_mem (fun x => x.id) st.subTabs hInv.subUnique hMem
+  have hStep : tabStep H payeeSigVerify st (.reclaimSubTab s.id child.settledSpent) =
+      some { st with
+        settledSpent := st.settledSpent + child.settledSpent
+        released := st.released + (s.budget - child.settledSpent)
+        subTabs := removeById (fun x => x.id) s.id st.subTabs
+        closedSubTabs :=
+          ⟨s, child.settledSpent, s.budget - child.settledSpent⟩ :: st.closedSubTabs } := by
+    show (findById (fun x => x.id) s.id st.subTabs).bind _ = _
+    rw [hFind]
+    exact ite_eq_left ⟨hLate, hPaid⟩
+  exact ⟨_, hStep, tab_step_preserves_invariant H payeeSigVerify hInv hStep, rfl, rfl⟩
 
-/-! ## 7. Negative Separation Tooth: Unilateral Worker Stitch Breaks Spend Conservation -/
+/-! ## 10. Negative Separation Teeth -/
 
-/-- Broken variant of `tabStep` where `earlyCloseWithPayeeSig` mistakenly checks the **worker's**
-    signature (`workerSigVerify a.spec.worker ...`) instead of the bound payee's signature. -/
-def insecureWorkerStitchStep {D Sig : Type} [DecidableEq D]
-    (H : D → D)
-    (workerSigVerify : Nat → Nat → Nat → D → Sig → Bool)
-    (st : TabState D) : TabAction D Sig → Option (TabState D)
-  | .earlyCloseWithPayeeSig aid finalTick finalPreimage eraNow sig =>
-    match findById (fun a => a.spec.id) aid st.active with
-    | none => none
-    | some a =>
-      if eraNow ≤ a.spec.claimDeadline ∧
-          a.highestClaimedTick ≤ finalTick ∧
-          finalTick ≤ a.spec.maxTicks ∧
-          iterHash H finalTick finalPreimage = a.spec.payRoot ∧
-          workerSigVerify a.spec.worker aid finalTick finalPreimage sig = true then
-        let payout := finalTick * a.spec.unitPrice
-        let slack := a.spec.cap - payout
-        let closedRec : ClosedAllowance D :=
-          { spec := a.spec
-            finalTick := finalTick
-            payout := payout
-            slackReclaimed := slack
-            reason := .earlyPayeeSigned }
-        some
-          { st with
-            settledSpent := st.settledSpent + payout
-            active := removeById (fun x => x.spec.id) aid st.active
-            closed := closedRec :: st.closed }
-      else
-        none
-  | act => tabStep H workerSigVerify st act
-
-/-- Concrete signature model for the negative separation tooth: a signature carries `(signer, aid, ft)`
-    and verifies iff `signer = expectedParty` and the bound fields match. -/
+/-- Concrete signature model: a signature `(signer, aid, finalTick)` verifies iff it names the
+    expected party and the bound fields. -/
 def demoSigVerify (expectedParty aid finalTick : Nat) (_preimage : Nat)
     (sig : Nat × Nat × Nat) : Bool :=
   decide (sig.1 = expectedParty ∧ sig.2.1 = aid ∧ sig.2.2 = finalTick)
 
-/-- Simple concrete hash step `H(x) = x + 1` for the explicit 4-step counterexample trace. -/
+/-- Concrete hash step `H(x) = x + 1`. -/
 def demoHash (x : Nat) : Nat := x + 1
 
-/-- **Negative Separation Tooth (`unilateral_worker_stitch_breaks_conservation`)**:
-    Explicit 4-step trace proving that if `EarlyClose` trusts the worker's signature alone
-    without the payee's co-signature:
-    - Step 1: `Tab` (`totalBudget = cap = 100`) grants allowance `0` (`cap = 100`) to `W₁` for `payee₁`.
-    - Step 2: Malicious `W₁` spends all `10` ticks (`cap = 100`) off-chain at `payee₁`, giving
-      `payee₁` a cryptographically valid PayWord voucher (`iterHash demoHash 10 0 = payRoot₁`).
-    - Step 3: Malicious `W₁` unilaterally signs `EarlyClose(aid = 0, finalTick = 0)` with its own
-      key; `insecureWorkerStitchStep` accepts it and restores `availableBudget = 100`!
-    - Step 4: `Tab` re-grants allowance `1` (`cap = 100`) to `W₂` for `payee₂`, who spends all
-      `10` ticks (`cap = 100`) at `payee₂` (`iterHash demoHash 10 100 = payRoot₂`).
-    Result: `payee₁` and `payee₂` hold two distinct, cryptographically valid vouchers totaling
-    `2 * cap = 200 > 100 = totalBudget`, breaking spend conservation!
-    Meanwhile, under the real `tabStep` requiring `payee₁`'s signature, Step 3 is rejected (`none`). -/
-theorem unilateral_worker_stitch_breaks_conservation :
-    ∃ (st1 st2 st3 : TabState Nat) (a1 a2 : ActiveAllowance Nat),
-      -- Step 1: Grant cap = 100 to W1 (101) for payee 1 (allowance id 0)
-      insecureWorkerStitchStep demoHash demoSigVerify (TabState.init 100 50)
-          (.grant 1 101 10 10 30 5 (iterHash demoHash 10 0) 1) = some st1 ∧
-      a1 ∈ st1.active ∧ a1.spec.id = 0 ∧ a1.spec.payee = 1 ∧ a1.spec.cap = 100 ∧
-      -- Step 2: W1 delivers valid full-cap PayWord voucher (10 ticks = 100) to payee 1
-      iterHash demoHash 10 0 = a1.spec.payRoot ∧
-      -- Step 3 (broken): Worker-only unilateral stitch finalTick=0 succeeds and frees cap = 100 back to Tab
-      insecureWorkerStitchStep demoHash demoSigVerify st1
-          (.earlyCloseWithPayeeSig 0 0 (iterHash demoHash 10 0) 2 (101, 0, 0)) = some st2 ∧
-      st2.availableBudget = 100 ∧
-      -- Step 3 (real): Real tabStep requiring payee 1's signature REJECTS worker 1's unilateral stitch
-      tabStep demoHash demoSigVerify st1
-          (.earlyCloseWithPayeeSig 0 0 (iterHash demoHash 10 0) 2 (101, 0, 0)) = none ∧
-      -- Step 4: Tab re-grants cap = 100 to W2 (102) for payee 2 (allowance id 1), who delivers valid full-cap voucher
-      insecureWorkerStitchStep demoHash demoSigVerify st2
-          (.grant 2 102 10 10 30 5 (iterHash demoHash 10 100) 3) = some st3 ∧
-      a2 ∈ st3.active ∧ a2.spec.id = 1 ∧ a2.spec.payee = 2 ∧ a2.spec.cap = 100 ∧
-      a1.spec.id ≠ a2.spec.id ∧
-      iterHash demoHash 10 100 = a2.spec.payRoot ∧
-      -- Conservation broken: combined valid payee claims = 2 * cap > cap = totalBudget!
-      10 * a1.spec.unitPrice + 10 * a2.spec.unitPrice = 2 * 100 ∧
-      2 * 100 > st3.totalBudget := by
-  let payRoot1 := iterHash demoHash 10 0
-  let payRoot2 := iterHash demoHash 10 100
-  let spec1 : AllowanceSpec Nat :=
-    { id := 0, payee := 1, worker := 101, unitPrice := 10, maxTicks := 10,
-      eraTtl := 30, claimGrace := 5, payRoot := payRoot1 }
-  let a1 : ActiveAllowance Nat :=
-    { spec := spec1, highestClaimedTick := 0, highestClaimedPreimage := payRoot1 }
-  let c1 : ClosedAllowance Nat :=
-    { spec := spec1, finalTick := 0, payout := 0, slackReclaimed := 100,
-      reason := .earlyPayeeSigned }
-  let spec2 : AllowanceSpec Nat :=
-    { id := 1, payee := 2, worker := 102, unitPrice := 10, maxTicks := 10,
-      eraTtl := 30, claimGrace := 5, payRoot := payRoot2 }
-  let a2 : ActiveAllowance Nat :=
-    { spec := spec2, highestClaimedTick := 0, highestClaimedPreimage := payRoot2 }
-  let st1 : TabState Nat :=
-    { totalBudget := 100, eraExpiry := 50, settledSpent := 0, active := [a1], closed := [], nextId := 1 }
-  let st2 : TabState Nat :=
-    { totalBudget := 100, eraExpiry := 50, settledSpent := 0, active := [], closed := [c1], nextId := 1 }
-  let st3 : TabState Nat :=
-    { totalBudget := 100, eraExpiry := 50, settledSpent := 0, active := [a2], closed := [c1], nextId := 2 }
-  exact ⟨st1, st2, st3, a1, a2,
-    by decide, List.Mem.head _, rfl, rfl, rfl,
-    rfl,
-    by decide, rfl,
-    by decide,
-    by decide, List.Mem.head _, rfl, rfl, rfl,
-    by decide, rfl,
-    by decide, by decide⟩
+/-- Broken escrow whose cooperative close checks the **worker's** signature instead of the payee's. -/
+def insecureWorkerSignedCloseStep {D Sig : Type} [DecidableEq D]
+    (H : D → D) (workerSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (st : TabState D) : TabAction D Sig → Option (TabState D)
+  | .cooperativeClose aid finalTick finalPreimage sig =>
+    (findById (fun a => a.spec.id) aid st.active).bind fun a =>
+      if a.highestClaimedTick ≤ finalTick ∧ finalTick ≤ a.spec.maxTicks ∧
+          iterHash H finalTick finalPreimage = a.spec.payRoot ∧
+          workerSigVerify a.spec.worker aid finalTick finalPreimage sig = true then
+        some (st.closeWith a finalTick .cooperativePayeeSigned)
+      else
+        none
+  | act => tabStep H workerSigVerify st act
+
+/-- Broken escrow whose reclaim is single-phase and trusts the caller's timing. -/
+def insecurePayerClockStep {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (st : TabState D) : TabAction D Sig → Option (TabState D)
+  | .finalizeReclaim aid =>
+    (findById (fun a => a.spec.id) aid st.active).bind fun a =>
+      some (st.closeWith a a.highestClaimedTick .expiredReclaim)
+  | act => tabStep H payeeSigVerify st act
+
+/-- Broken escrow that registers allowances without the interval-disjointness check. -/
+def insecureNoPartitionStep {D Sig : Type} [DecidableEq D]
+    (H : D → D) (payeeSigVerify : Nat → Nat → Nat → D → Sig → Bool)
+    (st : TabState D) : TabAction D Sig → Option (TabState D)
+  | .register payee worker unitPrice maxTicks eraTtl claimGrace offset payRoot =>
+    if st.era ≤ eraTtl ∧ eraTtl ≤ st.eraExpiry ∧ minClaimGrace ≤ claimGrace then
+      some
+        { st with
+          registry := ⟨offset, unitPrice * maxTicks⟩ :: st.registry
+          active :=
+            { spec := { id := st.nextId, payee := payee, worker := worker, unitPrice := unitPrice,
+                        maxTicks := maxTicks, eraTtl := eraTtl, claimGrace := claimGrace,
+                        offset := offset, payRoot := payRoot }
+              highestClaimedTick := 0
+              highestClaimedPreimage := payRoot
+              reclaimInit := none } :: st.active
+          nextId := st.nextId + 1 }
+    else
+      none
+  | act => tabStep H payeeSigVerify st act
+
+/-- Allowance `0`: payee `1`, worker `101`, 10 ticks at 10, `eraTtl = 30`, grace `5`, offset `0`. -/
+def demoSpec₁ : AllowanceSpec Nat :=
+  { id := 0, payee := 1, worker := 101, unitPrice := 10, maxTicks := 10, eraTtl := 30,
+    claimGrace := 5, offset := 0, payRoot := iterHash demoHash 10 0 }
+
+def demoActive₁ : ActiveAllowance Nat :=
+  { spec := demoSpec₁, highestClaimedTick := 0, highestClaimedPreimage := iterHash demoHash 10 0,
+    reclaimInit := none }
+
+/-- Escrow of budget `100` after registering `demoSpec₁` at era `0`. -/
+def demoState₁ : TabState Nat :=
+  { totalBudget := 100, eraExpiry := 50, era := 0, settledSpent := 0, released := 0,
+    registry := [⟨0, 100⟩], active := [demoActive₁], closed := [], subTabs := [],
+    closedSubTabs := [], nextId := 1 }
+
+/-- The state after `demoActive₁` is closed paying `0` ticks. -/
+def demoZeroPaid (reason : CloseReason) : TabState Nat :=
+  { demoState₁ with
+    released := 100, active := [],
+    closed := [⟨demoSpec₁, 0, 0, 100, reason⟩] }
+
+/-- **Tooth: a worker-signed close underpays the payee (`unilateral_worker_stitch_underpays_payee`)**.
+    The payee of allowance `0` holds a valid 10-tick voucher (owed `100`), yet the worker alone
+    closes it at tick `0` under `insecureWorkerSignedCloseStep`, paying `0`; the real `tabStep`
+    rejects the same close. -/
+theorem unilateral_worker_stitch_underpays_payee :
+    ∃ (st₁ st₂ : TabState Nat) (a₁ : ActiveAllowance Nat),
+      insecureWorkerSignedCloseStep demoHash demoSigVerify (TabState.init 100 50)
+          (.register 1 101 10 10 30 5 0 (iterHash demoHash 10 0)) = some st₁ ∧
+      a₁ ∈ st₁.active ∧
+      iterHash demoHash 10 0 = a₁.spec.payRoot ∧ 10 ≤ a₁.spec.maxTicks ∧
+      insecureWorkerSignedCloseStep demoHash demoSigVerify st₁
+          (.cooperativeClose 0 0 (iterHash demoHash 10 0) (101, 0, 0)) = some st₂ ∧
+      (∃ c ∈ st₂.closed, c.spec = a₁.spec ∧ c.payout < 10 * a₁.spec.unitPrice) ∧
+      tabStep demoHash demoSigVerify st₁
+          (.cooperativeClose 0 0 (iterHash demoHash 10 0) (101, 0, 0)) = none :=
+  ⟨demoState₁, demoZeroPaid .cooperativePayeeSigned, demoActive₁,
+    by decide, List.Mem.head _, rfl, by decide, by decide,
+    ⟨_, List.Mem.head _, rfl, by decide⟩, by decide⟩
+
+/-- **Tooth: a payer-clocked single-phase reclaim steals the voucher
+    (`payer_clock_single_phase_reclaim_steals_voucher`)**. At era `0`, inside the claim grace
+    (`0 ≤ 35`), `insecurePayerClockStep` closes allowance `0` at its empty record, paying `0` to a
+    payee that holds a valid 10-tick voucher; the real `tabStep` refuses the finalization. -/
+theorem payer_clock_single_phase_reclaim_steals_voucher :
+    ∃ (st₂ : TabState Nat) (a₁ : ActiveAllowance Nat),
+      a₁ ∈ demoState₁.active ∧
+      demoState₁.era ≤ a₁.spec.claimDeadline ∧
+      iterHash demoHash 10 0 = a₁.spec.payRoot ∧ 10 ≤ a₁.spec.maxTicks ∧
+      insecurePayerClockStep demoHash demoSigVerify demoState₁ (.finalizeReclaim 0) = some st₂ ∧
+      (∃ c ∈ st₂.closed, c.spec = a₁.spec ∧ c.payout < 10 * a₁.spec.unitPrice) ∧
+      tabStep demoHash demoSigVerify demoState₁ (.finalizeReclaim 0) = none :=
+  ⟨demoZeroPaid .expiredReclaim, demoActive₁, List.Mem.head _, by decide, rfl, by decide, by decide,
+    ⟨_, List.Mem.head _, rfl, by decide⟩, by decide⟩
+
+/-- Two full-budget siblings registered over the same interval `[0, 100)`. -/
+def demoOvercommitted : TabState Nat :=
+  { totalBudget := 100, eraExpiry := 50, era := 0, settledSpent := 0, released := 0,
+    registry := [⟨0, 100⟩, ⟨0, 100⟩],
+    active :=
+      [⟨⟨1, 2, 102, 10, 10, 30, 5, 0, 9⟩, 0, 9, none⟩,
+       ⟨{ demoSpec₁ with payRoot := 7 }, 0, 7, none⟩],
+    closed := [], subTabs := [], closedSubTabs := [], nextId := 2 }
+
+/-- Escrow after the first sibling only. -/
+def demoFirstSibling : TabState Nat :=
+  { demoState₁ with
+    active := [⟨{ demoSpec₁ with payRoot := 7 }, 0, 7, none⟩] }
+
+/-- **Tooth: without the partition check siblings overcommit (`overlapping_sibling_grants_overcommit`)**.
+    `insecureNoPartitionStep` registers two full-budget allowances for different payees over the
+    same interval: the registry covers `200 > 100`, is not pairwise disjoint, and locks `200`;
+    the real `tabStep` rejects the second registration. -/
+theorem overlapping_sibling_grants_overcommit :
+    ∃ st₁ st₂ : TabState Nat,
+      insecureNoPartitionStep (Sig := Nat × Nat × Nat) demoHash demoSigVerify (TabState.init 100 50)
+          (.register 1 101 10 10 30 5 0 7) = some st₁ ∧
+      insecureNoPartitionStep (Sig := Nat × Nat × Nat) demoHash demoSigVerify st₁
+          (.register 2 102 10 10 30 5 0 9) = some st₂ ∧
+      totalLen st₂.registry = 200 ∧
+      st₂.totalBudget < totalLen st₂.registry ∧
+      st₂.totalBudget < lockedBudget st₂ ∧
+      ¬ PairwiseDisjoint st₂.registry ∧
+      tabStep (Sig := Nat × Nat × Nat) demoHash demoSigVerify st₁
+          (.register 2 102 10 10 30 5 0 9) = none := by
+  refine ⟨demoFirstSibling, demoOvercommitted, by decide, by decide, by decide, by decide, by decide,
+    fun h => ?_, by decide⟩
+  exact (by decide : ¬ Interval.Disjoint ⟨0, 100⟩ ⟨0, 100⟩) (h.1 ⟨0, 100⟩ (List.Mem.head _))
 
 end Qsag.Cred.TabAllowance
 end
 
 #verify_kernel Qsag.Cred.TabAllowance.payword_chain_trichotomy
-#verify_kernel Qsag.Cred.TabAllowance.payword_chain_sound_or_collision
-#verify_kernel Qsag.Cred.TabAllowance.payword_chain_k_le_or_collision
 #verify_kernel Qsag.Cred.TabAllowance.payword_distinct_preimages_collision
 
 #verify_constructive Qsag.Cred.TabAllowance.payword_incremental_sound
+#verify_constructive Qsag.Cred.TabAllowance.disjoint_budget_intervals_prevent_cross_payee_overcommit
 #verify_constructive Qsag.Cred.TabAllowance.tab_step_preserves_invariant
 #verify_constructive Qsag.Cred.TabAllowance.tab_conservation_invariant
 #verify_constructive Qsag.Cred.TabAllowance.total_payee_payout_le_total_budget
+#verify_constructive Qsag.Cred.TabAllowance.sibling_equivocation_rejected
+#verify_constructive Qsag.Cred.TabAllowance.escrow_registry_never_overcommits
 #verify_constructive Qsag.Cred.TabAllowance.honest_payee_never_underpaid
+#verify_constructive Qsag.Cred.TabAllowance.malicious_payer_cannot_steal_within_grace
+#verify_constructive Qsag.Cred.TabAllowance.finalize_reclaim_requires_public_challenge_window
 #verify_constructive Qsag.Cred.TabAllowance.crashed_worker_lockup_bounded
-#verify_constructive Qsag.Cred.TabAllowance.unilateral_worker_stitch_breaks_conservation
+#verify_constructive Qsag.Cred.TabAllowance.sub_tab_reclaim_after_child_run_succeeds
+#verify_constructive Qsag.Cred.TabAllowance.unilateral_worker_stitch_underpays_payee
+#verify_constructive Qsag.Cred.TabAllowance.payer_clock_single_phase_reclaim_steals_voucher
+#verify_constructive Qsag.Cred.TabAllowance.overlapping_sibling_grants_overcommit
 
+#tooth_pair Qsag.Cred.TabAllowance.honest_payee_never_underpaid vs
+  Qsag.Cred.TabAllowance.unilateral_worker_stitch_underpays_payee
+#tooth_pair Qsag.Cred.TabAllowance.malicious_payer_cannot_steal_within_grace vs
+  Qsag.Cred.TabAllowance.payer_clock_single_phase_reclaim_steals_voucher
+#tooth_pair Qsag.Cred.TabAllowance.disjoint_budget_intervals_prevent_cross_payee_overcommit vs
+  Qsag.Cred.TabAllowance.overlapping_sibling_grants_overcommit
 #tooth_pair Qsag.Cred.TabAllowance.tab_conservation_invariant vs
-  Qsag.Cred.TabAllowance.unilateral_worker_stitch_breaks_conservation
+  Qsag.Cred.TabAllowance.overlapping_sibling_grants_overcommit

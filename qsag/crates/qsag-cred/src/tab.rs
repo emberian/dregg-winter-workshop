@@ -1,29 +1,45 @@
 #![deny(warnings)]
 #![forbid(unsafe_code)]
 
-//! Post-quantum rolling [`Tab`] and [`Allowance`] payment channels for agent swarms.
+//! Post-quantum rolling [`Tab`] and [`Allowance`] payment channels for agent swarms, settled by a
+//! neutral [`TabEscrowState`] adjudicator.
 //!
-//! Replaces single-leaf one-time delegation with fan-out-safe post-quantum authentication,
-//! linear budget conservation, single-permutation `TurboSHAKE256` PayWord micro-streaming,
-//! collusion-proof early slack reclaim ([`EarlyCloseReceipt`]), and bounded-TTL expiry
-//! reclaim for crashed or silent workers.
+//! # Roles
+//! - **[`Tab`]** is the payer-side *issuer*. It allocates disjoint budget intervals, signs
+//!   [`SignedAllowance`]s, [`SignedSubTabGrant`]s and rolled leases. It has **no settlement
+//!   authority**: it cannot pay, reclaim, or drop a voucher.
+//! - **[`TabEscrowState`]** is the neutral settlement state machine (the escrow-note predicate).
+//!   It holds the funds, reads time only from its consensus clock ([`TabEscrowState::advance_era`]),
+//!   registers allowances permissionlessly (first registration of a budget interval wins), accepts
+//!   payee vouchers and payee-signed cooperative closes for as long as an allowance is open, and
+//!   only reclaims an allowance through a two-phase expiry: [`TabEscrowState::initiate_expiry_reclaim`]
+//!   after `era_ttl + claim_grace`, then [`TabEscrowState::finalize_expiry_reclaim`] no earlier than
+//!   `MIN_CLAIM_GRACE_ERAS` eras after the publicly visible initiation, during which the payee can
+//!   still land its voucher.
 //!
-//! # Cryptographic Primitives (Zero Ed25519, Zero Poseidon2)
-//! 1. **64-Slot PRF-Seeded `[HKKTW26]` Constant-Sum `WOTS+C` Fan-Out Mini-Tree
-//!    ([`TabAuthorityKey`]):** A 32-byte master seed deterministically derives 64 disjoint
-//!    one-time `WOTS+C` (`v = 128`, `w = 4`, target sum `192`, verified by
-//!    `qsag_verified::verified_wotsc256_*`) leaves under one 32-byte `authority_pk`,
-//!    backed by a `used_slots: u64` bitmap so one-time key reuse is structurally prevented.
-//!    Arbitrary tree chaining is supported via [`SignedSubTabGrant`].
-//! 2. **Stateless NIST FIPS 204 `ML-DSA-44` ([`MlDsaAuthorityKey`]):** Reuses
-//!    [`crate::fips204_ntt`] for unbounded stateless fan-out and payee/worker signing.
-//! 3. **`TurboSHAKE256` (`Keccak-p[1600, 12]`) PayWord Micro-Stream:** Each sequential
-//!    micropayment tick `k = 1..=max_ticks` reveals `preimage_k = H^{max_ticks - k}(pay_seed)`
-//!    and verifies in one single-block 12-round permutation (`H(preimage_k) == last_hash`),
-//!    domain-bound to `(tab_id, allowance_id)`.
+//! # Budget partitions (cross-payee double-spend)
+//! Every allowance and sub-tab carries an escrow-committed interval
+//! `[budget_offset, budget_offset + size) ⊆ [0, escrow budget)`. The escrow keeps an append-only
+//! interval registry and rejects any registration that overlaps an earlier one, so the sum of all
+//! registered caps never exceeds the escrow budget no matter how many sibling allowances a
+//! stateless signer emits. A payee verifies the signature and interval containment offline and
+//! registers (or observes the registration of) its allowance before serving one tick; two
+//! principal-signed allowances with overlapping intervals are equivocation evidence that slashes
+//! the escrow's `slashing_reserve` ([`TabEscrowState::slash_equivocation`]).
+//!
+//! # Cryptographic primitives (no Ed25519, no Poseidon2)
+//! 1. **Two-level `[HKKTW26]` constant-sum `WOTS+C` hypertree ([`TabAuthorityKey`]):** a top tree
+//!    of 64 one-time leaves certifies 64 subtrees of 64 one-time leaves each (4,096 signatures per
+//!    32-byte `authority_pk`). Top leaf `j` only ever signs the fixed public key of subtree `j`, so
+//!    re-deriving that certificate is the identical deterministic signature. Subtree slots are
+//!    reserved through a durable [`WotsSlotStore`] **before** any chain node is released.
+//! 2. **Stateless NIST FIPS 204 `ML-DSA-44` ([`MlDsaAuthorityKey`])** via [`crate::fips204_ntt`].
+//! 3. **`TurboSHAKE256` (`Keccak-p[1600, 12]`) PayWord micro-stream:** tick `k` reveals
+//!    `H^{max_ticks - k}(pay_seed)` domain-bound to `(tab_id, payword_domain)`; payee-side
+//!    verification is capped at [`TickVerifyLimits::max_step_ticks`] hashes per message.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -39,29 +55,38 @@ use crate::fips204_ntt::{
 // Constants & Domain Separators
 // ============================================================================
 
-/// Canonical 8-byte wire magic for serialized [`Tab`] snapshots (`"DTAB0001"`).
-pub const TAB_WIRE_MAGIC: [u8; 8] = *b"DTAB0001";
+/// Canonical 8-byte wire magic for serialized payer-side [`Tab`] issuer snapshots.
+pub const TAB_WIRE_MAGIC: [u8; 8] = *b"DTAB0002";
 
-/// Canonical 8-byte wire magic for serialized [`SignedAllowance`] grants (`"DALW0001"`).
-pub const ALLOWANCE_WIRE_MAGIC: [u8; 8] = *b"DALW0001";
+/// Canonical 8-byte wire magic for serialized [`SignedAllowance`] grants.
+pub const ALLOWANCE_WIRE_MAGIC: [u8; 8] = *b"DALW0002";
 
-/// Canonical 8-byte wire magic for serialized [`AllowanceTick`] messages (`"DTIK0001"`).
+/// Canonical 8-byte wire magic for serialized [`AllowanceTick`] messages.
 pub const TICK_WIRE_MAGIC: [u8; 8] = *b"DTIK0001";
 
-/// Canonical 8-byte wire magic for serialized [`PayeeVoucher`] claims (`"DVCH0001"`).
+/// Canonical 8-byte wire magic for serialized [`PayeeVoucher`] claims.
 pub const VOUCHER_WIRE_MAGIC: [u8; 8] = *b"DVCH0001";
 
-/// Canonical 8-byte wire magic for serialized [`EarlyCloseReceipt`]s (`"DECR0001"`).
-pub const EARLY_CLOSE_WIRE_MAGIC: [u8; 8] = *b"DECR0001";
+/// Canonical 8-byte wire magic for serialized [`EarlyCloseReceipt`]s.
+pub const EARLY_CLOSE_WIRE_MAGIC: [u8; 8] = *b"DECR0002";
 
-/// Canonical 8-byte wire magic for serialized [`SignedSubTabGrant`]s (`"DSUB0001"`).
-pub const SUBTAB_WIRE_MAGIC: [u8; 8] = *b"DSUB0001";
+/// Canonical 8-byte wire magic for serialized [`SignedSubTabGrant`]s.
+pub const SUBTAB_WIRE_MAGIC: [u8; 8] = *b"DSUB0002";
 
-/// Height of the 64-slot `WOTS+C` fan-out mini-tree (`2^6 = 64` disjoint one-time keys).
+/// Canonical 8-byte wire magic for serialized [`TabEscrowState`] snapshots.
+pub const ESCROW_WIRE_MAGIC: [u8; 8] = *b"DESC0001";
+
+/// Height of each 64-leaf `WOTS+C` tree in the two-level hypertree.
 pub const FANOUT_TREE_HEIGHT: usize = 6;
 
-/// Number of disjoint one-time `WOTS+C` signing slots per [`TabAuthorityKey`].
+/// One-time `WOTS+C` leaves per tree (top tree and every subtree).
 pub const FANOUT_SLOTS: usize = 1 << FANOUT_TREE_HEIGHT;
+
+/// Number of subtrees certified by the top tree.
+pub const FANOUT_SUBTREES: usize = FANOUT_SLOTS;
+
+/// Total one-time message signatures available under one [`TabAuthorityKey`] (`64 * 64`).
+pub const FANOUT_TOTAL_SIGNATURES: usize = FANOUT_SUBTREES * FANOUT_SLOTS;
 
 /// Number of base-4 chains in `[HKKTW26]` constant-sum `WOTS+C` (`v = 128`, sum `192`).
 pub const WOTS_C_CHAINS: usize = 128;
@@ -72,11 +97,29 @@ pub const WOTS_C_STEPS: u8 = 3;
 /// Maximum grind trials for finding a 256-bit digest whose 128 base-4 digits sum to 192.
 pub const WOTS_C_MAX_GRIND: u32 = 1 << 20;
 
-/// Maximum byte length of [`AllowanceScope::resource_prefix`].
+/// Maximum byte length of a resource prefix.
 pub const MAX_RESOURCE_PREFIX_LEN: usize = 256;
 
-/// Maximum entries accepted while decoding a [`Tab`] snapshot from untrusted wire bytes.
+/// Maximum number of tool names in a tool allowlist.
+pub const MAX_TOOLS: usize = 64;
+
+/// Maximum byte length of one tool name.
+pub const MAX_TOOL_NAME_LEN: usize = 64;
+
+/// Maximum entries accepted per map while decoding snapshots from untrusted wire bytes.
 pub const MAX_WIRE_ALLOWANCES: usize = 65_536;
+
+/// Maximum sub-tab nesting depth below a root escrow.
+pub const MAX_SUBTAB_DEPTH: u8 = 8;
+
+/// Minimum post-`era_ttl` claim grace and minimum challenge window after a reclaim initiation.
+pub const MIN_CLAIM_GRACE_ERAS: u64 = 1;
+
+/// Default cap on PayWord hashes a payee spends verifying one unauthenticated tick message.
+pub const DEFAULT_MAX_STEP_TICKS: u32 = 4_096;
+
+/// Upper bound on `max_ticks` of one allowance (bounds escrow-side voucher verification work).
+pub const MAX_ALLOWANCE_TICKS: u32 = 1 << 20;
 
 /// Checkpoint stride inside [`AllowancePayer`] for amortized $O(1)$ tick emission.
 const PAYER_CHECKPOINT_STRIDE: u32 = 64;
@@ -91,21 +134,29 @@ const TAG_WOTS_MERKLE: [u8; 8] = *b"DTABWMRK";
 const TAG_WOTS_PK: [u8; 8] = *b"DTABWPK1";
 
 /// Length-framed `cSHAKE256` domain customization tags.
-const DOM_WOTS_SKSEED: &[u8] = b"QSAG.TAB.WOTSC.SKSEED/v1";
-const DOM_WOTS_PKSEED: &[u8] = b"QSAG.TAB.WOTSC.PKSEED/v1";
+const DOM_WOTS_SKSEED: &[u8] = b"QSAG.TAB.WOTSC.SKSEED/v2";
+const DOM_WOTS_PKSEED: &[u8] = b"QSAG.TAB.WOTSC.PKSEED/v2";
 const DOM_WOTS_SIGN_MSG: &[u8] = b"QSAG.TAB.WOTSC.SIGN/v1";
+const DOM_WOTS_SUBTREE_CERT: &[u8] = b"QSAG.TAB.WOTSC.SUBTREE.CERT/v1";
+const DOM_WOTS_TREE_ID: &[u8] = b"QSAG.TAB.WOTSC.TREE.ID/v1";
 const DOM_MLDSA44_PARTY_ID: &[u8] = b"QSAG.TAB.MLDSA44.ID/v1";
-const DOM_ALLOWANCE_ID: &[u8] = b"QSAG.TAB.ALLOWANCE.ID/v1";
-const DOM_SUBTAB_ID: &[u8] = b"QSAG.TAB.SUBTAB.ID/v1";
+const DOM_TAB_ID: &[u8] = b"QSAG.TAB.ESCROW.ID/v1";
+const DOM_ALLOWANCE_ID: &[u8] = b"QSAG.TAB.ALLOWANCE.ID/v2";
+const DOM_PAYWORD_DOMAIN: &[u8] = b"QSAG.TAB.PAYWORD.DOMAIN/v1";
+const DOM_SUBTAB_ID: &[u8] = b"QSAG.TAB.SUBTAB.ID/v2";
 const DOM_TOOLS_DIGEST: &[u8] = b"QSAG.TAB.TOOLS/v1";
-const DOM_ALLOWANCE_GRANT: &[u8] = b"QSAG.TAB.GRANT.ALLOWANCE/v1";
-const DOM_SUBTAB_GRANT: &[u8] = b"QSAG.TAB.GRANT.SUBTAB/v1";
+const DOM_CEILING_DIGEST: &[u8] = b"QSAG.TAB.CEILING/v1";
+const DOM_ALLOWANCE_GRANT: &[u8] = b"QSAG.TAB.GRANT.ALLOWANCE/v2";
+const DOM_SUBTAB_GRANT: &[u8] = b"QSAG.TAB.GRANT.SUBTAB/v2";
 const DOM_EARLY_CLOSE_PAYEE: &[u8] = b"QSAG.TAB.EARLY_CLOSE.PAYEE/v1";
 const DOM_EARLY_CLOSE_WORKER: &[u8] = b"QSAG.TAB.EARLY_CLOSE.WORKER/v1";
+const DOM_PROGRESS_MILESTONE: &[u8] = b"QSAG.TAB.LEASE.PROGRESS/v1";
+const DOM_REVOCATION: &[u8] = b"QSAG.TAB.ESCROW.REVOKE/v1";
+const DOM_SUBTAB_RELEASE: &[u8] = b"QSAG.TAB.ESCROW.SUBTAB.RELEASE/v1";
 
 /// 32-byte canonical digest.
 pub type Digest32 = [u8; 32];
-/// 32-byte unique [`Tab`] identifier.
+/// 32-byte unique [`Tab`] / [`TabEscrowState`] identifier.
 pub type TabId = [u8; 32];
 /// 32-byte unique [`Allowance`] identifier.
 pub type AllowanceId = [u8; 32];
@@ -116,67 +167,99 @@ pub type PartyId = [u8; 32];
 // Errors
 // ============================================================================
 
-/// Errors returned by [`Tab`], [`Allowance`], PayWord streaming, PQ auth, or wire codecs.
+/// Errors returned by [`Tab`], [`TabEscrowState`], PayWord streaming, PQ auth, or wire codecs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabError {
-    /// All 64 one-time `WOTS+C` slots of a [`TabAuthorityKey`] have been consumed.
+    /// Every one-time `WOTS+C` slot of the requested tree (or of every subtree) is consumed.
     AuthoritySlotsExhausted,
-    /// Attempted to reuse an already-consumed one-time `WOTS+C` slot (`0..64`).
+    /// Attempted to reuse an already-reserved one-time `WOTS+C` slot.
     SlotAlreadyUsed(u8),
-    /// Requested `WOTS+C` slot index is `>= 64`.
+    /// Requested `WOTS+C` slot or subtree index is `>= 64`.
     InvalidSlot(u8),
+    /// The durable [`WotsSlotStore`] failed to persist or read a reservation.
+    SlotStoreFailure,
     /// Constant-sum `WOTS+C` grinding exhausted `WOTS_C_MAX_GRIND` without finding a sum-192 digest.
     WotsGrindExhausted,
     /// Deterministic `ML-DSA-44` signing failed.
     MlDsaSignFailed,
-    /// Signer verification key does not match the `Tab` principal key.
+    /// Signer verification key does not match the `Tab` / escrow principal key.
     PrincipalKeyMismatch,
-    /// `AllowanceScope` is invalid (zero `unit_price`, zero `max_ticks`, or oversized prefix).
+    /// Scope or ceiling is malformed (zero price/ticks, oversized prefix, non-canonical tools).
     InvalidScope,
-    /// Requested `era_ttl` exceeds parent `Tab::era_expiry`, is already expired, or `era_ttl + claim_grace` overflows.
+    /// Expiry ordering violated or an expiry sum overflows `u64`.
     InvalidExpiry,
-    /// Checked `u64` arithmetic overflow while computing caps, payouts, or totals.
+    /// `claim_grace < MIN_CLAIM_GRACE_ERAS`.
+    ClaimGraceTooShort,
+    /// Checked `u64` arithmetic overflow while computing caps, payouts, intervals, or totals.
     BudgetOverflow,
-    /// Granting this allowance or sub-tab would exceed `total_budget - settled_spent - locked_budget`.
+    /// The issuer's remaining unallocated budget interval cannot hold the requested size.
     InsufficientBudget,
-    /// Sequence counter exhausted or duplicate `AllowanceId` detected.
+    /// Budget interval leaves `[0, budget)` of its escrow (or delegation parent).
+    BudgetPartitionOutOfRange,
+    /// Budget interval overlaps an interval already registered in the escrow.
+    BudgetPartitionOverlap,
+    /// Sequence counter exhausted or duplicate allowance / sub-tab identifier.
     DuplicateAllowanceId,
-    /// Allowance ID does not exist in `Tab::active_allowances`.
+    /// Allowance ID is not open in the escrow.
     UnknownAllowance,
-    /// Allowance has already been closed (early-reclaimed or expired-reclaimed); replay refused.
+    /// Sub-tab ID is not open in the escrow.
+    UnknownSubTab,
+    /// The allowance is not registered in the escrow (exactly as signed).
+    NotRegistered,
+    /// Allowance has already been closed; replay refused.
     AllowanceAlreadyClosed,
-    /// Message `tab_id` does not match the target `Tab` or `Allowance`.
+    /// Message `tab_id` does not match the target escrow or allowance.
     TabIdMismatch,
-    /// Message `allowance_id` does not match the target `Allowance`.
+    /// Message `allowance_id` (or PayWord domain) does not match the target allowance.
     AllowanceIdMismatch,
     /// Tick index is `0` or exceeds `scope.max_ticks`.
     TickExceedsMax,
+    /// One tick message would require more than `max_step_ticks` PayWord hashes to verify.
+    TickStepTooLarge,
     /// Incoming PayWord tick is `<= highest_tick` (stale or replayed tick).
     StaleOrReplayTick,
     /// PayWord preimage does not hash to the expected root or previous verified hash.
     InvalidPaywordPreimage,
-    /// Allowance is expired at `era_now > scope.era_ttl`.
+    /// Allowance is expired at `era > scope.era_ttl`.
     AllowanceExpired,
-    /// Voucher or early-close receipt arrived after `era_ttl + claim_grace`.
-    ClaimWindowExpired,
-    /// Attempted `reclaim_expired` at or before `era_ttl + claim_grace`.
+    /// Consensus era supplied to the escrow moved backwards.
+    ConsensusEraRegression,
+    /// Expiry reclaim requested at or before `era_ttl + claim_grace` (or sub-tab expiry + grace).
     ExpiryGraceNotElapsed,
-    /// `EarlyCloseReceipt::final_tick` is below an already-verified voucher on the `Tab`.
+    /// Expiry reclaim already initiated for this allowance.
+    ReclaimAlreadyInitiated,
+    /// Expiry reclaim finalization requested without a prior initiation.
+    ReclaimNotInitiated,
+    /// Expiry reclaim finalization requested before the post-initiation challenge window closed.
+    ChallengeWindowOpen,
+    /// Cooperative close `final_tick` is below an already-settled voucher.
     FinalTickBelowClaimed,
-    /// Payee verification key does not match `allowance.scope.payee_id`.
+    /// Payee verification key does not match the expected payee identity.
     PayeeKeyMismatch,
     /// Worker verification key does not match `allowance.worker_id`.
     WorkerKeyMismatch,
-    /// Principal PQ signature on `SignedAllowance` or `SignedSubTabGrant` is invalid.
+    /// Principal PQ signature is invalid.
     InvalidPrincipalSignature,
     /// Payee PQ signature on `EarlyCloseReceipt` is invalid.
     InvalidPayeeSignature,
     /// Optional worker ack PQ signature on `EarlyCloseReceipt` is invalid.
     InvalidWorkerSignature,
-    /// Request does not satisfy the allowance's monotone resource/tool/payee caveats.
+    /// Request does not satisfy the allowance's resource / tool caveats.
     ScopeCaveatDenied,
     /// Sub-tab or delegation chain violates monotone budget, expiry, or scope attenuation.
     DelegationChainInvalid,
+    /// An identifier on the delegation chain is in the revocation set.
+    Revoked,
+    /// Rolling-lease progress milestone is missing, mis-bound, non-independent, or rejected.
+    ProgressCheckpointInvalid,
+    /// The previous lease has already been rolled once.
+    LeaseAlreadyRolled,
+    /// Rolling-lease request violates its [`RollingLeasePolicy`].
+    LeasePolicyViolation,
+    /// Sub-tab still has open allowances or open nested sub-tabs.
+    SubTabNotQuiescent,
+    /// Equivocation evidence is not two distinct overlapping principal-signed allowances.
+    EquivocationEvidenceInvalid,
     /// Canonical binary wire encoding is malformed, truncated, has trailing bytes, or violates invariants.
     MalformedWire,
 }
@@ -193,73 +276,47 @@ impl fmt::Display for TabError {
 
 #[inline]
 fn bytes32_to_u64x4(bytes: &[u8; 32]) -> [u64; 4] {
-    [
-        u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]),
-        u64::from_le_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]),
-        u64::from_le_bytes([
-            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-        ]),
-        u64::from_le_bytes([
-            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
-        ]),
-    ]
+    core::array::from_fn(|i| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&bytes[8 * i..8 * i + 8]);
+        u64::from_le_bytes(w)
+    })
 }
 
 #[inline]
 fn u64x4_to_bytes32(words: &[u64; 4]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    out[0..8].copy_from_slice(&words[0].to_le_bytes());
-    out[8..16].copy_from_slice(&words[1].to_le_bytes());
-    out[16..24].copy_from_slice(&words[2].to_le_bytes());
-    out[24..32].copy_from_slice(&words[3].to_le_bytes());
+    for (i, w) in words.iter().enumerate() {
+        out[8 * i..8 * i + 8].copy_from_slice(&w.to_le_bytes());
+    }
     out
 }
 
 /// One single-block `TurboSHAKE256` (`Keccak-p[1600, 12]`, `rate = 136`, domain sep `0x1F`)
-/// PayWord hash step domain-bound to `(tab_id, allowance_id)`:
-/// `H(x) = TurboSHAKE256("DTABPW01" || tab_id || allowance_id || x)[0..32]`.
-///
-/// The 104-byte preimage fits in one 136-byte rate block, so every step executes exactly
-/// one 12-round `Keccak-p[1600, 12]` permutation (~50 ns, zero heap allocations).
+/// PayWord hash step domain-bound to `(tab_id, chain_id)`:
+/// `H(x) = TurboSHAKE256("DTABPW01" || tab_id || chain_id || x)[0..32]`, where `chain_id` is the
+/// allowance's [`Allowance::payword_domain`].
 #[inline]
-pub fn payword_step(tab_id: &TabId, allowance_id: &AllowanceId, value: &Digest32) -> Digest32 {
-    payword_iterate(tab_id, allowance_id, *value, 1)
+pub fn payword_step(tab_id: &TabId, chain_id: &Digest32, value: &Digest32) -> Digest32 {
+    payword_iterate(tab_id, chain_id, *value, 1)
 }
 
-/// Evaluate `H^{steps}(start)` for the `(tab_id, allowance_id)`-bound `TurboSHAKE256` PayWord chain.
-pub fn payword_iterate(
-    tab_id: &TabId,
-    allowance_id: &AllowanceId,
-    start: Digest32,
-    steps: u32,
-) -> Digest32 {
+/// Evaluate `H^{steps}(start)` for the `(tab_id, chain_id)`-bound `TurboSHAKE256` PayWord chain.
+pub fn payword_iterate(tab_id: &TabId, chain_id: &Digest32, start: Digest32, steps: u32) -> Digest32 {
     if steps == 0 {
         return start;
     }
     let tag_w = u64::from_le_bytes(TAG_PAYWORD_STEP);
     let tab_w = bytes32_to_u64x4(tab_id);
-    let alw_w = bytes32_to_u64x4(allowance_id);
+    let chain_w = bytes32_to_u64x4(chain_id);
     let mut cur = bytes32_to_u64x4(&start);
     let mut st = [0u64; 25];
 
     for _ in 0..steps {
         st[0] = tag_w;
-        st[1] = tab_w[0];
-        st[2] = tab_w[1];
-        st[3] = tab_w[2];
-        st[4] = tab_w[3];
-        st[5] = alw_w[0];
-        st[6] = alw_w[1];
-        st[7] = alw_w[2];
-        st[8] = alw_w[3];
-        st[9] = cur[0];
-        st[10] = cur[1];
-        st[11] = cur[2];
-        st[12] = cur[3];
+        st[1..5].copy_from_slice(&tab_w);
+        st[5..9].copy_from_slice(&chain_w);
+        st[9..13].copy_from_slice(&cur);
         // Byte 104: TurboSHAKE256 default domain separator 0x1F; Byte 135: 0x80 rate pad.
         st[13] = 0x1Fu64;
         st[14] = 0;
@@ -284,6 +341,41 @@ pub fn tool_allowlist_digest(tools: &[&[u8]]) -> Digest32 {
     sorted.sort_unstable();
     sorted.dedup();
     cshake256_framed_32(DOM_TOOLS_DIGEST, &sorted)
+}
+
+/// Sort, deduplicate and bound-check a tool allowlist into canonical owned form.
+pub fn canonical_tool_allowlist(tools: &[&[u8]]) -> Result<Vec<Vec<u8>>, TabError> {
+    let mut sorted: Vec<&[u8]> = tools.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let out: Vec<Vec<u8>> = sorted.into_iter().map(<[u8]>::to_vec).collect();
+    validate_tool_list(&out)?;
+    Ok(out)
+}
+
+fn validate_tool_list(tools: &[Vec<u8>]) -> Result<(), TabError> {
+    if tools.len() > MAX_TOOLS {
+        return Err(TabError::InvalidScope);
+    }
+    for (i, t) in tools.iter().enumerate() {
+        if t.is_empty() || t.len() > MAX_TOOL_NAME_LEN {
+            return Err(TabError::InvalidScope);
+        }
+        if i > 0 && tools[i - 1] >= *t {
+            return Err(TabError::InvalidScope);
+        }
+    }
+    Ok(())
+}
+
+fn tool_list_digest(tools: &[Vec<u8>]) -> Digest32 {
+    let frames: Vec<&[u8]> = tools.iter().map(Vec::as_slice).collect();
+    cshake256_framed_32(DOM_TOOLS_DIGEST, &frames)
+}
+
+/// `child ⊆ parent` for canonical (strictly increasing) tool lists.
+fn sorted_subset(child: &[Vec<u8>], parent: &[Vec<u8>]) -> bool {
+    child.iter().all(|t| parent.binary_search(t).is_ok())
 }
 
 /// Single-block 4-way `SHAKE256` (`80 B` input, 8-byte aligned):
@@ -380,9 +472,9 @@ fn wots_leaf_hash(pk_seed: &[u8; 32], slot: u8, endpoints: &[[u8; 32]; WOTS_C_CH
     out
 }
 
-/// Bind `pk_seed` and the 64-leaf Merkle root into one compact 32-byte `authority_pk`.
+/// Bind `pk_seed` and a 64-leaf Merkle root into one compact 32-byte tree public key.
 #[inline]
-fn wots_authority_pk(pk_seed: &[u8; 32], merkle_root: &[u8; 32]) -> [u8; 32] {
+fn wots_tree_pk(pk_seed: &[u8; 32], merkle_root: &[u8; 32]) -> [u8; 32] {
     let mut sp = Shake256::new();
     sp.absorb(&TAG_WOTS_PK);
     sp.absorb(pk_seed);
@@ -397,6 +489,12 @@ fn wots_authority_pk(pk_seed: &[u8; 32], merkle_root: &[u8; 32]) -> [u8; 32] {
 #[inline]
 fn wots_signing_digest(domain: &[u8], msg_digest: &Digest32) -> Digest32 {
     cshake256_framed_32(DOM_WOTS_SIGN_MSG, &[domain, msg_digest])
+}
+
+/// Fixed message signed by top-tree leaf `subtree` to certify subtree public key `subtree_pk`.
+#[inline]
+fn subtree_cert_digest(subtree: u8, subtree_pk: &Digest32) -> Digest32 {
+    cshake256_framed_32(DOM_WOTS_SUBTREE_CERT, &[&[subtree], subtree_pk])
 }
 
 /// Compute all 128 chain nodes at `target_steps[c]` (`0..=3`) for one `slot` using 4-way SIMD Keccak.
@@ -485,11 +583,8 @@ fn wots_grind_digits(
     Err(TabError::WotsGrindExhausted)
 }
 
-/// Build all 7 levels (`64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1`) of the 64-slot Merkle tree.
-fn wots_build_merkle_tree(
-    pk_seed: &[u8; 32],
-    leaves: &[[u8; 32]; FANOUT_SLOTS],
-) -> Vec<Vec<[u8; 32]>> {
+/// Build all 7 levels (`64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1`) of a 64-leaf Merkle tree.
+fn wots_build_merkle_tree(pk_seed: &[u8; 32], leaves: &[[u8; 32]; FANOUT_SLOTS]) -> Vec<Vec<[u8; 32]>> {
     let mut levels = Vec::with_capacity(FANOUT_TREE_HEIGHT + 1);
     levels.push(leaves.to_vec());
     for h in 0..FANOUT_TREE_HEIGHT {
@@ -510,15 +605,171 @@ fn wots_build_merkle_tree(
 }
 
 // ============================================================================
-// Post-Quantum Authentication: 64-Slot WOTS+C Fan-Out Mini-Tree & ML-DSA-44
+// Durable One-Time Slot Reservation
 // ============================================================================
 
-/// Post-quantum signature scheme tag (`1` = 64-slot `WOTS+C`, `2` = FIPS 204 `ML-DSA-44`).
-/// Strictly excludes Ed25519 and Poseidon2.
+/// Durable reservation ledger for one-time `WOTS+C` slots, keyed by a 32-byte tree identifier.
+///
+/// Every implementation must make a reservation durable **before** returning it: a slot that
+/// was returned once must never be returned again, across crashes, restarts, `fork()`, or
+/// concurrent processes sharing the same store. [`TabAuthorityKey`] reserves through this trait
+/// before it releases any chain node.
+pub trait WotsSlotStore {
+    /// Durably reserve and return the lowest unreserved slot (`0..64`) of `tree_id`, or
+    /// [`TabError::AuthoritySlotsExhausted`] if all 64 are reserved.
+    fn reserve_next_slot(&mut self, tree_id: &Digest32) -> Result<u8, TabError>;
+    /// Durably reserve an explicit `slot` of `tree_id`.
+    fn reserve_slot(&mut self, tree_id: &Digest32, slot: u8) -> Result<(), TabError>;
+    /// Bitmap of reserved slots of `tree_id` (bit `s` set iff slot `s` is reserved).
+    fn used_slots(&self, tree_id: &Digest32) -> Result<u64, TabError>;
+}
+
+/// Volatile in-memory slot store for unit tests. It forgets every reservation when dropped, so it
+/// must never back a long-lived signing identity.
+#[cfg(any(test, feature = "volatile-slot-store"))]
+#[derive(Debug, Default)]
+pub struct InMemorySlotStore {
+    trees: BTreeMap<Digest32, u64>,
+}
+
+#[cfg(any(test, feature = "volatile-slot-store"))]
+impl WotsSlotStore for InMemorySlotStore {
+    fn reserve_next_slot(&mut self, tree_id: &Digest32) -> Result<u8, TabError> {
+        let used = self.trees.entry(*tree_id).or_insert(0);
+        let slot = used.trailing_ones();
+        if slot >= FANOUT_SLOTS as u32 {
+            return Err(TabError::AuthoritySlotsExhausted);
+        }
+        *used |= 1u64 << slot;
+        Ok(slot as u8)
+    }
+
+    fn reserve_slot(&mut self, tree_id: &Digest32, slot: u8) -> Result<(), TabError> {
+        if usize::from(slot) >= FANOUT_SLOTS {
+            return Err(TabError::InvalidSlot(slot));
+        }
+        let used = self.trees.entry(*tree_id).or_insert(0);
+        let bit = 1u64 << u32::from(slot);
+        if (*used & bit) != 0 {
+            return Err(TabError::SlotAlreadyUsed(slot));
+        }
+        *used |= bit;
+        Ok(())
+    }
+
+    fn used_slots(&self, tree_id: &Digest32) -> Result<u64, TabError> {
+        Ok(self.trees.get(tree_id).copied().unwrap_or(0))
+    }
+}
+
+/// Crash- and process-safe file-backed slot store.
+///
+/// Each reservation is one file `<dir>/<hex(tree_id)>/slot-NN` created with exclusive
+/// `create_new` (`O_EXCL`), then `fsync`ed together with its directory before the slot is
+/// returned. Two processes racing for one slot cannot both create the file, and a reservation
+/// that was returned survives power loss.
+#[cfg(any(test, feature = "std"))]
+#[derive(Debug, Clone)]
+pub struct FileSlotStore {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl FileSlotStore {
+    /// Open (creating if needed) a slot-store directory.
+    pub fn open(dir: impl Into<std::path::PathBuf>) -> Result<Self, TabError> {
+        let dir = dir.into();
+        std::fs::create_dir_all(&dir).map_err(|_| TabError::SlotStoreFailure)?;
+        Ok(Self { dir })
+    }
+
+    fn tree_dir(&self, tree_id: &Digest32) -> std::path::PathBuf {
+        let mut name = std::string::String::with_capacity(64);
+        for b in tree_id {
+            name.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
+            name.push(char::from(b"0123456789abcdef"[usize::from(b & 0xF)]));
+        }
+        self.dir.join(name)
+    }
+
+    fn sync_dir(path: &std::path::Path) -> Result<(), TabError> {
+        std::fs::File::open(path)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| TabError::SlotStoreFailure)
+    }
+}
+
+#[cfg(any(test, feature = "std"))]
+impl WotsSlotStore for FileSlotStore {
+    fn reserve_next_slot(&mut self, tree_id: &Digest32) -> Result<u8, TabError> {
+        for slot in 0..FANOUT_SLOTS as u8 {
+            match self.reserve_slot(tree_id, slot) {
+                Ok(()) => return Ok(slot),
+                Err(TabError::SlotAlreadyUsed(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(TabError::AuthoritySlotsExhausted)
+    }
+
+    fn reserve_slot(&mut self, tree_id: &Digest32, slot: u8) -> Result<(), TabError> {
+        use std::io::Write;
+        if usize::from(slot) >= FANOUT_SLOTS {
+            return Err(TabError::InvalidSlot(slot));
+        }
+        let tree_dir = self.tree_dir(tree_id);
+        std::fs::create_dir_all(&tree_dir).map_err(|_| TabError::SlotStoreFailure)?;
+        Self::sync_dir(&self.dir)?;
+        let path = tree_dir.join(std::format!("slot-{slot:02}"));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(TabError::SlotAlreadyUsed(slot));
+            }
+            Err(_) => return Err(TabError::SlotStoreFailure),
+        };
+        file.write_all(&[slot])
+            .and_then(|()| file.sync_all())
+            .map_err(|_| TabError::SlotStoreFailure)?;
+        Self::sync_dir(&tree_dir)
+    }
+
+    fn used_slots(&self, tree_id: &Digest32) -> Result<u64, TabError> {
+        let entries = match std::fs::read_dir(self.tree_dir(tree_id)) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(_) => return Err(TabError::SlotStoreFailure),
+        };
+        let mut used = 0u64;
+        for entry in entries {
+            let entry = entry.map_err(|_| TabError::SlotStoreFailure)?;
+            let name = entry.file_name();
+            let Some(idx) = name.to_str().and_then(|s| s.strip_prefix("slot-")) else {
+                continue;
+            };
+            let slot: u8 = idx.parse().map_err(|_| TabError::SlotStoreFailure)?;
+            if usize::from(slot) >= FANOUT_SLOTS {
+                return Err(TabError::SlotStoreFailure);
+            }
+            used |= 1u64 << u32::from(slot);
+        }
+        Ok(used)
+    }
+}
+
+// ============================================================================
+// Post-Quantum Authentication: WOTS+C Hypertree & ML-DSA-44
+// ============================================================================
+
+/// Post-quantum signature scheme tag (`1` = `WOTS+C` 64x64 hypertree, `2` = FIPS 204 `ML-DSA-44`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PqScheme {
-    /// 64-slot PRF-seeded pure-`SHAKE256` `[HKKTW26]` constant-sum `WOTS+C` fan-out mini-tree.
+    /// Two-level pure-`SHAKE256` `[HKKTW26]` constant-sum `WOTS+C` hypertree (64 x 64 leaves).
     WotsFanout64 = 1,
     /// Stateless NIST FIPS 204 `ML-DSA-44`.
     MlDsa44 = 2,
@@ -535,10 +786,10 @@ impl PqScheme {
     }
 }
 
-/// Public verification key for a post-quantum `Tab` principal, payee, or worker.
+/// Public verification key for a post-quantum principal, payee, worker, or progress verifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PqVerifierKey {
-    /// Compact 32-byte Merkle root binding `(pk_seed, merkle_root)` of a 64-slot `WOTS+C` tree.
+    /// Top-tree public key of a `WOTS+C` hypertree.
     WotsFanout64 { authority_pk: Digest32 },
     /// Standard NIST FIPS 204 `ML-DSA-44` encoded public key (`1,312` bytes).
     MlDsa44 { public_key: Vec<u8> },
@@ -561,8 +812,7 @@ impl PqVerifierKey {
         }
     }
 
-    /// Canonical 32-byte [`PartyId`] bound into `AllowanceScope::payee_id`, `principal_id`,
-    /// and `worker_id`.
+    /// Canonical 32-byte [`PartyId`].
     pub fn party_id(&self) -> PartyId {
         match self {
             Self::WotsFanout64 { authority_pk } => *authority_pk,
@@ -589,35 +839,43 @@ impl PqVerifierKey {
     }
 }
 
-/// One-time `WOTS+C` signature opened at `slot in 0..64` with its 6-sibling Merkle path.
+/// One-time `WOTS+C` signature opened at `slot in 0..64` of one tree with its Merkle path.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WotsFanoutSig {
-    /// Leaf index (`0..64`) inside the 64-slot fan-out mini-tree.
+pub struct WotsLeafSig {
+    /// Leaf index (`0..64`).
     pub slot: u8,
-    /// Public per-tree salt bound into `authority_pk = SHAKE256("DTABWPK1" || pk_seed || root)`.
+    /// Public per-tree salt bound into the tree public key.
     pub pk_seed: Digest32,
     /// Grind counter producing a 256-bit digest with constant base-4 digit sum `192`.
     pub grind_counter: u32,
     /// 128 revealed `WOTS+C` chain nodes.
     pub chains: Box<[[u8; 32]; WOTS_C_CHAINS]>,
-    /// Bottom-up 6-level Merkle authentication path (`levels[0..6]`).
+    /// Bottom-up 6-level Merkle authentication path.
     pub auth_path: [[u8; 32]; FANOUT_TREE_HEIGHT],
 }
 
-/// Post-quantum signature produced by [`TabAuthorityKey`] (`WotsFanout64`) or [`MlDsaAuthorityKey`].
+/// Hypertree signature: top leaf `subtree` certifies `subtree_pk`; `leaf` signs the message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WotsFanoutSig {
+    /// Subtree index (`0..64`), equal to `subtree_cert.slot`.
+    pub subtree: u8,
+    /// Public key of the signing subtree.
+    pub subtree_pk: Digest32,
+    /// Top-tree one-time signature over [`subtree_cert_digest`]`(subtree, subtree_pk)`.
+    pub subtree_cert: WotsLeafSig,
+    /// Subtree one-time signature over the message.
+    pub leaf: WotsLeafSig,
+}
+
+/// Post-quantum signature produced by [`TabAuthorityKey`] or [`MlDsaAuthorityKey`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PqSignature {
     WotsFanout64(WotsFanoutSig),
     MlDsa44(Vec<u8>),
 }
 
-/// Verify a [`WotsFanoutSig`] against a 32-byte `authority_pk`.
-pub fn verify_wots_fanout64(
-    authority_pk: &Digest32,
-    domain: &[u8],
-    msg_digest: &Digest32,
-    sig: &WotsFanoutSig,
-) -> bool {
+/// Verify one [`WotsLeafSig`] against a 32-byte tree public key.
+fn verify_wots_leaf(tree_pk: &Digest32, domain: &[u8], msg_digest: &Digest32, sig: &WotsLeafSig) -> bool {
     if usize::from(sig.slot) >= FANOUT_SLOTS {
         return false;
     }
@@ -630,7 +888,6 @@ pub fn verify_wots_fanout64(
     }
     let digits = qsag_verified::verified_wotsc256_extract_digits(&grind_hash);
 
-    // Complete each of the 128 base-4 chains from `digits[c]` to `WOTS_C_STEPS = 3`.
     let mut endpoints = [[0u8; 32]; WOTS_C_CHAINS];
     for c_idx in 0..WOTS_C_CHAINS {
         let d = digits[c_idx];
@@ -661,133 +918,69 @@ pub fn verify_wots_fanout64(
         idx >>= 1;
     }
 
-    let recovered_pk = wots_authority_pk(&sig.pk_seed, &cur);
-    ct_eq_bytes32(&recovered_pk, authority_pk)
+    let recovered_pk = wots_tree_pk(&sig.pk_seed, &cur);
+    ct_eq_bytes32(&recovered_pk, tree_pk)
 }
 
-/// Pure-`SHAKE256` 64-slot PRF-seeded `[HKKTW26]` constant-sum `WOTS+C` fan-out mini-tree signer.
-///
-/// Deliberately non-`Clone`: a 64-bit `used_slots` bitmap enforces that every forked worker
-/// `slot in 0..64` receives a provably disjoint one-time `WOTS+C` leaf key. Secret seeds are
-/// volatile-zeroized on `Drop`.
-pub struct TabAuthorityKey {
+/// Verify a [`WotsFanoutSig`] hypertree signature against a 32-byte `authority_pk`.
+pub fn verify_wots_fanout64(
+    authority_pk: &Digest32,
+    domain: &[u8],
+    msg_digest: &Digest32,
+    sig: &WotsFanoutSig,
+) -> bool {
+    if usize::from(sig.subtree) >= FANOUT_SUBTREES || sig.subtree_cert.slot != sig.subtree {
+        return false;
+    }
+    let cert_msg = subtree_cert_digest(sig.subtree, &sig.subtree_pk);
+    verify_wots_leaf(authority_pk, DOM_WOTS_SUBTREE_CERT, &cert_msg, &sig.subtree_cert)
+        && verify_wots_leaf(&sig.subtree_pk, domain, msg_digest, &sig.leaf)
+}
+
+/// One 64-leaf `WOTS+C` tree with secret seed (volatile-zeroized on drop).
+struct WotsTree {
     sk_seed: SecretBytes<32>,
     pk_seed: Digest32,
     merkle_levels: Vec<Vec<[u8; 32]>>,
-    authority_pk: Digest32,
-    used_slots: u64,
+    pk: Digest32,
 }
 
-impl fmt::Debug for TabAuthorityKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TabAuthorityKey")
-            .field("authority_pk", &self.authority_pk)
-            .field("used_slots_count", &self.used_slots.count_ones())
-            .field("sk_seed", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl TabAuthorityKey {
-    /// Deterministically derive all 64 disjoint one-time `WOTS+C` leaves and their 6-level
-    /// Merkle root from a 32-byte `master_seed`. `master_seed` is wiped immediately after
-    /// deriving `sk_seed` and `pk_seed`.
-    pub fn from_seed(master_seed: [u8; 32]) -> Self {
-        let mut master_seed = SecretBytes::new(master_seed);
-        let sk_seed = SecretBytes::new(cshake256_framed_32(DOM_WOTS_SKSEED, &[&master_seed.0]));
-        let pk_seed = cshake256_framed_32(DOM_WOTS_PKSEED, &[&master_seed.0]);
-        wipe_bytes(&mut master_seed.0);
-
+impl WotsTree {
+    /// Derive tree `(level, index)` from `master_seed` (`level 0` = top tree, `level 1` = subtree).
+    fn derive(master_seed: &[u8; 32], level: u8, index: u8) -> Self {
+        let label = [level, index];
+        let sk_seed = SecretBytes::new(cshake256_framed_32(DOM_WOTS_SKSEED, &[master_seed, &label]));
+        let pk_seed = cshake256_framed_32(DOM_WOTS_PKSEED, &[master_seed, &label]);
         let all_end = [WOTS_C_STEPS; WOTS_C_CHAINS];
         let mut leaves = [[0u8; 32]; FANOUT_SLOTS];
         for (slot, leaf) in leaves.iter_mut().enumerate() {
             let endpoints = wots_eval_slot_chains(&sk_seed.0, &pk_seed, slot as u8, &all_end);
             *leaf = wots_leaf_hash(&pk_seed, slot as u8, &endpoints);
         }
-
         let merkle_levels = wots_build_merkle_tree(&pk_seed, &leaves);
-        let merkle_root = merkle_levels[FANOUT_TREE_HEIGHT][0];
-        let authority_pk = wots_authority_pk(&pk_seed, &merkle_root);
-
+        let pk = wots_tree_pk(&pk_seed, &merkle_levels[FANOUT_TREE_HEIGHT][0]);
         Self {
             sk_seed,
             pk_seed,
             merkle_levels,
-            authority_pk,
-            used_slots: 0,
+            pk,
         }
     }
 
-    /// Compact 32-byte authority public key committing to `(pk_seed, merkle_root)`.
-    #[inline]
-    pub fn authority_pk(&self) -> Digest32 {
-        self.authority_pk
-    }
-
-    /// Underlying 32-byte Merkle root over the 64 `WOTS+C` leaf public keys.
-    #[inline]
-    pub fn merkle_root(&self) -> Digest32 {
-        self.merkle_levels[FANOUT_TREE_HEIGHT][0]
-    }
-
-    /// Verification key corresponding to this authority key.
-    #[inline]
-    pub fn verifier_key(&self) -> PqVerifierKey {
-        PqVerifierKey::WotsFanout64 {
-            authority_pk: self.authority_pk,
-        }
-    }
-
-    /// 64-bit bitmap of already-consumed one-time signing slots (bit `s` set iff slot `s` was used).
-    #[inline]
-    pub fn used_slots(&self) -> u64 {
-        self.used_slots
-    }
-
-    /// Number of remaining unused one-time signing slots (`0..=64`).
-    #[inline]
-    pub fn remaining_slots(&self) -> u32 {
-        self.used_slots.count_zeros()
-    }
-
-    /// Reserve and sign using the lowest unused slot `slot in 0..64`.
-    pub fn sign_next_slot(
-        &mut self,
-        domain: &[u8],
-        msg_digest: &Digest32,
-    ) -> Result<WotsFanoutSig, TabError> {
-        let slot = self.used_slots.trailing_ones();
-        if slot >= FANOUT_SLOTS as u32 {
-            return Err(TabError::AuthoritySlotsExhausted);
-        }
-        self.sign_slot(slot as u8, domain, msg_digest)
-    }
-
-    /// Sign using an explicit unused `slot in 0..64`, atomically marking bit `slot` in `used_slots`.
-    /// Rejects any already-used slot with [`TabError::SlotAlreadyUsed`].
-    pub fn sign_slot(
-        &mut self,
-        slot: u8,
-        domain: &[u8],
-        msg_digest: &Digest32,
-    ) -> Result<WotsFanoutSig, TabError> {
+    /// Sign at `slot`. Callers must have durably reserved `slot` (or, for the top tree, sign only
+    /// the fixed certificate message of subtree `slot`, which re-derives an identical signature).
+    fn sign_at(&self, slot: u8, domain: &[u8], msg_digest: &Digest32) -> Result<WotsLeafSig, TabError> {
         if usize::from(slot) >= FANOUT_SLOTS {
             return Err(TabError::InvalidSlot(slot));
         }
-        let bit = 1u64 << u32::from(slot);
-        if (self.used_slots & bit) != 0 {
-            return Err(TabError::SlotAlreadyUsed(slot));
-        }
         let sign_digest = wots_signing_digest(domain, msg_digest);
         let (grind_counter, digits) = wots_grind_digits(&self.pk_seed, slot, &sign_digest)?;
-        // Mark slot spent before releasing chain nodes so partial failure never permits reuse.
-        self.used_slots |= bit;
         let chains = wots_eval_slot_chains(&self.sk_seed.0, &self.pk_seed, slot, &digits);
         let auth_path: [[u8; 32]; FANOUT_TREE_HEIGHT] = core::array::from_fn(|h| {
             let sib_idx = (usize::from(slot) >> h) ^ 1;
             self.merkle_levels[h][sib_idx]
         });
-        Ok(WotsFanoutSig {
+        Ok(WotsLeafSig {
             slot,
             pk_seed: self.pk_seed,
             grind_counter,
@@ -797,7 +990,143 @@ impl TabAuthorityKey {
     }
 }
 
-/// Stateless NIST FIPS 204 `ML-DSA-44` authority signer (zero signing state, unbounded fan-out).
+/// Two-level `[HKKTW26]` constant-sum `WOTS+C` hypertree signer (4,096 one-time signatures).
+///
+/// Deliberately non-`Clone`. Message slots are reserved through the owned durable
+/// [`WotsSlotStore`] (keyed by [`Self::subtree_id`]) before any chain node is computed, so a
+/// restart or a second process sharing the store can never re-sign a slot. When subtree `j` is
+/// exhausted the key rotates to subtree `j + 1` under the same `authority_pk`.
+pub struct TabAuthorityKey {
+    master_seed: SecretBytes<32>,
+    top: WotsTree,
+    subtrees: BTreeMap<u8, WotsTree>,
+    store: Box<dyn WotsSlotStore>,
+}
+
+impl fmt::Debug for TabAuthorityKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TabAuthorityKey")
+            .field("authority_pk", &self.top.pk)
+            .field("master_seed", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl TabAuthorityKey {
+    /// Derive the top tree from `master_seed` and attach a durable slot store.
+    pub fn from_seed(master_seed: [u8; 32], store: Box<dyn WotsSlotStore>) -> Self {
+        let mut seed = SecretBytes::new(master_seed);
+        let top = WotsTree::derive(&seed.0, 0, 0);
+        let kept = SecretBytes::new(seed.0);
+        wipe_bytes(&mut seed.0);
+        Self {
+            master_seed: kept,
+            top,
+            subtrees: BTreeMap::new(),
+            store,
+        }
+    }
+
+    /// Compact 32-byte authority public key (top-tree public key).
+    #[inline]
+    pub fn authority_pk(&self) -> Digest32 {
+        self.top.pk
+    }
+
+    /// Verification key corresponding to this authority key.
+    #[inline]
+    pub fn verifier_key(&self) -> PqVerifierKey {
+        PqVerifierKey::WotsFanout64 {
+            authority_pk: self.top.pk,
+        }
+    }
+
+    /// Slot-store key of subtree `subtree` under this authority.
+    pub fn subtree_id(&self, subtree: u8) -> Digest32 {
+        cshake256_framed_32(DOM_WOTS_TREE_ID, &[&self.top.pk, &[subtree]])
+    }
+
+    /// Reserved-slot bitmap of subtree `subtree` as recorded by the durable store.
+    pub fn used_slots(&self, subtree: u8) -> Result<u64, TabError> {
+        self.store.used_slots(&self.subtree_id(subtree))
+    }
+
+    /// Remaining unreserved one-time message signatures across all 64 subtrees.
+    pub fn remaining_signatures(&self) -> Result<u32, TabError> {
+        let mut total = 0u32;
+        for j in 0..FANOUT_SUBTREES as u8 {
+            total += self.used_slots(j)?.count_zeros();
+        }
+        Ok(total)
+    }
+
+    /// Release the durable slot store (e.g. to hand it to a restarted signer).
+    pub fn into_slot_store(self) -> Box<dyn WotsSlotStore> {
+        self.store
+    }
+
+    fn subtree(&mut self, j: u8) -> &WotsTree {
+        let seed = &self.master_seed.0;
+        self.subtrees
+            .entry(j)
+            .or_insert_with(|| WotsTree::derive(seed, 1, j))
+    }
+
+    fn sign_reserved(
+        &mut self,
+        j: u8,
+        slot: u8,
+        domain: &[u8],
+        msg_digest: &Digest32,
+    ) -> Result<WotsFanoutSig, TabError> {
+        let (subtree_pk, leaf) = {
+            let tree = self.subtree(j);
+            (tree.pk, tree.sign_at(slot, domain, msg_digest)?)
+        };
+        let cert_msg = subtree_cert_digest(j, &subtree_pk);
+        let subtree_cert = self.top.sign_at(j, DOM_WOTS_SUBTREE_CERT, &cert_msg)?;
+        Ok(WotsFanoutSig {
+            subtree: j,
+            subtree_pk,
+            subtree_cert,
+            leaf,
+        })
+    }
+
+    /// Durably reserve the lowest free slot of the lowest non-exhausted subtree, then sign.
+    pub fn sign_next_slot(&mut self, domain: &[u8], msg_digest: &Digest32) -> Result<WotsFanoutSig, TabError> {
+        for j in 0..FANOUT_SUBTREES as u8 {
+            let tree_id = self.subtree_id(j);
+            match self.store.reserve_next_slot(&tree_id) {
+                Ok(slot) => return self.sign_reserved(j, slot, domain, msg_digest),
+                Err(TabError::AuthoritySlotsExhausted) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(TabError::AuthoritySlotsExhausted)
+    }
+
+    /// Durably reserve explicit `(subtree, slot)`, then sign. Rejects reserved slots.
+    pub fn sign_slot(
+        &mut self,
+        subtree: u8,
+        slot: u8,
+        domain: &[u8],
+        msg_digest: &Digest32,
+    ) -> Result<WotsFanoutSig, TabError> {
+        if usize::from(subtree) >= FANOUT_SUBTREES {
+            return Err(TabError::InvalidSlot(subtree));
+        }
+        if usize::from(slot) >= FANOUT_SLOTS {
+            return Err(TabError::InvalidSlot(slot));
+        }
+        let tree_id = self.subtree_id(subtree);
+        self.store.reserve_slot(&tree_id, slot)?;
+        self.sign_reserved(subtree, slot, domain, msg_digest)
+    }
+}
+
+/// Stateless NIST FIPS 204 `ML-DSA-44` signer (zero signing state, unbounded fan-out).
 pub struct MlDsaAuthorityKey {
     public_key: Vec<u8>,
     signing_key: MlDsaSigningKey,
@@ -842,7 +1171,7 @@ impl MlDsaAuthorityKey {
     }
 }
 
-/// Unified post-quantum signer supporting both 64-slot `WOTS+C` fan-out trees and stateless `ML-DSA-44`.
+/// Unified post-quantum signer.
 #[derive(Debug)]
 pub enum TabSigner {
     WotsFanout64(TabAuthorityKey),
@@ -850,8 +1179,9 @@ pub enum TabSigner {
 }
 
 impl TabSigner {
-    pub fn wots_fanout64(master_seed: [u8; 32]) -> Self {
-        Self::WotsFanout64(TabAuthorityKey::from_seed(master_seed))
+    /// `WOTS+C` hypertree signer backed by a durable slot store.
+    pub fn wots_fanout64(master_seed: [u8; 32], store: Box<dyn WotsSlotStore>) -> Self {
+        Self::WotsFanout64(TabAuthorityKey::from_seed(master_seed, store))
     }
 
     pub fn mldsa44(seed: [u8; 32]) -> Self {
@@ -871,78 +1201,121 @@ impl TabSigner {
 
     pub fn sign(&mut self, domain: &[u8], msg_digest: &Digest32) -> Result<PqSignature, TabError> {
         match self {
-            Self::WotsFanout64(k) => Ok(PqSignature::WotsFanout64(
-                k.sign_next_slot(domain, msg_digest)?,
-            )),
+            Self::WotsFanout64(k) => Ok(PqSignature::WotsFanout64(k.sign_next_slot(domain, msg_digest)?)),
             Self::MlDsa44(k) => Ok(PqSignature::MlDsa44(k.sign(domain, msg_digest)?)),
         }
     }
 }
 
 // ============================================================================
-// Monotone Scope Caveats, Allowances, Sub-Tab Grants & Settlement Types
+// Monotone Scope Caveats & Sub-Tab Ceilings
 // ============================================================================
 
-/// Monotone Datalog-style scope caveats bound into every [`Allowance`].
+/// One concrete API call a payee is about to serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestContext<'a> {
+    /// Requested resource path.
+    pub resource: &'a [u8],
+    /// Exact tool being invoked.
+    pub tool_name: &'a [u8],
+}
+
+/// Monotone scope caveats bound into every [`Allowance`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllowanceScope {
-    /// Exact payee identity across the commerce-wallet boundary.
+    /// Exact payee identity.
     pub payee_id: PartyId,
-    /// Allowed resource prefix (attenuation requires `child.starts_with(parent)`).
+    /// Allowed resource prefix.
     pub resource_prefix: Vec<u8>,
-    /// 32-byte digest committing to the canonical sorted tool allowlist.
-    pub tool_allowlist_digest: Digest32,
-    /// Price per PayWord micropayment tick (`> 0`).
+    /// Canonical (strictly increasing) tool allowlist; the call's tool must be a member.
+    pub tool_allowlist: Vec<Vec<u8>>,
+    /// Price per PayWord tick (`> 0`).
     pub unit_price: u64,
-    /// Maximum ticks streamable under this allowance (`> 0`).
+    /// Maximum ticks streamable under this allowance (`1..=MAX_ALLOWANCE_TICKS`).
     pub max_ticks: u32,
-    /// Short rolling expiry era (`era_ttl <= tab.era_expiry`).
+    /// Last era in which ticks may be served.
     pub era_ttl: u64,
 }
 
 impl AllowanceScope {
+    /// Build a scope, canonicalizing the tool allowlist.
+    pub fn new(
+        payee_id: PartyId,
+        resource_prefix: &[u8],
+        tools: &[&[u8]],
+        unit_price: u64,
+        max_ticks: u32,
+        era_ttl: u64,
+    ) -> Result<Self, TabError> {
+        let scope = Self {
+            payee_id,
+            resource_prefix: resource_prefix.to_vec(),
+            tool_allowlist: canonical_tool_allowlist(tools)?,
+            unit_price,
+            max_ticks,
+            era_ttl,
+        };
+        scope.cap_amount()?;
+        Ok(scope)
+    }
+
     /// Validate scope invariants and return `cap_amount = unit_price * max_ticks` (checked `u64`).
     pub fn cap_amount(&self) -> Result<u64, TabError> {
         if self.unit_price == 0
             || self.max_ticks == 0
+            || self.max_ticks > MAX_ALLOWANCE_TICKS
             || self.resource_prefix.len() > MAX_RESOURCE_PREFIX_LEN
         {
             return Err(TabError::InvalidScope);
         }
+        validate_tool_list(&self.tool_allowlist)?;
         self.unit_price
             .checked_mul(u64::from(self.max_ticks))
             .ok_or(TabError::BudgetOverflow)
     }
 
-    /// Check whether `self` is a monotone attenuation (equal or strictly narrower) of `parent`.
-    pub fn is_attenuation_of(&self, parent: &Self) -> bool {
-        let (Ok(child_cap), Ok(parent_cap)) = (self.cap_amount(), parent.cap_amount()) else {
-            return false;
-        };
-        ct_eq_bytes32(&self.payee_id, &parent.payee_id)
-            && self.resource_prefix.starts_with(&parent.resource_prefix)
-            && ct_eq_bytes32(&self.tool_allowlist_digest, &parent.tool_allowlist_digest)
-            && self.unit_price <= parent.unit_price
-            && child_cap <= parent_cap
-            && self.era_ttl <= parent.era_ttl
+    /// Canonical digest of the tool allowlist.
+    pub fn tool_digest(&self) -> Digest32 {
+        tool_list_digest(&self.tool_allowlist)
     }
 
-    /// Check whether a concrete API call satisfies every caveat in this scope.
+    /// Whether `self` stays inside `ceiling` (payee pin, prefix narrowing, tool subset, price cap).
+    pub fn is_attenuation_of(&self, ceiling: &SubTabScopeCeiling) -> bool {
+        if self.cap_amount().is_err() || ceiling.validate().is_err() {
+            return false;
+        }
+        if let Some(pin) = &ceiling.pinned_payee_id
+            && !ct_eq_bytes32(pin, &self.payee_id)
+        {
+            return false;
+        }
+        if let Some(tools) = &ceiling.tool_allowlist
+            && !sorted_subset(&self.tool_allowlist, tools)
+        {
+            return false;
+        }
+        self.resource_prefix.starts_with(&ceiling.resource_prefix)
+            && self.unit_price <= ceiling.max_unit_price
+    }
+
+    /// Check one concrete call against every caveat, for the payee identity the verifier expects.
     pub fn allows_request(
         &self,
-        payee_id: &PartyId,
-        resource: &[u8],
-        tool_allowlist_digest: &Digest32,
+        expected_payee_id: &PartyId,
+        request: &RequestContext<'_>,
         era_now: u64,
     ) -> Result<(), TabError> {
         if era_now > self.era_ttl {
             return Err(TabError::AllowanceExpired);
         }
-        if !ct_eq_bytes32(&self.payee_id, payee_id) {
+        if !ct_eq_bytes32(&self.payee_id, expected_payee_id) {
             return Err(TabError::PayeeKeyMismatch);
         }
-        if !resource.starts_with(&self.resource_prefix)
-            || !ct_eq_bytes32(&self.tool_allowlist_digest, tool_allowlist_digest)
+        if !request.resource.starts_with(&self.resource_prefix)
+            || self
+                .tool_allowlist
+                .binary_search_by(|t| t.as_slice().cmp(request.tool_name))
+                .is_err()
         {
             return Err(TabError::ScopeCaveatDenied);
         }
@@ -950,51 +1323,294 @@ impl AllowanceScope {
     }
 }
 
-/// Deterministic, collision-resistant [`AllowanceId`] derived before `pay_root` so the worker
-/// can compute its domain-bound PayWord root without revealing `pay_seed`.
-pub fn derive_allowance_id(
-    tab_id: &TabId,
-    seq: u64,
-    worker_id: &PartyId,
-    scope: &AllowanceScope,
-) -> AllowanceId {
-    cshake256_framed_32(
-        DOM_ALLOWANCE_ID,
-        &[
-            tab_id,
-            &seq.to_le_bytes(),
-            worker_id,
-            &scope.payee_id,
-            &scope.resource_prefix,
-            &scope.tool_allowlist_digest,
-            &scope.unit_price.to_le_bytes(),
-            &scope.max_ticks.to_le_bytes(),
-            &scope.era_ttl.to_le_bytes(),
-        ],
-    )
+/// Monotone scope ceiling carried by a sub-tab and enforced on every descendant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubTabScopeCeiling {
+    /// If `Some(id)`, every descendant allowance must bind `payee_id == id`.
+    pub pinned_payee_id: Option<PartyId>,
+    /// Every descendant resource prefix must start with this prefix.
+    pub resource_prefix: Vec<u8>,
+    /// If `Some(tools)`, every descendant tool allowlist must be a subset of `tools`.
+    pub tool_allowlist: Option<Vec<Vec<u8>>>,
+    /// Every descendant `unit_price` must be at most this value.
+    pub max_unit_price: u64,
 }
 
-/// Deterministic [`TabId`] for a child `Tab` delegated from a parent `Tab`.
-pub fn derive_sub_tab_id(
-    parent_tab_id: &TabId,
-    seq: u64,
-    child_principal_id: &PartyId,
-    sub_budget: u64,
+impl SubTabScopeCeiling {
+    /// The root ceiling: no pin, empty prefix, any tool, any price.
+    pub fn unrestricted() -> Self {
+        Self {
+            pinned_payee_id: None,
+            resource_prefix: Vec::new(),
+            tool_allowlist: None,
+            max_unit_price: u64::MAX,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), TabError> {
+        if self.resource_prefix.len() > MAX_RESOURCE_PREFIX_LEN {
+            return Err(TabError::InvalidScope);
+        }
+        if let Some(tools) = &self.tool_allowlist {
+            validate_tool_list(tools)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `self` is equal to or narrower than `parent` in every component.
+    pub fn is_attenuation_of(&self, parent: &Self) -> bool {
+        if self.validate().is_err() || parent.validate().is_err() {
+            return false;
+        }
+        let pin_ok = match (&parent.pinned_payee_id, &self.pinned_payee_id) {
+            (None, _) => true,
+            (Some(p), Some(c)) => ct_eq_bytes32(p, c),
+            (Some(_), None) => false,
+        };
+        let tools_ok = match (&parent.tool_allowlist, &self.tool_allowlist) {
+            (None, _) => true,
+            (Some(p), Some(c)) => sorted_subset(c, p),
+            (Some(_), None) => false,
+        };
+        pin_ok
+            && tools_ok
+            && self.resource_prefix.starts_with(&parent.resource_prefix)
+            && self.max_unit_price <= parent.max_unit_price
+    }
+
+    /// Canonical digest of every ceiling component.
+    pub fn digest(&self) -> Digest32 {
+        let has_pin = [u8::from(self.pinned_payee_id.is_some())];
+        let pin = self.pinned_payee_id.unwrap_or([0u8; 32]);
+        let has_tools = [u8::from(self.tool_allowlist.is_some())];
+        let tools = self
+            .tool_allowlist
+            .as_deref()
+            .map(tool_list_digest)
+            .unwrap_or([0u8; 32]);
+        cshake256_framed_32(
+            DOM_CEILING_DIGEST,
+            &[
+                &has_pin,
+                &pin,
+                &self.resource_prefix,
+                &has_tools,
+                &tools,
+                &self.max_unit_price.to_le_bytes(),
+            ],
+        )
+    }
+}
+
+// ============================================================================
+// Escrow Terms, Identifiers & Revocation
+// ============================================================================
+
+/// Opening terms of a root escrow; [`Self::tab_id`] is the deterministic escrow identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabEscrowTerms {
+    pub principal_vk: PqVerifierKey,
+    pub escrow_nonce: Digest32,
+    pub total_budget: u64,
+    pub slashing_reserve: u64,
+    pub open_era: u64,
+    pub era_expiry: u64,
+}
+
+impl TabEscrowTerms {
+    #[inline]
+    pub fn tab_id(&self) -> TabId {
+        derive_tab_id(
+            &self.principal_vk,
+            &self.escrow_nonce,
+            self.total_budget,
+            self.slashing_reserve,
+            self.open_era,
+            self.era_expiry,
+        )
+    }
+}
+
+/// Deterministic root escrow identifier binding every opening term.
+pub fn derive_tab_id(
+    principal_vk: &PqVerifierKey,
+    escrow_nonce: &Digest32,
+    total_budget: u64,
+    slashing_reserve: u64,
+    open_era: u64,
     era_expiry: u64,
 ) -> TabId {
     cshake256_framed_32(
-        DOM_SUBTAB_ID,
+        DOM_TAB_ID,
         &[
-            parent_tab_id,
-            &seq.to_le_bytes(),
-            child_principal_id,
-            &sub_budget.to_le_bytes(),
+            &principal_vk.party_id(),
+            escrow_nonce,
+            &total_budget.to_le_bytes(),
+            &slashing_reserve.to_le_bytes(),
+            &open_era.to_le_bytes(),
             &era_expiry.to_le_bytes(),
         ],
     )
 }
 
-/// Unsigned linear budget slice granted from a [`Tab`] to a worker for a specific payee.
+/// PayWord chain domain of an allowance. It binds every field fixed before the worker chooses
+/// `pay_seed`, so the worker can compute `pay_root` before the allowance identifier exists.
+pub fn derive_payword_domain(
+    tab_id: &TabId,
+    principal_id: &PartyId,
+    seq: u64,
+    worker_id: &PartyId,
+    payee_id: &PartyId,
+    budget_offset: u64,
+    lease_epoch: u64,
+) -> Digest32 {
+    cshake256_framed_32(
+        DOM_PAYWORD_DOMAIN,
+        &[
+            tab_id,
+            principal_id,
+            &seq.to_le_bytes(),
+            worker_id,
+            payee_id,
+            &budget_offset.to_le_bytes(),
+            &lease_epoch.to_le_bytes(),
+        ],
+    )
+}
+
+fn allowance_digest(domain: &[u8], a: &Allowance, id: Option<&AllowanceId>) -> Digest32 {
+    let tools = a.scope.tool_digest();
+    let unit_price = a.scope.unit_price.to_le_bytes();
+    let max_ticks = a.scope.max_ticks.to_le_bytes();
+    let era_ttl = a.scope.era_ttl.to_le_bytes();
+    let cap = a.cap_amount.to_le_bytes();
+    let grace = a.claim_grace.to_le_bytes();
+    let seq = a.seq.to_le_bytes();
+    let offset = a.budget_offset.to_le_bytes();
+    let epoch = a.lease_epoch.to_le_bytes();
+    let mut frames: Vec<&[u8]> = Vec::with_capacity(16);
+    if let Some(id) = id {
+        frames.push(id);
+    }
+    frames.extend_from_slice(&[
+        &a.tab_id,
+        &a.principal_id,
+        &a.worker_id,
+        &a.scope.payee_id,
+        &a.scope.resource_prefix,
+        &tools,
+        &unit_price,
+        &max_ticks,
+        &era_ttl,
+        &cap,
+        &grace,
+        &a.pay_root,
+        &seq,
+        &offset,
+        &epoch,
+    ]);
+    cshake256_framed_32(domain, &frames)
+}
+
+/// Deterministic [`AllowanceId`] binding every field of `allowance` except `allowance_id` itself:
+/// `(tab_id, principal_id, worker_id, payee_id, resource_prefix, tools, unit_price, max_ticks,
+/// era_ttl, cap_amount, claim_grace, pay_root, seq, budget_offset, lease_epoch)`.
+pub fn derive_allowance_id(allowance: &Allowance) -> AllowanceId {
+    allowance_digest(DOM_ALLOWANCE_ID, allowance, None)
+}
+
+fn subtab_digest(domain: &[u8], g: &SubTabGrant, id: Option<&TabId>) -> Digest32 {
+    let child = g.child_principal_vk.party_id();
+    let ceiling = g.scope_ceiling.digest();
+    let budget = g.budget.to_le_bytes();
+    let offset = g.budget_offset.to_le_bytes();
+    let expiry = g.era_expiry.to_le_bytes();
+    let grace = g.claim_grace.to_le_bytes();
+    let seq = g.seq.to_le_bytes();
+    let mut frames: Vec<&[u8]> = Vec::with_capacity(10);
+    if let Some(id) = id {
+        frames.push(id);
+    }
+    frames.extend_from_slice(&[
+        &g.parent_tab_id,
+        &g.parent_principal_id,
+        &child,
+        &budget,
+        &offset,
+        &expiry,
+        &grace,
+        &ceiling,
+        &seq,
+    ]);
+    cshake256_framed_32(domain, &frames)
+}
+
+/// Deterministic child [`TabId`] binding every field of `grant` except `child_tab_id` itself.
+pub fn derive_sub_tab_id(grant: &SubTabGrant) -> TabId {
+    subtab_digest(DOM_SUBTAB_ID, grant, None)
+}
+
+/// Revocation predicate consulted by delegation-chain verification and escrow registration.
+pub trait RevocationCheck {
+    fn is_revoked(&self, id: &Digest32) -> bool;
+}
+
+/// Era-stamped revocation set (allowance IDs, sub-tab IDs, or party IDs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EraRevocationSet {
+    /// Consensus era at which this set was observed.
+    pub era: u64,
+    revoked: BTreeSet<Digest32>,
+}
+
+impl EraRevocationSet {
+    pub fn new(era: u64) -> Self {
+        Self {
+            era,
+            revoked: BTreeSet::new(),
+        }
+    }
+
+    pub fn revoke(&mut self, id: Digest32) {
+        self.revoked.insert(id);
+    }
+}
+
+impl RevocationCheck for EraRevocationSet {
+    fn is_revoked(&self, id: &Digest32) -> bool {
+        self.revoked.contains(id)
+    }
+}
+
+/// Principal-signed revocation notice for one escrow; affects future registrations only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedRevocation {
+    pub escrow_id: TabId,
+    pub revoked_id: Digest32,
+    pub signature: PqSignature,
+}
+
+impl SignedRevocation {
+    pub fn signing_digest(escrow_id: &TabId, revoked_id: &Digest32) -> Digest32 {
+        cshake256_framed_32(DOM_REVOCATION, &[escrow_id, revoked_id])
+    }
+
+    pub fn sign(signer: &mut TabSigner, escrow_id: TabId, revoked_id: Digest32) -> Result<Self, TabError> {
+        let digest = Self::signing_digest(&escrow_id, &revoked_id);
+        Ok(Self {
+            escrow_id,
+            revoked_id,
+            signature: signer.sign(DOM_REVOCATION, &digest)?,
+        })
+    }
+}
+
+// ============================================================================
+// Allowances & Sub-Tab Grants
+// ============================================================================
+
+/// Unsigned budget slice `[budget_offset, budget_offset + cap_amount)` of an escrow, granted to a
+/// worker for one payee.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Allowance {
     pub tab_id: TabId,
@@ -1004,16 +1620,20 @@ pub struct Allowance {
     pub scope: AllowanceScope,
     /// Exact cap `scope.unit_price * scope.max_ticks`.
     pub cap_amount: u64,
-    /// Post-`era_ttl` claim grace window (`[0, era_ttl + claim_grace]`).
+    /// Eras after `era_ttl` before an expiry reclaim may be initiated (`>= MIN_CLAIM_GRACE_ERAS`).
     pub claim_grace: u64,
     /// PayWord chain root `H^{scope.max_ticks}(pay_seed)`.
     pub pay_root: Digest32,
-    /// Monotonic sequence number within the parent [`Tab`].
+    /// Issuer sequence number.
     pub seq: u64,
+    /// Start of this allowance's escrow budget interval.
+    pub budget_offset: u64,
+    /// Rolling-lease generation (`0` for a fresh grant).
+    pub lease_epoch: u64,
 }
 
 impl Allowance {
-    /// Checked `era_ttl + claim_grace` deadline for payee voucher submission / early close.
+    /// Checked `era_ttl + claim_grace`.
     #[inline]
     pub fn claim_deadline(&self) -> Result<u64, TabError> {
         self.scope
@@ -1022,45 +1642,51 @@ impl Allowance {
             .ok_or(TabError::InvalidExpiry)
     }
 
-    /// Canonical 32-byte signing digest committing to every field of this allowance.
-    pub fn signing_digest(&self) -> Digest32 {
-        cshake256_framed_32(
-            DOM_ALLOWANCE_GRANT,
-            &[
-                &self.tab_id,
-                &self.allowance_id,
-                &self.principal_id,
-                &self.worker_id,
-                &self.scope.payee_id,
-                &self.scope.resource_prefix,
-                &self.scope.tool_allowlist_digest,
-                &self.scope.unit_price.to_le_bytes(),
-                &self.scope.max_ticks.to_le_bytes(),
-                &self.scope.era_ttl.to_le_bytes(),
-                &self.cap_amount.to_le_bytes(),
-                &self.claim_grace.to_le_bytes(),
-                &self.pay_root,
-                &self.seq.to_le_bytes(),
-            ],
+    /// Checked end of the budget interval.
+    #[inline]
+    pub fn budget_end(&self) -> Result<u64, TabError> {
+        self.budget_offset
+            .checked_add(self.cap_amount)
+            .ok_or(TabError::BudgetOverflow)
+    }
+
+    /// PayWord chain domain for this allowance.
+    pub fn payword_domain(&self) -> Digest32 {
+        derive_payword_domain(
+            &self.tab_id,
+            &self.principal_id,
+            self.seq,
+            &self.worker_id,
+            &self.scope.payee_id,
+            self.budget_offset,
+            self.lease_epoch,
         )
     }
 
-    /// Validate structural invariants of an [`Allowance`].
+    /// Canonical 32-byte signing digest committing to every field of this allowance.
+    pub fn signing_digest(&self) -> Digest32 {
+        allowance_digest(DOM_ALLOWANCE_GRANT, self, Some(&self.allowance_id))
+    }
+
+    /// Validate structural invariants.
     pub fn validate(&self) -> Result<(), TabError> {
         let cap = self.scope.cap_amount()?;
         if cap != self.cap_amount {
             return Err(TabError::InvalidScope);
         }
-        let _ = self.claim_deadline()?;
-        let expected_id = derive_allowance_id(&self.tab_id, self.seq, &self.worker_id, &self.scope);
-        if !ct_eq_bytes32(&expected_id, &self.allowance_id) {
+        if self.claim_grace < MIN_CLAIM_GRACE_ERAS {
+            return Err(TabError::ClaimGraceTooShort);
+        }
+        self.claim_deadline()?;
+        self.budget_end()?;
+        if !ct_eq_bytes32(&derive_allowance_id(self), &self.allowance_id) {
             return Err(TabError::AllowanceIdMismatch);
         }
         Ok(())
     }
 }
 
-/// Post-quantum authenticated [`Allowance`] issued by a [`Tab`] principal.
+/// Post-quantum authenticated [`Allowance`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedAllowance {
     pub allowance: Allowance,
@@ -1085,7 +1711,6 @@ impl SignedAllowance {
         Ok(())
     }
 
-    /// Serialize to canonical `DALW0001` wire bytes.
     pub fn to_wire(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&ALLOWANCE_WIRE_MAGIC);
@@ -1095,7 +1720,7 @@ impl SignedAllowance {
         out
     }
 
-    /// Decode from canonical `DALW0001` wire bytes and verify signature & invariants.
+    /// Decode and verify signature & invariants.
     pub fn from_wire(bytes: &[u8]) -> Result<Self, TabError> {
         let mut r = WireReader::new(bytes);
         r.expect_magic(&ALLOWANCE_WIRE_MAGIC)?;
@@ -1113,18 +1738,8 @@ impl SignedAllowance {
     }
 }
 
-/// Optional monotone scope ceiling carried by a [`SubTabGrant`] when a coordinator delegates a
-/// child `Tab` to a sub-coordinator worker for recursive tree fan-out.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SubTabScopeCeiling {
-    /// If `Some(id)`, every descendant allowance must bind `payee_id == id`.
-    pub pinned_payee_id: Option<PartyId>,
-    /// Every descendant allowance's `resource_prefix` must start with this prefix.
-    pub resource_prefix: Vec<u8>,
-}
-
-/// Authenticated delegation of a budget slice from a parent [`Tab`] to a child [`Tab`] principal,
-/// enabling arbitrary $64^d$ worker fan-out trees without reusing any one-time `WOTS+C` key.
+/// Delegation of the interval `[budget_offset, budget_offset + budget)` of a parent escrow to a
+/// child principal, opening a child escrow with its own ceiling.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubTabGrant {
     pub parent_tab_id: TabId,
@@ -1132,53 +1747,51 @@ pub struct SubTabGrant {
     pub parent_principal_id: PartyId,
     pub child_principal_vk: PqVerifierKey,
     pub budget: u64,
+    pub budget_offset: u64,
     pub era_expiry: u64,
+    /// Eras after `era_expiry` before the parent may reclaim unspent sub-tab budget.
+    pub claim_grace: u64,
     pub scope_ceiling: SubTabScopeCeiling,
     pub seq: u64,
 }
 
 impl SubTabGrant {
     pub fn signing_digest(&self) -> Digest32 {
-        let has_payee = [u8::from(self.scope_ceiling.pinned_payee_id.is_some())];
-        let payee_bytes = self.scope_ceiling.pinned_payee_id.unwrap_or([0u8; 32]);
-        let child_id = self.child_principal_vk.party_id();
-        cshake256_framed_32(
-            DOM_SUBTAB_GRANT,
-            &[
-                &self.parent_tab_id,
-                &self.child_tab_id,
-                &self.parent_principal_id,
-                &child_id,
-                &self.budget.to_le_bytes(),
-                &self.era_expiry.to_le_bytes(),
-                &has_payee,
-                &payee_bytes,
-                &self.scope_ceiling.resource_prefix,
-                &self.seq.to_le_bytes(),
-            ],
-        )
+        subtab_digest(DOM_SUBTAB_GRANT, self, Some(&self.child_tab_id))
+    }
+
+    /// Checked `era_expiry + claim_grace`.
+    pub fn claim_deadline(&self) -> Result<u64, TabError> {
+        self.era_expiry
+            .checked_add(self.claim_grace)
+            .ok_or(TabError::InvalidExpiry)
+    }
+
+    /// Checked end of the budget interval.
+    pub fn budget_end(&self) -> Result<u64, TabError> {
+        self.budget_offset
+            .checked_add(self.budget)
+            .ok_or(TabError::BudgetOverflow)
     }
 
     pub fn validate(&self) -> Result<(), TabError> {
-        if self.budget == 0 || self.scope_ceiling.resource_prefix.len() > MAX_RESOURCE_PREFIX_LEN {
+        if self.budget == 0 {
             return Err(TabError::InvalidScope);
         }
-        let child_id = self.child_principal_vk.party_id();
-        let expected = derive_sub_tab_id(
-            &self.parent_tab_id,
-            self.seq,
-            &child_id,
-            self.budget,
-            self.era_expiry,
-        );
-        if !ct_eq_bytes32(&expected, &self.child_tab_id) {
+        self.scope_ceiling.validate()?;
+        if self.claim_grace < MIN_CLAIM_GRACE_ERAS {
+            return Err(TabError::ClaimGraceTooShort);
+        }
+        self.claim_deadline()?;
+        self.budget_end()?;
+        if !ct_eq_bytes32(&derive_sub_tab_id(self), &self.child_tab_id) {
             return Err(TabError::TabIdMismatch);
         }
         Ok(())
     }
 }
 
-/// Signed sub-`Tab` delegation hop for tree-chained fan-out.
+/// Signed sub-tab delegation hop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedSubTabGrant {
     pub grant: SubTabGrant,
@@ -1228,9 +1841,12 @@ impl SignedSubTabGrant {
     }
 }
 
-/// Verify an arbitrary-depth delegation chain from `root_principal_vk` through `sub_grants`
-/// down to a leaf `signed_allowance`, enforcing monotone budget, expiry, and scope narrowing
-/// at every hop.
+/// Offline verification of an arbitrary-depth delegation chain from a root escrow through
+/// `sub_grants` to a leaf `signed_allowance`. At every hop it checks signatures, that the child
+/// interval lies inside the parent escrow's `[0, budget)`, monotone expiry, ceiling attenuation
+/// ([`SubTabScopeCeiling::is_attenuation_of`], [`AllowanceScope::is_attenuation_of`]), and the
+/// revocation set. Sibling disjointness is not visible in one chain; it is enforced by escrow
+/// registration ([`TabEscrowState::register_allowance`]).
 pub fn verify_delegation_chain(
     root_principal_vk: &PqVerifierKey,
     root_tab_id: &TabId,
@@ -1238,68 +1854,59 @@ pub fn verify_delegation_chain(
     root_era_expiry: u64,
     sub_grants: &[SignedSubTabGrant],
     signed_allowance: &SignedAllowance,
+    revocation: &dyn RevocationCheck,
 ) -> Result<(), TabError> {
     signed_allowance.verify()?;
 
+    let root_ceiling = SubTabScopeCeiling::unrestricted();
     let mut cur_vk = root_principal_vk;
     let mut cur_tab_id = *root_tab_id;
     let mut cur_budget = root_budget;
     let mut cur_expiry = root_era_expiry;
-    let mut cur_payee_pin: Option<PartyId> = None;
-    let mut cur_prefix: &[u8] = &[];
+    let mut cur_ceiling = &root_ceiling;
 
     for hop in sub_grants {
         hop.verify()?;
-        if hop.parent_vk != *cur_vk {
+        let g = &hop.grant;
+        if revocation.is_revoked(&g.child_tab_id)
+            || revocation.is_revoked(&g.child_principal_vk.party_id())
+        {
+            return Err(TabError::Revoked);
+        }
+        if hop.parent_vk != *cur_vk || !ct_eq_bytes32(&g.parent_tab_id, &cur_tab_id) {
             return Err(TabError::DelegationChainInvalid);
         }
-        if !ct_eq_bytes32(&hop.grant.parent_tab_id, &cur_tab_id) {
+        if g.budget_end()? > cur_budget {
+            return Err(TabError::BudgetPartitionOutOfRange);
+        }
+        if g.era_expiry > cur_expiry || !g.scope_ceiling.is_attenuation_of(cur_ceiling) {
             return Err(TabError::DelegationChainInvalid);
         }
-        if hop.grant.budget > cur_budget || hop.grant.era_expiry > cur_expiry {
-            return Err(TabError::DelegationChainInvalid);
-        }
-        if !hop.grant.scope_ceiling.resource_prefix.starts_with(cur_prefix) {
-            return Err(TabError::DelegationChainInvalid);
-        }
-        if let Some(pinned) = cur_payee_pin {
-            match hop.grant.scope_ceiling.pinned_payee_id {
-                Some(child_pin) if ct_eq_bytes32(&pinned, &child_pin) => {}
-                _ => return Err(TabError::DelegationChainInvalid),
-            }
-        }
-        cur_vk = &hop.grant.child_principal_vk;
-        cur_tab_id = hop.grant.child_tab_id;
-        cur_budget = hop.grant.budget;
-        cur_expiry = hop.grant.era_expiry;
-        if hop.grant.scope_ceiling.pinned_payee_id.is_some() {
-            cur_payee_pin = hop.grant.scope_ceiling.pinned_payee_id;
-        }
-        cur_prefix = &hop.grant.scope_ceiling.resource_prefix;
+        cur_vk = &g.child_principal_vk;
+        cur_tab_id = g.child_tab_id;
+        cur_budget = g.budget;
+        cur_expiry = g.era_expiry;
+        cur_ceiling = &g.scope_ceiling;
     }
 
-    if signed_allowance.principal_vk != *cur_vk
-        || !ct_eq_bytes32(&signed_allowance.allowance.tab_id, &cur_tab_id)
-        || signed_allowance.allowance.cap_amount > cur_budget
-        || signed_allowance.allowance.scope.era_ttl > cur_expiry
-        || !signed_allowance
-            .allowance
-            .scope
-            .resource_prefix
-            .starts_with(cur_prefix)
-    {
+    let a = &signed_allowance.allowance;
+    if revocation.is_revoked(&a.allowance_id) || revocation.is_revoked(&a.worker_id) {
+        return Err(TabError::Revoked);
+    }
+    if signed_allowance.principal_vk != *cur_vk || !ct_eq_bytes32(&a.tab_id, &cur_tab_id) {
         return Err(TabError::DelegationChainInvalid);
     }
-    if let Some(pinned) = cur_payee_pin
-        && !ct_eq_bytes32(&signed_allowance.allowance.scope.payee_id, &pinned)
-    {
+    if a.budget_end()? > cur_budget {
+        return Err(TabError::BudgetPartitionOutOfRange);
+    }
+    if a.scope.era_ttl > cur_expiry || !a.scope.is_attenuation_of(cur_ceiling) {
         return Err(TabError::DelegationChainInvalid);
     }
     Ok(())
 }
 
 // ============================================================================
-// PayWord Micro-Stream: AllowanceTick / PayTick, AllowancePayer & AllowancePayeeVerifier
+// PayWord Micro-Stream: Ticks, Vouchers, Receipts, Payer & Payee Verifier
 // ============================================================================
 
 /// One micropayment tick streamed from a worker to a payee (`0` PQ signatures per call).
@@ -1316,25 +1923,34 @@ pub struct AllowanceTick {
 /// Alias for [`AllowanceTick`].
 pub type PayTick = AllowanceTick;
 
+fn encode_tick_like(magic: &[u8; 8], tab_id: &TabId, aid: &AllowanceId, tick: u32, pre: &Digest32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + 32 + 32 + 4 + 32);
+    out.extend_from_slice(magic);
+    out.extend_from_slice(tab_id);
+    out.extend_from_slice(aid);
+    out.extend_from_slice(&tick.to_le_bytes());
+    out.extend_from_slice(pre);
+    out
+}
+
+fn decode_tick_like(magic: &[u8; 8], bytes: &[u8]) -> Result<(TabId, AllowanceId, u32, Digest32), TabError> {
+    let mut r = WireReader::new(bytes);
+    r.expect_magic(magic)?;
+    let tab_id = r.read_array32()?;
+    let allowance_id = r.read_array32()?;
+    let tick = r.read_u32()?;
+    let preimage = r.read_array32()?;
+    r.finish()?;
+    Ok((tab_id, allowance_id, tick, preimage))
+}
+
 impl AllowanceTick {
     pub fn to_wire(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + 32 + 32 + 4 + 32);
-        out.extend_from_slice(&TICK_WIRE_MAGIC);
-        out.extend_from_slice(&self.tab_id);
-        out.extend_from_slice(&self.allowance_id);
-        out.extend_from_slice(&self.tick.to_le_bytes());
-        out.extend_from_slice(&self.preimage);
-        out
+        encode_tick_like(&TICK_WIRE_MAGIC, &self.tab_id, &self.allowance_id, self.tick, &self.preimage)
     }
 
     pub fn from_wire(bytes: &[u8]) -> Result<Self, TabError> {
-        let mut r = WireReader::new(bytes);
-        r.expect_magic(&TICK_WIRE_MAGIC)?;
-        let tab_id = r.read_array32()?;
-        let allowance_id = r.read_array32()?;
-        let tick = r.read_u32()?;
-        let preimage = r.read_array32()?;
-        r.finish()?;
+        let (tab_id, allowance_id, tick, preimage) = decode_tick_like(&TICK_WIRE_MAGIC, bytes)?;
         Ok(Self {
             tab_id,
             allowance_id,
@@ -1344,7 +1960,7 @@ impl AllowanceTick {
     }
 }
 
-/// Payee-submitted voucher recording its highest verified PayWord tick during `[0, era_ttl + claim_grace]`.
+/// Payee-submitted voucher carrying its highest verified PayWord tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PayeeVoucher {
     pub tab_id: TabId,
@@ -1355,23 +1971,11 @@ pub struct PayeeVoucher {
 
 impl PayeeVoucher {
     pub fn to_wire(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + 32 + 32 + 4 + 32);
-        out.extend_from_slice(&VOUCHER_WIRE_MAGIC);
-        out.extend_from_slice(&self.tab_id);
-        out.extend_from_slice(&self.allowance_id);
-        out.extend_from_slice(&self.tick.to_le_bytes());
-        out.extend_from_slice(&self.preimage);
-        out
+        encode_tick_like(&VOUCHER_WIRE_MAGIC, &self.tab_id, &self.allowance_id, self.tick, &self.preimage)
     }
 
     pub fn from_wire(bytes: &[u8]) -> Result<Self, TabError> {
-        let mut r = WireReader::new(bytes);
-        r.expect_magic(&VOUCHER_WIRE_MAGIC)?;
-        let tab_id = r.read_array32()?;
-        let allowance_id = r.read_array32()?;
-        let tick = r.read_u32()?;
-        let preimage = r.read_array32()?;
-        r.finish()?;
+        let (tab_id, allowance_id, tick, preimage) = decode_tick_like(&VOUCHER_WIRE_MAGIC, bytes)?;
         Ok(Self {
             tab_id,
             allowance_id,
@@ -1381,8 +1985,8 @@ impl PayeeVoucher {
     }
 }
 
-/// Collusion-proof early-close receipt carrying **the bound payee's mandatory PQ signature**
-/// over `(tab_id, allowance_id, final_tick, final_preimage)` (plus optional worker ack).
+/// Cooperative-close receipt carrying **the bound payee's mandatory PQ signature** over
+/// `(tab_id, allowance_id, final_tick, final_preimage)` (plus optional worker ack).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EarlyCloseReceipt {
     pub tab_id: TabId,
@@ -1395,8 +1999,6 @@ pub struct EarlyCloseReceipt {
 }
 
 impl EarlyCloseReceipt {
-    /// Canonical 32-byte digest signed by the payee (under `DOM_EARLY_CLOSE_PAYEE`) and
-    /// optionally co-signed by the worker (under `DOM_EARLY_CLOSE_WORKER`).
     pub fn signing_digest(
         tab_id: &TabId,
         allowance_id: &AllowanceId,
@@ -1409,7 +2011,7 @@ impl EarlyCloseReceipt {
         )
     }
 
-    /// Attach an optional worker co-signature ack to an existing payee-signed receipt.
+    /// Attach an optional worker co-signature ack.
     pub fn attach_worker_ack(
         &mut self,
         worker_signer: &mut TabSigner,
@@ -1482,15 +2084,13 @@ impl EarlyCloseReceipt {
 }
 
 /// Worker-side PayWord chain emitter (non-`Clone`, volatile-zeroized on `Drop`).
-///
-/// Caches checkpoints every `64` steps so sequential and skipped ticks emit in bounded time
-/// without ever revealing `pay_seed` before `tick == max_ticks`.
 pub struct AllowancePayer {
     tab_id: TabId,
-    allowance_id: AllowanceId,
+    chain_id: Digest32,
+    allowance_id: Option<AllowanceId>,
     max_ticks: u32,
     pay_root: Digest32,
-    /// `checkpoints[j] = H^{j * PAYER_CHECKPOINT_STRIDE}(pay_seed)`, starting at `checkpoints[0] = pay_seed`.
+    /// `checkpoints[j] = H^{j * PAYER_CHECKPOINT_STRIDE}(pay_seed)`.
     checkpoints: Vec<[u8; 32]>,
     next_tick: u32,
 }
@@ -1516,36 +2116,35 @@ impl fmt::Debug for AllowancePayer {
 }
 
 impl AllowancePayer {
-    /// Initialize a PayWord chain from a fresh secret `pay_seed` and return `(payer, pay_root)`.
+    /// Build a PayWord chain over `chain_id` (the allowance's [`Allowance::payword_domain`])
+    /// from a fresh secret `pay_seed`; returns `(payer, pay_root)`.
     pub fn new(
         tab_id: TabId,
-        allowance_id: AllowanceId,
+        chain_id: Digest32,
         max_ticks: u32,
         pay_seed: [u8; 32],
     ) -> Result<(Self, Digest32), TabError> {
-        if max_ticks == 0 {
+        if max_ticks == 0 || max_ticks > MAX_ALLOWANCE_TICKS {
             return Err(TabError::InvalidScope);
         }
         let mut seed_buf = SecretBytes::new(pay_seed);
-        let cp_count = (max_ticks / PAYER_CHECKPOINT_STRIDE) as usize + 1;
-        let mut checkpoints = Vec::with_capacity(cp_count);
-        let mut cur = seed_buf.0;
-        checkpoints.push(cur);
-
         let full_strides = max_ticks / PAYER_CHECKPOINT_STRIDE;
         let rem = max_ticks % PAYER_CHECKPOINT_STRIDE;
+        let mut checkpoints = Vec::with_capacity(full_strides as usize + 1);
+        let mut cur = seed_buf.0;
+        checkpoints.push(cur);
         for _ in 0..full_strides {
-            cur = payword_iterate(&tab_id, &allowance_id, cur, PAYER_CHECKPOINT_STRIDE);
+            cur = payword_iterate(&tab_id, &chain_id, cur, PAYER_CHECKPOINT_STRIDE);
             checkpoints.push(cur);
         }
-        let pay_root = payword_iterate(&tab_id, &allowance_id, cur, rem);
+        let pay_root = payword_iterate(&tab_id, &chain_id, cur, rem);
         wipe_bytes(&mut seed_buf.0);
         wipe_bytes(&mut cur);
-
         Ok((
             Self {
                 tab_id,
-                allowance_id,
+                chain_id,
+                allowance_id: None,
                 max_ticks,
                 pay_root,
                 checkpoints,
@@ -1553,6 +2152,19 @@ impl AllowancePayer {
             },
             pay_root,
         ))
+    }
+
+    /// Bind to the granted allowance once its identifier exists.
+    pub fn bind_allowance(&mut self, allowance: &Allowance) -> Result<(), TabError> {
+        if !ct_eq_bytes32(&allowance.tab_id, &self.tab_id)
+            || !ct_eq_bytes32(&allowance.payword_domain(), &self.chain_id)
+            || !ct_eq_bytes32(&allowance.pay_root, &self.pay_root)
+            || allowance.scope.max_ticks != self.max_ticks
+        {
+            return Err(TabError::AllowanceIdMismatch);
+        }
+        self.allowance_id = Some(allowance.allowance_id);
+        Ok(())
     }
 
     #[inline]
@@ -1570,14 +2182,15 @@ impl AllowancePayer {
         self.max_ticks.saturating_sub(self.ticks_emitted())
     }
 
-    /// Emit the next sequential tick `k = self.next_tick` (`1..=max_ticks`).
+    /// Emit the next sequential tick.
     pub fn next_tick(&mut self) -> Result<AllowanceTick, TabError> {
         let tick = self.next_tick;
         self.issue_tick(tick)
     }
 
-    /// Emit tick `tick` (`self.next_tick <= tick <= self.max_ticks`), enabling multi-unit jumps.
+    /// Emit tick `tick` (`self.next_tick <= tick <= self.max_ticks`).
     pub fn issue_tick(&mut self, tick: u32) -> Result<AllowanceTick, TabError> {
+        let allowance_id = self.allowance_id.ok_or(TabError::UnknownAllowance)?;
         if tick == 0 || tick > self.max_ticks {
             return Err(TabError::TickExceedsMax);
         }
@@ -1587,43 +2200,77 @@ impl AllowancePayer {
         let depth_from_seed = self.max_ticks - tick;
         let cp_idx = (depth_from_seed / PAYER_CHECKPOINT_STRIDE) as usize;
         let rem = depth_from_seed % PAYER_CHECKPOINT_STRIDE;
-        let preimage = payword_iterate(&self.tab_id, &self.allowance_id, self.checkpoints[cp_idx], rem);
+        let preimage = payword_iterate(&self.tab_id, &self.chain_id, self.checkpoints[cp_idx], rem);
         self.next_tick = tick.saturating_add(1);
         Ok(AllowanceTick {
             tab_id: self.tab_id,
-            allowance_id: self.allowance_id,
+            allowance_id,
             tick,
             preimage,
         })
     }
 }
 
-/// Payee-side streaming PayWord verifier (`1` TurboSHAKE256 hash = ~50 ns per sequential tick).
+/// Payee-side work limits applied before any PayWord hashing of an unauthenticated tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TickVerifyLimits {
+    /// Maximum `tick - highest_tick` hashed for one message (`>= 1`).
+    pub max_step_ticks: u32,
+}
+
+impl Default for TickVerifyLimits {
+    fn default() -> Self {
+        Self {
+            max_step_ticks: DEFAULT_MAX_STEP_TICKS,
+        }
+    }
+}
+
+/// Payee-side streaming PayWord verifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllowancePayeeVerifier {
     allowance: Allowance,
+    expected_payee_id: PartyId,
+    payword_domain: Digest32,
+    limits: TickVerifyLimits,
     highest_tick: u32,
     highest_preimage: Digest32,
     closed: bool,
 }
 
 impl AllowancePayeeVerifier {
-    /// Authenticate a [`SignedAllowance`] and bind the verifier to `expected_payee_id`.
-    pub fn from_signed_allowance(
+    /// Authenticate `signed` for `expected_payee_id` and require that the neutral `escrow`
+    /// holding its funds has registered it exactly as signed (so no overlapping sibling can be
+    /// paid from the same budget interval) and that it is still servable at the escrow's era.
+    pub fn from_registered_allowance(
         signed: &SignedAllowance,
         expected_payee_id: &PartyId,
-        era_now: u64,
+        escrow: &TabEscrowState,
+        limits: TickVerifyLimits,
     ) -> Result<Self, TabError> {
         signed.verify()?;
+        if limits.max_step_ticks == 0 {
+            return Err(TabError::InvalidScope);
+        }
         if !ct_eq_bytes32(&signed.allowance.scope.payee_id, expected_payee_id) {
             return Err(TabError::PayeeKeyMismatch);
         }
-        if era_now > signed.allowance.scope.era_ttl {
+        if signed.principal_vk != *escrow.principal_vk() {
+            return Err(TabError::PrincipalKeyMismatch);
+        }
+        match escrow.open_allowance(&signed.allowance.allowance_id) {
+            Some(rec) if rec.allowance == signed.allowance => {}
+            _ => return Err(TabError::NotRegistered),
+        }
+        if escrow.consensus_era() > signed.allowance.scope.era_ttl {
             return Err(TabError::AllowanceExpired);
         }
         Ok(Self {
             highest_preimage: signed.allowance.pay_root,
+            payword_domain: signed.allowance.payword_domain(),
             allowance: signed.allowance.clone(),
+            expected_payee_id: *expected_payee_id,
+            limits,
             highest_tick: 0,
             closed: false,
         })
@@ -1656,14 +2303,12 @@ impl AllowancePayeeVerifier {
             .ok_or(TabError::BudgetOverflow)
     }
 
-    /// Verify a streamed [`AllowanceTick`] in $O(\text{tick} - \text{highest\_tick})$ hashes
-    /// (`1` single-block `TurboSHAKE256` permutation for sequential calls) and check all scope caveats.
-    /// Returns the number of newly paid ticks `delta = tick.tick - old_highest_tick`.
+    /// Verify a streamed tick for the call `request` at `era_now`. All caveats and the
+    /// `max_step_ticks` work cap are checked before any hashing. Returns newly paid ticks.
     pub fn verify_tick(
         &mut self,
         tick: &AllowanceTick,
-        resource: &[u8],
-        tool_allowlist_digest: &Digest32,
+        request: &RequestContext<'_>,
         era_now: u64,
     ) -> Result<u32, TabError> {
         if self.closed {
@@ -1675,12 +2320,9 @@ impl AllowancePayeeVerifier {
         if !ct_eq_bytes32(&tick.allowance_id, &self.allowance.allowance_id) {
             return Err(TabError::AllowanceIdMismatch);
         }
-        self.allowance.scope.allows_request(
-            &self.allowance.scope.payee_id,
-            resource,
-            tool_allowlist_digest,
-            era_now,
-        )?;
+        self.allowance
+            .scope
+            .allows_request(&self.expected_payee_id, request, era_now)?;
         if tick.tick == 0 || tick.tick > self.allowance.scope.max_ticks {
             return Err(TabError::TickExceedsMax);
         }
@@ -1688,12 +2330,10 @@ impl AllowancePayeeVerifier {
             return Err(TabError::StaleOrReplayTick);
         }
         let delta = tick.tick - self.highest_tick;
-        let reached = payword_iterate(
-            &self.allowance.tab_id,
-            &self.allowance.allowance_id,
-            tick.preimage,
-            delta,
-        );
+        if delta > self.limits.max_step_ticks {
+            return Err(TabError::TickStepTooLarge);
+        }
+        let reached = payword_iterate(&self.allowance.tab_id, &self.payword_domain, tick.preimage, delta);
         if !ct_eq_bytes32(&reached, &self.highest_preimage) {
             return Err(TabError::InvalidPaywordPreimage);
         }
@@ -1702,7 +2342,7 @@ impl AllowancePayeeVerifier {
         Ok(delta)
     }
 
-    /// Snapshot the payee's highest verified voucher for submission to [`Tab::settle_payee_voucher`].
+    /// Snapshot the highest verified voucher for [`TabEscrowState::settle_payee_voucher`].
     pub fn current_voucher(&self) -> PayeeVoucher {
         PayeeVoucher {
             tab_id: self.allowance.tab_id,
@@ -1712,17 +2352,13 @@ impl AllowancePayeeVerifier {
         }
     }
 
-    /// Sign a collusion-proof [`EarlyCloseReceipt`] locking in `self.highest_tick` and marking this
-    /// payee verifier closed so no later ticks can be accepted after early close.
-    pub fn sign_early_close(
-        &mut self,
-        payee_signer: &mut TabSigner,
-    ) -> Result<EarlyCloseReceipt, TabError> {
+    /// Sign a cooperative-close receipt at `self.highest_tick` and stop accepting ticks.
+    pub fn sign_early_close(&mut self, payee_signer: &mut TabSigner) -> Result<EarlyCloseReceipt, TabError> {
         if self.closed {
             return Err(TabError::AllowanceAlreadyClosed);
         }
         let payee_vk = payee_signer.verifier_key();
-        if !ct_eq_bytes32(&payee_vk.party_id(), &self.allowance.scope.payee_id) {
+        if !ct_eq_bytes32(&payee_vk.party_id(), &self.expected_payee_id) {
             return Err(TabError::PayeeKeyMismatch);
         }
         let digest = EarlyCloseReceipt::signing_digest(
@@ -1746,141 +2382,298 @@ impl AllowancePayeeVerifier {
 }
 
 // ============================================================================
-// Tab State Machine (Linear Budget Conservation + Early & Expired Reclaim)
+// Rolling Micro-Leases
 // ============================================================================
 
-/// Active allowance state tracked inside [`Tab::active_allowances`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AllowanceRecord {
-    pub allowance: Allowance,
-    /// Highest verified PayWord tick submitted by the payee (`0..=max_ticks`).
-    pub highest_claimed_tick: u32,
-    /// Verified preimage matching `highest_claimed_tick` (`pay_root` when `0`).
-    pub highest_claimed_preimage: Digest32,
-}
-
-/// How an allowance reached final settlement.
+/// Rolling micro-lease policy: each lease exposes at most `lease_slice` of budget for
+/// `lease_eras` eras, and the next lease is issued only against an independent progress milestone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum CloseKind {
-    EarlyPayeeSigned = 1,
-    ExpiredReclaim = 2,
+pub struct RollingLeasePolicy {
+    /// Budget exposed per lease (`1..=total_budget`).
+    pub lease_slice: u64,
+    /// Serving window of one lease in eras (`>= 1`).
+    pub lease_eras: u64,
+    /// Claim grace of each rolled lease (`>= MIN_CLAIM_GRACE_ERAS`).
+    pub claim_grace: u64,
 }
 
-impl CloseKind {
-    #[inline]
-    pub const fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            1 => Some(Self::EarlyPayeeSigned),
-            2 => Some(Self::ExpiredReclaim),
-            _ => None,
+impl RollingLeasePolicy {
+    pub fn validate(&self, total_budget: u64) -> Result<(), TabError> {
+        if self.lease_slice == 0
+            || self.lease_slice > total_budget
+            || self.lease_eras == 0
+            || self.claim_grace < MIN_CLAIM_GRACE_ERAS
+        {
+            return Err(TabError::LeasePolicyViolation);
         }
+        Ok(())
     }
 }
 
-/// Immutable settlement record retained in [`Tab::closed_allowances`] to prevent replay/double-reclaim.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClosedAllowanceRecord {
-    pub final_tick: u32,
-    pub payout: u64,
-    pub slack_reclaimed: u64,
-    pub kind: CloseKind,
+/// Progress attestation over a finished lease, signed by a verifier that is neither the worker
+/// nor the payee of that lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgressMilestone {
+    pub tab_id: TabId,
+    pub prev_allowance_id: AllowanceId,
+    pub prev_lease_epoch: u64,
+    pub worker_id: PartyId,
+    pub payee_id: PartyId,
+    /// Application digest of the verified milestone (e.g. a checkpoint or test-run commitment).
+    pub milestone_digest: Digest32,
+    pub verifier_vk: PqVerifierKey,
+    pub signature: PqSignature,
 }
 
-/// Summary returned by [`Tab::reclaim_early`] and [`Tab::reclaim_expired`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReclaimSettlement {
-    pub allowance_id: AllowanceId,
-    pub final_tick: u32,
-    pub payout: u64,
-    pub slack_reclaimed: u64,
-    pub kind: CloseKind,
+impl ProgressMilestone {
+    pub fn signing_digest(
+        tab_id: &TabId,
+        prev_allowance_id: &AllowanceId,
+        prev_lease_epoch: u64,
+        worker_id: &PartyId,
+        payee_id: &PartyId,
+        milestone_digest: &Digest32,
+    ) -> Digest32 {
+        cshake256_framed_32(
+            DOM_PROGRESS_MILESTONE,
+            &[
+                tab_id,
+                prev_allowance_id,
+                &prev_lease_epoch.to_le_bytes(),
+                worker_id,
+                payee_id,
+                milestone_digest,
+            ],
+        )
+    }
+
+    /// Sign a milestone over the finished lease `prev`.
+    pub fn sign(verifier: &mut TabSigner, prev: &Allowance, milestone_digest: Digest32) -> Result<Self, TabError> {
+        let digest = Self::signing_digest(
+            &prev.tab_id,
+            &prev.allowance_id,
+            prev.lease_epoch,
+            &prev.worker_id,
+            &prev.scope.payee_id,
+            &milestone_digest,
+        );
+        Ok(Self {
+            tab_id: prev.tab_id,
+            prev_allowance_id: prev.allowance_id,
+            prev_lease_epoch: prev.lease_epoch,
+            worker_id: prev.worker_id,
+            payee_id: prev.scope.payee_id,
+            milestone_digest,
+            verifier_vk: verifier.verifier_key(),
+            signature: verifier.sign(DOM_PROGRESS_MILESTONE, &digest)?,
+        })
+    }
+
+    /// Whether the milestone's own PQ signature verifies.
+    pub fn signature_valid(&self) -> bool {
+        let digest = Self::signing_digest(
+            &self.tab_id,
+            &self.prev_allowance_id,
+            self.prev_lease_epoch,
+            &self.worker_id,
+            &self.payee_id,
+            &self.milestone_digest,
+        );
+        self.verifier_vk
+            .verify(DOM_PROGRESS_MILESTONE, &digest, &self.signature)
+    }
 }
 
-/// Stateful post-quantum rolling budget ledger enforcing strict spend conservation:
-/// `settled_spent + sum(active_allowances.cap_amount) <= total_budget`.
+/// Independent progress predicate consulted before a lease is rolled.
+pub trait ProgressVerifier {
+    fn verify_progress(&self, prev: &Allowance, milestone: &ProgressMilestone) -> Result<(), TabError>;
+}
+
+/// Progress predicate accepting milestones signed by one pinned verifier identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignedMilestoneVerifier {
+    pub verifier_id: PartyId,
+}
+
+impl ProgressVerifier for SignedMilestoneVerifier {
+    fn verify_progress(&self, _prev: &Allowance, milestone: &ProgressMilestone) -> Result<(), TabError> {
+        if !ct_eq_bytes32(&milestone.verifier_vk.party_id(), &self.verifier_id)
+            || !milestone.signature_valid()
+        {
+            return Err(TabError::ProgressCheckpointInvalid);
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Payer-Side Tab Issuer
+// ============================================================================
+
+/// Payer-side issuer: allocates disjoint budget intervals and signs grants. It has no settlement
+/// authority; all money moves through [`TabEscrowState`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
-    pub tab_id: TabId,
-    pub principal_pk: PqVerifierKey,
-    pub total_budget: u64,
-    pub settled_spent: u64,
-    pub active_allowances: BTreeMap<AllowanceId, AllowanceRecord>,
-    pub closed_allowances: BTreeMap<AllowanceId, ClosedAllowanceRecord>,
-    pub era_expiry: u64,
-    pub next_seq: u64,
+    tab_id: TabId,
+    principal_pk: PqVerifierKey,
+    total_budget: u64,
+    era_expiry: u64,
+    scope_ceiling: SubTabScopeCeiling,
+    next_offset: u64,
+    next_seq: u64,
+    rolled: BTreeSet<AllowanceId>,
 }
 
 impl Tab {
-    /// Open a new [`Tab`] with `total_budget` locked until `era_expiry`.
-    pub fn new(
-        tab_id: TabId,
-        principal_pk: PqVerifierKey,
-        total_budget: u64,
-        era_expiry: u64,
-    ) -> Self {
+    /// Issuer for the root escrow opened with `terms`.
+    pub fn new(terms: &TabEscrowTerms) -> Self {
         Self {
-            tab_id,
-            principal_pk,
-            total_budget,
-            settled_spent: 0,
-            active_allowances: BTreeMap::new(),
-            closed_allowances: BTreeMap::new(),
-            era_expiry,
+            tab_id: terms.tab_id(),
+            principal_pk: terms.principal_vk.clone(),
+            total_budget: terms.total_budget,
+            era_expiry: terms.era_expiry,
+            scope_ceiling: SubTabScopeCeiling::unrestricted(),
+            next_offset: 0,
             next_seq: 0,
+            rolled: BTreeSet::new(),
         }
     }
 
-    /// Open a child [`Tab`] backed by a verified [`SignedSubTabGrant`] from a parent [`Tab`].
+    /// Issuer for the child escrow opened by a verified sub-tab grant.
     pub fn from_sub_tab_grant(grant: &SignedSubTabGrant) -> Result<Self, TabError> {
         grant.verify()?;
-        Ok(Self::new(
-            grant.grant.child_tab_id,
-            grant.grant.child_principal_vk.clone(),
-            grant.grant.budget,
-            grant.grant.era_expiry,
-        ))
+        Ok(Self {
+            tab_id: grant.grant.child_tab_id,
+            principal_pk: grant.grant.child_principal_vk.clone(),
+            total_budget: grant.grant.budget,
+            era_expiry: grant.grant.era_expiry,
+            scope_ceiling: grant.grant.scope_ceiling.clone(),
+            next_offset: 0,
+            next_seq: 0,
+            rolled: BTreeSet::new(),
+        })
     }
 
-    /// Sum of `cap_amount` across all currently active allowances.
-    pub fn locked_budget(&self) -> Result<u64, TabError> {
-        let mut sum = 0u64;
-        for rec in self.active_allowances.values() {
-            sum = sum
-                .checked_add(rec.allowance.cap_amount)
-                .ok_or(TabError::BudgetOverflow)?;
-        }
-        Ok(sum)
+    #[inline]
+    pub fn tab_id(&self) -> TabId {
+        self.tab_id
     }
 
-    /// Uncommitted budget immediately available for new grants (`total - settled - locked`).
-    pub fn available_budget(&self) -> Result<u64, TabError> {
-        let locked = self.locked_budget()?;
-        let committed = self
-            .settled_spent
-            .checked_add(locked)
-            .ok_or(TabError::BudgetOverflow)?;
+    #[inline]
+    pub fn principal_vk(&self) -> &PqVerifierKey {
+        &self.principal_pk
+    }
+
+    #[inline]
+    pub fn total_budget(&self) -> u64 {
         self.total_budget
-            .checked_sub(committed)
-            .ok_or(TabError::BudgetOverflow)
     }
 
-    /// Preview the deterministic [`AllowanceId`] that the next [`Self::grant_allowance`] call
-    /// will assign for `(worker_id, scope)` so the worker can derive `pay_root` locally.
-    pub fn preview_next_allowance_id(
-        &self,
-        worker_id: &PartyId,
-        scope: &AllowanceScope,
-    ) -> AllowanceId {
-        derive_allowance_id(&self.tab_id, self.next_seq, worker_id, scope)
+    /// Unallocated budget interval `[next_offset, total_budget)`.
+    #[inline]
+    pub fn available_budget(&self) -> u64 {
+        self.total_budget.saturating_sub(self.next_offset)
     }
 
-    /// Partition a linear budget slice `scope.unit_price * scope.max_ticks` into a signed
-    /// [`SignedAllowance`] committing to `pay_root`.
-    ///
-    /// Enforces `settled_spent + sum(active.cap_amount) + req_cap <= total_budget` with checked
-    /// `u64` arithmetic and consumes one disjoint `WOTS+C` slot (or signs stateless `ML-DSA-44`)
-    /// only after every precondition succeeds.
+    /// Adopt the escrow's current capacity (after top-ups) and skip intervals it already holds.
+    pub fn sync_capacity(&mut self, escrow: &TabEscrowState) -> Result<(), TabError> {
+        if !ct_eq_bytes32(&escrow.escrow_id(), &self.tab_id) {
+            return Err(TabError::TabIdMismatch);
+        }
+        self.total_budget = escrow.total_budget();
+        self.next_offset = self.next_offset.max(escrow.next_free_offset());
+        Ok(())
+    }
+
+    /// PayWord domain the next fresh grant to `(worker_id, payee_id)` will carry.
+    pub fn preview_next_payword_domain(&self, worker_id: &PartyId, payee_id: &PartyId) -> Digest32 {
+        derive_payword_domain(
+            &self.tab_id,
+            &self.principal_pk.party_id(),
+            self.next_seq,
+            worker_id,
+            payee_id,
+            self.next_offset,
+            0,
+        )
+    }
+
+    /// PayWord domain the lease rolled from `prev` will carry.
+    pub fn preview_roll_payword_domain(&self, prev: &Allowance) -> Digest32 {
+        derive_payword_domain(
+            &self.tab_id,
+            &self.principal_pk.party_id(),
+            self.next_seq,
+            &prev.worker_id,
+            &prev.scope.payee_id,
+            self.next_offset,
+            prev.lease_epoch.saturating_add(1),
+        )
+    }
+
+    fn alloc_interval(&self, size: u64) -> Result<(u64, u64, u64, u64), TabError> {
+        let offset = self.next_offset;
+        let end = offset.checked_add(size).ok_or(TabError::BudgetOverflow)?;
+        if end > self.total_budget {
+            return Err(TabError::InsufficientBudget);
+        }
+        let seq = self.next_seq;
+        let next_seq = seq.checked_add(1).ok_or(TabError::DuplicateAllowanceId)?;
+        Ok((offset, end, seq, next_seq))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn issue(
+        &mut self,
+        signer: &mut TabSigner,
+        worker_id: PartyId,
+        scope: AllowanceScope,
+        claim_grace: u64,
+        pay_root: Digest32,
+        era_now: u64,
+        lease_epoch: u64,
+    ) -> Result<SignedAllowance, TabError> {
+        if signer.verifier_key() != self.principal_pk {
+            return Err(TabError::PrincipalKeyMismatch);
+        }
+        if claim_grace < MIN_CLAIM_GRACE_ERAS {
+            return Err(TabError::ClaimGraceTooShort);
+        }
+        if era_now > scope.era_ttl || scope.era_ttl > self.era_expiry {
+            return Err(TabError::InvalidExpiry);
+        }
+        scope.era_ttl.checked_add(claim_grace).ok_or(TabError::InvalidExpiry)?;
+        let cap_amount = scope.cap_amount()?;
+        if !scope.is_attenuation_of(&self.scope_ceiling) {
+            return Err(TabError::DelegationChainInvalid);
+        }
+        let (offset, end, seq, next_seq) = self.alloc_interval(cap_amount)?;
+        let mut allowance = Allowance {
+            tab_id: self.tab_id,
+            allowance_id: [0u8; 32],
+            principal_id: self.principal_pk.party_id(),
+            worker_id,
+            scope,
+            cap_amount,
+            claim_grace,
+            pay_root,
+            seq,
+            budget_offset: offset,
+            lease_epoch,
+        };
+        allowance.allowance_id = derive_allowance_id(&allowance);
+        allowance.validate()?;
+        let signature = signer.sign(DOM_ALLOWANCE_GRANT, &allowance.signing_digest())?;
+        self.next_offset = end;
+        self.next_seq = next_seq;
+        Ok(SignedAllowance {
+            allowance,
+            principal_vk: self.principal_pk.clone(),
+            signature,
+        })
+    }
+
+    /// Sign a fresh allowance over the next free interval of size `scope.cap_amount()`.
     pub fn grant_allowance(
         &mut self,
         signer: &mut TabSigner,
@@ -1890,126 +2683,54 @@ impl Tab {
         pay_root: Digest32,
         era_now: u64,
     ) -> Result<SignedAllowance, TabError> {
-        if signer.verifier_key() != self.principal_pk {
-            return Err(TabError::PrincipalKeyMismatch);
-        }
-        if era_now > self.era_expiry || era_now > scope.era_ttl || scope.era_ttl > self.era_expiry {
-            return Err(TabError::InvalidExpiry);
-        }
-        let _ = scope
-            .era_ttl
-            .checked_add(claim_grace)
-            .ok_or(TabError::InvalidExpiry)?;
-        let cap_amount = scope.cap_amount()?;
-
-        let locked = self.locked_budget()?;
-        let new_committed = self
-            .settled_spent
-            .checked_add(locked)
-            .and_then(|v| v.checked_add(cap_amount))
-            .ok_or(TabError::BudgetOverflow)?;
-        if new_committed > self.total_budget {
-            return Err(TabError::InsufficientBudget);
-        }
-
-        let seq = self.next_seq;
-        let next_seq = seq.checked_add(1).ok_or(TabError::DuplicateAllowanceId)?;
-        let allowance_id = derive_allowance_id(&self.tab_id, seq, &worker_id, &scope);
-        if self.active_allowances.contains_key(&allowance_id)
-            || self.closed_allowances.contains_key(&allowance_id)
-        {
-            return Err(TabError::DuplicateAllowanceId);
-        }
-
-        let allowance = Allowance {
-            tab_id: self.tab_id,
-            allowance_id,
-            principal_id: self.principal_pk.party_id(),
-            worker_id,
-            scope,
-            cap_amount,
-            claim_grace,
-            pay_root,
-            seq,
-        };
-        let digest = allowance.signing_digest();
-        let signature = signer.sign(DOM_ALLOWANCE_GRANT, &digest)?;
-
-        self.active_allowances.insert(
-            allowance_id,
-            AllowanceRecord {
-                allowance: allowance.clone(),
-                highest_claimed_tick: 0,
-                highest_claimed_preimage: pay_root,
-            },
-        );
-        self.next_seq = next_seq;
-
-        Ok(SignedAllowance {
-            allowance,
-            principal_vk: self.principal_pk.clone(),
-            signature,
-        })
+        self.issue(signer, worker_id, scope, claim_grace, pay_root, era_now, 0)
     }
 
-    /// Delegate a dedicated budget slice `sub_budget` to a child [`Tab`] for recursive tree fan-out.
-    ///
-    /// Deducts `sub_budget` from this `Tab`'s budget immediately (`settled_spent += sub_budget`)
-    /// so parent + child spending can never exceed the root `total_budget`.
+    /// Sign a sub-tab grant over the next free interval of size `sub_budget`.
+    #[allow(clippy::too_many_arguments)]
     pub fn grant_sub_tab(
         &mut self,
         signer: &mut TabSigner,
         child_principal_vk: PqVerifierKey,
         sub_budget: u64,
         sub_era_expiry: u64,
+        sub_claim_grace: u64,
         scope_ceiling: SubTabScopeCeiling,
         era_now: u64,
     ) -> Result<SignedSubTabGrant, TabError> {
         if signer.verifier_key() != self.principal_pk {
             return Err(TabError::PrincipalKeyMismatch);
         }
-        if sub_budget == 0 || scope_ceiling.resource_prefix.len() > MAX_RESOURCE_PREFIX_LEN {
+        if sub_budget == 0 {
             return Err(TabError::InvalidScope);
         }
-        if era_now > self.era_expiry || era_now > sub_era_expiry || sub_era_expiry > self.era_expiry
-        {
+        if sub_claim_grace < MIN_CLAIM_GRACE_ERAS {
+            return Err(TabError::ClaimGraceTooShort);
+        }
+        if era_now > sub_era_expiry || sub_era_expiry > self.era_expiry {
             return Err(TabError::InvalidExpiry);
         }
-        let locked = self.locked_budget()?;
-        let new_committed = self
-            .settled_spent
-            .checked_add(locked)
-            .and_then(|v| v.checked_add(sub_budget))
-            .ok_or(TabError::BudgetOverflow)?;
-        if new_committed > self.total_budget {
-            return Err(TabError::InsufficientBudget);
+        if !scope_ceiling.is_attenuation_of(&self.scope_ceiling) {
+            return Err(TabError::DelegationChainInvalid);
         }
-
-        let seq = self.next_seq;
-        let next_seq = seq.checked_add(1).ok_or(TabError::DuplicateAllowanceId)?;
-        let child_id = child_principal_vk.party_id();
-        let child_tab_id =
-            derive_sub_tab_id(&self.tab_id, seq, &child_id, sub_budget, sub_era_expiry);
-
-        let grant = SubTabGrant {
+        let (offset, end, seq, next_seq) = self.alloc_interval(sub_budget)?;
+        let mut grant = SubTabGrant {
             parent_tab_id: self.tab_id,
-            child_tab_id,
+            child_tab_id: [0u8; 32],
             parent_principal_id: self.principal_pk.party_id(),
             child_principal_vk,
             budget: sub_budget,
+            budget_offset: offset,
             era_expiry: sub_era_expiry,
+            claim_grace: sub_claim_grace,
             scope_ceiling,
             seq,
         };
-        let digest = grant.signing_digest();
-        let signature = signer.sign(DOM_SUBTAB_GRANT, &digest)?;
-
-        self.settled_spent = self
-            .settled_spent
-            .checked_add(sub_budget)
-            .ok_or(TabError::BudgetOverflow)?;
+        grant.child_tab_id = derive_sub_tab_id(&grant);
+        grant.validate()?;
+        let signature = signer.sign(DOM_SUBTAB_GRANT, &grant.signing_digest())?;
+        self.next_offset = end;
         self.next_seq = next_seq;
-
         Ok(SignedSubTabGrant {
             grant,
             parent_vk: self.principal_pk.clone(),
@@ -2017,44 +2738,673 @@ impl Tab {
         })
     }
 
-    /// Record a payee's PayWord voucher during `[0, era_ttl + claim_grace]`.
+    /// Roll lease `prev` into lease epoch `prev.lease_epoch + 1`, exposing at most
+    /// `policy.lease_slice` for `policy.lease_eras` eras starting at `era_now`.
     ///
-    /// Idempotent and max-tick-wins: valid lower or equal vouchers are still verified against
-    /// `pay_root` (rejecting forged preimages) and leave `highest_claimed_tick` intact.
-    pub fn settle_payee_voucher(
+    /// Requires `era_now > prev.scope.era_ttl` (no two leases of one lineage are servable in the
+    /// same era), a milestone over `prev` from a verifier that is neither `prev`'s worker nor its
+    /// payee and that `verifier` accepts, and that `prev` was never rolled before.
+    #[allow(clippy::too_many_arguments)]
+    pub fn roll_allowance(
         &mut self,
-        voucher: &PayeeVoucher,
+        signer: &mut TabSigner,
+        prev: &SignedAllowance,
+        milestone: &ProgressMilestone,
+        verifier: &dyn ProgressVerifier,
+        policy: &RollingLeasePolicy,
+        pay_root: Digest32,
         era_now: u64,
-    ) -> Result<u32, TabError> {
-        if !ct_eq_bytes32(&voucher.tab_id, &self.tab_id) {
+    ) -> Result<SignedAllowance, TabError> {
+        policy.validate(self.total_budget)?;
+        prev.verify()?;
+        let p = &prev.allowance;
+        if !ct_eq_bytes32(&p.tab_id, &self.tab_id) {
             return Err(TabError::TabIdMismatch);
         }
-        if self.closed_allowances.contains_key(&voucher.allowance_id) {
+        if prev.principal_vk != self.principal_pk {
+            return Err(TabError::PrincipalKeyMismatch);
+        }
+        if self.rolled.contains(&p.allowance_id) {
+            return Err(TabError::LeaseAlreadyRolled);
+        }
+        if era_now <= p.scope.era_ttl {
+            return Err(TabError::LeasePolicyViolation);
+        }
+        if !ct_eq_bytes32(&milestone.tab_id, &p.tab_id)
+            || !ct_eq_bytes32(&milestone.prev_allowance_id, &p.allowance_id)
+            || milestone.prev_lease_epoch != p.lease_epoch
+            || !ct_eq_bytes32(&milestone.worker_id, &p.worker_id)
+            || !ct_eq_bytes32(&milestone.payee_id, &p.scope.payee_id)
+        {
+            return Err(TabError::ProgressCheckpointInvalid);
+        }
+        let verifier_party = milestone.verifier_vk.party_id();
+        if ct_eq_bytes32(&verifier_party, &p.worker_id) || ct_eq_bytes32(&verifier_party, &p.scope.payee_id) {
+            return Err(TabError::ProgressCheckpointInvalid);
+        }
+        verifier.verify_progress(p, milestone)?;
+
+        let ticks = (policy.lease_slice / p.scope.unit_price).min(u64::from(MAX_ALLOWANCE_TICKS));
+        if ticks == 0 {
+            return Err(TabError::LeasePolicyViolation);
+        }
+        let era_ttl = era_now
+            .checked_add(policy.lease_eras - 1)
+            .ok_or(TabError::InvalidExpiry)?;
+        let scope = AllowanceScope {
+            payee_id: p.scope.payee_id,
+            resource_prefix: p.scope.resource_prefix.clone(),
+            tool_allowlist: p.scope.tool_allowlist.clone(),
+            unit_price: p.scope.unit_price,
+            max_ticks: ticks as u32,
+            era_ttl,
+        };
+        let epoch = p.lease_epoch.checked_add(1).ok_or(TabError::BudgetOverflow)?;
+        let rolled = self.issue(signer, p.worker_id, scope, policy.claim_grace, pay_root, era_now, epoch)?;
+        self.rolled.insert(p.allowance_id);
+        Ok(rolled)
+    }
+
+    /// Serialize into canonical `DTAB0002` wire bytes.
+    pub fn to_wire(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&TAB_WIRE_MAGIC);
+        out.extend_from_slice(&self.tab_id);
+        encode_verifier_key(&self.principal_pk, &mut out);
+        out.extend_from_slice(&self.total_budget.to_le_bytes());
+        out.extend_from_slice(&self.era_expiry.to_le_bytes());
+        encode_ceiling(&self.scope_ceiling, &mut out);
+        out.extend_from_slice(&self.next_offset.to_le_bytes());
+        out.extend_from_slice(&self.next_seq.to_le_bytes());
+        out.extend_from_slice(&(self.rolled.len() as u32).to_le_bytes());
+        for id in &self.rolled {
+            out.extend_from_slice(id);
+        }
+        out
+    }
+
+    /// Decode from canonical `DTAB0002` wire bytes.
+    pub fn from_wire(bytes: &[u8]) -> Result<Self, TabError> {
+        let mut r = WireReader::new(bytes);
+        r.expect_magic(&TAB_WIRE_MAGIC)?;
+        let tab_id = r.read_array32()?;
+        let principal_pk = decode_verifier_key(&mut r)?;
+        let total_budget = r.read_u64()?;
+        let era_expiry = r.read_u64()?;
+        let scope_ceiling = decode_ceiling(&mut r)?;
+        let next_offset = r.read_u64()?;
+        let next_seq = r.read_u64()?;
+        if next_offset > total_budget {
+            return Err(TabError::MalformedWire);
+        }
+        let count = r.read_u32()? as usize;
+        if count > MAX_WIRE_ALLOWANCES {
+            return Err(TabError::MalformedWire);
+        }
+        let mut rolled = BTreeSet::new();
+        let mut prev: Option<AllowanceId> = None;
+        for _ in 0..count {
+            let id = r.read_array32()?;
+            if prev.is_some_and(|p| id <= p) {
+                return Err(TabError::MalformedWire);
+            }
+            prev = Some(id);
+            rolled.insert(id);
+        }
+        r.finish()?;
+        Ok(Self {
+            tab_id,
+            principal_pk,
+            total_budget,
+            era_expiry,
+            scope_ceiling,
+            next_offset,
+            next_seq,
+            rolled,
+        })
+    }
+}
+
+// ============================================================================
+// Neutral Escrow Adjudicator
+// ============================================================================
+
+/// Open allowance held by the escrow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscrowAllowanceRecord {
+    pub allowance: Allowance,
+    /// Highest verified PayWord tick submitted by the payee (`0..=max_ticks`).
+    pub highest_claimed_tick: u32,
+    /// Verified preimage matching `highest_claimed_tick` (`pay_root` when `0`).
+    pub highest_claimed_preimage: Digest32,
+    /// Consensus era at which an expiry reclaim was publicly initiated.
+    pub reclaim_initiated_era: Option<u64>,
+}
+
+/// How an allowance reached final settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CloseKind {
+    /// Payee-signed cooperative close.
+    CooperativePayeeSigned = 1,
+    /// Two-phase expiry reclaim at the highest voucher on record.
+    ExpiredReclaim = 2,
+}
+
+impl CloseKind {
+    #[inline]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::CooperativePayeeSigned),
+            2 => Some(Self::ExpiredReclaim),
+            _ => None,
+        }
+    }
+}
+
+/// Immutable settlement record retained to refuse replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosedAllowanceRecord {
+    pub budget_offset: u64,
+    pub cap_amount: u64,
+    pub final_tick: u32,
+    pub payout: u64,
+    pub slack_reclaimed: u64,
+    pub kind: CloseKind,
+}
+
+/// Summary returned by allowance settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReclaimSettlement {
+    pub allowance_id: AllowanceId,
+    pub final_tick: u32,
+    pub payout: u64,
+    pub slack_reclaimed: u64,
+    pub kind: CloseKind,
+}
+
+/// What occupies a registered budget interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IntervalKind {
+    Allowance = 1,
+    SubTab = 2,
+}
+
+impl IntervalKind {
+    #[inline]
+    const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Allowance),
+            2 => Some(Self::SubTab),
+            _ => None,
+        }
+    }
+}
+
+/// Append-only registry entry `[offset, end)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisteredInterval {
+    pub end: u64,
+    pub node_id: Digest32,
+    pub kind: IntervalKind,
+}
+
+/// Open sub-tab: its grant and its child escrow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubTabEscrowRecord {
+    pub grant: SubTabGrant,
+    pub child: Box<TabEscrowState>,
+}
+
+/// How a sub-tab was returned to its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SubTabCloseKind {
+    /// Permissionless reclaim after `era_expiry + claim_grace`.
+    ExpiredReclaim = 1,
+    /// Early release co-signed by the child principal.
+    CoSignedRelease = 2,
+}
+
+impl SubTabCloseKind {
+    #[inline]
+    const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::ExpiredReclaim),
+            2 => Some(Self::CoSignedRelease),
+            _ => None,
+        }
+    }
+}
+
+/// Settlement record of a closed sub-tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosedSubTabRecord {
+    pub budget_offset: u64,
+    pub budget: u64,
+    /// Total paid to payees inside the sub-tab (recursively).
+    pub child_paid: u64,
+    /// `budget - child_paid`, returned to the parent.
+    pub refunded: u64,
+    pub kind: SubTabCloseKind,
+}
+
+/// Summary returned by sub-tab reclaim / release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubTabSettlement {
+    pub child_tab_id: TabId,
+    pub child_paid: u64,
+    pub refunded: u64,
+    pub kind: SubTabCloseKind,
+}
+
+/// Child-principal signature releasing a quiescent sub-tab before its expiry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubTabRelease {
+    pub child_tab_id: TabId,
+    pub signature: PqSignature,
+}
+
+impl SubTabRelease {
+    pub fn signing_digest(child_tab_id: &TabId) -> Digest32 {
+        cshake256_framed_32(DOM_SUBTAB_RELEASE, &[child_tab_id])
+    }
+
+    pub fn sign(child_signer: &mut TabSigner, child_tab_id: TabId) -> Result<Self, TabError> {
+        let digest = Self::signing_digest(&child_tab_id);
+        Ok(Self {
+            child_tab_id,
+            signature: child_signer.sign(DOM_SUBTAB_RELEASE, &digest)?,
+        })
+    }
+}
+
+/// Two principal-signed allowances of one escrow whose budget intervals overlap. `victim` is the
+/// one the escrow refused (it is not registered).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivocationEvidence {
+    pub first: SignedAllowance,
+    pub victim: SignedAllowance,
+}
+
+/// Payment out of the slashing reserve to the victim's payee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlashSettlement {
+    pub victim_allowance_id: AllowanceId,
+    pub beneficiary_payee_id: PartyId,
+    pub amount: u64,
+}
+
+/// Neutral escrow settlement state machine.
+///
+/// Time enters only through [`Self::advance_era`] (the consensus clock of the embedding);
+/// no settlement method takes a caller-supplied era. Conservation invariant
+/// ([`Self::check_invariants`]):
+/// `settled_payout + released_slack + locked_budget = registered_volume <= total_budget`, where
+/// the registry is append-only and pairwise disjoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabEscrowState {
+    escrow_id: TabId,
+    principal_vk: PqVerifierKey,
+    total_budget: u64,
+    slashing_reserve: u64,
+    era_expiry: u64,
+    scope_ceiling: SubTabScopeCeiling,
+    depth: u8,
+    consensus_era: u64,
+    settled_payout: u64,
+    released_slack: u64,
+    slashed: u64,
+    registry: BTreeMap<u64, RegisteredInterval>,
+    open: BTreeMap<AllowanceId, EscrowAllowanceRecord>,
+    closed: BTreeMap<AllowanceId, ClosedAllowanceRecord>,
+    sub_tabs: BTreeMap<TabId, SubTabEscrowRecord>,
+    closed_sub_tabs: BTreeMap<TabId, ClosedSubTabRecord>,
+    revoked: BTreeSet<Digest32>,
+    slashed_victims: BTreeSet<AllowanceId>,
+}
+
+impl RevocationCheck for TabEscrowState {
+    fn is_revoked(&self, id: &Digest32) -> bool {
+        self.revoked.contains(id)
+    }
+}
+
+impl TabEscrowState {
+    /// Open a root escrow; its identifier is `terms.tab_id()` and its clock starts at `open_era`.
+    pub fn open(terms: &TabEscrowTerms) -> Result<Self, TabError> {
+        if terms.total_budget == 0 {
+            return Err(TabError::InvalidScope);
+        }
+        if terms.open_era > terms.era_expiry {
+            return Err(TabError::InvalidExpiry);
+        }
+        Ok(Self::empty(
+            terms.tab_id(),
+            terms.principal_vk.clone(),
+            terms.total_budget,
+            terms.slashing_reserve,
+            terms.era_expiry,
+            SubTabScopeCeiling::unrestricted(),
+            0,
+            terms.open_era,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn empty(
+        escrow_id: TabId,
+        principal_vk: PqVerifierKey,
+        total_budget: u64,
+        slashing_reserve: u64,
+        era_expiry: u64,
+        scope_ceiling: SubTabScopeCeiling,
+        depth: u8,
+        consensus_era: u64,
+    ) -> Self {
+        Self {
+            escrow_id,
+            principal_vk,
+            total_budget,
+            slashing_reserve,
+            era_expiry,
+            scope_ceiling,
+            depth,
+            consensus_era,
+            settled_payout: 0,
+            released_slack: 0,
+            slashed: 0,
+            registry: BTreeMap::new(),
+            open: BTreeMap::new(),
+            closed: BTreeMap::new(),
+            sub_tabs: BTreeMap::new(),
+            closed_sub_tabs: BTreeMap::new(),
+            revoked: BTreeSet::new(),
+            slashed_victims: BTreeSet::new(),
+        }
+    }
+
+    #[inline]
+    pub fn escrow_id(&self) -> TabId {
+        self.escrow_id
+    }
+
+    #[inline]
+    pub fn principal_vk(&self) -> &PqVerifierKey {
+        &self.principal_vk
+    }
+
+    #[inline]
+    pub fn total_budget(&self) -> u64 {
+        self.total_budget
+    }
+
+    #[inline]
+    pub fn slashing_reserve(&self) -> u64 {
+        self.slashing_reserve
+    }
+
+    #[inline]
+    pub fn era_expiry(&self) -> u64 {
+        self.era_expiry
+    }
+
+    #[inline]
+    pub fn consensus_era(&self) -> u64 {
+        self.consensus_era
+    }
+
+    /// Total paid to payees (including payouts inside closed sub-tabs).
+    #[inline]
+    pub fn settled_payout(&self) -> u64 {
+        self.settled_payout
+    }
+
+    /// Unspent budget released back to the principal (slack and sub-tab refunds).
+    #[inline]
+    pub fn released_slack(&self) -> u64 {
+        self.released_slack
+    }
+
+    /// Paid out of the slashing reserve.
+    #[inline]
+    pub fn slashed(&self) -> u64 {
+        self.slashed
+    }
+
+    /// Budget held by open allowances and open sub-tabs.
+    pub fn locked_budget(&self) -> Result<u64, TabError> {
+        let mut sum = 0u64;
+        for rec in self.open.values() {
+            sum = sum.checked_add(rec.allowance.cap_amount).ok_or(TabError::BudgetOverflow)?;
+        }
+        for st in self.sub_tabs.values() {
+            sum = sum.checked_add(st.grant.budget).ok_or(TabError::BudgetOverflow)?;
+        }
+        Ok(sum)
+    }
+
+    /// Sum of all registered interval lengths.
+    pub fn registered_volume(&self) -> Result<u64, TabError> {
+        let mut sum = 0u64;
+        for (start, iv) in &self.registry {
+            sum = sum
+                .checked_add(iv.end.checked_sub(*start).ok_or(TabError::BudgetOverflow)?)
+                .ok_or(TabError::BudgetOverflow)?;
+        }
+        Ok(sum)
+    }
+
+    /// End of the highest registered interval (`0` if none).
+    pub fn next_free_offset(&self) -> u64 {
+        self.registry.values().next_back().map_or(0, |iv| iv.end)
+    }
+
+    pub fn open_allowance(&self, allowance_id: &AllowanceId) -> Option<&EscrowAllowanceRecord> {
+        self.open.get(allowance_id)
+    }
+
+    pub fn closed_allowance(&self, allowance_id: &AllowanceId) -> Option<&ClosedAllowanceRecord> {
+        self.closed.get(allowance_id)
+    }
+
+    pub fn closed_sub_tab(&self, child_tab_id: &TabId) -> Option<&ClosedSubTabRecord> {
+        self.closed_sub_tabs.get(child_tab_id)
+    }
+
+    /// Child escrow of an open sub-tab.
+    pub fn sub_tab(&self, child_tab_id: &TabId) -> Option<&TabEscrowState> {
+        self.sub_tabs.get(child_tab_id).map(|s| s.child.as_ref())
+    }
+
+    /// Mutable child escrow of an open sub-tab (registrations, vouchers and closes inside it).
+    pub fn sub_tab_mut(&mut self, child_tab_id: &TabId) -> Option<&mut TabEscrowState> {
+        self.sub_tabs.get_mut(child_tab_id).map(|s| s.child.as_mut())
+    }
+
+    /// No open allowances and no open sub-tabs.
+    pub fn is_quiescent(&self) -> bool {
+        self.open.is_empty() && self.sub_tabs.is_empty()
+    }
+
+    /// Advance the consensus clock (monotone), propagating to every child escrow.
+    pub fn advance_era(&mut self, consensus_era: u64) -> Result<(), TabError> {
+        if consensus_era < self.consensus_era {
+            return Err(TabError::ConsensusEraRegression);
+        }
+        self.consensus_era = consensus_era;
+        for st in self.sub_tabs.values_mut() {
+            st.child.advance_era(consensus_era)?;
+        }
+        Ok(())
+    }
+
+    /// Deposit `amount` into a root escrow, extending its budget interval space.
+    pub fn top_up(&mut self, amount: u64) -> Result<(), TabError> {
+        if self.depth != 0 {
+            return Err(TabError::DelegationChainInvalid);
+        }
+        self.total_budget = self.total_budget.checked_add(amount).ok_or(TabError::BudgetOverflow)?;
+        Ok(())
+    }
+
+    /// Apply a principal-signed revocation (blocks future registrations only).
+    pub fn revoke(&mut self, notice: &SignedRevocation) -> Result<(), TabError> {
+        if !ct_eq_bytes32(&notice.escrow_id, &self.escrow_id) {
+            return Err(TabError::TabIdMismatch);
+        }
+        let digest = SignedRevocation::signing_digest(&notice.escrow_id, &notice.revoked_id);
+        if !self.principal_vk.verify(DOM_REVOCATION, &digest, &notice.signature) {
+            return Err(TabError::InvalidPrincipalSignature);
+        }
+        self.revoked.insert(notice.revoked_id);
+        Ok(())
+    }
+
+    /// `[offset, offset + size)` lies in `[0, total_budget)` and overlaps no registered interval.
+    fn check_interval_free(&self, offset: u64, size: u64) -> Result<u64, TabError> {
+        let end = offset.checked_add(size).ok_or(TabError::BudgetOverflow)?;
+        if size == 0 || end > self.total_budget {
+            return Err(TabError::BudgetPartitionOutOfRange);
+        }
+        // Registered intervals are disjoint, so only the last one starting before `end` can overlap.
+        if let Some((_, prev)) = self.registry.range(..end).next_back()
+            && prev.end > offset
+        {
+            return Err(TabError::BudgetPartitionOverlap);
+        }
+        Ok(end)
+    }
+
+    /// Permissionlessly register a principal-signed allowance. The first registration of a budget
+    /// interval wins; any later allowance overlapping it is refused.
+    pub fn register_allowance(&mut self, signed: &SignedAllowance) -> Result<(), TabError> {
+        signed.verify()?;
+        let a = &signed.allowance;
+        if !ct_eq_bytes32(&a.tab_id, &self.escrow_id) {
+            return Err(TabError::TabIdMismatch);
+        }
+        if signed.principal_vk != self.principal_vk {
+            return Err(TabError::PrincipalKeyMismatch);
+        }
+        if self.open.contains_key(&a.allowance_id) || self.closed.contains_key(&a.allowance_id) {
+            return Err(TabError::DuplicateAllowanceId);
+        }
+        if self.revoked.contains(&a.allowance_id)
+            || self.revoked.contains(&a.worker_id)
+            || self.revoked.contains(&a.scope.payee_id)
+        {
+            return Err(TabError::Revoked);
+        }
+        if !a.scope.is_attenuation_of(&self.scope_ceiling) {
+            return Err(TabError::DelegationChainInvalid);
+        }
+        if self.consensus_era > a.scope.era_ttl || a.scope.era_ttl > self.era_expiry {
+            return Err(TabError::InvalidExpiry);
+        }
+        let end = self.check_interval_free(a.budget_offset, a.cap_amount)?;
+        self.registry.insert(
+            a.budget_offset,
+            RegisteredInterval {
+                end,
+                node_id: a.allowance_id,
+                kind: IntervalKind::Allowance,
+            },
+        );
+        self.open.insert(
+            a.allowance_id,
+            EscrowAllowanceRecord {
+                allowance: a.clone(),
+                highest_claimed_tick: 0,
+                highest_claimed_preimage: a.pay_root,
+                reclaim_initiated_era: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Register a principal-signed sub-tab grant, opening its child escrow over the interval.
+    pub fn register_sub_tab(&mut self, signed: &SignedSubTabGrant) -> Result<(), TabError> {
+        signed.verify()?;
+        let g = &signed.grant;
+        if !ct_eq_bytes32(&g.parent_tab_id, &self.escrow_id) {
+            return Err(TabError::TabIdMismatch);
+        }
+        if signed.parent_vk != self.principal_vk {
+            return Err(TabError::PrincipalKeyMismatch);
+        }
+        if self.revoked.contains(&g.child_tab_id) || self.revoked.contains(&g.child_principal_vk.party_id()) {
+            return Err(TabError::Revoked);
+        }
+        if self.depth >= MAX_SUBTAB_DEPTH || !g.scope_ceiling.is_attenuation_of(&self.scope_ceiling) {
+            return Err(TabError::DelegationChainInvalid);
+        }
+        if self.consensus_era > g.era_expiry || g.era_expiry > self.era_expiry {
+            return Err(TabError::InvalidExpiry);
+        }
+        if self.sub_tabs.contains_key(&g.child_tab_id) || self.closed_sub_tabs.contains_key(&g.child_tab_id) {
+            return Err(TabError::DuplicateAllowanceId);
+        }
+        let end = self.check_interval_free(g.budget_offset, g.budget)?;
+        let child = Self::empty(
+            g.child_tab_id,
+            g.child_principal_vk.clone(),
+            g.budget,
+            0,
+            g.era_expiry,
+            g.scope_ceiling.clone(),
+            self.depth + 1,
+            self.consensus_era,
+        );
+        self.registry.insert(
+            g.budget_offset,
+            RegisteredInterval {
+                end,
+                node_id: g.child_tab_id,
+                kind: IntervalKind::SubTab,
+            },
+        );
+        self.sub_tabs.insert(
+            g.child_tab_id,
+            SubTabEscrowRecord {
+                grant: g.clone(),
+                child: Box::new(child),
+            },
+        );
+        Ok(())
+    }
+
+    fn open_record_mut(&mut self, tab_id: &TabId, allowance_id: &AllowanceId) -> Result<&mut EscrowAllowanceRecord, TabError> {
+        if !ct_eq_bytes32(tab_id, &self.escrow_id) {
+            return Err(TabError::TabIdMismatch);
+        }
+        if self.closed.contains_key(allowance_id) {
             return Err(TabError::AllowanceAlreadyClosed);
         }
-        let rec = self
-            .active_allowances
-            .get_mut(&voucher.allowance_id)
-            .ok_or(TabError::UnknownAllowance)?;
-        let deadline = rec.allowance.claim_deadline()?;
-        if era_now > deadline {
-            return Err(TabError::ClaimWindowExpired);
-        }
+        self.open.get_mut(allowance_id).ok_or(TabError::UnknownAllowance)
+    }
+
+    /// Record a payee voucher. Accepted for as long as the allowance is open, including during a
+    /// pending expiry reclaim's challenge window. Max-tick-wins and idempotent; lower vouchers are
+    /// still verified against `pay_root`.
+    pub fn settle_payee_voucher(&mut self, voucher: &PayeeVoucher) -> Result<u32, TabError> {
+        let escrow_id = self.escrow_id;
+        let rec = self.open_record_mut(&voucher.tab_id, &voucher.allowance_id)?;
         if voucher.tick > rec.allowance.scope.max_ticks {
             return Err(TabError::TickExceedsMax);
         }
-
+        let domain = rec.allowance.payword_domain();
         if voucher.tick > rec.highest_claimed_tick {
             let delta = voucher.tick - rec.highest_claimed_tick;
-            let reached = payword_iterate(&self.tab_id, &voucher.allowance_id, voucher.preimage, delta);
+            let reached = payword_iterate(&escrow_id, &domain, voucher.preimage, delta);
             if !ct_eq_bytes32(&reached, &rec.highest_claimed_preimage) {
                 return Err(TabError::InvalidPaywordPreimage);
             }
             rec.highest_claimed_tick = voucher.tick;
             rec.highest_claimed_preimage = voucher.preimage;
         } else {
-            let reached =
-                payword_iterate(&self.tab_id, &voucher.allowance_id, voucher.preimage, voucher.tick);
+            let reached = payword_iterate(&escrow_id, &domain, voucher.preimage, voucher.tick);
             if !ct_eq_bytes32(&reached, &rec.allowance.pay_root) {
                 return Err(TabError::InvalidPaywordPreimage);
             }
@@ -2062,32 +3412,48 @@ impl Tab {
         Ok(rec.highest_claimed_tick)
     }
 
-    /// Collusion-proof early slack reclaim (`era_now <= era_ttl + claim_grace`).
-    ///
-    /// Requires **payee `allowance.scope.payee_id`'s valid PQ signature** over
-    /// `(tab_id, allowance_id, final_tick, final_preimage)` AND a valid PayWord preimage for
-    /// `final_tick >= highest_claimed_tick`. A compromised worker cannot forge a `"final_tick = 0"`
-    /// unilateral stitch receipt while spending at the payee, nor can a malicious payee overclaim
-    /// without preimages from the worker.
-    pub fn reclaim_early(
-        &mut self,
-        receipt: &EarlyCloseReceipt,
-        era_now: u64,
-    ) -> Result<ReclaimSettlement, TabError> {
-        if !ct_eq_bytes32(&receipt.tab_id, &self.tab_id) {
-            return Err(TabError::TabIdMismatch);
-        }
-        if self.closed_allowances.contains_key(&receipt.allowance_id) {
-            return Err(TabError::AllowanceAlreadyClosed);
-        }
-        let rec = self
-            .active_allowances
-            .get(&receipt.allowance_id)
-            .ok_or(TabError::UnknownAllowance)?;
-        let deadline = rec.allowance.claim_deadline()?;
-        if era_now > deadline {
-            return Err(TabError::ClaimWindowExpired);
-        }
+    fn close_allowance(&mut self, allowance_id: &AllowanceId, final_tick: u32, kind: CloseKind) -> Result<ReclaimSettlement, TabError> {
+        let rec = self.open.get(allowance_id).ok_or(TabError::UnknownAllowance)?;
+        let payout = u64::from(final_tick)
+            .checked_mul(rec.allowance.scope.unit_price)
+            .ok_or(TabError::BudgetOverflow)?;
+        let slack_reclaimed = rec
+            .allowance
+            .cap_amount
+            .checked_sub(payout)
+            .ok_or(TabError::BudgetOverflow)?;
+        let settled = self.settled_payout.checked_add(payout).ok_or(TabError::BudgetOverflow)?;
+        let released = self
+            .released_slack
+            .checked_add(slack_reclaimed)
+            .ok_or(TabError::BudgetOverflow)?;
+        let closed = ClosedAllowanceRecord {
+            budget_offset: rec.allowance.budget_offset,
+            cap_amount: rec.allowance.cap_amount,
+            final_tick,
+            payout,
+            slack_reclaimed,
+            kind,
+        };
+        self.open.remove(allowance_id);
+        self.settled_payout = settled;
+        self.released_slack = released;
+        self.closed.insert(*allowance_id, closed);
+        Ok(ReclaimSettlement {
+            allowance_id: *allowance_id,
+            final_tick,
+            payout,
+            slack_reclaimed,
+            kind,
+        })
+    }
+
+    /// Close an allowance on the bound payee's signed receipt at `final_tick >= highest voucher`.
+    /// Accepted at any era while the allowance is open.
+    pub fn settle_cooperative_close(&mut self, receipt: &EarlyCloseReceipt) -> Result<ReclaimSettlement, TabError> {
+        let escrow_id = self.escrow_id;
+        let rec = self.open_record_mut(&receipt.tab_id, &receipt.allowance_id)?;
+        let rec = &*rec;
         if receipt.final_tick > rec.allowance.scope.max_ticks {
             return Err(TabError::TickExceedsMax);
         }
@@ -2118,255 +3484,243 @@ impl Tab {
             }
         }
         let reached = payword_iterate(
-            &self.tab_id,
-            &receipt.allowance_id,
+            &escrow_id,
+            &rec.allowance.payword_domain(),
             receipt.final_preimage,
             receipt.final_tick,
         );
         if !ct_eq_bytes32(&reached, &rec.allowance.pay_root) {
             return Err(TabError::InvalidPaywordPreimage);
         }
-
-        let payout = u64::from(receipt.final_tick)
-            .checked_mul(rec.allowance.scope.unit_price)
-            .ok_or(TabError::BudgetOverflow)?;
-        let slack_reclaimed = rec
-            .allowance
-            .cap_amount
-            .checked_sub(payout)
-            .ok_or(TabError::BudgetOverflow)?;
-        let new_settled = self
-            .settled_spent
-            .checked_add(payout)
-            .ok_or(TabError::BudgetOverflow)?;
-
-        self.active_allowances.remove(&receipt.allowance_id);
-        self.settled_spent = new_settled;
-        self.closed_allowances.insert(
-            receipt.allowance_id,
-            ClosedAllowanceRecord {
-                final_tick: receipt.final_tick,
-                payout,
-                slack_reclaimed,
-                kind: CloseKind::EarlyPayeeSigned,
-            },
-        );
-        Ok(ReclaimSettlement {
-            allowance_id: receipt.allowance_id,
-            final_tick: receipt.final_tick,
-            payout,
-            slack_reclaimed,
-            kind: CloseKind::EarlyPayeeSigned,
-        })
+        self.close_allowance(&receipt.allowance_id, receipt.final_tick, CloseKind::CooperativePayeeSigned)
     }
 
-    /// Bounded-TTL post-expiry reclaim (`era_now > era_ttl + claim_grace`).
-    ///
-    /// Deterministically settles `highest_claimed_tick * unit_price` to the payee and frees the
-    /// remaining slack back to `Tab` with **zero worker interaction**.
-    pub fn reclaim_expired(
-        &mut self,
-        allowance_id: &AllowanceId,
-        era_now: u64,
-    ) -> Result<ReclaimSettlement, TabError> {
-        if self.closed_allowances.contains_key(allowance_id) {
-            return Err(TabError::AllowanceAlreadyClosed);
-        }
-        let rec = self
-            .active_allowances
-            .get(allowance_id)
-            .ok_or(TabError::UnknownAllowance)?;
-        let deadline = rec.allowance.claim_deadline()?;
-        if era_now <= deadline {
+    /// Phase 1 of expiry reclaim (permissionless): only once the consensus era exceeds
+    /// `era_ttl + claim_grace`. Returns the earliest era at which phase 2 may finalize.
+    pub fn initiate_expiry_reclaim(&mut self, allowance_id: &AllowanceId) -> Result<u64, TabError> {
+        let era = self.consensus_era;
+        let escrow_id = self.escrow_id;
+        let rec = self.open_record_mut(&escrow_id, allowance_id)?;
+        if era <= rec.allowance.claim_deadline()? {
             return Err(TabError::ExpiryGraceNotElapsed);
         }
+        if rec.reclaim_initiated_era.is_some() {
+            return Err(TabError::ReclaimAlreadyInitiated);
+        }
+        let earliest = era.checked_add(MIN_CLAIM_GRACE_ERAS).ok_or(TabError::InvalidExpiry)?;
+        rec.reclaim_initiated_era = Some(era);
+        Ok(earliest)
+    }
 
+    /// Phase 2 of expiry reclaim (permissionless): settles the highest voucher on record once the
+    /// era exceeds `era_ttl + claim_grace` and at least `MIN_CLAIM_GRACE_ERAS` eras passed since
+    /// the initiation.
+    pub fn finalize_expiry_reclaim(&mut self, allowance_id: &AllowanceId) -> Result<ReclaimSettlement, TabError> {
+        let era = self.consensus_era;
+        let escrow_id = self.escrow_id;
+        let rec = self.open_record_mut(&escrow_id, allowance_id)?;
+        let initiated = rec.reclaim_initiated_era.ok_or(TabError::ReclaimNotInitiated)?;
+        if era <= rec.allowance.claim_deadline()? {
+            return Err(TabError::ExpiryGraceNotElapsed);
+        }
+        let open_until = initiated.checked_add(MIN_CLAIM_GRACE_ERAS).ok_or(TabError::InvalidExpiry)?;
+        if era < open_until {
+            return Err(TabError::ChallengeWindowOpen);
+        }
         let final_tick = rec.highest_claimed_tick;
-        let payout = u64::from(final_tick)
-            .checked_mul(rec.allowance.scope.unit_price)
-            .ok_or(TabError::BudgetOverflow)?;
-        let slack_reclaimed = rec
-            .allowance
-            .cap_amount
-            .checked_sub(payout)
-            .ok_or(TabError::BudgetOverflow)?;
-        let new_settled = self
-            .settled_spent
-            .checked_add(payout)
-            .ok_or(TabError::BudgetOverflow)?;
+        self.close_allowance(allowance_id, final_tick, CloseKind::ExpiredReclaim)
+    }
 
-        self.active_allowances.remove(allowance_id);
-        self.settled_spent = new_settled;
-        self.closed_allowances.insert(
-            *allowance_id,
-            ClosedAllowanceRecord {
-                final_tick,
-                payout,
-                slack_reclaimed,
-                kind: CloseKind::ExpiredReclaim,
-            },
-        );
-        Ok(ReclaimSettlement {
-            allowance_id: *allowance_id,
-            final_tick,
-            payout,
-            slack_reclaimed,
-            kind: CloseKind::ExpiredReclaim,
+    fn close_sub_tab(&mut self, child_tab_id: &TabId, kind: SubTabCloseKind) -> Result<SubTabSettlement, TabError> {
+        let st = self.sub_tabs.get(child_tab_id).ok_or(TabError::UnknownSubTab)?;
+        if !st.child.is_quiescent() {
+            return Err(TabError::SubTabNotQuiescent);
+        }
+        let child_paid = st.child.settled_payout;
+        let refunded = st.grant.budget.checked_sub(child_paid).ok_or(TabError::BudgetOverflow)?;
+        let settled = self.settled_payout.checked_add(child_paid).ok_or(TabError::BudgetOverflow)?;
+        let released = self.released_slack.checked_add(refunded).ok_or(TabError::BudgetOverflow)?;
+        let record = ClosedSubTabRecord {
+            budget_offset: st.grant.budget_offset,
+            budget: st.grant.budget,
+            child_paid,
+            refunded,
+            kind,
+        };
+        self.sub_tabs.remove(child_tab_id);
+        self.settled_payout = settled;
+        self.released_slack = released;
+        self.closed_sub_tabs.insert(*child_tab_id, record);
+        Ok(SubTabSettlement {
+            child_tab_id: *child_tab_id,
+            child_paid,
+            refunded,
+            kind,
         })
     }
 
-    /// Serialize this [`Tab`] snapshot into canonical `DTAB0001` wire bytes.
+    /// Return a quiescent sub-tab's unspent `budget - child_paid` after `era_expiry + claim_grace`.
+    pub fn reclaim_sub_tab(&mut self, child_tab_id: &TabId) -> Result<SubTabSettlement, TabError> {
+        let st = self.sub_tabs.get(child_tab_id).ok_or(TabError::UnknownSubTab)?;
+        if self.consensus_era <= st.grant.claim_deadline()? {
+            return Err(TabError::ExpiryGraceNotElapsed);
+        }
+        self.close_sub_tab(child_tab_id, SubTabCloseKind::ExpiredReclaim)
+    }
+
+    /// Return a quiescent sub-tab's unspent budget early on the child principal's signature.
+    pub fn release_sub_tab_cosigned(&mut self, release: &SubTabRelease) -> Result<SubTabSettlement, TabError> {
+        let st = self.sub_tabs.get(&release.child_tab_id).ok_or(TabError::UnknownSubTab)?;
+        let digest = SubTabRelease::signing_digest(&release.child_tab_id);
+        if !st
+            .grant
+            .child_principal_vk
+            .verify(DOM_SUBTAB_RELEASE, &digest, &release.signature)
+        {
+            return Err(TabError::InvalidPrincipalSignature);
+        }
+        self.close_sub_tab(&release.child_tab_id, SubTabCloseKind::CoSignedRelease)
+    }
+
+    /// Pay the payee of a refused overlapping allowance out of the slashing reserve
+    /// (`min(victim cap, remaining reserve)`, once per victim).
+    pub fn slash_equivocation(&mut self, evidence: &EquivocationEvidence) -> Result<SlashSettlement, TabError> {
+        let (a, b) = (&evidence.first, &evidence.victim);
+        a.verify()?;
+        b.verify()?;
+        for s in [a, b] {
+            if !ct_eq_bytes32(&s.allowance.tab_id, &self.escrow_id) || s.principal_vk != self.principal_vk {
+                return Err(TabError::EquivocationEvidenceInvalid);
+            }
+        }
+        let (fa, fb) = (&a.allowance, &b.allowance);
+        let overlap = fa.budget_offset < fb.budget_end()? && fb.budget_offset < fa.budget_end()?;
+        if ct_eq_bytes32(&fa.allowance_id, &fb.allowance_id)
+            || !overlap
+            || self.open.contains_key(&fb.allowance_id)
+            || self.closed.contains_key(&fb.allowance_id)
+            || self.slashed_victims.contains(&fb.allowance_id)
+        {
+            return Err(TabError::EquivocationEvidenceInvalid);
+        }
+        let remaining = self.slashing_reserve.saturating_sub(self.slashed);
+        let amount = remaining.min(fb.cap_amount);
+        self.slashed += amount;
+        self.slashed_victims.insert(fb.allowance_id);
+        Ok(SlashSettlement {
+            victim_allowance_id: fb.allowance_id,
+            beneficiary_payee_id: fb.scope.payee_id,
+            amount,
+        })
+    }
+
+    /// Check every conservation and registry invariant (recursively over child escrows).
+    pub fn check_invariants(&self) -> Result<(), TabError> {
+        let bad = TabError::MalformedWire;
+        let mut prev_end = 0u64;
+        let mut volume = 0u64;
+        for (start, iv) in &self.registry {
+            if *start < prev_end || iv.end <= *start || iv.end > self.total_budget {
+                return Err(bad);
+            }
+            prev_end = iv.end;
+            volume = volume.checked_add(iv.end - start).ok_or(TabError::BudgetOverflow)?;
+            let size = iv.end - start;
+            let matches = match iv.kind {
+                IntervalKind::Allowance => {
+                    self.open.get(&iv.node_id).is_some_and(|r| {
+                        r.allowance.budget_offset == *start && r.allowance.cap_amount == size
+                    }) || self
+                        .closed
+                        .get(&iv.node_id)
+                        .is_some_and(|c| c.budget_offset == *start && c.cap_amount == size)
+                }
+                IntervalKind::SubTab => {
+                    self.sub_tabs
+                        .get(&iv.node_id)
+                        .is_some_and(|s| s.grant.budget_offset == *start && s.grant.budget == size)
+                        || self
+                            .closed_sub_tabs
+                            .get(&iv.node_id)
+                            .is_some_and(|c| c.budget_offset == *start && c.budget == size)
+                }
+            };
+            if !matches {
+                return Err(bad);
+            }
+        }
+        if self.registry.len()
+            != self.open.len() + self.closed.len() + self.sub_tabs.len() + self.closed_sub_tabs.len()
+        {
+            return Err(bad);
+        }
+        let locked = self.locked_budget()?;
+        let accounted = self
+            .settled_payout
+            .checked_add(self.released_slack)
+            .and_then(|v| v.checked_add(locked))
+            .ok_or(TabError::BudgetOverflow)?;
+        if accounted != volume || volume > self.total_budget {
+            return Err(bad);
+        }
+        let mut paid = 0u64;
+        let mut released = 0u64;
+        for c in self.closed.values() {
+            if c.payout.checked_add(c.slack_reclaimed) != Some(c.cap_amount) {
+                return Err(bad);
+            }
+            paid = paid.checked_add(c.payout).ok_or(TabError::BudgetOverflow)?;
+            released = released.checked_add(c.slack_reclaimed).ok_or(TabError::BudgetOverflow)?;
+        }
+        for c in self.closed_sub_tabs.values() {
+            if c.child_paid.checked_add(c.refunded) != Some(c.budget) {
+                return Err(bad);
+            }
+            paid = paid.checked_add(c.child_paid).ok_or(TabError::BudgetOverflow)?;
+            released = released.checked_add(c.refunded).ok_or(TabError::BudgetOverflow)?;
+        }
+        if paid != self.settled_payout || released != self.released_slack || self.slashed > self.slashing_reserve {
+            return Err(bad);
+        }
+        for rec in self.open.values() {
+            if rec.highest_claimed_tick > rec.allowance.scope.max_ticks
+                || rec.reclaim_initiated_era.is_some_and(|e| e > self.consensus_era)
+            {
+                return Err(bad);
+            }
+        }
+        for (id, st) in &self.sub_tabs {
+            let c = &st.child;
+            if c.escrow_id != *id
+                || c.total_budget != st.grant.budget
+                || c.consensus_era != self.consensus_era
+                || c.depth != self.depth + 1
+                || c.slashing_reserve != 0
+            {
+                return Err(bad);
+            }
+            c.check_invariants()?;
+        }
+        Ok(())
+    }
+
+    /// Serialize into canonical `DESC0001` wire bytes.
     pub fn to_wire(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&TAB_WIRE_MAGIC);
-        out.extend_from_slice(&self.tab_id);
-        encode_verifier_key(&self.principal_pk, &mut out);
-        out.extend_from_slice(&self.total_budget.to_le_bytes());
-        out.extend_from_slice(&self.settled_spent.to_le_bytes());
-        out.extend_from_slice(&self.era_expiry.to_le_bytes());
-        out.extend_from_slice(&self.next_seq.to_le_bytes());
-        out.extend_from_slice(&(self.active_allowances.len() as u32).to_le_bytes());
-        for (aid, rec) in &self.active_allowances {
-            out.extend_from_slice(aid);
-            encode_allowance(&rec.allowance, &mut out);
-            out.extend_from_slice(&rec.highest_claimed_tick.to_le_bytes());
-            out.extend_from_slice(&rec.highest_claimed_preimage);
-        }
-        out.extend_from_slice(&(self.closed_allowances.len() as u32).to_le_bytes());
-        for (aid, closed) in &self.closed_allowances {
-            out.extend_from_slice(aid);
-            out.extend_from_slice(&closed.final_tick.to_le_bytes());
-            out.extend_from_slice(&closed.payout.to_le_bytes());
-            out.extend_from_slice(&closed.slack_reclaimed.to_le_bytes());
-            out.push(closed.kind as u8);
-        }
+        out.extend_from_slice(&ESCROW_WIRE_MAGIC);
+        encode_escrow_body(self, &mut out);
         out
     }
 
-    /// Decode a [`Tab`] snapshot from canonical `DTAB0001` wire bytes and re-validate every
-    /// conservation, ordering, expiry, and PayWord chain invariant.
+    /// Decode from `DESC0001` wire bytes and re-validate every signature-independent invariant,
+    /// including PayWord chains of every open record.
     pub fn from_wire(bytes: &[u8]) -> Result<Self, TabError> {
         let mut r = WireReader::new(bytes);
-        r.expect_magic(&TAB_WIRE_MAGIC)?;
-        let tab_id = r.read_array32()?;
-        let principal_pk = decode_verifier_key(&mut r)?;
-        let principal_id = principal_pk.party_id();
-        let total_budget = r.read_u64()?;
-        let settled_spent = r.read_u64()?;
-        let era_expiry = r.read_u64()?;
-        let next_seq = r.read_u64()?;
-
-        let active_count = r.read_u32()? as usize;
-        if active_count > MAX_WIRE_ALLOWANCES {
-            return Err(TabError::MalformedWire);
-        }
-        let mut active_allowances = BTreeMap::new();
-        let mut prev_active_id: Option<AllowanceId> = None;
-        let mut locked = 0u64;
-        for _ in 0..active_count {
-            let aid = r.read_array32()?;
-            if let Some(prev) = prev_active_id
-                && aid <= prev
-            {
-                return Err(TabError::MalformedWire);
-            }
-            prev_active_id = Some(aid);
-            let allowance = decode_allowance(&mut r)?;
-            let highest_claimed_tick = r.read_u32()?;
-            let highest_claimed_preimage = r.read_array32()?;
-
-            allowance.validate()?;
-            if !ct_eq_bytes32(&allowance.tab_id, &tab_id)
-                || !ct_eq_bytes32(&allowance.allowance_id, &aid)
-                || !ct_eq_bytes32(&allowance.principal_id, &principal_id)
-                || allowance.scope.era_ttl > era_expiry
-                || allowance.seq >= next_seq
-                || highest_claimed_tick > allowance.scope.max_ticks
-            {
-                return Err(TabError::MalformedWire);
-            }
-            let reached = payword_iterate(
-                &tab_id,
-                &aid,
-                highest_claimed_preimage,
-                highest_claimed_tick,
-            );
-            if !ct_eq_bytes32(&reached, &allowance.pay_root) {
-                return Err(TabError::InvalidPaywordPreimage);
-            }
-            locked = locked
-                .checked_add(allowance.cap_amount)
-                .ok_or(TabError::BudgetOverflow)?;
-            active_allowances.insert(
-                aid,
-                AllowanceRecord {
-                    allowance,
-                    highest_claimed_tick,
-                    highest_claimed_preimage,
-                },
-            );
-        }
-
-        let committed = settled_spent
-            .checked_add(locked)
-            .ok_or(TabError::BudgetOverflow)?;
-        if committed > total_budget {
-            return Err(TabError::InsufficientBudget);
-        }
-
-        let closed_count = r.read_u32()? as usize;
-        if closed_count > MAX_WIRE_ALLOWANCES {
-            return Err(TabError::MalformedWire);
-        }
-        let mut closed_allowances = BTreeMap::new();
-        let mut prev_closed_id: Option<AllowanceId> = None;
-        let mut closed_payout_sum = 0u64;
-        for _ in 0..closed_count {
-            let aid = r.read_array32()?;
-            if let Some(prev) = prev_closed_id
-                && aid <= prev
-            {
-                return Err(TabError::MalformedWire);
-            }
-            prev_closed_id = Some(aid);
-            if active_allowances.contains_key(&aid) {
-                return Err(TabError::MalformedWire);
-            }
-            let final_tick = r.read_u32()?;
-            let payout = r.read_u64()?;
-            let slack_reclaimed = r.read_u64()?;
-            let _ = payout
-                .checked_add(slack_reclaimed)
-                .ok_or(TabError::BudgetOverflow)?;
-            closed_payout_sum = closed_payout_sum
-                .checked_add(payout)
-                .ok_or(TabError::BudgetOverflow)?;
-            if closed_payout_sum > settled_spent {
-                return Err(TabError::MalformedWire);
-            }
-            let kind = CloseKind::from_byte(r.read_u8()?).ok_or(TabError::MalformedWire)?;
-            closed_allowances.insert(
-                aid,
-                ClosedAllowanceRecord {
-                    final_tick,
-                    payout,
-                    slack_reclaimed,
-                    kind,
-                },
-            );
-        }
+        r.expect_magic(&ESCROW_WIRE_MAGIC)?;
+        let escrow = decode_escrow_body(&mut r, 0)?;
         r.finish()?;
-
-        Ok(Self {
-            tab_id,
-            principal_pk,
-            total_budget,
-            settled_spent,
-            active_allowances,
-            closed_allowances,
-            era_expiry,
-            next_seq,
-        })
+        escrow.check_invariants()?;
+        Ok(escrow)
     }
 }
 
@@ -2425,9 +3779,9 @@ impl<'a> WireReader<'a> {
     #[inline]
     fn read_u64(&mut self) -> Result<u64, TabError> {
         let s = self.read_slice(8)?;
-        Ok(u64::from_le_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
+        let mut w = [0u8; 8];
+        w.copy_from_slice(s);
+        Ok(u64::from_le_bytes(w))
     }
 
     #[inline]
@@ -2436,6 +3790,24 @@ impl<'a> WireReader<'a> {
         let mut out = [0u8; 32];
         out.copy_from_slice(s);
         Ok(out)
+    }
+
+    fn read_count(&mut self) -> Result<usize, TabError> {
+        let n = self.read_u32()? as usize;
+        if n > MAX_WIRE_ALLOWANCES {
+            return Err(TabError::MalformedWire);
+        }
+        Ok(n)
+    }
+
+    /// Read an identifier that must be strictly greater than the previous one.
+    fn read_sorted_id(&mut self, prev: &mut Option<Digest32>) -> Result<Digest32, TabError> {
+        let id = self.read_array32()?;
+        if prev.is_some_and(|p| id <= p) {
+            return Err(TabError::MalformedWire);
+        }
+        *prev = Some(id);
+        Ok(id)
     }
 
     #[inline]
@@ -2471,25 +3843,57 @@ fn decode_verifier_key(r: &mut WireReader<'_>) -> Result<PqVerifierKey, TabError
             if len != MlDsaLevel::MlDsa44.params().pk_bytes {
                 return Err(TabError::MalformedWire);
             }
-            let pk = r.read_slice(len)?.to_vec();
-            Ok(PqVerifierKey::MlDsa44 { public_key: pk })
+            Ok(PqVerifierKey::MlDsa44 {
+                public_key: r.read_slice(len)?.to_vec(),
+            })
         }
     }
+}
+
+fn encode_leaf_sig(s: &WotsLeafSig, out: &mut Vec<u8>) {
+    out.push(s.slot);
+    out.extend_from_slice(&s.pk_seed);
+    out.extend_from_slice(&s.grind_counter.to_le_bytes());
+    for node in s.chains.iter() {
+        out.extend_from_slice(node);
+    }
+    for sib in &s.auth_path {
+        out.extend_from_slice(sib);
+    }
+}
+
+fn decode_leaf_sig(r: &mut WireReader<'_>) -> Result<WotsLeafSig, TabError> {
+    let slot = r.read_u8()?;
+    if usize::from(slot) >= FANOUT_SLOTS {
+        return Err(TabError::MalformedWire);
+    }
+    let pk_seed = r.read_array32()?;
+    let grind_counter = r.read_u32()?;
+    let mut chains = Box::new([[0u8; 32]; WOTS_C_CHAINS]);
+    for node in chains.iter_mut() {
+        *node = r.read_array32()?;
+    }
+    let mut auth_path = [[0u8; 32]; FANOUT_TREE_HEIGHT];
+    for sib in &mut auth_path {
+        *sib = r.read_array32()?;
+    }
+    Ok(WotsLeafSig {
+        slot,
+        pk_seed,
+        grind_counter,
+        chains,
+        auth_path,
+    })
 }
 
 fn encode_signature(sig: &PqSignature, out: &mut Vec<u8>) {
     match sig {
         PqSignature::WotsFanout64(s) => {
             out.push(PqScheme::WotsFanout64 as u8);
-            out.push(s.slot);
-            out.extend_from_slice(&s.pk_seed);
-            out.extend_from_slice(&s.grind_counter.to_le_bytes());
-            for node in s.chains.iter() {
-                out.extend_from_slice(node);
-            }
-            for sib in &s.auth_path {
-                out.extend_from_slice(sib);
-            }
+            out.push(s.subtree);
+            out.extend_from_slice(&s.subtree_pk);
+            encode_leaf_sig(&s.subtree_cert, out);
+            encode_leaf_sig(&s.leaf, out);
         }
         PqSignature::MlDsa44(bytes) => {
             out.push(PqScheme::MlDsa44 as u8);
@@ -2502,26 +3906,18 @@ fn encode_signature(sig: &PqSignature, out: &mut Vec<u8>) {
 fn decode_signature(r: &mut WireReader<'_>) -> Result<PqSignature, TabError> {
     match PqScheme::from_byte(r.read_u8()?).ok_or(TabError::MalformedWire)? {
         PqScheme::WotsFanout64 => {
-            let slot = r.read_u8()?;
-            if usize::from(slot) >= FANOUT_SLOTS {
+            let subtree = r.read_u8()?;
+            if usize::from(subtree) >= FANOUT_SUBTREES {
                 return Err(TabError::MalformedWire);
             }
-            let pk_seed = r.read_array32()?;
-            let grind_counter = r.read_u32()?;
-            let mut chains = Box::new([[0u8; 32]; WOTS_C_CHAINS]);
-            for node in chains.iter_mut() {
-                *node = r.read_array32()?;
-            }
-            let mut auth_path = [[0u8; 32]; FANOUT_TREE_HEIGHT];
-            for sib in &mut auth_path {
-                *sib = r.read_array32()?;
-            }
+            let subtree_pk = r.read_array32()?;
+            let subtree_cert = decode_leaf_sig(r)?;
+            let leaf = decode_leaf_sig(r)?;
             Ok(PqSignature::WotsFanout64(WotsFanoutSig {
-                slot,
-                pk_seed,
-                grind_counter,
-                chains,
-                auth_path,
+                subtree,
+                subtree_pk,
+                subtree_cert,
+                leaf,
             }))
         }
         PqScheme::MlDsa44 => {
@@ -2534,15 +3930,86 @@ fn decode_signature(r: &mut WireReader<'_>) -> Result<PqSignature, TabError> {
     }
 }
 
+fn encode_prefix(prefix: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(prefix.len() as u16).to_le_bytes());
+    out.extend_from_slice(prefix);
+}
+
+fn decode_prefix(r: &mut WireReader<'_>) -> Result<Vec<u8>, TabError> {
+    let len = usize::from(r.read_u16()?);
+    if len > MAX_RESOURCE_PREFIX_LEN {
+        return Err(TabError::MalformedWire);
+    }
+    Ok(r.read_slice(len)?.to_vec())
+}
+
+fn encode_tool_list(tools: &[Vec<u8>], out: &mut Vec<u8>) {
+    out.push(tools.len() as u8);
+    for t in tools {
+        out.push(t.len() as u8);
+        out.extend_from_slice(t);
+    }
+}
+
+fn decode_tool_list(r: &mut WireReader<'_>) -> Result<Vec<Vec<u8>>, TabError> {
+    let n = usize::from(r.read_u8()?);
+    let mut tools = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = usize::from(r.read_u8()?);
+        tools.push(r.read_slice(len)?.to_vec());
+    }
+    validate_tool_list(&tools).map_err(|_| TabError::MalformedWire)?;
+    Ok(tools)
+}
+
+fn encode_ceiling(c: &SubTabScopeCeiling, out: &mut Vec<u8>) {
+    match &c.pinned_payee_id {
+        None => out.push(0),
+        Some(p) => {
+            out.push(1);
+            out.extend_from_slice(p);
+        }
+    }
+    encode_prefix(&c.resource_prefix, out);
+    match &c.tool_allowlist {
+        None => out.push(0),
+        Some(t) => {
+            out.push(1);
+            encode_tool_list(t, out);
+        }
+    }
+    out.extend_from_slice(&c.max_unit_price.to_le_bytes());
+}
+
+fn decode_ceiling(r: &mut WireReader<'_>) -> Result<SubTabScopeCeiling, TabError> {
+    let pinned_payee_id = match r.read_u8()? {
+        0 => None,
+        1 => Some(r.read_array32()?),
+        _ => return Err(TabError::MalformedWire),
+    };
+    let resource_prefix = decode_prefix(r)?;
+    let tool_allowlist = match r.read_u8()? {
+        0 => None,
+        1 => Some(decode_tool_list(r)?),
+        _ => return Err(TabError::MalformedWire),
+    };
+    let max_unit_price = r.read_u64()?;
+    Ok(SubTabScopeCeiling {
+        pinned_payee_id,
+        resource_prefix,
+        tool_allowlist,
+        max_unit_price,
+    })
+}
+
 fn encode_allowance(a: &Allowance, out: &mut Vec<u8>) {
     out.extend_from_slice(&a.tab_id);
     out.extend_from_slice(&a.allowance_id);
     out.extend_from_slice(&a.principal_id);
     out.extend_from_slice(&a.worker_id);
     out.extend_from_slice(&a.scope.payee_id);
-    out.extend_from_slice(&(a.scope.resource_prefix.len() as u16).to_le_bytes());
-    out.extend_from_slice(&a.scope.resource_prefix);
-    out.extend_from_slice(&a.scope.tool_allowlist_digest);
+    encode_prefix(&a.scope.resource_prefix, out);
+    encode_tool_list(&a.scope.tool_allowlist, out);
     out.extend_from_slice(&a.scope.unit_price.to_le_bytes());
     out.extend_from_slice(&a.scope.max_ticks.to_le_bytes());
     out.extend_from_slice(&a.scope.era_ttl.to_le_bytes());
@@ -2550,6 +4017,8 @@ fn encode_allowance(a: &Allowance, out: &mut Vec<u8>) {
     out.extend_from_slice(&a.claim_grace.to_le_bytes());
     out.extend_from_slice(&a.pay_root);
     out.extend_from_slice(&a.seq.to_le_bytes());
+    out.extend_from_slice(&a.budget_offset.to_le_bytes());
+    out.extend_from_slice(&a.lease_epoch.to_le_bytes());
 }
 
 fn decode_allowance(r: &mut WireReader<'_>) -> Result<Allowance, TabError> {
@@ -2558,12 +4027,8 @@ fn decode_allowance(r: &mut WireReader<'_>) -> Result<Allowance, TabError> {
     let principal_id = r.read_array32()?;
     let worker_id = r.read_array32()?;
     let payee_id = r.read_array32()?;
-    let prefix_len = usize::from(r.read_u16()?);
-    if prefix_len > MAX_RESOURCE_PREFIX_LEN {
-        return Err(TabError::MalformedWire);
-    }
-    let resource_prefix = r.read_slice(prefix_len)?.to_vec();
-    let tool_allowlist_digest = r.read_array32()?;
+    let resource_prefix = decode_prefix(r)?;
+    let tool_allowlist = decode_tool_list(r)?;
     let unit_price = r.read_u64()?;
     let max_ticks = r.read_u32()?;
     let era_ttl = r.read_u64()?;
@@ -2571,6 +4036,8 @@ fn decode_allowance(r: &mut WireReader<'_>) -> Result<Allowance, TabError> {
     let claim_grace = r.read_u64()?;
     let pay_root = r.read_array32()?;
     let seq = r.read_u64()?;
+    let budget_offset = r.read_u64()?;
+    let lease_epoch = r.read_u64()?;
     Ok(Allowance {
         tab_id,
         allowance_id,
@@ -2579,7 +4046,7 @@ fn decode_allowance(r: &mut WireReader<'_>) -> Result<Allowance, TabError> {
         scope: AllowanceScope {
             payee_id,
             resource_prefix,
-            tool_allowlist_digest,
+            tool_allowlist,
             unit_price,
             max_ticks,
             era_ttl,
@@ -2588,6 +4055,8 @@ fn decode_allowance(r: &mut WireReader<'_>) -> Result<Allowance, TabError> {
         claim_grace,
         pay_root,
         seq,
+        budget_offset,
+        lease_epoch,
     })
 }
 
@@ -2597,16 +4066,10 @@ fn encode_subtab_grant(g: &SubTabGrant, out: &mut Vec<u8>) {
     out.extend_from_slice(&g.parent_principal_id);
     encode_verifier_key(&g.child_principal_vk, out);
     out.extend_from_slice(&g.budget.to_le_bytes());
+    out.extend_from_slice(&g.budget_offset.to_le_bytes());
     out.extend_from_slice(&g.era_expiry.to_le_bytes());
-    match g.scope_ceiling.pinned_payee_id {
-        None => out.push(0),
-        Some(p) => {
-            out.push(1);
-            out.extend_from_slice(&p);
-        }
-    }
-    out.extend_from_slice(&(g.scope_ceiling.resource_prefix.len() as u16).to_le_bytes());
-    out.extend_from_slice(&g.scope_ceiling.resource_prefix);
+    out.extend_from_slice(&g.claim_grace.to_le_bytes());
+    encode_ceiling(&g.scope_ceiling, out);
     out.extend_from_slice(&g.seq.to_le_bytes());
 }
 
@@ -2616,17 +4079,10 @@ fn decode_subtab_grant(r: &mut WireReader<'_>) -> Result<SubTabGrant, TabError> 
     let parent_principal_id = r.read_array32()?;
     let child_principal_vk = decode_verifier_key(r)?;
     let budget = r.read_u64()?;
+    let budget_offset = r.read_u64()?;
     let era_expiry = r.read_u64()?;
-    let pinned_payee_id = match r.read_u8()? {
-        0 => None,
-        1 => Some(r.read_array32()?),
-        _ => return Err(TabError::MalformedWire),
-    };
-    let prefix_len = usize::from(r.read_u16()?);
-    if prefix_len > MAX_RESOURCE_PREFIX_LEN {
-        return Err(TabError::MalformedWire);
-    }
-    let resource_prefix = r.read_slice(prefix_len)?.to_vec();
+    let claim_grace = r.read_u64()?;
+    let scope_ceiling = decode_ceiling(r)?;
     let seq = r.read_u64()?;
     Ok(SubTabGrant {
         parent_tab_id,
@@ -2634,13 +4090,244 @@ fn decode_subtab_grant(r: &mut WireReader<'_>) -> Result<SubTabGrant, TabError> 
         parent_principal_id,
         child_principal_vk,
         budget,
+        budget_offset,
         era_expiry,
-        scope_ceiling: SubTabScopeCeiling {
-            pinned_payee_id,
-            resource_prefix,
-        },
+        claim_grace,
+        scope_ceiling,
         seq,
     })
+}
+
+fn encode_escrow_body(e: &TabEscrowState, out: &mut Vec<u8>) {
+    out.extend_from_slice(&e.escrow_id);
+    encode_verifier_key(&e.principal_vk, out);
+    out.extend_from_slice(&e.total_budget.to_le_bytes());
+    out.extend_from_slice(&e.slashing_reserve.to_le_bytes());
+    out.extend_from_slice(&e.era_expiry.to_le_bytes());
+    encode_ceiling(&e.scope_ceiling, out);
+    out.push(e.depth);
+    out.extend_from_slice(&e.consensus_era.to_le_bytes());
+    out.extend_from_slice(&e.settled_payout.to_le_bytes());
+    out.extend_from_slice(&e.released_slack.to_le_bytes());
+    out.extend_from_slice(&e.slashed.to_le_bytes());
+
+    out.extend_from_slice(&(e.registry.len() as u32).to_le_bytes());
+    for (start, iv) in &e.registry {
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&iv.end.to_le_bytes());
+        out.extend_from_slice(&iv.node_id);
+        out.push(iv.kind as u8);
+    }
+    out.extend_from_slice(&(e.open.len() as u32).to_le_bytes());
+    for rec in e.open.values() {
+        encode_allowance(&rec.allowance, out);
+        out.extend_from_slice(&rec.highest_claimed_tick.to_le_bytes());
+        out.extend_from_slice(&rec.highest_claimed_preimage);
+        match rec.reclaim_initiated_era {
+            None => out.push(0),
+            Some(era) => {
+                out.push(1);
+                out.extend_from_slice(&era.to_le_bytes());
+            }
+        }
+    }
+    out.extend_from_slice(&(e.closed.len() as u32).to_le_bytes());
+    for (id, c) in &e.closed {
+        out.extend_from_slice(id);
+        out.extend_from_slice(&c.budget_offset.to_le_bytes());
+        out.extend_from_slice(&c.cap_amount.to_le_bytes());
+        out.extend_from_slice(&c.final_tick.to_le_bytes());
+        out.extend_from_slice(&c.payout.to_le_bytes());
+        out.extend_from_slice(&c.slack_reclaimed.to_le_bytes());
+        out.push(c.kind as u8);
+    }
+    out.extend_from_slice(&(e.sub_tabs.len() as u32).to_le_bytes());
+    for st in e.sub_tabs.values() {
+        encode_subtab_grant(&st.grant, out);
+        encode_escrow_body(&st.child, out);
+    }
+    out.extend_from_slice(&(e.closed_sub_tabs.len() as u32).to_le_bytes());
+    for (id, c) in &e.closed_sub_tabs {
+        out.extend_from_slice(id);
+        out.extend_from_slice(&c.budget_offset.to_le_bytes());
+        out.extend_from_slice(&c.budget.to_le_bytes());
+        out.extend_from_slice(&c.child_paid.to_le_bytes());
+        out.extend_from_slice(&c.refunded.to_le_bytes());
+        out.push(c.kind as u8);
+    }
+    for set in [&e.revoked, &e.slashed_victims] {
+        out.extend_from_slice(&(set.len() as u32).to_le_bytes());
+        for id in set {
+            out.extend_from_slice(id);
+        }
+    }
+}
+
+fn decode_escrow_body(r: &mut WireReader<'_>, depth: u8) -> Result<TabEscrowState, TabError> {
+    let bad = TabError::MalformedWire;
+    if depth > MAX_SUBTAB_DEPTH {
+        return Err(bad);
+    }
+    let escrow_id = r.read_array32()?;
+    let principal_vk = decode_verifier_key(r)?;
+    let principal_id = principal_vk.party_id();
+    let total_budget = r.read_u64()?;
+    let slashing_reserve = r.read_u64()?;
+    let era_expiry = r.read_u64()?;
+    let scope_ceiling = decode_ceiling(r)?;
+    if r.read_u8()? != depth || (depth > 0 && slashing_reserve != 0) {
+        return Err(bad);
+    }
+    let consensus_era = r.read_u64()?;
+    let mut e = TabEscrowState::empty(
+        escrow_id,
+        principal_vk,
+        total_budget,
+        slashing_reserve,
+        era_expiry,
+        scope_ceiling,
+        depth,
+        consensus_era,
+    );
+    e.settled_payout = r.read_u64()?;
+    e.released_slack = r.read_u64()?;
+    e.slashed = r.read_u64()?;
+
+    let mut prev_start: Option<u64> = None;
+    for _ in 0..r.read_count()? {
+        let start = r.read_u64()?;
+        if prev_start.is_some_and(|p| start <= p) {
+            return Err(bad);
+        }
+        prev_start = Some(start);
+        let end = r.read_u64()?;
+        let node_id = r.read_array32()?;
+        let kind = IntervalKind::from_byte(r.read_u8()?).ok_or(bad)?;
+        e.registry.insert(start, RegisteredInterval { end, node_id, kind });
+    }
+
+    let mut prev: Option<Digest32> = None;
+    for _ in 0..r.read_count()? {
+        let allowance = decode_allowance(r)?;
+        if prev.is_some_and(|p| allowance.allowance_id <= p) {
+            return Err(bad);
+        }
+        prev = Some(allowance.allowance_id);
+        allowance.validate()?;
+        if !ct_eq_bytes32(&allowance.tab_id, &escrow_id) || !ct_eq_bytes32(&allowance.principal_id, &principal_id) {
+            return Err(bad);
+        }
+        let highest_claimed_tick = r.read_u32()?;
+        let highest_claimed_preimage = r.read_array32()?;
+        let reclaim_initiated_era = match r.read_u8()? {
+            0 => None,
+            1 => Some(r.read_u64()?),
+            _ => return Err(bad),
+        };
+        if highest_claimed_tick > allowance.scope.max_ticks {
+            return Err(bad);
+        }
+        let reached = payword_iterate(
+            &escrow_id,
+            &allowance.payword_domain(),
+            highest_claimed_preimage,
+            highest_claimed_tick,
+        );
+        if !ct_eq_bytes32(&reached, &allowance.pay_root) {
+            return Err(TabError::InvalidPaywordPreimage);
+        }
+        e.open.insert(
+            allowance.allowance_id,
+            EscrowAllowanceRecord {
+                allowance,
+                highest_claimed_tick,
+                highest_claimed_preimage,
+                reclaim_initiated_era,
+            },
+        );
+    }
+
+    let mut prev: Option<Digest32> = None;
+    for _ in 0..r.read_count()? {
+        let id = r.read_sorted_id(&mut prev)?;
+        let budget_offset = r.read_u64()?;
+        let cap_amount = r.read_u64()?;
+        let final_tick = r.read_u32()?;
+        let payout = r.read_u64()?;
+        let slack_reclaimed = r.read_u64()?;
+        let kind = CloseKind::from_byte(r.read_u8()?).ok_or(bad)?;
+        e.closed.insert(
+            id,
+            ClosedAllowanceRecord {
+                budget_offset,
+                cap_amount,
+                final_tick,
+                payout,
+                slack_reclaimed,
+                kind,
+            },
+        );
+    }
+
+    let mut prev: Option<Digest32> = None;
+    for _ in 0..r.read_count()? {
+        let grant = decode_subtab_grant(r)?;
+        if prev.is_some_and(|p| grant.child_tab_id <= p) {
+            return Err(bad);
+        }
+        prev = Some(grant.child_tab_id);
+        grant.validate()?;
+        if !ct_eq_bytes32(&grant.parent_tab_id, &escrow_id) || !ct_eq_bytes32(&grant.parent_principal_id, &principal_id) {
+            return Err(bad);
+        }
+        let child = decode_escrow_body(r, depth + 1)?;
+        if child.escrow_id != grant.child_tab_id
+            || child.principal_vk != grant.child_principal_vk
+            || child.scope_ceiling != grant.scope_ceiling
+            || child.era_expiry != grant.era_expiry
+        {
+            return Err(bad);
+        }
+        e.sub_tabs.insert(
+            grant.child_tab_id,
+            SubTabEscrowRecord {
+                grant,
+                child: Box::new(child),
+            },
+        );
+    }
+
+    let mut prev: Option<Digest32> = None;
+    for _ in 0..r.read_count()? {
+        let id = r.read_sorted_id(&mut prev)?;
+        let budget_offset = r.read_u64()?;
+        let budget = r.read_u64()?;
+        let child_paid = r.read_u64()?;
+        let refunded = r.read_u64()?;
+        let kind = SubTabCloseKind::from_byte(r.read_u8()?).ok_or(bad)?;
+        e.closed_sub_tabs.insert(
+            id,
+            ClosedSubTabRecord {
+                budget_offset,
+                budget,
+                child_paid,
+                refunded,
+                kind,
+            },
+        );
+    }
+
+    let mut prev: Option<Digest32> = None;
+    for _ in 0..r.read_count()? {
+        let id = r.read_sorted_id(&mut prev)?;
+        e.revoked.insert(id);
+    }
+    let mut prev: Option<Digest32> = None;
+    for _ in 0..r.read_count()? {
+        let id = r.read_sorted_id(&mut prev)?;
+        e.slashed_victims.insert(id);
+    }
+    Ok(e)
 }
 
 // ============================================================================
@@ -2651,24 +4338,85 @@ fn decode_subtab_grant(r: &mut WireReader<'_>) -> Result<SubTabGrant, TabError> 
 mod tests {
     use super::*;
 
-    fn test_tools() -> Digest32 {
-        tool_allowlist_digest(&[b"read_doc", b"search_index", b"read_doc"])
+    const RES: &[u8] = b"/v1/inference/chat";
+
+    fn wots(seed: u8) -> TabSigner {
+        TabSigner::wots_fanout64([seed; 32], Box::new(InMemorySlotStore::default()))
     }
 
     fn make_scope(payee_id: PartyId, unit_price: u64, max_ticks: u32, era_ttl: u64) -> AllowanceScope {
-        AllowanceScope {
+        AllowanceScope::new(
             payee_id,
-            resource_prefix: b"/v1/inference/".to_vec(),
-            tool_allowlist_digest: test_tools(),
+            b"/v1/inference/",
+            &[b"read_doc", b"search_index", b"read_doc"],
             unit_price,
             max_ticks,
             era_ttl,
+        )
+        .unwrap()
+    }
+
+    fn req(resource: &[u8]) -> RequestContext<'_> {
+        RequestContext {
+            resource,
+            tool_name: b"read_doc",
         }
     }
 
+    fn open(signer: &TabSigner, budget: u64, reserve: u64, expiry: u64) -> (Tab, TabEscrowState) {
+        let terms = TabEscrowTerms {
+            principal_vk: signer.verifier_key(),
+            escrow_nonce: [0x5A; 32],
+            total_budget: budget,
+            slashing_reserve: reserve,
+            open_era: 0,
+            era_expiry: expiry,
+        };
+        (Tab::new(&terms), TabEscrowState::open(&terms).unwrap())
+    }
+
+    /// Issue from `tab`, bind the worker's PayWord chain, and register in `escrow`.
+    fn grant_registered(
+        tab: &mut Tab,
+        escrow: &mut TabEscrowState,
+        signer: &mut TabSigner,
+        worker_id: PartyId,
+        scope: AllowanceScope,
+        claim_grace: u64,
+        seed: u8,
+    ) -> (AllowancePayer, SignedAllowance) {
+        let chain = tab.preview_next_payword_domain(&worker_id, &scope.payee_id);
+        let (mut payer, root) = AllowancePayer::new(tab.tab_id(), chain, scope.max_ticks, [seed; 32]).unwrap();
+        let signed = tab
+            .grant_allowance(signer, worker_id, scope, claim_grace, root, escrow.consensus_era())
+            .unwrap();
+        payer.bind_allowance(&signed.allowance).unwrap();
+        escrow.register_allowance(&signed).unwrap();
+        (payer, signed)
+    }
+
+    /// Re-sign `base` after `mutate`, recomputing cap and identifier (an adversarial signer).
+    fn forge(signer: &mut TabSigner, base: &SignedAllowance, mutate: impl FnOnce(&mut Allowance)) -> SignedAllowance {
+        let mut a = base.allowance.clone();
+        mutate(&mut a);
+        if let Ok(cap) = a.scope.cap_amount() {
+            a.cap_amount = cap;
+        }
+        a.allowance_id = derive_allowance_id(&a);
+        let signature = signer.sign(DOM_ALLOWANCE_GRANT, &a.signing_digest()).unwrap();
+        SignedAllowance {
+            allowance: a,
+            principal_vk: signer.verifier_key(),
+            signature,
+        }
+    }
+
+    fn verifier(signed: &SignedAllowance, payee: &PartyId, escrow: &TabEscrowState) -> AllowancePayeeVerifier {
+        AllowancePayeeVerifier::from_registered_allowance(signed, payee, escrow, TickVerifyLimits::default()).unwrap()
+    }
+
     #[test]
-    fn tab_wots_fanout64_matches_scalar_shake256_and_enforces_bitmap_disjointness() {
-        // Cross-check 4-way SIMD single-block SHAKE256 against FIPS 202 scalar Shake256.
+    fn tab_wots_hypertree_rotates_after_64_and_rejects_tampering() {
         let pk_seed = [0x3Cu8; 32];
         let pk_w = bytes32_to_u64x4(&pk_seed);
         let payloads_bytes: [[u8; 32]; 4] = core::array::from_fn(|i| [0x10 + i as u8; 32]);
@@ -2677,59 +4425,85 @@ mod tests {
         let metas_w: [u64; 4] = core::array::from_fn(|i| u64::from_le_bytes(metas_bytes[i]));
         let simd_out = shake256_block80_x4(TAG_WOTS_CHAIN, &pk_w, metas_w, &payloads_w);
         for i in 0..4 {
-            let scalar = shake256_block80_scalar(
-                TAG_WOTS_CHAIN,
-                &pk_seed,
-                metas_bytes[i],
-                &payloads_bytes[i],
-            );
+            let scalar = shake256_block80_scalar(TAG_WOTS_CHAIN, &pk_seed, metas_bytes[i], &payloads_bytes[i]);
             assert_eq!(u64x4_to_bytes32(&simd_out[i]), scalar);
         }
 
-        // Exhaust all 64 disjoint one-time WOTS+C slots under one 32 B authority_pk.
-        let mut auth = TabAuthorityKey::from_seed([0xA5; 32]);
-        let pk = auth.authority_pk();
-        assert_eq!(auth.used_slots(), 0);
-        assert_eq!(auth.remaining_slots(), 64);
-
-        let mut prev_slot = None;
-        for slot in 0..FANOUT_SLOTS {
-            let msg = [slot as u8; 32];
-            let sig = auth.sign_next_slot(DOM_ALLOWANCE_GRANT, &msg).unwrap();
-            assert_eq!(sig.slot, slot as u8);
+        let mut key = TabAuthorityKey::from_seed([0xA5; 32], Box::new(InMemorySlotStore::default()));
+        let pk = key.authority_pk();
+        assert_eq!(key.remaining_signatures().unwrap(), FANOUT_TOTAL_SIGNATURES as u32);
+        for i in 0..=FANOUT_SLOTS {
+            let msg = [i as u8; 32];
+            let sig = key.sign_next_slot(DOM_ALLOWANCE_GRANT, &msg).unwrap();
+            assert_eq!((usize::from(sig.subtree), usize::from(sig.leaf.slot)), (i / 64, i % 64));
             assert!(verify_wots_fanout64(&pk, DOM_ALLOWANCE_GRANT, &msg, &sig));
-            // Wrong domain, wrong message, wrong slot, or flipped chain byte must fail.
+            if i % 63 != 0 && i != FANOUT_SLOTS {
+                continue;
+            }
             assert!(!verify_wots_fanout64(&pk, DOM_SUBTAB_GRANT, &msg, &sig));
             let mut bad_msg = msg;
             bad_msg[0] ^= 1;
             assert!(!verify_wots_fanout64(&pk, DOM_ALLOWANCE_GRANT, &bad_msg, &sig));
-            let mut bad_sig = sig.clone();
-            bad_sig.chains[0][0] ^= 0x80;
-            assert!(!verify_wots_fanout64(&pk, DOM_ALLOWANCE_GRANT, &msg, &bad_sig));
-            let mut bad_path = sig.clone();
-            bad_path.auth_path[3][17] ^= 1;
-            assert!(!verify_wots_fanout64(&pk, DOM_ALLOWANCE_GRANT, &msg, &bad_path));
-            if let Some(prev) = prev_slot {
-                assert_ne!(prev, sig.slot);
-            }
-            prev_slot = Some(sig.slot);
+            let mut bad = sig.clone();
+            bad.leaf.chains[0][0] ^= 0x80;
+            assert!(!verify_wots_fanout64(&pk, DOM_ALLOWANCE_GRANT, &msg, &bad));
+            let mut bad = sig.clone();
+            bad.leaf.auth_path[3][17] ^= 1;
+            assert!(!verify_wots_fanout64(&pk, DOM_ALLOWANCE_GRANT, &msg, &bad));
+            let mut bad = sig.clone();
+            bad.subtree_cert.chains[9][1] ^= 1;
+            assert!(!verify_wots_fanout64(&pk, DOM_ALLOWANCE_GRANT, &msg, &bad));
+            let mut bad = sig.clone();
+            bad.subtree ^= 1;
+            assert!(!verify_wots_fanout64(&pk, DOM_ALLOWANCE_GRANT, &msg, &bad));
+            let mut bad = sig.clone();
+            bad.subtree_pk[0] ^= 1;
+            assert!(!verify_wots_fanout64(&pk, DOM_ALLOWANCE_GRANT, &msg, &bad));
         }
+        assert_eq!(key.used_slots(0).unwrap(), u64::MAX);
+        assert_eq!(key.used_slots(1).unwrap(), 1);
+        assert_eq!(key.remaining_signatures().unwrap(), (FANOUT_TOTAL_SIGNATURES - FANOUT_SLOTS - 1) as u32);
+        assert_eq!(key.sign_slot(0, 17, DOM_ALLOWANCE_GRANT, &[9; 32]), Err(TabError::SlotAlreadyUsed(17)));
+        assert_eq!(key.sign_slot(0, 64, DOM_ALLOWANCE_GRANT, &[9; 32]), Err(TabError::InvalidSlot(64)));
+        assert_eq!(key.sign_slot(64, 0, DOM_ALLOWANCE_GRANT, &[9; 32]), Err(TabError::InvalidSlot(64)));
+    }
 
-        assert_eq!(auth.used_slots(), u64::MAX);
-        assert_eq!(auth.remaining_slots(), 0);
-        // Reusing any slot or requesting a 65th signature is refused.
-        assert_eq!(
-            auth.sign_slot(17, DOM_ALLOWANCE_GRANT, &[0x99; 32]),
-            Err(TabError::SlotAlreadyUsed(17))
-        );
-        assert_eq!(
-            auth.sign_next_slot(DOM_ALLOWANCE_GRANT, &[0x99; 32]),
-            Err(TabError::AuthoritySlotsExhausted)
-        );
-        assert_eq!(
-            auth.sign_slot(64, DOM_ALLOWANCE_GRANT, &[0x99; 32]),
-            Err(TabError::InvalidSlot(64))
-        );
+    #[test]
+    fn tab_wots_restart_never_reuses_a_persisted_slot() {
+        // Same seed, same durable store across a "restart": the second process continues at slot 1.
+        let mut first = TabAuthorityKey::from_seed([0xC7; 32], Box::new(InMemorySlotStore::default()));
+        let pk = first.authority_pk();
+        let a = first.sign_next_slot(DOM_ALLOWANCE_GRANT, &[1; 32]).unwrap();
+        let store = first.into_slot_store();
+        let mut restarted = TabAuthorityKey::from_seed([0xC7; 32], store);
+        let b = restarted.sign_next_slot(DOM_ALLOWANCE_GRANT, &[2; 32]).unwrap();
+        assert_eq!((a.subtree, a.leaf.slot, b.subtree, b.leaf.slot), (0, 0, 0, 1));
+        assert!(verify_wots_fanout64(&pk, DOM_ALLOWANCE_GRANT, &[2; 32], &b));
+        assert_eq!(restarted.sign_slot(0, 0, DOM_ALLOWANCE_GRANT, &[3; 32]), Err(TabError::SlotAlreadyUsed(0)));
+
+        // File store: two independent handles on one directory never hand out the same slot,
+        // and a key rebuilt over the directory continues after the persisted reservations.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(std::format!("qsag-tab-slots-{}-{nanos}", std::process::id()));
+        let tree = [0x42u8; 32];
+        let mut h1 = FileSlotStore::open(&dir).unwrap();
+        let mut h2 = FileSlotStore::open(&dir).unwrap();
+        assert_eq!(h1.reserve_next_slot(&tree), Ok(0));
+        assert_eq!(h2.reserve_next_slot(&tree), Ok(1));
+        assert_eq!(h1.reserve_slot(&tree, 1), Err(TabError::SlotAlreadyUsed(1)));
+        assert_eq!(h2.used_slots(&tree), Ok(0b11));
+        assert_eq!(h1.reserve_slot(&tree, 64), Err(TabError::InvalidSlot(64)));
+
+        let mut k1 = TabAuthorityKey::from_seed([0xC8; 32], Box::new(FileSlotStore::open(&dir).unwrap()));
+        let s1 = k1.sign_next_slot(DOM_ALLOWANCE_GRANT, &[4; 32]).unwrap();
+        drop(k1);
+        let mut k2 = TabAuthorityKey::from_seed([0xC8; 32], Box::new(FileSlotStore::open(&dir).unwrap()));
+        let s2 = k2.sign_next_slot(DOM_ALLOWANCE_GRANT, &[5; 32]).unwrap();
+        assert_eq!((s1.leaf.slot, s2.leaf.slot), (0, 1));
+        assert_eq!(k2.used_slots(0), Ok(0b11));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2743,656 +4517,722 @@ mod tests {
         let mut bad_digest = digest;
         bad_digest[31] ^= 1;
         assert!(!vk.verify(DOM_ALLOWANCE_GRANT, &bad_digest, &sig));
-        if let PqSignature::MlDsa44(mut raw) = sig {
-            raw[10] ^= 0x01;
-            assert!(!vk.verify(DOM_ALLOWANCE_GRANT, &digest, &PqSignature::MlDsa44(raw)));
-        } else {
+        let PqSignature::MlDsa44(mut raw) = sig else {
             panic!("expected ML-DSA-44 signature");
-        }
+        };
+        raw[10] ^= 0x01;
+        assert!(!vk.verify(DOM_ALLOWANCE_GRANT, &digest, &PqSignature::MlDsa44(raw)));
     }
 
     #[test]
-    fn tab_ten_worker_parallel_fanout_budget_conservation_and_overgrant_rejected() {
-        let mut coord_signer = TabSigner::wots_fanout64([0x11; 32]);
-        let tab_id = [0x01; 32];
-        let mut tab = Tab::new(tab_id, coord_signer.verifier_key(), 10_000, 100);
-
+    fn tab_ten_worker_fanout_escrow_conservation_and_overgrant_rejected() {
+        let mut coord = wots(0x11);
+        let (mut tab, mut escrow) = open(&coord, 10_000, 0, 100);
+        escrow.advance_era(1).unwrap();
         let mut payees: Vec<TabSigner> = (0..10u8)
-            .map(|i| {
-                if i % 2 == 0 {
-                    TabSigner::mldsa44([0x20 + i; 32])
-                } else {
-                    TabSigner::wots_fanout64([0x20 + i; 32])
-                }
-            })
+            .map(|i| if i % 2 == 0 { TabSigner::mldsa44([0x20 + i; 32]) } else { wots(0x20 + i) })
             .collect();
-
         let mut payers = Vec::new();
         let mut verifiers = Vec::new();
-        let mut used_wots_slots = Vec::new();
-
-        // Fan out 10 parallel allowances of 1,000 units each (unit_price=10, max_ticks=100).
-        for i in 0..10usize {
-            let worker_id = [0x80 + i as u8; 32];
-            let scope = make_scope(payees[i].party_id(), 10, 100, 50);
-            let aid = tab.preview_next_allowance_id(&worker_id, &scope);
-            let (payer, pay_root) =
-                AllowancePayer::new(tab_id, aid, scope.max_ticks, [0x50 + i as u8; 32]).unwrap();
-            let signed = tab
-                .grant_allowance(&mut coord_signer, worker_id, scope, 10, pay_root, 1)
-                .unwrap();
-            if let PqSignature::WotsFanout64(ref ws) = signed.signature {
-                used_wots_slots.push(ws.slot);
-            }
-            let verifier =
-                AllowancePayeeVerifier::from_signed_allowance(&signed, &payees[i].party_id(), 1)
-                    .unwrap();
+        for (i, payee) in payees.iter().enumerate() {
+            let scope = make_scope(payee.party_id(), 10, 100, 50);
+            let (payer, signed) =
+                grant_registered(&mut tab, &mut escrow, &mut coord, [0x80 + i as u8; 32], scope, 10, 0x50 + i as u8);
+            assert_eq!(signed.allowance.budget_offset, 1_000 * i as u64);
+            verifiers.push(verifier(&signed, &payee.party_id(), &escrow));
             payers.push(payer);
-            verifiers.push(verifier);
         }
-
-        // All 10 workers got strictly disjoint WOTS+C slots 0..10.
-        assert_eq!(used_wots_slots, (0u8..10).collect::<Vec<u8>>());
-        assert_eq!(tab.locked_budget().unwrap(), 10_000);
-        assert_eq!(tab.available_budget().unwrap(), 0);
-
-        // An 11th grant of even 1 unit is rejected and does NOT burn slot 10!
-        let extra_scope = make_scope(payees[0].party_id(), 1, 1, 50);
+        assert_eq!(tab.available_budget(), 0);
+        assert_eq!(escrow.locked_budget().unwrap(), 10_000);
+        let extra = make_scope(payees[0].party_id(), 1, 1, 50);
         assert_eq!(
-            tab.grant_allowance(&mut coord_signer, [0xEE; 32], extra_scope, 10, [0xAA; 32], 1),
+            tab.grant_allowance(&mut coord, [0xEE; 32], extra, 10, [0xAA; 32], 1),
             Err(TabError::InsufficientBudget)
         );
-        if let TabSigner::WotsFanout64(ref k) = coord_signer {
-            assert_eq!(k.used_slots(), (1u64 << 10) - 1);
+        if let TabSigner::WotsFanout64(ref k) = coord {
+            assert_eq!(k.used_slots(0).unwrap(), (1u64 << 10) - 1);
         }
 
-        // Each worker i streams (i + 1) * 7 ticks to payee i, then early-closes with payee sig.
-        let mut expected_spent = 0u64;
+        let mut expected = 0u64;
         for i in 0..10usize {
-            let spend_ticks = ((i + 1) * 7) as u32;
-            let tick = payers[i].issue_tick(spend_ticks).unwrap();
-            let delta = verifiers[i]
-                .verify_tick(&tick, b"/v1/inference/chat", &test_tools(), 5)
-                .unwrap();
-            assert_eq!(delta, spend_ticks);
+            let ticks = ((i + 1) * 7) as u32;
+            let tick = payers[i].issue_tick(ticks).unwrap();
+            assert_eq!(verifiers[i].verify_tick(&tick, &req(RES), 5).unwrap(), ticks);
             let receipt = verifiers[i].sign_early_close(&mut payees[i]).unwrap();
-            let settlement = tab.reclaim_early(&receipt, 6).unwrap();
-            let payout = u64::from(spend_ticks) * 10;
-            assert_eq!(settlement.payout, payout);
-            assert_eq!(settlement.slack_reclaimed, 1_000 - payout);
-            expected_spent += payout;
-            assert!(tab.settled_spent + tab.locked_budget().unwrap() <= tab.total_budget);
+            let s = escrow.settle_cooperative_close(&receipt).unwrap();
+            assert_eq!(s.payout, u64::from(ticks) * 10);
+            assert_eq!(s.slack_reclaimed, 1_000 - s.payout);
+            expected += s.payout;
+            escrow.check_invariants().unwrap();
         }
-
-        assert_eq!(tab.settled_spent, expected_spent);
-        assert_eq!(tab.locked_budget().unwrap(), 0);
-        assert_eq!(tab.available_budget().unwrap(), 10_000 - expected_spent);
+        assert_eq!(escrow.settled_payout(), expected);
+        assert_eq!(escrow.released_slack(), 10_000 - expected);
+        assert_eq!(escrow.locked_budget().unwrap(), 0);
     }
 
     #[test]
-    fn tab_payword_sequential_skipped_ticks_and_scope_caveats() {
-        let mut coord_signer = TabSigner::mldsa44([0x31; 32]);
-        let payee_signer = TabSigner::mldsa44([0x32; 32]);
-        let tab_id = [0x02; 32];
-        let worker_id = [0x77; 32];
-        let mut tab = Tab::new(tab_id, coord_signer.verifier_key(), 5_000, 200);
+    fn tab_payword_caveats_expected_payee_registration_and_tick_dos_cap() {
+        let mut coord = TabSigner::mldsa44([0x31; 32]);
+        let payee = TabSigner::mldsa44([0x32; 32]);
+        let (mut tab, mut escrow) = open(&coord, 2_000_000, 0, 200);
+        escrow.advance_era(10).unwrap();
+        let scope = make_scope(payee.party_id(), 5, 150, 80);
+        let (mut payer, signed) = grant_registered(&mut tab, &mut escrow, &mut coord, [0x77; 32], scope, 20, 0x9A);
 
-        // Max ticks 150 crosses multiple checkpoint strides (64, 128).
-        let scope = make_scope(payee_signer.party_id(), 5, 150, 80);
-        let aid = tab.preview_next_allowance_id(&worker_id, &scope);
-        let seed = [0x9A; 32];
-        let (mut payer, pay_root) = AllowancePayer::new(tab_id, aid, 150, seed).unwrap();
-
-        // Cross-check fast payword_iterate against repeated single payword_step.
-        let mut naive = seed;
+        let domain = signed.allowance.payword_domain();
+        let mut naive = [0x9A; 32];
         for _ in 0..150 {
-            naive = payword_step(&tab_id, &aid, &naive);
+            naive = payword_step(&tab.tab_id(), &domain, &naive);
         }
-        assert_eq!(pay_root, naive);
+        assert_eq!(naive, signed.allowance.pay_root);
 
-        let signed = tab
-            .grant_allowance(&mut coord_signer, worker_id, scope, 20, pay_root, 10)
-            .unwrap();
-
-        // Wrong payee rejected immediately.
+        let limits = TickVerifyLimits { max_step_ticks: 64 };
         assert_eq!(
-            AllowancePayeeVerifier::from_signed_allowance(&signed, &[0xFF; 32], 10),
+            AllowancePayeeVerifier::from_registered_allowance(&signed, &[0xFF; 32], &escrow, limits),
             Err(TabError::PayeeKeyMismatch)
         );
-        // Expired era rejected immediately.
+        let mut late = escrow.clone();
+        late.advance_era(81).unwrap();
         assert_eq!(
-            AllowancePayeeVerifier::from_signed_allowance(&signed, &payee_signer.party_id(), 81),
+            AllowancePayeeVerifier::from_registered_allowance(&signed, &payee.party_id(), &late, limits),
             Err(TabError::AllowanceExpired)
         );
+        // A validly signed allowance the escrow never registered is not served.
+        let scope_u = make_scope(payee.party_id(), 5, 10, 80);
+        let unregistered = tab.grant_allowance(&mut coord, [0x78; 32], scope_u, 20, [0; 32], 10).unwrap();
+        assert_eq!(
+            AllowancePayeeVerifier::from_registered_allowance(&unregistered, &payee.party_id(), &escrow, limits),
+            Err(TabError::NotRegistered)
+        );
 
-        let mut verifier =
-            AllowancePayeeVerifier::from_signed_allowance(&signed, &payee_signer.party_id(), 10)
-                .unwrap();
-
-        // Sequential ticks 1, 2, 3 (each verified in 1 TurboSHAKE256 permutation).
+        let mut v = AllowancePayeeVerifier::from_registered_allowance(&signed, &payee.party_id(), &escrow, limits).unwrap();
         let t1 = payer.next_tick().unwrap();
-        assert_eq!(t1.tick, 1);
-        assert_eq!(
-            verifier
-                .verify_tick(&t1, b"/v1/inference/embed", &test_tools(), 10)
-                .unwrap(),
-            1
-        );
-        // Replaying tick 1 must be rejected.
-        assert_eq!(
-            verifier.verify_tick(&t1, b"/v1/inference/embed", &test_tools(), 10),
-            Err(TabError::StaleOrReplayTick)
-        );
-        // Wrong resource prefix and wrong tool digest must be rejected.
+        assert_eq!(v.verify_tick(&t1, &req(b"/v1/inference/embed"), 10), Ok(1));
+        assert_eq!(v.verify_tick(&t1, &req(b"/v1/inference/embed"), 10), Err(TabError::StaleOrReplayTick));
         let t2 = payer.next_tick().unwrap();
-        assert_eq!(
-            verifier.verify_tick(&t2, b"/v2/admin/delete", &test_tools(), 10),
-            Err(TabError::ScopeCaveatDenied)
-        );
-        assert_eq!(
-            verifier.verify_tick(&t2, b"/v1/inference/embed", &[0x00; 32], 10),
-            Err(TabError::ScopeCaveatDenied)
-        );
-        assert_eq!(
-            verifier.verify_tick(&t2, b"/v1/inference/embed", &test_tools(), 81),
-            Err(TabError::AllowanceExpired)
-        );
-        // Tampered preimage must be rejected.
+        assert_eq!(v.verify_tick(&t2, &req(b"/v2/admin/delete"), 10), Err(TabError::ScopeCaveatDenied));
+        let shell = RequestContext {
+            resource: b"/v1/inference/embed",
+            tool_name: b"shell_exec",
+        };
+        assert_eq!(v.verify_tick(&t2, &shell, 10), Err(TabError::ScopeCaveatDenied));
+        assert_eq!(v.verify_tick(&t2, &req(b"/v1/inference/embed"), 81), Err(TabError::AllowanceExpired));
         let mut bad_t2 = t2;
         bad_t2.preimage[0] ^= 1;
-        assert_eq!(
-            verifier.verify_tick(&bad_t2, b"/v1/inference/embed", &test_tools(), 10),
-            Err(TabError::InvalidPaywordPreimage)
-        );
-        // Valid tick 2 succeeds.
-        assert_eq!(
-            verifier
-                .verify_tick(&t2, b"/v1/inference/embed", &test_tools(), 10)
-                .unwrap(),
-            1
-        );
+        assert_eq!(v.verify_tick(&bad_t2, &req(RES), 10), Err(TabError::InvalidPaywordPreimage));
+        assert_eq!(v.verify_tick(&t2, &req(RES), 10), Ok(1));
 
-        // Skipped ticks across checkpoint boundaries: 2 -> 65 -> 130 -> 150.
-        for (target, expected_delta) in [(65u32, 63u32), (130, 65), (150, 20)] {
-            let t = payer.issue_tick(target).unwrap();
-            assert_eq!(
-                verifier
-                    .verify_tick(&t, b"/v1/inference/completions", &test_tools(), 50)
-                    .unwrap(),
-                expected_delta
-            );
-        }
-        assert_eq!(verifier.highest_tick(), 150);
-        assert_eq!(verifier.accrued_payout().unwrap(), 750);
-        assert_eq!(payer.remaining_ticks(), 0);
+        let t65 = payer.issue_tick(65).unwrap();
+        assert_eq!(v.verify_tick(&t65, &req(RES), 50), Ok(63));
+        // Garbage 65-step jump is refused before any hashing.
+        let garbage = AllowanceTick {
+            tick: 130,
+            preimage: [0xEE; 32],
+            ..t65
+        };
+        assert_eq!(v.verify_tick(&garbage, &req(RES), 50), Err(TabError::TickStepTooLarge));
+        let t129 = payer.issue_tick(129).unwrap();
+        assert_eq!(v.verify_tick(&t129, &req(RES), 50), Ok(64));
+        let t150 = payer.issue_tick(150).unwrap();
+        assert_eq!(v.verify_tick(&t150, &req(RES), 50), Ok(21));
+        assert_eq!(v.accrued_payout(), Ok(750));
         assert_eq!(payer.next_tick(), Err(TabError::TickExceedsMax));
+
+        // u32::MAX tick DoS: a maximal allowance plus a garbage tick costs zero hashes.
+        let big = make_scope(payee.party_id(), 1, MAX_ALLOWANCE_TICKS, 80);
+        let (_p, big_signed) = grant_registered(&mut tab, &mut escrow, &mut coord, [0x79; 32], big, 20, 0x9B);
+        let mut vb = verifier(&big_signed, &payee.party_id(), &escrow);
+        let mut dos = AllowanceTick {
+            tab_id: tab.tab_id(),
+            allowance_id: big_signed.allowance.allowance_id,
+            tick: u32::MAX,
+            preimage: [0x13; 32],
+        };
+        assert_eq!(vb.verify_tick(&dos, &req(RES), 11), Err(TabError::TickExceedsMax));
+        dos.tick = MAX_ALLOWANCE_TICKS;
+        assert_eq!(vb.verify_tick(&dos, &req(RES), 11), Err(TabError::TickStepTooLarge));
+        assert_eq!(vb.highest_tick(), 0);
+        assert!(make_scope(payee.party_id(), 1, 1, 80).cap_amount().is_ok());
+        assert_eq!(
+            AllowanceScope::new(payee.party_id(), b"/", &[b"t"], 1, MAX_ALLOWANCE_TICKS + 1, 80),
+            Err(TabError::InvalidScope)
+        );
     }
 
     #[test]
     fn tab_compromised_worker_unilateral_zero_stitch_rejected() {
-        let mut coord_signer = TabSigner::wots_fanout64([0x61; 32]);
-        let mut payee_signer = TabSigner::mldsa44([0x62; 32]);
-        let mut malicious_worker_signer = TabSigner::wots_fanout64([0x63; 32]);
-        let mut malicious_worker_mldsa = TabSigner::mldsa44([0x64; 32]);
+        let mut coord = wots(0x61);
+        let mut payee = TabSigner::mldsa44([0x62; 32]);
+        let mut worker = wots(0x63);
+        let mut worker_mldsa = TabSigner::mldsa44([0x64; 32]);
+        let (mut tab, mut escrow) = open(&coord, 1_000, 0, 100);
+        escrow.advance_era(1).unwrap();
+        let scope = make_scope(payee.party_id(), 100, 10, 40);
+        let (mut payer, signed) = grant_registered(&mut tab, &mut escrow, &mut coord, worker.party_id(), scope, 10, 0x65);
+        let aid = signed.allowance.allowance_id;
+        let tab_id = tab.tab_id();
+        let pay_root = signed.allowance.pay_root;
+        let mut v = verifier(&signed, &payee.party_id(), &escrow);
+        let full = payer.issue_tick(10).unwrap();
+        v.verify_tick(&full, &req(RES), 2).unwrap();
+        assert_eq!(v.accrued_payout(), Ok(1_000));
 
-        let tab_id = [0x03; 32];
-        let mut tab = Tab::new(tab_id, coord_signer.verifier_key(), 1_000, 100);
-        let scope = make_scope(payee_signer.party_id(), 100, 10, 40);
-        let aid = tab.preview_next_allowance_id(&malicious_worker_signer.party_id(), &scope);
-        let (mut payer, pay_root) = AllowancePayer::new(tab_id, aid, 10, [0x65; 32]).unwrap();
-        let signed = tab
-            .grant_allowance(
-                &mut coord_signer,
-                malicious_worker_signer.party_id(),
-                scope,
-                10,
-                pay_root,
-                1,
-            )
-            .unwrap();
-
-        let mut verifier =
-            AllowancePayeeVerifier::from_signed_allowance(&signed, &payee_signer.party_id(), 1)
-                .unwrap();
-
-        // Compromised worker spends ALL 10 ticks (full cap = 1,000) at payee!
-        let full_tick = payer.issue_tick(10).unwrap();
-        verifier
-            .verify_tick(&full_tick, b"/v1/inference/run", &test_tools(), 2)
-            .unwrap();
-        assert_eq!(verifier.accrued_payout().unwrap(), 1_000);
-
-        // Attack 1: Worker tries to sign a unilateral "final_tick = 0" stitch receipt with its own key.
-        let fake_digest = EarlyCloseReceipt::signing_digest(&tab_id, &aid, 0, &pay_root);
-        let worker_forged_sig = malicious_worker_signer
-            .sign(DOM_EARLY_CLOSE_PAYEE, &fake_digest)
-            .unwrap();
-        let forged_receipt_1 = EarlyCloseReceipt {
+        let zero = EarlyCloseReceipt::signing_digest(&tab_id, &aid, 0, &pay_root);
+        let forged_1 = EarlyCloseReceipt {
             tab_id,
             allowance_id: aid,
             final_tick: 0,
             final_preimage: pay_root,
-            payee_vk: malicious_worker_signer.verifier_key(),
-            payee_sig: worker_forged_sig,
+            payee_vk: worker.verifier_key(),
+            payee_sig: worker.sign(DOM_EARLY_CLOSE_PAYEE, &zero).unwrap(),
             worker_ack: None,
         };
-        assert_eq!(
-            tab.reclaim_early(&forged_receipt_1, 3),
-            Err(TabError::PayeeKeyMismatch)
-        );
-
-        // Attack 2: Worker puts the real payee_vk in the receipt but supplies a signature from its own key.
-        let worker_forged_sig_2 = malicious_worker_mldsa
-            .sign(DOM_EARLY_CLOSE_PAYEE, &fake_digest)
-            .unwrap();
-        let forged_receipt_2 = EarlyCloseReceipt {
-            tab_id,
-            allowance_id: aid,
-            final_tick: 0,
-            final_preimage: pay_root,
-            payee_vk: payee_signer.verifier_key(),
-            payee_sig: worker_forged_sig_2,
-            worker_ack: None,
+        assert_eq!(escrow.settle_cooperative_close(&forged_1), Err(TabError::PayeeKeyMismatch));
+        let forged_2 = EarlyCloseReceipt {
+            payee_vk: payee.verifier_key(),
+            payee_sig: worker_mldsa.sign(DOM_EARLY_CLOSE_PAYEE, &zero).unwrap(),
+            ..forged_1.clone()
         };
-        assert_eq!(
-            tab.reclaim_early(&forged_receipt_2, 3),
-            Err(TabError::InvalidPayeeSignature)
-        );
+        assert_eq!(escrow.settle_cooperative_close(&forged_2), Err(TabError::InvalidPayeeSignature));
 
-        // Attack 3: Payee tries to close with a corrupted optional worker_ack -> rejected (no silent ignore).
-        let malicious_worker_id = malicious_worker_signer.party_id();
-        let mut honest_receipt = verifier.sign_early_close(&mut payee_signer).unwrap();
-        let mut bad_ack_receipt = honest_receipt.clone();
-        bad_ack_receipt
-            .attach_worker_ack(&mut malicious_worker_signer, &malicious_worker_id)
-            .unwrap();
-        if let Some((_, PqSignature::WotsFanout64(ref mut ws))) = bad_ack_receipt.worker_ack {
-            ws.chains[5][0] ^= 0xFF;
+        let worker_id = worker.party_id();
+        let mut honest = v.sign_early_close(&mut payee).unwrap();
+        let mut bad_ack = honest.clone();
+        bad_ack.attach_worker_ack(&mut worker, &worker_id).unwrap();
+        if let Some((_, PqSignature::WotsFanout64(ref mut ws))) = bad_ack.worker_ack {
+            ws.leaf.chains[5][0] ^= 0xFF;
         }
-        assert_eq!(
-            tab.reclaim_early(&bad_ack_receipt, 3),
-            Err(TabError::InvalidWorkerSignature)
-        );
+        assert_eq!(escrow.settle_cooperative_close(&bad_ack), Err(TabError::InvalidWorkerSignature));
 
-        // Attack 4: Even if a payee signed an early-close receipt at final_tick = 0 without checking,
-        // once a higher voucher is already settled on Tab, lower final_tick is rejected.
-        let voucher = verifier.current_voucher();
-        assert_eq!(tab.settle_payee_voucher(&voucher, 3).unwrap(), 10);
-        let stale_zero_sig = payee_signer
-            .sign(DOM_EARLY_CLOSE_PAYEE, &fake_digest)
-            .unwrap();
-        let stale_zero_receipt = EarlyCloseReceipt {
-            tab_id,
-            allowance_id: aid,
-            final_tick: 0,
-            final_preimage: pay_root,
-            payee_vk: payee_signer.verifier_key(),
-            payee_sig: stale_zero_sig,
-            worker_ack: None,
+        assert_eq!(escrow.settle_payee_voucher(&v.current_voucher()), Ok(10));
+        let stale_zero = EarlyCloseReceipt {
+            payee_vk: payee.verifier_key(),
+            payee_sig: payee.sign(DOM_EARLY_CLOSE_PAYEE, &zero).unwrap(),
+            ..forged_1
         };
-        assert_eq!(
-            tab.reclaim_early(&stale_zero_receipt, 3),
-            Err(TabError::FinalTickBelowClaimed)
-        );
+        assert_eq!(escrow.settle_cooperative_close(&stale_zero), Err(TabError::FinalTickBelowClaimed));
 
-        // Honest receipt with valid optional worker ack settles the exact 1,000 owed to payee (0 slack).
-        honest_receipt
-            .attach_worker_ack(&mut malicious_worker_signer, &malicious_worker_id)
-            .unwrap();
-        let settled = tab.reclaim_early(&honest_receipt, 4).unwrap();
-        assert_eq!(settled.final_tick, 10);
-        assert_eq!(settled.payout, 1_000);
-        assert_eq!(settled.slack_reclaimed, 0);
-        assert_eq!(tab.settled_spent, 1_000);
-        assert_eq!(tab.available_budget().unwrap(), 0);
+        honest.attach_worker_ack(&mut worker, &worker_id).unwrap();
+        let s = escrow.settle_cooperative_close(&honest).unwrap();
+        assert_eq!((s.final_tick, s.payout, s.slack_reclaimed), (10, 1_000, 0));
+        escrow.check_invariants().unwrap();
     }
 
     #[test]
     fn tab_malicious_payee_overclaim_without_preimage_rejected() {
-        let mut coord_signer = TabSigner::mldsa44([0x71; 32]);
-        let mut malicious_payee = TabSigner::mldsa44([0x72; 32]);
-        let tab_id = [0x04; 32];
-        let worker_id = [0x73; 32];
-        let mut tab = Tab::new(tab_id, coord_signer.verifier_key(), 1_000, 100);
-        let scope = make_scope(malicious_payee.party_id(), 100, 10, 40);
-        let aid = tab.preview_next_allowance_id(&worker_id, &scope);
-        let (_payer, pay_root) = AllowancePayer::new(tab_id, aid, 10, [0x74; 32]).unwrap();
-        let _signed = tab
-            .grant_allowance(&mut coord_signer, worker_id, scope, 10, pay_root, 1)
-            .unwrap();
-
-        // Worker has spent 0 ticks; malicious payee signs an EarlyCloseReceipt claiming final_tick = 10
-        // with a fabricated preimage. Tab rejects it!
-        let fake_preimage = [0xDE; 32];
-        let digest = EarlyCloseReceipt::signing_digest(&tab_id, &aid, 10, &fake_preimage);
-        let sig = malicious_payee.sign(DOM_EARLY_CLOSE_PAYEE, &digest).unwrap();
+        let mut coord = TabSigner::mldsa44([0x71; 32]);
+        let mut payee = TabSigner::mldsa44([0x72; 32]);
+        let (mut tab, mut escrow) = open(&coord, 1_000, 0, 100);
+        let scope = make_scope(payee.party_id(), 100, 10, 40);
+        let (_payer, signed) = grant_registered(&mut tab, &mut escrow, &mut coord, [0x73; 32], scope, 10, 0x74);
+        let aid = signed.allowance.allowance_id;
+        let fake = [0xDE; 32];
+        let digest = EarlyCloseReceipt::signing_digest(&tab.tab_id(), &aid, 10, &fake);
         let overclaim = EarlyCloseReceipt {
-            tab_id,
+            tab_id: tab.tab_id(),
             allowance_id: aid,
             final_tick: 10,
-            final_preimage: fake_preimage,
-            payee_vk: malicious_payee.verifier_key(),
-            payee_sig: sig,
+            final_preimage: fake,
+            payee_vk: payee.verifier_key(),
+            payee_sig: payee.sign(DOM_EARLY_CLOSE_PAYEE, &digest).unwrap(),
             worker_ack: None,
         };
-        assert_eq!(
-            tab.reclaim_early(&overclaim, 5),
-            Err(TabError::InvalidPaywordPreimage)
-        );
+        assert_eq!(escrow.settle_cooperative_close(&overclaim), Err(TabError::InvalidPaywordPreimage));
+        let voucher = PayeeVoucher {
+            tab_id: tab.tab_id(),
+            allowance_id: aid,
+            tick: 10,
+            preimage: fake,
+        };
+        assert_eq!(escrow.settle_payee_voucher(&voucher), Err(TabError::InvalidPaywordPreimage));
     }
 
     #[test]
-    fn tab_replay_double_reclaim_and_voucher_idempotency() {
-        let mut coord_signer = TabSigner::wots_fanout64([0x81; 32]);
-        let mut payee_signer = TabSigner::wots_fanout64([0x82; 32]);
-        let tab_id = [0x05; 32];
-        let worker_id = [0x83; 32];
-        let mut tab = Tab::new(tab_id, coord_signer.verifier_key(), 2_000, 100);
-        let scope = make_scope(payee_signer.party_id(), 50, 20, 40);
-        let aid = tab.preview_next_allowance_id(&worker_id, &scope);
-        let (mut payer, pay_root) = AllowancePayer::new(tab_id, aid, 20, [0x84; 32]).unwrap();
-        let signed = tab
-            .grant_allowance(&mut coord_signer, worker_id, scope, 10, pay_root, 1)
-            .unwrap();
-        let mut verifier =
-            AllowancePayeeVerifier::from_signed_allowance(&signed, &payee_signer.party_id(), 1)
-                .unwrap();
-
-        // Emit tick 5, then tick 12; test voucher max-tick-wins and idempotency.
-        let t5 = payer.issue_tick(5).unwrap();
-        verifier.verify_tick(&t5, b"/v1/inference/a", &test_tools(), 2).unwrap();
-        let v5 = verifier.current_voucher();
-
-        let t12 = payer.issue_tick(12).unwrap();
-        verifier.verify_tick(&t12, b"/v1/inference/a", &test_tools(), 3).unwrap();
-        let v12 = verifier.current_voucher();
-
-        // Submit v12 first, then re-submit v5 (lower) and v12 (equal): highest stays 12.
-        assert_eq!(tab.settle_payee_voucher(&v12, 4).unwrap(), 12);
-        assert_eq!(tab.settle_payee_voucher(&v5, 4).unwrap(), 12);
-        assert_eq!(tab.settle_payee_voucher(&v12, 4).unwrap(), 12);
-        // Invalid lower voucher must still be rejected!
+    fn tab_replay_double_close_and_voucher_idempotency() {
+        let mut coord = wots(0x81);
+        let mut payee = wots(0x82);
+        let (mut tab, mut escrow) = open(&coord, 2_000, 0, 100);
+        let scope = make_scope(payee.party_id(), 50, 20, 40);
+        let (mut payer, signed) = grant_registered(&mut tab, &mut escrow, &mut coord, [0x83; 32], scope, 10, 0x84);
+        let aid = signed.allowance.allowance_id;
+        let mut v = verifier(&signed, &payee.party_id(), &escrow);
+        v.verify_tick(&payer.issue_tick(5).unwrap(), &req(RES), 2).unwrap();
+        let v5 = v.current_voucher();
+        v.verify_tick(&payer.issue_tick(12).unwrap(), &req(RES), 3).unwrap();
+        let v12 = v.current_voucher();
+        assert_eq!(escrow.settle_payee_voucher(&v12), Ok(12));
+        assert_eq!(escrow.settle_payee_voucher(&v5), Ok(12));
+        assert_eq!(escrow.settle_payee_voucher(&v12), Ok(12));
         let mut bad_v5 = v5;
         bad_v5.preimage[3] ^= 1;
-        assert_eq!(
-            tab.settle_payee_voucher(&bad_v5, 4),
-            Err(TabError::InvalidPaywordPreimage)
-        );
-
-        // Early close at tick 12 succeeds once.
-        let receipt = verifier.sign_early_close(&mut payee_signer).unwrap();
-        // Payee verifier itself refuses a second early-close or further ticks.
-        assert_eq!(
-            verifier.sign_early_close(&mut payee_signer),
-            Err(TabError::AllowanceAlreadyClosed)
-        );
-        let s1 = tab.reclaim_early(&receipt, 5).unwrap();
-        assert_eq!(s1.payout, 600);
-        assert_eq!(s1.slack_reclaimed, 400);
-
-        // Replaying early close, expired reclaim, or voucher after closure is rejected.
-        assert_eq!(
-            tab.reclaim_early(&receipt, 5),
-            Err(TabError::AllowanceAlreadyClosed)
-        );
-        assert_eq!(
-            tab.reclaim_expired(&aid, 51),
-            Err(TabError::AllowanceAlreadyClosed)
-        );
-        assert_eq!(
-            tab.settle_payee_voucher(&v12, 5),
-            Err(TabError::AllowanceAlreadyClosed)
-        );
+        assert_eq!(escrow.settle_payee_voucher(&bad_v5), Err(TabError::InvalidPaywordPreimage));
+        let receipt = v.sign_early_close(&mut payee).unwrap();
+        assert_eq!(v.sign_early_close(&mut payee), Err(TabError::AllowanceAlreadyClosed));
+        let s = escrow.settle_cooperative_close(&receipt).unwrap();
+        assert_eq!((s.payout, s.slack_reclaimed), (600, 400));
+        assert_eq!(escrow.settle_cooperative_close(&receipt), Err(TabError::AllowanceAlreadyClosed));
+        escrow.advance_era(60).unwrap();
+        assert_eq!(escrow.initiate_expiry_reclaim(&aid), Err(TabError::AllowanceAlreadyClosed));
+        assert_eq!(escrow.settle_payee_voucher(&v12), Err(TabError::AllowanceAlreadyClosed));
+        assert_eq!(escrow.register_allowance(&signed), Err(TabError::DuplicateAllowanceId));
     }
 
     #[test]
-    fn tab_crashed_worker_slack_reclaimed_after_era_ttl_plus_grace() {
-        let mut coord_signer = TabSigner::wots_fanout64([0x91; 32]);
-        let payee_signer = TabSigner::mldsa44([0x92; 32]);
-        let tab_id = [0x06; 32];
-        let mut tab = Tab::new(tab_id, coord_signer.verifier_key(), 2_000, 100);
+    fn tab_hostile_payer_cannot_steal_voucher_via_clock_or_reclaim() {
+        let mut coord = TabSigner::mldsa44([0x91; 32]);
+        let payee = TabSigner::mldsa44([0x92; 32]);
+        let (mut tab, mut escrow) = open(&coord, 2_000, 0, 100);
+        escrow.advance_era(1).unwrap();
 
-        // Worker A crashes after 3 ticks; Worker B crashes immediately after 0 ticks (total silence).
-        let scope_a = make_scope(payee_signer.party_id(), 100, 10, 30);
-        let aid_a = tab.preview_next_allowance_id(&[0xA1; 32], &scope_a);
-        let (mut payer_a, root_a) = AllowancePayer::new(tab_id, aid_a, 10, [0x93; 32]).unwrap();
-        let signed_a = tab
-            .grant_allowance(&mut coord_signer, [0xA1; 32], scope_a, 5, root_a, 1)
-            .unwrap();
-
-        let scope_b = make_scope(payee_signer.party_id(), 100, 10, 30);
-        let aid_b = tab.preview_next_allowance_id(&[0xB1; 32], &scope_b);
-        let (_crashed_payer_b, root_b) = AllowancePayer::new(tab_id, aid_b, 10, [0x94; 32]).unwrap();
-        let _signed_b = tab
-            .grant_allowance(&mut coord_signer, [0xB1; 32], scope_b, 5, root_b, 1)
-            .unwrap();
-
-        assert_eq!(tab.available_budget().unwrap(), 0);
-
-        // Worker A streams 3 ticks before crashing; payee submits voucher during grace window [31..=35].
-        let mut verifier_a =
-            AllowancePayeeVerifier::from_signed_allowance(&signed_a, &payee_signer.party_id(), 1)
-                .unwrap();
-        let t3 = payer_a.issue_tick(3).unwrap();
-        verifier_a
-            .verify_tick(&t3, b"/v1/inference/gen", &test_tools(), 10)
-            .unwrap();
-        let voucher_a = verifier_a.current_voucher();
-        assert_eq!(tab.settle_payee_voucher(&voucher_a, 35).unwrap(), 3);
-
-        // Voucher after deadline (35) is rejected.
+        // Zero claim grace is refused by the issuer and, when forged, by the escrow.
+        let scope = make_scope(payee.party_id(), 100, 10, 30);
         assert_eq!(
-            tab.settle_payee_voucher(&voucher_a, 36),
-            Err(TabError::ClaimWindowExpired)
+            tab.grant_allowance(&mut coord, [0xA1; 32], scope.clone(), 0, [0; 32], 1),
+            Err(TabError::ClaimGraceTooShort)
         );
-        // Reclaim BEFORE or AT deadline (35) is rejected.
-        assert_eq!(
-            tab.reclaim_expired(&aid_a, 35),
-            Err(TabError::ExpiryGraceNotElapsed)
-        );
-        assert_eq!(
-            tab.reclaim_expired(&aid_b, 35),
-            Err(TabError::ExpiryGraceNotElapsed)
-        );
+        let (mut payer, signed) = grant_registered(&mut tab, &mut escrow, &mut coord, [0xA1; 32], scope, 5, 0x93);
+        let aid = signed.allowance.allowance_id;
+        let no_grace = forge(&mut coord, &signed, |a| {
+            a.claim_grace = 0;
+            a.budget_offset = 1_000;
+        });
+        assert_eq!(escrow.register_allowance(&no_grace), Err(TabError::ClaimGraceTooShort));
 
-        // At era = era_ttl + claim_grace + 1 = 36, BOTH crashed workers' unspent slack is freed
-        // with zero worker interaction!
-        let sa = tab.reclaim_expired(&aid_a, 36).unwrap();
-        assert_eq!(sa.kind, CloseKind::ExpiredReclaim);
-        assert_eq!(sa.final_tick, 3);
-        assert_eq!(sa.payout, 300);
-        assert_eq!(sa.slack_reclaimed, 700);
+        let mut v = verifier(&signed, &payee.party_id(), &escrow);
+        v.verify_tick(&payer.issue_tick(7).unwrap(), &req(RES), 2).unwrap();
+        let voucher = v.current_voucher();
 
-        let sb = tab.reclaim_expired(&aid_b, 36).unwrap();
-        assert_eq!(sb.kind, CloseKind::ExpiredReclaim);
-        assert_eq!(sb.final_tick, 0);
-        assert_eq!(sb.payout, 0);
-        assert_eq!(sb.slack_reclaimed, 1_000);
+        // Within era_ttl + claim_grace = 35 no reclaim can even be initiated.
+        escrow.advance_era(35).unwrap();
+        assert_eq!(escrow.initiate_expiry_reclaim(&aid), Err(TabError::ExpiryGraceNotElapsed));
+        assert_eq!(escrow.finalize_expiry_reclaim(&aid), Err(TabError::ReclaimNotInitiated));
 
-        assert_eq!(tab.settled_spent, 300);
-        assert_eq!(tab.locked_budget().unwrap(), 0);
-        assert_eq!(tab.available_budget().unwrap(), 1_700);
-        // Double expired-reclaim rejected.
-        assert_eq!(
-            tab.reclaim_expired(&aid_a, 37),
-            Err(TabError::AllowanceAlreadyClosed)
-        );
+        // A payer who seizes the clock and jumps it to u64::MAX still cannot finalize a zero payout:
+        // the challenge window cannot close, the voucher still lands, and the payee closes at 700.
+        let mut hostile = escrow.clone();
+        hostile.advance_era(u64::MAX).unwrap();
+        assert_eq!(hostile.advance_era(5), Err(TabError::ConsensusEraRegression));
+        assert_eq!(hostile.initiate_expiry_reclaim(&aid), Err(TabError::InvalidExpiry));
+        assert_eq!(hostile.finalize_expiry_reclaim(&aid), Err(TabError::ReclaimNotInitiated));
+        assert_eq!(hostile.settle_payee_voucher(&voucher), Ok(7));
+        let mut payee_signer = TabSigner::mldsa44([0x92; 32]);
+        let receipt = v.clone().sign_early_close(&mut payee_signer).unwrap();
+        assert_eq!(hostile.settle_cooperative_close(&receipt).map(|s| s.payout), Ok(700));
+
+        // Neutral clock: initiation at 36 opens a challenge window during which the voucher lands.
+        escrow.advance_era(36).unwrap();
+        assert_eq!(escrow.initiate_expiry_reclaim(&aid), Ok(37));
+        assert_eq!(escrow.initiate_expiry_reclaim(&aid), Err(TabError::ReclaimAlreadyInitiated));
+        assert_eq!(escrow.finalize_expiry_reclaim(&aid), Err(TabError::ChallengeWindowOpen));
+        assert_eq!(escrow.settle_payee_voucher(&voucher), Ok(7));
+        escrow.advance_era(37).unwrap();
+        let s = escrow.finalize_expiry_reclaim(&aid).unwrap();
+        assert_eq!((s.kind, s.final_tick, s.payout, s.slack_reclaimed), (CloseKind::ExpiredReclaim, 7, 700, 300));
+        escrow.check_invariants().unwrap();
     }
 
     #[test]
-    fn tab_multi_level_delegation_tree_chaining() {
-        let mut root_signer = TabSigner::wots_fanout64([0xB1; 32]);
-        let mut mid_signer = TabSigner::wots_fanout64([0xB2; 32]);
-        let payee_signer = TabSigner::mldsa44([0xB3; 32]);
-
-        let root_tab_id = [0x10; 32];
-        let mut root_tab = Tab::new(root_tab_id, root_signer.verifier_key(), 5_000, 100);
-
-        // Root coordinator delegates a 1,500-unit sub-Tab pinned to `/v1/` and payee_signer.
-        let sub_grant = root_tab
-            .grant_sub_tab(
-                &mut root_signer,
-                mid_signer.verifier_key(),
-                1_500,
-                60,
-                SubTabScopeCeiling {
-                    pinned_payee_id: Some(payee_signer.party_id()),
-                    resource_prefix: b"/v1/".to_vec(),
-                },
-                1,
-            )
+    fn tab_sibling_double_grant_refused_by_partition_and_slashed() {
+        let mut coord = TabSigner::mldsa44([0xA1; 32]);
+        let p1 = TabSigner::mldsa44([0xA2; 32]);
+        let p2 = TabSigner::mldsa44([0xA3; 32]);
+        let (mut tab_a, mut escrow) = open(&coord, 1_000, 600, 100);
+        // A stateless equivocating signer runs two issuers over the same escrow.
+        let mut tab_b = tab_a.clone();
+        let mut tab_c = tab_a.clone();
+        let a1 = tab_a
+            .grant_allowance(&mut coord, [0xB1; 32], make_scope(p1.party_id(), 10, 100, 50), 5, [1; 32], 0)
             .unwrap();
-        assert_eq!(root_tab.available_budget().unwrap(), 3_500);
-
-        // Wire roundtrip of DSUB0001 sub-tab grant.
-        let sub_wire = sub_grant.to_wire();
-        assert_eq!(&sub_wire[..8], &SUBTAB_WIRE_MAGIC);
-        let sub_decoded = SignedSubTabGrant::from_wire(&sub_wire).unwrap();
-        assert_eq!(sub_decoded, sub_grant);
-
-        // Mid-coordinator opens child Tab and fans out a narrower leaf allowance to sub-worker.
-        let mut child_tab = Tab::from_sub_tab_grant(&sub_decoded).unwrap();
-        let leaf_scope = make_scope(payee_signer.party_id(), 10, 50, 40);
-        let worker_id = [0xC1; 32];
-        let aid = child_tab.preview_next_allowance_id(&worker_id, &leaf_scope);
-        let (_payer, pay_root) = AllowancePayer::new(child_tab.tab_id, aid, 50, [0xB4; 32]).unwrap();
-        let leaf_signed = child_tab
-            .grant_allowance(&mut mid_signer, worker_id, leaf_scope, 5, pay_root, 2)
+        let a2 = tab_b
+            .grant_allowance(&mut coord, [0xB2; 32], make_scope(p2.party_id(), 10, 100, 50), 5, [2; 32], 0)
             .unwrap();
+        tab_c
+            .grant_allowance(&mut coord, [0xB3; 32], make_scope(p2.party_id(), 10, 50, 50), 5, [3; 32], 0)
+            .unwrap();
+        let a3 = tab_c
+            .grant_allowance(&mut coord, [0xB3; 32], make_scope(p2.party_id(), 10, 20, 50), 5, [4; 32], 0)
+            .unwrap();
+        assert_eq!((a1.allowance.budget_offset, a2.allowance.budget_offset, a3.allowance.budget_offset), (0, 0, 500));
 
-        // Full 2-hop chain verifies cleanly against root principal.
-        verify_delegation_chain(
-            &root_signer.verifier_key(),
-            &root_tab_id,
-            5_000,
-            100,
-            &[sub_decoded.clone()],
-            &leaf_signed,
-        )
-        .unwrap();
+        escrow.register_allowance(&a1).unwrap();
+        assert_eq!(escrow.register_allowance(&a2), Err(TabError::BudgetPartitionOverlap));
+        assert_eq!(escrow.register_allowance(&a3), Err(TabError::BudgetPartitionOverlap));
+        assert_eq!(
+            AllowancePayeeVerifier::from_registered_allowance(&a2, &p2.party_id(), &escrow, TickVerifyLimits::default()),
+            Err(TabError::NotRegistered)
+        );
+        // Out-of-range interval: refused offline and by the escrow.
+        let beyond = forge(&mut coord, &a1, |a| a.budget_offset = 900);
+        let none = EraRevocationSet::new(0);
+        assert_eq!(
+            verify_delegation_chain(escrow.principal_vk(), &escrow.escrow_id(), 1_000, 100, &[], &beyond, &none),
+            Err(TabError::BudgetPartitionOutOfRange)
+        );
+        assert_eq!(escrow.register_allowance(&beyond), Err(TabError::BudgetPartitionOutOfRange));
+        assert!(escrow.registered_volume().unwrap() <= escrow.total_budget());
 
-        // Scope escalation (wider prefix `/`) is rejected by chain verification!
-        let bad_scope = AllowanceScope {
-            payee_id: payee_signer.party_id(),
-            resource_prefix: b"/".to_vec(),
-            tool_allowlist_digest: test_tools(),
-            unit_price: 10,
-            max_ticks: 10,
-            era_ttl: 40,
+        let slash = escrow
+            .slash_equivocation(&EquivocationEvidence {
+                first: a1.clone(),
+                victim: a2.clone(),
+            })
+            .unwrap();
+        assert_eq!((slash.beneficiary_payee_id, slash.amount), (p2.party_id(), 600));
+        assert_eq!(
+            escrow.slash_equivocation(&EquivocationEvidence {
+                first: a1.clone(),
+                victim: a2.clone(),
+            }),
+            Err(TabError::EquivocationEvidenceInvalid)
+        );
+        assert_eq!(
+            escrow.slash_equivocation(&EquivocationEvidence {
+                first: a2,
+                victim: a1.clone(),
+            }),
+            Err(TabError::EquivocationEvidenceInvalid)
+        );
+        let s3 = escrow
+            .slash_equivocation(&EquivocationEvidence { first: a1, victim: a3 })
+            .unwrap();
+        assert_eq!(s3.amount, 0);
+        assert_eq!(escrow.slashed(), 600);
+        escrow.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn tab_crashed_workers_two_phase_reclaim() {
+        let mut coord = wots(0x95);
+        let payee = TabSigner::mldsa44([0x96; 32]);
+        let (mut tab, mut escrow) = open(&coord, 2_000, 0, 100);
+        escrow.advance_era(1).unwrap();
+        let (mut pa, sa) =
+            grant_registered(&mut tab, &mut escrow, &mut coord, [0xA1; 32], make_scope(payee.party_id(), 100, 10, 30), 5, 0x93);
+        let (_pb, sb) =
+            grant_registered(&mut tab, &mut escrow, &mut coord, [0xB1; 32], make_scope(payee.party_id(), 100, 10, 30), 5, 0x94);
+        let (ida, idb) = (sa.allowance.allowance_id, sb.allowance.allowance_id);
+        let mut va = verifier(&sa, &payee.party_id(), &escrow);
+        va.verify_tick(&pa.issue_tick(3).unwrap(), &req(RES), 10).unwrap();
+        escrow.advance_era(35).unwrap();
+        assert_eq!(escrow.settle_payee_voucher(&va.current_voucher()), Ok(3));
+        escrow.advance_era(36).unwrap();
+        escrow.initiate_expiry_reclaim(&ida).unwrap();
+        escrow.initiate_expiry_reclaim(&idb).unwrap();
+        escrow.advance_era(37).unwrap();
+        let s_a = escrow.finalize_expiry_reclaim(&ida).unwrap();
+        let s_b = escrow.finalize_expiry_reclaim(&idb).unwrap();
+        assert_eq!((s_a.final_tick, s_a.payout, s_a.slack_reclaimed), (3, 300, 700));
+        assert_eq!((s_b.final_tick, s_b.payout, s_b.slack_reclaimed), (0, 0, 1_000));
+        assert_eq!((escrow.settled_payout(), escrow.released_slack()), (300, 1_700));
+        assert_eq!(escrow.finalize_expiry_reclaim(&ida), Err(TabError::AllowanceAlreadyClosed));
+        escrow.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn tab_delegation_tree_ceiling_revocation_and_sub_tab_reclaim() {
+        let mut root = wots(0xB1);
+        let mut mid = TabSigner::mldsa44([0xB2; 32]);
+        let payee = TabSigner::mldsa44([0xB3; 32]);
+        let (mut root_tab, mut root_escrow) = open(&root, 5_000, 0, 100);
+        root_escrow.advance_era(1).unwrap();
+        let ceiling = SubTabScopeCeiling {
+            pinned_payee_id: Some(payee.party_id()),
+            resource_prefix: b"/v1/".to_vec(),
+            tool_allowlist: Some(canonical_tool_allowlist(&[b"read_doc", b"search_index"]).unwrap()),
+            max_unit_price: 50,
         };
-        let bad_aid = child_tab.preview_next_allowance_id(&[0xC2; 32], &bad_scope);
-        let (_p2, bad_root) =
-            AllowancePayer::new(child_tab.tab_id, bad_aid, 10, [0xB5; 32]).unwrap();
-        let escalated = child_tab
-            .grant_allowance(&mut mid_signer, [0xC2; 32], bad_scope, 5, bad_root, 2)
-            .unwrap();
         assert_eq!(
-            verify_delegation_chain(
-                &root_signer.verifier_key(),
-                &root_tab_id,
-                5_000,
-                100,
-                &[sub_decoded],
-                &escalated,
-            ),
+            root_tab.grant_sub_tab(&mut root, mid.verifier_key(), 1_500, 60, 0, ceiling.clone(), 1),
+            Err(TabError::ClaimGraceTooShort)
+        );
+        let sub = root_tab
+            .grant_sub_tab(&mut root, mid.verifier_key(), 1_500, 60, 5, ceiling.clone(), 1)
+            .unwrap();
+        let idle_sub = root_tab
+            .grant_sub_tab(&mut root, mid.verifier_key(), 500, 60, 5, ceiling, 1)
+            .unwrap();
+        let wire = sub.to_wire();
+        assert_eq!(&wire[..8], &SUBTAB_WIRE_MAGIC);
+        assert_eq!(SignedSubTabGrant::from_wire(&wire).unwrap(), sub);
+        root_escrow.register_sub_tab(&sub).unwrap();
+        root_escrow.register_sub_tab(&idle_sub).unwrap();
+        assert_eq!(root_tab.available_budget(), 3_000);
+        let child_id = sub.grant.child_tab_id;
+
+        let mut child_tab = Tab::from_sub_tab_grant(&sub).unwrap();
+        let child = root_escrow.sub_tab_mut(&child_id).unwrap();
+        let (mut payer, leaf) =
+            grant_registered(&mut child_tab, child, &mut mid, [0xC1; 32], make_scope(payee.party_id(), 10, 50, 40), 5, 0xB4);
+        let mut revoked = EraRevocationSet::new(1);
+        verify_delegation_chain(&root.verifier_key(), &root_tab.tab_id(), 5_000, 100, &[sub.clone()], &leaf, &revoked).unwrap();
+        revoked.revoke(leaf.allowance.allowance_id);
+        assert_eq!(
+            verify_delegation_chain(&root.verifier_key(), &root_tab.tab_id(), 5_000, 100, &[sub.clone()], &leaf, &revoked),
+            Err(TabError::Revoked)
+        );
+
+        // Escalations: the issuer refuses them, and when forged anyway both the offline chain
+        // check and the child escrow refuse them.
+        let wide = AllowanceScope::new(payee.party_id(), b"/", &[b"read_doc"], 10, 10, 40).unwrap();
+        assert_eq!(
+            child_tab.grant_allowance(&mut mid, [0xC2; 32], wide, 5, [0; 32], 1),
             Err(TabError::DelegationChainInvalid)
         );
+        let none = EraRevocationSet::new(1);
+        let escalations = [
+            forge(&mut mid, &leaf, |a| a.scope.resource_prefix = b"/".to_vec()),
+            forge(&mut mid, &leaf, |a| {
+                a.scope.tool_allowlist = canonical_tool_allowlist(&[b"read_doc", b"shell_exec"]).unwrap()
+            }),
+            forge(&mut mid, &leaf, |a| {
+                a.scope.unit_price = 60;
+                a.scope.max_ticks = 5;
+            }),
+            forge(&mut mid, &leaf, |a| a.scope.payee_id = [0xEE; 32]),
+        ];
+        for (i, bad) in escalations.iter().enumerate() {
+            let bad = forge(&mut mid, bad, |a| a.budget_offset = 600 + 100 * i as u64);
+            assert_eq!(
+                verify_delegation_chain(&root.verifier_key(), &root_tab.tab_id(), 5_000, 100, &[sub.clone()], &bad, &none),
+                Err(TabError::DelegationChainInvalid)
+            );
+            assert_eq!(
+                root_escrow.sub_tab_mut(&child_id).unwrap().register_allowance(&bad),
+                Err(TabError::DelegationChainInvalid)
+            );
+        }
+
+        // Escrow-level revocation blocks new registrations only.
+        let outsider = TabSigner::mldsa44([0xB9; 32]);
+        let notice = SignedRevocation::sign(&mut root, root_escrow.escrow_id(), outsider.party_id()).unwrap();
+        let mut forged_notice = notice.clone();
+        forged_notice.revoked_id = [0x01; 32];
+        assert_eq!(root_escrow.revoke(&forged_notice), Err(TabError::InvalidPrincipalSignature));
+        root_escrow.revoke(&notice).unwrap();
+        let chain = root_tab.preview_next_payword_domain(&[0xD1; 32], &outsider.party_id());
+        let (_p, out_root) = AllowancePayer::new(root_tab.tab_id(), chain, 10, [0xBA; 32]).unwrap();
+        let to_outsider = root_tab
+            .grant_allowance(&mut root, [0xD1; 32], make_scope(outsider.party_id(), 1, 10, 40), 5, out_root, 1)
+            .unwrap();
+        assert_eq!(root_escrow.register_allowance(&to_outsider), Err(TabError::Revoked));
+
+        // Leaf spends 12 ticks; the sub-tab cannot be reclaimed before expiry + grace or while open.
+        let mut v = verifier(&leaf, &payee.party_id(), root_escrow.sub_tab(&child_id).unwrap());
+        v.verify_tick(&payer.issue_tick(12).unwrap(), &req(RES), 2).unwrap();
+        root_escrow
+            .sub_tab_mut(&child_id)
+            .unwrap()
+            .settle_payee_voucher(&v.current_voucher())
+            .unwrap();
+        root_escrow.advance_era(50).unwrap();
+        assert_eq!(root_escrow.reclaim_sub_tab(&child_id), Err(TabError::ExpiryGraceNotElapsed));
+        root_escrow.advance_era(66).unwrap();
+        assert_eq!(root_escrow.reclaim_sub_tab(&child_id), Err(TabError::SubTabNotQuiescent));
+        let leaf_id = leaf.allowance.allowance_id;
+        root_escrow.sub_tab_mut(&child_id).unwrap().initiate_expiry_reclaim(&leaf_id).unwrap();
+        root_escrow.advance_era(67).unwrap();
+        let paid = root_escrow.sub_tab_mut(&child_id).unwrap().finalize_expiry_reclaim(&leaf_id).unwrap();
+        assert_eq!(paid.payout, 120);
+        let back = root_escrow.reclaim_sub_tab(&child_id).unwrap();
+        assert_eq!((back.child_paid, back.refunded, back.kind), (120, 1_380, SubTabCloseKind::ExpiredReclaim));
+        assert_eq!(root_escrow.reclaim_sub_tab(&child_id), Err(TabError::UnknownSubTab));
+
+        // The idle sub-tab is released early only on the child principal's signature.
+        let idle_id = idle_sub.grant.child_tab_id;
+        let wrong = SubTabRelease::sign(&mut root, idle_id).unwrap();
+        assert_eq!(root_escrow.release_sub_tab_cosigned(&wrong), Err(TabError::InvalidPrincipalSignature));
+        let release = SubTabRelease::sign(&mut mid, idle_id).unwrap();
+        let idle = root_escrow.release_sub_tab_cosigned(&release).unwrap();
+        assert_eq!((idle.child_paid, idle.refunded), (0, 500));
+        assert_eq!((root_escrow.settled_payout(), root_escrow.released_slack()), (120, 1_880));
+        root_escrow.check_invariants().unwrap();
     }
 
     #[test]
-    fn tab_canonical_wire_codecs_dtab0001_dalw0001_and_tamper_rejection() {
-        for use_mldsa in [false, true] {
-            let mut coord_signer = if use_mldsa {
-                TabSigner::mldsa44([0xD1; 32])
-            } else {
-                TabSigner::wots_fanout64([0xD1; 32])
+    fn tab_rolling_lease_requires_independent_progress_and_bounds_exposure() {
+        let mut coord = TabSigner::mldsa44([0xE1; 32]);
+        let mut worker = TabSigner::mldsa44([0xE2; 32]);
+        let mut payee = TabSigner::mldsa44([0xE3; 32]);
+        let mut auditor = TabSigner::mldsa44([0xE4; 32]);
+        let (mut tab, mut escrow) = open(&coord, 1_000, 0, 1_000);
+        escrow.advance_era(1).unwrap();
+        let policy = RollingLeasePolicy {
+            lease_slice: 100,
+            lease_eras: 60,
+            claim_grace: 2,
+        };
+        assert_eq!(
+            RollingLeasePolicy { lease_slice: 1_001, ..policy }.validate(1_000),
+            Err(TabError::LeasePolicyViolation)
+        );
+        let scope = AllowanceScope::new(payee.party_id(), b"/v1/", &[b"read_doc"], 1, 100, 60).unwrap();
+        let (_payer, mut prev) = grant_registered(&mut tab, &mut escrow, &mut coord, worker.party_id(), scope, 2, 0xE5);
+        let pinned = SignedMilestoneVerifier {
+            verifier_id: auditor.party_id(),
+        };
+        let digest = [0x77; 32];
+
+        let ms = ProgressMilestone::sign(&mut auditor, &prev.allowance, digest).unwrap();
+        assert_eq!(
+            tab.roll_allowance(&mut coord, &prev, &ms, &pinned, &policy, [0; 32], 60),
+            Err(TabError::LeasePolicyViolation)
+        );
+        // Worker or payee self-attestation (the colluding pair) never rolls a lease.
+        for colluder in [&mut worker, &mut payee] {
+            let self_ms = ProgressMilestone::sign(colluder, &prev.allowance, digest).unwrap();
+            let lax = SignedMilestoneVerifier {
+                verifier_id: self_ms.verifier_vk.party_id(),
             };
-            let mut payee_signer = if use_mldsa {
-                TabSigner::wots_fanout64([0xD2; 32])
-            } else {
-                TabSigner::mldsa44([0xD2; 32])
-            };
-
-            let tab_id = [0xDD; 32];
-            let mut tab = Tab::new(tab_id, coord_signer.verifier_key(), 4_000, 100);
-
-            // Grant two allowances: close one early, leave one active with a submitted voucher.
-            let scope1 = make_scope(payee_signer.party_id(), 10, 50, 40);
-            let aid1 = tab.preview_next_allowance_id(&[0xE1; 32], &scope1);
-            let (mut p1, r1) = AllowancePayer::new(tab_id, aid1, 50, [0xD3; 32]).unwrap();
-            let s1 = tab
-                .grant_allowance(&mut coord_signer, [0xE1; 32], scope1, 5, r1, 1)
-                .unwrap();
-
-            // DALW0001 roundtrip + tamper tests.
-            let alw_wire = s1.to_wire();
-            assert_eq!(&alw_wire[..8], &ALLOWANCE_WIRE_MAGIC);
-            assert_eq!(SignedAllowance::from_wire(&alw_wire).unwrap(), s1);
-            let mut trailing = alw_wire.clone();
-            trailing.push(0x00);
-            assert_eq!(SignedAllowance::from_wire(&trailing), Err(TabError::MalformedWire));
             assert_eq!(
-                SignedAllowance::from_wire(&alw_wire[..alw_wire.len() - 1]),
-                Err(TabError::MalformedWire)
+                tab.roll_allowance(&mut coord, &prev, &self_ms, &lax, &policy, [0; 32], 61),
+                Err(TabError::ProgressCheckpointInvalid)
             );
-            let mut bad_magic = alw_wire.clone();
-            bad_magic[7] ^= 1;
-            assert_eq!(SignedAllowance::from_wire(&bad_magic), Err(TabError::MalformedWire));
-            let mut flipped_sig = alw_wire.clone();
-            let last = flipped_sig.len() - 1;
-            flipped_sig[last] ^= 0x01;
-            assert!(SignedAllowance::from_wire(&flipped_sig).is_err());
+        }
+        let other = SignedMilestoneVerifier { verifier_id: [0x01; 32] };
+        assert_eq!(
+            tab.roll_allowance(&mut coord, &prev, &ms, &other, &policy, [0; 32], 61),
+            Err(TabError::ProgressCheckpointInvalid)
+        );
+        let mut tampered = ms.clone();
+        tampered.milestone_digest[0] ^= 1;
+        assert_eq!(
+            tab.roll_allowance(&mut coord, &prev, &tampered, &pinned, &policy, [0; 32], 61),
+            Err(TabError::ProgressCheckpointInvalid)
+        );
 
-            let mut v1 = AllowancePayeeVerifier::from_signed_allowance(&s1, &payee_signer.party_id(), 1)
-                .unwrap();
+        let mut era = 61u64;
+        for epoch in 1..=9u64 {
+            escrow.advance_era(era).unwrap();
+            let chain = tab.preview_roll_payword_domain(&prev.allowance);
+            let (_p, root) = AllowancePayer::new(tab.tab_id(), chain, 100, [epoch as u8; 32]).unwrap();
+            let ms = ProgressMilestone::sign(&mut auditor, &prev.allowance, digest).unwrap();
+            let next = tab.roll_allowance(&mut coord, &prev, &ms, &pinned, &policy, root, era).unwrap();
+            assert_eq!(next.allowance.lease_epoch, epoch);
+            assert_eq!(next.allowance.cap_amount, policy.lease_slice);
+            assert_eq!(next.allowance.scope.era_ttl, era + 59);
+            assert_eq!(next.allowance.payword_domain(), chain);
+            escrow.register_allowance(&next).unwrap();
+            assert_eq!(
+                tab.roll_allowance(&mut coord, &prev, &ms, &pinned, &policy, root, era),
+                Err(TabError::LeaseAlreadyRolled)
+            );
+            prev = next;
+            era += 60;
+        }
+        // Budget space is exhausted after 10 slices until the escrow is topped up.
+        escrow.advance_era(era).unwrap();
+        let ms = ProgressMilestone::sign(&mut auditor, &prev.allowance, digest).unwrap();
+        assert_eq!(
+            tab.roll_allowance(&mut coord, &prev, &ms, &pinned, &policy, [0; 32], era),
+            Err(TabError::InsufficientBudget)
+        );
+        escrow.top_up(100).unwrap();
+        tab.sync_capacity(&escrow).unwrap();
+        let last = tab.roll_allowance(&mut coord, &prev, &ms, &pinned, &policy, [0; 32], era).unwrap();
+        escrow.register_allowance(&last).unwrap();
+        assert_eq!(last.allowance.lease_epoch, 10);
+        escrow.check_invariants().unwrap();
+        assert_eq!(escrow.registered_volume().unwrap(), 1_100);
+    }
+
+    #[test]
+    fn tab_allowance_id_binds_every_field() {
+        let mut coord = TabSigner::mldsa44([0xF1; 32]);
+        let (mut tab, _escrow) = open(&coord, 1_000, 0, 100);
+        let signed = tab
+            .grant_allowance(&mut coord, [0xF2; 32], make_scope([0xF3; 32], 10, 10, 50), 5, [0xF4; 32], 0)
+            .unwrap();
+        let base = signed.allowance;
+        let mutations: [fn(&mut Allowance); 8] = [
+            |a| a.pay_root[0] ^= 1,
+            |a| a.claim_grace += 1,
+            |a| a.budget_offset += 1,
+            |a| a.principal_id[0] ^= 1,
+            |a| a.lease_epoch += 1,
+            |a| a.tab_id[0] ^= 1,
+            |a| a.scope.payee_id[0] ^= 1,
+            |a| a.seq += 1,
+        ];
+        for m in mutations {
+            let mut a = base.clone();
+            m(&mut a);
+            assert_ne!(derive_allowance_id(&a), base.allowance_id);
+            assert_eq!(a.validate(), Err(TabError::AllowanceIdMismatch));
+        }
+    }
+
+    #[test]
+    fn tab_canonical_wire_codecs_and_tamper_rejection() {
+        for use_mldsa in [false, true] {
+            let mut coord = if use_mldsa { TabSigner::mldsa44([0xD1; 32]) } else { wots(0xD1) };
+            let mut payee = if use_mldsa { wots(0xD2) } else { TabSigner::mldsa44([0xD2; 32]) };
+            let mid = TabSigner::mldsa44([0xD5; 32]);
+            let (mut tab, mut escrow) = open(&coord, 4_000, 100, 100);
+            escrow.advance_era(1).unwrap();
+            let (mut p1, s1) =
+                grant_registered(&mut tab, &mut escrow, &mut coord, [0xE1; 32], make_scope(payee.party_id(), 10, 50, 40), 5, 0xD3);
+            let w = s1.to_wire();
+            assert_eq!(&w[..8], &ALLOWANCE_WIRE_MAGIC);
+            assert_eq!(SignedAllowance::from_wire(&w).unwrap(), s1);
+            let mut trailing = w.clone();
+            trailing.push(0);
+            assert_eq!(SignedAllowance::from_wire(&trailing), Err(TabError::MalformedWire));
+            assert_eq!(SignedAllowance::from_wire(&w[..w.len() - 1]), Err(TabError::MalformedWire));
+            let mut flipped = w.clone();
+            let last = flipped.len() - 1;
+            flipped[last] ^= 1;
+            assert!(SignedAllowance::from_wire(&flipped).is_err());
+
+            let mut v1 = verifier(&s1, &payee.party_id(), &escrow);
             let tick = p1.issue_tick(15).unwrap();
-            let tick_wire = tick.to_wire();
-            assert_eq!(&tick_wire[..8], &TICK_WIRE_MAGIC);
-            assert_eq!(AllowanceTick::from_wire(&tick_wire).unwrap(), tick);
-            v1.verify_tick(&tick, b"/v1/inference/x", &test_tools(), 2).unwrap();
-
+            assert_eq!(AllowanceTick::from_wire(&tick.to_wire()).unwrap(), tick);
+            v1.verify_tick(&tick, &req(RES), 2).unwrap();
             let voucher = v1.current_voucher();
-            let vch_wire = voucher.to_wire();
-            assert_eq!(&vch_wire[..8], &VOUCHER_WIRE_MAGIC);
-            assert_eq!(PayeeVoucher::from_wire(&vch_wire).unwrap(), voucher);
+            assert_eq!(PayeeVoucher::from_wire(&voucher.to_wire()).unwrap(), voucher);
+            let receipt = v1.sign_early_close(&mut payee).unwrap();
+            assert_eq!(EarlyCloseReceipt::from_wire(&receipt.to_wire()).unwrap(), receipt);
+            escrow.settle_cooperative_close(&receipt).unwrap();
 
-            let receipt = v1.sign_early_close(&mut payee_signer).unwrap();
-            let rcpt_wire = receipt.to_wire();
-            assert_eq!(&rcpt_wire[..8], &EARLY_CLOSE_WIRE_MAGIC);
-            assert_eq!(EarlyCloseReceipt::from_wire(&rcpt_wire).unwrap(), receipt);
-            tab.reclaim_early(&receipt, 3).unwrap();
-
-            let scope2 = make_scope(payee_signer.party_id(), 20, 40, 50);
-            let aid2 = tab.preview_next_allowance_id(&[0xE2; 32], &scope2);
-            let (mut p2, r2) = AllowancePayer::new(tab_id, aid2, 40, [0xD4; 32]).unwrap();
-            let s2 = tab
-                .grant_allowance(&mut coord_signer, [0xE2; 32], scope2, 10, r2, 3)
+            let (mut p2, s2) =
+                grant_registered(&mut tab, &mut escrow, &mut coord, [0xE2; 32], make_scope(payee.party_id(), 20, 40, 50), 10, 0xD4);
+            let mut v2 = verifier(&s2, &payee.party_id(), &escrow);
+            v2.verify_tick(&p2.issue_tick(7).unwrap(), &req(RES), 4).unwrap();
+            escrow.settle_payee_voucher(&v2.current_voucher()).unwrap();
+            escrow.advance_era(61).unwrap();
+            escrow.initiate_expiry_reclaim(&s2.allowance.allowance_id).unwrap();
+            let sub = tab
+                .grant_sub_tab(&mut coord, mid.verifier_key(), 300, 90, 3, SubTabScopeCeiling::unrestricted(), 61)
                 .unwrap();
-            let mut v2 = AllowancePayeeVerifier::from_signed_allowance(&s2, &payee_signer.party_id(), 3)
-                .unwrap();
-            let t2 = p2.issue_tick(7).unwrap();
-            v2.verify_tick(&t2, b"/v1/inference/y", &test_tools(), 4).unwrap();
-            tab.settle_payee_voucher(&v2.current_voucher(), 4).unwrap();
+            escrow.register_sub_tab(&sub).unwrap();
 
-            // DTAB0001 roundtrip + tamper tests.
             let tab_wire = tab.to_wire();
             assert_eq!(&tab_wire[..8], &TAB_WIRE_MAGIC);
             assert_eq!(Tab::from_wire(&tab_wire).unwrap(), tab);
 
-            let mut tab_trailing = tab_wire.clone();
-            tab_trailing.push(0x42);
-            assert_eq!(Tab::from_wire(&tab_trailing), Err(TabError::MalformedWire));
-
-            // Inflating settled_spent past total_budget in serialized DTAB0001 must fail decode!
-            let pk_wire_len = if use_mldsa {
-                1 + 2 + MlDsaLevel::MlDsa44.params().pk_bytes
-            } else {
-                1 + 32
-            };
-            let settled_off = 8 + 32 + pk_wire_len + 8;
-            let mut inflated = tab_wire.clone();
-            inflated[settled_off..settled_off + 8].copy_from_slice(&3_999u64.to_le_bytes());
-            assert_eq!(Tab::from_wire(&inflated), Err(TabError::InsufficientBudget));
+            let ew = escrow.to_wire();
+            assert_eq!(&ew[..8], &ESCROW_WIRE_MAGIC);
+            assert_eq!(TabEscrowState::from_wire(&ew).unwrap(), escrow);
+            let mut ew_trailing = ew.clone();
+            ew_trailing.push(0x42);
+            assert_eq!(TabEscrowState::from_wire(&ew_trailing), Err(TabError::MalformedWire));
+            let mut inflated = escrow.clone();
+            inflated.settled_payout += 1;
+            assert_eq!(TabEscrowState::from_wire(&inflated.to_wire()), Err(TabError::MalformedWire));
+            let mut overlapping = escrow.clone();
+            overlapping.registry.insert(
+                5,
+                RegisteredInterval {
+                    end: 6,
+                    node_id: [0; 32],
+                    kind: IntervalKind::Allowance,
+                },
+            );
+            assert_eq!(TabEscrowState::from_wire(&overlapping.to_wire()), Err(TabError::MalformedWire));
+            let mut forged_claim = escrow.clone();
+            if let Some(rec) = forged_claim.open.get_mut(&s2.allowance.allowance_id) {
+                rec.highest_claimed_tick = 40;
+            }
+            assert_eq!(TabEscrowState::from_wire(&forged_claim.to_wire()), Err(TabError::InvalidPaywordPreimage));
         }
     }
 }

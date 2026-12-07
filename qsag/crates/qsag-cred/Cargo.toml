@@ -20,3 +20,5 @@ qsag-agg = { path = "../qsag-agg", default-features = false, features = ["relati
 
 [features]
 std = ["qsag-agg/std", "qsag-asm/std", "qsag-core/std", "qsag-policy/std"]
+# In-memory one-time-slot store for tests; it forgets reservations on drop.
+volatile-slot-store = []
