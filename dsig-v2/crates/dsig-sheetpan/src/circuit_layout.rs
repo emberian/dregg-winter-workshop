@@ -26,7 +26,7 @@ use crate::ring_frob_gkr::{
     LABEL_RF_LAYER, LABEL_RF_LAYER_FIN, LABEL_RF_SC0, LABEL_RF_SC0_FIN, LABEL_RF_W_EVAL,
     RF_I_VARS, RF_LAYER_WIRES, RingFrobGkrProof, RingFrobGkrSpec, RingFrobLayerProof,
 };
-use crate::stmt::{BATCH_LANE_VARS, STEP_STMT_WORDS, StepStmt, build_batch_word_system};
+use crate::stmt::{BATCH_LANE_VARS, STEP_STMT_WORDS, StepStmt, build_synthetic_mixer_word_system};
 use crate::transcript_tape::{
     FramedPart, LABEL_REFILL_EVAL, RecordedTranscript, RefillEvalProof, SqueezeDstSpan,
     TranscriptRecorder,
@@ -1767,7 +1767,7 @@ pub fn record_parent_transcript(
 
 /// Construct the fixed standalone coprocessors shared between `prove_sheetpan_step` and `verify_sheetpan_step`.
 pub fn build_fixed_coprocessors(layout: &Layout, segs: &StepSegs) -> (WordSystem, KeccakCo, SelfShoutCo) {
-    let batch_sys = build_batch_word_system();
+    let batch_sys = build_synthetic_mixer_word_system();
     let keccak_co = KeccakCo {
         variant: Variant::TurboShake12,
         seg: segs.keccak,

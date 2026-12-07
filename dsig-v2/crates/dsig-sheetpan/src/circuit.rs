@@ -1,5 +1,6 @@
 //! Complete static verification key ([`StepVk`]) and witness synthesizer
-//! ([`synthesize_step_witness`]) for the flat block-wide linear `SpineStep` IVC.
+//! ([`synthesize_step_witness`]) for the flat block-wide linear IVC. The step relation (called
+//! `SpineStep` below) is the synthetic mixer of [`crate::stmt`] plus the recursive verifier.
 
 use std::collections::BTreeMap;
 
@@ -45,7 +46,7 @@ use crate::gadgets::{
 };
 use crate::ring_frob_gkr::{RF_I_VARS, RF_WORD_VARS};
 use crate::stmt::{
-    BATCH_LANES, BatchTx, STEP_STMT_WORDS, StepStmt, digest_to_words, execute_batch, state_to_words,
+    BATCH_LANES, SyntheticMixerTx, STEP_STMT_WORDS, StepStmt, digest_to_words, execute_synthetic_mixer_batch, state_to_words,
 };
 use crate::structured::{
     CrossSegMask, LinkRangeRule, LinkTripleRule, RowBinExtLin, RowBinExtRegion, RowBinExtTerm,
@@ -2187,14 +2188,14 @@ pub fn synthesize_step_witness(
     vk: &StepVk,
     stmt: &StepStmt,
     prev_state: &[u8; 32],
-    txs: &[BatchTx; BATCH_LANES],
+    txs: &[SyntheticMixerTx; BATCH_LANES],
     parent_opt: Option<&ParentProofInput>,
 ) -> Result<Vec<u64>, StepError> {
     // 1. Validate statement & parent preconditions.
     if stmt.step_vk_digest != vk.step_vk_digest {
         return Err(StepError::BadStatement("step_vk_digest mismatch"));
     }
-    let (computed_cur, batch_lanes) = execute_batch(prev_state, txs);
+    let (computed_cur, batch_lanes) = execute_synthetic_mixer_batch(prev_state, txs);
     if computed_cur != stmt.current_state {
         return Err(StepError::BadStatement("current_state mismatch with batch execution"));
     }
@@ -3481,11 +3482,11 @@ mod tests {
         );
 
         let genesis = [0x33u8; 32];
-        let txs: [BatchTx; BATCH_LANES] = core::array::from_fn(|l| {
+        let txs: [SyntheticMixerTx; BATCH_LANES] = core::array::from_fn(|l| {
             let k = (l as u64) + 1;
             [k, k.wrapping_mul(5), k.wrapping_mul(11), k.wrapping_mul(17)]
         });
-        let (cur_state, _) = execute_batch(&genesis, &txs);
+        let (cur_state, _) = execute_synthetic_mixer_batch(&genesis, &txs);
         let stmt = StepStmt {
             step_vk_digest: vk.step_vk_digest,
             genesis_state: genesis,

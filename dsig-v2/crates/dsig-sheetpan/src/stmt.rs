@@ -1,11 +1,18 @@
-//! Public IVC statement (`StepStmt`) and `B = 64`-lane `SimdWordAndCo` transition batch (`S_BATCH`).
+//! Public IVC statement (`StepStmt`) of the flat recursive proof and the **synthetic mixer** it
+//! folds (`S_BATCH`, `B = 64` lanes of `SimdWordAndCo`).
+//!
+//! The mixer is a stand-in workload for the recursion: [`synthetic_mixer_step`] is a fixed
+//! AND/rotate/XOR function chosen for cheap in-circuit verification. Its "state" and "payloads"
+//! are opaque 256-bit values. It is not a receipt, an object transition or a spine step, and a
+//! proof over it says only that the mixer was iterated. Real receipt batches are
+//! [`crate::receipt_step`].
 
 use dsig_field::keccak::Digest;
 use dsig_slab::word_ops::{BitAndEntry, ShiftOp, WordLin, WordSystem};
 
-/// Log2 of the number of chained state transitions proved in one flat `SpineStep` block (`B = 64`).
+/// Log2 of the number of chained mixer iterations proved in one flat step (`B = 64`).
 pub const BATCH_LANE_VARS: usize = 6;
-/// Number of chained state transitions proved in one flat `SpineStep` block (`B = 2^6 = 64`).
+/// Number of chained mixer iterations proved in one flat step (`B = 2^6 = 64`).
 pub const BATCH_LANES: usize = 1 << BATCH_LANE_VARS;
 
 /// Canonical serialized byte length of [`StepStmt`]: `50 + 32 + 32 + 8 + 8 = 130` bytes.
@@ -18,21 +25,21 @@ pub const STEP_STMT_WORDS: usize = 17;
 pub const BATCH_LANE_WORD_VARS: usize = 4;
 pub const BATCH_LANE_WORDS: usize = 1 << BATCH_LANE_WORD_VARS;
 
-/// A single 256-bit state transition payload in a `SpineStep` batch.
-pub type BatchTx = [u64; 4];
+/// One opaque 256-bit payload mixed into the synthetic state. It carries no meaning.
+pub type SyntheticMixerTx = [u64; 4];
 
-/// Public IVC statement committed and proved by each flat block-wide linear `SpineStep`.
+/// Public IVC statement committed and proved by each flat recursive step over the synthetic mixer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepStmt {
-    /// Canonical 50-byte `TurboSHAKE256` digest pinning the fixed `SpineStep` verification key.
+    /// Canonical 50-byte `TurboSHAKE256` digest pinning the fixed step verification key.
     pub step_vk_digest: Digest,
-    /// Initial 256-bit state at height `0` before any batch transitions.
+    /// Initial 256-bit mixer state at height `0`.
     pub genesis_state: [u8; 32],
-    /// Resulting 256-bit state after `(height + 1) * BATCH_LANES` chained transitions.
+    /// Mixer state after `(height + 1) * BATCH_LANES` iterations.
     pub current_state: [u8; 32],
     /// Zero-indexed block height (`0` at genesis, `parent.height + 1` for recursive steps).
     pub height: u64,
-    /// Cumulative transaction count (`(height + 1) * BATCH_LANES`).
+    /// Cumulative mixer iteration count (`(height + 1) * BATCH_LANES`).
     pub total_txs: u64,
 }
 
@@ -136,10 +143,10 @@ const RC1: u64 = 0xBF58_476D_1CE4_E5B9;
 const RC2: u64 = 0x94D0_49BB_1331_11EB;
 const RC3: u64 = 0xD6E8_FEB8_6659_FD93;
 
-/// Two-round nonlinear bitwise-AND + rotate state transition `post = F(pre, tx)` over 256-bit state
+/// The synthetic mixer: a two-round nonlinear bitwise-AND + rotate map `post = F(pre, tx)` over 256-bit state
 /// using 5 byte-aligned rotations (`8, 16, 24, 32, 48`) plus 2 odd rotations (`7, 19`) for compact
 /// recursive `shift_bilinear` verification with full cross-byte diffusion in both rounds.
-pub fn transition_step(pre: &[u64; 4], tx: &BatchTx) -> [u64; 4] {
+pub fn synthetic_mixer_step(pre: &[u64; 4], tx: &SyntheticMixerTx) -> [u64; 4] {
     let x: [u64; 4] = core::array::from_fn(|i| pre[i] ^ tx[i]);
     let m0 = (x[0] & x[1].rotate_right(8)) ^ x[2].rotate_right(24) ^ RC0;
     let m1 = (x[1] & x[2].rotate_right(16)) ^ x[3].rotate_right(32) ^ RC1;
@@ -153,8 +160,8 @@ pub fn transition_step(pre: &[u64; 4], tx: &BatchTx) -> [u64; 4] {
     [p0, p1, p2, p3]
 }
 
-/// Apply `BATCH_LANES` chained [`transition_step`]s from `prev_state`, returning `(final_state, lane_witnesses)`.
-pub fn execute_batch(prev_state: &[u8; 32], txs: &[BatchTx; BATCH_LANES]) -> ([u8; 32], Vec<[u64; BATCH_LANE_WORDS]>) {
+/// Apply `BATCH_LANES` chained [`synthetic_mixer_step`]s from `prev_state`, returning `(final_state, lane_witnesses)`.
+pub fn execute_synthetic_mixer_batch(prev_state: &[u8; 32], txs: &[SyntheticMixerTx; BATCH_LANES]) -> ([u8; 32], Vec<[u64; BATCH_LANE_WORDS]>) {
     let mut cur = state_to_words(prev_state);
     let mut lanes = Vec::with_capacity(BATCH_LANES);
     for tx in txs {
@@ -180,14 +187,14 @@ pub fn execute_batch(prev_state: &[u8; 32], txs: &[BatchTx; BATCH_LANES]) -> ([u
     (words_to_state(&cur), lanes)
 }
 
-/// Build the 16-word, 8-row [`WordSystem`] enforcing [`transition_step`] in each lane of `S_BATCH`.
+/// Build the 16-word, 8-row [`WordSystem`] enforcing [`synthetic_mixer_step`] in each lane of `S_BATCH`.
 ///
 /// Word layout per lane:
 /// - `0..4`: `pre[0..4]`
 /// - `4..8`: `tx[0..4]`
 /// - `8..12`: intermediate `m[0..4]`
 /// - `12..16`: `post[0..4]`
-pub fn build_batch_word_system() -> WordSystem {
+pub fn build_synthetic_mixer_word_system() -> WordSystem {
     let x_rot = |i: usize, r: u8| -> WordLin {
         let op = if r == 0 { ShiftOp::Id } else { ShiftOp::Rotr64(r) };
         WordLin::shifted(i, op).xor_with(&WordLin::shifted(4 + i, op))
@@ -228,23 +235,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batch_word_system_matches_transition_step() {
-        let sys = build_batch_word_system();
+    fn mixer_word_system_matches_synthetic_mixer_step() {
+        let sys = build_synthetic_mixer_word_system();
         assert_eq!(sys.word_count, BATCH_LANE_WORDS);
         assert_eq!(sys.num_rows(), 8);
         assert_eq!(sys.transparent_word_vars(), BATCH_LANE_WORD_VARS);
         assert_eq!(sys.transparent_row_vars(), 3);
 
         let genesis = [0x42u8; 32];
-        let txs: [BatchTx; BATCH_LANES] = core::array::from_fn(|l| {
+        let txs: [SyntheticMixerTx; BATCH_LANES] = core::array::from_fn(|l| {
             let k = l as u64 + 1;
             [k, k.wrapping_mul(3), k.wrapping_mul(7), k.wrapping_mul(11)]
         });
-        let (final_st, lanes) = execute_batch(&genesis, &txs);
+        let (final_st, lanes) = execute_synthetic_mixer_batch(&genesis, &txs);
         let mut cur = state_to_words(&genesis);
         for (l, w) in lanes.iter().enumerate() {
             assert_eq!(&w[0..4], &cur);
-            cur = transition_step(&cur, &txs[l]);
+            cur = synthetic_mixer_step(&cur, &txs[l]);
             assert_eq!(&w[12..16], &cur);
             assert!(sys.eval_check(w), "lane {l}");
         }

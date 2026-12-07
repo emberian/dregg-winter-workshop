@@ -17,10 +17,18 @@ binary format covering the full characteristic-2 64-bit `ZkSlab` proving substra
 4. **`pubIoWords`**: Explicit list of public input/output word indices pinned to the verifier's
    public statement (`pubIo[k] = w (pubIoWords[k])`).
 
-All `ZkSlab` circuits (`ZkHol`, `ZkLean`, `SymbolicBisim`, `BlindedPort`, `RankedReasons`,
-`FutamuraWordMembrane`, `Bushel`, `Layerless`) emit `SlabCircuit` values directly from Lean 4 and
-prove `SlabCircuit.Sat c pubIo w → Spec`, interpreted generically in Rust with zero handwritten
-Rust constraint builders (`slab_law1_ast_gate`).
+A circuit that is a `SlabCircuit` value is authored here, comes with a Lean theorem of the shape
+`SlabCircuit.Sat c pubIo w → Spec`, is pinned as `.slbc` bytes and is run by the one generic
+Rust interpreter (`dsig_slab::slab_circuit`). The circuits emitted this way are the `BlindedPort`
+legs, the `SymbolicBisim` upgrade gates, the `RankedReasons` checkers, the `FutamuraWordMembrane`
+residuals, the `ZkHol` proof-DAG checker, the default `ZkLean` checker and the `dsig-sheetpan`
+receipt step.
+
+Not every `ZkSlab` circuit is one of these. The recursive step verifier and gadgets of
+`dsig-sheetpan`, the semantic VM and sorted-gap nullifier tree of `panzk-zkvm`, and `panzk-zktls`
+still build word constraints by hand in Rust. `dsig-slab/tests/slab_law1_ast_gate.rs` lists every
+such file with its number of authoring sites; the list may only shrink, and the claim "no
+handwritten Rust constraint builders" becomes true when it is empty.
 -/
 
 namespace Dsig.Compiler.SlabCircuit
