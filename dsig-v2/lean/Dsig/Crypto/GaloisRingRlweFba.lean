@@ -23,9 +23,8 @@ Mechanizes the mathematical core of `crates/dsig-dark-coord/src/gr128_flow_fba.r
    - `monotone_step_curve_no_spoof` & `monotone_buy_curve_no_spoof`: boolean-gated monotone step
      curves `v_k = b_k * amt` with `amt ≤ bal ≤ B_max` and `M * B_max < 2^48` aggregate to a
      monotone, non-negative, wrap-free demand curve `< 2^48`.
-   - `rlwe128_round_decode_exact` & `rlwe128_batch_smudge_budget_exact`: with `Delta = 2^80`, any
-     message `m < 2^48` plus total noise `e ∈ [-2^79, 2^79)` (covering `2^20` batch noise + `31`
-     custodians of `56`-bit sub-Gaussian smudging noise) decodes bit-for-bit to `m`.
+   - `rlwe128_round_decode_exact`: with `Delta = 2^80`, any message `m < 2^48` plus total noise
+     `e ∈ [-2^79, 2^79)` decodes bit-for-bit to `m`.
 4. **Sqrt-Free Integer Fenchel `@farkas_cert` Soundness**:
    - `farkas_sqrt_floor_upper_bounds_exact_root`: `n_i * s_i^2 ≤ d_i * ν1 * ν2 * R1 * R2` implies
      `2 * s_i ≤ 2 * sqrt(...)` and `arb_hat(ν, s_i) ≥ arb(ν)` with zero floating-point arithmetic.
@@ -33,7 +32,22 @@ Mechanizes the mathematical core of `crates/dsig-dark-coord/src/gr128_flow_fba.r
      `farkas_pool_deadzone_sound`: direct completing-the-square proofs (zero `Real`, zero `sqrt`)
      that EVERY feasible constant-product trade `Δ ∈ T_i` has profit `≤ arb_hat(ν, s_i)`.
    - `farkas_cert_global_gap_sound`: global weak duality and `ε`-optimality gap soundness across
-     arbitrary multi-pool + limit-order-book networks (`0 sorry`, `0 native_decide`, standard axioms).
+     arbitrary multi-pool + limit-order-book networks.
+5. **Verified, Batch-Bound Threshold Decryption & Per-Order Complementary Slackness**:
+   - `raw_partial_decrypt_zero_divisor_query_leaks` / `raw_partial_decrypt_two_queries_recover_share`:
+     a partial decryption of the chosen ciphertext `c1 = 2^62` reveals `s_tilde mod 2^66`, and a
+     second query `c1 = 1` pins `s_tilde` uniquely: the reason decryption accepts only an
+     `AdmittedBatch` of proof-verified orders.
+   - `projection_row_pair_detects_large_coordinate`, `shift_coordinate_is_large`,
+     `verifiable_partial_shift_detection_sound`: a partial decryption shifted by `2^80 * δ`
+     (`δ ≢ 0 mod 2^48`) has an error coordinate outside the `2^73` proof window, so each binary
+     projection row rejects with probability `≥ 1/2`.
+   - `honest_smudge_projection_fits_window`: honest `n = 8192` smudging (`|e| < 6 * 2^56`) always
+     fits the 73-bit window (completeness).
+   - `rlwe128_batch_smudge_budget_exact`: the deployed constants (message at bit 80, batch noise
+     `≤ 2^42`, `t ≤ 31` verified partials each `< 2^73`) decode exactly.
+   - `per_order_complementary_slackness_prevents_surplus_theft`: complementary slackness at the
+     uniform price gives users the whole book conjugate and the bucket-wise maximal surplus.
 -/
 
 namespace Dsig.Crypto.GaloisRingRlweFba
@@ -916,16 +930,6 @@ theorem rlwe128_round_decode_exact (m : Nat) (e : Int)
   rw [hrewrite, Int.add_mul_ediv_left _ _ (by decide : (2 ^ 80 : Int) ≠ 0),
     Int.ediv_eq_zero_of_lt hrem_lo hrem_hi, Int.zero_add]
 
-/-- Concrete parameter check: `2^20` batch noise + up to `31` custodians each adding `3 * 2^56`
-    smudging noise fits strictly inside `2^79` with `> 15` bits of headroom. -/
-theorem rlwe128_batch_smudge_budget_exact (m : Nat) (e_batch e_smudge_sum : Int)
-    (hm : m < 2 ^ 48)
-    (hb : -(2 ^ 20 : Int) ≤ e_batch ∧ e_batch ≤ (2 ^ 20 : Int))
-    (hs : -(31 * 3 * (2 ^ 56 : Int)) ≤ e_smudge_sum ∧ e_smudge_sum ≤ 31 * 3 * (2 ^ 56 : Int)) :
-    (((2 ^ 80 : Int) * (m : Int) + (e_batch + e_smudge_sum) + (2 ^ 79 : Int)) % (2 ^ 128 : Int)) /
-      (2 ^ 80 : Int) = (m : Int) := by
-  have hcap : (2 ^ 20 : Int) + 31 * 3 * (2 ^ 56 : Int) < (2 ^ 79 : Int) := by decide +kernel
-  exact rlwe128_round_decode_exact m (e_batch + e_smudge_sum) hm (by omega) (by omega)
 
 /-! ## 4. Sqrt-Free Integer Fenchel `@farkas_cert` Soundness -/
 
@@ -1557,7 +1561,258 @@ theorem farkas_cert_global_gap_sound
             Int.mul_lt_mul_of_pos_left hlt hD_pos
           omega
 
-/-! ## 5. Compile-Time IACR Axiom & Vacuity Audit -/
+/-! ## 5. Verified, Batch-Bound Threshold Decryption and Per-Order Complementary Slackness -/
+
+/-! ### 5.1 Exact power-of-two numerals (kernel-evaluated) -/
+
+theorem pow2_42 : (2 : Int) ^ 42 = 4398046511104 := by decide +kernel
+theorem pow2_48 : (2 : Int) ^ 48 = 281474976710656 := by decide +kernel
+theorem pow2_59 : (2 : Int) ^ 59 = 576460752303423488 := by decide +kernel
+theorem pow2_61 : (2 : Int) ^ 61 = 2305843009213693952 := by decide +kernel
+theorem pow2_62 : (2 : Int) ^ 62 = 4611686018427387904 := by decide +kernel
+theorem pow2_66 : (2 : Int) ^ 66 = 73786976294838206464 := by decide +kernel
+theorem pow2_73 : (2 : Int) ^ 73 = 9444732965739290427392 := by decide +kernel
+theorem pow2_80 : (2 : Int) ^ 80 = 1208925819614629174706176 := by decide +kernel
+theorem pow2_128 : (2 : Int) ^ 128 = 340282366920938463463374607431768211456 := by decide +kernel
+
+theorem sumInt_congr {f g : Nat → Int} : ∀ m, (∀ k, k < m → f k = g k) → sumInt f m = sumInt g m
+  | 0, _ => rfl
+  | m + 1, h => by
+      simp only [sumInt]
+      rw [sumInt_congr m (fun k hk => h k (by omega)), h m (by omega)]
+
+/-- `|Σ_{j<t} e_j| ≤ t * B` whenever every `|e_j| ≤ B`. -/
+theorem sumInt_bounded (e : Nat → Int) (B : Int) :
+    ∀ t, (∀ j, j < t → -B ≤ e j ∧ e j ≤ B) →
+      -((t : Int) * B) ≤ sumInt e t ∧ sumInt e t ≤ (t : Int) * B
+  | 0, _ => by simp only [sumInt]; omega
+  | t + 1, h => by
+      have ih := sumInt_bounded e B t (fun j hj => h j (by omega))
+      have ht := h t (by omega)
+      have hc : ((t + 1 : Nat) : Int) = (t : Int) + 1 := by omega
+      simp only [sumInt]
+      rw [hc, Int.add_mul, Int.one_mul]
+      omega
+
+/-! ### 5.2 Why decryption of caller-chosen ciphertexts is banned (zero-divisor oracle) -/
+
+/-- **Zero-divisor query leak**: a raw partial decryption of the chosen ciphertext `c1 = 2^62`
+    returns `d = 2^62 * s_tilde + e`. With smudging `|e| < 2^61` (the deployed bound is
+    `|e| < 6 * 2^56 < 2^59`), rounding at `2^62` reveals `s_tilde mod 2^66` EXACTLY. `2^62` is a
+    zero divisor of `Z_{2^128}`; over a prime modulus no such query exists. This is why
+    decryption only accepts an `AdmittedBatch` whose `c1` is a sum of proof-verified orders plus a
+    transcript-derived re-randomizer. -/
+theorem raw_partial_decrypt_zero_divisor_query_leaks (s e : Int)
+    (hlo : -(2 ^ 61 : Int) ≤ e) (hhi : e < (2 ^ 61 : Int)) :
+    (((2 ^ 62 : Int) * s + e + 2 ^ 61) % (2 ^ 128 : Int)) / (2 ^ 62 : Int) =
+      s % (2 ^ 66 : Int) := by
+  simp only [pow2_61, pow2_62, pow2_66, pow2_128] at hlo hhi ⊢
+  omega
+
+/-- **Two raw queries recover a custodian's converted share**: the replies to `c1 = 2^62` and
+    `c1 = 1` (each smudged by `|e| < 2^59`) determine `s_tilde in [0, 2^128)` uniquely. -/
+theorem raw_partial_decrypt_two_queries_recover_share (s s' e1 e1' e2 e2' : Int)
+    (hs : 0 ≤ s ∧ s < (2 ^ 128 : Int)) (hs' : 0 ≤ s' ∧ s' < (2 ^ 128 : Int))
+    (he1 : -(2 ^ 59 : Int) ≤ e1 ∧ e1 < (2 ^ 59 : Int))
+    (he1' : -(2 ^ 59 : Int) ≤ e1' ∧ e1' < (2 ^ 59 : Int))
+    (he2 : -(2 ^ 59 : Int) ≤ e2 ∧ e2 < (2 ^ 59 : Int))
+    (he2' : -(2 ^ 59 : Int) ≤ e2' ∧ e2' < (2 ^ 59 : Int))
+    (hq1 : ((2 ^ 62 : Int) * s + e1) % (2 ^ 128 : Int) =
+      ((2 ^ 62 : Int) * s' + e1') % (2 ^ 128 : Int))
+    (hq2 : (s + e2) % (2 ^ 128 : Int) = (s' + e2') % (2 ^ 128 : Int)) :
+    s = s' := by
+  simp only [pow2_59, pow2_62, pow2_128] at hs hs' he1 he1' he2 he2' hq1 hq2
+  omega
+
+/-! ### 5.3 Projection range proofs detect a shifted partial decryption -/
+
+/-- `y + T`, reduced into `[0, 2^128)`, lands in the proof window `[0, W)`. -/
+def InWindow (T W y : Int) : Prop :=
+  (y + T) % (2 ^ 128 : Int) < W
+
+/-- The centered representative of `x mod 2^128` has magnitude at least `W`. -/
+def CenteredAtLeast (W x : Int) : Prop :=
+  W ≤ x % (2 ^ 128 : Int) ∧ x % (2 ^ 128 : Int) ≤ (2 ^ 128 : Int) - W
+
+/-- Two window members differ by less than `W` mod `2^128`, so they cannot differ by a value of
+    centered magnitude `≥ W`. -/
+theorem window_pair_excludes_large_difference (a x T W : Int) (hW : 0 < W)
+    (hlarge : CenteredAtLeast W x) : ¬ (InWindow T W a ∧ InWindow T W (a + x)) := by
+  unfold InWindow CenteredAtLeast at *
+  simp only [pow2_128] at *
+  omega
+
+/-- Binary projection `<r, e> = Σ_{k<n, r_k} e_k`. -/
+def proj (r : Nat → Bool) (e : Nat → Int) (n : Nat) : Int :=
+  sumInt (fun k => if r k then e k else 0) n
+
+theorem proj_toggle (e : Nat → Int) (i : Nat) (r r' : Nat → Bool)
+    (hagree : ∀ k, k ≠ i → r' k = r k) (hri : r i = false) (hri' : r' i = true) :
+    ∀ n, i < n → proj r' e n = proj r e n + e i
+  | 0, h => absurd h (Nat.not_lt_zero _)
+  | n + 1, h => by
+      unfold proj
+      simp only [sumInt]
+      by_cases hin : i < n
+      · have ih := proj_toggle e i r r' hagree hri hri' n hin
+        unfold proj at ih
+        rw [ih, hagree n (by omega)]
+        omega
+      · have hi : i = n := by omega
+        rw [← hi]
+        have hc : sumInt (fun k => if r' k then e k else 0) i =
+            sumInt (fun k => if r k then e k else 0) i :=
+          sumInt_congr i (fun k hk => by rw [hagree k (by omega)])
+        rw [hc, hri, hri']
+        simp
+
+/-- **Per-row detection**: if coordinate `i` of the claimed error vector has centered magnitude
+    `≥ W`, then for EVERY pair of projection rows that differ only in bit `i`, at most one row
+    accepts. The rows partition into such pairs, so each independent row accepts with
+    probability `≤ 1/2`, and `k` rows with probability `≤ 2^-k`. -/
+theorem projection_row_pair_detects_large_coordinate (e : Nat → Int) (n i : Nat) (hi : i < n)
+    (r r' : Nat → Bool) (hagree : ∀ k, k ≠ i → r' k = r k) (hri : r i = false)
+    (hri' : r' i = true) (T W : Int) (hW : 0 < W) (hlarge : CenteredAtLeast W (e i)) :
+    ¬ (InWindow T W (proj r e n) ∧ InWindow T W (proj r' e n)) := by
+  rw [proj_toggle e i r r' hagree hri hri' n hi]
+  exact window_pair_excludes_large_difference (proj r e n) (e i) T W hW hlarge
+
+/-- A `2^80 * δ` shift of any coefficient (`δ ≢ 0 mod 2^48`, i.e. a nonzero change of the
+    decoded 48-bit message) on top of an error `|e| < 2^73` has centered magnitude `≥ 2^73`. -/
+theorem shift_coordinate_is_large (e δ : Int)
+    (he : -(2 ^ 73 : Int) < e ∧ e < (2 ^ 73 : Int)) (hδ : δ % (2 ^ 48 : Int) ≠ 0) :
+    CenteredAtLeast (2 ^ 73) (e + (2 ^ 80 : Int) * δ) := by
+  unfold CenteredAtLeast
+  simp only [pow2_48, pow2_73, pow2_80, pow2_128] at *
+  omega
+
+/-- **Verifiable partial decryption: shift-detection soundness.** A custodian publishing
+    `d_j' = d_j + 2^80 * δ * X^i` has claimed error `e_j' = e_j + 2^80 * δ * X^i`. For every pair
+    of projection rows differing only at coordinate `i`, at most one accepts the `2^73` window, so
+    each of the 130 independent rows rejects with probability `≥ 1/2`. -/
+theorem verifiable_partial_shift_detection_sound (e : Nat → Int) (n i : Nat) (hi : i < n)
+    (δ : Int) (he : -(2 ^ 73 : Int) < e i ∧ e i < (2 ^ 73 : Int)) (hδ : δ % (2 ^ 48 : Int) ≠ 0)
+    (r r' : Nat → Bool) (hagree : ∀ k, k ≠ i → r' k = r k) (hri : r i = false)
+    (hri' : r' i = true) (T : Int) :
+    ¬ (InWindow T (2 ^ 73) (proj r (fun k => if k = i then e k + 2 ^ 80 * δ else e k) n) ∧
+       InWindow T (2 ^ 73) (proj r' (fun k => if k = i then e k + 2 ^ 80 * δ else e k) n)) := by
+  have hl : CenteredAtLeast (2 ^ 73) ((fun k => if k = i then e k + 2 ^ 80 * δ else e k) i) := by
+    show CenteredAtLeast (2 ^ 73) (if i = i then e i + 2 ^ 80 * δ else e i)
+    rw [ite_eq_left rfl]
+    exact shift_coordinate_is_large (e i) δ he hδ
+  exact projection_row_pair_detects_large_coordinate _ n i hi r r' hagree hri hri' T _
+    (by decide) hl
+
+/-- **Completeness of the honest smudging window** (`n = 8192`): honest Irwin-Hall smudging
+    `|e_k| < 6 * 2^56` projects into `[-T, T]` with `T = 8192 * 6 * 2^56`, and `2T < 2^73`, so the
+    honest prover's 73-bit window always fits. -/
+theorem honest_smudge_projection_fits_window (e : Nat → Int) (r : Nat → Bool)
+    (he : ∀ k, k < 8192 → -(6 * 2 ^ 56 : Int) < e k ∧ e k < 6 * 2 ^ 56) :
+    0 ≤ proj r e 8192 + 8192 * (6 * 2 ^ 56) ∧
+      proj r e 8192 + 8192 * (6 * 2 ^ 56) < (2 ^ 73 : Int) := by
+  have h56 : (0 : Int) < 2 ^ 56 := by decide
+  have hb := sumInt_bounded (fun k => if r k then e k else 0) (6 * 2 ^ 56) 8192 (fun j hj => by
+    have := he j hj
+    split <;> omega)
+  have hcap : (2 : Int) * (8192 * (6 * 2 ^ 56)) < 2 ^ 73 := by decide +kernel
+  unfold proj
+  omega
+
+/-- **Verified threshold decryption decodes exactly (deployed constants)**: message at bit 80
+    (`m < 2^48`), batch noise `|e_batch| ≤ 2^42` (implied by verified order range proofs:
+    `1025 * (3n + 1) * 2^17 < 2^42` at `n = 8192`), and `t ≤ 31` verified partials each with
+    `|e_j| < 2^73` (the smudging proof window; honest smudging is `|e_j| < 6 * 2^56`). A malicious
+    custodian whose proof verifies can bias its error anywhere inside the window and still
+    cannot change a single decoded bit. -/
+theorem rlwe128_batch_smudge_budget_exact (m t : Nat) (e_batch : Int) (e : Nat → Int)
+    (hm : m < 2 ^ 48) (ht : t ≤ 31)
+    (hb : -(2 ^ 42 : Int) ≤ e_batch ∧ e_batch ≤ (2 ^ 42 : Int))
+    (he : ∀ j, j < t → -(2 ^ 73 : Int) < e j ∧ e j < (2 ^ 73 : Int)) :
+    (((2 ^ 80 : Int) * (m : Int) + (e_batch + sumInt e t) + (2 ^ 79 : Int)) % (2 ^ 128 : Int)) /
+      (2 ^ 80 : Int) = (m : Int) := by
+  have hs := sumInt_bounded e (2 ^ 73) t (fun j hj => by have := he j hj; omega)
+  have htB : (t : Int) * 2 ^ 73 ≤ 31 * 2 ^ 73 :=
+    Int.mul_le_mul_of_nonneg_right (by omega) (by decide)
+  have hcap : (2 : Int) ^ 42 + 31 * 2 ^ 73 < 2 ^ 79 := by decide +kernel
+  exact rlwe128_round_decode_exact m (e_batch + sumInt e t) hm (by omega) (by omega)
+
+/-! ### 5.4 Per-order complementary slackness: no solver surplus theft -/
+
+/-- **Per-order complementary slackness prevents surplus theft.** At the uniform settlement price
+    `nu1`, suppose every bucket strictly in the money is filled completely and every bucket
+    strictly out of the money is filled zero (only the bucket priced exactly at `nu1` may be
+    rationed). Then:
+    1. users capture the ENTIRE limit-book Fenchel conjugate `bookDual(nu1)`; and
+    2. bucket by bucket, no feasible alternative fill gives users more surplus.
+    A solver-inserted order therefore cannot receive any user's surplus: every in-the-money
+    user already holds its maximum, and an order at the marginal tick earns `(nu1 - nu1) * y = 0`. -/
+theorem per_order_complementary_slackness_prevents_surplus_theft
+    (B : Nat) (prices buyCap sellCap xBuy xSell : Nat → Nat) (nu1 : Nat)
+    (hbuyIn : ∀ k, k < B → nu1 < prices k → xBuy k = buyCap k)
+    (hbuyOut : ∀ k, k < B → prices k < nu1 → xBuy k = 0)
+    (hsellIn : ∀ k, k < B → prices k < nu1 → xSell k = sellCap k)
+    (hsellOut : ∀ k, k < B → nu1 < prices k → xSell k = 0) :
+    sumInt (fun k => ((prices k : Int) - (nu1 : Int)) * (xBuy k : Int)) B +
+        sumInt (fun k => ((nu1 : Int) - (prices k : Int)) * (xSell k : Int)) B =
+      bookDual B prices buyCap sellCap nu1 ∧
+    (∀ (yBuy ySell : Nat → Nat), (∀ k, k < B → yBuy k ≤ buyCap k) →
+      (∀ k, k < B → ySell k ≤ sellCap k) → ∀ k, k < B →
+        ((prices k : Int) - (nu1 : Int)) * (yBuy k : Int) ≤
+          ((prices k : Int) - (nu1 : Int)) * (xBuy k : Int) ∧
+        ((nu1 : Int) - (prices k : Int)) * (ySell k : Int) ≤
+          ((nu1 : Int) - (prices k : Int)) * (xSell k : Int)) := by
+  have h0 : ((0 : Nat) : Int) = 0 := rfl
+  refine ⟨?_, ?_⟩
+  · unfold bookDual
+    have hb : sumInt (fun k => ((prices k : Int) - (nu1 : Int)) * (xBuy k : Int)) B =
+        sumInt (fun k => posPart ((prices k : Int) - (nu1 : Int)) * (buyCap k : Int)) B := by
+      apply sumInt_congr
+      intro k hk
+      unfold posPart
+      rcases Nat.lt_trichotomy nu1 (prices k) with hlt | heq | hgt
+      · rw [ite_eq_left (show (0 : Int) ≤ (prices k : Int) - (nu1 : Int) by omega), hbuyIn k hk hlt]
+      · have : (prices k : Int) - (nu1 : Int) = 0 := by omega
+        rw [this]
+        simp
+      · rw [ite_eq_right (show ¬ ((0 : Int) ≤ (prices k : Int) - (nu1 : Int)) by omega),
+          hbuyOut k hk hgt, h0, Int.mul_zero, Int.zero_mul]
+    have hs : sumInt (fun k => ((nu1 : Int) - (prices k : Int)) * (xSell k : Int)) B =
+        sumInt (fun k => posPart ((nu1 : Int) - (prices k : Int)) * (sellCap k : Int)) B := by
+      apply sumInt_congr
+      intro k hk
+      unfold posPart
+      rcases Nat.lt_trichotomy (prices k) nu1 with hlt | heq | hgt
+      · rw [ite_eq_left (show (0 : Int) ≤ (nu1 : Int) - (prices k : Int) by omega), hsellIn k hk hlt]
+      · have : (nu1 : Int) - (prices k : Int) = 0 := by omega
+        rw [this]
+        simp
+      · rw [ite_eq_right (show ¬ ((0 : Int) ≤ (nu1 : Int) - (prices k : Int)) by omega),
+          hsellOut k hk hgt, h0, Int.mul_zero, Int.zero_mul]
+    rw [hb, hs]
+  · intro yBuy ySell hyb hys k hk
+    have hyb' : (yBuy k : Int) ≤ (buyCap k : Int) := Int.ofNat_le.mpr (hyb k hk)
+    have hys' : (ySell k : Int) ≤ (sellCap k : Int) := Int.ofNat_le.mpr (hys k hk)
+    have hy0 : (0 : Int) ≤ (yBuy k : Int) := Int.natCast_nonneg _
+    have hs0 : (0 : Int) ≤ (ySell k : Int) := Int.natCast_nonneg _
+    constructor
+    · rcases Nat.lt_trichotomy nu1 (prices k) with hlt | heq | hgt
+      · rw [hbuyIn k hk hlt]
+        exact Int.mul_le_mul_of_nonneg_left hyb' (by omega)
+      · have : (prices k : Int) - (nu1 : Int) = 0 := by omega
+        rw [this]
+        simp
+      · rw [hbuyOut k hk hgt, h0, Int.mul_zero]
+        exact Int.mul_nonpos_of_nonpos_of_nonneg (by omega) hy0
+    · rcases Nat.lt_trichotomy (prices k) nu1 with hlt | heq | hgt
+      · rw [hsellIn k hk hlt]
+        exact Int.mul_le_mul_of_nonneg_left hys' (by omega)
+      · have : (nu1 : Int) - (prices k : Int) = 0 := by omega
+        rw [this]
+        simp
+      · rw [hsellOut k hk hgt, h0, Int.mul_zero]
+        exact Int.mul_nonpos_of_nonpos_of_nonneg (by omega) hs0
+
+/-! ## 6. Compile-Time IACR Axiom & Vacuity Audit -/
 
 #audit_iacr_theorems [
   even_diff_no_inverse_mod_pow2,
@@ -1580,7 +1835,17 @@ theorem farkas_cert_global_gap_sound
   farkas_pool_upper_bounds_trade_dir21,
   farkas_pool_deadzone_sound,
   farkas_pool_unified_bound,
-  farkas_cert_global_gap_sound
+  farkas_cert_global_gap_sound,
+  sumInt_bounded,
+  raw_partial_decrypt_zero_divisor_query_leaks,
+  raw_partial_decrypt_two_queries_recover_share,
+  window_pair_excludes_large_difference,
+  proj_toggle,
+  projection_row_pair_detects_large_coordinate,
+  shift_coordinate_is_large,
+  verifiable_partial_shift_detection_sound,
+  honest_smudge_projection_fits_window,
+  per_order_complementary_slackness_prevents_surplus_theft
 ]
 
 end Dsig.Crypto.GaloisRingRlweFba
