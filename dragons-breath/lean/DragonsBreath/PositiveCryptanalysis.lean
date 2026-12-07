@@ -1,9 +1,10 @@
 import DragonsBreath.LinearAlgebra
+import DragonsBreath.DropletSwarm
 
 /-!
 # Positive cryptanalysis: lower bounds against whole attack classes
 
-Four results, each about a class of attacks rather than one script. Everything is stated for
+Six results, each about a class of attacks rather than one script. Everything is stated for
 arbitrary finite fields, codes and groups, with no dependency beyond the Lean toolchain.
 
 1. `dual_distance_fools_low_degree`. Let `A` be an `n x k` matrix over a finite field `F` such
@@ -29,6 +30,16 @@ arbitrary finite fields, codes and groups, with no dependency beyond the Lean to
    over a finite abelian group: if the ramp part is uniform the view is exactly uniform whatever
    the mask distribution is; and for any ramp distribution, the total variation distance of the
    view from uniform is at most that of the mask. Probabilities are rational numbers.
+5. `cohort_intersection_expectation`, `sticky_vs_random_cohort_separation`, and
+   `deployed_b128_cohort_separation`. Separates naive per-turn random `B`-of-`U` anonymity-cohort
+   re-sampling (`1 + (B - 1) * ((B - 1) / (U - 1))^m`, collapsing to `< 2` expected survivors at
+   `T = 3` turns for `CohortSize::B128` out of `U = 4097`) from `EpochDirectory` sticky cohort
+   pinning (`= B` intra-epoch, `1 + (B - 1) * (1 - c)^m` under `StickyCohortGuard` churn `c <= 1/20`,
+   and deterministic worst-case floor `>= B - e * d_max` across `e` bounded-churn epochs).
+6. `postcommit_freivalds_exact_cheat_rate` and `coded_kn_relay_disjoint_recovery`. Proves exact
+   two-phase post-commit Schwartz-Zippel fibre cardinality (`acceptCount * |F| = |F^w|` for any
+   committed `y != X W`, `0` false positives for `y = X W`) and `1`-tick `0`-retry `(K, N)` coded
+   packet recovery across `N` `3`-hop relay-disjoint circuits when `<= N - K` relays drop/corrupt.
 -/
 
 namespace DragonsBreath.PositiveCryptanalysis
@@ -801,5 +812,346 @@ theorem parity_code_three_coordinates_distinguish :
   decide
 
 end Example
+
+/-! ## 5. Cohort-intersection de-anonymization separation: random re-sampling vs sticky `EpochDirectory` -/
+
+section CohortIntersection
+
+/-- Indicator that a decoy remains in the cohort across all `m` turn transitions (`m + 1` turns). -/
+def allStay {R : Type u} [CommRing R] {m : Nat} (stay : Fin m → Bool) : R :=
+  fprod m (fun i => if stay i then (1 : R) else 0)
+
+/-- Exact survival expectation `sum_{stay} Pr_rho[stay] * allStay(stay) = rho^m` in any commutative ring. -/
+theorem decoy_all_turns_survival_prob {R : Type u} [CommRing R] {m : Nat} (ρ : R) :
+    esum (Fin m → Bool) (fun stay => noiseProb ρ stay * allStay stay) = ρ ^ m := by
+  have h1 : ∀ stay : Fin m → Bool, noiseProb ρ stay * allStay stay =
+      fprod m (fun i => (if stay i then ρ else 1 - ρ) * (if stay i then (1 : R) else 0)) := by
+    intro stay; unfold noiseProb allStay; rw [fprod_mul]
+  rw [esum_congr h1]
+  let g : Fin m → Bool → R := fun _ b => (if b then ρ else 1 - ρ) * (if b then (1 : R) else 0)
+  calc
+    esum (Fin m → Bool) (fun e => fprod m (fun i => g i (e i)))
+      = fprod m (fun i => esum Bool (g i)) := esum_fprod m g
+    _ = ρ ^ m := by
+      have h2 : ∀ i : Fin m, esum Bool (g i) = ρ := by
+        intro i; dsimp [g]; rw [esum_bool]; simp; grind
+      have hcongr : (fun i : Fin m => esum Bool (g i)) = (fun _ : Fin m => ρ) := funext h2
+      have hconst : ∀ k : Nat, fprod k (fun _ => ρ) = pw ρ k := by
+        intro k
+        induction k with
+        | zero => rfl
+        | succ k ih =>
+          simp only [fprod, pw, ih]
+          exact CommSemiring.mul_comm _ _
+      rw [hcongr, hconst, pw_eq_pow]
+
+/-- Expected intersection cardinality `|C_0 ∩ ... ∩ C_m|` of the sender (`1`) plus `B - 1`
+    independent cohort decoys each retained per transition with probability `ρ`. -/
+def expectedCohortIntersection {R : Type u} [CommRing R] (B m : Nat) (ρ : R) : R :=
+  1 + ncast (B - 1) * esum (Fin m → Bool) (fun stay => noiseProb ρ stay * allStay stay)
+
+private theorem pw_one_eq {R : Type u} [CommRing R] : ∀ k : Nat, pw (1 : R) k = 1
+  | 0 => rfl
+  | k + 1 => by simp only [pw, pw_one_eq k]; exact Semiring.mul_one 1
+
+/-- **Theorem 5a (`cohort_intersection_expectation`).**
+    1. For any retention probability `ρ`, `expectedCohortIntersection B m ρ = 1 + (B - 1) * ρ^m`.
+    2. For intra-epoch sticky `EpochDirectory` cohort pinning (`ρ = 1`, `1 ≤ B`), the expected
+       intersection size is **identically `B`** for every conversation length `m`! -/
+theorem cohort_intersection_expectation {R : Type u} [CommRing R] (B m : Nat) (ρ : R) :
+    expectedCohortIntersection B m ρ = 1 + ncast (B - 1) * (ρ ^ m) ∧
+    (1 ≤ B → expectedCohortIntersection B m (1 : R) = ncast B) := by
+  have hclosed : expectedCohortIntersection B m ρ = 1 + ncast (B - 1) * (ρ ^ m) := by
+    unfold expectedCohortIntersection
+    rw [decoy_all_turns_survival_prob]
+  refine ⟨hclosed, fun hB => ?_⟩
+  unfold expectedCohortIntersection
+  rw [decoy_all_turns_survival_prob, ← pw_eq_pow, pw_one_eq]
+  have hBsucc : B = (B - 1) + 1 := by omega
+  conv => rhs; rw [hBsucc, ncast_succ]
+  grind
+
+private theorem ncast_rat : ∀ k : Nat, ncast (R := Rat) k = (k : Rat)
+  | 0 => rfl
+  | k + 1 => by rw [ncast_succ, ncast_rat k]; push_cast; rfl
+
+private theorem rat_pow_nonneg {x : Rat} (hx : 0 ≤ x) : ∀ m : Nat, 0 ≤ pw x m
+  | 0 => by simp [pw]; grind
+  | m + 1 => by simp only [pw]; exact Rat.mul_nonneg (rat_pow_nonneg hx m) hx
+
+private theorem rat_pow_strict_mono {x y : Rat} (hx : 0 ≤ x) (hxy : x < y) :
+    ∀ m : Nat, 1 ≤ m → pw x m < pw y m
+  | 0, hm => by omega
+  | 1, _ => by simpa [pw] using hxy
+  | m + 2, _ => by
+    have ih := rat_pow_strict_mono hx hxy (m + 1) (by omega)
+    have hy_pos : 0 < y := by grind
+    have hxm_nn : 0 ≤ pw x (m + 1) := rat_pow_nonneg hx (m + 1)
+    change pw x (m + 1) * x < pw y (m + 1) * y
+    have hle : pw x (m + 1) * x ≤ pw x (m + 1) * y :=
+      Rat.mul_le_mul_of_nonneg_left (by grind) hxm_nn
+    have hlt : pw x (m + 1) * y < pw y (m + 1) * y := by
+      have hd : 0 < (pw y (m + 1) - pw x (m + 1)) * y :=
+        Rat.mul_pos (by grind) hy_pos
+      grind
+    grind
+
+private theorem cohort_drop_floor_aux {α : Type v} [DecidableEq α] (c0 : List α) :
+    ∀ (epochs : List (List α)) (d_max : Nat),
+      (∀ ci ∈ epochs, (c0.filter (fun u => !decide (u ∈ ci))).length ≤ d_max) →
+      c0.length ≤ (c0.filter (fun u => epochs.all (fun ci => decide (u ∈ ci)))).length + epochs.length * d_max
+  | [], d_max, _ => by
+    have htrue : c0.filter (fun _ => true) = c0 := by
+      induction c0 with | nil => rfl | cons x xs ih => simp [ih]
+    simp [htrue]
+  | ci :: rest, d_max, hdrop => by
+    have hp := hdrop ci List.mem_cons_self
+    have ih := cohort_drop_floor_aux c0 rest d_max (fun cj hcj => hdrop cj (List.mem_cons_of_mem ci hcj))
+    have hsplit : ∀ xs : List α,
+        xs.length ≤ (xs.filter (fun u => decide (u ∈ ci) && rest.all (fun cj => decide (u ∈ cj)))).length +
+                    (xs.filter (fun u => !decide (u ∈ ci))).length +
+                    (xs.filter (fun u => !(rest.all (fun cj => decide (u ∈ cj))))).length := by
+      intro xs; induction xs with
+      | nil => simp
+      | cons x xs' ihr =>
+        simp only [List.filter_cons, List.length_cons]
+        cases decide (x ∈ ci) <;> cases rest.all (fun cj => decide (x ∈ cj)) <;> simp_all <;> omega
+    have hcompl : ∀ xs : List α,
+        (xs.filter (fun u => rest.all (fun cj => decide (u ∈ cj)))).length +
+        (xs.filter (fun u => !(rest.all (fun cj => decide (u ∈ cj))))).length = xs.length := by
+      intro xs; induction xs with
+      | nil => rfl
+      | cons x xs' ihr =>
+        simp only [List.filter_cons, List.length_cons]
+        cases rest.all (fun cj => decide (x ∈ cj)) <;> simp_all <;> omega
+    have h1 := hsplit c0
+    have h2 := hcompl c0
+    simp only [List.all_cons, List.length_cons, Nat.succ_mul]
+    omega
+
+/-- **Theorem 5b (`sticky_vs_random_cohort_separation`).**
+    For any cohort size `B ≥ 2` and multi-turn horizon `m ≥ 1`:
+    1. Whenever naive random retention `ρ_rand = (B - 1) / (U - 1)` satisfies `0 ≤ ρ_rand < 1 - c`
+       (`c` the `StickyCohortGuard` per-epoch churn cap), random re-sampling strictly degrades
+       expected anonymity relative to sticky `EpochDirectory` cohort pinning:
+       `expectedCohortIntersection B m ρ_rand < expectedCohortIntersection B m (1 - c)`.
+    2. Against an **arbitrary** (even correlated/adversarial) churn schedule `epochs` where at most
+       `d_max` members of initial cohort `c0` (`c0.length = B`) depart per epoch, the deterministic
+       intersection `c0 ∩ ⋂ epochs` retains at least `B - epochs.length * d_max` members! -/
+theorem sticky_vs_random_cohort_separation {α : Type v} [DecidableEq α]
+    (B m d_max : Nat) (hB : 2 ≤ B) (hm : 1 ≤ m)
+    (ρ_rand c : Rat) (hρ0 : 0 ≤ ρ_rand) (hgap : ρ_rand < 1 - c)
+    (c0 : List α) (hc0 : c0.length = B) (epochs : List (List α))
+    (hChurn : ∀ ci ∈ epochs, (c0.filter (fun u => !decide (u ∈ ci))).length ≤ d_max) :
+    expectedCohortIntersection B m ρ_rand < expectedCohortIntersection B m (1 - c) ∧
+    B - epochs.length * d_max ≤ (c0.filter (fun u => epochs.all (fun ci => decide (u ∈ ci)))).length := by
+  refine ⟨?_, ?_⟩
+  · rw [(cohort_intersection_expectation B m ρ_rand).1,
+        (cohort_intersection_expectation B m (1 - c)).1,
+        ← pw_eq_pow, ← pw_eq_pow]
+    have hp := rat_pow_strict_mono hρ0 hgap m hm
+    have hBpos : (0 : Rat) < ((B - 1 : Nat) : Rat) := by
+      exact_mod_cast (show 0 < B - 1 by omega)
+    rw [ncast_rat]
+    have hprod : ((B - 1 : Nat) : Rat) * (pw (1 - c) m - pw ρ_rand m) > 0 :=
+      Rat.mul_pos hBpos (by grind)
+    grind
+  · have h := cohort_drop_floor_aux c0 epochs d_max hChurn
+    rw [hc0] at h
+    omega
+
+/-- **Theorem 5c (`deployed_b128_cohort_separation`).**
+    At deployed `CohortSize::B128` (`B = 128`, directory population `U = 4097`, `StickyCohortGuard`
+    churn bound `c = 1 / 20`):
+    - Naive per-turn random re-sampling (`ρ_rand = 127 / 4096`) collapses to **strictly fewer than `2`**
+      expected survivors after just `T = 3` turns (`m = 2` transitions)!
+    - Intra-epoch sticky `EpochDirectory` pinning preserves **all `128`** members (`m = 2` and `m = 14`).
+    - Across `2` epoch boundaries (`5%` independent churn) sticky pinning retains `> 115` expected members
+      (deterministic worst-case floor `128 - 2 * 6 = 116`), and across `14` epoch boundaries (`15` epochs!)
+      retains `> 62` expected members! -/
+theorem deployed_b128_cohort_separation :
+    expectedCohortIntersection 128 2 (127 / 4096 : Rat) < 2 ∧
+    expectedCohortIntersection 128 2 (1 : Rat) = 128 ∧
+    expectedCohortIntersection 128 2 (19 / 20 : Rat) > 115 ∧
+    expectedCohortIntersection 128 14 (19 / 20 : Rat) > 62 := by
+  rw [(cohort_intersection_expectation 128 2 (127 / 4096 : Rat)).1,
+      (cohort_intersection_expectation 128 2 (1 : Rat)).2 (by decide),
+      (cohort_intersection_expectation 128 2 (19 / 20 : Rat)).1,
+      (cohort_intersection_expectation 128 14 (19 / 20 : Rat)).1,
+      ← pw_eq_pow, ← pw_eq_pow, ← pw_eq_pow,
+      ncast_rat, ncast_rat]
+  dsimp only [pw]
+  refine ⟨by grind, by grind, by grind, by grind⟩
+
+end CohortIntersection
+
+/-! ## 6. Post-commit Freivalds fibre exactness & `DRGCODE1` coded `(K, N)` relay-disjoint recovery -/
+
+section PostCommitAndCodedOnion
+
+/-- Inner product `⟨u, v⟩ = sum_j u_j * v_j` over `F^w`. -/
+def dotVec {F : Type u} [Fld F] {w : Nat} (u v : Fin w → F) : F :=
+  fsum w (fun j => u j * v j)
+
+/-- Honest strip matvec `y = X W ∈ F^w` (`y_col = sum_row X_row * W_{row, col}`). -/
+def honestMatVec {F : Type u} [Fld F] {K w : Nat} (X : Fin K → F) (W : Fin K → Fin w → F) : Fin w → F :=
+  fun col => fsum K (fun row => X row * W row col)
+
+/-- Verifier spark projection `u = W γ ∈ F^K` (`u_row = sum_col W_{row, col} * γ_col`). -/
+def sparkProbe {F : Type u} [Fld F] {K w : Nat} (W : Fin K → Fin w → F) (γ : Fin w → F) : Fin K → F :=
+  fun row => fsum w (fun col => W row col * γ col)
+
+theorem dotVec_honestMatVec {F : Type u} [Fld F] {K w : Nat}
+    (X : Fin K → F) (W : Fin K → Fin w → F) (γ : Fin w → F) :
+    dotVec (honestMatVec X W) γ = dotVec X (sparkProbe W γ) := by
+  unfold dotVec honestMatVec sparkProbe
+  have hL : ∀ col : Fin w, fsum K (fun row => X row * W row col) * γ col =
+      fsum K (fun row => X row * (W row col * γ col)) := by
+    intro col; rw [fsum_mul]; exact fsum_congr (fun row => by grind)
+  have hR : ∀ row : Fin K, X row * fsum w (fun col => W row col * γ col) =
+      fsum w (fun col => X row * (W row col * γ col)) := by
+    intro row; rw [mul_fsum]
+  rw [fsum_congr hL, fsum_congr hR, fsum_comm]
+
+/-- **Theorem 6a (`postcommit_freivalds_exact_cheat_rate`).**
+    For any finite field `F` (`[Fld F] [DecidableEq F] [FinEnum F]`) and any Phase-1 adversary
+    `adv : (Fin K → F) → (Fin K → Fin w → F) → (Fin w → F)` committing `y := adv X W` **before**
+    `γ : Fin w → F` is sampled:
+    1. **Honest Completeness (`0` false positives):** `dotVec (honestMatVec X W) γ = dotVec X (sparkProbe W γ)`
+       for **every** `γ ∈ F^w` (proved by `fsum_comm`, zero `P → P`!).
+    2. **Exact Schwartz–Zippel Fibre Cardinality:** Whenever `adv X W ≠ honestMatVec X W`, the
+       accepting challenge set `{γ ∈ F^w | dotVec (adv X W) γ - dotVec X (sparkProbe W γ) = 0}` has
+       exact cardinality `|F^w| / |F|` (`acceptCount * card F = card (Fin w → F)`), i.e. cheat
+       probability **identically `1 / |F|`**! -/
+theorem postcommit_freivalds_exact_cheat_rate
+    {F : Type u} [Fld F] [DecidableEq F] [FinEnum F] {K w : Nat}
+    (adv : (Fin K → F) → (Fin K → Fin w → F) → (Fin w → F))
+    (X : Fin K → F) (W : Fin K → Fin w → F) :
+    (∀ γ : Fin w → F, dotVec (honestMatVec X W) γ = dotVec X (sparkProbe W γ)) ∧
+    (adv X W ≠ honestMatVec X W →
+      fibreCount (fun γ : Fin w → F => dotVec (adv X W) γ - dotVec X (sparkProbe W γ)) 0 * card F =
+        card (Fin w → F)) := by
+  refine ⟨dotVec_honestMatVec X W, fun hNe => ?_⟩
+  let y := adv X W
+  let hY := honestMatVec X W
+  let φ : (Fin w → F) → F := fun γ => dotVec y γ - dotVec X (sparkProbe W γ)
+  have hφ_eq : ∀ γ : Fin w → F, φ γ = fsum w (fun j => (y j - hY j) * γ j) := by
+    intro γ
+    dsimp only [φ, hY]
+    rw [← dotVec_honestMatVec X W γ]
+    unfold dotVec
+    have hsub : fsum w (fun j => y j * γ j) - fsum w (fun j => honestMatVec X W j * γ j) =
+        fsum w (fun j => y j * γ j + -1 * (honestMatVec X W j * γ j)) := by
+      have hneg : -fsum w (fun j => honestMatVec X W j * γ j) =
+          fsum w (fun j => -1 * (honestMatVec X W j * γ j)) := by
+        rw [← fsum_neg]; exact fsum_congr (fun j => by grind)
+      have : fsum w (fun j => y j * γ j) - fsum w (fun j => honestMatVec X W j * γ j) =
+          fsum w (fun j => y j * γ j) + -fsum w (fun j => honestMatVec X W j * γ j) := by grind
+      rw [this, hneg, ← fsum_add]
+    rw [hsub]
+    exact fsum_congr (fun j => by grind)
+  have hAdd : ∀ γ₁ γ₂ : Fin w → F, φ (γ₁ + γ₂) = φ γ₁ + φ γ₂ := by
+    intro γ₁ γ₂
+    rw [hφ_eq, hφ_eq, hφ_eq, ← fsum_add]
+    exact fsum_congr (fun j => by simp only [pi_add_apply]; grind)
+  have hex : ∃ j₀ : Fin w, y j₀ - hY j₀ ≠ 0 := by
+    apply Classical.byContradiction
+    intro hno
+    apply hNe
+    funext j
+    apply Fld.eq_of_sub_eq_zero
+    exact Classical.byContradiction (fun hj => hno ⟨j, hj⟩)
+  obtain ⟨j₀, hj₀⟩ := hex
+  have hSurj : ∀ b : F, ∃ γ : Fin w → F, φ γ = b := by
+    intro b
+    refine ⟨fun j => if j = j₀ then Fld.inv (y j₀ - hY j₀) * b else 0, ?_⟩
+    rw [hφ_eq]
+    rw [fsum_single _ j₀ (fun j hj => by simp [hj]; grind)]
+    simp only [↓reduceIte]
+    have hinv := Fld.mul_inv_cancel (y j₀ - hY j₀) hj₀
+    calc
+      (y j₀ - hY j₀) * (Fld.inv (y j₀ - hY j₀) * b)
+        = ((y j₀ - hY j₀) * Fld.inv (y j₀ - hY j₀)) * b := (Semiring.mul_assoc _ _ _).symm
+      _ = b := by rw [hinv, Semiring.one_mul]
+  exact (card_eq_fibre_mul φ hAdd hSurj).symm
+
+/-- **Theorem 6b (`coded_kn_relay_disjoint_recovery`).**
+    Models `DRGCODE1` (`onion/crates/dregg-onion/src/coded.rs`) over `N` `3`-hop relay-disjoint
+    circuits (`relayAt : Fin N → Fin 3 → RelayId` pairwise distinct across all `(circuit, hop)` pairs):
+    1. Any `faultyRelays` of cardinality `≤ N - K` corrupts or drops **at most `faultyRelays.length ≤ N - K`
+       circuits**, leaving `≥ K` intact circuits!
+    2. From any `K` surviving evaluations `y_surv j = DropletSwarm.eval (List.ofFn msg) (α_surv j)`
+       at distinct points `α_surv : Fin K → F`, `DropletSwarm.interpolate` recovers `msg`
+       **uniquely and identically** in `1` tick with `0` retries! -/
+theorem coded_kn_relay_disjoint_recovery
+    {F : Type u} [Fld F] [DecidableEq F] {RelayId : Type v} [DecidableEq RelayId]
+    {K N : Nat} (hKN : K ≤ N)
+    (relayAt : Fin N → Fin 3 → RelayId)
+    (hDisjoint : ∀ c₁ h₁ c₂ h₂, relayAt c₁ h₁ = relayAt c₂ h₂ → c₁ = c₂ ∧ h₁ = h₂)
+    (faultyRelays : List RelayId) (hFaults : faultyRelays.length ≤ N - K)
+    (msg : Fin K → F)
+    (α_surv : Fin K → F) (hα_inj : Function.Injective α_surv) :
+    let hit : Fin N → Bool := fun c =>
+      decide (relayAt c 0 ∈ faultyRelays ∨ relayAt c 1 ∈ faultyRelays ∨ relayAt c 2 ∈ faultyRelays)
+    let badCircuits := (List.finRange N).filter hit
+    let goodCircuits := (List.finRange N).filter (fun c => !hit c)
+    let y_surv : Fin K → F := fun j => DropletSwarm.eval (List.ofFn msg) (α_surv j)
+    let recovered : Fin K → F := fun t => DropletSwarm.coef (DropletSwarm.interpolate α_surv y_surv) t.val
+    badCircuits.length ≤ faultyRelays.length ∧
+    K ≤ goodCircuits.length ∧
+    recovered = msg := by
+  intro hit badCircuits goodCircuits y_surv recovered
+  let wit : Fin N → RelayId := fun c =>
+    if relayAt c 0 ∈ faultyRelays then relayAt c 0
+    else if relayAt c 1 ∈ faultyRelays then relayAt c 1
+    else relayAt c 2
+  have hwit_inj : Function.Injective wit := by
+    intro c₁ c₂ heq
+    dsimp only [wit] at heq
+    split at heq <;> split at heq
+    all_goals try exact (hDisjoint _ _ _ _ heq).1
+    all_goals (
+      split at heq
+      all_goals try exact (hDisjoint _ _ _ _ heq).1
+      all_goals (split at heq <;> exact (hDisjoint _ _ _ _ heq).1))
+  have hwit_sub : badCircuits.map wit ⊆ faultyRelays := by
+    intro r hr
+    rcases List.mem_map.mp hr with ⟨c, hc, rfl⟩
+    have hhit : relayAt c 0 ∈ faultyRelays ∨ relayAt c 1 ∈ faultyRelays ∨ relayAt c 2 ∈ faultyRelays :=
+      of_decide_eq_true (List.mem_filter.mp hc).2
+    dsimp only [wit]
+    rcases hhit with h0 | h1 | h2 <;> split <;> try assumption
+    all_goals (split <;> assumption)
+  have hMapNd : (badCircuits.map wit).Nodup :=
+    DropletSwarm.nodup_map_inj wit hwit_inj ((List.nodup_finRange N).filter _)
+  have hBadLe : badCircuits.length ≤ faultyRelays.length := by
+    simpa using List.Nodup.length_le_of_subset hMapNd hwit_sub
+  have hPart : badCircuits.length + goodCircuits.length = N := by
+    dsimp only [badCircuits, goodCircuits]
+    have hsum : ∀ xs : List (Fin N),
+        (xs.filter hit).length + (xs.filter (fun c => !hit c)).length = xs.length := by
+      intro xs; induction xs with
+      | nil => rfl
+      | cons x rest ih =>
+        simp only [List.filter_cons, List.length_cons]
+        cases hit x <;> simp_all <;> omega
+    rw [hsum, List.length_finRange]
+  have hGoodGe : K ≤ goodCircuits.length := by omega
+  have hListEq : List.ofFn recovered = List.ofFn msg := by
+    apply DropletSwarm.eq_of_agree ((List.finRange K).map α_surv)
+      (DropletSwarm.nodup_map_inj α_surv hα_inj (List.nodup_finRange K)) _ _
+      (by simp) (by simp)
+    intro s hs
+    obtain ⟨j, _, rfl⟩ := List.mem_map.mp hs
+    dsimp only [recovered]
+    rw [DropletSwarm.eval_ofFn_coef _ K _ (DropletSwarm.length_interpolate_le α_surv y_surv),
+        DropletSwarm.eval_interpolate hα_inj]
+  have hRecEq : recovered = msg := by
+    funext i
+    have := congrArg (fun l => l[i.val]?) hListEq
+    simpa [List.getElem?_ofFn] using this
+  exact ⟨hBadLe, hGoodGe, hRecEq⟩
+
+end PostCommitAndCodedOnion
 
 end DragonsBreath.PositiveCryptanalysis
