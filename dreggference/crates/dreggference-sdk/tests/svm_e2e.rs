@@ -2516,17 +2516,20 @@ fn bench_anon_pool_open_cus_for_baseline_comparison() {
 mod ed448_slash_e2e {
     use super::*;
     use dreggference_sdk::ed448_slash::{
-        fraud_digest, ix_finalize_ed448_fraud_slash, ix_finalize_node_id,
-        ix_open_ed448_fraud_slash, ix_register_operator_node_id, ix_step_ed448, node_id_pda,
-        pop_job_pda, register_node_id_args, signed_statement,
+        comp_fault_digest, ed448_job_pda, fraud_digest, ix_finalize_ed448_fraud_slash,
+        ix_finalize_node_id, ix_open_ed448_comp_fault_slash, ix_open_ed448_fraud_slash,
+        ix_register_operator_node_id, ix_step_ed448, node_id_pda, pop_job_pda,
+        register_node_id_args, signed_statement,
     };
-    use dreggference_sdk::ed448_slash::ed448_job_pda;
     use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
     use dreggference_wire::dregg_id::node::OperatorId;
     use dreggference_wire::dregg_id::slash::{FraudKind, FraudStatement};
     use dreggference_wire::dregg_id::x448::X448Secret;
     use dreggference_wire::ed448_slash::{
-        job, job_state, Ed448Job, OpenEd448FraudArgs, OperatorNodeIdentity,
+        blake3_1chunk_parts, build_droplet_freivalds_statement_and_witness,
+        build_fountain_scrape_statement_and_witness, comp_fault,
+        encode_droplet_signed_response_witness, job, job_state, purpose, shake256_32_parts,
+        Ed448Job, OpenEd448CompFaultArgs, OpenEd448FraudArgs, OperatorNodeIdentity,
     };
 
     /// Mainnet per-transaction compute ceiling; every transaction below requests exactly this.
@@ -2875,5 +2878,416 @@ mod ed448_slash_e2e {
         expect_custom(&f, DreggError::InvalidInstruction);
         // While the job is open the operator cannot withdraw (bond pinned).
         assert_eq!(bond(&env, &op.pubkey()).active_disputes, 1);
+    }
+
+    fn prove_comp_fault(
+        env: &mut TestEnv,
+        ch: &Challenger,
+        offender: &Address,
+        args: &OpenEd448CompFaultArgs,
+        log: &mut CuLog,
+    ) -> u8 {
+        let pid = env.program_id;
+        let digest = comp_fault_digest(args).unwrap();
+        let open_ix = ix_open_ed448_comp_fault_slash(&pid, &ch.kp.pubkey(), offender, args)
+            .expect("valid comp fault args");
+        let cu = send(env, open_ix, &ch.kp);
+        log.push(cu);
+        assert_eq!(bond(env, offender).active_disputes, 1, "bond pinned while job open");
+        let job_addr = ed448_job_pda(&pid, &ch.kp.pubkey(), &digest).0;
+        let h = job_header(env, &job_addr).expect("comp fault job created");
+        assert_eq!(h.purpose, purpose::COMPUTATIONAL_FAULT);
+        let state = crank(env, &job_addr, &ch.kp, log);
+        let treasury = env.treasury_dregg;
+        let cu = send(
+            env,
+            ix_finalize_ed448_fraud_slash(
+                &pid,
+                &ch.kp.pubkey(),
+                &ch.kp.pubkey(),
+                offender,
+                &digest,
+                &ch.dregg,
+                &treasury,
+                &dregg_mint_address(),
+            ),
+            &ch.kp,
+        );
+        log.push(cu);
+        assert!(env.svm.get_account(&job_addr).map_or(true, |a| a.data.is_empty()));
+        assert_eq!(bond(env, offender).active_disputes, 0, "pin released");
+        state
+    }
+
+    #[test]
+    fn ed448_single_lie_computational_fault_slashes_and_never_frames_honest_operator() {
+        let mut env = setup_env();
+        let pid = env.program_id;
+        let liar_op = env.operators[0].0.insecure_clone();
+        let honest_op = env.operators[1].0.insecure_clone();
+
+        let liar_sk = Ed448SigningKey::from_seed([0x31; 57]);
+        let honest_sk = Ed448SigningKey::from_seed([0x42; 57]);
+        let forged_sk = Ed448SigningKey::from_seed([0x53; 57]);
+        let pq_root = [0x6c; 32];
+        let liar_id = OperatorId::derive(&liar_sk.verifying_key(), &pq_root);
+        let honest_id = OperatorId::derive(&honest_sk.verifying_key(), &pq_root);
+
+        let mut reg_log = CuLog::new("comp_fault_register_ops");
+        assert_eq!(
+            register(&mut env, &liar_op, &liar_sk, &liar_sk, pq_root, &mut reg_log),
+            job_state::ACCEPTED
+        );
+        assert_eq!(
+            register(&mut env, &honest_op, &honest_sk, &honest_sk, pq_root, &mut reg_log),
+            job_state::ACCEPTED
+        );
+        reg_log.report();
+
+        let cfg_slash = |total: u64| total * DEFAULT_SLASH_BPS as u64 / 10_000;
+
+        // -------------------------------------------------------------------------------------
+        // A. CorruptDropletStrip Variant 1 (`DROPLET_FREIVALDS` M31 Fiat-Shamir Freivalds):
+        //    1) Honest operator's signed statement + ANY manipulated witness -> REJECTED (0 slash)
+        //    2) Lying operator's single corrupt strip -> ACCEPTED & slashes real $DREGG!
+        // -------------------------------------------------------------------------------------
+        let y_strip: Vec<u32> = (0..32u32).map(|i| (i * 100_003 + 17) % comp_fault::M31).collect();
+        let (honest_f_stmt, honest_f_wit, honest_eval) =
+            build_droplet_freivalds_statement_and_witness(
+                5, [0xA1; 32], 12, honest_id, [0xB2; 32], &y_strip, None,
+            )
+            .unwrap();
+        let (honest_f_bytes, honest_f_sig) = signed_statement(&honest_f_stmt, &honest_sk);
+        let honest_before = bond(&env, &honest_op.pubkey());
+
+        let ch_frame = new_challenger(&mut env);
+        // Unmodified witness against honest statement -> rejected at OPEN.
+        let mut tampered_wit = honest_f_wit.clone();
+        for flip_pos in [None, Some(9usize), Some(41), Some(45), Some(49), Some(honest_f_wit.len() - 1)] {
+            if let Some(p) = flip_pos {
+                tampered_wit[p] ^= 1;
+            }
+            let attempt = OpenEd448CompFaultArgs {
+                stmt: honest_f_bytes,
+                sig: honest_f_sig,
+                witness: tampered_wit.clone(),
+            };
+            let ix = ix_open_ed448_comp_fault_slash(&pid, &ch_frame.kp.pubkey(), &honest_op.pubkey(), &attempt)
+                .unwrap();
+            let err = send_err(&mut env, ix, &ch_frame.kp);
+            expect_custom(&err, DreggError::Ed448FraudInvalid);
+            if let Some(p) = flip_pos {
+                tampered_wit[p] ^= 1;
+            }
+        }
+        assert_eq!(bond(&env, &honest_op.pubkey()), honest_before, "0 $DREGG slashed on honest operator");
+        assert_eq!(token_balance(&env.svm, &ch_frame.dregg), 0);
+
+        // Now lying operator signs 1 corrupt Freivalds strip commitment (never equivocated!).
+        let corrupt_eval = (honest_eval + 1) % comp_fault::M31;
+        let (liar_f_stmt, liar_f_wit, _) = build_droplet_freivalds_statement_and_witness(
+            5, [0xA1; 32], 12, liar_id, [0xB2; 32], &y_strip, Some(corrupt_eval),
+        )
+        .unwrap();
+        let (liar_f_bytes, liar_f_sig) = signed_statement(&liar_f_stmt, &liar_sk);
+        let liar_f_args = OpenEd448CompFaultArgs {
+            stmt: liar_f_bytes,
+            sig: liar_f_sig,
+            witness: liar_f_wit,
+        };
+        let ch1 = new_challenger(&mut env);
+        let before1 = bond(&env, &liar_op.pubkey());
+        let treas_before1 = token_balance(&env.svm, &env.treasury_dregg);
+        let mut log1 = CuLog::new("comp_fault_droplet_freivalds_slash");
+        assert_eq!(
+            prove_comp_fault(&mut env, &ch1, &liar_op.pubkey(), &liar_f_args, &mut log1),
+            job_state::ACCEPTED
+        );
+        log1.report();
+        let slashed1 = cfg_slash(before1.bonded_amount + before1.unbonding_amount);
+        assert!(slashed1 > 0);
+        let after1 = bond(&env, &liar_op.pubkey());
+        assert_eq!(after1.bonded_amount, before1.bonded_amount - slashed1);
+        assert_eq!(after1.slashed_count, before1.slashed_count + 1);
+        assert_eq!(token_balance(&env.svm, &ch1.dregg), slashed1 / 2);
+        assert_eq!(
+            token_balance(&env.svm, &env.treasury_dregg),
+            treas_before1 + (slashed1 - slashed1 / 2)
+        );
+        let d1 = comp_fault_digest(&liar_f_args).unwrap();
+        let marker1 = env.svm.get_account(&opslash_pda(&pid, &liar_op.pubkey(), &d1)).unwrap();
+        assert_eq!(marker1.data[8], purpose::COMPUTATIONAL_FAULT);
+
+        // -------------------------------------------------------------------------------------
+        // B. CorruptDropletStrip Variant 2 (`DROPLET_SIGNED_RESPONSE` exact `dragons-breath`
+        //    SignedResponse / SlashCert SHAKE256 + BLAKE3 commitment):
+        //    1) Honest SignedResponse rejected for every cell & witness mutation.
+        //    2) Corrupt SignedResponse slashes $DREGG and blocks multi-column replay!
+        // -------------------------------------------------------------------------------------
+        let (rows, k, cols) = (2usize, 8usize, 4usize);
+        let query: Vec<u32> = (0..rows * k).map(|i| (i as u32 * 13 + 3) % comp_fault::M31).collect();
+        let strip: Vec<u32> = (0..k * cols).map(|i| (i as u32 * 29 + 7) % comp_fault::M31).collect();
+        let mut honest_vals = vec![0u32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut acc = 0u64;
+                for t in 0..k {
+                    acc += (query[r * k + t] as u64) * (strip[t * cols + c] as u64);
+                }
+                honest_vals[r * cols + c] = (acc % (comp_fault::M31 as u64)) as u32;
+            }
+        }
+        let mk_signed_resp_stmt = |task: u32, qid: u64, op_id: OperatorId, vals: &[u32]| -> FraudStatement {
+            let mut q_le = Vec::with_capacity(query.len() * 4);
+            query.iter().for_each(|v| q_le.extend_from_slice(&v.to_le_bytes()));
+            let mut s_le = Vec::with_capacity(strip.len() * 4);
+            strip.iter().for_each(|v| s_le.extend_from_slice(&v.to_le_bytes()));
+            let mut v_le = Vec::with_capacity(vals.len() * 4);
+            vals.iter().for_each(|v| v_le.extend_from_slice(&v.to_le_bytes()));
+            let ctx = shake256_32_parts(&[
+                b"dragons-breath/column-fountain/context/v1",
+                &qid.to_le_bytes(),
+                &(rows as u64).to_le_bytes(),
+                &(k as u64).to_le_bytes(),
+                &q_le,
+            ]);
+            let s_dig = blake3_1chunk_parts(&[
+                b"dragons-breath/column-fountain/strip/v1",
+                &(k as u64).to_le_bytes(),
+                &(cols as u64).to_le_bytes(),
+                &s_le,
+            ])
+            .unwrap();
+            let p_dig = blake3_1chunk_parts(&[
+                b"dragons-breath/column-fountain/response/v3",
+                &task.to_le_bytes(),
+                &ctx,
+                &s_dig,
+                &(rows as u32).to_le_bytes(),
+                &(cols as u32).to_le_bytes(),
+                &v_le,
+            ])
+            .unwrap();
+            FraudStatement {
+                kind: FraudKind::CorruptDropletStrip,
+                epoch: 5,
+                session_id: ctx,
+                round_or_step: task as u64,
+                accused_operator: op_id,
+                payload_digest: p_dig,
+            }
+        };
+
+        let honest_sr_stmt = mk_signed_resp_stmt(3, 99, honest_id, &honest_vals);
+        let (honest_sr_bytes, honest_sr_sig) = signed_statement(&honest_sr_stmt, &honest_sk);
+        for flat in 0..(rows * cols) as u32 {
+            let wit = encode_droplet_signed_response_witness(
+                99, rows as u16, k as u16, cols as u16, flat, &query, &strip, &honest_vals,
+            )
+            .unwrap();
+            let mut fake_vals = honest_vals.clone();
+            fake_vals[flat as usize] ^= 1;
+            let wit_fake = encode_droplet_signed_response_witness(
+                99, rows as u16, k as u16, cols as u16, flat, &query, &strip, &fake_vals,
+            )
+            .unwrap();
+            for candidate_wit in [wit, wit_fake] {
+                let attempt = OpenEd448CompFaultArgs {
+                    stmt: honest_sr_bytes,
+                    sig: honest_sr_sig,
+                    witness: candidate_wit,
+                };
+                let ix = ix_open_ed448_comp_fault_slash(
+                    &pid, &ch_frame.kp.pubkey(), &honest_op.pubkey(), &attempt,
+                )
+                .unwrap();
+                let err = send_err(&mut env, ix, &ch_frame.kp);
+                expect_custom(&err, DreggError::Ed448FraudInvalid);
+            }
+        }
+        assert_eq!(bond(&env, &honest_op.pubkey()), honest_before);
+
+        // Lying SignedResponse with two corrupted cells (flat=2 and flat=5): slashes once,
+        // and replay at flat=5 is rejected with ReceiptAlreadySlashed!
+        let mut corrupt_vals = honest_vals.clone();
+        corrupt_vals[2] = (corrupt_vals[2] + 1) % comp_fault::M31;
+        corrupt_vals[5] = (corrupt_vals[5] + 2) % comp_fault::M31;
+        let liar_sr_stmt = mk_signed_resp_stmt(4, 99, liar_id, &corrupt_vals);
+        let (liar_sr_bytes, liar_sr_sig) = signed_statement(&liar_sr_stmt, &liar_sk);
+        let liar_sr_args = OpenEd448CompFaultArgs {
+            stmt: liar_sr_bytes,
+            sig: liar_sr_sig,
+            witness: encode_droplet_signed_response_witness(
+                99, rows as u16, k as u16, cols as u16, 2, &query, &strip, &corrupt_vals,
+            )
+            .unwrap(),
+        };
+        let ch2 = new_challenger(&mut env);
+        let before2 = bond(&env, &liar_op.pubkey());
+        let mut log2 = CuLog::new("comp_fault_droplet_signed_response_slash");
+        assert_eq!(
+            prove_comp_fault(&mut env, &ch2, &liar_op.pubkey(), &liar_sr_args, &mut log2),
+            job_state::ACCEPTED
+        );
+        log2.report();
+        assert!(bond(&env, &liar_op.pubkey()).bonded_amount < before2.bonded_amount);
+
+        let replay_other_col = OpenEd448CompFaultArgs {
+            stmt: liar_sr_bytes,
+            sig: liar_sr_sig,
+            witness: encode_droplet_signed_response_witness(
+                99, rows as u16, k as u16, cols as u16, 5, &query, &strip, &corrupt_vals,
+            )
+            .unwrap(),
+        };
+        let replay_err = send_err(
+            &mut env,
+            ix_open_ed448_comp_fault_slash(&pid, &ch2.kp.pubkey(), &liar_op.pubkey(), &replay_other_col)
+                .unwrap(),
+            &ch2.kp,
+        );
+        expect_custom(&replay_err, DreggError::ReceiptAlreadySlashed);
+
+        // -------------------------------------------------------------------------------------
+        // C. OffCodewordShare / ForgedKingRoot Variant 3 (`FOUNTAIN_SCRAPE_PARITY` M61 SCRAPE
+        //    dual-parity over Merkle-authenticated d+2 evaluation points, depth = 3):
+        //    1) Honest degree-2 M61 codeword rejected under all witness/degree manipulations.
+        //    2) Off-codeword M61 commitment slashes $DREGG and blocks subset replay!
+        //    3) Forged Ed448 signature over faulty statement cranks to REJECTED (0 slash)!
+        // -------------------------------------------------------------------------------------
+        let m61 = comp_fault::M61;
+        let eval_poly_m61 = |x: u64| -> u64 {
+            // P(x) = 19 + 41*x + 73*x^2 mod M61
+            let x2 = ((x as u128 * x as u128) % m61 as u128) as u64;
+            ((19u128 + 41u128 * x as u128 + 73u128 * x2 as u128) % m61 as u128) as u64
+        };
+        let honest_codeword: Vec<(u64, u64)> = (1..=7u64).map(|x| (x, eval_poly_m61(x))).collect();
+        let (honest_sc_stmt, mut honest_sc_wit) = build_fountain_scrape_statement_and_witness(
+            FraudKind::ForgedKingRoot,
+            5,
+            [0xC3; 32],
+            21,
+            honest_id,
+            2,
+            3,
+            [0xD4; 32],
+            &honest_codeword,
+            &[0, 2, 4, 6],
+        )
+        .unwrap();
+        let (honest_sc_bytes, honest_sc_sig) = signed_statement(&honest_sc_stmt, &honest_sk);
+        for mut_idx in [None, Some(9usize), Some(45), Some(55), Some(80)] {
+            if let Some(p) = mut_idx {
+                honest_sc_wit[p] ^= 1;
+            }
+            let attempt = OpenEd448CompFaultArgs {
+                stmt: honest_sc_bytes,
+                sig: honest_sc_sig,
+                witness: honest_sc_wit.clone(),
+            };
+            let err = send_err(
+                &mut env,
+                ix_open_ed448_comp_fault_slash(&pid, &ch_frame.kp.pubkey(), &honest_op.pubkey(), &attempt)
+                    .unwrap(),
+                &ch_frame.kp,
+            );
+            expect_custom(&err, DreggError::Ed448FraudInvalid);
+            if let Some(p) = mut_idx {
+                honest_sc_wit[p] ^= 1;
+            }
+        }
+        assert_eq!(bond(&env, &honest_op.pubkey()), honest_before, "honest fountain holder untouched");
+
+        // Forged signature over a faulty SCRAPE statement against honest_op -> cranks to REJECTED (0 slash)!
+        let mut bad_for_honest = honest_codeword.clone();
+        bad_for_honest[2].1 = (bad_for_honest[2].1 + 1) % m61;
+        let (forged_sc_stmt, forged_sc_wit) = build_fountain_scrape_statement_and_witness(
+            FraudKind::OffCodewordShare,
+            5,
+            [0xC3; 32],
+            22,
+            honest_id,
+            2,
+            3,
+            [0xD4; 32],
+            &bad_for_honest,
+            &[0, 1, 2, 3],
+        )
+        .unwrap();
+        let (forged_sc_bytes, forged_sc_sig) = signed_statement(&forged_sc_stmt, &forged_sk);
+        let forged_args = OpenEd448CompFaultArgs {
+            stmt: forged_sc_bytes,
+            sig: forged_sc_sig,
+            witness: forged_sc_wit,
+        };
+        let mut forged_log = CuLog::new("comp_fault_forged_sig_rejected");
+        assert_eq!(
+            prove_comp_fault(&mut env, &ch_frame, &honest_op.pubkey(), &forged_args, &mut forged_log),
+            job_state::REJECTED
+        );
+        forged_log.report();
+        assert_eq!(bond(&env, &honest_op.pubkey()), honest_before, "forged sig slashes 0 $DREGG");
+        assert_eq!(token_balance(&env.svm, &ch_frame.dregg), 0);
+
+        // Lying operator signs 1 off-codeword M61 Merkle commitment -> slashes real $DREGG!
+        let mut liar_codeword = honest_codeword;
+        liar_codeword[4].1 = (liar_codeword[4].1 + 9) % m61;
+        let (liar_sc_stmt, liar_sc_wit_a) = build_fountain_scrape_statement_and_witness(
+            FraudKind::OffCodewordShare,
+            5,
+            [0xC3; 32],
+            25,
+            liar_id,
+            2,
+            3,
+            [0xD4; 32],
+            &liar_codeword,
+            &[0, 2, 4, 6],
+        )
+        .unwrap();
+        let (_, liar_sc_wit_b) = build_fountain_scrape_statement_and_witness(
+            FraudKind::OffCodewordShare,
+            5,
+            [0xC3; 32],
+            25,
+            liar_id,
+            2,
+            3,
+            [0xD4; 32],
+            &liar_codeword,
+            &[1, 3, 4, 5],
+        )
+        .unwrap();
+        let (liar_sc_bytes, liar_sc_sig) = signed_statement(&liar_sc_stmt, &liar_sk);
+        let liar_sc_args = OpenEd448CompFaultArgs {
+            stmt: liar_sc_bytes,
+            sig: liar_sc_sig,
+            witness: liar_sc_wit_a,
+        };
+        let ch3 = new_challenger(&mut env);
+        let before3 = bond(&env, &liar_op.pubkey());
+        let mut log3 = CuLog::new("comp_fault_fountain_scrape_merkle_slash");
+        assert_eq!(
+            prove_comp_fault(&mut env, &ch3, &liar_op.pubkey(), &liar_sc_args, &mut log3),
+            job_state::ACCEPTED
+        );
+        log3.report();
+        let slashed3 = cfg_slash(before3.bonded_amount + before3.unbonding_amount);
+        assert_eq!(bond(&env, &liar_op.pubkey()).bonded_amount, before3.bonded_amount - slashed3);
+        assert_eq!(token_balance(&env.svm, &ch3.dregg), slashed3 / 2);
+
+        // Replaying with a different d+2 subset [1, 3, 4, 5] for the same statement -> refused!
+        let subset_replay = OpenEd448CompFaultArgs {
+            stmt: liar_sc_bytes,
+            sig: liar_sc_sig,
+            witness: liar_sc_wit_b,
+        };
+        let subset_err = send_err(
+            &mut env,
+            ix_open_ed448_comp_fault_slash(&pid, &ch3.kp.pubkey(), &liar_op.pubkey(), &subset_replay)
+                .unwrap(),
+            &ch3.kp,
+        );
+        expect_custom(&subset_err, DreggError::ReceiptAlreadySlashed);
     }
 }

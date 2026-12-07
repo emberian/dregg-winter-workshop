@@ -11,19 +11,24 @@
 //! 1. `REGISTER_OPERATOR_NODE_ID` (bonded operator signs): creates `OperatorNodeIdentity`
 //!    (`verified = 0`) and a proof-of-possession job over [`pop_message`].
 //! 2. `STEP_ED448_FRAUD_SLASH` (anyone): advances any job's cursor.
-//! 3. `FINALIZE_ED448_FRAUD_SLASH`: for a PoP job sets `verified = 1`; for a fraud job, if both
-//!    statement signatures verified, records the `opslash` replay marker and slashes the
+//! 3. `FINALIZE_ED448_FRAUD_SLASH`: for a PoP job sets `verified = 1`; for a fraud job, if all
+//!    required statement signatures verified, records the `opslash` replay marker and slashes the
 //!    operator's `$DREGG` bond to challenger + treasury. The job PDA is closed in every outcome.
 //!
-//! The only on-chain conviction is equivocation: two `FraudStatement`s signed by the operator
-//! for the same `(kind, epoch, session_id, round_or_step, accused_operator)` slot with different
-//! `payload_digest`s. A lone accused-signed statement is not evidence of fraud here, because
-//! honest nodes sign `FraudStatement`-shaped commitments routinely (quorum shard replies, worker
-//! stream commitments); whether such a commitment is wrong needs protocol-specific evidence
-//! that is checked off-chain (or by a dedicated court), not by its signature alone.
+//! Two classes of on-chain fraud conviction are supported, both with **zero honest-operator framing
+//! risk** (no challenger choice of witness bytes can ever convict an honest operator's signed
+//! `FraudStatement`):
+//! - [`purpose::COMPUTATIONAL_FAULT`] (`2`): a single accused-signed `FraudStatement` accompanied
+//!   by a compact (`<= 600 B`), self-verifying mathematical fault witness (`DRGCFLT1`) bound via
+//!   collision-resistant `BLAKE3` / `SHAKE256` directly to `stmt.payload_digest`, proving that the
+//!   operator's own signed commitment violates its algebraic invariant (`CorruptDropletStrip` over
+//!   `F_{M31}` or `OffCodewordShare` / `ForgedKingRoot` `SCRAPE` dual-parity over `F_{M61}`).
+//! - [`purpose::EQUIVOCATION`] (`3`): two `FraudStatement`s signed by the operator for the same
+//!   `(kind, epoch, session_id, round_or_step, accused_operator)` slot with different
+//!   `payload_digest`s.
 
 use dregg_id::ed448::{ED448_VERIFY_CURSOR_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN};
-use dregg_id::slash::FraudStatement;
+use dregg_id::slash::{FraudKind, FraudStatement};
 use dregg_id::x448::X448_LEN;
 
 /// `[SEED_NODE_ID, operator]`: the operator's on-chain `Ed448` / `X448` / PQ identity.
@@ -60,6 +65,8 @@ pub mod ix {
 pub mod purpose {
     /// Registration proof of possession of `ed448_pk`.
     pub const POP: u8 = 1;
+    /// Single accused-signed `FraudStatement` + verified mathematical fault witness (`DRGCFLT1`).
+    pub const COMPUTATIONAL_FAULT: u8 = 2;
     /// Two conflicting accused-signed `FraudStatement`s (equivocation).
     pub const EQUIVOCATION: u8 = 3;
 }
@@ -119,6 +126,17 @@ pub fn equivocation_fraud_digest(
         &stmt.round_or_step.to_le_bytes(),
         &stmt.accused_operator.0,
     ])
+}
+
+/// Replay digest for a single-signature computational fault: binds the canonical `FraudStatement`
+/// (`kind, epoch, session_id, round_or_step, accused_operator, payload_digest`) so one faulty
+/// statement can be slashed at most once even if multiple coordinates/subsets are corrupt.
+pub fn computational_fraud_digest(
+    sha256: impl Fn(&[&[u8]]) -> [u8; 32],
+    stmt: &FraudStatement,
+) -> [u8; 32] {
+    let raw = stmt.to_bytes();
+    sha256(&[b"DRGED448SLASH/C", &raw])
 }
 
 /// On-chain operator identity (`[SEED_NODE_ID, operator]`, disc `DRGNDID1`).
@@ -228,7 +246,7 @@ impl Ed448Job {
         };
         if !matches!(
             h.purpose,
-            purpose::POP | purpose::EQUIVOCATION
+            purpose::POP | purpose::COMPUTATIONAL_FAULT | purpose::EQUIVOCATION
         ) {
             return None;
         }
@@ -342,9 +360,1118 @@ impl OpenEd448FraudArgs {
     }
 }
 
+/// Magic header of a compact on-chain computational fault witness (`b"DRGCFLT1"`).
+pub const COMP_FAULT_MAGIC: [u8; 8] = *b"DRGCFLT1";
+/// Maximum byte length of a `DRGCFLT1` computational fault witness (`600 B`), keeping
+/// `1 + SIGNED_STATEMENT_LEN + witness.len() <= 836 B` well inside Solana's `1,232 B` packet MTU.
+pub const MAX_COMP_FAULT_WITNESS_LEN: usize = 600;
+
+/// On-chain computational fault witness variants (`DRGCFLT1`).
+pub mod comp_fault {
+    /// `CorruptDropletStrip`: `M31` Post-Commit Fiat-Shamir Freivalds strip fault (`variant = 1`).
+    pub const DROPLET_FREIVALDS: u8 = 1;
+    /// `CorruptDropletStrip`: direct `dragons-breath` `SignedResponse` / `SlashCert` fault (`variant = 2`).
+    pub const DROPLET_SIGNED_RESPONSE: u8 = 2;
+    /// `OffCodewordShare` | `ForgedKingRoot`: `M61` `SCRAPE` dual-parity fault (`variant = 3`).
+    pub const FOUNTAIN_SCRAPE_PARITY: u8 = 3;
+
+    /// Mersenne-31 prime `2^31 - 1`.
+    pub const M31: u32 = (1u32 << 31) - 1;
+    /// Mersenne-61 prime `2^61 - 1`.
+    pub const M61: u64 = (1u64 << 61) - 1;
+    /// Maximum inline `M31` strip length in `DROPLET_FREIVALDS` (`136` elements = `544 B`).
+    pub const MAX_DROPLET_STRIP_LEN: usize = 136;
+    /// Maximum `SCRAPE` evaluation points (`d + 2 <= 32`).
+    pub const MAX_SCRAPE_POINTS: usize = 32;
+    /// Maximum Merkle tree depth for subset-opened `SCRAPE` shares (`depth <= 4`).
+    pub const MAX_SCRAPE_TREE_DEPTH: usize = 4;
+}
+
+/// Decoded `OPEN_ED448_FRAUD_SLASH` instruction body: either a 2-signature equivocation pair
+/// (`stmt_b` begins with `DRGSLSH1`) or a 1-signature computational fault (`witness` begins with
+/// `DRGCFLT1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenFraudPayload<'a> {
+    Equivocation(OpenEd448FraudArgs),
+    ComputationalFault {
+        stmt: [u8; FraudStatement::WIRE_LEN],
+        sig: [u8; SIGNATURE_LEN],
+        witness: &'a [u8],
+    },
+}
+
+impl<'a> OpenFraudPayload<'a> {
+    pub fn decode(body: &'a [u8]) -> Option<Self> {
+        if body.len() < SIGNED_STATEMENT_LEN + 8 {
+            return None;
+        }
+        let tag = &body[SIGNED_STATEMENT_LEN..SIGNED_STATEMENT_LEN + 8];
+        if tag == &FraudStatement::MAGIC {
+            OpenEd448FraudArgs::decode(body).map(Self::Equivocation)
+        } else if tag == &COMP_FAULT_MAGIC {
+            let witness = &body[SIGNED_STATEMENT_LEN..];
+            if witness.len() < 9 || witness.len() > MAX_COMP_FAULT_WITNESS_LEN {
+                return None;
+            }
+            let w = FraudStatement::WIRE_LEN;
+            let mut stmt = [0u8; FraudStatement::WIRE_LEN];
+            let mut sig = [0u8; SIGNATURE_LEN];
+            stmt.copy_from_slice(&body[..w]);
+            sig.copy_from_slice(&body[w..SIGNED_STATEMENT_LEN]);
+            Some(Self::ComputationalFault { stmt, sig, witness })
+        } else {
+            None
+        }
+    }
+}
+
+/// Owned host-side `OPEN_ED448_FRAUD_SLASH` arguments for `purpose::COMPUTATIONAL_FAULT`.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenEd448CompFaultArgs {
+    pub stmt: [u8; FraudStatement::WIRE_LEN],
+    pub sig: [u8; SIGNATURE_LEN],
+    pub witness: alloc::vec::Vec<u8>,
+}
+
+#[cfg(feature = "alloc")]
+impl OpenEd448CompFaultArgs {
+    pub fn encode_bytes(&self) -> Option<alloc::vec::Vec<u8>> {
+        if self.witness.len() < 9
+            || self.witness.len() > MAX_COMP_FAULT_WITNESS_LEN
+            || self.witness[..8] != COMP_FAULT_MAGIC
+        {
+            return None;
+        }
+        let mut out = alloc::vec::Vec::with_capacity(1 + SIGNED_STATEMENT_LEN + self.witness.len());
+        out.push(ix::OPEN_ED448_FRAUD_SLASH);
+        out.extend_from_slice(&self.stmt);
+        out.extend_from_slice(&self.sig);
+        out.extend_from_slice(&self.witness);
+        Some(out)
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Zero-alloc, tiny-stack (`< 400 B` frame) cryptographic primitives & fault verifiers
+// -----------------------------------------------------------------------------------------------
+
+#[inline(always)]
+fn m31_add(a: u32, b: u32) -> u32 {
+    let s = a + b;
+    let s = (s & comp_fault::M31) + (s >> 31);
+    if s >= comp_fault::M31 {
+        s - comp_fault::M31
+    } else {
+        s
+    }
+}
+
+#[inline(always)]
+fn m31_mul(a: u32, b: u32) -> u32 {
+    let p = (a as u64) * (b as u64);
+    let r = ((p & (comp_fault::M31 as u64)) + (p >> 31)) as u32;
+    let r = (r & comp_fault::M31) + (r >> 31);
+    if r >= comp_fault::M31 {
+        r - comp_fault::M31
+    } else {
+        r
+    }
+}
+
+#[inline(always)]
+fn m61_add(a: u64, b: u64) -> u64 {
+    let s = a + b;
+    let s = (s & comp_fault::M61) + (s >> 61);
+    if s >= comp_fault::M61 {
+        s - comp_fault::M61
+    } else {
+        s
+    }
+}
+
+#[inline(always)]
+fn m61_sub(a: u64, b: u64) -> u64 {
+    if a >= b {
+        a - b
+    } else {
+        comp_fault::M61 - (b - a)
+    }
+}
+
+#[inline(always)]
+fn m61_mul(a: u64, b: u64) -> u64 {
+    let p = (a as u128) * (b as u128);
+    let r = ((p & (comp_fault::M61 as u128)) + (p >> 61)) as u64;
+    let r = (r & comp_fault::M61) + (r >> 61);
+    if r >= comp_fault::M61 {
+        r - comp_fault::M61
+    } else {
+        r
+    }
+}
+
+#[cfg_attr(target_os = "solana", inline(never))]
+fn m61_inv(mut base: u64) -> u64 {
+    if base == 0 || base >= comp_fault::M61 {
+        return 0;
+    }
+    let mut exp = comp_fault::M61 - 2;
+    let mut acc = 1u64;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = m61_mul(acc, base);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = m61_mul(base, base);
+        }
+    }
+    acc
+}
+
+const B3_IV: [u32; 8] = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+];
+const B3_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const B3_CHUNK_START: u32 = 1 << 0;
+const B3_CHUNK_END: u32 = 1 << 1;
+const B3_ROOT: u32 = 1 << 3;
+
+#[inline(always)]
+fn b3_g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(mx);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(12);
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(my);
+    v[d] = (v[d] ^ v[a]).rotate_right(8);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(7);
+}
+
+#[cfg_attr(target_os = "solana", inline(never))]
+fn b3_compress(cv: &mut [u32; 8], block: &[u8; 64], block_len: u32, flags: u32) {
+    let mut m = [0u32; 16];
+    let mut i = 0;
+    while i < 16 {
+        let o = i * 4;
+        m[i] = u32::from_le_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
+        i += 1;
+    }
+    let mut v = [
+        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
+        0, 0, block_len, flags,
+    ];
+    let mut r = 0;
+    while r < 7 {
+        b3_g(&mut v, 0, 4, 8, 12, m[0], m[1]);
+        b3_g(&mut v, 1, 5, 9, 13, m[2], m[3]);
+        b3_g(&mut v, 2, 6, 10, 14, m[4], m[5]);
+        b3_g(&mut v, 3, 7, 11, 15, m[6], m[7]);
+        b3_g(&mut v, 0, 5, 10, 15, m[8], m[9]);
+        b3_g(&mut v, 1, 6, 11, 12, m[10], m[11]);
+        b3_g(&mut v, 2, 7, 8, 13, m[12], m[13]);
+        b3_g(&mut v, 3, 4, 9, 14, m[14], m[15]);
+        if r < 6 {
+            let prev = m;
+            let mut k = 0;
+            while k < 16 {
+                m[k] = prev[B3_PERM[k]];
+                k += 1;
+            }
+        }
+        r += 1;
+    }
+    let mut j = 0;
+    while j < 8 {
+        cv[j] = v[j] ^ v[j + 8];
+        j += 1;
+    }
+}
+
+/// Exact zero-alloc single-chunk (`<= 1,024 B`) `BLAKE3` hash over `parts`, avoiding the `1,912 B`
+/// `blake3::Hasher` Merkle stack on SBPFv3 (`< 200 B` stack frame). Returns `None` if total input
+/// exceeds one `1,024 B` BLAKE3 chunk.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn blake3_1chunk_parts(parts: &[&[u8]]) -> Option<[u8; 32]> {
+    let mut total = 0usize;
+    let mut pi = 0usize;
+    while pi < parts.len() {
+        total = total.checked_add(parts[pi].len())?;
+        pi += 1;
+    }
+    if total > 1024 {
+        return None;
+    }
+    let mut cv = B3_IV;
+    let mut block = [0u8; 64];
+    let mut block_len = 0usize;
+    let mut blocks_compressed = 0u32;
+
+    for part in parts {
+        for &byte in *part {
+            if block_len == 64 {
+                let flags = if blocks_compressed == 0 { B3_CHUNK_START } else { 0 };
+                b3_compress(&mut cv, &block, 64, flags);
+                blocks_compressed += 1;
+                block = [0u8; 64];
+                block_len = 0;
+            }
+            block[block_len] = byte;
+            block_len += 1;
+        }
+    }
+
+    let final_flags = (if blocks_compressed == 0 { B3_CHUNK_START } else { 0 })
+        | B3_CHUNK_END
+        | B3_ROOT;
+    b3_compress(&mut cv, &block, block_len as u32, final_flags);
+
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&cv[i].to_le_bytes());
+        i += 1;
+    }
+    Some(out)
+}
+
+const KECCAK_RC: [u64; 24] = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+];
+const KECCAK_ROT: [u32; 24] = [
+    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14,
+    27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+];
+const KECCAK_PI: [usize; 24] = [
+    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
+    15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+];
+
+#[cfg_attr(target_os = "solana", inline(never))]
+fn keccak_f1600(st: &mut [u64; 25]) {
+    for &rc in &KECCAK_RC {
+        let mut c = [0u64; 5];
+        for x in 0..5 {
+            c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+        }
+        for x in 0..5 {
+            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+            for y in 0..5 {
+                st[x + 5 * y] ^= d;
+            }
+        }
+        let mut cur = st[1];
+        for i in 0..24 {
+            let j = KECCAK_PI[i];
+            let tmp = st[j];
+            st[j] = cur.rotate_left(KECCAK_ROT[i]);
+            cur = tmp;
+        }
+        for y in 0..5 {
+            let b = [st[5 * y], st[5 * y + 1], st[5 * y + 2], st[5 * y + 3], st[5 * y + 4]];
+            for x in 0..5 {
+                st[5 * y + x] = b[x] ^ ((!b[(x + 1) % 5]) & b[(x + 2) % 5]);
+            }
+        }
+        st[0] ^= rc;
+    }
+}
+
+/// Zero-alloc FIPS 202 `SHAKE256` (`32 B` output) matching `sha3::Shake256` in `dragons-breath`.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn shake256_32_parts(parts: &[&[u8]]) -> [u8; 32] {
+    const RATE: usize = 136;
+    let mut st = [0u64; 25];
+    let mut buf = [0u8; RATE];
+    let mut pos = 0usize;
+    for part in parts {
+        for &b in *part {
+            buf[pos] = b;
+            pos += 1;
+            if pos == RATE {
+                for i in 0..17 {
+                    let o = i * 8;
+                    st[i] ^= u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+                }
+                keccak_f1600(&mut st);
+                buf = [0u8; RATE];
+                pos = 0;
+            }
+        }
+    }
+    buf[pos] ^= 0x1F;
+    buf[RATE - 1] ^= 0x80;
+    for i in 0..17 {
+        let o = i * 8;
+        st[i] ^= u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+    }
+    keccak_f1600(&mut st);
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&st[i].to_le_bytes());
+    }
+    out
+}
+
+/// Deterministic nonzero `M31` Fiat-Shamir challenge scalar `gamma_i in 1..M31` derived from
+/// `commitment_header`.
+#[inline]
+pub fn droplet_freivalds_gamma_at(commitment_header: &[u8; 32], idx: u32) -> u32 {
+    let blk = (idx / 4).to_le_bytes();
+    let digest = blake3_1chunk_parts(&[b"DRGCFLT1/M31/GAMMA/v1", commitment_header, &blk])
+        .expect("fixed <= 64B");
+    let lane = ((idx % 4) as usize) * 8;
+    let word = u64::from_le_bytes(digest[lane..lane + 8].try_into().unwrap());
+    1 + (word % u64::from(comp_fault::M31 - 1)) as u32
+}
+
+fn check_canonical_m31_slice(bytes: &[u8], count: usize) -> bool {
+    if bytes.len() != count.saturating_mul(4) {
+        return false;
+    }
+    let mut o = 0usize;
+    while o < bytes.len() {
+        let v = u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        if v >= comp_fault::M31 {
+            return false;
+        }
+        o += 4;
+    }
+    true
+}
+
+#[inline]
+fn read_u32_at(bytes: &[u8], idx: usize) -> u32 {
+    let o = idx * 4;
+    u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+}
+
+/// Variant `1` (`DROPLET_FREIVALDS`): verifies `stmt.kind == CorruptDropletStrip`, recomputes
+/// `strip_values_digest -> commitment_header -> stmt.payload_digest` over `y_strip`, derives
+/// Fiat-Shamir `gamma` from `commitment_header`, and requires `<gamma, y_strip> != spark_hint_eval`
+/// in `F_{M31}`. Because `y_strip` is committed inside `commitment_header` and `spark_hint_eval` is
+/// committed inside `stmt.payload_digest`, no challenger witness choice can frame an honest strip.
+#[cfg_attr(target_os = "solana", inline(never))]
+fn verify_droplet_freivalds(stmt: &FraudStatement, body: &[u8]) -> bool {
+    if stmt.kind != FraudKind::CorruptDropletStrip || body.len() < 40 {
+        return false;
+    }
+    let session_context = &body[..32];
+    let spark_hint_eval = u32::from_le_bytes([body[32], body[33], body[34], body[35]]);
+    let strip_len = u32::from_le_bytes([body[36], body[37], body[38], body[39]]) as usize;
+    let y_bytes = &body[40..];
+    if spark_hint_eval >= comp_fault::M31
+        || strip_len == 0
+        || strip_len > comp_fault::MAX_DROPLET_STRIP_LEN
+        || !check_canonical_m31_slice(y_bytes, strip_len)
+    {
+        return false;
+    }
+    let len_le = (strip_len as u32).to_le_bytes();
+    let Some(strip_values_digest) =
+        blake3_1chunk_parts(&[b"DRGCFLT1/M31/STRIP_VALUES/v1", &len_le, y_bytes])
+    else {
+        return false;
+    };
+    let round_le = stmt.round_or_step.to_le_bytes();
+    let Some(commitment_header) = blake3_1chunk_parts(&[
+        b"DRGCFLT1/M31/COMMIT_HDR/v1",
+        &stmt.session_id,
+        &round_le,
+        session_context,
+        &strip_values_digest,
+    ]) else {
+        return false;
+    };
+    let eval_le = spark_hint_eval.to_le_bytes();
+    let Some(expected_payload) = blake3_1chunk_parts(&[
+        b"DRGCFLT1/M31/PAYLOAD/v1",
+        &commitment_header,
+        &eval_le,
+        &len_le,
+    ]) else {
+        return false;
+    };
+    if expected_payload != stmt.payload_digest {
+        return false;
+    }
+
+    let mut acc = 0u32;
+    let mut blk_digest = [0u8; 32];
+    let mut i = 0usize;
+    while i < strip_len {
+        if (i & 3) == 0 {
+            let blk = ((i / 4) as u32).to_le_bytes();
+            let Some(d) = blake3_1chunk_parts(&[b"DRGCFLT1/M31/GAMMA/v1", &commitment_header, &blk])
+            else {
+                return false;
+            };
+            blk_digest = d;
+        }
+        let lane = (i & 3) * 8;
+        let word = u64::from_le_bytes(blk_digest[lane..lane + 8].try_into().unwrap());
+        let gamma_i = 1 + (word % u64::from(comp_fault::M31 - 1)) as u32;
+        acc = m31_add(acc, m31_mul(gamma_i, read_u32_at(y_bytes, i)));
+        i += 1;
+    }
+    acc != spark_hint_eval
+}
+
+/// Variant `2` (`DROPLET_SIGNED_RESPONSE`): verifies a `dragons-breath` `SignedResponse` /
+/// `SlashCert` directly against `stmt.payload_digest` (`query_context` via `SHAKE256` +
+/// `strip_digest` via `BLAKE3` + `response/v3` via `BLAKE3`) and convicts iff
+/// `values[bad_flat] != (query * strip)[bad_flat] mod M31`.
+#[cfg_attr(target_os = "solana", inline(never))]
+fn verify_droplet_signed_response(stmt: &FraudStatement, body: &[u8]) -> bool {
+    if stmt.kind != FraudKind::CorruptDropletStrip
+        || stmt.round_or_step >= u64::from(comp_fault::M31 - 1)
+        || body.len() < 18
+    {
+        return false;
+    }
+    let query_id = u64::from_le_bytes(body[..8].try_into().unwrap());
+    let rows = u16::from_le_bytes([body[8], body[9]]) as usize;
+    let k = u16::from_le_bytes([body[10], body[11]]) as usize;
+    let cols = u16::from_le_bytes([body[12], body[13]]) as usize;
+    let bad_flat = u32::from_le_bytes([body[14], body[15], body[16], body[17]]) as usize;
+    if rows == 0 || k == 0 || cols == 0 {
+        return false;
+    }
+    let Some(q_len) = rows.checked_mul(k) else { return false };
+    let Some(s_len) = k.checked_mul(cols) else { return false };
+    let Some(v_len) = rows.checked_mul(cols) else { return false };
+    if bad_flat >= v_len {
+        return false;
+    }
+    let q_bytes_len = q_len.saturating_mul(4);
+    let s_bytes_len = s_len.saturating_mul(4);
+    let v_bytes_len = v_len.saturating_mul(4);
+    let Some(total_mat_bytes) = q_bytes_len.checked_add(s_bytes_len).and_then(|x| x.checked_add(v_bytes_len)) else {
+        return false;
+    };
+    let tail = &body[18..];
+    if tail.len() != total_mat_bytes {
+        return false;
+    }
+    let q_bytes = &tail[..q_bytes_len];
+    let s_bytes = &tail[q_bytes_len..q_bytes_len + s_bytes_len];
+    let v_bytes = &tail[q_bytes_len + s_bytes_len..];
+    if !check_canonical_m31_slice(q_bytes, q_len)
+        || !check_canonical_m31_slice(s_bytes, s_len)
+        || !check_canonical_m31_slice(v_bytes, v_len)
+    {
+        return false;
+    }
+
+    let id_le = query_id.to_le_bytes();
+    let rows_u64 = (rows as u64).to_le_bytes();
+    let k_u64 = (k as u64).to_le_bytes();
+    let cols_u64 = (cols as u64).to_le_bytes();
+    let context = shake256_32_parts(&[
+        b"dragons-breath/column-fountain/context/v1",
+        &id_le,
+        &rows_u64,
+        &k_u64,
+        q_bytes,
+    ]);
+    let Some(strip_dig) = blake3_1chunk_parts(&[
+        b"dragons-breath/column-fountain/strip/v1",
+        &k_u64,
+        &cols_u64,
+        s_bytes,
+    ]) else {
+        return false;
+    };
+    let task_le = (stmt.round_or_step as u32).to_le_bytes();
+    let rows_u32 = (rows as u32).to_le_bytes();
+    let cols_u32 = (cols as u32).to_le_bytes();
+    let Some(expected_payload) = blake3_1chunk_parts(&[
+        b"dragons-breath/column-fountain/response/v3",
+        &task_le,
+        &context,
+        &strip_dig,
+        &rows_u32,
+        &cols_u32,
+        v_bytes,
+    ]) else {
+        return false;
+    };
+    if expected_payload != stmt.payload_digest {
+        return false;
+    }
+
+    let bad_row = bad_flat / cols;
+    let bad_col = bad_flat % cols;
+    let mut honest = 0u32;
+    let mut t = 0usize;
+    while t < k {
+        let qv = read_u32_at(q_bytes, bad_row * k + t);
+        let sv = read_u32_at(s_bytes, t * cols + bad_col);
+        honest = m31_add(honest, m31_mul(qv, sv));
+        t += 1;
+    }
+    read_u32_at(v_bytes, bad_flat) != honest
+}
+
+#[cfg_attr(target_os = "solana", inline(never))]
+fn scrape_leaf_hash(idx: u16, x: u64, y: u64) -> [u8; 32] {
+    let idx_le = (idx as u32).to_le_bytes();
+    let x_le = x.to_le_bytes();
+    let y_le = y.to_le_bytes();
+    blake3_1chunk_parts(&[b"DRGCFLT1/M61/SHARE_LEAF/v1", &idx_le, &x_le, &y_le])
+        .expect("fixed 46B")
+}
+
+#[cfg_attr(target_os = "solana", inline(never))]
+fn scrape_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    blake3_1chunk_parts(&[b"DRGCFLT1/M61/SHARE_NODE/v1", left, right]).expect("fixed 90B")
+}
+
+#[cfg_attr(target_os = "solana", inline(never))]
+fn scrape_syndrome_nonzero(xs: &[u64], ys: &[u64]) -> Option<bool> {
+    let m = xs.len();
+    if m < 3 || m > comp_fault::MAX_SCRAPE_POINTS || ys.len() != m {
+        return None;
+    }
+    let mut den = [0u64; comp_fault::MAX_SCRAPE_POINTS];
+    let mut prefix = [0u64; comp_fault::MAX_SCRAPE_POINTS];
+    let mut j = 0usize;
+    while j < m {
+        let mut p = 1u64;
+        let mut k = 0usize;
+        while k < m {
+            if j != k {
+                if xs[j] == xs[k] {
+                    return None;
+                }
+                p = m61_mul(p, m61_sub(xs[j], xs[k]));
+            }
+            k += 1;
+        }
+        if p == 0 {
+            return None;
+        }
+        den[j] = p;
+        prefix[j] = if j == 0 { p } else { m61_mul(prefix[j - 1], p) };
+        j += 1;
+    }
+
+    let mut inv_acc = m61_inv(prefix[m - 1]);
+    if inv_acc == 0 {
+        return None;
+    }
+    let mut syndrome = 0u64;
+    let mut rev = m;
+    while rev > 0 {
+        rev -= 1;
+        let inv_j = if rev == 0 {
+            inv_acc
+        } else {
+            m61_mul(inv_acc, prefix[rev - 1])
+        };
+        if m61_mul(den[rev], inv_j) != 1 {
+            return None;
+        }
+        inv_acc = m61_mul(inv_acc, den[rev]);
+        syndrome = m61_add(syndrome, m61_mul(inv_j, ys[rev]));
+    }
+    Some(syndrome != 0)
+}
+
+/// Variant `3` (`FOUNTAIN_SCRAPE_PARITY`): verifies an `OffCodewordShare` or `ForgedKingRoot`
+/// statement committing to `(degree_d, n_points, specs_digest, shares_root)` over `F_{M61}`,
+/// authenticates `m = degree_d + 2` distinct opened shares `(idx_j, x_j, y_j)` (`depth == 0`
+/// inline flat commitment or `1 <= depth <= 4` Merkle paths to `shares_root`), and checks that
+/// the `SCRAPE` dual Reed-Solomon parity `sum_{j=0}^{d+1} v_j y_j != 0 (mod M61)`.
+#[cfg_attr(target_os = "solana", inline(never))]
+fn verify_fountain_scrape(stmt: &FraudStatement, body: &[u8]) -> bool {
+    if !matches!(
+        stmt.kind,
+        FraudKind::OffCodewordShare | FraudKind::ForgedKingRoot
+    ) || body.len() < 36
+    {
+        return false;
+    }
+    let degree_d = body[0] as usize;
+    let depth = body[1] as usize;
+    let n_points = u16::from_le_bytes([body[2], body[3]]) as usize;
+    let specs_digest = &body[4..36];
+    let m = degree_d.saturating_add(2);
+    if degree_d == 0
+        || m > comp_fault::MAX_SCRAPE_POINTS
+        || n_points < m
+        || depth > comp_fault::MAX_SCRAPE_TREE_DEPTH
+    {
+        return false;
+    }
+
+    let entries = &body[36..];
+    let mut xs = [0u64; comp_fault::MAX_SCRAPE_POINTS];
+    let mut ys = [0u64; comp_fault::MAX_SCRAPE_POINTS];
+    let shares_root = if depth == 0 {
+        if n_points > comp_fault::MAX_SCRAPE_POINTS {
+            return false;
+        }
+        let idx_bytes = m * 2;
+        let pts_bytes = n_points * 16;
+        if entries.len() != idx_bytes + pts_bytes {
+            return false;
+        }
+        let raw_pts = &entries[idx_bytes..];
+        let mut p = 0usize;
+        while p < n_points {
+            let o = p * 16;
+            let x = u64::from_le_bytes(raw_pts[o..o + 8].try_into().unwrap());
+            let y = u64::from_le_bytes(raw_pts[o + 8..o + 16].try_into().unwrap());
+            if x >= comp_fault::M61 || y >= comp_fault::M61 {
+                return false;
+            }
+            p += 1;
+        }
+        let mut j = 0usize;
+        let mut prev_idx = 0u16;
+        while j < m {
+            let idx = u16::from_le_bytes([entries[j * 2], entries[j * 2 + 1]]);
+            if (idx as usize) >= n_points || (j > 0 && idx <= prev_idx) {
+                return false;
+            }
+            prev_idx = idx;
+            let o = (idx as usize) * 16;
+            xs[j] = u64::from_le_bytes(raw_pts[o..o + 8].try_into().unwrap());
+            ys[j] = u64::from_le_bytes(raw_pts[o + 8..o + 16].try_into().unwrap());
+            j += 1;
+        }
+        let n_le = (n_points as u32).to_le_bytes();
+        let Some(r) = blake3_1chunk_parts(&[b"DRGCFLT1/M61/SHARE_FLAT/v1", &n_le, raw_pts]) else {
+            return false;
+        };
+        r
+    } else {
+        if n_points > (1usize << depth) {
+            return false;
+        }
+        let entry_len = 2 + 8 + 8 + 32 * depth;
+        if entries.len() != m * entry_len {
+            return false;
+        }
+        let mut expected_root = [0u8; 32];
+        let mut j = 0usize;
+        let mut prev_idx = 0u16;
+        while j < m {
+            let e = &entries[j * entry_len..(j + 1) * entry_len];
+            let idx = u16::from_le_bytes([e[0], e[1]]);
+            if (idx as usize) >= n_points || (j > 0 && idx <= prev_idx) {
+                return false;
+            }
+            prev_idx = idx;
+            let x = u64::from_le_bytes(e[2..10].try_into().unwrap());
+            let y = u64::from_le_bytes(e[10..18].try_into().unwrap());
+            if x >= comp_fault::M61 || y >= comp_fault::M61 {
+                return false;
+            }
+            xs[j] = x;
+            ys[j] = y;
+            let mut cur = scrape_leaf_hash(idx, x, y);
+            let mut lvl = 0usize;
+            while lvl < depth {
+                let so = 18 + lvl * 32;
+                let sib: &[u8; 32] = e[so..so + 32].try_into().unwrap();
+                cur = if ((idx as usize) >> lvl) & 1 == 0 {
+                    scrape_node_hash(&cur, sib)
+                } else {
+                    scrape_node_hash(sib, &cur)
+                };
+                lvl += 1;
+            }
+            if j == 0 {
+                expected_root = cur;
+            } else if cur != expected_root {
+                return false;
+            }
+            j += 1;
+        }
+        expected_root
+    };
+
+    let round_le = stmt.round_or_step.to_le_bytes();
+    let deg_le = (degree_d as u32).to_le_bytes();
+    let n_le = (n_points as u32).to_le_bytes();
+    let depth_b = [depth as u8];
+    let Some(expected_payload) = blake3_1chunk_parts(&[
+        b"DRGCFLT1/M61/PAYLOAD/v1",
+        &stmt.session_id,
+        &round_le,
+        &deg_le,
+        &n_le,
+        &depth_b,
+        specs_digest,
+        &shares_root,
+    ]) else {
+        return false;
+    };
+    if expected_payload != stmt.payload_digest {
+        return false;
+    }
+
+    scrape_syndrome_nonzero(&xs[..m], &ys[..m]).unwrap_or(false)
+}
+
+/// Zero-alloc, SBPFv3-safe mathematical fault witness verifier (`DRGCFLT1`).
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn verify_comp_fault_witness(stmt: &FraudStatement, witness: &[u8]) -> bool {
+    if witness.len() < 9
+        || witness.len() > MAX_COMP_FAULT_WITNESS_LEN
+        || witness[..8] != COMP_FAULT_MAGIC
+    {
+        return false;
+    }
+    let body = &witness[9..];
+    match witness[8] {
+        comp_fault::DROPLET_FREIVALDS => verify_droplet_freivalds(stmt, body),
+        comp_fault::DROPLET_SIGNED_RESPONSE => verify_droplet_signed_response(stmt, body),
+        comp_fault::FOUNTAIN_SCRAPE_PARITY => verify_fountain_scrape(stmt, body),
+        _ => false,
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Host-side `alloc` builders for `DRGCFLT1` computational fault statements & witnesses
+// -----------------------------------------------------------------------------------------------
+
+#[cfg(feature = "alloc")]
+#[allow(clippy::too_many_arguments)]
+pub fn build_droplet_freivalds_statement_and_witness(
+    epoch: u64,
+    session_id: [u8; 32],
+    task: u64,
+    accused_operator: dregg_id::node::OperatorId,
+    session_context: [u8; 32],
+    y_strip: &[u32],
+    claimed_spark_hint_eval: Option<u32>,
+) -> Option<(FraudStatement, alloc::vec::Vec<u8>, u32)> {
+    if y_strip.is_empty()
+        || y_strip.len() > comp_fault::MAX_DROPLET_STRIP_LEN
+        || y_strip.iter().any(|&v| v >= comp_fault::M31)
+    {
+        return None;
+    }
+    let mut y_bytes = alloc::vec::Vec::with_capacity(y_strip.len() * 4);
+    for &v in y_strip {
+        y_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let len_le = (y_strip.len() as u32).to_le_bytes();
+    let strip_values_digest =
+        blake3_1chunk_parts(&[b"DRGCFLT1/M31/STRIP_VALUES/v1", &len_le, &y_bytes])?;
+    let round_le = task.to_le_bytes();
+    let commitment_header = blake3_1chunk_parts(&[
+        b"DRGCFLT1/M31/COMMIT_HDR/v1",
+        &session_id,
+        &round_le,
+        &session_context,
+        &strip_values_digest,
+    ])?;
+    let mut honest_eval = 0u32;
+    for (i, &v) in y_strip.iter().enumerate() {
+        let g = droplet_freivalds_gamma_at(&commitment_header, i as u32);
+        honest_eval = m31_add(honest_eval, m31_mul(g, v));
+    }
+    let spark_hint_eval = claimed_spark_hint_eval.unwrap_or(honest_eval);
+    if spark_hint_eval >= comp_fault::M31 {
+        return None;
+    }
+    let payload_digest = blake3_1chunk_parts(&[
+        b"DRGCFLT1/M31/PAYLOAD/v1",
+        &commitment_header,
+        &spark_hint_eval.to_le_bytes(),
+        &len_le,
+    ])?;
+    let stmt = FraudStatement {
+        kind: FraudKind::CorruptDropletStrip,
+        epoch,
+        session_id,
+        round_or_step: task,
+        accused_operator,
+        payload_digest,
+    };
+    let mut witness = alloc::vec::Vec::with_capacity(9 + 40 + y_bytes.len());
+    witness.extend_from_slice(&COMP_FAULT_MAGIC);
+    witness.push(comp_fault::DROPLET_FREIVALDS);
+    witness.extend_from_slice(&session_context);
+    witness.extend_from_slice(&spark_hint_eval.to_le_bytes());
+    witness.extend_from_slice(&len_le);
+    witness.extend_from_slice(&y_bytes);
+    Some((stmt, witness, honest_eval))
+}
+
+#[cfg(feature = "alloc")]
+#[allow(clippy::too_many_arguments)]
+pub fn encode_droplet_signed_response_witness(
+    query_id: u64,
+    rows: u16,
+    k: u16,
+    cols: u16,
+    bad_flat: u32,
+    query: &[u32],
+    strip: &[u32],
+    values: &[u32],
+) -> Option<alloc::vec::Vec<u8>> {
+    let (r, kk, c) = (rows as usize, k as usize, cols as usize);
+    if r == 0
+        || kk == 0
+        || c == 0
+        || query.len() != r * kk
+        || strip.len() != kk * c
+        || values.len() != r * c
+        || (bad_flat as usize) >= values.len()
+    {
+        return None;
+    }
+    let total_words = query.len() + strip.len() + values.len();
+    let total_len = 9 + 18 + total_words * 4;
+    if total_len > MAX_COMP_FAULT_WITNESS_LEN {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::with_capacity(total_len);
+    out.extend_from_slice(&COMP_FAULT_MAGIC);
+    out.push(comp_fault::DROPLET_SIGNED_RESPONSE);
+    out.extend_from_slice(&query_id.to_le_bytes());
+    out.extend_from_slice(&rows.to_le_bytes());
+    out.extend_from_slice(&k.to_le_bytes());
+    out.extend_from_slice(&cols.to_le_bytes());
+    out.extend_from_slice(&bad_flat.to_le_bytes());
+    for s in [query, strip, values] {
+        for &v in s {
+            if v >= comp_fault::M31 {
+                return None;
+            }
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    Some(out)
+}
+
+#[cfg(feature = "alloc")]
+#[allow(clippy::too_many_arguments)]
+pub fn build_fountain_scrape_statement_and_witness(
+    kind: FraudKind,
+    epoch: u64,
+    session_id: [u8; 32],
+    round: u64,
+    accused_operator: dregg_id::node::OperatorId,
+    degree_d: u8,
+    depth: u8,
+    specs_digest: [u8; 32],
+    shares: &[(u64, u64)],
+    selected_indices: &[u16],
+) -> Option<(FraudStatement, alloc::vec::Vec<u8>)> {
+    if !matches!(kind, FraudKind::OffCodewordShare | FraudKind::ForgedKingRoot) {
+        return None;
+    }
+    let m = (degree_d as usize) + 2;
+    let d_usize = depth as usize;
+    if degree_d == 0
+        || m > comp_fault::MAX_SCRAPE_POINTS
+        || selected_indices.len() != m
+        || shares.len() < m
+        || d_usize > comp_fault::MAX_SCRAPE_TREE_DEPTH
+        || shares
+            .iter()
+            .any(|&(x, y)| x >= comp_fault::M61 || y >= comp_fault::M61)
+    {
+        return None;
+    }
+    let mut witness = alloc::vec::Vec::new();
+    witness.extend_from_slice(&COMP_FAULT_MAGIC);
+    witness.push(comp_fault::FOUNTAIN_SCRAPE_PARITY);
+    witness.push(degree_d);
+    witness.push(depth);
+    witness.extend_from_slice(&(shares.len() as u16).to_le_bytes());
+    witness.extend_from_slice(&specs_digest);
+
+    let shares_root = if d_usize == 0 {
+        if shares.len() > comp_fault::MAX_SCRAPE_POINTS {
+            return None;
+        }
+        for &idx in selected_indices {
+            witness.extend_from_slice(&idx.to_le_bytes());
+        }
+        let mut raw_pts = alloc::vec::Vec::with_capacity(shares.len() * 16);
+        for &(x, y) in shares {
+            raw_pts.extend_from_slice(&x.to_le_bytes());
+            raw_pts.extend_from_slice(&y.to_le_bytes());
+        }
+        let n_le = (shares.len() as u32).to_le_bytes();
+        let r = blake3_1chunk_parts(&[b"DRGCFLT1/M61/SHARE_FLAT/v1", &n_le, &raw_pts])?;
+        witness.extend_from_slice(&raw_pts);
+        r
+    } else {
+        let cap = 1usize << d_usize;
+        if shares.len() > cap {
+            return None;
+        }
+        let mut tree_levels = alloc::vec::Vec::with_capacity(d_usize + 1);
+        let mut leaves = alloc::vec![[0u8; 32]; cap];
+        for (i, &(x, y)) in shares.iter().enumerate() {
+            leaves[i] = scrape_leaf_hash(i as u16, x, y);
+        }
+        tree_levels.push(leaves);
+        for lvl in 0..d_usize {
+            let prev = &tree_levels[lvl];
+            let mut next = alloc::vec::Vec::with_capacity(prev.len() / 2);
+            for pair in prev.chunks_exact(2) {
+                next.push(scrape_node_hash(&pair[0], &pair[1]));
+            }
+            tree_levels.push(next);
+        }
+        let root = tree_levels[d_usize][0];
+        for &idx in selected_indices {
+            let i = idx as usize;
+            if i >= shares.len() {
+                return None;
+            }
+            let (x, y) = shares[i];
+            witness.extend_from_slice(&idx.to_le_bytes());
+            witness.extend_from_slice(&x.to_le_bytes());
+            witness.extend_from_slice(&y.to_le_bytes());
+            for lvl in 0..d_usize {
+                let sib = tree_levels[lvl][(i >> lvl) ^ 1];
+                witness.extend_from_slice(&sib);
+            }
+        }
+        root
+    };
+    if witness.len() > MAX_COMP_FAULT_WITNESS_LEN {
+        return None;
+    }
+    let payload_digest = blake3_1chunk_parts(&[
+        b"DRGCFLT1/M61/PAYLOAD/v1",
+        &session_id,
+        &round.to_le_bytes(),
+        &(degree_d as u32).to_le_bytes(),
+        &(shares.len() as u32).to_le_bytes(),
+        &[depth],
+        &specs_digest,
+        &shares_root,
+    ])?;
+    let stmt = FraudStatement {
+        kind,
+        epoch,
+        session_id,
+        round_or_step: round,
+        accused_operator,
+        payload_digest,
+    };
+    Some((stmt, witness))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dregg_id::node::OperatorId;
+
+    #[test]
+    fn blake3_1chunk_and_shake256_match_reference_vectors() {
+        for len in 0..=1024usize {
+            let data: alloc::vec::Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8).collect();
+            let split = len / 3;
+            let got = blake3_1chunk_parts(&[&data[..split], &data[split..]]).unwrap();
+            let want = *blake3::hash(&data).as_bytes();
+            assert_eq!(got, want, "BLAKE3 mismatch at len={len}");
+        }
+        assert!(blake3_1chunk_parts(&[&[0u8; 1025]]).is_none());
+
+        let empty_shake = shake256_32_parts(&[]);
+        assert_eq!(
+            empty_shake,
+            [
+                0x46, 0xb9, 0xdd, 0x2b, 0x0b, 0xa8, 0x8d, 0x13,
+                0x23, 0x3b, 0x3f, 0xeb, 0x74, 0x3e, 0xeb, 0x24,
+                0x3f, 0xcd, 0x52, 0xea, 0x62, 0xb8, 0x1b, 0x82,
+                0xb5, 0x0c, 0x27, 0x64, 0x6e, 0xd5, 0x76, 0x2f,
+            ]
+        );
+    }
+
+    #[test]
+    fn comp_fault_verifiers_convict_liars_and_never_frame_honest_statements() {
+        let op = OperatorId([0x42; 32]);
+        let sid = [0x99; 32];
+
+        let y_honest = [17u32, 991_123, 2_147_483_000, 42, 7, 123_456];
+        let (honest_stmt, mut honest_wit, honest_eval) = build_droplet_freivalds_statement_and_witness(
+            3, sid, 5, op, [0x77; 32], &y_honest, None,
+        )
+        .unwrap();
+        assert!(!verify_comp_fault_witness(&honest_stmt, &honest_wit));
+        for pos in 9..honest_wit.len() {
+            honest_wit[pos] ^= 1;
+            assert!(!verify_comp_fault_witness(&honest_stmt, &honest_wit));
+            honest_wit[pos] ^= 1;
+        }
+        let bad_eval = (honest_eval + 1) % comp_fault::M31;
+        let (bad_stmt, bad_wit, _) = build_droplet_freivalds_statement_and_witness(
+            3, sid, 5, op, [0x77; 32], &y_honest, Some(bad_eval),
+        )
+        .unwrap();
+        assert!(verify_comp_fault_witness(&bad_stmt, &bad_wit));
+
+        let eval_deg2 = |x: u64| {
+            let x2 = m61_mul(x, x);
+            m61_add(5, m61_add(m61_mul(11, x), m61_mul(23, x2)))
+        };
+        let mut honest_shares: alloc::vec::Vec<(u64, u64)> =
+            (1..=6u64).map(|x| (x, eval_deg2(x))).collect();
+        for depth in [0u8, 3u8] {
+            let (h_stmt, mut h_wit) = build_fountain_scrape_statement_and_witness(
+                FraudKind::ForgedKingRoot,
+                4,
+                sid,
+                9,
+                op,
+                2,
+                depth,
+                [0xAB; 32],
+                &honest_shares,
+                &[0, 1, 3, 5],
+            )
+            .unwrap();
+            assert!(!verify_comp_fault_witness(&h_stmt, &h_wit));
+            h_wit[9] = 1;
+            assert!(!verify_comp_fault_witness(&h_stmt, &h_wit));
+            h_wit[9] = 2;
+            for pos in 9..h_wit.len() {
+                h_wit[pos] ^= 1;
+                assert!(!verify_comp_fault_witness(&h_stmt, &h_wit));
+                h_wit[pos] ^= 1;
+            }
+        }
+        honest_shares[3].1 = m61_add(honest_shares[3].1, 1);
+        for depth in [0u8, 3u8] {
+            let (lie_stmt, lie_wit) = build_fountain_scrape_statement_and_witness(
+                FraudKind::OffCodewordShare,
+                4,
+                sid,
+                9,
+                op,
+                2,
+                depth,
+                [0xAB; 32],
+                &honest_shares,
+                &[0, 1, 3, 5],
+            )
+            .unwrap();
+            assert!(verify_comp_fault_witness(&lie_stmt, &lie_wit));
+        }
+    }
 
     #[test]
     fn layouts_round_trip() {
