@@ -15,6 +15,12 @@ Formalizes:
    Merkle binding over **any** digest type (including finite 256-bit `SHA-256` — **never** assuming
    impossible global injectivity of `Digest × Digest → Digest`!): any Merkle step opening yields
    `Verdict = .exonerateWorker ∨ HasHashCollision H`!
+3b. **Non-clairvoyant court (`bisect_court_false_claim_slashed_or_collision`,
+   `bisect_court_honest_worker_exonerated`, §4b)**: the court state is only `(root, lo, hi)`, it judges
+   Merkle openings and one executed `step`, and the challenger bisects from its own re-execution. On a
+   false terminal claim every worker strategy is slashed, or `extractTranscriptCollision` computes an
+   explicit Merkle collision from the public transcript. The §3 court above, by contrast, evaluates
+   the full honest step vector `h` (audit `L8`).
 4. **Negative Floor 5 (`channel_pda_deletion_slash_escape` & `unbond_eq_open_races_court`)** vs
    **Positive Theorem 4c (`bond_direct_unbond_extension_prevents_escape`)**.
 5. **Negative Floor 6 (`single_sig_fraud_statement_slashes_honest_floor`)** vs
@@ -518,7 +524,12 @@ def honestCoarseTrace (Q : Nat) (hQ : 0 < Q) {M K_fine : Nat}
     (h : Fin (M * K_fine) → Fin Q) : Fin (M + 1) → Fin Q :=
   fun c => prefixSumMod Q hQ h (c.val * K_fine)
 
-/-- **Positive Theorem 4a'' (`two_round_court_cheater_always_slashed`):**
+/-- **Challenger-side completeness (`two_round_court_cheater_always_slashed`).** NOTE: this court
+    evaluates the selectors and the final step against the full honest step vector `h`, i.e. it
+    trusts the challenger's local recomputation as ground truth. The on-chain court that judges
+    only Merkle openings and one executed `step` is `courtRun` in §4b, with
+    `bisect_court_false_claim_slashed_or_collision`.
+    Statement:
     Under the 2-round explicit `(Coarse, Fine)` protocol + worker-timeout-slashes-worker rule,
     whenever a worker claims `target ≠ totalSumMod Q hQ h`, **every** worker strategy `(r1, r2)` —
     including Round 1 timeout, Round 2 timeout, bad boundaries, or arbitrary on-chain prefix arrays —
@@ -823,6 +834,566 @@ theorem honest_worker_framing_immunity
       · rw [ite_pos hSubEq]; exact Or.inl rfl
       · exact Or.inr hColl
     · rw [ite_neg hValid]; exact Or.inl rfl
+
+/-! ## 4b. Non-Clairvoyant Merkle-Composed Bisection Court (audit `L8`)
+
+In §3 the selectors `challengerSelectCoarseChunk` / `challengerSelectFineStep` are evaluated by
+`adjudicateTwoRoundCoarseFine` against the whole honest step vector `h`, so the verdict reads the
+ground truth. The court below does not. Its on-chain state is `(root, claim, lo, hi)` and it
+judges only:
+* Merkle openings against the worker's posted `root` at the public leaf address `posDirs k`;
+* ONE execution of the public transition `step` at the final interval `hi = lo + 1`;
+* the public endpoints `init` (index `0`) and `claim` (index `L`).
+The challenger is an arbitrary function of the on-chain transcript and the opened value; the
+honest one compares against its OWN re-execution `runSteps step init`. Its choice is a bare bit.
+
+`bisect_court_false_claim_slashed_or_collision`: on a false terminal claim, every worker strategy
+is slashed, or the public transcript contains two valid openings of one leaf address with
+different values, from which `extractTranscriptCollision` computes an explicit `MerkleCollision`
+(`x ≠ x'`, `H x = H x'`). `bisect_court_honest_worker_exonerated` is the converse for an honest
+worker who commits to the true trace, against every challenger. -/
+
+section BisectCourt
+
+/-- Explicit collision witness for the domain-separated Merkle hash. -/
+inductive MerkleCollision (Leaf Digest : Type) where
+  | leaf (x y : Leaf)
+  | node (a₁ b₁ a₂ b₂ : Digest)
+
+/-- The witness really is a collision: distinct inputs, equal outputs. -/
+def MerkleCollision.Valid {Leaf Digest : Type} (H : MerkleHash Leaf Digest) :
+    MerkleCollision Leaf Digest → Prop
+  | .leaf x y => x ≠ y ∧ H.hashLeaf x = H.hashLeaf y
+  | .node a₁ b₁ a₂ b₂ => (a₁ ≠ a₂ ∨ b₁ ≠ b₂) ∧ H.hashNode a₁ b₁ = H.hashNode a₂ b₂
+
+theorem MerkleCollision.Valid.hasHashCollision {Leaf Digest : Type} {H : MerkleHash Leaf Digest}
+    {c : MerkleCollision Leaf Digest} (hc : c.Valid H) : HasHashCollision H := by
+  cases c with
+  | leaf x y => exact Or.inl ⟨x, y, hc.1, hc.2⟩
+  | node a₁ b₁ a₂ b₂ => exact Or.inr (Or.inl ⟨a₁, b₁, a₂, b₂, hc.1, hc.2⟩)
+
+/-- Computable extractor: walk two openings with equal directions top-down and return the first
+    hash call whose inputs differ while its outputs agree. -/
+def extractTwoOpeningCollision {Leaf Digest : Type} [DecidableEq Leaf] [DecidableEq Digest]
+    (H : MerkleHash Leaf Digest) (v₁ v₂ : Leaf) :
+    List (MerkleStep Digest) → List (MerkleStep Digest) → Option (MerkleCollision Leaf Digest)
+  | [], [] => if v₁ = v₂ then none else some (.leaf v₁ v₂)
+  | .fromLeft s₁ :: r₁, .fromLeft s₂ :: r₂ =>
+      if computeMerkleRootTD H v₁ r₁ = computeMerkleRootTD H v₂ r₂ ∧ s₁ = s₂ then
+        extractTwoOpeningCollision H v₁ v₂ r₁ r₂
+      else
+        some (.node (computeMerkleRootTD H v₁ r₁) s₁ (computeMerkleRootTD H v₂ r₂) s₂)
+  | .fromRight s₁ :: r₁, .fromRight s₂ :: r₂ =>
+      if s₁ = s₂ ∧ computeMerkleRootTD H v₁ r₁ = computeMerkleRootTD H v₂ r₂ then
+        extractTwoOpeningCollision H v₁ v₂ r₁ r₂
+      else
+        some (.node s₁ (computeMerkleRootTD H v₁ r₁) s₂ (computeMerkleRootTD H v₂ r₂))
+  | _, _ => none
+
+/-- Two openings of distinct leaves at the same address against the same root always yield a
+    valid collision from `extractTwoOpeningCollision`. -/
+theorem extractTwoOpeningCollision_sound {Leaf Digest : Type} [DecidableEq Leaf] [DecidableEq Digest]
+    (H : MerkleHash Leaf Digest) (v₁ v₂ : Leaf) (hne : v₁ ≠ v₂) :
+    ∀ (p₁ p₂ : List (MerkleStep Digest)),
+      pathDirections p₁ = pathDirections p₂ →
+      computeMerkleRootTD H v₁ p₁ = computeMerkleRootTD H v₂ p₂ →
+      ∃ c, extractTwoOpeningCollision H v₁ v₂ p₁ p₂ = some c ∧ c.Valid H
+  | [], [], _, hRoot => by
+      refine ⟨.leaf v₁ v₂, ?_, hne, hRoot⟩
+      simp only [extractTwoOpeningCollision]
+      rw [ite_neg hne]
+  | [], s :: _, hDir, _ => by cases s <;> simp [pathDirections] at hDir
+  | s :: _, [], hDir, _ => by cases s <;> simp [pathDirections] at hDir
+  | .fromLeft s₁ :: r₁, .fromRight s₂ :: r₂, hDir, _ => by simp [pathDirections] at hDir
+  | .fromRight s₁ :: r₁, .fromLeft s₂ :: r₂, hDir, _ => by simp [pathDirections] at hDir
+  | .fromLeft s₁ :: r₁, .fromLeft s₂ :: r₂, hDir, hRoot => by
+      have hDir' : pathDirections r₁ = pathDirections r₂ := by
+        simp only [pathDirections, List.cons.injEq, true_and] at hDir; exact hDir
+      simp only [computeMerkleRootTD] at hRoot
+      by_cases hc : computeMerkleRootTD H v₁ r₁ = computeMerkleRootTD H v₂ r₂ ∧ s₁ = s₂
+      · have ih := extractTwoOpeningCollision_sound H v₁ v₂ hne r₁ r₂ hDir' hc.1
+        simp only [extractTwoOpeningCollision]
+        rw [ite_pos hc]
+        exact ih
+      · refine ⟨.node (computeMerkleRootTD H v₁ r₁) s₁ (computeMerkleRootTD H v₂ r₂) s₂, ?_, ?_⟩
+        · simp only [extractTwoOpeningCollision]
+          rw [ite_neg hc]
+        · show (_ ∨ _) ∧ _
+          refine And.intro ?_ hRoot
+          by_cases ha : computeMerkleRootTD H v₁ r₁ = computeMerkleRootTD H v₂ r₂
+          · exact Or.inr (fun hb => hc ⟨ha, hb⟩)
+          · exact Or.inl ha
+  | .fromRight s₁ :: r₁, .fromRight s₂ :: r₂, hDir, hRoot => by
+      have hDir' : pathDirections r₁ = pathDirections r₂ := by
+        simp only [pathDirections, List.cons.injEq, true_and] at hDir; exact hDir
+      simp only [computeMerkleRootTD] at hRoot
+      by_cases hc : s₁ = s₂ ∧ computeMerkleRootTD H v₁ r₁ = computeMerkleRootTD H v₂ r₂
+      · have ih := extractTwoOpeningCollision_sound H v₁ v₂ hne r₁ r₂ hDir' hc.2
+        simp only [extractTwoOpeningCollision]
+        rw [ite_pos hc]
+        exact ih
+      · refine ⟨.node s₁ (computeMerkleRootTD H v₁ r₁) s₂ (computeMerkleRootTD H v₂ r₂), ?_, ?_⟩
+        · simp only [extractTwoOpeningCollision]
+          rw [ite_neg hc]
+        · show (_ ∨ _) ∧ _
+          refine And.intro ?_ hRoot
+          by_cases ha : s₁ = s₂
+          · exact Or.inr (fun hb => hc ⟨ha, hb⟩)
+          · exact Or.inl ha
+
+variable {S Digest : Type} [DecidableEq S] [DecidableEq Digest]
+
+/-- The public computation: `runSteps step init k` is the state after `k` steps. The honest
+    challenger computes this itself; the court only ever evaluates `step` once. -/
+def runSteps (step : S → S) (init : S) : Nat → S
+  | 0 => init
+  | k + 1 => step (runSteps step init k)
+
+/-- One Merkle opening posted on-chain by the worker for leaf index `idx`. -/
+structure CourtOpening (S Digest : Type) where
+  idx : Nat
+  val : S
+  path : List (MerkleStep Digest)
+
+/-- The court's (on-chain) check of an opening: the path is at the public address of `idx` and
+    hashes up to the posted `root`. -/
+def openingOk (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
+    (o : CourtOpening S Digest) : Bool :=
+  decide (pathDirections o.path = posDirs o.idx) && decide (computeMerkleRootTD H o.val o.path = root)
+
+/-- An adaptive worker: answers a queried index given the whole on-chain transcript so far
+    (`none` = misses the deadline). -/
+abbrev BisectWorker (S Digest : Type) :=
+  List (CourtOpening S Digest) → Nat → Option (S × List (MerkleStep Digest))
+
+/-- An arbitrary challenger: `true` = "agree at the midpoint", the court moves `lo` up. -/
+abbrev BisectChallenger (S Digest : Type) := List (CourtOpening S Digest) → Nat → S → Bool
+
+/-- The honest challenger decides from its own local re-execution only. -/
+def honestChallenger (step : S → S) (init : S) : BisectChallenger S Digest :=
+  fun _ k v => decide (v = runSteps step init k)
+
+/-- Query the worker at index `k`; the court accepts only a valid opening. -/
+def courtQuery (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
+    (W : BisectWorker S Digest) (tr : List (CourtOpening S Digest)) (k : Nat) :
+    Option (CourtOpening S Digest) :=
+  match W tr k with
+  | none => none
+  | some (v, p) => if openingOk H root posDirs ⟨k, v, p⟩ then some ⟨k, v, p⟩ else none
+
+/-- Final one-step proof at `hi = lo + 1`: both endpoints are re-opened against `root`, the
+    public endpoints are enforced, and `step` is executed once on the opened `lo` state. -/
+def courtOneStep (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
+    (step : S → S) (init claim : S) (L : Nat) (W : BisectWorker S Digest)
+    (tr : List (CourtOpening S Digest)) (lo hi : Nat) :
+    DisputeVerdict × List (CourtOpening S Digest) :=
+  match courtQuery H root posDirs W tr lo with
+  | none => (.slashWorker, tr)
+  | some oLo =>
+    match courtQuery H root posDirs W (tr ++ [oLo]) hi with
+    | none => (.slashWorker, tr ++ [oLo])
+    | some oHi =>
+      if (lo ≠ 0 ∨ oLo.val = init) ∧ (hi ≠ L ∨ oHi.val = claim) ∧ step oLo.val = oHi.val then
+        (.exonerateWorker, tr ++ [oLo] ++ [oHi])
+      else
+        (.slashWorker, tr ++ [oLo] ++ [oHi])
+
+/-- Bisection on `[lo, hi]`; the court state is only `(lo, hi)` and the transcript. -/
+def courtBisect (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
+    (step : S → S) (init claim : S) (L : Nat) (W : BisectWorker S Digest)
+    (C : BisectChallenger S Digest) (lo hi : Nat) (tr : List (CourtOpening S Digest)) :
+    DisputeVerdict × List (CourtOpening S Digest) :=
+  if _hgap : lo + 1 < hi then
+    match courtQuery H root posDirs W tr ((lo + hi) / 2) with
+    | none => (.slashWorker, tr)
+    | some o =>
+      if C tr ((lo + hi) / 2) o.val then
+        courtBisect H root posDirs step init claim L W C ((lo + hi) / 2) hi (tr ++ [o])
+      else
+        courtBisect H root posDirs step init claim L W C lo ((lo + hi) / 2) (tr ++ [o])
+  else
+    courtOneStep H root posDirs step init claim L W tr lo hi
+termination_by hi - lo
+decreasing_by all_goals omega
+
+/-- The whole dispute on a claimed `L`-step result. -/
+def courtRun (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
+    (step : S → S) (init claim : S) (L : Nat) (W : BisectWorker S Digest)
+    (C : BisectChallenger S Digest) : DisputeVerdict × List (CourtOpening S Digest) :=
+  courtBisect H root posDirs step init claim L W C 0 L []
+
+/-- `firstSome f l`: the first `some` among `f a`, `a ∈ l`. -/
+def firstSome {α β : Type} (f : α → Option β) : List α → Option β
+  | [] => none
+  | a :: as => match f a with
+    | some b => some b
+    | none => firstSome f as
+
+theorem firstSome_some {α β : Type} (f : α → Option β) :
+    ∀ (l : List α) (b : β), firstSome f l = some b → ∃ a, a ∈ l ∧ f a = some b
+  | [], b, h => by simp [firstSome] at h
+  | a :: as, b, h => by
+    simp only [firstSome] at h
+    split at h
+    · next b' hfa => cases h; exact ⟨a, by simp, hfa⟩
+    · rcases firstSome_some f as b h with ⟨a', ha', hfa'⟩
+      exact ⟨a', List.mem_cons_of_mem _ ha', hfa'⟩
+
+theorem firstSome_isSome {α β : Type} (f : α → Option β) :
+    ∀ (l : List α) (a : α) (b : β), a ∈ l → f a = some b → ∃ b', firstSome f l = some b'
+  | [], a, _, ha, _ => by cases ha
+  | x :: xs, a, b, ha, hfa => by
+    simp only [firstSome]
+    split
+    · next b' _ => exact ⟨b', rfl⟩
+    · next hx =>
+      cases ha with
+      | head => rw [hfa] at hx; cases hx
+      | tail _ ha' => exact firstSome_isSome f xs a b ha' hfa
+
+/-- Pairwise collision candidate between two transcript openings. -/
+def pairCollision (H : MerkleHash S Digest) (o o' : CourtOpening S Digest) :
+    Option (MerkleCollision S Digest) :=
+  if o.idx = o'.idx ∧ o.val ≠ o'.val then extractTwoOpeningCollision H o.val o'.val o.path o'.path
+  else none
+
+/-- **The collision extractor `B`**: reads only the public on-chain transcript. -/
+def extractTranscriptCollision (H : MerkleHash S Digest) (tr : List (CourtOpening S Digest)) :
+    Option (MerkleCollision S Digest) :=
+  firstSome (fun o => firstSome (pairCollision H o) tr) tr
+
+/-- Every transcript entry passed the court's opening check. -/
+def TranscriptOk (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
+    (tr : List (CourtOpening S Digest)) : Prop :=
+  ∀ o, o ∈ tr → openingOk H root posDirs o = true
+
+omit [DecidableEq S] in
+theorem openingOk_spec {H : MerkleHash S Digest} {root : Digest} {posDirs : Nat → List Bool}
+    {o : CourtOpening S Digest} (h : openingOk H root posDirs o = true) :
+    pathDirections o.path = posDirs o.idx ∧ computeMerkleRootTD H o.val o.path = root := by
+  simp only [openingOk, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h
+
+/-- Any extracted witness is a real collision, provided the transcript passed the court. -/
+theorem pairCollision_valid (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
+    (o o' : CourtOpening S Digest) (ho : openingOk H root posDirs o = true)
+    (ho' : openingOk H root posDirs o' = true) (c : MerkleCollision S Digest)
+    (hc : pairCollision H o o' = some c) : c.Valid H := by
+  unfold pairCollision at hc
+  by_cases hcond : o.idx = o'.idx ∧ o.val ≠ o'.val
+  · rw [ite_pos hcond] at hc
+    have h1 := openingOk_spec ho
+    have h2 := openingOk_spec ho'
+    have hDir : pathDirections o.path = pathDirections o'.path := by
+      rw [h1.1, h2.1, hcond.1]
+    have hRoot : computeMerkleRootTD H o.val o.path = computeMerkleRootTD H o'.val o'.path := by
+      rw [h1.2, h2.2]
+    rcases extractTwoOpeningCollision_sound H o.val o'.val hcond.2 o.path o'.path hDir hRoot with
+      ⟨c', hc', hv⟩
+    rw [hc] at hc'
+    cases hc'
+    exact hv
+  · rw [ite_neg hcond] at hc; cases hc
+
+/-- Two valid transcript openings of one address with different values make the extractor
+    succeed with a valid collision. -/
+theorem extractTranscriptCollision_of_conflict (H : MerkleHash S Digest) (root : Digest)
+    (posDirs : Nat → List Bool) (tr : List (CourtOpening S Digest))
+    (hOk : TranscriptOk H root posDirs tr) (o₁ o₂ : CourtOpening S Digest)
+    (h₁ : o₁ ∈ tr) (h₂ : o₂ ∈ tr) (hIdx : o₁.idx = o₂.idx) (hVal : o₁.val ≠ o₂.val) :
+    ∃ c, extractTranscriptCollision H tr = some c ∧ c.Valid H := by
+  have hcond : o₁.idx = o₂.idx ∧ o₁.val ≠ o₂.val := ⟨hIdx, hVal⟩
+  have hp1 := openingOk_spec (hOk o₁ h₁)
+  have hp2 := openingOk_spec (hOk o₂ h₂)
+  have hDir : pathDirections o₁.path = pathDirections o₂.path := by rw [hp1.1, hp2.1, hIdx]
+  have hRoot : computeMerkleRootTD H o₁.val o₁.path = computeMerkleRootTD H o₂.val o₂.path := by
+    rw [hp1.2, hp2.2]
+  rcases extractTwoOpeningCollision_sound H o₁.val o₂.val hVal o₁.path o₂.path hDir hRoot with
+    ⟨c, hc, _⟩
+  have hpair : pairCollision H o₁ o₂ = some c := by
+    unfold pairCollision; rw [ite_pos hcond]; exact hc
+  rcases firstSome_isSome (pairCollision H o₁) tr o₂ c h₂ hpair with ⟨c₁, hc₁⟩
+  rcases firstSome_isSome (fun o => firstSome (pairCollision H o) tr) tr o₁ c₁ h₁ hc₁ with
+    ⟨c₂, hc₂⟩
+  refine ⟨c₂, hc₂, ?_⟩
+  rcases firstSome_some _ tr c₂ hc₂ with ⟨o, ho, hinner⟩
+  rcases firstSome_some _ tr c₂ hinner with ⟨o', ho', hpc⟩
+  exact pairCollision_valid H root posDirs o o' (hOk o ho) (hOk o' ho') c₂ hpc
+
+omit [DecidableEq S] in
+theorem courtQuery_spec {H : MerkleHash S Digest} {root : Digest} {posDirs : Nat → List Bool}
+    {W : BisectWorker S Digest} {tr : List (CourtOpening S Digest)} {k : Nat}
+    {o : CourtOpening S Digest} (h : courtQuery H root posDirs W tr k = some o) :
+    o.idx = k ∧ openingOk H root posDirs o = true := by
+  unfold courtQuery at h
+  split at h
+  · cases h
+  · next v p _ =>
+    by_cases hok : openingOk H root posDirs ⟨k, v, p⟩ = true
+    · rw [ite_pos hok] at h; cases h; exact ⟨rfl, hok⟩
+    · rw [ite_neg hok] at h; cases h
+
+omit [DecidableEq S] in
+theorem TranscriptOk.append {H : MerkleHash S Digest} {root : Digest} {posDirs : Nat → List Bool}
+    {tr : List (CourtOpening S Digest)} {o : CourtOpening S Digest}
+    (h : TranscriptOk H root posDirs tr) (ho : openingOk H root posDirs o = true) :
+    TranscriptOk H root posDirs (tr ++ [o]) := by
+  intro x hx
+  rcases List.mem_append.mp hx with hx | hx
+  · exact h x hx
+  · simp only [List.mem_singleton] at hx; subst hx; exact ho
+
+/-- Bisection invariant against a false claim: `lo` carries an opening that agrees with the
+    honest re-execution (or is the public `init`), `hi` one that disagrees (or is `claim`). -/
+def CheaterInv (step : S → S) (init : S) (L : Nat) (lo hi : Nat)
+    (tr : List (CourtOpening S Digest)) : Prop :=
+  lo < hi ∧ hi ≤ L ∧
+  (lo = 0 ∨ ∃ o, o ∈ tr ∧ o.idx = lo ∧ o.val = runSteps step init lo) ∧
+  (hi = L ∨ ∃ o, o ∈ tr ∧ o.idx = hi ∧ o.val ≠ runSteps step init hi)
+
+/-- The court's possible outcomes against a false claim: slash, or a collision in the
+    public transcript. -/
+def SlashedOrCollision (H : MerkleHash S Digest)
+    (r : DisputeVerdict × List (CourtOpening S Digest)) : Prop :=
+  r.1 = .slashWorker ∨ ∃ c, extractTranscriptCollision H r.2 = some c ∧ c.Valid H
+
+theorem courtOneStep_cheater (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
+    (step : S → S) (init claim : S) (L : Nat) (hClaim : claim ≠ runSteps step init L)
+    (W : BisectWorker S Digest) (lo hi : Nat) (tr : List (CourtOpening S Digest))
+    (hOk : TranscriptOk H root posDirs tr) (hInv : CheaterInv step init L lo hi tr)
+    (hgap : ¬ lo + 1 < hi) :
+    SlashedOrCollision H (courtOneStep H root posDirs step init claim L W tr lo hi) := by
+  rcases hInv with ⟨hlt, _, hLo, hHi⟩
+  have hhi : hi = lo + 1 := by omega
+  unfold courtOneStep
+  split
+  · exact Or.inl rfl
+  · next oLo hqLo =>
+    have ⟨hLoIdx, hLoOk⟩ := courtQuery_spec hqLo
+    have hOk1 := hOk.append hLoOk
+    split
+    · exact Or.inl rfl
+    · next oHi hqHi =>
+      have ⟨hHiIdx, hHiOk⟩ := courtQuery_spec hqHi
+      have hOk2 := hOk1.append hHiOk
+      have hmem := fun (o : CourtOpening S Digest) (ho : o ∈ tr) =>
+        List.mem_append_left [oHi] (List.mem_append_left [oLo] ho)
+      have hLoMem : oLo ∈ tr ++ [oLo] ++ [oHi] :=
+        List.mem_append_left [oHi] (List.mem_append_right tr (by simp))
+      have hHiMem : oHi ∈ tr ++ [oLo] ++ [oHi] := List.mem_append_right _ (by simp)
+      by_cases hcheck : (lo ≠ 0 ∨ oLo.val = init) ∧ (hi ≠ L ∨ oHi.val = claim) ∧ step oLo.val = oHi.val
+      · rw [ite_pos hcheck]
+        right
+        -- Either the reopened `lo` value is the honest state, or it conflicts with an earlier opening.
+        by_cases hLoTrue : oLo.val = runSteps step init lo
+        · by_cases hHiTrue : oHi.val = runSteps step init hi
+          · -- one honest step from the true `lo` state lands on the true `hi` state:
+            -- impossible at `hi = L` (false claim), conflicting with the earlier opening otherwise
+            rcases hHi with hHiL | ⟨o, ho, hoIdx, hoVal⟩
+            · rcases hcheck.2.1 with hne | hEq
+              · exact absurd hHiL hne
+              · exact (hClaim (by rw [← hEq, hHiTrue, hHiL])).elim
+            · exact extractTranscriptCollision_of_conflict H root posDirs _ hOk2 o oHi (hmem o ho) hHiMem
+                (by rw [hoIdx, hHiIdx]) (by rw [hHiTrue]; exact hoVal)
+          · exfalso
+            apply hHiTrue
+            rw [← hcheck.2.2, hLoTrue, hhi]
+            rfl
+        · rcases hLo with hLo0 | ⟨o, ho, hoIdx, hoVal⟩
+          · rcases hcheck.1 with hne | hEq
+            · exact absurd hLo0 hne
+            · exfalso; apply hLoTrue; rw [hEq, hLo0]; rfl
+          · exact extractTranscriptCollision_of_conflict H root posDirs _ hOk2 o oLo (hmem o ho) hLoMem
+              (by rw [hoIdx, hLoIdx]) (by rw [hoVal]; exact fun h => hLoTrue h.symm)
+      · rw [ite_neg hcheck]; exact Or.inl rfl
+
+theorem courtBisect_cheater (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
+    (step : S → S) (init claim : S) (L : Nat) (hClaim : claim ≠ runSteps step init L)
+    (W : BisectWorker S Digest) (lo hi : Nat) (tr : List (CourtOpening S Digest))
+    (hOk : TranscriptOk H root posDirs tr) (hInv : CheaterInv step init L lo hi tr) :
+    SlashedOrCollision H
+      (courtBisect H root posDirs step init claim L W (honestChallenger step init) lo hi tr) := by
+  unfold courtBisect
+  by_cases hgap : lo + 1 < hi
+  · rw [dite_pos hgap]
+    split
+    · exact Or.inl rfl
+    · next o hq =>
+      have ⟨hIdx, hoOk⟩ := courtQuery_spec hq
+      have hOk' := hOk.append hoOk
+      have hoMem : o ∈ tr ++ [o] := List.mem_append_right tr (by simp)
+      have hlift := fun (x : CourtOpening S Digest) (hx : x ∈ tr) => List.mem_append_left [o] hx
+      rcases hInv with ⟨hlt, hle, hLo, hHi⟩
+      by_cases hc : honestChallenger (Digest := Digest) step init tr ((lo + hi) / 2) o.val = true
+      · rw [ite_pos hc]
+        have hAgree : o.val = runSteps step init ((lo + hi) / 2) := by
+          simpa [honestChallenger] using hc
+        apply courtBisect_cheater H root posDirs step init claim L hClaim W
+        · exact hOk'
+        · refine ⟨by omega, hle, Or.inr ⟨o, hoMem, hIdx, hAgree⟩, ?_⟩
+          rcases hHi with h | ⟨x, hx, hxi, hxv⟩
+          · exact Or.inl h
+          · exact Or.inr ⟨x, hlift x hx, hxi, hxv⟩
+      · rw [ite_neg hc]
+        have hDis : o.val ≠ runSteps step init ((lo + hi) / 2) := by
+          intro h; apply hc; simp [honestChallenger, h]
+        apply courtBisect_cheater H root posDirs step init claim L hClaim W
+        · exact hOk'
+        · refine ⟨by omega, by omega, ?_, Or.inr ⟨o, hoMem, hIdx, hDis⟩⟩
+          rcases hLo with h | ⟨x, hx, hxi, hxv⟩
+          · exact Or.inl h
+          · exact Or.inr ⟨x, hlift x hx, hxi, hxv⟩
+  · rw [dite_neg hgap]
+    exact courtOneStep_cheater H root posDirs step init claim L hClaim W lo hi tr hOk hInv hgap
+termination_by hi - lo
+decreasing_by all_goals omega
+
+/-- **Closes `L8` (`bisect_court_false_claim_slashed_or_collision`).** For a false terminal claim
+    `claim ≠ runSteps step init L` (`L ≥ 1`), any Merkle hash `H`, any posted root, any leaf
+    address map and EVERY adaptive worker strategy `W`, the non-clairvoyant court run with the
+    honest re-executing challenger either slashes the worker, or the reduction
+    `extractTranscriptCollision H` applied to the public on-chain transcript alone outputs an
+    explicit Merkle collision (`x ≠ x'` with equal hash). -/
+theorem bisect_court_false_claim_slashed_or_collision
+    (H : MerkleHash S Digest) (root : Digest) (posDirs : Nat → List Bool)
+    (step : S → S) (init claim : S) (L : Nat) (hL : 0 < L)
+    (hClaim : claim ≠ runSteps step init L) (W : BisectWorker S Digest) :
+    let r := courtRun H root posDirs step init claim L W (honestChallenger step init)
+    r.1 = .slashWorker ∨ ∃ c, extractTranscriptCollision H r.2 = some c ∧ c.Valid H :=
+  courtBisect_cheater H root posDirs step init claim L hClaim W 0 L []
+    (fun _ h => by cases h) ⟨hL, Nat.le_refl L, Or.inl rfl, Or.inl rfl⟩
+
+/-- Honest opening of a committed tree at address `ds`. -/
+def treeOpen (H : MerkleHash S Digest) :
+    MerkleTree S → List Bool → Option (S × List (MerkleStep Digest))
+  | .leaf v, [] => some (v, [])
+  | .node l r, false :: ds =>
+      match treeOpen H l ds with
+      | some (v, p) => some (v, .fromLeft (treeRoot H r) :: p)
+      | none => none
+  | .node l r, true :: ds =>
+      match treeOpen H r ds with
+      | some (v, p) => some (v, .fromRight (treeRoot H l) :: p)
+      | none => none
+  | _, _ => none
+
+omit [DecidableEq S] [DecidableEq Digest] in
+theorem treeOpen_spec (H : MerkleHash S Digest) :
+    ∀ (t : MerkleTree S) (ds : List Bool) (v : S), treeLookup t ds = some v →
+      ∃ p, treeOpen H t ds = some (v, p) ∧ pathDirections p = ds ∧
+        computeMerkleRootTD H v p = treeRoot H t
+  | .leaf w, [], v, h => by
+      simp only [treeLookup, Option.some.injEq] at h; subst h
+      exact ⟨[], rfl, rfl, rfl⟩
+  | .leaf _, _ :: _, _, h => by simp [treeLookup] at h
+  | .node _ _, [], _, h => by simp [treeLookup] at h
+  | .node l r, false :: ds, v, h => by
+      simp only [treeLookup] at h
+      rcases treeOpen_spec H l ds v h with ⟨p, hp, hd, hr⟩
+      refine ⟨.fromLeft (treeRoot H r) :: p, ?_, ?_, ?_⟩
+      · simp only [treeOpen, hp]
+      · simp only [pathDirections, hd]
+      · simp only [computeMerkleRootTD, hr, treeRoot]
+  | .node l r, true :: ds, v, h => by
+      simp only [treeLookup] at h
+      rcases treeOpen_spec H r ds v h with ⟨p, hp, hd, hr⟩
+      refine ⟨.fromRight (treeRoot H l) :: p, ?_, ?_, ?_⟩
+      · simp only [treeOpen, hp]
+      · simp only [pathDirections, hd]
+      · simp only [computeMerkleRootTD, hr, treeRoot]
+
+/-- The honest worker answers every query from its committed tree. -/
+def honestBisectWorker (H : MerkleHash S Digest) (tree : MerkleTree S) (posDirs : Nat → List Bool) :
+    BisectWorker S Digest :=
+  fun _ k => treeOpen H tree (posDirs k)
+
+omit [DecidableEq S] in
+theorem honest_courtQuery (H : MerkleHash S Digest) (tree : MerkleTree S) (posDirs : Nat → List Bool)
+    (step : S → S) (init : S) (L : Nat)
+    (hCommit : ∀ k, k ≤ L → treeLookup tree (posDirs k) = some (runSteps step init k))
+    (tr : List (CourtOpening S Digest)) (k : Nat) (hk : k ≤ L) :
+    ∃ o, courtQuery H (treeRoot H tree) posDirs (honestBisectWorker H tree posDirs) tr k = some o ∧
+      o.val = runSteps step init k := by
+  rcases treeOpen_spec H tree (posDirs k) _ (hCommit k hk) with ⟨p, hp, hd, hr⟩
+  have hok : openingOk H (treeRoot H tree) posDirs ⟨k, runSteps step init k, p⟩ = true := by
+    simp only [openingOk, Bool.and_eq_true, decide_eq_true_eq]; exact ⟨hd, hr⟩
+  refine ⟨⟨k, runSteps step init k, p⟩, ?_, rfl⟩
+  unfold courtQuery
+  simp only [honestBisectWorker, hp]
+  rw [ite_pos hok]
+
+theorem honest_courtBisect (H : MerkleHash S Digest) (tree : MerkleTree S) (posDirs : Nat → List Bool)
+    (step : S → S) (init : S) (L : Nat)
+    (hCommit : ∀ k, k ≤ L → treeLookup tree (posDirs k) = some (runSteps step init k))
+    (C : BisectChallenger S Digest) (lo hi : Nat) (tr : List (CourtOpening S Digest))
+    (hlt : lo < hi) (hle : hi ≤ L) :
+    (courtBisect H (treeRoot H tree) posDirs step init (runSteps step init L) L
+      (honestBisectWorker H tree posDirs) C lo hi tr).1 = .exonerateWorker := by
+  unfold courtBisect
+  by_cases hgap : lo + 1 < hi
+  · rw [dite_pos hgap]
+    rcases honest_courtQuery H tree posDirs step init L hCommit tr ((lo + hi) / 2) (by omega) with
+      ⟨o, hq, _⟩
+    simp only [hq]
+    split
+    · exact honest_courtBisect H tree posDirs step init L hCommit C _ hi _ (by omega) hle
+    · exact honest_courtBisect H tree posDirs step init L hCommit C lo _ _ (by omega) (by omega)
+  · rw [dite_neg hgap]
+    have hhi : hi = lo + 1 := by omega
+    unfold courtOneStep
+    rcases honest_courtQuery H tree posDirs step init L hCommit tr lo (by omega) with ⟨oLo, hqLo, hvLo⟩
+    rcases honest_courtQuery H tree posDirs step init L hCommit (tr ++ [oLo]) hi hle with
+      ⟨oHi, hqHi, hvHi⟩
+    simp only [hqLo, hqHi]
+    have hcheck : (lo ≠ 0 ∨ oLo.val = init) ∧ (hi ≠ L ∨ oHi.val = runSteps step init L) ∧
+        step oLo.val = oHi.val := by
+      refine ⟨?_, ?_, ?_⟩
+      · by_cases h0 : lo = 0
+        · exact Or.inr (by rw [hvLo, h0]; rfl)
+        · exact Or.inl h0
+      · by_cases hL : hi = L
+        · exact Or.inr (by rw [hvHi, hL])
+        · exact Or.inl hL
+      · rw [hvLo, hvHi, hhi]; rfl
+    rw [ite_pos hcheck]
+termination_by hi - lo
+decreasing_by all_goals omega
+
+/-- **Honest-worker framing immunity of the non-clairvoyant court
+    (`bisect_court_honest_worker_exonerated`).** A worker whose tree commits the true trace at
+    every address `posDirs k`, `k ≤ L`, and who claims the true result, is exonerated against
+    EVERY (possibly malicious) challenger. -/
+theorem bisect_court_honest_worker_exonerated
+    (H : MerkleHash S Digest) (tree : MerkleTree S) (posDirs : Nat → List Bool)
+    (step : S → S) (init : S) (L : Nat) (hL : 0 < L)
+    (hCommit : ∀ k, k ≤ L → treeLookup tree (posDirs k) = some (runSteps step init k))
+    (C : BisectChallenger S Digest) :
+    (courtRun H (treeRoot H tree) posDirs step init (runSteps step init L) L
+      (honestBisectWorker H tree posDirs) C).1 = .exonerateWorker :=
+  honest_courtBisect H tree posDirs step init L hCommit C 0 L [] hL (Nat.le_refl L)
+
+/-- With an injective hash (e.g. the free "hash" `Digest = MerkleTree S`), collisions cannot
+    exist, so every cheater is slashed: the collision disjunct is the only escape. -/
+theorem bisect_court_false_claim_slashed_of_injective
+    (H : MerkleHash S Digest)
+    (hLeafInj : ∀ x y, H.hashLeaf x = H.hashLeaf y → x = y)
+    (hNodeInj : ∀ a b a' b', H.hashNode a b = H.hashNode a' b' → a = a' ∧ b = b')
+    (root : Digest) (posDirs : Nat → List Bool) (step : S → S) (init claim : S) (L : Nat)
+    (hL : 0 < L) (hClaim : claim ≠ runSteps step init L) (W : BisectWorker S Digest) :
+    (courtRun H root posDirs step init claim L W (honestChallenger step init)).1 = .slashWorker := by
+  rcases bisect_court_false_claim_slashed_or_collision H root posDirs step init claim L hL hClaim W
+    with h | ⟨c, _, hv⟩
+  · exact h
+  · exfalso
+    cases c with
+    | leaf x y => exact hv.1 (hLeafInj x y hv.2)
+    | node a b a' b' =>
+      have := hNodeInj a b a' b' hv.2
+      rcases hv.1 with h | h
+      · exact h this.1
+      · exact h this.2
+
+end BisectCourt
 
 /-! ## 5. Negative Floor 5 & Positive Theorem 4c: Channel PDA Escape vs Bond-Direct Unbond Safety -/
 
