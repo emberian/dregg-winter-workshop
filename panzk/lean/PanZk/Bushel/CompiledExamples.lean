@@ -7,8 +7,16 @@ import PanZk.Bushel.Examples
 `BushelProg`s. Each gets its `OpCert` from `progOpCert`: the per-operation proof is that
 `BushelProg.run` computes the bushel's `step` on encodings, a statement about two pure functions.
 
-`rev_prog_fits`, `tab_prog_fits`, and `tab_fits`, `lp_fits` for the hand-written circuits of
-`PanZk.Bushel.Examples`: the emitted `WPRG` bytes of each circuit decode to the circuit.
+`tabProg` is the only circuit of the tab escrow. Its argument words are the operation and what
+the step reads of the verified call context: the caller, the principal the operation is done
+for, the cap of the caller's grant, and the verified era. The circuit checks the escrow's
+authority rules on those words; that the words come from a verified context is the host's
+check, not the circuit's. A refused call returns `0` and leaves memory as it was; the circuit
+does not output the refusal's reason. Its exit stores five of the ten cells
+(`tab_written_cells`).
+
+`rev_prog_fits`, `tab_prog_fits`, and `lp_fits` for the hand-written circuit of the liquidity
+position: the emitted `WPRG` bytes of each circuit decode to the circuit.
 
 `branchLoop`: an operation whose two branches cost different clocks. As written, its clock tells
 the branches apart; padded to a bucket, every run ends at the same clock. -/
@@ -33,9 +41,9 @@ def revArm (i : Nat) (k : BushelProg) : BushelProg :=
 
 def revProg : BushelProg := revArm 0 (revArm 1 (revArm 2 (revArm 3 .reject)))
 
-theorem rev_prog_step (q : Unit) (s : RevState) (o : RevOp) :
+theorem rev_prog_step (c : AuthCtx) (q : Unit) (s : RevState) (o : RevOp) :
     (revProg.run revSg (opEnv [BitVec.ofNat 64 o.limb.val, o.mask] [s 0, s 1, s 2, s 3])).1 =
-      (RevocationSetBushel.step q s o).map fun r => [r.1 0, r.1 1, r.1 2, r.1 3] := by
+      (RevocationSetBushel.step? c q s o).map fun r => [r.1 0, r.1 1, r.1 2, r.1 3] := by
   obtain ⟨⟨limb, hl⟩, mask⟩ := o
   show _ = some [revJoin s ⟨limb, hl⟩ mask 0, revJoin s ⟨limb, hl⟩ mask 1,
     revJoin s ⟨limb, hl⟩ mask 2, revJoin s ⟨limb, hl⟩ mask 3]
@@ -52,75 +60,123 @@ theorem rev_prog_step (q : Unit) (s : RevState) (o : RevOp) :
 
 def revProgSrc : OpSource RevocationSetBushel :=
   progSrc RevocationSetBushel revSg .small revProg (fun s => [s 0, s 1, s 2, s 3])
-    (fun r => [r.1 0, r.1 1, r.1 2, r.1 3]) (fun _ o => [BitVec.ofNat 64 o.limb.val, o.mask])
+    (fun r => [r.1 0, r.1 1, r.1 2, r.1 3]) (fun _ _ o => [BitVec.ofNat 64 o.limb.val, o.mask])
 
 def revProgBody : Stmt := progBody revSg (padProg .small revProg)
 
 theorem revProgCert : OpCert revProgSrc revProgBody :=
   progOpCert _ _ _ _ _ _ _ (by decide +kernel) (by decide +kernel) (by decide +kernel)
-    (fun _ => rfl) (fun _ => rfl) (fun _ _ => rfl) rev_prog_step
+    (fun _ => rfl) (fun _ => rfl) (fun _ _ _ => rfl) rev_prog_step
 
 theorem rev_prog_fits : (opCircuit revProgSrc revProgBody).FitsU32 :=
   revProgCert.fitsU32 (by bushel_counts)
 
 /-! ## `tab` -/
 
-/-- Two arguments (`tag`, `x`) and the cells `asset budget grace expiry settled closed dAsset
-dDelta`, in slots `2 .. 9`. -/
-def tabSg : ProgSig := ⟨2, 8, tabBase⟩
+def tabBase : Word := 8192#64
 
-/-- Tag `0` settles `x`, tag `1` rolls the expiry to `x`, tag `2` expires at era `x`. -/
+/-- The argument words of a call: the operation's tag and operand, then the caller, the principal
+the operation is done for, the cap of the caller's grant, and the verified era. -/
+def tabArgs (c : AuthCtx) (o : TabOp) : List Word :=
+  match o with
+  | .settle tick => [0#64, tick, c.caller, c.actsFor 0, c.grant.budget, c.verifiedEra]
+  | .roll e => [1#64, e, c.caller, c.actsFor 1, c.grant.budget, c.verifiedEra]
+  | .expire => [2#64, 0#64, c.caller, c.actsFor 2, c.grant.budget, c.verifiedEra]
+
+/-- Six arguments (`tag x caller actor cap era`, slots `0 .. 5`) and the cells `asset budget
+grace expiry settled closed payer payee dAsset dDelta`, in slots `6 .. 15`. -/
+def tabSg : ProgSig := ⟨6, 10, tabBase⟩
+
+/-- Tag `0` settles up to the tick `x`, tag `1` rolls the expiry to `x`, tag `2` expires at the
+verified era. Each arm checks authority first. -/
 def tabProg : BushelProg :=
-  .ite (.eq (.var 7) (.lit 0))
-    (.ite (.eq (.var 0) (.lit 0))
-      (.ite (.le (.var 1) (.sub (.var 3) (.var 6)))
-        (.block (.seq (.set 8 (.var 2)) (.seq (.set 9 (.sub (.lit 0) (.var 1)))
-          (.set 6 (.add (.var 6) (.var 1))))) .accept)
-        .reject)
-      (.ite (.eq (.var 0) (.lit 1))
-        (.ite (.le (.var 5) (.var 1)) (.block (.set 5 (.var 1)) .accept) .reject)
-        (.ite (.eq (.var 0) (.lit 2))
-          (.ite (.le (.var 5) (.var 1))
-            (.ite (.le (.var 4) (.sub (.var 1) (.var 5)))
-              (.block (.seq (.set 8 (.var 2))
-                (.seq (.set 9 (.sub (.lit 0) (.sub (.var 3) (.var 6)))) (.set 7 (.lit 1)))) .accept)
+  .ite (.eq (.var 0) (.lit 0))
+    (.ite (.eq (.var 2) (.var 13))
+      (.ite (.eq (.var 3) (.var 12))
+        (.ite (.eq (.var 11) (.lit 0))
+          (.ite (.ltu (.var 10) (.var 1))
+            (.ite (.le (.var 1) (.var 7))
+              (.ite (.le (.var 1) (.var 4))
+                (.block (.seq (.set 14 (.var 6))
+                  (.seq (.set 15 (.sub (.lit 0) (.sub (.var 1) (.var 10)))) (.set 10 (.var 1))))
+                  .accept)
+                .reject)
               .reject)
             .reject)
-          .reject)))
-    .reject
+          .reject)
+        .reject)
+      .reject)
+    (.ite (.eq (.var 0) (.lit 1))
+      (.ite (.eq (.var 3) (.var 12))
+        (.ite (.eq (.var 11) (.lit 0))
+          (.ite (.le (.var 9) (.var 1)) (.block (.set 9 (.var 1)) .accept) .reject)
+          .reject)
+        .reject)
+      (.ite (.eq (.var 0) (.lit 2))
+        (.ite (.eq (.var 3) (.var 12))
+          (.ite (.eq (.var 11) (.lit 0))
+            (.ite (.le (.var 9) (.var 5))
+              (.ite (.le (.var 8) (.sub (.var 5) (.var 9)))
+                (.block (.seq (.set 14 (.var 6))
+                  (.seq (.set 15 (.sub (.lit 0) (.sub (.var 7) (.var 10)))) (.set 11 (.lit 1))))
+                  .accept)
+                .reject)
+              .reject)
+            .reject)
+          .reject)
+        .reject))
+
+/-- **The exit stores five cells of ten.** `asset`, `budget`, `grace`, `payer` and `payee` are
+assigned on no path, so their cells are never stored. -/
+theorem tab_written_cells : writtenCells tabSg tabProg = [3, 4, 5, 8, 9] := by decide
 
 /-- Evaluate `tabProg` on a symbolic state. -/
 macro "tab_run" " [" ls:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
   `(tactic| simp [tabProg, tabSg, opEnv, BushelProg.run, BBody.run, BExp.eval, cellsOf, wordCmp,
       PanZk.Pancake.boolWord, binopW, tabStep, tabArgs, tabCells, deltaPort, List.range_succ,
-      TabEscrowBushel, -BitVec.toNat_sub, $ls,*])
+      TabEscrowBushel, BushelSpec.step?, StepOutcome.toOption, -BitVec.toNat_sub, $ls,*])
 
-theorem tab_prog_step (q : TabParams) (s : TabState) (o : TabOp) :
-    (tabProg.run tabSg (opEnv (tabArgs o) (tabCells s ++ [0#64, 0#64]))).1 =
-      (TabEscrowBushel.step q s o).map fun r => tabCells r.1 ++ deltaPort r.2 := by
-  obtain ⟨asset, budget, grace, expiry, settled, closed⟩ := s
-  show _ = (tabStep _ o).map _
-  by_cases h1 : closed = 0#64
-  · cases o with
-    | settle amount =>
-      by_cases h2 : amount.toNat ≤ (budget - settled).toNat
-      · tab_run [h1, h2, Nat.not_lt.mpr h2]
-      · tab_run [h1, h2, Nat.lt_of_not_le h2]
-    | roll e =>
-      by_cases h2 : expiry.toNat ≤ e.toNat
-      · tab_run [h1, h2, Nat.not_lt.mpr h2]
-      · tab_run [h1, h2, Nat.lt_of_not_le h2]
-    | expire now =>
-      by_cases h2 : expiry.toNat ≤ now.toNat
-      · by_cases h3 : grace.toNat ≤ (now - expiry).toNat
-        · tab_run [h1, h2, h3, Nat.not_lt.mpr h2, Nat.not_lt.mpr h3]
-        · tab_run [h1, h2, h3, Nat.not_lt.mpr h2, Nat.lt_of_not_le h3]
-      · tab_run [h1, h2, Nat.lt_of_not_le h2]
-  · cases o <;> tab_run [h1]
+theorem tab_prog_step (c : AuthCtx) (q : TabParams) (s : TabState) (o : TabOp) :
+    (tabProg.run tabSg (opEnv (tabArgs c o) (tabCells s ++ [0#64, 0#64]))).1 =
+      (TabEscrowBushel.step? c q s o).map fun r => tabCells r.1 ++ deltaPort r.2 := by
+  obtain ⟨asset, budget, grace, expiry, settled, closed, payer, payee⟩ := s
+  cases o with
+  | settle tick =>
+    by_cases h1 : c.caller = payee
+    · by_cases h2 : c.actsFor 0 = payer
+      · by_cases h3 : closed = 0#64
+        · by_cases h4 : settled.toNat < tick.toNat
+          · by_cases h5 : tick.toNat ≤ budget.toNat
+            · by_cases h6 : tick.toNat ≤ c.grant.budget.toNat
+              · tab_run [h1, h2, h3, h4, h5, h6, Nat.not_lt.mpr h5, Nat.not_lt.mpr h6]
+              · tab_run [h1, h2, h3, h4, h5, h6, Nat.not_lt.mpr h5, Nat.lt_of_not_le h6]
+            · tab_run [h1, h2, h3, h4, h5, Nat.lt_of_not_le h5]
+          · tab_run [h1, h2, h3, h4]
+        · tab_run [h1, h2, h3]
+      · tab_run [h1, h2]
+    · tab_run [h1]
+  | roll e =>
+    by_cases h2 : c.actsFor 1 = payer
+    · by_cases h3 : closed = 0#64
+      · by_cases h4 : expiry.toNat ≤ e.toNat
+        · tab_run [h2, h3, h4, Nat.not_lt.mpr h4]
+        · tab_run [h2, h3, h4, Nat.lt_of_not_le h4]
+      · tab_run [h2, h3]
+    · tab_run [h2]
+  | expire =>
+    by_cases h2 : c.actsFor 2 = payer
+    · by_cases h3 : closed = 0#64
+      · by_cases h4 : expiry.toNat ≤ c.verifiedEra.toNat
+        · by_cases h5 : grace.toNat ≤ (c.verifiedEra - expiry).toNat
+          · tab_run [h2, h3, h4, h5, Nat.not_lt.mpr h4, Nat.not_lt.mpr h5]
+          · tab_run [h2, h3, h4, h5, Nat.not_lt.mpr h4, Nat.lt_of_not_le h5]
+        · tab_run [h2, h3, h4, Nat.lt_of_not_le h4]
+      · tab_run [h2, h3]
+    · tab_run [h2]
 
 def tabProgSrc : OpSource TabEscrowBushel :=
   progSrc TabEscrowBushel tabSg .small tabProg (fun s => tabCells s ++ [0#64, 0#64])
-    (fun r => tabCells r.1 ++ deltaPort r.2) (fun _ o => tabArgs o)
+    (fun r => tabCells r.1 ++ deltaPort r.2) (fun c _ o => tabArgs c o)
 
 def tabProgBody : Stmt := progBody tabSg (padProg .small tabProg)
 
@@ -133,15 +189,31 @@ theorem tabProgCert : OpCert tabProgSrc tabProgBody :=
       | [] => rfl
       | [_] => rfl
       | _ :: _ :: _ => rfl)
-    (fun _ o => by cases o <;> rfl) tab_prog_step
+    (fun _ _ o => by cases o <;> rfl) tab_prog_step
 
 theorem tab_prog_fits : (opCircuit tabProgSrc tabProgBody).FitsU32 :=
   tabProgCert.fitsU32 (by bushel_counts)
 
-/-! ## The hand-written circuits -/
+/-- The `WPRG` v1 bytes of the tab escrow's circuit. -/
+def tabWprg : ByteArray := encodeWordCircuitWprg (opCircuit tabProgSrc tabProgBody)
 
-theorem tab_fits : (opCircuit tabSrc tabBody).FitsU32 :=
-  tabCert.fitsU32 (by bushel_counts)
+/-- **Every satisfying trace of the escrow's circuit obeys the authority rules.** If the trace
+carries a call whose context does not authorize the operation, its returned word is `0` and its
+memory ports hold the state unchanged. -/
+theorem tab_circuit_refuses_unauthorized (c : AuthCtx) (q : TabParams) (s : TabState) (o : TabOp)
+    (hun : ¬ tabAuthorized c s o) (tmp : List Word) (clock : Word)
+    (htmp : tmp.length = tabProgSrc.ntmp) (hfuel : tabProgSrc.bucket.fuel ≤ clock.toNat)
+    (w : Nat → BitVec 64) (hsat : (opCircuit tabProgSrc tabProgBody).Sat w)
+    (hin : ∀ i : Fin (nPortsP tabProgSrc.L),
+      (w i.val).toNat = encodeP tabProgSrc.L (tabProgSrc.inSt c q s o tmp clock) i) :
+    w ((opCircuit tabProgSrc tabProgBody).outputOffset + (nPorts tabProgSrc.L + 1)) = 0#64 ∧
+    ∀ k, k < tabProgSrc.L.ncells →
+      w ((opCircuit tabProgSrc tabProgBody).outputOffset + (tabProgSrc.L.nvars + k)) =
+        (tabCells s ++ [0#64, 0#64]).getD k 0 :=
+  bushel_wprg_sound_reject tabProgCert c q s o tmp clock htmp hfuel w hsat hin
+    .unauthorizedCaller (tab_unauthorized_caller_refused c s o hun)
+
+/-! ## The hand-written circuit of the liquidity position -/
 
 set_option maxHeartbeats 4000000 in
 theorem lp_counts : CountsFit (opCircuit lpSrc lpBody) := by bushel_counts
@@ -194,6 +266,7 @@ theorem overBudget_refused :
 #print axioms revProgCert
 #print axioms tabProgCert
 #print axioms tab_prog_fits
+#print axioms tab_circuit_refuses_unauthorized
 #print axioms lp_fits
 #print axioms branchLoop_padded_public
 

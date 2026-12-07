@@ -7,6 +7,7 @@ import PanZk.Zkvm.ProgramSexp
 import PanZk.Compile.Recognize
 import PanZk.Pancake.Codec
 import PanZk.Layerless.WprgEmit
+import PanZk.Bushel.CompiledExamples
 
 open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.ProgramBundle PanZk.Zkvm.ProgramSexp
@@ -35,6 +36,9 @@ open Dsig.Compiler.RegionDescriptor
 * `panzk-zkvm-emit layerless-conservation OUT.wprog`:
   write the compiled `K = 4` multi-asset conservation kernel (`PanZk.Layerless.WprgEmit`)
   as `WPRG` v1 bytes; `conservationWprg_sound_iff` and `conservationKernelWprg_decode` cover them.
+* `panzk-zkvm-emit bushel-tab OUT.wprog`:
+  write the compiled circuit of the tab escrow (`PanZk.Bushel.Examples.tabProg`, through
+  `PanZk.Bushel.Compiler`) as `WPRG` v1 bytes; `tabProgCert` and `tab_prog_fits` cover them.
 * `panzk-zkvm-emit (bundle-wiring | bundle-gates | bundle-xorand | bundle-pancake) PROGRAM.sexp`:
   print a single bundle artifact to stdout. -/
 
@@ -169,6 +173,12 @@ def main (args : List String) : IO UInt32 := do
     let wc := PanZk.Layerless.WprgEmit.conservationCircuit
     IO.FS.writeBinFile outPath bytes
     IO.println s!"LAYERLESS-CONSERVATION -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, bytes={bytes.size})"
+    return 0
+  | ["bushel-tab", outPath] =>
+    let src := PanZk.Bushel.Examples.tabProgSrc
+    let wc := PanZk.Bushel.opCircuit src PanZk.Bushel.Examples.tabProgBody
+    IO.FS.writeBinFile outPath PanZk.Bushel.Examples.tabWprg
+    IO.println s!"BUSHEL-TAB -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputOffset={wc.outputOffset}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, nvars={src.L.nvars}, ncells={src.L.ncells})"
     return 0
   | ["bundle-wprog", path, outPath] =>
     match ← loadCheckedProgram path with

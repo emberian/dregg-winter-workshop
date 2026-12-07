@@ -13,7 +13,9 @@ program), and every `letE` binds the next slot.
   operation.
 * `BushelProg`: a tree of `letE`, `block` and `ite` whose leaves are `reject` and `accept`.
   `accept` commits the fields; `reject` leaves memory as it was. The compiled operation has one
-  exit: the leaves only set the accept flag, and the fields are stored once, after the tree.
+  exit: the leaves only set the accept flag, and after the tree the exit stores the cells whose
+  field some path assigns (`writtenCells`). A field no path assigns still holds the word loaded
+  from its cell, so its cell is not stored.
 
 `BushelProg.run` is the meaning: the committed cells or `none`, and the number of clock ticks
 the run takes.
@@ -695,6 +697,50 @@ theorem BBody.run_frozen : ∀ (b : BBody) (d : Nat) (fz : List Nat) (env : List
       (fun e he => BBody.run_frozen b (d + 1) (d :: fz) e hw he v (List.mem_cons_of_mem _ hv)
         (by omega)) k 0 env hd
 
+/-- The slots a body assigns, on any path. -/
+def BBody.sets : BBody → List Nat
+  | .skip => []
+  | .seq a b => a.sets ++ b.sets
+  | .set v _ => [v]
+  | .letE _ b => b.sets
+  | .ite _ t e => t.sets ++ e.sets
+  | .forRange _ b => b.sets
+  | .tick => []
+
+/-- A body leaves every slot it does not assign as it was. -/
+theorem BBody.run_unset : ∀ (b : BBody) (env : List Word) (v : Nat), v ∉ b.sets →
+    v < env.length → (b.run env).1.getD v 0 = env.getD v 0
+  | .skip, _, _, _, _ => rfl
+  | .tick, _, _, _, _ => rfl
+  | .seq a b, env, v, hv, hvd => by
+    simp only [BBody.sets, List.mem_append, not_or] at hv
+    simp only [BBody.run]
+    rw [BBody.run_unset b _ v hv.2 (by rw [BBody.run_length]; exact hvd),
+      BBody.run_unset a env v hv.1 hvd]
+  | .set v' e, env, v, hv, _ => by
+    have hne : v ≠ v' := by
+      intro h
+      exact hv (by simp [BBody.sets, h])
+    simp only [BBody.run]
+    exact getD_set_ne _ _ _ _ hne
+  | .letE e b, env, v, hv, hvd => by
+    simp only [BBody.sets] at hv
+    simp only [BBody.run]
+    rw [getD_take _ _ _ _ hvd,
+      BBody.run_unset b _ v hv (by simp only [List.length_append, List.length_singleton]; omega),
+      getD_lt _ _ _ _ hvd]
+  | .ite c t e, env, v, hv, hvd => by
+    simp only [BBody.sets, List.mem_append, not_or] at hv
+    simp only [BBody.run]
+    split
+    · exact BBody.run_unset e env v hv.2 hvd
+    · exact BBody.run_unset t env v hv.1 hvd
+  | .forRange k b, env, v, hv, hvd => by
+    simp only [BBody.sets] at hv
+    simp only [BBody.run]
+    exact forIter_frozen b.run env.length v hvd (BBody.run_length b)
+      (fun e he => BBody.run_unset b e v hv (by omega)) k 0 env rfl
+
 /-! ### Bodies: scoping, loop bounds and the panLang translation -/
 
 theorem setStmt_wf (L : Layout) (sc : List Nat) (d v : Nat) (e : BExp) (hd : d + 1 ≤ L.nvars)
@@ -1112,7 +1158,53 @@ theorem run_frozen (sg : ProgSig) : ∀ (p : BushelProg) (d : Nat) (env : List W
   | .reject, _, _, _, _, _, _, _ => rfl
   | .accept, _, _, _, _, _, _, _ => rfl
 
+/-- The slots a program assigns, on any path. -/
+def sets : BushelProg → List Nat
+  | .letE _ k => k.sets
+  | .block b k => b.sets ++ k.sets
+  | .ite _ t e => t.sets ++ e.sets
+  | .reject => []
+  | .accept => []
+
+/-- A program leaves every slot it does not assign as it was. -/
+theorem run_unset (sg : ProgSig) : ∀ (p : BushelProg) (env : List Word) (v : Nat), v ∉ p.sets →
+    v < env.length → (p.run sg env).2.1.getD v 0 = env.getD v 0
+  | .letE e k, env, v, hv, hvd => by
+    simp only [sets] at hv
+    simp only [run]
+    rw [getD_take _ _ _ _ hvd,
+      run_unset sg k _ v hv (by simp only [List.length_append, List.length_singleton]; omega),
+      getD_lt _ _ _ _ hvd]
+  | .block b k, env, v, hv, hvd => by
+    simp only [sets, List.mem_append, not_or] at hv
+    simp only [run]
+    rw [run_unset sg k _ v hv.2 (by rw [BBody.run_length]; exact hvd),
+      BBody.run_unset b env v hv.1 hvd]
+  | .ite c t e, env, v, hv, hvd => by
+    simp only [sets, List.mem_append, not_or] at hv
+    simp only [run]
+    split
+    · exact run_unset sg e env v hv.2 hvd
+    · exact run_unset sg t env v hv.1 hvd
+  | .reject, _, _, _, _ => rfl
+  | .accept, _, _, _, _ => rfl
+
 end BushelProg
+
+/-- **The cells an operation can write**: cell `j` is listed when some path of the program
+assigns its field slot. The exit stores these cells and no others. -/
+def writtenCells (sg : ProgSig) (p : BushelProg) : List Nat :=
+  (List.range sg.ncells).filter fun j => p.sets.contains (sg.nargs + j)
+
+theorem writtenCells_lt (sg : ProgSig) (p : BushelProg) :
+    ∀ j ∈ writtenCells sg p, j < sg.ncells :=
+  fun _ hj => List.mem_range.mp (List.mem_filter.mp hj).1
+
+/-- A cell outside `writtenCells` has a field slot the program never assigns. -/
+theorem not_mem_sets_of_not_written (sg : ProgSig) (p : BushelProg) (j : Nat) (hj : j < sg.ncells)
+    (hn : j ∉ writtenCells sg p) : sg.nargs + j ∉ p.sets := by
+  intro hm
+  exact hn (List.mem_filter.mpr ⟨List.mem_range.mpr hj, by simpa using hm⟩)
 
 /-! ### Programs: scoping, loop bounds and the panLang translation -/
 
@@ -1236,6 +1328,28 @@ theorem setAll_range (f : Nat → Word) (n : Nat) (m : List Word) (h : m.length 
   have hi' : i < n := by simpa [setAll_length, h] using hi
   rw [setAll_getD f _ m i (by omega)]
   simp [List.getD_eq_getElem?_getD, hi']
+
+/-- Writing only the listed cells gives every cell its value, when the cells not listed already
+hold theirs. -/
+theorem setAll_written (f : Nat → Word) (n : Nat) (js : List Nat) (m : List Word)
+    (h : m.length = n) (hun : ∀ j, j < n → j ∉ js → m.getD j 0 = f j) :
+    setAll f js m = (List.range n).map f := by
+  apply ext_getD (by simp [setAll_length, h])
+  intro i hi
+  have hi' : i < n := by simpa [setAll_length, h] using hi
+  rw [setAll_getD f _ m i (by omega)]
+  by_cases hm : i ∈ js
+  · simp [List.getD_eq_getElem?_getD, hi', hm]
+  · simp only [hm, ↓reduceIte, hun i hi' hm]
+    simp [List.getD_eq_getElem?_getD, hi']
+
+theorem getD_append_add : ∀ (a b : List Word) (j : Nat),
+    (a ++ b).getD (a.length + j) 0 = b.getD j 0
+  | [], b, j => by simp
+  | x :: a, b, j => by
+    have e : (x :: a).length + j = (a.length + j) + 1 := by simp only [List.length_cons]; omega
+    rw [e, List.cons_append, List.getD_cons_succ]
+    exact getD_append_add a b j
 
 theorem storeCell_exec (L : Layout) (sg : ProgSig) (hb : L.base = sg.base) (d j : Nat)
     (env : List Word) (j0 j1 : Word) (jr mem : List Word) (clock rv : Word)
@@ -1384,20 +1498,21 @@ theorem BushelProg.run_cells (sg : ProgSig) : ∀ (p : BushelProg) (env c : List
 
 /-! ## The single exit -/
 
-/-- Declare the accept flag, run the tree, store the fields when the flag is set, and return the
-flag. -/
+/-- Declare the accept flag, run the tree, store the fields the program can write when the flag
+is set, and return the flag. A field no path assigns still holds the word loaded from its cell,
+so its cell is not stored. -/
 def epilogue (sg : ProgSig) (B : Nat) (p : BushelProg) : Stmt :=
   .dec (sg.nargs + sg.ncells) (BExp.const 0).toF
     (.seq (p.toStmt sg B (sg.nargs + sg.ncells + 1))
       (.seq (.ite (BExp.var (sg.nargs + sg.ncells)).toF
-          (commitStmt sg (sg.nargs + sg.ncells + 1) (List.range sg.ncells)) .skip)
+          (commitStmt sg (sg.nargs + sg.ncells + 1) (writtenCells sg p)) .skip)
         (.ret (BExp.var (sg.nargs + sg.ncells)).toF)))
 
 def epiloguePan (sg : ProgSig) (p : BushelProg) : Pan.Prog :=
   .Dec (vn (sg.nargs + sg.ncells)) .One (BExp.const 0).toPan
     (.Seq (p.toPan sg (sg.nargs + sg.ncells + 1))
       (.Seq (.If (BExp.var (sg.nargs + sg.ncells)).toPan
-          (commitPan sg (List.range sg.ncells)) .Skip)
+          (commitPan sg (writtenCells sg p)) .Skip)
         (.Return (BExp.var (sg.nargs + sg.ncells)).toPan)))
 
 theorem epilogue_wf (L : Layout) (sg : ProgSig) (B : Nat) (p : BushelProg) (sc : List Nat)
@@ -1412,7 +1527,7 @@ theorem epilogue_wf (L : Layout) (sg : ProgSig) (B : Nat) (p : BushelProg) (sc :
     ⟨by omega, List.mem_cons_self⟩
   exact ⟨by omega, trivial,
     BushelProg.toStmt_wf L sg B p _ _ hw (by omega) (Nat.lt_succ_self _) hsc',
-    ⟨hv, commitStmt_wf L sg _ _ (by omega) hsc' (by omega) _ fun j hj => List.mem_range.mp hj,
+    ⟨hv, commitStmt_wf L sg _ _ (by omega) hsc' (by omega) _ (writtenCells_lt sg p),
       trivial⟩, hv⟩
 
 theorem epilogue_allBound (sg : ProgSig) (B : Nat) (p : BushelProg) :
@@ -1427,15 +1542,17 @@ theorem epiloguePan_compile (sg : ProgSig) (B : Nat) (p : BushelProg) (ctxt : Co
   rw [epiloguePan, compile_dec_B h _ rfl, compile_seq, compile_seq, compile_if_B h.push _ hv,
     compile_return_B h.push _ hv, compile_skip,
     BushelProg.compile_toPan sg B p _ _ h.push hw (Nat.lt_succ_self _),
-    commitPan_compile sg h.push _ fun j hj => by have := List.mem_range.mp hj; omega]
+    commitPan_compile sg h.push _ fun j hj => by have := writtenCells_lt sg p j hj; omega]
   rfl
 
 /-- **The single exit computes `BushelProg.run`**: from the arguments and the fields in the
-slots it returns the accept word, stores the committed fields, and restores the flag slot. -/
+slots, each field slot holding the word of its cell, it returns the accept word, stores the
+written fields so that memory holds every committed field, and restores the flag slot. -/
 theorem epilogue_exec (L : Layout) (sg : ProgSig) (hb : L.base = sg.base) (B : Nat)
     (hB : B < 2 ^ 64) (p : BushelProg) (hw : p.wf sg (sg.nargs + sg.ncells + 1) = true)
     (hl : p.maxLoop ≤ B) (hnc : sg.ncells < 2 ^ 61) (env junk mem : List Word) (a0 clock rv : Word)
     (henv : env.length = sg.nargs + sg.ncells) (hm : mem.length = sg.ncells)
+    (hem : ∀ j, j < sg.ncells → env.getD (sg.nargs + j) 0 = mem.getD j 0)
     (hjunk : max p.need 2 ≤ junk.length) (hcl : (p.run sg (env ++ [0])).2.2 ≤ clock.toNat) :
     exec L (epilogue sg B p) true (stOf (env ++ a0 :: junk) mem clock rv) =
       doneSt ((p.run sg (env ++ [0])).2.1.take (sg.nargs + sg.ncells) ++ a0 :: junk)
@@ -1456,9 +1573,14 @@ theorem epilogue_exec (L : Layout) (sg : ProgSig) (hb : L.base = sg.base) (B : N
       (Nat.lt_succ_self _) (by simp only [List.length_cons] at hjunk ⊢; omega) hcl,
     exec_ite_B]
   have hrc := BushelProg.run_cells sg p (env ++ [0])
-  generalize p.run sg (env ++ [0]) = r at he1 hfz hrc ⊢
+  have hun : ∀ j, j < sg.ncells → j ∉ writtenCells sg p →
+      mem.getD j 0 = (p.run sg (env ++ [0])).2.1.getD (sg.nargs + j) 0 := fun j hj hn => by
+    rw [BushelProg.run_unset sg p (env ++ [0]) (sg.nargs + j)
+      (not_mem_sets_of_not_written sg p j hj hn)
+      (by rw [hlen1]; omega), getD_lt _ _ _ _ (by rw [henv]; omega), hem j hj]
+  generalize p.run sg (env ++ [0]) = r at he1 hfz hrc hun ⊢
   obtain ⟨res, r1, t⟩ := r
-  simp only at he1 hfz hrc ⊢
+  simp only at he1 hfz hrc hun ⊢
   cases res with
   | none =>
     have hv : (BExp.var (sg.nargs + sg.ncells)).eval (r1 ++ j0 :: j1 :: jr) = 0 :=
@@ -1481,8 +1603,13 @@ theorem epilogue_exec (L : Layout) (sg : ProgSig) (hb : L.base = sg.base) (B : N
         getD_set_ne _ _ _ _ (by have := List.mem_range.mp hj; omega)
     simp only [markAcc, outMem, accWord, hv, h10, ↓reduceIte]
     rw [commitStmt_exec L sg hb _ _ j0 j1 jr _ rv hlen2 (by omega) _ mem hm hnc
-        (fun j hj => List.mem_range.mp hj),
-      exec_ret_B, hv, setAll_range _ _ _ hm, hcells, decOut_doneSt, getD_at _ _ _ _ _ henv,
+        (writtenCells_lt sg p),
+      exec_ret_B, hv,
+      setAll_written _ _ _ _ hm (fun j hj hn => by
+        show mem.getD j 0 = (r1.set (sg.nargs + sg.ncells) 1).getD (sg.nargs + j) 0
+        rw [getD_set_ne _ _ _ _ (by omega)]
+        exact hun j hj hn),
+      hcells, decOut_doneSt, getD_at _ _ _ _ _ henv,
       set_take _ _ _ a0 hlen2, take_set', List.set_eq_of_length_le (by simp [he1])]
 
 /-! ## The entry function -/
@@ -1639,7 +1766,8 @@ theorem entryBody_exec (L : Layout) (sg : ProgSig) (hb : L.base = sg.base) (B : 
       args.length).length = sg.ncells := by
     rw [List.length_drop, htl]; omega
   have hinner := epilogue_exec L sg hb B hB p hw hl hnc (args ++ cells) junk cells a0
-    (subN clock 1) rv hlen hcells hjunk (by rw [toNat_subN _ _ (by omega)]; omega)
+    (subN clock 1) rv hlen hcells (fun j _ => by rw [← hargs]; exact getD_append_add args cells j)
+    hjunk (by rw [toNat_subN _ _ (by omega)]; omega)
   rw [subN_subN, hpre] at hinner
   have hmain := loadCells_exec L sg hb _ args (a0 :: junk) cells (subN clock 1) rv hcells hnc
     hargs _ _ _ _ hcs hinner sg.ncells 0 tc (by omega) htc
