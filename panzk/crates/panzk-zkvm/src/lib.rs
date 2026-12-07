@@ -66,6 +66,7 @@ use panzk_xorand::{Circuit as XorAndCircuit, XorAndCo, XorAndProof};
 pub mod angelic_cert;
 pub mod app_glue;
 pub mod bundle;
+pub mod bushel_host;
 pub mod program;
 pub mod residual_membrane;
 pub mod sem_vm;

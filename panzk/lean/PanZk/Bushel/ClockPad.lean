@@ -19,7 +19,7 @@ with different clocks, and the clock then says which branch was taken.
   rejected and whatever branches it takes, ends at `clock - bucket.fuel`.
 * `progOpCert`: the padded program of a bushel operation has an `OpCert`, so every theorem of
   `PanZk.Bushel.Translate` holds for it. What is left to prove per operation is that
-  `BushelProg.run` computes the bushel's `step` on encodings. -/
+  `BushelProg.run` computes the bushel's `step` on the encodings of the call and the state. -/
 
 namespace PanZk.Bushel
 
@@ -355,7 +355,7 @@ theorem synthMaxTicks_bounds (sg : ProgSig) (p : BushelProg) (env : List Word) :
 layout, and the codecs of the bushel. -/
 def progSrc (B : BushelSpec) (sg : ProgSig) (bucket : EnvelopeBucket) (p : BushelProg)
     (encMem : B.State → List Word) (encOut : B.State × DeltaVec → List Word)
-    (encArgs : B.Params → B.Op → List Word) : OpSource B where
+    (encArgs : AuthCtx → B.Params → B.Op → List Word) : OpSource B where
   code := progCode sg (padProg bucket p)
   start := mainName
   bound := (padProg bucket p).maxLoop
@@ -372,13 +372,14 @@ checks and fits its bucket, the padded program has an `OpCert` as soon as `Bushe
 computes the bushel's `step` on encodings: no execution of the compiled body is needed. -/
 theorem progOpCert (B : BushelSpec) (sg : ProgSig) (bucket : EnvelopeBucket) (p : BushelProg)
     (encMem : B.State → List Word) (encOut : B.State × DeltaVec → List Word)
-    (encArgs : B.Params → B.Op → List Word)
+    (encArgs : AuthCtx → B.Params → B.Op → List Word)
     (hok : p.ok sg = true) (hfuel : synthMaxTicks p ≤ bucket.fuel)
     (hcost : regionCost (entryRegion (progLayout sg (padProg bucket p))
       (progBody sg (padProg bucket p))) ≤ 2 ^ 24)
     (hmem : ∀ s, (encMem s).length = sg.ncells) (hout : ∀ r, (encOut r).length = sg.ncells)
-    (hargs : ∀ q o, (encArgs q o).length = sg.nargs)
-    (hstep : ∀ q s o, (p.run sg (opEnv (encArgs q o) (encMem s))).1 = (B.step q s o).map encOut) :
+    (hargs : ∀ c q o, (encArgs c q o).length = sg.nargs)
+    (hstep : ∀ c q s o,
+      (p.run sg (opEnv (encArgs c q o) (encMem s))).1 = (B.step? c q s o).map encOut) :
     OpCert (progSrc B sg bucket p encMem encOut encArgs) (progBody sg (padProg bucket p)) where
   entry := progCode_entry sg _ (padProg_ok sg bucket p hok)
   bound := (BushelProg.ok_parts (padProg_ok sg bucket p hok)).2.2.1
@@ -389,13 +390,13 @@ theorem progOpCert (B : BushelSpec) (sg : ProgSig) (bucket : EnvelopeBucket) (p 
   outLen := hout
   argsLen := hargs
   refines := by
-    intro q s o tmp clock htmp hcl
-    have h := padded_exec sg bucket p hok hfuel (encArgs q o) (encMem s) tmp clock (hargs q o)
+    intro c q s o tmp clock htmp hcl
+    have h := padded_exec sg bucket p hok hfuel (encArgs c q o) (encMem s) tmp clock (hargs c q o)
       (hmem s) htmp hcl
     refine Eq.trans h ?_
     rw [hstep]
     unfold OpSource.outSt OpSource.image
-    cases B.step q s o <;> rfl
+    cases B.step? c q s o <;> rfl
 
 #print axioms padToBucket_exact_fuel_all_paths
 #print axioms progOpCert

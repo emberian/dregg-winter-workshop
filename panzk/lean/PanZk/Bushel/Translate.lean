@@ -5,22 +5,24 @@ import PanZk.Zkvm.WordCompile
 /-! # `PanZk.Bushel.Translate` — a bushel operation as panLang, a word circuit, and `WPRG` bytes
 
 An `OpSource B` is the word-level form of one operation of the bushel `B`: a panLang program
-with an entry function taking the operation's argument words, a memory layout holding the state
+with an entry function taking the argument words of a call, a memory layout holding the state
 and the conservation ports as word cells, and the codecs between `B`'s state, results and
-operations and those words.
+calls and those words. The argument words encode the operation and what the step reads of the
+verified call context (`AuthCtx`); the circuit checks the step on those words and does not check
+how the context was verified.
 
 `compileBushelOp` runs the verified panLang → crepLang translation, reads the entry function as a
 procedure body, lowers it to a 64-bit `WordCircuit` and serialises the circuit as `WPRG` v1
 bytes. It is translation validation: the artifact is certified by an `OpCert`, whose one semantic
 obligation is `refines` — the unrolled execution of the compiled body on the encoding of
-`(p, s, o)` is the encoding of `B.step p s o`. The other obligations are decidable checks.
+`(c, p, s, o)` is the encoding of `B.step c p s o`. The other obligations are decidable checks.
 
 From an `OpCert`:
 
 * `bushel_wprg_sound`, `bushel_wprg_sound_step`: a word trace satisfying the circuit on the
-  encoded inputs has the encoding of `B.step p s o` on its output ports; if its returned word is
+  encoded inputs has the encoding of `B.step c p s o` on its output ports; if its returned word is
   `1` then the step was accepted and the memory ports hold the new state and deltas.
-* `bushel_wprg_complete`: every `(p, s, o)` has a satisfying trace.
+* `bushel_wprg_complete`: every `(c, p, s, o)` has a satisfying trace.
 * `bushel_wprog_bytes_sound`: the same for any circuit decoded from the emitted bytes.
 * `bushel_fuel_public`: the clock consumed is the bucket's fuel, on the accepted and on the
   rejected path alike, for every state and operation. The clock is a public output of the
@@ -84,28 +86,28 @@ structure OpSource (B : BushelSpec) where
   encMem : B.State → List Word
   /-- The memory image after an accepted step: the new state and the emitted deltas. -/
   encOut : B.State × DeltaVec → List Word
-  /-- The argument words of an operation. -/
-  encArgs : B.Params → B.Op → List Word
+  /-- The argument words of a call: the operation and what the step reads of the context. -/
+  encArgs : AuthCtx → B.Params → B.Op → List Word
 
 namespace OpSource
 
 variable {B : BushelSpec} (src : OpSource B)
 
 /-- The returned word and final memory of a step: `1` and the result's image when accepted, `0`
-and the unchanged memory when rejected. -/
-def image (p : B.Params) (s : B.State) (o : B.Op) : Word × List Word :=
-  match B.step p s o with
+and the unchanged memory when refused. The refusal's reason is not in the image. -/
+def image (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) : Word × List Word :=
+  match B.step? c p s o with
   | some r => (1#64, src.encOut r)
   | none => (0#64, src.encMem s)
 
 /-- The machine state the operation starts from. -/
-def inSt (p : B.Params) (s : B.State) (o : B.Op) (tmp : List Word) (clock : Word) : St :=
-  ⟨⟨src.encArgs p o ++ tmp, src.encMem s, clock, true⟩, false, 0#64, false, false⟩
+def inSt (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) (tmp : List Word) (clock : Word) : St :=
+  ⟨⟨src.encArgs c p o ++ tmp, src.encMem s, clock, true⟩, false, 0#64, false, false⟩
 
 /-- The machine state the operation must end in. -/
-def outSt (p : B.Params) (s : B.State) (o : B.Op) (tmp : List Word) (clock : Word) : St :=
-  ⟨⟨src.encArgs p o ++ tmp, (src.image p s o).2, clock - BitVec.ofNat 64 src.bucket.fuel, true⟩,
-    true, (src.image p s o).1, false, false⟩
+def outSt (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) (tmp : List Word) (clock : Word) : St :=
+  ⟨⟨src.encArgs c p o ++ tmp, (src.image c p s o).2, clock - BitVec.ofNat 64 src.bucket.fuel, true⟩,
+    true, (src.image c p s o).1, false, false⟩
 
 end OpSource
 
@@ -138,11 +140,11 @@ structure OpCert {B : BushelSpec} (src : OpSource B) (body : Stmt) : Prop where
   nvars : src.L.nvars = src.nargs + src.ntmp
   memLen : ∀ s, (src.encMem s).length = src.L.ncells
   outLen : ∀ r, (src.encOut r).length = src.L.ncells
-  argsLen : ∀ p o, (src.encArgs p o).length = src.nargs
+  argsLen : ∀ c p o, (src.encArgs c p o).length = src.nargs
   /-- The compiled body computes `B.step` on encodings, in exactly the bucket's fuel. -/
-  refines : ∀ (p : B.Params) (s : B.State) (o : B.Op) (tmp : List Word) (clock : Word),
+  refines : ∀ (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) (tmp : List Word) (clock : Word),
     tmp.length = src.ntmp → src.bucket.fuel ≤ clock.toNat →
-      execEntry src.L body (src.inSt p s o tmp clock) = src.outSt p s o tmp clock
+      execEntry src.L body (src.inSt c p s o tmp clock) = src.outSt c p s o tmp clock
 
 section Cert
 
@@ -162,52 +164,52 @@ theorem OpCert.boundsWord (cert : OpCert src body) : body.BoundsWord :=
 theorem OpCert.isWord (cert : OpCert src body) : (entryRegion src.L body).IsWord :=
   entryRegion_isWord_scope src.L _ body cert.wf cert.boundsWord
 
-theorem OpCert.shapedIn (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+theorem OpCert.shapedIn (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp) :
-    (src.inSt p s o tmp clock).m.Shaped src.L :=
+    (src.inSt c p s o tmp clock).m.Shaped src.L :=
   ⟨by simp [OpSource.inSt, cert.argsLen, htmp, cert.nvars], by simp [OpSource.inSt, cert.memLen]⟩
 
-theorem OpCert.imageLen (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op) :
-    (src.image p s o).2.length = src.L.ncells := by
+theorem OpCert.imageLen (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) :
+    (src.image c p s o).2.length = src.L.ncells := by
   unfold OpSource.image
-  cases B.step p s o with
+  cases B.step? c p s o with
   | none => exact cert.memLen s
   | some r => exact cert.outLen r
 
-theorem OpCert.shapedOut (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+theorem OpCert.shapedOut (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp) :
-    (src.outSt p s o tmp clock).m.Shaped src.L :=
+    (src.outSt c p s o tmp clock).m.Shaped src.L :=
   ⟨by simp [OpSource.outSt, cert.argsLen, htmp, cert.nvars],
     by simp [OpSource.outSt, cert.imageLen]⟩
 
 /-- The region of the compiled body maps the encoded start state to the encoded step result. -/
-theorem OpCert.region_eval (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+theorem OpCert.region_eval (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp)
     (hfuel : src.bucket.fuel ≤ clock.toNat) :
-    (entryRegion src.L body).eval (encodeP src.L (src.inSt p s o tmp clock)) =
-      encodeP src.L (src.outSt p s o tmp clock) := by
-  rw [entryRegion_eval_scope src.L _ body _ (cert.shapedIn p s o tmp clock htmp) cert.wf
-    cert.boundsWord, cert.refines p s o tmp clock htmp hfuel]
+    (entryRegion src.L body).eval (encodeP src.L (src.inSt c p s o tmp clock)) =
+      encodeP src.L (src.outSt c p s o tmp clock) := by
+  rw [entryRegion_eval_scope src.L _ body _ (cert.shapedIn c p s o tmp clock htmp) cert.wf
+    cert.boundsWord, cert.refines c p s o tmp clock htmp hfuel]
 
 /-! ## Circuit soundness and completeness -/
 
 /-- **Soundness.** A word trace that satisfies the compiled circuit and carries the encoding of
-`(p, s, o)` on its input ports carries the encoding of `B.step p s o` on its output ports. -/
-theorem bushel_wprg_sound (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+`(c, p, s, o)` on its input ports carries the encoding of `B.step c p s o` on its output ports. -/
+theorem bushel_wprg_sound (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp)
     (hfuel : src.bucket.fuel ≤ clock.toNat)
     (w : Nat → BitVec 64) (hsat : (opCircuit src body).Sat w)
     (hin : ∀ i : Fin (nPortsP src.L),
-      (w i.val).toNat = encodeP src.L (src.inSt p s o tmp clock) i) :
+      (w i.val).toNat = encodeP src.L (src.inSt c p s o tmp clock) i) :
     ∀ j : Fin (nPortsP src.L),
       (w ((opCircuit src body).outputOffset + j.val)).toNat =
-        encodeP src.L (src.outSt p s o tmp clock) j := by
+        encodeP src.L (src.outSt c p s o tmp clock) j := by
   obtain ⟨_, hOut⟩ := word_region_eval (entryRegion src.L body) cert.isWord w hsat
   intro j
   have hfun : (fun i : Fin (nPortsP src.L) => (w i.val).toNat) =
-      encodeP src.L (src.inSt p s o tmp clock) := funext hin
+      encodeP src.L (src.inSt c p s o tmp clock) := funext hin
   have h := hOut j
-  rw [hfun, cert.region_eval p s o tmp clock htmp hfuel] at h
+  rw [hfun, cert.region_eval c p s o tmp clock htmp hfuel] at h
   exact h
 
 theorem encodeP_rv (L : Layout) (s : St) (h : nPorts L + 1 < nPortsP L) :
@@ -230,16 +232,16 @@ theorem memPort_lt (L : Layout) (k : Nat) (hk : k < L.ncells) : L.nvars + k < nP
   simp only [nPortsP]; omega
 
 /-- The returned word and the memory ports of a satisfying trace are the step's image. -/
-theorem bushel_wprg_ports (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+theorem bushel_wprg_ports (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp)
     (hfuel : src.bucket.fuel ≤ clock.toNat)
     (w : Nat → BitVec 64) (hsat : (opCircuit src body).Sat w)
     (hin : ∀ i : Fin (nPortsP src.L),
-      (w i.val).toNat = encodeP src.L (src.inSt p s o tmp clock) i) :
-    w ((opCircuit src body).outputOffset + (nPorts src.L + 1)) = (src.image p s o).1 ∧
+      (w i.val).toNat = encodeP src.L (src.inSt c p s o tmp clock) i) :
+    w ((opCircuit src body).outputOffset + (nPorts src.L + 1)) = (src.image c p s o).1 ∧
     ∀ k, k < src.L.ncells →
-      w ((opCircuit src body).outputOffset + (src.L.nvars + k)) = (src.image p s o).2.getD k 0 := by
-  have hs := bushel_wprg_sound cert p s o tmp clock htmp hfuel w hsat hin
+      w ((opCircuit src body).outputOffset + (src.L.nvars + k)) = (src.image c p s o).2.getD k 0 := by
+  have hs := bushel_wprg_sound cert c p s o tmp clock htmp hfuel w hsat hin
   refine ⟨BitVec.eq_of_toNat_eq ?_, fun k hk => BitVec.eq_of_toNat_eq ?_⟩
   · have h := hs ⟨nPorts src.L + 1, rvPort_lt src.L⟩
     rw [encodeP_rv] at h
@@ -250,68 +252,69 @@ theorem bushel_wprg_ports (cert : OpCert src body) (p : B.Params) (s : B.State) 
 
 /-- **Soundness, as the step relation.** If moreover the returned word of the trace is `1`, the
 step was accepted, and the memory ports hold the encoding of its new state and deltas. -/
-theorem bushel_wprg_sound_step (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+theorem bushel_wprg_sound_step (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp)
     (hfuel : src.bucket.fuel ≤ clock.toNat)
     (w : Nat → BitVec 64) (hsat : (opCircuit src body).Sat w)
     (hin : ∀ i : Fin (nPortsP src.L),
-      (w i.val).toNat = encodeP src.L (src.inSt p s o tmp clock) i)
+      (w i.val).toNat = encodeP src.L (src.inSt c p s o tmp clock) i)
     (hacc : w ((opCircuit src body).outputOffset + (nPorts src.L + 1)) = 1#64) :
-    ∃ s' ds, B.step p s o = some (s', ds) ∧
+    ∃ s' ds, B.step c p s o = .accepted (s', ds) ∧
       ∀ k, k < src.L.ncells →
         w ((opCircuit src body).outputOffset + (src.L.nvars + k)) =
           (src.encOut (s', ds)).getD k 0 := by
-  obtain ⟨hrv, hmem⟩ := bushel_wprg_ports cert p s o tmp clock htmp hfuel w hsat hin
+  obtain ⟨hrv, hmem⟩ := bushel_wprg_ports cert c p s o tmp clock htmp hfuel w hsat hin
   rw [hacc] at hrv
   unfold OpSource.image at hrv hmem
-  cases hstep : B.step p s o with
+  cases hstep : B.step? c p s o with
   | none =>
     rw [hstep] at hrv
     have hne : (1#64 : Word) ≠ 0#64 := by decide
     exact absurd hrv hne
   | some r =>
     rw [hstep] at hmem
-    exact ⟨r.1, r.2, rfl, hmem⟩
+    exact ⟨r.1, r.2, B.step?_eq_some.mp hstep, hmem⟩
 
 /-- A rejected step is reported: the returned word of a satisfying trace is `0` and the memory
 ports are unchanged. -/
-theorem bushel_wprg_sound_reject (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+theorem bushel_wprg_sound_reject (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp)
     (hfuel : src.bucket.fuel ≤ clock.toNat)
     (w : Nat → BitVec 64) (hsat : (opCircuit src body).Sat w)
     (hin : ∀ i : Fin (nPortsP src.L),
-      (w i.val).toNat = encodeP src.L (src.inSt p s o tmp clock) i)
-    (hstep : B.step p s o = none) :
+      (w i.val).toNat = encodeP src.L (src.inSt c p s o tmp clock) i)
+    (r : B.Refusal) (hstep : B.step c p s o = .refused r) :
     w ((opCircuit src body).outputOffset + (nPorts src.L + 1)) = 0#64 ∧
     ∀ k, k < src.L.ncells →
       w ((opCircuit src body).outputOffset + (src.L.nvars + k)) = (src.encMem s).getD k 0 := by
-  have h := bushel_wprg_ports cert p s o tmp clock htmp hfuel w hsat hin
+  have h := bushel_wprg_ports cert c p s o tmp clock htmp hfuel w hsat hin
+  have hn : B.step? c p s o = none := B.step?_eq_none.mpr ⟨r, hstep⟩
   unfold OpSource.image at h
-  rw [hstep] at h
+  rw [hn] at h
   exact h
 
 /-- **Completeness.** Every state, operation and clock within the bucket has a satisfying word
 trace, with the encoded inputs on the input ports and the encoded step result on the outputs. -/
-theorem bushel_wprg_complete (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+theorem bushel_wprg_complete (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp)
     (hfuel : src.bucket.fuel ≤ clock.toNat) :
     ∃ w : Nat → BitVec 64,
       (∀ i : Fin (nPortsP src.L),
-        (w i.val).toNat = encodeP src.L (src.inSt p s o tmp clock) i) ∧
+        (w i.val).toNat = encodeP src.L (src.inSt c p s o tmp clock) i) ∧
       (opCircuit src body).Sat w ∧
       ∀ j : Fin (nPortsP src.L),
         (w ((opCircuit src body).outputOffset + j.val)).toNat =
-          encodeP src.L (src.outSt p s o tmp clock) j := by
+          encodeP src.L (src.outSt c p s o tmp clock) j := by
   have hnat : ∀ i : Fin (nPortsP src.L),
-      (BitVec.ofNat 64 (encodeP src.L (src.inSt p s o tmp clock) i)).toNat =
-        encodeP src.L (src.inSt p s o tmp clock) i := fun i => by
+      (BitVec.ofNat 64 (encodeP src.L (src.inSt c p s o tmp clock) i)).toNat =
+        encodeP src.L (src.inSt c p s o tmp clock) i := fun i => by
     rw [BitVec.toNat_ofNat]
     exact Nat.mod_eq_of_lt (encodeP_lt src.L _ i)
   obtain ⟨w, hin, hsat, hout⟩ := word_region_complete (entryRegion src.L body) cert.isWord
-    (fun i => BitVec.ofNat 64 (encodeP src.L (src.inSt p s o tmp clock) i))
+    (fun i => BitVec.ofNat 64 (encodeP src.L (src.inSt c p s o tmp clock) i))
   refine ⟨w, fun i => by rw [hin i, hnat], hsat, fun j => ?_⟩
   have h := hout j
-  rw [funext hnat, cert.region_eval p s o tmp clock htmp hfuel] at h
+  rw [funext hnat, cert.region_eval c p s o tmp clock htmp hfuel] at h
   exact h
 
 /-- **Soundness for the emitted bytes.** Any circuit decoded from the emitted `WPRG` bytes is
@@ -319,17 +322,17 @@ the compiled circuit, so its satisfying traces compute `B.step`. -/
 theorem bushel_wprog_bytes_sound (cert : OpCert src body) (hfit : (opCircuit src body).FitsU32)
     (C : WordCircuit)
     (hdec : decodeWordCircuitWprg (encodeWordCircuitWprg (opCircuit src body)) = .ok C)
-    (p : B.Params) (s : B.State) (o : B.Op)
+    (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp)
     (hfuel : src.bucket.fuel ≤ clock.toNat)
     (w : Nat → BitVec 64) (hsat : C.Sat w)
     (hin : ∀ i : Fin (nPortsP src.L),
-      (w i.val).toNat = encodeP src.L (src.inSt p s o tmp clock) i) :
+      (w i.val).toNat = encodeP src.L (src.inSt c p s o tmp clock) i) :
     ∀ j : Fin (nPortsP src.L),
-      (w (C.outputOffset + j.val)).toNat = encodeP src.L (src.outSt p s o tmp clock) j := by
+      (w (C.outputOffset + j.val)).toNat = encodeP src.L (src.outSt c p s o tmp clock) j := by
   rw [decodeWordCircuitWprg_encode _ hfit] at hdec
   cases hdec
-  exact bushel_wprg_sound cert p s o tmp clock htmp hfuel w hsat hin
+  exact bushel_wprg_sound cert c p s o tmp clock htmp hfuel w hsat hin
 
 /-! ## The clock is public -/
 
@@ -337,50 +340,51 @@ theorem bushel_wprog_bytes_sound (cert : OpCert src body) (hfit : (opCircuit src
 the same clock end with the same clock, whatever their parameters, states and operations, and
 whether they are accepted or rejected. -/
 theorem bushel_fuel_public (cert : OpCert src body)
-    (p₁ p₂ : B.Params) (s₁ s₂ : B.State) (o₁ o₂ : B.Op) (tmp₁ tmp₂ : List Word) (clock : Word)
+    (c₁ c₂ : AuthCtx) (p₁ p₂ : B.Params) (s₁ s₂ : B.State) (o₁ o₂ : B.Op) (tmp₁ tmp₂ : List Word)
+    (clock : Word)
     (h₁ : tmp₁.length = src.ntmp) (h₂ : tmp₂.length = src.ntmp)
     (hfuel : src.bucket.fuel ≤ clock.toNat) :
-    (execEntry src.L body (src.inSt p₁ s₁ o₁ tmp₁ clock)).m.clock =
-      (execEntry src.L body (src.inSt p₂ s₂ o₂ tmp₂ clock)).m.clock := by
-  rw [cert.refines p₁ s₁ o₁ tmp₁ clock h₁ hfuel, cert.refines p₂ s₂ o₂ tmp₂ clock h₂ hfuel]
+    (execEntry src.L body (src.inSt c₁ p₁ s₁ o₁ tmp₁ clock)).m.clock =
+      (execEntry src.L body (src.inSt c₂ p₂ s₂ o₂ tmp₂ clock)).m.clock := by
+  rw [cert.refines c₁ p₁ s₁ o₁ tmp₁ clock h₁ hfuel, cert.refines c₂ p₂ s₂ o₂ tmp₂ clock h₂ hfuel]
   rfl
 
-theorem bushel_fuel_exact (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+theorem bushel_fuel_exact (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp)
     (hfuel : src.bucket.fuel ≤ clock.toNat) :
-    (execEntry src.L body (src.inSt p s o tmp clock)).m.clock.toNat =
+    (execEntry src.L body (src.inSt c p s o tmp clock)).m.clock.toNat =
       clock.toNat - src.bucket.fuel := by
-  rw [cert.refines p s o tmp clock htmp hfuel]
+  rw [cert.refines c p s o tmp clock htmp hfuel]
   exact clock_sub_fuel src.bucket clock hfuel
 
 /-! ## Upstream `HOL4.panSem.evaluate` -/
 
 /-- The dsig descriptor of the compiled body is satisfied by its honest witness on the statement
 "the encoded start state goes to the encoded step result". -/
-theorem OpCert.descriptor_sat (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+theorem OpCert.descriptor_sat (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp)
     (hfuel : src.bucket.fuel ≤ clock.toNat) :
     Dsig.Ir.Sat (panDescriptor src.L body)
-      (panStatement src.L body (src.inSt p s o tmp clock) (src.outSt p s o tmp clock))
-      (regionWitness (entryRegion src.L body) (encodeP src.L (src.inSt p s o tmp clock))) := by
+      (panStatement src.L body (src.inSt c p s o tmp clock) (src.outSt c p s o tmp clock))
+      (regionWitness (entryRegion src.L body) (encodeP src.L (src.inSt c p s o tmp clock))) := by
   have hc := compileRegion_complete (entryRegion src.L body) cert.isWord cert.cost
-    (encodeP src.L (src.inSt p s o tmp clock)) (encodeP_lt src.L _)
-  rw [cert.region_eval p s o tmp clock htmp hfuel] at hc
+    (encodeP src.L (src.inSt c p s o tmp clock)) (encodeP_lt src.L _)
+  rw [cert.region_eval c p s o tmp clock htmp hfuel] at hc
   exact hc
 
 /-- A panLang state holding the encoded memory and the clock holds the start state's
 parameters. -/
-theorem OpCert.holdsParams (cert : OpCert src body) (p : B.Params) (s : B.State) (o : B.Op)
+theorem OpCert.holdsParams (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (ps : PanState)
     (hmem : ps.memaddrs = addrsFrom src.L.base src.L.ncells ∧
       ps.memory = memFrom src.L.base (src.encMem s) ∧ ps.clock = clock.toNat) :
-    HoldsParams src.L (List.range src.nargs) (src.encArgs p o) (src.inSt p s o tmp clock) ps := by
+    HoldsParams src.L (List.range src.nargs) (src.encArgs c p o) (src.inSt c p s o tmp clock) ps := by
   refine ⟨⟨?_, hmem.2.1, hmem.2.2⟩, by simp [cert.argsLen], fun k hk => ?_⟩
   · show ps.memaddrs = addrsFrom src.L.base (src.encMem s).length
     rw [cert.memLen, hmem.1]
-  · have hk' : k < (src.encArgs p o).length := by
+  · have hk' : k < (src.encArgs c p o).length := by
       rw [cert.argsLen]; simpa using hk
-    show (src.encArgs p o ++ tmp).getD (List.range src.nargs)[k] 0 = (src.encArgs p o).getD k 0
+    show (src.encArgs c p o ++ tmp).getD (List.range src.nargs)[k] 0 = (src.encArgs c p o).getD k 0
     rw [List.getElem_range, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
       List.getElem?_append_left hk']
 
@@ -393,7 +397,7 @@ theorem bushel_hol_panSem_sound (cert : OpCert src body)
     (hInj : ∀ r1 s1 r2 s2,
       R.pair (R.encOptRes r1) (R.encState s1) = R.pair (R.encOptRes r2) (R.encState s2) →
       r1 = r2 ∧ s1 = s2)
-    (p : B.Params) (s : B.State) (o : B.Op) (clock : Word)
+    (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) (clock : Word)
     (hfuel : src.bucket.fuel ≤ clock.toNat)
     (ps : PanState) (hready : PanReady src.code ps)
     (hmem : ps.memaddrs = addrsFrom src.L.base src.L.ncells ∧
@@ -401,25 +405,25 @@ theorem bushel_hol_panSem_sound (cert : OpCert src body)
     (hCodeSh : noShMemCode ps.code) (hWF : StateWF ps)
     (res : Option PanResult) (ps1 : PanState)
     (hhol : R.holEvaluate
-        (R.pair (R.encProg (.Call none src.start ((src.encArgs p o).map .Const))) (R.encState ps)) =
+        (R.pair (R.encProg (.Call none src.start ((src.encArgs c p o).map .Const))) (R.encState ps)) =
       R.pair (R.encOptRes res) (R.encState ps1))
     (hres : res ≠ some .Error) :
     ∃ v, res = some (.Return v) ∧
-      ((Pan.flatten v).head? = some (.Word (src.image p s o).1) ∨
-        (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ (src.image p s o).1 = 0)) ∧
+      ((Pan.flatten v).head? = some (.Word (src.image c p s o).1) ∨
+        (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ (src.image c p s o).1 = 0)) ∧
       ps1.memaddrs = addrsFrom src.L.base src.L.ncells ∧
-      ps1.memory = memFrom src.L.base (src.image p s o).2 ∧
+      ps1.memory = memFrom src.L.base (src.image c p s o).2 ∧
       ps1.clock = clock.toNat - src.bucket.fuel := by
   have htmp : (List.replicate src.ntmp (0 : Word)).length = src.ntmp := List.length_replicate
   obtain ⟨v, hv, hw, hma, hmm, hck⟩ := hol_panSem_params_sound M R hEqs hInj src.code src.start
     src.bound (List.range src.nargs) body cert.entry cert.bound src.L cert.wf cert.cost
-    (src.encArgs p o) (src.inSt p s o _ clock) (src.outSt p s o _ clock)
-    (cert.shapedIn p s o _ clock htmp) rfl (cert.shapedOut p s o _ clock htmp) rfl _
-    (cert.descriptor_sat p s o _ clock htmp hfuel) ps hready
-    (cert.holdsParams p s o _ clock ps hmem) hCodeSh hWF res ps1 hhol hres
+    (src.encArgs c p o) (src.inSt c p s o _ clock) (src.outSt c p s o _ clock)
+    (cert.shapedIn c p s o _ clock htmp) rfl (cert.shapedOut c p s o _ clock htmp) rfl _
+    (cert.descriptor_sat c p s o _ clock htmp hfuel) ps hready
+    (cert.holdsParams c p s o _ clock ps hmem) hCodeSh hWF res ps1 hhol hres
   refine ⟨v, hv, hw, ?_, hmm, ?_⟩
   · rw [hma]
-    show addrsFrom src.L.base (src.image p s o).2.length = _
+    show addrsFrom src.L.base (src.image c p s o).2.length = _
     rw [cert.imageLen]
   · rw [hck]
     exact clock_sub_fuel src.bucket clock hfuel
@@ -443,7 +447,7 @@ theorem bushel_linked_article_panSem_sound (cert : OpCert src body)
       A.rep.pair (A.rep.encOptRes r1) (A.rep.encState s1) =
       A.rep.pair (A.rep.encOptRes r2) (A.rep.encState s2) →
       r1 = r2 ∧ s1 = s2)
-    (p : B.Params) (s : B.State) (o : B.Op) (clock : Word)
+    (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) (clock : Word)
     (hfuel : src.bucket.fuel ≤ clock.toNat)
     (ps : PanState) (hready : PanReady src.code ps)
     (hmem : ps.memaddrs = addrsFrom src.L.base src.L.ncells ∧
@@ -451,27 +455,27 @@ theorem bushel_linked_article_panSem_sound (cert : OpCert src body)
     (hCodeSh : noShMemCode ps.code) (hWF : StateWF ps)
     (res : Option PanResult) (ps1 : PanState)
     (hhol : A.rep.holEvaluate
-        (A.rep.pair (A.rep.encProg (.Call none src.start ((src.encArgs p o).map .Const)))
+        (A.rep.pair (A.rep.encProg (.Call none src.start ((src.encArgs c p o).map .Const)))
           (A.rep.encState ps)) =
       A.rep.pair (A.rep.encOptRes res) (A.rep.encState ps1))
     (hres : res ≠ some .Error) :
     ∃ v, res = some (.Return v) ∧
-      ((Pan.flatten v).head? = some (.Word (src.image p s o).1) ∨
-        (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ (src.image p s o).1 = 0)) ∧
+      ((Pan.flatten v).head? = some (.Word (src.image c p s o).1) ∨
+        (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ (src.image c p s o).1 = 0)) ∧
       ps1.memaddrs = addrsFrom src.L.base src.L.ncells ∧
-      ps1.memory = memFrom src.L.base (src.image p s o).2 ∧
+      ps1.memory = memFrom src.L.base (src.image c p s o).2 ∧
       ps1.clock = clock.toNat - src.bucket.fuel := by
   have htmp : (List.replicate src.ntmp (0 : Word)).length = src.ntmp := List.length_replicate
   obtain ⟨v, hv, hw, hma, hmm, hck⟩ := hol_linked_article_panSem_params_sound hchk hlink hnb V
     hRes hpanMem hth hExact A hInj src.code src.start
     src.bound (List.range src.nargs) body cert.entry cert.bound src.L cert.wf cert.cost
-    (src.encArgs p o) (src.inSt p s o _ clock) (src.outSt p s o _ clock)
-    (cert.shapedIn p s o _ clock htmp) rfl (cert.shapedOut p s o _ clock htmp) rfl _
-    (cert.descriptor_sat p s o _ clock htmp hfuel) ps hready
-    (cert.holdsParams p s o _ clock ps hmem) hCodeSh hWF res ps1 hhol hres
+    (src.encArgs c p o) (src.inSt c p s o _ clock) (src.outSt c p s o _ clock)
+    (cert.shapedIn c p s o _ clock htmp) rfl (cert.shapedOut c p s o _ clock htmp) rfl _
+    (cert.descriptor_sat c p s o _ clock htmp hfuel) ps hready
+    (cert.holdsParams c p s o _ clock ps hmem) hCodeSh hWF res ps1 hhol hres
   refine ⟨v, hv, hw, ?_, hmm, ?_⟩
   · rw [hma]
-    show addrsFrom src.L.base (src.image p s o).2.length = _
+    show addrsFrom src.L.base (src.image c p s o).2.length = _
     rw [cert.imageLen]
   · rw [hck]
     exact clock_sub_fuel src.bucket clock hfuel
@@ -495,18 +499,18 @@ theorem bushel_wprg_hol_agree (cert : OpCert src body)
       A.rep.pair (A.rep.encOptRes r1) (A.rep.encState s1) =
       A.rep.pair (A.rep.encOptRes r2) (A.rep.encState s2) →
       r1 = r2 ∧ s1 = s2)
-    (p : B.Params) (s : B.State) (o : B.Op) (tmp : List Word) (clock : Word)
+    (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) (tmp : List Word) (clock : Word)
     (htmp : tmp.length = src.ntmp) (hfuel : src.bucket.fuel ≤ clock.toNat)
     (w : Nat → BitVec 64) (hsat : (opCircuit src body).Sat w)
     (hin : ∀ i : Fin (nPortsP src.L),
-      (w i.val).toNat = encodeP src.L (src.inSt p s o tmp clock) i)
+      (w i.val).toNat = encodeP src.L (src.inSt c p s o tmp clock) i)
     (ps : PanState) (hready : PanReady src.code ps)
     (hmem : ps.memaddrs = addrsFrom src.L.base src.L.ncells ∧
       ps.memory = memFrom src.L.base (src.encMem s) ∧ ps.clock = clock.toNat)
     (hCodeSh : noShMemCode ps.code) (hWF : StateWF ps)
     (res : Option PanResult) (ps1 : PanState)
     (hhol : A.rep.holEvaluate
-        (A.rep.pair (A.rep.encProg (.Call none src.start ((src.encArgs p o).map .Const)))
+        (A.rep.pair (A.rep.encProg (.Call none src.start ((src.encArgs c p o).map .Const)))
           (A.rep.encState ps)) =
       A.rep.pair (A.rep.encOptRes res) (A.rep.encState ps1))
     (hres : res ≠ some .Error) :
@@ -518,10 +522,10 @@ theorem bushel_wprg_hol_agree (cert : OpCert src body)
       ps1.memory = memFrom src.L.base mem ∧ mem.length = src.L.ncells ∧
       ∀ k, k < src.L.ncells →
         w ((opCircuit src body).outputOffset + (src.L.nvars + k)) = mem.getD k 0 := by
-  obtain ⟨hrv, hports⟩ := bushel_wprg_ports cert p s o tmp clock htmp hfuel w hsat hin
+  obtain ⟨hrv, hports⟩ := bushel_wprg_ports cert c p s o tmp clock htmp hfuel w hsat hin
   obtain ⟨v, hv, hw, _, hmm, _⟩ := bushel_linked_article_panSem_sound cert hchk hlink hnb V hRes
-    hpanMem hth hExact A hInj p s o clock hfuel ps hready hmem hCodeSh hWF res ps1 hhol hres
-  exact ⟨v, (src.image p s o).2, hv, by rw [hrv]; exact hw, hmm, cert.imageLen p s o, hports⟩
+    hpanMem hth hExact A hInj c p s o clock hfuel ps hready hmem hCodeSh hWF res ps1 hhol hres
+  exact ⟨v, (src.image c p s o).2, hv, by rw [hrv]; exact hw, hmm, cert.imageLen c p s o, hports⟩
 
 end Cert
 
