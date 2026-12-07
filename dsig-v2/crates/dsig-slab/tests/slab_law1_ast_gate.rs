@@ -28,7 +28,6 @@ const SLAB_HOME: &[&str] = &["dsig-v2/crates/dsig-slab/src/slab_circuit.rs", "ds
 /// Files that still author `ZkSlab` word constraints in Rust, with their pinned site counts.
 /// Sorted by path. Each is a circuit awaiting its move to a Lean-emitted `SLBC` artifact.
 const SLAB_LAW1_ALLOWLIST: &[(&str, usize)] = &[
-    ("dsig-v2/crates/dsig-certs/src/ranked_reasons_zk.rs", 22),
     ("dsig-v2/crates/dsig-sheetpan/src/circuit.rs", 28),
     ("dsig-v2/crates/dsig-sheetpan/src/gadgets.rs", 9),
     ("dsig-v2/crates/dsig-sheetpan/src/ring_frob_gkr.rs", 3),
@@ -37,10 +36,8 @@ const SLAB_LAW1_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-sheetpan/src/vm.rs", 7),
     ("panzk/crates/panzk-zktls/src/lib.rs", 9),
     ("panzk/crates/panzk-zkvm/src/bundle.rs", 1),
-    ("panzk/crates/panzk-zkvm/src/residual_membrane.rs", 28),
     ("panzk/crates/panzk-zkvm/src/sem_vm.rs", 61),
     ("panzk/crates/panzk-zkvm/src/sorted_gap_nft.rs", 20),
-    ("panzk/crates/panzk-zkvm/src/zklean.rs", 2),
 ];
 
 const ROW_TYPES: &[&str] = &["WordSystem", "BitAndEntry", "WordEntry", "IntMul64Row", "WordCircuitBundle"];
