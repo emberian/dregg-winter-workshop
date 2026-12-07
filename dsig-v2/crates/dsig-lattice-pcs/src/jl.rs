@@ -1,6 +1,6 @@
 //! Johnson–Lindenstrauss exact-`l_2` projection (`JlMatrix`), integer norm bounds, error types,
-//! and canonical wide signed bit-packing shared by [`crate::outer_lab`], [`crate::fold_ring71`],
-//! [`crate::prover`], and [`crate::verifier`].
+//! and canonical wide signed bit-packing shared by [`crate::outer_lab`], [`crate::prover`], and
+//! [`crate::verifier`].
 
 use alloc::vec;
 use alloc::vec::Vec;
