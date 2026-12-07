@@ -19,7 +19,7 @@ layout(push_constant) uniform Push {
     uint rows;
     uint k4n;
     uint ncols;
-    uint planes; // low 8 bits: digit planes; the rest: first row of this dispatch
+    uint planes; // bits 0..3: digit planes (1..8); bit 7: int16 weights; bits 8..31: first row of this dispatch
 } pc;
 
 #define RT 4u
@@ -39,9 +39,52 @@ int dot4(uint a, uint b) {
 
 void main() {
     uint col = gl_GlobalInvocationID.x;
-    uint planes = pc.planes & 255u;
+    uint planes = pc.planes & 15u;
+    bool wide16 = (pc.planes & 0x80u) != 0u;
     uint row0 = (pc.planes >> 8) + gl_WorkGroupID.y * RT;
     if (col >= pc.ncols) {
+        return;
+    }
+    if (wide16) {
+        int64_t acc64[RT][MAXP];
+        [[unroll]] for (uint r = 0u; r < RT; ++r) {
+            [[unroll]] for (uint u = 0u; u < MAXP; ++u) {
+                acc64[r][u] = 0l;
+            }
+        }
+        for (uint k4 = 0u; k4 < pc.k4n; ++k4) {
+            uint w01 = wp[(2u * k4) * pc.ncols + col];
+            uint w23 = wp[(2u * k4 + 1u) * pc.ncols + col];
+            int64_t w0 = int64_t(bitfieldExtract(int(w01), 0, 16));
+            int64_t w1 = int64_t(bitfieldExtract(int(w01), 16, 16));
+            int64_t w2 = int64_t(bitfieldExtract(int(w23), 0, 16));
+            int64_t w3 = int64_t(bitfieldExtract(int(w23), 16, 16));
+            [[unroll]] for (uint r = 0u; r < RT; ++r) {
+                if (row0 + r < pc.rows) {
+                    [[unroll]] for (uint u = 0u; u < MAXP; ++u) {
+                        if (u < planes) {
+                            uint bpack = bp[(u * pc.rows + row0 + r) * pc.k4n + k4];
+                            int64_t b0 = int64_t(bitfieldExtract(int(bpack), 0, 8));
+                            int64_t b1 = int64_t(bitfieldExtract(int(bpack), 8, 8));
+                            int64_t b2 = int64_t(bitfieldExtract(int(bpack), 16, 8));
+                            int64_t b3 = int64_t(bitfieldExtract(int(bpack), 24, 8));
+                            acc64[r][u] += b0 * w0 + b1 * w1 + b2 * w2 + b3 * w3;
+                        }
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint r = 0u; r < RT; ++r) {
+            if (row0 + r < pc.rows) {
+                uint64_t s = 0ul;
+                [[unroll]] for (uint u = 0u; u < MAXP; ++u) {
+                    if (u < planes) {
+                        s = addq(s, mulq(signed_to_q(acc64[r][u]), 1ul << (8u * u)));
+                    }
+                }
+                outv[(row0 + r) * pc.ncols + col] = s;
+            }
+        }
         return;
     }
     int acc[RT][MAXP];

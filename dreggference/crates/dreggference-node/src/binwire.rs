@@ -5,7 +5,8 @@
 //! powers:
 //! - Exact `STREAM_Q_BITS` (58-bit) packed `KskUpload` pre-staging (`58.0 KiB` `Everyday80`, `116.0 KiB` `Standard128`),
 //! - `b*` + `y_root` stream downlink (`OP_QUERY_COMPACT`: `0 B` of `Y`),
-//! - `/evidence/row` for `PTJ1` (`Y_q5`) challenges (`OP_EVIDENCE_ROW`),
+//! - multi-row packed `StreamReinsPIRe` with `Ed448` receipts and `Dispute58` open signatures
+//!   (`OP_QUERY_PACKED_COMPACT`), and `108 B` post-quantum `PayWord` ticks (`OP_PAY_TAB_TICK`),
 //! - Works identically over raw persistent `TCP_NODELAY` `DRGBIN01` sockets AND HTTP/1.1 `Keep-Alive`
 //!   `POST /bin` (`Content-Type: application/octet-stream`).
 
@@ -19,7 +20,7 @@ use dregg_id::ed448::SIGNATURE_LEN as ED448_SIGNATURE_LEN;
 use dreggference_wire::channel::{ChannelState, Projection};
 use dreggference_wire::tab_voucher::{TabTickFrame, TAB_TICK_WIRE_BYTES};
 
-use crate::channel::{Acknowledgement, AttestedResponse, BatchAttest, CoSigned};
+use crate::channel::{Acknowledgement, AttestedResponse, CoSigned};
 use crate::worker_ed448::{
     WorkerQueryAuth, WorkerStreamReceipt, WORKER_QAUTH_WIRE_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES,
 };
@@ -33,14 +34,8 @@ pub const OP_INFO: u8 = 0;
 pub const OP_STREAM_PARAMS: u8 = 1;
 pub const OP_STAGE_KSK: u8 = 2;
 pub const OP_QUERY_COMPACT: u8 = 3;
-pub const OP_QUERY_FULL: u8 = 4;
 pub const OP_ACK: u8 = 5;
-pub const OP_EVIDENCE_ROW: u8 = 6;
 pub const OP_SETTLE: u8 = 7;
-/// Worker to client: a signed `BatchAttest` (two 32-byte roots, no rows).
-pub const OP_BATCH_ATTEST: u8 = 8;
-/// Client to worker: the beacon-selected steps of a committed batch to open.
-pub const OP_AUDIT_OPEN: u8 = 9;
 /// Client to worker: pre-stage one shared `KskUpload` for multi-row packed `PackedStreamServerLayer`.
 pub const OP_STAGE_PACKED_KSK: u8 = 10;
 /// Client to worker: execute a multi-row `PackedStreamBatchQuery`, returning `b*`-only
@@ -198,9 +193,6 @@ fn read_u32(s: &mut &[u8]) -> Result<u32, NodeError> {
 fn read_u64(s: &mut &[u8]) -> Result<u64, NodeError> {
     Ok(u64::from_le_bytes(take(s, 8)?.try_into().unwrap()))
 }
-fn read_i64(s: &mut &[u8]) -> Result<i64, NodeError> {
-    Ok(i64::from_le_bytes(take(s, 8)?.try_into().unwrap()))
-}
 /// `count` canonical residues mod `Q_STREAM` from their exact `STREAM_Q_BITS` packing.
 fn unpack_q(src: &[u8], count: usize) -> Result<Vec<u64>, NodeError> {
     unpack_bits(src, STREAM_Q_BITS, count)
@@ -289,7 +281,7 @@ pub struct QueryBinReq {
     pub fee: u64,
     pub m_rows: u32,
     pub session_id: Option<String>,
-    /// With a `session_id`: the `STREAM_Q_BITS`-packed stream query. Without: `PTJ1` signed-`i40` rows.
+    /// The `STREAM_Q_BITS`-packed stream query of session `session_id`.
     pub query: Vec<u8>,
 }
 
@@ -368,50 +360,6 @@ impl QueryCompactBinResp {
     }
 }
 
-/// Full binary `PTJ1` query response (`Y_q5` at 5 B/elem + `Z_wrap` at 8 B/elem).
-pub struct QueryFullBinResp {
-    pub attested: AttestedResponse,
-}
-
-impl QueryFullBinResp {
-    pub fn encode(attested: &AttestedResponse) -> Vec<u8> {
-        let mut out = Vec::with_capacity(196 + 8 + attested.y_q5.len() * 13);
-        write_attested_header(&mut out, attested);
-        out.extend_from_slice(&(attested.y_q5.len() as u32).to_le_bytes());
-        for &y in &attested.y_q5 {
-            out.extend_from_slice(&y.to_le_bytes()[..5]);
-        }
-        out.extend_from_slice(&(attested.z_wrap.len() as u32).to_le_bytes());
-        for &z in &attested.z_wrap {
-            out.extend_from_slice(&z.to_le_bytes());
-        }
-        out
-    }
-
-    pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
-        let mut attested = read_attested_header(&mut src)?;
-        let y_len = read_u32(&mut src)? as usize;
-        let y_bytes = take(&mut src, y_len * 5)?;
-        let mut y_q5 = Vec::with_capacity(y_len);
-        for chunk in y_bytes.chunks_exact(5) {
-            let mut b = [0u8; 8];
-            b[..5].copy_from_slice(chunk);
-            y_q5.push(u64::from_le_bytes(b));
-        }
-        let z_len = read_u32(&mut src)? as usize;
-        let mut z_wrap = Vec::with_capacity(z_len);
-        for _ in 0..z_len {
-            z_wrap.push(read_i64(&mut src)?);
-        }
-        if !src.is_empty() {
-            return Err(NodeError::Serialization("trailing bytes in QueryFullBinResp".into()));
-        }
-        attested.y_q5 = y_q5;
-        attested.z_wrap = z_wrap;
-        Ok(Self { attested })
-    }
-}
-
 fn write_attested_header(out: &mut Vec<u8>, a: &AttestedResponse) {
     out.extend_from_slice(&a.seq.to_le_bytes());
     out.extend_from_slice(&a.projection.model_id.to_le_bytes());
@@ -445,8 +393,6 @@ fn read_attested_header(src: &mut &[u8]) -> Result<AttestedResponse, NodeError> 
         },
         fee,
         aux_tag,
-        y_q5: Vec::new(),
-        z_wrap: Vec::new(),
         attestation,
     })
 }
@@ -497,133 +443,6 @@ pub fn decode_cosigned_bin(mut src: &[u8]) -> Result<CoSigned, NodeError> {
         user_signature,
         worker_signature,
     })
-}
-
-pub fn encode_evidence_row_req(channel: &[u8; 32], seq: u64, row: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(44);
-    out.extend_from_slice(channel);
-    out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&row.to_le_bytes());
-    out
-}
-
-pub fn decode_evidence_row_req(mut src: &[u8]) -> Result<([u8; 32], u64, u32), NodeError> {
-    let channel = read_arr::<32>(&mut src)?;
-    let seq = read_u64(&mut src)?;
-    let row = read_u32(&mut src)?;
-    if !src.is_empty() {
-        return Err(NodeError::Serialization("trailing bytes in EvidenceRowReq".into()));
-    }
-    Ok((channel, seq, row))
-}
-
-pub struct EvidenceRowBinResp {
-    pub seq: u64,
-    pub n_cols: u32,
-    pub y_q5: Vec<u64>,
-    pub z_wrap: Vec<i64>,
-}
-
-impl EvidenceRowBinResp {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + self.y_q5.len() * 13);
-        out.extend_from_slice(&self.seq.to_le_bytes());
-        out.extend_from_slice(&self.n_cols.to_le_bytes());
-        out.extend_from_slice(&(self.y_q5.len() as u32).to_le_bytes());
-        for &y in &self.y_q5 {
-            out.extend_from_slice(&y.to_le_bytes()[..5]);
-        }
-        for &z in &self.z_wrap {
-            out.extend_from_slice(&z.to_le_bytes());
-        }
-        out
-    }
-
-    pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
-        let seq = read_u64(&mut src)?;
-        let n_cols = read_u32(&mut src)?;
-        let count = read_u32(&mut src)? as usize;
-        let y_bytes = take(&mut src, count * 5)?;
-        let mut y_q5 = Vec::with_capacity(count);
-        for chunk in y_bytes.chunks_exact(5) {
-            let mut b = [0u8; 8];
-            b[..5].copy_from_slice(chunk);
-            y_q5.push(u64::from_le_bytes(b));
-        }
-        let mut z_wrap = Vec::with_capacity(count);
-        for _ in 0..count {
-            z_wrap.push(read_i64(&mut src)?);
-        }
-        if !src.is_empty() {
-            return Err(NodeError::Serialization("trailing bytes in EvidenceRowBinResp".into()));
-        }
-        Ok(Self {
-            seq,
-            n_cols,
-            y_q5,
-            z_wrap,
-        })
-    }
-}
-
-/// `channel (32) || batch_seq (8) || matrix_idx (4) || cohort_b_root (32) || cohort_y_root (32) ||
-/// signature (64)`: `172 B` for a whole batch, independent of its row count.
-pub const BATCH_ATTEST_BIN_LEN: usize = 32 + 8 + 4 + 32 + 32 + 64;
-
-pub fn encode_batch_attest_bin(b: &BatchAttest) -> Vec<u8> {
-    let mut out = Vec::with_capacity(BATCH_ATTEST_BIN_LEN);
-    out.extend_from_slice(&b.channel);
-    out.extend_from_slice(&b.batch_seq.to_le_bytes());
-    out.extend_from_slice(&b.matrix_idx.to_le_bytes());
-    out.extend_from_slice(&b.cohort_b_root);
-    out.extend_from_slice(&b.cohort_y_root);
-    out.extend_from_slice(&b.signature);
-    out
-}
-
-pub fn decode_batch_attest_bin(mut src: &[u8]) -> Result<BatchAttest, NodeError> {
-    let channel = read_arr::<32>(&mut src)?;
-    let batch_seq = read_u64(&mut src)?;
-    let matrix_idx = read_u32(&mut src)?;
-    let cohort_b_root = read_arr::<32>(&mut src)?;
-    let cohort_y_root = read_arr::<32>(&mut src)?;
-    let signature = read_arr::<64>(&mut src)?;
-    if !src.is_empty() {
-        return Err(NodeError::Serialization("trailing bytes in BatchAttest".into()));
-    }
-    Ok(BatchAttest { channel, batch_seq, matrix_idx, cohort_b_root, cohort_y_root, signature })
-}
-
-/// The most rows one audit request may name.
-pub const MAX_AUDIT_ROWS: usize = 1 << 16;
-
-/// `channel (32) || batch_seq (8) || count (4) || rows (4 each)`.
-pub fn encode_audit_open_req(channel: &[u8; 32], batch_seq: u64, rows: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(44 + 4 * rows.len());
-    out.extend_from_slice(channel);
-    out.extend_from_slice(&batch_seq.to_le_bytes());
-    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-    for r in rows {
-        out.extend_from_slice(&r.to_le_bytes());
-    }
-    out
-}
-
-pub fn decode_audit_open_req(mut src: &[u8]) -> Result<([u8; 32], u64, Vec<u32>), NodeError> {
-    let channel = read_arr::<32>(&mut src)?;
-    let batch_seq = read_u64(&mut src)?;
-    let count = read_u32(&mut src)? as usize;
-    if count > MAX_AUDIT_ROWS {
-        return Err(NodeError::Serialization("too many audit rows".into()));
-    }
-    let mut rows = Vec::with_capacity(count);
-    for _ in 0..count {
-        rows.push(read_u32(&mut src)?);
-    }
-    if !src.is_empty() {
-        return Err(NodeError::Serialization("trailing bytes in AuditOpenReq".into()));
-    }
-    Ok((channel, batch_seq, rows))
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -1109,28 +928,3 @@ mod packed_and_tab_codec_tests {
     }
 }
 
-#[cfg(test)]
-mod audit_codec_tests {
-    use super::*;
-
-    #[test]
-    fn batch_attest_and_audit_open_roundtrip() {
-        let b = BatchAttest {
-            channel: [1; 32],
-            batch_seq: 9,
-            matrix_idx: 3,
-            cohort_b_root: [2; 32],
-            cohort_y_root: [3; 32],
-            signature: [4; 64],
-        };
-        let wire = encode_batch_attest_bin(&b);
-        assert_eq!(wire.len(), BATCH_ATTEST_BIN_LEN);
-        assert_eq!(decode_batch_attest_bin(&wire).unwrap(), b);
-        assert!(decode_batch_attest_bin(&wire[1..]).is_err());
-        let req = encode_audit_open_req(&[5; 32], 9, &[0, 17, 4095]);
-        assert_eq!(decode_audit_open_req(&req).unwrap(), ([5; 32], 9, vec![0, 17, 4095]));
-        let mut over = req.clone();
-        over[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_audit_open_req(&over).is_err());
-    }
-}

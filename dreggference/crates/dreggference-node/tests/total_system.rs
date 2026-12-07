@@ -21,7 +21,7 @@ use std::process::{Child, Command, Output, Stdio};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dreggference_node::gguf_import::{ImportManifest, GGML_TYPE_F32, GGML_TYPE_PTQ1_0};
-use dreggference_node::inference::{Ptq1MatrixWorker, PTJ1_K};
+use dreggference_node::inference::{Ptq1MatrixWorker, DEFAULT_DIM_K};
 use dreggference_wire::channel::ChannelState;
 use dsig_field::dcbor::{self, Cbor};
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -222,7 +222,7 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
     };
     let worker = serve(false);
 
-    let k = PTJ1_K;
+    let k = DEFAULT_DIM_K;
     let x: Vec<i8> = (0..2 * k).map(|i| ((i * 31 + i / 7) % 9) as i8 - 4).collect();
     std::fs::write(path("x.i8"), x.iter().map(|&v| v as u8).collect::<Vec<_>>()).unwrap();
     let w = Ptq1MatrixWorker::new_with_k(2, k as u32, 128)

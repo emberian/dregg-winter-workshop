@@ -45,6 +45,325 @@ pub use layer_rns::{
 pub use model_rns::{step, step_with_backend, step_with_hidden_and_backend, AttnMixer, AttnRns, HeadR, LayerR, ModelR, ModelState};
 pub use mtp::{run_mtp_clear, run_mtp_r, run_mtp_with_backend, MtpLayer, MtpLayerR};
 
+/// Pre-flush chunk snapshot captured lazily inside [`ChunkBufSpecTrace`] strictly when a
+/// speculative step crosses an oblivious `W`-step chunk flush boundary.
+#[derive(Clone, Debug)]
+pub struct ChunkBufFlushBackup {
+    /// 0-based speculative step index at which `flush_chunk()` executed.
+    /// Accepting `k_acc <= flush_step_idx` restores this pre-flush chunk; accepting
+    /// `k_acc > flush_step_idx` keeps the post-flush base state `M_0` and `R_prev`.
+    pub flush_step_idx: usize,
+    /// First speculative step index belonging to this chunk (`0` for the initial chunk,
+    /// or `prev_flush_step_idx + 1` for any subsequent chunk within the same batch).
+    pub chunk_start_step: usize,
+    /// Chunk offset `tau` at `chunk_start_step` (`base_tau` for the initial chunk, `0` otherwise).
+    pub chunk_base_tau: usize,
+    /// Pre-flush frozen base state `M_0` (`nv` heads of `hd * hd`) at `2^F_S`.
+    pub m0: Vec<Vec<i64>>,
+    /// Pre-flush Decayed Error Feedback remainder `R_prev` (empty when `!cfg.decayed_ef`).
+    pub r_ef: Vec<Vec<i64>>,
+    /// Pre-flush completed flush counter.
+    pub flushes: usize,
+    /// Pre-flush buffered keys `k_buf` right before `flush_step_idx` (`W - 1` entries per key head).
+    pub k_buf: Vec<Vec<Vec<i64>>>,
+    /// Pre-flush buffered deltas `d_buf` right before `flush_step_idx` (`W - 1` entries per value head).
+    pub d_buf: Vec<Vec<Vec<i64>>>,
+    /// Running base decay `gamma_base` at `chunk_start_step` (anchor for division-free forward replay).
+    pub anchor_gamma_base: Vec<i64>,
+    /// Running intra-chunk suffix decays `gamma_buf` at `chunk_start_step`.
+    pub anchor_gamma_buf: Vec<Vec<i64>>,
+}
+
+/// Exact division-free speculative execution trace for [`ChunkBufClear`].
+///
+/// Records lightweight pre-batch suffix-decay anchors (`gamma_base`, `gamma_buf`) and quantized
+/// per-step decay factors `a_int` (`nv` `i64`s/step), plus lazy [`ChunkBufFlushBackup`] entries
+/// ONLY when a speculative step crosses a `W`-step chunk flush boundary (`0` base-matrix copies
+/// when `tau_0 + T < W`).
+///
+/// Rolling back to any `accepted_steps in 0..=T` truncates `k_buf`/`d_buf` in O(1), restores
+/// pre-flush `(m0, r_ef)` if and only if an unaccepted flush occurred, and replays suffix decays
+/// forward from the chunk anchor using exact integer multiply-and-shift (zero division, zero
+/// floating-point drift, exact under `alpha_t = 0.0` resets and `ClearTruncMode::Exact`).
+#[derive(Clone, Debug)]
+pub struct ChunkBufSpecTrace {
+    pub base_tokens: usize,
+    pub base_flushes: usize,
+    pub base_tau: usize,
+    pub base_gamma_base: Vec<i64>,
+    pub base_gamma_buf: Vec<Vec<i64>>,
+    pub base_peak_bits: u32,
+    pub base_wraps: usize,
+    /// Quantized per-step decay scalars `a_int` at `2^CHUNKBUF_F_A` for each speculative step.
+    pub step_alphas: Vec<Vec<i64>>,
+    pub step_peak_bits: Vec<u32>,
+    pub step_wraps: Vec<usize>,
+    /// Lazy pre-flush backups; empty whenever no flush boundary was crossed during the batch.
+    pub flush_backups: Vec<ChunkBufFlushBackup>,
+}
+
+impl ChunkBufSpecTrace {
+    /// Number of speculative steps recorded in this trace.
+    #[inline]
+    pub fn steps_executed(&self) -> usize {
+        self.step_alphas.len()
+    }
+
+    /// Number of `W`-step chunk flushes crossed during this speculative batch.
+    #[inline]
+    pub fn flushes_crossed(&self) -> usize {
+        self.flush_backups.len()
+    }
+}
+
+/// Exact division-free forward suffix-decay replay matching `ChunkBufClear::step_layer_f64`
+/// (`ClearTruncMode::Exact`) bit-for-bit, including exact `a_int[h] == 0` resets.
+#[inline]
+fn replay_chunkbuf_suffix_decay_exact(
+    nv: usize,
+    tau_start: usize,
+    gamma_base: &mut [i64],
+    gamma_buf: &mut Vec<Vec<i64>>,
+    alphas: &[Vec<i64>],
+) {
+    let half = 1i128 << (CHUNKBUF_F_A - 1);
+    for (offset, a_int) in alphas.iter().enumerate() {
+        let tau = tau_start + offset;
+        if tau == 0 {
+            gamma_base.copy_from_slice(a_int);
+        } else {
+            for h in 0..nv {
+                let prod = gamma_base[h] as i128 * a_int[h] as i128;
+                gamma_base[h] = ((prod + half) >> CHUNKBUF_F_A) as i64;
+            }
+            for s in 0..tau - 1 {
+                for h in 0..nv {
+                    let prod = gamma_buf[s][h] as i128 * a_int[h] as i128;
+                    gamma_buf[s][h] = ((prod + half) >> CHUNKBUF_F_A) as i64;
+                }
+            }
+            gamma_buf.push(a_int.clone());
+        }
+    }
+}
+
+impl ChunkBufClear {
+    /// Start a speculative multi-token batch (`1 <= T`) without copying `m0` or `r_ef`.
+    pub fn begin_speculative(&self) -> ChunkBufSpecTrace {
+        ChunkBufSpecTrace {
+            base_tokens: self.tokens,
+            base_flushes: self.flushes,
+            base_tau: self.k_buf[0].len(),
+            base_gamma_base: self.gamma_base.clone(),
+            base_gamma_buf: self.gamma_buf.clone(),
+            base_peak_bits: self.peak_bits,
+            base_wraps: self.wraps,
+            step_alphas: Vec::new(),
+            step_peak_bits: Vec::new(),
+            step_wraps: Vec::new(),
+            flush_backups: Vec::new(),
+        }
+    }
+
+    /// Execute one speculative `f64` step while recording its exact division-free rollback entry
+    /// into `trace`. Lazily snapshots `(m0, r_ef, k_buf, d_buf)` ONLY if this step hits `W`.
+    pub fn step_speculative_f64(
+        &mut self,
+        trace: &mut ChunkBufSpecTrace,
+        q_tilde: &[f64],
+        k: &[f64],
+        v: &[f64],
+        alpha: &[f64],
+        beta: &[f64],
+    ) -> Vec<f64> {
+        assert_eq!(alpha.len(), self.nv, "alpha len must equal nv");
+        assert_eq!(
+            self.tokens,
+            trace.base_tokens + trace.step_alphas.len(),
+            "ChunkBufClear token cursor diverged from ChunkBufSpecTrace"
+        );
+
+        let step_idx = trace.step_alphas.len();
+        let tau = self.k_buf[0].len();
+        if tau + 1 == self.cfg.chunk_size {
+            let (chunk_start_step, chunk_base_tau, anchor_gamma_base, anchor_gamma_buf) =
+                match trace.flush_backups.last() {
+                    None => (
+                        0,
+                        trace.base_tau,
+                        trace.base_gamma_base.clone(),
+                        trace.base_gamma_buf.clone(),
+                    ),
+                    Some(prev) => (
+                        prev.flush_step_idx + 1,
+                        0,
+                        vec![1i64 << CHUNKBUF_F_A; self.nv],
+                        Vec::new(),
+                    ),
+                };
+            trace.flush_backups.push(ChunkBufFlushBackup {
+                flush_step_idx: step_idx,
+                chunk_start_step,
+                chunk_base_tau,
+                m0: self.m0.clone(),
+                r_ef: self.r_ef.clone(),
+                flushes: self.flushes,
+                k_buf: self.k_buf.clone(),
+                d_buf: self.d_buf.clone(),
+                anchor_gamma_base,
+                anchor_gamma_buf,
+            });
+        }
+
+        let scale_a = (1u64 << CHUNKBUF_F_A) as f64;
+        let a_int: Vec<i64> = alpha.iter().map(|&x| (x * scale_a).round() as i64).collect();
+        let out = self.step_layer_f64(q_tilde, k, v, alpha, beta);
+        trace.step_alphas.push(a_int);
+        trace.step_peak_bits.push(self.peak_bits);
+        trace.step_wraps.push(self.wraps);
+        out
+    }
+
+    /// Execute one speculative `f32` step while recording its exact division-free rollback entry
+    /// into `trace`.
+    pub fn step_speculative_f32(
+        &mut self,
+        trace: &mut ChunkBufSpecTrace,
+        q_tilde: &[f32],
+        k: &[f32],
+        v: &[f32],
+        alpha: &[f32],
+        beta: &[f32],
+    ) -> Vec<f32> {
+        let q64: Vec<f64> = q_tilde.iter().map(|&x| x as f64).collect();
+        let k64: Vec<f64> = k.iter().map(|&x| x as f64).collect();
+        let v64: Vec<f64> = v.iter().map(|&x| x as f64).collect();
+        let a64: Vec<f64> = alpha.iter().map(|&x| x as f64).collect();
+        let b64: Vec<f64> = beta.iter().map(|&x| x as f64).collect();
+        self.step_speculative_f64(trace, &q64, &k64, &v64, &a64, &b64)
+            .into_iter()
+            .map(|x| x as f32)
+            .collect()
+    }
+
+    /// Commit the first `accepted_steps` (`0 <= accepted_steps <= T`) of `trace` and roll back the
+    /// rejected suffix `accepted_steps..T` with zero division and zero drift.
+    ///
+    /// Under `ClearTruncMode::Exact` (production default), the resulting state is bit-identical to
+    /// having executed only `0..accepted_steps` sequentially.
+    pub fn try_rollback_speculative(
+        &mut self,
+        mut trace: ChunkBufSpecTrace,
+        accepted_steps: usize,
+    ) -> Result<(), &'static str> {
+        let executed = trace.step_alphas.len();
+        if accepted_steps > executed {
+            return Err("accepted_steps exceeds executed speculative steps");
+        }
+        if self.tokens != trace.base_tokens + executed {
+            return Err("ChunkBufClear token cursor diverged from trace");
+        }
+        if trace.base_gamma_base.len() != self.nv {
+            return Err("ChunkBufSpecTrace head count mismatch");
+        }
+        if accepted_steps == executed {
+            return Ok(());
+        }
+
+        if let Some(idx) = trace
+            .flush_backups
+            .iter()
+            .position(|b| b.flush_step_idx >= accepted_steps)
+        {
+            let mut backup = trace.flush_backups.swap_remove(idx);
+            let k_in_chunk = accepted_steps - backup.chunk_start_step;
+            let tau_acc = backup.chunk_base_tau + k_in_chunk;
+            for kh in 0..self.nk {
+                backup.k_buf[kh].truncate(tau_acc);
+            }
+            for h in 0..self.nv {
+                backup.d_buf[h].truncate(tau_acc);
+            }
+            self.m0 = backup.m0;
+            self.r_ef = backup.r_ef;
+            self.flushes = backup.flushes;
+            self.k_buf = backup.k_buf;
+            self.d_buf = backup.d_buf;
+            self.gamma_base = backup.anchor_gamma_base;
+            self.gamma_buf = backup.anchor_gamma_buf;
+            replay_chunkbuf_suffix_decay_exact(
+                self.nv,
+                backup.chunk_base_tau,
+                &mut self.gamma_base,
+                &mut self.gamma_buf,
+                &trace.step_alphas[backup.chunk_start_step..accepted_steps],
+            );
+        } else {
+            let (chunk_start_step, chunk_base_tau, anchor_gamma_base, anchor_gamma_buf) =
+                match trace.flush_backups.last() {
+                    Some(last) => (
+                        last.flush_step_idx + 1,
+                        0,
+                        vec![1i64 << CHUNKBUF_F_A; self.nv],
+                        Vec::new(),
+                    ),
+                    None => (0, trace.base_tau, trace.base_gamma_base, trace.base_gamma_buf),
+                };
+            let k_in_chunk = accepted_steps - chunk_start_step;
+            let tau_acc = chunk_base_tau + k_in_chunk;
+            for kh in 0..self.nk {
+                self.k_buf[kh].truncate(tau_acc);
+            }
+            for h in 0..self.nv {
+                self.d_buf[h].truncate(tau_acc);
+            }
+            self.gamma_base = anchor_gamma_base;
+            self.gamma_buf = anchor_gamma_buf;
+            replay_chunkbuf_suffix_decay_exact(
+                self.nv,
+                chunk_base_tau,
+                &mut self.gamma_base,
+                &mut self.gamma_buf,
+                &trace.step_alphas[chunk_start_step..accepted_steps],
+            );
+        }
+
+        self.tokens = trace.base_tokens + accepted_steps;
+        if accepted_steps == 0 {
+            self.peak_bits = trace.base_peak_bits;
+            self.wraps = trace.base_wraps;
+        } else {
+            self.peak_bits = trace.step_peak_bits[accepted_steps - 1];
+            self.wraps = trace.step_wraps[accepted_steps - 1];
+        }
+        Ok(())
+    }
+
+    /// Panicking convenience wrapper around [`Self::try_rollback_speculative`].
+    pub fn rollback_speculative(&mut self, trace: ChunkBufSpecTrace, accepted_steps: usize) {
+        self.try_rollback_speculative(trace, accepted_steps)
+            .expect("ChunkBufClear::rollback_speculative failed");
+    }
+
+    /// Bit-for-bit equality check across every observable recurrent state field of [`ChunkBufClear`].
+    pub fn state_bit_eq(&self, other: &Self) -> bool {
+        self.cfg == other.cfg
+            && self.nk == other.nk
+            && self.nv == other.nv
+            && self.hd == other.hd
+            && self.tokens == other.tokens
+            && self.flushes == other.flushes
+            && self.peak_bits == other.peak_bits
+            && self.wraps == other.wraps
+            && self.m0 == other.m0
+            && self.r_ef == other.r_ef
+            && self.k_buf == other.k_buf
+            && self.d_buf == other.d_buf
+            && self.gamma_base == other.gamma_base
+            && self.gamma_buf == other.gamma_buf
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,5 +1342,180 @@ mod tests {
         // sum(x^2) = 16: eps=1e-6 -> 1 / sqrt(1 + 1e-6) ~= 1.0; eps=3.0 -> 1 / sqrt(1 + 3) = 0.5
         assert!((y_small[0] - 1.0).abs() < 0.01, "eps=1e-6 expected ~1.0, got {}", y_small[0]);
         assert!((y_large[0] - 0.5).abs() < 0.01, "eps=3.0 expected ~0.5, got {}", y_large[0]);
+    }
+
+    /// Verifies exact division-free `ChunkBufClear` speculative rollback across ALL `k_acc in 0..=T`,
+    /// all cadences `W in {8, 16, 32}`, `decayed_ef in {false, true}`, 0 / 1 / 2 chunk flush crossings,
+    /// exact `alpha_t = 0.0` resets, and bimodal `0.998 <-> 0.003` transitions: bit-identical state
+    /// (`m0`, `r_ef`, `k_buf`, `d_buf`, `gamma_base`, `gamma_buf`, `tokens`, `flushes`, `peak_bits`,
+    /// `wraps`) and bit-identical post-rollback outputs vs sequential single-token execution.
+    #[test]
+    fn chunkbuf_clear_speculative_rollback_bit_exact_all_k_acc_and_flush_boundaries() {
+        let (nk, nv, hd) = (2usize, 6usize, 16usize);
+        let mut rng = Lcg64(0x5BEC_0008);
+        let max_steps = 80;
+        let q: Vec<Vec<f64>> = (0..max_steps)
+            .map(|_| (0..nk).flat_map(|_| rng.unit_vec(hd)).collect())
+            .collect();
+        let k: Vec<Vec<f64>> = (0..max_steps)
+            .map(|_| (0..nk).flat_map(|_| rng.unit_vec(hd)).collect())
+            .collect();
+        let v: Vec<Vec<f64>> = (0..max_steps)
+            .map(|_| (0..nv * hd).map(|_| rng.next_sym() * 0.4).collect())
+            .collect();
+        let alpha: Vec<Vec<f64>> = (0..max_steps)
+            .map(|t| {
+                (0..nv)
+                    .map(|h| match (t + h) % 11 {
+                        0 => 0.0,   // exact zero reset (division would fail!)
+                        3 => 0.003, // bimodal hard drop
+                        7 => 0.5,
+                        _ => 0.998,
+                    })
+                    .collect()
+            })
+            .collect();
+        let beta: Vec<Vec<f64>> = (0..max_steps)
+            .map(|t| (0..nv).map(|h| 0.08 + 0.85 * (((t * 17 + h * 13) % 100) as f64 / 100.0)).collect())
+            .collect();
+
+        for w in [8usize, 16, 32] {
+            for decayed_ef in [false, true] {
+                let scenarios: Vec<(usize, usize, usize)> = vec![
+                    // (prefix_len, batch_T, expected_flushes_crossed)
+                    (w + 2, 8.min(w - 3), 0), // strictly mid-chunk: 0 flushes -> 0 m0 backups!
+                    (w + w - 4, 8, 1),        // crosses 1 flush at r = 3
+                    (w + w - 1, 8, 1),        // flush on very first speculative token r = 0
+                    (w + w - 8, 8, 1),        // flush on very last speculative token r = 7
+                ];
+                let mut all_scenarios = scenarios;
+                if w == 8 {
+                    all_scenarios.push((6, 12, 2)); // crosses 2 flushes inside one batch!
+                }
+
+                for (prefix, batch_t, exp_flushes) in all_scenarios {
+                    let mut base = ChunkBufClear::new(
+                        nk,
+                        nv,
+                        hd,
+                        ChunkBufConfig::with_chunk_size(w).with_decayed_ef(decayed_ef),
+                    );
+                    for t in 0..prefix {
+                        base.step_layer_f64(&q[t], &k[t], &v[t], &alpha[t], &beta[t]);
+                    }
+
+                    for k_acc in 0..=batch_t {
+                        // Reference: sequential execution of prefix + k_acc steps.
+                        let mut seq = base.clone();
+                        for r in 0..k_acc {
+                            let t = prefix + r;
+                            seq.step_layer_f64(&q[t], &k[t], &v[t], &alpha[t], &beta[t]);
+                        }
+
+                        // Speculative: execute full batch_t then roll back to k_acc.
+                        let mut spec = base.clone();
+                        let mut trace = spec.begin_speculative();
+                        for r in 0..batch_t {
+                            let t = prefix + r;
+                            spec.step_speculative_f64(&mut trace, &q[t], &k[t], &v[t], &alpha[t], &beta[t]);
+                        }
+                        assert_eq!(trace.steps_executed(), batch_t);
+                        assert_eq!(
+                            trace.flushes_crossed(),
+                            exp_flushes,
+                            "W={w} ef={decayed_ef} prefix={prefix} T={batch_t}: unexpected flush backup count"
+                        );
+                        spec.try_rollback_speculative(trace, k_acc).unwrap();
+                        assert!(
+                            spec.state_bit_eq(&seq),
+                            "W={w} ef={decayed_ef} prefix={prefix} T={batch_t} k_acc={k_acc}: post-rollback state mismatch"
+                        );
+
+                        // Advance 5 more tokens on both states and assert bit-exact readouts & state!
+                        for extra in 0..5 {
+                            let t = prefix + k_acc + extra;
+                            let o_seq = seq.step_layer_f64(&q[t], &k[t], &v[t], &alpha[t], &beta[t]);
+                            let o_spec = spec.step_layer_f64(&q[t], &k[t], &v[t], &alpha[t], &beta[t]);
+                            assert_eq!(
+                                o_spec, o_seq,
+                                "W={w} ef={decayed_ef} prefix={prefix} T={batch_t} k_acc={k_acc} extra={extra}: readout drift"
+                            );
+                        }
+                        assert!(spec.state_bit_eq(&seq));
+                        assert_eq!(spec.wraps, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Verifies zero drift over 128 accepted tokens produced via repeated `T = 8` speculative rounds
+    /// with varying partial acceptance `k_acc in {1, 2, 3, 5, 7, 8}` across 4 `W = 32` chunk flushes
+    /// and exact `alpha_t = 0.0` resets.
+    #[test]
+    fn chunkbuf_clear_multi_round_speculative_128_steps_zero_drift() {
+        let (nk, nv, hd) = (2usize, 4usize, 32usize);
+        let total_accepted = 128usize;
+        let max_t = 8usize;
+        let mut rng = Lcg64(0x128_5BEC);
+        let q: Vec<Vec<f64>> = (0..total_accepted + max_t)
+            .map(|_| (0..nk).flat_map(|_| rng.unit_vec(hd)).collect())
+            .collect();
+        let k: Vec<Vec<f64>> = (0..total_accepted + max_t)
+            .map(|_| (0..nk).flat_map(|_| rng.unit_vec(hd)).collect())
+            .collect();
+        let v: Vec<Vec<f64>> = (0..total_accepted + max_t)
+            .map(|_| (0..nv * hd).map(|_| rng.next_sym() * 0.4).collect())
+            .collect();
+        let alpha: Vec<Vec<f64>> = (0..total_accepted + max_t)
+            .map(|t| {
+                (0..nv)
+                    .map(|h| if (t + h) % 29 == 5 { 0.0 } else if (t + h) % 13 == 2 { 0.003 } else { 0.996 })
+                    .collect()
+            })
+            .collect();
+        let beta: Vec<Vec<f64>> = (0..total_accepted + max_t)
+            .map(|t| (0..nv).map(|h| 0.1 + 0.8 * (((t * 19 + h * 7) % 100) as f64 / 100.0)).collect())
+            .collect();
+
+        let cfg = ChunkBufConfig::with_chunk_size(32).with_decayed_ef(true);
+        let mut seq = ChunkBufClear::new(nk, nv, hd, cfg);
+        let mut seq_outs = Vec::with_capacity(total_accepted);
+        for t in 0..total_accepted {
+            seq_outs.push(seq.step_layer_f64(&q[t], &k[t], &v[t], &alpha[t], &beta[t]));
+        }
+
+        let pattern = [1usize, 5, 3, 8, 2, 7, 4, 6];
+        let mut spec = ChunkBufClear::new(nk, nv, hd, cfg);
+        let mut spec_outs = Vec::with_capacity(total_accepted);
+        let mut pos = 0usize;
+        let mut round = 0usize;
+        while pos < total_accepted {
+            let batch_t = max_t.min(total_accepted - pos);
+            let k_acc = pattern[round % pattern.len()].min(batch_t);
+            let mut trace = spec.begin_speculative();
+            let mut round_outs = Vec::with_capacity(batch_t);
+            for r in 0..batch_t {
+                // Deliberately perturb rejected suffix inputs (r >= k_acc) to prove zero ghost leakage!
+                let idx = if r < k_acc { pos + r } else { (pos + r + 3) % (total_accepted + max_t) };
+                round_outs.push(spec.step_speculative_f64(
+                    &mut trace,
+                    &q[idx],
+                    &k[idx],
+                    &v[idx],
+                    &alpha[idx],
+                    &beta[idx],
+                ));
+            }
+            spec.try_rollback_speculative(trace, k_acc).unwrap();
+            spec_outs.extend(round_outs.into_iter().take(k_acc));
+            pos += k_acc;
+            round += 1;
+        }
+
+        assert_eq!(spec_outs, seq_outs, "multi-round speculative readouts drifted from sequential!");
+        assert!(spec.state_bit_eq(&seq), "multi-round speculative final state drifted from sequential!");
+        assert_eq!(spec.flushes, 4);
+        assert_eq!(spec.wraps, 0);
     }
 }

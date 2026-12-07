@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Zero-alloc `#![no_std]` post-quantum `Tab` / `PayWord` inference-tick micropayment wire frames
-//! and streaming verifier, bit-for-bit wire-compatible with `qsag-cred::tab`.
+//! and streaming verifier, settled on-chain by [`crate::tab_escrow`].
 //!
-//! Each inference matrix / token tick reveals one `32 B` `TurboSHAKE256` (`Keccak-p[1600, 12]`,
-//! `rate = 136`, domain byte `0x1F`) hash-chain preimage:
+//! Each inference matrix / token tick reveals one `32 B` single-block `Keccak-256` (`Keccak-f[1600]`,
+//! `24` rounds, `rate = 136`, legacy pad `0x01 .. 0x80`, byte-identical to Solana's native
+//! `sol_keccak256` syscall) hash-chain preimage:
 //!
 //! ```text
-//! H(x) = TurboSHAKE256("DTABPW01" || tab_id || chain_id || x)[0..32]
+//! H(x) = Keccak256("DTABPW01" || tab_id || chain_id || x)          (104 B, one block)
 //! pay_root = H^{max_ticks}(pay_seed)
 //! tick_k   = H^{max_ticks - k}(pay_seed)    (1 <= k <= max_ticks)
 //! ```
 //!
+//! The hash is `sol_keccak256`-native so the on-chain `CLAIM_PQ_TAB_TICKS` instruction walks the
+//! identical chain at `85 + 52 = 137 CU` per step (a `delta = 4096` checkpoint is `~0.6M CU`);
+//! a software 12-round permutation in SBPF bytecode would cost tens of times more per step.
+//!
 //! Worker-side verification of tick `k` from previously verified `(highest_tick, highest_preimage)`
-//! executes `delta = k - highest_tick` single-block 12-round Keccak permutations (`1` permutation
-//! `< 100 ns` on the sequential hot path, zero per-layer elliptic-curve or PQ signatures!) and
-//! enforces a DoS cap `delta <= max_step_ticks` strictly before hashing.
+//! executes `delta = k - highest_tick` single-block permutations (zero per-layer elliptic-curve or
+//! PQ signatures) and enforces a DoS cap `delta <= max_step_ticks` strictly before hashing.
 
 use core::fmt;
 use core::sync::atomic::{compiler_fence, Ordering};
@@ -22,7 +26,6 @@ use core::sync::atomic::{compiler_fence, Ordering};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-use hfhss_wire::keccak::RC12;
 
 /// 32-byte canonical digest / identifier.
 pub type Digest32 = [u8; 32];
@@ -31,13 +34,13 @@ pub type TabId = Digest32;
 /// 32-byte unique `Allowance` identifier.
 pub type AllowanceId = Digest32;
 
-/// Fixed 8-byte domain tag for single-block `TurboSHAKE256` PayWord steps (matches `qsag-cred`).
+/// Fixed 8-byte domain tag prefixed to every single-block `Keccak-256` PayWord step.
 pub const TAB_PAYWORD_TAG: [u8; 8] = *b"DTABPW01";
 
-/// Canonical 8-byte wire magic for serialized [`TabTickFrame`] messages (matches `qsag-cred::tab::TICK_WIRE_MAGIC`).
+/// Canonical 8-byte wire magic for serialized [`TabTickFrame`] messages.
 pub const TAB_TICK_WIRE_MAGIC: [u8; 8] = *b"DTIK0001";
 
-/// Canonical 8-byte wire magic for serialized [`TabTickVoucher`] settlement claims (matches `qsag-cred::tab::VOUCHER_WIRE_MAGIC`).
+/// Canonical 8-byte wire magic for serialized [`TabTickVoucher`] settlement claims.
 pub const TAB_VOUCHER_WIRE_MAGIC: [u8; 8] = *b"DVCH0001";
 
 /// Exact canonical byte length of one encoded [`TabTickFrame`] (`8 + 32 + 32 + 4 + 32 = 108 B`).
@@ -155,10 +158,25 @@ fn wipe_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Straight-line fully unrolled 12-round `Keccak-p[1600, 12]` (RFC 9861 `TurboSHAKE256` permutation):
-/// zero loops, zero table lookups, zero modulo indexing (`< 80 ns` per permutation on x86_64).
+/// The `24` `Keccak-f[1600]` round constants (FIPS 202 `iota`).
+const KECCAK_RC: [u64; 24] = [
+    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808A, 0x8000_0000_8000_8000,
+    0x0000_0000_0000_808B, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+    0x0000_0000_0000_008A, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000A,
+    0x0000_0000_8000_808B, 0x8000_0000_0000_008B, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800A, 0x8000_0000_8000_000A,
+    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+];
+
+/// Byte length of one PayWord hash input (`"DTABPW01" || tab_id || chain_id || x`).
+pub const PAYWORD_INPUT_BYTES: usize = 8 + 32 + 32 + 32;
+
+/// Keccak-256 rate in bytes.
+const KECCAK256_RATE: usize = 136;
+
+/// Full `24`-round `Keccak-f[1600]` permutation with straight-line `theta/rho/pi/chi` rounds.
 #[inline(always)]
-fn keccak_p12_fast(a: &mut [u64; 25]) {
+fn keccak_f1600(a: &mut [u64; 25]) {
     macro_rules! kround {
         ($rc:expr) => {{
             let c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
@@ -230,18 +248,46 @@ fn keccak_p12_fast(a: &mut [u64; 25]) {
             a[24] = b24 ^ ((!b20) & b21);
         }};
     }
-    kround!(RC12[0]);
-    kround!(RC12[1]);
-    kround!(RC12[2]);
-    kround!(RC12[3]);
-    kround!(RC12[4]);
-    kround!(RC12[5]);
-    kround!(RC12[6]);
-    kround!(RC12[7]);
-    kround!(RC12[8]);
-    kround!(RC12[9]);
-    kround!(RC12[10]);
-    kround!(RC12[11]);
+    let mut r = 0usize;
+    while r < 24 {
+        kround!(KECCAK_RC[r]);
+        r += 1;
+    }
+}
+
+/// Single-block legacy `Keccak-256` (pad `0x01 .. 0x80`) of `data` with `data.len() < 136`:
+/// byte-identical to Solana's `sol_keccak256` over the same contiguous bytes. Returns `None`
+/// for inputs that do not fit one rate block.
+pub fn keccak256_single_block(data: &[u8]) -> Option<Digest32> {
+    if data.len() >= KECCAK256_RATE {
+        return None;
+    }
+    let mut block = [0u8; KECCAK256_RATE];
+    block[..data.len()].copy_from_slice(data);
+    block[data.len()] ^= 0x01;
+    block[KECCAK256_RATE - 1] ^= 0x80;
+    let mut st = [0u64; 25];
+    let mut i = 0usize;
+    while i < KECCAK256_RATE / 8 {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&block[8 * i..8 * i + 8]);
+        st[i] = u64::from_le_bytes(w);
+        i += 1;
+    }
+    keccak_f1600(&mut st);
+    Some(u64x4_to_bytes32(&[st[0], st[1], st[2], st[3]]))
+}
+
+/// The contiguous `104 B` PayWord hash input `"DTABPW01" || tab_id || chain_id || value`, exactly
+/// the bytes the on-chain claim passes to `sol_keccak256`.
+#[inline]
+pub fn payword_input(tab_id: &TabId, chain_id: &Digest32, value: &Digest32) -> [u8; PAYWORD_INPUT_BYTES] {
+    let mut out = [0u8; PAYWORD_INPUT_BYTES];
+    out[0..8].copy_from_slice(&TAB_PAYWORD_TAG);
+    out[8..40].copy_from_slice(tab_id);
+    out[40..72].copy_from_slice(chain_id);
+    out[72..104].copy_from_slice(value);
+    out
 }
 
 /// Fast public-input PayWord word iteration using pre-unpacked `[u64; 4]` domain words.
@@ -259,10 +305,10 @@ fn payword_iterate_words_public(
             tag_w, tab_w[0], tab_w[1], tab_w[2], tab_w[3],
             chain_w[0], chain_w[1], chain_w[2], chain_w[3],
             cur[0], cur[1], cur[2], cur[3],
-            0x1Fu64, 0, 0, 1u64 << 63,
+            0x01u64, 0, 0, 1u64 << 63,
             0, 0, 0, 0, 0, 0, 0, 0,
         ];
-        keccak_p12_fast(&mut st);
+        keccak_f1600(&mut st);
         cur = [st[0], st[1], st[2], st[3]];
         s = s.wrapping_add(1);
     }
@@ -281,20 +327,17 @@ fn payword_iterate_public(tab_id: &TabId, chain_id: &Digest32, start: Digest32, 
     u64x4_to_bytes32(&out)
 }
 
-/// One single-block `TurboSHAKE256` (`Keccak-p[1600, 12]`, `rate = 136`, domain sep `0x1F`)
-/// PayWord hash step domain-bound to `(tab_id, chain_id)`:
-/// `H(x) = TurboSHAKE256("DTABPW01" || tab_id || chain_id || x)[0..32]`.
-///
-/// Bit-for-bit identical to `qsag_cred::tab::payword_step`.
+/// One single-block `Keccak-256` PayWord hash step domain-bound to `(tab_id, chain_id)`:
+/// `H(x) = Keccak256("DTABPW01" || tab_id || chain_id || x)`, equal to
+/// `keccak256_single_block(&payword_input(tab_id, chain_id, x))`.
 #[inline]
 pub fn payword_step(tab_id: &TabId, chain_id: &Digest32, value: &Digest32) -> Digest32 {
     payword_iterate(tab_id, chain_id, *value, 1)
 }
 
-/// Evaluate `H^{steps}(start)` for the `(tab_id, chain_id)`-bound `TurboSHAKE256` PayWord chain.
+/// Evaluate `H^{steps}(start)` for the `(tab_id, chain_id)`-bound `Keccak-256` PayWord chain.
 ///
-/// Zero heap allocation; wipes intermediate Keccak state before returning. Bit-for-bit identical to
-/// `qsag_cred::tab::payword_iterate`.
+/// Zero heap allocation; wipes intermediate Keccak state before returning.
 pub fn payword_iterate(tab_id: &TabId, chain_id: &Digest32, start: Digest32, steps: u32) -> Digest32 {
     if steps == 0 {
         return start;
@@ -320,8 +363,8 @@ pub fn payword_iterate(tab_id: &TabId, chain_id: &Digest32, start: Digest32, ste
         st[10] = cur[1];
         st[11] = cur[2];
         st[12] = cur[3];
-        // Byte 104: RFC 9861 TurboSHAKE256 domain separator 0x1F; Byte 135: 0x80 rate pad.
-        st[13] = 0x1Fu64;
+        // Byte 104: Keccak-256 legacy pad 0x01; Byte 135: 0x80 rate pad.
+        st[13] = 0x01u64;
         st[14] = 0;
         st[15] = 0;
         st[16] = 1u64 << 63;
@@ -330,7 +373,7 @@ pub fn payword_iterate(tab_id: &TabId, chain_id: &Digest32, start: Digest32, ste
             st[idx] = 0;
             idx += 1;
         }
-        keccak_p12_fast(&mut st);
+        keccak_f1600(&mut st);
         cur = [st[0], st[1], st[2], st[3]];
         s += 1;
     }
@@ -378,7 +421,7 @@ fn decode_fixed_frame(
 }
 
 /// One streamed post-quantum PayWord micropayment tick (`108 B` canonical wire frame, `0` EC/PQ
-/// signatures per call). Wire-compatible with `qsag_cred::tab::AllowanceTick`.
+/// signatures per call).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabTickFrame {
     pub tab_id: TabId,
@@ -416,7 +459,7 @@ impl TabTickFrame {
 }
 
 /// Payee/worker settlement voucher carrying the highest verified PayWord tick (`108 B` canonical
-/// wire frame). Wire-compatible with `qsag_cred::tab::PayeeVoucher`.
+/// wire frame).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabTickVoucher {
     pub tab_id: TabId,
@@ -473,7 +516,7 @@ impl TabTickVoucher {
     }
 }
 
-/// Zero-alloc `#![no_std]` worker/payee streaming PayWord verifier (`< 100 ns` sequential tick verify).
+/// Zero-alloc `#![no_std]` worker/payee streaming PayWord verifier (one permutation per sequential tick).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabTickVerifier {
     tab_id: TabId,
@@ -626,7 +669,7 @@ impl TabTickVerifier {
         self.verify_tick(&frame)
     }
 
-    /// Snapshot the highest verified [`TabTickVoucher`] for settlement against `qsag-cred::tab::TabEscrowState`.
+    /// Snapshot the highest verified [`TabTickVoucher`] for on-chain `CLAIM_PQ_TAB_TICKS` settlement.
     #[inline]
     pub fn current_voucher(&self) -> TabTickVoucher {
         TabTickVoucher {
@@ -742,7 +785,7 @@ impl StackTabPayer {
 }
 
 /// Checkpointed amortized-`O(1)` client-side PayWord emitter (stride 64, non-`Clone`,
-/// volatile-zeroized on [`Drop`]), matching `qsag_cred::tab::AllowancePayer`.
+/// volatile-zeroized on [`Drop`]).
 #[cfg(feature = "alloc")]
 pub struct CheckpointedTabPayer {
     tab_id: TabId,
@@ -885,22 +928,38 @@ impl CheckpointedTabPayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hfhss_wire::keccak::TurboShake256;
 
     #[test]
-    fn payword_step_matches_streaming_rfc9861_turboshake256() {
+    fn payword_step_is_sol_keccak256_single_block() {
+        fn hex32(h: &str) -> Digest32 {
+            let mut out = [0u8; 32];
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap();
+            }
+            out
+        }
+        // Legacy Keccak-256 (Ethereum / `sol_keccak256`) known-answer vectors.
+        assert_eq!(
+            keccak256_single_block(b"").unwrap(),
+            hex32("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
+        );
+        assert_eq!(
+            keccak256_single_block(b"abc").unwrap(),
+            hex32("4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45")
+        );
+        assert!(keccak256_single_block(&[0u8; 136]).is_none());
+
         let tab_id = [0x11u8; 32];
         let chain_id = [0x22u8; 32];
         let seed = [0x33u8; 32];
 
         let fast = payword_step(&tab_id, &chain_id, &seed);
-        let mut sponge = TurboShake256::new(0x1F);
-        sponge.absorb(&TAB_PAYWORD_TAG);
-        sponge.absorb(&tab_id);
-        sponge.absorb(&chain_id);
-        sponge.absorb(&seed);
-        let reference = sponge.digest();
-        assert_eq!(fast, reference, "single-block PayWord must match RFC 9861 TurboSHAKE256(0x1F)");
+        let reference = keccak256_single_block(&payword_input(&tab_id, &chain_id, &seed)).unwrap();
+        assert_eq!(fast, reference, "word-level PayWord step must equal Keccak-256 over the 104 B input");
+        assert_eq!(
+            payword_iterate_public(&tab_id, &chain_id, seed, 3),
+            payword_iterate(&tab_id, &chain_id, seed, 3)
+        );
 
         // Domain separation: changing tab_id or chain_id produces distinct hash chains
         let mut other_tab = tab_id;

@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 
 use bonsai_model::hadamard::{signed_fwht_f32, GROUP};
 use bonsai_model::{
-    BonsaiConfig, ChunkBufClear, ChunkBufConfig, ProjDescriptor, ProjR, StreamReinsPIReExecutor,
-    M31,
+    BonsaiConfig, ChunkBufClear, ChunkBufConfig, ChunkBufSpecTrace, ProjDescriptor, ProjR,
+    StreamReinsPIReExecutor, M31,
 };
 use dark_3pc_core::mpc::ring::linear::Codes;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
@@ -1335,6 +1335,57 @@ impl BonsaiGgufModel {
         out
     }
 
+    /// Collect references to the `blk.{L}` MTP projection matrices (`eh_proj`, `in_proj`,
+    /// `attn_output`, `ffn_gate_up`, `ffn_down`), or empty if this model has no MTP head.
+    pub fn mtp_weights(&self) -> Vec<&BonsaiPtq1Weight> {
+        let Some(ref mtp) = self.mtp else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(5);
+        out.push(&mtp.eh_proj);
+        match &mtp.block.mixer {
+            BonsaiMixerWeights::Gdn(g) => {
+                out.push(&g.in_proj.weight);
+                out.push(&g.ssm_out);
+            }
+            BonsaiMixerWeights::FullAttn(a) => {
+                out.push(&a.in_proj.weight);
+                out.push(&a.attn_output);
+            }
+        }
+        out.push(&mtp.block.ffn_gate_up.weight);
+        out.push(&mtp.block.ffn_down);
+        out
+    }
+
+    /// Apply `RMSNorm(hidden_rows, norm_w)` and evaluate `lm_head` across `rows` tokens in one
+    /// batched projection call (either streamed over `backend` or evaluated client-locally).
+    pub fn lm_head_rows<B: BonsaiProjectionBackend>(
+        &self,
+        backend: &mut B,
+        hidden_rows: &[f32],
+        rows: usize,
+        norm_w: &[f32],
+        stream_lm_head: bool,
+        local_lm_quant: Option<(ScaleQuantMode, u8)>,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let d = self.config.hidden_size;
+        let xn_out = rmsnorm_rows(hidden_rows, norm_w, rows, d, self.config.rms_norm_eps)?;
+        if stream_lm_head {
+            run_projection(self, backend, &self.lm_head, &xn_out, rows)
+        } else {
+            let xr = if self.lm_head.rotated {
+                self.rotate_forward(&xn_out, rows, d)
+            } else {
+                xn_out
+            };
+            match local_lm_quant {
+                Some((mode, b_act)) => self.lm_head.apply_col_quant_rows(&xr, rows, mode, b_act),
+                None => self.lm_head.apply_fp32_rows(&xr, rows),
+            }
+        }
+    }
+
     /// Apply forward Hadamard rotation `H_B(signs * x) / sqrt(B)` row-wise (`rows x k`).
     pub fn rotate_forward(&self, x: &[f32], rows: usize, k: usize) -> Vec<f32> {
         let mut buf = x.to_vec();
@@ -1626,6 +1677,228 @@ impl ClearFp32GdnState {
         }
         out
     }
+
+    /// Replay a state-only FP32 GDN update (bit-identical to `step`'s mutation of `self.s`,
+    /// without computing readout `o`) for division-free speculative rollback of FP32 reference mode.
+    fn replay_step_state_only(&mut self, k: &[f32], v: &[f32], alpha: &[f32], beta: &[f32]) {
+        let gqa = self.nv / self.nk;
+        let hd = self.hd;
+        let step_head = |h: usize, sh: &mut [f32]| {
+            let kh = h / gqa;
+            let a = alpha[h];
+            let b = beta[h];
+            let k_h = &k[kh * hd..(kh + 1) * hd];
+            let v_h = &v[h * hd..(h + 1) * hd];
+
+            let mut stack_buf = [0f32; 256];
+            let mut heap_buf = if hd > 256 { vec![0f32; hd] } else { Vec::new() };
+            let buf: &mut [f32] = if hd <= 256 {
+                &mut stack_buf[..hd]
+            } else {
+                &mut heap_buf[..hd]
+            };
+
+            for (i, row) in sh.chunks_exact_mut(hd).enumerate() {
+                let ki = k_h[i];
+                for j in 0..hd {
+                    let s_val = row[j] * a;
+                    row[j] = s_val;
+                    buf[j] += s_val * ki;
+                }
+            }
+            for j in 0..hd {
+                buf[j] = (v_h[j] - buf[j]) * b;
+            }
+            for (i, row) in sh.chunks_exact_mut(hd).enumerate() {
+                let ki = k_h[i];
+                for j in 0..hd {
+                    row[j] += ki * buf[j];
+                }
+            }
+        };
+
+        if self.nv >= 8 {
+            self.s
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(h, sh)| step_head(h, sh));
+        } else {
+            for (h, sh) in self.s.iter_mut().enumerate() {
+                step_head(h, sh);
+            }
+        }
+    }
+
+    fn begin_speculative(&self) -> Fp32GdnSpecTrace {
+        Fp32GdnSpecTrace {
+            s_base: self.s.clone(),
+            steps: Vec::new(),
+        }
+    }
+
+    fn step_speculative(
+        &mut self,
+        trace: &mut Fp32GdnSpecTrace,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        alpha: &[f32],
+        beta: &[f32],
+    ) -> Vec<f32> {
+        trace.steps.push(Fp32GdnStepInput {
+            k: k.to_vec(),
+            v: v.to_vec(),
+            alpha: alpha.to_vec(),
+            beta: beta.to_vec(),
+        });
+        self.step(q, k, v, alpha, beta)
+    }
+
+    fn rollback_speculative(
+        &mut self,
+        trace: Fp32GdnSpecTrace,
+        accepted_steps: usize,
+    ) -> Result<(), InferenceError> {
+        if accepted_steps > trace.steps.len() {
+            return Err(engine_err(format!(
+                "FP32 GDN rollback accepted_steps {accepted_steps} > {}",
+                trace.steps.len()
+            )));
+        }
+        if accepted_steps == trace.steps.len() {
+            return Ok(());
+        }
+        self.s = trace.s_base;
+        for step in &trace.steps[..accepted_steps] {
+            self.replay_step_state_only(&step.k, &step.v, &step.alpha, &step.beta);
+        }
+        Ok(())
+    }
+
+    fn state_bit_eq(&self, other: &Self) -> bool {
+        self.nv == other.nv
+            && self.nk == other.nk
+            && self.hd == other.hd
+            && self.s.len() == other.s.len()
+            && self.s.iter().zip(other.s.iter()).all(|(a, b)| {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(&x, &y)| x.to_bits() == y.to_bits())
+            })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Fp32GdnStepInput {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    alpha: Vec<f32>,
+    beta: Vec<f32>,
+}
+
+/// Division-free speculative rollback trace for exact FP32 reference GDN state.
+#[derive(Clone, Debug)]
+pub struct Fp32GdnSpecTrace {
+    s_base: Vec<Vec<f32>>,
+    steps: Vec<Fp32GdnStepInput>,
+}
+
+/// Exact rollback checkpoint for causal depthwise `conv1d` (`W = 4`, ring window of `W - 1` rows).
+#[derive(Clone, Debug)]
+pub struct Conv1dRollbackCheckpoint {
+    pub prev_tail: Vec<f32>,
+    pub batch_qkv: Vec<f32>,
+    pub rows: usize,
+    pub qkv_dim: usize,
+    pub conv_kernel: usize,
+}
+
+impl Conv1dRollbackCheckpoint {
+    /// Restore `conv_tail` to the exact causal window after accepting `accepted_rows` (`0..=rows`),
+    /// purging all ghost state from rejected draft tokens `accepted_rows..rows`.
+    pub fn rollback(&self, conv_tail: &mut [f32], accepted_rows: usize) -> Result<(), InferenceError> {
+        if accepted_rows > self.rows {
+            return Err(engine_err(format!(
+                "conv1d rollback accepted_rows {accepted_rows} > batch rows {}",
+                self.rows
+            )));
+        }
+        let pad = self.conv_kernel.saturating_sub(1);
+        let qd = self.qkv_dim;
+        if conv_tail.len() != pad * qd {
+            return Err(engine_err(format!(
+                "conv1d rollback tail len {} != {pad}*{qd}",
+                conv_tail.len()
+            )));
+        }
+        if accepted_rows == self.rows || pad == 0 {
+            return Ok(());
+        }
+        if accepted_rows == 0 {
+            conv_tail.copy_from_slice(&self.prev_tail);
+        } else if accepted_rows >= pad {
+            conv_tail.copy_from_slice(
+                &self.batch_qkv[(accepted_rows - pad) * qd..accepted_rows * qd],
+            );
+        } else {
+            let keep_prev = pad - accepted_rows;
+            conv_tail[..keep_prev * qd]
+                .copy_from_slice(&self.prev_tail[accepted_rows * qd..pad * qd]);
+            conv_tail[keep_prev * qd..pad * qd]
+                .copy_from_slice(&self.batch_qkv[..accepted_rows * qd]);
+        }
+        Ok(())
+    }
+}
+
+/// Recurrent GDN rollback trace across either `ChunkBufClear` or exact FP32 mode.
+#[derive(Clone, Debug)]
+pub enum GdnSpecTrace {
+    ChunkBuf(ChunkBufSpecTrace),
+    ExactFp32(Fp32GdnSpecTrace),
+}
+
+/// Complete per-layer rollback trace for one GDN layer (`ChunkBufClear` + causal `conv1d`).
+#[derive(Clone, Debug)]
+pub struct GdnLayerSpecTrace {
+    pub gdn: GdnSpecTrace,
+    pub conv: Conv1dRollbackCheckpoint,
+}
+
+/// Complete per-layer rollback trace for one full-GQA attention layer.
+#[derive(Clone, Copy, Debug)]
+pub struct AttnLayerSpecTrace {
+    pub prev_seq_len: usize,
+    pub kv_stride: usize,
+    pub rows: usize,
+}
+
+/// Per-layer rollback trace inside [`BonsaiSpecStepCheckpoint`].
+#[derive(Clone, Debug)]
+pub enum LayerSpecTrace {
+    Gdn(GdnLayerSpecTrace),
+    FullAttn(AttnLayerSpecTrace),
+}
+
+/// Exact division-free checkpoint covering one `T`-token speculative forward across every trunk
+/// layer (`ChunkBufClear` GDN, `conv1d` `W = 4` ring tail, GQA KV caches, and RoPE `pos`).
+#[derive(Clone, Debug)]
+pub struct BonsaiSpecStepCheckpoint {
+    pub prev_pos: usize,
+    pub batch_rows: usize,
+    pub layers: Vec<LayerSpecTrace>,
+}
+
+/// Output of a speculative `T`-token (`1 <= T`) packed trunk forward pass.
+#[derive(Clone, Debug)]
+pub struct SpeculativeForwardOutput {
+    /// Final-layer hidden states for ALL `T` candidate tokens (`T * hidden_size`).
+    pub all_hidden: Vec<f32>,
+    /// Target vocabulary logits for ALL `T` candidate tokens (`T * vocab_size`).
+    pub all_logits: Vec<f32>,
+    /// Exact division-free checkpoint to commit `k_acc in 0..=T` tokens and roll back `k_acc..T`.
+    pub checkpoint: BonsaiSpecStepCheckpoint,
 }
 
 /// Recurrent GDN mode inside [`BonsaiModelState`].
@@ -1724,6 +1997,41 @@ impl BonsaiGdnLayerState {
         }
         Ok(out)
     }
+
+    fn rollback_speculative(
+        &mut self,
+        trace: GdnLayerSpecTrace,
+        accepted_tokens: usize,
+    ) -> Result<(), InferenceError> {
+        trace.conv.rollback(&mut self.conv_tail, accepted_tokens)?;
+        match (&mut self.mode, trace.gdn) {
+            (GdnStateMode::ChunkBuf(cb), GdnSpecTrace::ChunkBuf(t)) => {
+                cb.try_rollback_speculative(t, accepted_tokens)
+                    .map_err(|e| engine_err(format!("ChunkBufClear rollback failed: {e}")))
+            }
+            (GdnStateMode::ExactFp32(fp), GdnSpecTrace::ExactFp32(t)) => {
+                fp.rollback_speculative(t, accepted_tokens)
+            }
+            _ => Err(engine_err("GDN layer state / rollback trace mode mismatch")),
+        }
+    }
+
+    fn state_bit_eq(&self, other: &Self) -> bool {
+        let mode_eq = match (&self.mode, &other.mode) {
+            (GdnStateMode::ChunkBuf(a), GdnStateMode::ChunkBuf(b)) => a.state_bit_eq(b),
+            (GdnStateMode::ExactFp32(a), GdnStateMode::ExactFp32(b)) => a.state_bit_eq(b),
+            _ => false,
+        };
+        mode_eq
+            && self.conv_kernel == other.conv_kernel
+            && self.qkv_dim == other.qkv_dim
+            && self.conv_tail.len() == other.conv_tail.len()
+            && self
+                .conv_tail
+                .iter()
+                .zip(other.conv_tail.iter())
+                .all(|(&a, &b)| a.to_bits() == b.to_bits())
+    }
 }
 
 /// Per-layer GQA KV cache (`k_cache`, `v_cache`).
@@ -1732,6 +2040,52 @@ pub struct BonsaiAttnLayerState {
     pub k_cache: Vec<f32>,
     pub v_cache: Vec<f32>,
     pub seq_len: usize,
+}
+
+impl BonsaiAttnLayerState {
+    /// Truncate GQA KV cache cursor back to `target_seq_len` (O(1), zero ghost KV entries).
+    pub fn truncate_to(
+        &mut self,
+        target_seq_len: usize,
+        kv_stride: usize,
+    ) -> Result<(), InferenceError> {
+        if target_seq_len > self.seq_len {
+            return Err(engine_err(format!(
+                "KV cache truncate target {target_seq_len} > current seq_len {}",
+                self.seq_len
+            )));
+        }
+        let target_elems = target_seq_len
+            .checked_mul(kv_stride)
+            .ok_or_else(|| engine_err("KV cache truncate element overflow"))?;
+        if target_elems > self.k_cache.len() || target_elems > self.v_cache.len() {
+            return Err(engine_err(format!(
+                "KV cache truncate target_elems {target_elems} exceeds cache lens ({}, {})",
+                self.k_cache.len(),
+                self.v_cache.len()
+            )));
+        }
+        self.k_cache.truncate(target_elems);
+        self.v_cache.truncate(target_elems);
+        self.seq_len = target_seq_len;
+        Ok(())
+    }
+
+    pub fn state_bit_eq(&self, other: &Self) -> bool {
+        self.seq_len == other.seq_len
+            && self.k_cache.len() == other.k_cache.len()
+            && self.v_cache.len() == other.v_cache.len()
+            && self
+                .k_cache
+                .iter()
+                .zip(other.k_cache.iter())
+                .all(|(&a, &b)| a.to_bits() == b.to_bits())
+            && self
+                .v_cache
+                .iter()
+                .zip(other.v_cache.iter())
+                .all(|(&a, &b)| a.to_bits() == b.to_bits())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1800,6 +2154,87 @@ impl BonsaiModelState {
             })
             .sum()
     }
+
+    /// Current committed sequence length of the optional `blk.64` MTP KV cache.
+    pub fn mtp_kv_len(&self) -> Option<usize> {
+        self.mtp_kv.as_ref().map(|kv| kv.seq_len)
+    }
+
+    /// Truncate the optional `blk.64` MTP KV cache back to `target_seq_len` (zero ghost entries).
+    pub fn rollback_mtp_kv(
+        &mut self,
+        cfg: &BonsaiConfig,
+        target_seq_len: usize,
+    ) -> Result<(), InferenceError> {
+        let kv = self
+            .mtp_kv
+            .as_mut()
+            .ok_or_else(|| engine_err("state has no MTP KV cache"))?;
+        kv.truncate_to(target_seq_len, cfg.attn_kv_dim())
+    }
+
+    /// Roll back every trunk layer (`ChunkBufClear` GDN, causal `conv1d`, GQA KV cache) and the
+    /// RoPE position cursor to `checkpoint.prev_pos + accepted_tokens` (`0 <= accepted_tokens <= T`),
+    /// leaving zero drift and zero ghost state from rejected draft tokens `accepted_tokens..T`.
+    pub fn rollback_speculative(
+        &mut self,
+        checkpoint: BonsaiSpecStepCheckpoint,
+        accepted_tokens: usize,
+    ) -> Result<(), InferenceError> {
+        if accepted_tokens > checkpoint.batch_rows {
+            return Err(engine_err(format!(
+                "rollback accepted_tokens {accepted_tokens} > batch_rows {}",
+                checkpoint.batch_rows
+            )));
+        }
+        if self.pos != checkpoint.prev_pos + checkpoint.batch_rows {
+            return Err(engine_err(format!(
+                "BonsaiModelState pos {} diverged from checkpoint ({} + {})",
+                self.pos, checkpoint.prev_pos, checkpoint.batch_rows
+            )));
+        }
+        if self.layers.len() != checkpoint.layers.len() {
+            return Err(engine_err("BonsaiModelState layer count mismatch with checkpoint"));
+        }
+        for (st, tr) in self.layers.iter_mut().zip(checkpoint.layers.into_iter()) {
+            match (st, tr) {
+                (BonsaiLayerState::Gdn(gst), LayerSpecTrace::Gdn(gt)) => {
+                    gst.rollback_speculative(gt, accepted_tokens)?;
+                }
+                (BonsaiLayerState::FullAttn(kv), LayerSpecTrace::FullAttn(at)) => {
+                    kv.truncate_to(at.prev_seq_len + accepted_tokens, at.kv_stride)?;
+                }
+                _ => return Err(engine_err("layer state / rollback trace kind mismatch")),
+            }
+        }
+        self.pos = checkpoint.prev_pos + accepted_tokens;
+        Ok(())
+    }
+
+    /// Bit-for-bit equality check across every trunk layer (`ChunkBufClear` / FP32 GDN + `conv1d`
+    /// tail + GQA KV caches) and RoPE position cursor (optionally checking `mtp_kv` when `include_mtp`).
+    pub fn state_bit_eq(&self, other: &Self, include_mtp: bool) -> bool {
+        if self.pos != other.pos || self.layers.len() != other.layers.len() {
+            return false;
+        }
+        let layers_eq = self.layers.iter().zip(other.layers.iter()).all(|(a, b)| match (a, b) {
+            (BonsaiLayerState::Gdn(ga), BonsaiLayerState::Gdn(gb)) => ga.state_bit_eq(gb),
+            (BonsaiLayerState::FullAttn(ka), BonsaiLayerState::FullAttn(kb)) => ka.state_bit_eq(kb),
+            _ => false,
+        });
+        if !layers_eq {
+            return false;
+        }
+        if include_mtp {
+            match (&self.mtp_kv, &other.mtp_kv) {
+                (Some(a), Some(b)) => a.state_bit_eq(b),
+                (None, None) => true,
+                _ => false,
+            }
+        } else {
+            true
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -1815,6 +2250,18 @@ pub trait BonsaiProjectionBackend {
     /// Optional wavefront hook invoked once before a `rows`-token forward pass so the backend can
     /// prestage one fresh `StreamSession` across all registered trunk projections in parallel.
     fn begin_step(&mut self, _rows: usize) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    /// Optional subset-prestage hook (e.g. `blk.64` MTP drafting). If an active session already
+    /// holds unused prestaged masks for every weight in `weights`, the backend may reuse that
+    /// session without uploading another `KskUpload`; otherwise it stages one fresh single-KSK
+    /// session strictly for `weights`.
+    fn begin_step_for_weights(
+        &mut self,
+        _weights: &[&BonsaiPtq1Weight],
+        _rows: usize,
+    ) -> Result<(), InferenceError> {
         Ok(())
     }
 
@@ -3095,6 +3542,54 @@ impl InProcessStreamReinsPireBackend {
         Ok(())
     }
 
+    /// Prestage one shared single-KSK [`StreamSession`] strictly for the given `weights` subset
+    /// (e.g. the 5 `blk.64` MTP projections) without touching trunk weights.
+    pub fn prestage_packed_weights_parallel(
+        &mut self,
+        weights: &[&BonsaiPtq1Weight],
+        packed_rows: usize,
+    ) -> Result<(), InferenceError> {
+        self.cfg.validate()?;
+        if weights.is_empty() {
+            return Ok(());
+        }
+        self.prepare_packed_all_parallel(weights, packed_rows)?;
+        let mut seen = HashSet::new();
+        let mut entries: Vec<(String, Arc<PreparedPackedStreamLayer>)> =
+            Vec::with_capacity(weights.len());
+        for &w in weights {
+            if seen.insert(w.name.as_str()) {
+                if let Some(prep) = self.packed_prepared.get(&(w.name.clone(), packed_rows)) {
+                    entries.push((w.name.clone(), Arc::clone(prep)));
+                }
+            }
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let params = self.cfg.stream_params();
+        let session = StreamSession::new_single(&params, &self.cfg.crs_seed, &SeedSource::OsEntropy)?;
+        self.stats.ksk_upload_bytes += session.upload_bytes();
+        let single_ksk = &session.upload()[0];
+
+        let masks: Result<Vec<(String, PackedPrestagedMask)>, InferenceError> = entries
+            .into_par_iter()
+            .map(|(name, prep)| {
+                let pre = prep.server.prestage_mask(&prep.int_weight, single_ksk)?;
+                Ok((name, pre))
+            })
+            .collect();
+        let prestaged: HashMap<String, PackedPrestagedMask> = masks?.into_iter().collect();
+        self.active_packed_step = Some(ActivePackedStep {
+            packed_rows,
+            session,
+            prestaged,
+        });
+        self.stats.prestage_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
     fn project_rotated_packed(
         &mut self,
         weight: &BonsaiPtq1Weight,
@@ -3292,6 +3787,9 @@ impl InProcessStreamReinsPireBackend {
 
 impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
     fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        if self.cfg.packed_batch_rows > 1 {
+            return self.prepare_packed_weight(weight, self.cfg.packed_batch_rows);
+        }
         if self.prepared.contains_key(&weight.name) {
             return Ok(());
         }
@@ -3322,6 +3820,25 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
         } else {
             self.prestage_step_parallel(rows)
         }
+    }
+
+    fn begin_step_for_weights(
+        &mut self,
+        weights: &[&BonsaiPtq1Weight],
+        _rows: usize,
+    ) -> Result<(), InferenceError> {
+        if self.cfg.packed_batch_rows > 1 && !weights.is_empty() {
+            let packed_rows = self.cfg.packed_batch_rows;
+            let already_ready = self.active_packed_step.as_ref().is_some_and(|st| {
+                st.packed_rows == packed_rows
+                    && weights.iter().all(|w| st.prestaged.contains_key(&w.name))
+            });
+            if already_ready {
+                return Ok(());
+            }
+            return self.prestage_packed_weights_parallel(weights, packed_rows);
+        }
+        Ok(())
     }
 
     fn project_rotated(
@@ -3828,6 +4345,14 @@ impl BonsaiProjectionBackend for DisputeBackedStreamBackend {
 
     fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
         self.inner.begin_step(rows)
+    }
+
+    fn begin_step_for_weights(
+        &mut self,
+        weights: &[&BonsaiPtq1Weight],
+        rows: usize,
+    ) -> Result<(), InferenceError> {
+        self.inner.begin_step_for_weights(weights, rows)
     }
 
     fn project_rotated(
@@ -5495,6 +6020,25 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
             used_layers: HashSet::new(),
         });
         self.stats.prestage_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    fn begin_step_for_weights(
+        &mut self,
+        weights: &[&BonsaiPtq1Weight],
+        rows: usize,
+    ) -> Result<(), InferenceError> {
+        if let TcpWorkerTransport::DrgBin(ref st) = self.transport {
+            let packed_rows = self.cfg.packed_batch_rows.max(1);
+            let already_ready = st.active_packed_step.as_ref().is_some_and(|step| {
+                step.packed_rows == packed_rows
+                    && weights.iter().all(|w| !step.used_layers.contains(&w.name))
+            });
+            if already_ready {
+                return Ok(());
+            }
+            return self.begin_step_drgbin(rows);
+        }
         Ok(())
     }
 
@@ -7642,6 +8186,37 @@ fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
     run_projection(model, backend, &attn.attn_output, &gated, rows)
 }
 
+/// Evaluate residual add + post-attention RMSNorm + SwiGLU MLP + residual add for one layer.
+fn run_layer_ffn_tail<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    lw: &BonsaiLayerWeights,
+    x: &[f32],
+    attn_out: &[f32],
+    rows: usize,
+) -> Result<Vec<f32>, InferenceError> {
+    let cfg = &model.config;
+    let d = cfg.hidden_size;
+    let mut h1 = vec![0f32; rows * d];
+    for i in 0..rows * d {
+        h1[i] = x[i] + attn_out[i];
+    }
+
+    let xn2 = rmsnorm_rows(&h1, &lw.post_attention_norm, rows, d, cfg.rms_norm_eps)?;
+    let [gt, up] = run_fused_projection(model, backend, &lw.ffn_gate_up, &xn2, rows)?;
+    let act: Vec<f32> = gt
+        .iter()
+        .zip(up.iter())
+        .map(|(&g, &u)| (silu_f64(f64::from(g)) * f64::from(u)) as f32)
+        .collect();
+    let dn = run_projection(model, backend, &lw.ffn_down, &act, rows)?;
+    let mut h2 = vec![0f32; rows * d];
+    for i in 0..rows * d {
+        h2[i] = h1[i] + dn[i];
+    }
+    Ok(h2)
+}
+
 /// Run one trunk layer (`GDN` or `FullAttn` + SwiGLU MLP) over `rows` tokens.
 fn run_layer<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
@@ -7745,24 +8320,236 @@ fn run_layer<B: BonsaiProjectionBackend>(
         _ => return Err(engine_err("layer mixer / state mismatch")),
     };
 
-    let mut h1 = vec![0f32; rows * d];
-    for i in 0..rows * d {
-        h1[i] = x[i] + attn_out[i];
-    }
+    run_layer_ffn_tail(model, backend, lw, x, &attn_out, rows)
+}
 
-    let xn2 = rmsnorm_rows(&h1, &lw.post_attention_norm, rows, d, cfg.rms_norm_eps)?;
-    let [gt, up] = run_fused_projection(model, backend, &lw.ffn_gate_up, &xn2, rows)?;
-    let act: Vec<f32> = gt
-        .iter()
-        .zip(up.iter())
-        .map(|(&g, &u)| (silu_f64(f64::from(g)) * f64::from(u)) as f32)
-        .collect();
-    let dn = run_projection(model, backend, &lw.ffn_down, &act, rows)?;
-    let mut h2 = vec![0f32; rows * d];
-    for i in 0..rows * d {
-        h2[i] = h1[i] + dn[i];
+/// Run one trunk layer speculatively over `rows` candidate tokens (`1 <= rows <= 8` batched into
+/// ONE packed projection per matrix) while recording an exact division-free [`LayerSpecTrace`].
+/// If any downstream projection inside this layer fails (e.g. `StreamReject::Direct` on tamper),
+/// this layer's own state mutations are rolled back atomically to `accepted = 0` before returning.
+fn run_layer_speculative<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    lw: &BonsaiLayerWeights,
+    st: &mut BonsaiLayerState,
+    x: &[f32],
+    rows: usize,
+    pos0: usize,
+) -> Result<(Vec<f32>, LayerSpecTrace), InferenceError> {
+    let cfg = &model.config;
+    let d = cfg.hidden_size;
+    let xn1 = rmsnorm_rows(x, &lw.attn_norm, rows, d, cfg.rms_norm_eps)?;
+
+    match (&lw.mixer, st) {
+        (BonsaiMixerWeights::Gdn(gdn), BonsaiLayerState::Gdn(gst)) => {
+            let nk = cfg.linear_num_key_heads;
+            let nv = cfg.linear_num_value_heads;
+            let hd = cfg.linear_head_dim;
+            let kdim = cfg.key_dim();
+            let vdim = cfg.val_dim();
+            let qkv_dim = cfg.qkv_dim();
+
+            let [qkv, z] = run_fused_projection(model, backend, &gdn.in_proj, &xn1, rows)?;
+            let a_raw = f32_linear_rows(&xn1, &gdn.ssm_alpha, rows, d, nv)?;
+            let b_raw = f32_linear_rows(&xn1, &gdn.ssm_beta, rows, d, nv)?;
+
+            let conv_ckpt = Conv1dRollbackCheckpoint {
+                prev_tail: gst.conv_tail.clone(),
+                batch_qkv: qkv.clone(),
+                rows,
+                qkv_dim,
+                conv_kernel: gst.conv_kernel,
+            };
+            let conv_act = gst.causal_conv1d_silu(&qkv, &gdn.ssm_conv1d, rows)?;
+
+            let mut gdn_trace = match &gst.mode {
+                GdnStateMode::ChunkBuf(cb) => GdnSpecTrace::ChunkBuf(cb.begin_speculative()),
+                GdnStateMode::ExactFp32(fp) => GdnSpecTrace::ExactFp32(fp.begin_speculative()),
+            };
+
+            let mut core = vec![0f32; rows * vdim];
+            let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
+            let mut q_unit = vec![0f32; kdim];
+            let mut k_unit = vec![0f32; kdim];
+            let mut q_scaled = if matches!(gst.mode, GdnStateMode::ExactFp32(_)) {
+                vec![0f32; kdim]
+            } else {
+                Vec::new()
+            };
+            let mut alpha = vec![0f32; nv];
+            let mut beta = vec![0f32; nv];
+            for r in 0..rows {
+                let ca = &conv_act[r * qkv_dim..(r + 1) * qkv_dim];
+                let q_slice = &ca[..kdim];
+                let k_slice = &ca[kdim..2 * kdim];
+                let v_slice = &ca[2 * kdim..qkv_dim];
+
+                for kh in 0..nk {
+                    let mut qss = 0f64;
+                    let mut kss = 0f64;
+                    for i in 0..hd {
+                        let qv = f64::from(q_slice[kh * hd + i]);
+                        let kv = f64::from(k_slice[kh * hd + i]);
+                        qss += qv * qv;
+                        kss += kv * kv;
+                    }
+                    let qinv = 1.0 / (qss + cfg.rms_norm_eps).sqrt();
+                    let kinv = 1.0 / (kss + cfg.rms_norm_eps).sqrt();
+                    for i in 0..hd {
+                        q_unit[kh * hd + i] = (f64::from(q_slice[kh * hd + i]) * qinv) as f32;
+                        k_unit[kh * hd + i] = (f64::from(k_slice[kh * hd + i]) * kinv) as f32;
+                    }
+                }
+
+                for h in 0..nv {
+                    beta[h] = sigmoid_f64(f64::from(b_raw[r * nv + h])) as f32;
+                    let g = f64::from(gdn.ssm_a[h])
+                        * softplus_f64(f64::from(a_raw[r * nv + h]) + f64::from(gdn.ssm_dt_bias[h]));
+                    alpha[h] = g.exp() as f32;
+                }
+
+                let step_out = match (&mut gst.mode, &mut gdn_trace) {
+                    (GdnStateMode::ChunkBuf(cb), GdnSpecTrace::ChunkBuf(tr)) => {
+                        cb.step_speculative_f32(tr, &q_unit, &k_unit, v_slice, &alpha, &beta)
+                    }
+                    (GdnStateMode::ExactFp32(fp), GdnSpecTrace::ExactFp32(tr)) => {
+                        for (dst, &v) in q_scaled.iter_mut().zip(q_unit.iter()) {
+                            *dst = (f64::from(v) * inv_sqrt_hd) as f32;
+                        }
+                        fp.step_speculative(tr, &q_scaled, &k_unit, v_slice, &alpha, &beta)
+                    }
+                    _ => unreachable!("gdn_trace constructed from gst.mode"),
+                };
+                core[r * vdim..(r + 1) * vdim].copy_from_slice(&step_out);
+            }
+
+            let layer_trace = GdnLayerSpecTrace {
+                gdn: gdn_trace,
+                conv: conv_ckpt,
+            };
+            let ssm_eps = match gst.mode {
+                GdnStateMode::ChunkBuf(_) => (hd as f64) * cfg.rms_norm_eps,
+                GdnStateMode::ExactFp32(_) => cfg.rms_norm_eps,
+            };
+            let post_res = (|| -> Result<Vec<f32>, InferenceError> {
+                let normed = rmsnorm_rows(&core, &gdn.ssm_norm, rows * nv, hd, ssm_eps)?;
+                let mut gated = vec![0f32; rows * vdim];
+                for i in 0..rows * vdim {
+                    gated[i] = (f64::from(normed[i]) * silu_f64(f64::from(z[i]))) as f32;
+                }
+                let attn_out = run_projection(model, backend, &gdn.ssm_out, &gated, rows)?;
+                run_layer_ffn_tail(model, backend, lw, x, &attn_out, rows)
+            })();
+            match post_res {
+                Ok(h2) => Ok((h2, LayerSpecTrace::Gdn(layer_trace))),
+                Err(err) => {
+                    let _ = gst.rollback_speculative(layer_trace, 0);
+                    Err(err)
+                }
+            }
+        }
+        (BonsaiMixerWeights::FullAttn(attn), BonsaiLayerState::FullAttn(kv)) => {
+            let prev_seq_len = kv.seq_len;
+            let kv_stride = cfg.attn_kv_dim();
+            let post_res = (|| -> Result<Vec<f32>, InferenceError> {
+                let attn_out = run_full_attention_mixer(model, backend, attn, kv, &xn1, rows, pos0)?;
+                run_layer_ffn_tail(model, backend, lw, x, &attn_out, rows)
+            })();
+            match post_res {
+                Ok(h2) => Ok((
+                    h2,
+                    LayerSpecTrace::FullAttn(AttnLayerSpecTrace {
+                        prev_seq_len,
+                        kv_stride,
+                        rows,
+                    }),
+                )),
+                Err(err) => {
+                    let _ = kv.truncate_to(prev_seq_len, kv_stride);
+                    Err(err)
+                }
+            }
+        }
+        _ => Err(engine_err("layer mixer / state mismatch")),
     }
-    Ok(h2)
+}
+
+/// Forward `token_ids` (`1 <= T`) speculatively through all trunk layers in ONE packed multi-row
+/// pass per projection matrix (`1` shared `KskUpload`), returning ALL `T` final hidden states,
+/// ALL `T` target logit rows, and an exact division-free [`BonsaiSpecStepCheckpoint`] to commit
+/// `k_acc in 0..=T` tokens and roll back `k_acc..T`.
+///
+/// Transactionally atomic on error: if any projection fails (e.g., `StreamReject::Direct` on
+/// worker tamper), all mutated trunk layers are rolled back to `accepted = 0` before returning `Err`.
+pub fn forward_tokens_speculative<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    state: &mut BonsaiModelState,
+    token_ids: &[u32],
+    stream_lm_head: bool,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+) -> Result<SpeculativeForwardOutput, InferenceError> {
+    if token_ids.is_empty() {
+        return Err(engine_err("forward_tokens_speculative requires at least 1 token"));
+    }
+    if model.layers.len() != state.layers.len() {
+        return Err(engine_err("model / state layer count mismatch"));
+    }
+    let rows = token_ids.len();
+    let pos0 = state.pos;
+
+    backend.begin_step(rows)?;
+    let mut x = model.embed(token_ids)?;
+    let mut layer_traces = Vec::with_capacity(model.layers.len());
+    for (idx, (lw, st)) in model.layers.iter().zip(state.layers.iter_mut()).enumerate() {
+        match run_layer_speculative(model, backend, lw, st, &x, rows, pos0) {
+            Ok((next_x, trace)) => {
+                x = next_x;
+                layer_traces.push(trace);
+            }
+            Err(err) => {
+                // Roll back all already-executed prefix layers `0..idx` atomically (`k_acc = 0`).
+                for (prev_st, tr) in state.layers[..idx].iter_mut().zip(layer_traces.into_iter()) {
+                    match (prev_st, tr) {
+                        (BonsaiLayerState::Gdn(gst), LayerSpecTrace::Gdn(gt)) => {
+                            let _ = gst.rollback_speculative(gt, 0);
+                        }
+                        (BonsaiLayerState::FullAttn(kv), LayerSpecTrace::FullAttn(at)) => {
+                            let _ = kv.truncate_to(at.prev_seq_len, at.kv_stride);
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    state.pos += rows;
+
+    let checkpoint = BonsaiSpecStepCheckpoint {
+        prev_pos: pos0,
+        batch_rows: rows,
+        layers: layer_traces,
+    };
+    let all_logits = match model.lm_head_rows(
+        backend,
+        &x,
+        rows,
+        &model.output_norm,
+        stream_lm_head,
+        local_lm_quant,
+    ) {
+        Ok(l) => l,
+        Err(err) => {
+            let _ = state.rollback_speculative(checkpoint, 0);
+            return Err(err);
+        }
+    };
+    Ok(SpeculativeForwardOutput {
+        all_hidden: x,
+        all_logits,
+        checkpoint,
+    })
 }
 
 /// Forward `token_ids` through all trunk layers, updating `state` and returning `(last_hidden, logits)`.
@@ -7789,20 +8576,14 @@ pub fn forward_tokens<B: BonsaiProjectionBackend>(
     state.pos += rows;
 
     let last_hidden = x[(rows - 1) * d..rows * d].to_vec();
-    let xn_out = rmsnorm_rows(&last_hidden, &model.output_norm, 1, d, model.config.rms_norm_eps)?;
-    let logits = if stream_lm_head {
-        run_projection(model, backend, &model.lm_head, &xn_out, 1)?
-    } else {
-        let xr = if model.lm_head.rotated {
-            model.rotate_forward(&xn_out, 1, d)
-        } else {
-            xn_out
-        };
-        match local_lm_quant {
-            Some((mode, b_act)) => model.lm_head.apply_col_quant_rows(&xr, 1, mode, b_act)?,
-            None => model.lm_head.apply_fp32_rows(&xr, 1)?,
-        }
-    };
+    let logits = model.lm_head_rows(
+        backend,
+        &last_hidden,
+        1,
+        &model.output_norm,
+        stream_lm_head,
+        local_lm_quant,
+    )?;
     Ok((last_hidden, logits))
 }
 
@@ -7846,39 +8627,43 @@ pub fn forward_mtp<B: BonsaiProjectionBackend>(
     let fused = run_projection(model, backend, &mtp.eh_proj, &eh_in, rows)?;
 
     let pos0 = kv.seq_len;
+    let kv_stride = cfg.attn_kv_dim();
     let xn1 = rmsnorm_rows(&fused, &mtp.block.attn_norm, rows, d, cfg.rms_norm_eps)?;
     let BonsaiMixerWeights::FullAttn(ref attn) = mtp.block.mixer else {
         return Err(engine_err("MTP block must be full attention"));
     };
-    let attn_out = run_full_attention_mixer(model, backend, attn, kv, &xn1, rows, pos0)?;
-    let h1: Vec<f32> = fused.iter().zip(attn_out.iter()).map(|(&a, &b)| a + b).collect();
+    let step_res = (|| -> Result<(Vec<f32>, Vec<f32>), InferenceError> {
+        let attn_out = run_full_attention_mixer(model, backend, attn, kv, &xn1, rows, pos0)?;
+        let h1: Vec<f32> = fused.iter().zip(attn_out.iter()).map(|(&a, &b)| a + b).collect();
 
-    let xn2 = rmsnorm_rows(&h1, &mtp.block.post_attention_norm, rows, d, cfg.rms_norm_eps)?;
-    let [gt, up] = run_fused_projection(model, backend, &mtp.block.ffn_gate_up, &xn2, rows)?;
-    let act: Vec<f32> = gt
-        .iter()
-        .zip(up.iter())
-        .map(|(&g, &u)| (silu_f64(f64::from(g)) * f64::from(u)) as f32)
-        .collect();
-    let dn = run_projection(model, backend, &mtp.block.ffn_down, &act, rows)?;
-    let mtp_hidden: Vec<f32> = h1.iter().zip(dn.iter()).map(|(&a, &b)| a + b).collect();
+        let xn2 = rmsnorm_rows(&h1, &mtp.block.post_attention_norm, rows, d, cfg.rms_norm_eps)?;
+        let [gt, up] = run_fused_projection(model, backend, &mtp.block.ffn_gate_up, &xn2, rows)?;
+        let act: Vec<f32> = gt
+            .iter()
+            .zip(up.iter())
+            .map(|(&g, &u)| (silu_f64(f64::from(g)) * f64::from(u)) as f32)
+            .collect();
+        let dn = run_projection(model, backend, &mtp.block.ffn_down, &act, rows)?;
+        let mtp_hidden: Vec<f32> = h1.iter().zip(dn.iter()).map(|(&a, &b)| a + b).collect();
 
-    let last = &mtp_hidden[(rows - 1) * d..rows * d];
-    let xn_out = rmsnorm_rows(last, &mtp.shared_head_norm, 1, d, cfg.rms_norm_eps)?;
-    let logits = if stream_lm_head {
-        run_projection(model, backend, &model.lm_head, &xn_out, 1)?
-    } else {
-        let xr = if model.lm_head.rotated {
-            model.rotate_forward(&xn_out, 1, d)
-        } else {
-            xn_out
-        };
-        match local_lm_quant {
-            Some((mode, b_act)) => model.lm_head.apply_col_quant_rows(&xr, 1, mode, b_act)?,
-            None => model.lm_head.apply_fp32_rows(&xr, 1)?,
+        let last = &mtp_hidden[(rows - 1) * d..rows * d];
+        let logits = model.lm_head_rows(
+            backend,
+            last,
+            1,
+            &mtp.shared_head_norm,
+            stream_lm_head,
+            local_lm_quant,
+        )?;
+        Ok((mtp_hidden, logits))
+    })();
+    match step_res {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            let _ = kv.truncate_to(pos0, kv_stride);
+            Err(err)
         }
-    };
-    Ok((mtp_hidden, logits))
+    }
 }
 
 #[inline]
@@ -7973,7 +8758,7 @@ pub fn generate_greedy<B: BonsaiProjectionBackend>(
 // -----------------------------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
@@ -8036,7 +8821,7 @@ mod tests {
         }
     }
 
-    fn synth_ptq1_weight(name: &str, k: usize, n: usize, scale: f32, rotated: bool, seed: &mut u64) -> BonsaiPtq1Weight {
+    pub(crate) fn synth_ptq1_weight(name: &str, k: usize, n: usize, scale: f32, rotated: bool, seed: &mut u64) -> BonsaiPtq1Weight {
         let kb = k / 128;
         let mut raw = Vec::with_capacity(n * kb * 28);
         for col in 0..n {
@@ -8071,7 +8856,7 @@ mod tests {
     }
 
     /// Build a complete synthetic Bonsai 2.5 model (`4` layers: `3 GDN + 1 GQA` + `blk.4` MTP head).
-    fn synth_bonsai_model(with_mtp: bool, seed: &mut u64) -> BonsaiGgufModel {
+    pub(crate) fn synth_bonsai_model(with_mtp: bool, seed: &mut u64) -> BonsaiGgufModel {
         let mut cfg = BonsaiConfig::tiny_test();
         if !with_mtp {
             cfg.mtp = None;
@@ -8079,7 +8864,7 @@ mod tests {
         synth_bonsai_model_with(cfg, seed, synth_ptq1_weight)
     }
 
-    type SynthWeight = fn(&str, usize, usize, f32, bool, &mut u64) -> BonsaiPtq1Weight;
+    pub(crate) type SynthWeight = fn(&str, usize, usize, f32, bool, &mut u64) -> BonsaiPtq1Weight;
 
     /// Synthetic `PTQ1_0` weight from uniformly random packed trit bytes (no per-byte inversion search),
     /// for model-sized benchmarks.
@@ -8105,7 +8890,7 @@ mod tests {
         }
     }
 
-    fn synth_bonsai_model_with(cfg: BonsaiConfig, seed: &mut u64, synth_ptq1_weight: SynthWeight) -> BonsaiGgufModel {
+    pub(crate) fn synth_bonsai_model_with(cfg: BonsaiConfig, seed: &mut u64, synth_ptq1_weight: SynthWeight) -> BonsaiGgufModel {
         let with_mtp = cfg.mtp.is_some();
         let d = cfg.hidden_size;
         let inter = cfg.intermediate_size;

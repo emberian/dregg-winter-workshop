@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `dreggference-node`: Real HTTP/TCP confidential Ternary Bonsai 2.5 (`PTQ1_0` GGUF) inference
-//! node, `Everyday80` `StreamReinsPIRe`/`TCH1` client, zero-leakage Bounty Watcher, and Solana RPC /
-//! LiteSVM drivers.
+//! node, `Everyday80` 58-bit `StreamReinsPIRe` client, post-quantum `DRGTAB01` `PayWord` tab sessions,
+//! `Dispute58` / `Ed448` slashing evidence, and Solana RPC / LiteSVM drivers.
 
 pub mod admissibility;
-pub mod audit;
 pub mod binwire;
 pub mod bonsai_engine;
 pub mod chain;
 pub mod channel;
 pub mod cli_total;
 mod connections;
+pub mod dpw_packed_gpu;
 pub mod gguf_import;
 pub mod http_node;
 pub mod inference;
+pub mod mtp_conveyor;
 pub mod ntt_q;
 pub mod passkey;
 pub mod stream_dispute;

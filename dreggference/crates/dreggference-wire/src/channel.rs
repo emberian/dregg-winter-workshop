@@ -61,23 +61,12 @@ pub mod ix {
 /// signed states cannot be replayed.
 pub const OPEN_WINDOW_SLOTS: u64 = 150;
 
-/// Input widths the `PTJ1` court can judge.
-pub const COURT_WIDTHS: [u32; 4] = [5120, 6144, 10240, 17408];
-/// `PTJ1` case size when `K = 5120`.
-pub const CASE_LEN_K5120: usize = 198;
-/// `PTJ1` case size when the width is recorded in the case.
-pub const CASE_LEN_WIDE: usize = 202;
-
-pub const fn case_len(k: u32) -> usize {
-    if k == 5120 {
-        CASE_LEN_K5120
-    } else {
-        CASE_LEN_WIDE
-    }
-}
-
-pub fn court_width(k: u32) -> bool {
-    COURT_WIDTHS.contains(&k)
+/// Input widths `K` the `Dispute58` court can judge: positive multiples of the `128`-weight tile
+/// up to `COL_DISPUTE_MAX_K`.
+pub fn dispute58_width(k: u32) -> bool {
+    k > 0
+        && k % (crate::col_dispute::TILE as u32) == 0
+        && (k as usize) <= crate::col_dispute::COL_DISPUTE_MAX_K
 }
 
 const OWNER_DOMAIN: &[u8] = b"DRGCHN/OWNER/v1";
@@ -403,7 +392,8 @@ pub fn stream_attest_message(receipt_digest: &[u8; 32]) -> [u8; STREAM_ATTEST_ME
     out
 }
 
-/// One `Y = B W mod Q5` projection: the statement a `PTJ1` case judges.
+/// One projection statement `(model, m, n, prompt_root, response_root)` a worker attests: for a
+/// `StreamReinsPIRe` receipt `response_root` is the worker's committed `y_root`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Projection {
     pub model_id: u64,
@@ -437,8 +427,8 @@ impl Projection {
     }
 }
 
-/// The identity of a slashable statement: what a `PTJ1` case says, without
-/// the fee or auxiliary tag, so one false projection is slashed once.
+/// The identity of a slashable projection statement, without the fee or auxiliary tag, so one
+/// false projection is slashed once.
 pub fn statement_digest(
     h: Hashv,
     model_root: &[u8],
@@ -1645,7 +1635,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// An open dispute: the account that signs for, and claims, one `PTJ1` case.
+/// An open dispute: the account that signs for, and claims, one `Dispute58` case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisputeRecord {
     pub channel: [u8; 32],
@@ -2110,7 +2100,7 @@ mod tests {
         let entries: Vec<ManifestEntry> = (0..401u32)
             .map(|i| ManifestEntry {
                 matrix_idx: i,
-                dim_k: COURT_WIDTHS[(i as usize) % COURT_WIDTHS.len()],
+                dim_k: [5120u32, 6144, 10240, 17408][(i as usize) % 4],
                 dim_n: if i % 2 == 0 { 5120 } else { 17408 },
                 matrix_ptq1_root: sha256(&[b"mat", &i.to_le_bytes()]),
             })

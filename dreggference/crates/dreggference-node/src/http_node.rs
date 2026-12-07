@@ -3,12 +3,10 @@
 //! - [`WorkerHttpServer`] (`dreggference-node serve`): bounded thread pool (`0` per-request thread spawns),
 //!   persistent HTTP/1.1 `Keep-Alive` (`application/json` & `application/octet-stream` `DRGBIN01`) AND raw
 //!   multiplexed `DRGBIN01` TCP framing, wavefront background `ksk` pre-staging (`H' * vec(ksk)` off the
-//!   critical path), `b*`-only compact happy-path downlink (`0 B` of `Y_q5`/`Z_wrap`), `/evidence/row`
-//!   challenge fallback, multi-matrix `ModelManifest` serving, and Solana channel settlement.
-//! - [`WatcherHttpServer`] (`dreggference-node watcher`): receives zero-leakage [`EvidenceWire`]
-//!   (single-matrix or multi-matrix `ModelManifest`), locates forged column `j*` via [`ColumnWatcher::convict`],
-//!   and submits `DISPUTE_CHANNEL_PROJECTION -> PTC1 -> PTJ1 -> SLASH_FROM_CHANNEL_DISPUTE` on Solana.
-//! - [`HttpWorkerClient`] & [`HttpWatcherClient`]: pooled `TCP_NODELAY` `DRGBIN01` + HTTP/1.1 Keep-Alive drivers.
+//!   critical path), `b*`-only compact downlink (`0 B` of `Y`), multi-row packed `StreamReinsPIRe` with
+//!   `Ed448` receipts and `Dispute58` open signatures, post-quantum `PayWord` tick verification, multi-matrix
+//!   `ModelManifest` serving, and Solana channel settlement.
+//! - [`HttpWorkerClient`]: pooled `TCP_NODELAY` `DRGBIN01` + HTTP/1.1 Keep-Alive driver.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -62,25 +60,23 @@ use solana_message::AddressLookupTableAccount;
 use solana_signer::Signer;
 
 use crate::binwire::{
-    decode_ack_bin_req, decode_cosigned_bin, decode_evidence_row_req, decode_pay_tab_tick_req,
-    encode_ack_bin_req, encode_cosigned_bin, encode_evidence_row_req, encode_pay_tab_tick_req,
-    DrgBinFrame, EvidenceRowBinResp, PackedEd448ReceiptBundle, PayTabTickBinResp, QueryBinReq,
-    QueryCompactBinResp, QueryFullBinResp, QueryPackedCompactBinReq, QueryPackedCompactBinResp,
-    StageKskBin, StagePackedKskBin, DRGBIN_MAGIC, FLAG_COMPACT_BSTAR_ONLY, FLAG_HAS_D58_OPEN_SIGS,
-    FLAG_HAS_ED448_RECEIPT, FLAG_MANIFEST_MATRIX, FLAG_PACKED_MULTI_ROW, OP_ACK, OP_ERROR,
-    OP_EVIDENCE_ROW, OP_INFO, OP_PAY_TAB_TICK, OP_QUERY_COMPACT, OP_QUERY_FULL,
+    decode_ack_bin_req, decode_cosigned_bin, decode_pay_tab_tick_req, encode_ack_bin_req,
+    encode_cosigned_bin, encode_pay_tab_tick_req, DrgBinFrame, PackedEd448ReceiptBundle,
+    PayTabTickBinResp, QueryBinReq, QueryCompactBinResp, QueryPackedCompactBinReq,
+    QueryPackedCompactBinResp, StageKskBin, StagePackedKskBin, DRGBIN_MAGIC,
+    FLAG_COMPACT_BSTAR_ONLY, FLAG_HAS_D58_OPEN_SIGS, FLAG_HAS_ED448_RECEIPT, FLAG_MANIFEST_MATRIX,
+    FLAG_PACKED_MULTI_ROW, OP_ACK, OP_ERROR, OP_INFO, OP_PAY_TAB_TICK, OP_QUERY_COMPACT,
     OP_QUERY_PACKED_COMPACT, OP_RESP_BIT, OP_SETTLE, OP_STAGE_KSK, OP_STAGE_PACKED_KSK,
     OP_STREAM_PARAMS,
 };
 use crate::chain::{derive_ata, ChainClient, RpcChainClient};
 use crate::channel::{
     hex_decode_fixed, hex_encode, Acknowledgement, AnonPoolLedger, AnonPoolPolicyConfig,
-    AttestedResponse, CoSigned, ColumnWatcher, Conviction, Evidence, EvidenceWire, WorkerChannel,
-    MAX_POOL_BUNDLE_BYTES,
+    AttestedResponse, CoSigned, WorkerChannel, MAX_POOL_BUNDLE_BYTES,
 };
 use crate::connections::Permit;
 use crate::inference::{
-    stream_query_from_bytes, Ptq1MatrixWorker, SecurityTier, StreamReinsPireServer, PTJ1_Q5,
+    stream_query_from_bytes, Ptq1MatrixWorker, SecurityTier, StreamReinsPireServer,
 };
 use crate::stream_dispute::{produce_packed_row_d58_sigs_and_defenses, StreamWorkerDefense};
 use crate::worker_ed448::{WorkerEd448Signer, WorkerSignerError, WorkerStreamReceipt};
@@ -88,7 +84,8 @@ use crate::NodeError;
 
 const MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
 const WORKER_POOL_THREADS: usize = 16;
-const MAX_EVIDENCE_CACHE_PER_CHANNEL: usize = 32;
+/// Packed `Dispute58` defenses retained per channel (times `8` channels) before eviction.
+const MAX_DEFENSE_CACHE_PER_CHANNEL: usize = 32;
 /// Maximum base64 length of a `DRGDEL02` anonymous-pool bundle (`768 KiB` decoded).
 const MAX_POOL_BUNDLE_B64_LEN: usize = MAX_POOL_BUNDLE_BYTES.div_ceil(3) * 4 + 4;
 /// Maximum JSON response body accepted from an attestation peer (`4 KiB`).
@@ -345,10 +342,9 @@ pub struct QueryRequest {
     pub seq: u64,
     pub fee: u64,
     pub m_rows: u32,
-    /// With a `session_id`: the `STREAM_Q_BITS`-packed stream query. Without: `PTJ1` signed-`i40` rows.
+    /// The `STREAM_Q_BITS`-packed stream query of session `session_id`.
     pub query_b64: String,
-    #[serde(default)]
-    pub session_id: Option<String>,
+    pub session_id: String,
     #[serde(default)]
     pub matrix_idx: u32,
 }
@@ -363,28 +359,13 @@ pub struct QueryResponse {
     pub response_root_hex: String,
     pub fee: u64,
     pub aux_tag_hex: String,
-    #[serde(default)]
-    pub y_q5_b64: String,
-    #[serde(default)]
-    pub z_wrap_b64: String,
     pub attestation_hex: String,
-    /// Stream queries: the `StreamResponse` (`b*` at `STREAM_Q_BITS` bits and the `y_root`).
-    #[serde(default)]
-    pub stream_b64: Option<String>,
+    /// The `StreamResponse` (`b*` at `STREAM_Q_BITS` bits and the `y_root`).
+    pub stream_b64: String,
 }
 
 impl QueryResponse {
-    pub fn to_attested(&self) -> Result<(AttestedResponse, Option<StreamResponse>), NodeError> {
-        let y_q5 = if self.y_q5_b64.is_empty() {
-            Vec::new()
-        } else {
-            decode_u64_slice(&self.y_q5_b64)?
-        };
-        let z_wrap = if self.z_wrap_b64.is_empty() {
-            Vec::new()
-        } else {
-            decode_i64_slice(&self.z_wrap_b64)?
-        };
+    pub fn to_attested(&self) -> Result<(AttestedResponse, StreamResponse), NodeError> {
         let resp = AttestedResponse {
             seq: self.seq,
             projection: Projection {
@@ -399,47 +380,15 @@ impl QueryResponse {
             fee: self.fee,
             aux_tag: hex_decode_fixed::<32>(&self.aux_tag_hex)
                 .map_err(NodeError::Serialization)?,
-            y_q5,
-            z_wrap,
             attestation: hex_decode_fixed::<64>(&self.attestation_hex)
                 .map_err(NodeError::Serialization)?,
         };
-        let stream = match &self.stream_b64 {
-            Some(s) => Some(
-                BASE64
-                    .decode(s)
-                    .ok()
-                    .and_then(|b| StreamResponse::from_bytes(&b))
-                    .ok_or_else(|| NodeError::Serialization("malformed StreamResponse".into()))?,
-            ),
-            None => None,
-        };
+        let stream = BASE64
+            .decode(&self.stream_b64)
+            .ok()
+            .and_then(|b| StreamResponse::from_bytes(&b))
+            .ok_or_else(|| NodeError::Serialization("malformed StreamResponse".into()))?;
         Ok((resp, stream))
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EvidenceRowRequest {
-    pub channel_hex: String,
-    pub seq: u64,
-    #[serde(default)]
-    pub row: u32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EvidenceRowResponse {
-    pub seq: u64,
-    pub n_cols: u32,
-    pub y_q5_b64: String,
-    pub z_wrap_b64: String,
-}
-
-impl EvidenceRowResponse {
-    pub fn decode_vecs(&self) -> Result<(Vec<u64>, Vec<i64>), NodeError> {
-        Ok((
-            decode_u64_slice(&self.y_q5_b64)?,
-            decode_i64_slice(&self.z_wrap_b64)?,
-        ))
     }
 }
 
@@ -624,34 +573,8 @@ pub struct PoolOpenChannelResponse {
     pub tx_signature: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WatcherEvidenceRequest {
-    pub worker_hex: String,
-    pub evidence: EvidenceWire,
-    #[serde(default = "default_true")]
-    pub submit_onchain: bool,
-}
-
 fn default_true() -> bool {
     true
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WatcherEvidenceResponse {
-    pub convicted: bool,
-    pub row: u32,
-    pub col: u32,
-    pub claimed: u64,
-    pub actual: u64,
-    pub dispute_sig: Option<String>,
-    pub resolve_sig: Option<String>,
-    pub slash_sig: Option<String>,
-    #[serde(default)]
-    pub close_sig: Option<String>,
-    #[serde(default)]
-    pub dispute_cu: Option<u64>,
-    pub resolve_cu: Option<u64>,
-    pub slash_cu: Option<u64>,
 }
 
 fn encode_u64_slice(vals: &[u64]) -> String {
@@ -674,29 +597,6 @@ fn decode_u64_slice(s: &str) -> Result<Vec<u64>, NodeError> {
     Ok(raw
         .chunks_exact(8)
         .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-        .collect())
-}
-
-fn encode_i64_slice(vals: &[i64]) -> String {
-    let mut raw = Vec::with_capacity(vals.len() * 8);
-    for &v in vals {
-        raw.extend_from_slice(&v.to_le_bytes());
-    }
-    BASE64.encode(raw)
-}
-
-fn decode_i64_slice(s: &str) -> Result<Vec<i64>, NodeError> {
-    let raw = BASE64
-        .decode(s)
-        .map_err(|e| NodeError::Serialization(e.to_string()))?;
-    if raw.len() % 8 != 0 {
-        return Err(NodeError::Serialization(
-            "i64 slice length not multiple of 8".into(),
-        ));
-    }
-    Ok(raw
-        .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
         .collect())
 }
 
@@ -878,7 +778,7 @@ pub struct WorkerServerConfig {
     pub stream_params_override: Option<StreamParams>,
     pub fee_per_prompt: u64,
     pub rpc_url: Option<String>,
-    /// Optional adversarial fault `(row, col)` adding `+1 mod Q5` (strictly for fraud-slashing tests).
+    /// Optional adversarial fault `(row, col)` adding `+1 mod Q_STREAM` to `b*` (fraud-slashing tests only).
     pub cheat_cell: Option<(usize, usize)>,
     /// Optional crash-persistent Ed448 anti-equivocation signer opened via
     /// [`WorkerEd448Signer::open_persistent`].
@@ -937,12 +837,6 @@ struct StagedPackedSession {
     started: Mutex<BTreeSet<usize>>,
 }
 
-struct CachedEvidence {
-    n_cols: u32,
-    y_q5: Vec<u64>,
-    z_wrap: Vec<i64>,
-}
-
 struct WorkerState {
     program_id: Address,
     model_id: u64,
@@ -959,7 +853,6 @@ struct WorkerState {
     sessions: Mutex<BTreeMap<String, Arc<StagedSession>>>,
     packed_sessions: Mutex<BTreeMap<String, Arc<StagedPackedSession>>>,
     channels: Mutex<BTreeMap<[u8; 32], WorkerChannel>>,
-    evidence_cache: Mutex<BTreeMap<([u8; 32], u64), CachedEvidence>>,
     packed_defense_cache: Mutex<BTreeMap<([u8; 32], u64), Vec<StreamWorkerDefense>>>,
     tab_verifiers: Mutex<BTreeMap<(TabId, AllowanceId), TabTickVerifier>>,
     anon_pools: Mutex<BTreeMap<[u8; 32], Arc<Mutex<AnonPoolLedger>>>>,
@@ -1080,8 +973,8 @@ impl WorkerState {
         req_fee: u64,
         m_rows: u32,
         query: &[u8],
-        session_id: Option<&str>,
-    ) -> Result<(AttestedResponse, Option<StreamResponse>), (&'static str, String)> {
+        session_id: &str,
+    ) -> Result<(AttestedResponse, StreamResponse), (&'static str, String)> {
         let slot = self
             .matrix(matrix_idx)
             .map_err(|e| ("400 Bad Request", e))?;
@@ -1091,8 +984,7 @@ impl WorkerState {
         } else {
             [0u8; 32]
         };
-        let mut chans = self.channels.lock().unwrap();
-        let ch = chans.entry(channel).or_insert_with(|| {
+        self.channels.lock().unwrap().entry(channel).or_insert_with(|| {
             WorkerChannel::new(
                 channel,
                 user,
@@ -1102,87 +994,41 @@ impl WorkerState {
             )
         });
 
-        if let Some(sid) = session_id {
-            drop(chans);
-            let Some(ref srv) = slot.stream else {
-                return Err(("400 Bad Request", "StreamReinsPIRe disabled".into()));
-            };
-            let staged = self
-                .sessions
-                .lock()
-                .unwrap()
-                .get(sid)
-                .cloned()
-                .ok_or_else(|| ("404 Not Found", "unknown session_id".into()))?;
-            let prestaged = self
-                .wait_prestaged(&staged, matrix_idx)
-                .map_err(|e| ("400 Bad Request", e))?;
-            self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
-            let lp = &srv.layer.public;
-            let stream_query =
-                stream_query_from_bytes(lp.layer, m_rows as usize, lp.k, query).ok_or((
-                    "400 Bad Request",
-                    "malformed stream query".to_string(),
-                ))?;
-            // `Y` stays unopened: the signed receipt commits the worker to its `y_root`.
-            let (mut resp, _scan) = srv
-                .respond(&stream_query, &prestaged)
-                .map_err(|e| ("400 Bad Request", e.to_string()))?;
-            if let Some((row, col)) = self.cheat_cell {
-                let idx = row * resp.n_cols + col;
-                if idx < resp.b_star.len() {
-                    resp.b_star[idx] = (resp.b_star[idx] + 1) % dark_pouw::stream_reinspire::Q_STREAM;
-                }
-            }
-            let mut chans = self.channels.lock().unwrap();
-            let ch = chans.get_mut(&channel).expect("channel inserted above");
-            let attested = ch
-                .attest_stream(seq, query, &resp, fee, aux_tag)
-                .map_err(|e| ("409 Conflict", e.to_string()))?;
-            return Ok((attested, Some(resp)));
-        }
-
-        let (mut y_q5, z_wrap) = slot
-            .weights
-            .eval_q5_with_wrap(query, m_rows as usize)
+        let Some(ref srv) = slot.stream else {
+            return Err(("400 Bad Request", "StreamReinsPIRe disabled".into()));
+        };
+        let staged = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| ("404 Not Found", "unknown session_id".into()))?;
+        let prestaged = self
+            .wait_prestaged(&staged, matrix_idx)
+            .map_err(|e| ("400 Bad Request", e))?;
+        self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
+        let lp = &srv.layer.public;
+        let stream_query = stream_query_from_bytes(lp.layer, m_rows as usize, lp.k, query).ok_or((
+            "400 Bad Request",
+            "malformed stream query".to_string(),
+        ))?;
+        // `Y` stays unopened: the signed receipt commits the worker to its `y_root`.
+        let (mut resp, _scan) = srv
+            .respond(&stream_query, &prestaged)
             .map_err(|e| ("400 Bad Request", e.to_string()))?;
         if let Some((row, col)) = self.cheat_cell {
-            let n = slot.weights.n_cols as usize;
-            let idx = row * n + col;
-            if idx < y_q5.len() {
-                y_q5[idx] = (y_q5[idx] + 1) % (PTJ1_Q5 as u64);
+            let idx = row * resp.n_cols + col;
+            if idx < resp.b_star.len() {
+                resp.b_star[idx] = (resp.b_star[idx] + 1) % dark_pouw::stream_reinspire::Q_STREAM;
             }
         }
+        let mut chans = self.channels.lock().unwrap();
+        let ch = chans.get_mut(&channel).expect("channel inserted above");
         let attested = ch
-            .attest_with_aux(
-                seq,
-                query,
-                y_q5.clone(),
-                z_wrap.clone(),
-                slot.weights.n_cols as usize,
-                fee,
-                aux_tag,
-            )
+            .attest_stream(seq, query, &resp, fee, aux_tag)
             .map_err(|e| ("409 Conflict", e.to_string()))?;
-        drop(chans);
-
-        // Retain recent (y_q5, z_wrap) for `/evidence/row` challenge fallback.
-        let mut cache = self.evidence_cache.lock().unwrap();
-        if cache.len() >= MAX_EVIDENCE_CACHE_PER_CHANNEL * 8 {
-            if let Some(first_key) = cache.keys().next().copied() {
-                cache.remove(&first_key);
-            }
-        }
-        cache.insert(
-            (channel, seq),
-            CachedEvidence {
-                n_cols: slot.weights.n_cols,
-                y_q5,
-                z_wrap,
-            },
-        );
-
-        Ok((attested, None))
+        Ok((attested, resp))
     }
 
     fn resolve_packed_block_cols(
@@ -1561,7 +1407,7 @@ impl WorkerState {
                 &self.worker_sk,
             )?;
             let mut cache = self.packed_defense_cache.lock().unwrap();
-            if cache.len() >= MAX_EVIDENCE_CACHE_PER_CHANNEL * 8 {
+            if cache.len() >= MAX_DEFENSE_CACHE_PER_CHANNEL * 8 {
                 if let Some(first_key) = cache.keys().next().copied() {
                     cache.remove(&first_key);
                 }
@@ -1691,7 +1537,6 @@ impl WorkerHttpServer {
             sessions: Mutex::new(BTreeMap::new()),
             packed_sessions: Mutex::new(BTreeMap::new()),
             channels: Mutex::new(BTreeMap::new()),
-            evidence_cache: Mutex::new(BTreeMap::new()),
             packed_defense_cache: Mutex::new(BTreeMap::new()),
             tab_verifiers: Mutex::new(BTreeMap::new()),
             anon_pools: Mutex::new(BTreeMap::new()),
@@ -2012,33 +1857,8 @@ fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgB
                 Ok(r) => r,
                 Err(e) => return DrgBinFrame::error(sid, e.to_string()),
             };
-            match state.execute_query(
-                m_idx,
-                req.channel,
-                req.user,
-                req.deposit_cap,
-                req.seq,
-                req.fee,
-                req.m_rows,
-                &req.query,
-                req.session_id.as_deref(),
-            ) {
-                Ok((attested, Some(resp))) => {
-                    let payload = QueryCompactBinResp::encode(&attested, &resp);
-                    let mut flags = FLAG_COMPACT_BSTAR_ONLY;
-                    if state.matrices.len() > 1 {
-                        flags |= FLAG_MANIFEST_MATRIX;
-                    }
-                    DrgBinFrame::response(sid, OP_QUERY_COMPACT, flags, frame.matrix_idx, payload)
-                }
-                Ok((_, None)) => DrgBinFrame::error(sid, "stream query requires session_id"),
-                Err((_, msg)) => DrgBinFrame::error(sid, msg),
-            }
-        }
-        OP_QUERY_FULL => {
-            let req = match QueryBinReq::decode(&frame.payload) {
-                Ok(r) => r,
-                Err(e) => return DrgBinFrame::error(sid, e.to_string()),
+            let Some(session_id) = req.session_id.as_deref() else {
+                return DrgBinFrame::error(sid, "stream query requires session_id");
             };
             match state.execute_query(
                 m_idx,
@@ -2049,17 +1869,15 @@ fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgB
                 req.fee,
                 req.m_rows,
                 &req.query,
-                req.session_id.as_deref(),
+                session_id,
             ) {
-                Ok((attested, None)) => DrgBinFrame::response(
-                    sid,
-                    OP_QUERY_FULL,
-                    0,
-                    frame.matrix_idx,
-                    QueryFullBinResp::encode(&attested),
-                ),
-                Ok((_, Some(_))) => {
-                    DrgBinFrame::error(sid, "full PTJ1 wire carries no stream session")
+                Ok((attested, resp)) => {
+                    let payload = QueryCompactBinResp::encode(&attested, &resp);
+                    let mut flags = FLAG_COMPACT_BSTAR_ONLY;
+                    if state.matrices.len() > 1 {
+                        flags |= FLAG_MANIFEST_MATRIX;
+                    }
+                    DrgBinFrame::response(sid, OP_QUERY_COMPACT, flags, frame.matrix_idx, payload)
                 }
                 Err((_, msg)) => DrgBinFrame::error(sid, msg),
             }
@@ -2077,23 +1895,6 @@ fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgB
                 Ok(cs) => DrgBinFrame::response(sid, OP_ACK, 0, frame.matrix_idx, encode_cosigned_bin(&cs)),
                 Err(e) => DrgBinFrame::error(sid, e.to_string()),
             }
-        }
-        OP_EVIDENCE_ROW => {
-            let (channel, seq, _row) = match decode_evidence_row_req(&frame.payload) {
-                Ok(v) => v,
-                Err(e) => return DrgBinFrame::error(sid, e.to_string()),
-            };
-            let cache = state.evidence_cache.lock().unwrap();
-            let Some(entry) = cache.get(&(channel, seq)) else {
-                return DrgBinFrame::error(sid, "no cached evidence for (channel, seq)");
-            };
-            let resp = EvidenceRowBinResp {
-                seq,
-                n_cols: entry.n_cols,
-                y_q5: entry.y_q5.clone(),
-                z_wrap: entry.z_wrap.clone(),
-            };
-            DrgBinFrame::response(sid, OP_EVIDENCE_ROW, 0, frame.matrix_idx, resp.encode())
         }
         OP_SETTLE => {
             let req: SettleChannelRequest = match serde_json::from_slice(&frame.payload) {
@@ -2360,7 +2161,7 @@ fn handle_worker_json_req(
                 req.fee,
                 req.m_rows,
                 &query,
-                req.session_id.as_deref(),
+                &req.session_id,
             ) {
                 Ok(v) => v,
                 Err((status, msg)) => return (status, err_json(msg)),
@@ -2374,31 +2175,8 @@ fn handle_worker_json_req(
                 response_root_hex: hex_encode(&attested.projection.response_root),
                 fee: attested.fee,
                 aux_tag_hex: hex_encode(&attested.aux_tag),
-                y_q5_b64: encode_u64_slice(&attested.y_q5),
-                z_wrap_b64: encode_i64_slice(&attested.z_wrap),
                 attestation_hex: hex_encode(&attested.attestation),
-                stream_b64: stream.map(|r| BASE64.encode(r.to_bytes())),
-            };
-            ("200 OK", serde_json::to_vec(&resp).unwrap())
-        }
-        ("POST", "/evidence/row") => {
-            let req: EvidenceRowRequest = match serde_json::from_slice(body) {
-                Ok(r) => r,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let channel = match hex_decode_fixed::<32>(&req.channel_hex) {
-                Ok(c) => c,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let cache = state.evidence_cache.lock().unwrap();
-            let Some(entry) = cache.get(&(channel, req.seq)) else {
-                return ("404 Not Found", err_json("no cached evidence for (channel, seq)"));
-            };
-            let resp = EvidenceRowResponse {
-                seq: req.seq,
-                n_cols: entry.n_cols,
-                y_q5_b64: encode_u64_slice(&entry.y_q5),
-                z_wrap_b64: encode_i64_slice(&entry.z_wrap),
+                stream_b64: BASE64.encode(stream.to_bytes()),
             };
             ("200 OK", serde_json::to_vec(&resp).unwrap())
         }
@@ -3326,257 +3104,6 @@ pub fn submit_worker_checkpoint_or_close<C: ChainClient>(
 }
 
 // -----------------------------------------------------------------------------------------------
-// Real HTTP/1.1 Keep-Alive Bounty Watcher (`dreggference-node watcher`)
-// -----------------------------------------------------------------------------------------------
-
-pub struct WatcherServerConfig {
-    pub program_id: Address,
-    pub court_id: Address,
-    pub model_id: u64,
-    pub watcher_keypair: Keypair,
-    pub watcher: ColumnWatcher,
-    /// Optional additional matrix watchers for multi-matrix `ModelManifest` models (`1..num_layers`).
-    pub extra_watchers: Vec<ColumnWatcher>,
-    pub rpc_url: Option<String>,
-    pub watcher_dregg_ata: Option<Address>,
-    pub treasury_dregg_ata: Option<Address>,
-}
-
-struct WatcherState {
-    program_id: Address,
-    court_id: Address,
-    model_id: u64,
-    watcher_kp: Keypair,
-    watchers: Vec<ColumnWatcher>,
-    rpc_url: Option<String>,
-    watcher_dregg_ata: Option<Address>,
-    treasury_dregg_ata: Option<Address>,
-}
-
-pub struct WatcherHttpServer {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl WatcherHttpServer {
-    pub fn start(bind_addr: &str, cfg: WatcherServerConfig) -> Result<Self, NodeError> {
-        let mut watchers = Vec::with_capacity(1 + cfg.extra_watchers.len());
-        watchers.push(cfg.watcher);
-        watchers.extend(cfg.extra_watchers);
-        let state = Arc::new(WatcherState {
-            program_id: cfg.program_id,
-            court_id: cfg.court_id,
-            model_id: cfg.model_id,
-            watcher_kp: cfg.watcher_keypair,
-            watchers,
-            rpc_url: cfg.rpc_url,
-            watcher_dregg_ata: cfg.watcher_dregg_ata,
-            treasury_dregg_ata: cfg.treasury_dregg_ata,
-        });
-        let listener = TcpListener::bind(bind_addr)?;
-        listener.set_nonblocking(true)?;
-        let addr = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-
-        let handle = thread::spawn(move || {
-            let pool_state = Arc::clone(&state);
-            let pool: ConnPool<(TcpStream, Permit)> =
-                ConnPool::new(8, move |(stream, _permit): (TcpStream, Permit)| {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_nodelay(true);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
-                    let Ok(mut writer) = stream.try_clone() else {
-                        return;
-                    };
-                    let mut reader = BufReader::new(stream);
-                    while let Ok(Some(req)) = read_http_request_keepalive(&mut reader) {
-                        let (status, resp) =
-                            handle_watcher_req(&pool_state, &req.method, &req.path, &req.body);
-                        if write_http_response(
-                            &mut writer,
-                            status,
-                            "application/json",
-                            &resp,
-                            req.keep_alive,
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                        if !req.keep_alive {
-                            break;
-                        }
-                    }
-                });
-            let slots = &crate::connections::HTTP_REQUESTS;
-            while !stop_flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, peer)) => {
-                        let Some(permit) = slots.acquire(peer.ip(), &stream) else {
-                            continue;
-                        };
-                        pool.submit((stream, permit));
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-            pool.shutdown();
-        });
-
-        Ok(Self {
-            addr,
-            stop,
-            handle: Some(handle),
-        })
-    }
-
-    pub fn local_addr(&self) -> SocketAddr {
-        self.addr
-    }
-
-    pub fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-impl Drop for WatcherHttpServer {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-fn handle_watcher_req(
-    state: &WatcherState,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> (&'static str, Vec<u8>) {
-    match (method, path) {
-        ("GET", "/health") => (
-            "200 OK",
-            serde_json::to_vec(&serde_json::json!({
-                "status": "ok",
-                "watcher": state.watcher_kp.pubkey().to_string(),
-                "model_id": state.model_id,
-                "num_layers": state.watchers.len(),
-                "dim_k": state.watchers[0].dim_k(),
-                "dim_n": state.watchers[0].dim_n(),
-                "weight_root_hex": hex_encode(&state.watchers[0].weight_root()),
-            }))
-            .unwrap(),
-        ),
-        ("POST", "/evidence") => {
-            let req: WatcherEvidenceRequest = match serde_json::from_slice(body) {
-                Ok(r) => r,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let worker = match hex_decode_fixed::<32>(&req.worker_hex) {
-                Ok(w) => w,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let evidence = match Evidence::from_wire(&req.evidence) {
-                Ok(ev) => ev,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let m_idx = evidence
-                .manifest
-                .as_ref()
-                .map_or(0usize, |m| m.entry.matrix_idx as usize);
-            let Some(col_watcher) = state.watchers.get(m_idx) else {
-                return ("400 Bad Request", err_json(format!("unknown matrix_idx {m_idx}")));
-            };
-            let conv = match col_watcher.convict(&worker, &evidence) {
-                Ok(c) => c,
-                Err(e) => return ("422 Unprocessable Entity", err_json(e)),
-            };
-            if req.submit_onchain {
-                if let Some(ref rpc_url) = state.rpc_url {
-                    let mut rpc = match RpcChainClient::new(rpc_url) {
-                        Ok(r) => r,
-                        Err(e) => return ("500 Internal Server Error", err_json(e)),
-                    };
-                    match execute_onchain_conviction(
-                        &mut rpc,
-                        &state.program_id,
-                        &state.court_id,
-                        &state.watcher_kp,
-                        &Address::new_from_array(evidence.channel),
-                        &Address::new_from_array(worker),
-                        col_watcher.dim_k(),
-                        col_watcher.dim_n(),
-                        col_watcher.weight_root(),
-                        &conv,
-                        state.watcher_dregg_ata,
-                        state.treasury_dregg_ata,
-                    ) {
-                        Ok(out) => return ("200 OK", serde_json::to_vec(&out).unwrap()),
-                        Err(e) => {
-                            eprintln!("[watcher] /evidence on-chain error: {e}");
-                            return ("500 Internal Server Error", err_json(e));
-                        }
-                    }
-                }
-            }
-            let out = WatcherEvidenceResponse {
-                convicted: true,
-                row: conv.row,
-                col: conv.col,
-                claimed: conv.claimed,
-                actual: conv.actual,
-                dispute_sig: None,
-                resolve_sig: None,
-                slash_sig: None,
-                close_sig: None,
-                dispute_cu: None,
-                resolve_cu: None,
-                slash_cu: None,
-            };
-            ("200 OK", serde_json::to_vec(&out).unwrap())
-        }
-        _ => ("404 Not Found", err_json("not found")),
-    }
-}
-
-/// Legacy Q5 `PTJ1` on-chain conviction entry point.
-///
-/// The legacy 40-bit `PTJ1` court has been replaced in-place by the 58-bit 2-round `(Coarse, Fine)`
-/// `Dispute58` court (`dreggference_node::stream_dispute` + `OPEN_BOND_DISPUTE` / `ix_d58_*`).
-/// Calling this entry point with a legacy Q5 [`Conviction`] returns an explicit error instead of
-/// falling back to retired instructions.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_onchain_conviction<C: ChainClient>(
-    _chain: &mut C,
-    _program_id: &Address,
-    _court_id: &Address,
-    _watcher_kp: &Keypair,
-    _channel: &Address,
-    _worker: &Address,
-    _dim_k: u32,
-    _dim_n: u32,
-    _weight_root: [u8; 32],
-    _conv: &Conviction,
-    _watcher_dregg_ata: Option<Address>,
-    _treasury_dregg_ata: Option<Address>,
-) -> Result<WatcherEvidenceResponse, NodeError> {
-    Err(NodeError::Dispute(
-        "legacy Q5 PTJ1 on-chain court was replaced by 58-bit Dispute58; submit StreamReceipt + QAUTH disputes via dreggference_node::stream_dispute and OPEN_BOND_DISPUTE / ix_d58_*".into(),
-    ))
-}
-
-// -----------------------------------------------------------------------------------------------
 // Persistent Pooled Binary (`DRGBIN01`) + HTTP/1.1 Keep-Alive Clients
 // -----------------------------------------------------------------------------------------------
 
@@ -3774,25 +3301,6 @@ impl HttpWorkerClient {
         Ok((decoded.attested, decoded.resp, wire_bytes))
     }
 
-    /// Execute a full flat-binary `PTJ1` query (`Y_q5` at 5 B/elem + `Z_wrap`) over `DRGBIN01`.
-    pub fn query_full_bin(
-        &self,
-        matrix_idx: u16,
-        req: &QueryBinReq,
-    ) -> Result<(AttestedResponse, usize), NodeError> {
-        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let frame = DrgBinFrame {
-            stream_id: sid,
-            op: OP_QUERY_FULL,
-            flags: 0,
-            matrix_idx,
-            payload: req.encode(),
-        };
-        let (resp, wire_bytes) = self.send_bin_frame(&frame)?;
-        let decoded = QueryFullBinResp::decode(&resp.payload)?;
-        Ok((decoded.attested, wire_bytes))
-    }
-
     /// Send signed channel `Acknowledgement` over persistent `DRGBIN01`.
     pub fn ack_bin(&self, channel: &[u8; 32], ack: &Acknowledgement) -> Result<CoSigned, NodeError> {
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
@@ -3805,25 +3313,6 @@ impl HttpWorkerClient {
         };
         let (resp, _) = self.send_bin_frame(&frame)?;
         decode_cosigned_bin(&resp.payload)
-    }
-
-    /// Challenge fallback: fetch `(y_q5, z_wrap)` for a rejected `b*`-only prompt over `DRGBIN01`.
-    pub fn evidence_row_bin(
-        &self,
-        channel: &[u8; 32],
-        seq: u64,
-        row: u32,
-    ) -> Result<EvidenceRowBinResp, NodeError> {
-        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let frame = DrgBinFrame {
-            stream_id: sid,
-            op: OP_EVIDENCE_ROW,
-            flags: 0,
-            matrix_idx: 0,
-            payload: encode_evidence_row_req(channel, seq, row),
-        };
-        let (resp, _) = self.send_bin_frame(&frame)?;
-        EvidenceRowBinResp::decode(&resp.payload)
     }
 
     /// One request over the persistent `DRGBIN01` socket; returns the response payload.
@@ -3951,25 +3440,6 @@ impl HttpWorkerClient {
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
 
-    pub fn evidence_row_http(
-        &self,
-        channel: &[u8; 32],
-        seq: u64,
-        row: u32,
-    ) -> Result<EvidenceRowResponse, NodeError> {
-        let req = EvidenceRowRequest {
-            channel_hex: hex_encode(channel),
-            seq,
-            row,
-        };
-        self.agent
-            .post(&format!("{}/evidence/row", self.base_url))
-            .send_json(req)
-            .map_err(|e| NodeError::Http(e.to_string()))?
-            .into_json()
-            .map_err(|e| NodeError::Serialization(e.to_string()))
-    }
-
     pub fn ack(&self, channel: &[u8; 32], ack: &Acknowledgement) -> Result<CoSigned, NodeError> {
         let req = AckRequest {
             channel_hex: hex_encode(channel),
@@ -4063,47 +3533,13 @@ impl HttpWorkerClient {
     }
 }
 
-pub struct HttpWatcherClient {
-    base_url: String,
-    agent: ureq::Agent,
-}
-
-impl HttpWatcherClient {
-    pub fn new(base_url: impl Into<String>) -> Self {
-        let base_url = base_url.into().trim_end_matches('/').to_string();
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(300))
-            .timeout_write(Duration::from_secs(30))
-            .build();
-        Self { base_url, agent }
-    }
-
-    pub fn report_evidence(
-        &self,
-        worker: &[u8; 32],
-        evidence: &Evidence,
-        submit_onchain: bool,
-    ) -> Result<WatcherEvidenceResponse, NodeError> {
-        let req = WatcherEvidenceRequest {
-            worker_hex: hex_encode(worker),
-            evidence: evidence.to_wire(),
-            submit_onchain,
-        };
-        self.agent
-            .post(&format!("{}/evidence", self.base_url))
-            .send_json(req)
-            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
-            .into_json()
-            .map_err(|e| NodeError::Serialization(e.to_string()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::channel::{LocalSigner, UserChannel};
-    use crate::inference::StageSettledVerifier;
+    use crate::inference::StreamReinsPireClient;
+    use dark_pouw::stream_reinspire::DirectStreamSketch;
+    use dark_pouw::xof::SeedSource;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use dreggference_wire::anon_pool::{
         blake3_compress_pair, check_verified_open_attestation, encode_qsag_spend_atomic_1tx,
@@ -4803,9 +4239,15 @@ mod tests {
         assert_eq!(null_rec.channel_pda, channel_pda);
         assert_eq!(null_rec.spent_slot, open_slot + 3);
 
-        // 6. Execute a real inference `/query` + `/ack` over HTTP on the newly opened unlinkable channel!
-        let verifier =
-            StageSettledVerifier::precompute(0, worker_kp.pubkey().to_bytes(), &weights).unwrap();
+        // 6. Execute a real `StreamReinsPIRe` `/query` + `/ack` over HTTP on the newly opened
+        //    unlinkable channel.
+        let (lp, mask) = client
+            .stream_params_for_matrix(0)
+            .unwrap()
+            .to_layer_and_mask(true)
+            .unwrap();
+        let int_w = weights.to_int_weight("stream-layer").unwrap();
+        let sketch = DirectStreamSketch::build(&lp, &int_w, &SeedSource::OsEntropy).unwrap();
         let mut u_ch = UserChannel::new(
             channel_pda,
             worker_kp.pubkey().to_bytes(),
@@ -4813,10 +4255,14 @@ mod tests {
             10_000,
             LocalSigner(chan_sk),
         );
-        let mut q_bytes = vec![0u8; (weights.k_cols as usize) * 5];
-        for i in 0..(weights.k_cols as usize) {
-            q_bytes[i * 5] = ((i % 7) + 1) as u8;
-        }
+        let s_client = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
+        let session_id = "pool-channel-1".to_string();
+        client.upload_ksk(&session_id, s_client.upload()).unwrap();
+        let amp = lp.x_abs_max().clamp(1, 127) as i8;
+        let x: Vec<i8> = (0..weights.k_cols as usize)
+            .map(|i| ((((i % 7) as i8) - 3).clamp(-amp, amp)))
+            .collect();
+        let (q_bytes, _q, pending) = s_client.encrypt(&lp, &x).unwrap();
         let qresp = client
             .query(&QueryRequest {
                 channel_hex: open_resp.channel_hex.clone(),
@@ -4826,12 +4272,23 @@ mod tests {
                 fee: 1_000,
                 m_rows: 1,
                 query_b64: BASE64.encode(&q_bytes),
-                session_id: None,
+                session_id,
                 matrix_idx: 0,
             })
             .unwrap();
-        let (attested, _) = qresp.to_attested().unwrap();
-        let ack = u_ch.accept(&q_bytes, &verifier, &attested).unwrap();
+        let (attested, stream_resp) = qresp.to_attested().unwrap();
+        let ack = u_ch
+            .accept_stream(
+                &pending,
+                &q_bytes,
+                &lp,
+                &mask,
+                &sketch,
+                s_client.upload(),
+                &attested,
+                &stream_resp,
+            )
+            .unwrap();
         let cosigned = client.ack(&channel_pda, &ack).unwrap();
         assert_eq!(cosigned.state.seq, 1);
         assert_eq!(cosigned.state.cum_fee, 1_000);

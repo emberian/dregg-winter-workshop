@@ -14,14 +14,14 @@ use dreggference_node::http_node::{
     HttpWorkerClient, WorkerHttpServer, WorkerServerConfig, STREAM_CRS,
 };
 use dreggference_node::inference::{
-    ModelSketchBundle, Ptq1MatrixWorker, SecurityTier, StreamReinsPireClient, PTJ1_TILE_BYTES,
+    ModelSketchBundle, Ptq1MatrixWorker, SecurityTier, StreamReinsPireClient, PTQ1_TILE_BYTES,
 };
 use ed25519_dalek::SigningKey;
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 
-/// Run one prompt through sketch export, `serve`, `query --mode stream` and check exact recovery.
+/// Run one prompt through sketch export, `serve`, a stream query, and check exact recovery.
 fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
     let worker = Ptq1MatrixWorker::from_mmap(1, k, n, tiles_path).unwrap();
     let w_int = worker.decode_int_weights().unwrap();
@@ -33,7 +33,6 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
         None,
         &STREAM_CRS,
         1,
-        worker_kp.pubkey().to_bytes(),
         &[worker.clone()],
         Some(&SigningKey::from_bytes(&[0x91; 32])),
     )
@@ -93,7 +92,6 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
             },
         )
         .unwrap();
-    assert!(attested.y_q5.is_empty() && attested.z_wrap.is_empty());
     let ack = u_ch
         .accept_stream(&pending, &query, lp, &sm.mask_public, &sm.sketch.sketch, sc.upload(), &attested, &resp)
         .unwrap();
@@ -114,7 +112,7 @@ fn synthetic_tiles(k: usize, n: usize, seed: u8) -> Vec<u8> {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (state >> 33) as u8
     };
-    let mut out = Vec::with_capacity(tiles * PTJ1_TILE_BYTES);
+    let mut out = Vec::with_capacity(tiles * PTQ1_TILE_BYTES);
     for _ in 0..tiles {
         for _ in 0..128 {
             out.extend((0..26).map(|_| next()));

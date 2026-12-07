@@ -11,7 +11,7 @@ extern crate alloc;
 pub use dsig_field::fp::{Fp, P};
 pub use dsig_field::keccak::turboshake256;
 pub use hfhss_wire::col_dispute;
-pub use hfhss_wire::fp61::{Prime, M61, P61, PRIMES18, Q5};
+pub use hfhss_wire::fp61::{Prime, P61, PRIMES18};
 pub use hfhss_wire::keccak::{self, ds, merkle_verify, node_hash, Digest, TurboShake256};
 
 #[cfg(feature = "alloc")]
@@ -24,6 +24,7 @@ pub mod channel;
 pub mod ed25519_strict;
 pub mod ed448_slash;
 pub mod protocol;
+pub mod tab_escrow;
 pub mod tab_voucher;
 
 pub use dregg_id;

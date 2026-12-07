@@ -102,7 +102,9 @@ std::shared_ptr<stream_gpu::packed> stream_gpu::device_weight(const stream_weigh
     p->n = w.n;
     p->wide = w.w16 != nullptr;
     const int per = p->wide ? 2 : 4, bits = 32 / per;
-    const size_t kp = (size_t) ((w.k + per - 1) / per);
+    size_t kp = (size_t) ((w.k + per - 1) / per);
+    // Keep an even number of uint32 rows for int16 weights so stream_scan can read pairs (4 K-steps) cleanly.
+    if (p->wide && (kp & 1u)) ++kp;
     std::vector<uint32_t> words(kp * (size_t) w.n, 0);
     parallel_for((int64_t) kp, [&](int64_t r) {
         for (int j = 0; j < per && r * per + j < w.k; ++j) {
@@ -118,8 +120,27 @@ std::shared_ptr<stream_gpu::packed> stream_gpu::device_weight(const stream_weigh
 
 bool stream_gpu::chain_inputs(int n, const std::vector<uint64_t> & a_specs, const stream_weight & w, int jb, std::vector<uint64_t> out[2],
                               std::string & err) {
+    return chain_inputs_packed(n, a_specs, w, 1, n, jb, out, err);
+}
+
+bool stream_gpu::chain_inputs_packed(int n, const std::vector<uint64_t> & a_specs, const stream_weight & w,
+                                     int packed_rows, int block_cols, int jb, std::vector<uint64_t> out[2],
+                                     std::string & err) {
     if (!supports(n)) {
         err = "no stream kernel for this ring degree";
+        return false;
+    }
+    if (packed_rows < 1 || block_cols < 1 || packed_rows * block_cols > n || w.k <= 0 || w.n <= 0 || jb < 0) {
+        err = "invalid packed stream geometry for GPU chain_inputs";
+        return false;
+    }
+    if ((uint64_t) packed_rows * (uint64_t) w.n > 0xFFFFFFFFull || (uint64_t) (jb + 1) * (uint64_t) n > 0xFFFFFFFFull) {
+        err = "packed stream dimensions exceed 32-bit shader flat index";
+        return false;
+    }
+    const size_t k_tiles = ((size_t) w.k + (size_t) block_cols - 1) / (size_t) block_cols;
+    if (a_specs.size() != k_tiles * 2 * (size_t) n) {
+        err = "packed a_specs length mismatch";
         return false;
     }
     tables * t = ring_tables(n, err);
@@ -145,12 +166,15 @@ bool stream_gpu::chain_inputs(int n, const std::vector<uint64_t> & a_specs, cons
     if (!t->s || !t->o) return false;
     const auto pw = device_weight(w, err);
     if (!pw) return false;
+    const uint32_t packed_bits = (packed_rows == 1 && block_cols == n)
+        ? 0u
+        : (((uint32_t) block_cols << 2) | ((uint32_t) packed_rows << 16));
     // the device repeats the block until two runs agree (runs); a run that differs from the one before is never returned
     std::vector<uint64_t> flat, previous;
     int attempt;
     for (attempt = 1;; ++attempt) {
         for (uint32_t limb = 0; limb < 2; ++limb) {
-            const uint32_t col[4] = {(uint32_t) jb, (uint32_t) w.n, (uint32_t) w.k, limb | (pw->wide ? 2u : 0u)};
+            const uint32_t col[4] = {(uint32_t) jb, (uint32_t) w.n, (uint32_t) w.k, limb | (pw->wide ? 2u : 0u) | packed_bits};
             const uint32_t none[4] = {0, 0, 0, 0}, rec[4] = {limb, 0, 0, 0};
             if (!stream_dispatch(dev, SK_COL, n, {t->tab.get(), t->s.get(), pw->w.get(), t->aspec.get()}, col, (uint32_t) n, 1, &kernel_ms, err) ||
                 !stream_dispatch(dev, SK_DFT, n, {t->tab.get(), t->s.get()}, none, (uint32_t) n, 1, &kernel_ms, err) ||
@@ -177,7 +201,10 @@ bool stream_gpu::chain_inputs(int n, const std::vector<uint64_t> & a_specs, cons
 bool stream_gpu::scan(const stream_weight & w, const int64_t * b, size_t rows, std::vector<uint64_t> & out, std::string & err) {
     constexpr int MAX_PLANES = 8;
     constexpr size_t ROWS_PER_SUBMIT = 32;
-    if (!w.w8 || (uint64_t) w.k * 128 * 127 >= (1ull << 31) || rows == 0) {
+    const bool wide = w.w16 != nullptr;
+    if ((!w.w8 && !w.w16) || w.k <= 0 || w.n <= 0 || rows == 0 ||
+        (!wide && (uint64_t) w.k * 128 * 127 >= (1ull << 31)) ||
+        (wide && (uint64_t) w.k > (1ull << 30))) {
         err = "stream scan: unsupported weight";
         return false;
     }
@@ -246,9 +273,10 @@ bool stream_gpu::scan(const stream_weight & w, const int64_t * b, size_t rows, s
         !stream_buf_write(cache->scan_bin.get(), bp.data(), bin_bytes, err)) {
         return false;
     }
+    const uint32_t wide_flag = pw->wide ? 0x80u : 0u;
     for (size_t r0 = 0; r0 < rows; r0 += ROWS_PER_SUBMIT) {
         const size_t cnt = std::min(ROWS_PER_SUBMIT, rows - r0);
-        const uint32_t push[4] = {(uint32_t) rows, (uint32_t) k4, (uint32_t) w.n, (uint32_t) planes | (uint32_t) (r0 << 8)};
+        const uint32_t push[4] = {(uint32_t) rows, (uint32_t) k4, (uint32_t) w.n, (uint32_t) planes | wide_flag | (uint32_t) (r0 << 8)};
         if (!stream_dispatch(dev, SK_SCAN, 0, {pw->w.get(), cache->scan_bin.get(), cache->scan_y.get()}, push,
                              (uint32_t) ((w.n + 63) / 64), (uint32_t) ((cnt + 3) / 4), &kernel_ms, err)) {
             return false;

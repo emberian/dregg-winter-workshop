@@ -100,23 +100,34 @@ kernel void stream_aux_col(constant stream_push & pc [[buffer(0)]], device const
                            uint t [[thread_index_in_threadgroup]], uint i [[threadgroup_position_in_grid]]) {
     threadgroup ulong sh[DPW_N];
     const uint jb = pc.a, ncols = pc.b, kdim = pc.c, mode = pc.d;
-    const uint col = jb * N + i;
+    const uint raw_bc = (mode >> 2) & 0x3FFFu;
+    const uint raw_pr = (mode >> 16) & 0x3FFFu;
+    const uint bc = raw_bc == 0u ? N : raw_bc;
+    const uint pr = raw_pr == 0u ? 1u : raw_pr;
+    const uint flat_idx = jb * N + i;
+    const uint total_live = pr * ncols;
     ulong fq[EPC];
-    if (col >= ncols) {
+    if (flat_idx >= total_live) {
         for (uint q = 0; q < EPC; ++q) fq[q] = 0;
     } else {
-        const uint nb = (kdim + N - 1) / N;
+        const uint row_slot = pr == 1u ? 0u : (flat_idx / ncols);
+        const uint col = pr == 1u ? flat_idx : (flat_idx - row_slot * ncols);
+        const uint shift = row_slot * bc;
+        const uint nb = (kdim + bc - 1) / bc;
         ulong alo[EPC], ahi[EPC];
         for (uint q = 0; q < EPC; ++q) { alo[q] = 0; ahi[q] = 0; }
         for (uint b = 0; b < nb; ++b) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint q = 0; q < EPC; ++q) {
                 const uint idx = t + WG * q;
-                const uint k = b * N + (idx == 0 ? 0 : N - idx);
+                const uint pos = idx == 0 ? 0 : N - idx;
                 int w = 0;
-                if (k < kdim) {
-                    w = (mode & 2u) != 0 ? extract_bits(int(wp[(k >> 1) * ncols + col]), (k & 1u) * 16u, 16u)
-                                         : extract_bits(int(wp[(k >> 2) * ncols + col]), (k & 3u) * 8u, 8u);
+                if (pos >= shift && pos < shift + bc) {
+                    const uint k = b * bc + (pos - shift);
+                    if (k < kdim) {
+                        w = (mode & 2u) != 0 ? extract_bits(int(wp[(k >> 1) * ncols + col]), (k & 1u) * 16u, 16u)
+                                             : extract_bits(int(wp[(k >> 2) * ncols + col]), (k & 3u) * 8u, 8u);
+                    }
                 }
                 sh[rev(idx)] = mul_tw(tab, to_aux(idx == 0 ? long(w) : -long(w)), 2 * idx);
             }
@@ -194,9 +205,33 @@ kernel void stream_aux_out(constant stream_push & pc [[buffer(0)]], device const
 
 kernel void stream_scan(constant stream_push & pc [[buffer(0)]], device const uint * wp [[buffer(1)]], device const uint * bp [[buffer(2)]],
                         device ulong * outv [[buffer(3)]], uint3 gid [[thread_position_in_grid]], uint3 wg [[threadgroup_position_in_grid]]) {
-    const uint rows = pc.a, k4n = pc.b, ncols = pc.c, planes = pc.d & 255u;
+    const uint rows = pc.a, k4n = pc.b, ncols = pc.c, planes = pc.d & 15u;
+    const bool wide16 = (pc.d & 0x80u) != 0u;
     const uint col = gid.x, row0 = (pc.d >> 8) + wg.y * 4u;
     if (col >= ncols) return;
+    if (wide16) {
+        long acc64[4][8];
+        for (uint r = 0; r < 4; ++r) for (uint u = 0; u < 8; ++u) acc64[r][u] = 0;
+        for (uint k4 = 0; k4 < k4n; ++k4) {
+            const short2 w01 = as_type<short2>(wp[ulong(2u * k4) * ncols + col]);
+            const short2 w23 = as_type<short2>(wp[ulong(2u * k4 + 1u) * ncols + col]);
+            const long w0 = long(w01.x), w1 = long(w01.y), w2 = long(w23.x), w3 = long(w23.y);
+            for (uint r = 0; r < 4; ++r) {
+                if (row0 + r >= rows) continue;
+                for (uint u = 0; u < planes; ++u) {
+                    const char4 a = as_type<char4>(bp[(ulong(u) * rows + row0 + r) * k4n + k4]);
+                    acc64[r][u] += long(a.x) * w0 + long(a.y) * w1 + long(a.z) * w2 + long(a.w) * w3;
+                }
+            }
+        }
+        for (uint r = 0; r < 4; ++r) {
+            if (row0 + r >= rows) continue;
+            ulong s = 0;
+            for (uint u = 0; u < planes; ++u) s = addq(s, mulq(signed_to_q(acc64[r][u]), 1UL << (8 * u)));
+            outv[ulong(row0 + r) * ncols + col] = s;
+        }
+        return;
+    }
     int acc[4][8];
     for (uint r = 0; r < 4; ++r) for (uint u = 0; u < 8; ++u) acc[r][u] = 0;
     for (uint k4 = 0; k4 < k4n; ++k4) {

@@ -132,6 +132,8 @@ class ntt_q {
         };
         fwd_tw.resize(n);
         inv_tw.resize(n);
+        psi_pow.resize((size_t) 2 * n);
+        for (int i = 0; i < 2 * n; ++i) psi_pow[i] = shoup_q(raw[i]);
         for (int i = 0; i < n; ++i) {
             const int r = brv(i);
             fwd_tw[i] = shoup_q(raw[r]);
@@ -265,6 +267,7 @@ class ntt_q {
     }
 
     shoup n_inv{};
+    std::vector<shoup> psi_pow; // psi^e mod q for 0 <= e < 2n
 
   private:
     int n;
@@ -415,6 +418,95 @@ struct slot_ctx {
             for (int s = 0; s < n; ++s) out[(size_t) b * n + s] = shoup_q(a[s]);
         });
         return out;
+    }
+
+    // NTT(a_{tb}) of every packed multi-row A tile of a layer
+    std::vector<shoup> a_hat_packed(const digest & seed, uint64_t layer, int64_t k, size_t packed_rows, size_t block_cols) const {
+        const size_t k_tiles = ((size_t) k + block_cols - 1) / block_cols;
+        std::vector<shoup> out(k_tiles * (size_t) n);
+        parallel_for((int64_t) k_tiles, [&](int64_t tb) {
+            std::vector<uint64_t> a = stream_expand_packed_a(seed, p, layer, packed_rows, block_cols, (size_t) tb);
+            ntt->fwd(a.data());
+            for (int s = 0; s < n; ++s) out[(size_t) tb * n + s] = shoup_q(a[s]);
+        });
+        return out;
+    }
+
+    // Base column mask spectra F_hat[col * n + u] = n^-1 sum_{tb} a_{tb}^[u] * NTT(w~_{tb, col})[u]
+    // computed once for all w.n output columns (matches Rust PackedEngine::col_mask_spectra).
+    std::vector<uint64_t> packed_col_spectra(const std::vector<shoup> & a, const stream_weight & w, size_t block_cols) const {
+        const size_t k_tiles = ((size_t) w.k + block_cols - 1) / block_cols;
+        const int groups = (int) ((w.n + MASK_GROUP - 1) / MASK_GROUP);
+        std::vector<uint64_t> out((size_t) w.n * (size_t) n, 0);
+        parallel_for(groups, [&](int64_t g) {
+            const int64_t c0 = g * MASK_GROUP;
+            const int cols = (int) std::min<int64_t>(MASK_GROUP, w.n - c0);
+            std::unique_ptr<uint64_t[]> wp(new uint64_t[(size_t) cols * n]);
+            std::vector<uint64_t> acc((size_t) cols * n, 0);
+            for (size_t tb = 0; tb < k_tiles; ++tb) {
+                const int64_t k0 = (int64_t) (tb * block_cols);
+                const size_t rows_b = std::min<size_t>(block_cols, (size_t) (w.k - k0));
+                if (rows_b == 0) continue;
+                memset(wp.get(), 0, (size_t) cols * n * sizeof(uint64_t));
+                const int64_t at0 = k0 * w.n + c0;
+                if (w.w16) {
+                    for (int j = 0; j < cols; ++j) wp[(size_t) j * n] = res_small(w.w16[at0 + j]);
+                    for (size_t c = 1; c < rows_b; ++c) {
+                        const int64_t at = (k0 + (int64_t) c) * w.n + c0;
+                        const size_t dst = (size_t) n - c;
+                        for (int j = 0; j < cols; ++j) wp[(size_t) j * n + dst] = res_small(-(int64_t) w.w16[at + j]);
+                    }
+                } else {
+                    for (int j = 0; j < cols; ++j) wp[(size_t) j * n] = res_small(w.w8[at0 + j]);
+                    for (size_t c = 1; c < rows_b; ++c) {
+                        const int64_t at = (k0 + (int64_t) c) * w.n + c0;
+                        const size_t dst = (size_t) n - c;
+                        for (int j = 0; j < cols; ++j) wp[(size_t) j * n + dst] = res_small(-(int64_t) w.w8[at + j]);
+                    }
+                }
+                const shoup * ab = a.data() + tb * (size_t) n;
+                for (int j = 0; j < cols; ++j) {
+                    uint64_t * x = wp.get() + (size_t) j * n;
+                    uint64_t * o = acc.data() + (size_t) j * n;
+                    ntt->fwd(x);
+                    for (int s = 0; s < n; ++s) o[s] = red_2q(o[s] + mul_shoup_lazy(x[s], ab[s]));
+                }
+            }
+            for (int j = 0; j < cols; ++j) {
+                uint64_t * dst = out.data() + (size_t) (c0 + j) * n;
+                const uint64_t * src = acc.data() + (size_t) j * n;
+                for (int u = 0; u < n; ++u) dst[u] = mul_shoup_q(src[u], ntt->n_inv);
+            }
+        });
+        return out;
+    }
+
+    // Assemble transposed slot-shifted mask spectra v[u * n + i] for packed output block jb
+    // (matches Rust PackedEngine::packed_block_spectra).
+    void packed_mask_rows(const std::vector<uint64_t> & col_spectra, int64_t n_cols, size_t packed_rows,
+                          size_t block_cols, int jb, uint64_t * v) const {
+        const size_t total_live = packed_rows * (size_t) n_cols;
+        const size_t two_n = (size_t) (2 * n);
+        const size_t mask2n = two_n - 1;
+        parallel_for(n, [&](int64_t i) {
+            const size_t flat = (size_t) jb * (size_t) n + (size_t) i;
+            if (flat >= total_live) {
+                for (int u = 0; u < n; ++u) v[(size_t) u * n + (size_t) i] = 0;
+                return;
+            }
+            const size_t r = flat / (size_t) n_cols;
+            const size_t col = flat % (size_t) n_cols;
+            const size_t shift = r * block_cols;
+            const uint64_t * src = col_spectra.data() + col * (size_t) n;
+            if (shift == 0) {
+                for (int u = 0; u < n; ++u) v[(size_t) u * n + (size_t) i] = src[u];
+            } else {
+                for (int u = 0; u < n; ++u) {
+                    const size_t e = (two_n - ((((size_t) (2 * u + 1) * shift) & mask2n))) & mask2n;
+                    v[(size_t) u * n + (size_t) i] = mul_shoup_q(src[u], ntt->psi_pow[e]);
+                }
+            }
+        });
     }
 
     // Session keys in the slot domain: out[t][s ell + l] = NTT(b_l)[s].
@@ -819,6 +911,32 @@ std::vector<uint64_t> engine_a_specs(const stream_params & p, const digest & see
     return out;
 }
 
+// Packed multi-row A-tile spectra for stream_block_engine::chain_inputs_packed: [(2 tb + limb) n + slot].
+std::vector<uint64_t> engine_packed_a_specs(const stream_params & p, const digest & seed, uint64_t layer, int64_t k,
+                                            size_t packed_rows, size_t block_cols) {
+    const int n = p.n;
+    const size_t k_tiles = ((size_t) k + block_cols - 1) / block_cols;
+    const auto ntt = zc_ntt::for_degree(n);
+    std::vector<uint64_t> out(k_tiles * 2 * (size_t) n);
+    parallel_for((int64_t) k_tiles, [&](int64_t tb) {
+        const std::vector<uint64_t> a = stream_expand_packed_a(seed, p, layer, packed_rows, block_cols, (size_t) tb);
+        uint64_t * lo = out.data() + (size_t) tb * 2 * n;
+        uint64_t * hi = lo + n;
+        const int64_t half = 1ll << (LIMB - 1);
+        auto to_p = [](int64_t v) { return v >= 0 ? (uint64_t) v : P - (uint64_t) -v; };
+        for (int i = 0; i < n; ++i) {
+            const int64_t c = center_q(a[i]);
+            const int64_t l = ((c + half) & ((1ll << LIMB) - 1)) - half;
+            lo[i] = to_p(l);
+            hi[i] = to_p((c - l) >> LIMB);
+        }
+        ntt->forward(lo);
+        ntt->forward(hi);
+        for (int i = 0; i < 2 * n; ++i) lo[i] = zc_to_mont(lo[i]);
+    });
+    return out;
+}
+
 struct block_unit {
     size_t job;
     int jb;
@@ -1006,6 +1124,23 @@ std::vector<uint64_t> stream_expand_a(const digest & seed, const stream_params &
     return a;
 }
 
+size_t stream_default_packed_block_cols(int ring_n, int64_t k, size_t packed_rows) {
+    if (ring_n <= 0 || k <= 0 || packed_rows == 0 || packed_rows > (size_t) ring_n) return 0;
+    return std::min<size_t>((size_t) ring_n / packed_rows, (size_t) k);
+}
+
+std::vector<uint64_t> stream_expand_packed_a(const digest & seed, const stream_params & p, uint64_t layer,
+                                             size_t packed_rows, size_t block_cols, size_t tb) {
+    ts h(ds::KEYGEN);
+    h.absorb(seed.data(), seed.size()).absorb(STREAM_TAG_PACKED_A_BLOCK, sizeof(STREAM_TAG_PACKED_A_BLOCK) - 1);
+    p.absorb(h);
+    h.absorb_u64(layer).absorb_u64((uint64_t) packed_rows).absorb_u64((uint64_t) block_cols).absorb_u64((uint64_t) tb);
+    field_stream st = h.reader();
+    std::vector<uint64_t> a((size_t) p.n);
+    for (auto & v : a) v = st.next_below(Q);
+    return a;
+}
+
 std::vector<uint64_t> stream_expand_ksk_a(const digest & seed, const stream_params & p, int l) {
     ts h(ds::KEYGEN);
     h.absorb(seed.data(), seed.size()).absorb(STREAM_TAG_KSK_A, sizeof(STREAM_TAG_KSK_A) - 1);
@@ -1023,6 +1158,27 @@ digest stream_mask_public_digest(const stream_params & p, const digest & seed, u
     h.absorb(STREAM_TAG_MASK, sizeof(STREAM_TAG_MASK) - 1)
      .absorb(seed.data(), seed.size())
      .absorb_u64(layer)
+     .absorb(w_digest.data(), w_digest.size());
+    p.absorb(h);
+    const size_t n = (size_t) p.n;
+    const size_t blocks = a1.size() / n;
+    GGML_ASSERT(a1.size() == blocks * n && a2.size() == blocks * n);
+    for (size_t jb = 0; jb < blocks; ++jb) {
+        for (size_t i = 0; i < n; ++i) h.absorb_u64(a1[jb * n + i]);
+        for (size_t i = 0; i < n; ++i) h.absorb_u64(a2[jb * n + i]);
+    }
+    return h.digest_out();
+}
+
+digest stream_packed_mask_public_digest(const stream_params & p, const digest & seed, uint64_t layer,
+                                        size_t packed_rows, size_t block_cols, const digest & w_digest,
+                                        const std::vector<uint64_t> & a1, const std::vector<uint64_t> & a2) {
+    ts h(ds::FREIVALDS);
+    h.absorb(STREAM_TAG_PACKED_MASK, sizeof(STREAM_TAG_PACKED_MASK) - 1)
+     .absorb(seed.data(), seed.size())
+     .absorb_u64(layer)
+     .absorb_u64((uint64_t) packed_rows)
+     .absorb_u64((uint64_t) block_cols)
      .absorb(w_digest.data(), w_digest.size());
     p.absorb(h);
     const size_t n = (size_t) p.n;
@@ -1155,6 +1311,64 @@ bool stream_response_from_bytes(const uint8_t * bytes, size_t len, size_t & rows
     for (uint64_t v : b_star_live) if (v >= Q) return false;
     memcpy(y_root.data(), bytes + len - 32, 32);
     return true;
+}
+
+std::vector<uint8_t> stream_packed_query_to_bytes(uint64_t layer, size_t packed_rows, int64_t k,
+                                                  size_t block_cols, int ring_n, const uint64_t * b_mod_q) {
+    const std::vector<uint8_t> packed = stream_pack_bits(b_mod_q, packed_rows * (size_t) k, STREAM_Q_BITS);
+    std::vector<uint8_t> out(24 + packed.size());
+    const uint32_t r32 = (uint32_t) packed_rows;
+    const uint32_t k32 = (uint32_t) k;
+    const uint32_t bc32 = (uint32_t) block_cols;
+    const uint32_t rn32 = (uint32_t) ring_n;
+    memcpy(out.data() + 0, &layer, 8);
+    memcpy(out.data() + 8, &r32, 4);
+    memcpy(out.data() + 12, &k32, 4);
+    memcpy(out.data() + 16, &bc32, 4);
+    memcpy(out.data() + 20, &rn32, 4);
+    if (!packed.empty()) memcpy(out.data() + 24, packed.data(), packed.size());
+    return out;
+}
+
+bool stream_packed_query_from_bytes(const uint8_t * bytes, size_t len, uint64_t & layer, size_t & packed_rows,
+                                    int64_t & k, size_t & block_cols, int & ring_n, std::vector<uint64_t> & b_mod_q) {
+    if (len < 24) return false;
+    uint32_t r32 = 0, k32 = 0, bc32 = 0, rn32 = 0;
+    memcpy(&layer, bytes + 0, 8);
+    memcpy(&r32, bytes + 8, 4);
+    memcpy(&k32, bytes + 12, 4);
+    memcpy(&bc32, bytes + 16, 4);
+    memcpy(&rn32, bytes + 20, 4);
+    if (r32 == 0 || k32 == 0 || bc32 == 0 || rn32 < 4 || rn32 > (uint32_t) STREAM_RING_N_MAX_CONST || (rn32 & (rn32 - 1)) != 0) {
+        return false;
+    }
+    if ((uint64_t) r32 * (uint64_t) bc32 > (uint64_t) rn32) return false;
+    const uint64_t count = (uint64_t) r32 * (uint64_t) k32;
+    if (count == 0 || count > (1ull << 28)) return false;
+    if (!stream_unpack_bits(bytes + 24, len - 24, STREAM_Q_BITS, (size_t) count, b_mod_q)) return false;
+    for (uint64_t v : b_mod_q) {
+        if (v >= Q) return false;
+    }
+    packed_rows = r32;
+    k = (int64_t) k32;
+    block_cols = bc32;
+    ring_n = (int) rn32;
+    return true;
+}
+
+std::vector<uint8_t> stream_packed_response_to_bytes(size_t packed_rows, size_t n_cols,
+                                                     const uint64_t * b_star_live, const digest & y_root) {
+    return stream_response_to_bytes(packed_rows, n_cols, b_star_live, y_root);
+}
+
+bool stream_packed_response_from_bytes(const uint8_t * bytes, size_t len, size_t & packed_rows, size_t & n_cols,
+                                       std::vector<uint64_t> & b_star_live, digest & y_root) {
+    if (len < 40) return false;
+    uint32_t r32 = 0, c32 = 0;
+    memcpy(&r32, bytes + 0, 4);
+    memcpy(&c32, bytes + 4, 4);
+    if (r32 == 0 || c32 == 0 || (uint64_t) r32 * (uint64_t) c32 > (1ull << 28)) return false;
+    return stream_response_from_bytes(bytes, len, packed_rows, n_cols, b_star_live, y_root);
 }
 
 digest stream_layer::layer_digest() const {
@@ -1388,6 +1602,448 @@ void stream_pack_prepared(const stream_prepared & prep, const std::vector<const 
             for (size_t t = t0; t < t1; ++t) std::copy(part.begin() + (t - t0) * n, part.begin() + (t - t0 + 1) * n, out.begin() + (t * blocks + jb) * n);
         }
     }
+}
+
+void stream_pack_packed(const stream_params & p, const digest & seed, const uint64_t * ksk,
+                        std::vector<stream_packed_job> & jobs,
+                        stream_block_engine * engine, stream_pack_stats * stats) {
+    const double wall0 = now_ms();
+    if (jobs.empty() || !ksk || !p.valid()) return;
+    const int n = p.n, m = n / 2;
+
+    std::vector<size_t> bcs(jobs.size(), 0);
+    std::vector<size_t> out_blks(jobs.size(), 0);
+    std::vector<block_unit> units;
+    bool all_device_ok = (engine != nullptr && engine->supports(n));
+
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        stream_packed_job & job = jobs[j];
+        const size_t bc = job.block_cols == 0 ? stream_default_packed_block_cols(n, job.w.k, job.packed_rows) : job.block_cols;
+        GGML_ASSERT(job.packed_rows >= 1 && bc >= 1 && job.packed_rows * bc <= (size_t) n && job.w.k > 0 && job.w.n > 0);
+        const uint64_t entries = (uint64_t) job.packed_rows * (uint64_t) job.w.n;
+        const size_t ob = (size_t) ((entries + (uint64_t) n - 1) / (uint64_t) n);
+        bcs[j] = bc;
+        out_blks[j] = ob;
+        job.block_cols = bc;
+        job.out.assign(ob * (size_t) n, 0);
+        if (job.want_masks) {
+            job.a1.assign(ob * (size_t) n, 0);
+            job.a2.assign(ob * (size_t) n, 0);
+        } else {
+            job.a1.clear();
+            job.a2.clear();
+        }
+        for (size_t jb = 0; jb < ob; ++jb) units.push_back({j, (int) jb});
+
+        if (all_device_ok) {
+            const size_t k_tiles = ((size_t) job.w.k + bc - 1) / bc;
+            const double wmax_est = job.w.w16 ? 32768.0 : 127.0;
+            const double aux_bound = (double) k_tiles * (double) bc * std::ldexp(1.0, LIMB - 1) * wmax_est;
+            if (aux_bound >= (double) (P / 2) || entries > 0xFFFFFFFFull || (uint64_t) ob * (uint64_t) n > 0xFFFFFFFFull) {
+                all_device_ok = false;
+            }
+        }
+    }
+    if (stats) stats->blocks += units.size();
+    if (units.empty()) return;
+
+    const slot_ctx c(p, seed);
+    const std::vector<const uint64_t *> keys = {ksk};
+    const auto ks = c.key_slots(keys);
+
+    const size_t per_block = (size_t) (p.ell + 2) * n * n * 8;
+    const size_t batch = std::max<size_t>(1, std::min<size_t>(ENGINE_RESIDENT_BYTES / per_block, ((size_t) n_threads() + 1) / 2));
+    using inputs = std::array<std::vector<uint64_t>, 2>;
+    std::function<std::vector<inputs>(size_t)> produce;
+    std::vector<std::vector<uint64_t>> engine_specs;
+    std::vector<std::shared_ptr<void>> local_dev(jobs.size());
+    std::vector<stream_weight> dw(jobs.size());
+    std::vector<std::vector<uint64_t>> cpu_col_specs;
+
+    if (all_device_ok) {
+        for (size_t j = 0; j < jobs.size(); ++j) {
+            dw[j] = jobs[j].w;
+            if (!dw[j].dev) dw[j].dev = &local_dev[j];
+            engine_specs.push_back(engine_packed_a_specs(p, seed, jobs[j].layer, jobs[j].w.k, jobs[j].packed_rows, bcs[j]));
+        }
+        produce = [&](size_t u0) {
+            const size_t cnt = std::min(batch, units.size() - u0);
+            std::vector<inputs> in(cnt);
+            const double t0 = now_ms();
+            for (size_t i = 0; i < cnt; ++i) {
+                const block_unit & u = units[u0 + i];
+                std::string err;
+                std::vector<uint64_t> out_ch[2];
+                if (!engine->chain_inputs_packed(n, engine_specs[u.job], dw[u.job], (int) jobs[u.job].packed_rows,
+                                                 (int) bcs[u.job], u.jb, out_ch, err)) {
+                    GGML_ABORT("dark-pouw: stream packed block engine: %s", err.c_str());
+                }
+                in[i][0] = std::move(out_ch[0]);
+                in[i][1] = std::move(out_ch[1]);
+            }
+            if (stats) {
+                stats->engine_ms += now_ms() - t0;
+                stats->engine_blocks += cnt;
+            }
+            return in;
+        };
+    } else {
+        cpu_col_specs.resize(jobs.size());
+        for (size_t j = 0; j < jobs.size(); ++j) {
+            const auto ah = c.a_hat_packed(seed, jobs[j].layer, jobs[j].w.k, jobs[j].packed_rows, bcs[j]);
+            cpu_col_specs[j] = c.packed_col_spectra(ah, jobs[j].w, bcs[j]);
+        }
+    }
+
+    std::future<std::vector<inputs>> next;
+    if (all_device_ok) next = std::async(std::launch::async, produce, (size_t) 0);
+    std::unique_ptr<uint64_t[]> scratch_v;
+    if (!all_device_ok) {
+        const size_t v_words = (size_t) n * n;
+        scratch_v.reset(new uint64_t[v_words]);
+        advise_hugepages(scratch_v.get(), v_words * sizeof(uint64_t));
+    }
+
+    std::vector<uint64_t> part((size_t) n);
+    for (size_t u0 = 0; u0 < units.size(); u0 += batch) {
+        const size_t cnt = std::min(batch, units.size() - u0);
+        std::vector<inputs> in_dev;
+        std::vector<std::array<std::unique_ptr<uint64_t[]>, 2>> in_cpu;
+        if (all_device_ok) {
+            in_dev = next.get();
+            if (u0 + batch < units.size()) next = std::async(std::launch::async, produce, u0 + batch);
+            parallel_for((int64_t) (cnt * 2 * m), [&](int64_t i) {
+                const size_t b = (size_t) i / (2 * m), ch = ((size_t) i / m) % 2, k = (size_t) i % m;
+                c.ntt->fwd(in_dev[b][ch].data() + k * n);
+            });
+        } else {
+            in_cpu.resize(cnt);
+            const size_t half_words = (size_t) m * n;
+            for (size_t i = 0; i < cnt; ++i) {
+                const block_unit & u = units[u0 + i];
+                c.packed_mask_rows(cpu_col_specs[u.job], jobs[u.job].w.n, jobs[u.job].packed_rows, bcs[u.job], u.jb, scratch_v.get());
+                in_cpu[i][0].reset(new uint64_t[half_words]);
+                in_cpu[i][1].reset(new uint64_t[half_words]);
+                advise_hugepages(in_cpu[i][0].get(), half_words * sizeof(uint64_t));
+                advise_hugepages(in_cpu[i][1].get(), half_words * sizeof(uint64_t));
+                c.chain_inputs_hat(scratch_v.get(), in_cpu[i][0].get(), in_cpu[i][1].get());
+            }
+        }
+        std::vector<block_chains> bc_arr(cnt);
+        const int team = n >= 1024 ? chain_team(p.ell, 2 * cnt) : 1;
+        const size_t d_words = (size_t) m * n * p.ell;
+        parallel_for((int64_t) (cnt * 2), [&](int64_t task) {
+            const size_t i = (size_t) task / 2;
+            const int ch = (int) (task % 2);
+            block_chains & b = bc_arr[i];
+            b.a[ch].resize((size_t) n);
+            b.own[ch].reset(new uint64_t[d_words]);
+            advise_hugepages(b.own[ch].get(), d_words * sizeof(uint64_t));
+            b.d[ch] = b.own[ch].get();
+            const uint64_t * w_hat = all_device_ok ? in_dev[i][ch].data() : in_cpu[i][ch].get();
+            c.chain(ch, w_hat, b.a[ch].data(), b.d[ch], team);
+        });
+        in_dev.clear();
+        in_cpu.clear();
+        for (size_t i = 0; i < cnt; ++i) {
+            const block_unit & u = units[u0 + i];
+            stream_packed_job & job = jobs[u.job];
+            c.pack_rows(bc_arr[i].d[0], bc_arr[i].d[1], ks, 0, 1, part.data());
+            std::copy(part.begin(), part.end(), job.out.begin() + (size_t) u.jb * n);
+            if (job.want_masks) {
+                std::copy(bc_arr[i].a[0].begin(), bc_arr[i].a[0].end(), job.a1.begin() + (size_t) u.jb * n);
+                std::copy(bc_arr[i].a[1].begin(), bc_arr[i].a[1].end(), job.a2.begin() + (size_t) u.jb * n);
+            }
+        }
+    }
+    if (stats) stats->wall_ms += now_ms() - wall0;
+}
+
+void stream_scan_cpu(const stream_weight & w, const int64_t * b, size_t rows, std::vector<uint64_t> & out) {
+    out.assign(rows * (size_t) w.n, 0);
+    if (rows == 0 || w.k <= 0 || w.n <= 0 || (!w.w8 && !w.w16)) return;
+    constexpr int64_t COL_TILE = 64;
+    const int64_t n_tiles = (w.n + COL_TILE - 1) / COL_TILE;
+    parallel_for((int64_t) rows * n_tiles, [&](int64_t task) {
+        const size_t r = (size_t) (task / n_tiles);
+        const int64_t c0 = (task % n_tiles) * COL_TILE;
+        const int64_t c1 = std::min(w.n, c0 + COL_TILE);
+        const int64_t cols = c1 - c0;
+        const int64_t * brow = b + r * (size_t) w.k;
+        i128 acc[COL_TILE];
+        for (int64_t j = 0; j < cols; ++j) acc[j] = 0;
+        if (w.w16) {
+            for (int64_t kk = 0; kk < w.k; ++kk) {
+                const i128 bv = (i128) brow[kk];
+                const int16_t * wrow = w.w16 + (size_t) kk * (size_t) w.n + c0;
+                for (int64_t j = 0; j < cols; ++j) acc[j] += bv * (i128) wrow[j];
+            }
+        } else {
+            for (int64_t kk = 0; kk < w.k; ++kk) {
+                const i128 bv = (i128) brow[kk];
+                const int8_t * wrow = w.w8 + (size_t) kk * (size_t) w.n + c0;
+                for (int64_t j = 0; j < cols; ++j) acc[j] += bv * (i128) wrow[j];
+            }
+        }
+        uint64_t * dst = out.data() + r * (size_t) w.n + c0;
+        for (int64_t j = 0; j < cols; ++j) dst[j] = res_q(acc[j]);
+    });
+}
+
+bool ptq1_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t scale_mode, uint8_t scale_bits,
+                           ptq1_quantized_weight & out, std::string & err) {
+    if (!blocks || k < R || (k % R) != 0 || n <= 0) {
+        err = "invalid PTQ1_0 matrix pointer or dimensions";
+        return false;
+    }
+    uint32_t q_max = 0;
+    uint8_t resolved_bits = scale_bits;
+    if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
+        if (resolved_bits == 0) resolved_bits = 7;
+        if (resolved_bits != 7) {
+            err = "ColMaxNorm7 requires scale_bits == 7";
+            return false;
+        }
+        q_max = 127u;
+    } else if (scale_mode == PTQ1_SCALE_COL_MAX_NORM8) {
+        if (resolved_bits == 0) resolved_bits = 8;
+        if (resolved_bits != 8) {
+            err = "ColMaxNorm8 requires scale_bits == 8";
+            return false;
+        }
+        q_max = 255u;
+    } else if (scale_mode == PTQ1_SCALE_COL_SHARED_EXP) {
+        if (resolved_bits == 0) resolved_bits = PTQ1_SHARED_EXP_MAX_BITS;
+        if (resolved_bits < PTQ1_SHARED_EXP_MIN_BITS || resolved_bits > PTQ1_SHARED_EXP_MAX_BITS) {
+            err = "ColSharedExp requires scale_bits in 11..=14";
+            return false;
+        }
+        q_max = (1u << resolved_bits) - 1u;
+    } else {
+        err = "unknown PTQ1_0 per-column scale mode";
+        return false;
+    }
+
+    const int64_t kb = k / R;
+    out = ptq1_quantized_weight{};
+    out.k = k;
+    out.n = n;
+    out.scale_mode = scale_mode;
+    out.scale_bits = resolved_bits;
+    out.col_scale.assign((size_t) n, 0.0f);
+    if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
+        out.w8.assign((size_t) k * (size_t) n, 0);
+    } else {
+        out.w16.assign((size_t) k * (size_t) n, 0);
+    }
+
+    std::atomic<bool> bad_scale{false};
+    parallel_for(n, [&](int64_t col) {
+        float s_max = 0.0f;
+        for (int64_t bl = 0; bl < kb; ++bl) {
+            const float d = ptq1_0_scale(blocks + (size_t) (col * kb + bl) * PTQ1_BLOCK_BYTES);
+            if (!std::isfinite(d) || d < 0.0f) {
+                bad_scale.store(true, std::memory_order_relaxed);
+                return;
+            }
+            if (d > s_max) s_max = d;
+        }
+        if (s_max == 0.0f) {
+            out.col_scale[(size_t) col] = 0.0f;
+            return;
+        }
+        float step = 0.0f;
+        if (scale_mode == PTQ1_SCALE_COL_SHARED_EXP) {
+            const int e_max = (int) std::floor(std::log2(s_max));
+            step = std::ldexp(1.0f, e_max - ((int) resolved_bits - 1));
+        } else {
+            step = s_max / (float) q_max;
+        }
+        out.col_scale[(size_t) col] = step;
+        int8_t trits[R];
+        for (int64_t bl = 0; bl < kb; ++bl) {
+            const uint8_t * blk = blocks + (size_t) (col * kb + bl) * PTQ1_BLOCK_BYTES;
+            const float d = ptq1_0_scale(blk);
+            uint32_t m = 0;
+            if (d > 0.0f && step > 0.0f) {
+                const double raw = (scale_mode == PTQ1_SCALE_COL_SHARED_EXP)
+                    ? ((double) d / (double) step)
+                    : (((double) d * (double) q_max) / (double) s_max);
+                const double rounded = std::round(raw);
+                m = (uint32_t) std::clamp(rounded, 0.0, (double) q_max);
+            }
+            if (m == 0) continue;
+            ptq1_0_decode_trits(blk, trits);
+            const int64_t k0 = bl * R;
+            if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
+                for (int e = 0; e < R; ++e) {
+                    out.w8[(size_t) (k0 + e) * (size_t) n + (size_t) col] = (int8_t) ((int) trits[e] * (int) m);
+                }
+            } else {
+                for (int e = 0; e < R; ++e) {
+                    out.w16[(size_t) (k0 + e) * (size_t) n + (size_t) col] = (int16_t) ((int) trits[e] * (int) m);
+                }
+            }
+        }
+    });
+    if (bad_scale.load(std::memory_order_relaxed)) {
+        err = "PTQ1_0 block contains non-finite or negative scale";
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- Post-Quantum Tab / PayWord ("DTIK0001")
+
+namespace {
+
+inline void bytes32_to_u64x4_le(const uint8_t src[32], uint64_t dst[4]) {
+    memcpy(dst, src, 32);
+}
+
+inline void u64x4_to_bytes32_le(const uint64_t src[4], uint8_t dst[32]) {
+    memcpy(dst, src, 32);
+}
+
+inline bool ct_eq_u64x4(const uint64_t a[4], const uint64_t b[4]) {
+    const uint64_t diff = (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]);
+    return diff == 0;
+}
+
+inline void payword_iterate_words(const uint64_t tab_w[4], const uint64_t chain_w[4], uint64_t cur[4], uint32_t steps) {
+    uint64_t tag_w = 0;
+    memcpy(&tag_w, TAB_PAYWORD_TAG_CONST, 8);
+    for (uint32_t s = 0; s < steps; ++s) {
+        uint64_t st[25] = {
+            tag_w,
+            tab_w[0], tab_w[1], tab_w[2], tab_w[3],
+            chain_w[0], chain_w[1], chain_w[2], chain_w[3],
+            cur[0], cur[1], cur[2], cur[3],
+            (uint64_t) TAB_TURBOSHAKE_DOMAIN_CONST, 0ull, 0ull, 1ull << 63,
+            0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull,
+        };
+        keccak_p12(st);
+        cur[0] = st[0];
+        cur[1] = st[1];
+        cur[2] = st[2];
+        cur[3] = st[3];
+    }
+}
+
+} // namespace
+
+bool tab_tick_frame::from_wire_bytes(const uint8_t * data, size_t len, tab_tick_frame & out) {
+    if (!data || len != TAB_TICK_WIRE_BYTES_CONST) return false;
+    if (memcmp(data, TAB_TICK_WIRE_MAGIC_CONST, 8) != 0) return false;
+    memcpy(out.tab_id.data(), data + 8, 32);
+    memcpy(out.allowance_id.data(), data + 40, 32);
+    memcpy(&out.tick, data + 72, 4);
+    memcpy(out.preimage.data(), data + 76, 32);
+    return true;
+}
+
+std::array<uint8_t, TAB_TICK_WIRE_BYTES_CONST> tab_tick_frame::to_wire_bytes() const {
+    std::array<uint8_t, TAB_TICK_WIRE_BYTES_CONST> out{};
+    memcpy(out.data() + 0, TAB_TICK_WIRE_MAGIC_CONST, 8);
+    memcpy(out.data() + 8, tab_id.data(), 32);
+    memcpy(out.data() + 40, allowance_id.data(), 32);
+    memcpy(out.data() + 72, &tick, 4);
+    memcpy(out.data() + 76, preimage.data(), 32);
+    return out;
+}
+
+digest tab_payword_iterate(const digest & tab_id, const digest & chain_id, const digest & start, uint32_t steps) {
+    if (steps == 0) return start;
+    uint64_t tab_w[4], chain_w[4], cur[4];
+    bytes32_to_u64x4_le(tab_id.data(), tab_w);
+    bytes32_to_u64x4_le(chain_id.data(), chain_w);
+    bytes32_to_u64x4_le(start.data(), cur);
+    payword_iterate_words(tab_w, chain_w, cur, steps);
+    digest out{};
+    u64x4_to_bytes32_le(cur, out.data());
+    return out;
+}
+
+bool tab_tick_verifier::init(const digest & tab_id, const digest & allowance_id, const digest & chain_id,
+                             const digest & pay_root, uint32_t max_ticks, uint64_t unit_price,
+                             uint32_t max_step_ticks) {
+    if (max_ticks == 0 || max_ticks > TAB_MAX_ALLOWANCE_TICKS_CONST || unit_price == 0) return false;
+    if (max_step_ticks == 0 || max_step_ticks > TAB_DEFAULT_MAX_STEP_TICKS_CONST) return false;
+    if ((uint64_t) max_ticks > UINT64_MAX / unit_price) return false;
+    tab_id_ = tab_id;
+    allowance_id_ = allowance_id;
+    chain_id_ = chain_id;
+    pay_root_ = pay_root;
+    highest_preimage_ = pay_root;
+    bytes32_to_u64x4_le(tab_id_.data(), tab_w_);
+    bytes32_to_u64x4_le(allowance_id_.data(), allowance_w_);
+    bytes32_to_u64x4_le(chain_id_.data(), chain_w_);
+    bytes32_to_u64x4_le(pay_root_.data(), highest_preimage_w_);
+    max_ticks_ = max_ticks;
+    unit_price_ = unit_price;
+    max_step_ticks_ = max_step_ticks;
+    highest_tick_ = 0;
+    closed_ = false;
+    initialized_ = true;
+    return true;
+}
+
+bool tab_tick_verifier::verify_tick(const tab_tick_frame & frame, uint32_t & out_delta, std::string & err) {
+    if (!initialized_) {
+        err = "TabTickVerifier not initialized";
+        return false;
+    }
+    if (closed_) {
+        err = "TabTickVerifier already closed";
+        return false;
+    }
+    uint64_t tick_tab_w[4], tick_aid_w[4];
+    bytes32_to_u64x4_le(frame.tab_id.data(), tick_tab_w);
+    if (!ct_eq_u64x4(tick_tab_w, tab_w_)) {
+        err = "TabTickFrame tab_id mismatch";
+        return false;
+    }
+    bytes32_to_u64x4_le(frame.allowance_id.data(), tick_aid_w);
+    if (!ct_eq_u64x4(tick_aid_w, allowance_w_)) {
+        err = "TabTickFrame allowance_id mismatch";
+        return false;
+    }
+    if (frame.tick == 0 || frame.tick > max_ticks_) {
+        err = "TabTickFrame tick zero or exceeds max_ticks";
+        return false;
+    }
+    if (frame.tick <= highest_tick_) {
+        err = "TabTickFrame stale or replayed tick";
+        return false;
+    }
+    const uint32_t delta = frame.tick - highest_tick_;
+    // Enforce DoS work cap strictly before running any Keccak permutations.
+    if (delta > max_step_ticks_) {
+        err = "TabTickFrame tick step exceeds max_step_ticks";
+        return false;
+    }
+    uint64_t pre_w[4], cur_w[4];
+    bytes32_to_u64x4_le(frame.preimage.data(), pre_w);
+    memcpy(cur_w, pre_w, sizeof(cur_w));
+    payword_iterate_words(tab_w_, chain_w_, cur_w, delta);
+    if (!ct_eq_u64x4(cur_w, highest_preimage_w_)) {
+        err = "TabTickFrame invalid PayWord preimage";
+        return false;
+    }
+    highest_tick_ = frame.tick;
+    highest_preimage_ = frame.preimage;
+    memcpy(highest_preimage_w_, pre_w, sizeof(pre_w));
+    out_delta = delta;
+    return true;
+}
+
+bool tab_tick_verifier::verify_wire_tick(const uint8_t * data, size_t len, uint32_t & out_delta, std::string & err) {
+    tab_tick_frame frame;
+    if (!tab_tick_frame::from_wire_bytes(data, len, frame)) {
+        err = "malformed 108 B DTIK0001 TabTickFrame";
+        return false;
+    }
+    return verify_tick(frame, out_delta, err);
 }
 
 void stream_sketch_build(const digest & key, std::vector<stream_sketch_job> & jobs, stream_block_engine * engine) {

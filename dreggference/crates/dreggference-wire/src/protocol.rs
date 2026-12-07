@@ -163,6 +163,27 @@ pub enum DreggError {
     Ed448FraudInvalid = 41,
     /// Accused operator cannot self-challenge its own fraud slash job.
     OffenderCannotSelfChallenge = 42,
+    /// `DRGTAB01` escrow missing, malformed, wrong PDA, or opened with degenerate terms.
+    PqTabInvalid = 43,
+    /// `CLAIM_PQ_TAB_TICKS` tick stale, out of range, over the step cap, or preimage mismatch.
+    PqTabClaimInvalid = 44,
+    /// `INITIATE_TAB_EXPIRY` / `FINALIZE_TAB_EXPIRY` outside its window.
+    PqTabExpiryWindow = 45,
+}
+
+impl From<crate::tab_escrow::TabEscrowError> for DreggError {
+    #[inline]
+    fn from(e: crate::tab_escrow::TabEscrowError) -> Self {
+        use crate::tab_escrow::TabEscrowError;
+        match e {
+            TabEscrowError::InvalidTerms => Self::PqTabInvalid,
+            TabEscrowError::StaleOrOutOfRange
+            | TabEscrowError::StepTooLarge
+            | TabEscrowError::InvalidPreimage => Self::PqTabClaimInvalid,
+            TabEscrowError::ExpiryWindow => Self::PqTabExpiryWindow,
+            TabEscrowError::Overflow => Self::ArithmeticOverflow,
+        }
+    }
 }
 
 impl From<crate::anon_pool::AnonPoolError> for DreggError {

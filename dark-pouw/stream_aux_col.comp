@@ -15,7 +15,7 @@ layout(push_constant) uniform Push {
     uint jb;
     uint ncols;
     uint kdim;
-    uint mode; // bit 0: limb, bit 1: int16 weights
+    uint mode; // bit 0: limb, bit 1: int16 weights, bits 2..15: block_cols (0 => N), bits 16..29: packed_rows (0 => 1)
 } pc;
 
 int wval(uint col, uint k) {
@@ -31,15 +31,23 @@ int wval(uint col, uint k) {
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint i = gl_WorkGroupID.x;
-    uint col = pc.jb * N + i;
+    uint raw_bc = (pc.mode >> 2) & 0x3FFFu;
+    uint raw_pr = (pc.mode >> 16) & 0x3FFFu;
+    uint bc = raw_bc == 0u ? N : raw_bc;
+    uint pr = raw_pr == 0u ? 1u : raw_pr;
+    uint flat_idx = pc.jb * N + i;
+    uint total_live = pr * pc.ncols;
     uint64_t fq[EPC];
 
-    if (col >= pc.ncols) {
+    if (flat_idx >= total_live) {
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
             fq[q] = 0ul;
         }
     } else {
-        uint nb = (pc.kdim + N - 1u) / N;
+        uint row_slot = pr == 1u ? 0u : (flat_idx / pc.ncols);
+        uint col = pr == 1u ? flat_idx : (flat_idx - row_slot * pc.ncols);
+        uint shift = row_slot * bc;
+        uint nb = (pc.kdim + bc - 1u) / bc;
         uint64_t alo[EPC], ahi[EPC];
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
             alo[q] = 0ul;
@@ -52,8 +60,11 @@ void main() {
             }
             [[unroll]] for (uint q = 0u; q < EPC; ++q) {
                 uint idx = t + WG * q;
-                uint c = idx == 0u ? 0u : N - idx;
-                int64_t v = int64_t(wval(col, b * N + c));
+                uint pos = idx == 0u ? 0u : N - idx;
+                int64_t v = 0l;
+                if (pos >= shift && pos < shift + bc) {
+                    v = int64_t(wval(col, b * bc + (pos - shift)));
+                }
                 sh[rev(idx)] = mul_tw(to_aux(idx == 0u ? v : -v), 2u * idx);
             }
             cyc(false, t);

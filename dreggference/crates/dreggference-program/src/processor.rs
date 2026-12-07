@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc instruction processor for `dreggference-program` (`26` opcodes: `0..=25`, `0 B` heap).
+//! Zero-alloc instruction processor for `dreggference-program` (`30` opcodes: `0..=29`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolParams, AnonPoolState,
@@ -10,10 +10,11 @@ use dreggference_wire::anon_pool::{
     QSAG_VAULT_MAGIC, QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
 };
 use dreggference_wire::channel::{
-    court_width, expected_manifest_depth, ix as chan, manifest_root_from_path_bytes, ManifestEntry,
+    dispute58_width, expected_manifest_depth, ix as chan, manifest_root_from_path_bytes,
+    ManifestEntry,
 };
 use dreggference_wire::col_dispute::{
-    ptq1_block_leaf_hash, COL_DISPUTE_MAX_K, COL_DISPUTE_MAX_N, PTQ1_BLOCK_BYTES, TILE,
+    ptq1_block_leaf_hash, COL_DISPUTE_MAX_N, PTQ1_BLOCK_BYTES, TILE,
 };
 use dreggference_wire::protocol::{
     compute_ed448_fraud_slash_split, compute_reputation_weight, compute_slash_split, ix,
@@ -34,7 +35,9 @@ use solana_sha256_hasher::hashv;
 
 use crate::channel;
 use crate::ed448_slash;
+use crate::pq_tab;
 use dreggference_wire::ed448_slash::ix as ed448_ix;
+use dreggference_wire::tab_escrow::{accounts as tab_accounts, ix as tab_ix};
 use crate::cpi::{
     create_pda_account, err, is_token_2022_program, token_initialize_account3,
     token_transfer_checked, validate_transfer_mint, verify_pda, writable_data,
@@ -62,6 +65,7 @@ pub fn process_instruction(
         ix::OPEN_ANON_POOL_CHANNEL => Some(9),
         ed448_ix::REGISTER_OPERATOR_NODE_ID => Some(4),
         ed448_ix::OPEN_ED448_FRAUD_SLASH => Some(5),
+        tab_ix::OPEN_PQ_TAB => Some(tab_accounts::OPEN_SYSTEM),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -104,6 +108,10 @@ pub fn process_instruction(
         ed448_ix::OPEN_ED448_FRAUD_SLASH => ed448_slash::open_fraud(program_id, accounts, body),
         ed448_ix::STEP_ED448_FRAUD_SLASH => ed448_slash::step(program_id, accounts, body),
         ed448_ix::FINALIZE_ED448_FRAUD_SLASH => ed448_slash::finalize(program_id, accounts, body),
+        tab_ix::OPEN_PQ_TAB => pq_tab::open(program_id, accounts, body),
+        tab_ix::CLAIM_PQ_TAB_TICKS => pq_tab::claim(program_id, accounts, body),
+        tab_ix::INITIATE_TAB_EXPIRY => pq_tab::initiate_expiry(program_id, accounts, body),
+        tab_ix::FINALIZE_TAB_EXPIRY => pq_tab::finalize_expiry(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }
@@ -407,13 +415,7 @@ fn handle_register_model(
     if accounts[0].address().as_array() != &cfg.authority {
         return Err(err(DreggError::Unauthorized));
     }
-    let k_valid = |k: u32| -> bool {
-        if is_stream_model {
-            k > 0 && k % (TILE as u32) == 0 && (k as usize) <= COL_DISPUTE_MAX_K
-        } else {
-            court_width(k)
-        }
-    };
+    let k_valid = dispute58_width;
     let dims_valid = if args.num_layers == 1 {
         k_valid(args.dim_k)
             && args.dim_n > 0
@@ -535,7 +537,7 @@ fn handle_dispute_winning_tile(
             let m_idx = u32::from_le_bytes(tail[0..4].try_into().unwrap());
             let dk = u32::from_le_bytes(tail[4..8].try_into().unwrap());
             let dn = u32::from_le_bytes(tail[8..12].try_into().unwrap());
-            if !court_width(dk) || dn == 0 || dn % (TILE as u32) != 0 || (dn as usize) > COL_DISPUTE_MAX_N {
+            if !dispute58_width(dk) || dn == 0 || dn % (TILE as u32) != 0 || (dn as usize) > COL_DISPUTE_MAX_N {
                 return Err(err(DreggError::TileDisputeFailed));
             }
             (m_idx, dk, dn, &tail[12..])

@@ -1135,7 +1135,8 @@ namespace dpw {
 struct stream_dev {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
-    std::map<std::pair<int, int>, id<MTLComputePipelineState>> pso; // (kernel, ring degree)
+    std::map<int, id<MTLLibrary>> libs;                               // compiled Metal library per ring degree
+    std::map<std::pair<int, int>, id<MTLComputePipelineState>> pso;   // (kernel, ring degree)
 };
 
 struct stream_buf {
@@ -1198,15 +1199,22 @@ static id<MTLComputePipelineState> stream_pso(stream_dev * d, stream_kernel k, i
     if (it != d->pso.end()) return it->second;
     static NSString * const names[SK_COUNT] = {@"stream_aux_col", @"stream_aux_dft", @"stream_aux_out", @"stream_scan"};
     const int n = ring_n ? ring_n : 256;
-    int logn = 0;
-    while ((1 << logn) < n) ++logn;
-    NSError * e = nil;
-    MTLCompileOptions * opt = [MTLCompileOptions new];
-    opt.preprocessorMacros = @{@"DPW_N" : @(n), @"DPW_LOGN" : @(logn)};
-    id<MTLLibrary> lib = [d->dev newLibraryWithSource:[NSString stringWithUTF8String:DPW_STREAM_METAL_SRC] options:opt error:&e];
-    if (!lib) {
-        err = std::string("stream library: ") + [[e description] UTF8String];
-        return nil;
+    id<MTLLibrary> lib = nil;
+    const auto lit = d->libs.find(n);
+    if (lit != d->libs.end()) {
+        lib = lit->second;
+    } else {
+        int logn = 0;
+        while ((1 << logn) < n) ++logn;
+        NSError * e = nil;
+        MTLCompileOptions * opt = [MTLCompileOptions new];
+        opt.preprocessorMacros = @{@"DPW_N" : @(n), @"DPW_LOGN" : @(logn)};
+        lib = [d->dev newLibraryWithSource:[NSString stringWithUTF8String:DPW_STREAM_METAL_SRC] options:opt error:&e];
+        if (!lib) {
+            err = std::string("stream library: ") + [[e description] UTF8String];
+            return nil;
+        }
+        d->libs[n] = lib;
     }
     id<MTLComputePipelineState> pso = make_pso(d->dev, lib, names[k], err);
     if (!pso) return nil;
