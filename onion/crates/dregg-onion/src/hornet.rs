@@ -9,14 +9,15 @@
 //!   relay state!)**.
 //!   Optional Mode A `DRGSTMP1` [`EpochPass`] credentials are verified once during setup and
 //!   bound into the sealed forwarding segment's `[t_start, t_end)` tick cap.
-//! - **Active-Tagging-Immune Forward Onion (`AHDR_fwd = 336 B`):**
-//!   Three `112 B` slots (`92 B` wire-masked `ChaCha20-Poly1305(SV_i)` `FSHeader` + `16 B` RFC 8439
-//!   Poly1305 tag `tau_i` + `4 B` authenticated flags). Each hop derives independent forward/backward
-//!   keys `(k_fwd_i, k_bwd_i)`, chains an unlinkable IV `iv_{i+1} = BLAKE3_keyed(k_fwd_i, "IV" || iv_i)[..12]`,
-//!   unmasks `FS_i` against `(dir, tick_id, cohort_id, iv_i)` so wire header bytes never repeat across ticks,
-//!   deduplicates on per-tick PRF tokens `BLAKE3_keyed(k_dir_i, "DRGHOR02/TICK_TOKEN" || dir || tick_id)[..16]`,
-//!   and appends backward-precomputed deterministic padding
-//!   `pad_i = BLAKE3_XOF(k_fwd_i, "PAD112" || tick_id || iv_i)[..112]`.
+//! - **Active-Tagging-Immune Forward Onion (`AHDR_fwd = 504 B`):**
+//!   Three `168 B` slots (`148 B` per-tick ephemeral Decaf448 re-sealed `FS_wire` wrapping a `76 B`
+//!   `ChaCha20-Poly1305(SV_i)` `FSHeader` + `16 B` RFC 8439 Poly1305 tag `tau_i` + `4 B`
+//!   authenticated flags). Each hop derives independent forward/backward keys `(k_fwd_i, k_bwd_i)`,
+//!   chains an unlinkable IV `iv_{i+1} = BLAKE3_keyed(k_fwd_i, "IV" || iv_i)[..12]`, unwraps its
+//!   ephemeral Decaf448 `FS_wire` via `relay_sk_i * E_{i,tick}` (DDH-indistinguishable on every link
+//!   and every tick with `0 B` per-flow relay state), deduplicates on per-tick PRF tokens
+//!   `BLAKE3_keyed(k_dir_i, "DRGHOR02/TICK_TOKEN" || dir || tick_id)[..16]`, and appends
+//!   backward-precomputed deterministic padding `pad_i = BLAKE3_XOF(k_fwd_i, "PADFWD" || tick_id || iv_i)[..168]`.
 //!   Any 1-bit tamper in the header, flags, or payload is rejected at the next honest hop with
 //!   forgery probability `2^{-128}` *before* burning the slot's per-tick deduplication entry.
 //! - **End-to-End Worker Payload Encryption (`WORKER_E2E_OVERHEAD = 28 B`):**
@@ -30,13 +31,13 @@
 //!   observe which circuit's decrypted exit key disappears on a dropped tick. Single-tick circuits
 //!   (`t_end = t_start + 1`) or multi-circuit erasure coding (`coded`) are required if active `(R_1, R_3)`
 //!   drop correlation must be prevented.
-//! - **Return Onion (`SURB-AHDR = 336 B`):**
-//!   Three `112 B` slots (`92 B` `FSHeader^{bwd}` + `16 B` header MAC `beta_i` + `4 B` flags)
-//!   carrying an end-to-end `ChaCha20-Poly1305` sealed worker reply back through
-//!   `R_3 -> R_2 -> R_1 -> Client`. `beta_i = BLAKE3_keyed(k_i, "DRGHOR02/BMAC" || tick_id || iv_i ||
+//! - **Return Onion (`SURB-AHDR = 504 B`):**
+//!   Three `168 B` slots (`148 B` ephemeral Decaf448 re-sealed `FS_wire^{bwd}` + `16 B` header MAC
+//!   `beta_i` + `4 B` flags) carrying an end-to-end `ChaCha20-Poly1305` sealed worker reply back
+//!   through `R_3 -> R_2 -> R_1 -> Client`. `beta_i = BLAKE3_keyed(k_i, "DRGHOR02/BMAC" || tick_id || iv_i ||
 //!   flags_i || rest_i)[..16]` covers the hop's flags and every remaining (still layered) slot, and
 //!   the client precomputes it Sphinx-style over the deterministic return padding
-//!   `BLAKE3_XOF(k_i, "BPAD" || tick_id || iv_i)[..112]`. A worker or relay that flips any header
+//!   `BLAKE3_XOF(k_i, "BPAD" || tick_id || iv_i)[..168]`. A worker or relay that flips any header
 //!   bit destined for a later hop is therefore rejected at the next honest hop, before that hop's
 //!   per-tick dedup entry is burned; the reply body itself is authenticated end to end.
 
@@ -62,25 +63,28 @@ pub const PROTOCOL_TAG: &[u8] = b"DRGHOR02";
 pub const ALPHA_LEN: usize = DECAF448_LEN;
 /// Fixed number of onion relay hops (`R_1 -> R_2 -> R_3`).
 pub const HOPS: usize = 3;
-/// Plaintext forwarding segment size (`64 B`).
-pub const FS_PT_LEN: usize = 64;
-/// Sealed `FSHeader` size: `12 B` nonce + `64 B` ciphertext + `16 B` Poly1305 tag = `92 B`.
+/// Plaintext forwarding segment size (`48 B`: `k_dir[32] || cohort_id[4] || t_start[4] || t_end[4] || next_hop_id[4]`).
+pub const FS_PT_LEN: usize = 48;
+/// Setup-minted `SV_i`-authenticated `FSHeader` size: `12 B` nonce + `48 B` ciphertext + `16 B` Poly1305 tag = `76 B`.
 pub const FS_SEALED_LEN: usize = 12 + FS_PT_LEN + 16;
-/// Forward `AHDR` slot size: `92 B` `FSHeader` + `16 B` Poly1305 tag `tau_i` + `4 B` flags = `112 B`.
-pub const FWD_SLOT_LEN: usize = 112;
-/// Total forward `AHDR_fwd` size: `3 * 112 B = 336 B`.
+/// Wire `FS_i` size freshly re-sealed per tick / SURB under ephemeral Decaf448 DH to `relay_pk_i`:
+/// `56 B` ephemeral point `E_{i,tick}` + `76 B` `ChaCha20-Poly1305` ciphertext + `16 B` tag = `148 B`.
+pub const FS_WIRE_LEN: usize = DECAF448_LEN + FS_SEALED_LEN + 16;
+/// Forward `AHDR` slot size: `148 B` `FS_wire` + `16 B` Poly1305 tag `tau_i` + `4 B` flags = `168 B`.
+pub const FWD_SLOT_LEN: usize = FS_WIRE_LEN + 16 + 4;
+/// Total forward `AHDR_fwd` size: `3 * 168 B = 504 B`.
 pub const FWD_AHDR_LEN: usize = HOPS * FWD_SLOT_LEN;
 /// Backward `SURB-AHDR` header MAC length (`16 B`).
 pub const BWD_MAC_LEN: usize = 16;
-/// Backward `SURB-AHDR` slot size: `92 B` `FSHeader` + `16 B` header MAC + `4 B` flags = `112 B`.
-pub const BWD_SLOT_LEN: usize = FS_SEALED_LEN + BWD_MAC_LEN + 4;
-/// Total backward `SURB-AHDR` size: `3 * 112 B = 336 B`.
+/// Backward `SURB-AHDR` slot size: `148 B` `FS_wire` + `16 B` header MAC + `4 B` flags = `168 B`.
+pub const BWD_SLOT_LEN: usize = FS_WIRE_LEN + BWD_MAC_LEN + 4;
+/// Total backward `SURB-AHDR` size: `3 * 168 B = 504 B`.
 pub const BWD_AHDR_LEN: usize = HOPS * BWD_SLOT_LEN;
-/// Wire header length of [`ForwardPacket`]: `tick_id(8) + cohort_id(4) + iv(12) + ahdr(336) = 360 B`.
+/// Wire header length of [`ForwardPacket`]: `tick_id(8) + cohort_id(4) + iv(12) + ahdr(504) = 528 B`.
 pub const FWD_WIRE_HDR_LEN: usize = 8 + 4 + 12 + FWD_AHDR_LEN;
-/// Wire header length of [`BackwardPacket`]: `tick_id(8) + cohort_id(4) + iv(12) + ahdr(336) = 360 B`.
+/// Wire header length of [`BackwardPacket`]: `tick_id(8) + cohort_id(4) + iv(12) + ahdr(504) = 528 B`.
 pub const BWD_WIRE_HDR_LEN: usize = 8 + 4 + 12 + BWD_AHDR_LEN;
-/// Wire size of an embedded [`SurbEnvelope`]: `336 B` `SURB-AHDR` + `12 B` `iv_2` + `32 B` E2E reply key = `380 B`.
+/// Wire size of an embedded [`SurbEnvelope`]: `504 B` `SURB-AHDR` + `12 B` `iv_2` + `32 B` E2E reply key = `548 B`.
 pub const SURB_ENVELOPE_LEN: usize = BWD_AHDR_LEN + 12 + 32;
 /// End-to-end reply AEAD tag overhead (`16 B` Poly1305 tag; nonce derived from `(tick_id, surb_iv)`).
 pub const SURB_E2E_TAG_LEN: usize = 16;
@@ -93,8 +97,11 @@ pub const WORKER_E2E_OVERHEAD: usize = WORKER_E2E_NONCE_LEN + WORKER_E2E_TAG_LEN
 /// Stateless multi-client anonymous sealed-box forward payload overhead:
 /// `56 B` ephemeral Decaf448 point + `16 B` Poly1305 tag = `72 B`.
 pub const WORKER_SEALED_OVERHEAD: usize = DECAF448_LEN + WORKER_E2E_TAG_LEN;
-/// Length of an encrypted `(fs_fwd || fs_bwd)` 1-RTT Sphinx setup reply: `12 + 184 + 16 = 212 B`.
+/// Length of an encrypted `(fs_fwd || fs_bwd)` 1-RTT Sphinx setup reply: `12 + 152 + 16 = 180 B`.
 pub const SETUP_REPLY_SEALED_LEN: usize = 12 + 2 * FS_SEALED_LEN + 16;
+/// Default maximum lead ticks a circuit's `t_start` may claim ahead of a relay's `current_tick`
+/// during Sphinx setup (`t_start in [current_tick, current_tick + max_epoch_lead]`).
+pub const DEFAULT_MAX_EPOCH_LEAD: u32 = 256;
 /// Plaintext [`SetupMeta`] byte length (`20 B`).
 const SETUP_META_LEN: usize = 20;
 
@@ -108,6 +115,7 @@ pub enum HornetError {
     SetupMetaAuthFailed,
     SetupReplyAuthFailed,
     InvalidTickRange { t_start: u32, t_end: u32 },
+    StartTickOutOfBounds { t_start: u32, current_tick: u64, max_epoch_lead: u32 },
     MissingEpochPass,
     Stamp(StampError),
     FsLengthMismatch,
@@ -271,6 +279,10 @@ pub struct RelayNode {
     sv_current: [u8; 32],
     /// Previous epoch local secret key `SV_{e-1}` accepted during epoch rollover grace.
     sv_prev: [u8; 32],
+    /// Relay-local current conveyor tick used to bound `SetupMeta::t_start` at Sphinx setup.
+    current_tick: u64,
+    /// Maximum allowed lead ticks above `current_tick` for `SetupMeta::t_start`.
+    max_epoch_lead: u32,
 }
 
 impl Drop for RelayNode {
@@ -320,6 +332,8 @@ impl RelayNode {
             pk,
             sv_current,
             sv_prev,
+            current_tick: 0,
+            max_epoch_lead: DEFAULT_MAX_EPOCH_LEAD,
         }
     }
 
@@ -359,6 +373,8 @@ impl RelayNode {
             pk,
             sv_current,
             sv_prev,
+            current_tick: 0,
+            max_epoch_lead: DEFAULT_MAX_EPOCH_LEAD,
         }
     }
 
@@ -397,7 +413,35 @@ impl RelayNode {
             pk,
             sv_current,
             sv_prev,
+            current_tick: 0,
+            max_epoch_lead: DEFAULT_MAX_EPOCH_LEAD,
         })
+    }
+
+    /// Configure the relay's current tick and maximum `t_start` setup lead window
+    /// (`t_start in [current_tick, current_tick + max_epoch_lead]`).
+    pub fn with_setup_tick_bounds(mut self, current_tick: u64, max_epoch_lead: u32) -> Self {
+        self.current_tick = current_tick;
+        self.max_epoch_lead = max_epoch_lead;
+        self
+    }
+
+    /// Advance or update the relay's local current tick for Sphinx setup `t_start` enforcement.
+    pub fn set_current_tick(&mut self, current_tick: u64) {
+        self.current_tick = current_tick;
+    }
+
+    /// Configure the maximum `t_start` lead ticks ahead of `current_tick` accepted at setup.
+    pub fn set_max_epoch_lead(&mut self, max_epoch_lead: u32) {
+        self.max_epoch_lead = max_epoch_lead;
+    }
+
+    pub fn current_tick(&self) -> u64 {
+        self.current_tick
+    }
+
+    pub fn max_epoch_lead(&self) -> u32 {
+        self.max_epoch_lead
     }
 
     /// Sign this relay's `Decaf448` Sphinx public key under its Ed448 identity key so clients
@@ -465,6 +509,43 @@ impl RelayNode {
             }
         }
         Err(HornetError::FsAuthFailed)
+    }
+
+    /// Statelessly unwrap an ephemeral Decaf448 wire-sealed `FS_wire` (`E_{i,tick} || AEAD(fs_sealed)`)
+    /// via `relay_sk_i * E_{i,tick}` and authenticate the inner `SV_i`-sealed `FSHeader`.
+    fn open_fs_wire(
+        &self,
+        wire_fs: &[u8],
+        dir: u8,
+        tick_id: u64,
+        cohort_id: u32,
+        iv: &[u8; 12],
+    ) -> Result<FsPlain, HornetError> {
+        if wire_fs.len() != FS_WIRE_LEN {
+            return Err(HornetError::FsLengthMismatch);
+        }
+        let mut ephem_pk = [0u8; DECAF448_LEN];
+        ephem_pk.copy_from_slice(&wire_fs[..DECAF448_LEN]);
+        let ephem_pt = CompressedDecaf448(ephem_pk)
+            .decompress()
+            .ok_or(HornetError::FsAuthFailed)?;
+        if ephem_pt.is_identity() {
+            return Err(HornetError::FsAuthFailed);
+        }
+        let mut shared = ephem_pt.scalar_mul(&self.sk).compress().0;
+        let relay_pk_bytes = self.pk.compress().0;
+        let key = fs_wire_key(&shared, &ephem_pk, &relay_pk_bytes, dir, tick_id, cohort_id, iv);
+        shared.zeroize();
+        let aad = fs_wire_aad(dir, tick_id, cohort_id, iv, &ephem_pk, &relay_pk_bytes);
+        let cipher = ChaCha20Poly1305::new((&*key).into());
+        let nonce = [0u8; 12];
+        let mut sealed = Zeroizing::new([0u8; FS_SEALED_LEN]);
+        sealed.copy_from_slice(&wire_fs[DECAF448_LEN..DECAF448_LEN + FS_SEALED_LEN]);
+        let tag = Tag::from_slice(&wire_fs[DECAF448_LEN + FS_SEALED_LEN..]);
+        cipher
+            .decrypt_in_place_detached((&nonce).into(), &aad, &mut *sealed, tag)
+            .map_err(|_| HornetError::FsAuthFailed)?;
+        self.open_fs(&*sealed, dir)
     }
 
     /// Process 1 hop of the 3-hop Decaf448 Sphinx setup packet without an EpochPass.
@@ -539,6 +620,14 @@ impl RelayNode {
                 t_end: meta.t_end,
             });
         }
+        let max_start = self.current_tick.saturating_add(self.max_epoch_lead as u64);
+        if (meta.t_start as u64) < self.current_tick || (meta.t_start as u64) > max_start {
+            return Err(HornetError::StartTickOutOfBounds {
+                t_start: meta.t_start,
+                current_tick: self.current_tick,
+                max_epoch_lead: self.max_epoch_lead,
+            });
+        }
         if let Some(v) = verifier {
             let pass = EpochPass::from_bytes(&pt[SETUP_META_LEN..])?;
             v.verify_and_spend_epoch_pass(&pass, meta.t_end - meta.t_start)?;
@@ -547,18 +636,13 @@ impl RelayNode {
         let blind = derive_blind_scalar(alpha_bytes, &shared);
         let next_alpha = alpha.scalar_mul(&blind).compress().0;
 
-        // Derive independent forward and backward hop keys and per-direction salts so `fs_fwd`
-        // and `fs_bwd` share neither keys nor static slot identifiers.
+        // Derive independent forward and backward hop keys so `fs_fwd` and `fs_bwd` share neither
+        // keys nor per-tick dedup tokens.
         let k_fwd = Zeroizing::new(derive_hop_fwd_key(&k_i));
         let k_bwd = Zeroizing::new(derive_hop_bwd_key(&k_i));
-        let mut fs_salt_fwd = [0u8; 16];
-        let mut fs_salt_bwd = [0u8; 16];
-        OsRng.fill_bytes(&mut fs_salt_fwd);
-        OsRng.fill_bytes(&mut fs_salt_bwd);
 
         let fs_fwd = FsPlain {
             k_i: *k_fwd,
-            fs_salt: fs_salt_fwd,
             cohort_id: meta.cohort_id,
             t_start: meta.t_start,
             t_end: meta.t_end,
@@ -566,7 +650,6 @@ impl RelayNode {
         };
         let fs_bwd = FsPlain {
             k_i: *k_bwd,
-            fs_salt: fs_salt_bwd,
             cohort_id: meta.cohort_id,
             t_start: meta.t_start,
             t_end: meta.t_end,
@@ -649,10 +732,13 @@ impl RelayNode {
         tick_seen: Option<&mut TickDedupSet>,
         work: &mut Vec<u8>,
     ) -> Result<(u32, [u8; 16]), HornetError> {
-        let mut raw_fs = [0u8; FS_SEALED_LEN];
-        raw_fs.copy_from_slice(&pkt.ahdr[..FS_SEALED_LEN]);
-        let unmasked_fs = mask_fs_wire(&raw_fs, 0, pkt.tick_id, pkt.cohort_id, &pkt.iv);
-        let fs = self.open_fs(&unmasked_fs, 0)?;
+        let fs = self.open_fs_wire(
+            &pkt.ahdr[..FS_WIRE_LEN],
+            0,
+            pkt.tick_id,
+            pkt.cohort_id,
+            &pkt.iv,
+        )?;
         if pkt.cohort_id != fs.cohort_id {
             return Err(HornetError::CohortMismatch {
                 have: pkt.cohort_id,
@@ -674,13 +760,13 @@ impl RelayNode {
         }
 
         let mut tag_bytes = [0u8; 16];
-        tag_bytes.copy_from_slice(&pkt.ahdr[FS_SEALED_LEN..FS_SEALED_LEN + 16]);
+        tag_bytes.copy_from_slice(&pkt.ahdr[FS_WIRE_LEN..FS_WIRE_LEN + 16]);
         let mut flags = [0u8; 4];
-        flags.copy_from_slice(&pkt.ahdr[FS_SEALED_LEN + 16..FWD_SLOT_LEN]);
+        flags.copy_from_slice(&pkt.ahdr[FS_WIRE_LEN + 16..FWD_SLOT_LEN]);
         let nonce = fwd_nonce(pkt.tick_id, &pkt.iv);
         let aad = packet_aad(0, pkt.tick_id, pkt.cohort_id, flags);
 
-        let rest_len = FWD_AHDR_LEN - FWD_SLOT_LEN; // 224 B
+        let rest_len = FWD_AHDR_LEN - FWD_SLOT_LEN;
         work.clear();
         work.extend_from_slice(&pkt.ahdr[FWD_SLOT_LEN..]);
         work.extend_from_slice(&pkt.payload);
@@ -702,7 +788,7 @@ impl RelayNode {
             }
         }
 
-        let pad = prg_pad_112(&fs.k_i, pkt.tick_id, &pkt.iv);
+        let pad = prg_pad_fwd(&fs.k_i, pkt.tick_id, &pkt.iv);
         pkt.ahdr[..rest_len].copy_from_slice(&work[..rest_len]);
         pkt.ahdr[rest_len..].copy_from_slice(&pad);
         pkt.payload.copy_from_slice(&work[rest_len..]);
@@ -738,10 +824,13 @@ impl RelayNode {
         pkt: &mut BackwardPacket,
         tick_seen: Option<&mut TickDedupSet>,
     ) -> Result<u32, HornetError> {
-        let mut raw_fs = [0u8; FS_SEALED_LEN];
-        raw_fs.copy_from_slice(&pkt.ahdr[..FS_SEALED_LEN]);
-        let unmasked_fs = mask_fs_wire(&raw_fs, 1, pkt.tick_id, pkt.cohort_id, &pkt.iv);
-        let fs = self.open_fs(&unmasked_fs, 1)?;
+        let fs = self.open_fs_wire(
+            &pkt.ahdr[..FS_WIRE_LEN],
+            1,
+            pkt.tick_id,
+            pkt.cohort_id,
+            &pkt.iv,
+        )?;
         if pkt.cohort_id != fs.cohort_id {
             return Err(HornetError::CohortMismatch {
                 have: pkt.cohort_id,
@@ -763,9 +852,9 @@ impl RelayNode {
         }
         // Header MAC over this hop's flags and every remaining layered slot: a tag planted by the
         // worker or an earlier relay for a later hop dies here, before the dedup slot is burned.
-        let want = bwd_header_mac(&fs.k_i, pkt.tick_id, &pkt.iv, &pkt.ahdr[FS_SEALED_LEN + BWD_MAC_LEN..]);
+        let want = bwd_header_mac(&fs.k_i, pkt.tick_id, &pkt.iv, &pkt.ahdr[FS_WIRE_LEN + BWD_MAC_LEN..]);
         let mut diff = 0u8;
-        for (a, b) in want.iter().zip(&pkt.ahdr[FS_SEALED_LEN..FS_SEALED_LEN + BWD_MAC_LEN]) {
+        for (a, b) in want.iter().zip(&pkt.ahdr[FS_WIRE_LEN..FS_WIRE_LEN + BWD_MAC_LEN]) {
             diff |= a ^ b;
         }
         if diff != 0 {
@@ -781,7 +870,7 @@ impl RelayNode {
         cipher.apply_keystream(&mut pkt.ahdr[BWD_SLOT_LEN..]);
         cipher.apply_keystream(&mut pkt.payload);
 
-        let rest_len = BWD_AHDR_LEN - BWD_SLOT_LEN; // 224 B
+        let rest_len = BWD_AHDR_LEN - BWD_SLOT_LEN;
         pkt.ahdr.copy_within(BWD_SLOT_LEN.., 0);
         let pad = prg_pad_bwd(&fs.k_i, pkt.tick_id, &pkt.iv);
         pkt.ahdr[rest_len..].copy_from_slice(&pad);
@@ -801,7 +890,6 @@ pub struct SphinxHopOutput {
 #[derive(Clone, Debug)]
 struct FsPlain {
     k_i: [u8; 32],
-    fs_salt: [u8; 16],
     cohort_id: u32,
     t_start: u32,
     t_end: u32,
@@ -818,26 +906,22 @@ impl FsPlain {
     fn encode(&self) -> [u8; FS_PT_LEN] {
         let mut b = [0u8; FS_PT_LEN];
         b[0..32].copy_from_slice(&self.k_i);
-        b[32..48].copy_from_slice(&self.fs_salt);
-        b[48..52].copy_from_slice(&self.cohort_id.to_le_bytes());
-        b[52..56].copy_from_slice(&self.t_start.to_le_bytes());
-        b[56..60].copy_from_slice(&self.t_end.to_le_bytes());
-        b[60..64].copy_from_slice(&self.next_hop_id.to_le_bytes());
+        b[32..36].copy_from_slice(&self.cohort_id.to_le_bytes());
+        b[36..40].copy_from_slice(&self.t_start.to_le_bytes());
+        b[40..44].copy_from_slice(&self.t_end.to_le_bytes());
+        b[44..48].copy_from_slice(&self.next_hop_id.to_le_bytes());
         b
     }
 
     fn decode(b: &[u8; FS_PT_LEN]) -> Self {
         let mut k_i = [0u8; 32];
         k_i.copy_from_slice(&b[0..32]);
-        let mut fs_salt = [0u8; 16];
-        fs_salt.copy_from_slice(&b[32..48]);
         Self {
             k_i,
-            fs_salt,
-            cohort_id: u32::from_le_bytes([b[48], b[49], b[50], b[51]]),
-            t_start: u32::from_le_bytes([b[52], b[53], b[54], b[55]]),
-            t_end: u32::from_le_bytes([b[56], b[57], b[58], b[59]]),
-            next_hop_id: u32::from_le_bytes([b[60], b[61], b[62], b[63]]),
+            cohort_id: u32::from_le_bytes([b[32], b[33], b[34], b[35]]),
+            t_start: u32::from_le_bytes([b[36], b[37], b[38], b[39]]),
+            t_end: u32::from_le_bytes([b[40], b[41], b[42], b[43]]),
+            next_hop_id: u32::from_le_bytes([b[44], b[45], b[46], b[47]]),
         }
     }
 }
@@ -923,10 +1007,12 @@ impl ForwardPacket {
     }
 
     /// Fallible version of [`Self::build_exit_cover`] returning `Err(HornetError::CryptoError)`
-    /// without panicking if AEAD sealing fails.
+    /// without panicking if AEAD sealing fails. Freshly re-seals `fs_cover` under a CSPRNG
+    /// ephemeral Decaf448 scalar to `r3_pk` so cover packets on `R_2 -> R_3` are DDH-unlinkable.
     pub fn try_build_exit_cover(
         tick_id: u64,
         cohort_id: u32,
+        r3_pk: &Decaf448Point,
         k_cover: &[u8; 32],
         fs_cover: &[u8; FS_SEALED_LEN],
         cover_payload: &[u8],
@@ -937,7 +1023,7 @@ impl ForwardPacket {
         let flags = [0u8; 4];
         let aad = packet_aad(0, tick_id, cohort_id, flags);
 
-        let rest_len = FWD_AHDR_LEN - FWD_SLOT_LEN; // 224 B
+        let rest_len = FWD_AHDR_LEN - FWD_SLOT_LEN;
         let mut work = vec![0u8; rest_len + cover_payload.len()];
         OsRng.fill_bytes(&mut work[..rest_len]);
         work[rest_len..].copy_from_slice(cover_payload);
@@ -947,11 +1033,11 @@ impl ForwardPacket {
             .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut work)
             .map_err(|_| HornetError::CryptoError)?;
 
-        let masked_fs = mask_fs_wire(fs_cover, 0, tick_id, cohort_id, &iv);
+        let wire_fs = seal_fs_wire(r3_pk, fs_cover, 0, tick_id, cohort_id, &iv)?;
         let mut ahdr = [0u8; FWD_AHDR_LEN];
-        ahdr[..FS_SEALED_LEN].copy_from_slice(&masked_fs);
-        ahdr[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tag.as_slice());
-        ahdr[FS_SEALED_LEN + 16..FWD_SLOT_LEN].copy_from_slice(&flags);
+        ahdr[..FS_WIRE_LEN].copy_from_slice(&wire_fs);
+        ahdr[FS_WIRE_LEN..FS_WIRE_LEN + 16].copy_from_slice(tag.as_slice());
+        ahdr[FS_WIRE_LEN + 16..FWD_SLOT_LEN].copy_from_slice(&flags);
         ahdr[FWD_SLOT_LEN..].copy_from_slice(&work[..rest_len]);
 
         Ok(Self {
@@ -969,11 +1055,12 @@ impl ForwardPacket {
     pub fn build_exit_cover(
         tick_id: u64,
         cohort_id: u32,
+        r3_pk: &Decaf448Point,
         k_cover: &[u8; 32],
         fs_cover: &[u8; FS_SEALED_LEN],
         cover_payload: &[u8],
     ) -> Self {
-        Self::try_build_exit_cover(tick_id, cohort_id, k_cover, fs_cover, cover_payload)
+        Self::try_build_exit_cover(tick_id, cohort_id, r3_pk, k_cover, fs_cover, cover_payload)
             .expect("enc exit cover")
     }
 }
@@ -1150,6 +1237,7 @@ pub struct PendingSphinxSetup {
     pub t_end: u32,
     pub relay_ids: [u32; HOPS],
     pub relay_operators: [OperatorId; HOPS],
+    pub relay_pks: [Decaf448Point; HOPS],
     pub alpha_0: [u8; ALPHA_LEN],
     pub enc_metas: [Vec<u8>; HOPS],
     keys: [[u8; 32]; HOPS],
@@ -1204,6 +1292,7 @@ impl PendingSphinxSetup {
             t_end: self.t_end,
             relay_ids: self.relay_ids,
             relay_operators: self.relay_operators,
+            relay_pks: self.relay_pks,
             keys_fwd,
             keys_bwd,
             fs_fwd,
@@ -1235,6 +1324,8 @@ pub struct ClientCircuit {
     pub relay_ids: [u32; HOPS],
     /// `[R_1, R_2, R_3]` authenticated `OperatorId`s bound into this circuit.
     pub relay_operators: [OperatorId; HOPS],
+    /// `[R_1, R_2, R_3]` static Decaf448 public keys used to freshly re-seal each hop's `FS_wire` per tick.
+    pub relay_pks: [Decaf448Point; HOPS],
     keys_fwd: [[u8; 32]; HOPS],
     keys_bwd: [[u8; 32]; HOPS],
     pub fs_fwd: [[u8; FS_SEALED_LEN]; HOPS],
@@ -1397,6 +1488,7 @@ impl ClientCircuit {
             t_end,
             relay_ids,
             relay_operators,
+            relay_pks: *relay_pks,
             alpha_0,
             enc_metas,
             keys,
@@ -1592,6 +1684,9 @@ impl ClientCircuit {
     /// MUST encrypt `payload_final` end-to-end under `worker_key` (via [`Self::build_forward_e2e`],
     /// [`crate::conveyor::EpochLockedPacer`], or [`crate::coded::CodedMultiCircuitConveyor`]).
     pub fn build_forward(&self, tick_id: u64, payload_final: &[u8]) -> ForwardPacket {
+        const S: usize = FWD_SLOT_LEN;
+        const REST: usize = FWD_AHDR_LEN - FWD_SLOT_LEN;
+
         let mut iv_0 = [0u8; 12];
         OsRng.fill_bytes(&mut iv_0);
         let iv_1 = derive_next_iv(&self.keys_fwd[0], &iv_0);
@@ -1603,60 +1698,84 @@ impl ClientCircuit {
         let flags = [0u8; 4];
         let aad = packet_aad(0, tick_id, self.cohort_id, flags);
 
-        let pad_0 = prg_pad_112(&self.keys_fwd[0], tick_id, &iv_0);
-        let pad_1 = prg_pad_112(&self.keys_fwd[1], tick_id, &iv_1);
+        let pad_0 = prg_pad_fwd(&self.keys_fwd[0], tick_id, &iv_0);
+        let pad_1 = prg_pad_fwd(&self.keys_fwd[1], tick_id, &iv_1);
 
         let mut pad_0_dec = pad_0;
-        chacha_aead_ks(&self.keys_fwd[1], &n1, 112, &mut pad_0_dec);
+        chacha_aead_ks(&self.keys_fwd[1], &n1, S as u32, &mut pad_0_dec);
 
         // Single-allocation in-place 3-layer AEAD onion build (eliminates 3 extra heap allocs & copies).
-        let mut buf = Vec::with_capacity(224 + payload_final.len());
+        let mut buf = Vec::with_capacity(REST + payload_final.len());
         let mut p0_pre = pad_0_dec;
         chacha_aead_ks(&self.keys_fwd[2], &n2, 0, &mut p0_pre);
         let mut p1_pre = pad_1;
-        chacha_aead_ks(&self.keys_fwd[2], &n2, 112, &mut p1_pre);
+        chacha_aead_ks(&self.keys_fwd[2], &n2, S as u32, &mut p1_pre);
         buf.extend_from_slice(&p0_pre);
         buf.extend_from_slice(&p1_pre);
         buf.extend_from_slice(payload_final);
 
-        // Layer 2 (R_3): encrypts [p0_pre || p1_pre || payload_final] -> buf[224..] is now ct_2.
+        // Layer 2 (R_3): encrypts [p0_pre || p1_pre || payload_final] -> buf[REST..] is now ct_2.
         let c2 = ChaCha20Poly1305::new((&self.keys_fwd[2]).into());
         let tau_2 = c2
             .encrypt_in_place_detached(Nonce::from_slice(&n2), &aad, &mut buf)
             .expect("enc L2");
 
-        // Layer 1 (R_2): overwrite header slots with [masked(fs_2) || tau_2 || flags || pad_0_dec].
-        let masked_fs2 = mask_fs_wire(&self.fs_fwd[2], 0, tick_id, self.cohort_id, &iv_2);
-        buf[..FS_SEALED_LEN].copy_from_slice(&masked_fs2);
-        buf[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_2.as_slice());
-        buf[FS_SEALED_LEN + 16..112].copy_from_slice(&flags);
-        buf[112..224].copy_from_slice(&pad_0_dec);
+        // Layer 1 (R_2): overwrite header slots with [seal_fs_wire(fs_2) || tau_2 || flags || pad_0_dec].
+        let wire_fs2 = seal_fs_wire(
+            &self.relay_pks[2],
+            &self.fs_fwd[2],
+            0,
+            tick_id,
+            self.cohort_id,
+            &iv_2,
+        )
+        .expect("seal fwd fs2");
+        buf[..FS_WIRE_LEN].copy_from_slice(&wire_fs2);
+        buf[FS_WIRE_LEN..FS_WIRE_LEN + 16].copy_from_slice(tau_2.as_slice());
+        buf[FS_WIRE_LEN + 16..S].copy_from_slice(&flags);
+        buf[S..REST].copy_from_slice(&pad_0_dec);
 
         let c1 = ChaCha20Poly1305::new((&self.keys_fwd[1]).into());
         let tau_1 = c1
             .encrypt_in_place_detached(Nonce::from_slice(&n1), &aad, &mut buf)
             .expect("enc L1");
 
-        // Layer 0 (R_1): shift enc_slot_2 (buf[0..112]) into buf[112..224] and write masked slot_1.
-        let masked_fs1 = mask_fs_wire(&self.fs_fwd[1], 0, tick_id, self.cohort_id, &iv_1);
-        buf.copy_within(0..112, 112);
-        buf[..FS_SEALED_LEN].copy_from_slice(&masked_fs1);
-        buf[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_1.as_slice());
-        buf[FS_SEALED_LEN + 16..112].copy_from_slice(&flags);
+        // Layer 0 (R_1): shift enc_slot_2 (buf[0..S]) into buf[S..REST] and write freshly sealed slot_1.
+        let wire_fs1 = seal_fs_wire(
+            &self.relay_pks[1],
+            &self.fs_fwd[1],
+            0,
+            tick_id,
+            self.cohort_id,
+            &iv_1,
+        )
+        .expect("seal fwd fs1");
+        buf.copy_within(0..S, S);
+        buf[..FS_WIRE_LEN].copy_from_slice(&wire_fs1);
+        buf[FS_WIRE_LEN..FS_WIRE_LEN + 16].copy_from_slice(tau_1.as_slice());
+        buf[FS_WIRE_LEN + 16..S].copy_from_slice(&flags);
 
         let c0 = ChaCha20Poly1305::new((&self.keys_fwd[0]).into());
         let tau_0 = c0
             .encrypt_in_place_detached(Nonce::from_slice(&n0), &aad, &mut buf)
             .expect("enc L0");
 
-        let masked_fs0 = mask_fs_wire(&self.fs_fwd[0], 0, tick_id, self.cohort_id, &iv_0);
+        let wire_fs0 = seal_fs_wire(
+            &self.relay_pks[0],
+            &self.fs_fwd[0],
+            0,
+            tick_id,
+            self.cohort_id,
+            &iv_0,
+        )
+        .expect("seal fwd fs0");
         let mut ahdr = [0u8; FWD_AHDR_LEN];
-        ahdr[..FS_SEALED_LEN].copy_from_slice(&masked_fs0);
-        ahdr[FS_SEALED_LEN..FS_SEALED_LEN + 16].copy_from_slice(tau_0.as_slice());
-        ahdr[FS_SEALED_LEN + 16..FWD_SLOT_LEN].copy_from_slice(&flags);
-        ahdr[FWD_SLOT_LEN..].copy_from_slice(&buf[..224]);
+        ahdr[..FS_WIRE_LEN].copy_from_slice(&wire_fs0);
+        ahdr[FS_WIRE_LEN..FS_WIRE_LEN + 16].copy_from_slice(tau_0.as_slice());
+        ahdr[FS_WIRE_LEN + 16..S].copy_from_slice(&flags);
+        ahdr[S..].copy_from_slice(&buf[..REST]);
 
-        buf.copy_within(224.., 0);
+        buf.copy_within(REST.., 0);
         buf.truncate(payload_final.len());
 
         ForwardPacket {
@@ -1668,12 +1787,18 @@ impl ClientCircuit {
         }
     }
 
-    /// Build a raw `336 B` `SURB-AHDR` return onion header and its starting IV `iv_2`.
+    /// Build a raw `504 B` `SURB-AHDR` return onion header and its starting IV `iv_2`.
     pub fn build_surb(&self, tick_id: u64) -> ([u8; BWD_AHDR_LEN], [u8; 12]) {
-        build_surb_from_bwd_hops(&self.keys_bwd, &self.fs_bwd, tick_id, self.cohort_id)
+        build_surb_from_bwd_hops(
+            &self.relay_pks,
+            &self.keys_bwd,
+            &self.fs_bwd,
+            tick_id,
+            self.cohort_id,
+        )
     }
 
-    /// Build a self-contained [`SurbEnvelope`] (`380 B`) with a fresh ephemeral end-to-end
+    /// Build a self-contained [`SurbEnvelope`] (`548 B`) with a fresh ephemeral end-to-end
     /// `ChaCha20-Poly1305` reply key and return `(envelope_for_worker, local_state)`.
     pub fn build_surb_envelope(&self, tick_id: u64) -> (SurbEnvelope, SurbState) {
         let (ahdr_bwd, iv_2) = self.build_surb(tick_id);
@@ -1808,8 +1933,10 @@ pub fn derive_worker_session_key_dh(
 }
 
 /// Establish a single-hop forwarding segment at `relay` using the **standard** Decaf448 Sphinx
-/// setup RPC (`relay.process_sphinx_setup`) with uniform random `alpha` and standard `SetupMeta`,
-/// so `relay` observes zero cover-specific setup RPCs distinguishable from normal client circuits.
+/// setup RPC (`relay.process_sphinx_setup` or `relay.process_sphinx_setup_with_pass` when
+/// `pass_ctx` is provided) with uniform random `alpha` and standard `SetupMeta`, so `relay`
+/// observes zero cover-specific setup RPCs distinguishable from normal client circuits.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn setup_single_hop_sphinx(
     relay: &RelayNode,
     cohort_id: u32,
@@ -1817,6 +1944,7 @@ pub(crate) fn setup_single_hop_sphinx(
     t_end: u32,
     prev_hop_id: u32,
     next_hop_id: u32,
+    pass_ctx: Option<(&EpochPass, &mut RelayStampVerifier)>,
 ) -> Result<([u8; 32], [u8; 32], [u8; FS_SEALED_LEN], [u8; FS_SEALED_LEN]), HornetError> {
     if t_end <= t_start {
         return Err(HornetError::InvalidTickRange { t_start, t_end });
@@ -1838,7 +1966,13 @@ pub(crate) fn setup_single_hop_sphinx(
         next_hop_id,
         prev_hop_id,
     };
-    let mut pt = meta.encode().to_vec();
+    let mut pt = Vec::with_capacity(
+        SETUP_META_LEN + if pass_ctx.is_some() { EPOCH_PASS_WIRE_BYTES } else { 0 },
+    );
+    pt.extend_from_slice(&meta.encode());
+    if let Some((pass, _)) = &pass_ctx {
+        pt.extend_from_slice(&pass.to_bytes());
+    }
     let mut nonce = [0u8; 12];
     rng.fill_bytes(&mut nonce);
     let cipher = ChaCha20Poly1305::new((&*k_setup).into());
@@ -1851,7 +1985,10 @@ pub(crate) fn setup_single_hop_sphinx(
     enc_meta.extend_from_slice(&pt);
     enc_meta.extend_from_slice(tag.as_slice());
 
-    let out = relay.process_sphinx_setup(&alpha, &enc_meta)?;
+    let out = match pass_ctx {
+        Some((_, verifier)) => relay.process_sphinx_setup_with_pass(&alpha, &enc_meta, verifier)?,
+        None => relay.process_sphinx_setup(&alpha, &enc_meta)?,
+    };
     let enc = &out.encrypted_reply;
     let r_nonce = Nonce::from_slice(&enc[..12]);
     let mut reply_pt = Zeroizing::new([0u8; 2 * FS_SEALED_LEN]);
@@ -2099,29 +2236,87 @@ pub(crate) fn derive_tick_slot_token(k_dir: &[u8; 32], dir: u8, tick_id: u64) ->
     out
 }
 
-/// XOR-mask (or unmask, involution) a sealed `FSHeader` against `(dir, tick_id, cohort_id, iv)` so
-/// wire bytes in `ahdr[..FS_SEALED_LEN]` never repeat across ticks and are cryptographically bound
-/// to the packet's tick, cohort, and per-hop IV.
-#[inline]
-pub(crate) fn mask_fs_wire(
-    fs: &[u8; FS_SEALED_LEN],
+fn fs_wire_key(
+    shared: &[u8; DECAF448_LEN],
+    ephem_pk: &[u8; DECAF448_LEN],
+    relay_pk: &[u8; DECAF448_LEN],
     dir: u8,
     tick_id: u64,
     cohort_id: u32,
     iv: &[u8; 12],
-) -> [u8; FS_SEALED_LEN] {
+) -> Zeroizing<[u8; 32]> {
     let mut h = blake3::Hasher::new();
-    h.update(b"DRGHOR02/FS_WIRE_MASK/v1");
+    h.update(b"DRGHOR02/FS_WIRE_KEY/v1");
+    h.update(shared);
+    h.update(ephem_pk);
+    h.update(relay_pk);
     h.update(&[dir]);
     h.update(&tick_id.to_le_bytes());
     h.update(&cohort_id.to_le_bytes());
     h.update(iv);
-    let mut out = [0u8; FS_SEALED_LEN];
-    h.finalize_xof().fill(&mut out);
-    for (o, &b) in out.iter_mut().zip(fs.iter()) {
-        *o ^= b;
+    Zeroizing::new(*h.finalize().as_bytes())
+}
+
+fn fs_wire_aad(
+    dir: u8,
+    tick_id: u64,
+    cohort_id: u32,
+    iv: &[u8; 12],
+    ephem_pk: &[u8; DECAF448_LEN],
+    relay_pk: &[u8; DECAF448_LEN],
+) -> [u8; 23 + 1 + 8 + 4 + 12 + 2 * DECAF448_LEN] {
+    let mut aad = [0u8; 23 + 1 + 8 + 4 + 12 + 2 * DECAF448_LEN];
+    aad[..23].copy_from_slice(b"DRGHOR02/FS_WIRE_AAD/v1");
+    aad[23] = dir;
+    aad[24..32].copy_from_slice(&tick_id.to_le_bytes());
+    aad[32..36].copy_from_slice(&cohort_id.to_le_bytes());
+    aad[36..48].copy_from_slice(iv);
+    aad[48..48 + DECAF448_LEN].copy_from_slice(ephem_pk);
+    aad[48 + DECAF448_LEN..].copy_from_slice(relay_pk);
+    aad
+}
+
+/// Freshly re-seal an `SV_i`-authenticated `FSHeader` for the wire under a CSPRNG ephemeral
+/// Decaf448 scalar `r_{i,tick}` to `relay_pk`:
+/// `E_{i,tick} (56 B) || ChaCha20Poly1305_{BLAKE3(r_{i,tick} * relay_pk || hop_aad)}(fs_sealed)`.
+///
+/// Under Decaf448 DDH, every tick, cover frame, and `SurbEnvelope` emits a computationally
+/// indistinguishable wire `FS` even to an observer knowing `(dir, tick_id, cohort_id, iv, relay_pk)`,
+/// while `R_i` opens it statelessly via `relay_sk_i * E_{i,tick}`.
+#[inline]
+pub(crate) fn seal_fs_wire(
+    relay_pk: &Decaf448Point,
+    fs_sealed: &[u8; FS_SEALED_LEN],
+    dir: u8,
+    tick_id: u64,
+    cohort_id: u32,
+    iv: &[u8; 12],
+) -> Result<[u8; FS_WIRE_LEN], HornetError> {
+    if relay_pk.is_identity() {
+        return Err(HornetError::InvalidAlphaPoint);
     }
-    out
+    let mut r = Decaf448Scalar::random(&mut OsRng);
+    let ephem_pk = Decaf448Point::mul_base(&r).compress().0;
+    let mut shared = relay_pk.scalar_mul(&r).compress().0;
+    r.zeroize();
+    let relay_pk_bytes = relay_pk.compress().0;
+    let key = fs_wire_key(&shared, &ephem_pk, &relay_pk_bytes, dir, tick_id, cohort_id, iv);
+    shared.zeroize();
+    let aad = fs_wire_aad(dir, tick_id, cohort_id, iv, &ephem_pk, &relay_pk_bytes);
+    let cipher = ChaCha20Poly1305::new((&*key).into());
+    let nonce = [0u8; 12];
+    let mut out = [0u8; FS_WIRE_LEN];
+    out[..DECAF448_LEN].copy_from_slice(&ephem_pk);
+    out[DECAF448_LEN..DECAF448_LEN + FS_SEALED_LEN].copy_from_slice(fs_sealed);
+    let tag = cipher
+        .encrypt_in_place_detached(
+            (&nonce).into(),
+            &aad,
+            &mut out[DECAF448_LEN..DECAF448_LEN + FS_SEALED_LEN],
+        )
+        .map_err(|_| HornetError::CryptoError)?;
+    out[DECAF448_LEN + FS_SEALED_LEN..].copy_from_slice(tag.as_slice());
+    Ok(out)
 }
 
 fn derive_blind_scalar(alpha: &[u8; ALPHA_LEN], shared: &[u8; ALPHA_LEN]) -> Decaf448Scalar {
@@ -2144,21 +2339,23 @@ fn setup_aad(tag: &[u8; 14], relay_id: u32) -> [u8; 18] {
     out
 }
 
-/// Construct a raw `336 B` `SURB-AHDR` return header and starting IV from 3 hop backward keys
-/// and sealed `FSHeader^{bwd}` segments (shared by real circuits and cover return pools).
+/// Construct a raw `504 B` `SURB-AHDR` return header and starting IV from 3 hop relay public keys,
+/// backward keys, and `SV_i`-sealed `FSHeader^{bwd}` segments (shared by real circuits and cover
+/// return pools). Each hop's wire `FS` is freshly re-sealed under a fresh CSPRNG Decaf448 scalar.
 ///
 /// Built Sphinx-style from the last hop (`R_1`) outwards: each hop's header MAC covers exactly the
 /// bytes that hop will receive, including the deterministic `BPAD` padding appended by the hops
 /// before it.
 pub(crate) fn build_surb_from_bwd_hops(
+    relay_pks: &[Decaf448Point; HOPS],
     keys: &[[u8; 32]; HOPS],
     fs_bwd: &[[u8; FS_SEALED_LEN]; HOPS],
     tick_id: u64,
     cohort_id: u32,
 ) -> ([u8; BWD_AHDR_LEN], [u8; 12]) {
     const S: usize = BWD_SLOT_LEN;
-    const MAC_AT: usize = FS_SEALED_LEN;
-    const COVER_AT: usize = FS_SEALED_LEN + BWD_MAC_LEN;
+    const MAC_AT: usize = FS_WIRE_LEN;
+    const COVER_AT: usize = FS_WIRE_LEN + BWD_MAC_LEN;
 
     let mut iv_2 = [0u8; 12];
     OsRng.fill_bytes(&mut iv_2);
@@ -2172,10 +2369,11 @@ pub(crate) fn build_surb_from_bwd_hops(
     let pad_2 = prg_pad_bwd(&keys[2], tick_id, &iv_2);
     let pad_1 = prg_pad_bwd(&keys[1], tick_id, &iv_1);
 
-    // Header as received by R_1: [masked(fs_0) | beta_0 | flags | pad_2 ^ ks_1[S..] | pad_1].
-    let masked_fs0 = mask_fs_wire(&fs_bwd[0], 1, tick_id, cohort_id, &iv_0);
+    // Header as received by R_1: [seal_fs_wire(fs_0) | beta_0 | flags | pad_2 ^ ks_1[S..] | pad_1].
+    let wire_fs0 = seal_fs_wire(&relay_pks[0], &fs_bwd[0], 1, tick_id, cohort_id, &iv_0)
+        .expect("seal bwd fs0");
     let mut h0 = [0u8; 3 * S];
-    h0[..FS_SEALED_LEN].copy_from_slice(&masked_fs0);
+    h0[..FS_WIRE_LEN].copy_from_slice(&wire_fs0);
     for j in 0..S {
         h0[S + j] = pad_2[j] ^ ks_1[S + j];
     }
@@ -2183,10 +2381,11 @@ pub(crate) fn build_surb_from_bwd_hops(
     let beta_0 = bwd_header_mac(&keys[0], tick_id, &iv_0, &h0[COVER_AT..]);
     h0[MAC_AT..COVER_AT].copy_from_slice(&beta_0);
 
-    // Header as received by R_2: [masked(fs_1) | beta_1 | flags | slot_0 ^ ks_1[..S] | pad_2].
-    let masked_fs1 = mask_fs_wire(&fs_bwd[1], 1, tick_id, cohort_id, &iv_1);
+    // Header as received by R_2: [seal_fs_wire(fs_1) | beta_1 | flags | slot_0 ^ ks_1[..S] | pad_2].
+    let wire_fs1 = seal_fs_wire(&relay_pks[1], &fs_bwd[1], 1, tick_id, cohort_id, &iv_1)
+        .expect("seal bwd fs1");
     let mut h1 = [0u8; 3 * S];
-    h1[..FS_SEALED_LEN].copy_from_slice(&masked_fs1);
+    h1[..FS_WIRE_LEN].copy_from_slice(&wire_fs1);
     for j in 0..S {
         h1[S + j] = h0[j] ^ ks_1[j];
     }
@@ -2194,10 +2393,11 @@ pub(crate) fn build_surb_from_bwd_hops(
     let beta_1 = bwd_header_mac(&keys[1], tick_id, &iv_1, &h1[COVER_AT..]);
     h1[MAC_AT..COVER_AT].copy_from_slice(&beta_1);
 
-    // Header as received by R_3: [masked(fs_2) | beta_2 | flags | (slot_1 || slot_0 ^ ks_1[..S]) ^ ks_2].
-    let masked_fs2 = mask_fs_wire(&fs_bwd[2], 1, tick_id, cohort_id, &iv_2);
+    // Header as received by R_3: [seal_fs_wire(fs_2) | beta_2 | flags | (slot_1 || slot_0 ^ ks_1[..S]) ^ ks_2].
+    let wire_fs2 = seal_fs_wire(&relay_pks[2], &fs_bwd[2], 1, tick_id, cohort_id, &iv_2)
+        .expect("seal bwd fs2");
     let mut ahdr = [0u8; BWD_AHDR_LEN];
-    ahdr[..FS_SEALED_LEN].copy_from_slice(&masked_fs2);
+    ahdr[..FS_WIRE_LEN].copy_from_slice(&wire_fs2);
     for j in 0..2 * S {
         ahdr[S + j] = h1[j] ^ ks_2[j];
     }
@@ -2214,8 +2414,8 @@ pub(crate) fn seal_bwd_first_slot_mac(
     iv: &[u8; 12],
     ahdr: &mut [u8; BWD_AHDR_LEN],
 ) {
-    let beta = bwd_header_mac(k, tick_id, iv, &ahdr[FS_SEALED_LEN + BWD_MAC_LEN..]);
-    ahdr[FS_SEALED_LEN..FS_SEALED_LEN + BWD_MAC_LEN].copy_from_slice(&beta);
+    let beta = bwd_header_mac(k, tick_id, iv, &ahdr[FS_WIRE_LEN + BWD_MAC_LEN..]);
+    ahdr[FS_WIRE_LEN..FS_WIRE_LEN + BWD_MAC_LEN].copy_from_slice(&beta);
 }
 
 #[inline]
@@ -2232,12 +2432,13 @@ fn bwd_header_mac(k: &[u8; 32], tick_id: u64, iv: &[u8; 12], covered: &[u8]) -> 
 
 /// Construct a fresh 3-hop cover [`SurbEnvelope`] with OS-random `iv_2` and `reply_key`.
 pub(crate) fn build_surb_envelope_from_bwd_hops(
+    relay_pks: &[Decaf448Point; HOPS],
     keys: &[[u8; 32]; HOPS],
     fs_bwd: &[[u8; FS_SEALED_LEN]; HOPS],
     tick_id: u64,
     cohort_id: u32,
 ) -> SurbEnvelope {
-    let (ahdr_bwd, iv_2) = build_surb_from_bwd_hops(keys, fs_bwd, tick_id, cohort_id);
+    let (ahdr_bwd, iv_2) = build_surb_from_bwd_hops(relay_pks, keys, fs_bwd, tick_id, cohort_id);
     let mut reply_key = [0u8; 32];
     OsRng.fill_bytes(&mut reply_key);
     SurbEnvelope {
@@ -2312,9 +2513,9 @@ fn packet_aad(dir: u8, tick_id: u64, cohort_id: u32, flags: [u8; 4]) -> [u8; 17]
 }
 
 #[inline]
-fn prg_pad_112(k: &[u8; 32], tick_id: u64, iv: &[u8; 12]) -> [u8; FWD_SLOT_LEN] {
+fn prg_pad_fwd(k: &[u8; 32], tick_id: u64, iv: &[u8; 12]) -> [u8; FWD_SLOT_LEN] {
     let mut h = blake3::Hasher::new_keyed(k);
-    h.update(b"PAD112");
+    h.update(b"PADFWD");
     h.update(&tick_id.to_le_bytes());
     h.update(iv);
     let mut out = [0u8; FWD_SLOT_LEN];
@@ -2415,7 +2616,7 @@ mod tests {
 
         // 1-bit flags flip is ALSO caught by authenticated flags AAD.
         let mut flag_flip = circuit.build_forward(15, &msg);
-        flag_flip.ahdr[FS_SEALED_LEN + 16] ^= 0x80;
+        flag_flip.ahdr[FS_WIRE_LEN + 16] ^= 0x80;
         let mut seen_f = TickDedupSet::with_capacity(32);
         assert_eq!(
             relays[0].process_forward_in_place(&mut flag_flip, &mut seen_f),
@@ -2514,22 +2715,23 @@ mod tests {
     fn sphinx_setup_enforces_mode_a_epoch_passes() {
         let mint = BlindRsaMint::keygen_from_seed([0x99u8; 32]);
         let pk = mint.public_key().clone();
-        let pass_keys = TierMintKeys::single(StampTier::ConveyorEpochPass, pk.clone());
+        let pass_keys = TierMintKeys::single(StampTier::ConveyorEpochPassMedium, pk.clone());
         let relays = [RelayNode::new(1), RelayNode::new(2), RelayNode::new(3)];
         let mut v0 = RelayStampVerifier::new(1, 50, pass_keys.clone(), 64, 1024);
         let mut v1 = RelayStampVerifier::new(2, 50, pass_keys.clone(), 64, 1024);
         let mut v2 = RelayStampVerifier::new(3, 50, pass_keys.clone(), 64, 1024);
 
-        let mk_pass = |rid: u32, ticks: u32| {
-            mint.issue_epoch_pass(
-                &StampMsg::random(50, rid, StampTier::ConveyorEpochPass),
-                ticks,
-            )
+        let mk_pass = |rid: u32| {
+            mint.issue_epoch_pass(&StampMsg::random(
+                50,
+                rid,
+                StampTier::ConveyorEpochPassMedium,
+            ))
             .unwrap()
         };
-        let passes = [mk_pass(1, 256), mk_pass(2, 256), mk_pass(3, 256)];
+        let passes = [mk_pass(1), mk_pass(2), mk_pass(3)];
 
-        // Requesting 512 ticks with 256-tick pass MUST fail before burning passes!
+        // Requesting 513 ticks with a 512-tick Medium pass MUST fail before burning passes!
         assert!(matches!(
             ClientCircuit::setup_with_epoch_passes(
                 &relays,
@@ -2538,16 +2740,16 @@ mod tests {
                 999,
                 1,
                 0,
-                512,
+                513,
             ),
             Err(HornetError::Stamp(StampError::TickCapExceeded {
-                requested: 512,
-                authorized: 256
+                requested: 513,
+                authorized: 512
             }))
         ));
         assert_eq!((v0.spent_count(), v1.spent_count(), v2.spent_count()), (0, 0, 0));
 
-        // Requesting 256 ticks succeeds and spends each relay's pass exactly once.
+        // Requesting 512 ticks succeeds and spends each relay's pass exactly once.
         let circuit = ClientCircuit::setup_with_epoch_passes(
             &relays,
             &mut [&mut v0, &mut v1, &mut v2],
@@ -2555,11 +2757,11 @@ mod tests {
             999,
             1,
             0,
-            256,
+            512,
         )
         .unwrap();
         assert_eq!((v0.spent_count(), v1.spent_count(), v2.spent_count()), (1, 1, 1));
-        assert_eq!((circuit.t_start, circuit.t_end), (0, 256));
+        assert_eq!((circuit.t_start, circuit.t_end), (0, 512));
 
         // Reusing the same passes fails with DoubleSpend at R_1.
         assert_eq!(
@@ -2570,11 +2772,86 @@ mod tests {
                 999,
                 1,
                 0,
-                256,
+                512,
             )
             .err(),
             Some(HornetError::Stamp(StampError::DoubleSpend))
         );
+    }
+
+    #[test]
+    fn sphinx_setup_bounds_t_start_within_current_tick_lead_window() {
+        let mint = BlindRsaMint::keygen_from_seed([0x9Au8; 32]);
+        let pk = mint.public_key().clone();
+        let pass_keys = TierMintKeys::single(StampTier::ConveyorEpochPassShort, pk);
+        let relays = [
+            RelayNode::new(1).with_setup_tick_bounds(100, 16),
+            RelayNode::new(2).with_setup_tick_bounds(100, 16),
+            RelayNode::new(3).with_setup_tick_bounds(100, 16),
+        ];
+        let mut v0 = RelayStampVerifier::new(1, 50, pass_keys.clone(), 64, 1024);
+        let mut v1 = RelayStampVerifier::new(2, 50, pass_keys.clone(), 64, 1024);
+        let mut v2 = RelayStampVerifier::new(3, 50, pass_keys, 64, 1024);
+        let passes = [
+            mint.issue_epoch_pass(&StampMsg::random(50, 1, StampTier::ConveyorEpochPassShort))
+                .unwrap(),
+            mint.issue_epoch_pass(&StampMsg::random(50, 2, StampTier::ConveyorEpochPassShort))
+                .unwrap(),
+            mint.issue_epoch_pass(&StampMsg::random(50, 3, StampTier::ConveyorEpochPassShort))
+                .unwrap(),
+        ];
+
+        // t_start < current_tick (99 < 100) rejected without spending passes!
+        assert_eq!(
+            ClientCircuit::setup_with_epoch_passes(
+                &relays,
+                &mut [&mut v0, &mut v1, &mut v2],
+                &passes,
+                999,
+                1,
+                99,
+                130,
+            )
+            .err(),
+            Some(HornetError::StartTickOutOfBounds {
+                t_start: 99,
+                current_tick: 100,
+                max_epoch_lead: 16,
+            })
+        );
+        // t_start > current_tick + max_epoch_lead (117 > 116) rejected without spending passes!
+        assert_eq!(
+            ClientCircuit::setup_with_epoch_passes(
+                &relays,
+                &mut [&mut v0, &mut v1, &mut v2],
+                &passes,
+                999,
+                1,
+                117,
+                150,
+            )
+            .err(),
+            Some(HornetError::StartTickOutOfBounds {
+                t_start: 117,
+                current_tick: 100,
+                max_epoch_lead: 16,
+            })
+        );
+        assert_eq!((v0.spent_count(), v1.spent_count(), v2.spent_count()), (0, 0, 0));
+
+        // t_start == current_tick + max_epoch_lead (116) succeeds cleanly!
+        let circuit = ClientCircuit::setup_with_epoch_passes(
+            &relays,
+            &mut [&mut v0, &mut v1, &mut v2],
+            &passes,
+            999,
+            1,
+            116,
+            180,
+        )
+        .unwrap();
+        assert_eq!((circuit.t_start, circuit.t_end), (116, 180));
+        assert_eq!((v0.spent_count(), v1.spent_count(), v2.spent_count()), (1, 1, 1));
     }
 
     /// A worker (or the exit relay) that plants a tag in a later hop's slot of the return header
@@ -2582,7 +2859,7 @@ mod tests {
     #[test]
     fn backward_header_tag_is_rejected_at_next_relay() {
         const S: usize = BWD_SLOT_LEN;
-        const FLAGS: usize = FS_SEALED_LEN + BWD_MAC_LEN;
+        const FLAGS: usize = FS_WIRE_LEN + BWD_MAC_LEN;
         let relays = [RelayNode::new(51), RelayNode::new(52), RelayNode::new(53)];
         let circuit = ClientCircuit::setup(&relays, 9, 12, 0, 100).unwrap();
 
@@ -2773,7 +3050,7 @@ mod tests {
     }
 
     #[test]
-    fn per_tick_prf_dedup_tokens_and_wire_fs_bytes_unlink_across_ticks_and_directions() {
+    fn per_tick_prf_dedup_tokens_and_ephemeral_decaf448_fs_unlink_across_ticks_and_directions() {
         let relays = [RelayNode::new(11), RelayNode::new(12), RelayNode::new(13)];
         let circuit = ClientCircuit::setup(&relays, 999, 7, 10, 50).unwrap();
         let mut work = Vec::new();
@@ -2781,36 +3058,64 @@ mod tests {
         let mut p_t10 = circuit.build_forward(10, b"tick-10");
         let mut p_t11 = circuit.build_forward(11, b"tick-11");
 
-        // R_1 wire FS bytes must differ across ticks (no static fs_fwd[0] reuse).
-        assert_ne!(
-            &p_t10.ahdr[..FS_SEALED_LEN],
-            &p_t11.ahdr[..FS_SEALED_LEN],
-            "R_1 wire FS bytes must not repeat across ticks"
-        );
-        let (_, tok_r1_t10) = relays[0].process_forward_scratch_untracked(&mut p_t10, &mut work).unwrap();
-        let (_, tok_r1_t11) = relays[0].process_forward_scratch_untracked(&mut p_t11, &mut work).unwrap();
-        assert_ne!(tok_r1_t10, tok_r1_t11, "R_1 dedup tokens must be distinct per tick");
+        // Adversary knowing public wire fields (dir, tick_id, cohort_id, iv) and even the legacy
+        // public XOF mask formula can recover ZERO matching prefix between tick 10 and tick 11 at
+        // any hop because every hop's wire FS is freshly re-sealed under a fresh CSPRNG Decaf448
+        // ephemeral point `E_{i,tick}` + ChaCha20Poly1305(BLAKE3(r_{i,tick} * relay_pk_i || ...)).
+        let legacy_public_unmask = |wire: &[u8], dir: u8, tick: u64, cohort: u32, iv: &[u8; 12]| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"DRGHOR02/FS_WIRE_MASK/v1");
+            h.update(&[dir]);
+            h.update(&tick.to_le_bytes());
+            h.update(&cohort.to_le_bytes());
+            h.update(iv);
+            let mut mask = vec![0u8; wire.len()];
+            h.finalize_xof().fill(&mut mask);
+            wire.iter().zip(mask).map(|(&a, b)| a ^ b).collect::<Vec<u8>>()
+        };
 
-        // R_2 wire FS bytes and dedup tokens must differ across ticks.
-        assert_ne!(&p_t10.ahdr[..FS_SEALED_LEN], &p_t11.ahdr[..FS_SEALED_LEN]);
-        let (_, tok_r2_t10) = relays[1].process_forward_scratch_untracked(&mut p_t10, &mut work).unwrap();
-        let (_, tok_r2_t11) = relays[1].process_forward_scratch_untracked(&mut p_t11, &mut work).unwrap();
-        assert_ne!(tok_r2_t10, tok_r2_t11);
+        for hop in 0..HOPS {
+            let fs10 = &p_t10.ahdr[..FS_WIRE_LEN];
+            let fs11 = &p_t11.ahdr[..FS_WIRE_LEN];
+            // Distinct ephemeral Decaf448 points E_{hop, 10} != E_{hop, 11}.
+            assert_ne!(&fs10[..DECAF448_LEN], &fs11[..DECAF448_LEN]);
+            // Distinct ciphertext/tag bodies.
+            assert_ne!(&fs10[DECAF448_LEN..], &fs11[DECAF448_LEN..]);
+            // Neither raw wire bytes nor legacy-unmasked bytes match `circuit.fs_fwd[hop]` or each other.
+            let unmasked10 = legacy_public_unmask(fs10, 0, p_t10.tick_id, p_t10.cohort_id, &p_t10.iv);
+            let unmasked11 = legacy_public_unmask(fs11, 0, p_t11.tick_id, p_t11.cohort_id, &p_t11.iv);
+            assert_ne!(unmasked10[..8], unmasked11[..8]);
+            assert!(!fs10.windows(16).any(|w| w == &circuit.fs_fwd[hop][..16]));
+            assert!(!fs11.windows(16).any(|w| w == &circuit.fs_fwd[hop][..16]));
 
-        // R_3 wire FS bytes and dedup tokens must differ across ticks.
-        assert_ne!(
-            &p_t10.ahdr[..FS_SEALED_LEN],
-            &p_t11.ahdr[..FS_SEALED_LEN],
-            "R_3 wire FS bytes must not repeat across ticks"
+            let (_, tok10) = relays[hop].process_forward_scratch_untracked(&mut p_t10, &mut work).unwrap();
+            let (_, tok11) = relays[hop].process_forward_scratch_untracked(&mut p_t11, &mut work).unwrap();
+            assert_ne!(tok10, tok11, "hop {hop} dedup tokens must be distinct per tick");
+        }
+
+        // Two SURB envelopes from the exact same circuit also have distinct fresh ephemeral points
+        // and share zero common prefix even when public (dir, tick_id, cohort_id, iv_2) are known.
+        let (surb_a, _) = circuit.build_surb_envelope(10);
+        let (surb_b, _) = circuit.build_surb_envelope(11);
+        assert_ne!(&surb_a.ahdr_bwd[..DECAF448_LEN], &surb_b.ahdr_bwd[..DECAF448_LEN]);
+        assert_ne!(&surb_a.ahdr_bwd[..FS_WIRE_LEN], &surb_b.ahdr_bwd[..FS_WIRE_LEN]);
+        let s_unm_a = legacy_public_unmask(&surb_a.ahdr_bwd[..FS_WIRE_LEN], 1, 10, circuit.cohort_id, &surb_a.iv_2);
+        let s_unm_b = legacy_public_unmask(&surb_b.ahdr_bwd[..FS_WIRE_LEN], 1, 11, circuit.cohort_id, &surb_b.iv_2);
+        assert_ne!(s_unm_a[..8], s_unm_b[..8]);
+
+        // Re-binding a valid FS_wire across a different tick, cohort, or IV MUST fail outer AEAD.
+        let mut rebound = circuit.build_forward(10, b"rebind");
+        rebound.cohort_id = circuit.cohort_id + 1;
+        assert_eq!(
+            relays[0].process_forward_scratch_untracked(&mut rebound, &mut work),
+            Err(HornetError::FsAuthFailed)
         );
-        let (_, tok_r3_t10) = relays[2].process_forward_scratch_untracked(&mut p_t10, &mut work).unwrap();
-        let (_, tok_r3_t11) = relays[2].process_forward_scratch_untracked(&mut p_t11, &mut work).unwrap();
-        assert_ne!(tok_r3_t10, tok_r3_t11, "R_3 dedup tokens must be distinct per tick");
 
         // Forward and backward hop keys and dedup tokens must be completely independent on the same tick.
         assert_ne!(circuit.keys_fwd, circuit.keys_bwd);
+        let tok_r3_fwd_t10 = derive_tick_slot_token(&circuit.keys_fwd[2], 0, 10);
         let tok_r3_bwd_t10 = derive_tick_slot_token(&circuit.keys_bwd[2], 1, 10);
-        assert_ne!(tok_r3_t10, tok_r3_bwd_t10);
+        assert_ne!(tok_r3_fwd_t10, tok_r3_bwd_t10);
     }
 
     #[test]

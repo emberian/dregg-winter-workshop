@@ -161,6 +161,8 @@ pub enum DreggError {
     Ed448VerifyPending = 40,
     /// Fraud statement(s) malformed, not about the bound `OperatorId`, or not an equivocation.
     Ed448FraudInvalid = 41,
+    /// Accused operator cannot self-challenge its own fraud slash job.
+    OffenderCannotSelfChallenge = 42,
 }
 
 impl From<crate::anon_pool::AnonPoolError> for DreggError {
@@ -255,6 +257,26 @@ pub fn compute_slash_split(total_at_risk: u64, slash_bps: u16) -> Option<(u64, u
     }
     let slash_total = ((total_at_risk as u128) * (slash_bps as u128) / (BPS_DENOM as u128)) as u64;
     let bounty = slash_total / 2;
+    let treasury = slash_total - bounty;
+    Some((slash_total, bounty, treasury))
+}
+
+/// Finder share in basis points for `Ed448` fraud slashes (`10%` finder / `90%` treasury/burn),
+/// ensuring even a front-running operator suffers a `90%` net loss on its slashed stake.
+pub const ED448_FRAUD_FINDER_BPS: u16 = 1_000;
+
+/// Exact `10/90` `Ed448` fraud slash split (`finder_bounty + treasury == slash_total`),
+/// sending `10%` to the challenger who locked the exclusive job PDA and `90%` to treasury/burn.
+pub fn compute_ed448_fraud_slash_split(
+    total_at_risk: u64,
+    slash_bps: u16,
+) -> Option<(u64, u64, u64)> {
+    if slash_bps == 0 || u64::from(slash_bps) > BPS_DENOM {
+        return None;
+    }
+    let slash_total = ((total_at_risk as u128) * (slash_bps as u128) / (BPS_DENOM as u128)) as u64;
+    let bounty =
+        ((slash_total as u128) * (ED448_FRAUD_FINDER_BPS as u128) / (BPS_DENOM as u128)) as u64;
     let treasury = slash_total - bounty;
     Some((slash_total, bounty, treasury))
 }

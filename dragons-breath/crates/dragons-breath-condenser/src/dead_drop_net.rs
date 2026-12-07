@@ -1996,4 +1996,95 @@ mod tests {
         drop(cli);
         gw.shutdown();
     }
+
+    /// H4 adversarial regression test: a dead-drop gateway that decrypts two `SurbEnvelope`s from
+    /// the SAME client circuit across consecutive ticks (knowing `dir=1`, `tick_id`, `cohort_id`,
+    /// `iv_2`, and `R_3`'s public key, and even attempting the legacy public BLAKE3 XOF unmask)
+    /// sees fresh, independent Decaf448 ephemeral points and ciphertexts with zero linkable prefix.
+    #[test]
+    fn dead_drop_gateway_cannot_link_same_client_surbs_across_ticks() {
+        use dregg_onion::hornet::{
+            generate_worker_keypair, open_worker_payload_anonymous, seal_worker_payload_anonymous,
+            ALPHA_LEN, FS_WIRE_LEN,
+        };
+
+        let relays = [RelayNode::new(501), RelayNode::new(502), RelayNode::new(503)];
+        let cohort_id = 77u32;
+        let circuit = ClientCircuit::setup(&relays, 5000, cohort_id, 0, 1000).unwrap();
+        let (gw_sk, gw_pk) = generate_worker_keypair();
+
+        let mint = BlindRsaMint::keygen_from_seed([0x5Fu8; 32]);
+        let stamp_a = mint
+            .issue_blind_stamp(&StampMsg::random(1, 5000, StampTier::StatelessDeadDropPir))
+            .unwrap()
+            .to_compact();
+        let stamp_b = mint
+            .issue_blind_stamp(&StampMsg::random(1, 5000, StampTier::StatelessDeadDropPir))
+            .unwrap()
+            .to_compact();
+
+        // Client builds two anonymous dead-drop envelopes (POST at tick 10, FETCH at tick 11) on
+        // the EXACT same ClientCircuit.
+        let (surb_10, state_10) = circuit.build_surb_envelope(10);
+        let (surb_11, state_11) = circuit.build_surb_envelope(11);
+
+        let mut msg_10 = Vec::new();
+        msg_10.extend_from_slice(&surb_10.to_bytes());
+        msg_10.extend_from_slice(&stamp_a.to_bytes());
+        msg_10.push(ONION_OP_POST);
+        msg_10.extend_from_slice(b"post-body");
+
+        let mut msg_11 = Vec::new();
+        msg_11.extend_from_slice(&surb_11.to_bytes());
+        msg_11.extend_from_slice(&stamp_b.to_bytes());
+        msg_11.push(ONION_OP_PIR_DPF);
+        msg_11.extend_from_slice(b"fetch-body");
+
+        let sealed_10 = seal_worker_payload_anonymous(&gw_pk, 10, cohort_id, &msg_10).unwrap();
+        let sealed_11 = seal_worker_payload_anonymous(&gw_pk, 11, cohort_id, &msg_11).unwrap();
+
+        // Gateway decrypts both payloads and extracts both SurbEnvelopes.
+        let opened_10 = open_worker_payload_anonymous(&gw_sk, &gw_pk, 10, cohort_id, &sealed_10).unwrap();
+        let opened_11 = open_worker_payload_anonymous(&gw_sk, &gw_pk, 11, cohort_id, &sealed_11).unwrap();
+        let gw_surb_10 = SurbEnvelope::from_bytes(&opened_10[..SURB_ENVELOPE_LEN]).unwrap();
+        let gw_surb_11 = SurbEnvelope::from_bytes(&opened_11[..SURB_ENVELOPE_LEN]).unwrap();
+
+        // Gateway sees distinct ephemeral Decaf448 points, distinct ciphertexts, and attempting
+        // the legacy public XOF unmask over `(dir=1, tick_id, cohort_id, iv_2)` yields zero match!
+        assert_ne!(&gw_surb_10.ahdr_bwd[..ALPHA_LEN], &gw_surb_11.ahdr_bwd[..ALPHA_LEN]);
+        assert_ne!(&gw_surb_10.ahdr_bwd[..FS_WIRE_LEN], &gw_surb_11.ahdr_bwd[..FS_WIRE_LEN]);
+        assert_ne!(gw_surb_10.iv_2, gw_surb_11.iv_2);
+        assert_ne!(gw_surb_10.reply_key, gw_surb_11.reply_key);
+
+        let legacy_unmask = |s: &SurbEnvelope, tick: u64| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"DRGHOR02/FS_WIRE_MASK/v1");
+            h.update(&[1u8]);
+            h.update(&tick.to_le_bytes());
+            h.update(&cohort_id.to_le_bytes());
+            h.update(&s.iv_2);
+            let mut m = vec![0u8; FS_WIRE_LEN];
+            h.finalize_xof().fill(&mut m);
+            s.ahdr_bwd[..FS_WIRE_LEN]
+                .iter()
+                .zip(m)
+                .map(|(&a, b)| a ^ b)
+                .collect::<Vec<u8>>()
+        };
+        let u10 = legacy_unmask(&gw_surb_10, 10);
+        let u11 = legacy_unmask(&gw_surb_11, 11);
+        assert_ne!(u10[..8], u11[..8]);
+        assert!(!gw_surb_10.ahdr_bwd.windows(16).any(|w| w == &circuit.fs_bwd[2][..16]));
+        assert!(!gw_surb_11.ahdr_bwd.windows(16).any(|w| w == &circuit.fs_bwd[2][..16]));
+
+        // Both SURBs still route cleanly through R_3 -> R_2 -> R_1 -> Client!
+        let mut r10 = gw_surb_10.seal_reply(10, cohort_id, b"receipt-10");
+        let mut r11 = gw_surb_11.seal_reply(11, cohort_id, b"answer-11");
+        for hop in (0..HOPS).rev() {
+            relays[hop].process_backward_in_place(&mut r10).unwrap();
+            relays[hop].process_backward_in_place(&mut r11).unwrap();
+        }
+        assert_eq!(circuit.open_surb_reply(&state_10, &r10).unwrap(), b"receipt-10");
+        assert_eq!(circuit.open_surb_reply(&state_11, &r11).unwrap(), b"answer-11");
+    }
 }

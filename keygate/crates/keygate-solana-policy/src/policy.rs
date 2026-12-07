@@ -26,8 +26,26 @@ pub const POLICY_SIGN_DOMAIN: &str = "keygate-solana-policy/vault-policy/v1";
 pub const ACTION_SIGN_DOMAIN: &str = "keygate-solana-policy/broker-action/v1";
 /// Domain separation prefix for `keygate` policy admission receipts.
 pub const RECEIPT_DOMAIN: &str = "keygate-solana-policy/admission-receipt/v1";
+/// Domain separation prefix for canonical oracle reference price commitments.
+pub const ORACLE_PRICES_DOMAIN: &str = "keygate-solana-policy/oracle-prices/v1";
+/// Domain separation prefix for persisted `PolicyEngine` state MAC key derivation.
+pub const PERSISTED_STATE_MAC_DOMAIN: &str = "keygate-solana-policy/persisted-state-mac/v1";
+/// Magic header for canonical authenticated `PolicyEngine` persisted state snapshots.
+pub const PERSISTED_STATE_MAGIC: [u8; 8] = *b"KGSPLV01";
+/// Wire version for canonical authenticated `PolicyEngine` persisted state snapshots.
+pub const PERSISTED_STATE_VERSION: u32 = 1;
 /// Standard Solana epoch length in slots (`432,000` slots).
 pub const DEFAULT_SOLANA_SLOTS_PER_EPOCH: u64 = 432_000;
+
+/// Compute canonical 32-byte BLAKE3 commitment over the verified oracle reference price vector.
+pub fn compute_oracle_prices_commitment(oracle_prices: &[u64; MAX_ASSETS]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(ORACLE_PRICES_DOMAIN.as_bytes());
+    for price in oracle_prices {
+        h.update(&price.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
 
 /// An owner-pinned liquidity pool entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +72,8 @@ impl PinnedPool {
 pub struct VaultPolicy {
     pub program_id: [u8; 32],
     pub vault_id: [u8; 32],
+    /// Solana cluster / genesis hash binding this policy and all broker signatures to one chain.
+    pub cluster_id: [u8; 32],
     pub owner_pubkey: [u8; 32],
     pub broker_pubkey: [u8; 32],
     pub policy_version: u64,
@@ -79,6 +99,9 @@ impl VaultPolicy {
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.program_id == [0u8; 32] {
             return Err(PolicyError::InvalidPolicy("zero program_id"));
+        }
+        if self.cluster_id == [0u8; 32] {
+            return Err(PolicyError::InvalidPolicy("zero cluster_id"));
         }
         if self.owner_pubkey == [0u8; 32] || self.broker_pubkey == [0u8; 32] {
             return Err(PolicyError::InvalidPolicy("zero owner or broker pubkey"));
@@ -123,9 +146,10 @@ impl VaultPolicy {
 
     /// Canonical little-endian wire encoding of `VaultPolicy`.
     pub fn to_canonical_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(560);
+        let mut out = Vec::with_capacity(592);
         out.extend_from_slice(&self.program_id);
         out.extend_from_slice(&self.vault_id);
+        out.extend_from_slice(&self.cluster_id);
         out.extend_from_slice(&self.owner_pubkey);
         out.extend_from_slice(&self.broker_pubkey);
         out.extend_from_slice(&self.policy_version.to_le_bytes());
@@ -209,10 +233,12 @@ pub struct EvaluationContext {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyAdmissionReceipt {
     pub vault_id: [u8; 32],
+    pub cluster_id: [u8; 32],
     pub policy_hash: [u8; 32],
     pub policy_version: u64,
     pub action_hash: [u8; 32],
     pub position_check_hash: [u8; 32],
+    pub oracle_prices_commitment: [u8; 32],
     pub slot: u64,
     pub epoch: u64,
     pub nonce: u64,
@@ -223,13 +249,49 @@ pub struct PolicyAdmissionReceipt {
 }
 
 impl PolicyAdmissionReceipt {
+    /// Recompute the canonical BLAKE3 digest directly from every authenticated receipt field.
+    pub fn compute_digest(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(RECEIPT_DOMAIN.as_bytes());
+        h.update(&self.vault_id);
+        h.update(&self.cluster_id);
+        h.update(&self.policy_hash);
+        h.update(&self.policy_version.to_le_bytes());
+        h.update(&self.action_hash);
+        h.update(&self.position_check_hash);
+        h.update(&self.oracle_prices_commitment);
+        h.update(&self.slot.to_le_bytes());
+        h.update(&self.epoch.to_le_bytes());
+        h.update(&self.nonce.to_le_bytes());
+        h.update(&self.notional_usd.to_le_bytes());
+        h.update(&self.post_nav_usd.to_le_bytes());
+        h.update(&self.high_water_mark_usd.to_le_bytes());
+        *h.finalize().as_bytes()
+    }
+
+    /// Recompute the digest from all receipt fields and verify constant-time equality with
+    /// `self.receipt_digest`, rejecting any post-signing field mutation.
+    pub fn verify_digest(&self) -> Result<(), PolicyError> {
+        let expected = self.compute_digest();
+        let mut diff = 0u8;
+        for (a, b) in expected.iter().zip(self.receipt_digest.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(PolicyError::InvalidReceiptDigest);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(
         vault_id: [u8; 32],
+        cluster_id: [u8; 32],
         policy_hash: [u8; 32],
         policy_version: u64,
         action_hash: [u8; 32],
         position_check_hash: [u8; 32],
+        oracle_prices_commitment: [u8; 32],
         slot: u64,
         epoch: u64,
         nonce: u64,
@@ -237,43 +299,36 @@ impl PolicyAdmissionReceipt {
         post_nav_usd: u64,
         high_water_mark_usd: u64,
     ) -> Self {
-        let mut h = blake3::Hasher::new();
-        h.update(RECEIPT_DOMAIN.as_bytes());
-        h.update(&vault_id);
-        h.update(&policy_hash);
-        h.update(&policy_version.to_le_bytes());
-        h.update(&action_hash);
-        h.update(&position_check_hash);
-        h.update(&slot.to_le_bytes());
-        h.update(&epoch.to_le_bytes());
-        h.update(&nonce.to_le_bytes());
-        h.update(&notional_usd.to_le_bytes());
-        h.update(&post_nav_usd.to_le_bytes());
-        h.update(&high_water_mark_usd.to_le_bytes());
-        let receipt_digest = *h.finalize().as_bytes();
-        Self {
+        let mut receipt = Self {
             vault_id,
+            cluster_id,
             policy_hash,
             policy_version,
             action_hash,
             position_check_hash,
+            oracle_prices_commitment,
             slot,
             epoch,
             nonce,
             notional_usd,
             post_nav_usd,
             high_water_mark_usd,
-            receipt_digest,
-        }
+            receipt_digest: [0u8; 32],
+        };
+        receipt.receipt_digest = receipt.compute_digest();
+        receipt
     }
 }
 
 /// Canonical domain-separated 32-byte digest signed by the broker Ed25519 key
-/// over an admitted action, binding `(program_id, vault_id, policy_hash,
-/// instruction_data, action, position_check, receipt)` under [`ACTION_SIGN_DOMAIN`].
+/// over an admitted action, binding `(program_id, vault_id, cluster_id, policy_hash,
+/// current_slot, derived_epoch, oracle_prices_commitment, instruction_data, action,
+/// position_check, receipt.compute_digest())` under [`ACTION_SIGN_DOMAIN`].
 ///
-/// Binding `program_id`, `vault_id`, and `policy_hash` prevents cross-vault and
-/// cross-program replay even when multiple vaults share a broker signing key.
+/// Binding `program_id`, `vault_id`, `cluster_id`, `policy_hash`, `(slot, epoch)`, and
+/// `oracle_prices_commitment` prevents cross-vault, cross-program, cross-cluster, and
+/// slot/price-spoofing replay, and recomputing `receipt.compute_digest()` prevents receipt
+/// field malleability even if `receipt.receipt_digest` is left untouched.
 pub fn broker_action_signing_digest(
     program_id: &[u8; 32],
     vault_id: &[u8; 32],
@@ -284,14 +339,19 @@ pub fn broker_action_signing_digest(
     receipt: &PolicyAdmissionReceipt,
 ) -> [u8; 32] {
     let instruction_hash = *blake3::hash(instruction_data).as_bytes();
-    let mut buf = Vec::with_capacity(32 * 6 + 64);
+    let recomputed_receipt_digest = receipt.compute_digest();
+    let mut buf = Vec::with_capacity(32 * 8 + 80);
     buf.extend_from_slice(program_id);
     buf.extend_from_slice(vault_id);
+    buf.extend_from_slice(&receipt.cluster_id);
     buf.extend_from_slice(policy_hash);
+    buf.extend_from_slice(&receipt.slot.to_le_bytes());
+    buf.extend_from_slice(&receipt.epoch.to_le_bytes());
+    buf.extend_from_slice(&receipt.oracle_prices_commitment);
     buf.extend_from_slice(&instruction_hash);
     buf.extend_from_slice(&action.to_wire_bytes());
     buf.extend_from_slice(&position_check.digest());
-    buf.extend_from_slice(&receipt.receipt_digest);
+    buf.extend_from_slice(&recomputed_receipt_digest);
     blake3::derive_key(ACTION_SIGN_DOMAIN, &buf)
 }
 
@@ -338,6 +398,18 @@ pub enum PolicyError {
         claimed_slot: u64,
         trusted_slot: u64,
     },
+    #[error(
+        "claimed oracle price {claimed_price} for asset {asset} does not match trusted oracle price {trusted_price}"
+    )]
+    UntrustedOraclePriceMismatch {
+        asset: u8,
+        claimed_price: u64,
+        trusted_price: u64,
+    },
+    #[error("policy admission receipt digest does not match receipt fields")]
+    InvalidReceiptDigest,
+    #[error("corrupt or unauthenticated persisted policy state: {0}")]
+    CorruptPersistedState(&'static str),
     #[error("unpinned pool index {pool_idx} (registry has {num_pools} pools)")]
     UnpinnedPoolIndex { pool_idx: u8, num_pools: usize },
     #[error("pool asset pair mismatch for pool {pool_idx}")]
@@ -476,6 +548,14 @@ impl PolicyEngine {
         self.last_nonce
     }
 
+    pub fn last_slot(&self) -> u64 {
+        self.last_slot
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.current_epoch
+    }
+
     pub fn epoch_spent_usd(&self) -> u64 {
         self.epoch_spent_usd
     }
@@ -488,12 +568,154 @@ impl PolicyEngine {
         self.paused
     }
 
+    /// Serialize the monotonic policy engine state (`last_nonce`, `last_slot`, `current_epoch`,
+    /// `epoch_spent_usd`, `high_water_mark_usd`, `window_log`, `paused`) into a canonical
+    /// little-endian byte snapshot authenticated with a keyed BLAKE3 MAC derived from `auth_key`.
+    pub fn to_persisted_bytes(&self, auth_key: &[u8; 32]) -> Vec<u8> {
+        let policy = &self.signed_policy.policy;
+        let body_len = 8 + 4 + 32 * 4 + 8 * 6 + 1 + 4 + self.window_log.len() * 16;
+        let mut out = Vec::with_capacity(body_len + 32);
+        out.extend_from_slice(&PERSISTED_STATE_MAGIC);
+        out.extend_from_slice(&PERSISTED_STATE_VERSION.to_le_bytes());
+        out.extend_from_slice(&policy.program_id);
+        out.extend_from_slice(&policy.vault_id);
+        out.extend_from_slice(&policy.cluster_id);
+        out.extend_from_slice(&self.policy_hash);
+        out.extend_from_slice(&policy.policy_version.to_le_bytes());
+        out.extend_from_slice(&self.high_water_mark_usd.to_le_bytes());
+        out.extend_from_slice(&self.last_nonce.to_le_bytes());
+        out.extend_from_slice(&self.last_slot.to_le_bytes());
+        out.extend_from_slice(&self.current_epoch.to_le_bytes());
+        out.extend_from_slice(&self.epoch_spent_usd.to_le_bytes());
+        out.push(u8::from(self.paused));
+        out.extend_from_slice(&(self.window_log.len() as u32).to_le_bytes());
+        for &(slot, spent) in &self.window_log {
+            out.extend_from_slice(&slot.to_le_bytes());
+            out.extend_from_slice(&spent.to_le_bytes());
+        }
+        let mac_key = blake3::derive_key(PERSISTED_STATE_MAC_DOMAIN, auth_key);
+        let mac = blake3::keyed_hash(&mac_key, &out);
+        out.extend_from_slice(mac.as_bytes());
+        out
+    }
+
+    /// Authenticate and restore a [`PolicyEngine`] from canonical bytes produced by
+    /// [`Self::to_persisted_bytes`], enforcing exact MAC authentication, owner-signed policy
+    /// binding, and monotonic state invariants so restarts preserve nonces and spend caps.
+    pub fn from_persisted_bytes(
+        bytes: &[u8],
+        signed_policy: SignedVaultPolicy,
+        auth_key: &[u8; 32],
+    ) -> Result<Self, PolicyError> {
+        const FIXED_BODY_LEN: usize = 8 + 4 + 32 * 4 + 8 * 6 + 1 + 4;
+        if bytes.len() < FIXED_BODY_LEN + 32 {
+            return Err(PolicyError::CorruptPersistedState("truncated snapshot"));
+        }
+        let body = &bytes[..bytes.len() - 32];
+        let tag = &bytes[bytes.len() - 32..];
+        let mac_key = blake3::derive_key(PERSISTED_STATE_MAC_DOMAIN, auth_key);
+        let expected_mac = blake3::keyed_hash(&mac_key, body);
+        let mut diff = 0u8;
+        for (a, b) in expected_mac.as_bytes().iter().zip(tag.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(PolicyError::CorruptPersistedState("MAC verification failed"));
+        }
+
+        signed_policy.verify()?;
+        let policy = &signed_policy.policy;
+        let expected_policy_hash = policy.signing_digest();
+
+        if &body[0..8] != &PERSISTED_STATE_MAGIC {
+            return Err(PolicyError::CorruptPersistedState("bad magic"));
+        }
+        let version = u32::from_le_bytes(body[8..12].try_into().unwrap());
+        if version != PERSISTED_STATE_VERSION {
+            return Err(PolicyError::CorruptPersistedState("unsupported version"));
+        }
+        let program_id: [u8; 32] = body[12..44].try_into().unwrap();
+        let vault_id: [u8; 32] = body[44..76].try_into().unwrap();
+        let cluster_id: [u8; 32] = body[76..108].try_into().unwrap();
+        let policy_hash: [u8; 32] = body[108..140].try_into().unwrap();
+        let policy_version = u64::from_le_bytes(body[140..148].try_into().unwrap());
+        let high_water_mark_usd = u64::from_le_bytes(body[148..156].try_into().unwrap());
+        let last_nonce = u64::from_le_bytes(body[156..164].try_into().unwrap());
+        let last_slot = u64::from_le_bytes(body[164..172].try_into().unwrap());
+        let current_epoch = u64::from_le_bytes(body[172..180].try_into().unwrap());
+        let epoch_spent_usd = u64::from_le_bytes(body[180..188].try_into().unwrap());
+        let paused_byte = body[188];
+        let window_len = u32::from_le_bytes(body[189..193].try_into().unwrap()) as usize;
+
+        if program_id != policy.program_id
+            || vault_id != policy.vault_id
+            || cluster_id != policy.cluster_id
+            || policy_hash != expected_policy_hash
+            || policy_version != policy.policy_version
+        {
+            return Err(PolicyError::CorruptPersistedState(
+                "persisted snapshot does not match signed policy",
+            ));
+        }
+        if high_water_mark_usd == 0 {
+            return Err(PolicyError::CorruptPersistedState("zero high_water_mark_usd"));
+        }
+        let paused = match paused_byte {
+            0 => false,
+            1 => true,
+            _ => return Err(PolicyError::CorruptPersistedState("invalid paused flag")),
+        };
+        if current_epoch != policy.epoch_for_slot(last_slot) {
+            return Err(PolicyError::CorruptPersistedState(
+                "current_epoch does not match last_slot",
+            ));
+        }
+        let expected_body_len = FIXED_BODY_LEN
+            .checked_add(
+                window_len
+                    .checked_mul(16)
+                    .ok_or(PolicyError::CorruptPersistedState("window_len overflow"))?,
+            )
+            .ok_or(PolicyError::CorruptPersistedState("body length overflow"))?;
+        if body.len() != expected_body_len {
+            return Err(PolicyError::CorruptPersistedState("window_log length mismatch"));
+        }
+
+        let mut window_log = VecDeque::with_capacity(window_len);
+        let mut prev_slot = 0u64;
+        for i in 0..window_len {
+            let off = FIXED_BODY_LEN + i * 16;
+            let slot = u64::from_le_bytes(body[off..off + 8].try_into().unwrap());
+            let spent = u64::from_le_bytes(body[off + 8..off + 16].try_into().unwrap());
+            if slot > last_slot || (i > 0 && slot < prev_slot) {
+                return Err(PolicyError::CorruptPersistedState(
+                    "non-monotonic or future window_log slot",
+                ));
+            }
+            prev_slot = slot;
+            window_log.push_back((slot, spent));
+        }
+
+        Ok(Self {
+            signed_policy,
+            policy_hash,
+            high_water_mark_usd,
+            last_nonce,
+            last_slot,
+            current_epoch,
+            epoch_spent_usd,
+            window_log,
+            paused,
+        })
+    }
+
     /// Apply an owner-signed policy update (strictly increasing `policy_version`,
-    /// same `vault_id` and `owner_pubkey`). Also unpauses the vault if paused.
+    /// same `program_id`, `vault_id`, `cluster_id`, and `owner_pubkey`). Also unpauses the vault if paused.
     pub fn update_policy(&mut self, next: SignedVaultPolicy) -> Result<(), PolicyError> {
         next.verify()?;
         if next.policy.program_id != self.signed_policy.policy.program_id
             || next.policy.vault_id != self.signed_policy.policy.vault_id
+            || next.policy.cluster_id != self.signed_policy.policy.cluster_id
             || next.policy.owner_pubkey != self.signed_policy.policy.owner_pubkey
         {
             return Err(PolicyError::PolicyIdentityMismatch);
@@ -566,6 +788,7 @@ impl PolicyEngine {
         }
 
         let n_assets = policy.position_limits.num_assets as usize;
+        let oracle_prices_commitment = compute_oracle_prices_commitment(&ctx.oracle_prices);
 
         match action {
             AgentVaultAction::EmergencyPause { .. } => {
@@ -574,10 +797,12 @@ impl PolicyEngine {
                 let position_check = policy.position_limits.check(ctx.pre_balances)?;
                 let receipt = PolicyAdmissionReceipt::build(
                     policy.vault_id,
+                    policy.cluster_id,
                     self.policy_hash,
                     policy.policy_version,
                     action.action_digest(),
                     position_check.digest(),
+                    oracle_prices_commitment,
                     ctx.current_slot,
                     derived_epoch,
                     expected_nonce,
@@ -753,10 +978,12 @@ impl PolicyEngine {
 
                 let receipt = PolicyAdmissionReceipt::build(
                     policy.vault_id,
+                    policy.cluster_id,
                     self.policy_hash,
                     policy.policy_version,
                     action.action_digest(),
                     position_check.digest(),
+                    oracle_prices_commitment,
                     ctx.current_slot,
                     derived_epoch,
                     expected_nonce,

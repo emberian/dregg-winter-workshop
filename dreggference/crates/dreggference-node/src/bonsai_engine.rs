@@ -8420,8 +8420,10 @@ mod tests {
         assert_eq!(ev.sk_reads_at_capture, 0);
         ev.verify_admissibility(80_002, 10).unwrap();
 
-        // Also verify CorruptStreamColumn Ed448 FraudProofEnvelope attribution on the captured receipt!
-        let commit_sig = ev.receipt.sign_commitment(&worker_sk, 7, &pq_root);
+        // Also verify CorruptStreamColumn Ed448 FraudProofEnvelope attribution on the captured receipt
+        // via the guarded `WorkerEd448Signer` (never bypassing the equivocation guard)!
+        let mut ed448_signer = crate::worker_ed448::WorkerEd448Signer::new(worker_sk.clone(), 7, pq_root);
+        let commit_sig = ed448_signer.sign_commitment(&ev.receipt).unwrap();
         let fraud_env = ev.receipt.to_fraud_envelope(7, pq_root, commit_sig, b"col-dispute");
         let (opened_rcpt, rest) = verify_stream_column_envelope(&fraud_env).unwrap();
         assert_eq!(opened_rcpt, ev.receipt);

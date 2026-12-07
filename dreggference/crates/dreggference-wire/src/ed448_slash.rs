@@ -33,7 +33,7 @@ use dregg_id::x448::X448_LEN;
 
 /// `[SEED_NODE_ID, operator]`: the operator's on-chain `Ed448` / `X448` / PQ identity.
 pub const SEED_NODE_ID: &[u8] = b"nodeid";
-/// `[SEED_ED448_JOB, owner, job_digest]`: temporary resumable verification job.
+/// `[SEED_ED448_JOB, job_digest]`: temporary exclusive resumable verification job.
 pub const SEED_ED448_JOB: &[u8] = b"ed448job";
 /// Discriminator of [`OperatorNodeIdentity`].
 pub const NODE_ID_DISC: [u8; 8] = *b"DRGNDID1";
@@ -198,7 +198,7 @@ impl OperatorNodeIdentity {
     }
 }
 
-/// Temporary resumable verification job (`[SEED_ED448_JOB, owner, digest]`, disc `DRGEDJB1`).
+/// Temporary exclusive resumable verification job (`[SEED_ED448_JOB, digest]`, disc `DRGEDJB1`).
 ///
 /// Byte layout: `disc(8) | purpose(1) | state(1) | sig_index(1) | bump(1) | owner(32) |`
 /// `operator(32) | digest(32) | challenger_bond(8) | stmt_b(121) | sig_b(114) | cursor(ED448_VERIFY_CURSOR_LEN)`.
