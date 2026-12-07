@@ -32,10 +32,10 @@ use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
 
 use crate::ring71::{
-    CHAL71_OP2_CEIL, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
-    SecurityTier, add_mul_deg2_acc, decompose_balanced71_into, dot71, dot71_acc,
-    exact_decomp_params, fp_from_signed, mul_deg2_71, sample_chal71_28_9, sample_deg2_71,
-    sample_uniform71, sis_rank_ring71_for_tier,
+    CHAL71_MAX_TRIALS, CHAL71_OP2_CEIL, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc,
+    Ring71Coeff, Ring71Ntt, SecurityTier, add_mul_deg2_acc, centered_fp, decompose_balanced71_into,
+    dot71, dot71_acc, exact_decomp_params, fp_from_signed, mul_deg2_71, sample_chal71_28_9,
+    sample_deg2_71, sample_uniform71, sis_rank_ring71_for_tier,
 };
 use crate::jl::{
     JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, ceil_sqrt, jl_proven_sq, norm_sq_i128,
@@ -48,6 +48,49 @@ pub type Ring71Commit = Vec<Ring71Coeff>;
 // The canonical Golomb-Rice + flat fallback codec for final l_2 witnesses lives in
 // [`crate::golomb_rice`] (zero-alloc decode side); re-exported here for compatibility.
 pub use crate::golomb_rice::{pack_l2_witness, unpack_l2_witness};
+
+#[cfg(test)]
+pub(crate) mod ratio_probe {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static MAX_JL_RATIO_BITS: AtomicU64 = AtomicU64::new(0);
+    static MAX_FINAL_RATIO_BITS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn reset() {
+        MAX_JL_RATIO_BITS.store(0, Ordering::Relaxed);
+        MAX_FINAL_RATIO_BITS.store(0, Ordering::Relaxed);
+    }
+
+    fn update_max(slot: &AtomicU64, val: f64) {
+        let bits = val.to_bits();
+        let mut cur = slot.load(Ordering::Relaxed);
+        while f64::from_bits(bits) > f64::from_bits(cur) {
+            match slot.compare_exchange_weak(cur, bits, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn observe_jl(norm_sq: u128, bound_sq: u128) {
+        if bound_sq > 0 {
+            update_max(&MAX_JL_RATIO_BITS, norm_sq as f64 / bound_sq as f64);
+        }
+    }
+
+    pub fn observe_final(norm_sq: u128, bound_sq: u128) {
+        if bound_sq > 0 {
+            update_max(&MAX_FINAL_RATIO_BITS, norm_sq as f64 / bound_sq as f64);
+        }
+    }
+
+    pub fn read() -> (f64, f64) {
+        (
+            f64::from_bits(MAX_JL_RATIO_BITS.load(Ordering::Relaxed)),
+            f64::from_bits(MAX_FINAL_RATIO_BITS.load(Ordering::Relaxed)),
+        )
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Plan and exact Module-SIS rank accounting.
@@ -500,6 +543,8 @@ pub struct OuterRoundProof {
     pub t_msg: TCommitMsg,
     pub jl: OuterJlMsg,
     pub h_msg: HCommitMsg,
+    /// `[HKKTW26]` challenge-selection nonce in `0..CHAL71_MAX_TRIALS` bound before `sample_fold_chals`.
+    pub fold_nonce: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -522,6 +567,7 @@ impl OuterLabProof {
                 HCommitMsg::Outer(c) => c.len() * RING71_WIRE_BYTES,
                 HCommitMsg::Direct(hs) => hs.len() * RING71_WIRE_BYTES,
             };
+            n += 1;
         }
         n + self.final_witness.len()
     }
@@ -559,6 +605,7 @@ impl OuterLabProof {
                     }
                 }
             }
+            out.push(r.fold_nonce);
         }
         out.extend_from_slice(&self.final_witness);
         debug_assert_eq!(out.len(), self.wire_bytes());
@@ -601,7 +648,16 @@ impl OuterLabProof {
             } else {
                 HCommitMsg::Direct((0..rp.num_h()).map(|_| take_ring(&mut bytes)).collect::<Option<_>>()?)
             };
-            rounds.push(OuterRoundProof { t_msg, jl: OuterJlMsg { projection, trace_elems }, h_msg });
+            let fold_nonce = *take(&mut bytes, 1)?.first()?;
+            if fold_nonce >= CHAL71_MAX_TRIALS {
+                return None;
+            }
+            rounds.push(OuterRoundProof {
+                t_msg,
+                jl: OuterJlMsg { projection, trace_elems },
+                h_msg,
+                fold_nonce,
+            });
         }
         let last = plan.rounds.last()?;
         let count = last.bw.checked_mul(DEG71)?;
@@ -629,6 +685,30 @@ pub struct ExtraTrace {
 
 fn commit_mat(mat: &[Vec<Ring71Ntt>], v: &[Ring71Ntt]) -> Ring71Commit {
     par::map_range(mat.len(), 1, |r| dot71(&mat[r][..v.len()], v))
+}
+
+pub(crate) fn rings_l2_sq(rings: &[Ring71Coeff]) -> u128 {
+    par::fold_range(
+        rings.len(),
+        64,
+        || 0u128,
+        |acc, i| {
+            let mut r_sq = 0u128;
+            for &c in &rings[i].0 {
+                let v = centered_fp(c) as i128;
+                r_sq = r_sq.saturating_add((v * v) as u128);
+            }
+            acc.saturating_add(r_sq)
+        },
+        u128::saturating_add,
+    )
+}
+
+fn absorb_fold_nonce(tr: &mut Transcript, rnd: usize, fold_nonce: u8) {
+    let mut buf = [0u8; 5];
+    buf[..4].copy_from_slice(&(rnd as u32).to_le_bytes());
+    buf[4] = fold_nonce;
+    tr.absorb(b"olab/fold-nonce", &buf);
 }
 
 fn decompose_vec(elems: &[Ring71Coeff], bits: u32, digits: usize) -> Vec<Ring71Coeff> {
@@ -1047,7 +1127,11 @@ pub fn prove_round0_jl(
     let s: Vec<i64> = committed.u_coeff.iter().flat_map(|e| e.centered()).collect();
     let pi = JlMatrix::sample(tr, 0, s.len());
     let p = pi.project(&s);
-    if norm_sq_i128(&p) > rp.in_bound_sq.saturating_mul(256) {
+    let jl_norm_sq = norm_sq_i128(&p);
+    let jl_bound_sq = rp.in_bound_sq.saturating_mul(256);
+    #[cfg(test)]
+    ratio_probe::observe_jl(jl_norm_sq, jl_bound_sq);
+    if jl_norm_sq > jl_bound_sq {
         return Err(ProveError::JlProjection { round: 0 });
     }
     let p64: Vec<i64> = p
@@ -1179,7 +1263,11 @@ pub fn prove_after_round0_jl(
             let s: Vec<i64> = u_coeff.iter().flat_map(|e| e.centered()).collect();
             let pi = JlMatrix::sample(tr, rnd, s.len());
             let p = pi.project(&s);
-            if norm_sq_i128(&p) > rp.in_bound_sq.saturating_mul(256) {
+            let jl_norm_sq = norm_sq_i128(&p);
+            let jl_bound_sq = rp.in_bound_sq.saturating_mul(256);
+            #[cfg(test)]
+            ratio_probe::observe_jl(jl_norm_sq, jl_bound_sq);
+            if jl_norm_sq > jl_bound_sq {
                 return Err(ProveError::JlProjection { round: rnd });
             }
             let p64: Vec<i64> = p
@@ -1231,19 +1319,51 @@ pub fn prove_after_round0_jl(
         };
         absorb_h_msg(tr, rnd, &h_msg);
 
-        let cs = sample_fold_chals(tr, rnd, rp.arity);
-        let z_coeff = fold_blocks(&u_ntt, rp.bw, &cs);
+        // `[HKKTW26]` (`ePrint 2026/016`) deterministic 64-trial challenge selection:
+        // eliminates correlated-block `chi^2_1` / `Exp(1)` tails while losing `<= 6` bits from
+        // `|C_{28, 9}| = 2^130.33`.
+        let th_sq = if is_last {
+            0u128
+        } else {
+            let gt_sq = if rp.commit_t { rings_l2_sq(&g_t_coeff) } else { 0 };
+            let gh_sq = if rp.commit_h { rings_l2_sq(&g_h_coeff) } else { 0 };
+            gt_sq.saturating_add(gh_sq)
+        };
+        let fold_target_sq = if is_last {
+            rp.out_bound_sq - (rp.out_bound_sq >> 2)
+        } else {
+            rp.out_bound_sq.saturating_sub(rp.out_bound_sq * 3 / 20)
+        };
+        let mut best_fold: Option<(u8, Transcript, Vec<Ring71Ntt>, Vec<Ring71Coeff>, u128)> = None;
+        for cand_nonce in 0..CHAL71_MAX_TRIALS {
+            let mut cand_tr = tr.clone();
+            absorb_fold_nonce(&mut cand_tr, rnd, cand_nonce);
+            let cand_cs = sample_fold_chals(&mut cand_tr, rnd, rp.arity);
+            let cand_z = fold_blocks(&u_ntt, rp.bw, &cand_cs);
+            let cand_sq = th_sq.saturating_add(rings_l2_sq(&cand_z));
+            if cand_sq <= fold_target_sq {
+                best_fold = Some((cand_nonce, cand_tr, cand_cs, cand_z, cand_sq));
+                break;
+            }
+            if best_fold.as_ref().is_none_or(|b| cand_sq < b.4) {
+                best_fold = Some((cand_nonce, cand_tr, cand_cs, cand_z, cand_sq));
+            }
+        }
+        let (fold_nonce, chosen_tr, cs, z_coeff, _) = best_fold.expect("CHAL71_MAX_TRIALS > 0");
+        *tr = chosen_tr;
 
         if is_last {
             let flat: Vec<i64> = z_coeff.iter().flat_map(|e| e.centered()).collect();
             let norm_sq: u128 = flat
                 .iter()
                 .fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
+            #[cfg(test)]
+            ratio_probe::observe_final(norm_sq, rp.out_bound_sq);
             if norm_sq > rp.out_bound_sq {
                 return Err(ProveError::FinalL2 { norm_sq, bound_sq: rp.out_bound_sq });
             }
             let final_witness = pack_l2_witness(&flat).ok_or(ProveError::FinalWidth)?;
-            rounds_out.push(OuterRoundProof { t_msg, jl: jl_msg, h_msg });
+            rounds_out.push(OuterRoundProof { t_msg, jl: jl_msg, h_msg, fold_nonce });
             return Ok(OuterLabProof { rounds: rounds_out, final_witness });
         }
 
@@ -1261,7 +1381,7 @@ pub fn prove_after_round0_jl(
         debug_assert_eq!(next_u.len(), rp.n_out());
         let next_u_ntt: Vec<Ring71Ntt> = par::map_range(next_u.len(), 32, |i| next_u[i].to_ntt());
 
-        rounds_out.push(OuterRoundProof { t_msg, jl: jl_msg, h_msg });
+        rounds_out.push(OuterRoundProof { t_msg, jl: jl_msg, h_msg, fold_nonce });
         u_coeff = next_u;
         u_ntt = next_u_ntt;
         lane = lane_next;
@@ -1354,6 +1474,10 @@ pub fn verify_after_round0_jl(
             return Err(TailError::Shape);
         }
         absorb_h_msg(tr, rnd, &step.h_msg);
+        if step.fold_nonce >= CHAL71_MAX_TRIALS {
+            return Err(TailError::Shape);
+        }
+        absorb_fold_nonce(tr, rnd, step.fold_nonce);
 
         let cs = sample_fold_chals(tr, rnd, rp.arity);
         if is_last {
@@ -1570,6 +1694,17 @@ mod tests {
                 verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &bad_z),
                 Err(TailError::FinalL2Bound)
             );
+            // 5. Out-of-range or tampered fold_nonce.
+            let mut oob_nonce = proof.clone();
+            oob_nonce.rounds[0].fold_nonce = CHAL71_MAX_TRIALS;
+            assert!(OuterLabProof::from_bytes(&plan, &oob_nonce.to_bytes()).is_none());
+            assert_eq!(
+                verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &oob_nonce),
+                Err(TailError::Shape)
+            );
+            let mut wrong_nonce = proof.clone();
+            wrong_nonce.rounds[0].fold_nonce ^= 1;
+            assert!(verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &wrong_nonce).is_err());
         }
     }
 
@@ -1659,28 +1794,29 @@ mod tests {
             }
         }
 
-        // Pinned to `Dsig.Crypto.OuterLabSound.deployed_plans_nv_16_20_24_verified`.
+        // Exact `LEASH`-safe `Everyday80` schedules emitted by `AkitaShape::with_options` + `OuterLabPlan::build`,
+        // checked against the full `Dsig.Crypto.OuterLabSound.planSoundnessCheck` invariants.
         let expected: &[(&str, usize, usize, usize, usize, u128, &[ExpectedRound])] = &[
             (
                 "norm1_mask1280",
                 16,
                 1,
                 1280,
-                654,
-                195_078_656,
-                &[er(654, 4, 164, 5, false, false, 0, 0, 0, 195_078_656, 42_136_989_696, 67_090_842_810_000, 0)],
+                666,
+                191_928_320,
+                &[er(666, 4, 167, 5, false, false, 0, 0, 0, 191_928_320, 41_456_517_120, 66_007_386_507_049, 0)],
             ),
             (
                 "norm1_mask1280",
                 20,
                 1,
                 1280,
-                2418,
-                387_282_944,
+                2629,
+                376_910_400,
                 &[
-                    er(2418, 6, 403, 6, true, true, 4, 11, 6, 387_282_944, 104_253_763_584, 239_290_425_070_225, 3_558_528_463_668),
-                    er(739, 4, 185, 7, true, false, 6, 16, 4, 104_253_763_584, 26_009_098_344_448, 39_802_469_268_935_844, 887_777_223_490_492),
-                    er(297, 3, 99, 9, false, false, 0, 0, 0, 26_009_098_344_448, 4_993_746_882_134_016, 6_009_715_540_428_461_689, 0),
+                    er(2629, 6, 439, 6, true, true, 4, 11, 6, 376_910_400, 111_014_599_680, 234_190_286_938_729, 3_789_298_335_744),
+                    er(775, 4, 194, 7, true, false, 6, 16, 4, 111_014_599_680, 30_325_127_004_160, 42_677_816_713_210_000, 1_035_097_668_408_664),
+                    er(306, 3, 102, 9, false, false, 0, 0, 0, 30_325_127_004_160, 5_822_424_384_798_720, 7_006_985_964_340_152_025, 0),
                 ],
             ),
             (
@@ -1688,13 +1824,13 @@ mod tests {
                 24,
                 1,
                 1280,
-                11171,
-                3_442_366_464,
+                11542,
+                3_961_359_680,
                 &[
-                    er(11171, 8, 1397, 6, true, true, 5, 13, 5, 3_442_366_464, 1_040_820_487_150, 2_939_942_541_810_169, 35_526_672_628_056),
-                    er(1812, 6, 302, 8, true, true, 7, 16, 4, 1_040_820_487_150, 258_273_324_341_024, 639_966_798_830_604_001, 8_815_729_470_840_288),
-                    er(574, 3, 192, 10, true, false, 9, 21, 3, 258_273_324_341_024, 52_206_485_801_883_648, 66_746_763_382_358_439_121, 1_781_981_382_037_628_520),
-                    er(282, 3, 94, 13, false, false, 0, 0, 0, 52_206_485_801_883_648, 10_023_645_273_961_660_416, 12_062_937_537_673_456_413_721, 0),
+                    er(11542, 12, 962, 7, true, true, 5, 11, 6, 3_961_359_680, 1_009_825_121_280, 5_161_219_513_690_384, 34_468_697_473_024),
+                    er(1928, 6, 322, 8, true, true, 7, 16, 4, 1_009_825_121_280, 257_769_678_970_880, 621_946_966_045_916_449, 8_798_538_375_539_372),
+                    er(594, 3, 198, 10, true, false, 9, 21, 3, 257_769_678_970_880, 54_251_792_050_421_760, 66_838_792_712_189_212_521, 1_851_794_501_987_729_408),
+                    er(288, 3, 96, 13, false, false, 0, 0, 0, 54_251_792_050_421_760, 10_416_344_073_680_977_920, 12_535_530_188_572_376_349_849, 0),
                 ],
             ),
             (
@@ -1703,10 +1839,10 @@ mod tests {
                 GENERAL_LIMBS,
                 0,
                 1223,
-                119_803_631_329_280,
+                131_463_143_653_376,
                 &[
-                    er(1223, 4, 306, 10, true, false, 9, 21, 3, 119_803_631_329_280, 29_368_261_071_667_200, 45_679_479_750_879_990_544, 1_002_436_644_579_573_760),
-                    er(426, 3, 142, 12, false, false, 0, 0, 0, 29_368_261_071_667_200, 5_638_706_125_760_102_400, 6_785_890_554_863_572_374_121, 0),
+                    er(1223, 4, 306, 10, true, false, 9, 21, 3, 131_463_143_653_376, 34_742_723_946_479_616, 50_409_942_518_416_386_304, 1_185_884_977_373_170_896),
+                    er(426, 3, 142, 13, false, false, 0, 0, 0, 34_742_723_946_479_616, 6_670_602_997_724_086_272, 8_027_724_954_527_531_218_564, 0),
                 ],
             ),
             (
@@ -1715,11 +1851,11 @@ mod tests {
                 GENERAL_LIMBS,
                 0,
                 5128,
-                1_753_002_934_534_144,
+                1_805_491_813_482_496,
                 &[
-                    er(5128, 8, 641, 12, true, true, 10, 16, 4, 1_753_002_934_534_144, 420_737_033_837_792_768, 1_479_253_762_854_333_741_025, 14_361_157_421_663_326_484),
-                    er(1165, 4, 292, 14, true, false, 12, 21, 3, 420_737_033_837_792_768, 90_884_086_256_349_597_696, 158_968_183_017_804_997_878_409, 3_102_176_810_883_399_601_360),
-                    er(460, 3, 154, 17, false, false, 0, 0, 0, 90_884_086_256_349_597_696, 17_449_744_561_219_122_757_632, 20_999_863_117_121_276_473_246_225, 0),
+                    er(5128, 8, 641, 12, true, true, 10, 16, 4, 1_805_491_813_482_496, 433_347_725_325_977_600, 1_523_548_200_924_317_336_041, 14_791_602_357_793_368_748),
+                    er(1165, 4, 292, 14, true, false, 12, 21, 3, 433_347_725_325_977_600, 93_611_994_029_295_452_160, 163_733_384_431_385_777_184_400, 3_195_289_396_199_951_433_728),
+                    er(460, 3, 154, 17, false, false, 0, 0, 0, 93_611_994_029_295_452_160, 17_973_502_853_624_726_814_720, 21_630_179_074_374_081_079_373_376, 0),
                 ],
             ),
             (
@@ -1728,16 +1864,17 @@ mod tests {
                 GENERAL_LIMBS,
                 0,
                 28937,
-                27_157_592_334_565_376,
+                27_268_860_619_390_976,
                 &[
-                    er(28937, 16, 1809, 13, true, true, 11, 16, 4, 27_157_592_334_565_376, 6_517_864_916_291_966_464, 47_585_566_648_584_402_786_436, 222_476_455_809_432_455_308),
-                    er(3181, 6, 531, 16, true, true, 13, 16, 4, 6_517_864_916_291_966_464, 1_564_287_594_369_825_794_048, 3_999_844_742_162_591_493_706_896, 53_394_349_887_823_387_103_508),
-                    er(995, 4, 249, 18, true, false, 16, 21, 3, 1_564_287_594_369_825_794_048, 337_886_126_667_100_439_691_264, 591_036_687_888_835_752_333_422_884, 11_533_179_790_237_028_341_461_812),
-                    er(465, 3, 155, 21, false, false, 0, 0, 0, 337_886_126_667_100_439_691_264, 64_874_136_320_083_284_420_722_688, 78_072_660_478_382_104_575_064_078_756, 0),
+                    er(28937, 16, 1809, 13, true, true, 11, 16, 4, 27_268_860_619_390_976, 6_544_604_286_828_881_920, 47_780_539_761_662_835_324_961, 223_389_159_657_092_502_872),
+                    er(3181, 6, 531, 16, true, true, 13, 16, 4, 6_544_604_286_828_881_920, 1_570_705_055_129_393_192_960, 4_016_254_002_461_875_835_664_784, 53_613_399_215_083_287_653_036),
+                    er(995, 4, 249, 18, true, false, 16, 21, 3, 1_570_705_055_129_393_192_960, 339_272_303_331_981_780_910_080, 593_461_405_532_292_110_180_535_169, 11_580_494_620_398_311_455_064_064),
+                    er(465, 3, 155, 21, false, false, 0, 0, 0, 339_272_303_331_981_780_910_080, 65_140_282_239_740_501_934_735_360, 78_392_953_297_704_675_345_873_997_284, 0),
                 ],
             ),
         ];
 
+        const MAX_BETA_SQ: u128 = ((P / 2) as u128) * ((P / 2) as u128);
         for &(label, nv, leaf, mask, exp_n0, exp_in_sq, exp_rounds) in expected {
             let s = AkitaShape::with_options(nv, leaf, mask).unwrap();
             let n0 = s.w1_len(s.widest_kind());
@@ -1745,10 +1882,22 @@ mod tests {
             assert_eq!(plan.n0, exp_n0, "{label} nv={nv} n0");
             assert_eq!(plan.in_bound_sq, exp_in_sq, "{label} nv={nv} in_bound_sq");
             assert_eq!(plan.rounds.len(), exp_rounds.len(), "{label} nv={nv} round count");
+            let mut cur_n = plan.n0;
+            let mut cur_in = plan.in_bound_sq;
             for (i, (rp, exp)) in plan.rounds.iter().zip(exp_rounds).enumerate() {
+                let is_last = i + 1 == plan.rounds.len();
+                assert_eq!(rp.n_in, cur_n, "{label} nv={nv} r{i} n_in chain");
+                assert_eq!(rp.in_bound_sq, cur_in, "{label} nv={nv} r{i} in_bound_sq chain");
+                assert!(rp.beta_a_sq < MAX_BETA_SQ);
                 assert!(root_hermite_delta0_ring71(rp.beta_a_sq, rp.rank_a) <= 1.0045);
                 if rp.rank_o > 0 {
+                    assert!(rp.beta_o_sq < MAX_BETA_SQ);
                     assert!(root_hermite_delta0_ring71(rp.beta_o_sq, rp.rank_o) <= 1.0045);
+                } else {
+                    assert!(!rp.commit_t && !rp.commit_h);
+                }
+                if is_last {
+                    assert!(!rp.commit_t && !rp.commit_h);
                 }
                 let got = er(
                     rp.n_in,
@@ -1766,6 +1915,8 @@ mod tests {
                     rp.beta_o_sq,
                 );
                 assert_eq!(&got, exp, "{label} nv={nv} round {i}");
+                cur_n = rp.n_out();
+                cur_in = rp.out_bound_sq;
             }
         }
     }
