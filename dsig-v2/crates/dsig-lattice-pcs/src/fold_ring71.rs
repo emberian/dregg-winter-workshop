@@ -43,9 +43,10 @@ use crate::outer_lab::{
     verify_outer_lab,
 };
 use crate::ring71::{
-    CHAL71_OP2_CEIL, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
-    add_mul_deg2_acc, dot71, dot71_acc, fp_from_signed, mul_deg2_71, sample_chal71_28_9,
-    sample_deg2_71, sample_uniform71, sis_rank_ring71,
+    CHAL71_L2_SQ, CHAL71_OP2_CEIL, CHAL71_STD128_L2_SQ, DEG71, NTT71_LEN, RING71_WIRE_BYTES,
+    Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, add_mul_deg2_acc, dot71, dot71_acc,
+    fp_from_signed, mul_deg2_71, sample_chal71_for_tier, sample_deg2_71, sample_uniform71,
+    sis_rank_ring71_for_tier,
 };
 use crate::jl::{
     JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, WIDE_MAX_BITS, ceil_sqrt, jl_proven_sq,
@@ -115,13 +116,22 @@ pub fn witness_l2_sq(w: &[Ring71Coeff]) -> u128 {
 }
 
 /// Honest `l_2^2` fold growth bound for `w_fold = w_0 + sum_{a=1}^{K-1} c_a w_a` with
-/// `c_a in C_{28, 9}` (`E[||c_a w_a||_2^2] <= 128 B_in^2`). Keeps a `> 2x` variance margin
-/// (never relied on for soundness; soundness uses only the verifier-enforced `fold_bound_sq`).
-pub const fn fold_honest_bound_sq(k: usize, witness_len: usize, in_bound_sq: u128) -> Option<u128> {
+/// `c_a` drawn from `tier`'s short challenge set (`C_{28, 9}` for `Everyday80`, `C_{30, 11}` for
+/// `Standard128`). Keeps `Everyday80` identical and scales `Standard128` by `||c||_2^2`.
+pub const fn fold_honest_bound_sq_for_tier(
+    k: usize,
+    witness_len: usize,
+    in_bound_sq: u128,
+    tier: SecurityTier,
+) -> Option<u128> {
     if k < MIN_FOLD_INSTANCES || k > MAX_FOLD_INSTANCES {
         return None;
     }
-    let per_extra: u128 = if witness_len < 64 { 384 } else { 256 };
+    let base_extra: u128 = if witness_len < 64 { 384 } else { 256 };
+    let per_extra: u128 = match tier {
+        SecurityTier::Everyday80 => base_extra,
+        SecurityTier::Standard128 => (base_extra * CHAL71_STD128_L2_SQ as u128).div_ceil(CHAL71_L2_SQ as u128),
+    };
     let factor = match ((k - 1) as u128).checked_mul(per_extra) {
         Some(v) => match 1u128.checked_add(v) {
             Some(f) => f,
@@ -132,20 +142,33 @@ pub const fn fold_honest_bound_sq(k: usize, witness_len: usize, in_bound_sq: u12
     in_bound_sq.checked_mul(factor)
 }
 
+/// Default (`Everyday80`) honest `l_2^2` fold growth bound.
+pub const fn fold_honest_bound_sq(k: usize, witness_len: usize, in_bound_sq: u128) -> Option<u128> {
+    fold_honest_bound_sq_for_tier(k, witness_len, in_bound_sq, SecurityTier::Everyday80)
+}
+
 /// Conditional Module-SIS squared lift norm `beta_fold^2` for folding `K` JL-controlled
-/// instances in `Z[X] / Phi_71(X)` (`Dsig.Crypto.Ring71Fold.multi_fold_residual_bound`):
-/// `(B_ext + (1 + (K - 1) * 113) * U_in)^2`
-/// where `U_in = ceil(sqrt(ceil(256 * in_bound_sq / 30)))` and
-/// `B_ext = ceil(sqrt(ceil(256 * fold_bound_sq / 30)))`.
-pub fn multi_fold_sis_bound_sq(k: usize, in_bound_sq: u128, fold_bound_sq: u128) -> Option<u128> {
+/// instances in `Z[X] / Phi_71(X)` under `tier`'s challenge operator-norm ceiling.
+pub fn multi_fold_sis_bound_sq_for_tier(
+    k: usize,
+    in_bound_sq: u128,
+    fold_bound_sq: u128,
+    tier: SecurityTier,
+) -> Option<u128> {
     if k < MIN_FOLD_INSTANCES {
         return None;
     }
     let u_in = ceil_sqrt(jl_proven_sq(in_bound_sq)?);
     let b_ext = ceil_sqrt(jl_proven_sq(fold_bound_sq)?);
-    let weight = 1u128.checked_add(((k - 1) as u128).checked_mul(CHAL71_OP2_CEIL as u128)?)?;
+    let op2 = tier.chal71_op2_ceil() as u128;
+    let weight = 1u128.checked_add(((k - 1) as u128).checked_mul(op2)?)?;
     let beta = b_ext.checked_add(weight.checked_mul(u_in)?)?;
     beta.checked_mul(beta)
+}
+
+/// Default (`Everyday80`, `CHAL71_OP2_CEIL = 113`) conditional Module-SIS squared lift norm.
+pub fn multi_fold_sis_bound_sq(k: usize, in_bound_sq: u128, fold_bound_sq: u128) -> Option<u128> {
+    multi_fold_sis_bound_sq_for_tier(k, in_bound_sq, fold_bound_sq, SecurityTier::Everyday80)
 }
 
 /// Cyclo-style sequential additive norm growth bound after `steps` folds of `w_acc <- w_acc + c w_in`
@@ -166,6 +189,7 @@ pub const fn cyclo_sequential_bound(b_acc0: u128, b_in: u128, steps: usize) -> O
 /// Complete, kernel-matched plan for folding `K` `Ring71` instances into ONE `OuterLab` proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoldPlan {
+    pub tier: SecurityTier,
     pub num_instances: usize,
     pub witness_len: usize,
     pub mode: FoldMode,
@@ -175,33 +199,46 @@ pub struct FoldPlan {
     pub fold_bound_sq: u128,
     /// Conditional Module-SIS squared lift norm `beta_fold^2` for commitment matrix `A`.
     pub beta_fold_sq: u128,
-    /// Ajtai commitment rank `rank_A` meeting `delta_0(beta_fold_sq, rank_A) <= 1.0045`.
+    /// Ajtai commitment rank `rank_A` meeting `tier`'s Core-SVP `delta_0` bound.
     pub commit_rank: usize,
     /// Single `OuterLabPlan` proving the folded witness `w_fold`.
     pub outer_plan: OuterLabPlan,
 }
 
 impl FoldPlan {
-    /// Build a `delta_0 <= 1.0045` (`>= 128`-bit Module-SIS) multi-instance folding plan.
+    /// Build an [`SecurityTier::Everyday80`] (`delta_0 <= 1.0045`) multi-instance folding plan.
     pub fn build(
         num_instances: usize,
         witness_len: usize,
         mode: FoldMode,
         in_bound_sq: u128,
     ) -> Option<Self> {
+        Self::build_for_tier(num_instances, witness_len, mode, in_bound_sq, SecurityTier::Everyday80)
+    }
+
+    /// Build a multi-instance folding plan targeting `tier` (`Everyday80`: `delta_0 <= 1.0045` & `C_{28, 9}`;
+    /// `Standard128`: `delta_0 <= 1.003409` & `C_{30, 11}`).
+    pub fn build_for_tier(
+        num_instances: usize,
+        witness_len: usize,
+        mode: FoldMode,
+        in_bound_sq: u128,
+        tier: SecurityTier,
+    ) -> Option<Self> {
         const MAX_BETA_SQ: u128 = ((P / 2) as u128) * ((P / 2) as u128);
         if !(MIN_FOLD_INSTANCES..=MAX_FOLD_INSTANCES).contains(&num_instances) || witness_len == 0 {
             return None;
         }
         let b_in = in_bound_sq.max(1);
-        let fold_bound_sq = fold_honest_bound_sq(num_instances, witness_len, b_in)?;
-        let beta_fold_sq = multi_fold_sis_bound_sq(num_instances, b_in, fold_bound_sq)?;
+        let fold_bound_sq = fold_honest_bound_sq_for_tier(num_instances, witness_len, b_in, tier)?;
+        let beta_fold_sq = multi_fold_sis_bound_sq_for_tier(num_instances, b_in, fold_bound_sq, tier)?;
         if beta_fold_sq >= MAX_BETA_SQ {
             return None;
         }
-        let commit_rank = sis_rank_ring71(beta_fold_sq, 1);
-        let outer_plan = OuterLabPlan::build(witness_len, fold_bound_sq)?;
+        let commit_rank = sis_rank_ring71_for_tier(beta_fold_sq, 1, tier);
+        let outer_plan = OuterLabPlan::build_for_tier(witness_len, fold_bound_sq, tier)?;
         Some(Self {
+            tier,
             num_instances,
             witness_len,
             mode,
@@ -214,7 +251,7 @@ impl FoldPlan {
     }
 
     pub fn transcript_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(72);
+        let mut out = Vec::with_capacity(73);
         out.extend_from_slice(&(self.num_instances as u32).to_le_bytes());
         out.extend_from_slice(&(self.witness_len as u32).to_le_bytes());
         out.push(self.mode.tag());
@@ -223,6 +260,9 @@ impl FoldPlan {
         out.extend_from_slice(&self.fold_bound_sq.to_le_bytes());
         out.extend_from_slice(&self.beta_fold_sq.to_le_bytes());
         out.extend_from_slice(&self.outer_plan.transcript_bytes());
+        if self.tier != SecurityTier::Everyday80 {
+            out.push(self.tier as u8);
+        }
         out
     }
 }
@@ -465,11 +505,11 @@ fn combine_jl_dual_lane(ws: &[Vec<Fp>; JL_COPIES], gammas: &[[Fp; 3]; JL_COPIES]
     })
 }
 
-fn sample_fold_challenges(tr: &mut Transcript, k: usize) -> Vec<Ring71Ntt> {
+fn sample_fold_challenges(tr: &mut Transcript, k: usize, tier: SecurityTier) -> Vec<Ring71Ntt> {
     let mut cs = Vec::with_capacity(k);
     cs.push(Ring71Coeff::one().to_ntt());
     for a in 1..k {
-        cs.push(sample_chal71_28_9(tr, b"fold71/chal", &label_pair(a, k)).to_ntt());
+        cs.push(sample_chal71_for_tier(tr, b"fold71/chal", &label_pair(a, k), tier).to_ntt());
     }
     cs
 }
@@ -665,7 +705,7 @@ pub fn prove_folded_ring71(
         FoldMode::SharedLane => {
             // Single shared augmented lane `l' = l_0 + jl_comb_lane`; ZERO cross terms!
             let l_aug: Vec<Ring71Ntt> = par::map_range(n, 16, |j| instances[0].lane[j].add(&jl_comb_lane[j]));
-            let cs = sample_fold_challenges(tr, k);
+            let cs = sample_fold_challenges(tr, k, plan.tier);
             let mut y_acc = Ring71Acc(y_aug[0].to_ntt().0);
             for a in 1..k {
                 y_acc.add_assign(&cs[a].mul(&y_aug[a].to_ntt()));
@@ -687,7 +727,7 @@ pub fn prove_folded_ring71(
                     cross.push(hab);
                 }
             }
-            let cs = sample_fold_challenges(tr, k);
+            let cs = sample_fold_challenges(tr, k, plan.tier);
             // `l_fold = l'_0 + sum_{a=1}^{K-1} c_a l'_a`.
             let l_fold: Vec<Ring71Ntt> = par::map_range(n, 8, |j| {
                 let mut acc = [0u128; NTT71_LEN];
@@ -810,7 +850,7 @@ pub fn verify_folded_ring71(
     let (l_fold, y_fold, cs) = match plan.mode {
         FoldMode::SharedLane => {
             let l_aug: Vec<Ring71Ntt> = par::map_range(n, 16, |j| instances[0].lane[j].add(&jl_comb_lane[j]));
-            let cs = sample_fold_challenges(tr, k);
+            let cs = sample_fold_challenges(tr, k, plan.tier);
             let mut y_acc = Ring71Acc(y_aug[0].to_ntt().0);
             for a in 1..k {
                 y_acc.add_assign(&cs[a].mul(&y_aug[a].to_ntt()));
@@ -826,7 +866,7 @@ pub fn verify_folded_ring71(
                     idx += 1;
                 }
             }
-            let cs = sample_fold_challenges(tr, k);
+            let cs = sample_fold_challenges(tr, k, plan.tier);
             let l_aug: Vec<Vec<Ring71Ntt>> = (0..k)
                 .map(|i| par::map_range(n, 16, |j| instances[i].lane[j].add(&jl_comb_lane[j])))
                 .collect();
@@ -987,7 +1027,7 @@ pub fn benchmark_fold_vs_separate(
             }
         }
     }
-    let cs = sample_fold_challenges(&mut tr_norm, num_instances);
+    let cs = sample_fold_challenges(&mut tr_norm, num_instances, plan.tier);
     let ws_ntt: Vec<Vec<Ring71Ntt>> = witnesses
         .iter()
         .map(|w| w.iter().map(Ring71Coeff::to_ntt).collect())
@@ -1200,6 +1240,7 @@ mod tests {
 
     #[test]
     fn cyclo_sequential_additive_norm_growth_beats_multiplicative() {
+        use crate::ring71::sample_chal71_28_9;
         let n = 64usize;
         let steps = 8usize;
         let (plan, crs, instances, witnesses) = make_fixture(steps + 1, n, FoldMode::SharedLane, 1, 0xC1C10);
@@ -1404,5 +1445,59 @@ mod tests {
             verify_folded_ring71(&bad_outer_crs, &plan, &mut tr_v, &instances, &honest),
             Err(FoldError::JlTraceMismatch { instance: 0, copy: 0 })
         );
+    }
+
+    #[test]
+    fn fold_ring71_standard128_meets_delta0_and_roundtrips() {
+        use crate::ring71::root_hermite_delta0_ring71;
+
+        for &mode in &[FoldMode::SharedLane, FoldMode::HeterogeneousLanes] {
+            let k = 4usize;
+            let n = 64usize;
+            let in_bound_sq = (n * DEG71) as u128;
+            let plan = FoldPlan::build_for_tier(k, n, mode, in_bound_sq, SecurityTier::Standard128).unwrap();
+            assert_eq!(plan.tier, SecurityTier::Standard128);
+            assert_eq!(plan.outer_plan.tier, SecurityTier::Standard128);
+            assert!(root_hermite_delta0_ring71(plan.beta_fold_sq, plan.commit_rank) <= SecurityTier::Standard128.max_delta0_f64());
+            for rp in &plan.outer_plan.rounds {
+                assert!(root_hermite_delta0_ring71(rp.beta_a_sq, rp.rank_a) <= SecurityTier::Standard128.max_delta0_f64());
+                if rp.rank_o > 0 {
+                    assert!(root_hermite_delta0_ring71(rp.beta_o_sq, rp.rank_o) <= SecurityTier::Standard128.max_delta0_f64());
+                }
+            }
+            let crs = FoldCrs::setup(&plan, [0x77u8; 32]);
+            let mut rng = XofRng::from_seed([0x78u8; 32]);
+            let witnesses: Vec<Vec<Ring71Coeff>> = (0..k)
+                .map(|_| {
+                    (0..n)
+                        .map(|_| Ring71Coeff::from_signed(&core::array::from_fn(|_| (rng.fp().value() % 3) as i64 - 1)))
+                        .collect()
+                })
+                .collect();
+            let shared_lane: Vec<Ring71Ntt> =
+                (0..n).map(|_| Ring71Coeff(core::array::from_fn(|_| rng.fp())).to_ntt()).collect();
+            let instances: Vec<FoldInstance> = witnesses
+                .iter()
+                .map(|w| {
+                    let lane = match mode {
+                        FoldMode::SharedLane => shared_lane.clone(),
+                        FoldMode::HeterogeneousLanes => {
+                            (0..n).map(|_| Ring71Coeff(core::array::from_fn(|_| rng.fp())).to_ntt()).collect()
+                        }
+                    };
+                    let w_ntt: Vec<Ring71Ntt> = w.iter().map(Ring71Coeff::to_ntt).collect();
+                    let rhs = dot71(&lane, &w_ntt);
+                    let commit = crs.commit(w);
+                    FoldInstance { commit, lane, rhs }
+                })
+                .collect();
+            let mut tr_p = Transcript::new(b"fold71-s128");
+            let proof = prove_folded_ring71(&crs, &plan, &mut tr_p, &instances, &witnesses).unwrap();
+            let wire = proof.to_bytes();
+            let decoded = FoldRing71Proof::from_bytes(&plan, &wire).unwrap();
+            assert_eq!(decoded, proof);
+            let mut tr_v = Transcript::new(b"fold71-s128");
+            verify_folded_ring71(&crs, &plan, &mut tr_v, &instances, &decoded).unwrap();
+        }
     }
 }

@@ -667,7 +667,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     let (pr_ch, c_ch) = chan_co.prove(&bits, &mut rng, &mut tp2).unwrap();
     claims.extend(c_sh);
     claims.extend(c_ch);
-    let direct_open = prove_spine_akita(&params, &bits, &cstate, &claims, &mut tp2).unwrap();
+    let direct_open = prove_spine_akita(&params, &bits, cstate, &claims, &mut tp2).unwrap();
     assert!(direct_open.to_bytes(&params).len() * 2 < ref_pcs_bytes && direct_open.to_bytes(&params).len() < 64 * 1024);
 
     let mut tv2 = BinTranscript::new(b"spine-akita-direct");
@@ -845,7 +845,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     let (pr_ch_atk, c_ch_atk) = chan_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
     claims_atk.extend(c_sh_atk);
     claims_atk.extend(c_ch_atk);
-    let swapped_low = prove_spine_akita(&params, &other_bits, &other_cstate, &claims_atk, &mut tp_low_atk).unwrap();
+    let swapped_low = prove_spine_akita(&params, &other_bits, other_cstate, &claims_atk, &mut tp_low_atk).unwrap();
 
     let mut tv_low_swap = BinTranscript::new(b"spine-akita-low-swap");
     bind_spine_akita(&params, &trusted_root, &mut tv_low_swap).unwrap();

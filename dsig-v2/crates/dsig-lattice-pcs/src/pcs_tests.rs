@@ -609,3 +609,113 @@ fn adversarial_completeness_torture() {
         "observed ratio exceeded 0.80 safety margin (max_jl={overall_max_jl:.4}, max_final={overall_max_final:.4}): {hot_cases:#?}"
     );
 }
+
+#[test]
+fn adversarial_completeness_torture_standard128() {
+    use dsig_field::par;
+    use crate::jl::ProveError;
+    use crate::outer_lab::ratio_probe;
+    use crate::ring71::{SecurityTier, root_hermite_delta0_ring71};
+    use crate::ternary_bonsai::{PackedTernaryTile, commit_ternary_packed};
+
+    const SEEDS: usize = 128;
+    let mut total_failures = 0usize;
+    let mut overall_max_jl = 0.0f64;
+    let mut overall_max_final = 0.0f64;
+
+    for nv in [12usize, 16] {
+        let params = AkitaParams::setup_norm1_for_tier(nv, SecurityTier::Standard128, [0x61u8; 32]).unwrap();
+        assert_eq!(params.shape.tier, SecurityTier::Standard128);
+        assert!(root_hermite_delta0_ring71(params.shape.beta_b_sq, params.shape.kappa_0) <= 1.003409);
+        assert!(root_hermite_delta0_ring71(params.shape.beta_a_sq, params.shape.kappa_1) <= 1.003409);
+        for rp in &params.lab_plan_norm1.rounds {
+            assert!(root_hermite_delta0_ring71(rp.beta_a_sq, rp.rank_a) <= 1.003409);
+            if rp.rank_o > 0 {
+                assert!(root_hermite_delta0_ring71(rp.beta_o_sq, rp.rank_o) <= 1.003409);
+            }
+        }
+
+        let num_rings = params.shape.num_rings();
+        let n_col = params.shape.n_col;
+        let bit_cases: [(&str, Vec<u64>); 5] = [
+            ("s128_bit_all_zeros", vec![0u64; num_rings]),
+            ("s128_bit_all_ones", vec![u64::MAX; num_rings]),
+            ("s128_bit_sqwave_49", vec![0x0001_FFFF_FFFF_FFFFu64; num_rings]),
+            ("s128_bit_alternating", vec![0x5555_5555_5555_5555u64; num_rings]),
+            ("s128_bit_single_row_sq49", {
+                let mut w = vec![0u64; num_rings];
+                w[..n_col].fill(0x0001_FFFF_FFFF_FFFFu64);
+                w
+            }),
+        ];
+        for (label, words) in &bit_cases {
+            let st = commit_bits_packed(&params, words, [0x62u8; 32]);
+            ratio_probe::reset();
+            let outcomes: Vec<Result<(), ProveError>> = par::map_range(SEEDS, 1, |seed_idx| {
+                let mut rng = SplitMix64::new(0x5128_B170_0000u64 ^ ((nv as u64) << 16) ^ (seed_idx as u64));
+                let pt = random_point(&mut rng, nv);
+                let mut tr = Transcript::new(b"torture-s128-bit");
+                tr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+                let (v, pf) = prove_open(&params, &st, &pt, &mut tr)?;
+                let mut vtr = Transcript::new(b"torture-s128-bit");
+                vtr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+                verify_open(&params, &st.root, &pt, v, ColumnKind::Bit, None, &pf, &mut vtr)
+                    .expect("honest Standard128 bit proof must verify");
+                if seed_idx == 0 {
+                    let wire = pf.to_bytes();
+                    let decoded = crate::prover::AkitaProof::from_bytes(&params, ColumnKind::Bit, &wire)
+                        .expect("Standard128 canonical wire roundtrip");
+                    assert_eq!(decoded, pf);
+                }
+                Ok(())
+            });
+            let (max_jl, max_fin) = ratio_probe::read();
+            let errs = outcomes.iter().filter(|r| r.is_err()).count();
+            total_failures += errs;
+            overall_max_jl = overall_max_jl.max(max_jl);
+            overall_max_final = overall_max_final.max(max_fin);
+            eprintln!(
+                "[torture-s128] nv={nv:2} {label:<26} errs={errs:3}/{SEEDS} max_jl={max_jl:.4} max_fin={max_fin:.4}"
+            );
+        }
+
+        // Correlated ternary square-wave `[+1; 35] || [-1; 29]` (worst-case Phi_71 mode concentrator).
+        let pos_35 = (1u64 << 35) - 1;
+        let neg_29 = !pos_35;
+        let tile = PackedTernaryTile {
+            rows: 1,
+            cols: 1usize << nv,
+            num_rings_padded: num_rings,
+            pos_words: vec![pos_35; num_rings],
+            neg_words: vec![neg_29; num_rings],
+        };
+        let (st, _) = commit_ternary_packed(&params, &tile, [0x63u8; 32]);
+        ratio_probe::reset();
+        let outcomes: Vec<Result<(), ProveError>> = par::map_range(SEEDS, 1, |seed_idx| {
+            let mut rng = SplitMix64::new(0x5128_7E24_0000u64 ^ ((nv as u64) << 16) ^ (seed_idx as u64));
+            let pt = random_point(&mut rng, nv);
+            let mut tr = Transcript::new(b"torture-s128-tern");
+            tr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+            let (v, pf) = prove_open(&params, &st, &pt, &mut tr)?;
+            let mut vtr = Transcript::new(b"torture-s128-tern");
+            vtr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
+            verify_open(&params, &st.root, &pt, v, ColumnKind::Ternary, None, &pf, &mut vtr)
+                .expect("honest Standard128 ternary proof must verify");
+            Ok(())
+        });
+        let (max_jl, max_fin) = ratio_probe::read();
+        let errs = outcomes.iter().filter(|r| r.is_err()).count();
+        total_failures += errs;
+        overall_max_jl = overall_max_jl.max(max_jl);
+        overall_max_final = overall_max_final.max(max_fin);
+        eprintln!(
+            "[torture-s128] nv={nv:2} s128_tern_sqwave_35_29     errs={errs:3}/{SEEDS} max_jl={max_jl:.4} max_fin={max_fin:.4}"
+        );
+    }
+
+    assert_eq!(total_failures, 0, "Standard128 correlated-witness torture failures");
+    assert!(
+        overall_max_jl <= 0.80 && overall_max_final <= 0.80,
+        "Standard128 safety margin exceeded: max_jl={overall_max_jl:.4}, max_final={overall_max_final:.4}"
+    );
+}

@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dsig_binfield::clmul::clmul_u64;
-use dsig_binfield::poly::eq_table as bin_eq_table;
+use dsig_binfield::poly::{eq_eval as bin_eq_eval, eq_table as bin_eq_table, fold as bin_fold};
 #[cfg(test)]
 use dsig_binfield::poly::mle_eval_bits;
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
@@ -58,8 +58,8 @@ use dsig_lattice_pcs::commit::AkitaCommitment;
 use dsig_lattice_pcs::jl::{JL_COPIES, ProveError, TailError, ceil_sqrt, jl_proven_sq};
 use dsig_lattice_pcs::outer_lab::{
     ExtraTrace, OuterLabCrs, OuterLabPlan, OuterLabProof, absorb_round0_commit, commit_round0,
-    estimate_outer_lab_bytes, prove_after_round0_jl, prove_round0_jl, verify_after_round0_jl,
-    verify_round0_jl,
+    estimate_outer_lab_bytes, pack_l2_witness, prove_after_round0_jl, prove_round0_jl,
+    unpack_l2_witness, verify_after_round0_jl, verify_round0_jl,
 };
 use dsig_lattice_pcs::params::{BRIDGE_MASK_MAX, decomp_limbs_for_bits};
 use dsig_lattice_pcs::ring71::{
@@ -241,6 +241,31 @@ impl Gf162 {
         self.mul(self)
     }
 
+    /// Multiplicative inverse in `GF(2^162)` (`None` iff `self == ZERO`), via `a^(2^162 - 2)`.
+    pub fn inverse(self) -> Option<Self> {
+        if self == Self::ZERO {
+            return None;
+        }
+        #[inline]
+        fn sq_n(mut x: Gf162, n: usize) -> Gf162 {
+            for _ in 0..n {
+                x = x.square();
+            }
+            x
+        }
+        let p1 = self;
+        let p2 = sq_n(p1, 1).mul(p1);
+        let p4 = sq_n(p2, 2).mul(p2);
+        let p8 = sq_n(p4, 4).mul(p4);
+        let p16 = sq_n(p8, 8).mul(p8);
+        let p32 = sq_n(p16, 16).mul(p16);
+        let p64 = sq_n(p32, 32).mul(p32);
+        let p128 = sq_n(p64, 64).mul(p64);
+        let p160 = sq_n(p128, 32).mul(p32);
+        let p161 = sq_n(p160, 1).mul(p1);
+        Some(p161.square())
+    }
+
     pub fn from_coeffs_mod2(coeffs: &[i64; R243_DEG]) -> Self {
         let mut w = [0u64; 3];
         for (k, &v) in coeffs.iter().enumerate() {
@@ -332,9 +357,8 @@ fn unpack_gf162_slice(count: usize, bytes: &[u8]) -> Option<Vec<Gf162>> {
     (acc == 0 && src.next().is_none()).then_some(out)
 }
 
-/// Pack signed integers in `[-2^(BLINDED_PARITY_BITS-1), 2^(BLINDED_PARITY_BITS-1))` tightly.
-fn pack_blinded_parity(vals: &[i64; R243_DEG]) -> Vec<u8> {
-    let bits = BLINDED_PARITY_BITS;
+/// Pack `162` signed integers in `[-2^(bits-1), 2^(bits-1))` tightly.
+fn pack_signed_162(vals: &[i64; R243_DEG], bits: usize) -> Vec<u8> {
     let mask = (1u64 << bits) - 1;
     let mut out = Vec::with_capacity((R243_DEG * bits).div_ceil(8));
     let (mut acc, mut have) = (0u128, 0usize);
@@ -354,8 +378,7 @@ fn pack_blinded_parity(vals: &[i64; R243_DEG]) -> Vec<u8> {
     out
 }
 
-fn unpack_blinded_parity(bytes: &[u8]) -> Option<[i64; R243_DEG]> {
-    let bits = BLINDED_PARITY_BITS;
+fn unpack_signed_162(bytes: &[u8], bits: usize) -> Option<[i64; R243_DEG]> {
     if bytes.len() != (R243_DEG * bits).div_ceil(8) {
         return None;
     }
@@ -375,6 +398,57 @@ fn unpack_blinded_parity(bytes: &[u8]) -> Option<[i64; R243_DEG]> {
         have -= bits;
     }
     (acc == 0 && src.next().is_none()).then_some(out)
+}
+
+/// Pack signed integers in `[-2^(BLINDED_PARITY_BITS-1), 2^(BLINDED_PARITY_BITS-1))` tightly.
+fn pack_blinded_parity(vals: &[i64; R243_DEG]) -> Vec<u8> {
+    pack_signed_162(vals, BLINDED_PARITY_BITS)
+}
+
+fn unpack_blinded_parity(bytes: &[u8]) -> Option<[i64; R243_DEG]> {
+    unpack_signed_162(bytes, BLINDED_PARITY_BITS)
+}
+
+/// Multiply a `GF(2^64)` element by `X` modulo `X^64 + X^4 + X^3 + X + 1`.
+#[inline(always)]
+const fn gf64_mul_x(w: u64) -> u64 {
+    let top = (w >> 63) & 1;
+    (w << 1) ^ (0u64.wrapping_sub(top) & 0x1b)
+}
+
+/// Multiply a `BinExt = GF(2^64)[Y] / (Y^5 + Y^2 + 1)` element by `Y`.
+#[inline(always)]
+const fn binext_mul_y(e: BinExt) -> BinExt {
+    let [c0, c1, c2, c3, c4] = e.0;
+    BinExt([c4, c0, GF2_64(c1.0 ^ c4.0), c2, c3])
+}
+
+/// Multiply a `BinExt` element by `X` (the `GF(2^64)` generator) across all 5 limbs.
+#[inline(always)]
+const fn binext_mul_x(e: BinExt) -> BinExt {
+    BinExt([
+        GF2_64(gf64_mul_x(e.0[0].0)),
+        GF2_64(gf64_mul_x(e.0[1].0)),
+        GF2_64(gf64_mul_x(e.0[2].0)),
+        GF2_64(gf64_mul_x(e.0[3].0)),
+        GF2_64(gf64_mul_x(e.0[4].0)),
+    ])
+}
+
+#[inline(always)]
+const fn binext_bit(e: BinExt, t: usize) -> u64 {
+    (e.0[t >> 6].0 >> (t & 63)) & 1
+}
+
+fn sample_signed_162(rng: &mut XofRng, max_abs: i64) -> [i64; R243_DEG] {
+    let span = (2 * max_abs as u64) + 1;
+    let threshold = span.wrapping_neg() % span;
+    core::array::from_fn(|_| loop {
+        let x = rng.next_u64();
+        if x >= threshold {
+            break (x % span) as i64 - max_abs;
+        }
+    })
 }
 
 // ================================================================================================
@@ -1809,26 +1883,34 @@ fn chal_to_gf162(c: &[i8; R243_DEG]) -> Gf162 {
 }
 
 /// Prover commitment state retaining the Tier-0 `R_243` row commitments and Tier-1 `Ring71` root.
+///
+/// Every internal field (including the one-time parity mask `mask_raw`) is `pub(crate)` and
+/// non-`Clone` so external callers cannot extract or reuse the commitment's parity mask across
+/// two openings.
 pub struct SpineLaBinius71CommitState {
     /// Tier-0 centered row commitments `[row][prime][u][coeff]` in `(-p_r/2, p_r/2]`.
-    pub tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
+    pub(crate) tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
     /// Decomposed digits of `tier0` packed into `Ring71Coeff` rings.
-    pub g_t: Vec<Ring71Coeff>,
+    pub(crate) g_t: Vec<Ring71Coeff>,
     /// Short `Ring71Coeff` blinders for `root`.
-    pub blinders: Vec<Ring71Coeff>,
+    pub(crate) blinders: Vec<Ring71Coeff>,
     /// Raw signed parity masks `m[0..162]` in `[-BRIDGE_MASK_MAX, BRIDGE_MASK_MAX]`.
-    pub mask_raw: [i64; R243_DEG],
+    pub(crate) mask_raw: [i64; R243_DEG],
     /// Decomposed digits of `mask_raw` packed into `Ring71Coeff` rings.
-    pub g_m: Vec<Ring71Coeff>,
+    pub(crate) g_m: Vec<Ring71Coeff>,
     /// Compact `Ring71` root commitment `B * (g_t || blinders || g_m)`.
-    pub root: AkitaCommitment,
+    pub(crate) root: AkitaCommitment,
     /// Exact count of nonzero bit additions performed in Tier-0 leaf commitment (`0` muls!).
-    pub tier0_adds: usize,
+    pub(crate) tier0_adds: usize,
 }
 
 impl SpineLaBinius71CommitState {
     pub fn root(&self) -> &AkitaCommitment {
         &self.root
+    }
+
+    pub fn tier0_adds(&self) -> usize {
+        self.tier0_adds
     }
 }
 
@@ -2746,10 +2828,6 @@ impl SpineLaBinius71Prover {
         self.commit.root()
     }
 
-    pub fn commit_state(&self) -> &SpineLaBinius71CommitState {
-        &self.commit
-    }
-
     /// Run a transparent `dsig-spine` coprocessor on the shared table and record its claims.
     pub fn run<C: CoProver>(&mut self, co: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, C::Error> {
         t.absorb(LABEL_RUN, &(self.runs as u64).to_le_bytes());
@@ -2823,6 +2901,4247 @@ impl SpineLaBinius71Verifier {
         }
         verify_spine_labinius71(&self.params, &self.root, &self.claims, opening, t)
     }
+}
+
+// ================================================================================================
+// Section 9: Zero-Knowledge `LaBinius71` (`SLBZ` v1)
+// ================================================================================================
+
+/// Canonical 4-byte wire magic prefix for [`SpineLaBinius71ZkProof::to_bytes`].
+pub const SPINE_LABINIUS71_ZK_MAGIC: [u8; 4] = *b"SLBZ";
+
+/// Transparent CRS seed expanded into the `SLBZ` Tier-0 `R_243`, Tier-1 `Ring71` root & mask, and
+/// `OuterLab` matrices.
+pub const LABINIUS71_ZK_CRS_SEED: [u8; 32] = *b"dsig-compress/labinius71-zk/v1\0\0";
+
+/// Maximum signed magnitude of the `SLBZ` parity masks (`|m_k| <= 2^34`).
+pub const ZK_PARITY_MASK_MAX: i64 = 1i64 << 34;
+
+/// Signed bit-width of each of the `162` `SLBZ` blinded parity integers (`750 B`).
+pub const ZK_BLINDED_PARITY_BITS: usize = 37;
+
+const LABEL_ZK_PARAMS: &[u8] = b"dsig-compress/labinius71-zk/params";
+const LABEL_ZK_ROOT: &[u8] = b"dsig-compress/labinius71-zk/root";
+const LABEL_ZK_OPEN: &[u8] = b"dsig-compress/labinius71-zk/open";
+const LABEL_ZK_STATEMENT: &[u8] = b"dsig-compress/labinius71-zk/statement";
+const LABEL_ZK_RUN: &[u8] = b"dsig-compress/labinius71-zk/run";
+const LABEL_ZK_UZK: &[u8] = b"dsig-compress/labinius71-zk/u-zk";
+const LABEL_ZK_BATCH_HDR: &[u8] = b"dsig-compress/labinius71-zk/batch-hdr";
+const LABEL_ZK_BATCH_PT: &[u8] = b"dsig-compress/labinius71-zk/batch-pt";
+const LABEL_ZK_BATCH_VAL: &[u8] = b"dsig-compress/labinius71-zk/batch-val";
+const LABEL_ZK_BATCH_MASK_SUM: &[u8] = b"dsig-compress/labinius71-zk/batch-mask-sum";
+const LABEL_ZK_BATCH_ROUND: &[u8] = b"dsig-compress/labinius71-zk/batch-round";
+const LABEL_ZK_RS_S: &[u8] = b"dsig-compress/labinius71-zk/rs-s";
+const LABEL_ZK_RS_LAMBDA: &[u8] = b"dsig-compress/labinius71-zk/rs-lambda";
+const LABEL_ZK_RS_MASK_SUM: &[u8] = b"dsig-compress/labinius71-zk/rs-mask-sum";
+const LABEL_ZK_RS_ROUND: &[u8] = b"dsig-compress/labinius71-zk/rs-round";
+const LABEL_ZK_ROW_EVALS: &[u8] = b"dsig-compress/labinius71-zk/row-evals";
+const LABEL_ZK_Y_BLIND: &[u8] = b"dsig-compress/labinius71-zk/y-blind";
+const LABEL_ZK_ROW_FOLD_NONCE: &[u8] = b"dsig-compress/labinius71-zk/row-fold-nonce";
+const LABEL_ZK_COMB_CHAL: &[u8] = b"dsig-compress/labinius71-zk/comb-chal";
+const LABEL_ZK_PARITY: &[u8] = b"dsig-compress/labinius71-zk/blinded-parity";
+
+/// Characteristic-2 zero-knowledge sumcheck mask over `GF(2^162)`:
+/// `g(x) = sum_{k < vars} g_k(x_k) * prod_{j != k} x_j`, with `deg(g_k) = 2`
+/// (`polys[k] = [a0, a1, a2]` representing `a0 + a1 X + a2 X^2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gf162Char2Mask {
+    pub polys: Vec<[Gf162; 3]>,
+}
+
+impl Gf162Char2Mask {
+    pub fn random(vars: usize, rng: &mut XofRng) -> Self {
+        let polys = (0..vars)
+            .map(|_| {
+                core::array::from_fn(|_| {
+                    Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()])
+                })
+            })
+            .collect();
+        Self { polys }
+    }
+
+    pub fn vars(&self) -> usize {
+        self.polys.len()
+    }
+
+    /// `g_k(0) + g_k(1) = a1 + a2` in characteristic 2.
+    #[inline]
+    pub fn sum01(&self, k: usize) -> Gf162 {
+        self.polys[k][1].add(self.polys[k][2])
+    }
+
+    /// `G = sum_{x in {0,1}^n} g(x) = sum_k (g_k(0) + g_k(1))`.
+    pub fn hypercube_sum(&self) -> Gf162 {
+        (0..self.vars()).fold(Gf162::ZERO, |acc, k| acc.add(self.sum01(k)))
+    }
+
+    /// `g_k(x) = a0 + x (a1 + x a2)`.
+    #[inline]
+    pub fn eval_univariate(&self, k: usize, x: Gf162) -> Gf162 {
+        let [a0, a1, a2] = self.polys[k];
+        a0.add(x.mul(a1.add(x.mul(a2))))
+    }
+
+    /// `g(point) = sum_k g_k(point[k]) * prod_{j != k} point[j]`.
+    pub fn value(&self, point: &[Gf162]) -> Gf162 {
+        assert_eq!(point.len(), self.vars());
+        let evals: Vec<Gf162> = point
+            .iter()
+            .enumerate()
+            .map(|(k, &r)| self.eval_univariate(k, r))
+            .collect();
+        gf162_mask_value(point, &evals)
+    }
+}
+
+/// Evaluate `sum_k evals[k] * prod_{j != k} point[j]` in `GF(2^162)`.
+pub fn gf162_mask_value(point: &[Gf162], evals: &[Gf162]) -> Gf162 {
+    assert_eq!(point.len(), evals.len());
+    let n = point.len();
+    let mut suffix = vec![Gf162::ONE; n + 1];
+    for k in (0..n).rev() {
+        suffix[k] = suffix[k + 1].mul(point[k]);
+    }
+    let mut prefix = Gf162::ONE;
+    let mut acc = Gf162::ZERO;
+    for k in 0..n {
+        acc = acc.add(evals[k].mul(prefix.mul(suffix[k + 1])));
+        prefix = prefix.mul(point[k]);
+    }
+    acc
+}
+
+/// Streaming round state of [`Gf162Char2Mask`] emitting `[c0, c2]` per round.
+pub struct Gf162MaskedProver<'a> {
+    mask: &'a Gf162Char2Mask,
+    rho: Gf162,
+    round: usize,
+    prefix: Gf162,
+    acc: Gf162,
+    suffix: Vec<Gf162>,
+}
+
+impl<'a> Gf162MaskedProver<'a> {
+    pub fn new(mask: &'a Gf162Char2Mask, rho: Gf162) -> Self {
+        let n = mask.vars();
+        let mut suffix = vec![Gf162::ZERO; n];
+        for k in (0..n.saturating_sub(1)).rev() {
+            suffix[k] = suffix[k + 1].add(mask.sum01(k + 1));
+        }
+        Self { mask, rho, round: 0, prefix: Gf162::ONE, acc: Gf162::ZERO, suffix }
+    }
+
+    /// `[c0, c2]` of `rho * s^g_k(X)` for the current round `k`.
+    #[inline]
+    pub fn round_c0_c2(&self) -> [Gf162; 2] {
+        let scale = self.rho.mul(self.prefix);
+        let [a0, _, a2] = self.mask.polys[self.round];
+        [scale.mul(a0), scale.mul(a2)]
+    }
+
+    /// Full `[c0, c1, c2]` coefficients of `rho * s^g_k(X)` for round `k`.
+    #[inline]
+    pub fn round_poly_coeffs(&self) -> [Gf162; 3] {
+        let k = self.round;
+        let [a0, a1, a2] = self.mask.polys[k];
+        let c = self.acc.add(self.prefix.mul(self.suffix[k]));
+        [
+            self.rho.mul(self.prefix.mul(a0)),
+            self.rho.mul(self.prefix.mul(a1).add(c)),
+            self.rho.mul(self.prefix.mul(a2)),
+        ]
+    }
+
+    #[inline]
+    pub fn bind(&mut self, r: Gf162) {
+        let e = self.mask.eval_univariate(self.round, r);
+        self.acc = self.acc.mul(r).add(self.prefix.mul(e));
+        self.prefix = self.prefix.mul(r);
+        self.round += 1;
+    }
+}
+
+/// Degree-2 characteristic-2 mask over `BinExt = GF(2^320)` for zero-knowledge claim batching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinExtChar2Mask {
+    pub polys: Vec<[BinExt; 3]>,
+}
+
+impl BinExtChar2Mask {
+    pub fn random(vars: usize, rng: &mut XofRng) -> Self {
+        let polys = (0..vars)
+            .map(|_| {
+                core::array::from_fn(|_| {
+                    BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+                })
+            })
+            .collect();
+        Self { polys }
+    }
+
+    pub fn vars(&self) -> usize {
+        self.polys.len()
+    }
+
+    #[inline]
+    pub fn sum01(&self, k: usize) -> BinExt {
+        self.polys[k][1] ^ self.polys[k][2]
+    }
+
+    pub fn hypercube_sum(&self) -> BinExt {
+        (0..self.vars()).fold(BinExt::ZERO, |acc, k| acc ^ self.sum01(k))
+    }
+
+    #[inline]
+    pub fn eval_univariate(&self, k: usize, x: BinExt) -> BinExt {
+        let [a0, a1, a2] = self.polys[k];
+        a0 ^ (x * (a1 ^ (x * a2)))
+    }
+
+    pub fn value(&self, point: &[BinExt]) -> BinExt {
+        assert_eq!(point.len(), self.vars());
+        let n = point.len();
+        let mut suffix = vec![BinExt::ONE; n + 1];
+        for k in (0..n).rev() {
+            suffix[k] = suffix[k + 1] * point[k];
+        }
+        let mut prefix = BinExt::ONE;
+        let mut acc = BinExt::ZERO;
+        for k in 0..n {
+            acc ^= self.eval_univariate(k, point[k]) * prefix * suffix[k + 1];
+            prefix = prefix * point[k];
+        }
+        acc
+    }
+}
+
+struct BinExtMaskedProver<'a> {
+    mask: &'a BinExtChar2Mask,
+    rho: BinExt,
+    round: usize,
+    prefix: BinExt,
+}
+
+impl<'a> BinExtMaskedProver<'a> {
+    fn new(mask: &'a BinExtChar2Mask, rho: BinExt) -> Self {
+        Self { mask, rho, round: 0, prefix: BinExt::ONE }
+    }
+
+    #[inline]
+    fn round_c0_c2(&self) -> [BinExt; 2] {
+        let scale = self.rho * self.prefix;
+        let [a0, _, a2] = self.mask.polys[self.round];
+        [scale * a0, scale * a2]
+    }
+
+    #[inline]
+    fn bind(&mut self, r: BinExt) {
+        self.prefix = self.prefix * r;
+        self.round += 1;
+    }
+}
+
+#[inline]
+fn binext_round_eval(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt {
+    c0 ^ (r * ((claim ^ c2) ^ (c2 * r)))
+}
+
+/// Geometry and exact Core-SVP Module-SIS / wraparound bounds of `SLBZ` v1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpineLaBinius71ZkShape {
+    pub bit_vars: usize,
+    pub tier: SecurityTier,
+    pub l_row: usize,
+    pub l_col: usize,
+    pub m_rows: usize,
+    pub n_col: usize,
+    pub b_t: u32,
+    pub d_t: usize,
+    pub b_m: u32,
+    pub d_m: usize,
+    pub b_h: u32,
+    pub d_h: usize,
+    pub kappa_0: usize,
+    pub kappa_root: usize,
+    pub b_z_sq: u128,
+    pub w1_bound_sq: u128,
+    pub beta_root_sq: u128,
+    pub beta_t0_sq: u128,
+    pub p_max_honest: i64,
+}
+
+impl SpineLaBinius71ZkShape {
+    /// Total Tier-0 rows including the 1 random `{0, 1}` blinding row `W_{m_rows}`.
+    pub const fn m_rows_total(&self) -> usize {
+        self.m_rows + 1
+    }
+
+    /// Number of `Ring71` blinders per hiding Tier-1 commitment (`2 * kappa_root`, Module-LWE hiding).
+    pub const fn num_blinders(&self) -> usize {
+        2 * self.kappa_root
+    }
+
+    pub const fn rings_z(&self) -> usize {
+        (self.n_col * R243_DEG).div_ceil(DEG71)
+    }
+
+    pub const fn gt_scalars(&self) -> usize {
+        self.m_rows_total() * R243_NUM_PRIMES * self.kappa_0 * R243_DEG * self.d_t
+    }
+
+    pub const fn rings_gt(&self) -> usize {
+        self.gt_scalars().div_ceil(DEG71)
+    }
+
+    pub const fn gm_scalars(&self) -> usize {
+        R243_DEG * self.d_m
+    }
+
+    pub const fn rings_gm(&self) -> usize {
+        self.gm_scalars().div_ceil(DEG71)
+    }
+
+    pub const fn len_root_witness(&self) -> usize {
+        self.rings_gt() + self.num_blinders() + self.rings_gm()
+    }
+
+    pub const fn gh_scalars(&self) -> usize {
+        R243_NUM_PRIMES * self.kappa_0 * R243_DEG * self.d_h
+    }
+
+    pub const fn rings_gh(&self) -> usize {
+        self.gh_scalars().div_ceil(DEG71)
+    }
+
+    /// Total committed opening-mask bits in `u_zk`:
+    /// `g_batch (3 * N * 320) + delta_s (128 * 320) + g_rs (3 * (N - 7) * 162) + delta_y (m_rows * 162)`.
+    pub const fn zk_mask_bits(&self) -> usize {
+        let hi_vars = self.bit_vars - R243_LEAF_LOG2;
+        (3 * self.bit_vars + R243_LEAF_BITS) * 320 + (3 * hi_vars + self.m_rows) * R243_DEG
+    }
+
+    pub const fn rings_zk_bits(&self) -> usize {
+        self.zk_mask_bits().div_ceil(DEG71)
+    }
+
+    pub const fn len_zk_witness(&self) -> usize {
+        self.rings_zk_bits() + self.num_blinders()
+    }
+
+    /// Total `Ring71Coeff` rings entering `OuterLab` round 0:
+    /// `(z || g_t || blinders || g_m || g_h || u_zk_bits || blinders_zk)`.
+    pub const fn w1_len(&self) -> usize {
+        self.rings_z() + self.len_root_witness() + self.rings_gh() + self.len_zk_witness()
+    }
+
+    pub const fn commit_wire_bytes(&self) -> usize {
+        self.kappa_root * RING71_WIRE_BYTES
+    }
+
+    pub fn with_tier(bit_vars: usize, tier: SecurityTier) -> Option<Self> {
+        if !(MIN_BIT_VARS..=MAX_BIT_VARS).contains(&bit_vars) {
+            return None;
+        }
+        let lm = bit_vars - R243_LEAF_LOG2;
+        let max_l_row = lm.saturating_sub(1).min(7);
+        let mut best: Option<(usize, Self)> = None;
+        for l_row in 1..=max_l_row {
+            let l_col = lm - l_row;
+            if l_col == 0 {
+                continue;
+            }
+            for b_t in [5u32, 6, 7, 8] {
+                for b_h in [5u32, 6, 7, 8] {
+                    let Some(cand) = Self::eval_candidate(bit_vars, l_row, l_col, b_t, b_h, tier) else {
+                        continue;
+                    };
+                    let Some(plan) = OuterLabPlan::build_for_tier(cand.w1_len(), cand.w1_bound_sq, tier) else {
+                        continue;
+                    };
+                    let est = 2 * cand.commit_wire_bytes()
+                        + ((cand.m_rows + 1) * R243_DEG).div_ceil(8)
+                        + estimate_outer_lab_bytes(&plan);
+                    if best.as_ref().is_none_or(|(b, _)| est < *b) {
+                        best = Some((est, cand));
+                    }
+                }
+            }
+        }
+        best.map(|(_, s)| s)
+    }
+
+    fn eval_candidate(
+        bit_vars: usize,
+        l_row: usize,
+        l_col: usize,
+        b_t: u32,
+        b_h: u32,
+        tier: SecurityTier,
+    ) -> Option<Self> {
+        const MAX_BETA_71_SQ: u128 = HALF_P61 * HALF_P61;
+        const MAX_BOUND_SQ: u128 = 1u128 << 114;
+
+        let m_rows = 1usize << l_row;
+        let n_col = 1usize << l_col;
+        let m_tot = m_rows + 1;
+        let p_max = R243_PRIMES[0] as u128;
+        if (R243_CHAL_WEIGHT * m_tot) as u128 >= p_max / 2 {
+            return None;
+        }
+
+        let (d_t, sq_t_1) = exact_small_decomp_params(b_t, p_max / 2);
+        let b_m = b_t;
+        let (d_m, sq_m_1) = exact_small_decomp_params(b_m, ZK_PARITY_MASK_MAX as u128);
+
+        let hi_vars = bit_vars - R243_LEAF_LOG2;
+        let len_zk_bits = (3 * bit_vars + R243_LEAF_BITS) * 320 + (3 * hi_vars + m_rows) * R243_DEG;
+
+        let grow_z: u128 = if bit_vars >= 16 { 140 } else { 180 };
+        let base_z_sq = grow_z.checked_shl(bit_vars as u32)?;
+        // Account for the +1 random blinding row (`162` uniform bits/leaf vs `128` data bits/leaf).
+        let data_bits_row = (m_rows * R243_LEAF_BITS) as u128;
+        let b_z_sq = base_z_sq
+            .checked_mul(data_bits_row + R243_DEG as u128)?
+            .div_ceil(data_bits_row);
+        let b_z = ceil_sqrt(b_z_sq);
+
+        let cs_col = ceil_sqrt((R243_DEG as u128).checked_mul(n_col as u128)?);
+        let p_max_honest_u = cs_col.checked_mul(b_z)?.checked_add(len_zk_bits as u128)?;
+        let p_max_honest = i64::try_from(p_max_honest_u).ok()?;
+        if p_max_honest.checked_add(2 * ZK_PARITY_MASK_MAX)? >= (1i64 << (ZK_BLINDED_PARITY_BITS - 1)) {
+            return None;
+        }
+        let h_inf_honest = cs_col
+            .checked_mul(b_z)?
+            .checked_add((R243_CHAL_WEIGHT * m_tot) as u128)?;
+        let (d_h, sq_h_1) = exact_small_decomp_params(b_h, h_inf_honest);
+
+        let rad_t = radix_sum_pow2(b_t, d_t)?;
+        let rad_m = radix_sum_pow2(b_m, d_m)?;
+        let rad_h = radix_sum_pow2(b_h, d_h)?;
+        let cs_row_chal = ceil_sqrt((4 * R243_CHAL_WEIGHT as u128).checked_mul(m_tot as u128)?);
+        let cs_zk_bits = ceil_sqrt(len_zk_bits as u128);
+        let t0_factor = ceil_sqrt(12u128 * (4 * R243_CHAL_WEIGHT as u128) * (4 * R243_CHAL_WEIGHT as u128));
+
+        let mut kappa_0 = 3usize;
+        let mut kappa_root = 3usize;
+        let mut w1_bound_sq = 0u128;
+        let mut beta_root_sq = 0u128;
+        let mut beta_t0_sq = 0u128;
+        let mut converged = false;
+
+        for _ in 0..10 {
+            let half_bt = 1u128 << (b_t - 1);
+            let b_gt_sq = (m_tot as u128)
+                .checked_mul(R243_NUM_PRIMES as u128)?
+                .checked_mul(kappa_0 as u128)?
+                .checked_mul(R243_DEG as u128)?
+                .checked_mul(sq_t_1)?;
+            // `2 * kappa_root` blinders for `root` + `2 * kappa_root` blinders for `u_zk_commit`.
+            let b_bl_sq = (4 * kappa_root as u128)
+                .checked_mul(DEG71 as u128)?
+                .checked_mul(half_bt * half_bt)?;
+            let b_gm_sq = (R243_DEG as u128).checked_mul(sq_m_1)?;
+            let b_gh_sq = (R243_NUM_PRIMES as u128)
+                .checked_mul(kappa_0 as u128)?
+                .checked_mul(R243_DEG as u128)?
+                .checked_mul(sq_h_1)?;
+            let b_zk_sq = len_zk_bits as u128;
+
+            w1_bound_sq = b_z_sq
+                .checked_add(b_gt_sq)?
+                .checked_add(b_bl_sq)?
+                .checked_add(b_gm_sq)?
+                .checked_add(b_gh_sq)?
+                .checked_add(b_zk_sq)?;
+            if w1_bound_sq >= MAX_BOUND_SQ {
+                return None;
+            }
+            let b_ext = ceil_sqrt(jl_proven_sq(w1_bound_sq)?);
+
+            let beta_root = b_ext.checked_mul(2)?;
+            beta_root_sq = beta_root.checked_mul(beta_root)?;
+            if beta_root_sq >= MAX_BETA_71_SQ {
+                return None;
+            }
+
+            let beta_t0 = t0_factor.checked_mul(b_ext)?;
+            if beta_t0.checked_mul(2)? >= R243_Q {
+                return None;
+            }
+            beta_t0_sq = beta_t0.checked_mul(beta_t0)?;
+
+            let crt_wrap = p_max
+                .checked_mul(cs_col)?
+                .checked_mul(b_ext)?
+                .checked_add(cs_row_chal.checked_mul(rad_t)?.checked_mul(b_ext)?)?
+                .checked_add(p_max.checked_mul(rad_h)?.checked_mul(b_ext)?)?;
+            let par_wrap = cs_col
+                .checked_add(cs_zk_bits)?
+                .checked_add(2u128.checked_mul(rad_m)?)?
+                .checked_mul(b_ext)?
+                .checked_add(p_max_honest_u.checked_add(2 * ZK_PARITY_MASK_MAX as u128)?)?;
+            if crt_wrap >= HALF_P61 || par_wrap >= HALF_P61 {
+                return None;
+            }
+
+            let nk0 = sis_rank_ring243_for_tier(beta_t0_sq, 1, tier);
+            let nkr = sis_rank_ring71_for_tier(beta_root_sq, 1, tier);
+            if nk0 == kappa_0 && nkr == kappa_root {
+                converged = true;
+                break;
+            }
+            kappa_0 = nk0;
+            kappa_root = nkr;
+        }
+        if !converged {
+            return None;
+        }
+        Some(Self {
+            bit_vars,
+            tier,
+            l_row,
+            l_col,
+            m_rows,
+            n_col,
+            b_t,
+            d_t,
+            b_m,
+            d_m,
+            b_h,
+            d_h,
+            kappa_0,
+            kappa_root,
+            b_z_sq,
+            w1_bound_sq,
+            beta_root_sq,
+            beta_t0_sq,
+            p_max_honest,
+        })
+    }
+}
+
+struct ZkParamsInner {
+    shape: SpineLaBinius71ZkShape,
+    crs_seed: [u8; 32],
+    tier0_f_by_col: Vec<Vec<[i16; R243_DEG]>>,
+    tier0_f_double_by_col: Vec<Vec<[u16; 2 * R243_IDX]>>,
+    root_b_ntt: Vec<Vec<Ring71Ntt>>,
+    zk_b_ntt: Vec<Vec<Ring71Ntt>>,
+    lab_plan: OuterLabPlan,
+    lab_crs: OuterLabCrs,
+}
+
+/// Public parameters of zero-knowledge `SpineLaBinius71Zk` (`SLBZ` v1), cached per `(bit_vars, tier)`.
+#[derive(Clone)]
+pub struct SpineLaBinius71ZkParams {
+    pub bit_vars: usize,
+    pub shape: SpineLaBinius71ZkShape,
+    inner: Arc<ZkParamsInner>,
+}
+
+fn sample_tier0_f_tables(
+    rng: &mut XofRng,
+    kappa_0: usize,
+    n_col: usize,
+) -> (Vec<Vec<[i16; R243_DEG]>>, Vec<Vec<[u16; 2 * R243_IDX]>>) {
+    let total_ru = R243_NUM_PRIMES * kappa_0;
+    let mut tier0_f_by_col = vec![vec![[0i16; R243_DEG]; total_ru]; n_col];
+    let mut tier0_f_double_by_col = vec![vec![[0u16; 2 * R243_IDX]; total_ru]; n_col];
+    for (r, &p) in R243_PRIMES.iter().enumerate() {
+        let p64 = p as u64;
+        let threshold = p64.wrapping_neg() % p64;
+        let row_seeds: Vec<[u8; 32]> = (0..kappa_0)
+            .map(|_| {
+                let mut s = [0u8; 32];
+                rng.fill(&mut s);
+                s
+            })
+            .collect();
+        let rows: Vec<(Vec<[i16; R243_DEG]>, Vec<[u16; 2 * R243_IDX]>)> = par::map_range(kappa_0, 1, |u| {
+            let mut rrng = XofRng::from_seed(row_seeds[u]);
+            let mut centered = Vec::with_capacity(n_col);
+            let mut doubled = Vec::with_capacity(n_col);
+            for _ in 0..n_col {
+                let mut c = [0i16; R243_DEG];
+                let mut d = [0u16; 2 * R243_IDX];
+                for k in 0..R243_DEG {
+                    let v = loop {
+                        let x = rrng.next_u64();
+                        if x >= threshold {
+                            break (x % p64) as u16;
+                        }
+                    };
+                    c[k] = center_mod_p(v, p);
+                    d[k] = v;
+                    d[R243_IDX + k] = v;
+                }
+                centered.push(c);
+                doubled.push(d);
+            }
+            (centered, doubled)
+        });
+        for (u, (c_col, d_col)) in rows.into_iter().enumerate() {
+            let ru = r * kappa_0 + u;
+            for j in 0..n_col {
+                tier0_f_by_col[j][ru] = c_col[j];
+                tier0_f_double_by_col[j][ru] = d_col[j];
+            }
+        }
+    }
+    (tier0_f_by_col, tier0_f_double_by_col)
+}
+
+fn build_zk_params_inner(bit_vars: usize, tier: SecurityTier, seed: [u8; 32]) -> Option<Arc<ZkParamsInner>> {
+    let shape = SpineLaBinius71ZkShape::with_tier(bit_vars, tier)?;
+    let lab_plan = OuterLabPlan::build_for_tier(shape.w1_len(), shape.w1_bound_sq, tier)?;
+    let mut rng = XofRng::from_seed(seed);
+    let (tier0_f_by_col, tier0_f_double_by_col) = sample_tier0_f_tables(&mut rng, shape.kappa_0, shape.n_col);
+    let root_b_ntt = sample_ring71_ntt_matrix(&mut rng, shape.kappa_root, shape.len_root_witness());
+    let zk_b_ntt = sample_ring71_ntt_matrix(&mut rng, shape.kappa_root, shape.len_zk_witness());
+    let mut lab_seed = [0u8; 32];
+    rng.fill(&mut lab_seed);
+    let lab_crs = OuterLabCrs::setup(&lab_plan, lab_seed);
+    Some(Arc::new(ZkParamsInner {
+        shape,
+        crs_seed: seed,
+        tier0_f_by_col,
+        tier0_f_double_by_col,
+        root_b_ntt,
+        zk_b_ntt,
+        lab_plan,
+        lab_crs,
+    }))
+}
+
+fn cached_zk_params_inner(bit_vars: usize, tier: SecurityTier) -> Option<Arc<ZkParamsInner>> {
+    type Cache = Mutex<HashMap<(usize, u8), Arc<ZkParamsInner>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (bit_vars, tier as u8);
+    if let Some(existing) = cache.lock().unwrap().get(&key).cloned() {
+        return Some(existing);
+    }
+    let built = build_zk_params_inner(bit_vars, tier, LABINIUS71_ZK_CRS_SEED)?;
+    let mut guard = cache.lock().unwrap();
+    Some(guard.entry(key).or_insert_with(|| built.clone()).clone())
+}
+
+impl SpineLaBinius71ZkParams {
+    pub fn new(bit_vars: usize) -> Option<Self> {
+        Self::with_tier(bit_vars, SecurityTier::Everyday80)
+    }
+
+    pub fn for_layout(layout: &Layout) -> Option<Self> {
+        Self::new(layout.bit_vars())
+    }
+
+    pub fn with_tier(bit_vars: usize, tier: SecurityTier) -> Option<Self> {
+        let inner = cached_zk_params_inner(bit_vars, tier)?;
+        Some(Self { bit_vars, shape: inner.shape, inner })
+    }
+
+    pub fn tier0_delta0(&self) -> f64 {
+        root_hermite_delta0_ring243(self.shape.beta_t0_sq, self.shape.kappa_0)
+    }
+
+    pub fn root_delta0(&self) -> f64 {
+        root_hermite_delta0_ring71(self.shape.beta_root_sq, self.shape.kappa_root)
+    }
+
+    pub fn lab_plan(&self) -> &OuterLabPlan {
+        &self.inner.lab_plan
+    }
+
+    pub fn check(&self) -> Result<(), LaBinius71Error> {
+        let ok = self.bit_vars == self.shape.bit_vars
+            && self.shape == self.inner.shape
+            && self.inner.crs_seed == LABINIUS71_ZK_CRS_SEED
+            && self.shape.l_row + self.shape.l_col + R243_LEAF_LOG2 == self.bit_vars
+            && self.inner.lab_plan.n0 == self.shape.w1_len();
+        if ok { Ok(()) } else { Err(LaBinius71Error::Shape) }
+    }
+
+    pub fn descriptor(&self) -> Vec<u8> {
+        let s = &self.shape;
+        let mut out = Vec::with_capacity(4 + 32 + 8 * 14 + 128);
+        out.extend_from_slice(&SPINE_LABINIUS71_ZK_MAGIC);
+        out.extend_from_slice(&self.inner.crs_seed);
+        out.push(s.tier as u8);
+        for v in [
+            s.bit_vars,
+            s.l_row,
+            s.l_col,
+            s.b_t as usize,
+            s.d_t,
+            s.b_m as usize,
+            s.d_m,
+            s.b_h as usize,
+            s.d_h,
+            s.kappa_0,
+            s.kappa_root,
+        ] {
+            out.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&s.b_z_sq.to_le_bytes());
+        out.extend_from_slice(&s.w1_bound_sq.to_le_bytes());
+        out.extend_from_slice(&self.inner.lab_plan.transcript_bytes());
+        out
+    }
+}
+
+/// One-time `SLBZ` commitment state (all internal fields crate-private & non-`Clone`).
+pub struct SpineLaBinius71ZkCommitState {
+    pub(crate) blind_row: Vec<Gf162>,
+    pub(crate) tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
+    pub(crate) g_t: Vec<Ring71Coeff>,
+    pub(crate) blinders: Vec<Ring71Coeff>,
+    pub(crate) mask_raw: [i64; R243_DEG],
+    pub(crate) g_m: Vec<Ring71Coeff>,
+    pub(crate) root: AkitaCommitment,
+    pub(crate) tier0_adds: usize,
+}
+
+impl SpineLaBinius71ZkCommitState {
+    pub fn root(&self) -> &AkitaCommitment {
+        &self.root
+    }
+
+    pub fn tier0_adds(&self) -> usize {
+        self.tier0_adds
+    }
+}
+
+/// Byte breakdown of a canonical [`SpineLaBinius71ZkProof`] (`SLBZ` v1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpineLaBinius71ZkBytes {
+    pub magic: usize,
+    pub root: usize,
+    pub u_zk_commit: usize,
+    pub zk_batch: usize,
+    pub masked_s_evals: usize,
+    pub zk_rs_and_rows: usize,
+    pub blinded_parity: usize,
+    pub row_fold_nonce: usize,
+    pub outer_lab: usize,
+}
+
+impl SpineLaBinius71ZkBytes {
+    pub fn total(&self) -> usize {
+        self.magic
+            + self.root
+            + self.u_zk_commit
+            + self.zk_batch
+            + self.masked_s_evals
+            + self.zk_rs_and_rows
+            + self.blinded_parity
+            + self.row_fold_nonce
+            + self.outer_lab
+    }
+}
+
+/// Zero-knowledge `LaBinius71` proof (`SLBZ` v1): hides `S_0..S_127`, the `GF(2^320)` batching
+/// sumcheck, the `(N - 7)`-round `GF(2^162)` ring-switching sumcheck, and all `m_rows` Tier-0
+/// row evaluations `Y_i` under committed masks and a random `{0, 1}` blinding row `W_{m_rows}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpineLaBinius71ZkProof {
+    pub root: AkitaCommitment,
+    pub u_zk_commit: AkitaCommitment,
+    pub batch_mask_sum: BinExt,
+    pub batch_rounds: Vec<[BinExt; 2]>,
+    pub masked_s_evals: [BinExt; R243_LEAF_BITS],
+    pub rs_mask_sum: Gf162,
+    pub rs_rounds: Vec<[Gf162; 2]>,
+    pub masked_row_evals: Vec<Gf162>,
+    pub y_blind: Gf162,
+    pub blinded_parity: [i64; R243_DEG],
+    pub row_fold_nonce: u8,
+    pub outer_lab: OuterLabProof,
+}
+
+impl SpineLaBinius71ZkProof {
+    fn gf162_packed_count(bit_vars: usize, m_rows: usize) -> usize {
+        let hi_vars = bit_vars - R243_LEAF_LOG2;
+        1 + 2 * hi_vars + m_rows + 1
+    }
+
+    pub fn bytes(&self, params: &SpineLaBinius71ZkParams) -> SpineLaBinius71ZkBytes {
+        let gf_cnt = Self::gf162_packed_count(params.bit_vars, params.shape.m_rows);
+        SpineLaBinius71ZkBytes {
+            magic: SPINE_LABINIUS71_ZK_MAGIC.len(),
+            root: params.shape.commit_wire_bytes(),
+            u_zk_commit: params.shape.commit_wire_bytes(),
+            zk_batch: (1 + 2 * self.batch_rounds.len()) * BIN_EXT_BYTES,
+            masked_s_evals: R243_LEAF_BITS * BIN_EXT_BYTES,
+            zk_rs_and_rows: (gf_cnt * R243_DEG).div_ceil(8),
+            blinded_parity: (R243_DEG * ZK_BLINDED_PARITY_BITS).div_ceil(8),
+            row_fold_nonce: 1,
+            outer_lab: self.outer_lab.wire_bytes(),
+        }
+    }
+
+    pub fn to_bytes(&self, params: &SpineLaBinius71ZkParams) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.bytes(params).total());
+        out.extend_from_slice(&SPINE_LABINIUS71_ZK_MAGIC);
+        out.extend_from_slice(&self.root.to_wire_bytes());
+        out.extend_from_slice(&self.u_zk_commit.to_wire_bytes());
+        out.extend_from_slice(&self.batch_mask_sum.to_bytes());
+        for r in &self.batch_rounds {
+            out.extend_from_slice(&r[0].to_bytes());
+            out.extend_from_slice(&r[1].to_bytes());
+        }
+        for s in &self.masked_s_evals {
+            out.extend_from_slice(&s.to_bytes());
+        }
+        let mut gf = Vec::with_capacity(Self::gf162_packed_count(params.bit_vars, params.shape.m_rows));
+        gf.push(self.rs_mask_sum);
+        for r in &self.rs_rounds {
+            gf.push(r[0]);
+            gf.push(r[1]);
+        }
+        gf.extend_from_slice(&self.masked_row_evals);
+        gf.push(self.y_blind);
+        out.extend_from_slice(&pack_gf162_slice(&gf));
+        out.extend_from_slice(&pack_signed_162(&self.blinded_parity, ZK_BLINDED_PARITY_BITS));
+        out.push(self.row_fold_nonce);
+        out.extend_from_slice(&self.outer_lab.to_bytes());
+        debug_assert_eq!(out.len(), self.bytes(params).total());
+        out
+    }
+
+    pub fn from_bytes(params: &SpineLaBinius71ZkParams, bytes: &[u8]) -> Option<Self> {
+        params.check().ok()?;
+        let s = &params.shape;
+        let (magic, rest) = bytes.split_at_checked(SPINE_LABINIUS71_ZK_MAGIC.len())?;
+        if magic != SPINE_LABINIUS71_ZK_MAGIC {
+            return None;
+        }
+        let (root_b, rest) = rest.split_at_checked(s.commit_wire_bytes())?;
+        let root = AkitaCommitment::from_wire_bytes(s.kappa_root, root_b)?;
+        let (uzk_b, rest) = rest.split_at_checked(s.commit_wire_bytes())?;
+        let u_zk_commit = AkitaCommitment::from_wire_bytes(s.kappa_root, uzk_b)?;
+
+        let (bms_b, rest) = rest.split_at_checked(BIN_EXT_BYTES)?;
+        let batch_mask_sum = BinExt::from_bytes(bms_b.try_into().ok()?);
+        let (br_b, rest) = rest.split_at_checked(2 * params.bit_vars * BIN_EXT_BYTES)?;
+        let mut br_chunks = br_b.chunks_exact(BIN_EXT_BYTES);
+        let mut batch_rounds = Vec::with_capacity(params.bit_vars);
+        for _ in 0..params.bit_vars {
+            let c0 = BinExt::from_bytes(br_chunks.next()?.try_into().ok()?);
+            let c2 = BinExt::from_bytes(br_chunks.next()?.try_into().ok()?);
+            batch_rounds.push([c0, c2]);
+        }
+
+        let (ms_b, rest) = rest.split_at_checked(R243_LEAF_BITS * BIN_EXT_BYTES)?;
+        let masked_s_evals: [BinExt; R243_LEAF_BITS] = core::array::from_fn(|k| {
+            BinExt::from_bytes(ms_b[k * BIN_EXT_BYTES..(k + 1) * BIN_EXT_BYTES].try_into().unwrap())
+        });
+
+        let hi_vars = params.bit_vars - R243_LEAF_LOG2;
+        let gf_cnt = Self::gf162_packed_count(params.bit_vars, s.m_rows);
+        let gf_bytes_len = (gf_cnt * R243_DEG).div_ceil(8);
+        let (gf_b, rest) = rest.split_at_checked(gf_bytes_len)?;
+        let gf = unpack_gf162_slice(gf_cnt, gf_b)?;
+        let rs_mask_sum = gf[0];
+        let rs_rounds: Vec<[Gf162; 2]> = (0..hi_vars).map(|i| [gf[1 + 2 * i], gf[2 + 2 * i]]).collect();
+        let row_off = 1 + 2 * hi_vars;
+        let masked_row_evals = gf[row_off..row_off + s.m_rows].to_vec();
+        let y_blind = gf[row_off + s.m_rows];
+
+        let par_bytes_len = (R243_DEG * ZK_BLINDED_PARITY_BITS).div_ceil(8);
+        let (par_b, rest) = rest.split_at_checked(par_bytes_len)?;
+        let blinded_parity = unpack_signed_162(par_b, ZK_BLINDED_PARITY_BITS)?;
+
+        let (nonce_b, rest) = rest.split_at_checked(1)?;
+        let row_fold_nonce = nonce_b[0];
+        if row_fold_nonce >= CHAL71_MAX_TRIALS {
+            return None;
+        }
+        let outer_lab = OuterLabProof::from_bytes(&params.inner.lab_plan, rest)?;
+        Some(Self {
+            root,
+            u_zk_commit,
+            batch_mask_sum,
+            batch_rounds,
+            masked_s_evals,
+            rs_mask_sum,
+            rs_rounds,
+            masked_row_evals,
+            y_blind,
+            blinded_parity,
+            row_fold_nonce,
+            outer_lab,
+        })
+    }
+}
+
+/// Commit one Tier-0 `R_243` bit row (`162` bits per leaf) using additions only.
+fn commit_tier0_gf162_row(
+    f_double: &[Vec<[u16; 2 * R243_IDX]>],
+    kappa_0: usize,
+    row_leaves: &[Gf162],
+) -> (Vec<Vec<[i16; R243_DEG]>>, usize) {
+    let total_ru = R243_NUM_PRIMES * kappa_0;
+    let n_col = row_leaves.len();
+    let mut acc64 = vec![[0u64; R243_IDX]; total_ru];
+    let mut acc32 = vec![[0u32; R243_IDX]; total_ru];
+    let mut adds = 0usize;
+    for col in 0..n_col {
+        let leaf = row_leaves[col];
+        if (leaf.0[0] | leaf.0[1] | leaf.0[2]) != 0 {
+            let col_tbl = &f_double[col];
+            for (limb_idx, mut w) in leaf.0.into_iter().enumerate() {
+                let k_off = limb_idx * 64;
+                while w != 0 {
+                    let k = k_off + w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let shift = R243_IDX - k;
+                    for ru in 0..total_ru {
+                        let src = &col_tbl[ru][shift..shift + R243_IDX];
+                        let dst = &mut acc32[ru];
+                        for c in 0..R243_IDX {
+                            dst[c] += src[c] as u32;
+                        }
+                    }
+                    adds += 1;
+                }
+            }
+        }
+        if (col & 7) == 7 || col + 1 == n_col {
+            for ru in 0..total_ru {
+                let d64 = &mut acc64[ru];
+                let d32 = &mut acc32[ru];
+                for c in 0..R243_IDX {
+                    d64[c] += d32[c] as u64;
+                    d32[c] = 0;
+                }
+            }
+        }
+    }
+    let mut row_t = vec![vec![[0i16; R243_DEG]; kappa_0]; R243_NUM_PRIMES];
+    for r in 0..R243_NUM_PRIMES {
+        let p = R243_PRIMES[r] as u64;
+        for u in 0..kappa_0 {
+            let h = &acc64[r * kappa_0 + u];
+            let out = &mut row_t[r][u];
+            for k in 0..81 {
+                let top = h[k + 162] % p;
+                let lo = (h[k] % p + p - top) % p;
+                let hi = (h[k + 81] % p + p - top) % p;
+                out[k] = center_mod_p(lo as u16, R243_PRIMES[r]);
+                out[k + 81] = center_mod_p(hi as u16, R243_PRIMES[r]);
+            }
+        }
+    }
+    (row_t, adds)
+}
+
+fn finish_zk_root_from_tier0(
+    params: &SpineLaBinius71ZkParams,
+    blind_row: Vec<Gf162>,
+    tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
+    mask_raw: [i64; R243_DEG],
+    blinder_seed: [u8; 32],
+    tier0_adds: usize,
+) -> SpineLaBinius71ZkCommitState {
+    let s = &params.shape;
+    debug_assert_eq!(tier0.len(), s.m_rows_total());
+    let mut flat_t = Vec::with_capacity(s.m_rows_total() * R243_NUM_PRIMES * s.kappa_0 * R243_DEG);
+    for row in &tier0 {
+        for pr in row {
+            for u in pr {
+                for &c in u {
+                    flat_t.push(c as i64);
+                }
+            }
+        }
+    }
+    let g_t = decompose_scalars_into_ring71(&flat_t, s.b_t, s.d_t, s.rings_gt());
+    let mut rng = XofRng::from_seed(blinder_seed);
+    let half_bt = 1i64 << (s.b_t - 1);
+    let span = (2 * half_bt) as u64;
+    let blinders: Vec<Ring71Coeff> = (0..s.num_blinders())
+        .map(|_| {
+            Ring71Coeff::from_signed(&core::array::from_fn(|_| {
+                (rng.next_u64() % span) as i64 - half_bt + 1
+            }))
+        })
+        .collect();
+    let g_m = decompose_scalars_into_ring71(&mask_raw, s.b_m, s.d_m, s.rings_gm());
+
+    let mut root_w_ntt = Vec::with_capacity(s.len_root_witness());
+    root_w_ntt.extend(par::map_range(g_t.len(), 32, |i| g_t[i].to_ntt()));
+    for b in &blinders {
+        root_w_ntt.push(b.to_ntt());
+    }
+    root_w_ntt.extend(par::map_range(g_m.len(), 32, |i| g_m[i].to_ntt()));
+    debug_assert_eq!(root_w_ntt.len(), s.len_root_witness());
+
+    let root_vec: Vec<Ring71Coeff> = par::map_range(s.kappa_root, 1, |r| {
+        dot71(&params.inner.root_b_ntt[r], &root_w_ntt)
+    });
+    SpineLaBinius71ZkCommitState {
+        blind_row,
+        tier0,
+        g_t,
+        blinders,
+        mask_raw,
+        g_m,
+        root: AkitaCommitment(root_vec),
+        tier0_adds,
+    }
+}
+
+/// Commit a `dsig-spine` [`Bits`] table under [`SpineLaBinius71ZkParams`] with 1 fresh random
+/// `{0, 1}` Tier-0 blinding row `W_{m_rows}` and Module-LWE root blinders.
+pub fn commit_spine_labinius71_zk(
+    params: &SpineLaBinius71ZkParams,
+    table: &Bits<'_>,
+    rng: &mut XofRng,
+    t: &mut BinTranscript,
+) -> Result<SpineLaBinius71ZkCommitState, LaBinius71Error> {
+    params.check()?;
+    if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
+        return Err(LaBinius71Error::Shape);
+    }
+    let s = &params.shape;
+    let f_double = &params.inner.tier0_f_double_by_col;
+    let blind_row: Vec<Gf162> = (0..s.n_col)
+        .map(|_| Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()]))
+        .collect();
+    let rows: Vec<(Vec<Vec<[i16; R243_DEG]>>, usize)> = par::map_range(s.m_rows_total(), 1, |row| {
+        if row < s.m_rows {
+            let leaves: Vec<Gf162> = (0..s.n_col)
+                .map(|col| {
+                    let w_idx = (row * s.n_col + col) * 2;
+                    Gf162::from_128_bits(table.words[w_idx], table.words[w_idx + 1])
+                })
+                .collect();
+            commit_tier0_gf162_row(f_double, s.kappa_0, &leaves)
+        } else {
+            commit_tier0_gf162_row(f_double, s.kappa_0, &blind_row)
+        }
+    });
+    let mut tier0 = Vec::with_capacity(s.m_rows_total());
+    let mut total_adds = 0usize;
+    for (rt, a) in rows {
+        tier0.push(rt);
+        total_adds += a;
+    }
+    let mut blinder_seed = [0u8; 32];
+    rng.fill(&mut blinder_seed);
+    let mask_raw = sample_signed_162(rng, ZK_PARITY_MASK_MAX);
+    let state = finish_zk_root_from_tier0(params, blind_row, tier0, mask_raw, blinder_seed, total_adds);
+    t.absorb(LABEL_ZK_PARAMS, &params.descriptor());
+    t.absorb(LABEL_ZK_ROOT, &state.root.to_wire_bytes());
+    Ok(state)
+}
+
+/// [`commit_spine_labinius71_zk`] seeded from the OS CSPRNG.
+pub fn commit_spine_labinius71_zk_os(
+    params: &SpineLaBinius71ZkParams,
+    table: &Bits<'_>,
+    t: &mut BinTranscript,
+) -> Result<SpineLaBinius71ZkCommitState, LaBinius71Error> {
+    let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
+    commit_spine_labinius71_zk(params, table, &mut rng, t)
+}
+
+/// Verifier-side binding matching [`commit_spine_labinius71_zk`].
+pub fn bind_spine_labinius71_zk(
+    params: &SpineLaBinius71ZkParams,
+    root: &AkitaCommitment,
+    t: &mut BinTranscript,
+) -> Result<(), LaBinius71Error> {
+    params.check()?;
+    if root.rank() != params.shape.kappa_root {
+        return Err(LaBinius71Error::Shape);
+    }
+    t.absorb(LABEL_ZK_PARAMS, &params.descriptor());
+    t.absorb(LABEL_ZK_ROOT, &root.to_wire_bytes());
+    Ok(())
+}
+
+/// Adversarial test helper: commit raw `R_243` leaves (allowing nonzero coeffs in `128..162`)
+/// alongside a fresh random blinding row `W_{m_rows}` under `SLBZ`.
+pub fn commit_raw_r243_leaves_zk(
+    params: &SpineLaBinius71ZkParams,
+    raw_leaves: &[Vec<[i16; R243_DEG]>],
+    rng: &mut XofRng,
+    t: &mut BinTranscript,
+) -> Result<SpineLaBinius71ZkCommitState, LaBinius71Error> {
+    params.check()?;
+    let s = &params.shape;
+    if raw_leaves.len() != s.m_rows || raw_leaves.iter().any(|r| r.len() != s.n_col) {
+        return Err(LaBinius71Error::Shape);
+    }
+    let blind_row: Vec<Gf162> = (0..s.n_col)
+        .map(|_| Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()]))
+        .collect();
+    let f_by_col = &params.inner.tier0_f_by_col;
+    let f_double = &params.inner.tier0_f_double_by_col;
+    let mut tier0: Vec<Vec<Vec<[i16; R243_DEG]>>> = par::map_range(s.m_rows, 1, |row| {
+        let mut row_t = vec![vec![[0i16; R243_DEG]; s.kappa_0]; R243_NUM_PRIMES];
+        for r in 0..R243_NUM_PRIMES {
+            let p = R243_PRIMES[r];
+            let p64 = p as u64;
+            let leaf_ntt: Vec<[u16; R243_DEG]> = (0..s.n_col)
+                .map(|j| {
+                    let red: [u16; R243_DEG] =
+                        core::array::from_fn(|k| reduce_signed_mod_p(raw_leaves[row][j][k] as i32, p));
+                    ntt162_forward(r, &red)
+                })
+                .collect();
+            for u in 0..s.kappa_0 {
+                let ru = r * s.kappa_0 + u;
+                let mut acc = [0u64; R243_DEG];
+                for j in 0..s.n_col {
+                    let f_red: [u16; R243_DEG] =
+                        core::array::from_fn(|k| reduce_signed_mod_p(f_by_col[j][ru][k] as i32, p));
+                    let f_ntt = ntt162_forward(r, &f_red);
+                    for slot in 0..R243_DEG {
+                        acc[slot] += f_ntt[slot] as u64 * leaf_ntt[j][slot] as u64;
+                    }
+                }
+                let red: [u16; R243_DEG] = core::array::from_fn(|slot| (acc[slot] % p64) as u16);
+                let coeff = ntt162_inverse(r, &red);
+                row_t[r][u] = core::array::from_fn(|k| center_mod_p(coeff[k], p));
+            }
+        }
+        row_t
+    });
+    let (blind_t, _) = commit_tier0_gf162_row(f_double, s.kappa_0, &blind_row);
+    tier0.push(blind_t);
+    let mut blinder_seed = [0u8; 32];
+    rng.fill(&mut blinder_seed);
+    let mask_raw = sample_signed_162(rng, ZK_PARITY_MASK_MAX);
+    let state = finish_zk_root_from_tier0(params, blind_row, tier0, mask_raw, blinder_seed, 0);
+    t.absorb(LABEL_ZK_PARAMS, &params.descriptor());
+    t.absorb(LABEL_ZK_ROOT, &state.root.to_wire_bytes());
+    Ok(state)
+}
+
+/// Opening-time mask bundle committed into `u_zk_commit` before any opening challenge is drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ZkOpeningMasks {
+    g_batch: BinExtChar2Mask,
+    delta_s: [BinExt; R243_LEAF_BITS],
+    g_rs: Gf162Char2Mask,
+    delta_y: Vec<Gf162>,
+}
+
+impl ZkOpeningMasks {
+    fn random(bit_vars: usize, m_rows: usize, rng: &mut XofRng) -> Self {
+        let hi_vars = bit_vars - R243_LEAF_LOG2;
+        let g_batch = BinExtChar2Mask::random(bit_vars, rng);
+        let delta_s: [BinExt; R243_LEAF_BITS] =
+            core::array::from_fn(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))));
+        let g_rs = Gf162Char2Mask::random(hi_vars, rng);
+        let delta_y: Vec<Gf162> = (0..m_rows)
+            .map(|_| Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()]))
+            .collect();
+        Self { g_batch, delta_s, g_rs, delta_y }
+    }
+
+    fn flatten_bits(&self) -> Vec<u8> {
+        let bit_vars = self.g_batch.vars();
+        let hi_vars = self.g_rs.vars();
+        let total = (3 * bit_vars + R243_LEAF_BITS) * 320 + (3 * hi_vars + self.delta_y.len()) * R243_DEG;
+        let mut bits = Vec::with_capacity(total);
+        for p in &self.g_batch.polys {
+            for &e in p {
+                for t in 0..320 {
+                    bits.push(binext_bit(e, t) as u8);
+                }
+            }
+        }
+        for &e in &self.delta_s {
+            for t in 0..320 {
+                bits.push(binext_bit(e, t) as u8);
+            }
+        }
+        for p in &self.g_rs.polys {
+            for &e in p {
+                for b in 0..R243_DEG {
+                    bits.push(e.bit(b) as u8);
+                }
+            }
+        }
+        for &e in &self.delta_y {
+            for b in 0..R243_DEG {
+                bits.push(e.bit(b) as u8);
+            }
+        }
+        debug_assert_eq!(bits.len(), total);
+        bits
+    }
+}
+
+fn pack_bits_into_ring71(bits: &[u8], num_rings: usize) -> Vec<Ring71Coeff> {
+    let mut out = vec![Ring71Coeff::ZERO; num_rings];
+    for (idx, &b) in bits.iter().enumerate() {
+        if b != 0 {
+            out[idx / DEG71].0[idx % DEG71] = Fp::ONE;
+        }
+    }
+    out
+}
+
+/// Bind `claims` into `t` and return batching coefficients `gamma^0, gamma^1, ...`.
+fn zk_bind_claims(t: &mut BinTranscript, num_vars: usize, claims: &[Claim]) -> Vec<BinExt> {
+    let mut head = [0u8; 16];
+    head[..8].copy_from_slice(&(num_vars as u64).to_le_bytes());
+    head[8..].copy_from_slice(&(claims.len() as u64).to_le_bytes());
+    t.absorb(LABEL_ZK_BATCH_HDR, &head);
+    for (z, v) in claims {
+        t.absorb_ext(LABEL_ZK_BATCH_PT, z);
+        t.absorb_ext(LABEL_ZK_BATCH_VAL, &[*v]);
+    }
+    let gamma = t.challenge_ext();
+    core::iter::successors(Some(BinExt::ONE), |p| Some(*p * gamma))
+        .take(claims.len())
+        .collect()
+}
+
+/// Build the combined `Gf162` linear functional `omega_hat[0..zk_mask_bits]` for `u_zk_bits`:
+/// `(E3) + mu_1 * (E1) + mu_2 * (E2)` (shared identically between prover and verifier).
+#[allow(clippy::too_many_arguments)]
+fn build_zk_omega_hat(
+    bit_vars: usize,
+    r_point: &[BinExt],
+    rho_batch: BinExt,
+    q_at_r_inv: BinExt,
+    lambda: Gf162,
+    s_point: &[Gf162],
+    rho_rs: Gf162,
+    a_star: Gf162,
+    alpha_row: &[Gf162],
+    c_rows: &[[i8; R243_DEG]],
+    kappa_1: Gf162,
+    mu_1: Gf162,
+    mu_2: Gf162,
+) -> Vec<Gf162> {
+    let hi_vars = bit_vars - R243_LEAF_LOG2;
+    let m_rows = alpha_row.len();
+    let total = (3 * bit_vars + R243_LEAF_BITS) * 320 + (3 * hi_vars + m_rows) * R243_DEG;
+    let mut omega = vec![Gf162::ZERO; total];
+
+    let lut_k1 = build_lambda_byte_lut(kappa_1);
+    let eq_lo = bin_eq_table(&r_point[..R243_LEAF_LOG2]);
+
+    // Precompute `suffix_r[k] = prod_{j >= k} r_j` for `g_batch(r)`.
+    let mut suffix_r = vec![BinExt::ONE; bit_vars + 1];
+    for k in (0..bit_vars).rev() {
+        suffix_r[k] = suffix_r[k + 1] * r_point[k];
+    }
+    let batch_scale = rho_batch * q_at_r_inv;
+    let mut batch_mults = Vec::with_capacity(3 * bit_vars);
+    let mut prefix_r = BinExt::ONE;
+    for k in 0..bit_vars {
+        let rk = r_point[k];
+        let prod_other = batch_scale * prefix_r * suffix_r[k + 1];
+        batch_mults.push(prod_other);
+        batch_mults.push(prod_other * rk);
+        batch_mults.push(prod_other * rk * rk);
+        prefix_r = prefix_r * rk;
+    }
+
+    // Regions 0 (`g_batch`) & 1 (`delta_s` part E1): `mu_1 * L_{kappa_1}(c * e_t)` in parallel.
+    let binext_items = 3 * bit_vars + R243_LEAF_BITS;
+    let e1_blocks: Vec<[Gf162; 320]> = par::map_range(binext_items, 8, |idx| {
+        let c = if idx < 3 * bit_vars {
+            batch_mults[idx]
+        } else {
+            eq_lo[idx - 3 * bit_vars]
+        };
+        let mut blk = [Gf162::ZERO; 320];
+        let mut cur_y = c;
+        for limb in 0..5 {
+            let mut cur = cur_y;
+            let base = limb * 64;
+            for b in 0..64 {
+                blk[base + b] = mu_1.mul(eval_lambda_lin(cur, &lut_k1));
+                cur = binext_mul_x(cur);
+            }
+            cur_y = binext_mul_y(cur_y);
+        }
+        blk
+    });
+    for (idx, blk) in e1_blocks.iter().enumerate() {
+        omega[idx * 320..(idx + 1) * 320].copy_from_slice(blk);
+    }
+
+    // Region 1 (`delta_s` part E2): add `mu_2 * P_d * lambda^t * X^k` for `k < 128, t < 320`.
+    let p_d = s_point.iter().copied().fold(Gf162::ONE, |acc, x| acc.mul(x));
+    let mut mu2_pd_lam = [Gf162::ZERO; 320];
+    let mut cur_l = mu_2.mul(p_d);
+    for slot in &mut mu2_pd_lam {
+        *slot = cur_l;
+        cur_l = cur_l.mul(lambda);
+    }
+    let off_ds = 3 * bit_vars * 320;
+    for (t, &base_val) in mu2_pd_lam.iter().enumerate() {
+        let mut cur = base_val;
+        for k in 0..R243_LEAF_BITS {
+            omega[off_ds + k * 320 + t] = omega[off_ds + k * 320 + t].add(cur);
+            cur = cur.mul_x();
+        }
+    }
+
+    // Region 2 (`g_rs`): `mu_2 * rho_rs * prod_{j != k} s_j * s_k^deg * X^b`.
+    let mut suffix_s = vec![Gf162::ONE; hi_vars + 1];
+    for k in (0..hi_vars).rev() {
+        suffix_s[k] = suffix_s[k + 1].mul(s_point[k]);
+    }
+    let mut pos = off_ds + R243_LEAF_BITS * 320;
+    let mut prefix_s = Gf162::ONE;
+    let mu2_rho_rs = mu_2.mul(rho_rs);
+    for k in 0..hi_vars {
+        let sk = s_point[k];
+        let base_c = mu2_rho_rs.mul(prefix_s.mul(suffix_s[k + 1]));
+        let c_degs = [base_c, base_c.mul(sk), base_c.mul(sk.square())];
+        for mut cur in c_degs {
+            for _ in 0..R243_DEG {
+                omega[pos] = cur;
+                pos += 1;
+                cur = cur.mul_x();
+            }
+        }
+        prefix_s = prefix_s.mul(sk);
+    }
+
+    // Region 3 (`delta_y`): `((c_i mod 2) + mu_2 * A_star * alpha_row[i]) * X^b`.
+    let mu2_a = mu_2.mul(a_star);
+    for i in 0..m_rows {
+        let mut cur = chal_to_gf162(&c_rows[i]).add(mu2_a.mul(alpha_row[i]));
+        for _ in 0..R243_DEG {
+            omega[pos] = cur;
+            pos += 1;
+            cur = cur.mul_x();
+        }
+    }
+    debug_assert_eq!(pos, total);
+    omega
+}
+
+/// Build a 21-byte lookup table (`21 x 256` `Fp` entries) for evaluating
+/// `scale * sum_{k < 162} bit_k(e) * theta^k` in `Fp61` in 21 additions per `Gf162`.
+fn build_gf162_theta_lut(theta: Fp, scale: Fp) -> [[Fp; 256]; 21] {
+    let mut pows = [Fp::ZERO; R243_DEG];
+    let mut cur = scale;
+    for slot in &mut pows {
+        *slot = cur;
+        cur *= theta;
+    }
+    let mut lut = [[Fp::ZERO; 256]; 21];
+    for b in 0..21 {
+        let max_bits = (R243_DEG - 8 * b).min(8);
+        let lim = 1usize << max_bits;
+        let tbl = &mut lut[b];
+        for m in 1..lim {
+            let lsb = m.trailing_zeros() as usize;
+            tbl[m] = tbl[m & (m - 1)] + pows[8 * b + lsb];
+        }
+    }
+    lut
+}
+
+#[inline]
+fn eval_gf162_theta_lut(e: Gf162, lut: &[[Fp; 256]; 21]) -> Fp {
+    let mut acc = 0u128;
+    let mut w0 = e.0[0];
+    for b in 0..8 {
+        acc += lut[b][(w0 & 0xff) as usize].value() as u128;
+        w0 >>= 8;
+    }
+    let mut w1 = e.0[1];
+    for b in 8..16 {
+        acc += lut[b][(w1 & 0xff) as usize].value() as u128;
+        w1 >>= 8;
+    }
+    let mut w2 = e.0[2];
+    for b in 16..21 {
+        acc += lut[b][(w2 & 0xff) as usize].value() as u128;
+        w2 >>= 8;
+    }
+    Fp::from_u128(acc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_zk_round0_extra_traces(
+    params: &SpineLaBinius71ZkParams,
+    c_rows: &[[i8; R243_DEG]],
+    beta_col: &[Gf162],
+    omega_hat: &[Gf162],
+    blinded_parity: &[i64; R243_DEG],
+    tr: &mut Transcript,
+) -> Vec<ExtraTrace> {
+    let s = &params.shape;
+    let m_tot = s.m_rows_total();
+    let n_col = s.n_col;
+    let kappa_0 = s.kappa_0;
+    let total_ru = R243_NUM_PRIMES * kappa_0;
+    let f_by_col = &params.inner.tier0_f_by_col;
+
+    let off_z = 0usize;
+    let off_gt = off_z + s.rings_z();
+    let off_gm = off_gt + s.rings_gt() + s.num_blinders();
+    let off_gh = off_gm + s.rings_gm();
+    let off_zk = off_gh + s.rings_gh();
+
+    let mut sigma1 = [Fp::ZERO; JL_COPIES];
+    let mut theta = [Fp::ZERO; JL_COPIES];
+    let mut phi243 = [Fp::ZERO; JL_COPIES];
+    let mut psi = [Fp::ZERO; JL_COPIES];
+    let mut sigma2 = [Fp::ZERO; JL_COPIES];
+    for t in 0..JL_COPIES {
+        sigma1[t] = tr.challenge_fp();
+        theta[t] = tr.challenge_fp();
+        psi[t] = tr.challenge_fp();
+        sigma2[t] = tr.challenge_fp();
+        let th81 = theta[t].pow(81);
+        phi243[t] = Fp::ONE + th81 + th81 * th81;
+    }
+
+    let radix_t: Vec<Fp> = (0..s.d_t).map(|d| Fp::new(1u64 << (s.b_t as usize * d))).collect();
+    let radix_m: Vec<Fp> = (0..s.d_m).map(|d| Fp::new(1u64 << (s.b_m as usize * d))).collect();
+    let radix_h: Vec<Fp> = (0..s.d_h).map(|d| Fp::new(1u64 << (s.b_h as usize * d))).collect();
+
+    let mut theta_pows = [[Fp::ZERO; R243_DEG]; JL_COPIES];
+    let mut psi_scaled: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| vec![Fp::ZERO; total_ru]);
+    let mut targets = [Fp::ZERO; JL_COPIES];
+    for t in 0..JL_COPIES {
+        let mut pw = Fp::ONE;
+        let mut tgt = Fp::ZERO;
+        for k in 0..R243_DEG {
+            theta_pows[t][k] = pw;
+            tgt += pw * fp_from_signed(blinded_parity[k]);
+            pw *= theta[t];
+        }
+        targets[t] = tgt * sigma2[t];
+        let mut ppw = sigma1[t];
+        for ru in 0..total_ru {
+            psi_scaled[t][ru] = ppw;
+            ppw *= psi[t];
+        }
+    }
+
+    const BIAS: i32 = 16_384;
+    let fp_bias = Fp::new(BIAS as u64);
+    let psi_bias_sub: [Fp; JL_COPIES] = core::array::from_fn(|t| {
+        psi_scaled[t].iter().copied().fold(Fp::ZERO, |acc, x| acc + x) * fp_bias
+    });
+    let z_cols: Vec<[[Fp; R243_DEG]; JL_COPIES]> = par::map_range(n_col, 64, |j| {
+        let col_f = &f_by_col[j];
+        let bj = beta_col[j];
+        core::array::from_fn(|t| {
+            let ps = &psi_scaled[t];
+            let bias_sub = psi_bias_sub[t];
+            let s2 = sigma2[t];
+            let mut acc = [0u128; R243_DEG];
+            for ru in 0..total_ru {
+                let w = ps[ru].value() as u128;
+                let src = &col_f[ru];
+                for k in 0..R243_DEG {
+                    acc[k] += ((src[k] as i32 + BIAS) as u128) * w;
+                }
+            }
+            let f_comb: [Fp; R243_DEG] = core::array::from_fn(|k| {
+                let mut v = Fp::from_u128(acc[k]) - bias_sub;
+                if bj.bit(k) != 0 {
+                    v += s2;
+                }
+                v
+            });
+            transpose_mul_phi243_geom(theta[t], phi243[t], &f_comb)
+        })
+    });
+
+    let c_trans: Vec<[[Fp; R243_DEG]; JL_COPIES]> = (0..m_tot)
+        .map(|i| {
+            let c_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(c_rows[i][k] as i64));
+            core::array::from_fn(|t| transpose_mul_phi243_geom(theta[t], phi243[t], &c_fp))
+        })
+        .collect();
+
+    let theta_luts: [[[Fp; 256]; 21]; JL_COPIES] =
+        core::array::from_fn(|t| build_gf162_theta_lut(theta[t], sigma2[t]));
+    let zk_w_rows: Vec<[Fp; JL_COPIES]> = par::map_range(omega_hat.len(), 512, |idx| {
+        let om = omega_hat[idx];
+        core::array::from_fn(|t| eval_gf162_theta_lut(om, &theta_luts[t]))
+    });
+
+    let total_coeffs = s.w1_len() * DEG71;
+    let base_z = off_z * DEG71;
+    let base_gt = off_gt * DEG71;
+    let base_gm = off_gm * DEG71;
+    let base_gh = off_gh * DEG71;
+    let base_zk = off_zk * DEG71;
+
+    let mut weights: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| vec![Fp::ZERO; total_coeffs]);
+    for t in 0..JL_COPIES {
+        let dst = &mut weights[t];
+        for j in 0..n_col {
+            let b = base_z + j * R243_DEG;
+            dst[b..b + R243_DEG].copy_from_slice(&z_cols[j][t]);
+        }
+        let neg_psi_rd: Vec<(u64, u64)> = (0..total_ru)
+            .flat_map(|ru| {
+                let np = -psi_scaled[t][ru];
+                radix_t.iter().map(move |&rd| {
+                    let v = (np * rd).value();
+                    (v, shoup_precomp(v))
+                })
+            })
+            .collect();
+        let d_t = s.d_t;
+        let mut idx_gt = base_gt;
+        for ct_row in &c_trans {
+            let ct = &ct_row[t];
+            for ru in 0..total_ru {
+                let npr = &neg_psi_rd[ru * d_t..(ru + 1) * d_t];
+                for &ct_k in ct {
+                    let cv = ct_k.value();
+                    for &(w, w_sh) in npr {
+                        dst[idx_gt] = Fp::from_canonical(shoup_mul_exact(cv, w, w_sh)).unwrap();
+                        idx_gt += 1;
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(idx_gt - base_gt, s.gt_scalars());
+
+        let two_s2 = sigma2[t] * Fp::TWO;
+        let mut idx_gm = base_gm;
+        for k in 0..R243_DEG {
+            let w2 = two_s2 * theta_pows[t][k];
+            for &rd in &radix_m {
+                dst[idx_gm] = w2 * rd;
+                idx_gm += 1;
+            }
+        }
+        debug_assert_eq!(idx_gm - base_gm, s.gm_scalars());
+
+        let mut idx_gh = base_gh;
+        for r in 0..R243_NUM_PRIMES {
+            let fp_pr = Fp::new(R243_PRIMES[r] as u64);
+            for u in 0..kappa_0 {
+                let neg_scale = -(psi_scaled[t][r * kappa_0 + u] * fp_pr);
+                for k in 0..R243_DEG {
+                    let base_w = neg_scale * theta_pows[t][k];
+                    for &rd in &radix_h {
+                        dst[idx_gh] = base_w * rd;
+                        idx_gh += 1;
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(idx_gh - base_gh, s.gh_scalars());
+
+        for (idx, row) in zk_w_rows.iter().enumerate() {
+            dst[base_zk + idx] = row[t];
+        }
+    }
+
+    vec![ExtraTrace { offset_rings: 0, weights, targets }]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_zk_round0_aggregated_lane(
+    params: &SpineLaBinius71ZkParams,
+    root: &AkitaCommitment,
+    u_zk_commit: &AkitaCommitment,
+    alpha: &Ring71Ntt,
+    gammas: &[[Fp; 3]; JL_COPIES],
+    ws: &[Vec<Fp>; JL_COPIES],
+    tr_rings: &[Ring71Coeff; JL_COPIES],
+    padded_len: usize,
+) -> (Vec<Ring71Ntt>, Ring71Coeff) {
+    let s = &params.shape;
+    let off_root = s.rings_z();
+    let len_root = s.len_root_witness();
+    let off_zk = off_root + len_root + s.rings_gh();
+    let len_zk = s.len_zk_witness();
+    let b_ntt = &params.inner.root_b_ntt;
+    let zk_b_ntt = &params.inner.zk_b_ntt;
+
+    let mut cur = *alpha;
+    let mut rhs_acc = Ring71Acc::ZERO;
+    let mut w_root = Vec::with_capacity(s.kappa_root);
+    for r in 0..s.kappa_root {
+        let w = cur;
+        cur = cur.mul(alpha).reduce().to_ntt();
+        rhs_acc.add_assign(&w.mul(&root.0[r].to_ntt()));
+        w_root.push(w);
+    }
+    let mut w_zk = Vec::with_capacity(s.kappa_root);
+    for r in 0..s.kappa_root {
+        let w = cur;
+        cur = cur.mul(alpha).reduce().to_ntt();
+        rhs_acc.add_assign(&w.mul(&u_zk_commit.0[r].to_ntt()));
+        w_zk.push(w);
+    }
+    let mut rhs = rhs_acc.reduce();
+    for t in 0..JL_COPIES {
+        rhs = rhs.add(&mul_deg2_71(&tr_rings[t], &gammas[t]));
+    }
+
+    let lane: Vec<Ring71Ntt> = par::map_range(padded_len, 128, |idx| {
+        let mut tr_acc = [0u128; DEG71];
+        for t in 0..JL_COPIES {
+            let chunk: &[Fp; DEG71] = ws[t][idx * DEG71..(idx + 1) * DEG71].try_into().unwrap();
+            let c = Ring71Coeff::coeff_dual(chunk);
+            add_mul_deg2_acc(&mut tr_acc, &c, &gammas[t]);
+        }
+        if idx >= off_root && idx < off_root + len_root {
+            let col = idx - off_root;
+            let mut acc = [0u128; NTT71_LEN];
+            for r in 0..s.kappa_root {
+                let br = &b_ntt[r][col];
+                let wr = &w_root[r];
+                for slot in 0..NTT71_LEN {
+                    acc[slot] += br.0[slot].value() as u128 * wr.0[slot].value() as u128;
+                }
+            }
+            let mut coeff = Ring71Acc(acc.map(Fp::from_u128)).reduce();
+            for k in 0..DEG71 {
+                coeff.0[k] += Fp::from_u128(tr_acc[k]);
+            }
+            return coeff.to_ntt();
+        }
+        if idx >= off_zk && idx < off_zk + len_zk {
+            let col = idx - off_zk;
+            let mut acc = [0u128; NTT71_LEN];
+            for r in 0..s.kappa_root {
+                let br = &zk_b_ntt[r][col];
+                let wr = &w_zk[r];
+                for slot in 0..NTT71_LEN {
+                    acc[slot] += br.0[slot].value() as u128 * wr.0[slot].value() as u128;
+                }
+            }
+            let mut coeff = Ring71Acc(acc.map(Fp::from_u128)).reduce();
+            for k in 0..DEG71 {
+                coeff.0[k] += Fp::from_u128(tr_acc[k]);
+            }
+            return coeff.to_ntt();
+        }
+        Ring71Coeff(tr_acc.map(Fp::from_u128)).to_ntt()
+    });
+    (lane, rhs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_zk_core(
+    params: &SpineLaBinius71ZkParams,
+    words: &[u64],
+    raw_leaves: Option<&[Vec<[i16; R243_DEG]>]>,
+    use_raw_in_ring_switch: bool,
+    commit: SpineLaBinius71ZkCommitState,
+    claims: &[Claim],
+    rng: &mut XofRng,
+    t: &mut BinTranscript,
+) -> Result<SpineLaBinius71ZkProof, LaBinius71Error> {
+    params.check()?;
+    let s = &params.shape;
+    let n = params.bit_vars;
+    let hi_vars = n - R243_LEAF_LOG2;
+    if words.len() != (1usize << (n - 6))
+        || commit.root.rank() != s.kappa_root
+        || claims.is_empty()
+        || claims.iter().any(|(z, _)| z.len() != n)
+    {
+        return Err(LaBinius71Error::Shape);
+    }
+
+    t.absorb(LABEL_ZK_OPEN, &params.descriptor());
+    t.absorb(LABEL_ZK_OPEN, &commit.root.to_wire_bytes());
+
+    // 1. Sample and commit ALL opening masks (`g_batch`, `delta_s`, `g_rs`, `delta_y`) into `u_zk_commit`
+    //    BEFORE any opening challenge is drawn!
+    let masks = ZkOpeningMasks::random(n, s.m_rows, rng);
+    let zk_bits = masks.flatten_bits();
+    let zk_bit_rings = pack_bits_into_ring71(&zk_bits, s.rings_zk_bits());
+    let half_bt = 1i64 << (s.b_t - 1);
+    let span_bt = (2 * half_bt) as u64;
+    let blinders_zk: Vec<Ring71Coeff> = (0..s.num_blinders())
+        .map(|_| {
+            Ring71Coeff::from_signed(&core::array::from_fn(|_| {
+                (rng.next_u64() % span_bt) as i64 - half_bt + 1
+            }))
+        })
+        .collect();
+    let mut zk_w_ntt = Vec::with_capacity(s.len_zk_witness());
+    zk_w_ntt.extend(par::map_range(zk_bit_rings.len(), 32, |i| zk_bit_rings[i].to_ntt()));
+    for b in &blinders_zk {
+        zk_w_ntt.push(b.to_ntt());
+    }
+    let u_zk_commit = AkitaCommitment(par::map_range(s.kappa_root, 1, |r| {
+        dot71(&params.inner.zk_b_ntt[r], &zk_w_ntt)
+    }));
+    t.absorb(LABEL_ZK_UZK, &u_zk_commit.to_wire_bytes());
+
+    // 2. Zero-knowledge claim-batching sumcheck over `GF(2^320)` (never revealing `b~(r)` or `e_k`!).
+    let coef = zk_bind_claims(t, n, claims);
+    let batch_mask_sum = masks.g_batch.hypercube_sum();
+    t.absorb_ext(LABEL_ZK_BATCH_MASK_SUM, &[batch_mask_sum]);
+    let rho_batch = t.challenge_ext();
+    if rho_batch == BinExt::ZERO {
+        return Err(LaBinius71Error::Shape);
+    }
+
+    let mut w_batch = vec![BinExt::ZERO; 1usize << n];
+    for ((z, _), c) in claims.iter().zip(&coef) {
+        let eq = bin_eq_table(z);
+        par::for_each_chunk_mut(&mut w_batch, 1 << 12, |off, part| {
+            for (k, slot) in part.iter_mut().enumerate() {
+                *slot ^= *c * eq[off + k];
+            }
+        });
+    }
+    let bit = |i: usize| (words[i >> 6] >> (i & 63)) & 1 == 1;
+    let xor2 = |a: [BinExt; 2], b: [BinExt; 2]| [a[0] ^ b[0], a[1] ^ b[1]];
+    let mut mp_batch = BinExtMaskedProver::new(&masks.g_batch, rho_batch);
+
+    let mut batch_rounds = Vec::with_capacity(n);
+    let mut r_point = Vec::with_capacity(n);
+
+    // Round 0 reads packed bits directly.
+    let w_msg0 = par::fold_range(
+        1usize << (n - 1),
+        1 << 12,
+        || [BinExt::ZERO; 2],
+        |mut acc, j| {
+            let (b0, b1) = (bit(2 * j), bit(2 * j + 1));
+            if b0 {
+                acc[0] ^= w_batch[2 * j];
+            }
+            if b0 != b1 {
+                acc[1] ^= w_batch[2 * j] ^ w_batch[2 * j + 1];
+            }
+            acc
+        },
+        xor2,
+    );
+    let m0 = mp_batch.round_c0_c2();
+    let msg0 = [w_msg0[0] ^ m0[0], w_msg0[1] ^ m0[1]];
+    t.absorb_ext(LABEL_ZK_BATCH_ROUND, &msg0);
+    let r0 = t.challenge_ext();
+    if n > 1 && r0 == BinExt::ZERO {
+        return Err(LaBinius71Error::Shape);
+    }
+    batch_rounds.push(msg0);
+    r_point.push(r0);
+    mp_batch.bind(r0);
+
+    let mut b_tbl: Vec<BinExt> = par::map_range(1usize << (n - 1), 1 << 13, |j| match (bit(2 * j), bit(2 * j + 1)) {
+        (false, false) => BinExt::ZERO,
+        (true, true) => BinExt::ONE,
+        (false, true) => r0,
+        (true, false) => BinExt::ONE ^ r0,
+    });
+    w_batch = bin_fold(&w_batch, r0);
+
+    for rnd in 1..n {
+        let w_msg = par::fold_range(
+            b_tbl.len() / 2,
+            1 << 10,
+            || [BinExt::ZERO; 2],
+            |mut acc, j| {
+                acc[0] ^= b_tbl[2 * j] * w_batch[2 * j];
+                acc[1] ^= (b_tbl[2 * j] ^ b_tbl[2 * j + 1]) * (w_batch[2 * j] ^ w_batch[2 * j + 1]);
+                acc
+            },
+            xor2,
+        );
+        let mk = mp_batch.round_c0_c2();
+        let msg = [w_msg[0] ^ mk[0], w_msg[1] ^ mk[1]];
+        t.absorb_ext(LABEL_ZK_BATCH_ROUND, &msg);
+        let rk = t.challenge_ext();
+        if rnd + 1 < n && rk == BinExt::ZERO {
+            return Err(LaBinius71Error::Shape);
+        }
+        batch_rounds.push(msg);
+        r_point.push(rk);
+        mp_batch.bind(rk);
+        b_tbl = bin_fold(&b_tbl, rk);
+        w_batch = bin_fold(&w_batch, rk);
+    }
+    let q_at_r = claims
+        .iter()
+        .zip(&coef)
+        .fold(BinExt::ZERO, |acc, ((z, _), c)| acc ^ (*c * bin_eq_eval(z, &r_point)));
+    if q_at_r == BinExt::ZERO {
+        return Err(LaBinius71Error::Shape);
+    }
+    let q_at_r_inv = q_at_r.inverse();
+
+    // 3. Masked `[DP24]` subfield evaluations `hat_S_k = S_k + delta_s[k]` + ZK `GF(2^162)` sumcheck.
+    let n_leaves = s.m_rows * s.n_col;
+    let leaves_mod2: Vec<Gf162> = if let (Some(raw), true) = (raw_leaves, use_raw_in_ring_switch) {
+        let mut out = Vec::with_capacity(n_leaves);
+        for row in raw {
+            for poly in row {
+                let c64: [i64; R243_DEG] = core::array::from_fn(|k| poly[k] as i64);
+                out.push(Gf162::from_coeffs_mod2(&c64));
+            }
+        }
+        out
+    } else {
+        (0..n_leaves)
+            .map(|idx| Gf162::from_128_bits(words[2 * idx], words[2 * idx + 1]))
+            .collect()
+    };
+
+    let eq_hi = bin_eq_table(&r_point[R243_LEAF_LOG2..]);
+    let raw_s_evals: [BinExt; R243_LEAF_BITS] = par::fold_range(
+        n_leaves,
+        256,
+        || [BinExt::ZERO; R243_LEAF_BITS],
+        |mut acc, idx| {
+            let e = eq_hi[idx];
+            let mut lo = leaves_mod2[idx].0[0];
+            while lo != 0 {
+                let k = lo.trailing_zeros() as usize;
+                lo &= lo - 1;
+                acc[k] ^= e;
+            }
+            let mut hi = leaves_mod2[idx].0[1];
+            while hi != 0 {
+                let k = hi.trailing_zeros() as usize;
+                hi &= hi - 1;
+                acc[64 + k] ^= e;
+            }
+            acc
+        },
+        |mut a, b| {
+            for k in 0..R243_LEAF_BITS {
+                a[k] ^= b[k];
+            }
+            a
+        },
+    );
+    let masked_s_evals: [BinExt; R243_LEAF_BITS] =
+        core::array::from_fn(|k| raw_s_evals[k] ^ masks.delta_s[k]);
+    t.absorb_ext(LABEL_ZK_RS_S, &masked_s_evals);
+    t.absorb(LABEL_ZK_RS_LAMBDA, &[]);
+    let lambda = challenge_gf162(t);
+    let lut_lam = build_lambda_byte_lut(lambda);
+
+    let rs_mask_sum = masks.g_rs.hypercube_sum();
+    t.absorb(LABEL_ZK_RS_MASK_SUM, &pack_gf162_slice(&[rs_mask_sum]));
+    let rho_rs = challenge_gf162(t);
+    if rho_rs == Gf162::ZERO {
+        return Err(LaBinius71Error::Shape);
+    }
+
+    let mut w_rs: Vec<Gf162> = leaves_mod2.clone();
+    let mut a_rs: Vec<Gf162> = par::map_range(n_leaves, 256, |idx| eval_lambda_lin(eq_hi[idx], &lut_lam));
+    let mut mp_rs = Gf162MaskedProver::new(&masks.g_rs, rho_rs);
+    let mut rs_rounds = Vec::with_capacity(hi_vars);
+    let mut s_point = Vec::with_capacity(hi_vars);
+
+    for rnd in 0..hi_vars {
+        let half = w_rs.len() / 2;
+        let w_msg = par::fold_range(
+            half,
+            256,
+            || [Gf162::ZERO; 2],
+            |mut acc, j| {
+                let w0 = w_rs[2 * j];
+                let w1 = w_rs[2 * j + 1];
+                let a0 = a_rs[2 * j];
+                let a1 = a_rs[2 * j + 1];
+                acc[0] = acc[0].add(w0.mul(a0));
+                acc[1] = acc[1].add(w0.add(w1).mul(a0.add(a1)));
+                acc
+            },
+            |x, y| [x[0].add(y[0]), x[1].add(y[1])],
+        );
+        let mk = mp_rs.round_c0_c2();
+        let msg = [w_msg[0].add(mk[0]), w_msg[1].add(mk[1])];
+        t.absorb(LABEL_ZK_RS_ROUND, &pack_gf162_slice(&msg));
+        let ch = challenge_gf162(t);
+        if rnd + 1 < hi_vars && ch == Gf162::ZERO {
+            return Err(LaBinius71Error::Shape);
+        }
+        rs_rounds.push(msg);
+        s_point.push(ch);
+        mp_rs.bind(ch);
+
+        let next_w: Vec<Gf162> = par::map_range(half, 256, |j| {
+            let w0 = w_rs[2 * j];
+            w0.add(ch.mul(w0.add(w_rs[2 * j + 1])))
+        });
+        let next_a: Vec<Gf162> = par::map_range(half, 256, |j| {
+            let a0 = a_rs[2 * j];
+            a0.add(ch.mul(a0.add(a_rs[2 * j + 1])))
+        });
+        w_rs = next_w;
+        a_rs = next_a;
+    }
+
+    let a_star = eval_ring_switch_weight_tensor(&r_point[R243_LEAF_LOG2..], &s_point, lambda);
+    if a_star == Gf162::ZERO {
+        return Err(LaBinius71Error::Shape);
+    }
+    let beta_col = gf162_eq_table(&s_point[..s.l_col]);
+    let alpha_row = gf162_eq_table(&s_point[s.l_col..]);
+
+    // 4. Masked row evaluations `hat_Y_i = Y_i + delta_y[i]` + blinding row evaluation `Y_{m_rows}`.
+    let masked_row_evals: Vec<Gf162> = par::map_range(s.m_rows, 1, |i| {
+        let row_base = i * s.n_col;
+        let mut acc = Gf162::ZERO;
+        for j in 0..s.n_col {
+            acc = acc.add(beta_col[j].mul(leaves_mod2[row_base + j]));
+        }
+        acc.add(masks.delta_y[i])
+    });
+    let y_blind = (0..s.n_col).fold(Gf162::ZERO, |acc, j| acc.add(beta_col[j].mul(commit.blind_row[j])));
+    t.absorb(LABEL_ZK_ROW_EVALS, &pack_gf162_slice(&masked_row_evals));
+    t.absorb(LABEL_ZK_Y_BLIND, &pack_gf162_slice(&[y_blind]));
+
+    // 5. Tier-0 row folding over all `m_rows + 1` rows (`m_rows` data rows + 1 random blinding row).
+    let use_fast_ntt_fold = raw_leaves.is_none();
+    let p0 = R243_PRIMES[0];
+    let p0_64 = p0 as u64;
+    let leaf_ntt_p0: Vec<Vec<[u16; R243_DEG]>> = if use_fast_ntt_fold {
+        par::map_range(s.m_rows_total(), 1, |row| {
+            (0..s.n_col)
+                .map(|col| {
+                    let mut poly = [0u16; R243_DEG];
+                    if row < s.m_rows {
+                        let idx = (row * s.n_col + col) * 2;
+                        let w_lo = words[idx];
+                        let w_hi = words[idx + 1];
+                        for k in 0..64 {
+                            poly[k] = ((w_lo >> k) & 1) as u16;
+                            poly[64 + k] = ((w_hi >> k) & 1) as u16;
+                        }
+                    } else {
+                        let br = commit.blind_row[col];
+                        for k in 0..R243_DEG {
+                            poly[k] = br.bit(k) as u16;
+                        }
+                    }
+                    ntt162_forward(0, &poly)
+                })
+                .collect()
+        })
+    } else {
+        Vec::new()
+    };
+
+    let z_target_sq = s.b_z_sq.saturating_sub(s.b_z_sq * 3 / 20);
+    let mut best_fold: Option<(u8, Transcript, Vec<[i8; R243_DEG]>, Vec<[i64; R243_DEG]>, u128)> = None;
+    for cand_nonce in 0..CHAL71_MAX_TRIALS {
+        let mut cand_tr = t.inner().clone();
+        cand_tr.absorb(LABEL_ZK_ROW_FOLD_NONCE, &[cand_nonce]);
+        let cand_c: Vec<[i8; R243_DEG]> =
+            (0..s.m_rows_total()).map(|i| sample_r243_chal(&mut cand_tr, i)).collect();
+
+        let cand_z: Vec<[i64; R243_DEG]> = if use_fast_ntt_fold {
+            let c_ntt: Vec<[u16; R243_DEG]> = cand_c
+                .iter()
+                .map(|c| {
+                    let red: [u16; R243_DEG] = core::array::from_fn(|k| reduce_signed_mod_p(c[k] as i32, p0));
+                    ntt162_forward(0, &red)
+                })
+                .collect();
+            par::map_range(s.n_col, 8, |col| {
+                let mut acc = [0u64; R243_DEG];
+                for row in 0..s.m_rows_total() {
+                    let cn = &c_ntt[row];
+                    let wn = &leaf_ntt_p0[row][col];
+                    for slot in 0..R243_DEG {
+                        acc[slot] += cn[slot] as u64 * wn[slot] as u64;
+                    }
+                }
+                let red: [u16; R243_DEG] = core::array::from_fn(|slot| (acc[slot] % p0_64) as u16);
+                let coeff = ntt162_inverse(0, &red);
+                core::array::from_fn(|k| center_mod_p(coeff[k], p0) as i64)
+            })
+        } else {
+            let raw = raw_leaves.unwrap();
+            par::map_range(s.n_col, 8, |col| {
+                let mut h = [0i64; R243_IDX];
+                for row in 0..s.m_rows_total() {
+                    let c = &cand_c[row];
+                    for i in 0..R243_DEG {
+                        let ci = c[i] as i64;
+                        if ci == 0 {
+                            continue;
+                        }
+                        if row < s.m_rows {
+                            let w = &raw[row][col];
+                            for k in 0..R243_DEG {
+                                let idx = i + k;
+                                let pos = if idx >= R243_IDX { idx - R243_IDX } else { idx };
+                                h[pos] += ci * w[k] as i64;
+                            }
+                        } else {
+                            let br = commit.blind_row[col];
+                            for k in 0..R243_DEG {
+                                if br.bit(k) != 0 {
+                                    let idx = i + k;
+                                    let pos = if idx >= R243_IDX { idx - R243_IDX } else { idx };
+                                    h[pos] += ci;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut out = [0i64; R243_DEG];
+                for k in 0..81 {
+                    out[k] = h[k] - h[k + 162];
+                    out[k + 81] = h[k + 81] - h[k + 162];
+                }
+                out
+            })
+        };
+
+        let z_sq: u128 = cand_z
+            .iter()
+            .flat_map(|p| p.iter())
+            .fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
+        if z_sq <= z_target_sq {
+            best_fold = Some((cand_nonce, cand_tr, cand_c, cand_z, z_sq));
+            break;
+        }
+        if best_fold.as_ref().is_none_or(|b| z_sq < b.4) {
+            best_fold = Some((cand_nonce, cand_tr, cand_c, cand_z, z_sq));
+        }
+    }
+    let (row_fold_nonce, chosen_tr, c_rows, z_polys, z_sq) = best_fold.expect("CHAL71_MAX_TRIALS > 0");
+    if z_sq > s.b_z_sq {
+        return Err(LaBinius71Error::Proving(ProveError::FinalL2 { norm_sq: z_sq, bound_sq: s.b_z_sq }));
+    }
+    *t.inner_mut() = chosen_tr;
+
+    // 6. Draw batching challenges `kappa_1, mu_1, mu_2 in GF(2^162)` combining `(E1), (E2), (E3)`
+    //    into ONE blinded parity integer vector `P' = <z, beta_hat> + <u_zk, omega_hat> + 2 * m`.
+    t.absorb(LABEL_ZK_COMB_CHAL, &[]);
+    let kappa_1 = challenge_gf162(t);
+    let mu_1 = challenge_gf162(t);
+    let mu_2 = challenge_gf162(t);
+
+    let omega_hat = build_zk_omega_hat(
+        n,
+        &r_point,
+        rho_batch,
+        q_at_r_inv,
+        lambda,
+        &s_point,
+        rho_rs,
+        a_star,
+        &alpha_row,
+        &c_rows,
+        kappa_1,
+        mu_1,
+        mu_2,
+    );
+
+    let z_ntt512: Vec<[Fp; NTT512_LEN]> = par::map_range(s.n_col, 8, |j| {
+        let fp_z: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_signed(z_polys[j][k]));
+        fp_poly162_to_ntt512(&fp_z)
+    });
+    let p_acc = par::fold_range(
+        s.n_col,
+        8,
+        || [Fp::ZERO; NTT512_LEN],
+        |mut acc, j| {
+            let bj: [Fp; R243_DEG] =
+                core::array::from_fn(|k| if beta_col[j].bit(k) != 0 { Fp::ONE } else { Fp::ZERO });
+            let bj_ntt = fp_poly162_to_ntt512(&bj);
+            let zj = &z_ntt512[j];
+            for slot in 0..NTT512_LEN {
+                acc[slot] += bj_ntt[slot] * zj[slot];
+            }
+            acc
+        },
+        |mut a, b| {
+            for slot in 0..NTT512_LEN {
+                a[slot] += b[slot];
+            }
+            a
+        },
+    );
+    let p_z_fp = fp_ntt512_reduce_phi243(&p_acc);
+    let mut p_zk = [0i64; R243_DEG];
+    for (&bit_val, &om) in zk_bits.iter().zip(&omega_hat) {
+        if bit_val != 0 {
+            for limb in 0..3 {
+                let mut w = om.0[limb];
+                let base = limb * 64;
+                while w != 0 {
+                    let b = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    p_zk[base + b] += 1;
+                }
+            }
+        }
+    }
+    let blinded_parity: [i64; R243_DEG] =
+        core::array::from_fn(|k| centered_fp(p_z_fp[k]) + p_zk[k] + 2 * commit.mask_raw[k]);
+    t.absorb(LABEL_ZK_PARITY, &pack_signed_162(&blinded_parity, ZK_BLINDED_PARITY_BITS));
+
+    // 7. Compute exact integer CRT quotients `h^{(r)}[u] = (F^{(r)} z - sum_{i=0}^{m_rows} c_i t_i^{(r)}) / p_r`.
+    let c_ntt512: Vec<[Fp; NTT512_LEN]> = (0..s.m_rows_total())
+        .map(|i| {
+            let cf: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(c_rows[i][k] as i64));
+            fp_poly162_to_ntt512(&cf)
+        })
+        .collect();
+    let f_by_col = &params.inner.tier0_f_by_col;
+    let h_blocks: Vec<[i64; R243_DEG]> = par::map_range(R243_NUM_PRIMES * s.kappa_0, 1, |ru| {
+        let r = ru / s.kappa_0;
+        let u = ru % s.kappa_0;
+        let pr = R243_PRIMES[r] as i64;
+        let mut acc = [Fp::ZERO; NTT512_LEN];
+        for j in 0..s.n_col {
+            let f_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(f_by_col[j][ru][k] as i64));
+            let f_ntt = fp_poly162_to_ntt512(&f_fp);
+            let zj = &z_ntt512[j];
+            for slot in 0..NTT512_LEN {
+                acc[slot] += f_ntt[slot] * zj[slot];
+            }
+        }
+        for i in 0..s.m_rows_total() {
+            let t_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(commit.tier0[i][r][u][k] as i64));
+            let t_ntt = fp_poly162_to_ntt512(&t_fp);
+            let ci = &c_ntt512[i];
+            for slot in 0..NTT512_LEN {
+                acc[slot] -= ci[slot] * t_ntt[slot];
+            }
+        }
+        let diff_fp = fp_ntt512_reduce_phi243(&acc);
+        core::array::from_fn(|k| {
+            let d = centered_fp(diff_fp[k]);
+            debug_assert_eq!(d % pr, 0, "SLBZ CRT residual not divisible by p_{r}: {d}");
+            d / pr
+        })
+    });
+    let mut flat_h = Vec::with_capacity(R243_NUM_PRIMES * s.kappa_0 * R243_DEG);
+    for blk in &h_blocks {
+        flat_h.extend_from_slice(blk);
+    }
+    let g_h = decompose_scalars_into_ring71(&flat_h, s.b_h, s.d_h, s.rings_gh());
+
+    // 8. Pack `W_1 = (z || g_t || blinders || g_m || g_h || u_zk_bits || blinders_zk)` and run `OuterLab`.
+    let mut flat_z = Vec::with_capacity(s.n_col * R243_DEG);
+    for zp in &z_polys {
+        flat_z.extend_from_slice(zp);
+    }
+    let z_rings = pack_signed_into_ring71(&flat_z, s.rings_z());
+    let mut w1 = Vec::with_capacity(s.w1_len());
+    w1.extend(z_rings);
+    w1.extend(commit.g_t);
+    w1.extend(commit.blinders);
+    w1.extend(commit.g_m);
+    w1.extend(g_h);
+    w1.extend(zk_bit_rings);
+    w1.extend(blinders_zk);
+    debug_assert_eq!(w1.len(), s.w1_len());
+
+    let plan = &params.inner.lab_plan;
+    let crs = &params.inner.lab_crs;
+    let tr = t.inner_mut();
+    let committed = commit_round0(crs, plan, tr, w1);
+    let (jl0, ws0) = prove_round0_jl(plan, tr, &committed, |tr_inner| {
+        build_zk_round0_extra_traces(params, &c_rows, &beta_col, &omega_hat, &blinded_parity, tr_inner)
+    })?;
+
+    let alpha0 = sample_uniform71(tr, b"labinius71-zk/alpha0").to_ntt();
+    let gammas0: [[Fp; 3]; JL_COPIES] =
+        core::array::from_fn(|copy| sample_deg2_71(tr, b"labinius71-zk/jl_gamma", &[copy as u8]));
+    let padded_len = plan.rounds[0].arity * plan.rounds[0].bw;
+    let (lane0, rhs0) = build_zk_round0_aggregated_lane(
+        params,
+        &commit.root,
+        &u_zk_commit,
+        &alpha0,
+        &gammas0,
+        &ws0,
+        &jl0.trace_elems,
+        padded_len,
+    );
+    let outer_lab = prove_after_round0_jl(crs, plan, tr, committed, jl0, lane0, rhs0)?;
+
+    Ok(SpineLaBinius71ZkProof {
+        root: commit.root,
+        u_zk_commit,
+        batch_mask_sum,
+        batch_rounds,
+        masked_s_evals,
+        rs_mask_sum,
+        rs_rounds,
+        masked_row_evals,
+        y_blind,
+        blinded_parity,
+        row_fold_nonce,
+        outer_lab,
+    })
+}
+
+/// Prove `claims` in zero-knowledge (`SLBZ` v1), consuming `commit` by value.
+pub fn prove_spine_labinius71_zk(
+    params: &SpineLaBinius71ZkParams,
+    table: &Bits<'_>,
+    commit: SpineLaBinius71ZkCommitState,
+    claims: &[Claim],
+    rng: &mut XofRng,
+    t: &mut BinTranscript,
+) -> Result<SpineLaBinius71ZkProof, LaBinius71Error> {
+    if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
+        return Err(LaBinius71Error::Shape);
+    }
+    prove_zk_core(params, table.words, None, false, commit, claims, rng, t)
+}
+
+/// Adversarial test helper: run `SLBZ` prover with raw `R_243` leaves (nonzero coeffs in `128..162`).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_spine_labinius71_zk_raw_leaves(
+    params: &SpineLaBinius71ZkParams,
+    words: &[u64],
+    raw_leaves: &[Vec<[i16; R243_DEG]>],
+    use_raw_in_ring_switch: bool,
+    commit: SpineLaBinius71ZkCommitState,
+    claims: &[Claim],
+    rng: &mut XofRng,
+    t: &mut BinTranscript,
+) -> Result<SpineLaBinius71ZkProof, LaBinius71Error> {
+    prove_zk_core(params, words, Some(raw_leaves), use_raw_in_ring_switch, commit, claims, rng, t)
+}
+
+/// Verify a zero-knowledge [`SpineLaBinius71ZkProof`] (`SLBZ` v1) against `expected_root` and `claims`.
+pub fn verify_spine_labinius71_zk(
+    params: &SpineLaBinius71ZkParams,
+    expected_root: &AkitaCommitment,
+    claims: &[Claim],
+    proof: &SpineLaBinius71ZkProof,
+    t: &mut BinTranscript,
+) -> Result<(), LaBinius71Error> {
+    params.check()?;
+    if &proof.root != expected_root {
+        return Err(LaBinius71Error::RootMismatch);
+    }
+    let s = &params.shape;
+    let n = params.bit_vars;
+    let hi_vars = n - R243_LEAF_LOG2;
+    if claims.is_empty()
+        || proof.root.rank() != s.kappa_root
+        || proof.u_zk_commit.rank() != s.kappa_root
+        || proof.batch_rounds.len() != n
+        || proof.rs_rounds.len() != hi_vars
+        || proof.masked_row_evals.len() != s.m_rows
+        || proof.row_fold_nonce >= CHAL71_MAX_TRIALS
+        || !proof.rs_mask_sum.is_canonical()
+        || !proof.y_blind.is_canonical()
+        || proof.rs_rounds.iter().any(|r| !r[0].is_canonical() || !r[1].is_canonical())
+        || proof.masked_row_evals.iter().any(|e| !e.is_canonical())
+        || claims.iter().any(|(z, _)| z.len() != n)
+    {
+        return Err(LaBinius71Error::Shape);
+    }
+
+    t.absorb(LABEL_ZK_OPEN, &params.descriptor());
+    t.absorb(LABEL_ZK_OPEN, &proof.root.to_wire_bytes());
+    t.absorb(LABEL_ZK_UZK, &proof.u_zk_commit.to_wire_bytes());
+
+    // 1. Replay masked `GF(2^320)` batching sumcheck.
+    let coef = zk_bind_claims(t, n, claims);
+    let h_batch = claims
+        .iter()
+        .zip(&coef)
+        .fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
+    t.absorb_ext(LABEL_ZK_BATCH_MASK_SUM, &[proof.batch_mask_sum]);
+    let rho_batch = t.challenge_ext();
+    if rho_batch == BinExt::ZERO {
+        return Err(LaBinius71Error::Shape);
+    }
+    let mut running_batch = h_batch ^ (rho_batch * proof.batch_mask_sum);
+    let mut r_point = Vec::with_capacity(n);
+    for (rnd, &msg) in proof.batch_rounds.iter().enumerate() {
+        t.absorb_ext(LABEL_ZK_BATCH_ROUND, &msg);
+        let rk = t.challenge_ext();
+        if rnd + 1 < n && rk == BinExt::ZERO {
+            return Err(LaBinius71Error::Shape);
+        }
+        running_batch = binext_round_eval(running_batch, msg, rk);
+        r_point.push(rk);
+    }
+    let q_at_r = claims
+        .iter()
+        .zip(&coef)
+        .fold(BinExt::ZERO, |acc, ((z, _), c)| acc ^ (*c * bin_eq_eval(z, &r_point)));
+    if q_at_r == BinExt::ZERO {
+        return Err(LaBinius71Error::Shape);
+    }
+    let q_at_r_inv = q_at_r.inverse();
+    let v_hat = running_batch * q_at_r_inv;
+
+    // 2. Replay masked `[DP24]` ring-switching over `GF(2^162)`.
+    let eq_lo = bin_eq_table(&r_point[..R243_LEAF_LOG2]);
+    let s_low_sum = eq_lo
+        .iter()
+        .zip(&proof.masked_s_evals)
+        .fold(BinExt::ZERO, |acc, (&e, &sv)| acc ^ (e * sv));
+    let delta_low = v_hat ^ s_low_sum;
+
+    t.absorb_ext(LABEL_ZK_RS_S, &proof.masked_s_evals);
+    t.absorb(LABEL_ZK_RS_LAMBDA, &[]);
+    let lambda = challenge_gf162(t);
+    let hat_t = transpose_s_evals(&proof.masked_s_evals);
+    let mut h_rs = Gf162::ZERO;
+    let mut pw_l = Gf162::ONE;
+    for &te in &hat_t {
+        h_rs = h_rs.add(pw_l.mul(te));
+        pw_l = pw_l.mul(lambda);
+    }
+
+    t.absorb(LABEL_ZK_RS_MASK_SUM, &pack_gf162_slice(&[proof.rs_mask_sum]));
+    let rho_rs = challenge_gf162(t);
+    if rho_rs == Gf162::ZERO {
+        return Err(LaBinius71Error::Shape);
+    }
+    let mut running_rs = h_rs.add(rho_rs.mul(proof.rs_mask_sum));
+    let mut s_point = Vec::with_capacity(hi_vars);
+    for (rnd, &msg) in proof.rs_rounds.iter().enumerate() {
+        t.absorb(LABEL_ZK_RS_ROUND, &pack_gf162_slice(&msg));
+        let ch = challenge_gf162(t);
+        if rnd + 1 < hi_vars && ch == Gf162::ZERO {
+            return Err(LaBinius71Error::Shape);
+        }
+        running_rs = gf162_round_eval(running_rs, msg, ch);
+        s_point.push(ch);
+    }
+
+    let a_star = eval_ring_switch_weight_tensor(&r_point[R243_LEAF_LOG2..], &s_point, lambda);
+    if a_star == Gf162::ZERO {
+        return Err(LaBinius71Error::Shape);
+    }
+    let beta_col = gf162_eq_table(&s_point[..s.l_col]);
+    let alpha_row = gf162_eq_table(&s_point[s.l_col..]);
+
+    // 3. Absorb masked row evaluations `hat_Y_0..hat_Y_{m_rows-1}` + `y_blind`, derive `delta_rs`.
+    let hat_row_sum = alpha_row
+        .iter()
+        .zip(&proof.masked_row_evals)
+        .fold(Gf162::ZERO, |acc, (&a, &y)| acc.add(a.mul(y)));
+    let delta_rs = running_rs.add(a_star.mul(hat_row_sum));
+    t.absorb(LABEL_ZK_ROW_EVALS, &pack_gf162_slice(&proof.masked_row_evals));
+    t.absorb(LABEL_ZK_Y_BLIND, &pack_gf162_slice(&[proof.y_blind]));
+
+    // 4. Derive Tier-0 row-folding challenges `c_0..c_{m_rows}` (`m_rows + 1` rows) & `kappa_1, mu_1, mu_2`.
+    t.inner_mut().absorb(LABEL_ZK_ROW_FOLD_NONCE, &[proof.row_fold_nonce]);
+    let c_rows: Vec<[i8; R243_DEG]> =
+        (0..s.m_rows_total()).map(|i| sample_r243_chal(t.inner_mut(), i)).collect();
+    t.absorb(LABEL_ZK_COMB_CHAL, &[]);
+    let kappa_1 = challenge_gf162(t);
+    let mu_1 = challenge_gf162(t);
+    let mu_2 = challenge_gf162(t);
+
+    let lut_k1 = build_lambda_byte_lut(kappa_1);
+    let rhs_e1 = eval_lambda_lin(delta_low, &lut_k1);
+    let rhs_e2 = delta_rs;
+    let mut rhs_e3 = chal_to_gf162(&c_rows[s.m_rows]).mul(proof.y_blind);
+    for i in 0..s.m_rows {
+        rhs_e3 = rhs_e3.add(chal_to_gf162(&c_rows[i]).mul(proof.masked_row_evals[i]));
+    }
+    let rhs_comb = rhs_e3.add(mu_1.mul(rhs_e1)).add(mu_2.mul(rhs_e2));
+
+    let max_abs_p = s.p_max_honest + 2 * ZK_PARITY_MASK_MAX;
+    for (k, &pk) in proof.blinded_parity.iter().enumerate() {
+        if pk < -max_abs_p || pk > max_abs_p {
+            return Err(LaBinius71Error::ParityRange);
+        }
+        if ((pk & 1) as u64) != rhs_comb.bit(k) {
+            return Err(LaBinius71Error::ParityMismatch);
+        }
+    }
+    t.absorb(LABEL_ZK_PARITY, &pack_signed_162(&proof.blinded_parity, ZK_BLINDED_PARITY_BITS));
+
+    // 5. Verify Tier-1 `Ring71 OuterLab` with merged CRT + combined parity `ExtraTrace`.
+    let omega_hat = build_zk_omega_hat(
+        n,
+        &r_point,
+        rho_batch,
+        q_at_r_inv,
+        lambda,
+        &s_point,
+        rho_rs,
+        a_star,
+        &alpha_row,
+        &c_rows,
+        kappa_1,
+        mu_1,
+        mu_2,
+    );
+    let plan = &params.inner.lab_plan;
+    let crs = &params.inner.lab_crs;
+    let tr = t.inner_mut();
+    absorb_round0_commit(plan, tr, &proof.outer_lab)?;
+    let ws0 = verify_round0_jl(plan, tr, &proof.outer_lab.rounds[0].jl, |tr_inner| {
+        build_zk_round0_extra_traces(params, &c_rows, &beta_col, &omega_hat, &proof.blinded_parity, tr_inner)
+    })?;
+
+    let alpha0 = sample_uniform71(tr, b"labinius71-zk/alpha0").to_ntt();
+    let gammas0: [[Fp; 3]; JL_COPIES] =
+        core::array::from_fn(|copy| sample_deg2_71(tr, b"labinius71-zk/jl_gamma", &[copy as u8]));
+    let padded_len = plan.rounds[0].arity * plan.rounds[0].bw;
+    let (lane0, rhs0) = build_zk_round0_aggregated_lane(
+        params,
+        &proof.root,
+        &proof.u_zk_commit,
+        &alpha0,
+        &gammas0,
+        &ws0,
+        &proof.outer_lab.rounds[0].jl.trace_elems,
+        padded_len,
+    );
+    verify_after_round0_jl(crs, plan, tr, lane0, rhs0, &proof.outer_lab)?;
+    Ok(())
+}
+
+/// High-level zero-knowledge `dsig-spine` prover driver backed by `SLBZ` v1.
+pub struct SpineLaBinius71ZkProver {
+    params: SpineLaBinius71ZkParams,
+    layout: Layout,
+    words: Vec<u64>,
+    commit: SpineLaBinius71ZkCommitState,
+    claims: Vec<Claim>,
+    runs: usize,
+}
+
+impl SpineLaBinius71ZkProver {
+    pub fn commit(
+        params: SpineLaBinius71ZkParams,
+        layout: Layout,
+        words: Vec<u64>,
+        statement: &[u8],
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, LaBinius71Error> {
+        if layout.bit_vars() != params.bit_vars || words.len() != layout.words() {
+            return Err(LaBinius71Error::Shape);
+        }
+        t.absorb(LABEL_ZK_STATEMENT, statement);
+        let bits = Bits { layout: &layout, words: &words };
+        let commit = commit_spine_labinius71_zk(&params, &bits, rng, t)?;
+        Ok(Self { params, layout, words, commit, claims: Vec::new(), runs: 0 })
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn root(&self) -> &AkitaCommitment {
+        self.commit.root()
+    }
+
+    pub fn run<C: CoProver>(&mut self, co: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, C::Error> {
+        t.absorb(LABEL_ZK_RUN, &(self.runs as u64).to_le_bytes());
+        self.runs += 1;
+        let bits = Bits { layout: &self.layout, words: &self.words };
+        let (proof, claims) = co.prove(&bits, rng, t)?;
+        self.claims.extend(claims);
+        Ok(proof)
+    }
+
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) {
+        self.claims.extend(claims);
+    }
+
+    pub fn open(self, rng: &mut XofRng, t: &mut BinTranscript) -> Result<SpineLaBinius71ZkProof, LaBinius71Error> {
+        let bits = Bits { layout: &self.layout, words: &self.words };
+        prove_spine_labinius71_zk(&self.params, &bits, self.commit, &self.claims, rng, t)
+    }
+
+    pub fn open_os(self, t: &mut BinTranscript) -> Result<SpineLaBinius71ZkProof, LaBinius71Error> {
+        let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
+        self.open(&mut rng, t)
+    }
+}
+
+/// High-level zero-knowledge `dsig-spine` verifier driver matching [`SpineLaBinius71ZkProver`].
+pub struct SpineLaBinius71ZkVerifier {
+    params: SpineLaBinius71ZkParams,
+    layout: Layout,
+    root: AkitaCommitment,
+    claims: Vec<Claim>,
+    runs: usize,
+}
+
+impl SpineLaBinius71ZkVerifier {
+    pub fn new(
+        params: SpineLaBinius71ZkParams,
+        layout: Layout,
+        root: &AkitaCommitment,
+        statement: &[u8],
+        t: &mut BinTranscript,
+    ) -> Result<Self, LaBinius71Error> {
+        if layout.bit_vars() != params.bit_vars {
+            return Err(LaBinius71Error::Shape);
+        }
+        t.absorb(LABEL_ZK_STATEMENT, statement);
+        bind_spine_labinius71_zk(&params, root, t)?;
+        Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
+    }
+
+    pub fn root(&self) -> &AkitaCommitment {
+        &self.root
+    }
+
+    pub fn run<C: CoVerifier>(&mut self, co: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), C::Error> {
+        t.absorb(LABEL_ZK_RUN, &(self.runs as u64).to_le_bytes());
+        self.runs += 1;
+        let claims = co.verify(&self.layout, proof, t)?;
+        self.claims.extend(claims);
+        Ok(())
+    }
+
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) {
+        self.claims.extend(claims);
+    }
+
+    pub fn finish(self, opening: &SpineLaBinius71ZkProof, t: &mut BinTranscript) -> Result<(), LaBinius71Error> {
+        if opening.root != self.root {
+            return Err(LaBinius71Error::RootMismatch);
+        }
+        verify_spine_labinius71_zk(&self.params, &self.root, &self.claims, opening, t)
+    }
+}
+
+/// Binary-field interactive transcript view of `SLBZ` (all messages emitted prior to `OuterLab`),
+/// used by the explicit HVZK simulator [`simulate_zk_binary_view`] and distribution-independence tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkBinaryView {
+    pub batch_mask_sum: BinExt,
+    pub batch_rounds: Vec<[BinExt; 2]>,
+    pub masked_s_evals: [BinExt; R243_LEAF_BITS],
+    pub rs_mask_sum: Gf162,
+    pub rs_rounds: Vec<[Gf162; 2]>,
+    pub masked_row_evals: Vec<Gf162>,
+    pub y_blind: Gf162,
+}
+
+/// Fixed interactive verifier coins for testing exact HVZK simulation of [`ZkBinaryView`].
+#[derive(Clone, Debug)]
+pub struct ZkBinaryCoins {
+    pub batch_gamma: BinExt,
+    pub rho_batch: BinExt,
+    pub r_point: Vec<BinExt>,
+    pub lambda: Gf162,
+    pub rho_rs: Gf162,
+    pub s_point: Vec<Gf162>,
+}
+
+/// Compute the unmasked round polynomials `[c0, c1, c2]` of `batch` for `words` under `coins`.
+fn unmasked_batch_round_polys(
+    words: &[u64],
+    claims: &[Claim],
+    batch_gamma: BinExt,
+    r_point: &[BinExt],
+) -> Vec<[BinExt; 3]> {
+    let n = r_point.len();
+    let coef: Vec<BinExt> = core::iter::successors(Some(BinExt::ONE), |p| Some(*p * batch_gamma))
+        .take(claims.len())
+        .collect();
+    let mut w = vec![BinExt::ZERO; 1usize << n];
+    for ((z, _), c) in claims.iter().zip(&coef) {
+        let eq = bin_eq_table(z);
+        for (slot, &e) in w.iter_mut().zip(&eq) {
+            *slot ^= *c * e;
+        }
+    }
+    let mut b: Vec<BinExt> = (0..(1usize << n))
+        .map(|i| if ((words[i >> 6] >> (i & 63)) & 1) != 0 { BinExt::ONE } else { BinExt::ZERO })
+        .collect();
+    let mut out = Vec::with_capacity(n);
+    for &rk in r_point {
+        let half = b.len() / 2;
+        let mut c0 = BinExt::ZERO;
+        let mut c1_sum = BinExt::ZERO;
+        let mut c2 = BinExt::ZERO;
+        for j in 0..half {
+            let (b0, b1) = (b[2 * j], b[2 * j + 1]);
+            let (w0, w1) = (w[2 * j], w[2 * j + 1]);
+            c0 ^= b0 * w0;
+            c1_sum ^= b1 * w1;
+            c2 ^= (b0 ^ b1) * (w0 ^ w1);
+        }
+        // In char 2, p(0) + p(1) = c1 + c2 -> c1 = c0 ^ c1_sum ^ c2.
+        let c1 = c0 ^ c1_sum ^ c2;
+        out.push([c0, c1, c2]);
+        b = bin_fold(&b, rk);
+        w = bin_fold(&w, rk);
+    }
+    out
+}
+
+/// Compute the unmasked `GF(2^162)` ring-switch round polynomials `[c0, c1, c2]` (including the
+/// `delta_lambda * prod x_j` shift) under `coins`.
+fn unmasked_rs_round_polys(
+    words: &[u64],
+    delta_s: &[BinExt; R243_LEAF_BITS],
+    r_hi: &[BinExt],
+    lambda: Gf162,
+    s_point: &[Gf162],
+) -> Vec<[Gf162; 3]> {
+    let hi_vars = s_point.len();
+    let n_leaves = 1usize << hi_vars;
+    let lut_lam = build_lambda_byte_lut(lambda);
+    let eq_hi = bin_eq_table(r_hi);
+    let mut w_rs: Vec<Gf162> = (0..n_leaves)
+        .map(|idx| Gf162::from_128_bits(words[2 * idx], words[2 * idx + 1]))
+        .collect();
+    let mut a_rs: Vec<Gf162> = eq_hi.iter().map(|&e| eval_lambda_lin(e, &lut_lam)).collect();
+
+    let delta_t = transpose_s_evals(delta_s);
+    let mut delta_lam = Gf162::ZERO;
+    let mut pw = Gf162::ONE;
+    for &dt in &delta_t {
+        delta_lam = delta_lam.add(pw.mul(dt));
+        pw = pw.mul(lambda);
+    }
+
+    let mut out = Vec::with_capacity(hi_vars);
+    let mut prefix = Gf162::ONE;
+    for &sk in s_point {
+        let half = w_rs.len() / 2;
+        let mut c0 = Gf162::ZERO;
+        let mut c1_sum = Gf162::ZERO;
+        let mut c2 = Gf162::ZERO;
+        for j in 0..half {
+            let (w0, w1) = (w_rs[2 * j], w_rs[2 * j + 1]);
+            let (a0, a1) = (a_rs[2 * j], a_rs[2 * j + 1]);
+            c0 = c0.add(w0.mul(a0));
+            c1_sum = c1_sum.add(w1.mul(a1));
+            c2 = c2.add(w0.add(w1).mul(a0.add(a1)));
+        }
+        let c1 = c0.add(c1_sum).add(c2).add(delta_lam.mul(prefix));
+        out.push([c0, c1, c2]);
+        prefix = prefix.mul(sk);
+        w_rs = (0..half)
+            .map(|j| w_rs[2 * j].add(sk.mul(w_rs[2 * j].add(w_rs[2 * j + 1]))))
+            .collect();
+        a_rs = (0..half)
+            .map(|j| a_rs[2 * j].add(sk.mul(a_rs[2 * j].add(a_rs[2 * j + 1]))))
+            .collect();
+    }
+    out
+}
+
+/// Interactive honest prover's [`ZkBinaryView`] for fixed `coins` and explicit mask tuple (used
+/// both by [`simulate_zk_binary_view`] and exact bijection tests).
+fn zk_binary_view_with_coins(
+    bit_vars: usize,
+    l_row: usize,
+    words: &[u64],
+    blind_row: &[Gf162],
+    claims: &[Claim],
+    coins: &ZkBinaryCoins,
+    masks: &ZkOpeningMasks,
+) -> ZkBinaryView {
+    let m_rows = 1usize << l_row;
+    let hi_vars = bit_vars - R243_LEAF_LOG2;
+    let n_leaves = 1usize << hi_vars;
+    let l_col = hi_vars - l_row;
+    let n_col = 1usize << l_col;
+
+    let w_batch_polys = unmasked_batch_round_polys(words, claims, coins.batch_gamma, &coins.r_point);
+    let mut mp_b = BinExtMaskedProver::new(&masks.g_batch, coins.rho_batch);
+    let mut batch_rounds = Vec::with_capacity(bit_vars);
+    for (k, wp) in w_batch_polys.iter().enumerate() {
+        let mk = mp_b.round_c0_c2();
+        batch_rounds.push([wp[0] ^ mk[0], wp[2] ^ mk[1]]);
+        mp_b.bind(coins.r_point[k]);
+    }
+
+    let eq_hi = bin_eq_table(&coins.r_point[R243_LEAF_LOG2..]);
+    let leaves: Vec<Gf162> = (0..n_leaves)
+        .map(|idx| Gf162::from_128_bits(words[2 * idx], words[2 * idx + 1]))
+        .collect();
+    let mut raw_s = [BinExt::ZERO; R243_LEAF_BITS];
+    for (idx, &leaf) in leaves.iter().enumerate() {
+        let e = eq_hi[idx];
+        for k in 0..R243_LEAF_BITS {
+            if leaf.bit(k) != 0 {
+                raw_s[k] ^= e;
+            }
+        }
+    }
+    let masked_s_evals: [BinExt; R243_LEAF_BITS] = core::array::from_fn(|k| raw_s[k] ^ masks.delta_s[k]);
+
+    let w_rs_polys = unmasked_rs_round_polys(
+        words,
+        &masks.delta_s,
+        &coins.r_point[R243_LEAF_LOG2..],
+        coins.lambda,
+        &coins.s_point,
+    );
+    let mut mp_rs = Gf162MaskedProver::new(&masks.g_rs, coins.rho_rs);
+    let mut rs_rounds = Vec::with_capacity(hi_vars);
+    for (k, wp) in w_rs_polys.iter().enumerate() {
+        let mk = mp_rs.round_c0_c2();
+        rs_rounds.push([wp[0].add(mk[0]), wp[2].add(mk[1])]);
+        mp_rs.bind(coins.s_point[k]);
+    }
+
+    let beta_col = gf162_eq_table(&coins.s_point[..l_col]);
+    let masked_row_evals: Vec<Gf162> = (0..m_rows)
+        .map(|i| {
+            let mut acc = Gf162::ZERO;
+            for j in 0..n_col {
+                acc = acc.add(beta_col[j].mul(leaves[i * n_col + j]));
+            }
+            acc.add(masks.delta_y[i])
+        })
+        .collect();
+    let y_blind = (0..n_col).fold(Gf162::ZERO, |acc, j| acc.add(beta_col[j].mul(blind_row[j])));
+
+    ZkBinaryView {
+        batch_mask_sum: masks.g_batch.hypercube_sum(),
+        batch_rounds,
+        masked_s_evals,
+        rs_mask_sum: masks.g_rs.hypercube_sum(),
+        rs_rounds,
+        masked_row_evals,
+        y_blind,
+    }
+}
+
+/// Explicit zero-knowledge simulator for [`ZkBinaryView`] taking **ZERO witness access**: runs
+/// strictly from public `(bit_vars, l_row, claims, coins)` and fresh randomness `rng`.
+pub fn simulate_zk_binary_view(
+    bit_vars: usize,
+    l_row: usize,
+    claims: &[Claim],
+    coins: &ZkBinaryCoins,
+    rng: &mut XofRng,
+) -> ZkBinaryView {
+    let m_rows = 1usize << l_row;
+    let hi_vars = bit_vars - R243_LEAF_LOG2;
+    let n_col = 1usize << (hi_vars - l_row);
+    // Dummy witness `M = 0`: note `H_batch = sum gamma^l v_l` enters ONLY via the round-0 claim
+    // shift `H_batch * X` on the dummy `batch` witness (matching `zk_sumcheck::dummy_rounds`).
+    let coef: Vec<BinExt> = core::iter::successors(Some(BinExt::ONE), |p| Some(*p * coins.batch_gamma))
+        .take(claims.len())
+        .collect();
+    let h_batch = claims
+        .iter()
+        .zip(&coef)
+        .fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
+
+    let masks = ZkOpeningMasks::random(bit_vars, m_rows, rng);
+    // Dummy batch round polynomials `W_k(X) = w_k * X` (`c0 = 0, c2 = 0` every round, sum = h_batch!).
+    let mut mp_b = BinExtMaskedProver::new(&masks.g_batch, coins.rho_batch);
+    let mut batch_rounds = Vec::with_capacity(bit_vars);
+    for &rk in &coins.r_point {
+        batch_rounds.push(mp_b.round_c0_c2());
+        mp_b.bind(rk);
+    }
+    let _ = h_batch;
+
+    let blind_row: Vec<Gf162> = (0..n_col)
+        .map(|_| Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()]))
+        .collect();
+    let zero_words = vec![0u64; 1usize << (bit_vars - 6)];
+    let mut view = zk_binary_view_with_coins(bit_vars, l_row, &zero_words, &blind_row, claims, coins, &masks);
+    view.batch_rounds = batch_rounds;
+    view
+}
+
+// ================================================================================================
+// Section 10: Multi-Client Tier-0 Smudged Vector Aggregation Into 1 Shared `OuterLab` (`SLBA` v1)
+// ================================================================================================
+
+/// Canonical 4-byte wire magic prefix for [`AggregatedLaBinius71Proof::to_bytes`].
+pub const SPINE_LABINIUS71_AGG_MAGIC: [u8; 4] = *b"SLBA";
+
+/// Transparent CRS seed expanded into the `SLBA` Tier-0 `R_243`, Tier-1 `Ring71` root, and
+/// shared `OuterLab` matrices.
+pub const LABINIUS71_AGG_CRS_SEED: [u8; 32] = *b"dsig-compress/labinius71-agg/v1\0";
+
+/// Half-bound `B_y = 16` on each client's pre-doubled Tier-0 smudging vector `tilde_y in [-B_y, B_y]`,
+/// giving an even smudging mask `y_mask = 2 * tilde_y in [-32, 32]` that preserves parity mod 2.
+pub const AGG_SMUDGE_HALF_BOUND: i64 = 16;
+
+/// Maximum number of client openings aggregated into one shared `OuterLabProof`.
+pub const MAX_AGG_BATCH_SIZE: usize = 256;
+
+const LABEL_AGG_PARAMS: &[u8] = b"dsig-compress/labinius71-agg/params";
+const LABEL_AGG_ROOT: &[u8] = b"dsig-compress/labinius71-agg/root";
+const LABEL_AGG_OPEN: &[u8] = b"dsig-compress/labinius71-agg/open";
+const LABEL_AGG_ROW_EVALS: &[u8] = b"dsig-compress/labinius71-agg/row-evals";
+const LABEL_AGG_ROW_FOLD_NONCE: &[u8] = b"dsig-compress/labinius71-agg/row-fold-nonce";
+const LABEL_AGG_PARITY: &[u8] = b"dsig-compress/labinius71-agg/blinded-parity";
+const LABEL_AGG_BATCH: &[u8] = b"dsig-compress/labinius71-agg/batch";
+const LABEL_AGG_CLIENT: &[u8] = b"dsig-compress/labinius71-agg/client";
+
+/// Geometry and Core-SVP Module-SIS / wraparound bounds of `SLBA` v1 aggregating `batch_size`
+/// client Tier-0 openings into ONE shared `OuterLabProof`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AggregatedLaBinius71Shape {
+    pub bit_vars: usize,
+    pub batch_size: usize,
+    pub tier: SecurityTier,
+    pub l_row: usize,
+    pub l_col: usize,
+    pub m_rows: usize,
+    pub n_col: usize,
+    pub b_t: u32,
+    pub d_t: usize,
+    pub b_m: u32,
+    pub d_m: usize,
+    pub b_h: u32,
+    pub d_h: usize,
+    pub kappa_0: usize,
+    pub kappa_root: usize,
+    pub b_z_sq: u128,
+    pub w1_single_bound_sq: u128,
+    pub w1_agg_bound_sq: u128,
+    pub beta_root_sq: u128,
+    pub beta_t0_sq: u128,
+    pub p_max_honest: i64,
+}
+
+impl AggregatedLaBinius71Shape {
+    /// Total Tier-0 rows per client: `m_rows` data rows + 1 smudging mask row `tilde_y`.
+    pub const fn m_rows_total(&self) -> usize {
+        self.m_rows + 1
+    }
+
+    pub const fn rings_z(&self) -> usize {
+        (self.n_col * R243_DEG).div_ceil(DEG71)
+    }
+
+    pub const fn gt_scalars(&self) -> usize {
+        self.m_rows_total() * R243_NUM_PRIMES * self.kappa_0 * R243_DEG * self.d_t
+    }
+
+    pub const fn rings_gt(&self) -> usize {
+        self.gt_scalars().div_ceil(DEG71)
+    }
+
+    pub const fn gm_scalars(&self) -> usize {
+        R243_DEG * self.d_m
+    }
+
+    pub const fn rings_gm(&self) -> usize {
+        self.gm_scalars().div_ceil(DEG71)
+    }
+
+    pub const fn len_root_witness(&self) -> usize {
+        self.rings_gt() + self.rings_gm()
+    }
+
+    pub const fn gh_scalars(&self) -> usize {
+        R243_NUM_PRIMES * self.kappa_0 * R243_DEG * self.d_h
+    }
+
+    pub const fn rings_gh(&self) -> usize {
+        self.gh_scalars().div_ceil(DEG71)
+    }
+
+    /// Ring length of one client's slice `W_1^{(u)} = (z || g_t || g_m || g_h)`.
+    pub const fn w1_single_len(&self) -> usize {
+        self.rings_z() + self.len_root_witness() + self.rings_gh()
+    }
+
+    /// Total stacked witness length `U * w1_single_len()` entering the single shared `OuterLab`.
+    pub const fn w1_agg_len(&self) -> usize {
+        self.batch_size * self.w1_single_len()
+    }
+
+    pub const fn commit_wire_bytes(&self) -> usize {
+        self.kappa_root * RING71_WIRE_BYTES
+    }
+
+    pub fn with_tier(bit_vars: usize, batch_size: usize, tier: SecurityTier) -> Option<Self> {
+        if !(MIN_BIT_VARS..=MAX_BIT_VARS).contains(&bit_vars)
+            || batch_size == 0
+            || batch_size > MAX_AGG_BATCH_SIZE
+        {
+            return None;
+        }
+        let lm = bit_vars - R243_LEAF_LOG2;
+        let max_l_row = lm.saturating_sub(1).min(7);
+        let mut best: Option<(usize, Self)> = None;
+        for l_row in 1..=max_l_row {
+            let l_col = lm - l_row;
+            if l_col == 0 {
+                continue;
+            }
+            for b_t in [5u32, 6, 7, 8] {
+                for b_h in [5u32, 6, 7, 8] {
+                    let Some(cand) = Self::eval_candidate(bit_vars, batch_size, l_row, l_col, b_t, b_h, tier) else {
+                        continue;
+                    };
+                    let Some(plan) = OuterLabPlan::build_for_tier(cand.w1_agg_len(), cand.w1_agg_bound_sq, tier) else {
+                        continue;
+                    };
+                    let est = batch_size
+                        * (cand.commit_wire_bytes() + (cand.m_rows * R243_DEG).div_ceil(8))
+                        + estimate_outer_lab_bytes(&plan);
+                    if best.as_ref().is_none_or(|(b, _)| est < *b) {
+                        best = Some((est, cand));
+                    }
+                }
+            }
+        }
+        best.map(|(_, s)| s)
+    }
+
+    fn eval_candidate(
+        bit_vars: usize,
+        batch_size: usize,
+        l_row: usize,
+        l_col: usize,
+        b_t: u32,
+        b_h: u32,
+        tier: SecurityTier,
+    ) -> Option<Self> {
+        const MAX_BETA_71_SQ: u128 = HALF_P61 * HALF_P61;
+        const MAX_BOUND_SQ: u128 = 1u128 << 114;
+
+        let m_rows = 1usize << l_row;
+        let n_col = 1usize << l_col;
+        let m_tot = m_rows + 1;
+        let p_max = R243_PRIMES[0] as u128;
+        if (R243_CHAL_WEIGHT * m_rows + 2) as u128 >= p_max / 2 {
+            return None;
+        }
+
+        let (d_t, sq_t_1) = exact_small_decomp_params(b_t, p_max / 2);
+        let b_m = b_t;
+        let (d_m, sq_m_1) = exact_small_decomp_params(b_m, BRIDGE_MASK_MAX as u128);
+
+        let grow_z: u128 = if bit_vars >= 16 { 140 } else { 180 };
+        let base_z_sq = grow_z.checked_shl(bit_vars as u32)?;
+        let y_max_coeff = (2 * AGG_SMUDGE_HALF_BOUND) as u128;
+        let y_max_sq = (n_col as u128)
+            .checked_mul(R243_DEG as u128)?
+            .checked_mul(y_max_coeff * y_max_coeff)?;
+        let b_z_sq = base_z_sq.checked_add(y_max_sq.checked_mul(2)?)?;
+        let b_z = ceil_sqrt(b_z_sq);
+
+        let cs_col = ceil_sqrt((R243_DEG as u128).checked_mul(n_col as u128)?);
+        let p_max_honest_u = cs_col.checked_mul(b_z)?;
+        let p_max_honest = i64::try_from(p_max_honest_u).ok()?;
+        if p_max_honest.checked_add(2 * BRIDGE_MASK_MAX)? >= (1i64 << (BLINDED_PARITY_BITS - 1)) {
+            return None;
+        }
+        let h_inf_honest = cs_col
+            .checked_mul(b_z)?
+            .checked_add((R243_CHAL_WEIGHT * m_rows + 2) as u128)?;
+        let (d_h, sq_h_1) = exact_small_decomp_params(b_h, h_inf_honest);
+
+        let rad_t = radix_sum_pow2(b_t, d_t)?;
+        let rad_m = radix_sum_pow2(b_m, d_m)?;
+        let rad_h = radix_sum_pow2(b_h, d_h)?;
+        // Account for `sum_{i<m_rows} c_i t_i + 2 t_{tilde_y}` in the CRT Cauchy-Schwarz factor.
+        let cs_row_chal = ceil_sqrt((4 * R243_CHAL_WEIGHT as u128).checked_mul(m_rows as u128)?.checked_add(4)?);
+        let t0_factor = ceil_sqrt(12u128 * (4 * R243_CHAL_WEIGHT as u128) * (4 * R243_CHAL_WEIGHT as u128));
+
+        let mut kappa_0 = 3usize;
+        let mut kappa_root = 3usize;
+        let mut w1_single_bound_sq = 0u128;
+        let mut w1_agg_bound_sq = 0u128;
+        let mut beta_root_sq = 0u128;
+        let mut beta_t0_sq = 0u128;
+        let mut converged = false;
+
+        for _ in 0..10 {
+            let b_gt_sq = (m_tot as u128)
+                .checked_mul(R243_NUM_PRIMES as u128)?
+                .checked_mul(kappa_0 as u128)?
+                .checked_mul(R243_DEG as u128)?
+                .checked_mul(sq_t_1)?;
+            let b_gm_sq = (R243_DEG as u128).checked_mul(sq_m_1)?;
+            let b_gh_sq = (R243_NUM_PRIMES as u128)
+                .checked_mul(kappa_0 as u128)?
+                .checked_mul(R243_DEG as u128)?
+                .checked_mul(sq_h_1)?;
+
+            w1_single_bound_sq = b_z_sq
+                .checked_add(b_gt_sq)?
+                .checked_add(b_gm_sq)?
+                .checked_add(b_gh_sq)?;
+            w1_agg_bound_sq = (batch_size as u128).checked_mul(w1_single_bound_sq)?;
+            if w1_agg_bound_sq >= MAX_BOUND_SQ {
+                return None;
+            }
+            // Every client's extracted slice satisfies `||W_1^{(u)}||_2 <= ||W_agg||_2 <= b_ext_agg`.
+            let b_ext_agg = ceil_sqrt(jl_proven_sq(w1_agg_bound_sq)?);
+
+            let beta_root = b_ext_agg.checked_mul(2)?;
+            beta_root_sq = beta_root.checked_mul(beta_root)?;
+            if beta_root_sq >= MAX_BETA_71_SQ {
+                return None;
+            }
+
+            let beta_t0 = t0_factor.checked_mul(b_ext_agg)?;
+            if beta_t0.checked_mul(2)? >= R243_Q {
+                return None;
+            }
+            beta_t0_sq = beta_t0.checked_mul(beta_t0)?;
+
+            let crt_wrap = p_max
+                .checked_mul(cs_col)?
+                .checked_mul(b_ext_agg)?
+                .checked_add(cs_row_chal.checked_mul(rad_t)?.checked_mul(b_ext_agg)?)?
+                .checked_add(p_max.checked_mul(rad_h)?.checked_mul(b_ext_agg)?)?;
+            let par_wrap = cs_col
+                .checked_add(2u128.checked_mul(rad_m)?)?
+                .checked_mul(b_ext_agg)?
+                .checked_add(p_max_honest_u.checked_add(2 * BRIDGE_MASK_MAX as u128)?)?;
+            if crt_wrap >= HALF_P61 || par_wrap >= HALF_P61 {
+                return None;
+            }
+
+            let nk0 = sis_rank_ring243_for_tier(beta_t0_sq, 1, tier);
+            let nkr = sis_rank_ring71_for_tier(beta_root_sq, 1, tier);
+            if nk0 == kappa_0 && nkr == kappa_root {
+                converged = true;
+                break;
+            }
+            kappa_0 = nk0;
+            kappa_root = nkr;
+        }
+        if !converged {
+            return None;
+        }
+        Some(Self {
+            bit_vars,
+            batch_size,
+            tier,
+            l_row,
+            l_col,
+            m_rows,
+            n_col,
+            b_t,
+            d_t,
+            b_m,
+            d_m,
+            b_h,
+            d_h,
+            kappa_0,
+            kappa_root,
+            b_z_sq,
+            w1_single_bound_sq,
+            w1_agg_bound_sq,
+            beta_root_sq,
+            beta_t0_sq,
+            p_max_honest,
+        })
+    }
+}
+
+struct AggParamsInner {
+    shape: AggregatedLaBinius71Shape,
+    crs_seed: [u8; 32],
+    tier0_f_by_col: Vec<Vec<[i16; R243_DEG]>>,
+    tier0_f_double_by_col: Vec<Vec<[u16; 2 * R243_IDX]>>,
+    root_b_ntt: Vec<Vec<Ring71Ntt>>,
+    lab_plan: OuterLabPlan,
+    lab_crs: OuterLabCrs,
+}
+
+/// Public parameters for multi-client Tier-0 smudged vector aggregation (`SLBA` v1), cached per
+/// `(bit_vars, batch_size, tier)`.
+#[derive(Clone)]
+pub struct AggregatedLaBinius71Params {
+    pub bit_vars: usize,
+    pub batch_size: usize,
+    pub shape: AggregatedLaBinius71Shape,
+    inner: Arc<AggParamsInner>,
+}
+
+fn build_agg_params_inner(
+    bit_vars: usize,
+    batch_size: usize,
+    tier: SecurityTier,
+    seed: [u8; 32],
+) -> Option<Arc<AggParamsInner>> {
+    let shape = AggregatedLaBinius71Shape::with_tier(bit_vars, batch_size, tier)?;
+    let lab_plan = OuterLabPlan::build_for_tier(shape.w1_agg_len(), shape.w1_agg_bound_sq, tier)?;
+    let mut rng = XofRng::from_seed(seed);
+    let (tier0_f_by_col, tier0_f_double_by_col) = sample_tier0_f_tables(&mut rng, shape.kappa_0, shape.n_col);
+    let root_b_ntt = sample_ring71_ntt_matrix(&mut rng, shape.kappa_root, shape.len_root_witness());
+    let mut lab_seed = [0u8; 32];
+    rng.fill(&mut lab_seed);
+    let lab_crs = OuterLabCrs::setup(&lab_plan, lab_seed);
+    Some(Arc::new(AggParamsInner {
+        shape,
+        crs_seed: seed,
+        tier0_f_by_col,
+        tier0_f_double_by_col,
+        root_b_ntt,
+        lab_plan,
+        lab_crs,
+    }))
+}
+
+fn cached_agg_params_inner(
+    bit_vars: usize,
+    batch_size: usize,
+    tier: SecurityTier,
+) -> Option<Arc<AggParamsInner>> {
+    type Cache = Mutex<HashMap<(usize, usize, u8), Arc<AggParamsInner>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (bit_vars, batch_size, tier as u8);
+    if let Some(existing) = cache.lock().unwrap().get(&key).cloned() {
+        return Some(existing);
+    }
+    let built = build_agg_params_inner(bit_vars, batch_size, tier, LABINIUS71_AGG_CRS_SEED)?;
+    let mut guard = cache.lock().unwrap();
+    Some(guard.entry(key).or_insert_with(|| built.clone()).clone())
+}
+
+impl AggregatedLaBinius71Params {
+    pub fn new(bit_vars: usize, batch_size: usize) -> Option<Self> {
+        Self::with_tier(bit_vars, batch_size, SecurityTier::Everyday80)
+    }
+
+    pub fn for_layout(layout: &Layout, batch_size: usize) -> Option<Self> {
+        Self::new(layout.bit_vars(), batch_size)
+    }
+
+    pub fn with_tier(bit_vars: usize, batch_size: usize, tier: SecurityTier) -> Option<Self> {
+        let inner = cached_agg_params_inner(bit_vars, batch_size, tier)?;
+        Some(Self { bit_vars, batch_size, shape: inner.shape, inner })
+    }
+
+    pub fn tier0_delta0(&self) -> f64 {
+        root_hermite_delta0_ring243(self.shape.beta_t0_sq, self.shape.kappa_0)
+    }
+
+    pub fn root_delta0(&self) -> f64 {
+        root_hermite_delta0_ring71(self.shape.beta_root_sq, self.shape.kappa_root)
+    }
+
+    pub fn lab_plan(&self) -> &OuterLabPlan {
+        &self.inner.lab_plan
+    }
+
+    pub fn check(&self) -> Result<(), LaBinius71Error> {
+        let ok = self.bit_vars == self.shape.bit_vars
+            && self.batch_size == self.shape.batch_size
+            && self.shape == self.inner.shape
+            && self.inner.crs_seed == LABINIUS71_AGG_CRS_SEED
+            && self.shape.l_row + self.shape.l_col + R243_LEAF_LOG2 == self.bit_vars
+            && self.inner.lab_plan.n0 == self.shape.w1_agg_len();
+        if ok { Ok(()) } else { Err(LaBinius71Error::Shape) }
+    }
+
+    pub fn descriptor(&self) -> Vec<u8> {
+        let s = &self.shape;
+        let mut out = Vec::with_capacity(4 + 32 + 8 * 16 + 128);
+        out.extend_from_slice(&SPINE_LABINIUS71_AGG_MAGIC);
+        out.extend_from_slice(&self.inner.crs_seed);
+        out.push(s.tier as u8);
+        for v in [
+            s.bit_vars,
+            s.batch_size,
+            s.l_row,
+            s.l_col,
+            s.b_t as usize,
+            s.d_t,
+            s.b_m as usize,
+            s.d_m,
+            s.b_h as usize,
+            s.d_h,
+            s.kappa_0,
+            s.kappa_root,
+        ] {
+            out.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&s.b_z_sq.to_le_bytes());
+        out.extend_from_slice(&s.w1_agg_bound_sq.to_le_bytes());
+        out.extend_from_slice(&self.inner.lab_plan.transcript_bytes());
+        out
+    }
+}
+
+/// One-time client commitment state for `SLBA` v1 (all secret fields crate-private & non-`Clone`).
+pub struct AggregatedClientCommitState {
+    pub(crate) smudge_y: Vec<[i16; R243_DEG]>,
+    pub(crate) tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
+    pub(crate) g_t: Vec<Ring71Coeff>,
+    pub(crate) mask_raw: [i64; R243_DEG],
+    pub(crate) g_m: Vec<Ring71Coeff>,
+    pub(crate) root: AkitaCommitment,
+    pub(crate) tier0_adds: usize,
+}
+
+impl AggregatedClientCommitState {
+    pub fn root(&self) -> &AkitaCommitment {
+        &self.root
+    }
+
+    pub fn tier0_adds(&self) -> usize {
+        self.tier0_adds
+    }
+}
+
+/// Public per-client Tier-0 opening transcript shipped inside [`AggregatedLaBinius71Proof`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tier0ClientTranscript {
+    pub root: AkitaCommitment,
+    pub batch: BatchProof,
+    pub ring_switch: RingSwitchProof,
+    pub row_evals: Vec<Gf162>,
+    pub blinded_parity: [i64; R243_DEG],
+    pub row_fold_nonce: u8,
+}
+
+impl Tier0ClientTranscript {
+    pub fn wire_bytes(&self, params: &AggregatedLaBinius71Params) -> usize {
+        params.shape.commit_wire_bytes()
+            + self.batch.byte_len()
+            + self.ring_switch.byte_len()
+            + (self.row_evals.len() * R243_DEG).div_ceil(8)
+            + (R243_DEG * BLINDED_PARITY_BITS).div_ceil(8)
+            + 1
+    }
+
+    fn write_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.root.to_wire_bytes());
+        out.extend_from_slice(&self.batch.to_bytes());
+        out.extend_from_slice(&self.ring_switch.to_bytes());
+        out.extend_from_slice(&pack_gf162_slice(&self.row_evals));
+        out.extend_from_slice(&pack_blinded_parity(&self.blinded_parity));
+        out.push(self.row_fold_nonce);
+    }
+
+    fn take_bytes<'a>(params: &AggregatedLaBinius71Params, bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
+        let s = &params.shape;
+        let (root_b, rest) = bytes.split_at_checked(s.commit_wire_bytes())?;
+        let root = AkitaCommitment::from_wire_bytes(s.kappa_root, root_b)?;
+        let (batch_b, rest) = rest.split_at_checked((2 * params.bit_vars + 1) * BIN_EXT_BYTES)?;
+        let batch = BatchProof::from_bytes(params.bit_vars, batch_b)?;
+        let (rs_b, rest) = rest.split_at_checked(RingSwitchProof::byte_len_for(params.bit_vars))?;
+        let ring_switch = RingSwitchProof::from_bytes(params.bit_vars, rs_b)?;
+        let row_bytes_len = (s.m_rows * R243_DEG).div_ceil(8);
+        let (row_b, rest) = rest.split_at_checked(row_bytes_len)?;
+        let row_evals = unpack_gf162_slice(s.m_rows, row_b)?;
+        let par_bytes_len = (R243_DEG * BLINDED_PARITY_BITS).div_ceil(8);
+        let (par_b, rest) = rest.split_at_checked(par_bytes_len)?;
+        let blinded_parity = unpack_blinded_parity(par_b)?;
+        let (nonce_b, rest) = rest.split_at_checked(1)?;
+        let row_fold_nonce = nonce_b[0];
+        if row_fold_nonce >= CHAL71_MAX_TRIALS {
+            return None;
+        }
+        Some((Self { root, batch, ring_switch, row_evals, blinded_parity, row_fold_nonce }, rest))
+    }
+}
+
+/// Client-to-aggregator Tier-0 folded submission (`~15 KiB` packed smudged `z` at `bit_vars = 16`,
+/// zero client `OuterLab` work).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tier0FoldedSubmission {
+    pub transcript: Tier0ClientTranscript,
+    pub z_packed: Vec<u8>,
+    pub(crate) tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
+    pub(crate) g_t: Vec<Ring71Coeff>,
+    pub(crate) mask_raw: [i64; R243_DEG],
+    pub(crate) g_m: Vec<Ring71Coeff>,
+}
+
+impl Tier0FoldedSubmission {
+    pub fn root(&self) -> &AkitaCommitment {
+        &self.transcript.root
+    }
+
+    pub fn z_packed_bytes(&self) -> usize {
+        self.z_packed.len()
+    }
+
+    pub fn tier0_transcript_bytes(&self, params: &AggregatedLaBinius71Params) -> usize {
+        self.transcript.wire_bytes(params)
+    }
+}
+
+/// Byte breakdown of a canonical [`AggregatedLaBinius71Proof`] (`SLBA` v1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AggregatedLaBinius71Bytes {
+    pub magic: usize,
+    pub header: usize,
+    pub client_roots: usize,
+    pub client_batches: usize,
+    pub client_ring_switches: usize,
+    pub client_row_evals: usize,
+    pub client_parities: usize,
+    pub client_nonces: usize,
+    pub outer_lab: usize,
+}
+
+impl AggregatedLaBinius71Bytes {
+    pub fn total(&self) -> usize {
+        self.magic
+            + self.header
+            + self.client_roots
+            + self.client_batches
+            + self.client_ring_switches
+            + self.client_row_evals
+            + self.client_parities
+            + self.client_nonces
+            + self.outer_lab
+    }
+}
+
+/// Batch-aggregated proof verifying `U` independent client `LaBinius71` openings via ONE single
+/// shared `Ring71 OuterLabProof` (`SLBA` v1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggregatedLaBinius71Proof {
+    pub clients: Vec<Tier0ClientTranscript>,
+    pub outer_lab: OuterLabProof,
+}
+
+impl AggregatedLaBinius71Proof {
+    pub fn bytes(&self, params: &AggregatedLaBinius71Params) -> AggregatedLaBinius71Bytes {
+        let u = self.clients.len();
+        AggregatedLaBinius71Bytes {
+            magic: SPINE_LABINIUS71_AGG_MAGIC.len(),
+            header: 2,
+            client_roots: u * params.shape.commit_wire_bytes(),
+            client_batches: self.clients.iter().map(|c| c.batch.byte_len()).sum(),
+            client_ring_switches: self.clients.iter().map(|c| c.ring_switch.byte_len()).sum(),
+            client_row_evals: self
+                .clients
+                .iter()
+                .map(|c| (c.row_evals.len() * R243_DEG).div_ceil(8))
+                .sum(),
+            client_parities: u * (R243_DEG * BLINDED_PARITY_BITS).div_ceil(8),
+            client_nonces: u,
+            outer_lab: self.outer_lab.wire_bytes(),
+        }
+    }
+
+    pub fn to_bytes(&self, params: &AggregatedLaBinius71Params) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.bytes(params).total());
+        out.extend_from_slice(&SPINE_LABINIUS71_AGG_MAGIC);
+        out.extend_from_slice(&(self.clients.len() as u16).to_le_bytes());
+        for c in &self.clients {
+            c.write_bytes(&mut out);
+        }
+        out.extend_from_slice(&self.outer_lab.to_bytes());
+        debug_assert_eq!(out.len(), self.bytes(params).total());
+        out
+    }
+
+    pub fn from_bytes(params: &AggregatedLaBinius71Params, bytes: &[u8]) -> Option<Self> {
+        params.check().ok()?;
+        let (magic, rest) = bytes.split_at_checked(SPINE_LABINIUS71_AGG_MAGIC.len())?;
+        if magic != SPINE_LABINIUS71_AGG_MAGIC {
+            return None;
+        }
+        let (cnt_b, mut rest) = rest.split_at_checked(2)?;
+        let cnt = u16::from_le_bytes(cnt_b.try_into().ok()?) as usize;
+        if cnt != params.batch_size {
+            return None;
+        }
+        let mut clients = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            let (c, next) = Tier0ClientTranscript::take_bytes(params, rest)?;
+            clients.push(c);
+            rest = next;
+        }
+        let outer_lab = OuterLabProof::from_bytes(&params.inner.lab_plan, rest)?;
+        Some(Self { clients, outer_lab })
+    }
+}
+
+fn commit_tier0_signed_row(
+    f_by_col: &[Vec<[i16; R243_DEG]>],
+    kappa_0: usize,
+    row_polys: &[[i16; R243_DEG]],
+) -> Vec<Vec<[i16; R243_DEG]>> {
+    let n_col = row_polys.len();
+    let leaf_ntt_by_prime: [Vec<[u16; R243_DEG]>; R243_NUM_PRIMES] = core::array::from_fn(|r| {
+        let p = R243_PRIMES[r];
+        (0..n_col)
+            .map(|j| {
+                let red: [u16; R243_DEG] = core::array::from_fn(|k| reduce_signed_mod_p(row_polys[j][k] as i32, p));
+                ntt162_forward(r, &red)
+            })
+            .collect()
+    });
+    let flat_ru: Vec<[i16; R243_DEG]> = par::map_range(R243_NUM_PRIMES * kappa_0, 1, |ru| {
+        let r = ru / kappa_0;
+        let p = R243_PRIMES[r];
+        let p64 = p as u64;
+        let leaf_ntt = &leaf_ntt_by_prime[r];
+        let mut acc = [0u64; R243_DEG];
+        for j in 0..n_col {
+            let f_red: [u16; R243_DEG] = core::array::from_fn(|k| reduce_signed_mod_p(f_by_col[j][ru][k] as i32, p));
+            let f_ntt = ntt162_forward(r, &f_red);
+            let ln = &leaf_ntt[j];
+            for slot in 0..R243_DEG {
+                acc[slot] += f_ntt[slot] as u64 * ln[slot] as u64;
+            }
+        }
+        let red: [u16; R243_DEG] = core::array::from_fn(|slot| (acc[slot] % p64) as u16);
+        let coeff = ntt162_inverse(r, &red);
+        core::array::from_fn(|k| center_mod_p(coeff[k], p))
+    });
+    let mut out = vec![vec![[0i16; R243_DEG]; kappa_0]; R243_NUM_PRIMES];
+    for ru in 0..R243_NUM_PRIMES * kappa_0 {
+        out[ru / kappa_0][ru % kappa_0] = flat_ru[ru];
+    }
+    out
+}
+
+/// Client-side Tier-0 + Tier-1 commitment for batch aggregation (`SLBA` v1): commits `m_rows`
+/// data rows (additions-only) + 1 short smudging row `tilde_y in [-16, 16]`.
+pub fn commit_tier0_for_aggregation(
+    params: &AggregatedLaBinius71Params,
+    table: &Bits<'_>,
+    rng: &mut XofRng,
+    t: &mut BinTranscript,
+) -> Result<AggregatedClientCommitState, LaBinius71Error> {
+    params.check()?;
+    if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
+        return Err(LaBinius71Error::Shape);
+    }
+    let s = &params.shape;
+    let f_double = &params.inner.tier0_f_double_by_col;
+    let f_by_col = &params.inner.tier0_f_by_col;
+
+    let span_y = (2 * AGG_SMUDGE_HALF_BOUND as u64) + 1;
+    let thresh_y = span_y.wrapping_neg() % span_y;
+    let smudge_y: Vec<[i16; R243_DEG]> = (0..s.n_col)
+        .map(|_| {
+            core::array::from_fn(|_| loop {
+                let x = rng.next_u64();
+                if x >= thresh_y {
+                    break ((x % span_y) as i64 - AGG_SMUDGE_HALF_BOUND) as i16;
+                }
+            })
+        })
+        .collect();
+
+    let data_rows: Vec<(Vec<Vec<[i16; R243_DEG]>>, usize)> = par::map_range(s.m_rows, 1, |row| {
+        let leaves: Vec<Gf162> = (0..s.n_col)
+            .map(|col| {
+                let w_idx = (row * s.n_col + col) * 2;
+                Gf162::from_128_bits(table.words[w_idx], table.words[w_idx + 1])
+            })
+            .collect();
+        commit_tier0_gf162_row(f_double, s.kappa_0, &leaves)
+    });
+    let mut tier0 = Vec::with_capacity(s.m_rows_total());
+    let mut total_adds = 0usize;
+    for (rt, a) in data_rows {
+        tier0.push(rt);
+        total_adds += a;
+    }
+    tier0.push(commit_tier0_signed_row(f_by_col, s.kappa_0, &smudge_y));
+
+    let mut flat_t = Vec::with_capacity(s.m_rows_total() * R243_NUM_PRIMES * s.kappa_0 * R243_DEG);
+    for row in &tier0 {
+        for pr in row {
+            for u in pr {
+                for &c in u {
+                    flat_t.push(c as i64);
+                }
+            }
+        }
+    }
+    let g_t = decompose_scalars_into_ring71(&flat_t, s.b_t, s.d_t, s.rings_gt());
+    let mask_raw = sample_signed_162(rng, BRIDGE_MASK_MAX);
+    let g_m = decompose_scalars_into_ring71(&mask_raw, s.b_m, s.d_m, s.rings_gm());
+
+    let mut root_w_ntt = Vec::with_capacity(s.len_root_witness());
+    root_w_ntt.extend(par::map_range(g_t.len(), 32, |i| g_t[i].to_ntt()));
+    root_w_ntt.extend(par::map_range(g_m.len(), 32, |i| g_m[i].to_ntt()));
+    let root = AkitaCommitment(par::map_range(s.kappa_root, 1, |r| {
+        dot71(&params.inner.root_b_ntt[r], &root_w_ntt)
+    }));
+
+    t.absorb(LABEL_AGG_PARAMS, &params.descriptor());
+    t.absorb(LABEL_AGG_ROOT, &root.to_wire_bytes());
+    Ok(AggregatedClientCommitState { smudge_y, tier0, g_t, mask_raw, g_m, root, tier0_adds: total_adds })
+}
+
+/// [`commit_tier0_for_aggregation`] seeded from the OS CSPRNG.
+pub fn commit_tier0_for_aggregation_os(
+    params: &AggregatedLaBinius71Params,
+    table: &Bits<'_>,
+    t: &mut BinTranscript,
+) -> Result<AggregatedClientCommitState, LaBinius71Error> {
+    let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
+    commit_tier0_for_aggregation(params, table, &mut rng, t)
+}
+
+/// Verifier/aggregator-side binding matching [`commit_tier0_for_aggregation`].
+pub fn bind_tier0_for_aggregation(
+    params: &AggregatedLaBinius71Params,
+    root: &AkitaCommitment,
+    t: &mut BinTranscript,
+) -> Result<(), LaBinius71Error> {
+    params.check()?;
+    if root.rank() != params.shape.kappa_root {
+        return Err(LaBinius71Error::Shape);
+    }
+    t.absorb(LABEL_AGG_PARAMS, &params.descriptor());
+    t.absorb(LABEL_AGG_ROOT, &root.to_wire_bytes());
+    Ok(())
+}
+
+/// Client-side Tier-0 folded opening (`SLBA` v1): runs batch sumcheck + ring-switch + Tier-0
+/// smudged row-folding `z = sum c_i W_i + 2 * tilde_y`, consumes `commit` by value, and outputs a
+/// compact [`Tier0FoldedSubmission`] without running `OuterLab` or computing CRT quotients `h`.
+pub fn submit_tier0_folded_opening(
+    params: &AggregatedLaBinius71Params,
+    table: &Bits<'_>,
+    commit: AggregatedClientCommitState,
+    claims: &[Claim],
+    t: &mut BinTranscript,
+) -> Result<Tier0FoldedSubmission, LaBinius71Error> {
+    params.check()?;
+    let s = &params.shape;
+    let n = params.bit_vars;
+    if table.layout.bit_vars() != n
+        || table.words.len() != table.layout.words()
+        || commit.root.rank() != s.kappa_root
+        || claims.is_empty()
+        || claims.iter().any(|(z, _)| z.len() != n)
+    {
+        return Err(LaBinius71Error::Shape);
+    }
+
+    t.absorb(LABEL_AGG_OPEN, &params.descriptor());
+    t.absorb(LABEL_AGG_OPEN, &commit.root.to_wire_bytes());
+
+    let (batch, r_point) = prove_batch(table.words, claims, t)?;
+    let n_leaves = s.m_rows * s.n_col;
+    let leaves: Vec<Gf162> = (0..n_leaves)
+        .map(|idx| Gf162::from_128_bits(table.words[2 * idx], table.words[2 * idx + 1]))
+        .collect();
+    let (ring_switch, s_point) = prove_ring_switch_with_leaves(&leaves, &r_point, t);
+
+    let beta_col = gf162_eq_table(&s_point[..s.l_col]);
+    let row_evals: Vec<Gf162> = par::map_range(s.m_rows, 1, |i| {
+        let base = i * s.n_col;
+        let mut acc = Gf162::ZERO;
+        for j in 0..s.n_col {
+            acc = acc.add(beta_col[j].mul(leaves[base + j]));
+        }
+        acc
+    });
+    t.absorb(LABEL_AGG_ROW_EVALS, &pack_gf162_slice(&row_evals));
+
+    let p0 = R243_PRIMES[0];
+    let p0_64 = p0 as u64;
+    let leaf_ntt_p0: Vec<Vec<[u16; R243_DEG]>> = par::map_range(s.m_rows, 1, |row| {
+        (0..s.n_col)
+            .map(|col| {
+                let idx = (row * s.n_col + col) * 2;
+                let w_lo = table.words[idx];
+                let w_hi = table.words[idx + 1];
+                let mut poly = [0u16; R243_DEG];
+                for k in 0..64 {
+                    poly[k] = ((w_lo >> k) & 1) as u16;
+                    poly[64 + k] = ((w_hi >> k) & 1) as u16;
+                }
+                ntt162_forward(0, &poly)
+            })
+            .collect()
+    });
+
+    let z_target_sq = s.b_z_sq.saturating_sub(s.b_z_sq * 3 / 20);
+    let mut best_fold: Option<(u8, Transcript, Vec<[i64; R243_DEG]>, u128)> = None;
+    for cand_nonce in 0..CHAL71_MAX_TRIALS {
+        let mut cand_tr = t.inner().clone();
+        cand_tr.absorb(LABEL_AGG_ROW_FOLD_NONCE, &[cand_nonce]);
+        let cand_c: Vec<[i8; R243_DEG]> =
+            (0..s.m_rows).map(|i| sample_r243_chal(&mut cand_tr, i)).collect();
+        let c_ntt: Vec<[u16; R243_DEG]> = cand_c
+            .iter()
+            .map(|c| {
+                let red: [u16; R243_DEG] = core::array::from_fn(|k| reduce_signed_mod_p(c[k] as i32, p0));
+                ntt162_forward(0, &red)
+            })
+            .collect();
+        let cand_z: Vec<[i64; R243_DEG]> = par::map_range(s.n_col, 8, |col| {
+            let mut acc = [0u64; R243_DEG];
+            for row in 0..s.m_rows {
+                let cn = &c_ntt[row];
+                let wn = &leaf_ntt_p0[row][col];
+                for slot in 0..R243_DEG {
+                    acc[slot] += cn[slot] as u64 * wn[slot] as u64;
+                }
+            }
+            let red: [u16; R243_DEG] = core::array::from_fn(|slot| (acc[slot] % p0_64) as u16);
+            let coeff = ntt162_inverse(0, &red);
+            let sm = &commit.smudge_y[col];
+            core::array::from_fn(|k| center_mod_p(coeff[k], p0) as i64 + 2 * sm[k] as i64)
+        });
+        let z_sq: u128 = cand_z
+            .iter()
+            .flat_map(|p| p.iter())
+            .fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
+        if z_sq <= z_target_sq {
+            best_fold = Some((cand_nonce, cand_tr, cand_z, z_sq));
+            break;
+        }
+        if best_fold.as_ref().is_none_or(|b| z_sq < b.3) {
+            best_fold = Some((cand_nonce, cand_tr, cand_z, z_sq));
+        }
+    }
+    let (row_fold_nonce, chosen_tr, z_polys, z_sq) = best_fold.expect("CHAL71_MAX_TRIALS > 0");
+    if z_sq > s.b_z_sq {
+        return Err(LaBinius71Error::Proving(ProveError::FinalL2 { norm_sq: z_sq, bound_sq: s.b_z_sq }));
+    }
+    *t.inner_mut() = chosen_tr;
+
+    // Blinded parity `P' = <z, beta_col> + 2 * mask_raw` (even smudging `2 * smudge_y` cancels mod 2).
+    let p_acc = par::fold_range(
+        s.n_col,
+        8,
+        || [Fp::ZERO; NTT512_LEN],
+        |mut acc, j| {
+            let z_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_signed(z_polys[j][k]));
+            let z_ntt = fp_poly162_to_ntt512(&z_fp);
+            let bj: [Fp; R243_DEG] =
+                core::array::from_fn(|k| if beta_col[j].bit(k) != 0 { Fp::ONE } else { Fp::ZERO });
+            let bj_ntt = fp_poly162_to_ntt512(&bj);
+            for slot in 0..NTT512_LEN {
+                acc[slot] += bj_ntt[slot] * z_ntt[slot];
+            }
+            acc
+        },
+        |mut a, b| {
+            for slot in 0..NTT512_LEN {
+                a[slot] += b[slot];
+            }
+            a
+        },
+    );
+    let p_z_fp = fp_ntt512_reduce_phi243(&p_acc);
+    let blinded_parity: [i64; R243_DEG] =
+        core::array::from_fn(|k| centered_fp(p_z_fp[k]) + 2 * commit.mask_raw[k]);
+    t.absorb(LABEL_AGG_PARITY, &pack_blinded_parity(&blinded_parity));
+
+    let mut flat_z = Vec::with_capacity(s.n_col * R243_DEG);
+    for zp in &z_polys {
+        flat_z.extend_from_slice(zp);
+    }
+    let z_packed = pack_l2_witness(&flat_z).ok_or(LaBinius71Error::Proving(ProveError::FinalWidth))?;
+
+    Ok(Tier0FoldedSubmission {
+        transcript: Tier0ClientTranscript {
+            root: commit.root,
+            batch,
+            ring_switch,
+            row_evals,
+            blinded_parity,
+            row_fold_nonce,
+        },
+        z_packed,
+        tier0: commit.tier0,
+        g_t: commit.g_t,
+        mask_raw: commit.mask_raw,
+        g_m: commit.g_m,
+    })
+}
+
+struct VerifiedClientTier0 {
+    beta_col: Vec<Gf162>,
+    c_rows: Vec<[i8; R243_DEG]>,
+    client_digest: [u8; 32],
+}
+
+fn verify_tier0_client_transcript(
+    params: &AggregatedLaBinius71Params,
+    expected_root: &AkitaCommitment,
+    claims: &[Claim],
+    tr_client: &Tier0ClientTranscript,
+    t: &mut BinTranscript,
+) -> Result<VerifiedClientTier0, LaBinius71Error> {
+    if &tr_client.root != expected_root {
+        return Err(LaBinius71Error::RootMismatch);
+    }
+    let s = &params.shape;
+    let n = params.bit_vars;
+    if claims.is_empty()
+        || tr_client.root.rank() != s.kappa_root
+        || tr_client.row_evals.len() != s.m_rows
+        || tr_client.row_fold_nonce >= CHAL71_MAX_TRIALS
+        || tr_client.row_evals.iter().any(|e| !e.is_canonical())
+        || claims.iter().any(|(z, _)| z.len() != n)
+    {
+        return Err(LaBinius71Error::Shape);
+    }
+
+    t.absorb(LABEL_AGG_OPEN, &params.descriptor());
+    t.absorb(LABEL_AGG_OPEN, &tr_client.root.to_wire_bytes());
+
+    let (r_point, v_claim) = verify_batch(claims, &tr_client.batch, t)?;
+    let (s_point, w_eval) = verify_ring_switch(&r_point, v_claim, &tr_client.ring_switch, t)?;
+    let beta_col = gf162_eq_table(&s_point[..s.l_col]);
+    let alpha_row = gf162_eq_table(&s_point[s.l_col..]);
+
+    let row_comb = alpha_row
+        .iter()
+        .zip(&tr_client.row_evals)
+        .fold(Gf162::ZERO, |acc, (&a, &y)| acc.add(a.mul(y)));
+    if row_comb != w_eval {
+        return Err(LaBinius71Error::RowEvalMismatch);
+    }
+    t.absorb(LABEL_AGG_ROW_EVALS, &pack_gf162_slice(&tr_client.row_evals));
+
+    t.inner_mut().absorb(LABEL_AGG_ROW_FOLD_NONCE, &[tr_client.row_fold_nonce]);
+    let c_rows: Vec<[i8; R243_DEG]> = (0..s.m_rows).map(|i| sample_r243_chal(t.inner_mut(), i)).collect();
+
+    let expected_parity = c_rows
+        .iter()
+        .zip(&tr_client.row_evals)
+        .fold(Gf162::ZERO, |acc, (c, &y)| acc.add(chal_to_gf162(c).mul(y)));
+    let max_abs_p = s.p_max_honest + 2 * BRIDGE_MASK_MAX;
+    for (k, &pk) in tr_client.blinded_parity.iter().enumerate() {
+        if pk < -max_abs_p || pk > max_abs_p {
+            return Err(LaBinius71Error::ParityRange);
+        }
+        if ((pk & 1) as u64) != expected_parity.bit(k) {
+            return Err(LaBinius71Error::ParityMismatch);
+        }
+    }
+    t.absorb(LABEL_AGG_PARITY, &pack_blinded_parity(&tr_client.blinded_parity));
+    let client_digest = t.inner_mut().challenge_bytes32();
+    Ok(VerifiedClientTier0 { beta_col, c_rows, client_digest })
+}
+
+fn absorb_agg_batch_header(
+    params: &AggregatedLaBinius71Params,
+    clients: &[Tier0ClientTranscript],
+    verified: &[VerifiedClientTier0],
+    agg_tr: &mut Transcript,
+) {
+    agg_tr.absorb(LABEL_AGG_BATCH, &params.descriptor());
+    agg_tr.absorb(LABEL_AGG_BATCH, &(clients.len() as u64).to_le_bytes());
+    for (u, (c, v)) in clients.iter().zip(verified).enumerate() {
+        agg_tr.absorb(LABEL_AGG_CLIENT, &(u as u64).to_le_bytes());
+        agg_tr.absorb(LABEL_AGG_CLIENT, &c.root.to_wire_bytes());
+        agg_tr.absorb(LABEL_AGG_CLIENT, &v.client_digest);
+    }
+}
+
+/// Build `U` parallel `ExtraTrace` entries (one per client `u` at ring offset `u * w1_single_len`)
+/// checking all `U` CRT equations `F^{(r)} z^{(u)} - sum c_i^{(u)} t_i^{(u,r)} - 2 t_{tilde_y}^{(u,r)} = p_r h^{(u,r)}`
+/// AND all `U` blinded parity equations `<z^{(u)}, beta_col^{(u)}> + 2 m^{(u)} = P'^{(u)}` in round 0.
+fn build_agg_round0_extra_traces(
+    params: &AggregatedLaBinius71Params,
+    clients: &[Tier0ClientTranscript],
+    verified: &[VerifiedClientTier0],
+    tr: &mut Transcript,
+) -> Vec<ExtraTrace> {
+    let s = &params.shape;
+    let u_cnt = s.batch_size;
+    let m_rows = s.m_rows;
+    let n_col = s.n_col;
+    let kappa_0 = s.kappa_0;
+    let total_ru = R243_NUM_PRIMES * kappa_0;
+    let f_by_col = &params.inner.tier0_f_by_col;
+
+    let mut sigma1 = [Fp::ZERO; JL_COPIES];
+    let mut theta = [Fp::ZERO; JL_COPIES];
+    let mut phi243 = [Fp::ZERO; JL_COPIES];
+    let mut psi = [Fp::ZERO; JL_COPIES];
+    let mut sigma2 = [Fp::ZERO; JL_COPIES];
+    let mut chi = [Fp::ZERO; JL_COPIES];
+    for t in 0..JL_COPIES {
+        sigma1[t] = tr.challenge_fp();
+        theta[t] = tr.challenge_fp();
+        psi[t] = tr.challenge_fp();
+        sigma2[t] = tr.challenge_fp();
+        chi[t] = tr.challenge_fp();
+        let th81 = theta[t].pow(81);
+        phi243[t] = Fp::ONE + th81 + th81 * th81;
+    }
+
+    let radix_t: Vec<Fp> = (0..s.d_t).map(|d| Fp::new(1u64 << (s.b_t as usize * d))).collect();
+    let radix_m: Vec<Fp> = (0..s.d_m).map(|d| Fp::new(1u64 << (s.b_m as usize * d))).collect();
+    let radix_h: Vec<Fp> = (0..s.d_h).map(|d| Fp::new(1u64 << (s.b_h as usize * d))).collect();
+
+    let mut theta_pows = [[Fp::ZERO; R243_DEG]; JL_COPIES];
+    let mut psi_scaled: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| vec![Fp::ZERO; total_ru]);
+    let mut chi_pows: Vec<[Fp; JL_COPIES]> = vec![[Fp::ONE; JL_COPIES]; u_cnt];
+    for t in 0..JL_COPIES {
+        let mut pw = Fp::ONE;
+        for k in 0..R243_DEG {
+            theta_pows[t][k] = pw;
+            pw *= theta[t];
+        }
+        let mut ppw = sigma1[t];
+        for ru in 0..total_ru {
+            psi_scaled[t][ru] = ppw;
+            ppw *= psi[t];
+        }
+        let mut cpw = Fp::ONE;
+        for slot in &mut chi_pows {
+            slot[t] = cpw;
+            cpw *= chi[t];
+        }
+    }
+
+    // Shared `F`-side `z` adjoint weights computed ONCE across all `U` clients (`U`x speedup!).
+    const BIAS: i32 = 16_384;
+    let fp_bias = Fp::new(BIAS as u64);
+    let psi_bias_sub: [Fp; JL_COPIES] = core::array::from_fn(|t| {
+        psi_scaled[t].iter().copied().fold(Fp::ZERO, |acc, x| acc + x) * fp_bias
+    });
+    let base_f_z_cols: Vec<[[Fp; R243_DEG]; JL_COPIES]> = par::map_range(n_col, 64, |j| {
+        let col_f = &f_by_col[j];
+        core::array::from_fn(|t| {
+            let ps = &psi_scaled[t];
+            let bias_sub = psi_bias_sub[t];
+            let mut acc = [0u128; R243_DEG];
+            for ru in 0..total_ru {
+                let w = ps[ru].value() as u128;
+                let src = &col_f[ru];
+                for k in 0..R243_DEG {
+                    acc[k] += ((src[k] as i32 + BIAS) as u128) * w;
+                }
+            }
+            let f_comb: [Fp; R243_DEG] = core::array::from_fn(|k| Fp::from_u128(acc[k]) - bias_sub);
+            transpose_mul_phi243_geom(theta[t], phi243[t], &f_comb)
+        })
+    });
+
+    // Precompute shared base `g_m` and `g_h` scalar vectors (client `u` scales by `chi[t]^u`).
+    let base_gm_len = s.gm_scalars();
+    let base_gh_len = s.gh_scalars();
+    let mut base_gm: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| Vec::with_capacity(base_gm_len));
+    let mut base_gh: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| Vec::with_capacity(base_gh_len));
+    let mut two_theta_pows = [[Fp::ZERO; R243_DEG]; JL_COPIES];
+    for t in 0..JL_COPIES {
+        let two_s2 = sigma2[t] * Fp::TWO;
+        for k in 0..R243_DEG {
+            two_theta_pows[t][k] = Fp::TWO * theta_pows[t][k];
+            let w2 = two_s2 * theta_pows[t][k];
+            for &rd in &radix_m {
+                base_gm[t].push(w2 * rd);
+            }
+        }
+        for r in 0..R243_NUM_PRIMES {
+            let fp_pr = Fp::new(R243_PRIMES[r] as u64);
+            for u_k in 0..kappa_0 {
+                let neg_scale = -(psi_scaled[t][r * kappa_0 + u_k] * fp_pr);
+                for k in 0..R243_DEG {
+                    let base_w = neg_scale * theta_pows[t][k];
+                    for &rd in &radix_h {
+                        base_gh[t].push(base_w * rd);
+                    }
+                }
+            }
+        }
+    }
+
+    let single_coeffs = s.w1_single_len() * DEG71;
+    let base_z = 0usize;
+    let base_gt = s.rings_z() * DEG71;
+    let base_gm_off = (s.rings_z() + s.rings_gt()) * DEG71;
+    let base_gh_off = (s.rings_z() + s.rings_gt() + s.rings_gm()) * DEG71;
+    let d_t = s.d_t;
+
+    par::map_range(u_cnt, 1, |u| {
+        let vc = &verified[u];
+        let cl = &clients[u];
+        let cu = chi_pows[u];
+
+        let mut targets = [Fp::ZERO; JL_COPIES];
+        for t in 0..JL_COPIES {
+            let mut tgt = Fp::ZERO;
+            for k in 0..R243_DEG {
+                tgt += theta_pows[t][k] * fp_from_signed(cl.blinded_parity[k]);
+            }
+            targets[t] = tgt * sigma2[t] * cu[t];
+        }
+
+        let c_trans: Vec<[[Fp; R243_DEG]; JL_COPIES]> = (0..m_rows)
+            .map(|i| {
+                let c_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(vc.c_rows[i][k] as i64));
+                core::array::from_fn(|t| transpose_mul_phi243_geom(theta[t], phi243[t], &c_fp))
+            })
+            .collect();
+
+        let mut weights: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| vec![Fp::ZERO; single_coeffs]);
+        for t in 0..JL_COPIES {
+            let dst = &mut weights[t];
+            let scale_u = cu[t];
+            let s2_u = sigma2[t] * scale_u;
+
+            // `z^{(u)}` weights: `chi_u * (base_f_z + sigma2 * beta_col_adjoint)`
+            for j in 0..n_col {
+                let bj = vc.beta_col[j];
+                let b_fp: [Fp; R243_DEG] = core::array::from_fn(|k| if bj.bit(k) != 0 { s2_u } else { Fp::ZERO });
+                let b_adj = transpose_mul_phi243_geom(theta[t], phi243[t], &b_fp);
+                let bf = &base_f_z_cols[j][t];
+                let off = base_z + j * R243_DEG;
+                for k in 0..R243_DEG {
+                    dst[off + k] = scale_u * bf[k] + b_adj[k];
+                }
+            }
+
+            // `g_t^{(u)}` weights: `m_rows` data rows with `-c_i` + 1 smudging row with `-2`.
+            let neg_psi_rd: Vec<(u64, u64)> = (0..total_ru)
+                .flat_map(|ru| {
+                    let np = -(psi_scaled[t][ru] * scale_u);
+                    radix_t.iter().map(move |&rd| {
+                        let v = (np * rd).value();
+                        (v, shoup_precomp(v))
+                    })
+                })
+                .collect();
+            let mut idx_gt = base_gt;
+            for ct_row in &c_trans {
+                let ct = &ct_row[t];
+                for ru in 0..total_ru {
+                    let npr = &neg_psi_rd[ru * d_t..(ru + 1) * d_t];
+                    for &ct_k in ct {
+                        let cv = ct_k.value();
+                        for &(w, w_sh) in npr {
+                            dst[idx_gt] = Fp::from_canonical(shoup_mul_exact(cv, w, w_sh)).unwrap();
+                            idx_gt += 1;
+                        }
+                    }
+                }
+            }
+            // Row `m_rows` (`t_{tilde_y}`): multiplier `-2` -> adjoint `2 * theta^k`.
+            for ru in 0..total_ru {
+                let npr = &neg_psi_rd[ru * d_t..(ru + 1) * d_t];
+                for &ct_k in &two_theta_pows[t] {
+                    let cv = ct_k.value();
+                    for &(w, w_sh) in npr {
+                        dst[idx_gt] = Fp::from_canonical(shoup_mul_exact(cv, w, w_sh)).unwrap();
+                        idx_gt += 1;
+                    }
+                }
+            }
+            debug_assert_eq!(idx_gt - base_gt, s.gt_scalars());
+
+            // `g_m^{(u)}` and `g_h^{(u)}` weights: scaled by `chi_u`.
+            for (k, &v) in base_gm[t].iter().enumerate() {
+                dst[base_gm_off + k] = scale_u * v;
+            }
+            for (k, &v) in base_gh[t].iter().enumerate() {
+                dst[base_gh_off + k] = scale_u * v;
+            }
+        }
+
+        ExtraTrace { offset_rings: u * s.w1_single_len(), weights, targets }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agg_round0_aggregated_lane(
+    params: &AggregatedLaBinius71Params,
+    clients: &[Tier0ClientTranscript],
+    alpha: &Ring71Ntt,
+    gammas: &[[Fp; 3]; JL_COPIES],
+    ws: &[Vec<Fp>; JL_COPIES],
+    tr_rings: &[Ring71Coeff; JL_COPIES],
+    padded_len: usize,
+) -> (Vec<Ring71Ntt>, Ring71Coeff) {
+    let s = &params.shape;
+    let single_len = s.w1_single_len();
+    let agg_len = s.w1_agg_len();
+    let off_root = s.rings_z();
+    let len_root = s.len_root_witness();
+    let b_ntt = &params.inner.root_b_ntt;
+
+    let mut cur = *alpha;
+    let mut rhs_acc = Ring71Acc::ZERO;
+    let mut w_root = Vec::with_capacity(s.batch_size * s.kappa_root);
+    for c in clients {
+        for r in 0..s.kappa_root {
+            let w = cur;
+            cur = cur.mul(alpha).reduce().to_ntt();
+            rhs_acc.add_assign(&w.mul(&c.root.0[r].to_ntt()));
+            w_root.push(w);
+        }
+    }
+    let mut rhs = rhs_acc.reduce();
+    for t in 0..JL_COPIES {
+        rhs = rhs.add(&mul_deg2_71(&tr_rings[t], &gammas[t]));
+    }
+
+    let lane: Vec<Ring71Ntt> = par::map_range(padded_len, 128, |idx| {
+        let mut tr_acc = [0u128; DEG71];
+        for t in 0..JL_COPIES {
+            let chunk: &[Fp; DEG71] = ws[t][idx * DEG71..(idx + 1) * DEG71].try_into().unwrap();
+            let c = Ring71Coeff::coeff_dual(chunk);
+            add_mul_deg2_acc(&mut tr_acc, &c, &gammas[t]);
+        }
+        if idx < agg_len {
+            let u = idx / single_len;
+            let local = idx % single_len;
+            if local >= off_root && local < off_root + len_root {
+                let col = local - off_root;
+                let mut acc = [0u128; NTT71_LEN];
+                let w_base = u * s.kappa_root;
+                for r in 0..s.kappa_root {
+                    let br = &b_ntt[r][col];
+                    let wr = &w_root[w_base + r];
+                    for slot in 0..NTT71_LEN {
+                        acc[slot] += br.0[slot].value() as u128 * wr.0[slot].value() as u128;
+                    }
+                }
+                let mut coeff = Ring71Acc(acc.map(Fp::from_u128)).reduce();
+                for k in 0..DEG71 {
+                    coeff.0[k] += Fp::from_u128(tr_acc[k]);
+                }
+                return coeff.to_ntt();
+            }
+        }
+        Ring71Coeff(tr_acc.map(Fp::from_u128)).to_ntt()
+    });
+    (lane, rhs)
+}
+
+/// Aggregate `U = params.batch_size` client [`Tier0FoldedSubmission`]s into ONE shared
+/// [`AggregatedLaBinius71Proof`] (`SLBA` v1).
+///
+/// Grief-repellent: validates every client's Tier-0 transcript, root binding, smudged `z` norm,
+/// parity relation, and exact CRT divisibility mod `p_0, p_1, p_2` BEFORE running `OuterLab`.
+pub fn aggregate_labinius71_into_single_outer_lab(
+    params: &AggregatedLaBinius71Params,
+    submissions: Vec<Tier0FoldedSubmission>,
+    client_claims: &[&[Claim]],
+    client_transcripts: &mut [BinTranscript],
+    agg_transcript: &mut Transcript,
+) -> Result<AggregatedLaBinius71Proof, LaBinius71Error> {
+    params.check()?;
+    let s = &params.shape;
+    if submissions.len() != s.batch_size
+        || client_claims.len() != s.batch_size
+        || client_transcripts.len() != s.batch_size
+    {
+        return Err(LaBinius71Error::Shape);
+    }
+
+    // 1. Replay and verify every client's Tier-0 transcript (claims, batch, ring-switch, rows, parity).
+    let mut verified = Vec::with_capacity(s.batch_size);
+    for u in 0..s.batch_size {
+        let vc = verify_tier0_client_transcript(
+            params,
+            &submissions[u].transcript.root,
+            client_claims[u],
+            &submissions[u].transcript,
+            &mut client_transcripts[u],
+        )?;
+        verified.push(vc);
+    }
+
+    // 2. Validate every client's `root`, `z`, parity, and exact CRT quotients `h^{(u)}` in parallel.
+    let f_by_col = &params.inner.tier0_f_by_col;
+    let b_ntt = &params.inner.root_b_ntt;
+    let slices_res: Vec<Result<Vec<Ring71Coeff>, LaBinius71Error>> = par::map_range(s.batch_size, 1, |u| {
+        let sub = &submissions[u];
+        let vc = &verified[u];
+        if sub.tier0.len() != s.m_rows_total()
+            || sub.g_t.len() != s.rings_gt()
+            || sub.g_m.len() != s.rings_gm()
+        {
+            return Err(LaBinius71Error::Shape);
+        }
+
+        // Verify Tier-1 root binding `B * (g_t || g_m) == root`.
+        let mut root_w_ntt = Vec::with_capacity(s.len_root_witness());
+        for g in &sub.g_t {
+            root_w_ntt.push(g.to_ntt());
+        }
+        for g in &sub.g_m {
+            root_w_ntt.push(g.to_ntt());
+        }
+        let recomputed_root = AkitaCommitment((0..s.kappa_root).map(|r| dot71(&b_ntt[r], &root_w_ntt)).collect());
+        if recomputed_root != sub.transcript.root {
+            return Err(LaBinius71Error::RootMismatch);
+        }
+
+        // Unpack `z^{(u)}` and check `||z^{(u)}||_2^2 <= b_z_sq`.
+        let flat_z = unpack_l2_witness(&sub.z_packed, s.n_col * R243_DEG).ok_or(LaBinius71Error::Shape)?;
+        let z_sq: u128 = flat_z
+            .iter()
+            .fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
+        if z_sq > s.b_z_sq {
+            return Err(LaBinius71Error::Proving(ProveError::FinalL2 { norm_sq: z_sq, bound_sq: s.b_z_sq }));
+        }
+
+        let z_ntt512: Vec<[Fp; NTT512_LEN]> = (0..s.n_col)
+            .map(|j| {
+                let fp_z: [Fp; R243_DEG] =
+                    core::array::from_fn(|k| fp_from_signed(flat_z[j * R243_DEG + k]));
+                fp_poly162_to_ntt512(&fp_z)
+            })
+            .collect();
+
+        // Verify exact blinded parity `<z, beta_col> + 2 * mask_raw == blinded_parity`.
+        let mut p_acc = [Fp::ZERO; NTT512_LEN];
+        for j in 0..s.n_col {
+            let bj: [Fp; R243_DEG] =
+                core::array::from_fn(|k| if vc.beta_col[j].bit(k) != 0 { Fp::ONE } else { Fp::ZERO });
+            let bj_ntt = fp_poly162_to_ntt512(&bj);
+            let zj = &z_ntt512[j];
+            for slot in 0..NTT512_LEN {
+                p_acc[slot] += bj_ntt[slot] * zj[slot];
+            }
+        }
+        let p_z_fp = fp_ntt512_reduce_phi243(&p_acc);
+        for k in 0..R243_DEG {
+            if centered_fp(p_z_fp[k]) + 2 * sub.mask_raw[k] != sub.transcript.blinded_parity[k] {
+                return Err(LaBinius71Error::ParityMismatch);
+            }
+        }
+
+        // Compute exact CRT quotients `h^{(u, r)} = (F^{(r)} z - sum c_i t_i - 2 t_{tilde_y}) / p_r`.
+        let c_ntt512: Vec<[Fp; NTT512_LEN]> = (0..s.m_rows)
+            .map(|i| {
+                let cf: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(vc.c_rows[i][k] as i64));
+                fp_poly162_to_ntt512(&cf)
+            })
+            .collect();
+
+        let mut flat_h = Vec::with_capacity(R243_NUM_PRIMES * s.kappa_0 * R243_DEG);
+        for ru in 0..R243_NUM_PRIMES * s.kappa_0 {
+            let r = ru / s.kappa_0;
+            let u_k = ru % s.kappa_0;
+            let pr = R243_PRIMES[r] as i64;
+            let mut acc = [Fp::ZERO; NTT512_LEN];
+            for j in 0..s.n_col {
+                let f_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(f_by_col[j][ru][k] as i64));
+                let f_ntt = fp_poly162_to_ntt512(&f_fp);
+                let zj = &z_ntt512[j];
+                for slot in 0..NTT512_LEN {
+                    acc[slot] += f_ntt[slot] * zj[slot];
+                }
+            }
+            for i in 0..s.m_rows {
+                let t_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(sub.tier0[i][r][u_k][k] as i64));
+                let t_ntt = fp_poly162_to_ntt512(&t_fp);
+                let ci = &c_ntt512[i];
+                for slot in 0..NTT512_LEN {
+                    acc[slot] -= ci[slot] * t_ntt[slot];
+                }
+            }
+            // Subtract `2 * t_{tilde_y}` directly in polynomial coefficient space after inverse NTT.
+            let diff_fp = fp_ntt512_reduce_phi243(&acc);
+            let t_sm = &sub.tier0[s.m_rows][r][u_k];
+            for k in 0..R243_DEG {
+                let d = centered_fp(diff_fp[k]) - 2 * t_sm[k] as i64;
+                if d % pr != 0 {
+                    return Err(LaBinius71Error::Tail(TailError::Shape));
+                }
+                flat_h.push(d / pr);
+            }
+        }
+        let g_h = decompose_scalars_into_ring71(&flat_h, s.b_h, s.d_h, s.rings_gh());
+        let z_rings = pack_signed_into_ring71(&flat_z, s.rings_z());
+
+        let mut slice = Vec::with_capacity(s.w1_single_len());
+        slice.extend(z_rings);
+        slice.extend_from_slice(&sub.g_t);
+        slice.extend_from_slice(&sub.g_m);
+        slice.extend(g_h);
+        debug_assert_eq!(slice.len(), s.w1_single_len());
+        Ok(slice)
+    });
+
+    let mut w_agg = Vec::with_capacity(s.w1_agg_len());
+    for res in slices_res {
+        w_agg.extend(res?);
+    }
+    debug_assert_eq!(w_agg.len(), s.w1_agg_len());
+
+    let clients: Vec<Tier0ClientTranscript> = submissions.into_iter().map(|sub| sub.transcript).collect();
+    absorb_agg_batch_header(params, &clients, &verified, agg_transcript);
+
+    // 3. Prove ONE shared `OuterLabProof` binding all `U` roots + all `U` CRT & parity equations.
+    let plan = &params.inner.lab_plan;
+    let crs = &params.inner.lab_crs;
+    let committed = commit_round0(crs, plan, agg_transcript, w_agg);
+    let (jl0, ws0) = prove_round0_jl(plan, agg_transcript, &committed, |tr_inner| {
+        build_agg_round0_extra_traces(params, &clients, &verified, tr_inner)
+    })?;
+
+    let alpha0 = sample_uniform71(agg_transcript, b"labinius71-agg/alpha0").to_ntt();
+    let gammas0: [[Fp; 3]; JL_COPIES] =
+        core::array::from_fn(|copy| sample_deg2_71(agg_transcript, b"labinius71-agg/jl_gamma", &[copy as u8]));
+    let padded_len = plan.rounds[0].arity * plan.rounds[0].bw;
+    let (lane0, rhs0) = build_agg_round0_aggregated_lane(
+        params,
+        &clients,
+        &alpha0,
+        &gammas0,
+        &ws0,
+        &jl0.trace_elems,
+        padded_len,
+    );
+    let outer_lab = prove_after_round0_jl(crs, plan, agg_transcript, committed, jl0, lane0, rhs0)?;
+    Ok(AggregatedLaBinius71Proof { clients, outer_lab })
+}
+
+/// Verify an [`AggregatedLaBinius71Proof`] (`SLBA` v1) covering all `U = params.batch_size`
+/// client commitments and claim lists via ONE shared `OuterLabProof` verification.
+pub fn verify_aggregated_labinius71(
+    params: &AggregatedLaBinius71Params,
+    expected_roots: &[AkitaCommitment],
+    client_claims: &[&[Claim]],
+    proof: &AggregatedLaBinius71Proof,
+    client_transcripts: &mut [BinTranscript],
+    agg_transcript: &mut Transcript,
+) -> Result<(), LaBinius71Error> {
+    params.check()?;
+    let s = &params.shape;
+    if expected_roots.len() != s.batch_size
+        || client_claims.len() != s.batch_size
+        || proof.clients.len() != s.batch_size
+        || client_transcripts.len() != s.batch_size
+    {
+        return Err(LaBinius71Error::Shape);
+    }
+
+    let mut verified = Vec::with_capacity(s.batch_size);
+    for u in 0..s.batch_size {
+        let vc = verify_tier0_client_transcript(
+            params,
+            &expected_roots[u],
+            client_claims[u],
+            &proof.clients[u],
+            &mut client_transcripts[u],
+        )?;
+        verified.push(vc);
+    }
+
+    absorb_agg_batch_header(params, &proof.clients, &verified, agg_transcript);
+
+    let plan = &params.inner.lab_plan;
+    let crs = &params.inner.lab_crs;
+    absorb_round0_commit(plan, agg_transcript, &proof.outer_lab)?;
+    let ws0 = verify_round0_jl(plan, agg_transcript, &proof.outer_lab.rounds[0].jl, |tr_inner| {
+        build_agg_round0_extra_traces(params, &proof.clients, &verified, tr_inner)
+    })?;
+
+    let alpha0 = sample_uniform71(agg_transcript, b"labinius71-agg/alpha0").to_ntt();
+    let gammas0: [[Fp; 3]; JL_COPIES] =
+        core::array::from_fn(|copy| sample_deg2_71(agg_transcript, b"labinius71-agg/jl_gamma", &[copy as u8]));
+    let padded_len = plan.rounds[0].arity * plan.rounds[0].bw;
+    let (lane0, rhs0) = build_agg_round0_aggregated_lane(
+        params,
+        &proof.clients,
+        &alpha0,
+        &gammas0,
+        &ws0,
+        &proof.outer_lab.rounds[0].jl.trace_elems,
+        padded_len,
+    );
+    verify_after_round0_jl(crs, plan, agg_transcript, lane0, rhs0, &proof.outer_lab)?;
+    Ok(())
 }
 
 /// Direct `GF(2^320)` MLE evaluation helper for unit tests and diagnostics.
@@ -2987,6 +7306,369 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tampered_tier0_gt_rejected_by_outer_lab() {
+        let layout = Layout::new(&[("w", 12)]).unwrap();
+        let bit_vars = layout.bit_vars();
+        let params = SpineLaBinius71Params::for_layout(&layout).unwrap();
+        let mut rng = XofRng::from_seed([0x41u8; 32]);
+        let words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+        let bits = Bits { layout: &layout, words: &words };
+
+        let mut tr_c = BinTranscript::new(b"labinius71-gt-tamper");
+        let mut cstate = commit_spine_labinius71(&params, &bits, &mut rng, &mut tr_c).unwrap();
+        let z = tr_c.challenge_exts(bit_vars);
+        let v = _eval_table(&words, &z);
+        let claims = vec![(z, v)];
+        // Tamper a single decomposed Tier-0 commitment digit in `g_t` (crate-private field).
+        cstate.g_t[0].0[0] += Fp::ONE;
+
+        let mut tr_p = BinTranscript::new(b"labinius71-gt-tamper");
+        bind_spine_labinius71(&params, cstate.root(), &mut tr_p).unwrap();
+        let forged = prove_spine_labinius71(&params, &bits, cstate, &claims, &mut tr_p).unwrap();
+
+        let mut tr_v = BinTranscript::new(b"labinius71-gt-tamper");
+        bind_spine_labinius71(&params, &forged.root, &mut tr_v).unwrap();
+        assert!(
+            matches!(
+                verify_spine_labinius71(&params, &forged.root, &claims, &forged, &mut tr_v),
+                Err(LaBinius71Error::Tail(_))
+            ),
+            "tampered Tier-0 g_t commitment must fail OuterLab verification"
+        );
+    }
+
+    #[test]
+    fn gf162_inverse_binext_stepping_and_char2_masks_exact() {
+        assert_eq!(Gf162::ZERO.inverse(), None);
+        assert_eq!(Gf162::ONE.inverse(), Some(Gf162::ONE));
+        let mut rng = XofRng::from_seed([0x62u8; 32]);
+        for _ in 0..64 {
+            let a = Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()]);
+            if a != Gf162::ZERO {
+                let inv = a.inverse().unwrap();
+                assert_eq!(a.mul(inv), Gf162::ONE);
+            }
+        }
+
+        // Verify `binext_mul_x` / `binext_mul_y` stepping matches exact `BinExt` multiplication
+        // across all 320 `GF(2)` basis elements.
+        let c = BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+        let mut cur_y = c;
+        for limb in 0..5 {
+            let mut cur = cur_y;
+            for b in 0..64 {
+                let mut basis_limbs = [GF2_64::ZERO; 5];
+                basis_limbs[limb] = GF2_64(1u64 << b);
+                let basis = BinExt(basis_limbs);
+                assert_eq!(cur, c * basis, "basis mismatch at limb={limb} bit={b}");
+                cur = binext_mul_x(cur);
+            }
+            cur_y = binext_mul_y(cur_y);
+        }
+
+        // Verify `Gf162Char2Mask` hypercube sum and streaming round polynomials against brute force.
+        let n_gf = 5usize;
+        let g = Gf162Char2Mask::random(n_gf, &mut rng);
+        let mut brute_sum = Gf162::ZERO;
+        for mask_idx in 0..(1usize << n_gf) {
+            let pt: Vec<Gf162> = (0..n_gf)
+                .map(|k| if ((mask_idx >> k) & 1) != 0 { Gf162::ONE } else { Gf162::ZERO })
+                .collect();
+            brute_sum = brute_sum.add(g.value(&pt));
+        }
+        assert_eq!(g.hypercube_sum(), brute_sum);
+
+        let rho = Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()]);
+        let r_pt: Vec<Gf162> = (0..n_gf)
+            .map(|_| Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()]))
+            .collect();
+        let mut mp = Gf162MaskedProver::new(&g, rho);
+        let mut claim = rho.mul(g.hypercube_sum());
+        for k in 0..n_gf {
+            let [c0, c1, c2] = mp.round_poly_coeffs();
+            let [sc0, sc2] = mp.round_c0_c2();
+            assert_eq!(c0, sc0);
+            assert_eq!(c2, sc2);
+            // Check p(0) + p(1) == claim and brute-force evaluations at x = 0, 1, r_pt[k].
+            let p0 = c0;
+            let p1 = c0.add(c1).add(c2);
+            assert_eq!(p0.add(p1), claim);
+            let eval_at = |x: Gf162| {
+                let mut acc = Gf162::ZERO;
+                let rem = n_gf - 1 - k;
+                for tail in 0..(1usize << rem) {
+                    let mut pt = Vec::with_capacity(n_gf);
+                    pt.extend_from_slice(&r_pt[..k]);
+                    pt.push(x);
+                    for j in 0..rem {
+                        pt.push(if ((tail >> j) & 1) != 0 { Gf162::ONE } else { Gf162::ZERO });
+                    }
+                    acc = acc.add(rho.mul(g.value(&pt)));
+                }
+                acc
+            };
+            assert_eq!(p0, eval_at(Gf162::ZERO));
+            assert_eq!(p1, eval_at(Gf162::ONE));
+            let next_claim = gf162_round_eval(claim, [sc0, sc2], r_pt[k]);
+            assert_eq!(next_claim, eval_at(r_pt[k]));
+            claim = next_claim;
+            mp.bind(r_pt[k]);
+        }
+        assert_eq!(claim, rho.mul(g.value(&r_pt)));
+
+        // Verify `BinExtChar2Mask` hypercube sum and streaming evaluation.
+        let n_be = 4usize;
+        let gb = BinExtChar2Mask::random(n_be, &mut rng);
+        let mut brute_be = BinExt::ZERO;
+        for idx in 0..(1usize << n_be) {
+            let pt: Vec<BinExt> = (0..n_be)
+                .map(|k| if ((idx >> k) & 1) != 0 { BinExt::ONE } else { BinExt::ZERO })
+                .collect();
+            brute_be ^= gb.value(&pt);
+        }
+        assert_eq!(gb.hypercube_sum(), brute_be);
+        let rho_b = BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+        let rb: Vec<BinExt> = (0..n_be)
+            .map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))))
+            .collect();
+        let mut mpb = BinExtMaskedProver::new(&gb, rho_b);
+        let mut claim_b = rho_b * gb.hypercube_sum();
+        for &r in &rb {
+            let msg = mpb.round_c0_c2();
+            claim_b = binext_round_eval(claim_b, msg, r);
+            mpb.bind(r);
+        }
+        assert_eq!(claim_b, rho_b * gb.value(&rb));
+    }
+
+    #[test]
+    fn slbz_zk_and_slba_agg_shapes_meet_core_svp_delta0() {
+        for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
+            for nv in [12usize, 16, 18, 20, 22, 24] {
+                let zk = SpineLaBinius71ZkShape::with_tier(nv, tier).unwrap();
+                assert!(root_hermite_delta0_ring243(zk.beta_t0_sq, zk.kappa_0) <= tier.max_delta0_f64());
+                assert!(root_hermite_delta0_ring71(zk.beta_root_sq, zk.kappa_root) <= tier.max_delta0_f64());
+                assert!(2 * ceil_sqrt(zk.beta_t0_sq) < R243_Q);
+                let plan = OuterLabPlan::build_for_tier(zk.w1_len(), zk.w1_bound_sq, tier).unwrap();
+                for rp in &plan.rounds {
+                    assert!(root_hermite_delta0_ring71(rp.beta_a_sq, rp.rank_a) <= tier.max_delta0_f64());
+                    if rp.rank_o > 0 {
+                        assert!(root_hermite_delta0_ring71(rp.beta_o_sq, rp.rank_o) <= tier.max_delta0_f64());
+                    }
+                }
+            }
+            for batch_size in [1usize, 4, 16] {
+                for nv in [12usize, 16, 20] {
+                    let agg = AggregatedLaBinius71Shape::with_tier(nv, batch_size, tier).unwrap();
+                    assert!(root_hermite_delta0_ring243(agg.beta_t0_sq, agg.kappa_0) <= tier.max_delta0_f64());
+                    assert!(root_hermite_delta0_ring71(agg.beta_root_sq, agg.kappa_root) <= tier.max_delta0_f64());
+                    assert!(2 * ceil_sqrt(agg.beta_t0_sq) < R243_Q);
+                    let plan = OuterLabPlan::build_for_tier(agg.w1_agg_len(), agg.w1_agg_bound_sq, tier).unwrap();
+                    for rp in &plan.rounds {
+                        assert!(root_hermite_delta0_ring71(rp.beta_a_sq, rp.rank_a) <= tier.max_delta0_f64());
+                        if rp.rank_o > 0 {
+                            assert!(root_hermite_delta0_ring71(rp.beta_o_sq, rp.rank_o) <= tier.max_delta0_f64());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slbz_hvzk_exact_bijection_and_simulator_distribution_independence() {
+        // Explicit bijective mask translation proving ZERO-BIT statistical distance (`SD = 0`)
+        // between ANY honest witness's `ZkBinaryView` and the witness-free simulator
+        // `simulate_zk_binary_view`: given two distinct witnesses `words_a != words_b` satisfying
+        // identical public claims (and also a third witness with arbitrary generic claims), every
+        // simulator mask tuple maps bijectively to a unique real mask tuple producing a
+        // BIT-FOR-BIT IDENTICAL `ZkBinaryView`!
+        let bit_vars = 12usize;
+        let shape = SpineLaBinius71ZkShape::with_tier(bit_vars, SecurityTier::Everyday80).unwrap();
+        let hi_vars = bit_vars - R243_LEAF_LOG2;
+        let mut rng = XofRng::from_seed([0x7Au8; 32]);
+
+        let words_a: Vec<u64> = (0..(1usize << (bit_vars - 6))).map(|_| rng.next_u64()).collect();
+        // Flip the entire second half (`x_{n-1} == 1`), preserving a claim at `z_{n-1} == 0`
+        // while completely changing `S_0..S_127`, `batch_rounds`, `rs_rounds`, and `Y_i`.
+        let mut words_b = words_a.clone();
+        let half_words = words_b.len() / 2;
+        for w in &mut words_b[half_words..] {
+            *w ^= 0xA5A5_5A5A_F0F0_0F0F;
+        }
+        assert_ne!(words_a, words_b);
+
+        let mut z_shared: Vec<BinExt> = (0..bit_vars)
+            .map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))))
+            .collect();
+        z_shared[bit_vars - 1] = BinExt::ZERO;
+        let v_shared = _eval_table(&words_a, &z_shared);
+        assert_eq!(_eval_table(&words_b, &z_shared), v_shared);
+        let shared_claims = vec![(z_shared, v_shared)];
+
+        // Generic random evaluation point (`z_k` all nonzero/non-one) for witness A.
+        let z_gen: Vec<BinExt> = (0..bit_vars)
+            .map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))))
+            .collect();
+        let gen_claims = vec![(z_gen.clone(), _eval_table(&words_a, &z_gen))];
+
+        let rand_coins = |rng: &mut XofRng| ZkBinaryCoins {
+            batch_gamma: BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))),
+            rho_batch: BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64() | 1))),
+            r_point: (0..bit_vars)
+                .map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64() | 1))))
+                .collect(),
+            lambda: Gf162::from_raw_masked([rng.next_u64() | 1, rng.next_u64(), rng.next_u64()]),
+            rho_rs: Gf162::from_raw_masked([rng.next_u64() | 1, rng.next_u64(), rng.next_u64()]),
+            s_point: (0..hi_vars)
+                .map(|_| Gf162::from_raw_masked([rng.next_u64() | 1, rng.next_u64(), rng.next_u64()]))
+                .collect(),
+        };
+
+        // Explicit bijection `sim_masks -> real_masks(words)` whose inverse is itself (`char 2`!).
+        let translate_masks = |words: &[u64], claims: &[Claim], coins: &ZkBinaryCoins, sim: &ZkOpeningMasks| {
+            let mut out = sim.clone();
+            // 1. `g_batch`: shift `(a_{k,0}, a_{k,2})` by `(rho_batch * pref_k)^-1 * [c0_w, c2_w]`
+            //    and compensate `a_{0,1}` to preserve `hypercube_sum` identically.
+            let w_b = unmasked_batch_round_polys(words, claims, coins.batch_gamma, &coins.r_point);
+            let mut pref_b = BinExt::ONE;
+            let mut sum_da2 = BinExt::ZERO;
+            for k in 0..bit_vars {
+                let scale_inv = (coins.rho_batch * pref_b).inverse();
+                let da0 = scale_inv * w_b[k][0];
+                let da2 = scale_inv * w_b[k][2];
+                out.g_batch.polys[k][0] ^= da0;
+                out.g_batch.polys[k][2] ^= da2;
+                sum_da2 ^= da2;
+                pref_b = pref_b * coins.r_point[k];
+            }
+            out.g_batch.polys[0][1] ^= sum_da2;
+
+            // 2. `delta_s`: XOR with raw `S_k(words)`.
+            let n_leaves = shape.m_rows * shape.n_col;
+            let eq_hi = bin_eq_table(&coins.r_point[R243_LEAF_LOG2..]);
+            let leaves: Vec<Gf162> = (0..n_leaves)
+                .map(|idx| Gf162::from_128_bits(words[2 * idx], words[2 * idx + 1]))
+                .collect();
+            for (idx, &leaf) in leaves.iter().enumerate() {
+                let e = eq_hi[idx];
+                for k in 0..R243_LEAF_BITS {
+                    if leaf.bit(k) != 0 {
+                        out.delta_s[k] ^= e;
+                    }
+                }
+            }
+
+            // 3. `g_rs`: shift `(a_{k,0}, a_{k,2})` by `(rho_rs * pref_k)^-1 * [c0_w, c2_w]`
+            //    and compensate `a_{0,1}` to preserve `rs_mask_sum` identically.
+            let w_rs = unmasked_rs_round_polys(
+                words,
+                &out.delta_s,
+                &coins.r_point[R243_LEAF_LOG2..],
+                coins.lambda,
+                &coins.s_point,
+            );
+            let mut pref_s = Gf162::ONE;
+            let mut sum_ds2 = Gf162::ZERO;
+            for k in 0..hi_vars {
+                let scale_inv = coins.rho_rs.mul(pref_s).inverse().unwrap();
+                let da0 = scale_inv.mul(w_rs[k][0]);
+                let da2 = scale_inv.mul(w_rs[k][2]);
+                out.g_rs.polys[k][0] = out.g_rs.polys[k][0].add(da0);
+                out.g_rs.polys[k][2] = out.g_rs.polys[k][2].add(da2);
+                sum_ds2 = sum_ds2.add(da2);
+                pref_s = pref_s.mul(coins.s_point[k]);
+            }
+            out.g_rs.polys[0][1] = out.g_rs.polys[0][1].add(sum_ds2);
+
+            // 4. `delta_y`: XOR with raw row evaluations `Y_i(words)`.
+            let beta_col = gf162_eq_table(&coins.s_point[..shape.l_col]);
+            for i in 0..shape.m_rows {
+                let mut yi = Gf162::ZERO;
+                for j in 0..shape.n_col {
+                    yi = yi.add(beta_col[j].mul(leaves[i * shape.n_col + j]));
+                }
+                out.delta_y[i] = out.delta_y[i].add(yi);
+            }
+            out
+        };
+
+        for _ in 0..16 {
+            let coins = rand_coins(&mut rng);
+            let seed1: [u8; 32] = core::array::from_fn(|_| rng.next_u64() as u8);
+            let mut sim_rng = XofRng::from_seed(seed1);
+            let mut sim_rng_dup = XofRng::from_seed(seed1);
+            let sim_view = simulate_zk_binary_view(bit_vars, shape.l_row, &shared_claims, &coins, &mut sim_rng);
+
+            let sim_masks = ZkOpeningMasks::random(bit_vars, shape.m_rows, &mut sim_rng_dup);
+            let blind_row: Vec<Gf162> = (0..shape.n_col)
+                .map(|_| Gf162::from_raw_masked([sim_rng_dup.next_u64(), sim_rng_dup.next_u64(), sim_rng_dup.next_u64()]))
+                .collect();
+
+            let masks_a = translate_masks(&words_a, &shared_claims, &coins, &sim_masks);
+            let masks_b = translate_masks(&words_b, &shared_claims, &coins, &sim_masks);
+            assert_ne!(masks_a, masks_b, "distinct witnesses require distinct translated masks");
+            // Involution check proves the map is a 1-to-1 bijection on the uniform mask space.
+            assert_eq!(translate_masks(&words_a, &shared_claims, &coins, &masks_a), sim_masks);
+            assert_eq!(translate_masks(&words_b, &shared_claims, &coins, &masks_b), sim_masks);
+
+            let view_a = zk_binary_view_with_coins(bit_vars, shape.l_row, &words_a, &blind_row, &shared_claims, &coins, &masks_a);
+            let view_b = zk_binary_view_with_coins(bit_vars, shape.l_row, &words_b, &blind_row, &shared_claims, &coins, &masks_b);
+            assert_eq!(view_a, sim_view, "real witness A must match simulator bit-for-bit under bijection");
+            assert_eq!(view_b, sim_view, "real witness B must match simulator bit-for-bit under bijection");
+
+            // Also verify for completely generic random claim point (`z_k not in {0, 1}`).
+            let seed2: [u8; 32] = core::array::from_fn(|_| rng.next_u64() as u8);
+            let mut sim_rng2 = XofRng::from_seed(seed2);
+            let mut sim_rng2_dup = XofRng::from_seed(seed2);
+            let sim_gen = simulate_zk_binary_view(bit_vars, shape.l_row, &gen_claims, &coins, &mut sim_rng2);
+            let sm2 = ZkOpeningMasks::random(bit_vars, shape.m_rows, &mut sim_rng2_dup);
+            let br2: Vec<Gf162> = (0..shape.n_col)
+                .map(|_| Gf162::from_raw_masked([sim_rng2_dup.next_u64(), sim_rng2_dup.next_u64(), sim_rng2_dup.next_u64()]))
+                .collect();
+            let ma2 = translate_masks(&words_a, &gen_claims, &coins, &sm2);
+            let va2 = zk_binary_view_with_coins(bit_vars, shape.l_row, &words_a, &br2, &gen_claims, &coins, &ma2);
+            assert_eq!(va2, sim_gen);
+        }
+
+        // Empirical independence sanity: all-0 witness vs all-1 witness vs simulator all produce
+        // indistinguishable ~50% bit density across masked S_k, masked Y_i, and y_blind.
+        let zero_words = vec![0u64; 1usize << (bit_vars - 6)];
+        let ones_words = vec![u64::MAX; 1usize << (bit_vars - 6)];
+        let coins = rand_coins(&mut rng);
+        for (label, w_opt) in [("all-zero", Some(&zero_words)), ("all-ones", Some(&ones_words)), ("simulator", None)] {
+            let mut ones = 0usize;
+            let mut total = 0usize;
+            for _ in 0..64 {
+                let view = if let Some(w) = w_opt {
+                    let cl = vec![(z_gen.clone(), _eval_table(w, &z_gen))];
+                    let m = ZkOpeningMasks::random(bit_vars, shape.m_rows, &mut rng);
+                    let br: Vec<Gf162> = (0..shape.n_col)
+                        .map(|_| Gf162::from_raw_masked([rng.next_u64(), rng.next_u64(), rng.next_u64()]))
+                        .collect();
+                    zk_binary_view_with_coins(bit_vars, shape.l_row, w, &br, &cl, &coins, &m)
+                } else {
+                    simulate_zk_binary_view(bit_vars, shape.l_row, &gen_claims, &coins, &mut rng)
+                };
+                for s in &view.masked_s_evals {
+                    for limb in &s.0 {
+                        ones += limb.0.count_ones() as usize;
+                        total += 64;
+                    }
+                }
+                for y in &view.masked_row_evals {
+                    ones += (y.0[0].count_ones() + y.0[1].count_ones() + y.0[2].count_ones()) as usize;
+                    total += R243_DEG;
+                }
+                ones += (view.y_blind.0[0].count_ones() + view.y_blind.0[1].count_ones() + view.y_blind.0[2].count_ones()) as usize;
+                total += R243_DEG;
+            }
+            let frac = ones as f64 / total as f64;
+            assert!((0.49..=0.51).contains(&frac), "{label} bit density {frac} outside [0.49, 0.51]");
         }
     }
 }

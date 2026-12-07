@@ -877,17 +877,42 @@ pub const CHAL71_L2_SQ: u64 = (CHAL71_T1 + 4 * CHAL71_T2) as u64;
 /// (in exact integers: `70 * 64 = 4480 <= 4489 = 67^2`, giving `46 + 67 = 113`; mechanized in
 /// `Dsig.Crypto.OuterLabSound.mulPhi71_sq_le_113`).
 pub const CHAL71_OP2_CEIL: u64 = 113;
+/// Optimal short challenge set `C_{30, 11}` over `Phi_71` for [`SecurityTier::Standard128`]:
+/// `30` coefficients in `{-1, +1}` and `11` in `{-2, +2}`.
+/// `|C_{30, 11}| = C(70, 30) * C(40, 11) * 2^41 = 2^137.692`, exact `||c||_1 = 52`, `||c||_2^2 = 74`.
+/// - Degree-2 per-round fold error with `CHAL71_MAX_TRIALS = 64`:
+///   `64 * 2 / |C_{30, 11}| = 2^-130.692 < 2^-128`.
+/// - Even the 5-fold union bound (row-fold + 4 `OuterLab` rounds) stays below `2^-128`:
+///   `(64 + 4 * 128) / |C_{30, 11}| = 576 / |C_{30, 11}| = 2^-128.522 < 2^-128`.
+pub const CHAL71_STD128_T1: usize = 30;
+pub const CHAL71_STD128_T2: usize = 11;
+pub const CHAL71_STD128_L1: u64 = (CHAL71_STD128_T1 + 2 * CHAL71_STD128_T2) as u64;
+pub const CHAL71_STD128_L2_SQ: u64 = (CHAL71_STD128_T1 + 4 * CHAL71_STD128_T2) as u64;
+/// Proven worst-case `l_2 -> l_2` operator-norm ceiling for power-basis multiplication by any
+/// `c in C_{30, 11}` in `Z[X] / Phi_71(X)`:
+/// `||c||_1 + sqrt(70) * ||c||_2 = 52 + sqrt(70 * 74) = 52 + sqrt(5180) <= 52 + 72 = 124`
+/// (in exact integers: `70 * 74 = 5180 <= 5184 = 72^2`, giving `52 + 72 = 124`).
+pub const CHAL71_STD128_OP2_CEIL: u64 = 124;
+
 /// Maximum `[HKKTW26]` (`ePrint 2026/016`) aborting-RO rejection-sampling trials per fold step
-/// (`<= 6` bits challenge-grinding loss: `|C_{28, 9}| / 64 = 2^124.33` degree-1,
-/// `2 / (|C_{28, 9}| / 64) = 2^-123.33` degree-2).
+/// (`<= 6` bits challenge-grinding loss:
+/// - `Everyday80` (`C_{28, 9}`): `2 * 64 / |C_{28, 9}| = 2^-123.33` degree-2,
+/// - `Standard128` (`C_{30, 11}`): `2 * 64 / |C_{30, 11}| = 2^-130.69 < 2^-128` degree-2).
 pub const CHAL71_MAX_TRIALS: u8 = 64;
 
-/// Sample uniformly from `C_{28, 9}` (`28` entries in `{-1, +1}`, `9` entries in `{-2, +2}`).
-pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> Ring71Coeff {
+/// Sample uniformly from `C_{t1, t2}` (`t1` entries in `{-1, +1}`, `t2` entries in `{-2, +2}`).
+pub fn sample_chal71_split(
+    tr: &mut Transcript,
+    domain: &[u8],
+    label: &[u8],
+    t1: usize,
+    t2: usize,
+) -> Ring71Coeff {
+    assert!(t1 + t2 <= DEG71);
     tr.absorb(domain, label);
     let mut coeffs = [0i64; DEG71];
     let mut placed = 0;
-    while placed < CHAL71_T1 {
+    while placed < t1 {
         let pos = tr.challenge_index(7);
         if pos >= DEG71 || coeffs[pos] != 0 {
             continue;
@@ -896,7 +921,7 @@ pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> R
         placed += 1;
     }
     let mut placed2 = 0;
-    while placed2 < CHAL71_T2 {
+    while placed2 < t2 {
         let pos = tr.challenge_index(7);
         if pos >= DEG71 || coeffs[pos] != 0 {
             continue;
@@ -905,6 +930,29 @@ pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> R
         placed2 += 1;
     }
     Ring71Coeff::from_signed(&coeffs)
+}
+
+/// Sample uniformly from `C_{28, 9}` (`28` entries in `{-1, +1}`, `9` entries in `{-2, +2}`).
+pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> Ring71Coeff {
+    sample_chal71_split(tr, domain, label, CHAL71_T1, CHAL71_T2)
+}
+
+/// Sample uniformly from `C_{30, 11}` (`30` entries in `{-1, +1}`, `11` entries in `{-2, +2}`),
+/// achieving strictly `<= 2^-128` post-64-trial degree-2 soundness for [`SecurityTier::Standard128`].
+pub fn sample_chal71_30_11(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> Ring71Coeff {
+    sample_chal71_split(tr, domain, label, CHAL71_STD128_T1, CHAL71_STD128_T2)
+}
+
+/// Sample uniformly from the tier-appropriate `Ring71` short challenge set (`C_{28, 9}` for
+/// `Everyday80`, `C_{30, 11}` for `Standard128`).
+pub fn sample_chal71_for_tier(
+    tr: &mut Transcript,
+    domain: &[u8],
+    label: &[u8],
+    tier: SecurityTier,
+) -> Ring71Coeff {
+    let (t1, t2) = tier.chal71_split_params();
+    sample_chal71_split(tr, domain, label, t1, t2)
 }
 
 /// `log2(C(70, t1) * C(70 - t1, t2) * 2^(t1 + t2))`.
@@ -1022,10 +1070,13 @@ pub const fn geometry_scaled_71(beta_sq: u128) -> Option<u128> {
 
 /// Security tier governing BKZ Core-SVP Module-SIS rank sizing and QROM soundness budgets.
 ///
-/// * [`SecurityTier::Everyday80`] (first-class default): `delta_0 <= 1.0045` (`beta_BKZ = 350` ->
-///   `102.2`-bit classical BDGL16 / `90.0`-bit quantum CL21 Core-SVP, strictly `>= 80`-bit quantum).
+/// * [`SecurityTier::Everyday80`] (first-class default): `delta_0 <= 1.0045` (`beta_BKZ = 335` ->
+///   `97.8`-bit classical BDGL16 / `86.1`-bit quantum CL21 Core-SVP, strictly `>= 80`-bit quantum;
+///   Chen 2013 and `Dsig.Crypto.TailExtraction.ring71_tier_core_svp_bits`), with `C_{28, 9}` fold
+///   challenges (`CHAL71_OP2_CEIL = 113`).
 /// * [`SecurityTier::Standard128`] (post-quantum / QROM-128 reference): `delta_0 <= 1.003409`
-///   (`beta_BKZ = 499` -> `145.7`-bit classical BDGL16 / `128.2`-bit quantum CL21 Core-SVP).
+///   (`beta_BKZ = 499` -> `145.7`-bit classical BDGL16 / `128.2`-bit quantum CL21 Core-SVP), with
+///   `C_{30, 11}` fold challenges (`CHAL71_STD128_OP2_CEIL = 124`, `64 * 2 / |C_{30, 11}| = 2^-130.69 < 2^-128`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SecurityTier {
@@ -1043,8 +1094,40 @@ impl SecurityTier {
         }
     }
 
+    /// `(t1, t2)` split parameters of this tier's `Ring71` challenge set `C_{t1, t2}`.
+    pub const fn chal71_split_params(self) -> (usize, usize) {
+        match self {
+            Self::Everyday80 => (CHAL71_T1, CHAL71_T2),
+            Self::Standard128 => (CHAL71_STD128_T1, CHAL71_STD128_T2),
+        }
+    }
+
+    /// Exact cyclic `l_1` norm `||c||_1` of this tier's `Ring71` fold challenges.
+    pub const fn chal71_l1(self) -> u64 {
+        match self {
+            Self::Everyday80 => CHAL71_L1,
+            Self::Standard128 => CHAL71_STD128_L1,
+        }
+    }
+
+    /// Exact squared `l_2` norm `||c||_2^2` of this tier's `Ring71` fold challenges.
+    pub const fn chal71_l2_sq(self) -> u64 {
+        match self {
+            Self::Everyday80 => CHAL71_L2_SQ,
+            Self::Standard128 => CHAL71_STD128_L2_SQ,
+        }
+    }
+
+    /// Proven worst-case `Phi_71` power-basis `l_2 -> l_2` operator-norm ceiling for this tier.
+    pub const fn chal71_op2_ceil(self) -> u64 {
+        match self {
+            Self::Everyday80 => CHAL71_OP2_CEIL,
+            Self::Standard128 => CHAL71_STD128_OP2_CEIL,
+        }
+    }
+
     /// Conservative integer lower bound on `10^7 * log2(delta_0_max)`:
-    /// * `Everyday80`: `log2(1.0045) = 0.00647759... >= 64_775 / 10^7` (`beta_BKZ = 350`).
+    /// * `Everyday80`: `log2(1.0045) = 0.00647759... >= 64_775 / 10^7` (`beta_BKZ = 335`).
     /// * `Standard128`: `log2(1.0034089) = 0.00490961... >= 49_096 / 10^7` (`beta_BKZ = 499`).
     pub const fn max_delta0_log2_x10m(self) -> u128 {
         match self {
@@ -1061,10 +1144,10 @@ impl SecurityTier {
         }
     }
 
-    /// Minimum BKZ blocksize `beta` certified by this tier's `delta_0` ceiling.
+    /// Minimum BKZ blocksize `beta` certified by this tier's `delta_0` ceiling (Chen 2013).
     pub const fn bkz_blocksize(self) -> u32 {
         match self {
-            Self::Everyday80 => 350,
+            Self::Everyday80 => 335,
             Self::Standard128 => 499,
         }
     }
@@ -1072,7 +1155,7 @@ impl SecurityTier {
     /// Classical BDGL16 Core-SVP bits (`0.292 * beta`), scaled by 10.
     pub const fn classical_core_svp_bits_x10(self) -> u32 {
         match self {
-            Self::Everyday80 => 1022,
+            Self::Everyday80 => 978,
             Self::Standard128 => 1457,
         }
     }
@@ -1080,7 +1163,7 @@ impl SecurityTier {
     /// Quantum Chailloux-Loyer '21 Core-SVP bits (`0.257 * beta`), scaled by 10.
     pub const fn quantum_core_svp_bits_x10(self) -> u32 {
         match self {
-            Self::Everyday80 => 900,
+            Self::Everyday80 => 861,
             Self::Standard128 => 1282,
         }
     }
@@ -1106,8 +1189,8 @@ pub const fn sis_rank_ring71_for_tier(beta_sq: u128, min_rank: usize, tier: Secu
 }
 
 /// Least Module-SIS rank `kappa >= min_rank` over `Z_{p61}[X] / Phi_71(X)` for the default
-/// [`SecurityTier::Everyday80`] profile (`delta_0 <= 1.0045`, `beta = 350` -> `102.2b` cl /
-/// `90.0b` qu Core-SVP). Use [`sis_rank_ring71_for_tier`] with [`SecurityTier::Standard128`] for
+/// [`SecurityTier::Everyday80`] profile (`delta_0 <= 1.0045`, `beta = 335` -> `97.8b` cl /
+/// `86.1b` qu Core-SVP). Use [`sis_rank_ring71_for_tier`] with [`SecurityTier::Standard128`] for
 /// `delta_0 <= 1.003409` (`beta = 499` -> `128.2b` quantum CL21 Core-SVP).
 pub const fn sis_rank_ring71(beta_sq: u128, min_rank: usize) -> usize {
     sis_rank_ring71_for_tier(beta_sq, min_rank, SecurityTier::Everyday80)
@@ -1486,6 +1569,43 @@ mod tests {
                 p_sq <= (CHAL71_OP2_CEIL as u128) * (CHAL71_OP2_CEIL as u128) * u_sq,
                 "Phi_71 product exceeded proven operator-norm ceiling 113 on challenge {i}"
             );
+        }
+
+        // Standard128 `C_{30, 11}`: exact integer check `70 * 74 = 5180 <= 72^2`, `52 + 72 = 124`,
+        // and post-64-trial degree-2 soundness `64 * 2 / |C_{30, 11}| < 2^-130 < 2^-128`.
+        let red_std = CHAL71_STD128_OP2_CEIL - CHAL71_STD128_L1;
+        assert_eq!(CHAL71_STD128_OP2_CEIL, 124);
+        assert!(DEG71 as u64 * CHAL71_STD128_L2_SQ <= red_std * red_std);
+        let log2_c_std = chal71_split_set_log2(CHAL71_STD128_T1, CHAL71_STD128_T2);
+        assert!(log2_c_std > 137.6, "expected |C_{{30,11}}| > 2^137.6, got 2^{log2_c_std:.3}");
+        // Even 5-fold union bound (row-fold + 4 OuterLab rounds, 64 trials each) < 2^-128.
+        assert!(log2_c_std - (576.0f64).log2() > 128.5);
+        assert_eq!(SecurityTier::Everyday80.bkz_blocksize(), 335);
+        assert_eq!(SecurityTier::Everyday80.classical_core_svp_bits_x10(), 978);
+        assert_eq!(SecurityTier::Everyday80.quantum_core_svp_bits_x10(), 861);
+        for i in 0..32u32 {
+            let c = sample_chal71_for_tier(&mut tr, b"chal-std128", &i.to_le_bytes(), SecurityTier::Standard128);
+            let cs = c.centered();
+            let mut n1 = 0usize;
+            let mut n2 = 0usize;
+            for &v in &cs {
+                match v.abs() {
+                    0 => {}
+                    1 => n1 += 1,
+                    2 => n2 += 1,
+                    other => panic!("unexpected challenge coeff {other}"),
+                }
+            }
+            assert_eq!((n1, n2), (CHAL71_STD128_T1, CHAL71_STD128_T2));
+            let mut us = [0i64; DEG71];
+            for j in 1..DEG71 {
+                us[j] = cs[IDX71 - 1 - j];
+            }
+            let u = Ring71Coeff::from_signed(&us);
+            let prod = c.mul(&u).centered();
+            let u_sq: u128 = us.iter().map(|&v| (v * v) as u128).sum();
+            let p_sq: u128 = prod.iter().map(|&v| (v as i128 * v as i128) as u128).sum();
+            assert!(p_sq <= (CHAL71_STD128_OP2_CEIL as u128) * (CHAL71_STD128_OP2_CEIL as u128) * u_sq);
         }
     }
 }

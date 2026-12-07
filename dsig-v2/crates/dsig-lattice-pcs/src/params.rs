@@ -13,8 +13,8 @@ use dsig_field::rng::XofRng;
 
 use crate::outer_lab::{OuterLabCrs, OuterLabPlan, estimate_outer_lab_bytes};
 use crate::ring71::{
-    CHAL71_OP2_CEIL, DEG71, IDX71, RING71_WIRE_BYTES, Ring71Coeff, Ring71Ntt, SecurityTier,
-    exact_decomp_params, sis_rank_ring71_for_tier,
+    CHAL71_L2_SQ, CHAL71_STD128_L2_SQ, DEG71, IDX71, RING71_WIRE_BYTES, Ring71Coeff, Ring71Ntt,
+    SecurityTier, exact_decomp_params, sis_rank_ring71_for_tier,
 };
 use crate::jl::{ceil_sqrt, jl_proven_sq};
 
@@ -105,6 +105,7 @@ impl ColumnKind {
 /// `delta_0 <= 1.0045` on every tier (`A`, `B`, `B_v`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AkitaShape {
+    pub tier: SecurityTier,
     pub num_vars: usize,
     pub leaf_limbs: usize,
     pub l_row: usize,
@@ -244,9 +245,13 @@ impl AkitaShape {
                 .checked_mul(leaf_limbs as u128)?
                 .checked_mul(1u128 << num_vars)?
         };
-        // Empirical mean of `||sum c_i s_i||_2^2 / ||S||_2^2` is 68 (Bit) / 128 (dense).
-        // Use 256 for small tables or GeneralFp, 180 for larger Bit/Ternary tables (>2.5x margin).
-        let grow_r0: u128 = if leaf_limbs == 1 && num_vars >= 16 { 180 } else { 256 };
+        // Empirical mean of `||sum c_i s_i||_2^2 / ||S||_2^2` is 68 (Bit) / 128 (dense) for `C_{28, 9}`.
+        // Keep `Everyday80` identical and scale `Standard128` proportionally to `||c||_2^2`.
+        let base_grow: u128 = if leaf_limbs == 1 && num_vars >= 16 { 180 } else { 256 };
+        let grow_r0: u128 = match tier {
+            SecurityTier::Everyday80 => base_grow,
+            SecurityTier::Standard128 => (base_grow * CHAL71_STD128_L2_SQ as u128).div_ceil(CHAL71_L2_SQ as u128),
+        };
         let b_z0_sq = s_norm_sq.checked_mul(grow_r0)?;
 
         let mut kappa_0 = 4usize;
@@ -290,8 +295,8 @@ impl AkitaShape {
             let beta_b = b_ext.checked_mul(2)?;
             beta_b_sq = beta_b.checked_mul(beta_b)?;
             // Two-transcript relaxed binding of `A` in `Z[X] / Phi_71(X)`:
-            // `delta_k' f_k - delta_k f_k'` has norm `<= 8 * CHAL71_OP2_CEIL * b_ext`.
-            let beta_a = b_ext.checked_mul(8 * CHAL71_OP2_CEIL as u128)?;
+            // `delta_k' f_k - delta_k f_k'` has norm `<= 8 * tier.chal71_op2_ceil() * b_ext`.
+            let beta_a = b_ext.checked_mul(8 * tier.chal71_op2_ceil() as u128)?;
             beta_a_sq = beta_a.checked_mul(beta_a)?;
             if beta_b_sq >= MAX_BETA_SQ || beta_a_sq >= MAX_BETA_SQ {
                 return None;
@@ -326,6 +331,7 @@ impl AkitaShape {
             return None;
         }
         Some(Self {
+            tier,
             num_vars,
             leaf_limbs,
             l_row,
@@ -463,28 +469,49 @@ fn build_a_double(a_coeff: &[Vec<Ring71Coeff>], n_col: usize) -> Vec<Vec<[u64; 2
 }
 
 impl AkitaParams {
-    /// Parameters able to open every [`ColumnKind`].
+    /// Parameters able to open every [`ColumnKind`] (`Everyday80` default).
     pub fn setup(num_vars: usize, seed: [u8; 32]) -> Option<Self> {
-        Self::setup_with_options(num_vars, GENERAL_LIMBS, 0, seed)
+        Self::setup_with_options(num_vars, GENERAL_LIMBS, 0, SecurityTier::Everyday80, seed)
     }
 
-    /// Compact parameters for norm-1 (`Bit` / `Ternary`) columns only (one leaf limb).
+    /// Compact parameters for norm-1 (`Bit` / `Ternary`) columns only (`Everyday80` default).
     pub fn setup_norm1(num_vars: usize, seed: [u8; 32]) -> Option<Self> {
-        Self::setup_with_options(num_vars, 1, 0, seed)
+        Self::setup_with_options(num_vars, 1, 0, SecurityTier::Everyday80, seed)
     }
 
-    /// Compact parameters for norm-1 columns with `mask_counts` blinded bridge masks committed inside `root`.
+    /// Compact parameters for norm-1 columns with `mask_counts` blinded bridge masks (`Everyday80` default).
     pub fn setup_norm1_with_mask(num_vars: usize, mask_counts: usize, seed: [u8; 32]) -> Option<Self> {
-        Self::setup_with_options(num_vars, 1, mask_counts, seed)
+        Self::setup_with_options(num_vars, 1, mask_counts, SecurityTier::Everyday80, seed)
+    }
+
+    /// Parameters able to open every [`ColumnKind`] at an explicit [`SecurityTier`].
+    pub fn setup_for_tier(num_vars: usize, tier: SecurityTier, seed: [u8; 32]) -> Option<Self> {
+        Self::setup_with_options(num_vars, GENERAL_LIMBS, 0, tier, seed)
+    }
+
+    /// Compact norm-1 parameters at an explicit [`SecurityTier`].
+    pub fn setup_norm1_for_tier(num_vars: usize, tier: SecurityTier, seed: [u8; 32]) -> Option<Self> {
+        Self::setup_with_options(num_vars, 1, 0, tier, seed)
+    }
+
+    /// Compact norm-1 masked parameters at an explicit [`SecurityTier`].
+    pub fn setup_norm1_with_mask_for_tier(
+        num_vars: usize,
+        mask_counts: usize,
+        tier: SecurityTier,
+        seed: [u8; 32],
+    ) -> Option<Self> {
+        Self::setup_with_options(num_vars, 1, mask_counts, tier, seed)
     }
 
     fn setup_with_options(
         num_vars: usize,
         leaf_limbs: usize,
         mask_counts: usize,
+        tier: SecurityTier,
         seed: [u8; 32],
     ) -> Option<Self> {
-        let shape = AkitaShape::with_options(num_vars, leaf_limbs, mask_counts)?;
+        let shape = AkitaShape::with_tier(num_vars, leaf_limbs, mask_counts, tier)?;
         let mut rng = XofRng::from_seed(seed);
         let a_coeff = sample_ring71_coeff_matrix(&mut rng, shape.kappa_1, shape.raw_leaf_len());
         let a_ntt = coeff_mat_to_ntt(&a_coeff);
@@ -496,13 +523,13 @@ impl AkitaParams {
 
         let mut seed_n1 = [0u8; 32];
         rng.fill(&mut seed_n1);
-        let lab_plan_norm1 = OuterLabPlan::build(shape.w1_len(ColumnKind::Bit), shape.w1_bound_sq)?;
+        let lab_plan_norm1 = OuterLabPlan::build_for_tier(shape.w1_len(ColumnKind::Bit), shape.w1_bound_sq, tier)?;
         let lab_crs_norm1 = OuterLabCrs::setup(&lab_plan_norm1, seed_n1);
 
         let (lab_plan_fp, lab_crs_fp) = if leaf_limbs == GENERAL_LIMBS {
             let mut seed_fp = [0u8; 32];
             rng.fill(&mut seed_fp);
-            let plan = OuterLabPlan::build(shape.w1_len(ColumnKind::GeneralFp), shape.w1_bound_sq)?;
+            let plan = OuterLabPlan::build_for_tier(shape.w1_len(ColumnKind::GeneralFp), shape.w1_bound_sq, tier)?;
             let crs = OuterLabCrs::setup(&plan, seed_fp);
             (Some(plan), Some(crs))
         } else {
@@ -557,6 +584,9 @@ impl AkitaParams {
             s.kappa_v,
         ] {
             out.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+        if s.tier != SecurityTier::Everyday80 {
+            out.push(s.tier as u8);
         }
         out
     }

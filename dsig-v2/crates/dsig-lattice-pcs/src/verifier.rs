@@ -200,7 +200,7 @@ fn verify_open_with(
         tr.absorb(b"akita71/u_v", &e.to_wire_bytes());
     }
     tr.absorb(b"akita71/row-fold-nonce", &[proof.row_fold_nonce]);
-    let c_rows = sample_row_fold_chals(tr, s.m_rows);
+    let c_rows = sample_row_fold_chals(tr, s.m_rows, s.tier);
 
     // 4. Outer-committed LaBRADOR + Exact-`l_2` Tail verification.
     let (plan, crs) = params.lab_for(kind);
