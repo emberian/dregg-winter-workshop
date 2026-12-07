@@ -511,11 +511,29 @@ fn fraud_statement_and_envelope_adversarial_tests() {
     };
     let sig_a = stmt_a.sign(&sk);
     let sig_b = stmt_b.sign(&sk);
-    verify_equivocation(&vk, &stmt_a, &sig_a, &stmt_b, &sig_b).expect("valid equivocation");
+    verify_equivocation(&vk, &pq_root, &stmt_a, &sig_a, &stmt_b, &sig_b)
+        .expect("valid equivocation");
+
+    // Stranger key signing statements that accuse `accused` rejected!
+    let stranger_sk = Ed448SigningKey::from_seed([0xEE; 57]);
+    let stranger_vk = stranger_sk.verifying_key();
+    let stranger_sig_a = stmt_a.sign(&stranger_sk);
+    let stranger_sig_b = stmt_b.sign(&stranger_sk);
+    assert_eq!(
+        verify_equivocation(
+            &stranger_vk,
+            &pq_root,
+            &stmt_a,
+            &stranger_sig_a,
+            &stmt_b,
+            &stranger_sig_b,
+        ),
+        Err(IdError::OperatorIdMismatch)
+    );
 
     // Identical-digest self-frame rejected!
     assert_eq!(
-        verify_equivocation(&vk, &stmt_a, &sig_a, &stmt_a, &sig_a),
+        verify_equivocation(&vk, &pq_root, &stmt_a, &sig_a, &stmt_a, &sig_a),
         Err(IdError::EquivocationSameDigest)
     );
 
@@ -526,7 +544,14 @@ fn fraud_statement_and_envelope_adversarial_tests() {
     };
     let sig_wrong_round = stmt_wrong_round.sign(&sk);
     assert_eq!(
-        verify_equivocation(&vk, &stmt_a, &sig_a, &stmt_wrong_round, &sig_wrong_round),
+        verify_equivocation(
+            &vk,
+            &pq_root,
+            &stmt_a,
+            &sig_a,
+            &stmt_wrong_round,
+            &sig_wrong_round,
+        ),
         Err(IdError::EquivocationContextMismatch)
     );
 

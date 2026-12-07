@@ -194,18 +194,35 @@ pub fn begin_statement_cursor<'a>(
     Ed448VerifyCursor::begin(st, pk, SIGN_CONTEXT, &encoded, sig)
 }
 
-/// Zero-alloc, SBPFv3-callable strict Ed448 verification of an equivocation pair.
+/// Re-attach to an [`Ed448VerifyCursor`] begun via [`begin_statement_cursor`], asserting that the
+/// cursor's `(context, msg)` binding tag matches `stmt` under [`SIGN_CONTEXT`].
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn resume_statement_cursor<'a>(
+    st: &'a mut [u8; ED448_VERIFY_CURSOR_LEN],
+    stmt: &FraudStatement,
+) -> Result<Ed448VerifyCursor<'a>, IdError> {
+    let encoded = stmt.to_bytes();
+    Ed448VerifyCursor::resume_bound(st, SIGN_CONTEXT, &encoded)
+}
+
+/// Zero-alloc, SBPFv3-callable strict Ed448 verification of an equivocation pair bound to
+/// `OperatorId::derive(pk, pq_root) == stmt_a.accused_operator`.
 ///
-/// Verifies that `stmt_a` and `stmt_b` match on `(kind, epoch, session_id, round_or_step, accused_operator)`,
-/// differ on `payload_digest`, and carry two strictly valid Ed448 signatures from `pk`.
+/// Verifies that `(pk, pq_root)` derives `stmt_a.accused_operator`, `stmt_a` and `stmt_b` match on
+/// `(kind, epoch, session_id, round_or_step, accused_operator)` while differing on `payload_digest`,
+/// and both statements carry strictly valid Ed448 signatures from `pk`.
 #[cfg_attr(target_os = "solana", inline(never))]
 pub fn verify_equivocation(
     pk: &Ed448VerifyingKey,
+    pq_root: &[u8; 32],
     stmt_a: &FraudStatement,
     sig_a: &Ed448Signature,
     stmt_b: &FraudStatement,
     sig_b: &Ed448Signature,
 ) -> Result<(), IdError> {
+    if OperatorId::derive(pk, pq_root) != stmt_a.accused_operator {
+        return Err(IdError::OperatorIdMismatch);
+    }
     check_equivocation_pair(stmt_a, stmt_b)?;
     verify_signed_statement(pk, stmt_a, sig_a)?;
     verify_signed_statement(pk, stmt_b, sig_b)?;
@@ -252,9 +269,14 @@ impl FraudProofEnvelope {
             return Err(IdError::OperatorIdMismatch);
         }
         match &self.equivocation_b {
-            Some((stmt_b, sig_b)) => {
-                verify_equivocation(&self.accused_pk, &self.stmt_a, &self.sig_a, stmt_b, sig_b)
-            }
+            Some((stmt_b, sig_b)) => verify_equivocation(
+                &self.accused_pk,
+                &self.pq_root,
+                &self.stmt_a,
+                &self.sig_a,
+                stmt_b,
+                sig_b,
+            ),
             None => {
                 if self.stmt_a.kind == FraudKind::Equivocation {
                     return Err(IdError::EquivocationContextMismatch);
@@ -376,5 +398,79 @@ impl FraudProofEnvelope {
             equivocation_b,
             aux_evidence,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_equivocation_rejects_valid_ed448_signer_not_deriving_accused_operator() {
+        let victim_sk = Ed448SigningKey::from_seed([0x11; 57]);
+        let victim_pk = victim_sk.verifying_key();
+        let victim_pq_root = [0x22; 32];
+        let victim_op = OperatorId::derive(&victim_pk, &victim_pq_root);
+
+        let stranger_sk = Ed448SigningKey::from_seed([0x33; 57]);
+        let stranger_pk = stranger_sk.verifying_key();
+
+        let stmt_a = FraudStatement {
+            kind: FraudKind::Equivocation,
+            epoch: 7,
+            session_id: [0x55; 32],
+            round_or_step: 12,
+            accused_operator: victim_op,
+            payload_digest: [0xa1; 32],
+        };
+        let stmt_b = FraudStatement {
+            payload_digest: [0xb2; 32],
+            ..stmt_a
+        };
+
+        // Stranger validly signs both conflicting statements naming `victim_op`:
+        // MUST fail closed with `OperatorIdMismatch` instead of framing `victim_op`.
+        let stranger_sig_a = stmt_a.sign(&stranger_sk);
+        let stranger_sig_b = stmt_b.sign(&stranger_sk);
+        assert_eq!(
+            verify_equivocation(
+                &stranger_pk,
+                &victim_pq_root,
+                &stmt_a,
+                &stranger_sig_a,
+                &stmt_b,
+                &stranger_sig_b,
+            ),
+            Err(IdError::OperatorIdMismatch)
+        );
+
+        // Victim validly signs both statements, but caller supplies a mismatched `pq_root`:
+        // MUST also fail closed with `OperatorIdMismatch`.
+        let victim_sig_a = stmt_a.sign(&victim_sk);
+        let victim_sig_b = stmt_b.sign(&victim_sk);
+        assert_eq!(
+            verify_equivocation(
+                &victim_pk,
+                &[0x99; 32],
+                &stmt_a,
+                &victim_sig_a,
+                &stmt_b,
+                &victim_sig_b,
+            ),
+            Err(IdError::OperatorIdMismatch)
+        );
+
+        // Matching `(victim_pk, victim_pq_root)` verifies cleanly.
+        assert_eq!(
+            verify_equivocation(
+                &victim_pk,
+                &victim_pq_root,
+                &stmt_a,
+                &victim_sig_a,
+                &stmt_b,
+                &victim_sig_b,
+            ),
+            Ok(())
+        );
     }
 }

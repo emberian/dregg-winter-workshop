@@ -31,6 +31,7 @@ const DOM4_PREFIX: &[u8; 8] = b"SigEd448";
 
 /// RFC 8032 Ed448 signing key with precomputed expanded scalar, nonce prefix, and canonical
 /// verifying key. Secret material is automatically zeroized on drop.
+#[derive(Clone)]
 pub struct Ed448SigningKey {
     seed: [u8; SECRET_KEY_LEN],
     scalar: Scalar,
@@ -124,6 +125,26 @@ fn expand_seed(seed: &[u8; SECRET_KEY_LEN]) -> (Scalar, [u8; 57]) {
 fn squeeze_114_from_shake(hasher: &mut Shake256, out: &mut [u8; 114]) {
     let mut reader = hasher.finalize_xof_reset();
     XofReader::read(&mut reader, out);
+}
+
+/// Read `ED448_CURSOR_TAG_LEN` bytes from a `Shake256` sponge in a dedicated stack frame on SBPFv3.
+#[cfg_attr(target_os = "solana", inline(never))]
+fn squeeze_tag_from_shake(hasher: &mut Shake256, out: &mut [u8; ED448_CURSOR_TAG_LEN]) {
+    let mut reader = hasher.finalize_xof_reset();
+    XofReader::read(&mut reader, out);
+}
+
+/// Compute `SHAKE256(dom4(0, context) || msg)[..ED448_CURSOR_TAG_LEN]` binding an
+/// [`Ed448VerifyCursor`] state buffer to its exact `(context, msg)` pair (`dom4` length-prefixes
+/// `context`, making the encoding prefix-free over all valid `(context, msg)` pairs).
+#[cfg_attr(target_os = "solana", inline(never))]
+fn compute_cursor_tag(context: &[u8], msg: &[u8], out: &mut [u8; ED448_CURSOR_TAG_LEN]) {
+    let mut hasher = Shake256::default();
+    hasher.update(DOM4_PREFIX);
+    hasher.update(&[0u8, context.len() as u8]);
+    hasher.update(context);
+    hasher.update(msg);
+    squeeze_tag_from_shake(&mut hasher, out);
 }
 
 /// Compute RFC 8032 §5.2.7 challenge scalar `k = SHAKE256(dom4(0, ctx) || R || A || msg) mod L`.
@@ -312,17 +333,21 @@ impl Ed448VerifyingKey {
 
 /// Exact byte length of an [`Ed448VerifyCursor`] state buffer.
 pub const ED448_VERIFY_CURSOR_LEN: usize = 1272;
+/// Byte length of the `SHAKE256(dom4(0, context) || msg)` binding tag stored inside an
+/// [`Ed448VerifyCursor`] (`160` bits: `2^160` second-preimage, `2^80` collision security).
+pub const ED448_CURSOR_TAG_LEN: usize = 20;
 
 const CUR_PHASE: usize = 0;
 const CUR_ERR: usize = 1;
 const CUR_STARTED: usize = 2;
+const CUR_UNEG: usize = 3;
 const CUR_BIT: usize = 4;
 const CUR_IDX: usize = 6; // i0, i1, iu, iv
 const CUR_LENS: usize = 10; // w0_len, w1_len, u_len, v_len
-const CUR_UNEG: usize = 14;
-const CUR_PK: usize = 15;
+const CUR_PK: usize = 14;
 const CUR_R: usize = CUR_PK + 57;
-const CUR_NAF_W0: usize = 136;
+const CUR_TAG: usize = CUR_R + 57;
+const CUR_NAF_W0: usize = CUR_TAG + ED448_CURSOR_TAG_LEN;
 const CUR_NAF_W1: usize = CUR_NAF_W0 + 2 * W_CAP;
 const CUR_NAF_U: usize = CUR_NAF_W1 + 2 * W_CAP;
 const CUR_NAF_V: usize = CUR_NAF_U + 2 * UV_CAP;
@@ -330,9 +355,10 @@ const CUR_PT_A: usize = CUR_NAF_V + 2 * UV_CAP;
 const CUR_PT_R: usize = CUR_PT_A + PT_BYTES;
 const CUR_PT_ACC: usize = CUR_PT_R + PT_BYTES;
 const PT_BYTES: usize = 4 * 56;
-const W_CAP: usize = 40;
-const UV_CAP: usize = 76;
-const _: () = assert!(CUR_R + 57 <= CUR_NAF_W0);
+// Exact wNAF upper bounds over 224 bit positions: ceil(224 / 6) = 38, ceil(224 / 3) = 75.
+const W_CAP: usize = 38;
+const UV_CAP: usize = 75;
+const _: () = assert!(CUR_TAG + ED448_CURSOR_TAG_LEN == CUR_NAF_W0);
 const _: () = assert!(CUR_PT_ACC + PT_BYTES == ED448_VERIFY_CURSOR_LEN);
 
 const PHASE_DECODE_A: u8 = 1;
@@ -457,10 +483,13 @@ impl<'a> Ed448VerifyCursor<'a> {
         let k = compute_challenge_k(context, &r_bytes, &pk.0, msg);
         let (u, v, u_neg) = k.half_gcd();
         let (w0, w1) = s.mul_u223(&v).split_223();
+        let mut bind_tag = [0u8; ED448_CURSOR_TAG_LEN];
+        compute_cursor_tag(context, msg, &mut bind_tag);
 
         st.fill(0);
         st[CUR_PK..CUR_PK + 57].copy_from_slice(&pk.0);
         st[CUR_R..CUR_R + 57].copy_from_slice(&r_bytes);
+        st[CUR_TAG..CUR_TAG + ED448_CURSOR_TAG_LEN].copy_from_slice(&bind_tag);
         st[CUR_UNEG] = u8::from(u_neg);
         st[CUR_LENS] = store_naf::<W_CAP>(&mut st[CUR_NAF_W0..CUR_NAF_W1], &w0, 6);
         st[CUR_LENS + 1] = store_naf::<W_CAP>(&mut st[CUR_NAF_W1..CUR_NAF_U], &w1, 6);
@@ -474,13 +503,15 @@ impl<'a> Ed448VerifyCursor<'a> {
         Ok(cur)
     }
 
-    /// Re-attach to a previously begun state buffer.
+    /// Re-attach to a previously begun state buffer without re-hashing `(context, msg)`
+    /// (for compute-only crank steps over a program-owned job account; use [`Self::resume_bound`]
+    /// or [`Self::finalize_bound`] whenever the caller supplies `(context, msg)`).
     pub fn resume(st: &'a mut [u8; ED448_VERIFY_CURSOR_LEN]) -> Result<Self, IdError> {
         let ok = matches!(
             st[CUR_PHASE],
             PHASE_DECODE_A | PHASE_DECODE_R | PHASE_LOOP | PHASE_ACCEPTED | PHASE_REJECTED
         );
-        if !ok {
+        if !ok || st[CUR_STARTED] > 1 || st[CUR_UNEG] > 1 {
             return Err(IdError::InvalidEncoding);
         }
         let lens_ok = (st[CUR_LENS] as usize) <= W_CAP
@@ -492,6 +523,47 @@ impl<'a> Ed448VerifyCursor<'a> {
             return Err(IdError::InvalidEncoding);
         }
         Ok(Self { st })
+    }
+
+    /// Re-attach to a previously begun state buffer and verify in constant time that it was
+    /// begun for `(context, msg)` via the embedded `SHAKE256(dom4(0, context) || msg)` tag.
+    #[cfg_attr(target_os = "solana", inline(never))]
+    pub fn resume_bound(
+        st: &'a mut [u8; ED448_VERIFY_CURSOR_LEN],
+        context: &[u8],
+        msg: &[u8],
+    ) -> Result<Self, IdError> {
+        let cur = Self::resume(st)?;
+        cur.check_binding(context, msg)?;
+        Ok(cur)
+    }
+
+    /// Return the 20-byte `SHAKE256(dom4(0, context) || msg)` binding tag recorded at [`Self::begin`].
+    pub fn binding_tag(&self) -> [u8; ED448_CURSOR_TAG_LEN] {
+        let mut tag = [0u8; ED448_CURSOR_TAG_LEN];
+        tag.copy_from_slice(&self.st[CUR_TAG..CUR_TAG + ED448_CURSOR_TAG_LEN]);
+        tag
+    }
+
+    /// Assert in constant time that this cursor was begun for `(context, msg)`.
+    #[cfg_attr(target_os = "solana", inline(never))]
+    pub fn check_binding(&self, context: &[u8], msg: &[u8]) -> Result<(), IdError> {
+        if context.len() > 255 {
+            return Err(IdError::ContextTooLong);
+        }
+        let mut expected = [0u8; ED448_CURSOR_TAG_LEN];
+        compute_cursor_tag(context, msg, &mut expected);
+        let mut diff = 0u8;
+        let mut i = 0usize;
+        while i < ED448_CURSOR_TAG_LEN {
+            diff |= self.st[CUR_TAG + i] ^ expected[i];
+            i += 1;
+        }
+        if diff == 0 {
+            Ok(())
+        } else {
+            Err(IdError::InvalidSignature)
+        }
     }
 
     /// The verifying key this cursor was begun with.
@@ -606,6 +678,28 @@ impl<'a> Ed448VerifyCursor<'a> {
             Ed448VerifyStatus::Rejected(e) => Err(e),
             Ed448VerifyStatus::Pending { .. } => Err(IdError::InvalidSignature),
         }
+    }
+
+    /// Verify in constant time that this cursor belongs to `(pk, context, msg)` and completed
+    /// with `Accepted`. Rejects cross-message, cross-context, or cross-key cursor substitution.
+    #[cfg_attr(target_os = "solana", inline(never))]
+    pub fn finalize_bound(
+        &self,
+        pk: &Ed448VerifyingKey,
+        context: &[u8],
+        msg: &[u8],
+    ) -> Result<(), IdError> {
+        let mut diff = 0u8;
+        let mut i = 0usize;
+        while i < PUBLIC_KEY_LEN {
+            diff |= self.st[CUR_PK + i] ^ pk.0[i];
+            i += 1;
+        }
+        if diff != 0 {
+            return Err(IdError::InvalidSignature);
+        }
+        self.check_binding(context, msg)?;
+        self.finalize()
     }
 
     #[cfg_attr(target_os = "solana", inline(never))]
@@ -808,5 +902,58 @@ mod tests {
         assert_eq!(sk.seed, [0u8; SECRET_KEY_LEN]);
         assert_eq!(sk.scalar.0, [0u64; 7]);
         assert_eq!(sk.prefix, [0u8; 57]);
+    }
+
+    #[test]
+    fn cursor_binding_tag_binds_context_message_and_key_without_changing_state_len() {
+        assert_eq!(ED448_VERIFY_CURSOR_LEN, 1272);
+        let sk = Ed448SigningKey::from_seed([0x29u8; SECRET_KEY_LEN]);
+        let sk_cloned = sk.clone();
+        let pk = sk.verifying_key();
+        assert_eq!(sk_cloned.verifying_key(), pk);
+
+        let other_pk = Ed448SigningKey::from_seed([0x7au8; SECRET_KEY_LEN]).verifying_key();
+        let sig = sk.sign_ctx(b"ab", b"cd").expect("sign");
+
+        let mut st = [0u8; ED448_VERIFY_CURSOR_LEN];
+        Ed448VerifyCursor::begin(&mut st, &pk, b"ab", b"cd", &sig).expect("begin");
+
+        // `resume_bound` rejects wrong message, wrong context, and prefix-shift `(b"a", b"bcd")`.
+        assert_eq!(
+            Ed448VerifyCursor::resume_bound(&mut st, b"ab", b"ce").err(),
+            Some(IdError::InvalidSignature)
+        );
+        assert_eq!(
+            Ed448VerifyCursor::resume_bound(&mut st, b"ac", b"cd").err(),
+            Some(IdError::InvalidSignature)
+        );
+        assert_eq!(
+            Ed448VerifyCursor::resume_bound(&mut st, b"a", b"bcd").err(),
+            Some(IdError::InvalidSignature)
+        );
+        assert_eq!(
+            Ed448VerifyCursor::resume_bound(&mut st, &[0u8; 256], b"cd").err(),
+            Some(IdError::ContextTooLong)
+        );
+
+        // Matching `(b"ab", b"cd")` resumes, steps to Accepted, and passes `finalize_bound`.
+        let mut cur = Ed448VerifyCursor::resume_bound(&mut st, b"ab", b"cd").expect("bound resume");
+        assert_eq!(cur.step(u32::MAX), Ed448VerifyStatus::Accepted);
+        assert_eq!(cur.finalize_bound(&pk, b"ab", b"cd"), Ok(()));
+
+        // Even after `PHASE_ACCEPTED`, substituting the accepted cursor for another message,
+        // context, or key is rejected by `resume_bound` / `finalize_bound`!
+        assert_eq!(
+            cur.finalize_bound(&pk, b"ab", b"other"),
+            Err(IdError::InvalidSignature)
+        );
+        assert_eq!(
+            cur.finalize_bound(&pk, b"other", b"cd"),
+            Err(IdError::InvalidSignature)
+        );
+        assert_eq!(
+            cur.finalize_bound(&other_pk, b"ab", b"cd"),
+            Err(IdError::InvalidSignature)
+        );
     }
 }

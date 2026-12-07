@@ -426,7 +426,7 @@ mod tests {
         // Two commitments to different receipts for one (channel, seq) are an equivocation proof.
         let other = other.sign(&worker);
         let sig_b = other.sign_commitment(&worker, epoch, &pq_root);
-        verify_equivocation(&worker.verifying_key(), &rc.commitment(epoch, &pq_root), &sig, &other.commitment(epoch, &pq_root), &sig_b)
+        verify_equivocation(&worker.verifying_key(), &pq_root, &rc.commitment(epoch, &pq_root), &sig, &other.commitment(epoch, &pq_root), &sig_b)
             .unwrap();
     }
 }
