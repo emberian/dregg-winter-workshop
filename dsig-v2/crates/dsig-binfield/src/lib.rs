@@ -22,6 +22,7 @@ pub mod pcs;
 pub mod poly;
 pub mod tower;
 pub mod transcript;
+pub mod zk_basefold;
 pub mod zk_bitpcs;
 pub mod zk_ligero;
 pub mod zk_masks;
@@ -34,4 +35,10 @@ pub use gf64::GF2_64;
 pub use pcs::{BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BinTarget};
 pub use tower::{Wiedemann8, Wiedemann16, Wiedemann32, Wiedemann64, Wiedemann128, Wiedemann256};
 pub use transcript::BinTranscript;
+pub use zk_basefold::{
+    CosetDomain, HvzkCoins, ZkBaseFoldCommitment, ZkBaseFoldError, ZkBaseFoldInnerOpening,
+    ZkBaseFoldParams, ZkBaseFoldProof, ZkBaseFoldProverState, ZkBaseFoldStage0Opening,
+    commit_zk_basefold, open_zk_basefold, open_zk_basefold_interactive,
+    simulate_zk_basefold_transcript, verify_zk_basefold, verify_zk_basefold_interactive,
+};
 pub use zk_ligero::BinZkProfile;
