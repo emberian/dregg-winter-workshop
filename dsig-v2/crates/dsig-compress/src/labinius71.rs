@@ -25,9 +25,17 @@
 //!      `GF(2^162) (x)_{F_2} GF(2^320)`.
 //! 3. **Tier-0 Row Folding & Tier-1 `Ring71 OuterLab` Weld (`O(m_rows + n_col)` Verifier)**:
 //!    - The prover sends `m_rows` row evaluations `Y_i in GF(2^162)`, folds Tier-0 rows over `Z`
-//!      with independent zero-mean weight-46 challenges `c_i in C_243` (`|C_243| = C(162, 46) ~ 2^135.6`,
+//!      with independent zero-mean weight-46 challenges `c_i in C_243` (`|C_243| = C(162, 46) ~ 2^135.60`,
 //!      every distinct pair differs in support and is therefore invertible in `GF(2^162)`), and
 //!      publishes `162` blinded signed integers `P' = <z, beta_hat> + 2 * m` (`689 B`).
+//!    - **Row-fold nonce grinding budget (`2^-129.6` post-grinding):** the verifier accepts any
+//!      `row_fold_nonce < CHAL71_MAX_TRIALS = 64` (6 bits of grinding), so the parity-binding step
+//!      `sum_i (c_i mod 2) * Delta Y_i = 0` has single-draw error `1 / |C_243| = 2^-135.60` and
+//!      post-64-trial soundness error `64 / |C_243| = 2^-129.60` (`>= 128`-bit `Standard128` budget
+//!      with `1.6` bits of margin).
+//!    - **One-time parity mask discipline:** [`prove_spine_labinius71`] and
+//!      [`SpineLaBinius71Prover::open`] consume [`SpineLaBinius71CommitState`] by value so the
+//!      commit-time `mask_raw` cannot be opened twice.
 //!    - One `Ring71` `OuterLab` proof opens `root = B * (g_t || blinders || g_m)` and proves both
 //!      the prime-by-prime CRT equations `F^{(r)} z - sum c_i t_i^{(r)} = p_r h^{(r)}` and the
 //!      blinded parity inner product `<z, beta_hat> + 2 m = P'` **without wraparound modulo `p_61`
@@ -94,6 +102,8 @@ const PHI243_SIS_GEOMETRY_SQ: (u128, u128) = (17_321, 10_000);
 /// `23` coefficients `+1` and `23` coefficients `-1` alternating on sorted support positions, so
 /// `|C_243| = C(162, 46) ~ 2^135.60`, every `c_i != c'_i` has distinct support hence
 /// `(c_i - c'_i) mod 2 != 0` in `GF(2^162)`, and `c_i(1) = 0` (zero DC bias).
+/// Accounting for `CHAL71_MAX_TRIALS = 64` (6 bits of grinding on `row_fold_nonce`), the
+/// parity-binding soundness error is `64 / C(162, 46) ~ 2^-129.60` (`> 128`-bit `Standard128`).
 pub const R243_CHAL_WEIGHT: usize = 46;
 /// Signed bit-width of each of the `162` blinded parity integers `P'_k = P_k + 2 * m_k`.
 pub const BLINDED_PARITY_BITS: usize = 34;
@@ -1635,6 +1645,8 @@ pub struct SpineLaBinius71Proof {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaBinius71Error {
     Shape,
+    /// Opening proof carries a commitment root different from the verifier's bound root.
+    RootMismatch,
     Batch(BatchError),
     RingSwitchLowCheck,
     RingSwitchFinalCheck,
@@ -2572,41 +2584,51 @@ pub fn bind_spine_labinius71(
 
 /// Discharge an arbitrary non-empty slice of `dsig-spine` [`Claim`]s against a committed
 /// [`SpineLaBinius71CommitState`] on the shared [`BinTranscript`].
+///
+/// Consumes `commit` by value (matching [`SpineLaBinius71Prover::open`]) so the commit-time
+/// one-time parity mask `mask_raw` cannot be reused across two openings.
 pub fn prove_spine_labinius71(
     params: &SpineLaBinius71Params,
     table: &Bits<'_>,
-    commit: &SpineLaBinius71CommitState,
+    commit: SpineLaBinius71CommitState,
     claims: &[Claim],
     t: &mut BinTranscript,
 ) -> Result<SpineLaBinius71Proof, LaBinius71Error> {
     if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
         return Err(LaBinius71Error::Shape);
     }
-    prove_core(params, table.words, None, false, commit, claims, t)
+    prove_core(params, table.words, None, false, &commit, claims, t)
 }
 
 /// Adversarial test helper: run the prover with explicit raw `R_243` leaf polynomials (allowing
 /// nonzero entries in coefficients `128..162`) against `commit` and `words`.
+///
+/// Consumes `commit` by value so `mask_raw` is single-use.
 pub fn prove_spine_labinius71_raw_leaves(
     params: &SpineLaBinius71Params,
     words: &[u64],
     raw_leaves: &[Vec<[i16; R243_DEG]>],
     use_raw_in_ring_switch: bool,
-    commit: &SpineLaBinius71CommitState,
+    commit: SpineLaBinius71CommitState,
     claims: &[Claim],
     t: &mut BinTranscript,
 ) -> Result<SpineLaBinius71Proof, LaBinius71Error> {
-    prove_core(params, words, Some(raw_leaves), use_raw_in_ring_switch, commit, claims, t)
+    prove_core(params, words, Some(raw_leaves), use_raw_in_ring_switch, &commit, claims, t)
 }
 
-/// Verify a [`SpineLaBinius71Proof`] discharging `claims` on the shared [`BinTranscript`].
+/// Verify a [`SpineLaBinius71Proof`] discharging `claims` against `expected_root` on the shared
+/// [`BinTranscript`].
 pub fn verify_spine_labinius71(
     params: &SpineLaBinius71Params,
+    expected_root: &AkitaCommitment,
     claims: &[Claim],
     proof: &SpineLaBinius71Proof,
     t: &mut BinTranscript,
 ) -> Result<(), LaBinius71Error> {
     params.check()?;
+    if &proof.root != expected_root {
+        return Err(LaBinius71Error::RootMismatch);
+    }
     let s = &params.shape;
     if claims.is_empty()
         || proof.root.rank() != s.kappa_root
@@ -2746,7 +2768,7 @@ impl SpineLaBinius71Prover {
     /// Discharge all collected claims into one compressed [`SpineLaBinius71Proof`].
     pub fn open(self, t: &mut BinTranscript) -> Result<SpineLaBinius71Proof, LaBinius71Error> {
         let bits = Bits { layout: &self.layout, words: &self.words };
-        prove_spine_labinius71(&self.params, &bits, &self.commit, &self.claims, t)
+        prove_spine_labinius71(&self.params, &bits, self.commit, &self.claims, t)
     }
 }
 
@@ -2754,6 +2776,7 @@ impl SpineLaBinius71Prover {
 pub struct SpineLaBinius71Verifier {
     params: SpineLaBinius71Params,
     layout: Layout,
+    root: AkitaCommitment,
     claims: Vec<Claim>,
     runs: usize,
 }
@@ -2772,7 +2795,11 @@ impl SpineLaBinius71Verifier {
         }
         t.absorb(LABEL_STATEMENT, statement);
         bind_spine_labinius71(&params, root, t)?;
-        Ok(Self { params, layout, claims: Vec::new(), runs: 0 })
+        Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
+    }
+
+    pub fn root(&self) -> &AkitaCommitment {
+        &self.root
     }
 
     /// Verify one transparent coprocessor proof and record its returned claims.
@@ -2789,9 +2816,12 @@ impl SpineLaBinius71Verifier {
         self.claims.extend(claims);
     }
 
-    /// Verify `opening` against every recorded claim.
+    /// Verify `opening` against the bound root and every recorded claim.
     pub fn finish(self, opening: &SpineLaBinius71Proof, t: &mut BinTranscript) -> Result<(), LaBinius71Error> {
-        verify_spine_labinius71(&self.params, &self.claims, opening, t)
+        if opening.root != self.root {
+            return Err(LaBinius71Error::RootMismatch);
+        }
+        verify_spine_labinius71(&self.params, &self.root, &self.claims, opening, t)
     }
 }
 

@@ -57,7 +57,7 @@ use super::sparse_gkr;
 use super::{g_pow_u64, sigma_powers};
 use super::{
     BitzParams, COORDS, K_VARS, Public, T_VARS, blind_factors, correction_weight_eval, correction_weight_from_roots,
-    data_weight, split_corr_point, split_hat_point, word_bit,
+    data_weight, split_corr_point, split_hat_point,
 };
 use crate::bitz_gkr::{self, ZkLeafClaim, lde_mask_eval};
 #[cfg(test)]
@@ -245,8 +245,8 @@ impl LdePair {
 
     fn bind(&mut self, r: BinExt) {
         if self.wr.len() > 1 {
-            bitz_gkr::fold_in_place(&mut self.wr, r);
-            bitz_gkr::fold_in_place(&mut self.rt, r);
+            bitz_gkr::fold_in_place_ct(&mut self.wr, r);
+            bitz_gkr::fold_in_place_ct(&mut self.rt, r);
         } else {
             self.wr[0] *= BinExt::ONE ^ r;
         }
@@ -303,10 +303,9 @@ impl<'a> DataPair<'a> {
         for (j, &e) in eq_j.iter().enumerate() {
             let slice = &data[j * l1_words..(j + 1) * l1_words];
             for (word_idx, &word) in slice.iter().enumerate() {
-                let mut bits = word;
-                while bits != 0 {
-                    t[64 * word_idx + bits.trailing_zeros() as usize] ^= e;
-                    bits &= bits - 1;
+                let dst = &mut t[64 * word_idx..64 * (word_idx + 1)];
+                for bit in 0..64 {
+                    dst[bit] = bitz_gkr::ct_xor_if(word >> bit, dst[bit], e);
                 }
             }
         }
@@ -346,12 +345,12 @@ impl<'a> DataPair<'a> {
 
     fn bind(&mut self, r: BinExt) {
         if self.round < self.l1 {
-            bitz_gkr::fold_in_place(&mut self.w, r);
-            bitz_gkr::fold_in_place(&mut self.t, r);
+            bitz_gkr::fold_in_place_ct(&mut self.w, r);
+            bitz_gkr::fold_in_place_ct(&mut self.t, r);
             self.r_i.push(r);
             self.round += 1;
             if self.round == self.l1 {
-                // Build tiny `t_s[0..2^(pd + 1)]` directly from packed bits of `self.data`.
+                // Build tiny `t_s[0..2^(pd + 1)]` directly from packed bits of `self.data` in constant time.
                 let n_slices = 1usize << (self.pd + 1);
                 let slice_words = 1usize << (self.log_n - 6);
                 let l1_words = 1usize << (self.l1 - 6);
@@ -368,10 +367,9 @@ impl<'a> DataPair<'a> {
                             let mut inner = BinExt::ZERO;
                             let j_words = &s_words[j * l1_words..(j + 1) * l1_words];
                             for (wi, &word) in j_words.iter().enumerate() {
-                                let mut bits = word;
-                                while bits != 0 {
-                                    inner ^= eq_ri[64 * wi + bits.trailing_zeros() as usize];
-                                    bits &= bits - 1;
+                                let eq_slice = &eq_ri[64 * wi..64 * (wi + 1)];
+                                for bit in 0..64 {
+                                    inner = bitz_gkr::ct_xor_if(word >> bit, inner, eq_slice[bit]);
                                 }
                             }
                             acc ^ (self.eq_j[j] * inner)
@@ -385,7 +383,7 @@ impl<'a> DataPair<'a> {
         } else {
             self.w[0] *= BinExt::ONE ^ r;
             if self.round < self.l1 + self.pd || self.round == self.n {
-                bitz_gkr::fold_in_place(&mut self.t, r);
+                bitz_gkr::fold_in_place_ct(&mut self.t, r);
             }
             self.round += 1;
         }
@@ -459,19 +457,16 @@ impl<'a> MaskPair<'a> {
                 half,
                 1 << 12,
                 || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
-                |(mut a0, mut a1, mut a2), j| {
-                    let b0 = word_bit(self.mask, 2 * j);
-                    let b1 = word_bit(self.mask, 2 * j + 1);
-                    if b0 {
-                        a0 ^= self.w[2 * j];
-                    }
-                    if b1 {
-                        a1 ^= self.w[2 * j + 1];
-                    }
-                    if b0 ^ b1 {
-                        a2 ^= self.w[2 * j] ^ self.w[2 * j + 1];
-                    }
-                    (a0, a1, a2)
+                |(a0, a1, a2), j| {
+                    let b0 = (self.mask[(2 * j) / 64] >> ((2 * j) % 64)) & 1;
+                    let b1 = (self.mask[(2 * j + 1) / 64] >> ((2 * j + 1) % 64)) & 1;
+                    let w0 = self.w[2 * j];
+                    let w1 = self.w[2 * j + 1];
+                    (
+                        bitz_gkr::ct_xor_if(b0, a0, w0),
+                        bitz_gkr::ct_xor_if(b1, a1, w1),
+                        bitz_gkr::ct_xor_if(b0 ^ b1, a2, w0 ^ w1),
+                    )
                 },
                 |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
             );
@@ -494,36 +489,46 @@ impl<'a> MaskPair<'a> {
             let half = self.w.len() / 2;
             let one_plus_r = BinExt::ONE ^ r;
             self.t = par::map_range(half, 1 << 12, |j| {
-                let b0 = word_bit(self.mask, 2 * j);
-                let b1 = word_bit(self.mask, 2 * j + 1);
-                match (b0, b1) {
-                    (false, false) => BinExt::ZERO,
-                    (true, false) => one_plus_r,
-                    (false, true) => r,
-                    (true, true) => BinExt::ONE,
-                }
+                let b0 = (self.mask[(2 * j) / 64] >> ((2 * j) % 64)) & 1;
+                let b1 = (self.mask[(2 * j + 1) / 64] >> ((2 * j + 1) % 64)) & 1;
+                bitz_gkr::ct_xor_if(b1, bitz_gkr::ct_xor_if(b0, BinExt::ZERO, one_plus_r), r)
             });
-            bitz_gkr::fold_in_place(&mut self.w, r);
+            bitz_gkr::fold_in_place_ct(&mut self.w, r);
             self.r_m.push(r);
             self.round = 1;
         } else if self.round < self.mvars {
-            bitz_gkr::fold_in_place(&mut self.w, r);
-            bitz_gkr::fold_in_place(&mut self.t, r);
+            bitz_gkr::fold_in_place_ct(&mut self.w, r);
+            bitz_gkr::fold_in_place_ct(&mut self.t, r);
             self.r_m.push(r);
             self.round += 1;
             if self.round == self.mvars {
                 let n_slices = 1usize << (self.mask_pad + 1);
                 let slice_words = 1usize << (self.mvars - 6);
+                let eq_rm = eq_table(&self.r_m);
                 let mut ts = vec![BinExt::ZERO; n_slices];
                 ts[0] = self.t[0];
                 for (s, slot) in ts.iter_mut().enumerate().skip(1) {
-                    *slot = mle_eval_bits(&self.mask[s * slice_words..(s + 1) * slice_words], &self.r_m);
+                    let s_words = &self.mask[s * slice_words..(s + 1) * slice_words];
+                    *slot = par::fold_range(
+                        slice_words,
+                        64,
+                        || BinExt::ZERO,
+                        |mut acc, wi| {
+                            let word = s_words[wi];
+                            let eq_slice = &eq_rm[64 * wi..64 * (wi + 1)];
+                            for bit in 0..64 {
+                                acc = bitz_gkr::ct_xor_if(word >> bit, acc, eq_slice[bit]);
+                            }
+                            acc
+                        },
+                        |a, b| a ^ b,
+                    );
                 }
                 self.t = ts;
             }
         } else {
             self.w[0] *= BinExt::ONE ^ r;
-            bitz_gkr::fold_in_place(&mut self.t, r);
+            bitz_gkr::fold_in_place_ct(&mut self.t, r);
             self.round += 1;
         }
     }

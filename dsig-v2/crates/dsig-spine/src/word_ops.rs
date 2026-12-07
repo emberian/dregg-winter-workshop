@@ -2117,6 +2117,24 @@ struct RaggedPackedRegion {
     c_words: Vec<u64>,
 }
 
+/// Build `scale * eq_table(point)` directly in `O(2^point.len())` time and memory without
+/// allocating an unscaled temporary table.
+fn scaled_eq_table(point: &[BinExt], scale: BinExt) -> Vec<BinExt> {
+    let mut out = vec![BinExt::ZERO; 1usize << point.len()];
+    out[0] = scale;
+    let mut len = 1usize;
+    for &r in point {
+        for i in 0..len {
+            let v = out[i];
+            let hi = v * r;
+            out[i] = v ^ hi;
+            out[i + len] = hi;
+        }
+        len <<= 1;
+    }
+    out
+}
+
 /// Ragged characteristic-2 outer degree-3 zerocheck prover over `GF(2^320)`:
 /// proves `sum_{x in {0,1}^W} eq(tau, x) * sum_{m < K} alpha^m * chi_m(x_{w_m..W}) * (A_m(x_{..w_m}) B_m(x_{..w_m}) + C_m(x_{..w_m})) = 0`
 /// in `O(sum_m 2^{w_m})` time and memory with zero array padding to `2^W`.
@@ -2158,14 +2176,13 @@ fn prove_ragged_outer_zerocheck(
         suf_tau0[q] = suf_tau0[q + 1] * (BinExt::ONE ^ tau[q]);
     }
 
-    // Shared `eq_table(tau)` of size `2^W`: for any `u < 2^{w_m}`, `e_tbl[u]` already equals
-    // `eq(tau[..w_m], u) * prod_{q = w_m .. W - 1} (1 + tau[q])`.
-    let e_tbl = eq_table(tau);
-
     let mut rounds = Vec::with_capacity(w_max);
     let mut challenges = Vec::with_capacity(w_max);
 
     // Round 0: bit-packed scan across all active regions (`w_m >= 6`).
+    // Each region allocates only `eq_table(&tau[..w_m]) * suf_tau0[w_m]` (`2^{w_m}` entries,
+    // dropped immediately after scanning region `m`), so peak memory is strictly `O(sum_m 2^{w_m})`
+    // and never allocates a full `2^W` table.
     let (mut s0, mut s1, mut s2, mut s3) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
     for (m, reg) in region_words.iter().enumerate() {
         assert!(reg.w_m >= BIT_VARS && reg.w_m <= w_max);
@@ -2173,6 +2190,7 @@ fn prove_ragged_outer_zerocheck(
         assert_eq!(reg.a_words.len(), words_m);
         assert_eq!(reg.b_words.len(), words_m);
         assert_eq!(reg.c_words.len(), words_m);
+        let e_m = scaled_eq_table(&tau[..reg.w_m], suf_tau0[reg.w_m]);
         let [m_s0, m_s1, m_s2, m_s3] = dsig_field::par::fold_range(
             words_m,
             256,
@@ -2193,7 +2211,7 @@ fn prove_ragged_outer_zerocheck(
                         continue;
                     }
                     let k = base_pair | p;
-                    let (e0, e1) = (e_tbl[2 * k], e_tbl[2 * k + 1]);
+                    let (e0, e1) = (e_m[2 * k], e_m[2 * k + 1]);
                     if ((a_pair & b_pair ^ c_pair) & 1) != 0 {
                         acc[0] ^= e0;
                     }
@@ -2222,14 +2240,15 @@ fn prove_ragged_outer_zerocheck(
     rounds.push(msg0);
     challenges.push(r0);
 
-    // Fold `e_tbl` once and unpack each region `m` to length `2^{w_m - 1}` (`w_m >= 6`).
+    // Unpack each region `m` to length `2^{w_m - 1}` (`w_m >= 6`), alongside its own folded
+    // `e_m = eq_table(&tau[1..w_m]) * (1 + tau[0] + r0) * suf_tau0[w_m]` (`2^{w_m - 1}` entries).
     let fold_pair_bit = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
-    let mut e = fold(&e_tbl, r0);
-    drop(e_tbl);
+    let mut eq_prefix_prod = BinExt::ONE ^ tau[0] ^ r0;
 
-    let mut active: Vec<(usize, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>)> = Vec::with_capacity(k_reg);
+    let mut active: Vec<(usize, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>)> = Vec::with_capacity(k_reg);
     for reg in region_words {
         let half_m = 1usize << (reg.w_m - 1);
+        let e_m = scaled_eq_table(&tau[1..reg.w_m], eq_prefix_prod * suf_tau0[reg.w_m]);
         let mut a = vec![BinExt::ZERO; half_m];
         let mut b = vec![BinExt::ZERO; half_m];
         let mut c = vec![BinExt::ZERO; half_m];
@@ -2245,11 +2264,10 @@ fn prove_ragged_outer_zerocheck(
                 c[base | p] = fold_pair_bit[((cw >> sh) & 3) as usize];
             }
         }
-        active.push((reg.w_m, a, b, c));
+        active.push((reg.w_m, e_m, a, b, c));
     }
 
     let mut finals = vec![[BinExt::ZERO; 3]; k_reg];
-    let mut eq_prefix_prod = BinExt::ONE ^ tau[0] ^ r0;
     let mut finished_pref = BinExt::ZERO;
 
     for round_idx in 1..w_max {
@@ -2267,7 +2285,7 @@ fn prove_ragged_outer_zerocheck(
             )
         };
 
-        for (m, (_, a, b, c)) in active.iter().enumerate() {
+        for (m, (_, e_m, a, b, c)) in active.iter().enumerate() {
             if a.is_empty() {
                 continue;
             }
@@ -2279,7 +2297,7 @@ fn prove_ragged_outer_zerocheck(
                 1024,
                 || [BinExt::ZERO; 4],
                 |mut acc, k| {
-                    let (e0, e1) = (e[2 * k], e[2 * k + 1]);
+                    let (e0, e1) = (e_m[2 * k], e_m[2 * k + 1]);
                     let (a0, a1) = (a[2 * k], a[2 * k + 1]);
                     let (b0, b1) = (b[2 * k], b[2 * k + 1]);
                     let (c0, c1) = (c[2 * k], c[2 * k + 1]);
@@ -2321,10 +2339,7 @@ fn prove_ragged_outer_zerocheck(
         }
         eq_prefix_prod *= eq_step;
 
-        if round_idx + 1 < w_max {
-            e = fold(&e, r);
-        }
-        for (m, (w_m, a, b, c)) in active.iter_mut().enumerate() {
+        for (m, (w_m, e_m, a, b, c)) in active.iter_mut().enumerate() {
             if a.is_empty() {
                 continue;
             }
@@ -2334,11 +2349,14 @@ fn prove_ragged_outer_zerocheck(
             if round_idx + 1 == *w_m {
                 let fin = [a[0], b[0], c[0]];
                 finals[m] = fin;
+                *e_m = Vec::new();
                 *a = Vec::new();
                 *b = Vec::new();
                 *c = Vec::new();
                 let q_m = (fin[0] * fin[1]) ^ fin[2];
                 finished_pref ^= alpha_pow[m] * q_m * eq_prefix_prod;
+            } else {
+                *e_m = fold(e_m, r);
             }
         }
     }
@@ -3592,5 +3610,52 @@ mod tests {
                 "1-bit tamper in region {reg_idx} (lane {bad_lane}) must fail ragged outer zerocheck"
             );
         }
+    }
+
+    #[test]
+    fn ragged_outer_zerocheck_large_w_max_uses_per_region_eq_memory() {
+        // `w_max = 26` with tiny regions `w_0 = 6, w_1 = 8`: a full `2^26` `eq_table` would require
+        // 2.68 GB RAM, whereas per-region scaled `eq_table(&tau[..w_m])` uses < 20 KB and < 5 ms.
+        let w_max = 26usize;
+        let mut rng = XofRng::from_seed([0x66; 32]);
+        let mut tp = BinTranscript::new(b"test-ragged-oom-guard");
+        let tau = tp.challenge_exts(w_max);
+        let alpha = tp.challenge_ext();
+        let alpha_pow = vec![BinExt::ONE, alpha];
+
+        let a0 = vec![rng.next_u64()];
+        let b0 = vec![rng.next_u64()];
+        let c0 = vec![a0[0] & b0[0]];
+
+        let a1: Vec<u64> = (0..4).map(|_| rng.next_u64()).collect();
+        let b1: Vec<u64> = (0..4).map(|_| rng.next_u64()).collect();
+        let c1: Vec<u64> = a1.iter().zip(&b1).map(|(&x, &y)| x & y).collect();
+
+        let regions = vec![
+            RaggedPackedRegion { w_m: 6, a_words: a0.clone(), b_words: b0.clone(), c_words: c0.clone() },
+            RaggedPackedRegion { w_m: 8, a_words: a1.clone(), b_words: b1.clone(), c_words: c1.clone() },
+        ];
+        let t0 = std::time::Instant::now();
+        let (rounds, r_out, finals) =
+            prove_ragged_outer_zerocheck(w_max, &tau, &alpha_pow, regions, LABEL_RAGGED_OUTER, &mut tp);
+        let dt = t0.elapsed();
+        assert!(dt.as_millis() < 200, "skewed w_max=26 ragged outer zerocheck took {dt:?}");
+
+        let mut tv = BinTranscript::new(b"test-ragged-oom-guard");
+        let tau_v = tv.challenge_exts(w_max);
+        let alpha_v = tv.challenge_ext();
+        assert_eq!(tau_v, tau);
+        let (r_v, f_outer) =
+            verify_rounds(tv.inner_mut(), LABEL_RAGGED_OUTER, BinExt::ZERO, &rounds, w_max, 3).unwrap();
+        assert_eq!(r_v, r_out);
+        assert_eq!(finals[0], [mle_eval_bits(&a0, &r_v[..6]), mle_eval_bits(&b0, &r_v[..6]), mle_eval_bits(&c0, &r_v[..6])]);
+        assert_eq!(finals[1], [mle_eval_bits(&a1, &r_v[..8]), mle_eval_bits(&b1, &r_v[..8]), mle_eval_bits(&c1, &r_v[..8])]);
+
+        let chi0 = r_v[6..].iter().fold(BinExt::ONE, |acc, &x| acc * (BinExt::ONE ^ x));
+        let chi1 = r_v[8..].iter().fold(BinExt::ONE, |acc, &x| acc * (BinExt::ONE ^ x));
+        let q0 = (finals[0][0] * finals[0][1]) ^ finals[0][2];
+        let q1 = (finals[1][0] * finals[1][1]) ^ finals[1][2];
+        let expected = eq_eval(&tau_v, &r_v) * ((chi0 * q0) ^ (alpha_v * chi1 * q1));
+        assert_eq!(f_outer, expected);
     }
 }

@@ -19,16 +19,22 @@ recursive IVC:
      evalSlot c = 0` together with `∀ t ∈ [320, 512), c t = false` uniquely determines all 512
      bits of `c`.
 
-2. **Frobenius Automorphism `GF(2)`-Linearity, Rank-1 Basis Tensor Factorization, and Combined
-   Zero-Check + Folded `(γ^3)` Tail Soundness (`tildeBetaFrob_eq_rank1_product`):**
+2. **Frobenius Automorphism `GF(2)`-Linearity, `X^(2^64) = X`, Rank-1 Basis Tensor Factorization,
+   and End-to-End CSR + Outer/Inner Sumcheck Soundness:**
    - Proves `GF(2)`-linearity of squaring `sq` and iterated Frobenius `frob f x = x^(2^f)` over
      any characteristic-2 `LawfulCommRing` (`frob_sumFinR_char2`) and concretely on `BinExt320`.
-   - Proves the exact rank-1 inner transpose identity `tildeBetaFrob_eq_rank1_product`:
-     `∑_{k : Fin 8} ∑_{j : Fin 64} eq3(ρ_hi, k) * eq6(ρ_lo, j) * beta(k, j)^(2^f)`
-     `= (∑_{k : Fin 5} eq3(ρ_hi, k) * (Y^(2^f))^k) * ∏_{u : Fin 6} ((1 + ρ_lo u) + ρ_lo u * (X^(2^f))^(2^u))`.
-   - Proves the combined round-by-round Schwartz–Zippel soundness bound
-     (`binExtMul_outer_zerocheck_and_tail_sound` / `binExtMul_outer_zerocheck_and_tail_sound_binExt320`)
-     for the outer `m`-round degree-3 zero-check sumcheck + folded `(γ^3)` tail-zeroing check.
+   - Proves `gf2_64_frob64_id : ∀ x : GF2_64, npow x (2 ^ 64) = x` (`X^(2^64) = X`), justifying
+     the `(f + u) % 64` Frobenius index wrap (`tildeBetaFrob_eq_rank1_product_mod64`).
+   - Connects concrete CSR `BinExtSystem` affine forms (`evalLin`, proved via `frob_evalSlot`) to
+     the prover's `(9 + s)`-variable inner sumcheck weight table `stepWeightTab`
+     (`innerCubeSum_eq_folded_target`) and proves that the verifier's closed-form rank-1 + tail
+     weight `evalStepWeight` equals `mle (stepWeightTab ...) ρ`
+     (`mle_stepWeightTab_eq_evalStepWeight`).
+   - Aligns the challenge draw order with `binext_mul.rs` (`tau_i → r_i → finals → γ → tau_tail → ρ`,
+     with `γ` drawn before `tau_tail`) and proves end-to-end round-by-round soundness
+     `binExtMul_end_to_end_sound_binExt320` including the `(9 + s)`-round degree-2 inner sumcheck
+     error `2 * (9 + s) / 2^320` for a total error of `(4 * m + 3 * s + 29) / 2^320` down to the
+     final PCS claim `mle (slotBits slots) ρ`.
 
 3. **Flat Block-Wide Linear `SpineStep` IVC + SIMD Batch Soundness
    (`flatSpineStep_implies_chained_steps`, `missing_stepVk_pin_allows_rogue_history`,
@@ -890,11 +896,93 @@ theorem tildeBetaFrob_frob_eq_rank1_product
   simp only [frob_eq_pow_binExt320]
   exact tildeBetaFrob_eq_rank1_product rho_lo rho_hi f
 
-/-! ### Combined Outer `m`-Round Degree-3 Zero-Check + Folded `(γ^3)` Tail-Zeroing Soundness -/
+/-! ### Base-Field Frobenius Periodicity (`X^(2^64) = X`) & `(f + u) % 64` Index Wrap -/
+
+/-- **Fermat's Little Theorem on `GF2_64` (`gf2_64_frob64_id`).**
+Every element `x ∈ GF(2^64)` satisfies `x^(2^64) = x`, justifying the `(f + u) & 63` wrap on
+base-field Frobenius table lookups. -/
+theorem gf2_64_frob64_id : ∀ x : GF2_64, npow x (2 ^ 64) = x := fun x => by
+  rw [← GF2_64.length_elems]
+  exact fermat GF2_64.elems GF2_64.nodup_elems GF2_64.mem_elems x
+
+theorem frob_add {R : Type} [CommRingOps R] (m n : Nat) (x : R) :
+    frob (m + n) x = frob n (frob m x) := by
+  unfold frob
+  exact (BinExt320.sqIter_add x m n).symm
+
+theorem gf2_64_frob64 (x : GF2_64) : frob 64 x = x := by
+  rw [frob_eq_npow]
+  exact gf2_64_frob64_id x
+
+theorem gf2_64_frob_mul64 (x : GF2_64) : ∀ q : Nat, frob (64 * q) x = x
+  | 0 => rfl
+  | q + 1 => by
+    rw [Nat.mul_succ, frob_add, gf2_64_frob_mul64 x q, gf2_64_frob64]
+
+theorem gf2_64_frob_mod64 (x : GF2_64) (e : Nat) : frob e x = frob (e % 64) x := by
+  calc frob e x
+    _ = frob (64 * (e / 64) + e % 64) x := by rw [Nat.div_add_mod]
+    _ = frob (e % 64) (frob (64 * (e / 64)) x) := frob_add (64 * (e / 64)) (e % 64) x
+    _ = frob (e % 64) x := by rw [gf2_64_frob_mul64]
+
+theorem binExt320_X_frob_mod64 (e : Nat) : frob e X = frob (e % 64) X := by
+  rw [← embGF64_X, frob_eq_pow_binExt320, frob_eq_pow_binExt320,
+    ← embGF64_npow, ← embGF64_npow, ← frob_eq_npow, ← frob_eq_npow,
+    gf2_64_frob_mod64]
+
+theorem binExt320_X_frob_pow2_eq_mod64 (f u : Nat) :
+    (X ^ (2 ^ f)) ^ (2 ^ u) = X ^ (2 ^ ((f + u) % 64)) := by
+  rw [← frob_eq_pow_binExt320, ← frob_eq_pow_binExt320, ← frob_add,
+    binExt320_X_frob_mod64, frob_eq_pow_binExt320]
+
+/-- **Rank-1 Basis Tensor Factorization with `(f + u) % 64` Wrap (`tildeBetaFrob_eq_rank1_product_mod64`).**
+Matches `binext_mul.rs::tilde_beta_frob_with_eq_k5` directly, where `(X^(2^f))^(2^u)` is read
+from the 64-entry table `x_frob[(f + u) & 63]`. -/
+theorem tildeBetaFrob_eq_rank1_product_mod64
+    (rho_lo : Fin 6 → BinExt320) (rho_hi : Fin 3 → BinExt320) (f : Nat) :
+    sumFin 8 (fun k =>
+      sumFin 64 (fun j =>
+        eq3 rho_hi k * eq6 rho_lo j * (beta k j) ^ (2 ^ f))) =
+    (sumFin 5 (fun k => eq3 rho_hi ⟨k.val, by omega⟩ * (Y ^ (2 ^ f)) ^ k.val)) *
+      prodFin 6 (fun u => (1 + rho_lo u) + rho_lo u * X ^ (2 ^ ((f + u.val) % 64))) := by
+  rw [tildeBetaFrob_eq_rank1_product]
+  congr 1
+  apply prodFinR_congr
+  intro u
+  rw [binExt320_X_frob_pow2_eq_mod64]
+
+/-! ### Concrete CSR `BinExtSystem`, Inner Transpose Equivalence & End-to-End Soundness -/
 
 section CombinedSoundness
 
 open Dsig.Piop.Twist
+
+/-- Degree-2 univariate polynomial `d₀ + d₁·γ + d₂·γ²` in `UniPoly R`. -/
+def gammaQuadPoly {R : Type} (d₀ d₁ d₂ : R) : UniPoly R :=
+  ⟨[d₀, d₁, d₂]⟩
+
+theorem gammaQuadPoly_eval {R : Type} [LawfulCommRing R] (d₀ d₁ d₂ γ : R) :
+    (gammaQuadPoly d₀ d₁ d₂).eval γ =
+      CommRingOps.add d₀
+        (CommRingOps.add (CommRingOps.mul γ d₁) (CommRingOps.mul (npow γ 2) d₂)) := by
+  simp only [gammaQuadPoly, UniPoly.eval, UniPoly.evalCoeffs, npow,
+    LawfulCommRing.mul_zero, LawfulCommRing.add_zero, LawfulCommRing.mul_one,
+    LawfulCommRing.left_distrib, LawfulCommRing.mul_assoc]
+
+/-- **Degree-2 `γ`-Folding Soundness (`gammaQuadPoly_roots_le_two`).**
+When `γ` is drawn before `tau_tail`, if any outer claim defect `(d₀, d₁, d₂)` is nonzero, at most
+`2` challenges `γ ∈ S` satisfy `d₀ + γ·d₁ + γ²·d₂ = 0`. -/
+theorem gammaQuadPoly_roots_le_two {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+    (S : List R) (hS : S.Nodup) (d₀ d₁ d₂ : R)
+    (hnz : d₀ ≠ CommRingOps.zero ∨ d₁ ≠ CommRingOps.zero ∨ d₂ ≠ CommRingOps.zero) :
+    (S.filter fun γ => decide ((gammaQuadPoly d₀ d₁ d₂).eval γ = CommRingOps.zero)).length ≤ 2 := by
+  have hlen : (gammaQuadPoly d₀ d₁ d₂).coeffs.length ≤ 2 + 1 := by simp [gammaQuadPoly]
+  have hex : ∃ c ∈ (gammaQuadPoly d₀ d₁ d₂).coeffs, c ≠ CommRingOps.zero := by
+    rcases hnz with h0 | h1 | h2
+    · exact ⟨d₀, by simp [gammaQuadPoly], h0⟩
+    · exact ⟨d₁, by simp [gammaQuadPoly], h1⟩
+    · exact ⟨d₂, by simp [gammaQuadPoly], h2⟩
+  exact schwartzZippel_roots_le_deg 2 (gammaQuadPoly d₀ d₁ d₂) S hS hlen hex
 
 /-- Degree-3 univariate folding polynomial `d₀ + d₁·γ + d₂·γ² + d₃·γ³` in `UniPoly R`. -/
 def gammaFoldPoly {R : Type} (d₀ d₁ d₂ d₃ : R) : UniPoly R :=
@@ -911,9 +999,8 @@ theorem gammaFoldPoly_eval {R : Type} [LawfulCommRing R] (d₀ d₁ d₂ d₃ γ
     LawfulCommRing.left_distrib, LawfulCommRing.mul_assoc]
 
 /-- **Degree-3 `(γ^3)` Folding Soundness (`gammaFoldPoly_roots_le_three`).**
-Over any `LawfulIntegralDomain R`, if any of `(d₀, d₁, d₂, d₃)` is non-zero (in particular if
-either one of the three outer claim defects `d₀, d₁, d₂` or the `γ^3`-weighted tail-zeroing defect
-`d₃` is non-zero), at most `3` challenges `γ ∈ S` cancel the folded linear combination. -/
+Over any `LawfulIntegralDomain R`, if any of `(d₀, d₁, d₂, d₃)` is non-zero, at most `3`
+challenges `γ ∈ S` cancel the folded linear combination. -/
 theorem gammaFoldPoly_roots_le_three {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
     (S : List R) (hS : S.Nodup) (d₀ d₁ d₂ d₃ : R)
     (hnz : d₀ ≠ CommRingOps.zero ∨ d₁ ≠ CommRingOps.zero ∨
@@ -1021,119 +1108,1010 @@ private theorem outerMulTerms_evalMle {R : Type} [LawfulCommRing R]
   rw [LawfulCommRing.neg_mul, LawfulCommRing.one_mul, ← LawfulCommRing.mul_neg,
     ← LawfulCommRing.left_distrib, ← LawfulCommRing.sub_eq_add_neg]
 
-/-- Verifier acceptance predicate for `BinExtMulCo`'s outer `m`-round degree-3 zero-check sumcheck
-followed by `(1, γ, γ², γ³)` folding of `(va, vb, vc)` and the `(9 + s)`-variable tail-zeroing
-check over `R`, on challenge tuple `rs` of length `2 * m + (9 + s) + 1`:
-- `tau_i = rs.take m` (`m` outer zero-check challenges),
-- `r_i = (rs.drop m).take m` (`m` outer degree-3 sumcheck challenges),
-- `tau_tail = (rs.drop (2 * m)).take (9 + s)` (`9 + s` tail-zeroing challenges),
-- `γ = (rs.drop (2 * m + (9 + s))).headD 0` (`1` degree-3 folding challenge). -/
-def binExtMulProtocolAccepts {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
-    (m s : Nat) (A B C : Nat → R) (slots : Nat → Fin 512 → Bool)
-    (P_outer : List R → List R → UniPoly R)
-    (P_finals : List R → List R → (R × R × R))
-    (rs : List R) : Bool :=
+/-! #### Concrete CSR `BinExtSystem` & Exact Inner Transpose Identities -/
+
+/-- A single CSR Frobenius term `(slot, frob)` matching `binext_mul.rs::PackedBinExtTerm`. -/
+structure BinExtTerm where
+  slot : Nat
+  frob : Nat
+  deriving DecidableEq, Repr
+
+/-- An affine form `constVal + ∑_{t ∈ terms} X_{t.slot}^(2^{t.frob})` matching `BinExtLin`. -/
+structure BinExtLin where
+  constVal : BinExt320
+  terms : List BinExtTerm
+
+/-- One multiplication constraint row `A(X) * B(X) + C(X) = 0` of a CSR `BinExtSystem`. -/
+structure BinExtRow where
+  a : BinExtLin
+  b : BinExtLin
+  c : BinExtLin
+
+/-- Validity of a CSR `BinExtSystem` on `2^m` rows and `2^s` slots: every term's slot index lies
+in `[0, 2^s)`. -/
+def BinExtSystemValid (rows : Nat → BinExtRow) (m s : Nat) : Prop :=
+  ∀ i < 2 ^ m,
+    (∀ t ∈ (rows i).a.terms, t.slot < 2 ^ s) ∧
+    (∀ t ∈ (rows i).b.terms, t.slot < 2 ^ s) ∧
+    (∀ t ∈ (rows i).c.terms, t.slot < 2 ^ s)
+
+/-- Sum of Frobenius-applied slot evaluations `∑_{t ∈ ts} frob t.frob (evalSlot (slots t.slot))`. -/
+def evalLinTerms (slots : Nat → Fin 512 → Bool) : List BinExtTerm → BinExt320
+  | [] => 0
+  | t :: ts => frob t.frob (evalSlot (slots t.slot)) + evalLinTerms slots ts
+
+/-- Evaluate a CSR affine form `BinExtLin` on committed 512-bit slots `slots`. -/
+def evalLin (slots : Nat → Fin 512 → Bool) (lin : BinExtLin) : BinExt320 :=
+  lin.constVal + evalLinTerms slots lin.terms
+
+/-- Concrete CSR row evaluations `A_i(slots)`, `B_i(slots)`, `C_i(slots)`. -/
+def sysA (rows : Nat → BinExtRow) (slots : Nat → Fin 512 → Bool) (i : Nat) : BinExt320 :=
+  evalLin slots (rows i).a
+
+def sysB (rows : Nat → BinExtRow) (slots : Nat → Fin 512 → Bool) (i : Nat) : BinExt320 :=
+  evalLin slots (rows i).b
+
+def sysC (rows : Nat → BinExtRow) (slots : Nat → Fin 512 → Bool) (i : Nat) : BinExt320 :=
+  evalLin slots (rows i).c
+
+/-- Committed `(9 + s)`-variable bit table `m_seg(idx)` (`idx = b + 512 * slot`). -/
+def slotBits (slots : Nat → Fin 512 → Bool) (idx : Nat) : BinExt320 :=
+  bitVal (slots (idx / 512) ⟨idx % 512, Nat.mod_lt _ (by omega)⟩)
+
+/-- Verifier's constant sum `∑_{i < 2^m} eq(r_i, i) * (ca_i + γ·cb_i + γ²·cc_i)` matching
+`binext_mul.rs::compute_const_sum`. -/
+def constSum (rows : Nat → BinExtRow) (m : Nat) (r_i : List BinExt320) (γ : BinExt320) : BinExt320 :=
+  sumTo (fun i =>
+    eqTab r_i i * ((rows i).a.constVal + γ * (rows i).b.constVal + γ ^ 2 * (rows i).c.constVal)) (2 ^ m)
+
+/-- Bit-level Frobenius transpose weights for one CSR linear form `terms` at flat index
+`idx = b + 512 * slot`. -/
+def linWeightTab (terms : List BinExtTerm) (idx : Nat) : BinExt320 :=
+  match terms with
+  | [] => 0
+  | t :: ts =>
+    (if idx / 512 = t.slot then frob t.frob (slotBasis ⟨idx % 512, Nat.mod_lt _ (by omega)⟩) else 0) +
+      linWeightTab ts idx
+
+/-- Algebraic row-folded weight table on `2^(9 + s)` bits matching `accumulate_step_weights`. -/
+def rowWeightTab (rows : Nat → BinExtRow) (m : Nat) (r_i : List BinExt320) (γ : BinExt320)
+    (idx : Nat) : BinExt320 :=
+  sumTo (fun i =>
+    eqTab r_i i *
+      (linWeightTab (rows i).a.terms idx +
+        γ * linWeightTab (rows i).b.terms idx +
+        γ ^ 2 * linWeightTab (rows i).c.terms idx)) (2 ^ m)
+
+/-- Canonical tail-zeroing weight table `γ^3 * eq(tau_tail, idx) * tailMask512 idx`. -/
+def tailWeightTab (tau_tail : List BinExt320) (γ : BinExt320) (idx : Nat) : BinExt320 :=
+  γ ^ 3 * eqTab tau_tail idx * tailMask512 idx
+
+/-- Full `(9 + s)`-variable inner sumcheck weight table `W_step(idx)` matching
+`binext_mul.rs::accumulate_step_weights`. -/
+def stepWeightTab (rows : Nat → BinExtRow) (m : Nat) (r_i : List BinExt320)
+    (γ : BinExt320) (tau_tail : List BinExt320) (idx : Nat) : BinExt320 :=
+  rowWeightTab rows m r_i γ idx + tailWeightTab tau_tail γ idx
+
+/-- Characteristic-2 `eq_eval(a, b) = ∏_u (1 + a_u + b_u)` matching `dsig_binfield::poly::eq_eval`. -/
+def eqEvalChar2 : List BinExt320 → List BinExt320 → BinExt320
+  | [], [] => 1
+  | a :: as, b :: bs => (1 + a + b) * eqEvalChar2 as bs
+  | _, _ => 1
+
+/-- Closed-form rank-1 `tilde_beta_frob(f, rho_bit)` with `(f + u) % 64` wrap, matching
+`binext_mul.rs::tilde_beta_frob_with_eq_k5`. -/
+def rank1BetaFrob (rho_bit : List BinExt320) (f : Nat) : BinExt320 :=
+  let rho_lo : Fin 6 → BinExt320 := fun u => rho_bit.getD u.val 0
+  let rho_hi : Fin 3 → BinExt320 := fun u => rho_bit.getD (6 + u.val) 0
+  (sumFin 5 (fun k => eq3 rho_hi ⟨k.val, by omega⟩ * (Y ^ (2 ^ f)) ^ k.val)) *
+    prodFin 6 (fun u => (1 + rho_lo u) + rho_lo u * X ^ (2 ^ ((f + u.val) % 64)))
+
+/-- Verifier's per-side closed-form algebraic weight `∑_{t ∈ terms} eq(rho_slot, t.slot) * rank1BetaFrob(rho_bit, t.frob)`. -/
+def evalLinWeight (terms : List BinExtTerm) (rho_bit rho_slot : List BinExt320) : BinExt320 :=
+  match terms with
+  | [] => 0
+  | t :: ts => eqTab rho_slot t.slot * rank1BetaFrob rho_bit t.frob + evalLinWeight ts rho_bit rho_slot
+
+/-- Verifier's `O(slot_vars)` closed-form tail weight matching `binext_mul.rs:912-916`. -/
+def evalTailWeight (tau_tail rho : List BinExt320) (γ : BinExt320) : BinExt320 :=
+  let low6_dot := eqEvalChar2 (tau_tail.take 6) (rho.take 6)
+  let tau_k := (tau_tail.drop 6).take 3
+  let rho_k := (rho.drop 6).take 3
+  let high3_dot :=
+    eqTab tau_k 5 * eqTab rho_k 5 +
+    eqTab tau_k 6 * eqTab rho_k 6 +
+    eqTab tau_k 7 * eqTab rho_k 7
+  let slot_dot := eqEvalChar2 (tau_tail.drop 9) (rho.drop 9)
+  γ ^ 3 * slot_dot * low6_dot * high3_dot
+
+/-- Verifier's analytical inner sumcheck weight `eval_step_weight` matching `binext_mul.rs::eval_step_weight`. -/
+def evalStepWeight (rows : Nat → BinExtRow) (m : Nat) (r_i : List BinExt320)
+    (γ : BinExt320) (tau_tail rho : List BinExt320) : BinExt320 :=
+  let rho_bit := rho.take 9
+  let rho_slot := rho.drop 9
+  let alg := sumTo (fun i =>
+    eqTab r_i i *
+      (evalLinWeight (rows i).a.terms rho_bit rho_slot +
+        γ * evalLinWeight (rows i).b.terms rho_bit rho_slot +
+        γ ^ 2 * evalLinWeight (rows i).c.terms rho_bit rho_slot)) (2 ^ m)
+  alg + evalTailWeight tau_tail rho γ
+
+/-- Inner `(9 + s)`-round degree-2 sumcheck summand `stepWeightTab(idx) * slotBits(idx)`. -/
+def innerMulTerms (rows : Nat → BinExtRow) (m : Nat) (r_i : List BinExt320)
+    (γ : BinExt320) (tau_tail : List BinExt320) (slots : Nat → Fin 512 → Bool) :
+    List (Term BinExt320) :=
+  [(CommRingOps.one, [Factor.full (stepWeightTab rows m r_i γ tau_tail), Factor.full (slotBits slots)])]
+
+private theorem innerMulTerms_valid (rows : Nat → BinExtRow) (m : Nat) (r_i : List BinExt320)
+    (γ : BinExt320) (tau_tail : List BinExt320) (slots : Nat → Fin 512 → Bool) :
+    TermsValid (innerMulTerms rows m r_i γ tau_tail slots) := by
+  intro t ht f hf
+  simp only [innerMulTerms, List.mem_cons, List.not_mem_nil, or_false] at ht
+  subst ht
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
+  rcases hf with rfl | rfl <;> exact Factor.full_valid _
+
+private theorem innerMulTerms_deg_le_two (rows : Nat → BinExtRow) (m : Nat) (r_i : List BinExt320)
+    (γ : BinExt320) (tau_tail : List BinExt320) (slots : Nat → Fin 512 → Bool) :
+    ∀ t ∈ innerMulTerms rows m r_i γ tau_tail slots, ∀ i, termDeg t i ≤ 2 := by
+  intro t ht i
+  simp only [innerMulTerms, List.mem_cons, List.not_mem_nil, or_false] at ht
+  subst ht
+  simp [termDeg, Factor.full]
+
+private theorem innerMulTerms_evalMle (rows : Nat → BinExtRow) (m : Nat) (r_i : List BinExt320)
+    (γ : BinExt320) (tau_tail rho : List BinExt320) (slots : Nat → Fin 512 → Bool) :
+    evalMle (innerMulTerms rows m r_i γ tau_tail slots) rho =
+      mle (stepWeightTab rows m r_i γ tau_tail) rho * mle (slotBits slots) rho := by
+  simp only [innerMulTerms, evalMle, prodMle, Factor.full,
+    LawfulCommRing.mul_one, LawfulCommRing.one_mul, LawfulCommRing.add_zero]
+  rfl
+
+private theorem binExt_sub_eq_add (a b : BinExt320) : CommRingOps.sub a b = a + b := by
+  rw [LawfulCommRing.sub_eq_add_neg, binExt_neg_eq]
+  rfl
+
+private theorem binExt_add_self_ext (a : BinExt320) : a + a = 0 :=
+  binExt_add_self a
+
+private theorem sumTo_add_ext (f g : Nat → BinExt320) (n : Nat) :
+    sumTo (fun i => f i + g i) n = sumTo f n + sumTo g n :=
+  sumTo_add f g n
+
+private theorem sum_eq_mul_eq_mle_ext (rs : List BinExt320) (f : Nat → BinExt320) :
+    sumTo (fun x => eqTab rs x * f x) (2 ^ rs.length) = mle f rs :=
+  sum_eq_mul_eq_mle rs f
+
+private theorem mul_left_comm_ext (a b c : BinExt320) : a * b * c = b * (a * c) := by grind
+
+private theorem eqBits_congr_len {d₁ d₂ : Nat} (hd : d₁ = d₂)
+    (f : Fin d₁ → BinExt320) (g : Fin d₂ → BinExt320)
+    (hfg : ∀ u : Fin d₁, f u = g ⟨u.val, hd ▸ u.isLt⟩) (x : Nat) :
+    eqBits d₁ f x = eqBits d₂ g x := by
+  subst hd
+  unfold eqBits
+  exact prodFinR_congr (fun u => by rw [hfg u])
+
+private theorem char2_folded_defect_eq_zero (fa fb fc ma mb mc cs γ mt : BinExt320)
+    (h : fa + γ * fb + γ ^ 2 * fc + cs = (ma + γ * mb + γ ^ 2 * mc) + cs + γ ^ 3 * mt) :
+    ((fa + ma) + γ * (fb + mb) + γ ^ 2 * (fc + mc)) + γ ^ 3 * mt = 0 := by
+  have hsum : (fa + γ * fb + γ ^ 2 * fc + cs) + ((ma + γ * mb + γ ^ 2 * mc) + cs + γ ^ 3 * mt) = 0 := by
+    rw [h]; exact binExt_add_self_ext _
+  have hcs : cs + cs = 0 := binExt_add_self_ext cs
+  grind
+
+private theorem sumTo_eq_sumE_ext (f : Nat → BinExt320) : ∀ n, sumTo f n = sumE n f
+  | 0 => rfl
+  | n + 1 => by
+    change sumTo f n + f n = sumE n f + f n
+    rw [sumTo_eq_sumE_ext f n]
+
+private theorem sumTo_mul_left_ext (c : BinExt320) (f : Nat → BinExt320) :
+    ∀ n, sumTo (fun i => c * f i) n = c * sumTo f n
+  | 0 => by change (0 : BinExt320) = c * 0; grind
+  | n + 1 => by
+    change sumTo (fun i => c * f i) n + c * f n = c * (sumTo f n + f n)
+    rw [sumTo_mul_left_ext c f n]; grind
+
+private theorem sumTo_mul_right_ext (f : Nat → BinExt320) (c : BinExt320) :
+    ∀ n, sumTo (fun i => f i * c) n = sumTo f n * c
+  | 0 => by change (0 : BinExt320) = 0 * c; grind
+  | n + 1 => by
+    change sumTo (fun i => f i * c) n + f n * c = (sumTo f n + f n) * c
+    rw [sumTo_mul_right_ext f c n]; grind
+
+private theorem sumTo_comm_ext (f : Nat → Nat → BinExt320) (a : Nat) :
+    ∀ b, sumTo (fun i => sumTo (fun j => f i j) b) a =
+      sumTo (fun j => sumTo (fun i => f i j) a) b
+  | 0 => by
+    change sumTo (fun _ => (0 : BinExt320)) a = 0
+    exact sumTo_eq_zero a (fun _ _ => rfl)
+  | b + 1 => by
+    have h1 : sumTo (fun i => sumTo (fun j => f i j) (b + 1)) a =
+        sumTo (fun i => sumTo (fun j => f i j) b) a + sumTo (fun i => f i b) a := by
+      exact sumTo_add (fun i => sumTo (fun j => f i j) b) (fun i => f i b) a
+    change sumTo (fun i => sumTo (fun j => f i j) (b + 1)) a =
+      sumTo (fun j => sumTo (fun i => f i j) a) b + sumTo (fun i => f i b) a
+    rw [h1, sumTo_comm_ext f a b]
+
+private theorem sumTo_add_len_ext (f : Nat → BinExt320) (a : Nat) :
+    ∀ k, sumTo f (a + k) = sumTo f a + sumTo (fun j => f (a + j)) k
+  | 0 => by change sumTo f a = sumTo f a + 0; grind
+  | k + 1 => by
+    rw [Nat.add_succ]
+    change sumTo f (a + k) + f (a + k) = sumTo f a + (sumTo (fun j => f (a + j)) k + f (a + k))
+    rw [sumTo_add_len_ext f a k]; grind
+
+private theorem sumTo_mul_split_ext (f : Nat → BinExt320) (stride : Nat) :
+    ∀ n, sumTo f (stride * n) = sumTo (fun q => sumTo (fun r => f (r + stride * q)) stride) n
+  | 0 => rfl
+  | n + 1 => by
+    rw [Nat.mul_succ, sumTo_add_len_ext, sumTo_mul_split_ext f stride n]
+    change sumTo (fun q => sumTo (fun r => f (r + stride * q)) stride) n +
+        sumTo (fun j => f (stride * n + j)) stride =
+      sumTo (fun q => sumTo (fun r => f (r + stride * q)) stride) n +
+        sumTo (fun r => f (r + stride * n)) stride
+    congr 1
+    apply sumTo_congr
+    intro r _
+    rw [Nat.add_comm]
+
+private theorem sumTo_ite_eq_single_ext (n k : Nat) (hk : k < n) (g : Nat → BinExt320) :
+    sumTo (fun q => if q = k then g q else 0) n = g k := by
+  induction n with
+  | zero => omega
+  | succ n ih =>
+    change sumTo (fun q => if q = k then g q else 0) n + (if n = k then g n else 0) = g k
+    by_cases hnk : n = k
+    · subst hnk
+      have hzero : sumTo (fun q => if q = n then g q else 0) n = 0 :=
+        sumTo_eq_zero n (fun i hi => by rw [ite_eq_right (by omega)]; rfl)
+      rw [hzero, ite_eq_left rfl]; grind
+    · have hlt : k < n := by omega
+      rw [ite_eq_right hnk, ih hlt]; grind
+
+private theorem prodFinR_succ_left {R : Type} [LawfulCommRing R] :
+    ∀ (d : Nat) (f : Fin (d + 1) → R),
+      prodFinR (d + 1) f =
+        CommRingOps.mul (f ⟨0, Nat.zero_lt_succ d⟩)
+          (prodFinR d (fun u => f ⟨u.val + 1, Nat.succ_lt_succ u.isLt⟩))
+  | 0, f => by
+    simp only [prodFinR]
+    rw [LawfulCommRing.one_mul, LawfulCommRing.mul_one]
+  | d + 1, f => by
+    change CommRingOps.mul
+        (prodFinR (d + 1) (fun i => f ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩))
+        (f ⟨d + 1, Nat.lt_succ_self (d + 1)⟩) =
+      CommRingOps.mul (f ⟨0, Nat.zero_lt_succ (d + 1)⟩)
+        (CommRingOps.mul
+          (prodFinR d (fun u => f ⟨u.val + 1, Nat.lt_succ_of_lt (Nat.succ_lt_succ u.isLt)⟩))
+          (f ⟨d + 1, Nat.lt_succ_self (d + 1)⟩))
+    rw [prodFinR_succ_left d (fun i => f ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩),
+      LawfulCommRing.mul_assoc]
+
+private theorem eqTab_append_ext :
+    ∀ (rs₁ rs₂ : List BinExt320) (x : Nat),
+      eqTab (rs₁ ++ rs₂) x = eqTab rs₁ x * eqTab rs₂ (x / 2 ^ rs₁.length)
+  | [], rs₂, x => by
+    simp only [List.nil_append, List.length_nil, Nat.pow_zero, Nat.div_one, eqTab]
+    change eqTab rs₂ x = 1 * eqTab rs₂ x
+    grind
+  | r :: rs₁, rs₂, x => by
+    simp only [List.cons_append, List.length_cons, eqTab]
+    rw [eqTab_append_ext rs₁ rs₂ (x / 2)]
+    have hdiv : (x / 2) / 2 ^ rs₁.length = x / 2 ^ (rs₁.length + 1) := by
+      rw [Nat.div_div_eq_div_mul, Nat.pow_succ, Nat.mul_comm]
+    rw [hdiv]
+    change (if x % 2 = 1 then r else CommRingOps.sub 1 r) * (eqTab rs₁ (x / 2) * eqTab rs₂ (x / 2 ^ (rs₁.length + 1))) =
+      ((if x % 2 = 1 then r else CommRingOps.sub 1 r) * eqTab rs₁ (x / 2)) * eqTab rs₂ (x / 2 ^ (rs₁.length + 1))
+    grind
+
+private theorem eqTab_mod_ext :
+    ∀ (rs : List BinExt320) (x : Nat), eqTab rs (x % 2 ^ rs.length) = eqTab rs x
+  | [], _ => rfl
+  | r :: rs, x => by
+    simp only [List.length_cons, eqTab]
+    have hpow : 2 ^ (rs.length + 1) = 2 * 2 ^ rs.length := by rw [Nat.pow_succ, Nat.mul_comm]
+    have hmod2 : (x % 2 ^ (rs.length + 1)) % 2 = x % 2 := by
+      rw [hpow, Nat.mod_mul_right_mod]
+    have hdiv2 : (x % 2 ^ (rs.length + 1)) / 2 = (x / 2) % 2 ^ rs.length := by
+      rw [hpow, Nat.mod_mul_right_div_self]
+    congr 1
+    · simp only [hmod2]
+    · rw [hdiv2, eqTab_mod_ext rs (x / 2)]
+
+private theorem eqTab_eq_eqBits_ext :
+    ∀ (rs : List BinExt320) (x : Nat),
+      eqTab rs x = eqBits rs.length (fun u => rs.getD u.val 0) x
+  | [], _ => rfl
+  | r :: rs, x => by
+    simp only [List.length_cons, eqTab, eqBits]
+    rw [prodFinR_succ_left]
+    have h0 : (r :: rs).getD 0 0 = r := rfl
+    have htb0 : x.testBit 0 = decide (x % 2 = 1) := Nat.testBit_zero x
+    have hhead : (if x % 2 = 1 then r else CommRingOps.sub CommRingOps.one r) =
+        (if x.testBit 0 then (r :: rs).getD 0 0 else 1 + (r :: rs).getD 0 0) := by
+      rw [h0, htb0, binExt_sub_eq_add]
+      by_cases hx : x % 2 = 1
+      · simp [hx]
+      · simp [hx]; rfl
+    have htail : eqTab rs (x / 2) =
+        prodFinR rs.length (fun u => if x.testBit (u.val + 1) then (r :: rs).getD (u.val + 1) 0 else 1 + (r :: rs).getD (u.val + 1) 0) := by
+      rw [eqTab_eq_eqBits_ext rs (x / 2)]
+      unfold eqBits
+      apply prodFinR_congr
+      intro u
+      have htb : (x / 2).testBit u.val = x.testBit (u.val + 1) := by
+        rw [Nat.testBit_div_two]
+      rw [htb]
+      rfl
+    change CommRingOps.mul (if x % 2 = 1 then r else CommRingOps.sub CommRingOps.one r) (eqTab rs (x / 2)) = _
+    rw [hhead, htail]
+
+private theorem sumTo_eqTab_mul_eqTab :
+    ∀ (a b : List BinExt320), a.length = b.length →
+      sumTo (fun x => eqTab a x * eqTab b x) (2 ^ a.length) = eqEvalChar2 a b
+  | [], [], _ => by
+    simp only [List.length_nil, Nat.pow_zero, eqTab, eqEvalChar2]
+    change (0 : BinExt320) + 1 * 1 = 1
+    grind
+  | x :: xs, y :: ys, h => by
+    have hlen : xs.length = ys.length := by simpa using h
+    simp only [List.length_cons, eqEvalChar2]
+    rw [Nat.pow_succ, Nat.mul_comm, sumTo_double]
+    have hEven : sumTo (fun k => eqTab (x :: xs) (2 * k) * eqTab (y :: ys) (2 * k)) (2 ^ xs.length) =
+        ((1 + x) * (1 + y)) * sumTo (fun k => eqTab xs k * eqTab ys k) (2 ^ xs.length) := by
+      rw [← sumTo_mul_left_ext]
+      apply sumTo_congr
+      intro k _
+      have hm : (2 * k) % 2 = 0 := by omega
+      have hd : (2 * k) / 2 = k := by omega
+      simp only [eqTab, hm, hd, show ¬ (0 : Nat) = 1 by decide, ↓reduceIte, binExt_sub_eq_add]
+      change ((1 + x) * eqTab xs k) * ((1 + y) * eqTab ys k) = ((1 + x) * (1 + y)) * (eqTab xs k * eqTab ys k)
+      grind
+    have hOdd : sumTo (fun k => eqTab (x :: xs) (2 * k + 1) * eqTab (y :: ys) (2 * k + 1)) (2 ^ xs.length) =
+        (x * y) * sumTo (fun k => eqTab xs k * eqTab ys k) (2 ^ xs.length) := by
+      rw [← sumTo_mul_left_ext]
+      apply sumTo_congr
+      intro k _
+      have hm : (2 * k + 1) % 2 = 1 := by omega
+      have hd : (2 * k + 1) / 2 = k := by omega
+      simp only [eqTab, hm, hd, ↓reduceIte]
+      change (x * eqTab xs k) * (y * eqTab ys k) = (x * y) * (eqTab xs k * eqTab ys k)
+      grind
+    change sumTo (fun k => eqTab (x :: xs) (2 * k) * eqTab (y :: ys) (2 * k)) (2 ^ xs.length) +
+        sumTo (fun k => eqTab (x :: xs) (2 * k + 1) * eqTab (y :: ys) (2 * k + 1)) (2 ^ xs.length) = _
+    rw [hEven, hOdd, sumTo_eqTab_mul_eqTab xs ys hlen]
+    have hchar : (1 + x) * (1 + y) + x * y = (1 + x + y : BinExt320) := by
+      have hxx : x * y + x * y = (0 : BinExt320) := binExt_add_self (x * y)
+      grind
+    grind
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+
+private theorem mle_add_ext (f g : Nat → BinExt320) (rs : List BinExt320) :
+    mle (fun x => f x + g x) rs = mle f rs + mle g rs := by
+  rw [← sum_eq_mul_eq_mle_ext, ← sum_eq_mul_eq_mle_ext, ← sum_eq_mul_eq_mle_ext, ← sumTo_add_ext]
+  apply sumTo_congr
+  intro i _
+  grind
+
+private theorem mle_smul_ext (c : BinExt320) (f : Nat → BinExt320) (rs : List BinExt320) :
+    mle (fun x => c * f x) rs = c * mle f rs := by
+  rw [← sum_eq_mul_eq_mle_ext, ← sum_eq_mul_eq_mle_ext, ← sumTo_mul_left_ext]
+  apply sumTo_congr
+  intro i _
+  grind
+
+private theorem foldLow_const_ext (c r : BinExt320) :
+    foldLow (fun _ => c) r = fun _ => c := by
+  funext j
+  unfold foldLow
+  dsimp only
+  rw [binExt_sub_eq_add, binExt_add_self_ext]
+  change c + r * 0 = c
+  grind
+
+private theorem mle_const_ext (c : BinExt320) : ∀ (rs : List BinExt320), mle (fun _ => c) rs = c
+  | [] => rfl
+  | r :: rs => by
+    show mle (foldLow (fun _ => c) r) rs = c
+    rw [foldLow_const_ext, mle_const_ext c rs]
+
+/-- Single-term Frobenius transpose identity connecting `frob_evalSlot` to `linWeightTab` over `2^(9 + s)` bits. -/
+private theorem sumTo_linWeightTab_mul_slotBits (s : Nat) (slots : Nat → Fin 512 → Bool) :
+    ∀ (terms : List BinExtTerm), (∀ t ∈ terms, t.slot < 2 ^ s) →
+      sumTo (fun idx => linWeightTab terms idx * slotBits slots idx) (2 ^ (9 + s)) =
+        evalLinTerms slots terms
+  | [], _ => by
+    apply sumTo_eq_zero
+    intro idx _
+    change (0 : BinExt320) * slotBits slots idx = 0
+    grind
+  | t :: ts, hvalid => by
+    have ht : t.slot < 2 ^ s := hvalid t (List.mem_cons_self)
+    have hts : ∀ u ∈ ts, u.slot < 2 ^ s := fun u hu => hvalid u (List.mem_cons_of_mem _ hu)
+    have hsplit : sumTo (fun idx => linWeightTab (t :: ts) idx * slotBits slots idx) (2 ^ (9 + s)) =
+        sumTo (fun idx =>
+          (if idx / 512 = t.slot then frob t.frob (slotBasis ⟨idx % 512, Nat.mod_lt _ (by omega)⟩) else 0) *
+            slotBits slots idx) (2 ^ (9 + s)) +
+        sumTo (fun idx => linWeightTab ts idx * slotBits slots idx) (2 ^ (9 + s)) := by
+      rw [← sumTo_add_ext]
+      apply sumTo_congr
+      intro idx _
+      simp only [linWeightTab]
+      exact LawfulCommRing.right_distrib _ _ _
+    rw [hsplit, sumTo_linWeightTab_mul_slotBits s slots ts hts]
+    change _ + evalLinTerms slots ts = frob t.frob (evalSlot (slots t.slot)) + evalLinTerms slots ts
+    congr 1
+    have hpow : 2 ^ (9 + s) = 512 * 2 ^ s := by rw [Nat.pow_add]
+    rw [hpow, sumTo_mul_split_ext _ 512 (2 ^ s)]
+    have hslot : sumTo (fun q =>
+        sumTo (fun b =>
+          (if (b + 512 * q) / 512 = t.slot then
+            frob t.frob (slotBasis ⟨(b + 512 * q) % 512, Nat.mod_lt _ (by omega)⟩)
+          else 0) * slotBits slots (b + 512 * q)) 512) (2 ^ s) =
+        sumTo (fun q =>
+          if q = t.slot then
+            sumTo (fun b =>
+              if hb : b < 512 then frob t.frob (slotBasis ⟨b, hb⟩) * bitVal (slots q ⟨b, hb⟩) else 0) 512
+          else 0) (2 ^ s) := by
+      apply sumTo_congr
+      intro q _
+      by_cases hq : q = t.slot
+      · subst hq
+        rw [ite_eq_left rfl]
+        apply sumTo_congr
+        intro b hb
+        have hd : (b + 512 * t.slot) / 512 = t.slot := by omega
+        have hm : (b + 512 * t.slot) % 512 = b := by omega
+        have hfin : (⟨(b + 512 * t.slot) % 512, Nat.mod_lt _ (by omega)⟩ : Fin 512) = ⟨b, hb⟩ := Fin.ext hm
+        unfold slotBits
+        rw [hd, hfin, ite_eq_left rfl, dite_eq_left hb]
+      · rw [ite_eq_right hq]
+        apply sumTo_eq_zero
+        intro b hb
+        have hd : (b + 512 * q) / 512 = q := by omega
+        rw [hd, ite_eq_right hq]
+        change (0 : BinExt320) * _ = 0
+        grind
+    rw [hslot, sumTo_ite_eq_single_ext (2 ^ s) t.slot ht, frob_evalSlot]
+    unfold sumFin
+    rw [sumFinR_eq_sumE_dite, sumTo_eq_sumE_ext]
+    apply sumE_congr
+    intro b hb
+    rw [dite_eq_left hb, dite_eq_left hb, bit_eq_bitVal_binExt320]
+    grind
+
+/-- **Exact Inner Sumcheck Target Identity (`innerCubeSum_eq_folded_target`).**
+Connects concrete CSR `BinExtSystem` row evaluations (`sysA`, `sysB`, `sysC`) via `frob_evalSlot`
+and `sum_eq_mul_eq_mle` directly to the `(9 + s)`-variable inner sumcheck cube sum:
+`cubeSum (innerMulTerms rows m r_i γ tau_tail slots) (9 + s)`
+`= (mle (sysA rows slots) r_i + γ·mle (sysB rows slots) r_i + γ²·mle (sysC rows slots) r_i)
+   + constSum rows m r_i γ + γ³·mle (tailDefectTab slots) tau_tail`. -/
+theorem innerCubeSum_eq_folded_target
+    (rows : Nat → BinExtRow) (m s : Nat) (hvalid : BinExtSystemValid rows m s)
+    (r_i tau_tail : List BinExt320) (hr : r_i.length = m) (htau : tau_tail.length = 9 + s)
+    (γ : BinExt320) (slots : Nat → Fin 512 → Bool) :
+    cubeSum (innerMulTerms rows m r_i γ tau_tail slots) (9 + s) =
+      (mle (sysA rows slots) r_i + γ * mle (sysB rows slots) r_i + γ ^ 2 * mle (sysC rows slots) r_i) +
+        constSum rows m r_i γ + γ ^ 3 * mle (tailDefectTab slots) tau_tail := by
+  have hcube : cubeSum (innerMulTerms rows m r_i γ tau_tail slots) (9 + s) =
+      sumTo (fun idx => rowWeightTab rows m r_i γ idx * slotBits slots idx) (2 ^ (9 + s)) +
+      sumTo (fun idx => tailWeightTab tau_tail γ idx * slotBits slots idx) (2 ^ (9 + s)) := by
+    unfold cubeSum
+    rw [← sumTo_add_ext]
+    apply sumTo_congr
+    intro idx _
+    simp only [innerMulTerms, evalTerms, prodAt, Factor.full, stepWeightTab,
+      LawfulCommRing.mul_one, LawfulCommRing.one_mul, LawfulCommRing.add_zero]
+    exact LawfulCommRing.right_distrib _ _ _
+  rw [hcube]
+  have hTail : sumTo (fun idx => tailWeightTab tau_tail γ idx * slotBits slots idx) (2 ^ (9 + s)) =
+      γ ^ 3 * mle (tailDefectTab slots) tau_tail := by
+    rw [← htau, ← sum_eq_mul_eq_mle, ← sumTo_mul_left_ext]
+    apply sumTo_congr
+    intro idx _
+    unfold tailWeightTab tailDefectTab slotBits
+    change (γ ^ 3 * eqTab tau_tail idx * tailMask512 idx) * _ =
+      γ ^ 3 * (eqTab tau_tail idx * (tailMask512 idx * _))
+    grind
+  have hAlg : sumTo (fun idx => rowWeightTab rows m r_i γ idx * slotBits slots idx) (2 ^ (9 + s)) =
+      (mle (sysA rows slots) r_i + γ * mle (sysB rows slots) r_i + γ ^ 2 * mle (sysC rows slots) r_i) +
+        constSum rows m r_i γ := by
+    have hswap : sumTo (fun idx => rowWeightTab rows m r_i γ idx * slotBits slots idx) (2 ^ (9 + s)) =
+        sumTo (fun i =>
+          eqTab r_i i *
+            (evalLinTerms slots (rows i).a.terms +
+              γ * evalLinTerms slots (rows i).b.terms +
+              γ ^ 2 * evalLinTerms slots (rows i).c.terms)) (2 ^ m) := by
+      have hdist : sumTo (fun idx => rowWeightTab rows m r_i γ idx * slotBits slots idx) (2 ^ (9 + s)) =
+          sumTo (fun idx => sumTo (fun i =>
+            eqTab r_i i *
+              (linWeightTab (rows i).a.terms idx +
+                γ * linWeightTab (rows i).b.terms idx +
+                γ ^ 2 * linWeightTab (rows i).c.terms idx) * slotBits slots idx) (2 ^ m)) (2 ^ (9 + s)) := by
+        apply sumTo_congr
+        intro idx _
+        unfold rowWeightTab
+        rw [← sumTo_mul_right_ext]
+      rw [hdist, sumTo_comm_ext]
+      apply sumTo_congr
+      intro i hi
+      obtain ⟨ha, hb, hc⟩ := hvalid i hi
+      have hrow : sumTo (fun idx =>
+          eqTab r_i i *
+            (linWeightTab (rows i).a.terms idx +
+              γ * linWeightTab (rows i).b.terms idx +
+              γ ^ 2 * linWeightTab (rows i).c.terms idx) * slotBits slots idx) (2 ^ (9 + s)) =
+          eqTab r_i i * (
+            sumTo (fun idx => linWeightTab (rows i).a.terms idx * slotBits slots idx) (2 ^ (9 + s)) +
+            γ * sumTo (fun idx => linWeightTab (rows i).b.terms idx * slotBits slots idx) (2 ^ (9 + s)) +
+            γ ^ 2 * sumTo (fun idx => linWeightTab (rows i).c.terms idx * slotBits slots idx) (2 ^ (9 + s))) := by
+        rw [← sumTo_mul_left_ext γ, ← sumTo_mul_left_ext (γ ^ 2),
+          ← sumTo_add_ext, ← sumTo_add_ext, ← sumTo_mul_left_ext]
+        apply sumTo_congr
+        intro idx _
+        grind
+      rw [hrow, sumTo_linWeightTab_mul_slotBits s slots _ ha,
+        sumTo_linWeightTab_mul_slotBits s slots _ hb,
+        sumTo_linWeightTab_mul_slotBits s slots _ hc]
+    rw [hswap]
+    rw [← hr, ← sum_eq_mul_eq_mle_ext r_i (sysA rows slots), ← sum_eq_mul_eq_mle_ext r_i (sysB rows slots),
+      ← sum_eq_mul_eq_mle_ext r_i (sysC rows slots)]
+    unfold constSum
+    rw [← sumTo_mul_left_ext γ, ← sumTo_mul_left_ext (γ ^ 2), ← sumTo_add_ext, ← sumTo_add_ext, ← sumTo_add_ext]
+    apply sumTo_congr
+    intro i _
+    unfold sysA sysB sysC evalLin
+    have ha0 := binExt_add_self (rows i).a.constVal
+    have hb0 := binExt_add_self (rows i).b.constVal
+    have hc0 := binExt_add_self (rows i).c.constVal
+    grind
+  rw [hTail, hAlg]
+
+/-- 512-bit slot basis inner product matches `rank1BetaFrob` via `tildeBetaFrob_eq_rank1_product_mod64`. -/
+private theorem sumTo_eqTab512_mul_frob
+    (rho_bit : List BinExt320) (hlen_bit : rho_bit.length = 9) (f : Nat) :
+    sumTo (fun b => if hb : b < 512 then eqTab rho_bit b * frob f (slotBasis ⟨b, hb⟩) else 0) 512 =
+      rank1BetaFrob rho_bit f := by
+  let rho_lo_list := rho_bit.take 6
+  let rho_hi_list := rho_bit.drop 6
+  have hlen_lo : rho_lo_list.length = 6 := by simp [rho_lo_list, hlen_bit]
+  have hlen_hi : rho_hi_list.length = 3 := by simp [rho_hi_list, hlen_bit]
+  have hbit_split : rho_bit = rho_lo_list ++ rho_hi_list := (List.take_append_drop 6 rho_bit).symm
+  let rho_lo : Fin 6 → BinExt320 := fun u => rho_bit.getD u.val 0
+  let rho_hi : Fin 3 → BinExt320 := fun u => rho_bit.getD (6 + u.val) 0
+  have h2d : sumTo (fun b => if hb : b < 512 then eqTab rho_bit b * frob f (slotBasis ⟨b, hb⟩) else 0) 512 =
+      sumFin 8 (fun k => sumFin 64 (fun j => eq3 rho_hi k * eq6 rho_lo j * (beta k j) ^ (2 ^ f))) := by
+    have hsplit512 := sumTo_mul_split_ext
+      (fun b => if hb : b < 512 then eqTab rho_bit b * frob f (slotBasis ⟨b, hb⟩) else 0) 64 8
+    refine hsplit512.trans ?_
+    unfold sumFin
+    rw [sumFinR_eq_sumE_dite, sumTo_eq_sumE_ext]
+    apply sumE_congr
+    intro k hk
+    rw [dite_eq_left hk, sumFinR_eq_sumE_dite, sumTo_eq_sumE_ext]
+    apply sumE_congr
+    intro j hj
+    have hb : j + 64 * k < 512 := by omega
+    rw [dite_eq_left hj, dite_eq_left hb, frob_eq_pow_binExt320]
+    have hbasis : slotBasis ⟨j + 64 * k, hb⟩ = beta ⟨k, hk⟩ ⟨j, hj⟩ := by
+      rw [beta_eq_slotBasis]
+      congr 1
+      apply Fin.ext
+      dsimp only; omega
+    have heq_b : eqTab rho_bit (j + 64 * k) = eq3 rho_hi ⟨k, hk⟩ * eq6 rho_lo ⟨j, hj⟩ := by
+      have hd : (j + 64 * k) / 64 = k := by omega
+      have hm : (j + 64 * k) % 64 = j := by omega
+      rw [hbit_split, eqTab_append_ext, hlen_lo, show 2 ^ 6 = 64 from rfl, hd,
+        ← eqTab_mod_ext rho_lo_list (j + 64 * k), hlen_lo, show 2 ^ 6 = 64 from rfl, hm,
+        eqTab_eq_eqBits_ext rho_lo_list j, eqTab_eq_eqBits_ext rho_hi_list k]
+      have hlo_eq : eqBits rho_lo_list.length (fun u => rho_lo_list.getD u.val 0) j = eq6 rho_lo ⟨j, hj⟩ := by
+        unfold eq6 eqFin
+        exact eqBits_congr_len hlen_lo _ _ (fun u => by
+          simp only [rho_lo_list, rho_lo, List.getD_eq_getElem?_getD,
+            List.getElem?_take_of_lt (show u.val < 6 by omega)]) j
+      have hhi_eq : eqBits rho_hi_list.length (fun u => rho_hi_list.getD u.val 0) k = eq3 rho_hi ⟨k, hk⟩ := by
+        unfold eq3 eqFin
+        exact eqBits_congr_len hlen_hi _ _ (fun u => by
+          simp only [rho_hi_list, rho_hi, List.getD_eq_getElem?_getD, List.getElem?_drop]) k
+      rw [hlo_eq, hhi_eq]
+      exact LawfulCommRing.mul_comm _ _
+    rw [hbasis, heq_b]
+  exact h2d.trans (tildeBetaFrob_eq_rank1_product_mod64 rho_lo rho_hi f)
+
+/-- Single-term MLE identity connecting `linWeightTab` to `evalLinWeight` via
+`tildeBetaFrob_eq_rank1_product_mod64`. -/
+private theorem sumTo_eqTab_mul_linWeightTab (s : Nat)
+    (rho : List BinExt320) (hrho : rho.length = 9 + s) :
+    ∀ (terms : List BinExtTerm), (∀ t ∈ terms, t.slot < 2 ^ s) →
+      sumTo (fun idx => eqTab rho idx * linWeightTab terms idx) (2 ^ (9 + s)) =
+        evalLinWeight terms (rho.take 9) (rho.drop 9)
+  | [], _ => by
+    apply sumTo_eq_zero
+    intro idx _
+    exact LawfulCommRing.mul_zero _
+  | t :: ts, hvalid => by
+    have ht : t.slot < 2 ^ s := hvalid t List.mem_cons_self
+    have hts : ∀ u ∈ ts, u.slot < 2 ^ s := fun u hu => hvalid u (List.mem_cons_of_mem _ hu)
+    have hsplit : sumTo (fun idx => eqTab rho idx * linWeightTab (t :: ts) idx) (2 ^ (9 + s)) =
+        sumTo (fun idx =>
+          eqTab rho idx *
+            (if idx / 512 = t.slot then frob t.frob (slotBasis ⟨idx % 512, Nat.mod_lt _ (by omega)⟩) else 0)) (2 ^ (9 + s)) +
+        sumTo (fun idx => eqTab rho idx * linWeightTab ts idx) (2 ^ (9 + s)) := by
+      rw [← sumTo_add_ext]
+      apply sumTo_congr
+      intro idx _
+      simp only [linWeightTab]
+      exact LawfulCommRing.left_distrib _ _ _
+    rw [hsplit, sumTo_eqTab_mul_linWeightTab s rho hrho ts hts]
+    simp only [evalLinWeight]
+    apply congrArg (· + evalLinWeight ts (rho.take 9) (rho.drop 9))
+    let rho_bit := rho.take 9
+    let rho_slot := rho.drop 9
+    have hlen_bit : rho_bit.length = 9 := by simp [rho_bit, hrho]
+    have hrho_split : rho = rho_bit ++ rho_slot := (List.take_append_drop 9 rho).symm
+    have hpow : 2 ^ (9 + s) = 512 * 2 ^ s := by rw [Nat.pow_add]
+    rw [hpow, sumTo_mul_split_ext _ 512 (2 ^ s)]
+    have hslot : sumTo (fun q =>
+        sumTo (fun b =>
+          eqTab rho (b + 512 * q) *
+            (if (b + 512 * q) / 512 = t.slot then
+              frob t.frob (slotBasis ⟨(b + 512 * q) % 512, Nat.mod_lt _ (by omega)⟩)
+            else 0)) 512) (2 ^ s) =
+        sumTo (fun q =>
+          if q = t.slot then
+            eqTab rho_slot q *
+              sumTo (fun b =>
+                if hb : b < 512 then eqTab rho_bit b * frob t.frob (slotBasis ⟨b, hb⟩) else 0) 512
+          else 0) (2 ^ s) := by
+      apply sumTo_congr
+      intro q _
+      by_cases hq : q = t.slot
+      · rw [ite_eq_left hq, ← sumTo_mul_left_ext]
+        apply sumTo_congr
+        intro b hb
+        have hd : (b + 512 * q) / 512 = q := by omega
+        have hm : (b + 512 * q) % 512 = b := by omega
+        have hfin : (⟨(b + 512 * q) % 512, Nat.mod_lt _ (by omega)⟩ : Fin 512) = ⟨b, hb⟩ := Fin.ext hm
+        have heq : eqTab rho (b + 512 * q) = eqTab rho_bit b * eqTab rho_slot q := by
+          rw [hrho_split, eqTab_append_ext, hlen_bit,
+            show 2 ^ 9 = 512 from rfl, hd, ← eqTab_mod_ext rho_bit (b + 512 * q), hlen_bit,
+            show 2 ^ 9 = 512 from rfl, hm]
+        rw [hd, ite_eq_left hq, hfin, dite_eq_left hb, heq]
+        exact mul_left_comm_ext _ _ _
+      · rw [ite_eq_right hq]
+        apply sumTo_eq_zero
+        intro b hb
+        have hd : (b + 512 * q) / 512 = q := by omega
+        rw [hd, ite_eq_right hq]
+        exact LawfulCommRing.mul_zero _
+    rw [hslot, sumTo_ite_eq_single_ext (2 ^ s) t.slot ht]
+    exact congrArg (eqTab rho_slot t.slot * ·) (sumTo_eqTab512_mul_frob rho_bit hlen_bit t.frob)
+
+/-- **Verifier Closed-Form Weight Equivalence (`mle_stepWeightTab_eq_evalStepWeight`).**
+Proves that the multilinear extension `mle (stepWeightTab rows m r_i γ tau_tail) rho` of the
+prover's `(9 + s)`-variable inner sumcheck weight table equals the verifier's `O(|terms| + s)`
+closed-form `evalStepWeight rows m r_i γ tau_tail rho`, connecting `tildeBetaFrob_eq_rank1_product`,
+`gf2_64_frob64_id`, and the closed-form tail weight directly into the verifier's final check. -/
+theorem mle_stepWeightTab_eq_evalStepWeight
+    (rows : Nat → BinExtRow) (m s : Nat) (hvalid : BinExtSystemValid rows m s)
+    (r_i tau_tail rho : List BinExt320)
+    (htau : tau_tail.length = 9 + s) (hrho : rho.length = 9 + s)
+    (γ : BinExt320) :
+    mle (stepWeightTab rows m r_i γ tau_tail) rho =
+      evalStepWeight rows m r_i γ tau_tail rho := by
+  rw [← sum_eq_mul_eq_mle_ext, hrho]
+  have hsplit : sumTo (fun idx => eqTab rho idx * stepWeightTab rows m r_i γ tau_tail idx) (2 ^ (9 + s)) =
+      sumTo (fun idx => eqTab rho idx * rowWeightTab rows m r_i γ idx) (2 ^ (9 + s)) +
+      sumTo (fun idx => eqTab rho idx * tailWeightTab tau_tail γ idx) (2 ^ (9 + s)) := by
+    rw [← sumTo_add_ext]
+    apply sumTo_congr
+    intro idx _
+    unfold stepWeightTab
+    grind
+  rw [hsplit]
+  unfold evalStepWeight
+  congr 1
+  · -- Algebraic CSR part
+    have hdist : sumTo (fun idx => eqTab rho idx * rowWeightTab rows m r_i γ idx) (2 ^ (9 + s)) =
+        sumTo (fun idx => sumTo (fun i =>
+          eqTab rho idx * (eqTab r_i i *
+            (linWeightTab (rows i).a.terms idx +
+              γ * linWeightTab (rows i).b.terms idx +
+              γ ^ 2 * linWeightTab (rows i).c.terms idx))) (2 ^ m)) (2 ^ (9 + s)) := by
+      apply sumTo_congr
+      intro idx _
+      unfold rowWeightTab
+      rw [← sumTo_mul_left_ext]
+    rw [hdist, sumTo_comm_ext]
+    apply sumTo_congr
+    intro i hi
+    obtain ⟨ha, hb, hc⟩ := hvalid i hi
+    have hrow : sumTo (fun idx =>
+        eqTab rho idx * (eqTab r_i i *
+          (linWeightTab (rows i).a.terms idx +
+            γ * linWeightTab (rows i).b.terms idx +
+            γ ^ 2 * linWeightTab (rows i).c.terms idx))) (2 ^ (9 + s)) =
+        eqTab r_i i * (
+          sumTo (fun idx => eqTab rho idx * linWeightTab (rows i).a.terms idx) (2 ^ (9 + s)) +
+          γ * sumTo (fun idx => eqTab rho idx * linWeightTab (rows i).b.terms idx) (2 ^ (9 + s)) +
+          γ ^ 2 * sumTo (fun idx => eqTab rho idx * linWeightTab (rows i).c.terms idx) (2 ^ (9 + s))) := by
+      rw [← sumTo_mul_left_ext γ, ← sumTo_mul_left_ext (γ ^ 2),
+        ← sumTo_add_ext, ← sumTo_add_ext, ← sumTo_mul_left_ext]
+      apply sumTo_congr
+      intro idx _
+      grind
+    rw [hrow, sumTo_eqTab_mul_linWeightTab s rho hrho _ ha,
+      sumTo_eqTab_mul_linWeightTab s rho hrho _ hb,
+      sumTo_eqTab_mul_linWeightTab s rho hrho _ hc]
+  · -- Tail-zeroing closed form
+    let tau_lo := tau_tail.take 6
+    let tau_k := (tau_tail.drop 6).take 3
+    let tau_slot := tau_tail.drop 9
+    let rho_lo := rho.take 6
+    let rho_k := (rho.drop 6).take 3
+    let rho_slot := rho.drop 9
+    have htau_lo_len : tau_lo.length = 6 := by simp [tau_lo, htau]; omega
+    have htau_k_len : tau_k.length = 3 := by simp [tau_k, htau]; omega
+    have htau_slot_len : tau_slot.length = s := by simp [tau_slot, htau]
+    have hrho_lo_len : rho_lo.length = 6 := by simp [rho_lo, hrho]; omega
+    have hrho_k_len : rho_k.length = 3 := by simp [rho_k, hrho]; omega
+    have hrho_slot_len : rho_slot.length = s := by simp [rho_slot, hrho]
+    have htau_eq : tau_tail = (tau_lo ++ tau_k) ++ tau_slot := by
+      have h1 : tau_tail.take 9 = tau_lo ++ tau_k := by
+        rw [show (9 : Nat) = 6 + 3 from rfl, List.take_add]
+      rw [← h1, List.take_append_drop]
+    have hrho_eq : rho = (rho_lo ++ rho_k) ++ rho_slot := by
+      have h1 : rho.take 9 = rho_lo ++ rho_k := by
+        rw [show (9 : Nat) = 6 + 3 from rfl, List.take_add]
+      rw [← h1, List.take_append_drop]
+    have hpow : 2 ^ (9 + s) = 512 * 2 ^ s := by rw [Nat.pow_add]
+    rw [hpow, sumTo_mul_split_ext _ 512 (2 ^ s)]
+    have hfact : sumTo (fun q =>
+        sumTo (fun b => eqTab rho (b + 512 * q) * tailWeightTab tau_tail γ (b + 512 * q)) 512) (2 ^ s) =
+        γ ^ 3 * sumTo (fun q => eqTab tau_slot q * eqTab rho_slot q) (2 ^ s) *
+          sumTo (fun b => eqTab (tau_lo ++ tau_k) b * eqTab (rho_lo ++ rho_k) b * tailMask512 b) 512 := by
+      rw [← sumTo_mul_left_ext (γ ^ 3), ← sumTo_mul_right_ext]
+      apply sumTo_congr
+      intro q _
+      rw [← sumTo_mul_left_ext]
+      apply sumTo_congr
+      intro b hb
+      have hd : (b + 512 * q) / 512 = q := by omega
+      have hm : (b + 512 * q) % 512 = b := by omega
+      have hlen_t9 : (tau_lo ++ tau_k).length = 9 := by simp [htau_lo_len, htau_k_len]
+      have hlen_r9 : (rho_lo ++ rho_k).length = 9 := by simp [hrho_lo_len, hrho_k_len]
+      have heq_t : eqTab tau_tail (b + 512 * q) = eqTab (tau_lo ++ tau_k) b * eqTab tau_slot q := by
+        rw [htau_eq, eqTab_append_ext, hlen_t9, show 2 ^ 9 = 512 from rfl, hd,
+          ← eqTab_mod_ext (tau_lo ++ tau_k) (b + 512 * q), hlen_t9, show 2 ^ 9 = 512 from rfl, hm]
+      have heq_r : eqTab rho (b + 512 * q) = eqTab (rho_lo ++ rho_k) b * eqTab rho_slot q := by
+        rw [hrho_eq, eqTab_append_ext, hlen_r9, show 2 ^ 9 = 512 from rfl, hd,
+          ← eqTab_mod_ext (rho_lo ++ rho_k) (b + 512 * q), hlen_r9, show 2 ^ 9 = 512 from rfl, hm]
+      have htm : tailMask512 (R := BinExt320) (b + 512 * q) = tailMask512 b := by
+        unfold tailMask512
+        rw [hm, Nat.mod_eq_of_lt hb]
+      unfold tailWeightTab
+      rw [heq_t, heq_r, htm]
+      grind
+    rw [hfact]
+    have hslot_dot : sumTo (fun q => eqTab tau_slot q * eqTab rho_slot q) (2 ^ s) =
+        eqEvalChar2 tau_slot rho_slot := by
+      rw [← htau_slot_len]
+      exact sumTo_eqTab_mul_eqTab tau_slot rho_slot (htau_slot_len.trans hrho_slot_len.symm)
+    have hbit_dot : sumTo (fun b => eqTab (tau_lo ++ tau_k) b * eqTab (rho_lo ++ rho_k) b * tailMask512 b) 512 =
+        eqEvalChar2 tau_lo rho_lo *
+          (eqTab tau_k 5 * eqTab rho_k 5 + eqTab tau_k 6 * eqTab rho_k 6 + eqTab tau_k 7 * eqTab rho_k 7) := by
+      rw [show (512 : Nat) = 64 * 8 from rfl, sumTo_mul_split_ext _ 64 8]
+      have hper_k : sumTo (fun k =>
+          sumTo (fun j =>
+            eqTab (tau_lo ++ tau_k) (j + 64 * k) * eqTab (rho_lo ++ rho_k) (j + 64 * k) * tailMask512 (j + 64 * k)) 64) 8 =
+          sumTo (fun k =>
+            if 5 ≤ k then eqTab tau_k k * eqTab rho_k k * eqEvalChar2 tau_lo rho_lo else 0) 8 := by
+        apply sumTo_congr
+        intro k hk
+        by_cases hk5 : 5 ≤ k
+        · rw [ite_eq_left hk5]
+          have hlo : sumTo (fun j => eqTab tau_lo j * eqTab rho_lo j) 64 = eqEvalChar2 tau_lo rho_lo := by
+            rw [show (64 : Nat) = 2 ^ tau_lo.length by rw [htau_lo_len]]
+            exact sumTo_eqTab_mul_eqTab tau_lo rho_lo (htau_lo_len.trans hrho_lo_len.symm)
+          rw [← hlo, ← sumTo_mul_left_ext]
+          apply sumTo_congr
+          intro j hj
+          have hd : (j + 64 * k) / 64 = k := by omega
+          have hm : (j + 64 * k) % 64 = j := by omega
+          have htm : tailMask512 (R := BinExt320) (j + 64 * k) = 1 := by
+            unfold tailMask512
+            have hlt512 : j + 64 * k < 512 := by omega
+            rw [Nat.mod_eq_of_lt hlt512, ite_eq_right (by omega)]
+            rfl
+          have heq_t : eqTab (tau_lo ++ tau_k) (j + 64 * k) = eqTab tau_lo j * eqTab tau_k k := by
+            rw [eqTab_append_ext, htau_lo_len, show 2 ^ 6 = 64 from rfl, hd,
+              ← eqTab_mod_ext tau_lo (j + 64 * k), htau_lo_len, show 2 ^ 6 = 64 from rfl, hm]
+          have heq_r : eqTab (rho_lo ++ rho_k) (j + 64 * k) = eqTab rho_lo j * eqTab rho_k k := by
+            rw [eqTab_append_ext, hrho_lo_len, show 2 ^ 6 = 64 from rfl, hd,
+              ← eqTab_mod_ext rho_lo (j + 64 * k), hrho_lo_len, show 2 ^ 6 = 64 from rfl, hm]
+          rw [heq_t, heq_r, htm]
+          grind
+        · rw [ite_eq_right hk5]
+          apply sumTo_eq_zero
+          intro j hj
+          have htm : tailMask512 (R := BinExt320) (j + 64 * k) = 0 := by
+            unfold tailMask512
+            have hlt512 : j + 64 * k < 512 := by omega
+            rw [Nat.mod_eq_of_lt hlt512, ite_eq_left (by omega)]
+            rfl
+          rw [htm]
+          exact LawfulCommRing.mul_zero _
+      rw [hper_k]
+      simp only [sumTo]
+      have h0 : ¬ (5 ≤ (0 : Nat)) := by omega
+      have h1 : ¬ (5 ≤ (1 : Nat)) := by omega
+      have h2 : ¬ (5 ≤ (2 : Nat)) := by omega
+      have h3 : ¬ (5 ≤ (3 : Nat)) := by omega
+      have h4 : ¬ (5 ≤ (4 : Nat)) := by omega
+      simp only [h0, h1, h2, h3, h4, show (5 : Nat) ≤ 5 by omega, show (5 : Nat) ≤ 6 by omega,
+        show (5 : Nat) ≤ 7 by omega, ↓reduceIte]
+      change ((((((0 : BinExt320) + 0 + 0 + 0 + 0 + 0) +
+          eqTab tau_k 5 * eqTab rho_k 5 * eqEvalChar2 tau_lo rho_lo) +
+          eqTab tau_k 6 * eqTab rho_k 6 * eqEvalChar2 tau_lo rho_lo) +
+          eqTab tau_k 7 * eqTab rho_k 7 * eqEvalChar2 tau_lo rho_lo) = _)
+      grind
+    rw [hslot_dot, hbit_dot]
+    unfold evalTailWeight
+    grind
+
+/-! #### End-to-End Rust-Aligned `BinExtMulCo` Protocol Soundness (`γ` Before `tau_tail` + Inner Degree-2 Sumcheck) -/
+
+/-- Verifier acceptance predicate for the full transparent `BinExtMulCo` protocol matching
+`binext_mul.rs::BinExtMulCo::verify` on challenge tuple `rs` of length `2 * m + 1 + 2 * (9 + s)`:
+1. `tau_i = rs.take m` (`m` outer zero-check challenges),
+2. `r_i = (rs.drop m).take m` (`m` outer degree-3 sumcheck challenges),
+3. `γ = (rs.drop (2 * m)).headD 0` (`1` folding challenge drawn **before** `tau_tail`),
+4. `tau_tail = (rs.drop (2 * m + 1)).take (9 + s)` (`9 + s` tail-zeroing challenges),
+5. `rho = (rs.drop (2 * m + 1 + (9 + s))).take (9 + s)` (`9 + s` inner degree-2 sumcheck challenges),
+ending in the exact PCS claim `mle (slotBits slots) rho` checked against the verifier's closed-form
+`evalStepWeight`. -/
+def binExtMulProtocolAccepts
+    (rows : Nat → BinExtRow) (m s : Nat) (slots : Nat → Fin 512 → Bool)
+    (P_outer : List BinExt320 → List BinExt320 → UniPoly BinExt320)
+    (P_finals : List BinExt320 → List BinExt320 → (BinExt320 × BinExt320 × BinExt320))
+    (P_inner : List BinExt320 → List BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → UniPoly BinExt320)
+    (rs : List BinExt320) : Bool :=
   let tau_i := rs.take m
   let r_i := (rs.drop m).take m
-  let tau_tail := (rs.drop (2 * m)).take (9 + s)
-  let γ := (rs.drop (2 * m + (9 + s))).headD CommRingOps.zero
+  let γ := (rs.drop (2 * m)).headD 0
+  let tau_tail := (rs.drop (2 * m + 1)).take (9 + s)
+  let rho := (rs.drop (2 * m + 1 + (9 + s))).take (9 + s)
   let finals := P_finals tau_i r_i
-  let outerExpected :=
-    CommRingOps.mul (mle (eqTab tau_i) r_i) (CommRingOps.sub (CommRingOps.mul finals.1 finals.2.1) finals.2.2)
-  let outerOk := decide (scRun (P_outer tau_i) (fun _ => 3) [] CommRingOps.zero r_i = some outerExpected)
-  let foldDefect :=
-    (gammaFoldPoly
-      (CommRingOps.sub finals.1 (mle A r_i))
-      (CommRingOps.sub finals.2.1 (mle B r_i))
-      (CommRingOps.sub finals.2.2 (mle C r_i))
-      (mle (tailDefectTab slots) tau_tail)).eval γ
-  outerOk && decide (foldDefect = CommRingOps.zero)
+  let outerExpected := mle (eqTab tau_i) r_i * (finals.1 * finals.2.1 + finals.2.2)
+  let outerOk := decide (scRun (P_outer tau_i) (fun _ => 3) [] 0 r_i = some outerExpected)
+  let target := finals.1 + γ * finals.2.1 + γ ^ 2 * finals.2.2 + constSum rows m r_i γ
+  let innerExpected := evalStepWeight rows m r_i γ tau_tail rho * mle (slotBits slots) rho
+  let innerOk := decide (scRun (P_inner tau_i r_i γ tau_tail) (fun _ => 2) [] target rho = some innerExpected)
+  outerOk && innerOk
 
 /-- Per-round flip bound schedule for `binExtMulProtocolAccepts`:
-`m` (`1` each) + `m` (`3` each) + `(9 + s)` (`1` each) + `1` (`3`) = `4 * m + s + 12` total. -/
+`m` (`1` each) + `m` (`3` each) + `1` (`2` for `γ`) + `(9 + s)` (`1` each for `tau_tail`) +
+`(9 + s)` (`2` each for inner degree-2 sumcheck) = `4 * m + 3 * s + 29` total. -/
 def binExtMulDegAt (m s : Nat) (step : Nat) : Nat :=
   if step < m then 1
   else if step < 2 * m then 3
-  else if step < 2 * m + (9 + s) then 1
-  else 3
+  else if step = 2 * m then 2
+  else if step < 2 * m + 1 + (9 + s) then 1
+  else 2
 
 theorem degSum_binExtMulDegAt (m s : Nat) :
-    degSum (binExtMulDegAt m s) 0 (2 * m + (9 + s) + 1) = 4 * m + s + 12 := by
-  have h1 : 2 * m + (9 + s) + 1 = m + (m + ((9 + s) + 1)) := by omega
-  rw [h1, degSum_add, degSum_add, degSum_add]
+    degSum (binExtMulDegAt m s) 0 (2 * m + 1 + 2 * (9 + s)) = 4 * m + 3 * s + 29 := by
+  have h1 : 2 * m + 1 + 2 * (9 + s) = m + (m + (1 + ((9 + s) + (9 + s)))) := by omega
+  rw [h1, degSum_add, degSum_add, degSum_add, degSum_add]
   have s1 : degSum (binExtMulDegAt m s) 0 m = m * 1 :=
     degSum_const _ 1 m 0 (fun i hi => by
-      unfold binExtMulDegAt
-      exact ite_eq_left (by omega))
+      unfold binExtMulDegAt; exact ite_eq_left (by omega))
   have s2 : degSum (binExtMulDegAt m s) (0 + m) m = m * 3 :=
     degSum_const _ 3 m (0 + m) (fun i hi => by
+      unfold binExtMulDegAt; rw [ite_eq_right (by omega), ite_eq_left (by omega)])
+  have s3 : degSum (binExtMulDegAt m s) (0 + m + m) 1 = 2 := by
+    simp only [degSum]; unfold binExtMulDegAt
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+  have s4 : degSum (binExtMulDegAt m s) (0 + m + m + 1) (9 + s) = (9 + s) * 1 :=
+    degSum_const _ 1 (9 + s) (0 + m + m + 1) (fun i hi => by
       unfold binExtMulDegAt
-      rw [ite_eq_right (by omega), ite_eq_left (by omega)])
-  have s3 : degSum (binExtMulDegAt m s) (0 + m + m) (9 + s) = (9 + s) * 1 :=
-    degSum_const _ 1 (9 + s) (0 + m + m) (fun i hi => by
+      rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)])
+  have s5 : degSum (binExtMulDegAt m s) (0 + m + m + 1 + (9 + s)) (9 + s) = (9 + s) * 2 :=
+    degSum_const _ 2 (9 + s) (0 + m + m + 1 + (9 + s)) (fun i hi => by
       unfold binExtMulDegAt
-      rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)])
-  have s4 : degSum (binExtMulDegAt m s) (0 + m + m + (9 + s)) 1 = 3 := by
-    simp only [degSum]
-    unfold binExtMulDegAt
-    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega)]
-  rw [s1, s2, s3, s4]
+      rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega)])
+  rw [s1, s2, s3, s4, s5]
   omega
 
 /-- Round-by-round live state for `binExtMulProtocolAccepts`. -/
-private def binExtMulLive {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
-    (m s : Nat) (A B C : Nat → R) (slots : Nat → Fin 512 → Bool)
-    (P_outer : List R → List R → UniPoly R)
-    (P_finals : List R → List R → (R × R × R))
-    (pref : List R) : Bool :=
-  let mulDef := fun i => CommRingOps.sub (CommRingOps.mul (A i) (B i)) (C i)
-  let tailDef := tailDefectTab (R := R) slots
+private def binExtMulLive
+    (rows : Nat → BinExtRow) (m s : Nat) (slots : Nat → Fin 512 → Bool)
+    (P_outer : List BinExt320 → List BinExt320 → UniPoly BinExt320)
+    (P_finals : List BinExt320 → List BinExt320 → (BinExt320 × BinExt320 × BinExt320))
+    (P_inner : List BinExt320 → List BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → UniPoly BinExt320)
+    (pref : List BinExt320) : Bool :=
+  let A := sysA rows slots
+  let B := sysB rows slots
+  let C := sysC rows slots
+  let mulDef : Nat → BinExt320 := fun i => A i * B i + C i
+  let tailDef : Nat → BinExt320 := tailDefectTab (R := BinExt320) slots
+  let K := 9 + s
   if pref.length < m then
-    zeroLive mulDef m pref && allZero tailDef (9 + s)
+    zeroLive mulDef m pref && allZero tailDef K
   else if pref.length < 2 * m then
     let tau_i := pref.take m
     let r_pref := pref.drop m
     scLive (P_outer tau_i) (fun _ => 3)
       (fun rp => cubeSum (foldTermsAll (outerMulTerms tau_i A B C) rp) (m - rp.length))
-      CommRingOps.zero r_pref && allZero tailDef (9 + s)
-  else if pref.length ≤ 2 * m + (9 + s) then
+      0 r_pref && allZero tailDef K
+  else if pref.length = 2 * m then
     let tau_i := pref.take m
     let r_i := (pref.drop m).take m
-    let t_pref := pref.drop (2 * m)
     let finals := P_finals tau_i r_i
-    let outerExpected :=
-      CommRingOps.mul (mle (eqTab tau_i) r_i) (CommRingOps.sub (CommRingOps.mul finals.1 finals.2.1) finals.2.2)
-    decide (scRun (P_outer tau_i) (fun _ => 3) [] CommRingOps.zero r_i = some outerExpected) &&
+    let outerExpected := mle (eqTab tau_i) r_i * (finals.1 * finals.2.1 + finals.2.2)
+    decide (scRun (P_outer tau_i) (fun _ => 3) [] 0 r_i = some outerExpected) &&
       decide (finals.1 = mle A r_i) &&
       decide (finals.2.1 = mle B r_i) &&
       decide (finals.2.2 = mle C r_i) &&
-      zeroLive tailDef (9 + s) t_pref
+      allZero tailDef K
+  else if pref.length < 2 * m + 1 + K then
+    let tau_i := pref.take m
+    let r_i := (pref.drop m).take m
+    let γ := (pref.drop (2 * m)).headD 0
+    let t_pref := pref.drop (2 * m + 1)
+    let finals := P_finals tau_i r_i
+    let outerExpected := mle (eqTab tau_i) r_i * (finals.1 * finals.2.1 + finals.2.2)
+    let algDef := (finals.1 + mle A r_i) + γ * (finals.2.1 + mle B r_i) + γ ^ 2 * (finals.2.2 + mle C r_i)
+    let innerDef : Nat → BinExt320 := fun idx => algDef + γ ^ 3 * tailDef idx
+    decide (scRun (P_outer tau_i) (fun _ => 3) [] 0 r_i = some outerExpected) &&
+      zeroLive innerDef K t_pref
+  else if pref.length < 2 * m + 1 + 2 * K then
+    let tau_i := pref.take m
+    let r_i := (pref.drop m).take m
+    let γ := (pref.drop (2 * m)).headD 0
+    let tau_tail := (pref.drop (2 * m + 1)).take K
+    let rho_pref := pref.drop (2 * m + 1 + K)
+    let finals := P_finals tau_i r_i
+    let outerExpected := mle (eqTab tau_i) r_i * (finals.1 * finals.2.1 + finals.2.2)
+    let target := finals.1 + γ * finals.2.1 + γ ^ 2 * finals.2.2 + constSum rows m r_i γ
+    decide (scRun (P_outer tau_i) (fun _ => 3) [] 0 r_i = some outerExpected) &&
+      scLive (P_inner tau_i r_i γ tau_tail) (fun _ => 2)
+        (fun rp => cubeSum (foldTermsAll (innerMulTerms rows m r_i γ tau_tail slots) rp) (K - rp.length))
+        target rho_pref
   else
-    binExtMulProtocolAccepts m s A B C slots P_outer P_finals pref
+    binExtMulProtocolAccepts rows m s slots P_outer P_finals P_inner pref
 
-/-- **Combined Outer `m`-Round Degree-3 Zero-Check + Folded `(γ^3)` Tail-Zeroing Soundness
-(`binExtMul_outer_zerocheck_and_tail_sound`).**
-Over any `LawfulIntegralDomain R`, if either:
-- some row `i < 2^m` violates `A(i) * B(i) = C(i)`, OR
-- some slot `slotIdx < 2^s` violates `TailZero (slots slotIdx)` (`∃ t ∈ [320, 512), slots slotIdx t = true`),
-then against ANY adaptive prover strategies `(P_outer, P_finals)`, at most a `(4 * m + s + 12) / |S|`
-fraction of challenge tuples in `S^(2 * m + s + 10)` make `binExtMulProtocolAccepts` accept. -/
-theorem binExtMul_outer_zerocheck_and_tail_sound
-    {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
-    (S : List R) (hS : S.Nodup)
-    (m s : Nat) (A B C : Nat → R) (slots : Nat → Fin 512 → Bool)
-    (P_outer : List R → List R → UniPoly R)
-    (P_finals : List R → List R → (R × R × R))
-    (hbad : (∃ i < 2 ^ m, CommRingOps.sub (CommRingOps.mul (A i) (B i)) (C i) ≠ CommRingOps.zero) ∨
+/-- **End-to-End `BinExtMulCo` Soundness over Any Challenge Set `S` (`binExtMul_end_to_end_sound`).**
+For any valid CSR `BinExtSystem` (`rows`, `BinExtSystemValid rows m s`) and committed 512-bit slot
+table `slots`: if either some row `i < 2^m` violates `evalLin slots (rows i).a * evalLin slots (rows i).b + evalLin slots (rows i).c = 0`
+OR some slot `slotIdx < 2^s` violates `TailZero (slots slotIdx)`, then against ANY adaptive prover
+strategies `(P_outer, P_finals, P_inner)` following the exact Rust challenge order
+`(tau_i, r_i, γ, tau_tail, rho)` and inner degree-2 sumcheck checked against `evalStepWeight`,
+at most a `(4 * m + 3 * s + 29) / |S|` fraction of challenge tuples accept. -/
+theorem binExtMul_end_to_end_sound
+    (S : List BinExt320) (hS : S.Nodup)
+    (rows : Nat → BinExtRow) (m s : Nat) (hvalid : BinExtSystemValid rows m s)
+    (slots : Nat → Fin 512 → Bool)
+    (P_outer : List BinExt320 → List BinExt320 → UniPoly BinExt320)
+    (P_finals : List BinExt320 → List BinExt320 → (BinExt320 × BinExt320 × BinExt320))
+    (P_inner : List BinExt320 → List BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → UniPoly BinExt320)
+    (hbad : (∃ i < 2 ^ m, evalLin slots (rows i).a * evalLin slots (rows i).b + evalLin slots (rows i).c ≠ 0) ∨
             (∃ slotIdx < 2 ^ s, ¬ TailZero (slots slotIdx))) :
-    ((tuples S (2 * m + (9 + s) + 1)).filter
-      (binExtMulProtocolAccepts m s A B C slots P_outer P_finals)).length * S.length ≤
-      (4 * m + s + 12) * S.length ^ (2 * m + (9 + s) + 1) := by
-  let N := 2 * m + (9 + s) + 1
-  let live := binExtMulLive m s A B C slots P_outer P_finals
-  let mulDef := fun i => CommRingOps.sub (CommRingOps.mul (A i) (B i)) (C i)
-  let tailDef := tailDefectTab (R := R) slots
-  have hnil_bound : ∀ (p : R → Bool) (bnd : Nat),
+    ((tuples S (2 * m + 1 + 2 * (9 + s))).filter
+      (binExtMulProtocolAccepts rows m s slots P_outer P_finals P_inner)).length * S.length ≤
+      (4 * m + 3 * s + 29) * S.length ^ (2 * m + 1 + 2 * (9 + s)) := by
+  let K := 9 + s
+  let N := 2 * m + 1 + 2 * K
+  let A := sysA rows slots
+  let B := sysB rows slots
+  let C := sysC rows slots
+  let mulDef : Nat → BinExt320 := fun i => A i * B i + C i
+  let tailDef : Nat → BinExt320 := tailDefectTab (R := BinExt320) slots
+  let live := binExtMulLive rows m s slots P_outer P_finals P_inner
+  have hnil_bound : ∀ (p : BinExt320 → Bool) (bnd : Nat),
       (∀ r ∈ S, p r = false) → (S.filter p).length ≤ bnd := by
     intro p bnd hp
     have : S.filter p = [] := List.filter_eq_nil_iff.mpr (fun r hr => by rw [hp r hr]; decide)
@@ -1148,24 +2126,22 @@ theorem binExtMul_outer_zerocheck_and_tail_sound
         | false => rfl
         | true => exact absurd ((allZero_iff _ _).mp hz i hi) hne
       · right
-        cases ht : allZero tailDef (9 + s) with
+        cases ht : allZero tailDef K with
         | false => rfl
-        | true => exact absurd ((tailDefectTab_allZero_iff (R := R) s slots).mp ht slotIdx hslot) hntail
+        | true => exact absurd ((tailDefectTab_allZero_iff (R := BinExt320) s slots).mp ht slotIdx hslot) hntail
     · have hmEq0 : m = 0 := by omega
       subst hmEq0
-      have hn1 : ¬ (([] : List R).length < 0) := by simp
-      have hn2 : ¬ (([] : List R).length < 2 * 0) := by simp
-      have h3 : ([] : List R).length ≤ 2 * 0 + (9 + s) := by simp
+      have hn1 : ¬ (([] : List BinExt320).length < 0) := by simp
+      have hn2 : ¬ (([] : List BinExt320).length < 2 * 0) := by simp
+      have h3 : ([] : List BinExt320).length = 2 * 0 := by simp
       rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_left h3]
       dsimp only
-      simp only [List.take_nil, List.drop_nil, zeroLive, foldAll, List.length_nil, Nat.sub_zero]
+      simp only [List.take_nil, List.drop_nil]
       rcases hbad with ⟨i, hi, hne⟩ | ⟨slotIdx, hslot, hntail⟩
       · have hi0 : i = 0 := by simp at hi; omega
         subst hi0
-        cases hchk : (decide (scRun (P_outer []) (fun _ => 3) [] CommRingOps.zero [] =
-            some (CommRingOps.mul (mle (eqTab []) [])
-              (CommRingOps.sub (CommRingOps.mul (P_finals [] []).1 (P_finals [] []).2.1)
-                (P_finals [] []).2.2))) &&
+        cases hchk : (decide (scRun (P_outer []) (fun _ => 3) [] 0 [] =
+            some (mle (eqTab []) [] * ((P_finals [] []).1 * (P_finals [] []).2.1 + (P_finals [] []).2.2))) &&
             decide ((P_finals [] []).1 = mle A []) &&
             decide ((P_finals [] []).2.1 = mle B []) &&
             decide ((P_finals [] []).2.2 = mle C [])) with
@@ -1176,52 +2152,49 @@ theorem binExtMul_outer_zerocheck_and_tail_sound
           rcases hchk with ⟨⟨⟨hsc, hva⟩, hvb⟩, hvc⟩
           simp only [scRun, Option.some.injEq] at hsc
           rw [hva, hvb, hvc] at hsc
-          have hmleEq : mle (eqTab ([] : List R)) [] = CommRingOps.one := rfl
+          have hmleEq : mle (eqTab ([] : List BinExt320)) [] = 1 := rfl
           have hmleA : mle A [] = A 0 := rfl
           have hmleB : mle B [] = B 0 := rfl
           have hmleC : mle C [] = C 0 := rfl
-          rw [hmleEq, hmleA, hmleB, hmleC, LawfulCommRing.one_mul] at hsc
-          exact hne hsc.symm
-      · cases ht : allZero tailDef (9 + s) with
+          rw [hmleEq, hmleA, hmleB, hmleC] at hsc
+          have hmul0 : A 0 * B 0 + C 0 = 0 := by
+            have : (1 : BinExt320) * (A 0 * B 0 + C 0) = A 0 * B 0 + C 0 := by grind
+            rw [this] at hsc
+            exact hsc.symm
+          exact hne hmul0
+      · cases ht : allZero tailDef K with
         | false => exact Bool.and_false _
-        | true => exact absurd ((tailDefectTab_allZero_iff (R := R) s slots).mp ht slotIdx hslot) hntail
-  have hflip : ∀ pref : List R, pref.length < N → live pref = false →
+        | true => exact absurd ((tailDefectTab_allZero_iff (R := BinExt320) s slots).mp ht slotIdx hslot) hntail
+  have hflip : ∀ pref : List BinExt320, pref.length < N → live pref = false →
       (S.filter (fun r => live (pref ++ [r]))).length ≤ binExtMulDegAt m s pref.length := by
     intro pref hlen hdeadPref
+    have hlen_snoc : ∀ r : BinExt320, (pref ++ [r]).length = pref.length + 1 := fun _ => by simp
     by_cases h1 : pref.length < m
     · -- Stage 1: sampling `tau_i` (`degAt = 1`)
       have hdeg1 : binExtMulDegAt m s pref.length = 1 := by simp [binExtMulDegAt, h1]
       rw [hdeg1]
       unfold live binExtMulLive at hdeadPref
       rw [ite_eq_left h1] at hdeadPref
-      cases ht : allZero tailDef (9 + s) with
+      cases ht : allZero tailDef K with
       | false =>
         apply hnil_bound
         intro r _
         unfold live binExtMulLive
-        have hl : (pref ++ [r]).length = pref.length + 1 := by simp
         by_cases h1' : (pref ++ [r]).length < m
-        · rw [ite_eq_left h1']
-          change (_ && allZero tailDef (9 + s)) = false
-          rw [ht, Bool.and_false]
+        · rw [ite_eq_left h1']; change (_ && allZero tailDef K) = false; rw [ht, Bool.and_false]
         · rw [ite_eq_right h1']
-          have h2' : (pref ++ [r]).length < 2 * m := by omega
-          rw [ite_eq_left h2']
-          change (_ && allZero tailDef (9 + s)) = false
-          rw [ht, Bool.and_false]
+          have h2' : (pref ++ [r]).length < 2 * m := by rw [hlen_snoc]; omega
+          rw [ite_eq_left h2']; change (_ && allZero tailDef K) = false; rw [ht, Bool.and_false]
       | true =>
-        change (zeroLive mulDef m pref && allZero tailDef (9 + s)) = false at hdeadPref
+        change (zeroLive mulDef m pref && allZero tailDef K) = false at hdeadPref
         rw [ht, Bool.and_true] at hdeadPref
         refine Nat.le_trans (length_filter_mono S _ _ (fun r _ hr => ?_))
           (zero_flip_bound S hS mulDef m pref h1 hdeadPref)
         unfold live binExtMulLive at hr
-        have hl : (pref ++ [r]).length = pref.length + 1 := by simp
         by_cases h1' : (pref ++ [r]).length < m
-        · rw [ite_eq_left h1'] at hr
-          simp only [Bool.and_eq_true] at hr
-          exact hr.1
+        · rw [ite_eq_left h1'] at hr; simp only [Bool.and_eq_true] at hr; exact hr.1
         · rw [ite_eq_right h1'] at hr
-          have hfull : (pref ++ [r]).length = m := by omega
+          have hfull : (pref ++ [r]).length = m := by rw [hlen_snoc] at *; omega
           have h2' : (pref ++ [r]).length < 2 * m := by omega
           rw [ite_eq_left h2'] at hr
           simp only [Bool.and_eq_true] at hr
@@ -1233,6 +2206,12 @@ theorem binExtMul_outer_zerocheck_and_tail_sound
           simp only [scRun, List.length_nil, Nat.sub_zero, foldTermsAll, Option.some.injEq,
             decide_eq_true_eq] at hsc
           rw [outerMulTerms_cubeSum m (pref ++ [r]) hfull A B C] at hsc
+          have hmleEq : mle (fun i => CommRingOps.sub (CommRingOps.mul (A i) (B i)) (C i)) (pref ++ [r]) =
+              mle mulDef (pref ++ [r]) := by
+            have hf : (fun i => CommRingOps.sub (CommRingOps.mul (A i) (B i)) (C i)) = mulDef := by
+              funext i; exact binExt_sub_eq_add (A i * B i) (C i)
+            rw [hf]
+          rw [hmleEq] at hsc
           rw [zeroLive_full mulDef m (pref ++ [r]) hfull]
           exact decide_eq_true hsc.symm
     · by_cases h2 : pref.length < 2 * m
@@ -1241,40 +2220,32 @@ theorem binExtMul_outer_zerocheck_and_tail_sound
         rw [hdeg3]
         unfold live binExtMulLive at hdeadPref
         rw [ite_eq_right h1, ite_eq_left h2] at hdeadPref
-        cases ht : allZero tailDef (9 + s) with
+        cases ht : allZero tailDef K with
         | false =>
           apply hnil_bound
           intro r _
           unfold live binExtMulLive
-          have hl : (pref ++ [r]).length = pref.length + 1 := by simp
-          have hn1 : ¬ ((pref ++ [r]).length < m) := by omega
+          have hn1 : ¬ ((pref ++ [r]).length < m) := by rw [hlen_snoc]; omega
           rw [ite_eq_right hn1]
           by_cases h2' : (pref ++ [r]).length < 2 * m
-          · rw [ite_eq_left h2']
-            change (_ && allZero tailDef (9 + s)) = false
-            rw [ht, Bool.and_false]
+          · rw [ite_eq_left h2']; change (_ && allZero tailDef K) = false; rw [ht, Bool.and_false]
           · rw [ite_eq_right h2']
-            have h3' : (pref ++ [r]).length ≤ 2 * m + (9 + s) := by omega
-            rw [ite_eq_left h3']
-            have hdrop2m : (pref ++ [r]).drop (2 * m) = [] := List.drop_eq_nil_of_le (by omega)
-            dsimp only
-            rw [hdrop2m]
-            have hz0 : zeroLive (tailDefectTab (R := R) slots) (9 + s) [] = false := ht
-            rw [hz0, Bool.and_false]
+            have h3' : (pref ++ [r]).length = 2 * m := by rw [hlen_snoc] at *; omega
+            rw [ite_eq_left h3']; dsimp only; change (_ && allZero tailDef K) = false; rw [ht, Bool.and_false]
         | true =>
-          change (_ && allZero tailDef (9 + s)) = false at hdeadPref
+          change (_ && allZero tailDef K) = false at hdeadPref
           rw [ht, Bool.and_true] at hdeadPref
           let tau_i := pref.take m
           let r_pref := pref.drop m
           have hrlen : r_pref.length < m := by simp [r_pref]; omega
           let ts := outerMulTerms tau_i A B C
-          have hvalid : TermsValid ts := outerMulTerms_valid tau_i A B C
+          have hvalidO : TermsValid ts := outerMulTerms_valid tau_i A B C
           have hD : ∀ t ∈ ts, ∀ i, termDeg t i ≤ (fun _ => 3) i := outerMulTerms_deg_le_three tau_i A B C
           have hscFlip := sumcheck_flip_bound S hS m (fun _ => 3)
             (fun rp => cubeSum (foldTermsAll ts rp) (m - rp.length))
             (fun rp => roundPoly (foldTermsAll ts rp) (m - rp.length - 1))
             (fun rp r hrp => by
-              rw [roundPoly_eval (foldTermsAll_valid rp hvalid), foldTermsAll_snoc]
+              rw [roundPoly_eval (foldTermsAll_valid rp hvalidO), foldTermsAll_snoc]
               congr 1; simp only [List.length_append, List.length_cons, List.length_nil]; omega)
             (fun rp _ => roundPoly_length _ _ _ (fun t ht' => by
               have := foldTermsAll_deg (D := fun _ => 3) rp (s := 0)
@@ -1282,192 +2253,384 @@ theorem binExtMul_outer_zerocheck_and_tail_sound
               simpa only [Nat.zero_add, Nat.add_zero] using this))
             (fun rp hrp => by
               obtain ⟨k, hk⟩ : ∃ k, m - rp.length = k + 1 := ⟨m - rp.length - 1, by omega⟩
-              have e : ∀ x : R, m - (rp ++ [x]).length = k := fun x => by
+              have e : ∀ x : BinExt320, m - (rp ++ [x]).length = k := fun x => by
                 simp only [List.length_append, List.length_cons, List.length_nil]; omega
               rw [hk, e, e, cubeSum_succ, foldTermsAll_snoc, foldTermsAll_snoc])
-            (P_outer tau_i) CommRingOps.zero r_pref hrlen hdeadPref
+            (P_outer tau_i) 0 r_pref hrlen hdeadPref
           refine Nat.le_trans (length_filter_mono S _ _ (fun r _ hr => ?_)) hscFlip
           unfold live binExtMulLive at hr
-          have hl : (pref ++ [r]).length = pref.length + 1 := by simp
-          have hn1 : ¬ ((pref ++ [r]).length < m) := by omega
+          have hn1 : ¬ ((pref ++ [r]).length < m) := by rw [hlen_snoc]; omega
           have hge_m : m ≤ pref.length := by omega
           have htake_m : (pref ++ [r]).take m = tau_i := List.take_append_of_le_length hge_m
           have hdrop_m : (pref ++ [r]).drop m = r_pref ++ [r] := List.drop_append_of_le_length hge_m
           rw [ite_eq_right hn1] at hr
           by_cases h2' : (pref ++ [r]).length < 2 * m
-          · rw [ite_eq_left h2'] at hr
-            dsimp only at hr
-            rw [htake_m, hdrop_m] at hr
-            simp only [Bool.and_eq_true] at hr
-            exact hr.1
+          · rw [ite_eq_left h2'] at hr; dsimp only at hr; rw [htake_m, hdrop_m] at hr
+            simp only [Bool.and_eq_true] at hr; exact hr.1
           · rw [ite_eq_right h2'] at hr
-            have h3' : (pref ++ [r]).length ≤ 2 * m + (9 + s) := by omega
+            have h3' : (pref ++ [r]).length = 2 * m := by rw [hlen_snoc] at *; omega
             rw [ite_eq_left h3'] at hr
             have htake_r : ((pref ++ [r]).drop m).take m = r_pref ++ [r] := by
-              rw [hdrop_m]
-              exact List.take_of_length_le (by simp [r_pref]; omega)
-            dsimp only at hr
-            rw [htake_m, htake_r] at hr
+              rw [hdrop_m]; exact List.take_of_length_le (by simp [r_pref]; omega)
+            dsimp only at hr; rw [htake_m, htake_r] at hr
             simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
             rcases hr with ⟨⟨⟨⟨hsc, hva⟩, hvb⟩, hvc⟩, _⟩
-            rw [hva, hvb, hvc, ← outerMulTerms_evalMle] at hsc
-            unfold scLive
-            dsimp only
-            have hrfull : (r_pref ++ [r]).length = m := by simp [r_pref]; omega
+            have hsub : mle (eqTab tau_i) (r_pref ++ [r]) * (mle A (r_pref ++ [r]) * mle B (r_pref ++ [r]) + mle C (r_pref ++ [r])) =
+                evalMle ts (r_pref ++ [r]) := by
+              rw [outerMulTerms_evalMle, binExt_sub_eq_add]
+              rfl
+            rw [hva, hvb, hvc, hsub] at hsc
+            unfold scLive; dsimp only
+            have hrfull : (r_pref ++ [r]).length = m := by
+              have h3s : pref.length + 1 = 2 * m := by rw [← hlen_snoc r]; exact h3'
+              simp [r_pref]; omega
             have hcEq : cubeSum (foldTermsAll ts (r_pref ++ [r])) (m - (r_pref ++ [r]).length) =
                 evalMle ts (r_pref ++ [r]) := by
               rw [hrfull, Nat.sub_self, ← evalTerms_foldTermsAll]
               show CommRingOps.add CommRingOps.zero (evalTerms (foldTermsAll ts (r_pref ++ [r])) 0) = _
               rw [LawfulCommRing.zero_add]
-            apply decide_eq_true
-            rw [hcEq]
-            exact hsc
-      · by_cases h3 : pref.length < 2 * m + (9 + s)
-        · -- Stage 3: sampling `tau_tail` (`degAt = 1`)
-          have hdeg1 : binExtMulDegAt m s pref.length = 1 := by simp [binExtMulDegAt, h1, h2, h3]
-          rw [hdeg1]
-          have h3le : pref.length ≤ 2 * m + (9 + s) := by omega
+            apply decide_eq_true; rw [hcEq]; exact hsc
+      · by_cases h3 : pref.length = 2 * m
+        · -- Stage 3: sampling `γ` BEFORE `tau_tail` (`degAt = 2`)
+          have hdeg2 : binExtMulDegAt m s pref.length = 2 := by
+            unfold binExtMulDegAt
+            rw [ite_eq_right h1, ite_eq_right h2, ite_eq_left h3]
+          rw [hdeg2]
           unfold live binExtMulLive at hdeadPref
-          rw [ite_eq_right h1, ite_eq_right h2, ite_eq_left h3le] at hdeadPref
+          rw [ite_eq_right h1, ite_eq_right h2, ite_eq_left h3] at hdeadPref
           let tau_i := pref.take m
           let r_i := (pref.drop m).take m
-          let t_pref := pref.drop (2 * m)
           let finals := P_finals tau_i r_i
-          let outerExpected :=
-            CommRingOps.mul (mle (eqTab tau_i) r_i) (CommRingOps.sub (CommRingOps.mul finals.1 finals.2.1) finals.2.2)
-          let prefixOk :=
-            decide (scRun (P_outer tau_i) (fun _ => 3) [] CommRingOps.zero r_i = some outerExpected) &&
-              decide (finals.1 = mle A r_i) &&
-              decide (finals.2.1 = mle B r_i) &&
-              decide (finals.2.2 = mle C r_i)
+          let outerExpected := mle (eqTab tau_i) r_i * (finals.1 * finals.2.1 + finals.2.2)
+          let outerOk := decide (scRun (P_outer tau_i) (fun _ => 3) [] 0 r_i = some outerExpected)
           have hge_m : m ≤ pref.length := by omega
           have hge_2m : 2 * m ≤ pref.length := by omega
-          have hl : ∀ r : R, (pref ++ [r]).length = pref.length + 1 := fun _ => by simp
-          cases hpOk : prefixOk with
-          | false =>
-            apply hnil_bound
-            intro r _
-            unfold live binExtMulLive
-            have hn1 : ¬ ((pref ++ [r]).length < m) := by rw [hl]; omega
-            have hn2 : ¬ ((pref ++ [r]).length < 2 * m) := by rw [hl]; omega
-            have h3' : (pref ++ [r]).length ≤ 2 * m + (9 + s) := by rw [hl]; omega
-            have htake_m : (pref ++ [r]).take m = tau_i := List.take_append_of_le_length hge_m
-            have htake_r : ((pref ++ [r]).drop m).take m = r_i := by
-              rw [List.drop_append_of_le_length hge_m]
-              exact List.take_append_of_le_length (by simp; omega)
-            rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_left h3']
-            dsimp only
-            rw [htake_m, htake_r]
-            change (prefixOk && _) = false
-            rw [hpOk, Bool.false_and]
-          | true =>
-            have htDead : zeroLive tailDef (9 + s) t_pref = false := by
-              change (prefixOk && zeroLive tailDef (9 + s) t_pref) = false at hdeadPref
-              rw [hpOk, Bool.true_and] at hdeadPref
-              exact hdeadPref
-            have htLen : t_pref.length < 9 + s := by simp [t_pref]; omega
-            refine Nat.le_trans (length_filter_mono S _ _ (fun r _ hr => ?_))
-              (zero_flip_bound S hS tailDef (9 + s) t_pref htLen htDead)
-            unfold live binExtMulLive at hr
-            have hn1 : ¬ ((pref ++ [r]).length < m) := by rw [hl]; omega
-            have hn2 : ¬ ((pref ++ [r]).length < 2 * m) := by rw [hl]; omega
-            have h3' : (pref ++ [r]).length ≤ 2 * m + (9 + s) := by rw [hl]; omega
-            have hdrop_2m : (pref ++ [r]).drop (2 * m) = t_pref ++ [r] :=
-              List.drop_append_of_le_length hge_2m
-            rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_left h3'] at hr
-            dsimp only at hr
-            rw [hdrop_2m] at hr
-            simp only [Bool.and_eq_true] at hr
-            exact hr.2
-        · -- Stage 4: `pref.length = 2 * m + (9 + s)`, sampling `γ` (`degAt = 3`)
-          have hdeg3 : binExtMulDegAt m s pref.length = 3 := by simp [binExtMulDegAt, h1, h2, h3]
-          rw [hdeg3]
-          have hpEq : pref.length = 2 * m + (9 + s) := by omega
-          have h3le : pref.length ≤ 2 * m + (9 + s) := by omega
-          unfold live binExtMulLive at hdeadPref
-          rw [ite_eq_right h1, ite_eq_right h2, ite_eq_left h3le] at hdeadPref
-          let tau_i := pref.take m
-          let r_i := (pref.drop m).take m
-          let tau_tail := pref.drop (2 * m)
-          let finals := P_finals tau_i r_i
-          let outerExpected :=
-            CommRingOps.mul (mle (eqTab tau_i) r_i) (CommRingOps.sub (CommRingOps.mul finals.1 finals.2.1) finals.2.2)
-          let outerOk :=
-            decide (scRun (P_outer tau_i) (fun _ => 3) [] CommRingOps.zero r_i = some outerExpected)
-          have hge_m : m ≤ pref.length := by omega
-          have hge_2m : 2 * m ≤ pref.length := by omega
+          have htake_m : ∀ γ : BinExt320, (pref ++ [γ]).take m = tau_i :=
+            fun _ => List.take_append_of_le_length hge_m
+          have htake_r : ∀ γ : BinExt320, ((pref ++ [γ]).drop m).take m = r_i := fun γ => by
+            rw [List.drop_append_of_le_length hge_m]
+            exact List.take_append_of_le_length (by simp; omega)
+          have hdrop_2m : ∀ γ : BinExt320, (pref ++ [γ]).drop (2 * m) = [γ] := fun γ => by
+            rw [← h3, List.drop_left]
+          have hdrop_2m1 : ∀ γ : BinExt320, (pref ++ [γ]).drop (2 * m + 1) = [] := fun γ => by
+            exact List.drop_eq_nil_of_le (by rw [hlen_snoc]; omega)
           cases hoOk : outerOk with
           | false =>
             apply hnil_bound
             intro γ _
             unfold live binExtMulLive
-            have hl : (pref ++ [γ]).length = pref.length + 1 := by simp
-            have hn1 : ¬ ((pref ++ [γ]).length < m) := by rw [hl]; omega
-            have hn2 : ¬ ((pref ++ [γ]).length < 2 * m) := by rw [hl]; omega
-            have hn3 : ¬ ((pref ++ [γ]).length ≤ 2 * m + (9 + s)) := by rw [hl]; omega
-            rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_right hn3]
-            unfold binExtMulProtocolAccepts
-            dsimp only
-            have htake_m : (pref ++ [γ]).take m = tau_i := List.take_append_of_le_length hge_m
-            have htake_r : ((pref ++ [γ]).drop m).take m = r_i := by
-              rw [List.drop_append_of_le_length hge_m]
-              exact List.take_append_of_le_length (by simp; omega)
-            rw [htake_m, htake_r]
-            change (outerOk && _) = false
-            rw [hoOk, Bool.false_and]
+            have hn1 : ¬ ((pref ++ [γ]).length < m) := by rw [hlen_snoc]; omega
+            have hn2 : ¬ ((pref ++ [γ]).length < 2 * m) := by rw [hlen_snoc]; omega
+            have hn3 : ¬ ((pref ++ [γ]).length = 2 * m) := by rw [hlen_snoc]; omega
+            have h4' : (pref ++ [γ]).length < 2 * m + 1 + K := by rw [hlen_snoc]; omega
+            rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_right hn3, ite_eq_left h4']
+            dsimp only; rw [htake_m γ, htake_r γ]
+            change (outerOk && _) = false; rw [hoOk, Bool.false_and]
           | true =>
-            have htFull : tau_tail.length = 9 + s := by simp [tau_tail]; omega
-            change (outerOk && decide (finals.1 = mle A r_i) && decide (finals.2.1 = mle B r_i) &&
-              decide (finals.2.2 = mle C r_i) && zeroLive tailDef (9 + s) tau_tail) = false
-              at hdeadPref
-            rw [zeroLive_full tailDef (9 + s) tau_tail htFull, hoOk, Bool.true_and] at hdeadPref
-            let d₀ := CommRingOps.sub finals.1 (mle A r_i)
-            let d₁ := CommRingOps.sub finals.2.1 (mle B r_i)
-            let d₂ := CommRingOps.sub finals.2.2 (mle C r_i)
-            let d₃ := mle tailDef tau_tail
-            have hnz : d₀ ≠ CommRingOps.zero ∨ d₁ ≠ CommRingOps.zero ∨
-                d₂ ≠ CommRingOps.zero ∨ d₃ ≠ CommRingOps.zero := by
-              by_cases h0 : d₀ = CommRingOps.zero
-              · by_cases h1' : d₁ = CommRingOps.zero
-                · by_cases h2' : d₂ = CommRingOps.zero
-                  · right; right; right
-                    intro h3'
-                    have hva : finals.1 = mle A r_i := LawfulCommRing.eq_of_sub_eq_zero h0
-                    have hvb : finals.2.1 = mle B r_i := LawfulCommRing.eq_of_sub_eq_zero h1'
-                    have hvc : finals.2.2 = mle C r_i := LawfulCommRing.eq_of_sub_eq_zero h2'
-                    change ((decide (finals.1 = mle A r_i) && decide (finals.2.1 = mle B r_i) &&
-                      decide (finals.2.2 = mle C r_i) && decide (d₃ = CommRingOps.zero)) = false) at hdeadPref
-                    simp [hva, hvb, hvc, h3'] at hdeadPref
-                  · exact .inr (.inr (.inl h2'))
-                · exact .inr (.inl h1')
-              · exact .inl h0
-            refine Nat.le_trans (length_filter_mono S _ _ (fun γ _ hγ => ?_))
-              (gammaFoldPoly_roots_le_three S hS d₀ d₁ d₂ d₃ hnz)
-            unfold live binExtMulLive at hγ
-            have hl : (pref ++ [γ]).length = pref.length + 1 := by simp
-            have hn1 : ¬ ((pref ++ [γ]).length < m) := by rw [hl]; omega
-            have hn2 : ¬ ((pref ++ [γ]).length < 2 * m) := by rw [hl]; omega
-            have hn3 : ¬ ((pref ++ [γ]).length ≤ 2 * m + (9 + s)) := by rw [hl]; omega
-            rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_right hn3] at hγ
-            unfold binExtMulProtocolAccepts at hγ
-            dsimp only at hγ
-            have htake_m : (pref ++ [γ]).take m = tau_i := List.take_append_of_le_length hge_m
-            have htake_r : ((pref ++ [γ]).drop m).take m = r_i := by
+            let d₀ := finals.1 + mle A r_i
+            let d₁ := finals.2.1 + mle B r_i
+            let d₂ := finals.2.2 + mle C r_i
+            have hstep_to_allZero : ∀ γ : BinExt320, live (pref ++ [γ]) = true →
+                allZero (fun idx => (d₀ + γ * d₁ + γ ^ 2 * d₂) + γ ^ 3 * tailDef idx) K = true := by
+              intro γ hγ
+              unfold live binExtMulLive at hγ
+              have hn1 : ¬ ((pref ++ [γ]).length < m) := by rw [hlen_snoc]; omega
+              have hn2 : ¬ ((pref ++ [γ]).length < 2 * m) := by rw [hlen_snoc]; omega
+              have hn3 : ¬ ((pref ++ [γ]).length = 2 * m) := by rw [hlen_snoc]; omega
+              have h4' : (pref ++ [γ]).length < 2 * m + 1 + K := by rw [hlen_snoc]; omega
+              rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_right hn3, ite_eq_left h4'] at hγ
+              dsimp only at hγ
+              rw [htake_m γ, htake_r γ, hdrop_2m γ, hdrop_2m1 γ] at hγ
+              simp only [List.headD_cons, zeroLive, foldAll, List.length_nil, Nat.sub_zero,
+                Bool.and_eq_true] at hγ
+              exact hγ.2
+            by_cases hd_nz : d₀ ≠ 0 ∨ d₁ ≠ 0 ∨ d₂ ≠ 0
+            · -- At least one outer claim `(va, vb, vc)` is false: at `idx = 0`, `tailDef 0 = 0`,
+              -- so `allZero` forces `d₀ + γ·d₁ + γ²·d₂ = 0` (`≤ 2` roots in `S`).
+              refine Nat.le_trans (length_filter_mono S _ _ (fun γ _ hγ => ?_))
+                (gammaQuadPoly_roots_le_two S hS d₀ d₁ d₂ hd_nz)
+              have hall := (allZero_iff _ _).mp (hstep_to_allZero γ hγ) 0 (Nat.two_pow_pos K)
+              have ht0 : tailDef 0 = 0 := by
+                unfold tailDef tailDefectTab tailMask512
+                have h0lt : (0 : Nat) % 512 < 320 := by decide
+                rw [ite_eq_left h0lt]
+                exact LawfulCommRing.zero_mul _
+              rw [ht0] at hall
+              have hmul0 : γ ^ 3 * (0 : BinExt320) = 0 := LawfulCommRing.mul_zero _
+              have hadd0 : (d₀ + γ * d₁ + γ ^ 2 * d₂) + 0 = d₀ + γ * d₁ + γ ^ 2 * d₂ :=
+                LawfulCommRing.add_zero _
+              have hsum0 : d₀ + γ * d₁ + γ ^ 2 * d₂ = 0 := by
+                rw [hmul0, hadd0] at hall
+                exact hall
+              apply decide_eq_true
+              rw [gammaQuadPoly_eval]
+              change CommRingOps.add d₀ (CommRingOps.add (γ * d₁) (γ ^ 2 * d₂)) = 0
+              rw [← LawfulCommRing.add_assoc]
+              exact hsum0
+            · -- All three outer claims are true, so `tailDef` must be nonzero at some `idx < 2^K`:
+              -- `allZero` forces `γ^3 * tailDef idx = 0`, hence `γ = 0` (`≤ 1 ≤ 2` roots in `S`).
+              have hd0 : d₀ = 0 := by
+                apply Decidable.byContradiction
+                intro h; exact hd_nz (.inl h)
+              have hd1 : d₁ = 0 := by
+                apply Decidable.byContradiction
+                intro h; exact hd_nz (.inr (.inl h))
+              have hd2 : d₂ = 0 := by
+                apply Decidable.byContradiction
+                intro h; exact hd_nz (.inr (.inr h))
+              have hva : finals.1 = mle A r_i := (eq_of_add_eq_zero_binExt hd0).symm
+              have hvb : finals.2.1 = mle B r_i := (eq_of_add_eq_zero_binExt hd1).symm
+              have hvc : finals.2.2 = mle C r_i := (eq_of_add_eq_zero_binExt hd2).symm
+              have htFalse : allZero tailDef K = false := by
+                change (outerOk && decide (finals.1 = mle A r_i) && decide (finals.2.1 = mle B r_i) &&
+                  decide (finals.2.2 = mle C r_i) && allZero tailDef K) = false at hdeadPref
+                rw [hoOk, hva, hvb, hvc] at hdeadPref
+                simpa using hdeadPref
+              have hexTail : ∃ idx, idx < 2 ^ K ∧ tailDef idx ≠ 0 := by
+                apply Decidable.byContradiction
+                intro hno
+                have htrue : allZero tailDef K = true := (allZero_iff _ _).mpr fun idx hidx => by
+                  apply Decidable.byContradiction
+                  intro hne; exact hno ⟨idx, hidx, hne⟩
+                rw [htrue] at htFalse; exact absurd htFalse (by decide)
+              obtain ⟨idx, hidx, hidxNe⟩ := hexTail
+              have hle1 : (S.filter fun γ => decide ((gammaQuadPoly 0 1 0).eval γ = 0)).length ≤ 2 :=
+                gammaQuadPoly_roots_le_two S hS 0 1 0 (.inr (.inl LawfulIntegralDomain.zero_ne_one.symm))
+              refine Nat.le_trans (length_filter_mono S _ _ (fun γ _ hγ => ?_)) hle1
+              have hall := (allZero_iff _ _).mp (hstep_to_allZero γ hγ) idx hidx
+              rw [hd0, hd1, hd2] at hall
+              have hmul0 : γ ^ 3 * tailDef idx = 0 := by
+                have hz : ((0 : BinExt320) + γ * 0 + γ ^ 2 * 0) = 0 := by
+                  rw [show γ * (0 : BinExt320) = 0 from LawfulCommRing.mul_zero _,
+                      show γ ^ 2 * (0 : BinExt320) = 0 from LawfulCommRing.mul_zero _,
+                      show (0 : BinExt320) + 0 = 0 from LawfulCommRing.add_zero _,
+                      show (0 : BinExt320) + 0 = 0 from LawfulCommRing.add_zero _]
+                rw [hz] at hall
+                rw [show (0 : BinExt320) + γ ^ 3 * tailDef idx = γ ^ 3 * tailDef idx from LawfulCommRing.zero_add _] at hall
+                exact hall
+              have hγ3 : γ ^ 3 = 0 :=
+                (LawfulIntegralDomain.mul_eq_zero _ _ hmul0).resolve_right hidxNe
+              have hγ0 : γ = 0 := by
+                have h12 : γ * (γ * (γ * 1)) = 0 := hγ3
+                rcases LawfulIntegralDomain.mul_eq_zero _ _ h12 with h | h
+                · exact h
+                · rcases LawfulIntegralDomain.mul_eq_zero _ _ h with h' | h'
+                  · exact h'
+                  · rcases LawfulIntegralDomain.mul_eq_zero _ _ h' with h'' | h''
+                    · exact h''
+                    · exact absurd h''.symm LawfulIntegralDomain.zero_ne_one
+              apply decide_eq_true
+              rw [gammaQuadPoly_eval, hγ0]
+              change (0 : BinExt320) + (0 * 1 + (0 : BinExt320) ^ 2 * 0) = 0
+              grind
+        · by_cases h4 : pref.length < 2 * m + 1 + K
+          · -- Stage 4: sampling `tau_tail` AFTER `γ` (`degAt = 1`)
+            have hdeg1 : binExtMulDegAt m s pref.length = 1 := by
+              unfold binExtMulDegAt
+              rw [ite_eq_right h1, ite_eq_right h2, ite_eq_right h3, ite_eq_left h4]
+            rw [hdeg1]
+            unfold live binExtMulLive at hdeadPref
+            rw [ite_eq_right h1, ite_eq_right h2, ite_eq_right h3, ite_eq_left h4] at hdeadPref
+            let tau_i := pref.take m
+            let r_i := (pref.drop m).take m
+            let γ := (pref.drop (2 * m)).headD 0
+            let t_pref := pref.drop (2 * m + 1)
+            let finals := P_finals tau_i r_i
+            let outerExpected := mle (eqTab tau_i) r_i * (finals.1 * finals.2.1 + finals.2.2)
+            let outerOk := decide (scRun (P_outer tau_i) (fun _ => 3) [] 0 r_i = some outerExpected)
+            let algDef := (finals.1 + mle A r_i) + γ * (finals.2.1 + mle B r_i) + γ ^ 2 * (finals.2.2 + mle C r_i)
+            let innerDef : Nat → BinExt320 := fun idx => algDef + γ ^ 3 * tailDef idx
+            have hge_m : m ≤ pref.length := by omega
+            have hge_2m1 : 2 * m + 1 ≤ pref.length := by omega
+            have htake_m : ∀ r : BinExt320, (pref ++ [r]).take m = tau_i :=
+              fun _ => List.take_append_of_le_length hge_m
+            have htake_r : ∀ r : BinExt320, ((pref ++ [r]).drop m).take m = r_i := fun _ => by
               rw [List.drop_append_of_le_length hge_m]
               exact List.take_append_of_le_length (by simp; omega)
-            have htake_t : ((pref ++ [γ]).drop (2 * m)).take (9 + s) = tau_tail := by
-              rw [List.drop_append_of_le_length hge_2m]
-              exact (List.take_append_of_le_length (Nat.le_of_eq htFull.symm)).trans
-                (List.take_of_length_le (Nat.le_of_eq htFull))
-            have hdrop_all : (pref ++ [γ]).drop (2 * m + (9 + s)) = [γ] := by
-              rw [← hpEq, List.drop_left]
-            rw [htake_m, htake_r, htake_t, hdrop_all] at hγ
-            simp only [Bool.and_eq_true] at hγ
-            exact hγ.2
+            have hhead_g : ∀ r : BinExt320, ((pref ++ [r]).drop (2 * m)).headD 0 = γ := fun _ => by
+              rw [List.drop_append_of_le_length (by omega)]
+              cases hdp : pref.drop (2 * m) with
+              | nil =>
+                have : (pref.drop (2 * m)).length = 0 := by rw [hdp]; rfl
+                simp at this; omega
+              | cons g gs => simp [γ, hdp]
+            have hdrop_t : ∀ r : BinExt320, (pref ++ [r]).drop (2 * m + 1) = t_pref ++ [r] :=
+              fun _ => List.drop_append_of_le_length hge_2m1
+            cases hoOk : outerOk with
+            | false =>
+              apply hnil_bound
+              intro r _
+              unfold live binExtMulLive
+              have hn1 : ¬ ((pref ++ [r]).length < m) := by rw [hlen_snoc]; omega
+              have hn2 : ¬ ((pref ++ [r]).length < 2 * m) := by rw [hlen_snoc]; omega
+              have hn3 : ¬ ((pref ++ [r]).length = 2 * m) := by rw [hlen_snoc]; omega
+              rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_right hn3]
+              by_cases h4' : (pref ++ [r]).length < 2 * m + 1 + K
+              · rw [ite_eq_left h4']; dsimp only; rw [htake_m r, htake_r r]
+                change (outerOk && _) = false; rw [hoOk, Bool.false_and]
+              · rw [ite_eq_right h4']
+                have h5' : (pref ++ [r]).length < 2 * m + 1 + 2 * K := by rw [hlen_snoc]; omega
+                rw [ite_eq_left h5']; dsimp only; rw [htake_m r, htake_r r]
+                change (outerOk && _) = false; rw [hoOk, Bool.false_and]
+            | true =>
+              have htDead : zeroLive innerDef K t_pref = false := by
+                change (outerOk && zeroLive innerDef K t_pref) = false at hdeadPref
+                rw [hoOk, Bool.true_and] at hdeadPref; exact hdeadPref
+              have htLen : t_pref.length < K := by simp [t_pref]; omega
+              refine Nat.le_trans (length_filter_mono S _ _ (fun r _ hr => ?_))
+                (zero_flip_bound S hS innerDef K t_pref htLen htDead)
+              unfold live binExtMulLive at hr
+              have hn1 : ¬ ((pref ++ [r]).length < m) := by rw [hlen_snoc]; omega
+              have hn2 : ¬ ((pref ++ [r]).length < 2 * m) := by rw [hlen_snoc]; omega
+              have hn3 : ¬ ((pref ++ [r]).length = 2 * m) := by rw [hlen_snoc]; omega
+              rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_right hn3] at hr
+              by_cases h4' : (pref ++ [r]).length < 2 * m + 1 + K
+              · rw [ite_eq_left h4'] at hr; dsimp only at hr
+                rw [htake_m r, htake_r r, hhead_g r, hdrop_t r] at hr
+                simp only [Bool.and_eq_true] at hr; exact hr.2
+              · rw [ite_eq_right h4'] at hr
+                have h5' : (pref ++ [r]).length < 2 * m + 1 + 2 * K := by rw [hlen_snoc]; omega
+                rw [ite_eq_left h5'] at hr
+                have htFull : (t_pref ++ [r]).length = K := by
+                  have h4s : ¬ (pref.length + 1 < 2 * m + 1 + K) := by rw [← hlen_snoc r]; exact h4'
+                  simp [t_pref]; omega
+                have htake_t : ((pref ++ [r]).drop (2 * m + 1)).take K = t_pref ++ [r] := by
+                  rw [hdrop_t r]; exact List.take_of_length_le (by omega)
+                have hdrop_rho : (pref ++ [r]).drop (2 * m + 1 + K) = [] :=
+                  List.drop_eq_nil_of_le (by rw [hlen_snoc] at *; omega)
+                dsimp only at hr
+                rw [htake_m r, htake_r r, hhead_g r, htake_t, hdrop_rho] at hr
+                simp only [Bool.and_eq_true] at hr
+                have hsc := hr.2
+                unfold scLive at hsc
+                simp only [scRun, List.length_nil, Nat.sub_zero, foldTermsAll, Option.some.injEq,
+                  decide_eq_true_eq] at hsc
+                have hrLen : r_i.length = m := by simp [r_i]; omega
+                rw [innerCubeSum_eq_folded_target rows m s hvalid r_i (t_pref ++ [r]) hrLen htFull γ slots] at hsc
+                rw [zeroLive_full innerDef K (t_pref ++ [r]) htFull]
+                apply decide_eq_true
+                have hmleInner : mle innerDef (t_pref ++ [r]) = algDef + γ ^ 3 * mle tailDef (t_pref ++ [r]) := by
+                  unfold innerDef
+                  rw [mle_add_ext, mle_const_ext, mle_smul_ext]
+                rw [hmleInner]
+                unfold algDef
+                exact char2_folded_defect_eq_zero
+                  finals.1 finals.2.1 finals.2.2
+                  (mle A r_i) (mle B r_i) (mle C r_i)
+                  (constSum rows m r_i γ) γ (mle tailDef (t_pref ++ [r])) hsc
+          · -- Stage 5: inner `(9 + s)`-round degree-2 sumcheck (`degAt = 2`)
+            have h5 : pref.length < 2 * m + 1 + 2 * K := hlen
+            have hdeg2 : binExtMulDegAt m s pref.length = 2 := by
+              unfold binExtMulDegAt
+              rw [ite_eq_right h1, ite_eq_right h2, ite_eq_right h3, ite_eq_right h4]
+            rw [hdeg2]
+            unfold live binExtMulLive at hdeadPref
+            rw [ite_eq_right h1, ite_eq_right h2, ite_eq_right h3, ite_eq_right h4, ite_eq_left h5] at hdeadPref
+            let tau_i := pref.take m
+            let r_i := (pref.drop m).take m
+            let γ := (pref.drop (2 * m)).headD 0
+            let tau_tail := (pref.drop (2 * m + 1)).take K
+            let rho_pref := pref.drop (2 * m + 1 + K)
+            let finals := P_finals tau_i r_i
+            let outerExpected := mle (eqTab tau_i) r_i * (finals.1 * finals.2.1 + finals.2.2)
+            let outerOk := decide (scRun (P_outer tau_i) (fun _ => 3) [] 0 r_i = some outerExpected)
+            let target := finals.1 + γ * finals.2.1 + γ ^ 2 * finals.2.2 + constSum rows m r_i γ
+            have hge_m : m ≤ pref.length := by omega
+            have hge_t : 2 * m + 1 + K ≤ pref.length := by omega
+            have htake_m : ∀ r : BinExt320, (pref ++ [r]).take m = tau_i :=
+              fun _ => List.take_append_of_le_length hge_m
+            have htake_r : ∀ r : BinExt320, ((pref ++ [r]).drop m).take m = r_i := fun _ => by
+              rw [List.drop_append_of_le_length hge_m]
+              exact List.take_append_of_le_length (by simp; omega)
+            have hhead_g : ∀ r : BinExt320, ((pref ++ [r]).drop (2 * m)).headD 0 = γ := fun _ => by
+              rw [List.drop_append_of_le_length (by omega)]
+              cases hdp : pref.drop (2 * m) with
+              | nil =>
+                have : (pref.drop (2 * m)).length = 0 := by rw [hdp]; rfl
+                simp at this; omega
+              | cons g gs => simp [γ, hdp]
+            have htake_t : ∀ r : BinExt320, ((pref ++ [r]).drop (2 * m + 1)).take K = tau_tail := fun _ => by
+              rw [List.drop_append_of_le_length (by omega)]
+              exact List.take_append_of_le_length (by simp; omega)
+            have hdrop_rho : ∀ r : BinExt320, (pref ++ [r]).drop (2 * m + 1 + K) = rho_pref ++ [r] :=
+              fun _ => List.drop_append_of_le_length hge_t
+            cases hoOk : outerOk with
+            | false =>
+              apply hnil_bound
+              intro r _
+              unfold live binExtMulLive
+              have hn1 : ¬ ((pref ++ [r]).length < m) := by rw [hlen_snoc]; omega
+              have hn2 : ¬ ((pref ++ [r]).length < 2 * m) := by rw [hlen_snoc]; omega
+              have hn3 : ¬ ((pref ++ [r]).length = 2 * m) := by rw [hlen_snoc]; omega
+              have hn4 : ¬ ((pref ++ [r]).length < 2 * m + 1 + K) := by rw [hlen_snoc]; omega
+              rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_right hn3, ite_eq_right hn4]
+              by_cases h5' : (pref ++ [r]).length < 2 * m + 1 + 2 * K
+              · rw [ite_eq_left h5']; dsimp only; rw [htake_m r, htake_r r]
+                change (outerOk && _) = false; rw [hoOk, Bool.false_and]
+              · rw [ite_eq_right h5']; unfold binExtMulProtocolAccepts; dsimp only
+                rw [htake_m r, htake_r r]; change (outerOk && _) = false; rw [hoOk, Bool.false_and]
+            | true =>
+              have hscDead : scLive (P_inner tau_i r_i γ tau_tail) (fun _ => 2)
+                  (fun rp => cubeSum (foldTermsAll (innerMulTerms rows m r_i γ tau_tail slots) rp) (K - rp.length))
+                  target rho_pref = false := by
+                change (outerOk && _) = false at hdeadPref
+                rw [hoOk, Bool.true_and] at hdeadPref; exact hdeadPref
+              have hrhoLen : rho_pref.length < K := by simp [rho_pref]; omega
+              let ts := innerMulTerms rows m r_i γ tau_tail slots
+              have hvalidI : TermsValid ts := innerMulTerms_valid rows m r_i γ tau_tail slots
+              have hDI : ∀ t ∈ ts, ∀ i, termDeg t i ≤ (fun _ => 2) i :=
+                innerMulTerms_deg_le_two rows m r_i γ tau_tail slots
+              have hscFlip := sumcheck_flip_bound S hS K (fun _ => 2)
+                (fun rp => cubeSum (foldTermsAll ts rp) (K - rp.length))
+                (fun rp => roundPoly (foldTermsAll ts rp) (K - rp.length - 1))
+                (fun rp r hrp => by
+                  rw [roundPoly_eval (foldTermsAll_valid rp hvalidI), foldTermsAll_snoc]
+                  congr 1; simp only [List.length_append, List.length_cons, List.length_nil]; omega)
+                (fun rp _ => roundPoly_length _ _ _ (fun t ht' => by
+                  have := foldTermsAll_deg (D := fun _ => 2) rp (s := 0)
+                    (fun t0 ht0 i => hDI t0 ht0 i) t ht' 0
+                  simpa only [Nat.zero_add, Nat.add_zero] using this))
+                (fun rp hrp => by
+                  obtain ⟨k, hk⟩ : ∃ k, K - rp.length = k + 1 := ⟨K - rp.length - 1, by omega⟩
+                  have e : ∀ x : BinExt320, K - (rp ++ [x]).length = k := fun x => by
+                    simp only [List.length_append, List.length_cons, List.length_nil]; omega
+                  rw [hk, e, e, cubeSum_succ, foldTermsAll_snoc, foldTermsAll_snoc])
+                (P_inner tau_i r_i γ tau_tail) target rho_pref hrhoLen hscDead
+              refine Nat.le_trans (length_filter_mono S _ _ (fun r _ hr => ?_)) hscFlip
+              unfold live binExtMulLive at hr
+              have hn1 : ¬ ((pref ++ [r]).length < m) := by rw [hlen_snoc]; omega
+              have hn2 : ¬ ((pref ++ [r]).length < 2 * m) := by rw [hlen_snoc]; omega
+              have hn3 : ¬ ((pref ++ [r]).length = 2 * m) := by rw [hlen_snoc]; omega
+              have hn4 : ¬ ((pref ++ [r]).length < 2 * m + 1 + K) := by rw [hlen_snoc]; omega
+              rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_right hn3, ite_eq_right hn4] at hr
+              by_cases h5' : (pref ++ [r]).length < 2 * m + 1 + 2 * K
+              · rw [ite_eq_left h5'] at hr; dsimp only at hr
+                rw [htake_m r, htake_r r, hhead_g r, htake_t r, hdrop_rho r] at hr
+                simp only [Bool.and_eq_true] at hr; exact hr.2
+              · rw [ite_eq_right h5'] at hr
+                unfold binExtMulProtocolAccepts at hr; dsimp only at hr
+                have hrhoFull : (rho_pref ++ [r]).length = K := by
+                  have h5s : ¬ (pref.length + 1 < 2 * m + 1 + 2 * K) := by rw [← hlen_snoc r]; exact h5'
+                  simp [rho_pref]; omega
+                have htake_rho : ((pref ++ [r]).drop (2 * m + 1 + K)).take K = rho_pref ++ [r] := by
+                  rw [hdrop_rho r]; exact List.take_of_length_le (by omega)
+                rw [htake_m r, htake_r r, hhead_g r, htake_t r, htake_rho] at hr
+                simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
+                have hsc := hr.2
+                have htauLen : tau_tail.length = 9 + s := by simp [tau_tail]; omega
+                rw [← mle_stepWeightTab_eq_evalStepWeight rows m s hvalid r_i tau_tail (rho_pref ++ [r]) htauLen hrhoFull γ,
+                  ← innerMulTerms_evalMle] at hsc
+                unfold scLive; dsimp only
+                have hcEq : cubeSum (foldTermsAll ts (rho_pref ++ [r])) (K - (rho_pref ++ [r]).length) =
+                    evalMle ts (rho_pref ++ [r]) := by
+                  rw [hrhoFull, Nat.sub_self, ← evalTerms_foldTermsAll]
+                  show CommRingOps.add CommRingOps.zero (evalTerms (foldTermsAll ts (rho_pref ++ [r])) 0) = _
+                  rw [LawfulCommRing.zero_add]
+                apply decide_eq_true; rw [hcEq]; exact hsc
   have hrbr := rbr_count S live (binExtMulDegAt m s) N hflip N [] (by simp) hdead
   rw [countLive_eq_filter_length, List.length_nil, degSum_binExtMulDegAt] at hrbr
   have hcongr : (tuples S N).filter (fun rs => live ([] ++ rs)) =
-      (tuples S N).filter (binExtMulProtocolAccepts m s A B C slots P_outer P_finals) := by
+      (tuples S N).filter (binExtMulProtocolAccepts rows m s slots P_outer P_finals P_inner) := by
     apply List.filter_congr
     intro rs hrs
     have hl := tuples_length S N rs hrs
@@ -1475,37 +2638,32 @@ theorem binExtMul_outer_zerocheck_and_tail_sound
     unfold live binExtMulLive
     have hn1 : ¬ (rs.length < m) := by omega
     have hn2 : ¬ (rs.length < 2 * m) := by omega
-    have hn3 : ¬ (rs.length ≤ 2 * m + (9 + s)) := by omega
-    rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_right hn3]
+    have hn3 : ¬ (rs.length = 2 * m) := by omega
+    have hn4 : ¬ (rs.length < 2 * m + 1 + K) := by omega
+    have hn5 : ¬ (rs.length < 2 * m + 1 + 2 * K) := by omega
+    rw [ite_eq_right hn1, ite_eq_right hn2, ite_eq_right hn3, ite_eq_right hn4, ite_eq_right hn5]
   rwa [hcongr] at hrbr
 
-/-- Concrete instantiation of `binExtMul_outer_zerocheck_and_tail_sound` over `BinExt320`
-(`|BinExt320.elems| = 2^320`, where `A(i) * B(i) + C(i) ≠ 0` is identical to `sub (mul (A i) (B i)) (C i) ≠ 0`):
-at most a `(4 * m + s + 12) / 2^320` fraction of challenge tuples accept a false multiplication
-or non-zero 192-bit slot tail! -/
-theorem binExtMul_outer_zerocheck_and_tail_sound_binExt320
-    (m s : Nat) (A B C : Nat → BinExt320) (slots : Nat → Fin 512 → Bool)
+/-- **Concrete End-to-End `BinExtMulCo` Soundness over `BinExt320` (`binExtMul_end_to_end_sound_binExt320`).**
+Over `BinExt320` (`|BinExt320.elems| = 2^320`), for any valid CSR `BinExtSystem` (`rows`) and
+committed 512-bit slot table `slots`, if either some row `i < 2^m` violates
+`evalLin slots (rows i).a * evalLin slots (rows i).b + evalLin slots (rows i).c = 0`
+or some slot `slotIdx < 2^s` violates `TailZero (slots slotIdx)`, then at most a
+`(4 * m + 3 * s + 29) / 2^320` fraction of challenge tuples `(tau_i, r_i, γ, tau_tail, rho)`
+accept (including the `(9 + s)`-round degree-2 inner sumcheck error `2 * (9 + s) / 2^320`). -/
+theorem binExtMul_end_to_end_sound_binExt320
+    (rows : Nat → BinExtRow) (m s : Nat) (hvalid : BinExtSystemValid rows m s)
+    (slots : Nat → Fin 512 → Bool)
     (P_outer : List BinExt320 → List BinExt320 → UniPoly BinExt320)
     (P_finals : List BinExt320 → List BinExt320 → (BinExt320 × BinExt320 × BinExt320))
-    (hbad : (∃ i < 2 ^ m, A i * B i + C i ≠ 0) ∨
+    (P_inner : List BinExt320 → List BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → UniPoly BinExt320)
+    (hbad : (∃ i < 2 ^ m, evalLin slots (rows i).a * evalLin slots (rows i).b + evalLin slots (rows i).c ≠ 0) ∨
             (∃ slotIdx < 2 ^ s, ¬ TailZero (slots slotIdx))) :
-    ((tuples BinExt320.elems (2 * m + (9 + s) + 1)).filter
-      (binExtMulProtocolAccepts m s A B C slots P_outer P_finals)).length * 2 ^ 320 ≤
-      (4 * m + s + 12) * (2 ^ 320) ^ (2 * m + (9 + s) + 1) := by
-  have hbadSub :
-      (∃ i < 2 ^ m, CommRingOps.sub (CommRingOps.mul (A i) (B i)) (C i) ≠ CommRingOps.zero) ∨
-      (∃ slotIdx < 2 ^ s, ¬ TailZero (slots slotIdx)) := by
-    rcases hbad with ⟨i, hi, hne⟩ | htail
-    · left
-      refine ⟨i, hi, ?_⟩
-      have hsubEq : CommRingOps.sub (CommRingOps.mul (A i) (B i)) (C i) = A i * B i + C i := by
-        rw [LawfulCommRing.sub_eq_add_neg, binExt_neg_eq]
-        rfl
-      rw [hsubEq]
-      exact hne
-    · exact .inr htail
-  have h := binExtMul_outer_zerocheck_and_tail_sound
-    BinExt320.elems BinExt320.nodup_elems m s A B C slots P_outer P_finals hbadSub
+    ((tuples BinExt320.elems (2 * m + 1 + 2 * (9 + s))).filter
+      (binExtMulProtocolAccepts rows m s slots P_outer P_finals P_inner)).length * 2 ^ 320 ≤
+      (4 * m + 3 * s + 29) * (2 ^ 320) ^ (2 * m + 1 + 2 * (9 + s)) := by
+  have h := binExtMul_end_to_end_sound
+    BinExt320.elems BinExt320.nodup_elems rows m s hvalid slots P_outer P_finals P_inner hbad
   rwa [BinExt320.length_elems] at h
 
 end CombinedSoundness
@@ -1904,13 +3062,37 @@ info: 'PanZk.Zkvm.BinExtRecursion.tail_unconstrained_without_pad_check' depends 
 #guard_msgs in
 #print axioms tildeBetaFrob_eq_rank1_product
 
+/-- info: 'PanZk.Zkvm.BinExtRecursion.gf2_64_frob64_id' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms gf2_64_frob64_id
+
 /--
-info: 'PanZk.Zkvm.BinExtRecursion.binExtMul_outer_zerocheck_and_tail_sound_binExt320' depends on axioms: [propext,
+info: 'PanZk.Zkvm.BinExtRecursion.tildeBetaFrob_eq_rank1_product_mod64' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
 #guard_msgs in
-#print axioms binExtMul_outer_zerocheck_and_tail_sound_binExt320
+#print axioms tildeBetaFrob_eq_rank1_product_mod64
+
+/-- info: 'PanZk.Zkvm.BinExtRecursion.innerCubeSum_eq_folded_target' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms innerCubeSum_eq_folded_target
+
+/--
+info: 'PanZk.Zkvm.BinExtRecursion.mle_stepWeightTab_eq_evalStepWeight' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms mle_stepWeightTab_eq_evalStepWeight
+
+/--
+info: 'PanZk.Zkvm.BinExtRecursion.binExtMul_end_to_end_sound_binExt320' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms binExtMul_end_to_end_sound_binExt320
 
 /-- info: 'PanZk.Zkvm.BinExtRecursion.flatSpineStep_implies_chained_steps' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
