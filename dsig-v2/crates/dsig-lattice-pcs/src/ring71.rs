@@ -877,6 +877,10 @@ pub const CHAL71_L2_SQ: u64 = (CHAL71_T1 + 4 * CHAL71_T2) as u64;
 /// (in exact integers: `70 * 64 = 4480 <= 4489 = 67^2`, giving `46 + 67 = 113`; mechanized in
 /// `Dsig.Crypto.OuterLabSound.mulPhi71_sq_le_113`).
 pub const CHAL71_OP2_CEIL: u64 = 113;
+/// Maximum `[HKKTW26]` (`ePrint 2026/016`) aborting-RO rejection-sampling trials per fold step
+/// (`<= 6` bits challenge-grinding loss: `|C_{28, 9}| / 64 = 2^124.33` degree-1,
+/// `2 / (|C_{28, 9}| / 64) = 2^-123.33` degree-2).
+pub const CHAL71_MAX_TRIALS: u8 = 64;
 
 /// Sample uniformly from `C_{28, 9}` (`28` entries in `{-1, +1}`, `9` entries in `{-2, +2}`).
 pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> Ring71Coeff {

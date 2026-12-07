@@ -10,7 +10,7 @@ use dsig_field::ext5::{EXT_BYTES, Ext5};
 use crate::outer_lab::OuterLabProof;
 use crate::params::{AkitaParams, ColumnKind};
 use crate::prover::AkitaProof;
-use crate::ring71::{RING71_WIRE_BYTES, Ring71Coeff};
+use crate::ring71::{CHAL71_MAX_TRIALS, RING71_WIRE_BYTES, Ring71Coeff};
 use crate::sumcheck::Deg3RoundMsg;
 
 struct Reader<'a>(&'a [u8]);
@@ -54,6 +54,7 @@ impl AkitaProof {
         for e in &self.u_v {
             out.extend_from_slice(&e.to_wire_bytes());
         }
+        out.push(self.row_fold_nonce);
         out.extend_from_slice(&self.outer_lab.to_bytes());
         debug_assert_eq!(out.len(), self.wire_bytes());
         out
@@ -82,6 +83,10 @@ impl AkitaProof {
         let sumcheck_final = r.ext()?;
         let row_evals = (0..s.m_rows).map(|_| r.ext()).collect::<Option<Vec<_>>>()?;
         let u_v = (0..s.kappa_v).map(|_| r.ring71()).collect::<Option<Vec<_>>>()?;
+        let row_fold_nonce = *r.take(1)?.first()?;
+        if row_fold_nonce >= CHAL71_MAX_TRIALS {
+            return None;
+        }
         let (plan, _) = params.lab_for(kind);
         let outer_lab = OuterLabProof::from_bytes(plan, r.0)?;
         Some(Self {
@@ -92,6 +97,7 @@ impl AkitaProof {
             sumcheck_final,
             row_evals,
             u_v,
+            row_fold_nonce,
             outer_lab,
         })
     }
@@ -139,6 +145,10 @@ mod tests {
             let mut bad = bytes.clone();
             bad[off..off + 8].fill(0xff);
             assert!(AkitaProof::from_bytes(&params, kind, &bad).is_none());
+
+            let mut bad_row_nonce = proof.clone();
+            bad_row_nonce.row_fold_nonce = CHAL71_MAX_TRIALS;
+            assert!(AkitaProof::from_bytes(&params, kind, &bad_row_nonce.to_bytes()).is_none());
         }
     }
 }

@@ -14,12 +14,12 @@ use crate::fold_rel::{
     AkitaFoldPublic, BridgeMaskClaim, build_eval_duals, build_round0_extra_traces, limb_weights,
 };
 use crate::outer_lab::{
-    OuterLabProof, commit_round0, prove_after_round0_jl, prove_round0_jl,
+    OuterLabProof, commit_round0, prove_after_round0_jl, prove_round0_jl, rings_l2_sq,
 };
 use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
 use crate::ring71::{
-    NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, decompose_balanced71_into,
-    dot71, sample_chal71_28_9, sample_deg2_71, sample_uniform71,
+    CHAL71_MAX_TRIALS, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
+    decompose_balanced71_into, dot71, sample_chal71_28_9, sample_deg2_71, sample_uniform71,
 };
 use crate::jl::ProveError;
 use crate::sumcheck::{Deg3RoundMsg, OpeningTerms, ZeroCheck, prove_opening_sumcheck};
@@ -38,6 +38,8 @@ pub struct AkitaProof {
     pub row_evals: Vec<Ext5>,
     /// Outer commitment `u_v = B_v * G^{-1}(v)` to the `3 * m_rows` row-evaluation rings `v_{i, s}`.
     pub u_v: Vec<Ring71Coeff>,
+    /// `[HKKTW26]` challenge-selection nonce in `0..CHAL71_MAX_TRIALS` bound before `sample_row_fold_chals`.
+    pub row_fold_nonce: u8,
     /// Outer-committed `LaBRADOR` + exact-`l_2` tail proof over `Ring71`.
     pub outer_lab: OuterLabProof,
 }
@@ -49,7 +51,7 @@ impl AkitaProof {
         let weight_bytes = if self.weight.is_some() { 16 } else { 0 };
         let row_bytes = self.row_evals.len() * EXT_BYTES;
         let uv_bytes = self.u_v.len() * RING71_WIRE_BYTES;
-        1 + weight_bytes + sc_bytes + row_bytes + uv_bytes + self.outer_lab.wire_bytes()
+        1 + weight_bytes + sc_bytes + row_bytes + uv_bytes + 1 + self.outer_lab.wire_bytes()
     }
 }
 
@@ -266,29 +268,53 @@ fn prove_open_after_header(
         tr.absorb(b"akita71/u_v", &e.to_wire_bytes());
     }
 
-    // Fold the `m_rows` leaf rows with short challenges `c_rows[0..m_rows]` in `C_{28, 9}`.
-    let c_rows = sample_row_fold_chals(tr, m_rows);
-    let z: Vec<Ring71Coeff> = par::map_range(row_rings, 32, |j| {
-        let mut acc = [0u128; NTT71_LEN];
-        let mut out = Ring71Acc::ZERO;
-        for row in 0..m_rows {
-            let cr = &c_rows[row];
-            let lr = &leaf_ntt[row][j];
-            for slot in 0..NTT71_LEN {
-                acc[slot] += cr.0[slot].value() as u128 * lr.0[slot].value() as u128;
-            }
-            if row % 32 == 31 {
+    // Fold the `m_rows` leaf rows with short challenges `c_rows[0..m_rows]` in `C_{28, 9}`,
+    // using `[HKKTW26]` (`ePrint 2026/016`) deterministic 64-trial rejection sampling so
+    // correlated-column witnesses never trigger `chi^2_1` / `Exp(1)` JL tails (`<= 6` bits RO loss).
+    let (plan, crs) = params.lab_for(kind);
+    let rest_sq = rings_l2_sq(&state.g_t)
+        .saturating_add(rings_l2_sq(&state.blinders))
+        .saturating_add(rings_l2_sq(&state.g_m))
+        .saturating_add(rings_l2_sq(&g_v));
+    let w1_target_sq = plan.in_bound_sq.saturating_sub(plan.in_bound_sq * 3 / 20);
+
+    let mut best_row_fold: Option<(u8, Transcript, Vec<Ring71Ntt>, Vec<Ring71Coeff>, u128)> = None;
+    for cand_nonce in 0..CHAL71_MAX_TRIALS {
+        let mut cand_tr = tr.clone();
+        cand_tr.absorb(b"akita71/row-fold-nonce", &[cand_nonce]);
+        let cand_c_rows = sample_row_fold_chals(&mut cand_tr, m_rows);
+        let cand_z: Vec<Ring71Coeff> = par::map_range(row_rings, 32, |j| {
+            let mut acc = [0u128; NTT71_LEN];
+            let mut out = Ring71Acc::ZERO;
+            for row in 0..m_rows {
+                let cr = &cand_c_rows[row];
+                let lr = &leaf_ntt[row][j];
                 for slot in 0..NTT71_LEN {
-                    out.0[slot] += Fp::from_u128(acc[slot]);
-                    acc[slot] = 0;
+                    acc[slot] += cr.0[slot].value() as u128 * lr.0[slot].value() as u128;
+                }
+                if row % 32 == 31 {
+                    for slot in 0..NTT71_LEN {
+                        out.0[slot] += Fp::from_u128(acc[slot]);
+                        acc[slot] = 0;
+                    }
                 }
             }
+            for slot in 0..NTT71_LEN {
+                out.0[slot] += Fp::from_u128(acc[slot]);
+            }
+            out.reduce()
+        });
+        let w1_sq = rest_sq.saturating_add(rings_l2_sq(&cand_z));
+        if w1_sq <= w1_target_sq {
+            best_row_fold = Some((cand_nonce, cand_tr, cand_c_rows, cand_z, w1_sq));
+            break;
         }
-        for slot in 0..NTT71_LEN {
-            out.0[slot] += Fp::from_u128(acc[slot]);
+        if best_row_fold.as_ref().is_none_or(|b| w1_sq < b.4) {
+            best_row_fold = Some((cand_nonce, cand_tr, cand_c_rows, cand_z, w1_sq));
         }
-        out.reduce()
-    });
+    }
+    let (row_fold_nonce, chosen_tr, c_rows, z, _) = best_row_fold.expect("CHAL71_MAX_TRIALS > 0");
+    *tr = chosen_tr;
 
     // Assemble `W_1 = (z || g_t || blinders || g_m || g_v)`.
     let mut w1 = Vec::with_capacity(s.w1_len(kind));
@@ -300,7 +326,6 @@ fn prove_open_after_header(
     debug_assert_eq!(w1.len(), s.w1_len(kind));
 
     // Phase 3: Outer-committed LaBRADOR + Exact-`l_2` Tail with merged round-0 trace checks.
-    let (plan, crs) = params.lab_for(kind);
     let committed = commit_round0(crs, plan, tr, w1);
     let (jl0, ws0) = prove_round0_jl(plan, tr, &committed, |t| {
         build_round0_extra_traces(params, kind, &row_evals, &thetas, mask_claim, t)
@@ -328,6 +353,7 @@ fn prove_open_after_header(
         sumcheck_final,
         row_evals,
         u_v,
+        row_fold_nonce,
         outer_lab,
     })
 }
