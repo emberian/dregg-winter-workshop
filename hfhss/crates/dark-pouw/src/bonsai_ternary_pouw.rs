@@ -426,6 +426,10 @@ impl Mlwe5Key {
         let req = t_tok as u64;
         self.rows_used.charge(req, SAMPLE_CAP5).map_err(|rows_used| SampleCapExceeded { requested_rows: req, rows_used, cap: SAMPLE_CAP5 })?;
         let (seed_a, seed_e, batch) = (seeds.draw(b"mlwe5/seed_a"), seeds.draw3(b"mlwe5/seed_e"), self.batches.next());
+        assert!(
+            seed_e.iter().all(|se| *se != seed_a),
+            "Mlwe5 encryption noise seed must never equal public seed_a"
+        );
         let at = a5_limbs_t(&expand_a5(&seed_a, batch, t_tok), t_tok);
         let delta = jr.delta() as i128;
         let mut body = vec![0u64; t_tok * k];
@@ -484,6 +488,8 @@ impl Mlwe5Ct {
 
     /// Residue planes of the centered body zero-padded to `m_pad = ceil(T / pad) * pad` rows.
     pub fn planes_for_miner(&self, pad_multiple: usize, primes: &[Prime]) -> (Vec<Vec<u8>>, usize) {
+        crate::compact_mlwe::validate_d_lwe_for_planes(D_LWE5, primes.len())
+            .expect("D_LWE5 fails 128-bit security for requested plane count");
         let m_pad = self.t_tok.div_ceil(pad_multiple) * pad_multiple;
         let bc = self.centered();
         let planes = par_map(primes.len(), |t| {

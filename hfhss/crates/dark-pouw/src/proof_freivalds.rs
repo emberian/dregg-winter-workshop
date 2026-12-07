@@ -377,6 +377,13 @@ pub fn residue_operand_digest(a: &[u64], rows: usize, cols: usize) -> Digest {
     operand_digest(b'R', a, rows, cols, 8, |v| v)
 }
 
+/// Digest of a `GF(M31)` left operand (`rows x cols`, every entry `< M31`), four bytes per entry.
+pub fn m31_operand_digest(a: &[u32], rows: usize, cols: usize) -> Digest {
+    const P31: u32 = ((1u64 << 31) - 1) as u32;
+    assert!(a.iter().all(|&v| v < P31), "operand entry is not a residue modulo M31");
+    operand_digest(b'3', a, rows, cols, 4, |v| v as u64)
+}
+
 /// Which relation a settlement checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettledRelation {
@@ -386,6 +393,8 @@ pub enum SettledRelation {
     Q5Lift,
     /// `C = A * W mod p61` ([`settle_gemm_mod_p61`]); binds the product only modulo `p61`.
     GemmModP61,
+    /// `Y = B * W mod M31` ([`settle_gemm_mod_m31`]); public key-free 6-probe (`> 185`-bit) `M31` settlement.
+    GemmModM31,
 }
 
 /// What one settlement established: the product of the operands with these digests, shapes and range,
@@ -581,6 +590,104 @@ pub fn settle_gemm_mod_p61(
         .then(|| Settled::issue(c_q.to_vec(), statement))
 }
 
+const M31_U64: u64 = (1u64 << 31) - 1;
+const M31_PROBES: usize = 6; // M31^6 > 2^185.9 soundness per Fiat-Shamir query
+
+#[inline(always)]
+fn red_m31(x: u64) -> u64 {
+    let r = (x & M31_U64) + (x >> 31);
+    let r = (r & M31_U64) + (r >> 31);
+    if r >= M31_U64 { r - M31_U64 } else { r }
+}
+
+#[inline(always)]
+fn red_m31_i64(x: i64) -> u64 {
+    let r = red_m31(x.unsigned_abs());
+    if x < 0 && r != 0 { M31_U64 - r } else { r }
+}
+
+fn m31_settlement_probes(st: &SettledStatement, y_m31: &[u32]) -> Vec<[u32; M31_PROBES]> {
+    let mut h = Ts::new(ds::FREIVALDS);
+    h.absorb(b"dark-pouw/gemm-mod-m31-settlement/v1")
+        .absorb(&st.context)
+        .absorb(&st.a_digest)
+        .absorb(&st.w_digest)
+        .absorb_u64(st.m as u64)
+        .absorb_u64(st.k as u64)
+        .absorb_u64(st.n as u64)
+        .absorb_u64(M31_U64);
+    let mut raw_buf = [0u8; 4096];
+    for chunk in y_m31.chunks(1024) {
+        for (idx, &v) in chunk.iter().enumerate() {
+            raw_buf[4 * idx..4 * (idx + 1)].copy_from_slice(&v.to_le_bytes());
+        }
+        h.absorb(&raw_buf[..4 * chunk.len()]);
+    }
+    let mut rd = h.reader();
+    (0..st.n).map(|_| std::array::from_fn(|_| rd.next_below(M31_U64) as u32)).collect()
+}
+
+/// Public key-free Freivalds settlement of `Y = B * W mod M31` for `B in [0, M31)^{m x k}`,
+/// `INT8` `W in [-127, 127]^{k x n}`, and `Y in [0, M31)^{m x n}`.
+///
+/// Absorbs the full committed `(B, W, Y)` transcript (`context_bind`, `m31_operand_digest(B)`,
+/// `weight_digest_i8(W)`, dims, modulus `M31`, and every entry of `Y`) **before** deriving
+/// `6` independent `GF(M31)` challenges (`err <= M31^-6 < 2^-185`), returning an unforgeable
+/// [`Settled<Vec<u32>>`] token strictly before any secret custodian share or probe key is touched.
+pub fn settle_gemm_mod_m31(
+    b_m31: &[u32], w: &[i8], y_m31: &[u32], m: usize, k: usize, n: usize, context_bind: &Digest,
+) -> Option<Settled<Vec<u32>>> {
+    if m.checked_mul(k) != Some(b_m31.len()) || k.checked_mul(n) != Some(w.len()) || m.checked_mul(n) != Some(y_m31.len()) {
+        return None;
+    }
+    if b_m31.iter().chain(y_m31).any(|&v| v as u64 >= M31_U64) || w.iter().any(|&v| v.unsigned_abs() as u64 > W_ABS_MAX) {
+        return None;
+    }
+    let statement = SettledStatement {
+        relation: SettledRelation::GemmModM31,
+        m, k, n, a_abs_max: M31_U64 - 1,
+        a_digest: m31_operand_digest(b_m31, m, k),
+        w_digest: weight_digest_i8(w, k, n),
+        context: *context_bind,
+    };
+    let v = m31_settlement_probes(&statement, y_m31);
+    let wv: Vec<[u64; M31_PROBES]> = par_map(k, |kk| {
+        let row = &w[kk * n..(kk + 1) * n];
+        let mut acc = [0i128; M31_PROBES];
+        for (&wv_ij, vx) in row.iter().zip(&v) {
+            let s = wv_ij as i128;
+            for l in 0..M31_PROBES {
+                acc[l] += s * (vx[l] as i128);
+            }
+        }
+        std::array::from_fn(|l| {
+            let mag = (acc[l].unsigned_abs() % M31_U64 as u128) as u64;
+            if acc[l] < 0 && mag != 0 { M31_U64 - mag } else { mag }
+        })
+    });
+    let rows_ok = par_map(m, |i| {
+        let brow = &b_m31[i * k..(i + 1) * k];
+        let yrow = &y_m31[i * n..(i + 1) * n];
+        let mut lhs = [0u128; M31_PROBES];
+        for (&bv, wvx) in brow.iter().zip(&wv) {
+            let b = bv as u128;
+            for l in 0..M31_PROBES {
+                lhs[l] += b * (wvx[l] as u128);
+            }
+        }
+        let mut rhs = [0u128; M31_PROBES];
+        for (&yv, vx) in yrow.iter().zip(&v) {
+            let y = yv as u128;
+            for l in 0..M31_PROBES {
+                rhs[l] += y * (vx[l] as u128);
+            }
+        }
+        (0..M31_PROBES).all(|l| (lhs[l] % M31_U64 as u128) == (rhs[l] % M31_U64 as u128))
+    });
+    let _ = red_m31_i64;
+    rows_ok.into_iter().all(|ok| ok).then(|| Settled::issue(y_m31.to_vec(), statement))
+}
+
 /// Exact `A * W` over `Z` for centered `|a| < 2^47` and `INT8` `W` (an honest miner's integer output), through one
 /// signed 24-bit limb GEMM: `a = a_hi * 2^24 + a_lo`, `0 <= a_lo < 2^24`, `|a_hi| <= 2^23`.
 pub fn exact_int_gemm(a: &[i64], w: &[i8], m: usize, k: usize, n: usize) -> Vec<i128> {
@@ -731,5 +838,46 @@ mod tests {
             assert_ne!(p.0, p0.0, "p61 probe ignores {label}");
             assert_ne!(p.1, p0.1, "M61 probes ignore {label}");
         }
+    }
+
+    /// Public `M31` Freivalds settlement absorbs full committed `(B, W, Y)` BEFORE deriving
+    /// challenges, rejects any single-entry tamper in `B`, `W`, or `Y`, and moves the challenge.
+    #[test]
+    fn rejects_m31_settlement_challenge_binds_all_operands_and_output() {
+        let (m, k, n) = (8usize, 32usize, 16usize);
+        let mut rng = SplitMix64::new(0x3131);
+        let b: Vec<u32> = (0..m * k).map(|_| (rng.next_u64() % M31_U64) as u32).collect();
+        let w: Vec<i8> = (0..k * n).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
+        let y: Vec<u32> = (0..m * n)
+            .map(|idx| {
+                let (i, j) = (idx / n, idx % n);
+                let acc: i128 = (0..k).map(|kk| b[i * k + kk] as i128 * w[kk * n + j] as i128).sum();
+                acc.rem_euclid(M31_U64 as i128) as u32
+            })
+            .collect();
+        let ctx = [0xC7u8; 32];
+        let settled = settle_gemm_mod_m31(&b, &w, &y, m, k, n, &ctx).expect("honest M31 product settles");
+        let st = *settled.statement();
+        assert_eq!(st.relation, SettledRelation::GemmModM31);
+        assert_eq!(st.a_digest, m31_operand_digest(&b, m, k));
+        assert_eq!(st.w_digest, weight_digest_i8(&w, k, n));
+
+        let mut b_bad = b.clone();
+        b_bad[3 * k + 7] = ((b_bad[3 * k + 7] as u64 + 1) % M31_U64) as u32;
+        let mut w_bad = w.clone();
+        w_bad[5 * n + 2] = if w_bad[5 * n + 2] == 127 { 126 } else { w_bad[5 * n + 2] + 1 };
+        let mut y_bad = y.clone();
+        y_bad[2 * n + 9] = ((y_bad[2 * n + 9] as u64 + 1) % M31_U64) as u32;
+
+        assert!(settle_gemm_mod_m31(&b_bad, &w, &y, m, k, n, &ctx).is_none());
+        assert!(settle_gemm_mod_m31(&b, &w_bad, &y, m, k, n, &ctx).is_none());
+        assert!(settle_gemm_mod_m31(&b, &w, &y_bad, m, k, n, &ctx).is_none());
+
+        let p0 = m31_settlement_probes(&st, &y);
+        let st_b = SettledStatement { a_digest: m31_operand_digest(&b_bad, m, k), ..st };
+        let st_w = SettledStatement { w_digest: weight_digest_i8(&w_bad, k, n), ..st };
+        assert_ne!(m31_settlement_probes(&st_b, &y), p0, "M31 probe must absorb B");
+        assert_ne!(m31_settlement_probes(&st_w, &y), p0, "M31 probe must absorb W");
+        assert_ne!(m31_settlement_probes(&st, &y_bad), p0, "M31 probe must absorb Y");
     }
 }
