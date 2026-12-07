@@ -181,3 +181,136 @@ fn punctured_batch_is_unrecoverable_and_others_survive() {
     assert_eq!(c[0].auth_vector(&pp, 43, 7, 100).unwrap().val, other);
     assert!(c[0].seed_bytes() < 8 * 1024);
 }
+
+fn n_custodians(n_parties: usize, threshold: usize) -> (Vec<CustodianPcg>, PublicParams, Vec<ggm::Seed>) {
+    let mut e = OsEntropy::open().unwrap();
+    let masks = cnf_subsets(n_parties, threshold).unwrap();
+    let subset_seeds: Vec<ggm::Seed> = (0..masks.len()).map(|_| e.seed32()).collect();
+    let parties = CustodianPcg::committee_from_subset_seeds(n_parties, threshold, &subset_seeds).unwrap();
+    let pp = PublicParams::new(e.seed32());
+    (parties, pp, subset_seeds)
+}
+
+fn sum_n(shares: &[&[u64]], k: usize) -> u64 {
+    shares.iter().fold(0u64, |acc, s| field::add(acc, s[k]))
+}
+
+#[test]
+fn generalized_cnf_committees_triples_macs_dots_and_sacrifice() {
+    for (n_parties, threshold, len) in [
+        (3usize, 1usize, 128usize),
+        (5, 1, 128),
+        (5, 2, 128),
+        (7, 1, 128),
+        (7, 2, 64),
+        (7, 3, 64),
+        (64, 1, 16),
+    ] {
+        let (c, pp, _) = n_custodians(n_parties, threshold);
+        assert_eq!(c.len(), n_parties);
+        let alpha = c.iter().fold(Ext5::ZERO, |acc, p| acc.add(p.alpha_share()));
+
+        let t: Vec<TripleShare> = c.iter().map(|p| p.triples_len(&pp, 11, len).unwrap()).collect();
+        let t2: Vec<TripleShare> = c.iter().map(|p| p.triples_len(&pp, 12, len).unwrap()).collect();
+
+        let xs: Vec<&[u64]> = t.iter().map(|s| s.x.val.as_slice()).collect();
+        let ys: Vec<&[u64]> = t.iter().map(|s| s.y.val.as_slice()).collect();
+        let zs: Vec<&[u64]> = t.iter().map(|s| s.z.as_slice()).collect();
+        let mut expected_dot = 0u64;
+        for k in 0..len {
+            let x = sum_n(&xs, k);
+            let y = sum_n(&ys, k);
+            let z = sum_n(&zs, k);
+            assert_eq!(z, field::mul(x, y), "triple mismatch for ({threshold}, {n_parties}) at {k}");
+            let mx = t.iter().fold(Ext5::ZERO, |acc, s| acc.add(s.x.mac[k]));
+            let my = t.iter().fold(Ext5::ZERO, |acc, s| acc.add(s.y.mac[k]));
+            assert_eq!(mx, alpha.scale(x), "x MAC mismatch for ({threshold}, {n_parties}) at {k}");
+            assert_eq!(my, alpha.scale(y), "y MAC mismatch for ({threshold}, {n_parties}) at {k}");
+            expected_dot = field::add(expected_dot, z);
+        }
+
+        let got_dot = c
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (i, p)| field::add(acc, p.dot_share(&t[i].x.rep, &t[i].y.rep, 11, 99).unwrap()));
+        assert_eq!(got_dot, expected_dot, "dot_share mismatch for ({threshold}, {n_parties})");
+
+        // Zero-communication authentication of subset-known scalars.
+        let n_subsets = cnf_subsets(n_parties, threshold).unwrap().len();
+        for pair in [0, n_subsets / 2, n_subsets - 1] {
+            let v = 987_654_321u64;
+            let parts: Vec<(u64, Ext5)> = c.iter().map(|p| p.pair_known_auth(pair, v)).collect();
+            let v_sum = parts.iter().fold(0u64, |acc, (x, _)| field::add(acc, *x));
+            let m_sum = parts.iter().fold(Ext5::ZERO, |acc, (_, m)| acc.add(*m));
+            assert_eq!(v_sum, v, "pair_known_auth val for ({threshold}, {n_parties}) subset {pair}");
+            assert_eq!(m_sum, alpha.scale(v), "pair_known_auth mac for ({threshold}, {n_parties}) subset {pair}");
+        }
+
+        // N-party sacrifice accepts honest triples and rejects tampering.
+        assert_eq!(sacrifice_check(&c, &t, &t2), Ok(()));
+        let mut bad_z: Vec<TripleShare> = c.iter().map(|p| p.triples_len(&pp, 11, len).unwrap()).collect();
+        bad_z[n_parties - 1].z[len / 2] = field::add(bad_z[n_parties - 1].z[len / 2], 1);
+        assert_eq!(sacrifice_check(&c, &bad_z, &t2), Err(PcgError::TripleCheck));
+
+        let mut bad_x: Vec<TripleShare> = c.iter().map(|p| p.triples_len(&pp, 11, len).unwrap()).collect();
+        bad_x[n_parties / 2].x.val[0] = field::add(bad_x[n_parties / 2].x.val[0], 7);
+        assert_eq!(sacrifice_check(&c, &bad_x, &t2), Err(PcgError::MacCheck));
+    }
+}
+
+#[test]
+fn generalized_cnf_hides_secrets_from_any_t_colluding_custodians() {
+    let mut e = OsEntropy::open().unwrap();
+    for (n_parties, threshold) in [(5usize, 2usize), (7, 3)] {
+        let masks = cnf_subsets(n_parties, threshold).unwrap();
+        let seeds: Vec<ggm::Seed> = (0..masks.len()).map(|_| e.seed32()).collect();
+        let pp = PublicParams::new(e.seed32());
+        let honest = CustodianPcg::committee_from_subset_seeds(n_parties, threshold, &seeds).unwrap();
+
+        // Pick a coalition of size `threshold` (specifically the excluded set of subset `missing_idx`).
+        let missing_idx = masks.len() / 2;
+        let missing_mask = masks[missing_idx];
+        let coalition: Vec<usize> = (0..n_parties).filter(|&p| (missing_mask >> p) & 1 == 0).collect();
+        assert_eq!(coalition.len(), threshold);
+
+        // Replace ONLY the unobserved subset's seed; the coalition's entire view must be bit-identical
+        // while the global secret and MAC key change completely.
+        let mut alt_seeds = seeds.clone();
+        alt_seeds[missing_idx] = e.seed32();
+        let alt = CustodianPcg::committee_from_subset_seeds(n_parties, threshold, &alt_seeds).unwrap();
+
+        let t_a: Vec<TripleShare> = honest.iter().map(|p| p.triples_len(&pp, 3, 32).unwrap()).collect();
+        let t_b: Vec<TripleShare> = alt.iter().map(|p| p.triples_len(&pp, 3, 32).unwrap()).collect();
+        for &cid in &coalition {
+            assert_eq!(t_a[cid].x.val, t_b[cid].x.val);
+            assert_eq!(t_a[cid].x.mac, t_b[cid].x.mac);
+            assert_eq!(t_a[cid].y.val, t_b[cid].y.val);
+            assert_eq!(t_a[cid].z, t_b[cid].z);
+            assert_eq!(honest[cid].alpha_share(), alt[cid].alpha_share());
+        }
+        let x_a: Vec<u64> = (0..32).map(|k| t_a.iter().fold(0u64, |acc, s| field::add(acc, s.x.val[k]))).collect();
+        let x_b: Vec<u64> = (0..32).map(|k| t_b.iter().fold(0u64, |acc, s| field::add(acc, s.x.val[k]))).collect();
+        assert_ne!(x_a, x_b);
+
+        // Puncturing batch 3 blocks re-expansion on every custodian while preserving batch 4.
+        let mut mut_c = honest;
+        let b4_before = mut_c[0].auth_vector(&pp, 4, 0, 16).unwrap().val;
+        for p in &mut mut_c {
+            p.puncture(3);
+            assert!(matches!(p.triples_len(&pp, 3, 16), Err(PcgError::Punctured(3))));
+        }
+        assert_eq!(mut_c[0].auth_vector(&pp, 4, 0, 16).unwrap().val, b4_before);
+    }
+}
+
+#[test]
+fn cnf_committee_rejects_invalid_parameters() {
+    assert_eq!(cnf_subsets(2, 1), Err(PcgError::InvalidCommittee));
+    assert_eq!(cnf_subsets(4, 2), Err(PcgError::InvalidCommittee));
+    assert_eq!(cnf_subsets(5, 0), Err(PcgError::InvalidCommittee));
+    assert_eq!(cnf_subsets(5, 3), Err(PcgError::InvalidCommittee));
+    assert_eq!(cnf_subsets(65, 1), Err(PcgError::InvalidCommittee));
+    assert_eq!(cnf_subsets(20, 9), Err(PcgError::InvalidCommittee)); // binom(20, 9) > MAX_CNF_SHARES
+    assert!(CustodianPcg::committee_from_subset_seeds(5, 1, &[[0u8; 32]; 4]).is_err());
+    assert!(CustodianPcg::new_committee(5, 5, 1, &[]).is_err());
+}

@@ -44,26 +44,39 @@ fn next_claim(claim: BinExt, [c0, c2, c3]: [BinExt; 3], r: BinExt) -> BinExt {
     c0 ^ (r * (c1 ^ (r * (c2 ^ (r * c3)))))
 }
 
+/// Multiply two `BinExt` elements, skipping multiplication when either operand is `BinExt::ONE`.
+#[inline(always)]
+pub(crate) fn mul_skip_one(a: BinExt, b: BinExt) -> BinExt {
+    if a == BinExt::ONE {
+        b
+    } else if b == BinExt::ONE {
+        a
+    } else {
+        a * b
+    }
+}
+
 /// `V_{m-1}` from `V_m`.
 fn halve(v: &[BinExt]) -> Vec<BinExt> {
-    par::map_range(v.len() / 2, 1 << 12, |y| v[2 * y] * v[2 * y + 1])
+    par::map_range(v.len() / 2, 1 << 12, |y| mul_skip_one(v[2 * y], v[2 * y + 1]))
 }
 
 /// Fold `v` in-place (for small buffers) or into a half-sized buffer (for large parallel buffers),
-/// avoiding allocating a full-sized copy alongside the original.
+/// avoiding allocating a full-sized copy alongside the original and skipping `lo == hi` multiplies.
 pub(crate) fn fold_in_place(v: &mut Vec<BinExt>, r: BinExt) {
     let half = v.len() / 2;
     if half <= (1 << 13) {
         for j in 0..half {
             let lo = v[2 * j];
-            let hi = v[2 * j + 1];
-            v[j] = lo ^ (r * (lo ^ hi));
+            let diff = lo ^ v[2 * j + 1];
+            v[j] = if diff == BinExt::ZERO { lo } else { lo ^ (r * diff) };
         }
         v.truncate(half);
     } else {
         let next = par::map_range(half, 1 << 12, |j| {
             let lo = v[2 * j];
-            lo ^ (r * (lo ^ v[2 * j + 1]))
+            let diff = lo ^ v[2 * j + 1];
+            if diff == BinExt::ZERO { lo } else { lo ^ (r * diff) }
         });
         *v = next;
     }
@@ -118,7 +131,8 @@ impl DenseOracle {
     }
 }
 
-/// Combine one pair `(e0, e1, a0, a1, b0, b1)` into `[c0, eval1, c2, c3]` using 7 multiplications.
+/// Combine one pair `(e0, e1, a0, a1, b0, b1)` into `[c0, eval1, c2, c3]` using 8 multiplications
+/// (using `c2 = e1 * (da * db) ^ de * (a0*b0 ^ a1*b1)` in characteristic 2).
 #[inline(always)]
 pub(crate) fn pair_cubic(
     e0: BinExt,
@@ -129,12 +143,51 @@ pub(crate) fn pair_cubic(
     b1: BinExt,
 ) -> [BinExt; 4] {
     let (de, da, db) = (e0 ^ e1, a0 ^ a1, b0 ^ b1);
-    let ea = de * da;
-    let c0 = e0 * a0 * b0;
-    let eval1 = e1 * a1 * b1;
-    let c3 = ea * db;
-    let c2 = (ea * b0) ^ (((de * a0) ^ (e0 * da)) * db);
+    let ab0 = a0 * b0;
+    let ab1 = a1 * b1;
+    let c0 = e0 * ab0;
+    let eval1 = e1 * ab1;
+    let dadb = da * db;
+    let c3 = de * dadb;
+    let c2 = (e1 * dadb) ^ (de * (ab0 ^ ab1));
     [c0, eval1, c2, c3]
+}
+
+/// Specialized [`pair_cubic`] when `a1 == ONE && b1 == ONE`, using 4 multiplications (or 0 when
+/// `a0 == ONE && b0 == ONE`): `c2 = c0 ^ e0 ^ e1 * (a0 ^ b0)`, `c3 = de * (ab0 ^ a0 ^ b0 ^ 1)`.
+#[inline(always)]
+pub(crate) fn pair_cubic_right_one(e0: BinExt, e1: BinExt, a0: BinExt, b0: BinExt) -> [BinExt; 4] {
+    if a0 == BinExt::ONE && b0 == BinExt::ONE {
+        return [e0, e1, BinExt::ZERO, BinExt::ZERO];
+    }
+    let ab0 = mul_skip_one(a0, b0);
+    let c0 = e0 * ab0;
+    let s = a0 ^ b0;
+    let c3 = (e0 ^ e1) * (ab0 ^ s ^ BinExt::ONE);
+    let c2 = c0 ^ e0 ^ (e1 * s);
+    [c0, e1, c2, c3]
+}
+
+/// [`pair_cubic`] with fast-paths for `ONE`-padded sparse layers (`0` muls when all four are
+/// `ONE`, `4` muls when `a1 == b1 == ONE`, `8` muls otherwise).
+#[inline(always)]
+pub(crate) fn pair_cubic_sparse(
+    e0: BinExt,
+    e1: BinExt,
+    a0: BinExt,
+    a1: BinExt,
+    b0: BinExt,
+    b1: BinExt,
+) -> [BinExt; 4] {
+    if a1 == BinExt::ONE && b1 == BinExt::ONE {
+        return pair_cubic_right_one(e0, e1, a0, b0);
+    }
+    if a0 == BinExt::ONE && b0 == BinExt::ONE {
+        let [c1, c0, c2, c3] = pair_cubic_right_one(e1, e0, a1, b1);
+        // Substituting `X -> 1 + X`: `P(0)=c0, P(1)=c1, c3'=c3, c2'=c2 ^ c3`.
+        return [c0, c1, c2 ^ c3, c3];
+    }
+    pair_cubic(e0, e1, a0, a1, b0, b1)
 }
 
 impl LayerProdOracle for DenseOracle {

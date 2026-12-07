@@ -86,18 +86,20 @@ impl Interleaved {
         );
         let mask_code = SecretBuffer::new(encode_ext_folded(&mask, d.log_domain, d.step_vars));
         let mut hashes = vec![[0; DIGEST_BYTES]; d.fibers];
-        crate::pcs::fill_indexed(&mut hashes, |j| {
-            let words = SecretBuffer::new(symbols(&codes, d, j));
+        let arity = d.arity();
+        par_chunks_mut(&mut hashes, |off, part| {
             hasher
-                .leaf_interleaved(
+                .leaves_interleaved_from_codes(
                     &nonce,
-                    j as u32,
-                    &hasher.salt(&salt, j as u32),
-                    d.arity(),
-                    &words,
-                    mask_code[j],
+                    &salt,
+                    off,
+                    &codes,
+                    d.fibers,
+                    arity,
+                    &mask_code,
+                    part,
                 )
-                .expect("validated fiber width")
+                .expect("validated fiber width");
         });
         Some(Self {
             hasher,
@@ -152,11 +154,15 @@ impl Interleaved {
             cpu_oracle,
             &cpu_folds,
             |idx, chals, beta| {
+                let idx_u32: Vec<u32> = idx.iter().map(|&j| j as u32).collect();
+                let mut salts = vec![[0u8; SALT_BYTES]; idx.len()];
+                self.hasher.salts_batch(&self.salt, &idx_u32, &mut salts);
                 let query = Stage0Query {
                     leaves: idx
                         .iter()
-                        .map(|&j| Stage0Leaf {
-                            salt: self.hasher.salt(&self.salt, j as u32),
+                        .zip(salts)
+                        .map(|(&j, salt)| Stage0Leaf {
+                            salt,
                             z: symbols(&self.codes, d, j),
                             r: self.mask_code[j],
                         })
@@ -203,26 +209,16 @@ pub(in crate::zk_hem) fn verify(
             {
                 return None;
             }
-            let digests: Vec<_> = idx
-                .iter()
-                .zip(&q.leaves)
-                .map(|(&j, leaf)| {
-                    if leaf.z.len() != words {
-                        return None;
-                    }
-                    Some((
-                        j,
-                        hasher.leaf_interleaved(
-                            nonce,
-                            j as u32,
-                            &leaf.salt,
-                            d.arity(),
-                            &leaf.z,
-                            leaf.r,
-                        )?,
-                    ))
-                })
-                .collect::<Option<_>>()?;
+            let mut raw_digests = vec![[0u8; DIGEST_BYTES]; idx.len()];
+            hasher.leaves_interleaved_batch(
+                nonce,
+                d.arity(),
+                words,
+                idx,
+                &q.leaves,
+                &mut raw_digests,
+            )?;
+            let digests: Vec<(usize, Digest)> = idx.iter().copied().zip(raw_digests).collect();
             verify_multiproof(hasher, 0, d.log_leaves(), root, &digests, &q.siblings)
                 .then(|| shifts(q, d, idx, weights, chals, beta))
         },

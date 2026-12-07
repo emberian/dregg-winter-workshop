@@ -1,6 +1,5 @@
-//! Shared Quintic `Fp5` WHIR stage-folding geometry, multilinear Möbius transforms, and
-//! bounded parallel slice fill helpers used by [`crate::hem_quintic`], [`crate::zk_hem::v2`],
-//! and [`crate::zk_hem::recursive_ivc`].
+//! Shared Quintic `Fp5` WHIR stage-folding geometry and multilinear Möbius transforms
+//! used by [`crate::hem_quintic`], [`crate::zk_hem::v2`], and [`crate::zk_hem::recursive_ivc`].
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -166,18 +165,6 @@ pub fn hypercube_to_monomial_coeffs(evals: &[Goldilocks]) -> Vec<Goldilocks> {
     let mut coeffs = evals.to_vec();
     hypercube_to_monomial_in_place(&mut coeffs, 32_768);
     coeffs
-}
-
-pub(crate) fn fill_indexed<T, F>(out: &mut [T], f: F)
-where
-    T: Send,
-    F: Fn(usize) -> T + Sync,
-{
-    crate::zk_hem::v2::pcs::par_chunks_mut(out, |off, part| {
-        for (i, dst) in part.iter_mut().enumerate() {
-            *dst = f(off + i);
-        }
-    });
 }
 
 #[cfg(test)]

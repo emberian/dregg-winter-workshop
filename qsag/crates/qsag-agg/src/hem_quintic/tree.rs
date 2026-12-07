@@ -156,6 +156,45 @@ impl CanopyHash<50> for Turbo {
             out[i] = self.node(indices[i], &pairs[i].0, &pairs[i].1);
         }
     }
+    fn nodes_from_children(self, start_idx: u32, children: &[[u8; 50]], out: &mut [[u8; 50]]) {
+        debug_assert_eq!(children.len(), 2 * out.len());
+        let mut i = 0usize;
+        if qsag_asm::cpuid::probe_capabilities().avx512 {
+            while i + 8 <= out.len() {
+                let bufs: [[u8; 105]; 8] = core::array::from_fn(|k| {
+                    let c = 2 * (i + k);
+                    pack_turbo_node(start_idx + (i + k) as u32, &children[c], &children[c + 1])
+                });
+                let refs: [&[u8]; 8] = core::array::from_fn(|k| bufs[k].as_slice());
+                let digests = turboshake256_from_midstate_50_x8(&TURBO, refs);
+                out[i..i + 8].copy_from_slice(&digests);
+                i += 8;
+            }
+        }
+        while i + 4 <= out.len() {
+            let bufs: [[u8; 105]; 4] = core::array::from_fn(|k| {
+                let c = 2 * (i + k);
+                pack_turbo_node(start_idx + (i + k) as u32, &children[c], &children[c + 1])
+            });
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| bufs[k].as_slice());
+            let digests = turboshake256_from_midstate_50_x4(&TURBO, refs);
+            out[i..i + 4].copy_from_slice(&digests);
+            i += 4;
+        }
+        let rem = out.len() - i;
+        if rem >= 2 {
+            let bufs: [[u8; 105]; 4] = core::array::from_fn(|k| {
+                let idx = i + k.min(rem - 1);
+                let c = 2 * idx;
+                pack_turbo_node(start_idx + idx as u32, &children[c], &children[c + 1])
+            });
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| bufs[k].as_slice());
+            let digests = turboshake256_from_midstate_50_x4(&TURBO, refs);
+            out[i..i + rem].copy_from_slice(&digests[..rem]);
+        } else if rem == 1 {
+            out[i] = self.node(start_idx + i as u32, &children[2 * i], &children[2 * i + 1]);
+        }
+    }
     fn root(self, stage: u8, depth: u8, top: &[u8; 50]) -> [u8; 50] {
         let mut buf = [0u8; 53];
         buf[0] = 2;
@@ -184,8 +223,8 @@ fn encode_gl24_digest(d: qsag_whir_verified::Gl24Digest) -> [u8; 56] {
 impl Hash<56> for Gl24 {
     fn hash(self, input: &[u8]) -> [u8; 56] {
         let total = TREE.len() + input.len();
-        if total <= 512 {
-            let mut buf = [0u8; 512];
+        if total <= 2624 {
+            let mut buf = [0u8; 2624];
             buf[..TREE.len()].copy_from_slice(TREE);
             buf[TREE.len()..total].copy_from_slice(input);
             return poseidon2_gl24_hash56(GL_DOMAIN, &buf[..total]);

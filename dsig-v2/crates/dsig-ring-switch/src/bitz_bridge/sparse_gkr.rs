@@ -25,8 +25,32 @@ use dsig_field::par;
 use super::{BitzParams, COORDS, K_VARS, Public, T_VARS, for_each_rows_mut, g_pow_u64, word_bit};
 use crate::bitz_gkr::{
     self, DenseOracle, GrandProductProof, LayerProdOracle, ZkGkrMasks, ZkGrandProductProof, ZkLeafClaim, eq1,
-    fold_in_place, pair_cubic,
+    fold_in_place, mul_skip_one, pair_cubic, pair_cubic_right_one, pair_cubic_sparse,
 };
+
+/// Run `f(first_row, a_rows, b_rows)` over paired contiguous slices of `width` entries each in parallel.
+fn for_each_pair_rows_mut<T: Send>(
+    a: &mut [T],
+    b: &mut [T],
+    width: usize,
+    min_rows: usize,
+    f: impl Fn(usize, &mut [T], &mut [T]) + Sync,
+) {
+    debug_assert_eq!(a.len(), b.len());
+    let rows = a.len() / width;
+    let workers = par::threads().min(rows.div_ceil(min_rows.max(1))).max(1);
+    if workers == 1 {
+        f(0, a, b);
+        return;
+    }
+    let per = rows.div_ceil(workers);
+    std::thread::scope(|s| {
+        for (k, (pa, pb)) in a.chunks_mut(per * width).zip(b.chunks_mut(per * width)).enumerate() {
+            let f = &f;
+            s.spawn(move || f(k * per, pa, pb));
+        }
+    });
+}
 
 /// Default upper bound (in `BinExt` elements, 40 B each) for one cached small-layer table.
 /// `1 << 19` elements = `20 MiB` ceiling (actual `12.5 MiB` at `log_n = 23` for `V_9`, `25 MiB`
@@ -290,20 +314,16 @@ fn build_hat_mask_pairs(
         }
         acc
     };
-    let rows: Vec<(Vec<BinExt>, Vec<BinExt>)> = par::map_range(kj_count, 8, |kj| {
-        let (j, k) = (kj / COORDS, kj % COORDS);
-        let mut ra = vec![BinExt::ONE; b1_pairs];
-        let mut rb = vec![BinExt::ONE; b1_pairs];
-        for y in 0..b1_pairs {
-            ra[y] = prod_slice(j, k, (2 * y) << t, (2 * y + 1) << t);
-            rb[y] = prod_slice(j, k, (2 * y + 1) << t, (2 * y + 2) << t);
+    for_each_pair_rows_mut(&mut ma, &mut mb, b1_pairs, 8, |first_kj, pa, pb| {
+        for (dkj, (ra, rb)) in pa.chunks_exact_mut(b1_pairs).zip(pb.chunks_exact_mut(b1_pairs)).enumerate() {
+            let kj = first_kj + dkj;
+            let (j, k) = (kj / COORDS, kj % COORDS);
+            for y in 0..b1_pairs {
+                ra[y] = prod_slice(j, k, (2 * y) << t, (2 * y + 1) << t);
+                rb[y] = prod_slice(j, k, (2 * y + 1) << t, (2 * y + 2) << t);
+            }
         }
-        (ra, rb)
     });
-    for (kj, (ra, rb)) in rows.into_iter().enumerate() {
-        ma[kj * b1_pairs..(kj + 1) * b1_pairs].copy_from_slice(&ra);
-        mb[kj * b1_pairs..(kj + 1) * b1_pairs].copy_from_slice(&rb);
-    }
     (ma, mb, b1_pair_vars)
 }
 
@@ -356,14 +376,15 @@ fn build_hat_small_layers(
         });
     }
 
-    // Build `mask` (`blind = 1`) at `m_small`.
+    // Build `mask` (`blind = 1`) at `m_small` directly in-place.
     let active_b1 = hat_active_b1_entries(kb, prod_vars, m_small);
     let mut mask_top = vec![BinExt::ONE; kj_count * active_b1];
-    let mcols: Vec<Vec<BinExt>> = par::map_range(kj_count, 8, |kj| {
-        let (j, k) = (kj / COORDS, kj % COORDS);
-        let base = (k << T_VARS) + (j << (T_VARS + K_VARS));
-        (0..active_b1)
-            .map(|q| {
+    for_each_rows_mut(&mut mask_top, active_b1, 8, |first_kj, part| {
+        for (dkj, dst) in part.chunks_exact_mut(active_b1).enumerate() {
+            let kj = first_kj + dkj;
+            let (j, k) = (kj / COORDS, kj % COORDS);
+            let base = (k << T_VARS) + (j << (T_VARS + K_VARS));
+            for (q, slot) in dst.iter_mut().enumerate() {
                 let start = q << t;
                 let end = ((q + 1) << t).min(kb);
                 let mut acc = BinExt::ONE;
@@ -372,13 +393,10 @@ fn build_hat_small_layers(
                         acc *= public.sigma_g[i];
                     }
                 }
-                acc
-            })
-            .collect()
+                *slot = acc;
+            }
+        }
     });
-    for (kj, col) in mcols.into_iter().enumerate() {
-        mask_top[kj * active_b1..(kj + 1) * active_b1].copy_from_slice(&col);
-    }
 
     // Halve upward from `m_small` down to `1`.
     let mut rev_layers = Vec::with_capacity(m_small);
@@ -390,7 +408,7 @@ fn build_hat_small_layers(
         let next_data = par::map_range(kj_count * next_entries, 1 << 11, |idx| {
             let (kj, q) = (idx / next_entries, idx % next_entries);
             let base = kj * cur_entries + 2 * q;
-            cur.data[base] * cur.data[base + 1]
+            mul_skip_one(cur.data[base], cur.data[base + 1])
         });
         let next_b1 = (cur.active_b1 / 2).max(1);
         let next_mask = if cur.active_b1 == 1 {
@@ -400,7 +418,7 @@ fn build_hat_small_layers(
             par::map_range(kj_count * next_b1, 1 << 11, |idx| {
                 let (kj, q) = (idx / next_b1, idx % next_b1);
                 let base = kj * cur.active_b1 + 2 * q;
-                cur.mask[base] * cur.mask[base + 1]
+                mul_skip_one(cur.mask[base], cur.mask[base + 1])
             })
         };
         rev_layers.push(HatSmallLayer { data: next_data, mask: next_mask, active_b1: next_b1 });
@@ -505,18 +523,21 @@ impl<'a> HatLayerOracle<'a> {
         let kj_count = l2 * COORDS;
         let n_lo = m - 2;
         let pairs = 1usize << n_lo;
-        // Split `layer.data` (`2 * pairs` per `(j, k)`) into `(data_a, data_b)` (`pairs` per `(j, k)`).
-        let mut data_a = vec![BinExt::ZERO; kj_count * pairs];
-        let mut data_b = vec![BinExt::ZERO; kj_count * pairs];
+        // Split `layer.data` (`2 * pairs` per `(j, k)`) into `(data_a, data_b)` reusing `layer.data` in-place.
+        let mut data_a = layer.data;
+        let data_b = par::map_range(kj_count * pairs, 1 << 12, |idx| {
+            let (kj, y) = (idx / pairs, idx % pairs);
+            data_a[kj * (2 * pairs) + 2 * y + 1]
+        });
         for kj in 0..kj_count {
-            let src = &layer.data[kj * (2 * pairs)..(kj + 1) * (2 * pairs)];
-            let da = &mut data_a[kj * pairs..(kj + 1) * pairs];
-            let db = &mut data_b[kj * pairs..(kj + 1) * pairs];
+            let src_base = kj * (2 * pairs);
+            let dst_base = kj * pairs;
             for y in 0..pairs {
-                da[y] = src[2 * y];
-                db[y] = src[2 * y + 1];
+                data_a[dst_base + y] = data_a[src_base + 2 * y];
             }
         }
+        data_a.truncate(kj_count * pairs);
+        data_a.shrink_to_fit();
         // Split `layer.mask` into `(mask_a, mask_b)`.
         let b1_pair_vars = hat_b1_pair_vars(params.kb, prod_vars, m);
         let b1_pairs = 1usize << b1_pair_vars;
@@ -621,7 +642,8 @@ impl<'a> HatLayerOracle<'a> {
     }
 }
 
-/// Fold a slice of `kj_count` contiguous rows of length `rem` in-place to length `rem / 2`.
+/// Fold a slice of `kj_count` contiguous rows of length `rem` in-place to length `rem / 2`,
+/// skipping multiplications when `lo == hi`.
 fn fold_rows_in_place(buf: &mut Vec<BinExt>, kj_count: usize, rem: usize, r: BinExt) {
     let next_rem = rem / 2;
     if kj_count * next_rem <= (1 << 13) {
@@ -630,8 +652,8 @@ fn fold_rows_in_place(buf: &mut Vec<BinExt>, kj_count: usize, rem: usize, r: Bin
             let base = kj * rem;
             for y in 0..next_rem {
                 let lo = buf[base + 2 * y];
-                let hi = buf[base + 2 * y + 1];
-                buf[dst] = lo ^ (r * (lo ^ hi));
+                let diff = lo ^ buf[base + 2 * y + 1];
+                buf[dst] = if diff == BinExt::ZERO { lo } else { lo ^ (r * diff) };
                 dst += 1;
             }
         }
@@ -641,7 +663,8 @@ fn fold_rows_in_place(buf: &mut Vec<BinExt>, kj_count: usize, rem: usize, r: Bin
             let (kj, y) = (idx / next_rem, idx % next_rem);
             let base = kj * rem + 2 * y;
             let lo = buf[base];
-            lo ^ (r * (lo ^ buf[base + 1]))
+            let diff = lo ^ buf[base + 1];
+            if diff == BinExt::ZERO { lo } else { lo ^ (r * diff) }
         });
         *buf = next;
     }
@@ -728,7 +751,7 @@ impl LayerProdOracle for HatLayerOracle<'_> {
                         |mut local, kj| {
                             let (j, k) = (kj / COORDS, kj % COORDS);
                             let w = eq_blind[1] * eq_k[k] * eq_j[j];
-                            let p = pair_cubic(e0_0, e1_0, mask_a[kj], BinExt::ONE, mask_b[kj], BinExt::ONE);
+                            let p = pair_cubic_right_one(e0_0, e1_0, mask_a[kj], mask_b[kj]);
                             for i in 0..4 {
                                 local[i] ^= w * p[i];
                             }
@@ -895,22 +918,22 @@ impl LayerProdOracle for HatLayerOracle<'_> {
                     let mut b = vec![BinExt::ZERO; kj_count * next_pairs];
                     for k in 0..COORDS {
                         let lut = StreamLut::build(public, l1, k, *t, &eq_r);
-                        let per_j: Vec<(Vec<BinExt>, Vec<BinExt>)> = par::map_range(l2, 2, |j| {
-                            let j_base = l1 * j;
-                            let mut ra = Vec::with_capacity(next_pairs);
-                            let mut rb = Vec::with_capacity(next_pairs);
-                            for q in 0..next_pairs {
-                                let (va, vb) = lut.eval_pair(words, j_base, q, stride);
-                                ra.push(va);
-                                rb.push(vb);
+                        for_each_pair_rows_mut(&mut a, &mut b, COORDS * next_pairs, 2, |first_j, pa, pb| {
+                            for (dj, (ja, jb)) in pa
+                                .chunks_exact_mut(COORDS * next_pairs)
+                                .zip(pb.chunks_exact_mut(COORDS * next_pairs))
+                                .enumerate()
+                            {
+                                let j_base = l1 * (first_j + dj);
+                                let ra = &mut ja[k * next_pairs..(k + 1) * next_pairs];
+                                let rb = &mut jb[k * next_pairs..(k + 1) * next_pairs];
+                                for q in 0..next_pairs {
+                                    let (va, vb) = lut.eval_pair(words, j_base, q, stride);
+                                    ra[q] = va;
+                                    rb[q] = vb;
+                                }
                             }
-                            (ra, rb)
                         });
-                        for (j, (ra, rb)) in per_j.into_iter().enumerate() {
-                            let kj = j * COORDS + k;
-                            a[kj * next_pairs..(kj + 1) * next_pairs].copy_from_slice(&ra);
-                            b[kj * next_pairs..(kj + 1) * next_pairs].copy_from_slice(&rb);
-                        }
                     }
                     *data = HatDataMode::Materialized { a, b, pairs: next_pairs };
                 }
@@ -1036,10 +1059,30 @@ pub(super) fn corr_base_roots(public: &Public) -> Vec<BinExt> {
     par::map_range(public.m_int.len(), 64, |idx| g_pow_u64(public.m_int[idx]))
 }
 
-/// Fill one `256`-entry block `t ∈ 0..256` of `correction_leaves` for `(c, k, j)` into `out` and
-/// return `false` if the entire block is identically `BinExt::ONE` (skipped without touching `out`).
+/// Number of non-trivial `(k, j)` blocks per coordinate `c < COORDS` in `correction_gkr`:
+/// `COORDS * l2` blocks for `k < 5`, plus the single `eps_slot(c)` block (`37.5%` smaller than `8 * l2`).
 #[inline]
-fn fill_corr_block(
+fn corr_active_blocks(params: &BitzParams) -> usize {
+    COORDS * params.l2() + 1
+}
+
+/// Map active block index `blk_idx in 0..corr_active_blocks(params)` to `(k, j)`.
+#[inline]
+fn corr_active_block_kj(params: &BitzParams, c: usize, blk_idx: usize) -> (usize, usize) {
+    let k_blocks = COORDS * params.l2();
+    if blk_idx < k_blocks {
+        (blk_idx % COORDS, blk_idx / COORDS)
+    } else {
+        debug_assert_eq!(blk_idx, k_blocks);
+        params.eps_slot(c)
+    }
+}
+
+/// Fill the active prefix `out[..active_len]` of `correction_leaves` for `(c, k, j)` and return
+/// `Some(active_len)` (`kb` for `k < 5`, `ke` for `eps_slot(c)`), or `None` if identically `ONE`.
+/// Entries `out[active_len..256]` are implicitly `BinExt::ONE` and untouched.
+#[inline]
+fn fill_corr_block_active(
     params: &BitzParams,
     g_m: &[BinExt],
     sigma_gp: &[BinExt],
@@ -1048,7 +1091,7 @@ fn fill_corr_block(
     k: usize,
     j: usize,
     out: &mut [BinExt; 256],
-) -> bool {
+) -> Option<usize> {
     let base = (k << T_VARS) + (j << (T_VARS + K_VARS));
     if k < COORDS {
         let mut y = g_m[(c * params.l2() + j) * COORDS + k];
@@ -1056,17 +1099,22 @@ fn fill_corr_block(
             *slot = if word_bit(mwords, base + tt) { y } else { BinExt::ONE };
             y = y.square();
         }
-        out[params.kb..].fill(BinExt::ONE);
-        true
+        Some(params.kb)
     } else if params.eps_slot(c) == (k, j) {
         for (tt, slot) in out[..params.ke].iter_mut().enumerate() {
             *slot = if word_bit(mwords, base + tt) { sigma_gp[tt] } else { BinExt::ONE };
         }
-        out[params.ke..].fill(BinExt::ONE);
-        true
+        Some(params.ke)
     } else {
-        false
+        None
     }
+}
+
+/// Compact cached layer for `correction_gkr`: omits the `3 * l2 - 1` identically-`ONE` `k >= 5`
+/// blocks whenever `per_block >= 2` (`m > K_VARS + l2_vars`), expanding only for tiny top layers.
+enum CorrSmallLayer {
+    ActiveBlocks { data: Vec<BinExt>, per_block: usize },
+    Flat { data: Vec<BinExt> },
 }
 
 /// Build cached compact layers `V_1 ..= V_{m_small}` for `correction_gkr` (`c < COORDS` only).
@@ -1076,69 +1124,105 @@ fn build_corr_small_layers(
     sigma_gp: &[BinExt],
     mwords: &[u64],
     m_small: usize,
-) -> Vec<Vec<BinExt>> {
+) -> Vec<CorrSmallLayer> {
     let mvars = params.mask_vars();
+    let block_vars = K_VARS + params.l2_vars;
+    let blocks = 1usize << block_vars;
+    let active_blocks = corr_active_blocks(params);
     let t_halve = mvars - m_small;
-    let entries_per_c = 1usize << m_small;
-    let mut top = vec![BinExt::ONE; COORDS * entries_per_c];
+    debug_assert!(t_halve < T_VARS);
+    let per_block = 1usize << (T_VARS - t_halve);
+    let group = 1usize << t_halve;
+    let l2 = params.l2();
 
-    if t_halve <= T_VARS {
-        let per_block = 1usize << (T_VARS - t_halve);
-        let group = 1usize << t_halve;
-        for c in 0..COORDS {
-            let dst_c = &mut top[c * entries_per_c..(c + 1) * entries_per_c];
-            for_each_rows_mut(dst_c, per_block, 8, |first_blk, part| {
-                let mut buf = [BinExt::ONE; 256];
-                for (db, dst) in part.chunks_exact_mut(per_block).enumerate() {
-                    let blk = first_blk + db;
-                    let (k, j) = (blk & 7, blk >> K_VARS);
-                    if fill_corr_block(params, g_m, sigma_gp, mwords, c, k, j, &mut buf) {
-                        for (q, slot) in dst.iter_mut().enumerate() {
-                            *slot = buf[q * group..(q + 1) * group].iter().copied().fold(BinExt::ONE, |a, x| a * x);
+    let mut top = vec![BinExt::ONE; COORDS * active_blocks * per_block];
+    for c in 0..COORDS {
+        let dst_c = &mut top[c * active_blocks * per_block..(c + 1) * active_blocks * per_block];
+        for_each_rows_mut(dst_c, per_block, 8, |first_ab, part| {
+            for (dab, dst) in part.chunks_exact_mut(per_block).enumerate() {
+                let (k, j) = corr_active_block_kj(params, c, first_ab + dab);
+                let base = (k << T_VARS) + (j << (T_VARS + K_VARS));
+                if k < COORDS {
+                    let mut y = g_m[(c * l2 + j) * COORDS + k];
+                    let active_groups = params.kb.div_ceil(group);
+                    for (q, slot) in dst.iter_mut().enumerate().take(active_groups) {
+                        let start = q * group;
+                        let end = (start + group).min(params.kb);
+                        let mut acc = BinExt::ONE;
+                        for tt in start..end {
+                            if word_bit(mwords, base + tt) {
+                                acc = mul_skip_one(acc, y);
+                            }
+                            y = y.square();
                         }
+                        *slot = acc;
+                    }
+                } else {
+                    let active_groups = params.ke.div_ceil(group);
+                    for (q, slot) in dst.iter_mut().enumerate().take(active_groups) {
+                        let start = q * group;
+                        let end = (start + group).min(params.ke);
+                        let mut acc = BinExt::ONE;
+                        for tt in start..end {
+                            if word_bit(mwords, base + tt) {
+                                acc = mul_skip_one(acc, sigma_gp[tt]);
+                            }
+                        }
+                        *slot = acc;
                     }
                 }
-            });
-        }
-    } else {
-        // Each entry of `V_{m_small}` covers `blocks_per_entry = 1 << (t_halve - 8)` whole blocks.
-        let blocks_per_entry = 1usize << (t_halve - T_VARS);
-        for c in 0..COORDS {
-            let vals: Vec<BinExt> = par::map_range(entries_per_c, 2, |q| {
-                let mut acc = BinExt::ONE;
-                let mut buf = [BinExt::ONE; 256];
-                for db in 0..blocks_per_entry {
-                    let blk = q * blocks_per_entry + db;
-                    let (k, j) = (blk & 7, blk >> K_VARS);
-                    if fill_corr_block(params, g_m, sigma_gp, mwords, c, k, j, &mut buf) {
-                        for &x in &buf {
-                            acc *= x;
-                        }
-                    }
-                }
-                acc
-            });
-            top[c * entries_per_c..(c + 1) * entries_per_c].copy_from_slice(&vals);
-        }
+            }
+        });
     }
 
     let mut rev_layers = Vec::with_capacity(m_small);
-    rev_layers.push(top);
+    rev_layers.push(CorrSmallLayer::ActiveBlocks { data: top, per_block });
     for m_prev in (1..m_small).rev() {
-        let cur = rev_layers.last().expect("layer");
-        let cur_e = 1usize << (m_prev + 1);
-        let next_e = 1usize << m_prev;
-        let next = par::map_range(COORDS * next_e, 1 << 11, |idx| {
-            let (c, q) = (idx / next_e, idx % next_e);
-            let base = c * cur_e + 2 * q;
-            cur[base] * cur[base + 1]
-        });
+        let next = match rev_layers.last().expect("layer") {
+            CorrSmallLayer::ActiveBlocks { data: cur, per_block: cur_pb } => {
+                let next_pb = *cur_pb / 2;
+                if next_pb >= 2 {
+                    let next_data = par::map_range(COORDS * active_blocks * next_pb, 1 << 11, |idx| {
+                        let (row, q) = (idx / next_pb, idx % next_pb);
+                        let base = row * cur_pb + 2 * q;
+                        mul_skip_one(cur[base], cur[base + 1])
+                    });
+                    CorrSmallLayer::ActiveBlocks { data: next_data, per_block: next_pb }
+                } else {
+                    debug_assert_eq!(next_pb, 1);
+                    debug_assert_eq!(m_prev, block_vars);
+                    let mut flat = vec![BinExt::ONE; COORDS * blocks];
+                    for c in 0..COORDS {
+                        let dst_c = &mut flat[c * blocks..(c + 1) * blocks];
+                        for ab in 0..active_blocks {
+                            let (k, j) = corr_active_block_kj(params, c, ab);
+                            let base = (c * active_blocks + ab) * 2;
+                            dst_c[k + (j << K_VARS)] = mul_skip_one(cur[base], cur[base + 1]);
+                        }
+                    }
+                    CorrSmallLayer::Flat { data: flat }
+                }
+            }
+            CorrSmallLayer::Flat { data: cur } => {
+                let cur_e = 1usize << (m_prev + 1);
+                let next_e = 1usize << m_prev;
+                let next_data = par::map_range(COORDS * next_e, 1 << 11, |idx| {
+                    let (c, q) = (idx / next_e, idx % next_e);
+                    let base = c * cur_e + 2 * q;
+                    mul_skip_one(cur[base], cur[base + 1])
+                });
+                CorrSmallLayer::Flat { data: next_data }
+            }
+        };
         rev_layers.push(next);
     }
     rev_layers
 }
 
 enum CorrDataMode {
+    /// Block-sparse materialized layout storing only the `COORDS * l2 + 1` active blocks per `c`,
+    /// each of length `per_block >= 2` (omitting `3 * l2 - 1` identically-`ONE` `k >= 5` blocks).
+    ActiveBlocks { a: Vec<BinExt>, b: Vec<BinExt>, per_block: usize },
     Materialized { a: Vec<BinExt>, b: Vec<BinExt>, pairs: usize },
     Streaming { r_bound: Vec<BinExt>, split_s: usize },
 }
@@ -1154,9 +1238,8 @@ enum CorrOracleState<'a> {
         s: usize,
         point: Vec<BinExt>,
         eq_prefix: BinExt,
-        /// Factored low `eq`: when streaming, `eq_t` has length `1 << (T_VARS - 1 - t_halve - s)`
-        /// (`<= 128`) and `eq_kj` has length `blocks` (`<= 2048`), avoiding a `2^18` dense `eq`
-        /// table. When materialized, `eq_lo` has length `1 << (n_lo - s)`.
+        /// Used in `Materialized` mode (`<= 2048` entries at `log_n = 23`); empty while in
+        /// `ActiveBlocks` or `Streaming` mode where `eq` is factored on the fly.
         eq_lo: Vec<BinExt>,
         eq_c: Vec<BinExt>,
         eq_c_pad: BinExt,
@@ -1185,51 +1268,144 @@ impl<'a> CorrLayerOracle<'a> {
         DenseOracle::new(e, a, b)
     }
 
+    /// Expand `COORDS * (COORDS * l2 + 1)` active-block scalars into the tiny `COORDS * 8 * l2`
+    /// flat materialized table (setting inactive `k >= 5` slots to `BinExt::ONE`).
+    fn expand_active_scalars(params: &BitzParams, act_a: &[BinExt], act_b: &[BinExt]) -> (Vec<BinExt>, Vec<BinExt>) {
+        let blocks = 1usize << (K_VARS + params.l2_vars);
+        let active_blocks = corr_active_blocks(params);
+        let mut a = vec![BinExt::ONE; COORDS * blocks];
+        let mut b = vec![BinExt::ONE; COORDS * blocks];
+        for c in 0..COORDS {
+            let da = &mut a[c * blocks..(c + 1) * blocks];
+            let db = &mut b[c * blocks..(c + 1) * blocks];
+            for ab in 0..active_blocks {
+                let (k, j) = corr_active_block_kj(params, c, ab);
+                let dst = k + (j << K_VARS);
+                let src = c * active_blocks + ab;
+                da[dst] = act_a[src];
+                db[dst] = act_b[src];
+            }
+        }
+        (a, b)
+    }
+
     fn from_small(
         params: &'a BitzParams,
         g_m: &'a [BinExt],
         sigma_gp: &'a [BinExt],
         mwords: &'a [u64],
         m: usize,
-        layer: Vec<BinExt>,
+        layer: CorrSmallLayer,
         point: &[BinExt],
     ) -> Self {
         let mvars = params.mask_vars();
         let n_lo = m - 1;
-        let pairs = 1usize << n_lo;
-        let mut a = vec![BinExt::ZERO; COORDS * pairs];
-        let mut b = vec![BinExt::ZERO; COORDS * pairs];
-        for c in 0..COORDS {
-            let src = &layer[c * (2 * pairs)..(c + 1) * (2 * pairs)];
-            let da = &mut a[c * pairs..(c + 1) * pairs];
-            let db = &mut b[c * pairs..(c + 1) * pairs];
-            for y in 0..pairs {
-                da[y] = src[2 * y];
-                db[y] = src[2 * y + 1];
-            }
-        }
         let eq_c = eq_table(&point[n_lo..]);
-        if n_lo == 0 {
-            return Self { vars: point.len(), state: CorrOracleState::Dense(Self::finish_to_dense(BinExt::ONE, &eq_c, &a, &b)) };
-        }
         let eq_c_pad = eq_c[5] ^ eq_c[6] ^ eq_c[7];
-        Self {
-            vars: point.len(),
-            state: CorrOracleState::Sparse {
-                params,
-                g_m,
-                sigma_gp,
-                mwords,
-                t_halve: mvars - m,
-                n_lo,
-                s: 0,
-                point: point.to_vec(),
-                eq_prefix: BinExt::ONE,
-                eq_lo: eq_table(&point[..n_lo]),
-                eq_c,
-                eq_c_pad,
-                data: CorrDataMode::Materialized { a, b, pairs },
-            },
+        match layer {
+            CorrSmallLayer::Flat { data } => {
+                let pairs = 1usize << n_lo;
+                let mut a = data;
+                let b = par::map_range(COORDS * pairs, 1 << 12, |idx| {
+                    let (c, y) = (idx / pairs, idx % pairs);
+                    a[c * (2 * pairs) + 2 * y + 1]
+                });
+                for c in 0..COORDS {
+                    let src_base = c * (2 * pairs);
+                    let dst_base = c * pairs;
+                    for y in 0..pairs {
+                        a[dst_base + y] = a[src_base + 2 * y];
+                    }
+                }
+                a.truncate(COORDS * pairs);
+                a.shrink_to_fit();
+                if n_lo == 0 {
+                    return Self {
+                        vars: point.len(),
+                        state: CorrOracleState::Dense(Self::finish_to_dense(BinExt::ONE, &eq_c, &a, &b)),
+                    };
+                }
+                Self {
+                    vars: point.len(),
+                    state: CorrOracleState::Sparse {
+                        params,
+                        g_m,
+                        sigma_gp,
+                        mwords,
+                        t_halve: mvars - m,
+                        n_lo,
+                        s: 0,
+                        point: point.to_vec(),
+                        eq_prefix: BinExt::ONE,
+                        eq_lo: eq_table(&point[..n_lo]),
+                        eq_c,
+                        eq_c_pad,
+                        data: CorrDataMode::Materialized { a, b, pairs },
+                    },
+                }
+            }
+            CorrSmallLayer::ActiveBlocks { data, per_block } => {
+                let active_blocks = corr_active_blocks(params);
+                let rows = COORDS * active_blocks;
+                let block_pairs = per_block / 2;
+                let mut act_a = data;
+                let act_b = par::map_range(rows * block_pairs, 1 << 12, |idx| {
+                    let (row, y) = (idx / block_pairs, idx % block_pairs);
+                    act_a[row * per_block + 2 * y + 1]
+                });
+                for row in 0..rows {
+                    let src_base = row * per_block;
+                    let dst_base = row * block_pairs;
+                    for y in 0..block_pairs {
+                        act_a[dst_base + y] = act_a[src_base + 2 * y];
+                    }
+                }
+                act_a.truncate(rows * block_pairs);
+                act_a.shrink_to_fit();
+
+                if block_pairs == 1 {
+                    let (a, b) = Self::expand_active_scalars(params, &act_a, &act_b);
+                    let pairs = 1usize << n_lo;
+                    debug_assert_eq!(pairs, 1usize << (K_VARS + params.l2_vars));
+                    Self {
+                        vars: point.len(),
+                        state: CorrOracleState::Sparse {
+                            params,
+                            g_m,
+                            sigma_gp,
+                            mwords,
+                            t_halve: mvars - m,
+                            n_lo,
+                            s: 0,
+                            point: point.to_vec(),
+                            eq_prefix: BinExt::ONE,
+                            eq_lo: eq_table(&point[..n_lo]),
+                            eq_c,
+                            eq_c_pad,
+                            data: CorrDataMode::Materialized { a, b, pairs },
+                        },
+                    }
+                } else {
+                    Self {
+                        vars: point.len(),
+                        state: CorrOracleState::Sparse {
+                            params,
+                            g_m,
+                            sigma_gp,
+                            mwords,
+                            t_halve: mvars - m,
+                            n_lo,
+                            s: 0,
+                            point: point.to_vec(),
+                            eq_prefix: BinExt::ONE,
+                            eq_lo: Vec::new(),
+                            eq_c,
+                            eq_c_pad,
+                            data: CorrDataMode::ActiveBlocks { a: act_a, b: act_b, per_block: block_pairs },
+                        },
+                    }
+                }
+            }
         }
     }
 
@@ -1262,7 +1438,7 @@ impl<'a> CorrLayerOracle<'a> {
                 s: 0,
                 point: point.to_vec(),
                 eq_prefix: BinExt::ONE,
-                eq_lo: Vec::new(), // factored on the fly while streaming; built at transition
+                eq_lo: Vec::new(), // factored on the fly while streaming
                 eq_c,
                 eq_c_pad,
                 data: CorrDataMode::Streaming { r_bound: Vec::with_capacity(split_s), split_s },
@@ -1271,31 +1447,61 @@ impl<'a> CorrLayerOracle<'a> {
     }
 }
 
-/// Halve a `256`-entry block `t_halve` times in-place (`len = 256 >> t_halve`) and fold the
-/// `(a, b)` pairs across `eq_r` (`stride = eq_r.len()`) into `out_a`, `out_b` (`len / (2*stride)`).
+/// Halve the active prefix `buf[..active_len]` `t_halve` times in-place (treating `>= active_len`
+/// as implicit `BinExt::ONE`) and fold `(a, b)` pairs across `eq_r` (`stride = eq_r.len()`) into
+/// `out_a`, `out_b` (`len / (2 * stride)`), skipping all `ONE` leaves and returning `active_out`
+/// (entries `>= active_out` are `BinExt::ONE`).
 #[inline]
-fn halve_and_fold_corr_block(buf: &mut [BinExt; 256], t_halve: usize, eq_r: &[BinExt], out_a: &mut [BinExt], out_b: &mut [BinExt]) {
-    let mut len = 256usize;
+fn halve_and_fold_corr_block(
+    buf: &mut [BinExt; 256],
+    active_len: usize,
+    t_halve: usize,
+    eq_r: &[BinExt],
+    out_a: &mut [BinExt],
+    out_b: &mut [BinExt],
+) -> usize {
+    let mut cur_act = active_len;
     for _ in 0..t_halve {
-        let half = len / 2;
-        for i in 0..half {
-            buf[i] = buf[2 * i] * buf[2 * i + 1];
+        let next_act = cur_act.div_ceil(2);
+        for i in 0..next_act {
+            let hi = if 2 * i + 1 < cur_act { buf[2 * i + 1] } else { BinExt::ONE };
+            buf[i] = mul_skip_one(buf[2 * i], hi);
         }
-        len = half;
+        cur_act = next_act;
     }
+    let len = 256usize >> t_halve;
     let stride = eq_r.len();
     let out_len = len / (2 * stride);
-    for q in 0..out_len {
-        let mut va = BinExt::ZERO;
-        let mut vb = BinExt::ZERO;
+    let active_out = cur_act.div_ceil(2 * stride).min(out_len);
+    for q in 0..active_out {
+        let mut va = BinExt::ONE;
+        let mut vb = BinExt::ONE;
         let base = 2 * q * stride;
         for (u, &er) in eq_r.iter().enumerate() {
-            va ^= er * buf[base + 2 * u];
-            vb ^= er * buf[base + 2 * u + 1];
+            let idx0 = base + 2 * u;
+            if idx0 >= cur_act {
+                break;
+            }
+            let x0 = buf[idx0];
+            if x0 != BinExt::ONE {
+                va ^= er * (x0 ^ BinExt::ONE);
+            }
+            let idx1 = idx0 + 1;
+            if idx1 < cur_act {
+                let x1 = buf[idx1];
+                if x1 != BinExt::ONE {
+                    vb ^= er * (x1 ^ BinExt::ONE);
+                }
+            }
         }
         out_a[q] = va;
         out_b[q] = vb;
     }
+    for q in active_out..out_len {
+        out_a[q] = BinExt::ONE;
+        out_b[q] = BinExt::ONE;
+    }
+    active_out
 }
 
 impl LayerProdOracle for CorrLayerOracle<'_> {
@@ -1322,11 +1528,66 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                 data,
             } => {
                 let z_s = point[*s];
-                let e0_s = *eq_prefix * (BinExt::ONE ^ z_s);
+                let one_plus_zs = BinExt::ONE ^ z_s;
+                let e0_s = *eq_prefix * one_plus_zs;
                 let e1_s = *eq_prefix * z_s;
                 let mut acc = [e0_s * *eq_c_pad, e1_s * *eq_c_pad, BinExt::ZERO, BinExt::ZERO];
+                let active_blocks = corr_active_blocks(params);
 
                 let active = match data {
+                    CorrDataMode::ActiveBlocks { a, b, per_block } => {
+                        let pb = *per_block;
+                        let half_block = pb / 2;
+                        let t_rem_vars = pb.trailing_zeros() as usize;
+                        let eq_t = eq_table(&point[*s..*s + t_rem_vars]);
+                        let eq_k = eq_table(&point[*s + t_rem_vars..*s + t_rem_vars + K_VARS]);
+                        let eq_j = eq_table(&point[*s + t_rem_vars + K_VARS..*n_lo]);
+                        let eq_k_pad = eq_k[5] ^ eq_k[6] ^ eq_k[7];
+                        let mut total = [BinExt::ZERO; 4];
+                        for c in 0..COORDS {
+                            let c_base = c * active_blocks;
+                            let mut c_acc = par::fold_range(
+                                active_blocks,
+                                16,
+                                || [BinExt::ZERO; 4],
+                                |mut local, ab| {
+                                    let (k, j) = corr_active_block_kj(params, c, ab);
+                                    let w_blk = eq_k[k] * eq_j[j];
+                                    let row = (c_base + ab) * pb;
+                                    let da = &a[row..row + pb];
+                                    let db = &b[row..row + pb];
+                                    let mut sub = [BinExt::ZERO; 4];
+                                    for y in 0..half_block {
+                                        let p = pair_cubic_sparse(
+                                            eq_t[2 * y],
+                                            eq_t[2 * y + 1],
+                                            da[2 * y],
+                                            da[2 * y + 1],
+                                            db[2 * y],
+                                            db[2 * y + 1],
+                                        );
+                                        for i in 0..4 {
+                                            sub[i] ^= p[i];
+                                        }
+                                    }
+                                    for i in 0..4 {
+                                        local[i] ^= w_blk * sub[i];
+                                    }
+                                    local
+                                },
+                                |p, q| [p[0] ^ q[0], p[1] ^ q[1], p[2] ^ q[2], p[3] ^ q[3]],
+                            );
+                            let (ek, ej) = params.eps_slot(c);
+                            let inactive_kj = eq_k_pad ^ (eq_k[ek] * eq_j[ej]);
+                            c_acc[0] ^= inactive_kj * one_plus_zs;
+                            c_acc[1] ^= inactive_kj * z_s;
+                            let wc = *eq_prefix * eq_c[c];
+                            for i in 0..4 {
+                                total[i] ^= wc * c_acc[i];
+                            }
+                        }
+                        total
+                    }
                     CorrDataMode::Materialized { a, b, pairs } => {
                         let rem = *pairs;
                         let half = rem / 2;
@@ -1339,7 +1600,7 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                                 1 << 11,
                                 || [BinExt::ZERO; 4],
                                 |mut local, y| {
-                                    let p = pair_cubic(
+                                    let p = pair_cubic_sparse(
                                         eq_lo[2 * y],
                                         eq_lo[2 * y + 1],
                                         da[2 * y],
@@ -1365,32 +1626,44 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                         let eq_r = eq_table(r_bound);
                         let t_rem_vars = (T_VARS - 1 - *t_halve) - *s;
                         let eq_t = eq_table(&point[*s..*s + t_rem_vars]);
-                        let eq_kj = eq_table(&point[*s + t_rem_vars..*n_lo]);
-                        let blocks = eq_kj.len();
+                        let eq_k = eq_table(&point[*s + t_rem_vars..*s + t_rem_vars + K_VARS]);
+                        let eq_j = eq_table(&point[*s + t_rem_vars + K_VARS..*n_lo]);
+                        let eq_k_pad = eq_k[5] ^ eq_k[6] ^ eq_k[7];
                         let per_block = 1usize << t_rem_vars;
                         let half_block = per_block / 2;
+                        // Suffix sums of `eq_t` for O(1) ONE-tail addition on `y >= active_half`.
+                        let mut tail_e0 = [BinExt::ZERO; 65];
+                        let mut tail_e1 = [BinExt::ZERO; 65];
+                        for y in (0..half_block).rev() {
+                            tail_e0[y] = tail_e0[y + 1] ^ eq_t[2 * y];
+                            tail_e1[y] = tail_e1[y + 1] ^ eq_t[2 * y + 1];
+                        }
                         let mut total = [BinExt::ZERO; 4];
                         for c in 0..COORDS {
-                            let c_acc = par::fold_range(
-                                blocks,
+                            let mut c_acc = par::fold_range(
+                                active_blocks,
                                 8,
                                 || [BinExt::ZERO; 4],
-                                |mut local, blk| {
-                                    let (k, j) = (blk & 7, blk >> K_VARS);
-                                    let w_blk = eq_kj[blk];
+                                |mut local, ab| {
+                                    let (k, j) = corr_active_block_kj(params, c, ab);
+                                    let w_blk = eq_k[k] * eq_j[j];
                                     let mut buf = [BinExt::ONE; 256];
-                                    if !fill_corr_block(params, g_m, sigma_gp, mwords, c, k, j, &mut buf) {
-                                        // Entire block is `ONE`: `c0 += w_blk * (1 + z_s)`, `eval1 += w_blk * z_s`.
-                                        local[0] ^= w_blk * (BinExt::ONE ^ z_s);
-                                        local[1] ^= w_blk * z_s;
-                                        return local;
-                                    }
-                                    let mut fa = [BinExt::ZERO; 128];
-                                    let mut fb = [BinExt::ZERO; 128];
-                                    halve_and_fold_corr_block(&mut buf, *t_halve, &eq_r, &mut fa[..per_block], &mut fb[..per_block]);
-                                    let mut sub = [BinExt::ZERO; 4];
-                                    for y in 0..half_block {
-                                        let p = pair_cubic(
+                                    let active_len = fill_corr_block_active(params, g_m, sigma_gp, mwords, c, k, j, &mut buf)
+                                        .expect("active block");
+                                    let mut fa = [BinExt::ONE; 128];
+                                    let mut fb = [BinExt::ONE; 128];
+                                    let active_out = halve_and_fold_corr_block(
+                                        &mut buf,
+                                        active_len,
+                                        *t_halve,
+                                        &eq_r,
+                                        &mut fa[..per_block],
+                                        &mut fb[..per_block],
+                                    );
+                                    let active_half = active_out.div_ceil(2).min(half_block);
+                                    let mut sub = [tail_e0[active_half], tail_e1[active_half], BinExt::ZERO, BinExt::ZERO];
+                                    for y in 0..active_half {
+                                        let p = pair_cubic_sparse(
                                             eq_t[2 * y],
                                             eq_t[2 * y + 1],
                                             fa[2 * y],
@@ -1409,6 +1682,10 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                                 },
                                 |p, q| [p[0] ^ q[0], p[1] ^ q[1], p[2] ^ q[2], p[3] ^ q[3]],
                             );
+                            let (ek, ej) = params.eps_slot(c);
+                            let inactive_kj = eq_k_pad ^ (eq_k[ek] * eq_j[ej]);
+                            c_acc[0] ^= inactive_kj * one_plus_zs;
+                            c_acc[1] ^= inactive_kj * z_s;
                             let wc = *eq_prefix * eq_c[c];
                             for i in 0..4 {
                                 total[i] ^= wc * c_acc[i];
@@ -1447,8 +1724,18 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                 ..
             } => {
                 *eq_prefix *= eq1(point[*s], r);
+                let active_blocks = corr_active_blocks(params);
                 let mut materialize_from: Option<Vec<BinExt>> = None;
+                let mut expand_active = false;
                 match data {
+                    CorrDataMode::ActiveBlocks { a, b, per_block } => {
+                        fold_rows_in_place(a, COORDS * active_blocks, *per_block, r);
+                        fold_rows_in_place(b, COORDS * active_blocks, *per_block, r);
+                        *per_block /= 2;
+                        if *per_block == 1 {
+                            expand_active = true;
+                        }
+                    }
                     CorrDataMode::Materialized { a, b, pairs } => {
                         fold_in_place(eq_lo, r);
                         fold_rows_in_place(a, COORDS, *pairs, r);
@@ -1463,44 +1750,51 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                     }
                 }
                 *s += 1;
-                if let Some(r_bound) = materialize_from {
-                    let eq_r = eq_table(&r_bound);
-                    let next_pairs = 1usize << (*n_lo - *s);
-                    let t_rem_vars = (T_VARS - 1 - *t_halve) - *s;
-                    let per_block = 1usize << t_rem_vars;
-                    let blocks = 1usize << (K_VARS + params.l2_vars);
-                    debug_assert_eq!(blocks * per_block, next_pairs);
-                    let mut a = vec![BinExt::ONE; COORDS * next_pairs];
-                    let mut b = vec![BinExt::ONE; COORDS * next_pairs];
-                    for c in 0..COORDS {
-                        let block_vals: Vec<Option<(Vec<BinExt>, Vec<BinExt>)>> = par::map_range(blocks, 8, |blk| {
-                            let (k, j) = (blk & 7, blk >> K_VARS);
-                            let mut buf = [BinExt::ONE; 256];
-                            if !fill_corr_block(params, g_m, sigma_gp, mwords, c, k, j, &mut buf) {
-                                return None;
-                            }
-                            let mut fa = vec![BinExt::ZERO; per_block];
-                            let mut fb = vec![BinExt::ZERO; per_block];
-                            halve_and_fold_corr_block(&mut buf, *t_halve, &eq_r, &mut fa, &mut fb);
-                            Some((fa, fb))
-                        });
-                        let da = &mut a[c * next_pairs..(c + 1) * next_pairs];
-                        let db = &mut b[c * next_pairs..(c + 1) * next_pairs];
-                        for (blk, opt) in block_vals.into_iter().enumerate() {
-                            if let Some((fa, fb)) = opt {
-                                da[blk * per_block..(blk + 1) * per_block].copy_from_slice(&fa);
-                                db[blk * per_block..(blk + 1) * per_block].copy_from_slice(&fb);
-                            }
-                        }
-                    }
-                    // Build `eq_lo = eq_prefix * eq_table(&point[s..n_lo])`.
+                if expand_active {
+                    let CorrDataMode::ActiveBlocks { a: act_a, b: act_b, .. } = data else {
+                        unreachable!();
+                    };
+                    let (a, b) = Self::expand_active_scalars(params, act_a, act_b);
+                    let pairs = 1usize << (*n_lo - *s);
                     let mut el = eq_table(&point[*s..*n_lo]);
                     let ep = *eq_prefix;
                     for slot in &mut el {
                         *slot *= ep;
                     }
                     *eq_lo = el;
-                    *data = CorrDataMode::Materialized { a, b, pairs: next_pairs };
+                    *data = CorrDataMode::Materialized { a, b, pairs };
+                } else if let Some(r_bound) = materialize_from {
+                    let eq_r = eq_table(&r_bound);
+                    let t_rem_vars = (T_VARS - 1 - *t_halve) - *s;
+                    let per_block = 1usize << t_rem_vars;
+                    let mut act_a = vec![BinExt::ONE; COORDS * active_blocks * per_block];
+                    let mut act_b = vec![BinExt::ONE; COORDS * active_blocks * per_block];
+                    for c in 0..COORDS {
+                        let start = c * active_blocks * per_block;
+                        let end = (c + 1) * active_blocks * per_block;
+                        for_each_pair_rows_mut(&mut act_a[start..end], &mut act_b[start..end], per_block, 8, |first_ab, pa, pb| {
+                            let mut buf = [BinExt::ONE; 256];
+                            for (dab, (ra, rb)) in pa.chunks_exact_mut(per_block).zip(pb.chunks_exact_mut(per_block)).enumerate() {
+                                let (k, j) = corr_active_block_kj(params, c, first_ab + dab);
+                                let active_len = fill_corr_block_active(params, g_m, sigma_gp, mwords, c, k, j, &mut buf)
+                                    .expect("active block");
+                                halve_and_fold_corr_block(&mut buf, active_len, *t_halve, &eq_r, ra, rb);
+                            }
+                        });
+                    }
+                    if per_block >= 2 {
+                        *data = CorrDataMode::ActiveBlocks { a: act_a, b: act_b, per_block };
+                    } else {
+                        let (a, b) = Self::expand_active_scalars(params, &act_a, &act_b);
+                        let pairs = 1usize << (*n_lo - *s);
+                        let mut el = eq_table(&point[*s..*n_lo]);
+                        let ep = *eq_prefix;
+                        for slot in &mut el {
+                            *slot *= ep;
+                        }
+                        *eq_lo = el;
+                        *data = CorrDataMode::Materialized { a, b, pairs };
+                    }
                 }
 
                 if *s == *n_lo {

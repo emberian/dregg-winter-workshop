@@ -44,20 +44,23 @@
 //! The caller must discharge three things: the two table claims (hiding openings, one per table),
 //! the two `R` values and the mask queries (the mask bank). Without them the leaf is not sound.
 
-use dsig_binfield::poly::{eq_eval, eq_table, mle_eval};
+use dsig_binfield::poly::{eq_eval, eq_table, mle_eval, mle_eval_bits};
 use dsig_binfield::zk_bitpcs::{LANE_VARS, MIN_SPAN_VARS};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::product_message;
 
+#[cfg(test)]
 use super::sparse_gkr;
+#[cfg(test)]
+use super::{g_pow_u64, sigma_powers};
 use super::{
-    BitzParams, K_VARS, Public, T_VARS, blind_factors, correction_weight_eval, correction_weight_from_roots, data_weight,
-    g_pow_u64, sigma_powers, split_corr_point, split_hat_point, word_bit,
+    BitzParams, COORDS, K_VARS, Public, T_VARS, blind_factors, correction_weight_eval, correction_weight_from_roots,
+    data_weight, split_corr_point, split_hat_point, word_bit,
 };
 use crate::bitz_gkr::{self, ZkLeafClaim, lde_mask_eval};
+#[cfg(test)]
 use dsig_field::fp::P;
 
 /// Smallest committed table: 6 lane variables, 10 span variables, and the blinding variable.
@@ -250,30 +253,296 @@ impl LdePair {
     }
 }
 
-/// A sum of dense products of two multilinear tables plus the two compact [`LdePair`] terms.
-struct PairSum {
-    dense: Vec<[Vec<BinExt>; 2]>,
+/// Fused single-pass degree-2 round evaluations `[P(0), P(1), P(x2)]` of `sum_x w(x) t(x)` in
+/// characteristic 2 using 3 multiplications per pair (vs. 5 across two passes).
+fn degree2_pair_evals(w: &[BinExt], t: &[BinExt]) -> [BinExt; 3] {
+    let half = w.len() / 2;
+    let x2 = <BinExt as dsig_field::Field>::domain_node(2);
+    let (p0, p1, c2) = par::fold_range(
+        half,
+        1 << 11,
+        || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+        |(a0, a1, a2), j| {
+            let (w0, w1) = (w[2 * j], w[2 * j + 1]);
+            let (t0, t1) = (t[2 * j], t[2 * j + 1]);
+            (a0 ^ (w0 * t0), a1 ^ (w1 * t1), a2 ^ ((w0 ^ w1) * (t0 ^ t1)))
+        },
+        |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
+    );
+    let c1 = p0 ^ p1 ^ c2;
+    let p2 = p0 ^ (x2 * (c1 ^ (x2 * c2)));
+    [p0, p1, p2]
+}
+
+/// Sparse data-table term `((1 + rho_c) h(x_lo) P_l1(x) (1 + b)) * D'_rho(x, b)` storing only
+/// `2^l1` entries (instead of `2^(n + 1)`): during rounds `0..l1` only slice `s = 0` contributes,
+/// and after round `l1 - 1` the remaining `2^(pd + 1) - 1` slices fold against the scalar `w`.
+struct DataPair<'a> {
+    data: &'a [u64],
+    log_n: usize,
+    l1: usize,
+    pd: usize,
+    n: usize,
+    round: usize,
+    /// `eq(hp.j, .)` (`len = 2^l2`), dropped once round `l1` materializes `t_s`.
+    eq_j: Vec<BinExt>,
+    /// Active `w` on `x < 2^l1` (during `round < l1`); becomes `[w_scalar]` afterward.
+    w: Vec<BinExt>,
+    /// Active `t` on `x < 2^l1, s = 0` (during `round < l1`), then `t_s[0..2^(pd+1)]` afterward.
+    t: Vec<BinExt>,
+    r_i: Vec<BinExt>,
+}
+
+impl<'a> DataPair<'a> {
+    fn new(data: &'a [u64], shape: &LeafShape, rho_c: BinExt, h: Vec<BinExt>, eq_j: Vec<BinExt>) -> Self {
+        let l1_len = 1usize << shape.l1;
+        let l1_words = l1_len / 64;
+        let scale = BinExt::ONE ^ rho_c;
+        let w = par::map_range(l1_len, 1 << 12, |i| scale * h[i]);
+        let mut t = vec![BinExt::ZERO; l1_len];
+        for (j, &e) in eq_j.iter().enumerate() {
+            let slice = &data[j * l1_words..(j + 1) * l1_words];
+            for (word_idx, &word) in slice.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    t[64 * word_idx + bits.trailing_zeros() as usize] ^= e;
+                    bits &= bits - 1;
+                }
+            }
+        }
+        Self {
+            data,
+            log_n: shape.log_n,
+            l1: shape.l1,
+            pd: shape.data_pad,
+            n: shape.n,
+            round: 0,
+            eq_j,
+            w,
+            t,
+            r_i: Vec::with_capacity(shape.l1),
+        }
+    }
+
+    fn round_evals(&self) -> [BinExt; 3] {
+        if self.round < self.l1 {
+            degree2_pair_evals(&self.w, &self.t)
+        } else {
+            let x2 = <BinExt as dsig_field::Field>::domain_node(2);
+            let w0 = self.w[0];
+            let t0 = self.t[0];
+            let p0 = w0 * t0;
+            if self.round < self.l1 + self.pd || self.round == self.n {
+                // `wd(X) = w0 * (1 + X)`, `td(X) = t0 ^ X * (t0 ^ t1)`.
+                let t1 = self.t[1];
+                let p2 = (w0 * (BinExt::ONE ^ x2)) * (t0 ^ (x2 * (t0 ^ t1)));
+                [p0, BinExt::ZERO, p2]
+            } else {
+                // Dummy coordinate `l1 + pd <= round < n`: `td` is constant `t0`.
+                [p0, BinExt::ZERO, p0 * (BinExt::ONE ^ x2)]
+            }
+        }
+    }
+
+    fn bind(&mut self, r: BinExt) {
+        if self.round < self.l1 {
+            bitz_gkr::fold_in_place(&mut self.w, r);
+            bitz_gkr::fold_in_place(&mut self.t, r);
+            self.r_i.push(r);
+            self.round += 1;
+            if self.round == self.l1 {
+                // Build tiny `t_s[0..2^(pd + 1)]` directly from packed bits of `self.data`.
+                let n_slices = 1usize << (self.pd + 1);
+                let slice_words = 1usize << (self.log_n - 6);
+                let l1_words = 1usize << (self.l1 - 6);
+                let eq_ri = eq_table(&self.r_i);
+                let mut ts = vec![BinExt::ZERO; n_slices];
+                ts[0] = self.t[0];
+                for (s, slot) in ts.iter_mut().enumerate().skip(1) {
+                    let s_words = &self.data[s * slice_words..(s + 1) * slice_words];
+                    *slot = par::fold_range(
+                        self.eq_j.len(),
+                        4,
+                        || BinExt::ZERO,
+                        |acc, j| {
+                            let mut inner = BinExt::ZERO;
+                            let j_words = &s_words[j * l1_words..(j + 1) * l1_words];
+                            for (wi, &word) in j_words.iter().enumerate() {
+                                let mut bits = word;
+                                while bits != 0 {
+                                    inner ^= eq_ri[64 * wi + bits.trailing_zeros() as usize];
+                                    bits &= bits - 1;
+                                }
+                            }
+                            acc ^ (self.eq_j[j] * inner)
+                        },
+                        |a, b| a ^ b,
+                    );
+                }
+                self.t = ts;
+                self.eq_j = Vec::new();
+            }
+        } else {
+            self.w[0] *= BinExt::ONE ^ r;
+            if self.round < self.l1 + self.pd || self.round == self.n {
+                bitz_gkr::fold_in_place(&mut self.t, r);
+            }
+            self.round += 1;
+        }
+    }
+}
+
+/// Sparse bit-packed mask-table term `((rho_c bw + alpha wb)(x_m) P_mvars(x) (1 + b)) * M'(x, b)`
+/// storing only `2^mvars` weight entries (fused in-place, never allocating `2^(n+1)` `wm` or `tm`)
+/// and running Round 0 directly over packed bits `w.mask` with zero `BinExt` multiplications.
+struct MaskPair<'a> {
+    mask: &'a [u64],
+    mvars: usize,
+    mask_pad: usize,
+    round: usize,
+    w: Vec<BinExt>,
+    /// Empty during Round 0 (bit-packed), `2^(mvars - round)` during rounds `1..mvars`, then
+    /// `2^(mask_pad + 1)` tail slices during rounds `mvars..=n`.
+    t: Vec<BinExt>,
+    r_m: Vec<BinExt>,
+}
+
+impl<'a> MaskPair<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        params: &BitzParams,
+        shape: &LeafShape,
+        g_m: &[BinExt],
+        sigma_gp: &[BinExt],
+        cp: &super::CorrPoint<'_>,
+        rho_c: BinExt,
+        alpha: BinExt,
+        fa: &[BinExt],
+        fb: &[BinExt],
+        fc: &[BinExt],
+        mask: &'a [u64],
+    ) -> Self {
+        let mut w = correction_weight_from_roots(params, g_m, sigma_gp, cp);
+        // Fuse `alpha * wb ^ rho_c * bw` directly in-place into `w` (`2^mvars` entries).
+        super::for_each_rows_mut(&mut w, 1 << T_VARS, 8, |first_blk, part| {
+            for (db, block) in part.chunks_exact_mut(1 << T_VARS).enumerate() {
+                let blk = first_blk + db;
+                let (k, j) = (blk & 7, blk >> K_VARS);
+                for slot in block.iter_mut() {
+                    *slot *= alpha;
+                }
+                if k < COORDS {
+                    let scale = rho_c * fb[k] * fc[j];
+                    for (tt, &at) in fa.iter().enumerate().take(params.kb) {
+                        block[tt] ^= scale * at;
+                    }
+                }
+            }
+        });
+        Self {
+            mask,
+            mvars: shape.mvars,
+            mask_pad: shape.mask_pad,
+            round: 0,
+            w,
+            t: Vec::new(),
+            r_m: Vec::with_capacity(shape.mvars),
+        }
+    }
+
+    fn round_evals(&self) -> [BinExt; 3] {
+        let x2 = <BinExt as dsig_field::Field>::domain_node(2);
+        if self.round == 0 {
+            // Round 0 directly over packed bits of `self.mask[0..2^mvars]` (ZERO BinExt muls!).
+            let half = self.w.len() / 2;
+            let (p0, p1, c2) = par::fold_range(
+                half,
+                1 << 12,
+                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+                |(mut a0, mut a1, mut a2), j| {
+                    let b0 = word_bit(self.mask, 2 * j);
+                    let b1 = word_bit(self.mask, 2 * j + 1);
+                    if b0 {
+                        a0 ^= self.w[2 * j];
+                    }
+                    if b1 {
+                        a1 ^= self.w[2 * j + 1];
+                    }
+                    if b0 ^ b1 {
+                        a2 ^= self.w[2 * j] ^ self.w[2 * j + 1];
+                    }
+                    (a0, a1, a2)
+                },
+                |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
+            );
+            let c1 = p0 ^ p1 ^ c2;
+            let p2 = p0 ^ (x2 * (c1 ^ (x2 * c2)));
+            [p0, p1, p2]
+        } else if self.round < self.mvars {
+            degree2_pair_evals(&self.w, &self.t)
+        } else {
+            let w0 = self.w[0];
+            let (t0, t1) = (self.t[0], self.t[1]);
+            let p0 = w0 * t0;
+            let p2 = (w0 * (BinExt::ONE ^ x2)) * (t0 ^ (x2 * (t0 ^ t1)));
+            [p0, BinExt::ZERO, p2]
+        }
+    }
+
+    fn bind(&mut self, r: BinExt) {
+        if self.round == 0 {
+            let half = self.w.len() / 2;
+            let one_plus_r = BinExt::ONE ^ r;
+            self.t = par::map_range(half, 1 << 12, |j| {
+                let b0 = word_bit(self.mask, 2 * j);
+                let b1 = word_bit(self.mask, 2 * j + 1);
+                match (b0, b1) {
+                    (false, false) => BinExt::ZERO,
+                    (true, false) => one_plus_r,
+                    (false, true) => r,
+                    (true, true) => BinExt::ONE,
+                }
+            });
+            bitz_gkr::fold_in_place(&mut self.w, r);
+            self.r_m.push(r);
+            self.round = 1;
+        } else if self.round < self.mvars {
+            bitz_gkr::fold_in_place(&mut self.w, r);
+            bitz_gkr::fold_in_place(&mut self.t, r);
+            self.r_m.push(r);
+            self.round += 1;
+            if self.round == self.mvars {
+                let n_slices = 1usize << (self.mask_pad + 1);
+                let slice_words = 1usize << (self.mvars - 6);
+                let mut ts = vec![BinExt::ZERO; n_slices];
+                ts[0] = self.t[0];
+                for (s, slot) in ts.iter_mut().enumerate().skip(1) {
+                    *slot = mle_eval_bits(&self.mask[s * slice_words..(s + 1) * slice_words], &self.r_m);
+                }
+                self.t = ts;
+            }
+        } else {
+            self.w[0] *= BinExt::ONE ^ r;
+            bitz_gkr::fold_in_place(&mut self.t, r);
+            self.round += 1;
+        }
+    }
+}
+
+/// Factored zero-allocation-padding oracle for the leaf sumcheck: sparse [`DataPair`],
+/// bit-packed [`MaskPair`], and the two `O(1)` [`LdePair`] terms.
+struct LeafOracle<'a> {
+    data: DataPair<'a>,
+    mask: MaskPair<'a>,
     ldes: [LdePair; 2],
 }
 
-impl RoundOracle for PairSum {
+impl RoundOracle for LeafOracle<'_> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
-        let mut full = vec![BinExt::ZERO; degree + 1];
-        for pair in &self.dense {
-            let msg = product_message(pair, degree);
-            let sum = par::fold_range(
-                pair[0].len(),
-                1 << 12,
-                || BinExt::ZERO,
-                |a, x| a ^ (pair[0][x] * pair[1][x]),
-                |a, b| a ^ b,
-            );
-            full[0] ^= msg[0];
-            full[1] ^= sum ^ msg[0];
-            for (f, &m) in full[2..].iter_mut().zip(&msg[1..]) {
-                *f ^= m;
-            }
-        }
+        debug_assert_eq!(degree, 2);
+        let d = self.data.round_evals();
+        let m = self.mask.round_evals();
+        let mut full = vec![d[0] ^ m[0], d[1] ^ m[1], d[2] ^ m[2]];
         for lde in &self.ldes {
             for (f, v) in full.iter_mut().zip(lde.round_evals(degree)) {
                 *f ^= v;
@@ -283,10 +552,8 @@ impl RoundOracle for PairSum {
     }
 
     fn bind(&mut self, r: BinExt) {
-        for pair in &mut self.dense {
-            bitz_gkr::fold_in_place(&mut pair[0], r);
-            bitz_gkr::fold_in_place(&mut pair[1], r);
-        }
+        self.data.bind(r);
+        self.mask.bind(r);
         for lde in &mut self.ldes {
             lde.bind(r);
         }
@@ -305,49 +572,33 @@ pub struct LeafWitness<'a> {
     pub sumcheck_mask: &'a Char2Mask,
 }
 
-/// The two dense table pairs (`data`, `mask`) and two compact [`LdePair`] terms of `F`.
-fn oracle_of(
+/// Build the sparse factored leaf oracle without materializing any `2^(n + 1)` tables.
+#[allow(clippy::too_many_arguments)]
+fn oracle_of<'a>(
     params: &BitzParams,
     public: &Public,
+    g_m: &[BinExt],
+    sigma_gp: &[BinExt],
     shape: &LeafShape,
     hat: &ZkLeafClaim,
     corr: &ZkLeafClaim,
     alpha: BinExt,
-    w: &LeafWitness,
-) -> PairSum {
-    let (n, l1, mvars, log_n, pd) = (shape.n, shape.l1, shape.mvars, shape.log_n, shape.data_pad);
-    let size = 1usize << (n + 1);
+    w: &'a LeafWitness<'a>,
+) -> LeafOracle<'a> {
     let hp = split_hat_point(params, &hat.point);
     let cp = split_corr_point(params, &corr.point);
     let rho_c = hp.c;
 
     let h = data_weight(public, &hp);
-    let wd = par::map_range(size, 1 << 12, |x| if x >> l1 == 0 { (BinExt::ONE ^ rho_c) * h[x] } else { BinExt::ZERO });
     let eq_j = eq_table(hp.j);
-    let td = par::map_range(size, 1 << 10, |xb| {
-        let (x, b) = (xb & ((1 << n) - 1), xb >> n);
-        let (i, s) = (x & ((1 << l1) - 1), ((x >> l1) & ((1 << pd) - 1)) + (b << pd));
-        eq_j.iter().enumerate().fold(BinExt::ZERO, |a, (j, &e)| {
-            if word_bit(w.data, i + (j << l1) + (s << log_n)) { a ^ e } else { a }
-        })
-    });
+    let data = DataPair::new(w.data, shape, rho_c, h, eq_j);
 
     let (fa, fb, fc) = blind_factors(params, public, &hp);
-    let g_m = sparse_gkr::corr_base_roots(public);
-    let sigma_gp = sigma_powers(g_pow_u64(P), 1 << T_VARS);
-    let wb = correction_weight_from_roots(params, &g_m, &sigma_gp, &cp);
-    let wm = par::map_range(size, 1 << 12, |x| {
-        if x >> mvars != 0 {
-            return BinExt::ZERO;
-        }
-        let bw = fa[x & 0xFF] * fb[(x >> T_VARS) & 7] * fc[x >> (T_VARS + K_VARS)];
-        (rho_c * bw) ^ (alpha * wb[x])
-    });
-    let tm = par::map_range(size, 1 << 12, |x| BinExt::from_bit(word_bit(w.mask, x)));
+    let mask = MaskPair::new(params, shape, g_m, sigma_gp, &cp, rho_c, alpha, &fa, &fb, &fc, w.mask);
 
     let ra = LdePair::new(hp.i, hat.kappa, w.r_a);
     let rc = LdePair::new(cp.t, alpha * corr.kappa, w.r_c);
-    PairSum { dense: vec![[wd, td], [wm, tm]], ldes: [ra, rc] }
+    LeafOracle { data, mask, ldes: [ra, rc] }
 }
 
 /// Split the sumcheck point into the table claim points.
@@ -370,11 +621,13 @@ fn coincident(params: &BitzParams, hat: &ZkLeafClaim, corr: &ZkLeafClaim, r: &[B
     r[1] == hp.i[1] || r[1] == cp.t[1] || rb == BinExt::ZERO || rb == BinExt::ONE
 }
 
-/// Prove the leaf claims of the two zero-knowledge GKRs. The transcript must already hold both
-/// GKR transcripts (and, before them, the commitments to the tables and the mask bank).
-pub(super) fn prove_leaf(
+/// Prove the leaf claims of the two zero-knowledge GKRs reusing precomputed `(g_m, sigma_gp)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_leaf_with_roots(
     params: &BitzParams,
     public: &Public,
+    g_m: &[BinExt],
+    sigma_gp: &[BinExt],
     hat: &ZkLeafClaim,
     corr: &ZkLeafClaim,
     w: &LeafWitness,
@@ -390,14 +643,16 @@ pub(super) fn prove_leaf(
     absorb_claims(&shape, hat, corr, t);
     let alpha = t.challenge_ext();
     let claim = claim_of(alpha, hat, corr);
-    let mut oracle = oracle_of(params, public, &shape, hat, corr, alpha, w);
+    let mut oracle = oracle_of(params, public, g_m, sigma_gp, &shape, hat, corr, alpha, w);
     let (sumcheck, r) = zk_sumcheck::prove(claim, &mut oracle, &shape.degrees(), w.sumcheck_mask, b"bitz-zk-leaf/round", t);
     if coincident(params, hat, corr, &r) {
         return Err(ZkLeafError::Coincident);
     }
     let (z_d, z_m) = points(params, &shape, hat, &r);
-    let v_d = dsig_binfield::poly::mle_eval_bits(w.data, &z_d);
-    let v_m = dsig_binfield::poly::mle_eval_bits(w.mask, &z_m);
+    let v_d = oracle.data.t[0];
+    let v_m = oracle.mask.t[0];
+    debug_assert_eq!(v_d, mle_eval_bits(w.data, &z_d));
+    debug_assert_eq!(v_m, mle_eval_bits(w.mask, &z_m));
     let (r0, r1) = (r[0], r[1]);
     let values = [v_d, v_m, lde_mask_eval(w.r_a, r0, r1), lde_mask_eval(w.r_c, r0, r1)];
     t.absorb_ext(b"bitz-zk-leaf/values", &values);
@@ -407,6 +662,22 @@ pub(super) fn prove_leaf(
     let claims =
         LeafClaims { data: (z_d, v_d), mask: (z_m, v_m), r01: (r0, r1), r_a: values[2], r_c: values[3], mask_queries, r_weights };
     Ok((ZkLeafProof { sumcheck, values }, claims))
+}
+
+/// Prove the leaf claims of the two zero-knowledge GKRs. The transcript must already hold both
+/// GKR transcripts (and, before them, the commitments to the tables and the mask bank).
+#[cfg(test)]
+pub(super) fn prove_leaf(
+    params: &BitzParams,
+    public: &Public,
+    hat: &ZkLeafClaim,
+    corr: &ZkLeafClaim,
+    w: &LeafWitness,
+    t: &mut BinTranscript,
+) -> Result<(ZkLeafProof, LeafClaims), ZkLeafError> {
+    let g_m = sparse_gkr::corr_base_roots(public);
+    let sigma_gp = sigma_powers(g_pow_u64(P), 1 << T_VARS);
+    prove_leaf_with_roots(params, public, &g_m, &sigma_gp, hat, corr, w, t)
 }
 
 /// The honest leaf sumcheck's round polynomials (all node evaluations) at the fixed coins
@@ -422,7 +693,9 @@ pub(super) fn honest_rounds(
     r: &[BinExt],
 ) -> Vec<Vec<BinExt>> {
     let shape = LeafShape::new(params).expect("shape");
-    let mut oracle = oracle_of(params, public, &shape, hat, corr, alpha, w);
+    let g_m = sparse_gkr::corr_base_roots(public);
+    let sigma_gp = sigma_powers(g_pow_u64(P), 1 << T_VARS);
+    let mut oracle = oracle_of(params, public, &g_m, &sigma_gp, &shape, hat, corr, alpha, w);
     shape
         .degrees()
         .iter()
