@@ -1,11 +1,13 @@
 import Dsig.Compiler.SlabCircuit
 
 /-!
-# `Dsig.Compiler.SlabCircuitCodec` — `SLBC` v1 decoder and exact binary roundtrip
+# `Dsig.Compiler.SlabCircuitCodec` — `SLBC` v1/v2 decoder and exact binary roundtrip
 
-`decodeSlabCircuitSlbc` parses the little-endian `SLBC` v1 wire format written by
-`encodeSlabCircuitSlbc`. It rejects a wrong magic or version, truncated input, trailing bytes, an
-unknown shift tag, a table kind outside `{0, 1}`, `addrBits > 32`, and `tupleWords = 0`. A public
+`decodeSlabCircuitSlbc` parses the little-endian `SLBC` wire format written by
+`encodeSlabCircuitSlbc`: v1 for a circuit without blocks, v2 (with a block section) otherwise. It
+rejects a wrong magic or version, a v2 header declaring no blocks (that circuit is written as v1),
+truncated input, trailing bytes, an unknown shift tag, a table kind outside `{0, 1}`, a block
+reference tag outside `{0, 1}`, `addrBits > 32`, and `tupleWords = 0`. A public
 table body is read only after the remaining input is known to hold all `2^addrBits * tupleWords`
 words, so a header cannot make the decoder iterate over data that is not there.
 
@@ -64,7 +66,24 @@ def ShoutReadRow.FitsU32 (rd : ShoutReadRow) : Prop :=
 instance (rd : ShoutReadRow) : Decidable rd.FitsU32 := by
   delta ShoutReadRow.FitsU32; infer_instance
 
-/-- The circuits `SLBC` v1 can carry: every count and index fits a `u32`, every table has
+def BlockRef.FitsU32 : BlockRef → Prop
+  | .affine off stride => off < 2 ^ 32 ∧ stride < 2 ^ 32
+  | .index => True
+
+instance : (ref : BlockRef) → Decidable ref.FitsU32
+  | .affine off stride => inferInstanceAs (Decidable (off < 2 ^ 32 ∧ stride < 2 ^ 32))
+  | .index => inferInstanceAs (Decidable True)
+
+def UniformRowBlock.FitsU32 (b : UniformRowBlock) : Prop :=
+  b.count < 2 ^ 32 ∧ b.idxBase < 2 ^ 32 ∧
+  b.refs.length < 2 ^ 32 ∧ (∀ ref ∈ b.refs, ref.FitsU32) ∧
+  b.templateAndRows.length < 2 ^ 32 ∧ (∀ r ∈ b.templateAndRows, r.FitsU32) ∧
+  b.templateShoutReads.length < 2 ^ 32 ∧ (∀ rd ∈ b.templateShoutReads, rd.FitsU32)
+
+instance (b : UniformRowBlock) : Decidable b.FitsU32 := by
+  delta UniformRowBlock.FitsU32; infer_instance
+
+/-- The circuits `SLBC` can carry: every count and index fits a `u32`, every table has
 `addrBits ≤ 32` and `0 < tupleWords`, and every public table is the declared rectangle. -/
 def SlabCircuit.FitsU32 (c : SlabCircuit) : Prop :=
   c.numWords < 2 ^ 32 ∧
@@ -72,7 +91,8 @@ def SlabCircuit.FitsU32 (c : SlabCircuit) : Prop :=
   c.andRows.length < 2 ^ 32 ∧ (∀ r ∈ c.andRows, r.FitsU32) ∧
   c.mulRows.length < 2 ^ 32 ∧ (∀ r ∈ c.mulRows, r.FitsU32) ∧
   c.shoutTables.length < 2 ^ 32 ∧ (∀ t ∈ c.shoutTables, t.FitsU32) ∧
-  c.shoutReads.length < 2 ^ 32 ∧ (∀ rd ∈ c.shoutReads, rd.FitsU32)
+  c.shoutReads.length < 2 ^ 32 ∧ (∀ rd ∈ c.shoutReads, rd.FitsU32) ∧
+  c.blocks.length < 2 ^ 32 ∧ (∀ b ∈ c.blocks, b.FitsU32)
 
 instance (c : SlabCircuit) : Decidable c.FitsU32 := by
   delta SlabCircuit.FitsU32; infer_instance
@@ -165,23 +185,50 @@ def rdRead : Parser ShoutReadRow := fun s =>
   (rdMany rdLin n s).bind fun (vals, s) =>
   some (⟨tid, addr, vals⟩, s)
 
-/-- Header and all five body sections. Magic `"SLBC"` read as a little-endian `u32` is `1128418387`. -/
+def rdBlockRef : Parser BlockRef := fun s =>
+  (rdU8 s).bind fun (tag, s) =>
+  if tag = 0 then
+    (rdU32 s).bind fun (off, s) =>
+    (rdU32 s).bind fun (stride, s) =>
+    some (.affine off stride, s)
+  else if tag = 1 then some (.index, s)
+  else none
+
+def rdBlock : Parser UniformRowBlock := fun s =>
+  (rdU32 s).bind fun (count, s) =>
+  (rdU32 s).bind fun (idxBase, s) =>
+  (rdU32 s).bind fun (nRef, s) =>
+  (rdU32 s).bind fun (nAnd, s) =>
+  (rdU32 s).bind fun (nRd, s) =>
+  (rdMany rdBlockRef nRef s).bind fun (refs, s) =>
+  (rdMany rdAndRow nAnd s).bind fun (ands, s) =>
+  (rdMany rdRead nRd s).bind fun (rds, s) =>
+  some (⟨count, idxBase, refs, ands, rds⟩, s)
+
+/-- The v2 block count: read from the header in v2, `0` in v1. -/
+def rdBlockCount (ver : Nat) : Parser Nat := fun s =>
+  if ver = 2 then rdU32 s else some (0, s)
+
+/-- Header and all body sections. Magic `"SLBC"` read as a little-endian `u32` is `1128418387`. -/
 def rdCircuit : Parser SlabCircuit := fun s =>
   (rdU32 s).bind fun (magic, s) =>
   (rdU32 s).bind fun (ver, s) =>
-  if magic = 1128418387 ∧ ver = 1 then
+  if magic = 1128418387 ∧ (ver = 1 ∨ ver = 2) then
     (rdU32 s).bind fun (numWords, s) =>
     (rdU32 s).bind fun (nPub, s) =>
     (rdU32 s).bind fun (nAnd, s) =>
     (rdU32 s).bind fun (nMul, s) =>
     (rdU32 s).bind fun (nTab, s) =>
     (rdU32 s).bind fun (nRd, s) =>
+    (rdBlockCount ver s).bind fun (nBlk, s) =>
+    if ver = 2 ∧ nBlk = 0 then none else
     (rdMany rdU32 nPub s).bind fun (pub, s) =>
     (rdMany rdAndRow nAnd s).bind fun (ands, s) =>
     (rdMany rdMulRow nMul s).bind fun (muls, s) =>
     (rdMany rdTable nTab s).bind fun (tabs, s) =>
     (rdMany rdRead nRd s).bind fun (rds, s) =>
-    some (⟨numWords, pub, ands, muls, tabs, rds⟩, s)
+    (rdMany rdBlock nBlk s).bind fun (blks, s) =>
+    some (⟨numWords, pub, ands, muls, tabs, rds, blks⟩, s)
   else none
 
 /-! ## Byte-list form of the encoder -/
@@ -218,12 +265,25 @@ def tableBytes (t : ShoutTableDecl) : List UInt8 :=
 def readBytes (rd : ShoutReadRow) : List UInt8 :=
   u32Bytes rd.tableId ++ u32Bytes rd.vals.length ++ linBytes rd.addr ++ rd.vals.flatMap linBytes
 
+def blockRefBytes : BlockRef → List UInt8
+  | .affine off stride => 0 :: (u32Bytes off ++ u32Bytes stride)
+  | .index => [1]
+
+def blockBytes (b : UniformRowBlock) : List UInt8 :=
+  u32Bytes b.count ++ u32Bytes b.idxBase ++ u32Bytes b.refs.length ++
+  u32Bytes b.templateAndRows.length ++ u32Bytes b.templateShoutReads.length ++
+  b.refs.flatMap blockRefBytes ++ b.templateAndRows.flatMap andRowBytes ++
+  b.templateShoutReads.flatMap readBytes
+
 def specBytes (c : SlabCircuit) : List UInt8 :=
-  u32Bytes 1128418387 ++ u32Bytes 1 ++ u32Bytes c.numWords ++ u32Bytes c.pubIoWords.length ++
+  u32Bytes 1128418387 ++ u32Bytes (if c.blocks.isEmpty then 1 else 2) ++ u32Bytes c.numWords ++
+  u32Bytes c.pubIoWords.length ++
   u32Bytes c.andRows.length ++ u32Bytes c.mulRows.length ++ u32Bytes c.shoutTables.length ++
-  u32Bytes c.shoutReads.length ++ c.pubIoWords.flatMap u32Bytes ++
+  u32Bytes c.shoutReads.length ++ (if c.blocks.isEmpty then [] else u32Bytes c.blocks.length) ++
+  c.pubIoWords.flatMap u32Bytes ++
   c.andRows.flatMap andRowBytes ++ c.mulRows.flatMap mulRowBytes ++
-  c.shoutTables.flatMap tableBytes ++ c.shoutReads.flatMap readBytes
+  c.shoutTables.flatMap tableBytes ++ c.shoutReads.flatMap readBytes ++
+  c.blocks.flatMap blockBytes
 
 theorem toL_push (b : ByteArray) (x : UInt8) : toL (b.push x) = toL b ++ [x] := by
   cases b
@@ -258,29 +318,46 @@ theorem toL_encodeSlabLin (buf : ByteArray) (lin : SlabLin) :
 theorem toL_magic : toL (ByteArray.mk #[0x53, 0x4C, 0x42, 0x43]) = u32Bytes 1128418387 := by
   decide
 
+theorem toL_encodeAndRow (acc : ByteArray) (r : SlabAndRow) :
+    toL (encodeAndRow acc r) = toL acc ++ andRowBytes r := by
+  simp [encodeAndRow, andRowBytes, toL_encodeSlabLin, List.append_assoc]
+
+theorem toL_encodeMulRow (acc : ByteArray) (r : SlabMul64Row) :
+    toL (encodeMulRow acc r) = toL acc ++ mulRowBytes r := by
+  simp [encodeMulRow, mulRowBytes, toL_encodeSlabLin, List.append_assoc]
+
+theorem toL_encodeTable (acc : ByteArray) (t : ShoutTableDecl) :
+    toL (encodeTable acc t) = toL acc ++ tableBytes t := by
+  rcases t with ⟨ab, tw, src⟩
+  cases src with
+  | publicTable rows =>
+    simp only [encodeTable]
+    rw [toL_foldl rowBytes (fun a2 row => toL_foldl u64Bytes toL_pushU64 row a2)]
+    simp [tableBytes, toL_push, toL_pushU32, List.append_assoc]
+  | witnessSlice off =>
+    simp [encodeTable, tableBytes, toL_push, toL_pushU32, List.append_assoc]
+
+theorem toL_encodeRead (acc : ByteArray) (rd : ShoutReadRow) :
+    toL (encodeRead acc rd) = toL acc ++ readBytes rd := by
+  simp [encodeRead, readBytes, toL_encodeSlabLin, toL_pushU32,
+    toL_foldl linBytes (fun a v => toL_encodeSlabLin a v), List.append_assoc]
+
+theorem toL_encodeBlockRef (acc : ByteArray) (ref : BlockRef) :
+    toL (encodeBlockRef acc ref) = toL acc ++ blockRefBytes ref := by
+  cases ref <;> simp [encodeBlockRef, blockRefBytes, toL_push, toL_pushU32, List.append_assoc]
+
+theorem toL_encodeBlock (acc : ByteArray) (b : UniformRowBlock) :
+    toL (encodeBlock acc b) = toL acc ++ blockBytes b := by
+  simp [encodeBlock, blockBytes, toL_pushU32, toL_foldl blockRefBytes toL_encodeBlockRef,
+    toL_foldl andRowBytes toL_encodeAndRow, toL_foldl readBytes toL_encodeRead, List.append_assoc]
+
 theorem toL_encode (c : SlabCircuit) : toL (encodeSlabCircuitSlbc c) = specBytes c := by
-  unfold encodeSlabCircuitSlbc
-  dsimp only
-  rw [toL_foldl readBytes, toL_foldl tableBytes, toL_foldl mulRowBytes, toL_foldl andRowBytes,
-    toL_foldl u32Bytes]
-  · simp only [toL_pushU32, toL_magic, specBytes, List.append_assoc]
-  · exact toL_pushU32
-  · intro acc r
-    simp [andRowBytes, toL_encodeSlabLin, List.append_assoc]
-  · intro acc r
-    simp [mulRowBytes, toL_encodeSlabLin, List.append_assoc]
-  · intro acc t
-    rcases t with ⟨ab, tw, src⟩
-    cases src with
-    | publicTable rows =>
-      dsimp only
-      rw [toL_foldl rowBytes (fun a2 row => toL_foldl u64Bytes toL_pushU64 row a2)]
-      simp [tableBytes, toL_push, toL_pushU32, List.append_assoc]
-    | witnessSlice off =>
-      simp [tableBytes, toL_push, toL_pushU32, List.append_assoc]
-  · intro acc rd
-    simp [readBytes, toL_encodeSlabLin, toL_pushU32,
-      toL_foldl linBytes (fun a v => toL_encodeSlabLin a v), List.append_assoc]
+  unfold encodeSlabCircuitSlbc specBytes
+  cases h : c.blocks.isEmpty <;>
+    simp [toL_pushU32, toL_magic, toL_foldl u32Bytes toL_pushU32,
+      toL_foldl andRowBytes toL_encodeAndRow, toL_foldl mulRowBytes toL_encodeMulRow,
+      toL_foldl tableBytes toL_encodeTable, toL_foldl readBytes toL_encodeRead,
+      toL_foldl blockBytes toL_encodeBlock, List.append_assoc]
 
 /-! ## Each parser inverts its encoder piece -/
 
@@ -415,9 +492,30 @@ theorem rdRead_enc (rd : ShoutReadRow) (h : rd.FitsU32) (rest : List UInt8) :
   simp [rdRead, readBytes, List.append_assoc, rdU32_enc _ _ h1, rdU32_enc _ _ h2,
     rdLin_enc _ h3, hV]
 
+theorem rdBlockRef_enc (ref : BlockRef) (h : ref.FitsU32) (rest : List UInt8) :
+    rdBlockRef (blockRefBytes ref ++ rest) = some (ref, rest) := by
+  cases ref with
+  | affine off stride =>
+    have h1 : off < 2 ^ 32 := h.1
+    have h2 : stride < 2 ^ 32 := h.2
+    simp [rdBlockRef, blockRefBytes, rdU8, List.append_assoc, rdU32_enc _ _ h1, rdU32_enc _ _ h2]
+  | index =>
+    have h10 : ¬ ((1 : UInt8) = 0) := by decide
+    simp [rdBlockRef, blockRefBytes, rdU8, h10]
+
+theorem rdBlock_enc (b : UniformRowBlock) (h : b.FitsU32) (rest : List UInt8) :
+    rdBlock (blockBytes b ++ rest) = some (b, rest) := by
+  rcases b with ⟨count, idxBase, refs, ands, rds⟩
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := h
+  have hR := rdMany_enc rdBlockRef blockRefBytes refs (fun r hr rest => rdBlockRef_enc r (h4 r hr) rest)
+  have hA := rdMany_enc rdAndRow andRowBytes ands (fun r hr rest => rdAndRow_enc r (h6 r hr) rest)
+  have hD := rdMany_enc rdRead readBytes rds (fun rd hrd rest => rdRead_enc rd (h8 rd hrd) rest)
+  simp [rdBlock, blockBytes, List.append_assoc, rdU32_enc _ _ h1, rdU32_enc _ _ h2,
+    rdU32_enc _ _ h3, rdU32_enc _ _ h5, rdU32_enc _ _ h7, hR, hA, hD]
+
 theorem rdCircuit_enc (c : SlabCircuit) (h : c.FitsU32) :
     rdCircuit (specBytes c) = some (c, []) := by
-  rcases c with ⟨nw, pub, ands, muls, tabs, rds⟩
+  rcases c with ⟨nw, pub, ands, muls, tabs, rds, blks⟩
   have h1 : nw < 2 ^ 32 := h.1
   have h2 : pub.length < 2 ^ 32 := h.2.1
   have h3 : ∀ i ∈ pub, i < 2 ^ 32 := h.2.2.1
@@ -428,25 +526,41 @@ theorem rdCircuit_enc (c : SlabCircuit) (h : c.FitsU32) :
   have h8 : tabs.length < 2 ^ 32 := h.2.2.2.2.2.2.2.1
   have h9 : ∀ t ∈ tabs, t.FitsU32 := h.2.2.2.2.2.2.2.2.1
   have h10 : rds.length < 2 ^ 32 := h.2.2.2.2.2.2.2.2.2.1
-  have h11 : ∀ rd ∈ rds, rd.FitsU32 := h.2.2.2.2.2.2.2.2.2.2
+  have h11 : ∀ rd ∈ rds, rd.FitsU32 := h.2.2.2.2.2.2.2.2.2.2.1
+  have h12 : blks.length < 2 ^ 32 := h.2.2.2.2.2.2.2.2.2.2.2.1
+  have h13 : ∀ b ∈ blks, b.FitsU32 := h.2.2.2.2.2.2.2.2.2.2.2.2
   have hPub := rdMany_enc rdU32 u32Bytes pub (fun i hi rest => rdU32_enc i rest (h3 i hi))
   have hAnd := rdMany_enc rdAndRow andRowBytes ands (fun r hr rest => rdAndRow_enc r (h5 r hr) rest)
   have hMul := rdMany_enc rdMulRow mulRowBytes muls (fun r hr rest => rdMulRow_enc r (h7 r hr) rest)
   have hTab := rdMany_enc rdTable tableBytes tabs (fun t ht rest => rdTable_enc t (h9 t ht) rest)
-  have hRd : rdMany rdRead rds.length (rds.flatMap readBytes) = some (rds, []) := by
-    have := rdMany_enc rdRead readBytes rds (fun rd hrd rest => rdRead_enc rd (h11 rd hrd) rest) []
+  have hRd := rdMany_enc rdRead readBytes rds (fun rd hrd rest => rdRead_enc rd (h11 rd hrd) rest)
+  have hRd0 : rdMany rdRead rds.length (rds.flatMap readBytes) = some (rds, []) := by
+    have := hRd []
+    rwa [List.append_nil] at this
+  have hBlk : rdMany rdBlock blks.length (blks.flatMap blockBytes) = some (blks, []) := by
+    have := rdMany_enc rdBlock blockBytes blks (fun b hb rest => rdBlock_enc b (h13 b hb) rest) []
     rwa [List.append_nil] at this
   have hm : (1128418387 : Nat) < 2 ^ 32 := by decide
-  have hv : (1 : Nat) < 2 ^ 32 := by decide
-  simp [rdCircuit, specBytes, List.append_assoc, rdU32_enc _ _ hm, rdU32_enc _ _ hv,
-    rdU32_enc _ _ h1, rdU32_enc _ _ h2, rdU32_enc _ _ h4, rdU32_enc _ _ h6, rdU32_enc _ _ h8,
-    rdU32_enc _ _ h10, hPub, hAnd, hMul, hTab, hRd]
+  cases blks with
+  | nil =>
+    have hv : (1 : Nat) < 2 ^ 32 := by decide
+    simp [rdCircuit, specBytes, rdBlockCount, List.append_assoc, rdU32_enc _ _ hm, rdU32_enc _ _ hv,
+      rdU32_enc _ _ h1, rdU32_enc _ _ h2, rdU32_enc _ _ h4, rdU32_enc _ _ h6, rdU32_enc _ _ h8,
+      rdU32_enc _ _ h10, hPub, hAnd, hMul, hTab, hRd0, rdMany]
+  | cons b bs =>
+    have hv : (2 : Nat) < 2 ^ 32 := by decide
+    have h12' : bs.length + 1 < 2 ^ 32 := h12
+    have hBlk' : rdMany rdBlock (bs.length + 1) (blockBytes b ++ bs.flatMap blockBytes) =
+        some (b :: bs, []) := hBlk
+    simp [rdCircuit, specBytes, rdBlockCount, List.append_assoc, rdU32_enc _ _ hm, rdU32_enc _ _ hv,
+      rdU32_enc _ _ h1, rdU32_enc _ _ h2, rdU32_enc _ _ h4, rdU32_enc _ _ h6, rdU32_enc _ _ h8,
+      rdU32_enc _ _ h10, rdU32_enc _ _ h12', hPub, hAnd, hMul, hTab, hRd, hBlk']
 
 end Slbc
 
 /-! ## Decoder and roundtrip -/
 
-/-- Decode an `SLBC` v1 byte string. Trailing bytes are an error. -/
+/-- Decode an `SLBC` v1 or v2 byte string. Trailing bytes are an error. -/
 def decodeSlabCircuitSlbc (bytes : ByteArray) : Option SlabCircuit :=
   match Slbc.rdCircuit (Slbc.toL bytes) with
   | some (c, []) => some c
@@ -473,5 +587,17 @@ theorem codecSampleCircuit_fits : codecSampleCircuit.FitsU32 := by decide
 theorem codecSampleCircuit_roundtrip :
     decodeSlabCircuitSlbc (encodeSlabCircuitSlbc codecSampleCircuit) = some codecSampleCircuit :=
   decodeSlabCircuitSlbc_encode _ codecSampleCircuit_fits
+
+/-- A block of two instances with an affine and an index reference, next to one flat row. -/
+def codecSampleBlocked : SlabCircuit :=
+  { codecSampleCircuit with
+    blocks := [⟨2, 7, [.affine 1 2, .index, .affine 0 0],
+      [⟨.word 0, .word 1, .word 2⟩], [⟨1, .word 0, [.shift 2 (.srl 3)]⟩]⟩] }
+
+theorem codecSampleBlocked_fits : codecSampleBlocked.FitsU32 := by decide
+
+theorem codecSampleBlocked_roundtrip :
+    decodeSlabCircuitSlbc (encodeSlabCircuitSlbc codecSampleBlocked) = some codecSampleBlocked :=
+  decodeSlabCircuitSlbc_encode _ codecSampleBlocked_fits
 
 end Dsig.Compiler.SlabCircuit

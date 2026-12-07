@@ -1,7 +1,7 @@
 /-!
-# `Dsig.Compiler.SlabCircuit` — Unified Law-#1 `ZkSlab` Multi-Coprocessor Circuit Descriptor (`SLBC` v1)
+# `Dsig.Compiler.SlabCircuit` — Unified Law-#1 `ZkSlab` Multi-Coprocessor Circuit Descriptor (`SLBC` v1/v2)
 
-Canonical Lean-authored circuit intermediate representation and deterministic little-endian `SLBC` v1
+Canonical Lean-authored circuit intermediate representation and deterministic little-endian `SLBC`
 binary format covering the full characteristic-2 64-bit `ZkSlab` proving substrate:
 
 1. **`SlabWordAndRow`**: 64-bit word bitwise AND + GF(2)-linear shifted-word XOR constraints
@@ -16,6 +16,9 @@ binary format covering the full characteristic-2 64-bit `ZkSlab` proving substra
    `w (wordOffset + idx * tupleWords + j)`).
 4. **`pubIoWords`**: Explicit list of public input/output word indices pinned to the verifier's
    public statement (`pubIo[k] = w (pubIoWords[k])`).
+5. **`UniformRowBlock`** (`SLBC` v2): `count` instances of a template of AND rows and reads whose
+   word codes resolve per instance to `off + r * stride` or to the constant `idxBase + r`. The
+   descriptor stores the template once; its meaning is the unrolled rows.
 
 A circuit that is a `SlabCircuit` value is authored here, comes with a Lean theorem of the shape
 `SlabCircuit.Sat c pubIo w → Spec`, is pinned as `.slbc` bytes and is run by the one generic
@@ -194,7 +197,95 @@ def ShoutReadRow.Sat (tables : List ShoutTableDecl) (rd : ShoutReadRow) (w : Nat
 def ShoutReadRow.Bounded (numWords numTables : Nat) (rd : ShoutReadRow) : Prop :=
   rd.tableId < numTables ∧ rd.addr.Bounded numWords ∧ ∀ v ∈ rd.vals, v.Bounded numWords
 
-/-- Complete Law-#1 `ZkSlab` circuit descriptor (`SLBC` v1). -/
+/-- `rd.Sat` with the read's operands evaluated in `v` and witness-slice tables read from `w`.
+`rd.SatIn tables w w` is `rd.Sat tables w`. -/
+def ShoutReadRow.SatIn (tables : List ShoutTableDecl) (rd : ShoutReadRow) (v w : Nat → BitVec 64) :
+    Prop :=
+  ∃ decl, tables[rd.tableId]? = some decl ∧
+    rd.vals.length = decl.tupleWords ∧
+    (rd.addr.eval v).toNat < 2 ^ decl.addrBits ∧
+    ∀ (j : Nat) (hj : j < rd.vals.length),
+      (rd.vals[j]'hj).eval v = decl.entryWord w (rd.addr.eval v).toNat j
+
+theorem ShoutReadRow.satIn_self (tables : List ShoutTableDecl) (rd : ShoutReadRow)
+    (w : Nat → BitVec 64) : rd.SatIn tables w w ↔ rd.Sat tables w := Iff.rfl
+
+/-! ## Uniform row blocks (`SLBC` v2)
+
+A `UniformRowBlock` is `count` instances of one template. The template is ordinary rows whose word
+indices are *codes*: code `k` names `refs[k]`, which in instance `r` is witness word
+`off + r * stride` (`.affine off stride`) or the constant `idxBase + r` (`.index`). Instance `r`
+is the template evaluated in the witness view `b.view r w`; read tables stay indexed by `w`.
+`SlabGadgets.UniformRowBlock.sat_iff_unrolled` proves this is the same as the unrolled rows
+`b.unrollAnd`, `b.unrollReads`. -/
+
+/-- What a template word code names in one instance. -/
+inductive BlockRef where
+  /-- Witness word `off + r * stride` in instance `r`. -/
+  | affine (off stride : Nat)
+  /-- The constant `idxBase + r` in instance `r`. -/
+  | index
+  deriving DecidableEq, Repr, Inhabited
+
+structure UniformRowBlock where
+  count : Nat
+  idxBase : Nat
+  refs : List BlockRef
+  templateAndRows : List SlabAndRow
+  templateShoutReads : List ShoutReadRow := []
+  deriving DecidableEq, Repr, Inhabited
+
+def BlockRef.value (idxBase r : Nat) (w : Nat → BitVec 64) : BlockRef → BitVec 64
+  | .affine off stride => w (off + r * stride)
+  | .index => BitVec.ofNat 64 (idxBase + r)
+
+/-- The witness seen by instance `r`: code `k` reads `refs[k]`, an unknown code reads `0`. -/
+def UniformRowBlock.view (b : UniformRowBlock) (r : Nat) (w : Nat → BitVec 64) :
+    Nat → BitVec 64 :=
+  fun k => match b.refs[k]? with
+    | some ref => ref.value b.idxBase r w
+    | none => 0#64
+
+def UniformRowBlock.Sat (b : UniformRowBlock) (tables : List ShoutTableDecl)
+    (w : Nat → BitVec 64) : Prop :=
+  ∀ r, r < b.count →
+    (∀ row ∈ b.templateAndRows, row.Sat (b.view r w)) ∧
+    ∀ rd ∈ b.templateShoutReads, rd.SatIn tables (b.view r w) w
+
+/-- Constant contribution of template term `t` in instance `r`. -/
+def UniformRowBlock.termConst (b : UniformRowBlock) (r : Nat) (t : Nat × SlabShiftOp) :
+    BitVec 64 :=
+  match b.refs[t.1]? with
+  | some (.affine _ _) => 0#64
+  | some .index => t.2.eval (BitVec.ofNat 64 (b.idxBase + r))
+  | none => t.2.eval 0#64
+
+/-- Witness term of template term `t` in instance `r`. -/
+def UniformRowBlock.termWord (b : UniformRowBlock) (r : Nat) (t : Nat × SlabShiftOp) :
+    Option (Nat × SlabShiftOp) :=
+  match b.refs[t.1]? with
+  | some (.affine off stride) => some (off + r * stride, t.2)
+  | _ => none
+
+/-- Instance `r` of a template linear form, over the real witness. -/
+def UniformRowBlock.instLin (b : UniformRowBlock) (r : Nat) (lin : SlabLin) : SlabLin :=
+  ⟨lin.terms.foldl (fun c t => c ^^^ b.termConst r t) lin.constWord,
+   lin.terms.filterMap (b.termWord r)⟩
+
+def UniformRowBlock.instAnd (b : UniformRowBlock) (r : Nat) (row : SlabAndRow) : SlabAndRow :=
+  ⟨b.instLin r row.a, b.instLin r row.b, b.instLin r row.c⟩
+
+def UniformRowBlock.instRead (b : UniformRowBlock) (r : Nat) (rd : ShoutReadRow) : ShoutReadRow :=
+  ⟨rd.tableId, b.instLin r rd.addr, rd.vals.map (b.instLin r)⟩
+
+/-- All AND rows of the block, instance by instance. -/
+def UniformRowBlock.unrollAnd (b : UniformRowBlock) : List SlabAndRow :=
+  (List.range b.count).flatMap (fun r => b.templateAndRows.map (b.instAnd r))
+
+def UniformRowBlock.unrollReads (b : UniformRowBlock) : List ShoutReadRow :=
+  (List.range b.count).flatMap (fun r => b.templateShoutReads.map (b.instRead r))
+
+/-- Complete Law-#1 `ZkSlab` circuit descriptor (`SLBC` v1, or v2 when `blocks ≠ []`). -/
 structure SlabCircuit where
   numWords : Nat
   pubIoWords : List Nat
@@ -202,35 +293,49 @@ structure SlabCircuit where
   mulRows : List SlabMul64Row := []
   shoutTables : List ShoutTableDecl := []
   shoutReads : List ShoutReadRow := []
+  blocks : List UniformRowBlock := []
   deriving DecidableEq, Repr, Inhabited
+
+/-- The AND rows a circuit constrains: its blocks' instances, then `andRows`. For `blocks = []`
+this is `andRows` by definition. -/
+def SlabCircuit.allAndRows (c : SlabCircuit) : List SlabAndRow :=
+  c.blocks.flatMap UniformRowBlock.unrollAnd ++ c.andRows
+
+def SlabCircuit.allShoutReads (c : SlabCircuit) : List ShoutReadRow :=
+  c.blocks.flatMap UniformRowBlock.unrollReads ++ c.shoutReads
 
 def SlabCircuit.WF (c : SlabCircuit) : Prop :=
   (∀ idx ∈ c.pubIoWords, idx < c.numWords) ∧
-  (∀ r ∈ c.andRows, r.Bounded c.numWords) ∧
+  (∀ r ∈ c.allAndRows, r.Bounded c.numWords) ∧
   (∀ r ∈ c.mulRows, r.Bounded c.numWords) ∧
   (∀ t ∈ c.shoutTables, t.WF c.numWords) ∧
-  (∀ rd ∈ c.shoutReads, rd.Bounded c.numWords c.shoutTables.length)
+  (∀ rd ∈ c.allShoutReads, rd.Bounded c.numWords c.shoutTables.length)
 
-/-- Formal satisfaction semantics of a `SlabCircuit` for public statement `pubIo` and private word trace `w`. -/
+/-- Formal satisfaction semantics of a `SlabCircuit` for public statement `pubIo` and private word
+trace `w`. Block instances are constrained like the flat rows (`allAndRows`, `allShoutReads`). -/
 def SlabCircuit.Sat (c : SlabCircuit) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) : Prop :=
   pubIo.length = c.pubIoWords.length ∧
   (∀ (k : Nat) (hk : k < pubIo.length) (hkw : k < c.pubIoWords.length),
     w (c.pubIoWords[k]'hkw) = pubIo[k]'hk) ∧
-  (∀ r ∈ c.andRows, r.Sat w) ∧
+  (∀ r ∈ c.allAndRows, r.Sat w) ∧
   (∀ r ∈ c.mulRows, r.Sat w) ∧
-  (∀ rd ∈ c.shoutReads, rd.Sat c.shoutTables w)
+  (∀ rd ∈ c.allShoutReads, rd.Sat c.shoutTables w)
 
-/-! ## Canonical Little-Endian `SLBC` v1 Binary Wire Codec
+/-! ## Canonical Little-Endian `SLBC` Binary Wire Codec
 
-Header (`32` bytes):
+A circuit without blocks is written as `SLBC` v1; a circuit with blocks as `SLBC` v2. The two
+differ only in the version word, one extra header word and one extra body section.
+
+Header (`32` bytes in v1, `36` in v2):
 - `[0..4]`   magic `"SLBC"` (`0x53, 0x4C, 0x42, 0x43`)
-- `[4..8]`   version `1 : UInt32` (LE)
+- `[4..8]`   version `1` or `2 : UInt32` (LE)
 - `[8..12]`  `numWords : UInt32` (LE)
 - `[12..16]` `pubIoWords.length : UInt32` (LE)
 - `[16..20]` `andRows.length : UInt32` (LE)
 - `[20..24]` `mulRows.length : UInt32` (LE)
 - `[24..28]` `shoutTables.length : UInt32` (LE)
 - `[28..32]` `shoutReads.length : UInt32` (LE)
+- `[32..36]` (v2 only) `blocks.length : UInt32` (LE), never `0`
 
 Body sections (in exact header order):
 1. `pubIoWords`: `u32` LE × `pubIoWords.length`
@@ -242,12 +347,19 @@ Body sections (in exact header order):
    - if `kind = 1`: `wordOffset : u32` LE
 5. `shoutReads`: for each read:
    - `tableId : u32` LE, `vals.length : u32` LE, `encodeLin addr`, then `vals.length` × `encodeLin val_j`
+6. (v2 only) `blocks`: for each block:
+   - `count`, `idxBase`, `refs.length`, `templateAndRows.length`, `templateShoutReads.length` (`u32` LE each)
+   - each ref: `0 : u8`, `off : u32`, `stride : u32` (`.affine`) or `1 : u8` (`.index`)
+   - the template AND rows as in section 2, then the template reads as in section 5
 
 Where `encodeLin lin`:
 - `constWord : u64` LE (`8` bytes)
 - `terms.length : u32` LE (`4` bytes)
 - for each `(wordIdx, op)` in `terms` (`6` bytes/term):
   - `wordIdx : u32` LE (`4` bytes), `opTag : u8` (`1` byte), `opAmt : u8` (`1` byte).
+
+Every section is written by a left fold that appends to one `ByteArray`, so encoding is linear in
+the output size.
 -/
 
 def pushU32LE (buf : ByteArray) (v : Nat) : ByteArray :=
@@ -270,30 +382,52 @@ def encodeSlabLin (buf : ByteArray) (lin : SlabLin) : ByteArray :=
     let (tag, amt) := op.toPair
     ((pushU32LE acc idx).push tag).push amt) buf
 
+def encodeAndRow (acc : ByteArray) (r : SlabAndRow) : ByteArray :=
+  encodeSlabLin (encodeSlabLin (encodeSlabLin acc r.a) r.b) r.c
+
+def encodeMulRow (acc : ByteArray) (r : SlabMul64Row) : ByteArray :=
+  encodeSlabLin (encodeSlabLin (encodeSlabLin (encodeSlabLin acc r.lhs) r.rhs) r.lo) r.hi
+
+def encodeTable (acc : ByteArray) (t : ShoutTableDecl) : ByteArray :=
+  let acc := pushU32LE (pushU32LE acc t.addrBits) t.tupleWords
+  match t.source with
+  | .publicTable rows =>
+    let acc := acc.push 0
+    rows.foldl (fun a2 row => row.foldl pushU64LE a2) acc
+  | .witnessSlice off =>
+    pushU32LE (acc.push 1) off
+
+def encodeRead (acc : ByteArray) (rd : ShoutReadRow) : ByteArray :=
+  let acc := encodeSlabLin (pushU32LE (pushU32LE acc rd.tableId) rd.vals.length) rd.addr
+  rd.vals.foldl encodeSlabLin acc
+
+def encodeBlockRef (acc : ByteArray) : BlockRef → ByteArray
+  | .affine off stride => pushU32LE (pushU32LE (acc.push 0) off) stride
+  | .index => acc.push 1
+
+def encodeBlock (acc : ByteArray) (b : UniformRowBlock) : ByteArray :=
+  let acc := pushU32LE (pushU32LE (pushU32LE (pushU32LE (pushU32LE acc b.count) b.idxBase)
+    b.refs.length) b.templateAndRows.length) b.templateShoutReads.length
+  let acc := b.refs.foldl encodeBlockRef acc
+  let acc := b.templateAndRows.foldl encodeAndRow acc
+  b.templateShoutReads.foldl encodeRead acc
+
 def encodeSlabCircuitSlbc (c : SlabCircuit) : ByteArray :=
+  let v2 := !c.blocks.isEmpty
   let buf := ByteArray.mk #[0x53, 0x4C, 0x42, 0x43]
-  let buf := pushU32LE buf 1
+  let buf := pushU32LE buf (if v2 then 2 else 1)
   let buf := pushU32LE buf c.numWords
   let buf := pushU32LE buf c.pubIoWords.length
   let buf := pushU32LE buf c.andRows.length
   let buf := pushU32LE buf c.mulRows.length
   let buf := pushU32LE buf c.shoutTables.length
   let buf := pushU32LE buf c.shoutReads.length
+  let buf := if v2 then pushU32LE buf c.blocks.length else buf
   let buf := c.pubIoWords.foldl pushU32LE buf
-  let buf := c.andRows.foldl (fun acc r =>
-    encodeSlabLin (encodeSlabLin (encodeSlabLin acc r.a) r.b) r.c) buf
-  let buf := c.mulRows.foldl (fun acc r =>
-    encodeSlabLin (encodeSlabLin (encodeSlabLin (encodeSlabLin acc r.lhs) r.rhs) r.lo) r.hi) buf
-  let buf := c.shoutTables.foldl (fun acc t =>
-    let acc := pushU32LE (pushU32LE acc t.addrBits) t.tupleWords
-    match t.source with
-    | .publicTable rows =>
-      let acc := acc.push 0
-      rows.foldl (fun a2 row => row.foldl pushU64LE a2) acc
-    | .witnessSlice off =>
-      pushU32LE (acc.push 1) off) buf
-  c.shoutReads.foldl (fun acc rd =>
-    let acc := encodeSlabLin (pushU32LE (pushU32LE acc rd.tableId) rd.vals.length) rd.addr
-    rd.vals.foldl encodeSlabLin acc) buf
+  let buf := c.andRows.foldl encodeAndRow buf
+  let buf := c.mulRows.foldl encodeMulRow buf
+  let buf := c.shoutTables.foldl encodeTable buf
+  let buf := c.shoutReads.foldl encodeRead buf
+  c.blocks.foldl encodeBlock buf
 
 end Dsig.Compiler.SlabCircuit
