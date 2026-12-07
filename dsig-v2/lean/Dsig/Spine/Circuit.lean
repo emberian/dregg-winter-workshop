@@ -16,7 +16,10 @@ and proves the circuit coprocessor's soundness contract (`theorem-chain.md` #4 a
   `mle (rowDefect rs o x y) τ` vanishes for at most `n · |S|^(n - 1)` points `τ ∈ S^n`.
 * `circuit_sumcheck_sound`: at any `τ` where the zero-check polynomial is nonzero, a degree-3
   sumcheck for `Σ_r eq(τ, r) · rowDefect(r) = 0` accepts for at most `3 n · |S|^(n - 1)`
-  challenge tuples `ρ ∈ S^n`.
+  challenge tuples `ρ ∈ S^n`. `circuit_sumcheck_sound_deg` proves the same for any degree `d`,
+  and `circuit_sumcheck_deg4_sound` instantiates `d = 4`, the `DEGREE` of
+  `crates/dsig-spine/src/circuit.rs:40` (error `4 n / |S|`); `deg3_verifier_rejects_honest_deg4_round`
+  separates the two round checks.
 * `circuit_contract`: if every live row defect is zero, every operand copy constraint holds
   (checked by `Dsig.Spine.Wiring`), and input rows hold `pin`, then `RowSat rs pin o x y` holds,
   and for a well-formed gate list `o` equals `evalGates pin gs`.
@@ -337,7 +340,47 @@ theorem circuit_sumcheck_sound (S : List R) (hS : S.Nodup) (n : Nat)
   rw [degSum_const _ 3 n 0 (fun _ _ => rfl), Nat.mul_comm n 3] at h
   exact h
 
+/-- **Sum-check soundness for a degree-`d` gate zero-check.** The general form of
+`circuit_sumcheck_sound`: at any `τ` where `Tsum [] ≠ 0`, any prover strategy `P` passes the
+`n`-round degree-`d` sumcheck claiming `0` on at most `d n · |S|^(n - 1)` tuples `ρ ∈ S^n`. -/
+theorem circuit_sumcheck_sound_deg (S : List R) (hS : S.Nodup) (d n : Nat)
+    (Tsum : List R → R) (G : List R → UniPoly R)
+    (hG : ∀ pref r, pref.length < n → (G pref).eval r = Tsum (pref ++ [r]))
+    (hdeg : ∀ pref, pref.length < n → (G pref).coeffs.length ≤ d + 1)
+    (hsum : ∀ pref, pref.length < n → Tsum pref = add (Tsum (pref ++ [zero])) (Tsum (pref ++ [one])))
+    (P : List R → UniPoly R) (hfalse : zero ≠ Tsum []) :
+    ((tuples S n).filter
+        (fun ρ => decide (scRun P (fun _ => d) [] zero ρ = some (Tsum ρ)))).length * S.length
+      ≤ (d * n) * S.length ^ n := by
+  have h := sumcheck_sound S hS n (fun _ => d) Tsum G hG hdeg hsum P zero hfalse
+  rw [degSum_const _ d n 0 (fun _ _ => rfl), Nat.mul_comm n d] at h
+  exact h
+
+/-- **`DEGREE = 4` gate sumcheck (`circuit_sumcheck_deg4_sound`, `circuit.rs:40`).** The verifier
+of `crates/dsig-spine/src/circuit.rs` accepts round messages with up to `5` coefficients; for a
+false claim it accepts at most `4 n · |S|^(n - 1)` of the `|S|^n` challenge tuples. -/
+theorem circuit_sumcheck_deg4_sound (S : List R) (hS : S.Nodup) (n : Nat)
+    (Tsum : List R → R) (G : List R → UniPoly R)
+    (hG : ∀ pref r, pref.length < n → (G pref).eval r = Tsum (pref ++ [r]))
+    (hdeg : ∀ pref, pref.length < n → (G pref).coeffs.length ≤ 5)
+    (hsum : ∀ pref, pref.length < n → Tsum pref = add (Tsum (pref ++ [zero])) (Tsum (pref ++ [one])))
+    (P : List R → UniPoly R) (hfalse : zero ≠ Tsum []) :
+    ((tuples S n).filter
+        (fun ρ => decide (scRun P (fun _ => 4) [] zero ρ = some (Tsum ρ)))).length * S.length
+      ≤ (4 * n) * S.length ^ n :=
+  circuit_sumcheck_sound_deg S hS 4 n Tsum G hG hdeg hsum P hfalse
+
 end Soundness
+
+/-- **Degree separation (`deg3_verifier_rejects_honest_deg4_round`).** The degree-3 round check
+that `circuit_sumcheck_sound` models is a different verifier from `circuit.rs` (`DEGREE = 4`):
+the round message `X^4` (`5` coefficients, sum over `{0,1}` equal to the claim `1`) is accepted
+by the degree-4 check and rejected by the degree-3 check, so the degree-3 theorem does not
+describe the deployed verifier and the degree-4 bound `4 n / |S|` is the one that applies. -/
+theorem deg3_verifier_rejects_honest_deg4_round :
+    let P : List Int → UniPoly Int := fun _ => ⟨[0, 0, 0, 0, 1]⟩
+    scRun P (fun _ => 3) [] 1 [5] = none ∧ scRun P (fun _ => 4) [] 1 [5] = some 625 := by
+  decide
 
 /-! ## Falsifiers -/
 
@@ -386,5 +429,17 @@ theorem falsifier_two_failing_rows_cancel_unweighted_xor_but_rejected_by_weighte
     d0 = true ∧ d1 = true ∧ (d0 ^^ d1) = false ∧
       mle (fun r => if r < 2 then (1 : Int) else 0) [2] ≠ 0 := by
   decide
+
+/--
+info: [IACR-AUDIT PASS] Dsig.Spine.Circuit.circuit_sumcheck_sound_deg | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Piop.UniPoly.eval, param:G, param:Tsum]
+[IACR-AUDIT PASS] Dsig.Spine.Circuit.circuit_sumcheck_deg4_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Piop.UniPoly.eval, param:G, param:Tsum]
+[IACR-AUDIT PASS] Dsig.Spine.Circuit.deg3_verifier_rejects_honest_deg4_round | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+-/
+#guard_msgs in
+#audit_iacr_theorems [
+  circuit_sumcheck_sound_deg,
+  circuit_sumcheck_deg4_sound,
+  deg3_verifier_rejects_honest_deg4_round
+]
 
 end Dsig.Spine.Circuit
