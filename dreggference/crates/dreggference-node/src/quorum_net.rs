@@ -68,7 +68,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::binwire::{DrgBinFrame, FRAME_HEADER_LEN};
 use crate::enclave_quorum::{
-    alpha, certify_body, certify_values, check_diversity, deal_config_digest, decode_robust, encode_evidence, lift_ternary,
+    alpha, certify_body, certify_values, check_diversity, deal_config_digest, decode_robust,
+    derive_dealing_nonce, derive_shard_session_nonce, encode_evidence, lift_ternary,
     mask_poly_digest, pad_len, parse_certify_body, payload_root, reply_mask, request_digest, sha384, shamir_split,
     shard_binding, shard_report_data, shard_sketch_images, sketch_image_len, stream_q_bits, tau_minus_one, uniform_q,
     AttestedSigner, BlamePoint, QuorumConfig, QuorumError, QuorumPolicy, QuorumSketch, ReplyHeader, ShardBlameReceipt,
@@ -118,8 +119,8 @@ const MAX_SHARD_CONNS: usize = 64;
 const MAX_SHARD_QUEUE: usize = 64;
 /// Tight server-side deadline across magic + HELLO + DRGNET01 handshake before raising idle timeouts.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(20);
-/// `x448_pk || mlkem_ek || ed448_pk || pq_root || epoch` in front of a `HELLO` reply's evidence.
-const HELLO_KEYS_LEN: usize = X448_LEN + MLKEM_EK + PUBLIC_KEY_LEN + 32 + 8;
+/// `x448_pk || mlkem_ek || ed448_pk || pq_root || epoch || shard_nonce` in front of a `HELLO` reply's evidence.
+const HELLO_KEYS_LEN: usize = X448_LEN + MLKEM_EK + PUBLIC_KEY_LEN + 32 + 8 + 32;
 /// Tight upper bound on an unauthenticated `HELLO` reply (keys + vendor tag + up to 4 evidence parts).
 const MAX_HELLO_REPLY_LEN: usize = HELLO_KEYS_LEN + 1 + 4 * (4 + MAX_EVIDENCE_PART);
 /// `signature || payload root` in front of every computed reply.
@@ -545,6 +546,7 @@ struct HeldShare {
     pad_e: usize,
     config_digest: [u8; 32],
     certified: bool,
+    dealing_nonce: [u8; 32],
     root: [u8; 32],
     held: Held,
 }
@@ -573,7 +575,9 @@ pub enum ShardFault {
 }
 
 struct ShardConnState<'a> {
-    nonce: [u8; 32],
+    client_nonce: [u8; 32],
+    shard_nonce: [u8; 32],
+    session_nonce: [u8; 32],
     operator: &'a ShardOperator,
     last_round: u32,
     masks: BTreeMap<[u8; 32], MaskNtt>,
@@ -581,9 +585,22 @@ struct ShardConnState<'a> {
 }
 
 impl<'a> ShardConnState<'a> {
-    fn new(nonce: [u8; 32], operator: &'a ShardOperator) -> Self {
+    fn new(
+        client_nonce: [u8; 32],
+        shard_nonce: [u8; 32],
+        session_nonce: [u8; 32],
+        operator: &'a ShardOperator,
+    ) -> Self {
         // Rounds 0 and 1 are reserved for HELLO and KEX; sealed requests start at round >= 2.
-        Self { nonce, operator, last_round: 1, masks: BTreeMap::new(), sessions: BTreeMap::new() }
+        Self {
+            client_nonce,
+            shard_nonce,
+            session_nonce,
+            operator,
+            last_round: 1,
+            masks: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+        }
     }
 
     fn session(&self, id: u32) -> Result<&HeldShare, QuorumNetError> {
@@ -596,7 +613,7 @@ impl<'a> ShardConnState<'a> {
         let mut values = Zeroizing::new(values);
         let digest = request_digest(op, body);
         if op != OP_CERTIFY {
-            let mask = Zeroizing::new(reply_mask(&self.nonce, round, &digest, sh.reply_pads(), values.len()));
+            let mask = Zeroizing::new(reply_mask(&sh.dealing_nonce, round, &digest, sh.reply_pads(), values.len()));
             for (v, &m) in values.iter_mut().zip(mask.iter()) {
                 let s = v.wrapping_add(m);
                 *v = if s >= Q_STREAM { s.wrapping_sub(Q_STREAM) } else { s };
@@ -615,7 +632,7 @@ impl<'a> ShardConnState<'a> {
         }
         let root = payload_root(&values);
         let header = ReplyHeader {
-            session_nonce: self.nonce,
+            session_nonce: self.session_nonce,
             alpha: sh.alpha,
             round,
             op,
@@ -727,13 +744,24 @@ impl<'a> ShardConnState<'a> {
                 let root = payload_root(&raw);
                 self.sessions.insert(
                     id,
-                    HeldShare { alpha, raw, payload: count, pad_e, config_digest, certified: false, root, held },
+                    HeldShare {
+                        alpha,
+                        raw,
+                        payload: count,
+                        pad_e,
+                        config_digest,
+                        certified: false,
+                        dealing_nonce: [0u8; 32],
+                        root,
+                        held,
+                    },
                 );
                 stats.sessions_provisioned.fetch_add(1, Ordering::Relaxed);
                 Ok(Vec::new())
             }
             OP_CERTIFY => {
                 let (id, count, cfg_digest, roots) = parse_certify_body(body).ok_or_else(|| protocol("bad CERTIFY"))?;
+                let dealing_nonce = derive_dealing_nonce(&self.client_nonce, body);
                 {
                     let sh = self.sessions.get_mut(&id).ok_or_else(|| protocol("unknown session"))?;
                     if sh.certified {
@@ -741,14 +769,15 @@ impl<'a> ShardConnState<'a> {
                     }
                     if count != sh.raw.len() as u64
                         || cfg_digest != sh.config_digest
-                        || !roots.contains(&(sh.alpha, sh.root))
+                        || !roots.contains(&(sh.alpha, sh.root, self.shard_nonce))
                     {
-                        return Err(protocol("CERTIFY does not match this shard's provisioned share"));
+                        return Err(protocol("CERTIFY does not match this shard's provisioned share or shard_nonce"));
                     }
+                    sh.dealing_nonce = dealing_nonce;
                     sh.certified = true;
                 }
                 let sh = self.session(id)?;
-                let v = certify_values(&self.nonce, body, &sh.raw).to_vec();
+                let v = certify_values(&sh.dealing_nonce, body, &sh.raw).to_vec();
                 Ok(self.signed(round, op, body, sh, v, fault))
             }
             OP_LOAD_MASK => {
@@ -871,22 +900,25 @@ fn serve_shard_connection(rt: &ShardRuntime, stream: TcpStream, stats: &Arc<Shar
     if hello.op != OP_HELLO || hello.payload.len() != 32 {
         return Err(protocol("expected HELLO"));
     }
-    let nonce: [u8; 32] = hello.payload[..].try_into().expect("32");
+    let client_nonce: [u8; 32] = hello.payload[..].try_into().expect("32");
+    let shard_nonce: [u8; 32] = random();
     let x_sk = X448Secret::generate();
     let x_pk = x_sk.public_key();
     let kem = MlKem768DecapsKey::generate();
     let kem_ek_hash = kem.encapsulation_key_hash();
     let op = &cfg.operator;
     let vendor = cfg.evidence.vendor();
+    let session_nonce = derive_shard_session_nonce(&client_nonce, &shard_nonce, &op.operator);
     let binding = shard_binding(&op.operator, op.epoch, &x_pk, &kem_ek_hash, &op.sig_pk);
     let evidence =
-        cfg.evidence.attest(shard_report_data(&nonce, &binding), unix_now()).map_err(QuorumNetError::Evidence)?;
+        cfg.evidence.attest(shard_report_data(&session_nonce, &binding), unix_now()).map_err(QuorumNetError::Evidence)?;
     let mut reply = Vec::with_capacity(HELLO_KEYS_LEN + 1 + 8 + 1184);
     reply.extend_from_slice(x_pk.as_bytes());
     reply.extend_from_slice(kem.encapsulation_key());
     reply.extend_from_slice(op.sig_pk.as_bytes());
     reply.extend_from_slice(&op.pq_root);
     reply.extend_from_slice(&op.epoch.to_le_bytes());
+    reply.extend_from_slice(&shard_nonce);
     encode_evidence(&evidence, &mut reply);
     DrgBinFrame::response(hello.stream_id, OP_HELLO, 0, 0, reply.clone()).write_to(&mut qstream)?;
     qstream.flush()?;
@@ -897,7 +929,7 @@ fn serve_shard_connection(rt: &ShardRuntime, stream: TcpStream, stats: &Arc<Shar
     }
     qstream.bytes_read = Some((Arc::clone(stats),));
 
-    let quote_digest = hello_transcript_digest(&nonce, &reply);
+    let quote_digest = hello_transcript_digest(&client_nonce, &reply);
     let srv_desc = shard_node_descriptor(op, vendor, x_pk, kem_ek_hash, quote_digest);
     let mut chan = transport::accept_server(qstream, &op.key, &srv_desc, ClientVerifyPolicy::ServerAuthOnly)
         .map_err(|e| protocol(format!("DRGNET01 server handshake: {e}")))?;
@@ -905,7 +937,7 @@ fn serve_shard_connection(rt: &ShardRuntime, stream: TcpStream, stats: &Arc<Shar
     chan.stream_mut()
         .set_idle_timeouts(Duration::from_secs(900), Duration::from_secs(60))?;
 
-    let mut state = ShardConnState::new(nonce, &cfg.operator);
+    let mut state = ShardConnState::new(client_nonce, shard_nonce, session_nonce, &cfg.operator);
     loop {
         if chan.stream_mut().peek_clean_eof()? {
             break;
@@ -1075,7 +1107,8 @@ impl ShardConn {
 /// A shard's `HELLO` reply, before the client has decided to trust it.
 struct Hello {
     qstream: QuorumStream,
-    nonce: [u8; 32],
+    client_nonce: [u8; 32],
+    shard_nonce: [u8; 32],
     x_pk: X448Public,
     ek: [u8; MLKEM_EK],
     sig_pk: Ed448VerifyingKey,
@@ -1086,14 +1119,14 @@ struct Hello {
 }
 
 impl Hello {
-    fn fetch(addr: &str, nonce: &[u8; 32], deadline: Instant) -> Result<Self, QuorumNetError> {
+    fn fetch(addr: &str, client_nonce: &[u8; 32], deadline: Instant) -> Result<Self, QuorumNetError> {
         let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
         let sa = addr.to_socket_addrs()?.next().ok_or_else(|| protocol(format!("{addr}: no address")))?;
         let stream = TcpStream::connect_timeout(&sa, left())?;
         stream.set_nodelay(true)?;
         let mut qstream = QuorumStream::new(stream, Some(deadline))?;
         qstream.write_all(&QUORUM_MAGIC)?;
-        DrgBinFrame { stream_id: 0, op: OP_HELLO, flags: 0, matrix_idx: 0, payload: nonce.to_vec() }
+        DrgBinFrame { stream_id: 0, op: OP_HELLO, flags: 0, matrix_idx: 0, payload: client_nonce.to_vec() }
             .write_to(&mut qstream)?;
         qstream.flush()?;
         let reply = read_frame_limited(&mut qstream, MAX_HELLO_REPLY_LEN)?;
@@ -1107,13 +1140,15 @@ impl Hello {
             .map_err(|_| protocol(format!("{addr}: non-canonical Ed448 operator key")))?;
         let pq_root: [u8; 32] = take(&mut b, 32)?.try_into().expect("32");
         let epoch = u64::from_le_bytes(take(&mut b, 8)?.try_into().expect("8"));
+        let shard_nonce: [u8; 32] = take(&mut b, 32)?.try_into().expect("32");
         let evidence = decode_evidence(&mut b)?;
         if !b.is_empty() {
             return Err(protocol(format!("{addr}: trailing bytes after the evidence")));
         }
         Ok(Self {
             qstream,
-            nonce: *nonce,
+            client_nonce: *client_nonce,
+            shard_nonce,
             x_pk,
             ek,
             sig_pk,
@@ -1122,6 +1157,12 @@ impl Hello {
             evidence,
             reply: reply.payload,
         })
+    }
+
+    /// Per-connection derived session nonce combining `client_nonce`, `shard_nonce`, and `operator`.
+    fn session_nonce(&self) -> [u8; 32] {
+        let operator = OperatorId::derive(&self.sig_pk, &self.pq_root);
+        derive_shard_session_nonce(&self.client_nonce, &self.shard_nonce, &operator)
     }
 
     /// The attested identity this `HELLO` claims: the operator is derived here from the key and
@@ -1155,7 +1196,7 @@ impl Hello {
         let desc = chan
             .peer_descriptor()
             .ok_or_else(|| protocol("missing DRGNET01 server NodeDescriptor"))?;
-        let expected_quote_digest = hello_transcript_digest(&self.nonce, &self.reply);
+        let expected_quote_digest = hello_transcript_digest(&self.client_nonce, &self.reply);
         let expected_domain = ExecutionDomain::Enclave {
             vendor: tee_vendor_tag(vendor),
             measurement: [0u8; 48],
@@ -1285,6 +1326,7 @@ struct Signed {
 struct Dealing {
     round: u32,
     body: Vec<u8>,
+    dealing_nonce: [u8; 32],
     points: BTreeMap<usize, ([u64; CERTIFY_PROBES], Ed448Signature)>,
     late: Option<Flight>,
     /// The reply pads at `X = 0`: what the client subtracts from every decoded reply.
@@ -1297,6 +1339,8 @@ struct Dealing {
 struct ShardLink {
     alpha: u64,
     domain: ShardDomain,
+    shard_nonce: [u8; 32],
+    session_nonce: [u8; 32],
     signer: Option<AttestedSigner>,
     queue: Option<mpsc::SyncSender<Job>>,
     alive: Arc<AtomicBool>,
@@ -1402,7 +1446,7 @@ impl ShardPool {
             return Err("payload does not match its signed root".into());
         }
         let header = ReplyHeader {
-            session_nonce: self.nonce,
+            session_nonce: self.links[i].session_nonce,
             alpha: self.links[i].alpha,
             round: flight.round,
             op: flight.op,
@@ -1455,7 +1499,7 @@ impl ShardPool {
         for i in self.live_indices() {
             let a = self.links[i].alpha;
             let dealt = Zeroizing::new([shares[i].as_slice(), &pad_shares[i]].concat());
-            roots.push((a, payload_root(&dealt)));
+            roots.push((a, payload_root(&dealt), self.links[i].shard_nonce));
             let mut b = Zeroizing::new(Vec::with_capacity(17 + header.len() + count * 8));
             b.extend_from_slice(&id.to_le_bytes());
             b.extend_from_slice(&a.to_le_bytes());
@@ -1467,6 +1511,7 @@ impl ShardPool {
         let pads = Zeroizing::new(pads0[..MERKLE_LEAF * e].to_vec());
         drop(self.dispatch(OP_PROVISION, bodies)?);
         let body = certify_body(id, count as u64, &cfg_digest, &roots);
+        let dealing_nonce = derive_dealing_nonce(&self.nonce, &body);
         let mut flight = self.dispatch_live(OP_CERTIFY, &body)?;
         let target = self.round_target();
         let replies = self.collect(&mut flight, CERTIFY_PROBES, target);
@@ -1487,7 +1532,16 @@ impl ShardPool {
             .filter(|(i, _)| !liars.contains(i))
             .map(|(i, s)| (i, ([s.values[0], s.values[1]], s.sig)))
             .collect();
-        Ok(Dealing { round: flight.round, body, points, late: Some(flight), pads, pad_e: e, receipts_emitted: 0 })
+        Ok(Dealing {
+            round: flight.round,
+            body,
+            dealing_nonce,
+            points,
+            late: Some(flight),
+            pads,
+            pad_e: e,
+            receipts_emitted: 0,
+        })
     }
 
     /// Take in dealing-check answers that arrived after the check returned, keeping those on the
@@ -1528,7 +1582,7 @@ impl ShardPool {
         let target = self.round_target();
         let mut replies = self.collect(&mut flight, count, target);
         let mut decoded = self.decode(&replies)?;
-        let mask = Zeroizing::new(reply_mask(&self.nonce, flight.round, &flight.digest, &dealing.pads, count));
+        let mask = Zeroizing::new(reply_mask(&dealing.dealing_nonce, flight.round, &flight.digest, &dealing.pads, count));
         for (v, &m) in decoded.value.iter_mut().zip(mask.iter()) {
             *v = if *v >= m { v.wrapping_sub(m) } else { v.wrapping_add(Q_STREAM).wrapping_sub(m) };
         }
@@ -1617,7 +1671,17 @@ impl ShardPool {
             let (i, s) = &replies[pos];
             let (cert, csig) = dealing.points.get(i)?;
             let signer = self.links[*i].signer.clone()?;
-            Some(BlamePoint::new(signer, self.links[*i].alpha, *cert, *csig, &s.values, s.root, s.sig, coordinate))
+            Some(BlamePoint::new(
+                signer,
+                self.links[*i].alpha,
+                self.links[*i].shard_nonce,
+                *cert,
+                *csig,
+                &s.values,
+                s.root,
+                s.sig,
+                coordinate,
+            ))
         };
         let accused = point(accused).ok_or("the accused shard's dealing check is not in hand")?;
         let need = self.cfg.min_replies();
@@ -1872,7 +1936,11 @@ impl QuorumClient {
                         return Err(protocol(format!("shard {i} descriptor mismatch in EpochDirectory")));
                     }
                 }
-                signer.verify(&policy)?;
+                let shard_policy = QuorumPolicy {
+                    session_nonce: h.session_nonce(),
+                    ..policy.clone()
+                };
+                signer.verify(&shard_policy)?;
                 if !keys.insert(signer.quote.ephemeral_shard_pubkey) || !operators.insert(signer.operator) {
                     return Err(QuorumError::DuplicateShardKey.into());
                 }
@@ -1917,8 +1985,10 @@ impl QuorumClient {
         let mut kex_stop_at = kex_deadline;
         let (tx, rx) = mpsc::channel();
         let mut signers: BTreeMap<usize, AttestedSigner> = BTreeMap::new();
+        let mut shard_nonces: BTreeMap<usize, ([u8; 32], [u8; 32])> = BTreeMap::new();
         for (i, h) in accepted {
             signers.insert(i, h.signer());
+            shard_nonces.insert(i, (h.shard_nonce, h.session_nonce()));
             let (tx, vendor) = (tx.clone(), endpoints[i].vendor);
             thread::spawn(move || {
                 let _ = tx.send((i, h.establish(vendor, kex_deadline)));
@@ -1962,7 +2032,17 @@ impl QuorumClient {
                     let why = reasons.get(&i).cloned().unwrap_or_else(|| "key exchange did not finish".into());
                     shared.record(i, endpoints[i].vendor, OP_HELLO, ShardFaultKind::Silent, why);
                 }
-                ShardLink { alpha: alpha(i), domain: domains[i].clone(), signer: signers.remove(&i), queue, alive }
+                let (shard_nonce, session_nonce) =
+                    shard_nonces.remove(&i).unwrap_or(([0u8; 32], [0u8; 32]));
+                ShardLink {
+                    alpha: alpha(i),
+                    domain: domains[i].clone(),
+                    shard_nonce,
+                    session_nonce,
+                    signer: signers.remove(&i),
+                    queue,
+                    alive,
+                }
             })
             .collect();
         Ok(Self {
@@ -2650,12 +2730,23 @@ mod tests {
     }
 
     /// Raw sealed connection to one live `ShardServer` for protocol-level adversarial tests.
-    fn raw_connect(addr: &str, vendor: TeeVendor) -> (ShardConn, [u8; 32]) {
-        let nonce: [u8; 32] = random();
+    fn raw_connect_with_nonce(
+        addr: &str,
+        vendor: TeeVendor,
+        client_nonce: [u8; 32],
+    ) -> (ShardConn, [u8; 32], [u8; 32], AttestedSigner) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let hello = Hello::fetch(addr, &nonce, deadline).expect("HELLO");
+        let hello = Hello::fetch(addr, &client_nonce, deadline).expect("HELLO");
+        let shard_nonce = hello.shard_nonce;
+        let session_nonce = hello.session_nonce();
+        let signer = hello.signer();
         let conn = hello.establish(vendor, deadline).expect("KEX");
-        (conn, nonce)
+        (conn, shard_nonce, session_nonce, signer)
+    }
+
+    fn raw_connect(addr: &str, vendor: TeeVendor) -> (ShardConn, [u8; 32], [u8; 32], AttestedSigner) {
+        let nonce: [u8; 32] = random();
+        raw_connect_with_nonce(addr, vendor, nonce)
     }
 
     #[test]
@@ -2664,7 +2755,7 @@ mod tests {
         let servers = serve(&rig, &[ShardFault::None], &[]);
         let addr = &servers[0].1.addr;
         let vendor = servers[0].1.vendor;
-        let (mut conn, _) = raw_connect(addr, vendor);
+        let (mut conn, shard_nonce, _, _) = raw_connect(addr, vendor);
         let deadline = Instant::now() + Duration::from_secs(5);
 
         let make_row_provision = |id: u32, alpha: u64, pad_e: usize, prod: u8, vals: &[u64]| -> (Vec<u8>, Vec<u8>) {
@@ -2715,18 +2806,128 @@ mod tests {
         *hdr_prod1.last_mut().unwrap() = 1;
         let wrong_cfg = deal_config_digest(1, &hdr_prod1);
         let root = payload_root(&vals);
-        let bad_cert = certify_body(10, vals.len() as u64, &wrong_cfg, &[(1, root)]);
+        let bad_cert = certify_body(10, vals.len() as u64, &wrong_cfg, &[(1, root, shard_nonce)]);
         assert!(matches!(conn.call(8, OP_CERTIFY, &bad_cert, deadline), Err(QuorumNetError::Refused(_))));
 
-        // 5. Honest OP_CERTIFY succeeds once; second OP_CERTIFY on same session is refused.
+        // 5. Honest OP_CERTIFY succeeds once; wrong shard_nonce is refused; second OP_CERTIFY is refused.
         let right_cfg = deal_config_digest(1, &hdr_prod0);
-        let good_cert = certify_body(10, vals.len() as u64, &right_cfg, &[(1, root)]);
-        conn.call(9, OP_CERTIFY, &good_cert, deadline).expect("honest CERTIFY");
-        assert!(matches!(conn.call(10, OP_CERTIFY, &good_cert, deadline), Err(QuorumNetError::Refused(_))));
+        let wrong_sn_cert = certify_body(10, vals.len() as u64, &right_cfg, &[(1, root, [0xFFu8; 32])]);
+        assert!(matches!(conn.call(9, OP_CERTIFY, &wrong_sn_cert, deadline), Err(QuorumNetError::Refused(_))));
+        let good_cert = certify_body(10, vals.len() as u64, &right_cfg, &[(1, root, shard_nonce)]);
+        conn.call(10, OP_CERTIFY, &good_cert, deadline).expect("honest CERTIFY");
+        assert!(matches!(conn.call(11, OP_CERTIFY, &good_cert, deadline), Err(QuorumNetError::Refused(_))));
 
-        // 6. Certified OP_UNMASK succeeds on monotonic round 11; replaying round 11 is refused.
-        conn.call(11, OP_UNMASK, &unmask_req, deadline).expect("certified UNMASK");
-        assert!(matches!(conn.call(11, OP_UNMASK, &unmask_req, deadline), Err(QuorumNetError::Refused(_))));
+        // 6. Certified OP_UNMASK succeeds on monotonic round 12; replaying round 12 is refused.
+        conn.call(12, OP_UNMASK, &unmask_req, deadline).expect("certified UNMASK");
+        assert!(matches!(conn.call(12, OP_UNMASK, &unmask_req, deadline), Err(QuorumNetError::Refused(_))));
+    }
+
+    #[test]
+    fn identical_client_nonce_across_two_connections_cannot_frame_shard_or_reuse_reply_mask() {
+        use dregg_id::slash::{check_equivocation_pair, verify_equivocation};
+
+        let rig = Rig::new();
+        let servers = serve(&rig, &[ShardFault::None], &[]);
+        let addr = &servers[0].1.addr;
+        let vendor = servers[0].1.vendor;
+        let shared_client_nonce = [0x42u8; 32];
+
+        // Open TWO concurrent connections to the SAME shard sending identical HELLO `client_nonce`.
+        let (mut conn_a, sn_a, sess_a, signer_a) = raw_connect_with_nonce(addr, vendor, shared_client_nonce);
+        let (mut conn_b, sn_b, sess_b, signer_b) = raw_connect_with_nonce(addr, vendor, shared_client_nonce);
+        assert_eq!(signer_a.operator, signer_b.operator);
+        assert_ne!(sn_a, sn_b, "shard must draw a fresh CSPRNG shard_nonce per connection");
+        assert_ne!(sess_a, sess_b, "derived session_nonce must differ across connections");
+        assert_eq!(
+            sess_a,
+            derive_shard_session_nonce(&shared_client_nonce, &sn_a, &signer_a.operator)
+        );
+        assert_eq!(
+            sess_b,
+            derive_shard_session_nonce(&shared_client_nonce, &sn_b, &signer_b.operator)
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let vals = vec![17u64; RING_N + pad_len(1)];
+        let mut header = Vec::new();
+        header.push(SHARE_ROWS);
+        header.extend_from_slice(&1u32.to_le_bytes());
+        header.extend_from_slice(&8u32.to_le_bytes());
+        header.extend_from_slice(&8u32.to_le_bytes());
+        header.push(0u8);
+        let mut prov_body = Vec::new();
+        prov_body.extend_from_slice(&1u32.to_le_bytes());
+        prov_body.extend_from_slice(&1u64.to_le_bytes());
+        prov_body.extend_from_slice(&1u32.to_le_bytes());
+        prov_body.extend_from_slice(&header);
+        prov_body.extend_from_slice(&pack_q(&vals));
+        let cfg_digest = deal_config_digest(1, &header);
+        let share_root = payload_root(&vals);
+
+        let flat_a = vec![7u64; 2 * RING_N];
+        let mask_id_a = mask_poly_digest(1, &flat_a);
+        let mut load_mask_a = mask_id_a.to_vec();
+        load_mask_a.extend_from_slice(&1u32.to_le_bytes());
+        load_mask_a.extend_from_slice(&pack_q(&flat_a));
+
+        let flat_b = vec![11u64; 2 * RING_N];
+        let mask_id_b = mask_poly_digest(1, &flat_b);
+        let mut load_mask_b = mask_id_b.to_vec();
+        load_mask_b.extend_from_slice(&1u32.to_le_bytes());
+        load_mask_b.extend_from_slice(&pack_q(&flat_b));
+
+        // Provision + load masks + certify on both connections.
+        conn_a.call(2, OP_PROVISION, &prov_body, deadline).unwrap();
+        conn_b.call(2, OP_PROVISION, &prov_body, deadline).unwrap();
+        conn_a.call(3, OP_LOAD_MASK, &load_mask_a, deadline).unwrap();
+        conn_b.call(3, OP_LOAD_MASK, &load_mask_a, deadline).unwrap();
+        conn_b.call(4, OP_LOAD_MASK, &load_mask_b, deadline).unwrap();
+
+        let cert_a = certify_body(1, vals.len() as u64, &cfg_digest, &[(1, share_root, sn_a)]);
+        let cert_b = certify_body(1, vals.len() as u64, &cfg_digest, &[(1, share_root, sn_b)]);
+        // Connection B must refuse connection A's certify body (wrong shard_nonce!).
+        assert!(matches!(conn_b.call(5, OP_CERTIFY, &cert_a, deadline), Err(QuorumNetError::Refused(_))));
+        conn_a.call(6, OP_CERTIFY, &cert_a, deadline).unwrap();
+        conn_b.call(6, OP_CERTIFY, &cert_b, deadline).unwrap();
+
+        // 1. Same round (7), SAME unmask request & SAME pads -> blinded replies MUST differ (no pad reuse)!
+        let unmask_same = [1u32.to_le_bytes().as_slice(), &mask_id_a].concat();
+        let (_, rep_same_a) = conn_a.call(7, OP_UNMASK, &unmask_same, deadline).unwrap();
+        let (_, rep_same_b) = conn_b.call(7, OP_UNMASK, &unmask_same, deadline).unwrap();
+        assert_ne!(
+            &rep_same_a[SIGNED_PREFIX..],
+            &rep_same_b[SIGNED_PREFIX..],
+            "identical client_nonce across two connections must NEVER reuse reply_mask key stream"
+        );
+
+        // 2. Same round (8), DIFFERENT unmask requests -> signed FraudStatements have distinct session_ids
+        //    and cannot form an equivocation pair!
+        let unmask_a = [1u32.to_le_bytes().as_slice(), &mask_id_a].concat();
+        let unmask_b = [1u32.to_le_bytes().as_slice(), &mask_id_b].concat();
+        let (_, rep_a) = conn_a.call(8, OP_UNMASK, &unmask_a, deadline).unwrap();
+        let (_, rep_b) = conn_b.call(8, OP_UNMASK, &unmask_b, deadline).unwrap();
+
+        let parse_stmt = |raw: &[u8], sess: [u8; 32], req: &[u8], signer: &AttestedSigner| {
+            let sig = Ed448Signature(raw[..SIGNATURE_LEN].try_into().unwrap());
+            let root: [u8; 32] = raw[SIGNATURE_LEN..SIGNED_PREFIX].try_into().unwrap();
+            let hdr = ReplyHeader {
+                session_nonce: sess,
+                alpha: 1,
+                round: 8,
+                op: OP_UNMASK,
+                request_digest: request_digest(OP_UNMASK, req),
+                count: RING_N as u64,
+                payload_root: root,
+            };
+            assert!(hdr.verify(signer, &sig));
+            (hdr.statement(signer.epoch, &signer.operator), sig)
+        };
+        let (stmt_a, sig_a) = parse_stmt(&rep_a, sess_a, &unmask_a, &signer_a);
+        let (stmt_b, sig_b) = parse_stmt(&rep_b, sess_b, &unmask_b, &signer_b);
+        assert_ne!(stmt_a.session_id, stmt_b.session_id);
+        assert_ne!(stmt_a.payload_digest, stmt_b.payload_digest);
+        assert!(check_equivocation_pair(&stmt_a, &stmt_b).is_err());
+        assert!(verify_equivocation(&signer_a.sig_pk, &signer_a.pq_root, &stmt_a, &sig_a, &stmt_b, &sig_b).is_err());
     }
 
     #[test]
@@ -2767,19 +2968,22 @@ mod tests {
             let mut magic = [0u8; 8];
             reader.read_exact(&mut magic).unwrap();
             let hello = read_frame_limited(&mut reader, 32).unwrap();
-            let nonce: [u8; 32] = hello.payload.try_into().unwrap();
+            let client_nonce: [u8; 32] = hello.payload.try_into().unwrap();
+            let shard_nonce: [u8; 32] = random();
             let x_pk = X448Secret::generate().public_key();
             let kem = MlKem768DecapsKey::generate();
             let op = test_operator();
+            let session_nonce = derive_shard_session_nonce(&client_nonce, &shard_nonce, &op.operator);
             let bind = shard_binding(&op.operator, op.epoch, &x_pk, &kem.encapsulation_key_hash(), &op.sig_pk);
             let src = PkiEvidenceSource::new(TeeVendor::AwsNitro, nitro_pki, nitro_bin, unix_now()).unwrap();
-            let ev = src.attest(shard_report_data(&nonce, &bind), unix_now()).unwrap();
+            let ev = src.attest(shard_report_data(&session_nonce, &bind), unix_now()).unwrap();
             let mut reply = Vec::new();
             reply.extend_from_slice(x_pk.as_bytes());
             reply.extend_from_slice(kem.encapsulation_key());
             reply.extend_from_slice(op.sig_pk.as_bytes());
             reply.extend_from_slice(&op.pq_root);
             reply.extend_from_slice(&op.epoch.to_le_bytes());
+            reply.extend_from_slice(&shard_nonce);
             encode_evidence(&ev, &mut reply);
             DrgBinFrame::response(hello.stream_id, OP_HELLO, 0, 0, reply).write_to(&mut writer).unwrap();
         });

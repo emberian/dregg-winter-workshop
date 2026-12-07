@@ -30,28 +30,30 @@ pub trait RowCode {
 }
 
 /// A strip worker as seen by the client. `None` is a straggler; a wrong answer is whatever the
-/// worker chooses to sign.
+/// worker chooses to sign. The client supplies `query_id` and `query`; the worker itself derives
+/// `query_context(query_id, query)` over the exact matrix it multiplies (never trusting a raw
+/// client-chosen context digest).
 pub trait StripDevice {
-    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse>;
+    fn answer(&mut self, task: u32, query_id: u64, query: &Mat) -> Option<SignedResponse>;
 
     /// Ask a specific disjoint cluster `tasks` for `query` and return every answer that came back.
     fn answer_subset(
         &mut self,
         tasks: &[u32],
-        context: [u8; 32],
+        query_id: u64,
         query: &Mat,
         quorum: usize,
     ) -> Vec<SignedResponse> {
         let _ = quorum;
-        tasks.iter().filter_map(|&task| self.answer(task, context, query)).collect()
+        tasks.iter().filter_map(|&task| self.answer(task, query_id, query)).collect()
     }
 
     /// Ask tasks `0..n` for the same query and return every answer that came back. `quorum` is the
     /// number of answers the caller needs to decode; a networked fleet may stop waiting for
     /// stragglers once it has that many. The default asks one task after another.
-    fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<SignedResponse> {
+    fn answer_all(&mut self, n: u32, query_id: u64, query: &Mat, quorum: usize) -> Vec<SignedResponse> {
         let tasks: Vec<u32> = (0..n).collect();
-        self.answer_subset(&tasks, context, query, quorum)
+        self.answer_subset(&tasks, query_id, query, quorum)
     }
 }
 
@@ -73,28 +75,28 @@ pub trait FleetProvider {
 
 impl<F> StripDevice for F
 where
-    F: FnMut(u32, [u8; 32], &Mat) -> Option<SignedResponse>,
+    F: FnMut(u32, u64, &Mat) -> Option<SignedResponse>,
 {
-    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
-        self(task, context, query)
+    fn answer(&mut self, task: u32, query_id: u64, query: &Mat) -> Option<SignedResponse> {
+        self(task, query_id, query)
     }
 }
 
 impl StripDevice for alloc::boxed::Box<dyn StripDevice> {
-    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
-        (**self).answer(task, context, query)
+    fn answer(&mut self, task: u32, query_id: u64, query: &Mat) -> Option<SignedResponse> {
+        (**self).answer(task, query_id, query)
     }
     fn answer_subset(
         &mut self,
         tasks: &[u32],
-        context: [u8; 32],
+        query_id: u64,
         query: &Mat,
         quorum: usize,
     ) -> Vec<SignedResponse> {
-        (**self).answer_subset(tasks, context, query, quorum)
+        (**self).answer_subset(tasks, query_id, query, quorum)
     }
-    fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<SignedResponse> {
-        (**self).answer_all(n, context, query, quorum)
+    fn answer_all(&mut self, n: u32, query_id: u64, query: &Mat, quorum: usize) -> Vec<SignedResponse> {
+        (**self).answer_all(n, query_id, query, quorum)
     }
 }
 
@@ -566,7 +568,7 @@ impl Grid2D {
             } else {
                 self.fountain.strips + 2 * self.e
             };
-            let answers = devices.answer_subset(cluster, context, &query, quorum);
+            let answers = devices.answer_subset(cluster, id, &query, quorum);
             let mut responded: BTreeSet<u32> = BTreeSet::new();
             for a in &answers {
                 stats.return_bytes += a.bytes();
@@ -590,7 +592,7 @@ impl Grid2D {
                     cluster.iter().copied().filter(|t| !responded.contains(t)).collect();
                 if missing > 0 && rest.len() >= missing {
                     stats.upload_bytes += 4 * query.d.len() * rest.len();
-                    let extra = devices.answer_subset(&rest, context, &query, missing);
+                    let extra = devices.answer_subset(&rest, id, &query, missing);
                     for a in &extra {
                         stats.return_bytes += a.bytes();
                         stats.return_value_bytes += 4 * a.values.len();
@@ -664,6 +666,7 @@ pub struct SimFleet {
     rng: crate::field::Xof,
     silent_for: BTreeMap<[u8; 32], BTreeSet<u32>>,
     recent_silent: BTreeSet<u32>,
+    worker_seq: u64,
 }
 
 impl SimFleet {
@@ -685,7 +688,18 @@ impl SimFleet {
             rng: crate::field::Xof::new(seed),
             silent_for: BTreeMap::new(),
             recent_silent: BTreeSet::new(),
+            worker_seq: 0,
         }
+    }
+
+    fn next_worker_nonce(&mut self, task: u32) -> [u8; 32] {
+        let seq = self.worker_seq;
+        self.worker_seq = self.worker_seq.wrapping_add(1);
+        let mut h = blake3::Hasher::new();
+        h.update(b"dragons-breath/sim-worker-nonce/v1");
+        h.update(&task.to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        *h.finalize().as_bytes()
     }
     /// Clear accumulated silent-device tracking before a new projection batch.
     pub fn clear_recent_silent(&mut self) {
@@ -705,7 +719,8 @@ impl SimFleet {
 }
 
 impl StripDevice for SimFleet {
-    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
+    fn answer(&mut self, task: u32, query_id: u64, query: &Mat) -> Option<SignedResponse> {
+        let context = query_context(query_id, query);
         if !self.silent_for.contains_key(&context) {
             let n = self.strips.len();
             let mut order: alloc::vec::Vec<u32> = (0..n as u32).collect();
@@ -726,11 +741,15 @@ impl StripDevice for SimFleet {
                 *v = crate::field::fadd(*v, self.rng.m31_nonzero());
             }
         }
-        Some(SignedResponse::sign(
+        let worker_nonce = self.next_worker_nonce(task);
+        Some(SignedResponse::sign_for_epoch(
             task,
             context,
             self.strip_digests[task as usize],
             &a,
+            0,
+            worker_nonce,
+            [0u8; 32],
             &self.keys[task as usize],
         ))
     }
@@ -738,10 +757,11 @@ impl StripDevice for SimFleet {
     fn answer_subset(
         &mut self,
         tasks: &[u32],
-        context: [u8; 32],
+        query_id: u64,
         query: &Mat,
         _quorum: usize,
     ) -> Vec<SignedResponse> {
+        let context = query_context(query_id, query);
         let total = self.strips.len().max(1);
         let cut = (self.silent * tasks.len()) / total;
         let mut order = tasks.to_vec();
@@ -750,26 +770,29 @@ impl StripDevice for SimFleet {
         }
         let silent_set: BTreeSet<u32> = order[..cut.min(order.len())].iter().copied().collect();
         self.recent_silent.extend(&silent_set);
-        tasks
-            .iter()
-            .filter_map(|&task| {
-                if silent_set.contains(&task) {
-                    return None;
+        let mut out = alloc::vec::Vec::with_capacity(tasks.len());
+        for &task in tasks {
+            if silent_set.contains(&task) {
+                continue;
+            }
+            let mut a = ColumnFountain::respond(&self.strips[task as usize], query);
+            if self.byzantine.contains(&task) {
+                for v in a.d.iter_mut() {
+                    *v = crate::field::fadd(*v, self.rng.m31_nonzero());
                 }
-                let mut a = ColumnFountain::respond(&self.strips[task as usize], query);
-                if self.byzantine.contains(&task) {
-                    for v in a.d.iter_mut() {
-                        *v = crate::field::fadd(*v, self.rng.m31_nonzero());
-                    }
-                }
-                Some(SignedResponse::sign(
-                    task,
-                    context,
-                    self.strip_digests[task as usize],
-                    &a,
-                    &self.keys[task as usize],
-                ))
-            })
-            .collect()
+            }
+            let worker_nonce = self.next_worker_nonce(task);
+            out.push(SignedResponse::sign_for_epoch(
+                task,
+                context,
+                self.strip_digests[task as usize],
+                &a,
+                0,
+                worker_nonce,
+                [0u8; 32],
+                &self.keys[task as usize],
+            ));
+        }
+        out
     }
 }

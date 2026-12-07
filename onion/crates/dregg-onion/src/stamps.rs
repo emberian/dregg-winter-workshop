@@ -33,8 +33,11 @@ use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::RsaPrivateKey;
 use zeroize::Zeroize;
 
-/// Canonical domain separation tag for `DRGSTMP1` full-domain hashing.
+/// Canonical domain separation tag for `DRGSTMP1` Mode B full-domain hashing.
 pub const STAMP_DST: &[u8] = b"DRGSTMP1/BLIND_BANDWIDTH_STAMP/v1";
+/// Canonical domain separation tag for `DRGSTMP1` Mode A [`EpochPass`] full-domain hashing,
+/// binding `authorized_ticks` directly into the signed blind-RSA message.
+pub const EPOCH_PASS_DST: &[u8] = b"DRGSTMP1/EPOCH_PASS/v1";
 /// RSA modulus bit length (`2048` bits = `32` `u64` limbs).
 pub const RSA_BITS: usize = 2048;
 /// RSA modulus byte length (`256 B`).
@@ -53,9 +56,10 @@ pub const STAMP_ENVELOPE_WIRE_BYTES: usize = STAMP_MSG_BYTES + RSA_MOD_BYTES;
 pub const EPOCH_PASS_WIRE_BYTES: usize = STAMP_ENVELOPE_WIRE_BYTES + 4;
 /// Default relay-enforced denomination ceiling for one Mode A [`EpochPass`] signature.
 ///
-/// Because Chaumian Blind RSA prevents the mint from inspecting `StampMsg` or cleartext fields,
-/// tick-budget enforcement MUST be bound to the mint key / relay denomination policy rather than
-/// trusting the unsigned `EpochPass::authorized_ticks` field alone.
+/// While [`EpochPass::authorized_ticks`] is cryptographically bound into the signed
+/// [`EPOCH_PASS_DST`] message (preventing post-issuance tampering), Chaumian Blind RSA prevents
+/// the mint from inspecting the blinded payload during signing, so relays ALSO enforce a
+/// mint-key-bound denomination ceiling (`max_epoch_pass_ticks`).
 pub const DEFAULT_MAX_EPOCH_PASS_TICKS: u32 = 4096;
 
 /// Bandwidth stamp service tier bound into the blinded message.
@@ -189,6 +193,27 @@ impl StampMsg {
     #[inline]
     pub fn fdh_limbs(&self) -> [u64; RSA_LIMBS] {
         bytes_be_to_limbs(&self.fdh_bytes_be())
+    }
+
+    /// Domain-separated full-domain hash for Mode A [`EpochPass`], binding `authorized_ticks`
+    /// directly inside the signed blind-RSA message:
+    /// `"DRGSTMP1/EPOCH_PASS/v1" || msg_bytes || authorized_ticks_le4`.
+    pub fn fdh_epoch_pass_bytes_be(&self, authorized_ticks: u32) -> [u8; RSA_MOD_BYTES] {
+        let mut h = blake3::Hasher::new();
+        h.update(EPOCH_PASS_DST);
+        h.update(&self.to_bytes());
+        h.update(&authorized_ticks.to_le_bytes());
+        let mut out = [0u8; RSA_MOD_BYTES];
+        h.finalize_xof().fill(&mut out);
+        out[0] &= 0x7f;
+        out[RSA_MOD_BYTES - 1] |= 1;
+        out
+    }
+
+    /// Mode A [`EpochPass`] full-domain hash directly as 32 little-endian `u64` limbs.
+    #[inline]
+    pub fn fdh_epoch_pass_limbs(&self, authorized_ticks: u32) -> [u64; RSA_LIMBS] {
+        bytes_be_to_limbs(&self.fdh_epoch_pass_bytes_be(authorized_ticks))
     }
 }
 
@@ -601,13 +626,10 @@ impl BlindRsaPublicKey {
         &self.n_bytes
     }
 
-    /// Blind `msg` for minting: returns `(blinded_msg_be, BlindFactor)`.
-    /// The mint observes only `blinded_msg_be`, which is uniformly random in `Z_N^*` and reveals
-    /// `0` bits about `msg.relay_id`, `msg.epoch`, `msg.tier`, or `msg.nonce`.
-    pub fn client_blind(&self, msg: &StampMsg) -> ([u8; RSA_MOD_BYTES], BlindFactor) {
+    fn blind_fdh_limbs(&self, m_limbs: &[u64; RSA_LIMBS]) -> ([u8; RSA_MOD_BYTES], BlindFactor) {
         let n_big = BigUint::from_bytes_be(&self.n_bytes);
         let mut r_bytes = [0u8; RSA_MOD_BYTES];
-        let (r_limbs, r_inv_limbs) = loop {
+        let (mut r_limbs, r_inv_limbs) = loop {
             OsRng.fill_bytes(&mut r_bytes);
             r_bytes[0] &= 0x7f;
             r_bytes[RSA_MOD_BYTES - 1] |= 1;
@@ -622,10 +644,42 @@ impl BlindRsaPublicKey {
                 }
             }
         };
+        r_bytes.zeroize();
         let r_e = rsa_pow_65537_mont(&r_limbs, &self.n, &self.r2, self.n0_prime);
-        let m_limbs = msg.fdh_limbs();
-        let m_blind = mont_product_mod(&m_limbs, &r_e, &self.n, &self.r2, self.n0_prime);
+        r_limbs.zeroize();
+        let m_blind = mont_product_mod(m_limbs, &r_e, &self.n, &self.r2, self.n0_prime);
         (limbs_to_bytes_be(&m_blind), BlindFactor { r_inv: r_inv_limbs })
+    }
+
+    #[inline]
+    fn verify_fdh_limbs(&self, expected: &[u64; RSA_LIMBS], sig_be: &[u8; RSA_MOD_BYTES]) -> bool {
+        let sig_limbs = bytes_be_to_limbs(sig_be);
+        if is_zero_limbs(&sig_limbs) || ge_limbs(&sig_limbs, &self.n) {
+            return false;
+        }
+        let recovered = rsa_pow_65537_mont(&sig_limbs, &self.n, &self.r2, self.n0_prime);
+        // Constant-time limb comparison.
+        let mut diff = 0u64;
+        for i in 0..RSA_LIMBS {
+            diff |= recovered[i] ^ expected[i];
+        }
+        diff == 0
+    }
+
+    /// Blind `msg` for minting: returns `(blinded_msg_be, BlindFactor)`.
+    /// The mint observes only `blinded_msg_be`, which is uniformly random in `Z_N^*` and reveals
+    /// `0` bits about `msg.relay_id`, `msg.epoch`, `msg.tier`, or `msg.nonce`.
+    pub fn client_blind(&self, msg: &StampMsg) -> ([u8; RSA_MOD_BYTES], BlindFactor) {
+        self.blind_fdh_limbs(&msg.fdh_limbs())
+    }
+
+    /// Blind a Mode A [`EpochPass`] message binding `authorized_ticks` inside the signed digest.
+    pub fn client_blind_epoch_pass(
+        &self,
+        msg: &StampMsg,
+        authorized_ticks: u32,
+    ) -> ([u8; RSA_MOD_BYTES], BlindFactor) {
+        self.blind_fdh_limbs(&msg.fdh_epoch_pass_limbs(authorized_ticks))
     }
 
     /// Unblind the mint's blind signature `s_blind` and verify the resulting stamp before returning.
@@ -647,22 +701,45 @@ impl BlindRsaPublicKey {
         Ok(StampEnvelope { msg: *msg, sig })
     }
 
+    /// Unblind and verify a Mode A [`EpochPass`] whose `authorized_ticks` is bound into the signature.
+    pub fn client_unblind_epoch_pass(
+        &self,
+        msg: &StampMsg,
+        authorized_ticks: u32,
+        s_blind_be: &[u8; RSA_MOD_BYTES],
+        factor: &BlindFactor,
+    ) -> Result<EpochPass, StampError> {
+        let s_blind = bytes_be_to_limbs(s_blind_be);
+        if is_zero_limbs(&s_blind) || ge_limbs(&s_blind, &self.n) {
+            return Err(StampError::NonCanonicalInteger);
+        }
+        let sig_limbs = mont_product_mod(&s_blind, &factor.r_inv, &self.n, &self.r2, self.n0_prime);
+        let sig = limbs_to_bytes_be(&sig_limbs);
+        let pass = EpochPass {
+            envelope: StampEnvelope { msg: *msg, sig },
+            authorized_ticks,
+        };
+        if !self.verify_epoch_pass_signature(&pass) {
+            return Err(StampError::InvalidSignature);
+        }
+        Ok(pass)
+    }
+
     /// Pure-Rust zero-unsafe CIOS Montgomery RSA-2048 verification (`sig^{65537} mod N == FDH(msg)`).
     /// Rejects non-canonical signatures (`sig == 0 || sig >= N`).
     #[inline]
     pub fn verify_signature(&self, msg: &StampMsg, sig_be: &[u8; RSA_MOD_BYTES]) -> bool {
-        let sig_limbs = bytes_be_to_limbs(sig_be);
-        if is_zero_limbs(&sig_limbs) || ge_limbs(&sig_limbs, &self.n) {
-            return false;
-        }
-        let expected = msg.fdh_limbs();
-        let recovered = rsa_pow_65537_mont(&sig_limbs, &self.n, &self.r2, self.n0_prime);
-        // Constant-time limb comparison.
-        let mut diff = 0u64;
-        for i in 0..RSA_LIMBS {
-            diff |= recovered[i] ^ expected[i];
-        }
-        diff == 0
+        self.verify_fdh_limbs(&msg.fdh_limbs(), sig_be)
+    }
+
+    /// Pure-Rust zero-unsafe CIOS Montgomery RSA-2048 verification for a Mode A [`EpochPass`],
+    /// checking `sig^{65537} mod N == FDH_EPOCH_PASS(msg, authorized_ticks)`.
+    #[inline]
+    pub fn verify_epoch_pass_signature(&self, pass: &EpochPass) -> bool {
+        self.verify_fdh_limbs(
+            &pass.envelope.msg.fdh_epoch_pass_limbs(pass.authorized_ticks),
+            &pass.envelope.sig,
+        )
     }
 }
 
@@ -748,26 +825,111 @@ impl BlindRsaMint {
         &self.public
     }
 
-    /// Blind-sign `m_blind` using exact CRT (`m_blind^d mod N`).
-    /// Rejects non-canonical inputs (`m_blind == 0 || m_blind >= N`).
+    /// Blind-sign `m_blind` using base-blinded CRT (`(m_blind * r^e)^d * r^{-1} mod N`) followed
+    /// by an RFC 9474 §4.3 post-sign verification (`s^e mod N == m_blind`).
+    ///
+    /// - Fresh per-invocation base blinding decorrelates CRT timing from the client-chosen input
+    ///   (mitigating Brumley-Boneh CRT timing leakage).
+    /// - Verifying `s^e mod N == m_blind` before returning aborts on any arithmetic fault
+    ///   (mitigating Bellcore CRT fault factorization `gcd(s^e - m, N)`).
+    /// - Rejects non-canonical inputs (`m_blind == 0 || m_blind >= N`).
     pub fn mint_blind_sign(
         &self,
         m_blind_be: &[u8; RSA_MOD_BYTES],
     ) -> Result<[u8; RSA_MOD_BYTES], StampError> {
-        let m_blind = BigUint::from_bytes_be(m_blind_be);
-        if m_blind == BigUint::from(0u32) || m_blind >= self.n {
+        self.mint_blind_sign_inner(m_blind_be, false)
+    }
+
+    fn mint_blind_sign_inner(
+        &self,
+        m_blind_be: &[u8; RSA_MOD_BYTES],
+        inject_crt_fault_for_test: bool,
+    ) -> Result<[u8; RSA_MOD_BYTES], StampError> {
+        let m_blind_limbs = bytes_be_to_limbs(m_blind_be);
+        if is_zero_limbs(&m_blind_limbs) || ge_limbs(&m_blind_limbs, &self.public.n) {
             return Err(StampError::NonCanonicalInteger);
         }
-        let m1 = (&m_blind % &self.p).modpow(&self.dp, &self.p);
-        let m2 = (&m_blind % &self.q).modpow(&self.dq, &self.q);
-        let diff = if m1 >= m2 {
-            &m1 - &m2
+
+        // Sample fresh invertible CSPRNG base blinder r in Z_N^* and compute m_masked = m * r^e mod N.
+        let mut r_bytes = [0u8; RSA_MOD_BYTES];
+        let (mut r_limbs, mut r_inv_limbs) = loop {
+            OsRng.fill_bytes(&mut r_bytes);
+            r_bytes[0] &= 0x7f;
+            r_bytes[RSA_MOD_BYTES - 1] |= 1;
+            let cand = BigUint::from_bytes_be(&r_bytes);
+            if cand > BigUint::from(1u32) && cand < self.n {
+                if let Some(inv) = cand.mod_inverse(&self.n) {
+                    if let Some(inv_u) = inv.to_biguint() {
+                        if let Ok(inv_bytes) = biguint_to_bytes_be(&inv_u) {
+                            break (bytes_be_to_limbs(&r_bytes), bytes_be_to_limbs(&inv_bytes));
+                        }
+                    }
+                }
+            }
+        };
+        r_bytes.zeroize();
+
+        let r_e = rsa_pow_65537_mont(
+            &r_limbs,
+            &self.public.n,
+            &self.public.r2,
+            self.public.n0_prime,
+        );
+        r_limbs.zeroize();
+
+        let m_masked_limbs = mont_product_mod(
+            &m_blind_limbs,
+            &r_e,
+            &self.public.n,
+            &self.public.r2,
+            self.public.n0_prime,
+        );
+        let m_masked = BigUint::from_bytes_be(&limbs_to_bytes_be(&m_masked_limbs));
+
+        // CRT exponentiation strictly on the randomized masked base `m_masked`.
+        let mut m1 = (&m_masked % &self.p).modpow(&self.dp, &self.p);
+        let m2 = (&m_masked % &self.q).modpow(&self.dq, &self.q);
+        if inject_crt_fault_for_test {
+            m1 ^= BigUint::from(1u32);
+        }
+        let m2_mod_p = &m2 % &self.p;
+        let diff = if m1 >= m2_mod_p {
+            &m1 - &m2_mod_p
         } else {
-            (&m1 + &self.p) - (&m2 % &self.p)
+            (&m1 + &self.p) - &m2_mod_p
         };
         let h = (&self.qinv * diff) % &self.p;
-        let s_blind = m2 + h * &self.q;
-        biguint_to_bytes_be(&s_blind)
+        let s_masked = m2 + h * &self.q;
+        let s_masked_bytes = biguint_to_bytes_be(&s_masked)?;
+        let s_masked_limbs = bytes_be_to_limbs(&s_masked_bytes);
+
+        // Unblind `s = s_masked * r^{-1} mod N`.
+        let s_blind_limbs = mont_product_mod(
+            &s_masked_limbs,
+            &r_inv_limbs,
+            &self.public.n,
+            &self.public.r2,
+            self.public.n0_prime,
+        );
+        r_inv_limbs.zeroize();
+
+        // Mandatory RFC 9474 §4.3 fault check: verify `s^e mod N == m_blind` before returning `s`.
+        let recovered = rsa_pow_65537_mont(
+            &s_blind_limbs,
+            &self.public.n,
+            &self.public.r2,
+            self.public.n0_prime,
+        );
+        let mut mismatch = 0u64;
+        for i in 0..RSA_LIMBS {
+            mismatch |= recovered[i] ^ m_blind_limbs[i];
+        }
+        if mismatch != 0 || is_zero_limbs(&s_blind_limbs) || ge_limbs(&s_blind_limbs, &self.public.n)
+        {
+            return Err(StampError::InvalidSignature);
+        }
+
+        Ok(limbs_to_bytes_be(&s_blind_limbs))
     }
 
     /// Convenience helper for local tests/ceremonies: blind, mint-sign, and unblind one stamp.
@@ -776,25 +938,38 @@ impl BlindRsaMint {
         let s_blind = self.mint_blind_sign(&blinded)?;
         self.public.client_unblind(msg, &s_blind, &factor)
     }
+
+    /// Convenience helper for local tests/ceremonies: blind, mint-sign, and unblind one Mode A
+    /// [`EpochPass`] with `authorized_ticks` cryptographically bound into the signed message.
+    pub fn issue_epoch_pass(
+        &self,
+        msg: &StampMsg,
+        authorized_ticks: u32,
+    ) -> Result<EpochPass, StampError> {
+        let (blinded, factor) = self.public.client_blind_epoch_pass(msg, authorized_ticks);
+        let s_blind = self.mint_blind_sign(&blinded)?;
+        self.public
+            .client_unblind_epoch_pass(msg, authorized_ticks, &s_blind, &factor)
+    }
 }
 
 // ============================================================================
-// Exact 128-Bit Open-Addressed Nullifier Table (0 False Positives, DoS-Hardened)
+// Exact 256-Bit Open-Addressed Nullifier Table (0 Collisions, DoS-Hardened)
 // ============================================================================
 
-/// Exact open-addressed 128-bit spent-nullifier table (`~33 ns/op`, `0` false positives).
+/// Exact open-addressed 256-bit spent-nullifier table (`0` false positives, `0` collisions).
 ///
-/// Uses a per-table random secret universal hash `(k_lo, k_hi)` over the full 256-bit nonce so an
-/// adversarial client choosing nonces cannot craft linear-probing collisions, while keeping exact
-/// 128-bit tags (`< 2^{-88}` collision probability at `1M` stamps/epoch).
+/// Stores the full 256-bit nonce `[u8; 32]` in every slot (with an explicit flag for the all-zero
+/// nonce) and computes the initial probe bucket with a per-table OS-random keyed BLAKE3 PRF so
+/// adversarial nonce selection cannot induce linear-probing collisions or hash-flooding DoS.
 #[derive(Clone)]
 pub struct ExactNullifierTable {
-    slots: Vec<u128>,
+    slots: Vec<[u8; 32]>,
     mask: usize,
     len: usize,
     max_capacity: usize,
-    k_lo: u128,
-    k_hi: u128,
+    zero_present: bool,
+    hash_key: [u8; 32],
 }
 
 impl ExactNullifierTable {
@@ -803,45 +978,29 @@ impl ExactNullifierTable {
     pub fn new(initial_capacity: usize, max_capacity: usize) -> Self {
         let cap = initial_capacity.max(64).next_power_of_two();
         let max_cap = max_capacity.max(cap).next_power_of_two();
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        let k_lo = u128::from_le_bytes([
-            seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
-            seed[8], seed[9], seed[10], seed[11], seed[12], seed[13], seed[14], seed[15],
-        ]) | 1;
-        let k_hi = u128::from_le_bytes([
-            seed[16], seed[17], seed[18], seed[19], seed[20], seed[21], seed[22], seed[23],
-            seed[24], seed[25], seed[26], seed[27], seed[28], seed[29], seed[30], seed[31],
-        ]) | 1;
+        let mut hash_key = [0u8; 32];
+        OsRng.fill_bytes(&mut hash_key);
         Self {
-            slots: vec![0u128; cap],
+            slots: vec![[0u8; 32]; cap],
             mask: cap - 1,
             len: 0,
             max_capacity: max_cap,
-            k_lo,
-            k_hi,
+            zero_present: false,
+            hash_key,
         }
     }
 
     #[inline(always)]
-    fn tag_of(&self, nonce: &[u8; 32]) -> u128 {
-        let lo = u128::from_le_bytes([
-            nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
-            nonce[8], nonce[9], nonce[10], nonce[11], nonce[12], nonce[13], nonce[14], nonce[15],
-        ]);
-        let hi = u128::from_le_bytes([
-            nonce[16], nonce[17], nonce[18], nonce[19], nonce[20], nonce[21], nonce[22], nonce[23],
-            nonce[24], nonce[25], nonce[26], nonce[27], nonce[28], nonce[29], nonce[30], nonce[31],
-        ]);
-        // Odd-multiplier universal hash over Z_{2^128} + avalanche fold.
-        let mixed = lo.wrapping_mul(self.k_lo) ^ hi.wrapping_mul(self.k_hi);
-        let tag = mixed ^ (mixed.rotate_left(61).wrapping_mul(0x9E37_79B9_7F4A_7C15_9E37_79B9_7F4A_7C15u128));
-        if tag == 0 { 1 } else { tag }
+    fn is_zero_nonce(nonce: &[u8; 32]) -> bool {
+        *nonce == [0u8; 32]
     }
 
     #[inline(always)]
-    fn start_idx(&self, tag: u128) -> usize {
-        ((tag ^ (tag >> 64)) as usize) & self.mask
+    fn start_idx_with_mask(&self, nonce: &[u8; 32], mask: usize) -> usize {
+        let digest = blake3::keyed_hash(&self.hash_key, nonce);
+        let b = digest.as_bytes();
+        let h = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        (h as usize) & mask
     }
 
     fn grow(&mut self) -> Result<(), StampError> {
@@ -850,14 +1009,14 @@ impl ExactNullifierTable {
             return Err(StampError::NullifierTableFull);
         }
         let new_mask = new_cap - 1;
-        let mut new_slots = vec![0u128; new_cap];
-        for &tag in &self.slots {
-            if tag != 0 {
-                let mut idx = ((tag ^ (tag >> 64)) as usize) & new_mask;
-                while new_slots[idx] != 0 {
+        let mut new_slots = vec![[0u8; 32]; new_cap];
+        for slot in &self.slots {
+            if !Self::is_zero_nonce(slot) {
+                let mut idx = self.start_idx_with_mask(slot, new_mask);
+                while !Self::is_zero_nonce(&new_slots[idx]) {
                     idx = (idx + 1) & new_mask;
                 }
-                new_slots[idx] = tag;
+                new_slots[idx] = *slot;
             }
         }
         self.slots = new_slots;
@@ -868,14 +1027,16 @@ impl ExactNullifierTable {
     /// Returns `true` if `nonce` has already been spent (read-only; never mutates the table).
     #[inline]
     pub fn contains(&self, nonce: &[u8; 32]) -> bool {
-        let tag = self.tag_of(nonce);
-        let mut idx = self.start_idx(tag);
+        if Self::is_zero_nonce(nonce) {
+            return self.zero_present;
+        }
+        let mut idx = self.start_idx_with_mask(nonce, self.mask);
         loop {
-            let cur = self.slots[idx];
-            if cur == 0 {
+            let cur = &self.slots[idx];
+            if Self::is_zero_nonce(cur) {
                 return false;
             }
-            if cur == tag {
+            if cur == nonce {
                 return true;
             }
             idx = (idx + 1) & self.mask;
@@ -887,11 +1048,21 @@ impl ExactNullifierTable {
     /// hit `max_capacity`.
     #[inline]
     pub fn check_and_insert(&mut self, nonce: &[u8; 32]) -> Result<bool, StampError> {
-        let tag = self.tag_of(nonce);
-        let mut idx = self.start_idx(tag);
+        if Self::is_zero_nonce(nonce) {
+            if self.zero_present {
+                return Ok(false);
+            }
+            if self.is_full() {
+                return Err(StampError::NullifierTableFull);
+            }
+            self.zero_present = true;
+            self.len += 1;
+            return Ok(true);
+        }
+        let mut idx = self.start_idx_with_mask(nonce, self.mask);
         loop {
-            let cur = self.slots[idx];
-            if cur == 0 {
+            let cur = &self.slots[idx];
+            if Self::is_zero_nonce(cur) {
                 // Grow at load 1/2 while below `max_capacity`. At `max_capacity`, refuse past load
                 // 7/8: linear probing near load 1 degrades every lookup (including the pre-RSA
                 // replay check) to a scan of the whole table.
@@ -903,11 +1074,11 @@ impl ExactNullifierTable {
                         return Err(StampError::NullifierTableFull);
                     }
                 }
-                self.slots[idx] = tag;
+                self.slots[idx] = *nonce;
                 self.len += 1;
                 return Ok(true);
             }
-            if cur == tag {
+            if cur == nonce {
                 return Ok(false);
             }
             idx = (idx + 1) & self.mask;
@@ -916,7 +1087,8 @@ impl ExactNullifierTable {
 
     /// Clear all recorded nullifiers (called on epoch rollover).
     pub fn clear(&mut self) {
-        self.slots.fill(0);
+        self.slots.fill([0u8; 32]);
+        self.zero_present = false;
         self.len = 0;
     }
 
@@ -939,7 +1111,7 @@ impl ExactNullifierTable {
     }
 
     pub fn bytes(&self) -> usize {
-        self.slots.len() * std::mem::size_of::<u128>()
+        self.slots.len() * std::mem::size_of::<[u8; 32]>()
     }
 }
 
@@ -1133,8 +1305,9 @@ impl RelayStampVerifier {
     }
 
     /// Verify and spend a Mode A [`EpochPass`], enforcing BOTH the relay's key-bound denomination
-    /// ceiling (`pass.authorized_ticks <= self.max_epoch_pass_ticks`) and the client's self-cap
-    /// (`1 <= requested_ticks <= pass.authorized_ticks`).
+    /// ceiling (`pass.authorized_ticks <= self.max_epoch_pass_ticks`) and the client's signed
+    /// tick budget (`1 <= requested_ticks <= pass.authorized_ticks`, with `authorized_ticks`
+    /// bound inside the signed [`EPOCH_PASS_DST`] digest).
     pub fn verify_and_spend_epoch_pass(
         &mut self,
         pass: &EpochPass,
@@ -1152,7 +1325,44 @@ impl RelayStampVerifier {
                 authorized: pass.authorized_ticks,
             });
         }
-        self.verify_and_spend_envelope(&pass.envelope, StampTier::ConveyorEpochPass)
+        let env = &pass.envelope;
+        if env.msg.epoch != self.epoch {
+            return Err(StampError::WrongEpoch {
+                have: env.msg.epoch,
+                want: self.epoch,
+            });
+        }
+        if env.msg.relay_id != self.relay_id {
+            return Err(StampError::WrongRelay {
+                have: env.msg.relay_id,
+                want: self.relay_id,
+            });
+        }
+        if env.msg.tier != StampTier::ConveyorEpochPass as u8 {
+            return Err(StampError::WrongTier {
+                have: env.msg.tier,
+                want: StampTier::ConveyorEpochPass as u8,
+            });
+        }
+        let mint_pk = self
+            .mint_keys
+            .get(StampTier::ConveyorEpochPass)
+            .ok_or(StampError::NoMintKeyForTier(
+                StampTier::ConveyorEpochPass as u8,
+            ))?;
+        if self.nullifiers.contains(&env.msg.nonce) {
+            return Err(StampError::DoubleSpend);
+        }
+        if self.nullifiers.is_full() {
+            return Err(StampError::NullifierTableFull);
+        }
+        if !mint_pk.verify_epoch_pass_signature(pass) {
+            return Err(StampError::InvalidSignature);
+        }
+        if !self.nullifiers.check_and_insert(&env.msg.nonce)? {
+            return Err(StampError::DoubleSpend);
+        }
+        Ok(())
     }
 }
 
@@ -1324,10 +1534,7 @@ mod tests {
         let mint = BlindRsaMint::keygen_from_seed([0x77u8; 32]);
         let pk = mint.public_key().clone();
         let msg = StampMsg::random(5, 1, StampTier::ConveyorEpochPass);
-        let pass = EpochPass {
-            envelope: mint.issue_blind_stamp(&msg).unwrap(),
-            authorized_ticks: 1024,
-        };
+        let pass = mint.issue_epoch_pass(&msg, 1024).unwrap();
         let rt = EpochPass::from_bytes(&pass.to_bytes()).unwrap();
         assert_eq!(rt, pass);
 
@@ -1346,6 +1553,17 @@ mod tests {
             })
         );
         assert_eq!(verifier.spent_count(), 0);
+
+        // Tampering `authorized_ticks` even while staying below `max_epoch_pass_ticks` MUST fail
+        // signature verification because `authorized_ticks` is bound into the signed FDH digest.
+        let mut tampered_ticks = rt;
+        tampered_ticks.authorized_ticks = 2048;
+        assert_eq!(
+            verifier.verify_and_spend_epoch_pass(&tampered_ticks, 1024),
+            Err(StampError::InvalidSignature)
+        );
+        assert_eq!(verifier.spent_count(), 0, "tampered pass must not burn honest nonce");
+
         verifier.verify_and_spend_epoch_pass(&rt, 1024).unwrap();
         assert_eq!(
             verifier.verify_and_spend_epoch_pass(&rt, 512),
@@ -1358,7 +1576,7 @@ mod tests {
         let mint = BlindRsaMint::keygen_from_seed([0x88u8; 32]);
         let pk = mint.public_key().clone();
         let msg = StampMsg::random(7, 3, StampTier::ConveyorEpochPass);
-        let env = mint.issue_blind_stamp(&msg).unwrap();
+        let valid = mint.issue_epoch_pass(&msg, 512).unwrap();
 
         let mut verifier = RelayStampVerifier::new(
             3,
@@ -1367,11 +1585,11 @@ mod tests {
             64,
             1024,
         )
-            .with_max_epoch_pass_ticks(512);
+        .with_max_epoch_pass_ticks(512);
 
-        // Attacker inflates unsigned `authorized_ticks` to u32::MAX (or even 513).
+        // Attacker inflates `authorized_ticks` to u32::MAX (above denomination cap).
         let inflated = EpochPass {
-            envelope: env,
+            envelope: valid.envelope,
             authorized_ticks: u32::MAX,
         };
         assert_eq!(
@@ -1392,12 +1610,73 @@ mod tests {
         assert_eq!(verifier.spent_count(), 0);
 
         // Legitimate pass within the denomination ceiling spends cleanly once.
-        let valid = EpochPass {
-            envelope: env,
-            authorized_ticks: 512,
-        };
         verifier.verify_and_spend_epoch_pass(&valid, 512).unwrap();
         assert_eq!(verifier.spent_count(), 1);
+    }
+
+    /// Regression test: `(lo, hi)` and `(lo ^ 2^127, hi ^ 2^127)` MUST be treated as distinct
+    /// nonces by `ExactNullifierTable` (0 collisions across the entire 256-bit nonce space),
+    /// and the all-zero nonce must also be handled distinctly from empty slots.
+    #[test]
+    fn exact_nullifier_table_has_no_msb_twin_collisions_and_handles_zero_nonce() {
+        let mut tbl = ExactNullifierTable::new(64, 4096);
+
+        // Explicit all-zero nonce + its (2^127, 2^127) twin.
+        let zero = [0u8; 32];
+        let mut zero_twin = [0u8; 32];
+        zero_twin[15] ^= 0x80; // bit 127 of lo (LE)
+        zero_twin[31] ^= 0x80; // bit 127 of hi (LE)
+        assert!(!tbl.contains(&zero));
+        assert!(tbl.check_and_insert(&zero).unwrap());
+        assert!(tbl.contains(&zero));
+        assert!(!tbl.contains(&zero_twin));
+        assert!(tbl.check_and_insert(&zero_twin).unwrap());
+        assert!(!tbl.check_and_insert(&zero).unwrap());
+        assert!(!tbl.check_and_insert(&zero_twin).unwrap());
+
+        // 256 random `(lo, hi)` pairs with their `(lo ^ 2^127, hi ^ 2^127)` twins.
+        for i in 0u64..256 {
+            let base = *blake3::hash(&i.to_le_bytes()).as_bytes();
+            let lo = u128::from_le_bytes(base[..16].try_into().unwrap());
+            let hi = u128::from_le_bytes(base[16..].try_into().unwrap());
+            let mut twin = [0u8; 32];
+            twin[..16].copy_from_slice(&(lo ^ (1u128 << 127)).to_le_bytes());
+            twin[16..].copy_from_slice(&(hi ^ (1u128 << 127)).to_le_bytes());
+            assert!(
+                tbl.check_and_insert(&base).unwrap(),
+                "fresh base nonce {i} rejected"
+            );
+            assert!(
+                tbl.check_and_insert(&twin).unwrap(),
+                "twin (lo ^ 2^127, hi ^ 2^127) collided with base nonce {i}"
+            );
+            assert!(!tbl.check_and_insert(&base).unwrap());
+            assert!(!tbl.check_and_insert(&twin).unwrap());
+        }
+        assert_eq!(tbl.len(), 2 + 256 * 2);
+    }
+
+    /// Regression test: RFC 9474 §4.3 post-sign verification catches a CRT fault before returning,
+    /// preventing Bellcore key-recovery attacks (`gcd(s^e - m, N)`).
+    #[test]
+    fn mint_blind_sign_fault_check_aborts_on_crt_fault() {
+        let mint = BlindRsaMint::keygen_from_seed([0x6Du8; 32]);
+        let msg = StampMsg::random(12, 4, StampTier::StatelessDeadDropPir);
+        let (blinded, factor) = mint.public_key().client_blind(&msg);
+
+        // Normal base-blinded CRT signing succeeds and unblinds cleanly.
+        let ok_sig = mint.mint_blind_sign(&blinded).unwrap();
+        let env = mint
+            .public_key()
+            .client_unblind(&msg, &ok_sig, &factor)
+            .unwrap();
+        assert!(mint.public_key().verify_signature(&msg, &env.sig));
+
+        // A 1-bit CRT fault MUST be caught internally and return InvalidSignature (never a faulty s).
+        assert_eq!(
+            mint.mint_blind_sign_inner(&blinded, true),
+            Err(StampError::InvalidSignature)
+        );
     }
 
     /// The mint never sees the blinded tier byte. A client that pays for a cheap `StatelessDroplet`
@@ -1423,10 +1702,11 @@ mod tests {
 
         // Attacker blinds an EpochPass message and has it signed at the droplet desk.
         let forged_msg = StampMsg::random(77, 9, StampTier::ConveyorEpochPass);
-        let (blinded, factor) = droplet_pk.client_blind(&forged_msg);
+        let (blinded, factor) = droplet_pk.client_blind_epoch_pass(&forged_msg, 64);
         let s_blind = droplet_mint.mint_blind_sign(&blinded).unwrap();
-        let forged_env = droplet_pk.client_unblind(&forged_msg, &s_blind, &factor).unwrap();
-        let forged_pass = EpochPass { envelope: forged_env, authorized_ticks: 64 };
+        let forged_pass = droplet_pk
+            .client_unblind_epoch_pass(&forged_msg, 64, &s_blind, &factor)
+            .unwrap();
         assert_eq!(
             verifier.verify_and_spend_epoch_pass(&forged_pass, 64),
             Err(StampError::InvalidSignature)
@@ -1440,12 +1720,9 @@ mod tests {
         verifier
             .verify_and_spend_compact(&droplet.to_compact(), StampTier::StatelessDroplet)
             .unwrap();
-        let pass = EpochPass {
-            envelope: pass_mint
-                .issue_blind_stamp(&StampMsg::random(77, 9, StampTier::ConveyorEpochPass))
-                .unwrap(),
-            authorized_ticks: 64,
-        };
+        let pass = pass_mint
+            .issue_epoch_pass(&StampMsg::random(77, 9, StampTier::ConveyorEpochPass), 64)
+            .unwrap();
         verifier.verify_and_spend_epoch_pass(&pass, 64).unwrap();
         assert_eq!(verifier.spent_count(), 2);
 

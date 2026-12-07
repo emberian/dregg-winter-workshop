@@ -21,7 +21,8 @@ constexpr uint64_t STREAM_P_AUX_CONST = 2104331932528386049ull;    // 1 + 8192 *
 constexpr int      STREAM_RING_N_MAX_CONST = 4096;
 constexpr int      STREAM_LIMB_BITS_CONST = 29;
 constexpr int      STREAM_PROTH_MAX_DELTA_BITS_CONST = 28;         // Q_STREAM % 2^d == 1 for all 1 <= d <= 28
-constexpr int      STREAM_CBD_ETA_CONST = 256;
+constexpr int      STREAM_CBD_ETA_CONST = 512;
+constexpr int      STREAM_CBD_ETA_STD128_CONST = 256;
 constexpr double   STREAM_FAIL_LOG2_MAX_CONST = -64.0;
 constexpr int      STREAM_SKETCH_TAU_CONST = 2;
 constexpr size_t   STREAM_Y_CHUNK_CONST = 64;

@@ -31,9 +31,7 @@ use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit, Nonce, Tag};
 use rand::rngs::OsRng;
 use rand::RngCore;
 
-use crate::conveyor::{
-    pack_data_cell, pack_reply_data_cell, unpack_cell, unpack_reply_cell, CellClass, ConveyorError,
-};
+use crate::conveyor::{CellClass, ConveyorError};
 use crate::hornet::{
     BackwardPacket, ClientCircuit, ForwardPacket, SurbEnvelope, SurbState, SURB_ENVELOPE_LEN,
 };
@@ -408,8 +406,9 @@ fn shard_nonce(index: u8) -> [u8; 12] {
     n
 }
 
-/// Encode `payload` into `n` sealed shard messages (`SHARD_OVERHEAD + ceil(len / k)` bytes each)
-/// for `tick_id` under a fresh random `stripe_id`.
+/// Encode `payload` into `n` fixed-width sealed shard messages (`SHARD_OVERHEAD + max_shard_len`
+/// bytes each, padded to full width before AEAD encryption so exit relays learn 0 bits of
+/// `payload.len()` and cannot link circuits by shard size) for `tick_id` under a fresh random `stripe_id`.
 pub fn seal_stripe(
     stripe_key: &[u8; 32],
     dir: StripeDirection,
@@ -425,7 +424,9 @@ pub fn seal_stripe(
             max,
         });
     }
-    let shard_len = payload.len().div_ceil(params.k).max(1);
+    // Always pad every shard to the full fixed class width `max_shard_len` so neither payload
+    // length nor cross-circuit stripe correlation leaks via plaintext shard sizes at exit relays.
+    let shard_len = max_shard_len.max(1);
     let mut stripe_id = [0u8; 16];
     OsRng.fill_bytes(&mut stripe_id);
     let mut s_key = shard_key(stripe_key, &stripe_id);
@@ -772,14 +773,16 @@ impl CodedMultiCircuitConveyor {
         Self::from_circuits(circuits, params, class)
     }
 
-    /// Largest shard body that fits one forward cell of `class`.
+    /// Largest shard body that fits one full fixed-width forward cell of `class`
+    /// (`payload_bytes - SHARD_OVERHEAD`; zero plaintext cell framing header).
     pub const fn shard_capacity(class: CellClass) -> usize {
-        class.max_message_bytes() - SHARD_OVERHEAD
+        class.payload_bytes() - SHARD_OVERHEAD
     }
 
-    /// Largest shard body that fits one `SURB-AHDR` reply cell of `class`.
+    /// Largest shard body that fits one full fixed-width `SURB-AHDR` reply cell of `class`
+    /// (`reply_plaintext_bytes - SHARD_OVERHEAD`).
     pub const fn reply_shard_capacity(class: CellClass) -> usize {
-        class.max_reply_message_bytes() - SHARD_OVERHEAD
+        class.reply_plaintext_bytes() - SHARD_OVERHEAD
     }
 
     /// Total in-band overhead of packing `n` return `(SurbEnvelope, cohort_id)` descriptors inside
@@ -879,10 +882,7 @@ impl CodedMultiCircuitConveyor {
         shard_msgs
             .iter()
             .zip(&self.circuits)
-            .map(|(msg, circuit)| {
-                let cell = pack_data_cell(self.class, msg)?;
-                Ok(circuit.build_forward(tick_id, &cell))
-            })
+            .map(|(msg, circuit)| Ok(circuit.build_forward(tick_id, msg)))
             .collect()
     }
 
@@ -937,10 +937,7 @@ impl CodedMultiCircuitConveyor {
         let pkts = shard_msgs
             .iter()
             .zip(&self.circuits)
-            .map(|(msg, circuit)| {
-                let cell = pack_data_cell(self.class, msg)?;
-                Ok(circuit.build_forward(tick_id, &cell))
-            })
+            .map(|(msg, circuit)| Ok(circuit.build_forward(tick_id, msg)))
             .collect::<Result<Vec<_>, CodedError>>()?;
         Ok((pkts, states))
     }
@@ -975,12 +972,13 @@ impl CodedMultiCircuitConveyor {
         }
         let mut msgs = Vec::with_capacity(replies.len());
         let mut unopened = 0usize;
+        let want_plain = self.class.reply_plaintext_bytes();
         for ((circuit, state), reply) in self.circuits.iter().zip(states).zip(replies) {
             let Some(bwd) = reply else { continue };
             match circuit
                 .open_surb_reply(state, bwd)
                 .ok()
-                .and_then(|plain| unpack_reply_cell(self.class, &plain).ok().flatten())
+                .filter(|plain| plain.len() == want_plain)
             {
                 Some(msg) => msgs.push(msg),
                 None => unopened += 1,
@@ -1006,23 +1004,20 @@ pub fn open_coded_cells(
     tick_id: u64,
     cells: &[Vec<u8>],
 ) -> Result<OpenedStripe, CodedError> {
+    let want_len = class.payload_bytes();
     let mut unparsed = 0usize;
-    let msgs: Vec<Vec<u8>> = cells
+    let msgs: Vec<&[u8]> = cells
         .iter()
-        .filter_map(|cell| match unpack_cell(class, cell) {
-            Ok(Some(msg)) => Some(msg),
-            _ => {
+        .filter_map(|cell| {
+            if cell.len() == want_len {
+                Some(cell.as_slice())
+            } else {
                 unparsed += 1;
                 None
             }
         })
         .collect();
-    let mut opened = open_stripe(
-        stripe_key,
-        StripeDirection::Forward,
-        tick_id,
-        msgs.iter().map(Vec::as_slice),
-    )?;
+    let mut opened = open_stripe(stripe_key, StripeDirection::Forward, tick_id, msgs)?;
     opened.rejected += unparsed;
     Ok(opened)
 }
@@ -1037,23 +1032,21 @@ pub fn open_coded_cells_with_surbs(
     tick_id: u64,
     cells: &[Vec<u8>],
 ) -> Result<OpenedStripeWithSurbs, CodedError> {
+    let want_len = class.payload_bytes();
     let mut unparsed = 0usize;
-    let msgs: Vec<Vec<u8>> = cells
+    let msgs: Vec<&[u8]> = cells
         .iter()
-        .filter_map(|cell| match unpack_cell(class, cell) {
-            Ok(Some(msg)) => Some(msg),
-            _ => {
+        .filter_map(|cell| {
+            if cell.len() == want_len {
+                Some(cell.as_slice())
+            } else {
                 unparsed += 1;
                 None
             }
         })
         .collect();
-    let (mut opened, params) = open_stripe_with_params(
-        stripe_key,
-        StripeDirection::ForwardWithSurbs,
-        tick_id,
-        msgs.iter().map(Vec::as_slice),
-    )?;
+    let (mut opened, params) =
+        open_stripe_with_params(stripe_key, StripeDirection::ForwardWithSurbs, tick_id, msgs)?;
     opened.rejected += unparsed;
 
     let buf = &mut opened.payload;
@@ -1128,9 +1121,8 @@ pub fn seal_coded_reply(
         .iter()
         .zip(surbs)
         .map(|(msg, (surb, cohort_id))| {
-            let cell = pack_reply_data_cell(class, msg)?;
             Ok(surb
-                .try_seal_reply(tick_id, cohort_id, &cell)
+                .try_seal_reply(tick_id, cohort_id, msg)
                 .map_err(ConveyorError::from)?)
         })
         .collect()

@@ -94,11 +94,19 @@ pub(crate) const P_AUX: u64 = 1 + 8192 * 333 * Q5;
 pub const STREAM_RING_N_MAX: usize = 4096;
 /// Limb width of the centered split of an operand mod `q`.
 const LIMB_BITS: u32 = 29;
-/// Errors are centered binomial `CBD(eta)`: variance `eta / 2 = 128` (`sigma = sqrt(128) ~ 11.31`),
-/// chosen so 58-bit `Everyday80` (`n = 2048, |Aut| = 4096`) achieves `80.2` bit quantum security under
-/// `hybrid_ordered_dual` (`0.257 * beta`) and `82.5` bit primal CN11 while keeping `Delta <= 2^28`
-/// (`Q_STREAM % Delta == 1`) for both `Everyday80` (`delta_bits = 27`) and `Standard128` (`delta_bits = 28`).
-pub const STREAM_CBD_ETA: u32 = 256;
+/// Default (`Everyday80`, `n <= 2048`) centered binomial error parameter `CBD(eta)`: variance
+/// `eta / 2 = 256` (`sigma = 16`), kernel-proved in Lean
+/// `Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast80` (`80.1` bits under
+/// `validationQuantum` `0.257 * beta`, `82.8` bits primal `beta >= 322`, `82.7` bits dual; `92.2`
+/// bits Lean classical / `92.9` estimator) while keeping `Delta <= 2^28` (`Q_STREAM % Delta == 1`)
+/// at `delta_bits = 28`.
+pub const STREAM_CBD_ETA: u32 = 512;
+/// `Standard128` (`n >= 4096`) centered binomial error parameter `CBD(256)`: variance `128`
+/// (`sigma = sqrt(128) ~ 11.31`), kernel-proved in Lean
+/// `Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.quantum.atLeast202` (`202.2` bits quantum,
+/// `209.2` bits primal `beta >= 814`, `208.9` bits dual) while keeping `Standard128` strictly
+/// Proth-aligned at `delta_bits = 28` (`Q_STREAM % 2^28 == 1`, `< STREAM_FAIL_LOG2_MAX` failure).
+pub const STREAM_CBD_ETA_STD128: u32 = 256;
 /// Per-layer failure budget (`log2`) of the noise tails.
 pub const STREAM_FAIL_LOG2_MAX: f64 = -64.0;
 /// Freivalds probes of one [`DirectStreamSketch`]: each field probe misses a wrong answer with `1 / q`, so two probes
@@ -533,10 +541,10 @@ pub enum StreamReinsPireProfile {
     Std128L127,
 }
 
-/// Lattice-estimator output for a profile (`validation/concrete_lattice_estimator.py` and
-/// `validation/results/concrete_lattice_security.json`: `hybrid_ordered_dual` with `|Aut| = 2n`, CN11 primal,
-/// uniform ternary secret, `CBD(256)` noise `sigma = sqrt(128) ~ 11.31`, `m <= 2^24`, `0.292 * beta` classical,
-/// `0.257 * beta` quantum; matching Lean `Hfhss.ConcreteSecurity.Shipped.StreamReinsPire58`).
+/// Lattice-estimator & Lean-certified concrete security for a profile (`validation/concrete_lattice_estimator.py`
+/// and `Hfhss.ConcreteSecurity.Shipped.StreamReinsPire58`: `hybrid_ordered_dual` with `|Aut| = 2n`, CN11 primal,
+/// uniform ternary secret, `CBD(512)` on `Everyday80` / `CBD(256)` on `Standard128`, `m <= 2^24`,
+/// `0.292 * beta` classical, `0.257 * beta` quantum).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StreamSecurity {
     pub classical_bits: f64,
@@ -564,8 +572,8 @@ impl StreamReinsPireProfile {
 
     pub fn security(self) -> StreamSecurity {
         match self {
-            Self::Everyday80 => StreamSecurity { classical_bits: 91.7, quantum_bits: 80.2 },
-            Self::Standard128 => StreamSecurity { classical_bits: 234.2, quantum_bits: 203.6 },
+            Self::Everyday80 => StreamSecurity { classical_bits: 92.2, quantum_bits: 80.1 },
+            Self::Standard128 => StreamSecurity { classical_bits: 234.2, quantum_bits: 202.2 },
             Self::Std128L127 => StreamSecurity { classical_bits: 219.6, quantum_bits: 191.2 },
         }
     }
@@ -780,13 +788,21 @@ fn tau_for(var: f64, l2sq: f64, bound: f64, budget_log2: f64) -> f64 {
 }
 
 impl StreamParams {
+    /// Centered binomial parameter `eta` (`CBD(eta)`, variance `eta / 2`) for this parameter set:
+    /// - `Everyday80` (`n <= 2048`): [`STREAM_CBD_ETA`] = `512` (`Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast80`),
+    /// - `Standard128` (`n >= 4096`): [`STREAM_CBD_ETA_STD128`] = `256` (`Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.quantum.atLeast202`).
+    #[inline]
+    pub const fn cbd_eta(&self) -> u32 {
+        if self.n >= 4096 { STREAM_CBD_ETA_STD128 } else { STREAM_CBD_ETA }
+    }
+
     /// `(delta_bits, msg_abs_max, noise_bound)` of a layer whose worst column has `max |w| = wmax` and
     /// `sum w^2 = col_l2sq_max`, for `entries` outputs per call: the smallest `Delta = 2^delta_bits` whose half
     /// holds the scan noise `E W`, the packing noise and the rounding, each within a `2^-66` budget per call,
     /// and the plaintext window `|x W| <= msg_abs_max` that leaves. `None` if no `Delta` leaves a window.
     pub fn window(&self, wmax: u64, col_l2sq_max: u64, entries: usize) -> Option<(u32, i64, u64)> {
         let log_e = (entries as f64).log2();
-        let eta = STREAM_CBD_ETA as f64;
+        let eta = self.cbd_eta() as f64;
         let tau_scan = tau_for(eta / 2.0, col_l2sq_max as f64, eta * wmax as f64, -66.0 - log_e);
         let total = tau_scan + self.packing_noise_bound(entries) + 2.0;
         let delta_bits = (4..=54u32).find(|&d| total < (1u64 << d) as f64 / 2.0)?;
@@ -818,9 +834,10 @@ impl StreamParams {
     pub fn packing_noise_bound(&self, entries: usize) -> f64 {
         let terms = (self.n * self.ell * self.n) as f64;
         let z = (1u64 << self.z_bits) as f64;
-        let var = (STREAM_CBD_ETA as f64 / 2.0) * z * z / 12.0;
+        let eta = self.cbd_eta() as f64;
+        let var = (eta / 2.0) * z * z / 12.0;
         let budget = STREAM_FAIL_LOG2_MAX - 2.0 - (entries.max(1) as f64).log2();
-        tau_for(var, terms, STREAM_CBD_ETA as f64 * z / 2.0, budget)
+        tau_for(var, terms, eta * z / 2.0, budget)
     }
 }
 
@@ -3632,11 +3649,10 @@ impl KskUpload {
     }
 }
 
-/// One centered binomial `CBD(STREAM_CBD_ETA)` noise sample drawn from `st`: the error distribution
-/// of every `StreamReinsPIRe` ciphertext, including those assembled outside this crate.
-pub fn cbd(st: &mut FieldStream) -> i64 {
+/// One centered binomial `CBD(eta)` noise sample drawn from `st`.
+pub fn cbd_with_eta(st: &mut FieldStream, eta: u32) -> i64 {
     let mut acc = 0i64;
-    let mut rem = STREAM_CBD_ETA;
+    let mut rem = eta;
     while rem >= 64 {
         let a = st.next_u64();
         let b = st.next_u64();
@@ -3654,6 +3670,11 @@ pub fn cbd(st: &mut FieldStream) -> i64 {
         }
     }
     acc
+}
+
+/// One centered binomial `CBD(STREAM_CBD_ETA)` noise sample drawn from `st` (`Everyday80` default).
+pub fn cbd(st: &mut FieldStream) -> i64 {
+    cbd_with_eta(st, STREAM_CBD_ETA)
 }
 
 fn stream_for(seed: &Digest, label: &[u8], row: usize, extra: u64) -> FieldStream {
@@ -3847,6 +3868,7 @@ impl StreamSession {
                 let mut s_hat = s_q;
                 ntt.fwd(&mut s_hat);
                 let mut st = stream_for(&noise_seed, b"ksk-noise", t, 0);
+                let eta = params.cbd_eta();
                 let step = 1u64 << params.z_bits;
                 let mut g = 1u64;
                 let b = (0..params.ell)
@@ -3859,7 +3881,7 @@ impl StreamSession {
                         ntt.inv(&mut prod);
                         for (c, o) in prod.iter_mut().enumerate() {
                             let neg = negq(*o);
-                            let with_e = addq(neg, res_small(cbd(&mut st)));
+                            let with_e = addq(neg, res_small(cbd_with_eta(&mut st, eta)));
                             *o = addq(with_e, mulq(g, s_t5[c]));
                         }
                         g = mulq(g, step);
@@ -3930,6 +3952,7 @@ impl StreamSession {
             }
             ntt.fwd(&mut s_hat);
             let mut st = stream_for(&self.noise_seed, b"query-noise", t, lp.layer);
+            let eta = p.cbd_eta();
             for (b, ah) in a_hat.iter().enumerate() {
                 for ((m, &sv), &(aw, aws)) in mask.iter_mut().zip(&s_hat).zip(ah) {
                     *m = mul_shoup_lazy(sv, aw, aws);
@@ -3940,7 +3963,7 @@ impl StreamSession {
                     if k >= lp.k {
                         break;
                     }
-                    let e = cbd(&mut st) as i128;
+                    let e = cbd_with_eta(&mut st, eta) as i128;
                     b_c.push(center_q(res_q(-(mask[c] as i128) + e + delta * x[t * lp.k + k] as i128)));
                 }
             }
@@ -6040,7 +6063,27 @@ mod tests {
             assert!(lp.delta_bits >= 20 && lp.delta_bits <= STREAM_PROTH_MAX_DELTA_BITS, "{} delta_bits {}", profile.name(), lp.delta_bits);
             assert!(lp.delta_is_proth_aligned(), "{} Delta must divide Q_STREAM - 1", profile.name());
             assert!(lp.msg_abs_max > 1 << 24, "{} window {}", profile.name(), lp.msg_abs_max);
+            // Even at max production layer size (K=17408, N=248320, max_rows=256, wmax=127),
+            // both Everyday80 (CBD(512)) and Standard128 (CBD(256)) stay Proth-aligned (`<= 2^28`)
+            // with per-layer noise failure probability strictly `< STREAM_FAIL_LOG2_MAX` (`-64.0`).
+            let max_entries = 256usize * 248_320;
+            let (db_max, msg_max, noise_max) =
+                p.window(127, 17_408 * 127 * 127, max_entries).expect("max production window");
+            assert!(
+                db_max <= STREAM_PROTH_MAX_DELTA_BITS && Q_STREAM % (1u64 << db_max) == 1,
+                "{} max-layer delta_bits={db_max} exceeds Proth ceiling",
+                profile.name()
+            );
+            assert!(
+                (noise_max as u128) < (1u128 << (db_max - 1)) && msg_max > (1 << 24),
+                "{} max-layer noise_max={noise_max} msg_max={msg_max}",
+                profile.name()
+            );
         }
+        assert_eq!(StreamReinsPireProfile::Everyday80.params().cbd_eta(), 512);
+        assert_eq!(StreamReinsPireProfile::Standard128.params().cbd_eta(), 256);
+        assert!(StreamReinsPireProfile::Everyday80.security().quantum_bits >= 80.0);
+        assert!(StreamReinsPireProfile::Standard128.security().quantum_bits >= 128.0);
     }
 
     #[test]
@@ -6134,6 +6177,7 @@ mod tests {
             "STREAM_DEFAULT_Z_BITS = 8;".to_string(),
             "STREAM_DEFAULT_ELL = 8;".to_string(),
             format!("STREAM_CBD_ETA_CONST = {STREAM_CBD_ETA};"),
+            format!("STREAM_CBD_ETA_STD128_CONST = {STREAM_CBD_ETA_STD128};"),
             format!("STREAM_SKETCH_TAU_CONST = {STREAM_SKETCH_TAU};"),
             format!("STREAM_Y_CHUNK_CONST = {Y_CHUNK};"),
             "\"dark-pouw/stream-reinspire/a-block/v1\"".to_string(),

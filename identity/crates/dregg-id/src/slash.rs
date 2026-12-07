@@ -47,6 +47,26 @@ impl FraudKind {
             _ => Err(IdError::InvalidFraudKind),
         }
     }
+
+    /// Whether two conflicting signed statements of this kind for one
+    /// `(kind, epoch, session_id, round_or_step, accused_operator)` slot form a self-proving
+    /// equivocation fault.
+    ///
+    /// Request-response / per-reply commitment kinds (`CorruptDropletStrip`, `CorruptQuorumShard`)
+    /// and per-receipt accusation kinds (`FalseAccusation`) are excluded so stateless or
+    /// multi-query RPC signers can never be tricked into self-proving equivocation; only
+    /// slot-unique protocol kinds (`Equivocation`, `OffCodewordShare`, `ForgedKingRoot`,
+    /// `CorruptStreamColumn`) are eligible.
+    #[inline]
+    pub const fn allows_equivocation(self) -> bool {
+        matches!(
+            self,
+            Self::Equivocation
+                | Self::OffCodewordShare
+                | Self::ForgedKingRoot
+                | Self::CorruptStreamColumn
+        )
+    }
 }
 
 /// Canonical fixed-size fraud statement signed under context [`SIGN_CONTEXT`] (`b"DRGSLSH1"`).
@@ -160,12 +180,16 @@ pub fn verify_signed_statement(
     pk.verify_ctx_strict(SIGN_CONTEXT, &encoded, sig)
 }
 
-/// Structural equivocation check (no signatures): `stmt_a` and `stmt_b` must agree on
-/// `(kind, epoch, session_id, round_or_step, accused_operator)` and differ on `payload_digest`.
+/// Structural equivocation check (no signatures): `stmt_a` and `stmt_b` must carry an
+/// equivocation-eligible [`FraudKind`] ([`FraudKind::allows_equivocation`]), agree on
+/// `(kind, epoch, session_id, round_or_step, accused_operator)`, and differ on `payload_digest`.
 pub fn check_equivocation_pair(
     stmt_a: &FraudStatement,
     stmt_b: &FraudStatement,
 ) -> Result<(), IdError> {
+    if !stmt_a.kind.allows_equivocation() {
+        return Err(IdError::InvalidFraudKind);
+    }
     if stmt_a.kind != stmt_b.kind
         || stmt_a.epoch != stmt_b.epoch
         || stmt_a.session_id != stmt_b.session_id
@@ -472,5 +496,65 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn equivocation_rejects_stateless_rpc_and_accusation_kinds() {
+        let sk = Ed448SigningKey::from_seed([0x44; 57]);
+        let pk = sk.verifying_key();
+        let pq_root = [0x55; 32];
+        let op = OperatorId::derive(&pk, &pq_root);
+
+        for forbidden in [
+            FraudKind::CorruptDropletStrip,
+            FraudKind::CorruptQuorumShard,
+            FraudKind::FalseAccusation,
+        ] {
+            assert!(!forbidden.allows_equivocation());
+            let a = FraudStatement {
+                kind: forbidden,
+                epoch: 3,
+                session_id: [0x11; 32],
+                round_or_step: 9,
+                accused_operator: op,
+                payload_digest: [0xaa; 32],
+            };
+            let b = FraudStatement {
+                payload_digest: [0xbb; 32],
+                ..a
+            };
+            let sa = a.sign(&sk);
+            let sb = b.sign(&sk);
+            assert_eq!(check_equivocation_pair(&a, &b), Err(IdError::InvalidFraudKind));
+            assert_eq!(
+                verify_equivocation(&pk, &pq_root, &a, &sa, &b, &sb),
+                Err(IdError::InvalidFraudKind)
+            );
+        }
+
+        for allowed in [
+            FraudKind::Equivocation,
+            FraudKind::OffCodewordShare,
+            FraudKind::ForgedKingRoot,
+            FraudKind::CorruptStreamColumn,
+        ] {
+            assert!(allowed.allows_equivocation());
+            let a = FraudStatement {
+                kind: allowed,
+                epoch: 3,
+                session_id: [0x22; 32],
+                round_or_step: 9,
+                accused_operator: op,
+                payload_digest: [0xaa; 32],
+            };
+            let b = FraudStatement {
+                payload_digest: [0xbb; 32],
+                ..a
+            };
+            let sa = a.sign(&sk);
+            let sb = b.sign(&sk);
+            assert_eq!(check_equivocation_pair(&a, &b), Ok(()));
+            assert_eq!(verify_equivocation(&pk, &pq_root, &a, &sa, &b, &sb), Ok(()));
+        }
     }
 }
