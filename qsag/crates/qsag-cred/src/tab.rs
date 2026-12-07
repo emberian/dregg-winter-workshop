@@ -262,6 +262,14 @@ pub enum TabError {
     EquivocationEvidenceInvalid,
     /// Canonical binary wire encoding is malformed, truncated, has trailing bytes, or violates invariants.
     MalformedWire,
+    /// A local silo spend would exceed the silo's slice cap.
+    SiloSliceExceeded,
+    /// No open slice for this silo in the partitioned counter book.
+    UnknownSilo,
+    /// The silo already holds (or held) a slice of this book.
+    DuplicateSilo,
+    /// A silo settlement claims more than the slice cap.
+    SettlementExceedsCap,
 }
 
 impl fmt::Display for TabError {
@@ -4331,6 +4339,209 @@ fn decode_escrow_body(r: &mut WireReader<'_>, depth: u8) -> Result<TabEscrowStat
 }
 
 // ============================================================================
+// Partitioned Bounded Counters: Tier 0 by Partition
+// ============================================================================
+
+/// 32-byte identifier of a silo holding a slice of a [`PartitionedCounterBook`].
+pub type SiloId = [u8; 32];
+
+/// One silo's bounded counter over a slice of a partitioned escrow.
+///
+/// [`Self::spend_local_silo`] reads and writes this counter only: no parent remainder, no other
+/// silo, no registration round-trip. Its cap was taken out of the parent's unallocated budget
+/// when the slice was split, so every silo spending up to its own cap keeps the sum of spends
+/// within the parent budget whatever the other silos do (Lean
+/// `Qsag.Cred.BoundedCounterSplit.Book.byzantine_payout_le_budget`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiloCounter {
+    parent_id: TabId,
+    silo_id: SiloId,
+    cap: u64,
+    spent: u64,
+}
+
+impl SiloCounter {
+    #[inline]
+    pub fn parent_id(&self) -> TabId {
+        self.parent_id
+    }
+
+    #[inline]
+    pub fn silo_id(&self) -> SiloId {
+        self.silo_id
+    }
+
+    #[inline]
+    pub fn cap(&self) -> u64 {
+        self.cap
+    }
+
+    #[inline]
+    pub fn spent(&self) -> u64 {
+        self.spent
+    }
+
+    #[inline]
+    pub fn remaining(&self) -> u64 {
+        self.cap - self.spent
+    }
+
+    /// Spend `delta` against this slice (Lean `Slice.spendLocal`); refused unless
+    /// `spent + delta <= cap`. Returns the slice's remaining allowance.
+    pub fn spend_local_silo(&mut self, delta: u64) -> Result<u64, TabError> {
+        let next = self.spent.checked_add(delta).ok_or(TabError::SiloSliceExceeded)?;
+        if next > self.cap {
+            return Err(TabError::SiloSliceExceeded);
+        }
+        self.spent = next;
+        Ok(self.remaining())
+    }
+}
+
+/// A slice as the parent book records it (Lean `Slice.live` / `Slice.closed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiloSlice {
+    Live { cap: u64 },
+    Closed { cap: u64, settled_spent: u64 },
+}
+
+/// The parent side of an escrow budget partitioned into silo slices (Lean
+/// `Qsag.Cred.BoundedCounterSplit.Book`).
+///
+/// Invariant ([`Self::check_invariants`]): `remaining_parent + Σ live caps + Σ settled spends
+/// = budget`. [`Self::split_silo_counters`] carves slices out of `remaining_parent`;
+/// [`Self::reclaim_silo_slice`] closes one, settling `settled_spent <= cap` and returning exactly
+/// `cap - settled_spent`. A silo id is never reissued, so a closed slice cannot be reopened.
+///
+/// The book partitions one budget it alone controls, for example the budget of a registered
+/// sub-tab ([`TabEscrowState::register_sub_tab`]), whose own unspent remainder returns to its
+/// parent through [`TabEscrowState::reclaim_sub_tab`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionedCounterBook {
+    parent_id: TabId,
+    budget: u64,
+    remaining_parent: u64,
+    slices: BTreeMap<SiloId, SiloSlice>,
+}
+
+impl PartitionedCounterBook {
+    /// A book over `budget`, nothing split yet.
+    pub fn new(parent_id: TabId, budget: u64) -> Self {
+        Self { parent_id, budget, remaining_parent: budget, slices: BTreeMap::new() }
+    }
+
+    #[inline]
+    pub fn parent_id(&self) -> TabId {
+        self.parent_id
+    }
+
+    #[inline]
+    pub fn budget(&self) -> u64 {
+        self.budget
+    }
+
+    /// Unallocated parent budget.
+    #[inline]
+    pub fn remaining_parent(&self) -> u64 {
+        self.remaining_parent
+    }
+
+    pub fn slice(&self, silo_id: &SiloId) -> Option<SiloSlice> {
+        self.slices.get(silo_id).copied()
+    }
+
+    /// Split fresh slices `(silo_id, cap)` out of the unallocated budget, all or nothing
+    /// (Lean `Book.splitMany`). Caps are positive, silo ids distinct and never used before, and
+    /// `Σ cap <= remaining_parent`.
+    pub fn split_silo_counters(&mut self, requests: &[(SiloId, u64)]) -> Result<Vec<SiloCounter>, TabError> {
+        let mut total = 0u64;
+        let mut seen = BTreeSet::new();
+        for (silo_id, cap) in requests {
+            if *cap == 0 {
+                return Err(TabError::InvalidScope);
+            }
+            if self.slices.contains_key(silo_id) || !seen.insert(*silo_id) {
+                return Err(TabError::DuplicateSilo);
+            }
+            total = total.checked_add(*cap).ok_or(TabError::BudgetOverflow)?;
+        }
+        if total > self.remaining_parent {
+            return Err(TabError::InsufficientBudget);
+        }
+        self.remaining_parent -= total;
+        Ok(requests
+            .iter()
+            .map(|&(silo_id, cap)| {
+                self.slices.insert(silo_id, SiloSlice::Live { cap });
+                SiloCounter { parent_id: self.parent_id, silo_id, cap, spent: 0 }
+            })
+            .collect())
+    }
+
+    /// Close `silo_id`'s live slice, settling `settled_spent` (its final counter, cooperative or
+    /// adjudicated after expiry) and returning `cap - settled_spent` to the parent (Lean
+    /// `Book.reclaim`). A settlement above the cap is refused, so a lying silo is paid at most its
+    /// cap. Returns the amount returned.
+    pub fn reclaim_silo_slice(&mut self, silo_id: &SiloId, settled_spent: u64) -> Result<u64, TabError> {
+        let slice = self.slices.get_mut(silo_id).ok_or(TabError::UnknownSilo)?;
+        let SiloSlice::Live { cap } = *slice else {
+            return Err(TabError::UnknownSilo);
+        };
+        if settled_spent > cap {
+            return Err(TabError::SettlementExceedsCap);
+        }
+        let returned = cap - settled_spent;
+        *slice = SiloSlice::Closed { cap, settled_spent };
+        self.remaining_parent += returned;
+        Ok(returned)
+    }
+
+    /// Settled spend of closed slices.
+    pub fn settled_spent(&self) -> u64 {
+        self.slices
+            .values()
+            .map(|s| match s {
+                SiloSlice::Live { .. } => 0,
+                SiloSlice::Closed { settled_spent, .. } => *settled_spent,
+            })
+            .sum()
+    }
+
+    /// Caps of live slices.
+    pub fn outstanding(&self) -> u64 {
+        self.slices
+            .values()
+            .map(|s| match s {
+                SiloSlice::Live { cap } => *cap,
+                SiloSlice::Closed { .. } => 0,
+            })
+            .sum()
+    }
+
+    /// Check `remaining_parent + outstanding + settled_spent = budget` and every closed slice
+    /// within its cap.
+    pub fn check_invariants(&self) -> Result<(), TabError> {
+        let mut committed = 0u64;
+        for s in self.slices.values() {
+            let c = match *s {
+                SiloSlice::Live { cap } => cap,
+                SiloSlice::Closed { cap, settled_spent } => {
+                    if settled_spent > cap {
+                        return Err(TabError::SettlementExceedsCap);
+                    }
+                    settled_spent
+                }
+            };
+            committed = committed.checked_add(c).ok_or(TabError::BudgetOverflow)?;
+        }
+        if self.remaining_parent.checked_add(committed) != Some(self.budget) {
+            return Err(TabError::BudgetOverflow);
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
 // Unit & Adversarial Test Suite
 // ============================================================================
 
@@ -5234,5 +5445,53 @@ mod tests {
             }
             assert_eq!(TabEscrowState::from_wire(&forged_claim.to_wire()), Err(TabError::InvalidPaywordPreimage));
         }
+    }
+
+    fn silo(n: u8) -> SiloId {
+        [n; 32]
+    }
+
+    #[test]
+    fn partitioned_counters_spend_locally_and_never_overspend() {
+        let mut book = PartitionedCounterBook::new([9; 32], 1_000);
+        let mut counters = book.split_silo_counters(&[(silo(1), 400), (silo(2), 350), (silo(3), 200)]).unwrap();
+        assert_eq!(book.remaining_parent(), 50);
+        book.check_invariants().unwrap();
+
+        // Local spends: no book access at all.
+        assert_eq!(counters[0].spend_local_silo(150), Ok(250));
+        assert_eq!(counters[1].spend_local_silo(350), Ok(0));
+        assert_eq!(counters[1].spend_local_silo(1), Err(TabError::SiloSliceExceeded));
+        assert_eq!(counters[2].spend_local_silo(u64::MAX), Err(TabError::SiloSliceExceeded));
+        assert_eq!(counters[0].spent() + counters[1].spent() + counters[2].spent(), 500);
+
+        // Exact sub-slice reclaim.
+        assert_eq!(book.reclaim_silo_slice(&silo(1), counters[0].spent()), Ok(250));
+        assert_eq!(book.remaining_parent(), 300);
+        assert_eq!(book.reclaim_silo_slice(&silo(1), 0), Err(TabError::UnknownSilo));
+        book.check_invariants().unwrap();
+
+        // A Byzantine silo claiming past its cap is refused; settled at most its cap.
+        assert_eq!(book.reclaim_silo_slice(&silo(3), 201), Err(TabError::SettlementExceedsCap));
+        assert_eq!(book.reclaim_silo_slice(&silo(3), 200), Ok(0));
+        assert!(book.settled_spent() + book.outstanding() + book.remaining_parent() == book.budget());
+        book.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn partitioned_split_is_all_or_nothing_and_ids_are_never_reissued() {
+        let mut book = PartitionedCounterBook::new([9; 32], 100);
+        assert_eq!(
+            book.split_silo_counters(&[(silo(1), 60), (silo(2), 41)]),
+            Err(TabError::InsufficientBudget)
+        );
+        assert_eq!(book.remaining_parent(), 100);
+        assert_eq!(book.split_silo_counters(&[(silo(1), 10), (silo(1), 10)]), Err(TabError::DuplicateSilo));
+        assert_eq!(book.split_silo_counters(&[(silo(1), 0)]), Err(TabError::InvalidScope));
+        book.split_silo_counters(&[(silo(1), 60)]).unwrap();
+        book.reclaim_silo_slice(&silo(1), 5).unwrap();
+        assert_eq!(book.split_silo_counters(&[(silo(1), 10)]), Err(TabError::DuplicateSilo));
+        assert_eq!(book.remaining_parent(), 95);
+        book.check_invariants().unwrap();
     }
 }
