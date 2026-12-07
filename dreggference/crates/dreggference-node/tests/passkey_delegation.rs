@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The worker's passkey pin against real unlinkable channel-scoped `DRGDEL02` bundles.
 
-use dreggference_node::chat_pipeline::DelegationPolicy;
-use dreggference_node::passkey::{verify_delegation, PasskeyPin, PinnedPasskey};
+use dreggference_node::passkey::{verify_delegation, DelegationPolicy, PasskeyPin, PinnedPasskey};
 use panzk_passkey::delegation::{ChannelDelegationScope, DelegationBundle};
 
 mod passkey_fixture;

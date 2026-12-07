@@ -60,6 +60,7 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
             fee_per_prompt: 3_000,
             rpc_url: None,
             cheat_cell: None,
+            ed448_signer: None,
         },
     )
     .unwrap();

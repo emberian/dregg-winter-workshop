@@ -15,7 +15,13 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use panzk_passkey::delegation::DelegationBundle;
 use panzk_passkey::zk_passkey::PasskeyProfile;
 
-use crate::chat_pipeline::DelegationPolicy;
+/// Decides whether a presented delegation bundle authorizes a channel key.
+pub trait DelegationPolicy: Send + Sync {
+    /// Returns the delegated channel public key, or why the bundle is refused.
+    fn authorize(&self, bundle: &[u8]) -> Result<[u8; 32], String>;
+    /// Whether this channel key is currently delegated.
+    fn admits(&self, pk_chan: &[u8; 32]) -> bool;
+}
 
 /// What the worker pins about the credential.
 #[derive(Clone, Debug)]
