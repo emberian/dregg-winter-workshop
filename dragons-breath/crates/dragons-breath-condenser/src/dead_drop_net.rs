@@ -12,8 +12,6 @@
 //! | `GET /hint-rlwe[?epoch=E]` | | compact 58-bit `StreamReinsPIRe-PIR` `(A_1, A_2)` hint (`~29 KiB` for `4 KiB` slots) |
 //! | `POST /pir-rlwe` | `epoch_le8 \|\| ksk_len_le4 \|\| KskUpload \|\| StreamQuery` | digest (32) + 58-bit packed `b*` |
 //! | `POST /pir-xor[?epoch=E]` | selection bit-vector | board digest (32) + XOR of selected slots |
-//! | `GET /hint` | | legacy SimplePIR hint (tiny boards `slot_bytes < 1024` only) |
-//! | `POST /pir-lwe` | `filled_le8 \|\| n_slots u32` | legacy SimplePIR answer (`slot_bytes < 1024` only) |
 //!
 //! ## Transport Anonymity & Reaction-Attack Closure
 //! Raw TCP reveals client IP, pickup timing, and retry behavior. Wrapping posts and pickups inside
@@ -49,13 +47,11 @@ use dregg_onion::stamps::{
     BlindStamp, RelayStampVerifier, StampError, StampTier, BLIND_STAMP_WIRE_BYTES,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::dead_drop::{
     dpf_answer, dpf_answer_batch, dpf_gen, open_slot, stream_pir_seed, xor_answer, xor_query,
-    xor_reconstruct, Board, DeadDropError, DpfKey, EpochBoardManager, FrozenEpochBoard, LweHint,
-    LweParams, LwePirClient, LwePirServer, LweQuery, Receipt, StreamReinsPirePirClient,
-    StreamReinsPirePirServer, StreamRlweHint, XorQuery, LWE_DIM, SIMPLE_PIR_MAX_SLOT_BYTES,
+    xor_reconstruct, Board, DeadDropError, DpfKey, EpochBoardManager, FrozenEpochBoard, Receipt,
+    StreamReinsPirePirClient, StreamReinsPirePirServer, StreamRlweHint, XorQuery,
 };
 use crate::wire::os_random;
 
@@ -108,16 +104,6 @@ impl From<StampError> for DropError {
     }
 }
 
-/// The public matrix seed for legacy single-server SimplePIR pickup (tiny `< 1 KiB` boards only).
-pub fn lwe_a_seed(epoch: u64, n_slots: usize, slot_bytes: usize) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"DRAGONSBREATH/DEADDROP/LWE-A-SEED/v1");
-    h.update(epoch.to_le_bytes());
-    h.update((n_slots as u64).to_le_bytes());
-    h.update((slot_bytes as u64).to_le_bytes());
-    h.finalize().into()
-}
-
 fn hex_digest(d: &[u8; 32]) -> String {
     d.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -143,14 +129,6 @@ fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
 }
 
 #[inline]
-fn read_array_32(buf: &[u8], off: usize) -> Option<[u8; 32]> {
-    let s = buf.get(off..off.checked_add(32)?)?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(s);
-    Some(out)
-}
-
-#[inline]
 fn lock_board<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, DeadDropError> {
     m.lock()
         .map_err(|_| DeadDropError::BadParams("internal replica lock poisoned"))
@@ -159,13 +137,6 @@ fn lock_board<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, DeadDropE
 // ---------------------------------------------------------------------------------------------
 // Server (Immutable Epoch Rollover + Batched L2-Tiled DPF-XOR + StreamReinsPIRe-PIR)
 // ---------------------------------------------------------------------------------------------
-
-struct Snapshot {
-    epoch: u64,
-    filled: usize,
-    pir: LwePirServer,
-    hint: Vec<u8>,
-}
 
 struct CachedRlwe {
     filled: usize,
@@ -177,8 +148,6 @@ struct CachedRlwe {
 /// while `epoch E` accepts `/post`s without ever rebuilding frozen hints or triggering `409`).
 pub struct Replica {
     manager: Mutex<EpochBoardManager>,
-    /// Legacy SimplePIR cache for tiny `< 1 KiB` boards only.
-    snapshot: Mutex<Option<Arc<Snapshot>>>,
     /// Immutable frozen-epoch `StreamReinsPIRe-PIR` servers keyed by epoch (built at most once!).
     rlwe_frozen: Mutex<BTreeMap<u64, Arc<CachedRlwe>>>,
     /// Serializes cold-miss frozen RLWE precomputation so concurrent `/hint-rlwe` or `/pir-rlwe`
@@ -189,7 +158,7 @@ pub struct Replica {
     rlwe_params: StreamParams,
     /// Cap on precomputed unrolled NTT blocks per `StreamReinsPirePirServer` (`usize::MAX` = all).
     rlwe_max_precomputed_blocks: usize,
-    /// Every PIR query as received: `kind` (1 XOR, 2 LWE, 3 DPF, 4 RLWE), `u32` length, bytes.
+    /// Every PIR query as received: `kind` (1 XOR, 3 DPF, 4 RLWE), `u32` length, bytes.
     query_log: Option<Mutex<File>>,
 }
 
@@ -221,7 +190,6 @@ impl Replica {
     ) -> Replica {
         Replica {
             manager: Mutex::new(EpochBoardManager::new(board)),
-            snapshot: Mutex::new(None),
             rlwe_frozen: Mutex::new(BTreeMap::new()),
             rlwe_frozen_build: Mutex::new(()),
             rlwe_active: Mutex::new(None),
@@ -400,36 +368,6 @@ impl Replica {
         f.lock()
             .map_err(|_| io::Error::other("query log lock poisoned"))?
             .write_all(&rec)
-    }
-
-    /// Legacy SimplePIR snapshot for tiny `< 1 KiB` boards only.
-    fn snapshot(&self) -> Result<Arc<Snapshot>, DeadDropError> {
-        let mut cache = lock_board(&self.snapshot)?;
-        let board = lock_board(&self.manager)?.active().clone();
-        if board.slot_bytes() >= SIMPLE_PIR_MAX_SLOT_BYTES {
-            return Err(DeadDropError::BadParams(
-                "SimplePIR disabled for slot_bytes >= 1024; use /hint-rlwe + /pir-rlwe or /pir-dpf",
-            ));
-        }
-        if let Some(s) = cache.as_ref() {
-            if s.epoch == board.epoch() && s.filled == board.filled() {
-                return Ok(s.clone());
-            }
-        }
-        let seed = lwe_a_seed(board.epoch(), board.n_slots(), board.slot_bytes());
-        let (pir, h) = LwePirServer::new(&board, seed, LWE_DIM)?;
-        let mut hint = (board.filled() as u64).to_le_bytes().to_vec();
-        hint.extend_from_slice(&(h.params.lwe_dim as u64).to_le_bytes());
-        hint.extend_from_slice(&h.a_seed);
-        h.h.iter().for_each(|v| hint.extend_from_slice(&v.to_le_bytes()));
-        let s = Arc::new(Snapshot {
-            epoch: board.epoch(),
-            filled: board.filled(),
-            pir,
-            hint,
-        });
-        *cache = Some(s.clone());
-        Ok(s)
     }
 
     fn parse_epoch_query(path: &str) -> (&str, Option<u64>) {
@@ -612,40 +550,6 @@ impl Replica {
                 let query_bytes = &body[12 + ksk_len..];
                 match self.rlwe_answer_direct(epoch, ksk_bytes, query_bytes) {
                     Ok((digest, packed_b_star)) => ok([&digest[..], &packed_b_star].concat()),
-                    Err(e) => fail(400, e),
-                }
-            }
-            ("GET", "/hint") => match self.snapshot() {
-                Ok(s) => ok(s.hint.clone()),
-                Err(e @ DeadDropError::BadParams(_)) => fail(400, e),
-                Err(e) => fail(500, e),
-            },
-            ("POST", "/pir-lwe") => {
-                let Some(client_filled) = read_u64_le(body, 0) else {
-                    return fail(400, "malformed query");
-                };
-                if (body.len() - 8) % 4 != 0 {
-                    return fail(400, "malformed query");
-                }
-                if let Err(e) = self.log(2, &body[8..]) {
-                    return fail(500, e);
-                }
-                let s = match self.snapshot() {
-                    Ok(s) => s,
-                    Err(e @ DeadDropError::BadParams(_)) => return fail(400, e),
-                    Err(e) => return fail(500, e),
-                };
-                if client_filled != s.filled as u64 {
-                    return fail(409, "the board changed since the hint was fetched");
-                }
-                let q = LweQuery(
-                    body[8..]
-                        .chunks_exact(4)
-                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect(),
-                );
-                match s.pir.answer(&q) {
-                    Ok(a) => ok(a.iter().flat_map(|v| v.to_le_bytes()).collect()),
                     Err(e) => fail(400, e),
                 }
             }
@@ -1021,39 +925,6 @@ pub fn pickup_rlwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) ->
     }
     let raw = client.recover(&state, &b_star)?;
     Ok(open_slot(&raw, receipt)?)
-}
-
-/// Legacy single-server SimplePIR over TCP (tiny `< 1 KiB` boards only; use [`pickup_rlwe_tcp`]
-/// for `slot_bytes >= 1024`).
-pub fn pickup_lwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DropError> {
-    let (ep, n_slots, slot_bytes) = shape_for(replica, receipt)?;
-    let params = LweParams::standard(n_slots, slot_bytes)?;
-    let raw = request(replica, "GET", "/hint", &[])?;
-    if raw.len() != 48 + params.hint_bytes() {
-        return Err(DropError::Protocol("hint has the wrong length"));
-    }
-    let a_seed = read_array_32(&raw, 16).ok_or(DropError::Protocol("hint has the wrong length"))?;
-    let lwe_dim = read_u64_le(&raw, 8).ok_or(DropError::Protocol("hint has the wrong length"))?;
-    if lwe_dim != params.lwe_dim as u64 || a_seed != lwe_a_seed(ep, n_slots, slot_bytes) {
-        return Err(DropError::Protocol("server proposed parameters other than the standard ones"));
-    }
-    let h = raw[48..]
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let client = LwePirClient::new(LweHint { params, a_seed, h });
-    let (q, state) = client.query(receipt.slot, rng)?;
-    let mut body = raw[..8].to_vec();
-    q.0.iter().for_each(|v| body.extend_from_slice(&v.to_le_bytes()));
-    let a = request(replica, "POST", "/pir-lwe", &body)?;
-    if a.len() != params.answer_bytes() {
-        return Err(DropError::Protocol("answer has the wrong length"));
-    }
-    let ans: Vec<u32> = a
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    Ok(open_slot(&client.recover(&state, &ans)?, receipt)?)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1600,9 +1471,10 @@ mod tests {
         let roll = rollover_replicated(replicas).unwrap();
         assert_eq!((roll.frozen_epoch, roll.active_epoch, roll.filled), (10, 11, 20));
 
-        // Legacy SimplePIR MUST refuse 4 KiB boards (preventing 16 MiB hint blowup).
+        // Legacy /hint and /pir-lwe routes are permanently removed (404).
         let mut rng = os_rng();
-        assert!(pickup_lwe_tcp(addr0, &tickets[0].receipt, &mut rng).is_err());
+        assert!(matches!(request(addr0, "GET", "/hint", &[]), Err(DropError::Http { status: 404, .. })));
+        assert!(matches!(request(addr0, "POST", "/pir-lwe", &[]), Err(DropError::Http { status: 404, .. })));
 
         // Simultaneously flood active epoch 11 with new /post requests while picking up epoch 10
         // via /pir-dpf, /pir-dpf-batch, and /pir-rlwe -> ZERO 409 Conflict races!
