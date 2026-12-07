@@ -239,6 +239,9 @@ public import Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.DkgAndSigning
 public import Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.Ext6RabinField
 public import Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.ShamirAndSeedExpansion
 
+-- Qsag/Cred
+public import Qsag.Cred.TabAllowance
+
 -- Qsag/Custody
 public import Qsag.Custody.CommitteeHandoffAndDealerlessDkg
 public import Qsag.Custody.CustodySuiteFull
