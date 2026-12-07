@@ -3,7 +3,7 @@
 use crate::field::{EXT3_BYTES, Ext3};
 use crate::keccak::{Digest, Keccak256Oracle};
 
-const DOMAIN_INIT: &[u8] = b"DSIG.SOLANA.KECCAK.SLAB.v1";
+const DOMAIN_INIT: &[u8] = b"DSIG.SOLANA.KECCAK.SLAB.v2";
 
 /// Compact 36-byte serializable Fiat–Shamir transcript state (persisted in Stage PDA between cranks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

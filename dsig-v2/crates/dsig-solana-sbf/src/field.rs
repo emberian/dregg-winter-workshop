@@ -1,14 +1,62 @@
-//! Zero-alloc `#![no_std]` binary extension tower `GF(2^64) ⊂ GF(2^192)` tuned for Solana `SBPFv3`.
+//! Zero-alloc `#![no_std]` Wiedemann / Binius binary tower `GF(2^16) ⊂ GF(2^64) ⊂ GF(2^192)`
+//! backed by static `.rodata` pre-shifted zero-sentinel `LOG16` / `EXP16` tables tuned for
+//! branchless, modulo-free `SBPFv3` execution.
 //!
-//! * Base field: `GF(2^64) = GF(2)[X] / (X^64 + X^4 + X^3 + X + 1)` (`u64`, `8 B`).
-//! * Challenge field: `Ext3 = GF(2^64)[Y] / (Y^3 + Y + 1)` (`[u64; 3]`, `24 B`, `|Ext3| = 2^192`).
-//!   Because `Y^3 + Y + 1` is irreducible over `GF(2)` and `gcd(3, 64) = 1`, it remains irreducible
-//!   over `GF(2^64)`.
-//! * Carryless multiplication on SBF eBPF uses `clmul_imul` (4-bit-spaced 32×32→64 integer-multiply
-//!   decomposition + 3-product Karatsuba): pure 64-bit register ALU instructions (no `PCLMULQDQ`,
-//!   zero stack tables, zero memory spills!).
+//! * Tower hierarchy:
+//!   * `T_0 = F_2`
+//!   * `T_1 = T_0[X_0] / (X_0^2 + X_0 + 1)`
+//!   * `T_2 = T_1[X_1] / (X_1^2 + X_0 X_1 + 1)`
+//!   * `T_3 = T_2[X_2] / (X_2^2 + X_1 X_2 + 1)`
+//!   * `T_4 = T_3[X_3] / (X_3^2 + X_2 X_3 + 1)` (`u16`, `g = 0x0555` with `g^255 == X_3`)
+//!   * `T_5 = T_4[X_4] / (X_4^2 + X_3 X_4 + 1)` (`u32`, 3-mul Karatsuba over `T_4`)
+//!   * `T_6 = T_5[X_5] / (X_5^2 + X_4 X_5 + 1)` (`u64`, 3-mul Karatsuba over `T_5` = 9 `T_4` muls)
+//!   * `Ext3 = T_6[Y] / (Y^3 + Y + 1)` (`[u64; 3]`, `24 B`, `|Ext3| = 2^192`; irreducible since `gcd(3, 64) = 1`).
+//! * Every `T_4` multiply compiles to ~9 `SBPFv3` instructions (0 branches, 0 `mod 65535`, 0 `nz`
+//!   masks), and `* X_3` / `* X_3^2` compile to single immediate-offset `ldxh [r + 510]` /
+//!   `ldxh [r + 1020]` loads!
 
 use core::ops::{Add, AddAssign, BitXor, BitXorAssign, Mul, MulAssign};
+
+include!(concat!(env!("OUT_DIR"), "/gf16_meta.rs"));
+
+const LOG16_BYTE_LEN: usize = 65536 * 4;
+
+#[repr(C, align(4))]
+struct AlignedTables {
+    log: [u8; LOG16_BYTE_LEN],
+    exp: [u8; EXP16_LEN * 2],
+}
+
+static TABLES: AlignedTables = AlignedTables {
+    log: *include_bytes!(concat!(env!("OUT_DIR"), "/log16.bin")),
+    exp: *include_bytes!(concat!(env!("OUT_DIR"), "/exp16.bin")),
+};
+
+#[inline(always)]
+pub fn log16_table() -> &'static [u32; 65536] {
+    // SAFETY: `TABLES.log` is `align(4)` and exact size `65536 * 4` bytes in little-endian layout.
+    unsafe { &*(TABLES.log.as_ptr() as *const [u32; 65536]) }
+}
+
+/// Static `.rodata` anti-log table for `T_4 = GF(2^16)` (`0..ZERO_LOG_IDX` cyclic `g^i`,
+/// `ZERO_LOG_IDX..EXP16_LEN` zero sentinel zone).
+#[inline(always)]
+pub fn exp16_table() -> &'static [u16; EXP16_LEN] {
+    // SAFETY: `TABLES.exp` is `align(2)` and exact size `EXP16_LEN * 2` bytes in little-endian layout.
+    unsafe { &*(TABLES.exp.as_ptr() as *const [u16; EXP16_LEN]) }
+}
+
+#[inline(always)]
+fn log_byte_off(a: u16) -> usize {
+    // SAFETY: `a` is `u16` (`0..=65535`), strictly in bounds of `TABLES.log` (`65536` `u32`s).
+    unsafe { *(TABLES.log.as_ptr() as *const u32).add(a as usize) as usize }
+}
+
+#[inline(always)]
+fn exp_at_byte(byte_off: usize) -> u16 {
+    // SAFETY: callers only pass even byte offsets `<= 2 * (EXP16_LEN - 1)` into `TABLES.exp`.
+    unsafe { *(TABLES.exp.as_ptr().add(byte_off) as *const u16) }
+}
 
 /// Encoded byte width of an [`Ext3`] element (`3 * 8 = 24` bytes).
 pub const EXT3_BYTES: usize = 24;
@@ -16,127 +64,408 @@ pub const EXT3_BYTES: usize = 24;
 /// Bit width of [`Ext3`] (`192` bits).
 pub const EXT3_BITS: usize = 192;
 
-/// Low 64 bits of `X^64 + X^4 + X^3 + X + 1`.
-pub const MOD_POLY_LOW: u64 = 0x1b;
+/// Exact branchless `T_4 = GF(2^16)` multiplication (0 branches, 0 modulo, 0 `nz` mask).
+#[inline(always)]
+pub fn gf16_mul(a: u16, b: u16) -> u16 {
+    exp_at_byte(log_byte_off(a) + log_byte_off(b))
+}
 
-/// Carryless `32 × 32 -> 64`-bit product using native 64-bit integer `mul` (operands split mod 4
-/// so each partial sum accumulates at most 8 bits and carries never cross mod-4 boundaries).
+/// Exact branchless `a * X_3` in `T_4` (`X_3 = 0x0100`, `LOG_X3_BYTES = 510`).
+#[inline(always)]
+pub fn gf16_mul_x3(a: u16) -> u16 {
+    exp_at_byte(log_byte_off(a) + LOG_X3_BYTES)
+}
+
+/// Exact branchless `a^2` in `T_4`.
+#[inline(always)]
+pub fn gf16_square(a: u16) -> u16 {
+    exp_at_byte(log_byte_off(a) << 1)
+}
+
+/// Exact inverse in `T_4` (`0^-1 = 0`).
+#[inline(always)]
+pub fn gf16_inv(a: u16) -> u16 {
+    if a == 0 {
+        return 0;
+    }
+    exp_at_byte(65535 * 2 - log_byte_off(a))
+}
+
+/// `T_5 = GF(2^32)` Karatsuba multiplication over `T_4` (`#[inline(never)]`, 0 stack spills!).
 #[inline(never)]
-const fn clmul32_imul(x: u64, y: u64) -> u64 {
-    const I0: u64 = 0x1111_1111;
-    const I1: u64 = 0x2222_2222;
-    const I2: u64 = 0x4444_4444;
-    const I3: u64 = 0x8888_8888;
-    const M0: u64 = 0x1111_1111_1111_1111;
-    let z0 = ((x & I0).wrapping_mul(y & I0)
-        ^ (x & I1).wrapping_mul(y & I3)
-        ^ (x & I2).wrapping_mul(y & I2)
-        ^ (x & I3).wrapping_mul(y & I1))
-        & M0;
-    let z1 = ((x & I0).wrapping_mul(y & I1)
-        ^ (x & I1).wrapping_mul(y & I0)
-        ^ (x & I2).wrapping_mul(y & I3)
-        ^ (x & I3).wrapping_mul(y & I2))
-        & (M0 << 1);
-    let z2 = ((x & I0).wrapping_mul(y & I2)
-        ^ (x & I1).wrapping_mul(y & I1)
-        ^ (x & I2).wrapping_mul(y & I0)
-        ^ (x & I3).wrapping_mul(y & I3))
-        & (M0 << 2);
-    let z3 = ((x & I0).wrapping_mul(y & I3)
-        ^ (x & I1).wrapping_mul(y & I2)
-        ^ (x & I2).wrapping_mul(y & I1)
-        ^ (x & I3).wrapping_mul(y & I0))
-        & (M0 << 3);
-    z0 | z1 | z2 | z3
+fn gf32_mul(a: u32, b: u32) -> u32 {
+    let a0 = a as u16;
+    let a1 = (a >> 16) as u16;
+    let b0 = b as u16;
+    let b1 = (b >> 16) as u16;
+
+    let s0 = log_byte_off(a0) + log_byte_off(b0);
+    let p0 = exp_at_byte(s0);
+
+    let s1 = log_byte_off(a1) + log_byte_off(b1);
+    let p1 = exp_at_byte(s1);
+    let p1_x3 = exp_at_byte(s1 + LOG_X3_BYTES);
+
+    let sm = log_byte_off(a0 ^ a1) + log_byte_off(b0 ^ b1);
+    let pm = exp_at_byte(sm);
+
+    let lo = p0 ^ p1;
+    let hi = pm ^ lo ^ p1_x3;
+    (lo as u32) | ((hi as u32) << 16)
 }
 
-/// Carryless `64 × 64 -> (lo: u64, hi: u64)` via 3-product Karatsuba (zero `u128` overhead on SBFv3).
+/// Pre-logged `T_5 = GF(2^32)` Karatsuba multiply taking all 3 pre-logged byte offsets directly
+/// in `SBPFv3` argument registers `r1..r4` (39 instructions, zero stack spills!).
+#[inline(never)]
+fn pre_gf32_mul(l0: usize, l1: usize, lm: usize, b: u32) -> u32 {
+    let b0 = b as u16;
+    let b1 = (b >> 16) as u16;
+
+    let p0 = exp_at_byte(l0 + log_byte_off(b0));
+
+    let s1 = l1 + log_byte_off(b1);
+    let p1 = exp_at_byte(s1);
+    let p1_x3 = exp_at_byte(s1 + LOG_X3_BYTES);
+
+    let pm = exp_at_byte(lm + log_byte_off(b0 ^ b1));
+
+    let lo = p0 ^ p1;
+    let hi = pm ^ lo ^ p1_x3;
+    (lo as u32) | ((hi as u32) << 16)
+}
+
+/// `T_5 = GF(2^32)` multiplication by `X_4`: `(q0 + q1 X_4) X_4 = q1 + (q0 ^ q1 X_3) X_4`.
 #[inline(always)]
-pub const fn clmul64_pair(a: u64, b: u64) -> (u64, u64) {
-    const LO: u64 = 0xFFFF_FFFF;
-    let (a0, a1, b0, b1) = (a & LO, a >> 32, b & LO, b >> 32);
-    let lo = clmul32_imul(a0, b0);
-    let hi = clmul32_imul(a1, b1);
-    let mid = clmul32_imul(a0 ^ a1, b0 ^ b1) ^ lo ^ hi;
-    (lo ^ (mid << 32), hi ^ (mid >> 32))
+fn gf32_mul_x4(p: u32) -> u32 {
+    let q0 = p as u16;
+    let q1 = (p >> 16) as u16;
+    (q1 as u32) | (((q0 ^ gf16_mul_x3(q1)) as u32) << 16)
 }
 
-/// Carryless `64 × 64 -> 128`-bit multiplication returning `u128`.
+/// `T_5 = GF(2^32)` squaring (used by `gf64_inv`).
 #[inline(always)]
-pub const fn clmul64(a: u64, b: u64) -> u128 {
-    let (lo, hi) = clmul64_pair(a, b);
-    (lo as u128) | ((hi as u128) << 64)
+fn gf32_square(a: u32) -> u32 {
+    let a0 = a as u16;
+    let a1 = (a >> 16) as u16;
+    let s0 = exp_at_byte(log_byte_off(a0) << 1);
+    let idx1 = log_byte_off(a1) << 1;
+    let s1 = exp_at_byte(idx1);
+    let s1_x3 = exp_at_byte(idx1 + LOG_X3_BYTES);
+    ((s0 ^ s1) as u32) | ((s1_x3 as u32) << 16)
 }
 
-/// Reference 4-bit window table carryless multiply (used in cross-check tests against [`clmul64`]).
+/// `T_5 = GF(2^32)` inverse via conjugate norm over `T_4`.
 #[inline]
-pub const fn clmul64_window4(a: u64, b: u64) -> u128 {
-    let a = a as u128;
-    let mut tab = [0u128; 16];
-    tab[1] = a;
-    tab[2] = a << 1;
-    tab[3] = tab[2] ^ a;
-    tab[4] = a << 2;
-    tab[5] = tab[4] ^ a;
-    tab[6] = tab[4] ^ tab[2];
-    tab[7] = tab[6] ^ a;
-    tab[8] = a << 3;
-    let mut u = 9usize;
-    while u < 16 {
-        tab[u] = tab[8] ^ tab[u - 8];
-        u += 1;
+fn gf32_inv(a: u32) -> u32 {
+    if a == 0 {
+        return 0;
     }
-    let mut acc = 0u128;
-    let mut i = 0u32;
-    while i < 16 {
-        acc ^= tab[((b >> (4 * i)) & 15) as usize] << (4 * i);
-        i += 1;
+    let (a0, a1) = (a as u16, (a >> 16) as u16);
+    let a1_x3 = gf16_mul_x3(a1);
+    let conj0 = a0 ^ a1_x3;
+    let norm = gf16_mul(a0, conj0) ^ gf16_square(a1);
+    let norm_inv = gf16_inv(norm);
+    let r0 = gf16_mul(conj0, norm_inv);
+    let r1 = gf16_mul(a1, norm_inv);
+    (r0 as u32) | ((r1 as u32) << 16)
+}
+
+/// `T_6 = GF(2^64)` Karatsuba multiplication over `T_5` (`3` calls to `gf32_mul`).
+#[inline(never)]
+pub fn gf64_mul(a: u64, b: u64) -> u64 {
+    let (a0, a1) = (a as u32, (a >> 32) as u32);
+    let (b0, b1) = (b as u32, (b >> 32) as u32);
+    let p0 = gf32_mul(a0, b0);
+    let p1 = gf32_mul(a1, b1);
+    let pm = gf32_mul(a0 ^ a1, b0 ^ b1);
+    let lo = p0 ^ p1;
+    let hi = pm ^ lo ^ gf32_mul_x4(p1);
+    (lo as u64) | ((hi as u64) << 32)
+}
+
+/// `T_6 = GF(2^64)` squaring: 4 `LOG16` loads + 7 immediate-offset `EXP16` loads (57 insns, 0 spills!).
+#[inline(never)]
+pub fn gf64_square(a: u64) -> u64 {
+    let w0 = a as u16;
+    let w1 = (a >> 16) as u16;
+    let w2 = (a >> 32) as u16;
+    let w3 = (a >> 48) as u16;
+
+    let s0 = exp_at_byte(log_byte_off(w0) << 1);
+
+    let i1 = log_byte_off(w1) << 1;
+    let s1 = exp_at_byte(i1);
+    let s1_x3 = exp_at_byte(i1 + LOG_X3_BYTES);
+
+    let s2 = exp_at_byte(log_byte_off(w2) << 1);
+
+    let i3 = log_byte_off(w3) << 1;
+    let s3 = exp_at_byte(i3);
+    let s3_x3 = exp_at_byte(i3 + LOG_X3_BYTES);
+    let s3_x3sq = exp_at_byte(i3 + LOG_X3_SQ_BYTES);
+
+    let s23 = s2 ^ s3;
+    let lo0 = (s0 ^ s1 ^ s23) as u64;
+    let lo1 = (s1_x3 ^ s3_x3) as u64;
+    let hi0 = s3_x3 as u64;
+    let hi1 = (s23 ^ s3_x3sq) as u64;
+    lo0 | (lo1 << 16) | (hi0 << 32) | (hi1 << 48)
+}
+
+/// Exact `T_6` Frobenius `a^(2^16)` exploiting `w^(2^16) == w` for all `w in T_4 = GF(2^16)`!
+#[inline(never)]
+pub fn gf64_frob16(a: u64) -> u64 {
+    let w0 = a as u16;
+    let w1 = (a >> 16) as u16;
+    let w2 = (a >> 32) as u16;
+    let w3 = (a >> 48) as u16;
+
+    let w1_x3 = exp_at_byte(log_byte_off(w1) + LOG_X3_BYTES);
+
+    let l2 = log_byte_off(w2);
+    let w2_0 = exp_at_byte(l2 + FROB16_C5_OFFS[0]);
+    let w2_1 = exp_at_byte(l2 + FROB16_C5_OFFS[1]);
+    let w2_2 = exp_at_byte(l2 + FROB16_C5_OFFS[2]);
+    let w2_3 = exp_at_byte(l2 + FROB16_C5_OFFS[3]);
+
+    let l3 = log_byte_off(w3);
+    let w3_0 = exp_at_byte(l3 + FROB16_C45_OFFS[0]);
+    let w3_1 = exp_at_byte(l3 + FROB16_C45_OFFS[1]);
+    let w3_2 = exp_at_byte(l3 + FROB16_C45_OFFS[2]);
+    let w3_3 = exp_at_byte(l3 + FROB16_C45_OFFS[3]);
+
+    let r0 = (w0 ^ w1_x3 ^ w2_0 ^ w3_0) as u64;
+    let r1 = (w1 ^ w2_1 ^ w3_1) as u64;
+    let r2 = (w2_2 ^ w3_2) as u64;
+    let r3 = (w2_3 ^ w3_3) as u64;
+    r0 | (r1 << 16) | (r2 << 32) | (r3 << 48)
+}
+
+/// Exact `T_6` Frobenius `a^(2^32)`: `(a0 + a1 X_5)^(2^32) = (a0 ^ a1 X_4) + a1 X_5` (~10 CU!).
+#[inline(always)]
+pub fn gf64_frob32(a: u64) -> u64 {
+    let a0 = a as u32;
+    let a1 = (a >> 32) as u32;
+    ((a0 ^ gf32_mul_x4(a1)) as u64) | ((a1 as u64) << 32)
+}
+
+/// `T_6 = GF(2^64)` exact inverse via conjugate norm over `T_5`.
+#[inline(never)]
+pub fn gf64_inv(a: u64) -> u64 {
+    if a == 0 {
+        return 0;
     }
-    acc
+    let (a0, a1) = (a as u32, (a >> 32) as u32);
+    let a1_x4 = gf32_mul_x4(a1);
+    let conj0 = a0 ^ a1_x4;
+    let norm = gf32_mul(a0, conj0) ^ gf32_square(a1);
+    let norm_inv = gf32_inv(norm);
+    let r0 = gf32_mul(conj0, norm_inv);
+    let r1 = gf32_mul(a1, norm_inv);
+    (r0 as u64) | ((r1 as u64) << 32)
 }
 
-/// Bit-interleave low 32 bits of `x` into even bit positions of a `u64` (pure 64-bit ops, zero `u128`).
+/// Pure bit-level tower basis multiplications on `u64` (`T_6`) by `X_0 .. X_5` (zero table loads).
 #[inline(always)]
-const fn spread32(x: u64) -> u64 {
-    let mut x = x & 0xFFFF_FFFF;
-    x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF;
-    x = (x | (x << 8)) & 0x00FF_00FF_00FF_00FF;
-    x = (x | (x << 4)) & 0x0F0F_0F0F_0F0F_0F0F;
-    x = (x | (x << 2)) & 0x3333_3333_3333_3333;
-    (x | (x << 1)) & 0x5555_5555_5555_5555
+pub const fn mul_x0_u64(x: u64) -> u64 {
+    const M: u64 = 0x5555_5555_5555_5555;
+    let lo = x & M;
+    let hi = (x >> 1) & M;
+    hi | ((lo ^ hi) << 1)
 }
 
-/// Carryless squaring of a 64-bit polynomial in `GF(2)[X]` modulo `X^64 + X^4 + X^3 + X + 1`
-/// (pure 64-bit bit-interleaving, zero `u128`).
 #[inline(always)]
-const fn square_gf64_fast(a: u64) -> u64 {
-    reduce128_pair(spread32(a), spread32(a >> 32))
+pub const fn mul_x1_u64(x: u64) -> u64 {
+    const M: u64 = 0x3333_3333_3333_3333;
+    let lo = x & M;
+    let hi = (x >> 2) & M;
+    hi | ((lo ^ mul_x0_u64(hi)) << 2)
 }
 
-/// Reduce `(lo, hi)` (representing `lo ^ (hi << 64)`) in `GF(2)[X]` modulo `X^64 + X^4 + X^3 + X + 1`.
 #[inline(always)]
-pub const fn reduce128_pair(lo: u64, hi: u64) -> u64 {
-    let mid_lo = (hi << 4) ^ (hi << 3) ^ (hi << 1) ^ hi;
-    let ov = (hi >> 60) ^ (hi >> 61) ^ (hi >> 63);
-    let top_fold = (ov << 4) ^ (ov << 3) ^ (ov << 1) ^ ov;
-    lo ^ mid_lo ^ top_fold
+pub const fn mul_x2_u64(x: u64) -> u64 {
+    const M: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+    let lo = x & M;
+    let hi = (x >> 4) & M;
+    hi | ((lo ^ mul_x1_u64(hi)) << 4)
 }
 
-/// Reduce a 128-bit polynomial in `GF(2)[X]` modulo `X^64 + X^4 + X^3 + X + 1`.
 #[inline(always)]
-pub const fn reduce128(x: u128) -> u64 {
-    reduce128_pair(x as u64, (x >> 64) as u64)
+pub const fn mul_x3_u64(x: u64) -> u64 {
+    const M: u64 = 0x00FF_00FF_00FF_00FF;
+    let lo = x & M;
+    let hi = (x >> 8) & M;
+    hi | ((lo ^ mul_x2_u64(hi)) << 8)
 }
 
-/// Element of `GF(2^64) = GF(2)[X] / (X^64 + X^4 + X^3 + X + 1)`.
+#[inline(always)]
+pub const fn mul_x4_u64(x: u64) -> u64 {
+    const M: u64 = 0x0000_FFFF_0000_FFFF;
+    let lo = x & M;
+    let hi = (x >> 16) & M;
+    hi | ((lo ^ mul_x3_u64(hi)) << 16)
+}
+
+#[inline(always)]
+pub const fn mul_x5_u64(x: u64) -> u64 {
+    let lo = x & 0xFFFF_FFFF;
+    let hi = x >> 32;
+    hi | ((lo ^ mul_x4_u64(hi)) << 32)
+}
+
+/// Pre-logged fixed `GF2_64` multiplier storing the 9 Karatsuba `T_4` pre-shifted byte offsets
+/// (`36 B`, zero `nz` masks because `LOG16[0] = 2 * ZERO_LOG_IDX` handles zero automatically!).
+#[derive(Clone, Copy, Debug)]
+pub struct PreMulGf64 {
+    logs: [u32; 9],
+}
+
+impl PreMulGf64 {
+    #[inline(never)]
+    pub fn new(a: GF2_64) -> Self {
+        let (a0, a1) = (a.0 as u32, (a.0 >> 32) as u32);
+        let am = a0 ^ a1;
+        let (a00, a01) = (a0 as u16, (a0 >> 16) as u16);
+        let (a10, a11) = (a1 as u16, (a1 >> 16) as u16);
+        let (am0, am1) = (am as u16, (am >> 16) as u16);
+        Self {
+            logs: [
+                log_byte_off(a00) as u32,
+                log_byte_off(a01) as u32,
+                log_byte_off(a00 ^ a01) as u32,
+                log_byte_off(a10) as u32,
+                log_byte_off(a11) as u32,
+                log_byte_off(a10 ^ a11) as u32,
+                log_byte_off(am0) as u32,
+                log_byte_off(am1) as u32,
+                log_byte_off(am0 ^ am1) as u32,
+            ],
+        }
+    }
+
+    /// Multiply this pre-logged `GF2_64` by `b` (`3` register-passed `pre_gf32_mul` calls!).
+    #[inline(never)]
+    pub fn mul_u64(&self, b: u64) -> u64 {
+        let (b0, b1) = (b as u32, (b >> 32) as u32);
+        let p0 = pre_gf32_mul(self.logs[0] as usize, self.logs[1] as usize, self.logs[2] as usize, b0);
+        let p1 = pre_gf32_mul(self.logs[3] as usize, self.logs[4] as usize, self.logs[5] as usize, b1);
+        let pm = pre_gf32_mul(
+            self.logs[6] as usize,
+            self.logs[7] as usize,
+            self.logs[8] as usize,
+            b0 ^ b1,
+        );
+        let lo = p0 ^ p1;
+        let hi = pm ^ lo ^ gf32_mul_x4(p1);
+        (lo as u64) | ((hi as u64) << 32)
+    }
+
+    #[inline(always)]
+    pub fn mul(&self, b: GF2_64) -> GF2_64 {
+        GF2_64(self.mul_u64(b.0))
+    }
+}
+
+/// Pre-logged fixed [`Ext3`] multiplier storing all 6 Karatsuba `GF2_64` factors (`216 B`).
+#[derive(Clone, Copy, Debug)]
+pub struct PreMulExt3 {
+    f: [PreMulGf64; 6],
+}
+
+impl PreMulExt3 {
+    #[inline(never)]
+    pub fn new(a: Ext3) -> Self {
+        let [a0, a1, a2] = a.0;
+        Self {
+            f: [
+                PreMulGf64::new(GF2_64(a0)),
+                PreMulGf64::new(GF2_64(a1)),
+                PreMulGf64::new(GF2_64(a2)),
+                PreMulGf64::new(GF2_64(a0 ^ a1)),
+                PreMulGf64::new(GF2_64(a0 ^ a2)),
+                PreMulGf64::new(GF2_64(a1 ^ a2)),
+            ],
+        }
+    }
+
+    /// Multiply this pre-logged `Ext3` by `rhs` (skips all 54 `LOG16` loads of `self`!).
+    #[inline(never)]
+    pub fn mul(&self, rhs: Ext3) -> Ext3 {
+        let [b0, b1, b2] = rhs.0;
+        let d0 = self.f[0].mul_u64(b0);
+        let d1 = self.f[1].mul_u64(b1);
+        let d2 = self.f[2].mul_u64(b2);
+        let c1 = self.f[3].mul_u64(b0 ^ b1) ^ d0 ^ d1;
+        let c2 = self.f[4].mul_u64(b0 ^ b2) ^ d0 ^ d2 ^ d1;
+        let c3 = self.f[5].mul_u64(b1 ^ b2) ^ d1 ^ d2;
+        Ext3([d0 ^ c3, c1 ^ c3 ^ d2, c2 ^ d2])
+    }
+
+    /// Multiply this pre-logged `Ext3` by a `GF2_64` scalar (uses `f[0..3]` only).
+    #[inline(never)]
+    pub fn mul_gf64(&self, s: GF2_64) -> Ext3 {
+        Ext3([self.f[0].mul_u64(s.0), self.f[1].mul_u64(s.0), self.f[2].mul_u64(s.0)])
+    }
+}
+
+/// Pre-logged BaseFold fold-challenge helper (`132 B`) caching `r.0[1]`, `r.0[2]`, and
+/// `r.0[1] ^ r.0[2]` across all fibers of a Merkle stage (since only `r.0[0] ^ tw` varies).
+#[derive(Clone, Copy, Debug)]
+pub struct PreFoldExt3 {
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    f1: PreMulGf64,
+    f2: PreMulGf64,
+    f12: PreMulGf64,
+}
+
+impl PreFoldExt3 {
+    #[inline(never)]
+    pub fn new(r: Ext3) -> Self {
+        let [r0, r1, r2] = r.0;
+        Self {
+            r0,
+            r1,
+            r2,
+            f1: PreMulGf64::new(GF2_64(r1)),
+            f2: PreMulGf64::new(GF2_64(r2)),
+            f12: PreMulGf64::new(GF2_64(r1 ^ r2)),
+        }
+    }
+
+    /// Evaluate `lo ^ ((r ^ tw) * (lo ^ hi))` reusing pre-logged `(r1, r2, r1 ^ r2)`.
+    #[inline(never)]
+    pub fn fold_pair(&self, lo: Ext3, hi: Ext3, tw: GF2_64) -> Ext3 {
+        let [b0, b1, b2] = (lo ^ hi).0;
+        let a0 = self.r0 ^ tw.0;
+        let d0 = gf64_mul(a0, b0);
+        let d1 = self.f1.mul_u64(b1);
+        let d2 = self.f2.mul_u64(b2);
+        let c1 = gf64_mul(a0 ^ self.r1, b0 ^ b1) ^ d0 ^ d1;
+        let c2 = gf64_mul(a0 ^ self.r2, b0 ^ b2) ^ d0 ^ d2 ^ d1;
+        let c3 = self.f12.mul_u64(b1 ^ b2) ^ d1 ^ d2;
+        Ext3([lo.0[0] ^ d0 ^ c3, lo.0[1] ^ c1 ^ c3 ^ d2, lo.0[2] ^ c2 ^ d2])
+    }
+
+    /// Evaluate `Ext3::from_gf64(m0) ^ (r ^ tw).mul_gf64(m0 ^ m1)` reusing pre-logged `(r1, r2)`.
+    #[inline(never)]
+    pub fn fold_pair_gf64(&self, m0: GF2_64, m1: GF2_64, tw: GF2_64) -> Ext3 {
+        let dm = m0.0 ^ m1.0;
+        let a0 = self.r0 ^ tw.0;
+        Ext3([m0.0 ^ gf64_mul(a0, dm), self.f1.mul_u64(dm), self.f2.mul_u64(dm)])
+    }
+}
+
+/// Element of `T_6 = GF(2^64)` in the Wiedemann / Binius binary tower basis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct GF2_64(pub u64);
 
 impl GF2_64 {
     pub const ZERO: Self = Self(0);
     pub const ONE: Self = Self(1);
-    pub const X: Self = Self(2);
+    /// Tower generator `X_0` (`X_0^2 + X_0 + 1 = 0`).
+    pub const X0: Self = Self(2);
     pub const BYTES: usize = 8;
 
     #[inline(always)]
@@ -145,45 +474,28 @@ impl GF2_64 {
     }
 
     #[inline(always)]
-    pub const fn mul_c(self, rhs: Self) -> Self {
-        Self(reduce128(clmul64(self.0, rhs.0)))
+    pub fn mul_t(self, rhs: Self) -> Self {
+        Self(gf64_mul(self.0, rhs.0))
     }
 
     #[inline(always)]
-    pub const fn square(self) -> Self {
-        Self(square_gf64_fast(self.0))
+    pub fn square(self) -> Self {
+        Self(gf64_square(self.0))
     }
 
     #[inline(always)]
-    pub const fn mul_x(self) -> Self {
-        let hi_mask = 0u64.wrapping_sub(self.0 >> 63);
-        Self((self.0 << 1) ^ (MOD_POLY_LOW & hi_mask))
+    pub fn frob16(self) -> Self {
+        Self(gf64_frob16(self.0))
     }
 
-    /// Multiplicative inverse `a^(2^64 - 2)` (`0^-1 = 0`) via Itoh–Tsujii addition chain.
-    pub const fn inverse(self) -> Self {
-        if self.0 == 0 {
-            return Self::ZERO;
-        }
-        const fn sq_n(mut x: GF2_64, mut k: usize) -> GF2_64 {
-            while k > 0 {
-                x = x.square();
-                k -= 1;
-            }
-            x
-        }
-        let x1 = self;
-        let x2 = sq_n(x1, 1).mul_c(x1);
-        let x4 = sq_n(x2, 2).mul_c(x2);
-        let x8 = sq_n(x4, 4).mul_c(x4);
-        let x16 = sq_n(x8, 8).mul_c(x8);
-        let x32 = sq_n(x16, 16).mul_c(x16);
-        let x48 = sq_n(x32, 16).mul_c(x16);
-        let x56 = sq_n(x48, 8).mul_c(x8);
-        let x60 = sq_n(x56, 4).mul_c(x4);
-        let x62 = sq_n(x60, 2).mul_c(x2);
-        let x63 = sq_n(x62, 1).mul_c(x1);
-        x63.square()
+    #[inline(always)]
+    pub fn frob32(self) -> Self {
+        Self(gf64_frob32(self.0))
+    }
+
+    #[inline(always)]
+    pub fn inverse(self) -> Self {
+        Self(gf64_inv(self.0))
     }
 
     #[inline(always)]
@@ -227,28 +539,26 @@ impl Mul for GF2_64 {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
-        self.mul_c(rhs)
+        self.mul_t(rhs)
     }
 }
 impl MulAssign for GF2_64 {
     #[inline(always)]
     fn mul_assign(&mut self, rhs: Self) {
-        *self = self.mul_c(rhs);
+        *self = self.mul_t(rhs);
     }
 }
 
-/// Element `c0 + c1 Y + c2 Y^2` of `Ext3 = GF(2^64)[Y] / (Y^3 + Y + 1)` (`|Ext3| = 2^192`).
+/// Element `c0 + c1 Y + c2 Y^2` of `Ext3 = T_6[Y] / (Y^3 + Y + 1)` (`|Ext3| = 2^192`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Ext3(pub [u64; 3]);
-
-/// Inverse of the degree-3 Lagrange denominator `X^2 + X = 6` in `GF(2^64)`.
-pub const INV_DEG3_DENOM: GF2_64 = GF2_64(6).inverse();
 
 impl Ext3 {
     pub const ZERO: Self = Self([0, 0, 0]);
     pub const ONE: Self = Self([1, 0, 0]);
-    pub const X: Self = Self([2, 0, 0]);
-    pub const X_PLUS_ONE: Self = Self([3, 0, 0]);
+    /// `X_0` (`X_0^2 + X_0 + 1 = 0`, so `X_0 * (X_0 + 1) == 1`).
+    pub const X0: Self = Self([2, 0, 0]);
+    pub const X0_PLUS_ONE: Self = Self([3, 0, 0]);
     pub const Y: Self = Self([0, 1, 0]);
 
     #[inline(always)]
@@ -271,78 +581,99 @@ impl Ext3 {
         Self([self.0[0] ^ rhs.0[0], self.0[1] ^ rhs.0[1], self.0[2] ^ rhs.0[2]])
     }
 
-    /// Karatsuba-3 multiplication over `GF(2^64)[Y] / (Y^3 + Y + 1)` (6 `clmul64_pair` products,
-    /// zero `u128` emulation on SBFv3).
+    /// Karatsuba-3 multiplication over `T_6[Y] / (Y^3 + Y + 1)` (`6` `gf64_mul` = `54` `T_4` table muls).
     #[inline(never)]
-    pub const fn mul_c(self, rhs: Self) -> Self {
+    pub fn mul_t(self, rhs: Self) -> Self {
         let [a0, a1, a2] = self.0;
         let [b0, b1, b2] = rhs.0;
-        let (d0l, d0h) = clmul64_pair(a0, b0);
-        let (d1l, d1h) = clmul64_pair(a1, b1);
-        let (d2l, d2h) = clmul64_pair(a2, b2);
-        let (k01l, k01h) = clmul64_pair(a0 ^ a1, b0 ^ b1);
-        let (k02l, k02h) = clmul64_pair(a0 ^ a2, b0 ^ b2);
-        let (k12l, k12h) = clmul64_pair(a1 ^ a2, b1 ^ b2);
-        let c1l = k01l ^ d0l ^ d1l;
-        let c1h = k01h ^ d0h ^ d1h;
-        let c2l = k02l ^ d0l ^ d2l ^ d1l;
-        let c2h = k02h ^ d0h ^ d2h ^ d1h;
-        let c3l = k12l ^ d1l ^ d2l;
-        let c3h = k12h ^ d1h ^ d2h;
-        Self([
-            reduce128_pair(d0l ^ c3l, d0h ^ c3h),
-            reduce128_pair(c1l ^ c3l ^ d2l, c1h ^ c3h ^ d2h),
-            reduce128_pair(c2l ^ d2l, c2h ^ d2h),
-        ])
+        let d0 = gf64_mul(a0, b0);
+        let d1 = gf64_mul(a1, b1);
+        let d2 = gf64_mul(a2, b2);
+        let c1 = gf64_mul(a0 ^ a1, b0 ^ b1) ^ d0 ^ d1;
+        let c2 = gf64_mul(a0 ^ a2, b0 ^ b2) ^ d0 ^ d2 ^ d1;
+        let c3 = gf64_mul(a1 ^ a2, b1 ^ b2) ^ d1 ^ d2;
+        Self([d0 ^ c3, c1 ^ c3 ^ d2, c2 ^ d2])
     }
 
-    /// Multiply by a base-field scalar `s in GF(2^64)` (3 `clmul64_pair` products, zero `u128`).
+    /// Multiply by a base-field scalar `s in T_6`, pre-logging `s` ONCE across all 3 limbs.
     #[inline(never)]
-    pub const fn mul_gf64(self, s: GF2_64) -> Self {
-        let (l0, h0) = clmul64_pair(self.0[0], s.0);
-        let (l1, h1) = clmul64_pair(self.0[1], s.0);
-        let (l2, h2) = clmul64_pair(self.0[2], s.0);
-        Self([reduce128_pair(l0, h0), reduce128_pair(l1, h1), reduce128_pair(l2, h2)])
+    pub fn mul_gf64(self, s: GF2_64) -> Self {
+        let pre = PreMulGf64::new(s);
+        Self([pre.mul_u64(self.0[0]), pre.mul_u64(self.0[1]), pre.mul_u64(self.0[2])])
     }
 
-    /// Multiply by `X in GF(2^64)` in 9 bit operations (zero `clmul64`).
+    /// Pure bit-level tower basis multiplications by `X_0 .. X_5` across all 3 limbs.
     #[inline(always)]
-    pub const fn mul_x(self) -> Self {
-        Self([
-            GF2_64(self.0[0]).mul_x().0,
-            GF2_64(self.0[1]).mul_x().0,
-            GF2_64(self.0[2]).mul_x().0,
-        ])
+    pub const fn mul_x0(self) -> Self {
+        Self([mul_x0_u64(self.0[0]), mul_x0_u64(self.0[1]), mul_x0_u64(self.0[2])])
+    }
+    #[inline(always)]
+    pub const fn mul_x1(self) -> Self {
+        Self([mul_x1_u64(self.0[0]), mul_x1_u64(self.0[1]), mul_x1_u64(self.0[2])])
+    }
+    #[inline(always)]
+    pub const fn mul_x2(self) -> Self {
+        Self([mul_x2_u64(self.0[0]), mul_x2_u64(self.0[1]), mul_x2_u64(self.0[2])])
+    }
+    #[inline(always)]
+    pub const fn mul_x3(self) -> Self {
+        Self([mul_x3_u64(self.0[0]), mul_x3_u64(self.0[1]), mul_x3_u64(self.0[2])])
+    }
+    #[inline(always)]
+    pub const fn mul_x4(self) -> Self {
+        Self([mul_x4_u64(self.0[0]), mul_x4_u64(self.0[1]), mul_x4_u64(self.0[2])])
+    }
+    #[inline(always)]
+    pub const fn mul_x5(self) -> Self {
+        Self([mul_x5_u64(self.0[0]), mul_x5_u64(self.0[1]), mul_x5_u64(self.0[2])])
     }
 
-    /// Squaring in `Ext3`: `(a0 + a1 Y + a2 Y^2)^2 = a0^2 + a2^2 Y + (a1^2 + a2^2) Y^2` (3 bit-interleave squares).
+    /// Squaring in `Ext3`: `(a0 + a1 Y + a2 Y^2)^2 = a0^2 + a2^2 Y + (a1^2 + a2^2) Y^2`.
     #[inline(never)]
-    pub const fn square(self) -> Self {
-        let s0 = GF2_64(self.0[0]).square().0;
-        let s1 = GF2_64(self.0[1]).square().0;
-        let s2 = GF2_64(self.0[2]).square().0;
+    pub fn square(self) -> Self {
+        let s0 = gf64_square(self.0[0]);
+        let s1 = gf64_square(self.0[1]);
+        let s2 = gf64_square(self.0[2]);
         Self([s0, s2, s1 ^ s2])
     }
 
-    /// Relative Frobenius `a^(2^64)` over `GF(2^64)`: `Y^(2^64) = Y^2`, `(Y^2)^(2^64) = Y^2 + Y`.
+    /// Exact Frobenius `a^(2^16)` in `Ext3` (`16 ≡ 1 (mod 3)` => `Y^(2^16) = Y^2`, `(Y^2)^(2^16) = Y + Y^2`).
+    #[inline(never)]
+    pub fn frob16(self) -> Self {
+        let s0 = gf64_frob16(self.0[0]);
+        let s1 = gf64_frob16(self.0[1]);
+        let s2 = gf64_frob16(self.0[2]);
+        Self([s0, s2, s1 ^ s2])
+    }
+
+    /// Exact Frobenius `a^(2^32)` in `Ext3` (`32 ≡ 2 (mod 3)` => `Y^(2^32) = Y + Y^2`, `(Y^2)^(2^32) = Y`).
+    #[inline(never)]
+    pub fn frob32(self) -> Self {
+        let s0 = gf64_frob32(self.0[0]);
+        let s1 = gf64_frob32(self.0[1]);
+        let s2 = gf64_frob32(self.0[2]);
+        Self([s0, s1 ^ s2, s1])
+    }
+
+    /// Relative Frobenius `a^(2^64)` over `T_6`.
     #[inline(always)]
     pub const fn frob1(self) -> Self {
         Self([self.0[0], self.0[2], self.0[1] ^ self.0[2]])
     }
 
-    /// Relative Frobenius `a^(2^128)` over `GF(2^64)`.
+    /// Relative Frobenius `a^(2^128)` over `T_6`.
     #[inline(always)]
     pub const fn frob2(self) -> Self {
         Self([self.0[0], self.0[1] ^ self.0[2], self.0[1]])
     }
 
     /// Multiplicative inverse in `Ext3` (`0^-1 = 0`).
-    pub const fn inverse(self) -> Self {
+    pub fn inverse(self) -> Self {
         if self.is_zero() {
             return Self::ZERO;
         }
-        let conj = self.frob1().mul_c(self.frob2());
-        let norm = GF2_64(self.mul_c(conj).0[0]);
+        let conj = self.frob1() * self.frob2();
+        let norm = GF2_64((self * conj).0[0]);
         conj.mul_gf64(norm.inverse())
     }
 
@@ -365,12 +696,6 @@ impl Ext3 {
             u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
             u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
         ])
-    }
-
-    #[inline(always)]
-    pub fn read_slice(bytes: &[u8]) -> Option<Self> {
-        let arr: &[u8; EXT3_BYTES] = bytes.try_into().ok()?;
-        Some(Self::from_bytes(arr))
     }
 }
 
@@ -406,36 +731,37 @@ impl Mul for Ext3 {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
-        self.mul_c(rhs)
+        self.mul_t(rhs)
     }
 }
 impl MulAssign for Ext3 {
     #[inline(always)]
     fn mul_assign(&mut self, rhs: Self) {
-        *self = self.mul_c(rhs);
+        *self = self.mul_t(rhs);
     }
 }
 
 /// Characteristic-2 quadratic sumcheck update: `g(r)` given `g(0) = c0`, leading coeff `c2`,
 /// and `g(0) + g(1) = claim`.
 #[inline(never)]
-pub const fn quad_next_claim(claim: Ext3, c0: Ext3, c2: Ext3, r: Ext3) -> Ext3 {
-    c0.xor_c(r.mul_c(claim.xor_c(c2).xor_c(c2.mul_c(r))))
+pub fn quad_next_claim(claim: Ext3, c0: Ext3, c2: Ext3, r: Ext3) -> Ext3 {
+    c0 ^ (r * ((claim ^ c2) ^ (r * c2)))
 }
 
-/// Characteristic-2 degree-3 sumcheck update on canonical nodes `{0, 1, X, X + 1}` given
-/// `[g(0), g(X), g(X + 1)]` and `g(1) = claim ^ g(0)`.
+/// Characteristic-2 degree-3 sumcheck update on canonical Wiedemann-tower nodes `{0, 1, X_0, X_0 + 1}`
+/// given `[g(0), g(X_0), g(X_0 + 1)]` and `g(1) = claim ^ g(0)`.
+/// Because `X_0 * (X_0 + 1) == 1` in `T_1 ⊂ T_6`, all four Lagrange denominators equal `1`.
 #[inline(never)]
-pub const fn deg3_next_claim(claim: Ext3, g0: Ext3, g2: Ext3, g3: Ext3, r: Ext3) -> Ext3 {
-    let g1 = claim.xor_c(g0);
-    let r1 = r.xor_c(Ext3::ONE);
-    let r2 = r.xor_c(Ext3::X);
-    let r3 = r.xor_c(Ext3::X_PLUS_ONE);
-    let p01 = r.mul_c(r1);
-    let p23 = r2.mul_c(r3);
-    let a = g0.mul_c(r1).xor_c(g1.mul_c(r));
-    let b = g2.mul_c(r3).xor_c(g3.mul_c(r2));
-    a.mul_c(p23).xor_c(b.mul_c(p01)).mul_gf64(INV_DEG3_DENOM)
+pub fn deg3_next_claim(claim: Ext3, g0: Ext3, g2: Ext3, g3: Ext3, r: Ext3) -> Ext3 {
+    let g1 = claim ^ g0;
+    let r1 = r ^ Ext3::ONE;
+    let r2 = r ^ Ext3::X0;
+    let r3 = r ^ Ext3::X0_PLUS_ONE;
+    let p01 = r * r1;
+    let p23 = r2 * r3;
+    let a = (g0 * r1) ^ (g1 * r);
+    let b = (g2 * r3) ^ (g3 * r2);
+    (a * p23) ^ (b * p01)
 }
 
 /// Evaluate `eq(a, b) = prod_i (1 + a_i + b_i)` in characteristic 2.
@@ -459,25 +785,34 @@ pub fn eq_at_index(r: &[Ext3], idx: usize) -> Ext3 {
     acc
 }
 
-/// Fill `out[..1 << r.len()]` with `eq(r, x)` in-place (LSB-first: bit `k` of `x` binds `r[k]`,
-/// zero allocation, `2^k - 1` multiplies).
+/// Fill `out[..1 << r.len()]` with `eq(r, x)` in-place (LSB-first: bit `k` of `x` binds `r[k]`),
+/// pre-logging `r[var]` for layers with `half >= 4` via [`PreMulExt3`].
 pub fn fill_eq_table(r: &[Ext3], out: &mut [Ext3]) {
     let len = 1usize << r.len();
     debug_assert!(out.len() >= len);
     out[0] = Ext3::ONE;
     for (var, &rv) in r.iter().enumerate() {
         let half = 1usize << var;
-        for i in 0..half {
-            let cur = out[i];
-            let hi = cur * rv;
-            out[i + half] = hi;
-            out[i] = cur ^ hi;
+        if half >= 4 {
+            let pre = PreMulExt3::new(rv);
+            for i in 0..half {
+                let cur = out[i];
+                let hi = pre.mul(cur);
+                out[i + half] = hi;
+                out[i] = cur ^ hi;
+            }
+        } else {
+            for i in 0..half {
+                let cur = out[i];
+                let hi = cur * rv;
+                out[i + half] = hi;
+                out[i] = cur ^ hi;
+            }
         }
     }
 }
 
-/// Evaluate `sum_{i = 0}^{count - 1} eq(tau, i) * eq(r, i)` in `O(vars)` multiplications using
-/// the binary prefix decomposition of `count` (zero `eq_table` allocation!).
+/// Evaluate `sum_{i = 0}^{count - 1} eq(tau, i) * eq(r, i)` in `O(vars)` multiplications.
 #[inline(never)]
 pub fn prefix_eq_dot(tau: &[Ext3], r: &[Ext3], count: usize) -> Ext3 {
     debug_assert_eq!(tau.len(), r.len());
@@ -492,7 +827,6 @@ pub fn prefix_eq_dot(tau: &[Ext3], r: &[Ext3], count: usize) -> Ext3 {
         }
         return prod;
     }
-    // Precompute `full[b] = prod_{j < b} (1 ^ tau[j] ^ r[j])` (`vars` muls).
     let mut full = [Ext3::ONE; 24];
     for j in 0..vars {
         full[j + 1] = full[j] * (Ext3::ONE ^ tau[j] ^ r[j]);
@@ -506,7 +840,6 @@ pub fn prefix_eq_dot(tau: &[Ext3], r: &[Ext3], count: usize) -> Ext3 {
         let f0 = (Ext3::ONE ^ t_b) * (Ext3::ONE ^ r_b);
         let f1 = t_b * r_b;
         if b == 1 {
-            // All indices with bit `bit == 0` and matching higher bits are strictly `< count`.
             acc ^= hi_prefix * f0 * full[bit];
             hi_prefix *= f1;
         } else {
@@ -531,7 +864,7 @@ pub fn mle_u64_with_eq(mut word: u64, eq_j: &[Ext3]) -> Ext3 {
 /// Maximum supported codeword domain dimension `d0 = code_word_vars + log_inv_rate` (`<= 16`).
 pub const MAX_COSET_D: usize = 16;
 
-/// Zero-alloc Disjoint Affine Coset domain `beta + span(1, X, ..., X^(d - 1))` over `GF(2^64)`.
+/// Zero-alloc Disjoint Affine Coset domain `beta + span(e_0, ..., e_{d - 1})` over `T_6 = GF(2^64)`.
 #[derive(Clone, Copy, Debug)]
 pub struct CosetDomain {
     pub d: usize,
@@ -541,7 +874,7 @@ pub struct CosetDomain {
 }
 
 impl CosetDomain {
-    /// Construct the canonical disjoint affine coset `X^d + U^(0)` for `steps <= d <= MAX_COSET_D`.
+    /// Construct the canonical disjoint affine coset `e_d + span(e_0, ..., e_{d-1})` (`shift = 1 << d`).
     pub fn disjoint(d: usize, steps: usize) -> Self {
         assert!(d <= MAX_COSET_D && steps <= d);
         let mut basis = [GF2_64::ZERO; MAX_COSET_D];
@@ -634,7 +967,8 @@ pub fn coset_additive_fft_small(
         let half = 1usize << half_bits;
         let half_mask = half - 1;
         let block = half << 1;
-        let (src, dst): (&[Ext3], &mut [Ext3]) = if in_out { (&out[..n], &mut tmp[..n]) } else { (&tmp[..n], &mut out[..n]) };
+        let (src, dst): (&[Ext3], &mut [Ext3]) =
+            if in_out { (&out[..n], &mut tmp[..n]) } else { (&tmp[..n], &mut out[..n]) };
         for p in 0..(n / 2) {
             let group = p >> half_bits;
             let j = p & half_mask;
@@ -656,33 +990,118 @@ pub fn coset_additive_fft_small(
 mod tests {
     use super::*;
 
+    fn ref_mul_t1(a: u16, b: u16) -> u16 {
+        let (a0, a1, b0, b1) = (a & 1, (a >> 1) & 1, b & 1, (b >> 1) & 1);
+        let (p0, p1, pm) = (a0 & b0, a1 & b1, (a0 ^ a1) & (b0 ^ b1));
+        (p0 ^ p1) | ((pm ^ p0) << 1)
+    }
+    fn ref_mul_t2(a: u16, b: u16) -> u16 {
+        let (a0, a1, b0, b1) = (a & 3, (a >> 2) & 3, b & 3, (b >> 2) & 3);
+        let (p0, p1, pm) = (ref_mul_t1(a0, b0), ref_mul_t1(a1, b1), ref_mul_t1(a0 ^ a1, b0 ^ b1));
+        (p0 ^ p1) | ((pm ^ p0 ^ p1 ^ ref_mul_t1(p1, 2)) << 2)
+    }
+    fn ref_mul_t3(a: u16, b: u16) -> u16 {
+        let (a0, a1, b0, b1) = (a & 15, (a >> 4) & 15, b & 15, (b >> 4) & 15);
+        let (p0, p1, pm) = (ref_mul_t2(a0, b0), ref_mul_t2(a1, b1), ref_mul_t2(a0 ^ a1, b0 ^ b1));
+        (p0 ^ p1) | ((pm ^ p0 ^ p1 ^ ref_mul_t2(p1, 4)) << 4)
+    }
+    fn ref_mul_t4(a: u16, b: u16) -> u16 {
+        let (a0, a1, b0, b1) = (a & 255, (a >> 8) & 255, b & 255, (b >> 8) & 255);
+        let (p0, p1, pm) = (ref_mul_t3(a0, b0), ref_mul_t3(a1, b1), ref_mul_t3(a0 ^ a1, b0 ^ b1));
+        (p0 ^ p1) | ((pm ^ p0 ^ p1 ^ ref_mul_t3(p1, 16)) << 8)
+    }
+
     #[test]
-    fn clmul_and_ext3_field_axioms_and_rabin_irreducibility() {
-        // Cross-check clmul64 against 4-bit window table across edge & pseudo-random words.
+    fn gf16_log_exp_exact_edge_cases_and_tower_axioms() {
+        let exp = exp16_table();
+        let log = log16_table();
+        assert_eq!(exp[0], 1);
+        assert_eq!(exp[65535], 1);
+        assert_eq!(exp[ZERO_LOG_IDX], 0);
+        assert_eq!(log[0], (ZERO_LOG_IDX * 2) as u32);
+        assert_eq!(log[0x0100], LOG_X3_BYTES as u32);
+
+        let edge_logs: [usize; 8] = [0, 1, 2, 32767, 32768, 65532, 65533, 65534];
+        for &la in &edge_logs {
+            for &lb in &edge_logs {
+                let a = exp[la];
+                let b = exp[lb];
+                assert_eq!(gf16_mul(a, b), ref_mul_t4(a, b), "edge la={la} lb={lb}");
+            }
+            assert_eq!(gf16_mul(0, exp[la]), 0);
+            assert_eq!(gf16_mul(exp[la], 0), 0);
+            assert_eq!(gf16_mul_x3(exp[la]), ref_mul_t4(exp[la], 0x0100));
+            assert_eq!(gf16_square(exp[la]), ref_mul_t4(exp[la], exp[la]));
+            assert_eq!(gf16_mul(exp[la], gf16_inv(exp[la])), 1);
+        }
+        assert_eq!(gf16_mul(0, 0), 0);
+        assert_eq!(gf16_mul_x3(0), 0);
+        assert_eq!(gf16_square(0), 0);
+        assert_eq!(gf16_inv(0), 0);
+        assert_eq!(gf64_mul(0, 0), 0);
+        assert_eq!(gf64_mul(0, u64::MAX), 0);
+        assert_eq!(gf64_mul(u64::MAX, 0), 0);
+        assert_eq!(gf64_square(0), 0);
+
         let mut s = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = || {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             s
         };
-        for (a, b) in [
-            (0u64, 0u64),
-            (1, u64::MAX),
-            (u64::MAX, u64::MAX),
-            (0x8000_0000_0000_0001, 0xAAAA_AAAA_5555_5555),
-        ] {
-            assert_eq!(clmul64(a, b), clmul64_window4(a, b));
-        }
-        for _ in 0..200 {
-            let (a, b) = (next(), next());
-            assert_eq!(clmul64(a, b), clmul64_window4(a, b));
-            let ga = GF2_64(a);
-            assert_eq!(ga * ga, ga.square());
-            if a != 0 {
-                assert_eq!(ga * ga.inverse(), GF2_64::ONE);
-            }
+        for _ in 0..2_000 {
+            let (a, b) = (next() as u16, next() as u16);
+            assert_eq!(gf16_mul(a, b), ref_mul_t4(a, b));
         }
 
-        // Rabin irreducibility of Y^3 + Y + 1 over GF(2^64): Y^(2^192) == Y and Y^(2^64) != Y.
+        for _ in 0..100 {
+            let a = GF2_64(next());
+            let b = GF2_64(next());
+            let c = GF2_64(next());
+            assert_eq!(a * b, b * a);
+            assert_eq!(a * (b ^ c), (a * b) ^ (a * c));
+            assert_eq!(a * a, a.square());
+            let mut e16 = a;
+            for _ in 0..16 {
+                e16 = e16.square();
+            }
+            assert_eq!(a.frob16(), e16);
+            let mut e32 = e16;
+            for _ in 0..16 {
+                e32 = e32.square();
+            }
+            assert_eq!(a.frob32(), e32);
+            assert_eq!((a ^ b).square(), a.square() ^ b.square());
+            assert_eq!(PreMulGf64::new(a).mul(b), a * b);
+            assert_eq!(PreMulGf64::new(GF2_64::ZERO).mul(b), GF2_64::ZERO);
+            assert_eq!(PreMulGf64::new(a).mul(GF2_64::ZERO), GF2_64::ZERO);
+            if a.0 != 0 {
+                assert_eq!(a * a.inverse(), GF2_64::ONE);
+            }
+            assert_eq!(mul_x0_u64(a.0), gf64_mul(a.0, 1u64 << 1));
+            assert_eq!(mul_x1_u64(a.0), gf64_mul(a.0, 1u64 << 2));
+            assert_eq!(mul_x2_u64(a.0), gf64_mul(a.0, 1u64 << 4));
+            assert_eq!(mul_x3_u64(a.0), gf64_mul(a.0, 1u64 << 8));
+            assert_eq!(mul_x4_u64(a.0), gf64_mul(a.0, 1u64 << 16));
+            assert_eq!(mul_x5_u64(a.0), gf64_mul(a.0, 1u64 << 32));
+            let mut sq16 = a;
+            for _ in 0..16 {
+                sq16 = sq16.square();
+            }
+            assert_eq!(gf64_frob16(a.0), sq16.0);
+            let mut sq32 = sq16;
+            for _ in 0..16 {
+                sq32 = sq32.square();
+            }
+            assert_eq!(gf64_frob32(a.0), sq32.0);
+        }
+
+        let sample = GF2_64(0xDEAD_BEEF_CAFE_BABE);
+        let mut p = sample;
+        for _ in 0..64 {
+            p = p.square();
+        }
+        assert_eq!(p, sample, "Frobenius a^(2^64) == a in T_6");
+
         let mut y_pow = Ext3::Y;
         for _ in 0..64 {
             y_pow = y_pow.square();
@@ -698,27 +1117,44 @@ mod tests {
         }
         assert_eq!(y_pow, Ext3::Y);
 
-        // Ext3 inverse, square, frob, deg3 interpolation, and prefix_eq_dot checks.
         for _ in 0..50 {
             let a = Ext3([next(), next(), next()]);
             let b = Ext3([next(), next(), next()]);
             let c = Ext3([next(), next(), next()]);
+            let s64 = GF2_64(next());
             assert_eq!(a * a, a.square());
+            let mut e16 = a;
+            for _ in 0..16 {
+                e16 = e16.square();
+            }
+            assert_eq!(a.frob16(), e16);
+            let mut e32 = e16;
+            for _ in 0..16 {
+                e32 = e32.square();
+            }
+            assert_eq!(a.frob32(), e32);
+            assert_eq!((a ^ b).square(), a.square() ^ b.square());
             assert_eq!(a * (b ^ c), (a * b) ^ (a * c));
+            assert_eq!(PreMulExt3::new(a).mul(b), a * b);
+            assert_eq!(PreMulExt3::new(a).mul_gf64(s64), a.mul_gf64(s64));
+            let pf = PreFoldExt3::new(a);
+            let coeff = Ext3([a.0[0] ^ s64.0, a.0[1], a.0[2]]);
+            assert_eq!(pf.fold_pair(b, c, s64), b ^ (coeff * (b ^ c)));
+            let m0 = GF2_64(b.0[0]);
+            let m1 = GF2_64(c.0[0]);
+            assert_eq!(pf.fold_pair_gf64(m0, m1, s64), Ext3::from_gf64(m0) ^ coeff.mul_gf64(m0 ^ m1));
             if !a.is_zero() {
                 assert_eq!(a * a.inverse(), Ext3::ONE);
             }
-            // Degree-3 interpolation exactness: g(x) = c0 + c1 x + c2 x^2 + c3 x^3.
             let eval_g = |x: Ext3| a ^ (x * (b ^ (x * (c ^ (x * Ext3([0x1234, 0x5678, 0x9abc]))))));
             let g0 = eval_g(Ext3::ZERO);
             let g1 = eval_g(Ext3::ONE);
-            let g2 = eval_g(Ext3::X);
-            let g3 = eval_g(Ext3::X_PLUS_ONE);
+            let g2 = eval_g(Ext3::X0);
+            let g3 = eval_g(Ext3::X0_PLUS_ONE);
             let r = Ext3([next(), next(), next()]);
             assert_eq!(deg3_next_claim(g0 ^ g1, g0, g2, g3, r), eval_g(r));
         }
 
-        // Verify prefix_eq_dot against dense eq_table for non-power-of-two counts (e.g. 440 < 512).
         let tau: [Ext3; 9] = core::array::from_fn(|_| Ext3([next(), next(), next()]));
         let r: [Ext3; 9] = core::array::from_fn(|_| Ext3([next(), next(), next()]));
         let mut et = [Ext3::ZERO; 512];
@@ -731,6 +1167,42 @@ mod tests {
                 dense ^= et[i] * er[i];
             }
             assert_eq!(prefix_eq_dot(&tau, &r, cnt), dense, "cnt={cnt}");
+        }
+
+        let d = 9usize;
+        let dom = CosetDomain::disjoint(d, 7);
+        for step in 0..7 {
+            for j in 0..(1usize << (d - 1 - step)) {
+                let tw = dom.twiddle(step, j);
+                assert_ne!(tw, GF2_64::ZERO);
+                assert_ne!(tw, GF2_64::ONE);
+            }
+        }
+
+        // Full rank 64 of the 64-conjugate Galois–Vandermonde matrix G_{i,u} = (1 << u)^{2^i}.
+        let mut mat = [[GF2_64::ZERO; 64]; 64];
+        for u in 0..64 {
+            let mut cur = GF2_64(1u64 << u);
+            for i in 0..64 {
+                mat[i][u] = cur;
+                cur = cur.square();
+            }
+        }
+        for col in 0..64 {
+            let piv = (col..64).find(|&row| mat[row][col] != GF2_64::ZERO).expect("full rank 64");
+            mat.swap(col, piv);
+            let inv = mat[col][col].inverse();
+            for c in col..64 {
+                mat[col][c] *= inv;
+            }
+            for row in (col + 1)..64 {
+                let f = mat[row][col];
+                if f != GF2_64::ZERO {
+                    for c in col..64 {
+                        mat[row][c] ^= f * mat[col][c];
+                    }
+                }
+            }
         }
     }
 }
