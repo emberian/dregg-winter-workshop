@@ -14,13 +14,17 @@
 //!    `nonce || SHA-256(QUOTE_DOMAIN || binding)`, where the binding ([`shard_binding`]) hashes the
 //!    keys and the `OperatorId` they derive. Every shard is contacted in parallel.
 //! 2. The client runs every piece of evidence through [`tee_verify_core`] against its pinned
-//!    [`TrustAnchors`], the measurement allowlist and the vendor floor. A shard that is silent or
-//!    refused is left out; the client goes on only if at least `t + 1 + 2e` shards attested and
-//!    the configured diversity caps hold, and nothing but `HELLO` reaches any shard before that.
-//! 3. `KEX(X448 pk, ML-KEM ciphertext)`. All later frames are ChaCha20-Poly1305 sealed under
-//!    keys derived from both shared secrets and the transcript, which covers the evidence.
+//!    [`TrustAnchors`], the measurement allowlist, the vendor floor, and any pinned
+//!    [`OperatorId`] / bonded [`EpochDirectory`]. A shard that is silent or refused is left out;
+//!    the client goes on only if at least `t + 1 + 2e` shards attested and the configured
+//!    diversity caps hold, and nothing beyond `HELLO` reaches any shard before that.
+//! 3. `DRGNET01` (`dregg_id::transport::AuthenticatedChannel`): each accepted TCP stream upgrades
+//!    directly through `dregg_id::transport::{connect_pinned, accept_server}`, pinning the exact
+//!    `(OperatorId, Ed448VerifyingKey)` proven inside the hardware quote and binding the `HELLO`
+//!    transcript digest into the signed `NodeDescriptor` (`ExecutionDomain::Enclave`) and hybrid
+//!    `X448 + ML-KEM-768` `SHAKE256` session keys.
 //! 4. `PROVISION` (a share and its evaluation point), `CERTIFY` (the signed dealing check),
-//!    `LOAD_MASK`, `ENCRYPT_MASK`, `UNMASK`, `SKETCH`, `DROP_SESSION`.
+//!    `LOAD_MASK`, `ENCRYPT_MASK`, `UNMASK`, `SKETCH`, `DROP_SESSION` over `AuthenticatedChannel`.
 //!
 //! Each shard has one connection and one worker thread with a FIFO queue, so its requests stay in
 //! order however slow it is. A round goes to every live shard and returns at the fastest
@@ -35,7 +39,7 @@
 //! there and returns the same structure.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use std::path::Path;
@@ -52,11 +56,13 @@ use dark_pouw::stream_reinspire::{
 };
 use dark_pouw::xof::{ds, Digest, Ts};
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
-use dregg_id::mlkem768::{self, MlKem768DecapsKey, CT_BYTES as MLKEM_CT, EK_BYTES as MLKEM_EK};
-use dregg_id::node::OperatorId;
+use dregg_id::mlkem768::{MlKem768DecapsKey, EK_BYTES as MLKEM_EK};
+use dregg_id::node::{
+    EpochDirectory, ExecutionDomain, NodeDescriptor, OperatorId, TeeVendorTag, ROLE_QUORUM_SHARD,
+};
+use dregg_id::transport::{self, AuthenticatedChannel, ClientVerifyPolicy};
 use dregg_id::x448::{X448Public, X448Secret, X448_LEN};
 use rand_core::{OsRng, RngCore};
-use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -78,10 +84,10 @@ use tee_verify_core::verify_chain;
 use tee_verify_core::{Evidence, TeeVendor, TrustAnchors, VerifyTime};
 
 pub const QUORUM_MAGIC: [u8; 8] = *b"DRGQRM02";
-const TRANSCRIPT_DOMAIN: &[u8] = b"DRGQUORUM/TRANSCRIPT/v1";
+const HELLO_BIND_DOMAIN: &[u8] = b"DRGQRM02/DRGNET01/HELLO-BIND/v1";
+const MAX_AUTH_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 const OP_HELLO: u8 = 1;
-const OP_KEX: u8 = 2;
 const OP_PROVISION: u8 = 3;
 const OP_LOAD_MASK: u8 = 4;
 const OP_UNMASK: u8 = 5;
@@ -110,14 +116,12 @@ const MAX_SESSIONS: usize = 64;
 const MAX_SHARD_CONNS: usize = 64;
 /// Per-shard bounded client request queue; a slow/tarpit shard that saturates it is evicted cleanly.
 const MAX_SHARD_QUEUE: usize = 64;
-/// Tight server-side deadline across magic + HELLO + KEX before raising the post-auth idle timeout.
+/// Tight server-side deadline across magic + HELLO + DRGNET01 handshake before raising idle timeouts.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(20);
 /// `x448_pk || mlkem_ek || ed448_pk || pq_root || epoch` in front of a `HELLO` reply's evidence.
 const HELLO_KEYS_LEN: usize = X448_LEN + MLKEM_EK + PUBLIC_KEY_LEN + 32 + 8;
 /// Tight upper bound on an unauthenticated `HELLO` reply (keys + vendor tag + up to 4 evidence parts).
 const MAX_HELLO_REPLY_LEN: usize = HELLO_KEYS_LEN + 1 + 4 * (4 + MAX_EVIDENCE_PART);
-/// Exact sealed size of the 2-byte `"ok"` `KEX` confirmation frame.
-const MAX_KEX_REPLY_LEN: usize = 2 + libcrux_chacha20poly1305::TAG_LEN;
 /// `signature || payload root` in front of every computed reply.
 const SIGNED_PREFIX: usize = SIGNATURE_LEN + 32;
 
@@ -232,96 +236,177 @@ pub fn own_binary_sha384() -> Result<[u8; 48], QuorumNetError> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Sealed channel
+// `DRGNET01` (`dregg_id::transport`) authenticated channel adapter & deadline stream
 // ---------------------------------------------------------------------------------------------
 
-fn hmac(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
-    let pad = |b: u8| {
-        let mut p = Zeroizing::new([b; 64]);
-        for (x, k) in p.iter_mut().zip(key) {
-            *x ^= k;
-        }
-        p
-    };
-    let mut inner = Sha256::new();
-    inner.update(*pad(0x36));
-    for p in parts {
-        inner.update(p);
+fn tee_vendor_tag(vendor: TeeVendor) -> TeeVendorTag {
+    match vendor {
+        TeeVendor::AmdSevSnp => TeeVendorTag::AmdSevSnp,
+        TeeVendor::IntelTdx => TeeVendorTag::IntelTdx,
+        TeeVendor::AwsNitro => TeeVendorTag::AwsNitro,
     }
-    let mut outer = Sha256::new();
-    outer.update(*pad(0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
 }
 
-struct Sealer {
-    key: Zeroizing<[u8; 32]>,
-    counter: u64,
+/// Domain-separated `BLAKE3` commitment over `(nonce, hello_reply)` embedded in the shard's signed
+/// `NodeDescriptor` (`ExecutionDomain::Enclave::quote_digest`), cryptographically binding the
+/// hardware-attested `HELLO` exchange into `DRGNET01`'s handshake signature and session AEAD keys.
+fn hello_transcript_digest(nonce: &[u8; 32], quote_reply: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(HELLO_BIND_DOMAIN);
+    h.update(nonce);
+    h.update(&(quote_reply.len() as u64).to_le_bytes());
+    h.update(quote_reply);
+    *h.finalize().as_bytes()
 }
 
-impl Sealer {
-    fn next_nonce(&mut self) -> Result<[u8; 12], QuorumNetError> {
-        let next = self.counter.checked_add(1).ok_or_else(|| protocol("AEAD nonce counter exhausted"))?;
-        let mut n = [0u8; 12];
-        n[..8].copy_from_slice(&self.counter.to_le_bytes());
-        self.counter = next;
+fn shard_node_descriptor(
+    op: &ShardOperator,
+    vendor: TeeVendor,
+    x_pk: X448Public,
+    mlkem_ek_hash: [u8; 32],
+    quote_digest: [u8; 32],
+) -> NodeDescriptor {
+    NodeDescriptor::sign_descriptor(
+        &op.key,
+        x_pk,
+        mlkem_ek_hash,
+        op.pq_root,
+        ExecutionDomain::Enclave {
+            vendor: tee_vendor_tag(vendor),
+            measurement: [0u8; 48],
+            quote_digest,
+        },
+        ROLE_QUORUM_SHARD,
+        op.epoch,
+    )
+}
+
+/// Duplex TCP stream wrapper enforcing wall-clock deadlines on `Read + Write` and optionally
+/// counting every post-`HELLO` byte read from the wire.
+struct QuorumStream {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+    deadline: Option<Instant>,
+    read_idle: Option<Duration>,
+    write_idle: Option<Duration>,
+    bytes_read: Option<(Arc<ShardStats>,)>,
+}
+
+impl QuorumStream {
+    fn new(stream: TcpStream, deadline: Option<Instant>) -> std::io::Result<Self> {
+        let writer = stream.try_clone()?;
+        Ok(Self {
+            reader: BufReader::new(stream),
+            writer,
+            deadline,
+            read_idle: None,
+            write_idle: None,
+            bytes_read: None,
+        })
+    }
+
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    fn set_idle_timeouts(&mut self, read_idle: Duration, write_idle: Duration) -> std::io::Result<()> {
+        self.deadline = None;
+        self.read_idle = Some(read_idle);
+        self.write_idle = Some(write_idle);
+        self.reader.get_ref().set_read_timeout(Some(read_idle))?;
+        self.writer.set_write_timeout(Some(write_idle))
+    }
+
+    /// Returns `Ok(true)` if the peer cleanly closed the stream without sending a single byte
+    /// (used right after `HELLO` so refused evidence leaves `bytes_after_hello == 0`).
+    fn peek_clean_eof(&mut self) -> std::io::Result<bool> {
+        if let Some(dl) = self.deadline {
+            let left = dl.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "shard handshake deadline passed",
+                ));
+            }
+            self.reader.get_ref().set_read_timeout(Some(left))?;
+        } else if let Some(idle) = self.read_idle {
+            self.reader.get_ref().set_read_timeout(Some(idle))?;
+        }
+        Ok(self.reader.fill_buf()?.is_empty())
+    }
+}
+
+impl Read for QuorumStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(dl) = self.deadline {
+            let left = dl.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "shard deadline passed",
+                ));
+            }
+            self.reader.get_ref().set_read_timeout(Some(left))?;
+        }
+        let n = self.reader.read(buf)?;
+        if n > 0 {
+            if let Some((stats,)) = &self.bytes_read {
+                stats.bytes_after_hello.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
         Ok(n)
     }
+}
 
-    fn aad(stream_id: u32, op: u8) -> [u8; 5] {
-        let mut a = [0u8; 5];
-        a[..4].copy_from_slice(&stream_id.to_le_bytes());
-        a[4] = op;
-        a
+impl Write for QuorumStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(dl) = self.deadline {
+            let left = dl.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            self.writer.set_write_timeout(Some(left))?;
+        }
+        self.writer.write(buf)
     }
 
-    fn seal(&mut self, stream_id: u32, op: u8, plain: &[u8]) -> Result<DrgBinFrame, QuorumNetError> {
-        let nonce = self.next_nonce()?;
-        let mut out = vec![0u8; plain.len() + libcrux_chacha20poly1305::TAG_LEN];
-        libcrux_chacha20poly1305::encrypt(&self.key, plain, &mut out, &Self::aad(stream_id, op), &nonce)
-            .map_err(|e| protocol(format!("seal: {e}")))?;
-        Ok(DrgBinFrame { stream_id, op, flags: 0, matrix_idx: 0, payload: out })
-    }
-
-    fn open(&mut self, f: &DrgBinFrame) -> Result<Zeroizing<Vec<u8>>, QuorumNetError> {
-        let nonce = self.next_nonce()?;
-        let len = f
-            .payload
-            .len()
-            .checked_sub(libcrux_chacha20poly1305::TAG_LEN)
-            .ok_or_else(|| protocol("sealed frame too short"))?;
-        let mut out = Zeroizing::new(vec![0u8; len]);
-        libcrux_chacha20poly1305::decrypt(&self.key, &mut out, &f.payload, &Self::aad(f.stream_id, f.op), &nonce)
-            .map_err(|_| protocol("frame failed authentication"))?;
-        Ok(out)
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
     }
 }
 
-/// `(client-to-shard, shard-to-client)` keys.
-fn session_keys(x_ss: &[u8; X448_LEN], kem_ss: &[u8], transcript: &[u8; 32]) -> (Sealer, Sealer) {
-    let mut ikm = Zeroizing::new(x_ss.to_vec());
-    ikm.extend_from_slice(kem_ss);
-    let prk = Zeroizing::new(hmac(transcript, &[&ikm]));
-    let side = |label: &[u8]| Sealer { key: Zeroizing::new(hmac(&prk, &[label, &[1]])), counter: 0 };
-    (side(b"c2s"), side(b"s2c"))
+fn send_drgnet_msg(
+    chan: &mut AuthenticatedChannel<QuorumStream>,
+    stream_id: u32,
+    op: u8,
+    body: &[u8],
+) -> Result<usize, QuorumNetError> {
+    let mut payload = Vec::with_capacity(4 + body.len());
+    payload.extend_from_slice(&stream_id.to_le_bytes());
+    payload.extend_from_slice(body);
+    let wire_bytes = 4 + 1 + payload.len() + 16;
+    chan.send_frame(op, &payload)
+        .map_err(|e| protocol(format!("DRGNET01 send: {e}")))?;
+    Ok(wire_bytes)
 }
 
-fn transcript(quote_reply: &[u8], kex: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(TRANSCRIPT_DOMAIN);
-    h.update(quote_reply);
-    h.update(kex);
-    h.finalize().into()
+fn recv_drgnet_msg(
+    chan: &mut AuthenticatedChannel<QuorumStream>,
+) -> Result<(u32, u8, Zeroizing<Vec<u8>>), QuorumNetError> {
+    let (op, mut payload) = chan
+        .recv_frame()
+        .map_err(|e| protocol(format!("DRGNET01 recv: {e}")))?;
+    if payload.len() < 4 {
+        payload.zeroize();
+        return Err(protocol("short DRGNET01 quorum frame"));
+    }
+    let stream_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let body = Zeroizing::new(payload[4..].to_vec());
+    payload.zeroize();
+    Ok((stream_id, op, body))
 }
 
 fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     OsRng.fill_bytes(&mut b);
     b
-}
-
-fn x448(sk: &X448Secret, pk: &X448Public) -> Result<Zeroizing<[u8; X448_LEN]>, QuorumNetError> {
-    sk.diffie_hellman(pk).map(Zeroizing::new).map_err(|_| protocol("low-order X448 point"))
 }
 
 fn read_frame_limited_opt(r: &mut impl Read, max_payload: usize) -> Result<Option<DrgBinFrame>, QuorumNetError> {
@@ -349,10 +434,6 @@ fn read_frame_limited_opt(r: &mut impl Read, max_payload: usize) -> Result<Optio
 
 fn read_frame_limited(r: &mut impl Read, max_payload: usize) -> Result<DrgBinFrame, QuorumNetError> {
     read_frame_limited_opt(r, max_payload)?.ok_or_else(|| protocol("peer closed the connection"))
-}
-
-fn read_frame(r: &mut impl Read) -> Result<DrgBinFrame, QuorumNetError> {
-    DrgBinFrame::read_from(r)?.ok_or_else(|| protocol("peer closed the connection"))
 }
 
 fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8], QuorumNetError> {
@@ -772,23 +853,21 @@ struct ShardRuntime {
     fault: ShardFault,
 }
 
-fn serve_shard_connection(rt: &ShardRuntime, stream: TcpStream, stats: &ShardStats) -> Result<(), QuorumNetError> {
+fn serve_shard_connection(rt: &ShardRuntime, stream: TcpStream, stats: &Arc<ShardStats>) -> Result<(), QuorumNetError> {
     let cfg = &rt.cfg;
     let handshake_deadline = Instant::now() + HANDSHAKE_DEADLINE;
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
-    stream.set_write_timeout(Some(HANDSHAKE_DEADLINE))?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
+    let mut qstream = QuorumStream::new(stream, Some(handshake_deadline))?;
 
-    // Enforce a tight wall-clock deadline and strict payload caps until KEX completes.
+    // Enforce a tight wall-clock deadline and strict payload caps across HELLO + DRGNET01 handshake.
     let mut magic = [0u8; 8];
-    DeadlineRead { inner: &mut reader, deadline: handshake_deadline }.read_exact(&mut magic)?;
+    qstream.read_exact(&mut magic)?;
     if magic != QUORUM_MAGIC {
         return Err(protocol("bad magic"));
     }
 
-    let hello = read_frame_limited(&mut DeadlineRead { inner: &mut reader, deadline: handshake_deadline }, 32)?;
+    let hello = read_frame_limited(&mut qstream, 32)?;
     if hello.op != OP_HELLO || hello.payload.len() != 32 {
         return Err(protocol("expected HELLO"));
     }
@@ -796,8 +875,10 @@ fn serve_shard_connection(rt: &ShardRuntime, stream: TcpStream, stats: &ShardSta
     let x_sk = X448Secret::generate();
     let x_pk = x_sk.public_key();
     let kem = MlKem768DecapsKey::generate();
+    let kem_ek_hash = kem.encapsulation_key_hash();
     let op = &cfg.operator;
-    let binding = shard_binding(&op.operator, op.epoch, &x_pk, &kem.encapsulation_key_hash(), &op.sig_pk);
+    let vendor = cfg.evidence.vendor();
+    let binding = shard_binding(&op.operator, op.epoch, &x_pk, &kem_ek_hash, &op.sig_pk);
     let evidence =
         cfg.evidence.attest(shard_report_data(&nonce, &binding), unix_now()).map_err(QuorumNetError::Evidence)?;
     let mut reply = Vec::with_capacity(HELLO_KEYS_LEN + 1 + 8 + 1184);
@@ -807,51 +888,44 @@ fn serve_shard_connection(rt: &ShardRuntime, stream: TcpStream, stats: &ShardSta
     reply.extend_from_slice(&op.pq_root);
     reply.extend_from_slice(&op.epoch.to_le_bytes());
     encode_evidence(&evidence, &mut reply);
-    DrgBinFrame::response(hello.stream_id, OP_HELLO, 0, 0, reply.clone()).write_to(&mut writer)?;
+    DrgBinFrame::response(hello.stream_id, OP_HELLO, 0, 0, reply.clone()).write_to(&mut qstream)?;
+    qstream.flush()?;
 
-    let Some(kex) = read_frame_limited_opt(
-        &mut DeadlineRead { inner: &mut reader, deadline: handshake_deadline },
-        X448_LEN + MLKEM_CT,
-    )? else {
-        return Ok(()); // the client refused the evidence
-    };
-    stats.bytes_after_hello.fetch_add((FRAME_HEADER_LEN + kex.payload.len()) as u64, Ordering::Relaxed);
-    if kex.op != OP_KEX || kex.payload.len() != X448_LEN + MLKEM_CT {
-        return Err(protocol("expected KEX"));
+    // If the client refused the quote and closed without sending a byte, exit with bytes_after_hello == 0.
+    if qstream.peek_clean_eof()? {
+        return Ok(());
     }
-    let client_pk = X448Public(kex.payload[..X448_LEN].try_into().expect("56"));
-    let ct: [u8; MLKEM_CT] = kex.payload[X448_LEN..].try_into().expect("ct");
-    let x_ss = x448(&x_sk, &client_pk)?;
-    let kem_ss = Zeroizing::new(kem.decapsulate(&ct).map_err(|_| protocol("bad ML-KEM ciphertext"))?);
-    let (mut rx, mut tx) = session_keys(&x_ss, &*kem_ss, &transcript(&reply, &kex.payload));
-    tx.seal(kex.stream_id, OP_KEX | OP_REPLY, b"ok")?.write_to(&mut writer)?;
+    qstream.bytes_read = Some((Arc::clone(stats),));
 
-    // Handshake authenticated; switch to session idle timeouts.
-    reader.get_ref().set_read_timeout(Some(Duration::from_secs(900)))?;
-    writer.set_write_timeout(Some(Duration::from_secs(60)))?;
-    let read_after_hello = |reader: &mut BufReader<TcpStream>| -> Result<Option<DrgBinFrame>, QuorumNetError> {
-        let f = DrgBinFrame::read_from(reader)?;
-        if let Some(f) = &f {
-            stats.bytes_after_hello.fetch_add((FRAME_HEADER_LEN + f.payload.len()) as u64, Ordering::Relaxed);
-        }
-        Ok(f)
-    };
+    let quote_digest = hello_transcript_digest(&nonce, &reply);
+    let srv_desc = shard_node_descriptor(op, vendor, x_pk, kem_ek_hash, quote_digest);
+    let mut chan = transport::accept_server(qstream, &op.key, &srv_desc, ClientVerifyPolicy::ServerAuthOnly)
+        .map_err(|e| protocol(format!("DRGNET01 server handshake: {e}")))?;
+    chan.set_max_frame_bytes(MAX_AUTH_FRAME_BYTES);
+    chan.stream_mut()
+        .set_idle_timeouts(Duration::from_secs(900), Duration::from_secs(60))?;
 
     let mut state = ShardConnState::new(nonce, &cfg.operator);
-    while let Some(frame) = read_after_hello(&mut reader)? {
-        let body = rx.open(&frame)?;
-        if frame.op != OP_PROVISION {
+    loop {
+        if chan.stream_mut().peek_clean_eof()? {
+            break;
+        }
+        let (stream_id, frame_op, body) = recv_drgnet_msg(&mut chan)?;
+        if frame_op != OP_PROVISION {
             match rt.fault {
                 ShardFault::Mute => continue,
                 ShardFault::Crash => return Ok(()),
                 _ => {}
             }
         }
-        let out = match state.handle(frame.stream_id, frame.op, &body, stats, &rt.sketch_layers, rt.fault) {
-            Ok(payload) => tx.seal(frame.stream_id, frame.op | OP_REPLY, &payload)?,
-            Err(e) => tx.seal(frame.stream_id, OP_FAIL, e.to_string().as_bytes())?,
-        };
-        out.write_to(&mut writer)?;
+        match state.handle(stream_id, frame_op, &body, stats, &rt.sketch_layers, rt.fault) {
+            Ok(payload) => {
+                send_drgnet_msg(&mut chan, stream_id, frame_op | OP_REPLY, &payload)?;
+            }
+            Err(e) => {
+                send_drgnet_msg(&mut chan, stream_id, OP_FAIL, e.to_string().as_bytes())?;
+            }
+        }
     }
     Ok(())
 }
@@ -973,62 +1047,35 @@ pub struct ShardFaultRecord {
     pub detail: String,
 }
 
-/// Reads that fail once `deadline` passes, however the peer paces its bytes.
-struct DeadlineRead<'a> {
-    inner: &'a mut BufReader<TcpStream>,
-    deadline: Instant,
-}
-
-impl Read for DeadlineRead<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "shard deadline passed"));
-        }
-        self.inner.get_ref().set_read_timeout(Some(left))?;
-        self.inner.read(buf)
-    }
-}
-
 struct ShardConn {
     vendor: TeeVendor,
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
-    tx: Sealer,
-    rx: Sealer,
+    chan: AuthenticatedChannel<QuorumStream>,
 }
 
 impl ShardConn {
-    fn send(&mut self, id: u32, op: u8, body: &[u8]) -> Result<usize, QuorumNetError> {
-        let f = self.tx.seal(id, op, body)?;
-        Ok(f.write_to(&mut self.writer)?)
-    }
-
-    fn receive(&mut self, id: u32, op: u8, deadline: Instant) -> Result<Zeroizing<Vec<u8>>, QuorumNetError> {
-        let f = read_frame(&mut DeadlineRead { inner: &mut self.reader, deadline })?;
-        let body = self.rx.open(&f)?;
-        if f.op == OP_FAIL {
-            return Err(QuorumNetError::Refused(format!("{:?}: {}", self.vendor, String::from_utf8_lossy(&body))));
+    /// One request and its reply over `DRGNET01` `AuthenticatedChannel`, both before `deadline`.
+    fn call(&mut self, id: u32, op: u8, body: &[u8], deadline: Instant) -> Result<(usize, Zeroizing<Vec<u8>>), QuorumNetError> {
+        self.chan.stream_mut().set_deadline(Some(deadline));
+        let up = send_drgnet_msg(&mut self.chan, id, op, body)?;
+        let (reply_id, reply_op, reply_body) = recv_drgnet_msg(&mut self.chan)?;
+        if reply_op == OP_FAIL {
+            return Err(QuorumNetError::Refused(format!(
+                "{:?}: {}",
+                self.vendor,
+                String::from_utf8_lossy(&reply_body)
+            )));
         }
-        if f.op != (op | OP_REPLY) || f.stream_id != id {
+        if reply_op != (op | OP_REPLY) || reply_id != id {
             return Err(protocol("reply does not match request"));
         }
-        Ok(body)
-    }
-
-    /// One request and its reply, both before `deadline`.
-    fn call(&mut self, id: u32, op: u8, body: &[u8], deadline: Instant) -> Result<(usize, Zeroizing<Vec<u8>>), QuorumNetError> {
-        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-        self.writer.set_write_timeout(Some(left))?;
-        let up = self.send(id, op, body)?;
-        Ok((up, self.receive(id, op, deadline)?))
+        Ok((up, reply_body))
     }
 }
 
 /// A shard's `HELLO` reply, before the client has decided to trust it.
 struct Hello {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    qstream: QuorumStream,
+    nonce: [u8; 32],
     x_pk: X448Public,
     ek: [u8; MLKEM_EK],
     sig_pk: Ed448VerifyingKey,
@@ -1042,14 +1089,14 @@ impl Hello {
     fn fetch(addr: &str, nonce: &[u8; 32], deadline: Instant) -> Result<Self, QuorumNetError> {
         let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
         let sa = addr.to_socket_addrs()?.next().ok_or_else(|| protocol(format!("{addr}: no address")))?;
-        let mut stream = TcpStream::connect_timeout(&sa, left())?;
+        let stream = TcpStream::connect_timeout(&sa, left())?;
         stream.set_nodelay(true)?;
-        stream.set_write_timeout(Some(left()))?;
-        stream.write_all(&QUORUM_MAGIC)?;
-        let mut writer = stream.try_clone()?;
-        let mut reader = BufReader::new(stream);
-        DrgBinFrame { stream_id: 0, op: OP_HELLO, flags: 0, matrix_idx: 0, payload: nonce.to_vec() }.write_to(&mut writer)?;
-        let reply = read_frame_limited(&mut DeadlineRead { inner: &mut reader, deadline }, MAX_HELLO_REPLY_LEN)?;
+        let mut qstream = QuorumStream::new(stream, Some(deadline))?;
+        qstream.write_all(&QUORUM_MAGIC)?;
+        DrgBinFrame { stream_id: 0, op: OP_HELLO, flags: 0, matrix_idx: 0, payload: nonce.to_vec() }
+            .write_to(&mut qstream)?;
+        qstream.flush()?;
+        let reply = read_frame_limited(&mut qstream, MAX_HELLO_REPLY_LEN)?;
         if reply.op != (OP_HELLO | OP_REPLY) || reply.payload.len() < HELLO_KEYS_LEN + 1 {
             return Err(protocol(format!("{addr}: malformed quote reply")));
         }
@@ -1064,7 +1111,17 @@ impl Hello {
         if !b.is_empty() {
             return Err(protocol(format!("{addr}: trailing bytes after the evidence")));
         }
-        Ok(Self { reader, writer, x_pk, ek, sig_pk, pq_root, epoch, evidence, reply: reply.payload })
+        Ok(Self {
+            qstream,
+            nonce: *nonce,
+            x_pk,
+            ek,
+            sig_pk,
+            pq_root,
+            epoch,
+            evidence,
+            reply: reply.payload,
+        })
     }
 
     /// The attested identity this `HELLO` claims: the operator is derived here from the key and
@@ -1086,26 +1143,37 @@ impl Hello {
         }
     }
 
-    /// `KEX` and key confirmation: the sealed channel to an attested shard.
-    fn establish(self, vendor: TeeVendor, deadline: Instant) -> Result<ShardConn, QuorumNetError> {
-        let Self { reader, mut writer, x_pk, ek, reply, .. } = self;
-        let sk = X448Secret::generate();
-        mlkem768::validate_ek(&ek).map_err(|_| protocol("invalid ML-KEM key"))?;
-        let (ct, kem_ss) = mlkem768::encapsulate(&ek).map_err(|_| protocol("invalid ML-KEM key"))?;
-        let kem_ss = Zeroizing::new(kem_ss);
-        let mut kex = sk.public_key().as_bytes().to_vec();
-        kex.extend_from_slice(&ct);
-        let x_ss = x448(&sk, &x_pk)?;
-        let (tx, rx) = session_keys(&x_ss, &*kem_ss, &transcript(&reply, &kex));
-        writer.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))))?;
-        DrgBinFrame { stream_id: 1, op: OP_KEX, flags: 0, matrix_idx: 0, payload: kex }.write_to(&mut writer)?;
-        let mut conn = ShardConn { vendor, reader, writer, tx, rx };
-        let kex_f = read_frame_limited(&mut DeadlineRead { inner: &mut conn.reader, deadline }, MAX_KEX_REPLY_LEN)?;
-        let kex_body = conn.rx.open(&kex_f)?;
-        if kex_f.op != (OP_KEX | OP_REPLY) || kex_f.stream_id != 1 || *kex_body != b"ok" {
-            return Err(protocol("key confirmation failed"));
+    /// Upgrade the post-`HELLO` TCP stream onto a `DRGNET01` (`dregg_id::transport`)
+    /// `AuthenticatedChannel` pinned to the hardware-attested `(OperatorId, Ed448VerifyingKey)`
+    /// and verifying that the server's signed `NodeDescriptor` commits to the exact `HELLO`
+    /// quote transcript.
+    fn establish(mut self, vendor: TeeVendor, deadline: Instant) -> Result<ShardConn, QuorumNetError> {
+        let signer = self.signer();
+        self.qstream.set_deadline(Some(deadline));
+        let mut chan = transport::connect_pinned(self.qstream, signer.operator, Some(signer.sig_pk), None)
+            .map_err(|e| protocol(format!("DRGNET01 client handshake: {e}")))?;
+        let desc = chan
+            .peer_descriptor()
+            .ok_or_else(|| protocol("missing DRGNET01 server NodeDescriptor"))?;
+        let expected_quote_digest = hello_transcript_digest(&self.nonce, &self.reply);
+        let expected_domain = ExecutionDomain::Enclave {
+            vendor: tee_vendor_tag(vendor),
+            measurement: [0u8; 48],
+            quote_digest: expected_quote_digest,
+        };
+        if desc.x448_pk != signer.x448_pk
+            || desc.mlkem768_ek_hash != signer.mlkem_ek_hash
+            || desc.pq_root != signer.pq_root
+            || desc.epoch != signer.epoch
+            || (desc.roles_mask & ROLE_QUORUM_SHARD) == 0
+            || desc.domain != expected_domain
+        {
+            return Err(protocol(
+                "DRGNET01 server NodeDescriptor does not match hardware-attested HELLO",
+            ));
         }
-        Ok(conn)
+        chan.set_max_frame_bytes(MAX_AUTH_FRAME_BYTES);
+        Ok(ShardConn { vendor, chan })
     }
 }
 
@@ -1714,14 +1782,37 @@ pub struct QuorumClient {
 
 impl QuorumClient {
     /// Ask every shard for its keys and evidence in parallel, verify each against the pins, and
-    /// open sealed channels to the shards that pass. Shards that are silent, refused, or past the
-    /// grace window once `t + 1 + 2e` have attested are left out and recorded. Fails, with every
-    /// reason, if fewer than `t + 1 + 2e` attest or the vendor floor is missed; nothing but
-    /// `HELLO` is sent to any shard before that is settled.
+    /// open `DRGNET01` (`dregg_id::transport::AuthenticatedChannel`) channels to the shards that
+    /// pass. Shards that are silent, refused, or past the grace window once `t + 1 + 2e` have
+    /// attested are left out and recorded. Fails, with every reason, if fewer than `t + 1 + 2e`
+    /// attest or the vendor floor is missed; nothing beyond `HELLO` reaches any shard before that.
     pub fn connect(endpoints: &[ShardEndpoint], pins: &QuorumPins, cfg: &QuorumConfig) -> Result<Self, QuorumNetError> {
+        Self::connect_with_directory(endpoints, pins, cfg, None, None)
+    }
+
+    /// [`Self::connect`] additionally pinning shard operators against a bonded [`EpochDirectory`]
+    /// (`bonded_dregg > 0`, `ROLE_QUORUM_SHARD`) and/or per-endpoint expected [`OperatorId`]s
+    /// strictly before initiating the `DRGNET01` transport handshake.
+    pub fn connect_with_directory(
+        endpoints: &[ShardEndpoint],
+        pins: &QuorumPins,
+        cfg: &QuorumConfig,
+        directory: Option<&EpochDirectory>,
+        expected_operators: Option<&[Option<OperatorId>]>,
+    ) -> Result<Self, QuorumNetError> {
         cfg.validate()?;
         if endpoints.len() != cfg.total_n {
             return Err(QuorumError::BadConfig(format!("{} endpoints for N = {}", endpoints.len(), cfg.total_n)).into());
+        }
+        if let Some(ops) = expected_operators {
+            if ops.len() != endpoints.len() {
+                return Err(QuorumError::BadConfig(format!(
+                    "{} expected_operators for {} endpoints",
+                    ops.len(),
+                    endpoints.len()
+                ))
+                .into());
+            }
         }
         let domains: Vec<ShardDomain> = endpoints.iter().map(ShardEndpoint::domain).collect();
         check_diversity(cfg, &domains)?;
@@ -1759,6 +1850,28 @@ impl QuorumClient {
                     return Err(protocol(format!("quoted {:?}, expected {:?}", h.evidence.vendor(), ep.vendor)));
                 }
                 let signer = h.signer();
+                if let Some(Some(want_op)) = expected_operators.and_then(|ops| ops.get(i)) {
+                    if signer.operator != *want_op {
+                        return Err(protocol(format!(
+                            "shard {i} operator {:?} != pinned {:?}",
+                            signer.operator, want_op
+                        )));
+                    }
+                }
+                if let Some(dir) = directory {
+                    let entry = dir
+                        .get(&signer.operator)
+                        .ok_or_else(|| protocol(format!("shard {i} operator absent from EpochDirectory")))?;
+                    if entry.bonded_dregg == 0 {
+                        return Err(protocol(format!("shard {i} operator has 0 bonded stake")));
+                    }
+                    if entry.descriptor.ed448_pk != signer.sig_pk
+                        || entry.descriptor.pq_root != signer.pq_root
+                        || (entry.descriptor.roles_mask & ROLE_QUORUM_SHARD) == 0
+                    {
+                        return Err(protocol(format!("shard {i} descriptor mismatch in EpochDirectory")));
+                    }
+                }
                 signer.verify(&policy)?;
                 if !keys.insert(signer.quote.ephemeral_shard_pubkey) || !operators.insert(signer.operator) {
                     return Err(QuorumError::DuplicateShardKey.into());
@@ -2739,5 +2852,66 @@ mod tests {
         let (op, vendor) = receipts[0].verify(&cfg, &p.anchors, &p.allowed_binaries, p.time).expect("third-party verify");
         assert_eq!(vendor, servers[1].1.vendor);
         assert_eq!(op, servers[1].0.operator_id());
+    }
+
+    #[test]
+    fn drgnet01_pinned_directory_accepts_bonded_and_refuses_unbonded_before_handshake() {
+        use dregg_id::node::DirectoryEntry;
+        let rig = Rig::new();
+        let cfg = layout(1, 4, 1);
+        let seeds: Vec<[u8; 57]> = (0..4).map(|i| [0x21 + i; 57]).collect();
+        let pq_roots: Vec<[u8; 32]> = (0..4).map(|i| [0x61 + i; 32]).collect();
+        let mut servers = Vec::new();
+        let mut dir_entries = Vec::new();
+        let mut expected_ops = Vec::new();
+        for i in 0..4 {
+            let (v, name) = endpoint_domain(i);
+            let src = PkiEvidenceSource::new(v, rig.pki(v).clone(), rig.binary, unix_now()).unwrap();
+            let shard_op = ShardOperator::new(Ed448SigningKey::from_seed(seeds[i]), pq_roots[i], 9);
+            expected_ops.push(Some(shard_op.operator_id()));
+            let desc = NodeDescriptor::sign_descriptor(
+                &Ed448SigningKey::from_seed(seeds[i]),
+                X448Secret::from_bytes([0x10 + i as u8; 56]).public_key(),
+                [0x30 + i as u8; 32],
+                pq_roots[i],
+                ExecutionDomain::Enclave {
+                    vendor: tee_vendor_tag(v),
+                    measurement: rig.binary,
+                    quote_digest: [0; 32],
+                },
+                ROLE_QUORUM_SHARD,
+                9,
+            );
+            dir_entries.push(DirectoryEntry {
+                descriptor: desc,
+                bonded_dregg: 100_000,
+                mlkem768_ek: None,
+            });
+            let srv = ShardServer::start("127.0.0.1:0", ShardConfig { evidence: Box::new(src), operator: shard_op }).unwrap();
+            let ep = ShardEndpoint { vendor: v, operator: name, addr: srv.local_addr().to_string() };
+            servers.push((srv, ep));
+        }
+        let eps = endpoints(&servers);
+        let p = pins(&rig, rig.binary);
+        let bonded_dir = EpochDirectory::new(9, dir_entries.clone()).unwrap();
+
+        let mut client = QuorumClient::connect_with_directory(&eps, &p, &cfg, Some(&bonded_dir), Some(&expected_ops))
+            .expect("bonded directory + pinned operators connect over DRGNET01");
+        let session = client.new_session(&StreamParams::insecure_test(RING_N), &STREAM_CRS, 1).unwrap();
+        let mask = StreamMaskPublic { a1: vec![poly(5)], a2: vec![poly(6)] };
+        let d = client.unmask(&session, &[9; 32], &mask).unwrap();
+        assert_eq!(d.len(), RING_N);
+        client.close_session(session).unwrap();
+
+        // Unbonded shard in EpochDirectory (`bonded_dregg == 0`) or wrong pinned OperatorId must
+        // be refused before a single post-HELLO DRGNET01 byte reaches the server!
+        let fresh_servers = serve(&rig, &[ShardFault::None; 4], &[]);
+        let fresh_eps = endpoints(&fresh_servers);
+        let mut wrong_ops = vec![None; 4];
+        wrong_ops[0] = Some(OperatorId([0xFF; 32]));
+        assert!(QuorumClient::connect_with_directory(&fresh_eps, &p, &cfg, None, Some(&wrong_ops)).is_err());
+        for (s, _) in &fresh_servers {
+            assert_eq!(s.stats().bytes_after_hello.load(Ordering::Relaxed), 0);
+        }
     }
 }

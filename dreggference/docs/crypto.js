@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // WASM-backed cryptographic & Solana transaction engine for dreggference:
-// All cryptographic math (SHA-256, SHA-512, RFC 9861 TurboSHAKE256, RFC 8032 strict Ed25519,
-// and Zero-Custodian RLWE + NTT + dual p61 x M61 Freivalds pre-decrypt Settled verification)
-// runs in compiled Rust `hfhss_wire.wasm` (wasm32-unknown-unknown) — zero pure-JS BigInt crypto.
+// Protocol signatures, Diffie-Hellman, erasure receipts, hashes, and Zero-Custodian RLWE + NTT +
+// dual p61 x M61 Freivalds pre-decrypt Settled verification run in compiled Rust `hfhss_wire.wasm`
+// (RFC 8032 strict Ed448, RFC 7748 X448, N-custodian DRGERAS1, SHA-256, RFC 9861 TurboSHAKE256).
+// Solana L1 account PDA checks and legacy transaction signing stay isolated at the L1 boundary.
 "use strict";
 
 (function (root) {
@@ -142,9 +143,15 @@
   }
 
   function bytesToBase64(bytes) {
+    if (typeof Buffer !== "undefined") return Buffer.from(bytes).toString("base64");
     let bin = "";
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     return btoa(bin);
+  }
+
+  function base64UrlToBytes(b64url) {
+    const b64 = b64url.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64url.length + 3) % 4);
+    return base64ToBytes(b64);
   }
 
   function base64ToBytes(b64) {
@@ -265,8 +272,24 @@
   const i32ViewToBigIntArr = (e, ptr, count) => Array.from(new Int32Array(e.memory.buffer, ptr, count), (v) => BigInt(v));
 
   // ---------------------------------------------------------------------------
-  // Core Hash & Ed25519 Primitives (100% Compiled Rust WASM)
+  // Core Hash, Ed448, X448 & N-Custodian Erasure Primitives (100% Rust WASM)
   // ---------------------------------------------------------------------------
+  const ED448_SEED_LEN = 57;
+  const ED448_PK_LEN = 57;
+  const ED448_SIG_LEN = 114;
+  const X448_LEN = 56;
+  const ERASURE_REJECT_NAMES = [
+    null,
+    "MalformedEncoding",
+    "TranscriptBinding",
+    "ValueRelation",
+    "MacRelation",
+    "StateMacCheck",
+    "PrevCommitMismatch",
+    "CustodianMismatch",
+    "InvalidSignature",
+  ];
+
   function sha256(msg) {
     const bytes = msg instanceof Uint8Array ? msg : new Uint8Array(msg);
     return withBufs([bytes, 32], (e, [pIn, pOut]) => {
@@ -287,34 +310,105 @@
     });
   }
 
-  function edIsOnCurve(bytes) {
-    if (bytes.length !== 32) return false;
-    return withBufs([new Uint8Array(bytes)], (e, [pPk]) => e.wasm_ed25519_is_on_curve(pPk) !== 0);
+  function ed448IsValidPk(pk57) {
+    if (!pk57 || pk57.length !== ED448_PK_LEN) return false;
+    return withBufs([new Uint8Array(pk57)], (e, [pPk]) => e.wasm_ed448_is_valid_pk(pPk) !== 0);
   }
 
-  function ed25519KeypairFromSeed(seed32) {
-    const seed = new Uint8Array(seed32);
-    if (seed.length !== 32) throw new Error("Ed25519 seed must be 32 bytes");
-    return withBufs([seed, 32, 32], (e, [pSeed, pPk, pSk]) => {
-      e.wasm_ed25519_keypair_from_seed(pSeed, pPk, pSk);
-      return { seed, publicKey: copyU8(e, pPk, 32), x25519Secret: copyU8(e, pSk, 32) };
+  function ed448KeypairFromSeed(seed57) {
+    const seed = new Uint8Array(seed57);
+    if (seed.length !== ED448_SEED_LEN) throw new Error("Ed448 seed must be 57 bytes");
+    return withBufs([seed, ED448_PK_LEN], (e, [pSeed, pPk]) => {
+      e.wasm_ed448_pubkey_from_seed(pSeed, pPk);
+      return { seed, publicKey: copyU8(e, pPk, ED448_PK_LEN) };
     });
   }
 
-  function ed25519Sign(seed32, message) {
-    const seed = new Uint8Array(seed32);
+  function ed448Sign(seed57, message) {
+    const seed = new Uint8Array(seed57);
+    if (seed.length !== ED448_SEED_LEN) throw new Error("Ed448 seed must be 57 bytes");
     const msg = message instanceof Uint8Array ? message : new Uint8Array(message);
-    return withBufs([seed, msg, 64], (e, [pSeed, pMsg, pSig]) => {
-      e.wasm_ed25519_sign(pSeed, pMsg, msg.length, pSig);
-      return copyU8(e, pSig, 64);
+    return withBufs([seed, msg, ED448_SIG_LEN], (e, [pSeed, pMsg, pSig]) => {
+      e.wasm_ed448_sign(pSeed, pMsg, msg.length, pSig);
+      return copyU8(e, pSig, ED448_SIG_LEN);
     });
   }
 
-  function ed25519Verify(pk, message, signature) {
-    if (pk.length !== 32 || signature.length !== 64) return false;
+  function ed448Verify(pk57, message, sig114) {
+    if (!pk57 || !sig114 || pk57.length !== ED448_PK_LEN || sig114.length !== ED448_SIG_LEN) return false;
     const msg = message instanceof Uint8Array ? message : new Uint8Array(message);
-    return withBufs([new Uint8Array(pk), msg, new Uint8Array(signature)], (e, [pPk, pMsg, pSig]) => {
-      return e.wasm_ed25519_verify_strict(pPk, pMsg, msg.length, pSig) !== 0;
+    return withBufs([new Uint8Array(pk57), msg, new Uint8Array(sig114)], (e, [pPk, pMsg, pSig]) => {
+      return e.wasm_ed448_verify_strict(pPk, pMsg, msg.length, pSig) !== 0;
+    });
+  }
+
+  function x448PublicKey(sk56) {
+    const sk = new Uint8Array(sk56);
+    if (sk.length !== X448_LEN) throw new Error("X448 secret key must be 56 bytes");
+    return withBufs([sk, X448_LEN], (e, [pSk, pPk]) => {
+      e.wasm_x448_public_key(pSk, pPk);
+      return copyU8(e, pPk, X448_LEN);
+    });
+  }
+
+  function x448DiffieHellman(sk56, u56) {
+    const sk = new Uint8Array(sk56);
+    const u = new Uint8Array(u56);
+    if (sk.length !== X448_LEN || u.length !== X448_LEN) throw new Error("X448 inputs must be 56 bytes");
+    return withBufs([sk, u, X448_LEN], (e, [pSk, pU, pOut]) => {
+      const ok = e.wasm_x448_mul(pSk, pU, pOut);
+      return ok !== 0 ? copyU8(e, pOut, X448_LEN) : null;
+    });
+  }
+
+  function flattenFixedVec(items, itemLen, count, label) {
+    if (items instanceof Uint8Array) {
+      if (items.length !== count * itemLen) {
+        throw new Error(`${label} must be ${count * itemLen} bytes`);
+      }
+      return items;
+    }
+    if (!Array.isArray(items) || items.length !== count) {
+      throw new Error(`${label} must have ${count} entries of ${itemLen} bytes`);
+    }
+    for (const it of items) {
+      if (!it || it.length !== itemLen) {
+        throw new Error(`${label} entry must be ${itemLen} bytes`);
+      }
+    }
+    return concatBytes(items.map((it) => (it instanceof Uint8Array ? it : new Uint8Array(it))));
+  }
+
+  function verifyErasureReceipt({
+    receipt,
+    programId,
+    jobId,
+    nCustodians,
+    custodianPks,
+    prevCommits,
+    settlementBind = true,
+  }) {
+    const rec = receipt instanceof Uint8Array ? receipt : new Uint8Array(receipt);
+    const prog = programId instanceof Uint8Array ? programId : new Uint8Array(programId);
+    if (prog.length !== 32) throw new Error("programId must be 32 bytes");
+    const custFlat = flattenFixedVec(custodianPks, ED448_PK_LEN, nCustodians, "custodianPks");
+    const prevFlat = flattenFixedVec(prevCommits, 32, nCustodians, "prevCommits");
+    return withBufs([rec, prog, custFlat, prevFlat], (e, [pRec, pProg, pCust, pPrev]) => {
+      const rc = e.wasm_verify_erasure_receipt(
+        pRec,
+        rec.length,
+        pProg,
+        BigInt(jobId),
+        nCustodians,
+        pCust,
+        pPrev,
+        settlementBind ? 1 : 0
+      );
+      return {
+        ok: rc === 0,
+        code: rc,
+        error: ERASURE_REJECT_NAMES[rc] || "MalformedEncoding",
+      };
     });
   }
 
@@ -609,15 +703,79 @@
   };
 
   // ---------------------------------------------------------------------------
-  // Solana PDA Derivation & DRGCHN01 Legacy Transaction Builder
+  // Solana L1 Address Boundary (PDA Off-Curve Check & WebCrypto L1 Tx Signing)
   // ---------------------------------------------------------------------------
   const PDA_MARKER = asciiBytes("ProgramDerivedAddress");
   const SYSTEM_PROGRAM_ID = new Uint8Array(32);
+  const SOL_L1_P = (1n << 255n) - 19n;
+  const solModPow = (base, exp) => {
+    let r = 1n;
+    let x = ((base % SOL_L1_P) + SOL_L1_P) % SOL_L1_P;
+    let k = exp;
+    while (k > 0n) {
+      if (k & 1n) r = (r * x) % SOL_L1_P;
+      x = (x * x) % SOL_L1_P;
+      k >>= 1n;
+    }
+    return r;
+  };
+  const SOL_L1_D = (SOL_L1_P - ((121665n * solModPow(121666n, SOL_L1_P - 2n)) % SOL_L1_P)) % SOL_L1_P;
+  const SOL_L1_SQRT_M1 = solModPow(2n, (SOL_L1_P - 1n) >> 2n);
+  const SOL_L1_PKCS8_PREFIX = Uint8Array.from([
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+    0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+  ]);
+
+  function solanaL1IsOnCurve(bytes32) {
+    if (!bytes32 || bytes32.length !== 32) return false;
+    let y = 0n;
+    for (let i = 0; i < 32; i++) y |= BigInt(bytes32[i]) << BigInt(8 * i);
+    const sign = Number((y >> 255n) & 1n);
+    y &= (1n << 255n) - 1n;
+    if (y >= SOL_L1_P) return false;
+    const y2 = (y * y) % SOL_L1_P;
+    const u = (y2 + SOL_L1_P - 1n) % SOL_L1_P;
+    const v = (((SOL_L1_D * y2) % SOL_L1_P) + 1n) % SOL_L1_P;
+    const x2 = (u * solModPow(v, SOL_L1_P - 2n)) % SOL_L1_P;
+    if (x2 === 0n) return sign === 0;
+    let x = solModPow(x2, (SOL_L1_P + 3n) >> 3n);
+    if ((x * x) % SOL_L1_P !== x2) x = (x * SOL_L1_SQRT_M1) % SOL_L1_P;
+    return (x * x) % SOL_L1_P === x2;
+  }
+
+  async function solanaL1KeypairFromSeed(seed32) {
+    const seed = new Uint8Array(seed32);
+    if (seed.length !== 32) throw new Error("Solana L1 burner seed must be 32 bytes");
+    const pkcs8 = new Uint8Array(48);
+    pkcs8.set(SOL_L1_PKCS8_PREFIX, 0);
+    pkcs8.set(seed, 16);
+    const privateKey = await crypto.subtle.importKey("pkcs8", pkcs8, "Ed25519", true, ["sign"]);
+    const jwk = await crypto.subtle.exportKey("jwk", privateKey);
+    const publicKey = base64UrlToBytes(jwk.x);
+    return { seed, publicKey, privateKey };
+  }
+
+  async function solanaL1Sign(seed32, message) {
+    const { privateKey } = await solanaL1KeypairFromSeed(seed32);
+    const msg = message instanceof Uint8Array ? message : new Uint8Array(message);
+    return new Uint8Array(await crypto.subtle.sign("Ed25519", privateKey, msg));
+  }
+
+  async function solanaL1Verify(pk32, message, sig64) {
+    if (!pk32 || !sig64 || pk32.length !== 32 || sig64.length !== 64) return false;
+    try {
+      const key = await crypto.subtle.importKey("raw", new Uint8Array(pk32), "Ed25519", false, ["verify"]);
+      const msg = message instanceof Uint8Array ? message : new Uint8Array(message);
+      return await crypto.subtle.verify("Ed25519", key, new Uint8Array(sig64), msg);
+    } catch (_) {
+      return false;
+    }
+  }
 
   function findProgramAddress(seeds, programIdBytes) {
     for (let bump = 255; bump >= 0; bump--) {
       const candidate = sha256(concatBytes([...seeds, new Uint8Array([bump]), programIdBytes, PDA_MARKER]));
-      if (!edIsOnCurve(candidate)) {
+      if (!solanaL1IsOnCurve(candidate)) {
         return { address: candidate, base58: bytesToBase58(candidate), bump };
       }
     }
@@ -704,8 +862,8 @@
       ...compiled,
       signatures: sigs,
       serialize,
-      signWithSeed(seed32) {
-        sigs[0] = ed25519Sign(seed32, compiled.message);
+      async signWithSeed(seed32) {
+        sigs[0] = await solanaL1Sign(seed32, compiled.message);
         return serialize();
       },
     };
@@ -752,7 +910,10 @@
     u16LE, u32LE, u64LE, readU16LE, readU32LE, readU64LE, randomBytes,
     bytesToBase58, base58ToBytes, bytesToBase64, base64ToBytes,
     sha256, sha256v, turboShake256,
-    edIsOnCurve, ed25519KeypairFromSeed, ed25519Sign, ed25519Verify,
+    ED448_SEED_LEN, ED448_PK_LEN, ED448_SIG_LEN, X448_LEN,
+    ed448IsValidPk, ed448KeypairFromSeed, ed448Sign, ed448Verify,
+    x448PublicKey, x448DiffieHellman, verifyErasureReceipt,
+    solanaL1IsOnCurve, solanaL1KeypairFromSeed, solanaL1Sign, solanaL1Verify,
     channelNonce, channelStateMessage, mmrBuildAndProve, mmrVerifyProof,
     findProgramAddress, buildUnsignedLegacyTx, buildOpenChannelSolIx,
     zc: ZC,

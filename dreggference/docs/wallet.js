@@ -3,7 +3,7 @@
 // Discovers Wallet Standard Solana wallets (Talisman, Phantom, Solflare, Backpack, ...)
 // preferring solana:devnet on devnet/localnet, plus legacy window injections (window.talismanSol,
 // window.phantom.solana, window.solflare, window.backpack, window.glow, window.solana), AND
-// provides a 1-click ephemeral Devnet burner Ed25519 keypair + wallet debug inspector.
+// provides a 1-click ephemeral Devnet Solana L1 burner wallet + paired Ed448 protocol identity.
 "use strict";
 
 (function (root) {
@@ -115,9 +115,13 @@
     };
   }
 
-  function createBurnerWallet(seedOpt) {
+  async function createBurnerWallet(seedOpt, ed448SeedOpt) {
     const seed = seedOpt ? new Uint8Array(seedOpt) : root.dreggCrypto.randomBytes(32);
-    const kp = root.dreggCrypto.ed25519KeypairFromSeed(seed);
+    const kp = await root.dreggCrypto.solanaL1KeypairFromSeed(seed);
+    const ed448Seed = ed448SeedOpt
+      ? new Uint8Array(ed448SeedOpt)
+      : root.dreggCrypto.turboShake256(0x1f, [root.dreggCrypto.asciiBytes("dregg-burner/ed448/v1"), seed], 57);
+    const ed448Keypair = root.dreggCrypto.ed448KeypairFromSeed(ed448Seed);
     const b58 = root.dreggCrypto.bytesToBase58(kp.publicKey);
     return {
       name: "Devnet Ephemeral Burner",
@@ -128,12 +132,13 @@
       publicKeyBytes: kp.publicKey,
       publicKeyBase58: b58,
       keypair: kp,
+      ed448Keypair,
       async connect() {
         return { publicKeyBytes: kp.publicKey, publicKeyBase58: b58, chain: "solana:devnet" };
       },
       async signTransaction(unsignedTx) {
         if (unsignedTx && typeof unsignedTx.signWithSeed === "function") {
-          return unsignedTx.signWithSeed(kp.seed);
+          return await unsignedTx.signWithSeed(kp.seed);
         }
         throw new Error("Burner wallet expects an unsigned legacy transaction builder object");
       },
