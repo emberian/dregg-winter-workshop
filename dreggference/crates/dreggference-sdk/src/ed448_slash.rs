@@ -5,9 +5,9 @@
 use dreggference_wire::dregg_id::ed448::{Ed448SigningKey, SIGNATURE_LEN};
 use dreggference_wire::dregg_id::slash::FraudStatement;
 use dreggference_wire::ed448_slash::{
-    equivocation_fraud_digest, host_sha256, ix, pop_job_digest, pop_message,
-    OpenEd448FraudArgs, RegisterNodeIdArgs, POP_CONTEXT, SEED_ED448_JOB,
-    SEED_NODE_ID,
+    computational_fraud_digest, equivocation_fraud_digest, host_sha256, ix, pop_job_digest,
+    pop_message, OpenEd448CompFaultArgs, OpenEd448FraudArgs, RegisterNodeIdArgs, POP_CONTEXT,
+    SEED_ED448_JOB, SEED_NODE_ID,
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -37,6 +37,12 @@ pub fn pop_job_pda(program: &Address, operator: &Address) -> Address {
 pub fn fraud_digest(args: &OpenEd448FraudArgs) -> Option<[u8; 32]> {
     let stmt_a = FraudStatement::from_bytes(&args.stmt_a).ok()?;
     Some(equivocation_fraud_digest(host_sha256, &stmt_a))
+}
+
+/// Replay / job digest of a single-signature computational fault proof (`purpose::COMPUTATIONAL_FAULT`).
+pub fn comp_fault_digest(args: &OpenEd448CompFaultArgs) -> Option<[u8; 32]> {
+    let stmt = FraudStatement::from_bytes(&args.stmt).ok()?;
+    Some(computational_fraud_digest(host_sha256, &stmt))
 }
 
 /// Build the registration body, signing the proof of possession with `ed448_sk`.
@@ -95,6 +101,29 @@ pub fn ix_open_ed448_fraud_slash(
         ],
         data: args.encode_bytes().to_vec(),
     }
+}
+
+/// Build `OPEN_ED448_FRAUD_SLASH` (`23`) for a single-signature computational fault (`DRGCFLT1`).
+pub fn ix_open_ed448_comp_fault_slash(
+    program: &Address,
+    challenger: &Address,
+    offender: &Address,
+    args: &OpenEd448CompFaultArgs,
+) -> Option<Instruction> {
+    let digest = comp_fault_digest(args).unwrap_or([0u8; 32]);
+    let data = args.encode_bytes()?;
+    Some(Instruction {
+        program_id: *program,
+        accounts: vec![
+            AccountMeta::new(*challenger, true),
+            AccountMeta::new(operator_bond_pda(program, offender).0, false),
+            AccountMeta::new_readonly(node_id_pda(program, offender).0, false),
+            AccountMeta::new(ed448_job_pda(program, challenger, &digest).0, false),
+            AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data,
+    })
 }
 
 /// `budget_units = None` uses the program default.

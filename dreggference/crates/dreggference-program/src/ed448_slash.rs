@@ -15,8 +15,11 @@ use dreggference_wire::dregg_id::slash::{
     begin_statement_cursor, check_equivocation_pair, FraudStatement,
 };
 use dreggference_wire::ed448_slash::{
-    equivocation_fraud_digest, job, job_state, pop_job_digest, pop_message, purpose,    Ed448Job, OpenEd448FraudArgs, OperatorNodeIdentity, RegisterNodeIdArgs,
-    DEFAULT_STEP_UNITS, ED448_JOB_LEN, MAX_STEP_UNITS, POP_CONTEXT, SEED_ED448_JOB, SEED_NODE_ID,
+    computational_fraud_digest, equivocation_fraud_digest, job, job_state, pop_job_digest,
+    pop_message, purpose, verify_comp_fault_witness, Ed448Job, OpenEd448FraudArgs,
+    OperatorNodeIdentity, RegisterNodeIdArgs, COMP_FAULT_MAGIC, DEFAULT_STEP_UNITS, ED448_JOB_LEN,
+    MAX_COMP_FAULT_WITNESS_LEN, MAX_STEP_UNITS, POP_CONTEXT, SEED_ED448_JOB, SEED_NODE_ID,
+    SIGNED_STATEMENT_LEN,
 };
 use dreggference_wire::protocol::DreggError;
 use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
@@ -175,8 +178,12 @@ fn begin_pop_cursor(
     .map_err(|_| err(DreggError::NodeIdentityInvalid))
 }
 
-/// `OPEN_ED448_FRAUD_SLASH` (`23`): equivocation proof (two operator-signed statements for one
-/// slot with different payload digests). Accounts (`6`):
+/// `OPEN_ED448_FRAUD_SLASH` (`23`): opens either an equivocation proof (`purpose::EQUIVOCATION`,
+/// two operator-signed statements for one slot with different payload digests) or a single-lie
+/// computational fault proof (`purpose::COMPUTATIONAL_FAULT`, one operator-signed statement plus a
+/// self-verifying `DRGCFLT1` mathematical witness bound to `stmt.payload_digest`).
+///
+/// Accounts (`6`):
 /// `0: challenger(signer, w) | 1: offender_bond(w) | 2: offender_node_id(ro) |`
 /// `3: ed448_job_pda(w) | 4: opslash_pda(ro, must be empty) | 5: system_program(ro)`.
 ///
@@ -194,16 +201,19 @@ pub(crate) fn open_fraud(
     if !accounts[0].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    let args = OpenEd448FraudArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let (job_purpose, digest) = {
+        let bond = load_bond(&accounts[1], program)?;
+        let identity = load_node_id(&accounts[2], program)?;
+        if identity.operator != bond.operator {
+            return Err(err(DreggError::NodeIdentityInvalid));
+        }
+        if identity.verified != 1 {
+            return Err(err(DreggError::NodeIdentityUnverified));
+        }
+        classify_fraud_body(body, &identity.operator_id)?
+    };
     let mut bond = load_bond(&accounts[1], program)?;
     let identity = load_node_id(&accounts[2], program)?;
-    if identity.operator != bond.operator {
-        return Err(err(DreggError::NodeIdentityInvalid));
-    }
-    if identity.verified != 1 {
-        return Err(err(DreggError::NodeIdentityUnverified));
-    }
-    let digest = classify_fraud(&args, &identity.operator_id)?;
 
     verify_pda(
         accounts[4].address(),
@@ -232,7 +242,7 @@ pub(crate) fn open_fraud(
         &payer[0],
         &mut rest[2],
         &Ed448Job {
-            purpose: purpose::EQUIVOCATION,
+            purpose: job_purpose,
             state: job_state::RUNNING,
             sig_index: 0,
             bump: job_bump,
@@ -241,41 +251,86 @@ pub(crate) fn open_fraud(
             digest,
         },
     )?;
-    begin_fraud_cursor(&mut rest[2], &identity, &args)
+    begin_fraud_cursor(&mut rest[2], &identity, job_purpose, body)
 }
 
-/// Structural equivocation checks; returns the replay digest of the equivocated slot.
+/// Validates either a 2-statement equivocation or a 1-statement `DRGCFLT1` computational fault
+/// directly over `body` (zero large enum stack copies); returns `(purpose, replay_digest)`.
 #[inline(never)]
-fn classify_fraud(
-    args: &OpenEd448FraudArgs,
+fn classify_fraud_body(
+    body: &[u8],
     operator_id: &[u8; 32],
-) -> Result<[u8; 32], ProgramError> {
-    let bad = || err(DreggError::Ed448FraudInvalid);
-    let stmt_a = FraudStatement::from_bytes(&args.stmt_a).map_err(|_| bad())?;
-    let stmt_b = FraudStatement::from_bytes(&args.stmt_b).map_err(|_| bad())?;
-    if &stmt_a.accused_operator.0 != operator_id {
-        return Err(bad());
+) -> Result<(u8, [u8; 32]), ProgramError> {
+    if body.len() < SIGNED_STATEMENT_LEN + 8 {
+        return Err(err(DreggError::InvalidInstruction));
     }
-    check_equivocation_pair(&stmt_a, &stmt_b).map_err(|_| bad())?;
-    Ok(equivocation_fraud_digest(sha256, &stmt_a))
+    let bad = || err(DreggError::Ed448FraudInvalid);
+    let w = FraudStatement::WIRE_LEN;
+    let stmt_a_raw: &[u8; FraudStatement::WIRE_LEN] = body[..w].try_into().unwrap();
+    let tag = &body[SIGNED_STATEMENT_LEN..SIGNED_STATEMENT_LEN + 8];
+    if tag == &FraudStatement::MAGIC {
+        if body.len() != OpenEd448FraudArgs::BODY_LEN {
+            return Err(err(DreggError::InvalidInstruction));
+        }
+        let stmt_b_raw: &[u8; FraudStatement::WIRE_LEN] =
+            body[SIGNED_STATEMENT_LEN..SIGNED_STATEMENT_LEN + w]
+                .try_into()
+                .unwrap();
+        let stmt_a = FraudStatement::from_bytes(stmt_a_raw).map_err(|_| bad())?;
+        let stmt_b = FraudStatement::from_bytes(stmt_b_raw).map_err(|_| bad())?;
+        if &stmt_a.accused_operator.0 != operator_id {
+            return Err(bad());
+        }
+        check_equivocation_pair(&stmt_a, &stmt_b).map_err(|_| bad())?;
+        Ok((purpose::EQUIVOCATION, equivocation_fraud_digest(sha256, &stmt_a)))
+    } else if tag == &COMP_FAULT_MAGIC {
+        let witness = &body[SIGNED_STATEMENT_LEN..];
+        if witness.len() < 9 || witness.len() > MAX_COMP_FAULT_WITNESS_LEN {
+            return Err(err(DreggError::InvalidInstruction));
+        }
+        let stmt_a = FraudStatement::from_bytes(stmt_a_raw).map_err(|_| bad())?;
+        if &stmt_a.accused_operator.0 != operator_id {
+            return Err(bad());
+        }
+        if !verify_comp_fault_witness(&stmt_a, witness) {
+            return Err(bad());
+        }
+        Ok((
+            purpose::COMPUTATIONAL_FAULT,
+            computational_fraud_digest(sha256, &stmt_a),
+        ))
+    } else {
+        Err(err(DreggError::InvalidInstruction))
+    }
 }
 
 #[inline(never)]
 fn begin_fraud_cursor(
     job_acc: &mut AccountView,
     identity: &OperatorNodeIdentity,
-    args: &OpenEd448FraudArgs,
+    job_purpose: u8,
+    body: &[u8],
 ) -> ProgramResult {
     let bad = || err(DreggError::Ed448FraudInvalid);
-    let stmt_a = FraudStatement::from_bytes(&args.stmt_a).map_err(|_| bad())?;
+    let w = FraudStatement::WIRE_LEN;
+    let stmt_a_raw: &[u8; FraudStatement::WIRE_LEN] = body[..w].try_into().map_err(|_| bad())?;
+    let mut sig_a = [0u8; SIGNATURE_LEN];
+    sig_a.copy_from_slice(&body[w..SIGNED_STATEMENT_LEN]);
+    let stmt_a = FraudStatement::from_bytes(stmt_a_raw).map_err(|_| bad())?;
     let mut data = writable_data(job_acc)?;
-    data[job::STMT_B..job::SIG_B].copy_from_slice(&args.stmt_b);
-    data[job::SIG_B..job::CURSOR].copy_from_slice(&args.sig_b);
+    if job_purpose == purpose::EQUIVOCATION {
+        data[job::STMT_B..job::SIG_B]
+            .copy_from_slice(&body[SIGNED_STATEMENT_LEN..SIGNED_STATEMENT_LEN + w]);
+        data[job::SIG_B..job::CURSOR]
+            .copy_from_slice(&body[SIGNED_STATEMENT_LEN + w..2 * SIGNED_STATEMENT_LEN]);
+    } else {
+        data[job::STMT_B..job::CURSOR].fill(0);
+    }
     begin_statement_cursor(
         cursor_buf(&mut data)?,
         &Ed448VerifyingKey(identity.ed448_pk),
         &stmt_a,
-        &Ed448Signature(args.sig_a),
+        &Ed448Signature(sig_a),
     )
     .map(|_| ())
     .map_err(|_| bad())

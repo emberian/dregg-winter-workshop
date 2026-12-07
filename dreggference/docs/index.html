@@ -183,8 +183,8 @@
           </h2>
           <p class="subtitle">
             Derives a real <span class="mono">DRGCHN01</span> PDA and signs the byte-exact 127-byte
-            <span class="mono">b"DRGCHN/STATE/v1"</span> payload shared with <span class="mono">keygate</span>
-            (<span class="mono">TAG_SIGN_CHANNEL_STATE = 4</span>) using compiled Rust <span class="mono">hfhss_wire.wasm</span> strict Ed25519.
+            <span class="mono">b"DRGCHN/STATE/v1"</span> payload using compiled Rust <span class="mono">hfhss_wire.wasm</span>
+            strict Ed448 (<span class="mono">114 B</span>), while keeping Solana L1 legacy transaction signing cleanly separated.
           </p>
 
           <div class="grid-2" style="margin-bottom: 10px;">
@@ -199,14 +199,14 @@
           </div>
 
           <div class="btn-row" style="margin-bottom: 12px;">
-            <button type="button" class="btn btn-primary" id="btn-ch-sign-state">Sign &amp; Verify 127 B State (WASM Ed25519)</button>
+            <button type="button" class="btn btn-primary" id="btn-ch-sign-state">Sign &amp; Verify 127 B State (WASM Ed448)</button>
             <button type="button" class="btn btn-good" id="btn-ch-sign-open">Sign OPEN_CHANNEL Tx Preview</button>
             <button type="button" class="btn btn-danger" id="btn-ch-tamper-sig">Tamper 1 Byte &rarr; Reject</button>
           </div>
 
           <div class="verdict verdict-pass" id="ch-verdict">
             <div class="verdict-title" id="ch-verdict-title">READY &middot; Sign a DRGCHN01 state or OPEN_CHANNEL tx</div>
-            <div id="ch-verdict-body">All SHA-256 PDA derivations and RFC 8032 strict Ed25519 signatures execute inside compiled Rust hfhss_wire.wasm.</div>
+            <div id="ch-verdict-body">All SHA-256 PDA derivations and RFC 8032 strict Ed448 signatures execute inside compiled Rust hfhss_wire.wasm.</div>
           </div>
 
           <div class="kpi" style="margin-bottom: 10px;">
@@ -214,7 +214,7 @@
             <div class="hex" id="ch-pda-hex">&mdash;</div>
             <div class="kpi-label" style="margin-top:8px;">127 B DRGCHN/STATE/v1 Message (hex)</div>
             <div class="hex" id="ch-msg-hex">&mdash;</div>
-            <div class="kpi-label" style="margin-top:8px;">2-of-2 Strict Ed25519 Verification &amp; Signed Tx Size</div>
+            <div class="kpi-label" style="margin-top:8px;">2-of-2 Strict Ed448 Verification &amp; Signed L1 Tx Size</div>
             <div class="hex" id="ch-sig-meta">&mdash;</div>
           </div>
 

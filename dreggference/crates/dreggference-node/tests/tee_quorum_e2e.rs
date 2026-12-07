@@ -112,7 +112,10 @@ fn four_shard_three_vendor_tcp_quorum_with_test_only_roots_and_rejection_gates()
     };
     // (t = 1, N = 4, e = 1): two SEV-SNP shards under different operators.
     let cfg = QuorumConfig { max_per_silicon: 2, ..QuorumConfig::new(1, 4, 1).unwrap() };
-    let client = QuorumClient::connect(&endpoints, &pins, &cfg).expect("4-shard quorum connects");
+    let expected_ops: Vec<Option<dregg_id::node::OperatorId>> =
+        servers.iter().map(|(s, _)| Some(s.operator_id())).collect();
+    let client = QuorumClient::connect_with_directory(&endpoints, &pins, &cfg, None, Some(&expected_ops))
+        .expect("4-shard quorum connects over DRGNET01 with pinned OperatorIds");
     assert_eq!(client.shard_count(), 4);
     assert_eq!(client.vendors.len(), 3);
 

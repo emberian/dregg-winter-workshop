@@ -150,6 +150,165 @@
     }
   }
 
+  const ED448_SEED_LEN = 57;
+  const ED448_PK_LEN = 57;
+  const ED448_SIG_LEN = 114;
+  const X448_LEN = 56;
+  const ERASURE_REJECT_NAMES = [
+    null,
+    "MalformedEncoding",
+    "TranscriptBinding",
+    "ValueRelation",
+    "MacRelation",
+    "StateMacCheck",
+    "PrevCommitMismatch",
+    "CustodianMismatch",
+    "InvalidSignature",
+  ];
+
+  function ed448IsValidPk(pk57) {
+    if (!pk57 || pk57.length !== ED448_PK_LEN) return false;
+    const w = requireWasm();
+    const pPk = copyU8(pk57);
+    try {
+      return w.wasm_ed448_is_valid_pk(pPk) !== 0;
+    } finally {
+      w.wasm_dealloc(pPk, ED448_PK_LEN);
+    }
+  }
+
+  function ed448PubkeyFromSeed(seed57) {
+    if (!seed57 || seed57.length !== ED448_SEED_LEN) throw new Error("Ed448 seed must be 57 bytes");
+    const w = requireWasm();
+    const pSeed = copyU8(seed57);
+    const pPk = w.wasm_alloc(ED448_PK_LEN);
+    try {
+      w.wasm_ed448_pubkey_from_seed(pSeed, pPk);
+      return new Uint8Array(w.memory.buffer, pPk, ED448_PK_LEN).slice();
+    } finally {
+      w.wasm_dealloc(pSeed, ED448_SEED_LEN);
+      w.wasm_dealloc(pPk, ED448_PK_LEN);
+    }
+  }
+
+  function ed448Sign(seed57, msg) {
+    if (!seed57 || seed57.length !== ED448_SEED_LEN) throw new Error("Ed448 seed must be 57 bytes");
+    const w = requireWasm();
+    const m = msg instanceof Uint8Array ? msg : new Uint8Array(msg);
+    const mAlloc = Math.max(1, m.length);
+    const pSeed = copyU8(seed57);
+    const pMsg = w.wasm_alloc(mAlloc);
+    if (m.length > 0) new Uint8Array(w.memory.buffer, pMsg, m.length).set(m);
+    const pSig = w.wasm_alloc(ED448_SIG_LEN);
+    try {
+      w.wasm_ed448_sign(pSeed, pMsg, m.length, pSig);
+      return new Uint8Array(w.memory.buffer, pSig, ED448_SIG_LEN).slice();
+    } finally {
+      w.wasm_dealloc(pSeed, ED448_SEED_LEN);
+      w.wasm_dealloc(pMsg, mAlloc);
+      w.wasm_dealloc(pSig, ED448_SIG_LEN);
+    }
+  }
+
+  function ed448VerifyStrict(pk57, msg, sig114) {
+    if (!pk57 || !sig114 || pk57.length !== ED448_PK_LEN || sig114.length !== ED448_SIG_LEN) return false;
+    const w = requireWasm();
+    const m = msg instanceof Uint8Array ? msg : new Uint8Array(msg);
+    const mAlloc = Math.max(1, m.length);
+    const pPk = copyU8(pk57);
+    const pMsg = w.wasm_alloc(mAlloc);
+    if (m.length > 0) new Uint8Array(w.memory.buffer, pMsg, m.length).set(m);
+    const pSig = copyU8(sig114);
+    try {
+      return w.wasm_ed448_verify_strict(pPk, pMsg, m.length, pSig) !== 0;
+    } finally {
+      w.wasm_dealloc(pPk, ED448_PK_LEN);
+      w.wasm_dealloc(pMsg, mAlloc);
+      w.wasm_dealloc(pSig, ED448_SIG_LEN);
+    }
+  }
+
+  function x448PublicKey(sk56) {
+    if (!sk56 || sk56.length !== X448_LEN) throw new Error("X448 secret key must be 56 bytes");
+    const w = requireWasm();
+    const pSk = copyU8(sk56);
+    const pPk = w.wasm_alloc(X448_LEN);
+    try {
+      w.wasm_x448_public_key(pSk, pPk);
+      return new Uint8Array(w.memory.buffer, pPk, X448_LEN).slice();
+    } finally {
+      w.wasm_dealloc(pSk, X448_LEN);
+      w.wasm_dealloc(pPk, X448_LEN);
+    }
+  }
+
+  function x448Mul(sk56, u56) {
+    if (!sk56 || !u56 || sk56.length !== X448_LEN || u56.length !== X448_LEN) {
+      throw new Error("X448 inputs must be 56 bytes");
+    }
+    const w = requireWasm();
+    const pSk = copyU8(sk56);
+    const pU = copyU8(u56);
+    const pOut = w.wasm_alloc(X448_LEN);
+    try {
+      const ok = w.wasm_x448_mul(pSk, pU, pOut);
+      return ok !== 0 ? new Uint8Array(w.memory.buffer, pOut, X448_LEN).slice() : null;
+    } finally {
+      w.wasm_dealloc(pSk, X448_LEN);
+      w.wasm_dealloc(pU, X448_LEN);
+      w.wasm_dealloc(pOut, X448_LEN);
+    }
+  }
+
+  function verifyErasureReceipt({
+    receipt,
+    programId,
+    jobId,
+    nCustodians,
+    custodianPks,
+    prevCommits,
+    settlementBind = true,
+  }) {
+    const w = requireWasm();
+    const rec = receipt instanceof Uint8Array ? receipt : new Uint8Array(receipt);
+    const prog = programId instanceof Uint8Array ? programId : new Uint8Array(programId);
+    if (prog.length !== 32) throw new Error("programId must be 32 bytes");
+    let custFlat = custodianPks;
+    if (!(custFlat instanceof Uint8Array)) {
+      custFlat = new Uint8Array(nCustodians * ED448_PK_LEN);
+      for (let i = 0; i < nCustodians; i++) custFlat.set(custodianPks[i], i * ED448_PK_LEN);
+    }
+    let prevFlat = prevCommits;
+    if (!(prevFlat instanceof Uint8Array)) {
+      prevFlat = new Uint8Array(nCustodians * 32);
+      for (let i = 0; i < nCustodians; i++) prevFlat.set(prevCommits[i], i * 32);
+    }
+    const recAlloc = Math.max(1, rec.length);
+    const pRec = w.wasm_alloc(recAlloc);
+    if (rec.length > 0) new Uint8Array(w.memory.buffer, pRec, rec.length).set(rec);
+    const pProg = copyU8(prog);
+    const pCust = copyU8(custFlat);
+    const pPrev = copyU8(prevFlat);
+    try {
+      const rc = w.wasm_verify_erasure_receipt(
+        pRec,
+        rec.length,
+        pProg,
+        BigInt(jobId),
+        nCustodians,
+        pCust,
+        pPrev,
+        settlementBind ? 1 : 0
+      );
+      return { ok: rc === 0, code: rc, error: ERASURE_REJECT_NAMES[rc] || "MalformedEncoding" };
+    } finally {
+      w.wasm_dealloc(pRec, recAlloc);
+      w.wasm_dealloc(pProg, 32);
+      w.wasm_dealloc(pCust, custFlat.length);
+      w.wasm_dealloc(pPrev, prevFlat.length);
+    }
+  }
+
   function merkleRoot(leaf, idx, path) {
     const w = requireWasm();
     const flat = flattenPath(path);
@@ -830,6 +989,8 @@
     operandDigest, operandWidth,
     ticketFor, noisedSubtile, stripLeafHash, merkleRoot,
     ptq1Trit, ptq1EncodeBlock, ptq1BlockLeafHash, decodePtq1BlockModP, decodePtq1SliceInt8, rankModP, blockAdmissible, verifyPtq1Opening, verifyRegisteredPtq1,
+    ED448_SEED_LEN, ED448_PK_LEN, ED448_SIG_LEN, X448_LEN,
+    ed448IsValidPk, ed448PubkeyFromSeed, ed448Sign, ed448VerifyStrict, x448PublicKey, x448Mul, verifyErasureReceipt,
     PRIMES5, Q5, H5, P61, M61, SUB_R, PTQ1_TILE, PTQ1_BLOCK_BYTES,
     perms,
   };

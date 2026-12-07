@@ -1541,6 +1541,85 @@ impl SlashCert {
         }
     }
 
+    /// Export a compact (`<= 600 B`), self-verifying `DRGCFLT1` (`variant = 2`,
+    /// `DROPLET_SIGNED_RESPONSE`) on-chain mathematical fault witness directly for
+    /// `dreggference`'s `OPEN_ED448_FRAUD_SLASH` (`purpose::COMPUTATIONAL_FAULT = 2`).
+    ///
+    /// Recomputes `query_context(id, query)`, `strip_digest(strip)`, and the accused cell dot
+    /// product over `F_{M31}` before emitting, returning `(stmt, sig, witness)` only when the
+    /// response genuinely contradicts `(query * strip)[column]` and fits the single-tx witness cap.
+    pub fn to_onchain_comp_fault_witness(
+        &self,
+        id: u64,
+        query: &Mat,
+        strip: &Mat,
+        epoch: u64,
+        session_id: [u8; 32],
+        pq_root: [u8; 32],
+    ) -> Result<(FraudStatement, Ed448Signature, Vec<u8>), CertError> {
+        const MAX_ONCHAIN_WITNESS_BYTES: usize = 600;
+        let expected_ctx = query_context(id, query);
+        if self.context != expected_ctx {
+            return Err(CertError::Context);
+        }
+        let resp = self
+            .responses
+            .iter()
+            .find(|r| r.task == self.accused_task)
+            .ok_or(CertError::NoSuchTask)?;
+        if resp.context != expected_ctx {
+            return Err(CertError::Context);
+        }
+        if resp.task >= P - 1
+            || resp.rows as usize != query.r
+            || resp.cols as usize != strip.c
+            || query.c != strip.r
+            || query.r == 0
+            || query.c == 0
+            || strip.c == 0
+            || query.r > u16::MAX as usize
+            || query.c > u16::MAX as usize
+            || strip.c > u16::MAX as usize
+            || resp.values.len() != query.r * strip.c
+            || query.d.iter().any(|&v| v >= P)
+            || strip.d.iter().any(|&v| v >= P)
+            || resp.values.iter().any(|&v| v >= P)
+            || self.column >= resp.values.len() as u64
+        {
+            return Err(CertError::Shape);
+        }
+        if resp.strip_digest != strip_digest(strip) {
+            return Err(CertError::StripDigest);
+        }
+        let flat = self.column as usize;
+        let row = flat / strip.c;
+        let col = flat % strip.c;
+        let strip_col: Vec<u32> = (0..strip.r).map(|k| strip.at(k, col)).collect();
+        let honest_val = dot(query.row(row), &strip_col);
+        if resp.values[flat] == honest_val {
+            return Err(CertError::NotBlamed);
+        }
+        let total_words = query.d.len() + strip.d.len() + resp.values.len();
+        let total_bytes = 9 + 18 + 4 * total_words;
+        if total_bytes > MAX_ONCHAIN_WITNESS_BYTES {
+            return Err(CertError::Shape);
+        }
+        let mut witness = Vec::with_capacity(total_bytes);
+        witness.extend_from_slice(b"DRGCFLT1");
+        witness.push(2u8); // comp_fault::DROPLET_SIGNED_RESPONSE
+        witness.extend_from_slice(&id.to_le_bytes());
+        witness.extend_from_slice(&(query.r as u16).to_le_bytes());
+        witness.extend_from_slice(&(query.c as u16).to_le_bytes());
+        witness.extend_from_slice(&(strip.c as u16).to_le_bytes());
+        witness.extend_from_slice(&(flat as u32).to_le_bytes());
+        for slice in [&query.d[..], &strip.d[..], &resp.values[..]] {
+            le_blocks(slice, |b| witness.extend_from_slice(b));
+        }
+        let stmt = resp.fraud_statement(epoch, session_id, &resp.signer_pk, pq_root);
+        let sig = Ed448Signature::from_bytes(resp.signature);
+        Ok((stmt, sig, witness))
+    }
+
     /// Wire size in bytes.
     pub fn bytes(&self) -> usize {
         4 + 4 + 32 + 8 + 4 + self.responses.iter().map(SignedResponse::bytes).sum::<usize>()

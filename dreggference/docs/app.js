@@ -127,6 +127,17 @@
     if (tag8 === "DRGCSL01" || tag8 === "DRGSLSH1") {
       return { kind: "SlashedMarker", summary: `${pubkey.slice(0, 10)}… | ${tag8} single-slash marker` };
     }
+    if (tag8 === "DRGNDID1" && raw.length >= 137) {
+      const op = C.bytesToBase58(raw.slice(8, 40));
+      const epoch = C.readU64LE(raw, 129);
+      return { kind: "OperatorIdentity", summary: `op=${op.slice(0, 10)}… | DRGNDID1 Ed448+PQ root epoch=${epoch}` };
+    }
+    if (tag8 === "DRGEDJB1" && raw.length >= 198) {
+      const purpose = raw[8];
+      const purposeName = purpose === 2 ? "COMPUTATIONAL_FAULT" : purpose === 3 ? "EQUIVOCATION" : `purpose=${purpose}`;
+      const status = raw[9];
+      return { kind: "DisputeRecord", summary: `${pubkey.slice(0, 10)}… | DRGEDJB1 ${purposeName} status=${status}` };
+    }
     if (tag4 === "PTJ1" && raw.length >= 198) {
       const status = raw[140];
       const verdict = raw[141];
@@ -246,10 +257,10 @@
   document.getElementById("btn-scan-wallets").addEventListener("click", scanAndRenderWallets);
   document.getElementById("btn-burner-wallet").addEventListener("click", async () => {
     await C.ready;
-    activeWallet = W.createBurnerWallet();
+    activeWallet = await W.createBurnerWallet();
     walletPill.textContent = `Burner (solana:devnet) · ${activeWallet.publicKeyBase58.slice(0, 6)}…${activeWallet.publicKeyBase58.slice(-4)}`;
     walletPill.className = "pill pill-green";
-    chLog("log-ok", `Generated Devnet burner keypair via Rust WASM: ${activeWallet.publicKeyBase58}`);
+    chLog("log-ok", `Generated Devnet L1 burner (${activeWallet.publicKeyBase58}) + 57 B WASM Ed448 identity`);
     updateWalletDebug();
   });
   document.getElementById("btn-wallet-debug").addEventListener("click", () => {
@@ -344,19 +355,20 @@
   async function signChannelState(tamper) {
     await C.ready;
     if (!activeWallet) {
-      activeWallet = W.createBurnerWallet();
+      activeWallet = await W.createBurnerWallet();
       walletPill.textContent = `Burner (solana:devnet) · ${activeWallet.publicKeyBase58.slice(0, 6)}…${activeWallet.publicKeyBase58.slice(-4)}`;
       walletPill.className = "pill pill-green";
     }
-    const userKp = activeWallet.keypair || C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x11));
-    const workerKp = C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x22));
+    const userEd448 = activeWallet.ed448Keypair || C.ed448KeypairFromSeed(new Uint8Array(57).fill(0x11));
+    const workerEd448 = C.ed448KeypairFromSeed(new Uint8Array(57).fill(0x22));
+    const workerOpId32 = C.sha256(workerEd448.publicKey);
     const progStr = progCoreInput.value.trim();
-    const programId = progStr ? C.base58ToBytes(progStr, 32) : C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x7d)).publicKey;
+    const programId = progStr ? C.base58ToBytes(progStr, 32) : C.sha256(C.asciiBytes("dreggference-program-preview"));
     const built = C.buildOpenChannelSolIx({
       programIdBytes: programId,
-      ownerBytes: userKp.publicKey,
-      userBytes: userKp.publicKey,
-      workerBytes: workerKp.publicKey,
+      ownerBytes: activeWallet.publicKeyBytes,
+      userBytes: activeWallet.publicKeyBytes,
+      workerBytes: workerOpId32,
       modelId: 1,
       openSlot: 258,
       depositLamports: 1_000_000n,
@@ -366,34 +378,34 @@
     const leaf = C.sha256v([C.asciiBytes("prompt-leaf"), C.u64LE(seq)]);
     const mmrRoot = C.sha256v([C.asciiBytes("DRGCHN/MMR/ROOT"), leaf]);
     const msg = C.channelStateMessage(built.channelPda, seq, cumFee, mmrRoot, leaf);
-    const uSig = C.ed25519Sign(userKp.seed, msg);
-    const wSig = C.ed25519Sign(workerKp.seed, msg);
+    const uSig = C.ed448Sign(userEd448.seed, msg);
+    const wSig = C.ed448Sign(workerEd448.seed, msg);
     const verifyMsg = new Uint8Array(msg);
     if (tamper) verifyMsg[verifyMsg.length - 1] ^= 0x01;
-    const uOk = C.ed25519Verify(userKp.publicKey, verifyMsg, uSig);
-    const wOk = C.ed25519Verify(workerKp.publicKey, verifyMsg, wSig);
+    const uOk = C.ed448Verify(userEd448.publicKey, verifyMsg, uSig);
+    const wOk = C.ed448Verify(workerEd448.publicKey, verifyMsg, wSig);
     chSignedState = { built, msg, uSig, wSig };
 
     document.getElementById("ch-pda-hex").textContent = `PDA=${built.channelPdaBase58} | nonce=${C.bytesToHex(built.nonce)}`;
     document.getElementById("ch-msg-hex").textContent = `${C.bytesToHex(msg)} (${msg.length} B exact)`;
-    document.getElementById("ch-sig-meta").textContent = `user_ed25519=${uOk ? "VALID" : "REJECTED"} | worker_ed25519=${wOk ? "VALID" : "REJECTED"} | keygate TAG_SIGN_CHANNEL_STATE=4 compatible`;
+    document.getElementById("ch-sig-meta").textContent = `user_ed448=${uOk ? "VALID" : "REJECTED"} (${uSig.length} B) | worker_ed448=${wOk ? "VALID" : "REJECTED"} (${wSig.length} B) | 127 B DRGCHN/STATE/v1`;
 
     if (uOk && wOk) {
       setChVerdict(
         "pass",
-        `VERIFIED · 2-of-2 Strict Ed25519 over 127 B DRGCHN/STATE/v1 (seq=${seq})`,
-        "Both user and worker signatures verified in compiled Rust hfhss_wire.wasm (canonical s < L, torsion-free subgroup check).",
+        `VERIFIED · 2-of-2 Strict Ed448 over 127 B DRGCHN/STATE/v1 (seq=${seq})`,
+        "Both 114-byte RFC 8032 Ed448 signatures verified in compiled Rust hfhss_wire.wasm (canonical s < L, prime-order check).",
         "2-OF-2 VALID"
       );
-      chLog("log-ok", `Verified 127 B DRGCHN/STATE/v1 (seq=${seq}, cum_fee=${cumFee}, PDA=${built.channelPdaBase58.slice(0, 12)}…)`);
+      chLog("log-ok", `Verified 127 B DRGCHN/STATE/v1 with 2x114 B Ed448 (seq=${seq}, cum_fee=${cumFee}, PDA=${built.channelPdaBase58.slice(0, 12)}…)`);
     } else {
       setChVerdict(
         "fail",
-        "REJECTED · 1-Byte Payload Mutation Failed Strict Ed25519 Verification",
-        "Mutating a single bit of receipt_leaf invalidated both 2-of-2 Ed25519 signatures immediately inside hfhss_wire.wasm.",
+        "REJECTED · 1-Byte Payload Mutation Failed Strict Ed448 Verification",
+        "Mutating a single bit of receipt_leaf invalidated both 2-of-2 Ed448 signatures immediately inside hfhss_wire.wasm.",
         "REJECTED"
       );
-      chLog("log-err", "Tamper test: 1-bit flip rejected by wasm_ed25519_verify_strict");
+      chLog("log-err", "Tamper test: 1-bit flip rejected by wasm_ed448_verify_strict");
     }
   }
 
@@ -402,18 +414,19 @@
   document.getElementById("btn-ch-sign-open").addEventListener("click", async () => {
     await C.ready;
     if (!activeWallet) {
-      activeWallet = W.createBurnerWallet();
+      activeWallet = await W.createBurnerWallet();
       walletPill.textContent = `Burner (solana:devnet) · ${activeWallet.publicKeyBase58.slice(0, 6)}…${activeWallet.publicKeyBase58.slice(-4)}`;
       walletPill.className = "pill pill-green";
     }
     const progStr = progCoreInput.value.trim();
-    const programId = progStr ? C.base58ToBytes(progStr, 32) : C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x7d)).publicKey;
-    const workerKp = C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x22));
+    const programId = progStr ? C.base58ToBytes(progStr, 32) : C.sha256(C.asciiBytes("dreggference-program-preview"));
+    const workerEd448 = C.ed448KeypairFromSeed(new Uint8Array(57).fill(0x22));
+    const workerOpId32 = C.sha256(workerEd448.publicKey);
     const built = C.buildOpenChannelSolIx({
       programIdBytes: programId,
       ownerBytes: activeWallet.publicKeyBytes,
       userBytes: activeWallet.publicKeyBytes,
-      workerBytes: workerKp.publicKey,
+      workerBytes: workerOpId32,
       modelId: 1,
       openSlot: 258,
       depositLamports: 1_000_000n,
@@ -421,13 +434,13 @@
     const blockhash = C.bytesToBase58(C.sha256(C.asciiBytes("dreggference-channel-preview")));
     const unsignedTx = C.buildUnsignedLegacyTx(activeWallet.publicKeyBytes, blockhash, [built.instruction]);
     const signedBytes = await activeWallet.signTransaction(unsignedTx);
-    const sigOk = C.ed25519Verify(activeWallet.publicKeyBytes, unsignedTx.message, signedBytes.subarray(1, 65));
+    const sigOk = await C.solanaL1Verify(activeWallet.publicKeyBytes, unsignedTx.message, signedBytes.subarray(1, 65));
     document.getElementById("ch-pda-hex").textContent = `PDA=${built.channelPdaBase58} | nonce=${C.bytesToHex(built.nonce)}`;
-    document.getElementById("ch-sig-meta").textContent = `OPEN_CHANNEL (op 7) signed_tx=${signedBytes.length} B (<= 1,232 B MTU) | sig_valid=${sigOk}`;
+    document.getElementById("ch-sig-meta").textContent = `OPEN_CHANNEL (op 7) signed_tx=${signedBytes.length} B (<= 1,232 B MTU) | l1_sig_valid=${sigOk}`;
     setChVerdict(
       sigOk ? "pass" : "fail",
       sigOk ? `SIGNED · OPEN_CHANNEL (op 7) Legacy Tx (${signedBytes.length} B)` : "SIGNATURE FAILED",
-      `Derived DRGCHN01 PDA ${built.channelPdaBase58} and verified wallet Ed25519 signature over the serialized Solana transaction message.`,
+      `Derived DRGCHN01 PDA ${built.channelPdaBase58} and verified Solana L1 wallet signature over the serialized transaction message.`,
       sigOk ? `SIGNED ${signedBytes.length} B` : "ERR"
     );
     chLog("log-ok", `Signed OPEN_CHANNEL (op 7, ${signedBytes.length} B, signer=${activeWallet.name})`);
