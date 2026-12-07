@@ -42,11 +42,21 @@ def blindedPortLeg (inner : SlabCircuit) (portWords : List Nat) : SlabCircuit :=
         (portWords ++ saltWords inner) 0x1F
     mulRows := inner.mulRows
     shoutTables := inner.shoutTables
-    shoutReads := inner.shoutReads }
+    shoutReads := inner.shoutReads
+    blocks := inner.blocks }
 
 /-- `"BLIND_PORT_V1" ++ LE(port words) ++ LE(salt words)`. -/
 def portPreimage (yPort salt : List (BitVec 64)) : List UInt8 :=
   blindPortDomainTag ++ yPort.flatMap le8 ++ salt.flatMap le8
+
+theorem blindedPortLeg_allAndRows (inner : SlabCircuit) (portWords : List Nat) :
+    (blindedPortLeg inner portWords).allAndRows = inner.allAndRows ++
+      emitTurboShake12Commit (inner.numWords + 4) blindPortDomainTag
+        (portWords ++ saltWords inner) 0x1F := by
+  simp only [SlabCircuit.allAndRows, blindedPortLeg, List.append_assoc]
+
+theorem blindedPortLeg_allShoutReads (inner : SlabCircuit) (portWords : List Nat) :
+    (blindedPortLeg inner portWords).allShoutReads = inner.allShoutReads := rfl
 
 /-- **A leg holds exactly when the inner circuit holds, the commitment rows hold, and the trailing
 public words are the anchor words.** -/
@@ -57,12 +67,12 @@ theorem blindedPortLeg_sat_iff (inner : SlabCircuit) (portWords : List Nat)
       (∀ r ∈ emitTurboShake12Commit (inner.numWords + 4) blindPortDomainTag
         (portWords ++ saltWords inner) 0x1F, r.Sat w) ∧
       pubIo.drop inner.pubIoWords.length = (commitPubWords (inner.numWords + 4)).map w := by
-  rw [sat_iff_pubIo, sat_iff_pubIo]
+  rw [sat_iff_pubIo, sat_iff_pubIo, blindedPortLeg_allAndRows, blindedPortLeg_allShoutReads]
   show (pubIo = (inner.pubIoWords ++ commitPubWords (inner.numWords + 4)).map w ∧
-      (∀ r ∈ inner.andRows ++ emitTurboShake12Commit (inner.numWords + 4) blindPortDomainTag
+      (∀ r ∈ inner.allAndRows ++ emitTurboShake12Commit (inner.numWords + 4) blindPortDomainTag
         (portWords ++ saltWords inner) 0x1F, r.Sat w) ∧
       (∀ r ∈ inner.mulRows, r.Sat w) ∧
-      (∀ rd ∈ inner.shoutReads, rd.Sat inner.shoutTables w)) ↔ _
+      (∀ rd ∈ inner.allShoutReads, rd.Sat inner.shoutTables w)) ↔ _
   rw [forall_mem_append', List.map_append]
   have hsplit : pubIo = inner.pubIoWords.map w ++ (commitPubWords (inner.numWords + 4)).map w ↔
       pubIo.take inner.pubIoWords.length = inner.pubIoWords.map w ∧
@@ -107,9 +117,8 @@ theorem blindedPortLeg_wf (inner : SlabCircuit) (portWords : List Nat) (hwf : in
     intro i hi
     simp [commitPubWords] at hi
     omega
-  · show ∀ r ∈ inner.andRows ++ emitTurboShake12Commit (inner.numWords + 4) blindPortDomainTag
-      (portWords ++ saltWords inner) 0x1F, r.Bounded (inner.numWords + 4 + 326)
-    rw [forall_mem_append']
+  · show ∀ r ∈ (blindedPortLeg inner portWords).allAndRows, r.Bounded (inner.numWords + 4 + 326)
+    rw [blindedPortLeg_allAndRows, forall_mem_append']
     refine ⟨fun r hr => andRow_bounded_mono (h2 r hr) hle,
       emitTurboShake12Commit_bounded (by omega) ?_⟩
     intro i hi
@@ -218,12 +227,12 @@ theorem portPreimage_eq_encodePortPreimage (yPort : List (BitVec 64)) (r0 r1 r2 
 
 /-! ## The two demonstration legs -/
 
-/-- A circuit with only AND rows and no public words holds iff its rows hold. -/
+/-- A circuit with only flat AND rows and no public words holds iff its rows hold. -/
 theorem andOnly_sat_iff (c : SlabCircuit) (hp : c.pubIoWords = []) (hm : c.mulRows = [])
-    (hs : c.shoutReads = []) (w : Nat → BitVec 64) :
+    (hs : c.shoutReads = []) (hb : c.blocks = []) (w : Nat → BitVec 64) :
     c.Sat [] w ↔ ∀ r ∈ c.andRows, r.Sat w := by
-  rw [sat_iff_pubIo, hp, hm, hs]
-  simp
+  rw [sat_iff_pubIo, hp, hm]
+  simp [SlabCircuit.allAndRows, SlabCircuit.allShoutReads, hs, hb]
 
 /-- Buyer relation. Words: `0` initial balance, `1` post balance, `2` limit slack, `3` port asset,
 `4` port amount, `5` port price, `6` the spend cap `50000`. -/
@@ -256,7 +265,7 @@ theorem buyerInner_sat_iff (w : Nat → BitVec 64) :
     buyerInner.Sat [] w ↔
       w 6 = 50000#64 ∧ (w 1).toNat + (w 4).toNat = (w 0).toNat ∧
         (w 4).toNat + (w 2).toNat = (w 6).toNat ∧ w 5 &&& 1#64 = 0#64 := by
-  rw [andOnly_sat_iff buyerInner rfl rfl rfl]
+  rw [andOnly_sat_iff buyerInner rfl rfl rfl rfl]
   simp only [buyerInner, forall_mem_cons', forall_mem_append', addNoOverflowRows_sat_iff,
     eqLin_sat_iff, andZero_sat_iff, eval_word, eval_const, List.not_mem_nil, false_implies,
     implies_true, and_true]
@@ -267,7 +276,7 @@ theorem sellerInner_sat_iff (w : Nat → BitVec 64) :
     sellerInner.Sat [] w ↔
       (w 3).toNat + (w 1).toNat = (w 4).toNat ∧
         (w 0 ^^^ 0xA55E0000#64) &&& 0xFFFFFFFFFFFF0000#64 = 0#64 := by
-  rw [andOnly_sat_iff sellerInner rfl rfl rfl]
+  rw [andOnly_sat_iff sellerInner rfl rfl rfl rfl]
   simp only [sellerInner, forall_mem_append', forall_mem_singleton', addNoOverflowRows_sat_iff,
     andZero_sat_iff, eval_xor, eval_word, eval_const]
 
@@ -303,7 +312,7 @@ theorem sellerLeg_sound (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
 theorem buyerLeg_wf : buyerLeg.WF := by
   apply blindedPortLeg_wf
   · refine ⟨fun i hi => by simp [buyerInner] at hi, ?_, fun r hr => by simp [buyerInner] at hr,
-      fun t ht => by simp [buyerInner] at ht, fun rd hrd => by simp [buyerInner] at hrd⟩
+      fun t ht => by simp [buyerInner] at ht, fun rd hrd => by simp [buyerInner, SlabCircuit.allShoutReads] at hrd⟩
     show ∀ r ∈ SlabAndRow.eqLin (SlabLin.word 6) (SlabLin.const 50000#64) ::
       (addNoOverflowRows 1 4 0 ++ (addNoOverflowRows 4 2 6 ++
         [⟨SlabLin.word 5, SlabLin.const 1#64, SlabLin.zero⟩])), r.Bounded 7
@@ -321,7 +330,7 @@ theorem buyerLeg_wf : buyerLeg.WF := by
 theorem sellerLeg_wf : sellerLeg.WF := by
   apply blindedPortLeg_wf
   · refine ⟨fun i hi => by simp [sellerInner] at hi, ?_, fun r hr => by simp [sellerInner] at hr,
-      fun t ht => by simp [sellerInner] at ht, fun rd hrd => by simp [sellerInner] at hrd⟩
+      fun t ht => by simp [sellerInner] at ht, fun rd hrd => by simp [sellerInner, SlabCircuit.allShoutReads] at hrd⟩
     show ∀ r ∈ addNoOverflowRows 3 1 4 ++
       [⟨(SlabLin.word 0).xor (SlabLin.const 0xA55E0000#64),
         SlabLin.const 0xFFFFFFFFFFFF0000#64, SlabLin.zero⟩], r.Bounded 6

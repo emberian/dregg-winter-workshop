@@ -2,9 +2,11 @@
 # PanZk.ZkLean.SlabEmit — the ZkLean circuit as a `SlabCircuit`, and its soundness
 
 `zkLeanSlabCircuit sh` lays the three flat tables of `PanZk.ZkLean.Flat` out as `.witnessSlice`
-arenas of one 64-bit word trace, compiles the local program of every entry with `SlabDsl`, and
-pins the public prefixes (levels, expressions, public fact rows) and the goal type handle to the
-public statement.
+arenas of one 64-bit word trace, compiles the local program of each table once with `SlabDsl` as
+the template of a `UniformRowBlock` (instance `h` reads entry `h`'s fields and auxiliary words
+and sees `h` as `Sym.me`), and pins the public prefixes (levels, expressions, public fact rows)
+and the goal type handle to the public statement. The descriptor is four templates; its size does
+not grow with the table capacities.
 
 `zkLeanSlabCircuit_sat_implies_hasType`: if the public statement passes `statementOk` (a
 decidable check the verifier runs on the public words: every public fact row is a constant's
@@ -17,6 +19,7 @@ import PanZk.ZkLean.Flat
 namespace PanZk.ZkLean.SlabEmit
 
 open Dsig.Compiler.SlabCircuit
+open Dsig.Compiler.SlabGadgets (sat_iff_blocks)
 open PanZk.ZkLean
 open PanZk.ZkLean.Slab
 open PanZk.ZkLean.Flat
@@ -38,12 +41,14 @@ def factReads : List ReadSlot :=
   (List.range 8).map (fun k => ⟨2, .f (k + 1)⟩) ++
     [⟨1, .ra 0⟩, ⟨1, .ra 1⟩, ⟨1, .ra 2⟩, ⟨1, .ra 3⟩, ⟨0, .ra 4⟩, ⟨0, .ra 5⟩]
 
-/-- The gated equalities of the fact kinds, computed once. -/
-def factGated : List ((Loc × Loc) × List Nat) := gated factKinds
-def goalGated : List ((Loc × Loc) × List Nat) := gated goalKinds
+def lvlProg : Prog := ⟨[⟨0, .f 1⟩, ⟨0, .f 2⟩], 0, [], lvlKinds⟩
+def exprProg : Prog := ⟨[], 0, [], exprKinds⟩
+def factProg : Prog := ⟨factReads, 6, factCommon, factKinds⟩
+def goalProg : Prog := ⟨factReads, 6, factCommon, goalKinds⟩
 
-def lvlProg (h : Nat) : Prog := ⟨[⟨0, .f 1⟩, ⟨0, .f 2⟩], 0, [], lvlKinds h⟩
-def exprProg (h : Nat) : Prog := ⟨[], 0, [], exprKinds h⟩
+/-- Where a block template lives: fields at codes `0 .. tw`, auxiliary words at `tw .. tw + aw`,
+and the entry index at code `tw + aw`. -/
+def tplPlace (tw aw : Nat) : Place := ⟨0, tw, .word (tw + aw)⟩
 
 namespace ZkLeanShape
 
@@ -60,34 +65,32 @@ def tables : List ShoutTableDecl :=
   [⟨sh.bitsL, 4, .witnessSlice 0⟩, ⟨sh.bitsE, 8, .witnessSlice sh.offE⟩,
    ⟨sh.bitsF, 17, .witnessSlice sh.offF⟩]
 
-def factProg (r : Nat) : Prog :=
-  ⟨factReads, 6, factCommon r, if r + 1 = sh.capF then goalKinds else factKinds⟩
-
-def awL : Nat := (lvlProg 0).auxWidth sh.tables
-def awE : Nat := (exprProg 0).auxWidth sh.tables
-def awF : Nat := (sh.factProg 0).auxWidth sh.tables
+def awL : Nat := lvlProg.auxWidth sh.tables
+def awE : Nat := exprProg.auxWidth sh.tables
+def awF : Nat := max (factProg.auxWidth sh.tables) (goalProg.auxWidth sh.tables)
 
 def auxL : Nat := sh.offF + sh.capF * 17
 def auxE : Nat := sh.auxL + sh.capL * sh.awL
 def auxF : Nat := sh.auxE + sh.capE * sh.awE
 def numWords : Nat := sh.auxF + sh.capF * sh.awF
 
-def placeL (h : Nat) : Place := ⟨h * 4, sh.auxL + h * sh.awL⟩
-def placeE (h : Nat) : Place := ⟨sh.offE + h * 8, sh.auxE + h * sh.awE⟩
-def placeF (r : Nat) : Place := ⟨sh.offF + r * 17, sh.auxF + r * sh.awF⟩
+/-- Entries `idxBase .. idxBase + count` of a table with fields at `fieldOff + h * tw` and
+auxiliary words at `auxOff + h * aw`, each checked by program `P`: one template, compiled once. -/
+def entryBlock (P : Prog) (count idxBase fieldOff tw auxOff aw : Nat) : UniformRowBlock :=
+  let rows := compileProg sh.tables P (tplPlace tw aw) (gated P.kinds)
+  { count, idxBase
+    refs := (List.range tw).map (fun j => .affine (fieldOff + idxBase * tw + j) tw) ++
+      (List.range aw).map (fun k => .affine (auxOff + idxBase * aw + k) aw) ++ [.index]
+    templateAndRows := rows.1
+    templateShoutReads := rows.2 }
 
-abbrev Part := List SlabAndRow × List SlabMul64Row × List ShoutReadRow
-
-def factG (r : Nat) : List ((Loc × Loc) × List Nat) := if r + 1 = sh.capF then goalGated else factGated
-
-def lvlPart (h : Nat) : Part := compileProg sh.tables (lvlProg h) (sh.placeL h) (gated (lvlKinds h))
-def exprPart (h : Nat) : Part := compileProg sh.tables (exprProg h) (sh.placeE h) (gated (exprKinds h))
-def factPart (r : Nat) : Part := compileProg sh.tables (sh.factProg r) (sh.placeF r) (sh.factG r)
-
-/-- One part per entry; public fact rows carry no local rule (the verifier checks them). -/
-def parts : List Part :=
-  (List.range sh.capL).map sh.lvlPart ++ (List.range sh.capE).map sh.exprPart ++
-    ((List.range sh.capF).filter (fun r => sh.pubF ≤ r)).map sh.factPart
+/-- Every level and expression entry, every private fact row but the last, and the last (goal)
+row. Public fact rows carry no local rule (the verifier checks them). -/
+def blocks : List UniformRowBlock :=
+  [sh.entryBlock lvlProg sh.capL 0 0 4 sh.auxL sh.awL,
+   sh.entryBlock exprProg sh.capE 0 sh.offE 8 sh.auxE sh.awE,
+   sh.entryBlock factProg (sh.capF - 1 - sh.pubF) sh.pubF sh.offF 17 sh.auxF sh.awF,
+   sh.entryBlock goalProg 1 (sh.capF - 1) sh.offF 17 sh.auxF sh.awF]
 
 /-- Word index of the goal type handle (field `b` of the last fact row). -/
 def goalWord : Nat := sh.offF + (sh.capF - 1) * 17 + 10
@@ -98,14 +101,13 @@ def pubIoWords : List Nat :=
 
 end ZkLeanShape
 
-/-- **The ZkLean circuit.** -/
+/-- **The ZkLean circuit**: four uniform blocks, no flat rows and no multiplications. -/
 def zkLeanSlabCircuit (sh : ZkLeanShape) : SlabCircuit where
   numWords := sh.numWords
   pubIoWords := sh.pubIoWords
-  andRows := sh.parts.flatMap (·.1)
-  mulRows := sh.parts.flatMap (·.2.1)
+  andRows := []
   shoutTables := sh.tables
-  shoutReads := sh.parts.flatMap (·.2.2)
+  blocks := sh.blocks
 
 /-! ## The public statement -/
 
@@ -335,27 +337,57 @@ def tabsOf : Tabs :=
   ⟨fun h j => (w (h * 4 + j)).toNat, fun h j => (w (sh.offE + h * 8 + j)).toNat,
    fun h j => (w (sh.offF + h * 17 + j)).toNat⟩
 
-theorem parts_sat (hand : ∀ r ∈ (zkLeanSlabCircuit sh).andRows, r.Sat w)
-    (hmul : ∀ r ∈ (zkLeanSlabCircuit sh).mulRows, r.Sat w)
-    (hrd : ∀ r ∈ (zkLeanSlabCircuit sh).shoutReads, r.Sat sh.tables w) :
-    ∀ pt ∈ sh.parts, (∀ r ∈ pt.1, r.Sat w) ∧ (∀ r ∈ pt.2.1, r.Sat w) ∧ (∀ r ∈ pt.2.2, r.Sat sh.tables w) :=
-  fun pt hpt =>
-    ⟨fun r hr => hand r (List.mem_flatMap.2 ⟨pt, hpt, hr⟩),
-     fun r hr => hmul r (List.mem_flatMap.2 ⟨pt, hpt, hr⟩),
-     fun r hr => hrd r (List.mem_flatMap.2 ⟨pt, hpt, hr⟩)⟩
+theorem view_field (P : Prog) (count idxBase fieldOff tw auxOff aw r j : Nat) (hj : j < tw) :
+    (sh.entryBlock P count idxBase fieldOff tw auxOff aw).view r w j =
+      w (fieldOff + (idxBase + r) * tw + j) := by
+  have hj' : j < ((List.range tw).map (fun j => BlockRef.affine (fieldOff + idxBase * tw + j) tw)).length := by
+    simpa using hj
+  simp only [UniformRowBlock.view, ZkLeanShape.entryBlock, List.append_assoc,
+    List.getElem?_append_left hj', List.getElem?_map, List.getElem?_range hj, Option.map_some,
+    BlockRef.value]
+  congr 1
+  rw [Nat.add_mul]
+  omega
+
+theorem view_index (P : Prog) (count idxBase fieldOff tw auxOff aw r : Nat) :
+    (sh.entryBlock P count idxBase fieldOff tw auxOff aw).view r w (tw + aw) =
+      BitVec.ofNat 64 (idxBase + r) := by
+  simp [UniformRowBlock.view, ZkLeanShape.entryBlock, BlockRef.value]
+
+/-- What a satisfied entry block says about instance `r`, read through the template place. -/
+theorem entryBlock_sound (P : Prog) (count idxBase fieldOff tw auxOff aw : Nat)
+    (hn : P.kinds.length < 2 ^ 64)
+    (hb : (sh.entryBlock P count idxBase fieldOff tw auxOff aw).Sat sh.tables w) (r : Nat) (hr : r < count) :
+    ∃ v : Nat → BitVec 64,
+      (∀ k (s : ReadSlot), P.reads[k]? = some s → ReadOk sh.tables P (tplPlace tw aw) v w k s) ∧
+      (∀ a ∈ P.common, a.holds ((tplPlace tw aw).val sh.tables P v)) ∧
+      (∃ (i : Nat) (atoms : List Atom), P.kinds[i]? = some atoms ∧
+        ∀ a ∈ atoms, a.holds ((tplPlace tw aw).val sh.tables P v)) ∧
+      (∀ j < tw, (tplPlace tw aw).val sh.tables P v (.f j) = (w (fieldOff + (idxBase + r) * tw + j)).toNat) ∧
+      (tplPlace tw aw).val sh.tables P v .me = (idxBase + r) % 2 ^ 64 := by
+  obtain ⟨ha, hrd⟩ := hb r hr
+  obtain ⟨hreads, hcm, hk⟩ := compileProg_sound sh.tables P (tplPlace tw aw) _ w _ rfl hn ha hrd
+  refine ⟨_, hreads, hcm, hk, fun j hj => ?_, ?_⟩
+  · rw [Place.val_f, show (tplPlace tw aw).field = 0 from rfl, Nat.zero_add, view_field sh w P _ _ _ _ _ _ _ _ hj]
+  · rw [Place.val_me, show (tplPlace tw aw).me = .word (tw + aw) from rfl, Op.val_word, view_index,
+      BitVec.toNat_ofNat]
+
+theorem blocks_sat {b : UniformRowBlock} (hb : ∀ b ∈ sh.blocks, b.Sat sh.tables w)
+    (hm : b ∈ sh.blocks) : b.Sat sh.tables w := hb b hm
 
 theorem tables_get0 : sh.tables[0]? = some ⟨sh.bitsL, 4, .witnessSlice 0⟩ := rfl
 theorem tables_get1 : sh.tables[1]? = some ⟨sh.bitsE, 8, .witnessSlice sh.offE⟩ := rfl
 theorem tables_get2 : sh.tables[2]? = some ⟨sh.bitsF, 17, .witnessSlice sh.offF⟩ := rfl
 
 /-- A satisfied read of table `t` returns the addressed tuple of the flat tables. -/
-theorem read_tab {P : Prog} {pl : Place} {k : Nat} {s : ReadSlot} (hok : ReadOk sh.tables P pl w k s) :
-    (s.table = 0 → pl.val sh.tables P w s.addr < sh.capL ∧
-      ∀ j < 4, pl.val sh.tables P w (.rd k j) = (tabsOf sh w).L (pl.val sh.tables P w s.addr) j) ∧
-    (s.table = 1 → pl.val sh.tables P w s.addr < sh.capE ∧
-      ∀ j < 8, pl.val sh.tables P w (.rd k j) = (tabsOf sh w).E (pl.val sh.tables P w s.addr) j) ∧
-    (s.table = 2 → pl.val sh.tables P w s.addr < sh.capF ∧
-      ∀ j < 17, pl.val sh.tables P w (.rd k j) = (tabsOf sh w).F (pl.val sh.tables P w s.addr) j) := by
+theorem read_tab {P : Prog} {pl : Place} {v : Nat → BitVec 64} {k : Nat} {s : ReadSlot}
+    (hok : ReadOk sh.tables P pl v w k s) :
+    (s.table = 0 → pl.val sh.tables P v s.addr < sh.capL ∧
+      ∀ j < 4, pl.val sh.tables P v (.rd k j) = (tabsOf sh w).L (pl.val sh.tables P v s.addr) j) ∧
+    (s.table = 1 → pl.val sh.tables P v s.addr < sh.capE ∧
+      ∀ j < 8, pl.val sh.tables P v (.rd k j) = (tabsOf sh w).E (pl.val sh.tables P v s.addr) j) ∧
+    (s.table = 2 → pl.val sh.tables P v s.addr < sh.capF ∧
+      ∀ j < 17, pl.val sh.tables P v (.rd k j) = (tabsOf sh w).F (pl.val sh.tables P v s.addr) j) := by
   obtain ⟨decl, hd, ha, hv⟩ := hok
   refine ⟨fun ht => ?_, fun ht => ?_, fun ht => ?_⟩
   · rw [ht, tables_get0] at hd; cases hd
@@ -366,74 +398,55 @@ theorem read_tab {P : Prog} {pl : Place} {k : Nat} {s : ReadSlot} (hok : ReadOk 
   · rw [ht, tables_get2] at hd; cases hd
     exact ⟨ha, fun j hj => by rw [hv j hj]; rfl⟩
 
-theorem lvl_wf (hp : ∀ pt ∈ sh.parts, (∀ r ∈ pt.1, r.Sat w) ∧ (∀ r ∈ pt.2.1, r.Sat w) ∧
-      (∀ r ∈ pt.2.2, r.Sat sh.tables w)) :
+theorem lvl_wf (hb : ∀ b ∈ sh.blocks, b.Sat sh.tables w) :
     ∀ h < sh.capL, LvlWF (tabsOf sh w).L h := by
   intro h hh
-  have hmem : sh.lvlPart h ∈ sh.parts :=
-    List.mem_append.2 (.inl (List.mem_append.2 (.inl (List.mem_map.2 ⟨h, List.mem_range.2 hh, rfl⟩))))
-  obtain ⟨ha, hm, hr⟩ := hp _ hmem
-  obtain ⟨hreads, -, i, atoms, hi, hk⟩ := compileProg_sound sh.tables (lvlProg h) (sh.placeL h) w _ rfl (by simp [lvlProg, lvlKinds]) ha hm hr
+  obtain ⟨v, hreads, -, ⟨i, atoms, hi, hk⟩, hf, hme⟩ := entryBlock_sound sh w lvlProg sh.capL 0 0 4 sh.auxL sh.awL
+    (by simp [lvlProg, lvlKinds]) (hb _ (by simp [ZkLeanShape.blocks])) h hh
   have r0 := (read_tab sh w (hreads 0 _ rfl)).1 rfl
   have r1 := (read_tab sh w (hreads 1 _ rfl)).1 rfl
-  have hf : ∀ j, j < 4 → (sh.placeL h).val sh.tables (lvlProg h) w (.f j) = (tabsOf sh w).L h j :=
-    fun j _ => by rw [Place.val_f]; rfl
-  apply lvlKinds_sound _ h _ hf (Place.val_c _ _ _ w)
-    (fun j hj => by rw [r0.2 j hj, hf 1 (by decide)])
-    (fun j hj => by rw [r1.2 j hj, hf 2 (by decide)]) atoms (List.mem_of_getElem? hi) hk
+  have hf' : ∀ j, j < 4 → (tplPlace 4 sh.awL).val sh.tables lvlProg v (.f j) = (tabsOf sh w).L h j :=
+    fun j hj => by rw [hf j hj]; simp [tabsOf]
+  apply lvlKinds_sound _ h _ hf' (Place.val_c _ _ _ v) (by rw [hme, Nat.zero_add])
+    (fun j hj => by rw [r0.2 j hj, hf' 1 (by decide)])
+    (fun j hj => by rw [r1.2 j hj, hf' 2 (by decide)]) atoms (List.mem_of_getElem? hi) hk
 
-theorem expr_wf (hp : ∀ pt ∈ sh.parts, (∀ r ∈ pt.1, r.Sat w) ∧ (∀ r ∈ pt.2.1, r.Sat w) ∧
-      (∀ r ∈ pt.2.2, r.Sat sh.tables w)) :
+theorem expr_wf (hb : ∀ b ∈ sh.blocks, b.Sat sh.tables w) :
     ∀ h < sh.capE, ExprWF (tabsOf sh w).E h := by
   intro h hh
-  have hmem : sh.exprPart h ∈ sh.parts :=
-    List.mem_append.2 (.inl (List.mem_append.2 (.inr (List.mem_map.2 ⟨h, List.mem_range.2 hh, rfl⟩))))
-  obtain ⟨ha, hm, hr⟩ := hp _ hmem
-  obtain ⟨-, -, i, atoms, hi, hk⟩ := compileProg_sound sh.tables (exprProg h) (sh.placeE h) w _ rfl (by simp [exprProg, exprKinds]) ha hm hr
-  exact exprKinds_sound _ h _ (fun j _ => by rw [Place.val_f]; rfl) (Place.val_c _ _ _ w) atoms
-    (List.mem_of_getElem? hi) hk
+  obtain ⟨v, -, -, ⟨i, atoms, hi, hk⟩, hf, hme⟩ := entryBlock_sound sh w exprProg sh.capE 0 sh.offE 8 sh.auxE sh.awE
+    (by simp [exprProg, exprKinds]) (hb _ (by simp [ZkLeanShape.blocks])) h hh
+  exact exprKinds_sound _ h _ (fun j hj => by rw [hf j hj]; simp [tabsOf]) (Place.val_c _ _ _ v)
+    (by rw [hme, Nat.zero_add]) atoms (List.mem_of_getElem? hi) hk
 
 theorem factReads_get (k : Nat) (hk : k < 8) : factReads[k]? = some ⟨2, .f (k + 1)⟩ := by
   unfold factReads
   rw [List.getElem?_append_left (by simpa using hk)]
   simp [hk]
 
-theorem fact_view (hp : ∀ pt ∈ sh.parts, (∀ r ∈ pt.1, r.Sat w) ∧ (∀ r ∈ pt.2.1, r.Sat w) ∧
-      (∀ r ∈ pt.2.2, r.Sat sh.tables w)) (r : Nat) (hq : sh.pubF ≤ r) (hr : r < sh.capF) :
-    ∃ ρ, FView (tabsOf sh w) sh.capL sh.capE r ρ ∧ (∀ a ∈ factCommon r, a.holds ρ) ∧
-      ∃ atoms ∈ (if r + 1 = sh.capF then goalKinds else factKinds), ∀ a ∈ atoms, a.holds ρ := by
-  have hmem : sh.factPart r ∈ sh.parts :=
-    List.mem_append.2 (.inr (List.mem_map.2 ⟨r, List.mem_filter.2 ⟨List.mem_range.2 hr, by simpa using hq⟩, rfl⟩))
-  obtain ⟨ha, hm, hrd⟩ := hp _ hmem
-  obtain ⟨hreads, hcm, i, atoms, hi, hk⟩ := compileProg_sound sh.tables (sh.factProg r) (sh.placeF r) w _
-    (by unfold ZkLeanShape.factG ZkLeanShape.factProg factGated goalGated; split <;> rfl)
-    (by unfold ZkLeanShape.factProg; split <;> simp [goalKinds, factKinds]) ha hm hrd
-  let ρ := (sh.placeF r).val sh.tables (sh.factProg r) w
-  have hf : ∀ j, j < 17 → ρ (.f j) = (tabsOf sh w).F r j := fun j _ => by
-    show (sh.placeF r).val sh.tables (sh.factProg r) w (.f j) = _
-    rw [Place.val_f]; rfl
-  have rd := fun (k : Nat) (s : ReadSlot) (h : (sh.factProg r).reads[k]? = some s) =>
-    read_tab sh w (hreads k s h)
+/-- The view of a fact row `r` checked by a program with the fact reads. -/
+theorem fview_of {P : Prog} (hPr : P.reads = factReads) {pl : Place} {v : Nat → BitVec 64} {r : Nat}
+    (hreads : ∀ k (s : ReadSlot), P.reads[k]? = some s → ReadOk sh.tables P pl v w k s)
+    (hf : ∀ j < 17, pl.val sh.tables P v (.f j) = (tabsOf sh w).F r j)
+    (hme : pl.val sh.tables P v .me = r % 2 ^ 64) :
+    FView (tabsOf sh w) sh.capL sh.capE r (pl.val sh.tables P v) := by
+  have rd := fun (k : Nat) (s : ReadSlot) (h : P.reads[k]? = some s) => read_tab sh w (hreads k s h)
   have hE := fun (k : Nat) (hk : k < 4) =>
     (rd (8 + k) ⟨1, .ra k⟩ (by
-      simp only [ZkLeanShape.factProg, factReads]
+      rw [hPr]; simp only [factReads]
       rw [List.getElem?_append_right (by simp only [List.length_map, List.length_range]; omega)]
       simp only [List.length_map, List.length_range]
       rcases (by omega : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3) with rfl | rfl | rfl | rfl <;> rfl)).2.1 rfl
   have hL := fun (k : Nat) (hk : k < 2) =>
     (rd (12 + k) ⟨0, .ra (4 + k)⟩ (by
-      simp only [ZkLeanShape.factProg, factReads]
+      rw [hPr]; simp only [factReads]
       rw [List.getElem?_append_right (by simp only [List.length_map, List.length_range]; omega)]
       simp only [List.length_map, List.length_range]
       rcases (by omega : k = 0 ∨ k = 1) with rfl | rfl <;> rfl)).1 rfl
-  refine ⟨ρ, ⟨hf, Place.val_c _ _ _ w, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, hcm, atoms,
-    List.mem_of_getElem? hi, hk⟩
+  refine ⟨hf, Place.val_c _ _ _ v, hme, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro k j hk hj
-    have := (rd k ⟨2, .f (k + 1)⟩ (factReads_get k hk)).2.2 rfl
-    show (sh.placeF r).val sh.tables (sh.factProg r) w (.rd k j) = _
-    rw [this.2 j hj]
-    show (tabsOf sh w).F ((sh.placeF r).val sh.tables (sh.factProg r) w (.f (k + 1))) j = _
-    rw [Place.val_f]; rfl
+    have := (rd k ⟨2, .f (k + 1)⟩ (by rw [hPr]; exact factReads_get k hk)).2.2 rfl
+    rw [this.2 j hj, hf (k + 1) (by omega)]
   · exact (hE 0 (by decide)).2
   · exact (hE 1 (by decide)).2
   · exact (hE 2 (by decide)).2
@@ -446,6 +459,25 @@ theorem fact_view (hp : ∀ pt ∈ sh.parts, (∀ r ∈ pt.1, r.Sat w) ∧ (∀ 
   · exact (hL 1 (by decide)).2
   · exact (hL 0 (by decide)).1
   · exact (hL 1 (by decide)).1
+
+theorem fact_view (hb : ∀ b ∈ sh.blocks, b.Sat sh.tables w) (r : Nat) (hq : sh.pubF ≤ r) (hr : r < sh.capF) :
+    ∃ ρ, FView (tabsOf sh w) sh.capL sh.capE r ρ ∧ (∀ a ∈ factCommon, a.holds ρ) ∧
+      ∃ atoms ∈ (if r + 1 = sh.capF then goalKinds else factKinds), ∀ a ∈ atoms, a.holds ρ := by
+  by_cases hlast : r + 1 = sh.capF
+  · obtain ⟨v, hreads, hcm, ⟨i, atoms, hi, hk⟩, hf, hme⟩ :=
+      entryBlock_sound sh w goalProg 1 (sh.capF - 1) sh.offF 17 sh.auxF sh.awF
+        (by simp [goalProg, goalKinds]) (hb _ (by simp [ZkLeanShape.blocks])) 0 (by decide)
+    have e : sh.capF - 1 + 0 = r := by omega
+    rw [e] at hf hme
+    refine ⟨_, fview_of sh w rfl hreads (fun j hj => by rw [hf j hj]; rfl) hme, hcm, atoms, ?_, hk⟩
+    rw [ite_t hlast]; exact List.mem_of_getElem? hi
+  · obtain ⟨v, hreads, hcm, ⟨i, atoms, hi, hk⟩, hf, hme⟩ :=
+      entryBlock_sound sh w factProg (sh.capF - 1 - sh.pubF) sh.pubF sh.offF 17 sh.auxF sh.awF
+        (by simp [factProg, factKinds]) (hb _ (by simp [ZkLeanShape.blocks])) (r - sh.pubF) (by omega)
+    have e : sh.pubF + (r - sh.pubF) = r := by omega
+    rw [e] at hf hme
+    refine ⟨_, fview_of sh w rfl hreads (fun j hj => by rw [hf j hj]; rfl) hme, hcm, atoms, ?_, hk⟩
+    rw [ite_f hlast]; exact List.mem_of_getElem? hi
 
 end Bridge
 
@@ -500,10 +532,10 @@ theorem zkLeanSlabCircuit_sat_implies_hasType (sh : ZkLeanShape) (env : Env) (pu
     (w : Nat → BitVec 64) (hok : statementOk sh env pubIo = true)
     (hSat : (zkLeanSlabCircuit sh).Sat pubIo w) :
     ∃ pf, HasType ⟨env, []⟩ [] pf (decodedGoalTy sh pubIo) := by
-  obtain ⟨hlen, hpin, hand, hmul, hrd⟩ := hSat
+  obtain ⟨-, hp, -⟩ := (sat_iff_blocks _ pubIo w).1 hSat
+  obtain ⟨hlen, hpin, -⟩ := hSat
   simp only [statementOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at hok
   obtain ⟨⟨⟨⟨⟨hqF, hqL⟩, hqE⟩, hclo⟩, hfacts⟩, hgoal⟩ := hok
-  have hp := parts_sat sh w hand hmul hrd
   let tb := tabsOf sh w
   have hLwf := lvl_wf sh w hp
   have hEwf := expr_wf sh w hp

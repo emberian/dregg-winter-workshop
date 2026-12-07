@@ -38,7 +38,7 @@ def main (args : List String) : IO UInt32 := do
   IO.println s!"shape {repr sh}"
   IO.println s!"rows L {f.L.size} E {f.E.size} F {f.F.size}; numWords {sh.numWords}"
   let circ := zkLeanSlabCircuit sh
-  IO.println s!"andRows {circ.andRows.length} mulRows {circ.mulRows.length} reads {circ.shoutReads.length}"
+  IO.println s!"blocks {circ.blocks.length}: {circ.blocks.map (fun b => (b.count, b.templateAndRows.length, b.templateShoutReads.length))} (count, template AND rows, template reads); flat andRows {circ.andRows.length} mulRows {circ.mulRows.length} reads {circ.shoutReads.length}"
   IO.FS.writeBinFile s!"{out}/zklean_default.slbc" (Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc circ)
   IO.FS.writeFile s!"{out}/zklean_default.zlprog" (zlprog sh)
   IO.FS.writeFile s!"{out}/zklean_default.zlwit" (zlwit f)

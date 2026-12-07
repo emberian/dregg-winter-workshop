@@ -5,7 +5,9 @@ import Dsig.Compiler.SlabCircuit
 
 * Evaluation of the `SlabLin` combinators (`word`, `shift`, `const`, `xor`, `not`) and of the
   row shapes `SlabAndRow.eqLin` and `(a &&& b) = 0`.
-* `SlabCircuit.Sat` restated with the public statement as a list equality (`sat_iff_pubIo`).
+* `SlabCircuit.Sat` restated with the public statement as a list equality (`sat_iff_pubIo`), and
+  with every `UniformRowBlock` read through its template (`sat_iff_blocks`,
+  `UniformRowBlock.sat_iff_unrolled`).
 * Monotonicity of the `Bounded` / `WF` predicates in the number of witness words.
 * `addNoOverflowRows a b sum`: two rows that hold exactly when
   `(w a).toNat + (w b).toNat = (w sum).toNat` over the naturals (64-bit addition without
@@ -209,8 +211,8 @@ theorem read_bounded_mono {n m k : Nat} {rd : ShoutReadRow} (h : rd.Bounded n k)
 /-- `SlabCircuit.Sat` with the two public-statement clauses folded into one list equality. -/
 theorem sat_iff_pubIo (c : SlabCircuit) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) :
     c.Sat pubIo w ↔
-      pubIo = c.pubIoWords.map w ∧ (∀ r ∈ c.andRows, r.Sat w) ∧ (∀ r ∈ c.mulRows, r.Sat w) ∧
-        (∀ rd ∈ c.shoutReads, rd.Sat c.shoutTables w) := by
+      pubIo = c.pubIoWords.map w ∧ (∀ r ∈ c.allAndRows, r.Sat w) ∧ (∀ r ∈ c.mulRows, r.Sat w) ∧
+        (∀ rd ∈ c.allShoutReads, rd.Sat c.shoutTables w) := by
   constructor
   · intro h
     obtain ⟨hlen, hpub, hrest⟩ := h
@@ -227,6 +229,117 @@ theorem sat_iff_pubIo (c : SlabCircuit) (pubIo : List (BitVec 64)) (w : Nat → 
     refine ⟨List.length_map _, ?_, hrest⟩
     intro k hk hkw
     rw [List.getElem_map]
+
+/-! ## Uniform row blocks are their unrolled rows -/
+
+theorem foldl_xor_fn {α : Type} (f : α → BitVec 64) (ts : List α) (c : BitVec 64) :
+    ts.foldl (fun a t => a ^^^ f t) c = c ^^^ ts.foldl (fun a t => a ^^^ f t) 0#64 := by
+  induction ts generalizing c with
+  | nil => simp
+  | cons t ts ih =>
+    simp only [List.foldl_cons]
+    rw [ih (c ^^^ _), ih (0#64 ^^^ _)]
+    simp [BitVec.xor_assoc]
+
+theorem foldl_xor_fn_cons {α : Type} (f : α → BitVec 64) (t : α) (ts : List α) :
+    (t :: ts).foldl (fun a t => a ^^^ f t) 0#64 = f t ^^^ ts.foldl (fun a t => a ^^^ f t) 0#64 := by
+  rw [List.foldl_cons, foldl_xor_fn, BitVec.zero_xor]
+
+namespace UniformRowBlock
+
+variable (b : UniformRowBlock) (r : Nat) (w : Nat → BitVec 64)
+
+/-- Witness contribution of template term `t` in instance `r`. -/
+def termVal (t : Nat × SlabShiftOp) : BitVec 64 :=
+  match b.termWord r t with
+  | some u => u.2.eval (w u.1)
+  | none => 0#64
+
+theorem term_split (t : Nat × SlabShiftOp) :
+    t.2.eval (b.view r w t.1) = b.termConst r t ^^^ termVal b r w t := by
+  rcases t with ⟨k, op⟩
+  simp only [termVal, UniformRowBlock.termWord, UniformRowBlock.termConst, UniformRowBlock.view]
+  cases hk : b.refs[k]? with
+  | none => simp
+  | some ref => cases ref <;> simp [BlockRef.value]
+
+theorem termsXor_filterMap (ts : List (Nat × SlabShiftOp)) :
+    termsXor w (ts.filterMap (b.termWord r)) = ts.foldl (fun a t => a ^^^ termVal b r w t) 0#64 := by
+  induction ts with
+  | nil => rfl
+  | cons t ts ih =>
+    rw [foldl_xor_fn_cons]
+    cases htw : b.termWord r t with
+    | none =>
+      rw [List.filterMap_cons_none htw, ih]
+      simp [termVal, htw]
+    | some u =>
+      rcases u with ⟨i, op⟩
+      rw [List.filterMap_cons_some htw, termsXor_cons, ih]
+      simp [termVal, htw]
+
+theorem split_fold (ts : List (Nat × SlabShiftOp)) :
+    ts.foldl (fun a t => a ^^^ b.termConst r t) 0#64 ^^^
+      ts.foldl (fun a t => a ^^^ termVal b r w t) 0#64 = termsXor (b.view r w) ts := by
+  induction ts with
+  | nil => simp [termsXor]
+  | cons t ts ih =>
+    rw [foldl_xor_fn_cons, foldl_xor_fn_cons, xor_mid_swap, ih, ← term_split]
+    unfold termsXor
+    rw [foldl_xor_fn_cons (fun t : Nat × SlabShiftOp => t.2.eval (b.view r w t.1))]
+
+theorem instLin_eval (lin : SlabLin) : (b.instLin r lin).eval w = lin.eval (b.view r w) := by
+  rw [eval_eq, eval_eq lin]
+  show lin.terms.foldl (fun c t => c ^^^ b.termConst r t) lin.constWord ^^^
+    termsXor w (lin.terms.filterMap (b.termWord r)) = _
+  rw [foldl_xor_fn, termsXor_filterMap, BitVec.xor_assoc, split_fold]
+
+theorem instAnd_sat (row : SlabAndRow) : (b.instAnd r row).Sat w ↔ row.Sat (b.view r w) := by
+  simp only [SlabAndRow.Sat, UniformRowBlock.instAnd, instLin_eval]
+
+theorem instRead_sat (tables : List ShoutTableDecl) (rd : ShoutReadRow) :
+    (b.instRead r rd).Sat tables w ↔ rd.SatIn tables (b.view r w) w := by
+  simp only [ShoutReadRow.Sat, ShoutReadRow.SatIn, UniformRowBlock.instRead, instLin_eval,
+    List.length_map, List.getElem_map]
+
+/-- **A block means its unrolled rows.** -/
+theorem sat_iff_unrolled (tables : List ShoutTableDecl) :
+    b.Sat tables w ↔ (∀ row ∈ b.unrollAnd, row.Sat w) ∧ (∀ rd ∈ b.unrollReads, rd.Sat tables w) := by
+  constructor
+  · intro h
+    refine ⟨fun row hrow => ?_, fun rd hrd => ?_⟩
+    · obtain ⟨i, hi, hrow⟩ := List.mem_flatMap.1 hrow
+      obtain ⟨row0, h0, rfl⟩ := List.mem_map.1 hrow
+      exact (instAnd_sat b i w row0).2 ((h i (List.mem_range.1 hi)).1 row0 h0)
+    · obtain ⟨i, hi, hrd⟩ := List.mem_flatMap.1 hrd
+      obtain ⟨rd0, h0, rfl⟩ := List.mem_map.1 hrd
+      exact (instRead_sat b i w tables rd0).2 ((h i (List.mem_range.1 hi)).2 rd0 h0)
+  · rintro ⟨ha, hrd⟩ i hi
+    exact ⟨fun row hrow => (instAnd_sat b i w row).1
+        (ha _ (List.mem_flatMap.2 ⟨i, List.mem_range.2 hi, List.mem_map.2 ⟨row, hrow, rfl⟩⟩)),
+      fun rd h => (instRead_sat b i w tables rd).1
+        (hrd _ (List.mem_flatMap.2 ⟨i, List.mem_range.2 hi, List.mem_map.2 ⟨rd, h, rfl⟩⟩))⟩
+
+end UniformRowBlock
+
+/-- `SlabCircuit.Sat` with each block read through its template (`UniformRowBlock.Sat`). -/
+theorem sat_iff_blocks (c : SlabCircuit) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) :
+    c.Sat pubIo w ↔
+      pubIo = c.pubIoWords.map w ∧ (∀ b ∈ c.blocks, b.Sat c.shoutTables w) ∧
+        (∀ r ∈ c.andRows, r.Sat w) ∧ (∀ r ∈ c.mulRows, r.Sat w) ∧
+        (∀ rd ∈ c.shoutReads, rd.Sat c.shoutTables w) := by
+  rw [sat_iff_pubIo]
+  simp only [SlabCircuit.allAndRows, SlabCircuit.allShoutReads, forall_mem_append', List.mem_flatMap]
+  constructor
+  · rintro ⟨hio, ⟨hba, ha⟩, hm, ⟨hbr, hr⟩⟩
+    refine ⟨hio, fun b hb => (UniformRowBlock.sat_iff_unrolled b w _).2
+      ⟨fun row h => hba row ⟨b, hb, h⟩, fun rd h => hbr rd ⟨b, hb, h⟩⟩, ha, hm, hr⟩
+  · rintro ⟨hio, hb, ha, hm, hr⟩
+    refine ⟨hio, ⟨?_, ha⟩, hm, ⟨?_, hr⟩⟩
+    · rintro row ⟨b, hbm, h⟩
+      exact ((UniformRowBlock.sat_iff_unrolled b w _).1 (hb b hbm)).1 row h
+    · rintro rd ⟨b, hbm, h⟩
+      exact ((UniformRowBlock.sat_iff_unrolled b w _).1 (hb b hbm)).2 rd h
 
 /-! ## 64-bit addition without wraparound -/
 

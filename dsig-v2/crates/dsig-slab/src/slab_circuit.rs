@@ -1,4 +1,4 @@
-//! Universal interpreter for Lean-emitted `SLBC` v1 circuits on [`ZkSlabProver`] / [`ZkSlabVerifier`].
+//! Universal interpreter for Lean-emitted `SLBC` v1/v2 circuits on [`ZkSlabProver`] / [`ZkSlabVerifier`].
 //!
 //! A circuit is authored and proved about in Lean (`Dsig.Compiler.SlabCircuit`), serialized by
 //! `encodeSlabCircuitSlbc`, and pinned as bytes. This module is the only Rust that turns those
@@ -12,6 +12,15 @@
 //!   its constants and a `.witnessSlice` arena is equated to `w (off + idx * tupleWords + j)`;
 //! * `pubIoWords` are fixed to the caller's `pub_io`.
 //!
+//! `SLBC` v2 adds `blocks` (Lean `UniformRowBlock`): `count` instances of a template of AND rows
+//! and reads whose term indices are *codes*. Code `k` names `refs[k]`, which in instance `r` is
+//! witness word `off + r * stride` (`.affine off stride`) or the constant `idxBase + r`
+//! (`.index`, folded into the linear form's constant through the term's shift). The descriptor
+//! stores each template once; the loader expands it into the instances' rows, in the order of
+//! Lean `allAndRows` / `allShoutReads` (every block's instances, instance by instance, then the
+//! flat rows), so row numbers in errors are positions in those lists. A v1 circuit is exactly a
+//! circuit without blocks, with the same bytes, digest and lowering as before v2 existed.
+//!
 //! An operand that is not a bare witness word (a multiplication operand, a read address or a
 //! read value) is materialized as one extra word defined by a linear row, so the Lean witness
 //! stays `numWords` long and callers never see the extra words.
@@ -19,7 +28,10 @@
 //! The statement absorbed before the first challenge is the 50-byte digest of the `SLBC` bytes,
 //! `pub_io` and the caller's `context`.
 //!
-//! Limits beyond `SlabCircuit.WF`: a table has `1 <= addrBits <= 32`.
+//! Limits beyond `SlabCircuit.WF`: a table has `1 <= addrBits <= 32`; every template code is
+//! below `refs.length` and every `.affine` reference names a word below `numWords` in every
+//! instance (Lean reads an unknown code as `0`); the unrolled circuit has fewer than `2^32`
+//! linear-form terms (each linear form counted with one extra term for a possible projection row).
 
 use dsig_binfield::BinTranscript;
 use dsig_binfield::zk_ligero::BinZkProfile;
@@ -34,7 +46,10 @@ use crate::word_ops::{ShiftOp, WordAndZkCo, WordAndZkProof, WordLin, WordOpsErro
 use crate::zk::{ZkCoProver, ZkPcsMode, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
 
 const SLBC_MAGIC: &[u8; 4] = b"SLBC";
-const SLBC_VERSION: u32 = 1;
+const SLBC_V1: usize = 1;
+const SLBC_V2: usize = 2;
+const WORD_OUT_OF_RANGE: &str = "term word index out of range";
+const CODE_OUT_OF_RANGE: &str = "template code out of range";
 const STATEMENT_TAG: &[u8] = b"dsig-slab/slab-circuit/statement/v1";
 const TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transcript/v1";
 const MAX_ADDR_BITS: usize = 32;
@@ -44,7 +59,7 @@ const MUL_BITS: [usize; 3] = [130, 130, 260];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlabCircuitError {
-    /// The bytes are not a well-formed `SLBC` v1 circuit (`SlabCircuit.WF` included).
+    /// The bytes are not a well-formed `SLBC` v1/v2 circuit (`SlabCircuit.WF` included).
     Malformed(&'static str),
     /// Well-formed, but outside what this interpreter runs.
     Unsupported(&'static str),
@@ -115,6 +130,74 @@ struct ShoutRead {
     vals: Vec<usize>,
 }
 
+/// A decoded read whose linear forms use witness word indices (flat) or codes (template).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReadRow {
+    table: usize,
+    addr: WordLin,
+    vals: Vec<WordLin>,
+}
+
+impl ReadRow {
+    fn cost(&self) -> usize {
+        lin_cost(&self.addr) + self.vals.iter().map(lin_cost).sum::<usize>()
+    }
+}
+
+/// Upper bound on the terms one linear form adds to the lowered system, projection row included.
+fn lin_cost(lin: &WordLin) -> usize {
+    lin.terms.len() + 1
+}
+
+/// Lean `BlockRef`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockRef {
+    /// Witness word `off + r * stride` in instance `r`.
+    Affine { off: usize, stride: usize },
+    /// The constant `idx_base + r` in instance `r`.
+    Index,
+}
+
+/// Lean `UniformRowBlock`, with every code below `refs.len()` and every affine instance word
+/// below `numWords`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowBlock {
+    count: usize,
+    idx_base: usize,
+    refs: Vec<BlockRef>,
+    and_rows: Vec<[WordLin; 3]>,
+    reads: Vec<ReadRow>,
+}
+
+impl RowBlock {
+    /// Lean `UniformRowBlock.instLin`: instance `r` of a template linear form.
+    fn inst_lin(&self, r: usize, lin: &WordLin) -> WordLin {
+        let mut out = WordLin::from_const(lin.constant);
+        for &(code, op) in &lin.terms {
+            match self.refs[code] {
+                BlockRef::Affine { off, stride } => out.terms.push((off + r * stride, op)),
+                BlockRef::Index => out.constant ^= op.apply((self.idx_base + r) as u64),
+            }
+        }
+        out
+    }
+
+    fn inst_read(&self, r: usize, rd: &ReadRow) -> ReadRow {
+        ReadRow {
+            table: rd.table,
+            addr: self.inst_lin(r, &rd.addr),
+            vals: rd.vals.iter().map(|lin| self.inst_lin(r, lin)).collect(),
+        }
+    }
+
+    /// Upper bound on the terms the unrolled block adds; `None` on overflow.
+    fn cost(&self) -> Option<usize> {
+        let per_instance = self.and_rows.iter().flatten().map(lin_cost).sum::<usize>()
+            + self.reads.iter().map(ReadRow::cost).sum::<usize>();
+        self.count.checked_mul(per_instance)
+    }
+}
+
 /// One [`SelfShoutZkCo`]: component `comp` of `table`, queried by `reads` (indices into
 /// [`LoadedSlabCircuit::reads`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,22 +208,26 @@ struct ShoutColumn {
     log_n: usize,
 }
 
-/// A decoded, validated and lowered `SLBC` v1 circuit. The only constructor is
+/// A decoded, validated and lowered `SLBC` v1/v2 circuit. The only constructor is
 /// [`LoadedSlabCircuit::from_slbc_bytes`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedSlabCircuit {
     num_words: usize,
     pub_io_words: Vec<usize>,
+    /// `allAndRows.length`.
     and_rows: usize,
-    /// `andRows`, then one defining row per projection word.
+    /// `allAndRows` (block instances, then `andRows`), then one defining row per projection word.
     system: WordSystem,
     /// Word `num_words + k` of the extended witness is `projections[k]` of the Lean witness.
     projections: Vec<WordLin>,
     /// `[lhs, rhs, lo, hi]` word indices per `mulRows` entry.
     mul_slots: Vec<[usize; 4]>,
     tables: Vec<ShoutTable>,
+    /// `allShoutReads`, lowered.
     reads: Vec<ShoutRead>,
     columns: Vec<ShoutColumn>,
+    /// The v2 blocks as written (templates, not instances).
+    blocks: Vec<RowBlock>,
     digest50: [u8; DIGEST_BYTES],
 }
 
@@ -170,15 +257,16 @@ impl Reader<'_> {
         Ok(u64::from_le_bytes(self.take()?))
     }
 
-    fn lin(&mut self, num_words: usize) -> Result<WordLin, SlabCircuitError> {
+    /// A linear form whose term indices are below `bound`, else `Malformed(out_of_range)`.
+    fn lin(&mut self, bound: usize, out_of_range: &'static str) -> Result<WordLin, SlabCircuitError> {
         let constant = self.u64()?;
         let count = self.u32()?;
         let mut terms = Vec::new();
         for _ in 0..count {
             let idx = self.u32()?;
             let (tag, amt) = (self.u8()?, self.u8()?);
-            if idx >= num_words {
-                return Err(SlabCircuitError::Malformed("term word index out of range"));
+            if idx >= bound {
+                return Err(SlabCircuitError::Malformed(out_of_range));
             }
             let op = match (tag, amt) {
                 (0, 0) => ShiftOp::Id,
@@ -195,18 +283,71 @@ impl Reader<'_> {
         }
         Ok(WordLin { terms, constant })
     }
+
+    fn and_row(&mut self, bound: usize, out_of_range: &'static str) -> Result<[WordLin; 3], SlabCircuitError> {
+        Ok([self.lin(bound, out_of_range)?, self.lin(bound, out_of_range)?, self.lin(bound, out_of_range)?])
+    }
+
+    /// One read (section 5 layout) of a declared table, with `vals.length = tupleWords`.
+    fn read(
+        &mut self,
+        tables: &[ShoutTable],
+        bound: usize,
+        out_of_range: &'static str,
+    ) -> Result<ReadRow, SlabCircuitError> {
+        let (table, n_vals) = (self.u32()?, self.u32()?);
+        if tables.get(table).is_none_or(|t| t.tuple_words != n_vals) {
+            return Err(SlabCircuitError::Malformed("read of unknown table or wrong arity"));
+        }
+        let addr = self.lin(bound, out_of_range)?;
+        let vals = (0..n_vals).map(|_| self.lin(bound, out_of_range)).collect::<Result<_, _>>()?;
+        Ok(ReadRow { table, addr, vals })
+    }
+
+    /// One v2 block (section 6 layout).
+    fn block(&mut self, num_words: usize, tables: &[ShoutTable]) -> Result<RowBlock, SlabCircuitError> {
+        let [count, idx_base, n_refs, n_and, n_reads] = [self.u32()?, self.u32()?, self.u32()?, self.u32()?, self.u32()?];
+        let mut refs = Vec::new();
+        for _ in 0..n_refs {
+            let reference = match self.u8()? {
+                0 => {
+                    let (off, stride) = (self.u32()?, self.u32()?);
+                    let last_word = count.checked_sub(1).map(|r| r.checked_mul(stride).and_then(|s| s.checked_add(off)));
+                    if last_word.is_some_and(|word| word.is_none_or(|word| word >= num_words)) {
+                        return Err(SlabCircuitError::Malformed("block reference out of range"));
+                    }
+                    BlockRef::Affine { off, stride }
+                }
+                1 => BlockRef::Index,
+                _ => return Err(SlabCircuitError::Malformed("unknown block reference tag")),
+            };
+            refs.push(reference);
+        }
+        let codes = refs.len();
+        let and_rows = (0..n_and).map(|_| self.and_row(codes, CODE_OUT_OF_RANGE)).collect::<Result<_, _>>()?;
+        let reads = (0..n_reads).map(|_| self.read(tables, codes, CODE_OUT_OF_RANGE)).collect::<Result<_, _>>()?;
+        Ok(RowBlock { count, idx_base, refs, and_rows, reads })
+    }
 }
 
 impl LoadedSlabCircuit {
     /// Decode, validate (`SlabCircuit.WF`) and lower Lean `encodeSlabCircuitSlbc` output.
     pub fn from_slbc_bytes(bytes: &[u8]) -> Result<Self, SlabCircuitError> {
         let mut r = Reader { bytes, pos: 0 };
-        if &r.take::<4>()? != SLBC_MAGIC || r.u32()? != SLBC_VERSION as usize {
+        if &r.take::<4>()? != SLBC_MAGIC {
+            return Err(SlabCircuitError::Malformed("magic or version"));
+        }
+        let version = r.u32()?;
+        if version != SLBC_V1 && version != SLBC_V2 {
             return Err(SlabCircuitError::Malformed("magic or version"));
         }
         let num_words = r.u32()?;
         let [n_pub, n_and, n_mul, n_tables, n_reads] =
             [r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+        let n_blocks = if version == SLBC_V2 { r.u32()? } else { 0 };
+        if version == SLBC_V2 && n_blocks == 0 {
+            return Err(SlabCircuitError::Malformed("v2 circuit without blocks"));
+        }
 
         let mut pub_io_words = Vec::new();
         for _ in 0..n_pub {
@@ -216,28 +357,14 @@ impl LoadedSlabCircuit {
             }
             pub_io_words.push(idx);
         }
-
-        let mut c = Self {
-            num_words,
-            pub_io_words,
-            and_rows: n_and,
-            system: WordSystem::new(num_words),
-            projections: Vec::new(),
-            mul_slots: Vec::new(),
-            tables: Vec::new(),
-            reads: Vec::new(),
-            columns: Vec::new(),
-            digest50: [0; DIGEST_BYTES],
-        };
-        for _ in 0..n_and {
-            let [a, b, lin_c] = [r.lin(num_words)?, r.lin(num_words)?, r.lin(num_words)?];
-            c.system.push_lin(&a, &b, &lin_c);
-        }
+        let and_rows: Vec<[WordLin; 3]> =
+            (0..n_and).map(|_| r.and_row(num_words, WORD_OUT_OF_RANGE)).collect::<Result<_, _>>()?;
+        let mut mul_rows = Vec::new();
         for _ in 0..n_mul {
-            let lins = [r.lin(num_words)?, r.lin(num_words)?, r.lin(num_words)?, r.lin(num_words)?];
-            let slots = lins.map(|lin| c.slot(lin));
-            c.mul_slots.push(slots);
+            let (bound, oob) = (num_words, WORD_OUT_OF_RANGE);
+            mul_rows.push([r.lin(bound, oob)?, r.lin(bound, oob)?, r.lin(bound, oob)?, r.lin(bound, oob)?]);
         }
+        let mut tables = Vec::new();
         for _ in 0..n_tables {
             let (addr_bits, tuple_words, kind) = (r.u32()?, r.u32()?, r.u8()?);
             if tuple_words == 0 {
@@ -265,37 +392,84 @@ impl LoadedSlabCircuit {
                 }
                 _ => return Err(SlabCircuitError::Malformed("unknown table kind")),
             };
-            c.tables.push(ShoutTable { addr_bits, tuple_words, source });
+            tables.push(ShoutTable { addr_bits, tuple_words, source });
         }
-        for i in 0..n_reads {
-            let (table, n_vals) = (r.u32()?, r.u32()?);
-            if c.tables.get(table).is_none_or(|t| t.tuple_words != n_vals) {
-                return Err(SlabCircuitError::Malformed("read of unknown table or wrong arity"));
-            }
-            let addr_lin = r.lin(num_words)?;
-            let addr = c.slot(addr_lin);
-            let mut vals = Vec::new();
-            for _ in 0..n_vals {
-                let lin = r.lin(num_words)?;
-                vals.push(c.slot(lin));
-            }
-            c.reads.push(ShoutRead { table, addr, vals });
-            for comp in 0..n_vals {
-                match c.columns.iter_mut().find(|col| col.table == table && col.comp == comp) {
-                    Some(col) => col.reads.push(i),
-                    None => c.columns.push(ShoutColumn { table, comp, reads: vec![i], log_n: 1 }),
-                }
-            }
-        }
+        let reads: Vec<ReadRow> =
+            (0..n_reads).map(|_| r.read(&tables, num_words, WORD_OUT_OF_RANGE)).collect::<Result<_, _>>()?;
+        let blocks: Vec<RowBlock> = (0..n_blocks).map(|_| r.block(num_words, &tables)).collect::<Result<_, _>>()?;
         if r.pos != bytes.len() {
             return Err(SlabCircuitError::Malformed("trailing bytes"));
         }
+
+        // Flat sections are bounded by the input length; blocks multiply by `count`.
+        let flat_cost = and_rows.iter().flatten().chain(mul_rows.iter().flatten()).map(lin_cost).sum::<usize>()
+            + reads.iter().map(ReadRow::cost).sum::<usize>();
+        let total_cost = blocks.iter().try_fold(flat_cost, |acc, b| b.cost().and_then(|cost| acc.checked_add(cost)));
+        if total_cost.is_none_or(|cost| cost > u32::MAX as usize) {
+            return Err(SlabCircuitError::Unsupported("unrolled circuit has 2^32 or more terms"));
+        }
+
+        let mut c = Self {
+            num_words,
+            pub_io_words,
+            and_rows: 0,
+            system: WordSystem::new(num_words),
+            projections: Vec::new(),
+            mul_slots: Vec::new(),
+            tables,
+            reads: Vec::new(),
+            columns: Vec::new(),
+            blocks: Vec::new(),
+            digest50: [0; DIGEST_BYTES],
+        };
+        // Lean `allAndRows`: every block's instances, then `andRows`.
+        for b in &blocks {
+            for inst in 0..b.count {
+                for [a, lin_b, lin_c] in &b.and_rows {
+                    c.system.push_lin(&b.inst_lin(inst, a), &b.inst_lin(inst, lin_b), &b.inst_lin(inst, lin_c));
+                }
+            }
+        }
+        for [a, b, lin_c] in &and_rows {
+            c.system.push_lin(a, b, lin_c);
+        }
+        c.and_rows = c.system.num_rows();
+        for lins in mul_rows {
+            let slots = lins.map(|lin| c.slot(lin));
+            c.mul_slots.push(slots);
+        }
+        // Lean `allShoutReads`: every block's instances, then `shoutReads`.
+        let instance_reads =
+            blocks.iter().flat_map(|b| (0..b.count).flat_map(move |inst| b.reads.iter().map(move |rd| b.inst_read(inst, rd))));
+        for (i, rd) in instance_reads.chain(reads).enumerate() {
+            c.lower_read(i, rd);
+        }
+        c.blocks = blocks;
         for col in &mut c.columns {
             col.log_n = (col.reads.len().next_power_of_two().trailing_zeros() as usize).max(1);
         }
         c.system.validate().map_err(SlabCircuitError::WordOps)?;
         turboshake256(bytes, DOMAIN_GATE_TABLE, &mut c.digest50);
         Ok(c)
+    }
+
+    /// Lower read `i` of `allShoutReads` and register it with one column per tuple component.
+    fn lower_read(&mut self, i: usize, rd: ReadRow) {
+        let n_vals = rd.vals.len();
+        let addr = self.slot(rd.addr);
+        let vals = rd.vals.into_iter().map(|lin| self.slot(lin)).collect();
+        self.reads.push(ShoutRead { table: rd.table, addr, vals });
+        for comp in 0..n_vals {
+            match self.columns.iter_mut().find(|col| col.table == rd.table && col.comp == comp) {
+                Some(col) => col.reads.push(i),
+                None => self.columns.push(ShoutColumn { table: rd.table, comp, reads: vec![i], log_n: 1 }),
+            }
+        }
+    }
+
+    /// The number of v2 blocks (`0` for a v1 circuit).
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
     }
 
     /// The word of the extended system holding `lin`: the witness word itself when `lin` is one
@@ -328,13 +502,28 @@ impl LoadedSlabCircuit {
         &self.digest50
     }
 
+    /// The circuit as one bare [`WordSystem`] over its own `numWords` words, for a caller that
+    /// runs it with its own word coprocessor (for example once per instance of a SIMD segment)
+    /// and does the linking itself. `None` unless the circuit is only AND rows: no public words,
+    /// multiplications, tables, reads or projection words, since none of those would be enforced.
+    pub fn pure_and_system(&self) -> Option<&WordSystem> {
+        let pure = self.pub_io_words.is_empty()
+            && self.projections.is_empty()
+            && self.mul_slots.is_empty()
+            && self.tables.is_empty()
+            && self.reads.is_empty()
+            && self.system.word_count == self.num_words;
+        pure.then_some(&self.system)
+    }
+
     fn extend(&self, witness: &[u64]) -> Vec<u64> {
         let mut ext = witness.to_vec();
         ext.extend(self.projections.iter().map(|lin| lin.eval(witness)));
         ext
     }
 
-    /// Check `SlabCircuit.Sat pub_io witness` directly, naming the first failing constraint.
+    /// Check `SlabCircuit.Sat pub_io witness` directly, naming the first failing constraint
+    /// (AND rows and reads by their position in `allAndRows` / `allShoutReads`).
     pub fn check_witness(&self, pub_io: &[u64], witness: &[u64]) -> Result<(), SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
@@ -752,6 +941,217 @@ mod tests {
         assert_eq!(
             prove_slab_circuit(&c, &forged_pub, &w_relaxed, b"ctx", profile, mode, &mut rng),
             Err(SlabCircuitError::MulRowUnsatisfied(0))
+        );
+    }
+
+    fn u32s(vals: &[u32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn read_bytes(table: u32, addr: Vec<u8>, vals: &[Vec<u8>]) -> Vec<u8> {
+        [u32s(&[table, vals.len() as u32]), addr, vals.concat()].concat()
+    }
+
+    fn affine(off: u32, stride: u32) -> Vec<u8> {
+        [vec![0], u32s(&[off, stride])].concat()
+    }
+
+    fn index() -> Vec<u8> {
+        vec![1]
+    }
+
+    fn block_bytes(count: u32, idx_base: u32, refs: &[Vec<u8>], ands: &[Vec<u8>], reads: &[Vec<u8>]) -> Vec<u8> {
+        let lens = [count, idx_base, refs.len() as u32, ands.len() as u32, reads.len() as u32];
+        [u32s(&lens), refs.concat(), ands.concat(), reads.concat()].concat()
+    }
+
+    /// An 18-word circuit with public word `w16` and one 2-bit witness-slice table over
+    /// `w12..w16`, written as v1 when `blocks` is empty and as v2 otherwise.
+    fn slbc(blocks: &[Vec<u8>], ands: &[Vec<u8>], reads: &[Vec<u8>]) -> Vec<u8> {
+        let version = if blocks.is_empty() { 1 } else { 2 };
+        let mut b = b"SLBC".to_vec();
+        b.extend(u32s(&[version, 18, 1, ands.len() as u32, 0, 1, reads.len() as u32]));
+        if !blocks.is_empty() {
+            b.extend(u32s(&[blocks.len() as u32]));
+        }
+        b.extend(u32s(&[16]));
+        b.extend(ands.concat());
+        b.extend([u32s(&[2, 1]), vec![1], u32s(&[12])].concat());
+        b.extend(reads.concat());
+        b.extend(blocks.concat());
+        b
+    }
+
+    /// Flat AND row `(w0 & w1) ^ w16 = 0`.
+    fn flat_and() -> Vec<u8> {
+        [word(0), word(1), word(16)].concat()
+    }
+
+    /// Flat read: entry `w9` of the table is `w17`.
+    fn flat_read() -> Vec<u8> {
+        read_bytes(0, word(9), &[word(17)])
+    }
+
+    /// Codes: `0 = w(2r)`, `1 = w(2r + 1)`, `2 = idxBase + r`, `3 = w(8 + r)`.
+    fn block_refs() -> Vec<Vec<u8>> {
+        vec![affine(0, 2), affine(1, 2), index(), affine(8, 1)]
+    }
+
+    /// `(w(2r) & ((4 + r) >> 1)) ^ w(2r + 1) = 0`.
+    fn template_and() -> Vec<u8> {
+        [word(0), lin(0, &[(2, 2, 1)]), word(1)].concat()
+    }
+
+    /// Entry `w(8 + r)` of the table is `w(2r) ^ rotr64(4 + r, 60)`.
+    fn template_read() -> Vec<u8> {
+        read_bytes(0, word(3), &[lin(0, &[(0, 0, 0), (2, 5, 60)])])
+    }
+
+    fn blocked_bytes() -> Vec<u8> {
+        slbc(&[block_bytes(4, 4, &block_refs(), &[template_and()], &[template_read()])], &[flat_and()], &[flat_read()])
+    }
+
+    /// [`blocked_bytes`] with the four instances written out by hand as flat v1 rows.
+    fn unrolled_bytes() -> Vec<u8> {
+        let ands: Vec<Vec<u8>> = (0..4u32)
+            .map(|r| [word(2 * r), lin(u64::from(4 + r) >> 1, &[]), word(2 * r + 1)].concat())
+            .chain([flat_and()])
+            .collect();
+        let reads: Vec<Vec<u8>> = (0..4u32)
+            .map(|r| read_bytes(0, word(8 + r), &[lin(u64::from(4 + r).rotate_right(60), &[(2 * r, 0, 0)])]))
+            .chain([flat_read()])
+            .collect();
+        slbc(&[], &ands, &reads)
+    }
+
+    fn blocked_witness() -> (Vec<u64>, Vec<u64>) {
+        let mut w = vec![0u64; 18];
+        for r in 0..4 {
+            let x = 0x0123_4567_89AB_CDEFu64.rotate_left(8 * r as u32) ^ r as u64;
+            w[2 * r] = x;
+            w[2 * r + 1] = x & ((4 + r as u64) >> 1);
+            w[8 + r] = r as u64;
+            w[12 + r] = x ^ (4 + r as u64).rotate_right(60);
+        }
+        w[16] = w[0] & w[1];
+        w[17] = w[13];
+        (vec![w[16]], w)
+    }
+
+    #[test]
+    fn slab_circuit_v2_blocks_mean_their_unrolled_rows() {
+        let blocked = LoadedSlabCircuit::from_slbc_bytes(&blocked_bytes()).unwrap();
+        let unrolled = LoadedSlabCircuit::from_slbc_bytes(&unrolled_bytes()).unwrap();
+        assert_eq!((blocked.block_count(), unrolled.block_count()), (1, 0));
+        assert_eq!((blocked.and_rows, blocked.reads.len()), (5, 5));
+        assert_eq!(blocked.system, unrolled.system);
+        assert_eq!(blocked.projections, unrolled.projections);
+        assert_eq!(blocked.reads, unrolled.reads);
+        assert_eq!(blocked.columns, unrolled.columns);
+        assert_eq!(blocked.mul_slots, unrolled.mul_slots);
+        assert_eq!((&blocked.tables, &blocked.pub_io_words), (&unrolled.tables, &unrolled.pub_io_words));
+        assert_ne!(blocked.digest50(), unrolled.digest50());
+
+        let (pub_io, w) = blocked_witness();
+        let tampered = |idx: usize, v: u64| {
+            let mut w = w.clone();
+            w[idx] = v;
+            w
+        };
+        let w16 = w[16] ^ 4;
+        let cases = [
+            (pub_io.clone(), w.clone(), Ok(())),
+            (pub_io.clone(), tampered(5, w[5] ^ 1), Err(SlabCircuitError::AndRowUnsatisfied(2))),
+            (pub_io.clone(), tampered(7, w[7] ^ 2), Err(SlabCircuitError::AndRowUnsatisfied(3))),
+            (vec![w16], tampered(16, w16), Err(SlabCircuitError::AndRowUnsatisfied(4))),
+            (pub_io.clone(), tampered(14, w[14] ^ 1), Err(SlabCircuitError::ShoutReadUnsatisfied(2))),
+            (pub_io.clone(), tampered(11, 2), Err(SlabCircuitError::ShoutReadUnsatisfied(3))),
+            (pub_io.clone(), tampered(11, 4), Err(SlabCircuitError::ShoutReadUnsatisfied(3))),
+            (pub_io.clone(), tampered(17, w[17] ^ 1), Err(SlabCircuitError::ShoutReadUnsatisfied(4))),
+        ];
+        for (k, (pub_io, w, expected)) in cases.into_iter().enumerate() {
+            assert_eq!(blocked.check_witness(&pub_io, &w), expected, "case {k}");
+            assert_eq!(unrolled.check_witness(&pub_io, &w), expected, "case {k}");
+        }
+    }
+
+    #[test]
+    fn slab_circuit_v2_blocks_prove_and_verify() {
+        let c = LoadedSlabCircuit::from_slbc_bytes(&blocked_bytes()).unwrap();
+        let unrolled = LoadedSlabCircuit::from_slbc_bytes(&unrolled_bytes()).unwrap();
+        let (pub_io, w) = blocked_witness();
+        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::CosetBaseFold);
+        let mut rng = XofRng::from_seed([0xB2; 32]);
+        let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, mode, &mut rng).unwrap();
+        assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &proof), Ok(()));
+        assert!(verify_slab_circuit(&c, &[pub_io[0] ^ 1], b"ctx", profile, mode, &proof).is_err());
+        assert!(verify_slab_circuit(&c, &pub_io, b"other", profile, mode, &proof).is_err());
+
+        // Same constraints, different pinned bytes: the digest keeps the two statements apart.
+        let flat_proof = prove_slab_circuit(&unrolled, &pub_io, &w, b"ctx", profile, mode, &mut rng).unwrap();
+        assert_eq!(verify_slab_circuit(&unrolled, &pub_io, b"ctx", profile, mode, &flat_proof), Ok(()));
+        assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, mode, &flat_proof).is_err());
+
+        let mut broken = w.clone();
+        broken[14] ^= 1;
+        assert_eq!(
+            prove_slab_circuit(&c, &pub_io, &broken, b"ctx", profile, mode, &mut rng),
+            Err(SlabCircuitError::ShoutReadUnsatisfied(2))
+        );
+    }
+
+    #[test]
+    fn slab_circuit_v2_loader_rejects_malformed_blocks() {
+        let load = |bytes: &[u8]| LoadedSlabCircuit::from_slbc_bytes(bytes);
+        let with_block = |count: u32, refs: &[Vec<u8>], and: Vec<u8>| {
+            slbc(&[block_bytes(count, 4, refs, &[and], &[template_read()])], &[flat_and()], &[flat_read()])
+        };
+        let malformed = |m: &'static str| Err(SlabCircuitError::Malformed(m));
+
+        let bytes = blocked_bytes();
+        assert!(load(&bytes).is_ok());
+        assert_eq!(load(&with_block(4, &block_refs(), template_and())), load(&bytes));
+
+        let mut no_blocks = unrolled_bytes();
+        no_blocks[4] = 2;
+        no_blocks.splice(32..32, 0u32.to_le_bytes());
+        assert_eq!(load(&no_blocks), malformed("v2 circuit without blocks"));
+        let mut v3 = bytes.clone();
+        v3[4] = 3;
+        assert_eq!(load(&v3), malformed("magic or version"));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(load(&trailing), malformed("trailing bytes"));
+        let block_len = block_bytes(4, 4, &block_refs(), &[template_and()], &[template_read()]).len();
+        for cut in bytes.len() - block_len..bytes.len() {
+            assert_eq!(load(&bytes[..cut]), malformed("truncated"), "cut at {cut}");
+        }
+
+        let mut bad_tag = block_refs();
+        bad_tag[2] = vec![2];
+        assert_eq!(load(&with_block(4, &bad_tag, template_and())), malformed("unknown block reference tag"));
+        let code_four = [word(0), lin(0, &[(4, 2, 1)]), word(1)].concat();
+        assert_eq!(load(&with_block(4, &block_refs(), code_four)), malformed(CODE_OUT_OF_RANGE));
+
+        for (off, stride, ok) in [(14, 1, true), (15, 1, false), (0, 5, true), (0, 6, false), (u32::MAX, u32::MAX, false)] {
+            let mut refs = block_refs();
+            refs[3] = affine(off, stride);
+            let loaded = load(&with_block(4, &refs, template_and()));
+            if ok {
+                assert!(loaded.is_ok(), "affine {off} {stride}");
+            } else {
+                assert_eq!(loaded, malformed("block reference out of range"), "affine {off} {stride}");
+            }
+        }
+        // No instance names any word, so no reference is out of range.
+        let mut far = block_refs();
+        far[0] = affine(u32::MAX, u32::MAX);
+        assert_eq!(load(&with_block(0, &far, template_and())).map(|c| (c.and_rows, c.reads.len())), Ok((1, 1)));
+
+        let fixed = vec![affine(0, 0), affine(1, 0), index(), affine(8, 0)];
+        assert_eq!(
+            load(&with_block(u32::MAX, &fixed, template_and())),
+            Err(SlabCircuitError::Unsupported("unrolled circuit has 2^32 or more terms"))
         );
     }
 }
