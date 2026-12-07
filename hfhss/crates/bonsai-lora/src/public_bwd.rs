@@ -34,7 +34,7 @@ use crate::m61::{
 use bonsai_model::hadamard::signed_fwht_f64;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    expand_a_block, expand_ksk_a, tau, DirectStreamSketch, StreamMaskPublic, StreamParams, StreamQuery,
+    expand_a_block, expand_ksk_a, ntt_q_simd, tau, DirectStreamSketch, StreamMaskPublic, StreamParams, StreamQuery,
     StreamServerLayer, Q_STREAM, STREAM_CBD_ETA, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS, STREAM_Q_FOLD,
 };
 use dark_pouw::xof::{Digest, SeedSource};
@@ -48,6 +48,7 @@ use share_fountain::{
     PssContext, RegimeBSessionMaterial,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 use zeroize::Zeroize;
 
 /// Exclusive signed integer bound for single-limb `M31` (`|y| < 2^30`, exact symmetric `[-2^30 + 1, 2^30 - 1]`).
@@ -1609,13 +1610,8 @@ fn bernstein_tau(var: f64, l2sq: f64, bound: f64, budget_log2: f64) -> f64 {
 #[derive(Clone, Debug)]
 struct NativeNttQ {
     n: usize,
-    psi_2n_pow: Vec<u64>,
-    psi_pow: Vec<u64>,
-    psi_inv_n_inv: Vec<u64>,
-    roots_fwd: Vec<u64>,
-    roots_inv: Vec<u64>,
+    tables: Arc<ntt_q_simd::NttQTables>,
     bitrev_n: Vec<usize>,
-    bitrev_2n: Vec<usize>,
 }
 
 fn build_bitrev(len: usize) -> Vec<usize> {
@@ -1627,110 +1623,51 @@ fn build_bitrev(len: usize) -> Vec<usize> {
     rev
 }
 
+#[inline(always)]
+fn bitrev_permute(a: &mut [u64], bitrev: &[usize]) {
+    let n = a.len();
+    debug_assert_eq!(n, bitrev.len());
+    for i in 0..n {
+        let j = bitrev[i];
+        if i < j {
+            a.swap(i, j);
+        }
+    }
+}
+
 impl NativeNttQ {
     fn new(n: usize) -> Self {
         assert!(n.is_power_of_two() && n >= 4);
         assert_eq!((Q_STREAM - 1) % (2 * n as u64), 0);
-        let two_n = 2 * n;
-        let exp = (Q_STREAM - 1) / (two_n as u64);
-        let psi = (2u64..)
-            .map(|g| powq(g, exp))
-            .find(|&p| powq(p, n as u64) == Q_STREAM - 1)
-            .expect("primitive 2n-th root in Q_STREAM");
-        let psi_inv = powq(psi, Q_STREAM - 2);
-        let omega = mulq(psi, psi);
-        let omega_inv = powq(omega, Q_STREAM - 2);
-        let n_inv = powq(n as u64, Q_STREAM - 2);
-        let mut psi_2n_pow = vec![1u64; two_n];
-        for i in 1..two_n {
-            psi_2n_pow[i] = mulq(psi_2n_pow[i - 1], psi);
-        }
-        let psi_pow = psi_2n_pow[..n].to_vec();
-        let mut psi_inv_n_inv = vec![n_inv; n];
-        for i in 1..n {
-            psi_inv_n_inv[i] = mulq(psi_inv_n_inv[i - 1], psi_inv);
-        }
-        let mut roots_fwd = vec![1u64; n];
-        let mut roots_inv = vec![1u64; n];
-        for i in 1..n {
-            roots_fwd[i] = mulq(roots_fwd[i - 1], omega);
-            roots_inv[i] = mulq(roots_inv[i - 1], omega_inv);
-        }
         Self {
             n,
-            psi_2n_pow,
-            psi_pow,
-            psi_inv_n_inv,
-            roots_fwd,
-            roots_inv,
+            tables: ntt_q_simd::NttQTables::for_degree(n),
             bitrev_n: build_bitrev(n),
-            bitrev_2n: build_bitrev(two_n),
         }
     }
 
     #[inline]
-    fn dit_ntt(&self, a: &mut [u64], roots: &[u64]) {
-        let n = self.n;
-        for i in 0..n {
-            let j = self.bitrev_n[i];
-            if i < j {
-                a.swap(i, j);
-            }
-        }
-        let mut len = 2usize;
-        while len <= n {
-            let half = len >> 1;
-            let step = n / len;
-            let mut start = 0usize;
-            while start < n {
-                for k in 0..half {
-                    let w = roots[k.wrapping_mul(step)];
-                    let u = a[start.wrapping_add(k)];
-                    let v = mulq(a[start.wrapping_add(k).wrapping_add(half)], w);
-                    a[start.wrapping_add(k)] = addq(u, v);
-                    a[start.wrapping_add(k).wrapping_add(half)] = subq(u, v);
-                }
-                start = start.wrapping_add(len);
-            }
-            len <<= 1;
-        }
+    fn fwd_negacyclic_bitrev_into(&self, p: &[u64], out: &mut [u64]) {
+        out.copy_from_slice(p);
+        ntt_q_simd::forward_bitrev(out, &self.tables);
     }
 
-    /// Length-`2n` cyclic DFT over `Z_{Q_STREAM}` with primitive `2n`-th root `psi`.
-    fn dft2n(&self, a: &mut [u64]) {
-        let l = 2 * self.n;
-        debug_assert_eq!(a.len(), l);
-        for i in 0..l {
-            let j = self.bitrev_2n[i];
-            if i < j {
-                a.swap(i, j);
-            }
-        }
-        let mut len = 2usize;
-        while len <= l {
-            let half = len >> 1;
-            let step = l / len;
-            let mut start = 0usize;
-            while start < l {
-                for k in 0..half {
-                    let w = self.psi_2n_pow[k.wrapping_mul(step)];
-                    let u = a[start.wrapping_add(k)];
-                    let v = mulq(a[start.wrapping_add(k).wrapping_add(half)], w);
-                    a[start.wrapping_add(k)] = addq(u, v);
-                    a[start.wrapping_add(k).wrapping_add(half)] = subq(u, v);
-                }
-                start = start.wrapping_add(len);
-            }
-            len <<= 1;
-        }
+    #[inline]
+    fn fwd_negacyclic_bitrev(&self, p: &[u64]) -> Vec<u64> {
+        let mut v = p.to_vec();
+        ntt_q_simd::forward_bitrev(&mut v, &self.tables);
+        v
+    }
+
+    #[inline]
+    fn inv_negacyclic_bitrev_inplace(&self, v: &mut [u64]) {
+        ntt_q_simd::inverse_bitrev_scaled(v, &self.tables);
     }
 
     #[inline]
     fn fwd_negacyclic_into(&self, p: &[u64], out: &mut [u64]) {
-        for ((d, &c), &w) in out.iter_mut().zip(p).zip(&self.psi_pow) {
-            *d = mulq(c, w);
-        }
-        self.dit_ntt(out, &self.roots_fwd);
+        self.fwd_negacyclic_bitrev_into(p, out);
+        bitrev_permute(out, &self.bitrev_n);
     }
 
     fn fwd_negacyclic(&self, p: &[u64]) -> Vec<u64> {
@@ -1741,10 +1678,8 @@ impl NativeNttQ {
 
     #[inline]
     fn inv_negacyclic_inplace(&self, v: &mut [u64]) {
-        self.dit_ntt(v, &self.roots_inv);
-        for (x, &w) in v.iter_mut().zip(&self.psi_inv_n_inv) {
-            *x = mulq(*x, w);
-        }
+        bitrev_permute(v, &self.bitrev_n);
+        self.inv_negacyclic_bitrev_inplace(v);
     }
 
     fn inv_negacyclic(&self, hat: &[u64]) -> Vec<u64> {
@@ -1754,17 +1689,17 @@ impl NativeNttQ {
     }
 
     fn mul_poly(&self, a: &[u64], b: &[u64]) -> Vec<u64> {
-        let mut ha = self.fwd_negacyclic(a);
-        let hb = self.fwd_negacyclic(b);
-        for (x, &y) in ha.iter_mut().zip(&hb) {
-            *x = mulq(*x, y);
-        }
-        self.inv_negacyclic_inplace(&mut ha);
-        ha
+        let ha = self.fwd_negacyclic_bitrev(a);
+        let hb = self.fwd_negacyclic_bitrev(b);
+        let mut hc = vec![0u64; self.n];
+        ntt_q_simd::pointwise_mul_q(&ha, &hb, &mut hc);
+        self.inv_negacyclic_bitrev_inplace(&mut hc);
+        hc
     }
 
     fn mul_specs(&self, ha: &[u64], hb: &[u64]) -> Vec<u64> {
-        let mut hc: Vec<u64> = ha.iter().zip(hb).map(|(&x, &y)| mulq(x, y)).collect();
+        let mut hc = vec![0u64; self.n];
+        ntt_q_simd::pointwise_mul_q(ha, hb, &mut hc);
         self.inv_negacyclic_inplace(&mut hc);
         hc
     }
@@ -1879,11 +1814,14 @@ pub struct SingleKskMultiAStreamTrainBackend {
     /// Custodians' own uploaded `ksk_b` polynomials (`b_l = -a_l s + e_l + g_l tau_5(s)`), read by the
     /// pre-decrypt `DirectStreamSketch` verifier without ever accessing `secret_hat_shares`.
     ksk_b_raw: Vec<Vec<u64>>,
-    /// Single Galois key `ksk`: public `a_l` and uploaded `b_l` in NTT domain.
-    ksk_a_plus_hat: Vec<Vec<u64>>,
-    ksk_b_plus_hat: Vec<Vec<u64>>,
-    ksk_a_minus_hat: Vec<Vec<u64>>,
-    ksk_b_minus_hat: Vec<Vec<u64>>,
+    /// Single Galois key `ksk`: public `a_l` and uploaded `b_l` in Shoup-precomputed NTT domain
+    /// (bit-reversed order for zero-permute server chains, natural order for verifier probe adjoint).
+    ksk_a_plus_shoup_br: Vec<ntt_q_simd::ShoupPoly>,
+    ksk_b_plus_shoup_br: Vec<ntt_q_simd::ShoupPoly>,
+    ksk_a_minus_shoup_br: Vec<ntt_q_simd::ShoupPoly>,
+    ksk_b_minus_shoup_br: Vec<ntt_q_simd::ShoupPoly>,
+    ksk_a_plus_shoup_nat: Vec<ntt_q_simd::ShoupPoly>,
+    ksk_a_minus_shoup_nat: Vec<ntt_q_simd::ShoupPoly>,
     call_seq: u64,
     /// Holder-local streams of the `t + 1` query-noise contributors.
     contributor_rngs: Vec<DetRng>,
@@ -1998,12 +1936,30 @@ impl SingleKskMultiAStreamTrainBackend {
             g = mulq(g, step);
         }
 
-        let ksk_a_plus_hat: Vec<Vec<u64>> = ksk_a.iter().map(|p| ntt.fwd_negacyclic(p)).collect();
-        let ksk_b_plus_hat: Vec<Vec<u64>> = ksk_b.iter().map(|p| ntt.fwd_negacyclic(p)).collect();
-        let ksk_a_minus_hat: Vec<Vec<u64>> =
-            ksk_a.iter().map(|p| ntt.fwd_negacyclic(&tau(2 * n - 1, p))).collect();
-        let ksk_b_minus_hat: Vec<Vec<u64>> =
-            ksk_b.iter().map(|p| ntt.fwd_negacyclic(&tau(2 * n - 1, p))).collect();
+        let ksk_a_plus_shoup_br: Vec<ntt_q_simd::ShoupPoly> = ksk_a
+            .iter()
+            .map(|p| ntt_q_simd::ShoupPoly::from_canonical(&ntt.fwd_negacyclic_bitrev(p)))
+            .collect();
+        let ksk_b_plus_shoup_br: Vec<ntt_q_simd::ShoupPoly> = ksk_b
+            .iter()
+            .map(|p| ntt_q_simd::ShoupPoly::from_canonical(&ntt.fwd_negacyclic_bitrev(p)))
+            .collect();
+        let ksk_a_minus_shoup_br: Vec<ntt_q_simd::ShoupPoly> = ksk_a
+            .iter()
+            .map(|p| ntt_q_simd::ShoupPoly::from_canonical(&ntt.fwd_negacyclic_bitrev(&tau(2 * n - 1, p))))
+            .collect();
+        let ksk_b_minus_shoup_br: Vec<ntt_q_simd::ShoupPoly> = ksk_b
+            .iter()
+            .map(|p| ntt_q_simd::ShoupPoly::from_canonical(&ntt.fwd_negacyclic_bitrev(&tau(2 * n - 1, p))))
+            .collect();
+        let ksk_a_plus_shoup_nat: Vec<ntt_q_simd::ShoupPoly> = ksk_a
+            .iter()
+            .map(|p| ntt_q_simd::ShoupPoly::from_canonical(&ntt.fwd_negacyclic(p)))
+            .collect();
+        let ksk_a_minus_shoup_nat: Vec<ntt_q_simd::ShoupPoly> = ksk_a
+            .iter()
+            .map(|p| ntt_q_simd::ShoupPoly::from_canonical(&ntt.fwd_negacyclic(&tau(2 * n - 1, p))))
+            .collect();
 
         let stats = PublicBackendStats { ksk_count: 1, ..PublicBackendStats::default() };
         Self {
@@ -2016,10 +1972,12 @@ impl SingleKskMultiAStreamTrainBackend {
             secret_hat_shares,
             secret_neg1_hat_shares,
             ksk_b_raw: ksk_b,
-            ksk_a_plus_hat,
-            ksk_b_plus_hat,
-            ksk_a_minus_hat,
-            ksk_b_minus_hat,
+            ksk_a_plus_shoup_br,
+            ksk_b_plus_shoup_br,
+            ksk_a_minus_shoup_br,
+            ksk_b_minus_shoup_br,
+            ksk_a_plus_shoup_nat,
+            ksk_a_minus_shoup_nat,
             call_seq: 0,
             contributor_rngs,
             client_rng,
@@ -2332,63 +2290,72 @@ impl SingleKskMultiAStreamTrainBackend {
 
             let mut wp_hat = vec![vec![0u64; n]; m_chain];
             let mut wm_hat = vec![vec![0u64; n]; m_chain];
-            let mut dft_buf = vec![0u64; two_n];
+            // Since `slot_count <= n` and every index `e = (2r+1) * inv5[k] mod 2n` is ODD, the odd
+            // entries of the length-`2n` cyclic DFT equal one half-size length-`n` negacyclic NTT.
+            let mut dft_in = vec![0u64; n];
+            let mut odd_dft = vec![0u64; n];
             for r in 0..n {
                 for i in 0..slot_count {
-                    dft_buf[i] = f_hat[i][r];
+                    dft_in[i] = f_hat[i][r];
                 }
-                dft_buf[slot_count..].fill(0);
-                self.ntt.dft2n(&mut dft_buf);
+                dft_in[slot_count..].fill(0);
+                self.ntt.fwd_negacyclic_into(&dft_in, &mut odd_dft);
                 let u = 2 * r + 1;
                 for k_step in 0..m_chain {
                     let e = (u * inv5[k_step]) % two_n;
-                    wp_hat[k_step][r] = dft_buf[e];
-                    wm_hat[k_step][n - 1 - r] = dft_buf[(two_n - e) % two_n];
+                    debug_assert_eq!(e & 1, 1);
+                    let s = e >> 1;
+                    wp_hat[k_step][r] = odd_dft[s];
+                    wm_hat[k_step][n - 1 - r] = odd_dft[n - 1 - s];
                 }
             }
             let w_plus: Vec<Vec<u64>> = wp_hat.iter().map(|h| self.ntt.inv_negacyclic(h)).collect();
             let w_minus: Vec<Vec<u64>> = wm_hat.iter().map(|h| self.ntt.inv_negacyclic(h)).collect();
 
-            // Untrusted server computes (c0_plus, a1) and (c0_minus, a2).
-            let run_server_chain =
-                |w_k: &[Vec<u64>], a_hats: &[Vec<u64>], b_hats: &[Vec<u64>]| -> Result<(Vec<u64>, Vec<u64>), String> {
-                    let mut c0 = vec![0u64; n];
-                    let mut c1 = vec![0u64; n];
-                    let mut d_polys = vec![vec![0u64; n]; self.params.ell];
-                    let mut d_hat = vec![0u64; n];
-                    let mut acc_a_hat = vec![0u64; n];
-                    let mut acc_b_hat = vec![0u64; n];
-                    for k_step in (0..m_chain).rev() {
-                        let c0p = tau(5, &c0);
-                        let c1p = tau(5, &c1);
-                        for coeff_idx in 0..n {
-                            decompose_balanced_q_col(c1p[coeff_idx], self.params.z_bits, self.params.ell, coeff_idx, &mut d_polys)?;
-                        }
-                        acc_a_hat.fill(0);
-                        acc_b_hat.fill(0);
-                        for l in 0..self.params.ell {
-                            self.ntt.fwd_negacyclic_into(&d_polys[l], &mut d_hat);
-                            let ah = &a_hats[l];
-                            let bh = &b_hats[l];
-                            for s in 0..n {
-                                let ds = d_hat[s];
-                                acc_a_hat[s] = addq(acc_a_hat[s], mulq(ds, ah[s]));
-                                acc_b_hat[s] = addq(acc_b_hat[s], mulq(ds, bh[s]));
-                            }
-                        }
-                        self.ntt.inv_negacyclic_inplace(&mut acc_a_hat);
-                        self.ntt.inv_negacyclic_inplace(&mut acc_b_hat);
-                        let wk = &w_k[k_step];
-                        for c in 0..n {
-                            c0[c] = addq(c0p[c], acc_b_hat[c]);
-                            c1[c] = addq(wk[c], acc_a_hat[c]);
-                        }
+            // Untrusted server computes (c0_plus, a1) and (c0_minus, a2) via zero-permute AVX2/NEON NTT + Shoup MAC.
+            let run_server_chain = |w_k: &[Vec<u64>],
+                                    a_hats: &[ntt_q_simd::ShoupPoly],
+                                    b_hats: &[ntt_q_simd::ShoupPoly]|
+             -> Result<(Vec<u64>, Vec<u64>), String> {
+                let mut c0 = vec![0u64; n];
+                let mut c1 = vec![0u64; n];
+                let mut d_polys = vec![vec![0u64; n]; self.params.ell];
+                let mut d_hat = vec![0u64; n];
+                let mut acc_a_hat = vec![0u64; n];
+                let mut acc_b_hat = vec![0u64; n];
+                for k_step in (0..m_chain).rev() {
+                    let c0p = tau(5, &c0);
+                    let c1p = tau(5, &c1);
+                    for coeff_idx in 0..n {
+                        decompose_balanced_q_col(
+                            c1p[coeff_idx],
+                            self.params.z_bits,
+                            self.params.ell,
+                            coeff_idx,
+                            &mut d_polys,
+                        )?;
                     }
-                    Ok((c0, c1))
-                };
+                    acc_a_hat.fill(0);
+                    acc_b_hat.fill(0);
+                    for l in 0..self.params.ell {
+                        self.ntt.fwd_negacyclic_bitrev_into(&d_polys[l], &mut d_hat);
+                        ntt_q_simd::pointwise_mul_shoup_acc_lazy(&mut acc_a_hat, &d_hat, &a_hats[l].w, &a_hats[l].ws62);
+                        ntt_q_simd::pointwise_mul_shoup_acc_lazy(&mut acc_b_hat, &d_hat, &b_hats[l].w, &b_hats[l].ws62);
+                    }
+                    self.ntt.inv_negacyclic_bitrev_inplace(&mut acc_a_hat);
+                    self.ntt.inv_negacyclic_bitrev_inplace(&mut acc_b_hat);
+                    let wk = &w_k[k_step];
+                    for c in 0..n {
+                        c0[c] = addq(c0p[c], acc_b_hat[c]);
+                        c1[c] = addq(wk[c], acc_a_hat[c]);
+                    }
+                }
+                Ok((c0, c1))
+            };
 
-            let (c0_plus, mut a1) = run_server_chain(&w_plus, &self.ksk_a_plus_hat, &self.ksk_b_plus_hat)?;
-            let (c0_minus, mut a2) = run_server_chain(&w_minus, &self.ksk_a_minus_hat, &self.ksk_b_minus_hat)?;
+            let (c0_plus, mut a1) = run_server_chain(&w_plus, &self.ksk_a_plus_shoup_br, &self.ksk_b_plus_shoup_br)?;
+            let (c0_minus, mut a2) =
+                run_server_chain(&w_minus, &self.ksk_a_minus_shoup_br, &self.ksk_b_minus_shoup_br)?;
             self.stats.horner_chains += 1;
 
             let mut m_mask = vec![0u64; n];
@@ -2438,55 +2405,94 @@ impl SingleKskMultiAStreamTrainBackend {
             let rhos: [Vec<u64>; 2] =
                 std::array::from_fn(|_| (0..n).map(|_| self.verifier_rng.below(Q_STREAM)).collect());
             let rho_hats: [Vec<u64>; 2] = std::array::from_fn(|t| self.ntt.fwd_negacyclic(&rhos[t]));
+            let rho_shoup: [ntt_q_simd::ShoupPoly; 2] =
+                std::array::from_fn(|t| ntt_q_simd::ShoupPoly::from_canonical(&rho_hats[t]));
             let mut c_probe_hat = vec![vec![vec![0u64; n]; self.params.ell]; 2];
 
             // Public c1-only verifier chain: derives exact expected (a1, a2) AND NTT-domain H'^T rho_t!
-            let mut verify_public_chain = |w_k: &[Vec<u64>], a_hats: &[Vec<u64>], is_plus: bool| -> Result<Vec<u64>, String> {
-                let mut c1 = vec![0u64; n];
-                let mut d_polys = vec![vec![0u64; n]; self.params.ell];
-                let mut d_hat = vec![0u64; n];
-                let mut acc_a_hat = vec![0u64; n];
-                let mask_2n = two_n - 1;
-                for k_step in (0..m_chain).rev() {
-                    let c1p = tau(5, &c1);
-                    for coeff_idx in 0..n {
-                        decompose_balanced_q_col(c1p[coeff_idx], self.params.z_bits, self.params.ell, coeff_idx, &mut d_polys)?;
-                    }
-                    acc_a_hat.fill(0);
-                    let hk_k = inv5[k_step];
-                    for l in 0..self.params.ell {
-                        self.ntt.fwd_negacyclic_into(&d_polys[l], &mut d_hat);
-                        let ah = &a_hats[l];
-                        for s in 0..n {
-                            acc_a_hat[s] = addq(acc_a_hat[s], mulq(d_hat[s], ah[s]));
+            let mut verify_public_chain =
+                |w_k: &[Vec<u64>], a_hats: &[ntt_q_simd::ShoupPoly], is_plus: bool| -> Result<Vec<u64>, String> {
+                    let mut c1 = vec![0u64; n];
+                    let mut d_polys = vec![vec![0u64; n]; self.params.ell];
+                    let mut d_hat = vec![0u64; n];
+                    let mut d_rev = vec![0u64; n];
+                    let mut acc_a_hat = vec![0u64; n];
+                    let mut rho0_w = vec![0u64; n];
+                    let mut rho0_ws = vec![0u64; n];
+                    let mut rho1_w = vec![0u64; n];
+                    let mut rho1_ws = vec![0u64; n];
+                    let mask_2n = two_n - 1;
+                    for k_step in (0..m_chain).rev() {
+                        let c1p = tau(5, &c1);
+                        for coeff_idx in 0..n {
+                            decompose_balanced_q_col(
+                                c1p[coeff_idx],
+                                self.params.z_bits,
+                                self.params.ell,
+                                coeff_idx,
+                                &mut d_polys,
+                            )?;
                         }
+                        acc_a_hat.fill(0);
+                        let hk_k = inv5[k_step];
+                        // Pre-gather permuted probe Shoup weights ONCE across all `ell` gadget limbs!
                         if is_plus {
                             for s in 0..n {
                                 let r_idx = (((2 * s + 1).wrapping_mul(hk_k)) & mask_2n) >> 1;
-                                let d_conj = d_hat[n - 1 - s];
-                                c_probe_hat[0][l][s] = addq(c_probe_hat[0][l][s], mulq(rho_hats[0][r_idx], d_conj));
-                                c_probe_hat[1][l][s] = addq(c_probe_hat[1][l][s], mulq(rho_hats[1][r_idx], d_conj));
+                                rho0_w[s] = rho_shoup[0].w[r_idx];
+                                rho0_ws[s] = rho_shoup[0].ws62[r_idx];
+                                rho1_w[s] = rho_shoup[1].w[r_idx];
+                                rho1_ws[s] = rho_shoup[1].ws62[r_idx];
                             }
                         } else {
                             for s in 0..n {
                                 let r_idx = (((2 * (n - 1 - s) + 1).wrapping_mul(hk_k)) & mask_2n) >> 1;
-                                let d_s = d_hat[s];
-                                c_probe_hat[0][l][s] = addq(c_probe_hat[0][l][s], mulq(rho_hats[0][r_idx], d_s));
-                                c_probe_hat[1][l][s] = addq(c_probe_hat[1][l][s], mulq(rho_hats[1][r_idx], d_s));
+                                rho0_w[s] = rho_shoup[0].w[r_idx];
+                                rho0_ws[s] = rho_shoup[0].ws62[r_idx];
+                                rho1_w[s] = rho_shoup[1].w[r_idx];
+                                rho1_ws[s] = rho_shoup[1].ws62[r_idx];
                             }
                         }
+                        for l in 0..self.params.ell {
+                            self.ntt.fwd_negacyclic_into(&d_polys[l], &mut d_hat);
+                            ntt_q_simd::pointwise_mul_shoup_acc_lazy(
+                                &mut acc_a_hat,
+                                &d_hat,
+                                &a_hats[l].w,
+                                &a_hats[l].ws62,
+                            );
+                            let d_probe: &[u64] = if is_plus {
+                                for s in 0..n {
+                                    d_rev[s] = d_hat[n - 1 - s];
+                                }
+                                &d_rev
+                            } else {
+                                &d_hat
+                            };
+                            ntt_q_simd::pointwise_mul_shoup_acc_lazy(
+                                &mut c_probe_hat[0][l],
+                                d_probe,
+                                &rho0_w,
+                                &rho0_ws,
+                            );
+                            ntt_q_simd::pointwise_mul_shoup_acc_lazy(
+                                &mut c_probe_hat[1][l],
+                                d_probe,
+                                &rho1_w,
+                                &rho1_ws,
+                            );
+                        }
+                        self.ntt.inv_negacyclic_inplace(&mut acc_a_hat);
+                        let wk = &w_k[k_step];
+                        for c in 0..n {
+                            c1[c] = addq(wk[c], acc_a_hat[c]);
+                        }
                     }
-                    self.ntt.inv_negacyclic_inplace(&mut acc_a_hat);
-                    let wk = &w_k[k_step];
-                    for c in 0..n {
-                        c1[c] = addq(wk[c], acc_a_hat[c]);
-                    }
-                }
-                Ok(c1)
-            };
+                    Ok(c1)
+                };
 
-            let expected_a1 = verify_public_chain(&w_plus, &self.ksk_a_plus_hat, true)?;
-            let expected_a2 = verify_public_chain(&w_minus, &self.ksk_a_minus_hat, false)?;
+            let expected_a1 = verify_public_chain(&w_plus, &self.ksk_a_plus_shoup_nat, true)?;
+            let expected_a2 = verify_public_chain(&w_minus, &self.ksk_a_minus_shoup_nat, false)?;
             if a1 != expected_a1 || a2 != expected_a2 {
                 self.stats.stream_tamper_rejected += 1;
                 return Err(
