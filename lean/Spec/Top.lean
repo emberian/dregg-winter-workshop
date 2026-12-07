@@ -3,7 +3,7 @@ import Spec.PreDecryptSketch
 import Spec.DropletSrpm3
 import Spec.Dispute58
 import Spec.CourtNoFramingReduction
-import Spec.ThresholdQuorumIndCpaD
+import Spec.ThresholdQuorumPhaseSim
 
 /-!
 # Top-Level Formal Specification (`Spec/Top.lean`)
@@ -91,9 +91,9 @@ export Spec.CourtNoFraming (
   client_chosen_session_nonce_breaks_no_framing_zero_forgery
 )
 
-export Spec.ThresholdQuorumIndCpaD (
-  threshold_quorum_indcpad_simulation
-  threshold_quorum_indcpad_simulation_q_stream_1_3_1
+export Spec.ThresholdQuorumPhaseSim (
+  threshold_quorum_phase_simulation
+  threshold_quorum_phase_simulation_q_stream_1_3_1
 )
 
 end Spec.Top
@@ -338,19 +338,19 @@ info: 'Spec.CourtNoFraming.client_chosen_session_nonce_breaks_no_framing_zero_fo
 #print axioms Spec.Top.client_chosen_session_nonce_breaks_no_framing_zero_forgery
 
 /--
-info: 'Spec.ThresholdQuorumIndCpaD.threshold_quorum_indcpad_simulation' depends on axioms: [propext,
+info: 'Spec.ThresholdQuorumPhaseSim.threshold_quorum_phase_simulation' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
 #guard_msgs in
-#print axioms Spec.Top.threshold_quorum_indcpad_simulation
+#print axioms Spec.Top.threshold_quorum_phase_simulation
 
 /--
-info: 'Spec.ThresholdQuorumIndCpaD.threshold_quorum_indcpad_simulation_q_stream_1_3_1' depends on axioms: [propext,
+info: 'Spec.ThresholdQuorumPhaseSim.threshold_quorum_phase_simulation_q_stream_1_3_1' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
 #guard_msgs in
-#print axioms Spec.Top.threshold_quorum_indcpad_simulation_q_stream_1_3_1
+#print axioms Spec.Top.threshold_quorum_phase_simulation_q_stream_1_3_1
 
 end AxiomAudit

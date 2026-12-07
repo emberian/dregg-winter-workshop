@@ -23,8 +23,9 @@ pub mod ajtai_int8;
 pub mod commit;
 #[cfg(feature = "alloc")]
 pub mod fold_rel;
-#[cfg(feature = "alloc")]
-pub mod fold_ring71;
+#[cfg(all(test, feature = "alloc"))]
+#[allow(dead_code)]
+mod fold_ring71;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
 pub mod golomb_rice;
