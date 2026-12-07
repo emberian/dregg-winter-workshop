@@ -137,28 +137,61 @@ fn jl_accum_block_scalar(sub: &mut [JlLane4; JL_BLOCK_COEFFS], st: &State, table
     }
 }
 
-/// `Pi` in `{-1, 0, 1}^(JL_ROWS x coeffs)`, entries `+1` and `-1` with probability `1/4` each,
-/// streamed on the fly in `136`-coefficient x `4`-row TurboSHAKE256 tiles using multi-way SIMD
-/// [`keccak_p12_batch`].
+/// `Pi` in `{-1, 0, 1}^((reps * JL_ROWS) x coeffs)`, entries `+1` and `-1` with probability `1/4`
+/// each, streamed on the fly in `136`-coefficient x `4`-row TurboSHAKE256 tiles using multi-way
+/// SIMD [`keccak_p12_batch`]. Each of the `reps` blocks of `JL_ROWS` rows has its own seed, so the
+/// blocks are independent `JL_ROWS`-row projections; [`jl_blocks_within`] checks each block against
+/// the single-projection bound.
 pub struct JlMatrix {
     coeffs: usize,
-    seed: [u64; 4],
+    seeds: Vec<[u64; 4]>,
+}
+
+/// Largest squared `l_2` norm over the `JL_ROWS`-row blocks of a stacked projection `p`.
+pub fn jl_max_block_sq(p: &[i128]) -> u128 {
+    p.chunks(JL_ROWS).map(norm_sq_i128).max().unwrap_or(0)
+}
+
+/// `||p_k||_2^2 <= 256 b_sq` for every `JL_ROWS`-row block `p_k` of a stacked projection `p`
+/// (`p.len()` a positive multiple of `JL_ROWS`).
+pub fn jl_blocks_within(p: &[i128], b_sq: u128) -> bool {
+    let bound = b_sq.saturating_mul(256);
+    !p.is_empty() && p.len() % JL_ROWS == 0 && p.chunks(JL_ROWS).all(|blk| norm_sq_i128(blk) <= bound)
 }
 
 impl JlMatrix {
+    /// One `JL_ROWS`-row projection.
     pub fn sample(tr: &mut Transcript, rnd: usize, coeffs: usize) -> Self {
-        tr.absorb(b"lab/jl", &round_label(rnd, 0));
-        let seed = [tr.next_u64(), tr.next_u64(), tr.next_u64(), tr.next_u64()];
-        Self { coeffs, seed }
+        Self::sample_reps(tr, rnd, coeffs, 1)
+    }
+
+    /// `reps >= 1` independent `JL_ROWS`-row projections (`reps = 1` draws exactly what
+    /// [`JlMatrix::sample`] draws).
+    pub fn sample_reps(tr: &mut Transcript, rnd: usize, coeffs: usize, reps: usize) -> Self {
+        assert!(reps >= 1);
+        let seeds = (0..reps)
+            .map(|rep| {
+                tr.absorb(b"lab/jl", &round_label(rnd, rep));
+                [tr.next_u64(), tr.next_u64(), tr.next_u64(), tr.next_u64()]
+            })
+            .collect();
+        Self { coeffs, seeds }
+    }
+
+    /// Total rows `reps * JL_ROWS`.
+    pub fn rows(&self) -> usize {
+        self.seeds.len() * JL_ROWS
     }
 
     /// `Pi[row][t]`.
     pub fn entry(&self, row: usize, t: usize) -> i64 {
+        let seed = &self.seeds[row / JL_ROWS];
+        let row = row % JL_ROWS;
         let blk = t / JL_BLOCK_COEFFS;
         let k = t % JL_BLOCK_COEFFS;
         let quad = row / 4;
         let sub = row % 4;
-        let mut st = [jl_quad_state(&self.seed, blk, quad)];
+        let mut st = [jl_quad_state(seed, blk, quad)];
         keccak_p12_batch(&mut st);
         let byte = (st[0][k / 8] >> (8 * (k % 8))) as u8;
         match (byte >> (2 * sub)) & 3 {
@@ -171,6 +204,10 @@ impl JlMatrix {
     /// `Pi s` over the integers, streaming `136`-coefficient tiles in parallel with 8-way SIMD Keccak.
     pub fn project(&self, s: &[i64]) -> Vec<i128> {
         assert_eq!(s.len(), self.coeffs);
+        self.seeds.iter().flat_map(|seed| self.project_block(seed, s)).collect()
+    }
+
+    fn project_block(&self, seed: &[u64; 4], s: &[i64]) -> Vec<i128> {
         let n_blocks = self.coeffs.div_ceil(JL_BLOCK_COEFFS);
         if n_blocks == 0 {
             return vec![0; JL_ROWS];
@@ -187,7 +224,7 @@ impl JlMatrix {
                 for g in 0..(JL_QUADS / 8) {
                     let q0 = 8 * g;
                     let mut states: [State; 8] =
-                        core::array::from_fn(|r| jl_quad_state(&self.seed, blk, q0 + r));
+                        core::array::from_fn(|r| jl_quad_state(seed, blk, q0 + r));
                     keccak_p12_batch(&mut states);
                     for r in 0..8 {
                         let bytes = state_rate_bytes(&states[r]);
@@ -239,7 +276,27 @@ impl JlMatrix {
     /// `136`-coefficient tiles in parallel with 8-way SIMD Keccak, 4-row 256-entry byte-indexed
     /// LUTs (`6 KiB`/quad in L1D), and overflow-free `u64` inner accumulators.
     pub fn combine_all(&self, betas: &[Vec<Fp>]) -> Vec<Vec<Fp>> {
-        assert!(betas.iter().all(|b| b.len() == JL_ROWS));
+        assert!(betas.iter().all(|b| b.len() == self.rows()));
+        let mut out: Option<Vec<Vec<Fp>>> = None;
+        for (rep, seed) in self.seeds.iter().enumerate() {
+            let blk_betas: Vec<&[Fp]> = betas.iter().map(|b| &b[rep * JL_ROWS..(rep + 1) * JL_ROWS]).collect();
+            let part = self.combine_block(seed, &blk_betas);
+            out = Some(match out {
+                None => part,
+                Some(mut acc) => {
+                    for (a, p) in acc.iter_mut().zip(&part) {
+                        for (x, &y) in a.iter_mut().zip(p) {
+                            *x += y;
+                        }
+                    }
+                    acc
+                }
+            });
+        }
+        out.expect("reps >= 1")
+    }
+
+    fn combine_block(&self, seed: &[u64; 4], betas: &[&[Fp]]) -> Vec<Vec<Fp>> {
         let nb = betas.len();
         let n_blocks = self.coeffs.div_ceil(JL_BLOCK_COEFFS);
         if n_blocks == 0 {
@@ -297,7 +354,7 @@ impl JlMatrix {
                 for g in 0..(JL_QUADS / 8) {
                     let q0 = 8 * g;
                     let mut states: [State; 8] =
-                        core::array::from_fn(|r| jl_quad_state(&self.seed, blk, q0 + r));
+                        core::array::from_fn(|r| jl_quad_state(seed, blk, q0 + r));
                     keccak_p12_batch(&mut states);
                     let mut sub = [JlLane4([0u64; 4]); JL_BLOCK_COEFFS];
                     #[cfg(target_arch = "x86_64")]
@@ -349,7 +406,7 @@ impl JlMatrix {
             for g in 0..(JL_QUADS / 8) {
                 let q0 = 8 * g;
                 let mut states: [State; 8] =
-                    core::array::from_fn(|r| jl_quad_state(&self.seed, blk, q0 + r));
+                    core::array::from_fn(|r| jl_quad_state(seed, blk, q0 + r));
                 keccak_p12_batch(&mut states);
                 for r in 0..8 {
                     let bytes = state_rate_bytes(&states[r]);
@@ -392,32 +449,48 @@ mod tests {
 
     #[test]
     fn jl_matrix_project_and_combine_match_entry_definition() {
-        let mut tr = Transcript::new(b"jl-unit");
-        let pi = JlMatrix::sample(&mut tr, 2, 300);
-        let mut rng = SplitMix64::new(42);
-        let s: Vec<i64> = (0..300).map(|_| (rng.next_u64() % 201) as i64 - 100).collect();
-        let proj = pi.project(&s);
-        for row in 0..JL_ROWS {
-            let direct: i128 = (0..300).map(|t| pi.entry(row, t) as i128 * s[t] as i128).sum();
-            assert_eq!(proj[row], direct, "project row {row}");
-        }
-        let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| rng.fp()).collect()).collect();
-        let combined = pi.combine_all(&betas);
-        for c in 0..JL_COPIES {
-            for t in [0usize, 13, 135, 136, 299] {
-                let direct = (0..JL_ROWS).fold(Fp::ZERO, |acc, r| {
-                    let e = pi.entry(r, t);
-                    if e == 1 {
-                        acc + betas[c][r]
-                    } else if e == -1 {
-                        acc - betas[c][r]
-                    } else {
-                        acc
-                    }
-                });
-                assert_eq!(combined[c][t], direct, "combine copy {c} col {t}");
+        for reps in [1usize, 2] {
+            let mut tr = Transcript::new(b"jl-unit");
+            let pi = JlMatrix::sample_reps(&mut tr, 2, 300, reps);
+            assert_eq!(pi.rows(), reps * JL_ROWS);
+            let mut rng = SplitMix64::new(42);
+            let s: Vec<i64> = (0..300).map(|_| (rng.next_u64() % 201) as i64 - 100).collect();
+            let proj = pi.project(&s);
+            assert_eq!(proj.len(), pi.rows());
+            for row in 0..pi.rows() {
+                let direct: i128 = (0..300).map(|t| pi.entry(row, t) as i128 * s[t] as i128).sum();
+                assert_eq!(proj[row], direct, "project row {row}");
+            }
+            let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| rng.fp()).collect()).collect();
+            let combined = pi.combine_all(&betas);
+            for c in 0..JL_COPIES {
+                for t in [0usize, 13, 135, 136, 299] {
+                    let direct = (0..pi.rows()).fold(Fp::ZERO, |acc, r| {
+                        let e = pi.entry(r, t);
+                        if e == 1 {
+                            acc + betas[c][r]
+                        } else if e == -1 {
+                            acc - betas[c][r]
+                        } else {
+                            acc
+                        }
+                    });
+                    assert_eq!(combined[c][t], direct, "combine copy {c} col {t}");
+                }
             }
         }
+        // `reps = 1` is transcript-identical to `sample`, and the second block is independent.
+        let a = JlMatrix::sample(&mut Transcript::new(b"jl-unit"), 2, 300);
+        let b = JlMatrix::sample_reps(&mut Transcript::new(b"jl-unit"), 2, 300, 2);
+        assert_eq!(a.seeds[0], b.seeds[0]);
+        assert_ne!(b.seeds[0], b.seeds[1]);
+        // Each block is checked separately against `256 b_sq`.
+        let mut p = vec![0i128; 2 * JL_ROWS];
+        p[0] = 16;
+        assert!(jl_blocks_within(&p, 1));
+        p[JL_ROWS] = 17;
+        assert!(!jl_blocks_within(&p, 1));
+        assert!(!jl_blocks_within(&p[..JL_ROWS + 1], 1000));
     }
 
     #[test]

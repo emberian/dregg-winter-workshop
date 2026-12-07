@@ -32,9 +32,19 @@ pub const DECOMP_INF: i64 = 1 << (DECOMP_BITS - 1);
 /// (coefficients `64..70` are zero so power-of-two hypercube indexing factors cleanly).
 pub const LEAF_SCALARS_PER_RING: usize = 64;
 
-/// Signed bit-width of blinded bridge parity masks (`|m| <= 2^(BRIDGE_MASK_BITS - 1)`).
+/// Signed bit-width of the flat parity masks (`|m| <= 2^(BRIDGE_MASK_BITS - 1)`).
 pub const BRIDGE_MASK_BITS: u32 = 32;
-/// Maximum honest magnitude of a blinded bridge mask integer (`2^35`).
+/// Largest parity-mask magnitude, `2^31`: masks are uniform on the `2^32 + 1` integers
+/// `[-2^31, 2^31]`, and a value `c` is published as `c' = c + 2m`.
+///
+/// This preserves `c mod 2` and nothing stronger. For two values `c_0, c_1` of equal parity,
+/// `c_0 + 2m` and `c_1 + 2m` are at statistical distance exactly `min(1, |c_0 - c_1| / (2 (2^32 + 1)))`, so
+/// `n` independent coordinates with `|c_0 - c_1| <= D` are within `n D / (2 (2^32 + 1))`: in the
+/// bridge (`n = 320 * 2^l2`, `0 <= c <= 2^l1`) at most `320 * 2^(l2 + l1 - 1) / (2^32 + 1)`; in
+/// `SLB1` (`n = 162`, `|c| <= p_max_honest`) at most `162 * p_max_honest / (2^32 + 1)`. Any two
+/// distinct equal-parity values are already `>= 1 / (2^32 + 1)` apart, so this is never a
+/// `2^-40` statistical hiding mask, and neither `SLB1` nor the Akita bridge is zero-knowledge
+/// (their `OuterLab` openings publish witness-derived data). No security claim rests on it.
 pub const BRIDGE_MASK_MAX: i64 = 1i64 << (BRIDGE_MASK_BITS - 1);
 
 /// Largest `|v|` exactly representable by `limbs` balanced base-`2^bits` digits in
