@@ -1,5 +1,6 @@
-//! Flat block-wide linear `SpineStep` IVC prover, verifier, wire serialization, and optional
-//! `SlabAkitaProof` (`SPA1`) chain-tip wrapper.
+//! Flat block-wide linear IVC prover, verifier, wire serialization, and optional
+//! `SlabAkitaProof` (`SPA1`) chain-tip wrapper. The step it recurses over (called `SpineStep`
+//! below) is the synthetic mixer of [`crate::stmt`], not a batch of receipts.
 
 use dsig_binfield::BinTranscript;
 use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
@@ -14,7 +15,7 @@ use crate::circuit::{StepError, StepVk, synthesize_step_witness};
 use crate::circuit_layout::{
     CANOPY_DEPTH, CANOPY_LEAVES, ParentProofInput, STEP_PROTOCOL_LABEL,
 };
-use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, BatchTx, STEP_STMT_BYTES, StepStmt, execute_batch};
+use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, SyntheticMixerTx, STEP_STMT_BYTES, StepStmt, execute_synthetic_mixer_batch};
 use crate::unified::{UnifiedStepCo, UnifiedStepProof};
 
 /// Canonical 4-byte wire tag for [`SheetpanStepProof::to_bytes`].
@@ -227,10 +228,10 @@ fn prepare_step_inputs(
     vk: &StepVk,
     genesis_state: [u8; 32],
     prev_state: [u8; 32],
-    txs: &[BatchTx; BATCH_LANES],
+    txs: &[SyntheticMixerTx; BATCH_LANES],
     parent: Option<&SheetpanStepProof>,
 ) -> Result<(StepStmt, Option<ParentProofInput>), StepError> {
-    let (current_state, _) = execute_batch(&prev_state, txs);
+    let (current_state, _) = execute_synthetic_mixer_batch(&prev_state, txs);
     let (height, total_txs, parent_input) = match parent {
         None => {
             if prev_state != genesis_state {
@@ -335,7 +336,7 @@ pub fn prove_sheetpan_step(
     vk: &StepVk,
     genesis_state: [u8; 32],
     prev_state: [u8; 32],
-    txs: &[BatchTx; BATCH_LANES],
+    txs: &[SyntheticMixerTx; BATCH_LANES],
     parent: Option<&SheetpanStepProof>,
     seed: [u8; 32],
 ) -> Result<SheetpanStepProof, StepError> {
@@ -392,7 +393,7 @@ pub fn prove_sheetpan_akita_tip(
     vk: &StepVk,
     genesis_state: [u8; 32],
     prev_state: [u8; 32],
-    txs: &[BatchTx; BATCH_LANES],
+    txs: &[SyntheticMixerTx; BATCH_LANES],
     parent: Option<&SheetpanStepProof>,
     seed: [u8; 32],
 ) -> Result<SheetpanAkitaTipProof, StepError> {

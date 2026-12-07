@@ -1,4 +1,5 @@
-//! End-to-end integration tests for flat block-wide linear `SpineStep` IVC (`bit_vars = 28`):
+//! End-to-end integration tests for the flat block-wide linear IVC over the synthetic mixer
+//! (`bit_vars = 28`):
 //! 1. Three-step self-recursive chain (`h = 0 -> h = 1 -> h = 2`, 192 transitions) under one
 //!    constant `StepVk` (`step_vk_digest`) with `SSP1` serialization round-trips.
 //! 2. `SheetpanAkitaTipProof` (`SSA1`) compressed `Ring71` chain-tip wrap at `h = 2`.
@@ -13,12 +14,12 @@ use dsig_binfield::{BinExt, GF2_64};
 use dsig_sheetpan::circuit_layout::{CTRL_NZ_BIT, STEP_BSHOUT_DYN_END, SW_CTRL_LANE};
 use dsig_sheetpan::structured::RowBinExtRegion;
 use dsig_sheetpan::{
-    BATCH_LANES, BatchTx, SheetpanAkitaTipProof, SheetpanStepProof, StepStmt, StepVk, execute_batch,
+    BATCH_LANES, SyntheticMixerTx, SheetpanAkitaTipProof, SheetpanStepProof, StepStmt, StepVk, execute_synthetic_mixer_batch,
     prove_sheetpan_step, prove_sheetpan_akita_tip, prove_sheetpan_step_from_witness,
     synthesize_step_witness, verify_sheetpan_step, verify_sheetpan_akita_tip,
 };
 
-fn make_batch(tag: u64) -> [BatchTx; BATCH_LANES] {
+fn make_batch(tag: u64) -> [SyntheticMixerTx; BATCH_LANES] {
     core::array::from_fn(|l| {
         let k = (l as u64) + 1 + tag * 1000;
         [
@@ -58,9 +59,9 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
     let txs_1 = make_batch(1);
     let txs_2 = make_batch(2);
 
-    let (cur_0, _) = execute_batch(&genesis, &txs_0);
-    let (cur_1, _) = execute_batch(&cur_0, &txs_1);
-    let (cur_2, _) = execute_batch(&cur_1, &txs_2);
+    let (cur_0, _) = execute_synthetic_mixer_batch(&genesis, &txs_0);
+    let (cur_1, _) = execute_synthetic_mixer_batch(&cur_0, &txs_1);
+    let (cur_2, _) = execute_synthetic_mixer_batch(&cur_1, &txs_2);
     assert_ne!(cur_0, genesis);
     assert_ne!(cur_1, cur_0);
     assert_ne!(cur_2, cur_1);

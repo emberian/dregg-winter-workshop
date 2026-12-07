@@ -1,10 +1,12 @@
 //! Direct single-slab weld of `SortedGapNft` run-grouped batch nullifier insertion into
-//! `dsig-sheetpan` block transitions (`S_BATCH` + `SortedGapNft` on one committed bit table).
+//! `dsig-sheetpan` blocks (`S_BATCH` + `SortedGapNft` on one committed bit table). The `S_BATCH`
+//! half is the synthetic mixer of [`crate::stmt`]: the nullifiers are real, the "transitions"
+//! they are bound to are opaque mixer payloads.
 //!
 //! Each [`SheetpanNftBlockProof`] proves inside ONE shared `dsig-slab` commitment (`SlabProver` /
 //! `SlabVerifier`) and ONE Fiat-Shamir transcript:
 //! 1. All `BATCH_LANES = 64` chained `Sheetpan` state transitions `pre_exec_state -> post_exec_state`
-//!    (`SimdWordAndCo` over [`crate::stmt::build_batch_word_system`] + lane-to-lane `Wiring`).
+//!    (`SimdWordAndCo` over [`crate::stmt::build_synthetic_mixer_word_system`] + lane-to-lane `Wiring`).
 //! 2. Cryptographic cross-segment `Wiring` binding every block nullifier `nf_i` (`0..nullifiers.len()`)
 //!    inside `nft_batch` bit-for-bit onto `exec_batch` lane `i`'s 256-bit `tx[0..4]` words.
 //! 3. Full `SortedGapNft` run-grouped batch nullifier insertion `pre_nft_state -> post_nft_state`
@@ -24,7 +26,7 @@ use panzk_zkvm::sorted_gap_nft::{
 
 use crate::circuit::StepError;
 use crate::stmt::{
-    BATCH_LANE_VARS, BATCH_LANES, BatchTx, build_batch_word_system, execute_batch, state_to_words,
+    BATCH_LANE_VARS, BATCH_LANES, SyntheticMixerTx, build_synthetic_mixer_word_system, execute_synthetic_mixer_batch, state_to_words,
 };
 
 /// Canonical Fiat-Shamir protocol label for joint `Sheetpan` + `SortedGapNft` block proofs.
@@ -110,8 +112,8 @@ pub struct SheetpanNftBlockProof {
 /// optional non-nullifier `extra_txs` in subsequent lanes.
 pub fn build_sheetpan_nft_txs(
     nullifiers: &[Digest50],
-    extra_txs: &[BatchTx],
-) -> Result<[BatchTx; BATCH_LANES], StepError> {
+    extra_txs: &[SyntheticMixerTx],
+) -> Result<[SyntheticMixerTx; BATCH_LANES], StepError> {
     if nullifiers.is_empty() || nullifiers.len() > BATCH_LANES {
         return Err(StepError::BadStatement(
             "nullifier batch length must be in 1..=BATCH_LANES",
@@ -122,7 +124,7 @@ pub fn build_sheetpan_nft_txs(
             "nullifiers + extra_txs exceeds BATCH_LANES",
         ));
     }
-    let mut txs: [BatchTx; BATCH_LANES] = [[0u64; 4]; BATCH_LANES];
+    let mut txs: [SyntheticMixerTx; BATCH_LANES] = [[0u64; 4]; BATCH_LANES];
     for (i, nf) in nullifiers.iter().enumerate() {
         let w = digest50_to_words(nf);
         txs[i] = [w[0], w[1], w[2], w[3]];
@@ -134,7 +136,7 @@ pub fn build_sheetpan_nft_txs(
 }
 
 fn build_joint_layout(plan: &GapNftPlan) -> Result<Layout, StepError> {
-    let exec_sys = build_batch_word_system();
+    let exec_sys = build_synthetic_mixer_word_system();
     let mut specs: Vec<(String, usize)> = Vec::with_capacity(8);
     specs.push((
         "exec_batch".to_string(),
@@ -150,7 +152,7 @@ fn build_joint_wiring(
     plan: &GapNftPlan,
     stmt: &SheetpanNftBlockStmt,
 ) -> Result<Wiring, StepError> {
-    let exec_sys = build_batch_word_system();
+    let exec_sys = build_synthetic_mixer_word_system();
     let exec_co = SimdWordAndCo::new(layout, "exec_batch", &exec_sys, BATCH_LANE_VARS)
         .map_err(|e| StepError::Prover(format!("exec_batch co: {e:?}")))?;
 
@@ -200,7 +202,7 @@ fn build_joint_wiring(
 pub fn prove_sheetpan_nft_block(
     height: u64,
     pre_exec_state: [u8; 32],
-    txs: &[BatchTx; BATCH_LANES],
+    txs: &[SyntheticMixerTx; BATCH_LANES],
     nft_witness: &BatchInsertWitness,
     target: BinTarget,
     seed: [u8; 32],
@@ -215,7 +217,7 @@ pub fn apply_and_prove_sheetpan_nft_block(
     pre_exec_state: [u8; 32],
     tree: &mut SortedGapTree,
     sorted_nullifiers: &[Digest50],
-    extra_txs: &[BatchTx],
+    extra_txs: &[SyntheticMixerTx],
     target: BinTarget,
     seed: [u8; 32],
 ) -> Result<SheetpanNftBlockProof, StepError> {
@@ -229,7 +231,7 @@ pub fn apply_and_prove_sheetpan_nft_block(
 fn prove_sheetpan_nft_block_inner(
     height: u64,
     pre_exec_state: [u8; 32],
-    txs: &[BatchTx; BATCH_LANES],
+    txs: &[SyntheticMixerTx; BATCH_LANES],
     nft_witness: &BatchInsertWitness,
     target: BinTarget,
     seed: [u8; 32],
@@ -259,7 +261,7 @@ fn prove_sheetpan_nft_block_inner(
         }
     }
 
-    let (post_exec_state, exec_lanes) = execute_batch(&pre_exec_state, txs);
+    let (post_exec_state, exec_lanes) = execute_synthetic_mixer_batch(&pre_exec_state, txs);
     let stmt = SheetpanNftBlockStmt {
         height,
         depth: nft_stmt.depth,
@@ -275,7 +277,7 @@ fn prove_sheetpan_nft_block_inner(
     let layout = build_joint_layout(&plan)?;
     let mut table_words = vec![0u64; layout.words()];
 
-    let exec_sys = build_batch_word_system();
+    let exec_sys = build_synthetic_mixer_word_system();
     let exec_co = SimdWordAndCo::new(&layout, "exec_batch", &exec_sys, BATCH_LANE_VARS)
         .map_err(|e| StepError::Prover(format!("exec_batch co: {e:?}")))?;
     let exec_lane_vecs: Vec<Vec<u64>> = exec_lanes.iter().map(|w| w.to_vec()).collect();
@@ -344,7 +346,7 @@ pub fn verify_sheetpan_nft_block(
     let plan = GapNftPlan::new(stmt.depth, &proof.run_lengths)
         .map_err(|e| StepError::Verifier(format!("gap nft plan: {e:?}")))?;
     let layout = build_joint_layout(&plan)?;
-    let exec_sys = build_batch_word_system();
+    let exec_sys = build_synthetic_mixer_word_system();
     let exec_co = SimdWordAndCo::new(&layout, "exec_batch", &exec_sys, BATCH_LANE_VARS)
         .map_err(|e| StepError::Verifier(format!("exec_batch co: {e:?}")))?;
     let wiring = build_joint_wiring(&layout, &plan, stmt)?;
