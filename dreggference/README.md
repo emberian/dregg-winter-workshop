@@ -4,20 +4,21 @@ Post-quantum confidential Ternary Bonsai 2.5 (`PTQ1_0`) AI inference on Solana w
 
 The deployment topology uses what runs affordably today:
 
-- **1 edge-sovereign client** runs all $O(d)$ nonlinearities locally in plaintext (`RMSNorm`, causal depthwise `conv1d + SiLU`, reciprocal-free `ChunkBufClear(W=32)` Gated DeltaNet with Decayed Error Feedback, partial NeoX RoPE + GQA KV cache, SwiGLU MLP activations, and optional `blk.64` MTP fusion/drafting) and masks every `PTQ1_0` linear projection under ephemeral 58-bit `StreamReinsPIRe` keys (or `TCH1`).
+- **1 edge-sovereign client** runs all $O(d)$ nonlinearities locally in plaintext (`RMSNorm`, causal depthwise `conv1d + SiLU`, reciprocal-free `ChunkBufClear(W=32)` Gated DeltaNet with Decayed Error Feedback, partial NeoX RoPE + GQA KV cache, SwiGLU MLP activations, and optional `blk.64` MTP fusion/drafting) and masks every `PTQ1_0` linear projection under ephemeral 58-bit `StreamReinsPIRe` keys.
 - **1 untrusted commodity GPU worker** (plus optional warm standbys under `GrieflessStreamWorkerPool` failover) holds only public `PTQ1_0` weights and no secret keys, KV cache, or SSM state. It evaluates the linear projections over masked activations and returns compact `b*`-only responses plus signed receipts.
-- **Pre-decrypt verification & on-chain slashing:** Every response is checked strictly before decrypting or paying (`DirectStreamSketch`, `sk_reads == 0` on tamper, retired on first failure). Signed worker receipts bind `(channel, seq, query_root, ksk_root, y_root, b_star_root)` so any forged projection is convicted on-chain in Solana's `Dispute58` / `PTJ1` fraud courts and slashed `50/50` from the operator's Token-2022 `$DREGG` bond without revealing plaintext prompts.
+- **Pre-decrypt verification & on-chain slashing:** Every response is checked strictly before decrypting or paying (`DirectStreamSketch`, `sk_reads == 0` on tamper, retired on first failure). Signed worker receipts bind `(channel, seq, query_root, ksk_root, y_root, b_star_root)` so any forged projection is convicted on-chain in Solana's `Dispute58` fraud court and slashed `50/50` from the operator's Token-2022 `$DREGG` bond without revealing plaintext prompts.
+- **Post-quantum payment:** the client pays per tick with `108 B` `PayWord` preimages (`DTIK0001`, single-block `Keccak-256`, no per-tick signatures), and the worker settles them on chain against a `DRGTAB01` escrow with no Ed25519 voucher: the program re-walks the hash chain with the native `sol_keccak256` syscall.
 
 ## Architecture
 
 | Component | Path | Footprint / Model | Role |
 |---|---|---|---|
-| `dreggference-program` | `crates/dreggference-program/` | `#![no_std]`, `0 B` heap, Pinocchio `0.12.0` (`26` opcodes `0..=25`) | Token-2022 `$DREGG` operator bonds, single-PDA `ModelRecord` / `ModelManifest` (`1..=512` matrices) + `DISPUTE_WINNING_TILE` admissibility court, `DRGCHN01` 2-tx payment channels, `OPEN_BOND_DISPUTE` / `SETTLE_BOND_SLASH` CPI into `Dispute58`, `DRGPOOL2` anonymous Merkle pools, and on-chain `Ed448` operator identity + computational-fault / equivocation slashing (`opcodes 22..=25`). |
+| `dreggference-program` | `crates/dreggference-program/` | `#![no_std]`, `0 B` heap, Pinocchio `0.12.0` (`30` opcodes `0..=29`) | Token-2022 `$DREGG` operator bonds, single-PDA `ModelRecord` / `ModelManifest` (`1..=512` matrices) + `DISPUTE_WINNING_TILE` admissibility court, `DRGCHN01` 2-tx payment channels, `OPEN_BOND_DISPUTE` / `SETTLE_BOND_SLASH` CPI into `Dispute58`, `DRGPOOL2` anonymous Merkle pools, on-chain `Ed448` operator identity + computational-fault / equivocation slashing (`opcodes 22..=25`), and `DRGTAB01` post-quantum `Tab` escrows (`opcodes 26..=29`). |
 | `dreggference-col-dispute` | `crates/dreggference-col-dispute/` | `#![no_std]`, `0 B` heap, Pinocchio `0.12.0` (SBPFv3) | 58-bit `Dispute58` fraud court for `StreamReinsPIRe-PTQ1` (adjudicating both Case B `Y = B_in * W mod Q_STREAM` up to `K = 17,408..32,640`, `N <= 248,320`, and Case A `b* - Y = <h_{j*}, ksk_b> mod Q_STREAM` in `4–5` legacy txs `<= 1,213 B <= 1,232 B` MTU with `0` staging buffers). |
-| `dreggference-wire` | `crates/dreggference-wire/` | `#![no_std]` | Account layouts (`DRGMODL2`, `DRGCHN01`, `DRGPOOL2`, `Ed448Job`), `ModelManifest` Merkle codecs, channel state/MMR/512-layer codecs, payout conservation, and zero-alloc `PTQ1_0` rank checks over `dsig-field` and `hfhss-wire`. |
-| `dreggference-sdk` | `crates/dreggference-sdk/` | Rust | PDA derivation, instruction builders (`Dispute58`, `DRGCHN01`, `DRGPOOL2`, `Ed448` slashing), and LiteSVM SBF E2E suite (including single-PDA 401-matrix `ModelManifest` disputes and on-chain Ed448 fraud slashing). |
-| `dreggference-node` | `crates/dreggference-node/` | Rust CLI | Unified confidential Ternary Bonsai 2.5 GGUF runner (`bonsai-infer`, `bonsai-reference`), streaming `PTQ1_0` GGUF v3 importer (`import-gguf`), persistent `DRGBIN01` + HTTP/1.1 `Keep-Alive` worker/client/watcher (`serve`, `query`, `watcher`, `export-sketch`), `GrieflessStreamWorkerPool` standby failover (`stream_failover.rs`), `Dispute58` challenger/defense bridge (`stream_dispute.rs`), crash-persistent Ed448 anti-equivocation journal (`worker_ed448.rs`), `keygate` Unix-socket channel signer, `panzk-passkey` delegation (`passkey.rs`), and `BatchAttest` sampled audits (`audit.rs`). |
-| `lean/Dreggference/` | `lean/` | Lean 4 | Kernel-checked proofs of fee/slash conservation, advancing-slot challenge locks, Sybil-capped reputation weight, `DRGCHN01` channel monotonicity, single-PDA `ModelManifest` binding via constructive collision extractors, `PTJ1` / `Dispute58` arithmetic soundness, Ed448 slashing bounds, and post-commit audit deterrence. |
+| `dreggference-wire` | `crates/dreggference-wire/` | `#![no_std]` | Account layouts (`DRGMODL2`, `DRGCHN01`, `DRGTAB01`, `DRGPOOL2`, `Ed448Job`), `PayWord` tick / voucher frames (`DTIK0001` / `DVCH0001`) and the pure `DRGTAB01` claim / two-phase expiry state machine, `ModelManifest` Merkle codecs, channel state/MMR/512-layer codecs, payout conservation, and zero-alloc `PTQ1_0` rank checks over `dsig-field` and `hfhss-wire`. |
+| `dreggference-sdk` | `crates/dreggference-sdk/` | Rust | PDA derivation, instruction builders (`Dispute58`, `DRGCHN01`, `DRGTAB01`, `DRGPOOL2`, `Ed448` slashing), and LiteSVM SBF E2E suite (including single-PDA 401-matrix `ModelManifest` disputes and on-chain Ed448 fraud slashing). |
+| `dreggference-node` | `crates/dreggference-node/` | Rust CLI | Unified confidential Ternary Bonsai 2.5 GGUF runner (`bonsai-infer`, `bonsai-reference`), streaming `PTQ1_0` GGUF v3 importer (`import-gguf`), persistent `DRGBIN01` + HTTP/1.1 `Keep-Alive` worker/client (`serve`, `query`, `export-sketch`), `PqTabPayer` / `PqTabWorker` `DRGTAB01` sessions (`channel.rs`), `GrieflessStreamWorkerPool` standby failover (`stream_failover.rs`), `Dispute58` challenger/defense bridge (`stream_dispute.rs`), crash-persistent Ed448 anti-equivocation journal (`worker_ed448.rs`), `keygate` Unix-socket channel signer, and `panzk-passkey` delegation (`passkey.rs`). |
+| `lean/Dreggference/` | `lean/` | Lean 4 | Kernel-checked proofs of fee/slash conservation, advancing-slot challenge locks, Sybil-capped reputation weight, `DRGCHN01` channel monotonicity, single-PDA `ModelManifest` binding via constructive collision extractors, `Dispute58` arithmetic soundness, and Ed448 slashing bounds. |
 
 ## Ternary Bonsai 2.5 (`2B` & `27B` + `blk.64` MTP) Confidential Inference Protocol
 
@@ -52,16 +53,16 @@ Over the network, `TcpDarkPouwWorkerBackend` speaks the binary `DPW1` TCP protoc
 - **Pre-decrypt verification (`DirectStreamSketch`):** Every `b*` response is checked against the client's secret `Z_{Q_STREAM}` probes before any secret-key read (`sk_reads == 0` on tamper); a sketch retires immediately on its first failure so a worker never obtains a decryption oracle.
 - **Griefless standby failover (`GrieflessBonsaiBackend` / `stream_failover.rs`):** Passing repeatable `--standby-worker HOST:PORT --standby-worker-pubkey HEX114` pairs enables deadline/hedged failover across warm standbys. Every attempt uses an independent ephemeral `StreamSession` (`(s, e)` is never reused across workers). If a worker stalls, rejects, or fails its pre-decrypt check, the next live worker finishes the token while `judge()` localizes any bad column asynchronously and appends `SlashEvidence` to the `PendingSlashOutbox`.
 
-### 3. `Dispute58` Bond Court, Ed448 Slashing, `BatchAttest`, & `PTJ1` (`stream_dispute.rs`, `worker_ed448.rs`, `audit.rs`)
+### 3. `Dispute58` Bond Court, Ed448 Slashing, & Post-Quantum `Tab` Payment (`stream_dispute.rs`, `worker_ed448.rs`, `channel.rs`)
 
 - **`Dispute58` (`crates/dreggference-col-dispute/`, `stream_dispute.rs`):** Adjudicates 58-bit `StreamReinsPIRe-PTQ1` projections directly against the operator's `$DREGG` bond via `OPEN_BOND_DISPUTE` -> `Dispute58` CPI -> `SETTLE_BOND_SLASH` (`50/50` split between challenger and treasury) as well as standalone 1-tx signed `OP_OPEN_DISPUTE` openings (`Ed25519SigVerify` precompile). Supports Case B (`Y = B_in * W mod Q_STREAM`) and Case A (`b* - Y = <h_{j*}, ksk_b> mod Q_STREAM`) via 2-round `(Coarse, Fine)` bisection in `4–5` legacy Solana transactions (`<= 1,213 B <= 1,232 B` MTU, `0` staging buffers).
 - **Off-chain Ed448 frames & on-chain Ed448 slashing (`worker_ed448.rs`, `dreggference-program` opcodes `22..=25`):** Clients sign `291 B` Ed448 `DRGCHN/QAUTH/v1` query authorizations (`WorkerQueryAuth`) and workers return `371 B` Ed448 `DRGCHN/SRCPT/v1` receipts (`WorkerStreamReceipt`) paired with `CorruptStreamColumn` `FraudStatement` commitments backed by a crash-persistent `DRGWSG01` anti-equivocation journal (`serve --ed448-key FILE --ed448-journal FILE`). Conflicting receipts for the same `(channel, seq)` yield a self-proving on-chain Ed448 equivocation slash; computational faults verify in chunked `< 1.4M CU/tx` Solana transactions.
-- **Post-commit probabilistic audit (`audit.rs`, `BatchAttest`):** On `DRGBIN01` fast paths (`serve`/`query`), workers can sign `125 B` `DRGCHN/BATTEST/v1` commitments (`172 B` wire `OP_BATCH_ATTEST`) and open a post-beacon `audit_rate_bps` sample (`OP_AUDIT_OPEN`). `lean/Dreggference/AuditIncentives.lean` proves strict deterrence whenever `audit_rate_bps * slash > 10000 * step_fee * k`.
-- **Legacy `TCH1` / `PTJ1` & 3-tier thin clients (`serve`, `query`, `watcher`):** `query` supports `--mode stream` (default, `b*`-only) and `--mode tch1` (`Z_{Q5}` split-pad masking, `D = 1536` `Everyday80` / `D = 2560` `Standard128`), over persistent `DRGBIN01` TCP or HTTP/1.1 `Keep-Alive`, across three client tiers:
+- **Post-quantum `Tab` payment (`tab_voucher.rs`, `tab_escrow.rs`, `pq_tab.rs`, `opcodes 26..=29`):** `OPEN_PQ_TAB` funds a `DRGTAB01` escrow PDA `[b"pqtab", payer, nonce]` with `max_ticks * unit_price` lamports and commits `(allowance_id, pay_root, max_ticks, unit_price, expiry_slot, claim_grace_slots, payer_pq_root, worker_ed448_id)`; the worker must hold an active `$DREGG` bond and a proof-of-possession-verified `Ed448` identity whose `operator_id` is `worker_ed448_id`. The escrow address is the `tab_id`, and `chain_id = SHA256("DRGTAB/CHAIN/v1" || tab_id || allowance_id || payer_pq_root || worker || worker_ed448_id)` keeps one chain from being replayed against another escrow or worker. Tick `k` reveals `H^{max_ticks - k}(pay_seed)` with `H(x) = Keccak256("DTABPW01" || tab_id || chain_id || x)`, byte-identical to `sol_keccak256` (`85 + 52 CU` per step by syscall pricing, so a `4,096`-step checkpoint is about `0.6M CU`; not yet measured in LiteSVM). `CLAIM_PQ_TAB_TICKS` is permissionless and always pays the committed worker: it checks `H^{delta}(preimage) == last_preimage` with `delta <= 4,096`, so each checkpoint hashes only the steps since the previous one. Expiry is two-phase and neutral: `INITIATE_TAB_EXPIRY` only after `expiry_slot + claim_grace_slots`, `FINALIZE_TAB_EXPIRY` only `150` slots after that public initiation, and claims still land while expiring, so a payer cannot reclaim the deposit ahead of a worker holding a valid tick.
+- **3-tier thin clients (`serve`, `query`):** `query` runs 58-bit `StreamReinsPIRe` (`b*`-only downlink) over persistent `DRGBIN01` TCP or HTTP/1.1 `Keep-Alive`, across three client tiers:
   - `--client-tier laptop --weights weights.ptq1`: local read-only POSIX `mmap` + local sketch derivation.
-  - `--client-tier mobile --sketch model.sketch [--spec-batch]`: `0 B` raw trunk weights (`DRGSKT02`) + optional local `EdgeSovereignHead` & `SpecBatcher`.
-  - `--client-tier browser --sketch model.sketch [--watcher URL]`: `0 B` raw weights (`DRGSKT02`), pre-decrypt verification, and zero-leakage Bounty Watcher reporting (`watcher`).
-- **Channels & fees:** `$DREGG` (`XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`) channels take `0%` protocol fee (`100%` operator payout, optional bond auto-compounding); SOL and other SPL channels split `85%` worker / `15%` treasury. Channel state signatures (`127 B` `DRGCHN/STATE/v1`) can be produced locally, through a `keygate` Unix socket (`--keygate-sock`), or under unlinkable `panzk-passkey` `DRGDEL02` / `DRGPOOL2` proofs (`passkey.rs`).
+  - `--client-tier mobile --sketch model.sketch [--spec-batch]`: `0 B` raw trunk weights (`DRGSKT03`) + optional local `EdgeSovereignHead` & `SpecBatcher`.
+  - `--client-tier browser --sketch model.sketch`: `0 B` raw weights (`DRGSKT03`) and pre-decrypt verification; a rejected response is slashed through `Dispute58` evidence (`stream_dispute.rs`).
+- **Channels & fees:** `$DREGG` (`XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`) channels take `0%` protocol fee (`100%` operator payout, optional bond auto-compounding); SOL and other SPL channels split `85%` worker / `15%` treasury. `DRGCHN01` stream-channel states are still Ed25519 co-signed (`127 B` `DRGCHN/STATE/v1`) and anchor the receipt MMR that `DISPUTE_CHANNEL_PROJECTION` opens `Dispute58` cases against; the post-quantum settlement path is `DRGTAB01`. Channel state signatures can be produced locally, through a `keygate` Unix socket (`--keygate-sock`), or under unlinkable `panzk-passkey` `DRGDEL02` / `DRGPOOL2` proofs (`passkey.rs`).
 
 ## Measured vs. Modeled Performance & Scope Limits
 
@@ -71,16 +72,16 @@ To keep claims strictly grounded:
 
 - **Bonsai 2.5 2B parity (`bonsai_engine.rs`):** On real `Ternary-Bonsai-2-2B-PTQ1_0.gguf` (`24` layers, `H_512`) with prompt `"The capital of France is"` (`[760, 6511, 314, 9338, 369]`), both `ClearFp32Backend` and full 24-layer 58-bit `Everyday80` `StreamReinsPIRe` (`ColMaxNorm7`, `absmax B_act = 10`, `ChunkBufClear(W = 32)`) match independent stock `llama.cpp` greedy decoding across 4 steps (`" Paris.\nThe"` = `[11751, 13, 198, 760]`), achieving `>= 9/10` top-10 overlap and `> 0.9999` full-vocab logit cosine vs FP32.
 - **LiteSVM SBF `Dispute58` + `Ed448` slashing (`svm_dispute58`, `svm_e2e`):** Compiled SBPFv3 `dreggference_col_dispute.so` executes every `Dispute58` round under `50,000 CU` (well below Solana's `200,000 CU` default) and every transaction `<= 1,213 B <= 1,232 B` legacy MTU; on-chain `Ed448` identity registration and fraud slashing execute within `< 1.4M CU/tx` (`<= 1,121,179 CU/tx` measured in `svm_e2e`).
-- **Live Solana Devnet (`PTJ1` / `DRGCHN01` / `ModelManifest`, prior deployment):** See the finalized Devnet transaction table below (`132,110 CU` live `PTJ1` `RESOLVE_CELL` at `K = 5120`, `28,284` + `42,264 CU` 2-tx `$DREGG` channel lifecycle).
+- **Live Solana Devnet (prior deployment):** The finalized Devnet transaction table below records a `ModelManifest` and a 2-tx `$DREGG` `DRGCHN01` channel lifecycle (`28,284` + `42,264 CU`) from a build that still carried the retired 40-bit `PTJ1` court, which this tree no longer contains.
 
 ### Modeled / Operational Limits
 
 - **Client local nonlinearities (`< 15 ms/tok` target):** Client-side `RMSNorm`, `conv1d + SiLU`, `ChunkBufClear(W = 32)` GDN, RoPE, and SwiGLU scale as $O(d)$ per layer in plaintext and are modeled at `< 15 ms/tok` on laptop/mobile CPUs; actual wall-clock latency depends on device CPU and whether `lm_head` (`248,320` vocab) is run locally or streamed (`--stream-lm-head`).
 - **CPU `--in-process-dev` vs. GPU worker:** `--in-process-dev` runs `StreamReinsPIRe` server-side matrix scans and NTT pre-staging on CPU and is intended solely for local development and parity verification, not interactive serving latency. Production confidential throughput requires pointing `bonsai-infer --worker HOST:PORT --worker-pubkey HEX114` at an external GPU `dark-pouw-worker`.
-- **Devnet upgrade status:** The live Devnet addresses below correspond to the prior `PTJ1` (`K in {5120, 6144, 10240, 17408}`) deployment. The current `dreggference-col-dispute` crate on `main` implements the 58-bit `Dispute58` court (`K` up to `32,640`) and is verified in LiteSVM SBF tests (`svm_dispute58`, `svm_e2e`) pending Devnet redeployment.
+- **Devnet upgrade status:** The live Devnet addresses below correspond to the prior deployment with the retired `PTJ1` court. The current tree has only the 58-bit `Dispute58` court (`K` any multiple of `128` up to `32,640`, on-chain and in `register-model`) and the `DRGTAB01` escrow; both await Devnet redeployment, and `DRGTAB01` has no LiteSVM CU measurement yet.
 - **Scope boundaries:** Model weights are public to workers and watchers (confidentiality protects user prompts and activations, not proprietary weights); request timing and batch sizes remain visible at the network layer unless fronted by padding or an anonymizing transport; `RpcChainClient` strictly refuses Solana Mainnet-Beta.
 
-## Live Solana Devnet Deployment (Prior `PTJ1` / `DRGCHN01` Smoke, SBPFv3)
+## Live Solana Devnet Deployment (Prior Build With the Retired `PTJ1` Court, SBPFv3)
 
 Finalized Devnet transactions (`4.5.0-rc.1`, `cargo-build-sbf --arch v3`) verifying a 2-layer `ModelManifest`, a 2-tx `$DREGG` `DRGCHN01` channel (`0%` treasury cut, `100%` rent refunded), and a live `PTJ1` 1-trit cheat slash (`50/50` `12,500 / 12,500 $DREGG`):
 
@@ -130,7 +131,7 @@ dreggference-node bonsai-infer --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --in-proce
 dreggference-node bonsai-reference --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --max-new 4
 ```
 
-### Streaming GGUF Import, Zero-Weight Sketches, & `DRGBIN01` Worker / Watcher
+### Streaming GGUF Import, Zero-Weight Sketches, & `DRGBIN01` Worker
 
 ```bash
 # Transcode PTQ1_0 projections from GGUF v3 into per-column .ptq1 tiles + import.json (+ Dispute58 court roots)
@@ -142,14 +143,9 @@ dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> serve \
   --listen 127.0.0.1:8080 --weights weights.ptq1 --keypair worker.json --security 80 \
   --ed448-key worker_ed448.key --ed448-journal worker_ed448.journal
 
-# Run a zero-leakage Bounty Watcher
-dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> watcher \
-  --listen 127.0.0.1:8081 --weights weights.ptq1 --keypair watcher.json \
-  --col-dispute-program <COURT_PROGRAM>
-
 # Zero-weight Tier M (Mobile) or Tier P (Browser) DRGBIN01 b*-only query
 dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> query \
-  --worker http://127.0.0.1:8080 --watcher http://127.0.0.1:8081 \
+  --worker http://127.0.0.1:8080 \
   --channel <CHANNEL_PDA> --keypair user.json \
   --client-tier mobile --transport bin --spec-batch \
   --sketch model.sketch --input activations.i8
@@ -158,7 +154,7 @@ dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> query \
 ## Documentation
 
 - [docs/CHANNELS.md](docs/CHANNELS.md) — `DRGCHN01` state machine, single-PDA `ModelManifest` (`1..=512` matrices), `keygate` `TAG_SIGN_CHANNEL_STATE = 4` wire format, MMR/512-layer disputes, and rent recycling.
-- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Post-quantum masking, direct-sketch verify-before-decrypt (`ePrint 2026/3039`), zero-weight `DRGSKT02` bundles, zero-leakage watching, and `PTQ1_0` admissibility.
+- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Post-quantum masking, direct-sketch verify-before-decrypt (`ePrint 2026/3039`), zero-weight `DRGSKT03` bundles, and `PTQ1_0` admissibility.
 - [docs/CU_BENCHMARKS.md](docs/CU_BENCHMARKS.md) — Compiled SBF sizes, SHA-256 digests, and measured LiteSVM / localnet compute units.
 - [docs/VALIDATOR_SMOKE.md](docs/VALIDATOR_SMOKE.md) — Localnet validator deployment and live `DRGBIN01` + `--sketch` cheat-slashing walkthrough.
 - [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md) — Lean 4 module inventory and verified invariants.

@@ -2,11 +2,9 @@
 //! Confidential inference primitives for `dreggference`:
 //! - `SecurityTier`: `Everyday80` (`>= 80-bit` quantum Core-SVP, shipping default) and `Standard128` (`--security 128`).
 //! - `Ptq1MatrixWorker`: any-width (`K >= 128`, multiple of 128) `PTQ1_0` tiled matmul.
-//! - `StageSettledVerifier`: `< 0.2 ms` pre-decrypt zero-weight `p61 x M61 + Q5` Freivalds verifier.
 //! - `StreamReinsPireClient` / `StreamReinsPireServer`: Zero-Custodian Hintless mode backed directly
 //!   by `dark_pouw::stream_reinspire` (`Everyday80` default: `n = 2048`, `54.0 KiB` upload; `Standard128`: `n = 4096`).
-//! - `ThinClientHint` (`TCH1`): reusable zero-weight LWE hint (`Everyday80` default: `D = 1536` for `Q5` /
-//!   `D = 1216` for `Q4`; `Standard128`: `D = 2560`), with split X-independent `precompute_pad` + `encrypt_with_pad`.
+//! - `ModelSketchBundle` (`DRGSKT03`): signed zero-weight client verification sketches.
 //! - `SubprocessBridgeBackend`: owner-side `llama-dark-pouw` bridge.
 
 use std::io::Write;
@@ -29,51 +27,35 @@ use dark_pouw::xof::{ds as pouw_ds, Digest, SeedSource, Ts};
 use dreggference_wire::channel::{
     manifest_root, manifest_tree, sha256, ManifestEntry,
 };
-use dreggference_wire::col_dispute::{
-    decode_signed_i40, dot_ptq1_column_mod_q5, ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE,
-};
+use dreggference_wire::col_dispute::{ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE};
 use dreggference_wire::protocol::ModelRecord;
-use dreggference_wire::{node_hash, TurboShake256, M61, P61, Q5};
+use dreggference_wire::{node_hash, TurboShake256};
 use ed25519_dalek::{Signature, Signer as EdSigner, SigningKey, VerifyingKey};
-use rand_core::{OsRng, RngCore};
 use sha2::{Digest as Sha2Digest, Sha256};
 use thiserror::Error;
-use zeroize::Zeroizing;
 
-pub const PTJ1_K: usize = 5120;
+/// Default input width of a single `PTQ1_0` matrix on the CLI.
+pub const DEFAULT_DIM_K: usize = 5120;
 /// Whether `k` is an input width the node can scan: any multiple of the 128-weight tile, `k >= 128`.
-/// The on-chain `PTJ1` court judges only `dreggference_wire::channel::COURT_WIDTHS`; scanning,
-/// sketching and serving are not bound to them.
 pub fn ptq1_width(k: u32) -> bool {
     k >= TILE as u32 && k as usize % TILE == 0
 }
-pub const PTJ1_GROUP: usize = TILE; // 128
-pub const PTJ1_Q5: i64 = Q5 as i64; // 771_400_770_593
-pub const PTJ1_TILE_BYTES: usize = PTJ1_GROUP * (PTQ1_BLOCK_BYTES + 1); // 3,712 B
-pub const PTJ1_ROW_DOMAIN: &[u8] = b"dreggference/Bc-i40/v1";
-pub const PTJ1_OUTPUT_DOMAIN: &[u8] = b"dreggference/Yq5/v1";
-pub const PTJ1_NODE_DOMAIN: &[u8] = b"dreggference/matrix-node/v1";
-
-/// `Everyday80` Q5 thin-client LWE dimension (`>= 80.9b` quantum Core-SVP, default).
-pub const EVERYDAY80_LWE_DIM_Q5: usize = 1536;
-/// `Everyday80` Q4 thin-client LWE dimension (minimum accepted without `--allow-insecure-test-dim`).
-pub const EVERYDAY80_LWE_DIM_Q4: usize = 1216;
-/// `Standard128` Q5 thin-client LWE dimension (`--security 128`).
-pub const STANDARD128_LWE_DIM: usize = 2560;
-/// Default thin-client LWE dimension (`Everyday80` Q5: `D = 1536`).
-pub const DEFAULT_THIN_LWE_DIM: usize = EVERYDAY80_LWE_DIM_Q5;
-/// Maximum rows masked under one thin-client secret key (`2^16`).
-pub const THIN_CLIENT_SAMPLE_CAP: u64 = 1 << 16;
-/// Number of independent probes per modulus (`p61`, `M61`, `Q5`) in [`StageSettledVerifier`].
-pub const STAGE_SETTLED_PROBES: usize = 4;
+/// `PTQ1_0` tile side (`128`).
+pub const PTQ1_GROUP: usize = TILE;
+/// Bytes of one `128 x 128` `PTQ1_0` tile (`128` packed blocks plus `128` scales, `3,712 B`).
+pub const PTQ1_TILE_BYTES: usize = PTQ1_GROUP * (PTQ1_BLOCK_BYTES + 1);
+/// Leaf domain of a query-row Merkle tree (`prompt_root`).
+pub const ROW_LEAF_DOMAIN: &[u8] = b"dreggference/Bc-i40/v1";
+/// Node domain of every matrix-shaped Merkle tree.
+pub const MATRIX_NODE_DOMAIN: &[u8] = b"dreggference/matrix-node/v1";
 
 /// Shipping post-quantum security tier (`Everyday80` is the default across CLI, SDK, and node).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SecurityTier {
-    /// `>= 80-bit` quantum Core-SVP (`StreamReinsPIRe n = 2048`, `TCH1 D = 1536` Q5 / `1216` Q4).
+    /// `>= 80-bit` quantum Core-SVP (`StreamReinsPIRe n = 2048`).
     #[default]
     Everyday80,
-    /// `>= 128-bit` quantum Core-SVP opt-in (`StreamReinsPIRe n = 4096`, `TCH1 D = 2560` Q5).
+    /// `>= 128-bit` quantum Core-SVP opt-in (`StreamReinsPIRe n = 4096`).
     Standard128,
 }
 
@@ -106,20 +88,6 @@ impl SecurityTier {
         match self {
             Self::Everyday80 => StreamReinsPireProfile::Everyday80,
             Self::Standard128 => StreamReinsPireProfile::Standard128,
-        }
-    }
-
-    pub fn thin_lwe_dim_q5(self) -> usize {
-        match self {
-            Self::Everyday80 => EVERYDAY80_LWE_DIM_Q5,
-            Self::Standard128 => STANDARD128_LWE_DIM,
-        }
-    }
-
-    pub fn thin_lwe_dim_q4(self) -> usize {
-        match self {
-            Self::Everyday80 => EVERYDAY80_LWE_DIM_Q4,
-            Self::Standard128 => STANDARD128_LWE_DIM,
         }
     }
 }
@@ -236,12 +204,12 @@ pub struct Ptq1MatrixWorker {
 impl Ptq1MatrixWorker {
     /// Construct a worker for default Bonsai width `K = 5120`.
     pub fn new(m_rows: u32, n_cols: u32) -> Result<Self, InferenceError> {
-        Self::new_with_k(m_rows, PTJ1_K as u32, n_cols)
+        Self::new_with_k(m_rows, DEFAULT_DIM_K as u32, n_cols)
     }
 
     /// Construct a worker for any width `K >= 128` that is a multiple of 128.
     pub fn new_with_k(m_rows: u32, k_cols: u32, n_cols: u32) -> Result<Self, InferenceError> {
-        if m_rows == 0 || !ptq1_width(k_cols) || n_cols == 0 || (n_cols as usize) % PTJ1_GROUP != 0
+        if m_rows == 0 || !ptq1_width(k_cols) || n_cols == 0 || (n_cols as usize) % PTQ1_GROUP != 0
         {
             return Err(InferenceError::InvalidMatrixDims(format!(
                 "require m >= 1, k >= 128 a multiple of 128, n > 0 a multiple of 128; got m={m_rows} k={k_cols} n={n_cols}"
@@ -264,9 +232,9 @@ impl Ptq1MatrixWorker {
     ) -> Result<Self, InferenceError> {
         let mut worker = Self::new_with_k(m_rows, k_cols, n_cols)?;
         let mapping = MmapBacking::map_readonly(path)?;
-        let expected = (k_cols as usize / PTJ1_GROUP)
-            * (n_cols as usize / PTJ1_GROUP)
-            * PTJ1_TILE_BYTES;
+        let expected = (k_cols as usize / PTQ1_GROUP)
+            * (n_cols as usize / PTQ1_GROUP)
+            * PTQ1_TILE_BYTES;
         if mapping.len != expected {
             return Err(InferenceError::InvalidMatrixDims(format!(
                 "expected {expected} mapped weight tile bytes for {k_cols}x{n_cols}, got {}",
@@ -282,9 +250,9 @@ impl Ptq1MatrixWorker {
     }
 
     pub fn with_weight_tiles(mut self, bytes: Vec<u8>) -> Result<Self, InferenceError> {
-        let k_tiles = self.k_cols as usize / PTJ1_GROUP;
-        let n_tiles = self.n_cols as usize / PTJ1_GROUP;
-        let expected = k_tiles * n_tiles * PTJ1_TILE_BYTES;
+        let k_tiles = self.k_cols as usize / PTQ1_GROUP;
+        let n_tiles = self.n_cols as usize / PTQ1_GROUP;
+        let expected = k_tiles * n_tiles * PTQ1_TILE_BYTES;
         if bytes.len() != expected {
             return Err(InferenceError::InvalidMatrixDims(format!(
                 "expected {expected} weight tile bytes for {}x{}, got {}",
@@ -302,9 +270,9 @@ impl Ptq1MatrixWorker {
     }
 
     fn weight_tree(&self) -> Result<Vec<Vec<[u8; 32]>>, InferenceError> {
-        let k_tiles = self.k_cols as usize / PTJ1_GROUP;
-        let tile_cols = self.n_cols as usize / PTJ1_GROUP;
-        let tiles = self.weight_tiles().chunks_exact(PTJ1_TILE_BYTES);
+        let k_tiles = self.k_cols as usize / PTQ1_GROUP;
+        let tile_cols = self.n_cols as usize / PTQ1_GROUP;
+        let tiles = self.weight_tiles().chunks_exact(PTQ1_TILE_BYTES);
         if tiles.len() != k_tiles * tile_cols {
             return Err(InferenceError::InvalidMatrixDims(
                 "registered weight tiles required".into(),
@@ -313,7 +281,7 @@ impl Ptq1MatrixWorker {
         let w_leaves: Vec<_> = tiles
             .enumerate()
             .map(|(i, tile)| {
-                let (blocks, scales) = tile.split_at(PTJ1_GROUP * PTQ1_BLOCK_BYTES);
+                let (blocks, scales) = tile.split_at(PTQ1_GROUP * PTQ1_BLOCK_BYTES);
                 let q: Vec<_> = scales.iter().map(|&v| v as i8).collect();
                 ptq1_block_leaf_hash(i / tile_cols, i % tile_cols, blocks, &q)
             })
@@ -332,7 +300,7 @@ impl Ptq1MatrixWorker {
     ) -> Result<(), crate::admissibility::AdmissibilityError> {
         use crate::admissibility::AdmissibilityError;
         if model.dim_k != self.k_cols
-            || model.dim_r as usize != PTJ1_GROUP
+            || model.dim_r as usize != PTQ1_GROUP
             || model.dim_n != self.n_cols
         {
             return Err(AdmissibilityError::MalformedOpening);
@@ -343,9 +311,9 @@ impl Ptq1MatrixWorker {
         if tree.last().and_then(|v| v.first()) != Some(&model.ptq1_merkle_root) {
             return Err(AdmissibilityError::MerkleRootMismatch(model.model_id));
         }
-        let width = self.n_cols as usize / PTJ1_GROUP;
-        for (i, tile) in self.weight_tiles().chunks_exact(PTJ1_TILE_BYTES).enumerate() {
-            let (blocks, scales) = tile.split_at(PTJ1_GROUP * PTQ1_BLOCK_BYTES);
+        let width = self.n_cols as usize / PTQ1_GROUP;
+        for (i, tile) in self.weight_tiles().chunks_exact(PTQ1_TILE_BYTES).enumerate() {
+            let (blocks, scales) = tile.split_at(PTQ1_GROUP * PTQ1_BLOCK_BYTES);
             let path = tree
                 .iter()
                 .take(tree.len() - 1)
@@ -366,9 +334,9 @@ impl Ptq1MatrixWorker {
     pub fn decode_int_weights(&self) -> Result<Vec<i16>, InferenceError> {
         let k = self.k_cols as usize;
         let n = self.n_cols as usize;
-        let k_tiles = k / PTJ1_GROUP;
-        let tile_cols = n / PTJ1_GROUP;
-        let tiles: Vec<_> = self.weight_tiles().chunks_exact(PTJ1_TILE_BYTES).collect();
+        let k_tiles = k / PTQ1_GROUP;
+        let tile_cols = n / PTQ1_GROUP;
+        let tiles: Vec<_> = self.weight_tiles().chunks_exact(PTQ1_TILE_BYTES).collect();
         if tiles.len() != k_tiles * tile_cols {
             return Err(InferenceError::InvalidMatrixDims(
                 "registered weight tiles required".into(),
@@ -376,14 +344,14 @@ impl Ptq1MatrixWorker {
         }
         let mut out = vec![0i16; k * n];
         for bj in 0..tile_cols {
-            for col_in_tile in 0..PTJ1_GROUP {
-                let c = bj * PTJ1_GROUP + col_in_tile;
+            for col_in_tile in 0..PTQ1_GROUP {
+                let c = bj * PTQ1_GROUP + col_in_tile;
                 for bl in 0..k_tiles {
                     let tile = tiles[bl * tile_cols + bj];
                     let packed = &tile
                         [col_in_tile * PTQ1_BLOCK_BYTES..(col_in_tile + 1) * PTQ1_BLOCK_BYTES];
-                    let scale = i16::from(tile[PTJ1_GROUP * PTQ1_BLOCK_BYTES + col_in_tile] as i8);
-                    let mut row = bl * PTJ1_GROUP;
+                    let scale = i16::from(tile[PTQ1_GROUP * PTQ1_BLOCK_BYTES + col_in_tile] as i8);
+                    let mut row = bl * PTQ1_GROUP;
                     for (strip, planes) in [
                         (&packed[..16], 5usize),
                         (&packed[16..24], 5),
@@ -399,7 +367,7 @@ impl Ptq1MatrixWorker {
                             }
                         }
                     }
-                    debug_assert_eq!(row, (bl + 1) * PTJ1_GROUP);
+                    debug_assert_eq!(row, (bl + 1) * PTQ1_GROUP);
                 }
             }
         }
@@ -440,467 +408,6 @@ impl Ptq1MatrixWorker {
             wmax,
             col_l1_max: l1.into_iter().max().unwrap_or(0),
             scale_rel_err_rms: 0.0,
-        })
-    }
-
-    /// Exact `Y = B * W mod Q5` and wrap quotient `Z` (`exact == Y + Q5 * Z`) for signed-i40 rows.
-    pub fn eval_q5_with_wrap(
-        &self,
-        b_i40: &[u8],
-        m_rows: usize,
-    ) -> Result<(Vec<u64>, Vec<i64>), InferenceError> {
-        let k = self.k_cols as usize;
-        let n = self.n_cols as usize;
-        if m_rows == 0 || b_i40.len() != m_rows * 5 * k {
-            return Err(InferenceError::InvalidMatrixDims(format!(
-                "expected {} signed-i40 bytes for {m_rows}x{k}, got {}",
-                m_rows * 5 * k,
-                b_i40.len()
-            )));
-        }
-        let w = self.decode_int_weights()?;
-        let q = PTJ1_Q5 as i128;
-        let mut y_q5 = vec![0u64; m_rows * n];
-        let mut z_wrap = vec![0i64; m_rows * n];
-        let mut acc = vec![0i128; n];
-        for r in 0..m_rows {
-            acc.fill(0);
-            let row = &b_i40[r * 5 * k..(r + 1) * 5 * k];
-            for (ki, word) in row.chunks_exact(5).enumerate() {
-                let bv = i128::from(signed_i40(word));
-                if bv == 0 {
-                    continue;
-                }
-                let w_row = &w[ki * n..(ki + 1) * n];
-                for c in 0..n {
-                    acc[c] += bv * i128::from(w_row[c]);
-                }
-            }
-            for c in 0..n {
-                let rem = acc[c].rem_euclid(q);
-                y_q5[r * n + c] = rem as u64;
-                z_wrap[r * n + c] = ((acc[c] - rem) / q) as i64;
-            }
-        }
-        Ok((y_q5, z_wrap))
-    }
-}
-
-// -----------------------------------------------------------------------------------------------
-// Zero-Weight Pre-Decrypt `StageSettledVerifier` (`p61 x M61 + Q5` Freivalds, < 0.2 ms)
-// -----------------------------------------------------------------------------------------------
-
-#[inline(always)]
-fn red_m61(x: u128) -> u64 {
-    let r = (x & (M61 as u128)) + (x >> 61);
-    let r = (r & (M61 as u128)) + (r >> 61);
-    let r = r as u64;
-    if r >= M61 {
-        r - M61
-    } else {
-        r
-    }
-}
-
-fn expand_uniform_mod(seed: &[u8; 32], domain: &[u8], modulus: u64, count: usize) -> Vec<u64> {
-    let threshold = modulus.wrapping_neg() % modulus;
-    let mut h = TurboShake256::new(0x5B);
-    h.absorb(domain).absorb(seed).absorb_u64(modulus);
-    let mut rd = h.reader();
-    let mut out = Vec::with_capacity(count);
-    while out.len() < count {
-        let mut buf = [0u8; 8];
-        for b in &mut buf {
-            *b = rd.next_byte();
-        }
-        let v = u64::from_le_bytes(buf);
-        if v >= threshold {
-            out.push(v % modulus);
-        }
-    }
-    out
-}
-
-/// Precomputed zero-weight dual-prime `Settled` (`p61 x M61`) + `Q5` Freivalds verifier.
-/// Verifies `B * (W * R) == (Y + Q5 * Z) * R` over `p61` and `M61`, and `B * (W * R) == Y * R`
-/// over `Q5` strictly before decryption or payment signing (`0 B` model weights online).
-#[derive(Clone)]
-pub struct StageSettledVerifier {
-    pub stage_idx: usize,
-    pub worker_pk: [u8; 32],
-    pub weight_root: [u8; 32],
-    pub k_cols: usize,
-    pub n_cols: usize,
-    r_seed: Option<Zeroizing<[u8; 32]>>,
-    r_p61: Zeroizing<Vec<u64>>,
-    wr_p61: Zeroizing<Vec<u64>>,
-    r_m61: Zeroizing<Vec<u64>>,
-    wr_m61: Zeroizing<Vec<u64>>,
-    r_q5: Zeroizing<Vec<u64>>,
-    wr_q5: Zeroizing<Vec<u64>>,
-}
-
-impl StageSettledVerifier {
-    pub fn precompute(
-        stage_idx: usize,
-        worker_pk: [u8; 32],
-        worker: &Ptq1MatrixWorker,
-    ) -> Result<Self, InferenceError> {
-        let weight_root = worker.weight_root()?;
-        let k_cols = worker.k_cols as usize;
-        let n = worker.n_cols as usize;
-        let w = worker.decode_int_weights()?;
-
-        let mut seed = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(&mut *seed);
-
-        let r_p61 = Zeroizing::new(expand_uniform_mod(
-            &seed,
-            b"dreggference/stage-settled/p61",
-            P61,
-            n * STAGE_SETTLED_PROBES,
-        ));
-        let r_m61 = Zeroizing::new(expand_uniform_mod(
-            &seed,
-            b"dreggference/stage-settled/m61",
-            M61,
-            n * STAGE_SETTLED_PROBES,
-        ));
-        let r_q5 = Zeroizing::new(expand_uniform_mod(
-            &seed,
-            b"dreggference/stage-settled/q5",
-            Q5,
-            n * STAGE_SETTLED_PROBES,
-        ));
-
-        let mut wr_p61 = Zeroizing::new(vec![0u64; k_cols * STAGE_SETTLED_PROBES]);
-        let mut wr_m61 = Zeroizing::new(vec![0u64; k_cols * STAGE_SETTLED_PROBES]);
-        let mut wr_q5 = Zeroizing::new(vec![0u64; k_cols * STAGE_SETTLED_PROBES]);
-
-        let p61_i = P61 as i128;
-        let m61_i = M61 as i128;
-        let q5_i = PTJ1_Q5 as i128;
-        for k in 0..k_cols {
-            let w_row = &w[k * n..(k + 1) * n];
-            let mut acc_p = [0i128; STAGE_SETTLED_PROBES];
-            let mut acc_m = [0i128; STAGE_SETTLED_PROBES];
-            let mut acc_q = [0i128; STAGE_SETTLED_PROBES];
-            for c in 0..n {
-                let wv = i128::from(w_row[c]);
-                if wv == 0 {
-                    continue;
-                }
-                let off = c * STAGE_SETTLED_PROBES;
-                for t in 0..STAGE_SETTLED_PROBES {
-                    acc_p[t] += wv * (r_p61[off + t] as i128);
-                    acc_m[t] += wv * (r_m61[off + t] as i128);
-                    acc_q[t] += wv * (r_q5[off + t] as i128);
-                }
-            }
-            let dst = k * STAGE_SETTLED_PROBES;
-            for t in 0..STAGE_SETTLED_PROBES {
-                wr_p61[dst + t] = acc_p[t].rem_euclid(p61_i) as u64;
-                wr_m61[dst + t] = acc_m[t].rem_euclid(m61_i) as u64;
-                wr_q5[dst + t] = acc_q[t].rem_euclid(q5_i) as u64;
-            }
-        }
-
-        Ok(Self {
-            stage_idx,
-            worker_pk,
-            weight_root,
-            k_cols,
-            n_cols: n,
-            r_seed: Some(seed),
-            r_p61,
-            wr_p61,
-            r_m61,
-            wr_m61,
-            r_q5,
-            wr_q5,
-        })
-    }
-
-    /// Encode into a compact seed-backed binary blob (stores `r_seed` + `wr_*` only, half the size of `SSV1`).
-    pub fn encode_compact(&self, out: &mut Vec<u8>) -> Result<(), InferenceError> {
-        let Some(ref seed) = self.r_seed else {
-            return Err(InferenceError::InvalidMatrixDims(
-                "StageSettledVerifier lacks seed for compact bundle encoding".into(),
-            ));
-        };
-        out.extend_from_slice(&(self.stage_idx as u32).to_le_bytes());
-        out.extend_from_slice(&self.worker_pk);
-        out.extend_from_slice(&self.weight_root);
-        out.extend_from_slice(&(self.k_cols as u32).to_le_bytes());
-        out.extend_from_slice(&(self.n_cols as u32).to_le_bytes());
-        out.extend_from_slice(seed.as_slice());
-        for slice in [
-            self.wr_p61.as_slice(),
-            self.wr_m61.as_slice(),
-            self.wr_q5.as_slice(),
-        ] {
-            for &v in slice {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        Ok(())
-    }
-
-    pub fn decode_compact(src: &[u8]) -> Result<(Self, usize), InferenceError> {
-        let bad = || InferenceError::InvalidMatrixDims("corrupt compact StageSettledVerifier".into());
-        if src.len() < 4 + 32 + 32 + 4 + 4 + 32 {
-            return Err(bad());
-        }
-        let mut o = 0usize;
-        let stage_idx = u32::from_le_bytes(src[o..o + 4].try_into().unwrap()) as usize;
-        o += 4;
-        let worker_pk: [u8; 32] = src[o..o + 32].try_into().unwrap();
-        o += 32;
-        let weight_root: [u8; 32] = src[o..o + 32].try_into().unwrap();
-        o += 32;
-        let k_cols = u32::from_le_bytes(src[o..o + 4].try_into().unwrap()) as usize;
-        o += 4;
-        let n_cols = u32::from_le_bytes(src[o..o + 4].try_into().unwrap()) as usize;
-        o += 4;
-        if !ptq1_width(k_cols as u32) || n_cols == 0 || n_cols % PTJ1_GROUP != 0 {
-            return Err(bad());
-        }
-        let mut seed = Zeroizing::new([0u8; 32]);
-        seed.copy_from_slice(&src[o..o + 32]);
-        o += 32;
-        let wr_len = k_cols * STAGE_SETTLED_PROBES;
-        let need = o + 3 * wr_len * 8;
-        if src.len() < need {
-            return Err(bad());
-        }
-        let mut read_wr = |max: u64| -> Result<Zeroizing<Vec<u64>>, InferenceError> {
-            let mut out = Zeroizing::new(Vec::with_capacity(wr_len));
-            for _ in 0..wr_len {
-                let v = u64::from_le_bytes(src[o..o + 8].try_into().unwrap());
-                o += 8;
-                if v >= max {
-                    return Err(bad());
-                }
-                out.push(v);
-            }
-            Ok(out)
-        };
-        let wr_p61 = read_wr(P61)?;
-        let wr_m61 = read_wr(M61)?;
-        let wr_q5 = read_wr(Q5)?;
-        let r_p61 = Zeroizing::new(expand_uniform_mod(
-            &seed,
-            b"dreggference/stage-settled/p61",
-            P61,
-            n_cols * STAGE_SETTLED_PROBES,
-        ));
-        let r_m61 = Zeroizing::new(expand_uniform_mod(
-            &seed,
-            b"dreggference/stage-settled/m61",
-            M61,
-            n_cols * STAGE_SETTLED_PROBES,
-        ));
-        let r_q5 = Zeroizing::new(expand_uniform_mod(
-            &seed,
-            b"dreggference/stage-settled/q5",
-            Q5,
-            n_cols * STAGE_SETTLED_PROBES,
-        ));
-        Ok((
-            Self {
-                stage_idx,
-                worker_pk,
-                weight_root,
-                k_cols,
-                n_cols,
-                r_seed: Some(seed),
-                r_p61,
-                wr_p61,
-                r_m61,
-                wr_m61,
-                r_q5,
-                wr_q5,
-            },
-            o,
-        ))
-    }
-
-    /// Persist zero-weight `SSV1` verifier to disk so online clients need `0 B` of model weights.
-    pub fn write_file(&self, path: &Path) -> Result<(), InferenceError> {
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut f = tempfile::NamedTempFile::new_in(dir)?;
-        f.write_all(b"SSV1")?;
-        f.write_all(&self.worker_pk)?;
-        f.write_all(&self.weight_root)?;
-        f.write_all(&(self.k_cols as u32).to_le_bytes())?;
-        f.write_all(&(self.n_cols as u32).to_le_bytes())?;
-        for slice in [
-            self.r_p61.as_slice(),
-            self.wr_p61.as_slice(),
-            self.r_m61.as_slice(),
-            self.wr_m61.as_slice(),
-            self.r_q5.as_slice(),
-            self.wr_q5.as_slice(),
-        ] {
-            for &v in slice {
-                f.write_all(&v.to_le_bytes())?;
-            }
-        }
-        f.as_file().sync_all()?;
-        f.persist(path).map_err(|e| e.error)?;
-        Ok(())
-    }
-
-    pub fn load_file(path: &Path) -> Result<Self, InferenceError> {
-        use std::io::Read;
-        let bad = || InferenceError::InvalidMatrixDims("corrupt SSV1 settled verifier file".into());
-        let mut file = std::fs::File::open(path)?;
-        let mut hdr = [0u8; 76];
-        file.read_exact(&mut hdr)?;
-        if &hdr[..4] != b"SSV1" {
-            return Err(bad());
-        }
-        let worker_pk: [u8; 32] = hdr[4..36].try_into().unwrap();
-        let weight_root: [u8; 32] = hdr[36..68].try_into().unwrap();
-        let k_cols = u32::from_le_bytes(hdr[68..72].try_into().unwrap()) as usize;
-        let n_cols = u32::from_le_bytes(hdr[72..76].try_into().unwrap()) as usize;
-        if !ptq1_width(k_cols as u32) || n_cols == 0 || n_cols % PTJ1_GROUP != 0 {
-            return Err(bad());
-        }
-        let r_len = n_cols * STAGE_SETTLED_PROBES;
-        let wr_len = k_cols * STAGE_SETTLED_PROBES;
-        let expected_bytes = 76u64 + 3 * ((r_len + wr_len) as u64) * 8;
-        if file.metadata()?.len() != expected_bytes {
-            return Err(bad());
-        }
-        let mut reader = std::io::BufReader::new(file);
-        let mut read_vec = |len: usize, max: u64| -> Result<Zeroizing<Vec<u64>>, InferenceError> {
-            let mut out = Zeroizing::new(Vec::with_capacity(len));
-            let mut w = [0u8; 8];
-            for _ in 0..len {
-                reader.read_exact(&mut w)?;
-                let v = u64::from_le_bytes(w);
-                if v >= max {
-                    return Err(bad());
-                }
-                out.push(v);
-            }
-            Ok(out)
-        };
-        let r_p61 = read_vec(r_len, P61)?;
-        let wr_p61 = read_vec(wr_len, P61)?;
-        let r_m61 = read_vec(r_len, M61)?;
-        let wr_m61 = read_vec(wr_len, M61)?;
-        let r_q5 = read_vec(r_len, Q5)?;
-        let wr_q5 = read_vec(wr_len, Q5)?;
-        Ok(Self {
-            stage_idx: 0,
-            worker_pk,
-            weight_root,
-            k_cols,
-            n_cols,
-            r_seed: None,
-            r_p61,
-            wr_p61,
-            r_m61,
-            wr_m61,
-            r_q5,
-            wr_q5,
-        })
-    }
-
-    /// Verify pre-decrypt `Settled` (`p61 x M61 + Q5` Freivalds). Returns `Ok(())` if every row
-    /// passes all 3 moduli, or `Err(bad_row)` pinpointing the exact corrupted row.
-    pub fn verify_handoff(
-        &self,
-        b_i40: &[u8],
-        y_q5: &[u64],
-        z_wrap: &[i64],
-        m_rows: usize,
-    ) -> Result<(), usize> {
-        let k_cols = self.k_cols;
-        let n = self.n_cols;
-        if m_rows == 0
-            || b_i40.len() != m_rows * 5 * k_cols
-            || y_q5.len() != m_rows * n
-            || z_wrap.len() != m_rows * n
-        {
-            return Err(0);
-        }
-        let p61_i = P61 as i128;
-        let m61_i = M61 as i128;
-        let q5_i = PTJ1_Q5 as i128;
-        for r in 0..m_rows {
-            let row_b = &b_i40[r * 5 * k_cols..(r + 1) * 5 * k_cols];
-            let row_y = &y_q5[r * n..(r + 1) * n];
-            let row_z = &z_wrap[r * n..(r + 1) * n];
-            if row_y.iter().any(|&v| v >= Q5) {
-                return Err(r);
-            }
-            let mut lp = [0i128; STAGE_SETTLED_PROBES];
-            let mut lm = [0i128; STAGE_SETTLED_PROBES];
-            let mut lq = [0i128; STAGE_SETTLED_PROBES];
-            for (k, word) in row_b.chunks_exact(5).enumerate() {
-                let bv = i128::from(signed_i40(word));
-                if bv == 0 {
-                    continue;
-                }
-                let off = k * STAGE_SETTLED_PROBES;
-                for t in 0..STAGE_SETTLED_PROBES {
-                    lp[t] = (lp[t] + (bv % p61_i) * (self.wr_p61[off + t] as i128)) % p61_i;
-                    lm[t] = (lm[t] + (bv % m61_i) * (self.wr_m61[off + t] as i128)) % m61_i;
-                    lq[t] = (lq[t] + bv * (self.wr_q5[off + t] as i128)) % q5_i;
-                }
-            }
-            let mut rp = [0i128; STAGE_SETTLED_PROBES];
-            let mut rm = [0i128; STAGE_SETTLED_PROBES];
-            let mut rq = [0u128; STAGE_SETTLED_PROBES];
-            for c in 0..n {
-                let exact_cell = (row_y[c] as i128) + q5_i * (row_z[c] as i128);
-                let cell_p = exact_cell.rem_euclid(p61_i);
-                let cell_m = exact_cell.rem_euclid(m61_i);
-                let yv = row_y[c] as u128;
-                let off = c * STAGE_SETTLED_PROBES;
-                for t in 0..STAGE_SETTLED_PROBES {
-                    rp[t] = (rp[t] + cell_p * (self.r_p61[off + t] as i128)) % p61_i;
-                    rm[t] = (rm[t] + cell_m * (self.r_m61[off + t] as i128)) % m61_i;
-                    rq[t] += yv * (self.r_q5[off + t] as u128);
-                }
-            }
-            for t in 0..STAGE_SETTLED_PROBES {
-                let lp_u = lp[t].rem_euclid(p61_i) as u64;
-                let rp_u = rp[t].rem_euclid(p61_i) as u64;
-                let lm_u = red_m61(lm[t].rem_euclid(m61_i) as u128);
-                let rm_u = red_m61(rm[t].rem_euclid(m61_i) as u128);
-                let lq_u = lq[t].rem_euclid(q5_i) as u64;
-                let rq_u = (rq[t] % (Q5 as u128)) as u64;
-                if lp_u != rp_u || lm_u != rm_u || lq_u != rq_u {
-                    return Err(r);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Run pre-decrypt `Settled` verification and emit an unforgeable [`SettledOutputCert`]
-    /// authorizing [`ThinClientHint::unmask`].
-    pub fn certify_output<'a>(
-        &self,
-        b_i40: &[u8],
-        y_q5: &'a [u64],
-        z_wrap: &[i64],
-        m_rows: usize,
-    ) -> Result<SettledOutputCert<'a>, usize> {
-        self.verify_handoff(b_i40, y_q5, z_wrap, m_rows)?;
-        Ok(SettledOutputCert {
-            weight_root: self.weight_root,
-            input_root: compute_rows_merkle_root(b_i40, self.k_cols),
-            output_root: compute_output_merkle_root(y_q5, self.n_cols),
-            n_cols: self.n_cols,
-            masked_y_q5: y_q5,
         })
     }
 }
@@ -1075,7 +582,7 @@ impl StreamReinsPireClient {
 }
 
 // -----------------------------------------------------------------------------------------------
-// Zero-Weight `DRGSKT02` Sketch Bundle (`export-sketch`) and 3-Tier Thin-Client Spectrum
+// Zero-Weight `DRGSKT03` Sketch Bundle (`export-sketch`) and 3-Tier Thin-Client Spectrum
 // -----------------------------------------------------------------------------------------------
 
 /// Thin-Client Spectrum tier (`--client-tier laptop|mobile|browser`).
@@ -1110,17 +617,16 @@ impl ClientTier {
     }
 }
 
-/// One matrix entry inside a zero-weight [`ModelSketchBundle`] (`DRGSKT02`).
+/// One matrix entry inside a zero-weight [`ModelSketchBundle`] (`DRGSKT03`).
 pub struct MatrixSketchEntry {
     pub entry: ManifestEntry,
     pub manifest_path: Vec<[u8; 32]>,
     pub mask_public: StreamMaskPublic,
     /// The layer record with this client's private direct sketch.
     pub sketch: SketchBundle,
-    pub settled_verifier: StageSettledVerifier,
 }
 
-/// Compact signed/pinned client verification sketch bundle (`DRGSKT02`, **`0 B` raw weights**!).
+/// Compact signed/pinned client verification sketch bundle (`DRGSKT03`, **`0 B` raw weights**!).
 /// Enables `Tier M` (Mobile) and `Tier P` (Browser/Phone) clients to run full pre-decrypt
 /// `StreamReinsPIRe-PTQ1` (`b*`-only happy path) AND generate `ModelManifest` Watcher evidence
 /// without downloading `15 GB` model weights.
@@ -1133,8 +639,8 @@ pub struct ModelSketchBundle {
     pub matrices: Vec<MatrixSketchEntry>,
 }
 
-const SKETCH_BUNDLE_MAGIC: [u8; 8] = *b"DRGSKT02";
-const SKETCH_SIGN_DOMAIN: &[u8] = b"DRGSKT02/SIGN/v1";
+const SKETCH_BUNDLE_MAGIC: [u8; 8] = *b"DRGSKT03";
+const SKETCH_SIGN_DOMAIN: &[u8] = b"DRGSKT03/SIGN/v1";
 
 impl ModelSketchBundle {
     pub fn build(
@@ -1143,7 +649,6 @@ impl ModelSketchBundle {
         params_override: Option<StreamParams>,
         crs: &[u8; 32],
         max_rows: usize,
-        worker_pk: [u8; 32],
         workers: &[Ptq1MatrixWorker],
         signer: Option<&SigningKey>,
     ) -> Result<Self, InferenceError> {
@@ -1172,13 +677,11 @@ impl ModelSketchBundle {
             })?;
             let srv = StreamReinsPireServer::setup(&params, crs, i as u64, w, max_rows)?;
             let sketch = SketchBundle::new(srv.layer.public, srv.build_direct_sketch()?);
-            let settled_verifier = StageSettledVerifier::precompute(i, worker_pk, w)?;
             matrices.push(MatrixSketchEntry {
                 entry: entries[i],
                 manifest_path: mpath,
                 mask_public: srv.mask_public,
                 sketch,
-                settled_verifier,
             });
         }
         let mut bundle = Self {
@@ -1223,8 +726,6 @@ impl ModelSketchBundle {
                 flat_mask.extend_from_slice(p2);
             }
             out.extend_from_slice(&pack_bits(&flat_mask, STREAM_Q_BITS));
-            // compact StageSettledVerifier
-            m.settled_verifier.encode_compact(&mut out)?;
         }
         Ok(out)
     }
@@ -1247,7 +748,7 @@ impl ModelSketchBundle {
 
     pub fn load_file(path: &Path, allow_insecure_test: bool) -> Result<Self, InferenceError> {
         let raw = std::fs::read(path)?;
-        let bad = |msg: &str| InferenceError::InvalidMatrixDims(format!("DRGSKT02: {msg}"));
+        let bad = |msg: &str| InferenceError::InvalidMatrixDims(format!("DRGSKT03: {msg}"));
         if raw.len() < 8 + 32 + 64 + 8 + 4 + 4 + 32 || raw[..8] != SKETCH_BUNDLE_MAGIC {
             return Err(bad("invalid magic or truncated header"));
         }
@@ -1331,25 +832,16 @@ impl ModelSketchBundle {
             {
                 return Err(bad("StreamMaskPublic digest mismatch"));
             }
-            let (settled_verifier, used_sv) = StageSettledVerifier::decode_compact(&body[o..])?;
-            o += used_sv;
-            if settled_verifier.weight_root != entry.matrix_ptq1_root
-                || settled_verifier.k_cols != entry.dim_k as usize
-                || settled_verifier.n_cols != entry.dim_n as usize
-            {
-                return Err(bad("StageSettledVerifier does not match ManifestEntry"));
-            }
             entries.push(entry);
             matrices.push(MatrixSketchEntry {
                 entry,
                 manifest_path,
                 mask_public,
                 sketch,
-                settled_verifier,
             });
         }
         if o != body.len() {
-            return Err(bad("trailing bytes in DRGSKT02 bundle"));
+            return Err(bad("trailing bytes in DRGSKT03 bundle"));
         }
         let computed_root = manifest_root(sha256, &entries)
             .ok_or_else(|| bad("manifest_root computation failed"))?;
@@ -1415,7 +907,7 @@ impl MobileEdgeSpecRunner {
         let codes: Vec<i8> = (0..vocab * hidden)
             .map(|_| (rd.next_byte() % 3) as i8 - 1)
             .collect();
-        let scales: Vec<f32> = (0..vocab * hidden / PTJ1_GROUP)
+        let scales: Vec<f32> = (0..vocab * hidden / PTQ1_GROUP)
             .map(|_| (1 + (rd.next_byte() % 15)) as f32 / 64.0)
             .collect();
         let signs: Vec<i8> = (0..hidden)
@@ -1437,545 +929,6 @@ impl MobileEdgeSpecRunner {
         let batch = self.batcher.plan(root_token, &mut drafter);
         debug_assert_eq!(batch.server_view().rows, DEFAULT_T);
         self.batcher.verify(&batch, &self.head, hidden_rows)
-    }
-}
-
-// -----------------------------------------------------------------------------------------------
-// Reusable Zero-Weight Thin-Client Hint (`TCH1`, `Everyday80` `D=1536` Default / `Standard128` `D=2560`)
-// -----------------------------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-pub struct MaskedMatrixInput {
-    pub public_b_i40: Vec<u8>,
-    pub input_root: [u8; 32],
-}
-
-pub struct ThinClientUnmaskHandle {
-    pub seed_a: Zeroizing<[u8; 32]>,
-    a_mat: Zeroizing<Vec<u64>>,
-    au_mask_q5: Option<Zeroizing<Vec<u64>>>,
-    pub input_root: [u8; 32],
-    pub m_rows: usize,
-    pub n_cols: usize,
-    pub delta: u64,
-    pub weight_root: [u8; 32],
-}
-
-pub struct PrecomputedLwePad {
-    pub pad_id: [u8; 32],
-    pub weight_root: [u8; 32],
-    pub m_rows: usize,
-    pub k_cols: usize,
-    pub n_cols: usize,
-    pub delta: u64,
-    pub row_counter_base: u64,
-    seed_a: Zeroizing<[u8; 32]>,
-    a_mat: Zeroizing<Vec<u64>>,
-    b_mask_q5: Zeroizing<Vec<u64>>,
-    au_mask_q5: Zeroizing<Vec<u64>>,
-}
-
-/// Unforgeable token attesting that `masked_y_q5` passed pre-decrypt `Settled` verification
-/// before [`ThinClientHint::unmask`] touches secret hint material `U = S * W`.
-#[derive(Clone, Debug)]
-pub struct SettledOutputCert<'a> {
-    weight_root: [u8; 32],
-    input_root: [u8; 32],
-    output_root: [u8; 32],
-    n_cols: usize,
-    masked_y_q5: &'a [u64],
-}
-
-impl SettledOutputCert<'_> {
-    pub fn output_root(&self) -> [u8; 32] {
-        self.output_root
-    }
-}
-
-/// Reusable thin-client weight hint (`U = S * W mod Q5`, `d x N`, `0 B` model weights online).
-/// Defaults to `Everyday80` (`D = 1536` for `Q5`; minimum `D = 1216` for `Q4` without
-/// `--allow-insecure-test-dim`), with `Standard128` (`D = 2560`) via `SecurityTier::Standard128`.
-pub struct ThinClientHint {
-    pub weight_root: [u8; 32],
-    pub k_cols: u32,
-    pub n_cols: u32,
-    pub lwe_dim: u32,
-    pub delta: u64,
-    pub col_l1_max: u64,
-    sk_seed: Zeroizing<[u8; 32]>,
-    pub row_counter: u64,
-    hint_u: Zeroizing<Vec<u64>>,
-}
-
-fn expand_ternary_s_row(sk_seed: &[u8; 32], d_idx: usize, k_cols: usize) -> Vec<i8> {
-    let mut h = TurboShake256::new(0x56);
-    h.absorb(b"dreggference/thin-hint/S/v1")
-        .absorb(sk_seed)
-        .absorb_u64(d_idx as u64);
-    let mut st = h.reader();
-    let mut row = vec![0i8; k_cols];
-    for v in &mut row {
-        let b = loop {
-            let x = st.next_byte();
-            if x < 252 {
-                break x % 6;
-            }
-        };
-        *v = match b {
-            0 => -1,
-            1 => 1,
-            _ => 0,
-        };
-    }
-    row
-}
-
-fn expand_uniform_q5_mat(seed_a: &[u8; 32], rows: usize, cols: usize) -> Vec<u64> {
-    let threshold = Q5.wrapping_neg() % Q5;
-    let mut out = vec![0u64; rows * cols];
-    for r in 0..rows {
-        let mut h = TurboShake256::new(0x57);
-        h.absorb(b"dreggference/thin-hint/A/v1")
-            .absorb(seed_a)
-            .absorb_u64(r as u64);
-        let mut st = h.reader();
-        for c in 0..cols {
-            let v = loop {
-                let mut bytes = [0u8; 8];
-                for b in &mut bytes {
-                    *b = st.next_byte();
-                }
-                let sample = u64::from_le_bytes(bytes);
-                if sample >= threshold {
-                    break sample % Q5;
-                }
-            };
-            out[r * cols + c] = v;
-        }
-    }
-    out
-}
-
-fn round_div_i128(v: i128, delta: i128) -> i64 {
-    let half = delta / 2;
-    let q = if v >= 0 {
-        (v + half) / delta
-    } else {
-        -((-v + half) / delta)
-    };
-    q as i64
-}
-
-impl ThinClientHint {
-    pub fn precompute(worker: &Ptq1MatrixWorker, tier: SecurityTier) -> Result<Self, InferenceError> {
-        Self::precompute_with_policy(worker, tier.thin_lwe_dim_q5(), false)
-    }
-
-    /// Precompute a reusable thin-client hint `U = S * W mod Q5`. Refuses `lwe_dim < 1216`
-    /// (`Everyday80` Q4 floor) unless `allow_insecure_test_dim` is explicitly enabled.
-    pub fn precompute_with_policy(
-        worker: &Ptq1MatrixWorker,
-        lwe_dim: usize,
-        allow_insecure_test_dim: bool,
-    ) -> Result<Self, InferenceError> {
-        let k_cols = worker.k_cols as usize;
-        if lwe_dim == 0 || lwe_dim >= k_cols {
-            return Err(InferenceError::InvalidMatrixDims(format!(
-                "lwe_dim must lie in 1..{k_cols}, got {lwe_dim}"
-            )));
-        }
-        if !allow_insecure_test_dim && lwe_dim < EVERYDAY80_LWE_DIM_Q4 {
-            return Err(InferenceError::InvalidMatrixDims(format!(
-                "refusing insecure LWE dimension {lwe_dim} < Everyday80 floor ({EVERYDAY80_LWE_DIM_Q4}); \
-                 pass --allow-insecure-test-dim only for local tests"
-            )));
-        }
-        let weight_root = worker.weight_root()?;
-        let n = worker.n_cols as usize;
-        let w = worker.decode_int_weights()?;
-        let mut col_l1_max = 0u64;
-        for c in 0..n {
-            let mut l1 = 0u64;
-            for k in 0..k_cols {
-                l1 += w[k * n + c].unsigned_abs() as u64;
-            }
-            col_l1_max = col_l1_max.max(l1);
-        }
-        let delta = 2u64.saturating_mul(col_l1_max).saturating_add(1);
-        if 2u128 * (delta as u128) >= PTJ1_Q5 as u128 {
-            return Err(InferenceError::InvalidMatrixDims(
-                "weight L1 norm exceeds Q5 headroom".into(),
-            ));
-        }
-
-        let mut sk_seed = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(&mut *sk_seed);
-
-        let mut hint_u = Zeroizing::new(vec![0u64; lwe_dim * n]);
-        let mut acc = vec![0i64; n];
-        for d in 0..lwe_dim {
-            let s_row = expand_ternary_s_row(&sk_seed, d, k_cols);
-            acc.fill(0);
-            for k in 0..k_cols {
-                let sv = s_row[k];
-                if sv == 0 {
-                    continue;
-                }
-                let w_row = &w[k * n..(k + 1) * n];
-                if sv == 1 {
-                    for (a, &wv) in acc.iter_mut().zip(w_row) {
-                        *a += i64::from(wv);
-                    }
-                } else {
-                    for (a, &wv) in acc.iter_mut().zip(w_row) {
-                        *a -= i64::from(wv);
-                    }
-                }
-            }
-            for c in 0..n {
-                hint_u[d * n + c] = acc[c].rem_euclid(PTJ1_Q5) as u64;
-            }
-        }
-        Ok(Self {
-            weight_root,
-            k_cols: worker.k_cols,
-            n_cols: worker.n_cols,
-            lwe_dim: lwe_dim as u32,
-            delta,
-            col_l1_max,
-            sk_seed,
-            row_counter: 0,
-            hint_u,
-        })
-    }
-
-    pub fn write_file(&self, path: &Path) -> Result<(), InferenceError> {
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(b"TCH2")?;
-        file.write_all(&self.weight_root)?;
-        file.write_all(&self.k_cols.to_le_bytes())?;
-        file.write_all(&self.n_cols.to_le_bytes())?;
-        file.write_all(&self.lwe_dim.to_le_bytes())?;
-        file.write_all(&self.delta.to_le_bytes())?;
-        file.write_all(&self.col_l1_max.to_le_bytes())?;
-        file.write_all(&self.row_counter.to_le_bytes())?;
-        file.write_all(&*self.sk_seed)?;
-        for &v in self.hint_u.iter() {
-            file.write_all(&v.to_le_bytes())?;
-        }
-        file.as_file().sync_all()?;
-        file.persist(path).map_err(|e| e.error)?;
-        Ok(())
-    }
-
-    pub fn load_file_with_policy(
-        path: &Path,
-        expected_k: u32,
-        expected_n: u32,
-        expected_root: [u8; 32],
-        allow_insecure_test_dim: bool,
-    ) -> Result<Self, InferenceError> {
-        use std::io::Read;
-        let invalid =
-            || InferenceError::InvalidMatrixDims("thin-client hint mismatch or corrupt".into());
-        let mut file = std::fs::File::open(path)?;
-        let mut hdr = [0u8; 104];
-        file.read_exact(&mut hdr)?;
-        if &hdr[..4] != b"TCH2"
-            || hdr[4..36] != expected_root
-            || u32::from_le_bytes(hdr[36..40].try_into().unwrap()) != expected_k
-            || u32::from_le_bytes(hdr[40..44].try_into().unwrap()) != expected_n
-        {
-            return Err(invalid());
-        }
-        let lwe_dim = u32::from_le_bytes(hdr[44..48].try_into().unwrap());
-        let delta = u64::from_le_bytes(hdr[48..56].try_into().unwrap());
-        let col_l1_max = u64::from_le_bytes(hdr[56..64].try_into().unwrap());
-        let row_counter = u64::from_le_bytes(hdr[64..72].try_into().unwrap());
-        let mut sk_seed = Zeroizing::new([0u8; 32]);
-        sk_seed.copy_from_slice(&hdr[72..104]);
-        if lwe_dim == 0 || lwe_dim >= expected_k || delta == 0 {
-            return Err(invalid());
-        }
-        if !allow_insecure_test_dim && (lwe_dim as usize) < EVERYDAY80_LWE_DIM_Q4 {
-            return Err(InferenceError::InvalidMatrixDims(format!(
-                "refusing insecure hint with lwe_dim={lwe_dim} < Everyday80 floor ({EVERYDAY80_LWE_DIM_Q4})"
-            )));
-        }
-        let cells = (lwe_dim as usize)
-            .checked_mul(expected_n as usize)
-            .ok_or_else(invalid)?;
-        let expected_bytes = 104u64 + (cells as u64) * 8;
-        if file.metadata()?.len() != expected_bytes {
-            return Err(invalid());
-        }
-        let mut hint_u = Zeroizing::new(Vec::with_capacity(cells));
-        let mut reader = std::io::BufReader::new(file);
-        let mut word = [0u8; 8];
-        for _ in 0..cells {
-            reader.read_exact(&mut word)?;
-            let v = u64::from_le_bytes(word);
-            if v >= Q5 {
-                return Err(invalid());
-            }
-            hint_u.push(v);
-        }
-        Ok(Self {
-            weight_root: expected_root,
-            k_cols: expected_k,
-            n_cols: expected_n,
-            lwe_dim,
-            delta,
-            col_l1_max,
-            sk_seed,
-            row_counter,
-            hint_u,
-        })
-    }
-
-    pub fn precompute_pad(&mut self, m_rows: usize) -> Result<PrecomputedLwePad, InferenceError> {
-        if m_rows == 0 {
-            return Err(InferenceError::InvalidMatrixDims(
-                "m_rows must be positive".into(),
-            ));
-        }
-        let next_counter = self
-            .row_counter
-            .checked_add(m_rows as u64)
-            .ok_or_else(|| InferenceError::InvalidMatrixDims("row counter overflow".into()))?;
-        if next_counter > THIN_CLIENT_SAMPLE_CAP {
-            return Err(InferenceError::InvalidMatrixDims(
-                "thin-client key sample cap exceeded; rotate hint key".into(),
-            ));
-        }
-        let d = self.lwe_dim as usize;
-        let k_cols = self.k_cols as usize;
-        let n = self.n_cols as usize;
-        let row_counter_base = self.row_counter;
-        let mut seed_a = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(&mut *seed_a);
-        let a_mat = Zeroizing::new(expand_uniform_q5_mat(&seed_a, m_rows, d));
-
-        let q = PTJ1_Q5 as u128;
-        let mut b_acc = vec![0u128; m_rows * k_cols];
-        for di in 0..d {
-            let s_row = expand_ternary_s_row(&self.sk_seed, di, k_cols);
-            for r in 0..m_rows {
-                let av = a_mat[r * d + di] as u128;
-                if av == 0 {
-                    continue;
-                }
-                let neg_av = q - av;
-                let dst = &mut b_acc[r * k_cols..(r + 1) * k_cols];
-                for k in 0..k_cols {
-                    match s_row[k] {
-                        1 => dst[k] += av,
-                        -1 => dst[k] += neg_av,
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        let mut au_mask_q5 = Zeroizing::new(vec![0u64; m_rows * n]);
-        for r in 0..m_rows {
-            let mut au = vec![0u128; n];
-            for di in 0..d {
-                let av = a_mat[r * d + di] as u128;
-                let u_row = &self.hint_u[di * n..(di + 1) * n];
-                for c in 0..n {
-                    au[c] += av * (u_row[c] as u128);
-                }
-            }
-            for c in 0..n {
-                au_mask_q5[r * n + c] = (au[c] % q) as u64;
-            }
-        }
-
-        let mut noise_seed = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(&mut *noise_seed);
-        let mut nh = TurboShake256::new(0x58);
-        nh.absorb(b"dreggference/thin-hint/E/v1")
-            .absorb(&*noise_seed)
-            .absorb_u64(row_counter_base);
-        let mut nr = nh.reader();
-
-        let mut b_mask_q5 = Zeroizing::new(vec![0u64; m_rows * k_cols]);
-        for i in 0..(m_rows * k_cols) {
-            let e_mod: u128 = match nr.next_byte() & 3 {
-                0 => q - 1,
-                1 => 1,
-                _ => 0,
-            };
-            b_mask_q5[i] = ((b_acc[i] + e_mod) % q) as u64;
-        }
-
-        let mut ph = TurboShake256::new(0x59);
-        ph.absorb(b"dreggference/thin-hint/pad-id/v1")
-            .absorb(&self.weight_root)
-            .absorb(&*seed_a)
-            .absorb_u64(row_counter_base);
-        let pad_id = ph.digest32();
-
-        self.row_counter = next_counter;
-        Ok(PrecomputedLwePad {
-            pad_id,
-            weight_root: self.weight_root,
-            m_rows,
-            k_cols,
-            n_cols: n,
-            delta: self.delta,
-            row_counter_base,
-            seed_a,
-            a_mat,
-            b_mask_q5,
-            au_mask_q5,
-        })
-    }
-
-    pub fn encrypt_with_pad(
-        &self,
-        pad: PrecomputedLwePad,
-        x_i8: &[i8],
-    ) -> Result<(MaskedMatrixInput, ThinClientUnmaskHandle), InferenceError> {
-        let k_cols = self.k_cols as usize;
-        if pad.weight_root != self.weight_root
-            || pad.k_cols != k_cols
-            || pad.n_cols != self.n_cols as usize
-        {
-            return Err(InferenceError::InvalidMatrixDims(
-                "precomputed pad does not match thin-client hint".into(),
-            ));
-        }
-        let m_rows = pad.m_rows;
-        if x_i8.len() != m_rows * k_cols {
-            return Err(InferenceError::InvalidMatrixDims(format!(
-                "expected {} signed int8 input values",
-                m_rows * k_cols
-            )));
-        }
-        let max_abs_x = x_i8
-            .iter()
-            .map(|&v| v.unsigned_abs() as u128)
-            .max()
-            .unwrap_or(0);
-        let max_total = max_abs_x
-            .saturating_mul(self.col_l1_max as u128)
-            .saturating_mul(self.delta as u128)
-            .saturating_add(self.col_l1_max as u128);
-        if max_total >= (PTJ1_Q5 as u128) / 2 {
-            return Err(InferenceError::InvalidMatrixDims(format!(
-                "activation magnitude {max_abs_x} exceeds exact Q5 wrap-free bound"
-            )));
-        }
-
-        let q = PTJ1_Q5;
-        let half_q = PTJ1_Q5 / 2;
-        let delta = self.delta as i64;
-        let mut public_b_i40 = Vec::with_capacity(m_rows * 5 * k_cols);
-        for i in 0..(m_rows * k_cols) {
-            let msg = i64::from(x_i8[i]) * delta;
-            let v = ((pad.b_mask_q5[i] as i64) + msg).rem_euclid(q);
-            let centered = if v > half_q { v - q } else { v };
-            public_b_i40.extend_from_slice(&centered.to_le_bytes()[..5]);
-        }
-        let input_root = compute_rows_merkle_root(&public_b_i40, k_cols);
-        Ok((
-            MaskedMatrixInput {
-                public_b_i40,
-                input_root,
-            },
-            ThinClientUnmaskHandle {
-                seed_a: pad.seed_a,
-                a_mat: pad.a_mat,
-                au_mask_q5: Some(pad.au_mask_q5),
-                input_root,
-                m_rows,
-                n_cols: pad.n_cols,
-                delta: pad.delta,
-                weight_root: pad.weight_root,
-            },
-        ))
-    }
-
-    pub fn mask_int8_rows(
-        &mut self,
-        x_i8: &[i8],
-        m_rows: usize,
-    ) -> Result<(MaskedMatrixInput, ThinClientUnmaskHandle), InferenceError> {
-        let pad = self.precompute_pad(m_rows)?;
-        self.encrypt_with_pad(pad, x_i8)
-    }
-
-    /// Unmask a response that already passed pre-decrypt `Settled` verification.
-    pub fn unmask(
-        &self,
-        handle: &ThinClientUnmaskHandle,
-        cert: &SettledOutputCert<'_>,
-    ) -> Result<Vec<i64>, InferenceError> {
-        if handle.weight_root != self.weight_root
-            || handle.n_cols != self.n_cols as usize
-            || cert.weight_root != self.weight_root
-            || cert.input_root != handle.input_root
-            || cert.n_cols != handle.n_cols
-        {
-            return Err(InferenceError::InvalidMatrixDims(
-                "unmask handle or settled certificate does not match thin-client hint".into(),
-            ));
-        }
-        let m = handle.m_rows;
-        let n = handle.n_cols;
-        let d = self.lwe_dim as usize;
-        let masked_y_q5 = cert.masked_y_q5;
-        if masked_y_q5.len() != m * n || masked_y_q5.iter().any(|&v| v >= Q5) {
-            return Err(InferenceError::InvalidMatrixDims(
-                "noncanonical or wrong-sized masked output".into(),
-            ));
-        }
-        if compute_output_merkle_root(masked_y_q5, n) != cert.output_root {
-            return Err(InferenceError::InvalidMatrixDims(
-                "output root differs from settlement".into(),
-            ));
-        }
-        let mut out = Vec::with_capacity(m * n);
-        let q128 = Q5 as u128;
-        let half_q = (PTJ1_Q5 / 2) as i128;
-        let delta128 = handle.delta as i128;
-        for r in 0..m {
-            let au_row: Vec<u64> = if let Some(pre) = &handle.au_mask_q5 {
-                pre[r * n..(r + 1) * n].to_vec()
-            } else {
-                let mut au = vec![0u128; n];
-                for di in 0..d {
-                    let av = handle.a_mat[r * d + di] as u128;
-                    let u_row = &self.hint_u[di * n..(di + 1) * n];
-                    for c in 0..n {
-                        au[c] += av * (u_row[c] as u128);
-                    }
-                }
-                au.into_iter().map(|v| (v % q128) as u64).collect()
-            };
-            for c in 0..n {
-                let au_mod = au_row[c];
-                let y = masked_y_q5[r * n + c];
-                let diff = if y >= au_mod {
-                    y - au_mod
-                } else {
-                    y + Q5 - au_mod
-                };
-                let centered = if (diff as i128) > half_q {
-                    (diff as i128) - (Q5 as i128)
-                } else {
-                    diff as i128
-                };
-                out.push(round_div_i128(centered, delta128));
-            }
-        }
-        Ok(out)
     }
 }
 
@@ -2102,7 +1055,7 @@ pub(crate) fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 pub(crate) fn sha256_matrix_node(l: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
-    sha256_parts(&[PTJ1_NODE_DOMAIN, l, r])
+    sha256_parts(&[MATRIX_NODE_DOMAIN, l, r])
 }
 
 pub(crate) fn build_merkle_tree<F>(leaves: &[[u8; 32]], node_fn: F) -> Vec<Vec<[u8; 32]>>
@@ -2125,54 +1078,6 @@ where
     levels
 }
 
-pub(crate) fn merkle_path_bytes(levels: &[Vec<[u8; 32]>], index: usize) -> Vec<u8> {
-    let depth = levels.len().saturating_sub(1);
-    let mut out = Vec::with_capacity(depth * 32);
-    for (d, level) in levels.iter().take(depth).enumerate() {
-        out.extend_from_slice(&level[(index >> d) ^ 1]);
-    }
-    out
-}
-
-pub(crate) fn compute_rows_merkle_root(public_b_i40: &[u8], k_cols: usize) -> [u8; 32] {
-    let leaves: Vec<_> = public_b_i40
-        .chunks_exact(5 * k_cols)
-        .enumerate()
-        .map(|(i, row)| sha256_parts(&[PTJ1_ROW_DOMAIN, &(i as u32).to_le_bytes(), row]))
-        .collect();
-    build_merkle_tree(&leaves, sha256_matrix_node)
-        .last()
-        .unwrap()[0]
-}
-
-pub(crate) fn compute_output_merkle_root(vals: &[u64], n: usize) -> [u8; 32] {
-    let leaves: Vec<_> = vals
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            sha256_parts(&[
-                PTJ1_OUTPUT_DOMAIN,
-                &((i / n) as u32).to_le_bytes(),
-                &((i % n) as u32).to_le_bytes(),
-                &v.to_le_bytes(),
-            ])
-        })
-        .collect();
-    build_merkle_tree(&leaves, sha256_matrix_node)
-        .last()
-        .unwrap()[0]
-}
-
-#[inline(always)]
-pub(crate) fn signed_i40(b: &[u8]) -> i64 {
-    decode_signed_i40(b)
-}
-
-/// Exact `PTQ1_0` column inner product modulo `Q5`, delegated to `hfhss-wire::col_dispute`.
-pub fn ptj1_dot_q5(row_i40: &[u8], column_packed: &[u8]) -> u64 {
-    dot_ptq1_column_mod_q5(row_i40, column_packed)
-}
-
 #[cfg(test)]
 #[path = "../tests/bonsai_column/mod.rs"]
 pub(crate) mod bonsai_column;
@@ -2182,26 +1087,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn everyday80_is_default_and_rejects_below_q4_floor() {
+    fn everyday80_is_the_default_stream_profile() {
         assert_eq!(SecurityTier::default(), SecurityTier::Everyday80);
-        assert_eq!(SecurityTier::Everyday80.thin_lwe_dim_q5(), 1536);
-        assert_eq!(SecurityTier::Everyday80.thin_lwe_dim_q4(), 1216);
-        assert_eq!(SecurityTier::Standard128.thin_lwe_dim_q5(), 2560);
         let ev = SecurityTier::Everyday80.stream_profile().params();
         assert_eq!((ev.n, ev.q_bits, ev.z_bits, ev.ell), (2048, 58, 8, 8));
         assert_eq!(ev.upload_bytes_per_row(), 118_784);
-
-        let worker = Ptq1MatrixWorker::new(1, 128)
-            .unwrap()
-            .with_weight_tiles(bonsai_column::packed_weights())
-            .unwrap();
-        assert!(ThinClientHint::precompute_with_policy(&worker, 1215, false).is_err());
-        assert!(ThinClientHint::precompute_with_policy(&worker, 64, true).is_ok());
     }
 
     fn stream_activations(lp: &StreamLayerParams, salt: usize) -> Vec<i8> {
         let amp = lp.x_abs_max().min(4).max(1) as i8;
-        (0..PTJ1_K)
+        (0..DEFAULT_DIM_K)
             .map(|i| (((i * 13 + salt) % (2 * amp as usize + 1)) as i8) - amp)
             .collect()
     }
@@ -2209,7 +1104,7 @@ mod tests {
     fn assert_exact_product(worker: &Ptq1MatrixWorker, x: &[i8], got: &[i64]) {
         let w = worker.decode_int_weights().unwrap();
         for c in 0..128 {
-            let expected: i64 = (0..PTJ1_K)
+            let expected: i64 = (0..DEFAULT_DIM_K)
                 .map(|k| i64::from(x[k]) * i64::from(w[k * 128 + c]))
                 .sum();
             assert_eq!(got[c], expected, "column {c} mismatch");
@@ -2269,36 +1164,6 @@ mod tests {
     }
 
     #[test]
-    fn thin_client_hint_split_pad_and_settled_cert_roundtrip() {
-        let worker = Ptq1MatrixWorker::new(2, 128)
-            .unwrap()
-            .with_weight_tiles(bonsai_column::packed_weights())
-            .unwrap();
-        let mut hint = ThinClientHint::precompute_with_policy(&worker, 64, true).unwrap();
-        let verifier = StageSettledVerifier::precompute(0, [2; 32], &worker).unwrap();
-        let x: Vec<i8> = (0..2 * PTJ1_K)
-            .map(|i| (((i * 29) % 63) as i8) - 31)
-            .collect();
-        let pad = hint.precompute_pad(2).unwrap();
-        let (masked, handle) = hint.encrypt_with_pad(pad, &x).unwrap();
-        let (y_q5, z_wrap) = worker.eval_q5_with_wrap(&masked.public_b_i40, 2).unwrap();
-        let cert = verifier
-            .certify_output(&masked.public_b_i40, &y_q5, &z_wrap, 2)
-            .unwrap();
-        let clear = hint.unmask(&handle, &cert).unwrap();
-
-        let w = worker.decode_int_weights().unwrap();
-        for r in 0..2 {
-            for c in 0..128 {
-                let expected: i64 = (0..PTJ1_K)
-                    .map(|k| i64::from(x[r * PTJ1_K + k]) * i64::from(w[k * 128 + c]))
-                    .sum();
-                assert_eq!(clear[r * 128 + c], expected);
-            }
-        }
-    }
-
-    #[test]
     fn stream_query_wire_mmap_loader_and_sketch_bundle_roundtrip() {
         // 1. Exact 58-bit query packing: canonical roundtrip, non-canonical rejection.
         let params = StreamParams::insecure_test(16);
@@ -2323,14 +1188,14 @@ mod tests {
             .unwrap()
             .with_weight_tiles(tiles)
             .unwrap();
-        let worker_mmap = Ptq1MatrixWorker::from_mmap(1, PTJ1_K as u32, 128, &wpath).unwrap();
+        let worker_mmap = Ptq1MatrixWorker::from_mmap(1, DEFAULT_DIM_K as u32, 128, &wpath).unwrap();
         assert!(worker_mmap.is_mmap());
         assert_eq!(
             worker_owned.weight_root().unwrap(),
             worker_mmap.weight_root().unwrap()
         );
 
-        // 3. DRGSKT02 signed zero-weight ModelSketchBundle: write, load twice (a sketch retires on
+        // 3. DRGSKT03 signed zero-weight ModelSketchBundle: write, load twice (a sketch retires on
         //    its first failure), reject a cheat with 0 sk reads, then recover exact X * W.
         let crs = [0x5Au8; 32];
         let sk = SigningKey::from_bytes(&[0x33; 32]);
@@ -2340,7 +1205,6 @@ mod tests {
             Some(params),
             &crs,
             1,
-            [0x11; 32],
             &[worker_mmap.clone()],
             Some(&sk),
         )

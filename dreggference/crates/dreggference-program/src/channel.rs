@@ -7,7 +7,7 @@ use dreggference_wire::anon_pool::{
     SEED_POOL_NULLIFIER,
 };
 use dreggference_wire::channel::{
-    attest_message, channel_nonce, court_width, ed25519_ix_covers_with,
+    attest_message, channel_nonce, dispute58_width, ed25519_ix_covers_with,
     manifest_root_from_path_bytes, mmr_root_from_path_bytes, nonce_open_slot,
     stream_attest_message, BondDisputeRecord, Channel, ChannelState, ChannelStatus,
     DisputeArgsRef, DisputeRecord, DisputedReceiptRef, OpenBondDisputeArgsRef, ReceiptSourceRef,
@@ -18,7 +18,7 @@ use dreggference_wire::col_dispute::dispute58::{
     off as d58_off, op as d58_op, Dispute58Status, DISPUTE58_MAGIC, DISPUTE58_STATE_LEN,
     MAX_STREAM_ROWS,
 };
-use dreggference_wire::col_dispute::{COL_DISPUTE_MAX_K, COL_DISPUTE_MAX_N, TILE};
+use dreggference_wire::col_dispute::{COL_DISPUTE_MAX_N, TILE};
 use dreggference_wire::protocol::{
     compute_channel_split, compute_reputation_weight, DreggError, ProtocolConfig,
     COLUMN_BOND_LAMPORTS, COLUMN_REVIEW_SLOTS, COURT_WINDOW_SLOTS, ED25519_PROGRAM_ID,
@@ -48,11 +48,6 @@ use crate::processor::{
 
 fn sha(parts: &[&[u8]]) -> [u8; 32] {
     hashv(parts).to_bytes()
-}
-
-#[inline]
-fn dispute58_width(dim_k: u32) -> bool {
-    dim_k > 0 && dim_k % (TILE as u32) == 0 && (dim_k as usize) <= COL_DISPUTE_MAX_K
 }
 
 fn load_channel(account: &AccountView, program: &Address) -> Result<Channel, ProgramError> {
@@ -423,12 +418,7 @@ pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8])
         || model.dim_r != 128
         || model.num_layers == 0
         || model.num_layers > MAX_MANIFEST_MATRICES
-        || (model.num_layers == 1
-            && !if model.w_mat_root != [0; 32] {
-                dispute58_width(model.dim_k)
-            } else {
-                court_width(model.dim_k)
-            })
+        || (model.num_layers == 1 && !dispute58_width(model.dim_k))
     {
         return Err(err(DreggError::ChannelDisputeInvalid));
     }
@@ -770,7 +760,7 @@ pub(crate) fn dispute(
         return Err(err(DreggError::Unauthorized));
     }
     // Channel-path Dispute58 strictly requires a 58-bit `StreamReceipt` (`Stream` or `LayeredStream`)
-    // carrying distinct real `(query_root, ksk_root, y_root, b_star_root)` (never legacy Q5 roots!).
+    // carrying distinct real `(query_root, ksk_root, y_root, b_star_root)`.
     let Some(sr) = args.receipt.stream_receipt() else {
         return Err(err(DreggError::ChannelDisputeInvalid));
     };
@@ -1542,12 +1532,7 @@ fn validate_open_anon_pool_channel(
         || model.dim_r != 128
         || model.num_layers == 0
         || model.num_layers > MAX_MANIFEST_MATRICES
-        || (model.num_layers == 1
-            && !if model.w_mat_root != [0; 32] {
-                dispute58_width(model.dim_k)
-            } else {
-                court_width(model.dim_k)
-            })
+        || (model.num_layers == 1 && !dispute58_width(model.dim_k))
     {
         return Err(err(DreggError::ChannelDisputeInvalid));
     }

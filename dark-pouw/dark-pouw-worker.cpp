@@ -19,6 +19,9 @@
 // Clients are not authenticated: listen on a loopback or private address only.
 #include "dead-drop.h"
 #include "dpw-split.h"
+#ifdef DPW_HAVE_GPU
+#include "stream-gpu.h"
+#endif
 #include "ggml.h"
 #include "gguf.h"
 
@@ -28,6 +31,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +43,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -56,7 +61,13 @@ using namespace dpw;
 
 namespace {
 
-constexpr uint32_t MSG_STREAM_QUERY_AUTH = 13;
+constexpr uint32_t MSG_STREAM_QUERY_AUTH     = DPW_MSG_STREAM_QUERY_AUTH_CONST;
+constexpr uint32_t MSG_STAGE_PACKED_KSK      = DPW_MSG_STAGE_PACKED_KSK_CONST;
+constexpr uint32_t MSG_STREAM_PACKED_QUERY   = DPW_MSG_STREAM_PACKED_QUERY_CONST;
+constexpr uint32_t MSG_PAY_TAB_TICK          = DPW_MSG_PAY_TAB_TICK_CONST;
+constexpr uint32_t MSG_REGISTER_TAB_VERIFIER = DPW_MSG_REGISTER_TAB_VERIFIER_CONST;
+constexpr uint32_t MSG_REGISTER_PACKED_GROUP = DPW_MSG_REGISTER_PACKED_GROUP_CONST;
+constexpr size_t   MAX_TAB_VERIFIERS         = 4096;
 // QAUTH wire: body (120) || client Ed448 pubkey (57) || Ed448 signature (114) over "DRGCHN/QAUTH/v1" || body.
 constexpr size_t QAUTH_BODY_BYTES = 120;
 constexpr size_t QAUTH_WIRE_BYTES = QAUTH_BODY_BYTES + 57 + 114;
@@ -503,14 +514,709 @@ struct model_file {
     }
 };
 
+// ---------------------------------------------------------------- Server-wide PQ Tab / PayWord Verifier Store
+
+struct tab_verifier_key {
+    digest tab_id{};
+    digest allowance_id{};
+    bool operator<(const tab_verifier_key & o) const {
+        if (tab_id != o.tab_id) return tab_id < o.tab_id;
+        return allowance_id < o.allowance_id;
+    }
+};
+
+class tab_verifier_store {
+  public:
+    bool register_verifier(const digest & tab_id, const digest & allowance_id, const digest & chain_id,
+                           const digest & pay_root, uint32_t max_ticks, uint64_t unit_price,
+                           uint32_t max_step_ticks, uint32_t & out_resolved_step, std::string & err) {
+        const uint32_t step = max_step_ticks == 0 ? TAB_DEFAULT_MAX_STEP_TICKS_CONST : max_step_ticks;
+        if (step > TAB_DEFAULT_MAX_STEP_TICKS_CONST) {
+            err = "max_step_ticks exceeds 4096 cap";
+            return false;
+        }
+        tab_tick_verifier v;
+        if (!v.init(tab_id, allowance_id, chain_id, pay_root, max_ticks, unit_price, step)) {
+            err = "invalid TabTickVerifier parameters or budget overflow";
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        const tab_verifier_key key{tab_id, allowance_id};
+        if (verifiers_.count(key)) {
+            err = "TabTickVerifier already registered for (tab_id, allowance_id)";
+            return false;
+        }
+        if (verifiers_.size() >= MAX_TAB_VERIFIERS) {
+            err = "TabTickVerifier registry full";
+            return false;
+        }
+        verifiers_.emplace(key, std::move(v));
+        out_resolved_step = step;
+        return true;
+    }
+
+    bool verify_wire_tick(const uint8_t * data, size_t len, uint32_t & out_delta, uint32_t & out_highest_tick,
+                          uint64_t & out_accrued_payout, std::string & err) {
+        tab_tick_frame frame;
+        if (!tab_tick_frame::from_wire_bytes(data, len, frame)) {
+            err = "malformed 108 B DTIK0001 TabTickFrame";
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = verifiers_.find(tab_verifier_key{frame.tab_id, frame.allowance_id});
+        if (it == verifiers_.end()) {
+            err = "unknown (tab_id, allowance_id) PayWord verifier";
+            return false;
+        }
+        if (!it->second.verify_tick(frame, out_delta, err)) {
+            return false;
+        }
+        out_highest_tick = it->second.highest_tick();
+        out_accrued_payout = it->second.accrued_payout();
+        return true;
+    }
+
+    size_t count() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return verifiers_.size();
+    }
+
+  private:
+    mutable std::mutex mu_;
+    std::map<tab_verifier_key, tab_tick_verifier> verifiers_;
+};
+
+bool parse_cli_tab_verifier(const std::string & spec, tab_verifier_store & store, std::string & err) {
+    // Format: tab_hex64:allowance_hex64:chain_hex64:payroot_hex64:max_ticks:unit_price[:max_step_ticks]
+    std::vector<std::string> parts;
+    for (size_t start = 0;;) {
+        const size_t sep = spec.find(':', start);
+        parts.push_back(spec.substr(start, sep == std::string::npos ? std::string::npos : sep - start));
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+    }
+    if (parts.size() != 6 && parts.size() != 7) {
+        err = "--tab-verifier expects tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]";
+        return false;
+    }
+    digest tab_id{}, aid{}, chain_id{}, root{};
+    if (!parse_hex32(parts[0], tab_id) || !parse_hex32(parts[1], aid) ||
+        !parse_hex32(parts[2], chain_id) || !parse_hex32(parts[3], root)) {
+        err = "--tab-verifier digests must be 64 hex chars";
+        return false;
+    }
+    uint64_t max_ticks = 0, unit_price = 0, max_step = TAB_DEFAULT_MAX_STEP_TICKS_CONST;
+    if (!parse_u64_strict(parts[4], max_ticks) || max_ticks == 0 || max_ticks > TAB_MAX_ALLOWANCE_TICKS_CONST ||
+        !parse_u64_strict(parts[5], unit_price) || unit_price == 0) {
+        err = "--tab-verifier invalid max_ticks or unit_price";
+        return false;
+    }
+    if (parts.size() == 7 && (!parse_u64_strict(parts[6], max_step) || max_step == 0 || max_step > TAB_DEFAULT_MAX_STEP_TICKS_CONST)) {
+        err = "--tab-verifier invalid max_step_ticks (must be 1..4096)";
+        return false;
+    }
+    uint32_t resolved = 0;
+    return store.register_verifier(tab_id, aid, chain_id, root, (uint32_t) max_ticks, unit_price, (uint32_t) max_step, resolved, err);
+}
+
+// ---------------------------------------------------------------- S4 Multi-Row Packed StreamReinsPIRe GPU State
+
+digest compute_packed_group_manifest_root(uint64_t gid, uint64_t layer_id, const digest & seed,
+                                          const stream_params & sp, uint8_t scale_mode, uint8_t scale_bits,
+                                          const std::string & name, int64_t k, int64_t n, const digest & w_digest) {
+    sha256_hasher h;
+    h.update_str(WORKER_MANIFEST_DOMAIN);
+    h.update_u8(1u); // stream scheme
+    h.update_u64(gid);
+    h.update_u8(scale_mode);
+    h.update_u8(scale_bits);
+    h.update(seed.data(), seed.size());
+    h.update_u32((uint32_t) sp.n);
+    h.update_u32((uint32_t) sp.z_bits);
+    h.update_u32((uint32_t) sp.ell);
+    h.update_u8(sp.production ? 1u : 0u);
+    h.update_u64(layer_id);
+    h.update_u32((uint32_t) name.size());
+    h.update(name.data(), name.size());
+    h.update_u64((uint64_t) k);
+    h.update_u64((uint64_t) n);
+    h.update(w_digest.data(), w_digest.size());
+    return h.finalize();
+}
+
+struct packed_group_entry {
+    uint64_t gid = 0;
+    uint64_t layer_id = 0;
+    stream_params params;
+    digest seed{};
+    std::string name;
+    ptq1_quantized_weight qweight;
+    digest w_digest{};
+    digest col_scales_sha256{};
+    digest group_manifest_root{};
+    // Separate device weight handles for the background pack GPU context and foreground scan GPU context.
+    std::shared_ptr<void> pack_dev;
+    std::shared_ptr<void> scan_dev;
+};
+
+struct packed_mask_state {
+    bool done = false;
+    bool consumed = false;
+    double ms = 0.0;
+    size_t block_cols = 0;
+    size_t out_blocks = 0;
+    std::vector<uint64_t> m; // out_blocks * ring_n
+};
+
+struct packed_session_entry {
+    uint64_t sid = 0;
+    stream_params params;
+    digest seed{};
+    size_t packed_rows = 1;
+    size_t block_cols = 0; // 0 => per-group default_packed_block_cols
+    std::vector<uint64_t> ksk; // ell * ring_n canonical residues
+    digest ksk_root{};
+    std::map<uint64_t, packed_mask_state> masks;
+};
+
+struct packed_worker_state {
+    gpu_ctx * g = nullptr;
+    const model_file * mf = nullptr;
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> * held_fused = nullptr;
+    miner_options opt;
+
+    std::mutex mu;
+    std::condition_variable cv, done_cv;
+    std::thread packer;
+    bool stop = false;
+    std::map<uint64_t, std::shared_ptr<packed_group_entry>> groups;
+    std::vector<uint64_t> order;
+    std::deque<std::shared_ptr<packed_session_entry>> sessions;
+    std::shared_ptr<packed_session_entry> want_s;
+    uint64_t want_g = 0;
+    int64_t packed_queries = 0;
+
+    bool engines_tried = false;
+#ifdef DPW_HAVE_GPU
+    std::unique_ptr<stream_gpu> pack_gpu;
+    std::unique_ptr<stream_gpu> scan_gpu;
+#endif
+
+    packed_worker_state(gpu_ctx * g_, const model_file * mf_,
+                        std::vector<std::shared_ptr<std::vector<uint8_t>>> * held_,
+                        const miner_options & opt_)
+        : g(g_), mf(mf_), held_fused(held_), opt(opt_) {}
+
+    ~packed_worker_state() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+        done_cv.notify_all();
+        if (packer.joinable()) packer.join();
+        // Release GPU weight copies before destroying the stream_gpu contexts that own their buffers.
+        for (auto & kv : groups) {
+            kv.second->pack_dev.reset();
+            kv.second->scan_dev.reset();
+        }
+#ifdef DPW_HAVE_GPU
+        pack_gpu.reset();
+        scan_gpu.reset();
+#endif
+    }
+
+    void open_engines_locked() {
+        if (engines_tried) return;
+        engines_tried = true;
+#ifdef DPW_HAVE_GPU
+        if (!g || !opt.stream_gpu) return;
+        std::string err;
+        pack_gpu = stream_gpu::open(g, err, opt.verify_gpu_twice);
+        if (pack_gpu) scan_gpu = stream_gpu::open(g, err, opt.verify_gpu_twice);
+        if (!pack_gpu || !scan_gpu) {
+            pack_gpu.reset();
+            scan_gpu.reset();
+            fprintf(stderr, "dark-pouw worker: packed stream GPU kernels unavailable, using CPU fallback: %s\n", err.c_str());
+        }
+#endif
+    }
+
+    static bool eligible_for(const packed_session_entry & s, const packed_group_entry & gr, size_t & out_bc) {
+        if (!(gr.params == s.params) || gr.seed != s.seed) return false;
+        const size_t bc = s.block_cols == 0
+            ? stream_default_packed_block_cols(s.params.n, gr.qweight.k, s.packed_rows)
+            : s.block_cols;
+        if (bc == 0 || s.packed_rows * bc > (size_t) s.params.n) return false;
+        out_bc = bc;
+        return true;
+    }
+
+    // Called under `mu`.
+    bool next_pack_locked(std::shared_ptr<packed_session_entry> & out_s,
+                          std::shared_ptr<packed_group_entry> & out_gr,
+                          size_t & out_bc) {
+        if (want_s) {
+            const auto git = groups.find(want_g);
+            if (git != groups.end()) {
+                auto & ms = want_s->masks[want_g];
+                size_t bc = 0;
+                if (!ms.done && !ms.consumed && eligible_for(*want_s, *git->second, bc)) {
+                    out_s = want_s;
+                    out_gr = git->second;
+                    out_bc = bc;
+                    return true;
+                }
+            }
+        }
+        if (!opt.prestage) return false;
+        for (auto & s : sessions) {
+            for (uint64_t gid : order) {
+                const auto git = groups.find(gid);
+                if (git == groups.end()) continue;
+                auto & ms = s->masks[gid];
+                size_t bc = 0;
+                if (!ms.done && !ms.consumed && eligible_for(*s, *git->second, bc)) {
+                    out_s = s;
+                    out_gr = git->second;
+                    out_bc = bc;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void pack_loop() {
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            std::shared_ptr<packed_session_entry> s;
+            std::shared_ptr<packed_group_entry> gr;
+            size_t bc = 0;
+            cv.wait(lk, [&] { return stop || next_pack_locked(s, gr, bc); });
+            if (stop) return;
+            stream_block_engine * eng = nullptr;
+#ifdef DPW_HAVE_GPU
+            eng = pack_gpu.get();
+#endif
+            lk.unlock();
+
+            const double t0 = now_ms();
+            stream_packed_job job;
+            job.layer = gr->layer_id;
+            job.packed_rows = s->packed_rows;
+            job.block_cols = bc;
+            job.w = gr->qweight.view(&gr->pack_dev);
+            job.want_masks = false;
+            std::vector<stream_packed_job> jobs;
+            jobs.push_back(std::move(job));
+            stream_pack_stats st;
+            stream_pack_packed(s->params, s->seed, s->ksk.data(), jobs, eng, &st);
+            const double ms = now_ms() - t0;
+            if (opt.verbose) {
+                fprintf(stderr, "dark-pouw worker: packed S4 prestage gid=%llu (R=%zu, bc=%zu, %zu blocks, %zu GPU blocks in %.1f ms, wall %.1f ms)\n",
+                        (unsigned long long) gr->gid, s->packed_rows, bc, st.blocks, st.engine_blocks, st.engine_ms, ms);
+            }
+
+            lk.lock();
+            packed_mask_state & mask = s->masks[gr->gid];
+            if (!mask.consumed) {
+                mask.block_cols = bc;
+                mask.out_blocks = jobs[0].out.size() / (size_t) s->params.n;
+                mask.m = std::move(jobs[0].out);
+                mask.ms = ms;
+                mask.done = true;
+            }
+            done_cv.notify_all();
+        }
+    }
+
+    void mirror_standard_register(const bytes & payload) {
+        wire_in in(payload);
+        group_desc d;
+        if (!d.read(in)) return;
+        if (d.scheme != split_scheme::stream || d.chunks() != 1 || d.members.size() != 1) return;
+        if (d.L != 127 || d.members[0].gain != 1) return;
+        const member_desc & md = d.members[0];
+        const uint8_t * blocks = mf ? mf->ptq1(md.name, md.k, md.n, *held_fused) : nullptr;
+        if (!blocks) return;
+        auto gr = std::make_shared<packed_group_entry>();
+        std::string qerr;
+        if (!ptq1_quantize_columns(blocks, md.k, md.n, PTQ1_SCALE_COL_MAX_NORM7, 7, gr->qweight, qerr)) return;
+        gr->gid = d.id;
+        gr->layer_id = d.layers[0];
+        gr->params = d.stream();
+        gr->seed = d.seed;
+        gr->name = md.name;
+        gr->w_digest = gr->qweight.view().w_digest();
+        gr->col_scales_sha256 = sha256_bytes(gr->qweight.col_scale.data(), gr->qweight.col_scale.size() * sizeof(float));
+        gr->group_manifest_root = compute_group_manifest_root(d);
+        std::lock_guard<std::mutex> lk(mu);
+        if (!groups.count(gr->gid)) {
+            groups.emplace(gr->gid, std::move(gr));
+            order.push_back(d.id);
+            cv.notify_all();
+        }
+    }
+
+    std::string do_register_packed_group(const bytes & payload, wire_out & out) {
+        const double t0 = now_ms();
+        wire_in in(payload);
+        const uint64_t gid = in.u64();
+        const uint64_t layer_id = in.u64();
+        const digest seed = in.dig();
+        const uint32_t ring_n = in.u32();
+        const uint32_t z_bits = in.u32();
+        const uint32_t ell = in.u32();
+        const bool production = in.u8() != 0;
+        const uint8_t scale_mode = in.u8();
+        const uint8_t scale_bits = in.u8();
+        const std::string name = in.str();
+        const int64_t k = (int64_t) in.u64();
+        const int64_t n = (int64_t) in.u64();
+        const digest want_w_digest = in.dig();
+        const stream_params sp{(int) ring_n, (int) z_bits, (int) ell, production};
+        if (!in.ok || in.left != 0 || !sp.valid() || name.empty() || k <= 0 || n <= 0 || k > (1 << 20) || n > (1 << 20) || (k % R) != 0) {
+            return "malformed MSG_REGISTER_PACKED_GROUP payload";
+        }
+        if (opt.mode != "any" && opt.mode != "stream") {
+            return std::string("this worker runs --mode ") + opt.mode + ", refused packed stream";
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (groups.count(gid)) return "packed group id already registered";
+        }
+        const uint8_t * blocks = mf ? mf->ptq1(name, k, n, *held_fused) : nullptr;
+        if (!blocks) return "unknown PTQ1_0 weight or shape mismatch: " + name;
+
+        auto gr = std::make_shared<packed_group_entry>();
+        std::string qerr;
+        if (!ptq1_quantize_columns(blocks, k, n, scale_mode, scale_bits, gr->qweight, qerr)) {
+            return qerr;
+        }
+        const digest got_w_digest = gr->qweight.view().w_digest();
+        if (got_w_digest != want_w_digest) {
+            return "packed PTQ1_0 weight digest mismatch for " + name;
+        }
+        gr->gid = gid;
+        gr->layer_id = layer_id;
+        gr->params = sp;
+        gr->seed = seed;
+        gr->name = name;
+        gr->w_digest = got_w_digest;
+        gr->col_scales_sha256 = sha256_bytes(gr->qweight.col_scale.data(), gr->qweight.col_scale.size() * sizeof(float));
+        gr->group_manifest_root = compute_packed_group_manifest_root(
+            gid, layer_id, seed, sp, gr->qweight.scale_mode, gr->qweight.scale_bits, name, k, n, got_w_digest);
+
+        const digest scales_hash = gr->col_scales_sha256;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (groups.count(gid)) return "packed group id already registered";
+            groups.emplace(gid, std::move(gr));
+            order.push_back(gid);
+        }
+        cv.notify_all();
+        out.f64(now_ms() - t0);
+        out.dig(scales_hash);
+        return {};
+    }
+
+    std::string do_stage_packed_ksk(const bytes & payload, wire_out & out) {
+        const double t0 = now_ms();
+        wire_in in(payload);
+        const uint64_t sid = in.u64();
+        const uint32_t ring_n = in.u32();
+        const uint32_t z_bits = in.u32();
+        const uint32_t ell = in.u32();
+        const bool production = in.u8() != 0;
+        const digest seed = in.dig();
+        const uint32_t packed_rows = in.u32();
+        const uint32_t block_cols = in.u32();
+        const stream_params sp{(int) ring_n, (int) z_bits, (int) ell, production};
+        if (!in.ok || !sp.valid() || packed_rows == 0 || packed_rows > ring_n) {
+            return "malformed MSG_STAGE_PACKED_KSK header";
+        }
+        if (block_cols > 0 && (uint64_t) packed_rows * (uint64_t) block_cols > (uint64_t) ring_n) {
+            return "MSG_STAGE_PACKED_KSK packed_rows * block_cols exceeds ring_n";
+        }
+        std::vector<uint64_t> ksk;
+        if (!stream_ksk_from_bytes(sp, in.p, in.left, ksk)) {
+            return "invalid or non-canonical KskUpload in MSG_STAGE_PACKED_KSK";
+        }
+        digest ksk_root{};
+        const std::vector<std::vector<uint64_t>> single_row = {ksk};
+        if (!compute_ksk58_root(single_row, 1, ksk_root)) {
+            return "failed to compute Dispute58 ksk_root";
+        }
+
+        auto s = std::make_shared<packed_session_entry>();
+        s->sid = sid;
+        s->params = sp;
+        s->seed = seed;
+        s->packed_rows = packed_rows;
+        s->block_cols = block_cols;
+        s->ksk = std::move(ksk);
+        s->ksk_root = ksk_root;
+
+        uint32_t staged_groups = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            open_engines_locked();
+            for (const auto & ex : sessions) {
+                if (ex->sid == sid) return "duplicate packed session id";
+            }
+            for (uint64_t gid : order) {
+                const auto git = groups.find(gid);
+                size_t bc = 0;
+                if (git != groups.end() && eligible_for(*s, *git->second, bc)) {
+                    ++staged_groups;
+                }
+            }
+            sessions.push_back(std::move(s));
+            while (sessions.size() > MAX_TRACKED_SESSIONS) sessions.pop_front();
+            if (!packer.joinable()) packer = std::thread([this] { pack_loop(); });
+        }
+        cv.notify_all();
+
+        out.u32(staged_groups);
+        out.dig(ksk_root);
+        out.f64(now_ms() - t0);
+        return {};
+    }
+
+    std::string do_stream_packed_query(const bytes & raw_payload, bool has_pipelined_qauth,
+                                       const parsed_qauth & pipelined_qauth, const std::string & pipelined_qauth_err,
+                                       const worker_identity & id, y_ring_buffer & y_ring,
+                                       std::atomic<uint64_t> & seq_counter, uint64_t model_id,
+                                       wire_out & out) {
+        const digest query_sha256 = sha256_bytes(raw_payload.data(), raw_payload.size());
+        wire_in in(raw_payload);
+        const uint64_t sid = in.u64();
+        const uint64_t gid = in.u64();
+        const uint8_t scale_mode = in.u8();
+        const uint8_t scale_bits = in.u8();
+        const uint8_t limb_flags = in.u8();
+        (void) limb_flags;
+        const uint8_t has_inline_qauth = in.u8();
+        if (!in.ok || (has_inline_qauth != 0 && has_inline_qauth != 1)) {
+            return "malformed MSG_STREAM_PACKED_QUERY header";
+        }
+
+        bool use_qauth = false;
+        parsed_qauth qauth{};
+        if (has_inline_qauth == 1) {
+            bytes qauth_raw(QAUTH_WIRE_BYTES);
+            if (!in.raw(qauth_raw.data(), qauth_raw.size()) || !parsed_qauth::parse_and_verify(qauth_raw, qauth)) {
+                return "invalid inline QAUTH payload or Ed448 signature";
+            }
+            use_qauth = true;
+        } else if (has_pipelined_qauth) {
+            if (!pipelined_qauth_err.empty()) return pipelined_qauth_err;
+            qauth = pipelined_qauth;
+            use_qauth = true;
+        }
+
+        const uint32_t q_len = in.u32();
+        if (!in.ok || q_len == 0 || q_len != in.left) {
+            return "truncated or trailing bytes in MSG_STREAM_PACKED_QUERY";
+        }
+        uint64_t q_layer = 0;
+        size_t packed_rows = 0, q_block_cols = 0;
+        int64_t q_k = 0;
+        int q_ring_n = 0;
+        std::vector<uint64_t> b_mod_q;
+        if (!stream_packed_query_from_bytes(in.p, q_len, q_layer, packed_rows, q_k, q_block_cols, q_ring_n, b_mod_q)) {
+            return "malformed PackedStreamBatchQuery";
+        }
+
+        std::shared_ptr<packed_session_entry> s;
+        std::shared_ptr<packed_group_entry> gr;
+        size_t resolved_bc = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            open_engines_locked();
+            for (auto it = sessions.rbegin(); it != sessions.rend(); ++it) {
+                if ((*it)->sid == sid) {
+                    s = *it;
+                    break;
+                }
+            }
+            const auto git = groups.find(gid);
+            if (git != groups.end()) gr = git->second;
+            if (!s || !gr) return "unknown packed session or group";
+            if (!eligible_for(*s, *gr, resolved_bc)) return "packed session/group parameter mismatch";
+            if (gr->qweight.scale_mode != scale_mode || gr->qweight.scale_bits != scale_bits) {
+                return "PTQ1_0 scale_mode/scale_bits mismatch against registered group";
+            }
+            if (q_layer != gr->layer_id || packed_rows != s->packed_rows || q_k != gr->qweight.k ||
+                q_block_cols != resolved_bc || q_ring_n != s->params.n) {
+                return "PackedStreamBatchQuery geometry mismatch";
+            }
+            if (s->masks[gid].consumed) {
+                return "a packed (session, group) pair is queried at most once";
+            }
+        }
+
+        if (use_qauth) {
+            digest q_root{};
+            if (!compute_q58_root(b_mod_q, packed_rows, (size_t) q_k, q_root) || q_root != qauth.query_root) {
+                return "QAUTH packed query_root mismatch";
+            }
+            if (s->ksk_root != qauth.ksk_root) {
+                return "QAUTH packed ksk_root mismatch";
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            want_s = s;
+            want_g = gid;
+            if (!packer.joinable()) packer = std::thread([this] { pack_loop(); });
+        }
+        cv.notify_all();
+
+        std::vector<int64_t> b_centered(b_mod_q.size());
+        for (size_t i = 0; i < b_mod_q.size(); ++i) {
+            b_centered[i] = b_mod_q[i] > STREAM_Q / 2 ? (int64_t) b_mod_q[i] - (int64_t) STREAM_Q : (int64_t) b_mod_q[i];
+        }
+
+        const double t0 = now_ms();
+        std::vector<uint64_t> y_row_major;
+        bool scanned_gpu = false;
+#ifdef DPW_HAVE_GPU
+        if (scan_gpu) {
+            std::string serr;
+            stream_weight sw = gr->qweight.view(&gr->scan_dev);
+            if (scan_gpu->scan(sw, b_centered.data(), packed_rows, y_row_major, serr)) {
+                scanned_gpu = true;
+            } else if (opt.verbose) {
+                fprintf(stderr, "dark-pouw worker: packed GPU scan fallback to CPU: %s\n", serr.c_str());
+            }
+        }
+#endif
+        if (!scanned_gpu) {
+            stream_scan_cpu(gr->qweight.view(), b_centered.data(), packed_rows, y_row_major);
+        }
+        const double t1 = now_ms();
+
+        std::vector<uint64_t> m_sess;
+        double pack_ms = 0.0;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            done_cv.wait(lk, [&] { return stop || s->masks[gid].done; });
+            if (stop) return "worker shutting down";
+            packed_mask_state & ms = s->masks[gid];
+            if (ms.consumed || ms.m.empty()) {
+                want_s.reset();
+                return "packed mask already consumed";
+            }
+            m_sess = std::move(ms.m);
+            pack_ms = ms.ms;
+            ms.consumed = true;
+            want_s.reset();
+        }
+        const double t2 = now_ms();
+
+        const size_t n_cols = (size_t) gr->qweight.n;
+        const size_t total = packed_rows * n_cols;
+        if (m_sess.size() < total || y_row_major.size() != total) {
+            return "internal packed mask or scan size mismatch";
+        }
+        std::vector<uint64_t> b_star(total);
+        for (size_t idx = 0; idx < total; ++idx) {
+            uint64_t sum = y_row_major[idx] + m_sess[idx];
+            if (sum >= STREAM_Q) sum -= STREAM_Q;
+            b_star[idx] = sum;
+        }
+        if (opt.fault_call > 0 && ++packed_queries == opt.fault_call && !b_star.empty()) {
+            b_star[0] ^= 1ull;
+            fprintf(stderr, "dark-pouw worker: injected a bit flip into packed b* of query %lld\n", (long long) packed_queries);
+        }
+
+        digest y_batch_root{}, b_star_batch_root{};
+        if (!compute_cell58_root("DPW/Y58/CELL/v1", "DPW/Y58/NODE/v1", y_row_major, y_batch_root) ||
+            !compute_cell58_root("DPW/B58/CELL/v1", "DPW/B58/NODE/v1", b_star, b_star_batch_root)) {
+            return "non-canonical packed Y or b* residue";
+        }
+        std::vector<digest> per_row_y_roots(packed_rows);
+        for (size_t r = 0; r < packed_rows; ++r) {
+            std::vector<uint64_t> row_y(y_row_major.begin() + (ptrdiff_t) (r * n_cols),
+                                        y_row_major.begin() + (ptrdiff_t) ((r + 1) * n_cols));
+            if (!compute_cell58_root("DPW/Y58/CELL/v1", "DPW/Y58/NODE/v1", row_y, per_row_y_roots[r])) {
+                return "non-canonical packed row Y residue";
+            }
+        }
+
+        const std::vector<uint8_t> resp_bytes = stream_packed_response_to_bytes(packed_rows, n_cols, b_star.data(), y_batch_root);
+        const digest b_star_sha256 = sha256_bytes(resp_bytes.data() + 8, resp_bytes.size() - 40);
+        y_col_tree ytree = y_col_tree::build(packed_rows, n_cols, std::move(y_row_major));
+        const uint64_t seq = seq_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+
+        worker_receipt rc;
+        rc.manifest_root = opt.has_manifest_root ? opt.manifest_root : gr->group_manifest_root;
+        rc.layer_idx = gr->layer_id;
+        rc.query_sha256 = query_sha256;
+        rc.b_star_sha256 = b_star_sha256;
+        rc.y_col_merkle_root = ytree.root();
+        rc.seq = seq;
+        rc.sign_with(id);
+        y_ring.push(seq, std::move(ytree));
+        const auto rc_bytes = rc.to_bytes();
+
+        out.f64(t1 - t0);
+        out.f64(t2 - t1);
+        out.f64(pack_ms);
+        out.u32((uint32_t) resp_bytes.size());
+        out.raw(resp_bytes.data(), resp_bytes.size());
+        const uint16_t row_cnt16 = (uint16_t) packed_rows;
+        out.raw(&row_cnt16, 2);
+        for (const digest & yr : per_row_y_roots) out.dig(yr);
+        out.raw(rc_bytes.data(), rc_bytes.size());
+
+        if (use_qauth) {
+            uint8_t sr[STREAM_RECEIPT_BYTES];
+            std::memcpy(sr + 0, qauth.channel.data(), 32);
+            std::memcpy(sr + 32, id.pubkey.data(), 57);
+            write_u64_le(sr + 89, model_id);
+            write_u32_le(sr + 97, (uint32_t) gr->layer_id);
+            write_u32_le(sr + 101, (uint32_t) packed_rows);
+            write_u64_le(sr + 105, qauth.seq);
+            write_u64_le(sr + 113, qauth.min_slot);
+            std::memcpy(sr + 121, qauth.query_root.data(), 32);
+            std::memcpy(sr + 153, qauth.ksk_root.data(), 32);
+            std::memcpy(sr + 185, y_batch_root.data(), 32);
+            std::memcpy(sr + 217, b_star_batch_root.data(), 32);
+            write_u64_le(sr + 249, qauth.fee);
+
+            sha256_hasher dh;
+            dh.update_str("DRGCHN/SRCPT/v1");
+            dh.update(sr, STREAM_RECEIPT_BYTES);
+            const digest rdigest = dh.finalize();
+
+            uint8_t attest[47];
+            std::memcpy(attest, "DRGCHN/SATTS/v1", 15);
+            std::memcpy(attest + 15, rdigest.data(), 32);
+            const ed448_sig sig = id.sign(attest, sizeof(attest));
+
+            out.u8(1u);
+            out.raw(sr, STREAM_RECEIPT_BYTES);
+            out.raw(sig.data(), sig.size());
+        } else {
+            out.u8(0u);
+        }
+        return {};
+    }
+};
+
 // ---------------------------------------------------------------- Non-blocking per-client connection state
 
 struct client_conn {
     int fd = -1;
-    // Declaration order matters: `service` MUST be declared after `held_fused` so `~miner_service()`
-    // joins its background packer thread before any fused tensor buffers are released.
+    // Declaration order matters: `service` and `packed_state` MUST be declared after `held_fused`
+    // so background packer threads join and release device handles before any fused buffers are freed.
     std::vector<std::shared_ptr<std::vector<uint8_t>>> held_fused;
     std::unique_ptr<miner_service> service;
+    std::unique_ptr<packed_worker_state> packed_state;
 
     steady_clock_t::time_point accepted_at = steady_clock_t::now();
     bool seen_first_frame = false;
@@ -715,7 +1421,8 @@ void write_error_reply(const std::string & msg, uint32_t & rt, bytes & reply) {
 }
 
 bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
-                         const worker_identity & id, const y_ring_buffer & y_ring,
+                         const worker_identity & id, y_ring_buffer & y_ring,
+                         std::atomic<uint64_t> & seq_counter, tab_verifier_store & tab_store,
                          uint64_t model_id, uint32_t & rt, bytes & reply) {
     if (type == MSG_STREAM_QUERY_AUTH) {
         parsed_qauth qa;
@@ -728,6 +1435,80 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
             c.pending_qauth_err.clear();
         }
         return false; // pipelined pre-execution frame, no reply
+    }
+
+    if (type == MSG_REGISTER_TAB_VERIFIER) {
+        wire_in in(payload);
+        const digest tab_id = in.dig();
+        const digest aid = in.dig();
+        const digest chain_id = in.dig();
+        const digest pay_root = in.dig();
+        const uint32_t max_ticks = in.u32();
+        const uint64_t unit_price = in.u64();
+        const uint32_t max_step_ticks = in.u32();
+        if (!in.ok || in.left != 0) {
+            write_error_reply("malformed MSG_REGISTER_TAB_VERIFIER payload (expected 144 B)", rt, reply);
+            return true;
+        }
+        uint32_t resolved_step = 0;
+        std::string err;
+        if (!tab_store.register_verifier(tab_id, aid, chain_id, pay_root, max_ticks, unit_price, max_step_ticks, resolved_step, err)) {
+            write_error_reply(err, rt, reply);
+            return true;
+        }
+        wire_out o;
+        o.u32(resolved_step);
+        rt = MSG_OK;
+        reply = std::move(o.b);
+        return true;
+    }
+
+    if (type == MSG_PAY_TAB_TICK) {
+        uint32_t delta = 0, highest_tick = 0;
+        uint64_t accrued = 0;
+        std::string err;
+        if (!tab_store.verify_wire_tick(payload.data(), payload.size(), delta, highest_tick, accrued, err)) {
+            write_error_reply(err, rt, reply);
+            return true;
+        }
+        wire_out o;
+        o.u32(delta);
+        o.u32(highest_tick);
+        o.u64(accrued);
+        rt = MSG_OK;
+        reply = std::move(o.b);
+        return true;
+    }
+
+    if (type == MSG_REGISTER_PACKED_GROUP || type == MSG_STAGE_PACKED_KSK || type == MSG_STREAM_PACKED_QUERY) {
+        wire_out o;
+        std::string err;
+        try {
+            if (!c.packed_state) {
+                err = "packed stream state unavailable";
+            } else if (type == MSG_REGISTER_PACKED_GROUP) {
+                err = c.packed_state->do_register_packed_group(payload, o);
+            } else if (type == MSG_STAGE_PACKED_KSK) {
+                err = c.packed_state->do_stage_packed_ksk(payload, o);
+            } else {
+                const bool has_pipe = c.has_pending_qauth;
+                const parsed_qauth pipe_qa = c.pending_qauth;
+                const std::string pipe_err = std::move(c.pending_qauth_err);
+                c.has_pending_qauth = false;
+                c.pending_qauth_err.clear();
+                err = c.packed_state->do_stream_packed_query(
+                    payload, has_pipe, pipe_qa, pipe_err, id, y_ring, seq_counter, model_id, o);
+            }
+        } catch (const std::exception & e) {
+            err = std::string("packed worker internal error: ") + e.what();
+        }
+        if (!err.empty()) {
+            write_error_reply(err, rt, reply);
+            return true;
+        }
+        rt = MSG_OK;
+        reply = std::move(o.b);
+        return true;
     }
 
     // Enforce pending QAUTH strictly against the immediately following MSG_STREAM_QUERY.
@@ -798,6 +1579,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
 
     if (type == MSG_REGISTER && has_reply && rt == MSG_OK) {
         c.track_register(payload);
+        if (c.packed_state) c.packed_state->mirror_standard_register(payload);
     } else if (type == MSG_SESSION) {
         c.track_session(payload);
     }
@@ -887,6 +1669,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
 [[noreturn]] void usage() {
     fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
                     "       [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--verify-gpu-twice]\n"
+                    "       [--tab-verifier tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]]\n"
                     "       [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
                     "       [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]\n"
                     "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop]\n");
@@ -897,6 +1680,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
 
 int main(int argc, char ** argv) {
     std::string model, host = "127.0.0.1", port = "0", port_file, key_file, manifest_root_hex;
+    std::vector<std::string> tab_verifier_specs;
     miner_options opt;
     bool use_gpu = true, once = false, drop = false;
     uint64_t model_id = 1;
@@ -925,6 +1709,7 @@ int main(int argc, char ** argv) {
             if (!parse_u64_strict(value(), v) || v > 100000) usage();
             opt.y_ring_size = (size_t) v;
         } else if (a == "--verify-gpu-twice") opt.verify_gpu_twice = true;
+        else if (a == "--tab-verifier") tab_verifier_specs.push_back(value());
         else if (a == "--mode") opt.mode = value();
         else if (a == "--no-prestage") opt.prestage = false;
         else if (a == "--no-gpu") use_gpu = false;
@@ -1068,6 +1853,18 @@ int main(int argc, char ** argv) {
 
     dead_drop_store store(opt.verbose);
     if (drop) opt.drop = &store;
+    tab_verifier_store tab_store;
+    for (const std::string & spec : tab_verifier_specs) {
+        std::string terr;
+        if (!parse_cli_tab_verifier(spec, tab_store, terr)) {
+            fprintf(stderr, "dark-pouw worker: %s\n", terr.c_str());
+            ::close(ls);
+#ifdef DPW_HAVE_GPU
+            if (g) gpu_free(g);
+#endif
+            return 2;
+        }
+    }
     // Registrations and sessions live as long as their connection; held_fused releases when the client closes.
     std::vector<std::unique_ptr<client_conn>> clients;
     bool served = false;
@@ -1150,7 +1947,7 @@ int main(int argc, char ** argv) {
                     c.in_bytes += payload.size();
                     uint32_t rt = 0;
                     bytes reply;
-                    if (handle_client_frame(c, type, payload, *id, *opt.y_ring, model_id, rt, reply)) {
+                    if (handle_client_frame(c, type, payload, *id, *opt.y_ring, *opt.seq_counter, tab_store, model_id, rt, reply)) {
                         c.out_bytes += reply.size();
                         c.enqueue_frame(rt, reply);
                         if (!c.flush_tx()) {
@@ -1205,6 +2002,7 @@ int main(int argc, char ** argv) {
                         return mf.ptq1(name, k, n, raw_cc->held_fused);
                     },
                     opt);
+                cc->packed_state = std::make_unique<packed_worker_state>(g, &mf, &raw_cc->held_fused, opt);
                 served = true;
                 clients.push_back(std::move(cc));
             }

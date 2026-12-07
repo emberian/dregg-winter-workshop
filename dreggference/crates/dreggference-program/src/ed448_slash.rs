@@ -47,7 +47,7 @@ fn cursor_buf(data: &mut [u8]) -> Result<&mut [u8; ED448_VERIFY_CURSOR_LEN], Pro
         .map_err(|_| err(DreggError::Ed448JobInvalid))
 }
 
-fn load_node_id(acc: &AccountView, program: &Address) -> Result<OperatorNodeIdentity, ProgramError> {
+pub(crate) fn load_node_id(acc: &AccountView, program: &Address) -> Result<OperatorNodeIdentity, ProgramError> {
     require_program_owned(acc, program)?;
     let id = OperatorNodeIdentity::unpack(&acc.try_borrow()?)
         .ok_or(err(DreggError::NodeIdentityInvalid))?;

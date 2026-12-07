@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Off-chain `DRGCHN01` channel exchange: user session, worker session, `KeygateSigner`
-//! Unix-socket broker signer (`TAG_SIGN_CHANNEL_STATE = 4`), and weight-holding `ColumnWatcher`.
+//! Off-chain channel exchange: the `DRGCHN01` stream user / worker sessions, the `KeygateSigner`
+//! Unix-socket broker signer (`TAG_SIGN_CHANNEL_STATE = 4`), post-quantum `DRGTAB01` `PayWord`
+//! payer / worker sessions, and the `DRGPOOL2` anonymous-pool coordinator.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -11,6 +12,9 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dreggference_sdk::channel::{ix_open_anon_pool_channel, ChannelKeys};
+use dreggference_sdk::pq_tab::{
+    ix_claim_pq_tab_ticks, ix_open_pq_tab, pq_tab_chain_id, pq_tab_claim_checkpoints, pq_tab_pda,
+};
 use dreggference_sdk::{
     anon_pool_pda, anon_pool_vault_pda, ix_deposit_anon_pool_leaf,
     ix_deposit_anon_pool_leaf_qsag_1tx, pool_nullifier_pda,
@@ -20,36 +24,30 @@ use dreggference_wire::anon_pool::{
     OpenAnonPoolChannelArgs, PoolAttester, PoolNullifierRecord, PoolOpenClaim, PoolQuorumPolicy,
     PoolVaultState, SparseAnonPoolTree,
 };
-use dreggference_wire::channel::{
-    attest_message, court_width, sha256, ChannelState, DisputeArgs, DisputedReceipt, Projection,
-    ReceiptMmr, ReceiptSource,
-};
-use dreggference_wire::col_dispute::ptq1_block_leaf_hash;
-use dreggference_wire::node_hash;
+use dreggference_wire::channel::{attest_message, sha256, ChannelState, Projection, ReceiptMmr};
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
+use dreggference_wire::tab_escrow::{OpenPqTabArgs, TabEscrow, MAX_CLAIM_STEP_TICKS};
+use dreggference_wire::tab_voucher::{
+    CheckpointedTabPayer, TabTickFrame, TabTickVerifier, TabTickVoucher, TabVoucherError,
+};
 use dsig_field::dcbor::{self, Cbor};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use panzk_passkey::delegation::{PoolDelegationBundle, DEFAULT_STATEMENT_BASE};
 use panzk_passkey::glue_gen::MAX_CDJ_LEN as MAX_ZK_CDJ_LEN;
 use panzk_passkey::zk_passkey::PasskeyProfile;
-use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use solana_instruction::Instruction;
 use thiserror::Error;
 
 use crate::inference::{
-    build_merkle_tree, compute_output_merkle_root, merkle_path_bytes, ptj1_dot_q5,
-    sha256_matrix_node, sha256_parts, stream_mask_digest, InferenceError,
-    StageSettledVerifier, PTJ1_OUTPUT_DOMAIN, PTJ1_ROW_DOMAIN,
+    build_merkle_tree, sha256_matrix_node, sha256_parts, stream_mask_digest, InferenceError,
+    ROW_LEAF_DOMAIN,
 };
 use dark_pouw::stream_reinspire::{
     DirectStreamSketch, KskUpload, StreamLayerParams, StreamMaskPublic, StreamPending,
     StreamResponse,
 };
 
-const GROUP: usize = 128;
-const BLOCK: usize = 28;
-const TILE_BYTES: usize = GROUP * (BLOCK + 1);
 const KEYGATE_TAG_SIGN_CHANNEL_STATE: u64 = 4;
 
 #[derive(Debug, Error)]
@@ -60,8 +58,6 @@ pub enum ChannelSessionError {
     WrongStatement,
     #[error("fee {fee} exceeds the agreed {max}")]
     FeeTooHigh { fee: u64, max: u64 },
-    #[error("row {} failed the Settled check", .0.row)]
-    Unsettled(Box<Evidence>),
     #[error("compact b*-only pre-decrypt check failed on row {row}; challenge /evidence/row")]
     CompactCheckFailed { row: u32 },
     #[error("state signer refused: {0}")]
@@ -70,10 +66,6 @@ pub enum ChannelSessionError {
     AwaitingPayment,
     #[error("acknowledgement does not pay for the outstanding response: {0}")]
     BadAcknowledgement(&'static str),
-    #[error("evidence is malformed: {0}")]
-    BadEvidence(&'static str),
-    #[error("every cell of the row is correct")]
-    NoFalseCell,
     #[error("inference: {0}")]
     Inference(#[from] InferenceError),
 }
@@ -272,8 +264,6 @@ pub struct AttestedResponse {
     pub projection: Projection,
     pub fee: u64,
     pub aux_tag: [u8; 32],
-    pub y_q5: Vec<u64>,
-    pub z_wrap: Vec<i64>,
     pub attestation: [u8; 64],
 }
 
@@ -292,138 +282,8 @@ pub struct CoSigned {
     pub worker_signature: [u8; 64],
 }
 
-/// What a user gives a watcher about a response that failed `Settled`.
-#[derive(Clone, Debug)]
-pub struct Evidence {
-    pub channel: [u8; 32],
-    pub seq: u64,
-    pub receipt: DisputedReceipt,
-    pub manifest: Option<dreggference_wire::channel::ManifestProof>,
-    pub attestation: [u8; 64],
-    pub row: u32,
-    pub row_b: Vec<u8>,
-    pub row_path: Vec<[u8; 32]>,
-    pub row_y: Vec<u64>,
-    pub row_y_path: Vec<[u8; 32]>,
-}
-
-/// JSON-serializable wire encoding of [`Evidence`] for HTTP transport to a Bounty Watcher.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EvidenceWire {
-    pub channel_hex: String,
-    pub seq: u64,
-    pub receipt_args_b64: String,
-    pub attestation_hex: String,
-    pub row: u32,
-    pub row_b_b64: String,
-    pub row_path_hex: Vec<String>,
-    pub row_y: Vec<u64>,
-    pub row_y_path_hex: Vec<String>,
-}
-
-impl Evidence {
-    pub fn to_wire(&self) -> EvidenceWire {
-        let dispute = DisputeArgs {
-            source: ReceiptSource::Attested { seq: self.seq },
-            receipt: self.receipt.clone(),
-            manifest: self.manifest.clone(),
-            h_manifest: None,
-        };
-        EvidenceWire {
-            channel_hex: hex_encode(&self.channel),
-            seq: self.seq,
-            receipt_args_b64: BASE64.encode(dispute.encode()),
-            attestation_hex: hex_encode(&self.attestation),
-            row: self.row,
-            row_b_b64: BASE64.encode(&self.row_b),
-            row_path_hex: self.row_path.iter().map(|h| hex_encode(h)).collect(),
-            row_y: self.row_y.clone(),
-            row_y_path_hex: self.row_y_path.iter().map(|h| hex_encode(h)).collect(),
-        }
-    }
-
-    pub fn from_wire(w: &EvidenceWire) -> Result<Self, ChannelSessionError> {
-        let bad = || ChannelSessionError::BadEvidence("wire decode");
-        let channel = hex_decode_fixed::<32>(&w.channel_hex).map_err(|_| bad())?;
-        let raw_dispute = BASE64.decode(&w.receipt_args_b64).map_err(|_| bad())?;
-        let (&_op, body) = raw_dispute.split_first().ok_or_else(bad)?;
-        let dispute = DisputeArgs::decode(body).ok_or_else(bad)?;
-        let attestation = hex_decode_fixed::<64>(&w.attestation_hex).map_err(|_| bad())?;
-        let row_b = BASE64.decode(&w.row_b_b64).map_err(|_| bad())?;
-        let row_path = w
-            .row_path_hex
-            .iter()
-            .map(|h| hex_decode_fixed::<32>(h))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| bad())?;
-        let row_y_path = w
-            .row_y_path_hex
-            .iter()
-            .map(|h| hex_decode_fixed::<32>(h))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| bad())?;
-        Ok(Self {
-            channel,
-            seq: w.seq,
-            receipt: dispute.receipt,
-            manifest: dispute.manifest,
-            attestation,
-            row: w.row,
-            row_b,
-            row_path,
-            row_y: w.row_y.clone(),
-            row_y_path,
-        })
-    }
-
-    pub fn for_row(
-        channel: [u8; 32],
-        seq: u64,
-        receipt: DisputedReceipt,
-        attestation: [u8; 64],
-        b_i40: &[u8],
-        y_q5: &[u64],
-        row: usize,
-    ) -> Result<Self, ChannelSessionError> {
-        let p = receipt.projection();
-        let (m, n) = (p.m as usize, p.n as usize);
-        if row >= m || n == 0 || !b_i40.len().is_multiple_of(m) || y_q5.len() != m * n {
-            return Err(ChannelSessionError::BadEvidence("shape"));
-        }
-        let width = b_i40.len() / m;
-        let rows: Vec<_> = b_i40
-            .chunks_exact(width)
-            .enumerate()
-            .map(|(i, r)| row_leaf(i as u32, r))
-            .collect();
-        let outputs: Vec<_> = y_q5
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| output_leaf((i / n) as u32, (i % n) as u32, v))
-            .collect();
-        let row_levels = build_merkle_tree(&rows, sha256_matrix_node);
-        let output_levels = build_merkle_tree(&outputs, sha256_matrix_node);
-        let row_path = merkle_path_bytes(&row_levels, row)
-            .chunks_exact(32)
-            .map(|c| c.try_into().expect("32"))
-            .collect();
-        Ok(Self {
-            channel,
-            seq,
-            receipt,
-            manifest: None,
-            attestation,
-            row: row as u32,
-            row_b: b_i40[row * width..(row + 1) * width].to_vec(),
-            row_path,
-            row_y: y_q5[row * n..(row + 1) * n].to_vec(),
-            row_y_path: range_proof(&output_levels, row * n, (row + 1) * n),
-        })
-    }
-}
-
 fn row_leaf(row: u32, bytes: &[u8]) -> [u8; 32] {
-    sha256_parts(&[PTJ1_ROW_DOMAIN, &row.to_le_bytes(), bytes])
+    sha256_parts(&[ROW_LEAF_DOMAIN, &row.to_le_bytes(), bytes])
 }
 
 fn rows_root(b_i40: &[u8], m: usize) -> Option<[u8; 32]> {
@@ -436,79 +296,6 @@ fn rows_root(b_i40: &[u8], m: usize) -> Option<[u8; 32]> {
         .map(|(i, r)| row_leaf(i as u32, r))
         .collect();
     Some(build_merkle_tree(&leaves, sha256_matrix_node).last()?[0])
-}
-
-fn output_leaf(row: u32, col: u32, value: u64) -> [u8; 32] {
-    sha256_parts(&[
-        PTJ1_OUTPUT_DOMAIN,
-        &row.to_le_bytes(),
-        &col.to_le_bytes(),
-        &value.to_le_bytes(),
-    ])
-}
-
-fn tree_depth(leaves: usize) -> usize {
-    leaves.next_power_of_two().trailing_zeros() as usize
-}
-
-fn range_proof(levels: &[Vec<[u8; 32]>], mut lo: usize, mut hi: usize) -> Vec<[u8; 32]> {
-    let mut proof = Vec::new();
-    for level in &levels[..levels.len() - 1] {
-        if lo % 2 == 1 {
-            proof.push(level[lo - 1]);
-        }
-        if hi % 2 == 1 {
-            proof.push(level[hi]);
-        }
-        lo /= 2;
-        hi = hi.div_ceil(2);
-    }
-    proof
-}
-
-struct Range {
-    root: [u8; 32],
-    levels: Vec<(usize, Vec<[u8; 32]>)>,
-}
-
-impl Range {
-    fn close(
-        leaves: Vec<[u8; 32]>,
-        mut lo: usize,
-        depth: usize,
-        proof: &[[u8; 32]],
-    ) -> Option<Self> {
-        let mut nodes = leaves;
-        let mut proof = proof.iter();
-        let mut levels = Vec::with_capacity(depth);
-        for _ in 0..depth {
-            if lo % 2 == 1 {
-                nodes.insert(0, *proof.next()?);
-                lo -= 1;
-            }
-            if nodes.len() % 2 == 1 {
-                nodes.push(*proof.next()?);
-            }
-            let parents = nodes
-                .chunks_exact(2)
-                .map(|p| sha256_matrix_node(&p[0], &p[1]))
-                .collect();
-            levels.push((lo, std::mem::replace(&mut nodes, parents)));
-            lo /= 2;
-        }
-        (proof.next().is_none() && nodes.len() == 1 && lo == 0).then(|| Self {
-            root: nodes[0],
-            levels,
-        })
-    }
-
-    fn path(&self, index: usize) -> Vec<[u8; 32]> {
-        self.levels
-            .iter()
-            .enumerate()
-            .map(|(d, (lo, nodes))| nodes[((index >> d) ^ 1) - lo])
-            .collect()
-    }
 }
 
 /// The paying side of a `DRGCHN01` channel.
@@ -560,81 +347,6 @@ impl<S: StateSigner> UserChannel<S> {
 
     pub fn signer(&self) -> &S {
         &self.signer
-    }
-
-    /// Check worker attestation, commitment roots, and `< 0.2 ms` pre-decrypt `Settled` check
-    /// strictly BEFORE signing payment or decrypting.
-    pub fn accept(
-        &mut self,
-        b_i40: &[u8],
-        verifier: &StageSettledVerifier,
-        response: &AttestedResponse,
-    ) -> Result<Acknowledgement, ChannelSessionError> {
-        let p = &response.projection;
-        let leaf = dreggference_wire::channel::flat_receipt_leaf(
-            sha256,
-            p,
-            response.fee,
-            &response.aux_tag,
-        );
-        let message = attest_message(&self.channel, response.seq, &leaf);
-        verify(&self.worker, &message, &response.attestation)
-            .ok_or(ChannelSessionError::BadAttestation)?;
-        let n = verifier.n_cols;
-        let m = p.m as usize;
-        if response.seq != self.next_seq()
-            || p.model_id != self.model_id
-            || p.n as usize != n
-            || response.y_q5.len() != m * n
-            || rows_root(b_i40, m) != Some(p.prompt_root)
-            || compute_output_merkle_root(&response.y_q5, n) != p.response_root
-        {
-            return Err(ChannelSessionError::WrongStatement);
-        }
-        if response.fee > self.max_fee {
-            return Err(ChannelSessionError::FeeTooHigh {
-                fee: response.fee,
-                max: self.max_fee,
-            });
-        }
-        if let Err(row) = verifier.verify_handoff(b_i40, &response.y_q5, &response.z_wrap, m) {
-            let receipt = DisputedReceipt::Flat {
-                projection: *p,
-                fee: response.fee,
-                aux_tag: response.aux_tag,
-            };
-            return Err(ChannelSessionError::Unsettled(Box::new(Evidence::for_row(
-                self.channel,
-                response.seq,
-                receipt,
-                response.attestation,
-                b_i40,
-                &response.y_q5,
-                row,
-            )?)));
-        }
-        let mut mmr = self.mmr.clone();
-        mmr.push(sha256, &leaf);
-        let state = ChannelState {
-            seq: response.seq,
-            cum_fee: self
-                .last
-                .cum_fee
-                .checked_add(response.fee)
-                .ok_or(ChannelSessionError::WrongStatement)?,
-            settled_mmr_root: mmr.root(sha256),
-            receipt_leaf: leaf,
-        };
-        let user_signature = self
-            .signer
-            .sign_state(&self.channel, &state, response.fee)
-            .map_err(ChannelSessionError::Signer)?;
-        self.mmr = mmr;
-        self.last = state;
-        Ok(Acknowledgement {
-            state,
-            user_signature,
-        })
     }
 
     /// Check worker attestation, `prompt_root`, `y_root`, `mask_digest` and the direct relation
@@ -734,64 +446,6 @@ fn verify(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Option<()> {
         .ok()
 }
 
-/// Domain of the fast-path batch commitment a worker signs.
-pub const BATCH_ATTEST_DOMAIN: &[u8; 17] = b"DRGCHN/BATTEST/v1";
-/// `domain || channel (32) || batch_seq (8) || matrix_idx (4) || cohort_b_root (32) || cohort_y_root (32)`.
-pub const BATCH_ATTEST_MESSAGE_LEN: usize = 17 + 32 + 8 + 4 + 32 + 32;
-
-/// What the worker signs for a whole batch on the fast path.
-pub fn batch_attest_message(
-    channel: &[u8; 32],
-    batch_seq: u64,
-    matrix_idx: u32,
-    cohort_b_root: &[u8; 32],
-    cohort_y_root: &[u8; 32],
-) -> [u8; BATCH_ATTEST_MESSAGE_LEN] {
-    let mut out = [0u8; BATCH_ATTEST_MESSAGE_LEN];
-    out[..17].copy_from_slice(BATCH_ATTEST_DOMAIN);
-    out[17..49].copy_from_slice(channel);
-    out[49..57].copy_from_slice(&batch_seq.to_le_bytes());
-    out[57..61].copy_from_slice(&matrix_idx.to_le_bytes());
-    out[61..93].copy_from_slice(cohort_b_root);
-    out[93..].copy_from_slice(cohort_y_root);
-    out
-}
-
-/// A worker's signed commitment to one batch of steps (the rows of one projection): two 32-byte
-/// roots, no opened rows. The roots are the `prompt_root` and `response_root` of the
-/// [`Projection`] the batch is later disputed under, so an opened row that fails to verify
-/// under them convicts the worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BatchAttest {
-    pub channel: [u8; 32],
-    pub batch_seq: u64,
-    pub matrix_idx: u32,
-    pub cohort_b_root: [u8; 32],
-    pub cohort_y_root: [u8; 32],
-    pub signature: [u8; 64],
-}
-
-impl BatchAttest {
-    pub fn message(&self) -> [u8; BATCH_ATTEST_MESSAGE_LEN] {
-        batch_attest_message(
-            &self.channel,
-            self.batch_seq,
-            self.matrix_idx,
-            &self.cohort_b_root,
-            &self.cohort_y_root,
-        )
-    }
-
-    pub fn verify(&self, worker: &[u8; 32]) -> Result<(), ChannelSessionError> {
-        verify(worker, &self.message(), &self.signature).ok_or(ChannelSessionError::BadAttestation)
-    }
-
-    /// Whether `p` is the projection this batch committed to.
-    pub fn binds(&self, p: &Projection) -> bool {
-        p.prompt_root == self.cohort_b_root && p.response_root == self.cohort_y_root
-    }
-}
-
 /// The serving side of a `DRGCHN01` channel.
 pub struct WorkerChannel {
     channel: [u8; 32],
@@ -832,56 +486,8 @@ impl WorkerChannel {
         &self.mmr
     }
 
-    pub fn attest(
-        &mut self,
-        seq: u64,
-        b_i40: &[u8],
-        y_q5: Vec<u64>,
-        z_wrap: Vec<i64>,
-        n_cols: usize,
-        fee: u64,
-    ) -> Result<AttestedResponse, ChannelSessionError> {
-        self.attest_with_aux(seq, b_i40, y_q5, z_wrap, n_cols, fee, [0; 32])
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn attest_with_aux(
-        &mut self,
-        seq: u64,
-        b_i40: &[u8],
-        y_q5: Vec<u64>,
-        z_wrap: Vec<i64>,
-        n_cols: usize,
-        fee: u64,
-        aux_tag: [u8; 32],
-    ) -> Result<AttestedResponse, ChannelSessionError> {
-        if self.owed.is_some() {
-            return Err(ChannelSessionError::AwaitingPayment);
-        }
-        let (paid_seq, paid_fee) = self.paid.map_or((0, 0), |p| (p.state.seq, p.state.cum_fee));
-        if seq <= paid_seq
-            || paid_fee
-                .checked_add(fee)
-                .is_none_or(|total| total > self.deposit_cap)
-            || n_cols == 0
-            || y_q5.is_empty()
-            || !y_q5.len().is_multiple_of(n_cols)
-        {
-            return Err(ChannelSessionError::WrongStatement);
-        }
-        let m = y_q5.len() / n_cols;
-        let projection = Projection {
-            model_id: self.model_id,
-            m: m as u32,
-            n: n_cols as u32,
-            prompt_root: rows_root(b_i40, m).ok_or(ChannelSessionError::WrongStatement)?,
-            response_root: compute_output_merkle_root(&y_q5, n_cols),
-        };
-        Ok(self.sign_projection(seq, projection, fee, aux_tag, y_q5, z_wrap))
-    }
-
     /// Attest a stream response: the receipt binds the packed query rows to the `y_root` the
-    /// worker committed for `Y = B_in W mod q`. No `Y_q5` or `Z_wrap` is carried.
+    /// worker committed for `Y = B_in W mod q`.
     #[allow(clippy::too_many_arguments)]
     pub fn attest_stream(
         &mut self,
@@ -911,7 +517,7 @@ impl WorkerChannel {
             prompt_root: rows_root(query, resp.rows).ok_or(ChannelSessionError::WrongStatement)?,
             response_root: resp.y_root,
         };
-        Ok(self.sign_projection(seq, projection, fee, aux_tag, Vec::new(), Vec::new()))
+        Ok(self.sign_projection(seq, projection, fee, aux_tag))
     }
 
     fn sign_projection(
@@ -920,8 +526,6 @@ impl WorkerChannel {
         projection: Projection,
         fee: u64,
         aux_tag: [u8; 32],
-        y_q5: Vec<u64>,
-        z_wrap: Vec<i64>,
     ) -> AttestedResponse {
         let leaf =
             dreggference_wire::channel::flat_receipt_leaf(sha256, &projection, fee, &aux_tag);
@@ -935,46 +539,8 @@ impl WorkerChannel {
             projection,
             fee,
             aux_tag,
-            y_q5,
-            z_wrap,
             attestation,
         }
-    }
-
-    /// Commit to a batch with two roots. Nothing is opened and the receipt MMR is untouched; the
-    /// full `attest` for the same rows is produced only if the batch is sampled for audit.
-    pub fn batch_attest(
-        &self,
-        batch_seq: u64,
-        matrix_idx: u32,
-        b_i40: &[u8],
-        y_q5: &[u64],
-        n_cols: usize,
-    ) -> Result<BatchAttest, ChannelSessionError> {
-        if n_cols == 0 || y_q5.is_empty() || !y_q5.len().is_multiple_of(n_cols) {
-            return Err(ChannelSessionError::WrongStatement);
-        }
-        let m = y_q5.len() / n_cols;
-        let cohort_b_root = rows_root(b_i40, m).ok_or(ChannelSessionError::WrongStatement)?;
-        let cohort_y_root = compute_output_merkle_root(y_q5, n_cols);
-        let signature = self
-            .key
-            .sign(&batch_attest_message(
-                &self.channel,
-                batch_seq,
-                matrix_idx,
-                &cohort_b_root,
-                &cohort_y_root,
-            ))
-            .to_bytes();
-        Ok(BatchAttest {
-            channel: self.channel,
-            batch_seq,
-            matrix_idx,
-            cohort_b_root,
-            cohort_y_root,
-            signature,
-        })
     }
 
     pub fn countersign(&mut self, ack: &Acknowledgement) -> Result<CoSigned, ChannelSessionError> {
@@ -1006,156 +572,189 @@ impl WorkerChannel {
     }
 }
 
-/// Everything needed to open and win a `PTJ1` case for one false cell.
-#[derive(Clone, Debug)]
-pub struct Conviction {
-    pub row: u32,
-    pub col: u32,
-    pub claimed: u64,
-    pub actual: u64,
-    pub dispute: DisputeArgs,
-    pub attest_message: Vec<u8>,
-    pub attestation: [u8; 64],
-    pub column_witness: Vec<u8>,
-    pub column_record_len: usize,
-    pub resolve_witness: Vec<u8>,
+// ---------------------------------------------------------------------------
+// Post-quantum `DRGTAB01` Tab settlement
+// ---------------------------------------------------------------------------
+
+/// Errors of the payer / worker `PayWord` `Tab` sessions.
+#[derive(Debug, Error)]
+pub enum PqTabSessionError {
+    #[error("escrow terms rejected: {0:?}")]
+    Terms(dreggference_wire::tab_escrow::TabEscrowError),
+    #[error("tab stream: {0}")]
+    Stream(dreggference_wire::tab_voucher::TabVoucherError),
+    #[error("escrow account is not a DRGTAB01 tab, or its chain_id does not match its terms")]
+    EscrowMismatch,
 }
 
-/// Holds a registered model's `PTQ1_0` tiles for any court width `K in {5120, 6144, 10240, 17408}`.
-#[derive(Clone)]
-pub struct ColumnWatcher {
-    k: usize,
-    n: usize,
-    tiles: Vec<u8>,
-    tree: Vec<Vec<[u8; 32]>>,
+/// Payer side of a `DRGTAB01` escrow: derives the escrow address and `chain_id`, commits the
+/// `PayWord` root in `OPEN_PQ_TAB`, then streams `108 B` ticks to the worker.
+pub struct PqTabPayer {
+    program: Address,
+    tab: Address,
+    stream: CheckpointedTabPayer,
+    open: OpenPqTabArgs,
+    worker: Address,
 }
 
-impl ColumnWatcher {
-    pub fn new(k: u32, n: u32, tiles: Vec<u8>) -> Result<Self, ChannelSessionError> {
-        let (k, n) = (k as usize, n as usize);
-        let bad = ChannelSessionError::BadEvidence;
-        if !court_width(k as u32) || n == 0 || !n.is_multiple_of(GROUP) {
-            return Err(bad("unsupported model shape"));
-        }
-        let columns = n / GROUP;
-        if tiles.len() != k / GROUP * columns * TILE_BYTES {
-            return Err(bad("wrong tile byte length"));
-        }
-        let leaves: Vec<_> = tiles
-            .chunks_exact(TILE_BYTES)
-            .enumerate()
-            .map(|(i, tile)| {
-                let (blocks, scales) = tile.split_at(GROUP * BLOCK);
-                let q: Vec<_> = scales.iter().map(|&v| v as i8).collect();
-                ptq1_block_leaf_hash(i / columns, i % columns, blocks, &q)
-            })
-            .collect();
-        let tree = build_merkle_tree(&leaves, node_hash);
-        Ok(Self { k, n, tiles, tree })
+/// `OPEN_PQ_TAB` terms chosen by the payer (everything except the derived `pay_root`).
+#[derive(Clone, Copy, Debug)]
+pub struct PqTabTerms {
+    pub nonce: [u8; 32],
+    pub allowance_id: [u8; 32],
+    pub max_ticks: u32,
+    pub unit_price: u64,
+    pub expiry_slot: u64,
+    pub claim_grace_slots: u64,
+    pub payer_pq_root: [u8; 32],
+    pub worker_ed448_id: [u8; 32],
+}
+
+impl PqTabPayer {
+    pub fn new(
+        program: Address,
+        payer: &Address,
+        worker: Address,
+        terms: PqTabTerms,
+        pay_seed: [u8; 32],
+    ) -> Result<Self, PqTabSessionError> {
+        let tab = pq_tab_pda(&program, payer, &terms.nonce).0;
+        let chain_id = pq_tab_chain_id(
+            &tab,
+            &terms.allowance_id,
+            &terms.payer_pq_root,
+            &worker,
+            &terms.worker_ed448_id,
+        );
+        let (stream, pay_root) = CheckpointedTabPayer::new(
+            *tab.as_array(),
+            terms.allowance_id,
+            chain_id,
+            terms.max_ticks,
+            pay_seed,
+        )
+        .map_err(PqTabSessionError::Stream)?;
+        let open = OpenPqTabArgs {
+            nonce: terms.nonce,
+            allowance_id: terms.allowance_id,
+            pay_root,
+            max_ticks: terms.max_ticks,
+            unit_price: terms.unit_price,
+            expiry_slot: terms.expiry_slot,
+            claim_grace_slots: terms.claim_grace_slots,
+            payer_pq_root: terms.payer_pq_root,
+            worker_ed448_id: terms.worker_ed448_id,
+        };
+        Ok(Self { program, tab, stream, open, worker })
     }
 
-    pub fn dim_k(&self) -> u32 {
-        self.k as u32
+    /// The escrow PDA, which is also the `PayWord` `tab_id`.
+    pub fn tab(&self) -> Address {
+        self.tab
     }
 
-    pub fn dim_n(&self) -> u32 {
-        self.n as u32
+    pub fn open_args(&self) -> &OpenPqTabArgs {
+        &self.open
     }
 
-    pub fn weight_root(&self) -> [u8; 32] {
-        self.tree.last().expect("root")[0]
+    /// `OPEN_PQ_TAB` signed and funded by `payer`.
+    pub fn open_ix(&self, payer: &Address) -> Instruction {
+        ix_open_pq_tab(&self.program, payer, &self.worker, &self.open)
     }
 
-    /// The packed `PTQ1_0` column `col` (`K / 128` blocks of `28` bytes plus one scale each).
-    pub fn column(&self, col: usize) -> Vec<u8> {
-        let columns = self.n / GROUP;
-        let (bj, c) = (col / GROUP, col % GROUP);
-        let mut out = Vec::with_capacity(self.k / GROUP * (BLOCK + 1));
-        for bl in 0..self.k / GROUP {
-            let tile = &self.tiles[(bl * columns + bj) * TILE_BYTES..][..TILE_BYTES];
-            out.extend_from_slice(&tile[c * BLOCK..(c + 1) * BLOCK]);
-            out.push(tile[GROUP * BLOCK + c]);
-        }
-        out
+    /// Pay one more tick.
+    pub fn next_tick(&mut self) -> Result<TabTickFrame, PqTabSessionError> {
+        self.stream.next_tick().map_err(PqTabSessionError::Stream)
     }
+}
 
-    /// Locate the exact false column `j*` without learning any plaintext prompt bits.
-    pub fn convict(
-        &self,
-        worker: &[u8; 32],
-        evidence: &Evidence,
-    ) -> Result<Conviction, ChannelSessionError> {
-        let bad = ChannelSessionError::BadEvidence;
-        let p = evidence.receipt.projection();
-        let leaf = evidence.receipt.leaf(sha256).ok_or(bad("receipt"))?;
-        let message = attest_message(&evidence.channel, evidence.seq, &leaf);
-        verify(worker, &message, &evidence.attestation)
-            .ok_or(ChannelSessionError::BadAttestation)?;
-        let (m, n, t) = (p.m as usize, self.n, evidence.row as usize);
-        if p.n as usize != n
-            || t >= m
-            || evidence.row_b.len() != 5 * self.k
-            || evidence.row_y.len() != n
-            || evidence.row_path.len() != tree_depth(m)
-        {
-            return Err(bad("shape"));
-        }
-        let mut node = row_leaf(evidence.row, &evidence.row_b);
-        for (d, sibling) in evidence.row_path.iter().enumerate() {
-            node = if (t >> d) & 1 == 0 {
-                sha256_matrix_node(&node, sibling)
-            } else {
-                sha256_matrix_node(sibling, &node)
-            };
-        }
-        if node != p.prompt_root {
-            return Err(bad("row is not under the signed prompt root"));
-        }
-        let leaves = evidence
-            .row_y
-            .iter()
-            .enumerate()
-            .map(|(c, &v)| output_leaf(evidence.row, c as u32, v))
-            .collect();
-        let range = Range::close(leaves, t * n, tree_depth(m * n), &evidence.row_y_path)
-            .filter(|r| r.root == p.response_root)
-            .ok_or(bad("output row is not under the signed response root"))?;
-        let (col, actual) = (0..n)
-            .map(|c| (c, ptj1_dot_q5(&evidence.row_b, &self.column(c))))
-            .find(|&(c, actual)| actual != evidence.row_y[c])
-            .ok_or(ChannelSessionError::NoFalseCell)?;
+/// Worker side of a `DRGTAB01` escrow, pinned to the terms read back from the chain: verifies
+/// streamed ticks and turns its highest voucher into permissionless `CLAIM_PQ_TAB_TICKS`
+/// checkpoints.
+pub struct PqTabWorker {
+    program: Address,
+    tab: Address,
+    worker: Address,
+    chain_id: [u8; 32],
+    settled_tick: u32,
+    verifier: TabTickVerifier,
+}
 
-        let columns = n / GROUP;
-        let depth = self.tree.len() - 1;
-        let mut column_witness = Vec::new();
-        for bl in 0..self.k / GROUP {
-            let index = bl * columns + col / GROUP;
-            column_witness.extend_from_slice(&self.tiles[index * TILE_BYTES..][..TILE_BYTES]);
-            column_witness.extend_from_slice(&merkle_path_bytes(&self.tree, index));
+impl PqTabWorker {
+    /// Pin a verifier to the escrow account bytes at `tab`. Refuses an escrow paying another
+    /// worker, and recomputes `chain_id` from the committed terms.
+    pub fn from_escrow(
+        program: Address,
+        tab: Address,
+        worker: Address,
+        account_data: &[u8],
+    ) -> Result<Self, PqTabSessionError> {
+        let escrow = TabEscrow::unpack(account_data).ok_or(PqTabSessionError::EscrowMismatch)?;
+        let chain_id = pq_tab_chain_id(
+            &tab,
+            &escrow.allowance_id,
+            &escrow.payer_pq_root,
+            &worker,
+            &escrow.worker_ed448_id,
+        );
+        if escrow.worker != *worker.as_array() || escrow.chain_id != chain_id {
+            return Err(PqTabSessionError::EscrowMismatch);
         }
-        let claimed = evidence.row_y[col];
-        let mut resolve_witness = evidence.row_b.clone();
-        resolve_witness.extend_from_slice(&claimed.to_le_bytes());
-        for sibling in evidence.row_path.iter().chain(&range.path(t * n + col)) {
-            resolve_witness.extend_from_slice(sibling);
-        }
-        Ok(Conviction {
-            row: evidence.row,
-            col: col as u32,
-            claimed,
-            actual,
-            dispute: DisputeArgs {
-                source: ReceiptSource::Attested { seq: evidence.seq },
-                receipt: evidence.receipt.clone(),
-                manifest: evidence.manifest.clone(),
-                h_manifest: None,
-            },
-            attest_message: message.to_vec(),
-            attestation: evidence.attestation,
-            column_witness,
-            column_record_len: TILE_BYTES + 32 * depth,
-            resolve_witness,
+        // The verifier's chain starts at the on-chain checkpoint: local tick `k` is absolute tick
+        // `settled_tick + k`, and its root is `last_preimage`.
+        let verifier = TabTickVerifier::new(
+            *tab.as_array(),
+            escrow.allowance_id,
+            chain_id,
+            escrow.last_preimage,
+            escrow.max_ticks - escrow.settled_tick,
+            escrow.unit_price,
+            MAX_CLAIM_STEP_TICKS,
+        )
+        .map_err(PqTabSessionError::Stream)?;
+        Ok(Self {
+            program,
+            tab,
+            worker,
+            chain_id,
+            settled_tick: escrow.settled_tick,
+            verifier,
         })
+    }
+
+    pub fn tab(&self) -> Address {
+        self.tab
+    }
+
+    /// Verify one tick from the payer; returns the ticks newly paid.
+    pub fn verify_tick(&mut self, tick: &TabTickFrame) -> Result<u32, PqTabSessionError> {
+        let local = TabTickFrame {
+            tick: tick
+                .tick
+                .checked_sub(self.settled_tick)
+                .ok_or(PqTabSessionError::Stream(TabVoucherError::StaleOrReplayTick))?,
+            ..*tick
+        };
+        self.verifier.verify_tick(&local).map_err(PqTabSessionError::Stream)
+    }
+
+    /// Highest tick verified so far (absolute, including the on-chain checkpoint).
+    pub fn highest_tick(&self) -> u32 {
+        self.settled_tick + self.verifier.highest_tick()
+    }
+
+    /// `CLAIM_PQ_TAB_TICKS` instructions settling every verified tick above `settled_tick`
+    /// (one per `MAX_CLAIM_STEP_TICKS` steps, in order).
+    pub fn claim_ixs(&self) -> Vec<Instruction> {
+        let local = self.verifier.current_voucher();
+        let voucher = TabTickVoucher {
+            tick: self.settled_tick + local.tick,
+            ..local
+        };
+        pq_tab_claim_checkpoints(&self.chain_id, self.settled_tick, &voucher)
+            .iter()
+            .map(|c| ix_claim_pq_tab_ticks(&self.program, &self.tab, &self.worker, c))
+            .collect()
     }
 }
 
@@ -2111,5 +1710,63 @@ mod tests {
         let sig = signer.sign_state(&channel, &st, 500).unwrap();
         assert!(verify(&pk, &st.message(&channel), &sig).is_some());
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn pq_tab_payer_worker_settle_from_on_chain_terms_and_resume_after_checkpoint() {
+        use dreggference_wire::tab_escrow::{ClaimPqTabArgs, ix as tab_ix};
+        use dreggference_wire::tab_voucher::keccak256_single_block;
+
+        let program = Address::new_from_array([3; 32]);
+        let payer = Address::new_from_array([4; 32]);
+        let worker = Address::new_from_array([5; 32]);
+        let terms = PqTabTerms {
+            nonce: [1; 32],
+            allowance_id: [2; 32],
+            max_ticks: 9_000,
+            unit_price: 10,
+            expiry_slot: 1_000,
+            claim_grace_slots: 300,
+            payer_pq_root: [6; 32],
+            worker_ed448_id: [7; 32],
+        };
+        let mut payer_s = PqTabPayer::new(program, &payer, worker, terms, [8; 32]).unwrap();
+        let (tab, bump) = pq_tab_pda(&program, &payer, &terms.nonce);
+        assert_eq!(payer_s.tab(), tab);
+        assert_eq!(payer_s.open_ix(&payer).data[0], tab_ix::OPEN_PQ_TAB);
+
+        // What OPEN_PQ_TAB writes on chain.
+        let mut escrow =
+            TabEscrow::opened(sha256, tab.as_array(), *payer.as_array(), *worker.as_array(), payer_s.open_args(), bump);
+        let mut data = vec![0u8; TabEscrow::LEN];
+        escrow.pack(&mut data).unwrap();
+
+        // An escrow naming another worker is refused.
+        assert!(PqTabWorker::from_escrow(program, tab, Address::new_from_array([9; 32]), &data).is_err());
+
+        let mut worker_s = PqTabWorker::from_escrow(program, tab, worker, &data).unwrap();
+        for _ in 0..5_000 {
+            worker_s.verify_tick(&payer_s.next_tick().unwrap()).unwrap();
+        }
+        let claims = worker_s.claim_ixs();
+        assert_eq!(claims.len(), 2);
+        let host = |i: &[u8; 104]| keccak256_single_block(i).unwrap();
+        for ix in &claims {
+            let args = ClaimPqTabArgs::decode(&ix.data[1..]).unwrap();
+            escrow.claim(tab.as_array(), &args, host).unwrap();
+        }
+        assert_eq!(escrow.settled_tick, 5_000);
+
+        // A worker restarted from the checkpointed account keeps verifying the same stream.
+        escrow.pack(&mut data).unwrap();
+        let mut resumed = PqTabWorker::from_escrow(program, tab, worker, &data).unwrap();
+        assert!(resumed.claim_ixs().is_empty());
+        let t = payer_s.next_tick().unwrap();
+        assert_eq!(resumed.verify_tick(&t).unwrap(), 1);
+        assert_eq!(resumed.highest_tick(), 5_001);
+        let tail = resumed.claim_ixs();
+        assert_eq!(tail.len(), 1);
+        let args = ClaimPqTabArgs::decode(&tail[0].data[1..]).unwrap();
+        assert_eq!(escrow.claim(tab.as_array(), &args, host), Ok(10));
     }
 }
