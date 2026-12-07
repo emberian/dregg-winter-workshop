@@ -24,8 +24,9 @@ use dsig_field::par;
 
 use super::{BitzParams, COORDS, K_VARS, Public, T_VARS, for_each_rows_mut, g_pow_u64, word_bit};
 use crate::bitz_gkr::{
-    self, DenseOracle, GrandProductProof, LayerProdOracle, ZkGkrMasks, ZkGrandProductProof, ZkLeafClaim, eq1,
-    fold_in_place, mul_skip_one, pair_cubic, pair_cubic_right_one, pair_cubic_sparse,
+    self, DenseOracle, GrandProductProof, LayerProdOracle, ZkGkrMasks, ZkGrandProductProof, ZkLeafClaim, ct_lookup,
+    ct_select, ct_xor_if, eq1, fold_in_place, fold_in_place_ct, mul_skip_one, pair_cubic, pair_cubic_right_one,
+    pair_cubic_right_one_ct, pair_cubic_sparse,
 };
 
 /// Run `f(first_row, a_rows, b_rows)` over paired contiguous slices of `width` entries each in parallel.
@@ -63,6 +64,12 @@ fn floor_log2(x: usize) -> usize {
     (usize::BITS - 1 - x.leading_zeros()) as usize
 }
 
+/// Extract one bit (`0` or `1`) at `bit_idx` from packed little-endian `words`.
+#[inline(always)]
+fn word_bit_u64(words: &[u64], bit_idx: usize) -> u64 {
+    (words[bit_idx / 64] >> (bit_idx % 64)) & 1
+}
+
 /// Extract `bits` (`1`, `2`, or `4`) starting at bit `bit_idx` from packed little-endian `words`.
 #[inline(always)]
 fn word_bits(words: &[u64], bit_idx: usize, bits: usize) -> usize {
@@ -72,15 +79,19 @@ fn word_bits(words: &[u64], bit_idx: usize, bits: usize) -> usize {
 
 /// Product of `1 << t` consecutive data leaves starting at `i0` for `(j, k)` using a precomputed
 /// 4-bit nibble product table `nib[q][0..16]` (`t >= 2`).
+///
+/// When `ZK` is true, executes unconditionally with constant-time 16-entry lookup and multiply.
 #[inline]
-fn data_block_prod(words: &[u64], j_base: usize, i0: usize, t: usize, nib: &[[BinExt; 16]]) -> BinExt {
+fn data_block_prod<const ZK: bool>(words: &[u64], j_base: usize, i0: usize, t: usize, nib: &[[BinExt; 16]]) -> BinExt {
     debug_assert!(t >= 2);
     let q0 = i0 >> 2;
     let count = 1usize << (t - 2);
     let mut acc = BinExt::ONE;
     for dq in 0..count {
         let m = word_bits(words, j_base + ((q0 + dq) << 2), 4);
-        if m != 0 {
+        if ZK {
+            acc *= ct_lookup(&nib[q0 + dq], m);
+        } else if m != 0 {
             acc *= nib[q0 + dq][m];
         }
     }
@@ -196,7 +207,7 @@ impl StreamLut {
     }
 
     #[inline(always)]
-    fn eval_pair(&self, words: &[u64], j_base: usize, q: usize, stride: usize) -> (BinExt, BinExt) {
+    fn eval_pair<const ZK: bool>(&self, words: &[u64], j_base: usize, q: usize, stride: usize) -> (BinExt, BinExt) {
         let mut a = BinExt::ONE;
         let mut b = BinExt::ONE;
         let x0 = q * stride;
@@ -205,11 +216,16 @@ impl StreamLut {
                 for u in 0..stride {
                     let x = x0 + u;
                     let bits = word_bits(words, j_base + 2 * x, 2);
-                    if bits & 1 != 0 {
-                        a ^= wa[x];
-                    }
-                    if bits & 2 != 0 {
-                        b ^= wb[x];
+                    if ZK {
+                        a = ct_xor_if(bits as u64, a, wa[x]);
+                        b = ct_xor_if((bits >> 1) as u64, b, wb[x]);
+                    } else {
+                        if bits & 1 != 0 {
+                            a ^= wa[x];
+                        }
+                        if bits & 2 != 0 {
+                            b ^= wb[x];
+                        }
                     }
                 }
             }
@@ -219,11 +235,16 @@ impl StreamLut {
                     let bits = word_bits(words, j_base + 4 * x, 4);
                     let ba = bits & 3;
                     let bb = bits >> 2;
-                    if ba != 0 {
-                        a ^= la[x][ba];
-                    }
-                    if bb != 0 {
-                        b ^= lb[x][bb];
+                    if ZK {
+                        a ^= ct_lookup(&la[x], ba);
+                        b ^= ct_lookup(&lb[x], bb);
+                    } else {
+                        if ba != 0 {
+                            a ^= la[x][ba];
+                        }
+                        if bb != 0 {
+                            b ^= lb[x][bb];
+                        }
                     }
                 }
             }
@@ -232,11 +253,16 @@ impl StreamLut {
                     let x = x0 + u;
                     let ba = word_bits(words, j_base + 8 * x, 4);
                     let bb = word_bits(words, j_base + 8 * x + 4, 4);
-                    if ba != 0 {
-                        a ^= la[x][ba];
-                    }
-                    if bb != 0 {
-                        b ^= lb[x][bb];
+                    if ZK {
+                        a ^= ct_lookup(&la[x], ba);
+                        b ^= ct_lookup(&lb[x], bb);
+                    } else {
+                        if ba != 0 {
+                            a ^= la[x][ba];
+                        }
+                        if bb != 0 {
+                            b ^= lb[x][bb];
+                        }
                     }
                 }
             }
@@ -244,13 +270,18 @@ impl StreamLut {
                 let t = *t;
                 for (u, &er) in eq_r.iter().enumerate() {
                     let x = x0 + u;
-                    let pa = data_block_prod(words, j_base, (2 * x) << t, t, nib);
-                    let pb = data_block_prod(words, j_base, (2 * x + 1) << t, t, nib);
-                    if pa != BinExt::ONE {
+                    let pa = data_block_prod::<ZK>(words, j_base, (2 * x) << t, t, nib);
+                    let pb = data_block_prod::<ZK>(words, j_base, (2 * x + 1) << t, t, nib);
+                    if ZK {
                         a ^= er * (pa ^ BinExt::ONE);
-                    }
-                    if pb != BinExt::ONE {
                         b ^= er * (pb ^ BinExt::ONE);
+                    } else {
+                        if pa != BinExt::ONE {
+                            a ^= er * (pa ^ BinExt::ONE);
+                        }
+                        if pb != BinExt::ONE {
+                            b ^= er * (pb ^ BinExt::ONE);
+                        }
                     }
                 }
             }
@@ -289,7 +320,7 @@ fn hat_b1_pair_vars(kb: usize, prod_vars: usize, m: usize) -> usize {
 }
 
 /// Build the `blind = 1` active `(mask_a, mask_b)` pair slices for layer `m >= 2`.
-fn build_hat_mask_pairs(
+fn build_hat_mask_pairs<const ZK: bool>(
     params: &BitzParams,
     public: &Public,
     mwords: &[u64],
@@ -308,7 +339,9 @@ fn build_hat_mask_pairs(
         let mut acc = BinExt::ONE;
         let base = (k << T_VARS) + (j << (T_VARS + K_VARS));
         for i in start..hi {
-            if word_bit(mwords, base + i) {
+            if ZK {
+                acc *= ct_select(word_bit_u64(mwords, base + i), public.sigma_g[i], BinExt::ONE);
+            } else if word_bit(mwords, base + i) {
                 acc *= public.sigma_g[i];
             }
         }
@@ -328,7 +361,7 @@ fn build_hat_mask_pairs(
 }
 
 /// Build cached compact layers `V_1 ..= V_{m_small}` for `hat_gkr`.
-fn build_hat_small_layers(
+fn build_hat_small_layers<const ZK: bool>(
     params: &BitzParams,
     public: &Public,
     words: &[u64],
@@ -351,7 +384,7 @@ fn build_hat_small_layers(
                     let j_base = l1 * (first_j + dj);
                     let dst = &mut j_chunk[k * entries..(k + 1) * entries];
                     for (q, slot) in dst.iter_mut().enumerate() {
-                        *slot = data_block_prod(words, j_base, q << t, t, &nib);
+                        *slot = data_block_prod::<ZK>(words, j_base, q << t, t, &nib);
                     }
                 }
             });
@@ -366,7 +399,9 @@ fn build_hat_small_layers(
                     let mut acc = BinExt::ONE;
                     for di in 0..(1usize << t) {
                         let i = (q << t) + di;
-                        if word_bit(words, j_base + i) {
+                        if ZK {
+                            acc *= ct_select(word_bit_u64(words, j_base + i), public.g_u1[COORDS * i + k], BinExt::ONE);
+                        } else if word_bit(words, j_base + i) {
                             acc *= public.g_u1[COORDS * i + k];
                         }
                     }
@@ -389,7 +424,9 @@ fn build_hat_small_layers(
                 let end = ((q + 1) << t).min(kb);
                 let mut acc = BinExt::ONE;
                 for i in start..end {
-                    if word_bit(mwords, base + i) {
+                    if ZK {
+                        acc *= ct_select(word_bit_u64(mwords, base + i), public.sigma_g[i], BinExt::ONE);
+                    } else if word_bit(mwords, base + i) {
                         acc *= public.sigma_g[i];
                     }
                 }
@@ -408,17 +445,25 @@ fn build_hat_small_layers(
         let next_data = par::map_range(kj_count * next_entries, 1 << 11, |idx| {
             let (kj, q) = (idx / next_entries, idx % next_entries);
             let base = kj * cur_entries + 2 * q;
-            mul_skip_one(cur.data[base], cur.data[base + 1])
+            if ZK {
+                cur.data[base] * cur.data[base + 1]
+            } else {
+                mul_skip_one(cur.data[base], cur.data[base + 1])
+            }
         });
         let next_b1 = (cur.active_b1 / 2).max(1);
         let next_mask = if cur.active_b1 == 1 {
-            // Multiplying `[x, 1]` gives `x`.
+            // Structural padding (`active_b1` depends only on public `kb`): multiplying `[x, 1]` gives `x`.
             cur.mask.clone()
         } else {
             par::map_range(kj_count * next_b1, 1 << 11, |idx| {
                 let (kj, q) = (idx / next_b1, idx % next_b1);
                 let base = kj * cur.active_b1 + 2 * q;
-                mul_skip_one(cur.mask[base], cur.mask[base + 1])
+                if ZK {
+                    cur.mask[base] * cur.mask[base + 1]
+                } else {
+                    mul_skip_one(cur.mask[base], cur.mask[base + 1])
+                }
             })
         };
         rev_layers.push(HatSmallLayer { data: next_data, mask: next_mask, active_b1: next_b1 });
@@ -457,12 +502,12 @@ enum HatOracleState<'a> {
     Dense(DenseOracle),
 }
 
-struct HatLayerOracle<'a> {
+struct HatLayerOracle<'a, const ZK: bool> {
     vars: usize,
     state: HatOracleState<'a>,
 }
 
-impl<'a> HatLayerOracle<'a> {
+impl<'a, const ZK: bool> HatLayerOracle<'a, ZK> {
     /// Layer `m == 1`: `vars = K_VARS + l2_vars`, `A = data`, `B = mask` (both 1 entry per `(j, k)`).
     fn layer1(params: &BitzParams, layer: HatSmallLayer, point: &[BinExt]) -> Self {
         let l2 = params.l2();
@@ -477,7 +522,8 @@ impl<'a> HatLayerOracle<'a> {
                 b[dst] = layer.mask[src];
             }
         }
-        Self { vars: point.len(), state: HatOracleState::Dense(DenseOracle::new(eq_table(point), a, b)) }
+        let dense = if ZK { DenseOracle::new_ct(eq_table(point), a, b) } else { DenseOracle::new(eq_table(point), a, b) };
+        Self { vars: point.len(), state: HatOracleState::Dense(dense) }
     }
 
     /// Build dense `(blind, k, j)` oracle once all `n_lo` low product variables are bound.
@@ -513,7 +559,7 @@ impl<'a> HatLayerOracle<'a> {
                 }
             }
         }
-        DenseOracle::new(e, a, b)
+        if ZK { DenseOracle::new_ct(e, a, b) } else { DenseOracle::new(e, a, b) }
     }
 
     /// Layer `2 <= m <= m_small` from a cached [`HatSmallLayer`].
@@ -609,7 +655,7 @@ impl<'a> HatLayerOracle<'a> {
         let n_lo = m - 2;
         let split_s = m - m_small;
         debug_assert!(split_s >= 1 && split_s <= n_lo);
-        let (mask_a, mask_b, b1_pair_vars) = build_hat_mask_pairs(params, public, mwords, prod_vars, m);
+        let (mask_a, mask_b, b1_pair_vars) = build_hat_mask_pairs::<ZK>(params, public, mwords, prod_vars, m);
         let z_blind = point[n_lo];
         let eq_blind = [BinExt::ONE ^ z_blind, z_blind];
         let eq_k = eq_table(&point[n_lo + 1..n_lo + 1 + K_VARS]);
@@ -642,9 +688,9 @@ impl<'a> HatLayerOracle<'a> {
     }
 }
 
-/// Fold a slice of `kj_count` contiguous rows of length `rem` in-place to length `rem / 2`,
-/// skipping multiplications when `lo == hi`.
-fn fold_rows_in_place(buf: &mut Vec<BinExt>, kj_count: usize, rem: usize, r: BinExt) {
+/// Fold a slice of `kj_count` contiguous rows of length `rem` in-place to length `rem / 2`.
+/// When `ZK` is true, executes `lo ^ (r * diff)` unconditionally without branching on `lo == hi`.
+fn fold_rows_in_place<const ZK: bool>(buf: &mut Vec<BinExt>, kj_count: usize, rem: usize, r: BinExt) {
     let next_rem = rem / 2;
     if kj_count * next_rem <= (1 << 13) {
         let mut dst = 0usize;
@@ -653,7 +699,7 @@ fn fold_rows_in_place(buf: &mut Vec<BinExt>, kj_count: usize, rem: usize, r: Bin
             for y in 0..next_rem {
                 let lo = buf[base + 2 * y];
                 let diff = lo ^ buf[base + 2 * y + 1];
-                buf[dst] = if diff == BinExt::ZERO { lo } else { lo ^ (r * diff) };
+                buf[dst] = if ZK || diff != BinExt::ZERO { lo ^ (r * diff) } else { lo };
                 dst += 1;
             }
         }
@@ -664,13 +710,13 @@ fn fold_rows_in_place(buf: &mut Vec<BinExt>, kj_count: usize, rem: usize, r: Bin
             let base = kj * rem + 2 * y;
             let lo = buf[base];
             let diff = lo ^ buf[base + 1];
-            if diff == BinExt::ZERO { lo } else { lo ^ (r * diff) }
+            if ZK || diff != BinExt::ZERO { lo ^ (r * diff) } else { lo }
         });
         *buf = next;
     }
 }
 
-impl LayerProdOracle for HatLayerOracle<'_> {
+impl<const ZK: bool> LayerProdOracle for HatLayerOracle<'_, ZK> {
     fn vars(&self) -> usize {
         self.vars
     }
@@ -751,7 +797,11 @@ impl LayerProdOracle for HatLayerOracle<'_> {
                         |mut local, kj| {
                             let (j, k) = (kj / COORDS, kj % COORDS);
                             let w = eq_blind[1] * eq_k[k] * eq_j[j];
-                            let p = pair_cubic_right_one(e0_0, e1_0, mask_a[kj], mask_b[kj]);
+                            let p = if ZK {
+                                pair_cubic_right_one_ct(e0_0, e1_0, mask_a[kj], mask_b[kj])
+                            } else {
+                                pair_cubic_right_one(e0_0, e1_0, mask_a[kj], mask_b[kj])
+                            };
                             for i in 0..4 {
                                 local[i] ^= w * p[i];
                             }
@@ -820,8 +870,8 @@ impl LayerProdOracle for HatLayerOracle<'_> {
                                     let j_base = l1 * j;
                                     let mut sub = [BinExt::ZERO; 4];
                                     for y in 0..half {
-                                        let (a0, b0) = lut.eval_pair(words, j_base, 2 * y, stride);
-                                        let (a1, b1) = lut.eval_pair(words, j_base, 2 * y + 1, stride);
+                                        let (a0, b0) = lut.eval_pair::<ZK>(words, j_base, 2 * y, stride);
+                                        let (a1, b1) = lut.eval_pair::<ZK>(words, j_base, 2 * y + 1, stride);
                                         let p = pair_cubic(eq_lo[2 * y], eq_lo[2 * y + 1], a0, a1, b0, b1);
                                         for i in 0..4 {
                                             sub[i] ^= p[i];
@@ -878,13 +928,17 @@ impl LayerProdOracle for HatLayerOracle<'_> {
                 let (l1, l2) = (params.l1(), params.l2());
                 let kj_count = l2 * COORDS;
                 *eq_prefix *= eq1(point[*s], r);
-                fold_in_place(eq_lo, r);
+                if ZK {
+                    fold_in_place_ct(eq_lo, r);
+                } else {
+                    fold_in_place(eq_lo, r);
+                }
 
                 // Fold `blind = 1`.
                 if *s < *b1_pair_vars {
                     let rem_b1 = 1usize << (*b1_pair_vars - *s);
-                    fold_rows_in_place(mask_a, kj_count, rem_b1, r);
-                    fold_rows_in_place(mask_b, kj_count, rem_b1, r);
+                    fold_rows_in_place::<ZK>(mask_a, kj_count, rem_b1, r);
+                    fold_rows_in_place::<ZK>(mask_b, kj_count, rem_b1, r);
                 } else {
                     for slot in mask_a.iter_mut() {
                         *slot ^= r * (*slot ^ BinExt::ONE);
@@ -898,8 +952,8 @@ impl LayerProdOracle for HatLayerOracle<'_> {
                 let mut materialize_from: Option<Vec<BinExt>> = None;
                 match data {
                     HatDataMode::Materialized { a, b, pairs } => {
-                        fold_rows_in_place(a, kj_count, *pairs, r);
-                        fold_rows_in_place(b, kj_count, *pairs, r);
+                        fold_rows_in_place::<ZK>(a, kj_count, *pairs, r);
+                        fold_rows_in_place::<ZK>(b, kj_count, *pairs, r);
                         *pairs /= 2;
                     }
                     HatDataMode::Streaming { r_bound, split_s } => {
@@ -928,7 +982,7 @@ impl LayerProdOracle for HatLayerOracle<'_> {
                                 let ra = &mut ja[k * next_pairs..(k + 1) * next_pairs];
                                 let rb = &mut jb[k * next_pairs..(k + 1) * next_pairs];
                                 for q in 0..next_pairs {
-                                    let (va, vb) = lut.eval_pair(words, j_base, q, stride);
+                                    let (va, vb) = lut.eval_pair::<ZK>(words, j_base, q, stride);
                                     ra[q] = va;
                                     rb[q] = vb;
                                 }
@@ -988,14 +1042,14 @@ pub(super) fn prove_hat_gkr_plain_with_cap(
     let hat_prod_vars = params.l1_vars + 1;
     let hat_batch_vars = K_VARS + params.l2_vars;
     let m_small = hat_m_small(params, max_small_elems);
-    let mut small_layers = build_hat_small_layers(params, public, words, mwords, m_small);
+    let mut small_layers = build_hat_small_layers::<false>(params, public, words, mwords, m_small);
     bitz_gkr::prove_plain_from_layers(claimed, hat_batch_vars, hat_prod_vars, b"bitz/hat-gkr", t, |m, point| {
         if m == 1 {
-            HatLayerOracle::layer1(params, small_layers.pop().expect("layer 1"), point)
+            HatLayerOracle::<false>::layer1(params, small_layers.pop().expect("layer 1"), point)
         } else if m <= m_small {
-            HatLayerOracle::from_small(params, public, words, m, small_layers.pop().expect("small layer"), point)
+            HatLayerOracle::<false>::from_small(params, public, words, m, small_layers.pop().expect("small layer"), point)
         } else {
-            HatLayerOracle::streaming(params, public, words, mwords, m, m_small, point)
+            HatLayerOracle::<false>::streaming(params, public, words, mwords, m, m_small, point)
         }
     })
 }
@@ -1014,14 +1068,14 @@ pub(super) fn prove_hat_gkr_zk_with_cap(
     let hat_prod_vars = params.l1_vars + 1;
     let hat_batch_vars = K_VARS + params.l2_vars;
     let m_small = hat_m_small(params, max_small_elems);
-    let mut small_layers = build_hat_small_layers(params, public, words, mwords, m_small);
+    let mut small_layers = build_hat_small_layers::<true>(params, public, words, mwords, m_small);
     bitz_gkr::prove_zk_from_layers(claimed, hat_batch_vars, hat_prod_vars, masks, b"bitz/hat-gkr", t, |m, point| {
         if m == 1 {
-            HatLayerOracle::layer1(params, small_layers.pop().expect("layer 1"), point)
+            HatLayerOracle::<true>::layer1(params, small_layers.pop().expect("layer 1"), point)
         } else if m <= m_small {
-            HatLayerOracle::from_small(params, public, words, m, small_layers.pop().expect("small layer"), point)
+            HatLayerOracle::<true>::from_small(params, public, words, m, small_layers.pop().expect("small layer"), point)
         } else {
-            HatLayerOracle::streaming(params, public, words, mwords, m, m_small, point)
+            HatLayerOracle::<true>::streaming(params, public, words, mwords, m, m_small, point)
         }
     })
 }
@@ -1082,7 +1136,7 @@ fn corr_active_block_kj(params: &BitzParams, c: usize, blk_idx: usize) -> (usize
 /// `Some(active_len)` (`kb` for `k < 5`, `ke` for `eps_slot(c)`), or `None` if identically `ONE`.
 /// Entries `out[active_len..256]` are implicitly `BinExt::ONE` and untouched.
 #[inline]
-fn fill_corr_block_active(
+fn fill_corr_block_active<const ZK: bool>(
     params: &BitzParams,
     g_m: &[BinExt],
     sigma_gp: &[BinExt],
@@ -1096,13 +1150,25 @@ fn fill_corr_block_active(
     if k < COORDS {
         let mut y = g_m[(c * params.l2() + j) * COORDS + k];
         for (tt, slot) in out[..params.kb].iter_mut().enumerate() {
-            *slot = if word_bit(mwords, base + tt) { y } else { BinExt::ONE };
+            *slot = if ZK {
+                ct_select(word_bit_u64(mwords, base + tt), y, BinExt::ONE)
+            } else if word_bit(mwords, base + tt) {
+                y
+            } else {
+                BinExt::ONE
+            };
             y = y.square();
         }
         Some(params.kb)
     } else if params.eps_slot(c) == (k, j) {
         for (tt, slot) in out[..params.ke].iter_mut().enumerate() {
-            *slot = if word_bit(mwords, base + tt) { sigma_gp[tt] } else { BinExt::ONE };
+            *slot = if ZK {
+                ct_select(word_bit_u64(mwords, base + tt), sigma_gp[tt], BinExt::ONE)
+            } else if word_bit(mwords, base + tt) {
+                sigma_gp[tt]
+            } else {
+                BinExt::ONE
+            };
         }
         Some(params.ke)
     } else {
@@ -1118,7 +1184,7 @@ enum CorrSmallLayer {
 }
 
 /// Build cached compact layers `V_1 ..= V_{m_small}` for `correction_gkr` (`c < COORDS` only).
-fn build_corr_small_layers(
+fn build_corr_small_layers<const ZK: bool>(
     params: &BitzParams,
     g_m: &[BinExt],
     sigma_gp: &[BinExt],
@@ -1150,7 +1216,9 @@ fn build_corr_small_layers(
                         let end = (start + group).min(params.kb);
                         let mut acc = BinExt::ONE;
                         for tt in start..end {
-                            if word_bit(mwords, base + tt) {
+                            if ZK {
+                                acc *= ct_select(word_bit_u64(mwords, base + tt), y, BinExt::ONE);
+                            } else if word_bit(mwords, base + tt) {
                                 acc = mul_skip_one(acc, y);
                             }
                             y = y.square();
@@ -1164,7 +1232,9 @@ fn build_corr_small_layers(
                         let end = (start + group).min(params.ke);
                         let mut acc = BinExt::ONE;
                         for tt in start..end {
-                            if word_bit(mwords, base + tt) {
+                            if ZK {
+                                acc *= ct_select(word_bit_u64(mwords, base + tt), sigma_gp[tt], BinExt::ONE);
+                            } else if word_bit(mwords, base + tt) {
                                 acc = mul_skip_one(acc, sigma_gp[tt]);
                             }
                         }
@@ -1185,7 +1255,7 @@ fn build_corr_small_layers(
                     let next_data = par::map_range(COORDS * active_blocks * next_pb, 1 << 11, |idx| {
                         let (row, q) = (idx / next_pb, idx % next_pb);
                         let base = row * cur_pb + 2 * q;
-                        mul_skip_one(cur[base], cur[base + 1])
+                        if ZK { cur[base] * cur[base + 1] } else { mul_skip_one(cur[base], cur[base + 1]) }
                     });
                     CorrSmallLayer::ActiveBlocks { data: next_data, per_block: next_pb }
                 } else {
@@ -1197,7 +1267,8 @@ fn build_corr_small_layers(
                         for ab in 0..active_blocks {
                             let (k, j) = corr_active_block_kj(params, c, ab);
                             let base = (c * active_blocks + ab) * 2;
-                            dst_c[k + (j << K_VARS)] = mul_skip_one(cur[base], cur[base + 1]);
+                            dst_c[k + (j << K_VARS)] =
+                                if ZK { cur[base] * cur[base + 1] } else { mul_skip_one(cur[base], cur[base + 1]) };
                         }
                     }
                     CorrSmallLayer::Flat { data: flat }
@@ -1209,7 +1280,7 @@ fn build_corr_small_layers(
                 let next_data = par::map_range(COORDS * next_e, 1 << 11, |idx| {
                     let (c, q) = (idx / next_e, idx % next_e);
                     let base = c * cur_e + 2 * q;
-                    mul_skip_one(cur[base], cur[base + 1])
+                    if ZK { cur[base] * cur[base + 1] } else { mul_skip_one(cur[base], cur[base + 1]) }
                 });
                 CorrSmallLayer::Flat { data: next_data }
             }
@@ -1248,12 +1319,12 @@ enum CorrOracleState<'a> {
     Dense(DenseOracle),
 }
 
-struct CorrLayerOracle<'a> {
+struct CorrLayerOracle<'a, const ZK: bool> {
     vars: usize,
     state: CorrOracleState<'a>,
 }
 
-impl<'a> CorrLayerOracle<'a> {
+impl<'a, const ZK: bool> CorrLayerOracle<'a, ZK> {
     fn finish_to_dense(eq_prefix: BinExt, eq_c: &[BinExt], a_c: &[BinExt], b_c: &[BinExt]) -> DenseOracle {
         let mut e = vec![BinExt::ZERO; 1 << K_VARS];
         let mut a = vec![BinExt::ONE; 1 << K_VARS];
@@ -1265,7 +1336,7 @@ impl<'a> CorrLayerOracle<'a> {
                 b[c] = b_c[c];
             }
         }
-        DenseOracle::new(e, a, b)
+        if ZK { DenseOracle::new_ct(e, a, b) } else { DenseOracle::new(e, a, b) }
     }
 
     /// Expand `COORDS * (COORDS * l2 + 1)` active-block scalars into the tiny `COORDS * 8 * l2`
@@ -1449,10 +1520,12 @@ impl<'a> CorrLayerOracle<'a> {
 
 /// Halve the active prefix `buf[..active_len]` `t_halve` times in-place (treating `>= active_len`
 /// as implicit `BinExt::ONE`) and fold `(a, b)` pairs across `eq_r` (`stride = eq_r.len()`) into
-/// `out_a`, `out_b` (`len / (2 * stride)`), skipping all `ONE` leaves and returning `active_out`
-/// (entries `>= active_out` are `BinExt::ONE`).
+/// `out_a`, `out_b` (`len / (2 * stride)`), returning `active_out` (entries `>= active_out` are
+/// structurally `BinExt::ONE`, depending only on public `kb`/`ke`).
+///
+/// When `ZK` is true, every entry in `0..cur_act` executes `BinExt` arithmetic unconditionally.
 #[inline]
-fn halve_and_fold_corr_block(
+fn halve_and_fold_corr_block<const ZK: bool>(
     buf: &mut [BinExt; 256],
     active_len: usize,
     t_halve: usize,
@@ -1465,7 +1538,7 @@ fn halve_and_fold_corr_block(
         let next_act = cur_act.div_ceil(2);
         for i in 0..next_act {
             let hi = if 2 * i + 1 < cur_act { buf[2 * i + 1] } else { BinExt::ONE };
-            buf[i] = mul_skip_one(buf[2 * i], hi);
+            buf[i] = if ZK { buf[2 * i] * hi } else { mul_skip_one(buf[2 * i], hi) };
         }
         cur_act = next_act;
     }
@@ -1483,13 +1556,13 @@ fn halve_and_fold_corr_block(
                 break;
             }
             let x0 = buf[idx0];
-            if x0 != BinExt::ONE {
+            if ZK || x0 != BinExt::ONE {
                 va ^= er * (x0 ^ BinExt::ONE);
             }
             let idx1 = idx0 + 1;
             if idx1 < cur_act {
                 let x1 = buf[idx1];
-                if x1 != BinExt::ONE {
+                if ZK || x1 != BinExt::ONE {
                     vb ^= er * (x1 ^ BinExt::ONE);
                 }
             }
@@ -1504,7 +1577,7 @@ fn halve_and_fold_corr_block(
     active_out
 }
 
-impl LayerProdOracle for CorrLayerOracle<'_> {
+impl<const ZK: bool> LayerProdOracle for CorrLayerOracle<'_, ZK> {
     fn vars(&self) -> usize {
         self.vars
     }
@@ -1558,14 +1631,25 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                                     let db = &b[row..row + pb];
                                     let mut sub = [BinExt::ZERO; 4];
                                     for y in 0..half_block {
-                                        let p = pair_cubic_sparse(
-                                            eq_t[2 * y],
-                                            eq_t[2 * y + 1],
-                                            da[2 * y],
-                                            da[2 * y + 1],
-                                            db[2 * y],
-                                            db[2 * y + 1],
-                                        );
+                                        let p = if ZK {
+                                            pair_cubic(
+                                                eq_t[2 * y],
+                                                eq_t[2 * y + 1],
+                                                da[2 * y],
+                                                da[2 * y + 1],
+                                                db[2 * y],
+                                                db[2 * y + 1],
+                                            )
+                                        } else {
+                                            pair_cubic_sparse(
+                                                eq_t[2 * y],
+                                                eq_t[2 * y + 1],
+                                                da[2 * y],
+                                                da[2 * y + 1],
+                                                db[2 * y],
+                                                db[2 * y + 1],
+                                            )
+                                        };
                                         for i in 0..4 {
                                             sub[i] ^= p[i];
                                         }
@@ -1600,14 +1684,25 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                                 1 << 11,
                                 || [BinExt::ZERO; 4],
                                 |mut local, y| {
-                                    let p = pair_cubic_sparse(
-                                        eq_lo[2 * y],
-                                        eq_lo[2 * y + 1],
-                                        da[2 * y],
-                                        da[2 * y + 1],
-                                        db[2 * y],
-                                        db[2 * y + 1],
-                                    );
+                                    let p = if ZK {
+                                        pair_cubic(
+                                            eq_lo[2 * y],
+                                            eq_lo[2 * y + 1],
+                                            da[2 * y],
+                                            da[2 * y + 1],
+                                            db[2 * y],
+                                            db[2 * y + 1],
+                                        )
+                                    } else {
+                                        pair_cubic_sparse(
+                                            eq_lo[2 * y],
+                                            eq_lo[2 * y + 1],
+                                            da[2 * y],
+                                            da[2 * y + 1],
+                                            db[2 * y],
+                                            db[2 * y + 1],
+                                        )
+                                    };
                                     for i in 0..4 {
                                         local[i] ^= p[i];
                                     }
@@ -1648,11 +1743,12 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                                     let (k, j) = corr_active_block_kj(params, c, ab);
                                     let w_blk = eq_k[k] * eq_j[j];
                                     let mut buf = [BinExt::ONE; 256];
-                                    let active_len = fill_corr_block_active(params, g_m, sigma_gp, mwords, c, k, j, &mut buf)
-                                        .expect("active block");
+                                    let active_len =
+                                        fill_corr_block_active::<ZK>(params, g_m, sigma_gp, mwords, c, k, j, &mut buf)
+                                            .expect("active block");
                                     let mut fa = [BinExt::ONE; 128];
                                     let mut fb = [BinExt::ONE; 128];
-                                    let active_out = halve_and_fold_corr_block(
+                                    let active_out = halve_and_fold_corr_block::<ZK>(
                                         &mut buf,
                                         active_len,
                                         *t_halve,
@@ -1663,14 +1759,25 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                                     let active_half = active_out.div_ceil(2).min(half_block);
                                     let mut sub = [tail_e0[active_half], tail_e1[active_half], BinExt::ZERO, BinExt::ZERO];
                                     for y in 0..active_half {
-                                        let p = pair_cubic_sparse(
-                                            eq_t[2 * y],
-                                            eq_t[2 * y + 1],
-                                            fa[2 * y],
-                                            fa[2 * y + 1],
-                                            fb[2 * y],
-                                            fb[2 * y + 1],
-                                        );
+                                        let p = if ZK {
+                                            pair_cubic(
+                                                eq_t[2 * y],
+                                                eq_t[2 * y + 1],
+                                                fa[2 * y],
+                                                fa[2 * y + 1],
+                                                fb[2 * y],
+                                                fb[2 * y + 1],
+                                            )
+                                        } else {
+                                            pair_cubic_sparse(
+                                                eq_t[2 * y],
+                                                eq_t[2 * y + 1],
+                                                fa[2 * y],
+                                                fa[2 * y + 1],
+                                                fb[2 * y],
+                                                fb[2 * y + 1],
+                                            )
+                                        };
                                         for i in 0..4 {
                                             sub[i] ^= p[i];
                                         }
@@ -1729,17 +1836,21 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                 let mut expand_active = false;
                 match data {
                     CorrDataMode::ActiveBlocks { a, b, per_block } => {
-                        fold_rows_in_place(a, COORDS * active_blocks, *per_block, r);
-                        fold_rows_in_place(b, COORDS * active_blocks, *per_block, r);
+                        fold_rows_in_place::<ZK>(a, COORDS * active_blocks, *per_block, r);
+                        fold_rows_in_place::<ZK>(b, COORDS * active_blocks, *per_block, r);
                         *per_block /= 2;
                         if *per_block == 1 {
                             expand_active = true;
                         }
                     }
                     CorrDataMode::Materialized { a, b, pairs } => {
-                        fold_in_place(eq_lo, r);
-                        fold_rows_in_place(a, COORDS, *pairs, r);
-                        fold_rows_in_place(b, COORDS, *pairs, r);
+                        if ZK {
+                            fold_in_place_ct(eq_lo, r);
+                        } else {
+                            fold_in_place(eq_lo, r);
+                        }
+                        fold_rows_in_place::<ZK>(a, COORDS, *pairs, r);
+                        fold_rows_in_place::<ZK>(b, COORDS, *pairs, r);
                         *pairs /= 2;
                     }
                     CorrDataMode::Streaming { r_bound, split_s } => {
@@ -1776,9 +1887,10 @@ impl LayerProdOracle for CorrLayerOracle<'_> {
                             let mut buf = [BinExt::ONE; 256];
                             for (dab, (ra, rb)) in pa.chunks_exact_mut(per_block).zip(pb.chunks_exact_mut(per_block)).enumerate() {
                                 let (k, j) = corr_active_block_kj(params, c, first_ab + dab);
-                                let active_len = fill_corr_block_active(params, g_m, sigma_gp, mwords, c, k, j, &mut buf)
-                                    .expect("active block");
-                                halve_and_fold_corr_block(&mut buf, active_len, *t_halve, &eq_r, ra, rb);
+                                let active_len =
+                                    fill_corr_block_active::<ZK>(params, g_m, sigma_gp, mwords, c, k, j, &mut buf)
+                                        .expect("active block");
+                                halve_and_fold_corr_block::<ZK>(&mut buf, active_len, *t_halve, &eq_r, ra, rb);
                             }
                         });
                     }
@@ -1848,12 +1960,20 @@ pub(super) fn prove_corr_gkr_plain_with_cap(
 ) -> (Vec<BinExt>, GrandProductProof, (Vec<BinExt>, BinExt)) {
     let mvars = params.mask_vars();
     let m_small = corr_m_small(params, max_small_elems);
-    let mut small_layers = build_corr_small_layers(params, g_m, sigma_gp, mwords, m_small);
+    let mut small_layers = build_corr_small_layers::<false>(params, g_m, sigma_gp, mwords, m_small);
     bitz_gkr::prove_plain_from_layers(claimed, K_VARS, mvars, b"bitz/correction-gkr", t, |m, point| {
         if m <= m_small {
-            CorrLayerOracle::from_small(params, g_m, sigma_gp, mwords, m, small_layers.pop().expect("small layer"), point)
+            CorrLayerOracle::<false>::from_small(
+                params,
+                g_m,
+                sigma_gp,
+                mwords,
+                m,
+                small_layers.pop().expect("small layer"),
+                point,
+            )
         } else {
-            CorrLayerOracle::streaming(params, g_m, sigma_gp, mwords, m, m_small, point)
+            CorrLayerOracle::<false>::streaming(params, g_m, sigma_gp, mwords, m, m_small, point)
         }
     })
 }
@@ -1871,12 +1991,20 @@ pub(super) fn prove_corr_gkr_zk_with_cap(
 ) -> (Vec<BinExt>, ZkGrandProductProof, ZkLeafClaim) {
     let mvars = params.mask_vars();
     let m_small = corr_m_small(params, max_small_elems);
-    let mut small_layers = build_corr_small_layers(params, g_m, sigma_gp, mwords, m_small);
+    let mut small_layers = build_corr_small_layers::<true>(params, g_m, sigma_gp, mwords, m_small);
     bitz_gkr::prove_zk_from_layers(claimed, K_VARS, mvars, masks, b"bitz/correction-gkr", t, |m, point| {
         if m <= m_small {
-            CorrLayerOracle::from_small(params, g_m, sigma_gp, mwords, m, small_layers.pop().expect("small layer"), point)
+            CorrLayerOracle::<true>::from_small(
+                params,
+                g_m,
+                sigma_gp,
+                mwords,
+                m,
+                small_layers.pop().expect("small layer"),
+                point,
+            )
         } else {
-            CorrLayerOracle::streaming(params, g_m, sigma_gp, mwords, m, m_small, point)
+            CorrLayerOracle::<true>::streaming(params, g_m, sigma_gp, mwords, m, m_small, point)
         }
     })
 }

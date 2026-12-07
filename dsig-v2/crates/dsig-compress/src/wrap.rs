@@ -203,6 +203,8 @@ impl WrappedBytes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WrapError {
     Shape,
+    /// Opening proof carries a commitment root different from the verifier's bound root.
+    RootMismatch,
     Gkr(GkrError),
     Batch(BatchError),
     Bridge(BridgeError),
@@ -659,14 +661,19 @@ pub fn prove_spine_akita(
     Ok(SpineAkitaProof { root: commit.state.root.clone(), batch, bridge, opening })
 }
 
-/// Verify a [`SpineAkitaProof`] discharging `claims` on the shared [`BinTranscript`].
+/// Verify a [`SpineAkitaProof`] discharging `claims` against `expected_root` on the shared
+/// [`BinTranscript`].
 pub fn verify_spine_akita(
     params: &SpineAkitaParams,
+    expected_root: &AkitaCommitment,
     claims: &[Claim],
     proof: &SpineAkitaProof,
     t: &mut BinTranscript,
 ) -> Result<(), WrapError> {
     params.check()?;
+    if &proof.root != expected_root {
+        return Err(WrapError::RootMismatch);
+    }
     if claims.is_empty()
         || proof.root.0.len() != params.akita.shape.kappa_0
         || claims.iter().any(|(z, _)| z.len() != params.bit_vars)
@@ -755,6 +762,7 @@ impl SpineAkitaProver {
 pub struct SpineAkitaVerifier {
     params: SpineAkitaParams,
     layout: Layout,
+    root: AkitaCommitment,
     claims: Vec<Claim>,
     runs: usize,
 }
@@ -773,7 +781,11 @@ impl SpineAkitaVerifier {
         }
         t.absorb(LABEL_SPINE_STATEMENT, statement);
         bind_spine_akita(&params, root, t)?;
-        Ok(Self { params, layout, claims: Vec::new(), runs: 0 })
+        Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
+    }
+
+    pub fn root(&self) -> &AkitaCommitment {
+        &self.root
     }
 
     /// Verify one transparent coprocessor proof and record its returned claims.
@@ -790,8 +802,11 @@ impl SpineAkitaVerifier {
         self.claims.extend(claims);
     }
 
-    /// Verify `opening` against every recorded claim.
+    /// Verify `opening` against the bound root and every recorded claim.
     pub fn finish(self, opening: &SpineAkitaProof, t: &mut BinTranscript) -> Result<(), WrapError> {
-        verify_spine_akita(&self.params, &self.claims, opening, t)
+        if opening.root != self.root {
+            return Err(WrapError::RootMismatch);
+        }
+        verify_spine_akita(&self.params, &self.root, &self.claims, opening, t)
     }
 }
