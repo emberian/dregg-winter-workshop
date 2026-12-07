@@ -33,12 +33,12 @@ fn bench_outer_lab71(n0: usize, bound: i64) {
     let w_ntt: Vec<Ring71Ntt> = w.iter().map(Ring71Coeff::to_ntt).collect();
     let rhs = dot71(&lane, &w_ntt);
     let t0 = Instant::now();
-    let proof = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"bench"), w, lane.clone(), rhs).unwrap();
+    let proof = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"bench"), w, lane.clone(), rhs, None).unwrap();
     let p_ms = ms(t0);
     let mut best = f64::MAX;
     for _ in 0..5 {
         let t0 = Instant::now();
-        verify_outer_lab(&crs, &plan, &mut Transcript::new(b"bench"), lane.clone(), rhs, &proof).unwrap();
+        verify_outer_lab(&crs, &plan, &mut Transcript::new(b"bench"), lane.clone(), rhs, &proof, None).unwrap();
         best = best.min(ms(t0));
     }
     println!(

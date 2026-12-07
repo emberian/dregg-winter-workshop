@@ -32,6 +32,8 @@ pub mod golomb_rice;
 #[cfg(feature = "alloc")]
 pub mod jl;
 #[cfg(feature = "std")]
+pub mod lnp_lite;
+#[cfg(feature = "std")]
 pub mod mlwe_hiding;
 #[cfg(feature = "alloc")]
 pub mod outer_lab;

@@ -402,6 +402,36 @@ impl Ring71Coeff {
         }))
     }
 
+    /// The conjugation automorphism `sigma_{-1}: X -> X^{-1} = X^70` on power-basis coefficients:
+    /// `X^i -> X^{71 - i}` for `1 <= i <= 69`, and the image of `X^1` is `X^70 = -(1 + X + ... + X^69)`, so
+    /// `out_0 = x_0 - x_1`, `out_1 = -x_1`, `out_k = x_{71 - k} - x_1` (`2 <= k <= 69`).
+    /// `Tr(x * sigma_{-1}(y)) = 71 <x, y> - S(x) S(y)` (`Dsig.Crypto.Phi71LnpLiteZk.phi71_trace_conj_identity`).
+    pub fn conj(&self) -> Self {
+        let x1 = self.0[1];
+        Self(core::array::from_fn(|k| match k {
+            0 => self.0[0] - x1,
+            1 => Fp::ZERO - x1,
+            _ => self.0[IDX71 - k] - x1,
+        }))
+    }
+
+    /// `S(x) = sum_{k < 70} x_k`, the power-basis coefficient sum.
+    pub fn coeff_sum(&self) -> Fp {
+        Fp::from_u128(self.0.iter().map(|c| c.value() as u128).sum())
+    }
+
+    /// The constant element `a * 1`.
+    pub fn constant(a: Fp) -> Self {
+        let mut c = [Fp::ZERO; DEG71];
+        c[0] = a;
+        Self(c)
+    }
+
+    /// `s * self` for a scalar `s in F_p`.
+    pub fn scale(&self, s: Fp) -> Self {
+        Self(self.0.map(|x| x * s))
+    }
+
     /// [`Self::coeff_dual`] specialized to 64 nonzero weights (`w[64..70] == 0`).
     pub fn coeff_dual_64(w: &[Fp; 64]) -> Self {
         let (inv, inv_sh) = inv71_shoup();
@@ -1887,5 +1917,70 @@ mod tests {
         assert_eq!(SecurityTier::Standard128.jl_reps(), 2);
         assert_eq!(SecurityTier::Everyday80.fold_max_trials(), CHAL71_MAX_TRIALS);
         assert_eq!(SecurityTier::Everyday80.jl_reps(), 1);
+    }
+
+    #[test]
+    fn ring71_conj_is_involutive_field_automorphism_with_trace_identity() {
+        let mut rng = SplitMix64::new(0x71_c0_01);
+        let rand = |rng: &mut SplitMix64| Ring71Coeff(core::array::from_fn(|_| rng.fp()));
+        // `Tr(X^k) = 70` for `k = 0` and `-1` otherwise (the field trace character of `Q(zeta_71)`).
+        for k in 0..DEG71 {
+            let mut m = Ring71Coeff::ZERO;
+            m.0[k] = Fp::ONE;
+            assert_eq!(m.trace(), if k == 0 { Fp::new(70) } else { Fp::ZERO - Fp::ONE });
+        }
+        let x_pow = |e: usize| {
+            let mut x = Ring71Coeff::ZERO;
+            x.0[1] = Fp::ONE;
+            let mut acc = Ring71Coeff::one();
+            for _ in 0..e {
+                acc = acc.mul_schoolbook(&x);
+            }
+            acc
+        };
+        // `sigma_{-1}(X) = X^70 = X^{-1}`.
+        let mut x = Ring71Coeff::ZERO;
+        x.0[1] = Fp::ONE;
+        assert_eq!(x.conj(), x_pow(70));
+        assert_eq!(x.conj().mul(&x), Ring71Coeff::one());
+        for _ in 0..32 {
+            let a = rand(&mut rng);
+            let b = rand(&mut rng);
+            assert_eq!(a.conj().conj(), a);
+            assert_eq!(a.mul(&b).conj(), a.conj().mul(&b.conj()));
+            assert_eq!(a.add(&b).conj(), a.conj().add(&b.conj()));
+            assert_eq!(a.conj().trace(), a.trace());
+        }
+        // `Tr(x sigma_{-1}(y)) = 71 <x, y> - S(x) S(y)` on short and on uniform inputs.
+        for round in 0..64 {
+            let (x, y) = if round % 2 == 0 {
+                let s = |rng: &mut SplitMix64| {
+                    Ring71Coeff::from_signed(&core::array::from_fn(|_| (rng.next_u64() % 7) as i64 - 3))
+                };
+                (s(&mut rng), s(&mut rng))
+            } else {
+                (rand(&mut rng), rand(&mut rng))
+            };
+            let dot = (0..DEG71).fold(Fp::ZERO, |acc, k| acc + x.0[k] * y.0[k]);
+            assert_eq!(x.mul(&y.conj()).trace(), Fp::new(71) * dot - x.coeff_sum() * y.coeff_sum());
+        }
+        // Binary check: for `b` in `{0, 1}^70`, with the packing `E` (here one sum, `E = S(b)`), its
+        // conjugate, `e* = S(E)` constant and `f = -S(E) X`:
+        // `Tr(b * 71 sigma(b)) + Tr(E sigma(E)) + Tr(e* f) = 71^2 <b, b> = 71^2 S(b)`; a coefficient 2 breaks it.
+        for flip in [false, true] {
+            let mut b = Ring71Coeff::from_signed(&core::array::from_fn(|_| (rng.next_u64() & 1) as i64));
+            if flip {
+                b.0[5] = Fp::new(2);
+            }
+            let sb = b.coeff_sum();
+            let e_pack = Ring71Coeff::constant(sb);
+            let e_star = Ring71Coeff::constant(e_pack.coeff_sum());
+            let mut f = Ring71Coeff::ZERO;
+            f.0[1] = Fp::ZERO - e_pack.coeff_sum();
+            let lhs = b.mul(&b.conj().scale(Fp::new(71))).trace()
+                + e_pack.mul(&e_pack.conj()).trace()
+                + e_star.mul(&f).trace();
+            assert_eq!(lhs == Fp::new(71 * 71) * sb, !flip);
+        }
     }
 }

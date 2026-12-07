@@ -344,7 +344,7 @@ fn prove_open_after_header(
     };
     let padded_len = plan.rounds[0].arity * plan.rounds[0].bw;
     let (lane0, rhs0) = fold_pub.aggregated_lane(&alpha0, &gammas0, &ws0, &jl0.trace_elems, padded_len);
-    let outer_lab = prove_after_round0_jl(crs, plan, tr, committed, jl0, lane0, rhs0)?;
+    let outer_lab = prove_after_round0_jl(crs, plan, tr, committed, jl0, lane0, rhs0, None)?;
 
     Ok(AkitaProof {
         kind,
