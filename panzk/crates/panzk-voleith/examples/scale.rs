@@ -10,8 +10,8 @@ use std::time::Instant;
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{H0, compress};
-use dsig_spine::wiring::Wiring;
-use dsig_spine::{Layout, SpineProver, SpineVerifier};
+use dsig_slab::wiring::Wiring;
+use dsig_slab::{Layout, SlabProver, SlabVerifier};
 use panzk_voleith::{Instance, Params, Shape, prove, verify};
 use panzk_xorand::{Circuit, Lin, XorAndCo, sha256, sha256_inputs};
 
@@ -106,14 +106,14 @@ fn main() {
             let mut words = vec![0u64; layout.words()];
             co.fill(&layout, &w, &mut words);
             let mut tr = BinTranscript::new(b"bench");
-            let mut p = SpineProver::commit(layout.clone(), words, BinTarget::Qrom128, b"", &mut tr).unwrap();
+            let mut p = SlabProver::commit(layout.clone(), words, BinTarget::Qrom128, b"", &mut tr).unwrap();
             let sha = p.run(&co, &mut rng, &mut tr).unwrap();
             let wire = p.run(&wiring, &mut rng, &mut tr).unwrap();
             let opening = p.open(&mut tr).unwrap();
             let pt = t.elapsed();
             let t = Instant::now();
             let mut tr = BinTranscript::new(b"bench");
-            let mut v = SpineVerifier::new(layout.clone(), &opening.commitment, BinTarget::Qrom128, b"", &mut tr).unwrap();
+            let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Qrom128, b"", &mut tr).unwrap();
             v.run(&co, &sha, &mut tr).unwrap();
             v.run(&wiring, &wire, &mut tr).unwrap();
             v.finish(&opening.pcs, &mut tr).unwrap();

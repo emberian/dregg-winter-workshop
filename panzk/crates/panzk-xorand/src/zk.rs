@@ -1,4 +1,4 @@
-//! The XOR-AND coprocessor in zero knowledge, on `dsig-spine`'s zero-knowledge spine.
+//! The XOR-AND coprocessor in zero knowledge, on `dsig-slab`'s zero-knowledge spine.
 //!
 //! [`XorAndCo`](crate::XorAndCo) reveals `a~(rho), b~(rho), c~(rho)` after its outer zero-check
 //! and `m~(rho')` after its inner sumcheck, all linear in the wires: a verifier that holds a
@@ -38,8 +38,8 @@ use dsig_binfield::poly::{eq_eval, eq_table};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, ZkSumcheckProof};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
-use dsig_spine::zk::{gf2_rank_wide, Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
-use dsig_spine::{Layout, SegId};
+use dsig_slab::zk::{gf2_rank_wide, Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
+use dsig_slab::{Layout, SegId};
 
 use crate::{Circuit, Lin, XorAndError};
 

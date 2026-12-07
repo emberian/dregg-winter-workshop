@@ -7,7 +7,7 @@
 //! opening by three steps on one transcript:
 //!
 //! * [`batch`]: the `GF(2^320)` claims on the table (two GKR boundaries and the wiring claim, or
-//!   arbitrary `dsig-spine` coprocessor claims via [`SpineAkitaProof`]) become one claim at a fresh
+//!   arbitrary `dsig-slab` coprocessor claims via [`SlabAkitaProof`]) become one claim at a fresh
 //!   point, by a degree-2 sumcheck;
 //! * [`bridge`]: that claim crosses to `Fp61` as integer counts whose parities are checked in
 //!   `GF(2^320)` and whose values are bound by one linear form on the committed bits;
@@ -42,26 +42,26 @@ pub use labinius71::{
     BLINDED_PARITY_BITS, BinExtChar2Mask, Gf162, Gf162Char2Mask, Gf162MaskedProver,
     LABINIUS71_AGG_CRS_SEED, LABINIUS71_CRS_SEED, LABINIUS71_ZK_CRS_SEED, LaBinius71Error,
     MAX_AGG_BATCH_SIZE, R243_CHAL_WEIGHT, R243_DEG, R243_IDX, R243_LEAF_BITS, R243_NUM_PRIMES,
-    R243_PRIMES, R243_Q, RingSwitchProof, SPINE_LABINIUS71_AGG_MAGIC, SPINE_LABINIUS71_MAGIC,
-    SPINE_LABINIUS71_ZK_MAGIC, SpineLaBinius71Bytes, SpineLaBinius71CommitState,
-    SpineLaBinius71Params, SpineLaBinius71Proof, SpineLaBinius71Prover, SpineLaBinius71Shape,
-    SpineLaBinius71Verifier, SpineLaBinius71ZkBytes, SpineLaBinius71ZkCommitState,
-    SpineLaBinius71ZkParams, SpineLaBinius71ZkProof, SpineLaBinius71ZkProver,
-    SpineLaBinius71ZkShape, SpineLaBinius71ZkVerifier, Tier0ClientTranscript,
+    R243_PRIMES, R243_Q, RingSwitchProof, SLAB_LABINIUS71_AGG_MAGIC, SLAB_LABINIUS71_MAGIC,
+    SLAB_LABINIUS71_ZK_MAGIC, SlabLaBinius71Bytes, SlabLaBinius71CommitState,
+    SlabLaBinius71Params, SlabLaBinius71Proof, SlabLaBinius71Prover, SlabLaBinius71Shape,
+    SlabLaBinius71Verifier, SlabLaBinius71ZkBytes, SlabLaBinius71ZkCommitState,
+    SlabLaBinius71ZkParams, SlabLaBinius71ZkProof, SlabLaBinius71ZkProver,
+    SlabLaBinius71ZkShape, SlabLaBinius71ZkVerifier, Tier0ClientTranscript,
     Tier0FoldedSubmission, ZK_BLINDED_PARITY_BITS, ZK_PARITY_MASK_MAX, ZkBinaryCoins, ZkBinaryView,
-    aggregate_labinius71_into_single_outer_lab, bind_spine_labinius71, bind_spine_labinius71_zk,
+    aggregate_labinius71_into_single_outer_lab, bind_slab_labinius71, bind_slab_labinius71_zk,
     bind_tier0_for_aggregation, commit_raw_r243_leaves, commit_raw_r243_leaves_zk,
-    commit_spine_labinius71, commit_spine_labinius71_os, commit_spine_labinius71_zk,
-    commit_spine_labinius71_zk_os, commit_tier0_for_aggregation, commit_tier0_for_aggregation_os,
-    gf162_mask_value, prove_spine_labinius71, prove_spine_labinius71_raw_leaves,
-    prove_spine_labinius71_zk, prove_spine_labinius71_zk_raw_leaves, root_hermite_delta0_ring243,
+    commit_slab_labinius71, commit_slab_labinius71_os, commit_slab_labinius71_zk,
+    commit_slab_labinius71_zk_os, commit_tier0_for_aggregation, commit_tier0_for_aggregation_os,
+    gf162_mask_value, prove_slab_labinius71, prove_slab_labinius71_raw_leaves,
+    prove_slab_labinius71_zk, prove_slab_labinius71_zk_raw_leaves, root_hermite_delta0_ring243,
     simulate_zk_binary_view, sis_rank_ring243_for_tier, submit_tier0_folded_opening,
-    verify_aggregated_labinius71, verify_spine_labinius71, verify_spine_labinius71_zk,
+    verify_aggregated_labinius71, verify_slab_labinius71, verify_slab_labinius71_zk,
 };
 pub use wrap::{
-    DEFAULT_SPINE_BRIDGE_L2, SPINE_AKITA_MAGIC, SpineAkitaBytes, SpineAkitaCommitState,
-    SpineAkitaParams, SpineAkitaProof, SpineAkitaProver, SpineAkitaVerifier, WrapError,
-    WrapParams, WrappedBytes, WrappedProof, bind_spine_akita, commit_spine_akita,
-    commit_spine_akita_os, prove_spine_akita, prove_wrapped, prove_wrapped_with_rng,
-    verify_spine_akita, verify_wrapped,
+    DEFAULT_SLAB_BRIDGE_L2, SLAB_AKITA_MAGIC, SlabAkitaBytes, SlabAkitaCommitState,
+    SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier, WrapError,
+    WrapParams, WrappedBytes, WrappedProof, bind_slab_akita, commit_slab_akita,
+    commit_slab_akita_os, prove_slab_akita, prove_wrapped, prove_wrapped_with_rng,
+    verify_slab_akita, verify_wrapped,
 };

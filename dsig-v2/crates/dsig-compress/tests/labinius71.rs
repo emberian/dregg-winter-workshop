@@ -1,22 +1,22 @@
 //! End-to-end integration, benchmark, and adversarial falsifier suite for the 2-tier
-//! `LaBinius (R_243)` -> `Ring71 OuterLab` hybrid spine compressor (`SpineLaBinius71`).
+//! `LaBinius (R_243)` -> `Ring71 OuterLab` hybrid spine compressor (`SlabLaBinius71`).
 
 use std::time::Instant;
 
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_compress::{
     AggregatedLaBinius71Params, AggregatedLaBinius71Proof, LaBinius71Error, R243_DEG,
-    SPINE_LABINIUS71_AGG_MAGIC, SPINE_LABINIUS71_MAGIC, SPINE_LABINIUS71_ZK_MAGIC,
-    SpineAkitaParams, SpineAkitaProver, SpineAkitaVerifier, SpineLaBinius71Params,
-    SpineLaBinius71Proof, SpineLaBinius71Prover, SpineLaBinius71Verifier,
-    SpineLaBinius71ZkParams, SpineLaBinius71ZkProof, SpineLaBinius71ZkProver,
-    SpineLaBinius71ZkVerifier, ZK_PARITY_MASK_MAX, aggregate_labinius71_into_single_outer_lab,
-    bind_spine_labinius71, bind_spine_labinius71_zk, bind_tier0_for_aggregation,
-    commit_raw_r243_leaves, commit_raw_r243_leaves_zk, commit_spine_labinius71,
-    commit_spine_labinius71_zk, commit_tier0_for_aggregation, prove_spine_labinius71,
-    prove_spine_labinius71_raw_leaves, prove_spine_labinius71_zk,
-    prove_spine_labinius71_zk_raw_leaves, submit_tier0_folded_opening,
-    verify_aggregated_labinius71, verify_spine_labinius71, verify_spine_labinius71_zk,
+    SLAB_LABINIUS71_AGG_MAGIC, SLAB_LABINIUS71_MAGIC, SLAB_LABINIUS71_ZK_MAGIC,
+    SlabAkitaParams, SlabAkitaProver, SlabAkitaVerifier, SlabLaBinius71Params,
+    SlabLaBinius71Proof, SlabLaBinius71Prover, SlabLaBinius71Verifier,
+    SlabLaBinius71ZkParams, SlabLaBinius71ZkProof, SlabLaBinius71ZkProver,
+    SlabLaBinius71ZkVerifier, ZK_PARITY_MASK_MAX, aggregate_labinius71_into_single_outer_lab,
+    bind_slab_labinius71, bind_slab_labinius71_zk, bind_tier0_for_aggregation,
+    commit_raw_r243_leaves, commit_raw_r243_leaves_zk, commit_slab_labinius71,
+    commit_slab_labinius71_zk, commit_tier0_for_aggregation, prove_slab_labinius71,
+    prove_slab_labinius71_raw_leaves, prove_slab_labinius71_zk,
+    prove_slab_labinius71_zk_raw_leaves, submit_tier0_folded_opening,
+    verify_aggregated_labinius71, verify_slab_labinius71, verify_slab_labinius71_zk,
 };
 use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
@@ -24,11 +24,11 @@ use dsig_keccak_gkr::Variant;
 use dsig_lattice_pcs::outer_lab::{pack_l2_witness, unpack_l2_witness};
 use dsig_lattice_pcs::params::BRIDGE_MASK_MAX;
 use dsig_lattice_pcs::ring71::{DEG71, Ring71Coeff, SecurityTier};
-use dsig_spine::binext_mul::{BinExtLin, BinExtMulCo, BinExtSystem, apply_frob};
-use dsig_spine::keccak::{KeccakCo, KeccakSponge1BlockCo};
-use dsig_spine::layout::Layout;
-use dsig_spine::spine::{Bits, CoProver, CoVerifier};
-use dsig_spine::word_ops::{ShiftOp, WordAndCo, WordLin, WordSystem};
+use dsig_slab::binext_mul::{BinExtLin, BinExtMulCo, BinExtSystem, apply_frob};
+use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo};
+use dsig_slab::layout::Layout;
+use dsig_slab::slab::{Bits, CoProver, CoVerifier};
+use dsig_slab::word_ops::{ShiftOp, WordAndCo, WordLin, WordSystem};
 
 struct MultiCoInstance {
     layout: Layout,
@@ -173,19 +173,19 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     let (word_co, binext_co, sponge_co) = inst.coprocessors();
 
     // Warm up CRS caches for both schemes before timing prove & verify.
-    let lab_params = SpineLaBinius71Params::for_layout(&inst.layout).unwrap();
-    let lab_params2 = SpineLaBinius71Params::for_layout(&inst.layout).unwrap();
+    let lab_params = SlabLaBinius71Params::for_layout(&inst.layout).unwrap();
+    let lab_params2 = SlabLaBinius71Params::for_layout(&inst.layout).unwrap();
     assert!(lab_params.shares_crs_with(&lab_params2), "LaBinius71 CRS must be cached in OnceLock");
     assert!(lab_params.tier0_delta0() <= 1.0045);
     assert!(lab_params.root_delta0() <= 1.0045);
 
-    let akita_params = SpineAkitaParams::for_layout(&inst.layout).unwrap();
+    let akita_params = SlabAkitaParams::for_layout(&inst.layout).unwrap();
 
-    // --- 1. Prove & Verify with SpineLaBinius71Prover / Verifier ---
+    // --- 1. Prove & Verify with SlabLaBinius71Prover / Verifier ---
     let mut rng_lab = XofRng::from_seed([0xA1; 32]);
     let mut tp_lab = BinTranscript::new(b"labinius71-bench");
     let t_lab_commit_start = Instant::now();
-    let mut sp_lab = SpineLaBinius71Prover::commit(
+    let mut sp_lab = SlabLaBinius71Prover::commit(
         lab_params.clone(),
         inst.layout.clone(),
         inst.words.clone(),
@@ -207,9 +207,9 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     // Canonical SLB1 wire codec roundtrip.
     let lab_wire = lab_proof.to_bytes(&lab_params);
     let lab_sizes = lab_proof.bytes(&lab_params);
-    assert_eq!(&lab_wire[..4], &SPINE_LABINIUS71_MAGIC);
+    assert_eq!(&lab_wire[..4], &SLAB_LABINIUS71_MAGIC);
     assert_eq!(lab_wire.len(), lab_sizes.total());
-    let lab_decoded = SpineLaBinius71Proof::from_bytes(&lab_params, &lab_wire).unwrap();
+    let lab_decoded = SlabLaBinius71Proof::from_bytes(&lab_params, &lab_wire).unwrap();
     assert_eq!(lab_decoded, lab_proof);
 
     // Measure verifier time (average of 3 runs for stable measurement).
@@ -219,7 +219,7 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     for _ in 0..verify_reps {
         let t0 = Instant::now();
         let mut tv = BinTranscript::new(b"labinius71-bench");
-        let mut sv = SpineLaBinius71Verifier::new(
+        let mut sv = SlabLaBinius71Verifier::new(
             lab_params.clone(),
             inst.layout.clone(),
             &lab_decoded.root,
@@ -238,11 +238,11 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     let lab_verify_ms = lab_verify_total_ms / verify_reps as f64;
     let lab_open_verify_ms = lab_open_verify_total_ms / verify_reps as f64;
 
-    // --- 2. Prove & Verify with SpineAkitaProver / Verifier on the identical instance ---
+    // --- 2. Prove & Verify with SlabAkitaProver / Verifier on the identical instance ---
     let mut rng_ak = XofRng::from_seed([0xA1; 32]);
     let mut tp_ak = BinTranscript::new(b"akita-bench");
     let t_ak_commit_start = Instant::now();
-    let mut sp_ak = SpineAkitaProver::commit(
+    let mut sp_ak = SlabAkitaProver::commit(
         akita_params.clone(),
         inst.layout.clone(),
         inst.words.clone(),
@@ -268,7 +268,7 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     for _ in 0..verify_reps {
         let t0 = Instant::now();
         let mut tv = BinTranscript::new(b"akita-bench");
-        let mut sv = SpineAkitaVerifier::new(
+        let mut sv = SlabAkitaVerifier::new(
             akita_params.clone(),
             inst.layout.clone(),
             &ak_proof.root,
@@ -288,7 +288,7 @@ fn run_and_compare_at_scale(bit_vars: usize) {
     let ak_open_verify_ms = ak_open_verify_total_ms / verify_reps as f64;
 
     eprintln!(
-        "\n=== [bit_vars={bit_vars}] SpineLaBinius71 (R_243 -> Ring71) vs SpineAkita (Ring71 + Bridge) ===\n\
+        "\n=== [bit_vars={bit_vars}] SlabLaBinius71 (R_243 -> Ring71) vs SlabAkita (Ring71 + Bridge) ===\n\
          LaBinius71 shape: {}x{} k0={} (d0={:.4}) k_root={} (d0={:.4}) w1_len={}\n\
          LaBinius71 proof: {:.2} KiB ({} B) | {:?}\n\
          Akita      proof: {:.2} KiB ({} B) | {:?}\n\
@@ -338,14 +338,14 @@ fn labinius71_multi_coprocessor_bit_vars_20_and_compare_akita() {
 fn labinius71_standard128_tier_verifies_end_to_end() {
     let inst = MultiCoInstance::build(16);
     let (word_co, binext_co, sponge_co) = inst.coprocessors();
-    let params = SpineLaBinius71Params::with_tier(16, SecurityTier::Standard128).unwrap();
+    let params = SlabLaBinius71Params::with_tier(16, SecurityTier::Standard128).unwrap();
     assert!(params.tier0_delta0() <= SecurityTier::Standard128.max_delta0_f64());
     assert!(params.root_delta0() <= SecurityTier::Standard128.max_delta0_f64());
 
     let mut rng = XofRng::from_seed([0x55; 32]);
     let mut tp = BinTranscript::new(b"labinius71-s128");
     let mut sp =
-        SpineLaBinius71Prover::commit(params.clone(), inst.layout.clone(), inst.words.clone(), b"s128", &mut rng, &mut tp)
+        SlabLaBinius71Prover::commit(params.clone(), inst.layout.clone(), inst.words.clone(), b"s128", &mut rng, &mut tp)
             .unwrap();
     let p_w = sp.run(&word_co, &mut rng, &mut tp).unwrap();
     let p_b = sp.run(&binext_co, &mut rng, &mut tp).unwrap();
@@ -353,11 +353,11 @@ fn labinius71_standard128_tier_verifies_end_to_end() {
     let proof = sp.open(&mut tp).unwrap();
 
     let wire = proof.to_bytes(&params);
-    let decoded = SpineLaBinius71Proof::from_bytes(&params, &wire).unwrap();
+    let decoded = SlabLaBinius71Proof::from_bytes(&params, &wire).unwrap();
     assert_eq!(decoded, proof);
 
     let mut tv = BinTranscript::new(b"labinius71-s128");
-    let mut sv = SpineLaBinius71Verifier::new(params, inst.layout.clone(), &decoded.root, b"s128", &mut tv).unwrap();
+    let mut sv = SlabLaBinius71Verifier::new(params, inst.layout.clone(), &decoded.root, b"s128", &mut tv).unwrap();
     sv.run(&word_co, &p_w, &mut tv).unwrap();
     sv.run(&binext_co, &p_b, &mut tv).unwrap();
     sv.run(&sponge_co, &p_s, &mut tv).unwrap();
@@ -368,12 +368,12 @@ fn labinius71_standard128_tier_verifies_end_to_end() {
 fn labinius71_adversarial_falsifiers_all_rejected() {
     let inst = MultiCoInstance::build(16);
     let (word_co, binext_co, sponge_co) = inst.coprocessors();
-    let params = SpineLaBinius71Params::for_layout(&inst.layout).unwrap();
+    let params = SlabLaBinius71Params::for_layout(&inst.layout).unwrap();
 
     // Honest baseline proof + claims.
     let mut rng = XofRng::from_seed([0xB2; 32]);
     let mut tp = BinTranscript::new(b"labinius71-adv");
-    let mut sp = SpineLaBinius71Prover::commit(
+    let mut sp = SlabLaBinius71Prover::commit(
         params.clone(),
         inst.layout.clone(),
         inst.words.clone(),
@@ -390,7 +390,7 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
     // Fresh RNG randomizes both `root` and `blinded_parity`.
     let mut rng2 = XofRng::from_seed([0xC3; 32]);
     let mut tp2 = BinTranscript::new(b"labinius71-adv");
-    let mut sp2 = SpineLaBinius71Prover::commit(
+    let mut sp2 = SlabLaBinius71Prover::commit(
         params.clone(),
         inst.layout.clone(),
         inst.words.clone(),
@@ -406,9 +406,9 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
     assert_ne!(honest.root, honest2.root, "blinders must randomize root");
     assert_ne!(honest.blinded_parity, honest2.blinded_parity, "masks must randomize blinded parity");
 
-    let verify_with = |proof: &SpineLaBinius71Proof| -> Result<(), LaBinius71Error> {
+    let verify_with = |proof: &SlabLaBinius71Proof| -> Result<(), LaBinius71Error> {
         let mut tv = BinTranscript::new(b"labinius71-adv");
-        let mut sv = SpineLaBinius71Verifier::new(
+        let mut sv = SlabLaBinius71Verifier::new(
             params.clone(),
             inst.layout.clone(),
             &proof.root,
@@ -432,7 +432,7 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
         bad_words[start + 2] ^= 1u64 << 7;
 
         let mut tr_p = BinTranscript::new(b"labinius71-bitflip");
-        let mut sp_bad = SpineLaBinius71Prover::commit(
+        let mut sp_bad = SlabLaBinius71Prover::commit(
             params.clone(),
             inst.layout.clone(),
             bad_words,
@@ -447,7 +447,7 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
         let op_bad = sp_bad.open(&mut tr_p).unwrap();
 
         let mut tr_v = BinTranscript::new(b"labinius71-bitflip");
-        let mut sv_bad = SpineLaBinius71Verifier::new(
+        let mut sv_bad = SlabLaBinius71Verifier::new(
             params.clone(),
             inst.layout.clone(),
             &op_bad.root,
@@ -465,7 +465,7 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
     // --------------------------------------------------------------------------------------------
     // Falsifier 2: Tamper Tier-1 root commitment -> rejected!
     // (Internal `g_t` digit tampering is tested directly in `labinius71::tests::tampered_tier0_gt_rejected_by_outer_lab`
-    // because `SpineLaBinius71CommitState` keeps all fields crate-private to enforce one-time mask discipline.)
+    // because `SlabLaBinius71CommitState` keeps all fields crate-private to enforce one-time mask discipline.)
     // --------------------------------------------------------------------------------------------
     let mut bad_root = honest.clone();
     bad_root.root.0[0] = bad_root.root.0[0].add(&Ring71Coeff::one());
@@ -521,13 +521,13 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
         let cs_a = commit_raw_r243_leaves(&params, &raw_leaves, &mut rng, &mut tr_a).unwrap();
         let (pw_a, claims_a) = word_co.prove(&bits, &mut rng, &mut tr_a).unwrap();
         let proof_a =
-            prove_spine_labinius71_raw_leaves(&params, &inst.words, &raw_leaves, true, cs_a, &claims_a, &mut tr_a)
+            prove_slab_labinius71_raw_leaves(&params, &inst.words, &raw_leaves, true, cs_a, &claims_a, &mut tr_a)
                 .unwrap();
         let mut tv_a = BinTranscript::new(b"labinius71-pad128-A");
-        bind_spine_labinius71(&params, &proof_a.root, &mut tv_a).unwrap();
+        bind_slab_labinius71(&params, &proof_a.root, &mut tv_a).unwrap();
         let vc_a = word_co.verify(&inst.layout, &pw_a, &mut tv_a).unwrap();
         assert_eq!(
-            verify_spine_labinius71(&params, &proof_a.root, &vc_a, &proof_a, &mut tv_a),
+            verify_slab_labinius71(&params, &proof_a.root, &vc_a, &proof_a, &mut tv_a),
             Err(LaBinius71Error::RingSwitchFinalCheck),
             "Strategy A: nonzero coeff in 128..161 must fail RingSwitchFinalCheck"
         );
@@ -538,13 +538,13 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
         let cs_b = commit_raw_r243_leaves(&params, &raw_leaves, &mut rng, &mut tr_b).unwrap();
         let (pw_b, claims_b) = word_co.prove(&bits, &mut rng, &mut tr_b).unwrap();
         let proof_b =
-            prove_spine_labinius71_raw_leaves(&params, &inst.words, &raw_leaves, false, cs_b, &claims_b, &mut tr_b)
+            prove_slab_labinius71_raw_leaves(&params, &inst.words, &raw_leaves, false, cs_b, &claims_b, &mut tr_b)
                 .unwrap();
         let mut tv_b = BinTranscript::new(b"labinius71-pad128-B");
-        bind_spine_labinius71(&params, &proof_b.root, &mut tv_b).unwrap();
+        bind_slab_labinius71(&params, &proof_b.root, &mut tv_b).unwrap();
         let vc_b = word_co.verify(&inst.layout, &pw_b, &mut tv_b).unwrap();
         assert_eq!(
-            verify_spine_labinius71(&params, &proof_b.root, &vc_b, &proof_b, &mut tv_b),
+            verify_slab_labinius71(&params, &proof_b.root, &vc_b, &proof_b, &mut tv_b),
             Err(LaBinius71Error::ParityMismatch),
             "Strategy B: nonzero coeff in 128..161 must fail ParityMismatch"
         );
@@ -575,24 +575,24 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
 
     // Wire truncation, trailing padding, bad magic, bad nonce.
     let wire = honest.to_bytes(&params);
-    assert!(SpineLaBinius71Proof::from_bytes(&params, &wire[..wire.len() - 1]).is_none());
+    assert!(SlabLaBinius71Proof::from_bytes(&params, &wire[..wire.len() - 1]).is_none());
     let mut padded = wire.clone();
     padded.push(0);
-    assert!(SpineLaBinius71Proof::from_bytes(&params, &padded).is_none());
+    assert!(SlabLaBinius71Proof::from_bytes(&params, &padded).is_none());
     let mut bad_magic = wire.clone();
     bad_magic[0] ^= 1;
-    assert!(SpineLaBinius71Proof::from_bytes(&params, &bad_magic).is_none());
+    assert!(SlabLaBinius71Proof::from_bytes(&params, &bad_magic).is_none());
     let mut bad_nonce = honest.clone();
     bad_nonce.row_fold_nonce = 64;
     let bn_wire = bad_nonce.to_bytes(&params);
-    assert!(SpineLaBinius71Proof::from_bytes(&params, &bn_wire).is_none());
+    assert!(SlabLaBinius71Proof::from_bytes(&params, &bn_wire).is_none());
 
     // --------------------------------------------------------------------------------------------
     // Falsifier 6 (Root-Swap Regression): verifier binds `trusted_root` (table A), while attacker
     // commits a different valid witness `other_words` (table B) to `other_root != trusted_root`,
     // runs all coprocessor provers on table B under the verifier's `trusted_root` transcript,
-    // and opens table B against `other_root`. Both `SpineLaBinius71Verifier::finish` and
-    // `verify_spine_labinius71` MUST reject with `LaBinius71Error::RootMismatch`.
+    // and opens table B against `other_root`. Both `SlabLaBinius71Verifier::finish` and
+    // `verify_slab_labinius71` MUST reject with `LaBinius71Error::RootMismatch`.
     // --------------------------------------------------------------------------------------------
     let mut other_words = inst.words.clone();
     let other_msgs: Vec<Vec<u8>> = (0..inst.sponge_instances)
@@ -603,7 +603,7 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
 
     let mut rng_trust = XofRng::from_seed([0xD1; 32]);
     let mut tp_atk = BinTranscript::new(b"labinius71-root-swap");
-    let sp_trust = SpineLaBinius71Prover::commit(
+    let sp_trust = SlabLaBinius71Prover::commit(
         params.clone(),
         inst.layout.clone(),
         inst.words.clone(),
@@ -616,7 +616,7 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
 
     let mut rng_other = XofRng::from_seed([0xD2; 32]);
     let mut tp_dummy = BinTranscript::new(b"labinius71-root-swap-dummy");
-    let mut sp_other = SpineLaBinius71Prover::commit(
+    let mut sp_other = SlabLaBinius71Prover::commit(
         params.clone(),
         inst.layout.clone(),
         other_words.clone(),
@@ -634,7 +634,7 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
     assert_ne!(swapped.root, trusted_root);
 
     let mut tv_swap = BinTranscript::new(b"labinius71-root-swap");
-    let mut sv_swap = SpineLaBinius71Verifier::new(
+    let mut sv_swap = SlabLaBinius71Verifier::new(
         params.clone(),
         inst.layout.clone(),
         &trusted_root,
@@ -647,31 +647,31 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
     sv_swap.run(&sponge_co, &p_sp_atk, &mut tv_swap).unwrap();
     assert_eq!(sv_swap.finish(&swapped, &mut tv_swap), Err(LaBinius71Error::RootMismatch));
 
-    // Low-level `verify_spine_labinius71` defense-in-depth check: exact same forged opening passes
+    // Low-level `verify_slab_labinius71` defense-in-depth check: exact same forged opening passes
     // cryptographically against `swapped_low.root`, but fails with `RootMismatch` against `trusted_root`.
     let other_bits = Bits { layout: &inst.layout, words: &other_words };
     let mut tp_low_dummy = BinTranscript::new(b"labinius71-low-dummy");
-    let other_cs = commit_spine_labinius71(&params, &other_bits, &mut rng_other, &mut tp_low_dummy).unwrap();
+    let other_cs = commit_slab_labinius71(&params, &other_bits, &mut rng_other, &mut tp_low_dummy).unwrap();
     assert_ne!(other_cs.root(), &trusted_root);
     let mut tp_low_atk = BinTranscript::new(b"labinius71-low-swap");
-    bind_spine_labinius71(&params, &trusted_root, &mut tp_low_atk).unwrap();
+    bind_slab_labinius71(&params, &trusted_root, &mut tp_low_atk).unwrap();
     let (pw_atk, mut claims_atk) = word_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
     let (pb_atk, cb_atk) = binext_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
     let (ps_atk, cs_atk) = sponge_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
     claims_atk.extend(cb_atk);
     claims_atk.extend(cs_atk);
-    let swapped_low = prove_spine_labinius71(&params, &other_bits, other_cs, &claims_atk, &mut tp_low_atk).unwrap();
+    let swapped_low = prove_slab_labinius71(&params, &other_bits, other_cs, &claims_atk, &mut tp_low_atk).unwrap();
 
     let mut tv_low_swap = BinTranscript::new(b"labinius71-low-swap");
-    bind_spine_labinius71(&params, &trusted_root, &mut tv_low_swap).unwrap();
+    bind_slab_labinius71(&params, &trusted_root, &mut tv_low_swap).unwrap();
     let mut vclaims_atk = word_co.verify(&inst.layout, &pw_atk, &mut tv_low_swap).unwrap();
     vclaims_atk.extend(binext_co.verify(&inst.layout, &pb_atk, &mut tv_low_swap).unwrap());
     vclaims_atk.extend(sponge_co.verify(&inst.layout, &ps_atk, &mut tv_low_swap).unwrap());
     assert_eq!(
-        verify_spine_labinius71(&params, &trusted_root, &vclaims_atk, &swapped_low, &mut tv_low_swap.clone()),
+        verify_slab_labinius71(&params, &trusted_root, &vclaims_atk, &swapped_low, &mut tv_low_swap.clone()),
         Err(LaBinius71Error::RootMismatch)
     );
-    verify_spine_labinius71(&params, &swapped_low.root, &vclaims_atk, &swapped_low, &mut tv_low_swap).unwrap();
+    verify_slab_labinius71(&params, &swapped_low.root, &vclaims_atk, &swapped_low, &mut tv_low_swap).unwrap();
 }
 
 #[test]
@@ -680,14 +680,14 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
     let (word_co, binext_co, sponge_co) = inst.coprocessors();
 
     // 1. Everyday80 end-to-end ZK benchmark + SLBZ wire codec roundtrip.
-    let params = SpineLaBinius71ZkParams::for_layout(&inst.layout).unwrap();
+    let params = SlabLaBinius71ZkParams::for_layout(&inst.layout).unwrap();
     assert!(params.tier0_delta0() <= SecurityTier::Everyday80.max_delta0_f64());
     assert!(params.root_delta0() <= SecurityTier::Everyday80.max_delta0_f64());
 
     let mut rng = XofRng::from_seed([0xE1; 32]);
     let mut tp = BinTranscript::new(b"labinius71-zk-e2e");
     let t_c = Instant::now();
-    let mut sp = SpineLaBinius71ZkProver::commit(
+    let mut sp = SlabLaBinius71ZkProver::commit(
         params.clone(),
         inst.layout.clone(),
         inst.words.clone(),
@@ -708,14 +708,14 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
 
     let wire = proof.to_bytes(&params);
     let sizes = proof.bytes(&params);
-    assert_eq!(&wire[..4], &SPINE_LABINIUS71_ZK_MAGIC);
+    assert_eq!(&wire[..4], &SLAB_LABINIUS71_ZK_MAGIC);
     assert_eq!(wire.len(), sizes.total());
-    let decoded = SpineLaBinius71ZkProof::from_bytes(&params, &wire).unwrap();
+    let decoded = SlabLaBinius71ZkProof::from_bytes(&params, &wire).unwrap();
     assert_eq!(decoded, proof);
 
     let t_v = Instant::now();
     let mut tv = BinTranscript::new(b"labinius71-zk-e2e");
-    let mut sv = SpineLaBinius71ZkVerifier::new(
+    let mut sv = SlabLaBinius71ZkVerifier::new(
         params.clone(),
         inst.layout.clone(),
         &decoded.root,
@@ -732,7 +732,7 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
     let verify_ms = t_v.elapsed().as_secs_f64() * 1e3;
 
     eprintln!(
-        "\n=== [bit_vars=16] Zero-Knowledge SpineLaBinius71Zk (SLBZ v1, Everyday80) ===\n\
+        "\n=== [bit_vars=16] Zero-Knowledge SlabLaBinius71Zk (SLBZ v1, Everyday80) ===\n\
          Shape: ({}+1)x{} k0={} (d0={:.4}) k_root={} (d0={:.4}) w1_len={}\n\
          Proof: {:.2} KiB ({} B) | {:?}\n\
          Prover: commit={:.2} ms, open={:.2} ms | Verifier: total={:.2} ms, opening_only={:.2} ms",
@@ -755,7 +755,7 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
     // 2. Fresh randomness randomizes root, u_zk_commit, masked_s_evals, masked_row_evals, y_blind, parity.
     let mut rng2 = XofRng::from_seed([0xE2; 32]);
     let mut tp2 = BinTranscript::new(b"labinius71-zk-e2e");
-    let mut sp2 = SpineLaBinius71ZkProver::commit(
+    let mut sp2 = SlabLaBinius71ZkProver::commit(
         params.clone(),
         inst.layout.clone(),
         inst.words.clone(),
@@ -777,12 +777,12 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
 
     // 3. Standard128 tier end-to-end ZK verification.
     {
-        let p128 = SpineLaBinius71ZkParams::with_tier(16, SecurityTier::Standard128).unwrap();
+        let p128 = SlabLaBinius71ZkParams::with_tier(16, SecurityTier::Standard128).unwrap();
         assert!(p128.tier0_delta0() <= SecurityTier::Standard128.max_delta0_f64());
         assert!(p128.root_delta0() <= SecurityTier::Standard128.max_delta0_f64());
         let mut rng128 = XofRng::from_seed([0xE3; 32]);
         let mut tp128 = BinTranscript::new(b"labinius71-zk-s128");
-        let mut sp128 = SpineLaBinius71ZkProver::commit(
+        let mut sp128 = SlabLaBinius71ZkProver::commit(
             p128.clone(),
             inst.layout.clone(),
             inst.words.clone(),
@@ -796,9 +796,9 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
         let ps = sp128.run(&sponge_co, &mut rng128, &mut tp128).unwrap();
         let pr128 = sp128.open(&mut rng128, &mut tp128).unwrap();
         let w128 = pr128.to_bytes(&p128);
-        assert_eq!(SpineLaBinius71ZkProof::from_bytes(&p128, &w128).unwrap(), pr128);
+        assert_eq!(SlabLaBinius71ZkProof::from_bytes(&p128, &w128).unwrap(), pr128);
         let mut tv128 = BinTranscript::new(b"labinius71-zk-s128");
-        let mut sv128 = SpineLaBinius71ZkVerifier::new(
+        let mut sv128 = SlabLaBinius71ZkVerifier::new(
             p128,
             inst.layout.clone(),
             &pr128.root,
@@ -811,16 +811,16 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
         sv128.run(&sponge_co, &ps, &mut tv128).unwrap();
         sv128.finish(&pr128, &mut tv128).unwrap();
         eprintln!(
-            "=== [bit_vars=16] Zero-Knowledge SpineLaBinius71Zk (Standard128): {:.2} KiB ({} B) ===",
+            "=== [bit_vars=16] Zero-Knowledge SlabLaBinius71Zk (Standard128): {:.2} KiB ({} B) ===",
             w128.len() as f64 / 1024.0,
             w128.len()
         );
     }
 
     // 4. Comprehensive adversarial falsifiers on SLBZ.
-    let verify_zk = |cand: &SpineLaBinius71ZkProof| -> Result<(), LaBinius71Error> {
+    let verify_zk = |cand: &SlabLaBinius71ZkProof| -> Result<(), LaBinius71Error> {
         let mut tv = BinTranscript::new(b"labinius71-zk-e2e");
-        let mut sv = SpineLaBinius71ZkVerifier::new(
+        let mut sv = SlabLaBinius71ZkVerifier::new(
             params.clone(),
             inst.layout.clone(),
             &cand.root,
@@ -841,7 +841,7 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
         let start = inst.layout.word_range(seg).start;
         bad_words[start + 2] ^= 1u64 << 7;
         let mut tr_p = BinTranscript::new(b"zk-bitflip");
-        let mut sp_b = SpineLaBinius71ZkProver::commit(
+        let mut sp_b = SlabLaBinius71ZkProver::commit(
             params.clone(),
             inst.layout.clone(),
             bad_words,
@@ -856,7 +856,7 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
         let op_b = sp_b.open(&mut rng, &mut tr_p).unwrap();
 
         let mut tr_v = BinTranscript::new(b"zk-bitflip");
-        let mut sv_b = SpineLaBinius71ZkVerifier::new(
+        let mut sv_b = SlabLaBinius71ZkVerifier::new(
             params.clone(),
             inst.layout.clone(),
             &op_b.root,
@@ -948,7 +948,7 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
             let mut tr_p = BinTranscript::new(b"zk-pad128");
             let cs = commit_raw_r243_leaves_zk(&params, &raw_leaves, &mut rng, &mut tr_p).unwrap();
             let (pw, cl) = word_co.prove(&bits, &mut rng, &mut tr_p).unwrap();
-            let forged = prove_spine_labinius71_zk_raw_leaves(
+            let forged = prove_slab_labinius71_zk_raw_leaves(
                 &params,
                 &inst.words,
                 &raw_leaves,
@@ -960,10 +960,10 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
             )
             .unwrap();
             let mut tr_v = BinTranscript::new(b"zk-pad128");
-            bind_spine_labinius71_zk(&params, &forged.root, &mut tr_v).unwrap();
+            bind_slab_labinius71_zk(&params, &forged.root, &mut tr_v).unwrap();
             let vc = word_co.verify(&inst.layout, &pw, &mut tr_v).unwrap();
             assert_eq!(
-                verify_spine_labinius71_zk(&params, &forged.root, &vc, &forged, &mut tr_v),
+                verify_slab_labinius71_zk(&params, &forged.root, &vc, &forged, &mut tr_v),
                 Err(LaBinius71Error::ParityMismatch),
                 "SLBZ nonzero padding coeff 140 (use_raw={use_raw}) must fail ParityMismatch"
             );
@@ -972,7 +972,7 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
 
     // 4d. Root-swap regression & wire codec falsifiers.
     let mut bad_tr = BinTranscript::new(b"labinius71-zk-e2e");
-    let mut sv_swap = SpineLaBinius71ZkVerifier::new(
+    let mut sv_swap = SlabLaBinius71ZkVerifier::new(
         params.clone(),
         inst.layout.clone(),
         &proof2.root,
@@ -985,28 +985,28 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
 
     let bits = Bits { layout: &inst.layout, words: &inst.words };
     let mut tp_low = BinTranscript::new(b"zk-low-root");
-    let cs_low = commit_spine_labinius71_zk(&params, &bits, &mut rng, &mut tp_low).unwrap();
+    let cs_low = commit_slab_labinius71_zk(&params, &bits, &mut rng, &mut tp_low).unwrap();
     let (pw_low, cl_low) = word_co.prove(&bits, &mut rng, &mut tp_low).unwrap();
-    let pr_low = prove_spine_labinius71_zk(&params, &bits, cs_low, &cl_low, &mut rng, &mut tp_low).unwrap();
+    let pr_low = prove_slab_labinius71_zk(&params, &bits, cs_low, &cl_low, &mut rng, &mut tp_low).unwrap();
     let mut tv_low = BinTranscript::new(b"zk-low-root");
-    bind_spine_labinius71_zk(&params, &pr_low.root, &mut tv_low).unwrap();
+    bind_slab_labinius71_zk(&params, &pr_low.root, &mut tv_low).unwrap();
     let vc_low = word_co.verify(&inst.layout, &pw_low, &mut tv_low).unwrap();
     assert_eq!(
-        verify_spine_labinius71_zk(&params, &proof2.root, &vc_low, &pr_low, &mut tv_low.clone()),
+        verify_slab_labinius71_zk(&params, &proof2.root, &vc_low, &pr_low, &mut tv_low.clone()),
         Err(LaBinius71Error::RootMismatch)
     );
-    verify_spine_labinius71_zk(&params, &pr_low.root, &vc_low, &pr_low, &mut tv_low).unwrap();
+    verify_slab_labinius71_zk(&params, &pr_low.root, &vc_low, &pr_low, &mut tv_low).unwrap();
 
-    assert!(SpineLaBinius71ZkProof::from_bytes(&params, &wire[..wire.len() - 1]).is_none());
+    assert!(SlabLaBinius71ZkProof::from_bytes(&params, &wire[..wire.len() - 1]).is_none());
     let mut padded = wire.clone();
     padded.push(0);
-    assert!(SpineLaBinius71ZkProof::from_bytes(&params, &padded).is_none());
+    assert!(SlabLaBinius71ZkProof::from_bytes(&params, &padded).is_none());
     let mut bad_magic = wire.clone();
     bad_magic[0] ^= 1;
-    assert!(SpineLaBinius71ZkProof::from_bytes(&params, &bad_magic).is_none());
+    assert!(SlabLaBinius71ZkProof::from_bytes(&params, &bad_magic).is_none());
     let mut bad_nonce = proof.clone();
     bad_nonce.row_fold_nonce = 64;
-    assert!(SpineLaBinius71ZkProof::from_bytes(&params, &bad_nonce.to_bytes(&params)).is_none());
+    assert!(SlabLaBinius71ZkProof::from_bytes(&params, &bad_nonce.to_bytes(&params)).is_none());
 }
 
 #[test]
@@ -1020,7 +1020,7 @@ fn labinius71_batch_aggregation_u16_benchmark_and_falsifiers() {
     let agg_params = AggregatedLaBinius71Params::for_layout(&inst.layout, U).unwrap();
     assert!(agg_params.tier0_delta0() <= SecurityTier::Everyday80.max_delta0_f64());
     assert!(agg_params.root_delta0() <= SecurityTier::Everyday80.max_delta0_f64());
-    let solo_params = SpineLaBinius71Params::for_layout(&inst.layout).unwrap();
+    let solo_params = SlabLaBinius71Params::for_layout(&inst.layout).unwrap();
 
     // Build `U = 16` distinct client witness tables (varying sponge messages per client).
     let client_words: Vec<Vec<u64>> = (0..U)
@@ -1099,7 +1099,7 @@ fn labinius71_batch_aggregation_u16_benchmark_and_falsifiers() {
 
     let agg_wire = agg_proof.to_bytes(&agg_params);
     let agg_sizes = agg_proof.bytes(&agg_params);
-    assert_eq!(&agg_wire[..4], &SPINE_LABINIUS71_AGG_MAGIC);
+    assert_eq!(&agg_wire[..4], &SLAB_LABINIUS71_AGG_MAGIC);
     assert_eq!(agg_wire.len(), agg_sizes.total());
     let agg_decoded = AggregatedLaBinius71Proof::from_bytes(&agg_params, &agg_wire).unwrap();
     assert_eq!(agg_decoded, agg_proof);
@@ -1131,7 +1131,7 @@ fn labinius71_batch_aggregation_u16_benchmark_and_falsifiers() {
         let bits = Bits { layout: &inst.layout, words: &client_words[u] };
 
         let t_c = Instant::now();
-        let cstate = commit_spine_labinius71(&solo_params, &bits, &mut rng, &mut tp).unwrap();
+        let cstate = commit_slab_labinius71(&solo_params, &bits, &mut rng, &mut tp).unwrap();
         solo_commit_ms_sum += t_c.elapsed().as_secs_f64() * 1e3;
         let root_u = cstate.root().clone();
 
@@ -1142,18 +1142,18 @@ fn labinius71_batch_aggregation_u16_benchmark_and_falsifiers() {
         claims.extend(cs);
 
         let t_o = Instant::now();
-        let pr = prove_spine_labinius71(&solo_params, &bits, cstate, &claims, &mut tp).unwrap();
+        let pr = prove_slab_labinius71(&solo_params, &bits, cstate, &claims, &mut tp).unwrap();
         solo_open_ms_sum += t_o.elapsed().as_secs_f64() * 1e3;
         let wb = pr.to_bytes(&solo_params);
         solo_bytes_sum += wb.len();
 
         let mut tv = BinTranscript::new(label.as_bytes());
-        bind_spine_labinius71(&solo_params, &root_u, &mut tv).unwrap();
+        bind_slab_labinius71(&solo_params, &root_u, &mut tv).unwrap();
         let mut vclaims = word_co.verify(&inst.layout, &pw, &mut tv).unwrap();
         vclaims.extend(binext_co.verify(&inst.layout, &pb, &mut tv).unwrap());
         vclaims.extend(sponge_co.verify(&inst.layout, &ps, &mut tv).unwrap());
         let t_v = Instant::now();
-        verify_spine_labinius71(&solo_params, &root_u, &vclaims, &pr, &mut tv).unwrap();
+        verify_slab_labinius71(&solo_params, &root_u, &vclaims, &pr, &mut tv).unwrap();
         solo_verify_ms_sum += t_v.elapsed().as_secs_f64() * 1e3;
     }
 

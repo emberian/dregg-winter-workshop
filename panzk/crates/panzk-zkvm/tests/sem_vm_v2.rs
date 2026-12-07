@@ -1,5 +1,5 @@
 //! End-to-end integration tests and adversarial soundness falsifiers for Semantic zkVM v2
-//! (`panzk_zkvm::sem_vm`, `panzk_zkvm::simd_jit`, `dsig_spine`, and `dsig_compress`).
+//! (`panzk_zkvm::sem_vm`, `panzk_zkvm::simd_jit`, `dsig_slab`, and `dsig_compress`).
 //!
 //! Scenarios verified:
 //! 1. Recursive Tree / NanoBend-style ADT evaluator over `SelfShoutCo` write-once cons arena +
@@ -11,8 +11,8 @@
 //! 4. Provable `OutOfFuel` atomic state revert (`settled_root == pre_root`) + falsifiers rejecting
 //!    forged `settled_root != pre_root` or fabricated `Ok` without fuel.
 //! 5. Adversarial falsifiers (forged return value in `ChannelCo`, corrupted `SelfShoutCo` cons
-//!    read, forged lazy Merkle sibling) + compressed `SpineAkitaProof` (~28-38 KiB) roundtrip &
-//!    size comparison vs `BinPcs` + hiding `ZkSpineProver` execution!
+//!    read, forged lazy Merkle sibling) + compressed `SlabAkitaProof` (~28-38 KiB) roundtrip &
+//!    size comparison vs `BinPcs` + hiding `ZkSlabProver` execution!
 
 #![deny(warnings)]
 
@@ -485,7 +485,7 @@ fn scenario4_provable_out_of_fuel_atomic_state_revert_and_falsifiers() {
 }
 
 // ================================================================================================
-// Scenario 5: Adversarial Falsifiers + SpineAkitaProof ~28-38 KiB Compression + Hiding ZK Mode
+// Scenario 5: Adversarial Falsifiers + SlabAkitaProof ~28-38 KiB Compression + Hiding ZK Mode
 // ================================================================================================
 
 #[test]
@@ -568,7 +568,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         }
     }
 
-    // --- Part B: Compressed `SpineAkitaProof` (~28-38 KiB) roundtrip & < BinPcs opening size ---
+    // --- Part B: Compressed `SlabAkitaProof` (~28-38 KiB) roundtrip & < BinPcs opening size ---
     let binpcs_proof = merkle_prog.prove_binpcs(&m_exec, BinTarget::Qrom128, [0x54; 32]).unwrap();
     merkle_prog
         .verify_binpcs(&m_exec.statement, BinTarget::Qrom128, &binpcs_proof)
@@ -583,7 +583,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
 
     let sizes = akita_proof.opening.bytes(&akita_params);
     eprintln!(
-        "Semantic zkVM v2 Merkle DAG opening (bit_vars={}): SpineAkitaProof = {} B ({:.2} KiB, {sizes:?}) vs BinPcs(Qrom128) = {} B ({:.2} KiB) => {:.2}x smaller",
+        "Semantic zkVM v2 Merkle DAG opening (bit_vars={}): SlabAkitaProof = {} B ({:.2} KiB, {sizes:?}) vs BinPcs(Qrom128) = {} B ({:.2} KiB) => {:.2}x smaller",
         akita_params.bit_vars,
         akita_open_bytes,
         akita_open_bytes as f64 / 1024.0,
@@ -593,11 +593,11 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     );
     assert!(
         akita_open_bytes < binpcs_open_bytes && binpcs_open_bytes >= 3 * akita_open_bytes,
-        "SpineAkitaProof opening ({akita_open_bytes} B) must achieve >= 3x compression vs BinPcs ({binpcs_open_bytes} B)"
+        "SlabAkitaProof opening ({akita_open_bytes} B) must achieve >= 3x compression vs BinPcs ({binpcs_open_bytes} B)"
     );
     assert!(
         akita_open_bytes < 64 * 1024,
-        "SpineAkitaProof opening ({akita_open_bytes} B) must stay < 64 KiB ({sizes:?})"
+        "SlabAkitaProof opening ({akita_open_bytes} B) must stay < 64 KiB ({sizes:?})"
     );
 
     let akita_dec = SemVmAkitaProof::from_bytes(&merkle_prog, &akita_wire).unwrap();
@@ -650,7 +650,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     let tree_akita_params = tree_prog.akita_params(&tree_akita.trace_shape).unwrap();
     let tree_akita_bytes = tree_akita.opening.to_bytes(&tree_akita_params).len();
     eprintln!(
-        "Semantic zkVM v2 Recursive ADT tree opening (bit_vars={}): SpineAkitaProof = {} B ({:.2} KiB)",
+        "Semantic zkVM v2 Recursive ADT tree opening (bit_vars={}): SlabAkitaProof = {} B ({:.2} KiB)",
         tree_akita_params.bit_vars,
         tree_akita_bytes,
         tree_akita_bytes as f64 / 1024.0
@@ -730,8 +730,8 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
 
     use dsig_binfield::BinTranscript;
     use dsig_field::rng::XofRng;
-    use dsig_spine::spine::Bits;
-    use dsig_spine::{CoProver, CoVerifier, RaggedRegionSpec, RaggedSimdWordAndCo, SimdWordAndCo};
+    use dsig_slab::slab::Bits;
+    use dsig_slab::{CoProver, CoVerifier, RaggedRegionSpec, RaggedSimdWordAndCo, SimdWordAndCo};
 
     // Build a 6-region book with wildly skewed activation counts `[1, 4, 16, 64, 256, 0]`:
     // * `R_0`..`R_3`: 4-way fan-out tiers (`lane_vars = 0, 2, 4, 6` => `1, 4, 16, 64` activations)

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
-use dsig_spine::zk::ZkOpening;
+use dsig_slab::zk::ZkOpening;
 use panzk_zkvm::{Backend, Message, Statement, System};
 
 fn median(mut v: Vec<Duration>) -> Duration {

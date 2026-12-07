@@ -2,7 +2,7 @@
 //! compressor (`labinius71.rs`).
 //!
 //! Replaces the `Ring71` bit-table commitment, degree-3 `ZeroCheck::Bool`, and `O(2^N)` parity
-//! bridge of [`crate::wrap::SpineAkitaProver`] with a 2-tier inert-2 cyclotomic lattice hierarchy:
+//! bridge of [`crate::wrap::SlabAkitaProver`] with a 2-tier inert-2 cyclotomic lattice hierarchy:
 //!
 //! 1. **Tier-0 (`R_243 = Z[X] / Phi_243(X)`, `Phi_243(X) = X^162 + X^81 + 1`)**:
 //!    - Because `ord_243(2) = phi(243) = 162`, `Phi_243(X)` is irreducible over `F_2`, so
@@ -33,8 +33,8 @@
 //!      `sum_i (c_i mod 2) * Delta Y_i = 0` has single-draw error `1 / |C_243| = 2^-135.60` and
 //!      post-64-trial soundness error `64 / |C_243| = 2^-129.60` (`>= 128`-bit `Standard128` budget
 //!      with `1.6` bits of margin).
-//!    - **One-time parity mask discipline:** [`prove_spine_labinius71`] and
-//!      [`SpineLaBinius71Prover::open`] consume [`SpineLaBinius71CommitState`] by value so the
+//!    - **One-time parity mask discipline:** [`prove_slab_labinius71`] and
+//!      [`SlabLaBinius71Prover::open`] consume [`SlabLaBinius71CommitState`] by value so the
 //!      commit-time `mask_raw` cannot be opened twice.
 //!    - One `Ring71` `OuterLab` proof opens `root = B * (g_t || blinders || g_m)` and proves both
 //!      the prime-by-prime CRT equations `F^{(r)} z - sum c_i t_i^{(r)} = p_r h^{(r)}` and the
@@ -68,12 +68,12 @@ use dsig_lattice_pcs::ring71::{
     fp_from_small, mul_deg2_71, root_hermite_delta0_ring71, sample_deg2_71, sample_uniform71,
     sis_rank_ring71_for_tier,
 };
-use dsig_spine::{Bits, Claim, CoProver, CoVerifier, Layout};
+use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout};
 
 use crate::batch::{BatchError, BatchProof, prove_batch, verify_batch};
 
-/// Canonical 4-byte wire magic prefix for [`SpineLaBinius71Proof::to_bytes`].
-pub const SPINE_LABINIUS71_MAGIC: [u8; 4] = *b"SLB1";
+/// Canonical 4-byte wire magic prefix for [`SlabLaBinius71Proof::to_bytes`].
+pub const SLAB_LABINIUS71_MAGIC: [u8; 4] = *b"SLB1";
 
 /// Transparent CRS seed expanded into the Tier-0 `R_243`, Tier-1 `Ring71` root, and `OuterLab` matrices.
 pub const LABINIUS71_CRS_SEED: [u8; 32] = *b"dsig-compress/labinius71-crs/v1\0";
@@ -1227,7 +1227,7 @@ const fn radix_sum_pow2(bits: u32, limbs: usize) -> Option<u128> {
 
 /// Geometry and exact security bounds of the 2-tier `R_243` -> `Ring71 OuterLab` hybrid compressor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpineLaBinius71Shape {
+pub struct SlabLaBinius71Shape {
     pub bit_vars: usize,
     pub tier: SecurityTier,
     pub l_row: usize,
@@ -1259,7 +1259,7 @@ pub struct SpineLaBinius71Shape {
     pub p_max_honest: i64,
 }
 
-impl SpineLaBinius71Shape {
+impl SlabLaBinius71Shape {
     pub const fn rings_z(&self) -> usize {
         (self.n_col * R243_DEG).div_ceil(DEG71)
     }
@@ -1476,7 +1476,7 @@ impl SpineLaBinius71Shape {
 }
 
 struct ParamsInner {
-    shape: SpineLaBinius71Shape,
+    shape: SlabLaBinius71Shape,
     crs_seed: [u8; 32],
     /// Column-major Tier-0 centered Ajtai matrices `F[col][r * kappa_0 + u][k] in (-p_r/2, p_r/2]`
     /// (contiguous in L1 cache across all `3 * kappa_0` rows per column).
@@ -1495,9 +1495,9 @@ struct ParamsInner {
 /// CRS expansion is cached process-wide per `(bit_vars, tier)` in a [`OnceLock`], so cloning and
 /// repeated parameter lookups incur zero setup overhead.
 #[derive(Clone)]
-pub struct SpineLaBinius71Params {
+pub struct SlabLaBinius71Params {
     pub bit_vars: usize,
-    pub shape: SpineLaBinius71Shape,
+    pub shape: SlabLaBinius71Shape,
     inner: Arc<ParamsInner>,
 }
 
@@ -1518,7 +1518,7 @@ fn sample_ring71_ntt_matrix(rng: &mut XofRng, rows: usize, cols: usize) -> Vec<V
 }
 
 fn build_params_inner(bit_vars: usize, tier: SecurityTier, seed: [u8; 32]) -> Option<Arc<ParamsInner>> {
-    let shape = SpineLaBinius71Shape::with_tier(bit_vars, tier)?;
+    let shape = SlabLaBinius71Shape::with_tier(bit_vars, tier)?;
     let lab_plan = OuterLabPlan::build_for_tier(shape.w1_len(), shape.w1_bound_sq, tier)?;
     let mut rng = XofRng::from_seed(seed);
 
@@ -1597,13 +1597,13 @@ fn cached_params_inner(bit_vars: usize, tier: SecurityTier) -> Option<Arc<Params
     Some(guard.entry(key).or_insert_with(|| built.clone()).clone())
 }
 
-impl SpineLaBinius71Params {
+impl SlabLaBinius71Params {
     /// Build cached parameters for a `2^bit_vars`-bit table under [`SecurityTier::Everyday80`].
     pub fn new(bit_vars: usize) -> Option<Self> {
         Self::with_tier(bit_vars, SecurityTier::Everyday80)
     }
 
-    /// Build cached parameters directly from a `dsig-spine` [`Layout`].
+    /// Build cached parameters directly from a `dsig-slab` [`Layout`].
     pub fn for_layout(layout: &Layout) -> Option<Self> {
         Self::new(layout.bit_vars())
     }
@@ -1648,7 +1648,7 @@ impl SpineLaBinius71Params {
     pub fn descriptor(&self) -> Vec<u8> {
         let s = &self.shape;
         let mut out = Vec::with_capacity(4 + 32 + 8 * 14 + 128);
-        out.extend_from_slice(&SPINE_LABINIUS71_MAGIC);
+        out.extend_from_slice(&SLAB_LABINIUS71_MAGIC);
         out.extend_from_slice(&self.inner.crs_seed);
         out.push(s.tier as u8);
         for v in [
@@ -1677,9 +1677,9 @@ impl SpineLaBinius71Params {
 // Section 6: Proof Structs, Error Enum, and Canonical `SLB1` Wire Codec
 // ================================================================================================
 
-/// Byte breakdown of a canonical [`SpineLaBinius71Proof`].
+/// Byte breakdown of a canonical [`SlabLaBinius71Proof`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpineLaBinius71Bytes {
+pub struct SlabLaBinius71Bytes {
     pub magic: usize,
     pub root: usize,
     pub batch: usize,
@@ -1690,7 +1690,7 @@ pub struct SpineLaBinius71Bytes {
     pub outer_lab: usize,
 }
 
-impl SpineLaBinius71Bytes {
+impl SlabLaBinius71Bytes {
     pub fn total(&self) -> usize {
         self.magic
             + self.root
@@ -1703,9 +1703,9 @@ impl SpineLaBinius71Bytes {
     }
 }
 
-/// Compressed 2-tier `LaBinius (R_243)` -> `Ring71 OuterLab` proof discharging `dsig-spine` claims.
+/// Compressed 2-tier `LaBinius (R_243)` -> `Ring71 OuterLab` proof discharging `dsig-slab` claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpineLaBinius71Proof {
+pub struct SlabLaBinius71Proof {
     pub root: AkitaCommitment,
     pub batch: BatchProof,
     pub ring_switch: RingSwitchProof,
@@ -1715,7 +1715,7 @@ pub struct SpineLaBinius71Proof {
     pub outer_lab: OuterLabProof,
 }
 
-/// Errors returned by `SpineLaBinius71` commitment, proving, or verification.
+/// Errors returned by `SlabLaBinius71` commitment, proving, or verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaBinius71Error {
     Shape,
@@ -1749,10 +1749,10 @@ impl From<ProveError> for LaBinius71Error {
     }
 }
 
-impl SpineLaBinius71Proof {
-    pub fn bytes(&self, params: &SpineLaBinius71Params) -> SpineLaBinius71Bytes {
-        SpineLaBinius71Bytes {
-            magic: SPINE_LABINIUS71_MAGIC.len(),
+impl SlabLaBinius71Proof {
+    pub fn bytes(&self, params: &SlabLaBinius71Params) -> SlabLaBinius71Bytes {
+        SlabLaBinius71Bytes {
+            magic: SLAB_LABINIUS71_MAGIC.len(),
             root: params.shape.commit_wire_bytes(),
             batch: self.batch.byte_len(),
             ring_switch: self.ring_switch.byte_len(),
@@ -1764,9 +1764,9 @@ impl SpineLaBinius71Proof {
     }
 
     /// Canonical binary encoding: `b"SLB1" | root | batch | ring_switch | row_evals | parity | nonce | outer_lab`.
-    pub fn to_bytes(&self, params: &SpineLaBinius71Params) -> Vec<u8> {
+    pub fn to_bytes(&self, params: &SlabLaBinius71Params) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.bytes(params).total());
-        out.extend_from_slice(&SPINE_LABINIUS71_MAGIC);
+        out.extend_from_slice(&SLAB_LABINIUS71_MAGIC);
         out.extend_from_slice(&self.root.to_wire_bytes());
         out.extend_from_slice(&self.batch.to_bytes());
         out.extend_from_slice(&self.ring_switch.to_bytes());
@@ -1778,12 +1778,12 @@ impl SpineLaBinius71Proof {
         out
     }
 
-    /// Decode a canonical [`SpineLaBinius71Proof`]; returns `None` on bad magic, invalid params,
+    /// Decode a canonical [`SlabLaBinius71Proof`]; returns `None` on bad magic, invalid params,
     /// non-canonical padding bits, bad nonce, truncation, or trailing bytes.
-    pub fn from_bytes(params: &SpineLaBinius71Params, bytes: &[u8]) -> Option<Self> {
+    pub fn from_bytes(params: &SlabLaBinius71Params, bytes: &[u8]) -> Option<Self> {
         params.check().ok()?;
-        let (magic, rest) = bytes.split_at_checked(SPINE_LABINIUS71_MAGIC.len())?;
-        if magic != SPINE_LABINIUS71_MAGIC {
+        let (magic, rest) = bytes.split_at_checked(SLAB_LABINIUS71_MAGIC.len())?;
+        if magic != SLAB_LABINIUS71_MAGIC {
             return None;
         }
         let (root_b, rest) = rest.split_at_checked(params.shape.commit_wire_bytes())?;
@@ -1887,7 +1887,7 @@ fn chal_to_gf162(c: &[i8; R243_DEG]) -> Gf162 {
 /// Every internal field (including the one-time parity mask `mask_raw`) is `pub(crate)` and
 /// non-`Clone` so external callers cannot extract or reuse the commitment's parity mask across
 /// two openings.
-pub struct SpineLaBinius71CommitState {
+pub struct SlabLaBinius71CommitState {
     /// Tier-0 centered row commitments `[row][prime][u][coeff]` in `(-p_r/2, p_r/2]`.
     pub(crate) tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
     /// Decomposed digits of `tier0` packed into `Ring71Coeff` rings.
@@ -1904,7 +1904,7 @@ pub struct SpineLaBinius71CommitState {
     pub(crate) tier0_adds: usize,
 }
 
-impl SpineLaBinius71CommitState {
+impl SlabLaBinius71CommitState {
     pub fn root(&self) -> &AkitaCommitment {
         &self.root
     }
@@ -1915,12 +1915,12 @@ impl SpineLaBinius71CommitState {
 }
 
 fn finish_root_from_tier0(
-    params: &SpineLaBinius71Params,
+    params: &SlabLaBinius71Params,
     tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
     mask_raw: [i64; R243_DEG],
     blinder_seed: [u8; 32],
     tier0_adds: usize,
-) -> SpineLaBinius71CommitState {
+) -> SlabLaBinius71CommitState {
     let s = &params.shape;
     let mut flat_t = Vec::with_capacity(s.m_rows * R243_NUM_PRIMES * s.kappa_0 * R243_DEG);
     for row in &tier0 {
@@ -1956,7 +1956,7 @@ fn finish_root_from_tier0(
     let root_vec: Vec<Ring71Coeff> = par::map_range(s.kappa_root, 1, |r| {
         dot71(&params.inner.root_b_ntt[r], &root_w_ntt)
     });
-    SpineLaBinius71CommitState {
+    SlabLaBinius71CommitState {
         tier0,
         g_t,
         blinders,
@@ -1970,10 +1970,10 @@ fn finish_root_from_tier0(
 /// Commit a packed bit table `words` (`2^bit_vars / 64` `u64` words) into Tier-0 `R_243` with
 /// **additions only** (`0` leaf muls, `0` leaf NTTs) and fold into the compact `Ring71` root.
 fn commit_table_internal(
-    params: &SpineLaBinius71Params,
+    params: &SlabLaBinius71Params,
     words: &[u64],
     rng: &mut XofRng,
-) -> SpineLaBinius71CommitState {
+) -> SlabLaBinius71CommitState {
     let s = &params.shape;
     let m_rows = s.m_rows;
     let n_col = s.n_col;
@@ -2053,11 +2053,11 @@ fn commit_table_internal(
 /// Commit an arbitrary raw `R_243` leaf matrix `raw_leaves[row][col]` (including coefficients
 /// `128..162`, used by adversarial tests verifying that nonzero values in `128..162` are rejected).
 pub fn commit_raw_r243_leaves(
-    params: &SpineLaBinius71Params,
+    params: &SlabLaBinius71Params,
     raw_leaves: &[Vec<[i16; R243_DEG]>],
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71CommitState, LaBinius71Error> {
+) -> Result<SlabLaBinius71CommitState, LaBinius71Error> {
     params.check()?;
     let s = &params.shape;
     if raw_leaves.len() != s.m_rows || raw_leaves.iter().any(|r| r.len() != s.n_col) {
@@ -2107,7 +2107,7 @@ pub fn commit_raw_r243_leaves(
 /// evaluated at `theta[t]^k` with independent uniform scalars `sigma1[t], sigma2[t]` per JL copy
 /// (`0` NTTs — uses the exact `O(162)` geometric adjoint [`transpose_mul_phi243_geom`]).
 fn build_round0_extra_traces(
-    params: &SpineLaBinius71Params,
+    params: &SlabLaBinius71Params,
     c_rows: &[[i8; R243_DEG]],
     beta_col: &[Gf162],
     blinded_parity: &[i64; R243_DEG],
@@ -2288,7 +2288,7 @@ fn build_round0_extra_traces(
 /// Assemble the single batched `Ring71` linear form for `OuterLab` round 0:
 /// `sum_{r < kappa_root} alpha^{r+1} (B[r] * root_w) + sum_{t < 3} gamma_t * <l_tr[t], W_1>`.
 fn build_round0_aggregated_lane(
-    params: &SpineLaBinius71Params,
+    params: &SlabLaBinius71Params,
     root: &AkitaCommitment,
     alpha: &Ring71Ntt,
     gammas: &[[Fp; 3]; JL_COPIES],
@@ -2346,14 +2346,14 @@ fn build_round0_aggregated_lane(
 /// Core prover accepting either packed bit words (`raw_leaves = None`) or explicit raw `R_243`
 /// leaf polynomials (`raw_leaves = Some(...)`, used by adversarial tests).
 fn prove_core(
-    params: &SpineLaBinius71Params,
+    params: &SlabLaBinius71Params,
     words: &[u64],
     raw_leaves: Option<&[Vec<[i16; R243_DEG]>]>,
     use_raw_in_ring_switch: bool,
-    commit: &SpineLaBinius71CommitState,
+    commit: &SlabLaBinius71CommitState,
     claims: &[Claim],
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71Proof, LaBinius71Error> {
+) -> Result<SlabLaBinius71Proof, LaBinius71Error> {
     params.check()?;
     let s = &params.shape;
     if words.len() != (1usize << (params.bit_vars - 6))
@@ -2606,7 +2606,7 @@ fn prove_core(
         build_round0_aggregated_lane(params, &commit.root, &alpha0, &gammas0, &ws0, &jl0.trace_elems, padded_len);
     let outer_lab = prove_after_round0_jl(crs, plan, tr, committed, jl0, lane0, rhs0)?;
 
-    Ok(SpineLaBinius71Proof {
+    Ok(SlabLaBinius71Proof {
         root: commit.root.clone(),
         batch,
         ring_switch,
@@ -2618,17 +2618,17 @@ fn prove_core(
 }
 
 // ================================================================================================
-// Section 8: Public Low-Level Functions & High-Level `SpineLaBinius71Prover` / `Verifier`
+// Section 8: Public Low-Level Functions & High-Level `SlabLaBinius71Prover` / `Verifier`
 // ================================================================================================
 
-/// Commit a `dsig-spine` [`Bits`] table under [`SpineLaBinius71Params`] using `rng` and bind
+/// Commit a `dsig-slab` [`Bits`] table under [`SlabLaBinius71Params`] using `rng` and bind
 /// parameters and root commitment into `t` before any coprocessor runs.
-pub fn commit_spine_labinius71(
-    params: &SpineLaBinius71Params,
+pub fn commit_slab_labinius71(
+    params: &SlabLaBinius71Params,
     table: &Bits<'_>,
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71CommitState, LaBinius71Error> {
+) -> Result<SlabLaBinius71CommitState, LaBinius71Error> {
     params.check()?;
     if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
         return Err(LaBinius71Error::Shape);
@@ -2639,19 +2639,19 @@ pub fn commit_spine_labinius71(
     Ok(state)
 }
 
-/// [`commit_spine_labinius71`] seeded from the OS CSPRNG (`XofRng::from_os()`).
-pub fn commit_spine_labinius71_os(
-    params: &SpineLaBinius71Params,
+/// [`commit_slab_labinius71`] seeded from the OS CSPRNG (`XofRng::from_os()`).
+pub fn commit_slab_labinius71_os(
+    params: &SlabLaBinius71Params,
     table: &Bits<'_>,
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71CommitState, LaBinius71Error> {
+) -> Result<SlabLaBinius71CommitState, LaBinius71Error> {
     let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
-    commit_spine_labinius71(params, table, &mut rng, t)
+    commit_slab_labinius71(params, table, &mut rng, t)
 }
 
-/// Verifier-side binding matching [`commit_spine_labinius71`]: call before running coprocessors.
-pub fn bind_spine_labinius71(
-    params: &SpineLaBinius71Params,
+/// Verifier-side binding matching [`commit_slab_labinius71`]: call before running coprocessors.
+pub fn bind_slab_labinius71(
+    params: &SlabLaBinius71Params,
     root: &AkitaCommitment,
     t: &mut BinTranscript,
 ) -> Result<(), LaBinius71Error> {
@@ -2664,18 +2664,18 @@ pub fn bind_spine_labinius71(
     Ok(())
 }
 
-/// Discharge an arbitrary non-empty slice of `dsig-spine` [`Claim`]s against a committed
-/// [`SpineLaBinius71CommitState`] on the shared [`BinTranscript`].
+/// Discharge an arbitrary non-empty slice of `dsig-slab` [`Claim`]s against a committed
+/// [`SlabLaBinius71CommitState`] on the shared [`BinTranscript`].
 ///
-/// Consumes `commit` by value (matching [`SpineLaBinius71Prover::open`]) so the commit-time
+/// Consumes `commit` by value (matching [`SlabLaBinius71Prover::open`]) so the commit-time
 /// one-time parity mask `mask_raw` cannot be reused across two openings.
-pub fn prove_spine_labinius71(
-    params: &SpineLaBinius71Params,
+pub fn prove_slab_labinius71(
+    params: &SlabLaBinius71Params,
     table: &Bits<'_>,
-    commit: SpineLaBinius71CommitState,
+    commit: SlabLaBinius71CommitState,
     claims: &[Claim],
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71Proof, LaBinius71Error> {
+) -> Result<SlabLaBinius71Proof, LaBinius71Error> {
     if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
         return Err(LaBinius71Error::Shape);
     }
@@ -2686,25 +2686,25 @@ pub fn prove_spine_labinius71(
 /// nonzero entries in coefficients `128..162`) against `commit` and `words`.
 ///
 /// Consumes `commit` by value so `mask_raw` is single-use.
-pub fn prove_spine_labinius71_raw_leaves(
-    params: &SpineLaBinius71Params,
+pub fn prove_slab_labinius71_raw_leaves(
+    params: &SlabLaBinius71Params,
     words: &[u64],
     raw_leaves: &[Vec<[i16; R243_DEG]>],
     use_raw_in_ring_switch: bool,
-    commit: SpineLaBinius71CommitState,
+    commit: SlabLaBinius71CommitState,
     claims: &[Claim],
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71Proof, LaBinius71Error> {
+) -> Result<SlabLaBinius71Proof, LaBinius71Error> {
     prove_core(params, words, Some(raw_leaves), use_raw_in_ring_switch, &commit, claims, t)
 }
 
-/// Verify a [`SpineLaBinius71Proof`] discharging `claims` against `expected_root` on the shared
+/// Verify a [`SlabLaBinius71Proof`] discharging `claims` against `expected_root` on the shared
 /// [`BinTranscript`].
-pub fn verify_spine_labinius71(
-    params: &SpineLaBinius71Params,
+pub fn verify_slab_labinius71(
+    params: &SlabLaBinius71Params,
     expected_root: &AkitaCommitment,
     claims: &[Claim],
-    proof: &SpineLaBinius71Proof,
+    proof: &SlabLaBinius71Proof,
     t: &mut BinTranscript,
 ) -> Result<(), LaBinius71Error> {
     params.check()?;
@@ -2791,20 +2791,20 @@ pub fn verify_spine_labinius71(
     Ok(())
 }
 
-/// High-level `dsig-spine` prover driver backed by [`SpineLaBinius71Proof`].
-pub struct SpineLaBinius71Prover {
-    params: SpineLaBinius71Params,
+/// High-level `dsig-slab` prover driver backed by [`SlabLaBinius71Proof`].
+pub struct SlabLaBinius71Prover {
+    params: SlabLaBinius71Params,
     layout: Layout,
     words: Vec<u64>,
-    commit: SpineLaBinius71CommitState,
+    commit: SlabLaBinius71CommitState,
     claims: Vec<Claim>,
     runs: usize,
 }
 
-impl SpineLaBinius71Prover {
+impl SlabLaBinius71Prover {
     /// Commit `words` (`layout.words()` long), bind `statement` and the root commitment into `t`.
     pub fn commit(
-        params: SpineLaBinius71Params,
+        params: SlabLaBinius71Params,
         layout: Layout,
         words: Vec<u64>,
         statement: &[u8],
@@ -2816,7 +2816,7 @@ impl SpineLaBinius71Prover {
         }
         t.absorb(LABEL_STATEMENT, statement);
         let bits = Bits { layout: &layout, words: &words };
-        let commit = commit_spine_labinius71(&params, &bits, rng, t)?;
+        let commit = commit_slab_labinius71(&params, &bits, rng, t)?;
         Ok(Self { params, layout, words, commit, claims: Vec::new(), runs: 0 })
     }
 
@@ -2828,7 +2828,7 @@ impl SpineLaBinius71Prover {
         self.commit.root()
     }
 
-    /// Run a transparent `dsig-spine` coprocessor on the shared table and record its claims.
+    /// Run a transparent `dsig-slab` coprocessor on the shared table and record its claims.
     pub fn run<C: CoProver>(&mut self, co: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, C::Error> {
         t.absorb(LABEL_RUN, &(self.runs as u64).to_le_bytes());
         self.runs += 1;
@@ -2843,26 +2843,26 @@ impl SpineLaBinius71Prover {
         self.claims.extend(claims);
     }
 
-    /// Discharge all collected claims into one compressed [`SpineLaBinius71Proof`].
-    pub fn open(self, t: &mut BinTranscript) -> Result<SpineLaBinius71Proof, LaBinius71Error> {
+    /// Discharge all collected claims into one compressed [`SlabLaBinius71Proof`].
+    pub fn open(self, t: &mut BinTranscript) -> Result<SlabLaBinius71Proof, LaBinius71Error> {
         let bits = Bits { layout: &self.layout, words: &self.words };
-        prove_spine_labinius71(&self.params, &bits, self.commit, &self.claims, t)
+        prove_slab_labinius71(&self.params, &bits, self.commit, &self.claims, t)
     }
 }
 
-/// High-level `dsig-spine` verifier driver matching [`SpineLaBinius71Prover`].
-pub struct SpineLaBinius71Verifier {
-    params: SpineLaBinius71Params,
+/// High-level `dsig-slab` verifier driver matching [`SlabLaBinius71Prover`].
+pub struct SlabLaBinius71Verifier {
+    params: SlabLaBinius71Params,
     layout: Layout,
     root: AkitaCommitment,
     claims: Vec<Claim>,
     runs: usize,
 }
 
-impl SpineLaBinius71Verifier {
+impl SlabLaBinius71Verifier {
     /// Bind `statement` and `root` into `t` before running coprocessor verifiers.
     pub fn new(
-        params: SpineLaBinius71Params,
+        params: SlabLaBinius71Params,
         layout: Layout,
         root: &AkitaCommitment,
         statement: &[u8],
@@ -2872,7 +2872,7 @@ impl SpineLaBinius71Verifier {
             return Err(LaBinius71Error::Shape);
         }
         t.absorb(LABEL_STATEMENT, statement);
-        bind_spine_labinius71(&params, root, t)?;
+        bind_slab_labinius71(&params, root, t)?;
         Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
     }
 
@@ -2895,11 +2895,11 @@ impl SpineLaBinius71Verifier {
     }
 
     /// Verify `opening` against the bound root and every recorded claim.
-    pub fn finish(self, opening: &SpineLaBinius71Proof, t: &mut BinTranscript) -> Result<(), LaBinius71Error> {
+    pub fn finish(self, opening: &SlabLaBinius71Proof, t: &mut BinTranscript) -> Result<(), LaBinius71Error> {
         if opening.root != self.root {
             return Err(LaBinius71Error::RootMismatch);
         }
-        verify_spine_labinius71(&self.params, &self.root, &self.claims, opening, t)
+        verify_slab_labinius71(&self.params, &self.root, &self.claims, opening, t)
     }
 }
 
@@ -2907,8 +2907,8 @@ impl SpineLaBinius71Verifier {
 // Section 9: Zero-Knowledge `LaBinius71` (`SLBZ` v1)
 // ================================================================================================
 
-/// Canonical 4-byte wire magic prefix for [`SpineLaBinius71ZkProof::to_bytes`].
-pub const SPINE_LABINIUS71_ZK_MAGIC: [u8; 4] = *b"SLBZ";
+/// Canonical 4-byte wire magic prefix for [`SlabLaBinius71ZkProof::to_bytes`].
+pub const SLAB_LABINIUS71_ZK_MAGIC: [u8; 4] = *b"SLBZ";
 
 /// Transparent CRS seed expanded into the `SLBZ` Tier-0 `R_243`, Tier-1 `Ring71` root & mask, and
 /// `OuterLab` matrices.
@@ -3149,7 +3149,7 @@ fn binext_round_eval(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt 
 
 /// Geometry and exact Core-SVP Module-SIS / wraparound bounds of `SLBZ` v1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpineLaBinius71ZkShape {
+pub struct SlabLaBinius71ZkShape {
     pub bit_vars: usize,
     pub tier: SecurityTier,
     pub l_row: usize,
@@ -3171,7 +3171,7 @@ pub struct SpineLaBinius71ZkShape {
     pub p_max_honest: i64,
 }
 
-impl SpineLaBinius71ZkShape {
+impl SlabLaBinius71ZkShape {
     /// Total Tier-0 rows including the 1 random `{0, 1}` blinding row `W_{m_rows}`.
     pub const fn m_rows_total(&self) -> usize {
         self.m_rows + 1
@@ -3423,7 +3423,7 @@ impl SpineLaBinius71ZkShape {
 }
 
 struct ZkParamsInner {
-    shape: SpineLaBinius71ZkShape,
+    shape: SlabLaBinius71ZkShape,
     crs_seed: [u8; 32],
     tier0_f_by_col: Vec<Vec<[i16; R243_DEG]>>,
     tier0_f_double_by_col: Vec<Vec<[u16; 2 * R243_IDX]>>,
@@ -3433,11 +3433,11 @@ struct ZkParamsInner {
     lab_crs: OuterLabCrs,
 }
 
-/// Public parameters of zero-knowledge `SpineLaBinius71Zk` (`SLBZ` v1), cached per `(bit_vars, tier)`.
+/// Public parameters of zero-knowledge `SlabLaBinius71Zk` (`SLBZ` v1), cached per `(bit_vars, tier)`.
 #[derive(Clone)]
-pub struct SpineLaBinius71ZkParams {
+pub struct SlabLaBinius71ZkParams {
     pub bit_vars: usize,
-    pub shape: SpineLaBinius71ZkShape,
+    pub shape: SlabLaBinius71ZkShape,
     inner: Arc<ZkParamsInner>,
 }
 
@@ -3494,7 +3494,7 @@ fn sample_tier0_f_tables(
 }
 
 fn build_zk_params_inner(bit_vars: usize, tier: SecurityTier, seed: [u8; 32]) -> Option<Arc<ZkParamsInner>> {
-    let shape = SpineLaBinius71ZkShape::with_tier(bit_vars, tier)?;
+    let shape = SlabLaBinius71ZkShape::with_tier(bit_vars, tier)?;
     let lab_plan = OuterLabPlan::build_for_tier(shape.w1_len(), shape.w1_bound_sq, tier)?;
     let mut rng = XofRng::from_seed(seed);
     let (tier0_f_by_col, tier0_f_double_by_col) = sample_tier0_f_tables(&mut rng, shape.kappa_0, shape.n_col);
@@ -3528,7 +3528,7 @@ fn cached_zk_params_inner(bit_vars: usize, tier: SecurityTier) -> Option<Arc<ZkP
     Some(guard.entry(key).or_insert_with(|| built.clone()).clone())
 }
 
-impl SpineLaBinius71ZkParams {
+impl SlabLaBinius71ZkParams {
     pub fn new(bit_vars: usize) -> Option<Self> {
         Self::with_tier(bit_vars, SecurityTier::Everyday80)
     }
@@ -3566,7 +3566,7 @@ impl SpineLaBinius71ZkParams {
     pub fn descriptor(&self) -> Vec<u8> {
         let s = &self.shape;
         let mut out = Vec::with_capacity(4 + 32 + 8 * 14 + 128);
-        out.extend_from_slice(&SPINE_LABINIUS71_ZK_MAGIC);
+        out.extend_from_slice(&SLAB_LABINIUS71_ZK_MAGIC);
         out.extend_from_slice(&self.inner.crs_seed);
         out.push(s.tier as u8);
         for v in [
@@ -3592,7 +3592,7 @@ impl SpineLaBinius71ZkParams {
 }
 
 /// One-time `SLBZ` commitment state (all internal fields crate-private & non-`Clone`).
-pub struct SpineLaBinius71ZkCommitState {
+pub struct SlabLaBinius71ZkCommitState {
     pub(crate) blind_row: Vec<Gf162>,
     pub(crate) tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
     pub(crate) g_t: Vec<Ring71Coeff>,
@@ -3603,7 +3603,7 @@ pub struct SpineLaBinius71ZkCommitState {
     pub(crate) tier0_adds: usize,
 }
 
-impl SpineLaBinius71ZkCommitState {
+impl SlabLaBinius71ZkCommitState {
     pub fn root(&self) -> &AkitaCommitment {
         &self.root
     }
@@ -3613,9 +3613,9 @@ impl SpineLaBinius71ZkCommitState {
     }
 }
 
-/// Byte breakdown of a canonical [`SpineLaBinius71ZkProof`] (`SLBZ` v1).
+/// Byte breakdown of a canonical [`SlabLaBinius71ZkProof`] (`SLBZ` v1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpineLaBinius71ZkBytes {
+pub struct SlabLaBinius71ZkBytes {
     pub magic: usize,
     pub root: usize,
     pub u_zk_commit: usize,
@@ -3627,7 +3627,7 @@ pub struct SpineLaBinius71ZkBytes {
     pub outer_lab: usize,
 }
 
-impl SpineLaBinius71ZkBytes {
+impl SlabLaBinius71ZkBytes {
     pub fn total(&self) -> usize {
         self.magic
             + self.root
@@ -3645,7 +3645,7 @@ impl SpineLaBinius71ZkBytes {
 /// sumcheck, the `(N - 7)`-round `GF(2^162)` ring-switching sumcheck, and all `m_rows` Tier-0
 /// row evaluations `Y_i` under committed masks and a random `{0, 1}` blinding row `W_{m_rows}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpineLaBinius71ZkProof {
+pub struct SlabLaBinius71ZkProof {
     pub root: AkitaCommitment,
     pub u_zk_commit: AkitaCommitment,
     pub batch_mask_sum: BinExt,
@@ -3660,16 +3660,16 @@ pub struct SpineLaBinius71ZkProof {
     pub outer_lab: OuterLabProof,
 }
 
-impl SpineLaBinius71ZkProof {
+impl SlabLaBinius71ZkProof {
     fn gf162_packed_count(bit_vars: usize, m_rows: usize) -> usize {
         let hi_vars = bit_vars - R243_LEAF_LOG2;
         1 + 2 * hi_vars + m_rows + 1
     }
 
-    pub fn bytes(&self, params: &SpineLaBinius71ZkParams) -> SpineLaBinius71ZkBytes {
+    pub fn bytes(&self, params: &SlabLaBinius71ZkParams) -> SlabLaBinius71ZkBytes {
         let gf_cnt = Self::gf162_packed_count(params.bit_vars, params.shape.m_rows);
-        SpineLaBinius71ZkBytes {
-            magic: SPINE_LABINIUS71_ZK_MAGIC.len(),
+        SlabLaBinius71ZkBytes {
+            magic: SLAB_LABINIUS71_ZK_MAGIC.len(),
             root: params.shape.commit_wire_bytes(),
             u_zk_commit: params.shape.commit_wire_bytes(),
             zk_batch: (1 + 2 * self.batch_rounds.len()) * BIN_EXT_BYTES,
@@ -3681,9 +3681,9 @@ impl SpineLaBinius71ZkProof {
         }
     }
 
-    pub fn to_bytes(&self, params: &SpineLaBinius71ZkParams) -> Vec<u8> {
+    pub fn to_bytes(&self, params: &SlabLaBinius71ZkParams) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.bytes(params).total());
-        out.extend_from_slice(&SPINE_LABINIUS71_ZK_MAGIC);
+        out.extend_from_slice(&SLAB_LABINIUS71_ZK_MAGIC);
         out.extend_from_slice(&self.root.to_wire_bytes());
         out.extend_from_slice(&self.u_zk_commit.to_wire_bytes());
         out.extend_from_slice(&self.batch_mask_sum.to_bytes());
@@ -3710,11 +3710,11 @@ impl SpineLaBinius71ZkProof {
         out
     }
 
-    pub fn from_bytes(params: &SpineLaBinius71ZkParams, bytes: &[u8]) -> Option<Self> {
+    pub fn from_bytes(params: &SlabLaBinius71ZkParams, bytes: &[u8]) -> Option<Self> {
         params.check().ok()?;
         let s = &params.shape;
-        let (magic, rest) = bytes.split_at_checked(SPINE_LABINIUS71_ZK_MAGIC.len())?;
-        if magic != SPINE_LABINIUS71_ZK_MAGIC {
+        let (magic, rest) = bytes.split_at_checked(SLAB_LABINIUS71_ZK_MAGIC.len())?;
+        if magic != SLAB_LABINIUS71_ZK_MAGIC {
             return None;
         }
         let (root_b, rest) = rest.split_at_checked(s.commit_wire_bytes())?;
@@ -3838,13 +3838,13 @@ fn commit_tier0_gf162_row(
 }
 
 fn finish_zk_root_from_tier0(
-    params: &SpineLaBinius71ZkParams,
+    params: &SlabLaBinius71ZkParams,
     blind_row: Vec<Gf162>,
     tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
     mask_raw: [i64; R243_DEG],
     blinder_seed: [u8; 32],
     tier0_adds: usize,
-) -> SpineLaBinius71ZkCommitState {
+) -> SlabLaBinius71ZkCommitState {
     let s = &params.shape;
     debug_assert_eq!(tier0.len(), s.m_rows_total());
     let mut flat_t = Vec::with_capacity(s.m_rows_total() * R243_NUM_PRIMES * s.kappa_0 * R243_DEG);
@@ -3881,7 +3881,7 @@ fn finish_zk_root_from_tier0(
     let root_vec: Vec<Ring71Coeff> = par::map_range(s.kappa_root, 1, |r| {
         dot71(&params.inner.root_b_ntt[r], &root_w_ntt)
     });
-    SpineLaBinius71ZkCommitState {
+    SlabLaBinius71ZkCommitState {
         blind_row,
         tier0,
         g_t,
@@ -3893,14 +3893,14 @@ fn finish_zk_root_from_tier0(
     }
 }
 
-/// Commit a `dsig-spine` [`Bits`] table under [`SpineLaBinius71ZkParams`] with 1 fresh random
+/// Commit a `dsig-slab` [`Bits`] table under [`SlabLaBinius71ZkParams`] with 1 fresh random
 /// `{0, 1}` Tier-0 blinding row `W_{m_rows}` and Module-LWE root blinders.
-pub fn commit_spine_labinius71_zk(
-    params: &SpineLaBinius71ZkParams,
+pub fn commit_slab_labinius71_zk(
+    params: &SlabLaBinius71ZkParams,
     table: &Bits<'_>,
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71ZkCommitState, LaBinius71Error> {
+) -> Result<SlabLaBinius71ZkCommitState, LaBinius71Error> {
     params.check()?;
     if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
         return Err(LaBinius71Error::Shape);
@@ -3938,19 +3938,19 @@ pub fn commit_spine_labinius71_zk(
     Ok(state)
 }
 
-/// [`commit_spine_labinius71_zk`] seeded from the OS CSPRNG.
-pub fn commit_spine_labinius71_zk_os(
-    params: &SpineLaBinius71ZkParams,
+/// [`commit_slab_labinius71_zk`] seeded from the OS CSPRNG.
+pub fn commit_slab_labinius71_zk_os(
+    params: &SlabLaBinius71ZkParams,
     table: &Bits<'_>,
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71ZkCommitState, LaBinius71Error> {
+) -> Result<SlabLaBinius71ZkCommitState, LaBinius71Error> {
     let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
-    commit_spine_labinius71_zk(params, table, &mut rng, t)
+    commit_slab_labinius71_zk(params, table, &mut rng, t)
 }
 
-/// Verifier-side binding matching [`commit_spine_labinius71_zk`].
-pub fn bind_spine_labinius71_zk(
-    params: &SpineLaBinius71ZkParams,
+/// Verifier-side binding matching [`commit_slab_labinius71_zk`].
+pub fn bind_slab_labinius71_zk(
+    params: &SlabLaBinius71ZkParams,
     root: &AkitaCommitment,
     t: &mut BinTranscript,
 ) -> Result<(), LaBinius71Error> {
@@ -3966,11 +3966,11 @@ pub fn bind_spine_labinius71_zk(
 /// Adversarial test helper: commit raw `R_243` leaves (allowing nonzero coeffs in `128..162`)
 /// alongside a fresh random blinding row `W_{m_rows}` under `SLBZ`.
 pub fn commit_raw_r243_leaves_zk(
-    params: &SpineLaBinius71ZkParams,
+    params: &SlabLaBinius71ZkParams,
     raw_leaves: &[Vec<[i16; R243_DEG]>],
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71ZkCommitState, LaBinius71Error> {
+) -> Result<SlabLaBinius71ZkCommitState, LaBinius71Error> {
     params.check()?;
     let s = &params.shape;
     if raw_leaves.len() != s.m_rows || raw_leaves.iter().any(|r| r.len() != s.n_col) {
@@ -4270,7 +4270,7 @@ fn eval_gf162_theta_lut(e: Gf162, lut: &[[Fp; 256]; 21]) -> Fp {
 
 #[allow(clippy::too_many_arguments)]
 fn build_zk_round0_extra_traces(
-    params: &SpineLaBinius71ZkParams,
+    params: &SlabLaBinius71ZkParams,
     c_rows: &[[i8; R243_DEG]],
     beta_col: &[Gf162],
     omega_hat: &[Gf162],
@@ -4449,7 +4449,7 @@ fn build_zk_round0_extra_traces(
 
 #[allow(clippy::too_many_arguments)]
 fn build_zk_round0_aggregated_lane(
-    params: &SpineLaBinius71ZkParams,
+    params: &SlabLaBinius71ZkParams,
     root: &AkitaCommitment,
     u_zk_commit: &AkitaCommitment,
     alpha: &Ring71Ntt,
@@ -4533,15 +4533,15 @@ fn build_zk_round0_aggregated_lane(
 
 #[allow(clippy::too_many_arguments)]
 fn prove_zk_core(
-    params: &SpineLaBinius71ZkParams,
+    params: &SlabLaBinius71ZkParams,
     words: &[u64],
     raw_leaves: Option<&[Vec<[i16; R243_DEG]>]>,
     use_raw_in_ring_switch: bool,
-    commit: SpineLaBinius71ZkCommitState,
+    commit: SlabLaBinius71ZkCommitState,
     claims: &[Claim],
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71ZkProof, LaBinius71Error> {
+) -> Result<SlabLaBinius71ZkProof, LaBinius71Error> {
     params.check()?;
     let s = &params.shape;
     let n = params.bit_vars;
@@ -5067,7 +5067,7 @@ fn prove_zk_core(
     );
     let outer_lab = prove_after_round0_jl(crs, plan, tr, committed, jl0, lane0, rhs0)?;
 
-    Ok(SpineLaBinius71ZkProof {
+    Ok(SlabLaBinius71ZkProof {
         root: commit.root,
         u_zk_commit,
         batch_mask_sum,
@@ -5084,14 +5084,14 @@ fn prove_zk_core(
 }
 
 /// Prove `claims` in zero-knowledge (`SLBZ` v1), consuming `commit` by value.
-pub fn prove_spine_labinius71_zk(
-    params: &SpineLaBinius71ZkParams,
+pub fn prove_slab_labinius71_zk(
+    params: &SlabLaBinius71ZkParams,
     table: &Bits<'_>,
-    commit: SpineLaBinius71ZkCommitState,
+    commit: SlabLaBinius71ZkCommitState,
     claims: &[Claim],
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71ZkProof, LaBinius71Error> {
+) -> Result<SlabLaBinius71ZkProof, LaBinius71Error> {
     if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
         return Err(LaBinius71Error::Shape);
     }
@@ -5100,25 +5100,25 @@ pub fn prove_spine_labinius71_zk(
 
 /// Adversarial test helper: run `SLBZ` prover with raw `R_243` leaves (nonzero coeffs in `128..162`).
 #[allow(clippy::too_many_arguments)]
-pub fn prove_spine_labinius71_zk_raw_leaves(
-    params: &SpineLaBinius71ZkParams,
+pub fn prove_slab_labinius71_zk_raw_leaves(
+    params: &SlabLaBinius71ZkParams,
     words: &[u64],
     raw_leaves: &[Vec<[i16; R243_DEG]>],
     use_raw_in_ring_switch: bool,
-    commit: SpineLaBinius71ZkCommitState,
+    commit: SlabLaBinius71ZkCommitState,
     claims: &[Claim],
     rng: &mut XofRng,
     t: &mut BinTranscript,
-) -> Result<SpineLaBinius71ZkProof, LaBinius71Error> {
+) -> Result<SlabLaBinius71ZkProof, LaBinius71Error> {
     prove_zk_core(params, words, Some(raw_leaves), use_raw_in_ring_switch, commit, claims, rng, t)
 }
 
-/// Verify a zero-knowledge [`SpineLaBinius71ZkProof`] (`SLBZ` v1) against `expected_root` and `claims`.
-pub fn verify_spine_labinius71_zk(
-    params: &SpineLaBinius71ZkParams,
+/// Verify a zero-knowledge [`SlabLaBinius71ZkProof`] (`SLBZ` v1) against `expected_root` and `claims`.
+pub fn verify_slab_labinius71_zk(
+    params: &SlabLaBinius71ZkParams,
     expected_root: &AkitaCommitment,
     claims: &[Claim],
-    proof: &SpineLaBinius71ZkProof,
+    proof: &SlabLaBinius71ZkProof,
     t: &mut BinTranscript,
 ) -> Result<(), LaBinius71Error> {
     params.check()?;
@@ -5303,19 +5303,19 @@ pub fn verify_spine_labinius71_zk(
     Ok(())
 }
 
-/// High-level zero-knowledge `dsig-spine` prover driver backed by `SLBZ` v1.
-pub struct SpineLaBinius71ZkProver {
-    params: SpineLaBinius71ZkParams,
+/// High-level zero-knowledge `dsig-slab` prover driver backed by `SLBZ` v1.
+pub struct SlabLaBinius71ZkProver {
+    params: SlabLaBinius71ZkParams,
     layout: Layout,
     words: Vec<u64>,
-    commit: SpineLaBinius71ZkCommitState,
+    commit: SlabLaBinius71ZkCommitState,
     claims: Vec<Claim>,
     runs: usize,
 }
 
-impl SpineLaBinius71ZkProver {
+impl SlabLaBinius71ZkProver {
     pub fn commit(
-        params: SpineLaBinius71ZkParams,
+        params: SlabLaBinius71ZkParams,
         layout: Layout,
         words: Vec<u64>,
         statement: &[u8],
@@ -5327,7 +5327,7 @@ impl SpineLaBinius71ZkProver {
         }
         t.absorb(LABEL_ZK_STATEMENT, statement);
         let bits = Bits { layout: &layout, words: &words };
-        let commit = commit_spine_labinius71_zk(&params, &bits, rng, t)?;
+        let commit = commit_slab_labinius71_zk(&params, &bits, rng, t)?;
         Ok(Self { params, layout, words, commit, claims: Vec::new(), runs: 0 })
     }
 
@@ -5352,29 +5352,29 @@ impl SpineLaBinius71ZkProver {
         self.claims.extend(claims);
     }
 
-    pub fn open(self, rng: &mut XofRng, t: &mut BinTranscript) -> Result<SpineLaBinius71ZkProof, LaBinius71Error> {
+    pub fn open(self, rng: &mut XofRng, t: &mut BinTranscript) -> Result<SlabLaBinius71ZkProof, LaBinius71Error> {
         let bits = Bits { layout: &self.layout, words: &self.words };
-        prove_spine_labinius71_zk(&self.params, &bits, self.commit, &self.claims, rng, t)
+        prove_slab_labinius71_zk(&self.params, &bits, self.commit, &self.claims, rng, t)
     }
 
-    pub fn open_os(self, t: &mut BinTranscript) -> Result<SpineLaBinius71ZkProof, LaBinius71Error> {
+    pub fn open_os(self, t: &mut BinTranscript) -> Result<SlabLaBinius71ZkProof, LaBinius71Error> {
         let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
         self.open(&mut rng, t)
     }
 }
 
-/// High-level zero-knowledge `dsig-spine` verifier driver matching [`SpineLaBinius71ZkProver`].
-pub struct SpineLaBinius71ZkVerifier {
-    params: SpineLaBinius71ZkParams,
+/// High-level zero-knowledge `dsig-slab` verifier driver matching [`SlabLaBinius71ZkProver`].
+pub struct SlabLaBinius71ZkVerifier {
+    params: SlabLaBinius71ZkParams,
     layout: Layout,
     root: AkitaCommitment,
     claims: Vec<Claim>,
     runs: usize,
 }
 
-impl SpineLaBinius71ZkVerifier {
+impl SlabLaBinius71ZkVerifier {
     pub fn new(
-        params: SpineLaBinius71ZkParams,
+        params: SlabLaBinius71ZkParams,
         layout: Layout,
         root: &AkitaCommitment,
         statement: &[u8],
@@ -5384,7 +5384,7 @@ impl SpineLaBinius71ZkVerifier {
             return Err(LaBinius71Error::Shape);
         }
         t.absorb(LABEL_ZK_STATEMENT, statement);
-        bind_spine_labinius71_zk(&params, root, t)?;
+        bind_slab_labinius71_zk(&params, root, t)?;
         Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
     }
 
@@ -5404,11 +5404,11 @@ impl SpineLaBinius71ZkVerifier {
         self.claims.extend(claims);
     }
 
-    pub fn finish(self, opening: &SpineLaBinius71ZkProof, t: &mut BinTranscript) -> Result<(), LaBinius71Error> {
+    pub fn finish(self, opening: &SlabLaBinius71ZkProof, t: &mut BinTranscript) -> Result<(), LaBinius71Error> {
         if opening.root != self.root {
             return Err(LaBinius71Error::RootMismatch);
         }
-        verify_spine_labinius71_zk(&self.params, &self.root, &self.claims, opening, t)
+        verify_slab_labinius71_zk(&self.params, &self.root, &self.claims, opening, t)
     }
 }
 
@@ -5657,7 +5657,7 @@ pub fn simulate_zk_binary_view(
 // ================================================================================================
 
 /// Canonical 4-byte wire magic prefix for [`AggregatedLaBinius71Proof::to_bytes`].
-pub const SPINE_LABINIUS71_AGG_MAGIC: [u8; 4] = *b"SLBA";
+pub const SLAB_LABINIUS71_AGG_MAGIC: [u8; 4] = *b"SLBA";
 
 /// Transparent CRS seed expanded into the `SLBA` Tier-0 `R_243`, Tier-1 `Ring71` root, and
 /// shared `OuterLab` matrices.
@@ -6039,7 +6039,7 @@ impl AggregatedLaBinius71Params {
     pub fn descriptor(&self) -> Vec<u8> {
         let s = &self.shape;
         let mut out = Vec::with_capacity(4 + 32 + 8 * 16 + 128);
-        out.extend_from_slice(&SPINE_LABINIUS71_AGG_MAGIC);
+        out.extend_from_slice(&SLAB_LABINIUS71_AGG_MAGIC);
         out.extend_from_slice(&self.inner.crs_seed);
         out.push(s.tier as u8);
         for v in [
@@ -6205,7 +6205,7 @@ impl AggregatedLaBinius71Proof {
     pub fn bytes(&self, params: &AggregatedLaBinius71Params) -> AggregatedLaBinius71Bytes {
         let u = self.clients.len();
         AggregatedLaBinius71Bytes {
-            magic: SPINE_LABINIUS71_AGG_MAGIC.len(),
+            magic: SLAB_LABINIUS71_AGG_MAGIC.len(),
             header: 2,
             client_roots: u * params.shape.commit_wire_bytes(),
             client_batches: self.clients.iter().map(|c| c.batch.byte_len()).sum(),
@@ -6223,7 +6223,7 @@ impl AggregatedLaBinius71Proof {
 
     pub fn to_bytes(&self, params: &AggregatedLaBinius71Params) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.bytes(params).total());
-        out.extend_from_slice(&SPINE_LABINIUS71_AGG_MAGIC);
+        out.extend_from_slice(&SLAB_LABINIUS71_AGG_MAGIC);
         out.extend_from_slice(&(self.clients.len() as u16).to_le_bytes());
         for c in &self.clients {
             c.write_bytes(&mut out);
@@ -6235,8 +6235,8 @@ impl AggregatedLaBinius71Proof {
 
     pub fn from_bytes(params: &AggregatedLaBinius71Params, bytes: &[u8]) -> Option<Self> {
         params.check().ok()?;
-        let (magic, rest) = bytes.split_at_checked(SPINE_LABINIUS71_AGG_MAGIC.len())?;
-        if magic != SPINE_LABINIUS71_AGG_MAGIC {
+        let (magic, rest) = bytes.split_at_checked(SLAB_LABINIUS71_AGG_MAGIC.len())?;
+        if magic != SLAB_LABINIUS71_AGG_MAGIC {
             return None;
         }
         let (cnt_b, mut rest) = rest.split_at_checked(2)?;
@@ -7292,7 +7292,7 @@ mod tests {
     fn shape_meets_core_svp_delta0_across_all_scales() {
         for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
             for nv in [12usize, 16, 18, 20, 22, 24] {
-                let shape = SpineLaBinius71Shape::with_tier(nv, tier).unwrap();
+                let shape = SlabLaBinius71Shape::with_tier(nv, tier).unwrap();
                 let d0_t0 = root_hermite_delta0_ring243(shape.beta_t0_sq, shape.kappa_0);
                 let d0_rt = root_hermite_delta0_ring71(shape.beta_root_sq, shape.kappa_root);
                 assert!(d0_t0 <= tier.max_delta0_f64(), "tier={tier:?} nv={nv} t0 d0={d0_t0}");
@@ -7313,13 +7313,13 @@ mod tests {
     fn tampered_tier0_gt_rejected_by_outer_lab() {
         let layout = Layout::new(&[("w", 12)]).unwrap();
         let bit_vars = layout.bit_vars();
-        let params = SpineLaBinius71Params::for_layout(&layout).unwrap();
+        let params = SlabLaBinius71Params::for_layout(&layout).unwrap();
         let mut rng = XofRng::from_seed([0x41u8; 32]);
         let words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
         let bits = Bits { layout: &layout, words: &words };
 
         let mut tr_c = BinTranscript::new(b"labinius71-gt-tamper");
-        let mut cstate = commit_spine_labinius71(&params, &bits, &mut rng, &mut tr_c).unwrap();
+        let mut cstate = commit_slab_labinius71(&params, &bits, &mut rng, &mut tr_c).unwrap();
         let z = tr_c.challenge_exts(bit_vars);
         let v = _eval_table(&words, &z);
         let claims = vec![(z, v)];
@@ -7327,14 +7327,14 @@ mod tests {
         cstate.g_t[0].0[0] += Fp::ONE;
 
         let mut tr_p = BinTranscript::new(b"labinius71-gt-tamper");
-        bind_spine_labinius71(&params, cstate.root(), &mut tr_p).unwrap();
-        let forged = prove_spine_labinius71(&params, &bits, cstate, &claims, &mut tr_p).unwrap();
+        bind_slab_labinius71(&params, cstate.root(), &mut tr_p).unwrap();
+        let forged = prove_slab_labinius71(&params, &bits, cstate, &claims, &mut tr_p).unwrap();
 
         let mut tr_v = BinTranscript::new(b"labinius71-gt-tamper");
-        bind_spine_labinius71(&params, &forged.root, &mut tr_v).unwrap();
+        bind_slab_labinius71(&params, &forged.root, &mut tr_v).unwrap();
         assert!(
             matches!(
-                verify_spine_labinius71(&params, &forged.root, &claims, &forged, &mut tr_v),
+                verify_slab_labinius71(&params, &forged.root, &claims, &forged, &mut tr_v),
                 Err(LaBinius71Error::Tail(_))
             ),
             "tampered Tier-0 g_t commitment must fail OuterLab verification"
@@ -7449,7 +7449,7 @@ mod tests {
     fn slbz_zk_and_slba_agg_shapes_meet_core_svp_delta0() {
         for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
             for nv in [12usize, 16, 18, 20, 22, 24] {
-                let zk = SpineLaBinius71ZkShape::with_tier(nv, tier).unwrap();
+                let zk = SlabLaBinius71ZkShape::with_tier(nv, tier).unwrap();
                 assert!(root_hermite_delta0_ring243(zk.beta_t0_sq, zk.kappa_0) <= tier.max_delta0_f64());
                 assert!(root_hermite_delta0_ring71(zk.beta_root_sq, zk.kappa_root) <= tier.max_delta0_f64());
                 assert!(2 * ceil_sqrt(zk.beta_t0_sq) < R243_Q);
@@ -7488,7 +7488,7 @@ mod tests {
         // simulator mask tuple maps bijectively to a unique real mask tuple producing a
         // BIT-FOR-BIT IDENTICAL `ZkBinaryView`!
         let bit_vars = 12usize;
-        let shape = SpineLaBinius71ZkShape::with_tier(bit_vars, SecurityTier::Everyday80).unwrap();
+        let shape = SlabLaBinius71ZkShape::with_tier(bit_vars, SecurityTier::Everyday80).unwrap();
         let hi_vars = bit_vars - R243_LEAF_LOG2;
         let mut rng = XofRng::from_seed([0x7Au8; 32]);
 

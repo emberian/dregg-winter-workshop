@@ -1,4 +1,4 @@
-//! BLAKE3 compression and multi-chunk Merkle-tree hashing as an XOR-AND circuit on `dsig-spine`
+//! BLAKE3 compression and multi-chunk Merkle-tree hashing as an XOR-AND circuit on `dsig-slab`
 //! (both plain [`XorAndCo`](crate::XorAndCo) and zero-knowledge [`XorAndZkCo`](crate::zk::XorAndZkCo)).
 //!
 //! ### Exact ARX Decomposition over `GF(2)`
@@ -17,9 +17,9 @@ use std::sync::OnceLock;
 
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
-use dsig_spine::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
-use dsig_spine::zk::{ZkCoProver, ZkOpening, ZkSpineProver, ZkSpineVerifier};
-use dsig_spine::{Layout, SpineOpening, SpineProver, SpineVerifier};
+use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
+use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::{Layout, SlabOpening, SlabProver, SlabVerifier};
 
 use crate::zk::{XorAndZkCo, XorAndZkProof};
 use crate::{Circuit, CircuitBuilder, Lin, XorAndCo, XorAndProof, const_word32, rotr_word32, xor_word32};
@@ -481,7 +481,7 @@ pub fn blake3_statement_bytes(
 pub struct Blake3SpineProof {
     pub co_proof: XorAndProof,
     pub wiring_proof: WiringProof,
-    pub opening: SpineOpening,
+    pub opening: SlabOpening,
 }
 
 impl Blake3SpineProof {
@@ -533,7 +533,7 @@ fn fix_blake3_public_statement(
     }
 }
 
-/// Prove one BLAKE3 compression on the plain `dsig-spine` (`XorAndCo` + `Wiring`).
+/// Prove one BLAKE3 compression on the plain `dsig-slab` (`XorAndCo` + `Wiring`).
 pub fn prove_blake3_compress(
     cv: &[u32; 8],
     secret_block: &[u8; 64],
@@ -558,7 +558,7 @@ pub fn prove_blake3_compress(
     co.fill(&layout, &wires, &mut words);
     let stmt = blake3_statement_bytes(cv, counter, block_len, flags, &digest);
     let mut t = BinTranscript::new(BLAKE3_SPINE_DOMAIN);
-    let mut prover = SpineProver::commit(layout, words, target, &stmt, &mut t).map_err(|e| format!("{e:?}"))?;
+    let mut prover = SlabProver::commit(layout, words, target, &stmt, &mut t).map_err(|e| format!("{e:?}"))?;
     let co_proof = prover.run(&co, rng, &mut t).map_err(|e| format!("{e:?}"))?;
     let wiring_proof = prover.run(&wiring, rng, &mut t).map_err(|e| format!("{e:?}"))?;
     let opening = prover.open(&mut t).map_err(|e| format!("{e:?}"))?;
@@ -583,7 +583,7 @@ pub fn verify_blake3_compress(
 
     let stmt = blake3_statement_bytes(cv, counter, block_len, flags, digest);
     let mut t = BinTranscript::new(BLAKE3_SPINE_DOMAIN);
-    let mut verifier = SpineVerifier::new(layout, &proof.opening.commitment, target, &stmt, &mut t)
+    let mut verifier = SlabVerifier::new(layout, &proof.opening.commitment, target, &stmt, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     verifier.run(&co, &proof.co_proof, &mut t).map_err(|e| format!("{e:?}"))?;
     verifier.run(&wiring, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;
@@ -593,12 +593,12 @@ pub fn verify_blake3_compress(
 fn zk_blake3_layout() -> Result<Layout, String> {
     let circuit = blake3_compress();
     let vars = XorAndZkCo::segment_vars(circuit);
-    // `ZkSpineProver` requires `layout.bit_vars() + 1 >= 18`, so `vars = 15` pairs with a `2^16`
+    // `ZkSlabProver` requires `layout.bit_vars() + 1 >= 18`, so `vars = 15` pairs with a `2^16`
     // (`[15, 15, 16]` -> `2^17` data bits -> `2^18` hiding bits) minimal layout.
     Layout::new(&[("blake3", vars), ("pad0", vars), ("pad1", vars + 1)]).map_err(|e| format!("{e:?}"))
 }
 
-/// Prove one BLAKE3 compression in zero knowledge (`XorAndZkCo` + `WiringZk` on `ZkSpineProver`),
+/// Prove one BLAKE3 compression in zero knowledge (`XorAndZkCo` + `WiringZk` on `ZkSlabProver`),
 /// keeping the 64-byte block witness statistically hidden.
 pub fn prove_blake3_compress_zk(
     cv: &[u32; 8],
@@ -627,7 +627,7 @@ pub fn prove_blake3_compress_zk(
     co.fill(&layout, &wires, &mut data, rng);
     let stmt = blake3_statement_bytes(cv, counter, block_len, flags, &digest);
     let mut t = BinTranscript::new(BLAKE3_ZK_DOMAIN);
-    let mut prover = ZkSpineProver::commit(layout, &data, &shapes, &stmt, rng, &mut t)
+    let mut prover = ZkSlabProver::commit(layout, &data, &shapes, &stmt, rng, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     let co_proof = prover.run(&co, rng, &mut t).map_err(|e| format!("{e:?}"))?;
     let wiring_proof = prover.run(&wz, rng, &mut t).map_err(|e| format!("{e:?}"))?;
@@ -657,7 +657,7 @@ pub fn verify_blake3_compress_zk(
 
     let stmt = blake3_statement_bytes(cv, counter, block_len, flags, digest);
     let mut t = BinTranscript::new(BLAKE3_ZK_DOMAIN);
-    let mut verifier = ZkSpineVerifier::new(layout, &shapes, &proof.opening, &stmt, &mut t)
+    let mut verifier = ZkSlabVerifier::new(layout, &shapes, &proof.opening, &stmt, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     verifier.run(&co, &proof.co_proof, &mut t).map_err(|e| format!("{e:?}"))?;
     verifier.run(&wz, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;

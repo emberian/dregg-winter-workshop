@@ -496,15 +496,15 @@ fn turboshake12_wrap_verifies_round_trips_and_rejects_cross_variant_and_tamper()
 #[test]
 fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     use dsig_compress::{
-        SPINE_AKITA_MAGIC, SpineAkitaParams, SpineAkitaProof, SpineAkitaProver, SpineAkitaVerifier,
-        bind_spine_akita, commit_spine_akita, prove_spine_akita, verify_spine_akita,
+        SLAB_AKITA_MAGIC, SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier,
+        bind_slab_akita, commit_slab_akita, prove_slab_akita, verify_slab_akita,
     };
-    use dsig_spine::channel::{ChannelCo, ChannelPort};
-    use dsig_spine::layout::Layout;
-    use dsig_spine::self_shout::SelfShoutCo;
-    use dsig_spine::shout::ShoutDigitBase;
-    use dsig_spine::spine::{Bits, CoProver, CoVerifier};
-    use dsig_spine::word_ops::{ShiftOp, SimdWordAndCo, WordLin, WordSystem};
+    use dsig_slab::channel::{ChannelCo, ChannelPort};
+    use dsig_slab::layout::Layout;
+    use dsig_slab::self_shout::SelfShoutCo;
+    use dsig_slab::shout::ShoutDigitBase;
+    use dsig_slab::slab::{Bits, CoProver, CoVerifier};
+    use dsig_slab::word_ops::{ShiftOp, SimdWordAndCo, WordLin, WordSystem};
 
     // 1. WordSystem for 16 parallel lanes (6 words/lane -> word_vars = 3, lane_vars = 4 -> 13 bits):
     //    w0 = en (0/1), w1 = a, w2 = b, w3 = a & rotl64(b, 7), w4 = (w3 ^ (a >> 3)) & (b ^ 0x55..55), w5 = tag
@@ -582,17 +582,17 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     shout_co.fill_arena(&layout, &arena, &mut table);
     shout_co.fill_queries(&layout, &queries, &mut table);
 
-    // Build SpineAkitaParams (`DEFAULT_SPINE_BRIDGE_L2 = 0`).
-    let params = SpineAkitaParams::for_layout(&layout).unwrap();
+    // Build SlabAkitaParams (`DEFAULT_SLAB_BRIDGE_L2 = 0`).
+    let params = SlabAkitaParams::for_layout(&layout).unwrap();
     assert_eq!(params.bit_vars, layout.bit_vars());
     assert_eq!(params.bridge_l2(), 0);
-    assert!(Arc::ptr_eq(&params.akita, &SpineAkitaParams::for_layout(&layout).unwrap().akita));
+    assert!(Arc::ptr_eq(&params.akita, &SlabAkitaParams::for_layout(&layout).unwrap().akita));
 
-    // Prove via SpineAkitaProver + verify via SpineAkitaVerifier.
+    // Prove via SlabAkitaProver + verify via SlabAkitaVerifier.
     let mut rng = XofRng::from_seed([0x5A; 32]);
     let mut tp = BinTranscript::new(b"spine-akita-multi");
     let mut sp =
-        SpineAkitaProver::commit(params.clone(), layout.clone(), table.clone(), b"multi-co", &mut rng, &mut tp)
+        SlabAkitaProver::commit(params.clone(), layout.clone(), table.clone(), b"multi-co", &mut rng, &mut tp)
             .unwrap();
     let p_simd = sp.run(&simd_co, &mut rng, &mut tp).unwrap();
     let p_shout = sp.run(&shout_co, &mut rng, &mut tp).unwrap();
@@ -601,13 +601,13 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
 
     let sizes = opening.bytes(&params);
     let wire = opening.to_bytes(&params);
-    eprintln!("SpineAkitaProof bytes = {} ({sizes:?})", wire.len());
-    assert_eq!(&wire[..4], &SPINE_AKITA_MAGIC);
+    eprintln!("SlabAkitaProof bytes = {} ({sizes:?})", wire.len());
+    assert_eq!(&wire[..4], &SLAB_AKITA_MAGIC);
     assert_eq!(wire.len(), sizes.total());
-    // Compare directly against reference `BinPcs` (`SpineProver`) opening on the identical table.
+    // Compare directly against reference `BinPcs` (`SlabProver`) opening on the identical table.
     let mut ref_rng = XofRng::from_seed([0x5A; 32]);
     let mut ref_tp = BinTranscript::new(b"spine-binpcs-ref");
-    let mut ref_sp = dsig_spine::SpineProver::commit(
+    let mut ref_sp = dsig_slab::SlabProver::commit(
         layout.clone(),
         table.clone(),
         dsig_binfield::BinTarget::Qrom128,
@@ -621,7 +621,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     let ref_open = ref_sp.open(&mut ref_tp).unwrap();
     let ref_pcs_bytes = ref_open.pcs.to_bytes().len();
     eprintln!(
-        "SpineAkitaProof = {} B ({:.2} KiB) vs BinPcs(Qrom128) opening = {} B ({:.2} KiB) | overhead (magic+root+batch+bridge) = {} B",
+        "SlabAkitaProof = {} B ({:.2} KiB) vs BinPcs(Qrom128) opening = {} B ({:.2} KiB) | overhead (magic+root+batch+bridge) = {} B",
         wire.len(),
         wire.len() as f64 / 1024.0,
         ref_pcs_bytes,
@@ -630,59 +630,59 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     );
     assert!(
         sizes.magic + sizes.root + sizes.batch + sizes.bridge < 5 * 1024,
-        "SpineAkita non-Akita overhead must stay < 5 KiB, got {:?}",
+        "SlabAkita non-Akita overhead must stay < 5 KiB, got {:?}",
         sizes
     );
     assert!(
         wire.len() * 2 < ref_pcs_bytes && wire.len() < 64 * 1024,
-        "SpineAkitaProof ({} B) must compress >2x below BinPcs ({ref_pcs_bytes} B) and < 64 KiB ({sizes:?})",
+        "SlabAkitaProof ({} B) must compress >2x below BinPcs ({ref_pcs_bytes} B) and < 64 KiB ({sizes:?})",
         wire.len()
     );
 
     // Canonical codec roundtrip + malformed rejection.
-    let decoded = SpineAkitaProof::from_bytes(&params, &wire).unwrap();
+    let decoded = SlabAkitaProof::from_bytes(&params, &wire).unwrap();
     assert_eq!(decoded, opening);
-    assert!(SpineAkitaProof::from_bytes(&params, &wire[..wire.len() - 1]).is_none());
+    assert!(SlabAkitaProof::from_bytes(&params, &wire[..wire.len() - 1]).is_none());
     let mut trailing = wire.clone();
     trailing.push(0);
-    assert!(SpineAkitaProof::from_bytes(&params, &trailing).is_none());
+    assert!(SlabAkitaProof::from_bytes(&params, &trailing).is_none());
     let mut bad_magic = wire;
     bad_magic[0] ^= 1;
-    assert!(SpineAkitaProof::from_bytes(&params, &bad_magic).is_none());
+    assert!(SlabAkitaProof::from_bytes(&params, &bad_magic).is_none());
 
     // Honest verification succeeds.
     let mut tv = BinTranscript::new(b"spine-akita-multi");
-    let mut sv = SpineAkitaVerifier::new(params.clone(), layout.clone(), &decoded.root, b"multi-co", &mut tv).unwrap();
+    let mut sv = SlabAkitaVerifier::new(params.clone(), layout.clone(), &decoded.root, b"multi-co", &mut tv).unwrap();
     sv.run(&simd_co, &p_simd, &mut tv).unwrap();
     sv.run(&shout_co, &p_shout, &mut tv).unwrap();
     sv.run(&chan_co, &p_chan, &mut tv).unwrap();
     sv.finish(&decoded, &mut tv).unwrap();
 
-    // Direct low-level commit_spine_akita / prove_spine_akita / verify_spine_akita roundtrip.
+    // Direct low-level commit_slab_akita / prove_slab_akita / verify_slab_akita roundtrip.
     let bits = Bits { layout: &layout, words: &table };
     let mut tp2 = BinTranscript::new(b"spine-akita-direct");
-    let cstate = commit_spine_akita(&params, &bits, &mut rng, &mut tp2).unwrap();
+    let cstate = commit_slab_akita(&params, &bits, &mut rng, &mut tp2).unwrap();
     let (pr_s, mut claims) = simd_co.prove(&bits, &mut rng, &mut tp2).unwrap();
     let (pr_sh, c_sh) = shout_co.prove(&bits, &mut rng, &mut tp2).unwrap();
     let (pr_ch, c_ch) = chan_co.prove(&bits, &mut rng, &mut tp2).unwrap();
     claims.extend(c_sh);
     claims.extend(c_ch);
-    let direct_open = prove_spine_akita(&params, &bits, cstate, &claims, &mut tp2).unwrap();
+    let direct_open = prove_slab_akita(&params, &bits, cstate, &claims, &mut tp2).unwrap();
     assert!(direct_open.to_bytes(&params).len() * 2 < ref_pcs_bytes && direct_open.to_bytes(&params).len() < 64 * 1024);
 
     let mut tv2 = BinTranscript::new(b"spine-akita-direct");
-    bind_spine_akita(&params, &direct_open.root, &mut tv2).unwrap();
+    bind_slab_akita(&params, &direct_open.root, &mut tv2).unwrap();
     let mut vclaims = simd_co.verify(&layout, &pr_s, &mut tv2).unwrap();
     vclaims.extend(shout_co.verify(&layout, &pr_sh, &mut tv2).unwrap());
     vclaims.extend(chan_co.verify(&layout, &pr_ch, &mut tv2).unwrap());
-    verify_spine_akita(&params, &direct_open.root, &vclaims, &direct_open, &mut tv2).unwrap();
+    verify_slab_akita(&params, &direct_open.root, &vclaims, &direct_open, &mut tv2).unwrap();
 
     // Tamper 1: 1-bit witness flip on a SIMD word -> rejected by SimdWordAndCo or opening!
     let mut bad_table = table.clone();
     bad_table[layout.word_range(layout.id("simd").unwrap()).start + 3] ^= 1 << 9;
     let mut tp_bad = BinTranscript::new(b"spine-akita-bad-wit");
     let mut sp_bad =
-        SpineAkitaProver::commit(params.clone(), layout.clone(), bad_table, b"multi-co", &mut rng, &mut tp_bad)
+        SlabAkitaProver::commit(params.clone(), layout.clone(), bad_table, b"multi-co", &mut rng, &mut tp_bad)
             .unwrap();
     let p_simd_bad = sp_bad.run(&simd_co, &mut rng, &mut tp_bad).unwrap();
     let p_shout_bad = sp_bad.run(&shout_co, &mut rng, &mut tp_bad).unwrap();
@@ -691,7 +691,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
         let open_bad = sp_bad.open(&mut tp_bad).unwrap();
         let mut tv_bad = BinTranscript::new(b"spine-akita-bad-wit");
         let mut sv_bad =
-            SpineAkitaVerifier::new(params.clone(), layout.clone(), &open_bad.root, b"multi-co", &mut tv_bad).unwrap();
+            SlabAkitaVerifier::new(params.clone(), layout.clone(), &open_bad.root, b"multi-co", &mut tv_bad).unwrap();
         let ok = sv_bad
             .run(&simd_co, &p_simd_bad, &mut tv_bad)
             .is_ok()
@@ -701,11 +701,11 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
         assert!(!ok, "1-bit witness tamper must be rejected");
     }
 
-    // Tamper 2: mutate SpineAkitaProof fields (batch, bridge parity, bridge count+2, opening, root) -> rejected!
-    let check_tampered = |mutated: &SpineAkitaProof| -> Result<(), WrapError> {
+    // Tamper 2: mutate SlabAkitaProof fields (batch, bridge parity, bridge count+2, opening, root) -> rejected!
+    let check_tampered = |mutated: &SlabAkitaProof| -> Result<(), WrapError> {
         let mut tv_m = BinTranscript::new(b"spine-akita-multi");
         let mut sv_m =
-            SpineAkitaVerifier::new(params.clone(), layout.clone(), &mutated.root, b"multi-co", &mut tv_m).unwrap();
+            SlabAkitaVerifier::new(params.clone(), layout.clone(), &mutated.root, b"multi-co", &mut tv_m).unwrap();
         sv_m.run(&simd_co, &p_simd, &mut tv_m).map_err(|_| WrapError::Shape)?;
         sv_m.run(&shout_co, &p_shout, &mut tv_m).map_err(|_| WrapError::Shape)?;
         sv_m.run(&chan_co, &p_chan, &mut tv_m).map_err(|_| WrapError::Shape)?;
@@ -737,24 +737,24 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     bad_root.root.0[0] = bad_root.root.0[0].add(&Ring71Coeff::one());
     assert!(check_tampered(&bad_root).is_err());
 
-    // Tamper 3: forge a claim value directly into verify_spine_akita -> rejected!
+    // Tamper 3: forge a claim value directly into verify_slab_akita -> rejected!
     let mut bad_claims = vclaims.clone();
     bad_claims[0].1 ^= BinExt::ONE;
     let mut tv_fc = BinTranscript::new(b"spine-akita-direct");
-    bind_spine_akita(&params, &direct_open.root, &mut tv_fc).unwrap();
+    bind_slab_akita(&params, &direct_open.root, &mut tv_fc).unwrap();
     let _ = simd_co.verify(&layout, &pr_s, &mut tv_fc).unwrap();
     let _ = shout_co.verify(&layout, &pr_sh, &mut tv_fc).unwrap();
     let _ = chan_co.verify(&layout, &pr_ch, &mut tv_fc).unwrap();
     assert!(matches!(
-        verify_spine_akita(&params, &direct_open.root, &bad_claims, &direct_open, &mut tv_fc),
+        verify_slab_akita(&params, &direct_open.root, &bad_claims, &direct_open, &mut tv_fc),
         Err(WrapError::Batch(_))
     ));
 
     // Tamper 4 (Root-Swap Regression): verifier binds `trusted_root` (table A), while attacker
     // commits a different valid witness `other_table` (table B) to `other_root != trusted_root`,
     // runs every coprocessor prover on table B under the verifier's `trusted_root` transcript,
-    // and opens table B against `other_root`. Both `SpineAkitaVerifier::finish` and
-    // `verify_spine_akita` MUST reject with `WrapError::RootMismatch`.
+    // and opens table B against `other_root`. Both `SlabAkitaVerifier::finish` and
+    // `verify_slab_akita` MUST reject with `WrapError::RootMismatch`.
     let mut other_table = vec![0u64; layout.words()];
     let mut other_lanes = Vec::with_capacity(128);
     for l in 0..128usize {
@@ -788,7 +788,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
 
     let mut rng_trust = XofRng::from_seed([0x71; 32]);
     let mut tp_atk = BinTranscript::new(b"spine-akita-root-swap");
-    let sp_trust = SpineAkitaProver::commit(
+    let sp_trust = SlabAkitaProver::commit(
         params.clone(),
         layout.clone(),
         table.clone(),
@@ -801,7 +801,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
 
     let mut rng_other = XofRng::from_seed([0x72; 32]);
     let mut tp_dummy = BinTranscript::new(b"spine-akita-root-swap-dummy");
-    let mut sp_other = SpineAkitaProver::commit(
+    let mut sp_other = SlabAkitaProver::commit(
         params.clone(),
         layout.clone(),
         other_table.clone(),
@@ -819,7 +819,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     assert_ne!(swapped_opening.root, trusted_root);
 
     let mut tv_swap = BinTranscript::new(b"spine-akita-root-swap");
-    let mut sv_swap = SpineAkitaVerifier::new(
+    let mut sv_swap = SlabAkitaVerifier::new(
         params.clone(),
         layout.clone(),
         &trusted_root,
@@ -832,29 +832,29 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     sv_swap.run(&chan_co, &p_chan_atk, &mut tv_swap).unwrap();
     assert_eq!(sv_swap.finish(&swapped_opening, &mut tv_swap), Err(WrapError::RootMismatch));
 
-    // Low-level `verify_spine_akita` defense-in-depth check: exact same forged opening passes
+    // Low-level `verify_slab_akita` defense-in-depth check: exact same forged opening passes
     // cryptographically against `swapped_low.root`, but fails with `RootMismatch` against `trusted_root`.
     let other_bits = Bits { layout: &layout, words: &other_table };
     let mut tp_low_dummy = BinTranscript::new(b"spine-akita-low-dummy");
-    let other_cstate = commit_spine_akita(&params, &other_bits, &mut rng_other, &mut tp_low_dummy).unwrap();
+    let other_cstate = commit_slab_akita(&params, &other_bits, &mut rng_other, &mut tp_low_dummy).unwrap();
     assert_ne!(other_cstate.root(), &trusted_root);
     let mut tp_low_atk = BinTranscript::new(b"spine-akita-low-swap");
-    bind_spine_akita(&params, &trusted_root, &mut tp_low_atk).unwrap();
+    bind_slab_akita(&params, &trusted_root, &mut tp_low_atk).unwrap();
     let (pr_s_atk, mut claims_atk) = simd_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
     let (pr_sh_atk, c_sh_atk) = shout_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
     let (pr_ch_atk, c_ch_atk) = chan_co.prove(&other_bits, &mut rng_other, &mut tp_low_atk).unwrap();
     claims_atk.extend(c_sh_atk);
     claims_atk.extend(c_ch_atk);
-    let swapped_low = prove_spine_akita(&params, &other_bits, other_cstate, &claims_atk, &mut tp_low_atk).unwrap();
+    let swapped_low = prove_slab_akita(&params, &other_bits, other_cstate, &claims_atk, &mut tp_low_atk).unwrap();
 
     let mut tv_low_swap = BinTranscript::new(b"spine-akita-low-swap");
-    bind_spine_akita(&params, &trusted_root, &mut tv_low_swap).unwrap();
+    bind_slab_akita(&params, &trusted_root, &mut tv_low_swap).unwrap();
     let mut vclaims_atk = simd_co.verify(&layout, &pr_s_atk, &mut tv_low_swap).unwrap();
     vclaims_atk.extend(shout_co.verify(&layout, &pr_sh_atk, &mut tv_low_swap).unwrap());
     vclaims_atk.extend(chan_co.verify(&layout, &pr_ch_atk, &mut tv_low_swap).unwrap());
     assert_eq!(
-        verify_spine_akita(&params, &trusted_root, &vclaims_atk, &swapped_low, &mut tv_low_swap.clone()),
+        verify_slab_akita(&params, &trusted_root, &vclaims_atk, &swapped_low, &mut tv_low_swap.clone()),
         Err(WrapError::RootMismatch)
     );
-    verify_spine_akita(&params, &swapped_low.root, &vclaims_atk, &swapped_low, &mut tv_low_swap).unwrap();
+    verify_slab_akita(&params, &swapped_low.root, &vclaims_atk, &swapped_low, &mut tv_low_swap).unwrap();
 }

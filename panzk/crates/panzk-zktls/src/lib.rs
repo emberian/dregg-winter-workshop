@@ -1,6 +1,6 @@
 //! Post-quantum zero-knowledge `zkTLS` authenticated HTTP/JSON oracle price receipt prover.
 //!
-//! Composes [`panzk_xorand`] (`ChaCha20-Poly1305` RFC 8439 + `BLAKE3` on [`ZkSpineProver`]
+//! Composes [`panzk_xorand`] (`ChaCha20-Poly1305` RFC 8439 + `BLAKE3` on [`ZkSlabProver`]
 //! `XorAndZkCo` + `WiringZk` at 128-bit QROM) and [`panzk_zkvm::app_glue`] (`GlueBuilder`
 //! zero-copy Pancake HTTP/1.1 & JSON slice decoder) to prove:
 //!
@@ -20,15 +20,15 @@ pub use dsig_binfield::BinZkProfile;
 use dsig_binfield::zk_sumcheck::{Char2Mask, ZkSumcheckProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::rng::XofRng;
-use dsig_spine::Layout;
-use dsig_spine::intmul::{
+use dsig_slab::Layout;
+use dsig_slab::intmul::{
     IntMulInstance, IntMulMode, IntMulZkCo, IntMulZkProof, clamp_poly1305_r, poly1305_steps,
 };
-use dsig_spine::wiring::{Wiring, WiringZk, WiringZkProof};
-use dsig_spine::word_ops::{
+use dsig_slab::wiring::{Wiring, WiringZk, WiringZkProof};
+use dsig_slab::word_ops::{
     BitAndEntry, ShiftOp, WordAndZkCo, WordAndZkProof, WordLin, WordSystem, add32_pair_witness,
 };
-use dsig_spine::zk::{ZkBits, ZkCoProver, ZkOpening, ZkSpineProver, ZkSpineVerifier};
+use dsig_slab::zk::{ZkBits, ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
 use panzk_voleith::{Params, Proof as VoleProof, VoleError};
 use panzk_xorand::blake3::blake3_hash;
 use panzk_xorand::chacha20::{
@@ -62,7 +62,7 @@ pub const MAX_PRICE_E6: u64 = 9_999_999_999_999_999;
 /// Maximum canonical `timestamp` (`10^12 - 1`).
 pub const MAX_TIMESTAMP: i64 = 999_999_999_999;
 
-/// Domain tag for `ZkSpineProver` / `ZkSpineVerifier` transcripts in `panzk-zktls`.
+/// Domain tag for `ZkSlabProver` / `ZkSlabVerifier` transcripts in `panzk-zktls`.
 pub const ZKTLS_ZK_DOMAIN: &[u8] = b"panzk-zktls/zk-spine/v1";
 
 /// Domain tag for native word-spine `ChaCha20-Poly1305` transcripts (`WordAndZkCo` + `IntMulZkCo`).
@@ -352,7 +352,7 @@ pub struct ZkTlsOffsets {
     pub ts_len: u64,
 }
 
-/// Post-quantum zero-knowledge `zkTLS` receipt on `ZkSpineProver`
+/// Post-quantum zero-knowledge `zkTLS` receipt on `ZkSlabProver`
 /// (`XorAndZkCo` + `WiringZk` + `ZkOpening`), supporting [`BinZkProfile::Everyday80`] (default)
 /// and [`BinZkProfile::Standard128`] (`QROM-128`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1443,7 +1443,7 @@ impl ZkTlsProver {
         Ok(self.compiled.check_witness(&pub_in, &wit)?)
     }
 
-    /// Construct the exact `dsig_spine::wiring::Wiring` for `statement` on [`Self::spine_layout`].
+    /// Construct the exact `dsig_slab::wiring::Wiring` for `statement` on [`Self::spine_layout`].
     pub fn spine_wiring_for(&self, statement: &ZkTlsStatement) -> Result<Wiring, ZkTlsError> {
         let pub_in = self.public_inputs(statement)?;
         let inst = self.compiled.instance(&pub_in)?;
@@ -1487,7 +1487,7 @@ impl ZkTlsProver {
         Ok(w_spine)
     }
 
-    /// Prove `(statement, witness)` in zero-knowledge on `ZkSpineProver` (`XorAndZkCo` +
+    /// Prove `(statement, witness)` in zero-knowledge on `ZkSlabProver` (`XorAndZkCo` +
     /// `WiringZk`) under the default [`BinZkProfile::Everyday80`] profile, absorbing the
     /// canonical length-framed `statement` in Round 0.
     pub fn prove(
@@ -1499,7 +1499,7 @@ impl ZkTlsProver {
         self.prove_with_profile(statement, witness, BinZkProfile::Everyday80, rng)
     }
 
-    /// Prove `(statement, witness)` in zero-knowledge on `ZkSpineProver` (`XorAndZkCo` +
+    /// Prove `(statement, witness)` in zero-knowledge on `ZkSlabProver` (`XorAndZkCo` +
     /// `WiringZk`) under `profile` ([`BinZkProfile::Everyday80`] or [`BinZkProfile::Standard128`]).
     pub fn prove_with_profile(
         &self,
@@ -1523,7 +1523,7 @@ impl ZkTlsProver {
 
         let stmt_bytes = statement.statement_bytes(&self.shape);
         let mut t = BinTranscript::new(ZKTLS_ZK_DOMAIN);
-        let mut prover = ZkSpineProver::commit_with_profile(
+        let mut prover = ZkSlabProver::commit_with_profile(
             self.spine_layout.clone(),
             &data,
             &shapes,
@@ -1571,7 +1571,7 @@ impl ZkTlsProver {
 
         let stmt_bytes = statement.statement_bytes(&self.shape);
         let mut t = BinTranscript::new(ZKTLS_ZK_DOMAIN);
-        let mut verifier = ZkSpineVerifier::new_with_profile(
+        let mut verifier = ZkSlabVerifier::new_with_profile(
             self.spine_layout.clone(),
             &shapes,
             &receipt.opening,
@@ -2824,7 +2824,7 @@ pub fn prove_tls_record_word_spine(
     word_co.fill(&spine_layout, &words, &mut data, rng);
     intmul_co.fill(&spine_layout, &intmul_insts, &mut data, rng);
     debug_assert!(
-        wiring.holds(&dsig_spine::Bits { layout: &spine_layout, words: &data }),
+        wiring.holds(&dsig_slab::Bits { layout: &spine_layout, words: &data }),
         "word-spine ChaCha20-Poly1305 wiring must hold on honest witness"
     );
 
@@ -2835,7 +2835,7 @@ pub fn prove_tls_record_word_spine(
     ];
     let stmt_bytes = word_aead_statement_bytes(nonce, aad, ct, tag, pt.len());
     let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
-    let mut prover = ZkSpineProver::commit_with_profile(
+    let mut prover = ZkSlabProver::commit_with_profile(
         spine_layout,
         &data,
         &shapes,
@@ -2911,7 +2911,7 @@ pub fn verify_tls_record_word_spine(
     ];
     let stmt_bytes = word_aead_statement_bytes(nonce, aad, ct, tag, pt_len);
     let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
-    let mut verifier = ZkSpineVerifier::new_with_profile(
+    let mut verifier = ZkSlabVerifier::new_with_profile(
         spine_layout,
         &shapes,
         &receipt.opening,

@@ -17,8 +17,9 @@ members = [
     "crates/dsig-realcrypto",
     "crates/dsig-satkat",
     "crates/dsig-twist",
-    "crates/dsig-spine",
+    "crates/dsig-slab",
     "crates/dsig-compress",
+    "crates/dsig-sheetpan",
     "crates/dsig-catena",
     "crates/dsig-circle-p256",
 ]

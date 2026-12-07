@@ -1,4 +1,4 @@
-//! Run-grouped multi-insert Sorted-Gap Nullifier Tree (`SortedGapTree`) backed by `dsig-spine`
+//! Run-grouped multi-insert Sorted-Gap Nullifier Tree (`SortedGapTree`) backed by `dsig-slab`
 //! (`WordAndCo` + `SimdWordAndCo` + `KeccakSponge1BlockCo` (`TurboShake12`) + `OnePad_ν` `ChannelCo`).
 //!
 //! # Architecture
@@ -18,7 +18,7 @@
 //!      updating `slot_r` in-place to `(lo_r, nf_{r,0})`.
 //!   2. Appends `(nf_{r,0}, nf_{r,1}), ..., (nf_{r,m_r - 1}, hi_r)` at monotonic tail slots
 //!      `cur_next .. cur_next + m_r - 1` (each proving `GapLeaf::EMPTY` before overwriting).
-//! * **`dsig-spine` proof (`prove_batch_nullifier_insert` / `verify_batch_nullifier_insert`):**
+//! * **`dsig-slab` proof (`prove_batch_nullifier_insert` / `verify_batch_nullifier_insert`):**
 //!   - `batch_logic` (`WordAndCo`): 400-bit ripple-borrow strict `<` / `<=` ordering checks,
 //!     canonical 400-bit checks, bounds `slot_r < pre_next_free_idx` and `post_next_free_idx <= 2^D`,
 //!     and sequential root chaining from `pre_root` to `post_root`.
@@ -35,14 +35,14 @@ use std::collections::HashMap;
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_LEAF, DOMAIN_NODE, hash_leaf, hash_node};
 use dsig_field::rng::XofRng;
-use dsig_spine::channel::{ChannelCo, ChannelPort, ChannelProof};
-use dsig_spine::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, Variant as KeccakVariant};
-use dsig_spine::wiring::{Wiring, WiringProof};
-use dsig_spine::word_ops::{
+use dsig_slab::channel::{ChannelCo, ChannelPort, ChannelProof};
+use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, Variant as KeccakVariant};
+use dsig_slab::wiring::{Wiring, WiringProof};
+use dsig_slab::word_ops::{
     BitAndEntry, ShiftOp, SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof, WordLin,
     WordSystem,
 };
-use dsig_spine::{Layout, SegId, SpineOpening, SpineProver, SpineVerifier};
+use dsig_slab::{Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
 
 /// 400-bit (`50`-byte) `TurboShake12` digest and nullifier key domain.
 pub type Digest50 = dsig_field::keccak::Digest;
@@ -1010,12 +1010,12 @@ fn bridge_tuple_words() -> [usize; 21] {
     core::array::from_fn(|k| 1 + k)
 }
 
-/// Complete `dsig-spine` proof of a run-grouped batch nullifier insertion into [`SortedGapTree`].
+/// Complete `dsig-slab` proof of a run-grouped batch nullifier insertion into [`SortedGapTree`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchInsertProof {
     /// Contiguous target-gap run lengths `m_0, ..., m_{R-1}` (all `>= 1`, summing to `nullifiers.len()`).
     pub run_lengths: Vec<usize>,
-    pub opening: SpineOpening,
+    pub opening: SlabOpening,
     pub batch_logic: WordAndProof,
     pub merkle_step: SimdWordAndProof,
     pub leaf_keccak: SpongeProof,
@@ -1253,7 +1253,7 @@ fn fill_digest50(buf: &mut [u64], ids: [usize; 7], d: &Digest50) {
     }
 }
 
-/// Generate a complete `dsig-spine` proof (`WordAndCo` + `SimdWordAndCo` + `KeccakSponge1BlockCo` +
+/// Generate a complete `dsig-slab` proof (`WordAndCo` + `SimdWordAndCo` + `KeccakSponge1BlockCo` +
 /// `ChannelCo` + `Wiring`) for a run-grouped sorted-gap nullifier batch insertion.
 pub fn prove_batch_nullifier_insert(
     witness: &BatchInsertWitness,
@@ -1394,7 +1394,7 @@ fn prove_batch_nullifier_insert_inner(
     let mut rng = XofRng::from_seed(seed);
     let mut t = BinTranscript::new(PROTOCOL_GAP_NFT);
     let stmt_bytes = stmt.to_bytes(&run_lengths);
-    let mut sp = SpineProver::commit(layout.clone(), table_words, target, &stmt_bytes, &mut t)
+    let mut sp = SlabProver::commit(layout.clone(), table_words, target, &stmt_bytes, &mut t)
         .map_err(|e| GapNftError::Prove(format!("spine commit: {e:?}")))?;
 
     let batch_logic = sp.run(&batch_co, &mut rng, &mut t).map_err(|e| GapNftError::Prove(format!("batch: {e:?}")))?;
@@ -1427,7 +1427,7 @@ fn prove_batch_nullifier_insert_inner(
     })
 }
 
-/// Verify a `dsig-spine` proof of a run-grouped sorted-gap nullifier batch insertion against `stmt`.
+/// Verify a `dsig-slab` proof of a run-grouped sorted-gap nullifier batch insertion against `stmt`.
 pub fn verify_batch_nullifier_insert(
     stmt: &BatchInsertStatement,
     proof: &BatchInsertProof,
@@ -1472,7 +1472,7 @@ pub fn verify_batch_nullifier_insert(
 
     let mut t = BinTranscript::new(PROTOCOL_GAP_NFT);
     let stmt_bytes = stmt.to_bytes(&proof.run_lengths);
-    let mut sv = SpineVerifier::new(layout.clone(), &proof.opening.commitment, target, &stmt_bytes, &mut t)
+    let mut sv = SlabVerifier::new(layout.clone(), &proof.opening.commitment, target, &stmt_bytes, &mut t)
         .map_err(|e| GapNftError::Verify(format!("spine verifier init: {e:?}")))?;
 
     sv.run(&batch_co, &proof.batch_logic, &mut t)
@@ -1706,7 +1706,7 @@ mod tests {
                 prove_batch_nullifier_insert(&forged_wide, BinTarget::Classical128, [0x46; 32]).is_err(),
                 "wide-bracket non-adjacent gap forgery MUST be rejected by honest prover check"
             );
-            // Even when a hostile prover bypasses local `eval_check` and emits a full `dsig-spine` proof,
+            // Even when a hostile prover bypasses local `eval_check` and emits a full `dsig-slab` proof,
             // `verify_batch_nullifier_insert` MUST reject it!
             if let Ok(hostile_proof) =
                 prove_batch_nullifier_insert_inner(&forged_wide, BinTarget::Classical128, [0x47; 32], false)

@@ -11,7 +11,7 @@ dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
 dsig-piop = { workspace = true }
 dsig-realcrypto = { workspace = true }
-dsig-spine = { workspace = true }
+dsig-slab = { workspace = true }
 dsig-compress = { workspace = true }
 dsig-twist = { workspace = true }
 panzk-xorand = { path = "../panzk-xorand" }

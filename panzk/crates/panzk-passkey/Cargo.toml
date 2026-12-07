@@ -12,7 +12,7 @@ dsig-field = { workspace = true, features = ["std"] }
 dsig-piop = { workspace = true }
 dsig-circle-p256 = { workspace = true }
 dsig-realcrypto = { workspace = true }
-dsig-spine = { workspace = true }
+dsig-slab = { workspace = true }
 panzk-xorand = { path = "../panzk-xorand" }
 flate2 = "1"
 panzk-voleith = { path = "../panzk-voleith" }

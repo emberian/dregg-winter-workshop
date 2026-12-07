@@ -1915,11 +1915,14 @@ dependencies = [
 name = "dreggference-sdk"
 version = "0.1.0"
 dependencies = [
+ "dragons-breath-condenser",
+ "dragons-breath-core",
  "dreggference-node",
  "dreggference-wire",
  "ed25519-dalek 2.2.0",
  "litesvm",
  "litesvm-token",
+ "share-fountain",
  "solana-account",
  "solana-address 2.8.0",
  "solana-clock 3.2.1",
@@ -2007,7 +2010,7 @@ dependencies = [
  "dsig-keccak-gkr",
  "dsig-lattice-pcs",
  "dsig-ring-switch",
- "dsig-spine",
+ "dsig-slab",
 ]
 
 [[package]]
@@ -2107,7 +2110,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "dsig-spine"
+name = "dsig-sheetpan"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-compress",
+ "dsig-field",
+ "dsig-keccak-gkr",
+ "dsig-slab",
+]
+
+[[package]]
+name = "dsig-slab"
 version = "0.1.0"
 dependencies = [
  "dsig-binfield",
@@ -4160,7 +4174,7 @@ dependencies = [
  "dsig-field",
  "dsig-piop",
  "dsig-realcrypto",
- "dsig-spine",
+ "dsig-slab",
  "dsig-whir",
  "flate2",
  "panzk-voleith",
@@ -4214,7 +4228,7 @@ dependencies = [
  "dsig-binfield",
  "dsig-field",
  "dsig-realcrypto",
- "dsig-spine",
+ "dsig-slab",
  "panzk-xorand",
  "panzk-zkvm",
  "zeroize",
@@ -4228,7 +4242,7 @@ dependencies = [
  "dsig-field",
  "dsig-piop",
  "dsig-realcrypto",
- "dsig-spine",
+ "dsig-slab",
 ]
 
 [[package]]
@@ -4237,7 +4251,7 @@ version = "0.1.0"
 dependencies = [
  "dsig-binfield",
  "dsig-field",
- "dsig-spine",
+ "dsig-slab",
  "panzk-voleith",
  "panzk-xorand",
  "panzk-zkvm",
@@ -4252,7 +4266,7 @@ dependencies = [
  "dsig-field",
  "dsig-piop",
  "dsig-realcrypto",
- "dsig-spine",
+ "dsig-slab",
  "dsig-twist",
  "panzk-voleith",
  "panzk-xorand",

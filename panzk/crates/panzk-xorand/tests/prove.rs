@@ -4,8 +4,8 @@
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{H0, compress};
-use dsig_spine::wiring::Wiring;
-use dsig_spine::{Bits, Layout, SpineOpening, SpineProver, SpineVerifier};
+use dsig_slab::wiring::Wiring;
+use dsig_slab::{Bits, Layout, SlabOpening, SlabProver, SlabVerifier};
 use panzk_xorand::{Circuit, SHA256, Skip, XorAndCo, XorAndError, XorAndProof, sha256_inputs};
 
 const TARGET: BinTarget = BinTarget::Qrom128;
@@ -46,15 +46,15 @@ impl Setup {
         words
     }
 
-    fn verify(&self, h: &[u32; 8], sha: &XorAndProof, wire: &dsig_spine::wiring::WiringProof, opening: &SpineOpening, skip: Skip) -> Result<(), String> {
+    fn verify(&self, h: &[u32; 8], sha: &XorAndProof, wire: &dsig_slab::wiring::WiringProof, opening: &SlabOpening, skip: Skip) -> Result<(), String> {
         let mut t = BinTranscript::new(PROTOCOL);
-        let mut v = SpineVerifier::new(self.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
-        // `SpineVerifier::run` with `verify_skipping` in place of `CoVerifier::verify`.
+        let mut v = SlabVerifier::new(self.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        // `SlabVerifier::run` with `verify_skipping` in place of `CoVerifier::verify`.
         struct Skipping<'a>(XorAndCo<'a>, Skip);
-        impl dsig_spine::CoVerifier for Skipping<'_> {
+        impl dsig_slab::CoVerifier for Skipping<'_> {
             type Proof = XorAndProof;
             type Error = XorAndError;
-            fn verify(&self, layout: &Layout, p: &XorAndProof, t: &mut BinTranscript) -> Result<Vec<dsig_spine::Claim>, XorAndError> {
+            fn verify(&self, layout: &Layout, p: &XorAndProof, t: &mut BinTranscript) -> Result<Vec<dsig_slab::Claim>, XorAndError> {
                 self.0.verify_skipping(layout, p, t, self.1)
             }
         }
@@ -79,7 +79,7 @@ fn honest_and_wrong_digest() {
     let wires = s.circuit.eval(&sha256_inputs(&H0, &blk));
     let mut rng = XofRng::from_seed([2; 32]);
     let mut t = BinTranscript::new(PROTOCOL);
-    let mut p = SpineProver::commit(s.layout.clone(), s.table(&wires), TARGET, b"", &mut t).unwrap();
+    let mut p = SlabProver::commit(s.layout.clone(), s.table(&wires), TARGET, b"", &mut t).unwrap();
     let sha = p.run(&s.co(), &mut rng, &mut t).unwrap();
     let wire = p.run(&s.wiring(&h), &mut rng, &mut t).unwrap();
     let opening = p.open(&mut t).unwrap();
@@ -109,7 +109,7 @@ fn falsifier_outer_check_rejects_broken_row() {
 
     let mut rng = XofRng::from_seed([4; 32]);
     let mut t = BinTranscript::new(PROTOCOL);
-    let mut p = SpineProver::commit(s.layout.clone(), s.table(&wires), TARGET, b"", &mut t).unwrap();
+    let mut p = SlabProver::commit(s.layout.clone(), s.table(&wires), TARGET, b"", &mut t).unwrap();
     let sha = p.run(&s.co(), &mut rng, &mut t).unwrap();
     let wire = p.run(&s.wiring(&lie), &mut rng, &mut t).unwrap();
     let opening = p.open(&mut t).unwrap();
@@ -151,17 +151,17 @@ fn falsifier_inner_check_rejects_lying_row_vectors() {
     }
     let mut rng = XofRng::from_seed([6; 32]);
     let mut t = BinTranscript::new(PROTOCOL);
-    let mut p = SpineProver::commit(s.layout.clone(), words.clone(), TARGET, b"", &mut t).unwrap();
+    let mut p = SlabProver::commit(s.layout.clone(), words.clone(), TARGET, b"", &mut t).unwrap();
     // The lying coprocessor, run through the spine like any other.
     struct Lying<'a> {
         co: XorAndCo<'a>,
         seg: Vec<bool>,
         vectors: [Vec<bool>; 3],
     }
-    impl dsig_spine::CoProver for Lying<'_> {
+    impl dsig_slab::CoProver for Lying<'_> {
         type Proof = XorAndProof;
         type Error = XorAndError;
-        fn prove(&self, table: &Bits<'_>, _: &mut XofRng, t: &mut BinTranscript) -> Result<(XorAndProof, Vec<dsig_spine::Claim>), XorAndError> {
+        fn prove(&self, table: &Bits<'_>, _: &mut XofRng, t: &mut BinTranscript) -> Result<(XorAndProof, Vec<dsig_slab::Claim>), XorAndError> {
             let tau = self.co.bind_prover(table.layout, t)?;
             self.co.prove_vectors(table, &self.seg, self.vectors.clone(), tau, t)
         }

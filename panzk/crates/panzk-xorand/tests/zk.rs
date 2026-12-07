@@ -15,9 +15,9 @@ use dsig_binfield::zk_sumcheck::Char2Mask;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{H0, compress};
-use dsig_spine::wiring::{Wiring, WiringZk};
-use dsig_spine::zk::{ZkBits, ZkCoProver, ZkCoVerifier, ZkSpineProver, ZkSpineVerifier};
-use dsig_spine::{Bits, CoProver, CoVerifier, Layout};
+use dsig_slab::wiring::{Wiring, WiringZk};
+use dsig_slab::zk::{ZkBits, ZkCoProver, ZkCoVerifier, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::{Bits, CoProver, CoVerifier, Layout};
 use panzk_xorand::zk::{BLIND_VARS, XorAndZkCo, XorAndZkProof, segment_eval};
 use panzk_xorand::{Circuit, SHA256, XorAndCo, sha256_inputs};
 
@@ -83,14 +83,14 @@ impl Zk {
         let shapes = vec![ZkCoProver::mask_degrees(&co, &self.layout), ZkCoProver::mask_degrees(&wz, &self.layout)];
         let mut rng = XofRng::from_seed([7; 32]);
         let mut t = BinTranscript::new(STATEMENT);
-        let mut p = ZkSpineProver::commit(self.layout.clone(), data, &shapes, b"sha", &mut rng, &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut p = ZkSlabProver::commit(self.layout.clone(), data, &shapes, b"sha", &mut rng, &mut t).map_err(|e| format!("{e:?}"))?;
         let mut sp = p.run(&co, &mut rng, &mut t).map_err(|e| format!("prove sha: {e:?}"))?;
         let wp = p.run(&wz, &mut rng, &mut t).map_err(|e| format!("prove wiring: {e:?}"))?;
         let opening = p.open(&mut t).map_err(|e| format!("open: {e:?}"))?;
         println!("zero-knowledge SHA-256: sha {} B, wiring {} B, opening {} B", sp.byte_len(), wp.byte_len(), opening.byte_len());
         tamper(&mut sp);
         let mut t = BinTranscript::new(STATEMENT);
-        let mut v = ZkSpineVerifier::new(self.layout.clone(), &shapes, &opening, b"sha", &mut t).map_err(|e| format!("{e:?}"))?;
+        let mut v = ZkSlabVerifier::new(self.layout.clone(), &shapes, &opening, b"sha", &mut t).map_err(|e| format!("{e:?}"))?;
         v.run(&co, &sp, &mut t).map_err(|e| format!("sha: {e:?}"))?;
         v.run(&wz, &wp, &mut t).map_err(|e| format!("wiring: {e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("finish: {e:?}"))

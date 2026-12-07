@@ -16,15 +16,15 @@ pub use dsig_binfield::BinZkProfile;
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{H0 as SHA256_H0, hash_trace as sha256_hash_trace, pad as sha256_pad, sha256};
-use dsig_spine::circuit::CircuitTable;
-use dsig_spine::intmul::{
+use dsig_slab::circuit::CircuitTable;
+use dsig_slab::intmul::{
     IntMulCo, IntMulInstance, IntMulMode, IntMulProof, IntMulZkCo, IntMulZkProof, mul_u64_to_u128,
 };
-use dsig_spine::twist::{self, TwistCo, TwistZkCo};
-use dsig_spine::word_ops::{WordAndCo, WordAndProof, WordAndZkCo, WordAndZkProof, WordSystem};
-use dsig_spine::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
-use dsig_spine::zk::{ZkCoProver, ZkOpening, ZkSpineProver, ZkSpineVerifier};
-use dsig_spine::{Bits, Layout, SpineOpening, SpineProver, SpineVerifier};
+use dsig_slab::twist::{self, TwistCo, TwistZkCo};
+use dsig_slab::word_ops::{WordAndCo, WordAndProof, WordAndZkCo, WordAndZkProof, WordSystem};
+use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
+use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::{Bits, Layout, SlabOpening, SlabProver, SlabVerifier};
 use dsig_twist::{ColumnId, Cycle, Init, TwistProof, TwistWitness, ZkTwistProof};
 use panzk_xorand::blake3::{
     CHUNK_END, CHUNK_START, IV as BLAKE3_IV, ROOT, blake3_block_len_wire, blake3_compress,
@@ -416,7 +416,7 @@ impl BundleRam {
 /// Plain-spine proof of a general [`CompiledZkvmProgram`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleProof {
-    pub opening: SpineOpening,
+    pub opening: SlabOpening,
     pub prog: XorAndProof,
     pub hash_blocks: Vec<XorAndProof>,
     pub ram: TwistProof,
@@ -1151,7 +1151,7 @@ impl CompiledZkvmProgram {
         let prog_co = XorAndCo::new(&self.layout, "prog", &self.lowered).map_err(|e| fail(format!("{e:?}")))?;
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL_PLAIN);
-        let mut p = SpineProver::commit(self.layout.clone(), words, TARGET, &self.statement_bytes(stmt), &mut t)
+        let mut p = SlabProver::commit(self.layout.clone(), words, TARGET, &self.statement_bytes(stmt), &mut t)
             .map_err(|e| fail(format!("{e:?}")))?;
         let prog = p.run(&prog_co, &mut rng, &mut t).map_err(|e| fail(format!("prog: {e:?}")))?;
         let mut hash_blocks = Vec::with_capacity(self.hash_segs.len());
@@ -1182,7 +1182,7 @@ impl CompiledZkvmProgram {
             .map_err(|e| BundleError::Artifact(format!("{e:?}")))?;
         let wiring = self.wiring(stmt)?;
         let mut t = BinTranscript::new(PROTOCOL_PLAIN);
-        let mut v = SpineVerifier::new(
+        let mut v = SlabVerifier::new(
             self.layout.clone(),
             &proof.opening.commitment,
             TARGET,
@@ -1311,7 +1311,7 @@ impl CompiledZkvmProgram {
         let wz = WiringZk(&wiring);
         let shapes = self.zk_shapes()?;
         let mut t = BinTranscript::new(PROTOCOL_ZK);
-        let mut p = ZkSpineProver::commit_with_profile(
+        let mut p = ZkSlabProver::commit_with_profile(
             self.layout.clone(),
             words,
             &shapes,
@@ -1365,7 +1365,7 @@ impl CompiledZkvmProgram {
         let wz = WiringZk(&wiring);
         let shapes = self.zk_shapes()?;
         let mut t = BinTranscript::new(PROTOCOL_ZK);
-        let mut v = ZkSpineVerifier::new_with_profile(
+        let mut v = ZkSlabVerifier::new_with_profile(
             self.layout.clone(),
             &shapes,
             &proof.opening,
@@ -1452,7 +1452,7 @@ pub struct WordBundleWitness {
 /// Transparent binary-table proof of a [`WordBundle`] over `WordAndCo` (+ optional `IntMulCo`) + `Wiring`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WordBundleProof {
-    pub opening: SpineOpening,
+    pub opening: SlabOpening,
     pub word: WordAndProof,
     pub intmul: Option<IntMulProof>,
     pub wiring: WiringProof,
@@ -1503,7 +1503,7 @@ impl WordBundleProof {
             rem.split_at_checked(len)
         }
         let (opening_b, rest) = take_blob(rest)?;
-        let opening = SpineOpening::from_bytes(opening_b)?;
+        let opening = SlabOpening::from_bytes(opening_b)?;
         let (word_b, rest) = take_blob(rest)?;
         let word = WordAndProof::from_bytes(word_b)?;
         let (&has_mul, rest) = rest.split_first()?;
@@ -1835,7 +1835,7 @@ impl WordBundle {
                 };
                 // Compile a 1-row sub-system or evaluate directly if straight-line / upward recurrence.
                 let mut single = WordSystem::new(wc);
-                let id_packed = dsig_spine::word_ops::ShiftOp::Id.pack();
+                let id_packed = dsig_slab::word_ops::ShiftOp::Id.pack();
                 let mut dst_in_ab = false;
                 for &t in ta.iter().chain(tb) {
                     if t.word_index() == dst {
@@ -1959,7 +1959,7 @@ impl WordBundle {
 
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL_WORD_PLAIN);
-        let mut sp = SpineProver::commit(layout, table, TARGET, &self.statement_bytes(stmt), &mut t)
+        let mut sp = SlabProver::commit(layout, table, TARGET, &self.statement_bytes(stmt), &mut t)
             .map_err(|e| BundleError::Prove(format!("commit: {e:?}")))?;
         let word = sp
             .run(&word_co, &mut rng, &mut t)
@@ -2020,7 +2020,7 @@ pub fn verify_word_bundle(
     let wiring = bundle.build_wiring(&layout, stmt, false)?;
 
     let mut t = BinTranscript::new(PROTOCOL_WORD_PLAIN);
-    let mut sv = SpineVerifier::new(
+    let mut sv = SlabVerifier::new(
         layout,
         &proof.opening.commitment,
         TARGET,
@@ -2091,7 +2091,7 @@ pub fn prove_word_bundle_zk(
     shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
 
     let mut t = BinTranscript::new(PROTOCOL_WORD_ZK);
-    let mut sp = ZkSpineProver::commit_with_profile(
+    let mut sp = ZkSlabProver::commit_with_profile(
         layout,
         &data_words,
         &shapes,
@@ -2149,7 +2149,7 @@ pub fn verify_word_bundle_zk(
     shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
 
     let mut t = BinTranscript::new(PROTOCOL_WORD_ZK);
-    let mut sv = ZkSpineVerifier::new_with_profile(
+    let mut sv = ZkSlabVerifier::new_with_profile(
         layout,
         &shapes,
         &proof.opening,
@@ -2206,7 +2206,7 @@ mod tests {
 
     #[test]
     fn wprg_word_bundle_plain_zk_intmul_and_tamper_falsifiers() {
-        use dsig_spine::word_ops::{ShiftOp, WordLin};
+        use dsig_slab::word_ops::{ShiftOp, WordLin};
 
         // Build a 64-bit word circuit with 64x64->128 IntMul + bitwise shift/XOR/AND:
         //   w0 = pub_in a, w1 = sec_in b, w2 = lo(a*b), w3 = hi(a*b),
