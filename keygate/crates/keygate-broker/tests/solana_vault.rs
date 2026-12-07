@@ -2,7 +2,10 @@
 //! Solana signing boundary (`SolanaVaultSigner` + `Broker`).
 
 use dsig_field::dcbor::{self, Cbor};
-use keygate_broker::{Broker, BrokerOptions, Caller, SolanaVaultError, SolanaVaultSigner};
+use keygate_broker::{
+    AtomicSlotSource, Broker, BrokerOptions, Caller, SignedVaultAction, SolanaVaultError,
+    SolanaVaultSigner, StaticOraclePriceSource,
+};
 use keygate_core::audit::AuditFaults;
 use keygate_core::config::Config;
 use keygate_core::secret::SecretBytes;
@@ -47,12 +50,16 @@ buffered_paths = ["/"]
     (dir, broker)
 }
 
-fn build_fixture() -> (
+fn build_fixture_with_slot(
+    initial_trusted_slot: u64,
+) -> (
     SolanaVaultSigner,
     Ed25519KeyPair,
     [u8; 32],
     [u64; MAX_ASSETS],
     [u64; MAX_ASSETS],
+    Arc<AtomicSlotSource>,
+    SignedVaultPolicy,
 ) {
     let owner = kp(0x31);
     let broker_seed_bytes = [0x42u8; 32];
@@ -61,10 +68,12 @@ fn build_fixture() -> (
     let broker_pk: [u8; 32] = broker_kp.public_key().as_ref().try_into().unwrap();
     let vault_id = [0x55u8; 32];
     let program_id = [0x99u8; 32];
+    let cluster_id = [0xC1u8; 32];
 
     let policy = VaultPolicy {
         program_id,
         vault_id,
+        cluster_id,
         owner_pubkey: owner_pk,
         broker_pubkey: broker_pk,
         policy_version: 1,
@@ -102,13 +111,29 @@ fn build_fixture() -> (
     let balances = [60_000_000_000, 300_000_000, 200_000, 0, 0, 0, 0, 0];
     let prices = [1_000_000, 100_000_000, 50_000_000_000, 0, 0, 0, 0, 0];
     let nav = compute_nav_usd(&balances, &prices, 3).unwrap();
+    let slot_src = Arc::new(AtomicSlotSource::new(initial_trusted_slot));
+    let oracle_src = Arc::new(StaticOraclePriceSource::new(prices));
     let signer = SolanaVaultSigner::new(
         SecretBytes::new(broker_seed_bytes.to_vec()),
-        signed_policy,
+        signed_policy.clone(),
         nav,
         0,
+        slot_src.clone(),
+        oracle_src,
     )
     .unwrap();
+    (signer, owner, vault_id, balances, prices, slot_src, signed_policy)
+}
+
+fn build_fixture() -> (
+    SolanaVaultSigner,
+    Ed25519KeyPair,
+    [u8; 32],
+    [u64; MAX_ASSETS],
+    [u64; MAX_ASSETS],
+) {
+    let (signer, owner, vault_id, balances, prices, _slot_src, _policy) =
+        build_fixture_with_slot(70);
     (signer, owner, vault_id, balances, prices)
 }
 
@@ -283,7 +308,8 @@ fn broker_refuses_compromised_agent_attacks_without_signing() {
 #[test]
 fn signed_wire_bytes_roundtrip_and_reject_tamper() {
     let (_dir, broker) = open_test_broker(None);
-    let (signer, _owner, vault_id, balances, prices) = build_fixture();
+    let (signer, _owner, vault_id, balances, prices, slot_src, _policy) =
+        build_fixture_with_slot(50);
     let broker_pk = signer.public_key();
     broker.register_solana_vault(signer).unwrap();
 
@@ -384,6 +410,7 @@ fn signed_wire_bytes_roundtrip_and_reject_tamper() {
         deadline_slot: 120,
         nonce: 2,
     };
+    slot_src.set(65);
     let ctx2 = EvaluationContext {
         current_slot: 65,
         current_epoch: 0,
@@ -408,6 +435,7 @@ fn signed_wire_bytes_roundtrip_and_reject_tamper() {
         deadline_slot: 130,
         nonce: 3,
     };
+    slot_src.set(70);
     let ctx3 = EvaluationContext {
         current_slot: 70,
         current_epoch: 0,
@@ -438,6 +466,7 @@ fn broker_signature_binds_vault_program_and_policy_against_cross_vault_replay() 
     let (_dir, broker) = open_test_broker(None);
     let (signer_a, owner, vault_a, balances, prices) = build_fixture();
     let program_a = signer_a.program_id();
+    let cluster_a = signer_a.cluster_id();
     let policy_hash_a = signer_a.policy_hash();
 
     // Register a second vault (Vault B) sharing the EXACT same broker keypair.
@@ -445,6 +474,7 @@ fn broker_signature_binds_vault_program_and_policy_against_cross_vault_replay() 
     let policy_b = VaultPolicy {
         program_id: program_a,
         vault_id: vault_b,
+        cluster_id: cluster_a,
         owner_pubkey: owner.public_key().as_ref().try_into().unwrap(),
         broker_pubkey: signer_a.public_key(),
         policy_version: 1,
@@ -472,6 +502,8 @@ fn broker_signature_binds_vault_program_and_policy_against_cross_vault_replay() 
         signed_policy_b,
         nav,
         0,
+        Arc::new(AtomicSlotSource::new(70)),
+        Arc::new(StaticOraclePriceSource::new(prices)),
     )
     .unwrap();
     let policy_hash_b = signer_b.policy_hash();
@@ -506,15 +538,24 @@ fn broker_signature_binds_vault_program_and_policy_against_cross_vault_replay() 
         )
         .expect("vault A signs");
 
-    // Verifies strictly for Vault A / Program A / Policy A.
+    // Verifies strictly for Vault A / Program A / Cluster A / Policy A.
     signed_a
-        .verify_for_vault(&program_a, &vault_a, &policy_hash_a)
+        .verify_for_vault(&program_a, &vault_a, &cluster_a, &policy_hash_a)
         .expect("honest verification passes");
+
+    // Cross-cluster replay fails!
+    let other_cluster = [0xC2u8; 32];
+    assert!(matches!(
+        signed_a
+            .verify_for_vault(&program_a, &vault_a, &other_cluster, &policy_hash_a)
+            .unwrap_err(),
+        SolanaVaultError::InvalidBrokerSignature
+    ));
 
     // Cross-vault replay against Vault B fails!
     assert!(matches!(
         signed_a
-            .verify_for_vault(&program_a, &vault_b, &policy_hash_a)
+            .verify_for_vault(&program_a, &vault_b, &cluster_a, &policy_hash_a)
             .unwrap_err(),
         SolanaVaultError::InvalidBrokerSignature
     ));
@@ -544,13 +585,17 @@ fn broker_signature_binds_vault_program_and_policy_against_cross_vault_replay() 
     ));
 }
 
-/// Regression test: broker rejects caller-bumped `current_epoch` and spoofed future slots exceeding
-/// a trusted slot ceiling without writing an audit entry or consuming the vault nonce.
+/// Regression test (H5 + L6): broker enforces mandatory trusted SlotSource & OraclePriceSource
+/// (rejecting caller slot-bump, epoch-bump, and uniform price-scale spend-cap bypasses), rejects
+/// any post-signing receipt field mutation in `verify_signature`, and preserves monotonic nonces
+/// and epoch/window spend caps across restarts via authenticated state persistence.
 #[test]
-fn broker_rejects_caller_bumped_epoch_and_untrusted_future_slot() {
-    let (_dir, broker) = open_test_broker(None);
-    let (signer, _owner, vault_id, balances, prices) = build_fixture();
-    let signer = signer.with_trusted_slot_source(|| 60);
+fn broker_rejects_slot_bump_price_scale_mutated_receipt_and_persists_nonce_across_restart() {
+    let (dir, broker) = open_test_broker(None);
+    let state_file = dir.path().join("vault_policy_state.bin");
+    let (signer, _owner, vault_id, balances, prices, slot_src, signed_policy) =
+        build_fixture_with_slot(60);
+    let signer = signer.with_state_path(&state_file).unwrap();
     broker.register_solana_vault(signer).unwrap();
 
     let action = AgentVaultAction::SwapPinned {
@@ -564,7 +609,7 @@ fn broker_rejects_caller_bumped_epoch_and_untrusted_future_slot() {
         nonce: 1,
     };
 
-    // 1. Caller bumps current_epoch=1 at slot 50 (derived epoch is 0): REJECTED!
+    // 1. Caller bumps current_epoch=1 at trusted slot 60 (derived epoch is 0): REJECTED!
     let bumped_epoch_ctx = EvaluationContext {
         current_slot: 50,
         current_epoch: 1,
@@ -584,11 +629,11 @@ fn broker_rejects_caller_bumped_epoch_and_untrusted_future_slot() {
         SolanaVaultError::Policy(PolicyError::EpochSlotMismatch {
             claimed_epoch: 1,
             derived_epoch: 0,
-            slot: 50,
+            slot: 60,
         })
     ));
 
-    // 2. Caller spoofs slot 150 > trusted ceiling 60 to jump into epoch 1: REJECTED!
+    // 2. Caller spoofs slot 150 > trusted slot 60 to jump into epoch 1 (slot-bump attack): REJECTED!
     let future_slot_ctx = EvaluationContext {
         current_slot: 150,
         current_epoch: 1,
@@ -611,7 +656,37 @@ fn broker_rejects_caller_bumped_epoch_and_untrusted_future_slot() {
         })
     ));
 
-    // 3. Honest request within trusted slot ceiling (slot 50, derived epoch 0) STILL succeeds at nonce 1!
+    // 3. Caller uniformly scales down `oracle_prices` by 100x to evade notional/epoch caps while
+    //    preserving the slippage ratio (H5 price-scale attack): REJECTED!
+    let mut scaled_prices = prices;
+    for p in &mut scaled_prices[..3] {
+        *p /= 100;
+    }
+    let price_scale_ctx = EvaluationContext {
+        current_slot: 60,
+        current_epoch: 0,
+        pre_balances: balances,
+        oracle_prices: scaled_prices,
+        executed_amount_out: 50_000_000,
+    };
+    assert!(matches!(
+        broker
+            .sign_solana_vault_action(
+                Caller { uid: Some(1000) },
+                &vault_id,
+                &action.to_dcbor_bytes(),
+                &price_scale_ctx,
+            )
+            .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::UntrustedOraclePriceMismatch {
+            asset: 0,
+            claimed_price: 10_000,
+            trusted_price: 1_000_000,
+        })
+    ));
+
+    // 4. Honest request matching trusted slot & oracle prices succeeds at nonce 1 and binds
+    //    `trusted_slot = 60` into `receipt.slot` and `signing_digest`.
     let honest_ctx = EvaluationContext {
         current_slot: 50,
         current_epoch: 0,
@@ -627,5 +702,79 @@ fn broker_rejects_caller_bumped_epoch_and_untrusted_future_slot() {
             &honest_ctx,
         )
         .expect("honest action signs at nonce 1");
+    assert_eq!(signed.receipt.slot, 60);
+    assert_eq!(signed.receipt.epoch, 0);
     signed.verify_signature().unwrap();
+
+    // 5. L6: Mutating ANY field on `signed.receipt` while leaving `receipt.receipt_digest` intact
+    //    MUST be rejected by `SignedVaultAction::verify_signature`!
+    for mutate in [
+        (|s: &mut SignedVaultAction| s.receipt.notional_usd = 0) as fn(&mut SignedVaultAction),
+        |s| s.receipt.slot = 999,
+        |s| s.receipt.epoch = 42,
+        |s| s.receipt.nonce = 99,
+        |s| s.receipt.post_nav_usd = 1,
+        |s| s.receipt.high_water_mark_usd = 1,
+        |s| s.receipt.oracle_prices_commitment[0] ^= 0x01,
+    ] {
+        let mut mutated = signed.clone();
+        mutate(&mut mutated);
+        assert!(matches!(
+            mutated.verify_signature().unwrap_err(),
+            SolanaVaultError::InvalidBrokerSignature
+        ));
+    }
+
+    // 6. L6: Restart a fresh broker + signer from `state_file` -> nonce 1 replay is REJECTED and
+    //    nonce 2 advances cleanly while remembering the prior epoch/window spend!
+    let (_dir2, broker2) = open_test_broker(None);
+    let restarted = SolanaVaultSigner::open_persisted_file(
+        SecretBytes::new(vec![0x42u8; 32]),
+        signed_policy,
+        &state_file,
+        slot_src.clone(),
+        Arc::new(StaticOraclePriceSource::new(prices)),
+    )
+    .unwrap();
+    assert_eq!(restarted.last_nonce(), 1);
+    broker2.register_solana_vault(restarted).unwrap();
+
+    assert!(matches!(
+        broker2
+            .sign_solana_vault_action(
+                Caller { uid: Some(1000) },
+                &vault_id,
+                &action.to_dcbor_bytes(),
+                &honest_ctx,
+            )
+            .unwrap_err(),
+        SolanaVaultError::Policy(PolicyError::StaleNonce { got: 1, expected: 2 })
+    ));
+
+    let action2 = AgentVaultAction::SwapPinned {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 5_000_000_000,
+        min_amount_out: 49_750_000,
+        max_slippage_bps: 50,
+        deadline_slot: 500,
+        nonce: 2,
+    };
+    let ctx2 = EvaluationContext {
+        current_slot: 60,
+        current_epoch: 0,
+        pre_balances: signed.position_check.post_balances,
+        oracle_prices: prices,
+        executed_amount_out: 50_000_000,
+    };
+    let signed2 = broker2
+        .sign_solana_vault_action(
+            Caller { uid: Some(1000) },
+            &vault_id,
+            &action2.to_dcbor_bytes(),
+            &ctx2,
+        )
+        .expect("nonce 2 succeeds cleanly after restart");
+    signed2.verify_signature().unwrap();
 }

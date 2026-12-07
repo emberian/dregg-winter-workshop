@@ -22,15 +22,15 @@ pub fn node_id_pda(program: &Address, operator: &Address) -> (Address, u8) {
     Address::find_program_address(&[SEED_NODE_ID, operator.as_ref()], program)
 }
 
-/// `[SEED_ED448_JOB, owner, digest]`.
-pub fn ed448_job_pda(program: &Address, owner: &Address, digest: &[u8; 32]) -> (Address, u8) {
-    Address::find_program_address(&[SEED_ED448_JOB, owner.as_ref(), digest], program)
+/// `[SEED_ED448_JOB, digest]`: exclusive per-digest job PDA (first valid `OPEN` locks the slot).
+pub fn ed448_job_pda(program: &Address, digest: &[u8; 32]) -> (Address, u8) {
+    Address::find_program_address(&[SEED_ED448_JOB, digest], program)
 }
 
-/// PoP job PDA of `operator`'s pending registration.
+/// PoP job PDA of `operator`'s pending registration (`pop_job_digest` binds `operator`).
 pub fn pop_job_pda(program: &Address, operator: &Address) -> Address {
     let digest = pop_job_digest(host_sha256, operator.as_array());
-    ed448_job_pda(program, operator, &digest).0
+    ed448_job_pda(program, &digest).0
 }
 
 /// Replay / job digest of an equivocation proof (the equivocated slot).
@@ -95,7 +95,7 @@ pub fn ix_open_ed448_fraud_slash(
             AccountMeta::new(*challenger, true),
             AccountMeta::new(operator_bond_pda(program, offender).0, false),
             AccountMeta::new_readonly(node_id_pda(program, offender).0, false),
-            AccountMeta::new(ed448_job_pda(program, challenger, &digest).0, false),
+            AccountMeta::new(ed448_job_pda(program, &digest).0, false),
             AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
             AccountMeta::new_readonly(system_program::ID, false),
         ],
@@ -118,7 +118,7 @@ pub fn ix_open_ed448_comp_fault_slash(
             AccountMeta::new(*challenger, true),
             AccountMeta::new(operator_bond_pda(program, offender).0, false),
             AccountMeta::new_readonly(node_id_pda(program, offender).0, false),
-            AccountMeta::new(ed448_job_pda(program, challenger, &digest).0, false),
+            AccountMeta::new(ed448_job_pda(program, &digest).0, false),
             AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
             AccountMeta::new_readonly(system_program::ID, false),
         ],
@@ -175,7 +175,7 @@ pub fn ix_finalize_ed448_fraud_slash(
         program_id: *program,
         accounts: vec![
             AccountMeta::new(*caller, true),
-            AccountMeta::new(ed448_job_pda(program, challenger, digest).0, false),
+            AccountMeta::new(ed448_job_pda(program, digest).0, false),
             AccountMeta::new(*challenger, false),
             AccountMeta::new(config_pda(program).0, false),
             AccountMeta::new(registry_pda(program).0, false),

@@ -13,9 +13,9 @@ use dark_pouw::stream_reinspire::{
 };
 use dreggference_sdk::channel::{bond_dispute_record_pda, ix_open_bond_dispute, ix_stream_receipt_sig};
 use dreggference_sdk::{
-    d58_open_statement_message, dispute58_pda, dispute58_program_pda, ed25519_program_address,
-    instructions_sysvar_address, ix_d58_challenger_pick_chunk, ix_d58_claim_timeout,
-    ix_d58_close_dispute, ix_d58_open_dispute, ix_d58_open_statement_sig,
+    d58_open_statement_message, d58_standalone_pda, dispute58_pda, dispute58_program_pda,
+    ed25519_program_address, instructions_sysvar_address, ix_d58_challenger_pick_chunk,
+    ix_d58_claim_timeout, ix_d58_close_dispute, ix_d58_open_dispute, ix_d58_open_statement_sig,
     ix_d58_resolve_case_a_step, ix_d58_resolve_case_b_step, ix_d58_select_case_a,
     ix_d58_select_case_b, ix_d58_worker_open_y, ix_d58_worker_post_coarse,
     ix_d58_worker_post_fine, D58OpenDisputeArgs,
@@ -35,10 +35,11 @@ use dreggference_wire::col_dispute::dispute58::{
     apply_resolve_case_a_step, apply_resolve_case_b_step, apply_select_case, apply_worker_open_y,
     apply_worker_post_coarse, apply_worker_post_fine, check_state_magic, ed25519_y_is_canonical,
     eval_case_a_sub16, eval_case_b_sub16, extract_open_ed25519_sig, init_dispute_state, off,
-    op as d58_op, open_statement_message, reduce_q58_i128, subq58, verify_b_star_opening,
-    CaseKind, Dispute58Error, Dispute58Status, FaultKind, OpenDisputeParams, ScaleMode,
-    DISPUTE58_CLOSED_MAGIC, DISPUTE58_STATE_LEN, DISPUTE58_TOMBSTONE_LEN, FINE_STEPS,
-    OPEN_STMT_BODY_LEN, PACKED58_SUB16_BYTES, ROUND_TIMEOUT_SLOTS, SUB_CHUNK,
+    op as d58_op, open_statement_message, reduce_q58_i128, standalone_open_seed_digest, subq58,
+    verify_b_star_opening, CaseKind, Dispute58Error, Dispute58Status, FaultKind,
+    OpenDisputeParams, ScaleMode, DISPUTE58_CLOSED_MAGIC, DISPUTE58_STATE_LEN,
+    DISPUTE58_TOMBSTONE_LEN, FINE_STEPS, OPEN_STMT_BODY_LEN, PACKED58_SUB16_BYTES,
+    ROUND_TIMEOUT_SLOTS, SUB_CHUNK,
 };
 use dreggference_wire::col_dispute::{PTQ1_BLOCK_BYTES, TILE};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -1405,7 +1406,6 @@ impl<'a> StreamDisputeChallenger<'a> {
         let worker_addr = worker.pubkey();
         let chal_addr = challenger.pubkey();
         let receipt_digest = evidence.receipt.digest();
-        let (pda, _) = dispute58_pda(&court_id, &worker_addr, &receipt_digest);
 
         let mut instructions = Vec::new();
         let mut max_tx_bytes = 0usize;
@@ -1466,9 +1466,10 @@ impl<'a> StreamDisputeChallenger<'a> {
             b_star_val: b_val,
             b_star_path: b_path,
         };
-        let open_msg = d58_open_statement_message(&open_args);
+        let (pda, _) = d58_standalone_pda(&court_id, &open_args);
+        let open_msg = d58_open_statement_message(&court_id, &open_args);
         let worker_open_sig: [u8; 64] = worker.sign_message(&open_msg).into();
-        let ed_ix = ix_d58_open_statement_sig(&open_args, &worker_open_sig, 1);
+        let ed_ix = ix_d58_open_statement_sig(&court_id, &open_args, &worker_open_sig, 1);
         let open_ix = ix_d58_open_dispute(&court_id, &chal_addr, &open_args);
         send_ixs(svm, &[ed_ix, open_ix], challenger, "OPEN_DISPUTE")?;
         let mut send_ix = |svm: &mut LiteSVM,
@@ -2122,7 +2123,7 @@ impl Dispute58CourtProcessor {
             return Err(Dispute58Error::MalformedData);
         }
         let open_body: &[u8; OPEN_STMT_BODY_LEN] = args[1..275].try_into().unwrap();
-        let expected_msg = open_statement_message(sha256v, open_body);
+        let expected_msg = open_statement_message(sha256v, self.court_id.as_array(), open_body);
         let sig_bytes = extract_open_ed25519_sig(
             &ed25519_ix.data,
             &worker,
@@ -2220,6 +2221,7 @@ impl Dispute58CourtProcessor {
             &args[291..],
         )?;
         let worker_addr = Address::new_from_array(worker);
+        let open_body: &[u8; OPEN_STMT_BODY_LEN] = args[1..275].try_into().unwrap();
         let (derived, bump) = match source_program {
             Some(src_prog) => dispute58_program_pda(
                 &self.court_id,
@@ -2228,7 +2230,10 @@ impl Dispute58CourtProcessor {
                 &receipt_digest,
                 signer,
             ),
-            None => dispute58_pda(&self.court_id, &worker_addr, &receipt_digest),
+            None => {
+                let standalone_seed = standalone_open_seed_digest(sha256v, open_body);
+                dispute58_pda(&self.court_id, &worker_addr, &standalone_seed)
+            }
         };
         if ix.accounts[1].pubkey != derived {
             return Err(Dispute58Error::MalformedData);
@@ -3246,7 +3251,6 @@ mod tests {
         let court_id = Address::new_from_array([0xDD; 32]);
         let challenger = Address::new_from_array([0x22; 32]);
         let worker_addr = Address::new_from_array(ev.receipt.receipt.worker);
-        let (pda, _) = dispute58_pda(&court_id, &worker_addr, &ev.receipt.digest());
         let (b_val, b_path) = chal.open_b_star(1, 139);
         let open_args = D58OpenDisputeArgs {
             scale_mode: model_commits.scale_mode,
@@ -3268,11 +3272,12 @@ mod tests {
             b_star_val: b_val,
             b_star_path: b_path,
         };
+        let (pda, _) = d58_standalone_pda(&court_id, &open_args);
         let open_ix = ix_d58_open_dispute(&court_id, &challenger, &open_args);
         let open_sig = worker_sk
-            .sign(&d58_open_statement_message(&open_args))
+            .sign(&d58_open_statement_message(&court_id, &open_args))
             .to_bytes();
-        let ed_ix = ix_d58_open_statement_sig(&open_args, &open_sig, 1);
+        let ed_ix = ix_d58_open_statement_sig(&court_id, &open_args, &open_sig, 1);
 
         let mut proc = Dispute58CourtProcessor::new(court_id, 5_010);
         // Bare unsigned standalone OPEN_DISPUTE MUST fail!

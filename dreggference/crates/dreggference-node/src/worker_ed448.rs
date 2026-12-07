@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use dregg_id::node::OperatorId;
@@ -38,9 +38,11 @@ pub const DEFAULT_SIGNER_CACHE_CAPACITY: usize = 65_536;
 
 const JOURNAL_MAGIC: &[u8; 8] = b"DRGWSG01";
 const JOURNAL_HEADER_LEN: usize = 8 + PUBLIC_KEY_LEN + 8 + 32; // 105 B
-const JOURNAL_RECORD_PAYLOAD_LEN: usize = 32 + 8 + 8 + 32 + 32 + SIGNATURE_LEN; // 226 B
+const RECORD_KIND_COMMITMENT: u8 = 1;
+const RECORD_KIND_RETIRED: u8 = 2;
+const JOURNAL_RECORD_PAYLOAD_LEN: usize = 1 + 32 + 8 + 8 + 32 + 32 + SIGNATURE_LEN; // 227 B
 const JOURNAL_TAG_LEN: usize = 16;
-const JOURNAL_RECORD_LEN: usize = JOURNAL_RECORD_PAYLOAD_LEN + JOURNAL_TAG_LEN; // 242 B
+const JOURNAL_RECORD_LEN: usize = JOURNAL_RECORD_PAYLOAD_LEN + JOURNAL_TAG_LEN; // 243 B
 
 /// Shared `QAUTH` body: `channel || seq || query_root || ksk_root || min_slot || fee`.
 const QAUTH_BODY_BYTES: usize = 32 + 8 + 32 + 32 + 8 + 8;
@@ -290,10 +292,15 @@ impl WorkerStreamReceipt {
 
     /// The worker's slashable commitment signature over [`Self::commitment`].
     ///
-    /// Production workers MUST sign through [`WorkerEd448Signer::sign_commitment`] instead of
-    /// calling this stateless helper directly, so retries on the same `(channel, seq)` remain
-    /// idempotent and never self-equivocate across changing `issued_slot` or `y_root`.
-    pub fn sign_commitment(&self, worker_sk: &Ed448SigningKey, epoch: u64, pq_root: &[u8; 32]) -> Ed448Signature {
+    /// Restricted to `pub(crate)` so all external and engine callers MUST sign through
+    /// [`WorkerEd448Signer::sign_commitment`], guaranteeing idempotent retries and preventing
+    /// self-equivocation across changing `issued_slot` or `y_root`.
+    pub(crate) fn sign_commitment(
+        &self,
+        worker_sk: &Ed448SigningKey,
+        epoch: u64,
+        pq_root: &[u8; 32],
+    ) -> Ed448Signature {
         self.commitment(epoch, pq_root).sign(worker_sk)
     }
 
@@ -361,6 +368,8 @@ pub enum WorkerSignerError {
     ZeroCapacity,
     #[error("commitment journal I/O error: {0}")]
     Io(String),
+    #[error("commitment journal is already exclusively locked by another signer process")]
+    JournalLocked,
     #[error("corrupt or mismatched commitment journal")]
     CorruptJournal,
 }
@@ -381,6 +390,67 @@ fn journal_record_tag(payload: &[u8; JOURNAL_RECORD_PAYLOAD_LEN]) -> [u8; JOURNA
     let mut tag = [0u8; JOURNAL_TAG_LEN];
     tag.copy_from_slice(&h.finalize().as_bytes()[..JOURNAL_TAG_LEN]);
     tag
+}
+
+fn encode_commitment_frame(
+    channel: &[u8; 32],
+    seq: u64,
+    rec: &SignedCommitmentRecord,
+) -> [u8; JOURNAL_RECORD_LEN] {
+    let mut payload = [0u8; JOURNAL_RECORD_PAYLOAD_LEN];
+    payload[0] = RECORD_KIND_COMMITMENT;
+    payload[1..33].copy_from_slice(channel);
+    payload[33..41].copy_from_slice(&seq.to_le_bytes());
+    payload[41..49].copy_from_slice(&rec.issued_slot.to_le_bytes());
+    payload[49..81].copy_from_slice(&rec.y_root);
+    payload[81..113].copy_from_slice(&rec.payload_digest);
+    payload[113..227].copy_from_slice(&rec.signature);
+    let tag = journal_record_tag(&payload);
+    let mut frame = [0u8; JOURNAL_RECORD_LEN];
+    frame[..JOURNAL_RECORD_PAYLOAD_LEN].copy_from_slice(&payload);
+    frame[JOURNAL_RECORD_PAYLOAD_LEN..].copy_from_slice(&tag);
+    frame
+}
+
+fn encode_retired_frame(channel: &[u8; 32], retired_through: u64) -> [u8; JOURNAL_RECORD_LEN] {
+    let mut payload = [0u8; JOURNAL_RECORD_PAYLOAD_LEN];
+    payload[0] = RECORD_KIND_RETIRED;
+    payload[1..33].copy_from_slice(channel);
+    payload[33..41].copy_from_slice(&retired_through.to_le_bytes());
+    let tag = journal_record_tag(&payload);
+    let mut frame = [0u8; JOURNAL_RECORD_LEN];
+    frame[..JOURNAL_RECORD_PAYLOAD_LEN].copy_from_slice(&payload);
+    frame[JOURNAL_RECORD_PAYLOAD_LEN..].copy_from_slice(&tag);
+    frame
+}
+
+#[cfg(unix)]
+fn try_flock_exclusive(file: &File) -> Result<(), WorkerSignerError> {
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::WouldBlock
+        || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+        || err.raw_os_error() == Some(libc::EAGAIN)
+    {
+        Err(WorkerSignerError::JournalLocked)
+    } else {
+        Err(WorkerSignerError::Io(err.to_string()))
+    }
+}
+
+#[cfg(not(unix))]
+fn try_flock_exclusive(_file: &File) -> Result<(), WorkerSignerError> {
+    Ok(())
+}
+
+fn compact_tmp_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".compact.tmp");
+    PathBuf::from(os)
 }
 
 /// Bounded and optionally crash-persistent idempotent signing guard for worker
@@ -437,8 +507,10 @@ impl WorkerEd448Signer {
         })
     }
 
-    /// Open (or create) a crash-persistent append-only commitment journal at `path`, replaying all
-    /// previously signed `(channel, seq)` records before accepting new signing requests.
+    /// Open (or create) a crash-persistent append-only commitment journal at `path`, acquiring an
+    /// exclusive non-blocking OS file lock (`flock`) on the open handle so two processes can never
+    /// share a signing journal and self-equivocate, replaying all previously signed `(channel, seq)`
+    /// records and retired watermarks, and compacting duplicate or retired entries on reload.
     pub fn open_persistent(
         sk: Ed448SigningKey,
         epoch: u64,
@@ -449,14 +521,43 @@ impl WorkerEd448Signer {
         if max_entries == 0 {
             return Err(WorkerSignerError::ZeroCapacity);
         }
+        let path = path.as_ref();
         let vk = sk.verifying_key();
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(path.as_ref())
+            .open(path)
             .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+        // Acquire exclusive non-blocking OS lock BEFORE reading or mutating any bytes.
+        try_flock_exclusive(&file)?;
+
+        let mut expected_hdr = [0u8; JOURNAL_HEADER_LEN];
+        expected_hdr[..8].copy_from_slice(JOURNAL_MAGIC);
+        expected_hdr[8..8 + PUBLIC_KEY_LEN].copy_from_slice(vk.as_bytes());
+        expected_hdr[8 + PUBLIC_KEY_LEN..8 + PUBLIC_KEY_LEN + 8]
+            .copy_from_slice(&epoch.to_le_bytes());
+        expected_hdr[8 + PUBLIC_KEY_LEN + 8..].copy_from_slice(&pq_root);
+
+        // Recover cleanly if a prior process crashed mid-compaction after syncing `.compact.tmp`.
+        let tmp_path = compact_tmp_path(path);
+        if tmp_path.exists() {
+            if let Ok(tmp_bytes) = std::fs::read(&tmp_path) {
+                if Self::validate_journal_image(&tmp_bytes, &expected_hdr) {
+                    file.seek(SeekFrom::Start(0))
+                        .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                    file.write_all(&tmp_bytes)
+                        .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                    file.set_len(tmp_bytes.len() as u64)
+                        .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                    file.sync_data()
+                        .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                }
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+
         let file_len = file
             .metadata()
             .map_err(|e| WorkerSignerError::Io(e.to_string()))?
@@ -473,13 +574,6 @@ impl WorkerEd448Signer {
             retired_through: BTreeMap::new(),
             journal: None,
         };
-
-        let mut expected_hdr = [0u8; JOURNAL_HEADER_LEN];
-        expected_hdr[..8].copy_from_slice(JOURNAL_MAGIC);
-        expected_hdr[8..8 + PUBLIC_KEY_LEN].copy_from_slice(vk.as_bytes());
-        expected_hdr[8 + PUBLIC_KEY_LEN..8 + PUBLIC_KEY_LEN + 8]
-            .copy_from_slice(&epoch.to_le_bytes());
-        expected_hdr[8 + PUBLIC_KEY_LEN + 8..].copy_from_slice(&pq_root);
 
         if file_len == 0 {
             file.write_all(&expected_hdr)
@@ -500,6 +594,8 @@ impl WorkerEd448Signer {
             if raw[..JOURNAL_HEADER_LEN] != expected_hdr {
                 return Err(WorkerSignerError::CorruptJournal);
             }
+            let raw_record_count = (raw.len() - JOURNAL_HEADER_LEN) / JOURNAL_RECORD_LEN;
+            let mut needs_compact = false;
             for chunk in raw[JOURNAL_HEADER_LEN..].chunks_exact(JOURNAL_RECORD_LEN) {
                 let payload: &[u8; JOURNAL_RECORD_PAYLOAD_LEN] =
                     chunk[..JOURNAL_RECORD_PAYLOAD_LEN].try_into().unwrap();
@@ -507,21 +603,93 @@ impl WorkerEd448Signer {
                 if tag != journal_record_tag(payload) {
                     return Err(WorkerSignerError::CorruptJournal);
                 }
-                let channel: [u8; 32] = arr(payload, 0);
-                let seq = word(payload, 32);
-                let rec = SignedCommitmentRecord {
-                    issued_slot: word(payload, 40),
-                    y_root: arr(payload, 48),
-                    payload_digest: arr(payload, 80),
-                    signature: arr(payload, 112),
-                };
-                if let Some(prev) = signer.records.get(&(channel, seq)) {
-                    if *prev != rec {
-                        return Err(WorkerSignerError::CorruptJournal);
+                let kind = payload[0];
+                let channel: [u8; 32] = arr(payload, 1);
+                let seq = word(payload, 33);
+                match kind {
+                    RECORD_KIND_COMMITMENT => {
+                        let rec = SignedCommitmentRecord {
+                            issued_slot: word(payload, 41),
+                            y_root: arr(payload, 49),
+                            payload_digest: arr(payload, 81),
+                            signature: arr(payload, 113),
+                        };
+                        if let Some(&retired) = signer.retired_through.get(&channel) {
+                            if seq <= retired {
+                                needs_compact = true;
+                                continue;
+                            }
+                        }
+                        if let Some(prev) = signer.records.get(&(channel, seq)) {
+                            if *prev != rec {
+                                return Err(WorkerSignerError::CorruptJournal);
+                            }
+                            needs_compact = true;
+                            continue;
+                        }
+                        let evicted = signer.insert_record(channel, seq, rec);
+                        if evicted {
+                            needs_compact = true;
+                        }
                     }
-                    continue;
+                    RECORD_KIND_RETIRED => {
+                        let entry = signer.retired_through.entry(channel).or_insert(0);
+                        if seq > *entry {
+                            *entry = seq;
+                        } else {
+                            needs_compact = true;
+                        }
+                        // Drop any cached entries now at or below the retired watermark.
+                        let retired_keys: Vec<([u8; 32], u64)> = signer
+                            .records
+                            .keys()
+                            .copied()
+                            .filter(|&(c, s)| c == channel && s <= seq)
+                            .collect();
+                        for (c, s) in retired_keys {
+                            signer.records.remove(&(c, s));
+                            signer.evict_order.remove(&(s, c));
+                            needs_compact = true;
+                        }
+                    }
+                    _ => return Err(WorkerSignerError::CorruptJournal),
                 }
-                signer.insert_record(channel, seq, rec);
+            }
+
+            let compact_record_count = signer.retired_through.len() + signer.records.len();
+            if needs_compact || raw_record_count > compact_record_count {
+                // Build compacted image (retired watermarks + active records) and write crash-safely
+                // in place on the locked inode so the OS `flock` stays bound to the exact same inode.
+                let mut compacted =
+                    Vec::with_capacity(JOURNAL_HEADER_LEN + compact_record_count * JOURNAL_RECORD_LEN);
+                compacted.extend_from_slice(&expected_hdr);
+                for (&ch, &retired_seq) in &signer.retired_through {
+                    compacted.extend_from_slice(&encode_retired_frame(&ch, retired_seq));
+                }
+                for (&(ch, seq), rec) in &signer.records {
+                    compacted.extend_from_slice(&encode_commitment_frame(&ch, seq, rec));
+                }
+                {
+                    let mut tmp = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&tmp_path)
+                        .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                    tmp.write_all(&compacted)
+                        .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                    tmp.sync_data()
+                        .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                }
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                file.write_all(&compacted)
+                    .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                file.set_len(compacted.len() as u64)
+                    .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                file.sync_data()
+                    .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                let _ = std::fs::remove_file(&tmp_path);
             }
             file.seek(SeekFrom::End(0))
                 .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
@@ -529,6 +697,27 @@ impl WorkerEd448Signer {
 
         signer.journal = Some(file);
         Ok(signer)
+    }
+
+    fn validate_journal_image(raw: &[u8], expected_hdr: &[u8; JOURNAL_HEADER_LEN]) -> bool {
+        if raw.len() < JOURNAL_HEADER_LEN
+            || (raw.len() - JOURNAL_HEADER_LEN) % JOURNAL_RECORD_LEN != 0
+            || &raw[..JOURNAL_HEADER_LEN] != expected_hdr
+        {
+            return false;
+        }
+        for chunk in raw[JOURNAL_HEADER_LEN..].chunks_exact(JOURNAL_RECORD_LEN) {
+            let payload: &[u8; JOURNAL_RECORD_PAYLOAD_LEN] =
+                chunk[..JOURNAL_RECORD_PAYLOAD_LEN].try_into().unwrap();
+            let tag = &chunk[JOURNAL_RECORD_PAYLOAD_LEN..];
+            if tag != journal_record_tag(payload) {
+                return false;
+            }
+            if !matches!(payload[0], RECORD_KIND_COMMITMENT | RECORD_KIND_RETIRED) {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn verifying_key(&self) -> Ed448VerifyingKey {
@@ -559,9 +748,10 @@ impl WorkerEd448Signer {
         self.records.is_empty()
     }
 
-    fn insert_record(&mut self, channel: [u8; 32], seq: u64, rec: SignedCommitmentRecord) {
+    fn insert_record(&mut self, channel: [u8; 32], seq: u64, rec: SignedCommitmentRecord) -> bool {
         self.records.insert((channel, seq), rec);
         self.evict_order.insert((seq, channel));
+        let mut evicted = false;
         while self.records.len() > self.max_entries {
             if let Some((ev_seq, ev_channel)) = self.evict_order.pop_first() {
                 self.records.remove(&(ev_channel, ev_seq));
@@ -569,10 +759,12 @@ impl WorkerEd448Signer {
                 if ev_seq > *entry {
                     *entry = ev_seq;
                 }
+                evicted = true;
             } else {
                 break;
             }
         }
+        evicted
     }
 
     fn append_journal(
@@ -584,17 +776,7 @@ impl WorkerEd448Signer {
         let Some(file) = self.journal.as_mut() else {
             return Ok(());
         };
-        let mut payload = [0u8; JOURNAL_RECORD_PAYLOAD_LEN];
-        payload[0..32].copy_from_slice(&channel);
-        payload[32..40].copy_from_slice(&seq.to_le_bytes());
-        payload[40..48].copy_from_slice(&rec.issued_slot.to_le_bytes());
-        payload[48..80].copy_from_slice(&rec.y_root);
-        payload[80..112].copy_from_slice(&rec.payload_digest);
-        payload[112..226].copy_from_slice(&rec.signature);
-        let tag = journal_record_tag(&payload);
-        let mut frame = [0u8; JOURNAL_RECORD_LEN];
-        frame[..JOURNAL_RECORD_PAYLOAD_LEN].copy_from_slice(&payload);
-        frame[JOURNAL_RECORD_PAYLOAD_LEN..].copy_from_slice(&tag);
+        let frame = encode_commitment_frame(&channel, seq, rec);
         file.write_all(&frame)
             .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
         file.sync_data()
@@ -641,7 +823,7 @@ impl WorkerEd448Signer {
                 });
             }
         }
-        let sig = receipt.commitment(self.epoch, &self.pq_root).sign(&self.sk);
+        let sig = receipt.sign_commitment(&self.sk, self.epoch, &self.pq_root);
         let rec = SignedCommitmentRecord {
             issued_slot: receipt.issued_slot,
             y_root: receipt.y_root,
@@ -825,22 +1007,78 @@ mod tests {
             })
         );
 
-        // 3. Bounded eviction (cap=2): signing seq=10 and seq=11 evicts seq=9 and advances
-        //    retired_through[channel] = 9, so seq=9 can NEVER be re-signed after eviction!
-        for next_seq in [10u64, 11u64] {
+        // 3. Bounded eviction (cap=2): signing seq=10..=15 evicts seq=9..=13 and advances
+        //    retired_through[channel] = 13, so retired slots can NEVER be re-signed!
+        for next_seq in 10u64..=15 {
             let mut r = rc;
             r.seq = next_seq;
             let r = r.sign(&worker);
             reopened.sign_commitment(&r).unwrap();
         }
         assert_eq!(reopened.len(), 2);
-        assert_eq!(reopened.retired_through(&rc.channel), Some(9));
+        assert_eq!(reopened.retired_through(&rc.channel), Some(13));
         assert_eq!(
             reopened.sign_commitment(&rc),
             Err(WorkerSignerError::SlotRetired {
                 channel: rc.channel,
                 seq: 9,
-                retired_through: 9,
+                retired_through: 13,
+            })
+        );
+
+        // 4. L4: Exclusive OS file lock prevents a second concurrent signer from opening the same
+        //    journal while `reopened` holds it!
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 2)
+                    .err(),
+                Some(WorkerSignerError::JournalLocked)
+            );
+        }
+
+        let len_before_compact = std::fs::metadata(&journal_path).unwrap().len() as usize;
+        assert_eq!(
+            len_before_compact,
+            JOURNAL_HEADER_LEN + 7 * JOURNAL_RECORD_LEN,
+            "uncompacted journal holds all 7 appended records (seq 9..=15)"
+        );
+        drop(reopened);
+
+        // 5. L4: Reloading compacts the journal to 1 retired watermark + 2 active records (3 total),
+        //    AND a second reload after compaction STILL enforces `retired_through == 13`!
+        let mut compacted =
+            WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 2)
+                .unwrap();
+        let len_after_compact = std::fs::metadata(&journal_path).unwrap().len() as usize;
+        assert_eq!(
+            len_after_compact,
+            JOURNAL_HEADER_LEN + 3 * JOURNAL_RECORD_LEN,
+            "compaction must shrink 7 records down to 1 retired watermark + 2 active entries"
+        );
+        assert_eq!(compacted.retired_through(&rc.channel), Some(13));
+        assert_eq!(
+            compacted.sign_commitment(&rc),
+            Err(WorkerSignerError::SlotRetired {
+                channel: rc.channel,
+                seq: 9,
+                retired_through: 13,
+            })
+        );
+        drop(compacted);
+
+        // Second reload after compaction still holds exact watermark and active cache.
+        let mut reloaded_twice =
+            WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 2)
+                .unwrap();
+        assert_eq!(reloaded_twice.len(), 2);
+        assert_eq!(reloaded_twice.retired_through(&rc.channel), Some(13));
+        assert_eq!(
+            reloaded_twice.sign_commitment(&rc),
+            Err(WorkerSignerError::SlotRetired {
+                channel: rc.channel,
+                seq: 9,
+                retired_through: 13,
             })
         );
     }

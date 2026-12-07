@@ -782,16 +782,31 @@ pub mod dispute58 {
     }
 
     /// Canonical `41 B` worker-signed statement message for standalone `OP_OPEN_DISPUTE`:
-    /// `b"DRGD58OP1" || SHA-256(b"DRGD58OP1" || open_body[274 B])`.
+    /// `b"DRGD58OP1" || SHA-256(b"DRGD58OP1" || court_program_id[32 B] || open_body[274 B])`.
+    /// Binding `court_program_id` prevents cross-deployment signature replay.
     pub fn open_statement_message(
         h: Hashv,
+        court_program_id: &[u8; 32],
         open_body: &[u8; OPEN_STMT_BODY_LEN],
     ) -> [u8; OPEN_STMT_MSG_LEN] {
-        let digest = h(&[DOM_OPEN_STMT, open_body]);
+        let digest = h(&[DOM_OPEN_STMT, court_program_id, open_body]);
         let mut msg = [0u8; OPEN_STMT_MSG_LEN];
         msg[..9].copy_from_slice(DOM_OPEN_STMT);
         msg[9..41].copy_from_slice(&digest);
         msg
+    }
+
+    /// Canonical `32 B` standalone `OP_OPEN_DISPUTE` PDA + tombstone seed digest:
+    /// `SHA-256(open_body[274 B])`.
+    ///
+    /// Seeding standalone PDAs by `(SEED_DISPUTE58, worker, sha256(open_body))` instead of a bare
+    /// unconstrained `receipt_digest` prevents a worker from squatting a victim's `receipt_digest`
+    /// with a dummy self-exonerating body.
+    pub fn standalone_open_seed_digest(
+        h: Hashv,
+        open_body: &[u8; OPEN_STMT_BODY_LEN],
+    ) -> [u8; 32] {
+        h(&[open_body])
     }
 
     /// Check that an Ed25519 signature scalar `s` (little-endian 256-bit) is strictly `< L`.
@@ -3562,8 +3577,15 @@ pub mod dispute58 {
                 128,
                 1024,
             );
-            let msg = open_statement_message(sha256v, &body);
+            let court = [0xD5; 32];
+            let other_court = [0xD6; 32];
+            let msg = open_statement_message(sha256v, &court, &body);
             assert_eq!(&msg[..9], DOM_OPEN_STMT);
+            assert_ne!(
+                msg,
+                open_statement_message(sha256v, &other_court, &body),
+                "open_statement_message must bind court_program_id against cross-deployment replay"
+            );
 
             let check_pt = |b: &[u8; 32]| ed25519_y_is_canonical(b) && *b != [0u8; 32];
 
@@ -3575,16 +3597,24 @@ pub mod dispute58 {
             assert_eq!(inline.len(), ED25519_OPEN_INLINE_IX_LEN);
             assert!(ed25519_ix_verifies_open_statement_with(&inline, &worker, &msg, 1, check_pt));
 
-            // Tampering y_root or scale_mode changes open_statement_message -> rejected!
+            // Tampering y_root, scale_mode, or court_program_id changes open_statement_message -> rejected!
             let mut bad_y_body = body;
             bad_y_body[194] ^= 1;
-            let bad_y_msg = open_statement_message(sha256v, &bad_y_body);
+            let bad_y_msg = open_statement_message(sha256v, &court, &bad_y_body);
             assert!(!ed25519_ix_verifies_open_statement_with(&compact, &worker, &bad_y_msg, 1, check_pt));
+            assert_ne!(
+                standalone_open_seed_digest(sha256v, &body),
+                standalone_open_seed_digest(sha256v, &bad_y_body),
+                "distinct open bodies sharing receipt_digest must derive distinct standalone PDA seeds"
+            );
 
             let mut bad_scale_body = body;
             bad_scale_body[0] = ScaleMode::F16Scaled as u8;
-            let bad_scale_msg = open_statement_message(sha256v, &bad_scale_body);
+            let bad_scale_msg = open_statement_message(sha256v, &court, &bad_scale_body);
             assert!(!ed25519_ix_verifies_open_statement_with(&compact, &worker, &bad_scale_msg, 1, check_pt));
+
+            let other_court_msg = open_statement_message(sha256v, &other_court, &body);
+            assert!(!ed25519_ix_verifies_open_statement_with(&compact, &worker, &other_court_msg, 1, check_pt));
 
             // Wrong open_ix_index on compact, wrong worker on inline, non-canonical scalar -> rejected!
             assert!(!ed25519_ix_verifies_open_statement_with(&compact, &worker, &msg, 2, check_pt));

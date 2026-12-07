@@ -34,14 +34,15 @@ use rand::RngCore;
 use zeroize::Zeroize;
 
 use crate::hornet::{
-    build_surb_envelope_from_bwd_hops, mask_fs_wire, open_worker_payload,
-    open_worker_payload_anonymous, seal_bwd_first_slot_mac, seal_worker_payload,
-    seal_worker_payload_anonymous, setup_single_hop_sphinx, BackwardPacket, ClientCircuit,
-    Decaf448Point, Decaf448Scalar, ForwardPacket, HornetError, RelayNode, SurbEnvelope, SurbState,
-    TickDedupSet, ALPHA_LEN, BWD_AHDR_LEN, BWD_MAC_LEN, BWD_SLOT_LEN, BWD_WIRE_HDR_LEN,
-    FS_SEALED_LEN, FWD_WIRE_HDR_LEN, HOPS, SURB_E2E_TAG_LEN, SURB_ENVELOPE_LEN,
+    build_surb_envelope_from_bwd_hops, open_worker_payload, open_worker_payload_anonymous,
+    seal_bwd_first_slot_mac, seal_fs_wire, seal_worker_payload, seal_worker_payload_anonymous,
+    setup_single_hop_sphinx, BackwardPacket, ClientCircuit, Decaf448Point, Decaf448Scalar,
+    ForwardPacket, HornetError, RelayNode, SurbEnvelope, SurbState, TickDedupSet, ALPHA_LEN,
+    BWD_AHDR_LEN, BWD_MAC_LEN, BWD_SLOT_LEN, BWD_WIRE_HDR_LEN, FS_SEALED_LEN, FS_WIRE_LEN,
+    FWD_AHDR_LEN, FWD_SLOT_LEN, FWD_WIRE_HDR_LEN, HOPS, SURB_E2E_TAG_LEN, SURB_ENVELOPE_LEN,
     WORKER_E2E_OVERHEAD, WORKER_SEALED_OVERHEAD,
 };
+use crate::stamps::{EpochPass, RelayStampVerifier, StampError};
 
 /// Protocol identifier for the sticky-cohort conveyor scheduler.
 pub const CONVEYOR_PROTOCOL_TAG: &[u8] = b"DRGCONV01";
@@ -55,7 +56,7 @@ pub const CELL_HEADER_LEN: usize = 5;
 /// Every cohort locks one cell size to eliminate packet-size fingerprinting:
 /// - [`CellClass::Small4KiB`] (`4,096 B`): coded droplets, `dragon_dead_drop` DPF queries & `4 KiB` responses.
 /// - [`CellClass::Stream40KiB`] (`40,960 B`): 58-bit `StreamReinsPIRe` `K=5120` queries (`37,120 B`)
-///   + framing + `380 B` `SURB-AHDR` envelope in **1 single cell** with headroom!
+///   + framing + `548 B` `SURB-AHDR` envelope in **1 single cell** with headroom!
 /// - [`CellClass::Large64KiB`] (`65,536 B`): `StreamReinsPIRe` session `ksk` / multi-block payloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CellClass {
@@ -705,6 +706,7 @@ pub struct CoverCircuitPool {
     t_end: u32,
     class: CellClass,
     cover_format: CoverPayloadFormat,
+    r3_pk: Decaf448Point,
     tokens: Vec<([u8; 32], [u8; FS_SEALED_LEN])>,
 }
 
@@ -733,7 +735,7 @@ impl CoverCircuitPool {
         let mut tokens = Vec::with_capacity(batch_size);
         for _ in 0..batch_size {
             let (k_fwd, mut k_bwd, fs_fwd, _fs_bwd) =
-                setup_single_hop_sphinx(r3, cohort_id, t_start, t_end, r2_id, worker_id)?;
+                setup_single_hop_sphinx(r3, cohort_id, t_start, t_end, r2_id, worker_id, None)?;
             k_bwd.zeroize();
             tokens.push((k_fwd, fs_fwd));
         }
@@ -743,6 +745,52 @@ impl CoverCircuitPool {
             t_end,
             class,
             cover_format: CoverPayloadFormat::UniformRandom,
+            r3_pk: r3.pk,
+            tokens,
+        })
+    }
+
+    /// Establish `batch_size` cover circuits at exit relay `r3` via standard Decaf448 Sphinx setup
+    /// WITH valid Mode A `DRGSTMP1` [`EpochPass`] credentials verified and spent against
+    /// `r3_verifier`, so cover setups are indistinguishable from client setups when relay pass
+    /// enforcement is enabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn provision_via_sphinx_with_passes(
+        r3: &RelayNode,
+        r2_id: u32,
+        r3_verifier: &mut RelayStampVerifier,
+        passes: &[EpochPass],
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        worker_id: u32,
+        batch_size: usize,
+        class: CellClass,
+    ) -> Result<Self, HornetError> {
+        if passes.len() < batch_size {
+            return Err(HornetError::MissingEpochPass);
+        }
+        let mut tokens = Vec::with_capacity(batch_size);
+        for pass in passes.iter().take(batch_size) {
+            let (k_fwd, mut k_bwd, fs_fwd, _fs_bwd) = setup_single_hop_sphinx(
+                r3,
+                cohort_id,
+                t_start,
+                t_end,
+                r2_id,
+                worker_id,
+                Some((pass, r3_verifier)),
+            )?;
+            k_bwd.zeroize();
+            tokens.push((k_fwd, fs_fwd));
+        }
+        Ok(Self {
+            cohort_id,
+            t_start,
+            t_end,
+            class,
+            cover_format: CoverPayloadFormat::UniformRandom,
+            r3_pk: r3.pk,
             tokens,
         })
     }
@@ -776,25 +824,34 @@ impl CoverCircuitPool {
     }
 
     /// Build a valid `R_3`-routed opaque cover frame using circuit slot `idx` (distinct per cover
-    /// frame in a tick; payload matches the configured [`CoverPayloadFormat`] and is opaque to `R_3`).
+    /// frame in a tick; payload matches the configured [`CoverPayloadFormat`] and is opaque to `R_3`,
+    /// while `FS_wire` is freshly re-sealed under a CSPRNG ephemeral Decaf448 scalar).
     pub fn build_cover_frame(&self, tick_id: u64, idx: usize) -> Result<ForwardPacket, ConveyorError> {
         let (k_cov, fs_cov) = self.tokens.get(idx).ok_or(ConveyorError::CoverPoolExhausted)?;
         let cell = match self.cover_format {
             CoverPayloadFormat::UniformRandom => pack_opaque_cover_cell(self.class),
             CoverPayloadFormat::SealedDecaf448 => pack_opaque_sealed_cover_cell(self.class),
         };
-        ForwardPacket::try_build_exit_cover(tick_id, self.cohort_id, k_cov, fs_cov, &cell)
-            .map_err(ConveyorError::from)
+        ForwardPacket::try_build_exit_cover(
+            tick_id,
+            self.cohort_id,
+            &self.r3_pk,
+            k_cov,
+            fs_cov,
+            &cell,
+        )
+        .map_err(ConveyorError::from)
     }
 }
 
 /// Pre-established 3-hop return cover routes (`R_3 -> R_2 -> R_1`) created via standard 3-hop
-/// Decaf448 Sphinx circuit setup (`ClientCircuit::setup`) so none of `R_1`, `R_2`, or `R_3` see
-/// cover-specific setup RPCs distinct from normal client circuits.
+/// Decaf448 Sphinx circuit setup (`ClientCircuit::setup` or `ClientCircuit::setup_with_epoch_passes`)
+/// so none of `R_1`, `R_2`, or `R_3` see cover-specific setup RPCs distinct from normal client circuits.
 #[derive(Clone)]
 pub struct CoverReturnPool {
     cohort_id: u32,
     class: CellClass,
+    relay_pks: [Decaf448Point; HOPS],
     routes: Vec<([[u8; 32]; HOPS], [[u8; FS_SEALED_LEN]; HOPS])>,
 }
 
@@ -826,6 +883,39 @@ impl CoverReturnPool {
         Ok(Self {
             cohort_id,
             class,
+            relay_pks: [relays[0].pk, relays[1].pk, relays[2].pk],
+            routes,
+        })
+    }
+
+    /// Establish `count` distinct 3-hop return cover routes WITH valid per-hop Mode A `DRGSTMP1`
+    /// [`EpochPass`]es verified against `verifiers`, indistinguishable from client circuit setups
+    /// when pass enforcement is active on all relays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn provision_with_passes(
+        relays: &[RelayNode; HOPS],
+        verifiers: &mut [&mut RelayStampVerifier; HOPS],
+        passes: &[[EpochPass; HOPS]],
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        count: usize,
+        class: CellClass,
+    ) -> Result<Self, HornetError> {
+        if passes.len() < count {
+            return Err(HornetError::MissingEpochPass);
+        }
+        let mut routes = Vec::with_capacity(count);
+        for hop_passes in passes.iter().take(count) {
+            let circuit = ClientCircuit::setup_with_epoch_passes(
+                relays, verifiers, hop_passes, 0, cohort_id, t_start, t_end,
+            )?;
+            routes.push((*circuit.keys_bwd(), circuit.fs_bwd));
+        }
+        Ok(Self {
+            cohort_id,
+            class,
+            relay_pks: [relays[0].pk, relays[1].pk, relays[2].pk],
             routes,
         })
     }
@@ -842,6 +932,7 @@ impl CoverReturnPool {
     pub fn build_cover_surb(&self, tick_id: u64, idx: usize) -> Result<SurbEnvelope, ConveyorError> {
         let (keys, fs_bwd) = self.routes.get(idx).ok_or(ConveyorError::CoverPoolExhausted)?;
         Ok(build_surb_envelope_from_bwd_hops(
+            &self.relay_pks,
             keys,
             fs_bwd,
             tick_id,
@@ -862,11 +953,13 @@ impl CoverReturnPool {
 /// `R_1`-targeted backward cover routes held by middle relay `R_2` (established via standard
 /// Sphinx setup at `R_1` with `prev_hop_id = 0, next_hop_id = r2_id`) so if `R_2` encounters a
 /// corrupted backward packet from `R_3`, it substitutes an `R_1`-valid cover backward frame
-/// (authentic `R_1` wire-masked `FS`, header MAC, zero flags) without shrinking the return batch.
+/// (authentic `R_1` ephemeral Decaf448 `FS_wire`, header MAC, zero flags) without shrinking the
+/// return batch.
 #[derive(Clone)]
 struct R1CoverBackwardPool {
     cohort_id: u32,
     class: CellClass,
+    r1_pk: Decaf448Point,
     tokens: Vec<([u8; 32], [u8; FS_SEALED_LEN])>,
 }
 
@@ -891,13 +984,51 @@ impl R1CoverBackwardPool {
         let mut tokens = Vec::with_capacity(count);
         for _ in 0..count {
             let (mut k_fwd, k_bwd, _fs_fwd, fs_bwd) =
-                setup_single_hop_sphinx(r1, cohort_id, t_start, t_end, 0, r2_id)?;
+                setup_single_hop_sphinx(r1, cohort_id, t_start, t_end, 0, r2_id, None)?;
             k_fwd.zeroize();
             tokens.push((k_bwd, fs_bwd));
         }
         Ok(Self {
             cohort_id,
             class,
+            r1_pk: r1.pk,
+            tokens,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn provision_with_passes(
+        r1: &RelayNode,
+        r2_id: u32,
+        r1_verifier: &mut RelayStampVerifier,
+        passes: &[EpochPass],
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        count: usize,
+        class: CellClass,
+    ) -> Result<Self, HornetError> {
+        if passes.len() < count {
+            return Err(HornetError::MissingEpochPass);
+        }
+        let mut tokens = Vec::with_capacity(count);
+        for pass in passes.iter().take(count) {
+            let (mut k_fwd, k_bwd, _fs_fwd, fs_bwd) = setup_single_hop_sphinx(
+                r1,
+                cohort_id,
+                t_start,
+                t_end,
+                0,
+                r2_id,
+                Some((pass, r1_verifier)),
+            )?;
+            k_fwd.zeroize();
+            tokens.push((k_bwd, fs_bwd));
+        }
+        Ok(Self {
+            cohort_id,
+            class,
+            r1_pk: r1.pk,
             tokens,
         })
     }
@@ -905,11 +1036,12 @@ impl R1CoverBackwardPool {
     fn build_r1_cover_backward(&self, tick_id: u64, idx: usize) -> BackwardPacket {
         let mut pkt = build_random_cover_backward(tick_id, self.cohort_id, self.class);
         if let Some((k0, fs0)) = self.tokens.get(idx) {
-            let masked_fs0 = mask_fs_wire(fs0, 1, tick_id, self.cohort_id, &pkt.iv);
-            pkt.ahdr[..FS_SEALED_LEN].copy_from_slice(&masked_fs0);
-            // Honest replies reach R_1 with all-zero flags; covers must too.
-            pkt.ahdr[FS_SEALED_LEN + BWD_MAC_LEN..BWD_SLOT_LEN].fill(0);
-            seal_bwd_first_slot_mac(k0, tick_id, &pkt.iv, &mut pkt.ahdr);
+            if let Ok(wire_fs0) = seal_fs_wire(&self.r1_pk, fs0, 1, tick_id, self.cohort_id, &pkt.iv) {
+                pkt.ahdr[..FS_WIRE_LEN].copy_from_slice(&wire_fs0);
+                // Honest replies reach R_1 with all-zero flags; covers must too.
+                pkt.ahdr[FS_WIRE_LEN + BWD_MAC_LEN..BWD_SLOT_LEN].fill(0);
+                seal_bwd_first_slot_mac(k0, tick_id, &pkt.iv, &mut pkt.ahdr);
+            }
         }
         pkt
     }
@@ -1022,7 +1154,7 @@ impl ConveyorEntryBatcher {
             batch_size,
             current_tick_id: None,
             tick_seen: TickDedupSet::with_capacity(batch_size),
-            work: Vec::with_capacity(224 + cell_bytes),
+            work: Vec::with_capacity((FWD_AHDR_LEN - FWD_SLOT_LEN) + cell_bytes),
             clock,
             stale_tick_rejected: 0,
             future_tick_rejected: 0,
@@ -1330,7 +1462,7 @@ impl ConveyorMiddleBatcher {
             future_tick_rejected: 0,
             cover_cursor: 0,
             tick_seen: TickDedupSet::with_capacity(batch_size),
-            work: Vec::with_capacity(224 + cell_bytes),
+            work: Vec::with_capacity((FWD_AHDR_LEN - FWD_SLOT_LEN) + cell_bytes),
             accepted: Vec::with_capacity(batch_size),
             tamper_rejected: 0,
         }
@@ -1704,8 +1836,7 @@ impl LiveTcpConveyor {
         if batch_size == 0 {
             return Err(ConveyorError::CohortSizeMismatch { have: 0, want: 1 });
         }
-        let tick_mix_window = config.tick_mix_window;
-        let faults = config.faults;
+        let pool_cap = batch_size.saturating_mul(4);
         let cover_pool = CoverCircuitPool::provision_via_sphinx(
             &relays[2],
             relays[1].id,
@@ -1713,7 +1844,7 @@ impl LiveTcpConveyor {
             t_start,
             t_end,
             worker_id,
-            batch_size.saturating_mul(4),
+            pool_cap,
             class,
         )?
         .with_cover_format(config.cover_format);
@@ -1722,7 +1853,7 @@ impl LiveTcpConveyor {
             cohort_id,
             t_start,
             t_end,
-            batch_size.saturating_mul(4),
+            pool_cap,
             class,
         )?;
         let r3_return_pool = CoverReturnPool::provision(
@@ -1730,7 +1861,7 @@ impl LiveTcpConveyor {
             cohort_id,
             t_start,
             t_end,
-            batch_size.saturating_mul(4),
+            pool_cap,
             class,
         )?;
         let r2_bwd_pool = R1CoverBackwardPool::provision(
@@ -1739,9 +1870,152 @@ impl LiveTcpConveyor {
             cohort_id,
             t_start,
             t_end,
-            batch_size.saturating_mul(4),
+            pool_cap,
             class,
         )?;
+        Self::start_with_pools(
+            relays,
+            cohort_id,
+            t_start,
+            t_end,
+            batch_size,
+            class,
+            config,
+            cover_pool,
+            w_return_pool,
+            r3_return_pool,
+            r2_bwd_pool,
+            worker_handler,
+        )
+    }
+
+    /// Start a live 3-relay TCP conveyor with relay `EpochPass` enforcement active: every internal
+    /// cover-pool Sphinx setup (`CoverCircuitPool` at `R_3`, `CoverReturnPool` across `R_1..R_3`,
+    /// and `R1CoverBackwardPool` at `R_1`) is provisioned with valid blind mint [`EpochPass`]es
+    /// verified and spent through `verifiers`, making cover setups indistinguishable from client
+    /// setups at every relay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_pass_enforcement<F, M>(
+        relays: [RelayNode; HOPS],
+        verifiers: &mut [&mut RelayStampVerifier; HOPS],
+        mut mint_pass: M,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        worker_id: u32,
+        batch_size: usize,
+        class: CellClass,
+        config: ConveyorConfig,
+        worker_handler: F,
+    ) -> Result<Self, ConveyorError>
+    where
+        F: Fn(u64, Vec<Vec<u8>>) -> Vec<BackwardPacket> + Send + 'static,
+        M: FnMut(u32) -> Result<EpochPass, StampError>,
+    {
+        if batch_size == 0 {
+            return Err(ConveyorError::CohortSizeMismatch { have: 0, want: 1 });
+        }
+        let pool_cap = batch_size.saturating_mul(4);
+        let r3_cov_passes: Vec<EpochPass> = (0..pool_cap)
+            .map(|_| mint_pass(relays[2].id).map_err(HornetError::from))
+            .collect::<Result<_, _>>()?;
+        let cover_pool = CoverCircuitPool::provision_via_sphinx_with_passes(
+            &relays[2],
+            relays[1].id,
+            verifiers[2],
+            &r3_cov_passes,
+            cohort_id,
+            t_start,
+            t_end,
+            worker_id,
+            pool_cap,
+            class,
+        )?
+        .with_cover_format(config.cover_format);
+
+        let mut mint_3hop = |count: usize| -> Result<Vec<[EpochPass; HOPS]>, HornetError> {
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                out.push([
+                    mint_pass(relays[0].id)?,
+                    mint_pass(relays[1].id)?,
+                    mint_pass(relays[2].id)?,
+                ]);
+            }
+            Ok(out)
+        };
+        let w_ret_passes = mint_3hop(pool_cap)?;
+        let w_return_pool = CoverReturnPool::provision_with_passes(
+            &relays,
+            verifiers,
+            &w_ret_passes,
+            cohort_id,
+            t_start,
+            t_end,
+            pool_cap,
+            class,
+        )?;
+        let r3_ret_passes = mint_3hop(pool_cap)?;
+        let r3_return_pool = CoverReturnPool::provision_with_passes(
+            &relays,
+            verifiers,
+            &r3_ret_passes,
+            cohort_id,
+            t_start,
+            t_end,
+            pool_cap,
+            class,
+        )?;
+        let r1_bwd_passes: Vec<EpochPass> = (0..pool_cap)
+            .map(|_| mint_pass(relays[0].id).map_err(HornetError::from))
+            .collect::<Result<_, _>>()?;
+        let r2_bwd_pool = R1CoverBackwardPool::provision_with_passes(
+            &relays[0],
+            relays[1].id,
+            verifiers[0],
+            &r1_bwd_passes,
+            cohort_id,
+            t_start,
+            t_end,
+            pool_cap,
+            class,
+        )?;
+        Self::start_with_pools(
+            relays,
+            cohort_id,
+            t_start,
+            t_end,
+            batch_size,
+            class,
+            config,
+            cover_pool,
+            w_return_pool,
+            r3_return_pool,
+            r2_bwd_pool,
+            worker_handler,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_pools<F>(
+        relays: [RelayNode; HOPS],
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        batch_size: usize,
+        class: CellClass,
+        config: ConveyorConfig,
+        cover_pool: CoverCircuitPool,
+        w_return_pool: CoverReturnPool,
+        r3_return_pool: CoverReturnPool,
+        r2_bwd_pool: R1CoverBackwardPool,
+        worker_handler: F,
+    ) -> Result<Self, ConveyorError>
+    where
+        F: Fn(u64, Vec<Vec<u8>>) -> Vec<BackwardPacket> + Send + 'static,
+    {
+        let tick_mix_window = config.tick_mix_window;
+        let faults = config.faults;
 
         let fwd_wire_len = class.forward_wire_bytes();
         let cell_len = class.payload_bytes();
@@ -1824,7 +2098,7 @@ impl LiveTcpConveyor {
             let Ok(mut sout) = TcpStream::connect(addr_w) else { return };
             let _ = sout.set_nodelay(true);
             let mut raw = vec![0u8; fwd_wire_len];
-            let mut work = Vec::with_capacity(224 + cell_len);
+            let mut work = Vec::with_capacity((FWD_AHDR_LEN - FWD_SLOT_LEN) + cell_len);
             let mut seen = TickDedupSet::with_capacity(batch_size);
             let mut bwd_seen = TickDedupSet::with_capacity(batch_size);
             let mut r3_bwd_cursor = 0usize;
@@ -2742,7 +3016,7 @@ mod tests {
             R1CoverBackwardPool::provision(&relays[0], relays[1].id, 5, 0, 100, 4, class).unwrap();
         for idx in 0..4 {
             let mut cov = pool.build_r1_cover_backward(17, idx);
-            assert_eq!(cov.ahdr[FS_SEALED_LEN + BWD_MAC_LEN..BWD_SLOT_LEN], [0u8; 4]);
+            assert_eq!(cov.ahdr[FS_WIRE_LEN + BWD_MAC_LEN..BWD_SLOT_LEN], [0u8; 4]);
             relays[0].process_backward_in_place(&mut cov).unwrap();
         }
     }
@@ -2750,9 +3024,10 @@ mod tests {
     #[test]
     fn cell_classes_fit_58bit_streamreinspire_k5120_and_surb_in_one_cell() {
         // 58-bit StreamReinsPIRe K=5120 query: 5120 * 58 / 8 = 37,120 B + 16 B header = 37,136 B.
-        // Embedded SURB-AHDR envelope: 380 B. Total = 37,516 B < 40,927 B max E2E message in Stream40KiB!
+        // Embedded SURB-AHDR envelope: 548 B (3 ephemeral Decaf448 hop FSes + MACs + IV + flags).
+        // Total = 37,684 B < 40,927 B max E2E message in Stream40KiB!
         let stream_58b_k5120 = (5120 * 58) / 8 + 16 + SURB_ENVELOPE_LEN;
-        assert_eq!(stream_58b_k5120, 37_516);
+        assert_eq!(stream_58b_k5120, 37_684);
         assert_eq!(CellClass::Stream40KiB.payload_bytes(), 40_960);
         assert!(stream_58b_k5120 <= CellClass::Stream40KiB.max_message_bytes());
         assert!(stream_58b_k5120 <= CellClass::Stream40KiB.max_sealed_e2e_message_bytes());
@@ -4299,5 +4574,142 @@ mod tests {
             unpack_sealed_e2e_cell(&worker_sk, &worker_pk, 9, cohort_id, class, &r2_cov.payload),
             Err(ConveyorError::Hornet(HornetError::WorkerPayloadAuthFailed))
         ));
+    }
+
+    /// L5 + H4 adversarial test: cover-pool Sphinx setups provisioned with valid mint `EpochPass`es
+    /// spend passes identically to client circuits on all relays, AND two cover frames emitted from
+    /// the SAME cover circuit slot across consecutive ticks share zero unmasked wire prefix!
+    #[test]
+    fn cover_pools_provision_with_epoch_passes_and_emit_unlinkable_ephemeral_wire_fs() {
+        use crate::stamps::{BlindRsaMint, StampMsg, StampTier, TierMintKeys};
+
+        let mint = BlindRsaMint::keygen_from_seed([0xE5u8; 32]);
+        let pk = mint.public_key().clone();
+        let keys = TierMintKeys::single(StampTier::ConveyorEpochPassShort, pk);
+        let relays = [RelayNode::new(401), RelayNode::new(402), RelayNode::new(403)];
+        let epoch = 12u64;
+        let mut v0 = RelayStampVerifier::new(401, epoch, keys.clone(), 64, 4096);
+        let mut v1 = RelayStampVerifier::new(402, epoch, keys.clone(), 64, 4096);
+        let mut v2 = RelayStampVerifier::new(403, epoch, keys, 64, 4096);
+
+        let mint_for = |rid: u32| {
+            mint.issue_epoch_pass(&StampMsg::random(
+                epoch,
+                rid,
+                StampTier::ConveyorEpochPassShort,
+            ))
+        };
+
+        // Missing passes -> rejected cleanly with MissingEpochPass.
+        assert_eq!(
+            CoverCircuitPool::provision_via_sphinx_with_passes(
+                &relays[2],
+                relays[1].id,
+                &mut v2,
+                &[],
+                7,
+                0,
+                64,
+                999,
+                2,
+                CellClass::Small4KiB,
+            )
+            .err(),
+            Some(HornetError::MissingEpochPass)
+        );
+        assert_eq!(v2.spent_count(), 0);
+
+        // Live conveyor with full relay pass enforcement provisions all 4 cover pools via valid passes!
+        let batch_size = 4usize;
+        let class = CellClass::Small4KiB;
+        let worker_key = [0x61u8; 32];
+        let conv = LiveTcpConveyor::start_with_pass_enforcement(
+            relays.clone(),
+            &mut [&mut v0, &mut v1, &mut v2],
+            mint_for,
+            7,
+            0,
+            64,
+            999,
+            batch_size,
+            class,
+            ConveyorConfig::default(),
+            move |tick_id, cells| {
+                let mut replies = Vec::new();
+                for cell in cells {
+                    if let Ok(Some(msg)) = unpack_e2e_cell(&worker_key, tick_id, 7, class, &cell) {
+                        if msg.len() >= SURB_ENVELOPE_LEN {
+                            if let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) {
+                                let reply = pack_reply_data_cell(class, &msg[SURB_ENVELOPE_LEN..]).unwrap();
+                                replies.push(surb.seal_reply(tick_id, 7, &reply));
+                            }
+                        }
+                    }
+                }
+                replies
+            },
+        )
+        .unwrap();
+
+        // Every relay verified and spent the exact cover-pool passes (4 * batch_size per pool).
+        let pool_cap = batch_size * 4;
+        assert_eq!(v0.spent_count(), pool_cap * 3); // w_return + r3_return + r2_bwd
+        assert_eq!(v1.spent_count(), pool_cap * 2); // w_return + r3_return
+        assert_eq!(v2.spent_count(), pool_cap * 3); // cover_pool + w_return + r3_return
+
+        // Client circuit provisioned with the exact same EpochPass tier runs end-to-end!
+        let client_passes = [mint_for(401).unwrap(), mint_for(402).unwrap(), mint_for(403).unwrap()];
+        let circuit = ClientCircuit::setup_with_epoch_passes_and_worker_key(
+            &relays,
+            &mut [&mut v0, &mut v1, &mut v2],
+            &client_passes,
+            999,
+            7,
+            0,
+            64,
+            worker_key,
+        )
+        .unwrap();
+        let mut cli = conv.connect().unwrap();
+        let (surb, state) = circuit.build_surb_envelope(10);
+        let mut body = surb.to_bytes().to_vec();
+        body.extend_from_slice(b"pass-enforced-ping");
+        let cell = pack_e2e_data_cell(&worker_key, 10, 7, class, &body).unwrap();
+        let pkt = circuit.build_forward(10, &cell);
+        let replies = cli.send_tick(10, &[pkt]).unwrap();
+        assert_eq!(replies.len(), batch_size);
+        let opened: Vec<_> = replies
+            .iter()
+            .filter_map(|b| unpack_reply_cell(class, &circuit.open_surb_reply(&state, b).ok()?).ok()?)
+            .collect();
+        assert_eq!(opened, vec![b"pass-enforced-ping".to_vec()]);
+
+        // Reusing the exact same R_2 cover slot across tick 10 and tick 11 produces completely
+        // fresh ephemeral Decaf448 wire FS headers (DDH-unlinkable on R_2 -> R_3).
+        let r3_passes = [mint_for(403).unwrap()];
+        let pool = CoverCircuitPool::provision_via_sphinx_with_passes(
+            &relays[2],
+            relays[1].id,
+            &mut v2,
+            &r3_passes,
+            7,
+            0,
+            64,
+            999,
+            1,
+            class,
+        )
+        .unwrap();
+        let mut cov_t10 = pool.build_cover_frame(10, 0).unwrap();
+        let mut cov_t11 = pool.build_cover_frame(11, 0).unwrap();
+        assert_ne!(&cov_t10.ahdr[..ALPHA_LEN], &cov_t11.ahdr[..ALPHA_LEN]);
+        assert_ne!(&cov_t10.ahdr[..FS_WIRE_LEN], &cov_t11.ahdr[..FS_WIRE_LEN]);
+        let mut seen = TickDedupSet::with_capacity(8);
+        relays[2].process_forward_in_place(&mut cov_t10, &mut seen).unwrap();
+        seen.reset_tick();
+        relays[2].process_forward_in_place(&mut cov_t11, &mut seen).unwrap();
+
+        drop(cli);
+        conv.shutdown();
     }
 }
