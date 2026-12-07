@@ -38,7 +38,7 @@ pub const DEFAULT_SLBC: &[u8] = include_bytes!("../artifacts/zkhol_default.slbc"
 /// SHA-256 of [`DEFAULT_SHAPE`].
 pub const DEFAULT_SHAPE_SHA256: &str = "38187c51ecfdf4a0817072dd7fb86c13ab019dcacf034c72adfb3228df9fed40";
 /// SHA-256 of [`DEFAULT_SLBC`].
-pub const DEFAULT_SLBC_SHA256: &str = "0f284b8614e6777d07d05ff12eac5c42bd715b4a75ba6032039d51e0d19b3b3b";
+pub const DEFAULT_SLBC_SHA256: &str = "6c6c281721b883488a934b2eb9fdfbcf100e3ddcf745c32e6cc61d3131ef87c0";
 
 #[derive(Debug)]
 pub enum ZkHolError {
