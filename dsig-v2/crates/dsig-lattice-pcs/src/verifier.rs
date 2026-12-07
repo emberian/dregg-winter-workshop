@@ -223,5 +223,5 @@ fn verify_open_with(
     let padded_len = plan.rounds[0].arity * plan.rounds[0].bw;
     let (lane0, rhs0) =
         fold_pub.aggregated_lane(&alpha0, &gammas0, &ws0, &proof.outer_lab.rounds[0].jl.trace_elems, padded_len);
-    verify_after_round0_jl(crs, plan, tr, lane0, rhs0, &proof.outer_lab).map_err(AkitaVerifyError::Tail)
+    verify_after_round0_jl(crs, plan, tr, lane0, rhs0, &proof.outer_lab, None).map_err(AkitaVerifyError::Tail)
 }

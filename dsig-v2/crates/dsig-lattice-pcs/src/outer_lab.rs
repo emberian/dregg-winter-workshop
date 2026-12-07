@@ -413,6 +413,16 @@ impl OuterLabPlan {
         best.map(|(_, p)| p)
     }
 
+    /// Padded round-0 witness length `arity_0 * bw_0` (the length of an [`OuterQuad`] block layout).
+    pub fn round0_padded_len(&self) -> usize {
+        self.rounds.first().map_or(0, |r| r.arity * r.bw)
+    }
+
+    /// A round-0 witness/linear form is either `n0` rings or already padded to `arity_0 * bw_0`.
+    pub fn round0_len_ok(&self, len: usize) -> bool {
+        len == self.n0 || len == self.round0_padded_len()
+    }
+
     /// Encode the plan descriptor for transcript binding.
     pub fn transcript_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(25 + self.rounds.len() * 48);
@@ -707,6 +717,176 @@ pub struct ExtraTrace {
     pub weights: [Vec<Fp>; JL_COPIES],
     /// Target `Fp61` values added to `<beta_t, p_0>`.
     pub targets: [Fp; JL_COPIES],
+}
+
+/// Block-periodic quadratic form for `OuterLab`: every block's quad region holds `groups` chunks of
+/// `chunk` rings at local offsets `[k * chunk, (k + 1) * chunk)`, and
+/// `beta(x, y) = sum_{(gx, gy, s)} s * <x[gx], y[gy]>` (ring inner products of those chunks).
+///
+/// A claim `<l, u> + w * sum_b beta(u_b, u_b) = rhs` folds exactly like the linear claim: the
+/// combined cross terms `H_{a,a} = <l_a, u_a> + w beta(u_a, u_a)` and
+/// `H_{a,b} = <l_a, u_b> + <l_b, u_a> + w (beta(u_a, u_b) + beta(u_b, u_a))` (LaBRADOR's garbage
+/// `g_{a,b}` merged into the existing `h_{a,b}` slots, so no extra wire elements) satisfy
+/// `<l_f, z> + w beta(z, z) = rhs + sum_{a >= 1} (c_a^2 - 1) H_{a,a} + sum_{a < b} c_a c_b H_{a,b}`
+/// for `z = sum_b c_b u_b`. Soundness: this is the same degree-2 identity in the fold challenges as
+/// the linear-only fold, so the per-round Schwartz-Zippel term `2 / |C|` already accounted for in
+/// [`crate::ring71::slb_soundness_terms`] is unchanged; the quadratic is carried to the next round
+/// with the same weight `w` (equation 0 keeps weight 1), not re-randomised, so it adds no new
+/// union-bound term. The final round checks `<l_f, z> + w beta(z, z)` on the `z` sent in the clear.
+/// Between rounds the next witness (and its linear form) is permuted so the quad region of `z` (group `k` at
+/// `z[k l_r .. (k + 1) l_r]`) lands at local offsets `[k l_{r+1}, (k + 1) l_{r+1})` of every
+/// next-round block, `l_{r+1} = l_r / arity_{r+1}`; all other rings stream in order into the
+/// remaining local slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OuterQuad {
+    pub groups: usize,
+    /// Round-0 per-block chunk length `l_0`; round `r >= 1` uses `l_r = l_{r-1} / arity_r` (exact).
+    pub chunk0: usize,
+    pub pairs: Vec<(usize, usize, Ring71Coeff)>,
+}
+
+/// A quadratic claim: `<l, u> + weight * sum_b beta(u_b, u_b) = rhs` (round-0 witness `u` already in block layout).
+pub struct OuterQuadClaim<'a> {
+    pub quad: &'a OuterQuad,
+    pub weight: Ring71Coeff,
+}
+
+impl OuterQuad {
+    /// Per-round chunk lengths `l_r`, or `None` if the pattern does not fit `plan`.
+    fn chunks(&self, plan: &OuterLabPlan) -> Option<Vec<usize>> {
+        if self.groups == 0 || plan.rounds.is_empty() || self.pairs.iter().any(|&(a, b, _)| a >= self.groups || b >= self.groups) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(plan.rounds.len());
+        let mut l = self.chunk0;
+        for (r, rp) in plan.rounds.iter().enumerate() {
+            if r > 0 {
+                if l % rp.arity != 0 {
+                    return None;
+                }
+                l /= rp.arity;
+            }
+            if l == 0 || self.groups.checked_mul(l)? > rp.bw {
+                return None;
+            }
+            out.push(l);
+        }
+        Some(out)
+    }
+
+    /// `chunk0 % prod_{r >= 1} arity_r == 0`, every round `groups * l_r <= bw_r`, `l_r >= 1`,
+    /// `groups > 0`, pair indices `< groups`.
+    pub fn fits(&self, plan: &OuterLabPlan) -> bool {
+        self.chunks(plan).is_some()
+    }
+
+    /// Position of (group `group`, element `i < arity_0 * chunk0`) inside the padded round-0 witness:
+    /// block `i / chunk0`, local offset `group * chunk0 + i % chunk0`.
+    pub fn round0_quad_index(&self, plan: &OuterLabPlan, group: usize, i: usize) -> usize {
+        let bw = plan.rounds[0].bw;
+        (i / self.chunk0) * bw + group * self.chunk0 + i % self.chunk0
+    }
+
+    /// Position of the `j`-th non-quad ring inside the padded round-0 witness (`arity_0 * bw_0`
+    /// rings): non-quad rings stream in order into the local slots `[groups * chunk0, bw_0)` of
+    /// blocks `0, 1, 2, ...`.
+    pub fn round0_rest_index(&self, plan: &OuterLabPlan, j: usize) -> usize {
+        let bw = plan.rounds[0].bw;
+        let q = self.groups * self.chunk0;
+        let rest_per = bw - q;
+        (j / rest_per) * bw + q + j % rest_per
+    }
+}
+
+/// Precomputed per-proof form of an [`OuterQuadClaim`].
+struct QuadRt {
+    groups: usize,
+    pairs: Vec<(usize, usize, Ring71Ntt)>,
+    weight: Ring71Ntt,
+    chunks: Vec<usize>,
+}
+
+impl QuadRt {
+    fn new(claim: &OuterQuadClaim, plan: &OuterLabPlan) -> Option<Self> {
+        let chunks = claim.quad.chunks(plan)?;
+        Some(Self {
+            groups: claim.quad.groups,
+            pairs: claim.quad.pairs.iter().map(|&(a, b, s)| (a, b, s.to_ntt())).collect(),
+            weight: claim.weight.to_ntt(),
+            chunks,
+        })
+    }
+
+    /// `beta_l(x, y)` for blocks `x`, `y` (chunk length `l`).
+    fn beta(&self, l: usize, x: &[Ring71Ntt], y: &[Ring71Ntt]) -> Ring71Acc {
+        let mut acc = Ring71Acc::ZERO;
+        for &(gx, gy, ref s) in &self.pairs {
+            let d = dot71(&x[gx * l..(gx + 1) * l], &y[gy * l..(gy + 1) * l]).to_ntt();
+            acc.add_assign(&s.mul(&d));
+        }
+        acc
+    }
+
+    /// Add `w * G_{a,b}` into the linear cross terms `hs` (ordering of [`compute_h`]).
+    fn add_cross(&self, rnd: usize, hs: &mut [Ring71Coeff], u: &[Ring71Ntt], bw: usize, arity: usize) {
+        let l = self.chunks[rnd];
+        let blk = |a: usize| &u[a * bw..(a + 1) * bw];
+        let mut idx = 0usize;
+        for a in 1..arity {
+            let g = self.beta(l, blk(a), blk(a)).reduce().to_ntt();
+            hs[idx] = hs[idx].add(&self.weight.mul(&g).reduce());
+            idx += 1;
+        }
+        for a in 0..arity {
+            for b in (a + 1)..arity {
+                let mut g = self.beta(l, blk(a), blk(b));
+                g.add_assign(&self.beta(l, blk(b), blk(a)));
+                let g = g.reduce().to_ntt();
+                hs[idx] = hs[idx].add(&self.weight.mul(&g).reduce());
+                idx += 1;
+            }
+        }
+    }
+
+    /// `w * beta_{l_last}(z, z)` for the final folded witness.
+    fn final_term(&self, z: &[Ring71Ntt]) -> Ring71Coeff {
+        let l = *self.chunks.last().unwrap();
+        let b = self.beta(l, z, z).reduce().to_ntt();
+        self.weight.mul(&b).reduce()
+    }
+
+    /// Permute round `rnd`'s natural next witness (or linear form) into round `rnd + 1`'s block layout.
+    fn scatter<T: Copy>(&self, rnd: usize, v: &[T], zero: T, arity: usize, bw: usize) -> Vec<T> {
+        let l_src = self.chunks[rnd];
+        let l = self.chunks[rnd + 1];
+        debug_assert_eq!(l_src, l * arity);
+        let q = self.groups * l_src;
+        let mut out = vec![zero; arity * bw];
+        for k in 0..self.groups {
+            for b in 0..arity {
+                let src = k * l_src + b * l;
+                let dst = b * bw + k * l;
+                out[dst..dst + l].copy_from_slice(&v[src..src + l]);
+            }
+        }
+        let ql = self.groups * l;
+        let rest_per = bw - ql;
+        for (j, &x) in v[q..].iter().enumerate() {
+            out[(j / rest_per) * bw + ql + j % rest_per] = x;
+        }
+        out
+    }
+}
+
+fn absorb_quad(tr: &mut Transcript, claim: &OuterQuadClaim) {
+    let q = claim.quad;
+    tr.absorb(b"olab/quad-shape", &round_label(q.groups, q.chunk0));
+    tr.absorb(b"olab/quad-pairs", &(q.pairs.len() as u64).to_le_bytes());
+    for &(a, b, s) in &q.pairs {
+        tr.absorb(b"olab/quad-pair", &round_label(a, b));
+        tr.absorb(b"olab/quad-scale", &s.to_wire_bytes());
+    }
+    tr.absorb(b"olab/quad-weight", &claim.weight.to_wire_bytes());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1099,7 +1279,7 @@ pub fn commit_round0(
     tr: &mut Transcript,
     witness: Vec<Ring71Coeff>,
 ) -> OuterCommitted {
-    assert_eq!(witness.len(), plan.n0);
+    assert!(plan.round0_len_ok(witness.len()), "round-0 witness must have n0 or arity_0 * bw_0 rings");
     let rp = plan.rounds[0];
     let rcrs = &crs.rounds[0];
     let mut u_coeff = witness;
@@ -1259,7 +1439,12 @@ pub fn prove_after_round0_jl(
     jl0: OuterJlMsg,
     mut lane: Vec<Ring71Ntt>,
     mut rhs: Ring71Coeff,
+    quad: Option<&OuterQuadClaim>,
 ) -> Result<OuterLabProof, ProveError> {
+    let quad_rt = quad.map(|q| {
+        absorb_quad(tr, q);
+        QuadRt::new(q, plan).expect("OuterQuad does not fit the OuterLab plan")
+    });
     let mut rounds_out = Vec::with_capacity(plan.rounds.len());
     let mut u_coeff = committed.u_coeff;
     let mut u_ntt = committed.u_ntt;
@@ -1338,7 +1523,10 @@ pub fn prove_after_round0_jl(
         };
 
         // Quadratic cross terms `h`.
-        let hs = compute_h(&lane, &u_ntt, rp.bw, rp.arity);
+        let mut hs = compute_h(&lane, &u_ntt, rp.bw, rp.arity);
+        if let Some(q) = &quad_rt {
+            q.add_cross(rnd, &mut hs, &u_ntt, rp.bw, rp.arity);
+        }
         let (h_msg, g_h_coeff) = if rp.commit_h {
             let g_h = decompose_vec(&hs, rp.digit_bits, rp.digits);
             let g_h_ntt: Vec<Ring71Ntt> = par::map_range(g_h.len(), 32, |i| g_h[i].to_ntt());
@@ -1408,6 +1596,16 @@ pub fn prove_after_round0_jl(
             next_u.extend(g_h_coeff);
         }
         debug_assert_eq!(next_u.len(), rp.n_out());
+        let (next_u, lane_next) = match &quad_rt {
+            Some(q) => {
+                let np = &plan.rounds[rnd + 1];
+                (
+                    q.scatter(rnd, &next_u, Ring71Coeff::ZERO, np.arity, np.bw),
+                    q.scatter(rnd, &lane_next, Ring71Ntt::ZERO, np.arity, np.bw),
+                )
+            }
+            None => (next_u, lane_next),
+        };
         let next_u_ntt: Vec<Ring71Ntt> = par::map_range(next_u.len(), 32, |i| next_u[i].to_ntt());
 
         rounds_out.push(OuterRoundProof { t_msg, jl: jl_msg, h_msg, fold_nonce });
@@ -1427,10 +1625,18 @@ pub fn verify_after_round0_jl(
     mut lane: Vec<Ring71Ntt>,
     mut rhs: Ring71Coeff,
     proof: &OuterLabProof,
+    quad: Option<&OuterQuadClaim>,
 ) -> Result<(), TailError> {
     if proof.rounds.len() != plan.rounds.len() || crs.rounds.len() != plan.rounds.len() {
         return Err(TailError::Shape);
     }
+    let quad_rt = match quad {
+        Some(q) => {
+            absorb_quad(tr, q);
+            Some(QuadRt::new(q, plan).ok_or(TailError::Shape)?)
+        }
+        None => None,
+    };
     for (rnd, (step, rp)) in proof.rounds.iter().zip(&plan.rounds).enumerate() {
         let rcrs = &crs.rounds[rnd];
         let is_last = rnd + 1 == plan.rounds.len();
@@ -1525,7 +1731,11 @@ pub fn verify_after_round0_jl(
                 return Err(TailError::Shape);
             };
             let rhs_f = eval_folded_rhs(&rhs, hs, &cs);
-            if dot71(&lf, &z_ntt) != rhs_f {
+            let mut lhs = dot71(&lf, &z_ntt);
+            if let Some(q) = &quad_rt {
+                lhs = lhs.add(&q.final_term(&z_ntt));
+            }
+            if lhs != rhs_f {
                 return Err(TailError::LinearLane);
             }
             let TCommitMsg::Direct(ts) = &step.t_msg else {
@@ -1548,6 +1758,13 @@ pub fn verify_after_round0_jl(
 
         let alpha = sample_uniform71(tr, &round_label(rnd, 0x200)).to_ntt();
         let (lane_next, rhs_next) = build_next_lane(rcrs, rp, &lane, &rhs, &step.t_msg, &step.h_msg, &cs, &alpha);
+        let lane_next = match &quad_rt {
+            Some(q) => {
+                let np = &plan.rounds[rnd + 1];
+                q.scatter(rnd, &lane_next, Ring71Ntt::ZERO, np.arity, np.bw)
+            }
+            None => lane_next,
+        };
         lane = lane_next;
         rhs = rhs_next;
     }
@@ -1573,7 +1790,8 @@ fn absorb_outer_statement(
     tr.absorb(b"olab/stmt/rhs", &rhs.to_wire_bytes());
 }
 
-/// Standalone prover for a single `Ring71` linear relation `<lane, witness> = rhs` with `||witness||_2^2 <= in_bound_sq`.
+/// Standalone prover for a single `Ring71` relation `<l, witness> = rhs` (plus `weight * sum_b beta(u_b, u_b)`
+/// when `quad` is given, witness in [`OuterQuad`] block layout) with `||witness||_2^2 <= in_bound_sq`.
 pub fn prove_outer_lab(
     crs: &OuterLabCrs,
     plan: &OuterLabPlan,
@@ -1581,8 +1799,9 @@ pub fn prove_outer_lab(
     witness: Vec<Ring71Coeff>,
     mut lane: Vec<Ring71Ntt>,
     mut rhs: Ring71Coeff,
+    quad: Option<&OuterQuadClaim>,
 ) -> Result<OuterLabProof, ProveError> {
-    assert_eq!(lane.len(), plan.n0);
+    assert!(plan.round0_len_ok(lane.len()), "round-0 lane must have n0 or arity_0 * bw_0 rings");
     absorb_outer_statement(crs, plan, &lane, &rhs, tr);
     let committed = commit_round0(crs, plan, tr, witness);
     let (jl0, ws) = prove_round0_jl(plan, tr, &committed, |_| Vec::new())?;
@@ -1603,7 +1822,7 @@ pub fn prove_outer_lab(
         let comb = Ring71Coeff(acc.map(Fp::from_u128)).to_ntt();
         lane[i].add(&comb)
     });
-    prove_after_round0_jl(crs, plan, tr, committed, jl0, lane, rhs)
+    prove_after_round0_jl(crs, plan, tr, committed, jl0, lane, rhs, quad)
 }
 
 /// Standalone verifier for [`prove_outer_lab`].
@@ -1614,8 +1833,9 @@ pub fn verify_outer_lab(
     mut lane: Vec<Ring71Ntt>,
     mut rhs: Ring71Coeff,
     proof: &OuterLabProof,
+    quad: Option<&OuterQuadClaim>,
 ) -> Result<(), TailError> {
-    if lane.len() != plan.n0 || crs.rounds.len() != plan.rounds.len() {
+    if !plan.round0_len_ok(lane.len()) || crs.rounds.len() != plan.rounds.len() {
         return Err(TailError::Shape);
     }
     absorb_outer_statement(crs, plan, &lane, &rhs, tr);
@@ -1639,7 +1859,7 @@ pub fn verify_outer_lab(
         let comb = Ring71Coeff(acc.map(Fp::from_u128)).to_ntt();
         lane[i].add(&comb)
     });
-    verify_after_round0_jl(crs, plan, tr, lane, rhs, proof)
+    verify_after_round0_jl(crs, plan, tr, lane, rhs, proof, quad)
 }
 
 #[cfg(test)]
@@ -1687,31 +1907,31 @@ mod tests {
             let w_ntt: Vec<Ring71Ntt> = witness.iter().map(Ring71Coeff::to_ntt).collect();
             let rhs = dot71(&lane, &w_ntt);
 
-            let proof = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), witness, lane.clone(), rhs)
+            let proof = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), witness, lane.clone(), rhs, None)
                 .expect("honest outer_lab prover");
             let bytes = proof.to_bytes();
             assert_eq!(bytes.len(), proof.wire_bytes());
             let back = OuterLabProof::from_bytes(&plan, &bytes).unwrap();
             assert_eq!(back, proof);
-            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &back).unwrap();
+            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &back, None).unwrap();
 
             // Rejections:
             // 1. Wrong RHS.
-            assert!(verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs.add(&Ring71Coeff::one()), &proof).is_err());
+            assert!(verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs.add(&Ring71Coeff::one()), &proof, None).is_err());
             // 2. Tampered commitment.
             let mut bad_t = proof.clone();
             match &mut bad_t.rounds[0].t_msg {
                 TCommitMsg::Outer(c) => c[0] = c[0].add(&Ring71Coeff::one()),
                 TCommitMsg::Direct(cs) => cs[0][0] = cs[0][0].add(&Ring71Coeff::one()),
             }
-            assert!(verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &bad_t).is_err());
+            assert!(verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &bad_t, None).is_err());
             // 3. Tampered JL projection (trace mismatch).
             let mut bad_jl = proof.clone();
             let mut p = unpack_wide(&bad_jl.rounds[0].jl.projection, JL_ROWS).unwrap();
             p[0] += 1;
             bad_jl.rounds[0].jl.projection = pack_wide(&p).unwrap();
             assert_eq!(
-                verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &bad_jl),
+                verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &bad_jl, None),
                 Err(TailError::JlTraceMismatch)
             );
             // 4. Final witness over l_2 bound.
@@ -1721,7 +1941,7 @@ mod tests {
             let mut bad_z = proof.clone();
             bad_z.final_witness = pack_l2_witness(&z).unwrap();
             assert_eq!(
-                verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &bad_z),
+                verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &bad_z, None),
                 Err(TailError::FinalL2Bound)
             );
             // 5. Out-of-range or tampered fold_nonce.
@@ -1729,12 +1949,12 @@ mod tests {
             oob_nonce.rounds[0].fold_nonce = CHAL71_MAX_TRIALS;
             assert!(OuterLabProof::from_bytes(&plan, &oob_nonce.to_bytes()).is_none());
             assert_eq!(
-                verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &oob_nonce),
+                verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &oob_nonce, None),
                 Err(TailError::Shape)
             );
             let mut wrong_nonce = proof.clone();
             wrong_nonce.rounds[0].fold_nonce ^= 1;
-            assert!(verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &wrong_nonce).is_err());
+            assert!(verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &wrong_nonce, None).is_err());
         }
     }
 
@@ -1969,35 +2189,35 @@ mod tests {
         let w_ntt: Vec<Ring71Ntt> = witness.iter().map(Ring71Coeff::to_ntt).collect();
         let rhs = dot71(&lane, &w_ntt);
 
-        let proof = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), witness, lane.clone(), rhs)
+        let proof = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), witness, lane.clone(), rhs, None)
             .expect("honest proof");
-        verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), lane.clone(), rhs, &proof)
+        verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), lane.clone(), rhs, &proof, None)
             .expect("honest verify");
 
         // 1. Tampering any CRS matrix entry alters Fiat-Shamir challenges before JL trace check.
         let mut bad_crs = OuterLabCrs::setup(&plan, [0x11u8; 32]);
         bad_crs.rounds[0].a_mat[0][0].0[0] += Fp::ONE;
         assert_eq!(
-            verify_outer_lab(&bad_crs, &plan, &mut Transcript::new(b"olab-fs"), lane.clone(), rhs, &proof),
+            verify_outer_lab(&bad_crs, &plan, &mut Transcript::new(b"olab-fs"), lane.clone(), rhs, &proof, None),
             Err(TailError::JlTraceMismatch)
         );
         // 2. Different CRS seed is rejected before JL trace check.
         let other_crs = OuterLabCrs::setup(&plan, [0x99u8; 32]);
         assert_eq!(
-            verify_outer_lab(&other_crs, &plan, &mut Transcript::new(b"olab-fs"), lane.clone(), rhs, &proof),
+            verify_outer_lab(&other_crs, &plan, &mut Transcript::new(b"olab-fs"), lane.clone(), rhs, &proof, None),
             Err(TailError::JlTraceMismatch)
         );
         // 3. Tampering `lane` alters Fiat-Shamir challenges BEFORE round-0 JL opens (blocks adaptive lane choice).
         let mut bad_lane = lane.clone();
         bad_lane[0].0[0] += Fp::ONE;
         assert_eq!(
-            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), bad_lane, rhs, &proof),
+            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), bad_lane, rhs, &proof, None),
             Err(TailError::JlTraceMismatch)
         );
         // 4. Tampering `rhs` alters Fiat-Shamir challenges BEFORE round-0 JL opens (blocks adaptive rhs choice).
         let bad_rhs = rhs.add(&Ring71Coeff::one());
         assert_eq!(
-            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), lane, bad_rhs, &proof),
+            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), lane, bad_rhs, &proof, None),
             Err(TailError::JlTraceMismatch)
         );
     }
@@ -2051,7 +2271,7 @@ mod tests {
             (0..n0).map(|_| Ring71Coeff(core::array::from_fn(|_| xrng.fp())).to_ntt()).collect();
         let w_ntt: Vec<Ring71Ntt> = witness.iter().map(Ring71Coeff::to_ntt).collect();
         let rhs = dot71(&lane, &w_ntt);
-        let proof = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), witness, lane.clone(), rhs)
+        let proof = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), witness, lane.clone(), rhs, None)
             .expect("honest Standard128 outer_lab prove");
         let bytes = proof.to_bytes();
         let back = OuterLabProof::from_bytes(&plan, &bytes).unwrap();
@@ -2061,7 +2281,7 @@ mod tests {
             let width = r.jl.projection[0] as usize;
             assert_eq!(r.jl.projection.len(), 1 + (2 * JL_ROWS * width).div_ceil(8));
         }
-        verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane.clone(), rhs, &back)
+        verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane.clone(), rhs, &back, None)
             .expect("honest Standard128 outer_lab verify");
         // A second projection block above `256 B^2` is rejected even when the first is in range.
         let mut bad = back.clone();
@@ -2069,7 +2289,7 @@ mod tests {
         p[JL_ROWS] = (ceil_sqrt(plan.rounds[0].in_bound_sq.saturating_mul(256)) + 1) as i64;
         bad.rounds[0].jl.projection = pack_wide(&p).unwrap();
         assert_eq!(
-            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane.clone(), rhs, &bad),
+            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane.clone(), rhs, &bad, None),
             Err(TailError::JlProjectionBound)
         );
         // A nonce in `32..64` (valid for `Everyday80`) is rejected for `Standard128`.
@@ -2077,8 +2297,207 @@ mod tests {
         bad_nonce.rounds[0].fold_nonce = SecurityTier::Standard128.fold_max_trials();
         assert!(OuterLabProof::from_bytes(&plan, &bad_nonce.to_bytes()).is_none());
         assert_eq!(
-            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane, rhs, &bad_nonce),
+            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane, rhs, &bad_nonce, None),
             Err(TailError::Shape)
         );
+    }
+}
+
+
+#[cfg(test)]
+mod quad_tests {
+    use dsig_field::rng::SplitMix64;
+
+    use super::*;
+
+    fn small(rng: &mut SplitMix64, bound: i64) -> Ring71Coeff {
+        Ring71Coeff::from_signed(&core::array::from_fn(|_| (rng.next_u64() % (2 * bound as u64 + 1)) as i64 - bound))
+    }
+
+    fn fnv(b: &[u8]) -> u64 {
+        b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    /// Independent reference `sum_b beta(u_b, u_b)` straight from the definition (coefficient domain).
+    fn quad_value(quad: &OuterQuad, plan: &OuterLabPlan, u: &[Ring71Coeff]) -> Ring71Coeff {
+        let bw = plan.rounds[0].bw;
+        let l = quad.chunk0;
+        let mut acc = Ring71Coeff::ZERO;
+        for b in 0..plan.rounds[0].arity {
+            for &(gx, gy, s) in &quad.pairs {
+                for i in 0..l {
+                    let x = u[b * bw + gx * l + i];
+                    let y = u[b * bw + gy * l + i];
+                    acc = acc.add(&s.mul(&x.mul(&y)));
+                }
+            }
+        }
+        acc
+    }
+
+    struct Inst {
+        plan: OuterLabPlan,
+        crs: OuterLabCrs,
+        quad: OuterQuad,
+        u: Vec<Ring71Coeff>,
+        lane: Vec<Ring71Ntt>,
+        weight: Ring71Coeff,
+        rhs_lin: Ring71Coeff,
+    }
+
+    fn instance(n0: usize, seed: u64, tier: SecurityTier) -> Inst {
+        let bound = 16i64;
+        let in_bound_sq = (n0 as u128) * DEG71 as u128 * (bound * bound) as u128;
+        let plan = OuterLabPlan::build_for_tier(n0, in_bound_sq, tier).unwrap();
+        let r0 = plan.rounds[0];
+        let later: usize = plan.rounds[1..].iter().map(|r| r.arity).product();
+        let groups = 3usize;
+        let chunk0 = later * (r0.bw / (4 * groups * later)).max(1);
+        let quad = OuterQuad {
+            groups,
+            chunk0,
+            pairs: vec![
+                (0, 1, Ring71Coeff::from_signed(&core::array::from_fn(|k| if k == 0 { 71 } else { 0 }))),
+                (2, 2, Ring71Coeff::one()),
+                (1, 2, Ring71Coeff::from_signed(&core::array::from_fn(|k| k as i64 - 35))),
+            ],
+        };
+        assert!(quad.fits(&plan), "n0={n0} plan={:?}", plan.rounds);
+        let mut rng = SplitMix64::new(seed);
+        let mut u = vec![Ring71Coeff::ZERO; plan.round0_padded_len()];
+        let quad_count = r0.arity * chunk0;
+        for k in 0..groups {
+            for i in 0..quad_count {
+                u[quad.round0_quad_index(&plan, k, i)] = small(&mut rng, bound);
+            }
+        }
+        for j in 0..(n0 - groups * quad_count) {
+            u[quad.round0_rest_index(&plan, j)] = small(&mut rng, bound);
+        }
+        let crs = OuterLabCrs::setup(&plan, [0x41u8; 32]);
+        let mut xrng = XofRng::from_seed([0x42u8; 32]);
+        let lane: Vec<Ring71Ntt> =
+            (0..u.len()).map(|_| Ring71Coeff(core::array::from_fn(|_| xrng.fp())).to_ntt()).collect();
+        let weight = Ring71Coeff(core::array::from_fn(|_| xrng.fp()));
+        let u_ntt: Vec<Ring71Ntt> = u.iter().map(Ring71Coeff::to_ntt).collect();
+        let rhs_lin = dot71(&lane, &u_ntt);
+        Inst { plan, crs, quad, u, lane, weight, rhs_lin }
+    }
+
+    fn run(n0: usize, seed: u64, tier: SecurityTier, want_rounds: usize) {
+        let inst = instance(n0, seed, tier);
+        assert_eq!(inst.plan.rounds.len(), want_rounds, "n0={n0}");
+        let claim = OuterQuadClaim { quad: &inst.quad, weight: inst.weight };
+        let rhs = inst.rhs_lin.add(&inst.weight.mul(&quad_value(&inst.quad, &inst.plan, &inst.u)));
+        let label = b"olab-quad";
+        let proof =
+            prove_outer_lab(&inst.crs, &inst.plan, &mut Transcript::new(label), inst.u.clone(), inst.lane.clone(), rhs, Some(&claim))
+                .expect("honest quad prover");
+        let back = OuterLabProof::from_bytes(&inst.plan, &proof.to_bytes()).unwrap();
+        assert_eq!(back, proof);
+        let v = |lane: &[Ring71Ntt], rhs: Ring71Coeff, p: &OuterLabProof, q: Option<&OuterQuadClaim>| {
+            verify_outer_lab(&inst.crs, &inst.plan, &mut Transcript::new(label), lane.to_vec(), rhs, p, q)
+        };
+        v(&inst.lane, rhs, &back, Some(&claim)).expect("honest quad verify");
+
+        // Wrong rhs, wrong weight, quad claim dropped.
+        assert!(v(&inst.lane, rhs.add(&Ring71Coeff::one()), &proof, Some(&claim)).is_err());
+        let bad_w = OuterQuadClaim { quad: &inst.quad, weight: inst.weight.add(&Ring71Coeff::one()) };
+        assert!(v(&inst.lane, rhs, &proof, Some(&bad_w)).is_err());
+        assert!(v(&inst.lane, rhs, &proof, None).is_err());
+        let other_pattern = OuterQuad { pairs: inst.quad.pairs[..2].to_vec(), ..inst.quad.clone() };
+        let bad_pat = OuterQuadClaim { quad: &other_pattern, weight: inst.weight };
+        assert!(v(&inst.lane, rhs, &proof, Some(&bad_pat)).is_err());
+
+        // Witness meets the linear part only: the (honestly run) prover's proof must not verify.
+        let lin_only = prove_outer_lab(
+            &inst.crs,
+            &inst.plan,
+            &mut Transcript::new(label),
+            inst.u.clone(),
+            inst.lane.clone(),
+            inst.rhs_lin,
+            Some(&claim),
+        )
+        .unwrap();
+        assert!(v(&inst.lane, inst.rhs_lin, &lin_only, Some(&claim)).is_err());
+
+        // Tampered cross term (last round, sent directly) and tampered final witness.
+        let mut bad_h = proof.clone();
+        if let HCommitMsg::Direct(hs) = &mut bad_h.rounds.last_mut().unwrap().h_msg {
+            hs[0] = hs[0].add(&Ring71Coeff::one());
+        } else {
+            panic!("last round sends h directly");
+        }
+        assert!(v(&inst.lane, rhs, &bad_h, Some(&claim)).is_err());
+        let mut bad_z = proof.clone();
+        let mid = bad_z.final_witness.len() / 2;
+        bad_z.final_witness[mid] ^= 0x10;
+        assert!(v(&inst.lane, rhs, &bad_z, Some(&claim)).is_err());
+        if inst.plan.rounds.len() > 1 {
+            let mut bad_h0 = proof.clone();
+            match &mut bad_h0.rounds[0].h_msg {
+                HCommitMsg::Direct(hs) => hs[0] = hs[0].add(&Ring71Coeff::one()),
+                HCommitMsg::Outer(c) => c[0] = c[0].add(&Ring71Coeff::one()),
+            }
+            assert!(v(&inst.lane, rhs, &bad_h0, Some(&claim)).is_err());
+        }
+    }
+
+    #[test]
+    fn outer_lab_quad_completeness_and_tamper_two_rounds() {
+        run(1600, 0x0A0D_0002, SecurityTier::Everyday80, 2);
+    }
+
+    #[test]
+    fn outer_lab_quad_completeness_and_tamper_three_rounds() {
+        run(4000, 0x0A0D_0003, SecurityTier::Everyday80, 3);
+    }
+
+    #[test]
+    fn outer_lab_quad_standard128_roundtrip() {
+        let inst = instance(1600, 0x0A0D_0128, SecurityTier::Standard128);
+        let claim = OuterQuadClaim { quad: &inst.quad, weight: inst.weight };
+        let rhs = inst.rhs_lin.add(&inst.weight.mul(&quad_value(&inst.quad, &inst.plan, &inst.u)));
+        let proof = prove_outer_lab(&inst.crs, &inst.plan, &mut Transcript::new(b"q128"), inst.u.clone(), inst.lane.clone(), rhs, Some(&claim))
+            .unwrap();
+        verify_outer_lab(&inst.crs, &inst.plan, &mut Transcript::new(b"q128"), inst.lane.clone(), rhs, &proof, Some(&claim)).unwrap();
+    }
+
+    #[test]
+    fn outer_lab_quad_fits_rejects_bad_patterns() {
+        let inst = instance(1600, 1, SecurityTier::Everyday80);
+        let q = &inst.quad;
+        assert!(!OuterQuad { groups: 0, ..q.clone() }.fits(&inst.plan));
+        assert!(!OuterQuad { chunk0: q.chunk0 + 1, ..q.clone() }.fits(&inst.plan));
+        assert!(!OuterQuad { chunk0: inst.plan.rounds[0].bw, ..q.clone() }.fits(&inst.plan));
+        assert!(!OuterQuad { pairs: vec![(3, 0, Ring71Coeff::one())], ..q.clone() }.fits(&inst.plan));
+    }
+
+    /// `quad = None` keeps every pre-existing linear proof byte-identical (hashes recorded on the
+    /// tree before the quadratic extension landed).
+    #[test]
+    fn outer_lab_quad_none_path_byte_identical() {
+        for (n0, seed, want_len, want_hash) in
+            [(400usize, 1u64, 26_252usize, 0xa782_c235_7076_2481u64), (2575, 2, 53_732, 0xd7bf_82d1_f6e2_4816)]
+        {
+            let mut rng = SplitMix64::new(seed);
+            let witness: Vec<Ring71Coeff> = (0..n0)
+                .map(|_| Ring71Coeff::from_signed(&core::array::from_fn(|_| (rng.next_u64() % 129) as i64 - 64)))
+                .collect();
+            let true_sq: u128 =
+                witness.iter().flat_map(|e| e.centered()).map(|v| (v as i128 * v as i128) as u128).sum();
+            let plan = OuterLabPlan::build(n0, true_sq.max(1)).unwrap();
+            let crs = OuterLabCrs::setup(&plan, [0x3Cu8; 32]);
+            let mut xrng = XofRng::from_seed([0x3Du8; 32]);
+            let lane: Vec<Ring71Ntt> =
+                (0..n0).map(|_| Ring71Coeff(core::array::from_fn(|_| xrng.fp())).to_ntt()).collect();
+            let w_ntt: Vec<Ring71Ntt> = witness.iter().map(Ring71Coeff::to_ntt).collect();
+            let rhs = dot71(&lane, &w_ntt);
+            let b = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-quad-none"), witness, lane, rhs, None)
+                .unwrap()
+                .to_bytes();
+            assert_eq!((b.len(), fnv(&b)), (want_len, want_hash), "n0={n0}");
+        }
     }
 }

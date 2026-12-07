@@ -772,7 +772,7 @@ pub fn prove_folded_ring71(
     let alpha = sample_uniform71(tr, b"fold71/alpha").to_ntt();
     let (lane_out, rhs_out) = batch_folded_relation(&crs.a_mat, &l_fold, &y_fold, &t_fold, &alpha);
 
-    let outer_proof = prove_outer_lab(&crs.outer_crs, &plan.outer_plan, tr, w_fold, lane_out, rhs_out)
+    let outer_proof = prove_outer_lab(&crs.outer_crs, &plan.outer_plan, tr, w_fold, lane_out, rhs_out, None)
         .map_err(FoldProveError::OuterLab)?;
 
     Ok(FoldRing71Proof { jl_msgs, cross_terms, outer_proof })
@@ -904,7 +904,7 @@ pub fn verify_folded_ring71(
     let alpha = sample_uniform71(tr, b"fold71/alpha").to_ntt();
     let (lane_out, rhs_out) = batch_folded_relation(&crs.a_mat, &l_fold, &y_fold, &t_fold, &alpha);
 
-    verify_outer_lab(&crs.outer_crs, &plan.outer_plan, tr, lane_out, rhs_out, &proof.outer_proof)
+    verify_outer_lab(&crs.outer_crs, &plan.outer_plan, tr, lane_out, rhs_out, &proof.outer_proof, None)
         .map_err(FoldError::OuterLab)
 }
 
@@ -1043,7 +1043,7 @@ pub fn benchmark_fold_vs_separate(
     for (i, (inst, w)) in instances.iter().zip(&witnesses).enumerate() {
         let mut tr_s = Transcript::new(b"sep-olab-bench");
         tr_s.absorb(b"sep/idx", &(i as u32).to_le_bytes());
-        let p = prove_outer_lab(&sep_crs, &sep_plan, &mut tr_s, w.clone(), inst.lane.clone(), inst.rhs)
+        let p = prove_outer_lab(&sep_crs, &sep_plan, &mut tr_s, w.clone(), inst.lane.clone(), inst.rhs, None)
             .expect("honest separate prove");
         sep_proofs.push(p);
     }
@@ -1053,7 +1053,7 @@ pub fn benchmark_fold_vs_separate(
     for (i, (inst, p)) in instances.iter().zip(&sep_proofs).enumerate() {
         let mut tr_s = Transcript::new(b"sep-olab-bench");
         tr_s.absorb(b"sep/idx", &(i as u32).to_le_bytes());
-        verify_outer_lab(&sep_crs, &sep_plan, &mut tr_s, inst.lane.clone(), inst.rhs, p)
+        verify_outer_lab(&sep_crs, &sep_plan, &mut tr_s, inst.lane.clone(), inst.rhs, p, None)
             .expect("honest separate verify");
     }
     let separate_verify_us = t3.elapsed().as_micros();
