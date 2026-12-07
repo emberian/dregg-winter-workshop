@@ -45,7 +45,7 @@
 //! * A certificate is authenticated with one MAC per verifying custodian under pairwise keys.
 //!   It convinces any custodian and nobody else.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -2172,16 +2172,51 @@ pub fn combine_shamir(
     shamir_signature(tree, record, &distinct[..cfg.t])
 }
 
-/// Like [`combine_shamir`], but with more than `t` openings it searches for a `t`-subset
-/// whose reconstruction verifies and returns, next to the signature, the custodians whose
-/// openings contradict it. The search visits `binom(openings, t)` subsets at worst.
+fn shamir_candidates_robust<'a>(
+    cfg: &QuorumConfig,
+    record: &LeafRecord,
+    openings: &'a [ShareOpening],
+) -> Result<(Vec<&'a ShareOpening>, Vec<usize>), QuorumError> {
+    let mut by_party: BTreeMap<usize, Vec<&'a ShareOpening>> = BTreeMap::new();
+    let mut blamed: BTreeSet<usize> = BTreeSet::new();
+    for opening in openings {
+        if opening.party >= cfg.n {
+            continue;
+        }
+        if check_opening(opening, record).is_err() {
+            blamed.insert(opening.party);
+            continue;
+        }
+        by_party.entry(opening.party).or_default().push(opening);
+    }
+    let mut distinct: Vec<&'a ShareOpening> = Vec::with_capacity(by_party.len());
+    for (party, list) in by_party {
+        if blamed.contains(&party) || list.len() > 1 {
+            blamed.insert(party);
+        } else {
+            distinct.push(list[0]);
+        }
+    }
+    if distinct.len() < cfg.t {
+        return Err(QuorumError::NotEnoughShares {
+            have: distinct.len(),
+            need: cfg.t,
+        });
+    }
+    Ok((distinct, blamed.into_iter().collect()))
+}
+
+/// Like [`combine_shamir`], but with more than `t` openings it filters out and blames malformed
+/// openings (wrong leaf or share count) and duplicate custodian IDs, then searches for a
+/// `t`-subset whose reconstruction verifies and returns, next to the signature, all blamed
+/// custodians (sorted and deduplicated). The search visits `binom(openings, t)` subsets at worst.
 pub fn combine_shamir_robust(
     cfg: &QuorumConfig,
     tree: &QuorumTree,
     record: &LeafRecord,
     openings: &[ShareOpening],
 ) -> Result<(QuorumJortsSig, Vec<usize>), QuorumError> {
-    let distinct = shamir_candidates(cfg, record, openings)?;
+    let (distinct, pre_blamed) = shamir_candidates_robust(cfg, record, openings)?;
     let mut last_error = QuorumError::BadOpeningSet;
     let mut count = 1usize;
     for k in 1..=cfg.t.min(distinct.len() - cfg.t) {
@@ -2197,7 +2232,7 @@ pub fn combine_shamir_robust(
         let chosen: Vec<&ShareOpening> = subset.iter().map(|&i| distinct[i]).collect();
         match shamir_signature(tree, record, &chosen) {
             Ok(sig) => {
-                let mut blamed = Vec::new();
+                let mut blamed = pre_blamed;
                 for (i, other) in distinct.iter().enumerate() {
                     if subset.contains(&i) {
                         continue;
@@ -2210,6 +2245,8 @@ pub fn combine_shamir_robust(
                         blamed.push(other.party);
                     }
                 }
+                blamed.sort_unstable();
+                blamed.dedup();
                 return Ok((sig, blamed));
             }
             Err(e) => last_error = e,
@@ -3182,6 +3219,41 @@ mod tests {
             combine_shamir(&jorts.cfg, &jorts.tree, &record, &openings[..2]),
             Err(QuorumError::NotEnoughShares { have: 2, need: 3 })
         );
+    }
+
+    /// Regression test: a corrupt custodian sending a malformed opening (`leaf ^ 1` or wrong
+    /// share count) or duplicate custodian IDs MUST be excluded and blamed by
+    /// `combine_shamir_robust` rather than aborting the honest combine.
+    #[test]
+    fn robust_shamir_combine_excludes_and_blames_malformed_leaf_and_duplicate_openings() {
+        let cfg = QuorumConfig::new(3, 7, 2).unwrap();
+        let mut jorts = BftShamirJorts::stage(cfg, 2, &SEED).unwrap();
+        let pk = *jorts.public_key();
+        let (record, cert) = jorts.certify(&[0, 1, 2, 3, 4], 0, b"robust-leaf").unwrap();
+        let honest: Vec<ShareOpening> = [0usize, 1, 2, 3, 4]
+            .iter()
+            .map(|&p| jorts.custodians[p].open(0, b"robust-leaf", &cert).unwrap())
+            .collect();
+        let want_sig = combine_shamir(&jorts.cfg, &jorts.tree, &record, &honest[..3]).unwrap();
+        assert!(quorum_jorts_verify(&pk, b"robust-leaf", &want_sig));
+
+        // 1. Corrupt custodian 4 sends `leaf ^ 1`: honest parties STILL combine cleanly and blame 4!
+        let mut bad_leaf = honest.clone();
+        bad_leaf[4].leaf ^= 1;
+        let (sig_leaf, blamed_leaf) =
+            combine_shamir_robust(&jorts.cfg, &jorts.tree, &record, &bad_leaf).unwrap();
+        assert_eq!(sig_leaf, want_sig);
+        assert_eq!(blamed_leaf, vec![4]);
+
+        // 2. Corrupt custodian 3 sends truncated shares AND custodian 4 sends duplicate IDs:
+        //    both are excluded and blamed while {0, 1, 2} still reconstruct cleanly!
+        let mut bad_mixed = honest.clone();
+        bad_mixed[3].shares.truncate(10);
+        bad_mixed.push(honest[4].clone());
+        let (sig_mixed, blamed_mixed) =
+            combine_shamir_robust(&jorts.cfg, &jorts.tree, &record, &bad_mixed).unwrap();
+        assert_eq!(sig_mixed, want_sig);
+        assert_eq!(blamed_mixed, vec![3, 4]);
     }
 
     /// Nothing about `y^(k)` for `k < d` leaves a custodian. Two stagings share every chain
