@@ -2,7 +2,7 @@ import Spec.Prelude
 import Spec.StreamReinsPire
 
 /-!
-# `Dispute58` Leaf-Pair & 2-Round On-Chain `(Coarse, Fine)` Prefix Court, Collision-Extracting Framing Immunity & Bond-Direct Unbond Safety
+# `Dispute58` Leaf-Pair & 2-Round On-Chain `(Coarse, Fine)` Prefix Court, Collision-Extracting Framing Immunity, `Ed448` Equivocation Soundness & Bond-Direct Unbond Safety
 
 Formalizes:
 1. **Positive Theorem 4a (`leaf_pair_telescoping_completeness`)**: Constructive completeness over
@@ -13,10 +13,18 @@ Formalizes:
    calldata + honest steps `h` alone!
 3. **Positive Theorem 4b (`honest_worker_framing_immunity`)**: Non-vacuous constructive collision-extracting
    Merkle binding over **any** digest type (including finite 256-bit `SHA-256` — **never** assuming
-   impossible global injectivity of `Digest × Digest → Digest`!): any valid Merkle opening framing an
-   honest worker constructively yields an explicit hash collision `HasHashCollision H`!
+   impossible global injectivity of `Digest × Digest → Digest`!): any Merkle step opening yields
+   `Verdict = .exonerateWorker ∨ HasHashCollision H`!
 4. **Negative Floor 5 (`channel_pda_deletion_slash_escape` & `unbond_eq_open_races_court`)** vs
    **Positive Theorem 4c (`bond_direct_unbond_extension_prevents_escape`)**.
+5. **Negative Floor 6 (`single_sig_fraud_statement_slashes_honest_floor`)** vs
+   **Positive Theorem 4d (`equivocation_or_fault_witness_never_slashes_honest`)**:
+   Models `identity/crates/dregg-id/src/slash.rs` (`121 B` `DRGSLSH1` `FraudStatement`) and
+   `dreggference/crates/dreggference-wire/src/ed448_slash.rs` (`purpose::COMPUTATIONAL_FAULT = 2`,
+   `purpose::EQUIVOCATION = 3`). Proves BOTH that accepting a lone signed `FraudStatement` without a
+   payload fault predicate convicts every honest operator's routine round commitment AND that requiring
+   either a conflicting equivocation pair or a sound payload fault witness never slashes an honest
+   deterministic signer (assuming Ed448 signature unforgeability, with collision extraction over finite digests)!
 -/
 
 namespace Spec.Dispute58
@@ -693,6 +701,36 @@ def honestLeafPairTrace (Q : Nat) (hQ : 0 < Q) {L : Nat} (h : Fin L → Fin Q) :
     Fin L → Fin Q × Fin Q :=
   fun s => (prefixSumMod Q hQ h s.val, prefixSumMod Q hQ h (s.val + 1))
 
+/-- Computable bottom-up/top-down Merkle root evaluator matching `verifyMerkleTD`. -/
+def computeMerkleRootTD {Leaf Digest : Type} (H : MerkleHash Leaf Digest)
+    (leafVal : Leaf) : List (MerkleStep Digest) → Digest
+  | [] => H.hashLeaf leafVal
+  | .fromLeft rightSib :: rest => H.hashNode (computeMerkleRootTD H leafVal rest) rightSib
+  | .fromRight leftSib :: rest => H.hashNode leftSib (computeMerkleRootTD H leafVal rest)
+
+theorem computeMerkleRootTD_imp_verify {Leaf Digest : Type} (H : MerkleHash Leaf Digest)
+    (leafVal : Leaf) :
+    ∀ (path : List (MerkleStep Digest)) (root : Digest),
+      computeMerkleRootTD H leafVal path = root → verifyMerkleTD H leafVal path root
+  | [], _, hEq => hEq
+  | .fromLeft _ :: rest, _, hEq => ⟨computeMerkleRootTD H leafVal rest, hEq, computeMerkleRootTD_imp_verify H leafVal rest _ rfl⟩
+  | .fromRight _ :: rest, _, hEq => ⟨computeMerkleRootTD H leafVal rest, hEq, computeMerkleRootTD_imp_verify H leafVal rest _ rfl⟩
+
+/-- Computable court step verdict on an opened Merkle leaf pair `(a_s, b_s)`. -/
+def adjudicateMerkleLeafStep {Digest : Type} [DecidableEq Digest]
+    (Q : Nat) (hQ : 0 < Q)
+    (H : MerkleHash (Fin Q × Fin Q) Digest)
+    (root : Digest) (expectedDirs : List Bool) (expectedH : Fin Q)
+    (openedPair : Fin Q × Fin Q) (path : List (MerkleStep Digest)) : DisputeVerdict :=
+  if pathDirections path = expectedDirs ∧ computeMerkleRootTD H openedPair path = root then
+    if zSub Q hQ openedPair.2 openedPair.1 = expectedH then .exonerateWorker else .slashWorker
+  else
+    .exonerateWorker
+
+/-- Explicit hash collision witness alias matching our security specification. -/
+abbrev ExplicitHashCollisionExtracted {Leaf Digest : Type} (H : MerkleHash Leaf Digest) : Prop :=
+  HasHashCollision H
+
 /-- **Positive Theorem 4b (`honest_worker_framing_immunity`):**
     Valid over **every** `Digest` type (including finite 256-bit SHA-256, **zero** vacuous assumptions!):
     1. An honest worker's Leaf-Pair trace `a_s = ∑_{i < s} h_i, b_s = ∑_{i ≤ s} h_i (mod Q)`
@@ -700,8 +738,9 @@ def honestLeafPairTrace (Q : Nat) (hQ : 0 < Q) {L : Nat} (h : Fin L → Fin Q) :
        `¬ boundaryFault ∧ ¬ continuityFault ∧ (∀ s, ¬ stepFault s)` unconditionally!
     2. For any Merkle tree `tree` committing to `honestLeafPairTrace Q hQ h` at addresses `stepDirs`,
        any valid Merkle opening against `treeRoot H tree` either agrees with the honest step/continuity
-       equations (`openedPair.2 - openedPair.1 = h s` and `pair_s.2 = pair_next.1`, so `0` slash!)
-       OR constructively exhibits a concrete hash collision `HasHashCollision H`! -/
+       equations (`openedPair.2 - openedPair.1 = h s`, `pair_s.2 = pair_next.1`, and court verdict
+       `adjudicateMerkleLeafStep ... = .exonerateWorker`) OR constructively exhibits a concrete hash
+       collision `ExplicitHashCollisionExtracted H` (`HasHashCollision H`)! -/
 theorem honest_worker_framing_immunity
     {Digest : Type} [DecidableEq Digest]
     {Q : Nat} (hQ : 0 < Q) {L : Nat} (hL : 0 < L)
@@ -719,7 +758,7 @@ theorem honest_worker_framing_immunity
     (∀ (s : Fin L) (openedPair : Fin Q × Fin Q) (path : List (MerkleStep Digest)),
       pathDirections path = stepDirs s →
       verifyMerkleTD H openedPair path root →
-      zSub Q hQ openedPair.2 openedPair.1 = h s ∨ HasHashCollision H) ∧
+      zSub Q hQ openedPair.2 openedPair.1 = h s ∨ ExplicitHashCollisionExtracted H) ∧
     (∀ (s : Nat) (hs : s + 1 < L)
        (pair_s pair_next : Fin Q × Fin Q)
        (path_s path_next : List (MerkleStep Digest)),
@@ -727,7 +766,10 @@ theorem honest_worker_framing_immunity
       pathDirections path_next = stepDirs ⟨s + 1, hs⟩ →
       verifyMerkleTD H pair_s path_s root →
       verifyMerkleTD H pair_next path_next root →
-      pair_s.2 = pair_next.1 ∨ HasHashCollision H) := by
+      pair_s.2 = pair_next.1 ∨ ExplicitHashCollisionExtracted H) ∧
+    (∀ (s : Fin L) (openedPair : Fin Q × Fin Q) (path : List (MerkleStep Digest)),
+      adjudicateMerkleLeafStep Q hQ H root (stepDirs s) (h s) openedPair path = .exonerateWorker ∨
+      ExplicitHashCollisionExtracted H) := by
   intro trace target root
   have hNoBoundary : ¬ boundaryFault Q hQ hL trace target := by
     intro hbf
@@ -746,8 +788,11 @@ theorem honest_worker_framing_immunity
     dsimp only [trace, honestLeafPairTrace]
     simp only [prefixSumMod, dite_pos s.isLt]
     exact zAdd_sub_cancel Q hQ (prefixSumMod Q hQ h s.val) (h s)
-  refine ⟨hNoBoundary, hNoCont, hNoStep, ?_, ?_⟩
-  · intro s openedPair path hdirs hVer
+  have hStepOpen : ∀ (s : Fin L) (openedPair : Fin Q × Fin Q) (path : List (MerkleStep Digest)),
+      pathDirections path = stepDirs s →
+      verifyMerkleTD H openedPair path root →
+      zSub Q hQ openedPair.2 openedPair.1 = h s ∨ ExplicitHashCollisionExtracted H := by
+    intro s openedPair path hdirs hVer
     rcases merkle_opening_binding_or_collision H tree openedPair path hVer with hBind | hColl
     · rw [hdirs, hTreeCommits s] at hBind
       injection hBind with hEq
@@ -757,6 +802,7 @@ theorem honest_worker_framing_immunity
       simp only [prefixSumMod, dite_pos s.isLt]
       exact zAdd_sub_cancel Q hQ (prefixSumMod Q hQ h s.val) (h s)
     · exact Or.inr hColl
+  refine ⟨hNoBoundary, hNoCont, hNoStep, hStepOpen, ?_, ?_⟩
   · intro s hs pair_s pair_next path_s path_next hdirs_s hdirs_next hVer_s hVer_next
     rcases merkle_opening_binding_or_collision H tree pair_s path_s hVer_s with hBind_s | hColl
     · rcases merkle_opening_binding_or_collision H tree pair_next path_next hVer_next with hBind_next | hColl2
@@ -768,6 +814,15 @@ theorem honest_worker_framing_immunity
         exact Or.inl rfl
       · exact Or.inr hColl2
     · exact Or.inr hColl
+  · intro s openedPair path
+    unfold adjudicateMerkleLeafStep
+    by_cases hValid : pathDirections path = stepDirs s ∧ computeMerkleRootTD H openedPair path = root
+    · rw [ite_pos hValid]
+      rcases hStepOpen s openedPair path hValid.1
+          (computeMerkleRootTD_imp_verify H openedPair path root hValid.2) with hSubEq | hColl
+      · rw [ite_pos hSubEq]; exact Or.inl rfl
+      · exact Or.inr hColl
+    · rw [ite_neg hValid]; exact Or.inl rfl
 
 /-! ## 5. Negative Floor 5 & Positive Theorem 4c: Channel PDA Escape vs Bond-Direct Unbond Safety -/
 
@@ -877,5 +932,230 @@ theorem bond_direct_unbond_extension_prevents_escape
   · unfold slashBondDirect
     dsimp only
     split <;> omega
+
+/-! ## 6. `Ed448` `DRGSLSH1` Equivocation & Computational-Fault Soundness vs Single-Sig Self-Slashing Floor -/
+
+/-- Canonical `FraudKind` discriminant (`1..=7`) matching `identity/crates/dregg-id/src/slash.rs`. -/
+inductive FraudKind where
+  | offCodewordShare     -- 1
+  | equivocation         -- 2
+  | forgedKingRoot       -- 3
+  | falseAccusation      -- 4
+  | corruptDropletStrip  -- 5
+  | corruptStreamColumn  -- 6
+  | corruptQuorumShard   -- 7
+  deriving DecidableEq, Repr
+
+def FraudKind.toU8 : FraudKind → UInt8
+  | .offCodewordShare    => 1
+  | .equivocation        => 2
+  | .forgedKingRoot      => 3
+  | .falseAccusation     => 4
+  | .corruptDropletStrip => 5
+  | .corruptStreamColumn => 6
+  | .corruptQuorumShard  => 7
+
+def FraudKind.fromU8 : UInt8 → Option FraudKind
+  | 1 => some .offCodewordShare
+  | 2 => some .equivocation
+  | 3 => some .forgedKingRoot
+  | 4 => some .falseAccusation
+  | 5 => some .corruptDropletStrip
+  | 6 => some .corruptStreamColumn
+  | 7 => some .corruptQuorumShard
+  | _ => none
+
+theorem fraudKind_roundtrip (k : FraudKind) : FraudKind.fromU8 k.toU8 = some k := by
+  cases k <;> rfl
+
+/-- Canonical `FraudStatement::WIRE_LEN = 121` and RFC 8032 `Ed448` `(57 B, 114 B)` wire constants. -/
+def fraudStatementWireLen : Nat := 8 + 1 + 8 + 32 + 8 + 32 + 32
+def ed448PubKeyBytes : Nat := 57
+def ed448SigBytes : Nat := 114
+
+theorem ed448_slash_wire_constants :
+    fraudStatementWireLen = 121 ∧ ed448PubKeyBytes = 57 ∧ ed448SigBytes = 114 := by
+  decide
+
+/-- Unique protocol commitment slot `(kind, epoch, session_id, round_or_step, accused_operator)`
+    matching `slash.rs::check_equivocation_pair` and `ed448_slash.rs::equivocation_fraud_digest`. -/
+structure FraudSlot (OpId Digest : Type) where
+  kind : FraudKind
+  epoch : UInt64
+  sessionId : Digest
+  roundOrStep : UInt64
+  accusedOperator : OpId
+  deriving DecidableEq, Repr
+
+/-- Canonical `121 B` `DRGSLSH1` statement signed by operators on every protocol round/reply. -/
+structure FraudStatement (OpId Digest : Type) where
+  slot : FraudSlot OpId Digest
+  payloadDigest : Digest
+  deriving DecidableEq, Repr
+
+/-- Abstract RFC 8032 strict `Ed448` context-bound (`"DRGSLSH1"`) signature interface. -/
+structure Ed448SigScheme (PrivKey PubKey Msg Sig : Type) where
+  pubOf : PrivKey → PubKey
+  sign : PrivKey → Msg → Sig
+  verify : PubKey → Msg → Sig → Bool
+  sign_correct : ∀ (sk : PrivKey) (m : Msg), verify (pubOf sk) m (sign sk m) = true
+
+/-- Structural equivocation check (`slash.rs::check_equivocation_pair`):
+    identical `(kind, epoch, session_id, round_or_step, accused_operator)` slot, distinct `payload_digest`. -/
+def checkEquivocationPair {OpId Digest : Type} [DecidableEq OpId] [DecidableEq Digest]
+    (stmtA stmtB : FraudStatement OpId Digest) : Bool :=
+  decide (stmtA.slot = stmtB.slot ∧ stmtA.payloadDigest ≠ stmtB.payloadDigest)
+
+/-- **Buggy / Naive Single-Signature Slasher (`naiveSingleSigSlasher`):**
+    Accepts a lone accused-signed `FraudStatement` (`kind ≠ .equivocation`) once `OperatorId::derive`
+    and `Ed448` verification pass — **without** checking any payload fault predicate on `payloadDigest`! -/
+def naiveSingleSigSlasher {PrivKey PubKey OpId Digest PqRoot Sig : Type}
+    [DecidableEq OpId]
+    (M : Ed448SigScheme PrivKey PubKey (FraudStatement OpId Digest) Sig)
+    (deriveOpId : PubKey → PqRoot → OpId)
+    (pk : PubKey) (pqRoot : PqRoot)
+    (stmt : FraudStatement OpId Digest) (sig : Sig) : Bool :=
+  decide (deriveOpId pk pqRoot = stmt.slot.accusedOperator ∧ stmt.slot.kind ≠ .equivocation) &&
+  M.verify pk stmt sig
+
+/-- **Negative Floor 6 (`single_sig_fraud_statement_slashes_honest_floor`):**
+    Because honest enclave shards, droplet workers, and `StreamReinsPIRe` nodes sign a canonical
+    `FraudStatement` (`kind ∈ {.corruptQuorumShard, .corruptDropletStrip, .corruptStreamColumn, ...}`)
+    on **every routine round commitment**, an on-chain slasher that accepts a lone signed
+    `FraudStatement` without verifying a payload fault predicate allows **any** observer to take an
+    honest operator's routine signed reply `(stmt, M.sign sk stmt)` and **slash the honest operator
+    100% of the time**! -/
+theorem single_sig_fraud_statement_slashes_honest_floor
+    {PrivKey PubKey OpId Digest PqRoot Sig : Type} [DecidableEq OpId]
+    (M : Ed448SigScheme PrivKey PubKey (FraudStatement OpId Digest) Sig)
+    (deriveOpId : PubKey → PqRoot → OpId)
+    (sk : PrivKey) (pqRoot : PqRoot)
+    (honestStmt : FraudStatement OpId Digest)
+    (hId : deriveOpId (M.pubOf sk) pqRoot = honestStmt.slot.accusedOperator)
+    (hRoutineKind : honestStmt.slot.kind ≠ .equivocation) :
+    let honestSig := M.sign sk honestStmt
+    naiveSingleSigSlasher M deriveOpId (M.pubOf sk) pqRoot honestStmt honestSig = true := by
+  intro honestSig
+  unfold naiveSingleSigSlasher
+  rw [Bool.and_eq_true]
+  exact ⟨decide_eq_true ⟨hId, hRoutineKind⟩, M.sign_correct sk honestStmt⟩
+
+/-- Shipped two-purpose `Ed448` on-chain fraud submission (`ed448_slash.rs` `purpose::COMPUTATIONAL_FAULT = 2`
+    and `purpose::EQUIVOCATION = 3`). -/
+inductive Ed448SlashSubmission (OpId Digest Sig Witness : Type) where
+  | equivocation
+      (stmtA : FraudStatement OpId Digest) (sigA : Sig)
+      (stmtB : FraudStatement OpId Digest) (sigB : Sig)
+  | computationalFault
+      (stmt : FraudStatement OpId Digest) (sig : Sig)
+      (witness : Witness)
+
+/-- Shipped grief-repellent `Ed448` on-chain slasher:
+    - `.equivocation`: verifies `OperatorId` binding, `checkEquivocationPair stmtA stmtB`, and **both**
+      strict `Ed448` signatures `sigA`, `sigB`.
+    - `.computationalFault`: verifies `OperatorId` binding, strict `Ed448` signature `sig`, **and**
+      the self-verifying mathematical fault predicate `verifyFaultWitness stmt.slot.kind stmt.payloadDigest witness`! -/
+def ed448OnChainSlasher {PrivKey PubKey OpId Digest PqRoot Sig Witness : Type}
+    [DecidableEq OpId] [DecidableEq Digest]
+    (M : Ed448SigScheme PrivKey PubKey (FraudStatement OpId Digest) Sig)
+    (deriveOpId : PubKey → PqRoot → OpId)
+    (verifyFaultWitness : FraudKind → Digest → Witness → Bool)
+    (pk : PubKey) (pqRoot : PqRoot) :
+    Ed448SlashSubmission OpId Digest Sig Witness → Bool
+  | .equivocation stmtA sigA stmtB sigB =>
+      decide (deriveOpId pk pqRoot = stmtA.slot.accusedOperator) &&
+      checkEquivocationPair stmtA stmtB &&
+      M.verify pk stmtA sigA &&
+      M.verify pk stmtB sigB
+  | .computationalFault stmt sig witness =>
+      decide (deriveOpId pk pqRoot = stmt.slot.accusedOperator) &&
+      M.verify pk stmt sig &&
+      verifyFaultWitness stmt.slot.kind stmt.payloadDigest witness
+
+/-- **Positive Theorem 4d (`equivocation_or_fault_witness_never_slashes_honest`):**
+    Models `dregg-id/src/slash.rs` + `dreggference-wire/src/ed448_slash.rs`:
+    1. **Unconditional Honest Non-Slashing (`ed448OnChainSlasher = false`):**
+       Assuming `Ed448` EUF-CMA unforgeability for `pk` (`M.verify pk s sig = true → honestSigned s`),
+       deterministic slot signing (`honestSigned s₁ → honestSigned s₂ → s₁.slot = s₂.slot → s₁.payloadDigest = s₂.payloadDigest`),
+       and fault-witness soundness on honest commitments (`honestSigned s → verifyFaultWitness s.slot.kind s.payloadDigest w = false`),
+       **no** submission `sub` (neither equivocation nor computational fault) ever slashes `pk`!
+    2. **Finite-Digest Collision-Extracting Non-Framing (`Digest = Digest32`, zero injectivity assumed!):**
+       Even when `payloadDigest = hashPayload p` over a finite digest type, if every `honestSigned s`
+       hashes a valid payload (`IsValidPayload s.slot.kind p`) and every accepted `witness` extracts
+       `badPayload w` with `hashPayload (badPayload w) = s.payloadDigest ∧ ¬ IsValidPayload s.slot.kind (badPayload w)`,
+       then `ed448OnChainSlasher ... sub = true` constructively implies an explicit hash collision
+       `∃ p₁ p₂ : Payload, p₁ ≠ p₂ ∧ hashPayload p₁ = hashPayload p₂`!
+    3. **Positive Equivocation & Fault Completeness:**
+       Any operator signing two distinct digests in the same slot (`stmtA.slot = stmtB.slot`,
+       `stmtA.payloadDigest ≠ stmtB.payloadDigest`) IS deterministically slashed! -/
+theorem equivocation_or_fault_witness_never_slashes_honest
+    {PrivKey PubKey OpId Digest PqRoot Sig Witness Payload : Type}
+    [DecidableEq OpId] [DecidableEq Digest]
+    (M : Ed448SigScheme PrivKey PubKey (FraudStatement OpId Digest) Sig)
+    (deriveOpId : PubKey → PqRoot → OpId)
+    (verifyFaultWitness : FraudKind → Digest → Witness → Bool)
+    (pk : PubKey) (pqRoot : PqRoot)
+    (honestSigned : FraudStatement OpId Digest → Prop)
+    (hUnforgeable : ∀ s sig, M.verify pk s sig = true → honestSigned s)
+    (hDetSlot : ∀ s₁ s₂, honestSigned s₁ → honestSigned s₂ → s₁.slot = s₂.slot → s₁.payloadDigest = s₂.payloadDigest)
+    (hashPayload : Payload → Digest)
+    (IsValidPayload : FraudKind → Payload → Prop)
+    (badPayload : Witness → Payload)
+    (skEqv : PrivKey) (stmtEqvA stmtEqvB : FraudStatement OpId Digest)
+    (hEqvId : deriveOpId (M.pubOf skEqv) pqRoot = stmtEqvA.slot.accusedOperator)
+    (hEqvSlot : stmtEqvA.slot = stmtEqvB.slot)
+    (hEqvDiff : stmtEqvA.payloadDigest ≠ stmtEqvB.payloadDigest) :
+    ((∀ s w, honestSigned s → verifyFaultWitness s.slot.kind s.payloadDigest w = false) →
+      ∀ sub : Ed448SlashSubmission OpId Digest Sig Witness,
+        ed448OnChainSlasher M deriveOpId verifyFaultWitness pk pqRoot sub = false) ∧
+    ((∀ s, honestSigned s → ∃ p : Payload, s.payloadDigest = hashPayload p ∧ IsValidPayload s.slot.kind p) →
+     (∀ k d w, verifyFaultWitness k d w = true →
+        hashPayload (badPayload w) = d ∧ ¬ IsValidPayload k (badPayload w)) →
+      ∀ sub : Ed448SlashSubmission OpId Digest Sig Witness,
+        ed448OnChainSlasher M deriveOpId verifyFaultWitness pk pqRoot sub = false ∨
+        (∃ p₁ p₂ : Payload, p₁ ≠ p₂ ∧ hashPayload p₁ = hashPayload p₂)) ∧
+    ed448OnChainSlasher M deriveOpId verifyFaultWitness (M.pubOf skEqv) pqRoot
+      (.equivocation stmtEqvA (M.sign skEqv stmtEqvA) stmtEqvB (M.sign skEqv stmtEqvB)) = true := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hNoFault sub
+    cases hSlash : ed448OnChainSlasher M deriveOpId verifyFaultWitness pk pqRoot sub with
+    | false => rfl
+    | true =>
+      exfalso
+      cases sub with
+      | equivocation stmtA sigA stmtB sigB =>
+        simp only [ed448OnChainSlasher, Bool.and_eq_true] at hSlash
+        rcases hSlash with ⟨⟨⟨_, hPair⟩, hVerA⟩, hVerB⟩
+        rcases of_decide_eq_true hPair with ⟨hSlotEq, hDigNe⟩
+        exact hDigNe (hDetSlot stmtA stmtB (hUnforgeable stmtA sigA hVerA) (hUnforgeable stmtB sigB hVerB) hSlotEq)
+      | computationalFault stmt sig witness =>
+        simp only [ed448OnChainSlasher, Bool.and_eq_true] at hSlash
+        rcases hSlash with ⟨⟨_, hVer⟩, hFault⟩
+        rw [hNoFault stmt witness (hUnforgeable stmt sig hVer)] at hFault
+        cases hFault
+  · intro hHonPayload hWitnessSound sub
+    cases hSlash : ed448OnChainSlasher M deriveOpId verifyFaultWitness pk pqRoot sub with
+    | false => exact Or.inl rfl
+    | true =>
+      right
+      cases sub with
+      | equivocation stmtA sigA stmtB sigB =>
+        simp only [ed448OnChainSlasher, Bool.and_eq_true] at hSlash
+        rcases hSlash with ⟨⟨⟨_, hPair⟩, hVerA⟩, hVerB⟩
+        rcases of_decide_eq_true hPair with ⟨hSlotEq, hDigNe⟩
+        exact False.elim (hDigNe (hDetSlot stmtA stmtB (hUnforgeable stmtA sigA hVerA) (hUnforgeable stmtB sigB hVerB) hSlotEq))
+      | computationalFault stmt sig witness =>
+        simp only [ed448OnChainSlasher, Bool.and_eq_true] at hSlash
+        rcases hSlash with ⟨⟨_, hVer⟩, hFault⟩
+        rcases hHonPayload stmt (hUnforgeable stmt sig hVer) with ⟨pHon, hpDigest, hpValid⟩
+        rcases hWitnessSound stmt.slot.kind stmt.payloadDigest witness hFault with ⟨hBadHash, hBadInvalid⟩
+        refine ⟨pHon, badPayload witness, fun hEq => ?_, hpDigest.symm.trans hBadHash.symm⟩
+        rw [← hEq] at hBadInvalid
+        exact hBadInvalid hpValid
+  · unfold ed448OnChainSlasher checkEquivocationPair
+    simp only [Bool.and_eq_true]
+    exact ⟨⟨⟨decide_eq_true hEqvId, decide_eq_true ⟨hEqvSlot, hEqvDiff⟩⟩,
+            M.sign_correct skEqv stmtEqvA⟩,
+           M.sign_correct skEqv stmtEqvB⟩
 
 end Spec.Dispute58
