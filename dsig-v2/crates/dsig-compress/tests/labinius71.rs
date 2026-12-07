@@ -675,9 +675,9 @@ fn labinius71_adversarial_falsifiers_all_rejected() {
     verify_slab_labinius71(&params, &swapped_low.root, &vclaims_atk, &swapped_low, &mut tv_low_swap).unwrap();
 }
 
-/// `SLBZ` v1 bytes and timings at `bit_vars = 16, 18, 20` for both tiers (prints one line each).
-/// An honest opening may hit the parity-mask rejection (probability `<= 2^-12`); the driver then
-/// re-commits with fresh randomness, which is the documented recovery path.
+/// `SLBZ` v2 bytes and timings at `bit_vars = 16, 18, 20` for both tiers (prints one line each).
+/// An honest opening may hit the parity-mask rejection (probability `<= 2^-12`) or the row-fold
+/// rejection; the driver then re-commits with fresh randomness, which is the documented recovery path.
 #[test]
 fn labinius71_zk_slbz_bytes_and_timing_bit_vars_16_18_20() {
     for bit_vars in [16usize, 18, 20] {
@@ -686,7 +686,7 @@ fn labinius71_zk_slbz_bytes_and_timing_bit_vars_16_18_20() {
         for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
             let params = SlabLaBinius71ZkParams::with_tier(bit_vars, tier).unwrap();
             let mut attempt = 0u8;
-            let (proof, pw, pb, ps, commit_ms, open_ms) = loop {
+            let (proof, stats, pw, pb, ps, commit_ms, open_ms) = loop {
                 let mut rng = XofRng::from_seed([0xB0 ^ bit_vars as u8, attempt, tier as u8, 0x5A].repeat(8).try_into().unwrap());
                 let mut tp = BinTranscript::new(b"slbz-measure");
                 let t_c = Instant::now();
@@ -704,11 +704,11 @@ fn labinius71_zk_slbz_bytes_and_timing_bit_vars_16_18_20() {
                 let pb = sp.run(&binext_co, &mut rng, &mut tp).unwrap();
                 let ps = sp.run(&sponge_co, &mut rng, &mut tp).unwrap();
                 let t_o = Instant::now();
-                match sp.open(&mut rng, &mut tp) {
-                    Ok(proof) => break (proof, pw, pb, ps, commit_ms, t_o.elapsed().as_secs_f64() * 1e3),
-                    Err(LaBinius71Error::ParityMaskRejected) => {
+                match sp.open_with_stats(&mut rng, &mut tp) {
+                    Ok((proof, stats)) => break (proof, stats, pw, pb, ps, commit_ms, t_o.elapsed().as_secs_f64() * 1e3),
+                    Err(LaBinius71Error::ParityMaskRejected | LaBinius71Error::RowFoldRejected) => {
                         attempt += 1;
-                        assert!(attempt < 4, "parity-mask rejection repeated {attempt} times");
+                        assert!(attempt < 4, "parity-mask / row-fold rejection repeated {attempt} times");
                     }
                     Err(e) => panic!("open failed: {e:?}"),
                 }
@@ -732,7 +732,7 @@ fn labinius71_zk_slbz_bytes_and_timing_bit_vars_16_18_20() {
             eprintln!(
                 "SLBZ bit_vars={bit_vars} tier={tier:?}: {:.2} KiB ({} B) | ({}+1)x{} k0={} kr={} blinders={} M=2^{} P'bits={} w1={} | \
                  commit={commit_ms:.1} ms open={open_ms:.1} ms verify_total={verify_ms:.1} ms verify_opening={verify_open_ms:.1} ms \
-                 | retries={attempt} | {:?}",
+                 | recommits={attempt} lnp_rejections={stats:?} | lnp: kappa_s={} kappa_o={} n_b={} tail={:?} digits={}x{}b | {:?}",
                 wire.len() as f64 / 1024.0,
                 wire.len(),
                 s.m_rows,
@@ -743,6 +743,12 @@ fn labinius71_zk_slbz_bytes_and_timing_bit_vars_16_18_20() {
                 s.parity_mask_max.trailing_zeros(),
                 s.parity_bits,
                 s.w1_len(),
+                params.lnp_shape().kappa_s,
+                params.lnp_shape().kappa_o,
+                params.lnp_shape().n_b,
+                params.lnp_shape().tail_plan.rounds.iter().map(|r| (r.arity, r.bw, r.rank_a)).collect::<Vec<_>>(),
+                params.lnp_shape().tail_digits,
+                params.lnp_shape().tail_digit_bits,
                 proof.bytes(&params),
             );
         }
@@ -807,7 +813,7 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
     let verify_ms = t_v.elapsed().as_secs_f64() * 1e3;
 
     eprintln!(
-        "\n=== [bit_vars=16] Zero-Knowledge SlabLaBinius71Zk (SLBZ v1, Everyday80) ===\n\
+        "\n=== [bit_vars=16] Zero-Knowledge SlabLaBinius71Zk (SLBZ v2, Everyday80) ===\n\
          Shape: ({}+1)x{} k0={} (d0={:.4}) k_root={} (d0={:.4}) w1_len={}\n\
          Proof: {:.2} KiB ({} B) | {:?}\n\
          Prover: commit={:.2} ms, open={:.2} ms | Verifier: total={:.2} ms, opening_only={:.2} ms",
@@ -1079,9 +1085,34 @@ fn labinius71_zk_multi_coprocessor_bit_vars_16_and_standard128_and_falsifiers() 
     let mut bad_magic = wire.clone();
     bad_magic[0] ^= 1;
     assert!(SlabLaBinius71ZkProof::from_bytes(&params, &bad_magic).is_none());
-    let mut bad_nonce = proof.clone();
-    bad_nonce.row_fold_nonce = 64;
-    assert!(SlabLaBinius71ZkProof::from_bytes(&params, &bad_nonce.to_bytes(&params)).is_none());
+    let mut bad_version = wire.clone();
+    bad_version[4] = 1;
+    assert!(SlabLaBinius71ZkProof::from_bytes(&params, &bad_version).is_none());
+    // Every `LNP-Lite` message is bound: tampering any of them (or the tail) is rejected.
+    let one = dsig_lattice_pcs::ring71::Ring71Coeff::one();
+    let mut lnp_muts: Vec<(&str, SlabLaBinius71ZkProof)> = Vec::new();
+    let mut m = proof.clone();
+    m.lnp.u_ts[0] = m.lnp.u_ts[0].add(&one);
+    lnp_muts.push(("u_ts", m));
+    let mut m = proof.clone();
+    m.lnp.v0[3] = if m.lnp.v0[3] > 0 { m.lnp.v0[3] - 1 } else { m.lnp.v0[3] + 1 };
+    lnp_muts.push(("v0", m));
+    let mut m = proof.clone();
+    m.lnp.zbar[3] = if m.lnp.zbar[3] > 0 { m.lnp.zbar[3] - 1 } else { m.lnp.zbar[3] + 1 };
+    lnp_muts.push(("zbar", m));
+    let mut m = proof.clone();
+    m.lnp.h[1] = m.lnp.h[1].add(&one);
+    lnp_muts.push(("h", m));
+    let mut m = proof.clone();
+    m.lnp.u = m.lnp.u.add(&one);
+    lnp_muts.push(("u", m));
+    let mut m = proof.clone();
+    let k = m.lnp.tail.final_witness.len() / 2;
+    m.lnp.tail.final_witness[k] ^= 0x04;
+    lnp_muts.push(("tail final witness", m));
+    for (name, m) in lnp_muts {
+        assert!(verify_zk(&m).is_err(), "SLBZ v2 tampered LNP-Lite {name} accepted");
+    }
 }
 
 #[test]
