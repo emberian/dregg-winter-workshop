@@ -19,7 +19,8 @@ use crate::outer_lab::{
 use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
 use crate::ring71::{
     CHAL71_MAX_TRIALS, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
-    decompose_balanced71_into, dot71, sample_chal71_28_9, sample_deg2_71, sample_uniform71,
+    SecurityTier, decompose_balanced71_into, dot71, sample_chal71_for_tier, sample_deg2_71,
+    sample_uniform71,
 };
 use crate::jl::ProveError;
 use crate::sumcheck::{Deg3RoundMsg, OpeningTerms, ZeroCheck, prove_opening_sumcheck};
@@ -127,9 +128,9 @@ pub(crate) fn sample_opening_terms(
     }
 }
 
-pub(crate) fn sample_row_fold_chals(tr: &mut Transcript, m_rows: usize) -> Vec<Ring71Ntt> {
+pub(crate) fn sample_row_fold_chals(tr: &mut Transcript, m_rows: usize, tier: SecurityTier) -> Vec<Ring71Ntt> {
     (0..m_rows)
-        .map(|i| sample_chal71_28_9(tr, b"akita71/row-fold", &(i as u32).to_le_bytes()).to_ntt())
+        .map(|i| sample_chal71_for_tier(tr, b"akita71/row-fold", &(i as u32).to_le_bytes(), tier).to_ntt())
         .collect()
 }
 
@@ -282,7 +283,7 @@ fn prove_open_after_header(
     for cand_nonce in 0..CHAL71_MAX_TRIALS {
         let mut cand_tr = tr.clone();
         cand_tr.absorb(b"akita71/row-fold-nonce", &[cand_nonce]);
-        let cand_c_rows = sample_row_fold_chals(&mut cand_tr, m_rows);
+        let cand_c_rows = sample_row_fold_chals(&mut cand_tr, m_rows, s.tier);
         let cand_z: Vec<Ring71Coeff> = par::map_range(row_rings, 32, |j| {
             let mut acc = [0u128; NTT71_LEN];
             let mut out = Ring71Acc::ZERO;
