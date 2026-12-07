@@ -459,7 +459,11 @@ theorem arity2_residual_bound (m : Nat) (hm : 0 < m) (eps : Int) (heps : eps = 1
    `d' * f - d * f'` satisfies `||d' * f - d * f'||_2 <= 8 L B_ext` (matching `params.rs`'s
    `beta_a_sq = (8 * 46 * b_ext)^2`).
 3. `sisRankOk71`: exact conservative integer criterion matching `ring71::sis_rank_ring71`
-   (`delta_0 <= 1.0045`, `>= 128`-bit Module-SIS security). -/
+   at `delta_0 <= 1.0045`. That root-Hermite factor is first reached by BKZ at `beta ~ 335`
+   (`0.292 beta ~ 97.8` bits classical, `0.257 beta ~ 86.1` bits quantum Core-SVP), so this is the
+   `Everyday80` tier, not a 128-bit tier. `sisRankOk71At` parameterises the target, and
+   `sisRankOk71Standard128` checks `delta_0 <= 1.003409` (`beta ~ 499`, `0.257 * 499 ~ 128.2` bits
+   quantum). -/
 
 /-- **Cauchy-Schwarz block-fold residual bound.** If `sum_b L_b^2 <= L_tot^2` and
 `sum_b U_b^2 <= U_tot^2`, then `||z - sum_b c_b u_b||_2^2 <= (Z + L_tot * U_tot)^2`. -/
@@ -522,29 +526,111 @@ theorem relaxed_two_transcript_binding_bound (m : Nat) (eps : Int) (heps : eps =
   rw [hsub, ← h8]
   exact hm
 
-/-- Conservative integer root-Hermite `delta_0 <= 1.0045` check for `Ring71` (`deg = 70`,
-`log2 p61 >= 60.98`, `log2 1.0045 >= 0.0064775`), where `lb8 >= 8 * log2(beta_sq * 71^(1/70))`
-(1/16-bit precision on `log2 beta`), matching `ring71::sis_rank_ring71`. -/
+/-- Conservative integer root-Hermite check for `Ring71` (`deg = 70`, `log2 p61 >= 60.98`) against a
+target `delta_0` given as `ld = floor(10^7 * log2 delta_0)`: with `lb8 >= 8 * log2(beta_sq * 71^(1/70))`
+(1/16-bit precision on `log2 beta`) it checks `(log2 beta)^2 <= 4 * (70 kappa) * log2 q * log2 delta_0`,
+the Core-SVP condition that finding a Module-SIS solution of norm `beta` needs root-Hermite factor at
+most `delta_0`. Rounding `ld` down only makes the check stricter. -/
+def sisRankOk71At (ld lb8 kappa : Nat) : Bool :=
+  decide (lb8 * lb8 * 1_000_000_000 ≤ kappa * (256 * 4 * 70 * 6098 * ld))
+
+/-- `Everyday80` target: `floor(10^7 * log2 1.0045) >= 64775`. -/
+def ring71LdEveryday80 : Nat := 64_775
+
+/-- `Standard128` target: `floor(10^7 * log2 1.003409) >= 49096` (see
+`standard128_log2_delta_rational_certificate`). -/
+def ring71LdStandard128 : Nat := 49_096
+
+/-- The `ring71::sis_rank_ring71` criterion, `delta_0 <= 1.0045`: the `Everyday80` tier
+(BKZ `beta ~ 335`, about 86 bits quantum Core-SVP). Kept under this name because
+`OuterLabSound.sisRankOk71Exact` calls it; `sisRankOk71_eq_everyday80` identifies it. -/
 def sisRankOk71 (lb8 kappa : Nat) : Bool :=
   decide (lb8 * lb8 * 1_000_000_000 ≤ kappa * (256 * 4 * 70 * 6098 * 64_775))
 
-/-- Verified 128-bit (`delta_0 <= 1.0045`) Module-SIS rank accounting across the `2^20`-bit
-2-tier `Ring71` PCS + 3-round outer-committed `LaBRADOR` tiers:
+def sisRankOk71Everyday80 (lb8 kappa : Nat) : Bool := sisRankOk71At ring71LdEveryday80 lb8 kappa
+
+def sisRankOk71Standard128 (lb8 kappa : Nat) : Bool := sisRankOk71At ring71LdStandard128 lb8 kappa
+
+theorem sisRankOk71_eq_everyday80 (lb8 kappa : Nat) :
+    sisRankOk71 lb8 kappa = sisRankOk71Everyday80 lb8 kappa := rfl
+
+/-- A larger target `log2 delta_0` only weakens the check. -/
+theorem sisRankOk71At_mono (ld1 ld2 lb8 kappa : Nat) (hld : ld1 ≤ ld2)
+    (h : sisRankOk71At ld1 lb8 kappa = true) : sisRankOk71At ld2 lb8 kappa = true := by
+  unfold sisRankOk71At at *
+  have h' := of_decide_eq_true h
+  apply decide_eq_true
+  exact Nat.le_trans h' (Nat.mul_le_mul_left kappa (Nat.mul_le_mul_left (256 * 4 * 70 * 6098) hld))
+
+/-- `Standard128` is the stricter tier: passing it implies passing `Everyday80`. -/
+theorem sisRankOk71_standard128_imp_everyday80 (lb8 kappa : Nat)
+    (h : sisRankOk71Standard128 lb8 kappa = true) : sisRankOk71Everyday80 lb8 kappa = true :=
+  sisRankOk71At_mono ring71LdStandard128 ring71LdEveryday80 lb8 kappa (by decide) h
+
+/-- **`Everyday80` Module-SIS ranks of the 2-tier `Ring71` PCS and the 3-round outer `LaBRADOR`**
+(`delta_0 <= 1.0045`, about 86 bits quantum / 98 bits classical Core-SVP):
 - `root` / `u_v` (`kappa_0 = 3`, `log2 beta <= 17.5 -> lb8 <= 280`),
 - leaf matrix `A` (`kappa_1 = 6`, `log2 beta <= 25.0 -> lb8 <= 400`),
 - `OuterLab` round 0 (`k = 5`, `log2 beta <= 23.0 -> lb8 <= 368`),
 - `OuterLab` round 1 (`k = 7`, `log2 beta <= 27.0 -> lb8 <= 432`),
-- `OuterLab` round 2 (`k = 9`, `log2 beta <= 31.0 -> lb8 <= 496`). -/
-theorem sis_rank_ring71_tiers_128bit :
-    sisRankOk71 280 3 = true ∧
-    sisRankOk71 400 6 = true ∧
-    sisRankOk71 368 5 = true ∧
-    sisRankOk71 432 7 = true ∧
-    sisRankOk71 496 9 = true := by decide
+- `OuterLab` round 2 (`k = 9`, `log2 beta <= 31.0 -> lb8 <= 496`).
+Each rank is also the minimum for this tier (`kappa - 1` fails). -/
+theorem sis_rank_ring71_tiers_everyday80 :
+    (sisRankOk71Everyday80 280 3 = true ∧ sisRankOk71Everyday80 280 2 = false) ∧
+    (sisRankOk71Everyday80 400 6 = true ∧ sisRankOk71Everyday80 400 5 = false) ∧
+    (sisRankOk71Everyday80 368 5 = true ∧ sisRankOk71Everyday80 368 4 = false) ∧
+    (sisRankOk71Everyday80 432 7 = true ∧ sisRankOk71Everyday80 432 6 = false) ∧
+    (sisRankOk71Everyday80 496 9 = true ∧ sisRankOk71Everyday80 496 8 = false) := by decide
+
+/-- **The same ranks do NOT reach `Standard128`** (`delta_0 <= 1.003409`): every one of the five
+deployed tiers fails the 128-bit check, and the minimal `Standard128` ranks are
+`(4, 8, 7, 9, 12)` (each passes, each `kappa - 1` fails). -/
+theorem sis_rank_ring71_tiers_standard128 :
+    (sisRankOk71Standard128 280 3 = false ∧ sisRankOk71Standard128 400 6 = false ∧
+      sisRankOk71Standard128 368 5 = false ∧ sisRankOk71Standard128 432 7 = false ∧
+      sisRankOk71Standard128 496 9 = false) ∧
+    (sisRankOk71Standard128 280 4 = true ∧ sisRankOk71Standard128 400 8 = true ∧
+      sisRankOk71Standard128 368 7 = true ∧ sisRankOk71Standard128 432 9 = true ∧
+      sisRankOk71Standard128 496 12 = true) ∧
+    (sisRankOk71Standard128 400 7 = false ∧ sisRankOk71Standard128 368 6 = false ∧
+      sisRankOk71Standard128 432 8 = false ∧ sisRankOk71Standard128 496 11 = false) := by decide
+
+/-- **Rational certificate for the `Standard128` constant.** With `u = 0.003409`, the analytic facts
+`ln(1 + u) >= u - u^2 / 2` and `ln 2 <= 0.693148` (cited, not proved here) give
+`log2(1.003409) >= (u - u^2/2) / 0.693148`; this checks that the right side is at least
+`0.0049096`, so `ring71LdStandard128 = 49096` rounds `10^7 * log2 delta_0` down. The same for
+`Everyday80` with `u = 0.0045` and `64775`. Scaled by `2 * 10^12` and `10^6` to stay in `Nat`. -/
+theorem standard128_log2_delta_rational_certificate :
+    ring71LdStandard128 * 693_148 * 2_000_000 ≤ (2 * 3_409 * 1_000_000 - 3_409 * 3_409) * 10_000_000 ∧
+    ring71LdEveryday80 * 693_148 * 2_000_000 ≤ (2 * 4_500 * 1_000_000 - 4_500 * 4_500) * 10_000_000 := by
+  decide
+
+/-- **Bit levels of the two tiers** in the Core-SVP model (`0.292 beta` classical, `0.257 beta`
+quantum), at the smallest BKZ blocksizes reaching the tier's root-Hermite factor under the
+`[Che13]` estimate `delta(beta) = ((beta / (2 pi e)) (pi beta)^(1/beta))^(1/(2(beta - 1)))`
+(evaluated outside Lean: `delta(335) = 1.0044966 <= 1.0045`, `delta(499) = 1.0034089 <= 1.003409`):
+`Everyday80` gives `0.257 * 335 = 86.095` bits quantum, which is at least 80 and below 128;
+`Standard128` gives `0.257 * 499 = 128.243 >= 128.2` quantum and `0.292 * 499 = 145.708` classical.
+Scaled by `1000`. -/
+theorem ring71_tier_core_svp_bits :
+    80_000 ≤ 257 * 335 ∧ 257 * 335 < 128_000 ∧ 292 * 335 < 128_000 ∧
+    128_200 ≤ 257 * 499 ∧ 145_700 ≤ 292 * 499 := by decide
 
 /-- The product formula is the ring product: `(1 + X) (1 + X^2) = 1 + X + X^2 + X^3` in
 `Z[X] / (X^3 + 1)` reduces `X^3` to `-1`, giving `X + X^2`. -/
 example : (List.range 3).map (conv 3 (-1) (fun i => if i ≤ 1 then 1 else 0) (fun i => if i = 0 ∨ i = 2 then 1 else 0))
     = [0, 1, 1] := by decide
+
+/-- info: 'Dsig.Crypto.TailExtraction.sis_rank_ring71_tiers_everyday80' does not depend on any axioms -/
+#guard_msgs in
+#print axioms sis_rank_ring71_tiers_everyday80
+
+/-- info: 'Dsig.Crypto.TailExtraction.sis_rank_ring71_tiers_standard128' does not depend on any axioms -/
+#guard_msgs in
+#print axioms sis_rank_ring71_tiers_standard128
+
+/-- info: 'Dsig.Crypto.TailExtraction.sisRankOk71_standard128_imp_everyday80' does not depend on any axioms -/
+#guard_msgs in
+#print axioms sisRankOk71_standard128_imp_everyday80
 
 end Dsig.Crypto.TailExtraction

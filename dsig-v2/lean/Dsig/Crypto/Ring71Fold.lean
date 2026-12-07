@@ -47,10 +47,14 @@ norm-control bounds of `crates/dsig-lattice-pcs/src/fold_ring71.rs` over
      opening layer (as in LatticeFold / LatticeFold+ / Cyclo) or an external witness extractor
      supplying bounded lifts `w_0..w_{K-1}` prior to folding.
 6. **Deployed `K = 2, 4, 8, 16` Folding Plans (`deployed_fold_plans_verified`) & Falsifiers**:
-   Kernel-checks `delta_0 ≤ 1.0045` (`>= 128`-bit Module-SIS) and no-wraparound `< (p61/2)^2` on the
+   Kernel-checks `delta_0 ≤ 1.0045` (the `Everyday80` tier: BKZ `beta ~ 335`, about 86 bits
+   quantum / 98 bits classical Core-SVP, NOT 128-bit) and no-wraparound `< (p61/2)^2` on the
    conditional pre-extracted residual bound `multiFoldSisBoundSq` matching `fold_ring71.rs` at
    `n = 256` (`K = 2, 4, 8, 16`) and `n = 1024` (`K = 16`), plus descriptive falsifiers,
    `rewinding_det_exceeds_p61_barrier`, and `#guard_msgs in #audit_iacr_theorems`.
+   `deployed_fold_plans_standard128` checks the same plans against `Standard128`
+   (`delta_0 ≤ 1.003409`, `beta ~ 499`, `0.257 * 499 ~ 128.2` bits quantum): only `K = 2, n = 256`
+   passes at its deployed rank; the other four need `commitRank` raised to `4, 5, 5, 5`.
 -/
 
 namespace Dsig.Crypto.Ring71Fold
@@ -804,7 +808,8 @@ structure FoldPlanSpec where
   deriving Repr, DecidableEq
 
 /-- Kernel-decidable check of a `FoldPlanSpec`: `2 ≤ K ≤ 16`, exact `multiFoldSisBoundSq`,
-no wraparound `< (p61 / 2)^2`, and `delta_0 ≤ 1.0045` (`>= 128`-bit Module-SIS). -/
+no wraparound `< (p61 / 2)^2`, and `delta_0 ≤ 1.0045` (`Everyday80` Module-SIS, about 86 bits
+quantum Core-SVP). -/
 def foldPlanSoundnessCheck (p : FoldPlanSpec) : Bool :=
   decide (2 ≤ p.numInstances) &&
   decide (p.numInstances ≤ 16) &&
@@ -830,7 +835,7 @@ def deployedFold_n1024_k16 : FoldPlanSpec := mkFoldPlanSpec 16 1024 4
 
 /-- **All five deployed `Ring71` multi-instance folding plans (`K = 2, 4, 8, 16` at `n = 256`
 and `K = 16` at `n = 1024`) pass conditional pre-extracted residual norm, no-wraparound, and
-`delta_0 ≤ 1.0045` (`>= 128`-bit Module-SIS) verification in the Lean kernel.**
+`delta_0 ≤ 1.0045` (`Everyday80` Module-SIS, about 86 bits quantum) verification in the Lean kernel.**
 (Applies conditionally to pre-extracted short witnesses satisfying `multi_fold_residual_bound`;
 not an unextracted Ajtai knowledge-extraction proof.) -/
 theorem deployed_fold_plans_verified :
@@ -855,10 +860,40 @@ theorem forged_hetero_cross_term_fails :
   decide
 
 /-- **Falsifier (`insufficient_fold_sis_rank_rejected`)**: dropping `commitRank` by 1 on
-`deployedFold_n256_k16` (`4 -> 3`) or `deployedFold_n256_k2` (`3 -> 2`) fails 128-bit Module-SIS. -/
+`deployedFold_n256_k16` (`4 -> 3`) or `deployedFold_n256_k2` (`3 -> 2`) fails even the `Everyday80`
+Module-SIS check. -/
 theorem insufficient_fold_sis_rank_rejected :
     foldPlanSoundnessCheck (mkFoldPlanSpec 16 256 3) = false ∧
     foldPlanSoundnessCheck (mkFoldPlanSpec 2 256 2) = false := by
+  decide +kernel
+
+/-- `Standard128` rank check (`delta_0 ≤ 1.003409`) on the same `ring71.rs` geometry and `lb8`
+rounding as `sisRankOk71Exact`. -/
+def sisRankOk71ExactStandard128 (betaSq kappa : Nat) : Bool :=
+  sisRankOk71Standard128 (ceilLog2X8 (max 1 (geometryScaled71 betaSq))) kappa
+
+/-- `foldPlanSoundnessCheck` with the `Standard128` rank check in place of `Everyday80`. -/
+def foldPlanStandard128Check (p : FoldPlanSpec) : Bool :=
+  decide (2 ≤ p.numInstances) &&
+  decide (p.numInstances ≤ 16) &&
+  decide (0 < p.witnessLen) &&
+  decide (p.betaFoldSq = multiFoldSisBoundSq p.numInstances p.inBoundSq p.foldBoundSq) &&
+  decide (p.betaFoldSq < maxBetaSq71) &&
+  sisRankOk71ExactStandard128 p.betaFoldSq p.commitRank
+
+/-- **The deployed fold plans against `Standard128`** (`delta_0 ≤ 1.003409`, about 128.2 bits
+quantum Core-SVP): only `K = 2, n = 256` (rank 3) passes. `K = 4, n = 256` (rank 3) and the three
+rank-4 plans fail; they pass at ranks `4, 5, 5, 5`. -/
+theorem deployed_fold_plans_standard128 :
+    foldPlanStandard128Check deployedFold_n256_k2 = true ∧
+    foldPlanStandard128Check deployedFold_n256_k4 = false ∧
+    foldPlanStandard128Check deployedFold_n256_k8 = false ∧
+    foldPlanStandard128Check deployedFold_n256_k16 = false ∧
+    foldPlanStandard128Check deployedFold_n1024_k16 = false ∧
+    foldPlanStandard128Check (mkFoldPlanSpec 4 256 4) = true ∧
+    foldPlanStandard128Check (mkFoldPlanSpec 8 256 5) = true ∧
+    foldPlanStandard128Check (mkFoldPlanSpec 16 256 5) = true ∧
+    foldPlanStandard128Check (mkFoldPlanSpec 16 1024 5) = true := by
   decide +kernel
 
 /-- **Falsifier (`cyclo_additive_strictly_below_multiplicative`)**: over 8 sequential folds of unit-norm
@@ -901,6 +936,7 @@ info: [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_linear_identity |
 [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.cyclo_additive_norm_growth | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.BinField.chalSplit, Dsig.Crypto.OuterLabSound.sqVec, param:cRaw, param:wIn]
 [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.deployed_fold_plans_verified | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.insufficient_fold_sis_rank_rejected | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.deployed_fold_plans_standard128 | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.rewinding_det_exceeds_p61_barrier | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 -/
 #guard_msgs in
@@ -916,6 +952,7 @@ info: [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_linear_identity |
   cyclo_additive_norm_growth,
   deployed_fold_plans_verified,
   insufficient_fold_sis_rank_rejected,
+  deployed_fold_plans_standard128,
   rewinding_det_exceeds_p61_barrier
 ]
 
