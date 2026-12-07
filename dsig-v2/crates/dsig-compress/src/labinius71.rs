@@ -31,8 +31,9 @@
 //!    - **Row-fold nonce grinding budget (`2^-129.6` post-grinding):** the verifier accepts any
 //!      `row_fold_nonce < CHAL71_MAX_TRIALS = 64` (6 bits of grinding), so the parity-binding step
 //!      `sum_i (c_i mod 2) * Delta Y_i = 0` has single-draw error `1 / |C_243| = 2^-135.60` and
-//!      post-64-trial soundness error `64 / |C_243| = 2^-129.60` (`>= 128`-bit `Standard128` budget
-//!      with `1.6` bits of margin).
+//!      post-64-trial soundness error `64 / |C_243| = 2^-129.60`. This is one term of the
+//!      `Standard128` union bound; the complete sum over every row-fold, `OuterLab`, JL, trace and
+//!      batching term is `dsig_lattice_pcs::ring71::slb_soundness_terms` (`< 2^-128.64`).
 //!    - **One-time parity mask discipline:** [`prove_slab_labinius71`] and
 //!      [`SlabLaBinius71Prover::open`] consume [`SlabLaBinius71CommitState`] by value so the
 //!      commit-time `mask_raw` cannot be opened twice.
@@ -56,6 +57,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
 use dsig_lattice_pcs::commit::AkitaCommitment;
 use dsig_lattice_pcs::jl::{JL_COPIES, ProveError, TailError, ceil_sqrt, jl_proven_sq};
+use dsig_lattice_pcs::mlwe_hiding::mlwe_hiding_min_blinders;
 use dsig_lattice_pcs::outer_lab::{
     ExtraTrace, OuterLabCrs, OuterLabPlan, OuterLabProof, absorb_round0_commit, commit_round0,
     estimate_outer_lab_bytes, pack_l2_witness, prove_after_round0_jl, prove_round0_jl,
@@ -95,6 +97,15 @@ const R243_W243: [u16; R243_NUM_PRIMES] = [23785, 24516, 10971];
 pub const R243_Q: u128 = 30133u128 * 26731u128 * 25759u128;
 /// Conservative integer lower bound on `100 * log2(R243_Q)` (`44.2381... >= 44.23`).
 const R243_LOG2_Q_X100: u128 = 4423;
+// `PHI243_REDUCED_WEIGHTS`: since `X^162 = -X^81 - 1`, `X^{162 + t} = -X^{81 + t} - X^t` for
+// `t < 81` and `X^{162 + t} = X^{t - 81}` for `t >= 81`, so coefficient `k` of `a * b mod Phi_243`
+// is `sum_j b_j w_{k, j}` with `w_{k, j} = a_{k - j}` for `j <= k` and
+// `w_{k, j} = -a_{162 + k - j} + a_{243 + k - j}` (second term only when `j > k + 81`) for `j > k`.
+// Each index of `a` enters at most once through each of the two shifted copies, so: for
+// `a in {0, 1}^162`, `|w| <= 1` (Cauchy-Schwarz factor `sqrt(162)` per column, behind `cs_col`);
+// for `|a_i| <= A`, `|w| <= 2A <= p_max` for `A = (p_r - 1) / 2` (behind `p_max * cs_col` in
+// `crt_wrap`); for a weight-`w` challenge, `sum_j w_{k, j}^2 <= 2 * 46 + 2 * 46 = 4 * 46` (behind
+// `cs_row_chal`) and `sum_j |w_{k, j}| <= 2 * 46` (behind the `46 m` term of `h_inf_honest`).
 /// Canonical-embedding geometry factor squared for `Phi_243`: `(3^(1/4))^2 = sqrt(3) < 1.7321`.
 const PHI243_SIS_GEOMETRY_SQ: (u128, u128) = (17_321, 10_000);
 
@@ -103,7 +114,8 @@ const PHI243_SIS_GEOMETRY_SQ: (u128, u128) = (17_321, 10_000);
 /// `|C_243| = C(162, 46) ~ 2^135.60`, every `c_i != c'_i` has distinct support hence
 /// `(c_i - c'_i) mod 2 != 0` in `GF(2^162)`, and `c_i(1) = 0` (zero DC bias).
 /// Accounting for `CHAL71_MAX_TRIALS = 64` (6 bits of grinding on `row_fold_nonce`), the
-/// parity-binding soundness error is `64 / C(162, 46) ~ 2^-129.60` (`> 128`-bit `Standard128`).
+/// parity-binding soundness error is `64 / C(162, 46) ~ 2^-129.60`, the `row_fold` term of
+/// `dsig_lattice_pcs::ring71::slb_soundness_terms`.
 pub const R243_CHAL_WEIGHT: usize = 46;
 /// Signed bit-width of each of the `162` blinded parity integers `P'_k = P_k + 2 * m_k`.
 pub const BLINDED_PARITY_BITS: usize = 34;
@@ -1363,6 +1375,7 @@ impl SlabLaBinius71Shape {
 
         // Exact Cauchy-Schwarz deterministic bound on `|P_k|` and `|h^{(r)}_{u, k}|` from `||z||_2 <= b_z`.
         let cs_col = ceil_sqrt((R243_DEG as u128).checked_mul(n_col as u128)?);
+        // `|<z, beta_col>_k| <= sqrt(162 n_col) ||z||_2`: see `PHI243_REDUCED_WEIGHTS`.
         let p_max_honest_u = cs_col.checked_mul(b_z)?;
         let p_max_honest = i64::try_from(p_max_honest_u).ok()?;
         if p_max_honest.checked_add(2 * BRIDGE_MASK_MAX)? >= (1i64 << (BLINDED_PARITY_BITS - 1)) {
@@ -1727,8 +1740,13 @@ pub enum LaBinius71Error {
     RowEvalMismatch,
     ParityRange,
     ParityMismatch,
+    /// The `SLBZ` parity-mask rejection sampling rejected this opening (probability
+    /// `<= 2^-ZK_PARITY_ABORT_LOG2` for an honest prover); re-commit and prove again.
+    ParityMaskRejected,
     Tail(TailError),
     Proving(ProveError),
+    /// `SLBA`: the submission or transcript of batch client `index` failed with `err`.
+    Client { index: usize, err: Box<LaBinius71Error> },
 }
 
 impl From<BatchError> for LaBinius71Error {
@@ -2904,8 +2922,27 @@ impl SlabLaBinius71Verifier {
 }
 
 // ================================================================================================
-// Section 9: Zero-Knowledge `LaBinius71` (`SLBZ` v1)
+// Section 9: Masked-front-end `LaBinius71` (`SLBZ` v1)
 // ================================================================================================
+//
+// Scope of the privacy guarantee (read before relying on `SLBZ`):
+//
+// * Hidden: everything `SLBZ` emits BEFORE the Tier-1 `OuterLab` proof. The binary-field view
+//   ([`ZkBinaryView`]: masked batching sumcheck, masked `S_k`, masked ring-switch sumcheck, masked
+//   `Y_i`, `y_blind`) is exactly simulatable from the claims alone ([`simulate_zk_binary_view`]);
+//   `root` and `u_zk_commit` are Module-LWE hiding commitments with blinders sized by
+//   [`mlwe_hiding_min_blinders`]; the blinded parity `P'` is uniform-box rejection sampled
+//   ([`SlabLaBinius71ZkShape::parity_accept_max`]), i.e. exactly uniform given its parities.
+// * NOT hidden: the Tier-1 `OuterLab` proof is not zero-knowledge. It publishes integer JL
+//   projections, trace elements, cross terms, inner commitments and the final folded witness of
+//   `W_1 = (z || g_t || blinders || g_m || g_h || u_zk_bits || blinders_zk)`, which are functions
+//   of the witness table, of the Tier-0 commitments, of the parity mask and of the opening masks.
+//   `SLBZ` as a whole is therefore NOT zero-knowledge, and the hiding of `root`, `u_zk_commit` and
+//   `P'` holds only for an adversary that does not see the `OuterLab` proof.
+// * Making `OuterLab` zero-knowledge requires LNP-style machinery (hiding inner and outer
+//   commitments with Module-LWE randomness, masked projections whose masks are proven binary by
+//   quadratic constraints, rejection-sampled masked openings) composed with the non-ZK folding, as
+//   in ePrint 2026/1289 (LaBRADOS + LNP-Lite); the current `OuterLab` proves linear relations only.
 
 /// Canonical 4-byte wire magic prefix for [`SlabLaBinius71ZkProof::to_bytes`].
 pub const SLAB_LABINIUS71_ZK_MAGIC: [u8; 4] = *b"SLBZ";
@@ -2914,11 +2951,10 @@ pub const SLAB_LABINIUS71_ZK_MAGIC: [u8; 4] = *b"SLBZ";
 /// `OuterLab` matrices.
 pub const LABINIUS71_ZK_CRS_SEED: [u8; 32] = *b"dsig-compress/labinius71-zk/v1\0\0";
 
-/// Maximum signed magnitude of the `SLBZ` parity masks (`|m_k| <= 2^34`).
-pub const ZK_PARITY_MASK_MAX: i64 = 1i64 << 34;
-
-/// Signed bit-width of each of the `162` `SLBZ` blinded parity integers (`750 B`).
-pub const ZK_BLINDED_PARITY_BITS: usize = 37;
+/// `log2` of the per-opening abort budget of the `SLBZ` parity-mask rejection sampling: the
+/// shape picks the parity mask bound `M` so that an honest opening aborts with probability at most
+/// `162 (B + 1) / (2M + 1) <= 2^-ZK_PARITY_ABORT_LOG2` (`B = p_max_honest`).
+pub const ZK_PARITY_ABORT_LOG2: u32 = 12;
 
 const LABEL_ZK_PARAMS: &[u8] = b"dsig-compress/labinius71-zk/params";
 const LABEL_ZK_ROOT: &[u8] = b"dsig-compress/labinius71-zk/root";
@@ -3164,22 +3200,42 @@ pub struct SlabLaBinius71ZkShape {
     pub d_h: usize,
     pub kappa_0: usize,
     pub kappa_root: usize,
+    /// `Ring71` blinders per hiding rank-`kappa_root` commitment (`root`, `u_zk_commit`), sized by
+    /// [`mlwe_hiding_min_blinders`] for coefficients uniform on `[-2^{b_t - 1} + 1, 2^{b_t - 1}]`.
+    pub num_blinders: usize,
     pub b_z_sq: u128,
     pub w1_bound_sq: u128,
     pub beta_root_sq: u128,
     pub beta_t0_sq: u128,
+    /// Deterministic honest bound `|<z, beta_hat>_k + <u_zk, omega_hat>_k| <= p_max_honest`.
     pub p_max_honest: i64,
+    /// Parity mask bound `M` (`m_k` uniform on `[-M, M]`, a power of two with
+    /// `162 (p_max_honest + 1) / (2M + 1) <= 2^-ZK_PARITY_ABORT_LOG2`).
+    pub parity_mask_max: i64,
+    /// Signed bit-width of each blinded parity integer on the wire (`|P'_k| <= 2M - p_max_honest < 2M`).
+    pub parity_bits: usize,
 }
 
 impl SlabLaBinius71ZkShape {
+    /// Acceptance bound `L = 2M - p_max_honest` of the parity-mask rejection sampling: every
+    /// accepted `P'_k = X_k + 2 m_k` is exactly uniform on `{v : |v| <= L, v = X_k (mod 2)}`
+    /// (each such `v` has exactly one preimage `m_k in [-M, M]` when `|X_k| <= p_max_honest`), so
+    /// accepted `P'` depends on the witness only through the publicly checked parities.
+    pub const fn parity_accept_max(&self) -> i64 {
+        2 * self.parity_mask_max - self.p_max_honest
+    }
+
     /// Total Tier-0 rows including the 1 random `{0, 1}` blinding row `W_{m_rows}`.
     pub const fn m_rows_total(&self) -> usize {
         self.m_rows + 1
     }
 
-    /// Number of `Ring71` blinders per hiding Tier-1 commitment (`2 * kappa_root`, Module-LWE hiding).
+    /// Number of `Ring71` blinders per hiding Tier-1 commitment: the least count making the
+    /// rank-`kappa_root` commitment Module-LWE hiding at `tier` under the Core-SVP primal/dual
+    /// estimate of [`dsig_lattice_pcs::mlwe_hiding`] (`>= 90 / 80`-bit classical/quantum for
+    /// `Everyday80`, `>= 140 / 128` for `Standard128`).
     pub const fn num_blinders(&self) -> usize {
-        2 * self.kappa_root
+        self.num_blinders
     }
 
     pub const fn rings_z(&self) -> usize {
@@ -3292,7 +3348,6 @@ impl SlabLaBinius71ZkShape {
 
         let (d_t, sq_t_1) = exact_small_decomp_params(b_t, p_max / 2);
         let b_m = b_t;
-        let (d_m, sq_m_1) = exact_small_decomp_params(b_m, ZK_PARITY_MASK_MAX as u128);
 
         let hi_vars = bit_vars - R243_LEAF_LOG2;
         let len_zk_bits = (3 * bit_vars + R243_LEAF_BITS) * 320 + (3 * hi_vars + m_rows) * R243_DEG;
@@ -3307,11 +3362,20 @@ impl SlabLaBinius71ZkShape {
         let b_z = ceil_sqrt(b_z_sq);
 
         let cs_col = ceil_sqrt((R243_DEG as u128).checked_mul(n_col as u128)?);
+        // `|<z, beta_hat>_k| <= sqrt(162 n_col) ||z||_2` (see `PHI243_REDUCED_WEIGHTS`) and
+        // `0 <= <u_zk, omega_hat>_k <= len_zk_bits`.
         let p_max_honest_u = cs_col.checked_mul(b_z)?.checked_add(len_zk_bits as u128)?;
         let p_max_honest = i64::try_from(p_max_honest_u).ok()?;
-        if p_max_honest.checked_add(2 * ZK_PARITY_MASK_MAX)? >= (1i64 << (ZK_BLINDED_PARITY_BITS - 1)) {
+        // Least power of two `M >= 81 (B + 1) 2^ZK_PARITY_ABORT_LOG2`, so `162 (B + 1) / (2M + 1) <= 2^-12`.
+        let mask_floor = 81u128.checked_mul(p_max_honest_u + 1)?.checked_shl(ZK_PARITY_ABORT_LOG2)?;
+        let parity_mask_max_u = mask_floor.checked_next_power_of_two()?;
+        let parity_mask_max = i64::try_from(parity_mask_max_u).ok()?;
+        // `|P'_k| <= 2M - B < 2M = 2^{log2(M) + 1}` needs `log2(M) + 2` signed bits.
+        let parity_bits = parity_mask_max_u.trailing_zeros() as usize + 2;
+        if parity_bits > 62 {
             return None;
         }
+        let (d_m, sq_m_1) = exact_small_decomp_params(b_m, parity_mask_max_u);
         let h_inf_honest = cs_col
             .checked_mul(b_z)?
             .checked_add((R243_CHAL_WEIGHT * m_tot) as u128)?;
@@ -3326,6 +3390,7 @@ impl SlabLaBinius71ZkShape {
 
         let mut kappa_0 = 3usize;
         let mut kappa_root = 3usize;
+        let mut num_blinders = 0usize;
         let mut w1_bound_sq = 0u128;
         let mut beta_root_sq = 0u128;
         let mut beta_t0_sq = 0u128;
@@ -3338,8 +3403,9 @@ impl SlabLaBinius71ZkShape {
                 .checked_mul(kappa_0 as u128)?
                 .checked_mul(R243_DEG as u128)?
                 .checked_mul(sq_t_1)?;
-            // `2 * kappa_root` blinders for `root` + `2 * kappa_root` blinders for `u_zk_commit`.
-            let b_bl_sq = (4 * kappa_root as u128)
+            // `num_blinders` Module-LWE blinders for `root` + `num_blinders` for `u_zk_commit`.
+            num_blinders = mlwe_hiding_min_blinders(kappa_root, half_bt as u64, tier);
+            let b_bl_sq = (2 * num_blinders as u128)
                 .checked_mul(DEG71 as u128)?
                 .checked_mul(half_bt * half_bt)?;
             let b_gm_sq = (R243_DEG as u128).checked_mul(sq_m_1)?;
@@ -3381,7 +3447,7 @@ impl SlabLaBinius71ZkShape {
                 .checked_add(cs_zk_bits)?
                 .checked_add(2u128.checked_mul(rad_m)?)?
                 .checked_mul(b_ext)?
-                .checked_add(p_max_honest_u.checked_add(2 * ZK_PARITY_MASK_MAX as u128)?)?;
+                .checked_add(p_max_honest_u.checked_add(2 * parity_mask_max_u)?)?;
             if crt_wrap >= HALF_P61 || par_wrap >= HALF_P61 {
                 return None;
             }
@@ -3413,11 +3479,14 @@ impl SlabLaBinius71ZkShape {
             d_h,
             kappa_0,
             kappa_root,
+            num_blinders,
             b_z_sq,
             w1_bound_sq,
             beta_root_sq,
             beta_t0_sq,
             p_max_honest,
+            parity_mask_max,
+            parity_bits,
         })
     }
 }
@@ -3433,7 +3502,7 @@ struct ZkParamsInner {
     lab_crs: OuterLabCrs,
 }
 
-/// Public parameters of zero-knowledge `SlabLaBinius71Zk` (`SLBZ` v1), cached per `(bit_vars, tier)`.
+/// Public parameters of masked-front-end `SlabLaBinius71Zk` (`SLBZ` v1), cached per `(bit_vars, tier)`.
 #[derive(Clone)]
 pub struct SlabLaBinius71ZkParams {
     pub bit_vars: usize,
@@ -3581,6 +3650,7 @@ impl SlabLaBinius71ZkParams {
             s.d_h,
             s.kappa_0,
             s.kappa_root,
+            s.num_blinders,
         ] {
             out.extend_from_slice(&(v as u64).to_le_bytes());
         }
@@ -3641,9 +3711,10 @@ impl SlabLaBinius71ZkBytes {
     }
 }
 
-/// Zero-knowledge `LaBinius71` proof (`SLBZ` v1): hides `S_0..S_127`, the `GF(2^320)` batching
+/// Masked-front-end `LaBinius71` proof (`SLBZ` v1): masks `S_0..S_127`, the `GF(2^320)` batching
 /// sumcheck, the `(N - 7)`-round `GF(2^162)` ring-switching sumcheck, and all `m_rows` Tier-0
 /// row evaluations `Y_i` under committed masks and a random `{0, 1}` blinding row `W_{m_rows}`.
+/// The embedded `outer_lab` proof is NOT zero-knowledge (see the Section 9 scope note).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabLaBinius71ZkProof {
     pub root: AkitaCommitment,
@@ -3675,7 +3746,7 @@ impl SlabLaBinius71ZkProof {
             zk_batch: (1 + 2 * self.batch_rounds.len()) * BIN_EXT_BYTES,
             masked_s_evals: R243_LEAF_BITS * BIN_EXT_BYTES,
             zk_rs_and_rows: (gf_cnt * R243_DEG).div_ceil(8),
-            blinded_parity: (R243_DEG * ZK_BLINDED_PARITY_BITS).div_ceil(8),
+            blinded_parity: (R243_DEG * params.shape.parity_bits).div_ceil(8),
             row_fold_nonce: 1,
             outer_lab: self.outer_lab.wire_bytes(),
         }
@@ -3703,7 +3774,7 @@ impl SlabLaBinius71ZkProof {
         gf.extend_from_slice(&self.masked_row_evals);
         gf.push(self.y_blind);
         out.extend_from_slice(&pack_gf162_slice(&gf));
-        out.extend_from_slice(&pack_signed_162(&self.blinded_parity, ZK_BLINDED_PARITY_BITS));
+        out.extend_from_slice(&pack_signed_162(&self.blinded_parity, params.shape.parity_bits));
         out.push(self.row_fold_nonce);
         out.extend_from_slice(&self.outer_lab.to_bytes());
         debug_assert_eq!(out.len(), self.bytes(params).total());
@@ -3749,9 +3820,9 @@ impl SlabLaBinius71ZkProof {
         let masked_row_evals = gf[row_off..row_off + s.m_rows].to_vec();
         let y_blind = gf[row_off + s.m_rows];
 
-        let par_bytes_len = (R243_DEG * ZK_BLINDED_PARITY_BITS).div_ceil(8);
+        let par_bytes_len = (R243_DEG * s.parity_bits).div_ceil(8);
         let (par_b, rest) = rest.split_at_checked(par_bytes_len)?;
-        let blinded_parity = unpack_signed_162(par_b, ZK_BLINDED_PARITY_BITS)?;
+        let blinded_parity = unpack_signed_162(par_b, s.parity_bits)?;
 
         let (nonce_b, rest) = rest.split_at_checked(1)?;
         let row_fold_nonce = nonce_b[0];
@@ -3931,7 +4002,7 @@ pub fn commit_slab_labinius71_zk(
     }
     let mut blinder_seed = [0u8; 32];
     rng.fill(&mut blinder_seed);
-    let mask_raw = sample_signed_162(rng, ZK_PARITY_MASK_MAX);
+    let mask_raw = sample_signed_162(rng, params.shape.parity_mask_max);
     let state = finish_zk_root_from_tier0(params, blind_row, tier0, mask_raw, blinder_seed, total_adds);
     t.absorb(LABEL_ZK_PARAMS, &params.descriptor());
     t.absorb(LABEL_ZK_ROOT, &state.root.to_wire_bytes());
@@ -4015,7 +4086,7 @@ pub fn commit_raw_r243_leaves_zk(
     tier0.push(blind_t);
     let mut blinder_seed = [0u8; 32];
     rng.fill(&mut blinder_seed);
-    let mask_raw = sample_signed_162(rng, ZK_PARITY_MASK_MAX);
+    let mask_raw = sample_signed_162(rng, params.shape.parity_mask_max);
     let state = finish_zk_root_from_tier0(params, blind_row, tier0, mask_raw, blinder_seed, 0);
     t.absorb(LABEL_ZK_PARAMS, &params.descriptor());
     t.absorb(LABEL_ZK_ROOT, &state.root.to_wire_bytes());
@@ -4981,9 +5052,20 @@ fn prove_zk_core(
             }
         }
     }
-    let blinded_parity: [i64; R243_DEG] =
-        core::array::from_fn(|k| centered_fp(p_z_fp[k]) + p_zk[k] + 2 * commit.mask_raw[k]);
-    t.absorb(LABEL_ZK_PARITY, &pack_signed_162(&blinded_parity, ZK_BLINDED_PARITY_BITS));
+    // Uniform-box rejection sampling on the commit-time mask: accept iff every `|P'_k| <= L`.
+    // Accepted `P'` is exactly uniform given its parities (statistical distance 0); an honest
+    // opening is rejected with probability `<= 2^-ZK_PARITY_ABORT_LOG2`, in which case the caller
+    // must re-commit (the mask is bound into `root`, so it cannot be resampled in place).
+    let mut blinded_parity = [0i64; R243_DEG];
+    for k in 0..R243_DEG {
+        let x_k = centered_fp(p_z_fp[k]) + p_zk[k];
+        debug_assert!(x_k.abs() <= s.p_max_honest, "SLBZ honest parity |X_k| exceeds p_max_honest");
+        blinded_parity[k] = x_k + 2 * commit.mask_raw[k];
+    }
+    if blinded_parity.iter().any(|v| v.abs() > s.parity_accept_max()) {
+        return Err(LaBinius71Error::ParityMaskRejected);
+    }
+    t.absorb(LABEL_ZK_PARITY, &pack_signed_162(&blinded_parity, s.parity_bits));
 
     // 7. Compute exact integer CRT quotients `h^{(r)}[u] = (F^{(r)} z - sum_{i=0}^{m_rows} c_i t_i^{(r)}) / p_r`.
     let c_ntt512: Vec<[Fp; NTT512_LEN]> = (0..s.m_rows_total())
@@ -5083,7 +5165,9 @@ fn prove_zk_core(
     })
 }
 
-/// Prove `claims` in zero-knowledge (`SLBZ` v1), consuming `commit` by value.
+/// Prove `claims` with the masked `SLBZ` v1 front end (the `OuterLab` tail is not zero-knowledge),
+/// consuming `commit` by value. Returns [`LaBinius71Error::ParityMaskRejected`] with probability
+/// `<= 2^-ZK_PARITY_ABORT_LOG2`; the caller then re-commits with fresh randomness.
 pub fn prove_slab_labinius71_zk(
     params: &SlabLaBinius71ZkParams,
     table: &Bits<'_>,
@@ -5113,7 +5197,7 @@ pub fn prove_slab_labinius71_zk_raw_leaves(
     prove_zk_core(params, words, Some(raw_leaves), use_raw_in_ring_switch, commit, claims, rng, t)
 }
 
-/// Verify a zero-knowledge [`SlabLaBinius71ZkProof`] (`SLBZ` v1) against `expected_root` and `claims`.
+/// Verify a [`SlabLaBinius71ZkProof`] (`SLBZ` v1) against `expected_root` and `claims`.
 pub fn verify_slab_labinius71_zk(
     params: &SlabLaBinius71ZkParams,
     expected_root: &AkitaCommitment,
@@ -5250,7 +5334,7 @@ pub fn verify_slab_labinius71_zk(
     }
     let rhs_comb = rhs_e3.add(mu_1.mul(rhs_e1)).add(mu_2.mul(rhs_e2));
 
-    let max_abs_p = s.p_max_honest + 2 * ZK_PARITY_MASK_MAX;
+    let max_abs_p = s.parity_accept_max();
     for (k, &pk) in proof.blinded_parity.iter().enumerate() {
         if pk < -max_abs_p || pk > max_abs_p {
             return Err(LaBinius71Error::ParityRange);
@@ -5259,7 +5343,7 @@ pub fn verify_slab_labinius71_zk(
             return Err(LaBinius71Error::ParityMismatch);
         }
     }
-    t.absorb(LABEL_ZK_PARITY, &pack_signed_162(&proof.blinded_parity, ZK_BLINDED_PARITY_BITS));
+    t.absorb(LABEL_ZK_PARITY, &pack_signed_162(&proof.blinded_parity, s.parity_bits));
 
     // 5. Verify Tier-1 `Ring71 OuterLab` with merged CRT + combined parity `ExtraTrace`.
     let omega_hat = build_zk_omega_hat(
@@ -5303,7 +5387,8 @@ pub fn verify_slab_labinius71_zk(
     Ok(())
 }
 
-/// High-level zero-knowledge `dsig-slab` prover driver backed by `SLBZ` v1.
+/// High-level `dsig-slab` prover driver backed by the masked-front-end `SLBZ` v1 (not zero-knowledge
+/// end to end: the `OuterLab` tail leaks).
 pub struct SlabLaBinius71ZkProver {
     params: SlabLaBinius71ZkParams,
     layout: Layout,
@@ -5363,7 +5448,7 @@ impl SlabLaBinius71ZkProver {
     }
 }
 
-/// High-level zero-knowledge `dsig-slab` verifier driver matching [`SlabLaBinius71ZkProver`].
+/// High-level `dsig-slab` verifier driver matching [`SlabLaBinius71ZkProver`].
 pub struct SlabLaBinius71ZkVerifier {
     params: SlabLaBinius71ZkParams,
     layout: Layout,
@@ -5412,8 +5497,9 @@ impl SlabLaBinius71ZkVerifier {
     }
 }
 
-/// Binary-field interactive transcript view of `SLBZ` (all messages emitted prior to `OuterLab`),
-/// used by the explicit HVZK simulator [`simulate_zk_binary_view`] and distribution-independence tests.
+/// Binary-field interactive transcript view of `SLBZ` (the binary-field messages emitted prior to
+/// `OuterLab`; it excludes `root`, `u_zk_commit`, `P'` and the `OuterLab` proof, and contains no
+/// verification equation), used by the HVZK simulator [`simulate_zk_binary_view`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkBinaryView {
     pub batch_mask_sum: BinExt,
@@ -5611,7 +5697,8 @@ fn zk_binary_view_with_coins(
     }
 }
 
-/// Explicit zero-knowledge simulator for [`ZkBinaryView`] taking **ZERO witness access**: runs
+/// Witness-free simulator for the binary-field view [`ZkBinaryView`] only (not for a full `SLBZ`
+/// transcript): runs
 /// strictly from public `(bit_vars, l_row, claims, coins)` and fresh randomness `rng`.
 pub fn simulate_zk_binary_view(
     bit_vars: usize,
@@ -5653,8 +5740,42 @@ pub fn simulate_zk_binary_view(
 }
 
 // ================================================================================================
-// Section 10: Multi-Client Tier-0 Smudged Vector Aggregation Into 1 Shared `OuterLab` (`SLBA` v1)
+// Section 10: Transparent Multi-Client Batch Aggregation Into 1 Shared `OuterLab` (`SLBA`)
 // ================================================================================================
+//
+// `TransparentBatchAgg`. Each of up to `U = batch_size` clients runs the `SLB1` front end (batch
+// sumcheck, ring switch, row evaluations, Tier-0 row fold) and hands the aggregator a
+// [`Tier0FoldedSubmission`]. The aggregator checks every submission and proves all CRT and parity
+// relations of the clients it keeps in ONE shared `OuterLab` proof.
+//
+// Nothing in this scheme hides anything, from the aggregator or from the public:
+// - the submission carries the folded vector `z = sum_i c_i W_i` with public challenges `c_i`, so
+//   `z mod 2 = sum_i (c_i mod 2) W_i` is `162 * n_col` exact GF(2)-linear equations on the rows,
+//   plus the client's deterministic, unsalted Tier-0 row commitments (equal tables give equal
+//   commitments, so low-entropy rows can be tested by dictionary);
+// - the published client transcript carries plain sumcheck messages, the ring-switch messages,
+//   the raw row evaluations `Y_i in GF(2^162)` and the exact integers `P = <z, beta_col>`;
+// - `OuterLab` publishes its JL projections, trace elements, cross terms and final folded witness.
+// Use it only where the committed tables are not secret.
+//
+// Row-fold grinding: the client takes the first `row_fold_nonce < CHAL71_MAX_TRIALS = 64` whose
+// folded `z` meets the verifier's own bound `||z||_2^2 <= b_z_sq`. The verifier accepts every nonce
+// below 64, so the parity-binding error is `64 / |C_243| = 64 / C(162, 46) ~ 2^-129.60`, the same
+// accounting as `SLB1` ([`R243_CHAL_WEIGHT`]). No commit-time randomness exists to replay.
+//
+// Subsets: [`aggregate_valid_subset`] drops failing submissions and proves the remaining
+// `1 <= k <= U` clients. The proof lists their batch indices; the shared transcript absorbs `U`,
+// `k`, the `k`-slice `OuterLab` plan, and every included index, root and client digest. The shape is
+// sized for `U` slices; a `k`-slice witness has aggregate bound `k * w1_single_bound_sq`, so every
+// Module-SIS rank and no-wraparound check made for `U` still holds for `k`.
+//
+// A shielded batch aggregation is NOT provided. It would need: (1) the `SLBZ` client front end
+// (masked sumcheck, masked `S` and `Y`, hiding Tier-0 parity) instead of `prove_batch`;
+// (2) a `z` that is statistically simulatable over `Z` (Lyubashevsky-masked with rejection, bounds
+// resized); (3) an aggregator that never holds the Tier-0 commitments, their digits or a parity
+// unblinder (hiding Tier-0 commitments with masked openings, or per-client proofs of the CRT and
+// parity relations); (4) a zero-knowledge `OuterLab` (masked JL projection with rejection, masked
+// fold and garbage terms, hidden final witness) with LWE-sized blinders.
 
 /// Canonical 4-byte wire magic prefix for [`AggregatedLaBinius71Proof::to_bytes`].
 pub const SLAB_LABINIUS71_AGG_MAGIC: [u8; 4] = *b"SLBA";
@@ -5663,23 +5784,25 @@ pub const SLAB_LABINIUS71_AGG_MAGIC: [u8; 4] = *b"SLBA";
 /// shared `OuterLab` matrices.
 pub const LABINIUS71_AGG_CRS_SEED: [u8; 32] = *b"dsig-compress/labinius71-agg/v1\0";
 
-/// Half-bound `B_y = 16` on each client's pre-doubled Tier-0 smudging vector `tilde_y in [-B_y, B_y]`,
-/// giving an even smudging mask `y_mask = 2 * tilde_y in [-32, 32]` that preserves parity mod 2.
-pub const AGG_SMUDGE_HALF_BOUND: i64 = 16;
-
 /// Maximum number of client openings aggregated into one shared `OuterLabProof`.
 pub const MAX_AGG_BATCH_SIZE: usize = 256;
+
+/// Signed bit-width of one packed Tier-0 commitment coefficient in a [`Tier0FoldedSubmission`]:
+/// every coefficient is centered mod `p_r <= 30133`, so `|v| <= 15066 < 2^14`.
+const TIER0_COEFF_BITS: usize = 15;
+const _: () = assert!((R243_PRIMES[0] as i64 - 1) / 2 < (1i64 << (TIER0_COEFF_BITS - 1)));
 
 const LABEL_AGG_PARAMS: &[u8] = b"dsig-compress/labinius71-agg/params";
 const LABEL_AGG_ROOT: &[u8] = b"dsig-compress/labinius71-agg/root";
 const LABEL_AGG_OPEN: &[u8] = b"dsig-compress/labinius71-agg/open";
 const LABEL_AGG_ROW_EVALS: &[u8] = b"dsig-compress/labinius71-agg/row-evals";
 const LABEL_AGG_ROW_FOLD_NONCE: &[u8] = b"dsig-compress/labinius71-agg/row-fold-nonce";
-const LABEL_AGG_PARITY: &[u8] = b"dsig-compress/labinius71-agg/blinded-parity";
+const LABEL_AGG_PARITY: &[u8] = b"dsig-compress/labinius71-agg/parity";
 const LABEL_AGG_BATCH: &[u8] = b"dsig-compress/labinius71-agg/batch";
+const LABEL_AGG_SUBSET: &[u8] = b"dsig-compress/labinius71-agg/subset";
 const LABEL_AGG_CLIENT: &[u8] = b"dsig-compress/labinius71-agg/client";
 
-/// Geometry and Core-SVP Module-SIS / wraparound bounds of `SLBA` v1 aggregating `batch_size`
+/// Geometry and Core-SVP Module-SIS / wraparound bounds of `SLBA` aggregating up to `batch_size`
 /// client Tier-0 openings into ONE shared `OuterLabProof`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AggregatedLaBinius71Shape {
@@ -5692,8 +5815,6 @@ pub struct AggregatedLaBinius71Shape {
     pub n_col: usize,
     pub b_t: u32,
     pub d_t: usize,
-    pub b_m: u32,
-    pub d_m: usize,
     pub b_h: u32,
     pub d_h: usize,
     pub kappa_0: usize,
@@ -5703,37 +5824,28 @@ pub struct AggregatedLaBinius71Shape {
     pub w1_agg_bound_sq: u128,
     pub beta_root_sq: u128,
     pub beta_t0_sq: u128,
+    /// Largest accepted `|P_k|`, `P = <z, beta_col>`: `ceil(sqrt(162 n_col)) * ceil(sqrt(b_z_sq))`.
     pub p_max_honest: i64,
+    /// Signed bit-width of each packed parity integer: the least `b` with `p_max_honest < 2^(b-1)`.
+    pub parity_bits: usize,
 }
 
 impl AggregatedLaBinius71Shape {
-    /// Total Tier-0 rows per client: `m_rows` data rows + 1 smudging mask row `tilde_y`.
-    pub const fn m_rows_total(&self) -> usize {
-        self.m_rows + 1
-    }
-
     pub const fn rings_z(&self) -> usize {
         (self.n_col * R243_DEG).div_ceil(DEG71)
     }
 
     pub const fn gt_scalars(&self) -> usize {
-        self.m_rows_total() * R243_NUM_PRIMES * self.kappa_0 * R243_DEG * self.d_t
+        self.m_rows * R243_NUM_PRIMES * self.kappa_0 * R243_DEG * self.d_t
     }
 
     pub const fn rings_gt(&self) -> usize {
         self.gt_scalars().div_ceil(DEG71)
     }
 
-    pub const fn gm_scalars(&self) -> usize {
-        R243_DEG * self.d_m
-    }
-
-    pub const fn rings_gm(&self) -> usize {
-        self.gm_scalars().div_ceil(DEG71)
-    }
-
+    /// Ring length of the Tier-1 root witness `g_t` (the root opens only the Tier-0 digits).
     pub const fn len_root_witness(&self) -> usize {
-        self.rings_gt() + self.rings_gm()
+        self.rings_gt()
     }
 
     pub const fn gh_scalars(&self) -> usize {
@@ -5744,18 +5856,27 @@ impl AggregatedLaBinius71Shape {
         self.gh_scalars().div_ceil(DEG71)
     }
 
-    /// Ring length of one client's slice `W_1^{(u)} = (z || g_t || g_m || g_h)`.
+    /// Ring length of one client's slice `W_1^{(u)} = (z || g_t || g_h)`.
     pub const fn w1_single_len(&self) -> usize {
         self.rings_z() + self.len_root_witness() + self.rings_gh()
     }
 
-    /// Total stacked witness length `U * w1_single_len()` entering the single shared `OuterLab`.
+    /// Stacked witness length `U * w1_single_len()` of a full-batch shared `OuterLab`.
     pub const fn w1_agg_len(&self) -> usize {
         self.batch_size * self.w1_single_len()
     }
 
     pub const fn commit_wire_bytes(&self) -> usize {
         self.kappa_root * RING71_WIRE_BYTES
+    }
+
+    pub const fn parity_wire_bytes(&self) -> usize {
+        (R243_DEG * self.parity_bits).div_ceil(8)
+    }
+
+    /// Packed bytes of one client's Tier-0 row commitments in a [`Tier0FoldedSubmission`].
+    pub const fn tier0_wire_bytes(&self) -> usize {
+        self.m_rows * R243_NUM_PRIMES * self.kappa_0 * (R243_DEG * TIER0_COEFF_BITS).div_ceil(8)
     }
 
     pub fn with_tier(bit_vars: usize, batch_size: usize, tier: SecurityTier) -> Option<Self> {
@@ -5782,7 +5903,7 @@ impl AggregatedLaBinius71Shape {
                         continue;
                     };
                     let est = batch_size
-                        * (cand.commit_wire_bytes() + (cand.m_rows * R243_DEG).div_ceil(8))
+                        * (cand.commit_wire_bytes() + (cand.m_rows * R243_DEG).div_ceil(8) + cand.parity_wire_bytes())
                         + estimate_outer_lab_bytes(&plan);
                     if best.as_ref().is_none_or(|(b, _)| est < *b) {
                         best = Some((est, cand));
@@ -5807,41 +5928,32 @@ impl AggregatedLaBinius71Shape {
 
         let m_rows = 1usize << l_row;
         let n_col = 1usize << l_col;
-        let m_tot = m_rows + 1;
         let p_max = R243_PRIMES[0] as u128;
-        if (R243_CHAL_WEIGHT * m_rows + 2) as u128 >= p_max / 2 {
+        // Exact Z-lift of `z_j = sum c_i W_{i, j}` via the 162-slot NTT mod `p_0` never wraps.
+        if (R243_CHAL_WEIGHT * m_rows) as u128 >= p_max / 2 {
             return None;
         }
 
         let (d_t, sq_t_1) = exact_small_decomp_params(b_t, p_max / 2);
-        let b_m = b_t;
-        let (d_m, sq_m_1) = exact_small_decomp_params(b_m, BRIDGE_MASK_MAX as u128);
 
         let grow_z: u128 = if bit_vars >= 16 { 140 } else { 180 };
-        let base_z_sq = grow_z.checked_shl(bit_vars as u32)?;
-        let y_max_coeff = (2 * AGG_SMUDGE_HALF_BOUND) as u128;
-        let y_max_sq = (n_col as u128)
-            .checked_mul(R243_DEG as u128)?
-            .checked_mul(y_max_coeff * y_max_coeff)?;
-        let b_z_sq = base_z_sq.checked_add(y_max_sq.checked_mul(2)?)?;
+        let b_z_sq = grow_z.checked_shl(bit_vars as u32)?;
         let b_z = ceil_sqrt(b_z_sq);
 
         let cs_col = ceil_sqrt((R243_DEG as u128).checked_mul(n_col as u128)?);
+        // `|<z, beta_col>_k| <= sqrt(162 n_col) ||z||_2`: see `PHI243_REDUCED_WEIGHTS`.
         let p_max_honest_u = cs_col.checked_mul(b_z)?;
         let p_max_honest = i64::try_from(p_max_honest_u).ok()?;
-        if p_max_honest.checked_add(2 * BRIDGE_MASK_MAX)? >= (1i64 << (BLINDED_PARITY_BITS - 1)) {
+        let parity_bits = (u128::BITS - p_max_honest_u.leading_zeros()) as usize + 1;
+        if parity_bits > BLINDED_PARITY_BITS {
             return None;
         }
-        let h_inf_honest = cs_col
-            .checked_mul(b_z)?
-            .checked_add((R243_CHAL_WEIGHT * m_rows + 2) as u128)?;
+        let h_inf_honest = p_max_honest_u.checked_add((R243_CHAL_WEIGHT * m_rows) as u128)?;
         let (d_h, sq_h_1) = exact_small_decomp_params(b_h, h_inf_honest);
 
         let rad_t = radix_sum_pow2(b_t, d_t)?;
-        let rad_m = radix_sum_pow2(b_m, d_m)?;
         let rad_h = radix_sum_pow2(b_h, d_h)?;
-        // Account for `sum_{i<m_rows} c_i t_i + 2 t_{tilde_y}` in the CRT Cauchy-Schwarz factor.
-        let cs_row_chal = ceil_sqrt((4 * R243_CHAL_WEIGHT as u128).checked_mul(m_rows as u128)?.checked_add(4)?);
+        let cs_row_chal = ceil_sqrt((4 * R243_CHAL_WEIGHT as u128).checked_mul(m_rows as u128)?);
         let t0_factor = ceil_sqrt(12u128 * (4 * R243_CHAL_WEIGHT as u128) * (4 * R243_CHAL_WEIGHT as u128));
 
         let mut kappa_0 = 3usize;
@@ -5853,21 +5965,17 @@ impl AggregatedLaBinius71Shape {
         let mut converged = false;
 
         for _ in 0..10 {
-            let b_gt_sq = (m_tot as u128)
+            let b_gt_sq = (m_rows as u128)
                 .checked_mul(R243_NUM_PRIMES as u128)?
                 .checked_mul(kappa_0 as u128)?
                 .checked_mul(R243_DEG as u128)?
                 .checked_mul(sq_t_1)?;
-            let b_gm_sq = (R243_DEG as u128).checked_mul(sq_m_1)?;
             let b_gh_sq = (R243_NUM_PRIMES as u128)
                 .checked_mul(kappa_0 as u128)?
                 .checked_mul(R243_DEG as u128)?
                 .checked_mul(sq_h_1)?;
 
-            w1_single_bound_sq = b_z_sq
-                .checked_add(b_gt_sq)?
-                .checked_add(b_gm_sq)?
-                .checked_add(b_gh_sq)?;
+            w1_single_bound_sq = b_z_sq.checked_add(b_gt_sq)?.checked_add(b_gh_sq)?;
             w1_agg_bound_sq = (batch_size as u128).checked_mul(w1_single_bound_sq)?;
             if w1_agg_bound_sq >= MAX_BOUND_SQ {
                 return None;
@@ -5887,15 +5995,14 @@ impl AggregatedLaBinius71Shape {
             }
             beta_t0_sq = beta_t0.checked_mul(beta_t0)?;
 
+            // No wraparound mod `p_61` for the CRT equations and for `<z, beta_col> = P` under any
+            // extracted witness `||W_1^{(u)}||_2 <= b_ext_agg` and any accepted `|P_k| <= p_max_honest`.
             let crt_wrap = p_max
                 .checked_mul(cs_col)?
                 .checked_mul(b_ext_agg)?
                 .checked_add(cs_row_chal.checked_mul(rad_t)?.checked_mul(b_ext_agg)?)?
                 .checked_add(p_max.checked_mul(rad_h)?.checked_mul(b_ext_agg)?)?;
-            let par_wrap = cs_col
-                .checked_add(2u128.checked_mul(rad_m)?)?
-                .checked_mul(b_ext_agg)?
-                .checked_add(p_max_honest_u.checked_add(2 * BRIDGE_MASK_MAX as u128)?)?;
+            let par_wrap = cs_col.checked_mul(b_ext_agg)?.checked_add(p_max_honest_u)?;
             if crt_wrap >= HALF_P61 || par_wrap >= HALF_P61 {
                 return None;
             }
@@ -5922,8 +6029,6 @@ impl AggregatedLaBinius71Shape {
             n_col,
             b_t,
             d_t,
-            b_m,
-            d_m,
             b_h,
             d_h,
             kappa_0,
@@ -5934,8 +6039,22 @@ impl AggregatedLaBinius71Shape {
             beta_root_sq,
             beta_t0_sq,
             p_max_honest,
+            parity_bits,
         })
     }
+}
+
+/// `OuterLab` plan and CRS for a `k`-slice aggregate.
+struct AggLab {
+    plan: OuterLabPlan,
+    crs: OuterLabCrs,
+}
+
+fn build_agg_lab(shape: &AggregatedLaBinius71Shape, k: usize, lab_seed: [u8; 32]) -> Option<AggLab> {
+    let bound_sq = (k as u128).checked_mul(shape.w1_single_bound_sq)?;
+    let plan = OuterLabPlan::build_for_tier(k * shape.w1_single_len(), bound_sq, shape.tier)?;
+    let crs = OuterLabCrs::setup(&plan, lab_seed);
+    Some(AggLab { plan, crs })
 }
 
 struct AggParamsInner {
@@ -5944,11 +6063,12 @@ struct AggParamsInner {
     tier0_f_by_col: Vec<Vec<[i16; R243_DEG]>>,
     tier0_f_double_by_col: Vec<Vec<[u16; 2 * R243_IDX]>>,
     root_b_ntt: Vec<Vec<Ring71Ntt>>,
-    lab_plan: OuterLabPlan,
-    lab_crs: OuterLabCrs,
+    lab_seed: [u8; 32],
+    full_lab: Arc<AggLab>,
+    subset_labs: Mutex<HashMap<usize, Arc<AggLab>>>,
 }
 
-/// Public parameters for multi-client Tier-0 smudged vector aggregation (`SLBA` v1), cached per
+/// Public parameters for transparent multi-client batch aggregation (`SLBA`), cached per
 /// `(bit_vars, batch_size, tier)`.
 #[derive(Clone)]
 pub struct AggregatedLaBinius71Params {
@@ -5965,21 +6085,21 @@ fn build_agg_params_inner(
     seed: [u8; 32],
 ) -> Option<Arc<AggParamsInner>> {
     let shape = AggregatedLaBinius71Shape::with_tier(bit_vars, batch_size, tier)?;
-    let lab_plan = OuterLabPlan::build_for_tier(shape.w1_agg_len(), shape.w1_agg_bound_sq, tier)?;
     let mut rng = XofRng::from_seed(seed);
     let (tier0_f_by_col, tier0_f_double_by_col) = sample_tier0_f_tables(&mut rng, shape.kappa_0, shape.n_col);
     let root_b_ntt = sample_ring71_ntt_matrix(&mut rng, shape.kappa_root, shape.len_root_witness());
     let mut lab_seed = [0u8; 32];
     rng.fill(&mut lab_seed);
-    let lab_crs = OuterLabCrs::setup(&lab_plan, lab_seed);
+    let full_lab = Arc::new(build_agg_lab(&shape, batch_size, lab_seed)?);
     Some(Arc::new(AggParamsInner {
         shape,
         crs_seed: seed,
         tier0_f_by_col,
         tier0_f_double_by_col,
         root_b_ntt,
-        lab_plan,
-        lab_crs,
+        lab_seed,
+        full_lab,
+        subset_labs: Mutex::new(HashMap::new()),
     }))
 }
 
@@ -6022,8 +6142,25 @@ impl AggregatedLaBinius71Params {
         root_hermite_delta0_ring71(self.shape.beta_root_sq, self.shape.kappa_root)
     }
 
+    /// `OuterLab` plan of a full-batch (`k = batch_size`) aggregate.
     pub fn lab_plan(&self) -> &OuterLabPlan {
-        &self.inner.lab_plan
+        &self.inner.full_lab.plan
+    }
+
+    /// `OuterLab` plan and CRS of a `k`-client aggregate, `1 <= k <= batch_size`.
+    fn lab_for(&self, k: usize) -> Result<Arc<AggLab>, LaBinius71Error> {
+        if k == 0 || k > self.batch_size {
+            return Err(LaBinius71Error::Shape);
+        }
+        if k == self.batch_size {
+            return Ok(self.inner.full_lab.clone());
+        }
+        if let Some(lab) = self.inner.subset_labs.lock().unwrap().get(&k).cloned() {
+            return Ok(lab);
+        }
+        let built = Arc::new(build_agg_lab(&self.shape, k, self.inner.lab_seed).ok_or(LaBinius71Error::Shape)?);
+        let mut guard = self.inner.subset_labs.lock().unwrap();
+        Ok(guard.entry(k).or_insert(built).clone())
     }
 
     pub fn check(&self) -> Result<(), LaBinius71Error> {
@@ -6032,7 +6169,7 @@ impl AggregatedLaBinius71Params {
             && self.shape == self.inner.shape
             && self.inner.crs_seed == LABINIUS71_AGG_CRS_SEED
             && self.shape.l_row + self.shape.l_col + R243_LEAF_LOG2 == self.bit_vars
-            && self.inner.lab_plan.n0 == self.shape.w1_agg_len();
+            && self.inner.full_lab.plan.n0 == self.shape.w1_agg_len();
         if ok { Ok(()) } else { Err(LaBinius71Error::Shape) }
     }
 
@@ -6049,29 +6186,25 @@ impl AggregatedLaBinius71Params {
             s.l_col,
             s.b_t as usize,
             s.d_t,
-            s.b_m as usize,
-            s.d_m,
             s.b_h as usize,
             s.d_h,
             s.kappa_0,
             s.kappa_root,
+            s.parity_bits,
         ] {
             out.extend_from_slice(&(v as u64).to_le_bytes());
         }
         out.extend_from_slice(&s.b_z_sq.to_le_bytes());
         out.extend_from_slice(&s.w1_agg_bound_sq.to_le_bytes());
-        out.extend_from_slice(&self.inner.lab_plan.transcript_bytes());
+        out.extend_from_slice(&self.inner.full_lab.plan.transcript_bytes());
         out
     }
 }
 
-/// One-time client commitment state for `SLBA` v1 (all secret fields crate-private & non-`Clone`).
+/// Client commitment state for `SLBA`. Deterministic (no commit-time randomness): the root is
+/// binding, not hiding, and equal tables give equal roots.
 pub struct AggregatedClientCommitState {
-    pub(crate) smudge_y: Vec<[i16; R243_DEG]>,
     pub(crate) tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
-    pub(crate) g_t: Vec<Ring71Coeff>,
-    pub(crate) mask_raw: [i64; R243_DEG],
-    pub(crate) g_m: Vec<Ring71Coeff>,
     pub(crate) root: AkitaCommitment,
     pub(crate) tier0_adds: usize,
 }
@@ -6093,7 +6226,9 @@ pub struct Tier0ClientTranscript {
     pub batch: BatchProof,
     pub ring_switch: RingSwitchProof,
     pub row_evals: Vec<Gf162>,
-    pub blinded_parity: [i64; R243_DEG],
+    /// Exact integers `P_k = <z, beta_col>_k`, `|P_k| <= p_max_honest`; bit `k` of
+    /// `sum_i (c_i mod 2) Y_i` is `P_k mod 2`.
+    pub parity: [i64; R243_DEG],
     pub row_fold_nonce: u8,
 }
 
@@ -6103,16 +6238,16 @@ impl Tier0ClientTranscript {
             + self.batch.byte_len()
             + self.ring_switch.byte_len()
             + (self.row_evals.len() * R243_DEG).div_ceil(8)
-            + (R243_DEG * BLINDED_PARITY_BITS).div_ceil(8)
+            + params.shape.parity_wire_bytes()
             + 1
     }
 
-    fn write_bytes(&self, out: &mut Vec<u8>) {
+    fn write_bytes(&self, params: &AggregatedLaBinius71Params, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.root.to_wire_bytes());
         out.extend_from_slice(&self.batch.to_bytes());
         out.extend_from_slice(&self.ring_switch.to_bytes());
         out.extend_from_slice(&pack_gf162_slice(&self.row_evals));
-        out.extend_from_slice(&pack_blinded_parity(&self.blinded_parity));
+        out.extend_from_slice(&pack_signed_162(&self.parity, params.shape.parity_bits));
         out.push(self.row_fold_nonce);
     }
 
@@ -6127,28 +6262,36 @@ impl Tier0ClientTranscript {
         let row_bytes_len = (s.m_rows * R243_DEG).div_ceil(8);
         let (row_b, rest) = rest.split_at_checked(row_bytes_len)?;
         let row_evals = unpack_gf162_slice(s.m_rows, row_b)?;
-        let par_bytes_len = (R243_DEG * BLINDED_PARITY_BITS).div_ceil(8);
-        let (par_b, rest) = rest.split_at_checked(par_bytes_len)?;
-        let blinded_parity = unpack_blinded_parity(par_b)?;
+        let (par_b, rest) = rest.split_at_checked(s.parity_wire_bytes())?;
+        let parity = unpack_signed_162(par_b, s.parity_bits)?;
         let (nonce_b, rest) = rest.split_at_checked(1)?;
         let row_fold_nonce = nonce_b[0];
         if row_fold_nonce >= CHAL71_MAX_TRIALS {
             return None;
         }
-        Some((Self { root, batch, ring_switch, row_evals, blinded_parity, row_fold_nonce }, rest))
+        Some((Self { root, batch, ring_switch, row_evals, parity, row_fold_nonce }, rest))
     }
 }
 
-/// Client-to-aggregator Tier-0 folded submission (`~15 KiB` packed smudged `z` at `bit_vars = 16`,
-/// zero client `OuterLab` work).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Client-to-aggregator `SLBA` message: the public client transcript, the folded vector
+/// `z = sum_i c_i W_i` (canonical `pack_l2_witness`), and the client's Tier-0 row commitments.
+/// None of it is hidden from the aggregator (Section 10 header). `Debug` prints sizes only, so logs
+/// do not copy witness-derived material.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Tier0FoldedSubmission {
     pub transcript: Tier0ClientTranscript,
     pub z_packed: Vec<u8>,
     pub(crate) tier0: Vec<Vec<Vec<[i16; R243_DEG]>>>,
-    pub(crate) g_t: Vec<Ring71Coeff>,
-    pub(crate) mask_raw: [i64; R243_DEG],
-    pub(crate) g_m: Vec<Ring71Coeff>,
+}
+
+impl core::fmt::Debug for Tier0FoldedSubmission {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Tier0FoldedSubmission")
+            .field("row_fold_nonce", &self.transcript.row_fold_nonce)
+            .field("z_packed_len", &self.z_packed.len())
+            .field("tier0_rows", &self.tier0.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Tier0FoldedSubmission {
@@ -6163,12 +6306,84 @@ impl Tier0FoldedSubmission {
     pub fn tier0_transcript_bytes(&self, params: &AggregatedLaBinius71Params) -> usize {
         self.transcript.wire_bytes(params)
     }
+
+    /// Length of [`Self::to_bytes`]: transcript, `u32` length of `z_packed`, `z_packed`, Tier-0 rows.
+    pub fn wire_bytes(&self, params: &AggregatedLaBinius71Params) -> usize {
+        self.transcript.wire_bytes(params) + 4 + self.z_packed.len() + params.shape.tier0_wire_bytes()
+    }
+
+    /// Canonical wire encoding:
+    /// `transcript || len(z_packed) as u32 LE || z_packed || tier0[row][prime][u]` (15-bit signed).
+    pub fn to_bytes(&self, params: &AggregatedLaBinius71Params) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wire_bytes(params));
+        self.transcript.write_bytes(params, &mut out);
+        out.extend_from_slice(&(self.z_packed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.z_packed);
+        for row in &self.tier0 {
+            for pr in row {
+                for u in pr {
+                    let wide: [i64; R243_DEG] = core::array::from_fn(|k| u[k] as i64);
+                    out.extend_from_slice(&pack_signed_162(&wide, TIER0_COEFF_BITS));
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), self.wire_bytes(params));
+        out
+    }
+
+    /// Strict inverse of [`Self::to_bytes`]: rejects truncation, trailing bytes, a non-canonical or
+    /// over-norm `z` (`||z||_2^2 > b_z_sq`), out-of-range parity/nonce, Tier-0 coefficients outside
+    /// `[-(p_r - 1)/2, (p_r - 1)/2]`, and nonzero padding bits.
+    pub fn from_bytes(params: &AggregatedLaBinius71Params, bytes: &[u8]) -> Option<Self> {
+        params.check().ok()?;
+        let s = &params.shape;
+        let (transcript, rest) = Tier0ClientTranscript::take_bytes(params, bytes)?;
+        if transcript.parity.iter().any(|&p| p < -s.p_max_honest || p > s.p_max_honest) {
+            return None;
+        }
+        let (len_b, rest) = rest.split_at_checked(4)?;
+        let z_len = u32::from_le_bytes(len_b.try_into().ok()?) as usize;
+        let (z_packed, mut rest) = rest.split_at_checked(z_len)?;
+        let flat_z = unpack_l2_witness(z_packed, s.n_col * R243_DEG)?;
+        if l2_sq_i64(&flat_z) > s.b_z_sq {
+            return None;
+        }
+        let poly_bytes = (R243_DEG * TIER0_COEFF_BITS).div_ceil(8);
+        let mut tier0 = Vec::with_capacity(s.m_rows);
+        for _ in 0..s.m_rows {
+            let mut row = Vec::with_capacity(R243_NUM_PRIMES);
+            for &p in &R243_PRIMES {
+                let half = (p as i64 - 1) / 2;
+                let mut pr = Vec::with_capacity(s.kappa_0);
+                for _ in 0..s.kappa_0 {
+                    let (b, next) = rest.split_at_checked(poly_bytes)?;
+                    rest = next;
+                    let wide = unpack_signed_162(b, TIER0_COEFF_BITS)?;
+                    if wide.iter().any(|&v| v < -half || v > half) {
+                        return None;
+                    }
+                    pr.push(core::array::from_fn(|k| wide[k] as i16));
+                }
+                row.push(pr);
+            }
+            tier0.push(row);
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        Some(Self { transcript, z_packed: z_packed.to_vec(), tier0 })
+    }
 }
 
-/// Byte breakdown of a canonical [`AggregatedLaBinius71Proof`] (`SLBA` v1).
+fn l2_sq_i64(v: &[i64]) -> u128 {
+    v.iter().fold(0u128, |acc, &x| acc.saturating_add((x as i128 * x as i128) as u128))
+}
+
+/// Byte breakdown of a canonical [`AggregatedLaBinius71Proof`] (`SLBA`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AggregatedLaBinius71Bytes {
     pub magic: usize,
+    /// `u16` client count `k` plus `k` `u16` batch indices.
     pub header: usize,
     pub client_roots: usize,
     pub client_batches: usize,
@@ -6193,21 +6408,31 @@ impl AggregatedLaBinius71Bytes {
     }
 }
 
-/// Batch-aggregated proof verifying `U` independent client `LaBinius71` openings via ONE single
-/// shared `Ring71 OuterLabProof` (`SLBA` v1).
+/// Batch-aggregated proof verifying the `k` client `LaBinius71` openings listed in `included`
+/// via ONE shared `Ring71 OuterLabProof` (`SLBA`). Transparent: see the Section 10 header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AggregatedLaBinius71Proof {
+    /// Strictly increasing batch indices `< batch_size` of the clients this proof covers.
+    pub included: Vec<usize>,
+    /// Client transcripts, in the order of `included`.
     pub clients: Vec<Tier0ClientTranscript>,
     pub outer_lab: OuterLabProof,
 }
 
+fn agg_included_is_valid(params: &AggregatedLaBinius71Params, included: &[usize]) -> bool {
+    !included.is_empty()
+        && included.len() <= params.batch_size
+        && included.windows(2).all(|w| w[0] < w[1])
+        && included.last().is_some_and(|&u| u < params.batch_size)
+}
+
 impl AggregatedLaBinius71Proof {
     pub fn bytes(&self, params: &AggregatedLaBinius71Params) -> AggregatedLaBinius71Bytes {
-        let u = self.clients.len();
+        let k = self.clients.len();
         AggregatedLaBinius71Bytes {
             magic: SLAB_LABINIUS71_AGG_MAGIC.len(),
-            header: 2,
-            client_roots: u * params.shape.commit_wire_bytes(),
+            header: 2 + 2 * self.included.len(),
+            client_roots: k * params.shape.commit_wire_bytes(),
             client_batches: self.clients.iter().map(|c| c.batch.byte_len()).sum(),
             client_ring_switches: self.clients.iter().map(|c| c.ring_switch.byte_len()).sum(),
             client_row_evals: self
@@ -6215,8 +6440,8 @@ impl AggregatedLaBinius71Proof {
                 .iter()
                 .map(|c| (c.row_evals.len() * R243_DEG).div_ceil(8))
                 .sum(),
-            client_parities: u * (R243_DEG * BLINDED_PARITY_BITS).div_ceil(8),
-            client_nonces: u,
+            client_parities: k * params.shape.parity_wire_bytes(),
+            client_nonces: k,
             outer_lab: self.outer_lab.wire_bytes(),
         }
     }
@@ -6224,9 +6449,12 @@ impl AggregatedLaBinius71Proof {
     pub fn to_bytes(&self, params: &AggregatedLaBinius71Params) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.bytes(params).total());
         out.extend_from_slice(&SLAB_LABINIUS71_AGG_MAGIC);
-        out.extend_from_slice(&(self.clients.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(self.included.len() as u16).to_le_bytes());
+        for &u in &self.included {
+            out.extend_from_slice(&(u as u16).to_le_bytes());
+        }
         for c in &self.clients {
-            c.write_bytes(&mut out);
+            c.write_bytes(params, &mut out);
         }
         out.extend_from_slice(&self.outer_lab.to_bytes());
         debug_assert_eq!(out.len(), self.bytes(params).total());
@@ -6241,7 +6469,16 @@ impl AggregatedLaBinius71Proof {
         }
         let (cnt_b, mut rest) = rest.split_at_checked(2)?;
         let cnt = u16::from_le_bytes(cnt_b.try_into().ok()?) as usize;
-        if cnt != params.batch_size {
+        if cnt == 0 || cnt > params.batch_size {
+            return None;
+        }
+        let mut included = Vec::with_capacity(cnt);
+        for _ in 0..cnt {
+            let (ib, next) = rest.split_at_checked(2)?;
+            included.push(u16::from_le_bytes(ib.try_into().ok()?) as usize);
+            rest = next;
+        }
+        if !agg_included_is_valid(params, &included) {
             return None;
         }
         let mut clients = Vec::with_capacity(cnt);
@@ -6250,57 +6487,35 @@ impl AggregatedLaBinius71Proof {
             clients.push(c);
             rest = next;
         }
-        let outer_lab = OuterLabProof::from_bytes(&params.inner.lab_plan, rest)?;
-        Some(Self { clients, outer_lab })
+        let lab = params.lab_for(cnt).ok()?;
+        let outer_lab = OuterLabProof::from_bytes(&lab.plan, rest)?;
+        Some(Self { included, clients, outer_lab })
     }
 }
 
-fn commit_tier0_signed_row(
-    f_by_col: &[Vec<[i16; R243_DEG]>],
-    kappa_0: usize,
-    row_polys: &[[i16; R243_DEG]],
-) -> Vec<Vec<[i16; R243_DEG]>> {
-    let n_col = row_polys.len();
-    let leaf_ntt_by_prime: [Vec<[u16; R243_DEG]>; R243_NUM_PRIMES] = core::array::from_fn(|r| {
-        let p = R243_PRIMES[r];
-        (0..n_col)
-            .map(|j| {
-                let red: [u16; R243_DEG] = core::array::from_fn(|k| reduce_signed_mod_p(row_polys[j][k] as i32, p));
-                ntt162_forward(r, &red)
-            })
-            .collect()
-    });
-    let flat_ru: Vec<[i16; R243_DEG]> = par::map_range(R243_NUM_PRIMES * kappa_0, 1, |ru| {
-        let r = ru / kappa_0;
-        let p = R243_PRIMES[r];
-        let p64 = p as u64;
-        let leaf_ntt = &leaf_ntt_by_prime[r];
-        let mut acc = [0u64; R243_DEG];
-        for j in 0..n_col {
-            let f_red: [u16; R243_DEG] = core::array::from_fn(|k| reduce_signed_mod_p(f_by_col[j][ru][k] as i32, p));
-            let f_ntt = ntt162_forward(r, &f_red);
-            let ln = &leaf_ntt[j];
-            for slot in 0..R243_DEG {
-                acc[slot] += f_ntt[slot] as u64 * ln[slot] as u64;
-            }
-        }
-        let red: [u16; R243_DEG] = core::array::from_fn(|slot| (acc[slot] % p64) as u16);
-        let coeff = ntt162_inverse(r, &red);
-        core::array::from_fn(|k| center_mod_p(coeff[k], p))
-    });
-    let mut out = vec![vec![[0i16; R243_DEG]; kappa_0]; R243_NUM_PRIMES];
-    for ru in 0..R243_NUM_PRIMES * kappa_0 {
-        out[ru / kappa_0][ru % kappa_0] = flat_ru[ru];
-    }
-    out
+/// Decompose Tier-0 row commitments into `g_t` and recompute the Tier-1 root `B * g_t`.
+fn agg_tier0_root(
+    params: &AggregatedLaBinius71Params,
+    tier0: &[Vec<Vec<[i16; R243_DEG]>>],
+) -> (Vec<Ring71Coeff>, AkitaCommitment) {
+    let s = &params.shape;
+    let flat_t: Vec<i64> = tier0
+        .iter()
+        .flat_map(|row| row.iter().flat_map(|pr| pr.iter().flat_map(|u| u.iter().map(|&c| c as i64))))
+        .collect();
+    let g_t = decompose_scalars_into_ring71(&flat_t, s.b_t, s.d_t, s.rings_gt());
+    let root_w_ntt: Vec<Ring71Ntt> = par::map_range(g_t.len(), 32, |i| g_t[i].to_ntt());
+    let root = AkitaCommitment(par::map_range(s.kappa_root, 1, |r| {
+        dot71(&params.inner.root_b_ntt[r], &root_w_ntt)
+    }));
+    (g_t, root)
 }
 
-/// Client-side Tier-0 + Tier-1 commitment for batch aggregation (`SLBA` v1): commits `m_rows`
-/// data rows (additions-only) + 1 short smudging row `tilde_y in [-16, 16]`.
+/// Client-side Tier-0 + Tier-1 commitment for batch aggregation (`SLBA`): commits the `m_rows`
+/// data rows (additions only) and binds `root = B * g_t` into `t`. Deterministic: no randomness.
 pub fn commit_tier0_for_aggregation(
     params: &AggregatedLaBinius71Params,
     table: &Bits<'_>,
-    rng: &mut XofRng,
     t: &mut BinTranscript,
 ) -> Result<AggregatedClientCommitState, LaBinius71Error> {
     params.check()?;
@@ -6309,20 +6524,6 @@ pub fn commit_tier0_for_aggregation(
     }
     let s = &params.shape;
     let f_double = &params.inner.tier0_f_double_by_col;
-    let f_by_col = &params.inner.tier0_f_by_col;
-
-    let span_y = (2 * AGG_SMUDGE_HALF_BOUND as u64) + 1;
-    let thresh_y = span_y.wrapping_neg() % span_y;
-    let smudge_y: Vec<[i16; R243_DEG]> = (0..s.n_col)
-        .map(|_| {
-            core::array::from_fn(|_| loop {
-                let x = rng.next_u64();
-                if x >= thresh_y {
-                    break ((x % span_y) as i64 - AGG_SMUDGE_HALF_BOUND) as i16;
-                }
-            })
-        })
-        .collect();
 
     let data_rows: Vec<(Vec<Vec<[i16; R243_DEG]>>, usize)> = par::map_range(s.m_rows, 1, |row| {
         let leaves: Vec<Gf162> = (0..s.n_col)
@@ -6333,48 +6534,17 @@ pub fn commit_tier0_for_aggregation(
             .collect();
         commit_tier0_gf162_row(f_double, s.kappa_0, &leaves)
     });
-    let mut tier0 = Vec::with_capacity(s.m_rows_total());
+    let mut tier0 = Vec::with_capacity(s.m_rows);
     let mut total_adds = 0usize;
     for (rt, a) in data_rows {
         tier0.push(rt);
         total_adds += a;
     }
-    tier0.push(commit_tier0_signed_row(f_by_col, s.kappa_0, &smudge_y));
-
-    let mut flat_t = Vec::with_capacity(s.m_rows_total() * R243_NUM_PRIMES * s.kappa_0 * R243_DEG);
-    for row in &tier0 {
-        for pr in row {
-            for u in pr {
-                for &c in u {
-                    flat_t.push(c as i64);
-                }
-            }
-        }
-    }
-    let g_t = decompose_scalars_into_ring71(&flat_t, s.b_t, s.d_t, s.rings_gt());
-    let mask_raw = sample_signed_162(rng, BRIDGE_MASK_MAX);
-    let g_m = decompose_scalars_into_ring71(&mask_raw, s.b_m, s.d_m, s.rings_gm());
-
-    let mut root_w_ntt = Vec::with_capacity(s.len_root_witness());
-    root_w_ntt.extend(par::map_range(g_t.len(), 32, |i| g_t[i].to_ntt()));
-    root_w_ntt.extend(par::map_range(g_m.len(), 32, |i| g_m[i].to_ntt()));
-    let root = AkitaCommitment(par::map_range(s.kappa_root, 1, |r| {
-        dot71(&params.inner.root_b_ntt[r], &root_w_ntt)
-    }));
+    let (_, root) = agg_tier0_root(params, &tier0);
 
     t.absorb(LABEL_AGG_PARAMS, &params.descriptor());
     t.absorb(LABEL_AGG_ROOT, &root.to_wire_bytes());
-    Ok(AggregatedClientCommitState { smudge_y, tier0, g_t, mask_raw, g_m, root, tier0_adds: total_adds })
-}
-
-/// [`commit_tier0_for_aggregation`] seeded from the OS CSPRNG.
-pub fn commit_tier0_for_aggregation_os(
-    params: &AggregatedLaBinius71Params,
-    table: &Bits<'_>,
-    t: &mut BinTranscript,
-) -> Result<AggregatedClientCommitState, LaBinius71Error> {
-    let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
-    commit_tier0_for_aggregation(params, table, &mut rng, t)
+    Ok(AggregatedClientCommitState { tier0, root, tier0_adds: total_adds })
 }
 
 /// Verifier/aggregator-side binding matching [`commit_tier0_for_aggregation`].
@@ -6392,9 +6562,9 @@ pub fn bind_tier0_for_aggregation(
     Ok(())
 }
 
-/// Client-side Tier-0 folded opening (`SLBA` v1): runs batch sumcheck + ring-switch + Tier-0
-/// smudged row-folding `z = sum c_i W_i + 2 * tilde_y`, consumes `commit` by value, and outputs a
-/// compact [`Tier0FoldedSubmission`] without running `OuterLab` or computing CRT quotients `h`.
+/// Client-side Tier-0 folded opening (`SLBA`): batch sumcheck + ring switch + row fold
+/// `z = sum_i c_i W_i`, then the exact parities `P = <z, beta_col>`. Consumes `commit` and
+/// outputs a [`Tier0FoldedSubmission`] without running `OuterLab` or computing CRT quotients.
 pub fn submit_tier0_folded_opening(
     params: &AggregatedLaBinius71Params,
     table: &Bits<'_>,
@@ -6453,16 +6623,15 @@ pub fn submit_tier0_folded_opening(
             .collect()
     });
 
-    let z_target_sq = s.b_z_sq.saturating_sub(s.b_z_sq * 3 / 20);
-    let mut best_fold: Option<(u8, Transcript, Vec<[i64; R243_DEG]>, u128)> = None;
+    // First nonce whose fold meets the verifier's bound (grinding accounted in `R243_CHAL_WEIGHT`).
+    let mut fold: Option<(u8, Transcript, Vec<[i64; R243_DEG]>)> = None;
+    let mut min_sq = u128::MAX;
     for cand_nonce in 0..CHAL71_MAX_TRIALS {
         let mut cand_tr = t.inner().clone();
         cand_tr.absorb(LABEL_AGG_ROW_FOLD_NONCE, &[cand_nonce]);
-        let cand_c: Vec<[i8; R243_DEG]> =
-            (0..s.m_rows).map(|i| sample_r243_chal(&mut cand_tr, i)).collect();
-        let c_ntt: Vec<[u16; R243_DEG]> = cand_c
-            .iter()
-            .map(|c| {
+        let c_ntt: Vec<[u16; R243_DEG]> = (0..s.m_rows)
+            .map(|i| {
+                let c = sample_r243_chal(&mut cand_tr, i);
                 let red: [u16; R243_DEG] = core::array::from_fn(|k| reduce_signed_mod_p(c[k] as i32, p0));
                 ntt162_forward(0, &red)
             })
@@ -6478,28 +6647,20 @@ pub fn submit_tier0_folded_opening(
             }
             let red: [u16; R243_DEG] = core::array::from_fn(|slot| (acc[slot] % p0_64) as u16);
             let coeff = ntt162_inverse(0, &red);
-            let sm = &commit.smudge_y[col];
-            core::array::from_fn(|k| center_mod_p(coeff[k], p0) as i64 + 2 * sm[k] as i64)
+            core::array::from_fn(|k| center_mod_p(coeff[k], p0) as i64)
         });
-        let z_sq: u128 = cand_z
-            .iter()
-            .flat_map(|p| p.iter())
-            .fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
-        if z_sq <= z_target_sq {
-            best_fold = Some((cand_nonce, cand_tr, cand_z, z_sq));
+        let z_sq = cand_z.iter().fold(0u128, |acc, p| acc.saturating_add(l2_sq_i64(p)));
+        if z_sq <= s.b_z_sq {
+            fold = Some((cand_nonce, cand_tr, cand_z));
             break;
         }
-        if best_fold.as_ref().is_none_or(|b| z_sq < b.3) {
-            best_fold = Some((cand_nonce, cand_tr, cand_z, z_sq));
-        }
+        min_sq = min_sq.min(z_sq);
     }
-    let (row_fold_nonce, chosen_tr, z_polys, z_sq) = best_fold.expect("CHAL71_MAX_TRIALS > 0");
-    if z_sq > s.b_z_sq {
-        return Err(LaBinius71Error::Proving(ProveError::FinalL2 { norm_sq: z_sq, bound_sq: s.b_z_sq }));
-    }
+    let Some((row_fold_nonce, chosen_tr, z_polys)) = fold else {
+        return Err(LaBinius71Error::Proving(ProveError::FinalL2 { norm_sq: min_sq, bound_sq: s.b_z_sq }));
+    };
     *t.inner_mut() = chosen_tr;
 
-    // Blinded parity `P' = <z, beta_col> + 2 * mask_raw` (even smudging `2 * smudge_y` cancels mod 2).
     let p_acc = par::fold_range(
         s.n_col,
         8,
@@ -6523,9 +6684,8 @@ pub fn submit_tier0_folded_opening(
         },
     );
     let p_z_fp = fp_ntt512_reduce_phi243(&p_acc);
-    let blinded_parity: [i64; R243_DEG] =
-        core::array::from_fn(|k| centered_fp(p_z_fp[k]) + 2 * commit.mask_raw[k]);
-    t.absorb(LABEL_AGG_PARITY, &pack_blinded_parity(&blinded_parity));
+    let parity: [i64; R243_DEG] = core::array::from_fn(|k| centered_fp(p_z_fp[k]));
+    t.absorb(LABEL_AGG_PARITY, &pack_signed_162(&parity, s.parity_bits));
 
     let mut flat_z = Vec::with_capacity(s.n_col * R243_DEG);
     for zp in &z_polys {
@@ -6539,14 +6699,11 @@ pub fn submit_tier0_folded_opening(
             batch,
             ring_switch,
             row_evals,
-            blinded_parity,
+            parity,
             row_fold_nonce,
         },
         z_packed,
         tier0: commit.tier0,
-        g_t: commit.g_t,
-        mask_raw: commit.mask_raw,
-        g_m: commit.g_m,
     })
 }
 
@@ -6602,38 +6759,194 @@ fn verify_tier0_client_transcript(
         .iter()
         .zip(&tr_client.row_evals)
         .fold(Gf162::ZERO, |acc, (c, &y)| acc.add(chal_to_gf162(c).mul(y)));
-    let max_abs_p = s.p_max_honest + 2 * BRIDGE_MASK_MAX;
-    for (k, &pk) in tr_client.blinded_parity.iter().enumerate() {
-        if pk < -max_abs_p || pk > max_abs_p {
+    for (k, &pk) in tr_client.parity.iter().enumerate() {
+        if pk < -s.p_max_honest || pk > s.p_max_honest {
             return Err(LaBinius71Error::ParityRange);
         }
         if ((pk & 1) as u64) != expected_parity.bit(k) {
             return Err(LaBinius71Error::ParityMismatch);
         }
     }
-    t.absorb(LABEL_AGG_PARITY, &pack_blinded_parity(&tr_client.blinded_parity));
+    t.absorb(LABEL_AGG_PARITY, &pack_signed_162(&tr_client.parity, s.parity_bits));
     let client_digest = t.inner_mut().challenge_bytes32();
     Ok(VerifiedClientTier0 { beta_col, c_rows, client_digest })
 }
 
+/// Aggregator-side witness checks of one submission whose public transcript verified: Tier-0
+/// shape and range, root `B * g_t`, `||z||_2^2 <= b_z_sq`, exact `<z, beta_col> = P`, and exact CRT
+/// divisibility. Returns the client's slice `z || g_t || g_h`.
+fn check_tier0_submission_witness(
+    params: &AggregatedLaBinius71Params,
+    sub: &Tier0FoldedSubmission,
+    vc: &VerifiedClientTier0,
+) -> Result<Vec<Ring71Coeff>, LaBinius71Error> {
+    let s = &params.shape;
+    let f_by_col = &params.inner.tier0_f_by_col;
+    let tier0_ok = sub.tier0.len() == s.m_rows
+        && sub.tier0.iter().all(|row| {
+            row.len() == R243_NUM_PRIMES
+                && row.iter().zip(R243_PRIMES).all(|(pr, p)| {
+                    let half = (p as i16 - 1) / 2;
+                    pr.len() == s.kappa_0 && pr.iter().all(|u| u.iter().all(|&c| (-half..=half).contains(&c)))
+                })
+        });
+    if !tier0_ok {
+        return Err(LaBinius71Error::Shape);
+    }
+
+    let (g_t, root) = agg_tier0_root(params, &sub.tier0);
+    if root != sub.transcript.root {
+        return Err(LaBinius71Error::RootMismatch);
+    }
+
+    let flat_z = unpack_l2_witness(&sub.z_packed, s.n_col * R243_DEG).ok_or(LaBinius71Error::Shape)?;
+    let z_sq = l2_sq_i64(&flat_z);
+    if z_sq > s.b_z_sq {
+        return Err(LaBinius71Error::Proving(ProveError::FinalL2 { norm_sq: z_sq, bound_sq: s.b_z_sq }));
+    }
+
+    let z_ntt512: Vec<[Fp; NTT512_LEN]> = (0..s.n_col)
+        .map(|j| {
+            let fp_z: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_signed(flat_z[j * R243_DEG + k]));
+            fp_poly162_to_ntt512(&fp_z)
+        })
+        .collect();
+
+    let mut p_acc = [Fp::ZERO; NTT512_LEN];
+    for j in 0..s.n_col {
+        let bj: [Fp; R243_DEG] =
+            core::array::from_fn(|k| if vc.beta_col[j].bit(k) != 0 { Fp::ONE } else { Fp::ZERO });
+        let bj_ntt = fp_poly162_to_ntt512(&bj);
+        let zj = &z_ntt512[j];
+        for slot in 0..NTT512_LEN {
+            p_acc[slot] += bj_ntt[slot] * zj[slot];
+        }
+    }
+    let p_z_fp = fp_ntt512_reduce_phi243(&p_acc);
+    if (0..R243_DEG).any(|k| centered_fp(p_z_fp[k]) != sub.transcript.parity[k]) {
+        return Err(LaBinius71Error::ParityMismatch);
+    }
+
+    // Exact CRT quotients `h^{(r)} = (F^{(r)} z - sum_i c_i t_i^{(r)}) / p_r`.
+    let c_ntt512: Vec<[Fp; NTT512_LEN]> = (0..s.m_rows)
+        .map(|i| {
+            let cf: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(vc.c_rows[i][k] as i64));
+            fp_poly162_to_ntt512(&cf)
+        })
+        .collect();
+    let mut flat_h = Vec::with_capacity(R243_NUM_PRIMES * s.kappa_0 * R243_DEG);
+    for ru in 0..R243_NUM_PRIMES * s.kappa_0 {
+        let r = ru / s.kappa_0;
+        let u_k = ru % s.kappa_0;
+        let pr = R243_PRIMES[r] as i64;
+        let mut acc = [Fp::ZERO; NTT512_LEN];
+        for j in 0..s.n_col {
+            let f_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(f_by_col[j][ru][k] as i64));
+            let f_ntt = fp_poly162_to_ntt512(&f_fp);
+            let zj = &z_ntt512[j];
+            for slot in 0..NTT512_LEN {
+                acc[slot] += f_ntt[slot] * zj[slot];
+            }
+        }
+        for i in 0..s.m_rows {
+            let t_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(sub.tier0[i][r][u_k][k] as i64));
+            let t_ntt = fp_poly162_to_ntt512(&t_fp);
+            let ci = &c_ntt512[i];
+            for slot in 0..NTT512_LEN {
+                acc[slot] -= ci[slot] * t_ntt[slot];
+            }
+        }
+        let diff_fp = fp_ntt512_reduce_phi243(&acc);
+        for k in 0..R243_DEG {
+            let d = centered_fp(diff_fp[k]);
+            if d % pr != 0 {
+                return Err(LaBinius71Error::Tail(TailError::Shape));
+            }
+            flat_h.push(d / pr);
+        }
+    }
+    let g_h = decompose_scalars_into_ring71(&flat_h, s.b_h, s.d_h, s.rings_gh());
+
+    let mut slice = Vec::with_capacity(s.w1_single_len());
+    slice.extend(pack_signed_into_ring71(&flat_z, s.rings_z()));
+    slice.extend(g_t);
+    slice.extend(g_h);
+    debug_assert_eq!(slice.len(), s.w1_single_len());
+    Ok(slice)
+}
+
+/// One submission that passed every aggregator check.
+struct CheckedAggClient {
+    index: usize,
+    transcript: Tier0ClientTranscript,
+    verified: VerifiedClientTier0,
+    slice: Vec<Ring71Coeff>,
+}
+
+/// Check every one of the `batch_size` submissions; returns the passing clients (in batch order)
+/// and `(batch index, error)` for every failing one.
+#[allow(clippy::type_complexity)]
+fn check_agg_submissions(
+    params: &AggregatedLaBinius71Params,
+    submissions: Vec<Tier0FoldedSubmission>,
+    client_claims: &[&[Claim]],
+    client_transcripts: &mut [BinTranscript],
+) -> Result<(Vec<CheckedAggClient>, Vec<(usize, LaBinius71Error)>), LaBinius71Error> {
+    params.check()?;
+    let u_cnt = params.batch_size;
+    if submissions.len() != u_cnt || client_claims.len() != u_cnt || client_transcripts.len() != u_cnt {
+        return Err(LaBinius71Error::Shape);
+    }
+    let public: Vec<Result<VerifiedClientTier0, LaBinius71Error>> = (0..u_cnt)
+        .map(|u| {
+            verify_tier0_client_transcript(
+                params,
+                &submissions[u].transcript.root,
+                client_claims[u],
+                &submissions[u].transcript,
+                &mut client_transcripts[u],
+            )
+        })
+        .collect();
+    let slices: Vec<Result<Vec<Ring71Coeff>, LaBinius71Error>> = par::map_range(u_cnt, 1, |u| match &public[u] {
+        Ok(vc) => check_tier0_submission_witness(params, &submissions[u], vc),
+        Err(e) => Err(e.clone()),
+    });
+    let mut checked = Vec::with_capacity(u_cnt);
+    let mut rejected = Vec::new();
+    for (index, ((sub, vc), slice)) in submissions.into_iter().zip(public).zip(slices).enumerate() {
+        match (vc, slice) {
+            (Ok(verified), Ok(slice)) => {
+                checked.push(CheckedAggClient { index, transcript: sub.transcript, verified, slice })
+            }
+            (Err(e), _) | (_, Err(e)) => rejected.push((index, e)),
+        }
+    }
+    Ok((checked, rejected))
+}
+
 fn absorb_agg_batch_header(
     params: &AggregatedLaBinius71Params,
+    included: &[usize],
     clients: &[Tier0ClientTranscript],
     verified: &[VerifiedClientTier0],
+    plan: &OuterLabPlan,
     agg_tr: &mut Transcript,
 ) {
     agg_tr.absorb(LABEL_AGG_BATCH, &params.descriptor());
-    agg_tr.absorb(LABEL_AGG_BATCH, &(clients.len() as u64).to_le_bytes());
-    for (u, (c, v)) in clients.iter().zip(verified).enumerate() {
+    agg_tr.absorb(LABEL_AGG_SUBSET, &(params.batch_size as u64).to_le_bytes());
+    agg_tr.absorb(LABEL_AGG_SUBSET, &(included.len() as u64).to_le_bytes());
+    agg_tr.absorb(LABEL_AGG_SUBSET, &plan.transcript_bytes());
+    for ((&u, c), v) in included.iter().zip(clients).zip(verified) {
         agg_tr.absorb(LABEL_AGG_CLIENT, &(u as u64).to_le_bytes());
         agg_tr.absorb(LABEL_AGG_CLIENT, &c.root.to_wire_bytes());
         agg_tr.absorb(LABEL_AGG_CLIENT, &v.client_digest);
     }
 }
 
-/// Build `U` parallel `ExtraTrace` entries (one per client `u` at ring offset `u * w1_single_len`)
-/// checking all `U` CRT equations `F^{(r)} z^{(u)} - sum c_i^{(u)} t_i^{(u,r)} - 2 t_{tilde_y}^{(u,r)} = p_r h^{(u,r)}`
-/// AND all `U` blinded parity equations `<z^{(u)}, beta_col^{(u)}> + 2 m^{(u)} = P'^{(u)}` in round 0.
+/// Build one `ExtraTrace` per included client (slot `pos` at ring offset `pos * w1_single_len`)
+/// checking its CRT equations `F^{(r)} z - sum_i c_i t_i^{(r)} = p_r h^{(r)}` AND its parity
+/// equation `<z, beta_col> = P` in round 0.
 fn build_agg_round0_extra_traces(
     params: &AggregatedLaBinius71Params,
     clients: &[Tier0ClientTranscript],
@@ -6641,7 +6954,7 @@ fn build_agg_round0_extra_traces(
     tr: &mut Transcript,
 ) -> Vec<ExtraTrace> {
     let s = &params.shape;
-    let u_cnt = s.batch_size;
+    let k_cnt = clients.len();
     let m_rows = s.m_rows;
     let n_col = s.n_col;
     let kappa_0 = s.kappa_0;
@@ -6665,12 +6978,11 @@ fn build_agg_round0_extra_traces(
     }
 
     let radix_t: Vec<Fp> = (0..s.d_t).map(|d| Fp::new(1u64 << (s.b_t as usize * d))).collect();
-    let radix_m: Vec<Fp> = (0..s.d_m).map(|d| Fp::new(1u64 << (s.b_m as usize * d))).collect();
     let radix_h: Vec<Fp> = (0..s.d_h).map(|d| Fp::new(1u64 << (s.b_h as usize * d))).collect();
 
     let mut theta_pows = [[Fp::ZERO; R243_DEG]; JL_COPIES];
     let mut psi_scaled: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| vec![Fp::ZERO; total_ru]);
-    let mut chi_pows: Vec<[Fp; JL_COPIES]> = vec![[Fp::ONE; JL_COPIES]; u_cnt];
+    let mut chi_pows: Vec<[Fp; JL_COPIES]> = vec![[Fp::ONE; JL_COPIES]; k_cnt];
     for t in 0..JL_COPIES {
         let mut pw = Fp::ONE;
         for k in 0..R243_DEG {
@@ -6689,7 +7001,7 @@ fn build_agg_round0_extra_traces(
         }
     }
 
-    // Shared `F`-side `z` adjoint weights computed ONCE across all `U` clients (`U`x speedup!).
+    // Shared `F`-side `z` adjoint weights, computed once for all clients.
     const BIAS: i32 = 16_384;
     let fp_bias = Fp::new(BIAS as u64);
     let psi_bias_sub: [Fp; JL_COPIES] = core::array::from_fn(|t| {
@@ -6713,21 +7025,10 @@ fn build_agg_round0_extra_traces(
         })
     });
 
-    // Precompute shared base `g_m` and `g_h` scalar vectors (client `u` scales by `chi[t]^u`).
-    let base_gm_len = s.gm_scalars();
+    // Shared base `g_h` scalar weights (client slot `pos` scales by `chi[t]^pos`).
     let base_gh_len = s.gh_scalars();
-    let mut base_gm: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| Vec::with_capacity(base_gm_len));
     let mut base_gh: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| Vec::with_capacity(base_gh_len));
-    let mut two_theta_pows = [[Fp::ZERO; R243_DEG]; JL_COPIES];
     for t in 0..JL_COPIES {
-        let two_s2 = sigma2[t] * Fp::TWO;
-        for k in 0..R243_DEG {
-            two_theta_pows[t][k] = Fp::TWO * theta_pows[t][k];
-            let w2 = two_s2 * theta_pows[t][k];
-            for &rd in &radix_m {
-                base_gm[t].push(w2 * rd);
-            }
-        }
         for r in 0..R243_NUM_PRIMES {
             let fp_pr = Fp::new(R243_PRIMES[r] as u64);
             for u_k in 0..kappa_0 {
@@ -6745,20 +7046,19 @@ fn build_agg_round0_extra_traces(
     let single_coeffs = s.w1_single_len() * DEG71;
     let base_z = 0usize;
     let base_gt = s.rings_z() * DEG71;
-    let base_gm_off = (s.rings_z() + s.rings_gt()) * DEG71;
-    let base_gh_off = (s.rings_z() + s.rings_gt() + s.rings_gm()) * DEG71;
+    let base_gh_off = (s.rings_z() + s.rings_gt()) * DEG71;
     let d_t = s.d_t;
 
-    par::map_range(u_cnt, 1, |u| {
-        let vc = &verified[u];
-        let cl = &clients[u];
-        let cu = chi_pows[u];
+    par::map_range(k_cnt, 1, |pos| {
+        let vc = &verified[pos];
+        let cl = &clients[pos];
+        let cu = chi_pows[pos];
 
         let mut targets = [Fp::ZERO; JL_COPIES];
         for t in 0..JL_COPIES {
             let mut tgt = Fp::ZERO;
             for k in 0..R243_DEG {
-                tgt += theta_pows[t][k] * fp_from_signed(cl.blinded_parity[k]);
+                tgt += theta_pows[t][k] * fp_from_signed(cl.parity[k]);
             }
             targets[t] = tgt * sigma2[t] * cu[t];
         }
@@ -6776,7 +7076,7 @@ fn build_agg_round0_extra_traces(
             let scale_u = cu[t];
             let s2_u = sigma2[t] * scale_u;
 
-            // `z^{(u)}` weights: `chi_u * (base_f_z + sigma2 * beta_col_adjoint)`
+            // `z` weights: `chi^pos * (base_f_z + sigma2 * beta_col_adjoint)`.
             for j in 0..n_col {
                 let bj = vc.beta_col[j];
                 let b_fp: [Fp; R243_DEG] = core::array::from_fn(|k| if bj.bit(k) != 0 { s2_u } else { Fp::ZERO });
@@ -6788,7 +7088,7 @@ fn build_agg_round0_extra_traces(
                 }
             }
 
-            // `g_t^{(u)}` weights: `m_rows` data rows with `-c_i` + 1 smudging row with `-2`.
+            // `g_t` weights: `-c_i` on data row `i`.
             let neg_psi_rd: Vec<(u64, u64)> = (0..total_ru)
                 .flat_map(|ru| {
                     let np = -(psi_scaled[t][ru] * scale_u);
@@ -6812,29 +7112,14 @@ fn build_agg_round0_extra_traces(
                     }
                 }
             }
-            // Row `m_rows` (`t_{tilde_y}`): multiplier `-2` -> adjoint `2 * theta^k`.
-            for ru in 0..total_ru {
-                let npr = &neg_psi_rd[ru * d_t..(ru + 1) * d_t];
-                for &ct_k in &two_theta_pows[t] {
-                    let cv = ct_k.value();
-                    for &(w, w_sh) in npr {
-                        dst[idx_gt] = Fp::from_canonical(shoup_mul_exact(cv, w, w_sh)).unwrap();
-                        idx_gt += 1;
-                    }
-                }
-            }
             debug_assert_eq!(idx_gt - base_gt, s.gt_scalars());
 
-            // `g_m^{(u)}` and `g_h^{(u)}` weights: scaled by `chi_u`.
-            for (k, &v) in base_gm[t].iter().enumerate() {
-                dst[base_gm_off + k] = scale_u * v;
-            }
             for (k, &v) in base_gh[t].iter().enumerate() {
                 dst[base_gh_off + k] = scale_u * v;
             }
         }
 
-        ExtraTrace { offset_rings: u * s.w1_single_len(), weights, targets }
+        ExtraTrace { offset_rings: pos * s.w1_single_len(), weights, targets }
     })
 }
 
@@ -6850,14 +7135,14 @@ fn build_agg_round0_aggregated_lane(
 ) -> (Vec<Ring71Ntt>, Ring71Coeff) {
     let s = &params.shape;
     let single_len = s.w1_single_len();
-    let agg_len = s.w1_agg_len();
+    let agg_len = clients.len() * single_len;
     let off_root = s.rings_z();
     let len_root = s.len_root_witness();
     let b_ntt = &params.inner.root_b_ntt;
 
     let mut cur = *alpha;
     let mut rhs_acc = Ring71Acc::ZERO;
-    let mut w_root = Vec::with_capacity(s.batch_size * s.kappa_root);
+    let mut w_root = Vec::with_capacity(clients.len() * s.kappa_root);
     for c in clients {
         for r in 0..s.kappa_root {
             let w = cur;
@@ -6904,166 +7189,27 @@ fn build_agg_round0_aggregated_lane(
     (lane, rhs)
 }
 
-/// Aggregate `U = params.batch_size` client [`Tier0FoldedSubmission`]s into ONE shared
-/// [`AggregatedLaBinius71Proof`] (`SLBA` v1).
-///
-/// Grief-repellent: validates every client's Tier-0 transcript, root binding, smudged `z` norm,
-/// parity relation, and exact CRT divisibility mod `p_0, p_1, p_2` BEFORE running `OuterLab`.
-pub fn aggregate_labinius71_into_single_outer_lab(
+/// Prove ONE shared `OuterLab` over the checked clients (in batch order).
+fn prove_agg_clients(
     params: &AggregatedLaBinius71Params,
-    submissions: Vec<Tier0FoldedSubmission>,
-    client_claims: &[&[Claim]],
-    client_transcripts: &mut [BinTranscript],
+    checked: Vec<CheckedAggClient>,
     agg_transcript: &mut Transcript,
 ) -> Result<AggregatedLaBinius71Proof, LaBinius71Error> {
-    params.check()?;
-    let s = &params.shape;
-    if submissions.len() != s.batch_size
-        || client_claims.len() != s.batch_size
-        || client_transcripts.len() != s.batch_size
-    {
-        return Err(LaBinius71Error::Shape);
+    let lab = params.lab_for(checked.len())?;
+    let mut included = Vec::with_capacity(checked.len());
+    let mut clients = Vec::with_capacity(checked.len());
+    let mut verified = Vec::with_capacity(checked.len());
+    let mut w_agg = Vec::with_capacity(checked.len() * params.shape.w1_single_len());
+    for c in checked {
+        included.push(c.index);
+        clients.push(c.transcript);
+        verified.push(c.verified);
+        w_agg.extend(c.slice);
     }
+    absorb_agg_batch_header(params, &included, &clients, &verified, &lab.plan, agg_transcript);
 
-    // 1. Replay and verify every client's Tier-0 transcript (claims, batch, ring-switch, rows, parity).
-    let mut verified = Vec::with_capacity(s.batch_size);
-    for u in 0..s.batch_size {
-        let vc = verify_tier0_client_transcript(
-            params,
-            &submissions[u].transcript.root,
-            client_claims[u],
-            &submissions[u].transcript,
-            &mut client_transcripts[u],
-        )?;
-        verified.push(vc);
-    }
-
-    // 2. Validate every client's `root`, `z`, parity, and exact CRT quotients `h^{(u)}` in parallel.
-    let f_by_col = &params.inner.tier0_f_by_col;
-    let b_ntt = &params.inner.root_b_ntt;
-    let slices_res: Vec<Result<Vec<Ring71Coeff>, LaBinius71Error>> = par::map_range(s.batch_size, 1, |u| {
-        let sub = &submissions[u];
-        let vc = &verified[u];
-        if sub.tier0.len() != s.m_rows_total()
-            || sub.g_t.len() != s.rings_gt()
-            || sub.g_m.len() != s.rings_gm()
-        {
-            return Err(LaBinius71Error::Shape);
-        }
-
-        // Verify Tier-1 root binding `B * (g_t || g_m) == root`.
-        let mut root_w_ntt = Vec::with_capacity(s.len_root_witness());
-        for g in &sub.g_t {
-            root_w_ntt.push(g.to_ntt());
-        }
-        for g in &sub.g_m {
-            root_w_ntt.push(g.to_ntt());
-        }
-        let recomputed_root = AkitaCommitment((0..s.kappa_root).map(|r| dot71(&b_ntt[r], &root_w_ntt)).collect());
-        if recomputed_root != sub.transcript.root {
-            return Err(LaBinius71Error::RootMismatch);
-        }
-
-        // Unpack `z^{(u)}` and check `||z^{(u)}||_2^2 <= b_z_sq`.
-        let flat_z = unpack_l2_witness(&sub.z_packed, s.n_col * R243_DEG).ok_or(LaBinius71Error::Shape)?;
-        let z_sq: u128 = flat_z
-            .iter()
-            .fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
-        if z_sq > s.b_z_sq {
-            return Err(LaBinius71Error::Proving(ProveError::FinalL2 { norm_sq: z_sq, bound_sq: s.b_z_sq }));
-        }
-
-        let z_ntt512: Vec<[Fp; NTT512_LEN]> = (0..s.n_col)
-            .map(|j| {
-                let fp_z: [Fp; R243_DEG] =
-                    core::array::from_fn(|k| fp_from_signed(flat_z[j * R243_DEG + k]));
-                fp_poly162_to_ntt512(&fp_z)
-            })
-            .collect();
-
-        // Verify exact blinded parity `<z, beta_col> + 2 * mask_raw == blinded_parity`.
-        let mut p_acc = [Fp::ZERO; NTT512_LEN];
-        for j in 0..s.n_col {
-            let bj: [Fp; R243_DEG] =
-                core::array::from_fn(|k| if vc.beta_col[j].bit(k) != 0 { Fp::ONE } else { Fp::ZERO });
-            let bj_ntt = fp_poly162_to_ntt512(&bj);
-            let zj = &z_ntt512[j];
-            for slot in 0..NTT512_LEN {
-                p_acc[slot] += bj_ntt[slot] * zj[slot];
-            }
-        }
-        let p_z_fp = fp_ntt512_reduce_phi243(&p_acc);
-        for k in 0..R243_DEG {
-            if centered_fp(p_z_fp[k]) + 2 * sub.mask_raw[k] != sub.transcript.blinded_parity[k] {
-                return Err(LaBinius71Error::ParityMismatch);
-            }
-        }
-
-        // Compute exact CRT quotients `h^{(u, r)} = (F^{(r)} z - sum c_i t_i - 2 t_{tilde_y}) / p_r`.
-        let c_ntt512: Vec<[Fp; NTT512_LEN]> = (0..s.m_rows)
-            .map(|i| {
-                let cf: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(vc.c_rows[i][k] as i64));
-                fp_poly162_to_ntt512(&cf)
-            })
-            .collect();
-
-        let mut flat_h = Vec::with_capacity(R243_NUM_PRIMES * s.kappa_0 * R243_DEG);
-        for ru in 0..R243_NUM_PRIMES * s.kappa_0 {
-            let r = ru / s.kappa_0;
-            let u_k = ru % s.kappa_0;
-            let pr = R243_PRIMES[r] as i64;
-            let mut acc = [Fp::ZERO; NTT512_LEN];
-            for j in 0..s.n_col {
-                let f_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(f_by_col[j][ru][k] as i64));
-                let f_ntt = fp_poly162_to_ntt512(&f_fp);
-                let zj = &z_ntt512[j];
-                for slot in 0..NTT512_LEN {
-                    acc[slot] += f_ntt[slot] * zj[slot];
-                }
-            }
-            for i in 0..s.m_rows {
-                let t_fp: [Fp; R243_DEG] = core::array::from_fn(|k| fp_from_small(sub.tier0[i][r][u_k][k] as i64));
-                let t_ntt = fp_poly162_to_ntt512(&t_fp);
-                let ci = &c_ntt512[i];
-                for slot in 0..NTT512_LEN {
-                    acc[slot] -= ci[slot] * t_ntt[slot];
-                }
-            }
-            // Subtract `2 * t_{tilde_y}` directly in polynomial coefficient space after inverse NTT.
-            let diff_fp = fp_ntt512_reduce_phi243(&acc);
-            let t_sm = &sub.tier0[s.m_rows][r][u_k];
-            for k in 0..R243_DEG {
-                let d = centered_fp(diff_fp[k]) - 2 * t_sm[k] as i64;
-                if d % pr != 0 {
-                    return Err(LaBinius71Error::Tail(TailError::Shape));
-                }
-                flat_h.push(d / pr);
-            }
-        }
-        let g_h = decompose_scalars_into_ring71(&flat_h, s.b_h, s.d_h, s.rings_gh());
-        let z_rings = pack_signed_into_ring71(&flat_z, s.rings_z());
-
-        let mut slice = Vec::with_capacity(s.w1_single_len());
-        slice.extend(z_rings);
-        slice.extend_from_slice(&sub.g_t);
-        slice.extend_from_slice(&sub.g_m);
-        slice.extend(g_h);
-        debug_assert_eq!(slice.len(), s.w1_single_len());
-        Ok(slice)
-    });
-
-    let mut w_agg = Vec::with_capacity(s.w1_agg_len());
-    for res in slices_res {
-        w_agg.extend(res?);
-    }
-    debug_assert_eq!(w_agg.len(), s.w1_agg_len());
-
-    let clients: Vec<Tier0ClientTranscript> = submissions.into_iter().map(|sub| sub.transcript).collect();
-    absorb_agg_batch_header(params, &clients, &verified, agg_transcript);
-
-    // 3. Prove ONE shared `OuterLabProof` binding all `U` roots + all `U` CRT & parity equations.
-    let plan = &params.inner.lab_plan;
-    let crs = &params.inner.lab_crs;
+    let plan = &lab.plan;
+    let crs = &lab.crs;
     let committed = commit_round0(crs, plan, agg_transcript, w_agg);
     let (jl0, ws0) = prove_round0_jl(plan, agg_transcript, &committed, |tr_inner| {
         build_agg_round0_extra_traces(params, &clients, &verified, tr_inner)
@@ -7073,55 +7219,96 @@ pub fn aggregate_labinius71_into_single_outer_lab(
     let gammas0: [[Fp; 3]; JL_COPIES] =
         core::array::from_fn(|copy| sample_deg2_71(agg_transcript, b"labinius71-agg/jl_gamma", &[copy as u8]));
     let padded_len = plan.rounds[0].arity * plan.rounds[0].bw;
-    let (lane0, rhs0) = build_agg_round0_aggregated_lane(
-        params,
-        &clients,
-        &alpha0,
-        &gammas0,
-        &ws0,
-        &jl0.trace_elems,
-        padded_len,
-    );
+    let (lane0, rhs0) =
+        build_agg_round0_aggregated_lane(params, &clients, &alpha0, &gammas0, &ws0, &jl0.trace_elems, padded_len);
     let outer_lab = prove_after_round0_jl(crs, plan, agg_transcript, committed, jl0, lane0, rhs0)?;
-    Ok(AggregatedLaBinius71Proof { clients, outer_lab })
+    Ok(AggregatedLaBinius71Proof { included, clients, outer_lab })
 }
 
-/// Verify an [`AggregatedLaBinius71Proof`] (`SLBA` v1) covering all `U = params.batch_size`
-/// client commitments and claim lists via ONE shared `OuterLabProof` verification.
-pub fn verify_aggregated_labinius71(
+/// Aggregate all `U = params.batch_size` client [`Tier0FoldedSubmission`]s into ONE shared
+/// [`AggregatedLaBinius71Proof`] (`SLBA`).
+///
+/// Checks every submission's public transcript, Tier-0 root, `z` norm, parity and exact CRT
+/// divisibility before any `OuterLab` work. If any client fails, returns
+/// [`LaBinius71Error::Client`] naming the first failing batch index; use
+/// [`aggregate_valid_subset`] to drop failing clients instead.
+pub fn aggregate_labinius71_into_single_outer_lab(
+    params: &AggregatedLaBinius71Params,
+    submissions: Vec<Tier0FoldedSubmission>,
+    client_claims: &[&[Claim]],
+    client_transcripts: &mut [BinTranscript],
+    agg_transcript: &mut Transcript,
+) -> Result<AggregatedLaBinius71Proof, LaBinius71Error> {
+    let (checked, rejected) = check_agg_submissions(params, submissions, client_claims, client_transcripts)?;
+    if let Some((index, err)) = rejected.into_iter().next() {
+        return Err(LaBinius71Error::Client { index, err: Box::new(err) });
+    }
+    prove_agg_clients(params, checked, agg_transcript)
+}
+
+/// Check all `U = params.batch_size` submissions, drop the failing ones, and aggregate the
+/// remaining `k >= 1` clients into ONE shared proof whose `included` lists their batch indices.
+///
+/// Returns the proof and `(batch index, error)` for every dropped client. If every client fails,
+/// returns [`LaBinius71Error::Client`] for the first one.
+#[allow(clippy::type_complexity)]
+pub fn aggregate_valid_subset(
+    params: &AggregatedLaBinius71Params,
+    submissions: Vec<Tier0FoldedSubmission>,
+    client_claims: &[&[Claim]],
+    client_transcripts: &mut [BinTranscript],
+    agg_transcript: &mut Transcript,
+) -> Result<(AggregatedLaBinius71Proof, Vec<(usize, LaBinius71Error)>), LaBinius71Error> {
+    let (checked, rejected) = check_agg_submissions(params, submissions, client_claims, client_transcripts)?;
+    if checked.is_empty() {
+        let (index, err) = rejected.into_iter().next().ok_or(LaBinius71Error::Shape)?;
+        return Err(LaBinius71Error::Client { index, err: Box::new(err) });
+    }
+    let proof = prove_agg_clients(params, checked, agg_transcript)?;
+    Ok((proof, rejected))
+}
+
+/// Verify an [`AggregatedLaBinius71Proof`] covering the subset `proof.included` of the batch.
+/// `expected_roots`, `client_claims` and `client_transcripts` are indexed by batch position (length
+/// `batch_size`); only the included entries are read. A failing client transcript is reported as
+/// [`LaBinius71Error::Client`] with its batch index. Returns the verified batch indices.
+pub fn verify_aggregated_labinius71_subset(
     params: &AggregatedLaBinius71Params,
     expected_roots: &[AkitaCommitment],
     client_claims: &[&[Claim]],
     proof: &AggregatedLaBinius71Proof,
     client_transcripts: &mut [BinTranscript],
     agg_transcript: &mut Transcript,
-) -> Result<(), LaBinius71Error> {
+) -> Result<Vec<usize>, LaBinius71Error> {
     params.check()?;
-    let s = &params.shape;
-    if expected_roots.len() != s.batch_size
-        || client_claims.len() != s.batch_size
-        || proof.clients.len() != s.batch_size
-        || client_transcripts.len() != s.batch_size
+    let u_cnt = params.batch_size;
+    if expected_roots.len() != u_cnt
+        || client_claims.len() != u_cnt
+        || client_transcripts.len() != u_cnt
+        || proof.clients.len() != proof.included.len()
+        || !agg_included_is_valid(params, &proof.included)
     {
         return Err(LaBinius71Error::Shape);
     }
+    let lab = params.lab_for(proof.included.len())?;
 
-    let mut verified = Vec::with_capacity(s.batch_size);
-    for u in 0..s.batch_size {
+    let mut verified = Vec::with_capacity(proof.included.len());
+    for (&u, client) in proof.included.iter().zip(&proof.clients) {
         let vc = verify_tier0_client_transcript(
             params,
             &expected_roots[u],
             client_claims[u],
-            &proof.clients[u],
+            client,
             &mut client_transcripts[u],
-        )?;
+        )
+        .map_err(|err| LaBinius71Error::Client { index: u, err: Box::new(err) })?;
         verified.push(vc);
     }
 
-    absorb_agg_batch_header(params, &proof.clients, &verified, agg_transcript);
+    absorb_agg_batch_header(params, &proof.included, &proof.clients, &verified, &lab.plan, agg_transcript);
 
-    let plan = &params.inner.lab_plan;
-    let crs = &params.inner.lab_crs;
+    let plan = &lab.plan;
+    let crs = &lab.crs;
     absorb_round0_commit(plan, agg_transcript, &proof.outer_lab)?;
     let ws0 = verify_round0_jl(plan, agg_transcript, &proof.outer_lab.rounds[0].jl, |tr_inner| {
         build_agg_round0_extra_traces(params, &proof.clients, &verified, tr_inner)
@@ -7141,6 +7328,24 @@ pub fn verify_aggregated_labinius71(
         padded_len,
     );
     verify_after_round0_jl(crs, plan, agg_transcript, lane0, rhs0, &proof.outer_lab)?;
+    Ok(proof.included.clone())
+}
+
+/// Verify an [`AggregatedLaBinius71Proof`] that covers the FULL batch (`included = 0..batch_size`).
+/// Subset proofs are rejected with [`LaBinius71Error::Shape`]; use
+/// [`verify_aggregated_labinius71_subset`] to accept them.
+pub fn verify_aggregated_labinius71(
+    params: &AggregatedLaBinius71Params,
+    expected_roots: &[AkitaCommitment],
+    client_claims: &[&[Claim]],
+    proof: &AggregatedLaBinius71Proof,
+    client_transcripts: &mut [BinTranscript],
+    agg_transcript: &mut Transcript,
+) -> Result<(), LaBinius71Error> {
+    if proof.included.len() != params.batch_size {
+        return Err(LaBinius71Error::Shape);
+    }
+    verify_aggregated_labinius71_subset(params, expected_roots, client_claims, proof, client_transcripts, agg_transcript)?;
     Ok(())
 }
 
@@ -7443,6 +7648,76 @@ mod tests {
             mpb.bind(r);
         }
         assert_eq!(claim_b, rho_b * gb.value(&rb));
+    }
+
+    #[test]
+    fn slbz_shapes_meet_module_lwe_hiding_and_parity_rejection_bounds() {
+        use dsig_lattice_pcs::mlwe_hiding::{mlwe_core_svp_beta, mlwe_hiding_min_blocksize};
+        for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
+            let thr = mlwe_hiding_min_blocksize(tier);
+            for nv in MIN_BIT_VARS..=MAX_BIT_VARS {
+                let Some(zk) = SlabLaBinius71ZkShape::with_tier(nv, tier) else { continue };
+                let half_bt = 1u64 << (zk.b_t - 1);
+                let beta = mlwe_core_svp_beta(zk.kappa_root, zk.num_blinders, half_bt, 2000);
+                assert!(beta >= thr, "nv={nv} {tier:?}: hiding blocksize {beta} < {thr}");
+                let (cl, qu) = (0.292 * beta as f64, 0.257 * beta as f64);
+                match tier {
+                    SecurityTier::Everyday80 => assert!(cl >= 90.0 && qu >= 80.0),
+                    SecurityTier::Standard128 => assert!(cl >= 140.0 && qu >= 128.0),
+                }
+                // The retired `2 * kappa_root` sizing is LLL-class.
+                assert!(mlwe_core_svp_beta(zk.kappa_root, 2 * zk.kappa_root, half_bt, thr) < 100);
+                // Parity-mask rejection: abort probability `<= 2^-12`, accepted range fits the wire width.
+                let m = zk.parity_mask_max as f64;
+                assert!(162.0 * (zk.p_max_honest as f64 + 1.0) / (2.0 * m + 1.0) <= 2f64.powi(-12));
+                assert!(zk.parity_accept_max() > 0);
+                assert!(zk.parity_accept_max() < (1i64 << (zk.parity_bits - 1)));
+            }
+        }
+    }
+
+    #[test]
+    fn standard128_slb1_slbz_union_bound_below_2_minus_128() {
+        use dsig_lattice_pcs::ring71::{
+            OUTER_LAB_ROUNDS_MAX, SLB_BIT_VARS_MAX, SLB_KAPPA0_MAX, SlbSoundnessConfig, slb_soundness_terms,
+            SOUNDNESS_BUDGET_UNITS_128,
+        };
+        let tier = SecurityTier::Standard128;
+        for nv in MIN_BIT_VARS..=MAX_BIT_VARS {
+            for zk in [false, true] {
+                let (kappa_0, w1_len, w1_bound_sq) = if zk {
+                    let Some(s) = SlabLaBinius71ZkShape::with_tier(nv, tier) else { continue };
+                    (s.kappa_0, s.w1_len(), s.w1_bound_sq)
+                } else {
+                    let Some(s) = SlabLaBinius71Shape::with_tier(nv, tier) else { continue };
+                    (s.kappa_0, s.w1_len(), s.w1_bound_sq)
+                };
+                let plan = OuterLabPlan::build_for_tier(w1_len, w1_bound_sq, tier).unwrap();
+                let cfg = SlbSoundnessConfig { outer_rounds: plan.rounds.len(), bit_vars: nv, kappa_0, zk };
+                assert!(cfg.outer_rounds <= OUTER_LAB_ROUNDS_MAX, "nv={nv} zk={zk}: {cfg:?}");
+                assert!(cfg.bit_vars <= SLB_BIT_VARS_MAX && cfg.kappa_0 <= SLB_KAPPA0_MAX, "nv={nv} zk={zk}: {cfg:?}");
+                let terms = slb_soundness_terms(tier, cfg);
+                assert!(terms.total() < SOUNDNESS_BUDGET_UNITS_128, "nv={nv} zk={zk}: {terms:?}");
+                if (16..=20).contains(&nv) {
+                    // Second-projection overhead: `256` rows at the estimator's projection width.
+                    let extra_jl: usize = plan
+                        .rounds
+                        .iter()
+                        .map(|rp| {
+                            let p_max_sq = rp.in_bound_sq.saturating_mul(256);
+                            let p_bits = (128 - (p_max_sq - 1).leading_zeros()).div_ceil(2) as usize + 1;
+                            (256 * p_bits).div_ceil(8)
+                        })
+                        .sum();
+                    eprintln!(
+                        "nv={nv} zk={zk} rounds={} kappa_0={kappa_0} est_outer_lab_bytes={} second_jl_bytes~{extra_jl} total_units={}",
+                        plan.rounds.len(),
+                        estimate_outer_lab_bytes(&plan),
+                        terms.total()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

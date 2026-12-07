@@ -23,6 +23,11 @@ roots appear.
   the norm `tail.rs`'s `sis_bound_sq` charges; the challenge enters only through `||x||_1`.
 * `fold_residual_pow_bound`: the same with the powers computed by `cpow`, `L_b = L^(k_b)`.
 
+`standard128_slb_union_bound` checks, in exact natural-number arithmetic, that the sum of every
+`Standard128` soundness-error term of an `SLB1` / `SLBZ` opening is below `2^-128`; the per-term
+bounds it adds up (Schwartz-Zippel degrees, set sizes, the JL lemma's `2^-128`) are stated there and
+derived in the Rust doc of `ring71::slb_soundness_terms`, not mechanized here.
+
 What this does not prove: the modular JL lemma (cited: [BS23, Lemma 2.2], from [GHL21]); the
 extractor's rewinding; and the rounds before the tail, which keep the shipped protocol's
 Vandermonde-relaxed extraction (every tail fold, the first included, has a projected input). For
@@ -704,16 +709,74 @@ def chalSet30_11Card : Nat := chooseNat 70 30 * chooseNat 40 11 * 2 ^ 41
 /-- **`Standard128` `Ring71` challenge-set soundness & operator-norm ceiling (`M2`).**
 - `||c||_1 = 30 + 2 * 11 = 52`, `||c||_2^2 = 30 + 4 * 11 = 74`, `70 * 74 = 5180 <= 72^2`,
   giving proven `Phi_71` power-basis operator-norm ceiling `CHAL71_STD128_OP2_CEIL = 52 + 72 = 124`.
-- With `CHAL71_MAX_TRIALS = 64` grinding trials per fold:
-  - per-round degree-2 error satisfies `64 * 2 * 2^130 < |C_{30, 11}|` (`< 2^-130 < 2^-128`);
-  - even the 5-fold union bound (1 degree-1 row fold + 4 degree-2 `OuterLab` rounds,
-    `64 + 4 * 128 = 576`) satisfies `576 * 2^128 < |C_{30, 11}|` (`< 2^-128.5`). -/
+- With `CHAL71_STD128_MAX_TRIALS = 32` grinding trials per fold, one round's degree-2 error
+  `2 * 32 / |C_{30, 11}|` is below `2^-131`. The sum over all rounds together with every other
+  soundness term is `standard128_slb_union_bound`. -/
 theorem standard128_chal30_11_soundness_and_op2 :
     (30 + 2 * 11 = 52 ∧ 30 + 4 * 11 = 74 ∧ 70 * 74 ≤ 72 * 72 ∧ 52 + 72 = 124) ∧
-    (64 * 2 * 2 ^ 130 < chalSet30_11Card) ∧
-    ((64 + 4 * 64 * 2) * 2 ^ 128 < chalSet30_11Card) := by
+    (32 * 2 * 2 ^ 131 < chalSet30_11Card) := by
   unfold chalSet30_11Card
   rw [chooseNat_70_30, chooseNat_40_11]
+  decide
+
+private theorem chooseNat_162_46 :
+    chooseNat 162 46 = 65_861_204_304_078_999_596_003_272_585_035_025_125_600 := by
+  apply Nat.eq_of_mul_eq_mul_left (show 0 < factNat 46 by decide)
+  rw [factNat_mul_chooseNat]
+  decide
+
+/-- Exact cardinality of the Tier-0 row-fold challenge set `C_243` (weight-46 balanced elements of
+`R_243`, indexed by their support), matching `labinius71::R243_CHAL_WEIGHT = 46`. -/
+def chalSet243Card : Nat := chooseNat 162 46
+
+/-- The `Ring71` base field prime `p = 2^61 - 1`. -/
+def ring71Prime : Nat := 2 ^ 61 - 1
+
+/-- Exact sum of fractions `sum num_i / den_i`, as `(numerator, denominator)`. -/
+def fracSum : List (Nat × Nat) → Nat × Nat
+  | [] => (0, 1)
+  | (a, b) :: t => ((fracSum t).1 * b + a * (fracSum t).2, (fracSum t).2 * b)
+
+/-- Every soundness-error term of an `SLB1` / `SLBZ` opening at `Standard128`, as `num / den`, for
+`k` `OuterLab` rounds, `T` fold trials per round, Tier-0 rank `kappa0` and hypercube dimension `n`
+(the derivation of each term is the doc of `ring71::slb_soundness_terms`):
+1. Tier-0 row fold, `64` accepted nonces over `C_243`: `64 / C(162, 46)`.
+2. `SLBZ` combination challenges `kappa_1, mu_1, mu_2` (degree `<= 320`, drawn after the same
+   nonce): `64 * 320 / 2^162`.
+3. `OuterLab` degree-2 folds: `k * 2 * T / |C_{30, 11}|`.
+4. JL: two independent `256`-row projections per round, each failing with probability
+   `<= 2^-128` (the cited modular JL lemma): `k / 2^256`.
+5. Round 0's three independent trace + Tier-0 CRT + parity copies, each of total degree
+   `<= 3 kappa0 + 161` over `F_p`: `(3 kappa0 + 162)^3 / p^3`.
+6. Later rounds' three `F_p` trace equations: `(k - 1) / p^3`.
+7. Trace-ring batching with `g_t` from a set of size `p^3`: `k / p^3`.
+8. `GF(p^70)` power batching of `< 2^64` relations: `k 2^64 / p^70`.
+9. `GF(2^320)` claim batching, mask and `n` degree-2 rounds: `(2^64 + 2 n + 2) / 2^320`.
+10. Ring switching: `lambda` (degree `319`), `n - 7` degree-2 rounds, mask: `(319 + 2 (n - 7) + 2) / 2^162`. -/
+def standard128SlbTerms (k T kappa0 n : Nat) : List (Nat × Nat) :=
+  [(64, chalSet243Card),
+   (64 * 320, 2 ^ 162),
+   (k * 2 * T, chalSet30_11Card),
+   (k, 2 ^ 256),
+   ((3 * kappa0 + 162) ^ 3, ring71Prime ^ 3),
+   (k - 1, ring71Prime ^ 3),
+   (k, ring71Prime ^ 3),
+   (k * 2 ^ 64, ring71Prime ^ 70),
+   (2 ^ 64 + 2 * n + 2, 2 ^ 320),
+   (319 + 2 * (n - 7) + 2, 2 ^ 162)]
+
+set_option exponentiation.threshold 512 in
+/-- **`Standard128` complete union bound.** For the covered envelope (`k = 4` `OuterLab` rounds,
+`T = 32` fold trials, `kappa0 = 32`, `n = 24`; every term is monotone in each parameter and the
+deployed `SLB1` / `SLBZ` configurations lie inside it, checked by
+`labinius71::tests::standard128_slb1_slbz_union_bound_below_2_minus_128`), the exact sum of all
+ten terms is strictly below `2^-128`, and in fact below `(2/3) 2^-128 < 2^-128.58`. -/
+theorem standard128_slb_union_bound :
+    (fracSum (standard128SlbTerms 4 32 32 24)).1 * 2 ^ 128 < (fracSum (standard128SlbTerms 4 32 32 24)).2 ∧
+    3 * ((fracSum (standard128SlbTerms 4 32 32 24)).1 * 2 ^ 128) <
+      2 * (fracSum (standard128SlbTerms 4 32 32 24)).2 := by
+  unfold standard128SlbTerms chalSet243Card chalSet30_11Card ring71Prime
+  rw [chooseNat_70_30, chooseNat_40_11, chooseNat_162_46]
   decide
 
 /-- The product formula is the ring product: `(1 + X) (1 + X^2) = 1 + X + X^2 + X^3` in
@@ -736,5 +799,9 @@ example : (List.range 3).map (conv 3 (-1) (fun i => if i ≤ 1 then 1 else 0) (f
 /-- info: 'Dsig.Crypto.TailExtraction.standard128_chal30_11_soundness_and_op2' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms standard128_chal30_11_soundness_and_op2
+
+/-- info: 'Dsig.Crypto.TailExtraction.standard128_slb_union_bound' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms standard128_slb_union_bound
 
 end Dsig.Crypto.TailExtraction

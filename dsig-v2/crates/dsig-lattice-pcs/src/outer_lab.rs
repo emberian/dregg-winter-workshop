@@ -15,9 +15,13 @@
 //!    base-`2^b` digits and commit them into compact rank-`rank_o` outer commitments (`u_1`, `u_2`),
 //!    folding those digits into the next round's witness.
 //! 3. **Exact-`l_2` JL tail on every round**:
-//!    Every round carries a 256-row JL projection (`||p||_2^2 <= 256 B_in^2`, bound to the witness
-//!    by `JL_COPIES = 3` trace elements, error `2^-128` JL + `2^-183` trace), so the extractor
-//!    obtains `||u||_2 <= 16 B_in / sqrt(30)` directly. By the proven `Phi_71` power-basis
+//!    Every round carries `tier.jl_reps()` independent 256-row JL projections (`1` for `Everyday80`,
+//!    `2` for `Standard128`), each checked against `||p_k||_2^2 <= 256 B_in^2` and bound to the
+//!    witness by `JL_COPIES = 3` trace elements (trace error `p^-3 < 2^-182`). The cited modular JL
+//!    lemma fails with probability `<= 2^-128` per projection, so `<= 2^-128` (`Everyday80`) or
+//!    `<= 2^-256` (`Standard128`) per round; outside that event the extractor obtains
+//!    `||u||_2 <= 16 B_in / sqrt(30)` directly. The complete `Standard128` union bound is
+//!    [`crate::ring71::slb_soundness_terms`]. By the proven `Phi_71` power-basis
 //!    operator-norm ceiling (`CHAL71_OP2_CEIL = 113 >= 46 + 8*sqrt(70)`) + Cauchy-Schwarz over
 //!    the `r` blocks (`Dsig.Crypto.OuterLabSound`), the inner Module-SIS residual has lift norm at
 //!    most `B_z_proven + sqrt(1 + (r - 1) * 113^2) * 16 B_in / sqrt(30)`, and every rank (`rank_a`,
@@ -32,14 +36,14 @@ use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
 
 use crate::ring71::{
-    CHAL71_L2_SQ, CHAL71_MAX_TRIALS, CHAL71_STD128_L2_SQ, DEG71, NTT71_LEN, RING71_WIRE_BYTES,
+    CHAL71_L2_SQ, CHAL71_STD128_L2_SQ, DEG71, NTT71_LEN, RING71_WIRE_BYTES,
     Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, add_mul_deg2_acc, centered_fp,
     decompose_balanced71_into, dot71, dot71_acc, exact_decomp_params, fp_from_signed, mul_deg2_71,
     sample_chal71_for_tier, sample_deg2_71, sample_uniform71, sis_rank_ring71_for_tier,
 };
 use crate::jl::{
-    JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, ceil_sqrt, jl_proven_sq, norm_sq_i128,
-    pack_wide, unpack_wide,
+    JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, ceil_sqrt, jl_blocks_within, jl_max_block_sq,
+    jl_proven_sq, pack_wide, unpack_wide,
 };
 
 /// Ring commitment: `rank` elements of `Ring71Coeff` (canonical on the wire).
@@ -319,7 +323,7 @@ pub fn estimate_outer_lab_bytes(plan: &OuterLabPlan) -> usize {
         } else {
             (128 - (p_max_sq - 1).leading_zeros()).div_ceil(2) as usize + 1
         };
-        bytes += 1 + (JL_ROWS * p_bits).div_ceil(8);
+        bytes += 1 + (JL_ROWS * plan.tier.jl_reps() * p_bits).div_ceil(8);
     }
     let last = plan.rounds.last().expect("non-empty plan");
     let coeffs = last.bw * DEG71;
@@ -563,10 +567,15 @@ pub struct OuterRoundProof {
     pub t_msg: TCommitMsg,
     pub jl: OuterJlMsg,
     pub h_msg: HCommitMsg,
-    /// `[HKKTW26]` challenge-selection nonce in `0..CHAL71_MAX_TRIALS` bound before `sample_fold_chals`.
+    /// `[HKKTW26]` challenge-selection nonce in `0..tier.fold_max_trials()` bound before `sample_fold_chals`.
     pub fold_nonce: u8,
 }
 
+/// An `OuterLab` argument of knowledge. It is NOT zero-knowledge: every round publishes the integer
+/// JL projection `p = Pi u` and the trace elements `<l_t, u>` of its witness `u`, the last round
+/// publishes its inner commitments `t_b = A u_b`, cross terms `h` and the folded witness `z`, and
+/// non-final outer commitments carry no hiding randomness. Callers that need privacy must only
+/// feed it witnesses that are themselves simulatable (e.g. rejection-sampled masked openings).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OuterLabProof {
     pub rounds: Vec<OuterRoundProof>,
@@ -660,7 +669,7 @@ impl OuterLabProof {
             if !(2..=crate::jl::WIDE_MAX_BITS as usize).contains(&width) {
                 return None;
             }
-            let proj_len = 1 + (JL_ROWS * width).div_ceil(8);
+            let proj_len = 1 + (JL_ROWS * plan.tier.jl_reps() * width).div_ceil(8);
             let projection = take(&mut bytes, proj_len)?.to_vec();
             let trace_elems = [take_ring(&mut bytes)?, take_ring(&mut bytes)?, take_ring(&mut bytes)?];
             let h_msg = if rp.commit_h {
@@ -669,7 +678,7 @@ impl OuterLabProof {
                 HCommitMsg::Direct((0..rp.num_h()).map(|_| take_ring(&mut bytes)).collect::<Option<_>>()?)
             };
             let fold_nonce = *take(&mut bytes, 1)?.first()?;
-            if fold_nonce >= CHAL71_MAX_TRIALS {
+            if fold_nonce >= plan.tier.fold_max_trials() {
                 return None;
             }
             rounds.push(OuterRoundProof {
@@ -1145,9 +1154,9 @@ pub fn prove_round0_jl(
 ) -> Result<(OuterJlMsg, [Vec<Fp>; JL_COPIES]), ProveError> {
     let rp = plan.rounds[0];
     let s: Vec<i64> = committed.u_coeff.iter().flat_map(|e| e.centered()).collect();
-    let pi = JlMatrix::sample(tr, 0, s.len());
+    let pi = JlMatrix::sample_reps(tr, 0, s.len(), plan.tier.jl_reps());
     let p = pi.project(&s);
-    let jl_norm_sq = norm_sq_i128(&p);
+    let jl_norm_sq = jl_max_block_sq(&p);
     let jl_bound_sq = rp.in_bound_sq.saturating_mul(256);
     #[cfg(test)]
     ratio_probe::observe_jl(jl_norm_sq, jl_bound_sq);
@@ -1161,7 +1170,7 @@ pub fn prove_round0_jl(
     let projection = pack_wide(&p64).ok_or(ProveError::JlProjection { round: 0 })?;
     tr.absorb(b"olab/jl-proj-rnd", &round_label(0, 0));
     tr.absorb(b"olab/jl-proj", &projection);
-    let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()).collect();
+    let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge_fp()).collect()).collect();
     let extras = build_extras(tr);
     let mut ws = pi.combine_all(&betas);
     for ex in &extras {
@@ -1202,15 +1211,15 @@ pub fn verify_round0_jl(
         .checked_mul(rp.bw)
         .and_then(|v| v.checked_mul(DEG71))
         .ok_or(TailError::Shape)?;
-    let pi = JlMatrix::sample(tr, 0, coeffs);
-    let p = unpack_wide(&jl.projection, JL_ROWS).ok_or(TailError::Shape)?;
+    let pi = JlMatrix::sample_reps(tr, 0, coeffs, plan.tier.jl_reps());
+    let p = unpack_wide(&jl.projection, pi.rows()).ok_or(TailError::Shape)?;
     let p128: Vec<i128> = p.iter().map(|&v| v as i128).collect();
-    if norm_sq_i128(&p128) > rp.in_bound_sq.saturating_mul(256) {
+    if !jl_blocks_within(&p128, rp.in_bound_sq) {
         return Err(TailError::JlProjectionBound);
     }
     tr.absorb(b"olab/jl-proj-rnd", &round_label(0, 0));
     tr.absorb(b"olab/jl-proj", &jl.projection);
-    let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()).collect();
+    let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge_fp()).collect()).collect();
     let extras = build_extras(tr);
     for t in 0..JL_COPIES {
         let mut target = p.iter().zip(&betas[t]).fold(Fp::ZERO, |acc, (&pj, &bj)| acc + fp_from_signed(pj) * bj);
@@ -1281,9 +1290,9 @@ pub fn prove_after_round0_jl(
             absorb_t_msg(tr, rnd, &t_msg);
 
             let s: Vec<i64> = u_coeff.iter().flat_map(|e| e.centered()).collect();
-            let pi = JlMatrix::sample(tr, rnd, s.len());
+            let pi = JlMatrix::sample_reps(tr, rnd, s.len(), plan.tier.jl_reps());
             let p = pi.project(&s);
-            let jl_norm_sq = norm_sq_i128(&p);
+            let jl_norm_sq = jl_max_block_sq(&p);
             let jl_bound_sq = rp.in_bound_sq.saturating_mul(256);
             #[cfg(test)]
             ratio_probe::observe_jl(jl_norm_sq, jl_bound_sq);
@@ -1298,7 +1307,7 @@ pub fn prove_after_round0_jl(
             tr.absorb(b"olab/jl-proj-rnd", &round_label(rnd, 0));
             tr.absorb(b"olab/jl-proj", &projection);
             let betas: Vec<Vec<Fp>> =
-                (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()).collect();
+                (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge_fp()).collect()).collect();
             let ws = pi.combine_all(&betas);
             let trace_elems: [Ring71Coeff; JL_COPIES] = core::array::from_fn(|t| {
                 let l_jl = lane_of_functional71(&ws[t]);
@@ -1339,9 +1348,9 @@ pub fn prove_after_round0_jl(
         };
         absorb_h_msg(tr, rnd, &h_msg);
 
-        // `[HKKTW26]` (`ePrint 2026/016`) deterministic 64-trial challenge selection:
-        // eliminates correlated-block `chi^2_1` / `Exp(1)` tails while losing `<= 6` bits from
-        // `|C_{28, 9}| = 2^130.33`.
+        // `[HKKTW26]` (`ePrint 2026/016`) deterministic challenge selection over
+        // `tier.fold_max_trials()` nonces (`64` for `Everyday80`, `32` for `Standard128`):
+        // eliminates correlated-block `chi^2_1` / `Exp(1)` tails at `6` / `5` bits of grinding loss.
         let th_sq = if is_last {
             0u128
         } else {
@@ -1355,7 +1364,7 @@ pub fn prove_after_round0_jl(
             rp.out_bound_sq.saturating_sub(rp.out_bound_sq * 3 / 20)
         };
         let mut best_fold: Option<(u8, Transcript, Vec<Ring71Ntt>, Vec<Ring71Coeff>, u128)> = None;
-        for cand_nonce in 0..CHAL71_MAX_TRIALS {
+        for cand_nonce in 0..plan.tier.fold_max_trials() {
             let mut cand_tr = tr.clone();
             absorb_fold_nonce(&mut cand_tr, rnd, cand_nonce);
             let cand_cs = sample_fold_chals(&mut cand_tr, rnd, rp.arity, plan.tier);
@@ -1369,7 +1378,7 @@ pub fn prove_after_round0_jl(
                 best_fold = Some((cand_nonce, cand_tr, cand_cs, cand_z, cand_sq));
             }
         }
-        let (fold_nonce, chosen_tr, cs, z_coeff, _) = best_fold.expect("CHAL71_MAX_TRIALS > 0");
+        let (fold_nonce, chosen_tr, cs, z_coeff, _) = best_fold.expect("fold_max_trials > 0");
         *tr = chosen_tr;
 
         if is_last {
@@ -1445,16 +1454,16 @@ pub fn verify_after_round0_jl(
                 .checked_mul(rp.bw)
                 .and_then(|v| v.checked_mul(DEG71))
                 .ok_or(TailError::Shape)?;
-            let pi = JlMatrix::sample(tr, rnd, coeffs);
-            let p = unpack_wide(&step.jl.projection, JL_ROWS).ok_or(TailError::Shape)?;
+            let pi = JlMatrix::sample_reps(tr, rnd, coeffs, plan.tier.jl_reps());
+            let p = unpack_wide(&step.jl.projection, pi.rows()).ok_or(TailError::Shape)?;
             let p128: Vec<i128> = p.iter().map(|&v| v as i128).collect();
-            if norm_sq_i128(&p128) > rp.in_bound_sq.saturating_mul(256) {
+            if !jl_blocks_within(&p128, rp.in_bound_sq) {
                 return Err(TailError::JlProjectionBound);
             }
             tr.absorb(b"olab/jl-proj-rnd", &round_label(rnd, 0));
             tr.absorb(b"olab/jl-proj", &step.jl.projection);
             let betas: Vec<Vec<Fp>> =
-                (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()).collect();
+                (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge_fp()).collect()).collect();
             for t in 0..JL_COPIES {
                 let target = p.iter().zip(&betas[t]).fold(Fp::ZERO, |acc, (&pj, &bj)| acc + fp_from_signed(pj) * bj);
                 if step.jl.trace_elems[t].trace() != target {
@@ -1494,7 +1503,7 @@ pub fn verify_after_round0_jl(
             return Err(TailError::Shape);
         }
         absorb_h_msg(tr, rnd, &step.h_msg);
-        if step.fold_nonce >= CHAL71_MAX_TRIALS {
+        if step.fold_nonce >= plan.tier.fold_max_trials() {
             return Err(TailError::Shape);
         }
         absorb_fold_nonce(tr, rnd, step.fold_nonce);
@@ -1638,6 +1647,7 @@ mod tests {
     use dsig_field::rng::SplitMix64;
 
     use super::*;
+    use crate::ring71::CHAL71_MAX_TRIALS;
     use crate::ring71::root_hermite_delta0_ring71;
 
     fn random_short(rng: &mut SplitMix64, bound: i64) -> Ring71Coeff {
@@ -1999,8 +2009,10 @@ mod tests {
 
         const MAX_BETA_SQ: u128 = ((P / 2) as u128) * ((P / 2) as u128);
         let log2_c = chal71_split_set_log2(CHAL71_STD128_T1, CHAL71_STD128_T2);
-        // 64 trials * degree-2 = 128 / |C_{30, 11}| < 2^-130 < 2^-128 (and even 4-round union < 2^-128).
-        assert!(log2_c - (4.0 * 2.0 * CHAL71_MAX_TRIALS as f64).log2() > 128.0);
+        // 32 trials * degree-2 = 64 / |C_{30, 11}| = 2^-131.69 per round; the complete union bound
+        // over every round is `ring71::slb_soundness_terms`, which covers up to 4 rounds.
+        let trials = SecurityTier::Standard128.fold_max_trials() as f64;
+        assert!(log2_c - (2.0 * trials).log2() > 131.6);
 
         for (leaf, mask) in [(1usize, 0usize), (1, 1280), (GENERAL_LIMBS, 0)] {
             for nv in [16usize, 20, 24] {
@@ -2009,7 +2021,7 @@ mod tests {
                 let n0 = s.w1_len(s.widest_kind());
                 let plan = OuterLabPlan::build_for_tier(n0, s.w1_bound_sq, SecurityTier::Standard128).unwrap();
                 assert_eq!(plan.tier, SecurityTier::Standard128);
-                assert!(plan.rounds.len() <= 4);
+                assert!(plan.rounds.len() <= crate::ring71::OUTER_LAB_ROUNDS_MAX);
                 for (i, rp) in plan.rounds.iter().enumerate() {
                     assert!(rp.beta_a_sq < MAX_BETA_SQ, "nv={nv} r{i} beta_a wrapped");
                     let d0_a = root_hermite_delta0_ring71(rp.beta_a_sq, rp.rank_a);
@@ -2044,7 +2056,29 @@ mod tests {
         let bytes = proof.to_bytes();
         let back = OuterLabProof::from_bytes(&plan, &bytes).unwrap();
         assert_eq!(back, proof);
-        verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane, rhs, &back)
+        for r in &proof.rounds {
+            assert!(r.fold_nonce < SecurityTier::Standard128.fold_max_trials());
+            let width = r.jl.projection[0] as usize;
+            assert_eq!(r.jl.projection.len(), 1 + (2 * JL_ROWS * width).div_ceil(8));
+        }
+        verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane.clone(), rhs, &back)
             .expect("honest Standard128 outer_lab verify");
+        // A second projection block above `256 B^2` is rejected even when the first is in range.
+        let mut bad = back.clone();
+        let mut p = unpack_wide(&bad.rounds[0].jl.projection, 2 * JL_ROWS).unwrap();
+        p[JL_ROWS] = (ceil_sqrt(plan.rounds[0].in_bound_sq.saturating_mul(256)) + 1) as i64;
+        bad.rounds[0].jl.projection = pack_wide(&p).unwrap();
+        assert_eq!(
+            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane.clone(), rhs, &bad),
+            Err(TailError::JlProjectionBound)
+        );
+        // A nonce in `32..64` (valid for `Everyday80`) is rejected for `Standard128`.
+        let mut bad_nonce = back.clone();
+        bad_nonce.rounds[0].fold_nonce = SecurityTier::Standard128.fold_max_trials();
+        assert!(OuterLabProof::from_bytes(&plan, &bad_nonce.to_bytes()).is_none());
+        assert_eq!(
+            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane, rhs, &bad_nonce),
+            Err(TailError::Shape)
+        );
     }
 }
