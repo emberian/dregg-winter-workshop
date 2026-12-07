@@ -11,10 +11,12 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use dark_pouw::stream_reinspire::StreamReinsPireProfile;
 use dragons_breath_condenser::backend::{SprayConfig, SprayStats, SprayedBackend, SprayOutsourcer};
 use dragons_breath_condenser::net_pool::{parse_pinned_endpoint, spawn_local_pool, PoolOptions, TcpStripPool, WorkerFaults};
 use dragons_breath_condenser::dead_drop::{
-    pickup_lwe, pickup_xor, post_matches, quantize_embeddings, Board, BiometricSearch, LwePirClient, LwePirServer, Match,
+    pickup_dpf, pickup_stream_rlwe, post_matches, quantize_embeddings, stream_pir_seed, Board,
+    BiometricSearch, Match, StreamReinsPirePirClient, StreamReinsPirePirServer,
 };
 use dragons_breath_condenser::program::{classifier, lora_step, run_clear, run_private, stencil, Demo, IMat};
 use dragons_breath_condenser::tiny_llm::{default_model_dir, ClearBackend, QuantConfig, QuantLinear, SmolLm};
@@ -125,13 +127,18 @@ fn biometric(cfg: &SprayConfig) -> Result<Value, String> {
     let mut board = Board::new(1, 64, 64).map_err(|e| e.to_string())?;
     let receipts = post_matches(&mut board, &matches).map_err(|e| e.to_string())?;
     let mut rng = Xof::new(&[b"dragon-bench", b"pir"]);
-    let (server, hint) = LwePirServer::new(&board, [7u8; 32], 1024).map_err(|e| e.to_string())?;
-    let client = LwePirClient::new(hint);
+    let (server, hint) = StreamReinsPirePirServer::new(
+        &board,
+        stream_pir_seed(1, 64, 64),
+        StreamReinsPireProfile::Everyday80.params(),
+    )
+    .map_err(|e| e.to_string())?;
+    let client = StreamReinsPirePirClient::new(hint);
     let t = Instant::now();
     for (r, m) in receipts.iter().zip(&matches) {
-        let lwe = pickup_lwe(&server, &client, r, &mut rng).map_err(|e| e.to_string())?;
-        let xor = pickup_xor([&board, &board], r, &mut rng).map_err(|e| e.to_string())?;
-        if lwe != m.to_payload() || xor != m.to_payload() {
+        let rlwe = pickup_stream_rlwe(&server, &client, r, &mut rng).map_err(|e| e.to_string())?;
+        let dpf = pickup_dpf([&board, &board], r, &mut rng).map_err(|e| e.to_string())?;
+        if rlwe != m.to_payload() || dpf != m.to_payload() {
             return Err("PIR pickup returned the wrong slot".into());
         }
     }

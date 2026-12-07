@@ -9,7 +9,7 @@
 //! `dragon_dead_drop rollover --replica A [--replica B]` freezes the active epoch immutably for PIR pickup
 //! and opens the next epoch for new `/post`s.
 //!
-//! `dragon_dead_drop pickup --replica A [--replica B] --mode dpf|rlwe|xor|lwe --ticket FILE --out FILE`
+//! `dragon_dead_drop pickup --replica A [--replica B] --mode dpf|rlwe|xor --ticket FILE --out FILE`
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use dragons_breath_condenser::dead_drop::{os_rng, Board};
 use dragons_breath_condenser::dead_drop_net::{
-    pickup_dpf_tcp, pickup_lwe_tcp, pickup_rlwe_tcp, pickup_xor_tcp, rollover_replicated,
+    pickup_dpf_tcp, pickup_rlwe_tcp, pickup_xor_tcp, rollover_replicated,
     rollover_tcp, submit, unseal, Replica, Ticket,
 };
 
@@ -103,8 +103,7 @@ fn run() -> Result<(), String> {
                 ("dpf", [a, b]) => pickup_dpf_tcp([*a, *b], &ticket.receipt, &mut rng),
                 ("rlwe", [a, ..]) => pickup_rlwe_tcp(*a, &ticket.receipt, &mut rng),
                 ("xor", [a, b]) => pickup_xor_tcp([*a, *b], &ticket.receipt, &mut rng),
-                ("lwe", [a, ..]) => pickup_lwe_tcp(*a, &ticket.receipt, &mut rng),
-                _ => return Err("--mode dpf|xor needs two --replica, --mode rlwe|lwe one".into()),
+                _ => return Err("--mode dpf|xor needs two --replica, --mode rlwe one".into()),
             }
             .map_err(|e| e.to_string())?;
             let plain = unseal(&ticket.key, ticket.receipt.epoch, &sealed).map_err(|e| e.to_string())?;

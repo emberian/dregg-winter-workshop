@@ -113,7 +113,7 @@ rejects any program whose accumulators could wrap modulo `M31`. The TEE triad ve
 (1184-byte report), Intel TDX (v4 quote) and AWS Nitro (`COSE_Sign1`, ES384) against pinned keys and
 measurements and requires three distinct vendors, so the seed stays private if any two vendors are
 compromised. Vendor certificate chains are not walked; keys are pinned directly. The dead drop is a
-content-addressed epoch board with two-server XOR PIR and a single-server LWE PIR.
+content-addressed epoch board with two-server AES-NI DPF-XOR / XOR PIR and single-server 58-bit `StreamReinsPIRe-PIR`.
 
 **Networked condenser.** `dragon_condenser_shard` is one shard of the triad as its own OS process
 (0 = SNP, 1 = TDX, 2 = Nitro). Every private value is split into three additive shares over `M31`, so no
@@ -133,10 +133,11 @@ dragon_condenser_shard --vendor snp --attest fixture --listen 127.0.0.1:7101   #
 `condenser_net::run_session` is the client. `tests/condenser_triad.rs` runs the three processes.
 
 **Networked dead drop.** `dragon_dead_drop serve` is one board replica over HTTP
-(`POST /post`, `GET /epoch-meta`, `POST /pir-xor`, `GET /hint`, `POST /pir-lwe`). `submit` seals results,
-posts them to two replicas and writes a ticket (receipt plus key) per result; `pickup --mode xor|lwe`
-fetches one later. The XOR scheme leaks nothing about the slot while the replicas do not collude; the
-single-server scheme relies on LWE, and the client derives the public matrix seed itself.
+(`POST /post`, `GET /epoch-meta`, `POST /rollover`, `POST /pir-dpf`, `POST /pir-dpf-batch`,
+`GET /hint-rlwe`, `POST /pir-rlwe`, `POST /pir-xor`). `submit` seals results,
+posts them to two replicas and writes a ticket (receipt plus key) per result; `pickup --mode dpf|rlwe|xor`
+fetches one later. The two-server DPF-XOR and XOR schemes leak nothing about the slot while the replicas do not collude; the
+single-server `StreamReinsPIRe-PIR` scheme uses a compact `~29 KiB` epoch hint over 58-bit RLWE, and the client derives the public seed itself.
 
 **Extensions.** `SprayConfig::weightless_ramp` (noise weight 0) keeps no `W` and no `G^T W` at the client:
 the hint is the `K × probes` probe image, about 4.6 KB for 576×1536. `hypergraph_bridge` runs

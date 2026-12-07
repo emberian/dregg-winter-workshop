@@ -24,9 +24,6 @@
 //! * **Single-server Zero-Hint Packed-RLWE PIR** ([`PackedRlwePirServer`],
 //!   [`PackedRlwePirClient`], [`pickup_packed_rlwe`]). Native negacyclic NTT mod `Q_STREAM` with
 //!   `p = 2^16` (`1` polynomial per `4 KiB` slot) and **`0 B` client hint**.
-//! * **Legacy single-server LWE SimplePIR** ([`LwePirServer`], [`LwePirClient`]). Retained strictly
-//!   for tiny boards (`slot_bytes < 1024`, e.g. `17 B` biometric matches); refused for
-//!   `slot_bytes >= 1024` where SimplePIR's `4,096 * slot_bytes` hint blows up to `>= 4–16 MiB`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1283,7 +1280,7 @@ pub mod rlwe_pir {
     use dark_pouw::stream_reinspire::{
         expand_a_block, expand_ksk_a, pack_bits, tau, unpack_bits, KskUpload,
         StreamMaskPublic, StreamParams, StreamQuery, StreamReinsPireProfile, Q_STREAM,
-        STREAM_CBD_ETA, STREAM_CBD_ETA_STD128, STREAM_Q_BITS, STREAM_Q_FOLD,
+        STREAM_CBD_ETA, STREAM_CBD_ETA_STD128, STREAM_Q_BITS, STREAM_Q_FOLD, STREAM_SECRET_CBD_ETA,
     };
     use std::sync::{Mutex, OnceLock};
 
@@ -2474,7 +2471,7 @@ pub mod rlwe_pir {
         }
     }
 
-    /// Client-side state for one `StreamReinsPIRe-PIR` query (ephemeral ternary secret `s`).
+    /// Client-side state for one `StreamReinsPIRe-PIR` query (ephemeral `CBD(STREAM_SECRET_CBD_ETA)` secret `s`).
     pub struct StreamRlweQueryState {
         s_q: Vec<u64>,
         s_conj_q: Vec<u64>,
@@ -2496,7 +2493,7 @@ pub mod rlwe_pir {
             &self.hint
         }
 
-        /// Generate an ephemeral ternary secret `s`, one `KskUpload`, and a 1-hot LWE query
+        /// Generate an ephemeral `CBD(STREAM_SECRET_CBD_ETA)` secret `s`, one `KskUpload`, and a 1-hot LWE query
         /// `B_in = -s A + e + Delta * e_slot mod Q_STREAM` for `slot`.
         pub fn query(
             &self,
@@ -2511,14 +2508,8 @@ pub mod rlwe_pir {
                 });
             }
             let n = p.n;
-            // Sample ternary secret s in {-1, 0, 1}^n (matching StreamReinsPIRe).
-            let s_q: Vec<u64> = (0..n)
-                .map(|_| match rng.below(3) {
-                    0 => Q_STREAM - 1,
-                    1 => 0,
-                    _ => 1,
-                })
-                .collect();
+            // The StreamReinsPIRe session secret distribution.
+            let s_q: Vec<u64> = (0..n).map(|_| res_q(sample_cbd(rng, STREAM_SECRET_CBD_ETA) as i128)).collect();
             let s_conj_q = tau(2 * n - 1, &s_q);
             let s_t5 = tau(5, &s_q);
 
@@ -2845,13 +2836,8 @@ pub mod rlwe_pir {
                 });
             }
             let delta = Q_STREAM >> 16; // ~ 2^42
-            let mut s_ntt: Vec<u64> = (0..self.n)
-                .map(|_| match rng.below(3) {
-                    0 => Q_STREAM - 1,
-                    1 => 0,
-                    _ => 1,
-                })
-                .collect();
+            let mut s_ntt: Vec<u64> =
+                (0..self.n).map(|_| res_q(sample_cbd(rng, STREAM_SECRET_CBD_ETA) as i128)).collect();
             self.ntt.fwd(&mut s_ntt);
 
             let mut a_seed = [0u8; 32];
@@ -3187,199 +3173,6 @@ pub use rlwe_pir::{
 };
 
 // ---------------------------------------------------------------------------------------------
-// Legacy Single-server LWE PIR over Z_{2^32} (guarded to slot_bytes < 1024)
-// ---------------------------------------------------------------------------------------------
-
-/// `Delta = q / p` for `q = 2^32`, `p = 2^8`.
-const DELTA: u32 = 1 << 24;
-/// Standard LWE dimension.
-pub const LWE_DIM: usize = 1024;
-/// Binomial noise half-width: each noise term is `Bin(80, 1/2) - Bin(80, 1/2)`, variance 40.
-const NOISE_ETA: usize = 80;
-/// Largest board the correctness bound covers.
-pub const MAX_LWE_SLOTS: usize = 1 << 20;
-/// Exclusive upper bound on `slot_bytes` for legacy SimplePIR (`>= 1 KiB` boards MUST use
-/// `StreamReinsPirePir` / `PackedRlwePir` or `DPF-XOR` to avoid SimplePIR's `4..16+ MiB` hint blowup).
-pub const SIMPLE_PIR_MAX_SLOT_BYTES: usize = 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LweParams {
-    pub n_slots: usize,
-    pub slot_bytes: usize,
-    pub lwe_dim: usize,
-}
-
-impl LweParams {
-    /// The published SimplePIR setting: `lwe_dim = 1024` (small boards `< 1 KiB` only).
-    pub fn standard(n_slots: usize, slot_bytes: usize) -> Result<Self, DeadDropError> {
-        Self::with_dim(n_slots, slot_bytes, LWE_DIM)
-    }
-    /// A custom LWE dimension. Dimensions below [`LWE_DIM`] are for tests and carry no security claim.
-    /// Rejects `slot_bytes >= 1024` where tall-skinny SimplePIR hints blow up (`>= 4 MiB`); use
-    /// [`StreamReinsPirePirServer`] (`~29 KiB` hint) or [`DpfKey`] (`0 B` hint) instead.
-    pub fn with_dim(n_slots: usize, slot_bytes: usize, lwe_dim: usize) -> Result<Self, DeadDropError> {
-        if n_slots == 0 || n_slots > MAX_LWE_SLOTS || slot_bytes == 0 || lwe_dim == 0 {
-            return Err(DeadDropError::BadParams("n_slots in 1..=2^20, slot_bytes >= 1, lwe_dim >= 1"));
-        }
-        if slot_bytes >= SIMPLE_PIR_MAX_SLOT_BYTES {
-            return Err(DeadDropError::BadParams(
-                "SimplePIR hint blows up for slot_bytes >= 1024; use StreamReinsPirePir or DPF-XOR",
-            ));
-        }
-        Ok(LweParams { n_slots, slot_bytes, lwe_dim })
-    }
-    pub fn query_bytes(&self) -> usize {
-        4 * self.n_slots
-    }
-    pub fn answer_bytes(&self) -> usize {
-        4 * self.slot_bytes
-    }
-    pub fn hint_bytes(&self) -> usize {
-        4 * self.slot_bytes * self.lwe_dim
-    }
-}
-
-/// The public matrix `A`, `n_slots x lwe_dim`, expanded from a public seed.
-fn expand_a(seed: &[u8; 32], p: &LweParams) -> Vec<u32> {
-    let mut x = Xof::new(&[b"DRAGONSBREATH/DEADDROP/LWE-A/v1", seed]);
-    let mut bytes = vec![0u8; 4 * p.n_slots * p.lwe_dim];
-    x.bytes(&mut bytes);
-    bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
-}
-
-/// `Bin(eta, 1/2) - Bin(eta, 1/2)` as a wrapping `u32`.
-fn noise(rng: &mut Xof) -> u32 {
-    let mut b = [0u8; 2 * NOISE_ETA / 8];
-    rng.bytes(&mut b);
-    let ones = |s: &[u8]| s.iter().map(|x| x.count_ones() as i32).sum::<i32>();
-    (ones(&b[..NOISE_ETA / 8]) - ones(&b[NOISE_ETA / 8..])) as u32
-}
-
-/// What a server publishes once per epoch: the seed of `A` and the hint `H = D A`.
-#[derive(Clone, Debug)]
-pub struct LweHint {
-    pub params: LweParams,
-    pub a_seed: [u8; 32],
-    /// `slot_bytes x lwe_dim`, row-major.
-    pub h: Vec<u32>,
-}
-
-pub struct LwePirServer {
-    params: LweParams,
-    db: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LweQuery(pub Vec<u32>);
-
-impl LwePirServer {
-    /// Snapshot `board` and compute the epoch hint under the public seed `a_seed`.
-    pub fn new(board: &Board, a_seed: [u8; 32], lwe_dim: usize) -> Result<(LwePirServer, LweHint), DeadDropError> {
-        let params = LweParams::with_dim(board.n_slots, board.slot_bytes, lwe_dim)?;
-        let a = expand_a(&a_seed, &params);
-        let (n, l) = (params.lwe_dim, params.slot_bytes);
-        let mut h = vec![0u32; l * n];
-        for c in 0..params.n_slots {
-            let arow = &a[c * n..(c + 1) * n];
-            for (r, &byte) in board.slot(c).iter().enumerate() {
-                let d = byte as u32;
-                if d == 0 {
-                    continue;
-                }
-                for (hv, &av) in h[r * n..(r + 1) * n].iter_mut().zip(arow) {
-                    *hv = hv.wrapping_add(d.wrapping_mul(av));
-                }
-            }
-        }
-        Ok((LwePirServer { params, db: board.data.clone() }, LweHint { params, a_seed, h }))
-    }
-    pub fn params(&self) -> &LweParams {
-        &self.params
-    }
-    /// `D qu`: one `u32` per byte of a slot.
-    pub fn answer(&self, q: &LweQuery) -> Result<Vec<u32>, DeadDropError> {
-        let p = &self.params;
-        if q.0.len() != p.n_slots {
-            return Err(DeadDropError::QueryLength { have: q.0.len(), want: p.n_slots });
-        }
-        let mut ans = vec![0u32; p.slot_bytes];
-        for (c, &qv) in q.0.iter().enumerate() {
-            let slot = &self.db[c * p.slot_bytes..(c + 1) * p.slot_bytes];
-            for (a, &byte) in ans.iter_mut().zip(slot) {
-                *a = a.wrapping_add((byte as u32).wrapping_mul(qv));
-            }
-        }
-        Ok(ans)
-    }
-}
-
-pub struct LwePirClient {
-    hint: LweHint,
-    a: Vec<u32>,
-}
-
-/// The client's per-query secret.
-pub struct LweQueryState {
-    s: Vec<u32>,
-    slot: usize,
-}
-
-impl LwePirClient {
-    pub fn new(hint: LweHint) -> LwePirClient {
-        let a = expand_a(&hint.a_seed, &hint.params);
-        LwePirClient { hint, a }
-    }
-    pub fn params(&self) -> &LweParams {
-        &self.hint.params
-    }
-    /// Query for column `slot`: `A s + e + Delta u_slot`.
-    pub fn query(&self, slot: usize, rng: &mut Xof) -> Result<(LweQuery, LweQueryState), DeadDropError> {
-        let p = &self.hint.params;
-        if slot >= p.n_slots {
-            return Err(DeadDropError::IndexOutOfRange { index: slot, n_slots: p.n_slots });
-        }
-        let n = p.lwe_dim;
-        let mut sb = vec![0u8; 4 * n];
-        rng.bytes(&mut sb);
-        let s: Vec<u32> = sb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        let mut q = Vec::with_capacity(p.n_slots);
-        for c in 0..p.n_slots {
-            let dot = self.a[c * n..(c + 1) * n].iter().zip(&s).fold(0u32, |acc, (&a, &s)| acc.wrapping_add(a.wrapping_mul(s)));
-            let mut v = dot.wrapping_add(noise(rng));
-            if c == slot {
-                v = v.wrapping_add(DELTA);
-            }
-            q.push(v);
-        }
-        Ok((LweQuery(q), LweQueryState { s, slot }))
-    }
-    /// Decode the server's answer to the query that produced `state`; returns the raw slot bytes.
-    pub fn recover(&self, state: &LweQueryState, ans: &[u32]) -> Result<Vec<u8>, DeadDropError> {
-        let p = &self.hint.params;
-        if ans.len() != p.slot_bytes {
-            return Err(DeadDropError::QueryLength { have: ans.len(), want: p.slot_bytes });
-        }
-        let n = p.lwe_dim;
-        debug_assert!(state.slot < p.n_slots);
-        Ok(ans
-            .iter()
-            .enumerate()
-            .map(|(r, &a)| {
-                let hs = self.hint.h[r * n..(r + 1) * n].iter().zip(&state.s).fold(0u32, |acc, (&h, &s)| acc.wrapping_add(h.wrapping_mul(s)));
-                (a.wrapping_sub(hs).wrapping_add(DELTA / 2) >> 24) as u8
-            })
-            .collect())
-    }
-}
-
-/// Fetch and verify the slot named by `receipt` from a single server.
-pub fn pickup_lwe(server: &LwePirServer, client: &LwePirClient, receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DeadDropError> {
-    let (q, st) = client.query(receipt.slot, rng)?;
-    let raw = client.recover(&st, &server.answer(&q)?)?;
-    open_slot(&raw, receipt)
-}
-
-// ---------------------------------------------------------------------------------------------
 // Biometric batch search
 // ---------------------------------------------------------------------------------------------
 
@@ -3667,13 +3460,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn simplepir_refuses_1kib_plus_boards_preventing_16mib_hint_blowup() {
-        assert!(LweParams::standard(64, 1023).is_ok());
-        assert!(LweParams::standard(64, 1024).is_err());
-        assert!(LweParams::standard(1024, 4096).is_err());
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn stream_reinspire_pir_and_zero_hint_packed_rlwe_recover_4kib_slots_with_29kib_hint() {
@@ -3797,109 +3583,85 @@ mod tests {
     }
 
     #[test]
-    fn lwe_pir_is_correct_on_random_boards() {
-        // standard dimension on a mid-size board, every slot
-        let (board, posted) = random_board(5, 128, 80, "lwe-std");
-        let (server, hint) = LwePirServer::new(&board, [9u8; 32], LWE_DIM).unwrap();
-        let client = LwePirClient::new(hint);
-        let mut r = rng("lwe-std-q");
-        for (payload, receipt) in &posted {
-            assert_eq!(&pickup_lwe(&server, &client, receipt, &mut r).unwrap(), payload);
-        }
-        // odd shapes at a small test dimension
-        for (n, sb, dim) in [(1usize, 40usize, 16usize), (3, 37, 32), (200, 64, 48)] {
-            let (board, posted) = random_board(6, n, sb, &format!("lwe-{n}"));
-            let (server, hint) = LwePirServer::new(&board, [n as u8; 32], dim).unwrap();
-            let client = LwePirClient::new(hint);
-            let mut r = rng(&format!("lwe-q-{n}"));
-            for (payload, receipt) in &posted {
-                assert_eq!(&pickup_lwe(&server, &client, receipt, &mut r).unwrap(), payload);
-            }
-        }
-    }
-
-    #[test]
-    fn lwe_pir_handles_worst_case_bytes_and_large_boards() {
-        // 4096 columns of 0xFF payloads (high-weight bytes, large |D e|), well past the toy range
-        let mut b = Board::new(1, 4096, 48).unwrap();
-        let receipts: Vec<Receipt> = (0..4096).map(|_| b.post(&[0xFF; 12]).unwrap()).collect();
-        let (server, hint) = LwePirServer::new(&b, [1u8; 32], LWE_DIM).unwrap();
-        let client = LwePirClient::new(hint);
-        let mut r = rng("lwe-big");
-        for &i in &[0usize, 1, 2047, 4095] {
-            assert_eq!(pickup_lwe(&server, &client, &receipts[i], &mut r).unwrap(), vec![0xFF; 12]);
-        }
-        // raw rows: every recovered byte of a full-0xFF-payload slot is exact, not only the payload
-        let (q, st) = client.query(100, &mut r).unwrap();
-        assert_eq!(client.recover(&st, &server.answer(&q).unwrap()).unwrap(), b.slot(100));
-    }
-
-    #[test]
-    fn lwe_query_coordinates_are_uniform_and_parameters_are_validated() {
-        let (board, posted) = random_board(2, 64, 48, "lwe-uni");
-        let (_, hint) = LwePirServer::new(&board, [3u8; 32], 64).unwrap();
-        let client = LwePirClient::new(hint);
-        let mut r = rng("lwe-uni-q");
-        let trials = 3200;
-        let mut want = [0u32; 16];
-        let mut other = [0u32; 16];
-        for _ in 0..trials {
-            let (q, _) = client.query(posted[17].1.slot, &mut r).unwrap();
-            want[(q.0[17] >> 28) as usize] += 1;
-            other[(q.0[40] >> 28) as usize] += 1;
-        }
-        let e = trials as f64 / 16.0;
-        for h in [want, other] {
-            let chi2: f64 = h.iter().map(|&c| (c as f64 - e).powi(2) / e).sum();
-            assert!(chi2 < 50.0, "chi2 {chi2} with 15 dof: {h:?}");
-        }
-        assert!(LweParams::standard(0, 8).is_err());
-        assert!(LweParams::standard(MAX_LWE_SLOTS + 1, 8).is_err());
-        assert!(client.query(64, &mut r).is_err());
-        let p = LweParams::standard(4096, 64).unwrap();
-        assert_eq!((p.query_bytes(), p.answer_bytes(), p.hint_bytes()), (16384, 256, 262144));
-    }
-
-    #[test]
     fn async_batch_of_users_each_recover_their_own_slot() {
         let (board, posted) = random_board(9, 96, 64, "async");
         let replica = board.clone();
-        let (server, hint) = LwePirServer::new(&board, [8u8; 32], LWE_DIM).unwrap();
-        let client = std::sync::Arc::new(LwePirClient::new(hint));
         let want: Vec<(usize, Vec<u8>, Receipt)> = (0..12).map(|u| (u, posted[(u * 7 + 3) % 96].0.clone(), posted[(u * 7 + 3) % 96].1)).collect();
 
-        let (qtx, qrx) = mpsc::channel::<(usize, LweQuery)>();
-        let (atx, arx) = mpsc::channel::<(usize, Vec<u32>)>();
+        // 1. Concurrent multi-user two-server DPF-XOR PIR pickup.
+        let (qtx, qrx) = mpsc::channel::<(usize, DpfKey, DpfKey)>();
+        let (atx, arx) = mpsc::channel::<(usize, Vec<u8>, Vec<u8>)>();
+        let b0 = board.clone();
+        let b1 = replica.clone();
         let srv = thread::spawn(move || {
-            while let Ok((uid, q)) = qrx.recv() {
-                atx.send((uid, server.answer(&q).unwrap())).unwrap();
+            while let Ok((uid, k0, k1)) = qrx.recv() {
+                atx.send((uid, dpf_answer(&b0, &k0).unwrap(), dpf_answer(&b1, &k1).unwrap())).unwrap();
             }
         });
         let mut users = Vec::new();
-        let mut states = std::collections::HashMap::new();
         for (uid, _, receipt) in &want {
-            let (c, qtx) = (client.clone(), qtx.clone());
-            let (uid, receipt) = (*uid, *receipt);
+            let qtx = qtx.clone();
+            let (uid, slot) = (*uid, receipt.slot);
             users.push(thread::spawn(move || {
-                let mut r = rng(&format!("user-{uid}"));
-                let (q, st) = c.query(receipt.slot, &mut r).unwrap();
-                qtx.send((uid, q)).unwrap();
-                (uid, st)
+                let mut r = rng(&format!("user-dpf-{uid}"));
+                let [k0, k1] = dpf_gen(96, slot, &mut r).unwrap();
+                qtx.send((uid, k0, k1)).unwrap();
             }));
         }
         drop(qtx);
         for u in users {
-            let (uid, st) = u.join().unwrap();
-            states.insert(uid, st);
+            u.join().unwrap();
         }
         srv.join().unwrap();
-        let mut answers: Vec<(usize, Vec<u32>)> = arx.iter().collect();
-        assert_eq!(answers.len(), 12);
-        answers.reverse();
-        for (uid, ans) in answers {
+        let mut dpf_answers: Vec<(usize, Vec<u8>, Vec<u8>)> = arx.iter().collect();
+        assert_eq!(dpf_answers.len(), 12);
+        dpf_answers.reverse();
+        for (uid, a0, a1) in dpf_answers {
             let (_, payload, receipt) = &want[uid];
-            let raw = client.recover(&states[&uid], &ans).unwrap();
-            assert_eq!(&open_slot(&raw, receipt).unwrap(), payload, "user {uid}");
+            let raw = xor_reconstruct(&a0, &a1);
+            assert_eq!(&open_slot(&raw, receipt).unwrap(), payload, "dpf user {uid}");
+        }
+
+        // 2. Concurrent multi-user single-server StreamReinsPIRe-PIR pickup.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use dark_pouw::stream_reinspire::{KskUpload, StreamParams, StreamQuery};
+            let (server, hint) =
+                StreamReinsPirePirServer::new(&board, stream_pir_seed(9, 96, 64), StreamParams::insecure_test(64)).unwrap();
+            let client = std::sync::Arc::new(StreamReinsPirePirClient::new(hint));
+            let (qtx, qrx) = mpsc::channel::<(usize, KskUpload, StreamQuery)>();
+            let (atx, arx) = mpsc::channel::<(usize, Vec<u64>)>();
+            let srv = thread::spawn(move || {
+                while let Ok((uid, ksk, q)) = qrx.recv() {
+                    atx.send((uid, server.answer(&q, &ksk).unwrap())).unwrap();
+                }
+            });
+            let mut users = Vec::new();
+            let mut states = std::collections::HashMap::new();
+            for (uid, _, receipt) in &want {
+                let (c, qtx) = (client.clone(), qtx.clone());
+                let (uid, receipt) = (*uid, *receipt);
+                users.push(thread::spawn(move || {
+                    let mut r = rng(&format!("user-rlwe-{uid}"));
+                    let (ksk, q, st) = c.query(receipt.slot, &mut r).unwrap();
+                    qtx.send((uid, ksk, q)).unwrap();
+                    (uid, st)
+                }));
+            }
+            drop(qtx);
+            for u in users {
+                let (uid, st) = u.join().unwrap();
+                states.insert(uid, st);
+            }
+            srv.join().unwrap();
+            let mut answers: Vec<(usize, Vec<u64>)> = arx.iter().collect();
+            assert_eq!(answers.len(), 12);
+            answers.reverse();
+            for (uid, ans) in answers {
+                let (_, payload, receipt) = &want[uid];
+                let raw = client.recover(&states[&uid], &ans).unwrap();
+                assert_eq!(&open_slot(&raw, receipt).unwrap(), payload, "rlwe user {uid}");
+            }
         }
 
         let mut r = rng("async-xor");
@@ -3944,13 +3706,28 @@ mod tests {
         let mut forged = board.slot(10).to_vec();
         forged[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(open_slot(&forged, receipt), Err(DeadDropError::Integrity));
-        let (server, hint) = LwePirServer::new(&board, [2u8; 32], 64).unwrap();
-        let client = LwePirClient::new(hint);
-        let (q, st) = client.query(receipt.slot, &mut r).unwrap();
-        let mut ans = server.answer(&q).unwrap();
-        ans[3] = ans[3].wrapping_add(1 << 30);
-        let raw = client.recover(&st, &ans).unwrap();
+
+        // Tampered DPF-XOR answer fails integrity check.
+        let [k0, k1] = dpf_gen(board.n_slots, receipt.slot, &mut r).unwrap();
+        let mut a0 = dpf_answer(&board, &k0).unwrap();
+        let a1 = dpf_answer(&replica, &k1).unwrap();
+        a0[3] ^= 0x40;
+        let raw = xor_reconstruct(&a0, &a1);
         assert_eq!(open_slot(&raw, receipt), Err(DeadDropError::Integrity));
+
+        // Tampered StreamReinsPIRe-PIR answer fails integrity check.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use dark_pouw::stream_reinspire::{StreamParams, Q_STREAM};
+            let (server, hint) =
+                StreamReinsPirePirServer::new(&board, stream_pir_seed(4, 32, 64), StreamParams::insecure_test(64)).unwrap();
+            let client = StreamReinsPirePirClient::new(hint);
+            let (ksk, q, st) = client.query(receipt.slot, &mut r).unwrap();
+            let mut ans = server.answer(&q, &ksk).unwrap();
+            ans[0] = (ans[0] + (1u64 << 50)) % Q_STREAM;
+            let raw = client.recover(&st, &ans).unwrap();
+            assert_eq!(open_slot(&raw, receipt), Err(DeadDropError::Integrity));
+        }
     }
 
     fn unit_vec(x: &mut Xof, d: usize) -> Vec<f64> {
@@ -4000,14 +3777,23 @@ mod tests {
         let mut board = Board::new(21, 16, 64).unwrap();
         let receipts = post_matches(&mut board, &matches).unwrap();
         let replica = board.clone();
-        let (server, hint) = LwePirServer::new(&board, [5u8; 32], LWE_DIM).unwrap();
-        let client = LwePirClient::new(hint);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (rlwe_server, rlwe_client) = {
+            use dark_pouw::stream_reinspire::StreamParams;
+            let (srv, hint) =
+                StreamReinsPirePirServer::new(&board, stream_pir_seed(21, 16, 64), StreamParams::insecure_test(64)).unwrap();
+            (srv, StreamReinsPirePirClient::new(hint))
+        };
         let mut r = rng("bio-pickup");
         for (m, rc) in matches.iter().zip(&receipts) {
             let a = Match::from_payload(&pickup_xor([&board, &replica], rc, &mut r).unwrap()).unwrap();
-            let b = Match::from_payload(&pickup_lwe(&server, &client, rc, &mut r).unwrap()).unwrap();
             let c = Match::from_payload(&pickup_dpf([&board, &replica], rc, &mut r).unwrap()).unwrap();
-            assert_eq!((&a, &b, &c), (m, m, m));
+            assert_eq!((&a, &c), (m, m));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let b = Match::from_payload(&pickup_stream_rlwe(&rlwe_server, &rlwe_client, rc, &mut r).unwrap()).unwrap();
+                assert_eq!(&b, m);
+            }
         }
         assert_eq!(Match::from_payload(&[0; 3]), None);
     }

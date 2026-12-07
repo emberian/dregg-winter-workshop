@@ -6,9 +6,11 @@ use std::net::SocketAddr;
 use std::process::Command;
 
 use common::{chi2_top_nibble, Daemon, Scratch};
-use dragons_breath_condenser::dead_drop::{os_rng, quantize_embeddings, BiometricSearch, DeadDropError, Match, Receipt};
+use dragons_breath_condenser::dead_drop::{
+    dpf_eval_all, os_rng, quantize_embeddings, BiometricSearch, DeadDropError, DpfKey, Match, Receipt,
+};
 use dragons_breath_condenser::dead_drop_net::{
-    epoch_meta, pickup_lwe_tcp, pickup_xor_tcp, post, unseal, DropError, Ticket,
+    epoch_meta, pickup_dpf_tcp, pickup_rlwe_tcp, pickup_xor_tcp, post, unseal, DropError, Ticket,
 };
 use dragons_breath_condenser::program::{ClearOutsourcer, ONE};
 use dragons_breath_core::field::Xof;
@@ -79,12 +81,12 @@ fn results_posted_by_a_departed_submitter_are_picked_up_privately() {
     assert_eq!((meta.epoch, meta.filled), (21, matches.len()));
     assert_eq!(meta, epoch_meta(b.addr).unwrap());
 
-    // a fresh process per pickup, both schemes
-    for (i, mode) in [(1usize, "xor"), (4, "lwe")] {
+    // a fresh process per pickup, across DPF-XOR, StreamReinsPIRe-PIR, and raw XOR
+    for (i, mode) in [(1usize, "dpf"), (2, "xor"), (4, "rlwe")] {
         let out = scratch.path(&format!("picked-{mode}"));
         let mut c = Command::new(BIN);
         c.args(["pickup", "--mode", mode, "--replica", &sa]);
-        if mode == "xor" {
+        if mode == "dpf" || mode == "xor" {
             c.args(["--replica", &sb]);
         }
         c.arg("--ticket").arg(scratch.path(&format!("ticket-{i}"))).arg("--out").arg(&out);
@@ -96,7 +98,11 @@ fn results_posted_by_a_departed_submitter_are_picked_up_privately() {
         (0..matches.len()).map(|i| Ticket::from_bytes(&std::fs::read(scratch.path(&format!("ticket-{i}"))).unwrap()).unwrap()).collect();
     let mut rng = os_rng();
     for (t, m) in tickets.iter().zip(&matches) {
-        for sealed in [pickup_xor_tcp(addrs, &t.receipt, &mut rng).unwrap(), pickup_lwe_tcp(a.addr, &t.receipt, &mut rng).unwrap()] {
+        for sealed in [
+            pickup_dpf_tcp(addrs, &t.receipt, &mut rng).unwrap(),
+            pickup_rlwe_tcp(a.addr, &t.receipt, &mut rng).unwrap(),
+            pickup_xor_tcp(addrs, &t.receipt, &mut rng).unwrap(),
+        ] {
             // the board holds ciphertext only
             assert!(!sealed.windows(m.to_payload().len()).any(|w| w == m.to_payload()));
             assert_eq!(Match::from_payload(&unseal(&t.key, t.receipt.epoch, &sealed).unwrap()), Some(*m));
@@ -105,14 +111,15 @@ fn results_posted_by_a_departed_submitter_are_picked_up_privately() {
 
     // a receipt with another address never opens
     let wrong = Receipt { address: [7; 32], ..tickets[0].receipt };
+    assert!(matches!(pickup_dpf_tcp(addrs, &wrong, &mut rng), Err(DropError::Board(DeadDropError::Integrity))));
+    assert!(matches!(pickup_rlwe_tcp(b.addr, &wrong, &mut rng), Err(DropError::Board(DeadDropError::Integrity))));
     assert!(matches!(pickup_xor_tcp(addrs, &wrong, &mut rng), Err(DropError::Board(DeadDropError::Integrity))));
-    assert!(matches!(pickup_lwe_tcp(b.addr, &wrong, &mut rng), Err(DropError::Board(DeadDropError::Integrity))));
 
     // what the servers see while one slot is fetched over and over
     let logged = |tag: &str| query_log(&std::fs::read(scratch.path(&format!("{tag}.queries"))).unwrap());
     let (before_a, before_b) = (logged("a").len(), logged("b").len());
     let target = &tickets[3].receipt;
-    let (xor_trials, lwe_trials) = (400, 48);
+    let (xor_trials, dpf_trials, rlwe_trials) = (400, 128, 4);
     for _ in 0..xor_trials {
         pickup_xor_tcp(addrs, target, &mut rng).unwrap();
     }
@@ -131,19 +138,42 @@ fn results_posted_by_a_departed_submitter_are_picked_up_privately() {
         assert_eq!(diff, vec![target.slot]);
     }
 
-    let before = logged("a").len();
-    for _ in 0..lwe_trials {
-        pickup_lwe_tcp(a.addr, target, &mut rng).unwrap();
+    // DPF-XOR query logs: uniform random root seeds per replica, fixed wire size, combined keys select target.slot.
+    let (before_dpf_a, before_dpf_b) = (logged("a").len(), logged("b").len());
+    for _ in 0..dpf_trials {
+        pickup_dpf_tcp(addrs, target, &mut rng).unwrap();
     }
-    let lwe = logged("a").split_off(before);
-    let word = |q: &[u8], i: usize| u32::from_le_bytes(q[4 * i..4 * i + 4].try_into().unwrap());
-    let wanted: Vec<u32> = lwe.iter().map(|(_, q)| word(q, target.slot)).collect();
-    let all: Vec<u32> = lwe.iter().flat_map(|(_, q)| (0..SLOTS).map(|i| word(q, i))).collect();
-    assert!(lwe.iter().all(|(k, q)| *k == 2 && q.len() == 4 * SLOTS));
-    assert!(chi2_top_nibble(&all, 28) < 60.0);
-    assert!(chi2_top_nibble(&wanted, 28) < 60.0);
+    let dpf_a = logged("a").split_off(before_dpf_a);
+    let dpf_b = logged("b").split_off(before_dpf_b);
+    assert_eq!((dpf_a.len(), dpf_b.len()), (dpf_trials, dpf_trials));
+    let mut seed_words_a = Vec::with_capacity(4 * dpf_trials);
+    for ((ka_kind, qa), (kb_kind, qb)) in dpf_a.iter().zip(&dpf_b) {
+        assert_eq!((*ka_kind, *kb_kind), (3, 3));
+        assert_eq!(qa.len(), qb.len());
+        let key_a = DpfKey::from_bytes(&qa[8..]).unwrap();
+        let key_b = DpfKey::from_bytes(&qb[8..]).unwrap();
+        for chunk in key_a.root_seed.chunks_exact(4) {
+            seed_words_a.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let bits_a = dpf_eval_all(&key_a);
+        let bits_b = dpf_eval_all(&key_b);
+        let diff: Vec<usize> = (0..SLOTS).filter(|&i| ((bits_a[i / 8] ^ bits_b[i / 8]) >> (i % 8)) & 1 == 1).collect();
+        assert_eq!(diff, vec![target.slot]);
+    }
+    assert!(chi2_top_nibble(&seed_words_a, 28) < 60.0);
+
+    // Single-server StreamReinsPIRe-PIR query logs: kind == 4, fixed wire length, freshly randomized per pickup.
+    let before_rlwe = logged("a").len();
+    for _ in 0..rlwe_trials {
+        pickup_rlwe_tcp(a.addr, target, &mut rng).unwrap();
+    }
+    let rlwe = logged("a").split_off(before_rlwe);
+    assert_eq!(rlwe.len(), rlwe_trials);
+    assert!(rlwe.iter().all(|(k, q)| *k == 4 && q.len() == rlwe[0].1.len()));
+    assert_ne!(rlwe[0].1, rlwe[1].1);
 
     // replicas that diverge are reported, not silently mixed
     post(a.addr, b"only on a").unwrap();
+    assert!(matches!(pickup_dpf_tcp(addrs, target, &mut rng), Err(DropError::ReplicaMismatch)));
     assert!(matches!(pickup_xor_tcp(addrs, target, &mut rng), Err(DropError::ReplicaMismatch)));
 }
