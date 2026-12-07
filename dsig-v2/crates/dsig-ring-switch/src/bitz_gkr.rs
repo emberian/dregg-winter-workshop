@@ -139,7 +139,7 @@ pub(crate) fn fold_in_place(v: &mut Vec<BinExt>, r: BinExt) {
 
 /// Constant-time in-place fold for ZK provers: executes `lo ^ (r * (lo ^ hi))` unconditionally
 /// without branching on `lo == hi`.
-pub(crate) fn fold_in_place_ct(v: &mut Vec<BinExt>, r: BinExt) {
+pub fn fold_in_place_ct(v: &mut Vec<BinExt>, r: BinExt) {
     let half = v.len() / 2;
     if half <= (1 << 13) {
         for j in 0..half {
@@ -171,13 +171,13 @@ fn split_even_odd(mut v: Vec<BinExt>) -> (Vec<BinExt>, Vec<BinExt>) {
 
 /// Characteristic-2 single-variable equality polynomial `eq(z, x) = (1 + z)(1 + x) + z x = 1 + z + x`.
 #[inline(always)]
-pub(crate) fn eq1(z: BinExt, x: BinExt) -> BinExt {
+pub fn eq1(z: BinExt, x: BinExt) -> BinExt {
     BinExt::ONE ^ z ^ x
 }
 
 /// Product sumcheck oracle for one GKR layer: computes the cubic round polynomial of
 /// `sum_{y in {0,1}^vars} eq(point, y) A(y) B(y)`.
-pub(crate) trait LayerProdOracle {
+pub trait LayerProdOracle {
     fn vars(&self) -> usize;
     /// `[P(0), P(1), c2, c3]` of `P(X) = c0 + c1 X + c2 X^2 + c3 X^3` for the current round.
     fn round_cubic(&mut self) -> [BinExt; 4];
@@ -189,7 +189,7 @@ pub(crate) trait LayerProdOracle {
 }
 
 /// Dense in-memory [`LayerProdOracle`] over `(e, a, b)` with in-place folding.
-pub(crate) struct DenseOracle {
+pub struct DenseOracle {
     pub(crate) e: Vec<BinExt>,
     pub(crate) a: Vec<BinExt>,
     pub(crate) b: Vec<BinExt>,
@@ -205,7 +205,7 @@ impl DenseOracle {
         Self { e, a, b, vars, constant_time: false }
     }
 
-    pub(crate) fn new_ct(e: Vec<BinExt>, a: Vec<BinExt>, b: Vec<BinExt>) -> Self {
+    pub fn new_ct(e: Vec<BinExt>, a: Vec<BinExt>, b: Vec<BinExt>) -> Self {
         let len = e.len();
         debug_assert!(len.is_power_of_two() && a.len() == len && b.len() == len);
         let vars = len.trailing_zeros() as usize;
@@ -216,7 +216,7 @@ impl DenseOracle {
 /// Combine one pair `(e0, e1, a0, a1, b0, b1)` into `[c0, eval1, c2, c3]` using 8 multiplications
 /// (using `c2 = e1 * (da * db) ^ de * (a0*b0 ^ a1*b1)` in characteristic 2).
 #[inline(always)]
-pub(crate) fn pair_cubic(
+pub fn pair_cubic(
     e0: BinExt,
     e1: BinExt,
     a0: BinExt,
@@ -254,7 +254,7 @@ pub(crate) fn pair_cubic_right_one(e0: BinExt, e1: BinExt, a0: BinExt, b0: BinEx
 /// Constant-time [`pair_cubic`] when the right operand `(a1, b1)` is publicly known structural
 /// `ONE` padding: executes 4 multiplications unconditionally without branching on secret `(a0, b0)`.
 #[inline(always)]
-pub(crate) fn pair_cubic_right_one_ct(e0: BinExt, e1: BinExt, a0: BinExt, b0: BinExt) -> [BinExt; 4] {
+pub fn pair_cubic_right_one_ct(e0: BinExt, e1: BinExt, a0: BinExt, b0: BinExt) -> [BinExt; 4] {
     let ab0 = a0 * b0;
     let c0 = e0 * ab0;
     let s = a0 ^ b0;
@@ -708,7 +708,7 @@ impl<O: LayerProdOracle> RoundOracle for ZkLayerOracle<'_, O> {
 
 /// Drive zero-knowledge GKR across layers `m = 1..=prod_vars` using caller-supplied layer oracles.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prove_zk_from_layers<O: LayerProdOracle>(
+pub fn prove_zk_from_layers<O: LayerProdOracle>(
     outputs: Vec<BinExt>,
     batch_vars: usize,
     prod_vars: usize,

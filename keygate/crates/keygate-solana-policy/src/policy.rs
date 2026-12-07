@@ -33,7 +33,7 @@ pub const PERSISTED_STATE_MAC_DOMAIN: &str = "keygate-solana-policy/persisted-st
 /// Magic header for canonical authenticated `PolicyEngine` persisted state snapshots.
 pub const PERSISTED_STATE_MAGIC: [u8; 8] = *b"KGSPLV01";
 /// Wire version for canonical authenticated `PolicyEngine` persisted state snapshots.
-pub const PERSISTED_STATE_VERSION: u32 = 1;
+pub const PERSISTED_STATE_VERSION: u32 = 2;
 /// Standard Solana epoch length in slots (`432,000` slots).
 pub const DEFAULT_SOLANA_SLOTS_PER_EPOCH: u64 = 432_000;
 
@@ -406,6 +406,29 @@ pub enum PolicyError {
         claimed_price: u64,
         trusted_price: u64,
     },
+    #[error(
+        "claimed pre-trade balance {claimed_balance} for asset {asset} does not match trusted balance {trusted_balance}"
+    )]
+    UntrustedBalanceMismatch {
+        asset: u8,
+        claimed_balance: u64,
+        trusted_balance: u64,
+    },
+    #[error("untrusted vault balance snapshot: {reason}")]
+    UntrustedVaultSnapshot { reason: &'static str },
+    #[error(
+        "persisted snapshot rollback detected: snapshot (gen={snapshot_generation}, nonce={snapshot_nonce}, slot={snapshot_slot}) regressed behind seal (gen={sealed_generation}, nonce={sealed_nonce}, slot={sealed_slot})"
+    )]
+    SnapshotRollbackDetected {
+        snapshot_generation: u64,
+        sealed_generation: u64,
+        snapshot_nonce: u64,
+        sealed_nonce: u64,
+        snapshot_slot: u64,
+        sealed_slot: u64,
+    },
+    #[error("persisted snapshot digest does not match sealed state at the same generation")]
+    SnapshotDigestMismatch,
     #[error("policy admission receipt digest does not match receipt fields")]
     InvalidReceiptDigest,
     #[error("corrupt or unauthenticated persisted policy state: {0}")]
@@ -486,6 +509,17 @@ impl PreparedAction {
     }
 }
 
+/// Monotonic anti-rollback seal binding a persisted [`PolicyEngine`] snapshot's
+/// generation, nonce, slot, policy version, and BLAKE3 snapshot digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateSeal {
+    pub generation: u64,
+    pub last_nonce: u64,
+    pub last_slot: u64,
+    pub policy_version: u64,
+    pub snapshot_digest: [u8; 32],
+}
+
 /// Deterministic off-chain policy engine enforcing owner-signed `VaultPolicy`,
 /// cumulative drawdown, sliding-window & epoch velocity caps, and linear
 /// portfolio/position limits.
@@ -493,6 +527,7 @@ impl PreparedAction {
 pub struct PolicyEngine {
     signed_policy: SignedVaultPolicy,
     policy_hash: [u8; 32],
+    state_generation: u64,
     high_water_mark_usd: u64,
     last_nonce: u64,
     last_slot: u64,
@@ -522,6 +557,7 @@ impl PolicyEngine {
         Ok(Self {
             signed_policy,
             policy_hash,
+            state_generation: 0,
             high_water_mark_usd: initial_high_water_mark_usd,
             last_nonce: 0,
             last_slot: initial_last_slot,
@@ -538,6 +574,10 @@ impl PolicyEngine {
 
     pub fn policy_hash(&self) -> [u8; 32] {
         self.policy_hash
+    }
+
+    pub fn state_generation(&self) -> u64 {
+        self.state_generation
     }
 
     pub fn high_water_mark_usd(&self) -> u64 {
@@ -568,12 +608,79 @@ impl PolicyEngine {
         self.paused
     }
 
-    /// Serialize the monotonic policy engine state (`last_nonce`, `last_slot`, `current_epoch`,
-    /// `epoch_spent_usd`, `high_water_mark_usd`, `window_log`, `paused`) into a canonical
-    /// little-endian byte snapshot authenticated with a keyed BLAKE3 MAC derived from `auth_key`.
+    /// Compute the canonical [`StateSeal`] for this engine state and its
+    /// serialized `persisted_bytes`.
+    pub fn state_seal(&self, persisted_bytes: &[u8]) -> StateSeal {
+        StateSeal {
+            generation: self.state_generation,
+            last_nonce: self.last_nonce,
+            last_slot: self.last_slot,
+            policy_version: self.signed_policy.policy.policy_version,
+            snapshot_digest: *blake3::hash(persisted_bytes).as_bytes(),
+        }
+    }
+
+    /// Verify that this engine state and its serialized `persisted_bytes` have
+    /// not rolled back behind or forked at the same generation as `sealed`.
+    pub fn verify_against_seal(
+        &self,
+        persisted_bytes: &[u8],
+        sealed: &StateSeal,
+    ) -> Result<(), PolicyError> {
+        if self.state_generation < sealed.generation
+            || self.last_nonce < sealed.last_nonce
+            || self.last_slot < sealed.last_slot
+            || self.signed_policy.policy.policy_version < sealed.policy_version
+        {
+            return Err(PolicyError::SnapshotRollbackDetected {
+                snapshot_generation: self.state_generation,
+                sealed_generation: sealed.generation,
+                snapshot_nonce: self.last_nonce,
+                sealed_nonce: sealed.last_nonce,
+                snapshot_slot: self.last_slot,
+                sealed_slot: sealed.last_slot,
+            });
+        }
+        if self.state_generation == sealed.generation
+            && *blake3::hash(persisted_bytes).as_bytes() != sealed.snapshot_digest
+        {
+            return Err(PolicyError::SnapshotDigestMismatch);
+        }
+        Ok(())
+    }
+
+    /// Ratchet the high-water mark strictly from broker-verified settled on-chain
+    /// balances and verified oracle reference prices.
+    ///
+    /// Increments `state_generation` if and only if `high_water_mark_usd`
+    /// increases, and returns the updated high-water mark in USD-micros.
+    pub fn record_verified_settlement(
+        &mut self,
+        verified_balances: &[u64; MAX_ASSETS],
+        verified_oracle_prices: &[u64; MAX_ASSETS],
+    ) -> Result<u64, PolicyError> {
+        self.signed_policy.policy.position_limits.validate_shape()?;
+        let n_assets = self.signed_policy.policy.position_limits.num_assets as usize;
+        let nav_usd = compute_nav_usd(verified_balances, verified_oracle_prices, n_assets)
+            .ok_or(PolicyError::InvalidOraclePrice)?;
+        if nav_usd > self.high_water_mark_usd {
+            let next_generation = self
+                .state_generation
+                .checked_add(1)
+                .ok_or(PolicyError::ArithmeticOverflow)?;
+            self.high_water_mark_usd = nav_usd;
+            self.state_generation = next_generation;
+        }
+        Ok(self.high_water_mark_usd)
+    }
+
+    /// Serialize the monotonic policy engine state (`state_generation`, `last_nonce`,
+    /// `last_slot`, `current_epoch`, `epoch_spent_usd`, `high_water_mark_usd`,
+    /// `window_log`, `paused`) into a canonical little-endian byte snapshot
+    /// authenticated with a keyed BLAKE3 MAC derived from `auth_key`.
     pub fn to_persisted_bytes(&self, auth_key: &[u8; 32]) -> Vec<u8> {
         let policy = &self.signed_policy.policy;
-        let body_len = 8 + 4 + 32 * 4 + 8 * 6 + 1 + 4 + self.window_log.len() * 16;
+        let body_len = 8 + 4 + 32 * 4 + 8 * 7 + 1 + 4 + self.window_log.len() * 16;
         let mut out = Vec::with_capacity(body_len + 32);
         out.extend_from_slice(&PERSISTED_STATE_MAGIC);
         out.extend_from_slice(&PERSISTED_STATE_VERSION.to_le_bytes());
@@ -582,6 +689,7 @@ impl PolicyEngine {
         out.extend_from_slice(&policy.cluster_id);
         out.extend_from_slice(&self.policy_hash);
         out.extend_from_slice(&policy.policy_version.to_le_bytes());
+        out.extend_from_slice(&self.state_generation.to_le_bytes());
         out.extend_from_slice(&self.high_water_mark_usd.to_le_bytes());
         out.extend_from_slice(&self.last_nonce.to_le_bytes());
         out.extend_from_slice(&self.last_slot.to_le_bytes());
@@ -607,7 +715,7 @@ impl PolicyEngine {
         signed_policy: SignedVaultPolicy,
         auth_key: &[u8; 32],
     ) -> Result<Self, PolicyError> {
-        const FIXED_BODY_LEN: usize = 8 + 4 + 32 * 4 + 8 * 6 + 1 + 4;
+        const FIXED_BODY_LEN: usize = 8 + 4 + 32 * 4 + 8 * 7 + 1 + 4;
         if bytes.len() < FIXED_BODY_LEN + 32 {
             return Err(PolicyError::CorruptPersistedState("truncated snapshot"));
         }
@@ -639,13 +747,14 @@ impl PolicyEngine {
         let cluster_id: [u8; 32] = body[76..108].try_into().unwrap();
         let policy_hash: [u8; 32] = body[108..140].try_into().unwrap();
         let policy_version = u64::from_le_bytes(body[140..148].try_into().unwrap());
-        let high_water_mark_usd = u64::from_le_bytes(body[148..156].try_into().unwrap());
-        let last_nonce = u64::from_le_bytes(body[156..164].try_into().unwrap());
-        let last_slot = u64::from_le_bytes(body[164..172].try_into().unwrap());
-        let current_epoch = u64::from_le_bytes(body[172..180].try_into().unwrap());
-        let epoch_spent_usd = u64::from_le_bytes(body[180..188].try_into().unwrap());
-        let paused_byte = body[188];
-        let window_len = u32::from_le_bytes(body[189..193].try_into().unwrap()) as usize;
+        let state_generation = u64::from_le_bytes(body[148..156].try_into().unwrap());
+        let high_water_mark_usd = u64::from_le_bytes(body[156..164].try_into().unwrap());
+        let last_nonce = u64::from_le_bytes(body[164..172].try_into().unwrap());
+        let last_slot = u64::from_le_bytes(body[172..180].try_into().unwrap());
+        let current_epoch = u64::from_le_bytes(body[180..188].try_into().unwrap());
+        let epoch_spent_usd = u64::from_le_bytes(body[188..196].try_into().unwrap());
+        let paused_byte = body[196];
+        let window_len = u32::from_le_bytes(body[197..201].try_into().unwrap()) as usize;
 
         if program_id != policy.program_id
             || vault_id != policy.vault_id
@@ -655,6 +764,11 @@ impl PolicyEngine {
         {
             return Err(PolicyError::CorruptPersistedState(
                 "persisted snapshot does not match signed policy",
+            ));
+        }
+        if state_generation < last_nonce {
+            return Err(PolicyError::CorruptPersistedState(
+                "state_generation behind last_nonce",
             ));
         }
         if high_water_mark_usd == 0 {
@@ -699,6 +813,7 @@ impl PolicyEngine {
         Ok(Self {
             signed_policy,
             policy_hash,
+            state_generation,
             high_water_mark_usd,
             last_nonce,
             last_slot,
@@ -726,8 +841,13 @@ impl PolicyEngine {
                 current: self.signed_policy.policy.policy_version,
             });
         }
+        let next_generation = self
+            .state_generation
+            .checked_add(1)
+            .ok_or(PolicyError::ArithmeticOverflow)?;
         self.policy_hash = next.policy.signing_digest();
         self.signed_policy = next;
+        self.state_generation = next_generation;
         self.paused = false;
         Ok(())
     }
@@ -949,31 +1069,54 @@ impl PolicyEngine {
                     });
                 }
 
-                // Exact post-trade portfolio vector x'.
-                let mut post_balances = ctx.pre_balances;
-                post_balances[in_asset as usize] = have_in
+                // Verified pre-trade NAV from broker-authoritative balances.
+                let pre_nav_usd = compute_nav_usd(&ctx.pre_balances, &ctx.oracle_prices, n_assets)
+                    .ok_or(PolicyError::InvalidOraclePrice)?;
+
+                // Worst-case post-trade portfolio vector using the action's hard `min_amount_out`
+                // floor, plus the quoted post-trade portfolio vector x' using `executed_amount_out`.
+                let remaining_in = have_in
                     .checked_sub(amount_in)
                     .ok_or(PolicyError::ArithmeticOverflow)?;
+                let mut worst_post_balances = ctx.pre_balances;
+                worst_post_balances[in_asset as usize] = remaining_in;
+                worst_post_balances[out_asset as usize] = worst_post_balances[out_asset as usize]
+                    .checked_add(min_amount_out)
+                    .ok_or(PolicyError::ArithmeticOverflow)?;
+
+                let mut post_balances = ctx.pre_balances;
+                post_balances[in_asset as usize] = remaining_in;
                 post_balances[out_asset as usize] = post_balances[out_asset as usize]
                     .checked_add(ctx.executed_amount_out)
                     .ok_or(PolicyError::ArithmeticOverflow)?;
 
                 // Cumulative drawdown check against monotonically ratcheted HWM.
+                // Check the minimum of worst-case (`min_amount_out`) and quoted
+                // (`executed_amount_out`) post-trade NAV so a compromised caller cannot
+                // hide a drawdown breach by inflating `ctx.executed_amount_out`.
+                let worst_post_nav_usd =
+                    compute_nav_usd(&worst_post_balances, &ctx.oracle_prices, n_assets)
+                        .ok_or(PolicyError::InvalidOraclePrice)?;
                 let post_nav_usd = compute_nav_usd(&post_balances, &ctx.oracle_prices, n_assets)
                     .ok_or(PolicyError::InvalidOraclePrice)?;
+                let effective_post_nav_usd = worst_post_nav_usd.min(post_nav_usd);
+                // Only ratchet HWM from verified pre-trade on-chain balances (`pre_nav_usd`),
+                // never from unverified caller-supplied `ctx.executed_amount_out`.
+                let next_hwm_usd = self.high_water_mark_usd.max(pre_nav_usd);
                 let min_allowed_usd =
-                    min_allowed_nav(self.high_water_mark_usd, policy.max_drawdown_bps)
+                    min_allowed_nav(next_hwm_usd, policy.max_drawdown_bps)
                         .ok_or(PolicyError::ArithmeticOverflow)?;
-                if post_nav_usd < min_allowed_usd {
+                if effective_post_nav_usd < min_allowed_usd {
                     return Err(PolicyError::CumulativeDrawdownBreached {
-                        post_nav_usd,
+                        post_nav_usd: effective_post_nav_usd,
                         min_allowed_usd,
-                        hwm_usd: self.high_water_mark_usd,
+                        hwm_usd: next_hwm_usd,
                     });
                 }
-                let next_hwm_usd = self.high_water_mark_usd.max(post_nav_usd);
 
-                // Deterministic linear portfolio/position limits (`A x' <= b`).
+                // Deterministic linear portfolio/position limits (`A x' <= b`), verified on both
+                // worst-case (`min_amount_out`) and quoted (`executed_amount_out`) post-balances.
+                policy.position_limits.check(worst_post_balances)?;
                 let position_check = policy.position_limits.check(post_balances)?;
 
                 let receipt = PolicyAdmissionReceipt::build(
@@ -1050,6 +1193,20 @@ impl PolicyEngine {
                 last_slot: self.last_slot,
             });
         }
+        let next_generation = self
+            .state_generation
+            .checked_add(1)
+            .ok_or(PolicyError::ArithmeticOverflow)?;
+        if prepared.notional_usd > 0 {
+            if let Some(&(last_slot, last_usd)) = self.window_log.back() {
+                if last_slot == prepared.next_slot {
+                    last_usd
+                        .checked_add(prepared.notional_usd)
+                        .ok_or(PolicyError::ArithmeticOverflow)?;
+                }
+            }
+        }
+        self.state_generation = next_generation;
         self.last_nonce = prepared.next_nonce;
         self.last_slot = prepared.next_slot;
         self.current_epoch = prepared.next_epoch;

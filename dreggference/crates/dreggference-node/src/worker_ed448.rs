@@ -372,6 +372,8 @@ pub enum WorkerSignerError {
     JournalLocked,
     #[error("corrupt or mismatched commitment journal")]
     CorruptJournal,
+    #[error("Ed448 persistent signer is not configured on this worker")]
+    SignerNotConfigured,
 }
 
 /// Cached commitment record for one `(channel, seq)` slot.
@@ -451,6 +453,38 @@ fn compact_tmp_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".compact.tmp");
     PathBuf::from(os)
+}
+
+fn remove_file_checked(path: &Path) -> Result<(), WorkerSignerError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(WorkerSignerError::Io(e.to_string())),
+    }
+}
+
+#[cfg(unix)]
+fn fsync_parent_dir(path: &Path) -> Result<(), WorkerSignerError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = File::open(parent).map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+    dir.sync_all()
+        .map_err(|e| WorkerSignerError::Io(e.to_string()))
+}
+
+#[cfg(not(unix))]
+fn fsync_parent_dir(_path: &Path) -> Result<(), WorkerSignerError> {
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JournalFrontier {
+    per_channel_max_seq: BTreeMap<[u8; 32], u64>,
+    per_channel_retired: BTreeMap<[u8; 32], u64>,
+    global_max_seq: u64,
+    entry_count: usize,
 }
 
 /// Bounded and optionally crash-persistent idempotent signing guard for worker
@@ -541,10 +575,29 @@ impl WorkerEd448Signer {
         expected_hdr[8 + PUBLIC_KEY_LEN + 8..].copy_from_slice(&pq_root);
 
         // Recover cleanly if a prior process crashed mid-compaction after syncing `.compact.tmp`.
+        // Only promote `.compact.tmp` if the live journal is empty/corrupt OR `.compact.tmp`'s
+        // frontier dominates the live journal on every channel, sequence, and retired watermark.
         let tmp_path = compact_tmp_path(path);
         if tmp_path.exists() {
-            if let Ok(tmp_bytes) = std::fs::read(&tmp_path) {
-                if Self::validate_journal_image(&tmp_bytes, &expected_hdr) {
+            let mut live_raw = Vec::new();
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+            file.read_to_end(&mut live_raw)
+                .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+            let live_frontier = if live_raw.is_empty() {
+                None
+            } else {
+                Self::parse_journal_frontier(&live_raw, &expected_hdr)
+            };
+            let tmp_frontier = std::fs::read(&tmp_path).ok().and_then(|b| {
+                Self::parse_journal_frontier(&b, &expected_hdr).map(|f| (b, f))
+            });
+            if let Some((tmp_bytes, tmp_f)) = tmp_frontier {
+                let promote = match &live_frontier {
+                    None => true,
+                    Some(live_f) => Self::frontier_dominates(&tmp_f, live_f),
+                };
+                if promote {
                     file.seek(SeekFrom::Start(0))
                         .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
                     file.write_all(&tmp_bytes)
@@ -555,7 +608,8 @@ impl WorkerEd448Signer {
                         .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
                 }
             }
-            let _ = std::fs::remove_file(&tmp_path);
+            remove_file_checked(&tmp_path)?;
+            fsync_parent_dir(path)?;
         }
 
         let file_len = file
@@ -576,10 +630,13 @@ impl WorkerEd448Signer {
         };
 
         if file_len == 0 {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
             file.write_all(&expected_hdr)
                 .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
             file.sync_data()
                 .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+            fsync_parent_dir(path)?;
         } else {
             if file_len < JOURNAL_HEADER_LEN
                 || (file_len - JOURNAL_HEADER_LEN) % JOURNAL_RECORD_LEN != 0
@@ -681,6 +738,7 @@ impl WorkerEd448Signer {
                     tmp.sync_data()
                         .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
                 }
+                fsync_parent_dir(path)?;
                 file.seek(SeekFrom::Start(0))
                     .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
                 file.write_all(&compacted)
@@ -689,7 +747,8 @@ impl WorkerEd448Signer {
                     .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
                 file.sync_data()
                     .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
-                let _ = std::fs::remove_file(&tmp_path);
+                remove_file_checked(&tmp_path)?;
+                fsync_parent_dir(path)?;
             }
             file.seek(SeekFrom::End(0))
                 .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
@@ -699,23 +758,114 @@ impl WorkerEd448Signer {
         Ok(signer)
     }
 
-    fn validate_journal_image(raw: &[u8], expected_hdr: &[u8; JOURNAL_HEADER_LEN]) -> bool {
+    fn parse_journal_frontier(
+        raw: &[u8],
+        expected_hdr: &[u8; JOURNAL_HEADER_LEN],
+    ) -> Option<JournalFrontier> {
         if raw.len() < JOURNAL_HEADER_LEN
             || (raw.len() - JOURNAL_HEADER_LEN) % JOURNAL_RECORD_LEN != 0
             || &raw[..JOURNAL_HEADER_LEN] != expected_hdr
         {
-            return false;
+            return None;
         }
+        let mut seen_commitments: BTreeMap<([u8; 32], u64), SignedCommitmentRecord> =
+            BTreeMap::new();
+        let mut per_channel_max_seq: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let mut per_channel_retired: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let mut global_max_seq = 0u64;
+
         for chunk in raw[JOURNAL_HEADER_LEN..].chunks_exact(JOURNAL_RECORD_LEN) {
             let payload: &[u8; JOURNAL_RECORD_PAYLOAD_LEN] =
                 chunk[..JOURNAL_RECORD_PAYLOAD_LEN].try_into().unwrap();
             let tag = &chunk[JOURNAL_RECORD_PAYLOAD_LEN..];
             if tag != journal_record_tag(payload) {
+                return None;
+            }
+            let kind = payload[0];
+            let channel: [u8; 32] = arr(payload, 1);
+            let seq = word(payload, 33);
+            match kind {
+                RECORD_KIND_COMMITMENT => {
+                    let rec = SignedCommitmentRecord {
+                        issued_slot: word(payload, 41),
+                        y_root: arr(payload, 49),
+                        payload_digest: arr(payload, 81),
+                        signature: arr(payload, 113),
+                    };
+                    if let Some(prev) = seen_commitments.get(&(channel, seq)) {
+                        if *prev != rec {
+                            return None;
+                        }
+                    } else {
+                        seen_commitments.insert((channel, seq), rec);
+                    }
+                    let max_e = per_channel_max_seq.entry(channel).or_insert(0);
+                    if seq > *max_e {
+                        *max_e = seq;
+                    }
+                    if seq > global_max_seq {
+                        global_max_seq = seq;
+                    }
+                }
+                RECORD_KIND_RETIRED => {
+                    let ret_e = per_channel_retired.entry(channel).or_insert(0);
+                    if seq > *ret_e {
+                        *ret_e = seq;
+                    }
+                    let max_e = per_channel_max_seq.entry(channel).or_insert(0);
+                    if seq > *max_e {
+                        *max_e = seq;
+                    }
+                    if seq > global_max_seq {
+                        global_max_seq = seq;
+                    }
+                }
+                _ => return None,
+            }
+        }
+
+        let active_count = seen_commitments
+            .keys()
+            .filter(|(ch, seq)| per_channel_retired.get(ch).is_none_or(|&r| *seq > r))
+            .count();
+        let entry_count = active_count + per_channel_retired.len();
+
+        Some(JournalFrontier {
+            per_channel_max_seq,
+            per_channel_retired,
+            global_max_seq,
+            entry_count,
+        })
+    }
+
+    fn frontier_dominates(cand: &JournalFrontier, live: &JournalFrontier) -> bool {
+        if cand.global_max_seq < live.global_max_seq
+            || cand.per_channel_max_seq.len() < live.per_channel_max_seq.len()
+        {
+            return false;
+        }
+        for (ch, &live_max) in &live.per_channel_max_seq {
+            if !cand
+                .per_channel_max_seq
+                .get(ch)
+                .is_some_and(|&cand_max| cand_max >= live_max)
+            {
                 return false;
             }
-            if !matches!(payload[0], RECORD_KIND_COMMITMENT | RECORD_KIND_RETIRED) {
+        }
+        for (ch, &live_ret) in &live.per_channel_retired {
+            if !cand
+                .per_channel_retired
+                .get(ch)
+                .is_some_and(|&cand_ret| cand_ret >= live_ret)
+            {
                 return false;
             }
+        }
+        if cand.per_channel_retired == live.per_channel_retired
+            && cand.entry_count < live.entry_count
+        {
+            return false;
         }
         true
     }
@@ -1081,5 +1231,169 @@ mod tests {
                 retired_through: 13,
             })
         );
+    }
+
+    #[test]
+    fn stale_compact_tmp_does_not_roll_back_live_journal() {
+        let (_, worker, _, base_rc) = fixture();
+        let (epoch, pq_root) = (4u64, [0x77; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("worker_stale_tmp.log");
+        let tmp_path = compact_tmp_path(&journal_path);
+
+        let mk_rc = |ch: [u8; 32], seq: u64, slot: u64| {
+            let mut r = base_rc;
+            r.channel = ch;
+            r.seq = seq;
+            r.issued_slot = slot;
+            r.sign(&worker)
+        };
+
+        // 1. Sign seq 1..=2 and snapshot the valid journal image as a stale `.compact.tmp`.
+        let mut sigs = Vec::new();
+        {
+            let mut signer =
+                WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 16)
+                    .unwrap();
+            for seq in 1u64..=2 {
+                sigs.push(signer.sign_commitment(&mk_rc(base_rc.channel, seq, 1_000 + seq)).unwrap());
+            }
+        }
+        let stale_tmp_bytes = std::fs::read(&journal_path).unwrap();
+
+        // 2. Advance live journal through seq 3..=5, then drop a stale `.compact.tmp` from seq 1..=2.
+        {
+            let mut signer =
+                WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 16)
+                    .unwrap();
+            for seq in 3u64..=5 {
+                sigs.push(signer.sign_commitment(&mk_rc(base_rc.channel, seq, 1_000 + seq)).unwrap());
+            }
+        }
+        std::fs::write(&tmp_path, &stale_tmp_bytes).unwrap();
+        assert!(tmp_path.exists());
+
+        // 3. Reopening MUST delete the stale `.compact.tmp` WITHOUT rolling back seq 3..=5!
+        let mut reopened =
+            WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 16)
+                .unwrap();
+        assert!(!tmp_path.exists(), "stale .compact.tmp must be unlinked on open");
+        assert_eq!(reopened.len(), 5, "all 5 live commitments must survive stale .compact.tmp");
+        for seq in 1u64..=5 {
+            let same = mk_rc(base_rc.channel, seq, 1_000 + seq);
+            assert_eq!(reopened.sign_commitment(&same).unwrap(), sigs[(seq - 1) as usize]);
+            let equiv = mk_rc(base_rc.channel, seq, 2_000 + seq);
+            assert_eq!(
+                reopened.sign_commitment(&equiv),
+                Err(WorkerSignerError::EquivocationRefused {
+                    channel: base_rc.channel,
+                    seq,
+                }),
+                "seq {seq} must remain enforced against equivocation"
+            );
+        }
+
+        // 4. Multi-channel dominance check: a `.compact.tmp` missing another live channel is
+        //    also stale and must never roll back the live journal.
+        let ch_b = [0xC2; 32];
+        let sig_b1 = reopened.sign_commitment(&mk_rc(ch_b, 1, 1_500)).unwrap();
+        drop(reopened);
+        std::fs::write(&tmp_path, &stale_tmp_bytes).unwrap();
+        let mut reopened2 =
+            WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 16)
+                .unwrap();
+        assert!(!tmp_path.exists());
+        assert_eq!(reopened2.sign_commitment(&mk_rc(ch_b, 1, 1_500)).unwrap(), sig_b1);
+        assert_eq!(
+            reopened2.sign_commitment(&mk_rc(ch_b, 1, 9_999)),
+            Err(WorkerSignerError::EquivocationRefused {
+                channel: ch_b,
+                seq: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn torn_live_journal_recovers_cleanly_from_valid_compact_tmp() {
+        let (_, worker, _, base_rc) = fixture();
+        let (epoch, pq_root) = (4u64, [0x77; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("worker_torn_live.log");
+        let tmp_path = compact_tmp_path(&journal_path);
+
+        let mk_rc = |seq: u64, slot: u64| {
+            let mut r = base_rc;
+            r.seq = seq;
+            r.issued_slot = slot;
+            r.sign(&worker)
+        };
+
+        let mut sigs = Vec::new();
+        {
+            let mut signer =
+                WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 16)
+                    .unwrap();
+            for seq in 1u64..=3 {
+                sigs.push(signer.sign_commitment(&mk_rc(seq, 1_000 + seq)).unwrap());
+            }
+        }
+        let valid_image = std::fs::read(&journal_path).unwrap();
+
+        // Case A: live journal torn mid-frame (truncated) during compaction.
+        std::fs::write(&tmp_path, &valid_image).unwrap();
+        std::fs::write(&journal_path, &valid_image[..JOURNAL_HEADER_LEN + 17]).unwrap();
+        {
+            let mut recovered = WorkerEd448Signer::open_persistent(
+                worker.clone(),
+                epoch,
+                pq_root,
+                &journal_path,
+                16,
+            )
+            .unwrap();
+            assert!(!tmp_path.exists(), ".compact.tmp must be unlinked after promotion");
+            assert_eq!(recovered.len(), 3);
+            for seq in 1u64..=3 {
+                assert_eq!(
+                    recovered.sign_commitment(&mk_rc(seq, 1_000 + seq)).unwrap(),
+                    sigs[(seq - 1) as usize]
+                );
+                assert_eq!(
+                    recovered.sign_commitment(&mk_rc(seq, 9_000 + seq)),
+                    Err(WorkerSignerError::EquivocationRefused {
+                        channel: base_rc.channel,
+                        seq,
+                    })
+                );
+            }
+        }
+
+        // Case B: live journal has corrupted MAC tag byte while `.compact.tmp` is valid.
+        let mut corrupt_live = valid_image.clone();
+        let last = corrupt_live.len() - 1;
+        corrupt_live[last] ^= 0xFF;
+        std::fs::write(&journal_path, &corrupt_live).unwrap();
+        std::fs::write(&tmp_path, &valid_image).unwrap();
+        {
+            let mut recovered = WorkerEd448Signer::open_persistent(
+                worker.clone(),
+                epoch,
+                pq_root,
+                &journal_path,
+                16,
+            )
+            .unwrap();
+            assert!(!tmp_path.exists());
+            assert_eq!(recovered.len(), 3);
+            assert_eq!(
+                recovered.sign_commitment(&mk_rc(2, 1_002)).unwrap(),
+                sigs[1]
+            );
+        }
+
+        // Subsequent normal reload after recovery succeeds with the promoted live image.
+        let reloaded =
+            WorkerEd448Signer::open_persistent(worker, epoch, pq_root, &journal_path, 16).unwrap();
+        assert_eq!(reloaded.len(), 3);
     }
 }

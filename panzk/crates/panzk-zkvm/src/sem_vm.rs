@@ -59,7 +59,7 @@ use crate::simd_jit::CompiledWordWitness;
 const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v2";
 const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v2";
 const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v2";
-const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v1";
+const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v2";
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
 pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM2";
@@ -1655,10 +1655,14 @@ struct EntrySystem {
     w_pre_root: [usize; 4],
     w_post_root: [usize; 4],
     w_settled_root: [usize; 4],
+    /// Present only in oblivious ZK mode: public `EnvelopeBucket::fuel_envelope` bound verified in
+    /// ZK via `actual_fuel_spent = w_fuel_in - w_fuel_out <= w_fuel_envelope` without pinning
+    /// cleartext `w_fuel_out`.
+    w_fuel_envelope: Option<usize>,
     arena_reads: Vec<ArenaQueryPort>,
 }
 
-fn build_entry_system(root_mode: StateRootMode) -> EntrySystem {
+fn build_entry_system(root_mode: StateRootMode, oblivious: bool) -> EntrySystem {
     let mut next = 0usize;
     let mut alloc = || {
         let id = next;
@@ -1679,6 +1683,7 @@ fn build_entry_system(root_mode: StateRootMode) -> EntrySystem {
     let w_pre_root = [alloc(), alloc(), alloc(), alloc()];
     let w_post_root = [alloc(), alloc(), alloc(), alloc()];
     let w_settled_root = [alloc(), alloc(), alloc(), alloc()];
+    let w_fuel_envelope = if oblivious { Some(alloc()) } else { None };
 
     // `is_ok_mask = (status == 0 ? !0 : 0)`.
     let st_m1 = alloc();
@@ -1766,6 +1771,54 @@ fn build_entry_system(root_mode: StateRootMode) -> EntrySystem {
         });
     }
 
+    // In oblivious ZK mode, `w_fuel_out` remains private in the witness (still bound to the root
+    // execution via `EXEC_CHAN`), and we prove in ZK that
+    //   `0 <= w_fuel_out <= w_fuel_in`  and  `actual_fuel_spent = w_fuel_in - w_fuel_out <= w_fuel_envelope`
+    // over exact unsigned 64-bit arithmetic (zero wraparound).
+    if let Some(w_env) = w_fuel_envelope {
+        let w_fuel_spent = alloc();
+        entries.push(add64_entry(
+            &WordLin::word(w_fuel_in),
+            &WordLin::word(w_fuel_out).xor_with(&WordLin::from_const(!0u64)),
+            w_fuel_spent,
+            true,
+        ));
+        let w_borrow_in = alloc();
+        entries.push(sub64_borrow_entry(
+            &WordLin::word(w_fuel_in),
+            &WordLin::word(w_fuel_out),
+            w_fuel_spent,
+            w_borrow_in,
+            false,
+        ));
+        entries.push(BitAndEntry {
+            a: WordLin::zero(),
+            b: WordLin::zero(),
+            c: WordLin::word(w_borrow_in),
+        });
+
+        let w_slack = alloc();
+        entries.push(add64_entry(
+            &WordLin::word(w_env),
+            &WordLin::word(w_fuel_spent).xor_with(&WordLin::from_const(!0u64)),
+            w_slack,
+            true,
+        ));
+        let w_borrow_env = alloc();
+        entries.push(sub64_borrow_entry(
+            &WordLin::word(w_env),
+            &WordLin::word(w_fuel_spent),
+            w_slack,
+            w_borrow_env,
+            false,
+        ));
+        entries.push(BitAndEntry {
+            a: WordLin::zero(),
+            b: WordLin::zero(),
+            c: WordLin::word(w_borrow_env),
+        });
+    }
+
     let sys = WordSystem::from_entries(next, entries);
     EntrySystem {
         sys,
@@ -1781,6 +1834,7 @@ fn build_entry_system(root_mode: StateRootMode) -> EntrySystem {
         w_pre_root,
         w_post_root,
         w_settled_root,
+        w_fuel_envelope,
         arena_reads,
     }
 }
@@ -1789,6 +1843,7 @@ fn fill_entry_witness(
     entry: &EntrySystem,
     stmt: &SemVmStatement,
     post_root: [u64; 4],
+    fuel_envelope: Option<u64>,
 ) -> Vec<u64> {
     let mut w = vec![0u64; entry.sys.word_count];
     w[entry.w_en] = 1;
@@ -1817,6 +1872,10 @@ fn fill_entry_witness(
         entry.w_fuel_out,
         entry.w_status,
     ];
+    if let Some(w_env) = entry.w_fuel_envelope {
+        w[w_env] = fuel_envelope.expect("oblivious entry witness requires fuel_envelope");
+        base_inputs.push(w_env);
+    }
     base_inputs.extend_from_slice(&entry.w_pre_root);
     if matches!(entry.arena_reads.len(), 4) {
         base_inputs.extend_from_slice(&entry.w_post_root);
@@ -1885,6 +1944,28 @@ pub struct ArenaShape {
     pub log_n: usize,
 }
 
+/// Public fuel quantization bucket ceiling for control-flow-oblivious ZK proofs.
+///
+/// In oblivious mode ([`SemVmProgram::prove_zk_oblivious`] / [`SemVmProgram::verify_zk_oblivious`]),
+/// exact remaining fuel (`exec.statement.fuel_out`) is NEVER exposed in the public statement,
+/// because `fuel_limit - fuel_out` leaks private loop trip counts and branch costs. Instead, the
+/// entry `WordSystem` proves `actual_fuel_spent = fuel_limit - actual_fuel_out <= fuel_envelope`
+/// in zero knowledge, and the public statement carries the quantized ceiling
+/// `fuel_out = fuel_limit.saturating_sub(fuel_envelope)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnvelopeBucket {
+    /// Public ceiling on fuel spent (`actual_fuel_spent <= fuel_envelope`).
+    pub fuel_envelope: u64,
+}
+
+impl EnvelopeBucket {
+    /// Construct a fuel quantization bucket ceiling.
+    #[inline]
+    pub const fn new(fuel_envelope: u64) -> Self {
+        Self { fuel_envelope }
+    }
+}
+
 /// Public control-flow-oblivious `CondSClk` execution envelope for hiding ZK proofs.
 ///
 /// Every static region `R_k` is fixed to `1 << region_lane_vars[k]` lanes regardless of whether
@@ -1892,6 +1973,11 @@ pub struct ArenaShape {
 /// Untaken branch arms and unused loop iterations pad with `en = 0` (`pad_jit_inputs`), so
 /// [`ChannelZkCo::new_oblivious`] evaluates every disabled row to multiplicative factor `1` inside
 /// fixed-depth segments without revealing branch choices or loop trip counts.
+///
+/// Remaining fuel `fuel_out` is quantized to [`EnvelopeBucket::fuel_envelope`] (defaulting to the
+/// deterministic envelope ceiling `sum_k (1 << region_lane_vars[k]) * region[k].cost` when
+/// `fuel_bucket` is `None`) so two executions with different secret loop counts inside the same
+/// bucket have bit-identical public statements and proof silhouettes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CondSClkEnvelope {
     /// Fixed public `log2` lane count (`row_vars_envelope`) for every region `R_0 .. R_{K-1}`.
@@ -1900,17 +1986,58 @@ pub struct CondSClkEnvelope {
     pub arena: Option<ArenaShape>,
     /// Fixed public hash-instance envelope `log2(instances)` (must be `Some` whenever any region hashes).
     pub hash_log_instances: Option<usize>,
+    /// Optional explicit public fuel bucket ceiling; `None` uses the tight envelope ceiling
+    /// `sum_k (1 << region_lane_vars[k]) * program.regions[k].cost`.
+    pub fuel_bucket: Option<EnvelopeBucket>,
 }
 
 impl CondSClkEnvelope {
     /// Construct a `CondSClkEnvelope` directly from per-region `row_vars_envelope` bounds and
-    /// optional arena/hash envelopes.
+    /// optional arena/hash envelopes (using the deterministic envelope fuel ceiling by default).
     pub fn new(
         region_lane_vars: Vec<usize>,
         arena: Option<ArenaShape>,
         hash_log_instances: Option<usize>,
     ) -> Self {
-        Self { region_lane_vars, arena, hash_log_instances }
+        Self { region_lane_vars, arena, hash_log_instances, fuel_bucket: None }
+    }
+
+    /// Pin an explicit public [`EnvelopeBucket`] fuel ceiling on this envelope.
+    pub fn with_fuel_bucket(mut self, bucket: EnvelopeBucket) -> Self {
+        self.fuel_bucket = Some(bucket);
+        self
+    }
+
+    /// Pin an explicit public `fuel_envelope` ceiling on this envelope.
+    pub fn with_fuel_envelope(self, fuel_envelope: u64) -> Self {
+        self.with_fuel_bucket(EnvelopeBucket::new(fuel_envelope))
+    }
+
+    /// Resolve the public [`EnvelopeBucket`] ceiling for `program`: returns the explicit
+    /// `self.fuel_bucket` if set, otherwise `sum_k (1 << region_lane_vars[k]) * regions[k].cost`.
+    pub fn resolved_fuel_bucket(&self, program: &SemVmProgram) -> EnvelopeBucket {
+        if let Some(bucket) = self.fuel_bucket {
+            return bucket;
+        }
+        let max_fuel = program
+            .regions
+            .iter()
+            .zip(&self.region_lane_vars)
+            .fold(0u64, |acc, (r, &lv)| {
+                let cap = 1u64.checked_shl(lv as u32).unwrap_or(u64::MAX);
+                acc.saturating_add(cap.saturating_mul(r.cost))
+            });
+        EnvelopeBucket::new(max_fuel)
+    }
+
+    /// Return the quantized public [`SemVmStatement`] for oblivious ZK verification:
+    /// replaces cleartext `stmt.fuel_out` with `stmt.fuel_limit.saturating_sub(bucket.fuel_envelope)`
+    /// so private fuel expenditure never leaks through the public statement.
+    pub fn quantize_statement(&self, program: &SemVmProgram, stmt: &SemVmStatement) -> SemVmStatement {
+        let bucket = self.resolved_fuel_bucket(program);
+        let mut q = stmt.clone();
+        q.fuel_out = stmt.fuel_limit.saturating_sub(bucket.fuel_envelope);
+        q
     }
 
     /// Derive the unique deterministic [`SemTraceShape`] pinned by this public `CondSClk` envelope.
@@ -2714,7 +2841,7 @@ impl SemVmProgram {
     }
 
     fn build_plain_layout(&self, shape: &SemTraceShape) -> Result<Layout, SemVmError> {
-        let entry = build_entry_system(self.root_mode);
+        let entry = build_entry_system(self.root_mode, false);
         let mut specs: Vec<(String, usize)> = vec![("entry".into(), WordAndCo::segment_vars(&entry.sys))];
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             if let Some(lv) = *opt_lv {
@@ -2760,8 +2887,8 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Layout(format!("ragged regions: {e:?}")))
     }
 
-    fn build_zk_systems_and_layout(&self, shape: &SemTraceShape) -> Result<ZkPlan, SemVmError> {
-        let entry = build_entry_system(self.root_mode);
+    fn build_zk_systems_and_layout(&self, shape: &SemTraceShape, oblivious: bool) -> Result<ZkPlan, SemVmError> {
+        let entry = build_entry_system(self.root_mode, oblivious);
         let mut specs: Vec<(String, usize)> = vec![("entry".into(), entry.sys.segment_vars())];
         let mut tiled_regions: Vec<Option<WordSystem>> = Vec::with_capacity(self.regions.len());
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
@@ -2984,7 +3111,7 @@ impl SemVmProgram {
         let mut w = Wiring::default();
         let entry_co = WordAndCo::new(layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry co: {e:?}")))?;
-        pin_entry_statement(&mut w, |word_idx| entry_co.bit_position(layout, word_idx, 0), entry, stmt);
+        pin_entry_statement(&mut w, |word_idx| entry_co.bit_position(layout, word_idx, 0), entry, stmt, None);
 
         if let Some(a) = shape.arena {
             let shout = SelfShoutCo::new(layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
@@ -3067,12 +3194,19 @@ impl SemVmProgram {
         plan: &ZkPlan,
         stmt: &SemVmStatement,
         shape: &SemTraceShape,
+        fuel_envelope: Option<u64>,
     ) -> Result<Wiring, SemVmError> {
         let layout = &plan.layout;
         let mut w = Wiring::default();
         let entry_co = WordAndZkCo::new(layout, "entry", &plan.entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry zk: {e:?}")))?;
-        pin_entry_statement(&mut w, |word_idx| entry_co.bit_position(layout, word_idx, 0), &plan.entry, stmt);
+        pin_entry_statement(
+            &mut w,
+            |word_idx| entry_co.bit_position(layout, word_idx, 0),
+            &plan.entry,
+            stmt,
+            fuel_envelope,
+        );
 
         if let (Some(a), Some(ap_sys)) = (shape.arena, &plan.arena_port_tiled) {
             let shout = SelfShoutZkCo::new(layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
@@ -3152,12 +3286,12 @@ impl SemVmProgram {
     /// adversarial falsifier tests).
     pub fn assemble_plain_table(&self, exec: &SemExecution, akita: bool) -> Result<SemPlainTable, SemVmError> {
         let shape = self.compute_shape(exec, false, akita);
-        let entry = build_entry_system(self.root_mode);
+        let entry = build_entry_system(self.root_mode, false);
         let layout = self.build_plain_layout(&shape)?;
         let mut words = vec![0u64; layout.words()];
 
         // 1. Entry segment.
-        let entry_w = fill_entry_witness(&entry, &exec.statement, exec.post_root);
+        let entry_w = fill_entry_witness(&entry, &exec.statement, exec.post_root, None);
         let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Prove(format!("entry co: {e:?}")))?;
         entry_co.fill(&layout, &entry_w, &mut words);
@@ -3270,7 +3404,7 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmBinPcsProof, SemVmError> {
         self.validate_shape(&assembled.shape, false)?;
-        let entry = build_entry_system(self.root_mode);
+        let entry = build_entry_system(self.root_mode, false);
         let layout = assembled.layout;
         let shape = assembled.shape;
         let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
@@ -3387,7 +3521,7 @@ impl SemVmProgram {
     ) -> Result<(), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
-        let entry = build_entry_system(self.root_mode);
+        let entry = build_entry_system(self.root_mode, false);
         let layout = self.build_plain_layout(shape)?;
         let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
@@ -3510,7 +3644,7 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmAkitaProof, SemVmError> {
         self.validate_shape(&assembled.shape, false)?;
-        let entry = build_entry_system(self.root_mode);
+        let entry = build_entry_system(self.root_mode, false);
         let layout = assembled.layout;
         let shape = assembled.shape;
         let params = SlabAkitaParams::for_layout(&layout)
@@ -3627,7 +3761,7 @@ impl SemVmProgram {
     pub fn verify_akita(&self, stmt: &SemVmStatement, proof: &SemVmAkitaProof) -> Result<(), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
-        let entry = build_entry_system(self.root_mode);
+        let entry = build_entry_system(self.root_mode, false);
         let layout = self.build_plain_layout(shape)?;
         let params = SlabAkitaParams::for_layout(&layout)
             .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))?;
@@ -3752,13 +3886,18 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
         let shape = self.compute_shape(exec, true, false);
-        self.prove_zk_with_shape(exec, shape, false, profile, seed)
+        self.prove_zk_with_shape(exec, &exec.statement, shape, None, profile, seed)
     }
 
     /// Prove a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] padded to a public
     /// [`CondSClkEnvelope`]. All regions (including untaken `0`-activation branch arms) are padded
     /// with `en = 0` lanes to `1 << envelope.region_lane_vars[k]` and balanced through
-    /// [`ChannelZkCo::new_oblivious`], hiding branch decisions and loop trip counts.
+    /// [`ChannelZkCo::new_oblivious`], and remaining fuel is quantized to the public
+    /// [`EnvelopeBucket::fuel_envelope`] (verified in ZK via `actual_fuel_spent <= fuel_envelope`),
+    /// hiding branch decisions and loop trip counts from both proof silhouette and public statement.
+    ///
+    /// Verify the returned proof against `envelope.quantize_statement(self, &exec.statement)` via
+    /// [`SemVmProgram::verify_zk_oblivious`].
     pub fn prove_zk_oblivious(
         &self,
         exec: &SemExecution,
@@ -3768,19 +3907,32 @@ impl SemVmProgram {
     ) -> Result<SemVmZkProof, SemVmError> {
         envelope.check_execution_fits(exec)?;
         let shape = envelope.to_trace_shape(self)?;
-        self.prove_zk_with_shape(exec, shape, true, profile, seed)
+        let bucket = envelope.resolved_fuel_bucket(self);
+        let actual_spent = exec.statement.fuel_limit.checked_sub(exec.statement.fuel_out).ok_or_else(|| {
+            SemVmError::InvalidStatement("execution fuel_out exceeds fuel_limit".into())
+        })?;
+        if actual_spent > bucket.fuel_envelope {
+            return Err(SemVmError::InvalidStatement(format!(
+                "execution fuel spent ({actual_spent}) exceeds EnvelopeBucket fuel_envelope ({})",
+                bucket.fuel_envelope
+            )));
+        }
+        let pub_stmt = envelope.quantize_statement(self, &exec.statement);
+        self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), profile, seed)
     }
 
     fn prove_zk_with_shape(
         &self,
         exec: &SemExecution,
+        pub_stmt: &SemVmStatement,
         shape: SemTraceShape,
-        oblivious: bool,
+        fuel_envelope: Option<u64>,
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
+        let oblivious = fuel_envelope.is_some();
         self.validate_shape(&shape, true)?;
-        let plan = self.build_zk_systems_and_layout(&shape)?;
+        let plan = self.build_zk_systems_and_layout(&shape, oblivious)?;
         let layout = &plan.layout;
         let mut rng = XofRng::from_seed(seed);
         let mut data_words = vec![0u64; layout.words()];
@@ -3788,7 +3940,7 @@ impl SemVmProgram {
         // 1. Entry segment (`WordAndZkCo`).
         let entry_co = WordAndZkCo::new(layout, "entry", &plan.entry.sys)
             .map_err(|e| SemVmError::Prove(format!("entry zk: {e:?}")))?;
-        let entry_w = fill_entry_witness(&plan.entry, &exec.statement, exec.post_root);
+        let entry_w = fill_entry_witness(&plan.entry, &exec.statement, exec.post_root, fuel_envelope);
         entry_co.fill(layout, &entry_w, &mut data_words, &mut rng);
 
         // 2. Active regions evaluated in 1 pass via SIMD JIT, then filled into `WordAndZkCo`.
@@ -3906,7 +4058,7 @@ impl SemVmProgram {
             .map(|(e, r)| make_chan(e, r))
             .transpose()
             .map_err(|e| SemVmError::Prove(format!("hash_chan zk: {e:?}")))?;
-        let wiring = self.build_zk_wiring(&plan, &exec.statement, &shape)?;
+        let wiring = self.build_zk_wiring(&plan, pub_stmt, &shape, fuel_envelope)?;
         let wz = WiringZk(&wiring);
 
         let mut shapes: Vec<Vec<Vec<usize>>> = vec![entry_co.mask_degrees(layout)];
@@ -3934,7 +4086,10 @@ impl SemVmProgram {
         shapes.push(ZkCoProver::mask_degrees(&wz, layout));
 
         let mut t = BinTranscript::new(if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK });
-        let stmt_bytes = self.statement_bytes(&exec.statement, &shape);
+        let mut stmt_bytes = self.statement_bytes(pub_stmt, &shape);
+        if let Some(fe) = fuel_envelope {
+            stmt_bytes.extend_from_slice(&fe.to_le_bytes());
+        }
         let mut sp = ZkSlabProver::commit_with_profile(
             layout.clone(),
             &data_words,
@@ -4005,11 +4160,12 @@ impl SemVmProgram {
         profile: BinZkProfile,
         proof: &SemVmZkProof,
     ) -> Result<(), SemVmError> {
-        self.verify_zk_inner(stmt, None, false, profile, proof)
+        self.verify_zk_inner(stmt, None, None, profile, proof)
     }
 
     /// Verify a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] strictly enforcing
-    /// both `envelope` (public `CondSClk` shape) and `profile`.
+    /// `envelope` (public `CondSClk` shape), quantized public fuel bucket
+    /// (`stmt.fuel_out == stmt.fuel_limit.saturating_sub(bucket.fuel_envelope)`), and `profile`.
     pub fn verify_zk_oblivious(
         &self,
         stmt: &SemVmStatement,
@@ -4018,17 +4174,26 @@ impl SemVmProgram {
         proof: &SemVmZkProof,
     ) -> Result<(), SemVmError> {
         let expected_shape = envelope.to_trace_shape(self)?;
-        self.verify_zk_inner(stmt, Some(&expected_shape), true, profile, proof)
+        let bucket = envelope.resolved_fuel_bucket(self);
+        let expected_fuel_out = stmt.fuel_limit.saturating_sub(bucket.fuel_envelope);
+        if stmt.fuel_out != expected_fuel_out {
+            return Err(SemVmError::InvalidStatement(format!(
+                "oblivious statement fuel_out ({}) must equal quantized bucket ceiling ({expected_fuel_out})",
+                stmt.fuel_out
+            )));
+        }
+        self.verify_zk_inner(stmt, Some(&expected_shape), Some(bucket.fuel_envelope), profile, proof)
     }
 
     fn verify_zk_inner(
         &self,
         stmt: &SemVmStatement,
         expected_shape: Option<&SemTraceShape>,
-        oblivious: bool,
+        fuel_envelope: Option<u64>,
         profile: BinZkProfile,
         proof: &SemVmZkProof,
     ) -> Result<(), SemVmError> {
+        let oblivious = fuel_envelope.is_some();
         let shape = &proof.trace_shape;
         if let Some(exp) = expected_shape {
             if shape != exp {
@@ -4039,7 +4204,7 @@ impl SemVmProgram {
             }
         }
         self.validate_shape(shape, true)?;
-        let plan = self.build_zk_systems_and_layout(shape)?;
+        let plan = self.build_zk_systems_and_layout(shape, oblivious)?;
         let layout = &plan.layout;
 
         let entry_co = WordAndZkCo::new(layout, "entry", &plan.entry.sys)
@@ -4103,7 +4268,7 @@ impl SemVmProgram {
             .map(|(e, r)| make_chan(e, r))
             .transpose()
             .map_err(|e| SemVmError::Layout(format!("hash_chan zk: {e:?}")))?;
-        let wiring = self.build_zk_wiring(&plan, stmt, shape)?;
+        let wiring = self.build_zk_wiring(&plan, stmt, shape, fuel_envelope)?;
         let wz = WiringZk(&wiring);
 
         if proof.regions.len() != region_cos.len()
@@ -4146,7 +4311,10 @@ impl SemVmProgram {
         shapes.push(ZkCoProver::mask_degrees(&wz, layout));
 
         let mut t = BinTranscript::new(if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK });
-        let stmt_bytes = self.statement_bytes(stmt, shape);
+        let mut stmt_bytes = self.statement_bytes(stmt, shape);
+        if let Some(fe) = fuel_envelope {
+            stmt_bytes.extend_from_slice(&fe.to_le_bytes());
+        }
         let mut sv = ZkSlabVerifier::new_with_profile(
             layout.clone(),
             &shapes,
@@ -4256,7 +4424,13 @@ struct ZkPlan {
     layout: Layout,
 }
 
-fn pin_entry_statement(w: &mut Wiring, mut pos: impl FnMut(usize) -> usize, entry: &EntrySystem, stmt: &SemVmStatement) {
+fn pin_entry_statement(
+    w: &mut Wiring,
+    mut pos: impl FnMut(usize) -> usize,
+    entry: &EntrySystem,
+    stmt: &SemVmStatement,
+    fuel_envelope: Option<u64>,
+) {
     w.fix_word(pos(entry.w_en), 1, 64);
     w.fix_word(pos(entry.w_region), stmt.entry_region, 64);
     w.fix_word(pos(entry.w_call_id), 1, 64);
@@ -4264,7 +4438,12 @@ fn pin_entry_statement(w: &mut Wiring, mut pos: impl FnMut(usize) -> usize, entr
     w.fix_word(pos(entry.w_arg1), stmt.arg1, 64);
     w.fix_word(pos(entry.w_fuel_in), stmt.fuel_limit, 64);
     w.fix_word(pos(entry.w_ret0), stmt.ret0, 64);
-    w.fix_word(pos(entry.w_fuel_out), stmt.fuel_out, 64);
+    if let Some(env_fuel) = fuel_envelope {
+        let w_env = entry.w_fuel_envelope.expect("oblivious entry has w_fuel_envelope");
+        w.fix_word(pos(w_env), env_fuel, 64);
+    } else {
+        w.fix_word(pos(entry.w_fuel_out), stmt.fuel_out, 64);
+    }
     w.fix_word(pos(entry.w_status), stmt.outcome as u64, 64);
     for j in 0..4 {
         w.fix_word(pos(entry.w_pre_root[j]), stmt.pre_root[j], 64);
