@@ -15,6 +15,7 @@ pub mod optcert;
 pub mod committee;
 pub mod dark_dispatch;
 pub mod dark_fba;
+pub mod gr128_flow_fba;
 mod poseidon2;
 mod proof;
 pub mod shielded_fba;
