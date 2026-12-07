@@ -35,7 +35,7 @@ use bonsai_model::hadamard::signed_fwht_f64;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
     expand_a_block, expand_ksk_a, ntt_q_simd, tau, DirectStreamSketch, StreamMaskPublic, StreamParams, StreamQuery,
-    StreamServerLayer, Q_STREAM, STREAM_CBD_ETA, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS, STREAM_Q_FOLD,
+    StreamServerLayer, Q_STREAM, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS, STREAM_Q_FOLD,
 };
 use dark_pouw::xof::{Digest, SeedSource};
 use dragons_breath_core::field::{centered as center31, lift as lift31, P as M31};
@@ -63,9 +63,9 @@ pub const INV_P31_A_MOD_P31_B: u64 = 2_028_178_983;
 pub const CRT_SAFE_RANGE: i128 = 1i128 << 58;
 const STREAM_M58: u64 = (1u64 << STREAM_Q_BITS) - 1;
 /// Per-contributor query CBD parameter so the `t + 1` noise contributors of a split-key query sum to
-/// `CBD((t + 1) * eta) >= CBD(STREAM_CBD_ETA)`.
-fn query_contributor_eta(contributors: usize) -> u32 {
-    STREAM_CBD_ETA.div_ceil(contributors as u32)
+/// `CBD((t + 1) * eta_c) >= CBD(target_eta)`.
+fn query_contributor_eta(target_eta: u32, contributors: usize) -> u32 {
+    target_eta.div_ceil(contributors as u32)
 }
 
 /// Degree-`t` Shamir sharing over `F_{Q_STREAM}` of `v` at the committee points `alpha_h = h + 1` (`h < n`).
@@ -1796,7 +1796,7 @@ struct StreamSchedule {
 ///   the public `c1`-only Horner chains AND verifies `b_star` via 2-probe private `DirectStreamSketch` adjoint
 ///   `<rho, b*> == <rho, B_in W> + <H'^T rho, ksk_b>` (never trusting the server's `m_mask`).
 /// - **Verified noise floor + balanced-radix slicing:** Enforces `StreamParams::packing_noise_bound` (`delta_bits >= 25`
-///   at `n = 2048` / `>= 26` at `n = 4096`), uses full `CBD(20)` (`STREAM_CBD_ETA`) for `ksk` and
+///   at `n = 2048` / `>= 26` at `n = 4096`), uses full `CBD(params.cbd_eta())` for `ksk` and
 ///   `CBD(ceil(20 / (t + 1)))` from each of `t + 1` Shamir-sharing noise contributors (no `t` holders know the
 ///   total query noise), slices wide `g128` (`lq <= 127`) inputs into exact balanced-radix planes, and
 ///   derives `A_r` via collision-free BLAKE3-256 keyed XOF over `(crs, session_nonce, params, call_seq, plane, tag, r, blk)`.
@@ -1919,7 +1919,8 @@ impl SingleKskMultiAStreamTrainBackend {
             s.zeroize();
         }
 
-        // Single Galois key ksk = (a_l, b_l) with full CBD(STREAM_CBD_ETA = 20) lattice error distribution!
+        // Single Galois key ksk = (a_l, b_l) with full CBD(params.cbd_eta()) lattice error distribution.
+        let ksk_eta = params.cbd_eta();
         let secret_t5 = tau(5, &secret_q);
         let ksk_a = expand_ksk_a(&crs, &params);
         let step = 1u64 << params.z_bits;
@@ -1929,7 +1930,7 @@ impl SingleKskMultiAStreamTrainBackend {
             let as_prod = ntt.mul_poly(&ksk_a[l], &secret_q);
             let mut b_l = vec![0u64; n];
             for c in 0..n {
-                let e = Self::sample_cbd_eta(&mut keygen_rng, STREAM_CBD_ETA);
+                let e = Self::sample_cbd_eta(&mut keygen_rng, ksk_eta);
                 b_l[c] = addq(addq(negq(as_prod[c]), res_q(e as i128)), mulq(g, secret_t5[c]));
             }
             ksk_b.push(b_l);
@@ -1991,7 +1992,7 @@ impl SingleKskMultiAStreamTrainBackend {
         }
     }
 
-    /// Exact centered binomial sample `CBD(eta)` (`var = eta / 2`, works for arbitrary `eta`, e.g., `256`).
+    /// Exact centered binomial sample `CBD(eta)` (`var = eta / 2`, works for arbitrary `eta`, e.g., `512`).
     #[inline]
     fn sample_cbd_eta(rng: &mut DetRng, eta: u32) -> i64 {
         let mut acc = 0i64;
@@ -2074,9 +2075,9 @@ impl SingleKskMultiAStreamTrainBackend {
         col_l1_max = col_l1_max.max(1);
 
         let tau_pack = self.params.packing_noise_bound(entries);
-        // t + 1 noise contributors with CBD(eta_c) each sum to CBD((t + 1) eta_c) >= CBD(STREAM_CBD_ETA).
+        // t + 1 noise contributors with CBD(eta_c) each sum to CBD((t + 1) eta_c) >= CBD(params.cbd_eta()).
         let contributors = self.t + 1;
-        let eta_scan = (contributors as u32 * query_contributor_eta(contributors)) as f64;
+        let eta_scan = (contributors as u32 * query_contributor_eta(self.params.cbd_eta(), contributors)) as f64;
         let tau_scan = bernstein_tau(
             eta_scan / 2.0,
             col_l2sq_max as f64,
@@ -2166,7 +2167,7 @@ impl SingleKskMultiAStreamTrainBackend {
         self.call_seq = self.call_seq.checked_add(1).ok_or("call_seq overflow")?;
         let call_seq = self.call_seq;
         let (holders, t) = (self.holders, self.t);
-        let eta_c = query_contributor_eta(t + 1);
+        let eta_c = query_contributor_eta(self.params.cbd_eta(), t + 1);
         let mut a_rows_hat: Vec<Vec<Vec<u64>>> = Vec::with_capacity(b);
         let mut ct_lanes = vec![[0u64; MAX_HOLDERS]; b * k];
         for r in 0..b {
@@ -3539,7 +3540,8 @@ impl PackedFountainTrainBackend {
         let shift59 = 1u64 << 59;
         let m61_mod_q = M61 % Q_STREAM;
         let shift59_mod_q = shift59 % Q_STREAM;
-        let query_cbd_eta = (STREAM_CBD_ETA / (self.ctx_q.t as u32 + 1)).max(1);
+        let cbd_eta = self.cfg.stream_params.cbd_eta();
+        let query_cbd_eta = query_contributor_eta(cbd_eta, self.ctx_q.t + 1);
 
         for (w_plane_idx, (w_scale, w_i8)) in w_planes.into_iter().enumerate() {
             // 4. Retrieve or build cached frozen-weight StreamServerLayer + DirectStreamSketch + NTT A/ksk_a.
@@ -3733,7 +3735,7 @@ impl PackedFountainTrainBackend {
                         a_blocks_ntt.clone(),
                         &ksk_a_ntt,
                         self.cfg.stream_params.z_bits,
-                        STREAM_CBD_ETA,
+                        cbd_eta,
                         &mut self.offline_rng,
                     );
                     let pre_q = sess.preprocess_fused_query(query_cbd_eta, &mut self.offline_rng);

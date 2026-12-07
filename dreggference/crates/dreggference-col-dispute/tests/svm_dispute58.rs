@@ -16,8 +16,102 @@ use std::path::PathBuf;
 
 const COURT: Address = Address::new_from_array([0xD5; 32]);
 const SYSTEM: Address = Address::new_from_array([0; 32]);
+const SYSVAR_INSTRUCTIONS: Address = Address::new_from_array([
+    6, 167, 213, 23, 24, 123, 209, 102, 53, 218, 212, 4, 85, 253, 194, 192, 193, 36, 198, 143, 33,
+    86, 117, 165, 219, 186, 203, 95, 8, 0, 0, 0,
+]);
+const ED25519_PROG: Address = Address::new_from_array(ED25519_PROGRAM_ID);
 /// Upper bound we hold every single `Dispute58` round to (well under the `200,000` default).
 const ROUND_CU_CEILING: u64 = 50_000;
+
+/// Parse instruction `ix_idx`'s raw data slice from a serialized Solana `Instructions` sysvar.
+fn sysvar_ix_data(sysvar: &[u8], ix_idx: usize) -> Option<&[u8]> {
+    let n = u16::from_le_bytes(sysvar.get(0..2)?.try_into().ok()?) as usize;
+    if ix_idx >= n {
+        return None;
+    }
+    let off = u16::from_le_bytes(sysvar.get(2 + ix_idx * 2..4 + ix_idx * 2)?.try_into().ok()?)
+        as usize;
+    let num_accts = u16::from_le_bytes(sysvar.get(off..off + 2)?.try_into().ok()?) as usize;
+    let p = off
+        .checked_add(2)?
+        .checked_add(num_accts.checked_mul(33)?)?
+        .checked_add(32)?;
+    let dlen = u16::from_le_bytes(sysvar.get(p..p + 2)?.try_into().ok()?) as usize;
+    sysvar.get(p + 2..p + 2 + dlen)
+}
+
+fn verify_ed25519_precompile(data: &[u8], sysvar: Option<&[u8]>) -> Result<(), ()> {
+    if data.len() < 2 {
+        return Err(());
+    }
+    let num_sigs = data[0] as usize;
+    if num_sigs == 0 || data[1] != 0 {
+        return Err(());
+    }
+    let header_end = 2usize
+        .checked_add(num_sigs.checked_mul(14).ok_or(())?)
+        .ok_or(())?;
+    if data.len() < header_end {
+        return Err(());
+    }
+    let slice_from = |ix: u16, off: usize, len: usize| -> Result<&[u8], ()> {
+        let src = if ix == u16::MAX {
+            data
+        } else {
+            let sv = sysvar.ok_or(())?;
+            sysvar_ix_data(sv, usize::from(ix)).ok_or(())?
+        };
+        src.get(off..off.checked_add(len).ok_or(())?).ok_or(())
+    };
+    for i in 0..num_sigs {
+        let base = 2 + i * 14;
+        let sig_off = u16::from_le_bytes(data[base..base + 2].try_into().unwrap()) as usize;
+        let sig_ix = u16::from_le_bytes(data[base + 2..base + 4].try_into().unwrap());
+        let pk_off = u16::from_le_bytes(data[base + 4..base + 6].try_into().unwrap()) as usize;
+        let pk_ix = u16::from_le_bytes(data[base + 6..base + 8].try_into().unwrap());
+        let msg_off = u16::from_le_bytes(data[base + 8..base + 10].try_into().unwrap()) as usize;
+        let msg_len = u16::from_le_bytes(data[base + 10..base + 12].try_into().unwrap()) as usize;
+        let msg_ix = u16::from_le_bytes(data[base + 12..base + 14].try_into().unwrap());
+        let sig_bytes: [u8; 64] = slice_from(sig_ix, sig_off, 64)?.try_into().map_err(|_| ())?;
+        let pk_bytes: [u8; 32] = slice_from(pk_ix, pk_off, 32)?.try_into().map_err(|_| ())?;
+        let msg = slice_from(msg_ix, msg_off, msg_len)?;
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ())?;
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(msg, &sig).map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+solana_program_runtime::declare_process_instruction!(
+    Ed25519SigVerifyPrecompile,
+    2_280,
+    |invoke_context| {
+        let ix_ctx = invoke_context
+            .transaction_context
+            .get_current_instruction_context()?;
+        let data = ix_ctx.get_instruction_data().to_vec();
+        use solana_account::ReadableAccount;
+        let sysvar_bytes = invoke_context
+            .transaction_context
+            .find_index_of_account(&SYSVAR_INSTRUCTIONS)
+            .and_then(|idx| {
+                invoke_context
+                    .transaction_context
+                    .accounts()
+                    .try_borrow(idx)
+                    .ok()
+                    .map(|acc| acc.data().to_vec())
+            });
+        verify_ed25519_precompile(&data, sysvar_bytes.as_deref())
+            .map_err(|_| solana_program_runtime::__private::InstructionError::Custom(1))
+    }
+);
+
+fn install_ed25519_precompile(svm: &mut LiteSVM) {
+    use solana_program_runtime::solana_sbpf::program::BuiltinFunctionDefinition;
+    svm.add_builtin(ED25519_PROG, Ed25519SigVerifyPrecompile::register);
+}
 
 struct Court {
     svm: LiteSVM,
@@ -30,6 +124,7 @@ struct Court {
 impl Court {
     fn new(receipt_digest: [u8; 32]) -> Self {
         let mut svm = LiteSVM::new();
+        install_ed25519_precompile(&mut svm);
         let path = std::env::var_os("DISPUTE58_SO")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -56,34 +151,23 @@ impl Court {
         }
     }
 
-    fn tx(&mut self, by_worker: bool, accounts: Vec<AccountMeta>, data: Vec<u8>) -> Transaction {
+    fn tx_ixs(&mut self, by_worker: bool, ixs: &[Instruction]) -> Transaction {
         let signer = if by_worker {
             &self.worker
         } else {
             &self.challenger
         };
-        let ix = Instruction {
-            program_id: COURT,
-            accounts,
-            data,
-        };
         self.svm.expire_blockhash();
         Transaction::new_signed_with_payer(
-            &[ix],
+            ixs,
             Some(&signer.pubkey()),
             &[signer],
             self.svm.latest_blockhash(),
         )
     }
 
-    fn send(
-        &mut self,
-        name: &'static str,
-        by_worker: bool,
-        accounts: Vec<AccountMeta>,
-        data: Vec<u8>,
-    ) {
-        let tx = self.tx(by_worker, accounts, data);
+    fn send_ixs(&mut self, name: &'static str, by_worker: bool, ixs: &[Instruction]) {
+        let tx = self.tx_ixs(by_worker, ixs);
         let packet = bincode_len(&tx);
         match self.svm.send_transaction(tx) {
             Ok(meta) => {
@@ -100,6 +184,21 @@ impl Court {
             }
             Err(e) => panic!("{name} failed: {:?}\n{}", e.err, e.meta.logs.join("\n")),
         }
+    }
+
+    fn send(
+        &mut self,
+        name: &'static str,
+        by_worker: bool,
+        accounts: Vec<AccountMeta>,
+        data: Vec<u8>,
+    ) {
+        let ix = Instruction {
+            program_id: COURT,
+            accounts,
+            data,
+        };
+        self.send_ixs(name, by_worker, &[ix]);
     }
 
     fn role(&self, by_worker: bool) -> Vec<AccountMeta> {
@@ -157,6 +256,28 @@ fn open_args(
     a
 }
 
+fn sign_open_ix_compact(signer: &Keypair, open_data: &[u8], open_ix_index: u16) -> Instruction {
+    let body: &[u8; OPEN_STMT_BODY_LEN] = open_data[2..276].try_into().unwrap();
+    let msg = open_statement_message(sha256v, body);
+    let sig: [u8; 64] = signer.sign_message(&msg).into();
+    Instruction {
+        program_id: ED25519_PROG,
+        accounts: Vec::new(),
+        data: encode_open_ed25519_compact_ix(&sig, &msg, open_ix_index).to_vec(),
+    }
+}
+
+fn sign_open_ix_inline(signer: &Keypair, open_data: &[u8]) -> Instruction {
+    let body: &[u8; OPEN_STMT_BODY_LEN] = open_data[2..276].try_into().unwrap();
+    let msg = open_statement_message(sha256v, body);
+    let sig: [u8; 64] = signer.sign_message(&msg).into();
+    Instruction {
+        program_id: ED25519_PROG,
+        accounts: Vec::new(),
+        data: encode_open_ed25519_inline_ix(&signer.pubkey().to_bytes(), &sig, &msg).to_vec(),
+    }
+}
+
 /// Pre-fund the not-yet-created PDA (the classic `CreateAccount` liveness grief), then open.
 fn open_prefunded(c: &mut Court, args: Vec<u8>) {
     // A griefer can only park a rent-exempt balance on a fresh address (sub-rent dust is rejected).
@@ -166,12 +287,20 @@ fn open_prefunded(c: &mut Court, args: Vec<u8>) {
         AccountMeta::new(c.challenger.pubkey(), true),
         AccountMeta::new(c.pda, false),
         AccountMeta::new_readonly(SYSTEM, false),
+        AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS, false),
     ];
 
-    // A malformed open (zero `y_root`) is refused before `CreateAccount` / bond transfer run.
+    // A malformed open (zero `y_root`, even when validly worker-signed) is refused before
+    // `CreateAccount` / bond transfer run.
     let mut bad = args.clone();
     bad[196..228].fill(0);
-    let tx = c.tx(false, accts.clone(), bad);
+    let bad_ed = sign_open_ix_compact(&c.worker, &bad, 1);
+    let bad_open = Instruction {
+        program_id: COURT,
+        accounts: accts.clone(),
+        data: bad,
+    };
+    let tx = c.tx_ixs(false, &[bad_ed, bad_open]);
     let err = c.svm.send_transaction(tx).unwrap_err();
     assert!(
         !err.meta
@@ -182,7 +311,13 @@ fn open_prefunded(c: &mut Court, args: Vec<u8>) {
         err.meta.logs.join("\n")
     );
 
-    c.send("OPEN_DISPUTE", false, accts, args);
+    let ed_ix = sign_open_ix_compact(&c.worker, &args, 1);
+    let open_ix = Instruction {
+        program_id: COURT,
+        accounts: accts,
+        data: args,
+    };
+    c.send_ixs("OPEN_DISPUTE", false, &[ed_ix, open_ix]);
     assert_eq!(c.state().len(), DISPUTE58_STATE_LEN);
 }
 
@@ -451,4 +586,148 @@ fn case_b_max_k_max_rows_worst_depth_slashes_on_sbf_under_cu_ceiling() {
     assert_eq!(c.state()[off::FAULT_KIND], FaultKind::CaseBStepFault as u8);
     close_slashed(&mut c);
     c.report("Dispute58 Case B (K = 32,640, m = 256, d_w = 8, d_q = 19, d_y = d_b = 15):");
+}
+
+/// Negative LiteSVM test: standalone `OP_OPEN_DISPUTE` MUST verify the worker's Ed25519 signature
+/// binding `y_root`, `scale_mode`, `scale_shift_s`, and all statement roots/dims BEFORE creating
+/// the PDA or escrowing bond.
+#[test]
+fn standalone_open_dispute_rejects_missing_or_tampered_worker_signature() {
+    let (m_rows, dim_k, dim_n) = (2usize, 128usize, 128usize);
+    let y: Vec<u64> = (0..m_rows * dim_n).map(|i| (i as u64 * 17 + 1) % Q_STREAM).collect();
+    let mut b_star = y.clone();
+    b_star[0] = addq58(b_star[0], 3);
+    let y_tree = build_y58_tree(&y).unwrap();
+    let b_tree = build_b58_tree(&b_star).unwrap();
+
+    let receipt = [0xC7; 32];
+    let mut c = Court::new(receipt);
+    let roots = [
+        [0x51; 32],
+        [0u8; 32],
+        [0x52; 32],
+        [0u8; 32],
+        y_tree.root(),
+        b_tree.root(),
+    ];
+    let honest_args = open_args(
+        ScaleMode::ColMaxNorm7Int,
+        receipt,
+        c.worker.pubkey().to_bytes(),
+        roots,
+        [m_rows as u32, dim_k as u32, dim_n as u32, 0],
+        (0, 0, b_star[0]),
+        &b_tree.prove_bytes(0),
+    );
+    let accts = vec![
+        AccountMeta::new(c.challenger.pubkey(), true),
+        AccountMeta::new(c.pda, false),
+        AccountMeta::new_readonly(SYSTEM, false),
+        AccountMeta::new_readonly(SYSVAR_INSTRUCTIONS, false),
+    ];
+    let honest_ed = sign_open_ix_compact(&c.worker, &honest_args, 1);
+
+    let assert_rejected_no_cpi = |c: &mut Court, ixs: &[Instruction], label: &str| {
+        let tx = c.tx_ixs(false, ixs);
+        let err = c
+            .svm
+            .send_transaction(tx)
+            .expect_err(&format!("{label} must be rejected"));
+        assert!(
+            !err.meta
+                .logs
+                .iter()
+                .any(|l| l.starts_with("Program 11111111111111111111111111111111 invoke")),
+            "{label} unexpectedly reached System CPI:\n{}",
+            err.meta.logs.join("\n")
+        );
+        assert!(c.svm.get_account(&c.pda).is_none(), "{label} created PDA");
+    };
+
+    // 1. Bare OP_OPEN_DISPUTE with NO Ed25519SigVerify precompile -> rejected.
+    let open_honest_ix = Instruction {
+        program_id: COURT,
+        accounts: accts.clone(),
+        data: honest_args.clone(),
+    };
+    assert_rejected_no_cpi(&mut c, &[open_honest_ix], "unsigned standalone open");
+
+    // 2. Tampering `y_root` against the worker's honest signature -> rejected at open time!
+    let mut forged_y = honest_args.clone();
+    forged_y[196] ^= 1;
+    assert_rejected_no_cpi(
+        &mut c,
+        &[
+            honest_ed.clone(),
+            Instruction {
+                program_id: COURT,
+                accounts: accts.clone(),
+                data: forged_y,
+            },
+        ],
+        "tampered y_root",
+    );
+
+    // 3. Tampering `scale_mode` (`ColMaxNorm7Int` -> `F16Scaled`) against honest sig -> rejected!
+    let mut forged_scale = honest_args.clone();
+    forged_scale[2] = ScaleMode::F16Scaled as u8;
+    assert_rejected_no_cpi(
+        &mut c,
+        &[
+            honest_ed.clone(),
+            Instruction {
+                program_id: COURT,
+                accounts: accts.clone(),
+                data: forged_scale,
+            },
+        ],
+        "tampered scale_mode",
+    );
+
+    // 4. Tampering `scale_shift_s` -> rejected!
+    let mut forged_shift = honest_args.clone();
+    forged_shift[3] = 2;
+    assert_rejected_no_cpi(
+        &mut c,
+        &[
+            honest_ed.clone(),
+            Instruction {
+                program_id: COURT,
+                accounts: accts.clone(),
+                data: forged_shift,
+            },
+        ],
+        "tampered scale_shift_s",
+    );
+
+    // 5. Wrong signer (challenger signs with inline pubkey instead of worker) -> rejected!
+    let wrong_signer_ed = sign_open_ix_inline(&c.challenger, &honest_args);
+    assert_rejected_no_cpi(
+        &mut c,
+        &[
+            wrong_signer_ed,
+            Instruction {
+                program_id: COURT,
+                accounts: accts.clone(),
+                data: honest_args.clone(),
+            },
+        ],
+        "wrong signer (challenger instead of worker)",
+    );
+
+    // 6. Valid inline worker-signed standalone open succeeds cleanly!
+    let valid_inline_ed = sign_open_ix_inline(&c.worker, &honest_args);
+    c.send_ixs(
+        "OPEN_DISPUTE(inline)",
+        false,
+        &[
+            valid_inline_ed,
+            Instruction {
+                program_id: COURT,
+                accounts: accts,
+                data: honest_args,
+            },
+        ],
+    );
+    assert_eq!(c.state().len(), DISPUTE58_STATE_LEN);
 }

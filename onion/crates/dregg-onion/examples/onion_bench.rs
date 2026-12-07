@@ -63,15 +63,12 @@ fn main() {
     // Honest setups with valid passes (each pass spent once).
     let passes: Vec<[EpochPass; HOPS]> = (0..iters + 64)
         .map(|_| {
-            std::array::from_fn(|h| EpochPass {
-                envelope: mint
-                    .issue_blind_stamp(&StampMsg::random(
-                        EPOCH,
-                        ids[h],
-                        StampTier::ConveyorEpochPass,
-                    ))
-                    .unwrap(),
-                authorized_ticks: 64,
+            std::array::from_fn(|h| {
+                mint.issue_epoch_pass(
+                    &StampMsg::random(EPOCH, ids[h], StampTier::ConveyorEpochPass),
+                    64,
+                )
+                .unwrap()
             })
         })
         .collect();

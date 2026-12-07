@@ -18,14 +18,18 @@ use dreggference_wire::ed448_slash::{
     computational_fraud_digest, equivocation_fraud_digest, job, job_state, pop_job_digest,
     pop_message, purpose, verify_comp_fault_witness, Ed448Job, OpenEd448FraudArgs,
     OperatorNodeIdentity, RegisterNodeIdArgs, COMP_FAULT_MAGIC, DEFAULT_STEP_UNITS, ED448_JOB_LEN,
-    MAX_COMP_FAULT_WITNESS_LEN, MAX_STEP_UNITS, POP_CONTEXT, SEED_ED448_JOB, SEED_NODE_ID,
-    SIGNED_STATEMENT_LEN,
+    MAX_COMP_FAULT_WITNESS_LEN, MAX_STEP_UNITS, MIN_CHALLENGER_SLASH_BOND, POP_CONTEXT,
+    SEED_ED448_JOB, SEED_NODE_ID, SIGNED_STATEMENT_LEN,
 };
 use dreggference_wire::protocol::DreggError;
 use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
+use pinocchio_system::instructions::Transfer;
 use solana_sha256_hasher::hashv;
 
-use crate::cpi::{close_pda_account, create_pda_account, err, verify_pda, writable_data};
+use crate::cpi::{
+    close_pda_account, create_pda_account, err, transfer_pda_lamports_indexed, verify_pda,
+    writable_data,
+};
 use crate::processor::{
     load_bond, release_bond_dispute_count, require_program_owned, slash_operator_bond_indexed,
     store_bond,
@@ -154,6 +158,7 @@ pub(crate) fn register_node_id(
             owner: op,
             operator: op,
             digest,
+            challenger_bond: 0,
         },
     )?;
     begin_pop_cursor(&mut rest[2], &identity, &args.pop_sig)
@@ -188,7 +193,10 @@ fn begin_pop_cursor(
 /// `3: ed448_job_pda(w) | 4: opslash_pda(ro, must be empty) | 5: system_program(ro)`.
 ///
 /// Pins the offender's bond for the job's lifetime (`active_disputes += 1`, blocking
-/// `WITHDRAW_UNBOND`); `FINALIZE` releases it in every outcome.
+/// `WITHDRAW_UNBOND`), synchronously validates canonical Ed448 `R` decompression and `S < L` on
+/// every supplied signature before opening the job, and escrows [`MIN_CHALLENGER_SLASH_BOND`]
+/// lamports from `challenger` into `ed448_job_pda`; `FINALIZE` returns the bond on `ACCEPTED` or
+/// forfeits it to the accused operator on `REJECTED`.
 #[inline(never)]
 pub(crate) fn open_fraud(
     program: &Address,
@@ -224,6 +232,10 @@ pub(crate) fn open_fraud(
         return Err(err(DreggError::ReceiptAlreadySlashed));
     }
 
+    // Synchronously reject non-canonical `S >= L`, off-curve `R`, or 4-torsion `R` before
+    // pinning `bond.active_disputes` or creating the job PDA.
+    validate_open_signatures(job_purpose, body)?;
+
     let challenger = *accounts[0].address().as_array();
     let job_bump = verify_pda(
         accounts[3].address(),
@@ -249,9 +261,33 @@ pub(crate) fn open_fraud(
             owner: challenger,
             operator: bond.operator,
             digest,
+            challenger_bond: MIN_CHALLENGER_SLASH_BOND,
         },
     )?;
+    Transfer {
+        from: &payer[0],
+        to: &rest[2],
+        lamports: MIN_CHALLENGER_SLASH_BOND,
+    }
+    .invoke()?;
     begin_fraud_cursor(&mut rest[2], &identity, job_purpose, body)
+}
+
+#[inline(never)]
+fn validate_sig_slice(slice: &[u8]) -> ProgramResult {
+    let sig = Ed448Signature::from_slice(slice).map_err(|_| err(DreggError::Ed448FraudInvalid))?;
+    sig.validate_canonical_encoding()
+        .map_err(|_| err(DreggError::Ed448FraudInvalid))
+}
+
+#[inline(never)]
+fn validate_open_signatures(job_purpose: u8, body: &[u8]) -> ProgramResult {
+    let w = FraudStatement::WIRE_LEN;
+    validate_sig_slice(&body[w..SIGNED_STATEMENT_LEN])?;
+    if job_purpose == purpose::EQUIVOCATION {
+        validate_sig_slice(&body[SIGNED_STATEMENT_LEN + w..2 * SIGNED_STATEMENT_LEN])?;
+    }
+    Ok(())
 }
 
 /// Validates either a 2-statement equivocation or a 1-statement `DRGCFLT1` computational fault
@@ -405,13 +441,16 @@ fn begin_second(data: &mut [u8], pk: &Ed448VerifyingKey) -> ProgramResult {
 /// `3: operator_wallet(w)`. Accepted: `verified = 1`. Rejected: the identity is closed so the
 /// operator can register again. Rent returns to the operator.
 ///
-/// Fraud job, accounts (`13`): `0: caller(signer, w) | 1: ed448_job_pda(w) |`
+/// Fraud job, accounts (`14`): `0: caller(signer, w) | 1: ed448_job_pda(w) |`
 /// `2: challenger_wallet(w) | 3: config(w) | 4: registry(w) | 5: offender_bond(w) |`
 /// `6: offender_vault(w) | 7: challenger_dregg(w) | 8: treasury_dregg(w) | 9: dregg_mint(ro) |`
-/// `10: token_2022_program(ro) | 11: opslash_pda(w) | 12: system_program(ro)`.
-/// Accepted (and not already slashed for this digest): writes the `opslash` replay marker and
-/// slashes `$DREGG` from the operator vault to challenger + treasury. Rejected: no slash. In
-/// every outcome the bond's dispute pin is released and the job rent returns to the challenger.
+/// `10: token_2022_program(ro) | 11: opslash_pda(w) | 12: system_program(ro) |`
+/// `13: offender_wallet(w)`.
+/// Accepted (and not already slashed for this digest): writes the `opslash` replay marker,
+/// slashes `$DREGG` from the operator vault to challenger + treasury, and returns the challenger's
+/// anti-grief bond + rent. Rejected: no `$DREGG` slash, and the challenger's anti-grief bond is
+/// forfeited to `offender_wallet` (with remaining rent returned to `challenger_wallet`). In every
+/// outcome the bond's dispute pin is released and the job PDA is closed.
 #[inline(never)]
 pub(crate) fn finalize(
     program: &Address,
@@ -465,13 +504,16 @@ fn finalize_fraud(
     accounts: &mut [AccountView],
     header: &Ed448Job,
 ) -> ProgramResult {
-    if accounts.len() != 13 {
+    if accounts.len() != 14 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
     if accounts[12].address() != &pinocchio_system::ID {
         return Err(ProgramError::IncorrectProgramId);
     }
     if accounts[2].address().as_array() != &header.owner {
+        return Err(err(DreggError::Unauthorized));
+    }
+    if accounts[13].address().as_array() != &header.operator {
         return Err(err(DreggError::Unauthorized));
     }
     let opslash_bump = verify_pda(
@@ -516,6 +558,8 @@ fn finalize_fraud(
             10,
             &header.operator,
         )?;
+    } else if header.state == job_state::REJECTED && header.challenger_bond > 0 {
+        transfer_pda_lamports_indexed(accounts, 1, 13, header.challenger_bond)?;
     }
     let (head, tail) = accounts.split_at_mut(2);
     close_pda_account(&mut head[1], &mut tail[0])

@@ -776,7 +776,7 @@ fn slash_cert_to_fraud_envelope_verifies_on_chain_and_rejects_mismatches() {
     let q = Mat::rand(2, 8, &mut x);
     let ctx = query_context(99, &q);
     let epoch = 42u64;
-    let session_id = [0xABu8; 32];
+    let worker_nonce = [0xABu8; 32];
     let pq_root = [0xCDu8; 32];
     let (sks, vks) = keys(5);
 
@@ -793,20 +793,28 @@ fn slash_cert_to_fraud_envelope_verifies_on_chain_and_rejects_mismatches() {
             strip_digest(&strip),
             &ans,
             epoch,
-            session_id,
+            worker_nonce,
             pq_root,
             &sks[t as usize],
         ));
     }
 
+    let accused_sid = signed[3].session_id;
+    assert_eq!(
+        accused_sid,
+        droplet_response_session_id(&ctx, &signed[3].strip_digest, &worker_nonce)
+    );
+    assert!(signed[3].freivalds.is_some());
+    assert!(signed[3].freivalds_hint_matches());
+
     let cert = SlashCert::new(3, 1, ctx, 1, 3, signed);
     cert.verify(&vks).unwrap();
     cert.verify_against_strip(99, &q, &f.strip_for(&w, 3), &vks).unwrap();
 
-    let env = cert.to_fraud_envelope(epoch, session_id, pq_root);
+    let env = cert.to_fraud_envelope(epoch, accused_sid, pq_root);
     assert_eq!(env.stmt_a.kind, FraudKind::CorruptDropletStrip);
     assert_eq!(env.stmt_a.epoch, epoch);
-    assert_eq!(env.stmt_a.session_id, session_id);
+    assert_eq!(env.stmt_a.session_id, accused_sid);
     assert_eq!(env.stmt_a.round_or_step, 3);
     assert_eq!(env.accused_pk, vks[&3]);
     assert!(env.equivocation_b.is_none());
@@ -821,12 +829,46 @@ fn slash_cert_to_fraud_envelope_verifies_on_chain_and_rejects_mismatches() {
     rt.verify().unwrap();
 
     // Wrong epoch / session_id / pq_root MUST fail closed
-    assert!(cert.to_fraud_envelope(epoch + 1, session_id, pq_root).verify().is_err());
+    assert!(cert.to_fraud_envelope(epoch + 1, accused_sid, pq_root).verify().is_err());
     assert!(cert.to_fraud_envelope(epoch, [0x11u8; 32], pq_root).verify().is_err());
-    assert!(cert.to_fraud_envelope(epoch, session_id, [0x22u8; 32]).verify().is_err());
+    assert!(cert.to_fraud_envelope(epoch, accused_sid, [0x22u8; 32]).verify().is_err());
 
     // Tampered signature MUST fail closed
     let mut bad_env = env.clone();
     bad_env.sig_a.0[0] ^= 0x01;
     assert!(bad_env.verify().is_err());
+
+    // Honest Freivalds commitment refuses fault-witness export; corrupted hint exports DRGCFLT1 v1!
+    let strip0 = f.strip_for(&w, 0);
+    let ans0 = ColumnFountain::respond(&strip0, &q);
+    let honest_resp = SignedResponse::sign_for_epoch(
+        0,
+        ctx,
+        strip_digest(&strip0),
+        &ans0,
+        epoch,
+        worker_nonce,
+        pq_root,
+        &sks[0],
+    );
+    assert!(honest_resp.freivalds_hint_matches());
+    assert_eq!(honest_resp.to_onchain_freivalds_fault_witness(), Err(CertError::NotBlamed));
+
+    let honest_eval = honest_resp.freivalds.unwrap().spark_hint_eval;
+    let corrupt_resp = SignedResponse::sign_for_epoch_with_freivalds_override(
+        0,
+        ctx,
+        strip_digest(&strip0),
+        &ans0,
+        epoch,
+        worker_nonce,
+        pq_root,
+        Some(fadd(honest_eval, 1)),
+        &sks[0],
+    );
+    corrupt_resp.verify(&vks[&0]).unwrap();
+    assert!(!corrupt_resp.freivalds_hint_matches());
+    let (fstmt, fsig, fwit) = corrupt_resp.to_onchain_freivalds_fault_witness().unwrap();
+    assert_eq!(&fwit[..9], b"DRGCFLT1\x01");
+    verify_accused_signed_statement(&vks[&0], &pq_root, &fstmt, &fsig).unwrap();
 }

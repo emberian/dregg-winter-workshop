@@ -187,6 +187,7 @@ pub fn ix_finalize_ed448_fraud_slash(
             AccountMeta::new_readonly(token_2022_program_address(), false),
             AccountMeta::new(opslash_pda(program, offender, digest), false),
             AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new(*offender, false),
         ],
         data: vec![ix::FINALIZE_ED448_FRAUD_SLASH],
     }

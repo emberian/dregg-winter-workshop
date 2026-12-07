@@ -11,12 +11,13 @@ use dark_pouw::stream_reinspire::{
     extract_h_prime_block_ntt, ksk_upload_dispute58_root, ksk_upload_dispute58_tree, KskUpload,
     ScanRecord, StreamParams, StreamQuery, StreamReject, StreamResponse,
 };
-use dreggference_sdk::channel::{ix_open_bond_dispute, ix_stream_receipt_sig};
+use dreggference_sdk::channel::{bond_dispute_record_pda, ix_open_bond_dispute, ix_stream_receipt_sig};
 use dreggference_sdk::{
-    dispute58_pda, dispute58_program_pda, ix_d58_challenger_pick_chunk, ix_d58_claim_timeout,
-    ix_d58_close_dispute,
-    ix_d58_open_dispute, ix_d58_resolve_case_a_step, ix_d58_resolve_case_b_step,
-    ix_d58_select_case_a, ix_d58_select_case_b, ix_d58_worker_open_y, ix_d58_worker_post_coarse,
+    d58_open_statement_message, dispute58_pda, dispute58_program_pda, ed25519_program_address,
+    instructions_sysvar_address, ix_d58_challenger_pick_chunk, ix_d58_claim_timeout,
+    ix_d58_close_dispute, ix_d58_open_dispute, ix_d58_open_statement_sig,
+    ix_d58_resolve_case_a_step, ix_d58_resolve_case_b_step, ix_d58_select_case_a,
+    ix_d58_select_case_b, ix_d58_worker_open_y, ix_d58_worker_post_coarse,
     ix_d58_worker_post_fine, D58OpenDisputeArgs,
 };
 use dreggference_wire::channel::{
@@ -32,11 +33,12 @@ use dreggference_wire::col_dispute::dispute58::host::{
 use dreggference_wire::col_dispute::dispute58::{
     addq58, apply_challenger_pick_chunk, apply_claim_timeout, apply_open_b_star,
     apply_resolve_case_a_step, apply_resolve_case_b_step, apply_select_case, apply_worker_open_y,
-    apply_worker_post_coarse, apply_worker_post_fine, check_state_magic, eval_case_a_sub16,
-    eval_case_b_sub16, init_dispute_state, off, op as d58_op, reduce_q58_i128, subq58,
-    verify_b_star_opening, CaseKind, Dispute58Error, Dispute58Status, FaultKind, OpenDisputeParams,
-    ScaleMode, DISPUTE58_CLOSED_MAGIC, DISPUTE58_STATE_LEN, DISPUTE58_TOMBSTONE_LEN, FINE_STEPS,
-    PACKED58_SUB16_BYTES, ROUND_TIMEOUT_SLOTS, SUB_CHUNK,
+    apply_worker_post_coarse, apply_worker_post_fine, check_state_magic, ed25519_y_is_canonical,
+    eval_case_a_sub16, eval_case_b_sub16, extract_open_ed25519_sig, init_dispute_state, off,
+    op as d58_op, open_statement_message, reduce_q58_i128, subq58, verify_b_star_opening,
+    CaseKind, Dispute58Error, Dispute58Status, FaultKind, OpenDisputeParams, ScaleMode,
+    DISPUTE58_CLOSED_MAGIC, DISPUTE58_STATE_LEN, DISPUTE58_TOMBSTONE_LEN, FINE_STEPS,
+    OPEN_STMT_BODY_LEN, PACKED58_SUB16_BYTES, ROUND_TIMEOUT_SLOTS, SUB_CHUNK,
 };
 use dreggference_wire::col_dispute::{PTQ1_BLOCK_BYTES, TILE};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -44,10 +46,11 @@ use litesvm::LiteSVM;
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use solana_clock::Clock;
-use solana_instruction::Instruction;
+use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
 use solana_message::Message;
 use solana_signer::Signer as SolSigner;
+use solana_system_interface::program as system_program;
 use solana_transaction::Transaction;
 
 /// Canonical Solana legacy packet MTU ceiling enforced on every `Dispute58` court transaction.
@@ -944,6 +947,7 @@ impl<'a> StreamDisputeChallenger<'a> {
             evidence.receipt.receipt.b_star_root,
             evidence.worker_defense.as_ref(),
             court_id,
+            program_id,
             challenger,
             start_slot,
             strategy,
@@ -1000,6 +1004,7 @@ impl<'a> StreamDisputeChallenger<'a> {
         }
         let op_id = dregg_id::node::OperatorId::derive(&receipt.worker, &pq_root);
         let worker_addr = Address::new_from_array(op_id.0);
+        let ed448_source_program = Address::new_from_array(*b"DREGG/ED448-COURT-SOURCE-PROG/v1");
         self.run_dispute58_court_rounds(
             receipt.digest(),
             worker_addr,
@@ -1009,6 +1014,7 @@ impl<'a> StreamDisputeChallenger<'a> {
             receipt.b_star_root,
             worker_defense,
             court_id,
+            ed448_source_program,
             challenger,
             start_slot,
             strategy,
@@ -1029,6 +1035,7 @@ impl<'a> StreamDisputeChallenger<'a> {
         b_star_root: [u8; 32],
         worker_defense: Option<&StreamWorkerDefense>,
         court_id: Address,
+        source_program: Address,
         challenger: Address,
         start_slot: u64,
         strategy: WorkerCourtStrategy,
@@ -1036,37 +1043,52 @@ impl<'a> StreamDisputeChallenger<'a> {
         col_j: usize,
         force_case: Option<CaseKind>,
     ) -> Result<Dispute58CourtOutcome, String> {
-        let (expected_pda, _) = dispute58_pda(&court_id, &worker_addr, &receipt_digest);
+        let (expected_pda, _) = dispute58_program_pda(
+            &court_id,
+            &source_program,
+            &worker_addr,
+            &receipt_digest,
+            &challenger,
+        );
+        let source_rec = bond_dispute_record_pda(&source_program, &expected_pda);
 
-        // 4. Open Dispute58 PDA via canonical `ix_d58_open_dispute` (`has_b_star = 1`).
+        // 4. Open Dispute58 PDA via program-authenticated `OP_OPEN_FROM_PROGRAM` CPI (`has_b_star = 1`)
+        //    after receipt/QAUTH admissibility was verified by the caller program.
         let mut proc = Dispute58CourtProcessor::new(court_id, start_slot);
         let (b_val, b_path) = self.open_b_star(row_t, col_j);
-        let open_ix = ix_d58_open_dispute(
-            &court_id,
-            &challenger,
-            &D58OpenDisputeArgs {
-                scale_mode: self.model.scale_mode,
-                scale_shift_s: self.model.scale_shift_s,
-                receipt_digest,
-                worker: worker_addr,
-                w_matrix_root: self.model.w_mat_root(),
-                h_matrix_root: self.model.h_mat_root(),
-                query_root,
-                ksk_root,
-                y_root,
-                b_star_root,
-                m_rows: self.m_rows as u32,
-                dim_k: self.model.dim_k as u32,
-                dim_n: self.model.dim_n as u32,
-                case_a_len: self.model.case_a_len as u32,
-                row_t: row_t as u32,
-                col_j: col_j as u32,
-                b_star_val: b_val,
-                b_star_path: b_path,
-            },
-        );
-        proc.execute(&open_ix, &challenger)
-            .map_err(|e| format!("OPEN_DISPUTE failed: {e:?}"))?;
+        let mut open_data = Vec::with_capacity(1 + 291 + b_path.len());
+        open_data.push(d58_op::OPEN_FROM_PROGRAM);
+        open_data.push(1); // has_b_star = 1
+        open_data.push(self.model.scale_mode as u8);
+        open_data.push(self.model.scale_shift_s as u8);
+        open_data.extend_from_slice(&receipt_digest);
+        open_data.extend_from_slice(worker_addr.as_ref());
+        open_data.extend_from_slice(&self.model.w_mat_root());
+        open_data.extend_from_slice(&self.model.h_mat_root());
+        open_data.extend_from_slice(&query_root);
+        open_data.extend_from_slice(&ksk_root);
+        open_data.extend_from_slice(&y_root);
+        open_data.extend_from_slice(&b_star_root);
+        open_data.extend_from_slice(&(self.m_rows as u32).to_le_bytes());
+        open_data.extend_from_slice(&(self.model.dim_k as u32).to_le_bytes());
+        open_data.extend_from_slice(&(self.model.dim_n as u32).to_le_bytes());
+        open_data.extend_from_slice(&(self.model.case_a_len as u32).to_le_bytes());
+        open_data.extend_from_slice(&(row_t as u32).to_le_bytes());
+        open_data.extend_from_slice(&(col_j as u32).to_le_bytes());
+        open_data.extend_from_slice(&b_val.to_le_bytes());
+        open_data.extend_from_slice(&b_path);
+        let open_ix = Instruction {
+            program_id: court_id,
+            accounts: vec![
+                AccountMeta::new(challenger, true),
+                AccountMeta::new(expected_pda, false),
+                AccountMeta::new_readonly(source_rec, true),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            data: open_data,
+        };
+        proc.execute_open_from_program(&source_program, &open_ix, &challenger)
+            .map_err(|e| format!("OPEN_FROM_PROGRAM failed: {e:?}"))?;
 
         let finalize = |proc: &mut Dispute58CourtProcessor,
                         case_kind: CaseKind,
@@ -1086,8 +1108,13 @@ impl<'a> StreamDisputeChallenger<'a> {
                 }
             };
             let state_snapshot = proc.state().to_vec();
-            let close_ix =
-                ix_d58_close_dispute(&court_id, &expected_pda, &challenger, &worker_addr, None);
+            let close_ix = ix_d58_close_dispute(
+                &court_id,
+                &expected_pda,
+                &challenger,
+                &worker_addr,
+                Some(&source_rec),
+            );
             proc.execute(&close_ix, &challenger)
                 .map_err(|e| format!("CLOSE_DISPUTE failed: {e:?}"))?;
             let tombstone = proc
@@ -1383,14 +1410,14 @@ impl<'a> StreamDisputeChallenger<'a> {
         let mut instructions = Vec::new();
         let mut max_tx_bytes = 0usize;
 
-        let mut send_ix = |svm: &mut LiteSVM,
-                           ix: Instruction,
-                           signer: &Keypair,
-                           label: &str|
+        let mut send_ixs = |svm: &mut LiteSVM,
+                            ixs: &[Instruction],
+                            signer: &Keypair,
+                            label: &str|
          -> Result<(), String> {
             svm.expire_blockhash();
             let tx = Transaction::new_signed_with_payer(
-                &[ix.clone()],
+                ixs,
                 Some(&signer.pubkey()),
                 &[signer],
                 svm.latest_blockhash(),
@@ -1406,7 +1433,9 @@ impl<'a> StreamDisputeChallenger<'a> {
             svm.send_transaction(tx)
                 .map_err(|e| format!("{label}: {:?}\n{}", e.err, e.meta.logs.join("\n")))?;
             max_tx_bytes = max_tx_bytes.max(tx_len);
-            instructions.push(ix);
+            if let Some(last) = ixs.last() {
+                instructions.push(last.clone());
+            }
             Ok(())
         };
 
@@ -1417,31 +1446,36 @@ impl<'a> StreamDisputeChallenger<'a> {
         };
 
         let (b_val, b_path) = self.open_b_star(row_t, col_j);
-        let open_ix = ix_d58_open_dispute(
-            &court_id,
-            &chal_addr,
-            &D58OpenDisputeArgs {
-                scale_mode: self.model.scale_mode,
-                scale_shift_s: self.model.scale_shift_s,
-                receipt_digest,
-                worker: worker_addr,
-                w_matrix_root: self.model.w_mat_root(),
-                h_matrix_root: self.model.h_mat_root(),
-                query_root: evidence.receipt.receipt.query_root,
-                ksk_root: evidence.receipt.receipt.ksk_root,
-                y_root: evidence.receipt.receipt.y_root,
-                b_star_root: evidence.receipt.receipt.b_star_root,
-                m_rows: self.m_rows as u32,
-                dim_k: self.model.dim_k as u32,
-                dim_n: self.model.dim_n as u32,
-                case_a_len: self.model.case_a_len as u32,
-                row_t: row_t as u32,
-                col_j: col_j as u32,
-                b_star_val: b_val,
-                b_star_path: b_path,
-            },
-        );
-        send_ix(svm, open_ix, challenger, "OPEN_DISPUTE")?;
+        let open_args = D58OpenDisputeArgs {
+            scale_mode: self.model.scale_mode,
+            scale_shift_s: self.model.scale_shift_s,
+            receipt_digest,
+            worker: worker_addr,
+            w_matrix_root: self.model.w_mat_root(),
+            h_matrix_root: self.model.h_mat_root(),
+            query_root: evidence.receipt.receipt.query_root,
+            ksk_root: evidence.receipt.receipt.ksk_root,
+            y_root: evidence.receipt.receipt.y_root,
+            b_star_root: evidence.receipt.receipt.b_star_root,
+            m_rows: self.m_rows as u32,
+            dim_k: self.model.dim_k as u32,
+            dim_n: self.model.dim_n as u32,
+            case_a_len: self.model.case_a_len as u32,
+            row_t: row_t as u32,
+            col_j: col_j as u32,
+            b_star_val: b_val,
+            b_star_path: b_path,
+        };
+        let open_msg = d58_open_statement_message(&open_args);
+        let worker_open_sig: [u8; 64] = worker.sign_message(&open_msg).into();
+        let ed_ix = ix_d58_open_statement_sig(&open_args, &worker_open_sig, 1);
+        let open_ix = ix_d58_open_dispute(&court_id, &chal_addr, &open_args);
+        send_ixs(svm, &[ed_ix, open_ix], challenger, "OPEN_DISPUTE")?;
+        let mut send_ix = |svm: &mut LiteSVM,
+                           ix: Instruction,
+                           signer: &Keypair,
+                           label: &str|
+         -> Result<(), String> { send_ixs(svm, &[ix], signer, label) };
 
         let read_state = |svm: &LiteSVM| -> Result<Vec<u8>, String> {
             svm.get_account(&pda)
@@ -2045,7 +2079,193 @@ impl Dispute58CourtProcessor {
         Ok(())
     }
 
+    /// Execute a standalone `OP_OPEN_DISPUTE` transaction `[ed25519_ix, open_ix]` signed by
+    /// `challenger`, enforcing worker Ed25519 signature verification over `DRGD58OP1` statement.
+    pub fn execute_standalone_open(
+        &mut self,
+        ed25519_ix: &Instruction,
+        open_ix: &Instruction,
+        signer: &Address,
+    ) -> Result<(), Dispute58Error> {
+        if self.pda.is_some() || self.closed_tombstone.is_some() {
+            return Err(Dispute58Error::InvalidState);
+        }
+        if open_ix.program_id != self.court_id || ed25519_ix.program_id != ed25519_program_address()
+        {
+            return Err(Dispute58Error::MissingWorkerSignature);
+        }
+        let msg = Message::new(&[ed25519_ix.clone(), open_ix.clone()], Some(signer));
+        let tx = Transaction::new_unsigned(msg);
+        let tx_len = bincode::serialize(&tx)
+            .map_err(|_| Dispute58Error::MalformedData)?
+            .len();
+        if tx_len > DISPUTE58_LEGACY_TX_MTU {
+            return Err(Dispute58Error::MalformedData);
+        }
+        let (&opcode, args) = open_ix
+            .data
+            .split_first()
+            .ok_or(Dispute58Error::MalformedData)?;
+        if opcode != d58_op::OPEN_DISPUTE
+            || open_ix.accounts.len() != 4
+            || open_ix.accounts[0].pubkey != *signer
+            || !open_ix.accounts[0].is_signer
+            || open_ix.accounts[2].pubkey != system_program::ID
+            || open_ix.accounts[3].pubkey != instructions_sysvar_address()
+            || args.len() < 291
+            || args[0] != 1
+        {
+            return Err(Dispute58Error::MalformedData);
+        }
+        let worker: [u8; 32] = args[35..67].try_into().unwrap();
+        if signer.as_array() == &worker {
+            return Err(Dispute58Error::MalformedData);
+        }
+        let open_body: &[u8; OPEN_STMT_BODY_LEN] = args[1..275].try_into().unwrap();
+        let expected_msg = open_statement_message(sha256v, open_body);
+        let sig_bytes = extract_open_ed25519_sig(
+            &ed25519_ix.data,
+            &worker,
+            &expected_msg,
+            1,
+            |b| ed25519_y_is_canonical(b) && *b != [0u8; 32],
+        )
+        .ok_or(Dispute58Error::MissingWorkerSignature)?;
+        let vk = VerifyingKey::from_bytes(&worker)
+            .map_err(|_| Dispute58Error::MissingWorkerSignature)?;
+        vk.verify_strict(&expected_msg, &Signature::from_bytes(sig_bytes))
+            .map_err(|_| Dispute58Error::MissingWorkerSignature)?;
+        self.apply_open_inner(None, [0u8; 32], open_ix, signer, args, tx_len)
+    }
+
+    /// Execute a program-authenticated `OP_OPEN_FROM_PROGRAM` CPI open (`source_program` has
+    /// already verified the worker's signed receipt and model registry `scale_mode`).
+    pub fn execute_open_from_program(
+        &mut self,
+        source_program: &Address,
+        open_ix: &Instruction,
+        signer: &Address,
+    ) -> Result<(), Dispute58Error> {
+        if self.pda.is_some() || self.closed_tombstone.is_some() {
+            return Err(Dispute58Error::InvalidState);
+        }
+        if open_ix.program_id != self.court_id {
+            return Err(Dispute58Error::MalformedData);
+        }
+        let msg = Message::new(&[open_ix.clone()], Some(signer));
+        let tx = Transaction::new_unsigned(msg);
+        let tx_len = bincode::serialize(&tx)
+            .map_err(|_| Dispute58Error::MalformedData)?
+            .len();
+        if tx_len > DISPUTE58_LEGACY_TX_MTU {
+            return Err(Dispute58Error::MalformedData);
+        }
+        let (&opcode, args) = open_ix
+            .data
+            .split_first()
+            .ok_or(Dispute58Error::MalformedData)?;
+        if opcode != d58_op::OPEN_FROM_PROGRAM
+            || open_ix.accounts.len() != 4
+            || open_ix.accounts[0].pubkey != *signer
+            || !open_ix.accounts[0].is_signer
+            || !open_ix.accounts[2].is_signer
+            || open_ix.accounts[3].pubkey != system_program::ID
+            || args.len() < 291
+            || args[0] != 1
+        {
+            return Err(Dispute58Error::MalformedData);
+        }
+        let source_rec = *open_ix.accounts[2].pubkey.as_array();
+        self.apply_open_inner(Some(source_program), source_rec, open_ix, signer, args, tx_len)
+    }
+
+    fn apply_open_inner(
+        &mut self,
+        source_program: Option<&Address>,
+        source_record: [u8; 32],
+        ix: &Instruction,
+        signer: &Address,
+        args: &[u8],
+        tx_len: usize,
+    ) -> Result<(), Dispute58Error> {
+        let scale_mode = ScaleMode::from_u8(args[1]).ok_or(Dispute58Error::MalformedData)?;
+        let scale_shift_s = args[2] as i8;
+        let receipt_digest: [u8; 32] = args[3..35].try_into().unwrap();
+        let worker: [u8; 32] = args[35..67].try_into().unwrap();
+        if signer.as_array() == &worker {
+            return Err(Dispute58Error::MalformedData);
+        }
+        let w_matrix_root: [u8; 32] = args[67..99].try_into().unwrap();
+        let h_matrix_root: [u8; 32] = args[99..131].try_into().unwrap();
+        let query_root: [u8; 32] = args[131..163].try_into().unwrap();
+        let ksk_root: [u8; 32] = args[163..195].try_into().unwrap();
+        let y_root: [u8; 32] = args[195..227].try_into().unwrap();
+        let b_star_root: [u8; 32] = args[227..259].try_into().unwrap();
+        let m_rows = u32::from_le_bytes(args[259..263].try_into().unwrap());
+        let dim_k = u32::from_le_bytes(args[263..267].try_into().unwrap());
+        let dim_n = u32::from_le_bytes(args[267..271].try_into().unwrap());
+        let case_a_len = u32::from_le_bytes(args[271..275].try_into().unwrap());
+        let row_t = u32::from_le_bytes(args[275..279].try_into().unwrap());
+        let col_j = u32::from_le_bytes(args[279..283].try_into().unwrap());
+        let b_star_val = u64::from_le_bytes(args[283..291].try_into().unwrap());
+
+        verify_b_star_opening(
+            sha256v,
+            &b_star_root,
+            m_rows,
+            dim_n,
+            row_t,
+            col_j,
+            b_star_val,
+            &args[291..],
+        )?;
+        let worker_addr = Address::new_from_array(worker);
+        let (derived, bump) = match source_program {
+            Some(src_prog) => dispute58_program_pda(
+                &self.court_id,
+                src_prog,
+                &worker_addr,
+                &receipt_digest,
+                signer,
+            ),
+            None => dispute58_pda(&self.court_id, &worker_addr, &receipt_digest),
+        };
+        if ix.accounts[1].pubkey != derived {
+            return Err(Dispute58Error::MalformedData);
+        }
+        init_dispute_state(
+            &mut self.state,
+            &OpenDisputeParams {
+                bump,
+                scale_mode,
+                scale_shift_s,
+                receipt_digest,
+                worker,
+                challenger: *signer.as_array(),
+                source_record,
+                w_matrix_root,
+                h_matrix_root,
+                query_root,
+                ksk_root,
+                y_root,
+                b_star_root,
+                m_rows,
+                dim_k,
+                dim_n,
+                case_a_len,
+            },
+            Some((row_t, col_j, b_star_val)),
+            self.slot,
+        )?;
+        self.pda = Some(derived);
+        self.max_tx_bytes = self.max_tx_bytes.max(tx_len);
+        self.instructions.push(ix.clone());
+        Ok(())
+    }
+
     /// Execute one canonical `dreggference-col-dispute` `Instruction` signed by `signer`.
+    /// Standalone `OP_OPEN_DISPUTE` MUST use [`Self::execute_standalone_open`] with a worker-signed
+    /// `Ed25519SigVerify` precompile instruction.
     pub fn execute(&mut self, ix: &Instruction, signer: &Address) -> Result<(), Dispute58Error> {
         if ix.program_id != self.court_id {
             return Err(Dispute58Error::MalformedData);
@@ -2067,79 +2287,9 @@ impl Dispute58CourtProcessor {
 
         match opcode {
             d58_op::OPEN_DISPUTE => {
-                if self.pda.is_some() || self.closed_tombstone.is_some() {
-                    return Err(Dispute58Error::InvalidState);
-                }
-                if ix.accounts.len() != 3
-                    || ix.accounts[0].pubkey != *signer
-                    || !ix.accounts[0].is_signer
-                    || args.len() < 291
-                    || args[0] != 1
-                {
-                    return Err(Dispute58Error::MalformedData);
-                }
-                let scale_mode =
-                    ScaleMode::from_u8(args[1]).ok_or(Dispute58Error::MalformedData)?;
-                let scale_shift_s = args[2] as i8;
-                let receipt_digest: [u8; 32] = args[3..35].try_into().unwrap();
-                let worker: [u8; 32] = args[35..67].try_into().unwrap();
-                if signer.as_array() == &worker {
-                    return Err(Dispute58Error::MalformedData);
-                }
-                let w_matrix_root: [u8; 32] = args[67..99].try_into().unwrap();
-                let h_matrix_root: [u8; 32] = args[99..131].try_into().unwrap();
-                let query_root: [u8; 32] = args[131..163].try_into().unwrap();
-                let ksk_root: [u8; 32] = args[163..195].try_into().unwrap();
-                let y_root: [u8; 32] = args[195..227].try_into().unwrap();
-                let b_star_root: [u8; 32] = args[227..259].try_into().unwrap();
-                let m_rows = u32::from_le_bytes(args[259..263].try_into().unwrap());
-                let dim_k = u32::from_le_bytes(args[263..267].try_into().unwrap());
-                let dim_n = u32::from_le_bytes(args[267..271].try_into().unwrap());
-                let case_a_len = u32::from_le_bytes(args[271..275].try_into().unwrap());
-                let row_t = u32::from_le_bytes(args[275..279].try_into().unwrap());
-                let col_j = u32::from_le_bytes(args[279..283].try_into().unwrap());
-                let b_star_val = u64::from_le_bytes(args[283..291].try_into().unwrap());
-
-                verify_b_star_opening(
-                    sha256v,
-                    &b_star_root,
-                    m_rows,
-                    dim_n,
-                    row_t,
-                    col_j,
-                    b_star_val,
-                    &args[291..],
-                )?;
-                let worker_addr = Address::new_from_array(worker);
-                let (derived, bump) = dispute58_pda(&self.court_id, &worker_addr, &receipt_digest);
-                if ix.accounts[1].pubkey != derived {
-                    return Err(Dispute58Error::MalformedData);
-                }
-                init_dispute_state(
-                    &mut self.state,
-                    &OpenDisputeParams {
-                        bump,
-                        scale_mode,
-                        scale_shift_s,
-                        receipt_digest,
-                        worker,
-                        challenger: *signer.as_array(),
-                        source_record: [0u8; 32],
-                        w_matrix_root,
-                        h_matrix_root,
-                        query_root,
-                        ksk_root,
-                        y_root,
-                        b_star_root,
-                        m_rows,
-                        dim_k,
-                        dim_n,
-                        case_a_len,
-                    },
-                    Some((row_t, col_j, b_star_val)),
-                    self.slot,
-                )?;
-                self.pda = Some(derived);
+                // Standalone opens without a preceding worker-signed Ed25519SigVerify instruction
+                // MUST fail closed!
+                return Err(Dispute58Error::MissingWorkerSignature);
             }
             d58_op::OPEN_BSTAR => {
                 self.require_role(ix, signer, off::CHALLENGER)?;
@@ -3092,40 +3242,65 @@ mod tests {
         assert!(outcome.max_tx_bytes <= DISPUTE58_LEGACY_TX_MTU);
         assert_eq!(&outcome.tombstone[..8], &DISPUTE58_CLOSED_MAGIC);
 
-        // Negative checks on Dispute58CourtProcessor: role-signer gate & permanent tombstone!
+        // Negative checks on Dispute58CourtProcessor: worker-sig gate, role-signer gate & tombstone!
         let court_id = Address::new_from_array([0xDD; 32]);
         let challenger = Address::new_from_array([0x22; 32]);
         let worker_addr = Address::new_from_array(ev.receipt.receipt.worker);
         let (pda, _) = dispute58_pda(&court_id, &worker_addr, &ev.receipt.digest());
         let (b_val, b_path) = chal.open_b_star(1, 139);
-        let open_ix = ix_d58_open_dispute(
-            &court_id,
-            &challenger,
-            &D58OpenDisputeArgs {
-                scale_mode: model_commits.scale_mode,
-                scale_shift_s: model_commits.scale_shift_s,
-                receipt_digest: ev.receipt.digest(),
-                worker: worker_addr,
-                w_matrix_root: model_commits.w_mat_root(),
-                h_matrix_root: model_commits.h_mat_root(),
-                query_root: ev.receipt.receipt.query_root,
-                ksk_root: ev.receipt.receipt.ksk_root,
-                y_root: ev.receipt.receipt.y_root,
-                b_star_root: ev.receipt.receipt.b_star_root,
-                m_rows: 2,
-                dim_k: 256,
-                dim_n: 256,
-                case_a_len: model_commits.case_a_len as u32,
-                row_t: 1,
-                col_j: 139,
-                b_star_val: b_val,
-                b_star_path: b_path,
-            },
-        );
+        let open_args = D58OpenDisputeArgs {
+            scale_mode: model_commits.scale_mode,
+            scale_shift_s: model_commits.scale_shift_s,
+            receipt_digest: ev.receipt.digest(),
+            worker: worker_addr,
+            w_matrix_root: model_commits.w_mat_root(),
+            h_matrix_root: model_commits.h_mat_root(),
+            query_root: ev.receipt.receipt.query_root,
+            ksk_root: ev.receipt.receipt.ksk_root,
+            y_root: ev.receipt.receipt.y_root,
+            b_star_root: ev.receipt.receipt.b_star_root,
+            m_rows: 2,
+            dim_k: 256,
+            dim_n: 256,
+            case_a_len: model_commits.case_a_len as u32,
+            row_t: 1,
+            col_j: 139,
+            b_star_val: b_val,
+            b_star_path: b_path,
+        };
+        let open_ix = ix_d58_open_dispute(&court_id, &challenger, &open_args);
+        let open_sig = worker_sk
+            .sign(&d58_open_statement_message(&open_args))
+            .to_bytes();
+        let ed_ix = ix_d58_open_statement_sig(&open_args, &open_sig, 1);
+
         let mut proc = Dispute58CourtProcessor::new(court_id, 5_010);
-        // Self-challenge (worker == challenger) MUST fail!
-        assert!(proc.execute(&open_ix, &worker_addr).is_err());
-        proc.execute(&open_ix, &challenger).unwrap();
+        // Bare unsigned standalone OPEN_DISPUTE MUST fail!
+        assert_eq!(
+            proc.execute(&open_ix, &challenger),
+            Err(Dispute58Error::MissingWorkerSignature)
+        );
+        // Tampering y_root or scale_mode against valid worker signature MUST fail!
+        let mut bad_y_args = open_args.clone();
+        bad_y_args.y_root[0] ^= 1;
+        let bad_y_ix = ix_d58_open_dispute(&court_id, &challenger, &bad_y_args);
+        assert_eq!(
+            proc.execute_standalone_open(&ed_ix, &bad_y_ix, &challenger),
+            Err(Dispute58Error::MissingWorkerSignature)
+        );
+        let mut bad_scale_args = open_args.clone();
+        bad_scale_args.scale_mode = ScaleMode::F16Scaled;
+        let bad_scale_ix = ix_d58_open_dispute(&court_id, &challenger, &bad_scale_args);
+        assert_eq!(
+            proc.execute_standalone_open(&ed_ix, &bad_scale_ix, &challenger),
+            Err(Dispute58Error::MissingWorkerSignature)
+        );
+        // Self-challenge (worker == challenger) MUST fail even with valid sig!
+        assert!(proc
+            .execute_standalone_open(&ed_ix, &open_ix, &worker_addr)
+            .is_err());
+        proc.execute_standalone_open(&ed_ix, &open_ix, &challenger)
+            .unwrap();
 
         // Challenger impersonating worker on OP_WORKER_OPEN_Y MUST fail!
         let (y_val, open_y_raw) = ev.worker_defense.as_ref().unwrap().open_y_args(1, 139).unwrap();
@@ -3141,7 +3316,7 @@ mod tests {
         let close_ix = ix_d58_close_dispute(&court_id, &pda, &challenger, &worker_addr, None);
         proc.execute(&close_ix, &challenger).unwrap();
         assert_eq!(
-            proc.execute(&open_ix, &challenger),
+            proc.execute_standalone_open(&ed_ix, &open_ix, &challenger),
             Err(Dispute58Error::InvalidState)
         );
     }

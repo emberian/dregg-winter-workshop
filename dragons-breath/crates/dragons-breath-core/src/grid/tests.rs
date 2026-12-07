@@ -88,7 +88,8 @@ impl Fleet {
 }
 
 impl StripDevice for Fleet {
-    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
+    fn answer(&mut self, task: u32, query_id: u64, query: &Mat) -> Option<SignedResponse> {
+        let context = query_context(query_id, query);
         // Per query, exactly `straggle_permille / 1000` of the tasks are silent.
         if !self.stragglers.contains_key(&context) {
             let n = self.strips.len();
@@ -221,8 +222,8 @@ fn grid_drops_unsigned_and_forged_answers() {
     let (mut fleet, workers) = Fleet::new(&w, &fountain, 12, 0, &[]);
     let grid = Grid2D::new(fountain, 12, 2, workers).unwrap();
     let mut code = ClearRows::new(xin.clone(), 2, &w);
-    let mut tamper = |task: u32, ctx: [u8; 32], q: &Mat| {
-        let mut a = fleet.answer(task, ctx, q)?;
+    let mut tamper = |task: u32, qid: u64, q: &Mat| {
+        let mut a = fleet.answer(task, qid, q)?;
         match task {
             0 => a.values[0] = fadd(a.values[0], 1), // signature no longer matches
             1 => a.context = [0; 32],                 // answer to another query
@@ -451,20 +452,20 @@ fn postcommit_freivalds_survives_fast_byzantine_liar_without_stall() {
     // Wrapper StripDevice that stops strictly at `quorum` responses (simulating fast-quorum cutoff).
     struct StrictQuorum<'a>(&'a mut Fleet);
     impl StripDevice for StrictQuorum<'_> {
-        fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
-            self.0.answer(task, context, query)
+        fn answer(&mut self, task: u32, query_id: u64, query: &Mat) -> Option<SignedResponse> {
+            self.0.answer(task, query_id, query)
         }
         fn answer_subset(
             &mut self,
             tasks: &[u32],
-            context: [u8; 32],
+            query_id: u64,
             query: &Mat,
             quorum: usize,
         ) -> Vec<SignedResponse> {
             tasks
                 .iter()
                 .take(quorum)
-                .filter_map(|&t| self.0.answer(t, context, query))
+                .filter_map(|&t| self.0.answer(t, query_id, query))
                 .collect()
         }
     }
@@ -580,23 +581,23 @@ fn postcommit_freivalds_does_not_block_on_hung_worker_when_honest_quorum_ready()
     // Panic if Grid2D asks for a blocking quorum > 1 (which would stall on hung task 1).
     struct HungTaskOne<'a>(&'a mut Fleet);
     impl StripDevice for HungTaskOne<'_> {
-        fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
+        fn answer(&mut self, task: u32, query_id: u64, query: &Mat) -> Option<SignedResponse> {
             if task == 1 {
                 return None;
             }
-            self.0.answer(task, context, query)
+            self.0.answer(task, query_id, query)
         }
         fn answer_subset(
             &mut self,
             tasks: &[u32],
-            context: [u8; 32],
+            query_id: u64,
             query: &Mat,
             quorum: usize,
         ) -> Vec<SignedResponse> {
             assert_eq!(quorum, 1, "hard quorum must stay at strips=1 so hung task 1 cannot stall");
             tasks
                 .iter()
-                .filter_map(|&t| self.answer(t, context, query))
+                .filter_map(|&t| self.answer(t, query_id, query))
                 .collect()
         }
     }

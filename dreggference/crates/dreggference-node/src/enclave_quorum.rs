@@ -94,6 +94,43 @@ pub const CERTIFY_PROBES: usize = 2;
 const MASK_DOMAIN: &[u8] = b"DRGQUORUM/MASK/v1";
 const DEAL_CFG_DOMAIN: &[u8] = b"DRGQUORUM/DEAL_CFG/v1";
 const MASK_POLY_DOMAIN: &[u8] = b"DRGQUORUM/MASK_POLY/v1";
+/// Domain separator for per-connection shard-contributed session nonces (`SHAKE256`).
+pub const SESSION_NONCE_V2_DOMAIN: &[u8] = b"DRGQRM02/session-v2";
+/// Domain separator for joint quorum dealing nonces (`BLAKE3` over `client_nonce || certify_body`).
+pub const DEALING_NONCE_V2_DOMAIN: &[u8] = b"DRGQRM02/dealing-nonce-v2";
+
+/// Derive a shard connection's joint session nonce from the client's `HELLO` nonce, the shard's
+/// fresh CSPRNG `shard_nonce`, and the shard's staked [`OperatorId`]:
+/// `SHAKE256("DRGQRM02/session-v2" || client_nonce || shard_nonce || operator_id)`.
+///
+/// Guarantees that two concurrent or replayed connections sending identical `client_nonce` always
+/// receive independent `session_nonce`s and can never share a `CorruptQuorumShard` signing slot.
+pub fn derive_shard_session_nonce(
+    client_nonce: &[u8; 32],
+    shard_nonce: &[u8; 32],
+    operator: &OperatorId,
+) -> [u8; 32] {
+    dreggference_wire::ed448_slash::shake256_32_parts(&[
+        SESSION_NONCE_V2_DOMAIN,
+        client_nonce,
+        shard_nonce,
+        operator.as_bytes(),
+    ])
+}
+
+/// Derive the shared dealing nonce for `certify_values` and `reply_mask` from `client_nonce` and
+/// the `OP_CERTIFY` body (which commits to every shard's `(alpha, share_root, shard_nonce)`).
+/// Every honest shard verifies its own fresh `shard_nonce` is bound at its `alpha` in `certify_body`
+/// before certifying, so all shards in one quorum compute the same `dealing_nonce` while separate
+/// connections to a shard receive distinct dealing nonces and never reuse `reply_mask` key streams.
+pub fn derive_dealing_nonce(client_nonce: &[u8; 32], certify_body: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(DEALING_NONCE_V2_DOMAIN);
+    h.update(client_nonce);
+    h.update(&(certify_body.len() as u64).to_le_bytes());
+    h.update(certify_body);
+    *h.finalize().as_bytes()
+}
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum QuorumError {
@@ -773,8 +810,8 @@ impl ReplyHeader {
 // The dealing check: shards sign random combinations of their committed shares
 // ---------------------------------------------------------------------------------------------
 
-/// `(alpha, Merkle root of the share)` for every shard dealt to.
-pub type ShareRoots = Vec<(u64, [u8; 32])>;
+/// `(alpha, Merkle root of the share, shard_nonce)` for every shard dealt to.
+pub type ShareRoots = Vec<(u64, [u8; 32], [u8; 32])>;
 
 /// Domain-separated commitment to one dealing's non-share metadata (`pad_e || provision_header`).
 /// Bound into [`certify_body`] so every shard verifies all shards received identical dealing
@@ -799,17 +836,23 @@ pub fn mask_poly_digest(blocks: usize, flat: &[u64]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// `session_id || count || config_digest || k || k x (alpha || share root)`: the dealing metadata
-/// commitment and share roots of one dealing.
-pub fn certify_body(session_id: u32, count: u64, config_digest: &[u8; 32], roots: &[(u64, [u8; 32])]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(48 + roots.len() * 40);
+/// `session_id || count || config_digest || k || k x (alpha || share root || shard_nonce)`:
+/// the dealing metadata commitment, share roots, and per-shard CSPRNG nonces of one dealing.
+pub fn certify_body(
+    session_id: u32,
+    count: u64,
+    config_digest: &[u8; 32],
+    roots: &[(u64, [u8; 32], [u8; 32])],
+) -> Vec<u8> {
+    let mut b = Vec::with_capacity(48 + roots.len() * 72);
     b.extend_from_slice(&session_id.to_le_bytes());
     b.extend_from_slice(&count.to_le_bytes());
     b.extend_from_slice(config_digest);
     b.extend_from_slice(&(roots.len() as u32).to_le_bytes());
-    for (a, r) in roots {
+    for (a, r, sn) in roots {
         b.extend_from_slice(&a.to_le_bytes());
         b.extend_from_slice(r);
+        b.extend_from_slice(sn);
     }
     b
 }
@@ -821,17 +864,21 @@ pub fn parse_certify_body(body: &[u8]) -> Option<(u32, u64, [u8; 32], ShareRoots
     let config_digest: [u8; 32] = body.get(12..44)?.try_into().ok()?;
     let k = u32::from_le_bytes(body.get(44..48)?.try_into().ok()?) as usize;
     let rest = body.get(48..)?;
-    if k == 0 || k > MAX_SHARDS || rest.len() != k * 40 {
+    if k == 0 || k > MAX_SHARDS || rest.len() != k * 72 {
         return None;
     }
     let mut seen = BTreeSet::new();
     let mut roots = Vec::with_capacity(k);
-    for c in rest.chunks_exact(40) {
+    for c in rest.chunks_exact(72) {
         let a = u64::from_le_bytes(c[..8].try_into().expect("8"));
         if a == 0 || a >= Q_STREAM || !seen.insert(a) {
             return None;
         }
-        roots.push((a, c[8..].try_into().expect("32")));
+        roots.push((
+            a,
+            c[8..40].try_into().expect("32"),
+            c[40..72].try_into().expect("32"),
+        ));
     }
     Some((id, count, config_digest, roots))
 }
@@ -990,6 +1037,9 @@ impl AttestedSigner {
 pub struct BlamePoint {
     pub signer: AttestedSigner,
     pub alpha: u64,
+    /// Fresh CSPRNG nonce contributed by this shard during `HELLO`, combined with the receipt's
+    /// `session_nonce` (`client_nonce`) via [`derive_shard_session_nonce`].
+    pub shard_nonce: [u8; 32],
     pub certify: [u64; CERTIFY_PROBES],
     pub certify_sig: Ed448Signature,
     pub reply_root: [u8; 32],
@@ -1005,6 +1055,7 @@ impl BlamePoint {
     pub fn new(
         signer: AttestedSigner,
         alpha: u64,
+        shard_nonce: [u8; 32],
         certify: [u64; CERTIFY_PROBES],
         certify_sig: Ed448Signature,
         reply: &[u64],
@@ -1017,6 +1068,7 @@ impl BlamePoint {
         Self {
             signer,
             alpha,
+            shard_nonce,
             certify,
             certify_sig,
             reply_root,
@@ -1131,13 +1183,6 @@ impl ShardBlameReceipt {
             }
             _ => return Err(BlameError::SessionMismatch),
         };
-        let policy = QuorumPolicy {
-            anchors: anchors.clone(),
-            allowed_binaries: allowed_binaries.clone(),
-            min_distinct_vendors: 0,
-            session_nonce: self.session_nonce,
-            time,
-        };
         let mut accused_vendor = None;
         let mut per_silicon: BTreeMap<TeeVendor, usize> = BTreeMap::new();
         let certify_digest = request_digest(OP_CERTIFY, &self.certify_body);
@@ -1145,6 +1190,15 @@ impl ShardBlameReceipt {
         let leaf = (self.coordinate as usize) / MERKLE_LEAF;
         let leaf_offset = (self.coordinate as usize) % MERKLE_LEAF;
         for p in &points {
+            let shard_session_nonce =
+                derive_shard_session_nonce(&self.session_nonce, &p.shard_nonce, &p.signer.operator);
+            let policy = QuorumPolicy {
+                anchors: anchors.clone(),
+                allowed_binaries: allowed_binaries.clone(),
+                min_distinct_vendors: 0,
+                session_nonce: shard_session_nonce,
+                time,
+            };
             let vendor = p.signer.verify(&policy).map_err(BlameError::Attestation)?;
             accused_vendor.get_or_insert(vendor);
             let have = per_silicon.entry(vendor).and_modify(|c| *c += 1).or_insert(1);
@@ -1156,7 +1210,7 @@ impl ShardBlameReceipt {
                 }));
             }
             let certify = ReplyHeader {
-                session_nonce: self.session_nonce,
+                session_nonce: shard_session_nonce,
                 alpha: p.alpha,
                 round: self.certify_round,
                 op: OP_CERTIFY,
@@ -1165,7 +1219,7 @@ impl ShardBlameReceipt {
                 payload_root: payload_root(&p.certify),
             };
             let reply = ReplyHeader {
-                session_nonce: self.session_nonce,
+                session_nonce: shard_session_nonce,
                 alpha: p.alpha,
                 round: self.round,
                 op: self.op,
@@ -1182,7 +1236,9 @@ impl ShardBlameReceipt {
             {
                 return Err(BlameError::BadMerkleProof(p.alpha));
             }
-            if p.certify.iter().any(|&v| v >= Q_STREAM) || !roots.iter().any(|&(a, _)| a == p.alpha) {
+            if p.certify.iter().any(|&v| v >= Q_STREAM)
+                || !roots.iter().any(|&(a, _, sn)| a == p.alpha && sn == p.shard_nonce)
+            {
                 return Err(BlameError::DealingInconsistent);
             }
         }
@@ -1318,6 +1374,7 @@ impl BlamePoint {
     fn encode(&self, out: &mut Vec<u8>) {
         self.signer.encode(out);
         out.extend_from_slice(&self.alpha.to_le_bytes());
+        out.extend_from_slice(&self.shard_nonce);
         for v in self.certify {
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -1337,6 +1394,7 @@ impl BlamePoint {
     fn decode(src: &mut Cursor<'_>) -> Option<Self> {
         let signer = AttestedSigner::decode(src)?;
         let alpha = src.u64()?;
+        let shard_nonce = src.array()?;
         let mut certify = [0u64; CERTIFY_PROBES];
         for c in &mut certify {
             *c = src.u64()?;
@@ -1350,7 +1408,7 @@ impl BlamePoint {
         let path_len = src.u32()? as usize;
         (path_len <= MAX_RECEIPT_PATH).then_some(())?;
         let path = (0..path_len).map(|_| src.array()).collect::<Option<Vec<_>>>()?;
-        Some(Self { signer, alpha, certify, certify_sig, reply_root, reply_sig, leaf, path })
+        Some(Self { signer, alpha, shard_nonce, certify, certify_sig, reply_root, reply_sig, leaf, path })
     }
 }
 
@@ -1429,8 +1487,13 @@ impl ShardBlameReceipt {
 
     /// The accused shard's signed reply, as the slashable statement it was signed as.
     pub fn accused_statement(&self) -> FraudStatement {
+        let accused_session_nonce = derive_shard_session_nonce(
+            &self.session_nonce,
+            &self.accused.shard_nonce,
+            &self.accused.signer.operator,
+        );
         ReplyHeader {
-            session_nonce: self.session_nonce,
+            session_nonce: accused_session_nonce,
             alpha: self.accused.alpha,
             round: self.round,
             op: self.op,
@@ -1949,38 +2012,55 @@ mod tests {
         signer: AttestedSigner,
         key: Ed448SigningKey,
         alpha: u64,
+        shard_nonce: [u8; 32],
+        session_nonce: [u8; 32],
     }
 
     const EPOCH: u64 = 17;
 
-    /// A shard of operator `key` (with `pq_root = [pq; 32]`) on vendor `v`, quoted over its keys.
-    fn attested(r: &Rig, v: TeeVendor, key: &Ed448SigningKey, pq: u8, x: [u8; 56], ek: [u8; 32]) -> AttestedSigner {
+    /// A shard of operator `key` (with `pq_root = [pq; 32]`) on vendor `v`, quoted over its keys
+    /// and its server-contributed `shard_nonce`.
+    fn attested(
+        r: &Rig,
+        v: TeeVendor,
+        key: &Ed448SigningKey,
+        pq: u8,
+        x: [u8; 56],
+        ek: [u8; 32],
+        shard_nonce: [u8; 32],
+    ) -> (AttestedSigner, [u8; 32]) {
         let sig_pk = key.verifying_key();
         let pq_root = [pq; 32];
         let operator = OperatorId::derive(&sig_pk, &pq_root);
         let x448_pk = X448Public(x);
         let bind = shard_binding(&operator, EPOCH, &x448_pk, &ek, &sig_pk);
+        let session_nonce = derive_shard_session_nonce(&r.nonce, &shard_nonce, &operator);
         let quote = ShardQuote {
             ephemeral_shard_pubkey: bind,
-            evidence: r.evidence(v, r.binary, shard_report_data(&r.nonce, &bind)),
+            evidence: r.evidence(v, r.binary, shard_report_data(&session_nonce, &bind)),
         };
-        AttestedSigner { quote, operator, pq_root, epoch: EPOCH, x448_pk, mlkem_ek_hash: ek, sig_pk }
+        (
+            AttestedSigner { quote, operator, pq_root, epoch: EPOCH, x448_pk, mlkem_ek_hash: ek, sig_pk },
+            session_nonce,
+        )
     }
 
     fn shards(r: &Rig, n: usize) -> Vec<Shard> {
         (0..n)
             .map(|i| {
                 let key = Ed448SigningKey::from_seed([i as u8 + 1; 57]);
-                let signer = attested(r, VENDORS3[i % 3], &key, i as u8 + 100, [i as u8; 56], [0xEE; 32]);
-                Shard { signer, key, alpha: alpha(i) }
+                let shard_nonce = [0x90u8.wrapping_add(i as u8); 32];
+                let (signer, session_nonce) =
+                    attested(r, VENDORS3[i % 3], &key, i as u8 + 100, [i as u8; 56], [0xEE; 32], shard_nonce);
+                Shard { signer, key, alpha: alpha(i), shard_nonce, session_nonce }
             })
             .collect()
     }
 
-    fn sign(r: &Rig, sh: &Shard, round: u32, op: u8, body: &[u8], values: &[u64]) -> ([u8; 32], Ed448Signature) {
+    fn sign(sh: &Shard, round: u32, op: u8, body: &[u8], values: &[u64]) -> ([u8; 32], Ed448Signature) {
         let root = payload_root(values);
         let h = ReplyHeader {
-            session_nonce: r.nonce,
+            session_nonce: sh.session_nonce,
             alpha: sh.alpha,
             round,
             op,
@@ -2001,14 +2081,17 @@ mod tests {
             // A dealer that hands the accused a share off the polynomial; the shard commits to it.
             shares[liar][coord] = add_q(shares[liar][coord], 1);
         }
-        let roots: Vec<(u64, [u8; 32])> = (0..n).map(|i| (alpha(i), payload_root(&shares[i]))).collect();
+        let sh = shards(r, n);
+        let roots: Vec<(u64, [u8; 32], [u8; 32])> = (0..n)
+            .map(|i| (alpha(i), payload_root(&shares[i]), sh[i].shard_nonce))
+            .collect();
         let cfg_digest = deal_config_digest(cfg.max_byzantine_e, b"fixture-header");
         let cbody = certify_body(77, RING_N as u64, &cfg_digest, &roots);
-        let sh = shards(r, n);
+        let dealing_nonce = derive_dealing_nonce(&r.nonce, &cbody);
         let certs: Vec<([u64; 2], Ed448Signature)> = (0..n)
             .map(|i| {
-                let v = certify_values(&r.nonce, &cbody, &shares[i]);
-                (v, sign(r, &sh[i], 3, OP_CERTIFY, &cbody, &v).1)
+                let v = certify_values(&dealing_nonce, &cbody, &shares[i]);
+                (v, sign(&sh[i], 3, OP_CERTIFY, &cbody, &v).1)
             })
             .collect();
         let body = [77u32.to_le_bytes().as_slice(), &[9; 32]].concat();
@@ -2016,9 +2099,19 @@ mod tests {
         if !frame {
             out[liar][coord] = add_q(out[liar][coord], 5);
         }
-        let signed: Vec<([u8; 32], Ed448Signature)> = (0..n).map(|i| sign(r, &sh[i], 4, 5, &body, &out[i])).collect();
+        let signed: Vec<([u8; 32], Ed448Signature)> = (0..n).map(|i| sign(&sh[i], 4, 5, &body, &out[i])).collect();
         let point = |i: usize| {
-            BlamePoint::new(sh[i].signer.clone(), sh[i].alpha, certs[i].0, certs[i].1, &out[i], signed[i].0, signed[i].1, coord)
+            BlamePoint::new(
+                sh[i].signer.clone(),
+                sh[i].alpha,
+                sh[i].shard_nonce,
+                certs[i].0,
+                certs[i].1,
+                &out[i],
+                signed[i].0,
+                signed[i].1,
+                coord,
+            )
         };
         ShardBlameReceipt {
             session_nonce: r.nonce,
@@ -2049,7 +2142,10 @@ mod tests {
         assert_eq!(env.stmt_a.kind, FraudKind::CorruptQuorumShard);
         assert_eq!(env.stmt_a.accused_operator, rc.accused.signer.operator);
         assert_eq!(env.stmt_a.epoch, EPOCH);
-        assert_eq!(env.stmt_a.session_id, r.nonce);
+        assert_eq!(
+            env.stmt_a.session_id,
+            derive_shard_session_nonce(&r.nonce, &rc.accused.shard_nonce, &rc.accused.signer.operator)
+        );
         let env = FraudProofEnvelope::from_bytes(&env.to_bytes()).unwrap();
         let slashed = verify_quorum_shard_fraud(&env, &cfg, &anchors, &allow, at).unwrap();
         assert_eq!(slashed, (rc.accused.signer.operator, VENDORS3[6 % 3]));
@@ -2365,9 +2461,6 @@ mod tests {
         let n = cfg.total_n;
         let s = poly(9);
         let shares = shamir_split(&s, &cfg, &mut seeded_words(b"stuff")).unwrap();
-        let roots: Vec<(u64, [u8; 32])> = (0..n).map(|i| (alpha(i), payload_root(&shares[i]))).collect();
-        let cfg_digest = deal_config_digest(cfg.max_byzantine_e, b"hdr");
-        let cbody = certify_body(55, RING_N as u64, &cfg_digest, &roots);
         let mut sh = Vec::new();
         let mut next = seeded_words(b"stuff-keys");
         for i in 0..n {
@@ -2377,13 +2470,21 @@ mod tests {
                 ch.copy_from_slice(&next().to_le_bytes()[..ch.len()]);
             }
             let key = Ed448SigningKey::from_seed(seed);
-            let signer = attested(&r, v, &key, i as u8, [i as u8 + 10; 56], [i as u8 + 80; 32]);
-            sh.push(Shard { signer, key, alpha: alpha(i) });
+            let shard_nonce = [0xB0u8.wrapping_add(i as u8); 32];
+            let (signer, session_nonce) =
+                attested(&r, v, &key, i as u8, [i as u8 + 10; 56], [i as u8 + 80; 32], shard_nonce);
+            sh.push(Shard { signer, key, alpha: alpha(i), shard_nonce, session_nonce });
         }
+        let roots: Vec<(u64, [u8; 32], [u8; 32])> = (0..n)
+            .map(|i| (alpha(i), payload_root(&shares[i]), sh[i].shard_nonce))
+            .collect();
+        let cfg_digest = deal_config_digest(cfg.max_byzantine_e, b"hdr");
+        let cbody = certify_body(55, RING_N as u64, &cfg_digest, &roots);
+        let dealing_nonce = derive_dealing_nonce(&r.nonce, &cbody);
         let certs: Vec<([u64; 2], Ed448Signature)> = (0..n)
             .map(|i| {
-                let v = certify_values(&r.nonce, &cbody, &shares[i]);
-                (v, sign(&r, &sh[i], 3, OP_CERTIFY, &cbody, &v).1)
+                let v = certify_values(&dealing_nonce, &cbody, &shares[i]);
+                (v, sign(&sh[i], 3, OP_CERTIFY, &cbody, &v).1)
             })
             .collect();
         let body = [55u32.to_le_bytes().as_slice(), &[7; 32]].concat();
@@ -2391,9 +2492,19 @@ mod tests {
         for i in 1..n {
             out[i][10] = add_q(out[i][10], 42);
         }
-        let signed: Vec<([u8; 32], Ed448Signature)> = (0..n).map(|i| sign(&r, &sh[i], 4, 5, &body, &out[i])).collect();
+        let signed: Vec<([u8; 32], Ed448Signature)> = (0..n).map(|i| sign(&sh[i], 4, 5, &body, &out[i])).collect();
         let pt = |i: usize| {
-            BlamePoint::new(sh[i].signer.clone(), sh[i].alpha, certs[i].0, certs[i].1, &out[i], signed[i].0, signed[i].1, 10)
+            BlamePoint::new(
+                sh[i].signer.clone(),
+                sh[i].alpha,
+                sh[i].shard_nonce,
+                certs[i].0,
+                certs[i].1,
+                &out[i],
+                signed[i].0,
+                signed[i].1,
+                10,
+            )
         };
         let forged = ShardBlameReceipt {
             session_nonce: r.nonce,

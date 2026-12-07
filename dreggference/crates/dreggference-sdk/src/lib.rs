@@ -14,9 +14,11 @@ use dreggference_wire::anon_pool::{
     POOL_ATTESTER_ENTRY_BYTES, QSAG_EV80_SPEND_IX_BYTES, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
     SEED_POOL_NULLIFIER,
 };
+use dreggference_wire::col_dispute::dispute58::host::sha256v;
 use dreggference_wire::col_dispute::dispute58::{
-    op as d58_op, CaseKind, ScaleMode, FINE_STEPS, MAX_COARSE_CHUNKS, PACKED58_SUB16_BYTES,
-    SEED_DISPUTE58,
+    encode_open_ed25519_compact_ix, encode_open_ed25519_inline_ix, op as d58_op,
+    open_statement_body, open_statement_message, CaseKind, ScaleMode, FINE_STEPS,
+    MAX_COARSE_CHUNKS, OPEN_STMT_BODY_LEN, OPEN_STMT_MSG_LEN, PACKED58_SUB16_BYTES, SEED_DISPUTE58,
 };
 use dreggference_wire::col_dispute::PTQ1_BLOCK_BYTES;
 use dreggference_wire::protocol::{
@@ -566,6 +568,63 @@ pub struct D58OpenDisputeArgs {
     pub b_star_path: Vec<u8>,
 }
 
+/// Canonical `274 B` standalone `OP_OPEN_DISPUTE` statement body signed by the worker.
+pub fn d58_open_statement_body(args: &D58OpenDisputeArgs) -> [u8; OPEN_STMT_BODY_LEN] {
+    open_statement_body(
+        args.scale_mode,
+        args.scale_shift_s,
+        &args.receipt_digest,
+        args.worker.as_array(),
+        &args.w_matrix_root,
+        &args.h_matrix_root,
+        &args.query_root,
+        &args.ksk_root,
+        &args.y_root,
+        &args.b_star_root,
+        args.m_rows,
+        args.dim_k,
+        args.dim_n,
+        args.case_a_len,
+    )
+}
+
+/// Canonical `41 B` standalone `OP_OPEN_DISPUTE` message (`b"DRGD58OP1" || SHA-256(...)`) signed
+/// by `args.worker`'s Solana Ed25519 key to authenticate roots, `scale_mode`, and dimensions.
+pub fn d58_open_statement_message(args: &D58OpenDisputeArgs) -> [u8; OPEN_STMT_MSG_LEN] {
+    let body = d58_open_statement_body(args);
+    open_statement_message(sha256v, &body)
+}
+
+/// Compact (`121 B`) `Ed25519SigVerify` precompile instruction that must immediately precede
+/// [`ix_d58_open_dispute`] (placed at `open_ix_index`, typically `1`). References `args.worker`
+/// inside the companion `OP_OPEN_DISPUTE` instruction at byte offset `36`.
+pub fn ix_d58_open_statement_sig(
+    args: &D58OpenDisputeArgs,
+    worker_sig: &[u8; 64],
+    open_ix_index: u16,
+) -> Instruction {
+    let msg = d58_open_statement_message(args);
+    Instruction {
+        program_id: ed25519_program_address(),
+        accounts: Vec::new(),
+        data: encode_open_ed25519_compact_ix(worker_sig, &msg, open_ix_index).to_vec(),
+    }
+}
+
+/// Self-contained (`153 B`) `Ed25519SigVerify` precompile instruction covering
+/// [`d58_open_statement_message`], with `args.worker` inline.
+pub fn ix_d58_open_statement_sig_inline(
+    args: &D58OpenDisputeArgs,
+    worker_sig: &[u8; 64],
+) -> Instruction {
+    let msg = d58_open_statement_message(args);
+    Instruction {
+        program_id: ed25519_program_address(),
+        accounts: Vec::new(),
+        data: encode_open_ed25519_inline_ix(args.worker.as_array(), worker_sig, &msg).to_vec(),
+    }
+}
+
 pub fn ix_d58_open_dispute(
     court: &Address,
     challenger: &Address,
@@ -599,6 +658,7 @@ pub fn ix_d58_open_dispute(
             AccountMeta::new(*challenger, true),
             AccountMeta::new(pda, false),
             AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(instructions_sysvar_address(), false),
         ],
         data,
     }
@@ -871,6 +931,38 @@ mod tests {
         let challenger = Address::new_from_array([0x22; 32]);
         let digest = [0x33; 32];
         let (pda, _) = dispute58_pda(&court, &worker, &digest);
+
+        let open_args = D58OpenDisputeArgs {
+            scale_mode: ScaleMode::ColMaxNorm7Int,
+            scale_shift_s: 0,
+            receipt_digest: digest,
+            worker,
+            w_matrix_root: [0x12; 32],
+            h_matrix_root: [0x34; 32],
+            query_root: [0x56; 32],
+            ksk_root: [0x78; 32],
+            y_root: [0x9A; 32],
+            b_star_root: [0xBC; 32],
+            m_rows: 4,
+            dim_k: 256,
+            dim_n: 128,
+            case_a_len: 1024,
+            row_t: 1,
+            col_j: 2,
+            b_star_val: 42,
+            b_star_path: vec![0xDE; 9 * 32],
+        };
+        let open_ix = ix_d58_open_dispute(&court, &challenger, &open_args);
+        assert_eq!(open_ix.accounts.len(), 4);
+        assert_eq!(open_ix.accounts[3].pubkey, instructions_sysvar_address());
+        assert_eq!(&open_ix.data[36..68], worker.as_ref());
+        let mut fake_sig = [0x44; 64];
+        fake_sig[63] = 0x01;
+        let compact_ed = ix_d58_open_statement_sig(&open_args, &fake_sig, 1);
+        assert_eq!(compact_ed.program_id, ed25519_program_address());
+        assert_eq!(compact_ed.data.len(), dreggference_wire::col_dispute::dispute58::ED25519_OPEN_COMPACT_IX_LEN);
+        let inline_ed = ix_d58_open_statement_sig_inline(&open_args, &fake_sig);
+        assert_eq!(inline_ed.data.len(), dreggference_wire::col_dispute::dispute58::ED25519_OPEN_INLINE_IX_LEN);
 
         let ix_coarse = ix_d58_worker_post_coarse(&court, &pda, &worker, &[10, 20, 30]);
         assert_eq!(ix_coarse.data[0], d58_op::WORKER_POST_COARSE);

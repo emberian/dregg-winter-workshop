@@ -1,7 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `DRGCONV01`: Sticky-cohort conveyor scheduler, fixed cell classes, middle-relay Fisher-Yates
-//! batch shuffling, active-tamper cover-frame injection (`0` drop-timing oracle), and live 3-relay
-//! loopback TCP conveyor transport.
+//! batch shuffling, end-to-end `worker_key` cell encryption, standard-Sphinx cover-frame injection,
+//! and loopback TCP 3-relay conveyor transport harness.
+//!
+//! ## Threat Model
+//! - **Passive / Single-Relay / Mid-Path Active-Tamper Defense:** Fixed cell sizes, end-to-end
+//!   `worker_key` cell encryption ([`EpochLockedPacer`], [`pack_e2e_data_cell`]), Fisher-Yates
+//!   cohort shuffling at honest `R_2`, and standard-Sphinx opaque cover injection hide payload
+//!   lengths, real-vs-cover distinctions, and ingress-to-egress ordering from passive observers
+//!   and prevent a malicious `R_1` from delivering tagged frames to `R_3`.
+//! - **Active End-to-End `(R_1, R_3)` Drop / `n - 1` Boundary:** Because stateless HORNET circuits
+//!   reuse per-hop symmetric keys over `[t_start, t_end)`, `R_2` cannot impersonate a dropped victim
+//!   circuit's exit key at `R_3`. Colluding active `(R_1, R_3)` performing targeted drops or `n - 1`
+//!   flooding can therefore detect which persistent circuit disappeared on a dropped tick. Single-tick
+//!   circuits (`t_end = t_start + 1`) or multi-circuit erasure coding (`crate::coded`) are required
+//!   against active end-to-end drop correlation.
+//! - **Transport Harness Note:** [`LiveTcpConveyor`] uses unauthenticated loopback TCP between
+//!   relays for in-process testing and simulation; production deployments wrap inter-relay links in
+//!   authenticated `DRGNET01` channels and apply pre-session connection rate-limiting.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -18,9 +34,13 @@ use rand::RngCore;
 use zeroize::Zeroize;
 
 use crate::hornet::{
-    build_surb_envelope_from_bwd_hops, seal_bwd_first_slot_mac, BackwardPacket, ClientCircuit,
-    ForwardPacket, HornetError, RelayNode, SurbEnvelope, TickDedupSet, BWD_AHDR_LEN, BWD_MAC_LEN,
-    BWD_SLOT_LEN, BWD_WIRE_HDR_LEN, FS_SEALED_LEN, FWD_WIRE_HDR_LEN, HOPS, SURB_E2E_TAG_LEN,
+    build_surb_envelope_from_bwd_hops, mask_fs_wire, open_worker_payload,
+    open_worker_payload_anonymous, seal_bwd_first_slot_mac, seal_worker_payload,
+    seal_worker_payload_anonymous, setup_single_hop_sphinx, BackwardPacket, ClientCircuit,
+    Decaf448Point, Decaf448Scalar, ForwardPacket, HornetError, RelayNode, SurbEnvelope, SurbState,
+    TickDedupSet, ALPHA_LEN, BWD_AHDR_LEN, BWD_MAC_LEN, BWD_SLOT_LEN, BWD_WIRE_HDR_LEN,
+    FS_SEALED_LEN, FWD_WIRE_HDR_LEN, HOPS, SURB_E2E_TAG_LEN, SURB_ENVELOPE_LEN,
+    WORKER_E2E_OVERHEAD, WORKER_SEALED_OVERHEAD,
 };
 
 /// Protocol identifier for the sticky-cohort conveyor scheduler.
@@ -57,9 +77,10 @@ impl CellClass {
         }
     }
 
-    /// Maximum application message bytes inside one framed cell (`payload_bytes - 5`).
+    /// Maximum application message bytes inside one end-to-end `worker_key`-encrypted forward cell
+    /// (`payload_bytes - WORKER_E2E_OVERHEAD - CELL_HEADER_LEN`).
     pub const fn max_message_bytes(self) -> usize {
-        self.payload_bytes() - CELL_HEADER_LEN
+        self.max_e2e_message_bytes()
     }
 
     /// Wire byte length of one forward HORNET frame carrying a cell of this class.
@@ -83,6 +104,45 @@ impl CellClass {
     pub const fn max_reply_message_bytes(self) -> usize {
         self.reply_plaintext_bytes() - CELL_HEADER_LEN
     }
+
+    /// Plaintext byte length sealed inside a fixed-size end-to-end `worker_key` forward cell so
+    /// that adding [`WORKER_E2E_OVERHEAD`] (`28 B`) yields an exact `self.payload_bytes()` ciphertext.
+    pub const fn e2e_plaintext_bytes(self) -> usize {
+        self.payload_bytes() - WORKER_E2E_OVERHEAD
+    }
+
+    /// Maximum application message bytes inside one end-to-end `worker_key`-encrypted forward cell
+    /// (`payload_bytes - WORKER_E2E_OVERHEAD - CELL_HEADER_LEN`).
+    pub const fn max_e2e_message_bytes(self) -> usize {
+        self.e2e_plaintext_bytes() - CELL_HEADER_LEN
+    }
+
+    /// Plaintext byte length sealed inside a stateless multi-client anonymous sealed-box forward
+    /// cell so adding [`WORKER_SEALED_OVERHEAD`] (`72 B`) yields exact `self.payload_bytes()`.
+    pub const fn sealed_e2e_plaintext_bytes(self) -> usize {
+        self.payload_bytes() - WORKER_SEALED_OVERHEAD
+    }
+
+    /// Maximum application message bytes inside one stateless multi-client anonymous sealed-box
+    /// forward cell (`payload_bytes - WORKER_SEALED_OVERHEAD - CELL_HEADER_LEN`).
+    pub const fn max_sealed_e2e_message_bytes(self) -> usize {
+        self.sealed_e2e_plaintext_bytes() - CELL_HEADER_LEN
+    }
+}
+
+/// Wire format of relay-injected opaque cover payloads emitted by `R_2`'s [`CoverCircuitPool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CoverPayloadFormat {
+    /// Uniform OS-CSPRNG bytes (`class.payload_bytes()`), computationally indistinguishable at
+    /// exit relay `R_3` from symmetric `worker_key` E2E cells ([`pack_e2e_data_cell`],
+    /// [`pack_e2e_cover_cell`]) and coded stripes.
+    #[default]
+    UniformRandom,
+    /// Fresh uniform random Decaf448 ephemeral point (`56 B`) followed by uniform OS-CSPRNG bytes,
+    /// computationally indistinguishable under Decaf448 DDH at exit relay `R_3` from stateless
+    /// multi-client anonymous sealed-box cells ([`pack_sealed_e2e_data_cell`],
+    /// [`pack_sealed_e2e_cover_cell`]).
+    SealedDecaf448,
 }
 
 /// Standard GPU-aligned cohort batch sizes `B ∈ {32, 64, 128}`.
@@ -144,51 +204,191 @@ impl fmt::Display for ConveyorError {
 
 impl std::error::Error for ConveyorError {}
 
-/// Frame an application message into an exact `class.payload_bytes()` cell padded with OS CSPRNG bytes.
-pub fn pack_data_cell(class: CellClass, msg: &[u8]) -> Result<Vec<u8>, ConveyorError> {
-    if msg.len() > class.max_message_bytes() {
-        return Err(ConveyorError::MessageTooLarge {
-            have: msg.len(),
-            max: class.max_message_bytes(),
-        });
-    }
-    let mut cell = vec![0u8; class.payload_bytes()];
-    cell[0] = 1; // data frame
-    cell[1..5].copy_from_slice(&(msg.len() as u32).to_le_bytes());
-    cell[5..5 + msg.len()].copy_from_slice(msg);
-    if 5 + msg.len() < cell.len() {
-        OsRng.fill_bytes(&mut cell[5 + msg.len()..]);
-    }
-    Ok(cell)
-}
-
-/// Generate a uniform cover cell of exact `class.payload_bytes()` length (`kind = 0`).
-pub fn pack_cover_cell(class: CellClass) -> Vec<u8> {
+/// Generate a uniform random opaque cover cell of exact `class.payload_bytes()` length.
+/// Computationally indistinguishable from [`pack_e2e_data_cell`] and [`pack_e2e_cover_cell`]
+/// ciphertexts to exit relay `R_3` (no cleartext `cell[0]` marker).
+pub fn pack_opaque_cover_cell(class: CellClass) -> Vec<u8> {
     let mut cell = vec![0u8; class.payload_bytes()];
     OsRng.fill_bytes(&mut cell);
-    cell[0] = 0; // cover frame
     cell
 }
 
-/// Unpack a fixed-size cell: returns `Ok(Some(msg))` for a data cell, `Ok(None)` for a cover cell.
-pub fn unpack_cell(class: CellClass, cell: &[u8]) -> Result<Option<Vec<u8>>, ConveyorError> {
+/// Generate an opaque Decaf448 sealed-box cover cell of exact `class.payload_bytes()` length:
+/// a fresh uniform random Decaf448 point (`56 B`) followed by OS-CSPRNG bytes. Computationally
+/// indistinguishable under DDH from [`pack_sealed_e2e_data_cell`] and [`pack_sealed_e2e_cover_cell`]
+/// to exit relay `R_3`, generated without knowing the worker's public key.
+pub fn pack_opaque_sealed_cover_cell(class: CellClass) -> Vec<u8> {
+    let mut cell = vec![0u8; class.payload_bytes()];
+    let mut e = Decaf448Scalar::random(&mut OsRng);
+    let ephem_pk = Decaf448Point::mul_base(&e).compress().0;
+    e.zeroize();
+    cell[..ALPHA_LEN].copy_from_slice(&ephem_pk);
+    OsRng.fill_bytes(&mut cell[ALPHA_LEN..]);
+    cell
+}
+
+/// Pack `msg` into a fixed-size cell and encrypt the entire cell (real/cover tag, length,
+/// application message, and any embedded [`SurbEnvelope`]) end-to-end under `worker_key`
+/// (`ChaCha20-Poly1305` bound to `(tick_id, cohort_id)`), producing an exact `class.payload_bytes()`
+/// uniform ciphertext opaque to exit relay `R_3`.
+pub fn pack_e2e_data_cell(
+    worker_key: &[u8; 32],
+    tick_id: u64,
+    cohort_id: u32,
+    class: CellClass,
+    msg: &[u8],
+) -> Result<Vec<u8>, ConveyorError> {
+    if msg.len() > class.max_e2e_message_bytes() {
+        return Err(ConveyorError::MessageTooLarge {
+            have: msg.len(),
+            max: class.max_e2e_message_bytes(),
+        });
+    }
+    let mut pt = vec![0u8; class.e2e_plaintext_bytes()];
+    pt[0] = 1; // data frame
+    pt[1..5].copy_from_slice(&(msg.len() as u32).to_le_bytes());
+    pt[5..5 + msg.len()].copy_from_slice(msg);
+    if 5 + msg.len() < pt.len() {
+        OsRng.fill_bytes(&mut pt[5 + msg.len()..]);
+    }
+    let sealed = seal_worker_payload(worker_key, tick_id, cohort_id, &pt);
+    pt.zeroize();
+    Ok(sealed?)
+}
+
+/// Pack a client cover cell (`kind = 0`) and encrypt it end-to-end under `worker_key` so exit
+/// relay `R_3` sees uniform `class.payload_bytes()` ciphertext indistinguishable from
+/// [`pack_e2e_data_cell`].
+pub fn pack_e2e_cover_cell(
+    worker_key: &[u8; 32],
+    tick_id: u64,
+    cohort_id: u32,
+    class: CellClass,
+) -> Result<Vec<u8>, ConveyorError> {
+    let mut pt = vec![0u8; class.e2e_plaintext_bytes()];
+    OsRng.fill_bytes(&mut pt);
+    pt[0] = 0; // cover frame
+    let sealed = seal_worker_payload(worker_key, tick_id, cohort_id, &pt);
+    pt.zeroize();
+    Ok(sealed?)
+}
+
+/// Authenticate, decrypt, and unpack an end-to-end `worker_key`-encrypted forward cell.
+/// Returns `Ok(Some(msg))` for an authentic data cell, `Ok(None)` for an authentic client cover
+/// cell, or `Err(ConveyorError::Hornet(HornetError::WorkerPayloadAuthFailed))` for relay-injected
+/// opaque cover cells, cells belonging to other sessions, or exit-tampered cells.
+pub fn unpack_e2e_cell(
+    worker_key: &[u8; 32],
+    tick_id: u64,
+    cohort_id: u32,
+    class: CellClass,
+    cell: &[u8],
+) -> Result<Option<Vec<u8>>, ConveyorError> {
     if cell.len() != class.payload_bytes() {
         return Err(ConveyorError::BadCellLength {
             have: cell.len(),
             want: class.payload_bytes(),
         });
     }
-    match cell[0] {
+    let mut pt = open_worker_payload(worker_key, tick_id, cohort_id, cell)?;
+    let res = match pt[0] {
         0 => Ok(None),
         1 => {
-            let len = u32::from_le_bytes([cell[1], cell[2], cell[3], cell[4]]) as usize;
-            if len > class.max_message_bytes() {
-                return Err(ConveyorError::BadCellFormat("cell payload length exceeds class max"));
+            let len = u32::from_le_bytes([pt[1], pt[2], pt[3], pt[4]]) as usize;
+            if len > class.max_e2e_message_bytes() {
+                Err(ConveyorError::BadCellFormat(
+                    "e2e cell payload length exceeds class max",
+                ))
+            } else {
+                Ok(Some(pt[5..5 + len].to_vec()))
             }
-            Ok(Some(cell[5..5 + len].to_vec()))
         }
-        _ => Err(ConveyorError::BadCellFormat("unknown cell kind tag")),
+        _ => Err(ConveyorError::BadCellFormat("unknown e2e cell kind tag")),
+    };
+    pt.zeroize();
+    res
+}
+
+/// Pack `msg` into a fixed-size cell and seal it anonymously end-to-end to `worker_pk`
+/// (ephemeral Decaf448 DH + `ChaCha20-Poly1305` bound to `(tick_id, cohort_id)`), producing an
+/// exact `class.payload_bytes()` ciphertext opaque and unlinkable at exit relay `R_3`.
+pub fn pack_sealed_e2e_data_cell(
+    worker_pk: &Decaf448Point,
+    tick_id: u64,
+    cohort_id: u32,
+    class: CellClass,
+    msg: &[u8],
+) -> Result<Vec<u8>, ConveyorError> {
+    if msg.len() > class.max_sealed_e2e_message_bytes() {
+        return Err(ConveyorError::MessageTooLarge {
+            have: msg.len(),
+            max: class.max_sealed_e2e_message_bytes(),
+        });
     }
+    let mut pt = vec![0u8; class.sealed_e2e_plaintext_bytes()];
+    pt[0] = 1; // data frame
+    pt[1..5].copy_from_slice(&(msg.len() as u32).to_le_bytes());
+    pt[5..5 + msg.len()].copy_from_slice(msg);
+    if 5 + msg.len() < pt.len() {
+        OsRng.fill_bytes(&mut pt[5 + msg.len()..]);
+    }
+    let sealed = seal_worker_payload_anonymous(worker_pk, tick_id, cohort_id, &pt);
+    pt.zeroize();
+    Ok(sealed?)
+}
+
+/// Pack a client cover cell (`kind = 0`) and seal it anonymously end-to-end to `worker_pk` so exit
+/// relay `R_3` cannot distinguish it from [`pack_sealed_e2e_data_cell`] or
+/// [`pack_opaque_sealed_cover_cell`].
+pub fn pack_sealed_e2e_cover_cell(
+    worker_pk: &Decaf448Point,
+    tick_id: u64,
+    cohort_id: u32,
+    class: CellClass,
+) -> Result<Vec<u8>, ConveyorError> {
+    let mut pt = vec![0u8; class.sealed_e2e_plaintext_bytes()];
+    OsRng.fill_bytes(&mut pt);
+    pt[0] = 0; // cover frame
+    let sealed = seal_worker_payload_anonymous(worker_pk, tick_id, cohort_id, &pt);
+    pt.zeroize();
+    Ok(sealed?)
+}
+
+/// Authenticate, decrypt, and unpack a stateless anonymous sealed-box forward cell created by
+/// [`pack_sealed_e2e_data_cell`] or [`pack_sealed_e2e_cover_cell`].
+pub fn unpack_sealed_e2e_cell(
+    worker_sk: &Decaf448Scalar,
+    worker_pk: &Decaf448Point,
+    tick_id: u64,
+    cohort_id: u32,
+    class: CellClass,
+    cell: &[u8],
+) -> Result<Option<Vec<u8>>, ConveyorError> {
+    if cell.len() != class.payload_bytes() {
+        return Err(ConveyorError::BadCellLength {
+            have: cell.len(),
+            want: class.payload_bytes(),
+        });
+    }
+    let mut pt = open_worker_payload_anonymous(worker_sk, worker_pk, tick_id, cohort_id, cell)?;
+    let res = match pt[0] {
+        0 => Ok(None),
+        1 => {
+            let len = u32::from_le_bytes([pt[1], pt[2], pt[3], pt[4]]) as usize;
+            if len > class.max_sealed_e2e_message_bytes() {
+                Err(ConveyorError::BadCellFormat(
+                    "sealed e2e cell payload length exceeds class max",
+                ))
+            } else {
+                Ok(Some(pt[5..5 + len].to_vec()))
+            }
+        }
+        _ => Err(ConveyorError::BadCellFormat(
+            "unknown sealed e2e cell kind tag",
+        )),
+    };
+    pt.zeroize();
+    res
 }
 
 /// Frame an application reply message into an exact `class.reply_plaintext_bytes()` cell padded
@@ -367,9 +567,11 @@ impl StickyCohortGuard {
     }
 }
 
-/// Conveyor Law #1 (Epoch-Locked Padding): emits exactly 1 fixed-size cell on every tick in
-/// `[t_start, t_end)`, substituting indistinguishable cover cells when the client is idle so
-/// prompt length and early termination leak `0` bits within an epoch.
+/// Conveyor Law #1 (Epoch-Locked Padding with End-to-End `worker_key` Confidentiality): emits
+/// exactly 1 fixed-size `worker_key`-encrypted cell on every tick in `[t_start, t_end)`,
+/// substituting encrypted cover cells when the client is idle so exit relay `R_3` observes only
+/// uniform ciphertext and learns `0` bits about prompt contents, lengths, real-vs-cover status,
+/// or embedded `SurbEnvelope` reply keys within an epoch.
 pub struct EpochLockedPacer {
     circuit: ClientCircuit,
     class: CellClass,
@@ -390,6 +592,10 @@ impl EpochLockedPacer {
         }
     }
 
+    pub fn circuit(&self) -> &ClientCircuit {
+        &self.circuit
+    }
+
     pub fn next_tick(&self) -> u64 {
         self.next_tick
     }
@@ -398,7 +604,8 @@ impl EpochLockedPacer {
         (self.real_sent, self.cover_sent)
     }
 
-    /// Emit the frame for `next_tick`: packs `msg` if `Some`, otherwise emits a uniform cover cell.
+    /// Emit the frame for `next_tick`: encrypts either `Some(msg)` or a cover cell end-to-end
+    /// under `circuit.worker_key` before wrapping in the 3-hop forward onion.
     pub fn emit_tick(&mut self, msg: Option<&[u8]>) -> Result<ForwardPacket, ConveyorError> {
         if self.next_tick >= self.circuit.t_end as u64 {
             return Err(ConveyorError::EpochClosed {
@@ -408,12 +615,25 @@ impl EpochLockedPacer {
         }
         let cell = match msg {
             Some(m) => {
+                let c = pack_e2e_data_cell(
+                    &self.circuit.worker_key,
+                    self.next_tick,
+                    self.circuit.cohort_id,
+                    self.class,
+                    m,
+                )?;
                 self.real_sent += 1;
-                pack_data_cell(self.class, m)?
+                c
             }
             None => {
+                let c = pack_e2e_cover_cell(
+                    &self.circuit.worker_key,
+                    self.next_tick,
+                    self.circuit.cohort_id,
+                    self.class,
+                )?;
                 self.cover_sent += 1;
-                pack_cover_cell(self.class)
+                c
             }
         };
         let pkt = self.circuit.build_forward(self.next_tick, &cell);
@@ -421,7 +641,39 @@ impl EpochLockedPacer {
         Ok(pkt)
     }
 
-    /// Emit cover cells for all remaining ticks until `t_end` (closing early-abort leaks).
+    /// Build a fresh [`SurbEnvelope`] for `next_tick`, prepend it to `msg`, encrypt the combined
+    /// cell end-to-end under `circuit.worker_key`, and wrap into a 3-hop forward onion. Exit relay
+    /// `R_3` sees only uniform ciphertext and cannot extract or forge `SurbEnvelope.reply_key`.
+    pub fn emit_tick_with_surb(
+        &mut self,
+        msg: &[u8],
+    ) -> Result<(ForwardPacket, SurbState), ConveyorError> {
+        if self.next_tick >= self.circuit.t_end as u64 {
+            return Err(ConveyorError::EpochClosed {
+                tick: self.next_tick,
+                t_end: self.circuit.t_end,
+            });
+        }
+        let (surb, state) = self.circuit.build_surb_envelope(self.next_tick);
+        let mut combined = Vec::with_capacity(SURB_ENVELOPE_LEN + msg.len());
+        combined.extend_from_slice(&surb.to_bytes());
+        combined.extend_from_slice(msg);
+        let cell_res = pack_e2e_data_cell(
+            &self.circuit.worker_key,
+            self.next_tick,
+            self.circuit.cohort_id,
+            self.class,
+            &combined,
+        );
+        combined.zeroize();
+        let cell = cell_res?;
+        let pkt = self.circuit.build_forward(self.next_tick, &cell);
+        self.real_sent += 1;
+        self.next_tick += 1;
+        Ok((pkt, state))
+    }
+
+    /// Emit encrypted cover cells for all remaining ticks until `t_end` (closing early-abort leaks).
     pub fn drain_epoch_with_cover(&mut self) -> Vec<ForwardPacket> {
         let mut out = Vec::new();
         while let Ok(pkt) = self.emit_tick(None) {
@@ -432,17 +684,27 @@ impl EpochLockedPacer {
 }
 
 // ============================================================================
-// Middle-Relay R_2 Cover Pool & Fisher-Yates Batch Shuffler (0 Drop Oracle!)
+// Middle-Relay R_2 Cover Pool (Standard Sphinx Setup) & Fisher-Yates Batch Shuffler
 // ============================================================================
 
-/// Pre-established exit-relay cover tokens held by honest middle relay `R_2`.
-/// Whenever `R_1` tampers with a packet (causing `R_2`'s Poly1305 check to reject) or a cohort
-/// slot is idle, `R_2` injects a cover frame built from a distinct token in this pool so `R_3`
-/// unwraps all `B` frames cleanly and delivers an exact `B`-frame batch to `W` (`0` drop oracle!).
+/// Pre-established exit-relay cover circuits held by honest middle relay `R_2`.
+///
+/// Each cover circuit is established through `R_3`'s **standard** Decaf448 Sphinx setup endpoint
+/// (`process_sphinx_setup`) rather than a cover-only RPC, and emits opaque uniform random payloads
+/// indistinguishable to `R_3` from `worker_key`-encrypted client cells. Whenever `R_1` tampers with
+/// a packet (causing `R_2`'s Poly1305 check to reject) or a cohort slot is idle, `R_2` injects a
+/// cover frame to keep the cohort batch size fixed at `B` and Fisher-Yates shuffled.
+///
+/// Threat-model caveat: cover substitution maintains constant batch volume and hides passive/tamper
+/// drops, but cannot impersonate a dropped victim circuit's exit key against colluding active
+/// `(R_1, R_3)` performing targeted drops or `n - 1` flooding.
 #[derive(Clone)]
 pub struct CoverCircuitPool {
     cohort_id: u32,
+    t_start: u32,
+    t_end: u32,
     class: CellClass,
+    cover_format: CoverPayloadFormat,
     tokens: Vec<([u8; 32], [u8; FS_SEALED_LEN])>,
 }
 
@@ -455,9 +717,12 @@ impl Drop for CoverCircuitPool {
 }
 
 impl CoverCircuitPool {
-    /// Pre-issue `batch_size` distinct cover `FSHeader` tokens from exit relay `r3`.
-    pub fn provision(
+    /// Establish `batch_size` cover circuits at exit relay `r3` via standard Decaf448 Sphinx setup
+    /// (`r3.process_sphinx_setup` with `prev_hop_id = r2_id`, identical to client hop-2 setups).
+    #[allow(clippy::too_many_arguments)]
+    pub fn provision_via_sphinx(
         r3: &RelayNode,
+        r2_id: u32,
         cohort_id: u32,
         t_start: u32,
         t_end: u32,
@@ -467,13 +732,39 @@ impl CoverCircuitPool {
     ) -> Result<Self, HornetError> {
         let mut tokens = Vec::with_capacity(batch_size);
         for _ in 0..batch_size {
-            tokens.push(r3.issue_cover_fs_fwd(cohort_id, t_start, t_end, worker_id)?);
+            let (k_fwd, mut k_bwd, fs_fwd, _fs_bwd) =
+                setup_single_hop_sphinx(r3, cohort_id, t_start, t_end, r2_id, worker_id)?;
+            k_bwd.zeroize();
+            tokens.push((k_fwd, fs_fwd));
         }
         Ok(Self {
             cohort_id,
+            t_start,
+            t_end,
             class,
+            cover_format: CoverPayloadFormat::UniformRandom,
             tokens,
         })
+    }
+
+    /// Configure the opaque payload format emitted by [`Self::build_cover_frame`] to match the
+    /// cohort's end-to-end cell format (`UniformRandom` or `SealedDecaf448`).
+    pub fn with_cover_format(mut self, cover_format: CoverPayloadFormat) -> Self {
+        self.cover_format = cover_format;
+        self
+    }
+
+    /// Establish `batch_size` cover circuits at exit relay `r3` via standard Decaf448 Sphinx setup.
+    pub fn provision(
+        r3: &RelayNode,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        worker_id: u32,
+        batch_size: usize,
+        class: CellClass,
+    ) -> Result<Self, HornetError> {
+        Self::provision_via_sphinx(r3, 0, cohort_id, t_start, t_end, worker_id, batch_size, class)
     }
 
     pub fn len(&self) -> usize {
@@ -484,19 +775,22 @@ impl CoverCircuitPool {
         self.tokens.is_empty()
     }
 
-    /// Build a valid `R_3`-routed cover frame using token slot `idx` (distinct per cover frame in a tick).
+    /// Build a valid `R_3`-routed opaque cover frame using circuit slot `idx` (distinct per cover
+    /// frame in a tick; payload matches the configured [`CoverPayloadFormat`] and is opaque to `R_3`).
     pub fn build_cover_frame(&self, tick_id: u64, idx: usize) -> Result<ForwardPacket, ConveyorError> {
         let (k_cov, fs_cov) = self.tokens.get(idx).ok_or(ConveyorError::CoverPoolExhausted)?;
-        let cell = pack_cover_cell(self.class);
+        let cell = match self.cover_format {
+            CoverPayloadFormat::UniformRandom => pack_opaque_cover_cell(self.class),
+            CoverPayloadFormat::SealedDecaf448 => pack_opaque_sealed_cover_cell(self.class),
+        };
         ForwardPacket::try_build_exit_cover(tick_id, self.cohort_id, k_cov, fs_cov, &cell)
             .map_err(ConveyorError::from)
     }
 }
 
-/// Pre-established 3-hop return cover routes (`R_3 -> R_2 -> R_1`) for constant-volume,
-/// fixed-size cover replies. Every slot holds pairwise-distinct `(k_i, slot_token_id, fs_bwd)`
-/// across all 3 relays so cover replies are indistinguishable from real cohort replies in both
-/// wire length (`class.backward_wire_bytes()`) and per-hop `FSHeader` tokens.
+/// Pre-established 3-hop return cover routes (`R_3 -> R_2 -> R_1`) created via standard 3-hop
+/// Decaf448 Sphinx circuit setup (`ClientCircuit::setup`) so none of `R_1`, `R_2`, or `R_3` see
+/// cover-specific setup RPCs distinct from normal client circuits.
 #[derive(Clone)]
 pub struct CoverReturnPool {
     cohort_id: u32,
@@ -515,7 +809,7 @@ impl Drop for CoverReturnPool {
 }
 
 impl CoverReturnPool {
-    /// Pre-issue `count` distinct 3-hop backward cover routes from `[R_1, R_2, R_3]`.
+    /// Establish `count` distinct 3-hop return cover routes via standard Sphinx setup through `[R_1, R_2, R_3]`.
     pub fn provision(
         relays: &[RelayNode; HOPS],
         cohort_id: u32,
@@ -526,10 +820,8 @@ impl CoverReturnPool {
     ) -> Result<Self, HornetError> {
         let mut routes = Vec::with_capacity(count);
         for _ in 0..count {
-            let (k0, fs0) = relays[0].issue_cover_fs_bwd(cohort_id, t_start, t_end, 0)?;
-            let (k1, fs1) = relays[1].issue_cover_fs_bwd(cohort_id, t_start, t_end, relays[0].id)?;
-            let (k2, fs2) = relays[2].issue_cover_fs_bwd(cohort_id, t_start, t_end, relays[1].id)?;
-            routes.push(([k0, k1, k2], [fs0, fs1, fs2]));
+            let circuit = ClientCircuit::setup(relays, 0, cohort_id, t_start, t_end)?;
+            routes.push((*circuit.keys_bwd(), circuit.fs_bwd));
         }
         Ok(Self {
             cohort_id,
@@ -549,7 +841,12 @@ impl CoverReturnPool {
     /// Build a fresh 3-hop cover [`SurbEnvelope`] for return slot `idx` at `tick_id`.
     pub fn build_cover_surb(&self, tick_id: u64, idx: usize) -> Result<SurbEnvelope, ConveyorError> {
         let (keys, fs_bwd) = self.routes.get(idx).ok_or(ConveyorError::CoverPoolExhausted)?;
-        Ok(build_surb_envelope_from_bwd_hops(keys, fs_bwd, tick_id))
+        Ok(build_surb_envelope_from_bwd_hops(
+            keys,
+            fs_bwd,
+            tick_id,
+            self.cohort_id,
+        ))
     }
 
     /// Build a valid 3-hop fixed-size cover [`BackwardPacket`] (`payload.len() == class.payload_bytes()`,
@@ -562,9 +859,10 @@ impl CoverReturnPool {
     }
 }
 
-/// `R_1`-targeted backward cover tokens held by middle relay `R_2` so if `R_2` encounters a
-/// corrupted backward packet from `R_3`, it substitutes an indistinguishable `R_1`-valid cover
-/// backward frame (authentic `R_1` header MAC, zero flags) without shrinking the return batch.
+/// `R_1`-targeted backward cover routes held by middle relay `R_2` (established via standard
+/// Sphinx setup at `R_1` with `prev_hop_id = 0, next_hop_id = r2_id`) so if `R_2` encounters a
+/// corrupted backward packet from `R_3`, it substitutes an `R_1`-valid cover backward frame
+/// (authentic `R_1` wire-masked `FS`, header MAC, zero flags) without shrinking the return batch.
 #[derive(Clone)]
 struct R1CoverBackwardPool {
     cohort_id: u32,
@@ -583,6 +881,7 @@ impl Drop for R1CoverBackwardPool {
 impl R1CoverBackwardPool {
     fn provision(
         r1: &RelayNode,
+        r2_id: u32,
         cohort_id: u32,
         t_start: u32,
         t_end: u32,
@@ -591,7 +890,10 @@ impl R1CoverBackwardPool {
     ) -> Result<Self, HornetError> {
         let mut tokens = Vec::with_capacity(count);
         for _ in 0..count {
-            tokens.push(r1.issue_cover_fs_bwd(cohort_id, t_start, t_end, 0)?);
+            let (mut k_fwd, k_bwd, _fs_fwd, fs_bwd) =
+                setup_single_hop_sphinx(r1, cohort_id, t_start, t_end, 0, r2_id)?;
+            k_fwd.zeroize();
+            tokens.push((k_bwd, fs_bwd));
         }
         Ok(Self {
             cohort_id,
@@ -603,7 +905,8 @@ impl R1CoverBackwardPool {
     fn build_r1_cover_backward(&self, tick_id: u64, idx: usize) -> BackwardPacket {
         let mut pkt = build_random_cover_backward(tick_id, self.cohort_id, self.class);
         if let Some((k0, fs0)) = self.tokens.get(idx) {
-            pkt.ahdr[..FS_SEALED_LEN].copy_from_slice(fs0);
+            let masked_fs0 = mask_fs_wire(fs0, 1, tick_id, self.cohort_id, &pkt.iv);
+            pkt.ahdr[..FS_SEALED_LEN].copy_from_slice(&masked_fs0);
             // Honest replies reach R_1 with all-zero flags; covers must too.
             pkt.ahdr[FS_SEALED_LEN + BWD_MAC_LEN..BWD_SLOT_LEN].fill(0);
             seal_bwd_first_slot_mac(k0, tick_id, &pkt.iv, &mut pkt.ahdr);
@@ -988,15 +1291,21 @@ pub struct TickFlushStats {
 }
 
 /// Honest middle relay (`R_2`) batching engine: verifies each incoming frame's Poly1305 AEAD,
-/// enforces monotonic tick progression (preserving `tick_seen` across batches of the same tick),
-/// rejects active tampers/floods, pads to exact cohort size `B` with valid `R_3`-routed cover
-/// frames (`0` drop-timing oracle!), and applies an OS-entropy Fisher-Yates shuffle.
+/// enforces monotonic tick progression and upstream tick-lead bounds (`[t_start, t_end)` and
+/// `MAX_TICK_LEAD`, preventing a compromised `R_1` from poisoning `last_flushed_tick` with
+/// `u64::MAX`), preserves `tick_seen` across sub-batches of the same tick, rejects active
+/// tampers/floods, pads to exact cohort size `B` with standard-Sphinx opaque cover frames, and
+/// applies an OS-entropy Fisher-Yates shuffle.
 pub struct ConveyorMiddleBatcher {
     relay: RelayNode,
     batch_size: usize,
     cover_pool: CoverCircuitPool,
+    t_start: u32,
+    t_end: u32,
+    clock: Option<TickClock>,
     current_tick_id: Option<u64>,
     last_flushed_tick: Option<u64>,
+    future_tick_rejected: u64,
     cover_cursor: usize,
     tick_seen: TickDedupSet,
     work: Vec<u8>,
@@ -1007,18 +1316,42 @@ pub struct ConveyorMiddleBatcher {
 impl ConveyorMiddleBatcher {
     pub fn new(relay: RelayNode, batch_size: usize, cover_pool: CoverCircuitPool) -> Self {
         let cell_bytes = cover_pool.class.payload_bytes();
+        let t_start = cover_pool.t_start;
+        let t_end = cover_pool.t_end;
         Self {
             relay,
             batch_size,
             cover_pool,
+            t_start,
+            t_end,
+            clock: None,
             current_tick_id: None,
             last_flushed_tick: None,
+            future_tick_rejected: 0,
             cover_cursor: 0,
             tick_seen: TickDedupSet::with_capacity(batch_size),
             work: Vec::with_capacity(224 + cell_bytes),
             accepted: Vec::with_capacity(batch_size),
             tamper_rejected: 0,
         }
+    }
+
+    /// Construct a middle batcher anchored to a relay-local [`TickClock`] so upstream ticks
+    /// exceeding `clock.now() + MAX_TICK_LEAD` are rejected before mutating `current_tick_id`
+    /// or `last_flushed_tick`.
+    pub fn with_clock(
+        relay: RelayNode,
+        batch_size: usize,
+        cover_pool: CoverCircuitPool,
+        clock: TickClock,
+    ) -> Self {
+        let mut s = Self::new(relay, batch_size, cover_pool);
+        s.clock = Some(clock);
+        s
+    }
+
+    pub fn future_tick_rejected(&self) -> u64 {
+        self.future_tick_rejected
     }
 
     pub fn current_tick_id(&self) -> Option<u64> {
@@ -1033,11 +1366,33 @@ impl ConveyorMiddleBatcher {
         self.accepted.len()
     }
 
-    /// Begin or continue a cohort tick, enforcing monotonic `tick_id`, rejecting re-opening any
-    /// already-flushed tick (`tick_id <= last_flushed_tick`, preventing sub-batch trickle/splitting
-    /// by a compromised `R_1`), and preserving `tick_seen` across multiple ingress sub-batches
-    /// streaming into the currently open tick.
+    /// Begin or continue a cohort tick, enforcing epoch bounds `[t_start, t_end)`, upstream tick
+    /// lead `tick_id <= current_tick + MAX_TICK_LEAD` (preventing a compromised `R_1` from sending
+    /// `u64::MAX` to brick `last_flushed_tick`), monotonic `tick_id`, and no re-opening of any
+    /// already-flushed tick (`tick_id <= last_flushed_tick`).
     pub fn begin_batch(&mut self, tick_id: u64) -> Result<(), ConveyorError> {
+        if tick_id < self.t_start as u64 || tick_id >= self.t_end as u64 {
+            self.future_tick_rejected += 1;
+            return Err(ConveyorError::EpochClosed {
+                tick: tick_id,
+                t_end: self.t_end,
+            });
+        }
+        if let Some(ref clock) = self.clock {
+            let now = clock.now();
+            if tick_id > now.saturating_add(MAX_TICK_LEAD) {
+                self.future_tick_rejected += 1;
+                return Err(ConveyorError::FutureTick { tick: tick_id, now });
+            }
+        } else if let Some(cur) = self.current_tick_id.or(self.last_flushed_tick) {
+            if tick_id > cur.saturating_add(MAX_TICK_LEAD) {
+                self.future_tick_rejected += 1;
+                return Err(ConveyorError::FutureTick {
+                    tick: tick_id,
+                    now: cur,
+                });
+            }
+        }
         if let Some(flushed) = self.last_flushed_tick {
             if tick_id <= flushed {
                 return Err(ConveyorError::StaleTick {
@@ -1179,6 +1534,9 @@ pub struct ConveyorConfig {
     pub r1_clock: Option<TickClock>,
     /// Adversarial fault-injection hooks for relay resilience tests.
     pub faults: ConveyorFaults,
+    /// Opaque payload format for `R_2`-injected cover cells (`UniformRandom` for symmetric
+    /// `worker_key` E2E cohorts; `SealedDecaf448` for stateless multi-client sealed-box gateways).
+    pub cover_format: CoverPayloadFormat,
 }
 
 impl Default for ConveyorConfig {
@@ -1187,6 +1545,7 @@ impl Default for ConveyorConfig {
             tick_mix_window: DEFAULT_TICK_MIX_WINDOW,
             r1_clock: None,
             faults: ConveyorFaults::default(),
+            cover_format: CoverPayloadFormat::UniformRandom,
         }
     }
 }
@@ -1347,15 +1706,17 @@ impl LiveTcpConveyor {
         }
         let tick_mix_window = config.tick_mix_window;
         let faults = config.faults;
-        let cover_pool = CoverCircuitPool::provision(
+        let cover_pool = CoverCircuitPool::provision_via_sphinx(
             &relays[2],
+            relays[1].id,
             cohort_id,
             t_start,
             t_end,
             worker_id,
             batch_size.saturating_mul(4),
             class,
-        )?;
+        )?
+        .with_cover_format(config.cover_format);
         let w_return_pool = CoverReturnPool::provision(
             &relays,
             cohort_id,
@@ -1374,6 +1735,7 @@ impl LiveTcpConveyor {
         )?;
         let r2_bwd_pool = R1CoverBackwardPool::provision(
             &relays[0],
+            relays[1].id,
             cohort_id,
             t_start,
             t_end,
@@ -1404,6 +1766,8 @@ impl LiveTcpConveyor {
         let r3_drop_count = Arc::new(AtomicU64::new(0));
         let tick_clock = ManualTickClock::new(t_start as u64);
         let r1_clock = config.r1_clock.unwrap_or_else(|| tick_clock.clock());
+        let r2_clock = r1_clock.clone();
+        let r3_clock = r1_clock.clone();
 
         // Worker W thread
         let stop_w = stop.clone();
@@ -1471,15 +1835,24 @@ impl LiveTcpConveyor {
                     break;
                 }
                 let batch_tick_id = u64::from_le_bytes(tick_hdr);
-                let stale_batch = match current_tick_id {
-                    Some(cur) if batch_tick_id < cur => true,
-                    Some(cur) if batch_tick_id == cur => false,
-                    Some(_) | None => {
-                        current_tick_id = Some(batch_tick_id);
-                        seen.reset_tick();
-                        bwd_seen.reset_tick();
-                        r3_bwd_cursor = 0;
-                        false
+                // Enforce epoch bounds and relay-local MAX_TICK_LEAD at R_3 so a malicious
+                // upstream relay cannot poison `current_tick_id` with `u64::MAX`.
+                let future_or_oob = batch_tick_id < t_start as u64
+                    || batch_tick_id >= t_end as u64
+                    || batch_tick_id > r3_clock.now().saturating_add(MAX_TICK_LEAD);
+                let stale_batch = if future_or_oob {
+                    true
+                } else {
+                    match current_tick_id {
+                        Some(cur) if batch_tick_id < cur => true,
+                        Some(cur) if batch_tick_id == cur => false,
+                        Some(_) | None => {
+                            current_tick_id = Some(batch_tick_id);
+                            seen.reset_tick();
+                            bwd_seen.reset_tick();
+                            r3_bwd_cursor = 0;
+                            false
+                        }
                     }
                 };
 
@@ -1490,7 +1863,7 @@ impl LiveTcpConveyor {
                     }
                     if stale_batch {
                         r3_drop_ctr.fetch_add(1, Ordering::Relaxed);
-                        unwrapped.push(pack_cover_cell(class));
+                        unwrapped.push(pack_opaque_cover_cell(class));
                         continue;
                     }
                     let cell = match ForwardPacket::from_wire(&raw) {
@@ -1504,15 +1877,24 @@ impl LiveTcpConveyor {
                                 pkt.payload
                             } else {
                                 r3_drop_ctr.fetch_add(1, Ordering::Relaxed);
-                                pack_cover_cell(class)
+                                pack_opaque_cover_cell(class)
                             }
                         }
                         Err(_) => {
                             r3_drop_ctr.fetch_add(1, Ordering::Relaxed);
-                            pack_cover_cell(class)
+                            pack_opaque_cover_cell(class)
                         }
                     };
                     unwrapped.push(cell);
+                }
+                if future_or_oob {
+                    let cover_replies: Vec<BackwardPacket> = (0..batch_size)
+                        .map(|_| build_random_cover_backward(batch_tick_id, cohort_id, class))
+                        .collect();
+                    if write_bwd_batch(&mut sin, &cover_replies).is_err() {
+                        break;
+                    }
+                    continue;
                 }
                 if sout.write_all(&tick_hdr).is_err() {
                     break;
@@ -1563,7 +1945,8 @@ impl LiveTcpConveyor {
             let _ = sin.set_nodelay(true);
             let Ok(mut sout) = TcpStream::connect(addr_r3) else { return };
             let _ = sout.set_nodelay(true);
-            let mut batcher = ConveyorMiddleBatcher::new(r2.clone(), batch_size, cover_pool);
+            let mut batcher =
+                ConveyorMiddleBatcher::with_clock(r2.clone(), batch_size, cover_pool, r2_clock);
             let mut bwd_seen = TickDedupSet::with_capacity(batch_size);
             let mut last_bwd_tick: Option<u64> = None;
             let mut r2_bwd_cursor = 0usize;
@@ -1642,6 +2025,27 @@ impl LiveTcpConveyor {
                                 cover_ctr
                                     .fetch_add(stats.cover_injected as u64, Ordering::Relaxed);
                                 frames
+                            }
+                            Err(
+                                ConveyorError::FutureTick { .. }
+                                | ConveyorError::EpochClosed { .. },
+                            ) => {
+                                // Out-of-epoch or excessive future-lead tick from compromised R_1:
+                                // reject without poisoning `last_flushed_tick` or forwarding to R_3.
+                                tamper_ctr.fetch_add(
+                                    pending_stale_tamper.max(1) as u64,
+                                    Ordering::Relaxed,
+                                );
+                                pending_stale_tamper = 0;
+                                let cover_replies: Vec<BackwardPacket> = (0..batch_size)
+                                    .map(|_| {
+                                        build_random_cover_backward(tick_id, cohort_id, class)
+                                    })
+                                    .collect();
+                                if write_bwd_batch(&mut sin, &cover_replies).is_err() {
+                                    break;
+                                }
+                                continue;
                             }
                             Err(_) => {
                                 // Stale or re-flushed tick from a compromised R_1: emit pure cover
@@ -2334,7 +2738,8 @@ mod tests {
     fn r2_backward_cover_passes_r1_mac_with_zero_flags() {
         let relays = [RelayNode::new(61), RelayNode::new(62), RelayNode::new(63)];
         let class = CellClass::Small4KiB;
-        let pool = R1CoverBackwardPool::provision(&relays[0], 5, 0, 100, 4, class).unwrap();
+        let pool =
+            R1CoverBackwardPool::provision(&relays[0], relays[1].id, 5, 0, 100, 4, class).unwrap();
         for idx in 0..4 {
             let mut cov = pool.build_r1_cover_backward(17, idx);
             assert_eq!(cov.ahdr[FS_SEALED_LEN + BWD_MAC_LEN..BWD_SLOT_LEN], [0u8; 4]);
@@ -2345,20 +2750,28 @@ mod tests {
     #[test]
     fn cell_classes_fit_58bit_streamreinspire_k5120_and_surb_in_one_cell() {
         // 58-bit StreamReinsPIRe K=5120 query: 5120 * 58 / 8 = 37,120 B + 16 B header = 37,136 B.
-        // Embedded SURB-AHDR envelope: 380 B. Total = 37,516 B < 40,955 B max message in Stream40KiB!
+        // Embedded SURB-AHDR envelope: 380 B. Total = 37,516 B < 40,927 B max E2E message in Stream40KiB!
         let stream_58b_k5120 = (5120 * 58) / 8 + 16 + SURB_ENVELOPE_LEN;
         assert_eq!(stream_58b_k5120, 37_516);
         assert_eq!(CellClass::Stream40KiB.payload_bytes(), 40_960);
         assert!(stream_58b_k5120 <= CellClass::Stream40KiB.max_message_bytes());
+        assert!(stream_58b_k5120 <= CellClass::Stream40KiB.max_sealed_e2e_message_bytes());
 
+        let wk = [0x42u8; 32];
         let msg = vec![0xCDu8; stream_58b_k5120];
-        let cell = pack_data_cell(CellClass::Stream40KiB, &msg).unwrap();
+        let cell = pack_e2e_data_cell(&wk, 1, 7, CellClass::Stream40KiB, &msg).unwrap();
         assert_eq!(cell.len(), 40_960);
-        assert_eq!(unpack_cell(CellClass::Stream40KiB, &cell).unwrap(), Some(msg));
+        assert_eq!(
+            unpack_e2e_cell(&wk, 1, 7, CellClass::Stream40KiB, &cell).unwrap(),
+            Some(msg)
+        );
 
-        let cover = pack_cover_cell(CellClass::Small4KiB);
+        let cover = pack_e2e_cover_cell(&wk, 2, 7, CellClass::Small4KiB).unwrap();
         assert_eq!(cover.len(), 4_096);
-        assert_eq!(unpack_cell(CellClass::Small4KiB, &cover).unwrap(), None);
+        assert_eq!(
+            unpack_e2e_cell(&wk, 2, 7, CellClass::Small4KiB, &cover).unwrap(),
+            None
+        );
     }
 
     /// A packet's unauthenticated `tick_id` must not move the middle relay's tick: before this was
@@ -2373,7 +2786,8 @@ mod tests {
         let mut batcher = ConveyorMiddleBatcher::new(relays[1].clone(), 4, pool);
 
         let at_r2 = |tick: u64| {
-            let mut pkt = circuit.build_forward(tick, &pack_data_cell(class, b"hi").unwrap());
+            let cell = pack_e2e_data_cell(circuit.worker_key(), tick, 5, class, b"hi").unwrap();
+            let mut pkt = circuit.build_forward(tick, &cell);
             let mut seen = TickDedupSet::with_capacity(4);
             relays[0].process_forward_in_place(&mut pkt, &mut seen).unwrap();
             pkt
@@ -2444,8 +2858,12 @@ mod tests {
         let class = CellClass::Small4KiB;
         let cohort_id = 77u32;
 
+        let worker_key = [0x11u8; 32];
         let circuits: Vec<ClientCircuit> = (0..batch_b)
-            .map(|_| ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap())
+            .map(|_| {
+                ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key)
+                    .unwrap()
+            })
             .collect();
 
         let observed_batches: Arc<Mutex<Vec<(usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2469,8 +2887,8 @@ mod tests {
                 let mut cover_count = 0usize;
                 let mut replies = Vec::new();
                 for cell in cells {
-                    match unpack_cell(class, &cell).unwrap() {
-                        Some(msg) => {
+                    match unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell) {
+                        Ok(Some(msg)) if msg.len() >= SURB_ENVELOPE_LEN => {
                             data_count += 1;
                             let surb = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]).unwrap();
                             let body = &msg[SURB_ENVELOPE_LEN..];
@@ -2480,7 +2898,7 @@ mod tests {
                                 seal_reply_cell(surb, tick_id, cohort_id, class, &resp).unwrap(),
                             );
                         }
-                        None => {
+                        _ => {
                             cover_count += 1;
                         }
                     }
@@ -2503,7 +2921,8 @@ mod tests {
             let (surb, state) = circuits[slot].build_surb_envelope(1);
             let mut body = surb.to_bytes().to_vec();
             body.extend_from_slice(format!("slot-{slot}").as_bytes());
-            let cell = pack_data_cell(class, &body).unwrap();
+            let cell =
+                pack_e2e_data_cell(circuits[slot].worker_key(), 1, cohort_id, class, &body).unwrap();
             frames.push(circuits[slot].build_forward(1, &cell));
             states.push((slot, state));
         }
@@ -2567,8 +2986,8 @@ mod tests {
         let mut entry = ConveyorEntryBatcher::new(relays[0].clone(), 32, class, clock.clock());
         assert_eq!(entry.current_tick_id(), None);
 
-        let cell0 = pack_data_cell(class, b"c0-t10").unwrap();
-        let cell1 = pack_data_cell(class, b"c1-t10").unwrap();
+        let cell0 = pack_e2e_data_cell(c0.worker_key(), 10, cohort_id, class, b"c0-t10").unwrap();
+        let cell1 = pack_e2e_data_cell(c1.worker_key(), 10, cohort_id, class, b"c1-t10").unwrap();
         let pkt_c0_t10 = c0.build_forward(10, &cell0);
         let pkt_c1_t10 = c1.build_forward(10, &cell1);
 
@@ -2596,7 +3015,10 @@ mod tests {
 
         // Advance tick to 11: `seen` resets cleanly so c0's fresh tick-11 packet succeeds.
         clock.advance_to(11);
-        let pkt_c0_t11 = c0.build_forward(11, &pack_data_cell(class, b"c0-t11").unwrap());
+        let pkt_c0_t11 = c0.build_forward(
+            11,
+            &pack_e2e_data_cell(c0.worker_key(), 11, cohort_id, class, b"c0-t11").unwrap(),
+        );
         let acc3 = entry.process_batch(11, vec![pkt_c0_t11]).unwrap();
         assert_eq!(acc3.len(), 1);
         assert_eq!(entry.current_tick_id(), Some(11));
@@ -2631,7 +3053,10 @@ mod tests {
                 current_tick: 12,
             })
         );
-        let mut future_pkt = c0.build_forward(13, &pack_data_cell(class, b"c0-t13").unwrap());
+        let mut future_pkt = c0.build_forward(
+            13,
+            &pack_e2e_data_cell(c0.worker_key(), 13, cohort_id, class, b"c0-t13").unwrap(),
+        );
         assert_eq!(
             entry.ingest_batch_packet(12, &mut future_pkt),
             Err(ConveyorError::TickMismatch {
@@ -2648,8 +3073,9 @@ mod tests {
         let class = CellClass::Small4KiB;
         let cohort_id = 88u32;
 
-        let c0 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
-        let c1 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+        let worker_key = [0x22u8; 32];
+        let c0 = ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key).unwrap();
+        let c1 = ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key).unwrap();
 
         let worker_seen: Arc<Mutex<Vec<(u64, Vec<Vec<u8>>)>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = worker_seen.clone();
@@ -2670,7 +3096,7 @@ mod tests {
                 let mut payloads = Vec::new();
                 let mut replies = Vec::new();
                 for cell in cells {
-                    if let Ok(Some(msg)) = unpack_cell(class, &cell) {
+                    if let Ok(Some(msg)) = unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell) {
                         let surb = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]).unwrap();
                         let body = msg[SURB_ENVELOPE_LEN..].to_vec();
                         payloads.push(body.clone());
@@ -2689,7 +3115,7 @@ mod tests {
             let (surb, state) = circuit.build_surb_envelope(tick);
             let mut body = surb.to_bytes().to_vec();
             body.extend_from_slice(label);
-            let cell = pack_data_cell(class, &body).unwrap();
+            let cell = pack_e2e_data_cell(circuit.worker_key(), tick, cohort_id, class, &body).unwrap();
             (circuit.build_forward(tick, &cell), state)
         };
 
@@ -2822,8 +3248,12 @@ mod tests {
         // R_3 (r2_corrupt_slot bit-flip), AND forged SURB-AHDR on the return path!
         {
             let relays = [RelayNode::new(21), RelayNode::new(22), RelayNode::new(23)];
+            let worker_key = [0x33u8; 32];
             let circuits: Vec<ClientCircuit> = (0..18)
-                .map(|_| ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap())
+                .map(|_| {
+                    ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key)
+                        .unwrap()
+                })
                 .collect();
 
             let conveyor = LiveTcpConveyor::start(
@@ -2843,7 +3273,9 @@ mod tests {
                 move |tick_id, cells| {
                     let mut replies = Vec::new();
                     for cell in cells {
-                        if let Ok(Some(msg)) = unpack_cell(class, &cell) {
+                        if let Ok(Some(msg)) =
+                            unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell)
+                        {
                             if msg.len() >= SURB_ENVELOPE_LEN {
                                 if let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN])
                                 {
@@ -2903,8 +3335,10 @@ mod tests {
                 });
             }
             // One bit-flipped packet aimed at R_1.
-            let mut flipped_r1 =
-                circuits[16].build_forward(1, &pack_data_cell(class, b"flipped-r1").unwrap());
+            let mut flipped_r1 = circuits[16].build_forward(
+                1,
+                &pack_e2e_data_cell(&worker_key, 1, cohort_id, class, b"flipped-r1").unwrap(),
+            );
             flipped_r1.ahdr[0] ^= 0xFF;
             frames.push(flipped_r1);
 
@@ -2914,7 +3348,7 @@ mod tests {
                 OsRng.fill_bytes(&mut bad_surb);
                 let mut msg = bad_surb.to_vec();
                 msg.extend_from_slice(b"forged-surb");
-                let cell = pack_data_cell(class, &msg).unwrap();
+                let cell = pack_e2e_data_cell(&worker_key, 1, cohort_id, class, &msg).unwrap();
                 frames.push(circuits[17].build_forward(1, &cell));
             }
 
@@ -2923,7 +3357,7 @@ mod tests {
                 let (surb, state) = circuits[slot].build_surb_envelope(1);
                 let mut body = surb.to_bytes().to_vec();
                 body.extend_from_slice(format!("honest-t1-{slot}").as_bytes());
-                let cell = pack_data_cell(class, &body).unwrap();
+                let cell = pack_e2e_data_cell(&worker_key, 1, cohort_id, class, &body).unwrap();
                 frames.push(circuits[slot].build_forward(1, &cell));
                 honest_states.push((slot, state));
             }
@@ -2974,7 +3408,7 @@ mod tests {
                 let (surb, state) = circuits[slot].build_surb_envelope(2);
                 let mut body = surb.to_bytes().to_vec();
                 body.extend_from_slice(format!("honest-t2-{slot}").as_bytes());
-                let cell = pack_data_cell(class, &body).unwrap();
+                let cell = pack_e2e_data_cell(&worker_key, 2, cohort_id, class, &body).unwrap();
                 t2_frames.push(circuits[slot].build_forward(2, &cell));
                 t2_states.push((slot, state));
             }
@@ -3006,8 +3440,12 @@ mod tests {
         // Phase B: Full random wire overwrite directly into R_3 (r2_corrupt_random = true) across 3 ticks!
         {
             let relays = [RelayNode::new(31), RelayNode::new(32), RelayNode::new(33)];
+            let worker_key = [0x44u8; 32];
             let circuits: Vec<ClientCircuit> = (0..10)
-                .map(|_| ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap())
+                .map(|_| {
+                    ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key)
+                        .unwrap()
+                })
                 .collect();
 
             let conveyor = LiveTcpConveyor::start(
@@ -3027,7 +3465,9 @@ mod tests {
                 move |tick_id, cells| {
                     let mut replies = Vec::new();
                     for cell in cells {
-                        if let Ok(Some(msg)) = unpack_cell(class, &cell) {
+                        if let Ok(Some(msg)) =
+                            unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell)
+                        {
                             if msg.len() >= SURB_ENVELOPE_LEN {
                                 if let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN])
                                 {
@@ -3057,7 +3497,7 @@ mod tests {
                     let (surb, state) = circuits[slot].build_surb_envelope(tick);
                     let mut body = surb.to_bytes().to_vec();
                     body.extend_from_slice(format!("phase-b-t{tick}-s{slot}").as_bytes());
-                    let cell = pack_data_cell(class, &body).unwrap();
+                    let cell = pack_e2e_data_cell(&worker_key, tick, cohort_id, class, &body).unwrap();
                     frames.push(circuits[slot].build_forward(tick, &cell));
                     states.push((slot, state));
                 }
@@ -3090,20 +3530,184 @@ mod tests {
     }
 
     #[test]
-    fn epoch_locked_pacer_pads_remaining_ticks_with_cover_and_closes_at_t_end() {
+    fn epoch_locked_pacer_encrypts_cells_e2e_hides_cover_and_surbs_and_closes_at_t_end() {
         let relays = [RelayNode::new(1), RelayNode::new(2), RelayNode::new(3)];
-        let circuit = ClientCircuit::setup(&relays, 999, 11, 5, 10).unwrap();
-        let mut pacer = EpochLockedPacer::new(circuit, CellClass::Small4KiB);
-        let p0 = pacer.emit_tick(Some(b"turn-1")).unwrap();
-        let p1 = pacer.emit_tick(None).unwrap();
+        let worker_key = [0xC3u8; 32];
+        let cohort_id = 11u32;
+        let class = CellClass::Small4KiB;
+        let circuit =
+            ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 5, 10, worker_key)
+                .unwrap();
+        let mut pacer = EpochLockedPacer::new(circuit, class);
+        let (mut p0, surb_state) = pacer.emit_tick_with_surb(b"TOP_SECRET_PROMPT_TURN_1").unwrap();
+        let mut p1 = pacer.emit_tick(None).unwrap();
         assert_eq!((p0.tick_id, p1.tick_id), (5, 6));
-        let drained = pacer.drain_epoch_with_cover();
+        let mut drained = pacer.drain_epoch_with_cover();
         assert_eq!(drained.len(), 3); // ticks 7, 8, 9
         assert_eq!(pacer.counts(), (1, 4));
         assert!(matches!(
             pacer.emit_tick(None),
             Err(ConveyorError::EpochClosed { tick: 10, t_end: 10 })
         ));
+
+        // Route tick 5 (real+SURB) and tick 6 (cover) through R_1 -> R_2 -> R_3.
+        let unwrap_3hop = |pkt: &mut ForwardPacket| {
+            let mut seen = [
+                TickDedupSet::with_capacity(8),
+                TickDedupSet::with_capacity(8),
+                TickDedupSet::with_capacity(8),
+            ];
+            for i in 0..HOPS {
+                relays[i].process_forward_in_place(pkt, &mut seen[i]).unwrap();
+            }
+        };
+        unwrap_3hop(&mut p0);
+        unwrap_3hop(&mut p1);
+        assert_eq!(p0.payload.len(), class.payload_bytes());
+        assert_eq!(p1.payload.len(), class.payload_bytes());
+
+        // Exit relay R_3 CANNOT read the prompt OR extract the embedded SURB reply_key!
+        assert!(!p0.payload.windows(10).any(|w| w == b"TOP_SECRET"));
+
+        // Worker decrypts p0 -> recovers SURB + prompt; decrypts p1 -> Ok(None) (cover).
+        let msg0 = unpack_e2e_cell(&worker_key, 5, cohort_id, class, &p0.payload)
+            .unwrap()
+            .expect("tick 5 is a real data cell");
+        let surb0 = SurbEnvelope::from_bytes(&msg0[..SURB_ENVELOPE_LEN]).unwrap();
+        assert!(!p0.payload.windows(32).any(|w| w == surb0.reply_key.as_slice()));
+        assert_eq!(&msg0[SURB_ENVELOPE_LEN..], b"TOP_SECRET_PROMPT_TURN_1");
+        assert_eq!(
+            unpack_e2e_cell(&worker_key, 6, cohort_id, class, &p1.payload).unwrap(),
+            None
+        );
+
+        // Worker seals SURB reply, routes back R_3 -> R_2 -> R_1, client recovers reply!
+        let mut bwd = seal_reply_cell(surb0, 5, cohort_id, class, b"SECRET_REPLY_1").unwrap();
+        for i in (0..HOPS).rev() {
+            relays[i].process_backward_in_place(&mut bwd).unwrap();
+        }
+        let raw_reply = pacer.circuit().open_surb_reply(&surb_state, &bwd).unwrap();
+        assert_eq!(
+            unpack_reply_cell(class, &raw_reply).unwrap(),
+            Some(b"SECRET_REPLY_1".to_vec())
+        );
+
+        // Drained ticks 7..9 also decrypt cleanly as cover cells at the worker.
+        for pkt in &mut drained {
+            let tick = pkt.tick_id;
+            unwrap_3hop(pkt);
+            assert_eq!(
+                unpack_e2e_cell(&worker_key, tick, cohort_id, class, &pkt.payload).unwrap(),
+                None
+            );
+        }
+    }
+
+    /// Standard-Sphinx cover frames from `CoverCircuitPool` must pass `R_3` cleanly and produce
+    /// opaque uniform exit payloads (not fixed `cell[0] = 0`).
+    #[test]
+    fn sphinx_cover_pool_produces_exit_valid_opaque_payloads() {
+        let relays = [RelayNode::new(91), RelayNode::new(92), RelayNode::new(93)];
+        let class = CellClass::Small4KiB;
+        let pool = CoverCircuitPool::provision_via_sphinx(
+            &relays[2],
+            relays[1].id,
+            19,
+            10,
+            50,
+            999,
+            32,
+            class,
+        )
+        .unwrap();
+        let mut seen = TickDedupSet::with_capacity(64);
+        let mut first_bytes = BTreeSet::new();
+        for idx in 0..32 {
+            let mut pkt = pool.build_cover_frame(15, idx).unwrap();
+            assert_eq!(
+                relays[2].process_forward_in_place(&mut pkt, &mut seen).unwrap(),
+                999
+            );
+            assert_eq!(pkt.payload.len(), class.payload_bytes());
+            first_bytes.insert(pkt.payload[0]);
+        }
+        // Under uniform random bytes across 32 cells, probability all 32 have cell[0] == 0 is 2^-256.
+        assert!(
+            first_bytes.len() > 1,
+            "cover payloads must be opaque uniform bytes, not plaintext cell[0] = 0"
+        );
+    }
+
+    /// Upstream `tick_id = u64::MAX` or `tick_id > current_tick + MAX_TICK_LEAD` MUST be rejected
+    /// by `R_2` (`ConveyorMiddleBatcher`) without poisoning `current_tick_id` or `last_flushed_tick`.
+    #[test]
+    fn middle_batcher_rejects_upstream_u64_max_and_excessive_tick_lead() {
+        let relays = [RelayNode::new(101), RelayNode::new(102), RelayNode::new(103)];
+        let class = CellClass::Small4KiB;
+        let cohort_id = 33u32;
+        let circuit = ClientCircuit::setup(&relays, 999, cohort_id, 10, 200).unwrap();
+        let pool = CoverCircuitPool::provision_via_sphinx(
+            &relays[2],
+            relays[1].id,
+            cohort_id,
+            10,
+            200,
+            999,
+            8,
+            class,
+        )
+        .unwrap();
+        let mut batcher = ConveyorMiddleBatcher::new(relays[1].clone(), 4, pool);
+
+        let at_r2 = |tick: u64| {
+            let mut pkt = circuit.build_forward(tick, &pack_opaque_cover_cell(class));
+            let mut seen = TickDedupSet::with_capacity(4);
+            relays[0].process_forward_in_place(&mut pkt, &mut seen).unwrap();
+            pkt
+        };
+
+        // Malicious R_1 tries to brick R_2 with u64::MAX before any tick is processed.
+        assert_eq!(
+            batcher.begin_batch(u64::MAX),
+            Err(ConveyorError::EpochClosed {
+                tick: u64::MAX,
+                t_end: 200
+            })
+        );
+        assert_eq!(
+            batcher.flush_tick(u64::MAX),
+            Err(ConveyorError::EpochClosed {
+                tick: u64::MAX,
+                t_end: 200
+            })
+        );
+        assert_eq!(batcher.current_tick_id(), None);
+        assert_eq!(batcher.last_flushed_tick(), None);
+
+        // Honest tick 20 succeeds and flushes.
+        batcher.begin_batch(20).unwrap();
+        batcher.ingest(at_r2(20)).unwrap();
+        let (_, stats20) = batcher.flush_tick(20).unwrap();
+        assert_eq!(stats20.real_accepted, 1);
+        assert_eq!(batcher.last_flushed_tick(), Some(20));
+
+        // Malicious R_1 jumps ahead within epoch to tick 150 (> 20 + MAX_TICK_LEAD): REJECTED!
+        assert_eq!(
+            batcher.begin_batch(150),
+            Err(ConveyorError::FutureTick { tick: 150, now: 20 })
+        );
+        assert_eq!(
+            batcher.flush_tick(150),
+            Err(ConveyorError::FutureTick { tick: 150, now: 20 })
+        );
+        assert_eq!(batcher.last_flushed_tick(), Some(20));
+
+        // Honest tick 21 STILL succeeds cleanly!
+        batcher.begin_batch(21).unwrap();
+        batcher.ingest(at_r2(21)).unwrap();
+        let (_, stats21) = batcher.flush_tick(21).unwrap();
+        assert_eq!(stats21.real_accepted, 1);
+        assert_eq!(batcher.last_flushed_tick(), Some(21));
     }
 
     #[test]
@@ -3136,31 +3740,48 @@ mod tests {
         let relays = [RelayNode::new(41), RelayNode::new(42), RelayNode::new(43)];
         let class = CellClass::Small4KiB;
         let cohort_id = 77u32;
-        let attacker = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
-        let honest = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+        let worker_key = [0x55u8; 32];
+        let attacker =
+            ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key)
+                .unwrap();
+        let honest =
+            ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key)
+                .unwrap();
 
         let clock = ManualTickClock::new(5);
         let mut entry = ConveyorEntryBatcher::new(relays[0].clone(), 32, class, clock.clock());
 
-        let mut far = attacker.build_forward(99, &pack_data_cell(class, b"far").unwrap());
+        let mut far = attacker.build_forward(
+            99,
+            &pack_e2e_data_cell(&worker_key, 99, cohort_id, class, b"far").unwrap(),
+        );
         assert_eq!(
             entry.ingest_packet(&mut far),
             Err(ConveyorError::FutureTick { tick: 99, now: 5 })
         );
-        let far_batch = attacker.build_forward(99, &pack_data_cell(class, b"far").unwrap());
+        let far_batch = attacker.build_forward(
+            99,
+            &pack_e2e_data_cell(&worker_key, 99, cohort_id, class, b"far").unwrap(),
+        );
         assert_eq!(
             entry.process_batch(99, vec![far_batch]),
             Err(ConveyorError::FutureTick { tick: 99, now: 5 })
         );
         assert_eq!(entry.current_tick_id(), None, "future tick must not move the entry clock");
 
-        let honest_t5 = honest.build_forward(5, &pack_data_cell(class, b"h5").unwrap());
+        let honest_t5 = honest.build_forward(
+            5,
+            &pack_e2e_data_cell(&worker_key, 5, cohort_id, class, b"h5").unwrap(),
+        );
         assert_eq!(entry.process_batch(5, vec![honest_t5]).unwrap().len(), 1);
         assert_eq!(entry.current_tick_id(), Some(5));
 
         // The lead window admits the next scheduled tick.
         clock.advance_to(6);
-        let honest_t6 = honest.build_forward(6, &pack_data_cell(class, b"h6").unwrap());
+        let honest_t6 = honest.build_forward(
+            6,
+            &pack_e2e_data_cell(&worker_key, 6, cohort_id, class, b"h6").unwrap(),
+        );
         assert_eq!(entry.process_batch(6, vec![honest_t6]).unwrap().len(), 1);
         assert_eq!(entry.future_tick_rejected(), 2);
 
@@ -3179,7 +3800,9 @@ mod tests {
             move |tick_id, cells| {
                 let mut replies = Vec::new();
                 for cell in cells {
-                    if let Ok(Some(msg)) = unpack_cell(class, &cell) {
+                    if let Ok(Some(msg)) =
+                        unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell)
+                    {
                         if msg.len() >= SURB_ENVELOPE_LEN {
                             if let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) {
                                 let body = msg[SURB_ENVELOPE_LEN..].to_vec();
@@ -3195,7 +3818,10 @@ mod tests {
         )
         .unwrap();
         let mut att = conveyor.connect().unwrap();
-        let far_live = attacker.build_forward(90, &pack_data_cell(class, b"far").unwrap());
+        let far_live = attacker.build_forward(
+            90,
+            &pack_e2e_data_cell(&worker_key, 90, cohort_id, class, b"far").unwrap(),
+        );
         assert_eq!(att.send_tick(90, &[far_live]).unwrap().len(), CohortSize::B32.as_usize());
         drop(att);
 
@@ -3203,7 +3829,10 @@ mod tests {
         let (surb, state) = honest.build_surb_envelope(1);
         let mut body = surb.to_bytes().to_vec();
         body.extend_from_slice(b"served-at-t1");
-        let pkt = honest.build_forward(1, &pack_data_cell(class, &body).unwrap());
+        let pkt = honest.build_forward(
+            1,
+            &pack_e2e_data_cell(&worker_key, 1, cohort_id, class, &body).unwrap(),
+        );
         let rep = cli.send_tick(1, &[pkt]).expect("honest tick-1 batch must not be StaleTick");
         let got: Vec<Vec<u8>> = rep
             .iter()
@@ -3220,22 +3849,34 @@ mod tests {
         let class = CellClass::Small4KiB;
         let cohort_id = 91u32;
         let batch_b = CohortSize::B32.as_usize();
-        let c0 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+        let worker_key = [0x66u8; 32];
+        let c0 =
+            ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key)
+                .unwrap();
 
         // 1. Unit level: forged u64::MAX packet MUST NOT poison ConveyorEntryBatcher.
         let clock = ManualTickClock::new(1);
         let mut entry = ConveyorEntryBatcher::new(relays[0].clone(), batch_b, class, clock.clock());
-        let mut honest_t1 = c0.build_forward(1, &pack_data_cell(class, b"honest-1").unwrap());
+        let mut honest_t1 = c0.build_forward(
+            1,
+            &pack_e2e_data_cell(&worker_key, 1, cohort_id, class, b"honest-1").unwrap(),
+        );
         entry.ingest_packet(&mut honest_t1).unwrap();
         assert_eq!(entry.current_tick_id(), Some(1));
 
-        let mut forged = c0.build_forward(2, &pack_data_cell(class, b"forged").unwrap());
+        let mut forged = c0.build_forward(
+            2,
+            &pack_e2e_data_cell(&worker_key, 2, cohort_id, class, b"forged").unwrap(),
+        );
         forged.tick_id = u64::MAX;
         assert!(entry.ingest_packet(&mut forged).is_err());
         assert_eq!(entry.current_tick_id(), Some(1), "forged future packet must not advance clock");
         assert_eq!(entry.seen_in_current_tick(), 1, "forged future packet must not wipe tick_seen");
 
-        let mut forged_batch_pkt = c0.build_forward(99, &pack_data_cell(class, b"bad").unwrap());
+        let mut forged_batch_pkt = c0.build_forward(
+            99,
+            &pack_e2e_data_cell(&worker_key, 99, cohort_id, class, b"bad").unwrap(),
+        );
         forged_batch_pkt.ahdr[0] ^= 0xFF;
         assert_eq!(
             entry.process_batch(99, vec![forged_batch_pkt]),
@@ -3257,7 +3898,9 @@ mod tests {
             move |tick_id, cells| {
                 let mut replies = Vec::new();
                 for cell in cells {
-                    if let Ok(Some(msg)) = unpack_cell(class, &cell) {
+                    if let Ok(Some(msg)) =
+                        unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell)
+                    {
                         if msg.len() >= SURB_ENVELOPE_LEN {
                             if let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) {
                                 let body = &msg[SURB_ENVELOPE_LEN..];
@@ -3278,7 +3921,10 @@ mod tests {
         let rep_empty = attacker.send_tick(99, &[]).unwrap();
         assert_eq!(rep_empty.len(), batch_b);
         // Attack B: forged random frame claiming end-of-epoch tick 99.
-        let mut garbage_pkt = c0.build_forward(99, &pack_data_cell(class, b"forged").unwrap());
+        let mut garbage_pkt = c0.build_forward(
+            99,
+            &pack_e2e_data_cell(&worker_key, 99, cohort_id, class, b"forged").unwrap(),
+        );
         garbage_pkt.ahdr[0] ^= 0x55;
         let rep_forged = attacker.send_tick(99, &[garbage_pkt]).unwrap();
         assert_eq!(rep_forged.len(), batch_b);
@@ -3289,7 +3935,10 @@ mod tests {
         let (surb, state) = c0.build_surb_envelope(2);
         let mut body = surb.to_bytes().to_vec();
         body.extend_from_slice(b"alive-at-t2");
-        let pkt = c0.build_forward(2, &pack_data_cell(class, &body).unwrap());
+        let pkt = c0.build_forward(
+            2,
+            &pack_e2e_data_cell(&worker_key, 2, cohort_id, class, &body).unwrap(),
+        );
         let rep = honest.send_tick(2, &[pkt]).unwrap();
         let got: Vec<Vec<u8>> = rep
             .iter()
@@ -3306,7 +3955,10 @@ mod tests {
         let class = CellClass::Small4KiB;
         let cohort_id = 92u32;
         let batch_b = CohortSize::B32.as_usize();
-        let c0 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+        let worker_key = [0x77u8; 32];
+        let c0 =
+            ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key)
+                .unwrap();
 
         // Compromised worker replays the victim's SURB 3 times in the same tick AND injects one
         // backward packet claiming a wrong tick_id!
@@ -3322,7 +3974,9 @@ mod tests {
             move |tick_id, cells| {
                 let mut replies = Vec::new();
                 for cell in cells {
-                    if let Ok(Some(msg)) = unpack_cell(class, &cell) {
+                    if let Ok(Some(msg)) =
+                        unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell)
+                    {
                         if msg.len() >= SURB_ENVELOPE_LEN {
                             if let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) {
                                 let body = &msg[SURB_ENVELOPE_LEN..];
@@ -3349,7 +4003,10 @@ mod tests {
         let (surb, state) = c0.build_surb_envelope(5);
         let mut body = surb.to_bytes().to_vec();
         body.extend_from_slice(b"once-only");
-        let pkt = c0.build_forward(5, &pack_data_cell(class, &body).unwrap());
+        let pkt = c0.build_forward(
+            5,
+            &pack_e2e_data_cell(&worker_key, 5, cohort_id, class, &body).unwrap(),
+        );
         let replies = client.send_tick(5, &[pkt]).unwrap();
         assert_eq!(replies.len(), batch_b);
         assert!(
@@ -3377,8 +4034,12 @@ mod tests {
         let num_senders = 4usize;
         let num_ticks = 12u64;
 
+        let worker_key = [0x88u8; 32];
         let circuits: Vec<ClientCircuit> = (0..num_senders)
-            .map(|_| ClientCircuit::setup(&relays, 999, cohort_id, 0, 200).unwrap())
+            .map(|_| {
+                ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 200, worker_key)
+                    .unwrap()
+            })
             .collect();
 
         // Record `(tick_id, total_cells, [(slot_in_batch, sender_id)])` at exit worker W.
@@ -3402,7 +4063,9 @@ mod tests {
                 let mut real_positions = Vec::new();
                 let mut replies = Vec::new();
                 for (slot_idx, cell) in cells.iter().enumerate() {
-                    if let Ok(Some(msg)) = unpack_cell(class, cell) {
+                    if let Ok(Some(msg)) =
+                        unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, cell)
+                    {
                         let surb = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]).unwrap();
                         let body = &msg[SURB_ENVELOPE_LEN..];
                         real_positions.push((slot_idx, body[0]));
@@ -3439,7 +4102,11 @@ mod tests {
                     let (surb, state) = circuit.build_surb_envelope(tick);
                     let mut body = surb.to_bytes().to_vec();
                     body.extend_from_slice(&tag);
-                    let pkt = circuit.build_forward(tick, &pack_data_cell(class, &body).unwrap());
+                    let pkt = circuit.build_forward(
+                        tick,
+                        &pack_e2e_data_cell(circuit.worker_key(), tick, cohort_id, class, &body)
+                            .unwrap(),
+                    );
                     let (replies, wire_bytes) = cli.send_tick_measured(tick, &[pkt]).unwrap();
                     assert_eq!(replies.len(), batch_b);
                     assert_eq!(wire_bytes, 4 + batch_b * (4 + class.backward_wire_bytes()));
@@ -3515,7 +4182,8 @@ mod tests {
 
         let mut r1_seen = TickDedupSet::with_capacity(8);
         let unwrap_r1 = |c: &ClientCircuit, msg: &[u8], seen: &mut TickDedupSet| {
-            let mut pkt = c.build_forward(5, &pack_data_cell(class, msg).unwrap());
+            let cell = pack_e2e_data_cell(c.worker_key(), 5, 7, class, msg).unwrap();
+            let mut pkt = c.build_forward(5, &cell);
             relays[0].process_forward_in_place(&mut pkt, seen).unwrap();
             pkt
         };
@@ -3549,5 +4217,87 @@ mod tests {
                 current_tick: 5,
             })
         );
+    }
+
+    /// Stateless multi-client sealed-box E2E cells (`pack_sealed_e2e_data_cell` /
+    /// `pack_sealed_e2e_cover_cell`) and `CoverPayloadFormat::SealedDecaf448` cover frames all
+    /// exit `R_3` with a valid uniform Decaf448 ephemeral point followed by indistinguishable
+    /// ciphertext/random bytes; `R_3` sees zero plaintext bytes or `SurbEnvelope` keys, while the
+    /// worker decrypts in `O(1)` without per-client state.
+    #[test]
+    fn sealed_e2e_cells_and_sealed_cover_pool_are_exit_opaque_and_stateless_multi_client() {
+        use crate::hornet::generate_worker_keypair;
+        use dregg_id::decaf448::CompressedDecaf448;
+
+        let relays = [RelayNode::new(111), RelayNode::new(112), RelayNode::new(113)];
+        let class = CellClass::Small4KiB;
+        let cohort_id = 51u32;
+        let (worker_sk, worker_pk) = generate_worker_keypair();
+        let c0 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+        let c1 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
+
+        let (surb0, _state0) = c0.build_surb_envelope(9);
+        let mut msg0 = surb0.to_bytes().to_vec();
+        msg0.extend_from_slice(b"MULTI_CLIENT_SECRET_0");
+        let cell0 = pack_sealed_e2e_data_cell(&worker_pk, 9, cohort_id, class, &msg0).unwrap();
+        let cell1_cov = pack_sealed_e2e_cover_cell(&worker_pk, 9, cohort_id, class).unwrap();
+
+        let pool = CoverCircuitPool::provision_via_sphinx(
+            &relays[2],
+            relays[1].id,
+            cohort_id,
+            0,
+            100,
+            999,
+            4,
+            class,
+        )
+        .unwrap()
+        .with_cover_format(CoverPayloadFormat::SealedDecaf448);
+
+        let mut p0 = c0.build_forward(9, &cell0);
+        let mut p1 = c1.build_forward(9, &cell1_cov);
+        let mut seen = [
+            TickDedupSet::with_capacity(8),
+            TickDedupSet::with_capacity(8),
+            TickDedupSet::with_capacity(8),
+        ];
+        for i in 0..HOPS {
+            relays[i].process_forward_in_place(&mut p0, &mut seen[i]).unwrap();
+            relays[i].process_forward_in_place(&mut p1, &mut seen[i]).unwrap();
+        }
+        let mut r2_cov = pool.build_cover_frame(9, 0).unwrap();
+        relays[2]
+            .process_forward_in_place(&mut r2_cov, &mut seen[2])
+            .unwrap();
+
+        // All three exit payloads have exact class width and start with a valid non-identity Decaf448 point.
+        for exit_payload in [&p0.payload, &p1.payload, &r2_cov.payload] {
+            assert_eq!(exit_payload.len(), class.payload_bytes());
+            let mut ephem = [0u8; ALPHA_LEN];
+            ephem.copy_from_slice(&exit_payload[..ALPHA_LEN]);
+            let pt = CompressedDecaf448(ephem)
+                .decompress()
+                .expect("exit cell prefix must be a valid Decaf448 point");
+            assert!(!pt.is_identity());
+        }
+        // Exit relay R_3 sees neither plaintext nor SURB reply_key!
+        assert!(!p0.payload.windows(12).any(|w| w == b"MULTI_CLIENT"));
+        assert!(!p0.payload.windows(32).any(|w| w == surb0.reply_key.as_slice()));
+
+        // Worker decrypts p0 -> data, p1 -> client cover (Ok(None)), r2_cov -> opaque cover (Err).
+        let got0 = unpack_sealed_e2e_cell(&worker_sk, &worker_pk, 9, cohort_id, class, &p0.payload)
+            .unwrap()
+            .expect("real sealed cell");
+        assert_eq!(got0, msg0);
+        assert_eq!(
+            unpack_sealed_e2e_cell(&worker_sk, &worker_pk, 9, cohort_id, class, &p1.payload)
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            unpack_sealed_e2e_cell(&worker_sk, &worker_pk, 9, cohort_id, class, &r2_cov.payload),
+            Err(ConveyorError::Hornet(HornetError::WorkerPayloadAuthFailed))
+        ));
     }
 }

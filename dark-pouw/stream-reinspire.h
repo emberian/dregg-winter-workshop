@@ -27,7 +27,8 @@ namespace dpw {
 constexpr uint64_t STREAM_Q = STREAM_Q_CONST;              // 58-bit Delta-aligned NTT-friendly prime: 2^58 - 9 * 2^28 + 1
 constexpr int STREAM_Q_BITS = STREAM_Q_BITS_CONST;
 constexpr uint64_t STREAM_Q_FOLD = STREAM_Q_FOLD_CONST;    // 2^58 - STREAM_Q = 9 * 2^28 - 1
-constexpr int STREAM_ETA = STREAM_CBD_ETA_CONST;           // centered binomial errors CBD(256), variance 128
+constexpr int STREAM_ETA = STREAM_CBD_ETA_CONST;                 // Everyday80 CBD(512), variance 256 (sigma = 16)
+constexpr int STREAM_ETA_STD128 = STREAM_CBD_ETA_STD128_CONST;   // Standard128 (n=4096) CBD(256), variance 128
 constexpr double STREAM_FAIL_LOG2_MAX = STREAM_FAIL_LOG2_MAX_CONST;
 constexpr int STREAM_SKETCH_TAU = STREAM_SKETCH_TAU_CONST;
 constexpr uint64_t STREAM_SAMPLE_CAP = 1ull << 24;         // LWE samples of one secret
@@ -39,6 +40,7 @@ struct stream_params {
     static stream_params standard128() { return {STREAM_STANDARD128_N, STREAM_DEFAULT_Z_BITS, STREAM_DEFAULT_ELL, true}; }
     static stream_params insecure_test(int n) { return {n, STREAM_DEFAULT_Z_BITS, STREAM_DEFAULT_ELL, false}; }
     bool valid() const;
+    int cbd_eta() const { return n >= STREAM_STANDARD128_N ? STREAM_CBD_ETA_STD128_CONST : STREAM_CBD_ETA_CONST; }
     int blocks(int64_t n_cols) const { return (int) ((n_cols + n - 1) / n); }
     size_t upload_bytes_per_row() const { return ((size_t) ell * n * STREAM_Q_BITS + 7) / 8; }
     size_t response_row_bytes(int64_t n_cols) const { return ((size_t) blocks(n_cols) * n * STREAM_Q_BITS + 7) / 8; }

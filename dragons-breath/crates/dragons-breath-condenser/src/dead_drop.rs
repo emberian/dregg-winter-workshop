@@ -1283,7 +1283,7 @@ pub mod rlwe_pir {
     use dark_pouw::stream_reinspire::{
         expand_a_block, expand_ksk_a, pack_bits, tau, unpack_bits, KskUpload,
         StreamMaskPublic, StreamParams, StreamQuery, StreamReinsPireProfile, Q_STREAM,
-        STREAM_CBD_ETA, STREAM_Q_BITS, STREAM_Q_FOLD,
+        STREAM_CBD_ETA, STREAM_CBD_ETA_STD128, STREAM_Q_BITS, STREAM_Q_FOLD,
     };
     use std::sync::{Mutex, OnceLock};
 
@@ -1622,11 +1622,11 @@ pub mod rlwe_pir {
         out
     }
 
-    /// Centered binomial `CBD(STREAM_CBD_ETA)` sample: popcount difference of two `eta`-bit strings.
+    /// Centered binomial `CBD(eta)` sample: popcount difference of two `eta`-bit strings.
     #[inline]
-    fn sample_cbd(rng: &mut Xof) -> i64 {
+    fn sample_cbd(rng: &mut Xof, eta: u32) -> i64 {
         let mut acc = 0i64;
-        let mut rem = STREAM_CBD_ETA;
+        let mut rem = eta;
         let mut b = [0u8; 16];
         while rem > 0 {
             rng.bytes(&mut b);
@@ -2527,11 +2527,12 @@ pub mod rlwe_pir {
             let step = 1u64 << p.z_bits;
             let mut g = 1u64;
             let mut ksk_b = Vec::with_capacity(p.ell);
+            let eta = p.cbd_eta();
             for l in 0..p.ell {
                 let prod = self.ntt.mul_poly(&ksk_a[l], &s_q);
                 let mut poly = Vec::with_capacity(n);
                 for c in 0..n {
-                    let e = res_q(sample_cbd(rng) as i128);
+                    let e = res_q(sample_cbd(rng, eta) as i128);
                     let v = addq(addq(negq(prod[c]), e), mulq(g, s_t5[c]));
                     poly.push(v);
                 }
@@ -2551,7 +2552,7 @@ pub mod rlwe_pir {
                     if row >= self.hint.n_slots {
                         break;
                     }
-                    let e = sample_cbd(rng) as i128;
+                    let e = sample_cbd(rng, eta) as i128;
                     let msg = if row == slot { STREAM_PIR_DELTA as i128 } else { 0 };
                     let v = res_q(-(mask[c] as i128) + e + msg);
                     b_centered.push(center_q(v));
@@ -2857,9 +2858,10 @@ pub mod rlwe_pir {
             rng.bytes(&mut a_seed);
 
             let mut b_ntt = Vec::with_capacity(self.n_slots);
+            let eta = if self.n >= 4096 { STREAM_CBD_ETA_STD128 } else { STREAM_CBD_ETA };
             for j in 0..self.n_slots {
                 let a = expand_packed_a(&a_seed, j, self.n);
-                let mut e: Vec<u64> = (0..self.n).map(|_| res_q(sample_cbd(rng) as i128)).collect();
+                let mut e: Vec<u64> = (0..self.n).map(|_| res_q(sample_cbd(rng, eta) as i128)).collect();
                 if j == slot {
                     e[0] = addq(e[0], delta);
                 }

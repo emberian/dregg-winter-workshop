@@ -950,9 +950,9 @@ double tau_for(double var, double l2sq, double bound, double budget_log2) {
     return hi;
 }
 
-int cbd(field_stream & st) {
+int cbd(field_stream & st, int eta = STREAM_ETA) {
     int acc = 0;
-    int rem = STREAM_ETA;
+    int rem = eta;
     while (rem >= 64) {
         const uint64_t a = st.next_u64();
         const uint64_t b = st.next_u64();
@@ -1206,7 +1206,7 @@ bool derive_bounds(const stream_params & p, const digest & seed, uint64_t layer,
     const double kb = (double) ((k + p.n - 1) / p.n);
     if (kb * p.n * std::ldexp(1.0, LIMB - 1) * std::max(wmax, 1) >= (double) (P / 2)) return false;
     const double log_e = std::log2((double) max_rows * (double) n_cols);
-    const double eta = STREAM_ETA, z = std::ldexp(1.0, p.z_bits);
+    const double eta = p.cbd_eta(), z = std::ldexp(1.0, p.z_bits);
     const double tau_pack = tau_for(eta / 2.0 * z * z / 12.0, (double) p.n * p.ell * p.n, eta * z / 2.0, STREAM_FAIL_LOG2_MAX - 2.0 - log_e);
     const double tau_scan = tau_for(eta / 2.0, (double) l2m, eta * wmax, -66.0 - log_e);
     const double total = tau_pack + tau_scan + 2.0;
@@ -1513,9 +1513,10 @@ stream_session::stream_session(const stream_params & p_, const digest & seed_, s
         key.resize((size_t) p.ell * n);
         uint64_t g = 1;
         const uint64_t step = 1ull << p.z_bits;
+        const int eta = p.cbd_eta();
         for (int l = 0; l < p.ell; ++l) {
             ring_mul_hat(*ntt, ksk_a[l].data(), s_hat.data(), prod.data());
-            for (int i = 0; i < n; ++i) key[(size_t) l * n + i] = add_q(add_q(neg_q(prod[i]), res_small(cbd(er))), mul_q(g, t5[i]));
+            for (int i = 0; i < n; ++i) key[(size_t) l * n + i] = add_q(add_q(neg_q(prod[i]), res_small(cbd(er, eta))), mul_q(g, t5[i]));
             g = mul_q(g, step);
         }
     });
@@ -1547,11 +1548,12 @@ bool stream_session::encrypt(const stream_layer & lp, const int8_t * x, size_t r
         const std::vector<uint64_t> s_hat = small_hat(*ntt, s.data() + (size_t) t * n);
         std::vector<uint64_t> mask((size_t) n);
         field_stream er = client_stream(entropy, STREAM_TAG_CLIENT_QUERY_NOISE, (uint64_t) t, lp.layer);
+        const int eta = p.cbd_eta();
         for (int blk = 0; blk < kb; ++blk) {
             ring_mul_hat(*ntt, a[(size_t) blk].data(), s_hat.data(), mask.data());
             for (int c = 0; c < n && (int64_t) blk * n + c < lp.k; ++c) {
                 const int64_t kk = (int64_t) blk * n + c;
-                const i128 v = (i128) cbd(er) + (i128) lp.delta() * x[(size_t) t * lp.k + kk] - (i128) mask[c];
+                const i128 v = (i128) cbd(er, eta) + (i128) lp.delta() * x[(size_t) t * lp.k + kk] - (i128) mask[c];
                 b[(size_t) t * lp.k + kk] = res_q(v);
             }
         }

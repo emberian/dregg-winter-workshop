@@ -7827,6 +7827,7 @@ mod tests {
         let sbf_so_path = std::env::var_os("DISPUTE58_SO").map(std::path::PathBuf::from);
         let boot_sbf_svm = |path: &std::path::Path| -> litesvm::LiteSVM {
             let mut svm = litesvm::LiteSVM::new();
+            crate::channel::install_full_ed25519_precompile(&mut svm);
             svm.add_program_from_file(court_id, path)
                 .unwrap_or_else(|e| panic!("load {}: {e}", path.display()));
             svm.airdrop(&challenger, 5_000_000_000).unwrap();

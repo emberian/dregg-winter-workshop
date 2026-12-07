@@ -76,9 +76,12 @@ pub use packed_pss::{
 pub use cluster::{
     ClusterError, ClusterGeometry, ClusterLog, ClusterSession, Delivery, Derive, HolderBehavior, JobSpec,
     KingBehavior, KingSchedule, NodeFault, OpenJob, RoundOutput, SignedAccusation, SignedContribution, SignedRoot,
-    SlashReceipt, VendorDiversity, specs_digest, verify_slash_sequence,
+    SlashReceipt, VendorDiversity, scrape_dealing_session_id, specs_digest, verify_slash_sequence,
 };
-pub use roster::{HolderRoster, RosterMember, SimulatedCommittee};
+pub use roster::{
+    HolderRoster, RosterMember, SignedScrapeShareCommitment, SimulatedCommittee, MAX_ONCHAIN_SCRAPE_WITNESS_LEN,
+    MAX_SCRAPE_COMMIT_POINTS, MAX_SCRAPE_TREE_DEPTH,
+};
 pub use cluster_layer::{
     AttnOutput, ClusterAttnWeights, ClusterEngine, ClusterFfnBandwidth, ClusterFfnWeights, ClusterGdnState,
     ClusterGdnWeights, ClusterKvCache, ClusterModelBandwidth, ClusterPreproc, DenseProj, FfnOutput, GdnOutput,

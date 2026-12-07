@@ -39,15 +39,24 @@ use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, SECRET_KEY_LEN, SIGNATURE
 use dregg_id::node::{EpochDirectory, ROLE_FOUNTAIN_HOLDER, ROLE_FOUNTAIN_KING};
 use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
 
-#[cfg(test)]
-use crate::packed_pss::m61_add;
 use crate::packed_pss::{
-    berlekamp_welch_decode_mod, lagrange_matrix_mod, m61_batch_inv, m61_sqrt, mod_dot, poly_eval_mod, DecodeError,
-    PssContext, M61,
+    berlekamp_welch_decode_mod, lagrange_matrix_mod, m61_add, m61_batch_inv, m61_sqrt, mod_dot, poly_eval_mod,
+    DecodeError, FountainRng, PssContext, M61,
 };
-use crate::roster::{HolderRoster, SimulatedCommittee};
+use crate::roster::{HolderRoster, SignedScrapeShareCommitment, SimulatedCommittee};
 
 const DOMAIN: &[u8] = b"DRG-SF-CLUSTER-v1";
+
+/// Domain-separated session id used by [`ClusterSession::deal_signed_scrape_sharing`] and
+/// [`ClusterSession::sign_king_evals_scrape`] so `DRGCFLT1/M61/PAYLOAD/v1` commitments never
+/// share a `(kind, epoch, session_id, round, operator)` slot with `open_round` messages.
+pub fn scrape_dealing_session_id(session_id: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(DOMAIN);
+    h.update(b"/scrape-dealing/v1");
+    h.update(session_id);
+    *h.finalize().as_bytes()
+}
 
 // =========================================================================================================
 // Geometry, vendor diversity, errors
@@ -437,6 +446,11 @@ pub enum SlashReceipt {
     },
     /// A King signed an accusation whose receipt does not verify.
     KingFalseAccusation { accusation: SignedAccusation },
+    /// A dealer or King signed a `DRGCFLT1/M61/PAYLOAD/v1` (`FOUNTAIN_SCRAPE_PARITY`) share
+    /// commitment whose evaluations violate the degree-`d` Reed-Solomon codeword mod `M61`.
+    ScrapeParityFault {
+        commitment: SignedScrapeShareCommitment,
+    },
 }
 
 impl SlashReceipt {
@@ -449,6 +463,7 @@ impl SlashReceipt {
             Self::HolderEquivocation { a, .. } => a.holder,
             Self::KingForgedRoot { root, .. } => root.king,
             Self::KingFalseAccusation { accusation } => accusation.king,
+            Self::ScrapeParityFault { commitment } => commitment.signer,
         }
     }
 
@@ -531,6 +546,26 @@ impl SlashReceipt {
                 accusation.verify(session_id, roster)
                     && !accusation.receipt.verify_with_depth(ctx, session_id, roster, e_budget, depth + 1)
             }
+            Self::ScrapeParityFault { commitment } => {
+                commitment.signer < ctx.n
+                    && (commitment.session_id == *session_id
+                        || commitment.session_id == scrape_dealing_session_id(session_id))
+                    && commitment.verify_signature(roster)
+                    && commitment.find_fault_subset().is_some()
+            }
+        }
+    }
+
+    /// Export a compact (`<= 600 B`), self-verifying `DRGCFLT1` (`FOUNTAIN_SCRAPE_PARITY`)
+    /// witness for on-chain `OPEN_ED448_FRAUD_SLASH` (`purpose::COMPUTATIONAL_FAULT`) when this
+    /// receipt is a [`Self::ScrapeParityFault`]. Returns `None` for other variants or honest codewords.
+    pub fn to_onchain_comp_fault_witness(
+        &self,
+        roster: &HolderRoster,
+    ) -> Option<(FraudStatement, Ed448Signature, Vec<u8>)> {
+        match self {
+            Self::ScrapeParityFault { commitment } => commitment.to_onchain_comp_fault_witness(roster),
+            _ => None,
         }
     }
 
@@ -561,6 +596,7 @@ impl SlashReceipt {
             }
             Self::KingForgedRoot { root, .. } => (root.statement(session_id, roster), root.sig, None),
             Self::KingFalseAccusation { accusation } => (accusation.statement(session_id, roster), accusation.sig, None),
+            Self::ScrapeParityFault { commitment } => (commitment.statement(roster), commitment.sig, None),
         };
         let stmt_a = stmt_a.ok_or_else(missing)?;
         roster.envelope(offender, stmt_a, sig_a, b, self.to_bytes()).ok_or_else(missing)
@@ -636,6 +672,23 @@ impl SlashReceipt {
                 out.extend_from_slice(&accusation.sig.0);
                 accusation.receipt.encode(out);
             }
+            Self::ScrapeParityFault { commitment } => {
+                out.push(5);
+                out.push(commitment.kind as u8);
+                out.extend_from_slice(&(commitment.signer as u64).to_le_bytes());
+                out.extend_from_slice(&commitment.session_id);
+                out.extend_from_slice(&commitment.round.to_le_bytes());
+                out.push(commitment.degree_d);
+                out.push(commitment.depth);
+                out.extend_from_slice(&commitment.specs_digest);
+                out.extend_from_slice(&(commitment.shares.len() as u32).to_le_bytes());
+                for &(x, y) in &commitment.shares {
+                    out.extend_from_slice(&x.to_le_bytes());
+                    out.extend_from_slice(&y.to_le_bytes());
+                }
+                out.extend_from_slice(&commitment.shares_root);
+                out.extend_from_slice(&commitment.sig.0);
+            }
         }
     }
 
@@ -680,6 +733,42 @@ impl SlashReceipt {
                 let receipt = Box::new(Self::decode(r, depth + 1)?);
                 Ok(Self::KingFalseAccusation {
                     accusation: SignedAccusation { king, receipt, sig },
+                })
+            }
+            5 => {
+                let kind_byte = r.u8()?;
+                let kind = match FraudKind::from_u8(kind_byte) {
+                    Ok(k @ (FraudKind::OffCodewordShare | FraudKind::ForgedKingRoot)) => k,
+                    _ => return Err(ClusterError::Evidence("invalid SCRAPE fraud kind".into())),
+                };
+                let signer = r.usize()?;
+                let session_id = r.arr32()?;
+                let round = r.u64()?;
+                let degree_d = r.u8()?;
+                let tree_depth = r.u8()?;
+                let specs_digest = r.arr32()?;
+                let n = r.count(16)?;
+                let mut shares = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let x = r.u64()?;
+                    let y = r.u64()?;
+                    shares.push((x, y));
+                }
+                let shares_root = r.arr32()?;
+                let sig = r.sig()?;
+                Ok(Self::ScrapeParityFault {
+                    commitment: SignedScrapeShareCommitment {
+                        kind,
+                        signer,
+                        session_id,
+                        round,
+                        degree_d,
+                        depth: tree_depth,
+                        specs_digest,
+                        shares,
+                        shares_root,
+                        sig,
+                    },
                 })
             }
             _ => Err(ClusterError::Evidence("unknown slash receipt tag".into())),
@@ -1556,6 +1645,199 @@ impl ClusterSession {
             round: 0,
             in_offline: false,
         })
+    }
+
+    /// Build an `M61` session bound directly to an externally registered [`EpochDirectory`],
+    /// [`HolderRoster`], and signing keys (e.g. operators registered on-chain via
+    /// `REGISTER_OPERATOR_NODE_ID`).
+    pub fn new_m61_with_committee(
+        geo: ClusterGeometry,
+        vendors: VendorDiversity,
+        session_id: [u8; 32],
+        keys: Vec<Ed448SigningKey>,
+        directory: EpochDirectory,
+        roster: HolderRoster,
+    ) -> Result<Self, ClusterError> {
+        geo.validate()?;
+        vendors.check(&geo)?;
+        if keys.len() != geo.n || roster.len() != geo.n {
+            return Err(ClusterError::Geometry(format!(
+                "committee size mismatch: keys={}, roster={}, N={}",
+                keys.len(),
+                roster.len(),
+                geo.n
+            )));
+        }
+        for (i, sk) in keys.iter().enumerate() {
+            let member = roster
+                .member(i)
+                .ok_or_else(|| ClusterError::Geometry("missing roster member".into()))?;
+            if member.pk != sk.verifying_key() {
+                return Err(ClusterError::Geometry(format!(
+                    "signing key {i} does not match roster public key"
+                )));
+            }
+        }
+        let ctx = PssContext::new_m61(geo.n, geo.l, geo.t);
+        Ok(Self {
+            ctx,
+            geo,
+            vendors,
+            faults: vec![NodeFault::default(); geo.n],
+            log: ClusterLog::default(),
+            offline_log: ClusterLog::default(),
+            session_id,
+            keys,
+            directory,
+            roster,
+            schedule: KingSchedule::new(&session_id, geo.n),
+            convicted: BTreeSet::new(),
+            round: 0,
+            in_offline: false,
+        })
+    }
+
+    /// Domain-separated session id used for `DRGCFLT1/M61/PAYLOAD/v1` SCRAPE share commitments.
+    pub fn dealing_session_id(&self) -> [u8; 32] {
+        scrape_dealing_session_id(&self.session_id)
+    }
+
+    /// Have committee holder `dealer` deal a packed Shamir sharing of `slots` at degree `degree_d`
+    /// and sign a `DRGCFLT1/M61/PAYLOAD/v1` (`OffCodewordShare`) commitment over `F_{M61}`.
+    ///
+    /// Respects `self.faults[dealer].holder`:
+    /// - `HolderBehavior::BadDealer`: deals an off-codeword degree-`(degree_d + 1)` sharing
+    ///   (guaranteed non-zero SCRAPE dual-parity syndrome, directly slashable on-chain!).
+    /// - `HolderBehavior::Lie { delta }`: corrupts share `0` by `+delta mod M61`.
+    /// - Honest dealers produce an exact degree-`<= degree_d` codeword (zero framing risk).
+    pub fn deal_signed_scrape_sharing(
+        &mut self,
+        dealer: usize,
+        slots: &[u64],
+        degree_d: usize,
+        depth: u8,
+        rng: &mut FountainRng,
+    ) -> Result<SignedScrapeShareCommitment, ClusterError> {
+        if dealer >= self.geo.n {
+            return Err(ClusterError::Usage("dealer out of range".into()));
+        }
+        if slots.len() != self.ctx.l {
+            return Err(ClusterError::Usage("slot count != ctx.l".into()));
+        }
+        if degree_d == 0 || degree_d > u8::MAX as usize || degree_d + 2 > self.ctx.n {
+            return Err(ClusterError::Usage("degree_d out of SCRAPE commitment bounds".into()));
+        }
+        let round = self.round;
+        self.round += 1;
+        let sid = self.dealing_session_id();
+        let mut sd_h = blake3::Hasher::new();
+        sd_h.update(DOMAIN);
+        sd_h.update(b"/scrape-dealing-specs/v1");
+        sd_h.update(&sid);
+        sd_h.update(&round.to_le_bytes());
+        sd_h.update(&(degree_d as u64).to_le_bytes());
+        let sd = *sd_h.finalize().as_bytes();
+
+        let mut ys = match self.faults[dealer].holder {
+            HolderBehavior::BadDealer => {
+                let mut v = self.ctx.share_deg(slots, degree_d, rng);
+                v[degree_d + 1] = m61_add(v[degree_d + 1], 1);
+                v
+            }
+            HolderBehavior::Lie { delta } => {
+                let mut v = self.ctx.share_deg(slots, degree_d, rng);
+                let d_mod = delta % M61;
+                v[0] = m61_add(v[0], if d_mod == 0 { 1 } else { d_mod });
+                v
+            }
+            _ => self.ctx.share_deg(slots, degree_d, rng),
+        };
+        for y in &mut ys {
+            *y %= M61;
+        }
+        let pts: Vec<(u64, u64)> = self
+            .ctx
+            .alphas
+            .iter()
+            .copied()
+            .zip(ys)
+            .collect();
+        SignedScrapeShareCommitment::sign(
+            FraudKind::OffCodewordShare,
+            dealer,
+            sid,
+            round,
+            degree_d as u8,
+            depth,
+            sd,
+            pts,
+            &self.roster,
+            &self.keys[dealer],
+        )
+        .ok_or_else(|| ClusterError::Usage("failed to sign SCRAPE dealing commitment".into()))
+    }
+
+    /// Have committee King `king` sign a `DRGCFLT1/M61/PAYLOAD/v1` (`ForgedKingRoot`) commitment
+    /// over degree-`degree_d` per-holder evaluations (`honest_evals.len() == self.ctx.n`).
+    /// Respects `self.faults[king].king == KingBehavior::Forge { delta }`.
+    pub fn sign_king_evals_scrape(
+        &mut self,
+        king: usize,
+        degree_d: usize,
+        depth: u8,
+        specs_digest: [u8; 32],
+        honest_evals: &[u64],
+    ) -> Result<SignedScrapeShareCommitment, ClusterError> {
+        if king >= self.geo.n || honest_evals.len() != self.ctx.n {
+            return Err(ClusterError::Usage("king or eval length out of range".into()));
+        }
+        if degree_d == 0 || degree_d > u8::MAX as usize || degree_d + 2 > self.ctx.n {
+            return Err(ClusterError::Usage("degree_d out of SCRAPE commitment bounds".into()));
+        }
+        let round = self.round;
+        self.round += 1;
+        let sid = self.dealing_session_id();
+        let mut ys: Vec<u64> = honest_evals.iter().map(|&v| v % M61).collect();
+        if let KingBehavior::Forge { delta } = self.faults[king].king {
+            let d_mod = delta % M61;
+            ys[0] = m61_add(ys[0], if d_mod == 0 { 1 } else { d_mod });
+        }
+        let pts: Vec<(u64, u64)> = self.ctx.alphas.iter().copied().zip(ys).collect();
+        SignedScrapeShareCommitment::sign(
+            FraudKind::ForgedKingRoot,
+            king,
+            sid,
+            round,
+            degree_d as u8,
+            depth,
+            specs_digest,
+            pts,
+            &self.roster,
+            &self.keys[king],
+        )
+        .ok_or_else(|| ClusterError::Usage("failed to sign King SCRAPE eval commitment".into()))
+    }
+
+    /// Verify a [`SignedScrapeShareCommitment`]. Returns `Ok(())` for a valid degree-`<= d`
+    /// codeword; on an authenticated off-codeword fault, convicts the signer, records
+    /// [`SlashReceipt::ScrapeParityFault`] in `self.log.slashes`, and returns `Err(receipt)`.
+    pub fn verify_scrape_commitment(
+        &mut self,
+        commitment: &SignedScrapeShareCommitment,
+    ) -> Result<(), SlashReceipt> {
+        let receipt = SlashReceipt::ScrapeParityFault {
+            commitment: commitment.clone(),
+        };
+        if receipt.verify(&self.ctx, &self.session_id, &self.roster, self.e_remaining()) {
+            let offender = commitment.signer;
+            self.convicted.insert(offender);
+            if let Err(pos) = self.log.rejected_dealers.binary_search(&offender) {
+                self.log.rejected_dealers.insert(pos, offender);
+            }
+            self.log.slashes.push(receipt.clone());
+            return Err(receipt);
+        }
+        Ok(())
     }
 
     /// Run `f` with every round, byte and conviction accounted to [`Self::offline_log`].
@@ -2498,5 +2780,58 @@ mod tests {
         let mut long = bytes.clone();
         long.push(0);
         assert!(SlashReceipt::from_bytes(&long).is_err());
+    }
+
+    #[test]
+    fn scrape_dealing_convicts_bad_dealer_and_exports_onchain_witness() {
+        let g = ClusterGeometry::with_slack(1, 2, 1, 0, 2);
+        let v = VendorDiversity::round_robin(g.n, g.n as u32, 1, 1);
+        let seeds = (0..g.n).map(|i| [(i + 1) as u8; SECRET_KEY_LEN]).collect();
+        let committee = SimulatedCommittee::derive(
+            5,
+            seeds,
+            |i| v.vendor_of[i],
+            ROLE_FOUNTAIN_HOLDER | ROLE_FOUNTAIN_KING,
+        )
+        .unwrap();
+        let mut s = ClusterSession::new_m61_with_committee(
+            g,
+            v,
+            [0x55; 32],
+            committee.keys,
+            committee.directory,
+            committee.roster,
+        )
+        .unwrap();
+        s.faults[0].holder = HolderBehavior::BadDealer;
+        let mut rng = FountainRng::new(0xBEEF);
+        let slots = vec![123u64, 456u64];
+
+        // Honest dealer 1 produces a degree-d codeword -> verify_scrape_commitment accepts, 0 witness.
+        let honest = s.deal_signed_scrape_sharing(1, &slots, g.d(), 3, &mut rng).unwrap();
+        assert!(honest.verify_codeword());
+        assert!(honest.to_onchain_comp_fault_witness(s.roster()).is_none());
+        assert!(s.verify_scrape_commitment(&honest).is_ok());
+
+        // BadDealer 0 produces an off-codeword commitment -> convicted with ScrapeParityFault
+        // whose wire bytes, FraudProofEnvelope, and DRGCFLT1 witness all verify.
+        let bad = s.deal_signed_scrape_sharing(0, &slots, g.d(), 3, &mut rng).unwrap();
+        assert!(!bad.verify_codeword());
+        let receipt = s.verify_scrape_commitment(&bad).unwrap_err();
+        assert_eq!(receipt.offender(), 0);
+        assert!(s.convicted().contains(&0));
+        assert!(receipt.verify(&s.ctx, s.session_id(), s.roster(), g.e));
+        let wire = receipt.to_bytes();
+        assert_eq!(SlashReceipt::from_bytes(&wire).unwrap(), receipt);
+        let env = receipt.to_fraud_envelope(s.session_id(), s.roster()).unwrap();
+        env.verify().unwrap();
+        assert_eq!(
+            SlashReceipt::from_fraud_envelope(&env, s.session_id(), s.roster()).unwrap(),
+            receipt
+        );
+        let (stmt, sig, wit) = receipt.to_onchain_comp_fault_witness(s.roster()).unwrap();
+        assert_eq!(stmt.kind, FraudKind::OffCodewordShare);
+        assert_eq!(&wit[..9], b"DRGCFLT1\x03");
+        assert!(s.roster().verify_member(0, ROLE_FOUNTAIN_HOLDER, &stmt, &sig));
     }
 }
