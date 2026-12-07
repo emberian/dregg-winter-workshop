@@ -14,11 +14,16 @@ qsag-asm = { path = "../qsag-asm", default-features = false }
 qsag-accel = { path = "../qsag-accel", default-features = false, features = ["alloc"] }
 qsag-addr = { path = "../qsag-addr" }
 qsag-policy = { path = "../qsag-policy" }
+dsig-binfield = { workspace = true, optional = true }
+dsig-field = { workspace = true, optional = true }
+dsig-slab = { workspace = true, optional = true }
 
 [dev-dependencies]
 qsag-agg = { path = "../qsag-agg", default-features = false, features = ["relation-test-utils"] }
 
 [features]
 std = ["qsag-agg/std", "qsag-asm/std", "qsag-core/std", "qsag-policy/std"]
+# Folded capability attenuation proofs (`cap_fold`) on the std-only `dsig-slab` prover.
+cap-fold = ["std", "dep:dsig-binfield", "dep:dsig-field", "dep:dsig-slab"]
 # In-memory one-time-slot store for tests; it forgets reservations on drop.
 volatile-slot-store = []
