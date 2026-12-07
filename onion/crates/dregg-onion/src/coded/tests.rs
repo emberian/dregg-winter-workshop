@@ -55,8 +55,8 @@ fn apply_fault(buf: &mut [u8], fault: Fault) {
     match fault {
         Fault::Drop => unreachable!("drops are handled by the router"),
         Fault::Junk => OsRng.fill_bytes(buf),
-        // Cell byte 5 starts the cell message; past the 24 B shard header lies the sealed body.
-        Fault::BitFlip => buf[5 + SHARD_HEADER_LEN + 7] ^= 0x10,
+        // Past the 24 B header-protected shard header lies the sealed shard body.
+        Fault::BitFlip => buf[SHARD_HEADER_LEN + 7] ^= 0x10,
     }
 }
 
@@ -608,4 +608,61 @@ fn shard_headers_do_not_link_circuits_of_one_stripe() {
     assert_eq!(opened.payload, payload);
     let wrong = derive_stripe_key(&[0x5Fu8; 32]);
     assert!(open_stripe(&wrong, StripeDirection::Forward, TICK, msgs.iter().map(Vec::as_slice)).is_err());
+}
+
+/// Every coded stripe cell must be padded to the full fixed `CellClass` width with no plaintext
+/// 5-byte cell length header, so colluding exit relays cannot infer payload length or link
+/// the `n` relay-disjoint circuits of a stripe by matching shard sizes or headers.
+#[test]
+fn coded_exit_cells_are_fixed_class_width_and_hide_payload_length_from_exits() {
+    let class = CellClass::Small4KiB;
+    let params = CodeParams::new(4, 2).unwrap();
+    let Net { relays, circuits } = net(params.n());
+    let worker_key = [0x7Bu8; 32];
+    let stripe_key = derive_stripe_key(&worker_key);
+    let conv = CodedMultiCircuitConveyor::new(circuits, params, class, worker_key).unwrap();
+
+    let short_payload = random_payload(17);
+    let long_payload = random_payload(11_000);
+
+    let pkts_short = conv.emit_tick(TICK, &short_payload).unwrap();
+    let pkts_long = conv.emit_tick(TICK + 1, &long_payload).unwrap();
+
+    let mut aead_rejects = 0;
+    let unwrap_all = |pkts: Vec<ForwardPacket>, rej: &mut usize| -> Vec<Vec<u8>> {
+        pkts.into_iter()
+            .enumerate()
+            .map(|(i, p)| route_forward(&relays[i], p, None, rej).unwrap())
+            .collect()
+    };
+    let cells_short = unwrap_all(pkts_short, &mut aead_rejects);
+    let cells_long = unwrap_all(pkts_long, &mut aead_rejects);
+    assert_eq!(aead_rejects, 0);
+
+    // Every exit cell has exact fixed `class.payload_bytes()` length, and none carries a shared
+    // plaintext `[1, len_le4]` cell header across the `n` circuits of a stripe.
+    for cells in [&cells_short, &cells_long] {
+        assert!(cells.iter().all(|c| c.len() == class.payload_bytes()));
+        let distinct_prefixes: BTreeSet<[u8; 5]> = cells
+            .iter()
+            .map(|c| c[..5].try_into().unwrap())
+            .collect();
+        assert!(
+            distinct_prefixes.len() > 1,
+            "exit cells of one stripe must not share a plaintext 5-byte cell framing prefix"
+        );
+    }
+
+    assert_eq!(
+        open_coded_cells(class, &stripe_key, TICK, &cells_short)
+            .unwrap()
+            .payload,
+        short_payload
+    );
+    assert_eq!(
+        open_coded_cells(class, &stripe_key, TICK + 1, &cells_long)
+            .unwrap()
+            .payload,
+        long_payload
+    );
 }

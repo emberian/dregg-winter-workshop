@@ -143,20 +143,17 @@ pub unsafe extern "C" fn wasm_sha512(data_ptr: *const u8, data_len: usize, out64
     slice::from_raw_parts_mut(out64, 64).copy_from_slice(&d);
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn wasm_merkle_root(
-    leaf32: *const u8,
-    mut idx: u64,
-    path_ptr: *const u8,
-    path_len: usize,
-    out32: *mut u8,
-) -> u64 {
-    let mut acc: Digest = slice::from_raw_parts(leaf32, 32).try_into().unwrap();
-    let path = if path_len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(path_ptr, path_len)
-    };
+/// Canonical checked Merkle root folding over `node_hash`: rejects non-32B-aligned paths,
+/// depths `> 64`, and non-canonical high index bits (`depth < 64 && (idx >> depth) != 0`).
+pub fn merkle_root_checked(leaf: Digest, mut idx: u64, path: &[u8]) -> Option<Digest> {
+    if path.len() % 32 != 0 {
+        return None;
+    }
+    let depth = path.len() / 32;
+    if depth > 64 || (depth < 64 && (idx >> depth) != 0) {
+        return None;
+    }
+    let mut acc = leaf;
     for sib in path.chunks_exact(32) {
         let s: &Digest = sib.try_into().unwrap();
         acc = if idx & 1 == 0 {
@@ -166,8 +163,46 @@ pub unsafe extern "C" fn wasm_merkle_root(
         };
         idx >>= 1;
     }
-    slice::from_raw_parts_mut(out32, 32).copy_from_slice(&acc);
-    idx
+    Some(acc)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_merkle_root(
+    leaf32: *const u8,
+    idx: u64,
+    path_ptr: *const u8,
+    path_len: usize,
+    out32: *mut u8,
+) -> u64 {
+    let out = slice::from_raw_parts_mut(out32, 32);
+    if path_len % 32 != 0 {
+        out.fill(0);
+        return u64::MAX;
+    }
+    let depth = path_len / 32;
+    if depth > 64 {
+        out.fill(0);
+        return u64::MAX;
+    }
+    if depth < 64 {
+        let leftover = idx >> depth;
+        if leftover != 0 {
+            out.fill(0);
+            return leftover;
+        }
+    }
+    let leaf: Digest = slice::from_raw_parts(leaf32, 32).try_into().unwrap();
+    let path = if path_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(path_ptr, path_len)
+    };
+    let Some(root) = merkle_root_checked(leaf, idx, path) else {
+        out.fill(0);
+        return u64::MAX;
+    };
+    out.copy_from_slice(&root);
+    0
 }
 
 #[no_mangle]
@@ -1251,4 +1286,84 @@ pub unsafe extern "C" fn wasm_zc_settle_mask(
     )
     .is_some();
     u32::from(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_merkle_root_rejects_leftover_index_bits_and_oversized_depth() {
+        let leaf = [0x11u8; 32];
+        let sib0 = [0x22u8; 32];
+        let sib1 = [0x33u8; 32];
+        let sib2 = [0x44u8; 32];
+        let mut path = Vec::with_capacity(96);
+        path.extend_from_slice(&sib0);
+        path.extend_from_slice(&sib1);
+        path.extend_from_slice(&sib2);
+
+        // Canonical depth=3, idx=5 (0b101 < 8) succeeds and matches manual folding.
+        let expected = node_hash(&sib2, &node_hash(&node_hash(&sib0, &leaf), &sib1));
+        let mut out = [0xAAu8; 32];
+        let rc = unsafe { wasm_merkle_root(leaf.as_ptr(), 5, path.as_ptr(), path.len(), out.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        assert_eq!(out, expected);
+        assert_eq!(merkle_root_checked(leaf, 5, &path), Some(expected));
+
+        // Non-canonical high bits aliasing idx=5 (idx = 5 | (1 << 3) = 13, and idx = 5 | (1 << 63)):
+        // MUST return non-zero AND zero `out` so the aliased root is never written!
+        for bad_idx in [5u64 | (1 << 3), 5u64 | (1 << 63), u64::MAX] {
+            let mut bad_out = [0xAAu8; 32];
+            let bad_rc = unsafe {
+                wasm_merkle_root(leaf.as_ptr(), bad_idx, path.as_ptr(), path.len(), bad_out.as_mut_ptr())
+            };
+            assert_ne!(bad_rc, 0, "leftover bits for bad_idx={bad_idx:#x} must be rejected");
+            assert_eq!(bad_out, [0u8; 32], "aliased root must not leak into out32");
+            assert_eq!(merkle_root_checked(leaf, bad_idx, &path), None);
+        }
+
+        // Depth 0: idx = 0 succeeds, idx = 1 rejected.
+        let mut d0_out = [0xAAu8; 32];
+        assert_eq!(
+            unsafe { wasm_merkle_root(leaf.as_ptr(), 0, core::ptr::null(), 0, d0_out.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(d0_out, leaf);
+        let mut d0_bad = [0xAAu8; 32];
+        assert_eq!(
+            unsafe { wasm_merkle_root(leaf.as_ptr(), 1, core::ptr::null(), 0, d0_bad.as_mut_ptr()) },
+            1
+        );
+        assert_eq!(d0_bad, [0u8; 32]);
+
+        // Depth 64 with u64::MAX succeeds (all 64 bits consumed), while depth 65 MUST fail closed.
+        let path64 = alloc::vec![0x55u8; 64 * 32];
+        let mut out64 = [0u8; 32];
+        assert_eq!(
+            unsafe {
+                wasm_merkle_root(leaf.as_ptr(), u64::MAX, path64.as_ptr(), path64.len(), out64.as_mut_ptr())
+            },
+            0
+        );
+        let path65 = alloc::vec![0x55u8; 65 * 32];
+        let mut out65 = [0xAAu8; 32];
+        assert_eq!(
+            unsafe { wasm_merkle_root(leaf.as_ptr(), 0, path65.as_ptr(), path65.len(), out65.as_mut_ptr()) },
+            u64::MAX
+        );
+        assert_eq!(out65, [0u8; 32]);
+        assert_eq!(merkle_root_checked(leaf, 0, &path65), None);
+
+        // Non-32B-aligned path length MUST fail closed.
+        let bad_path = [0x55u8; 33];
+        let mut out_mis = [0xAAu8; 32];
+        assert_eq!(
+            unsafe {
+                wasm_merkle_root(leaf.as_ptr(), 0, bad_path.as_ptr(), bad_path.len(), out_mis.as_mut_ptr())
+            },
+            u64::MAX
+        );
+        assert_eq!(out_mis, [0u8; 32]);
+    }
 }

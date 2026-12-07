@@ -157,7 +157,10 @@ fn dead_hung_and_byzantine_workers_never_stall_or_corrupt_the_result() {
             .expect("every emitted SlashCert must verify against its public strip");
         let env = rec
             .cert
-            .to_fraud_envelope(descs[&7].epoch, rec.cert.context, descs[&7].pq_root);
+            .to_accused_fraud_envelope()
+            .expect("accused response present");
+        assert_eq!(env.stmt_a.epoch, descs[&7].epoch);
+        assert_eq!(env.pq_root, descs[&7].pq_root);
         assert_eq!(env.stmt_a.kind, FraudKind::CorruptDropletStrip);
         env.verify()
             .expect("every emitted SlashCert must yield a valid DRGSLSH1 FraudProofEnvelope");
@@ -333,7 +336,10 @@ fn live_three_relay_onion_worker_pool_runs_spray_engine_and_blames_corrupt_worke
             .expect("SlashCert::verify_against_strip must convict corrupt worker 7");
         let env = rec
             .cert
-            .to_fraud_envelope(descs[&7].epoch, rec.cert.context, descs[&7].pq_root);
+            .to_accused_fraud_envelope()
+            .expect("accused response present");
+        assert_eq!(env.stmt_a.epoch, descs[&7].epoch);
+        assert_eq!(env.pq_root, descs[&7].pq_root);
         assert_eq!(env.stmt_a.kind, FraudKind::CorruptDropletStrip);
         env.verify()
             .expect("DRGSLSH1 FraudProofEnvelope over 3-relay onion must verify");
@@ -455,7 +461,8 @@ fn live_three_relay_onion_pool_survives_r1_active_tamper_and_convicts_corrupt_wo
             .verify_against_strip(rec.droplet_id, &rec.query, &rec.strip, &pinned_keys)
             .expect("SlashCert::verify_against_strip must pass under R_1 active tamper");
         rec.cert
-            .to_fraud_envelope(0, rec.cert.context, [0u8; 32])
+            .to_accused_fraud_envelope()
+            .expect("accused response present")
             .verify()
             .expect("DRGSLSH1 FraudProofEnvelope must pass under R_1 active tamper");
     }

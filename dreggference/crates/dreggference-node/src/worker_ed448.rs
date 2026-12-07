@@ -22,11 +22,25 @@
 //! signed receipt it commits to. Whether the committed column is actually wrong is decided by the
 //! column-dispute evidence that follows the receipt in `aux_evidence`, not by the envelope.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use dregg_id::node::OperatorId;
 use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
 use dreggference_wire::channel::{qauth_message, sha256, stream_attest_message, QAUTH_MESSAGE_LEN, STREAM_RECEIPT_DOMAIN};
 use thiserror::Error;
+
+/// Default bounded cache size for [`WorkerEd448Signer`] (`65_536` recent `(channel, seq)` slots).
+pub const DEFAULT_SIGNER_CACHE_CAPACITY: usize = 65_536;
+
+const JOURNAL_MAGIC: &[u8; 8] = b"DRGWSG01";
+const JOURNAL_HEADER_LEN: usize = 8 + PUBLIC_KEY_LEN + 8 + 32; // 105 B
+const JOURNAL_RECORD_PAYLOAD_LEN: usize = 32 + 8 + 8 + 32 + 32 + SIGNATURE_LEN; // 226 B
+const JOURNAL_TAG_LEN: usize = 16;
+const JOURNAL_RECORD_LEN: usize = JOURNAL_RECORD_PAYLOAD_LEN + JOURNAL_TAG_LEN; // 242 B
 
 /// Shared `QAUTH` body: `channel || seq || query_root || ksk_root || min_slot || fee`.
 const QAUTH_BODY_BYTES: usize = 32 + 8 + 32 + 32 + 8 + 8;
@@ -275,6 +289,10 @@ impl WorkerStreamReceipt {
     }
 
     /// The worker's slashable commitment signature over [`Self::commitment`].
+    ///
+    /// Production workers MUST sign through [`WorkerEd448Signer::sign_commitment`] instead of
+    /// calling this stateless helper directly, so retries on the same `(channel, seq)` remain
+    /// idempotent and never self-equivocate across changing `issued_slot` or `y_root`.
     pub fn sign_commitment(&self, worker_sk: &Ed448SigningKey, epoch: u64, pq_root: &[u8; 32]) -> Ed448Signature {
         self.commitment(epoch, pq_root).sign(worker_sk)
     }
@@ -324,6 +342,317 @@ pub fn verify_stream_column_envelope(
         return Err(WorkerReceiptError::NotAReceiptCommitment);
     }
     Ok((receipt, rest))
+}
+
+/// Errors returned by [`WorkerEd448Signer`] when guarding against self-equivocation.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum WorkerSignerError {
+    #[error("receipt worker key does not match this signer")]
+    WorkerKeyMismatch,
+    #[error("refusing to equivocate on (channel, seq={seq})")]
+    EquivocationRefused { channel: [u8; 32], seq: u64 },
+    #[error("slot (channel, seq={seq}) was already retired through seq {retired_through}")]
+    SlotRetired {
+        channel: [u8; 32],
+        seq: u64,
+        retired_through: u64,
+    },
+    #[error("signer cache capacity must be >= 1")]
+    ZeroCapacity,
+    #[error("commitment journal I/O error: {0}")]
+    Io(String),
+    #[error("corrupt or mismatched commitment journal")]
+    CorruptJournal,
+}
+
+/// Cached commitment record for one `(channel, seq)` slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignedCommitmentRecord {
+    pub issued_slot: u64,
+    pub y_root: [u8; 32],
+    pub payload_digest: [u8; 32],
+    pub signature: [u8; SIGNATURE_LEN],
+}
+
+fn journal_record_tag(payload: &[u8; JOURNAL_RECORD_PAYLOAD_LEN]) -> [u8; JOURNAL_TAG_LEN] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"DRGWSG01/rec");
+    h.update(payload);
+    let mut tag = [0u8; JOURNAL_TAG_LEN];
+    tag.copy_from_slice(&h.finalize().as_bytes()[..JOURNAL_TAG_LEN]);
+    tag
+}
+
+/// Bounded and optionally crash-persistent idempotent signing guard for worker
+/// `CorruptStreamColumn` (`DRGSLSH1`) commitments.
+///
+/// Tracks `(channel, seq) -> (issued_slot, y_root, payload_digest, signature)` so:
+/// - Identical retries for the same `(channel, seq)` return the cached `[u8; 114]` signature
+///   without re-signing.
+/// - Any retry whose `y_root`, `issued_slot`, or `payload_digest` differs from the previously
+///   signed commitment is refused (`Err(WorkerSignerError::EquivocationRefused)`), preventing
+///   retry-induced self-equivocation across Solana slot ticks or non-deterministic rebuilds.
+/// - When bounded memory capacity is reached, the lowest `seq` entry is evicted and its channel's
+///   `retired_through` watermark advances monotonically so evicted slots can never be re-signed.
+pub struct WorkerEd448Signer {
+    sk: Ed448SigningKey,
+    vk: Ed448VerifyingKey,
+    epoch: u64,
+    pq_root: [u8; 32],
+    max_entries: usize,
+    records: BTreeMap<([u8; 32], u64), SignedCommitmentRecord>,
+    evict_order: BTreeSet<(u64, [u8; 32])>,
+    retired_through: BTreeMap<[u8; 32], u64>,
+    journal: Option<File>,
+}
+
+impl WorkerEd448Signer {
+    /// Create an in-memory guarded signer with [`DEFAULT_SIGNER_CACHE_CAPACITY`].
+    pub fn new(sk: Ed448SigningKey, epoch: u64, pq_root: [u8; 32]) -> Self {
+        Self::with_capacity(sk, epoch, pq_root, DEFAULT_SIGNER_CACHE_CAPACITY)
+            .expect("default capacity > 0")
+    }
+
+    /// Create an in-memory guarded signer with explicit bounded cache capacity `max_entries >= 1`.
+    pub fn with_capacity(
+        sk: Ed448SigningKey,
+        epoch: u64,
+        pq_root: [u8; 32],
+        max_entries: usize,
+    ) -> Result<Self, WorkerSignerError> {
+        if max_entries == 0 {
+            return Err(WorkerSignerError::ZeroCapacity);
+        }
+        let vk = sk.verifying_key();
+        Ok(Self {
+            sk,
+            vk,
+            epoch,
+            pq_root,
+            max_entries,
+            records: BTreeMap::new(),
+            evict_order: BTreeSet::new(),
+            retired_through: BTreeMap::new(),
+            journal: None,
+        })
+    }
+
+    /// Open (or create) a crash-persistent append-only commitment journal at `path`, replaying all
+    /// previously signed `(channel, seq)` records before accepting new signing requests.
+    pub fn open_persistent(
+        sk: Ed448SigningKey,
+        epoch: u64,
+        pq_root: [u8; 32],
+        path: impl AsRef<Path>,
+        max_entries: usize,
+    ) -> Result<Self, WorkerSignerError> {
+        if max_entries == 0 {
+            return Err(WorkerSignerError::ZeroCapacity);
+        }
+        let vk = sk.verifying_key();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path.as_ref())
+            .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| WorkerSignerError::Io(e.to_string()))?
+            .len() as usize;
+
+        let mut signer = Self {
+            sk,
+            vk,
+            epoch,
+            pq_root,
+            max_entries,
+            records: BTreeMap::new(),
+            evict_order: BTreeSet::new(),
+            retired_through: BTreeMap::new(),
+            journal: None,
+        };
+
+        let mut expected_hdr = [0u8; JOURNAL_HEADER_LEN];
+        expected_hdr[..8].copy_from_slice(JOURNAL_MAGIC);
+        expected_hdr[8..8 + PUBLIC_KEY_LEN].copy_from_slice(vk.as_bytes());
+        expected_hdr[8 + PUBLIC_KEY_LEN..8 + PUBLIC_KEY_LEN + 8]
+            .copy_from_slice(&epoch.to_le_bytes());
+        expected_hdr[8 + PUBLIC_KEY_LEN + 8..].copy_from_slice(&pq_root);
+
+        if file_len == 0 {
+            file.write_all(&expected_hdr)
+                .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+            file.sync_data()
+                .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+        } else {
+            if file_len < JOURNAL_HEADER_LEN
+                || (file_len - JOURNAL_HEADER_LEN) % JOURNAL_RECORD_LEN != 0
+            {
+                return Err(WorkerSignerError::CorruptJournal);
+            }
+            let mut raw = Vec::with_capacity(file_len);
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+            file.read_to_end(&mut raw)
+                .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+            if raw[..JOURNAL_HEADER_LEN] != expected_hdr {
+                return Err(WorkerSignerError::CorruptJournal);
+            }
+            for chunk in raw[JOURNAL_HEADER_LEN..].chunks_exact(JOURNAL_RECORD_LEN) {
+                let payload: &[u8; JOURNAL_RECORD_PAYLOAD_LEN] =
+                    chunk[..JOURNAL_RECORD_PAYLOAD_LEN].try_into().unwrap();
+                let tag = &chunk[JOURNAL_RECORD_PAYLOAD_LEN..];
+                if tag != journal_record_tag(payload) {
+                    return Err(WorkerSignerError::CorruptJournal);
+                }
+                let channel: [u8; 32] = arr(payload, 0);
+                let seq = word(payload, 32);
+                let rec = SignedCommitmentRecord {
+                    issued_slot: word(payload, 40),
+                    y_root: arr(payload, 48),
+                    payload_digest: arr(payload, 80),
+                    signature: arr(payload, 112),
+                };
+                if let Some(prev) = signer.records.get(&(channel, seq)) {
+                    if *prev != rec {
+                        return Err(WorkerSignerError::CorruptJournal);
+                    }
+                    continue;
+                }
+                signer.insert_record(channel, seq, rec);
+            }
+            file.seek(SeekFrom::End(0))
+                .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+        }
+
+        signer.journal = Some(file);
+        Ok(signer)
+    }
+
+    pub fn verifying_key(&self) -> Ed448VerifyingKey {
+        self.vk
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn pq_root(&self) -> [u8; 32] {
+        self.pq_root
+    }
+
+    pub fn cached_record(&self, channel: &[u8; 32], seq: u64) -> Option<SignedCommitmentRecord> {
+        self.records.get(&(*channel, seq)).copied()
+    }
+
+    pub fn retired_through(&self, channel: &[u8; 32]) -> Option<u64> {
+        self.retired_through.get(channel).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    fn insert_record(&mut self, channel: [u8; 32], seq: u64, rec: SignedCommitmentRecord) {
+        self.records.insert((channel, seq), rec);
+        self.evict_order.insert((seq, channel));
+        while self.records.len() > self.max_entries {
+            if let Some((ev_seq, ev_channel)) = self.evict_order.pop_first() {
+                self.records.remove(&(ev_channel, ev_seq));
+                let entry = self.retired_through.entry(ev_channel).or_insert(0);
+                if ev_seq > *entry {
+                    *entry = ev_seq;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn append_journal(
+        &mut self,
+        channel: [u8; 32],
+        seq: u64,
+        rec: &SignedCommitmentRecord,
+    ) -> Result<(), WorkerSignerError> {
+        let Some(file) = self.journal.as_mut() else {
+            return Ok(());
+        };
+        let mut payload = [0u8; JOURNAL_RECORD_PAYLOAD_LEN];
+        payload[0..32].copy_from_slice(&channel);
+        payload[32..40].copy_from_slice(&seq.to_le_bytes());
+        payload[40..48].copy_from_slice(&rec.issued_slot.to_le_bytes());
+        payload[48..80].copy_from_slice(&rec.y_root);
+        payload[80..112].copy_from_slice(&rec.payload_digest);
+        payload[112..226].copy_from_slice(&rec.signature);
+        let tag = journal_record_tag(&payload);
+        let mut frame = [0u8; JOURNAL_RECORD_LEN];
+        frame[..JOURNAL_RECORD_PAYLOAD_LEN].copy_from_slice(&payload);
+        frame[JOURNAL_RECORD_PAYLOAD_LEN..].copy_from_slice(&tag);
+        file.write_all(&frame)
+            .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+        file.sync_data()
+            .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Sign (or return the idempotently cached) `CorruptStreamColumn` commitment for `receipt`.
+    ///
+    /// - If `(receipt.channel, receipt.seq)` was already signed with identical `(issued_slot,
+    ///   y_root, payload_digest)`, returns the cached signature.
+    /// - If `(receipt.channel, receipt.seq)` was previously signed with any differing field
+    ///   (`y_root`, `issued_slot`, or receipt digest), returns
+    ///   [`WorkerSignerError::EquivocationRefused`].
+    /// - If `receipt.seq` was already evicted into `retired_through[channel]`, returns
+    ///   [`WorkerSignerError::SlotRetired`].
+    pub fn sign_commitment(
+        &mut self,
+        receipt: &WorkerStreamReceipt,
+    ) -> Result<Ed448Signature, WorkerSignerError> {
+        if receipt.worker != self.vk {
+            return Err(WorkerSignerError::WorkerKeyMismatch);
+        }
+        let payload_digest = receipt.digest();
+        let key = (receipt.channel, receipt.seq);
+        if let Some(prev) = self.records.get(&key) {
+            if prev.issued_slot == receipt.issued_slot
+                && prev.y_root == receipt.y_root
+                && prev.payload_digest == payload_digest
+            {
+                return Ok(Ed448Signature(prev.signature));
+            }
+            return Err(WorkerSignerError::EquivocationRefused {
+                channel: receipt.channel,
+                seq: receipt.seq,
+            });
+        }
+        if let Some(&retired) = self.retired_through.get(&receipt.channel) {
+            if receipt.seq <= retired {
+                return Err(WorkerSignerError::SlotRetired {
+                    channel: receipt.channel,
+                    seq: receipt.seq,
+                    retired_through: retired,
+                });
+            }
+        }
+        let sig = receipt.commitment(self.epoch, &self.pq_root).sign(&self.sk);
+        let rec = SignedCommitmentRecord {
+            issued_slot: receipt.issued_slot,
+            y_root: receipt.y_root,
+            payload_digest,
+            signature: sig.0,
+        };
+        // Persist to disk BEFORE returning the signature so a crash cannot cause equivocation on restart.
+        self.append_journal(receipt.channel, receipt.seq, &rec)?;
+        self.insert_record(receipt.channel, receipt.seq, rec);
+        Ok(sig)
+    }
 }
 
 #[cfg(test)]
@@ -428,5 +757,91 @@ mod tests {
         let sig_b = other.sign_commitment(&worker, epoch, &pq_root);
         verify_equivocation(&worker.verifying_key(), &pq_root, &rc.commitment(epoch, &pq_root), &sig, &other.commitment(epoch, &pq_root), &sig_b)
             .unwrap();
+    }
+
+    #[test]
+    fn worker_ed448_signer_enforces_idempotence_refuses_equivocation_and_persists() {
+        let (_, worker, auth, rc) = fixture();
+        let (epoch, pq_root) = (4u64, [0x77; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("worker_commitments.log");
+
+        // 1. Fresh persistent signer signs once and returns identical signature on retry.
+        let sig1 = {
+            let mut signer =
+                WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 2)
+                    .unwrap();
+            let s1 = signer.sign_commitment(&rc).unwrap();
+            let s2 = signer.sign_commitment(&rc).unwrap();
+            assert_eq!(s1, s2, "idempotent retry must return cached signature");
+
+            // Mutating issued_slot (e.g. retry on next Solana slot) MUST be refused!
+            let mut next_slot_rc = rc;
+            next_slot_rc.issued_slot += 1;
+            let next_slot_rc = next_slot_rc.sign(&worker);
+            assert_eq!(
+                signer.sign_commitment(&next_slot_rc),
+                Err(WorkerSignerError::EquivocationRefused {
+                    channel: rc.channel,
+                    seq: rc.seq,
+                })
+            );
+
+            // Mutating y_root for the same (channel, seq) MUST be refused!
+            let mut diff_y_rc = rc;
+            diff_y_rc.y_root = [0x99; 32];
+            let diff_y_rc = diff_y_rc.sign(&worker);
+            assert_eq!(
+                signer.sign_commitment(&diff_y_rc),
+                Err(WorkerSignerError::EquivocationRefused {
+                    channel: rc.channel,
+                    seq: rc.seq,
+                })
+            );
+
+            // Wrong worker key on receipt MUST be refused!
+            let stranger = Ed448SigningKey::from_seed([0x88; 57]);
+            let foreign_rc = receipt(&stranger, &auth);
+            assert_eq!(
+                signer.sign_commitment(&foreign_rc),
+                Err(WorkerSignerError::WorkerKeyMismatch)
+            );
+            s1
+        };
+
+        // 2. Reopen journal after restart: seq=9 retry is still cached and mutations are still refused!
+        let mut reopened =
+            WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 2)
+                .unwrap();
+        assert_eq!(reopened.sign_commitment(&rc).unwrap(), sig1);
+        let mut mutated_after_restart = rc;
+        mutated_after_restart.issued_slot += 5;
+        let mutated_after_restart = mutated_after_restart.sign(&worker);
+        assert_eq!(
+            reopened.sign_commitment(&mutated_after_restart),
+            Err(WorkerSignerError::EquivocationRefused {
+                channel: rc.channel,
+                seq: rc.seq,
+            })
+        );
+
+        // 3. Bounded eviction (cap=2): signing seq=10 and seq=11 evicts seq=9 and advances
+        //    retired_through[channel] = 9, so seq=9 can NEVER be re-signed after eviction!
+        for next_seq in [10u64, 11u64] {
+            let mut r = rc;
+            r.seq = next_seq;
+            let r = r.sign(&worker);
+            reopened.sign_commitment(&r).unwrap();
+        }
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened.retired_through(&rc.channel), Some(9));
+        assert_eq!(
+            reopened.sign_commitment(&rc),
+            Err(WorkerSignerError::SlotRetired {
+                channel: rc.channel,
+                seq: 9,
+                retired_through: 9,
+            })
+        );
     }
 }

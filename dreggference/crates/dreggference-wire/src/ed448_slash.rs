@@ -52,6 +52,10 @@ pub const MAX_TX_CU: u32 = 1_400_000;
 pub const DEFAULT_STEP_UNITS: u16 = 56;
 /// Hard cap on a caller-chosen `STEP` budget.
 pub const MAX_STEP_UNITS: u16 = 64;
+/// Minimum anti-grief challenger bond (lamports, `0.05 SOL`) escrowed in `Ed448Job` on
+/// `OPEN_ED448_FRAUD_SLASH`. Returned to the challenger on `ACCEPTED`; forfeited to the accused
+/// operator on `REJECTED` so false-accusation bond-pinning griefs are strictly unprofitable.
+pub const MIN_CHALLENGER_SLASH_BOND: u64 = 50_000_000;
 
 /// Instruction opcodes (`22..=25`).
 pub mod ix {
@@ -197,7 +201,7 @@ impl OperatorNodeIdentity {
 /// Temporary resumable verification job (`[SEED_ED448_JOB, owner, digest]`, disc `DRGEDJB1`).
 ///
 /// Byte layout: `disc(8) | purpose(1) | state(1) | sig_index(1) | bump(1) | owner(32) |`
-/// `operator(32) | digest(32) | stmt_b(121) | sig_b(114) | cursor(ED448_VERIFY_CURSOR_LEN)`.
+/// `operator(32) | digest(32) | challenger_bond(8) | stmt_b(121) | sig_b(114) | cursor(ED448_VERIFY_CURSOR_LEN)`.
 /// The cursor is stepped in place inside the account data (no copy of the cursor state).
 pub mod job {
     use super::*;
@@ -209,7 +213,8 @@ pub mod job {
     pub const OWNER: usize = 12;
     pub const OPERATOR: usize = 44;
     pub const DIGEST: usize = 76;
-    pub const STMT_B: usize = 108;
+    pub const CHALLENGER_BOND: usize = 108;
+    pub const STMT_B: usize = 116;
     pub const SIG_B: usize = STMT_B + FraudStatement::WIRE_LEN;
     pub const CURSOR: usize = SIG_B + SIGNATURE_LEN;
     pub const LEN: usize = CURSOR + ED448_VERIFY_CURSOR_LEN;
@@ -228,6 +233,8 @@ pub struct Ed448Job {
     pub owner: [u8; 32],
     pub operator: [u8; 32],
     pub digest: [u8; 32],
+    /// Anti-grief challenger bond (lamports) held in this PDA (`0` for PoP jobs).
+    pub challenger_bond: u64,
 }
 
 impl Ed448Job {
@@ -243,6 +250,11 @@ impl Ed448Job {
             owner: [0; 32],
             operator: [0; 32],
             digest: [0; 32],
+            challenger_bond: u64::from_le_bytes(
+                src[job::CHALLENGER_BOND..job::CHALLENGER_BOND + 8]
+                    .try_into()
+                    .ok()?,
+            ),
         };
         if !matches!(
             h.purpose,
@@ -269,6 +281,8 @@ impl Ed448Job {
         dst[job::OWNER..job::OWNER + 32].copy_from_slice(&self.owner);
         dst[job::OPERATOR..job::OPERATOR + 32].copy_from_slice(&self.operator);
         dst[job::DIGEST..job::DIGEST + 32].copy_from_slice(&self.digest);
+        dst[job::CHALLENGER_BOND..job::CHALLENGER_BOND + 8]
+            .copy_from_slice(&self.challenger_bond.to_le_bytes());
         Some(())
     }
 }
@@ -827,22 +841,24 @@ fn verify_droplet_freivalds(stmt: &FraudStatement, body: &[u8]) -> bool {
 }
 
 /// Variant `2` (`DROPLET_SIGNED_RESPONSE`): verifies a `dragons-breath` `SignedResponse` /
-/// `SlashCert` directly against `stmt.payload_digest` (`query_context` via `SHAKE256` +
-/// `strip_digest` via `BLAKE3` + `response/v3` via `BLAKE3`) and convicts iff
+/// `SlashCert` directly against `stmt.session_id` (`BLAKE3("dragons-breath/column-fountain/session/v1"
+/// || context || strip_digest || worker_nonce)`) and `stmt.payload_digest` (`query_context` via
+/// `SHAKE256` + `strip_digest` via `BLAKE3` + `response/v3` via `BLAKE3`), convicting iff
 /// `values[bad_flat] != (query * strip)[bad_flat] mod M31`.
 #[cfg_attr(target_os = "solana", inline(never))]
 fn verify_droplet_signed_response(stmt: &FraudStatement, body: &[u8]) -> bool {
     if stmt.kind != FraudKind::CorruptDropletStrip
         || stmt.round_or_step >= u64::from(comp_fault::M31 - 1)
-        || body.len() < 18
+        || body.len() < 50
     {
         return false;
     }
     let query_id = u64::from_le_bytes(body[..8].try_into().unwrap());
-    let rows = u16::from_le_bytes([body[8], body[9]]) as usize;
-    let k = u16::from_le_bytes([body[10], body[11]]) as usize;
-    let cols = u16::from_le_bytes([body[12], body[13]]) as usize;
-    let bad_flat = u32::from_le_bytes([body[14], body[15], body[16], body[17]]) as usize;
+    let worker_nonce: &[u8; 32] = body[8..40].try_into().unwrap();
+    let rows = u16::from_le_bytes([body[40], body[41]]) as usize;
+    let k = u16::from_le_bytes([body[42], body[43]]) as usize;
+    let cols = u16::from_le_bytes([body[44], body[45]]) as usize;
+    let bad_flat = u32::from_le_bytes([body[46], body[47], body[48], body[49]]) as usize;
     if rows == 0 || k == 0 || cols == 0 {
         return false;
     }
@@ -858,7 +874,7 @@ fn verify_droplet_signed_response(stmt: &FraudStatement, body: &[u8]) -> bool {
     let Some(total_mat_bytes) = q_bytes_len.checked_add(s_bytes_len).and_then(|x| x.checked_add(v_bytes_len)) else {
         return false;
     };
-    let tail = &body[18..];
+    let tail = &body[50..];
     if tail.len() != total_mat_bytes {
         return false;
     }
@@ -891,6 +907,17 @@ fn verify_droplet_signed_response(stmt: &FraudStatement, body: &[u8]) -> bool {
     ]) else {
         return false;
     };
+    let Some(expected_session_id) = blake3_1chunk_parts(&[
+        b"dragons-breath/column-fountain/session/v1",
+        &context,
+        &strip_dig,
+        worker_nonce,
+    ]) else {
+        return false;
+    };
+    if expected_session_id != stmt.session_id {
+        return false;
+    }
     let task_le = (stmt.round_or_step as u32).to_le_bytes();
     let rows_u32 = (rows as u32).to_le_bytes();
     let cols_u32 = (cols as u32).to_le_bytes();
@@ -1216,6 +1243,7 @@ pub fn build_droplet_freivalds_statement_and_witness(
 #[allow(clippy::too_many_arguments)]
 pub fn encode_droplet_signed_response_witness(
     query_id: u64,
+    worker_nonce: &[u8; 32],
     rows: u16,
     k: u16,
     cols: u16,
@@ -1236,7 +1264,7 @@ pub fn encode_droplet_signed_response_witness(
         return None;
     }
     let total_words = query.len() + strip.len() + values.len();
-    let total_len = 9 + 18 + total_words * 4;
+    let total_len = 9 + 50 + total_words * 4;
     if total_len > MAX_COMP_FAULT_WITNESS_LEN {
         return None;
     }
@@ -1244,6 +1272,7 @@ pub fn encode_droplet_signed_response_witness(
     out.extend_from_slice(&COMP_FAULT_MAGIC);
     out.push(comp_fault::DROPLET_SIGNED_RESPONSE);
     out.extend_from_slice(&query_id.to_le_bytes());
+    out.extend_from_slice(worker_nonce);
     out.extend_from_slice(&rows.to_le_bytes());
     out.extend_from_slice(&k.to_le_bytes());
     out.extend_from_slice(&cols.to_le_bytes());
@@ -1498,6 +1527,7 @@ mod tests {
             owner: [8; 32],
             operator: [9; 32],
             digest: [10; 32],
+            challenger_bond: MIN_CHALLENGER_SLASH_BOND,
         };
         let mut jb = [0u8; ED448_JOB_LEN];
         h.write_header(&mut jb).unwrap();
@@ -1527,5 +1557,97 @@ mod tests {
         assert_eq!(OpenEd448FraudArgs::decode(&enc[1..]), Some(a));
         assert_eq!(OpenEd448FraudArgs::decode(&enc[2..]), None);
         assert_eq!(pop_message(&[1; 32], &[2; 32], &[3; 56]).len(), POP_MESSAGE_LEN);
+    }
+
+    #[test]
+    fn droplet_signed_response_binds_worker_nonce_and_session_id() {
+        let op = OperatorId([0x42; 32]);
+        let query_id = 77u64;
+        let worker_nonce = [0x3c; 32];
+        let (rows, k, cols) = (2usize, 4usize, 2usize);
+        let q = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let s = [9u32, 10, 11, 12, 13, 14, 15, 16];
+        let mut honest = [0u32; 4];
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut acc = 0u32;
+                for t in 0..k {
+                    acc = m31_add(acc, m31_mul(q[r * k + t], s[t * cols + c]));
+                }
+                honest[r * cols + c] = acc;
+            }
+        }
+        let mk_stmt = |vals: &[u32], nonce: &[u8; 32]| -> FraudStatement {
+            let mut q_le = alloc::vec::Vec::new();
+            q.iter().for_each(|v| q_le.extend_from_slice(&v.to_le_bytes()));
+            let mut s_le = alloc::vec::Vec::new();
+            s.iter().for_each(|v| s_le.extend_from_slice(&v.to_le_bytes()));
+            let mut v_le = alloc::vec::Vec::new();
+            vals.iter().for_each(|v| v_le.extend_from_slice(&v.to_le_bytes()));
+            let ctx = shake256_32_parts(&[
+                b"dragons-breath/column-fountain/context/v1",
+                &query_id.to_le_bytes(),
+                &(rows as u64).to_le_bytes(),
+                &(k as u64).to_le_bytes(),
+                &q_le,
+            ]);
+            let s_dig = blake3_1chunk_parts(&[
+                b"dragons-breath/column-fountain/strip/v1",
+                &(k as u64).to_le_bytes(),
+                &(cols as u64).to_le_bytes(),
+                &s_le,
+            ])
+            .unwrap();
+            let sid = blake3_1chunk_parts(&[
+                b"dragons-breath/column-fountain/session/v1",
+                &ctx,
+                &s_dig,
+                nonce,
+            ])
+            .unwrap();
+            let p_dig = blake3_1chunk_parts(&[
+                b"dragons-breath/column-fountain/response/v3",
+                &5u32.to_le_bytes(),
+                &ctx,
+                &s_dig,
+                &(rows as u32).to_le_bytes(),
+                &(cols as u32).to_le_bytes(),
+                &v_le,
+            ])
+            .unwrap();
+            FraudStatement {
+                kind: FraudKind::CorruptDropletStrip,
+                epoch: 2,
+                session_id: sid,
+                round_or_step: 5,
+                accused_operator: op,
+                payload_digest: p_dig,
+            }
+        };
+
+        let honest_stmt = mk_stmt(&honest, &worker_nonce);
+        let honest_wit = encode_droplet_signed_response_witness(
+            query_id, &worker_nonce, rows as u16, k as u16, cols as u16, 1, &q, &s, &honest,
+        )
+        .unwrap();
+        assert!(!verify_comp_fault_witness(&honest_stmt, &honest_wit));
+
+        let mut bad = honest;
+        bad[1] = m31_add(bad[1], 1);
+        let bad_stmt = mk_stmt(&bad, &worker_nonce);
+        let bad_wit = encode_droplet_signed_response_witness(
+            query_id, &worker_nonce, rows as u16, k as u16, cols as u16, 1, &q, &s, &bad,
+        )
+        .unwrap();
+        assert!(verify_comp_fault_witness(&bad_stmt, &bad_wit));
+
+        // Mutating worker_nonce breaks session_id binding and is rejected.
+        let mut wrong_nonce = worker_nonce;
+        wrong_nonce[0] ^= 1;
+        let bad_wit_wrong_nonce = encode_droplet_signed_response_witness(
+            query_id, &wrong_nonce, rows as u16, k as u16, cols as u16, 1, &q, &s, &bad,
+        )
+        .unwrap();
+        assert!(!verify_comp_fault_witness(&bad_stmt, &bad_wit_wrong_nonce));
     }
 }

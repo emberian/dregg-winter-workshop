@@ -418,10 +418,10 @@ pub fn resolve_ptj1_with(
     }
     let actual_u64 = dot_ptq1_column_mod_q5(row, &cache[ch.data_offset..]);
     let actual = actual_u64.to_le_bytes();
+    job[140] = 2;
     if actual == claimed_arr {
         job[141] = 2;
     } else {
-        job[140] = 2;
         job[141] = 3;
     }
     job[142..146].copy_from_slice(&t.to_le_bytes());
@@ -580,6 +580,23 @@ pub mod dispute58 {
     }
 
     /// SHA-256 domain separation tags (zero-padded to `leaves.len().next_power_of_two()`).
+    pub const DOM_OPEN_STMT: &[u8] = b"DRGD58OP1";
+    pub const OPEN_STMT_BODY_LEN: usize = 274;
+    pub const OPEN_STMT_MSG_LEN: usize = 9 + 32;
+    /// Byte offset of `worker: [u8; 32]` inside a standalone `OP_OPEN_DISPUTE` instruction's data:
+    /// `opcode(1) + has_b_star(1) + scale_mode(1) + scale_shift_s(1) + receipt_digest(32) = 36`.
+    pub const OPEN_IX_WORKER_OFFSET: u16 = 36;
+    /// Solana native `Ed25519SigVerify` precompile program ID (`Ed25519SigVerify111111111111111111111111111`).
+    pub const ED25519_PROGRAM_ID: [u8; 32] = [
+        3, 125, 70, 214, 124, 147, 251, 190, 18, 249, 66, 143, 131, 141, 64, 255, 5, 112, 116, 73,
+        39, 244, 138, 100, 252, 202, 112, 68, 128, 0, 0, 0,
+    ];
+    /// Compact `Ed25519SigVerify` ix length (`pk` cross-referenced from `OP_OPEN_DISPUTE` at offset 36):
+    /// `header(2) + offsets(14) + sig(64) + msg(41) = 121 B`.
+    pub const ED25519_OPEN_COMPACT_IX_LEN: usize = 2 + 14 + 64 + OPEN_STMT_MSG_LEN;
+    /// Self-contained `Ed25519SigVerify` ix length (`pk` inline):
+    /// `header(2) + offsets(14) + sig(64) + pk(32) + msg(41) = 153 B`.
+    pub const ED25519_OPEN_INLINE_IX_LEN: usize = 2 + 14 + 64 + 32 + OPEN_STMT_MSG_LEN;
     pub const DOM_HCOL_LEAF: &[u8] = b"DPW/HCOL/CHUNK/v1";
     pub const DOM_HCOL_NODE: &[u8] = b"DPW/HCOL/NODE/v1";
     pub const DOM_HMAT_LEAF: &[u8] = b"DPW/HMAT/COL/v1";
@@ -723,6 +740,226 @@ pub mod dispute58 {
         InvalidChunkIndex = 114,
         DeadlineNotExpired = 115,
         DeadlineExpired = 116,
+        MissingWorkerSignature = 117,
+    }
+
+    /// Encode the canonical `274 B` standalone `OP_OPEN_DISPUTE` statement body (`args[1..275]`)
+    /// binding `scale_mode`, `scale_shift_s`, `receipt_digest`, `worker`, all 6 roots, and all 4
+    /// dimensions (independent of which cell `(row_t, col_j)` the challenger later opens).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_statement_body(
+        scale_mode: ScaleMode,
+        scale_shift_s: i8,
+        receipt_digest: &[u8; 32],
+        worker: &[u8; 32],
+        w_matrix_root: &[u8; 32],
+        h_matrix_root: &[u8; 32],
+        query_root: &[u8; 32],
+        ksk_root: &[u8; 32],
+        y_root: &[u8; 32],
+        b_star_root: &[u8; 32],
+        m_rows: u32,
+        dim_k: u32,
+        dim_n: u32,
+        case_a_len: u32,
+    ) -> [u8; OPEN_STMT_BODY_LEN] {
+        let mut out = [0u8; OPEN_STMT_BODY_LEN];
+        out[0] = scale_mode as u8;
+        out[1] = scale_shift_s as u8;
+        out[2..34].copy_from_slice(receipt_digest);
+        out[34..66].copy_from_slice(worker);
+        out[66..98].copy_from_slice(w_matrix_root);
+        out[98..130].copy_from_slice(h_matrix_root);
+        out[130..162].copy_from_slice(query_root);
+        out[162..194].copy_from_slice(ksk_root);
+        out[194..226].copy_from_slice(y_root);
+        out[226..258].copy_from_slice(b_star_root);
+        out[258..262].copy_from_slice(&m_rows.to_le_bytes());
+        out[262..266].copy_from_slice(&dim_k.to_le_bytes());
+        out[266..270].copy_from_slice(&dim_n.to_le_bytes());
+        out[270..274].copy_from_slice(&case_a_len.to_le_bytes());
+        out
+    }
+
+    /// Canonical `41 B` worker-signed statement message for standalone `OP_OPEN_DISPUTE`:
+    /// `b"DRGD58OP1" || SHA-256(b"DRGD58OP1" || open_body[274 B])`.
+    pub fn open_statement_message(
+        h: Hashv,
+        open_body: &[u8; OPEN_STMT_BODY_LEN],
+    ) -> [u8; OPEN_STMT_MSG_LEN] {
+        let digest = h(&[DOM_OPEN_STMT, open_body]);
+        let mut msg = [0u8; OPEN_STMT_MSG_LEN];
+        msg[..9].copy_from_slice(DOM_OPEN_STMT);
+        msg[9..41].copy_from_slice(&digest);
+        msg
+    }
+
+    /// Check that an Ed25519 signature scalar `s` (little-endian 256-bit) is strictly `< L`.
+    pub fn ed25519_scalar_is_canonical(s: &[u8; 32]) -> bool {
+        const ORDER_L: [u64; 4] = [
+            0x5812_631a_5cf5_d3ed,
+            0x14de_f9de_a2f7_9cd6,
+            0x0000_0000_0000_0000,
+            0x1000_0000_0000_0000,
+        ];
+        let limbs = [
+            u64::from_le_bytes(s[0..8].try_into().unwrap()),
+            u64::from_le_bytes(s[8..16].try_into().unwrap()),
+            u64::from_le_bytes(s[16..24].try_into().unwrap()),
+            u64::from_le_bytes(s[24..32].try_into().unwrap()),
+        ];
+        for i in (0..4).rev() {
+            if limbs[i] < ORDER_L[i] {
+                return true;
+            }
+            if limbs[i] > ORDER_L[i] {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Check that a compressed Edwards25519 `y`-coordinate (low 255 bits) is strictly `< 2^255 - 19`.
+    pub fn ed25519_y_is_canonical(bytes: &[u8; 32]) -> bool {
+        const P_ED: [u64; 4] = [
+            0xffff_ffff_ffff_ffed,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0x7fff_ffff_ffff_ffff,
+        ];
+        let mut y = *bytes;
+        y[31] &= 0x7f;
+        let limbs = [
+            u64::from_le_bytes(y[0..8].try_into().unwrap()),
+            u64::from_le_bytes(y[8..16].try_into().unwrap()),
+            u64::from_le_bytes(y[16..24].try_into().unwrap()),
+            u64::from_le_bytes(y[24..32].try_into().unwrap()),
+        ];
+        for i in (0..4).rev() {
+            if limbs[i] < P_ED[i] {
+                return true;
+            }
+            if limbs[i] > P_ED[i] {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Encode the compact `121 B` `Ed25519SigVerify` instruction data that references `worker` in
+    /// the companion `OP_OPEN_DISPUTE` instruction at `open_ix_index` (byte offset `36`), keeping
+    /// worst-case `d_b = 15` standalone opens strictly under Solana's `1,232 B` legacy MTU.
+    pub fn encode_open_ed25519_compact_ix(
+        worker_sig: &[u8; 64],
+        msg: &[u8; OPEN_STMT_MSG_LEN],
+        open_ix_index: u16,
+    ) -> [u8; ED25519_OPEN_COMPACT_IX_LEN] {
+        let mut out = [0u8; ED25519_OPEN_COMPACT_IX_LEN];
+        out[0] = 1; // num_signatures
+        out[1] = 0; // padding
+        out[2..4].copy_from_slice(&16u16.to_le_bytes()); // signature_offset
+        out[4..6].copy_from_slice(&u16::MAX.to_le_bytes()); // signature_instruction_index (this ix)
+        out[6..8].copy_from_slice(&OPEN_IX_WORKER_OFFSET.to_le_bytes()); // public_key_offset
+        out[8..10].copy_from_slice(&open_ix_index.to_le_bytes()); // public_key_instruction_index
+        out[10..12].copy_from_slice(&80u16.to_le_bytes()); // message_data_offset (16 + 64)
+        out[12..14].copy_from_slice(&(OPEN_STMT_MSG_LEN as u16).to_le_bytes()); // message_data_size
+        out[14..16].copy_from_slice(&u16::MAX.to_le_bytes()); // message_instruction_index (this ix)
+        out[16..80].copy_from_slice(worker_sig);
+        out[80..121].copy_from_slice(msg);
+        out
+    }
+
+    /// Encode a self-contained `153 B` `Ed25519SigVerify` instruction data (inline pubkey + sig + msg).
+    pub fn encode_open_ed25519_inline_ix(
+        worker: &[u8; 32],
+        worker_sig: &[u8; 64],
+        msg: &[u8; OPEN_STMT_MSG_LEN],
+    ) -> [u8; ED25519_OPEN_INLINE_IX_LEN] {
+        let mut out = [0u8; ED25519_OPEN_INLINE_IX_LEN];
+        out[0] = 1;
+        out[1] = 0;
+        out[2..4].copy_from_slice(&16u16.to_le_bytes()); // signature_offset
+        out[4..6].copy_from_slice(&u16::MAX.to_le_bytes()); // signature_instruction_index
+        out[6..8].copy_from_slice(&80u16.to_le_bytes()); // public_key_offset (16 + 64)
+        out[8..10].copy_from_slice(&u16::MAX.to_le_bytes()); // public_key_instruction_index
+        out[10..12].copy_from_slice(&112u16.to_le_bytes()); // message_data_offset (16 + 64 + 32)
+        out[12..14].copy_from_slice(&(OPEN_STMT_MSG_LEN as u16).to_le_bytes()); // message_data_size
+        out[14..16].copy_from_slice(&u16::MAX.to_le_bytes()); // message_instruction_index
+        out[16..80].copy_from_slice(worker_sig);
+        out[80..112].copy_from_slice(worker);
+        out[112..153].copy_from_slice(msg);
+        out
+    }
+
+    /// Parse and validate a single-signature `Ed25519SigVerify` precompile instruction covering
+    /// `(expected_worker, expected_msg)`. Accepts either an inline worker pubkey (`pk_ix == u16::MAX`)
+    /// or a cross-instruction reference to `open_ix_index` at `OPEN_IX_WORKER_OFFSET` (`36`).
+    /// Enforces canonical scalar `s < L` and `check_point` on both `expected_worker` and `sig.R`.
+    /// Returns the 64-byte signature slice on success.
+    pub fn extract_open_ed25519_sig<'a>(
+        ed25519_ix_data: &'a [u8],
+        expected_worker: &[u8; 32],
+        expected_msg: &[u8; OPEN_STMT_MSG_LEN],
+        open_ix_index: u16,
+        check_point: fn(&[u8; 32]) -> bool,
+    ) -> Option<&'a [u8; 64]> {
+        if ed25519_ix_data.len() < 16 || ed25519_ix_data[0] != 1 || ed25519_ix_data[1] != 0 {
+            return None;
+        }
+        let field = |at: usize| u16::from_le_bytes([ed25519_ix_data[at], ed25519_ix_data[at + 1]]);
+        let sig_off = usize::from(field(2));
+        let sig_ix = field(4);
+        let pk_off = field(6);
+        let pk_ix = field(8);
+        let msg_off = usize::from(field(10));
+        let msg_len = usize::from(field(12));
+        let msg_ix = field(14);
+        if sig_ix != u16::MAX || msg_ix != u16::MAX || msg_len != OPEN_STMT_MSG_LEN {
+            return None;
+        }
+        let sig_slice = ed25519_ix_data.get(sig_off..sig_off + 64)?;
+        let msg_slice = ed25519_ix_data.get(msg_off..msg_off + OPEN_STMT_MSG_LEN)?;
+        if msg_slice != &expected_msg[..] {
+            return None;
+        }
+        let pk_ok = if pk_ix == u16::MAX {
+            let pk_at = usize::from(pk_off);
+            ed25519_ix_data.get(pk_at..pk_at + 32) == Some(&expected_worker[..])
+        } else {
+            pk_ix == open_ix_index && pk_off == OPEN_IX_WORKER_OFFSET
+        };
+        if !pk_ok {
+            return None;
+        }
+        let sig: &[u8; 64] = sig_slice.try_into().ok()?;
+        let r_pt: &[u8; 32] = sig[..32].try_into().ok()?;
+        let s_sc: &[u8; 32] = sig[32..64].try_into().ok()?;
+        if !ed25519_scalar_is_canonical(s_sc)
+            || !check_point(expected_worker)
+            || !check_point(r_pt)
+        {
+            return None;
+        }
+        Some(sig)
+    }
+
+    /// Zero-alloc predicate checking that `ed25519_ix_data` binds `(expected_worker, expected_msg)`.
+    #[inline]
+    pub fn ed25519_ix_verifies_open_statement_with(
+        ed25519_ix_data: &[u8],
+        expected_worker: &[u8; 32],
+        expected_msg: &[u8; OPEN_STMT_MSG_LEN],
+        open_ix_index: u16,
+        check_point: fn(&[u8; 32]) -> bool,
+    ) -> bool {
+        extract_open_ed25519_sig(
+            ed25519_ix_data,
+            expected_worker,
+            expected_msg,
+            open_ix_index,
+            check_point,
+        )
+        .is_some()
     }
 
     /// Exact zero-division reduction `x mod Q_STREAM` for any `x < 2^116` (`0` `udivti3` calls in SBFv3).
@@ -3197,6 +3434,167 @@ pub mod dispute58 {
             }
             // At K=17408, m=256: d_w=8, d_q=18 -> 978 B <= 984 B; at K=32640, m=256 -> 1010 B + 204 B plain tx = 1214 B <= 1232 B!
             assert!(resolve_case_b_ix + 204 <= 1232);
+        }
+
+        #[test]
+        fn ptj1_honest_exoneration_is_final_and_blocks_re_resolution() {
+            use crate::col_dispute::sha256_matrix::{
+                build_col_dispute_matrix_tree, col_dispute_matrix_node, col_dispute_output_leaf,
+                col_dispute_row_leaf, encode_bc_row_i40,
+            };
+            use crate::col_dispute::{
+                col_dispute_cache_size, dot_ptq1_column_mod_q5, ptq1_0_encode, resolve_ptj1_with,
+                COL_DISPUTE_CACHE_TAG, COL_DISPUTE_JOB_SIZE_EXT, COL_DISPUTE_JOB_TAG,
+                COL_GROUP_BYTES, PTQ1_BLOCK_BYTES, TILE,
+            };
+
+            let (k, n, m) = (256usize, 128usize, 2usize);
+            let groups = k / TILE;
+            let row_vals: Vec<i64> = (0..k).map(|i| (i as i64 % 7) - 3).collect();
+            let row_i40 = encode_bc_row_i40(&row_vals).unwrap();
+            let col_j = 5u32;
+            let row_t = 1u32;
+
+            // Build PTC1 column cache for col_j with 2 groups.
+            let mut cache = vec![0u8; col_dispute_cache_size(k)];
+            cache[0..4].copy_from_slice(&COL_DISPUTE_CACHE_TAG);
+            cache[4..36].copy_from_slice(&[0x77; 32]); // model root
+            cache[36..40].copy_from_slice(&(n as u32).to_le_bytes());
+            cache[40..44].copy_from_slice(&col_j.to_le_bytes());
+            cache[44] = groups as u8;
+            for g in 0..groups {
+                let mut trits = [0i8; TILE];
+                for (i, t) in trits.iter_mut().enumerate() {
+                    *t = ((i + g) % 3) as i8 - 1;
+                }
+                let blk = ptq1_0_encode(&trits, 1);
+                let at = 45 + g * COL_GROUP_BYTES;
+                cache[at..at + PTQ1_BLOCK_BYTES].copy_from_slice(&blk);
+                cache[at + PTQ1_BLOCK_BYTES] = 3; // scale = +3
+            }
+
+            let actual = dot_ptq1_column_mod_q5(&row_i40, &cache[45..]);
+
+            // Row Merkle tree (m = 2) and output Merkle tree (m * n = 256).
+            let row_leaves = vec![
+                col_dispute_row_leaf(0, &vec![0u8; 5 * k]),
+                col_dispute_row_leaf(1, &row_i40),
+            ];
+            let (row_root, row_path) = build_col_dispute_matrix_tree(&row_leaves, row_t as usize).unwrap();
+            let mut out_leaves = vec![[0u8; 32]; m * n];
+            let cell_idx = (row_t as usize) * n + (col_j as usize);
+            out_leaves[cell_idx] = col_dispute_output_leaf(row_t, col_j, actual);
+            let (out_root, out_path) = build_col_dispute_matrix_tree(&out_leaves, cell_idx).unwrap();
+
+            // Active PTJ1 job (status = 1).
+            let mut job = [0u8; COL_DISPUTE_JOB_SIZE_EXT];
+            job[0..4].copy_from_slice(&COL_DISPUTE_JOB_TAG);
+            job[4..36].copy_from_slice(&[0x77; 32]);
+            job[36..40].copy_from_slice(&(n as u32).to_le_bytes());
+            job[40..44].copy_from_slice(&(m as u32).to_le_bytes());
+            job[44..76].copy_from_slice(&row_root);
+            job[76..108].copy_from_slice(&[0x22; 32]);
+            job[108..140].copy_from_slice(&out_root);
+            job[140] = 1; // ACTIVE
+            job[141] = 0;
+            job[198..202].copy_from_slice(&(k as u32).to_le_bytes());
+
+            let mut witness = Vec::new();
+            witness.extend_from_slice(&row_i40);
+            witness.extend_from_slice(&actual.to_le_bytes());
+            for sib in &row_path {
+                witness.extend_from_slice(sib);
+            }
+            for sib in &out_path {
+                witness.extend_from_slice(sib);
+            }
+
+            resolve_ptj1_with(
+                &mut job,
+                &cache,
+                &witness,
+                row_t,
+                col_dispute_row_leaf,
+                |t, j, c| col_dispute_output_leaf(t, j, u64::from_le_bytes(*c)),
+                col_dispute_matrix_node,
+            )
+            .expect("honest PTJ1 job resolves");
+            assert_eq!(job[140], 2, "honest exoneration MUST mark PTJ1 status = 2 (RESOLVED)");
+            assert_eq!(job[141], 2, "honest exoneration MUST record verdict = 2");
+
+            // Negative check: any second resolution attempt on the exonerated job MUST fail closed
+            // and leave the resolved account bytes completely untouched!
+            let snapshot = job;
+            let err = resolve_ptj1_with(
+                &mut job,
+                &cache,
+                &witness,
+                row_t,
+                col_dispute_row_leaf,
+                |t, j, c| col_dispute_output_leaf(t, j, u64::from_le_bytes(*c)),
+                col_dispute_matrix_node,
+            );
+            assert_eq!(err, Err(0));
+            assert_eq!(job, snapshot);
+        }
+
+        #[test]
+        fn open_statement_ed25519_verifies_compact_and_inline_and_rejects_tamper() {
+            let worker = [0x11; 32];
+            let sig = {
+                let mut s = [0x22; 64];
+                s[63] = 0x01; // strictly < L
+                s
+            };
+            let body = open_statement_body(
+                ScaleMode::ColMaxNorm7Int,
+                0,
+                &[0xA1; 32],
+                &worker,
+                &[0xB2; 32],
+                &[0xC3; 32],
+                &[0xD4; 32],
+                &[0xE5; 32],
+                &[0xF6; 32],
+                &[0x07; 32],
+                4,
+                256,
+                128,
+                1024,
+            );
+            let msg = open_statement_message(sha256v, &body);
+            assert_eq!(&msg[..9], DOM_OPEN_STMT);
+
+            let check_pt = |b: &[u8; 32]| ed25519_y_is_canonical(b) && *b != [0u8; 32];
+
+            // Compact (cross-ix pubkey) and inline (self-contained pubkey) both verify.
+            let compact = encode_open_ed25519_compact_ix(&sig, &msg, 1);
+            assert_eq!(compact.len(), ED25519_OPEN_COMPACT_IX_LEN);
+            assert!(ed25519_ix_verifies_open_statement_with(&compact, &worker, &msg, 1, check_pt));
+            let inline = encode_open_ed25519_inline_ix(&worker, &sig, &msg);
+            assert_eq!(inline.len(), ED25519_OPEN_INLINE_IX_LEN);
+            assert!(ed25519_ix_verifies_open_statement_with(&inline, &worker, &msg, 1, check_pt));
+
+            // Tampering y_root or scale_mode changes open_statement_message -> rejected!
+            let mut bad_y_body = body;
+            bad_y_body[194] ^= 1;
+            let bad_y_msg = open_statement_message(sha256v, &bad_y_body);
+            assert!(!ed25519_ix_verifies_open_statement_with(&compact, &worker, &bad_y_msg, 1, check_pt));
+
+            let mut bad_scale_body = body;
+            bad_scale_body[0] = ScaleMode::F16Scaled as u8;
+            let bad_scale_msg = open_statement_message(sha256v, &bad_scale_body);
+            assert!(!ed25519_ix_verifies_open_statement_with(&compact, &worker, &bad_scale_msg, 1, check_pt));
+
+            // Wrong open_ix_index on compact, wrong worker on inline, non-canonical scalar -> rejected!
+            assert!(!ed25519_ix_verifies_open_statement_with(&compact, &worker, &msg, 2, check_pt));
+            let mut other_worker = worker;
+            other_worker[0] ^= 1;
+            assert!(!ed25519_ix_verifies_open_statement_with(&inline, &other_worker, &msg, 1, check_pt));
+            let mut bad_scalar_sig = sig;
+            bad_scalar_sig[63] = 0xFF;
+            let bad_scalar_ix = encode_open_ed25519_compact_ix(&bad_scalar_sig, &msg, 1);
+            assert!(!ed25519_ix_verifies_open_statement_with(&bad_scalar_ix, &worker, &msg, 1, check_pt));
         }
     }
 }

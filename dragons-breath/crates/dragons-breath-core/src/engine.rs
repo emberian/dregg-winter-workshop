@@ -154,28 +154,28 @@ enum Fleet {
 }
 
 impl StripDevice for Fleet {
-    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<crate::column_fountain::SignedResponse> {
+    fn answer(&mut self, task: u32, query_id: u64, query: &Mat) -> Option<crate::column_fountain::SignedResponse> {
         match self {
-            Fleet::Sim(f) => f.answer(task, context, query),
-            Fleet::Remote(f) => f.answer(task, context, query),
+            Fleet::Sim(f) => f.answer(task, query_id, query),
+            Fleet::Remote(f) => f.answer(task, query_id, query),
         }
     }
     fn answer_subset(
         &mut self,
         tasks: &[u32],
-        context: [u8; 32],
+        query_id: u64,
         query: &Mat,
         quorum: usize,
     ) -> Vec<crate::column_fountain::SignedResponse> {
         match self {
-            Fleet::Sim(f) => f.answer_subset(tasks, context, query, quorum),
-            Fleet::Remote(f) => f.answer_subset(tasks, context, query, quorum),
+            Fleet::Sim(f) => f.answer_subset(tasks, query_id, query, quorum),
+            Fleet::Remote(f) => f.answer_subset(tasks, query_id, query, quorum),
         }
     }
-    fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<crate::column_fountain::SignedResponse> {
+    fn answer_all(&mut self, n: u32, query_id: u64, query: &Mat, quorum: usize) -> Vec<crate::column_fountain::SignedResponse> {
         match self {
-            Fleet::Sim(f) => f.answer_all(n, context, query, quorum),
-            Fleet::Remote(f) => f.answer_all(n, context, query, quorum),
+            Fleet::Sim(f) => f.answer_all(n, query_id, query, quorum),
+            Fleet::Remote(f) => f.answer_all(n, query_id, query, quorum),
         }
     }
 }

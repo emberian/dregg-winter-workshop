@@ -88,6 +88,21 @@ impl Ed448Signature {
         out.copy_from_slice(slice);
         Ok(Self(out))
     }
+
+    /// Strictly validate canonical Ed448 signature encoding without executing the full scalar
+    /// multiplication: checks `S < L` (with zero top byte) AND decompresses `R` through the
+    /// degree-4 isogeny `psi`, rejecting `y >= p`, non-zero unused bits, `x == 0 && sign == 1`,
+    /// off-curve encodings, and 4-torsion small-order points.
+    #[cfg_attr(target_os = "solana", inline(never))]
+    pub fn validate_canonical_encoding(&self) -> Result<(), IdError> {
+        let mut s_bytes = [0u8; 57];
+        s_bytes.copy_from_slice(&self.0[57..114]);
+        Scalar::from_canonical_57(&s_bytes).ok_or(IdError::NonCanonicalScalar)?;
+        let mut r_bytes = [0u8; 57];
+        r_bytes.copy_from_slice(&self.0[..57]);
+        let mut pt = TwistedPoint::IDENTITY;
+        decode_strict_twisted(&r_bytes, &mut pt)
+    }
 }
 
 /// Compute `[s]B` on untwisted Ed448 using the 4-isogeny `psi_hat((s * 4^-1 mod L) * psi(B))`.

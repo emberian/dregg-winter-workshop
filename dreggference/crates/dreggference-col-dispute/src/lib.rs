@@ -9,15 +9,17 @@
 use hfhss_wire::col_dispute::dispute58::{
     apply_challenger_pick_chunk, apply_claim_timeout, apply_open_b_star, apply_resolve_case_a_step,
     apply_resolve_case_b_step, apply_select_case, apply_worker_open_y, apply_worker_post_coarse,
-    apply_worker_post_fine, check_state_magic, init_dispute_state, off, op, validate_open_params,
-    verify_b_star_opening,
-    Dispute58Error, Dispute58Status, OpenDisputeParams, ScaleMode, CHALLENGER_BOND_LAMPORTS,
-    DISPUTE58_CLOSED_MAGIC, DISPUTE58_STATE_LEN, DISPUTE58_TOMBSTONE_LEN, SEED_DISPUTE58,
+    apply_worker_post_fine, check_state_magic, ed25519_ix_verifies_open_statement_with,
+    ed25519_y_is_canonical, init_dispute_state, off, op, open_statement_message,
+    validate_open_params, verify_b_star_opening, Dispute58Error, Dispute58Status,
+    OpenDisputeParams, ScaleMode, CHALLENGER_BOND_LAMPORTS, DISPUTE58_CLOSED_MAGIC,
+    DISPUTE58_STATE_LEN, DISPUTE58_TOMBSTONE_LEN, ED25519_PROGRAM_ID, OPEN_STMT_BODY_LEN,
+    SEED_DISPUTE58,
 };
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
-    sysvars::{clock::Clock, rent::Rent, Sysvar},
+    sysvars::{clock::Clock, instructions::Instructions, rent::Rent, Sysvar},
     AccountView, Address, ProgramResult, Resize,
 };
 use pinocchio_system::instructions::{CreateAccountAllowPrefund, Transfer};
@@ -29,6 +31,76 @@ pinocchio::no_allocator!();
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     hashv(parts).to_bytes()
+}
+
+/// Canonical, decompressible Edwards25519 point outside the small-order subgroup (`0 B` heap).
+#[cfg(target_os = "solana")]
+#[inline(never)]
+fn strict_ed25519_point(bytes: &[u8; 32]) -> bool {
+    if !ed25519_y_is_canonical(bytes) {
+        return false;
+    }
+    let mut cofactor = [0u8; 32];
+    cofactor[0] = 8;
+    let mut product = [0u8; 32];
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let rc = unsafe {
+        pinocchio::syscalls::sol_curve_group_op(
+            0, // CURVE25519_EDWARDS
+            2, // MUL
+            cofactor.as_ptr(),
+            bytes.as_ptr(),
+            product.as_mut_ptr(),
+        )
+    };
+    rc == 0 && product != identity
+}
+
+#[cfg(not(target_os = "solana"))]
+fn strict_ed25519_point(bytes: &[u8; 32]) -> bool {
+    ed25519_y_is_canonical(bytes) && *bytes != [0u8; 32]
+}
+
+/// Verify via `sysvar::instructions` that the immediately preceding instruction is an
+/// `Ed25519SigVerify` precompile carrying `worker`'s valid signature over the canonical
+/// standalone `OP_OPEN_DISPUTE` statement `b"DRGD58OP1" || SHA-256(b"DRGD58OP1" || args[1..275])`.
+#[inline(never)]
+fn require_standalone_open_sig(
+    program_id: &Address,
+    sysvar: &AccountView,
+    worker: &[u8; 32],
+    args: &[u8],
+) -> ProgramResult {
+    let instructions = Instructions::try_from(sysvar)?;
+    let current = instructions.load_current_index();
+    let cur_ix = instructions.load_instruction_at(usize::from(current))?;
+    let cur_data = cur_ix.get_instruction_data();
+    if cur_ix.get_program_id() != program_id
+        || cur_data.first() != Some(&op::OPEN_DISPUTE)
+        || cur_data.get(1..276) != Some(&args[..275])
+    {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let previous = current
+        .checked_sub(1)
+        .ok_or(ProgramError::MissingRequiredSignature)?;
+    let precompile = instructions.load_instruction_at(usize::from(previous))?;
+    if precompile.get_program_id().as_array() != &ED25519_PROGRAM_ID {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let open_body: &[u8; OPEN_STMT_BODY_LEN] = args[1..275].try_into().unwrap();
+    let expected_msg = open_statement_message(sha256, open_body);
+    if !ed25519_ix_verifies_open_statement_with(
+        precompile.get_instruction_data(),
+        worker,
+        &expected_msg,
+        current,
+        strict_ed25519_point,
+    ) {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    Ok(())
 }
 
 #[inline]
@@ -120,6 +192,7 @@ fn handle_open(
     challenger: &AccountView,
     pda: &mut AccountView,
     system_prog: &AccountView,
+    instructions_sysvar: Option<&AccountView>,
     source_program: Option<&[u8; 32]>,
     source_record: [u8; 32],
     require_b_star: bool,
@@ -150,6 +223,13 @@ fn handle_open(
     let worker = r_32(args, 35);
     if challenger.address().as_array() == &worker {
         return Err(ProgramError::InvalidAccountData);
+    }
+    // Standalone opens (`source_program.is_none()`) have no calling program verifying the worker's
+    // signed receipt or model registry `scale_mode`, so require a worker-signed `DRGD58OP1`
+    // statement via `Ed25519SigVerify` precompile introspection BEFORE touching System CPI.
+    if source_program.is_none() {
+        let sysvar = instructions_sysvar.ok_or(ProgramError::NotEnoughAccountKeys)?;
+        require_standalone_open_sig(program_id, sysvar, &worker, args)?;
     }
     let w_matrix_root = r_32(args, 67);
     let h_matrix_root = r_32(args, 99);
@@ -395,10 +475,20 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
 
     match opcode {
         op::OPEN_DISPUTE => {
-            let [challenger, pda, system_prog] = accounts else {
+            let [challenger, pda, system_prog, instructions_sysvar] = accounts else {
                 return Err(ProgramError::NotEnoughAccountKeys);
             };
-            handle_open(id, challenger, pda, system_prog, None, [0u8; 32], true, args)
+            handle_open(
+                id,
+                challenger,
+                pda,
+                system_prog,
+                Some(instructions_sysvar),
+                None,
+                [0u8; 32],
+                true,
+                args,
+            )
         }
         op::OPEN_FROM_PROGRAM => {
             let [challenger, pda, source_rec, system_prog] = accounts else {
@@ -440,6 +530,7 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
                 challenger,
                 pda,
                 system_prog,
+                None,
                 Some(&src_owner_pk),
                 src_pk,
                 false,

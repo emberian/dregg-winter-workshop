@@ -31,7 +31,10 @@ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dragons_breath_core::column_fountain::{strip_digest, ColumnFountain, SignedResponse};
+use dragons_breath_core::column_fountain::{
+    query_context, strip_digest, ColumnFountain, SignedFreivaldsCommitment, SignedResponse,
+    MAX_DROPLET_FREIVALDS_STRIP_LEN,
+};
 use dragons_breath_core::field::{fadd, Mat, Xof};
 use dragons_breath_core::grid::{FleetProvider, StripDevice};
 use dregg_id::ed448::{
@@ -47,11 +50,12 @@ use dregg_id::transport::{
 };
 use dregg_id::x448::X448Secret;
 use dregg_onion::conveyor::{
-    pack_cover_cell, pack_data_cell, seal_reply_cell, unpack_cell, unpack_reply_cell, CellClass,
-    CohortSize, ConveyorFaults, LiveTcpConveyor, TcpConveyorClient,
+    pack_e2e_cover_cell, pack_e2e_data_cell, seal_reply_cell, unpack_e2e_cell, unpack_reply_cell,
+    CellClass, CohortSize, ConveyorFaults, LiveTcpConveyor, TcpConveyorClient,
 };
 use dregg_onion::hornet::{
-    ClientCircuit, ForwardPacket, RelayNode, SurbEnvelope, SurbState, SURB_ENVELOPE_LEN,
+    derive_worker_session_key_dh, generate_worker_keypair, ClientCircuit, ForwardPacket, RelayNode,
+    SurbEnvelope, SurbState, SURB_ENVELOPE_LEN,
 };
 
 use crate::wire::{map_id_error, BufferedTcpStream, Channel, Sealer};
@@ -186,6 +190,34 @@ fn put_mat(out: &mut Vec<u8>, m: &Mat) {
     }
 }
 
+/// Per-worker monotonic nonce source (`24 B` OS CSPRNG boot salt `|| 8 B` atomic sequence counter),
+/// shared across all connections of a worker process so no two responses can ever share a `session_id`.
+#[derive(Clone)]
+struct WorkerNonceSource {
+    boot_salt: [u8; 24],
+    seq: Arc<AtomicU64>,
+}
+
+impl WorkerNonceSource {
+    fn new() -> io::Result<Self> {
+        let raw = os_random_32()?;
+        let mut boot_salt = [0u8; 24];
+        boot_salt.copy_from_slice(&raw[..24]);
+        Ok(Self {
+            boot_salt,
+            seq: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    fn next_nonce(&self) -> [u8; 32] {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let mut out = [0u8; 32];
+        out[..24].copy_from_slice(&self.boot_salt);
+        out[24..].copy_from_slice(&n.to_le_bytes());
+        out
+    }
+}
+
 fn encode_answer(a: &SignedResponse) -> Vec<u8> {
     let mut out = Vec::with_capacity(a.bytes());
     out.extend_from_slice(&a.task.to_le_bytes());
@@ -201,6 +233,16 @@ fn encode_answer(a: &SignedResponse) -> Vec<u8> {
     out.extend_from_slice(&a.epoch.to_le_bytes());
     out.extend_from_slice(&a.session_id);
     out.extend_from_slice(&a.pq_root);
+    out.extend_from_slice(&a.worker_nonce);
+    match &a.freivalds {
+        None => out.push(0u8),
+        Some(fc) => {
+            out.push(1u8);
+            out.extend_from_slice(&fc.session_id);
+            out.extend_from_slice(&fc.spark_hint_eval.to_le_bytes());
+            out.extend_from_slice(&fc.signature);
+        }
+    }
     out
 }
 
@@ -225,6 +267,21 @@ fn decode_answer(payload: &[u8]) -> io::Result<SignedResponse> {
     let epoch = r.u64()?;
     let session_id = r.arr::<32>()?;
     let pq_root = r.arr::<32>()?;
+    let worker_nonce = r.arr::<32>()?;
+    let freivalds = match r.u8()? {
+        0 => None,
+        1 => {
+            let f_sid = r.arr::<32>()?;
+            let spark_hint_eval = r.u32()?;
+            let f_sig = r.arr::<SIGNATURE_LEN>()?;
+            Some(SignedFreivaldsCommitment {
+                session_id: f_sid,
+                spark_hint_eval,
+                signature: f_sig,
+            })
+        }
+        _ => return Err(bad("invalid freivalds commitment tag in answer")),
+    };
     Ok(SignedResponse {
         task,
         context,
@@ -237,6 +294,8 @@ fn decode_answer(payload: &[u8]) -> io::Result<SignedResponse> {
         epoch,
         session_id,
         pq_root,
+        worker_nonce,
+        freivalds,
     })
 }
 
@@ -252,8 +311,10 @@ pub struct WorkerConfig {
     pub descriptor: NodeDescriptor,
     /// Probability of staying silent on a query.
     pub drop_prob: f64,
-    /// Probability of signing a corrupted answer.
+    /// Probability of signing a corrupted answer matrix.
     pub corrupt_prob: f64,
+    /// Probability of signing a corrupted `DROPLET_FREIVALDS` `spark_hint_eval` (for adversarial tests).
+    pub corrupt_freivalds_prob: f64,
     /// Sleep before every answer.
     pub delay: Duration,
 }
@@ -266,6 +327,7 @@ impl Clone for WorkerConfig {
             descriptor: self.descriptor,
             drop_prob: self.drop_prob,
             corrupt_prob: self.corrupt_prob,
+            corrupt_freivalds_prob: self.corrupt_freivalds_prob,
             delay: self.delay,
         }
     }
@@ -278,6 +340,7 @@ impl fmt::Debug for WorkerConfig {
             .field("operator_id", &self.descriptor.operator_id)
             .field("drop_prob", &self.drop_prob)
             .field("corrupt_prob", &self.corrupt_prob)
+            .field("corrupt_freivalds_prob", &self.corrupt_freivalds_prob)
             .field("delay", &self.delay)
             .finish()
     }
@@ -313,6 +376,7 @@ impl WorkerConfig {
             descriptor,
             drop_prob: 0.0,
             corrupt_prob: 0.0,
+            corrupt_freivalds_prob: 0.0,
             delay: Duration::ZERO,
         }
     }
@@ -330,6 +394,7 @@ impl WorkerConfig {
             descriptor,
             drop_prob: 0.0,
             corrupt_prob: 0.0,
+            corrupt_freivalds_prob: 0.0,
             delay: Duration::ZERO,
         }
     }
@@ -351,6 +416,7 @@ fn serve_conn(
     s: TcpStream,
     cfg: WorkerConfig,
     strips: Strips,
+    nonces: WorkerNonceSource,
     conn_id: u64,
     policy: ServerClientPolicy,
 ) -> io::Result<()> {
@@ -418,8 +484,10 @@ fn serve_conn(
             }
             QUERY => {
                 let key = r.u64()?;
-                let context = r.arr::<32>()?;
+                let query_id = r.u64()?;
                 let q = r.mat()?;
+                // Worker-derived context over the exact `q` we will multiply (never client-chosen).
+                let context = query_context(query_id, &q);
                 let entry = strips.lock().unwrap().get(&key).cloned();
                 let reply_err = |c: &mut AuthenticatedChannel<TcpStream>, msg: &str| {
                     let mut p = context.to_vec();
@@ -446,14 +514,35 @@ fn serve_conn(
                         *v = fadd(*v, rng.m31_nonzero());
                     }
                 }
-                let signed = SignedResponse::sign_for_epoch(
+                let worker_nonce = nonces.next_nonce();
+                let freivalds_override = if cfg.corrupt_freivalds_prob > 0.0
+                    && answer.d.len() <= MAX_DROPLET_FREIVALDS_STRIP_LEN
+                    && rng.unit_f64() < cfg.corrupt_freivalds_prob
+                {
+                    let honest = SignedFreivaldsCommitment::sign_strip(
+                        cfg.task,
+                        context,
+                        digest,
+                        worker_nonce,
+                        &answer.d,
+                        cfg.descriptor.epoch,
+                        cfg.descriptor.pq_root,
+                        None,
+                        &cfg.key,
+                    );
+                    honest.map(|h| fadd(h.spark_hint_eval, rng.m31_nonzero()))
+                } else {
+                    None
+                };
+                let signed = SignedResponse::sign_for_epoch_with_freivalds_override(
                     cfg.task,
                     context,
                     digest,
                     &answer,
                     cfg.descriptor.epoch,
-                    context,
+                    worker_nonce,
                     cfg.descriptor.pq_root,
+                    freivalds_override,
                     &cfg.key,
                 );
                 chan.send_frame(ANSWER, &encode_answer(&signed))
@@ -470,11 +559,13 @@ fn serve_inner(
     policy: ServerClientPolicy,
 ) -> io::Result<()> {
     let strips: Strips = Arc::new(Mutex::new(BTreeMap::new()));
+    let nonces = WorkerNonceSource::new()?;
     for (conn_id, conn) in listener.incoming().enumerate() {
         let s = conn?;
-        let (cfg, strips, policy) = (cfg.clone(), strips.clone(), policy.clone());
+        let (cfg, strips, nonces, policy) =
+            (cfg.clone(), strips.clone(), nonces.clone(), policy.clone());
         std::thread::spawn(move || {
-            let _ = serve_conn(s, cfg, strips, conn_id as u64, policy);
+            let _ = serve_conn(s, cfg, strips, nonces, conn_id as u64, policy);
         });
     }
     Ok(())
@@ -914,24 +1005,25 @@ impl TcpStripPool {
         Ok(())
     }
 
-    /// Dispatch a heterogeneous batch of `(task, weight_key, context, query)` requests concurrently
+    /// Dispatch a heterogeneous batch of `(task, weight_key, query_id, query)` requests concurrently
     /// over `DRGNET01` worker connections (used by [`OnionWorkerPool::over_tcp_pool`] behind `R_3`).
     fn query_requests(
         &self,
-        reqs: &[(u32, u64, [u8; 32], Mat)],
+        reqs: &[(u32, u64, u64, Mat)],
         quorum: usize,
     ) -> BTreeMap<(u32, [u8; 32]), SignedResponse> {
         let mut pending: BTreeSet<(u32, [u8; 32])> = BTreeSet::new();
         let mut queried_tasks: Vec<u32> = Vec::with_capacity(reqs.len());
-        for (task, wkey, context, query) in reqs {
+        for (task, wkey, query_id, query) in reqs {
             if (*task as usize) >= self.len() {
                 continue;
             }
+            let expected_ctx = query_context(*query_id, query);
             let mut payload = wkey.to_le_bytes().to_vec();
-            payload.extend_from_slice(context);
+            payload.extend_from_slice(&query_id.to_le_bytes());
             put_mat(&mut payload, query);
             if self.send(*task, QUERY, &payload) {
-                pending.insert((*task, *context));
+                pending.insert((*task, expected_ctx));
                 queried_tasks.push(*task);
             }
         }
@@ -1002,9 +1094,10 @@ impl TcpStripPool {
 
     /// Send one query to `tasks` at once and collect answers until all have replied or died, the
     /// deadline passes, or `quorum` answers are in and the grace period has run out.
-    fn fan_out(&self, tasks: &[u32], context: [u8; 32], query: &Mat, quorum: usize) -> Vec<SignedResponse> {
+    fn fan_out(&self, tasks: &[u32], query_id: u64, query: &Mat, quorum: usize) -> Vec<SignedResponse> {
+        let context = query_context(query_id, query);
         let mut payload = self.key.to_le_bytes().to_vec();
-        payload.extend_from_slice(&context);
+        payload.extend_from_slice(&query_id.to_le_bytes());
         put_mat(&mut payload, query);
         let mut pending: BTreeSet<u32> = tasks.iter().copied().filter(|&t| self.send(t, QUERY, &payload)).collect();
         let opts = &self.inner.opts;
@@ -1072,27 +1165,27 @@ impl TcpStripPool {
 }
 
 impl StripDevice for TcpStripPool {
-    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
+    fn answer(&mut self, task: u32, query_id: u64, query: &Mat) -> Option<SignedResponse> {
         if task as usize >= self.len() {
             return None;
         }
-        self.fan_out(&[task], context, query, 1).pop()
+        self.fan_out(&[task], query_id, query, 1).pop()
     }
 
     fn answer_subset(
         &mut self,
         tasks: &[u32],
-        context: [u8; 32],
+        query_id: u64,
         query: &Mat,
         quorum: usize,
     ) -> Vec<SignedResponse> {
         let valid: Vec<u32> = tasks.iter().copied().filter(|&t| (t as usize) < self.len()).collect();
-        self.fan_out(&valid, context, query, quorum)
+        self.fan_out(&valid, query_id, query, quorum)
     }
 
-    fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<SignedResponse> {
+    fn answer_all(&mut self, n: u32, query_id: u64, query: &Mat, quorum: usize) -> Vec<SignedResponse> {
         let tasks: Vec<u32> = (0..n.min(self.len() as u32)).collect();
-        self.fan_out(&tasks, context, query, quorum)
+        self.fan_out(&tasks, query_id, query, quorum)
     }
 }
 
@@ -1216,16 +1309,16 @@ fn encode_onion_query_body(
     task: u32,
     weight_key: u64,
     quorum: u32,
-    context: &[u8; 32],
+    query_id: u64,
     query: &Mat,
 ) -> Vec<u8> {
-    let mut body = Vec::with_capacity(SURB_ENVELOPE_LEN + 1 + 4 + 8 + 4 + 32 + 8 + 4 * query.d.len());
+    let mut body = Vec::with_capacity(SURB_ENVELOPE_LEN + 1 + 4 + 8 + 4 + 8 + 8 + 4 * query.d.len());
     body.extend_from_slice(&surb.to_bytes());
     body.push(ONION_QUERY);
     body.extend_from_slice(&task.to_le_bytes());
     body.extend_from_slice(&weight_key.to_le_bytes());
     body.extend_from_slice(&quorum.to_le_bytes());
-    body.extend_from_slice(context);
+    body.extend_from_slice(&query_id.to_le_bytes());
     put_mat(&mut body, query);
     body
 }
@@ -1235,12 +1328,12 @@ struct DecodedOnionQuery {
     task: u32,
     weight_key: u64,
     quorum: u32,
-    context: [u8; 32],
+    query_id: u64,
     query: Mat,
 }
 
 fn decode_onion_query_body(msg: &[u8]) -> io::Result<DecodedOnionQuery> {
-    if msg.len() < SURB_ENVELOPE_LEN + 1 + 4 + 8 + 4 + 32 {
+    if msg.len() < SURB_ENVELOPE_LEN + 1 + 4 + 8 + 4 + 8 {
         return Err(bad("short onion query cell"));
     }
     let surb = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN])
@@ -1253,9 +1346,9 @@ fn decode_onion_query_body(msg: &[u8]) -> io::Result<DecodedOnionQuery> {
     let task = r.u32()?;
     let weight_key = r.u64()?;
     let quorum = r.u32()?;
-    let context = r.arr::<32>()?;
+    let query_id = r.u64()?;
     let query = r.mat()?;
-    Ok(DecodedOnionQuery { surb, task, weight_key, quorum, context, query })
+    Ok(DecodedOnionQuery { surb, task, weight_key, quorum, query_id, query })
 }
 
 impl OnionWorkerPool {
@@ -1270,10 +1363,24 @@ impl OnionWorkerPool {
         }
         let relays = [RelayNode::new(101), RelayNode::new(102), RelayNode::new(103)];
         let worker_router_id = 9001u32;
+        let (worker_sk, worker_pk) = generate_worker_keypair();
+        let (client_sk, client_pk) = generate_worker_keypair();
+        let client_worker_key =
+            derive_worker_session_key_dh(&client_sk, &worker_pk, worker_router_id)
+                .map_err(|e| format!("HORNET E2E worker DH failed: {e}"))?;
+        let worker_key = derive_worker_session_key_dh(&worker_sk, &client_pk, worker_router_id)
+            .map_err(|e| format!("HORNET E2E worker DH failed: {e}"))?;
         let circuits: Vec<ClientCircuit> = (0..cfg.batch_size)
             .map(|_| {
-                ClientCircuit::setup(&relays, worker_router_id, cfg.cohort_id, cfg.t_start, cfg.t_end)
-                    .map_err(|e| format!("HORNET 3-hop setup failed: {e}"))
+                ClientCircuit::setup_with_worker_key(
+                    &relays,
+                    worker_router_id,
+                    cfg.cohort_id,
+                    cfg.t_start,
+                    cfg.t_end,
+                    client_worker_key,
+                )
+                .map_err(|e| format!("HORNET 3-hop setup failed: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -1298,11 +1405,16 @@ impl OnionWorkerPool {
                 let mut dispatch = Vec::new();
                 let mut min_quorum = usize::MAX;
                 for cell in cells {
-                    let Ok(Some(msg)) = unpack_cell(class, &cell) else { continue };
+                    let Ok(Some(msg)) =
+                        unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell)
+                    else {
+                        continue;
+                    };
                     let Ok(req) = decode_onion_query_body(&msg) else { continue };
+                    let expected_ctx = query_context(req.query_id, &req.query);
                     min_quorum = min_quorum.min(req.quorum as usize);
-                    dispatch.push((req.task, req.weight_key, req.context, req.query));
-                    parsed.push((req.task, req.context, req.surb));
+                    dispatch.push((req.task, req.weight_key, req.query_id, req.query));
+                    parsed.push((req.task, expected_ctx, req.surb));
                 }
                 if dispatch.is_empty() {
                     return Vec::new();
@@ -1376,21 +1488,43 @@ impl OnionWorkerPool {
             .collect();
         let known_faulty: BTreeSet<u32> = ordered
             .iter()
-            .filter(|w| w.corrupt_prob > 0.0 || w.drop_prob > 0.0 || !w.delay.is_zero())
+            .filter(|w| {
+                w.corrupt_prob > 0.0
+                    || w.corrupt_freivalds_prob > 0.0
+                    || w.drop_prob > 0.0
+                    || !w.delay.is_zero()
+            })
             .map(|w| w.task)
             .collect();
 
         let relays = [RelayNode::new(201), RelayNode::new(202), RelayNode::new(203)];
         let worker_router_id = 9002u32;
+        let (worker_sk, worker_pk) = generate_worker_keypair();
+        let (client_sk, client_pk) = generate_worker_keypair();
+        let client_worker_key =
+            derive_worker_session_key_dh(&client_sk, &worker_pk, worker_router_id)
+                .map_err(|e| format!("HORNET E2E worker DH failed: {e}"))?;
+        let worker_key = derive_worker_session_key_dh(&worker_sk, &client_pk, worker_router_id)
+            .map_err(|e| format!("HORNET E2E worker DH failed: {e}"))?;
         let circuits: Vec<ClientCircuit> = (0..cfg.batch_size)
             .map(|_| {
-                ClientCircuit::setup(&relays, worker_router_id, cfg.cohort_id, cfg.t_start, cfg.t_end)
-                    .map_err(|e| format!("HORNET 3-hop setup failed: {e}"))
+                ClientCircuit::setup_with_worker_key(
+                    &relays,
+                    worker_router_id,
+                    cfg.cohort_id,
+                    cfg.t_start,
+                    cfg.t_end,
+                    client_worker_key,
+                )
+                .map_err(|e| format!("HORNET 3-hop setup failed: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
         let strips: MultiWorkerStrips = Arc::new(Mutex::new(BTreeMap::new()));
         let exit_strips = strips.clone();
+        let worker_nonces: Vec<WorkerNonceSource> = (0..ordered.len())
+            .map(|_| WorkerNonceSource::new().map_err(|e| format!("worker CSPRNG nonce init: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
         let rngs: Mutex<Vec<Xof>> = Mutex::new(
             ordered
                 .iter()
@@ -1412,7 +1546,11 @@ impl OnionWorkerPool {
             move |tick_id, cells| {
                 let mut replies = Vec::new();
                 for cell in cells {
-                    let Ok(Some(msg)) = unpack_cell(class, &cell) else { continue };
+                    let Ok(Some(msg)) =
+                        unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell)
+                    else {
+                        continue;
+                    };
                     let Ok(req) = decode_onion_query_body(&msg) else { continue };
                     let Some(wcfg) = ordered.get(req.task as usize) else { continue };
                     let entry = exit_strips.lock().unwrap().get(&(req.task, req.weight_key)).cloned();
@@ -1420,13 +1558,17 @@ impl OnionWorkerPool {
                     if req.query.c != strip.r {
                         continue;
                     }
-                    let (drop_it, corrupt_it, delta_seed) = {
+                    // Worker-derived context over the exact `req.query` we multiply.
+                    let context = query_context(req.query_id, &req.query);
+                    let (drop_it, corrupt_it, corrupt_f, delta_seed) = {
                         let mut guard = rngs.lock().unwrap();
                         let rng = &mut guard[req.task as usize];
                         let d = rng.unit_f64() < wcfg.drop_prob;
                         let c = rng.unit_f64() < wcfg.corrupt_prob;
+                        let cf = wcfg.corrupt_freivalds_prob > 0.0
+                            && rng.unit_f64() < wcfg.corrupt_freivalds_prob;
                         let s = rng.m31_nonzero();
-                        (d, c, s)
+                        (d, c, cf, s)
                     };
                     if drop_it {
                         continue;
@@ -1438,21 +1580,41 @@ impl OnionWorkerPool {
                     if corrupt_it {
                         let mut crng = Xof::new(&[
                             b"onion-worker/corrupt",
-                            &req.context,
+                            &context,
                             &delta_seed.to_le_bytes(),
                         ]);
                         for v in answer.d.iter_mut() {
                             *v = fadd(*v, crng.m31_nonzero());
                         }
                     }
-                    let signed = SignedResponse::sign_for_epoch(
+                    let worker_nonce = worker_nonces[req.task as usize].next_nonce();
+                    let freivalds_override = if corrupt_f
+                        && answer.d.len() <= MAX_DROPLET_FREIVALDS_STRIP_LEN
+                    {
+                        let honest = SignedFreivaldsCommitment::sign_strip(
+                            wcfg.task,
+                            context,
+                            digest,
+                            worker_nonce,
+                            &answer.d,
+                            wcfg.descriptor.epoch,
+                            wcfg.descriptor.pq_root,
+                            None,
+                            &wcfg.key,
+                        );
+                        honest.map(|h| fadd(h.spark_hint_eval, delta_seed))
+                    } else {
+                        None
+                    };
+                    let signed = SignedResponse::sign_for_epoch_with_freivalds_override(
                         wcfg.task,
-                        req.context,
+                        context,
                         digest,
                         &answer,
                         wcfg.descriptor.epoch,
-                        req.context,
+                        worker_nonce,
                         wcfg.descriptor.pq_root,
+                        freivalds_override,
                         &wcfg.key,
                     );
                     let mut body = Vec::with_capacity(1 + signed.bytes());
@@ -1527,10 +1689,11 @@ impl OnionWorkerPool {
     fn fan_out_onion(
         &self,
         tasks: &[u32],
-        context: [u8; 32],
+        query_id: u64,
         query: &Mat,
         quorum: usize,
     ) -> Vec<SignedResponse> {
+        let context = query_context(query_id, query);
         let class = self.inner.cfg.class;
         let batch_size = self.inner.cfg.batch_size;
         let valid: Vec<u32> = tasks
@@ -1570,10 +1733,16 @@ impl OnionWorkerPool {
                     task,
                     self.key,
                     quorum as u32,
-                    &context,
+                    query_id,
                     query,
                 );
-                let Ok(cell) = pack_data_cell(class, &body) else {
+                let Ok(cell) = pack_e2e_data_cell(
+                    circuit.worker_key(),
+                    tick_id,
+                    self.inner.cfg.cohort_id,
+                    class,
+                    &body,
+                ) else {
                     return Vec::new();
                 };
                 frames.push(circuit.build_forward(tick_id, &cell));
@@ -1583,7 +1752,14 @@ impl OnionWorkerPool {
             let cover_slots = batch_size.saturating_sub(chunk.len());
             for slot in chunk.len()..batch_size {
                 let circuit = &self.inner.circuits[slot];
-                let cover = pack_cover_cell(class);
+                let Ok(cover) = pack_e2e_cover_cell(
+                    circuit.worker_key(),
+                    tick_id,
+                    self.inner.cfg.cohort_id,
+                    class,
+                ) else {
+                    return Vec::new();
+                };
                 frames.push(circuit.build_forward(tick_id, &cover));
             }
 
@@ -1643,26 +1819,26 @@ impl OnionWorkerPool {
 }
 
 impl StripDevice for OnionWorkerPool {
-    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
+    fn answer(&mut self, task: u32, query_id: u64, query: &Mat) -> Option<SignedResponse> {
         if (task as usize) >= self.len() {
             return None;
         }
-        self.fan_out_onion(&[task], context, query, 1).pop()
+        self.fan_out_onion(&[task], query_id, query, 1).pop()
     }
 
     fn answer_subset(
         &mut self,
         tasks: &[u32],
-        context: [u8; 32],
+        query_id: u64,
         query: &Mat,
         quorum: usize,
     ) -> Vec<SignedResponse> {
-        self.fan_out_onion(tasks, context, query, quorum)
+        self.fan_out_onion(tasks, query_id, query, quorum)
     }
 
-    fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<SignedResponse> {
+    fn answer_all(&mut self, n: u32, query_id: u64, query: &Mat, quorum: usize) -> Vec<SignedResponse> {
         let tasks: Vec<u32> = (0..n.min(self.len() as u32)).collect();
-        self.fan_out_onion(&tasks, context, query, quorum)
+        self.fan_out_onion(&tasks, query_id, query, quorum)
     }
 }
 
@@ -1933,16 +2109,17 @@ mod tests {
         assert_eq!(k2, ERROR, "overwrite of existing key with different strip must return ERROR");
         assert!(String::from_utf8_lossy(&p2[32..]).contains("already bound"));
 
-        // Client 1 queries `key = 42`: worker still evaluates `s1` and signs `strip_digest(&s1)`.
+        // Client 1 queries `key = 42`: worker derives `query_context(7, &q)` itself and signs `strip_digest(&s1)`.
         let ctx = query_context(7, &q);
         let mut qpay = key.to_le_bytes().to_vec();
-        qpay.extend_from_slice(&ctx);
+        qpay.extend_from_slice(&7u64.to_le_bytes());
         put_mat(&mut qpay, &q);
         ch1.send_frame(QUERY, &qpay).unwrap();
         let (ka, pa) = ch1.recv_frame().unwrap();
         assert_eq!(ka, ANSWER);
         let ans = decode_answer(&pa).unwrap();
         ans.verify(&vk).unwrap();
+        assert_eq!(ans.context, ctx);
         assert_eq!(ans.strip_digest, strip_digest(&s1));
         assert_eq!(ans.to_mat(), ColumnFountain::respond(&s1, &q));
     }
@@ -2075,12 +2252,13 @@ mod tests {
         ]);
         let ctx = query_context(123, &q);
         let mut qpay = 99u64.to_le_bytes().to_vec();
-        qpay.extend_from_slice(&ctx);
+        qpay.extend_from_slice(&123u64.to_le_bytes());
         put_mat(&mut qpay, &q);
         ch.send_frame(QUERY, &qpay).unwrap();
         let (ak, ap) = ch.recv_frame().unwrap();
         assert_eq!(ak, ANSWER);
         let ans = decode_answer(&ap).unwrap();
+        assert_eq!(ans.context, ctx);
         assert_eq!(ans.to_mat(), ColumnFountain::respond(&strip, &q));
 
         let frames = captured.lock().unwrap();
@@ -2237,12 +2415,12 @@ mod tests {
         let mut dev = pool.open(1, &|| strips.clone()).unwrap();
         let q = Mat::rand(2, 4, &mut xof);
         let ctx = query_context(11, &q);
-        let answers = dev.answer_all(3, ctx, &q, 3);
+        let answers = dev.answer_all(3, 11, &q, 3);
         assert_eq!(answers.len(), 3);
         let cert = SlashCert::new(1, 1, ctx, 0, 2, answers);
         cert.verify(&pool.keys()).unwrap();
         cert.verify_against_strip(11, &q, &strips[2], &pool.keys()).unwrap();
-        let env = cert.to_fraud_envelope(descs[&2].epoch, ctx, descs[&2].pq_root);
+        let env = cert.to_accused_fraud_envelope().unwrap();
         assert_eq!(env.stmt_a.kind, FraudKind::CorruptDropletStrip);
         assert_eq!(env.stmt_a.accused_operator, descs[&2].operator_id);
         env.verify().expect("on-chain DRGSLSH1 FraudProofEnvelope from live worker must verify");
@@ -2304,5 +2482,156 @@ mod tests {
         assert_eq!(addr, "127.0.0.1:9000");
         assert_eq!(parsed, vk);
         assert!(parse_pinned_endpoint("127.0.0.1:9000").is_err());
+    }
+
+    #[test]
+    fn adversarial_client_cannot_induce_equivocation_or_context_substitution_on_honest_worker() {
+        use dragons_breath_core::column_fountain::CertError;
+        use dregg_id::slash::{check_equivocation_pair, verify_equivocation};
+
+        let sk = Ed448SigningKey::from_seed([0x61u8; SECRET_KEY_LEN]);
+        let vk = sk.verifying_key();
+        let pq_root = [0x88u8; 32];
+        let desc = NodeDescriptor::sign_descriptor(
+            &sk,
+            X448Secret::generate().public_key(),
+            [0u8; 32],
+            pq_root,
+            ExecutionDomain::BareMetal {
+                asn: 64700,
+                operator_tag: [0x61; 16],
+            },
+            ROLE_DROPLET_STRIP,
+            5,
+        );
+        let op = desc.operator_id;
+        let cfg = WorkerConfig::with_descriptor(0, sk, desc);
+        let addr = spawn_single_worker(cfg);
+
+        let mut xof = Xof::new(&[b"adversarial-c1-h1"]);
+        let s1 = Mat::rand(4, 4, &mut xof);
+        let s2 = Mat::rand(4, 4, &mut xof);
+        let q1 = Mat::rand(2, 4, &mut xof);
+        let q2 = Mat::rand(2, 4, &mut xof);
+        assert_ne!(s1, s2);
+        assert_ne!(q1, q2);
+
+        let connect = || {
+            let s = TcpStream::connect(addr).unwrap();
+            let mut ch = drgnet_connect_pinned(s, op, Some(vk), None).unwrap();
+            let (rk, _) = ch.recv_frame().unwrap();
+            assert_eq!(rk, WORKER_READY);
+            ch
+        };
+        let mut ch1 = connect();
+        let mut ch2 = connect();
+
+        // Load two distinct strips under keys 1 and 2.
+        for (k, strip) in [(1u64, &s1), (2u64, &s2)] {
+            let mut load = k.to_le_bytes().to_vec();
+            put_mat(&mut load, strip);
+            ch1.send_frame(LOAD, &load).unwrap();
+            assert_eq!(ch1.recv_frame().unwrap().0, LOADED);
+        }
+
+        let send_query = |ch: &mut AuthenticatedChannel<TcpStream>, key: u64, qid: u64, q: &Mat| {
+            let mut p = key.to_le_bytes().to_vec();
+            p.extend_from_slice(&qid.to_le_bytes());
+            put_mat(&mut p, q);
+            ch.send_frame(QUERY, &p).unwrap();
+            let (k, body) = ch.recv_frame().unwrap();
+            assert_eq!(k, ANSWER);
+            let ans = decode_answer(&body).unwrap();
+            ans.verify(&vk).unwrap();
+            ans
+        };
+
+        // 1. C1 attempt (a): same query_id = 7, Q1 != Q2 on same strip key 1.
+        let a1 = send_query(&mut ch1, 1, 7, &q1);
+        let a2 = send_query(&mut ch1, 1, 7, &q2);
+        assert_ne!(a1.worker_nonce, a2.worker_nonce);
+        assert_ne!(a1.context, a2.context);
+        assert_ne!(a1.session_id, a2.session_id);
+        let stmt1 = a1.fraud_statement(a1.epoch, a1.session_id, &vk, a1.pq_root);
+        let stmt2 = a2.fraud_statement(a2.epoch, a2.session_id, &vk, a2.pq_root);
+        assert!(check_equivocation_pair(&stmt1, &stmt2).is_err());
+        assert!(verify_equivocation(
+            &vk,
+            &pq_root,
+            &stmt1,
+            &dregg_id::ed448::Ed448Signature(a1.signature),
+            &stmt2,
+            &dregg_id::ed448::Ed448Signature(a2.signature),
+        )
+        .is_err());
+
+        // 2. C1 attempt (b): same query_id = 7 AND identical Q1 across two connections & two strips S1 != S2!
+        let a3 = send_query(&mut ch2, 2, 7, &q1);
+        assert_eq!(a1.context, a3.context, "same (query_id, Q1) yields same query_context");
+        assert_ne!(a1.worker_nonce, a3.worker_nonce, "worker monotonic nonce must differ across connections");
+        assert_ne!(a1.session_id, a3.session_id, "session_id must differ despite identical (query_id, Q1)");
+        let stmt3 = a3.fraud_statement(a3.epoch, a3.session_id, &vk, a3.pq_root);
+        assert!(check_equivocation_pair(&stmt1, &stmt3).is_err());
+        assert!(verify_equivocation(
+            &vk,
+            &pq_root,
+            &stmt1,
+            &dregg_id::ed448::Ed448Signature(a1.signature),
+            &stmt3,
+            &dregg_id::ed448::Ed448Signature(a3.signature),
+        )
+        .is_err());
+
+        // 3. H1 attempt: try to frame honest answer `a1` (computed over Q1) against substituted query Q2 != Q1!
+        let keys = BTreeMap::from([(0u32, vk)]);
+        let fake_cert_q2 = SlashCert::new(1, 0, query_context(7, &q2), 0, 0, vec![a1.clone()]);
+        assert_eq!(
+            fake_cert_q2.verify_against_strip(7, &q2, &s1, &keys),
+            Err(CertError::Context)
+        );
+        assert_eq!(
+            fake_cert_q2.to_onchain_comp_fault_witness(7, &q2, &s1),
+            Err(CertError::Context)
+        );
+        let real_cert_q1 = SlashCert::new(1, 0, query_context(7, &q1), 0, 0, vec![a1.clone()]);
+        assert_eq!(
+            real_cert_q1.verify_against_strip(7, &q1, &s1, &keys),
+            Err(CertError::NotBlamed)
+        );
+        assert_eq!(
+            real_cert_q1.to_onchain_comp_fault_witness(7, &q1, &s1),
+            Err(CertError::NotBlamed)
+        );
+        assert_eq!(a1.to_onchain_freivalds_fault_witness(), Err(CertError::NotBlamed));
+
+        // 4. H1 + C1 on OnionWorkerPool exit path too!
+        let onion_sk = Ed448SigningKey::from_seed([0x62u8; SECRET_KEY_LEN]);
+        let onion_vk = onion_sk.verifying_key();
+        let onion_cfg = OnionPoolConfig {
+            class: CellClass::Small4KiB,
+            batch_size: 4,
+            cohort_id: 19,
+            t_start: 0,
+            t_end: 1000,
+            faults: ConveyorFaults::default(),
+        };
+        let mut onion = OnionWorkerPool::with_workers(
+            vec![WorkerConfig::new(0, onion_sk)],
+            onion_cfg,
+        )
+        .unwrap();
+        let mut dev1 = onion.open(1, &|| vec![s1.clone()]).unwrap();
+        let mut dev2 = onion.open(2, &|| vec![s2.clone()]).unwrap();
+        let o1 = dev1.answer(0, 7, &q1).unwrap();
+        let o2 = dev2.answer(0, 7, &q1).unwrap();
+        o1.verify(&onion_vk).unwrap();
+        o2.verify(&onion_vk).unwrap();
+        assert_eq!(o1.context, query_context(7, &q1));
+        assert_ne!(o1.worker_nonce, o2.worker_nonce);
+        assert_ne!(o1.session_id, o2.session_id);
+        let oc = SlashCert::new(1, 0, query_context(7, &q2), 0, 0, vec![o1.clone()]);
+        assert_eq!(oc.to_onchain_comp_fault_witness(7, &q2, &s1), Err(CertError::Context));
+        let oc_ok = SlashCert::new(1, 0, query_context(7, &q1), 0, 0, vec![o1]);
+        assert_eq!(oc_ok.to_onchain_comp_fault_witness(7, &q1, &s1), Err(CertError::NotBlamed));
     }
 }

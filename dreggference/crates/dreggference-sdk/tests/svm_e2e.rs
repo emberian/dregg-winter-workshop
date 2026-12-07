@@ -14,15 +14,16 @@ use dreggference_sdk::channel::{
     ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
 };
 use dreggference_sdk::{
-    anon_pool_pda, anon_pool_vault_pda, config_pda, dispute58_pda, dispute58_program_pda,
-    dregg_mint_address, ix_advance_operator_epoch, ix_bond_operator, ix_compute_unit_limit,
-    ix_d58_challenger_pick_chunk, ix_d58_close_dispute, ix_d58_open_dispute,
-    ix_d58_resolve_case_b_step, ix_d58_select_case_b, ix_d58_worker_open_y,
-    ix_d58_worker_post_coarse, ix_d58_worker_post_fine, ix_deposit_anon_pool_leaf,
-    ix_dispute_winning_tile, ix_init_config, ix_register_model, ix_register_stream_model,
-    ix_request_unbond, ix_rotate_pool_attester, ix_withdraw_unbond, ixs_init_anon_pool,
-    loader_program_address, model_pda, operator_bond_pda, operator_vault_pda, pool_nullifier_pda,
-    program_data_address, registry_pda, token_2022_program_address, D58OpenDisputeArgs,
+    anon_pool_pda, anon_pool_vault_pda, config_pda, d58_open_statement_message, dispute58_pda,
+    dispute58_program_pda, dregg_mint_address, ix_advance_operator_epoch, ix_bond_operator,
+    ix_compute_unit_limit, ix_d58_challenger_pick_chunk, ix_d58_close_dispute, ix_d58_open_dispute,
+    ix_d58_open_statement_sig, ix_d58_resolve_case_b_step, ix_d58_select_case_b,
+    ix_d58_worker_open_y, ix_d58_worker_post_coarse, ix_d58_worker_post_fine,
+    ix_deposit_anon_pool_leaf, ix_dispute_winning_tile, ix_init_config, ix_register_model,
+    ix_register_stream_model, ix_request_unbond, ix_rotate_pool_attester, ix_withdraw_unbond,
+    ixs_init_anon_pool, loader_program_address, model_pda, operator_bond_pda, operator_vault_pda,
+    pool_nullifier_pda, program_data_address, registry_pda, token_2022_program_address,
+    D58OpenDisputeArgs,
 };
 use dreggference_wire::anon_pool::{
     spend_ticket_nonce, AnonPoolState, InitAnonPoolArgs, OpenAnonPoolChannelArgs, PoolAttester,
@@ -1113,37 +1114,75 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
     );
     let client_sig = client_sk.sign(&qauth_msg).to_bytes();
 
-    // Adversarial Falsifier S1: An attacker squats the STANDALONE 3-seed Dispute58 PDA
-    // `[b"dispute58", worker, digest]` BEFORE the victim opens `OPEN_BOND_DISPUTE`.
+    // Adversarial Falsifier S1 + H3:
+    // First, an arbitrary squatter WITHOUT the worker's Ed25519 signature (or tampering `y_root`
+    // or `scale_mode` against an honest signature) MUST be rejected by standalone `OP_OPEN_DISPUTE`.
     let squatter = Keypair::new();
     env.svm.airdrop(&squatter.pubkey(), 5_000_000_000).unwrap();
     let (standalone_pda, _) = dispute58_pda(&env.court_id, &worker_kp.pubkey(), &digest);
+    let squat_args = D58OpenDisputeArgs {
+        scale_mode: ScaleMode::ColMaxNorm7Int,
+        scale_shift_s: 0,
+        receipt_digest: digest,
+        worker: worker_kp.pubkey(),
+        w_matrix_root: bad_fix.w_mat_tree.root(),
+        h_matrix_root: [0u8; 32],
+        query_root: receipt.query_root,
+        ksk_root: receipt.ksk_root,
+        y_root: receipt.y_root,
+        b_star_root: receipt.b_star_root,
+        m_rows: receipt.m_rows,
+        dim_k: bad_fix.dim_k as u32,
+        dim_n: bad_fix.dim_n as u32,
+        case_a_len: 0,
+        row_t: bad_fix.row_t as u32,
+        col_j: bad_fix.col_j as u32,
+        b_star_val: bad_fix.b_star[bad_fix.cell()],
+        b_star_path: bad_fix.b_tree.prove_bytes(bad_fix.cell()),
+    };
+    let _ = send_tx_err(
+        &mut env.svm,
+        &[ix_d58_open_dispute(&env.court_id, &squatter.pubkey(), &squat_args)],
+        &squatter,
+        &[&squatter],
+    );
+    assert!(env.svm.get_account(&standalone_pda).is_none());
+
+    let collude_sig = worker_sk
+        .sign(&d58_open_statement_message(&squat_args))
+        .to_bytes();
+    let mut forged_y_args = squat_args.clone();
+    forged_y_args.y_root[0] ^= 1;
+    let _ = send_tx_err(
+        &mut env.svm,
+        &[
+            ix_d58_open_statement_sig(&squat_args, &collude_sig, 1),
+            ix_d58_open_dispute(&env.court_id, &squatter.pubkey(), &forged_y_args),
+        ],
+        &squatter,
+        &[&squatter],
+    );
+    let mut forged_scale_args = squat_args.clone();
+    forged_scale_args.scale_mode = ScaleMode::F16Scaled;
+    let _ = send_tx_err(
+        &mut env.svm,
+        &[
+            ix_d58_open_statement_sig(&squat_args, &collude_sig, 1),
+            ix_d58_open_dispute(&env.court_id, &squatter.pubkey(), &forged_scale_args),
+        ],
+        &squatter,
+        &[&squatter],
+    );
+    assert!(env.svm.get_account(&standalone_pda).is_none());
+
+    // Even when a guilty worker colludes with `squatter` by signing the standalone statement to
+    // squat `[b"dispute58", worker, digest]`, the victim STILL opens cleanly on the 5-seed CPI PDA!
     send_tx(
         &mut env.svm,
-        &[ix_d58_open_dispute(
-            &env.court_id,
-            &squatter.pubkey(),
-            &D58OpenDisputeArgs {
-                scale_mode: ScaleMode::ColMaxNorm7Int,
-                scale_shift_s: 0,
-                receipt_digest: digest,
-                worker: worker_kp.pubkey(),
-                w_matrix_root: bad_fix.w_mat_tree.root(),
-                h_matrix_root: [0u8; 32],
-                query_root: receipt.query_root,
-                ksk_root: receipt.ksk_root,
-                y_root: receipt.y_root,
-                b_star_root: receipt.b_star_root,
-                m_rows: receipt.m_rows,
-                dim_k: bad_fix.dim_k as u32,
-                dim_n: bad_fix.dim_n as u32,
-                case_a_len: 0,
-                row_t: bad_fix.row_t as u32,
-                col_j: bad_fix.col_j as u32,
-                b_star_val: bad_fix.b_star[bad_fix.cell()],
-                b_star_path: bad_fix.b_tree.prove_bytes(bad_fix.cell()),
-            },
-        )],
+        &[
+            ix_d58_open_statement_sig(&squat_args, &collude_sig, 1),
+            ix_d58_open_dispute(&env.court_id, &squatter.pubkey(), &squat_args),
+        ],
         &squatter,
         &[&squatter],
     );
@@ -2530,6 +2569,7 @@ mod ed448_slash_e2e {
         build_fountain_scrape_statement_and_witness, comp_fault,
         encode_droplet_signed_response_witness, job, job_state, purpose, shake256_32_parts,
         Ed448Job, OpenEd448CompFaultArgs, OpenEd448FraudArgs, OperatorNodeIdentity,
+        MIN_CHALLENGER_SLASH_BOND,
     };
 
     /// Mainnet per-transaction compute ceiling; every transaction below requests exactly this.
@@ -2747,21 +2787,92 @@ mod ed448_slash_e2e {
         expect_custom(&f, DreggError::NodeIdentityInvalid);
 
         let cfg_slash = |total: u64| total * DEFAULT_SLASH_BPS as u64 / 10_000;
-        let equivocation = |round: u64, da: u8, db: u8, ka: &Ed448SigningKey, kb: &Ed448SigningKey| {
-            let (stmt_a, sig_a) = signed_statement(&stmt(FraudKind::CorruptQuorumShard, operator_id, round, da), ka);
-            let (stmt_b, sig_b) = signed_statement(&stmt(FraudKind::CorruptQuorumShard, operator_id, round, db), kb);
+        let equivocation_kind = |kind: FraudKind, round: u64, da: u8, db: u8, ka: &Ed448SigningKey, kb: &Ed448SigningKey| {
+            let (stmt_a, sig_a) = signed_statement(&stmt(kind, operator_id, round, da), ka);
+            let (stmt_b, sig_b) = signed_statement(&stmt(kind, operator_id, round, db), kb);
             OpenEd448FraudArgs { stmt_a, sig_a, stmt_b, sig_b }
         };
+        let equivocation = |round: u64, da: u8, db: u8, ka: &Ed448SigningKey, kb: &Ed448SigningKey| {
+            equivocation_kind(FraudKind::CorruptStreamColumn, round, da, db, ka, kb)
+        };
+
+        // 2b. Stateless RPC & accusation FraudKinds (CorruptDropletStrip, CorruptQuorumShard,
+        //     FalseAccusation) are rejected synchronously from EQUIVOCATION at OPEN!
+        let ch_kind = new_challenger(&mut env);
+        for forbidden_kind in [
+            FraudKind::CorruptDropletStrip,
+            FraudKind::CorruptQuorumShard,
+            FraudKind::FalseAccusation,
+        ] {
+            let disallowed = equivocation_kind(forbidden_kind, 5, 0x11, 0x22, &sk, &sk);
+            let f = send_err(
+                &mut env,
+                ix_open_ed448_fraud_slash(&pid, &ch_kind.kp.pubkey(), &op.pubkey(), &disallowed),
+                &ch_kind.kp,
+            );
+            expect_custom(&f, DreggError::Ed448FraudInvalid);
+        }
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 0);
+
+        // 2c. M1: Non-canonical R (y >= p, unused bits, 4-torsion small-order) and non-canonical
+        //     S >= L on sig_a OR sig_b are rejected synchronously at OPEN without pinning the bond!
+        let valid_sample = equivocation(6, 0x31, 0x32, &sk, &sk);
+        let mut bad_s = valid_sample.sig_a;
+        bad_s[57..114].fill(0xFF);
+        let mut bad_r_ge_p = valid_sample.sig_a;
+        bad_r_ge_p[..56].fill(0xFF);
+        bad_r_ge_p[56] = 0x00;
+        let mut bad_r_highbits = valid_sample.sig_a;
+        bad_r_highbits[56] = 0x40;
+        let mut bad_r_torsion = valid_sample.sig_a;
+        bad_r_torsion[..57].fill(0x00);
+        bad_r_torsion[0] = 0x01; // identity point (order 1, 4-torsion)
+        for bad_sig in [bad_s, bad_r_ge_p, bad_r_highbits, bad_r_torsion] {
+            let mut bad_a = valid_sample;
+            bad_a.sig_a = bad_sig;
+            let f = send_err(
+                &mut env,
+                ix_open_ed448_fraud_slash(&pid, &ch_kind.kp.pubkey(), &op.pubkey(), &bad_a),
+                &ch_kind.kp,
+            );
+            expect_custom(&f, DreggError::Ed448FraudInvalid);
+
+            let mut bad_b = valid_sample;
+            bad_b.sig_b = bad_sig;
+            let f = send_err(
+                &mut env,
+                ix_open_ed448_fraud_slash(&pid, &ch_kind.kp.pubkey(), &op.pubkey(), &bad_b),
+                &ch_kind.kp,
+            );
+            expect_custom(&f, DreggError::Ed448FraudInvalid);
+        }
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 0);
+
+        // 2d. M1: Challenger without MIN_CHALLENGER_SLASH_BOND lamports cannot open a slash job.
+        let broke = Keypair::new();
+        env.svm.airdrop(&broke.pubkey(), MIN_CHALLENGER_SLASH_BOND / 2).unwrap();
+        let _broke_err = send_err(
+            &mut env,
+            ix_open_ed448_fraud_slash(&pid, &broke.pubkey(), &op.pubkey(), &valid_sample),
+            &broke,
+        );
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 0);
 
         // 3. Dual-signature equivocation: two conflicting operator-signed statements for one slot
-        //    -> real $DREGG slash to challenger + treasury.
+        //    -> real $DREGG slash to challenger + treasury, and challenger bond returned in full.
         let ch = new_challenger(&mut env);
         let equiv = equivocation(7, 0xe1, 0xe2, &sk, &sk);
         let before = bond(&env, &op.pubkey());
+        let op_lamports_before = env.svm.get_account(&op.pubkey()).unwrap().lamports;
         let treasury_before = token_balance(&env.svm, &env.treasury_dregg);
         let mut log = CuLog::new("equivocation_fraud_slash");
         assert_eq!(prove(&mut env, &ch, &op.pubkey(), &equiv, &mut log), job_state::ACCEPTED);
         log.report();
+        assert_eq!(
+            env.svm.get_account(&op.pubkey()).unwrap().lamports,
+            op_lamports_before,
+            "offender receives 0 bond forfeiture when fraud is ACCEPTED"
+        );
         let after = bond(&env, &op.pubkey());
         let slashed = cfg_slash(before.bonded_amount + before.unbonding_amount);
         assert!(slashed > 0);
@@ -2798,12 +2909,15 @@ mod ed448_slash_e2e {
         }
 
         // 5. Forged signatures (first, or only the second, not by the operator's key): cranked
-        //    to REJECTED, finalize closes the job with no slash and releases the bond pin.
+        //    to REJECTED, finalize forfeits MIN_CHALLENGER_SLASH_BOND to offender_wallet, does
+        //    not slash $DREGG, and releases the bond pin.
         for (label, forged) in [
             ("equivocation_first_sig_forged", equivocation(8, 0xf1, 0xf2, &other_sk, &sk)),
             ("equivocation_second_sig_forged", equivocation(9, 0xf1, 0xf2, &sk, &other_sk)),
         ] {
             let before = bond(&env, &op.pubkey());
+            let op_lamports_before = env.svm.get_account(&op.pubkey()).unwrap().lamports;
+            let ch_lamports_before = env.svm.get_account(&ch2.kp.pubkey()).unwrap().lamports;
             let mut log = CuLog::new(label);
             assert_eq!(prove(&mut env, &ch2, &op.pubkey(), &forged, &mut log), job_state::REJECTED);
             log.report();
@@ -2811,6 +2925,16 @@ mod ed448_slash_e2e {
             assert_eq!(after.bonded_amount, before.bonded_amount);
             assert_eq!(after.slashed_count, before.slashed_count);
             assert_eq!(token_balance(&env.svm, &ch2.dregg), 0);
+            assert_eq!(
+                env.svm.get_account(&op.pubkey()).unwrap().lamports,
+                op_lamports_before + MIN_CHALLENGER_SLASH_BOND,
+                "M1: REJECTED grief must forfeit MIN_CHALLENGER_SLASH_BOND to accused operator"
+            );
+            assert!(
+                env.svm.get_account(&ch2.kp.pubkey()).unwrap().lamports
+                    <= ch_lamports_before - MIN_CHALLENGER_SLASH_BOND,
+                "M1: griefer loses at least MIN_CHALLENGER_SLASH_BOND"
+            );
             let fd = fraud_digest(&forged).unwrap();
             assert!(env
                 .svm
@@ -2821,7 +2945,7 @@ mod ed448_slash_e2e {
         // 6. Structurally invalid proofs are refused at OPEN: statements about another
         //    OperatorId, identical digests (no conflict), and mismatched slots.
         let mut other_op = equivocation(10, 0xa1, 0xa2, &sk, &sk);
-        let mut s_other = stmt(FraudKind::CorruptQuorumShard, OperatorId([9; 32]), 10, 0xa1);
+        let mut s_other = stmt(FraudKind::CorruptStreamColumn, OperatorId([9; 32]), 10, 0xa1);
         other_op.stmt_a = s_other.to_bytes();
         other_op.sig_a = s_other.sign(&sk).0;
         s_other.payload_digest = [0xa2; 32];
@@ -2829,7 +2953,7 @@ mod ed448_slash_e2e {
         other_op.sig_b = s_other.sign(&sk).0;
         let same_digest = equivocation(11, 0xb1, 0xb1, &sk, &sk);
         let mut mismatched = equivocation(12, 0xc1, 0xc2, &sk, &sk);
-        let (sb, gb) = signed_statement(&stmt(FraudKind::CorruptQuorumShard, operator_id, 13, 0xc2), &sk);
+        let (sb, gb) = signed_statement(&stmt(FraudKind::CorruptStreamColumn, operator_id, 13, 0xc2), &sk);
         mismatched.stmt_b = sb;
         mismatched.sig_b = gb;
         for bad in [other_op, same_digest, mismatched] {
@@ -3037,7 +3161,8 @@ mod ed448_slash_e2e {
                 honest_vals[r * cols + c] = (acc % (comp_fault::M31 as u64)) as u32;
             }
         }
-        let mk_signed_resp_stmt = |task: u32, qid: u64, op_id: OperatorId, vals: &[u32]| -> FraudStatement {
+        let worker_nonce = [0x5a; 32];
+        let mk_signed_resp_stmt = |task: u32, qid: u64, nonce: &[u8; 32], op_id: OperatorId, vals: &[u32]| -> FraudStatement {
             let mut q_le = Vec::with_capacity(query.len() * 4);
             query.iter().for_each(|v| q_le.extend_from_slice(&v.to_le_bytes()));
             let mut s_le = Vec::with_capacity(strip.len() * 4);
@@ -3058,6 +3183,13 @@ mod ed448_slash_e2e {
                 &s_le,
             ])
             .unwrap();
+            let sid = blake3_1chunk_parts(&[
+                b"dragons-breath/column-fountain/session/v1",
+                &ctx,
+                &s_dig,
+                nonce,
+            ])
+            .unwrap();
             let p_dig = blake3_1chunk_parts(&[
                 b"dragons-breath/column-fountain/response/v3",
                 &task.to_le_bytes(),
@@ -3071,24 +3203,24 @@ mod ed448_slash_e2e {
             FraudStatement {
                 kind: FraudKind::CorruptDropletStrip,
                 epoch: 5,
-                session_id: ctx,
+                session_id: sid,
                 round_or_step: task as u64,
                 accused_operator: op_id,
                 payload_digest: p_dig,
             }
         };
 
-        let honest_sr_stmt = mk_signed_resp_stmt(3, 99, honest_id, &honest_vals);
+        let honest_sr_stmt = mk_signed_resp_stmt(3, 99, &worker_nonce, honest_id, &honest_vals);
         let (honest_sr_bytes, honest_sr_sig) = signed_statement(&honest_sr_stmt, &honest_sk);
         for flat in 0..(rows * cols) as u32 {
             let wit = encode_droplet_signed_response_witness(
-                99, rows as u16, k as u16, cols as u16, flat, &query, &strip, &honest_vals,
+                99, &worker_nonce, rows as u16, k as u16, cols as u16, flat, &query, &strip, &honest_vals,
             )
             .unwrap();
             let mut fake_vals = honest_vals.clone();
             fake_vals[flat as usize] ^= 1;
             let wit_fake = encode_droplet_signed_response_witness(
-                99, rows as u16, k as u16, cols as u16, flat, &query, &strip, &fake_vals,
+                99, &worker_nonce, rows as u16, k as u16, cols as u16, flat, &query, &strip, &fake_vals,
             )
             .unwrap();
             for candidate_wit in [wit, wit_fake] {
@@ -3112,13 +3244,13 @@ mod ed448_slash_e2e {
         let mut corrupt_vals = honest_vals.clone();
         corrupt_vals[2] = (corrupt_vals[2] + 1) % comp_fault::M31;
         corrupt_vals[5] = (corrupt_vals[5] + 2) % comp_fault::M31;
-        let liar_sr_stmt = mk_signed_resp_stmt(4, 99, liar_id, &corrupt_vals);
+        let liar_sr_stmt = mk_signed_resp_stmt(4, 99, &worker_nonce, liar_id, &corrupt_vals);
         let (liar_sr_bytes, liar_sr_sig) = signed_statement(&liar_sr_stmt, &liar_sk);
         let liar_sr_args = OpenEd448CompFaultArgs {
             stmt: liar_sr_bytes,
             sig: liar_sr_sig,
             witness: encode_droplet_signed_response_witness(
-                99, rows as u16, k as u16, cols as u16, 2, &query, &strip, &corrupt_vals,
+                99, &worker_nonce, rows as u16, k as u16, cols as u16, 2, &query, &strip, &corrupt_vals,
             )
             .unwrap(),
         };
@@ -3136,7 +3268,7 @@ mod ed448_slash_e2e {
             stmt: liar_sr_bytes,
             sig: liar_sr_sig,
             witness: encode_droplet_signed_response_witness(
-                99, rows as u16, k as u16, cols as u16, 5, &query, &strip, &corrupt_vals,
+                99, &worker_nonce, rows as u16, k as u16, cols as u16, 5, &query, &strip, &corrupt_vals,
             )
             .unwrap(),
         };
@@ -3221,6 +3353,7 @@ mod ed448_slash_e2e {
             witness: forged_sc_wit,
         };
         let mut forged_log = CuLog::new("comp_fault_forged_sig_rejected");
+        let honest_lamports_before = env.svm.get_account(&honest_op.pubkey()).unwrap().lamports;
         assert_eq!(
             prove_comp_fault(&mut env, &ch_frame, &honest_op.pubkey(), &forged_args, &mut forged_log),
             job_state::REJECTED
@@ -3228,6 +3361,23 @@ mod ed448_slash_e2e {
         forged_log.report();
         assert_eq!(bond(&env, &honest_op.pubkey()), honest_before, "forged sig slashes 0 $DREGG");
         assert_eq!(token_balance(&env.svm, &ch_frame.dregg), 0);
+        assert_eq!(
+            env.svm.get_account(&honest_op.pubkey()).unwrap().lamports,
+            honest_lamports_before + MIN_CHALLENGER_SLASH_BOND,
+            "M1: forged comp-fault REJECTED must forfeit MIN_CHALLENGER_SLASH_BOND to honest_op"
+        );
+
+        // Non-canonical R / S on COMPUTATIONAL_FAULT is rejected synchronously at OPEN!
+        let mut bad_comp_sig = forged_args.clone();
+        bad_comp_sig.sig[..56].fill(0xFF);
+        bad_comp_sig.sig[56] = 0x00;
+        let bad_sig_err = send_err(
+            &mut env,
+            ix_open_ed448_comp_fault_slash(&pid, &ch_frame.kp.pubkey(), &honest_op.pubkey(), &bad_comp_sig)
+                .unwrap(),
+            &ch_frame.kp,
+        );
+        expect_custom(&bad_sig_err, DreggError::Ed448FraudInvalid);
 
         // Lying operator signs 1 off-codeword M61 Merkle commitment -> slashes real $DREGG!
         let mut liar_codeword = honest_codeword;
@@ -3289,5 +3439,368 @@ mod ed448_slash_e2e {
             &ch3.kp,
         );
         expect_custom(&subset_err, DreggError::ReceiptAlreadySlashed);
+    }
+
+    #[test]
+    fn ed448_live_dragons_breath_and_share_fountain_producers_slash_onchain() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        use dragons_breath_condenser::net_pool::{serve, PoolOptions, TcpStripPool, WorkerConfig};
+        use dragons_breath_core::column_fountain::{ColumnFountain, SlashCert};
+        use dragons_breath_core::field::{Mat, Xof};
+        use dragons_breath_core::grid::FleetProvider;
+        use dreggference_wire::dregg_id::node::{
+            sign_descriptor, DirectoryEntry, EpochDirectory, ExecutionDomain, ROLE_DROPLET_STRIP,
+            ROLE_FOUNTAIN_HOLDER, ROLE_FOUNTAIN_KING,
+        };
+        use dreggference_wire::dregg_id::ed448::SECRET_KEY_LEN;
+        use share_fountain::{
+            ClusterGeometry, ClusterSession, FountainRng, HolderBehavior, HolderRoster,
+            VendorDiversity,
+        };
+
+        let mut env = setup_env();
+        let pid = env.program_id;
+        let liar_op = env.operators[0].0.insecure_clone();
+        let honest_op = env.operators[1].0.insecure_clone();
+
+        let liar_sk = Ed448SigningKey::from_seed([0x61; SECRET_KEY_LEN]);
+        let honest_sk = Ed448SigningKey::from_seed([0x72; SECRET_KEY_LEN]);
+        let pq_root = [0x88; 32];
+
+        let mut reg_log = CuLog::new("live_producers_register_ops");
+        assert_eq!(
+            register(&mut env, &liar_op, &liar_sk, &liar_sk, pq_root, &mut reg_log),
+            job_state::ACCEPTED
+        );
+        assert_eq!(
+            register(&mut env, &honest_op, &honest_sk, &honest_sk, pq_root, &mut reg_log),
+            job_state::ACCEPTED
+        );
+        reg_log.report();
+
+        // -------------------------------------------------------------------------------------
+        // 1. Live TCP `dragons-breath` DRGNET01 workers:
+        //    - Lying worker 0 (corrupt_prob = 1.0) -> SlashCert -> DROPLET_SIGNED_RESPONSE slash!
+        //    - Lying worker (corrupt_freivalds_prob = 1.0) -> SignedResponse::to_onchain_freivalds_fault_witness
+        //      -> DROPLET_FREIVALDS slash!
+        //    - Honest worker 1 -> C1 (same query_id with Q1 != Q2, and same (query_id, Q1) across
+        //      two strips) + H1 (Q' != Q) + Freivalds mutation -> 0 $DREGG slashed!
+        // -------------------------------------------------------------------------------------
+        let mk_worker_cfg = |task: u32, sk: &Ed448SigningKey, corrupt_prob: f64, corrupt_freivalds_prob: f64| {
+            let x448_pk = X448Secret::from_bytes([task as u8 + 10; 56]).public_key();
+            let mut tag = [0u8; 16];
+            tag[..4].copy_from_slice(&task.to_le_bytes());
+            let desc = sign_descriptor(
+                sk,
+                x448_pk,
+                [0u8; 32],
+                pq_root,
+                ExecutionDomain::BareMetal {
+                    asn: 64_600 + task,
+                    operator_tag: tag,
+                },
+                ROLE_DROPLET_STRIP,
+                5,
+            );
+            let mut cfg = WorkerConfig::with_descriptor(task, Ed448SigningKey::from_seed(*sk.as_seed()), desc);
+            cfg.corrupt_prob = corrupt_prob;
+            cfg.corrupt_freivalds_prob = corrupt_freivalds_prob;
+            cfg
+        };
+
+        let w2_sk = Ed448SigningKey::from_seed([0x73; SECRET_KEY_LEN]);
+        let w3_sk = Ed448SigningKey::from_seed([0x74; SECRET_KEY_LEN]);
+        let cfgs = vec![
+            mk_worker_cfg(0, &liar_sk, 1.0, 0.0),
+            mk_worker_cfg(1, &honest_sk, 0.0, 0.0),
+            mk_worker_cfg(2, &w2_sk, 0.0, 0.0),
+            mk_worker_cfg(3, &w3_sk, 0.0, 0.0),
+        ];
+        let mut endpoints = Vec::new();
+        for cfg in cfgs {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let op_id = cfg.descriptor.operator_id;
+            let vk = cfg.key.verifying_key();
+            std::thread::spawn(move || {
+                let _ = serve(listener, cfg);
+            });
+            endpoints.push((addr, op_id, Some(vk)));
+        }
+
+        let mut pool = TcpStripPool::connect_pinned_operators(
+            &endpoints,
+            PoolOptions {
+                deadline: Duration::from_secs(5),
+                grace: Duration::from_millis(20),
+                ..PoolOptions::default()
+            },
+        )
+        .unwrap();
+
+        let (rows, k, n_cols, b) = (2usize, 4usize, 4usize, 2usize);
+        let cf = ColumnFountain::new(k, n_cols, b).unwrap();
+        let mut xof = Xof::new(&[b"live-db-e2e"]);
+        let w_mat = Mat::rand(k, n_cols, &mut xof);
+        let q1 = Mat::rand(rows, k, &mut xof);
+        let q2 = Mat::rand(rows, k, &mut xof);
+        let strips: Vec<Mat> = (0..4u32).map(|t| cf.strip_for(&w_mat, t)).collect();
+
+        let mut dev = pool.open(1, &|| strips.clone()).unwrap();
+        let resps = dev.answer_all(4, 1001, &q1, 4);
+        assert_eq!(resps.len(), 4);
+        let tasks: Vec<u32> = resps.iter().map(|r| r.task).collect();
+        let mats: Vec<Mat> = resps.iter().map(|r| r.to_mat()).collect();
+        let mat_refs: Vec<&Mat> = mats.iter().collect();
+        let dec = cf.decode(&tasks, &mat_refs, 1).unwrap();
+        assert_eq!(dec.bad.len(), 1, "only lying worker 0 must be blamed");
+        let blame = &dec.bad[0];
+        assert_eq!(blame.task, 0);
+
+        let cert = SlashCert::new(b, 1, resps[0].context, blame.flat, blame.task, resps.clone());
+        let (sr_stmt, sr_sig, sr_wit) = cert
+            .to_onchain_comp_fault_witness(1001, &q1, &strips[0])
+            .unwrap();
+        let ch_db1 = new_challenger(&mut env);
+        let liar_before_1 = bond(&env, &liar_op.pubkey());
+        let mut log_db1 = CuLog::new("live_dragons_breath_signed_response_slash");
+        assert_eq!(
+            prove_comp_fault(
+                &mut env,
+                &ch_db1,
+                &liar_op.pubkey(),
+                &OpenEd448CompFaultArgs {
+                    stmt: sr_stmt.to_bytes(),
+                    sig: sr_sig.0,
+                    witness: sr_wit,
+                },
+                &mut log_db1,
+            ),
+            job_state::ACCEPTED
+        );
+        log_db1.report();
+        assert!(bond(&env, &liar_op.pubkey()).bonded_amount < liar_before_1.bonded_amount);
+
+        // Live lying worker 0 with corrupt_freivalds_prob = 1.0 -> DROPLET_FREIVALDS on-chain slash!
+        let f_cfg = mk_worker_cfg(0, &liar_sk, 0.0, 1.0);
+        let f_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let f_addr = f_listener.local_addr().unwrap().to_string();
+        let f_op_id = f_cfg.descriptor.operator_id;
+        let f_vk = f_cfg.key.verifying_key();
+        std::thread::spawn(move || {
+            let _ = serve(f_listener, f_cfg);
+        });
+        let mut f_pool = TcpStripPool::connect_pinned_operators(
+            &[(f_addr, f_op_id, Some(f_vk))],
+            PoolOptions::default(),
+        )
+        .unwrap();
+        let mut f_dev = f_pool.open(1, &|| vec![strips[0].clone()]).unwrap();
+        let bad_f_resp = f_dev.answer(0, 2002, &q1).unwrap();
+        assert!(!bad_f_resp.freivalds_hint_matches());
+        let (f_stmt, f_sig, f_wit) = bad_f_resp.to_onchain_freivalds_fault_witness().unwrap();
+        let ch_db2 = new_challenger(&mut env);
+        let liar_before_2 = bond(&env, &liar_op.pubkey());
+        let mut log_db2 = CuLog::new("live_dragons_breath_freivalds_slash");
+        assert_eq!(
+            prove_comp_fault(
+                &mut env,
+                &ch_db2,
+                &liar_op.pubkey(),
+                &OpenEd448CompFaultArgs {
+                    stmt: f_stmt.to_bytes(),
+                    sig: f_sig.0,
+                    witness: f_wit,
+                },
+                &mut log_db2,
+            ),
+            job_state::ACCEPTED
+        );
+        log_db2.report();
+        assert!(bond(&env, &liar_op.pubkey()).bonded_amount < liar_before_2.bonded_amount);
+
+        // Adversarial C1 + H1 framing attempts against live honest worker 1 -> 0 $DREGG slashed!
+        let honest_resp_1 = resps.iter().find(|r| r.task == 1).unwrap().clone();
+        assert!(honest_resp_1.freivalds_hint_matches());
+        assert!(honest_resp_1.to_onchain_freivalds_fault_witness().is_err());
+        let honest_resp_2 = dev.answer(1, 1001, &q2).unwrap(); // C1: same query_id, Q2 != Q1
+        assert_ne!(honest_resp_1.session_id, honest_resp_2.session_id);
+        let ch_adv = new_challenger(&mut env);
+        let honest_before = bond(&env, &honest_op.pubkey());
+        let c1_equiv = OpenEd448FraudArgs {
+            stmt_a: honest_resp_1
+                .fraud_statement(
+                    honest_resp_1.epoch,
+                    honest_resp_1.session_id,
+                    &honest_resp_1.signer_pk,
+                    honest_resp_1.pq_root,
+                )
+                .to_bytes(),
+            sig_a: honest_resp_1.signature,
+            stmt_b: honest_resp_2
+                .fraud_statement(
+                    honest_resp_2.epoch,
+                    honest_resp_2.session_id,
+                    &honest_resp_2.signer_pk,
+                    honest_resp_2.pq_root,
+                )
+                .to_bytes(),
+            sig_b: honest_resp_2.signature,
+        };
+        let c1_err = send_err(
+            &mut env,
+            ix_open_ed448_fraud_slash(&pid, &ch_adv.kp.pubkey(), &honest_op.pubkey(), &c1_equiv),
+            &ch_adv.kp,
+        );
+        expect_custom(&c1_err, DreggError::Ed448FraudInvalid);
+        // H1: submitting Q2 (Q' != Q1) against honest_resp_1 -> rejected synchronously at OPEN!
+        let h1_wit = encode_droplet_signed_response_witness(
+            1001,
+            &honest_resp_1.worker_nonce,
+            rows as u16,
+            k as u16,
+            cf.width() as u16,
+            0,
+            &q2.d,
+            &strips[1].d,
+            &honest_resp_1.values,
+        )
+        .unwrap();
+        let h1_err = send_err(
+            &mut env,
+            ix_open_ed448_comp_fault_slash(
+                &pid,
+                &ch_adv.kp.pubkey(),
+                &honest_op.pubkey(),
+                &OpenEd448CompFaultArgs {
+                    stmt: honest_resp_1
+                        .fraud_statement(
+                            honest_resp_1.epoch,
+                            honest_resp_1.session_id,
+                            &honest_resp_1.signer_pk,
+                            honest_resp_1.pq_root,
+                        )
+                        .to_bytes(),
+                    sig: honest_resp_1.signature,
+                    witness: h1_wit,
+                },
+            )
+            .unwrap(),
+            &ch_adv.kp,
+        );
+        expect_custom(&h1_err, DreggError::Ed448FraudInvalid);
+        assert_eq!(bond(&env, &honest_op.pubkey()), honest_before);
+
+        // -------------------------------------------------------------------------------------
+        // 2. Real `share-fountain` ClusterSession (N = 7, d = 2, depth = 3 Merkle SCRAPE):
+        //    - Holder 0 = liar_op (HolderBehavior::BadDealer) -> FOUNTAIN_SCRAPE_PARITY slash!
+        //    - Holder 1 = honest_op (Honest) -> 0 $DREGG slashed under every witness!
+        // -------------------------------------------------------------------------------------
+        let geo = ClusterGeometry::with_slack(1, 2, 1, 0, 2);
+        let vendors = VendorDiversity::round_robin(geo.n, geo.n as u32, 1, 1);
+        let mut keys = Vec::with_capacity(geo.n);
+        let mut entries = Vec::with_capacity(geo.n);
+        let mut order = Vec::with_capacity(geo.n);
+        for i in 0..geo.n {
+            let sk = match i {
+                0 => Ed448SigningKey::from_seed(*liar_sk.as_seed()),
+                1 => Ed448SigningKey::from_seed(*honest_sk.as_seed()),
+                _ => Ed448SigningKey::from_seed([(0x80 + i) as u8; SECRET_KEY_LEN]),
+            };
+            let x448_pk = X448Secret::from_bytes([(0x40 + i) as u8; 56]).public_key();
+            let mut op_tag = [0u8; 16];
+            op_tag[0] = i as u8;
+            let desc = sign_descriptor(
+                &sk,
+                x448_pk,
+                [i as u8; 32],
+                pq_root,
+                ExecutionDomain::BareMetal {
+                    asn: vendors.vendor_of[i],
+                    operator_tag: op_tag,
+                },
+                ROLE_FOUNTAIN_HOLDER | ROLE_FOUNTAIN_KING,
+                5,
+            );
+            order.push(desc.operator_id);
+            entries.push(DirectoryEntry {
+                descriptor: desc,
+                bonded_dregg: 1_000,
+                mlkem768_ek: None,
+            });
+            keys.push(sk);
+        }
+        let dir = EpochDirectory::new(5, entries).unwrap();
+        let roster = HolderRoster::from_directory(&dir, &order, ROLE_FOUNTAIN_HOLDER | ROLE_FOUNTAIN_KING)
+            .unwrap();
+        let mut session = ClusterSession::new_m61_with_committee(
+            geo,
+            vendors,
+            [0xF0; 32],
+            keys,
+            dir,
+            roster,
+        )
+        .unwrap();
+        session.faults[0].holder = HolderBehavior::BadDealer;
+
+        let mut sf_rng = FountainRng::new(0xC0FFEE);
+        let slots = vec![777u64, 999u64];
+
+        // Honest holder 1: cannot be framed on-chain!
+        let honest_commit = session
+            .deal_signed_scrape_sharing(1, &slots, geo.d(), 3, &mut sf_rng)
+            .unwrap();
+        assert!(session.verify_scrape_commitment(&honest_commit).is_ok());
+        assert!(honest_commit.to_onchain_comp_fault_witness(session.roster()).is_none());
+        let honest_sf_stmt = honest_commit.statement(session.roster()).unwrap();
+        let honest_sf_wit = honest_commit.encode_onchain_witness(&[0, 1, 2, 3]).unwrap();
+        let sf_frame_err = send_err(
+            &mut env,
+            ix_open_ed448_comp_fault_slash(
+                &pid,
+                &ch_adv.kp.pubkey(),
+                &honest_op.pubkey(),
+                &OpenEd448CompFaultArgs {
+                    stmt: honest_sf_stmt.to_bytes(),
+                    sig: honest_commit.sig.0,
+                    witness: honest_sf_wit,
+                },
+            )
+            .unwrap(),
+            &ch_adv.kp,
+        );
+        expect_custom(&sf_frame_err, DreggError::Ed448FraudInvalid);
+        assert_eq!(bond(&env, &honest_op.pubkey()), honest_before);
+
+        // Lying BadDealer holder 0 -> real SlashReceipt::ScrapeParityFault -> slashes $DREGG on-chain!
+        let bad_commit = session
+            .deal_signed_scrape_sharing(0, &slots, geo.d(), 3, &mut sf_rng)
+            .unwrap();
+        let sf_receipt = session.verify_scrape_commitment(&bad_commit).unwrap_err();
+        let (sf_stmt, sf_sig, sf_wit) = sf_receipt
+            .to_onchain_comp_fault_witness(session.roster())
+            .unwrap();
+        let ch_sf = new_challenger(&mut env);
+        let liar_before_3 = bond(&env, &liar_op.pubkey());
+        let mut log_sf = CuLog::new("live_share_fountain_scrape_slash");
+        assert_eq!(
+            prove_comp_fault(
+                &mut env,
+                &ch_sf,
+                &liar_op.pubkey(),
+                &OpenEd448CompFaultArgs {
+                    stmt: sf_stmt.to_bytes(),
+                    sig: sf_sig.0,
+                    witness: sf_wit,
+                },
+                &mut log_sf,
+            ),
+            job_state::ACCEPTED
+        );
+        log_sf.report();
+        assert!(bond(&env, &liar_op.pubkey()).bonded_amount < liar_before_3.bonded_amount);
     }
 }

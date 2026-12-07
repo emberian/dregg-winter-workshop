@@ -509,7 +509,7 @@ impl FountainRng {
         (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
     }
 
-    /// Centered binomial `CBD(eta)` (supports arbitrary `eta`, e.g., `eta = 256` for `STREAM_CBD_ETA`).
+    /// Centered binomial `CBD(eta)` (supports arbitrary `eta`, e.g., `eta = 512` for `STREAM_CBD_ETA`).
     pub fn next_cbd(&mut self, eta: u32) -> i64 {
         if eta == 0 {
             return 0;

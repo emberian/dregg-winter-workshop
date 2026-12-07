@@ -474,13 +474,8 @@ impl SingleColumnPtq1Proof {
                 out[141] = 0;
             }
             Some(actual) => {
-                if actual == self.claimed_dot_mod_q5 {
-                    out[140] = 1;
-                    out[141] = 2;
-                } else {
-                    out[140] = 2;
-                    out[141] = 3;
-                }
+                out[140] = 2;
+                out[141] = if actual == self.claimed_dot_mod_q5 { 2 } else { 3 };
                 out[142..146].copy_from_slice(&self.row_t.to_le_bytes());
                 out[146..150].copy_from_slice(&self.col_j.to_le_bytes());
                 out[150..158].copy_from_slice(&self.claimed_dot_mod_q5.to_le_bytes());
@@ -597,8 +592,8 @@ impl SingleColumnPtq1Proof {
     /// Exact 198-byte `PTJ1` job account state matching `dreggference-col-dispute` (`JOB_SIZE = 198`).
     ///
     /// When `actual_dot` is `None`, returns the post-ix-1 committed state (`status = 1, verdict = 0`).
-    /// When `actual_dot` is `Some(actual)`, returns the post-ix-4 resolved state
-    /// (`honest => status = 1, verdict = 2`; `fraud => status = 2, verdict = 3`).
+    /// When `actual_dot` is `Some(actual)`, returns the post-ix-4 final resolved state
+    /// (`honest => status = 2, verdict = 2`; `fraud => status = 2, verdict = 3`).
     pub fn to_col_dispute_job_account_bytes(
         &self,
         claimant: &[u8; 32],
@@ -617,13 +612,8 @@ impl SingleColumnPtq1Proof {
                 out[141] = 0;
             }
             Some(actual) => {
-                if actual == self.claimed_dot_mod_q5 {
-                    out[140] = 1;
-                    out[141] = 2;
-                } else {
-                    out[140] = 2;
-                    out[141] = 3;
-                }
+                out[140] = 2;
+                out[141] = if actual == self.claimed_dot_mod_q5 { 2 } else { 3 };
                 out[142..146].copy_from_slice(&self.row_t.to_le_bytes());
                 out[146..150].copy_from_slice(&self.col_j.to_le_bytes());
                 out[150..158].copy_from_slice(&self.claimed_dot_mod_q5.to_le_bytes());
@@ -1273,7 +1263,7 @@ mod tests {
         }
 
         // ix-4: resolve(job, cache, resolve_witness, row_t).
-        if &cache[4..40] != &job[4..40] || cache[44] as usize != groups || (row_t as usize) >= m {
+        if job[140] != 1 || &cache[4..40] != &job[4..40] || cache[44] as usize != groups || (row_t as usize) >= m {
             return Err("bad resolve header");
         }
         let row_depth = col_dispute_tree_depth(m as u64);
@@ -1306,10 +1296,10 @@ mod tests {
             return Err("output tree mismatch");
         }
         let actual = dot_ptq1_column_mod_q5(row_i40, &cache[45..]);
+        job[140] = 2;
         if actual == claimed {
             job[141] = 2;
         } else {
-            job[140] = 2;
             job[141] = 3;
         }
         job[142..146].copy_from_slice(&row_t.to_le_bytes());
@@ -1351,8 +1341,8 @@ mod tests {
         assert_eq!(&job[..4], &COL_DISPUTE_JOB_TAG);
         assert_eq!(job.len(), COL_DISPUTE_JOB_SIZE);
         assert_eq!(&job[166..198], &source_job);
-        assert_eq!(job[140], 1); // status = output committed (still open to further coords)
-        assert_eq!(job[141], 2); // verdict = honest opening
+        assert_eq!(job[140], 2); // status = resolved (final)
+        assert_eq!(job[141], 2); // verdict = honest worker exonerated
         assert_eq!(cache, expected_cache);
         assert_eq!(
             job,
@@ -1490,7 +1480,22 @@ mod tests {
                 col_dispute_matrix_node,
             )
             .expect("generalized PTJ1 resolves");
-            assert_eq!((job[140], job[141]), (1, 2), "K={k} honest verdict");
+            assert_eq!((job[140], job[141]), (2, 2), "K={k} honest final verdict");
+            let resolved_snapshot = job;
+            assert_eq!(
+                hfhss_wire::col_dispute::resolve_ptj1_with(
+                    &mut job,
+                    &cache,
+                    &witness,
+                    row_t,
+                    col_dispute_row_leaf,
+                    |t, j, c| col_dispute_output_leaf(t, j, u64::from_le_bytes(*c)),
+                    col_dispute_matrix_node,
+                ),
+                Err(0),
+                "re-resolving an exonerated PTJ1 job must fail closed"
+            );
+            assert_eq!(job, resolved_snapshot);
         }
     }
 
