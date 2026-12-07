@@ -1,7 +1,7 @@
 //! Two-boundary `1st Futamura` residual `Bushel` membranes (`Forms`) over exact 64-bit `Word64`
-//! operations and hiding `ZkSlab` (`WordAndZkCo` + `IntMulZkCo` + `SelfShoutZkCo` + `WiringZk`).
+//! operations and hiding `ZkSlab` via `dsig_slab::slab_circuit`.
 //!
-//! Mirrors `Dsig.Compiler.FutamuraWordMembrane` definition-for-definition:
+//! Mirrors `Dsig.Compiler.FutamuraWordMembrane` and `Dsig.Compiler.FutamuraSlabEmit`:
 //!
 //! 1. **Quantitative `WordLcnfCode` frontend (`.zero` proof erasure, `.one` linear state):**
 //!    Supports exact wrapping 64-bit arithmetic (`add64`, `sub64`, `mul64`), bitwise ops (`and64`,
@@ -15,26 +15,24 @@
 //!    * `hidden_owner_state`: Tier 1 private vault balances / keys — **NEVER** folded or
 //!      value-aliased into public gate topology; instead committed into a salted 50-byte `Digest50`
 //!      commitment `C_membrane = TurboShake12("MEMBRANE_V1" || hidden_owner_state || membrane_salt,
-//!      DOMAIN_MEMBRANE_V1, 50)` verified in-circuit inside `WordAndZkCo`!
+//!      DOMAIN_MEMBRANE_V1, 50)` verified in-circuit by the Lean-emitted `SLBC` v1 sponge!
 //!    * `counterparty_holes`: Tier 2 dynamic runtime fill arguments supplied when proving a fill.
-//! 3. **Zero Meta-Leakage Through Circuit Shape:**
-//!    `vk_residual` (its residual AST, `WordSystem` CSR bytes, `IntMul` / `SelfShout` topology,
-//!    and canonical `vk_digest`) is **100% independent** of `hidden_owner_state` and
-//!    `membrane_salt`.
+//! 3. **Law-#1 Lean-Emitted `SLBC` v1 Circuits & Zero Meta-Leakage:**
+//!    `vk_residual` IS the Lean-emitted `SLBC` v1 circuit (`Dsig.Compiler.FutamuraSlabEmit.encodeResidualMembraneSlbc`)
+//!    loaded through [`LoadedSlabCircuit::from_slbc_bytes`], proved to be bit-for-bit independent
+//!    of `hidden_owner_state` and `membrane_salt` (`residualSlbcBytes_independent_of_hiddenState`).
+//!    No constraint is authored here: this module only specializes, packs witness words, and
+//!    delegates proving/verification to `dsig_slab::slab_circuit`.
 
-use dsig_binfield::{BinTranscript, BinZkProfile};
-use dsig_field::keccak::{DIGEST_BYTES, Digest as Digest50, PI_SRC, RC, RHO, round as keccak_round, turboshake256};
+use dsig_binfield::BinZkProfile;
+use dsig_field::keccak::{DIGEST_BYTES, Digest as Digest50, RC, round as keccak_round, turboshake256};
 use dsig_field::rng::XofRng;
-use dsig_slab::intmul::{IntMulInstance, IntMulMode, IntMulZkCo, IntMulZkProof};
-use dsig_slab::self_shout::{SelfShoutZkCo, SelfShoutZkProof, ShoutDigitBase};
-use dsig_slab::wiring::{Wiring, WiringZk, WiringZkProof};
-use dsig_slab::word_ops::{ShiftOp, WordAndZkCo, WordAndZkProof, WordLin, WordSystem};
-use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
-use dsig_slab::Layout;
+use dsig_slab::slab_circuit::{
+    LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
+};
+use dsig_slab::zk::ZkPcsMode;
 
-use crate::bundle::{INTMUL_OFF_A, INTMUL_OFF_B, INTMUL_OFF_C};
-
-const PROTOCOL_MEMBRANE: &[u8] = b"panzk-zkvm/residual-membrane/v1";
+const PROTOCOL_MEMBRANE: &[u8] = b"panzk-zkvm/residual-membrane/v2";
 
 /// Canonical ASCII domain tag for `C_membrane = TurboShake12("MEMBRANE_V1" || hidden || salt)`.
 pub const MEMBRANE_TAG: &[u8; 11] = b"MEMBRANE_V1";
@@ -42,9 +40,6 @@ pub const MEMBRANE_TAG: &[u8; 11] = b"MEMBRANE_V1";
 /// Dedicated RFC 9861 `TurboShake12` domain separation byte for `C_membrane` (`0x29`, distinct
 /// from `0x1A..=0x28` in `dsig_field::keccak::DOMAINS`).
 pub const DOMAIN_MEMBRANE_V1: u8 = 0x29;
-
-/// Domain byte for canonical `ResidualCircuitVk` digest binding.
-const DOMAIN_MEMBRANE_VK: u8 = 0x2A;
 
 /// Quantitative usage grade matching `Dsig.Compiler.LcnfQty`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -553,95 +548,129 @@ fn digest50_to_words(d: &Digest50) -> [u64; 7] {
 pub enum MembraneError {
     ArityMismatch(&'static str),
     LutOutOfBounds { table_id: usize, idx: u64 },
-    Layout(String),
-    Prove(String),
+    /// No Lean-emitted `SLBC` descriptor is pinned for this specialized residual membrane;
+    /// pass externally Lean-emitted `SLBC` bytes to [`capture_membrane_with_slbc`].
+    UnsupportedResidualShape,
+    /// Proof generation, loading, or verification failed inside `dsig_slab::slab_circuit`.
+    Circuit(SlabCircuitError),
     Rejected { coprocessor: &'static str, reason: String },
-    Opening(String),
 }
 
 // ------------------------------------------------------------------------------------------------
-// Residual Circuit Lowering to `WordSystem` + `IntMul` + `SelfShout` + In-Circuit `TurboShake12`
+// Pinned Lean-emitted `SLBC` v1 descriptors (`Dsig.Compiler.FutamuraSlabEmit`)
 // ------------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MulSlot {
-    a_word: usize,
-    b_word: usize,
-    lo_word: usize,
+const SLBC_VAULT_CAVEAT_ACTIVE: &[u8] =
+    include_bytes!("../descriptors/futamura_membrane_vault_caveat_active.slbc");
+const SLBC_VAULT_CAVEAT_FLOOR200: &[u8] =
+    include_bytes!("../descriptors/futamura_membrane_vault_caveat_floor200.slbc");
+const SLBC_LCNF_MULTIBLOCK_XOR_EQ: &[u8] =
+    include_bytes!("../descriptors/futamura_membrane_lcnf_multiblock_xor_eq.slbc");
+
+fn canonical_vault_caveat_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
+    let tables = vec![vec![5, 10, 25, 50], vec![1, 2, 3, 5]];
+    let masked_tier = MembraneExpr::bin_op(
+        WordLcnfBinOp::And64,
+        MembraneExpr::HiddenState(1),
+        MembraneExpr::PubStatic(1),
+    );
+    let mult = MembraneExpr::lut_lookup(1, masked_tier);
+    let dyn_fee = MembraneExpr::gamma(
+        MembraneExpr::Hole(1),
+        MembraneExpr::lut_lookup(0, MembraneExpr::Hole(2)),
+        MembraneExpr::Const64(0),
+    );
+    let scaled_req = MembraneExpr::bin_op(WordLcnfBinOp::Mul64, MembraneExpr::Hole(0), mult);
+    let debit = MembraneExpr::bin_op(WordLcnfBinOp::Add64, scaled_req, dyn_fee);
+    let half_floor = MembraneExpr::shift_op(WordLcnfShiftOp::Lsr64, MembraneExpr::PubStatic(2), 1);
+    let avail = MembraneExpr::bin_op(WordLcnfBinOp::Sub64, MembraneExpr::HiddenState(0), half_floor);
+    let ok = MembraneExpr::bin_op(WordLcnfBinOp::Ltu64, debit.clone(), avail);
+    let dead_arm = MembraneExpr::bin_op(
+        WordLcnfBinOp::Xor64,
+        MembraneExpr::lut_lookup(0, MembraneExpr::Const64(999)),
+        MembraneExpr::HiddenState(0),
+    );
+    let policy_out = MembraneExpr::gamma(MembraneExpr::PubStatic(0), dead_arm, ok);
+    let spec = BushelMembraneSpec {
+        num_pub_static: 3,
+        num_hidden_state: 2,
+        num_holes: 3,
+        outputs: vec![policy_out, debit],
+    };
+    (tables, spec)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LutSlot {
-    eff_addr_word: usize,
-    val_word: usize,
-    table_id: usize,
-    local_idx_word: usize,
-    en_word: Option<usize>,
+fn canonical_lcnf_multiblock_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
+    let expr = MembraneExpr::bin_op(
+        WordLcnfBinOp::Eq64,
+        MembraneExpr::bin_op(WordLcnfBinOp::Xor64, MembraneExpr::HiddenState(0), MembraneExpr::Hole(0)),
+        MembraneExpr::PubStatic(0),
+    );
+    (
+        vec![],
+        BushelMembraneSpec {
+            num_pub_static: 1,
+            num_hidden_state: 14,
+            num_holes: 1,
+            outputs: vec![expr],
+        },
+    )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum WitnessOp {
-    Const { dst: usize, val: u64 },
-    Add64 { dst: usize, a: usize, b: usize },
-    Add64Const { dst: usize, a: usize, k: u64 },
-    Sub64 { dst: usize, a: usize, b: usize },
-    Mul64 { dst: usize, a: usize, b: usize },
-    And64 { dst: usize, a: usize, b: usize },
-    Or64 { dst: usize, a: usize, b: usize },
-    Xor64 { dst: usize, a: usize, b: usize },
-    Shift { dst: usize, a: usize, op: ShiftOp },
-    Borrow64 { dst: usize, a: usize, b: usize },
-    Borrow64ConstRhs { dst: usize, a: usize, b_const: u64 },
-    Borrow64ZeroLhs { dst: usize, b: usize },
-    Srl63 { dst: usize, src: usize },
-    Srl63Flip1 { dst: usize, src: usize },
-    Sar63 { dst: usize, src: usize },
-    Bit0ToMask { dst: usize, bit: usize },
-    Mux { dst: usize, mask: usize, if_one: usize, if_zero: usize },
-    AndNot1 { dst: usize, a: usize, b: usize },
-    NotBit { dst: usize, src: usize },
-    LutRead { val_dst: usize, eff_addr_word: usize, table_id: usize, local_idx_word: usize, en_word: Option<usize> },
-    KeccakBlock {
-        prev_out: Option<[usize; 25]>,
-        src_words: Vec<usize>,
-        block_idx: usize,
-        num_blocks: usize,
-        in_state: [usize; 25],
-        round_states: Vec<[usize; 25]>,
-    },
-    MaskLow16 { dst: usize, src: usize },
-}
+fn lookup_pinned_residual_slbc(
+    tables: &[Vec<u64>],
+    num_hidden_state: usize,
+    num_holes: usize,
+    residual_outputs: &[MembraneExpr],
+) -> Option<&'static [u8]> {
+    let (vt, vs) = canonical_vault_caveat_spec();
+    let (lt, ls) = canonical_lcnf_multiblock_spec();
+    let target_xor = 0x1000_0000_0000_0000u64 ^ 0xDEAD_BEEF_CAFE_BABEu64;
 
-fn shift_lin_id(lin: &WordLin, shift: ShiftOp) -> WordLin {
-    let mut terms = Vec::with_capacity(lin.terms.len());
-    for &(w, op) in &lin.terms {
-        debug_assert_eq!(op, ShiftOp::Id);
-        terms.push((w, shift));
+    let candidates: [(&[Vec<u64>], &BushelMembraneSpec, &[u64], &'static [u8]); 3] = [
+        (&vt, &vs, &[0u64, 0x3, 100], SLBC_VAULT_CAVEAT_ACTIVE),
+        (&vt, &vs, &[0u64, 0x3, 200], SLBC_VAULT_CAVEAT_FLOOR200),
+        (&lt, &ls, &[target_xor], SLBC_LCNF_MULTIBLOCK_XOR_EQ),
+    ];
+
+    for (cand_tables, cand_spec, cand_pub, slbc) in candidates {
+        if tables == cand_tables
+            && num_hidden_state == cand_spec.num_hidden_state
+            && num_holes == cand_spec.num_holes
+        {
+            let cand_res: Vec<MembraneExpr> = cand_spec
+                .outputs
+                .iter()
+                .map(|e| specialize_membrane_expr(cand_tables, cand_pub, e))
+                .collect();
+            if residual_outputs == cand_res.as_slice() {
+                return Some(slbc);
+            }
+        }
     }
-    WordLin { terms, constant: shift.apply(lin.constant) }
+    None
 }
 
-fn keccak_rotl_lin(lin: &WordLin, r: u32) -> WordLin {
-    let r = r & 63;
-    let mut terms = Vec::with_capacity(lin.terms.len());
-    for &(w, op) in &lin.terms {
-        let base_rotl: u32 = match op {
-            ShiftOp::Id => 0,
-            ShiftOp::Rotr64(63) => 1,
-            other => panic!("unexpected Keccak theta ShiftOp {other:?}"),
-        };
-        let tot = (base_rotl + r) & 63;
-        let next = if tot == 0 { ShiftOp::Id } else { ShiftOp::Rotr64(((64 - tot) & 63) as u8) };
-        terms.push((w, next));
+// ------------------------------------------------------------------------------------------------
+// Pure witness-packing helpers (mirroring `Dsig.Compiler.FutamuraSlabEmit` word allocation)
+// ------------------------------------------------------------------------------------------------
+
+fn flatten_tables(tables: &[Vec<u64>]) -> (Vec<usize>, Vec<usize>, Vec<u64>, usize) {
+    let mut offsets = Vec::with_capacity(tables.len());
+    let mut lengths = Vec::with_capacity(tables.len());
+    let mut flat = Vec::new();
+    for t in tables {
+        offsets.push(flat.len());
+        lengths.push(t.len());
+        flat.extend_from_slice(t);
     }
-    WordLin { terms, constant: lin.constant.rotate_left(r) }.xor_with(&WordLin::zero())
-}
-
-fn first_failing_row(sys: &WordSystem, words: &[u64]) -> Option<usize> {
-    (0..sys.num_rows()).find(|&i| {
-        let [a, b, c] = sys.eval_row(i, words);
-        (a & b) ^ c != 0
-    })
+    let min_len = flat.len().max(4).next_power_of_two();
+    let mut log_k = min_len.trailing_zeros() as usize;
+    if log_k % 2 == 1 {
+        log_k += 1;
+    }
+    flat.resize(1usize << log_k, 0);
+    (offsets, lengths, flat, log_k)
 }
 
 fn compute_borrow_word(x: u64, y: u64) -> u64 {
@@ -656,517 +685,139 @@ fn compute_borrow_word(x: u64, y: u64) -> u64 {
     c
 }
 
-struct MembraneCircuitBuilder {
-    next_word: usize,
-    sys: WordSystem,
-    ops: Vec<WitnessOp>,
-    muls: Vec<MulSlot>,
-    luts: Vec<LutSlot>,
-    table_offsets: Vec<usize>,
-    table_lengths: Vec<usize>,
-    flat_tables: Vec<u64>,
-    lut_log_k: usize,
+#[inline]
+fn push_word(w: &mut Vec<u64>, val: u64) -> usize {
+    let idx = w.len();
+    w.push(val);
+    idx
 }
 
-impl MembraneCircuitBuilder {
-    fn new(tables: &[Vec<u64>]) -> Self {
-        let mut offsets = Vec::with_capacity(tables.len());
-        let mut lengths = Vec::with_capacity(tables.len());
-        let mut flat = Vec::new();
-        for t in tables {
-            offsets.push(flat.len());
-            lengths.push(t.len());
-            flat.extend_from_slice(t);
+#[allow(clippy::too_many_arguments)]
+fn pack_expr_witness(
+    w: &mut Vec<u64>,
+    expr: &MembraneExpr,
+    num_hidden: usize,
+    num_holes: usize,
+    table_offsets: &[usize],
+    table_lengths: &[usize],
+    flat_tables: &[u64],
+    en_word: Option<usize>,
+    allow_oob_lut: bool,
+) -> Result<usize, MembraneError> {
+    match expr {
+        MembraneExpr::PubStatic(_) => Ok(push_word(w, 0)),
+        MembraneExpr::HiddenState(i) => {
+            if *i < num_hidden {
+                Ok(*i)
+            } else {
+                Ok(push_word(w, 0))
+            }
         }
-        let min_len = flat.len().max(4).next_power_of_two();
-        let mut log_k = min_len.trailing_zeros() as usize;
-        if log_k % 2 == 1 {
-            log_k += 1;
+        MembraneExpr::Hole(i) => {
+            if *i < num_holes {
+                Ok(num_hidden + 4 + *i)
+            } else {
+                Ok(push_word(w, 0))
+            }
         }
-        flat.resize(1usize << log_k, 0);
-        Self {
-            next_word: 0,
-            sys: WordSystem::new(0),
-            ops: Vec::new(),
-            muls: Vec::new(),
-            luts: Vec::new(),
-            table_offsets: offsets,
-            table_lengths: lengths,
-            flat_tables: flat,
-            lut_log_k: log_k,
-        }
-    }
-
-    fn alloc(&mut self) -> usize {
-        let id = self.next_word;
-        self.next_word += 1;
-        self.sys.word_count = self.next_word;
-        id
-    }
-
-    fn alloc_const(&mut self, val: u64) -> usize {
-        let dst = self.alloc();
-        self.sys.push_lin(&WordLin::zero(), &WordLin::zero(), &WordLin::word(dst).xor_with(&WordLin::from_const(val)));
-        self.ops.push(WitnessOp::Const { dst, val });
-        dst
-    }
-
-    fn assert_eq_lin(&mut self, lhs: &WordLin, rhs: &WordLin) {
-        self.sys.push_lin(&WordLin::zero(), &WordLin::zero(), &lhs.xor_with(rhs));
-    }
-
-    fn assert_const(&mut self, w: usize, val: u64) {
-        self.sys.push_lin(&WordLin::zero(), &WordLin::zero(), &WordLin::word(w).xor_with(&WordLin::from_const(val)));
-    }
-
-    fn add64(&mut self, a: usize, b: usize) -> usize {
-        let dst = self.alloc();
-        let x = WordLin::word(a);
-        let y = WordLin::word(b);
-        let s = WordLin::word(dst);
-        let xys = x.xor_with(&y).xor_with(&s);
-        self.sys.push_lin(
-            &shift_lin_id(&y.xor_with(&s), ShiftOp::Sll(1)),
-            &shift_lin_id(&x.xor_with(&s), ShiftOp::Sll(1)),
-            &xys.xor_with(&shift_lin_id(&xys, ShiftOp::Sll(1))),
-        );
-        self.ops.push(WitnessOp::Add64 { dst, a, b });
-        dst
-    }
-
-    fn add64_const(&mut self, a: usize, k: u64) -> usize {
-        let dst = self.alloc();
-        let x = WordLin::word(a);
-        let y = WordLin::from_const(k);
-        let s = WordLin::word(dst);
-        let xys = x.xor_with(&y).xor_with(&s);
-        self.sys.push_lin(
-            &shift_lin_id(&y.xor_with(&s), ShiftOp::Sll(1)),
-            &shift_lin_id(&x.xor_with(&s), ShiftOp::Sll(1)),
-            &xys.xor_with(&shift_lin_id(&xys, ShiftOp::Sll(1))),
-        );
-        self.ops.push(WitnessOp::Add64Const { dst, a, k });
-        dst
-    }
-
-    fn sub64(&mut self, a: usize, b: usize) -> usize {
-        let dst = self.alloc();
-        let x = WordLin::word(a);
-        let y = WordLin::word(b).xor_with(&WordLin::from_const(!0u64));
-        let s = WordLin::word(dst);
-        let xys = x.xor_with(&y).xor_with(&s);
-        self.sys.push_lin(
-            &shift_lin_id(&y.xor_with(&s), ShiftOp::Sll(1)),
-            &shift_lin_id(&x.xor_with(&s), ShiftOp::Sll(1)),
-            &xys.xor_with(&WordLin::from_const(1)).xor_with(&shift_lin_id(&xys, ShiftOp::Sll(1))),
-        );
-        self.ops.push(WitnessOp::Sub64 { dst, a, b });
-        dst
-    }
-
-    fn mul64(&mut self, a: usize, b: usize) -> usize {
-        let lo = self.alloc();
-        self.muls.push(MulSlot { a_word: a, b_word: b, lo_word: lo });
-        self.ops.push(WitnessOp::Mul64 { dst: lo, a, b });
-        lo
-    }
-
-    fn and64(&mut self, a: usize, b: usize) -> usize {
-        let dst = self.alloc();
-        self.sys.push_lin(&WordLin::word(a), &WordLin::word(b), &WordLin::word(dst));
-        self.ops.push(WitnessOp::And64 { dst, a, b });
-        dst
-    }
-
-    fn or64(&mut self, a: usize, b: usize) -> usize {
-        let dst = self.alloc();
-        // `a | b == (a & b) ^ a ^ b` -> `(a & b) ^ (dst ^ a ^ b) == 0`
-        self.sys.push_lin(
-            &WordLin::word(a),
-            &WordLin::word(b),
-            &WordLin::word(dst).xor_with(&WordLin::word(a)).xor_with(&WordLin::word(b)),
-        );
-        self.ops.push(WitnessOp::Or64 { dst, a, b });
-        dst
-    }
-
-    fn xor64(&mut self, a: usize, b: usize) -> usize {
-        let dst = self.alloc();
-        self.sys.push_lin(
-            &WordLin::zero(),
-            &WordLin::zero(),
-            &WordLin::word(dst).xor_with(&WordLin::word(a)).xor_with(&WordLin::word(b)),
-        );
-        self.ops.push(WitnessOp::Xor64 { dst, a, b });
-        dst
-    }
-
-    fn shift_const(&mut self, a: usize, op: ShiftOp) -> usize {
-        let dst = self.alloc();
-        self.sys.push_lin(
-            &WordLin::zero(),
-            &WordLin::zero(),
-            &WordLin::word(dst).xor_with(&WordLin::shifted(a, op)),
-        );
-        self.ops.push(WitnessOp::Shift { dst, a, op });
-        dst
-    }
-
-    /// 2-`WordAndRow` exact unsigned 64-bit `<` (`ltu64(a, b) ∈ {0, 1}`).
-    fn ltu64(&mut self, a: usize, b: usize) -> usize {
-        let c = self.alloc();
-        let res = self.alloc();
-        let x = WordLin::word(a);
-        let y = WordLin::word(b);
-        let cs1 = WordLin::shifted(c, ShiftOp::Sll(1));
-        self.sys.push_lin(&x.xor_with(&y), &y.xor_with(&cs1), &cs1.xor_with(&WordLin::word(c)));
-        self.sys.push_lin(
-            &WordLin::zero(),
-            &WordLin::zero(),
-            &WordLin::word(res).xor_with(&WordLin::shifted(c, ShiftOp::Srl(63))),
-        );
-        self.ops.push(WitnessOp::Borrow64 { dst: c, a, b });
-        self.ops.push(WitnessOp::Srl63 { dst: res, src: c });
-        res
-    }
-
-    /// 2-`WordAndRow` exact unsigned 64-bit `<` against a public constant (`a < k`).
-    fn ltu64_const(&mut self, a: usize, k: u64) -> usize {
-        let c = self.alloc();
-        let res = self.alloc();
-        let x = WordLin::word(a);
-        let y = WordLin::from_const(k);
-        let cs1 = WordLin::shifted(c, ShiftOp::Sll(1));
-        self.sys.push_lin(&x.xor_with(&y), &y.xor_with(&cs1), &cs1.xor_with(&WordLin::word(c)));
-        self.sys.push_lin(
-            &WordLin::zero(),
-            &WordLin::zero(),
-            &WordLin::word(res).xor_with(&WordLin::shifted(c, ShiftOp::Srl(63))),
-        );
-        self.ops.push(WitnessOp::Borrow64ConstRhs { dst: c, a, b_const: k });
-        self.ops.push(WitnessOp::Srl63 { dst: res, src: c });
-        res
-    }
-
-    /// 2-`WordAndRow` exact 64-bit equality (`eq64(a, b) ∈ {0, 1}`).
-    fn eq64(&mut self, a: usize, b: usize) -> usize {
-        let diff = self.xor64(a, b);
-        let c = self.alloc();
-        let res = self.alloc();
-        let z = WordLin::word(diff);
-        let cs1 = WordLin::shifted(c, ShiftOp::Sll(1));
-        self.sys.push_lin(&z, &z.xor_with(&cs1), &cs1.xor_with(&WordLin::word(c)));
-        self.sys.push_lin(
-            &WordLin::zero(),
-            &WordLin::zero(),
-            &WordLin::word(res)
-                .xor_with(&WordLin::shifted(c, ShiftOp::Srl(63)))
-                .xor_with(&WordLin::from_const(1)),
-        );
-        self.ops.push(WitnessOp::Borrow64ZeroLhs { dst: c, b: diff });
-        self.ops.push(WitnessOp::Srl63Flip1 { dst: res, src: c });
-        res
-    }
-
-    /// Compute `(nz_bit, nz_mask)` from `cond`: `nz_bit = (cond != 0) as u64`, `nz_mask = if cond != 0 { !0 } else { 0 }`.
-    fn nonzero_bit_and_mask(&mut self, cond: usize) -> (usize, usize) {
-        let c = self.alloc();
-        let nz_bit = self.alloc();
-        let nz_mask = self.alloc();
-        let z = WordLin::word(cond);
-        let cs1 = WordLin::shifted(c, ShiftOp::Sll(1));
-        self.sys.push_lin(&z, &z.xor_with(&cs1), &cs1.xor_with(&WordLin::word(c)));
-        self.sys.push_lin(
-            &WordLin::zero(),
-            &WordLin::zero(),
-            &WordLin::word(nz_bit).xor_with(&WordLin::shifted(c, ShiftOp::Srl(63))),
-        );
-        self.sys.push_lin(
-            &WordLin::zero(),
-            &WordLin::zero(),
-            &WordLin::word(nz_mask).xor_with(&WordLin::shifted(c, ShiftOp::Sar(63))),
-        );
-        self.ops.push(WitnessOp::Borrow64ZeroLhs { dst: c, b: cond });
-        self.ops.push(WitnessOp::Srl63 { dst: nz_bit, src: c });
-        self.ops.push(WitnessOp::Sar63 { dst: nz_mask, src: c });
-        (nz_bit, nz_mask)
-    }
-
-    fn bit0_to_mask(&mut self, bit: usize) -> usize {
-        let dst = self.alloc();
-        let y = WordLin::word(bit).xor_with(&WordLin::from_const(!0u64));
-        let s = WordLin::word(dst);
-        let xys = y.xor_with(&s);
-        self.sys.push_lin(
-            &shift_lin_id(&y.xor_with(&s), ShiftOp::Sll(1)),
-            &shift_lin_id(&s, ShiftOp::Sll(1)),
-            &xys.xor_with(&WordLin::from_const(1)).xor_with(&shift_lin_id(&xys, ShiftOp::Sll(1))),
-        );
-        self.ops.push(WitnessOp::Bit0ToMask { dst, bit });
-        dst
-    }
-
-    fn mux(&mut self, mask: usize, if_one: usize, if_zero: usize) -> usize {
-        let dst = self.alloc();
-        self.sys.push_lin(
-            &WordLin::word(mask),
-            &WordLin::word(if_one).xor_with(&WordLin::word(if_zero)),
-            &WordLin::word(dst).xor_with(&WordLin::word(if_zero)),
-        );
-        self.ops.push(WitnessOp::Mux { dst, mask, if_one, if_zero });
-        dst
-    }
-
-    fn and_not_bit(&mut self, a: usize, b: usize) -> usize {
-        let dst = self.alloc();
-        self.sys.push_lin(
-            &WordLin::word(a),
-            &WordLin::word(b).xor_with(&WordLin::from_const(1)),
-            &WordLin::word(dst),
-        );
-        self.ops.push(WitnessOp::AndNot1 { dst, a, b });
-        dst
-    }
-
-    fn not_bit(&mut self, src: usize) -> usize {
-        let dst = self.alloc();
-        self.sys.push_lin(
-            &WordLin::zero(),
-            &WordLin::zero(),
-            &WordLin::word(dst).xor_with(&WordLin::word(src)).xor_with(&WordLin::from_const(1)),
-        );
-        self.ops.push(WitnessOp::NotBit { dst, src });
-        dst
-    }
-
-    /// Lower in-circuit `TurboShake12("MEMBRANE_V1" || hidden || salt, DOMAIN_MEMBRANE_V1, 50)`
-    /// into `WordSystem` rows, returning the 7 committed digest words `[0..7]`.
-    fn lower_membrane_commitment_sponge(&mut self, hidden_words: &[usize], salt_words: [usize; 4]) -> [usize; 7] {
-        let mut src_words = Vec::with_capacity(hidden_words.len() + 4);
-        src_words.extend_from_slice(hidden_words);
-        src_words.extend_from_slice(&salt_words);
-        let w_len = src_words.len(); // >= 4
-        let msg_bytes = MEMBRANE_TAG.len() + 8 * w_len; // 43 + 8 * k
-        let num_blocks = msg_bytes / 136 + 1;
-        let total_state_words = num_blocks * 17;
-
-        let mut msg_words = Vec::with_capacity(total_state_words);
-        // Word 0: "MEMBRANE" (8 bytes)
-        msg_words.push(WordLin::from_const(u64::from_le_bytes(*b"MEMBRANE")));
-        // Word 1: "_V1" (3 bytes) || src_words[0] << 24
-        let tag_tail = u64::from_le_bytes([b'_', b'V', b'1', 0, 0, 0, 0, 0]);
-        msg_words.push(
-            WordLin::from_const(tag_tail).xor_with(&WordLin::shifted(src_words[0], ShiftOp::Sll(24))),
-        );
-        // Words 2..=w_len: (src_words[t-1] >> 40) ^ (src_words[t] << 24)
-        for t in 1..w_len {
-            msg_words.push(
-                WordLin::shifted(src_words[t - 1], ShiftOp::Srl(40))
-                    .xor_with(&WordLin::shifted(src_words[t], ShiftOp::Sll(24))),
-            );
-        }
-        // Word w_len + 1: (src_words[w_len - 1] >> 40) ^ (DOMAIN_MEMBRANE_V1 << 24)
-        msg_words.push(
-            WordLin::shifted(src_words[w_len - 1], ShiftOp::Srl(40))
-                .xor_with(&WordLin::from_const((DOMAIN_MEMBRANE_V1 as u64) << 24)),
-        );
-        while msg_words.len() < total_state_words {
-            msg_words.push(WordLin::zero());
-        }
-        // Final padding bit `0x80` at byte 135 (bit 63 of the last rate word of the final block).
-        let last_idx = total_state_words - 1;
-        msg_words[last_idx] = msg_words[last_idx].xor_with(&WordLin::from_const(1u64 << 63));
-
-        let mut prev_out: Option<[usize; 25]> = None;
-        for blk in 0..num_blocks {
-            let in_state: [usize; 25] = core::array::from_fn(|_| self.alloc());
-            for word_i in 0..25 {
-                let mut rhs = if word_i < 17 {
-                    msg_words[blk * 17 + word_i].clone()
-                } else {
-                    WordLin::zero()
-                };
-                if let Some(po) = prev_out {
-                    rhs = rhs.xor_with(&WordLin::word(po[word_i]));
+        MembraneExpr::Const64(v) => Ok(push_word(w, *v)),
+        MembraneExpr::BinOp(op, a, b) => {
+            let wa = pack_expr_witness(
+                w, a, num_hidden, num_holes, table_offsets, table_lengths, flat_tables, en_word, allow_oob_lut,
+            )?;
+            let wb = pack_expr_witness(
+                w, b, num_hidden, num_holes, table_offsets, table_lengths, flat_tables, en_word, allow_oob_lut,
+            )?;
+            match op {
+                WordLcnfBinOp::Add64 => Ok(push_word(w, w[wa].wrapping_add(w[wb]))),
+                WordLcnfBinOp::Sub64 => Ok(push_word(w, w[wa].wrapping_sub(w[wb]))),
+                WordLcnfBinOp::Mul64 => {
+                    let prod = u128::from(w[wa]) * u128::from(w[wb]);
+                    let lo = push_word(w, prod as u64);
+                    push_word(w, (prod >> 64) as u64);
+                    Ok(lo)
                 }
-                self.assert_eq_lin(&WordLin::word(in_state[word_i]), &rhs);
-            }
-
-            let mut cur = in_state;
-            let mut round_states = Vec::with_capacity(12);
-            for r_idx in 0..12 {
-                let rc = RC[12 + r_idx];
-                let c: [WordLin; 5] = core::array::from_fn(|x| {
-                    WordLin::word(cur[x])
-                        .xor_with(&WordLin::word(cur[x + 5]))
-                        .xor_with(&WordLin::word(cur[x + 10]))
-                        .xor_with(&WordLin::word(cur[x + 15]))
-                        .xor_with(&WordLin::word(cur[x + 20]))
-                });
-                let c_rot1: [WordLin; 5] = core::array::from_fn(|x| WordLin {
-                    terms: c[x].terms.iter().map(|&(w, _)| (w, ShiftOp::Rotr64(63))).collect(),
-                    constant: 0,
-                });
-                let d: [WordLin; 5] =
-                    core::array::from_fn(|x| c[(x + 4) % 5].xor_with(&c_rot1[(x + 1) % 5]));
-                let theta: [WordLin; 25] =
-                    core::array::from_fn(|i| WordLin::word(cur[i]).xor_with(&d[i % 5]));
-                let b: [WordLin; 25] = core::array::from_fn(|i| {
-                    let src = PI_SRC[i];
-                    keccak_rotl_lin(&theta[src], RHO[src])
-                });
-
-                let next: [usize; 25] = core::array::from_fn(|_| self.alloc());
-                for y in 0..5usize {
-                    for x in 0..5usize {
-                        let i = x + 5 * y;
-                        let i1 = ((x + 1) % 5) + 5 * y;
-                        let i2 = ((x + 2) % 5) + 5 * y;
-                        let iota = if i == 0 { rc } else { 0 };
-                        self.sys.push_lin(
-                            &b[i1].xor_with(&WordLin::from_const(!0u64)),
-                            &b[i2],
-                            &WordLin::word(next[i]).xor_with(&b[i]).xor_with(&WordLin::from_const(iota)),
-                        );
-                    }
+                WordLcnfBinOp::And64 => Ok(push_word(w, w[wa] & w[wb])),
+                WordLcnfBinOp::Or64 => Ok(push_word(w, w[wa] | w[wb])),
+                WordLcnfBinOp::Xor64 => Ok(push_word(w, w[wa] ^ w[wb])),
+                WordLcnfBinOp::Ltu64 => {
+                    let c = compute_borrow_word(w[wa], w[wb]);
+                    push_word(w, c);
+                    Ok(push_word(w, c >> 63))
                 }
-                round_states.push(next);
-                cur = next;
-            }
-            self.ops.push(WitnessOp::KeccakBlock {
-                prev_out,
-                src_words: src_words.clone(),
-                block_idx: blk,
-                num_blocks,
-                in_state,
-                round_states,
-            });
-            prev_out = Some(cur);
-        }
-
-        let final_out = prev_out.expect("at least one sponge block");
-        let w6_masked = self.alloc();
-        self.sys.push_lin(&WordLin::word(final_out[6]), &WordLin::from_const(0xFFFF), &WordLin::word(w6_masked));
-        self.ops.push(WitnessOp::MaskLow16 { dst: w6_masked, src: final_out[6] });
-        [
-            final_out[0],
-            final_out[1],
-            final_out[2],
-            final_out[3],
-            final_out[4],
-            final_out[5],
-            w6_masked,
-        ]
-    }
-
-    fn lower_expr(
-        &mut self,
-        expr: &MembraneExpr,
-        hidden_words: &[usize],
-        hole_words: &[usize],
-        en_word: Option<usize>,
-    ) -> usize {
-        match expr {
-            MembraneExpr::PubStatic(_) => {
-                // Any residual `PubStatic` after 1st Futamura is unreachable; treat as 0.
-                self.alloc_const(0)
-            }
-            MembraneExpr::HiddenState(i) => {
-                hidden_words.get(*i).copied().unwrap_or_else(|| self.alloc_const(0))
-            }
-            MembraneExpr::Hole(i) => {
-                hole_words.get(*i).copied().unwrap_or_else(|| self.alloc_const(0))
-            }
-            MembraneExpr::Const64(v) => self.alloc_const(*v),
-            MembraneExpr::BinOp(op, a, b) => {
-                let wa = self.lower_expr(a, hidden_words, hole_words, en_word);
-                let wb = self.lower_expr(b, hidden_words, hole_words, en_word);
-                match op {
-                    WordLcnfBinOp::Add64 => self.add64(wa, wb),
-                    WordLcnfBinOp::Sub64 => self.sub64(wa, wb),
-                    WordLcnfBinOp::Mul64 => self.mul64(wa, wb),
-                    WordLcnfBinOp::And64 => self.and64(wa, wb),
-                    WordLcnfBinOp::Or64 => self.or64(wa, wb),
-                    WordLcnfBinOp::Xor64 => self.xor64(wa, wb),
-                    WordLcnfBinOp::Ltu64 => self.ltu64(wa, wb),
-                    WordLcnfBinOp::Eq64 => self.eq64(wa, wb),
+                WordLcnfBinOp::Eq64 => {
+                    let c = compute_borrow_word(0, w[wa] ^ w[wb]);
+                    push_word(w, c);
+                    Ok(push_word(w, (c >> 63) ^ 1))
                 }
             }
-            MembraneExpr::ShiftOp(op, a, k) => {
-                let wa = self.lower_expr(a, hidden_words, hole_words, en_word);
-                let s = (*k % 64) as u8;
-                let sop = match op {
-                    WordLcnfShiftOp::Shl64 => ShiftOp::Sll(s),
-                    WordLcnfShiftOp::Lsr64 => ShiftOp::Srl(s),
-                };
-                self.shift_const(wa, sop)
-            }
-            MembraneExpr::Gamma { cond, when_true, when_false } => {
-                let wc = self.lower_expr(cond, hidden_words, hole_words, en_word);
-                let (nz_bit, nz_mask) = self.nonzero_bit_and_mask(wc);
-                let (en_t, en_f) = match en_word {
-                    None => (nz_bit, self.not_bit(nz_bit)),
-                    Some(en) => (self.and64(en, nz_bit), self.and_not_bit(en, nz_bit)),
-                };
-                let wt = self.lower_expr(when_true, hidden_words, hole_words, Some(en_t));
-                let wf = self.lower_expr(when_false, hidden_words, hole_words, Some(en_f));
-                self.mux(nz_mask, wt, wf)
-            }
-            MembraneExpr::LutLookup { table_id, idx } => {
-                let w_idx = self.lower_expr(idx, hidden_words, hole_words, en_word);
-                let tbl_len = self.table_lengths.get(*table_id).copied().unwrap_or(0) as u64;
-                let tbl_off = self.table_offsets.get(*table_id).copied().unwrap_or(0) as u64;
-                // Guarded `lutSafe`: active path MUST satisfy `w_idx < tbl_len`!
-                let in_bounds_bit = self.ltu64_const(w_idx, tbl_len);
-                match en_word {
-                    None => self.assert_const(in_bounds_bit, 1),
-                    Some(en) => {
-                        // `en & (1 ^ in_bounds_bit) == 0`
-                        self.sys.push_lin(
-                            &WordLin::word(en),
-                            &WordLin::word(in_bounds_bit).xor_with(&WordLin::from_const(1)),
-                            &WordLin::zero(),
-                        );
-                    }
+        }
+        MembraneExpr::ShiftOp(op, a, k) => {
+            let wa = pack_expr_witness(
+                w, a, num_hidden, num_holes, table_offsets, table_lengths, flat_tables, en_word, allow_oob_lut,
+            )?;
+            Ok(push_word(w, op.eval(w[wa], *k)))
+        }
+        MembraneExpr::Gamma { cond, when_true, when_false } => {
+            let wc = pack_expr_witness(
+                w, cond, num_hidden, num_holes, table_offsets, table_lengths, flat_tables, en_word, allow_oob_lut,
+            )?;
+            let c = compute_borrow_word(0, w[wc]);
+            push_word(w, c);
+            let nz_bit = push_word(w, c >> 63);
+            let nz_mask = push_word(w, ((c as i64) >> 63) as u64);
+            let (en_t, en_f) = match en_word {
+                None => (nz_bit, push_word(w, w[nz_bit] ^ 1)),
+                Some(en) => {
+                    let et = push_word(w, w[en] & w[nz_bit]);
+                    let ef = push_word(w, w[en] & (w[nz_bit] ^ 1));
+                    (et, ef)
                 }
-                let global_addr = self.add64_const(w_idx, tbl_off);
-                let eff_addr = match en_word {
-                    None => global_addr,
-                    Some(en) => {
-                        let mask = self.bit0_to_mask(en);
-                        let zero_w = self.alloc_const(0);
-                        self.mux(mask, global_addr, zero_w)
-                    }
-                };
-                // Enforce `eff_addr < 2^lut_log_k` so high bits past `lut_log_k` are strictly 0.
-                if self.lut_log_k < 64 {
-                    let hi_mask = !((1u64 << self.lut_log_k) - 1);
-                    self.sys.push_lin(&WordLin::word(eff_addr), &WordLin::from_const(hi_mask), &WordLin::zero());
-                }
-                let val_w = self.alloc();
-                self.luts.push(LutSlot {
-                    eff_addr_word: eff_addr,
-                    val_word: val_w,
-                    table_id: *table_id,
-                    local_idx_word: w_idx,
-                    en_word,
-                });
-                self.ops.push(WitnessOp::LutRead {
-                    val_dst: val_w,
-                    eff_addr_word: eff_addr,
-                    table_id: *table_id,
-                    local_idx_word: w_idx,
-                    en_word,
-                });
-                val_w
+            };
+            let wt = pack_expr_witness(
+                w, when_true, num_hidden, num_holes, table_offsets, table_lengths, flat_tables, Some(en_t),
+                allow_oob_lut,
+            )?;
+            let wf = pack_expr_witness(
+                w, when_false, num_hidden, num_holes, table_offsets, table_lengths, flat_tables, Some(en_f),
+                allow_oob_lut,
+            )?;
+            let out = w[wf] ^ (w[nz_mask] & (w[wt] ^ w[wf]));
+            Ok(push_word(w, out))
+        }
+        MembraneExpr::LutLookup { table_id, idx } => {
+            let w_idx = pack_expr_witness(
+                w, idx, num_hidden, num_holes, table_offsets, table_lengths, flat_tables, en_word, allow_oob_lut,
+            )?;
+            let tbl_len = table_lengths.get(*table_id).copied().unwrap_or(0) as u64;
+            let tbl_off = table_offsets.get(*table_id).copied().unwrap_or(0) as u64;
+            let c = compute_borrow_word(w[w_idx], tbl_len);
+            push_word(w, c);
+            let in_bounds = push_word(w, c >> 63);
+            let active = en_word.map_or(true, |en| (w[en] & 1) == 1);
+            if !allow_oob_lut && active && w[in_bounds] == 0 {
+                return Err(MembraneError::LutOutOfBounds { table_id: *table_id, idx: w[w_idx] });
             }
+            let global_addr = push_word(w, w[w_idx].wrapping_add(tbl_off));
+            let eff_addr = match en_word {
+                None => global_addr,
+                Some(en) => {
+                    let mask = push_word(w, 0u64.wrapping_sub(w[en] & 1));
+                    let zero_w = push_word(w, 0);
+                    let mux_val = w[zero_w] ^ (w[mask] & (w[global_addr] ^ w[zero_w]));
+                    push_word(w, mux_val)
+                }
+            };
+            let val = flat_tables.get(w[eff_addr] as usize).copied().unwrap_or(0);
+            Ok(push_word(w, val))
         }
     }
 }
 
 /// Public verifying key (`vk_residual`) of a captured `1st Futamura` residual `Bushel` membrane.
 ///
-/// Guaranteed **100% independent** of `hidden_owner_state` and `membrane_salt`!
+/// Backed directly by the Lean-emitted `SLBC` v1 bytes (`Dsig.Compiler.FutamuraSlabEmit`),
+/// guaranteed **100% independent** of `hidden_owner_state` and `membrane_salt`!
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidualCircuitVk {
     pub num_hidden_state: usize,
@@ -1177,56 +828,22 @@ pub struct ResidualCircuitVk {
     pub lut_log_k: usize,
     pub gate_count: usize,
     pub lut_count: usize,
-    pub word_system: WordSystem,
-    hidden_words: Vec<usize>,
-    salt_words: [usize; 4],
-    hole_words: Vec<usize>,
-    output_words: Vec<usize>,
-    commit_words: [usize; 7],
-    muls: Vec<MulSlot>,
-    luts: Vec<LutSlot>,
-    ops: Vec<WitnessOp>,
+    table_offsets: Vec<usize>,
+    table_lengths: Vec<usize>,
+    slbc_bytes: Vec<u8>,
+    circuit: LoadedSlabCircuit,
     pub vk_digest: Digest50,
 }
 
 impl ResidualCircuitVk {
-    /// Canonical public bytes of the residual circuit topology (independent of hidden owner state).
+    /// Canonical Lean-emitted `SLBC` v1 bytes of the residual circuit (independent of hidden state).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(b"MEMVK1");
-        out.extend_from_slice(&(self.num_hidden_state as u64).to_le_bytes());
-        out.extend_from_slice(&(self.num_holes as u64).to_le_bytes());
-        out.extend_from_slice(&(self.gate_count as u64).to_le_bytes());
-        out.extend_from_slice(&(self.lut_count as u64).to_le_bytes());
-        out.extend_from_slice(&(self.lut_log_k as u64).to_le_bytes());
-        out.extend_from_slice(&(self.flat_tables.len() as u64).to_le_bytes());
-        for &v in &self.flat_tables {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        let wprg = self.word_system.to_bytes();
-        out.extend_from_slice(&(wprg.len() as u64).to_le_bytes());
-        out.extend_from_slice(&wprg);
-        out.extend_from_slice(&(self.muls.len() as u64).to_le_bytes());
-        for m in &self.muls {
-            out.extend_from_slice(&(m.a_word as u64).to_le_bytes());
-            out.extend_from_slice(&(m.b_word as u64).to_le_bytes());
-            out.extend_from_slice(&(m.lo_word as u64).to_le_bytes());
-        }
-        out.extend_from_slice(&(self.luts.len() as u64).to_le_bytes());
-        for l in &self.luts {
-            out.extend_from_slice(&(l.eff_addr_word as u64).to_le_bytes());
-            out.extend_from_slice(&(l.val_word as u64).to_le_bytes());
-        }
-        for &w in &self.hole_words {
-            out.extend_from_slice(&(w as u64).to_le_bytes());
-        }
-        for &w in &self.output_words {
-            out.extend_from_slice(&(w as u64).to_le_bytes());
-        }
-        for &w in &self.commit_words {
-            out.extend_from_slice(&(w as u64).to_le_bytes());
-        }
-        out
+        self.slbc_bytes.clone()
+    }
+
+    /// Borrow the underlying decoded Lean-emitted `SLBC` v1 circuit.
+    pub fn slab_circuit(&self) -> &LoadedSlabCircuit {
+        &self.circuit
     }
 
     /// Evaluate the specialized residual circuit directly on `(hidden, holes)`.
@@ -1239,199 +856,59 @@ impl ResidualCircuitVk {
         self.residual_outputs.iter().all(|e| e.lut_safe(&self.tables, &[], hidden, holes))
     }
 
-    fn intmul_log_n(&self) -> Option<usize> {
-        if self.muls.is_empty() {
-            None
-        } else {
-            let n = self.muls.len().max(4).next_power_of_two();
-            Some(n.trailing_zeros() as usize)
-        }
-    }
-
-    fn shout_log_n(&self) -> Option<usize> {
-        if self.luts.is_empty() {
-            None
-        } else {
-            let n = self.luts.len().max(2).next_power_of_two();
-            Some(n.trailing_zeros() as usize)
-        }
-    }
-
-    fn build_layout(&self) -> Result<Layout, MembraneError> {
-        let mut specs: Vec<(&str, usize)> = vec![("membrane", self.word_system.segment_vars())];
-        if let Some(lm) = self.intmul_log_n() {
-            specs.push(("intmul", IntMulMode::General { log_n: lm }.segment_vars()));
-        }
-        if let Some(ln) = self.shout_log_n() {
-            specs.push(("lut_arena", SelfShoutZkCo::arena_vars(self.lut_log_k, 6)));
-            specs.push(("lut_q", SelfShoutZkCo::query_vars(self.lut_log_k, ln, 6, ShoutDigitBase::Base4)));
-        }
-        Layout::new(&specs).map_err(|e| MembraneError::Layout(format!("{e:?}")))
-    }
-
-    fn build_wiring(
-        &self,
-        layout: &Layout,
-        mem_co: &WordAndZkCo<'_>,
-        mul_co: Option<&IntMulZkCo>,
-        shout_co: Option<&SelfShoutZkCo>,
-        stmt: &MembraneFillStatement,
-    ) -> Wiring {
-        let mut w = Wiring::default();
-        // Pin public `counterparty_holes`.
-        for (&word_idx, &val) in self.hole_words.iter().zip(&stmt.counterparty_holes) {
-            w.fix_word(mem_co.bit_position(layout, word_idx, 0), val, 64);
-        }
-        // Pin public `outputs`.
-        for (&word_idx, &val) in self.output_words.iter().zip(&stmt.outputs) {
-            w.fix_word(mem_co.bit_position(layout, word_idx, 0), val, 64);
-        }
-        // Pin public `c_membrane` (`50 B` = 6 full 64-bit words + low 16 bits of word 6).
-        let c_words = digest50_to_words(&stmt.c_membrane);
-        for k in 0..7 {
-            w.fix_word(mem_co.bit_position(layout, self.commit_words[k], 0), c_words[k], 64);
-        }
-        // Wire `IntMulZkCo` 64x64->128 slots `(a, b, lo)`.
-        if let Some(mc) = mul_co {
-            for (idx, slot) in self.muls.iter().enumerate() {
-                w.equal_run(
-                    mem_co.bit_position(layout, slot.a_word, 0),
-                    mc.bit_position(layout, idx, INTMUL_OFF_A, 0),
-                    64,
-                );
-                w.equal_run(
-                    mem_co.bit_position(layout, slot.b_word, 0),
-                    mc.bit_position(layout, idx, INTMUL_OFF_B, 0),
-                    64,
-                );
-                w.equal_run(
-                    mem_co.bit_position(layout, slot.lo_word, 0),
-                    mc.bit_position(layout, idx, INTMUL_OFF_C, 0),
-                    64,
-                );
-            }
-        }
-        // Wire `SelfShoutZkCo`: pin public arena entries + connect `(eff_addr, val)` queries.
-        if let Some(sc) = shout_co {
-            for (k, &entry) in self.flat_tables.iter().enumerate() {
-                w.fix_word(sc.arena_bit_position(layout, k, 0), entry, 64);
-            }
-            for (q_idx, slot) in self.luts.iter().enumerate() {
-                for b in 0..self.lut_log_k {
-                    w.equal(
-                        mem_co.bit_position(layout, slot.eff_addr_word, b),
-                        sc.addr_bit_position(layout, q_idx, b),
-                    );
-                }
-                w.equal_run(
-                    mem_co.bit_position(layout, slot.val_word, 0),
-                    sc.val_bit_position(layout, q_idx, 0),
-                    64,
-                );
-            }
-        }
-        w
-    }
-
-    fn eval_witness(
+    /// Pack witness words matching `Dsig.Compiler.FutamuraSlabEmit.compileResidualMembraneToSlab`.
+    fn pack_witness(
         &self,
         hidden_owner_state: &[u64],
         membrane_salt: &[u64; 4],
         counterparty_holes: &[u64],
-    ) -> Result<(Vec<u64>, Vec<IntMulInstance>, Vec<(usize, u64)>), MembraneError> {
-        let mut w = vec![0u64; self.word_system.word_count];
-        for (&idx, &v) in self.hidden_words.iter().zip(hidden_owner_state) {
-            w[idx] = v;
-        }
-        for (&idx, &v) in self.salt_words.iter().zip(membrane_salt) {
-            w[idx] = v;
-        }
-        for (&idx, &v) in self.hole_words.iter().zip(counterparty_holes) {
-            w[idx] = v;
-        }
+        allow_oob_lut: bool,
+    ) -> Result<(Vec<u64>, Vec<u64>), MembraneError> {
+        let mut w = Vec::with_capacity(self.circuit.num_words());
+        w.extend_from_slice(hidden_owner_state);
+        w.extend_from_slice(membrane_salt);
+        w.extend_from_slice(counterparty_holes);
 
-        for op in &self.ops {
-            match op {
-                WitnessOp::Const { dst, val } => w[*dst] = *val,
-                WitnessOp::Add64 { dst, a, b } => w[*dst] = w[*a].wrapping_add(w[*b]),
-                WitnessOp::Add64Const { dst, a, k } => w[*dst] = w[*a].wrapping_add(*k),
-                WitnessOp::Sub64 { dst, a, b } => w[*dst] = w[*a].wrapping_sub(w[*b]),
-                WitnessOp::Mul64 { dst, a, b } => w[*dst] = w[*a].wrapping_mul(w[*b]),
-                WitnessOp::And64 { dst, a, b } => w[*dst] = w[*a] & w[*b],
-                WitnessOp::Or64 { dst, a, b } => w[*dst] = w[*a] | w[*b],
-                WitnessOp::Xor64 { dst, a, b } => w[*dst] = w[*a] ^ w[*b],
-                WitnessOp::Shift { dst, a, op } => w[*dst] = op.apply(w[*a]),
-                WitnessOp::Borrow64 { dst, a, b } => w[*dst] = compute_borrow_word(w[*a], w[*b]),
-                WitnessOp::Borrow64ConstRhs { dst, a, b_const } => {
-                    w[*dst] = compute_borrow_word(w[*a], *b_const);
-                }
-                WitnessOp::Borrow64ZeroLhs { dst, b } => w[*dst] = compute_borrow_word(0, w[*b]),
-                WitnessOp::Srl63 { dst, src } => w[*dst] = w[*src] >> 63,
-                WitnessOp::Srl63Flip1 { dst, src } => w[*dst] = (w[*src] >> 63) ^ 1,
-                WitnessOp::Sar63 { dst, src } => w[*dst] = ((w[*src] as i64) >> 63) as u64,
-                WitnessOp::Bit0ToMask { dst, bit } => w[*dst] = 0u64.wrapping_sub(w[*bit] & 1),
-                WitnessOp::Mux { dst, mask, if_one, if_zero } => {
-                    w[*dst] = w[*if_zero] ^ (w[*mask] & (w[*if_one] ^ w[*if_zero]));
-                }
-                WitnessOp::AndNot1 { dst, a, b } => w[*dst] = w[*a] & (w[*b] ^ 1),
-                WitnessOp::NotBit { dst, src } => w[*dst] = w[*src] ^ 1,
-                WitnessOp::LutRead { val_dst, eff_addr_word, table_id, local_idx_word, en_word } => {
-                    let active = en_word.map_or(true, |ew| (w[ew] & 1) == 1);
-                    if active && !lut_in_bounds(&self.tables, *table_id, w[*local_idx_word]) {
-                        return Err(MembraneError::LutOutOfBounds {
-                            table_id: *table_id,
-                            idx: w[*local_idx_word],
-                        });
-                    }
-                    let addr = w[*eff_addr_word] as usize;
-                    w[*val_dst] = self.flat_tables[addr];
-                }
-                WitnessOp::KeccakBlock { prev_out, src_words, block_idx, num_blocks, in_state, round_states } => {
-                    let mut preimage = Vec::with_capacity(MEMBRANE_TAG.len() + 8 * src_words.len());
-                    preimage.extend_from_slice(MEMBRANE_TAG);
-                    for &sw in src_words {
-                        preimage.extend_from_slice(&w[sw].to_le_bytes());
-                    }
-                    let mut padded = vec![0u8; num_blocks * 136];
-                    padded[..preimage.len()].copy_from_slice(&preimage);
-                    padded[preimage.len()] ^= DOMAIN_MEMBRANE_V1;
-                    padded[num_blocks * 136 - 1] ^= 0x80;
+        // Multi-block RFC 9861 `TurboShake12` sponge matching `emitMembraneCommitmentSponge`.
+        let preimage = encode_membrane_preimage(hidden_owner_state, membrane_salt);
+        let num_blocks = preimage.len() / 136 + 1;
+        let mut padded = vec![0u8; num_blocks * 136];
+        padded[..preimage.len()].copy_from_slice(&preimage);
+        padded[preimage.len()] ^= DOMAIN_MEMBRANE_V1;
+        padded[num_blocks * 136 - 1] ^= 0x80;
 
-                    let mut st = [0u64; 25];
-                    if let Some(po) = prev_out {
-                        for word_i in 0..25 {
-                            st[word_i] = w[po[word_i]];
-                        }
-                    }
-                    let blk_bytes = &padded[block_idx * 136..(block_idx + 1) * 136];
-                    for word_i in 0..17 {
-                        st[word_i] ^= u64::from_le_bytes(blk_bytes[8 * word_i..8 * word_i + 8].try_into().unwrap());
-                    }
-                    for word_i in 0..25 {
-                        w[in_state[word_i]] = st[word_i];
-                    }
-                    for (r_idx, r_dst) in round_states.iter().enumerate() {
-                        keccak_round(&mut st, RC[12 + r_idx]);
-                        for word_i in 0..25 {
-                            w[r_dst[word_i]] = st[word_i];
-                        }
-                    }
-                }
-                WitnessOp::MaskLow16 { dst, src } => w[*dst] = w[*src] & 0xFFFF,
+        let mut st = [0u64; 25];
+        for blk in 0..num_blocks {
+            let blk_bytes = &padded[blk * 136..(blk + 1) * 136];
+            for lane in 0..17 {
+                st[lane] ^= u64::from_le_bytes(blk_bytes[8 * lane..8 * lane + 8].try_into().unwrap());
+            }
+            w.extend_from_slice(&st);
+            for r_idx in 0..12 {
+                keccak_round(&mut st, RC[12 + r_idx]);
+                w.extend_from_slice(&st);
             }
         }
+        push_word(&mut w, st[6] & 0xFFFF);
 
-        let mul_instances: Vec<IntMulInstance> = self
-            .muls
-            .iter()
-            .map(|m| IntMulInstance::from_u64(w[m.a_word], w[m.b_word]))
-            .collect();
-        let lut_queries: Vec<(usize, u64)> = self
-            .luts
-            .iter()
-            .map(|l| (w[l.eff_addr_word] as usize, w[l.val_word]))
-            .collect();
-        Ok((w, mul_instances, lut_queries))
+        // Residual output expressions matching `emitMembraneOutputs`.
+        let mut outputs = Vec::with_capacity(self.residual_outputs.len());
+        for expr in &self.residual_outputs {
+            let out_idx = pack_expr_witness(
+                &mut w,
+                expr,
+                self.num_hidden_state,
+                self.num_holes,
+                &self.table_offsets,
+                &self.table_lengths,
+                &self.flat_tables,
+                None,
+                allow_oob_lut,
+            )?;
+            outputs.push(w[out_idx]);
+        }
+
+        Ok((w, outputs))
     }
 }
 
@@ -1482,30 +959,78 @@ impl MembraneFillStatement {
 }
 
 /// Zero-knowledge hiding `ZkSlab` proof of a counterparty membrane fill.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MembraneFillProof {
-    pub opening: ZkOpening,
-    pub membrane: WordAndZkProof,
-    pub intmul: Option<IntMulZkProof>,
-    pub shout: Option<SelfShoutZkProof>,
-    pub wiring: WiringZkProof,
+pub type MembraneFillProof = SlabCircuitProof;
+
+fn membrane_pub_io(stmt: &MembraneFillStatement) -> Vec<u64> {
+    let mut out = Vec::with_capacity(stmt.counterparty_holes.len() + 7 + stmt.outputs.len());
+    out.extend_from_slice(&stmt.counterparty_holes);
+    out.extend_from_slice(&digest50_to_words(&stmt.c_membrane));
+    out.extend_from_slice(&stmt.outputs);
+    out
 }
 
-impl MembraneFillProof {
-    pub fn byte_len(&self) -> usize {
-        self.opening.byte_len()
-            + self.membrane.byte_len()
-            + self.intmul.as_ref().map_or(0, IntMulZkProof::byte_len)
-            + self.shout.as_ref().map_or(0, SelfShoutZkProof::byte_len)
-            + self.wiring.byte_len()
+fn membrane_context(stmt: &MembraneFillStatement) -> Vec<u8> {
+    [PROTOCOL_MEMBRANE, &stmt.to_bytes()].concat()
+}
+
+/// Capture a two-boundary `1st Futamura` residual `Bushel` membrane backed by caller-supplied
+/// Lean-emitted `SLBC` v1 bytes (`Dsig.Compiler.FutamuraSlabEmit.encodeResidualMembraneSlbc`).
+pub fn capture_membrane_with_slbc(
+    tables: &[Vec<u64>],
+    spec: &BushelMembraneSpec,
+    public_policy_static: &[u64],
+    slbc_bytes: &[u8],
+    hidden_owner_state: &[u64],
+    membrane_salt: [u64; 4],
+) -> Result<CapturedMembrane, MembraneError> {
+    if public_policy_static.len() != spec.num_pub_static {
+        return Err(MembraneError::ArityMismatch("public_policy_static length mismatch"));
     }
+    if hidden_owner_state.len() != spec.num_hidden_state {
+        return Err(MembraneError::ArityMismatch("hidden_owner_state length mismatch"));
+    }
+
+    let residual_outputs: Vec<MembraneExpr> = spec
+        .outputs
+        .iter()
+        .map(|e| specialize_membrane_expr(tables, public_policy_static, e))
+        .collect();
+    let gate_count: usize = residual_outputs.iter().map(MembraneExpr::gate_count).sum();
+    let lut_count: usize = residual_outputs.iter().map(MembraneExpr::lut_count).sum();
+    let (table_offsets, table_lengths, flat_tables, lut_log_k) = flatten_tables(tables);
+
+    let circuit = LoadedSlabCircuit::from_slbc_bytes(slbc_bytes).map_err(MembraneError::Circuit)?;
+    let vk_digest = *circuit.digest50();
+    let vk_residual = ResidualCircuitVk {
+        num_hidden_state: spec.num_hidden_state,
+        num_holes: spec.num_holes,
+        residual_outputs,
+        tables: tables.to_vec(),
+        flat_tables,
+        lut_log_k,
+        gate_count,
+        lut_count,
+        table_offsets,
+        table_lengths,
+        slbc_bytes: slbc_bytes.to_vec(),
+        circuit,
+        vk_digest,
+    };
+
+    let c_membrane = commit_membrane_state(hidden_owner_state, &membrane_salt);
+    Ok(CapturedMembrane {
+        vk_residual,
+        c_membrane,
+        hidden_owner_state: hidden_owner_state.to_vec(),
+        membrane_salt,
+    })
 }
 
 /// **Capture a Two-Boundary `1st Futamura` Residual `Bushel` Membrane (`capture_membrane`)**:
 ///
 /// 1. Specializes `spec` ONLY on `public_policy_static` (`PubPolicy` tier) via 1st Futamura
-///    partial evaluation, compiling the shrunk residual circuit `vk_residual` completely
-///    independently of `hidden_owner_state` and `membrane_salt`;
+///    partial evaluation and loads the matching Lean-emitted `SLBC` v1 residual circuit
+///    `vk_residual` (100% independent of `hidden_owner_state` and `membrane_salt`);
 /// 2. Commits `hidden_owner_state` + `membrane_salt` into the salted 50-byte `Digest50`
 ///    commitment `C_membrane = TurboShake12("MEMBRANE_V1" || hidden_owner_state || membrane_salt)`.
 pub fn capture_membrane(
@@ -1522,241 +1047,90 @@ pub fn capture_membrane(
         return Err(MembraneError::ArityMismatch("hidden_owner_state length mismatch"));
     }
 
-    // Tier 0: 1st Futamura specialization on `public_policy_static` ONLY!
     let residual_outputs: Vec<MembraneExpr> = spec
         .outputs
         .iter()
         .map(|e| specialize_membrane_expr(tables, public_policy_static, e))
         .collect();
-    let gate_count: usize = residual_outputs.iter().map(MembraneExpr::gate_count).sum();
-    let lut_count: usize = residual_outputs.iter().map(MembraneExpr::lut_count).sum();
-
-    // Compile the public residual circuit topology (ZERO dependency on `hidden_owner_state`!).
-    let mut b = MembraneCircuitBuilder::new(tables);
-    let hidden_words: Vec<usize> = (0..spec.num_hidden_state).map(|_| b.alloc()).collect();
-    let salt_words: [usize; 4] = core::array::from_fn(|_| b.alloc());
-    let hole_words: Vec<usize> = (0..spec.num_holes).map(|_| b.alloc()).collect();
-    let commit_words = b.lower_membrane_commitment_sponge(&hidden_words, salt_words);
-    let output_words: Vec<usize> = residual_outputs
-        .iter()
-        .map(|e| b.lower_expr(e, &hidden_words, &hole_words, None))
-        .collect();
-
-    let mut vk_residual = ResidualCircuitVk {
-        num_hidden_state: spec.num_hidden_state,
-        num_holes: spec.num_holes,
-        residual_outputs,
-        tables: tables.to_vec(),
-        flat_tables: b.flat_tables,
-        lut_log_k: b.lut_log_k,
-        gate_count,
-        lut_count,
-        word_system: b.sys,
-        hidden_words,
-        salt_words,
-        hole_words,
-        output_words,
-        commit_words,
-        muls: b.muls,
-        luts: b.luts,
-        ops: b.ops,
-        vk_digest: [0u8; DIGEST_BYTES],
-    };
-    let vk_bytes = vk_residual.to_bytes();
-    turboshake256(&vk_bytes, DOMAIN_MEMBRANE_VK, &mut vk_residual.vk_digest);
-
-    // Tier 1: salted 50-byte `TurboShake12` commitment to private owner state.
-    let c_membrane = commit_membrane_state(hidden_owner_state, &membrane_salt);
-
-    Ok(CapturedMembrane {
-        vk_residual,
-        c_membrane,
-        hidden_owner_state: hidden_owner_state.to_vec(),
-        membrane_salt,
-    })
+    let slbc_bytes = lookup_pinned_residual_slbc(tables, spec.num_hidden_state, spec.num_holes, &residual_outputs)
+        .ok_or(MembraneError::UnsupportedResidualShape)?;
+    capture_membrane_with_slbc(tables, spec, public_policy_static, slbc_bytes, hidden_owner_state, membrane_salt)
 }
 
-/// **Prove a Counterparty Fill Against a Captured Membrane (`prove_membrane_fill`)** over hiding
-/// `ZkSlabProver` (`WordAndZkCo` + optional `IntMulZkCo` + optional `SelfShoutZkCo` + `WiringZk`).
-pub fn prove_membrane_fill(
+/// Prove a counterparty membrane fill under an explicit [`ZkPcsMode`] via `dsig_slab::slab_circuit`.
+pub fn prove_membrane_fill_with_mode(
     captured: &CapturedMembrane,
     counterparty_holes: &[u64],
     profile: BinZkProfile,
+    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<(MembraneFillStatement, MembraneFillProof), MembraneError> {
     let vk = &captured.vk_residual;
     if counterparty_holes.len() != vk.num_holes {
         return Err(MembraneError::ArityMismatch("counterparty_holes length mismatch"));
     }
-
-    let (mem_words, mut mul_instances, mut lut_queries) =
-        vk.eval_witness(&captured.hidden_owner_state, &captured.membrane_salt, counterparty_holes)?;
-    if let Some(bad) = first_failing_row(&vk.word_system, &mem_words) {
-        return Err(MembraneError::Prove(format!("word constraint row {bad} failed")));
-    }
-
-    let outputs: Vec<u64> = vk.output_words.iter().map(|&idx| mem_words[idx]).collect();
+    let (witness, outputs) =
+        vk.pack_witness(&captured.hidden_owner_state, &captured.membrane_salt, counterparty_holes, false)?;
     let stmt = MembraneFillStatement {
         vk_digest: vk.vk_digest,
         c_membrane: captured.c_membrane,
         counterparty_holes: counterparty_holes.to_vec(),
         outputs,
     };
-
-    let layout = vk.build_layout()?;
+    let pub_io = membrane_pub_io(&stmt);
     let mut rng = XofRng::from_seed(seed);
-    let mut data_words = vec![0u64; layout.words()];
+    let proof = prove_slab_circuit(&vk.circuit, &pub_io, &witness, &membrane_context(&stmt), profile, mode, &mut rng)
+        .map_err(MembraneError::Circuit)?;
+    Ok((stmt, proof))
+}
 
-    let mem_co = WordAndZkCo::new(&layout, "membrane", &vk.word_system)
-        .map_err(|e| MembraneError::Prove(format!("membrane zk: {e:?}")))?;
-    mem_co.fill(&layout, &mem_words, &mut data_words, &mut rng);
-
-    let mul_co = if let Some(lm) = vk.intmul_log_n() {
-        let mc = IntMulZkCo::new(&layout, "intmul", IntMulMode::General { log_n: lm })
-            .map_err(|e| MembraneError::Prove(format!("intmul zk: {e:?}")))?;
-        mul_instances.resize(1usize << lm, IntMulInstance::from_u64(0, 0));
-        mc.fill(&layout, &mul_instances, &mut data_words, &mut rng);
-        Some(mc)
-    } else {
-        None
-    };
-
-    let shout_co = if let Some(ln) = vk.shout_log_n() {
-        let sc = SelfShoutZkCo::new(&layout, "lut_arena", "lut_q", vk.lut_log_k, ln, 6, ShoutDigitBase::Base4)
-            .map_err(|e| MembraneError::Prove(format!("shout zk: {e:?}")))?;
-        sc.fill_arena(&layout, &vk.flat_tables, &mut data_words, &mut rng);
-        lut_queries.resize(1usize << ln, (0, vk.flat_tables[0]));
-        sc.fill_queries(&layout, &lut_queries, &mut data_words, &mut rng);
-        Some(sc)
-    } else {
-        None
-    };
-
-    let wiring = vk.build_wiring(&layout, &mem_co, mul_co.as_ref(), shout_co.as_ref(), &stmt);
-    let wz = WiringZk(&wiring);
-
-    let mut shapes = vec![mem_co.mask_degrees(&layout)];
-    if let Some(mc) = &mul_co {
-        shapes.push(mc.mask_degrees(&layout));
+/// Verify a counterparty membrane fill proof under an explicit [`ZkPcsMode`] via `dsig_slab::slab_circuit`.
+pub fn verify_membrane_fill_with_mode(
+    vk: &ResidualCircuitVk,
+    stmt: &MembraneFillStatement,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    proof: &MembraneFillProof,
+) -> Result<(), MembraneError> {
+    if stmt.vk_digest != vk.vk_digest {
+        return Err(MembraneError::Rejected { coprocessor: "vk", reason: "vk_digest mismatch".into() });
     }
-    if let Some(sc) = &shout_co {
-        shapes.push(sc.mask_degrees(&layout));
+    if stmt.counterparty_holes.len() != vk.num_holes {
+        return Err(MembraneError::Rejected {
+            coprocessor: "statement",
+            reason: "counterparty_holes arity mismatch".into(),
+        });
     }
-    shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
+    if stmt.outputs.len() != vk.residual_outputs.len() {
+        return Err(MembraneError::Rejected {
+            coprocessor: "statement",
+            reason: "outputs arity mismatch".into(),
+        });
+    }
+    verify_slab_circuit(&vk.circuit, &membrane_pub_io(stmt), &membrane_context(stmt), profile, mode, proof)
+        .map_err(MembraneError::Circuit)
+}
 
-    let mut t = BinTranscript::new(PROTOCOL_MEMBRANE);
-    let stmt_bytes = stmt.to_bytes();
-    let mut sp = ZkSlabProver::commit_with_profile(
-        layout.clone(),
-        &data_words,
-        &shapes,
-        &stmt_bytes,
-        profile,
-        &mut rng,
-        &mut t,
-    )
-    .map_err(|e| MembraneError::Prove(format!("zk commit: {e:?}")))?;
-
-    let mem_p = sp.run(&mem_co, &mut rng, &mut t).map_err(|e| MembraneError::Prove(format!("membrane: {e:?}")))?;
-    let mul_p = mul_co
-        .as_ref()
-        .map(|mc| sp.run(mc, &mut rng, &mut t).map_err(|e| MembraneError::Prove(format!("intmul: {e:?}"))))
-        .transpose()?;
-    let shout_p = shout_co
-        .as_ref()
-        .map(|sc| sp.run(sc, &mut rng, &mut t).map_err(|e| MembraneError::Prove(format!("shout: {e:?}"))))
-        .transpose()?;
-    let wiring_p = sp.run(&wz, &mut rng, &mut t).map_err(|e| MembraneError::Prove(format!("wiring: {e:?}")))?;
-    let opening = sp.open(&mut t).map_err(|e| MembraneError::Prove(format!("open: {e:?}")))?;
-
-    Ok((
-        stmt,
-        MembraneFillProof {
-            opening,
-            membrane: mem_p,
-            intmul: mul_p,
-            shout: shout_p,
-            wiring: wiring_p,
-        },
-    ))
+/// **Prove a Counterparty Fill Against a Captured Membrane (`prove_membrane_fill`)** over hiding
+/// `ZkSlab` (`dsig_slab::slab_circuit`).
+pub fn prove_membrane_fill(
+    captured: &CapturedMembrane,
+    counterparty_holes: &[u64],
+    profile: BinZkProfile,
+    seed: [u8; 32],
+) -> Result<(MembraneFillStatement, MembraneFillProof), MembraneError> {
+    prove_membrane_fill_with_mode(captured, counterparty_holes, profile, ZkPcsMode::Ligero, seed)
 }
 
 /// **Verify a Counterparty Membrane Fill Proof (`verify_membrane_fill`)** against public
-/// `(vk_residual, stmt, profile)` over hiding `ZkSlabVerifier`.
+/// `(vk_residual, stmt, profile)` over hiding `ZkSlab` (`dsig_slab::slab_circuit`).
 pub fn verify_membrane_fill(
     vk: &ResidualCircuitVk,
     stmt: &MembraneFillStatement,
     profile: BinZkProfile,
     proof: &MembraneFillProof,
 ) -> Result<(), MembraneError> {
-    let rej = |coprocessor: &'static str| move |reason: String| MembraneError::Rejected { coprocessor, reason };
-    if stmt.vk_digest != vk.vk_digest {
-        return Err(rej("vk")("vk_digest mismatch".into()));
-    }
-    if stmt.counterparty_holes.len() != vk.num_holes {
-        return Err(rej("statement")("counterparty_holes arity mismatch".into()));
-    }
-    if stmt.outputs.len() != vk.output_words.len() {
-        return Err(rej("statement")("outputs arity mismatch".into()));
-    }
-    if vk.intmul_log_n().is_some() != proof.intmul.is_some() {
-        return Err(rej("intmul")("intmul proof presence mismatch".into()));
-    }
-    if vk.shout_log_n().is_some() != proof.shout.is_some() {
-        return Err(rej("shout")("shout proof presence mismatch".into()));
-    }
-
-    let layout = vk.build_layout()?;
-    let mem_co = WordAndZkCo::new(&layout, "membrane", &vk.word_system)
-        .map_err(|e| rej("membrane")(format!("{e:?}")))?;
-    let mul_co = vk
-        .intmul_log_n()
-        .map(|lm| {
-            IntMulZkCo::new(&layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| rej("intmul")(format!("{e:?}")))
-        })
-        .transpose()?;
-    let shout_co = vk
-        .shout_log_n()
-        .map(|ln| {
-            SelfShoutZkCo::new(&layout, "lut_arena", "lut_q", vk.lut_log_k, ln, 6, ShoutDigitBase::Base4)
-                .map_err(|e| rej("shout")(format!("{e:?}")))
-        })
-        .transpose()?;
-
-    let wiring = vk.build_wiring(&layout, &mem_co, mul_co.as_ref(), shout_co.as_ref(), stmt);
-    let wz = WiringZk(&wiring);
-
-    let mut shapes = vec![mem_co.mask_degrees(&layout)];
-    if let Some(mc) = &mul_co {
-        shapes.push(mc.mask_degrees(&layout));
-    }
-    if let Some(sc) = &shout_co {
-        shapes.push(sc.mask_degrees(&layout));
-    }
-    shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
-
-    let mut t = BinTranscript::new(PROTOCOL_MEMBRANE);
-    let stmt_bytes = stmt.to_bytes();
-    let mut sv = ZkSlabVerifier::new_with_profile(
-        layout.clone(),
-        &shapes,
-        &proof.opening,
-        &stmt_bytes,
-        profile,
-        &mut t,
-    )
-    .map_err(|e| MembraneError::Opening(format!("{e:?}")))?;
-
-    sv.run(&mem_co, &proof.membrane, &mut t).map_err(|e| rej("membrane")(format!("{e:?}")))?;
-    if let (Some(mc), Some(mp)) = (&mul_co, &proof.intmul) {
-        sv.run(mc, mp, &mut t).map_err(|e| rej("intmul")(format!("{e:?}")))?;
-    }
-    if let (Some(sc), Some(sp)) = (&shout_co, &proof.shout) {
-        sv.run(sc, sp, &mut t).map_err(|e| rej("shout")(format!("{e:?}")))?;
-    }
-    sv.run(&wz, &proof.wiring, &mut t).map_err(|e| rej("wiring")(format!("{e:?}")))?;
-    sv.finish(&proof.opening, &mut t).map_err(|e| MembraneError::Opening(format!("{e:?}")))
+    verify_membrane_fill_with_mode(vk, stmt, profile, ZkPcsMode::Ligero, proof)
 }
 
 #[cfg(test)]
@@ -1766,60 +1140,7 @@ mod tests {
     /// Build a realistic `Bushel` vault caveat policy exercising all 64-bit ops, `gamma`,
     /// static public pruning, and guarded dynamic `SelfShout` LUT lookup.
     fn vault_caveat_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
-        // Table 0: fee bps tier schedule [5, 10, 25, 50]
-        // Table 1: multiplier schedule [1, 2, 3, 5]
-        let tables = vec![vec![5, 10, 25, 50], vec![1, 2, 3, 5]];
-
-        // Public static inputs:
-        //   pub[0]: mode flag (0 = active vault policy, 1 = deprecated emergency branch with dead OOB LUT)
-        //   pub[1]: fee mask (e.g. 0x03)
-        //   pub[2]: static floor (e.g. 100)
-        // Hidden owner state:
-        //   hid[0]: secret balance
-        //   hid[1]: secret rate_tier_idx (0..3)
-        // Counterparty holes:
-        //   hole[0]: requested withdrawal amount
-        //   hole[1]: dynamic discount toggle (0 or 1)
-        //   hole[2]: dynamic fee_idx (only valid when hole[1] != 0!)
-
-        let masked_tier = MembraneExpr::bin_op(
-            WordLcnfBinOp::And64,
-            MembraneExpr::HiddenState(1),
-            MembraneExpr::PubStatic(1),
-        );
-        // Active guarded `SelfShout` LUT lookup on secret `masked_tier` (in Table 1):
-        let mult = MembraneExpr::lut_lookup(1, masked_tier);
-        // Dynamic `gamma` guarding an optional `SelfShout` LUT lookup on `hole[2]`:
-        // when `hole[1] == 0`, `hole[2]` may even be out-of-bounds (`u64::MAX`) without failing `lutSafe`!
-        let dyn_fee = MembraneExpr::gamma(
-            MembraneExpr::Hole(1),
-            MembraneExpr::lut_lookup(0, MembraneExpr::Hole(2)),
-            MembraneExpr::Const64(0),
-        );
-        // Total debit = (hole[0] * mult) + dyn_fee
-        let scaled_req = MembraneExpr::bin_op(WordLcnfBinOp::Mul64, MembraneExpr::Hole(0), mult);
-        let debit = MembraneExpr::bin_op(WordLcnfBinOp::Add64, scaled_req, dyn_fee);
-        // Effective ceiling = (hid[0] - (pub[2] >> 1)) ^ 0
-        let half_floor = MembraneExpr::shift_op(WordLcnfShiftOp::Lsr64, MembraneExpr::PubStatic(2), 1);
-        let avail = MembraneExpr::bin_op(WordLcnfBinOp::Sub64, MembraneExpr::HiddenState(0), half_floor);
-        // Authorization predicate: `debit < avail`
-        let ok = MembraneExpr::bin_op(WordLcnfBinOp::Ltu64, debit.clone(), avail);
-
-        // Statically dead arm (when `pub[0] == 0`) containing an out-of-bounds LUT lookup!
-        let dead_arm = MembraneExpr::bin_op(
-            WordLcnfBinOp::Xor64,
-            MembraneExpr::lut_lookup(0, MembraneExpr::Const64(999)),
-            MembraneExpr::HiddenState(0),
-        );
-
-        let policy_out = MembraneExpr::gamma(MembraneExpr::PubStatic(0), dead_arm, ok);
-        let spec = BushelMembraneSpec {
-            num_pub_static: 3,
-            num_hidden_state: 2,
-            num_holes: 3,
-            outputs: vec![policy_out, debit],
-        };
-        (tables, spec)
+        canonical_vault_caveat_spec()
     }
 
     #[test]
@@ -1832,7 +1153,8 @@ mod tests {
         let cap_rich = capture_membrane(&tables, &spec, &pub_static, &[10_000, 3], [9, 8, 7, 6]).unwrap();
         let cap_aliased = capture_membrane(&tables, &spec, &pub_static, &[77, 77], [5, 5, 5, 5]).unwrap();
 
-        // CRITICAL PRIVACY LAW: `vk_residual` is 100% independent of `hidden_owner_state` and salt!
+        // CRITICAL PRIVACY LAW: `vk_residual` (the Lean-emitted `SLBC` bytes!) is 100% independent
+        // of `hidden_owner_state` and salt!
         assert_eq!(cap_zero.vk_residual.vk_digest, cap_rich.vk_residual.vk_digest);
         assert_eq!(cap_zero.vk_residual.vk_digest, cap_aliased.vk_residual.vk_digest);
         assert_eq!(cap_zero.vk_residual.to_bytes(), cap_rich.vk_residual.to_bytes());
@@ -1888,6 +1210,25 @@ mod tests {
         assert_eq!(stmt.outputs, vec![1, 325]);
         verify_membrane_fill(&captured.vk_residual, &stmt, BinZkProfile::Everyday80, &proof).unwrap();
 
+        // Also exercise CosetBaseFold PCS mode!
+        let (stmt_cbf, proof_cbf) = prove_membrane_fill_with_mode(
+            &captured,
+            &holes_active,
+            BinZkProfile::Everyday80,
+            ZkPcsMode::CosetBaseFold,
+            [0xA2; 32],
+        )
+        .unwrap();
+        assert_eq!(stmt_cbf.outputs, vec![1, 325]);
+        verify_membrane_fill_with_mode(
+            &captured.vk_residual,
+            &stmt_cbf,
+            BinZkProfile::Everyday80,
+            ZkPcsMode::CosetBaseFold,
+            &proof_cbf,
+        )
+        .unwrap();
+
         // Adversarial checks:
         // (a) Tampered `c_membrane` (wrong hidden owner state commitment) MUST be rejected!
         let mut bad_c = stmt.clone();
@@ -1907,6 +1248,11 @@ mod tests {
         // (d) Profile downgrade / mismatch MUST be rejected!
         assert!(verify_membrane_fill(&captured.vk_residual, &stmt, BinZkProfile::Standard128, &proof).is_err());
 
+        // (e) Cross-circuit proof (different specialized `public_policy_static = [0, 3, 200]`) MUST be rejected!
+        let cap_floor200 = capture_membrane(&tables, &spec, &[0u64, 0x3, 200], &hidden, salt).unwrap();
+        assert_ne!(cap_floor200.vk_residual.vk_digest, captured.vk_residual.vk_digest);
+        assert!(verify_membrane_fill(&cap_floor200.vk_residual, &stmt, BinZkProfile::Everyday80, &proof).is_err());
+
         // Case 2: Guarded `lutSafe` on inactive dynamic `gamma` branch!
         // `hole[1] = 0` disables the LUT branch, so `hole[2] = u64::MAX` (out of bounds!) SUCCEEDS!
         let holes_inactive_oob = [100u64, 0, u64::MAX];
@@ -1915,9 +1261,22 @@ mod tests {
         assert_eq!(stmt2.outputs, vec![1, 300]);
         verify_membrane_fill(&captured.vk_residual, &stmt2, BinZkProfile::Everyday80, &proof2).unwrap();
 
-        // Case 3: Out-of-bounds LUT on ACTIVE dynamic `gamma` branch (`hole[1] = 1`, `hole[2] = 99`) MUST FAIL!
+        // Case 3: Out-of-bounds LUT on ACTIVE dynamic `gamma` branch (`hole[1] = 1`, `hole[2] = 99`) MUST FAIL
+        // BOTH in honest witness packing AND in the Lean-emitted `SLBC` circuit constraints!
         let err = prove_membrane_fill(&captured, &[100u64, 1, 99], BinZkProfile::Everyday80, [0xC3; 32]);
         assert!(matches!(err, Err(MembraneError::LutOutOfBounds { table_id: 0, idx: 99 })));
+        let (forged_w, forged_outs) =
+            captured.vk_residual.pack_witness(&hidden, &salt, &[100u64, 1, 99], true).unwrap();
+        let forged_stmt = MembraneFillStatement {
+            vk_digest: captured.vk_residual.vk_digest,
+            c_membrane: captured.c_membrane,
+            counterparty_holes: vec![100, 1, 99],
+            outputs: forged_outs,
+        };
+        assert!(matches!(
+            captured.vk_residual.slab_circuit().check_witness(&membrane_pub_io(&forged_stmt), &forged_w),
+            Err(SlabCircuitError::AndRowUnsatisfied(_))
+        ));
     }
 
     #[test]
