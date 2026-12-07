@@ -8,8 +8,8 @@ use dregg_id::ed448::{
 };
 use dregg_id::node::OperatorId;
 use dregg_id::slash::{
-    begin_statement_cursor, check_equivocation_pair, verify_signed_statement, FraudKind,
-    FraudStatement,
+    begin_statement_cursor, check_equivocation_pair, resume_statement_cursor,
+    verify_signed_statement, FraudKind, FraudStatement,
 };
 use dregg_id::IdError;
 
@@ -58,7 +58,8 @@ fn run_chunked(
         }
     }
     let mut copy = st;
-    let verdict = Ed448VerifyCursor::resume(&mut copy).unwrap().finalize();
+    let cur = Ed448VerifyCursor::resume_bound(&mut copy, ctx, msg).unwrap();
+    let verdict = cur.finalize_bound(pk, ctx, msg);
     (verdict, calls)
 }
 
@@ -173,6 +174,17 @@ fn statement_cursor_and_equivocation_precheck() {
 
     let mut other = stmt;
     other.payload_digest = [0xbb; 32];
+    // Re-attaching a cursor begun on `stmt` for `other` is rejected by `resume_statement_cursor`!
+    assert_eq!(
+        resume_statement_cursor(&mut st, &other).err(),
+        Some(IdError::InvalidSignature)
+    );
+    assert_eq!(
+        resume_statement_cursor(&mut st, &stmt)
+            .unwrap()
+            .finalize(),
+        Ok(())
+    );
     assert_eq!(check_equivocation_pair(&stmt, &other), Ok(()));
     assert_eq!(
         check_equivocation_pair(&stmt, &stmt),
