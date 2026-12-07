@@ -16,9 +16,15 @@
 //!   deterministic padding `pad_i = BLAKE3_XOF(k_i, "PAD112" || tick_id || iv_i)[..112]`.
 //!   Any 1-bit tamper in the header, flags, or payload is rejected at the next honest hop with
 //!   forgery probability `2^{-128}` *before* burning the slot's per-tick deduplication entry.
-//! - **Return Onion (`SURB-AHDR = 288 B`):**
-//!   Three `96 B` slots (`92 B` `FSHeader^{bwd}` + `4 B` flags) carrying an end-to-end
-//!   `ChaCha20-Poly1305` sealed worker reply back through `R_3 -> R_2 -> R_1 -> Client`.
+//! - **Return Onion (`SURB-AHDR = 336 B`):**
+//!   Three `112 B` slots (`92 B` `FSHeader^{bwd}` + `16 B` header MAC `beta_i` + `4 B` flags)
+//!   carrying an end-to-end `ChaCha20-Poly1305` sealed worker reply back through
+//!   `R_3 -> R_2 -> R_1 -> Client`. `beta_i = BLAKE3_keyed(k_i, "DRGHOR02/BMAC" || tick_id || iv_i ||
+//!   flags_i || rest_i)[..16]` covers the hop's flags and every remaining (still layered) slot, and
+//!   the client precomputes it Sphinx-style over the deterministic return padding
+//!   `BLAKE3_XOF(k_i, "BPAD" || tick_id || iv_i)[..112]`. A worker or relay that flips any header
+//!   bit destined for a later hop is therefore rejected at the next honest hop, before that hop's
+//!   per-tick dedup entry is burned; the reply body itself is authenticated end to end.
 
 use std::fmt;
 
@@ -49,15 +55,17 @@ pub const FS_SEALED_LEN: usize = 12 + FS_PT_LEN + 16;
 pub const FWD_SLOT_LEN: usize = 112;
 /// Total forward `AHDR_fwd` size: `3 * 112 B = 336 B`.
 pub const FWD_AHDR_LEN: usize = HOPS * FWD_SLOT_LEN;
-/// Backward `SURB-AHDR` slot size: `92 B` `FSHeader` + `4 B` flags = `96 B`.
-pub const BWD_SLOT_LEN: usize = 96;
-/// Total backward `SURB-AHDR` size: `3 * 96 B = 288 B`.
+/// Backward `SURB-AHDR` header MAC length (`16 B`).
+pub const BWD_MAC_LEN: usize = 16;
+/// Backward `SURB-AHDR` slot size: `92 B` `FSHeader` + `16 B` header MAC + `4 B` flags = `112 B`.
+pub const BWD_SLOT_LEN: usize = FS_SEALED_LEN + BWD_MAC_LEN + 4;
+/// Total backward `SURB-AHDR` size: `3 * 112 B = 336 B`.
 pub const BWD_AHDR_LEN: usize = HOPS * BWD_SLOT_LEN;
 /// Wire header length of [`ForwardPacket`]: `tick_id(8) + cohort_id(4) + iv(12) + ahdr(336) = 360 B`.
 pub const FWD_WIRE_HDR_LEN: usize = 8 + 4 + 12 + FWD_AHDR_LEN;
-/// Wire header length of [`BackwardPacket`]: `tick_id(8) + cohort_id(4) + iv(12) + ahdr(288) = 312 B`.
+/// Wire header length of [`BackwardPacket`]: `tick_id(8) + cohort_id(4) + iv(12) + ahdr(336) = 360 B`.
 pub const BWD_WIRE_HDR_LEN: usize = 8 + 4 + 12 + BWD_AHDR_LEN;
-/// Wire size of an embedded [`SurbEnvelope`]: `288 B` `SURB-AHDR` + `12 B` `iv_2` + `32 B` E2E reply key = `332 B`.
+/// Wire size of an embedded [`SurbEnvelope`]: `336 B` `SURB-AHDR` + `12 B` `iv_2` + `32 B` E2E reply key = `380 B`.
 pub const SURB_ENVELOPE_LEN: usize = BWD_AHDR_LEN + 12 + 32;
 /// End-to-end reply AEAD tag overhead (`16 B` Poly1305 tag; nonce derived from `(tick_id, surb_iv)`).
 pub const SURB_E2E_TAG_LEN: usize = 16;
@@ -768,6 +776,21 @@ impl RelayNode {
                 t_end: fs.t_end,
             });
         }
+        if let Some(seen) = tick_seen.as_deref() {
+            if seen.contains(&fs.slot_token_id) {
+                return Err(HornetError::DuplicateSlotInTick);
+            }
+        }
+        // Header MAC over this hop's flags and every remaining layered slot: a tag planted by the
+        // worker or an earlier relay for a later hop dies here, before the dedup slot is burned.
+        let want = bwd_header_mac(&fs.k_i, pkt.tick_id, &pkt.iv, &pkt.ahdr[FS_SEALED_LEN + BWD_MAC_LEN..]);
+        let mut diff = 0u8;
+        for (a, b) in want.iter().zip(&pkt.ahdr[FS_SEALED_LEN..FS_SEALED_LEN + BWD_MAC_LEN]) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(HornetError::ActiveTaggingRejected);
+        }
         if let Some(seen) = tick_seen {
             if !seen.insert(&fs.slot_token_id) {
                 return Err(HornetError::DuplicateSlotInTick);
@@ -778,9 +801,9 @@ impl RelayNode {
         cipher.apply_keystream(&mut pkt.ahdr[BWD_SLOT_LEN..]);
         cipher.apply_keystream(&mut pkt.payload);
 
-        let rest_len = BWD_AHDR_LEN - BWD_SLOT_LEN; // 192 B
+        let rest_len = BWD_AHDR_LEN - BWD_SLOT_LEN; // 224 B
         pkt.ahdr.copy_within(BWD_SLOT_LEN.., 0);
-        let pad = prg_pad_96(&fs.k_i, pkt.tick_id, &pkt.iv);
+        let pad = prg_pad_bwd(&fs.k_i, pkt.tick_id, &pkt.iv);
         pkt.ahdr[rest_len..].copy_from_slice(&pad);
         pkt.iv = derive_next_iv(&fs.k_i, &pkt.iv);
         Ok(fs.next_hop_id)
@@ -1020,13 +1043,24 @@ impl BackwardPacket {
     }
 }
 
-/// Self-contained `SURB-AHDR` return envelope (`332 B`) embedded inside a forward request so a
-/// worker or dead-drop replica can seal and route its anonymous reply back to the client.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Self-contained `SURB-AHDR` return envelope embedded inside a forward request so a worker or
+/// dead-drop replica can seal and route its anonymous reply back to the client.
+///
+/// Single use: the end-to-end nonce is fixed by `(tick_id, iv_2)`, so sealing two different replies
+/// under one envelope would reuse a ChaCha20-Poly1305 `(key, nonce)` pair (plaintext XOR leak and
+/// Poly1305 key reuse). Sealing therefore consumes the envelope, which is not `Copy` and zeroizes
+/// `reply_key` on drop.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurbEnvelope {
     pub ahdr_bwd: [u8; BWD_AHDR_LEN],
     pub iv_2: [u8; 12],
     pub reply_key: [u8; 32],
+}
+
+impl Drop for SurbEnvelope {
+    fn drop(&mut self) {
+        self.reply_key.zeroize();
+    }
 }
 
 impl SurbEnvelope {
@@ -1059,8 +1093,27 @@ impl SurbEnvelope {
     }
 
     /// Fallible version of [`Self::seal_reply`] returning `Err(HornetError::CryptoError)` on AEAD error.
+    ///
+    /// Consumes the envelope, so one SURB can seal at most one reply:
+    ///
+    /// ```
+    /// # use dregg_onion::hornet::SurbEnvelope;
+    /// fn once(env: SurbEnvelope) {
+    ///     let _a = env.try_seal_reply(1, 1, b"first");
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # use dregg_onion::hornet::SurbEnvelope;
+    /// // A second seal under the same envelope is rejected at compile time.
+    /// # use dregg_onion::hornet::SurbEnvelope;
+    /// fn twice(env: SurbEnvelope) {
+    ///     let _a = env.try_seal_reply(1, 1, b"first");
+    ///     let _b = env.try_seal_reply(1, 1, b"second");
+    /// }
+    /// ```
     pub fn try_seal_reply(
-        &self,
+        self,
         tick_id: u64,
         cohort_id: u32,
         plaintext_reply: &[u8],
@@ -1085,7 +1138,7 @@ impl SurbEnvelope {
     /// Seal `plaintext_reply` end-to-end under `reply_key` and wrap into a [`BackwardPacket`]
     /// ready to be handed to exit relay `R_3`.
     pub fn seal_reply(
-        &self,
+        self,
         tick_id: u64,
         cohort_id: u32,
         plaintext_reply: &[u8],
@@ -1575,12 +1628,12 @@ impl ClientCircuit {
         }
     }
 
-    /// Build a raw `288 B` `SURB-AHDR` return onion header and its starting IV `iv_2`.
+    /// Build a raw `336 B` `SURB-AHDR` return onion header and its starting IV `iv_2`.
     pub fn build_surb(&self, tick_id: u64) -> ([u8; BWD_AHDR_LEN], [u8; 12]) {
         build_surb_from_bwd_hops(&self.keys, &self.fs_bwd, tick_id)
     }
 
-    /// Build a self-contained [`SurbEnvelope`] (`332 B`) with a fresh ephemeral end-to-end
+    /// Build a self-contained [`SurbEnvelope`] (`380 B`) with a fresh ephemeral end-to-end
     /// `ChaCha20-Poly1305` reply key and return `(envelope_for_worker, local_state)`.
     pub fn build_surb_envelope(&self, tick_id: u64) -> (SurbEnvelope, SurbState) {
         let (ahdr_bwd, iv_2) = self.build_surb(tick_id);
@@ -1611,7 +1664,7 @@ impl ClientCircuit {
         ] {
             let n = bwd_nonce(tick_id, &iv);
             let mut c = ChaCha20::new(k.into(), (&n).into());
-            c.seek(192u32);
+            c.seek((BWD_AHDR_LEN - BWD_SLOT_LEN) as u32);
             c.apply_keystream(payload);
         }
     }
@@ -1742,39 +1795,86 @@ fn setup_aad(tag: &[u8; 14], relay_id: u32) -> [u8; 18] {
     out
 }
 
-/// Construct a raw `288 B` `SURB-AHDR` return header and starting IV from 3 hop backward keys
+/// Construct a raw `336 B` `SURB-AHDR` return header and starting IV from 3 hop backward keys
 /// and sealed `FSHeader^{bwd}` segments (shared by real circuits and cover return pools).
+///
+/// Built Sphinx-style from the last hop (`R_1`) outwards: each hop's header MAC covers exactly the
+/// bytes that hop will receive, including the deterministic `BPAD` padding appended by the hops
+/// before it.
 pub(crate) fn build_surb_from_bwd_hops(
     keys: &[[u8; 32]; HOPS],
     fs_bwd: &[[u8; FS_SEALED_LEN]; HOPS],
     tick_id: u64,
 ) -> ([u8; BWD_AHDR_LEN], [u8; 12]) {
+    const S: usize = BWD_SLOT_LEN;
+    const MAC_AT: usize = FS_SEALED_LEN;
+    const COVER_AT: usize = FS_SEALED_LEN + BWD_MAC_LEN;
+
     let mut iv_2 = [0u8; 12];
     OsRng.fill_bytes(&mut iv_2);
     let iv_1 = derive_next_iv(&keys[2], &iv_2);
+    let iv_0 = derive_next_iv(&keys[1], &iv_1);
 
-    let n2 = bwd_nonce(tick_id, &iv_2);
-    let n1 = bwd_nonce(tick_id, &iv_1);
+    let mut ks_2 = [0u8; 2 * S];
+    ChaCha20::new((&keys[2]).into(), (&bwd_nonce(tick_id, &iv_2)).into()).apply_keystream(&mut ks_2);
+    let mut ks_1 = [0u8; 2 * S];
+    ChaCha20::new((&keys[1]).into(), (&bwd_nonce(tick_id, &iv_1)).into()).apply_keystream(&mut ks_1);
+    let pad_2 = prg_pad_bwd(&keys[2], tick_id, &iv_2);
+    let pad_1 = prg_pad_bwd(&keys[1], tick_id, &iv_1);
 
-    let mut slot0_for_r1 = [0u8; BWD_SLOT_LEN];
-    slot0_for_r1[..FS_SEALED_LEN].copy_from_slice(&fs_bwd[0]);
-    {
-        let mut c1 = ChaCha20::new((&keys[1]).into(), (&n1).into());
-        c1.apply_keystream(&mut slot0_for_r1);
+    // Header as received by R_1: [slot_0 | pad_2 ^ ks_1[S..] | pad_1].
+    let mut h0 = [0u8; 3 * S];
+    h0[..FS_SEALED_LEN].copy_from_slice(&fs_bwd[0]);
+    for j in 0..S {
+        h0[S + j] = pad_2[j] ^ ks_1[S + j];
     }
+    h0[2 * S..].copy_from_slice(&pad_1);
+    let beta_0 = bwd_header_mac(&keys[0], tick_id, &iv_0, &h0[COVER_AT..]);
+    h0[MAC_AT..COVER_AT].copy_from_slice(&beta_0);
 
-    let mut rest_for_r2 = [0u8; 2 * BWD_SLOT_LEN];
-    rest_for_r2[..FS_SEALED_LEN].copy_from_slice(&fs_bwd[1]);
-    rest_for_r2[BWD_SLOT_LEN..].copy_from_slice(&slot0_for_r1);
-    {
-        let mut c2 = ChaCha20::new((&keys[2]).into(), (&n2).into());
-        c2.apply_keystream(&mut rest_for_r2);
+    // Header as received by R_2: [slot_1 | slot_0 ^ ks_1[..S] | pad_2].
+    let mut h1 = [0u8; 3 * S];
+    h1[..FS_SEALED_LEN].copy_from_slice(&fs_bwd[1]);
+    for j in 0..S {
+        h1[S + j] = h0[j] ^ ks_1[j];
     }
+    h1[2 * S..].copy_from_slice(&pad_2);
+    let beta_1 = bwd_header_mac(&keys[1], tick_id, &iv_1, &h1[COVER_AT..]);
+    h1[MAC_AT..COVER_AT].copy_from_slice(&beta_1);
 
+    // Header as received by R_3: [slot_2 | (slot_1 || slot_0 ^ ks_1[..S]) ^ ks_2].
     let mut ahdr = [0u8; BWD_AHDR_LEN];
     ahdr[..FS_SEALED_LEN].copy_from_slice(&fs_bwd[2]);
-    ahdr[BWD_SLOT_LEN..].copy_from_slice(&rest_for_r2);
+    for j in 0..2 * S {
+        ahdr[S + j] = h1[j] ^ ks_2[j];
+    }
+    let beta_2 = bwd_header_mac(&keys[2], tick_id, &iv_2, &ahdr[COVER_AT..]);
+    ahdr[MAC_AT..COVER_AT].copy_from_slice(&beta_2);
     (ahdr, iv_2)
+}
+
+/// Fill the first slot's header MAC of a backward header whose remaining bytes are already final
+/// (used for single-hop cover frames injected toward `R_1`).
+pub(crate) fn seal_bwd_first_slot_mac(
+    k: &[u8; 32],
+    tick_id: u64,
+    iv: &[u8; 12],
+    ahdr: &mut [u8; BWD_AHDR_LEN],
+) {
+    let beta = bwd_header_mac(k, tick_id, iv, &ahdr[FS_SEALED_LEN + BWD_MAC_LEN..]);
+    ahdr[FS_SEALED_LEN..FS_SEALED_LEN + BWD_MAC_LEN].copy_from_slice(&beta);
+}
+
+#[inline]
+fn bwd_header_mac(k: &[u8; 32], tick_id: u64, iv: &[u8; 12], covered: &[u8]) -> [u8; BWD_MAC_LEN] {
+    let mut h = blake3::Hasher::new_keyed(k);
+    h.update(b"DRGHOR02/BMAC");
+    h.update(&tick_id.to_le_bytes());
+    h.update(iv);
+    h.update(covered);
+    let mut out = [0u8; BWD_MAC_LEN];
+    out.copy_from_slice(&h.finalize().as_bytes()[..BWD_MAC_LEN]);
+    out
 }
 
 /// Construct a fresh 3-hop cover [`SurbEnvelope`] with OS-random `iv_2` and `reply_key`.
@@ -1869,9 +1969,9 @@ fn prg_pad_112(k: &[u8; 32], tick_id: u64, iv: &[u8; 12]) -> [u8; FWD_SLOT_LEN] 
 }
 
 #[inline]
-fn prg_pad_96(k: &[u8; 32], tick_id: u64, iv: &[u8; 12]) -> [u8; BWD_SLOT_LEN] {
+fn prg_pad_bwd(k: &[u8; 32], tick_id: u64, iv: &[u8; 12]) -> [u8; BWD_SLOT_LEN] {
     let mut h = blake3::Hasher::new_keyed(k);
-    h.update(b"PAD96");
+    h.update(b"BPAD");
     h.update(&tick_id.to_le_bytes());
     h.update(iv);
     let mut out = [0u8; BWD_SLOT_LEN];
@@ -1890,7 +1990,7 @@ fn chacha_aead_ks(k: &[u8; 32], nonce: &[u8; 12], byte_offset: u32, buf: &mut [u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stamps::{BlindRsaMint, StampMsg, StampTier};
+    use crate::stamps::{BlindRsaMint, StampMsg, StampTier, TierMintKeys};
 
     #[test]
     fn three_hop_forward_backward_surb_and_sv_rotation() {
@@ -2029,7 +2129,13 @@ mod tests {
     fn sphinx_setup_rejects_malformed_envelopes_before_curve_work() {
         let relay = RelayNode::new(4);
         let mint = crate::stamps::BlindRsaMint::keygen_from_seed([0x31u8; 32]);
-        let mut verifier = RelayStampVerifier::new(4, 1, mint.public_key().clone(), 64, 1024);
+        let mut verifier = RelayStampVerifier::new(
+            4,
+            1,
+            TierMintKeys::single(StampTier::ConveyorEpochPass, mint.public_key().clone()),
+            64,
+            1024,
+        );
         let bad_alpha = [0xffu8; ALPHA_LEN];
         for len in [0usize, 27, 12 + SETUP_META_LEN + 15, 12 + SETUP_META_LEN + 17, 4096] {
             assert_eq!(
@@ -2054,10 +2160,11 @@ mod tests {
     fn sphinx_setup_enforces_mode_a_epoch_passes() {
         let mint = BlindRsaMint::keygen_from_seed([0x99u8; 32]);
         let pk = mint.public_key().clone();
+        let pass_keys = TierMintKeys::single(StampTier::ConveyorEpochPass, pk.clone());
         let relays = [RelayNode::new(1), RelayNode::new(2), RelayNode::new(3)];
-        let mut v0 = RelayStampVerifier::new(1, 50, pk.clone(), 64, 1024);
-        let mut v1 = RelayStampVerifier::new(2, 50, pk.clone(), 64, 1024);
-        let mut v2 = RelayStampVerifier::new(3, 50, pk.clone(), 64, 1024);
+        let mut v0 = RelayStampVerifier::new(1, 50, pass_keys.clone(), 64, 1024);
+        let mut v1 = RelayStampVerifier::new(2, 50, pass_keys.clone(), 64, 1024);
+        let mut v2 = RelayStampVerifier::new(3, 50, pass_keys.clone(), 64, 1024);
 
         let mk_pass = |rid: u32, ticks: u32| EpochPass {
             envelope: mint
@@ -2113,6 +2220,76 @@ mod tests {
             .err(),
             Some(HornetError::Stamp(StampError::DoubleSpend))
         );
+    }
+
+    /// A worker (or the exit relay) that plants a tag in a later hop's slot of the return header
+    /// must be caught by the next honest relay, so a colluding entry relay never sees it.
+    #[test]
+    fn backward_header_tag_is_rejected_at_next_relay() {
+        const S: usize = BWD_SLOT_LEN;
+        const FLAGS: usize = FS_SEALED_LEN + BWD_MAC_LEN;
+        let relays = [RelayNode::new(51), RelayNode::new(52), RelayNode::new(53)];
+        let circuit = ClientCircuit::setup(&relays, 9, 12, 0, 100).unwrap();
+
+        // Honest reply routes and opens; R_1 sees all-zero flags.
+        let (surb, state) = circuit.build_surb_envelope(40);
+        let mut bwd = surb.seal_reply(40, 12, b"honest");
+        relays[2].process_backward_in_place(&mut bwd).unwrap();
+        relays[1].process_backward_in_place(&mut bwd).unwrap();
+        assert_eq!(bwd.ahdr[FLAGS..S], [0u8; 4]);
+        relays[0].process_backward_in_place(&mut bwd).unwrap();
+        assert_eq!(circuit.open_surb_reply(&state, &bwd).unwrap(), b"honest".to_vec());
+
+        // Worker-side tags: R_1's flags, R_1's FS, R_2's flags, R_3's own flags, iv.
+        for pos in [2 * S + FLAGS, 2 * S, S + FLAGS, S + 7, FLAGS] {
+            let (surb, _) = circuit.build_surb_envelope(41);
+            let mut p = surb.seal_reply(41, 12, b"tagged");
+            p.ahdr[pos] ^= 0x5a;
+            assert_eq!(
+                relays[2].process_backward_in_place(&mut p),
+                Err(HornetError::ActiveTaggingRejected),
+                "tag at header byte {pos} must die at R_3"
+            );
+        }
+
+        // Exit-relay tag on R_1's flags after honest unwrapping: R_2 rejects it.
+        let (surb, _) = circuit.build_surb_envelope(42);
+        let mut p = surb.seal_reply(42, 12, b"r3-tag");
+        relays[2].process_backward_in_place(&mut p).unwrap();
+        p.ahdr[S + FLAGS] ^= 0x01;
+        assert_eq!(
+            relays[1].process_backward_in_place(&mut p),
+            Err(HornetError::ActiveTaggingRejected)
+        );
+
+        // Re-aiming a SURB at another tick (iv adjusted so R_3's keystream nonce is unchanged).
+        let (surb, _) = circuit.build_surb_envelope(43);
+        let mut p = surb.seal_reply(43, 12, b"moved");
+        let delta = (43u64 ^ 44u64).to_le_bytes();
+        p.tick_id = 44;
+        for i in 0..8 {
+            p.iv[i] ^= delta[i];
+        }
+        assert_eq!(
+            relays[2].process_backward_in_place(&mut p),
+            Err(HornetError::ActiveTaggingRejected)
+        );
+
+        // A rejected tagged copy does not burn the circuit's per-tick dedup slot.
+        let mut seen = TickDedupSet::with_capacity(8);
+        let (surb, state) = circuit.build_surb_envelope(45);
+        let honest = surb.seal_reply(45, 12, b"after-tag");
+        let mut tagged = honest.clone();
+        tagged.ahdr[2 * S + FLAGS] ^= 0x80;
+        assert_eq!(
+            relays[2].process_backward_in_place_dedup(&mut tagged, &mut seen),
+            Err(HornetError::ActiveTaggingRejected)
+        );
+        let mut ok = honest;
+        relays[2].process_backward_in_place_dedup(&mut ok, &mut seen).unwrap();
+        relays[1].process_backward_in_place(&mut ok).unwrap();
+        relays[0].process_backward_in_place(&mut ok).unwrap();
+        assert_eq!(circuit.open_surb_reply(&state, &ok).unwrap(), b"after-tag".to_vec());
     }
 
     #[test]

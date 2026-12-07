@@ -15,7 +15,7 @@ use dregg_onion::coded::{
 use dregg_onion::conveyor::CellClass;
 use dregg_onion::hornet::{ClientCircuit, RelayNode, TickDedupSet, HOPS};
 use dregg_onion::stamps::{
-    BlindRsaMint, EpochPass, RelayStampVerifier, StampEnvelope, StampMsg, StampTier, RSA_MOD_BYTES,
+    BlindRsaMint, EpochPass, RelayStampVerifier, StampEnvelope, StampMsg, StampTier, TierMintKeys, RSA_MOD_BYTES,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -41,6 +41,7 @@ fn main() {
     let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
     let mint = BlindRsaMint::keygen_from_seed([7u8; 32]);
     let pk = mint.public_key().clone();
+    let pass_keys = TierMintKeys::single(StampTier::ConveyorEpochPass, pk.clone());
 
     // Primitive costs.
     let s = Decaf448Scalar::random(&mut OsRng);
@@ -78,7 +79,7 @@ fn main() {
         .iter()
         .map(|ps| ClientCircuit::build_sphinx_setup(ids, &pks, 99, 5, 100, 164, Some(ps)).unwrap())
         .collect();
-    let mut v0 = RelayStampVerifier::new(ids[0], EPOCH, pk.clone(), 1 << 14, 1 << 16);
+    let mut v0 = RelayStampVerifier::new(ids[0], EPOCH, pass_keys.clone(), 1 << 14, 1 << 16);
     let honest_us = per_op_us(iters, |i| {
         let pd = &pendings[i];
         black_box(
@@ -94,7 +95,7 @@ fn main() {
         .0;
     let mut junk_meta = pendings[0].enc_metas[0].clone();
     OsRng.fill_bytes(&mut junk_meta);
-    let mut v1 = RelayStampVerifier::new(ids[0], EPOCH, pk.clone(), 1 << 14, 1 << 16);
+    let mut v1 = RelayStampVerifier::new(ids[0], EPOCH, pass_keys.clone(), 1 << 14, 1 << 16);
     let junk_us = per_op_us(iters, |_| {
         black_box(
             relays[0]

@@ -25,6 +25,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 
+use chacha20::cipher::{KeyIvInit, StreamCipher};
+use chacha20::ChaCha20;
 use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit, Nonce, Tag};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -42,9 +44,13 @@ pub const CODED_PROTOCOL_TAG: &[u8] = b"DRGCODE1";
 pub const CODED_SURB_BUNDLE_MAGIC: &[u8; 8] = b"DRGSURB1";
 /// Header length of an in-band return-SURB bundle: `magic[8] || reply_tick_id u64 LE || surb_count u8 || reserved[3]`.
 pub const CODED_SURB_HEADER_LEN: usize = 20;
-/// Serialized length of one in-band return-SURB entry: `cohort_id u32 LE || SurbEnvelope[332]`.
+/// Serialized length of one in-band return-SURB entry: `cohort_id u32 LE || SurbEnvelope[380]`.
 pub const CODED_SURB_ENTRY_LEN: usize = 4 + SURB_ENVELOPE_LEN;
 /// Shard header: `stripe_id[16] || k u8 || m u8 || index u8 || dir u8 || payload_len u32 LE`.
+///
+/// On the wire the header is encrypted (QUIC-style header protection) under a key derived from
+/// `stripe_key` with the shard's own Poly1305 tag as nonce, so exit relays and the `R_3 -> W` links
+/// see no common `stripe_id`, `(k, m)` or `index` across the `n` circuits of one stripe.
 pub const SHARD_HEADER_LEN: usize = 24;
 /// Poly1305 tag appended to each shard.
 pub const SHARD_TAG_LEN: usize = 16;
@@ -383,6 +389,19 @@ fn shard_aad(header: &[u8; SHARD_HEADER_LEN], tick_id: u64) -> [u8; SHARD_HEADER
     aad
 }
 
+fn header_protection_key(stripe_key: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(stripe_key);
+    h.update(b"DRGCODE1/HEADER_PROTECTION");
+    *h.finalize().as_bytes()
+}
+
+/// XOR the header-protection keystream for a shard whose Poly1305 tag is `tag` into `header`.
+fn xor_header_protection(hp_key: &[u8; 32], tag: &[u8], header: &mut [u8]) {
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&tag[..12]);
+    ChaCha20::new(hp_key.into(), (&nonce).into()).apply_keystream(header);
+}
+
 fn shard_nonce(index: u8) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[0] = index;
@@ -435,6 +454,7 @@ pub fn seal_stripe(
     }
 
     let payload_len_le = (payload.len() as u32).to_le_bytes();
+    let hp_key = zeroize::Zeroizing::new(header_protection_key(stripe_key));
     for (index, msg) in out.iter_mut().enumerate() {
         let mut header = [0u8; SHARD_HEADER_LEN];
         header[..16].copy_from_slice(&stripe_id);
@@ -453,6 +473,7 @@ pub fn seal_stripe(
             )
             .map_err(|_| CodedError::Conveyor(ConveyorError::BadCellFormat("shard seal failed")))?;
         msg[SHARD_HEADER_LEN + shard_len..].copy_from_slice(tag.as_slice());
+        xor_header_protection(&hp_key, tag.as_slice(), &mut msg[..SHARD_HEADER_LEN]);
     }
     Ok(out)
 }
@@ -491,8 +512,9 @@ pub struct OpenedStripe {
     pub rejected: usize,
 }
 
-/// A reconstructed forward stripe carrying in-band return `SURB-AHDR` envelopes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A reconstructed forward stripe carrying in-band return `SURB-AHDR` envelopes (not `Clone`: its
+/// SURBs are single-use and are consumed by [`Self::seal_reply`]).
+#[derive(Debug, PartialEq, Eq)]
 pub struct OpenedStripeWithSurbs {
     pub payload: Vec<u8>,
     /// Return `(SurbEnvelope, cohort_id)` pairs unpacked in-band (`len == params.n()`).
@@ -515,33 +537,28 @@ impl Drop for OpenedStripeWithSurbs {
 
 impl OpenedStripeWithSurbs {
     /// Seal a coded reply using the in-band return SURBs and the same `(k, m)` parameters as the
-    /// forward stripe.
+    /// forward stripe. Consumes the opened stripe: its SURBs seal exactly one reply.
     pub fn seal_reply(
-        &self,
+        self,
         class: CellClass,
         stripe_key: &[u8; 32],
         payload: &[u8],
     ) -> Result<Vec<BackwardPacket>, CodedError> {
-        self.seal_reply_with_params(class, stripe_key, self.params, payload)
+        let params = self.params;
+        self.seal_reply_with_params(class, stripe_key, params, payload)
     }
 
     /// Seal a coded reply using the in-band return SURBs with caller-chosen `reply_params`
     /// (`reply_params.n()` must equal `self.surbs.len()`).
     pub fn seal_reply_with_params(
-        &self,
+        mut self,
         class: CellClass,
         stripe_key: &[u8; 32],
         reply_params: CodeParams,
         payload: &[u8],
     ) -> Result<Vec<BackwardPacket>, CodedError> {
-        seal_coded_reply(
-            class,
-            stripe_key,
-            self.reply_tick_id,
-            reply_params,
-            &self.surbs,
-            payload,
-        )
+        let surbs = std::mem::take(&mut self.surbs);
+        seal_coded_reply(class, stripe_key, self.reply_tick_id, reply_params, surbs, payload)
     }
 }
 
@@ -567,6 +584,7 @@ fn open_stripe_with_params<'a>(
     // forged shard floods perform zero heap allocations and honest shards hash stripe_id once.
     let mut scratch_body: Vec<u8> = Vec::new();
     let mut cached_cipher: Option<([u8; 16], ChaCha20Poly1305)> = None;
+    let hp_key = zeroize::Zeroizing::new(header_protection_key(stripe_key));
 
     for msg in msgs {
         let Some(shard_len) = msg.len().checked_sub(SHARD_OVERHEAD).filter(|&l| l > 0) else {
@@ -575,6 +593,7 @@ fn open_stripe_with_params<'a>(
         };
         let mut header = [0u8; SHARD_HEADER_LEN];
         header.copy_from_slice(&msg[..SHARD_HEADER_LEN]);
+        xor_header_protection(&hp_key, &msg[SHARD_HEADER_LEN + shard_len..], &mut header);
         let mut stripe_id = [0u8; 16];
         stripe_id.copy_from_slice(&header[..16]);
         let (k, m, index) = (
@@ -1082,13 +1101,13 @@ pub fn open_coded_cells_with_surbs(
 }
 
 /// Receiver (worker) side: encode `payload` into one sealed reply per `SURB` envelope
-/// (`surbs[i] = (envelope, cohort_id)` of circuit `i`), all for `tick_id`.
+/// (`surbs[i] = (envelope, cohort_id)` of circuit `i`), all for `tick_id`. Consumes the SURBs.
 pub fn seal_coded_reply(
     class: CellClass,
     stripe_key: &[u8; 32],
     tick_id: u64,
     params: CodeParams,
-    surbs: &[(SurbEnvelope, u32)],
+    surbs: Vec<(SurbEnvelope, u32)>,
     payload: &[u8],
 ) -> Result<Vec<BackwardPacket>, CodedError> {
     if surbs.len() != params.n() {
@@ -1111,7 +1130,7 @@ pub fn seal_coded_reply(
         .map(|(msg, (surb, cohort_id))| {
             let cell = pack_reply_data_cell(class, msg)?;
             Ok(surb
-                .try_seal_reply(tick_id, *cohort_id, &cell)
+                .try_seal_reply(tick_id, cohort_id, &cell)
                 .map_err(ConveyorError::from)?)
         })
         .collect()

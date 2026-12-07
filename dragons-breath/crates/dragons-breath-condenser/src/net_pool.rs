@@ -16,7 +16,7 @@
 //! ## 3-Relay Decaf448 HORNET Onion Droplet Conveyor (`OnionWorkerPool` / `OnionDropletTransport`)
 //! Even with per-worker AEAD, a passive observer on a direct client uplink observes packet
 //! destinations and per-cluster counts across `> T` droplets. [`OnionWorkerPool`] encapsulates
-//! every droplet `QUERY` together with an embedded `332 B` `SURB-AHDR` return envelope inside
+//! every droplet `QUERY` together with an embedded `380 B` `SURB-AHDR` return envelope inside
 //! fixed-size `dregg-onion` [`CellClass`] frames routed through a live 3-relay Decaf448
 //! [`LiveTcpConveyor`] (`R_1 -> R_2 shuffle+cover -> R_3 -> Worker` and `SURB` return).
 
@@ -1315,7 +1315,7 @@ impl OnionWorkerPool {
                         let mut body = Vec::with_capacity(1 + signed.bytes());
                         body.push(ONION_ANSWER);
                         body.extend_from_slice(&encode_answer(signed));
-                        if let Ok(bpkt) = seal_reply_cell(&surb, tick_id, cohort_id, class, &body) {
+                        if let Ok(bpkt) = seal_reply_cell(surb, tick_id, cohort_id, class, &body) {
                             replies.push(bpkt);
                         }
                     }
@@ -1458,7 +1458,7 @@ impl OnionWorkerPool {
                     let mut body = Vec::with_capacity(1 + signed.bytes());
                     body.push(ONION_ANSWER);
                     body.extend_from_slice(&encode_answer(&signed));
-                    if let Ok(bpkt) = seal_reply_cell(&req.surb, tick_id, cohort_id, class, &body) {
+                    if let Ok(bpkt) = seal_reply_cell(req.surb, tick_id, cohort_id, class, &body) {
                         replies.push(bpkt);
                     }
                 }

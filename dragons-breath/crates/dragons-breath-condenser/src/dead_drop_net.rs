@@ -1119,7 +1119,7 @@ impl FixedCadenceRetryPolicy {
 }
 
 /// Live 3-hop `DRGHOR01` + `DRGCONV01` + `DRGSTMP1` anonymous conveyor gateway wrapping a dead-drop
-/// [`Replica`]. Each incoming cell carries an embedded `332 B` `SURB-AHDR`, a relay-bound `288 B`
+/// [`Replica`]. Each incoming cell carries an embedded `380 B` `SURB-AHDR`, a relay-bound `288 B`
 /// `DRGSTMP1` Mode B stamp, and the dead-drop operation (`OP_POST`, `OP_PIR_DPF`, `OP_PIR_RLWE`).
 pub struct OnionDeadDropGateway {
     pub conveyor: LiveTcpConveyor,
@@ -1172,7 +1172,7 @@ impl OnionDeadDropGateway {
                     cover_idx += 1;
                 };
 
-                let seal_fixed_reply = |surb: &SurbEnvelope, plain: &[u8]| -> Option<BackwardPacket> {
+                let seal_fixed_reply = |surb: SurbEnvelope, plain: &[u8]| -> Option<BackwardPacket> {
                     let reply_cell = pack_reply_data_cell(class, plain)
                         .or_else(|_| pack_reply_data_cell(class, &[ONION_STATUS_BOARD_ERR]))
                         .ok()?;
@@ -1204,7 +1204,7 @@ impl OnionDeadDropGateway {
                     let stamp = match BlindStamp::from_bytes(stamp_slice) {
                         Ok(s) => s,
                         Err(_) => {
-                            match seal_fixed_reply(&surb, &[ONION_STATUS_MALFORMED]) {
+                            match seal_fixed_reply(surb, &[ONION_STATUS_MALFORMED]) {
                                 Some(bpkt) => replies.push(bpkt),
                                 None => emit_cover(&mut replies),
                             }
@@ -1213,7 +1213,7 @@ impl OnionDeadDropGateway {
                     };
                     {
                         let Ok(mut v) = ver_worker.lock() else {
-                            match seal_fixed_reply(&surb, &[ONION_STATUS_BOARD_ERR]) {
+                            match seal_fixed_reply(surb, &[ONION_STATUS_BOARD_ERR]) {
                                 Some(bpkt) => replies.push(bpkt),
                                 None => emit_cover(&mut replies),
                             }
@@ -1222,7 +1222,7 @@ impl OnionDeadDropGateway {
                         if v.verify_and_spend_compact(&stamp, StampTier::StatelessDeadDropPir)
                             .is_err()
                         {
-                            match seal_fixed_reply(&surb, &[ONION_STATUS_STAMP_REJECTED]) {
+                            match seal_fixed_reply(surb, &[ONION_STATUS_STAMP_REJECTED]) {
                                 Some(bpkt) => replies.push(bpkt),
                                 None => emit_cover(&mut replies),
                             }
@@ -1282,7 +1282,7 @@ impl OnionDeadDropGateway {
                         },
                         _ => vec![ONION_STATUS_MALFORMED],
                     };
-                    match seal_fixed_reply(&surb, &resp_plain) {
+                    match seal_fixed_reply(surb, &resp_plain) {
                         Some(bpkt) => replies.push(bpkt),
                         None => emit_cover(&mut replies),
                     }
@@ -1525,7 +1525,7 @@ mod tests {
     use super::*;
     use crate::dead_drop::os_rng;
     use dregg_onion::conveyor::CohortSize;
-    use dregg_onion::stamps::{BlindRsaMint, StampMsg};
+    use dregg_onion::stamps::{BlindRsaMint, StampMsg, TierMintKeys};
 
     fn spawn_replica(board: Board, rlwe_params: StreamParams) -> (SocketAddr, Arc<Replica>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1608,7 +1608,7 @@ mod tests {
 
         let relays0 = [RelayNode::new(101), RelayNode::new(102), RelayNode::new(103)];
         let relays1 = [RelayNode::new(201), RelayNode::new(202), RelayNode::new(203)];
-        let class = CellClass::Stream40KiB; // fits 4 KiB slot + 332 B SURB + 288 B stamp comfortably!
+        let class = CellClass::Stream40KiB; // fits 4 KiB slot + 380 B SURB + 288 B stamp comfortably!
 
         let circuit0 = ClientCircuit::setup(&relays0, 1000, 1, 0, 1000).unwrap();
         let circuit1 = ClientCircuit::setup(&relays1, 2000, 2, 0, 1000).unwrap();
@@ -1623,7 +1623,7 @@ mod tests {
             class,
             ConveyorFaults::default(),
             rep0.clone(),
-            RelayStampVerifier::new(1000, stamp_epoch, pk.clone(), 64, 1024),
+            RelayStampVerifier::new(1000, stamp_epoch, TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone()), 64, 1024),
         )
         .unwrap();
         let gw1 = OnionDeadDropGateway::start(
@@ -1636,7 +1636,7 @@ mod tests {
             class,
             ConveyorFaults::default(),
             rep1.clone(),
-            RelayStampVerifier::new(2000, stamp_epoch, pk.clone(), 64, 1024),
+            RelayStampVerifier::new(2000, stamp_epoch, TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone()), 64, 1024),
         )
         .unwrap();
 
@@ -1770,7 +1770,7 @@ mod tests {
             class,
             ConveyorFaults::default(),
             rep.clone(),
-            RelayStampVerifier::new(3000, stamp_epoch, pk, 128, 2048),
+            RelayStampVerifier::new(3000, stamp_epoch, TierMintKeys::single(StampTier::StatelessDeadDropPir, pk), 128, 2048),
         )
         .unwrap();
 

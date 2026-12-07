@@ -10,7 +10,11 @@
 //!   The client encodes the target `relay_id`, `epoch`, and `tier` inside the full-domain hash input
 //!   *before* blinding:
 //!   `"DRGSTMP1/BLIND_BANDWIDTH_STAMP/v1" || epoch_le8 || relay_id_le4 || tier_u8 || nonce_32`.
-//!   The mint signs under a single epoch key per tier and learns `0` bits about `relay_id` or `nonce`.
+//!   The mint signs under a distinct epoch key per tier and learns `0` bits about `relay_id`, `tier` or
+//!   `nonce`. Because blinding hides `tier` from the mint, the tier a stamp is worth is fixed by the KEY
+//!   that signed it, not by the `tier` byte the client chose: [`TierMintKeys`] holds one key per tier and
+//!   refuses a modulus shared between tiers, and the verifier checks each stamp only under the key of
+//!   the tier it is being spent as.
 //!   Each relay checks `msg.epoch == cur_epoch && msg.relay_id == self.id` and inserts `nonce` into its
 //!   local [`ExactNullifierTable`].
 //! - **Two Spend Modes:**
@@ -91,6 +95,11 @@ pub enum StampError {
     TickCapExceeded { requested: u32, authorized: u32 },
     NullifierTableFull,
     BadPublicKey(&'static str),
+    /// The verifier holds no mint key for this tier, so no stamp of this tier can be accepted.
+    NoMintKeyForTier(u8),
+    /// The same RSA modulus was offered for two tiers; blinding hides the tier from the mint, so a
+    /// shared key would let a stamp bought at one tier's price be spent as any other tier.
+    MintKeySharedAcrossTiers { first: u8, second: u8 },
 }
 
 impl fmt::Display for StampError {
@@ -938,13 +947,66 @@ impl ExactNullifierTable {
 // Relay Stamp Verifier (Mode A EpochPass + Mode B Stateless Micro-Stamp)
 // ============================================================================
 
+/// Per-tier blind-signature mint public keys for one epoch.
+///
+/// The mint cannot see the blinded `tier` byte, so a single key signing every tier would let a client
+/// pay for the cheapest tier and embed `tier = ConveyorEpochPass`. Each tier therefore has its own key,
+/// and no two tiers may share a modulus.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct TierMintKeys {
+    keys: [Option<BlindRsaPublicKey>; 3],
+}
+
+impl TierMintKeys {
+    #[inline]
+    fn slot(tier: StampTier) -> usize {
+        tier as usize - 1
+    }
+
+    /// No tiers accepted.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Accept exactly one tier, signed by `pk`.
+    pub fn single(tier: StampTier, pk: BlindRsaPublicKey) -> Self {
+        let mut keys = Self::default();
+        keys.keys[Self::slot(tier)] = Some(pk);
+        keys
+    }
+
+    /// Add (or replace) the key for `tier`, rejecting a modulus already bound to a different tier.
+    pub fn with(mut self, tier: StampTier, pk: BlindRsaPublicKey) -> Result<Self, StampError> {
+        let slot = Self::slot(tier);
+        for (i, existing) in self.keys.iter().enumerate() {
+            if i != slot {
+                if let Some(other) = existing {
+                    if other.modulus_be() == pk.modulus_be() {
+                        return Err(StampError::MintKeySharedAcrossTiers {
+                            first: i as u8 + 1,
+                            second: tier as u8,
+                        });
+                    }
+                }
+            }
+        }
+        self.keys[slot] = Some(pk);
+        Ok(self)
+    }
+
+    /// The key that signs `tier`, if this verifier accepts that tier.
+    pub fn get(&self, tier: StampTier) -> Option<&BlindRsaPublicKey> {
+        self.keys[Self::slot(tier)].as_ref()
+    }
+}
+
 /// Local per-relay `DRGSTMP1` verifier enforcing relay-binding, epoch-binding, tier-binding,
 /// CIOS Montgomery RSA-2048 signature validity, and exact double-spend rejection.
 #[derive(Clone)]
 pub struct RelayStampVerifier {
     relay_id: u32,
     epoch: u64,
-    mint_pk: BlindRsaPublicKey,
+    mint_keys: TierMintKeys,
     nullifiers: ExactNullifierTable,
     max_epoch_pass_ticks: u32,
 }
@@ -953,14 +1015,14 @@ impl RelayStampVerifier {
     pub fn new(
         relay_id: u32,
         epoch: u64,
-        mint_pk: BlindRsaPublicKey,
+        mint_keys: TierMintKeys,
         initial_capacity: usize,
         max_capacity: usize,
     ) -> Self {
         Self {
             relay_id,
             epoch,
-            mint_pk,
+            mint_keys,
             nullifiers: ExactNullifierTable::new(initial_capacity, max_capacity),
             max_epoch_pass_ticks: DEFAULT_MAX_EPOCH_PASS_TICKS,
         }
@@ -989,10 +1051,10 @@ impl RelayStampVerifier {
         self.nullifiers.len()
     }
 
-    /// Rotate to `next_epoch` with its new epoch mint key and clear the local nullifier table.
-    pub fn rotate_epoch(&mut self, next_epoch: u64, next_mint_pk: BlindRsaPublicKey) {
+    /// Rotate to `next_epoch` with its new per-tier epoch mint keys and clear the local nullifier table.
+    pub fn rotate_epoch(&mut self, next_epoch: u64, next_mint_keys: TierMintKeys) {
         self.epoch = next_epoch;
-        self.mint_pk = next_mint_pk;
+        self.mint_keys = next_mint_keys;
         self.nullifiers.clear();
     }
 
@@ -1000,10 +1062,10 @@ impl RelayStampVerifier {
     pub fn rotate_epoch_with_cap(
         &mut self,
         next_epoch: u64,
-        next_mint_pk: BlindRsaPublicKey,
+        next_mint_keys: TierMintKeys,
         max_epoch_pass_ticks: u32,
     ) {
-        self.rotate_epoch(next_epoch, next_mint_pk);
+        self.rotate_epoch(next_epoch, next_mint_keys);
         self.max_epoch_pass_ticks = max_epoch_pass_ticks;
     }
 
@@ -1049,6 +1111,10 @@ impl RelayStampVerifier {
                 want: expected_tier as u8,
             });
         }
+        let mint_pk = self
+            .mint_keys
+            .get(expected_tier)
+            .ok_or(StampError::NoMintKeyForTier(expected_tier as u8))?;
         // Reject replayed nonces and full-table DoS floods in O(1) BEFORE paying for RSA-2048.
         // Insertion still runs strictly AFTER signature verification so forged stamps never burn nonces.
         if self.nullifiers.contains(&env.msg.nonce) {
@@ -1057,7 +1123,7 @@ impl RelayStampVerifier {
         if self.nullifiers.is_full() {
             return Err(StampError::NullifierTableFull);
         }
-        if !self.mint_pk.verify_signature(&env.msg, &env.sig) {
+        if !mint_pk.verify_signature(&env.msg, &env.sig) {
             return Err(StampError::InvalidSignature);
         }
         if !self.nullifiers.check_and_insert(&env.msg.nonce)? {
@@ -1118,7 +1184,13 @@ mod tests {
         }
 
         // End-to-end blind -> mint CRT sign -> unblind -> relay verify.
-        let mut verifier = RelayStampVerifier::new(7, 100, pk.clone(), 128, 4096);
+        let mut verifier = RelayStampVerifier::new(
+            7,
+            100,
+            TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone()),
+            128,
+            4096,
+        );
         let msg = StampMsg::random(100, 7, StampTier::StatelessDeadDropPir);
         let (blinded, factor) = pk.client_blind(&msg);
         // Mint learns nothing about msg; blinded != fdh(msg).
@@ -1152,9 +1224,10 @@ mod tests {
         let pk = mint.public_key().clone();
         let msg = StampMsg::random(42, 11, StampTier::StatelessDeadDropPir);
         let env = mint.issue_blind_stamp(&msg).unwrap();
+        let dd_keys = TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone());
 
         // Wrong relay_id (cross-relay spend attempt without any inter-relay gossip!).
-        let mut other_relay = RelayStampVerifier::new(12, 42, pk.clone(), 128, 4096);
+        let mut other_relay = RelayStampVerifier::new(12, 42, dd_keys.clone(), 128, 4096);
         assert_eq!(
             other_relay.verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir),
             Err(StampError::WrongRelay { have: 11, want: 12 })
@@ -1168,14 +1241,14 @@ mod tests {
         assert_eq!(other_relay.spent_count(), 0);
 
         // Wrong epoch.
-        let mut next_epoch = RelayStampVerifier::new(11, 43, pk.clone(), 128, 4096);
+        let mut next_epoch = RelayStampVerifier::new(11, 43, dd_keys.clone(), 128, 4096);
         assert_eq!(
             next_epoch.verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir),
             Err(StampError::WrongEpoch { have: 42, want: 43 })
         );
 
         // Wrong tier.
-        let mut right_relay = RelayStampVerifier::new(11, 42, pk.clone(), 128, 4096);
+        let mut right_relay = RelayStampVerifier::new(11, 42, dd_keys.clone(), 128, 4096);
         assert_eq!(
             right_relay.verify_and_spend_envelope(&env, StampTier::ConveyorEpochPass),
             Err(StampError::WrongTier { have: 2, want: 1 })
@@ -1258,7 +1331,13 @@ mod tests {
         let rt = EpochPass::from_bytes(&pass.to_bytes()).unwrap();
         assert_eq!(rt, pass);
 
-        let mut verifier = RelayStampVerifier::new(1, 5, pk, 64, 1024);
+        let mut verifier = RelayStampVerifier::new(
+            1,
+            5,
+            TierMintKeys::single(StampTier::ConveyorEpochPass, pk),
+            64,
+            1024,
+        );
         assert_eq!(
             verifier.verify_and_spend_epoch_pass(&rt, 1025),
             Err(StampError::TickCapExceeded {
@@ -1281,7 +1360,13 @@ mod tests {
         let msg = StampMsg::random(7, 3, StampTier::ConveyorEpochPass);
         let env = mint.issue_blind_stamp(&msg).unwrap();
 
-        let mut verifier = RelayStampVerifier::new(3, 7, pk, 64, 1024)
+        let mut verifier = RelayStampVerifier::new(
+            3,
+            7,
+            TierMintKeys::single(StampTier::ConveyorEpochPass, pk),
+            64,
+            1024,
+        )
             .with_max_epoch_pass_ticks(512);
 
         // Attacker inflates unsigned `authorized_ticks` to u32::MAX (or even 513).
@@ -1313,6 +1398,65 @@ mod tests {
         };
         verifier.verify_and_spend_epoch_pass(&valid, 512).unwrap();
         assert_eq!(verifier.spent_count(), 1);
+    }
+
+    /// The mint never sees the blinded tier byte. A client that pays for a cheap `StatelessDroplet`
+    /// signature but blinds a message claiming `ConveyorEpochPass` must not obtain an epoch pass.
+    #[test]
+    fn cheap_tier_signature_does_not_verify_as_epoch_pass() {
+        let droplet_mint = BlindRsaMint::keygen_from_seed([0x41u8; 32]);
+        let pass_mint = BlindRsaMint::keygen_from_seed([0x42u8; 32]);
+        let droplet_pk = droplet_mint.public_key().clone();
+        let pass_pk = pass_mint.public_key().clone();
+
+        // A single key may not stand for two tiers.
+        assert_eq!(
+            TierMintKeys::single(StampTier::StatelessDroplet, droplet_pk.clone())
+                .with(StampTier::ConveyorEpochPass, droplet_pk.clone()),
+            Err(StampError::MintKeySharedAcrossTiers { first: 3, second: 1 })
+        );
+
+        let keys = TierMintKeys::single(StampTier::StatelessDroplet, droplet_pk.clone())
+            .with(StampTier::ConveyorEpochPass, pass_pk.clone())
+            .unwrap();
+        let mut verifier = RelayStampVerifier::new(9, 77, keys, 64, 1024);
+
+        // Attacker blinds an EpochPass message and has it signed at the droplet desk.
+        let forged_msg = StampMsg::random(77, 9, StampTier::ConveyorEpochPass);
+        let (blinded, factor) = droplet_pk.client_blind(&forged_msg);
+        let s_blind = droplet_mint.mint_blind_sign(&blinded).unwrap();
+        let forged_env = droplet_pk.client_unblind(&forged_msg, &s_blind, &factor).unwrap();
+        let forged_pass = EpochPass { envelope: forged_env, authorized_ticks: 64 };
+        assert_eq!(
+            verifier.verify_and_spend_epoch_pass(&forged_pass, 64),
+            Err(StampError::InvalidSignature)
+        );
+        assert_eq!(verifier.spent_count(), 0);
+
+        // An honest droplet stamp and an honest pass both still spend under their own tier keys.
+        let droplet = droplet_mint
+            .issue_blind_stamp(&StampMsg::random(77, 9, StampTier::StatelessDroplet))
+            .unwrap();
+        verifier
+            .verify_and_spend_compact(&droplet.to_compact(), StampTier::StatelessDroplet)
+            .unwrap();
+        let pass = EpochPass {
+            envelope: pass_mint
+                .issue_blind_stamp(&StampMsg::random(77, 9, StampTier::ConveyorEpochPass))
+                .unwrap(),
+            authorized_ticks: 64,
+        };
+        verifier.verify_and_spend_epoch_pass(&pass, 64).unwrap();
+        assert_eq!(verifier.spent_count(), 2);
+
+        // A tier with no configured key is refused outright.
+        let pir = droplet_mint
+            .issue_blind_stamp(&StampMsg::random(77, 9, StampTier::StatelessDeadDropPir))
+            .unwrap();
+        assert_eq!(
+            verifier.verify_and_spend_compact(&pir.to_compact(), StampTier::StatelessDeadDropPir),
+            Err(StampError::NoMintKeyForTier(2))
+        );
     }
 
     #[test]
