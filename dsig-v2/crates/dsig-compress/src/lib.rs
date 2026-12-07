@@ -27,6 +27,7 @@
 
 pub mod batch;
 pub mod bridge;
+pub mod labinius71;
 pub mod leanxmss;
 pub mod wrap;
 
@@ -34,6 +35,16 @@ pub use batch::{BatchError, BatchProof, BinClaim, prove_batch, verify_batch};
 pub use bridge::{
     BridgeClaim, BridgeError, BridgeProof, prove_bridge, prove_bridge_with_masks,
     sample_bridge_masks, verify_bridge,
+};
+pub use labinius71::{
+    BLINDED_PARITY_BITS, Gf162, LABINIUS71_CRS_SEED, LaBinius71Error, R243_CHAL_WEIGHT, R243_DEG,
+    R243_IDX, R243_LEAF_BITS, R243_NUM_PRIMES, R243_PRIMES, R243_Q, RingSwitchProof,
+    SPINE_LABINIUS71_MAGIC, SpineLaBinius71Bytes, SpineLaBinius71CommitState,
+    SpineLaBinius71Params, SpineLaBinius71Proof, SpineLaBinius71Prover, SpineLaBinius71Shape,
+    SpineLaBinius71Verifier, bind_spine_labinius71, commit_raw_r243_leaves,
+    commit_spine_labinius71, commit_spine_labinius71_os, prove_spine_labinius71,
+    prove_spine_labinius71_raw_leaves, root_hermite_delta0_ring243, sis_rank_ring243_for_tier,
+    verify_spine_labinius71,
 };
 pub use wrap::{
     DEFAULT_SPINE_BRIDGE_L2, SPINE_AKITA_MAGIC, SpineAkitaBytes, SpineAkitaCommitState,
