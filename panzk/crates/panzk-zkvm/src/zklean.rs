@@ -1,10 +1,13 @@
 //! ZkLean: a zero-knowledge proof that a private Lean kernel term inhabits a public type.
 //!
 //! **Circuit.** `PanZk.ZkLean.SlabEmit.zkLeanSlabCircuit` (Lean) lays out three write-once
-//! tables (levels, expressions, facts) and compiles the local rule of every entry with the
-//! verified row-program compiler `PanZk.ZkLean.SlabDsl`. Its `SLBC` v1 bytes are emitted by Lean
+//! tables (levels, expressions, facts) and compiles the local rule of each table once with the
+//! verified row-program compiler `PanZk.ZkLean.SlabDsl`, as the template of one `UniformRowBlock`
+//! per table (entry `h` of the table is instance `h`). The compiled rows are AND rows and lookups
+//! only: no integer multiplication. Its `SLBC` v2 bytes are emitted by Lean
 //! (`panzk/lean/ZkLeanSlabEmit.lean`) and checked in as `artifacts/zklean_default.slbc`, pinned by
-//! SHA-256; [`dsig_slab::slab_circuit`] proves and verifies it. No constraint is written here.
+//! SHA-256; [`dsig_slab::slab_circuit`] proves and verifies it, with the `CosetBaseFold`
+//! commitment. No constraint is written here.
 //!
 //! **Soundness** (Lean, `zkLeanSlabCircuit_sat_implies_hasType`): if the public statement passes
 //! `statementOk` and some trace satisfies the circuit, then
@@ -16,7 +19,7 @@
 //!
 //! **This file** is untrusted: [`fill_zklean_slab_witness`] turns flat tables (written by the
 //! Lean prover `PanZk.ZkLean.SlabEmit.Prover.flatten` as `ZLWIT` v1) into the circuit's word
-//! trace, following the row programs Lean emits alongside the circuit (`ZLPROG` v1). A wrong
+//! trace, following the row programs Lean emits alongside the circuit (`ZLPROG` v2). A wrong
 //! filler only produces a trace the circuit rejects.
 //!
 //! **What is public:** the shape (table sizes and public prefix lengths), the public prefixes
@@ -37,17 +40,17 @@ use dsig_slab::zk::ZkPcsMode;
 /// Context bound into the transcript after the circuit digest.
 const CONTEXT: &[u8] = b"panzk-zklean/slab-v1";
 const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
-const PCS_MODE: ZkPcsMode = ZkPcsMode::Ligero;
+const PCS_MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
 
-/// `SLBC` v1 bytes of `zkLeanSlabCircuit` for the shape of the default statement.
+/// `SLBC` v2 bytes of `zkLeanSlabCircuit` for the shape of the default statement.
 pub const DEFAULT_SLBC: &[u8] = include_bytes!("../artifacts/zklean_default.slbc");
-/// `ZLPROG` v1: the layout and row programs of the same circuit.
+/// `ZLPROG` v2: the layout and row programs of the same circuit.
 pub const DEFAULT_PROG: &str = include_str!("../artifacts/zklean_default.zlprog");
 /// `ZLWIT` v1: the flat tables of `fun n => @Eq.refl.{1} Nat n` proving
 /// `∀ n : Nat, @Eq.{1} Nat (Nat.rec.{1} (fun _ => Nat) n (fun _ ih => Nat.succ ih) Nat.zero) n`.
 pub const DEFAULT_WIT: &str = include_str!("../artifacts/zklean_default.zlwit");
-pub const DEFAULT_SLBC_SHA256: &str = "c93fbc5cec9f79796adfb6eee032588a32b9868e2720f784bd120ac1fbece01f";
-pub const DEFAULT_PROG_SHA256: &str = "00463090ee3f575747c44c9c0c1818206593926f213a2f91f2b77906d1456307";
+pub const DEFAULT_SLBC_SHA256: &str = "8b131bb27133f61c8746b7820003c0a95c1bbc89e2d7a51c1962b12fceb61ddb";
+pub const DEFAULT_PROG_SHA256: &str = "56c36ae809b6df81d1b11cde8d48e4e79ee212937b989dcc5835520154e25f36";
 pub const DEFAULT_WIT_SHA256: &str = "507a664a6b86861a6be1f601d2e2bf5d999c5316bbfec157d8c26161217c3e14";
 
 /// Tuple widths of the level, expression and fact tables.
@@ -76,7 +79,7 @@ enum Sym {
     Rd(usize, usize),
     Ra(usize),
     C(u64),
-    /// The entry's own index (`c h` in the Lean program of entry `h`).
+    /// The entry's own index (`Sym.me`).
     Me,
 }
 
@@ -89,13 +92,11 @@ enum Atom {
 }
 
 impl Atom {
-    /// Temporaries of a common atom's own gadget (`Atom.need`).
+    /// Temporaries of a common atom (`Atom.need`): one carry word, none for an equality.
     fn need(&self) -> usize {
         match self {
             Atom::Eq(..) => 0,
-            Atom::Add(..) => 1,
-            Atom::Le(..) => 2,
-            Atom::Lt(..) => 3,
+            _ => 1,
         }
     }
 }
@@ -114,7 +115,7 @@ impl Prog {
     }
 }
 
-/// The layout and programs of one ZkLean circuit (`ZLPROG` v1).
+/// The layout and programs of one ZkLean circuit (`ZLPROG` v2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkLeanProgram {
     /// `bitsL bitsE bitsF pubL pubE pubF`.
@@ -197,7 +198,7 @@ impl ZkLeanProgram {
     pub fn parse(s: &str) -> Result<Self, ZkLeanError> {
         let mut t = Toks::new(s);
         t.expect("ZLPROG")?;
-        t.expect("1")?;
+        t.expect("2")?;
         t.expect("shape")?;
         let mut shape = [0; 6];
         for x in &mut shape {
@@ -277,6 +278,23 @@ struct Inst<'a> {
     me: u64,
 }
 
+/// Carry word of `a + b + cin` (`cin` is `0` or `1`): bit `i` is the carry out of bit `i`, the
+/// word `SlabDsl.carryRow` constrains.
+fn carries(a: u64, b: u64, cin: u64) -> u64 {
+    let carry_in = a ^ b ^ a.wrapping_add(b).wrapping_add(cin);
+    (a & b) | ((a ^ b) & carry_in)
+}
+
+/// Carry word of `SlabDsl.Atom.lt a b` (`a + !b + 1`).
+fn lt_carries(a: u64, b: u64) -> u64 {
+    carries(a, !b, 1)
+}
+
+/// Carry word of `SlabDsl.Atom.le a b` (`b + !a + 1`).
+fn le_carries(a: u64, b: u64) -> u64 {
+    carries(b, !a, 1)
+}
+
 /// Gadget class of an atom (`Atom.cls`): `0` lt, `1` le, `2` add.
 fn class(a: &Atom) -> Option<usize> {
     match a {
@@ -322,13 +340,23 @@ impl Inst<'_> {
         self.base() + self.prog.nra + self.prog.rd_off(self.prog.reads.len())
     }
 
-    /// Word `t` of slot `m` of class `tau` (`Place.loc (.slot tau m t)`).
+    /// Word `t` of slot `m` of class `tau` (`Place.slotWord`); every slot is three words.
     fn slot(&self, tau: usize, m: usize, t: usize) -> usize {
         let b = self.cbase() + self.prog.common.iter().map(Atom::need).sum::<usize>();
-        match tau {
-            0 => b + m * 4 + t,
-            1 => b + self.prog.nslot(0) * 4 + m * 3 + t,
-            _ => b + self.prog.nslot(0) * 4 + self.prog.nslot(1) * 3 + m * 3 + t,
+        let before: usize = (0..tau).map(|c| self.prog.nslot(c)).sum();
+        b + (before + m) * 3 + t
+    }
+
+    /// Slot `m` of class `tau` holding `x`, `y` and the third word (`lt`/`le`: the carry word,
+    /// `add`: the sum).
+    fn set_slot(&self, w: &mut [u64], tau: usize, m: usize, x: u64, y: u64) {
+        let third = match tau {
+            0 => lt_carries(x, y),
+            1 => le_carries(x, y),
+            _ => x.wrapping_add(y),
+        };
+        for (t, v) in [x, y, third].into_iter().enumerate() {
+            w[self.slot(tau, m, t)] = v;
         }
     }
 
@@ -370,39 +398,21 @@ impl Inst<'_> {
                 }
             }
         }
-        // the common atoms, each with its own temporaries
+        // the common atoms, each with its carry word
         let mut off = self.cbase();
         for atom in &prog.common {
             match *atom {
                 Atom::Eq(..) => {}
-                Atom::Add(a, b, _) => w[off] = self.val(w, a).wrapping_add(self.val(w, b)),
-                Atom::Le(a, b) => {
-                    let (va, vb) = (self.val(w, a), self.val(w, b));
-                    let d = vb.saturating_sub(va);
-                    w[off] = d;
-                    w[off + 1] = va.wrapping_add(d);
-                }
-                Atom::Lt(a, b) => {
-                    let (va, vb) = (self.val(w, a), self.val(w, b));
-                    let d = vb.saturating_sub(va.wrapping_add(1));
-                    w[off] = d;
-                    w[off + 1] = va.wrapping_add(d);
-                    w[off + 2] = va.wrapping_add(d).wrapping_add(1);
-                }
+                Atom::Add(a, b, _) => w[off] = carries(self.val(w, a), self.val(w, b), 0),
+                Atom::Le(a, b) => w[off] = le_carries(self.val(w, a), self.val(w, b)),
+                Atom::Lt(a, b) => w[off] = lt_carries(self.val(w, a), self.val(w, b)),
             }
             off += atom.need();
         }
-        // idle slots satisfy their gadgets trivially
-        for m in 0..prog.nslot(0) {
-            for t in 0..4 {
-                w[self.slot(0, m, t)] = u64::from(t == 1);
-            }
-        }
-        for tau in 1..3 {
+        // idle slots satisfy their gadgets trivially: 0 < 1, 0 <= 0, 0 + 0 = 0
+        for tau in 0..3 {
             for m in 0..prog.nslot(tau) {
-                for t in 0..3 {
-                    w[self.slot(tau, m, t)] = 0;
-                }
+                self.set_slot(w, tau, m, 0, u64::from(tau == 0));
             }
         }
         // the selected kind's comparisons and sums route their operands into the slots, in order
@@ -412,24 +422,9 @@ impl Inst<'_> {
             let m = used[tau];
             used[tau] += 1;
             match *atom {
-                Atom::Lt(a, b) => {
+                Atom::Lt(a, b) | Atom::Le(a, b) | Atom::Add(a, b, _) => {
                     let (va, vb) = (self.val(w, a), self.val(w, b));
-                    let d = vb.saturating_sub(va.wrapping_add(1));
-                    w[self.slot(0, m, 0)] = va;
-                    w[self.slot(0, m, 1)] = vb;
-                    w[self.slot(0, m, 2)] = d;
-                    w[self.slot(0, m, 3)] = va.wrapping_add(d);
-                }
-                Atom::Le(a, b) => {
-                    let (va, vb) = (self.val(w, a), self.val(w, b));
-                    w[self.slot(1, m, 0)] = va;
-                    w[self.slot(1, m, 1)] = vb;
-                    w[self.slot(1, m, 2)] = vb.saturating_sub(va);
-                }
-                Atom::Add(a, b, c) => {
-                    w[self.slot(2, m, 0)] = self.val(w, a);
-                    w[self.slot(2, m, 1)] = self.val(w, b);
-                    w[self.slot(2, m, 2)] = self.val(w, c);
+                    self.set_slot(w, tau, m, va, vb);
                 }
                 Atom::Eq(..) => {}
             }
@@ -636,6 +631,16 @@ mod tests {
         c.verify(&tab.pub_io, &proof).unwrap();
         let tv = t1.elapsed();
         println!("zklean: {} words, proof {} B, prove {tp:?}, verify {tv:?}", c.num_words(), proof.byte_len());
+        let shout: usize = proof.shout_proofs.iter().map(|p| p.byte_len()).sum();
+        println!(
+            "zklean proof: and {} B, shout {} B ({} columns), wiring {} B, opening {} B",
+            proof.and_proof.byte_len(),
+            shout,
+            proof.shout_proofs.len(),
+            proof.wiring_proof.byte_len(),
+            proof.opening.byte_len()
+        );
+        assert!(proof.mul_proof.is_none(), "the ZkLean circuit has no multiplication rows");
         let mut pub_io = tab.pub_io.clone();
         let g = pub_io.len() - 1;
         pub_io[g] = (pub_io[g] + 1) % 38;

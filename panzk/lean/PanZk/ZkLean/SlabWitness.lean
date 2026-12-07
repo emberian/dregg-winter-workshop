@@ -8,8 +8,9 @@ context node, context lookup and iota-walk step, each tagged with the kind it sa
 rows (constant types, definition unfoldings, recursor rules) and the expressions they mention are
 placed in the public prefixes.
 
-`emitMain` writes the circuit (`SLBC` v1), its row programs (`ZLPROG` v1, the layout a witness
-filler needs) and the tables of the example statement (`ZLWIT` v1).
+`ZkLeanSlabEmit` writes the circuit (`SLBC` v2: one `UniformRowBlock` per table), its row
+programs (`ZLPROG` v2, the layout a witness filler needs) and the tables of the example statement
+(`ZLWIT` v1).
 -/
 import PanZk.ZkLean.SlabEmit
 import PanZk.ZkLean.TypeCheckCert
@@ -469,14 +470,12 @@ def Flat.pubWords (f : Flat) : List (BitVec 64) := f.pubIo.toList.map (BitVec.of
 
 /-! ## Text emission -/
 
-/-- Placeholder for the entry's own index in emitted program templates. -/
-def SENT : Nat := 2 ^ 40
-
 def symTxt : Sym → String
   | .f j => s!"f {j}"
   | .rd k j => s!"rd {k} {j}"
   | .ra k => s!"ra {k}"
-  | .c n => if n = SENT then "me" else s!"c {n}"
+  | .c n => s!"c {n}"
+  | .me => "me"
 
 def atomTxt : Atom → String
   | .eq a b => s!"eq {symTxt a} {symTxt b}"
@@ -491,13 +490,12 @@ def progTxt (name : String) (P : Prog) : String :=
   s!"prog {name} {P.reads.length} {P.nra} {P.common.length} {P.kinds.length}\n" ++ String.join reads ++
     String.join common ++ String.join kinds
 
-/-- `ZLPROG` v1: the shape, the word layout and the four row-program templates. -/
+/-- `ZLPROG` v2: the shape, the word layout and the four row programs (`SlabDsl` gadgets: three
+words per slot, one carry word per common comparison or sum). -/
 def zlprog (sh : ZkLeanShape) : String :=
-  let fact : Prog := ⟨factReads, 6, factCommon SENT, factKinds⟩
-  let goal : Prog := ⟨factReads, 6, factCommon SENT, goalKinds⟩
-  s!"ZLPROG 1\nshape {sh.bitsL} {sh.bitsE} {sh.bitsF} {sh.pubL} {sh.pubE} {sh.pubF}\n" ++
+  s!"ZLPROG 2\nshape {sh.bitsL} {sh.bitsE} {sh.bitsF} {sh.pubL} {sh.pubE} {sh.pubF}\n" ++
   s!"layout {sh.offE} {sh.offF} {sh.auxL} {sh.auxE} {sh.auxF} {sh.awL} {sh.awE} {sh.awF} {sh.numWords}\n" ++
-  progTxt "lvl" (lvlProg SENT) ++ progTxt "expr" (exprProg SENT) ++ progTxt "fact" fact ++ progTxt "goal" goal
+  progTxt "lvl" lvlProg ++ progTxt "expr" exprProg ++ progTxt "fact" factProg ++ progTxt "goal" goalProg
 
 def rowTxt (k : String) (row : Array Nat) : String :=
   k ++ String.join (row.toList.map (fun v => s!" {v}")) ++ "\n"

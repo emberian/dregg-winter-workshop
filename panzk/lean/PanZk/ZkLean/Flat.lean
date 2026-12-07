@@ -401,12 +401,13 @@ def xAt (k : Nat) (s : Sym) : Atom := .eq (.ra k) s
 def xTag (k t : Nat) : Atom := .eq (rX k 0) (.c t)
 
 /-- Every private fact row: its context and premises are earlier rows. -/
-def factCommon (r : Nat) : List Atom :=
-  (List.range 8).map (fun j => .lt (.f (j + 1)) (.c r))
+def factCommon : List Atom :=
+  (List.range 8).map (fun j => .lt (.f (j + 1)) .me)
 
 structure KEnv (T : TCtx) (tb : Tabs) (capL capE r : Nat) (ρ : Sym → Nat) : Prop where
   f : ∀ j, j < 17 → ρ (.f j) = tb.F r j
   c : ∀ n, ρ (.c n) = n % 2 ^ 64
+  me : ρ .me = r % 2 ^ 64
   rF : ∀ k j, k < 8 → j < 17 → ρ (.rd k j) = tb.F (tb.F r (k + 1)) j
   rE0 : ∀ j, j < 8 → ρ (.rd 8 j) = tb.E (ρ (.ra 0)) j
   rE1 : ∀ j, j < 8 → ρ (.rd 9 j) = tb.E (ρ (.ra 1)) j
@@ -1354,10 +1355,10 @@ theorem factKinds_sound {T : TCtx} {tb : Tabs} {capL capE r : Nat} {ρ : Sym →
 /-! ## Level and expression entries -/
 
 /-- Level entry programs (reads: slot 0 = child `ch1`, slot 1 = child `ch2`). -/
-def lvlKinds (h : Nat) : List (List Atom) :=
-  let lt2 : List Atom := [.lt (.f 1) (.c h), .lt (.f 2) (.c h)]
+def lvlKinds : List (List Atom) :=
+  let lt2 : List Atom := [.lt (.f 1) .me, .lt (.f 2) .me]
   [[.eq (.f 0) (.c 0), .eq (.f 3) (.c 0)],
-   [.eq (.f 0) (.c 1), .lt (.f 1) (.c h), .add (.rd 0 3) (.c 1) (.f 3)],
+   [.eq (.f 0) (.c 1), .lt (.f 1) .me, .add (.rd 0 3) (.c 1) (.f 3)],
    [.eq (.f 0) (.c 2)] ++ lt2 ++ [.le (.rd 1 3) (.rd 0 3), .eq (.f 3) (.rd 0 3)],
    [.eq (.f 0) (.c 2)] ++ lt2 ++ [.le (.rd 0 3) (.rd 1 3), .eq (.f 3) (.rd 1 3)],
    [.eq (.f 0) (.c 3)] ++ lt2 ++ [.eq (.rd 1 3) (.c 0), .eq (.f 3) (.c 0)],
@@ -1365,14 +1366,14 @@ def lvlKinds (h : Nat) : List (List Atom) :=
    [.eq (.f 0) (.c 3)] ++ lt2 ++ [.le (.c 1) (.rd 1 3), .le (.rd 0 3) (.rd 1 3), .eq (.f 3) (.rd 1 3)]]
 
 theorem lvlKinds_sound (L : Nat → Nat → Nat) (h : Nat) (ρ : Sym → Nat)
-    (hf : ∀ j, j < 4 → ρ (.f j) = L h j) (hc : ∀ n, ρ (.c n) = n % 2 ^ 64)
+    (hf : ∀ j, j < 4 → ρ (.f j) = L h j) (hc : ∀ n, ρ (.c n) = n % 2 ^ 64) (hme : ρ .me = h % 2 ^ 64)
     (hr0 : ∀ j, j < 4 → ρ (.rd 0 j) = L (L h 1) j) (hr1 : ∀ j, j < 4 → ρ (.rd 1 j) = L (L h 2) j)
-    (atoms : List Atom) (hmem : atoms ∈ lvlKinds h) (hk : ∀ a ∈ atoms, a.holds ρ) : LvlWF L h := by
+    (atoms : List Atom) (hmem : atoms ∈ lvlKinds) (hk : ∀ a ∈ atoms, a.holds ρ) : LvlWF L h := by
   have hmod : h % 2 ^ 64 ≤ h := Nat.mod_le _ _
   simp only [lvlKinds, List.cons_append, List.nil_append, List.mem_cons, List.mem_nil_iff, or_false] at hmem
   rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
   simp (disch := decide) only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq,
-    Atom.holds, hf, hc, hr0, hr1, Nat.reducePow, Nat.reduceMod] at hk <;> unfold LvlWF
+    Atom.holds, hf, hc, hme, hr0, hr1, Nat.reducePow, Nat.reduceMod] at hk <;> unfold LvlWF
   · exact .inl hk
   · obtain ⟨h0, h1, h2⟩ := hk; exact .inr (.inl ⟨h0, by omega, by omega⟩)
   · obtain ⟨h0, h1, h2, h3, h4⟩ := hk
@@ -1389,22 +1390,22 @@ theorem lvlKinds_sound (L : Nat → Nat → Nat) (h : Nat) (ρ : Sym → Nat)
     rw [h5, ite_f (by omega)]; exact (Nat.max_eq_right h4).symm
 
 /-- Expression entry programs (no reads): the tag, and children before the entry. -/
-def exprKinds (h : Nat) : List (List Atom) :=
+def exprKinds : List (List Atom) :=
   [[.eq (.f 0) (.c 0)], [.eq (.f 0) (.c 1)], [.eq (.f 0) (.c 2)], [.eq (.f 0) (.c 3)], [.eq (.f 0) (.c 8)],
-   [.eq (.f 0) (.c 4), .lt (.f 2) (.c h), .lt (.f 3) (.c h)],
-   [.eq (.f 0) (.c 5), .lt (.f 2) (.c h), .lt (.f 3) (.c h)],
-   [.eq (.f 0) (.c 6), .lt (.f 2) (.c h), .lt (.f 3) (.c h)],
-   [.eq (.f 0) (.c 7), .lt (.f 2) (.c h), .lt (.f 3) (.c h), .lt (.f 4) (.c h)],
-   [.eq (.f 0) (.c 9), .lt (.f 2) (.c h)]]
+   [.eq (.f 0) (.c 4), .lt (.f 2) .me, .lt (.f 3) .me],
+   [.eq (.f 0) (.c 5), .lt (.f 2) .me, .lt (.f 3) .me],
+   [.eq (.f 0) (.c 6), .lt (.f 2) .me, .lt (.f 3) .me],
+   [.eq (.f 0) (.c 7), .lt (.f 2) .me, .lt (.f 3) .me, .lt (.f 4) .me],
+   [.eq (.f 0) (.c 9), .lt (.f 2) .me]]
 
 theorem exprKinds_sound (E : Nat → Nat → Nat) (h : Nat) (ρ : Sym → Nat)
-    (hf : ∀ j, j < 8 → ρ (.f j) = E h j) (hc : ∀ n, ρ (.c n) = n % 2 ^ 64)
-    (atoms : List Atom) (hmem : atoms ∈ exprKinds h) (hk : ∀ a ∈ atoms, a.holds ρ) : ExprWF E h := by
+    (hf : ∀ j, j < 8 → ρ (.f j) = E h j) (hc : ∀ n, ρ (.c n) = n % 2 ^ 64) (hme : ρ .me = h % 2 ^ 64)
+    (atoms : List Atom) (hmem : atoms ∈ exprKinds) (hk : ∀ a ∈ atoms, a.holds ρ) : ExprWF E h := by
   have hmod : h % 2 ^ 64 ≤ h := Nat.mod_le _ _
   simp only [exprKinds, List.mem_cons, List.mem_nil_iff, or_false] at hmem
   rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
   simp (disch := decide) only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq,
-    Atom.holds, hf, hc, Nat.reducePow, Nat.reduceMod] at hk <;> unfold ExprWF
+    Atom.holds, hf, hc, hme, Nat.reducePow, Nat.reduceMod] at hk <;> unfold ExprWF
   all_goals first
     | (refine ⟨fun h => ?_, fun h => ?_, fun h => ?_⟩ <;> omega)
     | (obtain ⟨h0, h1, h2⟩ := hk; refine ⟨fun _ => ⟨by omega, by omega⟩, fun h => ?_, fun h => ?_⟩ <;> omega)
@@ -1417,6 +1418,7 @@ theorem exprKinds_sound (E : Nat → Nat → Nat) (h : Nat) (ρ : Sym → Nat)
 structure FView (tb : Tabs) (capL capE r : Nat) (ρ : Sym → Nat) : Prop where
   f : ∀ j, j < 17 → ρ (.f j) = tb.F r j
   c : ∀ n, ρ (.c n) = n % 2 ^ 64
+  me : ρ .me = r % 2 ^ 64
   rF : ∀ k j, k < 8 → j < 17 → ρ (.rd k j) = tb.F (tb.F r (k + 1)) j
   rE0 : ∀ j, j < 8 → ρ (.rd 8 j) = tb.E (ρ (.ra 0)) j
   rE1 : ∀ j, j < 8 → ρ (.rd 9 j) = tb.E (ρ (.ra 1)) j
@@ -1437,7 +1439,7 @@ of one of its kinds, then every fact row is true. -/
 theorem flat_sound (T : TCtx) (tb : Tabs) (capL capE capF Q : Nat)
     (hL : ∀ h < capL, LvlWF tb.L h) (hE : ∀ h < capE, ExprWF tb.E h)
     (hpub : ∀ r < Q, RowSem T tb r)
-    (hpriv : ∀ r, Q ≤ r → r < capF → ∃ ρ, FView tb capL capE r ρ ∧ (∀ a ∈ factCommon r, a.holds ρ) ∧
+    (hpriv : ∀ r, Q ≤ r → r < capF → ∃ ρ, FView tb capL capE r ρ ∧ (∀ a ∈ factCommon, a.holds ρ) ∧
       ∃ atoms ∈ (if r + 1 = capF then goalKinds else factKinds), ∀ a ∈ atoms, a.holds ρ) :
     ∀ r < capF, RowSem T tb r := by
   intro r
@@ -1449,14 +1451,14 @@ theorem flat_sound (T : TCtx) (tb : Tabs) (capL capE capF Q : Nat)
     obtain ⟨ρ, fv, hcm, atoms, hmem, hk⟩ := hpriv r (by omega) hr
     have hlt : ∀ j, 1 ≤ j → j ≤ 8 → tb.F r j < r := by
       intro j h1 h2
-      have := hcm (.lt (.f j) (.c r)) (by
+      have := hcm (.lt (.f j) .me) (by
         simp only [factCommon, List.mem_map, List.mem_range]
         exact ⟨j - 1, by omega, by congr 2; omega⟩)
       simp only [Atom.holds] at this
-      rw [fv.f j (by omega), fv.c] at this
+      rw [fv.f j (by omega), fv.me] at this
       exact Nat.lt_of_lt_of_le this (Nat.mod_le _ _)
     have hv : KEnv T tb capL capE r ρ :=
-      ⟨fv.f, fv.c, fv.rF, fv.rE0, fv.rE1, fv.rE2, fv.rE3, fv.aE0, fv.aE1, fv.aE2, fv.aE3, fv.rL0, fv.rL1,
+      ⟨fv.f, fv.c, fv.me, fv.rF, fv.rE0, fv.rE1, fv.rE2, fv.rE3, fv.aE0, fv.aE1, fv.aE2, fv.aE3, fv.rL0, fv.rL1,
         fv.aL0, fv.aL1, hlt, fun r' hr' => ih r' hr' (Nat.lt_trans hr' hr), hL, hE⟩
     split at hmem
     · simp only [goalKinds, List.mem_singleton] at hmem
