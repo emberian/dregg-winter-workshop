@@ -91,9 +91,12 @@ impl SpineOpening {
     }
 }
 
-fn bind(layout: &Layout, target: BinTarget, statement: &[u8], commitment: &BinCommitment, t: &mut BinTranscript) {
+fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment: &BinCommitment, t: &mut BinTranscript) {
     t.absorb(LABEL_LAYOUT, &layout.descriptor());
-    t.absorb(LABEL_LAYOUT, &[(target == BinTarget::Qrom128) as u8]);
+    t.absorb(LABEL_LAYOUT, &[(pcs_params.target == BinTarget::Qrom128) as u8]);
+    if !pcs_params.is_legacy_uniform() {
+        t.absorb(b"dsig-spine/pcs-params", &pcs_params.descriptor());
+    }
     t.absorb(LABEL_STATEMENT, statement);
     t.absorb_digest(LABEL_ROOT, &commitment.root);
 }
@@ -125,17 +128,37 @@ impl SpineProver {
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, SpineError<core::convert::Infallible>> {
+        let pcs_params = params(&layout, target)?;
+        Self::commit_with_params(layout, words, pcs_params, statement, t)
+    }
+
+    /// Commit `words` under explicit canonical [`BinPcsParams`] (for example with pre-query PoW
+    /// grinding or a custom folding schedule) matching `layout.bit_vars()`.
+    pub fn commit_with_params(
+        layout: Layout,
+        words: Vec<u64>,
+        pcs_params: BinPcsParams,
+        statement: &[u8],
+        t: &mut BinTranscript,
+    ) -> Result<Self, SpineError<core::convert::Infallible>> {
         if words.len() != layout.words() {
             return Err(SpineError::TableSize);
         }
-        let params = params(&layout, target)?;
-        let (commitment, state) = pcs::commit(&params, &words);
-        bind(&layout, target, statement, &commitment, t);
-        Ok(Self { layout, params, words, state, claims: Vec::new(), runs: 0 })
+        let canonical = pcs_params.canonical().map_err(SpineError::Pcs)?;
+        if pcs_params != canonical || pcs_params.bit_vars != layout.bit_vars() {
+            return Err(SpineError::Pcs(BinPcsError::Shape));
+        }
+        let (commitment, state) = pcs::commit(&pcs_params, &words);
+        bind(&layout, &pcs_params, statement, &commitment, t);
+        Ok(Self { layout, params: pcs_params, words, state, claims: Vec::new(), runs: 0 })
     }
 
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    pub fn params(&self) -> &BinPcsParams {
+        &self.params
     }
 
     pub fn commitment(&self) -> &BinCommitment {
@@ -163,6 +186,41 @@ impl SpineProver {
         let pcs = pcs::open(&self.params, &self.state, &self.claims, t)?;
         Ok(SpineOpening { commitment: self.state.commitment().clone(), pcs })
     }
+
+    /// Open every collected claim together and also return each stage's `2^min(canopy_depth, height)`
+    /// depth-`canopy_depth` Merkle canopy digests.
+    pub fn open_with_canopy(
+        self,
+        canopy_depth: usize,
+        t: &mut BinTranscript,
+    ) -> Result<(SpineOpening, Vec<Vec<dsig_field::keccak::Digest>>), BinPcsError> {
+        let (pcs, canopies) = pcs::open_with_canopy(&self.params, &self.state, &self.claims, canopy_depth, t)?;
+        Ok((SpineOpening { commitment: self.state.commitment().clone(), pcs }, canopies))
+    }
+
+    /// Open every collected claim together using an external consensus PoW payload.
+    pub fn open_with_external_pow(self, external_pow: &[u8], t: &mut BinTranscript) -> Result<SpineOpening, BinPcsError> {
+        let pcs = pcs::open_with_external_pow(&self.params, &self.state, &self.claims, external_pow, t)?;
+        Ok(SpineOpening { commitment: self.state.commitment().clone(), pcs })
+    }
+
+    /// Append externally produced table claims (for example from a batch reduction).
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) -> Result<(), SpineError<core::convert::Infallible>> {
+        let added: Vec<Claim> = claims.into_iter().collect();
+        check_claims(&self.layout, &added)?;
+        self.claims.extend(added);
+        Ok(())
+    }
+
+    /// Take all collected claims (for batching into one reduced claim before opening).
+    pub fn take_claims(&mut self) -> Vec<Claim> {
+        core::mem::take(&mut self.claims)
+    }
+
+    /// Read-only access to the committed table words.
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
 }
 
 pub struct SpineVerifier {
@@ -182,13 +240,46 @@ impl SpineVerifier {
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, SpineError<core::convert::Infallible>> {
-        let params = params(&layout, target)?;
-        bind(&layout, target, statement, commitment, t);
-        Ok(Self { layout, params, commitment: commitment.clone(), claims: Vec::new(), runs: 0 })
+        let pcs_params = params(&layout, target)?;
+        Self::new_with_params(layout, commitment, pcs_params, statement, t)
+    }
+
+    /// Bind the layout, the public `statement`, and `commitment` under explicit canonical
+    /// [`BinPcsParams`] matching `layout.bit_vars()`.
+    pub fn new_with_params(
+        layout: Layout,
+        commitment: &BinCommitment,
+        pcs_params: BinPcsParams,
+        statement: &[u8],
+        t: &mut BinTranscript,
+    ) -> Result<Self, SpineError<core::convert::Infallible>> {
+        let canonical = pcs_params.canonical().map_err(SpineError::Pcs)?;
+        if pcs_params != canonical || pcs_params.bit_vars != layout.bit_vars() {
+            return Err(SpineError::Pcs(BinPcsError::Shape));
+        }
+        bind(&layout, &pcs_params, statement, commitment, t);
+        Ok(Self { layout, params: pcs_params, commitment: commitment.clone(), claims: Vec::new(), runs: 0 })
     }
 
     pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    pub fn params(&self) -> &BinPcsParams {
+        &self.params
+    }
+
+    /// Append externally verified table claims.
+    pub fn push_claims(&mut self, claims: impl IntoIterator<Item = Claim>) -> Result<(), SpineError<core::convert::Infallible>> {
+        let added: Vec<Claim> = claims.into_iter().collect();
+        check_claims(&self.layout, &added)?;
+        self.claims.extend(added);
+        Ok(())
+    }
+
+    /// Take all collected claims (for batching into one reduced claim before finishing).
+    pub fn take_claims(&mut self) -> Vec<Claim> {
+        core::mem::take(&mut self.claims)
     }
 
     /// Verify a coprocessor's proof and keep its claims for the opening.
@@ -205,5 +296,15 @@ impl SpineVerifier {
     /// coprocessor accepted is established.
     pub fn finish(self, opening: &BinPcsProof, t: &mut BinTranscript) -> Result<(), BinPcsError> {
         pcs::verify(&self.params, &self.commitment, &self.claims, opening, t)
+    }
+
+    /// Check the one opening using an external consensus PoW payload.
+    pub fn finish_with_external_pow(
+        self,
+        opening: &BinPcsProof,
+        external_pow: &[u8],
+        t: &mut BinTranscript,
+    ) -> Result<(), BinPcsError> {
+        pcs::verify_with_external_pow(&self.params, &self.commitment, &self.claims, opening, external_pow, t)
     }
 }
