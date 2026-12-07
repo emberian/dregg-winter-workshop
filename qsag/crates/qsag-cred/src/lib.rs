@@ -21,6 +21,8 @@ extern crate alloc;
 #[cfg(any(test, feature = "std"))]
 extern crate std;
 pub mod blind_vc;
+#[cfg(feature = "cap-fold")]
+pub mod cap_fold;
 pub mod capability;
 pub mod fips204_ntt;
 pub mod presentation;
@@ -36,10 +38,11 @@ pub use tab::{
     DEFAULT_MAX_STEP_TICKS, Digest32, EARLY_CLOSE_WIRE_MAGIC, ESCROW_WIRE_MAGIC, EarlyCloseReceipt,
     EraRevocationSet, EquivocationEvidence, EscrowAllowanceRecord, FANOUT_SLOTS, FANOUT_SUBTREES,
     FANOUT_TOTAL_SIGNATURES, FANOUT_TREE_HEIGHT, IntervalKind, MAX_ALLOWANCE_TICKS,
-    MIN_CLAIM_GRACE_ERAS, MlDsaAuthorityKey, PartyId, PayTick, PayeeVoucher, PqScheme,
+    MIN_CLAIM_GRACE_ERAS, MlDsaAuthorityKey, PartitionedCounterBook, PartyId, PayTick, PayeeVoucher, PqScheme,
     PqSignature, PqVerifierKey, ProgressMilestone, ProgressVerifier, ReclaimSettlement,
     RegisteredInterval, RequestContext, RevocationCheck, RollingLeasePolicy, SUBTAB_WIRE_MAGIC,
-    SignedAllowance, SignedMilestoneVerifier, SignedRevocation, SignedSubTabGrant,
+    SignedAllowance, SignedMilestoneVerifier, SignedRevocation, SignedSubTabGrant, SiloCounter,
+    SiloId, SiloSlice,
     SlashSettlement, SubTabCloseKind, SubTabEscrowRecord, SubTabGrant, SubTabRelease,
     SubTabScopeCeiling, SubTabSettlement, TAB_WIRE_MAGIC, TICK_WIRE_MAGIC, Tab, TabAuthorityKey,
     TabError, TabEscrowState, TabEscrowTerms, TabId, TabSigner, TickVerifyLimits,
