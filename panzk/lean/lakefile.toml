@@ -4,7 +4,7 @@ defaultTargets = ["PanZk"]
 
 [[lean_lib]]
 name = "PanZk"
-globs = ["PanZk.+"]
+globs = ["PanZk", "PanZk.+"]
 
 [[lean_exe]]
 name = "panzk-art"
