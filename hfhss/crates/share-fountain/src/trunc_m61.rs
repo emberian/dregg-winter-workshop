@@ -21,8 +21,11 @@
 //! `>= d + l - 1` (or reduces via `dik_deg_red` back to degree `d` first).
 
 use crate::packed_pss::{
-    m61_add, m61_from_i128, m61_inv, m61_mul, m61_pow, m61_sub, mod_add, mod_mul, mod_sub,
+    m61_add, m61_from_i128, m61_inv, m61_mul, m61_neg, m61_pow, m61_sub, mod_add, mod_mul, mod_sub,
     poly_eval_m61, poly_interp_m61, DecodeError, FountainRng, PssContext, M31, M61,
+};
+use crate::simd_m61::{
+    m61_add_assign, m61_add_const_inplace, m61_add_slice, m61_mul_scalar_inplace, m61_mul_slice, m61_sub_slice,
 };
 
 /// Unified error type for `share-fountain` truncation, high-degree share masking, and Regime B execution.
@@ -365,9 +368,14 @@ impl HighDegreeShare {
                 committee_n: ctx.n,
             });
         }
-        let masked: Vec<u64> = (0..ctx.n)
-            .map(|i| mod_add(self.shares[i], mask.shares[i], ctx.q))
-            .collect();
+        let mut masked = vec![0u64; ctx.n];
+        if ctx.q == M61 {
+            m61_add_slice(&self.shares, &mask.shares, &mut masked);
+        } else {
+            for i in 0..ctx.n {
+                masked[i] = mod_add(self.shares[i], mask.shares[i], ctx.q);
+            }
+        }
         let slots = ctx.open_verified(&masked, open_deg)?.slots;
         Ok((masked, slots))
     }
@@ -469,9 +477,15 @@ pub fn packed_dense_cmsb_trunc(
 
     // 1. Local unsigned shift x_tilde = x + 2^{b-2} and add mask r:
     let shift_in = 1u64 << (bits - 2);
-    let sh_c: Vec<u64> = (0..ctx.n)
-        .map(|i| mod_add(mod_add(sh_x[i], shift_in, p), pre.sh_r_in[i], p))
-        .collect();
+    let mut sh_c = vec![0u64; ctx.n];
+    if p == M61 {
+        m61_add_slice(sh_x, &pre.sh_r_in, &mut sh_c);
+        m61_add_const_inplace(&mut sh_c, shift_in);
+    } else {
+        for i in 0..ctx.n {
+            sh_c[i] = mod_add(mod_add(sh_x[i], shift_in, p), pre.sh_r_in[i], p);
+        }
+    }
 
     // 2. Round 1 (King opens c = x_tilde + r, SCRAPE-verified with Berlekamp-Welch fallback):
     let opened = ctx.open_verified(&sh_c, pre.deg_in)?;
@@ -489,14 +503,25 @@ pub fn packed_dense_cmsb_trunc(
     // 4. Local evaluation (0 extra rounds):
     let scale_2bf = 1u64 << (bits - f);
     let offset_out = 1u64 << (bits - f - 2);
-    let shares_high: Vec<u64> = (0..ctx.n)
-        .map(|i| {
-            let wrap = mod_mul(poly_bar_cmsb[i], pre.sh_r_msb[i], p);
-            let corr = mod_mul(scale_2bf, wrap, p);
-            let base = mod_sub(poly_c_sh[i], pre.sh_r_shift[i], p);
-            mod_sub(mod_add(base, corr, p), offset_out, p)
-        })
-        .collect();
+    let shares_high = if p == M61 {
+        let mut corr = vec![0u64; ctx.n];
+        m61_mul_slice(&poly_bar_cmsb, &pre.sh_r_msb, &mut corr);
+        m61_mul_scalar_inplace(&mut corr, scale_2bf);
+        let mut out = vec![0u64; ctx.n];
+        m61_sub_slice(&poly_c_sh, &pre.sh_r_shift, &mut out);
+        m61_add_assign(&mut out, &corr);
+        m61_add_const_inplace(&mut out, m61_neg(offset_out));
+        out
+    } else {
+        (0..ctx.n)
+            .map(|i| {
+                let wrap = mod_mul(poly_bar_cmsb[i], pre.sh_r_msb[i], p);
+                let corr = mod_mul(scale_2bf, wrap, p);
+                let base = mod_sub(poly_c_sh[i], pre.sh_r_shift[i], p);
+                mod_sub(mod_add(base, corr, p), offset_out, p)
+            })
+            .collect()
+    };
 
     Ok(DenseCmsbTruncResult {
         output: HighDegreeShare::new(shares_high, ctx.deg_high()),

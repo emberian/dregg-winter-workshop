@@ -10,7 +10,7 @@
 
 use sha3::digest::{ExtendableOutput, ExtendableOutputReset, Update, XofReader};
 use sha3::Shake256;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::curve::{
     build_table2, pack_wnaf_223, quad_straus_resume, ProjectiveNiels, StrausPos, TwistedPoint,
@@ -29,20 +29,30 @@ pub const SIGNATURE_LEN: usize = 114;
 
 const DOM4_PREFIX: &[u8; 8] = b"SigEd448";
 
-/// RFC 8032 Ed448 signing key (57-byte seed), automatically zeroized on drop.
-pub struct Ed448SigningKey([u8; SECRET_KEY_LEN]);
+/// RFC 8032 Ed448 signing key with precomputed expanded scalar, nonce prefix, and canonical
+/// verifying key. Secret material is automatically zeroized on drop.
+pub struct Ed448SigningKey {
+    seed: [u8; SECRET_KEY_LEN],
+    scalar: Scalar,
+    prefix: [u8; 57],
+    vk: Ed448VerifyingKey,
+}
 
 impl Drop for Ed448SigningKey {
     fn drop(&mut self) {
-        self.0.zeroize();
+        self.zeroize();
     }
 }
 
 impl Zeroize for Ed448SigningKey {
     fn zeroize(&mut self) {
-        self.0.zeroize();
+        self.seed.zeroize();
+        self.scalar.zeroize();
+        self.prefix.zeroize();
     }
 }
+
+impl ZeroizeOnDrop for Ed448SigningKey {}
 
 /// Canonical 57-byte Ed448 public verifying key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -149,14 +159,23 @@ fn decode_strict_twisted(bytes: &[u8; 57], out: &mut TwistedPoint) -> Result<(),
 }
 
 impl Ed448SigningKey {
+    /// Expand a 57-byte RFC 8032 Ed448 seed once, caching `(scalar, prefix, vk)` for
+    /// `O(1)` verifying-key access and single-scalarmul signing.
     #[inline]
-    pub const fn from_seed(seed: [u8; SECRET_KEY_LEN]) -> Self {
-        Self(seed)
+    pub fn from_seed(seed: [u8; SECRET_KEY_LEN]) -> Self {
+        let (scalar, prefix) = expand_seed(&seed);
+        let vk = Ed448VerifyingKey(ed448_mul_base(&scalar).to_ed448_bytes());
+        Self {
+            seed,
+            scalar,
+            prefix,
+            vk,
+        }
     }
 
     #[inline]
     pub const fn as_seed(&self) -> &[u8; SECRET_KEY_LEN] {
-        &self.0
+        &self.seed
     }
 
     /// Generate a fresh signing key from a cryptographically secure RNG.
@@ -164,7 +183,9 @@ impl Ed448SigningKey {
     pub fn from_rng<R: rand::RngCore + rand::CryptoRng>(rng: &mut R) -> Self {
         let mut seed = [0u8; SECRET_KEY_LEN];
         rng.fill_bytes(&mut seed);
-        Self(seed)
+        let key = Self::from_seed(seed);
+        seed.zeroize();
+        key
     }
 
     /// Generate a fresh signing key from the OS CSPRNG.
@@ -173,13 +194,10 @@ impl Ed448SigningKey {
         Self::from_rng(&mut rand::rngs::OsRng)
     }
 
-    /// Derive the corresponding canonical 57-byte Ed448 verifying key.
-    pub fn verifying_key(&self) -> Ed448VerifyingKey {
-        let (mut s, mut prefix) = expand_seed(&self.0);
-        let pk_bytes = ed448_mul_base(&s).to_ed448_bytes();
-        s.zeroize();
-        prefix.zeroize();
-        Ed448VerifyingKey(pk_bytes)
+    /// Return the cached canonical 57-byte Ed448 verifying key in `O(1)`.
+    #[inline]
+    pub const fn verifying_key(&self) -> Ed448VerifyingKey {
+        self.vk
     }
 
     /// Sign `msg` with empty RFC 8032 context (`b""`).
@@ -196,14 +214,11 @@ impl Ed448SigningKey {
             return Err(IdError::ContextTooLong);
         }
 
-        let (mut s, mut prefix) = expand_seed(&self.0);
-        let a_bytes = ed448_mul_base(&s).to_ed448_bytes();
-
         let mut r_hasher = Shake256::default();
         r_hasher.update(DOM4_PREFIX);
         r_hasher.update(&[0u8, context.len() as u8]);
         r_hasher.update(context);
-        r_hasher.update(&prefix);
+        r_hasher.update(&self.prefix);
         r_hasher.update(msg);
         let mut r_digest = [0u8; 114];
         XofReader::read(&mut r_hasher.finalize_xof(), &mut r_digest);
@@ -211,11 +226,9 @@ impl Ed448SigningKey {
         r_digest.zeroize();
 
         let r_bytes = ed448_mul_base(&r).to_ed448_bytes();
-        let k = compute_challenge_k(context, &r_bytes, &a_bytes, msg);
-        let sig_s = r.add(&k.mul(&s));
+        let k = compute_challenge_k(context, &r_bytes, &self.vk.0, msg);
+        let sig_s = r.add(&k.mul(&self.scalar));
 
-        s.zeroize();
-        prefix.zeroize();
         r.zeroize();
 
         let mut sig = [0u8; SIGNATURE_LEN];
@@ -764,5 +777,36 @@ pub fn verify_batch_ctx_strict(
         Ok(())
     } else {
         Err(IdError::InvalidSignature)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_zeroize_on_drop<T: Zeroize + ZeroizeOnDrop>() {}
+
+    #[test]
+    fn cached_signing_key_zeroizes_secrets_and_matches_uncached_vk() {
+        assert_zeroize_on_drop::<Ed448SigningKey>();
+        let seed = [0x42u8; SECRET_KEY_LEN];
+        let mut sk = Ed448SigningKey::from_seed(seed);
+        assert_eq!(sk.as_seed(), &seed);
+
+        let (expected_s, expected_prefix) = expand_seed(&seed);
+        let expected_vk = Ed448VerifyingKey(ed448_mul_base(&expected_s).to_ed448_bytes());
+        assert_eq!(sk.verifying_key(), expected_vk);
+        assert_eq!(sk.scalar.0, expected_s.0);
+        assert_eq!(sk.prefix, expected_prefix);
+
+        let sig = sk.sign_ctx(b"DRG-CACHE-TEST", b"hello ed448").expect("sign");
+        expected_vk
+            .verify_ctx_strict(b"DRG-CACHE-TEST", b"hello ed448", &sig)
+            .expect("verify");
+
+        sk.zeroize();
+        assert_eq!(sk.seed, [0u8; SECRET_KEY_LEN]);
+        assert_eq!(sk.scalar.0, [0u64; 7]);
+        assert_eq!(sk.prefix, [0u8; 57]);
     }
 }

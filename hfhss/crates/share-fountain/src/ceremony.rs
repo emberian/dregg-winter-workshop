@@ -11,8 +11,11 @@
 
 use crate::packed_pss::{
     barycentric_weights_mod, commit_dealer_double_shares, commit_share_vec, derive_scrape_dual_coeffs,
-    m61_add, m61_batch_inv, m61_dot, m61_inv, m61_mul, m61_reduce128, m61_sqrt, m61_sub, poly_eval_m61,
-    DecodeError, PssContext, M61,
+    m61_batch_inv, m61_dot, m61_inv, m61_sqrt, m61_sub, DecodeError, PssContext, M61,
+};
+use crate::simd_m61::{
+    m61_add_const_inplace, m61_dot_diff, m61_horner_eval_multi, m61_matvec_flat, m61_mul_scalar_inplace,
+    m61_mul_slice, m61_sq_acc_assign,
 };
 
 // =========================================================================================================
@@ -52,9 +55,8 @@ impl ScrapeChecker {
         let dual_deg = n - deg - 2;
         let (g_coeffs, transcript_digest) =
             derive_scrape_dual_coeffs(sub_domain, n, deg, l, commitments, dual_deg);
-        let v_perp: Vec<u64> = (0..n)
-            .map(|j| m61_mul(bary[j], poly_eval_m61(&g_coeffs, alphas[j])))
-            .collect();
+        let mut v_perp = vec![0u64; n];
+        m61_horner_eval_multi(&g_coeffs, alphas, Some(bary), &mut v_perp);
         Self {
             n,
             deg,
@@ -101,6 +103,7 @@ pub struct MuQuotientScrape {
     pub scrape_quot: ScrapeChecker,
     pub mu_inv: Vec<u64>,
     pub dealer_commitments: Vec<[u8; 32]>,
+    quot_weights: Vec<u64>,
 }
 
 impl MuQuotientScrape {
@@ -137,15 +140,18 @@ impl MuQuotientScrape {
             b"/mu-quot",
             &dealer_commitments,
         );
+        let mut quot_weights = vec![0u64; ctx.n];
+        m61_mul_slice(&scrape_quot.v_perp, &ctx.mu_alpha_inv, &mut quot_weights);
         Self {
             scrape_d,
             scrape_quot,
             mu_inv: ctx.mu_alpha_inv.clone(),
             dealer_commitments,
+            quot_weights,
         }
     }
 
-    /// Verify a dealer's double-sharing `(sh_d, sh_2d)` across all `N` holders (fused quotient check, zero `Vec` alloc).
+    /// Verify a dealer's double-sharing `(sh_d, sh_2d)` across all `N` holders (fused SIMD quotient check, zero `Vec` alloc).
     pub fn verify_dealer(&self, sh_d: &[u64], sh_2d: &[u64]) -> bool {
         let n = self.scrape_d.n;
         if sh_d.len() != n || sh_2d.len() != n {
@@ -154,21 +160,7 @@ impl MuQuotientScrape {
         if !self.scrape_d.check(sh_d) {
             return false;
         }
-        // Fused quotient inner product against scrape_quot.dual_weights (zero intermediate allocation, wrapping u128).
-        let weights = &self.scrape_quot.v_perp;
-        let mut acc = 0u64;
-        let mut j = 0usize;
-        while j < n {
-            let end = (j + 32).min(n);
-            let mut s = 0u128;
-            for k in j..end {
-                let qk = m61_mul(m61_sub(sh_2d[k], sh_d[k]), self.mu_inv[k]);
-                s = s.wrapping_add((weights[k] as u128).wrapping_mul(qk as u128));
-            }
-            acc = m61_add(acc, m61_reduce128(s));
-            j = end;
-        }
-        acc == 0
+        m61_dot_diff(&self.quot_weights, sh_2d, sh_d) == 0
     }
 }
 
@@ -192,21 +184,7 @@ pub fn build_cauchy_m61(rows: usize, cols: usize) -> Vec<u64> {
 
 /// Apply `rows x cols` Cauchy matrix `mat` to `inp` (len `cols`) over `F_M61`.
 pub fn apply_cauchy_vec_m61(mat: &[u64], rows: usize, cols: usize, inp: &[u64], out: &mut [u64]) {
-    debug_assert_eq!(mat.len(), rows * cols);
-    debug_assert_eq!(inp.len(), cols);
-    debug_assert_eq!(out.len(), rows);
-    for r in 0..rows {
-        let row = &mat[r * cols..(r + 1) * cols];
-        let mut acc_tot = 0u64;
-        for (cm, ci) in row.chunks(32).zip(inp.chunks(32)) {
-            let mut s = 0u128;
-            for (&m, &x) in cm.iter().zip(ci) {
-                s = s.wrapping_add((m as u128).wrapping_mul(x as u128));
-            }
-            acc_tot = m61_add(acc_tot, m61_reduce128(s));
-        }
-        out[r] = acc_tot;
-    }
+    m61_matvec_flat(mat, rows, cols, inp, out);
 }
 
 /// Result of a grief-free Cauchy double-sharing extraction round over verified contributors.
@@ -299,11 +277,8 @@ pub fn damgard_packed_bits_from_random(
     assert_eq!(sh_a_d.len(), ctx.n);
     assert_eq!(sh_zero_2d.len(), ctx.n);
     // 1. Local squaring -> degree-2d sharing of a^2, blinded by the zero-slot mask
-    let sq_shares: Vec<u64> = sh_a_d
-        .iter()
-        .zip(sh_zero_2d)
-        .map(|(&v, &z)| m61_add(m61_mul(v, v), z))
-        .collect();
+    let mut sq_shares = sh_zero_2d.to_vec();
+    m61_sq_acc_assign(&mut sq_shares, sh_a_d);
     // 2. Open a^2 at all l slots
     let a2_slots = ctx.open_2d(&sq_shares)?.slots;
     let mut roots = Vec::with_capacity(ctx.l);
@@ -318,9 +293,10 @@ pub fn damgard_packed_bits_from_random(
     let s_evals = ctx.encode_public(&inv_roots);
     let inv2 = (M61 + 1) / 2;
     // 4. Local evaluation: b(alpha_p) = (a(alpha_p) * S(alpha_p) + 1) / 2 (degree d + l - 1)
-    let bits_high: Vec<u64> = (0..ctx.n)
-        .map(|p| m61_mul(m61_add(m61_mul(sh_a_d[p], s_evals[p]), 1), inv2))
-        .collect();
+    let mut bits_high = vec![0u64; ctx.n];
+    m61_mul_slice(sh_a_d, &s_evals, &mut bits_high);
+    m61_add_const_inplace(&mut bits_high, 1);
+    m61_mul_scalar_inplace(&mut bits_high, inv2);
     Ok(Some(bits_high))
 }
 

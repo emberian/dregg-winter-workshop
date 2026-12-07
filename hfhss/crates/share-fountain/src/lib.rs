@@ -43,6 +43,7 @@ pub mod cluster_layer;
 pub mod conveyor;
 pub mod packed_pss;
 pub mod roster;
+pub mod simd_m61;
 pub mod stream_bridge;
 pub mod trunc_m61;
 
