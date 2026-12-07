@@ -1,19 +1,24 @@
 //! Zero-alloc Pinocchio Solana `SBPFv3` program entrypoint and instruction processor.
 //!
-//! Supports reusable frozen `WprgVk` PDAs, ephemeral multi-tx `StageBuffer` PDAs (auto-resized
-//! across chunks in `<= 10 KiB` steps with `100%` temporary SOL rent refunded on close),
-//! deterministic cursor cranking (`OP_VERIFY_CRANK`, `<= 1.4M CU / tx`), and permanent
-//! `StatementAttestation` PDA emission (`OP_FINALIZE_AND_CLOSE`).
+//! * Reusable frozen `WprgVk` PDAs (`OP_INIT_VK` / `OP_WRITE_VK` / `OP_FREEZE_VK`).
+//! * Ephemeral multi-tx `StageBuffer` PDAs (`OP_INIT_STAGE` / `OP_WRITE_STAGE` / `OP_FREEZE_STAGE`)
+//!   with `100%` temporary SOL rent refunded on finalize or abort (`OP_CLOSE_STAGE`).
+//! * Multi-phase packed cursor verification (`OP_VERIFY_CRANK`, `<= 1.4M CU / tx`).
+//! * Zero-rent ephemeral CPI finalization (`OP_FINALIZE_EPHEMERAL_CLOSE`: `0` permanent accounts,
+//!   `0` permanent lamports, emits `80 B` `PQVERF02` receipt via `sol_set_return_data`).
+//! * Fixed-size `1,616 B` 32-peak Keccak-256 MMR accumulator (`OP_INIT_MMR` /
+//!   `OP_FINALIZE_APPEND_MMR` / `OP_VERIFY_MMR_INCLUSION`: `O(1)` rent forever, `0` lamports/proof).
 
 use pinocchio::{
     AccountView, Address, ProgramResult, Resize,
     cpi::{Seed, Signer},
     error::ProgramError,
-    sysvars::{Sysvar, clock::Clock, rent::Rent},
+    sysvars::{Sysvar, rent::Rent},
 };
 use pinocchio_system::instructions::CreateAccount;
 
 use crate::keccak::{Digest, Keccak256Oracle, SolKeccak256};
+use crate::mmr::{hash_stmt_leaf, mmr_append, mmr_init, mmr_verify_inclusion};
 use crate::pcs::TIER_EVERYDAY80;
 use crate::slab::{DEFAULT_ROW_CHUNK, validate_proof_prefix, verify_crank_step};
 use crate::wire::*;
@@ -21,6 +26,16 @@ use crate::wprg::VkView;
 
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 const STATE: ProgramError = ProgramError::InvalidAccountData;
+
+#[inline(always)]
+fn rd_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline(always)]
+fn wr_u16(b: &mut [u8], off: usize, v: u16) {
+    b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
 
 #[inline(always)]
 fn rd_u32(b: &[u8], off: usize) -> u32 {
@@ -32,7 +47,14 @@ fn wr_u32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn create_pda_funded(
+#[inline(always)]
+fn rd_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+    ])
+}
+
+fn create_pda_funded_3(
     id: &Address,
     payer: &AccountView,
     target: &AccountView,
@@ -69,6 +91,37 @@ fn create_pda_funded(
     .invoke_signed(&[Signer::from(&signer_seeds)])
 }
 
+fn create_pda_funded_2(
+    id: &Address,
+    payer: &AccountView,
+    target: &AccountView,
+    seeds: [&[u8]; 2],
+    size: usize,
+) -> ProgramResult {
+    if !payer.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let (address, bump) = Address::find_program_address(&seeds, id);
+    if target.address() != &address
+        || !target.owned_by(&pinocchio_system::ID)
+        || target.data_len() != 0
+    {
+        return Err(ProgramError::InvalidSeeds);
+    }
+    let rent = Rent::get()?.try_minimum_balance(size)?;
+    let lamports = rent.saturating_sub(target.lamports());
+    let bump_arr = [bump];
+    let signer_seeds = [Seed::from(seeds[0]), Seed::from(seeds[1]), Seed::from(&bump_arr)];
+    CreateAccount {
+        from: payer,
+        to: target,
+        lamports,
+        space: size as u64,
+        owner: id,
+    }
+    .invoke_signed(&[Signer::from(&signer_seeds)])
+}
+
 fn credit(to: &mut AccountView, amount: u64) -> ProgramResult {
     to.set_lamports(
         to.lamports()
@@ -81,6 +134,53 @@ fn credit(to: &mut AccountView, amount: u64) -> ProgramResult {
 fn close_and_refund(target: &mut AccountView, refund: &mut AccountView) -> ProgramResult {
     credit(refund, target.lamports())?;
     target.close()
+}
+
+/// Emit canonical `80 B` `VerifiedProofReceipt` via Solana return data (`sol_set_return_data`).
+#[inline(never)]
+fn emit_verified_receipt(
+    vk_digest: &Digest,
+    statements_root: &Digest,
+    batch_count: u16,
+    tier: u8,
+    proof_len: u32,
+) {
+    let mut receipt = [0u8; RECEIPT_BYTES];
+    receipt[0..8].copy_from_slice(RECEIPT_MAGIC);
+    receipt[RECEIPT_VK_DIGEST..RECEIPT_STATEMENTS_ROOT].copy_from_slice(vk_digest);
+    receipt[RECEIPT_STATEMENTS_ROOT..RECEIPT_BATCH_COUNT].copy_from_slice(statements_root);
+    receipt[RECEIPT_BATCH_COUNT..RECEIPT_TIER].copy_from_slice(&batch_count.to_le_bytes());
+    receipt[RECEIPT_TIER] = tier;
+    receipt[RECEIPT_RESERVED] = 0;
+    receipt[RECEIPT_PROOF_LEN..RECEIPT_BYTES].copy_from_slice(&proof_len.to_le_bytes());
+    // SAFETY: `receipt` is a valid contiguous `80 B` buffer live for the duration of the syscall.
+    unsafe {
+        pinocchio::syscalls::sol_set_return_data(receipt.as_ptr(), receipt.len() as u64);
+    }
+}
+
+/// Extract verified metadata from a `PHASE_VERIFIED` `StageBuffer` owned by `id` and `writer`.
+fn read_verified_stage(
+    id: &Address,
+    writer: &AccountView,
+    stage: &AccountView,
+) -> Result<(Digest, Digest, u16, u8, u32), ProgramError> {
+    if !writer.is_signer() || !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
+        return Err(STATE);
+    }
+    let s = stage.try_borrow()?;
+    if &s[0..8] != STAGE_MAGIC || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref() {
+        return Err(STATE);
+    }
+    if s[STAGE_PHASE] != PHASE_VERIFIED {
+        return Err(ProgramError::Custom(ERR_NOT_VERIFIED));
+    }
+    let vk_d: Digest = s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].try_into().unwrap();
+    let st_root: Digest = s[STAGE_STATEMENTS_ROOT..STAGE_TIER].try_into().unwrap();
+    let batch_count = rd_u16(&s, STAGE_BATCH_COUNT);
+    let tier = s[STAGE_TIER];
+    let proof_len = rd_u32(&s, STAGE_PROOF_LEN);
+    Ok((vk_d, st_root, batch_count, tier, proof_len))
 }
 
 pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
@@ -98,7 +198,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             }
             let final_size = VK_HEADER_BYTES + total_len;
             let init_size = final_size.min(MAX_RESIZE_STEP);
-            create_pda_funded(
+            create_pda_funded_3(
                 id,
                 writer,
                 vk,
@@ -177,10 +277,10 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             Ok(())
         }
 
-        // OP_INIT_STAGE: data = [stage_salt: 32 B][pub_io_digest: 32 B][security_tier: u8][proof_len: u32]
+        // OP_INIT_STAGE: data = [stage_salt: 32 B][statements_root: 32 B][batch_count: u16][tier: u8][proof_len: u32]
         // accounts = [writer (signer), vk_pda (ro), stage_pda (mut), system_program]
         (OP_INIT_STAGE, [writer, vk, stage, system])
-            if data.len() == 69 && system.address() == &pinocchio_system::ID =>
+            if data.len() == 71 && system.address() == &pinocchio_system::ID =>
         {
             if !vk.owned_by(id) || vk.data_len() < VK_HEADER_BYTES {
                 return Err(STATE);
@@ -193,15 +293,22 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 v[VK_DIGEST..VK_PHASE].try_into().unwrap()
             };
             let salt = &data[0..32];
-            let pub_digest = &data[32..64];
-            let tier = data[64];
-            let proof_len = rd_u32(data, 65) as usize;
-            if tier != TIER_EVERYDAY80 || proof_len < 64 || proof_len > MAX_PROOF_BYTES {
+            let statements_root = &data[32..64];
+            let batch_count = rd_u16(data, 64);
+            let tier = data[66];
+            let proof_len = rd_u32(data, 67) as usize;
+            if batch_count == 0
+                || !(batch_count as usize).is_power_of_two()
+                || (batch_count as usize) > MAX_BATCH_COUNT
+                || tier != TIER_EVERYDAY80
+                || proof_len < 64
+                || proof_len > MAX_PROOF_BYTES
+            {
                 return Err(BAD);
             }
             let final_size = STAGE_PAYLOAD_OFF + proof_len;
             let init_size = final_size.min(MAX_RESIZE_STEP);
-            create_pda_funded(
+            create_pda_funded_3(
                 id,
                 writer,
                 stage,
@@ -213,8 +320,8 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             s[0..8].copy_from_slice(STAGE_MAGIC);
             s[STAGE_WRITER..STAGE_VK_KEY].copy_from_slice(writer.address().as_ref());
             s[STAGE_VK_KEY..STAGE_VK_DIGEST].copy_from_slice(vk.address().as_ref());
-            s[STAGE_VK_DIGEST..STAGE_PUB_DIGEST].copy_from_slice(&vk_digest);
-            s[STAGE_PUB_DIGEST..STAGE_TIER].copy_from_slice(pub_digest);
+            s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&vk_digest);
+            s[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(statements_root);
             s[STAGE_TIER] = tier;
             s[STAGE_PHASE] = PHASE_WRITING;
             s[STAGE_CRANK_STEP] = 0;
@@ -223,6 +330,8 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             wr_u32(&mut s, STAGE_WRITTEN, 0);
             wr_u32(&mut s, STAGE_ROW_CURSOR, 0);
             wr_u32(&mut s, STAGE_PROOF_CURSOR, 0);
+            wr_u16(&mut s, STAGE_ACTIVE_COUNT, 0);
+            wr_u16(&mut s, STAGE_BATCH_COUNT, batch_count);
             Ok(())
         }
 
@@ -256,18 +365,6 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 let grow = (cur_len + MAX_RESIZE_STEP).min(final_size);
                 stage.resize(grow)?;
             }
-            // Note: the first ~3 chunks bring `stage.data_len()` past `STAGE_PAYLOAD_OFF` (`30,888 B`),
-            // so `OP_WRITE_STAGE` checks capacity before writing; for tiny proofs (if any), call
-            // `OP_WRITE_STAGE` with empty payload? No, proofs are >= 60 KiB (`>= 65` chunks), so
-            // `cur_len` reaches `STAGE_PAYLOAD_OFF + offset` by chunk 4; wait: chunk 0 writes at
-            // `STAGE_PAYLOAD_OFF + 0 = 30,888`, while after 1 resize `cur_len` is `20,480`!
-            // THEREFORE: write chunks starting from `STAGE_PAYLOAD_OFF` only once `cur_len >= STAGE_PAYLOAD_OFF + end`,
-            // OR let `OP_WRITE_STAGE` accept `chunk.is_empty()` for pure-resize steps, OR store the
-            // proof BEFORE scratch (`STAGE_PROOF_OFF = STAGE_STATE_OFF + STAGE_STATE_BYTES = 2,216 B`)!
-            // Wait: if `STAGE_PAYLOAD_OFF` is at `30,888`, chunk 0 cannot write at offset 30,888 when
-            // `cur_len == 20,480`! Allowing `data.len() == 4` (0-byte resize crank) handles that cleanly,
-            // AND even better, wait — let's allow `data.len() >= 4` so 2 quick grow calls (or 0-byte
-            // writes) grow `10K -> 20K -> 30K -> 40K` if needed!
             if stage.data_len() < STAGE_PAYLOAD_OFF + end {
                 return Err(ProgramError::Custom(ERR_INCOMPLETE_UPLOAD));
             }
@@ -277,8 +374,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             Ok(())
         }
 
-        // Pure-grow variant of OP_WRITE_STAGE (`data.len() == 4`, `offset == u32::MAX`) to grow
-        // `stage` by up to `10,240 B` before writing at `STAGE_PAYLOAD_OFF`.
+        // Pure-grow variant of OP_WRITE_STAGE (`data.len() == 4`) to reach `STAGE_PAYLOAD_OFF`.
         (OP_WRITE_STAGE, [writer, stage]) if data.len() == 4 => {
             if !writer.is_signer() || !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
                 return Err(STATE);
@@ -327,7 +423,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if &s[0..8] != STAGE_MAGIC
                 || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
                 || &s[STAGE_VK_KEY..STAGE_VK_DIGEST] != vk.address().as_ref()
-                || &s[STAGE_VK_DIGEST..STAGE_PUB_DIGEST] != &v[VK_DIGEST..VK_PHASE]
+                || &s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != &v[VK_DIGEST..VK_PHASE]
             {
                 return Err(ProgramError::Custom(ERR_VK_MISMATCH));
             }
@@ -340,15 +436,16 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 return Err(ProgramError::Custom(ERR_INCOMPLETE_UPLOAD));
             }
             let tier = s[STAGE_TIER];
-            let pub_digest: Digest = s[STAGE_PUB_DIGEST..STAGE_TIER].try_into().unwrap();
+            let batch_count = rd_u16(&s, STAGE_BATCH_COUNT);
+            let statements_root: Digest = s[STAGE_STATEMENTS_ROOT..STAGE_TIER].try_into().unwrap();
             let proof = &s[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + proof_len];
-            validate_proof_prefix(&SolKeccak256, &vk_view, tier, &pub_digest, proof)
+            validate_proof_prefix(&SolKeccak256, &vk_view, tier, batch_count, &statements_root, proof)
                 .map_err(ProgramError::Custom)?;
             s[STAGE_PHASE] = PHASE_FROZEN;
             Ok(())
         }
 
-        // OP_VERIFY_CRANK: data = [max_substeps: u8, row_chunk_hi_opt: optional u16]
+        // OP_VERIFY_CRANK: data = [max_substeps: u8, row_chunk_opt: optional u16]
         // accounts = [vk_pda (ro), stage_pda (mut)]
         (OP_VERIFY_CRANK, [vk, stage]) if data.len() == 1 || data.len() == 3 => {
             if !vk.owned_by(id)
@@ -360,7 +457,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             }
             let max_steps = data[0].max(1) as usize;
             let row_chunk = if data.len() == 3 {
-                u16::from_le_bytes([data[1], data[2]]) as usize
+                rd_u16(data, 1) as usize
             } else {
                 DEFAULT_ROW_CHUNK
             };
@@ -376,7 +473,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             let mut s = stage.try_borrow_mut()?;
             if &s[0..8] != STAGE_MAGIC
                 || &s[STAGE_VK_KEY..STAGE_VK_DIGEST] != vk.address().as_ref()
-                || &s[STAGE_VK_DIGEST..STAGE_PUB_DIGEST] != &v[VK_DIGEST..VK_PHASE]
+                || &s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != &v[VK_DIGEST..VK_PHASE]
             {
                 return Err(ProgramError::Custom(ERR_VK_MISMATCH));
             }
@@ -390,46 +487,14 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             Ok(())
         }
 
-        // OP_FINALIZE_AND_CLOSE: data = []
-        // accounts = [writer (signer, mut, refund target), stage_pda (mut), attestation_pda (mut), system_program]
-        (OP_FINALIZE_AND_CLOSE, [writer, stage, attest, system])
-            if data.is_empty() && system.address() == &pinocchio_system::ID =>
-        {
-            if !writer.is_signer() || !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
-                return Err(STATE);
-            }
-            let (vk_digest, pub_digest, tier, proof_len) = {
-                let s = stage.try_borrow()?;
-                if &s[0..8] != STAGE_MAGIC
-                    || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
-                {
-                    return Err(STATE);
-                }
-                if s[STAGE_PHASE] != PHASE_VERIFIED {
-                    return Err(ProgramError::Custom(ERR_NOT_VERIFIED));
-                }
-                let vk_d: Digest = s[STAGE_VK_DIGEST..STAGE_PUB_DIGEST].try_into().unwrap();
-                let pub_d: Digest = s[STAGE_PUB_DIGEST..STAGE_TIER].try_into().unwrap();
-                (vk_d, pub_d, s[STAGE_TIER], rd_u32(&s, STAGE_PROOF_LEN))
-            };
-            let slot = Clock::get()?.slot;
-            create_pda_funded(
-                id,
-                writer,
-                attest,
-                [ATTEST_SEED, &vk_digest, &pub_digest],
-                ATTEST_BYTES,
-                ATTEST_BYTES,
-            )?;
-            {
-                let mut a = attest.try_borrow_mut()?;
-                a[0..8].copy_from_slice(ATTEST_MAGIC);
-                a[ATTEST_VK_DIGEST..ATTEST_PUB_DIGEST].copy_from_slice(&vk_digest);
-                a[ATTEST_PUB_DIGEST..ATTEST_TIER].copy_from_slice(&pub_digest);
-                a[ATTEST_TIER] = tier;
-                wr_u32(&mut a, ATTEST_PROOF_LEN, proof_len);
-                a[ATTEST_SLOT..ATTEST_BYTES].copy_from_slice(&slot.to_le_bytes());
-            }
+        // OP_FINALIZE_EPHEMERAL_CLOSE: data = []
+        // accounts = [writer (signer, mut, refund target), stage_pda (mut)]
+        // 0 permanent accounts, 0 permanent lamports locked, 100% staging rent refunded,
+        // emits canonical 80 B `VerifiedProofReceipt` (`PQVERF02`) via `sol_set_return_data`!
+        (OP_FINALIZE_EPHEMERAL_CLOSE, [writer, stage]) if data.is_empty() => {
+            let (vk_digest, statements_root, batch_count, tier, proof_len) =
+                read_verified_stage(id, writer, stage)?;
+            emit_verified_receipt(&vk_digest, &statements_root, batch_count, tier, proof_len);
             close_and_refund(stage, writer)
         }
 
@@ -448,6 +513,62 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 }
             }
             close_and_refund(stage, writer)
+        }
+
+        // OP_INIT_MMR: data = [namespace: 32 B]
+        // accounts = [payer (signer, mut), mmr_pda (mut), system_program]
+        (OP_INIT_MMR, [payer, mmr, system])
+            if data.len() == 32 && system.address() == &pinocchio_system::ID =>
+        {
+            let namespace: &[u8; 32] = data.try_into().unwrap();
+            create_pda_funded_2(id, payer, mmr, [MMR_SEED, namespace], MMR_BYTES)?;
+            let mut m = mmr.try_borrow_mut()?;
+            mmr_init(&SolKeccak256, &mut m, namespace).map_err(ProgramError::Custom)?;
+            Ok(())
+        }
+
+        // OP_FINALIZE_APPEND_MMR: data = []
+        // accounts = [writer (signer, mut, refund target), stage_pda (mut), mmr_pda (mut)]
+        // Appends statement leaf into fixed-size 1,616 B MMR (0 new lamports!), emits 80 B receipt,
+        // and closes `stage_pda` refunding 100% of temporary rent to `writer`.
+        (OP_FINALIZE_APPEND_MMR, [writer, stage, mmr]) if data.is_empty() => {
+            if !mmr.owned_by(id) || mmr.data_len() != MMR_BYTES {
+                return Err(ProgramError::Custom(ERR_INVALID_MMR));
+            }
+            let (vk_digest, statements_root, batch_count, tier, proof_len) =
+                read_verified_stage(id, writer, stage)?;
+            let leaf = hash_stmt_leaf(&SolKeccak256, &vk_digest, &statements_root, batch_count, tier);
+            {
+                let mut m = mmr.try_borrow_mut()?;
+                mmr_append(&SolKeccak256, &mut m, &leaf).map_err(ProgramError::Custom)?;
+            }
+            emit_verified_receipt(&vk_digest, &statements_root, batch_count, tier, proof_len);
+            close_and_refund(stage, writer)
+        }
+
+        // OP_VERIFY_MMR_INCLUSION:
+        // data = [leaf_index: u64][vk_digest: 32 B][statements_root: 32 B][batch_count: u16]
+        //        [security_tier: u8][num_siblings: u8][siblings: num_siblings * 32 B]
+        // accounts = [mmr_pda (ro)]
+        (OP_VERIFY_MMR_INCLUSION, [mmr]) if data.len() >= 76 => {
+            if !mmr.owned_by(id) || mmr.data_len() != MMR_BYTES {
+                return Err(ProgramError::Custom(ERR_INVALID_MMR));
+            }
+            let leaf_index = rd_u64(data, 0);
+            let vk_digest: &Digest = data[8..40].try_into().unwrap();
+            let statements_root: &Digest = data[40..72].try_into().unwrap();
+            let batch_count = rd_u16(data, 72);
+            let tier = data[74];
+            let num_siblings = data[75] as usize;
+            if data.len() != 76 + num_siblings * 32 {
+                return Err(BAD);
+            }
+            let siblings = &data[76..];
+            let leaf = hash_stmt_leaf(&SolKeccak256, vk_digest, statements_root, batch_count, tier);
+            let m = mmr.try_borrow()?;
+            mmr_verify_inclusion(&SolKeccak256, &m, leaf_index, &leaf, siblings)
+                .map_err(ProgramError::Custom)?;
+            Ok(())
         }
 
         _ => Err(BAD),

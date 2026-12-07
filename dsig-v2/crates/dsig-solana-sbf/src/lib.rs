@@ -13,6 +13,7 @@ pinocchio::program_entrypoint!(program::process, 4);
 
 pub mod field;
 pub mod keccak;
+pub mod mmr;
 pub mod pcs;
 #[cfg(target_os = "solana")]
 pub mod program;
