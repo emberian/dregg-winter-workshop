@@ -101,3 +101,4 @@ import PanZk.Zkvm.ZeroCopyParser
 import PanZk.Zkvm.WordCompile
 import PanZk.Zkvm.TotalFuel
 import PanZk.Zkvm.ActivationChannel
+import PanZk.Zkvm.BinExtRecursion
