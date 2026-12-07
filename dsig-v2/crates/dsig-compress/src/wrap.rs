@@ -510,8 +510,11 @@ impl SpineAkitaParams {
 }
 
 /// Prover commitment state returned by [`commit_spine_akita`] and consumed by [`prove_spine_akita`].
+///
+/// The inner [`AkitaProverState`] (containing the one-time parity mask `mask_raw`) is `pub(crate)`
+/// and non-`Clone` so external callers cannot extract or reuse the commitment's parity mask.
 pub struct SpineAkitaCommitState {
-    pub state: AkitaProverState,
+    pub(crate) state: AkitaProverState,
 }
 
 impl SpineAkitaCommitState {
@@ -634,10 +637,13 @@ pub fn bind_spine_akita(
 
 /// Discharge an arbitrary non-empty slice of `dsig-spine` [`Claim`]s against a committed
 /// [`SpineAkitaCommitState`] on the shared [`BinTranscript`].
+///
+/// Consumes `commit` by value so the commit-time one-time parity mask `mask_raw` cannot be reused
+/// across two openings.
 pub fn prove_spine_akita(
     params: &SpineAkitaParams,
     table: &Bits<'_>,
-    commit: &SpineAkitaCommitState,
+    commit: SpineAkitaCommitState,
     claims: &[Claim],
     t: &mut BinTranscript,
 ) -> Result<SpineAkitaProof, WrapError> {
@@ -754,7 +760,7 @@ impl SpineAkitaProver {
     /// Discharge all collected claims into one compressed [`SpineAkitaProof`].
     pub fn open(self, t: &mut BinTranscript) -> Result<SpineAkitaProof, WrapError> {
         let bits = Bits { layout: &self.layout, words: &self.words };
-        prove_spine_akita(&self.params, &bits, &self.commit, &self.claims, t)
+        prove_spine_akita(&self.params, &bits, self.commit, &self.claims, t)
     }
 }
 

@@ -616,6 +616,106 @@ theorem ring71_tier_core_svp_bits :
     80_000 ≤ 257 * 335 ∧ 257 * 335 < 128_000 ∧ 292 * 335 < 128_000 ∧
     128_200 ≤ 257 * 499 ∧ 145_700 ≤ 292 * 499 := by decide
 
+/-- Exact binomial coefficient `C(n, k)` by Pascal's recurrence. -/
+def chooseNat : Nat → Nat → Nat
+  | _, 0 => 1
+  | 0, _ + 1 => 0
+  | n + 1, k + 1 => chooseNat n k + chooseNat n (k + 1)
+
+/-- Exact factorial `k!`. -/
+def factNat : Nat → Nat
+  | 0 => 1
+  | n + 1 => (n + 1) * factNat n
+
+/-- Falling factorial `n * (n - 1) * ... * (n - k + 1)`. -/
+def fallingNat : Nat → Nat → Nat
+  | _, 0 => 1
+  | 0, _ + 1 => 0
+  | n + 1, k + 1 => (n + 1) * fallingNat n k
+
+private theorem chooseNat_zero (n : Nat) : chooseNat n 0 = 1 := by
+  cases n <;> rfl
+
+private theorem chooseNat_mul (n k : Nat) :
+    (k + 1) * chooseNat (n + 1) (k + 1) = (n + 1) * chooseNat n k := by
+  induction n generalizing k with
+  | zero =>
+    cases k with
+    | zero => rfl
+    | succ k =>
+      change (k + 2) * 0 = 1 * 0
+      rw [Nat.mul_zero, Nat.mul_zero]
+  | succ n ih =>
+    cases k with
+    | zero =>
+      have h0 := ih 0
+      rw [chooseNat_zero] at h0
+      change 1 * chooseNat (n + 1) 1 = (n + 1) * 1 at h0
+      rw [Nat.one_mul, Nat.mul_one] at h0
+      change 1 * (chooseNat (n + 1) 0 + chooseNat (n + 1) 1) = (n + 2) * chooseNat (n + 1) 0
+      rw [chooseNat_zero, Nat.one_mul, Nat.mul_one, h0, Nat.add_comm]
+    | succ k =>
+      change (k + 2) * (chooseNat (n + 1) (k + 1) + chooseNat (n + 1) (k + 2)) =
+        (n + 2) * chooseNat (n + 1) (k + 1)
+      rw [Nat.mul_add, ih (k + 1)]
+      have h1 : (k + 2) * chooseNat (n + 1) (k + 1) =
+          chooseNat (n + 1) (k + 1) + (k + 1) * chooseNat (n + 1) (k + 1) := by
+        rw [Nat.succ_mul, Nat.add_comm]
+      rw [h1, ih k, Nat.add_assoc, ← Nat.mul_add]
+      change chooseNat (n + 1) (k + 1) + (n + 1) * chooseNat (n + 1) (k + 1) =
+        (n + 2) * chooseNat (n + 1) (k + 1)
+      rw [Nat.add_comm, ← Nat.succ_mul]
+
+private theorem factNat_mul_chooseNat (n k : Nat) :
+    factNat k * chooseNat n k = fallingNat n k := by
+  induction k generalizing n with
+  | zero =>
+    cases n <;> rfl
+  | succ k ih =>
+    cases n with
+    | zero =>
+      change factNat (k + 1) * 0 = 0
+      exact Nat.mul_zero _
+    | succ n =>
+      calc factNat (k + 1) * chooseNat (n + 1) (k + 1)
+          = (k + 1) * factNat k * chooseNat (n + 1) (k + 1) := rfl
+        _ = factNat k * ((k + 1) * chooseNat (n + 1) (k + 1)) := by
+            rw [Nat.mul_assoc, Nat.mul_left_comm]
+        _ = factNat k * ((n + 1) * chooseNat n k) := by rw [chooseNat_mul]
+        _ = (n + 1) * (factNat k * chooseNat n k) := by rw [Nat.mul_left_comm]
+        _ = (n + 1) * fallingNat n k := by rw [ih n]
+        _ = fallingNat (n + 1) (k + 1) := rfl
+
+private theorem chooseNat_70_30 : chooseNat 70 30 = 55_347_740_058_143_507_128 := by
+  apply Nat.eq_of_mul_eq_mul_left (show 0 < factNat 30 by decide)
+  rw [factNat_mul_chooseNat]
+  decide
+
+private theorem chooseNat_40_11 : chooseNat 40 11 = 2_311_801_440 := by
+  apply Nat.eq_of_mul_eq_mul_left (show 0 < factNat 11 by decide)
+  rw [factNat_mul_chooseNat]
+  decide
+
+/-- Exact cardinality of `C_{30, 11}` (`30` entries in `{-1, +1}`, `11` entries in `{-2, +2}` in
+`Phi_71`), matching `ring71::CHAL71_STD128_T1 = 30`, `ring71::CHAL71_STD128_T2 = 11`:
+`|C_{30, 11}| = C(70, 30) * C(40, 11) * 2^41 = 281_371_589_999_889_004_028_792_350_965_777_448_304_640`. -/
+def chalSet30_11Card : Nat := chooseNat 70 30 * chooseNat 40 11 * 2 ^ 41
+
+/-- **`Standard128` `Ring71` challenge-set soundness & operator-norm ceiling (`M2`).**
+- `||c||_1 = 30 + 2 * 11 = 52`, `||c||_2^2 = 30 + 4 * 11 = 74`, `70 * 74 = 5180 <= 72^2`,
+  giving proven `Phi_71` power-basis operator-norm ceiling `CHAL71_STD128_OP2_CEIL = 52 + 72 = 124`.
+- With `CHAL71_MAX_TRIALS = 64` grinding trials per fold:
+  - per-round degree-2 error satisfies `64 * 2 * 2^130 < |C_{30, 11}|` (`< 2^-130 < 2^-128`);
+  - even the 5-fold union bound (1 degree-1 row fold + 4 degree-2 `OuterLab` rounds,
+    `64 + 4 * 128 = 576`) satisfies `576 * 2^128 < |C_{30, 11}|` (`< 2^-128.5`). -/
+theorem standard128_chal30_11_soundness_and_op2 :
+    (30 + 2 * 11 = 52 ∧ 30 + 4 * 11 = 74 ∧ 70 * 74 ≤ 72 * 72 ∧ 52 + 72 = 124) ∧
+    (64 * 2 * 2 ^ 130 < chalSet30_11Card) ∧
+    ((64 + 4 * 64 * 2) * 2 ^ 128 < chalSet30_11Card) := by
+  unfold chalSet30_11Card
+  rw [chooseNat_70_30, chooseNat_40_11]
+  decide
+
 /-- The product formula is the ring product: `(1 + X) (1 + X^2) = 1 + X + X^2 + X^3` in
 `Z[X] / (X^3 + 1)` reduces `X^3` to `-1`, giving `X + X^2`. -/
 example : (List.range 3).map (conv 3 (-1) (fun i => if i ≤ 1 then 1 else 0) (fun i => if i = 0 ∨ i = 2 then 1 else 0))
@@ -632,5 +732,9 @@ example : (List.range 3).map (conv 3 (-1) (fun i => if i ≤ 1 then 1 else 0) (f
 /-- info: 'Dsig.Crypto.TailExtraction.sisRankOk71_standard128_imp_everyday80' does not depend on any axioms -/
 #guard_msgs in
 #print axioms sisRankOk71_standard128_imp_everyday80
+
+/-- info: 'Dsig.Crypto.TailExtraction.standard128_chal30_11_soundness_and_op2' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms standard128_chal30_11_soundness_and_op2
 
 end Dsig.Crypto.TailExtraction

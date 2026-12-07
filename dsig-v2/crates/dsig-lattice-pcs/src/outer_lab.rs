@@ -32,10 +32,10 @@ use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
 
 use crate::ring71::{
-    CHAL71_MAX_TRIALS, CHAL71_OP2_CEIL, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc,
-    Ring71Coeff, Ring71Ntt, SecurityTier, add_mul_deg2_acc, centered_fp, decompose_balanced71_into,
-    dot71, dot71_acc, exact_decomp_params, fp_from_signed, mul_deg2_71, sample_chal71_28_9,
-    sample_deg2_71, sample_uniform71, sis_rank_ring71_for_tier,
+    CHAL71_L2_SQ, CHAL71_MAX_TRIALS, CHAL71_STD128_L2_SQ, DEG71, NTT71_LEN, RING71_WIRE_BYTES,
+    Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, add_mul_deg2_acc, centered_fp,
+    decompose_balanced71_into, dot71, dot71_acc, exact_decomp_params, fp_from_signed, mul_deg2_71,
+    sample_chal71_for_tier, sample_deg2_71, sample_uniform71, sis_rank_ring71_for_tier,
 };
 use crate::jl::{
     JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, ceil_sqrt, jl_proven_sq, norm_sq_i128,
@@ -156,16 +156,17 @@ impl OuterRoundPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OuterLabPlan {
+    pub tier: SecurityTier,
     pub n0: usize,
     pub in_bound_sq: u128,
     pub rounds: Vec<OuterRoundPlan>,
 }
 
-/// Honest `l_2^2` fold growth factor for `z = u_0 + sum_{b=1}^{r-1} c_b u_b` (`c_b in C_{28, 9}`).
-/// Mean is `(1 + (r - 1) * 128) / r <= 128`; we keep a `> 2x` margin (and `512` for tiny witnesses
-/// where single-element variance dominates).
-const fn honest_fold_grow_sq(n_in: usize, arity: usize) -> u128 {
-    if n_in < 64 {
+/// Honest `l_2^2` fold growth factor for `z = u_0 + sum_{b=1}^{r-1} c_b u_b` (`c_b` from `tier`'s
+/// challenge set: `C_{28, 9}` for `Everyday80`, `C_{30, 11}` for `Standard128`).
+/// Keeps `Everyday80` byte-identical while scaling `Standard128` proportionally to `||c||_2^2`.
+const fn honest_fold_grow_sq(n_in: usize, arity: usize, tier: SecurityTier) -> u128 {
+    let base = if n_in < 64 {
         512
     } else {
         match arity {
@@ -174,21 +175,35 @@ const fn honest_fold_grow_sq(n_in: usize, arity: usize) -> u128 {
             4 => 216,
             _ => 240,
         }
+    };
+    match tier {
+        SecurityTier::Everyday80 => base,
+        SecurityTier::Standard128 => (base * CHAL71_STD128_L2_SQ as u128).div_ceil(CHAL71_L2_SQ as u128),
     }
 }
 
-/// Exact integer `beta_A^2` for inner matrix `A` under JL-bounded extraction in `Z[X] / Phi_71(X)`:
-/// `(B_z_proven + ceil(sqrt((1 + (r - 1) * 113^2) * ceil(256 * in_bound_sq / 30))))^2`,
-/// using [`CHAL71_OP2_CEIL`] (`113 >= 46 + 8*sqrt(70)`).
-pub fn outer_lab_sis_bound_sq(z_proven_sq: u128, in_bound_sq: u128, arity: usize) -> Option<u128> {
+/// Exact integer `beta_A^2` for inner matrix `A` under JL-bounded extraction in `Z[X] / Phi_71(X)`
+/// for `tier` (`CHAL71_OP2_CEIL = 113` for `Everyday80`, `CHAL71_STD128_OP2_CEIL = 124` for `Standard128`).
+pub fn outer_lab_sis_bound_sq_for_tier(
+    z_proven_sq: u128,
+    in_bound_sq: u128,
+    arity: usize,
+    tier: SecurityTier,
+) -> Option<u128> {
     let u_in_sq = jl_proven_sq(in_bound_sq)?;
-    let op2 = CHAL71_OP2_CEIL as u128;
+    let op2 = tier.chal71_op2_ceil() as u128;
     let l_sq_sum = 1u128.checked_add((arity as u128 - 1).checked_mul(op2 * op2)?)?;
     let fold_in_sq = l_sq_sum.checked_mul(u_in_sq)?;
     let b_fold = ceil_sqrt(fold_in_sq);
     let b_z = ceil_sqrt(z_proven_sq);
     let beta = b_z.checked_add(b_fold)?;
     beta.checked_mul(beta)
+}
+
+/// Exact integer `beta_A^2` for inner matrix `A` under JL-bounded extraction in `Z[X] / Phi_71(X)`
+/// for the default [`SecurityTier::Everyday80`] challenge set (`CHAL71_OP2_CEIL = 113`).
+pub fn outer_lab_sis_bound_sq(z_proven_sq: u128, in_bound_sq: u128, arity: usize) -> Option<u128> {
+    outer_lab_sis_bound_sq_for_tier(z_proven_sq, in_bound_sq, arity, SecurityTier::Everyday80)
 }
 
 /// Evaluate a concrete schedule `[(arity, commit_t, commit_h, digit_bits)]` for `tier` using
@@ -215,7 +230,7 @@ fn eval_schedule_for_tier(
             return None;
         }
         let bw = n.div_ceil(arity);
-        let grow = honest_fold_grow_sq(n, arity);
+        let grow = honest_fold_grow_sq(n, arity, tier);
         let b_z_sq = b_in_sq.checked_mul(grow)?;
         if b_in_sq >= MAX_BOUND_SQ || b_z_sq >= MAX_BOUND_SQ {
             return None;
@@ -246,7 +261,7 @@ fn eval_schedule_for_tier(
                 return None;
             }
             let z_proven_sq = if is_last { out_bound_sq } else { jl_proven_sq(out_bound_sq)? };
-            beta_a_sq = outer_lab_sis_bound_sq(z_proven_sq, b_in_sq, arity)?;
+            beta_a_sq = outer_lab_sis_bound_sq_for_tier(z_proven_sq, b_in_sq, arity, tier)?;
             if beta_a_sq >= MAX_BETA_SQ {
                 return None;
             }
@@ -290,7 +305,7 @@ fn eval_schedule_for_tier(
         b_in_sq = out_bound_sq;
         rounds.push(rp);
     }
-    Some(OuterLabPlan { n0, in_bound_sq, rounds })
+    Some(OuterLabPlan { tier, n0, in_bound_sq, rounds })
 }
 
 /// Deterministic estimated wire bytes of an [`OuterLabPlan`] (used for schedule selection).
@@ -396,7 +411,7 @@ impl OuterLabPlan {
 
     /// Encode the plan descriptor for transcript binding.
     pub fn transcript_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24 + self.rounds.len() * 48);
+        let mut out = Vec::with_capacity(25 + self.rounds.len() * 48);
         out.extend_from_slice(&(self.n0 as u64).to_le_bytes());
         out.extend_from_slice(&self.in_bound_sq.to_le_bytes());
         out.extend_from_slice(&(self.rounds.len() as u64).to_le_bytes());
@@ -410,6 +425,11 @@ impl OuterLabPlan {
             out.extend_from_slice(&rp.digit_bits.to_le_bytes());
             out.extend_from_slice(&rp.in_bound_sq.to_le_bytes());
             out.extend_from_slice(&rp.out_bound_sq.to_le_bytes());
+        }
+        // Append tier tag for non-default tiers (injective domain separation while keeping
+        // Everyday80 transcript prefixes byte-identical).
+        if self.tier != SecurityTier::Everyday80 {
+            out.push(self.tier as u8);
         }
         out
     }
@@ -762,11 +782,11 @@ fn absorb_h_msg(tr: &mut Transcript, rnd: usize, msg: &HCommitMsg) {
     }
 }
 
-fn sample_fold_chals(tr: &mut Transcript, rnd: usize, arity: usize) -> Vec<Ring71Ntt> {
+fn sample_fold_chals(tr: &mut Transcript, rnd: usize, arity: usize, tier: SecurityTier) -> Vec<Ring71Ntt> {
     let mut cs = Vec::with_capacity(arity);
     cs.push(Ring71Coeff::one().to_ntt());
     for b in 1..arity {
-        cs.push(sample_chal71_28_9(tr, b"olab/fold", &round_label(rnd, b)).to_ntt());
+        cs.push(sample_chal71_for_tier(tr, b"olab/fold", &round_label(rnd, b), tier).to_ntt());
     }
     cs
 }
@@ -1338,7 +1358,7 @@ pub fn prove_after_round0_jl(
         for cand_nonce in 0..CHAL71_MAX_TRIALS {
             let mut cand_tr = tr.clone();
             absorb_fold_nonce(&mut cand_tr, rnd, cand_nonce);
-            let cand_cs = sample_fold_chals(&mut cand_tr, rnd, rp.arity);
+            let cand_cs = sample_fold_chals(&mut cand_tr, rnd, rp.arity, plan.tier);
             let cand_z = fold_blocks(&u_ntt, rp.bw, &cand_cs);
             let cand_sq = th_sq.saturating_add(rings_l2_sq(&cand_z));
             if cand_sq <= fold_target_sq {
@@ -1479,7 +1499,7 @@ pub fn verify_after_round0_jl(
         }
         absorb_fold_nonce(tr, rnd, step.fold_nonce);
 
-        let cs = sample_fold_chals(tr, rnd, rp.arity);
+        let cs = sample_fold_chals(tr, rnd, rp.arity, plan.tier);
         if is_last {
             let count = rp.bw.checked_mul(DEG71).ok_or(TailError::Shape)?;
             let flat = unpack_l2_witness(&proof.final_witness, count).ok_or(TailError::Shape)?;
@@ -1970,5 +1990,61 @@ mod tests {
             verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), lane, bad_rhs, &proof),
             Err(TailError::JlTraceMismatch)
         );
+    }
+
+    #[test]
+    fn standard128_outer_lab_meets_delta0_and_2_minus_128_post_grinding() {
+        use crate::params::{AkitaShape, GENERAL_LIMBS};
+        use crate::ring71::{CHAL71_STD128_T1, CHAL71_STD128_T2, chal71_split_set_log2};
+
+        const MAX_BETA_SQ: u128 = ((P / 2) as u128) * ((P / 2) as u128);
+        let log2_c = chal71_split_set_log2(CHAL71_STD128_T1, CHAL71_STD128_T2);
+        // 64 trials * degree-2 = 128 / |C_{30, 11}| < 2^-130 < 2^-128 (and even 4-round union < 2^-128).
+        assert!(log2_c - (4.0 * 2.0 * CHAL71_MAX_TRIALS as f64).log2() > 128.0);
+
+        for (leaf, mask) in [(1usize, 0usize), (1, 1280), (GENERAL_LIMBS, 0)] {
+            for nv in [16usize, 20, 24] {
+                let s = AkitaShape::with_tier(nv, leaf, mask, SecurityTier::Standard128).unwrap();
+                assert_eq!(s.tier, SecurityTier::Standard128);
+                let n0 = s.w1_len(s.widest_kind());
+                let plan = OuterLabPlan::build_for_tier(n0, s.w1_bound_sq, SecurityTier::Standard128).unwrap();
+                assert_eq!(plan.tier, SecurityTier::Standard128);
+                assert!(plan.rounds.len() <= 4);
+                for (i, rp) in plan.rounds.iter().enumerate() {
+                    assert!(rp.beta_a_sq < MAX_BETA_SQ, "nv={nv} r{i} beta_a wrapped");
+                    let d0_a = root_hermite_delta0_ring71(rp.beta_a_sq, rp.rank_a);
+                    assert!(d0_a <= SecurityTier::Standard128.max_delta0_f64(), "nv={nv} r{i} d0_a={d0_a}");
+                    if rp.rank_o > 0 {
+                        assert!(rp.beta_o_sq < MAX_BETA_SQ, "nv={nv} r{i} beta_o wrapped");
+                        let d0_o = root_hermite_delta0_ring71(rp.beta_o_sq, rp.rank_o);
+                        assert!(d0_o <= SecurityTier::Standard128.max_delta0_f64(), "nv={nv} r{i} d0_o={d0_o}");
+                    }
+                }
+            }
+        }
+
+        // End-to-end Standard128 prove/verify roundtrip & cross-tier plan rejection.
+        let n0 = 400usize;
+        let mut rng = SplitMix64::new(0x5128_0001);
+        let witness: Vec<Ring71Coeff> = (0..n0).map(|_| random_short(&mut rng, 64)).collect();
+        let true_sq: u128 = witness
+            .iter()
+            .flat_map(|e| e.centered())
+            .map(|v| (v as i128 * v as i128) as u128)
+            .sum();
+        let plan = OuterLabPlan::build_for_tier(n0, true_sq.max(1), SecurityTier::Standard128).unwrap();
+        let crs = OuterLabCrs::setup(&plan, [0x51u8; 32]);
+        let mut xrng = XofRng::from_seed([0x52u8; 32]);
+        let lane: Vec<Ring71Ntt> =
+            (0..n0).map(|_| Ring71Coeff(core::array::from_fn(|_| xrng.fp())).to_ntt()).collect();
+        let w_ntt: Vec<Ring71Ntt> = witness.iter().map(Ring71Coeff::to_ntt).collect();
+        let rhs = dot71(&lane, &w_ntt);
+        let proof = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), witness, lane.clone(), rhs)
+            .expect("honest Standard128 outer_lab prove");
+        let bytes = proof.to_bytes();
+        let back = OuterLabProof::from_bytes(&plan, &bytes).unwrap();
+        assert_eq!(back, proof);
+        verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-s128"), lane, rhs, &back)
+            .expect("honest Standard128 outer_lab verify");
     }
 }
