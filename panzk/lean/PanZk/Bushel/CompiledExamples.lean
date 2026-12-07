@@ -1,0 +1,200 @@
+import PanZk.Bushel.ClockPad
+import PanZk.Bushel.Examples
+
+/-! # `PanZk.Bushel.CompiledExamples` — bushel operations through the generic compiler
+
+`revoke` of `RevocationSetBushel` and the three operations of `TabEscrowBushel`, written as
+`BushelProg`s. Each gets its `OpCert` from `progOpCert`: the per-operation proof is that
+`BushelProg.run` computes the bushel's `step` on encodings, a statement about two pure functions.
+
+`rev_prog_fits`, `tab_prog_fits`, and `tab_fits`, `lp_fits` for the hand-written circuits of
+`PanZk.Bushel.Examples`: the emitted `WPRG` bytes of each circuit decode to the circuit.
+
+`branchLoop`: an operation whose two branches cost different clocks. As written, its clock tells
+the branches apart; padded to a bucket, every run ends at the same clock. -/
+
+namespace PanZk.Bushel.Examples
+
+open PanZk.Pancake PanZk.Pancake.Compile
+open PanZk.Compile PanZk.Compile.Proc
+open PanZk.Zkvm.WordCompile
+open Dsig.Compiler.PanCatenaWeld Dsig.Compiler.RegionDescriptor
+
+set_option autoImplicit false
+
+/-! ## `revoke` -/
+
+/-- Two arguments (`limb`, `mask`) and the four limbs. -/
+def revSg : ProgSig := ⟨2, 4, revBase⟩
+
+/-- When `limb = i`: join `mask` into field `i` and accept. -/
+def revArm (i : Nat) (k : BushelProg) : BushelProg :=
+  .ite (.eq (.var 0) (.lit i)) (.block (.set (2 + i) (.or (.var (2 + i)) (.var 1))) .accept) k
+
+def revProg : BushelProg := revArm 0 (revArm 1 (revArm 2 (revArm 3 .reject)))
+
+theorem rev_prog_step (q : Unit) (s : RevState) (o : RevOp) :
+    (revProg.run revSg (opEnv [BitVec.ofNat 64 o.limb.val, o.mask] [s 0, s 1, s 2, s 3])).1 =
+      (RevocationSetBushel.step q s o).map fun r => [r.1 0, r.1 1, r.1 2, r.1 3] := by
+  obtain ⟨⟨limb, hl⟩, mask⟩ := o
+  show _ = some [revJoin s ⟨limb, hl⟩ mask 0, revJoin s ⟨limb, hl⟩ mask 1,
+    revJoin s ⟨limb, hl⟩ mask 2, revJoin s ⟨limb, hl⟩ mask 3]
+  match limb, hl with
+  | 0, _ => simp [revProg, revArm, revSg, opEnv, BushelProg.run, BBody.run, BExp.eval, cellsOf,
+      wordCmp, PanZk.Pancake.boolWord, binopW, revJoin, List.range_succ]
+  | 1, _ => simp [revProg, revArm, revSg, opEnv, BushelProg.run, BBody.run, BExp.eval, cellsOf,
+      wordCmp, PanZk.Pancake.boolWord, binopW, revJoin, List.range_succ]
+  | 2, _ => simp [revProg, revArm, revSg, opEnv, BushelProg.run, BBody.run, BExp.eval, cellsOf,
+      wordCmp, PanZk.Pancake.boolWord, binopW, revJoin, List.range_succ]
+  | 3, _ => simp [revProg, revArm, revSg, opEnv, BushelProg.run, BBody.run, BExp.eval, cellsOf,
+      wordCmp, PanZk.Pancake.boolWord, binopW, revJoin, List.range_succ]
+  | n + 4, h => exact absurd h (by omega)
+
+def revProgSrc : OpSource RevocationSetBushel :=
+  progSrc RevocationSetBushel revSg .small revProg (fun s => [s 0, s 1, s 2, s 3])
+    (fun r => [r.1 0, r.1 1, r.1 2, r.1 3]) (fun _ o => [BitVec.ofNat 64 o.limb.val, o.mask])
+
+def revProgBody : Stmt := progBody revSg (padProg .small revProg)
+
+theorem revProgCert : OpCert revProgSrc revProgBody :=
+  progOpCert _ _ _ _ _ _ _ (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (fun _ => rfl) (fun _ => rfl) (fun _ _ => rfl) rev_prog_step
+
+theorem rev_prog_fits : (opCircuit revProgSrc revProgBody).FitsU32 :=
+  revProgCert.fitsU32 (by bushel_counts)
+
+/-! ## `tab` -/
+
+/-- Two arguments (`tag`, `x`) and the cells `asset budget grace expiry settled closed dAsset
+dDelta`, in slots `2 .. 9`. -/
+def tabSg : ProgSig := ⟨2, 8, tabBase⟩
+
+/-- Tag `0` settles `x`, tag `1` rolls the expiry to `x`, tag `2` expires at era `x`. -/
+def tabProg : BushelProg :=
+  .ite (.eq (.var 7) (.lit 0))
+    (.ite (.eq (.var 0) (.lit 0))
+      (.ite (.le (.var 1) (.sub (.var 3) (.var 6)))
+        (.block (.seq (.set 8 (.var 2)) (.seq (.set 9 (.sub (.lit 0) (.var 1)))
+          (.set 6 (.add (.var 6) (.var 1))))) .accept)
+        .reject)
+      (.ite (.eq (.var 0) (.lit 1))
+        (.ite (.le (.var 5) (.var 1)) (.block (.set 5 (.var 1)) .accept) .reject)
+        (.ite (.eq (.var 0) (.lit 2))
+          (.ite (.le (.var 5) (.var 1))
+            (.ite (.le (.var 4) (.sub (.var 1) (.var 5)))
+              (.block (.seq (.set 8 (.var 2))
+                (.seq (.set 9 (.sub (.lit 0) (.sub (.var 3) (.var 6)))) (.set 7 (.lit 1)))) .accept)
+              .reject)
+            .reject)
+          .reject)))
+    .reject
+
+/-- Evaluate `tabProg` on a symbolic state. -/
+macro "tab_run" " [" ls:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
+  `(tactic| simp [tabProg, tabSg, opEnv, BushelProg.run, BBody.run, BExp.eval, cellsOf, wordCmp,
+      PanZk.Pancake.boolWord, binopW, tabStep, tabArgs, tabCells, deltaPort, List.range_succ,
+      TabEscrowBushel, -BitVec.toNat_sub, $ls,*])
+
+theorem tab_prog_step (q : TabParams) (s : TabState) (o : TabOp) :
+    (tabProg.run tabSg (opEnv (tabArgs o) (tabCells s ++ [0#64, 0#64]))).1 =
+      (TabEscrowBushel.step q s o).map fun r => tabCells r.1 ++ deltaPort r.2 := by
+  obtain ⟨asset, budget, grace, expiry, settled, closed⟩ := s
+  show _ = (tabStep _ o).map _
+  by_cases h1 : closed = 0#64
+  · cases o with
+    | settle amount =>
+      by_cases h2 : amount.toNat ≤ (budget - settled).toNat
+      · tab_run [h1, h2, Nat.not_lt.mpr h2]
+      · tab_run [h1, h2, Nat.lt_of_not_le h2]
+    | roll e =>
+      by_cases h2 : expiry.toNat ≤ e.toNat
+      · tab_run [h1, h2, Nat.not_lt.mpr h2]
+      · tab_run [h1, h2, Nat.lt_of_not_le h2]
+    | expire now =>
+      by_cases h2 : expiry.toNat ≤ now.toNat
+      · by_cases h3 : grace.toNat ≤ (now - expiry).toNat
+        · tab_run [h1, h2, h3, Nat.not_lt.mpr h2, Nat.not_lt.mpr h3]
+        · tab_run [h1, h2, h3, Nat.not_lt.mpr h2, Nat.lt_of_not_le h3]
+      · tab_run [h1, h2, Nat.lt_of_not_le h2]
+  · cases o <;> tab_run [h1]
+
+def tabProgSrc : OpSource TabEscrowBushel :=
+  progSrc TabEscrowBushel tabSg .small tabProg (fun s => tabCells s ++ [0#64, 0#64])
+    (fun r => tabCells r.1 ++ deltaPort r.2) (fun _ o => tabArgs o)
+
+def tabProgBody : Stmt := progBody tabSg (padProg .small tabProg)
+
+theorem tabProgCert : OpCert tabProgSrc tabProgBody :=
+  progOpCert _ _ _ _ _ _ _ (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (fun _ => rfl)
+    (fun r => by
+      obtain ⟨s, ds⟩ := r
+      match ds with
+      | [] => rfl
+      | [_] => rfl
+      | _ :: _ :: _ => rfl)
+    (fun _ o => by cases o <;> rfl) tab_prog_step
+
+theorem tab_prog_fits : (opCircuit tabProgSrc tabProgBody).FitsU32 :=
+  tabProgCert.fitsU32 (by bushel_counts)
+
+/-! ## The hand-written circuits -/
+
+theorem tab_fits : (opCircuit tabSrc tabBody).FitsU32 :=
+  tabCert.fitsU32 (by bushel_counts)
+
+set_option maxHeartbeats 4000000 in
+theorem lp_counts : CountsFit (opCircuit lpSrc lpBody) := by bushel_counts
+
+theorem lp_fits : (opCircuit lpSrc lpBody).FitsU32 := lpCert.fitsU32 lp_counts
+
+/-! ## A branch whose clock leaks, and its padding -/
+
+/-- One argument, one cell. -/
+def loopSg : ProgSig := ⟨1, 1, 4096#64⟩
+
+/-- When the argument is nonzero: add the loop counter to the cell twice, then accept. Otherwise
+accept at once. The first branch takes two ticks, the second none. -/
+def branchLoop : BushelProg :=
+  .ite (.var 0)
+    (.block (.forRange 2 (.set 1 (.add (.var 1) (.var 3)))) .accept)
+    .accept
+
+/-- As written, the clock tells the branches apart. -/
+theorem branchLoop_leaks :
+    (branchLoop.run loopSg (opEnv [1#64] [5#64])).2.2 ≠
+      (branchLoop.run loopSg (opEnv [0#64] [5#64])).2.2 := by decide
+
+/-- Both branches compute what they should: `5 + 0 + 1` and `5`. -/
+theorem branchLoop_values :
+    (branchLoop.run loopSg (opEnv [1#64] [5#64])).1 = some [6#64] ∧
+      (branchLoop.run loopSg (opEnv [0#64] [5#64])).1 = some [5#64] := by decide
+
+theorem branchLoop_synth : synthMaxTicks branchLoop = 3 := rfl
+
+/-- Padded to the small bucket, every run on every input ends at `clock - 4`. -/
+theorem branchLoop_padded_public (args₁ cells₁ tmp₁ args₂ cells₂ tmp₂ : List Word) (clock : Word)
+    (ha₁ : args₁.length = 1) (hc₁ : cells₁.length = 1)
+    (ht₁ : tmp₁.length = progTmp loopSg (padProg .small branchLoop))
+    (ha₂ : args₂.length = 1) (hc₂ : cells₂.length = 1)
+    (ht₂ : tmp₂.length = progTmp loopSg (padProg .small branchLoop)) (hcl : 4 ≤ clock.toNat) :
+    (execEntry (progLayout loopSg (padProg .small branchLoop))
+        (progBody loopSg (padProg .small branchLoop)) (progIn args₁ cells₁ tmp₁ clock)).m.clock =
+      (execEntry (progLayout loopSg (padProg .small branchLoop))
+        (progBody loopSg (padProg .small branchLoop)) (progIn args₂ cells₂ tmp₂ clock)).m.clock := by
+  obtain ⟨_, _, h⟩ := padToBucket_exact_fuel_all_paths loopSg .small branchLoop _ rfl
+  obtain ⟨h1, h2, _⟩ := h args₁ cells₁ tmp₁ args₂ cells₂ tmp₂ clock ha₁ hc₁ ht₁ ha₂ hc₂ ht₂ hcl
+  rw [h1, h2]
+
+/-- A program whose costliest path exceeds the bucket is refused. -/
+theorem overBudget_refused :
+    (padToBucket loopSg .small
+      (.block (.forRange 5 .skip) .accept)).isNone = true := by decide
+
+#print axioms revProgCert
+#print axioms tabProgCert
+#print axioms tab_prog_fits
+#print axioms lp_fits
+#print axioms branchLoop_padded_public
+
+end PanZk.Bushel.Examples
