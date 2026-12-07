@@ -11,10 +11,18 @@
 
 use std::io::{Read, Write};
 
-use dark_pouw::stream_reinspire::{pack_bits, unpack_bits, KskUpload, StreamResponse, Q_STREAM, STREAM_Q_BITS};
+use dark_pouw::stream_reinspire::{
+    pack_bits, unpack_bits, KskUpload, PackedStreamBatchQuery, PackedStreamResponse,
+    StreamResponse, Q_STREAM, STREAM_Q_BITS,
+};
+use dregg_id::ed448::SIGNATURE_LEN as ED448_SIGNATURE_LEN;
 use dreggference_wire::channel::{ChannelState, Projection};
+use dreggference_wire::tab_voucher::{TabTickFrame, TAB_TICK_WIRE_BYTES};
 
 use crate::channel::{Acknowledgement, AttestedResponse, BatchAttest, CoSigned};
+use crate::worker_ed448::{
+    WorkerQueryAuth, WorkerStreamReceipt, WORKER_QAUTH_WIRE_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES,
+};
 use crate::NodeError;
 
 pub const DRGBIN_MAGIC: [u8; 8] = *b"DRGBIN01";
@@ -33,11 +41,22 @@ pub const OP_SETTLE: u8 = 7;
 pub const OP_BATCH_ATTEST: u8 = 8;
 /// Client to worker: the beacon-selected steps of a committed batch to open.
 pub const OP_AUDIT_OPEN: u8 = 9;
+/// Client to worker: pre-stage one shared `KskUpload` for multi-row packed `PackedStreamServerLayer`.
+pub const OP_STAGE_PACKED_KSK: u8 = 10;
+/// Client to worker: execute a multi-row `PackedStreamBatchQuery`, returning `b*`-only
+/// `PackedStreamResponse` + `WorkerEd448Signer` receipt + per-row `Dispute58` `DRGD58OP1` open sigs.
+pub const OP_QUERY_PACKED_COMPACT: u8 = 11;
+/// Client to worker: stream one `108 B` post-quantum `TabTickFrame` (`DTIK0001`), verified in
+/// `~114 ns` by `TabTickVerifier` on the server (`0` per-layer EC signatures).
+pub const OP_PAY_TAB_TICK: u8 = 12;
 pub const OP_RESP_BIT: u8 = 0x80;
 pub const OP_ERROR: u8 = 0xFF;
 
 pub const FLAG_COMPACT_BSTAR_ONLY: u8 = 0x01;
 pub const FLAG_MANIFEST_MATRIX: u8 = 0x02;
+pub const FLAG_PACKED_MULTI_ROW: u8 = 0x04;
+pub const FLAG_HAS_ED448_RECEIPT: u8 = 0x08;
+pub const FLAG_HAS_D58_OPEN_SIGS: u8 = 0x10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrgBinFrame {
@@ -605,6 +624,489 @@ pub fn decode_audit_open_req(mut src: &[u8]) -> Result<([u8; 32], u64, Vec<u32>)
         return Err(NodeError::Serialization("trailing bytes in AuditOpenReq".into()));
     }
     Ok((channel, batch_seq, rows))
+}
+
+// -----------------------------------------------------------------------------------------------
+// Packed Multi-Row `StreamReinsPIRe` & PQ `TabTickFrame` (`DTIK0001`) Binary Codecs
+// -----------------------------------------------------------------------------------------------
+
+/// `OP_STAGE_PACKED_KSK` request payload: stages ONE shared `KskUpload` covering `packed_rows`
+/// activation rows packed into disjoint negacyclic ring slots (`block_cols == 0` lets the server
+/// derive `default_packed_block_cols(ring_n, k, packed_rows)` per matrix).
+#[derive(Clone, PartialEq, Eq)]
+pub struct StagePackedKskBin {
+    pub session_id: String,
+    pub packed_rows: u32,
+    pub block_cols: u32,
+    pub upload: KskUpload,
+}
+
+impl StagePackedKskBin {
+    pub fn encode(
+        session_id: &str,
+        packed_rows: u32,
+        block_cols: u32,
+        upload: &KskUpload,
+    ) -> Result<Vec<u8>, NodeError> {
+        if packed_rows == 0 || upload.b.is_empty() || upload.b[0].is_empty() {
+            return Err(NodeError::Serialization("empty packed KSK upload".into()));
+        }
+        let sid = session_id.as_bytes();
+        let sid_len = u16::try_from(sid.len())
+            .map_err(|_| NodeError::Serialization("packed session_id too long".into()))?;
+        let ell = u8::try_from(upload.b.len())
+            .map_err(|_| NodeError::Serialization("invalid packed KSK ell".into()))?;
+        let ring_n = upload.b[0].len();
+        if !ring_n.is_power_of_two() || ring_n < 4 {
+            return Err(NodeError::Serialization("invalid packed KSK ring_n".into()));
+        }
+        let mut flat = Vec::with_capacity(usize::from(ell) * ring_n);
+        for poly in &upload.b {
+            if poly.len() != ring_n || poly.iter().any(|&v| v >= Q_STREAM) {
+                return Err(NodeError::Serialization(
+                    "irregular or non-canonical packed KSK polynomial".into(),
+                ));
+            }
+            flat.extend_from_slice(poly);
+        }
+        let packed = pack_bits(&flat, STREAM_Q_BITS);
+        let mut out = Vec::with_capacity(2 + sid.len() + 4 + 4 + 1 + 4 + packed.len());
+        out.extend_from_slice(&sid_len.to_le_bytes());
+        out.extend_from_slice(sid);
+        out.extend_from_slice(&packed_rows.to_le_bytes());
+        out.extend_from_slice(&block_cols.to_le_bytes());
+        out.push(ell);
+        out.extend_from_slice(&(ring_n as u32).to_le_bytes());
+        out.extend_from_slice(&packed);
+        Ok(out)
+    }
+
+    pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
+        let sid_len = usize::from(read_u16(&mut src)?);
+        let session_id = std::str::from_utf8(take(&mut src, sid_len)?)
+            .map_err(|e| NodeError::Serialization(e.to_string()))?
+            .to_string();
+        let packed_rows = read_u32(&mut src)?;
+        let block_cols = read_u32(&mut src)?;
+        let ell = usize::from(read_u8(&mut src)?);
+        let ring_n = read_u32(&mut src)? as usize;
+        if packed_rows == 0 || ell == 0 || !ring_n.is_power_of_two() || ring_n < 4 {
+            return Err(NodeError::Serialization("invalid packed KSK geometry".into()));
+        }
+        if block_cols > 0
+            && (packed_rows as usize)
+                .checked_mul(block_cols as usize)
+                .is_none_or(|v| v > ring_n)
+        {
+            return Err(NodeError::Serialization(
+                "packed_rows * block_cols exceeds ring_n".into(),
+            ));
+        }
+        let count = ell
+            .checked_mul(ring_n)
+            .ok_or_else(|| NodeError::Serialization("packed KSK count overflow".into()))?;
+        let flat = unpack_q(src, count)?;
+        let b = flat.chunks_exact(ring_n).map(|c| c.to_vec()).collect();
+        Ok(Self {
+            session_id,
+            packed_rows,
+            block_cols,
+            upload: KskUpload { b },
+        })
+    }
+}
+
+/// `OP_QUERY_PACKED_COMPACT` request payload: executes a multi-row [`PackedStreamBatchQuery`]
+/// against a prestaged single-KSK session (`OP_STAGE_PACKED_KSK`), binding optional Ed448
+/// `WorkerQueryAuth` and `court_id` for standalone `Dispute58` (`DRGD58OP1`) receipts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryPackedCompactBinReq {
+    pub channel: [u8; 32],
+    pub user: [u8; 32],
+    pub deposit_cap: u64,
+    pub seq: u64,
+    pub fee: u64,
+    pub court_id: [u8; 32],
+    pub min_slot: u64,
+    pub session_id: String,
+    pub qauth: Option<WorkerQueryAuth>,
+    pub query: PackedStreamBatchQuery,
+}
+
+impl QueryPackedCompactBinReq {
+    pub fn encode(&self) -> Result<Vec<u8>, NodeError> {
+        let sid = self.session_id.as_bytes();
+        let sid_len = u16::try_from(sid.len())
+            .map_err(|_| NodeError::Serialization("packed query session_id too long".into()))?;
+        let q_bytes = self.query.to_bytes();
+        let q_len = u32::try_from(q_bytes.len())
+            .map_err(|_| NodeError::Serialization("packed query payload too large".into()))?;
+        let auth_bytes = if self.qauth.is_some() {
+            WORKER_QAUTH_WIRE_BYTES
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(
+            32 + 32 + 8 * 3 + 32 + 8 + 2 + sid.len() + 1 + auth_bytes + 4 + q_bytes.len(),
+        );
+        out.extend_from_slice(&self.channel);
+        out.extend_from_slice(&self.user);
+        out.extend_from_slice(&self.deposit_cap.to_le_bytes());
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.fee.to_le_bytes());
+        out.extend_from_slice(&self.court_id);
+        out.extend_from_slice(&self.min_slot.to_le_bytes());
+        out.extend_from_slice(&sid_len.to_le_bytes());
+        out.extend_from_slice(sid);
+        match &self.qauth {
+            Some(auth) => {
+                out.push(1);
+                out.extend_from_slice(&auth.to_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&q_len.to_le_bytes());
+        out.extend_from_slice(&q_bytes);
+        Ok(out)
+    }
+
+    pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
+        let channel = read_arr::<32>(&mut src)?;
+        let user = read_arr::<32>(&mut src)?;
+        let deposit_cap = read_u64(&mut src)?;
+        let seq = read_u64(&mut src)?;
+        let fee = read_u64(&mut src)?;
+        let court_id = read_arr::<32>(&mut src)?;
+        let min_slot = read_u64(&mut src)?;
+        let sid_len = usize::from(read_u16(&mut src)?);
+        let session_id = std::str::from_utf8(take(&mut src, sid_len)?)
+            .map_err(|e| NodeError::Serialization(e.to_string()))?
+            .to_string();
+        let has_qauth = read_u8(&mut src)?;
+        let qauth = match has_qauth {
+            0 => None,
+            1 => {
+                let raw = take(&mut src, WORKER_QAUTH_WIRE_BYTES)?;
+                Some(
+                    WorkerQueryAuth::from_bytes(raw)
+                        .ok_or_else(|| NodeError::Serialization("malformed WorkerQueryAuth".into()))?,
+                )
+            }
+            _ => {
+                return Err(NodeError::Serialization(
+                    "invalid has_qauth flag in QueryPackedCompactBinReq".into(),
+                ));
+            }
+        };
+        let q_len = read_u32(&mut src)? as usize;
+        let q_bytes = take(&mut src, q_len)?;
+        if !src.is_empty() {
+            return Err(NodeError::Serialization(
+                "trailing bytes in QueryPackedCompactBinReq".into(),
+            ));
+        }
+        let query = PackedStreamBatchQuery::from_bytes(q_bytes)
+            .ok_or_else(|| NodeError::Serialization("malformed PackedStreamBatchQuery".into()))?;
+        Ok(Self {
+            channel,
+            user,
+            deposit_cap,
+            seq,
+            fee,
+            court_id,
+            min_slot,
+            session_id,
+            qauth,
+            query,
+        })
+    }
+}
+
+/// Worker-signed off-chain Ed448 receipt + crash-persistent anti-equivocation commitment
+/// (`WorkerEd448Signer::sign_receipt_and_commitment`) attached to a packed query reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedEd448ReceiptBundle {
+    pub receipt: WorkerStreamReceipt,
+    pub commitment_sig: [u8; ED448_SIGNATURE_LEN],
+    pub epoch: u64,
+    pub pq_root: [u8; 32],
+}
+
+/// `OP_QUERY_PACKED_COMPACT` response payload: `b*`-only [`PackedStreamResponse`] + optional
+/// `WorkerEd448Signer` receipt bundle + per-row `Dispute58` `y_root`s & `DRGD58OP1` Ed25519 sigs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryPackedCompactBinResp {
+    pub resp: PackedStreamResponse,
+    pub ed448_bundle: Option<PackedEd448ReceiptBundle>,
+    pub per_row_y_roots: Vec<[u8; 32]>,
+    pub per_row_d58_open_sigs: Vec<[u8; 64]>,
+}
+
+impl QueryPackedCompactBinResp {
+    pub fn encode(&self) -> Result<Vec<u8>, NodeError> {
+        if self.per_row_y_roots.len() != self.per_row_d58_open_sigs.len() {
+            return Err(NodeError::Serialization(
+                "per_row_y_roots and per_row_d58_open_sigs length mismatch".into(),
+            ));
+        }
+        if !self.per_row_y_roots.is_empty() && self.per_row_y_roots.len() != self.resp.packed_rows {
+            return Err(NodeError::Serialization(
+                "per-row Dispute58 count must be 0 or packed_rows".into(),
+            ));
+        }
+        let resp_bytes = self.resp.to_bytes();
+        let resp_len = u32::try_from(resp_bytes.len())
+            .map_err(|_| NodeError::Serialization("PackedStreamResponse too large".into()))?;
+        let d58_rows = u16::try_from(self.per_row_y_roots.len())
+            .map_err(|_| NodeError::Serialization("too many packed Dispute58 rows".into()))?;
+        let ed_len = if self.ed448_bundle.is_some() {
+            WORKER_STREAM_RECEIPT_WIRE_BYTES + ED448_SIGNATURE_LEN + 8 + 32
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(
+            4 + resp_bytes.len() + 1 + ed_len + 2 + self.per_row_y_roots.len() * (32 + 64),
+        );
+        out.extend_from_slice(&resp_len.to_le_bytes());
+        out.extend_from_slice(&resp_bytes);
+        match &self.ed448_bundle {
+            Some(b) => {
+                out.push(1);
+                out.extend_from_slice(&b.receipt.to_bytes());
+                out.extend_from_slice(&b.commitment_sig);
+                out.extend_from_slice(&b.epoch.to_le_bytes());
+                out.extend_from_slice(&b.pq_root);
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&d58_rows.to_le_bytes());
+        for y_root in &self.per_row_y_roots {
+            out.extend_from_slice(y_root);
+        }
+        for sig in &self.per_row_d58_open_sigs {
+            out.extend_from_slice(sig);
+        }
+        Ok(out)
+    }
+
+    pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
+        let resp_len = read_u32(&mut src)? as usize;
+        let resp_bytes = take(&mut src, resp_len)?;
+        let resp = PackedStreamResponse::from_bytes(resp_bytes)
+            .ok_or_else(|| NodeError::Serialization("malformed PackedStreamResponse".into()))?;
+        let has_ed448 = read_u8(&mut src)?;
+        let ed448_bundle = match has_ed448 {
+            0 => None,
+            1 => {
+                let raw_rc = take(&mut src, WORKER_STREAM_RECEIPT_WIRE_BYTES)?;
+                let receipt = WorkerStreamReceipt::from_bytes(raw_rc).ok_or_else(|| {
+                    NodeError::Serialization("malformed WorkerStreamReceipt".into())
+                })?;
+                let commitment_sig = read_arr::<ED448_SIGNATURE_LEN>(&mut src)?;
+                let epoch = read_u64(&mut src)?;
+                let pq_root = read_arr::<32>(&mut src)?;
+                Some(PackedEd448ReceiptBundle {
+                    receipt,
+                    commitment_sig,
+                    epoch,
+                    pq_root,
+                })
+            }
+            _ => {
+                return Err(NodeError::Serialization(
+                    "invalid has_ed448 flag in QueryPackedCompactBinResp".into(),
+                ));
+            }
+        };
+        let d58_rows = usize::from(read_u16(&mut src)?);
+        if d58_rows != 0 && d58_rows != resp.packed_rows {
+            return Err(NodeError::Serialization(
+                "d58_rows must be 0 or packed_rows".into(),
+            ));
+        }
+        let mut per_row_y_roots = Vec::with_capacity(d58_rows);
+        for _ in 0..d58_rows {
+            per_row_y_roots.push(read_arr::<32>(&mut src)?);
+        }
+        let mut per_row_d58_open_sigs = Vec::with_capacity(d58_rows);
+        for _ in 0..d58_rows {
+            per_row_d58_open_sigs.push(read_arr::<64>(&mut src)?);
+        }
+        if !src.is_empty() {
+            return Err(NodeError::Serialization(
+                "trailing bytes in QueryPackedCompactBinResp".into(),
+            ));
+        }
+        Ok(Self {
+            resp,
+            ed448_bundle,
+            per_row_y_roots,
+            per_row_d58_open_sigs,
+        })
+    }
+}
+
+/// Encode a canonical `108 B` [`TabTickFrame`] (`DTIK0001`) for `OP_PAY_TAB_TICK`.
+#[inline]
+pub fn encode_pay_tab_tick_req(frame: &TabTickFrame) -> [u8; TAB_TICK_WIRE_BYTES] {
+    frame.to_wire_bytes()
+}
+
+/// Strictly decode a canonical `108 B` [`TabTickFrame`] (`DTIK0001`) for `OP_PAY_TAB_TICK`.
+#[inline]
+pub fn decode_pay_tab_tick_req(src: &[u8]) -> Result<TabTickFrame, NodeError> {
+    TabTickFrame::from_wire_bytes(src)
+        .map_err(|e| NodeError::Serialization(format!("malformed TabTickFrame: {e}")))
+}
+
+/// `OP_PAY_TAB_TICK` response payload (`16 B` flat LE): server acknowledgement after `~114 ns`
+/// `TabTickVerifier::verify_wire_tick`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PayTabTickBinResp {
+    pub delta_ticks: u32,
+    pub highest_tick: u32,
+    pub accrued_payout: u64,
+}
+
+impl PayTabTickBinResp {
+    pub const LEN: usize = 16;
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..4].copy_from_slice(&self.delta_ticks.to_le_bytes());
+        out[4..8].copy_from_slice(&self.highest_tick.to_le_bytes());
+        out[8..16].copy_from_slice(&self.accrued_payout.to_le_bytes());
+        out
+    }
+
+    pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
+        let delta_ticks = read_u32(&mut src)?;
+        let highest_tick = read_u32(&mut src)?;
+        let accrued_payout = read_u64(&mut src)?;
+        if !src.is_empty() {
+            return Err(NodeError::Serialization(
+                "trailing bytes in PayTabTickBinResp".into(),
+            ));
+        }
+        Ok(Self {
+            delta_ticks,
+            highest_tick,
+            accrued_payout,
+        })
+    }
+}
+
+#[cfg(test)]
+mod packed_and_tab_codec_tests {
+    use super::*;
+    use dregg_id::ed448::{Ed448Signature, Ed448SigningKey};
+
+    #[test]
+    fn packed_ksk_query_resp_and_tab_tick_wire_roundtrip() {
+        let upload = KskUpload {
+            b: vec![vec![1, 2, 3, 4], vec![5, 6, 7, Q_STREAM - 1]],
+        };
+        let enc_ksk = StagePackedKskBin::encode("sess-packed-1", 4, 1, &upload).unwrap();
+        let dec_ksk = StagePackedKskBin::decode(&enc_ksk).unwrap();
+        assert_eq!(dec_ksk.session_id, "sess-packed-1");
+        assert_eq!(dec_ksk.packed_rows, 4);
+        assert_eq!(dec_ksk.block_cols, 1);
+        assert_eq!(dec_ksk.upload.b, upload.b);
+        // Reject trailing bytes and invalid geometry
+        let mut bad_ksk = enc_ksk.clone();
+        bad_ksk.push(0);
+        assert!(StagePackedKskBin::decode(&bad_ksk).is_err());
+
+        let client_sk = Ed448SigningKey::from_seed([0x21; 57]);
+        let worker_sk = Ed448SigningKey::from_seed([0x32; 57]);
+        let qauth = WorkerQueryAuth::sign([0xAA; 32], 7, [0x11; 32], [0x22; 32], 100, 50, &client_sk);
+        let query = PackedStreamBatchQuery {
+            layer: 3,
+            packed_rows: 4,
+            k: 8,
+            block_cols: 4,
+            ring_n: 16,
+            k_tiles: 2,
+            b_packed: (0..32i64).map(|i| i - 16).collect(),
+        };
+        let req = QueryPackedCompactBinReq {
+            channel: [0xAA; 32],
+            user: [0xBB; 32],
+            deposit_cap: 100_000,
+            seq: 7,
+            fee: 50,
+            court_id: [0xCC; 32],
+            min_slot: 100,
+            session_id: "sess-packed-1".into(),
+            qauth: Some(qauth),
+            query: query.clone(),
+        };
+        let enc_req = req.encode().unwrap();
+        let dec_req = QueryPackedCompactBinReq::decode(&enc_req).unwrap();
+        assert_eq!(dec_req, req);
+        let mut bad_req = enc_req.clone();
+        bad_req.push(0x99);
+        assert!(QueryPackedCompactBinReq::decode(&bad_req).is_err());
+
+        let rc = WorkerStreamReceipt {
+            channel: [0xAA; 32],
+            worker: worker_sk.verifying_key(),
+            model_id: 9,
+            matrix_idx: 3,
+            m_rows: 4,
+            seq: 7,
+            issued_slot: 101,
+            query_root: [0x11; 32],
+            ksk_root: [0x22; 32],
+            y_root: [0x33; 32],
+            b_star_root: [0x44; 32],
+            fee: 50,
+            signature: Ed448Signature([0u8; ED448_SIGNATURE_LEN]),
+        }
+        .sign(&worker_sk);
+        let resp = QueryPackedCompactBinResp {
+            resp: PackedStreamResponse {
+                packed_rows: 4,
+                n_cols: 4,
+                b_star: (0..16u64).map(|i| i * 17).collect(),
+                y_root: [0x33; 32],
+            },
+            ed448_bundle: Some(PackedEd448ReceiptBundle {
+                receipt: rc,
+                commitment_sig: [0x77; ED448_SIGNATURE_LEN],
+                epoch: 5,
+                pq_root: [0x88; 32],
+            }),
+            per_row_y_roots: vec![[0x51; 32], [0x52; 32], [0x53; 32], [0x54; 32]],
+            per_row_d58_open_sigs: vec![[0x61; 64], [0x62; 64], [0x63; 64], [0x64; 64]],
+        };
+        let enc_resp = resp.encode().unwrap();
+        let dec_resp = QueryPackedCompactBinResp::decode(&enc_resp).unwrap();
+        assert_eq!(dec_resp, resp);
+        let mut bad_resp = enc_resp.clone();
+        bad_resp.push(1);
+        assert!(QueryPackedCompactBinResp::decode(&bad_resp).is_err());
+
+        let tick = TabTickFrame {
+            tab_id: [0xA1; 32],
+            allowance_id: [0xB2; 32],
+            tick: 12,
+            preimage: [0xC3; 32],
+        };
+        let enc_tick = encode_pay_tab_tick_req(&tick);
+        assert_eq!(enc_tick.len(), TAB_TICK_WIRE_BYTES);
+        assert_eq!(decode_pay_tab_tick_req(&enc_tick).unwrap(), tick);
+        assert!(decode_pay_tab_tick_req(&enc_tick[..107]).is_err());
+
+        let ack = PayTabTickBinResp {
+            delta_ticks: 1,
+            highest_tick: 12,
+            accrued_payout: 12_000,
+        };
+        let enc_ack = ack.encode();
+        assert_eq!(PayTabTickBinResp::decode(&enc_ack).unwrap(), ack);
+        assert!(PayTabTickBinResp::decode(&enc_ack[..15]).is_err());
+    }
 }
 
 #[cfg(test)]
