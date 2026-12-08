@@ -1,0 +1,15 @@
+[package]
+name = "dregg-tab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Dependency-free #![no_std] post-quantum Tab PayWord core: the single DTIK0001 tick / DVCH0001 voucher wire format and Keccak-256 hash chain shared by the Rust payers and verifiers, the C++ GPU worker, and Solana sol_keccak256 settlement"
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
