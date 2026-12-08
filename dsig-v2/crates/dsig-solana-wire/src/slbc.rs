@@ -51,6 +51,21 @@ pub const MAX_ODD_STRIDE: usize = 94;
 pub const DP_CAP: usize = 96;
 /// Offset span of one carry-automaton cluster (in units of the stride's power-of-two part).
 pub const CLUSTER_SPAN: usize = 63;
+
+// The carry automaton's largest state array is `max(d_len, s_odd + 2)` entries (GLM S-4).
+const _: () = assert!(MAX_ODD_STRIDE + 2 <= DP_CAP && CLUSTER_SPAN + 1 <= DP_CAP);
+
+/// Work units of one SLIR template-row crank sub-step (GLM S-3). A unit is about one `Ext3`
+/// multiplication (~350 CU on SBPFv3, from the SLIR steps of the LiteSVM SLBC benchmark), so a
+/// full step stays near `0.9M` CU. The crank takes rows while they fit, at least one per step, and
+/// `OP_FREEZE_VK` refuses a block with a single row over the budget, so every frozen VK cranks.
+pub const SLIR_STEP_WORK: usize = 2_560;
+/// Per template row: `eq(r_i, t)`, the side powers of `gamma` and the constants' MLEs.
+pub const SLIR_ROW_WORK: usize = 16;
+/// Per `Index` term in the constant phase: 64 bit-weight updates.
+pub const SLIR_INDEX_TERM_WORK: usize = 64;
+/// Per affine term in the weight phase: a shift bilinear (cached) and one multiplication.
+pub const SLIR_AFFINE_TERM_WORK: usize = 8;
 /// Words of one `IntMul` Horner record: `y, pp, c, lo, d, hi` and two unused words, so the
 /// record stride is a power of two and the block's carry automaton has a single state.
 pub const MUL_RECORD_WORDS: usize = 8;
@@ -846,6 +861,39 @@ impl<'a> BlockView<'a> {
         &self.rec[self.terms_base + 6 * lo..self.terms_base + 6 * hi]
     }
 
+    /// Crank work of template row `t`: `(constant phase, weight phase)` in [`SLIR_STEP_WORK`] units.
+    pub fn row_work(&self, t: usize) -> (usize, usize) {
+        let (mut idx, mut aff) = (0usize, 0usize);
+        for side in 0..3 {
+            for term in self.side_terms(t, side).chunks_exact(6) {
+                let code = u32::from_le_bytes([term[0], term[1], term[2], term[3]]) as usize;
+                if code < self.n_refs && self.reference(code) == BlockRef::Index {
+                    idx += 1;
+                } else {
+                    aff += 1;
+                }
+            }
+        }
+        (SLIR_ROW_WORK + SLIR_INDEX_TERM_WORK * idx, SLIR_ROW_WORK + SLIR_AFFINE_TERM_WORK * aff)
+    }
+
+    /// End of the template-row run a crank sub-step starting at `t_cur` takes in `phase`
+    /// (`0` constants, `1` weights): at most `max_rows` rows and [`SLIR_STEP_WORK`] units, at least one row.
+    pub fn row_run_end(&self, t_cur: usize, max_rows: usize, phase: usize) -> usize {
+        let mut end = t_cur;
+        let mut work = 0usize;
+        while end < self.n_rows && end - t_cur < max_rows {
+            let w = self.row_work(end);
+            let w = if phase == 0 { w.0 } else { w.1 };
+            if end > t_cur && work + w > SLIR_STEP_WORK {
+                break;
+            }
+            work += w;
+            end += 1;
+        }
+        end
+    }
+
     fn offset(&self, lin: usize) -> Option<usize> {
         let at = self.offsets_base + 4 * lin;
         Some(u32::from_le_bytes(self.rec.get(at..at + 4)?.try_into().ok()?) as usize)
@@ -1151,6 +1199,10 @@ impl LowerSink for SlirChecker<'_> {
         }
         let terms = &bv.rec[bv.terms_base..];
         check_row(row, bv.row_consts(t), |lin| bv.offset(lin), terms, 3 * t, &mut self.row_terms)?;
+        let (const_work, weight_work) = bv.row_work(t);
+        if const_work > SLIR_STEP_WORK || weight_work > SLIR_STEP_WORK {
+            return Err(Unsupported);
+        }
         self.row_idx += 1;
         Ok(())
     }

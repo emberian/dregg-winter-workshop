@@ -642,6 +642,16 @@ impl<'a> VkView<'a> {
         Self { wprg: s.flat, shout: ShoutSpec::DISABLED, slbc: Some(s) }
     }
 
+    /// Whether proofs under this VK are honest-verifier zero-knowledge. The `AND`-row, public
+    /// I/O and inner sumchecks are masked (GLM S-1), but the `ShoutRead` sub-protocol publishes
+    /// `v_read`, its table-sumcheck messages, `ek` and every GKR layer value, all fixed by the
+    /// read addresses and values and the public challenges (GLM S-5). So a VK with `ShoutRead`
+    /// reads is not zero-knowledge; every `SLBC` VK (tables lowered to `AND` rows) is.
+    #[inline]
+    pub fn hvzk(&self) -> bool {
+        !self.shout.enabled()
+    }
+
     /// Row-index variables of the whole circuit (the flat region's for a `WPRG` circuit).
     #[inline]
     pub fn row_vars(&self) -> usize {

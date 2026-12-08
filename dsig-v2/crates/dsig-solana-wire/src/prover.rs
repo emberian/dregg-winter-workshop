@@ -357,6 +357,60 @@ pub fn solve_lean_wprg_trace(wprg: &WprgView<'_>, inputs: &[u64]) -> Option<Vec<
     Some(w)
 }
 
+/// The HVZK mask polynomial of the inner sumcheck (see `slab.rs`):
+/// `g(x) = a_0 prod_l x_l + sum_i (d_i + c_i x_i^2) prod_{l != i} x_l`.
+pub(crate) struct InnerMask {
+    a0: Ext3,
+    d: Vec<Ext3>,
+    c: Vec<Ext3>,
+}
+
+impl InnerMask {
+    /// `coeffs` in slot order: `a_0`, `d_0..d_n`, `c_0..c_n`.
+    pub(crate) fn new(coeffs: &[Ext3], n: usize) -> Self {
+        assert_eq!(coeffs.len(), zk_mask_coeff_count(n));
+        Self { a0: coeffs[0], d: coeffs[1..1 + n].to_vec(), c: coeffs[1 + n..].to_vec() }
+    }
+
+    /// `sum_{x in {0,1}^n} g(x) = a_0 + sum_i c_i` (the `d_i` cancel in characteristic 2).
+    pub(crate) fn hypercube_sum(&self) -> Ext3 {
+        self.c.iter().fold(self.a0, |acc, &c| acc ^ c)
+    }
+}
+
+/// Run the inner sumcheck on `W M + lambda g`. `round(c0, c2)` publishes one round message and
+/// returns its challenge. Returns `(rho, M(rho), g(rho))`.
+pub(crate) fn masked_inner_sumcheck(
+    mut w_tbl: Vec<Ext3>,
+    mut m_tbl: Vec<Ext3>,
+    mask: &InnerMask,
+    lambda: Ext3,
+    mut round: impl FnMut(Ext3, Ext3) -> Ext3,
+) -> (Vec<Ext3>, Ext3, Ext3) {
+    let n = mask.d.len();
+    assert_eq!(w_tbl.len(), 1usize << n);
+    let mut rho = Vec::with_capacity(n);
+    // `p = prod_{l<k} rho_l`; `acc = sum_{i<k} u_i(rho_i) prod_{l<k, l != i} rho_l`.
+    let (mut p, mut acc) = (Ext3::ONE, Ext3::ZERO);
+    for k in 0..n {
+        let [f0, f2] = quad_round_msg(&w_tbl, &m_tbl);
+        let c0 = f0 ^ (lambda * p * mask.d[k]);
+        let c2 = f2 ^ (lambda * p * mask.c[k]);
+        let r = round(c0, c2);
+        #[cfg(test)]
+        hvzk_tests::INNER_TRACE.with(|tr| {
+            let (w, m) = ([w_tbl[0], w_tbl[1]], [m_tbl[0], m_tbl[1]]);
+            tr.borrow_mut().push(hvzk_tests::RoundTrace { f: [f0, f2], c: [c0, c2], w, m, r })
+        });
+        rho.push(r);
+        acc = (r * acc) ^ (p * (mask.d[k] ^ (mask.c[k] * r * r)));
+        p *= r;
+        w_tbl = fold_ext3_vec(&w_tbl, r);
+        m_tbl = fold_ext3_vec(&m_tbl, r);
+    }
+    (rho, m_tbl[0], (mask.a0 * p) ^ acc)
+}
+
 /// Output of the host prover: canonical v2 binary proof + digests for Solana instructions.
 pub struct ProvedSlab {
     pub proof_bytes: Vec<u8>,
@@ -438,6 +492,16 @@ pub fn prove_solana_slab_batch(
         let pad_start = (1usize << m) - (1usize << params.pad_vars);
         for slot in &mut p_m[pad_start..] {
             *slot = GF2_64(rng.next_u64());
+        }
+        // HVZK inner-sumcheck mask coefficients (see `slab.rs`), three limbs each, below the pads.
+        let inner_vars = 6 + wv_total + 1;
+        let mask_coeffs: Vec<Ext3> = (0..zk_mask_coeff_count(inner_vars)).map(|_| rng.next_ext3()).collect();
+        let mask_off = zk_mask_offset(m);
+        assert!(half_words << 1 <= mask_off && mask_off + ZK_MASK_SLOTS <= pad_start);
+        for (v, coeff) in mask_coeffs.iter().enumerate() {
+            for limb in 0..3 {
+                p_m[mask_off + ((limb << 6) | v)] = GF2_64(coeff.0[limb]);
+            }
         }
         let omega: Vec<Ext3> = (0..(1usize << m)).map(|_| rng.next_ext3()).collect();
 
@@ -724,7 +788,6 @@ pub fn prove_solana_slab_batch(
         let beta_shi = t.challenge_nonzero_ext3(&h);
         let beta_pub = t.challenge_nonzero_ext3(&h);
 
-        let inner_vars = 6 + wv_total + 1;
         let inner_size = 1usize << inner_vars;
         let b1_off = half_words << 6;
         let mut w_tbl = vec![Ext3::ZERO; inner_size];
@@ -825,24 +888,28 @@ pub fn prove_solana_slab_batch(
             }
         }
 
-        let mut rho = Vec::with_capacity(inner_vars);
-        for _ in 0..inner_vars {
-            let [c0, c2] = quad_round_msg(&w_tbl, &m_tbl);
-            proof.extend_from_slice(&c0.to_bytes());
-            proof.extend_from_slice(&c2.to_bytes());
-            t.absorb_ext3(&h, TAG_INNER_RD, &[c0, c2]);
-            let r = t.challenge_ext3(&h);
-            rho.push(r);
-            w_tbl = fold_ext3_vec(&w_tbl, r);
-            m_tbl = fold_ext3_vec(&m_tbl, r);
-        }
-        let seg_val = m_tbl[0];
+        let mask = InnerMask::new(&mask_coeffs, inner_vars);
+        let mask_sum = mask.hypercube_sum();
+        proof.extend_from_slice(&mask_sum.to_bytes());
+        t.absorb_ext3(&h, TAG_ZK_MASK_SUM, &[mask_sum]);
+        let zk_lambda = t.challenge_nonzero_ext3(&h);
+
+        let (rho, seg_val, mask_eval) =
+            masked_inner_sumcheck(w_tbl, m_tbl, &mask, zk_lambda, |c0, c2| {
+                proof.extend_from_slice(&c0.to_bytes());
+                proof.extend_from_slice(&c2.to_bytes());
+                t.absorb_ext3(&h, TAG_INNER_RD, &[c0, c2]);
+                t.challenge_ext3(&h)
+            });
         proof.extend_from_slice(&seg_val.to_bytes());
         t.absorb_ext3(&h, TAG_SEG_VAL, &[seg_val]);
+        proof.extend_from_slice(&mask_eval.to_bytes());
+        t.absorb_ext3(&h, TAG_ZK_MASK_EVAL, &[mask_eval]);
 
         let rho_w = &rho[6..6 + wv_total];
         let rho_b = rho[6 + wv_total];
-        if rho_b.is_zero() || rho_b == Ext3::ONE || !eq_spans_gf192(rho_w) {
+        // A zero challenge would make the mask's `P_k` vanish; resample (probability `2^-192`).
+        if rho_b.is_zero() || rho_b == Ext3::ONE || !eq_spans_gf192(rho_w) || rho.iter().any(|r| r.is_zero()) {
             continue;
         }
 
@@ -866,11 +933,20 @@ pub fn prove_solana_slab_batch(
         }
         t.absorb(&h, TAG_RS_S, &proof[s_start..]);
         let alpha_rs = t.challenge_nonzero_ext3(&h);
+        let zk_mu = t.challenge_nonzero_ext3(&h);
 
         // 6. Interleaved mask fold + Lockstep BaseFold sumcheck & Merkle commitments.
+        // Weight: ring switch on `M`, plus `mu * L` on the HVZK mask block.
         let mut w_rs = vec![Ext3::ZERO; 1usize << m];
         for y in 0..(1usize << (wv_total + 1)) {
             w_rs[y] = eval_phi(alpha_rs, eq_zhi[y]);
+        }
+        let mut mono = [Ext3::ZERO; ZK_MASK_MAX_COEFFS];
+        zk_mask_monomials(&rho, &mut mono);
+        for v in 0..mask_coeffs.len() {
+            for limb in 0..3 {
+                w_rs[mask_off + ((limb << 6) | v)] = zk_mu * zk_mask_limb_basis(limb) * mono[v];
+            }
         }
         let mut mask_claim = Ext3::ZERO;
         for (om, wr) in omega.iter().zip(&w_rs) {
@@ -1562,5 +1638,234 @@ impl SlbcBuilder {
             b.reads.iter().for_each(|r| read(&mut o, r));
         }
         o
+    }
+}
+
+#[cfg(test)]
+mod hvzk_tests {
+    //! GLM audit S-1: the inner sumcheck must not publish a deterministic functional of the witness.
+    use super::*;
+    use crate::field::quad_next_claim;
+    use crate::slab::{verify_crank_step, zk_mask_limb_basis, zk_mask_monomials, zk_mask_weight_mle};
+    use crate::wire::*;
+    use core::cell::RefCell;
+
+    /// One inner round as the prover saw it: unmasked `(f0, f2)`, published `(c0, c2)`, and the
+    /// first two entries of the weight and word tables before the fold.
+    #[derive(Clone, Copy)]
+    pub(super) struct RoundTrace {
+        pub f: [Ext3; 2],
+        pub c: [Ext3; 2],
+        pub w: [Ext3; 2],
+        pub m: [Ext3; 2],
+        pub r: Ext3,
+    }
+
+    std::thread_local! {
+        pub(super) static INNER_TRACE: RefCell<Vec<RoundTrace>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn take_trace() -> Vec<RoundTrace> {
+        INNER_TRACE.with(|tr| core::mem::take(&mut *tr.borrow_mut()))
+    }
+
+    /// Brute-force `g(x)` on any point (the polynomial as written, `x_i^2` included).
+    fn g_at(mask: &InnerMask, x: &[Ext3]) -> Ext3 {
+        let n = x.len();
+        let prod_except = |skip: Option<usize>| {
+            (0..n).filter(|&l| Some(l) != skip).fold(Ext3::ONE, |acc, l| acc * x[l])
+        };
+        let mut v = mask.a0 * prod_except(None);
+        for i in 0..n {
+            v ^= (mask.d[i] ^ (mask.c[i] * x[i] * x[i])) * prod_except(Some(i));
+        }
+        v
+    }
+
+    fn ext_rng(seed: u64) -> HostRng {
+        HostRng::from_seed(seed)
+    }
+
+    #[test]
+    fn masked_sumcheck_matches_brute_force_mask_polynomial() {
+        let n = 5;
+        let mut rng = ext_rng(0x5EED);
+        let w: Vec<Ext3> = (0..1 << n).map(|_| rng.next_ext3()).collect();
+        let m: Vec<Ext3> = (0..1 << n).map(|_| Ext3::from_bit(rng.next_u64() & 1 == 1)).collect();
+        let coeffs: Vec<Ext3> = (0..zk_mask_coeff_count(n)).map(|_| rng.next_ext3()).collect();
+        let mask = InnerMask::new(&coeffs, n);
+        let lambda = rng.next_ext3();
+
+        // `G` against the brute-force hypercube sum.
+        let mut g_sum = Ext3::ZERO;
+        for x in 0..1usize << n {
+            let pt: Vec<Ext3> = (0..n).map(|i| Ext3::from_bit((x >> i) & 1 == 1)).collect();
+            g_sum ^= g_at(&mask, &pt);
+        }
+        assert_eq!(mask.hypercube_sum(), g_sum);
+
+        let f_sum = w.iter().zip(&m).fold(Ext3::ZERO, |acc, (&a, &b)| acc ^ (a * b));
+        let mut claim = f_sum ^ (lambda * g_sum);
+        let challenges: Vec<Ext3> = (0..n).map(|_| rng.next_ext3()).collect();
+        let mut k = 0;
+        let (rho, seg, g_eval) = masked_inner_sumcheck(w.clone(), m.clone(), &mask, lambda, |c0, c2| {
+            let r = challenges[k];
+            k += 1;
+            claim = quad_next_claim(claim, c0, c2, r);
+            r
+        });
+        let _ = take_trace();
+        assert_eq!(rho, challenges);
+        assert_eq!(g_eval, g_at(&mask, &rho), "g(rho) from the round recurrence");
+        let mut mono = [Ext3::ZERO; ZK_MASK_MAX_COEFFS];
+        zk_mask_monomials(&rho, &mut mono);
+        let via_mono = coeffs.iter().zip(&mono).fold(Ext3::ZERO, |acc, (&c, &mv)| acc ^ (c * mv));
+        assert_eq!(g_eval, via_mono, "g(rho) as the committed-coefficient dot product");
+        let mut eq_rho = vec![Ext3::ZERO; 1 << n];
+        fill_eq_table(&rho, &mut eq_rho);
+        let w_rho = w.iter().zip(&eq_rho).fold(Ext3::ZERO, |acc, (&a, &e)| acc ^ (a * e));
+        assert_eq!(claim, (w_rho * seg) ^ (lambda * g_eval), "chain ends at W(rho) M(rho) + lambda g(rho)");
+    }
+
+    #[test]
+    fn mask_weight_mle_matches_dense_fold_and_limb_packing() {
+        let mut rng = ext_rng(0xFACE);
+        let n = 15;
+        let rho: Vec<Ext3> = (0..n).map(|_| rng.next_ext3()).collect();
+        let coeffs: Vec<Ext3> = (0..zk_mask_coeff_count(n)).map(|_| rng.next_ext3()).collect();
+        let mut mono = [Ext3::ZERO; ZK_MASK_MAX_COEFFS];
+        zk_mask_monomials(&rho, &mut mono);
+        let mut dense_w = vec![Ext3::ZERO; 256];
+        let mut packed = Ext3::ZERO;
+        for (v, c) in coeffs.iter().enumerate() {
+            for limb in 0..3 {
+                let s = (limb << 6) | v;
+                dense_w[s] = zk_mask_limb_basis(limb) * mono[v];
+                packed ^= Ext3::from_gf64(GF2_64(c.0[limb])) * dense_w[s];
+            }
+        }
+        let direct = coeffs.iter().zip(&mono).fold(Ext3::ZERO, |acc, (&c, &mv)| acc ^ (c * mv));
+        assert_eq!(packed, direct, "three GF(2^64) limbs against Y^limb weights rebuild the Ext3 dot");
+        let r8: Vec<Ext3> = (0..8).map(|_| rng.next_ext3()).collect();
+        let mut cur = dense_w;
+        for &r in &r8 {
+            cur = fold_ext3_vec(&cur, r);
+        }
+        assert_eq!(cur[0], zk_mask_weight_mle(&rho, &r8));
+    }
+
+    /// `w2 = w0 & w1` (public) plus a secret word `w3` that no row reads, as in the audit's toy.
+    fn secret_word_circuit() -> Vec<u8> {
+        let mut b = LeanWprgBuilder::new(2);
+        let w2 = b.alloc_word();
+        let _secret = b.alloc_word();
+        b.push_row(0, vec![(0, LeanShiftOp::Id)], 0, vec![(1, LeanShiftOp::Id)], 0, vec![(w2, LeanShiftOp::Id)]);
+        b.encode()
+    }
+
+    fn host_verify(vk_payload: &[u8], proof: &ProvedSlab) -> Result<(), u32> {
+        let vk = VkView::parse(vk_payload).expect("payload parses");
+        let p = &proof.proof_bytes;
+        let mut stage = vec![0u8; STAGE_PAYLOAD_OFF + p.len() + vk.wprg.scratch_tail_bytes()];
+        stage[0..8].copy_from_slice(STAGE_MAGIC);
+        stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&proof.vk_digest);
+        stage[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&proof.statements_root);
+        stage[STAGE_TIER] = proof.security_tier;
+        stage[STAGE_PHASE] = PHASE_FROZEN;
+        stage[STAGE_PROOF_LEN..STAGE_WRITTEN].copy_from_slice(&(p.len() as u32).to_le_bytes());
+        stage[STAGE_BATCH_COUNT..STAGE_RESERVED].copy_from_slice(&proof.batch_count.to_le_bytes());
+        stage[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + p.len()].copy_from_slice(p);
+        let mut n = 0;
+        while !verify_crank_step(&HostKeccak256, &vk, &mut stage, DEFAULT_ROW_CHUNK)? {
+            n += 1;
+            assert!(n < 20_000);
+        }
+        Ok(())
+    }
+
+    /// The audit's attack: from the last inner round, `c0 * W(rho', 0)^-1` is `M_data(rho')`, and a
+    /// 4-bit secret is read off by matching candidates. The test checks the attack against the
+    /// unmasked message (it works there, so the test has teeth) and against the published one.
+    #[test]
+    fn s1_last_inner_round_no_longer_reveals_the_data_half() {
+        let wprg = secret_word_circuit();
+        let (vk_payload, _) = encode_vk_payload(&wprg, &[], &[]);
+        let secret_word = 3usize;
+        let mut residuals = Vec::new();
+        for secret in [0u64, 5, 11, 15] {
+            for seed in [11u64, 12] {
+                let (a, b) = (0xF0F0_1234_5678_9ABCu64, 0x0FF0_FFFF_0000_1111u64);
+                let witness = [a, b, a & b, 0xDEAD_BEEF_0000_0000 | secret];
+                let _ = take_trace();
+                let proved = prove_solana_slab(&vk_payload, &witness, &[(2, a & b)], seed);
+                let trace = take_trace();
+                host_verify(&vk_payload, &proved).expect("masked proof verifies");
+
+                // The proof may have been retried; the last `inner_vars` rounds are the published ones.
+                let vk = VkView::parse(&vk_payload).unwrap();
+                let wv = vk.wprg.word_vars();
+                let n = 6 + wv + 1;
+                let rounds = &trace[trace.len() - n..];
+                let last = rounds[n - 1];
+                // Every round is masked.
+                for r in rounds {
+                    assert!(r.c[0] != r.f[0] && r.c[1] != r.f[1], "a published round equals its unmasked message");
+                }
+                // Ground truth: the folded data entry `M_data(rho')`.
+                let m_data = last.m[0];
+                assert_eq!(last.f[0], last.w[0] * m_data, "the unmasked c0 is exactly W * M_data (the leak)");
+                let estimate_unmasked = last.f[0] * last.w[0].inverse();
+                let estimate = last.c[0] * last.w[0].inverse();
+                assert_eq!(estimate_unmasked, m_data);
+                assert_ne!(estimate, m_data, "published c0 still yields M_data(rho')");
+
+                // Enumerate the 4-bit secret: candidates differ from the truth only in bits 0..3 of word 3.
+                // `M_data(rho')` is linear in the bits, so a candidate's value is the truth plus the
+                // difference bits weighted by `eq(rho_j, bit) * eq(rho_w, word)`; `rho'` is public.
+                let rho_vals: Vec<Ext3> = rounds.iter().map(|r| r.r).collect();
+                let word_eq = eq_at_index(&rho_vals[6..6 + wv], secret_word);
+                let mut matches_unmasked = Vec::new();
+                let mut matches_published = Vec::new();
+                for cand in 0..16u64 {
+                    let mut v = m_data;
+                    for bit in 0..4 {
+                        if ((cand ^ secret) >> bit) & 1 == 1 {
+                            v ^= eq_at_index(&rho_vals[..6], bit) * word_eq;
+                        }
+                    }
+                    if v == estimate_unmasked {
+                        matches_unmasked.push(cand);
+                    }
+                    if v == estimate {
+                        matches_published.push(cand);
+                    }
+                }
+                assert_eq!(matches_unmasked, vec![secret], "unmasked message recovers the secret");
+                assert!(matches_published.is_empty(), "published message matches candidate(s) {matches_published:?}");
+                residuals.push(last.c[0] ^ last.f[0]);
+            }
+        }
+        // The residual is fresh prover randomness: no two proofs share it.
+        let mut sorted: Vec<[u64; 3]> = residuals.iter().map(|r| r.0).collect();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), residuals.len());
+    }
+
+    #[test]
+    fn s5_shout_read_vks_are_not_reported_hvzk() {
+        let (plain, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
+        assert!(VkView::parse(&plain).unwrap().hvzk());
+        let (shout, _) = encode_vk_payload(&secret_word_circuit(), &[(0, 1)], &(0..16).collect::<Vec<u64>>());
+        assert!(!VkView::parse(&shout).unwrap().hvzk());
+    }
+
+    #[test]
+    fn masked_proofs_of_wv8_commit_in_the_m11_code() {
+        let p = BaseFoldParams::everyday80(8).unwrap();
+        assert_eq!(p.code_word_vars, 11);
+        let n = 6 + 8 + 1;
+        assert!(zk_mask_offset(11) + ZK_MASK_SLOTS <= (1 << 11) - (1 << p.pad_vars));
+        assert!(zk_mask_coeff_count(n) <= ZK_MASK_MAX_COEFFS);
     }
 }
