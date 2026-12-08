@@ -1,6 +1,6 @@
 //! The dead drop over the network: an immutable-epoch [`EpochBoardManager`] replica behind an
 //! HTTP/1.1 server (`dragon_dead_drop serve`) and an optional `dregg-onion` (`DRGHOR01` + `DRGCONV01`
-//! + `DRGSTMP1`) 3-hop anonymous conveyor gateway.
+//! + `DRGSTMP2`) 3-hop post-quantum anonymous conveyor gateway.
 //!
 //! | route | request body | response body |
 //! |---|---|---|
@@ -16,7 +16,7 @@
 //! ## Transport Anonymity & Reaction-Attack Closure
 //! Raw TCP reveals client IP, pickup timing, and retry behavior. Wrapping posts and pickups inside
 //! [`OnionDeadDropGateway`] routes requests through a 3-hop `DRGHOR01` HORNET conveyor with `R_2`
-//! Fisher-Yates shuffling + tamper cover-fill, `DRGSTMP1` relay-bound `288 B` blinded stamps,
+//! Fisher-Yates shuffling + tamper cover-fill, `DRGSTMP2` post-quantum ZK-Merkle relay-bound stamps,
 //! `SURB-AHDR` return onions, and [`FixedCadenceRetryPolicy`] so corrupting replicas gain `0` bits
 //! of timing or reaction signal.
 
@@ -40,11 +40,11 @@ use dregg_onion::conveyor::{
     LiveTcpConveyor, TcpConveyorClient,
 };
 use dregg_onion::hornet::{
-    generate_worker_keypair, BackwardPacket, ClientCircuit, Decaf448Point, HornetError, RelayNode,
-    SurbEnvelope, HOPS, SURB_ENVELOPE_LEN,
+    generate_worker_keypair, BackwardPacket, ClientCircuit, HornetError, RelayNode, SurbEnvelope,
+    WorkerPublicKey, HOPS, SURB_ENVELOPE_LEN,
 };
 use dregg_onion::stamps::{
-    BlindStamp, RelayStampVerifier, StampError, StampTier, BLIND_STAMP_WIRE_BYTES,
+    BlindStamp, RelayStampVerifier, StampError, StampTier, MAX_BLIND_STAMP_WIRE_BYTES,
 };
 use serde_json::{json, Value};
 
@@ -928,7 +928,7 @@ pub fn pickup_rlwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) ->
 }
 
 // ---------------------------------------------------------------------------------------------
-// dregg-onion (DRGHOR01 + DRGCONV01 + DRGSTMP1) Transport Wrapper & Fixed-Cadence Retry
+// dregg-onion (DRGHOR03 + DRGCONV01 + DRGSTMP2) Transport Wrapper & Fixed-Cadence Retry
 // ---------------------------------------------------------------------------------------------
 
 const ONION_OP_POST: u8 = 1;
@@ -991,22 +991,22 @@ impl FixedCadenceRetryPolicy {
     }
 }
 
-/// Live 3-hop `DRGHOR02` + `DRGCONV01` + `DRGSTMP1` anonymous conveyor gateway wrapping a dead-drop
-/// [`Replica`]. Each incoming cell is sealed end-to-end under the gateway's Decaf448 `worker_pk`
-/// (ephemeral Decaf448 DH + ChaCha20-Poly1305) carrying an embedded `380 B` `SURB-AHDR`, a
-/// relay-bound `288 B` `DRGSTMP1` Mode B stamp, and the dead-drop operation (`OP_POST`,
-/// `OP_PIR_DPF`, `OP_PIR_RLWE`), so exit relay `R_3` observes only uniform opaque sealed cells.
+/// Live 3-hop `DRGHOR03` + `DRGCONV01` + `DRGSTMP2` post-quantum anonymous conveyor gateway wrapping a dead-drop
+/// [`Replica`]. Each incoming cell is sealed end-to-end under the gateway's hybrid PQ `worker_pk`
+/// (`ML-KEM-768 + Decaf448` + `ChaCha20-Poly1305`) carrying an embedded `3,692 B` PQ `SURB-AHDR`,
+/// a length-prefixed relay-bound `DRGSTMP2` PQ-ZK Mode B stamp, and the dead-drop operation
+/// (`OP_POST`, `OP_PIR_DPF`, `OP_PIR_RLWE`), so exit relay `R_3` observes only uniform opaque cells.
 pub struct OnionDeadDropGateway {
     pub conveyor: LiveTcpConveyor,
     pub replica: Arc<Replica>,
     pub stamp_verifier: Arc<Mutex<RelayStampVerifier>>,
-    pub worker_pk: Decaf448Point,
+    pub worker_pk: WorkerPublicKey,
     pub class: CellClass,
 }
 
 impl OnionDeadDropGateway {
     /// Start a live 3-relay loopback TCP HORNET Conveyor fronting `replica` and enforcing
-    /// `DRGSTMP1` [`StampTier::StatelessDeadDropPir`] stamps through `stamp_verifier`.
+    /// `DRGSTMP2` [`StampTier::StatelessDeadDropPir`] stamps through `stamp_verifier`.
     pub fn start(
         relays: [RelayNode; HOPS],
         cohort_id: u32,
@@ -1022,8 +1022,8 @@ impl OnionDeadDropGateway {
         let rep = replica.clone();
         let verifier = Arc::new(Mutex::new(stamp_verifier));
         let ver_worker = verifier.clone();
-        let (worker_sk, worker_pk) = generate_worker_keypair();
-        let worker_pk_in_handler = worker_pk.clone();
+        let worker_kp = generate_worker_keypair();
+        let worker_pk = worker_kp.public.clone();
         let cover_return_pool =
             CoverReturnPool::provision(&relays, cohort_id, t_start, t_end, batch_size, class)?;
 
@@ -1037,7 +1037,7 @@ impl OnionDeadDropGateway {
             class,
             ConveyorConfig {
                 faults,
-                cover_format: CoverPayloadFormat::SealedDecaf448,
+                cover_format: CoverPayloadFormat::SealedPq,
                 ..Default::default()
             },
             move |tick_id, cells| {
@@ -1066,8 +1066,7 @@ impl OnionDeadDropGateway {
                 // return conveyor reveals 0 bits about the non-cover query count or operation type.
                 for cell in cells {
                     let Ok(Some(msg)) = unpack_sealed_e2e_cell(
-                        &worker_sk,
-                        &worker_pk_in_handler,
+                        &worker_kp,
                         tick_id,
                         cohort_id,
                         class,
@@ -1076,8 +1075,7 @@ impl OnionDeadDropGateway {
                         emit_cover(&mut replies);
                         continue;
                     };
-                    let hdr = SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES + 1;
-                    if msg.len() < hdr {
+                    if msg.len() < SURB_ENVELOPE_LEN + 4 + 1 {
                         emit_cover(&mut replies);
                         continue;
                     }
@@ -1085,10 +1083,24 @@ impl OnionDeadDropGateway {
                         emit_cover(&mut replies);
                         continue;
                     };
-                    let stamp_slice =
-                        &msg[SURB_ENVELOPE_LEN..SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES];
-                    let op = msg[SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES];
-                    let body = &msg[hdr..];
+                    let stamp_len = u32::from_le_bytes(
+                        msg[SURB_ENVELOPE_LEN..SURB_ENVELOPE_LEN + 4].try_into().unwrap(),
+                    ) as usize;
+                    let stamp_start = SURB_ENVELOPE_LEN + 4;
+                    let Some(stamp_end) = stamp_start.checked_add(stamp_len) else {
+                        emit_cover(&mut replies);
+                        continue;
+                    };
+                    if stamp_len > MAX_BLIND_STAMP_WIRE_BYTES || stamp_end + 1 > msg.len() {
+                        match seal_fixed_reply(surb, &[ONION_STATUS_MALFORMED]) {
+                            Some(bpkt) => replies.push(bpkt),
+                            None => emit_cover(&mut replies),
+                        }
+                        continue;
+                    }
+                    let stamp_slice = &msg[stamp_start..stamp_end];
+                    let op = msg[stamp_end];
+                    let body = &msg[stamp_end + 1..];
 
                     let stamp = match BlindStamp::from_bytes(stamp_slice) {
                         Ok(s) => s,
@@ -1197,7 +1209,7 @@ impl OnionDeadDropGateway {
 fn onion_roundtrip(
     client: &mut TcpConveyorClient,
     circuit: &ClientCircuit,
-    worker_pk: &Decaf448Point,
+    worker_pk: &WorkerPublicKey,
     tick_id: u64,
     class: CellClass,
     stamp: &BlindStamp,
@@ -1205,9 +1217,11 @@ fn onion_roundtrip(
     body: &[u8],
 ) -> Result<Vec<u8>, DropError> {
     let (surb, state) = circuit.build_surb_envelope(tick_id);
-    let mut msg = Vec::with_capacity(SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES + 1 + body.len());
+    let stamp_bytes = stamp.to_bytes();
+    let mut msg = Vec::with_capacity(SURB_ENVELOPE_LEN + 4 + stamp_bytes.len() + 1 + body.len());
     msg.extend_from_slice(&surb.to_bytes());
-    msg.extend_from_slice(&stamp.to_bytes());
+    msg.extend_from_slice(&(stamp_bytes.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&stamp_bytes);
     msg.push(op);
     msg.extend_from_slice(body);
 
@@ -1234,12 +1248,12 @@ fn onion_roundtrip(
     Err(DropError::Protocol("no authenticated SURB reply received on tick"))
 }
 
-/// Post a payload to a dead-drop replica anonymously through a 3-hop `DRGHOR02` HORNET Conveyor
-/// using end-to-end sealed encryption to `worker_pk` and a relay-bound `288 B` `DRGSTMP1` stamp.
+/// Post a payload to a dead-drop replica anonymously through a 3-hop `DRGHOR03` PQ HORNET Conveyor
+/// using end-to-end hybrid PQ sealed encryption to `worker_pk` and a relay-bound `DRGSTMP2` stamp.
 pub fn onion_post(
     client: &mut TcpConveyorClient,
     circuit: &ClientCircuit,
-    worker_pk: &Decaf448Point,
+    worker_pk: &WorkerPublicKey,
     tick_id: u64,
     class: CellClass,
     stamp: &BlindStamp,
@@ -1258,14 +1272,14 @@ pub fn onion_post(
     Receipt::from_bytes(&raw).ok_or(DropError::Protocol("bad receipt from onion post"))
 }
 
-/// Anonymous 2-server BGI16 DPF-XOR PIR pickup routed through two independent 3-hop `DRGHOR02`
-/// HORNET Conveyors with end-to-end sealed encryption, `DRGSTMP1` stamps, and
+/// Anonymous 2-server BGI16 DPF-XOR PIR pickup routed through two independent 3-hop `DRGHOR03` PQ
+/// HORNET Conveyors with hybrid PQ sealed encryption, `DRGSTMP2` stamps, and
 /// [`FixedCadenceRetryPolicy`] retry discipline.
 #[allow(clippy::too_many_arguments)]
 pub fn onion_pickup_dpf(
     clients: [&mut TcpConveyorClient; 2],
     circuits: [&ClientCircuit; 2],
-    worker_pks: [&Decaf448Point; 2],
+    worker_pks: [&WorkerPublicKey; 2],
     start_ticks: [u64; 2],
     class: CellClass,
     mut stamps_for_attempt: impl FnMut(usize) -> [BlindStamp; 2],
@@ -1316,13 +1330,13 @@ pub fn onion_pickup_dpf(
     })
 }
 
-/// Anonymous single-server `StreamReinsPIRe-PIR` pickup routed through a 3-hop `DRGHOR02` HORNET
-/// Conveyor with end-to-end sealed encryption, a `DRGSTMP1` stamp, and [`FixedCadenceRetryPolicy`].
+/// Anonymous single-server `StreamReinsPIRe-PIR` pickup routed through a 3-hop `DRGHOR03` PQ HORNET
+/// Conveyor with hybrid PQ sealed encryption, a `DRGSTMP2` stamp, and [`FixedCadenceRetryPolicy`].
 #[allow(clippy::too_many_arguments)]
 pub fn onion_pickup_rlwe(
     client: &mut TcpConveyorClient,
     circuit: &ClientCircuit,
-    worker_pk: &Decaf448Point,
+    worker_pk: &WorkerPublicKey,
     start_tick: u64,
     class: CellClass,
     mut stamp_for_attempt: impl FnMut(usize) -> BlindStamp,
@@ -1434,7 +1448,7 @@ mod tests {
     use super::*;
     use crate::dead_drop::os_rng;
     use dregg_onion::conveyor::CohortSize;
-    use dregg_onion::stamps::{BlindRsaMint, StampMsg, TierMintKeys};
+    use dregg_onion::stamps::{PqStampMint, StampMsg, TierMintKeys};
 
     fn spawn_replica(board: Board, rlwe_params: StreamParams) -> (SocketAddr, Arc<Replica>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1501,7 +1515,7 @@ mod tests {
 
     #[test]
     fn onion_routed_dead_drop_post_dpf_pickup_stamp_rejection_and_fixed_cadence_retry() {
-        let mint = BlindRsaMint::keygen_from_seed([0xABu8; 32]);
+        let mint = PqStampMint::keygen_from_seed([0xABu8; 32]);
         let pk = mint.public_key().clone();
         let stamp_epoch = 55u64;
 
@@ -1518,7 +1532,7 @@ mod tests {
 
         let relays0 = [RelayNode::new(101), RelayNode::new(102), RelayNode::new(103)];
         let relays1 = [RelayNode::new(201), RelayNode::new(202), RelayNode::new(203)];
-        let class = CellClass::Stream40KiB; // fits 4 KiB slot + 380 B SURB + 288 B stamp comfortably!
+        let class = CellClass::Stamped512KiB;
 
         let circuit0 = ClientCircuit::setup(&relays0, 1000, 1, 0, 1000).unwrap();
         let circuit1 = ClientCircuit::setup(&relays1, 2000, 2, 0, 1000).unwrap();
@@ -1559,7 +1573,7 @@ mod tests {
                 .to_compact()
         };
 
-        // 1. Wrong-relay DRGSTMP1 stamp MUST be rejected by gateway 1000!
+        // 1. Wrong-relay DRGSTMP2 stamp MUST be rejected by gateway 1000!
         let wrong_relay_stamp = issue(2000);
         assert!(matches!(
             onion_post(&mut cli0, &circuit0, &gw0.worker_pk, 1, class, &wrong_relay_stamp, b"unauthorized"),
@@ -1576,7 +1590,7 @@ mod tests {
         let r1 = onion_post(&mut cli1, &circuit1, &gw1.worker_pk, 2, class, &post_s1, &sealed).unwrap();
         assert_eq!(r0, r1);
 
-        // 3. Double-spending the exact same DRGSTMP1 stamp MUST be rejected!
+        // 3. Double-spending the exact same DRGSTMP2 stamp MUST be rejected!
         assert!(matches!(
             onion_post(&mut cli0, &circuit0, &gw0.worker_pk, 3, class, &post_s0, b"replay"),
             Err(DropError::Stamp(StampError::InvalidSignature))
@@ -1651,11 +1665,11 @@ mod tests {
         use std::sync::atomic::Ordering;
         use dregg_onion::conveyor::pack_sealed_e2e_cover_cell;
 
-        let mint = BlindRsaMint::keygen_from_seed([0xCDu8; 32]);
+        let mint = PqStampMint::keygen_from_seed([0xCDu8; 32]);
         let pk = mint.public_key().clone();
         let stamp_epoch = 77u64;
         let cohort_size = CohortSize::B32.as_usize();
-        let class = CellClass::Stream40KiB;
+        let class = CellClass::Stamped512KiB;
         let expected_bwd_wire = class.backward_wire_bytes();
         let expected_total_wire = 4 + cohort_size * (4 + expected_bwd_wire);
 
@@ -1672,6 +1686,22 @@ mod tests {
             .map(|_| ClientCircuit::setup(&relays, 3000, 9, 0, 1000).unwrap())
             .collect();
 
+        let issue = |rid: u32| -> BlindStamp {
+            mint.issue_blind_stamp(&StampMsg::random(
+                stamp_epoch,
+                rid,
+                StampTier::StatelessDeadDropPir,
+            ))
+            .unwrap()
+            .to_compact()
+        };
+        // Pre-mint the cohort's DRGSTMP2 stamp wallet before starting live conveyor TCP sockets
+        // (matching real clients drawing stamps from a pre-minted batch wallet).
+        let s_post = issue(3000);
+        let s_dpf = issue(3000);
+        let wrong_stamp = issue(9999);
+        let full_stamps: Vec<BlindStamp> = (0..cohort_size).map(|_| issue(3000)).collect();
+
         let gw = OnionDeadDropGateway::start(
             relays,
             9,
@@ -1686,16 +1716,6 @@ mod tests {
         )
         .unwrap();
 
-        let issue = |rid: u32| -> BlindStamp {
-            mint.issue_blind_stamp(&StampMsg::random(
-                stamp_epoch,
-                rid,
-                StampTier::StatelessDeadDropPir,
-            ))
-            .unwrap()
-            .to_compact()
-        };
-
         let worker_pk = gw.worker_pk.clone();
         let mk_onion_frame = |circuit: &ClientCircuit,
                               tick_id: u64,
@@ -1703,18 +1723,20 @@ mod tests {
                               op: u8,
                               body: &[u8]| {
             let (surb, state) = circuit.build_surb_envelope(tick_id);
+            let stamp_bytes = stamp.to_bytes();
             let mut msg =
-                Vec::with_capacity(SURB_ENVELOPE_LEN + BLIND_STAMP_WIRE_BYTES + 1 + body.len());
+                Vec::with_capacity(SURB_ENVELOPE_LEN + 4 + stamp_bytes.len() + 1 + body.len());
             msg.extend_from_slice(&surb.to_bytes());
-            msg.extend_from_slice(&stamp.to_bytes());
+            msg.extend_from_slice(&(stamp_bytes.len() as u32).to_le_bytes());
+            msg.extend_from_slice(&stamp_bytes);
             msg.push(op);
             msg.extend_from_slice(body);
             let cell =
                 pack_sealed_e2e_data_cell(&worker_pk, tick_id, circuit.cohort_id, class, &msg)
                     .unwrap();
-            // Exit relay R_3 sees only opaque sealed ciphertext (never SURB reply_key or stamp).
+            // Exit relay R_3 sees only opaque sealed ciphertext (never SURB reply_key or stamp nullifier).
             assert!(!cell.windows(32).any(|w| w == surb.reply_key.as_slice()));
-            assert!(!cell.windows(32).any(|w| w == stamp.nonce.as_slice()));
+            assert!(!cell.windows(32).any(|w| w == &stamp.nullifier[..32]));
             (circuit.build_forward(tick_id, &cell), state)
         };
 
@@ -1766,7 +1788,6 @@ mod tests {
         assert_uniform_batch("0 real queries (32 client cover cells)", &rep_cov, wire_cov);
 
         // 3. 1 real OP_POST query (+ 31 cover slots).
-        let s_post = issue(3000);
         let (f_post, st_post) = mk_onion_frame(&circuits[0], 3, &s_post, ONION_OP_POST, b"one-post");
         let (rep_one_post, wire_one_post) = cli.send_tick_measured(3, &[f_post]).unwrap();
         assert_uniform_batch("1 real OP_POST", &rep_one_post, wire_one_post);
@@ -1779,7 +1800,6 @@ mod tests {
         assert!(Receipt::from_bytes(&post_matches[0][1..]).is_some());
 
         // 4. 1 real OP_PIR_DPF query (+ 31 cover slots) — 4 KiB answer padded to identical wire size!
-        let s_dpf = issue(3000);
         let [k0, _k1] = dpf_gen(64, seed_receipt.slot, &mut rng).unwrap();
         let mut dpf_body = Vec::with_capacity(8 + k0.wire_bytes());
         dpf_body.extend_from_slice(&seed_receipt.epoch.to_le_bytes());
@@ -1796,7 +1816,6 @@ mod tests {
         assert_eq!(dpf_matches[0].len(), 1 + 32 + 4096);
 
         // 5. 1 rejected-stamp query (+ 31 cover slots) — error reply ALSO padded to identical wire size!
-        let wrong_stamp = issue(9999);
         let (f_rej, st_rej) = mk_onion_frame(&circuits[2], 5, &wrong_stamp, ONION_OP_POST, b"bad");
         let (rep_one_rej, wire_one_rej) = cli.send_tick_measured(5, &[f_rej]).unwrap();
         assert_uniform_batch("1 rejected-stamp query", &rep_one_rej, wire_one_rej);
@@ -1810,12 +1829,12 @@ mod tests {
         let mut full_frames = Vec::with_capacity(cohort_size);
         let mut full_states = Vec::with_capacity(cohort_size);
         for slot in 0..cohort_size {
-            let stmp = issue(3000);
+            let stmp = &full_stamps[slot];
             let (frame, state) = if slot % 2 == 0 {
                 mk_onion_frame(
                     &circuits[slot],
                     6,
-                    &stmp,
+                    stmp,
                     ONION_OP_POST,
                     format!("cohort-post-{slot}").as_bytes(),
                 )
@@ -1824,7 +1843,7 @@ mod tests {
                 let mut body = Vec::with_capacity(8 + k.wire_bytes());
                 body.extend_from_slice(&seed_receipt.epoch.to_le_bytes());
                 body.extend_from_slice(&k.to_bytes());
-                mk_onion_frame(&circuits[slot], 6, &stmp, ONION_OP_PIR_DPF, &body)
+                mk_onion_frame(&circuits[slot], 6, stmp, ONION_OP_PIR_DPF, &body)
             };
             full_frames.push(frame);
             full_states.push((slot, state));
@@ -1877,15 +1896,15 @@ mod tests {
     fn dead_drop_gateway_cannot_link_same_client_surbs_across_ticks() {
         use dregg_onion::hornet::{
             generate_worker_keypair, open_worker_payload_anonymous, seal_worker_payload_anonymous,
-            ALPHA_LEN, FS_WIRE_LEN,
+            FS_PREAUTH_TAG_LEN, FS_WIRE_LEN, MLKEM_CT_LEN,
         };
 
         let relays = [RelayNode::new(501), RelayNode::new(502), RelayNode::new(503)];
         let cohort_id = 77u32;
         let circuit = ClientCircuit::setup(&relays, 5000, cohort_id, 0, 1000).unwrap();
-        let (gw_sk, gw_pk) = generate_worker_keypair();
+        let gw_kp = generate_worker_keypair();
 
-        let mint = BlindRsaMint::keygen_from_seed([0x5Fu8; 32]);
+        let mint = PqStampMint::keygen_from_seed([0x5Fu8; 32]);
         let stamp_a = mint
             .issue_blind_stamp(&StampMsg::random(1, 5000, StampTier::StatelessDeadDropPir))
             .unwrap()
@@ -1900,52 +1919,40 @@ mod tests {
         let (surb_10, state_10) = circuit.build_surb_envelope(10);
         let (surb_11, state_11) = circuit.build_surb_envelope(11);
 
+        let sa_bytes = stamp_a.to_bytes();
         let mut msg_10 = Vec::new();
         msg_10.extend_from_slice(&surb_10.to_bytes());
-        msg_10.extend_from_slice(&stamp_a.to_bytes());
+        msg_10.extend_from_slice(&(sa_bytes.len() as u32).to_le_bytes());
+        msg_10.extend_from_slice(&sa_bytes);
         msg_10.push(ONION_OP_POST);
         msg_10.extend_from_slice(b"post-body");
 
+        let sb_bytes = stamp_b.to_bytes();
         let mut msg_11 = Vec::new();
         msg_11.extend_from_slice(&surb_11.to_bytes());
-        msg_11.extend_from_slice(&stamp_b.to_bytes());
+        msg_11.extend_from_slice(&(sb_bytes.len() as u32).to_le_bytes());
+        msg_11.extend_from_slice(&sb_bytes);
         msg_11.push(ONION_OP_PIR_DPF);
         msg_11.extend_from_slice(b"fetch-body");
 
-        let sealed_10 = seal_worker_payload_anonymous(&gw_pk, 10, cohort_id, &msg_10).unwrap();
-        let sealed_11 = seal_worker_payload_anonymous(&gw_pk, 11, cohort_id, &msg_11).unwrap();
+        let sealed_10 = seal_worker_payload_anonymous(&gw_kp.public, 10, cohort_id, &msg_10).unwrap();
+        let sealed_11 = seal_worker_payload_anonymous(&gw_kp.public, 11, cohort_id, &msg_11).unwrap();
 
         // Gateway decrypts both payloads and extracts both SurbEnvelopes.
-        let opened_10 = open_worker_payload_anonymous(&gw_sk, &gw_pk, 10, cohort_id, &sealed_10).unwrap();
-        let opened_11 = open_worker_payload_anonymous(&gw_sk, &gw_pk, 11, cohort_id, &sealed_11).unwrap();
+        let opened_10 = open_worker_payload_anonymous(&gw_kp, 10, cohort_id, &sealed_10).unwrap();
+        let opened_11 = open_worker_payload_anonymous(&gw_kp, 11, cohort_id, &sealed_11).unwrap();
         let gw_surb_10 = SurbEnvelope::from_bytes(&opened_10[..SURB_ENVELOPE_LEN]).unwrap();
         let gw_surb_11 = SurbEnvelope::from_bytes(&opened_11[..SURB_ENVELOPE_LEN]).unwrap();
 
-        // Gateway sees distinct ephemeral Decaf448 points, distinct ciphertexts, and attempting
-        // the legacy public XOF unmask over `(dir=1, tick_id, cohort_id, iv_2)` yields zero match!
-        assert_ne!(&gw_surb_10.ahdr_bwd[..ALPHA_LEN], &gw_surb_11.ahdr_bwd[..ALPHA_LEN]);
+        // Gateway sees distinct ephemeral ML-KEM-768 ciphertexts, distinct preauth tags, and zero linkable prefix.
+        assert_ne!(
+            &gw_surb_10.ahdr_bwd[FS_PREAUTH_TAG_LEN..FS_PREAUTH_TAG_LEN + MLKEM_CT_LEN],
+            &gw_surb_11.ahdr_bwd[FS_PREAUTH_TAG_LEN..FS_PREAUTH_TAG_LEN + MLKEM_CT_LEN]
+        );
         assert_ne!(&gw_surb_10.ahdr_bwd[..FS_WIRE_LEN], &gw_surb_11.ahdr_bwd[..FS_WIRE_LEN]);
         assert_ne!(gw_surb_10.iv_2, gw_surb_11.iv_2);
         assert_ne!(gw_surb_10.reply_key, gw_surb_11.reply_key);
 
-        let legacy_unmask = |s: &SurbEnvelope, tick: u64| {
-            let mut h = blake3::Hasher::new();
-            h.update(b"DRGHOR02/FS_WIRE_MASK/v1");
-            h.update(&[1u8]);
-            h.update(&tick.to_le_bytes());
-            h.update(&cohort_id.to_le_bytes());
-            h.update(&s.iv_2);
-            let mut m = vec![0u8; FS_WIRE_LEN];
-            h.finalize_xof().fill(&mut m);
-            s.ahdr_bwd[..FS_WIRE_LEN]
-                .iter()
-                .zip(m)
-                .map(|(&a, b)| a ^ b)
-                .collect::<Vec<u8>>()
-        };
-        let u10 = legacy_unmask(&gw_surb_10, 10);
-        let u11 = legacy_unmask(&gw_surb_11, 11);
-        assert_ne!(u10[..8], u11[..8]);
         assert!(!gw_surb_10.ahdr_bwd.windows(16).any(|w| w == &circuit.fs_bwd[2][..16]));
         assert!(!gw_surb_11.ahdr_bwd.windows(16).any(|w| w == &circuit.fs_bwd[2][..16]));
 

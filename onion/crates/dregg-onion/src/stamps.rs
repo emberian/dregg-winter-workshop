@@ -1,86 +1,137 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! `DRGSTMP1`: Relay-bound blinded `$DREGG` bandwidth micro-stamps.
+//! `DRGSTMP2`: Post-quantum, ROS-immune, relay-bound unlinkable `$DREGG` bandwidth micro-stamps.
 //!
 //! ## Cryptographic Design
-//! - **ROS-Immune 1-Round Blind Signatures (RFC 9474 Chaumian Blind RSA-2048, `e = 65537`):**
-//!   Immune to concurrent ROS attacks that break naive 2-round blind Schnorr over elliptic curves.
-//!   Each stamp is `288 B` (`32 B` nonce + `256 B` signature) and verifies in pure zero-unsafe
-//!   CIOS Montgomery arithmetic (`17` squarings + `1` multiplication, zero heap allocations).
-//! - **Blind Relay-Binding (Zero Cross-Relay Double-Spend, Zero Inter-Relay Gossip, Zero Mint Leak):**
-//!   The client encodes the target `relay_id`, `epoch`, and `tier` inside the full-domain hash input
-//!   *before* blinding:
-//!   `"DRGSTMP1/BLIND_BANDWIDTH_STAMP/v1" || epoch_le8 || relay_id_le4 || tier_u8 || nonce_32`.
-//!   The mint signs under a distinct epoch key per tier and learns `0` bits about `relay_id`, `tier` or
-//!   `nonce`. Because blinding hides `tier` from the mint, the tier a stamp is worth is fixed by the KEY
-//!   that signed it, not by the `tier` byte the client chose: [`TierMintKeys`] holds one key per tier and
-//!   refuses a modulus shared between tiers, and the verifier checks each stamp only under the key of
-//!   the tier it is being spent as.
-//!   Each relay checks `msg.epoch == cur_epoch && msg.relay_id == self.id` and inserts `nonce` into its
-//!   local [`ExactNullifierTable`].
+//! - **Zero Classical Primitives (100% Post-Quantum, ROS-Immune):**
+//!   Replaces Blind RSA-2048 with a hash-based Merkle-anonymous credential backed by a
+//!   single-source Lean 4 `SlabCircuit` (`PanZk.Authmesh.OnionStampSlabEmit`, embedded as
+//!   [`ONION_STAMP_D16_SLBC`]) and NIST FIPS 204 `ML-DSA-44` batch-root signatures
+//!   (`qsag_cred::fips204_ntt`). Because blind issuance is a single non-interactive commitment
+//!   admission (`leaf = TurboSHAKE256("DRGSTMP2/LEAF/v1" || epoch || relay_tier || auth_ticks || secret)`)
+//!   with zero linear interactive blind rounds, concurrent issuance is unconditionally immune to
+//!   ROS / Wagner `k`-tree attacks.
+//! - **Blind Relay-Binding & Public Tier Pricing (Zero Cross-Relay Spend, Zero Mint Leak):**
+//!   The client commits `(epoch, relay_id, tier, auth_ticks, secret)` into `leaf` before sending
+//!   only the 50-byte `leaf` digest to the mint. The mint learns `0` bits about `relay_id`,
+//!   `secret`, or `nullifier`, admits `leaf` into its depth-16 (`65,536`-slot) `TurboSHAKE256`
+//!   batch Merkle tree for `(epoch, tier)`, and signs
+//!   `"DRGSTMP2/BATCH_ROOT/v1" || epoch || tier || authorized_ticks || batch_id || root` under
+//!   that tier's distinct FIPS 204 `ML-DSA-44` key in [`TierMintKeys`] (which refuses any public
+//!   key shared across tiers).
+//! - **Unlinkable Zero-Knowledge Spend (128-bit QROM Soundness):**
+//!   At spend time the client reveals only `(root, batch_id, root_sig, nullifier, zk_proof)` where
+//!   `nullifier = TurboSHAKE256("DRGSTMP2/NULLIF/v1" || epoch || relay_tier || auth_ticks || secret)`
+//!   and `zk_proof` is a `SlabCircuitProof` (`BinZkProfile::Standard128`, `ZkPcsMode::CosetBaseFold`)
+//!   proving that a hidden 256-bit `secret` and 16-level Merkle path open to `root` and derive
+//!   `nullifier` under the public `(epoch, relay_id, tier, auth_ticks)`. By the Lean theorems
+//!   `onionStamp_batch_sound`, `onionStamp_distinct_nullifiers_collision`, and
+//!   `onionStamp_cross_context_collision`, a stamp can be spent at most once, strictly at its
+//!   committed `(epoch, relay_id, tier, authorized_ticks)`.
 //! - **Two Spend Modes:**
-//!   - **Mode A ([`EpochPass`]):** Verified once during 1-RTT Sphinx circuit setup, authorizing up to
-//!     `authorized_ticks` sealed inside `FS_i` (`0` asymmetric ops on steady-state conveyor ticks).
-//!   - **Mode B ([`BlindStamp`]):** Stateless per-packet stamp attached inside an onion layer for
-//!     single-shot dead-drop PIR pickups or ad-hoc droplets.
+//!   - **Mode A ([`EpochPass`]):** Verified once during 1-RTT post-quantum setup, authorizing up
+//!     to `authorized_ticks = tier.max_authorized_ticks()` sealed inside `FS_i` (`0` asymmetric or
+//!     ZK ops on steady-state conveyor ticks).
+//!   - **Mode B ([`BlindStamp`]):** Stateless per-packet stamp (`auth_ticks = 0`) attached inside
+//!     an onion layer for single-shot dead-drop PIR pickups or ad-hoc droplets.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
 
-use num_bigint_dig::traits::ModInverse;
-use num_bigint_dig::BigUint;
-use rand::rngs::OsRng;
+use dsig_binfield::BinZkProfile;
+use dsig_field::keccak::{DIGEST_BYTES, turboshake256};
+use dsig_field::rng::XofRng;
+use dsig_slab::blinded_port::{digest50_pub_words, turboshake12_commit_trace};
+use dsig_slab::slab_circuit::{
+    LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
+};
+use dsig_slab::zk::ZkPcsMode;
+use qsag_cred::fips204_ntt::{
+    MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, ml_dsa_verify,
+};
 use rand::RngCore;
-use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-use rsa::RsaPrivateKey;
+use rand::rngs::OsRng;
 use zeroize::Zeroize;
 
-/// Canonical domain separation tag for `DRGSTMP1` Mode B full-domain hashing.
-pub const STAMP_DST: &[u8] = b"DRGSTMP1/BLIND_BANDWIDTH_STAMP/v1";
-/// Canonical domain separation tag for `DRGSTMP1` Mode A [`EpochPass`] full-domain hashing,
-/// binding `authorized_ticks` directly into the signed blind-RSA message.
-pub const EPOCH_PASS_DST: &[u8] = b"DRGSTMP1/EPOCH_PASS/v1";
-/// RSA modulus bit length (`2048` bits = `32` `u64` limbs).
-pub const RSA_BITS: usize = 2048;
-/// RSA modulus byte length (`256 B`).
-pub const RSA_MOD_BYTES: usize = RSA_BITS / 8;
-/// Number of `u64` limbs in a 2048-bit integer (`32`).
-pub const RSA_LIMBS: usize = RSA_BITS / 64;
-/// Fixed public exponent `e = 65537 = 2^16 + 1`.
-pub const RSA_PUBLIC_EXPONENT: u32 = 65537;
-/// Serialized length of [`StampMsg`]: `8 + 4 + 1 + 32 = 45 B`.
-pub const STAMP_MSG_BYTES: usize = 45;
-/// Compact wire length of a [`BlindStamp`]: `32 B` nonce + `256 B` RSA-2048 signature = `288 B`.
-pub const BLIND_STAMP_WIRE_BYTES: usize = 32 + RSA_MOD_BYTES;
-/// Self-describing [`StampEnvelope`] wire length: `45 B` msg + `256 B` sig = `301 B`.
-pub const STAMP_ENVELOPE_WIRE_BYTES: usize = STAMP_MSG_BYTES + RSA_MOD_BYTES;
-/// Wire length of an [`EpochPass`]: `301 B` envelope + `4 B` authorized_ticks = `305 B`.
-pub const EPOCH_PASS_WIRE_BYTES: usize = STAMP_ENVELOPE_WIRE_BYTES + 4;
-/// Default relay-enforced denomination ceiling for one Mode A [`EpochPass`] signature.
-///
-/// Each Mode A [`StampTier`] maps deterministically to a fixed denomination via
-/// [`StampTier::max_authorized_ticks`] and is signed under its own distinct RSA-2048 modulus in
-/// [`TierMintKeys`], so a client can never blind an arbitrary denomination against a cheaper key.
+/// Wire protocol magic for `DRGSTMP2` post-quantum ZK-Merkle stamps.
+pub const STAMP_WIRE_MAGIC: &[u8; 8] = b"DRGSTMP2";
+/// Lean-emitted `SLBC` descriptor for `PanZk.Authmesh.OnionStamp.onionStampSlabCircuit`
+/// (`depth = 16`, `6,234` words, `6,115` AND rows, `0` reads, `17` public words).
+pub const ONION_STAMP_D16_SLBC: &[u8] = include_bytes!("../descriptors/onion_stamp_d16.slbc");
+/// Pinned SHA-256 hex digest of [`ONION_STAMP_D16_SLBC`].
+pub const ONION_STAMP_SLBC_SHA256_HEX: &str =
+    "7caf7d88898b47b32f847c6fff5a192eb96e3c31e3cbf95227ad0c0f4375ba82";
+
+/// Depth of one mint batch Merkle tree (`2^16 = 65,536` stamps per batch).
+pub const STAMP_TREE_DEPTH: usize = 16;
+/// Maximum leaves admitted in one signed batch tree (`65,536`).
+pub const STAMP_BATCH_CAPACITY: usize = 1 << STAMP_TREE_DEPTH;
+
+/// NIST FIPS 204 `ML-DSA-44` public key length (`1,312 B`).
+pub const MLDSA44_PK_BYTES: usize = 1312;
+/// NIST FIPS 204 `ML-DSA-44` signature length (`2,420 B`).
+pub const MLDSA44_SIG_BYTES: usize = 2420;
+/// 400-bit `TurboSHAKE256` digest length (`50 B`, `> 128`-bit BHT quantum collision resistance).
+pub const DIGEST50_BYTES: usize = DIGEST_BYTES;
+/// Serialized length of [`StampContext`]: `8 + 4 + 1 = 13 B`.
+pub const STAMP_CONTEXT_BYTES: usize = 13;
+/// Fixed header size of a wire [`BlindStamp`] before its `SlabCircuitProof` bytes:
+/// `8 (magic) + 8 (batch_id) + 50 (root) + 2420 (ML-DSA-44 sig) + 50 (nullifier) + 4 (proof_len)`.
+pub const BLIND_STAMP_HEADER_BYTES: usize =
+    8 + 8 + DIGEST50_BYTES + MLDSA44_SIG_BYTES + DIGEST50_BYTES + 4;
+/// Hard DoS ceiling on serialized [`BlindStamp`] wire bytes (checked before parsing/verification).
+pub const MAX_BLIND_STAMP_WIRE_BYTES: usize = 448 * 1024;
+/// Hard DoS ceiling on serialized [`EpochPass`] wire bytes.
+pub const MAX_EPOCH_PASS_WIRE_BYTES: usize = MAX_BLIND_STAMP_WIRE_BYTES + STAMP_CONTEXT_BYTES + 4;
+
+/// Default relay-enforced denomination ceiling for one Mode A [`EpochPass`].
 pub const DEFAULT_MAX_EPOCH_PASS_TICKS: u32 = 4096;
 /// Fixed tick denomination of [`StampTier::ConveyorEpochPassShort`].
 pub const SHORT_EPOCH_PASS_TICKS: u32 = 64;
 /// Fixed tick denomination of [`StampTier::ConveyorEpochPassMedium`].
 pub const MEDIUM_EPOCH_PASS_TICKS: u32 = 512;
 
-/// Bandwidth stamp service tier bound into the blinded message.
-///
-/// Each tier is signed by a distinct epoch RSA-2048 key in [`TierMintKeys`] so blinding cannot
-/// escalate a cheaper tier into a higher-denomination epoch pass.
+/// Circuit domain tags matching `PanZk.Authmesh.OnionStampSlabEmit` byte-for-byte.
+const LEAF_TAG: &[u8] = b"DRGSTMP2/LEAF/v1";
+const NF_TAG: &[u8] = b"DRGSTMP2/NULLIF/v1";
+const NODE_TAG: &[u8] = b"DRGSTMP2/NODE/v1";
+const STAMP_DOMAIN: u8 = 0x1F;
+
+/// Mint batch-root signature message prefix and FIPS 204 context string.
+const BATCH_ROOT_DST: &[u8] = b"DRGSTMP2/BATCH_ROOT/v1";
+const MLDSA_CTX: &[u8] = b"DRGSTMP2/MLDSA44/v1";
+const ZK_CONTEXT_TAG: &[u8] = b"DRGSTMP2/ZK/v1";
+
+/// 128-bit QROM post-quantum soundness profile and polylogarithmic verifier PCS.
+const STAMP_ZK_PROFILE: BinZkProfile = BinZkProfile::Standard128;
+const STAMP_ZK_PCS_MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
+
+/// Circuit layout constants matching `PanZk.Authmesh.OnionStampSlabEmit`.
+const LF_C: usize = 14;
+const NF_C: usize = 340;
+const COMMIT_WORDS: usize = 326;
+const LEVELS_BASE: usize = 666;
+const LVL_W: usize = 348;
+const NUM_WORDS: usize = LEVELS_BASE + LVL_W * STAMP_TREE_DEPTH;
+const PUB_IO_LEN: usize = 17;
+
+/// 7-word representation of a 50-byte `TurboSHAKE256` digest (`6 * u64 + u16`).
+pub type StampDigestWords = [u64; 7];
+
+/// Bandwidth stamp service tier bound into the blinded commitment and signed under a distinct
+/// per-tier FIPS 204 `ML-DSA-44` epoch key in [`TierMintKeys`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum StampTier {
-    /// Mode A: full epoch pass (`4096` ticks) verified once during 1-RTT Sphinx setup.
+    /// Mode A: full epoch pass (`4096` ticks) verified once during 1-RTT PQ setup.
     ConveyorEpochPass = 1,
-    /// Mode B: stateless single-packet stamp for `dragon_dead_drop` PIR pickup or post.
+    /// Mode B: stateless single-packet stamp for dead-drop PIR pickup or post.
     StatelessDeadDropPir = 2,
     /// Mode B: stateless single-packet stamp for ad-hoc coded droplet transport.
     StatelessDroplet = 3,
-    /// Mode A: short epoch pass (`64` ticks), priced under its own distinct mint RSA key.
+    /// Mode A: short epoch pass (`64` ticks), priced under its own distinct mint key.
     ConveyorEpochPassShort = 4,
-    /// Mode A: medium epoch pass (`512` ticks), priced under its own distinct mint RSA key.
+    /// Mode A: medium epoch pass (`512` ticks), priced under its own distinct mint key.
     ConveyorEpochPassMedium = 5,
 }
 
@@ -110,31 +161,45 @@ impl StampTier {
         }
     }
 
+    /// Circuit `authTicks` public input (`0` for Mode B stateless tiers; denomination for Mode A).
+    pub const fn circuit_auth_ticks(self) -> u64 {
+        match self.max_authorized_ticks() {
+            Some(t) => t as u64,
+            None => 0,
+        }
+    }
+
     /// Returns `true` if this tier is a Mode A [`EpochPass`] denomination.
     pub const fn is_epoch_pass(self) -> bool {
         self.max_authorized_ticks().is_some()
     }
 }
 
-/// Errors produced by `DRGSTMP1` minting, unblinding, verification, or nullifier checking.
+/// Errors produced by `DRGSTMP2` minting, ZK proving, verification, or nullifier checking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StampError {
     InvalidWireLength { have: usize, want: usize },
+    InvalidWireFormat(&'static str),
     InvalidTier(u8),
-    NonCanonicalInteger,
     WrongEpoch { have: u64, want: u64 },
     WrongRelay { have: u32, want: u32 },
     WrongTier { have: u8, want: u8 },
     InvalidSignature,
+    InvalidProof,
     DoubleSpend,
     TickCapExceeded { requested: u32, authorized: u32 },
     NullifierTableFull,
+    BatchFull,
+    UnknownSlot,
     BadPublicKey(&'static str),
     /// The verifier holds no mint key for this tier, so no stamp of this tier can be accepted.
     NoMintKeyForTier(u8),
-    /// The same RSA modulus was offered for two tiers; blinding hides the tier from the mint, so a
-    /// shared key would let a stamp bought at one tier's price be spent as any other tier.
+    /// The same `ML-DSA-44` public key was offered for two tiers; blinding hides the leaf preimage
+    /// from the mint, so a shared key would let a stamp bought at one tier's price be spent as
+    /// another tier.
     MintKeySharedAcrossTiers { first: u8, second: u8 },
+    Descriptor(&'static str),
+    Circuit(SlabCircuitError),
 }
 
 impl fmt::Display for StampError {
@@ -145,205 +210,417 @@ impl fmt::Display for StampError {
 
 impl std::error::Error for StampError {}
 
-/// Pre-blinded relay-bound message:
-/// `"DRGSTMP1/BLIND_BANDWIDTH_STAMP/v1" || epoch_le8 || relay_id_le4 || tier_u8 || nonce_32`.
+// ============================================================================
+// Pinned Lean Circuit & Exact TurboSHAKE256 Helpers
+// ============================================================================
+
+fn stamp_circuit() -> Result<&'static LoadedSlabCircuit, StampError> {
+    static CIRCUIT: OnceLock<Result<LoadedSlabCircuit, StampError>> = OnceLock::new();
+    let res = CIRCUIT.get_or_init(|| {
+        let circuit = LoadedSlabCircuit::from_slbc_bytes(ONION_STAMP_D16_SLBC)
+            .map_err(StampError::Circuit)?;
+        if circuit.num_words() != NUM_WORDS {
+            return Err(StampError::Descriptor("onion stamp SLBC word count mismatch"));
+        }
+        if circuit.pub_io_len() != PUB_IO_LEN {
+            return Err(StampError::Descriptor("onion stamp SLBC pub_io count mismatch"));
+        }
+        Ok(circuit)
+    });
+    res.as_ref().map_err(Clone::clone)
+}
+
+#[inline]
+fn relay_tier_word(relay_id: u32, tier: u8) -> u64 {
+    (relay_id as u64) | ((tier as u64) << 32)
+}
+
+#[inline]
+fn secret_words(secret: &[u8; 32]) -> [u64; 4] {
+    core::array::from_fn(|j| u64::from_le_bytes(secret[8 * j..8 * j + 8].try_into().unwrap()))
+}
+
+#[inline]
+fn pub_words_to_digest50(w: &StampDigestWords) -> [u8; DIGEST50_BYTES] {
+    let mut out = [0u8; DIGEST50_BYTES];
+    for j in 0..6 {
+        out[8 * j..8 * j + 8].copy_from_slice(&w[j].to_le_bytes());
+    }
+    out[48..50].copy_from_slice(&(w[6] as u16).to_le_bytes());
+    out
+}
+
+fn tagged_preimage(tag: &[u8], words: &[u64]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(tag.len() + 8 * words.len());
+    msg.extend_from_slice(tag);
+    for w in words {
+        msg.extend_from_slice(&w.to_le_bytes());
+    }
+    msg
+}
+
+fn word_hash(tag: &[u8], words: &[u64]) -> StampDigestWords {
+    let mut out = [0u8; DIGEST50_BYTES];
+    turboshake256(&tagged_preimage(tag, words), STAMP_DOMAIN, &mut out);
+    digest50_pub_words(&out)
+}
+
+fn preimage_words(epoch: u64, relay_id: u32, tier: u8, auth_ticks: u64, secret: &[u8; 32]) -> [u64; 7] {
+    let s = secret_words(secret);
+    [epoch, relay_tier_word(relay_id, tier), auth_ticks, s[0], s[1], s[2], s[3]]
+}
+
+fn leaf_hash_words(epoch: u64, relay_id: u32, tier: u8, auth_ticks: u64, secret: &[u8; 32]) -> StampDigestWords {
+    word_hash(LEAF_TAG, &preimage_words(epoch, relay_id, tier, auth_ticks, secret))
+}
+
+fn nullifier_hash_words(epoch: u64, relay_id: u32, tier: u8, auth_ticks: u64, secret: &[u8; 32]) -> StampDigestWords {
+    word_hash(NF_TAG, &preimage_words(epoch, relay_id, tier, auth_ticks, secret))
+}
+
+fn node_hash(l: &StampDigestWords, r: &StampDigestWords) -> StampDigestWords {
+    let mut words = [0u64; 14];
+    words[..7].copy_from_slice(l);
+    words[7..].copy_from_slice(r);
+    word_hash(NODE_TAG, &words)
+}
+
+fn zero_nodes() -> &'static [StampDigestWords; STAMP_TREE_DEPTH + 1] {
+    static ZEROS: OnceLock<[StampDigestWords; STAMP_TREE_DEPTH + 1]> = OnceLock::new();
+    ZEROS.get_or_init(|| {
+        let mut z = [[0u64; 7]; STAMP_TREE_DEPTH + 1];
+        for d in 0..STAMP_TREE_DEPTH {
+            z[d + 1] = node_hash(&z[d], &z[d]);
+        }
+        z
+    })
+}
+
+fn batch_root_signing_msg(
+    epoch: u64,
+    tier: StampTier,
+    authorized_ticks: u32,
+    batch_id: u64,
+    root: &[u8; DIGEST50_BYTES],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BATCH_ROOT_DST.len() + 8 + 1 + 4 + 8 + DIGEST50_BYTES);
+    out.extend_from_slice(BATCH_ROOT_DST);
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.push(tier as u8);
+    out.extend_from_slice(&authorized_ticks.to_le_bytes());
+    out.extend_from_slice(&batch_id.to_le_bytes());
+    out.extend_from_slice(root);
+    out
+}
+
+fn zk_proof_context(batch_id: u64) -> [u8; 22] {
+    let mut out = [0u8; 22];
+    out[..14].copy_from_slice(ZK_CONTEXT_TAG);
+    out[14..22].copy_from_slice(&batch_id.to_le_bytes());
+    out
+}
+
+fn stamp_pub_io(
+    root: &[u8; DIGEST50_BYTES],
+    epoch: u64,
+    relay_id: u32,
+    tier: u8,
+    auth_ticks: u64,
+    nullifier: &[u8; DIGEST50_BYTES],
+) -> [u64; PUB_IO_LEN] {
+    let r = digest50_pub_words(root);
+    let nf = digest50_pub_words(nullifier);
+    let mut io = [0u64; PUB_IO_LEN];
+    io[0..7].copy_from_slice(&r);
+    io[7] = epoch;
+    io[8] = relay_tier_word(relay_id, tier);
+    io[9] = auth_ticks;
+    io[10..17].copy_from_slice(&nf);
+    io
+}
+
+fn put_commit(w: &mut [u64], base: usize, msg: &[u8], what: &'static str) -> Result<StampDigestWords, StampError> {
+    let trace = turboshake12_commit_trace(msg, STAMP_DOMAIN).ok_or(StampError::Descriptor(what))?;
+    w[base..base + COMMIT_WORDS].copy_from_slice(&trace);
+    Ok(core::array::from_fn(|k| if k < 6 { trace[300 + k] } else { trace[325] }))
+}
+
+// ============================================================================
+// Public Context, Private Client Secret, Wire Stamp & EpochPass
+// ============================================================================
+
+/// Public spend context (`13 B`): `(epoch, relay_id, tier)`. Never contains client secrets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StampMsg {
+pub struct StampContext {
     pub epoch: u64,
     pub relay_id: u32,
     pub tier: u8,
-    pub nonce: [u8; 32],
 }
 
-impl StampMsg {
-    /// Construct a fresh stamp message with an OS-random 256-bit nonce.
-    pub fn random(epoch: u64, relay_id: u32, tier: StampTier) -> Self {
-        let mut nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce);
-        Self {
-            epoch,
-            relay_id,
-            tier: tier as u8,
-            nonce,
-        }
-    }
-
-    /// Construct a stamp message with a caller-supplied 256-bit nonce.
-    pub fn with_nonce(epoch: u64, relay_id: u32, tier: StampTier, nonce: [u8; 32]) -> Self {
-        Self {
-            epoch,
-            relay_id,
-            tier: tier as u8,
-            nonce,
-        }
-    }
-
-    /// Canonical 45-byte wire encoding: `epoch_le8 || relay_id_le4 || tier_u8 || nonce_32`.
-    pub fn to_bytes(&self) -> [u8; STAMP_MSG_BYTES] {
-        let mut b = [0u8; STAMP_MSG_BYTES];
+impl StampContext {
+    pub fn to_bytes(&self) -> [u8; STAMP_CONTEXT_BYTES] {
+        let mut b = [0u8; STAMP_CONTEXT_BYTES];
         b[0..8].copy_from_slice(&self.epoch.to_le_bytes());
         b[8..12].copy_from_slice(&self.relay_id.to_le_bytes());
         b[12] = self.tier;
-        b[13..45].copy_from_slice(&self.nonce);
         b
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, StampError> {
-        if b.len() != STAMP_MSG_BYTES {
+        if b.len() != STAMP_CONTEXT_BYTES {
             return Err(StampError::InvalidWireLength {
                 have: b.len(),
-                want: STAMP_MSG_BYTES,
+                want: STAMP_CONTEXT_BYTES,
             });
         }
         let tier = b[12];
         let _ = StampTier::from_u8(tier)?;
-        let mut nonce = [0u8; 32];
-        nonce.copy_from_slice(&b[13..45]);
         Ok(Self {
-            epoch: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-            relay_id: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            epoch: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            relay_id: u32::from_le_bytes(b[8..12].try_into().unwrap()),
             tier,
-            nonce,
         })
-    }
-
-    /// Full-domain hash `BLAKE3_XOF(STAMP_DST || msg)` mapped into canonical odd `Z_N^*`
-    /// (`top bit = 0` so strictly `< N` for any 2048-bit RSA modulus whose top bit is `1`).
-    pub fn fdh_bytes_be(&self) -> [u8; RSA_MOD_BYTES] {
-        let mut h = blake3::Hasher::new();
-        h.update(STAMP_DST);
-        h.update(&self.to_bytes());
-        let mut out = [0u8; RSA_MOD_BYTES];
-        h.finalize_xof().fill(&mut out);
-        out[0] &= 0x7f;
-        out[RSA_MOD_BYTES - 1] |= 1;
-        out
-    }
-
-    /// Full-domain hash directly as 32 little-endian `u64` limbs for zero-alloc CIOS verification.
-    #[inline]
-    pub fn fdh_limbs(&self) -> [u64; RSA_LIMBS] {
-        bytes_be_to_limbs(&self.fdh_bytes_be())
-    }
-
-    /// Domain-separated full-domain hash for Mode A [`EpochPass`], binding `authorized_ticks`
-    /// directly inside the signed blind-RSA message:
-    /// `"DRGSTMP1/EPOCH_PASS/v1" || msg_bytes || authorized_ticks_le4`.
-    pub fn fdh_epoch_pass_bytes_be(&self, authorized_ticks: u32) -> [u8; RSA_MOD_BYTES] {
-        let mut h = blake3::Hasher::new();
-        h.update(EPOCH_PASS_DST);
-        h.update(&self.to_bytes());
-        h.update(&authorized_ticks.to_le_bytes());
-        let mut out = [0u8; RSA_MOD_BYTES];
-        h.finalize_xof().fill(&mut out);
-        out[0] &= 0x7f;
-        out[RSA_MOD_BYTES - 1] |= 1;
-        out
-    }
-
-    /// Mode A [`EpochPass`] full-domain hash directly as 32 little-endian `u64` limbs.
-    #[inline]
-    pub fn fdh_epoch_pass_limbs(&self, authorized_ticks: u32) -> [u64; RSA_LIMBS] {
-        bytes_be_to_limbs(&self.fdh_epoch_pass_bytes_be(authorized_ticks))
     }
 }
 
-/// Compact `288 B` wire stamp (`nonce[32] || sig_be[256]`) when `(epoch, relay_id, tier)` are fixed
-/// by the surrounding relay/session context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Client-side pre-issuance stamp parameters holding the private 256-bit `secret`.
+///
+/// The client never sends `secret` to the mint or any relay; only its blinded leaf digest enters
+/// the mint's batch tree, and only the derived `nullifier` + ZK proof are revealed on spend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StampMsg {
+    pub epoch: u64,
+    pub relay_id: u32,
+    pub tier: u8,
+    /// Private 256-bit client secret (zeroized on drop; never placed on the wire).
+    pub secret: [u8; 32],
+}
+
+impl Drop for StampMsg {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+impl StampMsg {
+    /// Construct a fresh stamp request with an OS-random 256-bit secret.
+    pub fn random(epoch: u64, relay_id: u32, tier: StampTier) -> Self {
+        let mut secret = [0u8; 32];
+        OsRng.fill_bytes(&mut secret);
+        Self {
+            epoch,
+            relay_id,
+            tier: tier as u8,
+            secret,
+        }
+    }
+
+    /// Construct a stamp request with a caller-supplied 256-bit secret.
+    pub fn with_secret(epoch: u64, relay_id: u32, tier: StampTier, secret: [u8; 32]) -> Self {
+        Self {
+            epoch,
+            relay_id,
+            tier: tier as u8,
+            secret,
+        }
+    }
+
+    /// Public `(epoch, relay_id, tier)` context without the private secret.
+    pub fn context(&self) -> StampContext {
+        StampContext {
+            epoch: self.epoch,
+            relay_id: self.relay_id,
+            tier: self.tier,
+        }
+    }
+
+    /// Compute the 50-byte blinded leaf digest committed to the mint.
+    pub fn leaf_digest(&self) -> Result<[u8; DIGEST50_BYTES], StampError> {
+        let tier = StampTier::from_u8(self.tier)?;
+        Ok(pub_words_to_digest50(&leaf_hash_words(
+            self.epoch,
+            self.relay_id,
+            self.tier,
+            tier.circuit_auth_ticks(),
+            &self.secret,
+        )))
+    }
+
+    /// Compute the deterministic 50-byte spend nullifier revealed to the target relay.
+    pub fn nullifier_digest(&self) -> Result<[u8; DIGEST50_BYTES], StampError> {
+        let tier = StampTier::from_u8(self.tier)?;
+        Ok(pub_words_to_digest50(&nullifier_hash_words(
+            self.epoch,
+            self.relay_id,
+            self.tier,
+            tier.circuit_auth_ticks(),
+            &self.secret,
+        )))
+    }
+}
+
+/// Client-side blinding state kept between submitting `leaf` to the mint and generating the spend
+/// ZK proof; zeroized on drop.
+#[derive(Clone)]
+pub struct BlindFactor {
+    secret: [u8; 32],
+    leaf: [u8; DIGEST50_BYTES],
+}
+
+impl Drop for BlindFactor {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        self.leaf.zeroize();
+    }
+}
+
+/// One level of a depth-16 Merkle authentication path (bottom level first): `(is_right, sibling)`.
+pub type MerklePathStep = (bool, StampDigestWords);
+
+/// Public batch membership witness returned by the mint for a closed/checkpointed batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchMembership {
+    pub epoch: u64,
+    pub tier: StampTier,
+    pub authorized_ticks: u32,
+    pub batch_id: u64,
+    pub slot: usize,
+    pub root: [u8; DIGEST50_BYTES],
+    pub root_sig: [u8; MLDSA44_SIG_BYTES],
+    pub path: [MerklePathStep; STAMP_TREE_DEPTH],
+}
+
+/// Unlinkable post-quantum wire stamp (`DRGSTMP2`): batch root signed under FIPS 204 `ML-DSA-44`,
+/// deterministic 50-byte `TurboSHAKE256` nullifier, and 128-bit QROM ZK `SlabCircuitProof`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlindStamp {
-    pub nonce: [u8; 32],
-    pub sig: [u8; RSA_MOD_BYTES],
+    pub batch_id: u64,
+    pub root: [u8; DIGEST50_BYTES],
+    pub root_sig: [u8; MLDSA44_SIG_BYTES],
+    pub nullifier: [u8; DIGEST50_BYTES],
+    pub zk_proof: SlabCircuitProof,
 }
 
 impl BlindStamp {
-    pub fn to_bytes(&self) -> [u8; BLIND_STAMP_WIRE_BYTES] {
-        let mut out = [0u8; BLIND_STAMP_WIRE_BYTES];
-        out[0..32].copy_from_slice(&self.nonce);
-        out[32..].copy_from_slice(&self.sig);
+    /// Canonical wire serialization:
+    /// `"DRGSTMP2" || batch_id_le8 || root_50 || root_sig_2420 || nullifier_50 || proof_len_le4 || proof_bytes`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let proof_bytes = self.zk_proof.to_bytes();
+        let mut out = Vec::with_capacity(BLIND_STAMP_HEADER_BYTES + proof_bytes.len());
+        out.extend_from_slice(STAMP_WIRE_MAGIC);
+        out.extend_from_slice(&self.batch_id.to_le_bytes());
+        out.extend_from_slice(&self.root);
+        out.extend_from_slice(&self.root_sig);
+        out.extend_from_slice(&self.nullifier);
+        out.extend_from_slice(&(proof_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&proof_bytes);
         out
     }
 
+    /// Strict canonical wire deserialization enforcing the DoS byte ceiling and exact framing.
     pub fn from_bytes(b: &[u8]) -> Result<Self, StampError> {
-        if b.len() != BLIND_STAMP_WIRE_BYTES {
+        if b.len() < BLIND_STAMP_HEADER_BYTES || b.len() > MAX_BLIND_STAMP_WIRE_BYTES {
             return Err(StampError::InvalidWireLength {
                 have: b.len(),
-                want: BLIND_STAMP_WIRE_BYTES,
+                want: BLIND_STAMP_HEADER_BYTES,
             });
         }
-        let mut nonce = [0u8; 32];
-        nonce.copy_from_slice(&b[0..32]);
-        let mut sig = [0u8; RSA_MOD_BYTES];
-        sig.copy_from_slice(&b[32..]);
-        Ok(Self { nonce, sig })
+        if &b[0..8] != STAMP_WIRE_MAGIC {
+            return Err(StampError::InvalidWireFormat("bad DRGSTMP2 magic"));
+        }
+        let batch_id = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let mut root = [0u8; DIGEST50_BYTES];
+        root.copy_from_slice(&b[16..66]);
+        let mut root_sig = [0u8; MLDSA44_SIG_BYTES];
+        root_sig.copy_from_slice(&b[66..66 + MLDSA44_SIG_BYTES]);
+        let nf_off = 66 + MLDSA44_SIG_BYTES;
+        let mut nullifier = [0u8; DIGEST50_BYTES];
+        nullifier.copy_from_slice(&b[nf_off..nf_off + DIGEST50_BYTES]);
+        let len_off = nf_off + DIGEST50_BYTES;
+        let proof_len = u32::from_le_bytes(b[len_off..len_off + 4].try_into().unwrap()) as usize;
+        if len_off + 4 + proof_len != b.len() {
+            return Err(StampError::InvalidWireFormat("proof length framing mismatch"));
+        }
+        let zk_proof = SlabCircuitProof::from_bytes(&b[len_off + 4..])
+            .ok_or(StampError::InvalidWireFormat("malformed SLP1 proof"))?;
+        Ok(Self {
+            batch_id,
+            root,
+            root_sig,
+            nullifier,
+            zk_proof,
+        })
+    }
+
+    /// Exact serialized byte length on the wire.
+    pub fn wire_len(&self) -> usize {
+        self.to_bytes().len()
     }
 }
 
-/// Self-describing stamp carrying both its relay-bound message and 256-byte RSA-2048 signature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Self-describing post-quantum stamp carrying its public [`StampContext`] and [`BlindStamp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StampEnvelope {
-    pub msg: StampMsg,
-    pub sig: [u8; RSA_MOD_BYTES],
+    pub ctx: StampContext,
+    pub stamp: BlindStamp,
 }
 
 impl StampEnvelope {
     pub fn to_compact(&self) -> BlindStamp {
-        BlindStamp {
-            nonce: self.msg.nonce,
-            sig: self.sig,
-        }
+        self.stamp.clone()
     }
 
-    pub fn to_bytes(&self) -> [u8; STAMP_ENVELOPE_WIRE_BYTES] {
-        let mut out = [0u8; STAMP_ENVELOPE_WIRE_BYTES];
-        out[..STAMP_MSG_BYTES].copy_from_slice(&self.msg.to_bytes());
-        out[STAMP_MSG_BYTES..].copy_from_slice(&self.sig);
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let stamp_bytes = self.stamp.to_bytes();
+        let mut out = Vec::with_capacity(STAMP_CONTEXT_BYTES + stamp_bytes.len());
+        out.extend_from_slice(&self.ctx.to_bytes());
+        out.extend_from_slice(&stamp_bytes);
         out
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, StampError> {
-        if b.len() != STAMP_ENVELOPE_WIRE_BYTES {
+        if b.len() < STAMP_CONTEXT_BYTES + BLIND_STAMP_HEADER_BYTES {
             return Err(StampError::InvalidWireLength {
                 have: b.len(),
-                want: STAMP_ENVELOPE_WIRE_BYTES,
+                want: STAMP_CONTEXT_BYTES + BLIND_STAMP_HEADER_BYTES,
             });
         }
-        let msg = StampMsg::from_bytes(&b[..STAMP_MSG_BYTES])?;
-        let mut sig = [0u8; RSA_MOD_BYTES];
-        sig.copy_from_slice(&b[STAMP_MSG_BYTES..]);
-        Ok(Self { msg, sig })
+        let ctx = StampContext::from_bytes(&b[..STAMP_CONTEXT_BYTES])?;
+        let stamp = BlindStamp::from_bytes(&b[STAMP_CONTEXT_BYTES..])?;
+        Ok(Self { ctx, stamp })
     }
 }
 
-/// Mode A Conveyor Epoch Pass: verified once at 1-RTT Sphinx setup to authorize `authorized_ticks`
-/// sealed into `FS_i` (`t_end - t_start <= authorized_ticks`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Mode A circuit-setup authorization pass (`DRGSTMP2` envelope + tier-bound `authorized_ticks`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochPass {
     pub envelope: StampEnvelope,
     pub authorized_ticks: u32,
 }
 
 impl EpochPass {
-    pub fn to_bytes(&self) -> [u8; EPOCH_PASS_WIRE_BYTES] {
-        let mut out = [0u8; EPOCH_PASS_WIRE_BYTES];
-        out[..STAMP_ENVELOPE_WIRE_BYTES].copy_from_slice(&self.envelope.to_bytes());
-        out[STAMP_ENVELOPE_WIRE_BYTES..].copy_from_slice(&self.authorized_ticks.to_le_bytes());
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let env_bytes = self.envelope.to_bytes();
+        let mut out = Vec::with_capacity(4 + env_bytes.len());
+        out.extend_from_slice(&self.authorized_ticks.to_le_bytes());
+        out.extend_from_slice(&env_bytes);
         out
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, StampError> {
-        if b.len() != EPOCH_PASS_WIRE_BYTES {
+        if b.len() < 4 + STAMP_CONTEXT_BYTES + BLIND_STAMP_HEADER_BYTES
+            || b.len() > MAX_EPOCH_PASS_WIRE_BYTES
+        {
             return Err(StampError::InvalidWireLength {
                 have: b.len(),
-                want: EPOCH_PASS_WIRE_BYTES,
+                want: 4 + STAMP_CONTEXT_BYTES + BLIND_STAMP_HEADER_BYTES,
             });
         }
-        let envelope = StampEnvelope::from_bytes(&b[..STAMP_ENVELOPE_WIRE_BYTES])?;
-        let t = &b[STAMP_ENVELOPE_WIRE_BYTES..];
-        let authorized_ticks = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
-        let tier = StampTier::from_u8(envelope.msg.tier)?;
+        let authorized_ticks = u32::from_le_bytes(b[0..4].try_into().unwrap());
+        let envelope = StampEnvelope::from_bytes(&b[4..])?;
+        let tier = StampTier::from_u8(envelope.ctx.tier)?;
         let expected_ticks = tier.max_authorized_ticks().ok_or(StampError::WrongTier {
-            have: envelope.msg.tier,
+            have: envelope.ctx.tier,
             want: StampTier::ConveyorEpochPass as u8,
         })?;
         if authorized_ticks != expected_ticks {
@@ -360,437 +637,335 @@ impl EpochPass {
 }
 
 // ============================================================================
-// Pure-Rust Zero-Unsafe CIOS Montgomery Arithmetic (2048-bit, 32 x u64 limbs)
+// Sparse Depth-16 Mint Batch Merkle Tree
 // ============================================================================
 
-/// Compute `-n0^{-1} mod 2^64` via Newton-Raphson lifting (requires odd `n0`).
-#[inline]
-const fn n0_inv_neg(n0: u64) -> u64 {
-    let mut inv = n0;
-    let mut i = 0;
-    while i < 6 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(n0.wrapping_mul(inv)));
-        i += 1;
-    }
-    inv.wrapping_neg()
+/// Sparse depth-16 `TurboSHAKE256` Merkle tree storing up to `65,536` blinded client leaves.
+#[derive(Clone, Debug)]
+struct StampBatchTree {
+    batch_id: u64,
+    next_slot: usize,
+    nodes: BTreeMap<(usize, usize), StampDigestWords>,
 }
 
-/// Convert a 256-byte big-endian unsigned integer into 32 little-endian `u64` limbs.
-#[inline]
-pub fn bytes_be_to_limbs(bytes: &[u8; RSA_MOD_BYTES]) -> [u64; RSA_LIMBS] {
-    let mut limbs = [0u64; RSA_LIMBS];
-    for i in 0..RSA_LIMBS {
-        let off = (RSA_LIMBS - 1 - i) * 8;
-        limbs[i] = u64::from_be_bytes([
-            bytes[off],
-            bytes[off + 1],
-            bytes[off + 2],
-            bytes[off + 3],
-            bytes[off + 4],
-            bytes[off + 5],
-            bytes[off + 6],
-            bytes[off + 7],
-        ]);
-    }
-    limbs
-}
-
-/// Convert 32 little-endian `u64` limbs into a 256-byte big-endian unsigned integer.
-#[inline]
-pub fn limbs_to_bytes_be(limbs: &[u64; RSA_LIMBS]) -> [u8; RSA_MOD_BYTES] {
-    let mut out = [0u8; RSA_MOD_BYTES];
-    for i in 0..RSA_LIMBS {
-        let off = (RSA_LIMBS - 1 - i) * 8;
-        out[off..off + 8].copy_from_slice(&limbs[i].to_be_bytes());
-    }
-    out
-}
-
-fn biguint_to_bytes_be(x: &BigUint) -> Result<[u8; RSA_MOD_BYTES], StampError> {
-    let raw = x.to_bytes_be();
-    if raw.len() > RSA_MOD_BYTES {
-        return Err(StampError::NonCanonicalInteger);
-    }
-    let mut out = [0u8; RSA_MOD_BYTES];
-    out[RSA_MOD_BYTES - raw.len()..].copy_from_slice(&raw);
-    Ok(out)
-}
-
-#[inline(always)]
-fn ge_limbs(a: &[u64; RSA_LIMBS], b: &[u64; RSA_LIMBS]) -> bool {
-    for i in (0..RSA_LIMBS).rev() {
-        if a[i] != b[i] {
-            return a[i] > b[i];
+impl StampBatchTree {
+    fn new(batch_id: u64) -> Self {
+        Self {
+            batch_id,
+            next_slot: 0,
+            nodes: BTreeMap::new(),
         }
     }
-    true
-}
 
-#[inline(always)]
-fn is_zero_limbs(a: &[u64; RSA_LIMBS]) -> bool {
-    let mut acc = 0u64;
-    for &w in a {
-        acc |= w;
+    fn get(&self, level: usize, idx: usize) -> StampDigestWords {
+        self.nodes
+            .get(&(level, idx))
+            .copied()
+            .unwrap_or_else(|| zero_nodes()[level])
     }
-    acc == 0
-}
 
-#[inline(always)]
-fn sub_assign_limbs(a: &mut [u64; RSA_LIMBS], b: &[u64; RSA_LIMBS]) {
-    let mut borrow = false;
-    for i in 0..RSA_LIMBS {
-        let (d1, b1) = a[i].overflowing_sub(b[i]);
-        let (d2, b2) = d1.overflowing_sub(borrow as u64);
-        a[i] = d2;
-        borrow = b1 | b2;
+    fn root_words(&self) -> StampDigestWords {
+        self.get(STAMP_TREE_DEPTH, 0)
     }
-}
 
-/// Single-limb multiply-add with single-`u64` carry: `(acc + a * b + carry) -> (lo, hi)`.
-/// Exact because `(2^64 - 1) + (2^64 - 1)^2 + (2^64 - 1) = 2^128 - 1`.
-#[inline(always)]
-fn mac_u64(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
-    let p = (acc as u128)
-        .wrapping_add((a as u128).wrapping_mul(b as u128))
-        .wrapping_add(carry as u128);
-    (p as u64, (p >> 64) as u64)
-}
+    fn root_bytes(&self) -> [u8; DIGEST50_BYTES] {
+        pub_words_to_digest50(&self.root_words())
+    }
 
-/// Exact CIOS Montgomery multiplication: returns `a * b * R^{-1} mod n` (`R = 2^{2048}`).
-#[inline(always)]
-fn mont_mul(
-    a: &[u64; RSA_LIMBS],
-    b: &[u64; RSA_LIMBS],
-    n: &[u64; RSA_LIMBS],
-    n0_prime: u64,
-) -> [u64; RSA_LIMBS] {
-    let mut t = [0u64; RSA_LIMBS];
-    let mut t_hi = 0u64;
-
-    for &ai in a {
-        let mut carry = 0u64;
-        for (tj, &bj) in t.iter_mut().zip(b.iter()) {
-            let (lo, hi) = mac_u64(*tj, ai, bj, carry);
-            *tj = lo;
-            carry = hi;
+    fn insert_leaf(&mut self, leaf: &[u8; DIGEST50_BYTES]) -> Result<usize, StampError> {
+        if self.next_slot >= STAMP_BATCH_CAPACITY {
+            return Err(StampError::BatchFull);
         }
-        let (sum, ov1) = t_hi.overflowing_add(carry);
-        t_hi = sum;
-        let t_hi2 = ov1 as u64;
-
-        let m = t[0].wrapping_mul(n0_prime);
-        let (_, mut c2) = mac_u64(t[0], m, n[0], 0);
-        for j in 1..RSA_LIMBS {
-            let (lo, hi) = mac_u64(t[j], m, n[j], c2);
-            t[j - 1] = lo;
-            c2 = hi;
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        let mut cur = digest50_pub_words(leaf);
+        let mut idx = slot;
+        self.nodes.insert((0, idx), cur);
+        for level in 0..STAMP_TREE_DEPTH {
+            let sib = self.get(level, idx ^ 1);
+            let parent = if (idx & 1) == 1 {
+                node_hash(&sib, &cur)
+            } else {
+                node_hash(&cur, &sib)
+            };
+            idx >>= 1;
+            self.nodes.insert((level + 1, idx), parent);
+            cur = parent;
         }
-        let (sum2, ov2) = t_hi.overflowing_add(c2);
-        t[RSA_LIMBS - 1] = sum2;
-        t_hi = t_hi2.wrapping_add(ov2 as u64);
+        Ok(slot)
     }
 
-    if t_hi != 0 || ge_limbs(&t, n) {
-        sub_assign_limbs(&mut t, n);
-    }
-    t
-}
-
-/// Montgomery reduction of a 4096-bit product `u < n * R` into `u * R^{-1} mod n`.
-#[inline(always)]
-fn mont_reduce_wide(
-    mut u: [u64; 2 * RSA_LIMBS],
-    n: &[u64; RSA_LIMBS],
-    n0_prime: u64,
-) -> [u64; RSA_LIMBS] {
-    let mut u_top = 0u64;
-    for i in 0..RSA_LIMBS {
-        let m = u[i].wrapping_mul(n0_prime);
-        let (_, mut c) = mac_u64(u[i], m, n[0], 0);
-        let row = &mut u[i + 1..i + RSA_LIMBS];
-        for (uj, &nj) in row.iter_mut().zip(&n[1..]) {
-            let (lo, hi) = mac_u64(*uj, m, nj, c);
-            *uj = lo;
-            c = hi;
+    fn path(&self, slot: usize) -> Result<[MerklePathStep; STAMP_TREE_DEPTH], StampError> {
+        if slot >= self.next_slot {
+            return Err(StampError::UnknownSlot);
         }
-        let (s, mut ov) = u[i + RSA_LIMBS].overflowing_add(c);
-        u[i + RSA_LIMBS] = s;
-        for w in &mut u[i + RSA_LIMBS + 1..] {
-            if !ov {
-                break;
-            }
-            let (s2, ov2) = w.overflowing_add(1);
-            *w = s2;
-            ov = ov2;
+        let mut out = [(false, [0u64; 7]); STAMP_TREE_DEPTH];
+        let mut idx = slot;
+        for (level, entry) in out.iter_mut().enumerate() {
+            let is_right = (idx & 1) == 1;
+            let sib = self.get(level, idx ^ 1);
+            *entry = (is_right, sib);
+            idx >>= 1;
         }
-        if ov {
-            u_top = u_top.wrapping_add(1);
-        }
+        Ok(out)
     }
-    let mut out = [0u64; RSA_LIMBS];
-    out.copy_from_slice(&u[RSA_LIMBS..]);
-    if u_top != 0 || ge_limbs(&out, n) {
-        sub_assign_limbs(&mut out, n);
-    }
-    out
-}
-
-/// Dedicated symmetric Montgomery squaring: returns `a^2 * R^{-1} mod n` (`496 + 32` mul vs `1024`).
-#[inline(always)]
-fn mont_sqr(a: &[u64; RSA_LIMBS], n: &[u64; RSA_LIMBS], n0_prime: u64) -> [u64; RSA_LIMBS] {
-    let mut u = [0u64; 2 * RSA_LIMBS];
-    // 1. Accumulate strictly upper-triangular cross terms a[i] * a[j] (j > i).
-    for i in 0..RSA_LIMBS - 1 {
-        let ai = a[i];
-        let mut carry = 0u64;
-        let dst = &mut u[2 * i + 1..i + RSA_LIMBS];
-        for (uj, &aj) in dst.iter_mut().zip(&a[i + 1..]) {
-            let (lo, hi) = mac_u64(*uj, ai, aj, carry);
-            *uj = lo;
-            carry = hi;
-        }
-        u[i + RSA_LIMBS] = carry;
-    }
-    // 2. Double all cross terms by shifting `u` left by 1 bit.
-    let mut bit = 0u64;
-    for w in &mut u {
-        let next_bit = *w >> 63;
-        *w = (*w << 1) | bit;
-        bit = next_bit;
-    }
-    // 3. Add diagonal squares a[i]^2 at limb positions 2*i and 2*i + 1.
-    let mut carry = 0u64;
-    for (pair, &ai) in u.chunks_exact_mut(2).zip(a.iter()) {
-        let sq = (ai as u128).wrapping_mul(ai as u128);
-        let (s0, c0) = pair[0].overflowing_add(sq as u64);
-        let (s1, c1) = s0.overflowing_add(carry);
-        pair[0] = s1;
-        let carry_mid = (c0 as u64).wrapping_add(c1 as u64);
-        let (h0, hc0) = pair[1].overflowing_add((sq >> 64) as u64);
-        let (h1, hc1) = h0.overflowing_add(carry_mid);
-        pair[1] = h1;
-        carry = (hc0 as u64).wrapping_add(hc1 as u64);
-    }
-    mont_reduce_wide(u, n, n0_prime)
-}
-
-/// Montgomery un-scaling: returns `x * R^{-1} mod n` in 1024 limb muls (half of `mont_mul(x, 1)`).
-#[inline(always)]
-fn mont_reduce(x: &[u64; RSA_LIMBS], n: &[u64; RSA_LIMBS], n0_prime: u64) -> [u64; RSA_LIMBS] {
-    let mut t = *x;
-    let mut t_hi = 0u64;
-    for _ in 0..RSA_LIMBS {
-        let m = t[0].wrapping_mul(n0_prime);
-        let (_, mut c) = mac_u64(t[0], m, n[0], 0);
-        for j in 1..RSA_LIMBS {
-            let (lo, hi) = mac_u64(t[j], m, n[j], c);
-            t[j - 1] = lo;
-            c = hi;
-        }
-        let (sum, ov) = t_hi.overflowing_add(c);
-        t[RSA_LIMBS - 1] = sum;
-        t_hi = ov as u64;
-    }
-    if t_hi != 0 || ge_limbs(&t, n) {
-        sub_assign_limbs(&mut t, n);
-    }
-    t
-}
-
-/// Compute `x^{65537} mod n` in pure-Rust Montgomery arithmetic (`16` symmetric squarings + `1` mul + reduce).
-#[inline]
-fn rsa_pow_65537_mont(
-    x: &[u64; RSA_LIMBS],
-    n: &[u64; RSA_LIMBS],
-    r2: &[u64; RSA_LIMBS],
-    n0_prime: u64,
-) -> [u64; RSA_LIMBS] {
-    let x_m = mont_mul(x, r2, n, n0_prime);
-    let mut acc = x_m;
-    for _ in 0..16 {
-        acc = mont_sqr(&acc, n, n0_prime);
-    }
-    acc = mont_mul(&acc, &x_m, n, n0_prime);
-    mont_reduce(&acc, n, n0_prime)
-}
-
-/// Compute `(a * b) mod n` in CIOS Montgomery arithmetic for canonical `a, b < n`.
-#[inline]
-fn mont_product_mod(
-    a: &[u64; RSA_LIMBS],
-    b: &[u64; RSA_LIMBS],
-    n: &[u64; RSA_LIMBS],
-    r2: &[u64; RSA_LIMBS],
-    n0_prime: u64,
-) -> [u64; RSA_LIMBS] {
-    let am = mont_mul(a, r2, n, n0_prime);
-    mont_mul(&am, b, n, n0_prime)
 }
 
 // ============================================================================
-// Blind RSA-2048 Public Key, Client Blinding State & Mint
+// Post-Quantum Mint Public Key, Mint Signer, and Client Blinding/Proving
 // ============================================================================
 
-/// Public verification key for a `DRGSTMP1` epoch mint (`e = 65537`, 2048-bit modulus).
-/// Holds precomputed CIOS Montgomery constants so relay verification allocates zero heap memory.
+/// Post-quantum FIPS 204 `ML-DSA-44` epoch mint public key (`1,312 B`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlindRsaPublicKey {
-    n_bytes: [u8; RSA_MOD_BYTES],
-    n: [u64; RSA_LIMBS],
-    r2: [u64; RSA_LIMBS],
-    n0_prime: u64,
+pub struct PqMintPublicKey {
+    pk_bytes: [u8; MLDSA44_PK_BYTES],
 }
 
-impl BlindRsaPublicKey {
-    /// Construct from a 256-byte big-endian RSA-2048 modulus (top bit set, odd).
-    pub fn from_modulus_be(n_bytes: [u8; RSA_MOD_BYTES]) -> Result<Self, StampError> {
-        if (n_bytes[0] & 0x80) == 0 {
-            return Err(StampError::BadPublicKey("RSA-2048 modulus must have MSB set"));
+impl PqMintPublicKey {
+    /// Parse a canonical `1,312 B` FIPS 204 `ML-DSA-44` public key.
+    pub fn from_bytes(bytes: [u8; MLDSA44_PK_BYTES]) -> Result<Self, StampError> {
+        if qsag_cred::fips204_ntt::pk_decode(&MlDsaLevel::MlDsa44.params(), &bytes).is_none() {
+            return Err(StampError::BadPublicKey("invalid ML-DSA-44 public key encoding"));
         }
-        if (n_bytes[RSA_MOD_BYTES - 1] & 1) == 0 {
-            return Err(StampError::BadPublicKey("RSA-2048 modulus must be odd"));
-        }
-        let n = bytes_be_to_limbs(&n_bytes);
-        let n_big = BigUint::from_bytes_be(&n_bytes);
-        let r2_big = (BigUint::from(1u32) << (2 * RSA_BITS)) % &n_big;
-        let r2_bytes = biguint_to_bytes_be(&r2_big)?;
-        let r2 = bytes_be_to_limbs(&r2_bytes);
-        let n0_prime = n0_inv_neg(n[0]);
-        Ok(Self {
-            n_bytes,
-            n,
-            r2,
-            n0_prime,
-        })
+        Ok(Self { pk_bytes: bytes })
     }
 
-    pub fn modulus_be(&self) -> &[u8; RSA_MOD_BYTES] {
-        &self.n_bytes
+    pub fn as_bytes(&self) -> &[u8; MLDSA44_PK_BYTES] {
+        &self.pk_bytes
     }
 
-    fn blind_fdh_limbs(&self, m_limbs: &[u64; RSA_LIMBS]) -> ([u8; RSA_MOD_BYTES], BlindFactor) {
-        let n_big = BigUint::from_bytes_be(&self.n_bytes);
-        let mut r_bytes = [0u8; RSA_MOD_BYTES];
-        let (mut r_limbs, r_inv_limbs) = loop {
-            OsRng.fill_bytes(&mut r_bytes);
-            r_bytes[0] &= 0x7f;
-            r_bytes[RSA_MOD_BYTES - 1] |= 1;
-            let cand = BigUint::from_bytes_be(&r_bytes);
-            if cand > BigUint::from(1u32) && cand < n_big {
-                if let Some(inv) = cand.mod_inverse(&n_big) {
-                    if let Some(inv_u) = inv.to_biguint() {
-                        if let Ok(inv_bytes) = biguint_to_bytes_be(&inv_u) {
-                            break (bytes_be_to_limbs(&r_bytes), bytes_be_to_limbs(&inv_bytes));
-                        }
-                    }
-                }
-            }
-        };
-        r_bytes.zeroize();
-        let r_e = rsa_pow_65537_mont(&r_limbs, &self.n, &self.r2, self.n0_prime);
-        r_limbs.zeroize();
-        let m_blind = mont_product_mod(m_limbs, &r_e, &self.n, &self.r2, self.n0_prime);
-        (limbs_to_bytes_be(&m_blind), BlindFactor { r_inv: r_inv_limbs })
+    /// Client Step 1 (1-round, ROS-immune): blind `msg` into a 50-byte `TurboSHAKE256` leaf
+    /// commitment sent to the mint. The mint learns `0` bits about `relay_id`, `secret`, or
+    /// `nullifier`.
+    pub fn client_blind(&self, msg: &StampMsg) -> Result<([u8; DIGEST50_BYTES], BlindFactor), StampError> {
+        let leaf = msg.leaf_digest()?;
+        Ok((
+            leaf,
+            BlindFactor {
+                secret: msg.secret,
+                leaf,
+            },
+        ))
     }
 
-    #[inline]
-    fn verify_fdh_limbs(&self, expected: &[u64; RSA_LIMBS], sig_be: &[u8; RSA_MOD_BYTES]) -> bool {
-        let sig_limbs = bytes_be_to_limbs(sig_be);
-        if is_zero_limbs(&sig_limbs) || ge_limbs(&sig_limbs, &self.n) {
-            return false;
-        }
-        let recovered = rsa_pow_65537_mont(&sig_limbs, &self.n, &self.r2, self.n0_prime);
-        // Constant-time limb comparison.
-        let mut diff = 0u64;
-        for i in 0..RSA_LIMBS {
-            diff |= recovered[i] ^ expected[i];
-        }
-        diff == 0
-    }
-
-    /// Blind `msg` for minting: returns `(blinded_msg_be, BlindFactor)`.
-    /// The mint observes only `blinded_msg_be`, which is uniformly random in `Z_N^*` and reveals
-    /// `0` bits about `msg.relay_id`, `msg.epoch`, `msg.tier`, or `msg.nonce`.
-    pub fn client_blind(&self, msg: &StampMsg) -> ([u8; RSA_MOD_BYTES], BlindFactor) {
-        self.blind_fdh_limbs(&msg.fdh_limbs())
-    }
-
-    /// Blind a Mode A [`EpochPass`] message, deriving `authorized_ticks` deterministically from
-    /// `msg.tier`'s [`StampTier::max_authorized_ticks`] so the client cannot choose an arbitrary
-    /// denomination under this tier's mint key.
+    /// Client Step 1 for Mode A [`EpochPass`]: validates `msg.tier` is an epoch-pass tier and
+    /// produces its blinded 50-byte leaf commitment.
     pub fn client_blind_epoch_pass(
         &self,
         msg: &StampMsg,
-    ) -> Result<([u8; RSA_MOD_BYTES], BlindFactor), StampError> {
+    ) -> Result<([u8; DIGEST50_BYTES], BlindFactor), StampError> {
         let tier = StampTier::from_u8(msg.tier)?;
-        let authorized_ticks = tier.max_authorized_ticks().ok_or(StampError::WrongTier {
-            have: msg.tier,
-            want: StampTier::ConveyorEpochPass as u8,
-        })?;
-        Ok(self.blind_fdh_limbs(&msg.fdh_epoch_pass_limbs(authorized_ticks)))
+        if !tier.is_epoch_pass() {
+            return Err(StampError::WrongTier {
+                have: msg.tier,
+                want: StampTier::ConveyorEpochPass as u8,
+            });
+        }
+        self.client_blind(msg)
     }
 
-    /// Unblind the mint's blind signature `s_blind` and verify the resulting stamp before returning.
-    pub fn client_unblind(
+    /// Client Step 2: given a mint-signed [`BatchMembership`] proving `factor.leaf` was admitted
+    /// into `membership.root`, generate the unlinkable zero-knowledge [`StampEnvelope`].
+    pub fn client_prove_stamp(
         &self,
         msg: &StampMsg,
-        s_blind_be: &[u8; RSA_MOD_BYTES],
         factor: &BlindFactor,
+        membership: &BatchMembership,
     ) -> Result<StampEnvelope, StampError> {
-        let s_blind = bytes_be_to_limbs(s_blind_be);
-        if is_zero_limbs(&s_blind) || ge_limbs(&s_blind, &self.n) {
-            return Err(StampError::NonCanonicalInteger);
+        let tier = StampTier::from_u8(msg.tier)?;
+        if tier.is_epoch_pass() {
+            return Err(StampError::WrongTier {
+                have: msg.tier,
+                want: StampTier::StatelessDeadDropPir as u8,
+            });
         }
-        let sig_limbs = mont_product_mod(&s_blind, &factor.r_inv, &self.n, &self.r2, self.n0_prime);
-        let sig = limbs_to_bytes_be(&sig_limbs);
-        if !self.verify_signature(msg, &sig) {
-            return Err(StampError::InvalidSignature);
+        if membership.epoch != msg.epoch {
+            return Err(StampError::WrongEpoch {
+                have: membership.epoch,
+                want: msg.epoch,
+            });
         }
-        Ok(StampEnvelope { msg: *msg, sig })
+        if membership.tier != tier {
+            return Err(StampError::WrongTier {
+                have: membership.tier as u8,
+                want: msg.tier,
+            });
+        }
+        if membership.authorized_ticks != 0 {
+            return Err(StampError::TickCapExceeded {
+                requested: membership.authorized_ticks,
+                authorized: 0,
+            });
+        }
+        let stamp = self.prove_inner(msg, factor, membership, 0)?;
+        let env = StampEnvelope {
+            ctx: msg.context(),
+            stamp,
+        };
+        if !self.verify_stamp(&env.ctx, &env.stamp) {
+            return Err(StampError::InvalidProof);
+        }
+        Ok(env)
     }
 
-    /// Unblind and verify a Mode A [`EpochPass`], deriving `authorized_ticks` deterministically
-    /// from `msg.tier`'s [`StampTier::max_authorized_ticks`].
-    pub fn client_unblind_epoch_pass(
+    /// Client Step 2 for Mode A [`EpochPass`]: generate an unlinkable zero-knowledge [`EpochPass`]
+    /// bound to `tier.max_authorized_ticks()`.
+    pub fn client_prove_epoch_pass(
         &self,
         msg: &StampMsg,
-        s_blind_be: &[u8; RSA_MOD_BYTES],
         factor: &BlindFactor,
+        membership: &BatchMembership,
     ) -> Result<EpochPass, StampError> {
         let tier = StampTier::from_u8(msg.tier)?;
         let authorized_ticks = tier.max_authorized_ticks().ok_or(StampError::WrongTier {
             have: msg.tier,
             want: StampTier::ConveyorEpochPass as u8,
         })?;
-        let s_blind = bytes_be_to_limbs(s_blind_be);
-        if is_zero_limbs(&s_blind) || ge_limbs(&s_blind, &self.n) {
-            return Err(StampError::NonCanonicalInteger);
+        if membership.epoch != msg.epoch {
+            return Err(StampError::WrongEpoch {
+                have: membership.epoch,
+                want: msg.epoch,
+            });
         }
-        let sig_limbs = mont_product_mod(&s_blind, &factor.r_inv, &self.n, &self.r2, self.n0_prime);
-        let sig = limbs_to_bytes_be(&sig_limbs);
+        if membership.tier != tier {
+            return Err(StampError::WrongTier {
+                have: membership.tier as u8,
+                want: msg.tier,
+            });
+        }
+        if membership.authorized_ticks != authorized_ticks {
+            return Err(StampError::TickCapExceeded {
+                requested: membership.authorized_ticks,
+                authorized: authorized_ticks,
+            });
+        }
+        let stamp = self.prove_inner(msg, factor, membership, authorized_ticks)?;
         let pass = EpochPass {
-            envelope: StampEnvelope { msg: *msg, sig },
+            envelope: StampEnvelope {
+                ctx: msg.context(),
+                stamp,
+            },
             authorized_ticks,
         };
-        if !self.verify_epoch_pass_signature(&pass) {
-            return Err(StampError::InvalidSignature);
+        if !self.verify_epoch_pass(&pass) {
+            return Err(StampError::InvalidProof);
         }
         Ok(pass)
     }
 
-    /// Pure-Rust zero-unsafe CIOS Montgomery RSA-2048 verification (`sig^{65537} mod N == FDH(msg)`).
-    /// Rejects non-canonical signatures (`sig == 0 || sig >= N`).
-    #[inline]
-    pub fn verify_signature(&self, msg: &StampMsg, sig_be: &[u8; RSA_MOD_BYTES]) -> bool {
-        self.verify_fdh_limbs(&msg.fdh_limbs(), sig_be)
+    fn prove_inner(
+        &self,
+        msg: &StampMsg,
+        factor: &BlindFactor,
+        membership: &BatchMembership,
+        authorized_ticks: u32,
+    ) -> Result<BlindStamp, StampError> {
+        let tier = StampTier::from_u8(msg.tier)?;
+        // Verify mint's ML-DSA-44 batch root signature before paying for ZK proof generation.
+        let sign_msg = batch_root_signing_msg(
+            membership.epoch,
+            tier,
+            authorized_ticks,
+            membership.batch_id,
+            &membership.root,
+        );
+        if !ml_dsa_verify(
+            MlDsaLevel::MlDsa44,
+            &self.pk_bytes,
+            &sign_msg,
+            MLDSA_CTX,
+            &membership.root_sig,
+        ) {
+            return Err(StampError::InvalidSignature);
+        }
+
+        let auth_ticks_u64 = authorized_ticks as u64;
+        let pre = preimage_words(msg.epoch, msg.relay_id, msg.tier, auth_ticks_u64, &factor.secret);
+        let root_words = digest50_pub_words(&membership.root);
+
+        let mut w = vec![0u64; NUM_WORDS];
+        w[0..7].copy_from_slice(&root_words);
+        w[7] = pre[0];
+        w[8] = pre[1];
+        w[9] = pre[2];
+        w[10..14].copy_from_slice(&pre[3..7]);
+
+        let mut cur = put_commit(&mut w, LF_C, &tagged_preimage(LEAF_TAG, &pre), "leaf preimage")?;
+        if pub_words_to_digest50(&cur) != factor.leaf {
+            return Err(StampError::InvalidProof);
+        }
+        let nf_words = put_commit(&mut w, NF_C, &tagged_preimage(NF_TAG, &pre), "nullifier preimage")?;
+        let nullifier = pub_words_to_digest50(&nf_words);
+
+        for (t, &(is_right, sib)) in membership.path.iter().enumerate() {
+            let lv = LEVELS_BASE + LVL_W * t;
+            let (l, r) = if is_right { (sib, cur) } else { (cur, sib) };
+            let mut node_in = [0u64; 14];
+            node_in[..7].copy_from_slice(&l);
+            node_in[7..].copy_from_slice(&r);
+            w[lv] = if is_right { u64::MAX } else { 0 };
+            w[lv + 1..lv + 8].copy_from_slice(&sib);
+            w[lv + 8..lv + 22].copy_from_slice(&node_in);
+            cur = put_commit(
+                &mut w,
+                lv + 22,
+                &tagged_preimage(NODE_TAG, &node_in),
+                "node preimage",
+            )?;
+        }
+        if cur != root_words {
+            return Err(StampError::InvalidProof);
+        }
+
+        let pub_io = stamp_pub_io(
+            &membership.root,
+            msg.epoch,
+            msg.relay_id,
+            msg.tier,
+            auth_ticks_u64,
+            &nullifier,
+        );
+        let ctx = zk_proof_context(membership.batch_id);
+        let circuit = stamp_circuit()?;
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let mut rng = XofRng::from_seed(seed);
+        seed.zeroize();
+        let zk_proof = prove_slab_circuit(
+            circuit,
+            &pub_io,
+            &w,
+            &ctx,
+            STAMP_ZK_PROFILE,
+            STAMP_ZK_PCS_MODE,
+            &mut rng,
+        )
+        .map_err(StampError::Circuit)?;
+        w.zeroize();
+
+        Ok(BlindStamp {
+            batch_id: membership.batch_id,
+            root: membership.root,
+            root_sig: membership.root_sig,
+            nullifier,
+            zk_proof,
+        })
     }
 
-    /// Pure-Rust zero-unsafe CIOS Montgomery RSA-2048 verification for a Mode A [`EpochPass`],
-    /// checking that `pass.authorized_ticks` matches its [`StampTier::max_authorized_ticks`] and
-    /// `sig^{65537} mod N == FDH_EPOCH_PASS(msg, authorized_ticks)`.
-    #[inline]
-    pub fn verify_epoch_pass_signature(&self, pass: &EpochPass) -> bool {
-        let Ok(tier) = StampTier::from_u8(pass.envelope.msg.tier) else {
+    /// Verify a Mode B stateless [`BlindStamp`] under public `(epoch, relay_id, tier)`.
+    pub fn verify_stamp(&self, ctx: &StampContext, stamp: &BlindStamp) -> bool {
+        let Ok(tier) = StampTier::from_u8(ctx.tier) else {
+            return false;
+        };
+        if tier.is_epoch_pass() {
+            return false;
+        }
+        self.verify_inner(ctx, stamp, tier, 0)
+    }
+
+    /// Verify a Mode A [`EpochPass`], enforcing `pass.authorized_ticks == tier.max_authorized_ticks()`.
+    pub fn verify_epoch_pass(&self, pass: &EpochPass) -> bool {
+        let Ok(tier) = StampTier::from_u8(pass.envelope.ctx.tier) else {
             return false;
         };
         let Some(expected_ticks) = tier.max_authorized_ticks() else {
@@ -799,230 +974,208 @@ impl BlindRsaPublicKey {
         if pass.authorized_ticks != expected_ticks {
             return false;
         }
-        self.verify_fdh_limbs(
-            &pass.envelope.msg.fdh_epoch_pass_limbs(expected_ticks),
-            &pass.envelope.sig,
+        self.verify_inner(&pass.envelope.ctx, &pass.envelope.stamp, tier, expected_ticks)
+    }
+
+    fn verify_inner(
+        &self,
+        ctx: &StampContext,
+        stamp: &BlindStamp,
+        tier: StampTier,
+        authorized_ticks: u32,
+    ) -> bool {
+        // 1. Cheap FIPS 204 ML-DSA-44 batch-root signature check before ZK verification.
+        let sign_msg = batch_root_signing_msg(
+            ctx.epoch,
+            tier,
+            authorized_ticks,
+            stamp.batch_id,
+            &stamp.root,
+        );
+        if !ml_dsa_verify(
+            MlDsaLevel::MlDsa44,
+            &self.pk_bytes,
+            &sign_msg,
+            MLDSA_CTX,
+            &stamp.root_sig,
+        ) {
+            return false;
+        }
+        // 2. Verify 128-bit QROM ZK membership + deterministic nullifier proof against Lean SLBC.
+        let Ok(circuit) = stamp_circuit() else {
+            return false;
+        };
+        let pub_io = stamp_pub_io(
+            &stamp.root,
+            ctx.epoch,
+            ctx.relay_id,
+            ctx.tier,
+            authorized_ticks as u64,
+            &stamp.nullifier,
+        );
+        let zk_ctx = zk_proof_context(stamp.batch_id);
+        verify_slab_circuit(
+            circuit,
+            &pub_io,
+            &zk_ctx,
+            STAMP_ZK_PROFILE,
+            STAMP_ZK_PCS_MODE,
+            &stamp.zk_proof,
         )
+        .is_ok()
     }
 }
 
-/// Client-side unblinding secret `r^{-1} mod N`, zeroized on drop.
-#[derive(Clone)]
-pub struct BlindFactor {
-    r_inv: [u64; RSA_LIMBS],
+/// Receipt returned when the mint admits one blinded client leaf into a batch tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmittedLeaf {
+    pub epoch: u64,
+    pub tier: StampTier,
+    pub batch_id: u64,
+    pub slot: usize,
 }
 
-impl Drop for BlindFactor {
-    fn drop(&mut self) {
-        self.r_inv.zeroize();
-    }
+#[derive(Default)]
+struct MintBatches {
+    /// Active sparse Merkle tree per `(epoch, tier_u8)`.
+    trees: BTreeMap<(u64, u8), StampBatchTree>,
+    /// Next batch identifier allocator.
+    next_batch_id: u64,
 }
 
-/// Epoch Blind RSA-2048 Mint (`e = 65537`, exact CRT blind signing).
-pub struct BlindRsaMint {
-    pub public: BlindRsaPublicKey,
-    n: BigUint,
-    p: BigUint,
-    q: BigUint,
-    dp: BigUint,
-    dq: BigUint,
-    qinv: BigUint,
+/// Post-quantum epoch stamp mint backed by NIST FIPS 204 `ML-DSA-44` + depth-16 `TurboSHAKE256`
+/// batch Merkle trees.
+pub struct PqStampMint {
+    pub public: PqMintPublicKey,
+    sk: MlDsaSigningKey,
+    batches: Mutex<MintBatches>,
 }
 
-impl BlindRsaMint {
-    /// Fallible fresh 2048-bit RSA mint keypair generation (`e = 65537`).
-    pub fn try_keygen() -> Result<Self, StampError> {
-        let mut rng = OsRng;
-        let priv_key = RsaPrivateKey::new(&mut rng, RSA_BITS)
-            .map_err(|_| StampError::BadPublicKey("RSA-2048 keygen failed"))?;
-        Self::from_private_key(&priv_key)
-    }
-
-    /// Generate a fresh 2048-bit RSA mint keypair (`e = 65537`).
+impl PqStampMint {
+    /// Generate a fresh OS-random `ML-DSA-44` mint keypair.
     pub fn keygen() -> Self {
-        Self::try_keygen().expect("RSA-2048 keygen")
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let mint = Self::keygen_from_seed(seed);
+        seed.zeroize();
+        mint
     }
 
-    /// Deterministic keygen from a seed (for reproducible tests ONLY).
+    /// Deterministic `ML-DSA-44` keygen from a 32-byte seed (for reproducible tests).
     pub fn keygen_from_seed(seed: [u8; 32]) -> Self {
-        use rand::SeedableRng;
-        let mut rng = rand::rngs::StdRng::from_seed(seed);
-        let priv_key = RsaPrivateKey::new(&mut rng, RSA_BITS).expect("RSA-2048 seeded keygen");
-        Self::from_private_key(&priv_key).expect("RSA-2048 seeded keygen")
-    }
-
-    fn from_private_key(priv_key: &RsaPrivateKey) -> Result<Self, StampError> {
-        let n = priv_key.n().clone();
-        if priv_key.e() != &BigUint::from(RSA_PUBLIC_EXPONENT) {
-            return Err(StampError::BadPublicKey("RSA exponent must be 65537"));
-        }
-        let primes = priv_key.primes();
-        if primes.len() < 2 {
-            return Err(StampError::BadPublicKey("RSA key missing CRT primes"));
-        }
-        let p = primes[0].clone();
-        let q = primes[1].clone();
-        let d = priv_key.d();
-        let one = BigUint::from(1u32);
-        let dp = d % (&p - &one);
-        let dq = d % (&q - &one);
-        let qinv = q
-            .clone()
-            .mod_inverse(&p)
-            .and_then(|v| v.to_biguint())
-            .ok_or(StampError::BadPublicKey("q not invertible mod p"))?;
-        let n_bytes = biguint_to_bytes_be(&n)?;
-        let public = BlindRsaPublicKey::from_modulus_be(n_bytes)?;
-        Ok(Self {
+        let (pk_vec, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &seed);
+        let pk_bytes: [u8; MLDSA44_PK_BYTES] =
+            pk_vec.try_into().expect("FIPS 204 ML-DSA-44 public key is 1312 B");
+        let public = PqMintPublicKey::from_bytes(pk_bytes).expect("valid ML-DSA-44 public key");
+        Self {
             public,
-            n,
-            p,
-            q,
-            dp,
-            dq,
-            qinv,
-        })
+            sk,
+            batches: Mutex::new(MintBatches {
+                trees: BTreeMap::new(),
+                next_batch_id: 1,
+            }),
+        }
     }
 
-    pub fn public_key(&self) -> &BlindRsaPublicKey {
+    pub fn public_key(&self) -> &PqMintPublicKey {
         &self.public
     }
 
-    /// Blind-sign `m_blind` using base-blinded CRT (`(m_blind * r^e)^d * r^{-1} mod N`) followed
-    /// by an RFC 9474 §4.3 post-sign verification (`s^e mod N == m_blind`).
+    /// Admit one blinded 50-byte client `leaf` into the active batch tree for `(epoch, tier)`.
     ///
-    /// - Fresh per-invocation base blinding decorrelates CRT timing from the client-chosen input
-    ///   (mitigating Brumley-Boneh CRT timing leakage).
-    /// - Verifying `s^e mod N == m_blind` before returning aborts on any arithmetic fault
-    ///   (mitigating Bellcore CRT fault factorization `gcd(s^e - m, N)`).
-    /// - Rejects non-canonical inputs (`m_blind == 0 || m_blind >= N`).
-    pub fn mint_blind_sign(
+    /// The mint observes ONLY `(epoch, tier, leaf)` and learns `0` bits about `relay_id`,
+    /// `secret`, or `nullifier`. Multiple clients share the same batch tree and receive the same
+    /// signed Merkle root once sealed.
+    pub fn admit_blinded_leaf(
         &self,
-        m_blind_be: &[u8; RSA_MOD_BYTES],
-    ) -> Result<[u8; RSA_MOD_BYTES], StampError> {
-        self.mint_blind_sign_inner(m_blind_be, false)
+        epoch: u64,
+        tier: StampTier,
+        leaf: &[u8; DIGEST50_BYTES],
+    ) -> Result<AdmittedLeaf, StampError> {
+        let mut guard = self.batches.lock().expect("mint batches lock");
+        let key = (epoch, tier as u8);
+        if !guard.trees.contains_key(&key) {
+            let batch_id = guard.next_batch_id;
+            guard.next_batch_id = batch_id.wrapping_add(1).max(1);
+            guard.trees.insert(key, StampBatchTree::new(batch_id));
+        }
+        let tree = guard.trees.get_mut(&key).unwrap();
+        let slot = tree.insert_leaf(leaf)?;
+        Ok(AdmittedLeaf {
+            epoch,
+            tier,
+            batch_id: tree.batch_id,
+            slot,
+        })
     }
 
-    fn mint_blind_sign_inner(
+    /// Seal/snapshot the current batch root for `(epoch, tier)`, sign it under this mint's
+    /// `ML-DSA-44` key, and return the public Merkle path for `slot`.
+    pub fn batch_membership(
         &self,
-        m_blind_be: &[u8; RSA_MOD_BYTES],
-        inject_crt_fault_for_test: bool,
-    ) -> Result<[u8; RSA_MOD_BYTES], StampError> {
-        let m_blind_limbs = bytes_be_to_limbs(m_blind_be);
-        if is_zero_limbs(&m_blind_limbs) || ge_limbs(&m_blind_limbs, &self.public.n) {
-            return Err(StampError::NonCanonicalInteger);
-        }
-
-        // Sample fresh invertible CSPRNG base blinder r in Z_N^* and compute m_masked = m * r^e mod N.
-        let mut r_bytes = [0u8; RSA_MOD_BYTES];
-        let (mut r_limbs, mut r_inv_limbs) = loop {
-            OsRng.fill_bytes(&mut r_bytes);
-            r_bytes[0] &= 0x7f;
-            r_bytes[RSA_MOD_BYTES - 1] |= 1;
-            let cand = BigUint::from_bytes_be(&r_bytes);
-            if cand > BigUint::from(1u32) && cand < self.n {
-                if let Some(inv) = cand.mod_inverse(&self.n) {
-                    if let Some(inv_u) = inv.to_biguint() {
-                        if let Ok(inv_bytes) = biguint_to_bytes_be(&inv_u) {
-                            break (bytes_be_to_limbs(&r_bytes), bytes_be_to_limbs(&inv_bytes));
-                        }
-                    }
-                }
-            }
+        epoch: u64,
+        tier: StampTier,
+        slot: usize,
+    ) -> Result<BatchMembership, StampError> {
+        let (batch_id, root, path) = {
+            let guard = self.batches.lock().expect("mint batches lock");
+            let tree = guard
+                .trees
+                .get(&(epoch, tier as u8))
+                .ok_or(StampError::UnknownSlot)?;
+            (tree.batch_id, tree.root_bytes(), tree.path(slot)?)
         };
-        r_bytes.zeroize();
-
-        let r_e = rsa_pow_65537_mont(
-            &r_limbs,
-            &self.public.n,
-            &self.public.r2,
-            self.public.n0_prime,
-        );
-        r_limbs.zeroize();
-
-        let m_masked_limbs = mont_product_mod(
-            &m_blind_limbs,
-            &r_e,
-            &self.public.n,
-            &self.public.r2,
-            self.public.n0_prime,
-        );
-        let m_masked = BigUint::from_bytes_be(&limbs_to_bytes_be(&m_masked_limbs));
-
-        // CRT exponentiation strictly on the randomized masked base `m_masked`.
-        let mut m1 = (&m_masked % &self.p).modpow(&self.dp, &self.p);
-        let m2 = (&m_masked % &self.q).modpow(&self.dq, &self.q);
-        if inject_crt_fault_for_test {
-            m1 ^= BigUint::from(1u32);
-        }
-        let m2_mod_p = &m2 % &self.p;
-        let diff = if m1 >= m2_mod_p {
-            &m1 - &m2_mod_p
-        } else {
-            (&m1 + &self.p) - &m2_mod_p
-        };
-        let h = (&self.qinv * diff) % &self.p;
-        let s_masked = m2 + h * &self.q;
-        let s_masked_bytes = biguint_to_bytes_be(&s_masked)?;
-        let s_masked_limbs = bytes_be_to_limbs(&s_masked_bytes);
-
-        // Unblind `s = s_masked * r^{-1} mod N`.
-        let s_blind_limbs = mont_product_mod(
-            &s_masked_limbs,
-            &r_inv_limbs,
-            &self.public.n,
-            &self.public.r2,
-            self.public.n0_prime,
-        );
-        r_inv_limbs.zeroize();
-
-        // Mandatory RFC 9474 §4.3 fault check: verify `s^e mod N == m_blind` before returning `s`.
-        let recovered = rsa_pow_65537_mont(
-            &s_blind_limbs,
-            &self.public.n,
-            &self.public.r2,
-            self.public.n0_prime,
-        );
-        let mut mismatch = 0u64;
-        for i in 0..RSA_LIMBS {
-            mismatch |= recovered[i] ^ m_blind_limbs[i];
-        }
-        if mismatch != 0 || is_zero_limbs(&s_blind_limbs) || ge_limbs(&s_blind_limbs, &self.public.n)
-        {
-            return Err(StampError::InvalidSignature);
-        }
-
-        Ok(limbs_to_bytes_be(&s_blind_limbs))
+        let authorized_ticks = tier.max_authorized_ticks().unwrap_or(0);
+        let sign_msg = batch_root_signing_msg(epoch, tier, authorized_ticks, batch_id, &root);
+        let sig_vec = ml_dsa_sign_deterministic(&self.sk, &sign_msg, MLDSA_CTX)
+            .ok_or(StampError::InvalidSignature)?;
+        let root_sig: [u8; MLDSA44_SIG_BYTES] =
+            sig_vec.try_into().map_err(|_| StampError::InvalidSignature)?;
+        Ok(BatchMembership {
+            epoch,
+            tier,
+            authorized_ticks,
+            batch_id,
+            slot,
+            root,
+            root_sig,
+            path,
+        })
     }
 
-    /// Convenience helper for local tests/ceremonies: blind, mint-sign, and unblind one stamp.
+    /// Convenience helper: blind `msg`, admit its leaf into `(msg.epoch, msg.tier)`, sign the
+    /// batch root, and prove one Mode B [`StampEnvelope`].
     pub fn issue_blind_stamp(&self, msg: &StampMsg) -> Result<StampEnvelope, StampError> {
-        let (blinded, factor) = self.public.client_blind(msg);
-        let s_blind = self.mint_blind_sign(&blinded)?;
-        self.public.client_unblind(msg, &s_blind, &factor)
+        let tier = StampTier::from_u8(msg.tier)?;
+        let (leaf, factor) = self.public.client_blind(msg)?;
+        let admitted = self.admit_blinded_leaf(msg.epoch, tier, &leaf)?;
+        let membership = self.batch_membership(msg.epoch, tier, admitted.slot)?;
+        self.public.client_prove_stamp(msg, &factor, &membership)
     }
 
-    /// Convenience helper for local tests/ceremonies: blind, mint-sign, and unblind one Mode A
-    /// [`EpochPass`], deriving `authorized_ticks` deterministically from `msg.tier`.
+    /// Convenience helper: blind `msg`, admit its leaf into `(msg.epoch, msg.tier)`, sign the
+    /// batch root, and prove one Mode A [`EpochPass`] bound to `tier.max_authorized_ticks()`.
     pub fn issue_epoch_pass(&self, msg: &StampMsg) -> Result<EpochPass, StampError> {
-        let (blinded, factor) = self.public.client_blind_epoch_pass(msg)?;
-        let s_blind = self.mint_blind_sign(&blinded)?;
-        self.public.client_unblind_epoch_pass(msg, &s_blind, &factor)
+        let tier = StampTier::from_u8(msg.tier)?;
+        let (leaf, factor) = self.public.client_blind_epoch_pass(msg)?;
+        let admitted = self.admit_blinded_leaf(msg.epoch, tier, &leaf)?;
+        let membership = self.batch_membership(msg.epoch, tier, admitted.slot)?;
+        self.public.client_prove_epoch_pass(msg, &factor, &membership)
     }
 }
 
 // ============================================================================
-// Exact 256-Bit Open-Addressed Nullifier Table (0 Collisions, DoS-Hardened)
+// Exact 400-Bit Open-Addressed Nullifier Table (0 Collisions, DoS-Hardened)
 // ============================================================================
 
-/// Exact open-addressed 256-bit spent-nullifier table (`0` false positives, `0` collisions).
+/// Exact open-addressed 400-bit (`50 B`) spent-nullifier table (`0` false positives, `0` collisions).
 ///
-/// Stores the full 256-bit nonce `[u8; 32]` in every slot (with an explicit flag for the all-zero
-/// nonce) and computes the initial probe bucket with a per-table OS-random keyed BLAKE3 PRF so
-/// adversarial nonce selection cannot induce linear-probing collisions or hash-flooding DoS.
+/// Stores the full 50-byte `TurboSHAKE256` nullifier in every slot (with an explicit flag for the
+/// all-zero sentinel) and probes with a per-table OS-random keyed BLAKE3 PRF so adversarial
+/// nullifier choice cannot induce hash-flooding DoS.
 #[derive(Clone)]
 pub struct ExactNullifierTable {
-    slots: Vec<[u8; 32]>,
+    slots: Vec<[u8; DIGEST50_BYTES]>,
     mask: usize,
     len: usize,
     max_capacity: usize,
@@ -1039,7 +1192,7 @@ impl ExactNullifierTable {
         let mut hash_key = [0u8; 32];
         OsRng.fill_bytes(&mut hash_key);
         Self {
-            slots: vec![[0u8; 32]; cap],
+            slots: vec![[0u8; DIGEST50_BYTES]; cap],
             mask: cap - 1,
             len: 0,
             max_capacity: max_cap,
@@ -1049,29 +1202,33 @@ impl ExactNullifierTable {
     }
 
     #[inline(always)]
-    fn is_zero_nonce(nonce: &[u8; 32]) -> bool {
-        *nonce == [0u8; 32]
+    fn is_zero_nf(nf: &[u8; DIGEST50_BYTES]) -> bool {
+        *nf == [0u8; DIGEST50_BYTES]
     }
 
     #[inline(always)]
-    fn start_idx_with_mask(&self, nonce: &[u8; 32], mask: usize) -> usize {
-        let digest = blake3::keyed_hash(&self.hash_key, nonce);
+    fn start_idx_with_mask(&self, nf: &[u8; DIGEST50_BYTES], mask: usize) -> usize {
+        let digest = blake3::keyed_hash(&self.hash_key, nf);
         let b = digest.as_bytes();
-        let h = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let h = u64::from_le_bytes(b[0..8].try_into().unwrap());
         (h as usize) & mask
     }
 
     fn grow(&mut self) -> Result<(), StampError> {
-        let new_cap = self.slots.len().checked_mul(2).ok_or(StampError::NullifierTableFull)?;
+        let new_cap = self
+            .slots
+            .len()
+            .checked_mul(2)
+            .ok_or(StampError::NullifierTableFull)?;
         if new_cap > self.max_capacity {
             return Err(StampError::NullifierTableFull);
         }
         let new_mask = new_cap - 1;
-        let mut new_slots = vec![[0u8; 32]; new_cap];
+        let mut new_slots = vec![[0u8; DIGEST50_BYTES]; new_cap];
         for slot in &self.slots {
-            if !Self::is_zero_nonce(slot) {
+            if !Self::is_zero_nf(slot) {
                 let mut idx = self.start_idx_with_mask(slot, new_mask);
-                while !Self::is_zero_nonce(&new_slots[idx]) {
+                while !Self::is_zero_nf(&new_slots[idx]) {
                     idx = (idx + 1) & new_mask;
                 }
                 new_slots[idx] = *slot;
@@ -1082,31 +1239,30 @@ impl ExactNullifierTable {
         Ok(())
     }
 
-    /// Returns `true` if `nonce` has already been spent (read-only; never mutates the table).
+    /// Returns `true` if `nullifier` has already been spent (read-only; never mutates the table).
     #[inline]
-    pub fn contains(&self, nonce: &[u8; 32]) -> bool {
-        if Self::is_zero_nonce(nonce) {
+    pub fn contains(&self, nullifier: &[u8; DIGEST50_BYTES]) -> bool {
+        if Self::is_zero_nf(nullifier) {
             return self.zero_present;
         }
-        let mut idx = self.start_idx_with_mask(nonce, self.mask);
+        let mut idx = self.start_idx_with_mask(nullifier, self.mask);
         loop {
             let cur = &self.slots[idx];
-            if Self::is_zero_nonce(cur) {
+            if Self::is_zero_nf(cur) {
                 return false;
             }
-            if cur == nonce {
+            if cur == nullifier {
                 return true;
             }
             idx = (idx + 1) & self.mask;
         }
     }
 
-    /// Check whether `nonce` has already been spent; if not, record it and return `Ok(true)`.
-    /// Returns `Ok(false)` on double-spend, or `Err(StampError::NullifierTableFull)` if the table
-    /// hit `max_capacity`.
+    /// Record `nullifier` if absent (`Ok(true)`); return `Ok(false)` on double-spend, or
+    /// `Err(StampError::NullifierTableFull)` if the table hit `max_capacity`.
     #[inline]
-    pub fn check_and_insert(&mut self, nonce: &[u8; 32]) -> Result<bool, StampError> {
-        if Self::is_zero_nonce(nonce) {
+    pub fn check_and_insert(&mut self, nullifier: &[u8; DIGEST50_BYTES]) -> Result<bool, StampError> {
+        if Self::is_zero_nf(nullifier) {
             if self.zero_present {
                 return Ok(false);
             }
@@ -1117,26 +1273,23 @@ impl ExactNullifierTable {
             self.len += 1;
             return Ok(true);
         }
-        let mut idx = self.start_idx_with_mask(nonce, self.mask);
+        let mut idx = self.start_idx_with_mask(nullifier, self.mask);
         loop {
             let cur = &self.slots[idx];
-            if Self::is_zero_nonce(cur) {
-                // Grow at load 1/2 while below `max_capacity`. At `max_capacity`, refuse past load
-                // 7/8: linear probing near load 1 degrades every lookup (including the pre-RSA
-                // replay check) to a scan of the whole table.
+            if Self::is_zero_nf(cur) {
                 if (self.len + 1) * 2 > self.slots.len() {
                     if self.slots.len() < self.max_capacity {
                         self.grow()?;
-                        return self.check_and_insert(nonce);
+                        return self.check_and_insert(nullifier);
                     } else if (self.len + 1) * 8 > self.slots.len() * 7 {
                         return Err(StampError::NullifierTableFull);
                     }
                 }
-                self.slots[idx] = *nonce;
+                self.slots[idx] = *nullifier;
                 self.len += 1;
                 return Ok(true);
             }
-            if cur == nonce {
+            if cur == nullifier {
                 return Ok(false);
             }
             idx = (idx + 1) & self.mask;
@@ -1145,7 +1298,7 @@ impl ExactNullifierTable {
 
     /// Clear all recorded nullifiers (called on epoch rollover).
     pub fn clear(&mut self) {
-        self.slots.fill([0u8; 32]);
+        self.slots.fill([0u8; DIGEST50_BYTES]);
         self.zero_present = false;
         self.len = 0;
     }
@@ -1158,7 +1311,6 @@ impl ExactNullifierTable {
         self.len == 0
     }
 
-    /// Returns `true` if inserting one fresh nonce would exceed the `7/8` load cap at `max_capacity`.
     #[inline]
     pub fn is_full(&self) -> bool {
         self.slots.len() >= self.max_capacity && (self.len + 1) * 8 > self.slots.len() * 7
@@ -1169,7 +1321,7 @@ impl ExactNullifierTable {
     }
 
     pub fn bytes(&self) -> usize {
-        self.slots.len() * std::mem::size_of::<[u8; 32]>()
+        self.slots.len() * DIGEST50_BYTES
     }
 }
 
@@ -1177,14 +1329,13 @@ impl ExactNullifierTable {
 // Relay Stamp Verifier (Mode A EpochPass + Mode B Stateless Micro-Stamp)
 // ============================================================================
 
-/// Per-tier blind-signature mint public keys for one epoch.
+/// Per-tier post-quantum `ML-DSA-44` mint public keys for one epoch.
 ///
-/// The mint cannot see the blinded `tier` byte, so a single key signing every tier would let a client
-/// pay for the cheapest tier and embed `tier = ConveyorEpochPass`. Each tier therefore has its own key,
-/// and no two tiers may share a modulus.
+/// No two tiers may share a public key, so stamps purchased at a lower-priced tier desk can never
+/// be spent under a higher-denomination tier.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct TierMintKeys {
-    keys: [Option<BlindRsaPublicKey>; StampTier::COUNT],
+    keys: [Option<PqMintPublicKey>; StampTier::COUNT],
 }
 
 impl TierMintKeys {
@@ -1193,25 +1344,23 @@ impl TierMintKeys {
         tier as usize - 1
     }
 
-    /// No tiers accepted.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Accept exactly one tier, signed by `pk`.
-    pub fn single(tier: StampTier, pk: BlindRsaPublicKey) -> Self {
+    pub fn single(tier: StampTier, pk: PqMintPublicKey) -> Self {
         let mut keys = Self::default();
         keys.keys[Self::slot(tier)] = Some(pk);
         keys
     }
 
-    /// Add (or replace) the key for `tier`, rejecting a modulus already bound to a different tier.
-    pub fn with(mut self, tier: StampTier, pk: BlindRsaPublicKey) -> Result<Self, StampError> {
+    /// Add (or replace) the key for `tier`, rejecting a public key already bound to another tier.
+    pub fn with(mut self, tier: StampTier, pk: PqMintPublicKey) -> Result<Self, StampError> {
         let slot = Self::slot(tier);
         for (i, existing) in self.keys.iter().enumerate() {
             if i != slot {
                 if let Some(other) = existing {
-                    if other.modulus_be() == pk.modulus_be() {
+                    if other.as_bytes() == pk.as_bytes() {
                         return Err(StampError::MintKeySharedAcrossTiers {
                             first: i as u8 + 1,
                             second: tier as u8,
@@ -1224,14 +1373,14 @@ impl TierMintKeys {
         Ok(self)
     }
 
-    /// The key that signs `tier`, if this verifier accepts that tier.
-    pub fn get(&self, tier: StampTier) -> Option<&BlindRsaPublicKey> {
+    pub fn get(&self, tier: StampTier) -> Option<&PqMintPublicKey> {
         self.keys[Self::slot(tier)].as_ref()
     }
 }
 
-/// Local per-relay `DRGSTMP1` verifier enforcing relay-binding, epoch-binding, tier-binding,
-/// CIOS Montgomery RSA-2048 signature validity, and exact double-spend rejection.
+/// Local per-relay `DRGSTMP2` verifier enforcing relay-binding, epoch-binding, tier-binding,
+/// FIPS 204 `ML-DSA-44` batch-root signature validity, 128-bit QROM ZK Merkle membership +
+/// nullifier consistency, and exact double-spend rejection.
 #[derive(Clone)]
 pub struct RelayStampVerifier {
     relay_id: u32,
@@ -1258,8 +1407,6 @@ impl RelayStampVerifier {
         }
     }
 
-    /// Configure the relay-enforced denomination ceiling (maximum ticks one `ConveyorEpochPass`
-    /// blind signature from `mint_pk` may authorize).
     pub fn with_max_epoch_pass_ticks(mut self, max_epoch_pass_ticks: u32) -> Self {
         self.max_epoch_pass_ticks = max_epoch_pass_ticks;
         self
@@ -1281,14 +1428,12 @@ impl RelayStampVerifier {
         self.nullifiers.len()
     }
 
-    /// Rotate to `next_epoch` with its new per-tier epoch mint keys and clear the local nullifier table.
     pub fn rotate_epoch(&mut self, next_epoch: u64, next_mint_keys: TierMintKeys) {
         self.epoch = next_epoch;
         self.mint_keys = next_mint_keys;
         self.nullifiers.clear();
     }
 
-    /// Rotate to `next_epoch` with a new mint key and denomination tick ceiling.
     pub fn rotate_epoch_with_cap(
         &mut self,
         next_epoch: u64,
@@ -1299,45 +1444,56 @@ impl RelayStampVerifier {
         self.max_epoch_pass_ticks = max_epoch_pass_ticks;
     }
 
-    /// Verify and atomically spend a Mode B stateless stamp (`288 B` compact wire form) under
-    /// this relay's `(epoch, relay_id, expected_tier)`.
+    /// Verify and atomically spend a Mode B stateless [`BlindStamp`] under this relay's
+    /// `(epoch, relay_id, expected_tier)`.
     pub fn verify_and_spend_compact(
         &mut self,
         stamp: &BlindStamp,
         expected_tier: StampTier,
     ) -> Result<(), StampError> {
-        let msg = StampMsg {
+        let ctx = StampContext {
             epoch: self.epoch,
             relay_id: self.relay_id,
             tier: expected_tier as u8,
-            nonce: stamp.nonce,
         };
-        self.verify_and_spend_envelope(&StampEnvelope { msg, sig: stamp.sig }, expected_tier)
+        self.verify_and_spend_envelope(
+            &StampEnvelope {
+                ctx,
+                stamp: stamp.clone(),
+            },
+            expected_tier,
+        )
     }
 
-    /// Verify and atomically spend a self-describing [`StampEnvelope`].
-    /// Strictly verifies the RSA-2048 signature BEFORE inserting into the nullifier table so forged
-    /// stamps can never pollute or burn honest nonces.
+    /// Verify and atomically spend a self-describing Mode B [`StampEnvelope`].
+    /// Verifies both `ML-DSA-44` batch root signature and ZK proof strictly BEFORE inserting the
+    /// nullifier so forged stamps never pollute or burn honest nullifiers.
     pub fn verify_and_spend_envelope(
         &mut self,
         env: &StampEnvelope,
         expected_tier: StampTier,
     ) -> Result<(), StampError> {
-        if env.msg.epoch != self.epoch {
+        if expected_tier.is_epoch_pass() {
+            return Err(StampError::WrongTier {
+                have: expected_tier as u8,
+                want: StampTier::StatelessDeadDropPir as u8,
+            });
+        }
+        if env.ctx.epoch != self.epoch {
             return Err(StampError::WrongEpoch {
-                have: env.msg.epoch,
+                have: env.ctx.epoch,
                 want: self.epoch,
             });
         }
-        if env.msg.relay_id != self.relay_id {
+        if env.ctx.relay_id != self.relay_id {
             return Err(StampError::WrongRelay {
-                have: env.msg.relay_id,
+                have: env.ctx.relay_id,
                 want: self.relay_id,
             });
         }
-        if env.msg.tier != expected_tier as u8 {
+        if env.ctx.tier != expected_tier as u8 {
             return Err(StampError::WrongTier {
-                have: env.msg.tier,
+                have: env.ctx.tier,
                 want: expected_tier as u8,
             });
         }
@@ -1345,37 +1501,33 @@ impl RelayStampVerifier {
             .mint_keys
             .get(expected_tier)
             .ok_or(StampError::NoMintKeyForTier(expected_tier as u8))?;
-        // Reject replayed nonces and full-table DoS floods in O(1) BEFORE paying for RSA-2048.
-        // Insertion still runs strictly AFTER signature verification so forged stamps never burn nonces.
-        if self.nullifiers.contains(&env.msg.nonce) {
+        if self.nullifiers.contains(&env.stamp.nullifier) {
             return Err(StampError::DoubleSpend);
         }
         if self.nullifiers.is_full() {
             return Err(StampError::NullifierTableFull);
         }
-        if !mint_pk.verify_signature(&env.msg, &env.sig) {
-            return Err(StampError::InvalidSignature);
+        if !mint_pk.verify_stamp(&env.ctx, &env.stamp) {
+            return Err(StampError::InvalidProof);
         }
-        if !self.nullifiers.check_and_insert(&env.msg.nonce)? {
+        if !self.nullifiers.check_and_insert(&env.stamp.nullifier)? {
             return Err(StampError::DoubleSpend);
         }
         Ok(())
     }
 
-    /// Verify and spend a Mode A [`EpochPass`], deriving the pass's authorized tick denomination
-    /// deterministically from its [`StampTier`] (`tier.max_authorized_ticks()`), verifying the
-    /// signature strictly under that tier's distinct mint key in [`TierMintKeys`], and enforcing
-    /// both the relay's denomination ceiling (`tier_ticks <= self.max_epoch_pass_ticks`) and the
-    /// setup request's tick budget (`1 <= requested_ticks <= tier_ticks`).
+    /// Verify and spend a Mode A [`EpochPass`], enforcing tier denomination, relay tick ceiling,
+    /// `1 <= requested_ticks <= tier_ticks`, `(epoch, relay_id)`, `ML-DSA-44` root signature,
+    /// 128-bit QROM ZK membership + nullifier proof, and exact double-spend rejection.
     pub fn verify_and_spend_epoch_pass(
         &mut self,
         pass: &EpochPass,
         requested_ticks: u32,
     ) -> Result<(), StampError> {
         let env = &pass.envelope;
-        let tier = StampTier::from_u8(env.msg.tier)?;
+        let tier = StampTier::from_u8(env.ctx.tier)?;
         let tier_ticks = tier.max_authorized_ticks().ok_or(StampError::WrongTier {
-            have: env.msg.tier,
+            have: env.ctx.tier,
             want: StampTier::ConveyorEpochPass as u8,
         })?;
         if pass.authorized_ticks != tier_ticks {
@@ -1396,15 +1548,15 @@ impl RelayStampVerifier {
                 authorized: tier_ticks,
             });
         }
-        if env.msg.epoch != self.epoch {
+        if env.ctx.epoch != self.epoch {
             return Err(StampError::WrongEpoch {
-                have: env.msg.epoch,
+                have: env.ctx.epoch,
                 want: self.epoch,
             });
         }
-        if env.msg.relay_id != self.relay_id {
+        if env.ctx.relay_id != self.relay_id {
             return Err(StampError::WrongRelay {
-                have: env.msg.relay_id,
+                have: env.ctx.relay_id,
                 want: self.relay_id,
             });
         }
@@ -1412,16 +1564,16 @@ impl RelayStampVerifier {
             .mint_keys
             .get(tier)
             .ok_or(StampError::NoMintKeyForTier(tier as u8))?;
-        if self.nullifiers.contains(&env.msg.nonce) {
+        if self.nullifiers.contains(&env.stamp.nullifier) {
             return Err(StampError::DoubleSpend);
         }
         if self.nullifiers.is_full() {
             return Err(StampError::NullifierTableFull);
         }
-        if !mint_pk.verify_epoch_pass_signature(pass) {
-            return Err(StampError::InvalidSignature);
+        if !mint_pk.verify_epoch_pass(pass) {
+            return Err(StampError::InvalidProof);
         }
-        if !self.nullifiers.check_and_insert(&env.msg.nonce)? {
+        if !self.nullifiers.check_and_insert(&env.stamp.nullifier)? {
             return Err(StampError::DoubleSpend);
         }
         Ok(())
@@ -1432,462 +1584,218 @@ impl RelayStampVerifier {
 mod tests {
     use super::*;
 
+    fn test_mint(seed_byte: u8) -> PqStampMint {
+        PqStampMint::keygen_from_seed([seed_byte; 32])
+    }
+
     #[test]
-    fn cios_montgomery_matches_biguint_modpow_and_roundtrips_blind_stamps() {
-        let mint = BlindRsaMint::keygen_from_seed([0x5Au8; 32]);
-        let pk = mint.public_key();
-        let n_big = BigUint::from_bytes_be(pk.modulus_be());
-        let e_big = BigUint::from(RSA_PUBLIC_EXPONENT);
+    fn slbc_descriptor_loads_and_matches_lean_layout() {
+        let circuit = stamp_circuit().expect("load onion_stamp_d16.slbc");
+        assert_eq!(circuit.num_words(), NUM_WORDS);
+        assert_eq!(circuit.pub_io_len(), PUB_IO_LEN);
+        assert!(!ONION_STAMP_D16_SLBC.is_empty());
+    }
 
-        // Cross-check CIOS Montgomery modpow against BigUint::modpow on 16 random inputs.
-        for i in 0..16u8 {
-            let mut x_bytes = [0u8; RSA_MOD_BYTES];
-            OsRng.fill_bytes(&mut x_bytes);
-            x_bytes[0] &= 0x7f;
-            let x_big = BigUint::from_bytes_be(&x_bytes);
-            let want = biguint_to_bytes_be(&x_big.modpow(&e_big, &n_big)).unwrap();
-            let got = limbs_to_bytes_be(&rsa_pow_65537_mont(
-                &bytes_be_to_limbs(&x_bytes),
-                &pk.n,
-                &pk.r2,
-                pk.n0_prime,
-            ));
-            assert_eq!(got, want, "CIOS Montgomery mismatch on vector {i}");
-        }
+    #[test]
+    fn blind_issue_verify_roundtrip_and_wire_codec() {
+        let mint = test_mint(0x11);
+        let msg = StampMsg::random(42, 7, StampTier::StatelessDeadDropPir);
+        let env = mint.issue_blind_stamp(&msg).expect("issue blind stamp");
+        assert!(mint.public_key().verify_stamp(&env.ctx, &env.stamp));
 
-        // End-to-end blind -> mint CRT sign -> unblind -> relay verify.
+        // Wire round-trip for BlindStamp and StampEnvelope.
+        let compact = env.to_compact();
+        let compact_bytes = compact.to_bytes();
+        assert!(compact_bytes.len() <= MAX_BLIND_STAMP_WIRE_BYTES);
+        assert_eq!(BlindStamp::from_bytes(&compact_bytes).unwrap(), compact);
+        let env_bytes = env.to_bytes();
+        assert_eq!(StampEnvelope::from_bytes(&env_bytes).unwrap(), env);
+
+        // Unlinkability: neither client secret nor blinded leaf appears in wire stamp bytes.
+        let leaf = msg.leaf_digest().unwrap();
+        assert!(!compact_bytes.windows(32).any(|w| w == msg.secret.as_slice()));
+        assert!(!compact_bytes.windows(DIGEST50_BYTES).any(|w| w == leaf.as_slice()));
+
         let mut verifier = RelayStampVerifier::new(
             7,
-            100,
-            TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone()),
-            128,
-            4096,
-        );
-        let msg = StampMsg::random(100, 7, StampTier::StatelessDeadDropPir);
-        let (blinded, factor) = pk.client_blind(&msg);
-        // Mint learns nothing about msg; blinded != fdh(msg).
-        assert_ne!(blinded, msg.fdh_bytes_be());
-        let s_blind = mint.mint_blind_sign(&blinded).unwrap();
-        let env = pk.client_unblind(&msg, &s_blind, &factor).unwrap();
-
-        // Compact 288-byte wire round-trip.
-        let compact = env.to_compact();
-        let compact_wire = compact.to_bytes();
-        assert_eq!(compact_wire.len(), 288);
-        let compact_rt = BlindStamp::from_bytes(&compact_wire).unwrap();
-        assert_eq!(compact_rt, compact);
-
-        // First spend succeeds.
-        verifier
-            .verify_and_spend_compact(&compact_rt, StampTier::StatelessDeadDropPir)
-            .unwrap();
-        assert_eq!(verifier.spent_count(), 1);
-
-        // Double-spend MUST be rejected.
-        assert_eq!(
-            verifier.verify_and_spend_compact(&compact_rt, StampTier::StatelessDeadDropPir),
-            Err(StampError::DoubleSpend)
-        );
-    }
-
-    #[test]
-    fn relay_bound_stamps_reject_wrong_relay_wrong_epoch_wrong_tier_and_tamper() {
-        let mint = BlindRsaMint::keygen_from_seed([0x33u8; 32]);
-        let pk = mint.public_key().clone();
-        let msg = StampMsg::random(42, 11, StampTier::StatelessDeadDropPir);
-        let env = mint.issue_blind_stamp(&msg).unwrap();
-        let dd_keys = TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone());
-
-        // Wrong relay_id (cross-relay spend attempt without any inter-relay gossip!).
-        let mut other_relay = RelayStampVerifier::new(12, 42, dd_keys.clone(), 128, 4096);
-        assert_eq!(
-            other_relay.verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir),
-            Err(StampError::WrongRelay { have: 11, want: 12 })
-        );
-        // Even if attacker tries compact spend at relay 12 (forging implicit relay_id=12),
-        // the RSA FDH over relay_id=12 fails signature verification!
-        assert_eq!(
-            other_relay.verify_and_spend_compact(&env.to_compact(), StampTier::StatelessDeadDropPir),
-            Err(StampError::InvalidSignature)
-        );
-        assert_eq!(other_relay.spent_count(), 0);
-
-        // Wrong epoch.
-        let mut next_epoch = RelayStampVerifier::new(11, 43, dd_keys.clone(), 128, 4096);
-        assert_eq!(
-            next_epoch.verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir),
-            Err(StampError::WrongEpoch { have: 42, want: 43 })
-        );
-
-        // Wrong tier.
-        let mut right_relay = RelayStampVerifier::new(11, 42, dd_keys.clone(), 128, 4096);
-        assert_eq!(
-            right_relay.verify_and_spend_envelope(&env, StampTier::ConveyorEpochPass),
-            Err(StampError::WrongTier { have: 2, want: 1 })
-        );
-
-        // 1-bit signature flip MUST be rejected and MUST NOT burn the honest nonce!
-        let mut bad_env = env;
-        bad_env.sig[128] ^= 0x01;
-        assert_eq!(
-            right_relay.verify_and_spend_envelope(&bad_env, StampTier::StatelessDeadDropPir),
-            Err(StampError::InvalidSignature)
-        );
-        assert_eq!(right_relay.spent_count(), 0);
-
-        // Non-canonical signature (>= N) MUST be rejected.
-        let mut non_canon = env;
-        non_canon.sig = *pk.modulus_be();
-        assert_eq!(
-            right_relay.verify_and_spend_envelope(&non_canon, StampTier::StatelessDeadDropPir),
-            Err(StampError::InvalidSignature)
-        );
-
-        // Honest stamp STILL spends cleanly after failed forgery attempts!
-        right_relay
-            .verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir)
-            .unwrap();
-        assert_eq!(right_relay.spent_count(), 1);
-    }
-
-    #[test]
-    fn exact_nullifier_table_grows_has_zero_false_positives_and_catches_replays() {
-        let mut tbl = ExactNullifierTable::new(64, 65_536);
-        let n = 10_000usize;
-        let nonces: Vec<[u8; 32]> = (0..n)
-            .map(|i| *blake3::hash(&(i as u64).to_le_bytes()).as_bytes())
-            .collect();
-        for nonce in &nonces {
-            assert!(tbl.check_and_insert(nonce).unwrap(), "false positive on fresh nonce");
-        }
-        assert_eq!(tbl.len(), n);
-        for &idx in &[0usize, 1, 42, 4999, 9999] {
-            assert!(!tbl.check_and_insert(&nonces[idx]).unwrap(), "missed replay at {idx}");
-        }
-        tbl.clear();
-        assert_eq!(tbl.len(), 0);
-        assert!(tbl.check_and_insert(&nonces[0]).unwrap());
-    }
-
-    #[test]
-    fn nullifier_table_at_max_capacity_stops_at_load_seven_eighths() {
-        let mut tbl = ExactNullifierTable::new(64, 64);
-        let mut inserted = 0usize;
-        for i in 0u64.. {
-            let nonce = *blake3::hash(&i.to_le_bytes()).as_bytes();
-            match tbl.check_and_insert(&nonce) {
-                Ok(true) => inserted += 1,
-                Ok(false) => unreachable!("fresh nonce reported spent"),
-                Err(e) => {
-                    assert_eq!(e, StampError::NullifierTableFull);
-                    break;
-                }
-            }
-        }
-        assert_eq!(inserted, 56);
-        assert_eq!(tbl.capacity(), 64);
-        let first = *blake3::hash(&0u64.to_le_bytes()).as_bytes();
-        assert!(tbl.contains(&first));
-        assert!(!tbl.check_and_insert(&first).unwrap());
-    }
-
-    #[test]
-    fn epoch_pass_enforces_tier_derived_tick_cap_and_single_spend() {
-        let mint = BlindRsaMint::keygen_from_seed([0x77u8; 32]);
-        let pk = mint.public_key().clone();
-        let msg = StampMsg::random(5, 1, StampTier::ConveyorEpochPassMedium);
-        let pass = mint.issue_epoch_pass(&msg).unwrap();
-        assert_eq!(pass.authorized_ticks, MEDIUM_EPOCH_PASS_TICKS);
-        let rt = EpochPass::from_bytes(&pass.to_bytes()).unwrap();
-        assert_eq!(rt, pass);
-
-        let mut verifier = RelayStampVerifier::new(
-            1,
-            5,
-            TierMintKeys::single(StampTier::ConveyorEpochPassMedium, pk),
+            42,
+            TierMintKeys::single(StampTier::StatelessDeadDropPir, mint.public_key().clone()),
             64,
             1024,
         );
-        assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&rt, MEDIUM_EPOCH_PASS_TICKS + 1),
-            Err(StampError::TickCapExceeded {
-                requested: MEDIUM_EPOCH_PASS_TICKS + 1,
-                authorized: MEDIUM_EPOCH_PASS_TICKS,
-            })
-        );
-        assert_eq!(verifier.spent_count(), 0);
-
-        // Tampering `authorized_ticks` away from the tier's fixed denomination is rejected both on
-        // wire decode and by the relay verifier without burning the honest nonce.
-        let mut tampered_ticks = rt;
-        tampered_ticks.authorized_ticks = 2048;
-        assert_eq!(
-            EpochPass::from_bytes(&tampered_ticks.to_bytes()),
-            Err(StampError::TickCapExceeded {
-                requested: 2048,
-                authorized: MEDIUM_EPOCH_PASS_TICKS,
-            })
-        );
-        assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&tampered_ticks, MEDIUM_EPOCH_PASS_TICKS),
-            Err(StampError::TickCapExceeded {
-                requested: 2048,
-                authorized: MEDIUM_EPOCH_PASS_TICKS,
-            })
-        );
-        assert_eq!(verifier.spent_count(), 0, "tampered pass must not burn honest nonce");
-
         verifier
-            .verify_and_spend_epoch_pass(&rt, MEDIUM_EPOCH_PASS_TICKS)
-            .unwrap();
+            .verify_and_spend_compact(&compact, StampTier::StatelessDeadDropPir)
+            .expect("first spend succeeds");
+        assert_eq!(verifier.spent_count(), 1);
         assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&rt, 64),
+            verifier.verify_and_spend_compact(&compact, StampTier::StatelessDeadDropPir),
             Err(StampError::DoubleSpend)
         );
     }
 
     #[test]
-    fn epoch_pass_rejects_client_blinded_denomination_inflation_and_cross_tier_escalation() {
-        let short_mint = BlindRsaMint::keygen_from_seed([0x88u8; 32]);
-        let full_mint = BlindRsaMint::keygen_from_seed([0x89u8; 32]);
-        let short_pk = short_mint.public_key().clone();
-        let full_pk = full_mint.public_key().clone();
+    fn multi_client_shared_batch_anonymity_set_verifies_under_one_root() {
+        let mint = test_mint(0x22);
+        let pk = mint.public_key().clone();
+        let epoch = 9u64;
+        let tier = StampTier::StatelessDeadDropPir;
 
-        let keys = TierMintKeys::single(StampTier::ConveyorEpochPassShort, short_pk.clone())
-            .with(StampTier::ConveyorEpochPass, full_pk.clone())
-            .unwrap();
-        let mut verifier = RelayStampVerifier::new(3, 7, keys, 64, 1024);
+        // 8 distinct clients admit leaves for different relays into one shared batch tree.
+        let mut clients = Vec::new();
+        for i in 0u32..8 {
+            let msg = StampMsg::random(epoch, 100 + i, tier);
+            let (leaf, factor) = pk.client_blind(&msg).unwrap();
+            let admitted = mint.admit_blinded_leaf(epoch, tier, &leaf).unwrap();
+            assert_eq!(admitted.slot, i as usize);
+            clients.push((msg, factor, admitted));
+        }
 
-        // Attack 1: client pays for a 64-tick Short key, manually blinds an FDH claiming 4096 ticks
-        // under `ConveyorEpochPassShort`, and gets it signed by `short_mint`. Rejected!
-        let short_msg = StampMsg::random(7, 3, StampTier::ConveyorEpochPassShort);
-        let (blinded_inflated, factor) =
-            short_pk.blind_fdh_limbs(&short_msg.fdh_epoch_pass_limbs(DEFAULT_MAX_EPOCH_PASS_TICKS));
-        let s_blind = short_mint.mint_blind_sign(&blinded_inflated).unwrap();
-        let s_limbs = mont_product_mod(
-            &bytes_be_to_limbs(&s_blind),
-            &factor.r_inv,
-            &short_pk.n,
-            &short_pk.r2,
-            short_pk.n0_prime,
+        // Batch closes: all clients prove against the EXACT SAME signed root + root_sig.
+        let mut roots = Vec::new();
+        for (msg, factor, admitted) in &clients {
+            let membership = mint.batch_membership(epoch, tier, admitted.slot).unwrap();
+            roots.push((membership.root, membership.root_sig));
+            let env = pk.client_prove_stamp(msg, factor, &membership).unwrap();
+            let mut v = RelayStampVerifier::new(
+                msg.relay_id,
+                epoch,
+                TierMintKeys::single(tier, pk.clone()),
+                64,
+                256,
+            );
+            v.verify_and_spend_envelope(&env, tier).unwrap();
+        }
+        assert!(roots.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn cross_relay_wrong_epoch_wrong_tier_and_tamper_rejected() {
+        let mint = test_mint(0x33);
+        let pk = mint.public_key().clone();
+        let msg = StampMsg::random(10, 1001, StampTier::StatelessDeadDropPir);
+        let env = mint.issue_blind_stamp(&msg).unwrap();
+
+        // Wrong relay (relay 2002 cannot accept relay 1001's stamp even in compact mode).
+        let mut wrong_relay = RelayStampVerifier::new(
+            2002,
+            10,
+            TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone()),
+            64,
+            256,
         );
-        let inflated_short = EpochPass {
-            envelope: StampEnvelope {
-                msg: short_msg,
-                sig: limbs_to_bytes_be(&s_limbs),
-            },
-            authorized_ticks: DEFAULT_MAX_EPOCH_PASS_TICKS,
-        };
         assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&inflated_short, DEFAULT_MAX_EPOCH_PASS_TICKS),
-            Err(StampError::TickCapExceeded {
-                requested: DEFAULT_MAX_EPOCH_PASS_TICKS,
-                authorized: SHORT_EPOCH_PASS_TICKS,
+            wrong_relay.verify_and_spend_compact(&env.stamp, StampTier::StatelessDeadDropPir),
+            Err(StampError::InvalidProof)
+        );
+        assert_eq!(wrong_relay.spent_count(), 0);
+
+        // Wrong epoch rejected before ZK check.
+        let mut wrong_epoch = RelayStampVerifier::new(
+            1001,
+            11,
+            TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone()),
+            64,
+            256,
+        );
+        assert_eq!(
+            wrong_epoch.verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir),
+            Err(StampError::WrongEpoch { have: 10, want: 11 })
+        );
+
+        // Tampered root signature rejected and does not burn nullifier.
+        let mut bad_sig = env.clone();
+        bad_sig.stamp.root_sig[0] ^= 0x01;
+        let mut v = RelayStampVerifier::new(
+            1001,
+            10,
+            TierMintKeys::single(StampTier::StatelessDeadDropPir, pk.clone()),
+            64,
+            256,
+        );
+        assert_eq!(
+            v.verify_and_spend_envelope(&bad_sig, StampTier::StatelessDeadDropPir),
+            Err(StampError::InvalidProof)
+        );
+        assert_eq!(v.spent_count(), 0);
+        // Honest stamp still spends cleanly after forged attempt!
+        v.verify_and_spend_envelope(&env, StampTier::StatelessDeadDropPir).unwrap();
+    }
+
+    #[test]
+    fn epoch_pass_denomination_tier_isolation_and_codec() {
+        let mint_short = test_mint(0x41);
+        let mint_full = test_mint(0x42);
+
+        // Refuses shared ML-DSA-44 public key across tiers.
+        let dup = TierMintKeys::single(StampTier::ConveyorEpochPassShort, mint_short.public_key().clone())
+            .with(StampTier::ConveyorEpochPass, mint_short.public_key().clone());
+        assert_eq!(
+            dup,
+            Err(StampError::MintKeySharedAcrossTiers {
+                first: StampTier::ConveyorEpochPassShort as u8,
+                second: StampTier::ConveyorEpochPass as u8,
             })
         );
-        // Even lowering `authorized_ticks` back to 64 fails signature check because the blinded FDH
-        // committed to 4096, not 64.
-        let mut downgraded = inflated_short;
-        downgraded.authorized_ticks = SHORT_EPOCH_PASS_TICKS;
-        assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&downgraded, SHORT_EPOCH_PASS_TICKS),
-            Err(StampError::InvalidSignature)
-        );
 
-        // Attack 2: client pays at the Short desk (64-tick key) but blinds `tier = ConveyorEpochPass`
-        // (4096 ticks). The relay looks up the Full tier's distinct modulus -> InvalidSignature!
-        let escalated_msg = StampMsg::random(7, 3, StampTier::ConveyorEpochPass);
-        let (blinded_esc, esc_factor) = short_pk.client_blind_epoch_pass(&escalated_msg).unwrap();
-        let s_esc = short_mint.mint_blind_sign(&blinded_esc).unwrap();
-        let esc_pass = short_pk
-            .client_unblind_epoch_pass(&escalated_msg, &s_esc, &esc_factor)
+        let keys = TierMintKeys::single(StampTier::ConveyorEpochPassShort, mint_short.public_key().clone())
+            .with(StampTier::ConveyorEpochPass, mint_full.public_key().clone())
             .unwrap();
-        assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&esc_pass, DEFAULT_MAX_EPOCH_PASS_TICKS),
-            Err(StampError::InvalidSignature)
-        );
-        assert_eq!(verifier.spent_count(), 0);
+        let mut verifier = RelayStampVerifier::new(77, 5, keys, 64, 256);
 
-        // Honest Short pass works up to 64 ticks and rejects 65 ticks; honest Full pass works up to 4096.
-        let valid_short = short_mint.issue_epoch_pass(&short_msg).unwrap();
+        let short_pass = mint_short
+            .issue_epoch_pass(&StampMsg::random(5, 77, StampTier::ConveyorEpochPassShort))
+            .unwrap();
+        assert_eq!(short_pass.authorized_ticks, SHORT_EPOCH_PASS_TICKS);
+
+        // Round-trip wire codec.
+        let pass_bytes = short_pass.to_bytes();
+        assert_eq!(EpochPass::from_bytes(&pass_bytes).unwrap(), short_pass);
+
+        // Escalation attempt: mutating tier to ConveyorEpochPass fails ML-DSA-44 + ZK check!
+        let mut escalated = short_pass.clone();
+        escalated.envelope.ctx.tier = StampTier::ConveyorEpochPass as u8;
+        escalated.authorized_ticks = DEFAULT_MAX_EPOCH_PASS_TICKS;
         assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&valid_short, SHORT_EPOCH_PASS_TICKS + 1),
+            verifier.verify_and_spend_epoch_pass(&escalated, 100),
+            Err(StampError::InvalidProof)
+        );
+
+        // Requesting more ticks than tier denomination fails cleanly.
+        assert_eq!(
+            verifier.verify_and_spend_epoch_pass(&short_pass, SHORT_EPOCH_PASS_TICKS + 1),
             Err(StampError::TickCapExceeded {
                 requested: SHORT_EPOCH_PASS_TICKS + 1,
                 authorized: SHORT_EPOCH_PASS_TICKS,
             })
         );
-        verifier
-            .verify_and_spend_epoch_pass(&valid_short, SHORT_EPOCH_PASS_TICKS)
-            .unwrap();
-        let valid_full = full_mint.issue_epoch_pass(&escalated_msg).unwrap();
-        verifier
-            .verify_and_spend_epoch_pass(&valid_full, DEFAULT_MAX_EPOCH_PASS_TICKS)
-            .unwrap();
-        assert_eq!(verifier.spent_count(), 2);
+
+        // Honest spend succeeds once, then double-spend fails.
+        verifier.verify_and_spend_epoch_pass(&short_pass, 32).unwrap();
+        assert_eq!(
+            verifier.verify_and_spend_epoch_pass(&short_pass, 32),
+            Err(StampError::DoubleSpend)
+        );
     }
 
-    /// Regression test: `(lo, hi)` and `(lo ^ 2^127, hi ^ 2^127)` MUST be treated as distinct
-    /// nonces by `ExactNullifierTable` (0 collisions across the entire 256-bit nonce space),
-    /// and the all-zero nonce must also be handled distinctly from empty slots.
     #[test]
-    fn exact_nullifier_table_has_no_msb_twin_collisions_and_handles_zero_nonce() {
+    fn exact_nullifier_table_handles_zero_and_growth() {
         let mut tbl = ExactNullifierTable::new(64, 4096);
-
-        // Explicit all-zero nonce + its (2^127, 2^127) twin.
-        let zero = [0u8; 32];
-        let mut zero_twin = [0u8; 32];
-        zero_twin[15] ^= 0x80; // bit 127 of lo (LE)
-        zero_twin[31] ^= 0x80; // bit 127 of hi (LE)
+        let zero = [0u8; DIGEST50_BYTES];
         assert!(!tbl.contains(&zero));
         assert!(tbl.check_and_insert(&zero).unwrap());
         assert!(tbl.contains(&zero));
-        assert!(!tbl.contains(&zero_twin));
-        assert!(tbl.check_and_insert(&zero_twin).unwrap());
         assert!(!tbl.check_and_insert(&zero).unwrap());
-        assert!(!tbl.check_and_insert(&zero_twin).unwrap());
 
-        // 256 random `(lo, hi)` pairs with their `(lo ^ 2^127, hi ^ 2^127)` twins.
-        for i in 0u64..256 {
-            let base = *blake3::hash(&i.to_le_bytes()).as_bytes();
-            let lo = u128::from_le_bytes(base[..16].try_into().unwrap());
-            let hi = u128::from_le_bytes(base[16..].try_into().unwrap());
-            let mut twin = [0u8; 32];
-            twin[..16].copy_from_slice(&(lo ^ (1u128 << 127)).to_le_bytes());
-            twin[16..].copy_from_slice(&(hi ^ (1u128 << 127)).to_le_bytes());
-            assert!(
-                tbl.check_and_insert(&base).unwrap(),
-                "fresh base nonce {i} rejected"
-            );
-            assert!(
-                tbl.check_and_insert(&twin).unwrap(),
-                "twin (lo ^ 2^127, hi ^ 2^127) collided with base nonce {i}"
-            );
-            assert!(!tbl.check_and_insert(&base).unwrap());
-            assert!(!tbl.check_and_insert(&twin).unwrap());
+        for i in 1u32..500 {
+            let mut nf = [0u8; DIGEST50_BYTES];
+            nf[0..4].copy_from_slice(&i.to_le_bytes());
+            nf[49] = (i & 0xff) as u8;
+            assert!(tbl.check_and_insert(&nf).unwrap());
+            assert!(!tbl.check_and_insert(&nf).unwrap());
         }
-        assert_eq!(tbl.len(), 2 + 256 * 2);
-    }
-
-    /// Regression test: RFC 9474 §4.3 post-sign verification catches a CRT fault before returning,
-    /// preventing Bellcore key-recovery attacks (`gcd(s^e - m, N)`).
-    #[test]
-    fn mint_blind_sign_fault_check_aborts_on_crt_fault() {
-        let mint = BlindRsaMint::keygen_from_seed([0x6Du8; 32]);
-        let msg = StampMsg::random(12, 4, StampTier::StatelessDeadDropPir);
-        let (blinded, factor) = mint.public_key().client_blind(&msg);
-
-        // Normal base-blinded CRT signing succeeds and unblinds cleanly.
-        let ok_sig = mint.mint_blind_sign(&blinded).unwrap();
-        let env = mint
-            .public_key()
-            .client_unblind(&msg, &ok_sig, &factor)
-            .unwrap();
-        assert!(mint.public_key().verify_signature(&msg, &env.sig));
-
-        // A 1-bit CRT fault MUST be caught internally and return InvalidSignature (never a faulty s).
-        assert_eq!(
-            mint.mint_blind_sign_inner(&blinded, true),
-            Err(StampError::InvalidSignature)
-        );
-    }
-
-    /// The mint never sees the blinded tier byte. A client that pays for a cheap `StatelessDroplet`
-    /// signature but blinds a message claiming `ConveyorEpochPass` must not obtain an epoch pass.
-    #[test]
-    fn cheap_tier_signature_does_not_verify_as_epoch_pass() {
-        let droplet_mint = BlindRsaMint::keygen_from_seed([0x41u8; 32]);
-        let pass_mint = BlindRsaMint::keygen_from_seed([0x42u8; 32]);
-        let droplet_pk = droplet_mint.public_key().clone();
-        let pass_pk = pass_mint.public_key().clone();
-
-        // A single key may not stand for two tiers.
-        assert_eq!(
-            TierMintKeys::single(StampTier::StatelessDroplet, droplet_pk.clone())
-                .with(StampTier::ConveyorEpochPass, droplet_pk.clone()),
-            Err(StampError::MintKeySharedAcrossTiers { first: 3, second: 1 })
-        );
-
-        let keys = TierMintKeys::single(StampTier::StatelessDroplet, droplet_pk.clone())
-            .with(StampTier::ConveyorEpochPass, pass_pk.clone())
-            .unwrap();
-        let mut verifier = RelayStampVerifier::new(9, 77, keys, 64, 1024);
-
-        // Attacker blinds an EpochPass message and has it signed at the droplet desk.
-        let forged_msg = StampMsg::random(77, 9, StampTier::ConveyorEpochPass);
-        let (blinded, factor) = droplet_pk.client_blind_epoch_pass(&forged_msg).unwrap();
-        let s_blind = droplet_mint.mint_blind_sign(&blinded).unwrap();
-        let forged_pass = droplet_pk
-            .client_unblind_epoch_pass(&forged_msg, &s_blind, &factor)
-            .unwrap();
-        assert_eq!(
-            verifier.verify_and_spend_epoch_pass(&forged_pass, 64),
-            Err(StampError::InvalidSignature)
-        );
-        assert_eq!(verifier.spent_count(), 0);
-
-        // An honest droplet stamp and an honest pass both still spend under their own tier keys.
-        let droplet = droplet_mint
-            .issue_blind_stamp(&StampMsg::random(77, 9, StampTier::StatelessDroplet))
-            .unwrap();
-        verifier
-            .verify_and_spend_compact(&droplet.to_compact(), StampTier::StatelessDroplet)
-            .unwrap();
-        let pass = pass_mint
-            .issue_epoch_pass(&StampMsg::random(77, 9, StampTier::ConveyorEpochPass))
-            .unwrap();
-        verifier.verify_and_spend_epoch_pass(&pass, 64).unwrap();
-        assert_eq!(verifier.spent_count(), 2);
-
-        // A tier with no configured key is refused outright.
-        let pir = droplet_mint
-            .issue_blind_stamp(&StampMsg::random(77, 9, StampTier::StatelessDeadDropPir))
-            .unwrap();
-        assert_eq!(
-            verifier.verify_and_spend_compact(&pir.to_compact(), StampTier::StatelessDeadDropPir),
-            Err(StampError::NoMintKeyForTier(2))
-        );
-    }
-
-    #[test]
-    fn mont_sqr_and_reduce_match_biguint_on_extremes() {
-        let mint = BlindRsaMint::keygen_from_seed([0xA5u8; 32]);
-        let pk = mint.public_key();
-        let n_big = BigUint::from_bytes_be(pk.modulus_be());
-        let e_big = BigUint::from(RSA_PUBLIC_EXPONENT);
-
-        let mut vectors: Vec<[u8; RSA_MOD_BYTES]> = vec![
-            [0u8; RSA_MOD_BYTES],
-            {
-                let mut b = [0u8; RSA_MOD_BYTES];
-                b[RSA_MOD_BYTES - 1] = 1;
-                b
-            },
-            {
-                let mut b = [0u8; RSA_MOD_BYTES];
-                b[RSA_MOD_BYTES - 1] = 2;
-                b
-            },
-            biguint_to_bytes_be(&(&n_big - BigUint::from(1u32))).unwrap(),
-            biguint_to_bytes_be(&(&n_big - BigUint::from(2u32))).unwrap(),
-            biguint_to_bytes_be(&(&n_big >> 1)).unwrap(),
-        ];
-        for _ in 0..32 {
-            let mut b = [0u8; RSA_MOD_BYTES];
-            OsRng.fill_bytes(&mut b);
-            b[0] &= 0x7f;
-            vectors.push(b);
-        }
-        for (i, x_bytes) in vectors.iter().enumerate() {
-            let x_big = BigUint::from_bytes_be(x_bytes);
-            let want = biguint_to_bytes_be(&x_big.modpow(&e_big, &n_big)).unwrap();
-            let got = limbs_to_bytes_be(&rsa_pow_65537_mont(
-                &bytes_be_to_limbs(x_bytes),
-                &pk.n,
-                &pk.r2,
-                pk.n0_prime,
-            ));
-            assert_eq!(got, want, "extreme vector {i} mismatch");
-        }
+        assert_eq!(tbl.len(), 500);
+        tbl.clear();
+        assert!(tbl.is_empty());
+        assert!(!tbl.contains(&zero));
     }
 }
