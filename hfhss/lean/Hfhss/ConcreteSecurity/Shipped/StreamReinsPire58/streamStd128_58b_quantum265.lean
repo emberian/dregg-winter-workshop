@@ -19,457 +19,351 @@ open Hfhss.ConcreteSecurity
 
 
 def streamStd128_58b.quantum265.blocks0 : List Block :=
-  [mkBlock streamStd128_58b.weights 0 4096 738 [],
-   mkBlock streamStd128_58b.weights 1 4095 738 [],
-   mkBlock streamStd128_58b.weights 2 4094 738 [],
-   mkBlock streamStd128_58b.weights 3 4093 738 [],
-   mkBlock streamStd128_58b.weights 4 4092 738 [],
-   mkBlock streamStd128_58b.weights 5 4091 738 [],
-   mkBlock streamStd128_58b.weights 6 4090 738 []]
+  [mkBlock streamStd128_58b.weights 0 4096 792 [],
+   mkBlock streamStd128_58b.weights 1 4095 792 [],
+   mkBlock streamStd128_58b.weights 2 4094 792 [],
+   mkBlock streamStd128_58b.weights 3 4093 792 [],
+   mkBlock streamStd128_58b.weights 4 4092 792 [],
+   mkBlock streamStd128_58b.weights 5 4091 792 [],
+   mkBlock streamStd128_58b.weights 6 4090 792 [],
+   mkBlock streamStd128_58b.weights 7 4089 792 [],
+   mkBlock streamStd128_58b.weights 8 4088 792 [],
+   mkBlock streamStd128_58b.weights 9 4087 792 []]
 
 def streamStd128_58b.quantum265.blocks1 : List Block :=
-  [mkBlock streamStd128_58b.weights 7 4089 738 [],
-   mkBlock streamStd128_58b.weights 8 4088 738 [],
-   mkBlock streamStd128_58b.weights 9 4087 738 [],
-   mkBlock streamStd128_58b.weights 10 4086 738 [],
-   mkBlock streamStd128_58b.weights 11 4085 738 [],
-   mkBlock streamStd128_58b.weights 12 4084 738 [],
-   mkBlock streamStd128_58b.weights 13 4083 738 []]
+  [mkBlock streamStd128_58b.weights 10 4086 792 [],
+   mkBlock streamStd128_58b.weights 11 4085 792 [],
+   mkBlock streamStd128_58b.weights 12 4084 792 [],
+   mkBlock streamStd128_58b.weights 13 4083 792 [],
+   mkBlock streamStd128_58b.weights 14 4082 792 [],
+   mkBlock streamStd128_58b.weights 15 4081 792 [],
+   mkBlock streamStd128_58b.weights 16 4080 792 [],
+   mkBlock streamStd128_58b.weights 17 4079 792 [],
+   mkBlock streamStd128_58b.weights 18 4078 792 [],
+   mkBlock streamStd128_58b.weights 19 4077 792 []]
 
 def streamStd128_58b.quantum265.blocks2 : List Block :=
-  [mkBlock streamStd128_58b.weights 14 4082 738 [],
-   mkBlock streamStd128_58b.weights 15 4081 738 [],
-   mkBlock streamStd128_58b.weights 16 4080 738 [],
-   mkBlock streamStd128_58b.weights 17 4079 738 [],
-   mkBlock streamStd128_58b.weights 18 4078 738 [],
-   mkBlock streamStd128_58b.weights 19 4077 738 [],
-   mkBlock streamStd128_58b.weights 20 4076 738 []]
+  [mkBlock streamStd128_58b.weights 20 4076 792 [],
+   mkBlock streamStd128_58b.weights 21 4075 792 [],
+   mkBlock streamStd128_58b.weights 22 4074 792 [],
+   mkBlock streamStd128_58b.weights 23 4073 792 [],
+   mkBlock streamStd128_58b.weights 24 4072 792 [],
+   mkBlock streamStd128_58b.weights 25 4071 792 [],
+   mkBlock streamStd128_58b.weights 26 4070 792 [],
+   mkBlock streamStd128_58b.weights 27 4069 792 [],
+   mkBlock streamStd128_58b.weights 28 4068 792 [],
+   mkBlock streamStd128_58b.weights 29 4067 792 []]
 
 def streamStd128_58b.quantum265.blocks3 : List Block :=
-  [mkBlock streamStd128_58b.weights 21 4075 738 [],
-   mkBlock streamStd128_58b.weights 22 4074 738 [],
-   mkBlock streamStd128_58b.weights 23 4073 738 [],
-   mkBlock streamStd128_58b.weights 24 4072 738 [],
-   mkBlock streamStd128_58b.weights 25 4071 738 [],
-   mkBlock streamStd128_58b.weights 26 4070 738 [],
-   mkBlock streamStd128_58b.weights 27 4069 738 []]
+  [mkBlock streamStd128_58b.weights 30 4066 792 [],
+   mkBlock streamStd128_58b.weights 31 4065 792 [],
+   mkBlock streamStd128_58b.weights 32 4064 792 [],
+   mkBlock streamStd128_58b.weights 33 4063 792 [],
+   mkBlock streamStd128_58b.weights 34 4062 792 [],
+   mkBlock streamStd128_58b.weights 35 4061 792 [],
+   mkBlock streamStd128_58b.weights 36 4060 792 [],
+   mkBlock streamStd128_58b.weights 37 4059 792 [],
+   mkBlock streamStd128_58b.weights 38 4058 792 [],
+   mkBlock streamStd128_58b.weights 39 4057 792 []]
 
 def streamStd128_58b.quantum265.blocks4 : List Block :=
-  [mkBlock streamStd128_58b.weights 28 4068 738 [],
-   mkBlock streamStd128_58b.weights 29 4067 738 [],
-   mkBlock streamStd128_58b.weights 30 4066 738 [],
-   mkBlock streamStd128_58b.weights 31 4065 738 [],
-   mkBlock streamStd128_58b.weights 32 4064 738 [],
-   mkBlock streamStd128_58b.weights 33 4063 738 [],
-   mkBlock streamStd128_58b.weights 34 4062 738 []]
+  [mkBlock streamStd128_58b.weights 40 4056 792 [],
+   mkBlock streamStd128_58b.weights 41 4055 792 [],
+   mkBlock streamStd128_58b.weights 42 4054 792 [],
+   mkBlock streamStd128_58b.weights 43 4053 792 [],
+   mkBlock streamStd128_58b.weights 44 4052 792 [],
+   mkBlock streamStd128_58b.weights 45 4051 792 [],
+   mkBlock streamStd128_58b.weights 46 4050 792 [128],
+   mkBlock streamStd128_58b.weights 47 4049 792 [130],
+   mkBlock streamStd128_58b.weights 48 4048 792 [133],
+   mkBlock streamStd128_58b.weights 49 4047 792 [136]]
 
 def streamStd128_58b.quantum265.blocks5 : List Block :=
-  [mkBlock streamStd128_58b.weights 35 4061 738 [],
-   mkBlock streamStd128_58b.weights 36 4060 738 [],
-   mkBlock streamStd128_58b.weights 37 4059 738 [],
-   mkBlock streamStd128_58b.weights 38 4058 738 [],
-   mkBlock streamStd128_58b.weights 39 4057 738 [],
-   mkBlock streamStd128_58b.weights 40 4056 738 [],
-   mkBlock streamStd128_58b.weights 41 4055 738 []]
+  [mkBlock streamStd128_58b.weights 50 4046 792 [138],
+   mkBlock streamStd128_58b.weights 51 4045 792 [141],
+   mkBlock streamStd128_58b.weights 52 4044 792 [144],
+   mkBlock streamStd128_58b.weights 53 4043 792 [147],
+   mkBlock streamStd128_58b.weights 54 4042 792 [149],
+   mkBlock streamStd128_58b.weights 55 4041 792 [152],
+   mkBlock streamStd128_58b.weights 56 4040 792 [155],
+   mkBlock streamStd128_58b.weights 57 4039 792 [158],
+   mkBlock streamStd128_58b.weights 58 4038 792 [160],
+   mkBlock streamStd128_58b.weights 59 4037 792 [163]]
 
 def streamStd128_58b.quantum265.blocks6 : List Block :=
-  [mkBlock streamStd128_58b.weights 42 4054 738 [],
-   mkBlock streamStd128_58b.weights 43 4053 738 [],
-   mkBlock streamStd128_58b.weights 44 4052 738 [],
-   mkBlock streamStd128_58b.weights 45 4051 738 [],
-   mkBlock streamStd128_58b.weights 46 4050 738 [],
-   mkBlock streamStd128_58b.weights 47 4049 738 [],
-   mkBlock streamStd128_58b.weights 48 4048 738 []]
+  [mkBlock streamStd128_58b.weights 60 4036 792 [166],
+   mkBlock streamStd128_58b.weights 61 4035 792 [168, 169],
+   mkBlock streamStd128_58b.weights 62 4034 792 [171, 172],
+   mkBlock streamStd128_58b.weights 63 4033 792 [174, 175],
+   mkBlock streamStd128_58b.weights 64 4032 792 [177],
+   mkBlock streamStd128_58b.weights 65 4031 792 [179, 180],
+   mkBlock streamStd128_58b.weights 66 4030 792 [182, 183],
+   mkBlock streamStd128_58b.weights 67 4029 792 [185, 186],
+   mkBlock streamStd128_58b.weights 68 4028 792 [187, 188]]
 
 def streamStd128_58b.quantum265.blocks7 : List Block :=
-  [mkBlock streamStd128_58b.weights 49 4047 738 [],
-   mkBlock streamStd128_58b.weights 50 4046 738 [],
-   mkBlock streamStd128_58b.weights 51 4045 738 [],
-   mkBlock streamStd128_58b.weights 52 4044 738 [],
-   mkBlock streamStd128_58b.weights 53 4043 738 [],
-   mkBlock streamStd128_58b.weights 54 4042 738 [],
-   mkBlock streamStd128_58b.weights 55 4041 738 []]
+  [mkBlock streamStd128_58b.weights 69 4027 792 [190, 192],
+   mkBlock streamStd128_58b.weights 70 4026 792 [193, 195],
+   mkBlock streamStd128_58b.weights 71 4025 792 [195, 196],
+   mkBlock streamStd128_58b.weights 72 4024 792 [198, 200],
+   mkBlock streamStd128_58b.weights 73 4023 792 [201],
+   mkBlock streamStd128_58b.weights 74 4022 792 [203, 204],
+   mkBlock streamStd128_58b.weights 75 4021 792 [206, 208],
+   mkBlock streamStd128_58b.weights 76 4020 792 [209],
+   mkBlock streamStd128_58b.weights 77 4019 792 [211, 214]]
 
 def streamStd128_58b.quantum265.blocks8 : List Block :=
-  [mkBlock streamStd128_58b.weights 56 4040 738 [],
-   mkBlock streamStd128_58b.weights 57 4039 738 [],
-   mkBlock streamStd128_58b.weights 58 4038 738 [],
-   mkBlock streamStd128_58b.weights 59 4037 738 [],
-   mkBlock streamStd128_58b.weights 60 4036 738 [],
-   mkBlock streamStd128_58b.weights 61 4035 738 [],
-   mkBlock streamStd128_58b.weights 62 4034 738 []]
+  [mkBlock streamStd128_58b.weights 78 4018 792 [214],
+   mkBlock streamStd128_58b.weights 79 4017 792 [217],
+   mkBlock streamStd128_58b.weights 80 4016 792 [219],
+   mkBlock streamStd128_58b.weights 81 4015 792 [222],
+   mkBlock streamStd128_58b.weights 82 4014 792 [225],
+   mkBlock streamStd128_58b.weights 83 4013 792 [228],
+   mkBlock streamStd128_58b.weights 84 4012 792 [230],
+   mkBlock streamStd128_58b.weights 85 4011 792 [233],
+   mkBlock streamStd128_58b.weights 86 4010 792 [236],
+   mkBlock streamStd128_58b.weights 87 4009 792 [239]]
 
 def streamStd128_58b.quantum265.blocks9 : List Block :=
-  [mkBlock streamStd128_58b.weights 63 4033 738 [],
-   mkBlock streamStd128_58b.weights 64 4032 738 [],
-   mkBlock streamStd128_58b.weights 65 4031 738 [],
-   mkBlock streamStd128_58b.weights 66 4030 738 [],
-   mkBlock streamStd128_58b.weights 67 4029 738 [],
-   mkBlock streamStd128_58b.weights 68 4028 738 [],
-   mkBlock streamStd128_58b.weights 69 4027 738 []]
+  [mkBlock streamStd128_58b.weights 88 4008 792 [241],
+   mkBlock streamStd128_58b.weights 89 4007 792 [244],
+   mkBlock streamStd128_58b.weights 90 4006 792 [247],
+   mkBlock streamStd128_58b.weights 91 4005 792 [249],
+   mkBlock streamStd128_58b.weights 92 4004 792 [252],
+   mkBlock streamStd128_58b.weights 93 4003 792 [255],
+   mkBlock streamStd128_58b.weights 94 4002 792 [257],
+   mkBlock streamStd128_58b.weights 95 4001 792 [260],
+   mkBlock streamStd128_58b.weights 96 4000 792 [263],
+   mkBlock streamStd128_58b.weights 97 3999 792 [265]]
 
 def streamStd128_58b.quantum265.blocks10 : List Block :=
-  [mkBlock streamStd128_58b.weights 70 4026 738 [],
-   mkBlock streamStd128_58b.weights 71 4025 738 [],
-   mkBlock streamStd128_58b.weights 72 4024 738 [],
-   mkBlock streamStd128_58b.weights 73 4023 738 [],
-   mkBlock streamStd128_58b.weights 74 4022 738 [],
-   mkBlock streamStd128_58b.weights 75 4021 738 [],
-   mkBlock streamStd128_58b.weights 76 4020 738 []]
+  [mkBlock streamStd128_58b.weights 98 3998 792 [268],
+   mkBlock streamStd128_58b.weights 99 3997 792 [271],
+   mkBlock streamStd128_58b.weights 100 3996 792 [273],
+   mkBlock streamStd128_58b.weights 101 3995 792 [276],
+   mkBlock streamStd128_58b.weights 102 3994 792 [279],
+   mkBlock streamStd128_58b.weights 103 3993 792 [281],
+   mkBlock streamStd128_58b.weights 104 3992 792 [284],
+   mkBlock streamStd128_58b.weights 105 3991 792 [287],
+   mkBlock streamStd128_58b.weights 106 3990 792 [290],
+   mkBlock streamStd128_58b.weights 107 3989 792 [292]]
 
 def streamStd128_58b.quantum265.blocks11 : List Block :=
-  [mkBlock streamStd128_58b.weights 77 4019 738 [],
-   mkBlock streamStd128_58b.weights 78 4018 738 [],
-   mkBlock streamStd128_58b.weights 79 4017 738 [],
-   mkBlock streamStd128_58b.weights 80 4016 738 [],
-   mkBlock streamStd128_58b.weights 81 4015 738 [],
-   mkBlock streamStd128_58b.weights 82 4014 738 [],
-   mkBlock streamStd128_58b.weights 83 4013 738 []]
+  [mkBlock streamStd128_58b.weights 108 3988 792 [295],
+   mkBlock streamStd128_58b.weights 109 3987 792 [298],
+   mkBlock streamStd128_58b.weights 110 3986 792 [301],
+   mkBlock streamStd128_58b.weights 111 3985 792 [303],
+   mkBlock streamStd128_58b.weights 112 3984 792 [306],
+   mkBlock streamStd128_58b.weights 113 3983 792 [309],
+   mkBlock streamStd128_58b.weights 114 3982 792 [311],
+   mkBlock streamStd128_58b.weights 115 3981 792 [314],
+   mkBlock streamStd128_58b.weights 116 3980 792 [317],
+   mkBlock streamStd128_58b.weights 117 3979 792 [320]]
 
 def streamStd128_58b.quantum265.blocks12 : List Block :=
-  [mkBlock streamStd128_58b.weights 84 4012 738 [],
-   mkBlock streamStd128_58b.weights 85 4011 738 [],
-   mkBlock streamStd128_58b.weights 86 4010 738 [],
-   mkBlock streamStd128_58b.weights 87 4009 738 [],
-   mkBlock streamStd128_58b.weights 88 4008 738 [],
-   mkBlock streamStd128_58b.weights 89 4007 738 [],
-   mkBlock streamStd128_58b.weights 90 4006 738 []]
+  [mkBlock streamStd128_58b.weights 118 3978 792 [322],
+   mkBlock streamStd128_58b.weights 119 3977 792 [325],
+   mkBlock streamStd128_58b.weights 120 3976 792 [328],
+   mkBlock streamStd128_58b.weights 121 3975 792 [330],
+   mkBlock streamStd128_58b.weights 122 3974 792 [333],
+   mkBlock streamStd128_58b.weights 123 3973 792 [336],
+   mkBlock streamStd128_58b.weights 124 3972 792 [338],
+   mkBlock streamStd128_58b.weights 125 3971 792 [341],
+   mkBlock streamStd128_58b.weights 126 3970 792 [343],
+   mkBlock streamStd128_58b.weights 127 3969 792 [346]]
 
 def streamStd128_58b.quantum265.blocks13 : List Block :=
-  [mkBlock streamStd128_58b.weights 91 4005 738 [],
-   mkBlock streamStd128_58b.weights 92 4004 738 [],
-   mkBlock streamStd128_58b.weights 93 4003 738 [],
-   mkBlock streamStd128_58b.weights 94 4002 738 [],
-   mkBlock streamStd128_58b.weights 95 4001 738 [],
-   mkBlock streamStd128_58b.weights 96 4000 738 [],
-   mkBlock streamStd128_58b.weights 97 3999 738 []]
+  [mkBlock streamStd128_58b.weights 128 3968 792 [349],
+   mkBlock streamStd128_58b.weights 129 3967 792 [352],
+   mkBlock streamStd128_58b.weights 130 3966 792 [354],
+   mkBlock streamStd128_58b.weights 131 3965 792 [357],
+   mkBlock streamStd128_58b.weights 132 3964 792 [360],
+   mkBlock streamStd128_58b.weights 133 3963 792 [362],
+   mkBlock streamStd128_58b.weights 134 3962 792 [365],
+   mkBlock streamStd128_58b.weights 135 3961 792 [368],
+   mkBlock streamStd128_58b.weights 136 3960 792 [371],
+   mkBlock streamStd128_58b.weights 137 3959 792 [373]]
 
 def streamStd128_58b.quantum265.blocks14 : List Block :=
-  [mkBlock streamStd128_58b.weights 98 3998 738 [],
-   mkBlock streamStd128_58b.weights 99 3997 738 [],
-   mkBlock streamStd128_58b.weights 100 3996 738 [],
-   mkBlock streamStd128_58b.weights 101 3995 738 [],
-   mkBlock streamStd128_58b.weights 102 3994 738 [],
-   mkBlock streamStd128_58b.weights 103 3993 738 [],
-   mkBlock streamStd128_58b.weights 104 3992 738 []]
+  [mkBlock streamStd128_58b.weights 138 3958 792 [376],
+   mkBlock streamStd128_58b.weights 139 3957 792 [379],
+   mkBlock streamStd128_58b.weights 140 3956 792 [382],
+   mkBlock streamStd128_58b.weights 141 3955 792 [384],
+   mkBlock streamStd128_58b.weights 142 3954 792 [387],
+   mkBlock streamStd128_58b.weights 143 3953 792 [390],
+   mkBlock streamStd128_58b.weights 144 3952 792 [392],
+   mkBlock streamStd128_58b.weights 145 3951 792 [395],
+   mkBlock streamStd128_58b.weights 146 3950 792 [398],
+   mkBlock streamStd128_58b.weights 147 3949 792 [400]]
 
 def streamStd128_58b.quantum265.blocks15 : List Block :=
-  [mkBlock streamStd128_58b.weights 105 3991 738 [],
-   mkBlock streamStd128_58b.weights 106 3990 738 [],
-   mkBlock streamStd128_58b.weights 107 3989 738 [],
-   mkBlock streamStd128_58b.weights 108 3988 738 [],
-   mkBlock streamStd128_58b.weights 109 3987 738 [],
-   mkBlock streamStd128_58b.weights 110 3986 738 [],
-   mkBlock streamStd128_58b.weights 111 3985 738 []]
+  [mkBlock streamStd128_58b.weights 148 3948 792 [403],
+   mkBlock streamStd128_58b.weights 149 3947 792 [406],
+   mkBlock streamStd128_58b.weights 150 3946 792 [408],
+   mkBlock streamStd128_58b.weights 151 3945 792 [411],
+   mkBlock streamStd128_58b.weights 152 3944 792 [414],
+   mkBlock streamStd128_58b.weights 153 3943 792 [416],
+   mkBlock streamStd128_58b.weights 154 3942 792 [419],
+   mkBlock streamStd128_58b.weights 155 3941 792 [422],
+   mkBlock streamStd128_58b.weights 156 3940 792 [424],
+   mkBlock streamStd128_58b.weights 157 3939 792 [427]]
 
 def streamStd128_58b.quantum265.blocks16 : List Block :=
-  [mkBlock streamStd128_58b.weights 112 3984 738 [],
-   mkBlock streamStd128_58b.weights 113 3983 738 [176],
-   mkBlock streamStd128_58b.weights 114 3982 738 [178],
-   mkBlock streamStd128_58b.weights 115 3981 738 [179],
-   mkBlock streamStd128_58b.weights 116 3980 738 [181],
-   mkBlock streamStd128_58b.weights 117 3979 738 [182],
-   mkBlock streamStd128_58b.weights 118 3978 738 [183]]
+  [mkBlock streamStd128_58b.weights 158 3938 792 [430],
+   mkBlock streamStd128_58b.weights 159 3937 792 [433],
+   mkBlock streamStd128_58b.weights 160 3933 792 [435],
+   mkBlock streamStd128_58b.weights 164 3930 792 [446]]
 
-def streamStd128_58b.quantum265.blocks17 : List Block :=
-  [mkBlock streamStd128_58b.weights 119 3977 738 [185],
-   mkBlock streamStd128_58b.weights 120 3976 738 [187],
-   mkBlock streamStd128_58b.weights 121 3975 738 [188],
-   mkBlock streamStd128_58b.weights 122 3974 738 [189],
-   mkBlock streamStd128_58b.weights 123 3973 738 [191],
-   mkBlock streamStd128_58b.weights 124 3972 738 [193],
-   mkBlock streamStd128_58b.weights 125 3971 738 [194]]
+def streamStd128_58b.quantum265.blocks17.b : Block :=
+  mkBlock streamStd128_58b.weights 167 0 50 [60, 65, 73, 79, 87, 93, 101, 107, 115, 121, 129, 135, 143, 149, 157, 163, 171, 177, 185, 191, 199, 205, 213, 219, 227, 233, 241, 247, 255, 261, 269, 275, 283, 289, 297, 303, 311, 317, 325, 331, 339, 345, 353, 359, 367, 373, 381, 387, 395, 401, 409, 415, 423, 429, 437, 443, 451, 459, 464]
 
-def streamStd128_58b.quantum265.blocks18 : List Block :=
-  [mkBlock streamStd128_58b.weights 126 3970 738 [195],
-   mkBlock streamStd128_58b.weights 127 3969 738 [197],
-   mkBlock streamStd128_58b.weights 128 3968 738 [198],
-   mkBlock streamStd128_58b.weights 129 3967 738 [199],
-   mkBlock streamStd128_58b.weights 130 3966 738 [201],
-   mkBlock streamStd128_58b.weights 131 3965 738 [203],
-   mkBlock streamStd128_58b.weights 132 3964 738 [204]]
-
-def streamStd128_58b.quantum265.blocks19 : List Block :=
-  [mkBlock streamStd128_58b.weights 133 3963 738 [205],
-   mkBlock streamStd128_58b.weights 134 3962 738 [207],
-   mkBlock streamStd128_58b.weights 135 3961 738 [208],
-   mkBlock streamStd128_58b.weights 136 3960 738 [210],
-   mkBlock streamStd128_58b.weights 137 3959 738 [211],
-   mkBlock streamStd128_58b.weights 138 3958 738 [213],
-   mkBlock streamStd128_58b.weights 139 3957 738 [214]]
-
-def streamStd128_58b.quantum265.blocks20 : List Block :=
-  [mkBlock streamStd128_58b.weights 140 3956 738 [215],
-   mkBlock streamStd128_58b.weights 141 3955 738 [217],
-   mkBlock streamStd128_58b.weights 142 3954 738 [218],
-   mkBlock streamStd128_58b.weights 143 3953 738 [220],
-   mkBlock streamStd128_58b.weights 144 3952 738 [221],
-   mkBlock streamStd128_58b.weights 145 3951 738 [223],
-   mkBlock streamStd128_58b.weights 146 3950 738 [224]]
-
-def streamStd128_58b.quantum265.blocks21 : List Block :=
-  [mkBlock streamStd128_58b.weights 147 3949 738 [226],
-   mkBlock streamStd128_58b.weights 148 3948 738 [227],
-   mkBlock streamStd128_58b.weights 149 3947 738 [228],
-   mkBlock streamStd128_58b.weights 150 3946 738 [230],
-   mkBlock streamStd128_58b.weights 151 3945 738 [232],
-   mkBlock streamStd128_58b.weights 152 3944 738 [233],
-   mkBlock streamStd128_58b.weights 153 3943 738 [234]]
-
-def streamStd128_58b.quantum265.blocks22 : List Block :=
-  [mkBlock streamStd128_58b.weights 154 3942 738 [236],
-   mkBlock streamStd128_58b.weights 155 3941 738 [237],
-   mkBlock streamStd128_58b.weights 156 3940 738 [239],
-   mkBlock streamStd128_58b.weights 157 3939 738 [240],
-   mkBlock streamStd128_58b.weights 158 3938 738 [242],
-   mkBlock streamStd128_58b.weights 159 3937 738 [243],
-   mkBlock streamStd128_58b.weights 160 3933 738 [244, 246]]
-
-def streamStd128_58b.quantum265.blocks23 : List Block :=
-  [mkBlock streamStd128_58b.weights 164 3929 738 [250, 256],
-   mkBlock streamStd128_58b.weights 168 3925 738 [256, 263],
-   mkBlock streamStd128_58b.weights 172 3921 738 [262, 267],
-   mkBlock streamStd128_58b.weights 176 3917 738 [268, 274],
-   mkBlock streamStd128_58b.weights 180 3913 738 [273, 281],
-   mkBlock streamStd128_58b.weights 184 3909 738 [279, 288],
-   mkBlock streamStd128_58b.weights 188 3905 738 [284, 294]]
-
-def streamStd128_58b.quantum265.blocks24 : List Block :=
-  [mkBlock streamStd128_58b.weights 192 3901 738 [290, 300],
-   mkBlock streamStd128_58b.weights 196 3897 738 [296, 307],
-   mkBlock streamStd128_58b.weights 200 3893 738 [302, 312],
-   mkBlock streamStd128_58b.weights 204 3889 738 [308, 320],
-   mkBlock streamStd128_58b.weights 208 3885 738 [314, 324],
-   mkBlock streamStd128_58b.weights 212 3881 738 [319, 331],
-   mkBlock streamStd128_58b.weights 216 3877 738 [325, 339]]
-
-def streamStd128_58b.quantum265.blocks25 : List Block :=
-  [mkBlock streamStd128_58b.weights 220 3873 738 [331, 344],
-   mkBlock streamStd128_58b.weights 224 3869 738 [337, 340],
-   mkBlock streamStd128_58b.weights 228 3865 738 [343, 344],
-   mkBlock streamStd128_58b.weights 232 3861 738 [348],
-   mkBlock streamStd128_58b.weights 236 3857 738 [354],
-   mkBlock streamStd128_58b.weights 240 3853 738 [360],
-   mkBlock streamStd128_58b.weights 244 3849 738 [366]]
-
-def streamStd128_58b.quantum265.blocks26 : List Block :=
-  [mkBlock streamStd128_58b.weights 248 3845 738 [372],
-   mkBlock streamStd128_58b.weights 252 3841 738 [377],
-   mkBlock streamStd128_58b.weights 256 3837 738 [383],
-   mkBlock streamStd128_58b.weights 260 3833 738 [389],
-   mkBlock streamStd128_58b.weights 264 3829 738 [395],
-   mkBlock streamStd128_58b.weights 268 3825 738 [401],
-   mkBlock streamStd128_58b.weights 272 3821 738 [406]]
-
-def streamStd128_58b.quantum265.blocks27 : List Block :=
-  [mkBlock streamStd128_58b.weights 276 3817 738 [412],
-   mkBlock streamStd128_58b.weights 280 3813 738 [418]]
-
-def streamStd128_58b.quantum265.blocks28.b : Block :=
-  mkBlock streamStd128_58b.weights 284 0 50 [59, 65, 71, 77, 83, 89, 95, 101, 107, 113, 119, 125, 131, 137, 143, 149, 155, 161, 167, 173, 179, 185, 191, 197, 203, 209, 215, 221, 227, 233, 239, 245, 251, 257, 263, 269, 275, 281, 287, 293, 299, 305, 311, 317, 323, 329, 335, 341, 347, 353, 359, 365, 371, 377, 383, 389, 395, 401, 407, 413, 419, 425, 431, 437, 443]
-
-def streamStd128_58b.quantum265.blocks28 : List Block := [streamStd128_58b.quantum265.blocks28.b]
+def streamStd128_58b.quantum265.blocks17 : List Block := [streamStd128_58b.quantum265.blocks17.b]
 
 def streamStd128_58b.quantum265.blocks : List Block :=
-  streamStd128_58b.quantum265.blocks0 ++ (streamStd128_58b.quantum265.blocks1 ++ (streamStd128_58b.quantum265.blocks2 ++ (streamStd128_58b.quantum265.blocks3 ++ (streamStd128_58b.quantum265.blocks4 ++ (streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))))))))))))))))))))
+  streamStd128_58b.quantum265.blocks0 ++ (streamStd128_58b.quantum265.blocks1 ++ (streamStd128_58b.quantum265.blocks2 ++ (streamStd128_58b.quantum265.blocks3 ++ (streamStd128_58b.quantum265.blocks4 ++ (streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17)))))))))))))))))
 
 theorem streamStd128_58b.quantum265.hyb0 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks0 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks0 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb1 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks1 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks1 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb2 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks2 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks2 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb3 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks3 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks3 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb4 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks4 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks4 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb5 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks5 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks5 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb6 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks6 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks6 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb7 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks7 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks7 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb8 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks8 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks8 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb9 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks9 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks9 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb10 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks10 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks10 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb11 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks11 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks11 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb12 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks12 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks12 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb13 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks13 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks13 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb14 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks14 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks14 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb15 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks15 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks15 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
 
 theorem streamStd128_58b.quantum265.hyb16 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks16 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks16 = true :=
+  hybridChunkOK_of_from (s := 792) (by decide +kernel)
+
+theorem streamStd128_58b.quantum265.hyb17.s0 :
+    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights streamStd128_58b.quantum265.blocks17.b 50 97 = true := by decide +kernel
+
+theorem streamStd128_58b.quantum265.hyb17.s1 :
+    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights streamStd128_58b.quantum265.blocks17.b 147 97 = true := by decide +kernel
+
+theorem streamStd128_58b.quantum265.hyb17.s2 :
+    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights streamStd128_58b.quantum265.blocks17.b 244 97 = true := by decide +kernel
+
+theorem streamStd128_58b.quantum265.hyb17.s3 :
+    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights streamStd128_58b.quantum265.blocks17.b 341 97 = true := by decide +kernel
+
+theorem streamStd128_58b.quantum265.hyb17.s4 :
+    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights streamStd128_58b.quantum265.blocks17.b 438 97 = true := by decide +kernel
+
+theorem streamStd128_58b.quantum265.hyb17.s5 :
+    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights streamStd128_58b.quantum265.blocks17.b 535 97 = true := by decide +kernel
+
+theorem streamStd128_58b.quantum265.hyb17.s6 :
+    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights streamStd128_58b.quantum265.blocks17.b 632 97 = true := by decide +kernel
+
+theorem streamStd128_58b.quantum265.hyb17.s7 :
+    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights streamStd128_58b.quantum265.blocks17.b 729 97 = true := by decide +kernel
 
 theorem streamStd128_58b.quantum265.hyb17 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks17 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb18 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks18 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb19 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks19 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb20 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks20 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb21 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks21 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb22 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks22 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb23 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks23 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb24 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks24 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb25 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks25 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb26 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks26 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb27 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks27 = true :=
-  hybridChunkOK_of_from (s := 738) (by decide +kernel)
-
-theorem streamStd128_58b.quantum265.hyb28.s0 :
-    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights streamStd128_58b.quantum265.blocks28.b 50 91 = true := by decide +kernel
-
-theorem streamStd128_58b.quantum265.hyb28.s1 :
-    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights streamStd128_58b.quantum265.blocks28.b 141 92 = true := by decide +kernel
-
-theorem streamStd128_58b.quantum265.hyb28.s2 :
-    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights streamStd128_58b.quantum265.blocks28.b 233 92 = true := by decide +kernel
-
-theorem streamStd128_58b.quantum265.hyb28.s3 :
-    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights streamStd128_58b.quantum265.blocks28.b 325 92 = true := by decide +kernel
-
-theorem streamStd128_58b.quantum265.hyb28.s4 :
-    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights streamStd128_58b.quantum265.blocks28.b 417 91 = true := by decide +kernel
-
-theorem streamStd128_58b.quantum265.hyb28.s5 :
-    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights streamStd128_58b.quantum265.blocks28.b 508 92 = true := by decide +kernel
-
-theorem streamStd128_58b.quantum265.hyb28.s6 :
-    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights streamStd128_58b.quantum265.blocks28.b 600 92 = true := by decide +kernel
-
-theorem streamStd128_58b.quantum265.hyb28.s7 :
-    blockSliceOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights streamStd128_58b.quantum265.blocks28.b 692 92 = true := by decide +kernel
-
-theorem streamStd128_58b.quantum265.hyb28 :
-    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks28 = true :=
+    hybridChunkOK streamStd128_58b.params spikeQuantum (log2Hi 8192) 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks17 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
-    (blockSliceOK_join (s' := 141) (k₂ := 643) (k := 734)
-      streamStd128_58b.quantum265.hyb28.s0 (blockSliceOK_join (s' := 233) (k₂ := 551) (k := 643)
-      streamStd128_58b.quantum265.hyb28.s1 (blockSliceOK_join (s' := 325) (k₂ := 459) (k := 551)
-      streamStd128_58b.quantum265.hyb28.s2 (blockSliceOK_join (s' := 417) (k₂ := 367) (k := 459)
-      streamStd128_58b.quantum265.hyb28.s3 (blockSliceOK_join (s' := 508) (k₂ := 276) (k := 367)
-      streamStd128_58b.quantum265.hyb28.s4 (blockSliceOK_join (s' := 600) (k₂ := 184) (k := 276)
-      streamStd128_58b.quantum265.hyb28.s5 (blockSliceOK_join (s' := 692) (k₂ := 92) (k := 184)
-      streamStd128_58b.quantum265.hyb28.s6 streamStd128_58b.quantum265.hyb28.s7 rfl rfl) rfl rfl) rfl rfl) rfl rfl) rfl rfl) rfl rfl) rfl rfl))
+    (blockSliceOK_join (s' := 147) (k₂ := 679) (k := 776)
+      streamStd128_58b.quantum265.hyb17.s0 (blockSliceOK_join (s' := 244) (k₂ := 582) (k := 679)
+      streamStd128_58b.quantum265.hyb17.s1 (blockSliceOK_join (s' := 341) (k₂ := 485) (k := 582)
+      streamStd128_58b.quantum265.hyb17.s2 (blockSliceOK_join (s' := 438) (k₂ := 388) (k := 485)
+      streamStd128_58b.quantum265.hyb17.s3 (blockSliceOK_join (s' := 535) (k₂ := 291) (k := 388)
+      streamStd128_58b.quantum265.hyb17.s4 (blockSliceOK_join (s' := 632) (k₂ := 194) (k := 291)
+      streamStd128_58b.quantum265.hyb17.s5 (blockSliceOK_join (s' := 729) (k₂ := 97) (k := 194)
+      streamStd128_58b.quantum265.hyb17.s6 streamStd128_58b.quantum265.hyb17.s7 rfl rfl) rfl rfl) rfl rfl) rfl rfl) rfl rfl) rfl rfl) rfl rfl))
 
 theorem streamStd128_58b.quantum265.hybPre :
-    hybridPreOK streamStd128_58b.params spikeQuantum 2077 10 streamStd128_58b.weights 784 3813 738 streamStd128_58b.quantum265.blocks = true := by decide +kernel
+    hybridPreOK streamStd128_58b.params spikeQuantum 1094 5 streamStd128_58b.weights 826 3930 792 streamStd128_58b.quantum265.blocks = true := by decide +kernel
 
-/-- `streamStd128_58b`, quantum265: primal `β ≥ 814` (215.7 bits), dual `≥ 215.1`, hybrid `≥ 207.7` bits. -/
+/-- `streamStd128_58b`, quantum265: primal `β ≥ 840` (222.6 bits), dual `≥ 222.0`, hybrid `≥ 218.8` bits. -/
 theorem streamStd128_58b.quantum265 :
-    RowBoundAut streamStd128_58b.params spikeQuantum 8192 streamStd128_58b.weights 814 (2151, 10) (2077, 10) :=
-  @rowBoundAut_of_fast_parts streamStd128_58b.params spikeQuantum 8192 streamStd128_58b.weights 814 (2151, 10) (2077, 10) 812 784 3813 738 streamStd128_58b.quantum265.blocks
+    RowBoundAut streamStd128_58b.params spikeQuantum 8192 streamStd128_58b.weights 840 (222, 1) (1094, 5) :=
+  @rowBoundAut_of_fast_parts streamStd128_58b.params spikeQuantum 8192 streamStd128_58b.weights 840 (222, 1) (1094, 5) 838 826 3930 792 streamStd128_58b.quantum265.blocks
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
     (by decide +kernel) streamStd128_58b.quantum265.hybPre
-    ((hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks0) (b := streamStd128_58b.quantum265.blocks1 ++ (streamStd128_58b.quantum265.blocks2 ++ (streamStd128_58b.quantum265.blocks3 ++ (streamStd128_58b.quantum265.blocks4 ++ (streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))))))))))))))))))))
-      streamStd128_58b.quantum265.hyb0 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks1) (b := streamStd128_58b.quantum265.blocks2 ++ (streamStd128_58b.quantum265.blocks3 ++ (streamStd128_58b.quantum265.blocks4 ++ (streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))))))))))))))))))))))
-      streamStd128_58b.quantum265.hyb1 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks2) (b := streamStd128_58b.quantum265.blocks3 ++ (streamStd128_58b.quantum265.blocks4 ++ (streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))))))))))))))))))
-      streamStd128_58b.quantum265.hyb2 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks3) (b := streamStd128_58b.quantum265.blocks4 ++ (streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))))))))))))))))))))
-      streamStd128_58b.quantum265.hyb3 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks4) (b := streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))))))))))))))))
-      streamStd128_58b.quantum265.hyb4 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks5) (b := streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))))))))))))))))))
-      streamStd128_58b.quantum265.hyb5 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks6) (b := streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))))))))))))))
-      streamStd128_58b.quantum265.hyb6 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks7) (b := streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))))))))))))))))
-      streamStd128_58b.quantum265.hyb7 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks8) (b := streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))))))))))))
-      streamStd128_58b.quantum265.hyb8 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks9) (b := streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))))))))))))))
-      streamStd128_58b.quantum265.hyb9 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks10) (b := streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))))))))))
-      streamStd128_58b.quantum265.hyb10 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks11) (b := streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))))))))))))
-      streamStd128_58b.quantum265.hyb11 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks12) (b := streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))))))))
-      streamStd128_58b.quantum265.hyb12 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks13) (b := streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))))))))))
-      streamStd128_58b.quantum265.hyb13 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks14) (b := streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))))))
-      streamStd128_58b.quantum265.hyb14 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks15) (b := streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))))))))
-      streamStd128_58b.quantum265.hyb15 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks16) (b := streamStd128_58b.quantum265.blocks17 ++ (streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))))
-      streamStd128_58b.quantum265.hyb16 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks17) (b := streamStd128_58b.quantum265.blocks18 ++ (streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))))))
-      streamStd128_58b.quantum265.hyb17 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks18) (b := streamStd128_58b.quantum265.blocks19 ++ (streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))))
-      streamStd128_58b.quantum265.hyb18 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks19) (b := streamStd128_58b.quantum265.blocks20 ++ (streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))))
-      streamStd128_58b.quantum265.hyb19 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks20) (b := streamStd128_58b.quantum265.blocks21 ++ (streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))))
-      streamStd128_58b.quantum265.hyb20 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks21) (b := streamStd128_58b.quantum265.blocks22 ++ (streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))))
-      streamStd128_58b.quantum265.hyb21 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks22) (b := streamStd128_58b.quantum265.blocks23 ++ (streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))))
-      streamStd128_58b.quantum265.hyb22 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks23) (b := streamStd128_58b.quantum265.blocks24 ++ (streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))))
-      streamStd128_58b.quantum265.hyb23 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks24) (b := streamStd128_58b.quantum265.blocks25 ++ (streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))))
-      streamStd128_58b.quantum265.hyb24 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks25) (b := streamStd128_58b.quantum265.blocks26 ++ (streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28)))
-      streamStd128_58b.quantum265.hyb25 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks26) (b := streamStd128_58b.quantum265.blocks27 ++ (streamStd128_58b.quantum265.blocks28))
-      streamStd128_58b.quantum265.hyb26 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks27) (b := streamStd128_58b.quantum265.blocks28)
-      streamStd128_58b.quantum265.hyb27 streamStd128_58b.quantum265.hyb28)))))))))))))))))))))))))))))
+    ((hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks0) (b := streamStd128_58b.quantum265.blocks1 ++ (streamStd128_58b.quantum265.blocks2 ++ (streamStd128_58b.quantum265.blocks3 ++ (streamStd128_58b.quantum265.blocks4 ++ (streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17)))))))))))))))))
+      streamStd128_58b.quantum265.hyb0 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks1) (b := streamStd128_58b.quantum265.blocks2 ++ (streamStd128_58b.quantum265.blocks3 ++ (streamStd128_58b.quantum265.blocks4 ++ (streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17))))))))))))))))
+      streamStd128_58b.quantum265.hyb1 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks2) (b := streamStd128_58b.quantum265.blocks3 ++ (streamStd128_58b.quantum265.blocks4 ++ (streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17)))))))))))))))
+      streamStd128_58b.quantum265.hyb2 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks3) (b := streamStd128_58b.quantum265.blocks4 ++ (streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17))))))))))))))
+      streamStd128_58b.quantum265.hyb3 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks4) (b := streamStd128_58b.quantum265.blocks5 ++ (streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17)))))))))))))
+      streamStd128_58b.quantum265.hyb4 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks5) (b := streamStd128_58b.quantum265.blocks6 ++ (streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17))))))))))))
+      streamStd128_58b.quantum265.hyb5 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks6) (b := streamStd128_58b.quantum265.blocks7 ++ (streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17)))))))))))
+      streamStd128_58b.quantum265.hyb6 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks7) (b := streamStd128_58b.quantum265.blocks8 ++ (streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17))))))))))
+      streamStd128_58b.quantum265.hyb7 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks8) (b := streamStd128_58b.quantum265.blocks9 ++ (streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17)))))))))
+      streamStd128_58b.quantum265.hyb8 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks9) (b := streamStd128_58b.quantum265.blocks10 ++ (streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17))))))))
+      streamStd128_58b.quantum265.hyb9 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks10) (b := streamStd128_58b.quantum265.blocks11 ++ (streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17)))))))
+      streamStd128_58b.quantum265.hyb10 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks11) (b := streamStd128_58b.quantum265.blocks12 ++ (streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17))))))
+      streamStd128_58b.quantum265.hyb11 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks12) (b := streamStd128_58b.quantum265.blocks13 ++ (streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17)))))
+      streamStd128_58b.quantum265.hyb12 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks13) (b := streamStd128_58b.quantum265.blocks14 ++ (streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17))))
+      streamStd128_58b.quantum265.hyb13 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks14) (b := streamStd128_58b.quantum265.blocks15 ++ (streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17)))
+      streamStd128_58b.quantum265.hyb14 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks15) (b := streamStd128_58b.quantum265.blocks16 ++ (streamStd128_58b.quantum265.blocks17))
+      streamStd128_58b.quantum265.hyb15 (hybridChunkOK_append (a := streamStd128_58b.quantum265.blocks16) (b := streamStd128_58b.quantum265.blocks17)
+      streamStd128_58b.quantum265.hyb16 streamStd128_58b.quantum265.hyb17))))))))))))))))))
 
 /-- `streamStd128_58b`, quantum265: the primal, dual and hybrid thresholds are each at least `128` bits. -/
 theorem streamStd128_58b.quantum265.atLeast128 : RowBoundAutAtLeast streamStd128_58b.params spikeQuantum 8192 streamStd128_58b.weights 128 :=
   ⟨_, _, _, streamStd128_58b.quantum265, by decide⟩
 
-/-- `streamStd128_58b`, quantum265: tight integer floor `≥ 207` bits across primal, dual and hybrid. -/
-theorem streamStd128_58b.quantum265.atLeast207 : RowBoundAutAtLeast streamStd128_58b.params spikeQuantum 8192 streamStd128_58b.weights 207 :=
+/-- `streamStd128_58b`, quantum265: tight integer floor `≥ 218` bits across primal, dual and hybrid. -/
+theorem streamStd128_58b.quantum265.atLeast218 : RowBoundAutAtLeast streamStd128_58b.params spikeQuantum 8192 streamStd128_58b.weights 218 :=
   ⟨_, _, _, streamStd128_58b.quantum265, by decide⟩
 
-/-- Under `spikeQuantum`, the primal block size `814` is attained with `m = 3856` samples. -/
-theorem streamStd128_58b.primalAttainedSpike : PrimalAttainedAt streamStd128_58b.params spikeQuantum 3856 814 :=
-  @primalAttainedAt_of_witness streamStd128_58b.params spikeQuantum (by decide +kernel) 3856 814 (by decide +kernel) (by decide +kernel)
+/-- Under `spikeQuantum`, the primal block size `840` is attained with `m = 3904` samples. -/
+theorem streamStd128_58b.primalAttainedSpike : PrimalAttainedAt streamStd128_58b.params spikeQuantum 3904 840 :=
+  @primalAttainedAt_of_witness streamStd128_58b.params spikeQuantum (by decide +kernel) 3904 840 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

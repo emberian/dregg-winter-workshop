@@ -1802,12 +1802,12 @@ info: 'Hfhss.ConcreteSecurity.Shipped.streamEv80_58b.quantum265.atLeast80' depen
 #print axioms Hfhss.ConcreteSecurity.Shipped.streamEv80_58b.quantum
 
 /--
-info: 'Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast80' depends on axioms: [propext,
+info: 'Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast84' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
 #guard_msgs in
-#print axioms Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast80
+#print axioms Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast84
 
 /--
 info: 'Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.classical.atLeast128' depends on axioms: [propext,

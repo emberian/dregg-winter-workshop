@@ -18,14 +18,14 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `streamStd128_58b`: `StreamReinsPIRe` `Standard128` 58-bit shipped profile (`n = 4096`, `q = 2^58 - 9*2^28 + 1`, `CBD(256)`, `|Aut| = 8192`)
+/-! ## `streamStd128_58b`: `StreamReinsPIRe` `Standard128` 58-bit shipped profile (`n = 4096`, `q = 2^58 - 9*2^28 + 1`, `CBD(8)` secret, `CBD(256)` error, `|Aut| = 8192`)
 
 `q = 288230373735792641`, `n = 4096`, `|Aut| = 8192`. -/
 
-def streamStd128_58b.params : LweParams := ⟨4096, 288230373735792641, 2, 3, 128, 1⟩
-def streamStd128_58b.weights : List Nat := [1, 1, 1]
+def streamStd128_58b.params : LweParams := ⟨4096, 288230373735792641, 4, 1, 128, 1⟩
+def streamStd128_58b.weights : List Nat := [1, 16, 120, 560, 1820, 4368, 8008, 11440, 12870, 11440, 8008, 4368, 1820, 560, 120, 16, 1]
 
 theorem streamStd128_58b.dist : Views.VarOK streamStd128_58b.params streamStd128_58b.weights (Views.cbdPmf 256) :=
-  ⟨Views.variance_uniformTernary, Views.variance_cbdPmf_even 128⟩
+  ⟨by decide +kernel, Views.variance_cbdPmf_even 128⟩
 
 end Hfhss.ConcreteSecurity.Shipped

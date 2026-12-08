@@ -18,14 +18,14 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `streamEv80_58b_eta512`: `StreamReinsPIRe` `Everyday80` 58-bit flooded-noise variant (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, `CBD(512)`, `|Aut| = 4096`; >= 80b even under Lean conservative hybrid floor)
+/-! ## `streamEv80_58b_eta512`: `StreamReinsPIRe` `Everyday80` 58-bit shipped profile (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, `CBD(8)` secret, `CBD(512)` error, `|Aut| = 4096`; >= 84b, i.e. >= 83b after the ring-isometry hybrid shave)
 
 `q = 288230373735792641`, `n = 2048`, `|Aut| = 4096`. -/
 
-def streamEv80_58b_eta512.params : LweParams := ⟨2048, 288230373735792641, 2, 3, 256, 1⟩
-def streamEv80_58b_eta512.weights : List Nat := [1, 1, 1]
+def streamEv80_58b_eta512.params : LweParams := ⟨2048, 288230373735792641, 4, 1, 256, 1⟩
+def streamEv80_58b_eta512.weights : List Nat := [1, 16, 120, 560, 1820, 4368, 8008, 11440, 12870, 11440, 8008, 4368, 1820, 560, 120, 16, 1]
 
 theorem streamEv80_58b_eta512.dist : Views.VarOK streamEv80_58b_eta512.params streamEv80_58b_eta512.weights (Views.cbdPmf 512) :=
-  ⟨Views.variance_uniformTernary, Views.variance_cbdPmf_even 256⟩
+  ⟨by decide +kernel, Views.variance_cbdPmf_even 256⟩
 
 end Hfhss.ConcreteSecurity.Shipped

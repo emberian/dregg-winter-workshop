@@ -9,6 +9,7 @@ description = "Dark Proofs of Useful Work: Prime-Ozaki-II Matrix-FHE x Low-Rank 
 [dependencies]
 hfhss-wire = { path = "../hfhss-wire" }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
+qsag-cred = { workspace = true }
 hfhss-benches = { path = "../../benches" }
 bonsai-model = { path = "../bonsai-model" }
 dark-3pc-core = { path = "../dark-3pc-core" }

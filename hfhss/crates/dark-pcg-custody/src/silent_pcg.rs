@@ -76,7 +76,7 @@ impl PairKey {
     pub fn from_seed_with_mask(pair: usize, mask: u64, seed: &Seed) -> Self {
         let mut h = TurboShake256::new(ds::MAC_KEY);
         h.absorb(seed);
-        let alpha = Ext5::sample(&mut h);
+        let alpha = field::sample_ext5(&mut h);
         let mut r = TurboShake256::new(ds::BATCH);
         r.absorb(seed);
         Self { pair, mask, ggm: GgmKey::new(r.digest32(), BATCH_DEPTH), alpha }
@@ -340,7 +340,7 @@ impl CustodianPcg {
         self.keys
             .iter()
             .filter(|k| self.val_owner(k.pair, k.mask) == self.id)
-            .fold(Ext5::ZERO, |acc, k| acc.add(k.alpha))
+            .fold(Ext5::ZERO, |acc, k| acc + k.alpha)
     }
 
     pub fn seed_bytes(&self) -> usize {
@@ -368,8 +368,8 @@ impl CustodianPcg {
             .keys
             .iter()
             .filter(|k| self.pair_owner(k.pair, k.mask, comp.mask) == self.id)
-            .fold(Ext5::ZERO, |acc, k| acc.add(k.alpha));
-        (v_share, alpha_sum.scale(val))
+            .fold(Ext5::ZERO, |acc, k| acc + k.alpha);
+        (v_share, alpha_sum.mul_base_u64(val))
     }
 
     /// Pseudorandom zero-sharing over `Ext5` across all `n_parties` custodians (CNF PRZS).
@@ -386,14 +386,14 @@ impl CustodianPcg {
                     let tag = LBL_ZERO_MAC ^ ((key.pair as u64) << 16) ^ (p as u64);
                     let mut zs = zero_stream(&seed, label, tag);
                     for slot in &mut out {
-                        *slot = slot.sub(Ext5::sample(&mut zs));
+                        *slot -= field::sample_ext5(&mut zs);
                     }
                 }
             } else {
                 let tag = LBL_ZERO_MAC ^ ((key.pair as u64) << 16) ^ (self.id as u64);
                 let mut zs = zero_stream(&seed, label, tag);
                 for slot in &mut out {
-                    *slot = slot.add(Ext5::sample(&mut zs));
+                    *slot += field::sample_ext5(&mut zs);
                 }
             }
         }
@@ -421,7 +421,7 @@ impl CustodianPcg {
             let mut acc = Ext5::ZERO;
             for ka in &self.keys {
                 if self.pair_owner(ka.pair, ka.mask, kb.mask) == self.id {
-                    acc = acc.add(ka.alpha);
+                    acc += ka.alpha;
                 }
             }
             alpha_for_b[ib] = acc;
@@ -432,7 +432,7 @@ impl CustodianPcg {
             if a_b != Ext5::ZERO {
                 let src = rep.component(ib);
                 for k in 0..len {
-                    mac[k] = mac[k].add(a_b.scale(src[k]));
+                    mac[k] += a_b.mul_base_u64(src[k]);
                 }
             }
         }
@@ -581,8 +581,8 @@ pub fn fp_bytes(v: &[u64]) -> Vec<u8> {
 pub fn mac_check_term(chi: &mut TurboShake256, alpha_i: Ext5, opened: &[u64], mac: &[Ext5]) -> Ext5 {
     let mut acc = Ext5::ZERO;
     for (v, m) in opened.iter().zip(mac) {
-        let c = Ext5::sample(chi);
-        acc = acc.add(c.mul(m.sub(alpha_i.scale(*v))));
+        let c = field::sample_ext5(chi);
+        acc += c * (*m - alpha_i.mul_base_u64(*v));
     }
     acc
 }
@@ -618,10 +618,10 @@ impl TripleShare {
         transcript: &[u8],
     ) -> (Ext5, u64) {
         let n = self.z.len();
-        let m_eps: Vec<Ext5> = (0..n).map(|k| self.x.mac[k].scale(r).sub(t2.x.mac[k])).collect();
-        let m_del: Vec<Ext5> = (0..n).map(|k| self.y.mac[k].sub(t2.y.mac[k])).collect();
+        let m_eps: Vec<Ext5> = (0..n).map(|k| self.x.mac[k].mul_base_u64(r) - t2.x.mac[k]).collect();
+        let m_del: Vec<Ext5> = (0..n).map(|k| self.y.mac[k] - t2.y.mac[k]).collect();
         let mut chi = challenge(transcript);
-        let sigma = mac_check_term(&mut chi, alpha_i, eps, &m_eps).add(mac_check_term(&mut chi, alpha_i, del, &m_del));
+        let sigma = mac_check_term(&mut chi, alpha_i, eps, &m_eps) + mac_check_term(&mut chi, alpha_i, del, &m_del);
         let mut chi2 = challenge(transcript);
         chi2.absorb_u64(0xC);
         let mut c = 0u64;
@@ -676,7 +676,7 @@ pub fn sacrifice_check(
     let mut c = 0u64;
     for i in 0..n_parties {
         let (si, ci) = t[i].sacrifice_verify(&t2[i], parties[i].id, parties[i].alpha_share(), r, &eps, &del, &tr);
-        sigma = sigma.add(si);
+        sigma += si;
         c = field::add(c, ci);
     }
     if sigma != Ext5::ZERO {

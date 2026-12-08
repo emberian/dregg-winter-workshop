@@ -93,26 +93,26 @@ fn verify_bench1_field_and_ext5() {
     // 4. B61Ext5 Karatsuba-15 vs Mont64Ext5
     let five_m = mont.to_mont(5);
     for _ in 0..5_000 {
-        let u = B61Ext5([
+        let u = B61Ext5::from_u64s([
             rng.next_p61(),
             rng.next_p61(),
             rng.next_p61(),
             rng.next_p61(),
             rng.next_p61(),
         ]);
-        let v = B61Ext5([
+        let v = B61Ext5::from_u64s([
             rng.next_p61(),
             rng.next_p61(),
             rng.next_p61(),
             rng.next_p61(),
             rng.next_p61(),
         ]);
-        let got = u.mul(v);
+        let got = u * v;
 
-        let um = Mont64Ext5(u.0.map(|x| mont.to_mont(x)));
-        let vm = Mont64Ext5(v.0.map(|x| mont.to_mont(x)));
+        let um = Mont64Ext5(u.to_raw_u64s().map(|x| mont.to_mont(x)));
+        let vm = Mont64Ext5(v.to_raw_u64s().map(|x| mont.to_mont(x)));
         let gm = um.mul(vm, &mont, five_m);
-        let exp = B61Ext5(gm.0.map(|x| mont.from_mont(x)));
+        let exp = B61Ext5::from_u64s(gm.0.map(|x| mont.from_mont(x)));
         assert_eq!(got, exp, "B61Ext5 Karatsuba-15 mismatch");
     }
 }
@@ -339,23 +339,23 @@ fn verify_bench3_honest_tm_hss_m1_and_epoch(
     //    tampered S_T, AND adaptive mid-epoch p_t lie Falsifier P1!) + bound Sumcheck!
     let mut tr = HeadEpochTrace::generate(&mut rng);
     let v_r: [B61Ext5; GDN_DIM] = std::array::from_fn(|_| {
-        B61Ext5(std::array::from_fn(|_| rng.next_p61()))
+        B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61()))
     });
     let w_ch: [B61Ext5; GDN_DIM] = std::array::from_fn(|_| {
-        B61Ext5(std::array::from_fn(|_| rng.next_p61()))
+        B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61()))
     });
     let gammas: [B61Ext5; GDN_EPOCH_STEPS] = std::array::from_fn(|_| {
-        B61Ext5(std::array::from_fn(|_| rng.next_p61()))
+        B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61()))
     });
     let mus: [B61Ext5; GDN_EPOCH_STEPS] = std::array::from_fn(|_| {
-        B61Ext5(std::array::from_fn(|_| rng.next_p61()))
+        B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61()))
     });
 
     let (f_fac, g_fac, exp_sum) = verify_head_epoch_reverse_adjoint(&tr, &v_r, &w_ch, &gammas, &mus)
         .expect("honest T=64 epoch trace rejected");
 
     let sc_ch: Vec<B61Ext5> = (0..6)
-        .map(|_| B61Ext5(std::array::from_fn(|_| rng.next_p61())))
+        .map(|_| B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61())))
         .collect();
     let mut proof = prove_sumcheck_ext5(&f_fac, &g_fac, &sc_ch);
     let oracle_eval = (eval_mle_ext5(&f_fac, &sc_ch), eval_mle_ext5(&g_fac, &sc_ch));
@@ -363,7 +363,7 @@ fn verify_bench3_honest_tm_hss_m1_and_epoch(
         verify_sumcheck_ext5(&proof, exp_sum, &sc_ch, Some(oracle_eval)),
         "bound B61Ext5 sumcheck rejected"
     );
-    proof.round_evals[3][1] = proof.round_evals[3][1].add(B61Ext5::ONE);
+    proof.round_evals[3][1] += B61Ext5::ONE;
     assert!(!verify_sumcheck_ext5(&proof, exp_sum, &sc_ch, Some(oracle_eval)));
 
     // Tamper y_t
@@ -495,10 +495,10 @@ fn main() {
 
     let n_ext = 1024usize;
     let ea: Vec<B61Ext5> = (0..n_ext)
-        .map(|_| B61Ext5(std::array::from_fn(|_| rng.next_p61())))
+        .map(|_| B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61())))
         .collect();
     let eb: Vec<B61Ext5> = (0..n_ext)
-        .map(|_| B61Ext5(std::array::from_fn(|_| rng.next_p61())))
+        .map(|_| B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61())))
         .collect();
     let mut eout = vec![B61Ext5::ZERO; n_ext];
     let iters_ext = 10_000usize;
@@ -507,14 +507,14 @@ fn main() {
         let a = black_box(&ea[..]);
         let b = black_box(&eb[..]);
         for i in 0..n_ext {
-            eout[i] = a[i].mul(b[i]);
+            eout[i] = a[i] * b[i];
         }
         black_box(&eout);
     }
     let ns_ext5 = (t0.elapsed().as_secs_f64() * 1e9) / ((iters_ext * n_ext) as f64);
 
-    let ma: Vec<Mont64Ext5> = ea.iter().map(|e| Mont64Ext5(e.0)).collect();
-    let mb: Vec<Mont64Ext5> = eb.iter().map(|e| Mont64Ext5(e.0)).collect();
+    let ma: Vec<Mont64Ext5> = ea.iter().map(|e| Mont64Ext5(e.to_raw_u64s())).collect();
+    let mb: Vec<Mont64Ext5> = eb.iter().map(|e| Mont64Ext5(e.to_raw_u64s())).collect();
     let mut mout = vec![Mont64Ext5([0; 5]); n_ext];
     let five_mont = mont_gen.to_mont(5);
     let t0 = Instant::now();
@@ -1074,13 +1074,13 @@ fn main() {
     let head_traces: Vec<HeadEpochTrace> =
         (0..GDN_HEADS).map(|_| HeadEpochTrace::generate(&mut rng)).collect();
     let v_r: [B61Ext5; GDN_DIM] =
-        std::array::from_fn(|_| B61Ext5(std::array::from_fn(|_| rng.next_p61())));
+        std::array::from_fn(|_| B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61())));
     let w_ch: [B61Ext5; GDN_DIM] =
-        std::array::from_fn(|_| B61Ext5(std::array::from_fn(|_| rng.next_p61())));
+        std::array::from_fn(|_| B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61())));
     let gammas: [B61Ext5; GDN_EPOCH_STEPS] =
-        std::array::from_fn(|_| B61Ext5(std::array::from_fn(|_| rng.next_p61())));
+        std::array::from_fn(|_| B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61())));
     let mus: [B61Ext5; GDN_EPOCH_STEPS] =
-        std::array::from_fn(|_| B61Ext5(std::array::from_fn(|_| rng.next_p61())));
+        std::array::from_fn(|_| B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61())));
 
     // Build real epoch sumcheck instance (padded to 131,072 = 2^17 with 27-bit opening range bit-checks)
     let sc_len = 1usize << 17;
@@ -1091,17 +1091,17 @@ fn main() {
         let (ff, gf, sum_h) = verify_head_epoch_reverse_adjoint(htr, &v_r, &w_ch, &gammas, &mus).unwrap();
         f_epoch[h * GDN_EPOCH_STEPS..(h + 1) * GDN_EPOCH_STEPS].copy_from_slice(&ff);
         g_epoch[h * GDN_EPOCH_STEPS..(h + 1) * GDN_EPOCH_STEPS].copy_from_slice(&gf);
-        expected_total = expected_total.add(sum_h);
+        expected_total += sum_h;
     }
     for idx in (GDN_HEADS * GDN_EPOCH_STEPS)..sc_len {
         let bit = (idx as u64) & 1;
         let weight = 1u64 << (idx % 27);
-        f_epoch[idx] = B61Ext5::from_base(bit);
-        g_epoch[idx] = B61Ext5::from_base(weight);
-        expected_total = expected_total.add(B61Ext5::from_base(bit * weight));
+        f_epoch[idx] = B61Ext5::from_u64(bit);
+        g_epoch[idx] = B61Ext5::from_u64(weight);
+        expected_total += B61Ext5::from_u64(bit * weight);
     }
     let sc_challenges: Vec<B61Ext5> =
-        (0..17).map(|_| B61Ext5(std::array::from_fn(|_| rng.next_p61()))).collect();
+        (0..17).map(|_| B61Ext5::from_u64s(std::array::from_fn(|_| rng.next_p61()))).collect();
 
     let t0 = Instant::now();
     let sc_proof = prove_sumcheck_ext5(black_box(&f_epoch), black_box(&g_epoch), &sc_challenges);

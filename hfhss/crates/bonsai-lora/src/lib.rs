@@ -90,6 +90,7 @@ mod tests {
             linear_num_value_heads: 6, // exact 3:1 GDN head ratio!
             linear_head_dim: 8,
             linear_conv_kernel_dim: 4,
+            gdn_v_grouped: false,
             num_attention_heads: 4,
             num_key_value_heads: 2, // 2:1 GQA ratio!
             head_dim: 16,

@@ -344,7 +344,9 @@ pub struct AttnRef {
     pub h1: Vec<f64>,
 }
 
-/// Config-driven attention core in `f64`.
+/// Config-driven full-attention GQA core in `f64` (softmax attention layers, every 4th block).
+/// Unlike GDN linear attention (whose value heads are tiled over key heads as `h % linear_num_key_heads`),
+/// full GQA softmax attention pairs query head `h` with grouped KV head `h / (nh / nkv)`.
 #[allow(clippy::type_complexity)]
 pub fn attn_core_f64_cfg(cfg: &BonsaiConfig, q_raw: &[f64], k_raw: &[f64], v: &[f64], qn: &[f32], kn: &[f32], t: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
     let (nh, nkv, ahd, rot, theta) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rotary_dim, cfg.rope_theta);

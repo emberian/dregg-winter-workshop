@@ -306,17 +306,21 @@ pub struct PlanR {
 }
 
 impl PlanR {
-    /// From `plan` (byte codes copied), with layer 0's sites (27B defaults).
+    /// From `plan` (byte codes copied), with layer 0's sites (27B defaults, honoring `plan.gdn_v_grouped`).
     pub fn new(plan: &Plan) -> Self {
         assert!(plan.secret.is_none(), "the ring-generic block takes public weights (mode a)");
-        Self::build(0, BonsaiConfig::bonsai_27b(), plan, [&plan.qkv, &plan.z, &plan.out, &plan.gate, &plan.up, &plan.down].map(ProjR::of))
+        let mut cfg = BonsaiConfig::bonsai_27b();
+        cfg.gdn_v_grouped = plan.gdn_v_grouped;
+        Self::build(0, cfg, plan, [&plan.qkv, &plan.z, &plan.out, &plan.gate, &plan.up, &plan.down].map(ProjR::of))
     }
 
     /// From `plan`, packing its projections' codes and releasing the byte codes (the full model's form).
     pub fn packed(plan: &mut Plan, sites: Sites) -> Self {
         assert!(plan.secret.is_none(), "the ring-generic block takes public weights (mode a)");
         let ps = [ProjR::packed(&mut plan.qkv), ProjR::packed(&mut plan.z), ProjR::packed(&mut plan.out), ProjR::packed(&mut plan.gate), ProjR::packed(&mut plan.up), ProjR::packed(&mut plan.down)];
-        let mut r = Self::build(0, BonsaiConfig::bonsai_27b(), plan, ps);
+        let mut cfg = BonsaiConfig::bonsai_27b();
+        cfg.gdn_v_grouped = plan.gdn_v_grouped;
+        let mut r = Self::build(0, cfg, plan, ps);
         r.sites = sites;
         r
     }
@@ -324,7 +328,9 @@ impl PlanR {
     /// From the GDN projections and the MLP built elsewhere (the full model's packed loader); `plan` supplies the norm
     /// weights.
     pub fn from_parts(plan: &Plan, qkv: ProjR, z: ProjR, out: ProjR, mlp: MlpR, sites: Sites) -> Self {
-        Self::from_parts_cfg(mlp.layer, BonsaiConfig::bonsai_27b(), plan, qkv, z, out, mlp, sites)
+        let mut cfg = BonsaiConfig::bonsai_27b();
+        cfg.gdn_v_grouped = plan.gdn_v_grouped;
+        Self::from_parts_cfg(mlp.layer, cfg, plan, qkv, z, out, mlp, sites)
     }
 
     /// Config-driven constructor supporting 27B (`H_1024`), 2B (`H_512`), or synthetic configs.
@@ -813,6 +819,24 @@ fn gdn_back_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
 
     // ---- out_proj (via ProjectionBackend) + residual ----
     p.stage("out_proj");
+    // Reorder tiled value heads (`r * nk + kh`) to grouped order (`kh * ratio + r`) when `ssm_out`
+    // is stored grouped (`prism.hadamard.gdn_v_grouped` on 27B; no-op when `ratio == 1` as on 2B).
+    let gated_out = if cfg.gdn_v_grouped && cfg.gdn_gqa_ratio() > 1 {
+        let nv = cfg.linear_num_value_heads;
+        let val_dim = cfg.val_dim();
+        let mut perm = Vec::with_capacity(t * val_dim);
+        for r in 0..t {
+            let row_base = r * val_dim;
+            for dh in 0..nv {
+                let sh = cfg.gdn_ssm_out_src_head(dh);
+                let src_base = row_base + sh * hd;
+                perm.extend(src_base..src_base + hd);
+            }
+        }
+        gated.gather(&perm)
+    } else {
+        gated
+    };
     let desc_out = ProjDescriptor {
         layer: pr.layer,
         kind: ProjKind::GdnOut,
@@ -824,7 +848,7 @@ fn gdn_back_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
         out_vb: st.vb_attn,
         out_shift: f_out_raw - FX,
     };
-    let attn24 = backend.project(p, desc_out, &pr.out, &gated, t);
+    let attn24 = backend.project(p, desc_out, &pr.out, &gated_out, t);
     let h1 = x0.add(&attn24);
     trc(p, trace, "attn", FX, &attn24);
     trc(p, trace, "h1", FX, &h1);
@@ -986,7 +1010,7 @@ pub fn run_block_tree_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Size
     let npairs = gam.len();
     let mut gidx = Vec::with_capacity(npairs);
     for h in 0..nv {
-        let kh_ = h / (nv / nk);
+        let kh_ = h % nk;
         for &(ti, si) in &anc.pairs {
             gidx.push(kh_ * t * t + ti * t + si);
         }
@@ -1042,7 +1066,7 @@ pub fn run_block_tree_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Size
     let mut pmat = vec![Aw::<R>::zeros(t * t); nv];
     let mut bvh = vec![Aw::<R>::zeros(t * hd); nv];
     for h in 0..nv {
-        let kh_ = h / (nv / nk);
+        let kh_ = h % nk;
         for &(ti, si) in &anc.pairs {
             let pi = pair_idx(h, ti, si);
             (lmat[h].v[ti * t + si], lmat[h].m[ti * t + si]) = (lb.v[pi], lb.m[pi]);
@@ -1290,7 +1314,6 @@ impl ChunkBufClear {
     /// `eps_scaled = hd * eps`.
     pub fn step_layer_f64(&mut self, q_tilde: &[f64], k: &[f64], v: &[f64], alpha: &[f64], beta: &[f64]) -> Vec<f64> {
         let (nk, nv, hd) = (self.nk, self.nv, self.hd);
-        let gqa = nv / nk;
         assert_eq!(q_tilde.len(), nk * hd);
         assert_eq!(k.len(), nk * hd);
         assert_eq!(v.len(), nv * hd);
@@ -1344,10 +1367,10 @@ impl ChunkBufClear {
             }
         }
 
-        // 2-4. Retrieve u_t and compute write vector d_t per value head.
+        // 2-4. Retrieve u_t and compute write vector d_t per tiled value head (paired with key head `h % nk`).
         let mut d_new = Vec::with_capacity(nv);
         for h in 0..nv {
-            let kh = h / gqa;
+            let kh = h % nk;
             let gam_h = self.gamma_base[h] as i128;
             let mut u_acc = vec![0i128; hd];
             if self.flushes > 0 {
@@ -1405,7 +1428,7 @@ impl ChunkBufClear {
         let mut out = vec![0f64; nv * hd];
         let inv_scale_d = 1.0 / scale_d;
         for h in 0..nv {
-            let kh = h / gqa;
+            let kh = h % nk;
             let gam_h = self.gamma_base[h] as i128;
             let mut o_acc = vec![0i128; hd];
             if self.flushes > 0 {
@@ -1472,11 +1495,10 @@ impl ChunkBufClear {
 
     fn flush_chunk(&mut self) {
         let (nk, nv, hd, w) = (self.nk, self.nv, self.hd, self.k_buf[0].len());
-        let gqa = nv / nk;
         let had_m0 = self.flushes > 0;
         let use_ef = self.cfg.decayed_ef;
         for h in 0..nv {
-            let kh = h / gqa;
+            let kh = h % nk;
             let gam_h = self.gamma_base[h] as i128;
             let mut d_tilde: Vec<Vec<i64>> = Vec::with_capacity(w);
             for s in 0..w {
@@ -1534,8 +1556,7 @@ impl ChunkBufClear {
 
     /// Reconstruct real-valued `hd x hd` state matrix `S_t` for value head `h` (diagnostics & tests).
     pub fn materialize_state(&self, h: usize) -> Vec<f64> {
-        let gqa = self.nv / self.nk;
-        let kh = h / gqa;
+        let kh = h % self.nk;
         let hd = self.hd;
         let scale_s = (1u64 << CHUNKBUF_F_S) as f64;
         let scale_k = (1u64 << CHUNKBUF_F_K) as f64;
@@ -1689,7 +1710,6 @@ impl<R: AuthRing> GdnChunkBufState<R> {
         let key_dim = nk * hd;
         let val_dim = nv * hd;
         let hh = hd * hd;
-        let gqa = nv / nk;
         let w = self.cfg.chunk_size;
         assert_eq!(q_tilde_pair.len(), t * key_dim);
         assert_eq!(k_pair.len(), t * key_dim);
@@ -1724,7 +1744,7 @@ impl<R: AuthRing> GdnChunkBufState<R> {
 
             // 2. Base projection `[k_r; q_tilde_r] * M_0` (2^40) against the frozen `M_0`, rows `u` then `o` per head.
             let base = m0.then(|| {
-                let kq_vh: Vec<Aw<R>> = (0..nv).map(|h| Aw::concat([&k_nk[h / gqa], &q_nk[h / gqa]])).collect();
+                let kq_vh: Vec<Aw<R>> = (0..nv).map(|h| Aw::concat([&k_nk[h % nk], &q_nk[h % nk]])).collect();
                 let mk_mq_h = if use_masked_m0 {
                     debug_assert_eq!(self.m0_masked.len(), nv);
                     let m0_refs: Vec<&MaskedOperand<R>> = self.m0_masked.iter().collect();
@@ -1803,11 +1823,11 @@ impl<R: AuthRing> GdnChunkBufState<R> {
                 g
             });
             let cc_at = g_flat.as_ref().map(|g| {
-                let c = mb.lhs(g, |i| kk_y + ((i / tau / gqa) * tau + i % tau) as u32);
-                let cq = mb.lhs(g, |i| kq_y + ((i / tau / gqa) * tn + i % tau) as u32);
+                let c = mb.lhs(g, |i| kk_y + (((i / tau) % nk) * tau + i % tau) as u32);
+                let cq = mb.lhs(g, |i| kq_y + (((i / tau) % nk) * tn + i % tau) as u32);
                 c.start..cq.end
             });
-            let w_at = mb.lhs(&beta_r, |h| kq_y + ((h / gqa) * tn + tau) as u32);
+            let w_at = mb.lhs(&beta_r, |h| kq_y + ((h % nk) * tn + tau) as u32);
             let t5 = mb.run(p);
 
             // 6. Truncate `[c; c_q; w]` (2^20) under `D0`; at a chunk start `u_r` is already complete and joins it.
@@ -1912,7 +1932,7 @@ impl<R: AuthRing> GdnChunkBufState<R> {
                     })
                     .collect();
                 let kt_nk: Vec<Aw<R>> = (0..nk).map(|kh| transpose(&k_mat_nk[kh], w, hd)).collect();
-                let kt_vh: Vec<Aw<R>> = (0..nv).map(|h| kt_nk[h / gqa].clone()).collect();
+                let kt_vh: Vec<Aw<R>> = (0..nv).map(|h| kt_nk[h % nk].clone()).collect();
                 tally::<R>(p, "matmul", nv * hh, mm_words(nv, hd, w, hd, false));
                 let upd_h = p.matmul_pair_r(D0, &kt_vh, &d_tilde_vh, hd, w, hd, false); // 2^38
                 let lshift = R::from_i128(1i128 << CHUNKBUF_FLUSH_LSHIFT);
@@ -2222,7 +2242,7 @@ pub fn gdn_mixer_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     let mut gidx = Vec::with_capacity(npairs);
     let mut bmap: Vec<u32> = Vec::with_capacity(npairs);
     for h in 0..nv {
-        let kh_ = h / (nv / nk);
+        let kh_ = h % nk;
         for &(r, s) in &pairs {
             gidx.push(kh_ * t * tn + r * tn + s);
             bmap.push((r * nv + h) as u32);
@@ -2278,7 +2298,7 @@ pub fn gdn_mixer_with_backend<R: BlockRing, B: ProjectionBackend<R> + ?Sized>(
     let mut pnp = vec![Aw::<R>::zeros(t * pn); nv];
     let mut bvh = vec![Aw::<R>::zeros(t * hd); nv];
     for h in 0..nv {
-        let kh_ = h / (nv / nk);
+        let kh_ = h % nk;
         for (k, &(r, s)) in pairs.iter().enumerate() {
             let pi = h * np + k;
             if s >= pn {
