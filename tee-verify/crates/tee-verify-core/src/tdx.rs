@@ -64,6 +64,9 @@ pub const NO_SERVICE_TD: [u8; MR_LEN] = [0u8; MR_LEN];
 pub(crate) const TDX_HEADER_LEN: usize = 48;
 pub(crate) const TDX_BODY_LEN: usize = 584;
 pub(crate) const TDX_SIGNED_LEN: usize = TDX_HEADER_LEN + TDX_BODY_LEN;
+pub(crate) const TDX_BODY_OFF_MRSEAM: usize = 16;
+pub(crate) const TDX_BODY_OFF_MRSIGNERSEAM: usize = 64;
+pub(crate) const TDX_BODY_OFF_SEAMATTRIBUTES: usize = 112;
 pub(crate) const TDX_BODY_OFF_TD_ATTRIBUTES: usize = 120;
 pub(crate) const TDX_BODY_OFF_MRTD: usize = 136;
 pub(crate) const TDX_BODY_OFF_RTMR0: usize = 328;
@@ -116,6 +119,60 @@ pub enum TdxError {
     DcapVerify(String),
     #[error("QE report is not from Intel's TDX Quoting Enclave: {0}")]
     UntrustedQe(String),
+    #[error("TD attributes refused: {0}")]
+    TdAttributes(String),
+    #[error("TDX module is not a production Intel-signed module: {0}")]
+    UntrustedSeam(String),
+}
+
+/// What chain-only mode can still say about the TD and the TDX module that launched it,
+/// without Intel's TCB info: the checks `dcap-qvl` applies to a `TD10` report body, plus the
+/// module identity fields that are fixed for every production Intel module.
+///
+/// - `TD_ATTRIBUTES`: bits 7:1 (`TUD`), 27:8, 29 and 62:32 are reserved and must be zero, and
+///   bit 28 (`SEPT_VE_DISABLE`) must be set, or the host can inject `#VE` on guest page faults.
+/// - `MRSIGNERSEAM` is all zero for a module signed by Intel; `SEAMATTRIBUTES` is all zero for a
+///   production module; `MRSEAM` is the module's measurement and is never zero.
+///
+/// The module's `TEE_TCB_SVN` and whether `MRSEAM` is a current module are in Intel's TCB
+/// info, which this mode does not have.
+fn check_td_body_chain_only(body: &[u8]) -> Result<(), TdxError> {
+    let attrs = &body[TDX_BODY_OFF_TD_ATTRIBUTES..TDX_BODY_OFF_TD_ATTRIBUTES + 8];
+    let reserved = attrs[0] & !0x01 != 0
+        || attrs[1] != 0
+        || attrs[2] != 0
+        || attrs[3] & 0x2F != 0
+        || attrs[4] != 0
+        || attrs[5] != 0
+        || attrs[6] != 0
+        || attrs[7] & 0x7F != 0;
+    if reserved {
+        return Err(TdxError::TdAttributes(format!(
+            "reserved bits are set in {}",
+            hex::encode(attrs)
+        )));
+    }
+    if attrs[3] & 0x10 == 0 {
+        return Err(TdxError::TdAttributes("SEPT_VE_DISABLE is not set".into()));
+    }
+    let mr_signer_seam = &body[TDX_BODY_OFF_MRSIGNERSEAM..TDX_BODY_OFF_MRSIGNERSEAM + MR_LEN];
+    if mr_signer_seam.iter().any(|&b| b != 0) {
+        return Err(TdxError::UntrustedSeam(format!(
+            "MRSIGNERSEAM {} is not Intel's (all zero)",
+            hex::encode(mr_signer_seam)
+        )));
+    }
+    let seam_attributes = &body[TDX_BODY_OFF_SEAMATTRIBUTES..TDX_BODY_OFF_SEAMATTRIBUTES + 8];
+    if seam_attributes.iter().any(|&b| b != 0) {
+        return Err(TdxError::UntrustedSeam(format!(
+            "SEAMATTRIBUTES {} is not zero",
+            hex::encode(seam_attributes)
+        )));
+    }
+    if body[TDX_BODY_OFF_MRSEAM..TDX_BODY_OFF_MRSEAM + MR_LEN].iter().all(|&b| b == 0) {
+        return Err(TdxError::UntrustedSeam("MRSEAM is all zero".into()));
+    }
+    Ok(())
 }
 
 /// Refuse a PCK-signed QE report unless it comes from a production (non-debug) Intel `TD_QE`.
@@ -459,7 +516,9 @@ fn rd_u32(b: &[u8], off: usize) -> u32 {
 /// Cryptographic TDX DCAP v4 quote + PCK X.509 chain + CRL verification without Intel PCS TCB
 /// collateral.
 ///
-/// Verifies header, TD debug attribute, PCK chain against `anchors` at `at_unix`, any configured
+/// Verifies header, TD debug attribute, reserved `TD_ATTRIBUTES` bits and `SEPT_VE_DISABLE`,
+/// the TDX module's `MRSIGNERSEAM` / `SEAMATTRIBUTES` / `MRSEAM`, PCK chain against `anchors` at
+/// `at_unix`, any configured
 /// DER CRLs in `crls`, QE report ECDSA-P256 signature under the PCK leaf, SHA-256 attestation key
 /// binding in `QE_REPORT.REPORTDATA`, and quote ECDSA-P256 signature under the attestation key.
 /// Honestly returns `TcbStatus::CollateralNotProvided`.
@@ -496,6 +555,7 @@ pub fn verify_tdx_chain_only(
     if (body[TDX_BODY_OFF_TD_ATTRIBUTES] & 1) != 0 && !allow_debug {
         return Err(TdxError::DebugTd);
     }
+    check_td_body_chain_only(body)?;
 
     let mut c = Cursor(&quote[TDX_SIGNED_LEN..]);
     let sig_len = c.u32()? as usize;
@@ -652,27 +712,6 @@ pub fn verify_tdx_chain_only(
     })
 }
 
-/// Optional DCAP collateral fetcher (Intel PCS / PCCS), gated behind `feature = "collateral-fetch"`
-/// so the core verification TCB stays strictly network-free.
-#[cfg(feature = "collateral-fetch")]
-pub fn fetch_collateral_blocking(
-    quote: &[u8],
-    pccs_url: &str,
-) -> Result<QuoteCollateralV3, String> {
-    use dcap_qvl::collateral::CollateralClient;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("tokio runtime: {e}"))?;
-    rt.block_on(async {
-        CollateralClient::with_default_http(pccs_url)
-            .map_err(|e| format!("collateral client: {e:#}"))?
-            .fetch(quote)
-            .await
-            .map_err(|e| format!("collateral fetch: {e:#}"))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,6 +767,72 @@ mod tests {
                 verify_tdx_chain_only(&bad, &anchors, &[], false, now),
                 Err(TdxError::UntrustedQe(_))
             ));
+        }
+    }
+
+    /// Chain-only mode applies the TD attribute and TDX module identity checks collateral mode
+    /// gets from `dcap-qvl`. Every quote here is correctly signed: only the policy refuses it.
+    #[test]
+    fn chain_only_refuses_reserved_td_attributes_sept_ve_and_foreign_seam() {
+        use crate::synthetic;
+
+        let pki = synthetic::pki(&rcgen::PKCS_ECDSA_P256_SHA256, "tdx-seam", false);
+        let anchors = vec![pki.root.clone()];
+        let now = 1_800_000_000i64;
+        let quote = |edit: &dyn Fn(&mut [u8])| {
+            synthetic::tdx_quote_with(&pki, [3u8; 48], [4u8; 64], |body| edit(body))
+        };
+        let verify = |q: &[u8], allow_debug| verify_tdx_chain_only(q, &anchors, &[], allow_debug, now);
+        let attrs = TDX_BODY_OFF_TD_ATTRIBUTES;
+
+        verify(&quote(&|_| {}), false).expect("a production TD verifies");
+        // PKS (bit 30), KL (bit 31) and PERFMON (bit 63) are defined bits, not reserved ones.
+        verify(&quote(&|b| b[attrs + 3] |= 0xC0), false).expect("PKS and KL are allowed");
+        verify(&quote(&|b| b[attrs + 7] |= 0x80), false).expect("PERFMON is allowed");
+
+        assert!(matches!(
+            verify(&quote(&|b| b[attrs + 3] &= !0x10), false),
+            Err(TdxError::TdAttributes(why)) if why.contains("SEPT_VE_DISABLE")
+        ));
+        let reserved: [(usize, u8); 8] = [
+            (0, 0x02),
+            (0, 0x80),
+            (1, 0x01),
+            (2, 0x80),
+            (3, 0x01),
+            (3, 0x20),
+            (4, 0x01),
+            (7, 0x40),
+        ];
+        for (byte, bit) in reserved {
+            assert!(
+                matches!(
+                    verify(&quote(&|b| b[attrs + byte] |= bit), true),
+                    Err(TdxError::TdAttributes(why)) if why.contains("reserved")
+                ),
+                "TD_ATTRIBUTES byte {byte} bit {bit:#x}"
+            );
+        }
+        // The debug bit is still its own refusal, and the lab knob lifts only that one.
+        assert!(matches!(verify(&quote(&|b| b[attrs] |= 1), false), Err(TdxError::DebugTd)));
+        verify(&quote(&|b| b[attrs] |= 1), true).expect("debug TD under the lab knob");
+
+        let foreign: [(&dyn Fn(&mut [u8]), &str); 3] = [
+            (&|b: &mut [u8]| b[TDX_BODY_OFF_MRSIGNERSEAM + 47] = 1, "MRSIGNERSEAM"),
+            (&|b: &mut [u8]| b[TDX_BODY_OFF_SEAMATTRIBUTES] = 1, "SEAMATTRIBUTES"),
+            (
+                &|b: &mut [u8]| b[TDX_BODY_OFF_MRSEAM..TDX_BODY_OFF_MRSEAM + MR_LEN].fill(0),
+                "MRSEAM",
+            ),
+        ];
+        for (edit, what) in foreign {
+            assert!(
+                matches!(
+                    verify(&quote(edit), false),
+                    Err(TdxError::UntrustedSeam(why)) if why.contains(what)
+                ),
+                "{what}"
+            );
         }
     }
 

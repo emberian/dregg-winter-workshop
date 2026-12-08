@@ -51,7 +51,7 @@ impl Attestor for EphemeralTestAttestor {
     fn policy(&self, nonce: [u8; 32]) -> TriadPolicy {
         TriadPolicy {
             anchors: self.anchors.clone(),
-            verify_policy: VerifyPolicy::default(),
+            verify_policy: VerifyPolicy::chain_only_offline(),
             time: VerifyTime::at(unix_now()),
             allowed_measurements: self.allowed.clone(),
             session_nonce: nonce,
@@ -110,7 +110,7 @@ fn in_process_tcp_triad_verifies_via_tee_verify_core_and_rejects_production_root
         [addrs[0], addrs[1], addrs[2]],
         |nonce| TriadPolicy {
             anchors: anchors.clone(),
-            verify_policy: VerifyPolicy::default(),
+            verify_policy: VerifyPolicy::chain_only_offline(),
             time: VerifyTime::at(unix_now()),
             allowed_measurements: allowed.clone(),
             session_nonce: nonce,

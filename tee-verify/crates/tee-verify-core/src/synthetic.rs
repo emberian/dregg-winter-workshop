@@ -31,8 +31,8 @@ use crate::snp::{
 };
 use crate::tdx::{
     CERT_TYPE_PCK_CHAIN, CERT_TYPE_QE_REPORT, QE_REPORT_LEN, QE_REPORT_OFF_REPORTDATA,
-    QE_REPORT_OFF_ISVPRODID, QE_REPORT_OFF_MRSIGNER, TDX_BODY_OFF_MRTD,
-    TDX_BODY_OFF_REPORTDATA, TDX_HEADER_LEN, TDX_SIGNED_LEN, TD_QE_ISVPRODID, TD_QE_MRSIGNER,
+    QE_REPORT_OFF_ISVPRODID, QE_REPORT_OFF_MRSIGNER, TDX_BODY_LEN, TDX_BODY_OFF_MRSEAM,
+    TDX_BODY_OFF_MRTD, TDX_BODY_OFF_REPORTDATA, TDX_BODY_OFF_TD_ATTRIBUTES, TDX_HEADER_LEN, TDX_SIGNED_LEN, TD_QE_ISVPRODID, TD_QE_MRSIGNER,
     TEE_TYPE_TDX,
 };
 use crate::types::{Evidence, TeeVendor};
@@ -344,6 +344,8 @@ pub struct SnpFields {
     pub sig_algo: u32,
     pub key_info: u32,
     pub reported_tcb: TcbVersion,
+    /// `CURRENT_TCB`; `None` writes `reported_tcb`.
+    pub current_tcb: Option<TcbVersion>,
     pub chip_id: [u8; CHIP_ID_LEN],
     pub measurement: [u8; MEASUREMENT_LEN],
     pub report_data: [u8; REPORT_DATA_LEN],
@@ -361,7 +363,8 @@ pub fn snp_report_from_fields(p: &Pki, f: &SnpFields, product: SnpProduct) -> Ve
     r[OFF_SIGNATURE_ALGO..OFF_SIGNATURE_ALGO + 4].copy_from_slice(&f.sig_algo.to_le_bytes());
     r[OFF_KEY_INFO..OFF_KEY_INFO + 4].copy_from_slice(&f.key_info.to_le_bytes());
     let tcb = f.reported_tcb.to_report_bytes(product);
-    r[OFF_CURRENT_TCB..OFF_CURRENT_TCB + 8].copy_from_slice(&tcb);
+    let current = f.current_tcb.unwrap_or(f.reported_tcb).to_report_bytes(product);
+    r[OFF_CURRENT_TCB..OFF_CURRENT_TCB + 8].copy_from_slice(&current);
     r[OFF_REPORTED_TCB..OFF_REPORTED_TCB + 8].copy_from_slice(&tcb);
     r[OFF_REPORT_DATA..OFF_REPORT_DATA + REPORT_DATA_LEN].copy_from_slice(&f.report_data);
     r[OFF_MEASUREMENT..OFF_MEASUREMENT + MEASUREMENT_LEN].copy_from_slice(&f.measurement);
@@ -392,6 +395,7 @@ pub fn snp_report(
         sig_algo: SIG_ALGO_ECDSA_P384_SHA384,
         key_info: 0,
         reported_tcb: DEFAULT_SYNTH_SNP_TCB,
+        current_tcb: None,
         chip_id: default_synth_chip_id(),
         measurement,
         report_data,
@@ -503,6 +507,19 @@ pub fn nitro_doc(
 /// Construct and sign a synthetic Intel TDX DCAP v4 quote using a **fresh random** ephemeral
 /// ECDSA P-256 attestation key (from OS entropy), bound in a QE report signed by `pck`'s leaf key.
 pub fn tdx_quote(pck: &Pki, mrtd: [u8; 48], report_data: [u8; 64]) -> Vec<u8> {
+    tdx_quote_with(pck, mrtd, report_data, |_| {})
+}
+
+/// [`tdx_quote`] with `edit` applied to the 584-byte TD report body before the attestation key
+/// signs it. The body starts as a production TD under an Intel-signed TDX module: a non-zero
+/// `MRSEAM`, zero `MRSIGNERSEAM` and `SEAMATTRIBUTES`, and `TD_ATTRIBUTES` with only
+/// `SEPT_VE_DISABLE` set.
+pub fn tdx_quote_with(
+    pck: &Pki,
+    mrtd: [u8; 48],
+    report_data: [u8; 64],
+    edit: impl FnOnce(&mut [u8]),
+) -> Vec<u8> {
     use p256::ecdsa::signature::Signer;
 
     let mut q = vec![0u8; TDX_SIGNED_LEN];
@@ -510,8 +527,12 @@ pub fn tdx_quote(pck: &Pki, mrtd: [u8; 48], report_data: [u8; 64]) -> Vec<u8> {
     q[2..4].copy_from_slice(&2u16.to_le_bytes());
     q[4..8].copy_from_slice(&TEE_TYPE_TDX.to_le_bytes());
     let b = TDX_HEADER_LEN;
+    q[b + TDX_BODY_OFF_MRSEAM..b + TDX_BODY_OFF_MRSEAM + 48].copy_from_slice(&[0x5Eu8; 48]);
+    // Bit 28, SEPT_VE_DISABLE.
+    q[b + TDX_BODY_OFF_TD_ATTRIBUTES + 3] = 0x10;
     q[b + TDX_BODY_OFF_MRTD..b + TDX_BODY_OFF_MRTD + 48].copy_from_slice(&mrtd);
     q[b + TDX_BODY_OFF_REPORTDATA..b + TDX_BODY_OFF_REPORTDATA + 64].copy_from_slice(&report_data);
+    edit(&mut q[b..b + TDX_BODY_LEN]);
 
     // Ephemeral per-quote P-256 attestation key from OS RNG (never a hardcoded constant).
     let ak = p256::ecdsa::SigningKey::random(&mut OsRng);

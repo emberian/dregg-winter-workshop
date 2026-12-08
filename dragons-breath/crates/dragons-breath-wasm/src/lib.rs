@@ -241,7 +241,7 @@ pub extern "C" fn triad_verify(scenario: u32, broken_mask: u32) -> i32 {
 
     let policy = TriadPolicy {
         anchors,
-        verify_policy: VerifyPolicy::default(),
+        verify_policy: VerifyPolicy::chain_only_offline(),
         time: VerifyTime::at(demo_triad::NOW),
         allowed_measurements: allowed,
         session_nonce: demo_triad::NONCE,

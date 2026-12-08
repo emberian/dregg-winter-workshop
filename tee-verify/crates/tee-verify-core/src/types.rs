@@ -197,8 +197,10 @@ impl VerifyTime {
 /// Defaults are strict:
 /// - SEV-SNP: refuses DEBUG, MIGRATE_MA, non-VMPL0, reserved-bit violations, and VCEK
 ///   corroboration mismatches; requires TCB >= `min_tcb`.
-/// - Intel TDX: refuses debug TDs, refuses unpinned TD 1.5 service TDs, accepts only
-///   `"UpToDate"` DCAP TCB status by default.
+/// - Intel TDX: requires DCAP collateral ([`TrustAnchors::tdx_collateral`]) and refuses a quote
+///   without it, refuses debug TDs, refuses unpinned TD 1.5 service TDs, accepts only
+///   `"UpToDate"` DCAP TCB status. A quote whose TCB nobody evaluated is accepted only under
+///   [`VerifyPolicy::chain_only_offline`], and then reports `TcbStatus::CollateralNotProvided`.
 /// - Refuses any `TcbStatus::BelowPolicy` verdict.
 #[derive(Clone, Debug)]
 pub struct VerifyPolicy {
@@ -209,11 +211,18 @@ pub struct VerifyPolicy {
     pub tdx_accepted_statuses: BTreeSet<String>,
     pub tdx_accepted_service_tds: BTreeSet<[u8; MR_LEN]>,
     pub tdx_allow_debug: bool,
-    /// When `true`, TDX verification refuses unless `TrustAnchors::tdx_collateral` is provided.
+    /// When `true` (default), TDX verification refuses unless `TrustAnchors::tdx_collateral` is
+    /// provided. `false` is the chain-only mode: the quote's signatures and PCK chain are
+    /// checked, its platform TCB, QE identity and PCK revocation status are not.
     pub require_tdx_collateral: bool,
     /// When `true` (default), any `TcbStatus::BelowPolicy` result is turned into
     /// [`VerifyError::TcbBelowPolicy`].
     pub require_tcb_met: bool,
+    /// The 64 bytes the caller asked the enclave to bind (its nonce or key digest). When set,
+    /// the evidence's `REPORT_DATA` (SNP, TDX) or `user_data` (Nitro) must equal it exactly, and
+    /// a Nitro document without `user_data` is refused. SNP and TDX reports carry no timestamp:
+    /// this binding is what makes one fresh.
+    pub expected_report_data: Option<[u8; 64]>,
 }
 
 impl Default for VerifyPolicy {
@@ -228,19 +237,36 @@ impl Default for VerifyPolicy {
             tdx_accepted_statuses,
             tdx_accepted_service_tds,
             tdx_allow_debug: false,
-            require_tdx_collateral: false,
+            require_tdx_collateral: true,
             require_tcb_met: true,
+            expected_report_data: None,
         }
     }
 }
 
 impl VerifyPolicy {
-    /// Strict production policy requiring Intel DCAP TCB collateral for every TDX quote.
+    /// Strict production policy requiring Intel DCAP TCB collateral for every TDX quote. This
+    /// is the default; the name states the requirement at the call site.
     pub fn strict_with_collateral() -> Self {
+        Self::default()
+    }
+
+    /// The default policy with the TDX collateral requirement dropped, for verifying offline
+    /// with no Intel PCS collateral at hand. A TDX quote then verifies on its signatures and
+    /// PCK chain alone and reports `TcbStatus::CollateralNotProvided`: an out-of-date platform
+    /// or a revoked PCK is not detected.
+    pub fn chain_only_offline() -> Self {
         Self {
-            require_tdx_collateral: true,
+            require_tdx_collateral: false,
             ..Self::default()
         }
+    }
+
+    /// Require the evidence to bind exactly these 64 bytes
+    /// (see [`VerifyPolicy::expected_report_data`]).
+    pub fn with_expected_report_data(mut self, report_data: [u8; 64]) -> Self {
+        self.expected_report_data = Some(report_data);
+        self
     }
 
     pub fn with_snp_policy(mut self, snp: SnpPolicy) -> Self {
@@ -322,4 +348,6 @@ pub enum VerifyError {
     Revoked(String),
     #[error("missing required DCAP collateral for TDX verification")]
     MissingCollateral,
+    #[error("report data check failed: {0}")]
+    ReportData(String),
 }

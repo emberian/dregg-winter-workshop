@@ -70,8 +70,18 @@ fn real_chutes_tdx_v4_quote_verifies_chain_and_signatures_and_extracts_fmspc() {
     let anchors = TrustAnchors::production();
     let at = VerifyTime::at(1_780_000_000);
 
-    let att = verify_evidence(&Evidence::Tdx(REAL_CHUTES_TDX.to_vec()), &anchors, at)
-        .expect("real TDX v4 quote verifies PCK chain + QE report + AK binding + quote sig");
+    // The default policy is the strict one: no collateral, no acceptance.
+    assert_eq!(
+        verify_evidence(&Evidence::Tdx(REAL_CHUTES_TDX.to_vec()), &anchors, at).unwrap_err(),
+        VerifyError::MissingCollateral
+    );
+    let att = verify_evidence_with_policy(
+        &Evidence::Tdx(REAL_CHUTES_TDX.to_vec()),
+        &anchors,
+        at,
+        &VerifyPolicy::chain_only_offline(),
+    )
+    .expect("real TDX v4 quote verifies PCK chain + QE report + AK binding + quote sig");
     assert_eq!(att.vendor, TeeVendor::IntelTdx);
     assert_ne!(att.measurement, [0u8; 48]);
     assert_eq!(att.report_data.len(), 64);
@@ -100,6 +110,11 @@ fn real_chutes_tdx_v4_quote_verifies_chain_and_signatures_and_extracts_fmspc() {
     let err = verify_tdx_chain_only(&bad, &anchors.intel_root, &[], false, at.now_unix)
         .unwrap_err();
     assert!(err.to_string().contains("quote signature"), "{err}");
+
+    // The second real production quote passes the chain-only TD attribute and TDX module
+    // checks too (SEPT_VE_DISABLE set, Intel-signed module).
+    verify_tdx_chain_only(REAL_TDX_UPTODATE, &anchors.intel_root, &[], false, 1_751_328_000)
+        .expect("real UpToDate TDX quote passes chain-only verification");
 }
 
 #[test]

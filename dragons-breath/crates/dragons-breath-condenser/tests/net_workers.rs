@@ -55,7 +55,7 @@ fn cfg(loss: f64, byzantine: f64) -> SprayConfig {
 fn spawn(faults: &[WorkerFaults]) -> (LocalWorkers, TcpStripPool) {
     let exe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dragon_worker"));
     let workers = LocalWorkers::spawn(&exe, faults).expect("spawn workers");
-    let pool = TcpStripPool::connect_pinned(&workers.pinned(), opts()).expect("pinned connect");
+    let pool = TcpStripPool::connect_pinned(&workers.pinned(), workers.pool_options(opts())).expect("pinned connect");
     pool.set_known_faulty(
         faults
             .iter()
@@ -177,7 +177,7 @@ fn pinned_aead_worker_pool_rejects_wrong_pubkey_and_mitm_frame_tamper() {
     let mut wrong_roster = honest_pinned.clone();
     let attacker_sk = Ed448SigningKey::from_seed([0xEEu8; SECRET_KEY_LEN]);
     wrong_roster[2].1 = attacker_sk.verifying_key();
-    let err = WorkerPool::connect_pinned(&wrong_roster, opts())
+    let err = WorkerPool::connect_pinned(&wrong_roster, workers.pool_options(opts()))
         .err()
         .expect("wrong pinned pubkey must fail closed");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -198,7 +198,7 @@ fn pinned_aead_worker_pool_rejects_wrong_pubkey_and_mitm_frame_tamper() {
     });
     let mut sub_roster = honest_pinned.clone();
     sub_roster[0].0 = mitm_sub_addr;
-    let err = WorkerPool::connect_pinned(&sub_roster, opts())
+    let err = WorkerPool::connect_pinned(&sub_roster, workers.pool_options(opts()))
         .err()
         .expect("MITM DRGNET01 key substitution must fail closed");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -261,7 +261,7 @@ fn pinned_aead_worker_pool_rejects_wrong_pubkey_and_mitm_frame_tamper() {
 
     let mut tamper_roster = honest_pinned.clone();
     tamper_roster[0].0 = mitm_tamper_addr;
-    let pool = WorkerPool::connect_pinned(&tamper_roster, opts()).expect("connect via proxy");
+    let pool = WorkerPool::connect_pinned(&tamper_roster, workers.pool_options(opts())).expect("connect via proxy");
 
     let mut rng = Xof::new(&[b"mitm-tamper-e2e"]);
     let w = Mat::rand(16, 16, &mut rng);

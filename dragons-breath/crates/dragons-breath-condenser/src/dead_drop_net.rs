@@ -4,14 +4,29 @@
 //!
 //! | route | request body | response body |
 //! |---|---|---|
-//! | `GET /epoch-meta` | | JSON [`EpochMeta`] (active + `frozen_epochs`) |
-//! | `POST /post` | payload, or `DRGDEP01 || credential_len_le4 || credential || payload` when admission is configured | [`Receipt`] (48 bytes) into active open epoch `E` |
-//! | `POST /rollover` | `DRGROLL1 || operator_token_32` | JSON [`RolloverMeta`]; refuses `403` when no operator token is configured |
+//! | `GET /epoch-meta` | | JSON [`EpochMeta`] (open epoch shape + `frozen_epochs`; no occupancy) |
+//! | `POST /post` | `DRGSLOT1 \|\| epoch_le8 \|\| slot_le8 \|\| payload` (replicated, write-once) or a bare payload (single replica), wrapped as `DRGDEP01 \|\| credential_len_le4 \|\| credential \|\| ...` when admission is configured | [`Receipt`] (48 bytes) into open epoch `E` |
+//! | `POST /seal`, `/sync-state`, `/sync-digests`, `/sync-fetch`, `/sync-merge` | `DRGROLL1 \|\| operator_token_32 \|\| ...` | operator-only replica reconciliation (see below) |
+//! | `POST /rollover` | `DRGROLL1 \|\| operator_token_32 [\|\| state_digest_32]` | JSON [`RolloverMeta`]; refuses `403` without the operator token, `409` when the fence digest differs |
 //! | `POST /pir-dpf` | `epoch_le8 \|\| DpfKey` | board digest (32) + XOR of DPF-selected slots |
-//! | `POST /pir-dpf-batch` | `epoch_le8 \|\| Q_le4 \|\| [len_le2 \|\| DpfKey]*` | digest (32) + `Q_le4` + L2-tiled answers |
+//! | `POST /pir-dpf-batch` | `epoch_le8 \|\| Q_le4 \|\| [len_le2 \|\| DpfKey]*`, `Q <= MAX_PIR_BATCH_QUERIES` | digest (32) + `Q_le4` + L2-tiled answers |
 //! | `GET /hint-rlwe[?epoch=E]` | | compact 58-bit `StreamReinsPIRe-PIR` `(A_1, A_2)` hint (`~29 KiB` for `4 KiB` slots) |
 //! | `POST /pir-rlwe` | `epoch_le8 \|\| ksk_len_le4 \|\| KskUpload \|\| StreamQuery` | digest (32) + 58-bit packed `b*` |
-//! | `POST /pir-xor[?epoch=E]` | selection bit-vector | board digest (32) + XOR of selected slots |
+//! | `POST /pir-xor?epoch=E` | selection bit-vector | board digest (32) + XOR of selected slots |
+//!
+//! When the replica has deposit admission configured, every `/pir-*` request body is wrapped in
+//! the same `DRGDEP01` credential envelope as `/post`. PIR scans run on a bounded number of
+//! concurrent permits and connections are capped; requests past either cap get `503`.
+//!
+//! ## Replica agreement
+//! Two-server PIR reconstructs `A(k0) xor B(k1)`, the target slot only when both boards are equal
+//! everywhere. So: replicated posts pin each entry to a content-derived write-once slot
+//! ([`crate::dead_drop::placement_slot`]) and need identical receipts from both replicas; the
+//! two-server routes serve frozen epochs only; and [`rollover_replicated_with_admin_token`] seals
+//! both replicas, reconciles them slot by slot and bucket by bucket, and freezes both under one
+//! fence digest. A write that reached one replica only (a stray post, a timeout) is copied to the
+//! other or, if it conflicts, cleared on both; it never shifts another entry's slot, and no
+//! pickup is gated on a whole-board digest, so no single write can make an epoch unreadable.
 //!
 //! ## Transport Anonymity & Reaction-Attack Closure
 //! Raw TCP reveals client IP, pickup timing, and retry behavior. Wrapping posts and pickups inside
@@ -38,6 +53,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,15 +80,17 @@ use dregg_tab::TabTickVerifier;
 use serde_json::{json, Value};
 
 use crate::dead_drop::discovery::{
-    bucket_rows_of, discovery_pir_bodies, handshake_bucket, open_first_contacts, recipient_pk_hash,
-    seal_first_contact, BushelDiscoveryDrop, DeadDropPirDirectory, DiscoveryDirectoryManager,
-    DiscoveryNote, FirstContactOffer, OpenedFirstContact, DISCOVERY_ROW_BYTES, HANDSHAKE_ROW_BYTES,
+    bucket_rows_of, handshake_buckets, open_first_contacts, recipient_pk_hash, seal_first_contact,
+    BushelDiscoveryDrop, DeadDropPirDirectory, DiscoveryDirectoryManager, DiscoveryNote,
+    FirstContactOffer, OpenedFirstContact, DISCOVERY_ROW_BYTES, HANDSHAKE_ROW_BYTES, SPILL_BUCKETS,
 };
 use crate::dead_drop::{
-    dpf_answer, dpf_answer_batch, dpf_gen, open_slot, stream_pir_seed, xor_answer, xor_query,
-    xor_reconstruct, Board, DeadDropError, DpfKey, EpochBoardManager, FrozenEpochBoard, Receipt,
-    StreamReinsPirePirClient, StreamReinsPirePirServer, StreamRlweHint, XorQuery,
+    content_address, dpf_depth_for, dpf_gen, open_slot, placement_slot, stream_pir_seed, xor_answer,
+    xor_query, xor_reconstruct, Board, DeadDropError, DpfKey, EpochBoardManager, FrozenEpochBoard,
+    Receipt, StreamReinsPirePirClient, StreamReinsPirePirServer, StreamRlweHint, XorQuery,
+    PLACEMENT_PROBES,
 };
+use sha2::{Digest, Sha256};
 use crate::wire::os_random;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -80,6 +98,21 @@ const MAX_HEADER: u64 = 8 << 10;
 const MAX_RESPONSE: usize = 1 << 30;
 const ROLLOVER_AUTH_MAGIC: &[u8; 8] = b"DRGROLL1";
 const DEPOSIT_CREDENTIAL_MAGIC: &[u8; 8] = b"DRGDEP01";
+const SLOT_POST_MAGIC: &[u8; 8] = b"DRGSLOT1";
+
+/// Most DPF keys one `/pir-dpf-batch` request may carry.
+pub const MAX_PIR_BATCH_QUERIES: usize = 64;
+/// Default cap on concurrently served connections of one replica.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+/// Default cap on concurrently running PIR scans of one replica.
+pub const DEFAULT_MAX_PIR_INFLIGHT: usize = 8;
+/// Idempotent re-sends of one replicated-post leg after a transport error.
+const POST_LEG_RETRIES: usize = 3;
+
+/// Reconciliation scopes of `/sync-*`: the board and the two directories.
+const SYNC_BOARD: u8 = 0;
+const SYNC_NOTES: u8 = 1;
+const SYNC_HANDSHAKE: u8 = 2;
 
 #[derive(Debug)]
 pub enum DropError {
@@ -87,7 +120,7 @@ pub enum DropError {
     Board(DeadDropError),
     Http { status: u16, body: String },
     Protocol(&'static str),
-    /// The two replicas answered from different board contents.
+    /// The two replicas disagree on an epoch's shape or on the outcome of a fenced rollover.
     ReplicaMismatch,
     Onion(ConveyorError),
     Hornet(HornetError),
@@ -196,10 +229,34 @@ pub struct Replica {
     discovery: Option<Mutex<DiscoveryDirectoryManager>>,
     /// Optional first-contact directory, rolled over together with the board.
     handshake: Option<Mutex<DiscoveryDirectoryManager>>,
+    /// Connections served right now, capped at `max_connections`.
+    connections: AtomicUsize,
+    max_connections: usize,
+    /// PIR scans running right now, capped at `max_pir_inflight`.
+    pir_inflight: AtomicUsize,
+    max_pir_inflight: usize,
+}
+
+/// A held unit of a counting limit; released on drop.
+struct Permit<'a>(&'a AtomicUsize);
+
+impl<'a> Permit<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, max: usize) -> Option<Self> {
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
+            .ok()
+            .map(|_| Permit(counter))
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Which bucketed directory of a replica a deposit or a PIR query is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DropDirectory {
     /// `256 B` note rows between parties who share a channel secret.
     Notes,
@@ -228,6 +285,17 @@ impl DropDirectory {
             DropDirectory::Notes => ONION_OP_DISCOVERY_PIR_DPF,
             DropDirectory::Handshake => ONION_OP_HANDSHAKE_PIR_DPF,
         }
+    }
+}
+
+/// The HTTP status a board error maps to (`412` wrong epoch, `409` occupied, `503` sealed).
+fn board_status(e: &DeadDropError) -> u16 {
+    match e {
+        DeadDropError::PayloadTooLarge { .. } => 413,
+        DeadDropError::EpochMismatch { .. } => 412,
+        DeadDropError::Sealed => 503,
+        DeadDropError::SlotOccupied { .. } | DeadDropError::BoardFull => 409,
+        _ => 400,
     }
 }
 
@@ -269,7 +337,19 @@ impl Replica {
             query_log: query_log.map(Mutex::new),
             discovery: None,
             handshake: None,
+            connections: AtomicUsize::new(0),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            pir_inflight: AtomicUsize::new(0),
+            max_pir_inflight: DEFAULT_MAX_PIR_INFLIGHT,
         }
+    }
+
+    /// Cap concurrently served connections (`503` past the cap) and concurrently running PIR
+    /// scans (`503` past the cap).
+    pub fn with_limits(mut self, max_connections: usize, max_pir_inflight: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self.max_pir_inflight = max_pir_inflight.max(1);
+        self
     }
 
     /// Cap the number of precomputed unrolled NTT blocks (`256 MiB`/block at `n=2048`) per epoch.
@@ -297,69 +377,92 @@ impl Replica {
         self
     }
 
-    fn rollover_authorized(&self, body: &[u8]) -> bool {
-        let Some(expected) = &self.rollover_admin_token else {
-            return false;
-        };
-        if body.len() != ROLLOVER_AUTH_MAGIC.len() + expected.len()
-            || &body[..ROLLOVER_AUTH_MAGIC.len()] != ROLLOVER_AUTH_MAGIC
-        {
-            return false;
+    /// The operator request body after `DRGROLL1 || token`, if the token matches.
+    fn admin_body<'b>(&self, body: &'b [u8]) -> Option<&'b [u8]> {
+        let expected = self.rollover_admin_token.as_ref()?;
+        let head = ROLLOVER_AUTH_MAGIC.len() + expected.len();
+        if body.len() < head || &body[..ROLLOVER_AUTH_MAGIC.len()] != ROLLOVER_AUTH_MAGIC {
+            return None;
         }
-        body[ROLLOVER_AUTH_MAGIC.len()..]
+        let diff = body[ROLLOVER_AUTH_MAGIC.len()..head]
             .iter()
             .zip(expected)
-            .fold(0u8, |diff, (&actual, &wanted)| diff | (actual ^ wanted))
-            == 0
+            .fold(0u8, |diff, (&actual, &wanted)| diff | (actual ^ wanted));
+        (diff == 0).then_some(&body[head..])
+    }
+
+    /// Spend the `DRGDEP01` credential of a request when admission is configured; returns the
+    /// request proper. Applies to `/post` and to every `/pir-*` route, so scanning the board costs
+    /// the same credential as writing to it.
+    fn admit<'b>(&self, body: &'b [u8]) -> Result<&'b [u8], Reply> {
+        let Some(admission) = &self.deposit_admission else {
+            return Ok(body);
+        };
+        if body.len() < 12 || &body[..8] != DEPOSIT_CREDENTIAL_MAGIC {
+            return Err(fail(402, "admission credential required"));
+        }
+        let Some(credential_len) = read_u32_le(body, 8).map(|n| n as usize) else {
+            return Err(fail(400, "malformed admission credential length"));
+        };
+        if credential_len > body.len().saturating_sub(12) {
+            return Err(fail(400, "truncated admission credential"));
+        }
+        let credential = &body[12..12 + credential_len];
+        let verdict = match admission {
+            DepositAdmission::RelayStamp(verifier) => BlindStamp::from_bytes(credential)
+                .map_err(|e| e.to_string())
+                .and_then(|stamp| {
+                    verifier
+                        .lock()
+                        .map_err(|_| "admission stamp verifier lock poisoned".to_string())?
+                        .verify_and_spend_compact(&stamp, StampTier::StatelessDeadDropPir)
+                        .map_err(|e| e.to_string())
+                }),
+            DepositAdmission::TabTick(verifier) => match verifier.lock() {
+                Ok(mut verifier) => verifier
+                    .verify_wire_tick(credential)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                Err(_) => Err("admission tick verifier lock poisoned".to_string()),
+            },
+        };
+        if let Err(e) = verdict {
+            return Err(fail(402, format!("admission refused: {e}")));
+        }
+        Ok(&body[12 + credential_len..])
     }
 
     fn post_http(&self, body: &[u8]) -> Reply {
-        let payload = if let Some(admission) = &self.deposit_admission {
-            if body.len() < 12 || &body[..8] != DEPOSIT_CREDENTIAL_MAGIC {
-                return fail(402, "deposit admission credential required");
-            }
-            let Some(credential_len) = read_u32_le(body, 8).map(|n| n as usize) else {
-                return fail(400, "malformed deposit credential length");
-            };
-            if credential_len > body.len().saturating_sub(12) {
-                return fail(400, "truncated deposit credential");
-            }
-            let credential = &body[12..12 + credential_len];
-            let verdict = match admission {
-                DepositAdmission::RelayStamp(verifier) => BlindStamp::from_bytes(credential)
-                    .map_err(|e| e.to_string())
-                    .and_then(|stamp| {
-                        verifier
-                            .lock()
-                            .map_err(|_| "deposit stamp verifier lock poisoned".to_string())?
-                            .verify_and_spend_compact(&stamp, StampTier::StatelessDeadDropPir)
-                            .map_err(|e| e.to_string())
-                    }),
-                DepositAdmission::TabTick(verifier) => match verifier.lock() {
-                    Ok(mut verifier) => verifier
-                        .verify_wire_tick(credential)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string()),
-                    Err(_) => Err("deposit tick verifier lock poisoned".to_string()),
-                },
-            };
-            if let Err(e) = verdict {
-                return fail(402, format!("deposit admission refused: {e}"));
-            }
-            &body[12 + credential_len..]
-        } else {
-            body
+        let request = match self.admit(body) {
+            Ok(r) => r,
+            Err(reply) => return reply,
         };
-        match self.post_direct(payload) {
+        match self.post_request(request) {
             Ok(r) => ok(r.to_bytes().to_vec()),
-            Err(e @ DeadDropError::PayloadTooLarge { .. }) => fail(413, e),
-            Err(e) => fail(409, e),
+            Err(e) => fail(board_status(&e), e),
         }
     }
 
-    /// Post directly into the active open epoch `E` (never touches frozen epochs).
+    /// A `/post` request proper: `DRGSLOT1 || epoch_le8 || slot_le8 || payload` (replicated) or a
+    /// bare payload (single replica, lowest free slot).
+    fn post_request(&self, request: &[u8]) -> Result<Receipt, DeadDropError> {
+        if request.len() >= 24 && &request[..8] == SLOT_POST_MAGIC {
+            let epoch = read_u64_le(request, 8).ok_or(DeadDropError::Integrity)?;
+            let slot = usize::try_from(read_u64_le(request, 16).ok_or(DeadDropError::Integrity)?)
+                .map_err(|_| DeadDropError::BadParams("slot index does not fit"))?;
+            return self.post_at_direct(epoch, slot, &request[24..]);
+        }
+        self.post_direct(request)
+    }
+
+    /// Post directly into the lowest free slot of the open epoch `E` (single-replica use).
     pub fn post_direct(&self, payload: &[u8]) -> Result<Receipt, DeadDropError> {
         lock_board(&self.manager)?.post(payload)
+    }
+
+    /// Replicated post: `payload` sealed for `epoch` into write-once `slot` of the open epoch.
+    pub fn post_at_direct(&self, epoch: u64, slot: usize, payload: &[u8]) -> Result<Receipt, DeadDropError> {
+        lock_board(&self.manager)?.post_at(epoch, slot, payload)
     }
 
     /// Attach a note-discovery directory of `n_buckets` buckets x `rows_per_bucket` rows whose
@@ -386,10 +489,55 @@ impl Replica {
         Ok(self)
     }
 
+    /// Stop public writes to the open epoch of the board and both directories until the next
+    /// rollover, so the replicas can be reconciled against a state that no longer moves.
+    pub fn seal_direct(&self) -> Result<u64, DeadDropError> {
+        let mut mgr = lock_board(&self.manager)?;
+        for d in [&self.discovery, &self.handshake].into_iter().flatten() {
+            lock_board(d)?.seal();
+        }
+        mgr.seal();
+        Ok(mgr.active().epoch())
+    }
+
+    /// Digest of everything the open epoch holds (board and directories): the fence a replicated
+    /// rollover freezes under.
+    pub fn state_digest(&self) -> Result<[u8; 32], DeadDropError> {
+        let mgr = lock_board(&self.manager)?;
+        self.state_digest_locked(&mgr)
+    }
+
+    fn state_digest_locked(&self, mgr: &EpochBoardManager) -> Result<[u8; 32], DeadDropError> {
+        let mut h = Sha256::new();
+        h.update(b"DRAGONSBREATH/DEADDROP/REPLICA_STATE/v1");
+        h.update(mgr.active().digest());
+        for d in [&self.discovery, &self.handshake] {
+            match d {
+                Some(d) => {
+                    h.update([1u8]);
+                    h.update(lock_board(d)?.active().digest());
+                }
+                None => h.update([0u8]),
+            }
+        }
+        Ok(h.finalize().into())
+    }
+
     /// Atomically freeze active epoch `E` into an immutable [`FrozenEpochBoard`] and open `E + 1`
     /// (the discovery and first-contact directories, if any, roll over with it).
     pub fn rollover_direct(&self) -> Result<Arc<FrozenEpochBoard>, DeadDropError> {
+        self.rollover_fenced(None)
+    }
+
+    /// [`Self::rollover_direct`], refused unless the open epoch's [`Self::state_digest`] equals
+    /// `fence` (when given): replicas that reconciled to one state freeze exactly that state.
+    pub fn rollover_fenced(&self, fence: Option<&[u8; 32]>) -> Result<Arc<FrozenEpochBoard>, DeadDropError> {
         let mut mgr = lock_board(&self.manager)?;
+        if let Some(fence) = fence {
+            if &self.state_digest_locked(&mgr)? != fence {
+                return Err(DeadDropError::BadParams("replica state differs from the rollover fence"));
+            }
+        }
         for d in [&self.discovery, &self.handshake].into_iter().flatten() {
             lock_board(d)?.rollover()?;
         }
@@ -404,9 +552,22 @@ impl Replica {
         dir.ok_or(DeadDropError::BadParams("replica has no such directory"))
     }
 
-    /// Deposit one sealed row into `bucket` of the open epoch of a directory; returns that epoch.
-    pub fn directory_deposit_direct(&self, which: DropDirectory, bucket: u32, row: &[u8]) -> Result<u64, DeadDropError> {
-        lock_board(self.directory(which)?)?.deposit(bucket, row)
+    /// Deposit one row sealed for `epoch` into the first of the spill `buckets` with room in the
+    /// open epoch of a directory; returns that epoch. Rows sealed for another epoch are refused.
+    pub fn directory_deposit_direct(
+        &self,
+        which: DropDirectory,
+        epoch: u64,
+        buckets: &[u32],
+        row: &[u8],
+    ) -> Result<u64, DeadDropError> {
+        lock_board(self.directory(which)?)?.deposit(epoch, buckets, row)
+    }
+
+    fn frozen_directory(&self, which: DropDirectory, epoch: u64) -> Result<Arc<FrozenEpochBoard>, DeadDropError> {
+        lock_board(self.directory(which)?)?
+            .frozen_epoch(epoch)
+            .ok_or(DeadDropError::BadParams("directory epoch not frozen"))
     }
 
     /// Answer a DPF PIR query against frozen `epoch` of a directory: `(board digest, XOR of
@@ -417,52 +578,48 @@ impl Replica {
         epoch: u64,
         key: &DpfKey,
     ) -> Result<([u8; 32], Vec<u8>), DeadDropError> {
-        let frozen = lock_board(self.directory(which)?)?
-            .frozen_epoch(epoch)
-            .ok_or(DeadDropError::BadParams("directory epoch not frozen"))?;
+        let frozen = self.frozen_directory(which, epoch)?;
         Ok((frozen.digest(), frozen.dpf_answer(key)?))
     }
 
-    /// Answer a single BGI16 DPF-XOR query against frozen `epoch` (lock-free once looked up) or
-    /// the active board if `epoch` matches the active epoch.
+    /// Answer `keys` against frozen `epoch` of a directory in one cache-tiled scan.
+    pub fn directory_dpf_answer_batch_direct(
+        &self,
+        which: DropDirectory,
+        epoch: u64,
+        keys: &[DpfKey],
+    ) -> Result<([u8; 32], Vec<Vec<u8>>), DeadDropError> {
+        let frozen = self.frozen_directory(which, epoch)?;
+        Ok((frozen.digest(), frozen.dpf_answer_batch(keys)?))
+    }
+
+    /// The frozen board of `epoch`. Two-server PIR serves only frozen (reconciled) epochs: the
+    /// open epoch differs between replicas whenever a write lands between the two shares.
+    fn frozen_board(&self, epoch: u64) -> Result<Arc<FrozenEpochBoard>, DeadDropError> {
+        lock_board(&self.manager)?
+            .frozen_epoch(epoch)
+            .ok_or(DeadDropError::BadParams("two-server PIR serves frozen epochs only"))
+    }
+
+    /// Answer a single BGI16 DPF-XOR query against frozen `epoch`, outside every lock.
     pub fn dpf_answer_direct(
         &self,
         epoch: u64,
         key: &DpfKey,
     ) -> Result<([u8; 32], Vec<u8>), DeadDropError> {
-        let frozen_opt = lock_board(&self.manager)?.frozen_epoch(epoch);
-        if let Some(frozen) = frozen_opt {
-            let ans = frozen.dpf_answer(key)?;
-            return Ok((frozen.digest(), ans));
-        }
-        let mgr = lock_board(&self.manager)?;
-        let active = mgr.active();
-        if active.epoch() != epoch {
-            return Err(DeadDropError::BadParams("unknown epoch for DPF PIR"));
-        }
-        let ans = dpf_answer(active, key)?;
-        Ok((active.digest(), ans))
+        let frozen = self.frozen_board(epoch)?;
+        Ok((frozen.digest(), frozen.dpf_answer(key)?))
     }
 
     /// Answer a cohort batch of `Q` simultaneous BGI16 DPF-XOR queries using L2-cache-tiled (`8 KiB`)
-    /// scanning over frozen `epoch` (or active if un-frozen).
+    /// scanning over frozen `epoch`, outside every lock.
     pub fn dpf_answer_batch_direct(
         &self,
         epoch: u64,
         keys: &[DpfKey],
     ) -> Result<([u8; 32], Vec<Vec<u8>>), DeadDropError> {
-        let frozen_opt = lock_board(&self.manager)?.frozen_epoch(epoch);
-        if let Some(frozen) = frozen_opt {
-            let answers = frozen.dpf_answer_batch(keys)?;
-            return Ok((frozen.digest(), answers));
-        }
-        let mgr = lock_board(&self.manager)?;
-        let active = mgr.active();
-        if active.epoch() != epoch {
-            return Err(DeadDropError::BadParams("unknown epoch for batched DPF PIR"));
-        }
-        let answers = dpf_answer_batch(active, keys)?;
-        Ok((active.digest(), answers))
+        let frozen = self.frozen_board(epoch)?;
+        Ok((frozen.digest(), frozen.dpf_answer_batch(keys)?))
     }
 
     /// Retrieve (or build once for a frozen immutable epoch) the `StreamReinsPIRe-PIR` server & hint.
@@ -599,6 +756,8 @@ impl Replica {
         let (path, q_epoch) = Self::parse_epoch_query(raw_path);
         match (method, path) {
             ("GET", "/epoch-meta") => {
+                // Shapes and frozen digests only: no occupancy counts and no digest of the open
+                // epoch, either of which would let anyone poll the posting rate.
                 let Ok(mgr) = self.manager.lock() else {
                     return fail(500, "internal replica lock poisoned");
                 };
@@ -611,7 +770,6 @@ impl Replica {
                             "epoch": f.epoch(),
                             "n_slots": f.n_slots(),
                             "slot_bytes": f.slot_bytes(),
-                            "filled": f.filled(),
                             "digest": hex_digest(&f.digest()),
                         })
                     })
@@ -620,65 +778,205 @@ impl Replica {
                     "epoch": b.epoch(),
                     "n_slots": b.n_slots(),
                     "slot_bytes": b.slot_bytes(),
-                    "filled": b.filled(),
-                    "digest": hex_digest(&b.digest()),
                     "frozen_epochs": frozen_json,
                 });
                 ok(v.to_string().into_bytes())
             }
             ("POST", "/post") => self.post_http(body),
-            ("POST", "/rollover") if !self.rollover_authorized(body) => {
-                fail(403, "remote rollover requires the configured operator token")
-            }
-            ("POST", "/rollover") => match self.rollover_direct() {
-                Ok(frozen) => {
-                    let Ok(mgr) = self.manager.lock() else {
-                        return fail(500, "internal replica lock poisoned");
-                    };
-                    let active_epoch = mgr.active().epoch();
-                    let v = json!({
-                        "frozen_epoch": frozen.epoch(),
-                        "active_epoch": active_epoch,
-                        "n_slots": frozen.n_slots(),
-                        "slot_bytes": frozen.slot_bytes(),
-                        "filled": frozen.filled(),
-                        "digest": hex_digest(&frozen.digest()),
-                    });
-                    ok(v.to_string().into_bytes())
+            ("POST", "/rollover" | "/seal" | "/sync-state" | "/sync-digests" | "/sync-fetch" | "/sync-merge") => {
+                match self.admin_body(body) {
+                    Some(rest) => self.admin_route(path, rest),
+                    None => fail(403, "operator route requires the configured operator token"),
                 }
-                Err(e) => fail(500, e),
+            }
+            ("POST", "/pir-xor" | "/pir-dpf" | "/pir-dpf-batch" | "/pir-rlwe") => {
+                let request = match self.admit(body) {
+                    Ok(r) => r,
+                    Err(reply) => return reply,
+                };
+                let Some(_permit) = Permit::try_acquire(&self.pir_inflight, self.max_pir_inflight) else {
+                    return fail(503, "PIR scan capacity exhausted");
+                };
+                self.pir_route(path, q_epoch, request)
+            }
+            ("GET", "/hint-rlwe") => {
+                let Some(_permit) = Permit::try_acquire(&self.pir_inflight, self.max_pir_inflight) else {
+                    return fail(503, "PIR scan capacity exhausted");
+                };
+                match self.rlwe_for_epoch(q_epoch) {
+                    Ok(entry) => ok(entry.hint_bytes.clone()),
+                    Err(e) => fail(404, e),
+                }
+            }
+            _ => fail(404, "no such route"),
+        }
+    }
+
+    fn admin_route(&self, path: &str, rest: &[u8]) -> Reply {
+        let result: Result<Vec<u8>, DeadDropError> = match path {
+            "/rollover" => {
+                let fence: Option<[u8; 32]> = match rest.len() {
+                    0 => None,
+                    32 => rest.try_into().ok(),
+                    _ => return fail(400, "rollover fence must be 32 bytes"),
+                };
+                return match self.rollover_fenced(fence.as_ref()) {
+                    Ok(frozen) => {
+                        let Ok(mgr) = self.manager.lock() else {
+                            return fail(500, "internal replica lock poisoned");
+                        };
+                        let v = json!({
+                            "frozen_epoch": frozen.epoch(),
+                            "active_epoch": mgr.active().epoch(),
+                            "n_slots": frozen.n_slots(),
+                            "slot_bytes": frozen.slot_bytes(),
+                            "filled": frozen.filled(),
+                            "digest": hex_digest(&frozen.digest()),
+                        });
+                        ok(v.to_string().into_bytes())
+                    }
+                    Err(e) if fence.is_some() => fail(409, e),
+                    Err(e) => fail(500, e),
+                };
+            }
+            "/seal" => self.seal_direct().map(|e| e.to_le_bytes().to_vec()),
+            "/sync-state" => (|| {
+                let epoch = lock_board(&self.manager)?.active().epoch();
+                Ok([&epoch.to_le_bytes()[..], &self.state_digest()?].concat())
+            })(),
+            "/sync-digests" => match rest {
+                [kind] => self.sync_digests_direct(*kind).map(|(epoch, hashes)| {
+                    let mut out = Vec::with_capacity(12 + 32 * hashes.len());
+                    out.extend_from_slice(&epoch.to_le_bytes());
+                    out.extend_from_slice(&(hashes.len() as u32).to_le_bytes());
+                    for h in hashes {
+                        out.extend_from_slice(&h);
+                    }
+                    out
+                }),
+                _ => return fail(400, "malformed /sync-digests"),
             },
-            ("POST", "/pir-xor") => {
+            "/sync-fetch" => {
+                let (Some(&kind), Some(epoch), Some(count)) = (rest.first(), read_u64_le(rest, 1), read_u32_le(rest, 9)) else {
+                    return fail(400, "malformed /sync-fetch");
+                };
+                if rest.len() != 13 + 4 * count as usize {
+                    return fail(400, "malformed /sync-fetch index list");
+                }
+                let idx: Vec<u32> = rest[13..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                self.sync_fetch_direct(kind, epoch, &idx).map(|e| encode_entries(&e))
+            }
+            "/sync-merge" => {
+                let (Some(&kind), Some(epoch)) = (rest.first(), read_u64_le(rest, 1)) else {
+                    return fail(400, "malformed /sync-merge");
+                };
+                let Some(entries) = decode_entries(&rest[9..]) else {
+                    return fail(400, "malformed /sync-merge entries");
+                };
+                self.sync_merge_direct(kind, epoch, &entries).map(|()| Vec::new())
+            }
+            _ => return fail(404, "no such route"),
+        };
+        match result {
+            Ok(body) => ok(body),
+            Err(e) => fail(board_status(&e), e),
+        }
+    }
+
+    /// Per-entry hashes of the open epoch of one reconciliation scope.
+    pub fn sync_digests_direct(&self, kind: u8) -> Result<(u64, Vec<[u8; 32]>), DeadDropError> {
+        match kind {
+            SYNC_BOARD => {
+                let mgr = lock_board(&self.manager)?;
+                Ok((mgr.active().epoch(), mgr.active().slot_hashes()))
+            }
+            _ => {
+                let d = lock_board(self.directory(sync_directory(kind)?)?)?;
+                Ok((d.active().epoch(), d.active().bucket_hashes()))
+            }
+        }
+    }
+
+    /// The open-epoch entries `idx` of one reconciliation scope (empty bytes for an empty entry).
+    pub fn sync_fetch_direct(&self, kind: u8, epoch: u64, idx: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, DeadDropError> {
+        let check = |open: u64| {
+            if open == epoch { Ok(()) } else { Err(DeadDropError::EpochMismatch { have: epoch, want: open }) }
+        };
+        match kind {
+            SYNC_BOARD => {
+                let mgr = lock_board(&self.manager)?;
+                let b = mgr.active();
+                check(b.epoch())?;
+                idx.iter()
+                    .map(|&i| {
+                        let i_us = i as usize;
+                        if i_us >= b.n_slots() {
+                            return Err(DeadDropError::IndexOutOfRange { index: i_us, n_slots: b.n_slots() });
+                        }
+                        Ok((i, if b.slot_is_empty(i_us) { Vec::new() } else { b.slot(i_us).to_vec() }))
+                    })
+                    .collect()
+            }
+            _ => {
+                let d = lock_board(self.directory(sync_directory(kind)?)?)?;
+                check(d.active().epoch())?;
+                idx.iter()
+                    .map(|&i| {
+                        let rows = d.active().rows_in(i).ok_or(DeadDropError::IndexOutOfRange {
+                            index: i as usize,
+                            n_slots: d.active().n_buckets(),
+                        })?;
+                        Ok((i, rows.concat()))
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Merge the peer replica's open-epoch `entries` into one reconciliation scope.
+    pub fn sync_merge_direct(&self, kind: u8, epoch: u64, entries: &[(u32, Vec<u8>)]) -> Result<(), DeadDropError> {
+        match kind {
+            SYNC_BOARD => {
+                let mut mgr = lock_board(&self.manager)?;
+                for (i, raw) in entries.iter().filter(|(_, raw)| !raw.is_empty()) {
+                    mgr.merge_slot(epoch, *i as usize, raw)?;
+                }
+                Ok(())
+            }
+            _ => {
+                let mut d = lock_board(self.directory(sync_directory(kind)?)?)?;
+                let row_bytes = d.active().row_bytes();
+                for (i, rows) in entries {
+                    if rows.len() % row_bytes != 0 {
+                        return Err(DeadDropError::BadParams("peer bucket is not a whole number of rows"));
+                    }
+                    let rows: Vec<Vec<u8>> = rows.chunks_exact(row_bytes).map(<[u8]>::to_vec).collect();
+                    d.merge_bucket(epoch, *i, &rows)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn pir_route(&self, path: &str, q_epoch: Option<u64>, body: &[u8]) -> Reply {
+        match path {
+            "/pir-xor" => {
                 if let Err(e) = self.log(1, body) {
                     return fail(500, e);
                 }
-                if let Some(ep) = q_epoch {
-                    let frozen_opt = match self.manager.lock() {
-                        Ok(mgr) => mgr.frozen_epoch(ep),
-                        Err(_) => return fail(500, "internal replica lock poisoned"),
-                    };
-                    if let Some(frozen) = frozen_opt {
-                        return match xor_answer(frozen.board(), &XorQuery(body.to_vec())) {
-                            Ok(a) => ok([&frozen.digest()[..], &a].concat()),
-                            Err(e) => fail(400, e),
-                        };
-                    }
-                }
-                let Ok(mgr) = self.manager.lock() else {
-                    return fail(500, "internal replica lock poisoned");
+                let Some(ep) = q_epoch else {
+                    return fail(400, "two-server PIR needs ?epoch= of a frozen epoch");
                 };
-                let b = mgr.active();
-                if let Some(ep) = q_epoch {
-                    if b.epoch() != ep {
-                        return fail(404, "unknown epoch");
-                    }
-                }
-                match xor_answer(b, &XorQuery(body.to_vec())) {
-                    Ok(a) => ok([&b.digest()[..], &a].concat()),
+                let frozen = match self.frozen_board(ep) {
+                    Ok(f) => f,
+                    Err(e) => return fail(404, e),
+                };
+                match xor_answer(frozen.board(), &XorQuery(body.to_vec())) {
+                    Ok(a) => ok([&frozen.digest()[..], &a].concat()),
                     Err(e) => fail(400, e),
                 }
             }
-            ("POST", "/pir-dpf") => {
+            "/pir-dpf" => {
                 let Some(epoch) = read_u64_le(body, 0) else {
                     return fail(400, "malformed DPF query");
                 };
@@ -694,7 +992,7 @@ impl Replica {
                     Err(e) => fail(400, e),
                 }
             }
-            ("POST", "/pir-dpf-batch") => {
+            "/pir-dpf-batch" => {
                 let (Some(epoch), Some(q_count_u32)) = (read_u64_le(body, 0), read_u32_le(body, 8)) else {
                     return fail(400, "malformed batched DPF query");
                 };
@@ -702,8 +1000,19 @@ impl Replica {
                     return fail(500, e);
                 }
                 let q_count = q_count_u32 as usize;
-                // Bound allocation strictly by body length (each key carries >= 2 B length header).
-                if q_count > (body.len() - 12) / 2 {
+                if q_count == 0 || q_count > MAX_PIR_BATCH_QUERIES {
+                    return fail(400, "DPF batch count outside 1..=MAX_PIR_BATCH_QUERIES");
+                }
+                let frozen = match self.frozen_board(epoch) {
+                    Ok(f) => f,
+                    Err(e) => return fail(404, e),
+                };
+                let Ok(depth) = dpf_depth_for(frozen.n_slots()) else {
+                    return fail(500, "board too large for DPF PIR");
+                };
+                // Every key carries a 2-byte length and is exactly `18 + 17 * depth` bytes.
+                let key_wire = 2 + 18 + 17 * depth;
+                if body.len() - 12 < q_count * key_wire {
                     return fail(400, "DPF batch count exceeds body length");
                 }
                 let mut off = 12usize;
@@ -725,10 +1034,10 @@ impl Replica {
                 if off != body.len() {
                     return fail(400, "trailing bytes in DPF batch");
                 }
-                match self.dpf_answer_batch_direct(epoch, &keys) {
-                    Ok((digest, answers)) => {
+                match frozen.dpf_answer_batch(&keys) {
+                    Ok(answers) => {
                         let mut out = Vec::with_capacity(32 + 4 + answers.iter().map(|a| a.len()).sum::<usize>());
-                        out.extend_from_slice(&digest);
+                        out.extend_from_slice(&frozen.digest());
                         out.extend_from_slice(&(answers.len() as u32).to_le_bytes());
                         for a in answers {
                             out.extend_from_slice(&a);
@@ -738,11 +1047,7 @@ impl Replica {
                     Err(e) => fail(400, e),
                 }
             }
-            ("GET", "/hint-rlwe") => match self.rlwe_for_epoch(q_epoch) {
-                Ok(entry) => ok(entry.hint_bytes.clone()),
-                Err(e) => fail(404, e),
-            },
-            ("POST", "/pir-rlwe") => {
+            "/pir-rlwe" => {
                 let (Some(epoch), Some(ksk_len_u32)) = (read_u64_le(body, 0), read_u32_le(body, 8)) else {
                     return fail(400, "malformed StreamReinsPIRe-PIR request");
                 };
@@ -774,7 +1079,7 @@ impl Replica {
                 .lock()
                 .map_err(|_| io::Error::other("manager lock poisoned"))?;
             let b = mgr.active();
-            (2 * 1024 * 1024).max(8 + 4 * b.n_slots()).max(b.slot_bytes())
+            (2 * 1024 * 1024).max(8 + 4 * b.n_slots()).max(b.slot_bytes() + 64)
         };
         let mut r = BufReader::new(stream.try_clone()?);
         let reply = match read_head(&mut r) {
@@ -799,19 +1104,68 @@ impl Replica {
         w.write_all(&[head.as_bytes(), &reply.body].concat())
     }
 
-    /// Accept connections forever, one thread each.
+    /// Accept connections, one thread each, at most `max_connections` at a time; a connection
+    /// past the cap is closed unanswered.
     pub fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
         for stream in listener.incoming() {
             let stream = stream?;
+            let admitted = self
+                .connections
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < self.max_connections).then_some(n + 1))
+                .is_ok();
+            if !admitted {
+                drop(stream);
+                continue;
+            }
             let me = self.clone();
             std::thread::spawn(move || {
-                if let Err(e) = me.handle(stream) {
+                let result = me.handle(stream);
+                me.connections.fetch_sub(1, Ordering::AcqRel);
+                if let Err(e) = result {
                     eprintln!("dead drop connection: {e}");
                 }
             });
         }
         Ok(())
     }
+}
+
+fn sync_directory(kind: u8) -> Result<DropDirectory, DeadDropError> {
+    match kind {
+        SYNC_NOTES => Ok(DropDirectory::Notes),
+        SYNC_HANDSHAKE => Ok(DropDirectory::Handshake),
+        _ => Err(DeadDropError::BadParams("unknown reconciliation scope")),
+    }
+}
+
+/// `count_le4 || [index_le4 || len_le4 || bytes]*`.
+fn encode_entries(entries: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + entries.iter().map(|(_, b)| 8 + b.len()).sum::<usize>());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (i, b) in entries {
+        out.extend_from_slice(&i.to_le_bytes());
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    out
+}
+
+fn decode_entries(buf: &[u8]) -> Option<Vec<(u32, Vec<u8>)>> {
+    let count = read_u32_le(buf, 0)? as usize;
+    if count > buf.len() / 8 {
+        return None;
+    }
+    let mut off = 4usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let i = read_u32_le(buf, off)?;
+        let len = read_u32_le(buf, off + 4)? as usize;
+        off += 8;
+        let b = buf.get(off..off.checked_add(len)?)?;
+        out.push((i, b.to_vec()));
+        off += len;
+    }
+    (off == buf.len()).then_some(out)
 }
 
 /// The first line and the `Content-Length` of an HTTP message.
@@ -881,22 +1235,21 @@ pub struct FrozenEpochMeta {
     pub epoch: u64,
     pub n_slots: usize,
     pub slot_bytes: usize,
-    pub filled: usize,
+    /// Hex of the frozen [`Board::digest`]; equal on reconciled replicas.
     pub digest: String,
 }
 
+/// What `/epoch-meta` publishes: shapes and frozen digests, no occupancy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochMeta {
     pub epoch: u64,
     pub n_slots: usize,
     pub slot_bytes: usize,
-    pub filled: usize,
-    /// Hex of [`Board::digest`].
-    pub digest: String,
     /// Immutable frozen epochs available for concurrent PIR pickup.
     pub frozen_epochs: Vec<FrozenEpochMeta>,
 }
 
+/// What an operator's `/rollover` returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RolloverMeta {
     pub frozen_epoch: u64,
@@ -918,7 +1271,6 @@ pub fn epoch_meta(addr: SocketAddr) -> Result<EpochMeta, DropError> {
                 epoch: n(item, "epoch")?,
                 n_slots: n(item, "n_slots")? as usize,
                 slot_bytes: n(item, "slot_bytes")? as usize,
-                filled: n(item, "filled")? as usize,
                 digest: item["digest"]
                     .as_str()
                     .ok_or(DropError::Protocol("bad metadata"))?
@@ -930,10 +1282,36 @@ pub fn epoch_meta(addr: SocketAddr) -> Result<EpochMeta, DropError> {
         epoch: n(&v, "epoch")?,
         n_slots: n(&v, "n_slots")? as usize,
         slot_bytes: n(&v, "slot_bytes")? as usize,
-        filled: n(&v, "filled")? as usize,
-        digest: v["digest"].as_str().ok_or(DropError::Protocol("bad metadata"))?.to_string(),
         frozen_epochs,
     })
+}
+
+/// `DRGDEP01 || credential_len_le4 || credential || body`, or `body` when there is no credential.
+fn with_credential(credential: Option<&[u8]>, body: &[u8]) -> Result<Vec<u8>, DropError> {
+    let Some(credential) = credential else {
+        return Ok(body.to_vec());
+    };
+    let credential_len = u32::try_from(credential.len()).map_err(|_| DropError::Protocol("credential too large"))?;
+    let mut out = Vec::with_capacity(12 + credential.len() + body.len());
+    out.extend_from_slice(DEPOSIT_CREDENTIAL_MAGIC);
+    out.extend_from_slice(&credential_len.to_le_bytes());
+    out.extend_from_slice(credential);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// Run `f0` and `f1` at once on two threads, so the two shares of one PIR query leave in the same
+/// window instead of share 1 waiting for the answer to share 0.
+fn both<A: Send, B: Send>(f0: impl FnOnce() -> A + Send, f1: impl FnOnce() -> B + Send) -> (A, B) {
+    std::thread::scope(|sc| {
+        let h1 = sc.spawn(f1);
+        let a = f0();
+        (a, h1.join().expect("PIR share thread panicked"))
+    })
+}
+
+fn admin_request(addr: SocketAddr, path: &str, token: &[u8; 32], rest: &[u8]) -> Result<Vec<u8>, DropError> {
+    request(addr, "POST", path, &[ROLLOVER_AUTH_MAGIC.as_slice(), token, rest].concat())
 }
 
 fn rollover_request(addr: SocketAddr, body: &[u8]) -> Result<RolloverMeta, DropError> {
@@ -953,7 +1331,7 @@ fn rollover_request(addr: SocketAddr, body: &[u8]) -> Result<RolloverMeta, DropE
     })
 }
 
-/// Unauthenticated rollover request, retained as the negative-path client and for old deployments.
+/// Unauthenticated rollover request, retained as the negative-path client.
 /// Replicas built without an operator token always refuse it.
 pub fn rollover_tcp(addr: SocketAddr) -> Result<RolloverMeta, DropError> {
     rollover_request(addr, &[])
@@ -963,7 +1341,81 @@ pub fn rollover_tcp_with_admin_token(addr: SocketAddr, token: &[u8; 32]) -> Resu
     rollover_request(addr, &[ROLLOVER_AUTH_MAGIC.as_slice(), token].concat())
 }
 
-/// Freeze the current epoch on both replicas and confirm identical frozen digests.
+/// Largest batch of entries one `/sync-fetch` or `/sync-merge` request carries (at least one).
+const SYNC_CHUNK_BYTES: usize = 1 << 20;
+
+/// Reconcile the open epoch of two replicas slot by slot (board) and bucket by bucket (both
+/// directories): diff the per-entry hashes, fetch each side's differing entries, and merge them
+/// into the other side. Returns the number of entries that differed. Seal both replicas first
+/// ([`rollover_replicated_with_admin_token`] does) or new writes can reopen the difference.
+pub fn reconcile_replicated_with_admin_token(replicas: [SocketAddr; 2], token: &[u8; 32]) -> Result<usize, DropError> {
+    let mut differed = 0usize;
+    for kind in [SYNC_BOARD, SYNC_NOTES, SYNC_HANDSHAKE] {
+        let digests = |addr| admin_request(addr, "/sync-digests", token, &[kind]);
+        let (da, db) = both(|| digests(replicas[0]), || digests(replicas[1]));
+        let (da, db) = match (da, db) {
+            (Ok(a), Ok(b)) => (a, b),
+            // Both replicas lack this directory: nothing to reconcile.
+            (Err(DropError::Http { status: 400, .. }), Err(DropError::Http { status: 400, .. })) if kind != SYNC_BOARD => continue,
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+        };
+        let parse = |d: &[u8]| -> Result<(u64, Vec<[u8; 32]>), DropError> {
+            let epoch = read_u64_le(d, 0).ok_or(DropError::Protocol("bad /sync-digests"))?;
+            let count = read_u32_le(d, 8).ok_or(DropError::Protocol("bad /sync-digests"))? as usize;
+            if d.len() != 12 + 32 * count {
+                return Err(DropError::Protocol("bad /sync-digests length"));
+            }
+            Ok((epoch, d[12..].chunks_exact(32).map(|c| c.try_into().unwrap()).collect()))
+        };
+        let ((ea, ha), (eb, hb)) = (parse(&da)?, parse(&db)?);
+        if ea != eb || ha.len() != hb.len() {
+            return Err(DropError::ReplicaMismatch);
+        }
+        let diff: Vec<u32> = (0..ha.len() as u32).filter(|&i| ha[i as usize] != hb[i as usize]).collect();
+        differed += diff.len();
+        // Fetch both sides' entries before merging either way, so conflicts clear on both.
+        let fetch = |addr: SocketAddr| -> Result<Vec<(u32, Vec<u8>)>, DropError> {
+            let mut out = Vec::with_capacity(diff.len());
+            for chunk in diff.chunks((SYNC_CHUNK_BYTES / 4096).max(1)) {
+                let mut rest = vec![kind];
+                rest.extend_from_slice(&ea.to_le_bytes());
+                rest.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                for i in chunk {
+                    rest.extend_from_slice(&i.to_le_bytes());
+                }
+                let raw = admin_request(addr, "/sync-fetch", token, &rest)?;
+                out.extend(decode_entries(&raw).ok_or(DropError::Protocol("bad /sync-fetch"))?);
+            }
+            Ok(out)
+        };
+        let (from_a, from_b) = both(|| fetch(replicas[0]), || fetch(replicas[1]));
+        let (from_a, from_b) = (from_a?, from_b?);
+        let merge = |addr: SocketAddr, entries: &[(u32, Vec<u8>)]| -> Result<(), DropError> {
+            let mut start = 0usize;
+            while start < entries.len() {
+                let mut end = start + 1;
+                let mut bytes = 8 + entries[start].1.len();
+                while end < entries.len() && bytes + 8 + entries[end].1.len() <= SYNC_CHUNK_BYTES {
+                    bytes += 8 + entries[end].1.len();
+                    end += 1;
+                }
+                let mut rest = vec![kind];
+                rest.extend_from_slice(&ea.to_le_bytes());
+                rest.extend_from_slice(&encode_entries(&entries[start..end]));
+                admin_request(addr, "/sync-merge", token, &rest)?;
+                start = end;
+            }
+            Ok(())
+        };
+        let (ma, mb) = both(|| merge(replicas[0], &from_b), || merge(replicas[1], &from_a));
+        ma?;
+        mb?;
+    }
+    Ok(differed)
+}
+
+/// Unauthenticated two-replica rollover, retained as the negative-path client; it cannot
+/// reconcile and replicas without an operator token refuse it.
 pub fn rollover_replicated(replicas: [SocketAddr; 2]) -> Result<RolloverMeta, DropError> {
     let a = rollover_tcp(replicas[0])?;
     let b = rollover_tcp(replicas[1])?;
@@ -973,114 +1425,202 @@ pub fn rollover_replicated(replicas: [SocketAddr; 2]) -> Result<RolloverMeta, Dr
     Ok(a)
 }
 
+/// The operator's replicated rollover: seal both replicas, reconcile them
+/// ([`reconcile_replicated_with_admin_token`]), confirm they hold one state, and freeze both
+/// under that state as a fence. The frozen boards are then identical, which is what two-server
+/// PIR needs; a write that reached one replica only cannot make the epoch unreadable.
 pub fn rollover_replicated_with_admin_token(replicas: [SocketAddr; 2], token: &[u8; 32]) -> Result<RolloverMeta, DropError> {
-    let a = rollover_tcp_with_admin_token(replicas[0], token)?;
-    let b = rollover_tcp_with_admin_token(replicas[1], token)?;
+    let (sa, sb) = both(
+        || admin_request(replicas[0], "/seal", token, &[]),
+        || admin_request(replicas[1], "/seal", token, &[]),
+    );
+    if sa? != sb? {
+        return Err(DropError::ReplicaMismatch);
+    }
+    reconcile_replicated_with_admin_token(replicas, token)?;
+    let (fa, fb) = both(
+        || admin_request(replicas[0], "/sync-state", token, &[]),
+        || admin_request(replicas[1], "/sync-state", token, &[]),
+    );
+    let (fa, fb) = (fa?, fb?);
+    if fa != fb || fa.len() != 40 {
+        return Err(DropError::ReplicaMismatch);
+    }
+    let fence = &fa[8..];
+    let fenced = |addr| rollover_request(addr, &[ROLLOVER_AUTH_MAGIC.as_slice(), token, fence].concat());
+    let (a, b) = both(|| fenced(replicas[0]), || fenced(replicas[1]));
+    let (a, b) = (a?, b?);
     if a != b {
         return Err(DropError::ReplicaMismatch);
     }
     Ok(a)
 }
 
+/// Single-replica post into the lowest free slot. Replicated posters use [`post_replicated`].
 pub fn post(addr: SocketAddr, payload: &[u8]) -> Result<Receipt, DropError> {
     Receipt::from_bytes(&request(addr, "POST", "/post", payload)?).ok_or(DropError::Protocol("bad receipt"))
 }
 
 pub fn post_with_credential(addr: SocketAddr, credential: &[u8], payload: &[u8]) -> Result<Receipt, DropError> {
-    let credential_len = u32::try_from(credential.len()).map_err(|_| DropError::Protocol("deposit credential too large"))?;
-    let mut body = Vec::with_capacity(12 + credential.len() + payload.len());
-    body.extend_from_slice(DEPOSIT_CREDENTIAL_MAGIC);
-    body.extend_from_slice(&credential_len.to_le_bytes());
-    body.extend_from_slice(credential);
-    body.extend_from_slice(payload);
+    let body = with_credential(Some(credential), payload)?;
     Receipt::from_bytes(&request(addr, "POST", "/post", &body)?).ok_or(DropError::Protocol("bad receipt"))
 }
 
-/// Post to both replicas and require identical receipts.
+/// One replica leg of a replicated post: `payload` sealed for `epoch` into write-once `slot`.
+/// The write is idempotent, so a transport error is retried on the same slot.
+fn post_pinned_leg(
+    addr: SocketAddr,
+    credential: Option<&[u8]>,
+    epoch: u64,
+    slot: usize,
+    payload: &[u8],
+) -> Result<Receipt, DropError> {
+    let mut req = Vec::with_capacity(24 + payload.len());
+    req.extend_from_slice(SLOT_POST_MAGIC);
+    req.extend_from_slice(&epoch.to_le_bytes());
+    req.extend_from_slice(&(slot as u64).to_le_bytes());
+    req.extend_from_slice(payload);
+    let body = with_credential(credential, &req)?;
+    let mut last = DropError::Protocol("no attempt");
+    for _ in 0..POST_LEG_RETRIES {
+        match request(addr, "POST", "/post", &body) {
+            Ok(r) => return Receipt::from_bytes(&r).ok_or(DropError::Protocol("bad receipt")),
+            Err(DropError::Io(e)) => last = DropError::Io(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// Post `payload` (sealed for `epoch`) to both replicas at the same content-derived write-once
+/// slot ([`placement_slot`]), both legs at once. A slot taken on either replica moves both to the
+/// next probe; a receipt is returned only when both replicas accepted the identical entry. Any
+/// leg that landed alone is reconciled into the other replica, or cleared, before the epoch
+/// freezes, and never shifts another entry's slot.
+fn post_replicated_at(
+    replicas: [SocketAddr; 2],
+    credential: Option<&[u8]>,
+    epoch: u64,
+    payload: &[u8],
+) -> Result<Receipt, DropError> {
+    let n_slots = epoch_meta(replicas[0])?.n_slots;
+    let address = content_address(epoch, payload);
+    for attempt in 0..PLACEMENT_PROBES {
+        let slot = placement_slot(epoch, &address, attempt, n_slots);
+        let (ra, rb) = both(
+            || post_pinned_leg(replicas[0], credential, epoch, slot, payload),
+            || post_pinned_leg(replicas[1], credential, epoch, slot, payload),
+        );
+        match (ra, rb) {
+            (Ok(a), Ok(b)) if a == b => return Ok(a),
+            (Ok(_), Ok(_)) => return Err(DropError::ReplicaMismatch),
+            // A credential is spent per accepted leg, so only an unpaid post walks on.
+            (Err(DropError::Http { status: 409, .. }), _) | (_, Err(DropError::Http { status: 409, .. }))
+                if credential.is_none() => {}
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+        }
+    }
+    Err(DropError::Board(DeadDropError::BoardFull))
+}
+
+/// Post to both replicas of the open epoch (see [`post_replicated_at`]).
 pub fn post_replicated(replicas: [SocketAddr; 2], payload: &[u8]) -> Result<Receipt, DropError> {
-    let a = post(replicas[0], payload)?;
-    let b = post(replicas[1], payload)?;
-    if a != b {
-        return Err(DropError::ReplicaMismatch);
-    }
-    Ok(a)
+    let epoch = epoch_meta(replicas[0])?.epoch;
+    post_replicated_at(replicas, None, epoch, payload)
 }
 
+/// Paid/stamped [`post_replicated`]. Each replica spends the credential once; if the probe slot
+/// is taken the post fails with `409` and the caller retries with a fresh credential.
 pub fn post_replicated_with_credential(replicas: [SocketAddr; 2], credential: &[u8], payload: &[u8]) -> Result<Receipt, DropError> {
-    let a = post_with_credential(replicas[0], credential, payload)?;
-    let b = post_with_credential(replicas[1], credential, payload)?;
-    if a != b {
-        return Err(DropError::ReplicaMismatch);
-    }
-    Ok(a)
+    let epoch = epoch_meta(replicas[0])?.epoch;
+    post_replicated_at(replicas, Some(credential), epoch, payload)
 }
 
-/// Resolve board shape `(epoch, n_slots, slot_bytes)` for `receipt`, checking immutable frozen
-/// epochs first and falling back to the active epoch.
+/// Resolve frozen board shape `(epoch, n_slots, slot_bytes)` for `receipt`. Two-server PIR reads
+/// frozen epochs only.
 fn shape_for(addr: SocketAddr, receipt: &Receipt) -> Result<(u64, usize, usize), DropError> {
     let m = epoch_meta(addr)?;
-    if let Some(f) = m.frozen_epochs.iter().find(|f| f.epoch == receipt.epoch) {
-        if receipt.slot >= f.n_slots {
-            return Err(DropError::Protocol("receipt slot out of range for frozen epoch"));
-        }
-        return Ok((f.epoch, f.n_slots, f.slot_bytes));
+    let f = m
+        .frozen_epochs
+        .iter()
+        .find(|f| f.epoch == receipt.epoch)
+        .ok_or(DropError::Protocol("the receipt's epoch is not frozen on this replica"))?;
+    if receipt.slot >= f.n_slots {
+        return Err(DropError::Protocol("receipt slot out of range for frozen epoch"));
     }
-    if m.epoch == receipt.epoch && receipt.slot < m.n_slots {
-        return Ok((m.epoch, m.n_slots, m.slot_bytes));
-    }
-    Err(DropError::Protocol("the receipt is not for this board"))
+    Ok((f.epoch, f.n_slots, f.slot_bytes))
 }
 
-/// Two-server XOR PIR over TCP (supports both frozen rolled-over epochs and active epoch).
+fn shape_for_both(replicas: [SocketAddr; 2], receipt: &Receipt) -> Result<(u64, usize, usize), DropError> {
+    let (a, b) = both(|| shape_for(replicas[0], receipt), || shape_for(replicas[1], receipt));
+    let a = a?;
+    if a != b? {
+        return Err(DropError::ReplicaMismatch);
+    }
+    Ok(a)
+}
+
+/// Two-server XOR PIR over TCP from a frozen epoch, both queries at once.
 pub fn pickup_xor_tcp(replicas: [SocketAddr; 2], receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DropError> {
-    let (ep, n_slots, slot_bytes) = shape_for(replicas[0], receipt)?;
-    let other = shape_for(replicas[1], receipt)?;
-    if (ep, n_slots, slot_bytes) != other {
-        return Err(DropError::ReplicaMismatch);
-    }
-    let queries = xor_query(n_slots, receipt.slot, rng)?;
+    let (ep, n_slots, slot_bytes) = shape_for_both(replicas, receipt)?;
+    let [q0, q1] = xor_query(n_slots, receipt.slot, rng)?;
     let path = format!("/pir-xor?epoch={ep}");
-    let mut answers = Vec::new();
-    for (addr, q) in replicas.iter().zip(&queries) {
-        let a = request(*addr, "POST", &path, &q.0)?;
-        if a.len() != 32 + slot_bytes {
-            return Err(DropError::Protocol("answer has the wrong length"));
-        }
-        answers.push(a);
+    let (a0, a1) = both(
+        || request(replicas[0], "POST", &path, &q0.0),
+        || request(replicas[1], "POST", &path, &q1.0),
+    );
+    let (a0, a1) = (a0?, a1?);
+    if a0.len() != 32 + slot_bytes || a1.len() != 32 + slot_bytes {
+        return Err(DropError::Protocol("answer has the wrong length"));
     }
-    if answers[0][..32] != answers[1][..32] {
-        return Err(DropError::ReplicaMismatch);
-    }
-    Ok(open_slot(&xor_reconstruct(&answers[0][32..], &answers[1][32..]), receipt)?)
+    // No whole-board digest gate: the content address in the receipt checks the slot itself.
+    Ok(open_slot(&xor_reconstruct(&a0[32..], &a1[32..]), receipt)?)
 }
 
 /// Two-server AES-NI BGI16 DPF-XOR PIR over TCP (`0 B` hint, `120–256 B` query upload).
 pub fn pickup_dpf_tcp(replicas: [SocketAddr; 2], receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DropError> {
-    let (ep, n_slots, slot_bytes) = shape_for(replicas[0], receipt)?;
-    let other = shape_for(replicas[1], receipt)?;
-    if (ep, n_slots, slot_bytes) != other {
-        return Err(DropError::ReplicaMismatch);
-    }
+    pickup_dpf_tcp_admitted(replicas, [None, None], receipt, rng)
+}
+
+/// [`pickup_dpf_tcp`] against replicas with admission configured: `credentials[i]` is spent at
+/// replica `i`.
+pub fn pickup_dpf_tcp_with_credentials(
+    replicas: [SocketAddr; 2],
+    credentials: [&[u8]; 2],
+    receipt: &Receipt,
+    rng: &mut Xof,
+) -> Result<Vec<u8>, DropError> {
+    pickup_dpf_tcp_admitted(replicas, [Some(credentials[0]), Some(credentials[1])], receipt, rng)
+}
+
+fn pickup_dpf_tcp_admitted(
+    replicas: [SocketAddr; 2],
+    credentials: [Option<&[u8]>; 2],
+    receipt: &Receipt,
+    rng: &mut Xof,
+) -> Result<Vec<u8>, DropError> {
+    let (ep, n_slots, slot_bytes) = shape_for_both(replicas, receipt)?;
     let keys = dpf_gen(n_slots, receipt.slot, rng)?;
-    let mut answers = Vec::with_capacity(2);
-    for (addr, key) in replicas.iter().zip(&keys) {
+    let mut bodies = Vec::with_capacity(2);
+    for (key, cred) in keys.iter().zip(credentials) {
         let mut body = Vec::with_capacity(8 + key.wire_bytes());
         body.extend_from_slice(&ep.to_le_bytes());
         body.extend_from_slice(&key.to_bytes());
-        let a = request(*addr, "POST", "/pir-dpf", &body)?;
-        if a.len() != 32 + slot_bytes {
-            return Err(DropError::Protocol("DPF answer has the wrong length"));
-        }
-        answers.push(a);
+        bodies.push(with_credential(cred, &body)?);
     }
-    if answers[0][..32] != answers[1][..32] {
-        return Err(DropError::ReplicaMismatch);
+    let (a0, a1) = both(
+        || request(replicas[0], "POST", "/pir-dpf", &bodies[0]),
+        || request(replicas[1], "POST", "/pir-dpf", &bodies[1]),
+    );
+    let (a0, a1) = (a0?, a1?);
+    if a0.len() != 32 + slot_bytes || a1.len() != 32 + slot_bytes {
+        return Err(DropError::Protocol("DPF answer has the wrong length"));
     }
-    Ok(open_slot(&xor_reconstruct(&answers[0][32..], &answers[1][32..]), receipt)?)
+    Ok(open_slot(&xor_reconstruct(&a0[32..], &a1[32..]), receipt)?)
 }
 
 /// Batched L2-cache-tiled cohort BGI16 DPF-XOR PIR pickup over TCP (`/pir-dpf-batch`).
-/// All `receipts` must belong to the same epoch; both replicas scan DRAM once for the entire batch!
+/// All `receipts` must belong to the same frozen epoch, at most [`MAX_PIR_BATCH_QUERIES`] of them.
 pub fn pickup_dpf_batch_tcp(
     replicas: [SocketAddr; 2],
     receipts: &[Receipt],
@@ -1089,12 +1629,10 @@ pub fn pickup_dpf_batch_tcp(
     if receipts.is_empty() {
         return Ok(Vec::new());
     }
-    let first = &receipts[0];
-    let (ep, n_slots, slot_bytes) = shape_for(replicas[0], first)?;
-    let other = shape_for(replicas[1], first)?;
-    if (ep, n_slots, slot_bytes) != other {
-        return Err(DropError::ReplicaMismatch);
+    if receipts.len() > MAX_PIR_BATCH_QUERIES {
+        return Err(DropError::Protocol("more receipts than MAX_PIR_BATCH_QUERIES"));
     }
+    let (ep, n_slots, slot_bytes) = shape_for_both(replicas, &receipts[0])?;
     if receipts.iter().any(|r| r.epoch != ep || r.slot >= n_slots) {
         return Err(DropError::Protocol("all batched receipts must share one valid epoch"));
     }
@@ -1113,14 +1651,14 @@ pub fn pickup_dpf_batch_tcp(
         }
     }
 
-    let a0 = request(replicas[0], "POST", "/pir-dpf-batch", &bodies[0])?;
-    let a1 = request(replicas[1], "POST", "/pir-dpf-batch", &bodies[1])?;
+    let (a0, a1) = both(
+        || request(replicas[0], "POST", "/pir-dpf-batch", &bodies[0]),
+        || request(replicas[1], "POST", "/pir-dpf-batch", &bodies[1]),
+    );
+    let (a0, a1) = (a0?, a1?);
     let want_len = 32 + 4 + receipts.len() * slot_bytes;
     if a0.len() != want_len || a1.len() != want_len {
         return Err(DropError::Protocol("batched DPF answer length mismatch"));
-    }
-    if a0[..32] != a1[..32] {
-        return Err(DropError::ReplicaMismatch);
     }
     let mut out = Vec::with_capacity(receipts.len());
     for (qi, receipt) in receipts.iter().enumerate() {
@@ -1191,18 +1729,44 @@ const ONION_STATUS_MALFORMED: u8 = 3;
 
 /// Fixed-cadence retry discipline closing active corruption reaction-attack timing oracles:
 /// on [`DeadDropError::Integrity`] or transport failure, NEVER retries immediately; waits strictly
-/// until the next scheduled metronome cadence slot (`cadence`).
+/// until the next scheduled metronome cadence slot (`cadence`). With [`Self::run_with_cover`] the
+/// client also keeps emitting cover queries at the same cadence for a random number of slots
+/// after it gives up, so an attacker who corrupts every attempt cannot tell from the traffic when
+/// the client stopped trying.
 #[derive(Clone, Copy, Debug)]
 pub struct FixedCadenceRetryPolicy {
     pub cadence: Duration,
     pub max_attempts: usize,
+    /// Upper bound of the random cover tail after give-up (`0` disables it).
+    pub cover_tail_max: usize,
 }
 
 impl FixedCadenceRetryPolicy {
     pub fn new(cadence: Duration, max_attempts: usize) -> Self {
-        Self {
-            cadence,
-            max_attempts: max_attempts.max(1),
+        let max_attempts = max_attempts.max(1);
+        Self { cadence, max_attempts, cover_tail_max: max_attempts }
+    }
+
+    pub fn with_cover_tail_max(mut self, cover_tail_max: usize) -> Self {
+        self.cover_tail_max = cover_tail_max;
+        self
+    }
+
+    fn retryable(e: &DropError) -> bool {
+        matches!(
+            e,
+            DropError::Board(DeadDropError::Integrity)
+                | DropError::ReplicaMismatch
+                | DropError::Io(_)
+                | DropError::Onion(_)
+                | DropError::Hornet(_)
+        )
+    }
+
+    fn wait_rest_of_slot(&self, slot_start: Instant) {
+        let elapsed = slot_start.elapsed();
+        if elapsed < self.cadence {
+            std::thread::sleep(self.cadence - elapsed);
         }
     }
 
@@ -1211,33 +1775,89 @@ impl FixedCadenceRetryPolicy {
     where
         F: FnMut(usize) -> Result<T, DropError>,
     {
+        self.run_with_cover(&mut (), |_, attempt| op(attempt), |_, _| {}, 0)
+    }
+
+    /// [`Self::run`], then, if every attempt failed, `cover(state, slot)` for `tail` further
+    /// cadence slots (callers draw `tail` uniformly from `1..=cover_tail_max`). `state` is shared
+    /// by `op` and `cover` (typically the client's connections and randomness).
+    pub fn run_with_cover<S, T>(
+        &self,
+        state: &mut S,
+        mut op: impl FnMut(&mut S, usize) -> Result<T, DropError>,
+        mut cover: impl FnMut(&mut S, usize),
+        tail: usize,
+    ) -> Result<T, DropError> {
         let mut last_err = DropError::Protocol("no attempts executed");
+        let mut used = 0usize;
+        let tail_slots = tail.min(self.cover_tail_max);
         for attempt in 0..self.max_attempts {
             let slot_start = Instant::now();
-            match op(attempt) {
+            used = attempt + 1;
+            match op(state, attempt) {
                 Ok(val) => return Ok(val),
                 Err(e) => {
-                    let retryable = matches!(
-                        e,
-                        DropError::Board(DeadDropError::Integrity)
-                            | DropError::ReplicaMismatch
-                            | DropError::Io(_)
-                            | DropError::Onion(_)
-                            | DropError::Hornet(_)
-                    );
+                    let retryable = Self::retryable(&e);
                     last_err = e;
-                    if !retryable || attempt + 1 >= self.max_attempts {
+                    if !retryable {
                         break;
                     }
-                    let elapsed = slot_start.elapsed();
-                    if elapsed < self.cadence {
-                        std::thread::sleep(self.cadence - elapsed);
+                    if attempt + 1 >= self.max_attempts {
+                        if tail_slots > 0 {
+                            self.wait_rest_of_slot(slot_start);
+                        }
+                        break;
                     }
+                    self.wait_rest_of_slot(slot_start);
                 }
             }
         }
+        for j in 0..tail_slots {
+            let slot_start = Instant::now();
+            cover(state, used + j);
+            self.wait_rest_of_slot(slot_start);
+        }
         Err(last_err)
     }
+}
+
+/// One input cell of a gateway tick after pass 1.
+enum GatewayCell {
+    /// Not an authentic request: answered with a cover packet.
+    Cover,
+    /// Fully answered in pass 1.
+    Reply(SurbEnvelope, Vec<u8>),
+    /// A PIR request whose keys are scanned in pass 2 (`target: None` is the board).
+    Dpf { surb: SurbEnvelope, target: Option<DropDirectory>, epoch: u64, keys: Vec<DpfKey> },
+}
+
+/// `epoch_le8 || k_u8 || [bucket_le4]*k || row` with `1 <= k <= SPILL_BUCKETS`.
+fn parse_directory_deposit(body: &[u8], row_bytes: usize) -> Option<(u64, Vec<u32>, &[u8])> {
+    let epoch = read_u64_le(body, 0)?;
+    let k = usize::from(*body.get(8)?);
+    if k == 0 || k > SPILL_BUCKETS || body.len() != 9 + 4 * k + row_bytes {
+        return None;
+    }
+    let buckets = (0..k).map(|i| read_u32_le(body, 9 + 4 * i)).collect::<Option<Vec<u32>>>()?;
+    Some((epoch, buckets, &body[9 + 4 * k..]))
+}
+
+/// `epoch_le8 || k_u8 || [len_le2 || DpfKey]*k` with `1 <= k <= SPILL_BUCKETS`.
+fn parse_directory_pir(body: &[u8]) -> Option<(u64, Vec<DpfKey>)> {
+    let epoch = read_u64_le(body, 0)?;
+    let k = usize::from(*body.get(8)?);
+    if k == 0 || k > SPILL_BUCKETS {
+        return None;
+    }
+    let mut off = 9usize;
+    let mut keys = Vec::with_capacity(k);
+    for _ in 0..k {
+        let len = usize::from(read_u16_le(body, off)?);
+        off += 2;
+        keys.push(DpfKey::from_bytes(body.get(off..off.checked_add(len)?)?).ok()?);
+        off += len;
+    }
+    (off == body.len()).then_some((epoch, keys))
 }
 
 /// Live 3-hop `DRGHOR03` + `DRGCONV01` + `DRGSTMP2` post-quantum anonymous conveyor gateway wrapping a dead-drop
@@ -1310,9 +1930,9 @@ impl OnionDeadDropGateway {
                     surb.try_seal_reply(tick_id, cohort_id, &reply_cell).ok()
                 };
 
-                // Emit exactly 1 indistinguishable fixed-size BackwardPacket per input batch slot
-                // (whether real query, rejected stamp, malformed frame, or cover cell!) so the
-                // return conveyor reveals 0 bits about the non-cover query count or operation type.
+                // Pass 1: authenticate, spend stamps and run every non-scan operation; keep the
+                // DPF keys of PIR cells aside so pass 2 scans each (board, epoch) once per tick.
+                let mut pending: Vec<GatewayCell> = Vec::with_capacity(cells.len());
                 for cell in cells {
                     let Ok(Some(msg)) = unpack_sealed_e2e_cell(
                         &worker_kp,
@@ -1321,15 +1941,15 @@ impl OnionDeadDropGateway {
                         class,
                         &cell,
                     ) else {
-                        emit_cover(&mut replies);
+                        pending.push(GatewayCell::Cover);
                         continue;
                     };
                     if msg.len() < SURB_ENVELOPE_LEN + 4 + 1 {
-                        emit_cover(&mut replies);
+                        pending.push(GatewayCell::Cover);
                         continue;
                     }
                     let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) else {
-                        emit_cover(&mut replies);
+                        pending.push(GatewayCell::Cover);
                         continue;
                     };
                     let stamp_len = u32::from_le_bytes(
@@ -1337,142 +1957,183 @@ impl OnionDeadDropGateway {
                     ) as usize;
                     let stamp_start = SURB_ENVELOPE_LEN + 4;
                     let Some(stamp_end) = stamp_start.checked_add(stamp_len) else {
-                        emit_cover(&mut replies);
+                        pending.push(GatewayCell::Cover);
                         continue;
                     };
                     if stamp_len > MAX_BLIND_STAMP_WIRE_BYTES || stamp_end + 1 > msg.len() {
-                        match seal_fixed_reply(surb, &[ONION_STATUS_MALFORMED]) {
-                            Some(bpkt) => replies.push(bpkt),
-                            None => emit_cover(&mut replies),
-                        }
+                        pending.push(GatewayCell::Reply(surb, vec![ONION_STATUS_MALFORMED]));
                         continue;
                     }
                     let stamp_slice = &msg[stamp_start..stamp_end];
                     let op = msg[stamp_end];
                     let body = &msg[stamp_end + 1..];
 
-                    let stamp = match BlindStamp::from_bytes(stamp_slice) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            match seal_fixed_reply(surb, &[ONION_STATUS_MALFORMED]) {
-                                Some(bpkt) => replies.push(bpkt),
-                                None => emit_cover(&mut replies),
-                            }
-                            continue;
-                        }
+                    let Ok(stamp) = BlindStamp::from_bytes(stamp_slice) else {
+                        pending.push(GatewayCell::Reply(surb, vec![ONION_STATUS_MALFORMED]));
+                        continue;
                     };
-                    {
-                        let Ok(mut v) = ver_worker.lock() else {
-                            match seal_fixed_reply(surb, &[ONION_STATUS_BOARD_ERR]) {
-                                Some(bpkt) => replies.push(bpkt),
-                                None => emit_cover(&mut replies),
+                    let spent = match ver_worker.lock() {
+                        Ok(mut v) => {
+                            if v.verify_and_spend_compact(&stamp, StampTier::StatelessDeadDropPir).is_ok() {
+                                Ok(())
+                            } else {
+                                Err(ONION_STATUS_STAMP_REJECTED)
                             }
-                            continue;
-                        };
-                        if v.verify_and_spend_compact(&stamp, StampTier::StatelessDeadDropPir)
-                            .is_err()
-                        {
-                            match seal_fixed_reply(surb, &[ONION_STATUS_STAMP_REJECTED]) {
-                                Some(bpkt) => replies.push(bpkt),
-                                None => emit_cover(&mut replies),
-                            }
-                            continue;
                         }
+                        Err(_) => Err(ONION_STATUS_BOARD_ERR),
+                    };
+                    if let Err(status) = spent {
+                        pending.push(GatewayCell::Reply(surb, vec![status]));
+                        continue;
                     }
 
-                    let resp_plain = match op {
-                        ONION_OP_POST => match rep.post_direct(body) {
-                            Ok(receipt) => {
-                                let mut out = Vec::with_capacity(1 + Receipt::BYTES);
-                                out.push(ONION_STATUS_OK);
-                                out.extend_from_slice(&receipt.to_bytes());
-                                out
-                            }
-                            Err(_) => vec![ONION_STATUS_BOARD_ERR],
-                        },
-                        ONION_OP_PIR_DPF => match read_u64_le(body, 0) {
-                            None => vec![ONION_STATUS_MALFORMED],
-                            Some(ep) => match DpfKey::from_bytes(&body[8..])
-                                .and_then(|k| rep.dpf_answer_direct(ep, &k))
-                            {
-                                Ok((digest, ans)) => {
-                                    let mut out = Vec::with_capacity(1 + 32 + ans.len());
+                    pending.push(match op {
+                        ONION_OP_POST => GatewayCell::Reply(
+                            surb,
+                            match rep.post_request(body) {
+                                Ok(receipt) => {
+                                    let mut out = Vec::with_capacity(1 + Receipt::BYTES);
                                     out.push(ONION_STATUS_OK);
-                                    out.extend_from_slice(&digest);
-                                    out.extend_from_slice(&ans);
+                                    out.extend_from_slice(&receipt.to_bytes());
                                     out
                                 }
                                 Err(_) => vec![ONION_STATUS_BOARD_ERR],
                             },
+                        ),
+                        ONION_OP_PIR_DPF => match (read_u64_le(body, 0), DpfKey::from_bytes(body.get(8..).unwrap_or(&[]))) {
+                            (Some(epoch), Ok(key)) => GatewayCell::Dpf { surb, target: None, epoch, keys: vec![key] },
+                            _ => GatewayCell::Reply(surb, vec![ONION_STATUS_MALFORMED]),
                         },
-                        ONION_OP_PIR_RLWE => match (read_u64_le(body, 0), read_u32_le(body, 8)) {
-                            (Some(ep), Some(ksk_len_u32)) => {
-                                let ksk_len = ksk_len_u32 as usize;
-                                if ksk_len > body.len().saturating_sub(12) {
-                                    vec![ONION_STATUS_MALFORMED]
-                                } else {
-                                    match rep.rlwe_answer_direct(
-                                        ep,
-                                        &body[12..12 + ksk_len],
-                                        &body[12 + ksk_len..],
-                                    ) {
-                                        Ok((digest, packed_b_star)) => {
-                                            let mut out =
-                                                Vec::with_capacity(1 + 32 + packed_b_star.len());
-                                            out.push(ONION_STATUS_OK);
-                                            out.extend_from_slice(&digest);
-                                            out.extend_from_slice(&packed_b_star);
-                                            out
+                        ONION_OP_PIR_RLWE => GatewayCell::Reply(
+                            surb,
+                            match (read_u64_le(body, 0), read_u32_le(body, 8)) {
+                                (Some(ep), Some(ksk_len_u32)) => {
+                                    let ksk_len = ksk_len_u32 as usize;
+                                    if ksk_len > body.len().saturating_sub(12) {
+                                        vec![ONION_STATUS_MALFORMED]
+                                    } else {
+                                        match rep.rlwe_answer_direct(
+                                            ep,
+                                            &body[12..12 + ksk_len],
+                                            &body[12 + ksk_len..],
+                                        ) {
+                                            Ok((digest, packed_b_star)) => {
+                                                let mut out =
+                                                    Vec::with_capacity(1 + 32 + packed_b_star.len());
+                                                out.push(ONION_STATUS_OK);
+                                                out.extend_from_slice(&digest);
+                                                out.extend_from_slice(&packed_b_star);
+                                                out
+                                            }
+                                            Err(_) => vec![ONION_STATUS_BOARD_ERR],
                                         }
-                                        Err(_) => vec![ONION_STATUS_BOARD_ERR],
                                     }
                                 }
-                            }
-                            _ => vec![ONION_STATUS_MALFORMED],
-                        },
+                                _ => vec![ONION_STATUS_MALFORMED],
+                            },
+                        ),
                         ONION_OP_DISCOVERY_DEPOSIT | ONION_OP_HANDSHAKE_DEPOSIT => {
                             let which = if op == ONION_OP_DISCOVERY_DEPOSIT {
                                 DropDirectory::Notes
                             } else {
                                 DropDirectory::Handshake
                             };
-                            match read_u32_le(body, 0) {
-                                Some(bucket) if body.len() == 4 + which.row_bytes() => {
-                                    match rep.directory_deposit_direct(which, bucket, &body[4..]) {
-                                        Ok(epoch) => {
-                                            let mut out = vec![ONION_STATUS_OK];
-                                            out.extend_from_slice(&epoch.to_le_bytes());
-                                            out
+                            GatewayCell::Reply(
+                                surb,
+                                match parse_directory_deposit(body, which.row_bytes()) {
+                                    Some((epoch, buckets, row)) => {
+                                        match rep.directory_deposit_direct(which, epoch, &buckets, row) {
+                                            Ok(epoch) => {
+                                                let mut out = vec![ONION_STATUS_OK];
+                                                out.extend_from_slice(&epoch.to_le_bytes());
+                                                out
+                                            }
+                                            Err(_) => vec![ONION_STATUS_BOARD_ERR],
                                         }
-                                        Err(_) => vec![ONION_STATUS_BOARD_ERR],
                                     }
-                                }
-                                _ => vec![ONION_STATUS_MALFORMED],
+                                    None => vec![ONION_STATUS_MALFORMED],
+                                },
+                            )
+                        }
+                        ONION_OP_DISCOVERY_PIR_DPF | ONION_OP_HANDSHAKE_PIR_DPF => {
+                            let which = if op == ONION_OP_DISCOVERY_PIR_DPF {
+                                DropDirectory::Notes
+                            } else {
+                                DropDirectory::Handshake
+                            };
+                            match parse_directory_pir(body) {
+                                Some((epoch, keys)) => GatewayCell::Dpf { surb, target: Some(which), epoch, keys },
+                                None => GatewayCell::Reply(surb, vec![ONION_STATUS_MALFORMED]),
                             }
                         }
-                        ONION_OP_DISCOVERY_PIR_DPF | ONION_OP_HANDSHAKE_PIR_DPF => match read_u64_le(body, 0) {
-                            None => vec![ONION_STATUS_MALFORMED],
-                            Some(ep) => match DpfKey::from_bytes(&body[8..]).and_then(|k| {
-                                let which = if op == ONION_OP_DISCOVERY_PIR_DPF {
-                                    DropDirectory::Notes
-                                } else {
-                                    DropDirectory::Handshake
-                                };
-                                rep.directory_dpf_answer_direct(which, ep, &k)
-                            }) {
-                                Ok((digest, ans)) => {
-                                    let mut out = Vec::with_capacity(1 + 32 + ans.len());
-                                    out.push(ONION_STATUS_OK);
-                                    out.extend_from_slice(&digest);
-                                    out.extend_from_slice(&ans);
+                        _ => GatewayCell::Reply(surb, vec![ONION_STATUS_MALFORMED]),
+                    });
+                }
+
+                // Pass 2: one cache-tiled scan per (board, epoch) for all of this tick's keys.
+                let mut groups: BTreeMap<(Option<DropDirectory>, u64), Vec<(usize, usize)>> = BTreeMap::new();
+                for (ci, p) in pending.iter().enumerate() {
+                    if let GatewayCell::Dpf { target, epoch, keys, .. } = p {
+                        let g = groups.entry((*target, *epoch)).or_default();
+                        g.extend((0..keys.len()).map(|ki| (ci, ki)));
+                    }
+                }
+                let scan = |target: Option<DropDirectory>, epoch: u64, keys: &[DpfKey]| match target {
+                    None => rep.dpf_answer_batch_direct(epoch, keys),
+                    Some(which) => rep.directory_dpf_answer_batch_direct(which, epoch, keys),
+                };
+                let mut answers: Vec<Vec<Option<([u8; 32], Vec<u8>)>>> = pending
+                    .iter()
+                    .map(|p| match p {
+                        GatewayCell::Dpf { keys, .. } => vec![None; keys.len()],
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                for ((target, epoch), members) in &groups {
+                    let key_of = |&(ci, ki): &(usize, usize)| match &pending[ci] {
+                        GatewayCell::Dpf { keys, .. } => keys[ki].clone(),
+                        _ => unreachable!("groups index DPF cells only"),
+                    };
+                    let keys: Vec<DpfKey> = members.iter().map(key_of).collect();
+                    match scan(*target, *epoch, &keys) {
+                        Ok((digest, outs)) => {
+                            for (&(ci, ki), a) in members.iter().zip(outs) {
+                                answers[ci][ki] = Some((digest, a));
+                            }
+                        }
+                        // One malformed key (wrong depth) must not fail its cohort: answer the
+                        // group key by key instead.
+                        Err(_) => {
+                            for (m, key) in members.iter().zip(&keys) {
+                                if let Ok((digest, mut outs)) = scan(*target, *epoch, std::slice::from_ref(key)) {
+                                    answers[m.0][m.1] = outs.pop().map(|a| (digest, a));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Pass 3: exactly one fixed-size BackwardPacket per input cell, in order.
+                for (p, ans) in pending.into_iter().zip(answers) {
+                    let sealed = match p {
+                        GatewayCell::Cover => None,
+                        GatewayCell::Reply(surb, plain) => seal_fixed_reply(surb, &plain),
+                        GatewayCell::Dpf { surb, .. } => {
+                            let plain = match ans.into_iter().collect::<Option<Vec<_>>>() {
+                                Some(parts) => {
+                                    let mut out = vec![ONION_STATUS_OK];
+                                    out.extend_from_slice(&parts[0].0);
+                                    for (_, a) in &parts {
+                                        out.extend_from_slice(a);
+                                    }
                                     out
                                 }
-                                Err(_) => vec![ONION_STATUS_BOARD_ERR],
-                            },
-                        },
-                        _ => vec![ONION_STATUS_MALFORMED],
+                                None => vec![ONION_STATUS_BOARD_ERR],
+                            };
+                            seal_fixed_reply(surb, &plain)
+                        }
                     };
-                    match seal_fixed_reply(surb, &resp_plain) {
+                    match sealed {
                         Some(bpkt) => replies.push(bpkt),
                         None => emit_cover(&mut replies),
                     }
@@ -1561,62 +2222,92 @@ pub fn onion_post(
     Receipt::from_bytes(&raw).ok_or(DropError::Protocol("bad receipt from onion post"))
 }
 
+/// `epoch_le8 || DpfKey` bodies for the two shares of a board DPF query for `slot`.
+fn board_dpf_bodies(epoch: u64, n_slots: usize, slot: usize, rng: &mut Xof) -> Result<[Vec<u8>; 2], DropError> {
+    let keys = dpf_gen(n_slots, slot, rng)?;
+    Ok(keys.map(|k| {
+        let mut body = Vec::with_capacity(8 + k.wire_bytes());
+        body.extend_from_slice(&epoch.to_le_bytes());
+        body.extend_from_slice(&k.to_bytes());
+        body
+    }))
+}
+
+/// Send share 0 through conveyor 0 and share 1 through conveyor 1 at once, on two threads, so the
+/// replicas (and anyone watching the uplinks) see the two shares in the same tick window rather
+/// than one after the other's reply.
+#[allow(clippy::too_many_arguments)]
+fn onion_roundtrip_pair(
+    clients: [&mut TcpConveyorClient; 2],
+    circuits: [&ClientCircuit; 2],
+    worker_pks: [&WorkerPublicKey; 2],
+    ticks: [u64; 2],
+    class: CellClass,
+    stamps: [&BlindStamp; 2],
+    op: u8,
+    bodies: [&[u8]; 2],
+) -> Result<[Vec<u8>; 2], DropError> {
+    let [c0, c1] = clients;
+    let (r0, r1) = both(
+        || onion_roundtrip(c0, circuits[0], worker_pks[0], ticks[0], class, stamps[0], op, bodies[0]),
+        || onion_roundtrip(c1, circuits[1], worker_pks[1], ticks[1], class, stamps[1], op, bodies[1]),
+    );
+    Ok([r0?, r1?])
+}
+
 /// Anonymous 2-server BGI16 DPF-XOR PIR pickup routed through two independent 3-hop `DRGHOR03` PQ
 /// HORNET Conveyors with hybrid PQ sealed encryption, `DRGSTMP2` stamps, and
-/// [`FixedCadenceRetryPolicy`] retry discipline.
+/// [`FixedCadenceRetryPolicy`] retry discipline. Both shares of every attempt leave at once; after
+/// the last failed attempt the client keeps sending pickups of random slots at the same cadence for
+/// a random `1..=cover_tail_max` slots, so giving up is not visible on the wire.
 #[allow(clippy::too_many_arguments)]
-pub fn onion_pickup_dpf(
+pub fn onion_pickup_dpf<S: FnMut(usize) -> [BlindStamp; 2]>(
     clients: [&mut TcpConveyorClient; 2],
     circuits: [&ClientCircuit; 2],
     worker_pks: [&WorkerPublicKey; 2],
     start_ticks: [u64; 2],
     class: CellClass,
-    mut stamps_for_attempt: impl FnMut(usize) -> [BlindStamp; 2],
+    stamps_for_attempt: S,
     receipt: &Receipt,
     n_slots: usize,
     retry: FixedCadenceRetryPolicy,
     rng: &mut Xof,
 ) -> Result<Vec<u8>, DropError> {
     let [c0, c1] = clients;
-    retry.run(|attempt| {
-        let [s0, s1] = stamps_for_attempt(attempt);
-        let [k0, k1] = dpf_gen(n_slots, receipt.slot, rng)?;
-        let mut body0 = Vec::with_capacity(8 + k0.wire_bytes());
-        body0.extend_from_slice(&receipt.epoch.to_le_bytes());
-        body0.extend_from_slice(&k0.to_bytes());
-        let mut body1 = Vec::with_capacity(8 + k1.wire_bytes());
-        body1.extend_from_slice(&receipt.epoch.to_le_bytes());
-        body1.extend_from_slice(&k1.to_bytes());
-
-        let r0 = onion_roundtrip(
-            c0,
-            circuits[0],
-            worker_pks[0],
-            start_ticks[0] + attempt as u64,
+    let tail = if retry.cover_tail_max == 0 { 0 } else { 1 + rng.below(retry.cover_tail_max as u64) as usize };
+    let mut state = (c0, c1, rng, stamps_for_attempt);
+    let round = |state: &mut (&mut TcpConveyorClient, &mut TcpConveyorClient, &mut Xof, S), attempt: usize, slot: usize| {
+        let (c0, c1, rng, stamps) = state;
+        let [s0, s1] = stamps(attempt);
+        let bodies = board_dpf_bodies(receipt.epoch, n_slots, slot, rng)?;
+        let ticks = start_ticks.map(|t| t + attempt as u64);
+        onion_roundtrip_pair(
+            [&mut **c0, &mut **c1],
+            circuits,
+            worker_pks,
+            ticks,
             class,
-            &s0,
+            [&s0, &s1],
             ONION_OP_PIR_DPF,
-            &body0,
-        )?;
-        let r1 = onion_roundtrip(
-            c1,
-            circuits[1],
-            worker_pks[1],
-            start_ticks[1] + attempt as u64,
-            class,
-            &s1,
-            ONION_OP_PIR_DPF,
-            &body1,
-        )?;
-        if r0.len() < 32 || r0.len() != r1.len() {
-            return Err(DropError::Protocol("onion DPF reply length mismatch"));
-        }
-        if r0[..32] != r1[..32] {
-            return Err(DropError::ReplicaMismatch);
-        }
-        let raw = xor_reconstruct(&r0[32..], &r1[32..]);
-        Ok(open_slot(&raw, receipt)?)
-    })
+            [&bodies[0], &bodies[1]],
+        )
+    };
+    retry.run_with_cover(
+        &mut state,
+        |state, attempt| {
+            let [r0, r1] = round(state, attempt, receipt.slot)?;
+            if r0.len() < 32 || r0.len() != r1.len() {
+                return Err(DropError::Protocol("onion DPF reply length mismatch"));
+            }
+            // No whole-board digest gate: the receipt's content address checks the slot.
+            Ok(open_slot(&xor_reconstruct(&r0[32..], &r1[32..]), receipt)?)
+        },
+        |state, attempt| {
+            let slot = state.2.below(n_slots as u64) as usize;
+            let _ = round(state, attempt, slot);
+        },
+        tail,
+    )
 }
 
 /// Anonymous single-server `StreamReinsPIRe-PIR` pickup routed through a 3-hop `DRGHOR03` PQ HORNET
@@ -1674,9 +2365,10 @@ pub fn onion_pickup_rlwe(
     })
 }
 
-/// Deposit one sealed row into `bucket` of a directory replica through a 3-hop `dregg-onion`
-/// conveyor (sealed end-to-end to the gateway, `DRGSTMP2`-stamped); returns the epoch the replica
-/// accepted it into.
+/// Deposit one row sealed for `epoch` into the first of the spill `buckets` with room in a
+/// directory replica, through a 3-hop `dregg-onion` conveyor (sealed end-to-end to the gateway,
+/// `DRGSTMP2`-stamped); returns the epoch the replica accepted it into. A replica whose open epoch
+/// is not `epoch` refuses the row instead of storing a row nobody can open.
 #[allow(clippy::too_many_arguments)]
 fn onion_directory_deposit(
     client: &mut TcpConveyorClient,
@@ -1686,20 +2378,41 @@ fn onion_directory_deposit(
     class: CellClass,
     stamp: &BlindStamp,
     which: DropDirectory,
-    bucket: u32,
+    epoch: u64,
+    buckets: &[u32],
     row: &[u8],
 ) -> Result<u64, DropError> {
-    if row.len() != which.row_bytes() {
-        return Err(DropError::Protocol("directory row has the wrong length"));
-    }
-    let mut body = Vec::with_capacity(4 + row.len());
-    body.extend_from_slice(&bucket.to_le_bytes());
-    body.extend_from_slice(row);
-    let raw = onion_roundtrip(client, circuit, worker_pk, tick_id, class, stamp, which.deposit_op(), &body)?;
+    let raw = onion_roundtrip(
+        client,
+        circuit,
+        worker_pk,
+        tick_id,
+        class,
+        stamp,
+        which.deposit_op(),
+        &directory_deposit_body(which, epoch, buckets, row)?,
+    )?;
     read_u64_le(&raw, 0).ok_or(DropError::Protocol("bad directory deposit reply"))
 }
 
-/// Deposit the identical `row` on both replicas, each of which must accept it into `epoch`.
+fn directory_deposit_body(which: DropDirectory, epoch: u64, buckets: &[u32], row: &[u8]) -> Result<Vec<u8>, DropError> {
+    if row.len() != which.row_bytes() {
+        return Err(DropError::Protocol("directory row has the wrong length"));
+    }
+    if buckets.is_empty() || buckets.len() > SPILL_BUCKETS {
+        return Err(DropError::Protocol("a deposit names 1..=SPILL_BUCKETS buckets"));
+    }
+    let mut body = Vec::with_capacity(9 + 4 * buckets.len() + row.len());
+    body.extend_from_slice(&epoch.to_le_bytes());
+    body.push(buckets.len() as u8);
+    for b in buckets {
+        body.extend_from_slice(&b.to_le_bytes());
+    }
+    body.extend_from_slice(row);
+    Ok(body)
+}
+
+/// Deposit the identical `row` on both replicas at once, each of which must accept it into `epoch`.
 #[allow(clippy::too_many_arguments)]
 fn onion_directory_deposit_replicated(
     clients: [&mut TcpConveyorClient; 2],
@@ -1710,23 +2423,23 @@ fn onion_directory_deposit_replicated(
     stamps: [&BlindStamp; 2],
     which: DropDirectory,
     epoch: u64,
-    bucket: u32,
+    buckets: &[u32],
     row: &[u8],
 ) -> Result<(), DropError> {
-    let [c0, c1] = clients;
-    for (i, client) in [c0, c1].into_iter().enumerate() {
-        let accepted =
-            onion_directory_deposit(client, circuits[i], worker_pks[i], ticks[i], class, stamps[i], which, bucket, row)?;
-        if accepted != epoch {
+    let body = directory_deposit_body(which, epoch, buckets, row)?;
+    let replies = onion_roundtrip_pair(clients, circuits, worker_pks, ticks, class, stamps, which.deposit_op(), [&body, &body])?;
+    for raw in replies {
+        if read_u64_le(&raw, 0).ok_or(DropError::Protocol("bad directory deposit reply"))? != epoch {
             return Err(DropError::Protocol("replica open epoch differs from the sealed epoch"));
         }
     }
     Ok(())
 }
 
-/// Fetch the rows of `bucket` of frozen `epoch` of a directory from two replicas by DPF PIR
-/// through two independent 3-hop `dregg-onion` conveyors. Replica `i` receives only DPF share
-/// `i`, which is independent of the bucket; the replicas' board digests must agree.
+/// Fetch the rows of all spill `buckets` of frozen `epoch` of a directory from two replicas by DPF
+/// PIR through two independent 3-hop `dregg-onion` conveyors, all buckets in one request per
+/// replica and both requests at once. Replica `i` receives only DPF shares `i`, independent of the
+/// buckets. Each bucket is checked against its content address; no whole-board digest gate.
 #[allow(clippy::too_many_arguments)]
 fn onion_directory_pickup(
     clients: [&mut TcpConveyorClient; 2],
@@ -1739,39 +2452,46 @@ fn onion_directory_pickup(
     epoch: u64,
     n_buckets: usize,
     rows_per_bucket: usize,
-    bucket: u32,
+    buckets: &[u32; SPILL_BUCKETS],
     rng: &mut Xof,
 ) -> Result<Vec<u8>, DropError> {
-    let bodies = discovery_pir_bodies(epoch, n_buckets, bucket, rng)?;
-    let [c0, c1] = clients;
-    let mut answers = Vec::with_capacity(2);
-    for (i, client) in [c0, c1].into_iter().enumerate() {
-        answers.push(onion_roundtrip(
-            client,
-            circuits[i],
-            worker_pks[i],
-            ticks[i],
-            class,
-            stamps[i],
-            which.pir_op(),
-            &bodies[i],
-        )?);
+    let mut bodies = [Vec::new(), Vec::new()];
+    for body in &mut bodies {
+        body.extend_from_slice(&epoch.to_le_bytes());
+        body.push(SPILL_BUCKETS as u8);
     }
-    let (r0, r1) = (&answers[0], &answers[1]);
-    if r0.len() < 32 || r0.len() != r1.len() {
+    for &b in buckets {
+        let keys = dpf_gen(n_buckets, b as usize, rng)?;
+        for (body, k) in bodies.iter_mut().zip(&keys) {
+            let kb = k.to_bytes();
+            body.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+            body.extend_from_slice(&kb);
+        }
+    }
+    let [r0, r1] =
+        onion_roundtrip_pair(clients, circuits, worker_pks, ticks, class, stamps, which.pir_op(), [&bodies[0], &bodies[1]])?;
+    let slot_bytes = crate::dead_drop::SLOT_HEADER + rows_per_bucket * which.row_bytes();
+    let want = 32 + SPILL_BUCKETS * slot_bytes;
+    if r0.len() != want || r1.len() != want {
         return Err(DropError::Protocol("directory PIR reply length mismatch"));
     }
-    if r0[..32] != r1[..32] {
-        return Err(DropError::ReplicaMismatch);
+    let mut rows: Vec<Vec<u8>> = Vec::with_capacity(SPILL_BUCKETS * rows_per_bucket);
+    for j in 0..SPILL_BUCKETS {
+        let lo = 32 + j * slot_bytes;
+        let raw = xor_reconstruct(&r0[lo..lo + slot_bytes], &r1[lo..lo + slot_bytes]);
+        let got = bucket_rows_of(epoch, rows_per_bucket, which.row_bytes(), &raw)?;
+        rows.extend(got.chunks_exact(which.row_bytes()).filter(|r| r.iter().any(|&b| b != 0)).map(<[u8]>::to_vec));
     }
-    let raw = xor_reconstruct(&r0[32..], &r1[32..]);
-    Ok(bucket_rows_of(epoch, rows_per_bucket, which.row_bytes(), &raw)?)
+    // A spill set may name one bucket twice; each stored row counts once.
+    rows.sort_unstable();
+    rows.dedup();
+    Ok(rows.concat())
 }
 
-/// Deposit `note` for the recipient of `channel` into one directory replica through a 3-hop
-/// `dregg-onion` conveyor (sealed end-to-end to the gateway, `DRGSTMP2`-stamped). The row is sealed
-/// for `epoch`, which must be the replica's open epoch; returns the epoch the replica accepted it
-/// into. Every replica must receive the same row.
+/// Deposit `row` (sealed for `epoch`) into the first of `buckets` with room on one directory
+/// replica through a 3-hop `dregg-onion` conveyor (sealed end-to-end to the gateway,
+/// `DRGSTMP2`-stamped); returns the epoch the replica accepted it into. Every replica must
+/// receive the same row.
 #[allow(clippy::too_many_arguments)]
 pub fn onion_discovery_deposit(
     client: &mut TcpConveyorClient,
@@ -1780,13 +2500,15 @@ pub fn onion_discovery_deposit(
     tick_id: u64,
     class: CellClass,
     stamp: &BlindStamp,
-    bucket: u32,
+    epoch: u64,
+    buckets: &[u32],
     row: &[u8; DISCOVERY_ROW_BYTES],
 ) -> Result<u64, DropError> {
-    onion_directory_deposit(client, circuit, worker_pk, tick_id, class, stamp, DropDirectory::Notes, bucket, row)
+    onion_directory_deposit(client, circuit, worker_pk, tick_id, class, stamp, DropDirectory::Notes, epoch, buckets, row)
 }
 
-/// Seal `note` on `channel` for `epoch` and deposit the identical row on both replicas.
+/// Seal `note` on `channel` for `epoch` and deposit the identical row on both replicas. Returns
+/// the channel's anchor bucket.
 #[allow(clippy::too_many_arguments)]
 pub fn onion_discovery_deposit_replicated(
     clients: [&mut TcpConveyorClient; 2],
@@ -1801,7 +2523,7 @@ pub fn onion_discovery_deposit_replicated(
     note: &DiscoveryNote,
     rng: &mut Xof,
 ) -> Result<u32, DropError> {
-    let (bucket, row) = channel.seal_row(epoch, n_buckets, note, rng)?;
+    let (buckets, row) = channel.seal_row(epoch, n_buckets, note, rng)?;
     onion_directory_deposit_replicated(
         clients,
         circuits,
@@ -1811,15 +2533,14 @@ pub fn onion_discovery_deposit_replicated(
         stamps,
         DropDirectory::Notes,
         epoch,
-        bucket,
+        &buckets,
         &row,
     )?;
-    Ok(bucket)
+    Ok(buckets[0])
 }
 
-/// Fetch and open `channel`'s bucket of frozen discovery `epoch` from two directory replicas by
-/// DPF PIR through two independent 3-hop `dregg-onion` conveyors. Replica `i` receives only DPF
-/// share `i`, which is independent of the bucket; the replicas' board digests must agree.
+/// Fetch and open `channel`'s spill buckets of frozen discovery `epoch` from two directory
+/// replicas by DPF PIR through two independent 3-hop `dregg-onion` conveyors.
 #[allow(clippy::too_many_arguments)]
 pub fn onion_discovery_pickup(
     clients: [&mut TcpConveyorClient; 2],
@@ -1834,7 +2555,7 @@ pub fn onion_discovery_pickup(
     rows_per_bucket: usize,
     rng: &mut Xof,
 ) -> Result<Vec<DiscoveryNote>, DropError> {
-    let bucket = channel.bucket(epoch, n_buckets);
+    let buckets = channel.spill_buckets(epoch, n_buckets);
     let rows = onion_directory_pickup(
         clients,
         circuits,
@@ -1846,16 +2567,16 @@ pub fn onion_discovery_pickup(
         epoch,
         n_buckets,
         rows_per_bucket,
-        bucket,
+        &buckets,
         rng,
     )?;
-    Ok(channel.open_bucket(epoch, bucket, &rows))
+    Ok(channel.open_bucket(epoch, buckets[0], &rows))
 }
 
 /// First contact with a recipient known only by its published static `ML-KEM-768 + Decaf448`
 /// key: seal `offer` in one capsule row for `epoch` and deposit the identical row on both
-/// first-contact directory replicas. Returns the bucket and the channel secret the recipient
-/// derives when it opens the row.
+/// first-contact directory replicas. Returns the recipient's anchor bucket and the channel secret
+/// the recipient derives when it opens the row.
 #[allow(clippy::too_many_arguments)]
 pub fn onion_handshake_deposit_replicated(
     clients: [&mut TcpConveyorClient; 2],
@@ -1869,7 +2590,7 @@ pub fn onion_handshake_deposit_replicated(
     n_buckets: usize,
     offer: &FirstContactOffer,
 ) -> Result<(u32, [u8; 32]), DropError> {
-    let (bucket, row, channel_secret) = seal_first_contact(recipient, epoch, n_buckets, offer)?;
+    let (buckets, row, channel_secret) = seal_first_contact(recipient, epoch, n_buckets, offer)?;
     onion_directory_deposit_replicated(
         clients,
         circuits,
@@ -1879,15 +2600,15 @@ pub fn onion_handshake_deposit_replicated(
         stamps,
         DropDirectory::Handshake,
         epoch,
-        bucket,
+        &buckets,
         &row,
     )?;
-    Ok((bucket, channel_secret))
+    Ok((buckets[0], channel_secret))
 }
 
-/// Fetch the first-contact bucket `recipient`'s key hashes to in frozen `epoch` from two
+/// Fetch the first-contact spill buckets `recipient`'s key hashes to in frozen `epoch` from two
 /// directory replicas by DPF PIR, and open the capsules sealed to it. Neither replica learns
-/// which bucket was read.
+/// which buckets were read.
 #[allow(clippy::too_many_arguments)]
 pub fn onion_handshake_pickup(
     clients: [&mut TcpConveyorClient; 2],
@@ -1902,7 +2623,7 @@ pub fn onion_handshake_pickup(
     rows_per_bucket: usize,
     rng: &mut Xof,
 ) -> Result<Vec<OpenedFirstContact>, DropError> {
-    let bucket = handshake_bucket(&recipient_pk_hash(&recipient.public), epoch, n_buckets);
+    let buckets = handshake_buckets(&recipient_pk_hash(&recipient.public), epoch, n_buckets);
     let rows = onion_directory_pickup(
         clients,
         circuits,
@@ -1914,7 +2635,7 @@ pub fn onion_handshake_pickup(
         epoch,
         n_buckets,
         rows_per_bucket,
-        bucket,
+        &buckets,
         rng,
     )?;
     Ok(open_first_contacts(recipient, epoch, n_buckets, &rows))
@@ -1974,7 +2695,7 @@ impl Ticket {
 pub fn submit(replicas: [SocketAddr; 2], result: &[u8]) -> Result<Ticket, DropError> {
     let epoch = epoch_meta(replicas[0])?.epoch;
     let key = os_random();
-    let receipt = post_replicated(replicas, &seal(&key, epoch, result))?;
+    let receipt = post_replicated_at(replicas, None, epoch, &seal(&key, epoch, result))?;
     Ok(Ticket { receipt, key })
 }
 
@@ -1982,7 +2703,7 @@ pub fn submit(replicas: [SocketAddr; 2], result: &[u8]) -> Result<Ticket, DropEr
 pub fn submit_with_credential(replicas: [SocketAddr; 2], credential: &[u8], result: &[u8]) -> Result<Ticket, DropError> {
     let epoch = epoch_meta(replicas[0])?.epoch;
     let key = os_random();
-    let receipt = post_replicated_with_credential(replicas, credential, &seal(&key, epoch, result))?;
+    let receipt = post_replicated_at(replicas, Some(credential), epoch, &seal(&key, epoch, result))?;
     Ok(Ticket { receipt, key })
 }
 
@@ -2016,6 +2737,169 @@ mod tests {
         )
     }
 
+    fn spawn_full_admin_replica(epoch: u64) -> (SocketAddr, Arc<Replica>) {
+        spawn_configured_replica(
+            Replica::with_rlwe_params(Board::new(epoch, 32, 512).unwrap(), None, StreamParams::insecure_test(8))
+                .with_rollover_admin_token(TEST_ADMIN_TOKEN)
+                .with_discovery(16, 4)
+                .unwrap()
+                .with_handshake(8, 2)
+                .unwrap(),
+        )
+    }
+
+    /// DD-1: stray single-replica writes (unauthenticated first-free post, a pinned post that only
+    /// reached one replica, a directory row on one replica) never shift another entry's slot; the
+    /// operator rollover reconciles both replicas and every honest ticket then picks up by
+    /// two-server XOR, DPF and batched DPF PIR, including while writes keep landing on one
+    /// replica's open epoch mid-pickup.
+    #[test]
+    fn dd1_single_replica_writes_cannot_make_a_reconciled_epoch_unreadable() {
+        let (a, rep_a) = spawn_full_admin_replica(70);
+        let (b, rep_b) = spawn_full_admin_replica(70);
+        let replicas = [a, b];
+        let mut tickets = Vec::new();
+        for i in 0..5u8 {
+            let p = vec![i; 200];
+            tickets.push((submit(replicas, &p).unwrap(), p));
+        }
+        post(a, b"stray first-free junk on A").unwrap();
+        rep_b.post_at_direct(70, 31, b"pinned leg that only reached B").ok();
+        rep_a.directory_deposit_direct(DropDirectory::Notes, 70, &[3], &[0x42; DISCOVERY_ROW_BYTES]).unwrap();
+        for i in 5..10u8 {
+            let p = vec![i; 150];
+            tickets.push((submit(replicas, &p).unwrap(), p));
+        }
+        assert_ne!(rep_a.state_digest().unwrap(), rep_b.state_digest().unwrap());
+
+        let roll = rollover_replicated_with_admin_token(replicas, &TEST_ADMIN_TOKEN).unwrap();
+        assert_eq!((roll.frozen_epoch, roll.active_epoch), (70, 71));
+        let (ma, mb) = (epoch_meta(a).unwrap(), epoch_meta(b).unwrap());
+        assert_eq!(ma.frozen_epochs, mb.frozen_epochs);
+
+        // Writes keep landing on A's open epoch while epoch 70 is being picked up.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut n = 0u32;
+                while !stop.load(Ordering::Relaxed) && n < 8 {
+                    let _ = post(a, &n.to_le_bytes());
+                    n += 1;
+                }
+            })
+        };
+        let mut rng = os_rng();
+        for _ in 0..3 {
+            for (t, p) in &tickets {
+                assert_eq!(&unseal(&t.key, 70, &pickup_dpf_tcp(replicas, &t.receipt, &mut rng).unwrap()).unwrap(), p);
+                assert_eq!(&unseal(&t.key, 70, &pickup_xor_tcp(replicas, &t.receipt, &mut rng).unwrap()).unwrap(), p);
+            }
+        }
+        let receipts: Vec<Receipt> = tickets.iter().map(|(t, _)| t.receipt).collect();
+        for (got, (t, p)) in pickup_dpf_batch_tcp(replicas, &receipts, &mut rng).unwrap().iter().zip(&tickets) {
+            assert_eq!(&unseal(&t.key, 70, got).unwrap(), p);
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+
+        // The open epoch is never served by two-server PIR.
+        let live = submit(replicas, b"open epoch").unwrap();
+        assert!(matches!(pickup_dpf_tcp(replicas, &live.receipt, &mut rng), Err(DropError::Protocol(_))));
+        // Sealed replicas refuse public writes until the rollover reopens them.
+        rep_a.seal_direct().unwrap();
+        assert!(matches!(post(a, b"while sealed"), Err(DropError::Http { status: 503, .. })));
+        // A fence that does not match the replica's state is refused.
+        let wrong_fence = [ROLLOVER_AUTH_MAGIC.as_slice(), &TEST_ADMIN_TOKEN, &[0u8; 32]].concat();
+        assert!(matches!(rollover_request(a, &wrong_fence), Err(DropError::Http { status: 409, .. })));
+        // Every operator route is refused without the token.
+        for route in ["/seal", "/sync-state", "/sync-digests", "/sync-fetch", "/sync-merge"] {
+            assert!(matches!(request(b, "POST", route, &[0u8]), Err(DropError::Http { status: 403, .. })));
+        }
+    }
+
+    /// DD-3: batch count and body length are bounded before any key is parsed, and PIR scans past
+    /// the permit cap are turned away instead of queuing unbounded work.
+    #[test]
+    fn dd3_pir_batch_bounds_and_scan_permits() {
+        let rep = Replica::with_rlwe_params(Board::new(5, 64, 256).unwrap(), None, StreamParams::insecure_test(8))
+            .with_limits(4, 1);
+        rep.post_direct(b"x").unwrap();
+        rep.rollover_direct().unwrap();
+        let batch = |q: u32, keys: usize| {
+            let mut b = 5u64.to_le_bytes().to_vec();
+            b.extend_from_slice(&q.to_le_bytes());
+            let mut x = os_rng();
+            for _ in 0..keys {
+                let [k, _] = dpf_gen(64, 1, &mut x).unwrap();
+                let kb = k.to_bytes();
+                b.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+                b.extend_from_slice(&kb);
+            }
+            b
+        };
+        assert_eq!(rep.route("POST", "/pir-dpf-batch", &batch(MAX_PIR_BATCH_QUERIES as u32 + 1, 0)).status, 400);
+        assert_eq!(rep.route("POST", "/pir-dpf-batch", &batch(3, 2)).status, 400);
+        assert_eq!(rep.route("POST", "/pir-dpf-batch", &batch(0, 0)).status, 400);
+        assert_eq!(rep.route("POST", "/pir-dpf-batch", &batch(2, 2)).status, 200);
+        let held = Permit::try_acquire(&rep.pir_inflight, rep.max_pir_inflight).unwrap();
+        assert_eq!(rep.route("POST", "/pir-dpf-batch", &batch(2, 2)).status, 503);
+        drop(held);
+        assert_eq!(rep.route("POST", "/pir-dpf-batch", &batch(2, 2)).status, 200);
+    }
+
+    /// DD-4: the two shares are in flight at once. Each side waits for the other to have started;
+    /// sequential dispatch would time out.
+    #[test]
+    fn dd4_both_shares_are_in_flight_at_once() {
+        let (tx0, rx0) = std::sync::mpsc::channel();
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let wait = Duration::from_secs(5);
+        let (a, b) = both(
+            move || {
+                tx0.send(()).unwrap();
+                rx1.recv_timeout(wait).is_ok()
+            },
+            move || {
+                tx1.send(()).unwrap();
+                rx0.recv_timeout(wait).is_ok()
+            },
+        );
+        assert!(a && b);
+    }
+
+    /// DD-7: after the last failed attempt the client keeps emitting cover at the same cadence
+    /// for the requested tail, so the moment it gave up is not visible.
+    #[test]
+    fn dd7_retry_give_up_is_followed_by_cadenced_cover() {
+        let policy = FixedCadenceRetryPolicy::new(Duration::from_millis(10), 2);
+        let mut log: Vec<(char, usize, Instant)> = Vec::new();
+        let r: Result<(), DropError> = policy.run_with_cover(
+            &mut log,
+            |log, attempt| {
+                log.push(('q', attempt, Instant::now()));
+                Err(DropError::Board(DeadDropError::Integrity))
+            },
+            |log, slot| log.push(('c', slot, Instant::now())),
+            2,
+        );
+        assert!(r.is_err());
+        let kinds: Vec<(char, usize)> = log.iter().map(|(k, i, _)| (*k, *i)).collect();
+        assert_eq!(kinds, vec![('q', 0), ('q', 1), ('c', 2), ('c', 3)]);
+        for w in log.windows(2) {
+            assert!(w[1].2 - w[0].2 >= Duration::from_millis(9), "cover keeps the retry cadence");
+        }
+        // The tail is capped by the policy.
+        let mut n = 0usize;
+        let _ = FixedCadenceRetryPolicy::new(Duration::ZERO, 1).with_cover_tail_max(1).run_with_cover(
+            &mut n,
+            |_, _| Err::<(), _>(DropError::ReplicaMismatch),
+            |n, _| *n += 1,
+            5,
+        );
+        assert_eq!(n, 1);
+    }
+
     #[test]
     fn http_rollover_refuses_missing_and_wrong_operator_tokens() {
         let params = StreamParams::insecure_test(8);
@@ -2042,7 +2926,7 @@ mod tests {
     #[test]
     fn http_deposit_admission_rejects_an_unpaid_post() {
         let verifier = TabTickVerifier::new([1; 32], [2; 32], [3; 32], [4; 32], 16, 1, 1).unwrap();
-        let (addr, _) = spawn_configured_replica(
+        let (addr, rep) = spawn_configured_replica(
             Replica::with_rlwe_params(Board::new(30, 8, 64).unwrap(), None, StreamParams::insecure_test(8))
                 .with_tab_tick_admission(verifier),
         );
@@ -2051,7 +2935,14 @@ mod tests {
             post_with_credential(addr, b"not a DTIK0001 tick", b"still unpaid"),
             Err(DropError::Http { status: 402, .. })
         ));
-        assert_eq!(epoch_meta(addr).unwrap().filled, 0);
+        assert!(rep.sync_digests_direct(SYNC_BOARD).unwrap().1.iter().all(|h| *h == [0u8; 32]));
+        // DD-3: the PIR routes cost the same credential as a post.
+        for route in ["/pir-dpf", "/pir-dpf-batch", "/pir-xor?epoch=30", "/pir-rlwe"] {
+            assert!(
+                matches!(request(addr, "POST", route, &[0u8; 64]), Err(DropError::Http { status: 402, .. })),
+                "{route} must require admission"
+            );
+        }
     }
 
     #[test]
@@ -2647,7 +3538,7 @@ mod tests {
             &offer,
         )
         .unwrap();
-        assert_eq!(hs_bucket, handshake_bucket(&recipient_pk_hash(&taker_kp.public), epoch, n_buckets));
+        assert_eq!(hs_bucket, handshake_buckets(&recipient_pk_hash(&taker_kp.public), epoch, n_buckets)[0]);
         tick += 1;
         let maker_ch = BushelDiscoveryDrop::new(&maker_secret, b"maker->taker");
         let bucket = maker_ch.bucket(epoch, n_buckets);
@@ -2688,7 +3579,7 @@ mod tests {
         let (_, foreign) = stranger.seal_row(epoch, n_buckets, &leaf, &mut rng).unwrap();
         for (client, circuit, gw, rid) in [(&mut m0, &maker[0], &gw0, w0), (&mut m1, &maker[1], &gw1, w1)] {
             let s = issue(rid);
-            let e = onion_discovery_deposit(client, circuit, &gw.worker_pk, tick, class, &s, bucket, &foreign)
+            let e = onion_discovery_deposit(client, circuit, &gw.worker_pk, tick, class, &s, epoch, &[bucket], &foreign)
                 .unwrap();
             assert_eq!(e, epoch);
         }

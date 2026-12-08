@@ -80,6 +80,7 @@ pub fn verify_evidence_with_policy(
     match evidence {
         Evidence::Nitro(doc) => {
             let rep = verify_nitro(doc, roots, time).map_err(map_nitro_err)?;
+            check_report_data(policy, rep.user_data.as_deref())?;
             let report_data = rep.user_data.clone().unwrap_or_default();
             Ok(VerifiedAttestation {
                 vendor: TeeVendor::AwsNitro,
@@ -114,6 +115,7 @@ pub fn verify_evidence_with_policy(
                     verified.vcek.tcb, policy.snp.min_tcb
                 )));
             }
+            check_report_data(policy, Some(&verified.report.report_data))?;
             let measurement = verified.report.measurement;
             let folded_measurement = verified.report.folded_measurement();
             let report_data = verified.report.report_data.to_vec();
@@ -167,6 +169,7 @@ pub fn verify_evidence_with_policy(
                     rep.status, rep.advisory_ids, policy.tdx_accepted_statuses
                 )));
             }
+            check_report_data(policy, Some(&rep.report_data))?;
             let measurement = rep.mr_td;
             let folded_measurement = rep.measurement;
             let report_data = rep.report_data.to_vec();
@@ -180,6 +183,22 @@ pub fn verify_evidence_with_policy(
                 details: VerifiedDetails::Tdx(Box::new(rep)),
             })
         }
+    }
+}
+
+/// Enforce [`VerifyPolicy::expected_report_data`] against what the verified evidence carries.
+fn check_report_data(policy: &VerifyPolicy, carried: Option<&[u8]>) -> Result<(), VerifyError> {
+    let Some(expected) = &policy.expected_report_data else {
+        return Ok(());
+    };
+    match carried {
+        None => Err(VerifyError::ReportData(
+            "the evidence carries no report data, and the policy expects some".into(),
+        )),
+        Some(got) if got == expected.as_slice() => Ok(()),
+        Some(_) => Err(VerifyError::ReportData(
+            "the evidence does not bind the expected report data".into(),
+        )),
     }
 }
 
@@ -220,7 +239,10 @@ fn map_tdx_err(e: TdxError) -> VerifyError {
         TdxError::CertChain(s) => VerifyError::Chain(s),
         TdxError::Crl(s) => VerifyError::Revoked(s),
         TdxError::Signature(s) => VerifyError::Signature(s),
-        TdxError::DebugTd | TdxError::UnpinnedServiceTd(_) => VerifyError::Policy(e.to_string()),
+        TdxError::DebugTd
+        | TdxError::UnpinnedServiceTd(_)
+        | TdxError::TdAttributes(_)
+        | TdxError::UntrustedSeam(_) => VerifyError::Policy(e.to_string()),
         TdxError::DcapVerify(s) => VerifyError::Chain(s),
         TdxError::UntrustedQe(_) => VerifyError::Chain(e.to_string()),
         TdxError::Parse(s) => VerifyError::Parse(s),
@@ -310,7 +332,15 @@ mod tests {
             &q2[tdx::TDX_SIGNED_LEN + 4 + 64..tdx::TDX_SIGNED_LEN + 4 + 128],
             "synthetic TDX quotes must use fresh ephemeral attestation keys, not a hardcoded key"
         );
-        let att_t = verify_evidence(&Evidence::Tdx(q1.clone()), &anchors, time).unwrap();
+        // The default policy does not accept a quote whose TCB nobody evaluated.
+        assert_eq!(
+            verify_evidence(&Evidence::Tdx(q1.clone()), &anchors, time).unwrap_err(),
+            VerifyError::MissingCollateral
+        );
+        let offline = VerifyPolicy::chain_only_offline();
+        let att_t =
+            verify_evidence_with_policy(&Evidence::Tdx(q1.clone()), &anchors, time, &offline)
+                .unwrap();
         assert_eq!(att_t.vendor, TeeVendor::IntelTdx);
         assert_eq!(att_t.measurement, measurement);
         assert_eq!(att_t.report_data, report_data);
@@ -335,11 +365,45 @@ mod tests {
             intel_root: vec![synthetic::vendor_pki(TeeVendor::IntelTdx, "other").root],
             ..Default::default()
         };
-        for ev in [Evidence::Nitro(nitro_doc), snp_ev, Evidence::Tdx(q1)] {
-            let err = verify_evidence(&ev, &foreign_anchors, time).unwrap_err();
+        for ev in [Evidence::Nitro(nitro_doc.clone()), snp_ev.clone(), Evidence::Tdx(q1.clone())] {
+            let err =
+                verify_evidence_with_policy(&ev, &foreign_anchors, time, &offline).unwrap_err();
             assert_eq!(err, VerifyError::UnpinnedRoot);
             assert_eq!(err.to_string(), "chain does not end at a pinned root");
         }
+
+        // Report-data binding: the expected 64 bytes pass for every vendor, any other value is
+        // refused, and a Nitro document with no `user_data` is refused instead of reading as
+        // empty report data.
+        let bound = offline.clone().with_expected_report_data(report_data);
+        let mut other = report_data;
+        other[63] ^= 1;
+        let unbound = offline.clone().with_expected_report_data(other);
+        for ev in [Evidence::Nitro(nitro_doc), snp_ev, Evidence::Tdx(q1)] {
+            let att = verify_evidence_with_policy(&ev, &anchors, time, &bound).unwrap();
+            assert_eq!(att.report_data, report_data);
+            assert!(matches!(
+                verify_evidence_with_policy(&ev, &anchors, time, &unbound),
+                Err(VerifyError::ReportData(_))
+            ));
+        }
+        let no_user_data = synthetic::nitro_doc_full(
+            &nitro_pki,
+            measurement,
+            [0x11u8; 48],
+            [0x22u8; 48],
+            None,
+            Some(b"fresh-nitro-nonce"),
+            None,
+            NOW as u64 * 1000,
+            &[&nitro_pki.root, &nitro_pki.int],
+        );
+        let ev = Evidence::Nitro(no_user_data);
+        assert!(verify_evidence(&ev, &anchors, time).unwrap().report_data.is_empty());
+        assert!(matches!(
+            verify_evidence_with_policy(&ev, &anchors, time, &bound),
+            Err(VerifyError::ReportData(_))
+        ));
     }
 
     #[test]

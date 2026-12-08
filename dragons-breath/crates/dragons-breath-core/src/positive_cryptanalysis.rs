@@ -15,8 +15,23 @@
 //!   distance contribute exactly zero advantage; whether the RAA dual distance reaches the floor is what
 //!   the witness column probes.
 //! * `isd_*`: the Prange cost of [`crate::security`] on the full dimensions.
+//!
+//! Executable attacks, run at reduced scale against the real RAA generator (not a random matrix):
+//!
+//! * [`lee_brickell_decode`]: Lee-Brickell information-set decoding (`p = 1`) over `M31`, recovering the
+//!   noise `e` from a mask `G e`. Its per-iteration success probability is the exact hypergeometric
+//!   [`lee_brickell_success_log2`]; the tests check that it recovers `e` where that model says the
+//!   budget suffices and fails where it says the budget falls short.
+//! * [`cascade_dual_words`]: a search through the accumulator cascade for messages `v` whose codeword
+//!   `G^T v` is light. Over a large field the first accumulator cancels only between equal and opposite
+//!   entries, so the search enumerates every `e_i - e_j` and sums of the lightest pairs. A light
+//!   codeword gives the linear test `<v, G e> = <G^T v, e>`, which is zero whenever the noise misses its
+//!   support; [`dual_word_zero_rate`] is that probability and the tests check the test against it.
+//!
+//! Neither attack is cheaper than the model at reduced scale. That does not show the full-scale RAA
+//! code resists every structural attack, which remains an assumption.
 
-use crate::field::{finv, fsub, Xof, P};
+use crate::field::{fadd, finv, fmul, fsub, Xof, P};
 use crate::raa::RaaCode;
 use crate::security::{isd_cost, log2_choose, ParamError, Params, SecurityTier, INSTANCES_LOG2};
 use alloc::string::String;
@@ -128,6 +143,195 @@ pub fn raa_lightest_word(raa: &RaaCode, trials: usize, seed: &[u8]) -> usize {
         }
     }
     best
+}
+
+/// The `k x N` matrix of `e -> G e`, one column per unit noise vector.
+pub fn raa_syndrome_matrix(raa: &RaaCode) -> Vec<Vec<u32>> {
+    let n = raa.n();
+    let mut h = alloc::vec![alloc::vec![0u32; n]; raa.k];
+    let mut unit = alloc::vec![0u32; n];
+    for j in 0..n {
+        unit[j] = 1;
+        for (i, v) in raa.syndrome(&unit).into_iter().enumerate() {
+            h[i][j] = v;
+        }
+        unit[j] = 0;
+    }
+    h
+}
+
+/// A noise vector of length `n` with exactly `t` nonzero entries, uniform positions and values.
+pub fn sample_exact_weight(n: usize, t: usize, x: &mut Xof) -> Vec<u32> {
+    let mut e = alloc::vec![0u32; n];
+    let mut placed = 0;
+    while placed < t.min(n) {
+        let i = x.below(n as u64) as usize;
+        if e[i] == 0 {
+            e[i] = x.m31_nonzero();
+            placed += 1;
+        }
+    }
+    e
+}
+
+fn weight(v: &[u32]) -> usize {
+    v.iter().filter(|&&x| x != 0).count()
+}
+
+/// `log2` of the probability that one Lee-Brickell (`p = 1`) iteration with a uniform information set
+/// of `k` columns out of `n` succeeds against weight-`t` noise: at most one noise position lies outside
+/// the set.
+pub fn lee_brickell_success_log2(n: usize, k: usize, t: usize) -> f64 {
+    if t > n || k > n {
+        return f64::NEG_INFINITY;
+    }
+    let total = log2_choose(n, k);
+    let inside = log2_choose(n - t, k.saturating_sub(t)) - total;
+    let inside = if t <= k { inside } else { f64::NEG_INFINITY };
+    let one_out = if t >= 1 && t <= k + 1 && k + 1 <= n {
+        libm::log2(t as f64) + log2_choose(n - t, k + 1 - t) - total
+    } else {
+        f64::NEG_INFINITY
+    };
+    let m = inside.max(one_out);
+    if m == f64::NEG_INFINITY {
+        return m;
+    }
+    m + libm::log2(libm::exp2(inside - m) + libm::exp2(one_out - m))
+}
+
+/// Lee-Brickell information-set decoding with `p = 1` over `M31`: look for `e'` of weight `<= t` with
+/// `h e' = s`, trying `iterations` uniformly drawn information sets. Returns the first solution found.
+pub fn lee_brickell_decode(h: &[Vec<u32>], s: &[u32], t: usize, iterations: usize, x: &mut Xof) -> Option<Vec<u32>> {
+    let k = h.len();
+    let n = h.first().map_or(0, Vec::len);
+    if k == 0 || n < k || s.len() != k {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    for _ in 0..iterations {
+        for i in (1..n).rev() {
+            order.swap(i, x.below(i as u64 + 1) as usize);
+        }
+        // Augmented `[h | s]`, row-reduced on the columns `order[..k]`.
+        let mut a: Vec<Vec<u32>> = (0..k)
+            .map(|r| {
+                let mut row = h[r].clone();
+                row.push(s[r]);
+                row
+            })
+            .collect();
+        let mut singular = false;
+        for (r, &col) in order[..k].iter().enumerate() {
+            let Some(piv) = (r..k).find(|&i| a[i][col] != 0) else {
+                singular = true;
+                break;
+            };
+            a.swap(r, piv);
+            let inv = finv(a[r][col]);
+            for v in a[r].iter_mut() {
+                *v = fmul(*v, inv);
+            }
+            for i in 0..k {
+                if i != r && a[i][col] != 0 {
+                    let f = a[i][col];
+                    for c in 0..=n {
+                        let sub = fmul(f, a[r][c]);
+                        a[i][c] = fsub(a[i][c], sub);
+                    }
+                }
+            }
+        }
+        if singular {
+            continue;
+        }
+        // Row `r` now carries the coordinate of information column `order[r]`.
+        let u: Vec<u32> = (0..k).map(|r| a[r][n]).collect();
+        let lift = |coords: &[u32], extra: Option<(usize, u32)>| {
+            let mut e = alloc::vec![0u32; n];
+            for (r, &v) in coords.iter().enumerate() {
+                e[order[r]] = v;
+            }
+            if let Some((j, alpha)) = extra {
+                e[j] = alpha;
+            }
+            e
+        };
+        if weight(&u) <= t {
+            return Some(lift(&u, None));
+        }
+        if t == 0 {
+            continue;
+        }
+        // One error outside the set at column `j` with value `alpha`: `u - alpha v_j` has weight
+        // `<= t - 1 < k`, so it vanishes on some coordinate `i`. If `v_j[i] != 0` that coordinate
+        // fixes `alpha = u_i / v_j[i]`; if every vanishing coordinate had `v_j[i] == 0`, then
+        // `u - alpha v_j` would agree with `u` off those coordinates for every `alpha`.
+        for &j in &order[k..] {
+            let v: Vec<u32> = (0..k).map(|r| a[r][j]).collect();
+            for i in 0..k {
+                if v[i] == 0 {
+                    continue;
+                }
+                let alpha = fmul(u[i], finv(v[i]));
+                if alpha == 0 {
+                    continue;
+                }
+                let rest: Vec<u32> = u.iter().zip(&v).map(|(&ui, &vi)| fsub(ui, fmul(alpha, vi))).collect();
+                if weight(&rest) < t {
+                    return Some(lift(&rest, Some((j, alpha))));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Accumulator-cascade search for messages with light codewords: every `e_i - e_j` (the only
+/// combinations the first accumulator can cancel over a large field), every unit message, and the
+/// sums and differences of the `beam` lightest pairs. Returns `(message, codeword weight)` sorted by
+/// weight, lightest first.
+pub fn cascade_dual_words(raa: &RaaCode, beam: usize) -> Vec<(Vec<u32>, usize)> {
+    let k = raa.k;
+    let mut found: Vec<(Vec<u32>, usize)> = Vec::new();
+    let push = |m: Vec<u32>, found: &mut Vec<(Vec<u32>, usize)>| {
+        let w = weight(&raa.encode(&m));
+        if w > 0 {
+            found.push((m, w));
+        }
+    };
+    for i in 0..k {
+        let mut m = alloc::vec![0u32; k];
+        m[i] = 1;
+        push(m, &mut found);
+        for j in (i + 1)..k {
+            let mut m = alloc::vec![0u32; k];
+            m[i] = 1;
+            m[j] = fsub(0, 1);
+            push(m, &mut found);
+        }
+    }
+    found.sort_by_key(|f| f.1);
+    let top: Vec<Vec<u32>> = found.iter().filter(|f| weight(&f.0) == 2).take(beam).map(|f| f.0.clone()).collect();
+    for a in 0..top.len() {
+        for b in (a + 1)..top.len() {
+            let sum: Vec<u32> = top[a].iter().zip(&top[b]).map(|(&x, &y)| fadd(x, y)).collect();
+            let diff: Vec<u32> = top[a].iter().zip(&top[b]).map(|(&x, &y)| fsub(x, y)).collect();
+            push(sum, &mut found);
+            push(diff, &mut found);
+        }
+    }
+    found.sort_by_key(|f| f.1);
+    found
+}
+
+/// Probability that weight-`t` noise misses every position of a codeword of weight `w` out of `n`,
+/// which is when the linear test `<v, G e>` returns zero (up to an extra `1/p`).
+pub fn dual_word_zero_rate(n: usize, w: usize, t: usize) -> f64 {
+    if w + t > n {
+        return 0.0;
+    }
+    libm::exp2(log2_choose(n - w, t) - log2_choose(n, t))
 }
 
 /// One row of the table for a tier at an inner dimension.
@@ -379,6 +583,89 @@ mod tests {
     fn gv_floor_for_m31_is_near_singleton() {
         let d = gv_floor(1024, 256, P as f64, 40.0);
         assert!(d > 700 && d <= 769, "{d}");
+    }
+
+    /// FT-1: Lee-Brickell decoding against the real RAA generator at reduced scale. Where the exact
+    /// per-iteration model says the budget suffices, every instance is recovered; where it says the
+    /// budget falls short by a wide margin, none is.
+    #[test]
+    fn lee_brickell_on_raa_recovers_below_threshold_and_fails_above() {
+        let (k, rep, budget, instances) = (16usize, 4usize, 300usize, 6usize);
+        let raa = RaaCode::new(k, rep, b"ft1-lee-brickell");
+        let n = raa.n();
+        let h = raa_syndrome_matrix(&raa);
+        let mut probe = alloc::vec![0u32; n];
+        probe[3] = 7;
+        probe[n - 2] = 11;
+        let direct = raa.syndrome(&probe);
+        let via_h: Vec<u32> = (0..k)
+            .map(|r| (0..n).fold(0u32, |acc, c| fadd(acc, fmul(h[r][c], probe[c]))))
+            .collect();
+        assert_eq!(direct, via_h, "syndrome matrix matches the generator");
+
+        let log2_budget = libm::log2(budget as f64);
+        let weak = (1..k)
+            .filter(|&t| lee_brickell_success_log2(n, k, t) + log2_budget >= libm::log2(12.0))
+            .max()
+            .expect("some noise weight is cheap at this scale");
+        let strong = (1..k)
+            .find(|&t| lee_brickell_success_log2(n, k, t) + log2_budget + libm::log2(instances as f64) <= -6.0)
+            .expect("some noise weight is out of budget at this scale");
+        assert!(weak < strong);
+
+        let mut x = Xof::new(&[b"ft1-lee-brickell-run"]);
+        for (t, expect) in [(weak, true), (strong, false)] {
+            let mut recovered = 0;
+            for _ in 0..instances {
+                let e = sample_exact_weight(n, t, &mut x);
+                let s = raa.syndrome(&e);
+                if let Some(found) = lee_brickell_decode(&h, &s, t, budget, &mut x) {
+                    assert_eq!(raa.syndrome(&found), s);
+                    assert!(weight(&found) <= t);
+                    recovered += 1;
+                }
+            }
+            if expect {
+                assert_eq!(recovered, instances, "t = {t}: model predicts recovery within {budget} iterations");
+            } else {
+                assert_eq!(recovered, 0, "t = {t}: model predicts failure within {budget} iterations");
+            }
+        }
+    }
+
+    /// FT-1: the accumulator-cascade linear test. The lightest codeword the cascade search finds
+    /// distinguishes masks `G e` from uniform when the noise is light enough for the sample budget, and
+    /// returns no signal at all when the model says the budget is far too small.
+    #[test]
+    fn accumulator_cascade_linear_test_succeeds_below_threshold_and_fails_above() {
+        let (k, rep, samples) = (16usize, 4usize, 4096usize);
+        let raa = RaaCode::new(k, rep, b"ft1-cascade");
+        let n = raa.n();
+        let words = cascade_dual_words(&raa, 12);
+        let (v, w) = words[0].clone();
+        assert_eq!(weight(&raa.encode(&v)), w);
+        assert!(w <= raa_lightest_word(&raa, 400, b"ft1-cascade"), "the cascade search is at least as good as random search");
+
+        let weak = (1..k)
+            .filter(|&t| dual_word_zero_rate(n, w, t) * samples as f64 >= 64.0)
+            .max()
+            .expect("light noise is detectable at this scale");
+        let strong = (1..=n - w).find(|&t| dual_word_zero_rate(n, w, t) * samples as f64 <= 1.0 / 64.0);
+        let strong = strong.expect("enough noise drowns the test at this sample budget");
+
+        let dot = |s: &[u32]| v.iter().zip(s).fold(0u32, |acc, (&a, &b)| fadd(acc, fmul(a, b)));
+        let mut x = Xof::new(&[b"ft1-cascade-run"]);
+        let uniform_zeros = (0..samples)
+            .filter(|_| dot(&(0..k).map(|_| x.m31()).collect::<Vec<_>>()) == 0)
+            .count();
+        assert_eq!(uniform_zeros, 0);
+
+        let zeros = (0..samples).filter(|_| dot(&raa.syndrome(&sample_exact_weight(n, weak, &mut x))) == 0).count();
+        let want = dual_word_zero_rate(n, w, weak) * samples as f64;
+        assert!(zeros as f64 >= want / 2.0, "t = {weak}: {zeros} zeros, model {want:.1}");
+        let zeros = (0..samples).filter(|_| dot(&raa.syndrome(&sample_exact_weight(n, strong, &mut x))) == 0).count();
+        assert_eq!(zeros, 0, "t = {strong}: the linear test must show no signal");
+        std::println!("cascade: lightest codeword weight {w} of N = {n}; signal at t = {weak}, none at t = {strong}");
     }
 
     #[test]

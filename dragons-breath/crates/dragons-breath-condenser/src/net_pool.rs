@@ -19,6 +19,16 @@
 //! every droplet `QUERY` together with an embedded `380 B` `SURB-AHDR` return envelope inside
 //! fixed-size `dregg-onion` [`CellClass`] frames routed through a live 3-relay Decaf448
 //! [`LiveTcpConveyor`] (`R_1 -> R_2 shuffle+cover -> R_3 -> Worker` and `SURB` return).
+//!
+//! ### Router trust position
+//! Behind `R_3` a dispatcher opens the HORNET end-to-end layer and learns only the target task and
+//! its SURB. The droplet itself (`weight_key`, `query_id`, query matrix) is sealed a second time
+//! under a key of that task's router alone ([`ROUTER_SEAL_AAD`]), so router `t` opens exactly
+//! the droplets addressed to task `t`. Clusters are disjoint and each receives at most one
+//! droplet per projection, so no single router ever holds the `k + T` droplets that determine
+//! `X`; only the dispatcher sees all cells, and it sees no droplet. In this crate the dispatcher
+//! and every router run inside the client's own process (the data owner); the per-task keys are
+//! what keep that true when a router is moved out of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -58,6 +68,9 @@ use dregg_onion::hornet::{
     ClientCircuit, ForwardPacket, RelayNode, SurbEnvelope, SurbState, SURB_ENVELOPE_LEN,
 };
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+
 use crate::wire::{map_id_error, BufferedTcpStream, Channel, Sealer};
 
 /// Wire protocol magic (`DRGNET01`: hybrid PQ `X448 + ML-KEM-768 + Ed448 + ChaCha20Poly1305`).
@@ -78,6 +91,13 @@ const ERROR: u8 = 6;
 // Inner onion droplet cell kinds
 const ONION_QUERY: u8 = 1;
 const ONION_ANSWER: u8 = 2;
+
+/// Domain separation (and AAD prefix) of the per-task router layer inside an onion query cell.
+pub const ROUTER_SEAL_AAD: &[u8; 8] = b"DRGROUT1";
+const ROUTER_NONCE_LEN: usize = 24;
+const ROUTER_TAG_LEN: usize = 16;
+/// HORNET worker ids of the per-task routers are `ROUTER_ID_BASE + task`.
+const ROUTER_ID_BASE: u32 = 0x4452_0000;
 
 /// Production alias for [`TcpStripPool`].
 pub type WorkerPool = TcpStripPool;
@@ -328,6 +348,36 @@ pub struct WorkerConfig {
     pub corrupt_freivalds_prob: f64,
     /// Sleep before every answer.
     pub delay: Duration,
+    /// Store and per-query caps checked before any LOAD is stored or any QUERY is multiplied.
+    pub limits: WorkerLimits,
+    /// Clients allowed to LOAD strips under [`serve_with_directory`]. Under
+    /// [`serve_with_pinned_client`] the pinned client is the operator and may always LOAD.
+    pub load_operators: BTreeSet<OperatorId>,
+}
+
+/// Resource caps one strip worker enforces. A LOAD that would exceed the store, or a QUERY whose
+/// answer would cost more than `max_query_macs`, is refused with an `ERROR` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerLimits {
+    /// Total bytes of all held strips (4 bytes per element).
+    pub max_store_bytes: usize,
+    /// Distinct strip keys held at once.
+    pub max_strips: usize,
+    /// Rows of one query matrix.
+    pub max_query_rows: usize,
+    /// Multiply-adds of one answer: `query.r * strip.r * strip.c`.
+    pub max_query_macs: u64,
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        WorkerLimits {
+            max_store_bytes: 1 << 30,
+            max_strips: 4096,
+            max_query_rows: 4096,
+            max_query_macs: 1 << 32,
+        }
+    }
 }
 
 impl Clone for WorkerConfig {
@@ -341,6 +391,8 @@ impl Clone for WorkerConfig {
             corrupt_prob: self.corrupt_prob,
             corrupt_freivalds_prob: self.corrupt_freivalds_prob,
             delay: self.delay,
+            limits: self.limits,
+            load_operators: self.load_operators.clone(),
         }
     }
 }
@@ -392,6 +444,8 @@ impl WorkerConfig {
             corrupt_prob: 0.0,
             corrupt_freivalds_prob: 0.0,
             delay: Duration::ZERO,
+            limits: WorkerLimits::default(),
+            load_operators: BTreeSet::new(),
         }
     }
 
@@ -412,15 +466,25 @@ impl WorkerConfig {
             corrupt_prob: 0.0,
             corrupt_freivalds_prob: 0.0,
             delay: Duration::ZERO,
+            limits: WorkerLimits::default(),
+            load_operators: BTreeSet::new(),
         }
     }
 }
 
-type Strips = Arc<Mutex<BTreeMap<u64, (Arc<Mat>, [u8; 32])>>>;
+/// Strips held by one worker process and their total size, bounded by [`WorkerLimits`].
+#[derive(Default)]
+struct StripStore {
+    map: BTreeMap<u64, (Arc<Mat>, [u8; 32])>,
+    bytes: usize,
+}
+
+type Strips = Arc<Mutex<StripStore>>;
 
 #[derive(Clone)]
 enum ServerClientPolicy {
-    ServerAuthOnly,
+    /// No client authentication; anyone may LOAD. Only for in-process tests and local benches.
+    UnauthenticatedDev,
     PinnedClient {
         operator_id: OperatorId,
         ed448_pk: Option<Ed448VerifyingKey>,
@@ -441,7 +505,7 @@ fn serve_conn(
     s.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
     let client_policy = match &policy {
-        ServerClientPolicy::ServerAuthOnly => ClientVerifyPolicy::ServerAuthOnly,
+        ServerClientPolicy::UnauthenticatedDev => ClientVerifyPolicy::ServerAuthOnly,
         ServerClientPolicy::PinnedClient {
             operator_id,
             ed448_pk,
@@ -455,6 +519,15 @@ fn serve_conn(
     let mut chan: AuthenticatedChannel<TcpStream> =
         accept_server(s, &cfg.key, &cfg.descriptor, client_policy).map_err(map_id_error)?;
     chan.set_max_frame_bytes(MAX_FRAME);
+    let may_load = match &policy {
+        ServerClientPolicy::UnauthenticatedDev => true,
+        // The handshake already pinned the client to the operator's key.
+        ServerClientPolicy::PinnedClient { .. } => chan.peer_descriptor().is_some(),
+        ServerClientPolicy::Directory(_) => chan
+            .peer_descriptor()
+            .is_some_and(|d| cfg.load_operators.contains(&d.operator_id)),
+    };
+    let limits = cfg.limits;
     chan.stream_mut().set_read_timeout(None)?;
     chan.stream_mut().set_write_timeout(None)?;
 
@@ -473,29 +546,43 @@ fn serve_conn(
         match kind {
             LOAD => {
                 let key = r.u64()?;
+                let refuse = |c: &mut AuthenticatedChannel<TcpStream>, msg: &str| {
+                    let mut err = [0u8; 32].to_vec();
+                    err[..8].copy_from_slice(&key.to_le_bytes());
+                    err.extend_from_slice(msg.as_bytes());
+                    c.send_frame(ERROR, &err).map_err(map_id_error)
+                };
+                if !may_load {
+                    refuse(&mut chan, "LOAD requires an authorized operator")?;
+                    continue;
+                }
                 let strip = r.mat()?;
+                if strip.d.is_empty() {
+                    refuse(&mut chan, "empty strip")?;
+                    continue;
+                }
                 let digest = strip_digest(&strip);
-                let mut map = strips.lock().unwrap();
-                match map.get(&key) {
-                    Some((_, existing)) if *existing == digest => {
-                        drop(map);
-                        chan.send_frame(LOADED, &key.to_le_bytes())
-                            .map_err(map_id_error)?;
-                    }
-                    Some(_) => {
-                        // Immutable write-once key binding: refuse overwriting an existing strip key!
-                        drop(map);
-                        let mut err = [0u8; 32].to_vec();
-                        err[..8].copy_from_slice(&key.to_le_bytes());
-                        err.extend_from_slice(b"strip key already bound to a different digest");
-                        chan.send_frame(ERROR, &err).map_err(map_id_error)?;
+                let strip_bytes = strip.d.len().saturating_mul(4);
+                let mut store = strips.lock().unwrap();
+                let outcome = match store.map.get(&key) {
+                    Some((_, existing)) if *existing == digest => Ok(()),
+                    // Immutable write-once key binding: refuse overwriting an existing strip key.
+                    Some(_) => Err("strip key already bound to a different digest"),
+                    None if store.map.len() >= limits.max_strips
+                        || store.bytes.saturating_add(strip_bytes) > limits.max_store_bytes =>
+                    {
+                        Err("strip store full")
                     }
                     None => {
-                        map.insert(key, (Arc::new(strip), digest));
-                        drop(map);
-                        chan.send_frame(LOADED, &key.to_le_bytes())
-                            .map_err(map_id_error)?;
+                        store.bytes += strip_bytes;
+                        store.map.insert(key, (Arc::new(strip), digest));
+                        Ok(())
                     }
+                };
+                drop(store);
+                match outcome {
+                    Ok(()) => chan.send_frame(LOADED, &key.to_le_bytes()).map_err(map_id_error)?,
+                    Err(msg) => refuse(&mut chan, msg)?,
                 }
             }
             QUERY => {
@@ -504,7 +591,7 @@ fn serve_conn(
                 let q = r.mat()?;
                 // Worker-derived context over the exact `q` we will multiply (never client-chosen).
                 let context = query_context(query_id, &q);
-                let entry = strips.lock().unwrap().get(&key).cloned();
+                let entry = strips.lock().unwrap().map.get(&key).cloned();
                 let reply_err = |c: &mut AuthenticatedChannel<TcpStream>, msg: &str| {
                     let mut p = context.to_vec();
                     p.extend_from_slice(msg.as_bytes());
@@ -516,6 +603,13 @@ fn serve_conn(
                 };
                 if q.c != strip.r {
                     reply_err(&mut chan, "query width does not match the strip")?;
+                    continue;
+                }
+                let macs = (q.r as u64)
+                    .saturating_mul(strip.r as u64)
+                    .saturating_mul(strip.c as u64);
+                if q.r > limits.max_query_rows || macs > limits.max_query_macs {
+                    reply_err(&mut chan, "query exceeds worker limits")?;
                     continue;
                 }
                 if rng.unit_f64() < cfg.drop_prob {
@@ -576,7 +670,7 @@ fn serve_inner(
     cfg: WorkerConfig,
     policy: ServerClientPolicy,
 ) -> io::Result<()> {
-    let strips: Strips = Arc::new(Mutex::new(BTreeMap::new()));
+    let strips: Strips = Arc::new(Mutex::new(StripStore::default()));
     let nonces = WorkerNonceSource::new()?;
     for (conn_id, conn) in listener.incoming().enumerate() {
         let s = conn?;
@@ -589,13 +683,16 @@ fn serve_inner(
     Ok(())
 }
 
-/// Accept `DRGNET01` connections forever (server-authenticated), one thread each.
-pub fn serve(listener: TcpListener, cfg: WorkerConfig) -> io::Result<()> {
-    serve_inner(listener, cfg, ServerClientPolicy::ServerAuthOnly)
+/// Accept `DRGNET01` connections forever with NO client authentication: any peer may LOAD
+/// (first writer wins a strip key) and QUERY. For in-process tests and local benches only; a
+/// deployed worker uses [`serve_with_pinned_client`] or [`serve_with_directory`].
+pub fn serve_unauthenticated_dev(listener: TcpListener, cfg: WorkerConfig) -> io::Result<()> {
+    serve_inner(listener, cfg, ServerClientPolicy::UnauthenticatedDev)
 }
 
 /// Accept mutually authenticated `DRGNET01` connections requiring every client to be registered
-/// and bonded in `directory` (`ClientVerifyPolicy::Directory`).
+/// and bonded in `directory` (`ClientVerifyPolicy::Directory`). Any bonded client may QUERY; only
+/// clients in [`WorkerConfig::load_operators`] may LOAD.
 pub fn serve_with_directory(
     listener: TcpListener,
     cfg: WorkerConfig,
@@ -605,7 +702,7 @@ pub fn serve_with_directory(
 }
 
 /// Accept mutually authenticated `DRGNET01` connections requiring a specific pinned client
-/// (`ClientVerifyPolicy::PinnedClient`).
+/// (`ClientVerifyPolicy::PinnedClient`): the operator, who alone may LOAD and QUERY.
 pub fn serve_with_pinned_client(
     listener: TcpListener,
     cfg: WorkerConfig,
@@ -635,6 +732,30 @@ pub struct ClientIdentity {
 impl ClientIdentity {
     pub fn new(key: Ed448SigningKey, descriptor: NodeDescriptor) -> Self {
         Self { key, descriptor }
+    }
+
+    /// An operator identity with no network role, `pq_root = [0; 32]`, as pinned by
+    /// `dragon_worker --operator-pk` ([`serve_with_pinned_client`]).
+    pub fn operator(key: Ed448SigningKey) -> Self {
+        let descriptor = NodeDescriptor::sign_descriptor(
+            &key,
+            X448Secret::generate().public_key(),
+            [0u8; 32],
+            [0u8; 32],
+            ExecutionDomain::BareMetal { asn: 0, operator_tag: [0u8; 16] },
+            0,
+            0,
+        );
+        Self { key, descriptor }
+    }
+
+    /// The `OperatorId` a worker pins for this client.
+    pub fn operator_id(&self) -> OperatorId {
+        self.descriptor.operator_id
+    }
+
+    pub fn verifying_key(&self) -> Ed448VerifyingKey {
+        self.key.verifying_key()
     }
 
     pub fn client_auth(&self) -> ClientAuth<'_> {
@@ -968,6 +1089,15 @@ impl TcpStripPool {
         *self.inner.faulty.lock().unwrap() = faulty;
     }
 
+    /// Tasks whose workers share an authenticated `OperatorId` (groups of two or more).
+    pub fn operator_domains(&self) -> Vec<Vec<u32>> {
+        let mut by_op: BTreeMap<OperatorId, Vec<u32>> = BTreeMap::new();
+        for (t, c) in self.inner.conns.iter().enumerate() {
+            by_op.entry(c.descriptor.operator_id).or_default().push(t as u32);
+        }
+        by_op.into_values().filter(|g| g.len() > 1).collect()
+    }
+
     fn send(&self, task: u32, kind: u8, payload: &[u8]) -> bool {
         let c = &self.inner.conns[task as usize];
         if !c.alive.load(Ordering::Relaxed) {
@@ -1227,6 +1357,12 @@ impl FleetProvider for TcpStripPool {
     fn known_faulty(&self) -> BTreeSet<u32> {
         self.inner.faulty.lock().unwrap().clone()
     }
+
+    /// Each task's droplet travels on its own pinned `DRGNET01` channel, so only that worker reads
+    /// it; tasks run by one operator form one observer.
+    fn observer_domains(&self) -> Option<Vec<Vec<u32>>> {
+        Some(self.operator_domains())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1295,6 +1431,9 @@ struct OnionInner {
     pinned_keys: BTreeMap<u32, Ed448VerifyingKey>,
     faulty: Mutex<BTreeSet<u32>>,
     backend: OnionBackend,
+    /// Per-task router keys the client seals droplets under (index = task).
+    router_keys: Vec<[u8; 32]>,
+    routers: Arc<Vec<TaskRouter>>,
     r2_tamper_count: Arc<AtomicU64>,
     r2_cover_injected_count: Arc<AtomicU64>,
     stats: Mutex<OnionPoolStats>,
@@ -1322,23 +1461,102 @@ pub struct OnionWorkerPool {
     key: u64,
 }
 
+fn router_aad(task: u32, tick_id: u64, cohort_id: u32) -> [u8; 24] {
+    let mut aad = [0u8; 24];
+    aad[..8].copy_from_slice(ROUTER_SEAL_AAD);
+    aad[8..12].copy_from_slice(&task.to_le_bytes());
+    aad[12..20].copy_from_slice(&tick_id.to_le_bytes());
+    aad[20..24].copy_from_slice(&cohort_id.to_le_bytes());
+    aad
+}
+
+/// Seal a droplet for the router of `task` only: `nonce(24) ‖ XChaCha20-Poly1305(inner)`, with
+/// the task, tick and cohort in the AAD so a dispatcher cannot re-address it.
+fn seal_for_router(
+    key: &[u8; 32],
+    task: u32,
+    tick_id: u64,
+    cohort_id: u32,
+    inner: &[u8],
+) -> io::Result<Vec<u8>> {
+    let nonce = os_random_32()?;
+    let nonce = &nonce[..ROUTER_NONCE_LEN];
+    let aad = router_aad(task, tick_id, cohort_id);
+    let ct = XChaCha20Poly1305::new(key.into())
+        .encrypt(XNonce::from_slice(nonce), Payload { msg: inner, aad: &aad })
+        .map_err(|_| bad("router seal failed"))?;
+    let mut out = Vec::with_capacity(ROUTER_NONCE_LEN + ct.len());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// The router of one strip task: the only holder of the key its droplets are sealed under.
+struct TaskRouter {
+    task: u32,
+    key: [u8; 32],
+    /// Droplet cells this router has opened.
+    opened: AtomicU64,
+}
+
+impl TaskRouter {
+    fn open(&self, tick_id: u64, cohort_id: u32, sealed: &[u8]) -> io::Result<Vec<u8>> {
+        if sealed.len() < ROUTER_NONCE_LEN + ROUTER_TAG_LEN {
+            return Err(bad("short router payload"));
+        }
+        let (nonce, ct) = sealed.split_at(ROUTER_NONCE_LEN);
+        let aad = router_aad(self.task, tick_id, cohort_id);
+        let pt = XChaCha20Poly1305::new((&self.key).into())
+            .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: &aad })
+            .map_err(|_| bad("router payload authentication failed"))?;
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        Ok(pt)
+    }
+}
+
+/// Establish one independent HORNET worker session key per task (`ROUTER_ID_BASE + task`):
+/// the client keeps the encapsulated keys, each router the key it decapsulated.
+fn establish_task_routers(n: usize) -> Result<(Vec<[u8; 32]>, Arc<Vec<TaskRouter>>), String> {
+    let mut client_keys = Vec::with_capacity(n);
+    let mut routers = Vec::with_capacity(n);
+    for task in 0..n as u32 {
+        let router_id = ROUTER_ID_BASE + task;
+        let kp = generate_worker_keypair();
+        let (cap, client_key) = encapsulate_worker_session_key(&kp.public, router_id)
+            .map_err(|e| format!("router {task} PQ KEM failed: {e}"))?;
+        let key = decapsulate_worker_session_key(&kp, &cap, router_id)
+            .map_err(|e| format!("router {task} PQ KEM failed: {e}"))?;
+        client_keys.push(client_key);
+        routers.push(TaskRouter { task, key, opened: AtomicU64::new(0) });
+    }
+    Ok((client_keys, Arc::new(routers)))
+}
+
+/// `surb ‖ ONION_QUERY ‖ task ‖ seal_task(weight_key ‖ quorum ‖ query_id ‖ query)`.
+#[allow(clippy::too_many_arguments)]
 fn encode_onion_query_body(
     surb: &SurbEnvelope,
     task: u32,
+    router_key: &[u8; 32],
+    tick_id: u64,
+    cohort_id: u32,
     weight_key: u64,
     quorum: u32,
     query_id: u64,
     query: &Mat,
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(SURB_ENVELOPE_LEN + 1 + 4 + 8 + 4 + 8 + 8 + 4 * query.d.len());
+) -> io::Result<Vec<u8>> {
+    let mut inner = Vec::with_capacity(8 + 4 + 8 + 8 + 4 * query.d.len());
+    inner.extend_from_slice(&weight_key.to_le_bytes());
+    inner.extend_from_slice(&quorum.to_le_bytes());
+    inner.extend_from_slice(&query_id.to_le_bytes());
+    put_mat(&mut inner, query);
+    let sealed = seal_for_router(router_key, task, tick_id, cohort_id, &inner)?;
+    let mut body = Vec::with_capacity(SURB_ENVELOPE_LEN + 1 + 4 + sealed.len());
     body.extend_from_slice(&surb.to_bytes());
     body.push(ONION_QUERY);
     body.extend_from_slice(&task.to_le_bytes());
-    body.extend_from_slice(&weight_key.to_le_bytes());
-    body.extend_from_slice(&quorum.to_le_bytes());
-    body.extend_from_slice(&query_id.to_le_bytes());
-    put_mat(&mut body, query);
-    body
+    body.extend_from_slice(&sealed);
+    Ok(body)
 }
 
 struct DecodedOnionQuery {
@@ -1350,8 +1568,14 @@ struct DecodedOnionQuery {
     query: Mat,
 }
 
-fn decode_onion_query_body(msg: &[u8]) -> io::Result<DecodedOnionQuery> {
-    if msg.len() < SURB_ENVELOPE_LEN + 1 + 4 + 8 + 4 + 8 {
+/// Dispatcher step (SURB and task) followed by the router step of task `task` alone.
+fn decode_onion_query_body(
+    msg: &[u8],
+    routers: &[TaskRouter],
+    tick_id: u64,
+    cohort_id: u32,
+) -> io::Result<DecodedOnionQuery> {
+    if msg.len() < SURB_ENVELOPE_LEN + 1 + 4 {
         return Err(bad("short onion query cell"));
     }
     let surb = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN])
@@ -1362,10 +1586,16 @@ fn decode_onion_query_body(msg: &[u8]) -> io::Result<DecodedOnionQuery> {
         return Err(bad("unexpected onion message kind"));
     }
     let task = r.u32()?;
+    let router = routers.get(task as usize).ok_or_else(|| bad("no router for task"))?;
+    let inner = router.open(tick_id, cohort_id, r.0)?;
+    let mut r = Rd(&inner);
     let weight_key = r.u64()?;
     let quorum = r.u32()?;
     let query_id = r.u64()?;
     let query = r.mat()?;
+    if !r.0.is_empty() {
+        return Err(bad("trailing bytes in router payload"));
+    }
     Ok(DecodedOnionQuery { surb, task, weight_key, quorum, query_id, query })
 }
 
@@ -1402,6 +1632,8 @@ impl OnionWorkerPool {
             .collect::<Result<Vec<_>, _>>()?;
 
         let fleet_size = backend.len();
+        let (router_keys, routers) = establish_task_routers(fleet_size)?;
+        let exit_routers = routers.clone();
         let pinned_keys = backend.keys();
         let known_faulty = backend.known_faulty();
         let exit_pool = backend.clone();
@@ -1427,7 +1659,10 @@ impl OnionWorkerPool {
                     else {
                         continue;
                     };
-                    let Ok(req) = decode_onion_query_body(&msg) else { continue };
+                    let Ok(req) = decode_onion_query_body(&msg, &exit_routers, tick_id, cohort_id)
+                    else {
+                        continue;
+                    };
                     let expected_ctx = query_context(req.query_id, &req.query);
                     min_quorum = min_quorum.min(req.quorum as usize);
                     dispatch.push((req.task, req.weight_key, req.query_id, req.query));
@@ -1472,6 +1707,8 @@ impl OnionWorkerPool {
             pinned_keys,
             faulty: Mutex::new(known_faulty),
             backend: OnionBackend::PinnedTcp(backend),
+            router_keys,
+            routers,
             r2_tamper_count,
             r2_cover_injected_count,
             stats: Mutex::new(OnionPoolStats::default()),
@@ -1499,6 +1736,8 @@ impl OnionWorkerPool {
         }
         let ordered: Vec<WorkerConfig> = by_task.into_values().collect();
         let fleet_size = ordered.len();
+        let (router_keys, routers) = establish_task_routers(fleet_size)?;
+        let exit_routers = routers.clone();
         let pinned_keys: BTreeMap<u32, Ed448VerifyingKey> = ordered
             .iter()
             .map(|w| (w.task, w.key.verifying_key()))
@@ -1567,7 +1806,10 @@ impl OnionWorkerPool {
                     else {
                         continue;
                     };
-                    let Ok(req) = decode_onion_query_body(&msg) else { continue };
+                    let Ok(req) = decode_onion_query_body(&msg, &exit_routers, tick_id, cohort_id)
+                    else {
+                        continue;
+                    };
                     let Some(wcfg) = ordered.get(req.task as usize) else { continue };
                     let entry = exit_strips.lock().unwrap().get(&(req.task, req.weight_key)).cloned();
                     let Some((strip, digest)) = entry else { continue };
@@ -1665,6 +1907,8 @@ impl OnionWorkerPool {
             pinned_keys,
             faulty: Mutex::new(known_faulty),
             backend: OnionBackend::InProcess { strips, loaded: Mutex::new(BTreeSet::new()) },
+            router_keys,
+            routers,
             r2_tamper_count,
             r2_cover_injected_count,
             stats: Mutex::new(OnionPoolStats::default()),
@@ -1687,6 +1931,12 @@ impl OnionWorkerPool {
 
     pub fn set_known_faulty(&self, faulty: BTreeSet<u32>) {
         *self.inner.faulty.lock().unwrap() = faulty;
+    }
+
+    /// Droplet cells each task's router has opened (index = task). Each router opens only the
+    /// droplets addressed to its own task.
+    pub fn router_exposure(&self) -> Vec<u64> {
+        self.inner.routers.iter().map(|r| r.opened.load(Ordering::Relaxed)).collect()
     }
 
     pub fn r2_tamper_count(&self) -> u64 {
@@ -1746,14 +1996,19 @@ impl OnionWorkerPool {
             for (slot, &task) in chunk.iter().enumerate() {
                 let circuit = &self.inner.circuits[slot];
                 let (surb, state) = circuit.build_surb_envelope(tick_id);
-                let body = encode_onion_query_body(
+                let Ok(body) = encode_onion_query_body(
                     &surb,
                     task,
+                    &self.inner.router_keys[task as usize],
+                    tick_id,
+                    self.inner.cfg.cohort_id,
                     self.key,
                     quorum as u32,
                     query_id,
                     query,
-                );
+                ) else {
+                    return Vec::new();
+                };
                 let Ok(cell) = pack_e2e_data_cell(
                     circuit.worker_key(),
                     tick_id,
@@ -1907,6 +2162,16 @@ impl FleetProvider for OnionWorkerPool {
     fn known_faulty(&self) -> BTreeSet<u32> {
         self.inner.faulty.lock().unwrap().clone()
     }
+
+    /// Relays and the dispatcher read no droplet, and router `t` opens only task `t`'s droplets
+    /// (see the module's router trust position), so the observers are the workers themselves:
+    /// in-process workers live in the client, and remote workers sharing an operator form one.
+    fn observer_domains(&self) -> Option<Vec<Vec<u32>>> {
+        match &self.inner.backend {
+            OnionBackend::PinnedTcp(tcp) => Some(tcp.operator_domains()),
+            OnionBackend::InProcess { .. } => Some(Vec::new()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1933,6 +2198,8 @@ pub struct LocalWorkers {
     children: Vec<Child>,
     pub addrs: Vec<String>,
     pub keys: Vec<Ed448VerifyingKey>,
+    /// The operator every child pins (`--operator-pk`); only it may LOAD or QUERY.
+    pub operator: Arc<ClientIdentity>,
 }
 
 /// The `dragon_worker` binary next to the running executable.
@@ -1956,10 +2223,18 @@ impl LocalWorkers {
     /// Start one worker per entry of `faults`, task `i` for entry `i`, each on an ephemeral loopback
     /// port, capturing both its bound socket address and its pinned Ed448 verifying key over stdout.
     pub fn spawn(exe: &Path, faults: &[WorkerFaults]) -> io::Result<Self> {
-        let mut me = LocalWorkers { children: Vec::new(), addrs: Vec::new(), keys: Vec::new() };
+        let operator = Arc::new(ClientIdentity::operator(Ed448SigningKey::generate()));
+        let operator_hex = encode_verifying_key_hex(&operator.verifying_key());
+        let mut me = LocalWorkers {
+            children: Vec::new(),
+            addrs: Vec::new(),
+            keys: Vec::new(),
+            operator,
+        };
         for (task, f) in faults.iter().enumerate() {
             let mut child = Command::new(exe)
                 .args(["--listen", "127.0.0.1:0", "--task", &task.to_string(), "--exit-on-stdin-eof"])
+                .args(["--operator-pk", &operator_hex])
                 .args(["--drop-prob", &f.drop_prob.to_string()])
                 .args(["--corrupt-prob", &f.corrupt_prob.to_string()])
                 .args(["--delay-ms", &f.delay_ms.to_string()])
@@ -1983,6 +2258,11 @@ impl LocalWorkers {
             me.keys.push(vk);
         }
         Ok(me)
+    }
+
+    /// `base` with this fleet's operator identity as the client credential.
+    pub fn pool_options(&self, base: PoolOptions) -> PoolOptions {
+        PoolOptions { client_auth: Some(self.operator.clone()), ..base }
     }
 
     /// Return the pinned `(addr, Ed448VerifyingKey)` roster for [`TcpStripPool::connect_pinned`].
@@ -2029,7 +2309,7 @@ pub fn spawn_local_pool(
 ) -> Result<(LocalWorkers, TcpStripPool), String> {
     let exe = sibling_worker_exe().map_err(|e| e.to_string())?;
     let workers = LocalWorkers::spawn(&exe, faults).map_err(|e| format!("spawning workers: {e}"))?;
-    let pool = TcpStripPool::connect_pinned(&workers.pinned(), opts)
+    let pool = TcpStripPool::connect_pinned(&workers.pinned(), workers.pool_options(opts))
         .map_err(|e| format!("connecting to pinned workers: {e}"))?;
     pool.set_known_faulty(
         faults
@@ -2078,7 +2358,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            let _ = serve(listener, cfg);
+            let _ = serve_unauthenticated_dev(listener, cfg);
         });
         addr
     }
@@ -2140,6 +2420,186 @@ mod tests {
         assert_eq!(ans.context, ctx);
         assert_eq!(ans.strip_digest, strip_digest(&s1));
         assert_eq!(ans.to_mat(), ColumnFountain::respond(&s1, &q));
+    }
+
+    fn raw_client(
+        addr: SocketAddr,
+        op: OperatorId,
+        vk: Ed448VerifyingKey,
+        me: Option<&ClientIdentity>,
+    ) -> io::Result<AuthenticatedChannel<TcpStream>> {
+        let s = TcpStream::connect(addr)?;
+        let mut ch = drgnet_connect_pinned(s, op, Some(vk), me.map(ClientIdentity::client_auth))
+            .map_err(map_id_error)?;
+        let (kind, _) = ch.recv_frame().map_err(map_id_error)?;
+        if kind != WORKER_READY {
+            return Err(bad("no WORKER_READY"));
+        }
+        Ok(ch)
+    }
+
+    fn load_frame(key: u64, strip: &Mat) -> Vec<u8> {
+        let mut p = key.to_le_bytes().to_vec();
+        put_mat(&mut p, strip);
+        p
+    }
+
+    fn query_frame(key: u64, query_id: u64, q: &Mat) -> Vec<u8> {
+        let mut p = key.to_le_bytes().to_vec();
+        p.extend_from_slice(&query_id.to_le_bytes());
+        put_mat(&mut p, q);
+        p
+    }
+
+    /// WP-1: a pinned worker refuses strangers outright; a directory worker lets any bonded client
+    /// QUERY but only `load_operators` LOAD, so a squatter cannot bind the operator's strip key;
+    /// the strip store and query cost are capped.
+    #[test]
+    fn worker_load_is_operator_only_and_store_and_query_are_capped() {
+        let sk = Ed448SigningKey::from_seed([0x61u8; SECRET_KEY_LEN]);
+        let vk = sk.verifying_key();
+        let operator = ClientIdentity::operator(Ed448SigningKey::from_seed([0x62u8; SECRET_KEY_LEN]));
+        let stranger = ClientIdentity::operator(Ed448SigningKey::from_seed([0x63u8; SECRET_KEY_LEN]));
+        let mut xof = Xof::new(&[b"wp1-worker-auth"]);
+        let strip = Mat::rand(4, 4, &mut xof);
+        let garbage = Mat::rand(4, 4, &mut xof);
+
+        // (a) Pinned operator mode: no handshake for anyone else; the operator loads and queries.
+        let mut cfg = WorkerConfig::new(0, Ed448SigningKey::from_seed(*sk.as_seed()));
+        cfg.limits = WorkerLimits {
+            max_store_bytes: 2 * 4 * 16,
+            max_strips: 8,
+            max_query_rows: 3,
+            max_query_macs: 1 << 20,
+        };
+        let op = cfg.descriptor.operator_id;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (pin_op, pin_vk) = (operator.operator_id(), operator.verifying_key());
+        std::thread::spawn(move || {
+            let _ = serve_with_pinned_client(l, cfg, pin_op, Some(pin_vk));
+        });
+        assert!(raw_client(addr, op, vk, None).is_err(), "unauthenticated client got a session");
+        assert!(raw_client(addr, op, vk, Some(&stranger)).is_err(), "unpinned client got a session");
+        let mut ch = raw_client(addr, op, vk, Some(&operator)).unwrap();
+        for key in [1u64, 2] {
+            ch.send_frame(LOAD, &load_frame(key, &strip)).unwrap();
+            assert_eq!(ch.recv_frame().unwrap().0, LOADED);
+        }
+        // Third 64-byte strip exceeds the 128-byte store.
+        ch.send_frame(LOAD, &load_frame(3, &garbage)).unwrap();
+        let (k, p) = ch.recv_frame().unwrap();
+        assert_eq!(k, ERROR);
+        assert_eq!(&p[32..], b"strip store full");
+        // A 4-row query exceeds `max_query_rows = 3`; a 3-row query is answered.
+        ch.send_frame(QUERY, &query_frame(1, 5, &Mat::rand(4, 4, &mut xof))).unwrap();
+        let (k, p) = ch.recv_frame().unwrap();
+        assert_eq!(k, ERROR);
+        assert_eq!(&p[32..], b"query exceeds worker limits");
+        ch.send_frame(QUERY, &query_frame(1, 6, &Mat::rand(3, 4, &mut xof))).unwrap();
+        assert_eq!(ch.recv_frame().unwrap().0, ANSWER);
+
+        // (b) Directory mode: both clients are bonded, only `operator` is a load operator.
+        let epoch = 0u64;
+        let mut cfg = WorkerConfig::new(0, Ed448SigningKey::from_seed(*sk.as_seed()));
+        cfg.load_operators.insert(operator.operator_id());
+        let entry = |d: NodeDescriptor| DirectoryEntry { descriptor: d, bonded_dregg: 1_000, mlkem768_ek: None };
+        let dir = Arc::new(
+            EpochDirectory::new(
+                epoch,
+                vec![entry(cfg.descriptor), entry(operator.descriptor), entry(stranger.descriptor)],
+            )
+            .unwrap(),
+        );
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = serve_with_directory(l, cfg, dir);
+        });
+        let mut squatter = raw_client(addr, op, vk, Some(&stranger)).unwrap();
+        squatter.send_frame(LOAD, &load_frame(9, &garbage)).unwrap();
+        let (k, p) = squatter.recv_frame().unwrap();
+        assert_eq!(k, ERROR);
+        assert_eq!(&p[..8], &9u64.to_le_bytes());
+        assert_eq!(&p[32..], b"LOAD requires an authorized operator");
+        // The squatter's attempt bound nothing: the operator's LOAD of key 9 succeeds.
+        let mut ch = raw_client(addr, op, vk, Some(&operator)).unwrap();
+        ch.send_frame(LOAD, &load_frame(9, &strip)).unwrap();
+        assert_eq!(ch.recv_frame().unwrap().0, LOADED);
+        // A bonded non-operator may still QUERY what the operator loaded.
+        let q = Mat::rand(2, 4, &mut xof);
+        squatter.send_frame(QUERY, &query_frame(9, 1, &q)).unwrap();
+        let (k, p) = squatter.recv_frame().unwrap();
+        assert_eq!(k, ANSWER);
+        assert_eq!(decode_answer(&p).unwrap().to_mat(), ColumnFountain::respond(&strip, &q));
+    }
+
+    /// WP-5: a droplet sealed for task `a` opens only under router `a`, and cannot be re-addressed
+    /// by the dispatcher (task, tick and cohort are AAD).
+    #[test]
+    fn router_seal_is_task_scoped_and_not_readdressable() {
+        let (keys, routers) = establish_task_routers(3).unwrap();
+        let inner = b"droplet-for-task-1";
+        let sealed = seal_for_router(&keys[1], 1, 40, 7, inner).unwrap();
+        assert_eq!(routers[1].open(40, 7, &sealed).unwrap(), inner);
+        assert!(routers[0].open(40, 7, &sealed).is_err(), "router 0 opened task 1's droplet");
+        assert!(routers[2].open(40, 7, &sealed).is_err(), "router 2 opened task 1's droplet");
+        assert!(routers[1].open(41, 7, &sealed).is_err(), "droplet replayed into another tick");
+        assert!(routers[1].open(40, 8, &sealed).is_err(), "droplet replayed into another cohort");
+        // Same key reused under another task id in the AAD is refused too.
+        let forged = TaskRouter { task: 2, key: routers[1].key, opened: AtomicU64::new(0) };
+        assert!(forged.open(40, 7, &sealed).is_err());
+        assert_eq!(routers.iter().map(|r| r.opened.load(Ordering::Relaxed)).collect::<Vec<_>>(), [0, 1, 0]);
+    }
+
+    /// WP-5: `k + T = 3` droplets sprayed over three disjoint clusters of two workers through the
+    /// live conveyor. Every task router opens exactly one droplet; none sees the three that
+    /// determine `X` (the old single router opened all six cells).
+    #[test]
+    fn onion_pool_routers_each_see_one_droplet_never_k_plus_t() {
+        let workers: Vec<WorkerConfig> = (0..6u32)
+            .map(|t| WorkerConfig::new(t, Ed448SigningKey::from_seed([0x70 + t as u8; SECRET_KEY_LEN])))
+            .collect();
+        let keys: BTreeMap<u32, Ed448VerifyingKey> =
+            workers.iter().map(|w| (w.task, w.key.verifying_key())).collect();
+        let cfg = OnionPoolConfig {
+            class: CellClass::Small4KiB,
+            batch_size: 4,
+            cohort_id: 23,
+            t_start: 0,
+            t_end: 1000,
+            faults: ConveyorFaults::default(),
+        };
+        let mut onion = OnionWorkerPool::with_workers(workers, cfg).unwrap();
+        let mut xof = Xof::new(&[b"wp5-router-exposure"]);
+        let w = Mat::rand(4, 6, &mut xof);
+        let f = ColumnFountain::new(4, 6, 1).unwrap();
+        let strips: Vec<Mat> = (0..6u32).map(|t| f.strip_for(&w, t)).collect();
+        let mut dev = onion.open(5, &|| strips.clone()).unwrap();
+        let clusters = [[0u32, 1], [2, 3], [4, 5]];
+        for (i, cluster) in clusters.iter().enumerate() {
+            let q = Mat::rand(2, 4, &mut xof);
+            let qid = 100 + i as u64;
+            let answers = dev.answer_subset(cluster, qid, &q, 2);
+            assert_eq!(answers.len(), 2, "cluster {i} not answered");
+            for a in &answers {
+                a.verify(&keys[&a.task]).unwrap();
+                assert_eq!(a.context, query_context(qid, &q));
+                assert_eq!(a.to_mat(), ColumnFountain::respond(&strips[a.task as usize], &q));
+            }
+        }
+        let exposure = onion.router_exposure();
+        assert_eq!(exposure, vec![1; 6]);
+        assert!(exposure.iter().all(|&e| e < clusters.len() as u64));
+        // What the engine's weightless-ramp gate reads: no observer beyond the workers themselves.
+        let domains = onion.observer_domains().expect("onion pool declares its observers");
+        assert!(domains.is_empty());
+        let clusters: Vec<Vec<u32>> = clusters.iter().map(|c| c.to_vec()).collect();
+        assert_eq!(
+            dragons_breath_core::grid::max_droplets_per_observer(&clusters, 3, Some(&domains)),
+            1
+        );
+        assert_eq!(dragons_breath_core::grid::max_droplets_per_observer(&clusters, 3, None), 3);
     }
 
     #[test]
@@ -2396,7 +2856,9 @@ mod tests {
         let dir = Arc::new(EpochDirectory::new(epoch, entries).unwrap());
 
         let mut addrs = Vec::new();
-        for wc in w_cfgs {
+        for mut wc in w_cfgs {
+            // The bonded client is also this fleet's operator, so it may LOAD.
+            wc.load_operators.insert(cli_desc.operator_id);
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             addrs.push((l.local_addr().unwrap(), Some(wc.descriptor.operator_id)));
             let d = dir.clone();

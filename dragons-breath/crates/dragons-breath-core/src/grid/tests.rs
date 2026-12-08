@@ -140,7 +140,13 @@ fn run_grid(k: usize, n_cols: usize, strips: usize, n: usize, e: usize, droplets
     let t0 = Instant::now();
     let (mut fleet, workers) = Fleet::new(&w, &fountain, n, 250, byz);
     let encode = t0.elapsed();
-    let grid = Grid2D::new(fountain, n, e, workers.clone()).unwrap();
+    let digests: BTreeMap<u32, [u8; 32]> =
+        fleet.strip_digests.iter().enumerate().map(|(t, d)| (t as u32, *d)).collect();
+    // Certificates are only issued against the public strip (FT-4), so the RS-decoding grid carries
+    // the public weight for blame recomputation.
+    let grid = Grid2D::new(fountain, n, e, workers.clone())
+        .unwrap()
+        .with_strip_verification(w.clone(), digests);
     let mut code = ClearRows::new(xin.clone(), rows_per, &w);
     let ids: Vec<u64> = (0..droplets as u64).collect();
     let t1 = Instant::now();
@@ -248,6 +254,72 @@ fn grid_5120_by_4096_mini_profile() {
     report("mini", &run, 5120, 4096, 32, 64);
 }
 
+/// FT-4: past the error budget, `e + 1` coordinated liars steer bounded-distance decoding onto a
+/// codeword that blames `e` honest workers. Without the public weight the grid reports that blame
+/// as unconfirmed `bad` and issues no certificate; with the public weight attached, recomputation
+/// from the strip refuses the miscorrected blame outright.
+#[test]
+fn past_budget_rs_blame_never_becomes_a_slash_cert() {
+    use crate::field::{fmul, fsub};
+    let (k, strips, e) = (12usize, 4usize, 1usize);
+    let n = strips + 2 * e;
+    let width = 3;
+    let mut x = Xof::new(&[b"grid-test", b"ft4-past-budget"]);
+    let w = Mat::rand(k, strips * width, &mut x);
+    let q = Mat::rand(2, k, &mut x);
+    let fountain = ColumnFountain::new(k, strips * width, strips).unwrap();
+    let (fleet, workers) = Fleet::new(&w, &fountain, n, 0, &[]);
+
+    // `other(X)` has degree `strips - 1` and vanishes on the task points of tasks `2e+1 .. n`.
+    let mut other = vec![1u32];
+    for t in (2 * e + 1)..n {
+        let a = task_point(t as u32);
+        let mut next = vec![0u32; other.len() + 1];
+        for (i, &c) in other.iter().enumerate() {
+            next[i] = fsub(next[i], fmul(c, a));
+            next[i + 1] = fadd(next[i + 1], c);
+        }
+        other = next;
+    }
+    assert_eq!(other.len(), strips);
+    let eval = |a: u32| other.iter().rev().fold(0u32, |acc, &c| fadd(fmul(acc, a), c));
+
+    let id = 4242u64;
+    let ctx = query_context(id, &q);
+    let answers: Vec<SignedResponse> = (0..n)
+        .map(|t| {
+            let mut a = ColumnFountain::respond(&fleet.strips[t], &q);
+            if t <= e {
+                let shift = eval(task_point(t as u32));
+                assert_ne!(shift, 0);
+                for v in a.d.iter_mut() {
+                    *v = fadd(*v, shift);
+                }
+            }
+            SignedResponse::sign(t as u32, ctx, fleet.strip_digests[t], &a, &fleet.keys[t])
+        })
+        .collect();
+    let liars: BTreeSet<u32> = (0..=e as u32).collect();
+
+    let bare = Grid2D::new(fountain, n, e, workers.clone()).unwrap();
+    let (product, outcome) = bare.decode_droplet(id, &q, answers.clone()).expect("decoder lands on other codeword");
+    assert_ne!(product, matmul(&q, &w), "sanity: decoding past the budget miscorrected");
+    assert!(
+        outcome.bad.iter().any(|b| !liars.contains(&b.task)),
+        "sanity: the decoder located an honest worker"
+    );
+    assert!(outcome.certs.is_empty(), "decoder-only blame must not produce a slashable certificate");
+    assert!(outcome.blamed_query.is_none());
+
+    let digests: BTreeMap<u32, [u8; 32]> =
+        fleet.strip_digests.iter().enumerate().map(|(t, d)| (t as u32, *d)).collect();
+    let checked = Grid2D::new(fountain, n, e, workers).unwrap().with_strip_verification(w, digests);
+    assert!(matches!(
+        checked.decode_droplet(id, &q, answers),
+        Err(FountainError::InvalidBlame)
+    ));
+}
+
 #[test]
 fn grid_rejects_bad_geometry() {
     let f = ColumnFountain::new(8, 16, 4).unwrap();
@@ -279,7 +351,6 @@ fn grid_with_real_sprayer_everyday80() {
 
 #[test]
 fn disjoint_cluster_routing_gives_full_shannon_entropy_and_blocks_over_budget_leak() {
-    use crate::column_fountain::StripSparkHint;
     use crate::field::{finv, fmul, fsub};
     use crate::raa::WeightHint;
     use crate::security::{Params, SecurityTier};
@@ -300,12 +371,15 @@ fn disjoint_cluster_routing_gives_full_shannon_entropy_and_blocks_over_budget_le
     params.noise_weight = 0;
     let hint = WeightHint::new(w.clone(), &params, &[0x21u8; 32]);
     let fountain = ColumnFountain::new(k_in, n_cols, strips).unwrap();
-    let spark = StripSparkHint::new(&w, &fountain, &[0x22u8; 32]);
 
     let n_workers = 24;
     let (mut fleet, workers) = Fleet::new(&w, &fountain, n_workers, 0, &[5, 19]);
+    let digests: BTreeMap<u32, [u8; 32]> =
+        fleet.strip_digests.iter().enumerate().map(|(t, d)| (t as u32, *d)).collect();
     let clusters = Grid2D::partition_disjoint_clusters(n_workers, 6);
-    let grid = Grid2D::new_clustered(fountain, clusters, 1, ramp_t, spark, workers).unwrap();
+    let grid =
+        Grid2D::new_clustered_fullwidth(fountain, clusters, 1, ramp_t, w.clone(), digests, workers)
+            .unwrap();
 
     // 1. Refuse over-budget droplet batch (`6 * 2 + 1 = 13` droplets across `6` clusters -> `3 > ramp_t = 2`).
     let mut sp_over = Sprayer::new(&params, &hint, &[0x31u8; 32], &x1, b"over");
@@ -400,7 +474,6 @@ fn clustered_fullwidth_freivalds_grid_uses_no_static_bank_and_verifies_slash_cer
     )
     .unwrap();
     assert!(grid.uses_fresh_fullwidth_freivalds());
-    assert!(grid.spark.is_none(), "fresh full-width grid must allocate zero static probe bank");
 
     let ids: Vec<u64> = (0..6).collect();
     let mut sp = Sprayer::new(&params, &hint, &[0x61u8; 32], &x, b"fw-grid");
