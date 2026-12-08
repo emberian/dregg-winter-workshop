@@ -309,3 +309,363 @@ pub fn verify_chain(cs: &ChainStep, data: &[Example], proof: &ChainProof, t: &mu
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// Segments: a chain continued across proofs with its boundary weights hidden
+// ---------------------------------------------------------------------------------------------
+//
+// A [`ChainProof`] opens `C(W_0)` and `C(W_K)` itself, so a later proof can start from `W_K` only
+// if it was revealed. A *segment* instead ends with a second commitment `C'` of the same hiding
+// table as `C(W_K)`, proved equal to it at one Fiat–Shamir point `z` drawn after both are
+// absorbed: `C(W_K)` is opened inside the segment at its step claims and at `(z, v)`, and `C'` is
+// handed on unopened with the one pending claim `(z, v)`. The next segment takes `C'` as its
+// `C(W_0)` and opens it once, at the pending claim and at its own step claims.
+//
+// Soundness. Each segment is verified in full: every step claim is opened against a commitment
+// of that segment, so its losses and its `C(W_K)` do not depend on anything deferred. The
+// pending claim is checked by whoever opens `C'` (the next segment or [`verify_carried_reveal`]):
+// the tables of `C(W_K)` and `C'` are both fixed before `z`, so if they differ they agree at `z`
+// with probability at most `n / |E|` (`n` variables, multilinear). A carried commitment whose
+// pending claim is false can never be opened; nothing that was accepted is affected.
+//
+// Hiding. Both commitments hold one table `T || 0 || R`. It is opened at the two step-claim
+// groups of the existing chain argument plus the one point `z`, whose top coordinate is uniform,
+// so `v = (1 - z_top) T(z') + z_top R(z')` is masked by `R` like every other opened value, and
+// each of the two WHIR commitments is still opened exactly once (each has its own WHIR mask).
+// The status of this argument is that of the module's: argued, honest-verifier, not mechanized.
+
+/// The evaluation claims a commitment still has to be opened at.
+pub type PendingClaims = Vec<(Vec<Ext5>, Ext5)>;
+
+/// The public half of weights carried between segments: their commitment and the claims its one
+/// opening must include.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedCommitment {
+    pub commitment: Commitment,
+    pub pending: PendingClaims,
+}
+
+impl CarriedCommitment {
+    /// Canonical bytes: the commitment, then every pending point and value.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = self.commitment.to_bytes();
+        out.extend_from_slice(&(self.pending.len() as u64).to_le_bytes());
+        for (point, value) in &self.pending {
+            out.extend_from_slice(&(point.len() as u64).to_le_bytes());
+            for e in point.iter().chain(core::iter::once(value)) {
+                for c in &e.0 {
+                    out.extend_from_slice(&c.to_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    fn absorb(&self, t: &mut Transcript) {
+        t.absorb(b"chain/carried", &self.canonical_bytes());
+    }
+}
+
+/// The prover's half of carried weights. Opening consumes it: the commitment is opened once.
+pub struct CarriedWeights {
+    pub weights: Vec<Fp>,
+    table: Vec<Fp>,
+    state: ProverState,
+    public: CarriedCommitment,
+}
+
+impl CarriedWeights {
+    /// Commit `w0` as the weights a first segment starts from. Nothing is pending on it.
+    pub fn genesis(cs: &ChainStep, w0: &[Fp], rng: &mut XofRng) -> Result<Self, ChainError> {
+        if w0.len() != cs.n_params() {
+            return Err(ChainError::Shape);
+        }
+        let table = hiding_table(w0, rng);
+        let (commitment, state) = commit(&cs.whir_params(), &table, rng);
+        Ok(Self { weights: w0.to_vec(), table, state, public: CarriedCommitment { commitment, pending: Vec::new() } })
+    }
+
+    pub fn public(&self) -> &CarriedCommitment {
+        &self.public
+    }
+}
+
+/// `K` SGD steps from carried weights to carried weights. `chain.initial` and `chain.last` are
+/// absent; `chain.openings` has one opening per `C(W_t)`, `t <= K`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentProof {
+    pub chain: ChainProof,
+    /// `C'`: the second commitment of the table of `C(W_K)`, handed to the next segment.
+    pub carry: Commitment,
+    /// The common value of `C(W_K)` and `C'` at the link point.
+    pub link_value: Ext5,
+}
+
+fn bind_segment(cs: &ChainStep, data: &[Example], start: &CarriedCommitment, proof_commitments: &[Commitment], aux: &[Commitment], carry: &Commitment, t: &mut Transcript) {
+    bind_chain(cs, data, proof_commitments, aux, t);
+    start.absorb(t);
+    t.absorb(b"chain/carry", &carry.to_bytes());
+}
+
+/// The link point: every coordinate, the top one included, is a challenge.
+fn link_point(cs: &ChainStep, t: &mut Transcript) -> Vec<Ext5> {
+    t.absorb(b"chain/link-point", b"");
+    t.challenge_exts(hiding_vars(cs.n_params()))
+}
+
+/// Run `data.len()` SGD steps from the carried weights `start` and prove them. Returns
+/// `W_0, ..., W_K`, the proof and the carried `W_K`.
+pub fn prove_chain_segment(
+    cs: &ChainStep,
+    start: CarriedWeights,
+    data: &[Example],
+    t: &mut Transcript,
+    rng: &mut XofRng,
+) -> Result<(Vec<Vec<Fp>>, SegmentProof, CarriedWeights), ChainError> {
+    prove_chain_segment_carrying(cs, start, data, None, t, rng)
+}
+
+/// [`prove_chain_segment`], carrying a commitment of `carry_weights` instead of the chain's end
+/// when given (a cheating prover, for tests: the link value is still the chain end's).
+fn prove_chain_segment_carrying(
+    cs: &ChainStep,
+    start: CarriedWeights,
+    data: &[Example],
+    carry_weights: Option<&[Fp]>,
+    t: &mut Transcript,
+    rng: &mut XofRng,
+) -> Result<(Vec<Vec<Fp>>, SegmentProof, CarriedWeights), ChainError> {
+    let p = cs.n_params();
+    if data.is_empty() || start.weights.len() != p {
+        return Err(ChainError::Shape);
+    }
+    let k = data.len();
+    let mut params = vec![start.weights.clone()];
+    for (i, ex) in data.iter().enumerate() {
+        let out = cs.step.eval(&params[i], &ex.x, &ex.target).map_err(|err| ChainError::Step { step: i, err })?;
+        params.push(out.params_next);
+    }
+    let (wp, ap) = (cs.whir_params(), cs.aux_params());
+    let CarriedWeights { table: table0, state: state0, public: start_public, .. } = start;
+    let mut tables = vec![table0];
+    let mut commitments = vec![start_public.commitment];
+    let mut states = vec![Some(state0)];
+    for w in &params[1..] {
+        let tab = hiding_table(w, rng);
+        let (c, s) = commit(&wp, &tab, rng);
+        tables.push(tab);
+        commitments.push(c);
+        states.push(Some(s));
+    }
+    let carry_table = carry_weights.map(|w| hiding_table(w, rng));
+    let (carry, carry_state) = commit(&wp, carry_table.as_ref().unwrap_or(&tables[k]), rng);
+    let aux_tables: Vec<Vec<Fp>> = data.iter().map(|_| zk_aux_table(&cs.shape, rng)).collect();
+    let (aux_commitments, aux_states): (Vec<Commitment>, Vec<ProverState>) = aux_tables.iter().map(|tab| commit(&ap, tab, rng)).unzip();
+    bind_segment(cs, data, &start_public, &commitments, &aux_commitments, &carry, t);
+
+    let layers = cs.link.stratify_parallel_layers().map_err(|e| ChainError::Step { step: 0, err: e.into() })?;
+    let mut losses = Vec::with_capacity(k);
+    let mut steps = Vec::with_capacity(k);
+    let mut claims = Vec::with_capacity(k);
+    for (i, ex) in data.iter().enumerate() {
+        let err = |err| ChainError::Step { step: i, err };
+        let inputs = [&params[i][..], &params[i + 1], &ex.x, &ex.target].concat();
+        let wires = cs.link.eval_wires_with(&layers, &inputs).map_err(|e| err(e.into()))?;
+        let loss = wires[cs.link.outputs()[0] as usize];
+        let mut outputs = vec![Fp::ZERO; cs.link.outputs().len()];
+        outputs[0] = loss;
+        let tabs = [&tables[i][..], &tables[i + 1], &aux_tables[i]];
+        let comms = [commitments[i], commitments[i + 1], aux_commitments[i]];
+        let (proof, c) = prove_zk_from_trace(&cs.link, &cs.layout, &cs.shape, &wires, &outputs, &tabs, &comms, t).map_err(err)?;
+        losses.push(loss);
+        steps.push(proof);
+        claims.push(c);
+    }
+
+    let z = link_point(cs, t);
+    let link_value = mle_eval_base(&tables[k], &z);
+    t.absorb_ext(b"chain/link-value", &[link_value]);
+    let link = (z, link_value);
+
+    let mut openings = Vec::with_capacity(k + 1);
+    for j in 0..=k {
+        let mut cl = if j == 0 { start_public.pending.clone() } else { Vec::new() };
+        cl.extend(param_claims(&claims, j));
+        if j == k {
+            cl.push(link.clone());
+        }
+        let state = states[j].take().ok_or(ChainError::Shape)?;
+        openings.push(open(&wp, state, &cl, t).map_err(|err| ChainError::Opening { table: j, err })?);
+    }
+    let mut aux_openings = Vec::with_capacity(k);
+    for (i, state) in aux_states.into_iter().enumerate() {
+        aux_openings.push(open(&ap, state, &claims[i].tables[2], t).map_err(|err| ChainError::AuxOpening { step: i, err })?);
+    }
+    let chain = ChainProof { commitments, aux_commitments, losses, steps, initial: None, last: None, openings, aux_openings };
+    let end_table = tables.pop().ok_or(ChainError::Shape)?;
+    let carried = CarriedWeights {
+        weights: carry_weights.map_or_else(|| params[k].clone(), <[Fp]>::to_vec),
+        table: carry_table.unwrap_or(end_table),
+        state: carry_state,
+        public: CarriedCommitment { commitment: carry, pending: vec![link] },
+    };
+    Ok((params, SegmentProof { chain, carry, link_value }, carried))
+}
+
+/// Accept iff `proof` is `data.len()` SGD steps on `data`, with its public losses, from the
+/// weights `start` commits, and `start`'s pending claims hold. Returns the carried end weights:
+/// a commitment of the table of `C(W_K)` given its pending claim, which its opener checks.
+pub fn verify_chain_segment(
+    cs: &ChainStep,
+    data: &[Example],
+    start: &CarriedCommitment,
+    proof: &SegmentProof,
+    t: &mut Transcript,
+) -> Result<CarriedCommitment, ChainError> {
+    let (k, p) = (data.len(), cs.n_params());
+    let c = &proof.chain;
+    if k == 0
+        || c.commitments.len() != k + 1
+        || c.commitments[0] != start.commitment
+        || c.aux_commitments.len() != k
+        || c.losses.len() != k
+        || c.steps.len() != k
+        || c.openings.len() != k + 1
+        || c.aux_openings.len() != k
+        || c.initial.is_some()
+        || c.last.is_some()
+        || start.pending.iter().any(|(point, _)| point.len() != hiding_vars(p))
+        || data.iter().any(|ex| ex.x.len() != cs.step.n_data || ex.target.len() != cs.step.n_out)
+    {
+        return Err(ChainError::Shape);
+    }
+    let (wp, ap) = (cs.whir_params(), cs.aux_params());
+    bind_segment(cs, data, start, &c.commitments, &c.aux_commitments, &proof.carry, t);
+    let mut claims = Vec::with_capacity(k);
+    for (i, ex) in data.iter().enumerate() {
+        let mut outputs = vec![Fp::ZERO; cs.link.outputs().len()];
+        outputs[0] = c.losses[i];
+        let public = [&ex.x[..], &ex.target].concat();
+        let comms = [c.commitments[i], c.commitments[i + 1], c.aux_commitments[i]];
+        let cl = verify_optic_adjoint_zk(&cs.link, &cs.layout, &cs.shape, &public, &outputs, &comms, &c.steps[i], t)
+            .map_err(|err| ChainError::Step { step: i, err })?;
+        claims.push(cl);
+    }
+    let z = link_point(cs, t);
+    t.absorb_ext(b"chain/link-value", &[proof.link_value]);
+    let link = (z, proof.link_value);
+    for j in 0..=k {
+        let mut cl = if j == 0 { start.pending.clone() } else { Vec::new() };
+        cl.extend(param_claims(&claims, j));
+        if j == k {
+            cl.push(link.clone());
+        }
+        verify(&wp, &c.commitments[j], &cl, &c.openings[j], t).map_err(|err| ChainError::Opening { table: j, err })?;
+    }
+    for (i, cl) in claims.iter().enumerate() {
+        verify(&ap, &c.aux_commitments[i], &cl.tables[2], &c.aux_openings[i], t).map_err(|err| ChainError::AuxOpening { step: i, err })?;
+    }
+    Ok(CarriedCommitment { commitment: proof.carry, pending: vec![link] })
+}
+
+/// Carried weights published: the weights and the one opening of their commitment, at the
+/// pending claims and at a fresh point of the revealed weights.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedReveal {
+    pub weights: Vec<Fp>,
+    pub opening: WhirProof,
+}
+
+/// End the hiding of `carried`: publish its weights and open its commitment.
+pub fn prove_carried_reveal(cs: &ChainStep, carried: CarriedWeights, t: &mut Transcript) -> Result<CarriedReveal, ChainError> {
+    let CarriedWeights { weights, state, public, .. } = carried;
+    public.absorb(t);
+    let mut cl = public.pending.clone();
+    cl.push(reveal_claim(b"chain/carried-reveal", &weights, hiding_vars(cs.n_params()), t));
+    let opening = open(&cs.whir_params(), state, &cl, t).map_err(|err| ChainError::Opening { table: 0, err })?;
+    Ok(CarriedReveal { weights, opening })
+}
+
+/// Accept iff `carried` commits `reveal.weights` and its pending claims hold.
+pub fn verify_carried_reveal(cs: &ChainStep, carried: &CarriedCommitment, reveal: &CarriedReveal, t: &mut Transcript) -> Result<(), ChainError> {
+    let n = hiding_vars(cs.n_params());
+    if reveal.weights.len() != cs.n_params() || carried.pending.iter().any(|(point, _)| point.len() != n) {
+        return Err(ChainError::Shape);
+    }
+    carried.absorb(t);
+    let mut cl = carried.pending.clone();
+    cl.push(reveal_claim(b"chain/carried-reveal", &reveal.weights, n, t));
+    verify(&cs.whir_params(), &carried.commitment, &cl, &reveal.opening, t).map_err(|err| ChainError::Opening { table: 0, err })
+}
+
+#[cfg(test)]
+mod segment_tests {
+    use super::*;
+    use crate::kernel_receipt::pinned;
+
+    fn examples(cs: &ChainStep, k: u64) -> Vec<Example> {
+        (0..2u64)
+            .map(|j| Example {
+                x: (0..cs.step.n_data as u64).map(|i| Fp::new(2 + i + j + k)).collect(),
+                target: (0..cs.step.n_out as u64).map(|i| Fp::new(40 + 3 * i + j + 5 * k)).collect(),
+            })
+            .collect()
+    }
+
+    fn transcript(seg: u8) -> Transcript {
+        let mut t = Transcript::new(b"chain-segment-test");
+        t.absorb(b"segment", &[seg]);
+        t
+    }
+
+    /// A prover that hands on a commitment of other weights than its chain ended with gets its
+    /// segment accepted (the carried commitment is not opened there) and can never open what it
+    /// handed on: the pending link claim is false for it.
+    #[test]
+    fn carried_weights_are_the_chain_end_or_cannot_be_opened() {
+        let cs = pinned::lora_memory().unwrap().step;
+        let mut rng = XofRng::from_seed([11; 32]);
+        let w0: Vec<Fp> = (0..cs.n_params() as u64).map(|i| Fp::new(1 + i % 5)).collect();
+
+        // Honest: two segments and a reveal; the revealed weights are the prover's W_2K.
+        let genesis = CarriedWeights::genesis(&cs, &w0, &mut rng).unwrap();
+        let start = genesis.public().clone();
+        let (params, seg0, carried) = prove_chain_segment(&cs, genesis, &examples(&cs, 0), &mut transcript(0), &mut rng).unwrap();
+        let mid = verify_chain_segment(&cs, &examples(&cs, 0), &start, &seg0, &mut transcript(0)).unwrap();
+        assert_eq!(&mid, carried.public());
+        assert_eq!(carried.weights, params[2]);
+        let (params1, seg1, carried1) = prove_chain_segment(&cs, carried, &examples(&cs, 1), &mut transcript(1), &mut rng).unwrap();
+        let end = verify_chain_segment(&cs, &examples(&cs, 1), &mid, &seg1, &mut transcript(1)).unwrap();
+        assert_eq!(params1[0], params[2]);
+        let reveal = prove_carried_reveal(&cs, carried1, &mut transcript(2)).unwrap();
+        verify_carried_reveal(&cs, &end, &reveal, &mut transcript(2)).unwrap();
+        assert_eq!(reveal.weights, params1[2]);
+        // Segment 1 does not verify from the genesis commitment, nor under segment 0's transcript.
+        assert!(verify_chain_segment(&cs, &examples(&cs, 1), &start, &seg1, &mut transcript(1)).is_err());
+        assert!(verify_chain_segment(&cs, &examples(&cs, 1), &mid, &seg1, &mut transcript(0)).is_err());
+        // A pending claim with another value is not discharged.
+        let mut bent = mid.clone();
+        bent.pending[0].1 = bent.pending[0].1 + Fp::new(1);
+        assert!(verify_chain_segment(&cs, &examples(&cs, 1), &bent, &seg1, &mut transcript(1)).is_err());
+
+        // Cheating: the carried table holds W_0 again (a rollback) while the chain ended at W_K.
+        let genesis = CarriedWeights::genesis(&cs, &w0, &mut rng).unwrap();
+        let start = genesis.public().clone();
+        let (_, forged_seg, forged) =
+            prove_chain_segment_carrying(&cs, genesis, &examples(&cs, 0), Some(&w0), &mut transcript(0), &mut rng).unwrap();
+        let handed = verify_chain_segment(&cs, &examples(&cs, 0), &start, &forged_seg, &mut transcript(0)).unwrap();
+        assert_eq!(forged.weights, w0);
+        // Neither a next segment nor a reveal from it verifies.
+        match prove_chain_segment(&cs, forged, &examples(&cs, 1), &mut transcript(1), &mut rng) {
+            Err(_) => {}
+            Ok((_, seg, _)) => assert!(verify_chain_segment(&cs, &examples(&cs, 1), &handed, &seg, &mut transcript(1)).is_err()),
+        }
+        let genesis = CarriedWeights::genesis(&cs, &w0, &mut rng).unwrap();
+        let (_, _, forged) = prove_chain_segment_carrying(&cs, genesis, &examples(&cs, 0), Some(&w0), &mut transcript(0), &mut rng).unwrap();
+        let handed = forged.public().clone();
+        match prove_carried_reveal(&cs, forged, &mut transcript(2)) {
+            Err(_) => {}
+            Ok(reveal) => assert!(verify_carried_reveal(&cs, &handed, &reveal, &mut transcript(2)).is_err()),
+        }
+    }
+}

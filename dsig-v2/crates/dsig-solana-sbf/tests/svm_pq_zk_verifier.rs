@@ -423,13 +423,25 @@ impl SvmHarness {
         namespace: [u8; 32],
         pinned_vk_digest: Digest,
     ) -> (Address, TransactionResult) {
+        let authority = self.writer.pubkey().to_bytes();
         let mmr_pda =
-            Address::find_program_address(&[MMR_SEED, &namespace, &pinned_vk_digest], &PROGRAM).0;
-        let mut ix = vec![OP_INIT_MMR];
-        ix.extend_from_slice(&namespace);
-        ix.extend_from_slice(&pinned_vk_digest);
+            Address::find_program_address(&mmr_seeds(&authority, &namespace, &pinned_vk_digest), &PROGRAM).0;
+        let ix = init_mmr_ix_data(&namespace, &pinned_vk_digest).to_vec();
         let res = self.send_with_cu(vec![self.signer(), rw(mmr_pda), ro(SYSTEM)], ix, None).0;
         (mmr_pda, res)
+    }
+
+    fn close_vk(&mut self, vk_pda: Address) -> TransactionResult {
+        self.send_with_cu(vec![self.signer(), rw(vk_pda)], close_vk_ix_data().to_vec(), None).0
+    }
+
+    fn close_mmr(&mut self, mmr_pda: Address, recipient: Address) -> TransactionResult {
+        self.send_with_cu(
+            vec![AccountMeta::new_readonly(self.writer.pubkey(), true), rw(mmr_pda), rw(recipient)],
+            close_mmr_ix_data().to_vec(),
+            None,
+        )
+        .0
     }
 
     fn finalize_append_mmr(&mut self, stage_pda: Address, mmr_pda: Address) -> TransactionResult {
@@ -616,6 +628,56 @@ fn host_conservation_k4_split_run_verdict_cannot_be_forged() {
     assert_eq!(err, ERR_OUTER_SUMCHECK);
 }
 
+/// `OP_CLOSE_VK` answers only to the VK's writer and `OP_CLOSE_MMR` only to the MMR's authority;
+/// each returns the account's whole balance and leaves no data behind. Another key cannot create
+/// an accumulator at the authority's address.
+#[test]
+fn litesvm_close_vk_and_mmr_refuse_strangers_and_reclaim_rent_for_the_owner() {
+    let (vk_payload, vk_digest, _, _) = build_zklean_word_shout_circuit();
+    let mut h = SvmHarness::new();
+    let (vk_pda, _, _) = h.upload_vk([0xC1; 32], &vk_payload);
+    let namespace = [0xC2; 32];
+    let (mmr_pda, init) = h.init_mmr(namespace, vk_digest);
+    init.unwrap();
+    let authority_error = |e: FailedTransactionMetadata| {
+        assert!(
+            matches!(e.err, TransactionError::InstructionError(_, InstructionError::IncorrectAuthority)),
+            "expected IncorrectAuthority, got {e:?}"
+        );
+    };
+
+    let owner = std::mem::replace(&mut h.writer, Keypair::new());
+    h.svm.airdrop(&h.writer.pubkey(), 1_000_000_000).unwrap();
+    let stranger = h.writer.pubkey();
+    authority_error(h.close_vk(vk_pda).unwrap_err());
+    authority_error(h.close_mmr(mmr_pda, stranger).unwrap_err());
+    let (stranger_mmr, _) = h.init_mmr(namespace, vk_digest);
+    assert_ne!(stranger_mmr, mmr_pda, "the authority is part of the accumulator's address");
+    assert_eq!(h.svm.get_account(&vk_pda).unwrap().data[0..8], VK_MAGIC[..]);
+    assert_eq!(h.svm.get_account(&mmr_pda).unwrap().data[0..8], MMR_MAGIC[..]);
+
+    h.writer = owner;
+    let recipient = Address::new_unique();
+    let mmr_rent = h.svm.get_balance(&mmr_pda).unwrap();
+    h.close_mmr(mmr_pda, recipient).unwrap();
+    assert_eq!(h.svm.get_balance(&recipient), Some(mmr_rent));
+    assert!(h.svm.get_account(&mmr_pda).is_none_or(|a| a.lamports == 0 && a.data.is_empty()));
+
+    let vk_rent = h.svm.get_balance(&vk_pda).unwrap();
+    let before = h.svm.get_balance(&h.writer.pubkey()).unwrap();
+    h.close_vk(vk_pda).unwrap();
+    let after = h.svm.get_balance(&h.writer.pubkey()).unwrap();
+    assert!(after > before && after <= before + vk_rent && after + 10_000 >= before + vk_rent);
+    assert!(h.svm.get_account(&vk_pda).is_none_or(|a| a.lamports == 0 && a.data.is_empty()));
+
+    // The authority can start a fresh accumulator at the same address.
+    let (again, init) = h.init_mmr(namespace, vk_digest);
+    init.unwrap();
+    assert_eq!(again, mmr_pda);
+    let fresh = h.svm.get_account(&mmr_pda).unwrap();
+    assert_eq!(u64::from_le_bytes(fresh.data[MMR_LEAF_COUNT..MMR_ROOT].try_into().unwrap()), 0);
+}
+
 #[test]
 fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
     let (vk_payload, vk_digest, witness, pub_words) = build_zklean_word_shout_circuit();
@@ -636,12 +698,16 @@ fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
     assert_eq!(h.svm.get_account(&vk_pda).unwrap().data[VK_PHASE], PHASE_FROZEN);
 
     let namespace = [0xA2; 32];
+    let authority = h.writer.pubkey().to_bytes();
     let mmr_pda =
-        Address::find_program_address(&[MMR_SEED, &namespace, &vk_digest], &PROGRAM).0;
+        Address::find_program_address(&mmr_seeds(&authority, &namespace, &vk_digest), &PROGRAM).0;
     let legacy_address = Address::find_program_address(&[MMR_SEED, &namespace], &PROGRAM).0;
+    let unowned_address =
+        Address::find_program_address(&[MMR_SEED, &namespace, &vk_digest], &PROGRAM).0;
     let other_vk_address =
-        Address::find_program_address(&[MMR_SEED, &namespace, &[0xEE; 32]], &PROGRAM).0;
+        Address::find_program_address(&mmr_seeds(&authority, &namespace, &[0xEE; 32]), &PROGRAM).0;
     assert_ne!(mmr_pda, legacy_address);
+    assert_ne!(mmr_pda, unowned_address);
     assert_ne!(mmr_pda, other_vk_address);
     h.svm.airdrop(&mmr_pda, 1).unwrap();
     assert_eq!(h.svm.get_balance(&mmr_pda), Some(1));
@@ -687,6 +753,7 @@ fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
     );
     assert!(h.svm.get_account(&stage_pda).is_none(), "stage rent must be refunded");
     let mmr = h.svm.get_account(&mmr_pda).unwrap();
+    assert_eq!(&mmr.data[MMR_AUTHORITY..MMR_NAMESPACE], &authority);
     assert_eq!(&mmr.data[MMR_NAMESPACE..MMR_PINNED_VK_DIGEST], &namespace);
     assert_eq!(&mmr.data[MMR_PINNED_VK_DIGEST..MMR_LEAF_COUNT], &vk_digest);
     assert_eq!(
@@ -824,12 +891,12 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
     let (vk_pda, vk_upload_cus, vk_freeze_cu) = h.upload_vk([11u8; 32], &vk_payload);
     println!("WprgVk upload: {} txs (freeze={} CU)", vk_upload_cus.len() + 1, vk_freeze_cu);
 
-    // Initialize fixed-size 1,648 B MMR accumulator ONCE.
+    // Initialize fixed-size 1,680 B MMR accumulator ONCE.
     let (mmr_pda, mmr_init_res) = h.init_mmr([0xAA; 32], vk_digest);
     let mmr_init_cu = mmr_init_res.unwrap().compute_units_consumed;
     let mmr_rent = h.svm.get_balance(&mmr_pda).unwrap();
     assert_eq!(h.svm.get_account(&mmr_pda).unwrap().data.len(), MMR_BYTES);
-    println!("OP_INIT_MMR (1,648 B fixed forever): {} CU (one-time rent={} lamports)", mmr_init_cu, mmr_rent);
+    println!("OP_INIT_MMR (1,680 B fixed forever): {} CU (one-time rent={} lamports)", mmr_init_cu, mmr_rent);
     let foreign_vk = [0xEE; 32];
     assert_ne!(foreign_vk, vk_digest);
     let (foreign_pinned_mmr, foreign_init) = h.init_mmr([0xAD; 32], foreign_vk);
@@ -1029,7 +1096,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
         (1 + w_a.len() + 1) as f64 / 4.0
     );
 
-    // Sink B: Fixed-size 1,648 B MMR accumulator tested across 17 real verified proofs (testing BOTH
+    // Sink B: Fixed-size 1,680 B MMR accumulator tested across 17 real verified proofs (testing BOTH
     // recent_ring `< 1,000 CU` fast path AND evicted historical peak `< 5,000 CU` proof!).
     // Use a distinct `B = 1` verified proof at `leaf_index = 0` and `B = 4` verified proofs at
     // `leaf_index = 1..17` so `leaf 0 != leaf 1` and wrong-index tamper testing is cryptographically strict!
@@ -1102,7 +1169,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
         .unwrap()
         .compute_units_consumed;
     println!(
-        "MMR 17-proof test (65 total statements in 1,648 B PDA, 0 lamports/proof): max OP_FINALIZE_APPEND_MMR={} CU | OP_VERIFY_MMR_INCLUSION(recent_ring, 0 sibs)={} CU | OP_VERIFY_MMR_INCLUSION(evicted leaf 0, 4 sibs)={} CU",
+        "MMR 17-proof test (65 total statements in 1,680 B PDA, 0 lamports/proof): max OP_FINALIZE_APPEND_MMR={} CU | OP_VERIFY_MMR_INCLUSION(recent_ring, 0 sibs)={} CU | OP_VERIFY_MMR_INCLUSION(evicted leaf 0, 4 sibs)={} CU",
         max_append_cu, recent_cu, hist_cu
     );
     assert!(recent_cu < 1_000, "recent_ring inclusion should be < 1,000 CU, got {recent_cu}");

@@ -1,6 +1,8 @@
 //! `dsig-realcrypto`: deployed cryptographic primitives implemented from their standards.
 //!
 //! * [`mlkem768`]: FIPS 203 ML-KEM-768, available without `std` for identity and transport crates.
+//!   It is not built for SBF (`target_os = "solana"`): no on-chain program decapsulates, and its
+//!   lattice routines need stack frames above the SBF limit.
 //! * [`sha256`]: FIPS 180-4 SHA-256 (message schedule and compression), with a per-round trace.
 //! * [`aes128_gcm`]: FIPS 197 AES-128 and NIST SP 800-38D GCM (GHASH over `GF(2^128)`).
 //! * [`mldsa65`]: FIPS 204 ML-DSA-65 verification (SHAKE via [`dsig_field::keccak`]).
@@ -22,6 +24,7 @@ pub mod mldsa65;
 pub mod mldsa65_circuit;
 #[cfg(feature = "std")]
 pub mod mldsa65_residue_circuit;
+#[cfg(not(target_os = "solana"))]
 pub mod mlkem768;
 #[cfg(feature = "std")]
 pub mod p256_ecdsa;

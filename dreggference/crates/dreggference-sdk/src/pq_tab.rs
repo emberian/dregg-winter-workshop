@@ -93,7 +93,7 @@ pub fn ix_open_pq_tab(
         AccountMeta::new(tab, false),
         AccountMeta::new_readonly(config_pda(program).0, false),
         AccountMeta::new_readonly(model_pda(program, args.model_id).0, false),
-        AccountMeta::new_readonly(operator_bond_pda(program, worker).0, false),
+        AccountMeta::new(operator_bond_pda(program, worker).0, false),
         AccountMeta::new_readonly(node_id_pda(program, worker).0, false),
         AccountMeta::new_readonly(system_program::ID, false),
     ];

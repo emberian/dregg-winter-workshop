@@ -16,6 +16,7 @@
 use dreggference_wire::anon_pool::{check_zk_receipt, ZK_OP_FINALIZE_EPHEMERAL_CLOSE};
 use dreggference_wire::protocol::DreggError;
 use dreggference_wire::scan_slash::ScanEvidenceHeader;
+use dreggference_wire::spine_outbox::{decode_spine_claim_body, SpineOutboxClaim};
 use dreggference_wire::spine_vault::{
     accounts as acc, decode_claim_outbox, object_lane_obligation, spine_slash_split, tip_status,
     verify_header_fold, verify_nft_gap_step, FaultKind, InitSpineVaultArgs, LaneOpening,
@@ -263,13 +264,16 @@ pub(crate) fn assert_tip(program: &Address, accounts: &mut [AccountView], body: 
     )?;
     let bond = vault.rules.asserter_bond_lamports;
     Transfer { from: &accounts[0], to: &accounts[2], lamports: bond }.invoke()?;
+    let asserted_slot = now_slot()?;
     let tip = SpineTipAssertion {
         vault: vault_key,
         seq,
         asserter: *accounts[0].address().as_array(),
         height: fields.height,
         fields,
-        asserted_slot: now_slot()?,
+        asserted_slot,
+        challenge_deadline_slot: SpineTipAssertion::first_deadline(&vault.rules, asserted_slot)
+            .ok_or(err(DreggError::ArithmeticOverflow))?,
         bond_lamports: bond,
         open_challenges: 0,
         status: tip_status::PENDING,
@@ -286,8 +290,8 @@ pub(crate) fn assert_tip(program: &Address, accounts: &mut [AccountView], body: 
 // -------------------------------------------------------------------------------------------------
 
 /// `CHALLENGE_SPINE_TIP`, body `fault.code()`: `[challenger (signer, w), vault, tip (w),
-/// challenge (w), system]`. Opens one fault against the pending tip inside its window and
-/// escrows the challenger bond; the answer is due one window later.
+/// challenge (w), system]`. Opens one fault against the pending tip until its
+/// `challenge_deadline_slot` and escrows the challenger bond; the answer is due one window later.
 #[inline(never)]
 pub(crate) fn challenge(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     if accounts.len() != acc::CHALLENGE_LEN {
@@ -304,7 +308,7 @@ pub(crate) fn challenge(program: &Address, accounts: &mut [AccountView], body: &
         return Err(serr(SpineError::InvalidTip));
     }
     let now = now_slot()?;
-    if now > tip.window_end(&vault.rules).ok_or(err(DreggError::ArithmeticOverflow))? {
+    if now > tip.challenge_deadline_slot {
         return Err(serr(SpineError::Window));
     }
     let tip_key = *accounts[2].address().as_array();
@@ -377,12 +381,16 @@ fn begin_answer(program: &Address, accounts: &[AccountView]) -> Result<Answering
 }
 
 /// The fault is answered: the challenger's bond goes to the asserter, the challenge account's
-/// rent back to the challenger, and the tip has one open challenge fewer.
-fn defended(accounts: &mut [AccountView], mut tip: SpineTipAssertion) -> ProgramResult {
+/// rent back to the challenger, the tip has one open challenge fewer, and its challenge deadline
+/// is at least a full window away ([`SpineTipAssertion::extend_after_answer`]). Other open
+/// challenges of the tip are untouched.
+fn defended(accounts: &mut [AccountView], a: Answering) -> ProgramResult {
+    let Answering { vault, mut tip, .. } = a;
     let c = SpineChallenge::unpack(&accounts[acc::CHALLENGE].try_borrow()?).ok_or(invalid())?;
     transfer_pda_lamports_indexed(accounts, acc::CHALLENGE, acc::ASSERTER, c.bond_lamports)?;
     close_indexed(accounts, acc::CHALLENGE, acc::CHALLENGER)?;
     tip.open_challenges = tip.open_challenges.checked_sub(1).ok_or(invalid())?;
+    tip.extend_after_answer(&vault.rules, now_slot()?).map_err(serr)?;
     store_tip(&mut accounts[acc::TIP], &tip)
 }
 
@@ -412,7 +420,7 @@ pub(crate) fn respond_header_fold(program: &Address, accounts: &mut [AccountView
         let payload = evidence_payload(&accounts[acc::EVIDENCE], program)?;
         verify_header_fold(&a.tip.fields, &payload).map_err(serr)?;
     }
-    defended(accounts, a.tip)
+    defended(accounts, a)
 }
 
 /// `RESPOND_SPINE_NFT_GAP`: answer [`FaultKind::NullifierGapInsertion`] with the step's lane
@@ -431,7 +439,7 @@ pub(crate) fn respond_nft_gap(program: &Address, accounts: &mut [AccountView], b
         verify_nft_gap_step(&a.tip.fields, &a.vault.finalized_nft_root, step_idx, &payload)
             .map_err(serr)?;
     }
-    defended(accounts, a.tip)
+    defended(accounts, a)
 }
 
 /// `RESPOND_SPINE_OBJECT_ZK`, body [`LaneOpening`]: answer [`FaultKind::ObjectLaneProof`]. The
@@ -463,7 +471,7 @@ pub(crate) fn respond_object_zk(program: &Address, accounts: &mut [AccountView],
             SpineError::InvalidResponse,
         )?;
     }
-    defended(accounts, a.tip)
+    defended(accounts, a)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -560,8 +568,8 @@ pub(crate) fn close_challenge(program: &Address, accounts: &mut [AccountView], b
 // FINALIZE_SPINE_TIP (87)
 // -------------------------------------------------------------------------------------------------
 
-/// `FINALIZE_SPINE_TIP`: `[vault (w), tip (w), asserter (w)]`, anyone once the window has passed
-/// with no open challenge. Promotes the tip and returns the asserter's bond and rent.
+/// `FINALIZE_SPINE_TIP`: `[vault (w), tip (w), asserter (w)]`, anyone once the tip's challenge
+/// deadline has passed with no open challenge. Promotes the tip and returns the asserter's bond and rent.
 #[inline(never)]
 pub(crate) fn finalize_tip(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     if accounts.len() != acc::FINALIZE_LEN || !body.is_empty() {
@@ -569,7 +577,7 @@ pub(crate) fn finalize_tip(program: &Address, accounts: &mut [AccountView], body
     }
     let mut vault = load_vault(&accounts[0], program)?;
     let tip = load_tip(&accounts[1], program, accounts[0].address())?;
-    tip.finalizable(&vault.rules, now_slot()?).map_err(serr)?;
+    tip.finalizable(now_slot()?).map_err(serr)?;
     if accounts[2].address().as_array() != &tip.asserter {
         return Err(err(DreggError::Unauthorized));
     }
@@ -583,7 +591,8 @@ pub(crate) fn finalize_tip(program: &Address, accounts: &mut [AccountView], body
 // CLAIM_ZK_SPINE_OUTBOX (88)
 // -------------------------------------------------------------------------------------------------
 
-/// `CLAIM_ZK_SPINE_OUTBOX`, body `outbox_root || amount_le8 || payout_nonce`: `[fee_payer
+/// `CLAIM_ZK_SPINE_OUTBOX`, body `outbox_root || amount_le8 || payout_nonce`, or that followed
+/// by the `50 B` tree root on the prefix-spine rail: `[fee_payer
 /// (signer, w), zk_stage (w), vault (w), payout_nf (w), recipient (w), zk_verifier, system]`.
 ///
 /// Anyone pays `amount` from the vault to `recipient` with a verified stage of the pinned
@@ -596,8 +605,15 @@ pub(crate) fn claim_outbox(program: &Address, accounts: &mut [AccountView], body
     if accounts.len() != acc::CLAIM_LEN {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let (outbox_root, amount, payout_nonce) =
-        decode_claim_outbox(body).ok_or(err(DreggError::InvalidInstruction))?;
+    // The longer body is the prefix-spine rail: it also carries the `50 B` tree root the
+    // `32 B` outbox root names (`dreggference_wire::spine_outbox`).
+    let (outbox_root, amount, payout_nonce, spine_root) = match decode_spine_claim_body(body) {
+        Some((root32, amount, nonce, root50)) => (root32, amount, nonce, Some(root50)),
+        None => {
+            let (root, amount, nonce) = decode_claim_outbox(body).ok_or(err(DreggError::InvalidInstruction))?;
+            (root, amount, nonce, None)
+        }
+    };
     if !accounts[acc::CLAIM_FEE_PAYER].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
@@ -626,6 +642,19 @@ pub(crate) fn claim_outbox(program: &Address, accounts: &mut [AccountView], body
         amount_lamports: amount,
         payout_nonce,
     };
+    // Each rail's statement names its own circuit's public words, so a proof under the vault's
+    // pinned key verifies for at most one of the two.
+    let statements_root = match spine_root {
+        Some(root50) => SpineOutboxClaim {
+            vault: claim.vault,
+            outbox_root: root50,
+            recipient: claim.recipient,
+            amount_lamports: amount,
+            payout_nonce,
+        }
+        .statements_root(program.as_array()),
+        None => claim.statements_root(program.as_array()),
+    };
     consume_verified_stage(
         accounts,
         acc::CLAIM_FEE_PAYER,
@@ -633,7 +662,7 @@ pub(crate) fn claim_outbox(program: &Address, accounts: &mut [AccountView], body
         acc::CLAIM_ZK_VERIFIER,
         &vault.rules.verifier_program,
         &vault.rules.outbox_vk_digest,
-        &claim.statements_root(program.as_array()),
+        &statements_root,
         SpineError::UnprovenPayout,
     )?;
 

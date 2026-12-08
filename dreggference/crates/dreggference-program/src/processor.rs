@@ -70,6 +70,7 @@ pub fn process_instruction(
         ix::INIT_ANON_POOL => Some(4),
         ix::OPEN_ANON_POOL_TAB => Some(tab_accounts::POOL_OPEN_LEN - 1),
         ed448_ix::REGISTER_OPERATOR_NODE_ID => Some(4),
+        ed448_ix::ROTATE_OPERATOR_NODE_ID => Some(3),
         ed448_ix::OPEN_ED448_FRAUD_SLASH => Some(5),
         tab_ix::OPEN_PQ_TAB => Some(tab_accounts::OPEN_SYSTEM),
         mldsa_ix::OPEN_MLDSA_RECEIPT_JOB | mldsa_ix::OPEN_MLDSA_FRAUD_STMT_JOB => Some(3),
@@ -116,6 +117,7 @@ pub fn process_instruction(
         ed448_ix::REGISTER_OPERATOR_NODE_ID => {
             ed448_slash::register_node_id(program_id, accounts, body)
         }
+        ed448_ix::ROTATE_OPERATOR_NODE_ID => ed448_slash::rotate_node_id(program_id, accounts, body),
         ed448_ix::OPEN_ED448_FRAUD_SLASH => ed448_slash::open_fraud(program_id, accounts, body),
         ed448_ix::STEP_ED448_FRAUD_SLASH => ed448_slash::step(program_id, accounts, body),
         ed448_ix::FINALIZE_ED448_FRAUD_SLASH => ed448_slash::finalize(program_id, accounts, body),
