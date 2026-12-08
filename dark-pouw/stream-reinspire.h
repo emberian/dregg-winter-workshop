@@ -34,6 +34,9 @@ constexpr double STREAM_FAIL_LOG2_MAX = STREAM_FAIL_LOG2_MAX_CONST;
 constexpr int STREAM_SKETCH_TAU = STREAM_SKETCH_TAU_CONST;
 constexpr uint64_t STREAM_SAMPLE_CAP = 1ull << 24;         // LWE samples of one secret
 
+// Largest gadget length a session or group may declare (stream_params::valid).
+constexpr int STREAM_ELL_MAX = 63;
+
 struct stream_params {
     int n = 0, z_bits = STREAM_DEFAULT_Z_BITS, ell = STREAM_DEFAULT_ELL;
     bool production = false;
