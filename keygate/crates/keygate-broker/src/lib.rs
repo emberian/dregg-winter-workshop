@@ -5,6 +5,7 @@
 //! credentials, [`gateway`] is the opt-in loopback HTTP listener, and
 //! [`client`] is the socket client the CLI and tests use.
 
+pub mod anon_tab;
 pub mod channel_vault;
 pub mod client;
 pub mod engine;

@@ -41,7 +41,15 @@
 //! and nothing more. Against a hostile caller the bounds are the monotonic
 //! tick counter, the `max_ticks` chain length, the `MAX_TICK_STEP` step cap,
 //! exact `delta_ticks * unit_price` and cumulative-fee accounting, the
-//! per-prompt cap, the deposit cap, and the sliding-window velocity cap.
+//! per-prompt cap, the deposit cap, the sliding-window velocity cap, and the policy's
+//! `expiry_epoch` on the broker's clock ([`custody_epoch`]): past it, no tab opens and no tick
+//! is released until the owner authorizes a later policy.
+//!
+//! # Settlement domain
+//!
+//! A policy names one deployment by [`settle_dom`] (program id and cluster genesis hash). The
+//! signature covers it, an update cannot change it, an open for another deployment is refused,
+//! and the broker derives the PayWord seed under it.
 
 pub use dregg_tab::{
     TabTickFrame, TabTickVerifier, TabTickVoucher, TabVoucherError, MAX_ALLOWANCE_TICKS,
@@ -62,12 +70,34 @@ pub const TAG_RELEASE_TAB_TICK: u8 = 4;
 /// Longest canonical dCBOR encoding of a [`TabTickRelease`] action (every
 /// integer at its widest: `1 + 1 + 34 + 5 + 5 + 9 + 9 + 1 = 65 B`).
 pub const MAX_TAB_ACTION_DCBOR_BYTES: usize = 65;
-/// Domain of the owner's signature over a [`ChannelPolicy`].
-pub const CHANNEL_POLICY_SIGN_DOMAIN: &str = "keygate-solana-policy/drgtab-policy/v1";
-/// Canonical encoded length of a [`ChannelPolicy`] (`7 * 32 + 6 * 8 + 2 * 4 = 280 B`).
-pub const CHANNEL_POLICY_LEN: usize = 7 * 32 + 6 * 8 + 2 * 4;
-/// Canonical encoded length of a [`SignedChannelPolicy`] (`280 + 64 = 344 B`).
+/// Domain of the owner's signature over a [`ChannelPolicy`]. `v2` is the `320 B` layout that
+/// carries `settle_dom` and `expiry_epoch`; a `v1` (`280 B`) policy does not decode.
+pub const CHANNEL_POLICY_SIGN_DOMAIN: &str = "keygate-solana-policy/drgtab-policy/v2";
+/// Canonical encoded length of a [`ChannelPolicy`] (`8 * 32 + 7 * 8 + 2 * 4 = 320 B`).
+pub const CHANNEL_POLICY_LEN: usize = 8 * 32 + 7 * 8 + 2 * 4;
+/// Canonical encoded length of a [`SignedChannelPolicy`] (`320 + 64 = 384 B`).
 pub const SIGNED_CHANNEL_POLICY_LEN: usize = CHANNEL_POLICY_LEN + 64;
+/// Domain of [`settle_dom`].
+pub const SETTLE_DOM_DOMAIN: &[u8] = b"keygate-solana-policy/drgtab-settle-dom/v1";
+/// Length of one custody epoch on the broker's clock: one UTC day.
+pub const CUSTODY_EPOCH_SECS: u64 = 86_400;
+/// `expiry_epoch` of a policy its owner signed with no expiry.
+pub const NO_EXPIRY_EPOCH: u64 = u64::MAX;
+
+/// The custody epoch a Unix time falls in. `ChannelPolicy::expiry_epoch` and the `expiry_epoch`
+/// of a `DRGDEL02` delegation scope are counted in these.
+#[inline]
+pub const fn custody_epoch(unix_s: u64) -> u64 {
+    unix_s / CUSTODY_EPOCH_SECS
+}
+
+/// The settlement domain of one deployment of the tab program:
+/// `SHA-256("keygate-solana-policy/drgtab-settle-dom/v1" || program_id || genesis_hash)`.
+/// `genesis_hash` names the cluster, so the same program id on a test cluster and on mainnet
+/// gives two domains.
+pub fn settle_dom(program_id: &[u8; 32], genesis_hash: &[u8; 32]) -> [u8; 32] {
+    sha256(&[SETTLE_DOM_DOMAIN, program_id, genesis_hash])
+}
 /// Longest velocity window an owner can ask for (one year).
 pub const MAX_WINDOW_SECS: u64 = 366 * 24 * 60 * 60;
 /// Largest forward jump of `tick` in one release, pinned to `DRGTAB01`'s on-chain
@@ -123,6 +153,10 @@ pub enum ChannelError {
     },
     #[error("DRGTAB01 open terms rejected: {0}")]
     InvalidTabOpen(&'static str),
+    #[error("tab policy expired: custody epoch {current_epoch} is past expiry_epoch {expiry_epoch}")]
+    PolicyExpired { current_epoch: u64, expiry_epoch: u64 },
+    #[error("tab policy is bound to another settlement domain (program and cluster)")]
+    SettlementDomainMismatch,
     #[error("arithmetic overflow in tab accounting")]
     ArithmeticOverflow,
     #[error("prepared release is stale; the tab moved on")]
@@ -206,6 +240,10 @@ pub struct ChannelPolicy {
     pub allowance_id: [u8; 32],
     /// `DRGTAB01` PayWord domain `SHA256("DRGTAB/CHAIN/v1" || tab_id || allowance_id || payer_pq_root || worker || worker_ed448_id)`.
     pub chain_id: [u8; 32],
+    /// [`settle_dom`] of the one deployment (program and cluster) this policy spends on. The
+    /// broker's PayWord seed is derived under it, so ticks released for one deployment are not
+    /// preimages of the chain a twin deployment's escrow commits to.
+    pub settle_dom: [u8; 32],
     /// Committed `DRGTAB01` PayWord root `H^{max_ticks}(pay_seed)`, checked against the broker's
     /// derived seed on install and boot.
     pub pay_root: [u8; 32],
@@ -215,6 +253,10 @@ pub struct ChannelPolicy {
     /// Public key of the broker-held tab authority for `key_id` (committed in `DRGDEL02` challenges).
     pub broker_pubkey: [u8; 32],
     pub policy_version: u64,
+    /// Last [`custody_epoch`] in which this policy opens a tab or releases a tick
+    /// ([`NO_EXPIRY_EPOCH`] for none). For a passkey or pool enrollment it is the `expiry_epoch`
+    /// of the delegation scope the owner's two custody legs signed.
+    pub expiry_epoch: u64,
     /// `DRGTAB01` PayWord chain length (`1..=MAX_ALLOWANCE_TICKS`).
     pub max_ticks: u32,
     /// Atomic units of the payment mint per tick (`> 0`).
@@ -245,6 +287,9 @@ impl ChannelPolicy {
                 "zero allowance_id, chain_id, or pay_root",
             ));
         }
+        if self.settle_dom == [0; 32] {
+            return Err(ChannelError::InvalidPolicy("zero settle_dom"));
+        }
         if self.owner_pubkey == [0; 32] || self.broker_pubkey == [0; 32] {
             return Err(ChannelError::InvalidPolicy("zero owner or broker pubkey"));
         }
@@ -266,17 +311,37 @@ impl ChannelPolicy {
         Ok(())
     }
 
+    /// Refuse once the custody clock has passed `expiry_epoch`.
+    pub fn check_not_expired(&self, current_epoch: u64) -> Result<(), ChannelError> {
+        if current_epoch > self.expiry_epoch {
+            return Err(ChannelError::PolicyExpired {
+                current_epoch,
+                expiry_epoch: self.expiry_epoch,
+            });
+        }
+        Ok(())
+    }
+
     /// Authorize an on-chain `OPEN_PQ_TAB` body against this policy, enforcing exact `DRGTAB01`
     /// term binding (`allowance_id`, `pay_root`, `max_ticks`, `unit_price`, derived `chain_id`),
-    /// `OpenPqTabArgs::validate`, and `deposit <= self.deposit_cap`.
+    /// `OpenPqTabArgs::validate`, and `deposit <= self.deposit_cap`. `target_settle_dom` is the
+    /// [`settle_dom`] of the deployment the instruction is being built for, and `current_epoch`
+    /// the caller's [`custody_epoch`]: a policy for another deployment, or an expired one,
+    /// authorizes nothing.
     pub fn authorize_open_pq_tab(
         &self,
         worker: &[u8; 32],
         args: &OpenPqTabArgs,
         now_slot: u64,
         payment_mint: &[u8; 32],
+        target_settle_dom: &[u8; 32],
+        current_epoch: u64,
     ) -> Result<u64, ChannelError> {
         self.validate()?;
+        if *target_settle_dom != self.settle_dom {
+            return Err(ChannelError::SettlementDomainMismatch);
+        }
+        self.check_not_expired(current_epoch)?;
         let deposit = args
             .validate(now_slot, payment_mint)
             .map_err(|_| ChannelError::InvalidTabOpen("OpenPqTabArgs failed DRGTAB01 validation"))?;
@@ -326,13 +391,22 @@ impl ChannelPolicy {
         chan_nym: &[u8; 32],
         terms: &PoolTabTerms,
         now_slot: u64,
+        target_settle_dom: &[u8; 32],
+        current_epoch: u64,
     ) -> Result<OpenPqTabArgs, ChannelError> {
         let expanded = terms
             .expand(sha256, denomination, chan_nym, worker_ed448_id, refund_owner)
             .ok_or(ChannelError::InvalidTabOpen(
                 "PoolTabTerms max_ticks does not divide pool denomination",
             ))?;
-        self.authorize_open_pq_tab(worker, &expanded, now_slot, &NATIVE_SOL_MINT)?;
+        self.authorize_open_pq_tab(
+            worker,
+            &expanded,
+            now_slot,
+            &NATIVE_SOL_MINT,
+            target_settle_dom,
+            current_epoch,
+        )?;
         Ok(expanded)
     }
 
@@ -341,18 +415,20 @@ impl ChannelPolicy {
         out[0..32].copy_from_slice(&self.channel_id);
         out[32..64].copy_from_slice(&self.allowance_id);
         out[64..96].copy_from_slice(&self.chain_id);
-        out[96..128].copy_from_slice(&self.pay_root);
-        out[128..160].copy_from_slice(&self.key_id);
-        out[160..192].copy_from_slice(&self.owner_pubkey);
-        out[192..224].copy_from_slice(&self.broker_pubkey);
-        out[224..232].copy_from_slice(&self.policy_version.to_le_bytes());
-        out[232..236].copy_from_slice(&self.max_ticks.to_le_bytes());
-        out[236..244].copy_from_slice(&self.unit_price.to_le_bytes());
-        out[244..252].copy_from_slice(&self.deposit_cap.to_le_bytes());
-        out[252..260].copy_from_slice(&self.max_fee_per_prompt.to_le_bytes());
-        out[260..268].copy_from_slice(&self.window_secs.to_le_bytes());
-        out[268..276].copy_from_slice(&self.window_fee_cap.to_le_bytes());
-        out[276..280].copy_from_slice(&self.agent_uid.to_le_bytes());
+        out[96..128].copy_from_slice(&self.settle_dom);
+        out[128..160].copy_from_slice(&self.pay_root);
+        out[160..192].copy_from_slice(&self.key_id);
+        out[192..224].copy_from_slice(&self.owner_pubkey);
+        out[224..256].copy_from_slice(&self.broker_pubkey);
+        out[256..264].copy_from_slice(&self.policy_version.to_le_bytes());
+        out[264..272].copy_from_slice(&self.expiry_epoch.to_le_bytes());
+        out[272..276].copy_from_slice(&self.max_ticks.to_le_bytes());
+        out[276..284].copy_from_slice(&self.unit_price.to_le_bytes());
+        out[284..292].copy_from_slice(&self.deposit_cap.to_le_bytes());
+        out[292..300].copy_from_slice(&self.max_fee_per_prompt.to_le_bytes());
+        out[300..308].copy_from_slice(&self.window_secs.to_le_bytes());
+        out[308..316].copy_from_slice(&self.window_fee_cap.to_le_bytes());
+        out[316..320].copy_from_slice(&self.agent_uid.to_le_bytes());
         out
     }
 
@@ -366,18 +442,20 @@ impl ChannelPolicy {
             channel_id: key(0),
             allowance_id: key(32),
             chain_id: key(64),
-            pay_root: key(96),
-            key_id: key(128),
-            owner_pubkey: key(160),
-            broker_pubkey: key(192),
-            policy_version: word(224),
-            max_ticks: half(232),
-            unit_price: word(236),
-            deposit_cap: word(244),
-            max_fee_per_prompt: word(252),
-            window_secs: word(260),
-            window_fee_cap: word(268),
-            agent_uid: half(276),
+            settle_dom: key(96),
+            pay_root: key(128),
+            key_id: key(160),
+            owner_pubkey: key(192),
+            broker_pubkey: key(224),
+            policy_version: word(256),
+            expiry_epoch: word(264),
+            max_ticks: half(272),
+            unit_price: word(276),
+            deposit_cap: word(284),
+            max_fee_per_prompt: word(292),
+            window_secs: word(300),
+            window_fee_cap: word(308),
+            agent_uid: half(316),
         }
     }
 
@@ -416,6 +494,13 @@ impl SignedChannelPolicy {
         signature::UnparsedPublicKey::new(&signature::ED25519, &self.policy.owner_pubkey)
             .verify(&self.policy.signing_digest(), &self.owner_signature)
             .map_err(|_| ChannelError::InvalidOwnerSignature)
+    }
+
+    /// [`Self::verify`], and refuse a policy that is already expired at `now_unix_s`. The check
+    /// a broker makes before it installs a policy or replaces one.
+    pub fn verify_for_install(&self, now_unix_s: u64) -> Result<(), ChannelError> {
+        self.verify()?;
+        self.policy.check_not_expired(custody_epoch(now_unix_s))
     }
 
     pub fn to_bytes(&self) -> [u8; SIGNED_CHANNEL_POLICY_LEN] {
@@ -515,6 +600,7 @@ impl ChannelPolicyEngine {
         if next.policy.channel_id != current.channel_id
             || next.policy.allowance_id != current.allowance_id
             || next.policy.chain_id != current.chain_id
+            || next.policy.settle_dom != current.settle_dom
             || next.policy.pay_root != current.pay_root
             || next.policy.key_id != current.key_id
             || next.policy.owner_pubkey != current.owner_pubkey
@@ -560,7 +646,9 @@ impl ChannelPolicyEngine {
         Ok(())
     }
 
-    /// Admit `release` at time `now_unix_s` without changing anything.
+    /// Admit `release` at time `now_unix_s` without changing anything. The policy's
+    /// `expiry_epoch` is checked against the later of `now_unix_s` and the latest time the ledger
+    /// has seen, so a clock that steps back does not revive an expired policy.
     pub fn prepare(
         &self,
         release: TabTickRelease,
@@ -571,6 +659,7 @@ impl ChannelPolicyEngine {
         if release.tab_id != policy.channel_id {
             return Err(ChannelError::ChannelMismatch);
         }
+        policy.check_not_expired(custody_epoch(now_unix_s.max(ledger.last_unix_s)))?;
         if !release.settled_freivalds_ok {
             return Err(ChannelError::UnsettledResponse);
         }
@@ -710,6 +799,8 @@ mod tests {
     const WORKER_ED448: [u8; 32] = [0xE1; 32];
     const PAYER_PQ_ROOT: [u8; 32] = [0xF1; 32];
     const T0: u64 = 1_800_000_000;
+    const SETTLE: [u8; 32] = [0x5D; 32];
+    const EPOCH0: u64 = custody_epoch(T0);
 
     fn owner() -> Ed25519KeyPair {
         Ed25519KeyPair::from_seed_unchecked(&[0x11; 32]).unwrap()
@@ -734,11 +825,13 @@ mod tests {
             channel_id: TAB,
             allowance_id: ALLOWANCE,
             chain_id,
+            settle_dom: SETTLE,
             pay_root,
             key_id: [0x0D; 32],
             owner_pubkey: owner().public_key().as_ref().try_into().unwrap(),
             broker_pubkey: [0x22; 32],
             policy_version: 1,
+            expiry_epoch: NO_EXPIRY_EPOCH,
             max_ticks: 10_000,
             unit_price: 10,
             deposit_cap: 1_000,
@@ -799,7 +892,7 @@ mod tests {
             payment_decimals: 9,
         };
         assert_eq!(
-            pol.authorize_open_pq_tab(&WORKER, &args, 100, &NATIVE_SOL_MINT),
+            pol.authorize_open_pq_tab(&WORKER, &args, 100, &NATIVE_SOL_MINT, &SETTLE, EPOCH0),
             Ok(1_000)
         );
         // Tampered pay_root or excessive deposit fails closed.
@@ -808,7 +901,7 @@ mod tests {
             ..args
         };
         assert!(matches!(
-            pol.authorize_open_pq_tab(&WORKER, &bad_root, 100, &NATIVE_SOL_MINT),
+            pol.authorize_open_pq_tab(&WORKER, &bad_root, 100, &NATIVE_SOL_MINT, &SETTLE, EPOCH0),
             Err(ChannelError::InvalidTabOpen(_))
         ));
         let tighter = ChannelPolicy {
@@ -816,7 +909,7 @@ mod tests {
             ..pol
         };
         assert!(matches!(
-            tighter.authorize_open_pq_tab(&WORKER, &args, 100, &NATIVE_SOL_MINT),
+            tighter.authorize_open_pq_tab(&WORKER, &args, 100, &NATIVE_SOL_MINT, &SETTLE, EPOCH0),
             Err(ChannelError::DepositCapExceeded { .. })
         ));
 
@@ -838,6 +931,8 @@ mod tests {
                 &ALLOWANCE,
                 &pool_terms,
                 100,
+                &SETTLE,
+                EPOCH0,
             )
             .expect("pool terms authorize");
         assert_eq!(expanded.nonce, pool_tab_nonce(sha256, &expanded, &[0x33; 32]));
@@ -1172,7 +1267,7 @@ mod tests {
             Err(ChannelError::StalePolicyVersion { got: 1, current: 1 })
         );
         let mut tampered = signed.to_bytes();
-        tampered[244] ^= 1;
+        tampered[284] ^= 1;
         assert_eq!(
             SignedChannelPolicy::from_bytes(&tampered),
             Err(ChannelError::InvalidOwnerSignature)
@@ -1192,5 +1287,145 @@ mod tests {
             admit(&mut engine, req(30, 10, 300, 100), T0 + 40_000),
             Err(ChannelError::VelocityExceeded { projected: 300, .. })
         ));
+    }
+
+    fn open_args(pay_root: [u8; 32]) -> OpenPqTabArgs {
+        OpenPqTabArgs {
+            nonce: [7; 32],
+            allowance_id: ALLOWANCE,
+            pay_root,
+            max_ticks: 10_000,
+            unit_price: 10,
+            expiry_slot: 5_000,
+            claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+            payer_pq_root: PAYER_PQ_ROOT,
+            worker_ed448_id: WORKER_ED448,
+            model_id: 7,
+            payment_decimals: 9,
+        }
+    }
+
+    #[test]
+    fn an_expired_policy_opens_no_tab_and_releases_no_tick() {
+        let mut p = policy();
+        p.deposit_cap = 100_000;
+        p.expiry_epoch = EPOCH0;
+        let args = open_args(p.pay_root);
+        let pool_terms = PoolTabTerms {
+            pay_root: p.pay_root,
+            payer_pq_root: PAYER_PQ_ROOT,
+            max_ticks: 10_000,
+            expiry_slot: 5_000,
+            claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+            model_id: 7,
+        };
+        let pool_open = |epoch: u64| {
+            p.authorize_open_anon_pool_tab(
+                &WORKER,
+                &WORKER_ED448,
+                &[0x33; 32],
+                100_000,
+                &ALLOWANCE,
+                &pool_terms,
+                100,
+                &SETTLE,
+                epoch,
+            )
+        };
+        let expired = ChannelError::PolicyExpired {
+            current_epoch: EPOCH0 + 1,
+            expiry_epoch: EPOCH0,
+        };
+
+        // The final epoch is inclusive; the one after it is refused on both open paths.
+        assert_eq!(
+            p.authorize_open_pq_tab(&WORKER, &args, 100, &NATIVE_SOL_MINT, &SETTLE, EPOCH0),
+            Ok(100_000)
+        );
+        assert!(pool_open(EPOCH0).is_ok());
+        assert_eq!(
+            p.authorize_open_pq_tab(&WORKER, &args, 100, &NATIVE_SOL_MINT, &SETTLE, EPOCH0 + 1),
+            Err(expired.clone())
+        );
+        assert_eq!(pool_open(EPOCH0 + 1), Err(expired.clone()));
+
+        // Tick release: the last second of the final epoch is admitted, the next second is not.
+        let last_second = (EPOCH0 + 1) * CUSTODY_EPOCH_SECS - 1;
+        let mut engine = engine_with(p, ChannelLedger::default());
+        admit(&mut engine, req(1, 1, 10, 10), last_second).unwrap();
+        assert_eq!(
+            engine.prepare(req(2, 1, 20, 10), last_second + 1).unwrap_err(),
+            expired
+        );
+        assert_eq!(engine.ledger().last_tick, 1);
+
+        // A clock stepped back behind a ledger that has seen the expired epoch revives nothing.
+        let seen_late = ChannelLedger {
+            last_unix_s: last_second + 1,
+            ..ChannelLedger::default()
+        };
+        assert_eq!(
+            engine_with(p, seen_late).prepare(req(1, 1, 10, 10), T0).unwrap_err(),
+            expired
+        );
+
+        // Install is refused once expired, and a later owner-signed policy restores release.
+        let signed = SignedChannelPolicy::sign(p, &owner()).unwrap();
+        assert_eq!(signed.verify_for_install(last_second), Ok(()));
+        assert_eq!(signed.verify_for_install(last_second + 1), Err(expired));
+        let mut renewed = p;
+        renewed.policy_version = 2;
+        renewed.expiry_epoch = EPOCH0 + 1;
+        engine
+            .update_policy(SignedChannelPolicy::sign(renewed, &owner()).unwrap())
+            .unwrap();
+        admit(&mut engine, req(2, 1, 20, 10), last_second + 1).unwrap();
+    }
+
+    #[test]
+    fn a_policy_spends_only_in_its_own_settlement_domain() {
+        let program = [0xAB; 32];
+        let test_cluster = settle_dom(&program, &[0x01; 32]);
+        let mainnet = settle_dom(&program, &[0x02; 32]);
+        assert_ne!(test_cluster, mainnet);
+        assert_ne!(test_cluster, settle_dom(&[0xAC; 32], &[0x01; 32]));
+
+        let mut p = policy();
+        p.deposit_cap = 100_000;
+        p.settle_dom = test_cluster;
+        let args = open_args(p.pay_root);
+        assert_eq!(
+            p.authorize_open_pq_tab(&WORKER, &args, 100, &NATIVE_SOL_MINT, &test_cluster, EPOCH0),
+            Ok(100_000)
+        );
+        assert_eq!(
+            p.authorize_open_pq_tab(&WORKER, &args, 100, &NATIVE_SOL_MINT, &mainnet, EPOCH0),
+            Err(ChannelError::SettlementDomainMismatch)
+        );
+
+        // The owner signature covers the domain and the expiry.
+        let signed = SignedChannelPolicy::sign(p, &owner()).unwrap();
+        let mut retargeted = signed;
+        retargeted.policy.settle_dom = mainnet;
+        assert_eq!(retargeted.verify(), Err(ChannelError::InvalidOwnerSignature));
+        let mut extended = signed;
+        extended.policy.expiry_epoch -= 1;
+        assert_eq!(extended.verify(), Err(ChannelError::InvalidOwnerSignature));
+
+        // An installed tab cannot be moved to another deployment, even by its owner.
+        let mut engine = engine_with(p, ChannelLedger::default());
+        let mut moved = p;
+        moved.policy_version = 2;
+        moved.settle_dom = mainnet;
+        assert_eq!(
+            engine.update_policy(SignedChannelPolicy::sign(moved, &owner()).unwrap()),
+            Err(ChannelError::PolicyIdentityMismatch)
+        );
+        let mut unbound = p;
+        unbound.settle_dom = [0; 32];
+        assert_eq!(
+            unbound.validate(),
+            Err(ChannelError::InvalidPolicy("zero settle_dom"))
+        );
     }
 }

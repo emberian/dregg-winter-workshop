@@ -9,7 +9,7 @@ use keygate_broker::client::Client;
 use keygate_broker::solana_policy::passkey::testing::{SoftPasskey, SoftPqKey};
 use keygate_broker::solana_policy::{
     ChannelDelegationScope, ChannelError, ChannelPolicy, PasskeyCeilings, PasskeyError,
-    PasskeyProof, SignedChannelPolicy, TabTickRelease,
+    PasskeyProof, SignedChannelPolicy, TabTickRelease, NO_EXPIRY_EPOCH,
 };
 use keygate_broker::{Broker, BrokerOptions, Caller, ChannelVaultError, Listeners, PasskeyEnrollment};
 use keygate_core::config::Config;
@@ -28,7 +28,11 @@ const KEY_ID: [u8; 32] = [0x1D; 32];
 const KEY_ID_2: [u8; 32] = [0x2E; 32];
 const MAX_TICKS: u32 = 2_000;
 const UNIT_PRICE: u64 = 1;
-const EXPIRY_EPOCH: u64 = 10;
+/// A custody epoch far past the broker's clock.
+const EXPIRY_EPOCH: u64 = 1 << 40;
+const SETTLE: [u8; 32] = [0x5D; 32];
+/// Seeds of the Ed25519 owners this broker's configuration lets install tab policies.
+const OWNER_SEEDS: [[u8; 32]; 2] = [[0x31; 32], [0x88; 32]];
 const CEIL: PasskeyCeilings = PasskeyCeilings {
     deposit_cap: 1_000_000,
     max_fee_per_prompt: 100,
@@ -37,17 +41,26 @@ const CEIL: PasskeyCeilings = PasskeyCeilings {
 };
 
 fn config() -> Config {
-    Config::parse(
+    let owners: Vec<String> = OWNER_SEEDS
+        .iter()
+        .map(|seed| {
+            let key = Ed25519KeyPair::from_seed_unchecked(seed).unwrap();
+            format!("\"{}\"", hex::encode(key.public_key().as_ref()))
+        })
+        .collect();
+    Config::parse(&format!(
         r#"
 [broker]
 deployment = "development"
+channel_owner_pubkeys = [{}]
 
 [services.solana-rpc]
 origin = "http://127.0.0.1:8899"
 methods = ["POST"]
 buffered_paths = ["/"]
 "#,
-    )
+        owners.join(", ")
+    ))
     .unwrap()
 }
 
@@ -89,6 +102,7 @@ fn enrollment_scoped(
         channel_id,
         allowance_id: ALLOWANCE,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         key_id,
         agent_uid,
         epoch,
@@ -133,6 +147,7 @@ fn enrollment_zk(
         channel_id,
         allowance_id: ALLOWANCE,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         key_id,
         agent_uid,
         epoch,
@@ -471,6 +486,57 @@ fn zk_panzk_passkey_drgdel02_enrolls_unlinkable_channels_and_rejects_replay() {
     ));
 }
 
+/// The delegation's `expiry_epoch` is a custody epoch on the broker's clock: one that has
+/// already passed enrolls nothing, although both custody legs sign it.
+#[test]
+fn a_delegation_whose_expiry_epoch_has_passed_enrolls_nothing() {
+    let (_dir, state) = init();
+    let broker = open(&state);
+    let pk = SoftPasskey::generate();
+    broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
+    let lapsed = enrollment_scoped(&broker, &pk, CHANNEL, KEY_ID, 1, 12, 800_000, AGENT);
+    assert!(matches!(
+        broker.enroll_passkey_channel(lapsed, operator()),
+        Err(ChannelVaultError::Channel(ChannelError::PolicyExpired {
+            expiry_epoch: 12,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        broker.channel_status(&CHANNEL),
+        Err(ChannelVaultError::UnknownChannel(_))
+    ));
+    broker.enroll_passkey_channel(enrollment(&broker, &pk, 1, AGENT), operator()).unwrap();
+    let installed = broker.channel_status(&CHANNEL).unwrap().policy;
+    assert_eq!(installed.expiry_epoch, EXPIRY_EPOCH);
+    assert_eq!(installed.settle_dom, SETTLE);
+}
+
+/// A tab enrolled under a custody root is replaced only through enrollment. The operator's
+/// `set-policy` refuses its broker-derived owner key before it looks at the signature, so a
+/// forged Ed25519 signature under that published key would change nothing.
+#[test]
+fn the_operator_surface_cannot_replace_a_custody_root_tab() {
+    let (_dir, state) = init();
+    let broker = open(&state);
+    let pk = SoftPasskey::generate();
+    broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
+    broker.enroll_passkey_channel(enrollment(&broker, &pk, 1, AGENT), operator()).unwrap();
+    let mut raised = broker.channel_status(&CHANNEL).unwrap().policy;
+    raised.policy_version = 2;
+    raised.agent_uid = AGENT + 1;
+    let forged = SignedChannelPolicy {
+        policy: raised,
+        owner_signature: [0x5A; 64],
+    };
+    assert!(matches!(
+        broker.set_channel_policy(forged, operator()),
+        Err(ChannelVaultError::OwnerNotPinned)
+    ));
+    let after = broker.channel_status(&CHANNEL).unwrap().policy;
+    assert_eq!((after.policy_version, after.agent_uid), (1, AGENT));
+}
+
 #[test]
 fn a_passkey_cannot_take_over_a_channel_another_owner_installed() {
     let (_dir, state) = init();
@@ -480,13 +546,15 @@ fn a_passkey_cannot_take_over_a_channel_another_owner_installed() {
         channel_id: CHANNEL,
         allowance_id: ALLOWANCE,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         pay_root: broker
-            .tab_pay_root(&KEY_ID, &CHANNEL, &CHAIN_ID, MAX_TICKS)
+            .tab_pay_root(&KEY_ID, &CHANNEL, &CHAIN_ID, &SETTLE, MAX_TICKS)
             .unwrap(),
         key_id: KEY_ID,
         owner_pubkey: owner.public_key().as_ref().try_into().unwrap(),
         broker_pubkey: broker.channel_public_key(&KEY_ID).unwrap(),
         policy_version: 1,
+        expiry_epoch: NO_EXPIRY_EPOCH,
         max_ticks: MAX_TICKS,
         unit_price: UNIT_PRICE,
         deposit_cap: 1_000,
@@ -557,6 +625,7 @@ async fn pin_and_enroll_zk_drgdel02_over_the_socket_then_the_agent_signs() {
         channel_id: e_zk.channel_id,
         allowance_id: e_zk.allowance_id,
         chain_id: e_zk.chain_id,
+        settle_dom: e_zk.settle_dom,
         key_id: e_zk.key_id,
         agent_uid: e_zk.agent_uid,
         epoch: e_zk.epoch,
@@ -712,6 +781,7 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         pool_id: pool_id_a,
         channel_id: CHANNEL,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         key_id: KEY_ID,
         agent_uid: AGENT,
         epoch: 1,
@@ -802,6 +872,7 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         pool_id: pool_id_a,
         channel_id: CHANNEL_2,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
         epoch: 1,
@@ -835,6 +906,7 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         pool_id: pool_id_a,
         channel_id: CHANNEL_2,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
         epoch: 1,
@@ -870,6 +942,7 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         pool_id: pool_id_b,
         channel_id: CHANNEL_2,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
         epoch: 1,
@@ -907,6 +980,7 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         pool_id: pool_id_a,
         channel_id: CHANNEL,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         key_id: KEY_ID,
         agent_uid: AGENT,
         epoch: 2,
@@ -1031,6 +1105,7 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         pool_id: pool_id_a,
         channel_id: channel_3,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
         epoch: 1,
@@ -1147,6 +1222,7 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         pool_id: pool_id_a,
         channel_id: CHANNEL,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         key_id: KEY_ID,
         agent_uid: AGENT,
         epoch: 1,
@@ -1188,6 +1264,7 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         pool_id: pool_id_a,
         channel_id: CHANNEL_2,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
         epoch: 1,
@@ -1235,13 +1312,15 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         channel_id: CHANNEL,
         allowance_id: ALLOWANCE,
         chain_id: CHAIN_ID,
+        settle_dom: SETTLE,
         pay_root: broker3
-            .tab_pay_root(&KEY_ID, &CHANNEL, &CHAIN_ID, MAX_TICKS)
+            .tab_pay_root(&KEY_ID, &CHANNEL, &CHAIN_ID, &SETTLE, MAX_TICKS)
             .unwrap(),
         key_id: KEY_ID,
         owner_pubkey: owner_kp.public_key().as_ref().try_into().unwrap(),
         broker_pubkey: broker3.channel_public_key(&KEY_ID).unwrap(),
         policy_version: 1,
+        expiry_epoch: NO_EXPIRY_EPOCH,
         max_ticks: MAX_TICKS,
         unit_price: UNIT_PRICE,
         deposit_cap: 800_000,

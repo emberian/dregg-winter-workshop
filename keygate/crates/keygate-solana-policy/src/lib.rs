@@ -27,10 +27,11 @@ pub mod policy;
 pub mod schema;
 
 pub use channel::{
-    pool_tab_nonce, tab_chain_id, ChannelError, ChannelLedger, ChannelPolicy, ChannelPolicyEngine,
+    custody_epoch, pool_tab_nonce, settle_dom, tab_chain_id, ChannelError, ChannelLedger, ChannelPolicy, ChannelPolicyEngine,
     OpenPqTabArgs, PoolTabTerms, PreparedTabRelease, SignedChannelPolicy, TabEscrow,
     TabEscrowError, TabTickFrame, TabTickRelease, TabTickVerifier, TabTickVoucher, TabVoucherError,
-    CHAIN_ID_DOMAIN, CHANNEL_POLICY_LEN, CHANNEL_POLICY_SIGN_DOMAIN, MAX_ALLOWANCE_TICKS,
+    CHAIN_ID_DOMAIN, CHANNEL_POLICY_LEN, CHANNEL_POLICY_SIGN_DOMAIN, CUSTODY_EPOCH_SECS,
+    MAX_ALLOWANCE_TICKS, NO_EXPIRY_EPOCH, SETTLE_DOM_DOMAIN,
     MAX_CLAIM_STEP_TICKS, MAX_TAB_ACTION_DCBOR_BYTES, MAX_TICK_STEP, MAX_WINDOW_ENTRIES,
     MAX_WINDOW_SECS, MIN_CLAIM_GRACE_SLOTS, POOL_NONCE_DOMAIN, PQ_TAB_DISC,
     SIGNED_CHANNEL_POLICY_LEN, TAB_TICK_WIRE_BYTES, TAB_TICK_WIRE_MAGIC, TAB_VOUCHER_WIRE_BYTES,

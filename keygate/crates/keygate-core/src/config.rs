@@ -75,6 +75,11 @@ pub struct BrokerCfg {
     /// in a `separated` deployment; in `development` an empty list means
     /// the owner of the state directory.
     pub operator_uids: Vec<u32>,
+    /// Ed25519 public keys (64 hex digits each) of the owners whose signed `DRGTAB01` tab
+    /// policies an operator may install with `channel set-policy`. Empty refuses every such
+    /// install: a policy names its own signer, so the socket alone must not decide who an
+    /// owner is. Tabs enrolled under a pinned custody root do not use this list.
+    pub channel_owner_pubkeys: Vec<String>,
     /// Maximum accepted connections per transport.
     pub max_connections: usize,
     /// How long unused reservations remain Live.
@@ -103,6 +108,29 @@ pub struct BrokerCfg {
     pub shutdown_grace_ms: u64,
 }
 
+impl BrokerCfg {
+    /// `channel_owner_pubkeys`, decoded.
+    pub fn channel_owners(&self) -> Result<Vec<[u8; 32]>, ConfigError> {
+        self.channel_owner_pubkeys
+            .iter()
+            .map(|text| {
+                let mut key = [0u8; 32];
+                hex::decode_to_slice(text, &mut key).map_err(|_| {
+                    ConfigError::Broker(format!(
+                        "channel_owner_pubkeys entry {text:?} is not 64 hex digits"
+                    ))
+                })?;
+                if key == [0u8; 32] {
+                    return Err(ConfigError::Broker(
+                        "channel_owner_pubkeys lists the all-zero key".to_owned(),
+                    ));
+                }
+                Ok(key)
+            })
+            .collect()
+    }
+}
+
 impl Default for BrokerCfg {
     fn default() -> Self {
         BrokerCfg {
@@ -115,6 +143,7 @@ impl Default for BrokerCfg {
             socket_mode: 0o600,
             http_listen: None,
             operator_uids: Vec::new(),
+            channel_owner_pubkeys: Vec::new(),
             max_connections: 256,
             live_ttl_s: 120,
             retention_s: 900,
@@ -561,6 +590,7 @@ impl Config {
                     .to_owned(),
             ));
         }
+        broker.channel_owners()?;
         if broker.retention_s == 0
             || broker.live_ttl_s == 0
             || broker.compact_every == 0
