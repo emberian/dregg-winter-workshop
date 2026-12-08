@@ -207,6 +207,33 @@ theorem disjoint_turns_commute {σ : Type} {P Q : Nat → Prop} {f g : World σ 
     · exact hg.local_ w (f w) (fun j hj => (hf.frame w j (fun hp => hdisj j hp hj)).symm) k hq
     · rw [hg.frame w k hq, hg.frame (f w) k hq, hf.frame w k hp]
 
+/-- A turn reads `R` and writes `W`: outside `W` nothing changes, and what it leaves in `W`
+depends only on what was in `R`. A key the turn may leave as it was or overwrite is in both. -/
+structure ConfinedRW {σ : Type} (R W : Nat → Prop) (f : World σ → World σ) : Prop where
+  frame : ∀ w k, ¬ W k → f w k = w k
+  local_ : ∀ w w', (∀ k, R k → w k = w' k) → ∀ k, W k → f w k = f w' k
+
+/-- A turn confined to `P` reads and writes within `P`. -/
+theorem Confined.toRW {σ : Type} {P : Nat → Prop} {f : World σ → World σ} (h : Confined P f) :
+    ConfinedRW P P f :=
+  ⟨h.frame, h.local_⟩
+
+/-- **Turns commute when neither writes what the other reads or writes
+(`rw_disjoint_turns_commute`).** Two turns that only read a key in common need no order between
+them. -/
+theorem rw_disjoint_turns_commute {σ : Type} {R₁ W₁ R₂ W₂ : Nat → Prop}
+    {f g : World σ → World σ} (hf : ConfinedRW R₁ W₁ f) (hg : ConfinedRW R₂ W₂ g)
+    (h₁ : ∀ k, W₁ k → ¬ R₂ k ∧ ¬ W₂ k) (h₂ : ∀ k, W₂ k → ¬ R₁ k ∧ ¬ W₁ k) (w : World σ) :
+    f (g w) = g (f w) := by
+  funext k
+  by_cases hw₁ : W₁ k
+  · rw [hg.frame (f w) k (h₁ k hw₁).2]
+    exact hf.local_ (g w) w (fun j hj => hg.frame w j (fun hq => (h₂ j hq).1 hj)) k hw₁
+  · rw [hf.frame (g w) k hw₁]
+    by_cases hw₂ : W₂ k
+    · exact hg.local_ w (f w) (fun j hj => (hf.frame w j (fun hp => (h₁ j hp).1 hj)).symm) k hw₂
+    · rw [hg.frame w k hw₂, hg.frame (f w) k hw₂, hf.frame w k hw₁]
+
 /-- Events in the life of a bilateral channel (a `Tab` stream or a bonded leg set). -/
 inductive ChannelEvent where
   | anchor

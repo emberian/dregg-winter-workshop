@@ -30,6 +30,12 @@ as an equation between functions of the old expiry (`rollLwwFn_pure`); and `revo
 `word_or` (`revokeUnfold_pure`). The teeth show that the DAGs synthesised for
 `word_or x0 x1 = x0` and `x0 = x1` are rejected, and that an accepted DAG with one step altered
 is rejected.
+
+`importStrict` is the importer of exported laws: it accepts a DAG only when its axiom table is
+empty (`importStrict_rejects_axioms`), and what it accepts is true in every standard model
+(`importStrict_sound`). The gate is needed: `checkDag` implements the `axiom` rule, and
+`admitByAxiom` is a DAG it accepts that exports `x0 = x1` from a one-row axiom table
+(`axiomVar_exported`, `axiomVar_stmt`); `importStrict` refuses it (`axiomVar_strict_rejected`).
 -/
 
 namespace PanZk.Bushel.HolDerivExport
@@ -1049,6 +1055,75 @@ theorem rollLww_wrong_memo_rejected :
     checkDag (tamper (proveBushelEqDag rollLwwLaw).dag 0 (fun s => { s with o1 := s.o1 + 1 })) =
       false := by decide +kernel
 
+/-! ## The strict importer -/
+
+/-- The importer of exported laws: the DAG carries no axiom, is accepted, and one of its steps
+is the public sequent. -/
+def importStrict (D : Dag) (hyps concl : Nat) : Bool := D.axs.isEmpty && exports D hyps concl
+
+/-- **A DAG that carries an axiom is refused**, whatever its steps and whatever it exports. -/
+theorem importStrict_rejects_axioms (D : Dag) (hyps concl : Nat) (h : D.axs ≠ []) :
+    importStrict D hyps concl = false := by
+  cases hax : D.axs with
+  | nil => exact absurd hax h
+  | cons a as => simp [importStrict, hax]
+
+theorem importStrict_parts {D : Dag} {hyps concl : Nat} (h : importStrict D hyps concl = true) :
+    D.axs = [] ∧ exports D hyps concl = true := by
+  simp only [importStrict, Bool.and_eq_true, List.isEmpty_iff] at h
+  exact h
+
+/-- **What the strict importer accepts is true in every standard model**, under no assumption
+about any constant. -/
+theorem importStrict_sound {D : Dag} {hyps concl : Nat} (h : importStrict D hyps concl = true)
+    (M : Model) : SeqTrue M (decL D.w.ar D.w.tb hyps) (decTm D.w.ar D.w.tb concl) :=
+  zkHolDag_exports_true_pure (importStrict_parts h).2 (importStrict_parts h).1 M
+
+/-- Every certified law passes the strict importer. -/
+theorem certifies_importStrict {law : BushelLaw} {t : Tm} (h : certifies law t = true) :
+    importStrict (proveBushelEqDag law).dag (proveBushelEqDag law).hyps
+      (proveBushelEqDag law).concl = true := by
+  simp [importStrict, proveBushelEqDag_axs, (certifies_parts h).1]
+
+/-- The statement of `law` admitted by the `axiom` rule: the axiom table is the claimed sequent,
+and the one step cites it. Nothing is derived. -/
+def admitByAxiom (law : BushelLaw) : Synth :=
+  let r := (do
+    let hl ← internL []
+    let c ← annotate law.stmt
+    let m ← subM [] 0 []
+    let _ ← addStep ⟨R_AXIOM, 0, 0, 0, hl, c.h, m, 0, 0, 0⟩
+    pure (hl, c.h) : M (Nat × Nat)) St.init
+  ⟨⟨⟨List.zipWith toNode r.2.rows.reverse r.2.rngs.reverse, ⟨r.2.names.reverse, []⟩,
+      r.2.memo.reverse, [], []⟩, [(r.1.1, r.1.2)], r.2.steps.reverse⟩, r.1.1, r.1.2⟩
+
+/-- **The plain checker admits a false law by axiom.** The DAG that states `x0 = x1` as an axiom
+is accepted and exports it. -/
+theorem axiomVar_exported :
+    exports (admitByAxiom badVarLaw).dag (admitByAxiom badVarLaw).hyps
+      (admitByAxiom badVarLaw).concl = true := by decide +kernel
+
+theorem axiomVar_hyps :
+    viewAt (admitByAxiom badVarLaw).dag.w.ar (admitByAxiom badVarLaw).hyps = .hnil := by
+  decide +kernel
+
+/-- The sequent it exports is `x0 = x1`, with no hypotheses. -/
+theorem axiomVar_stmt :
+    denTm (admitByAxiom badVarLaw).dag.w.ar (admitByAxiom badVarLaw).dag.w.tb badVarLaw.stmt
+      (admitByAxiom badVarLaw).concl = true := by decide +kernel
+
+/-- **The strict importer refuses it**, and the DAG that admits any law by axiom. -/
+theorem admitByAxiom_strict_rejected (law : BushelLaw) (hyps concl : Nat) :
+    importStrict (admitByAxiom law).dag hyps concl = false :=
+  importStrict_rejects_axioms _ _ _ (by simp [admitByAxiom])
+
+theorem axiomVar_strict_rejected :
+    importStrict (admitByAxiom badVarLaw).dag (admitByAxiom badVarLaw).hyps
+      (admitByAxiom badVarLaw).concl = false :=
+  admitByAxiom_strict_rejected badVarLaw _ _
+
+#print axioms importStrict_sound
+#print axioms axiomVar_exported
 #print axioms weqComm_pure
 #print axioms rollLww_pure
 #print axioms rollLwwFn_pure

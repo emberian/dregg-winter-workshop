@@ -31,14 +31,14 @@
 //!
 //! # Session keys from one passkey tap
 //!
-//! The same module holds the strict monotonic channel signer, the rollback-latched `DRGSNAP1`
-//! snapshot vault and the `DRGDEL02` bundle packer of [`chan`], reached through [`chan_new`],
-//! [`chan_challenge`], [`delegation_challenge_for`], [`session_open`], [`session_restore`],
-//! [`session_restore_anchored`], [`chan_sign_state`], [`chan_sign_tracked`], [`chan_sign_loop`],
-//! [`chan_verify`], [`kv_prefix_tag`], [`snapshot_seal`], [`snapshot_open`],
-//! [`snapshot_latch_anchor`], [`vault_seal`], [`vault_open`], [`chan_clear`],
-//! [`delegation_bundle_pack`] and [`delegation_bundle_verify`]. Every channel signing entrypoint
-//! enforces the strict monotonic `(channel_id, seq, cum_fee)` policy; no stateless bypass exists.
+//! The same module holds the strict monotonic `DRGTAB01` (`dregg-tab`) PayWord tick emitter, the
+//! rollback-latched `DRGSNAP1` snapshot vault and the `DRGDEL02` bundle packer of [`chan`], reached
+//! through [`chan_new`], [`chan_challenge`], [`delegation_challenge_for`], [`session_open`],
+//! [`session_restore`], [`session_restore_anchored`], [`tab_init`], [`tab_emit_tick`],
+//! [`tab_emit_loop`], [`tab_verify_voucher`], [`kv_prefix_tag`], [`snapshot_seal`],
+//! [`snapshot_open`], [`snapshot_latch_anchor`], [`vault_seal`], [`vault_open`], [`chan_clear`],
+//! [`delegation_bundle_pack`] and [`delegation_bundle_verify`]. Every PayWord tick entrypoint
+//! enforces the strict monotonic `(tab_id, tick)` policy; no stateless bypass exists.
 #![deny(warnings)]
 
 pub mod chan;
@@ -48,8 +48,8 @@ use std::sync::Mutex;
 
 use dsig_realcrypto::sha256::sha256;
 use panzk_passkey::delegation::{
-    ChannelDelegationScope, ChannelVoucherPayload, DEFAULT_STATEMENT_BASE, DelegationBundle,
-    PoolDelegationBundle, STATE_MESSAGE_LEN, SignedChannelVoucher, channel_key_commitment,
+    ChannelDelegationScope, DEFAULT_STATEMENT_BASE, DelegationBundle, PoolDelegationBundle,
+    TAB_VOUCHER_BINDING_LEN, TabVoucherBinding, channel_key_commitment,
 };
 use panzk_passkey::statement::{Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, COSE_Y, Statement};
 use panzk_passkey::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
@@ -636,77 +636,80 @@ pub unsafe extern "C" fn session_restore_anchored(ptr: *const u8, len: usize) ->
     })
 }
 
-fn sign_channel_state_in_session(s: &mut chan::Session, req: &[u8]) -> Result<(i32, Vec<u8>), String> {
-    let mut f = Fields(req);
-    let channel = f.array::<32>("channel")?;
-    let seq = le64(f.next()?, "seq")?;
-    let cum_fee = le64(f.next()?, "cum_fee")?;
-    let root = f.array::<32>("mmr_root")?;
-    let leaf = f.array::<32>("receipt_leaf")?;
-    f.finish()?;
-    match s.sign_tracked_state(&channel, seq, cum_fee, &root, &leaf) {
-        Ok((msg, sig)) => {
-            let mut out = msg.to_vec();
-            out.extend_from_slice(&sig);
-            Ok((0, out))
-        }
-        Err(why) => Ok((1, why.into_bytes())),
-    }
-}
-
-/// Monotonic `DRGCHN/STATE/v1` signer (`channel (32)`, `seq (8, LE)`, `cum_fee (8, LE)`,
-/// `mmr_root (32)`, `receipt_leaf (32)`): enforces the exact same strict monotonic
-/// `(channel_id, seq, cum_fee)` and recovery-latch policy as [`chan_sign_tracked`]. Answers `0`
-/// with `msg (127) || sig (64)` or `1` with a UTF-8 rejection reason.
+/// Initialize a `DRGTAB01` (`dregg-tab`) PayWord tab inside the active session and return its
+/// deterministic `32`-byte `pay_root = H^{max_ticks}(pay_seed)`.
+/// Fields: `tab_id (32)`, `allowance_id (32)`, `chain_id (32)`, `max_ticks (4, LE)`,
+/// `unit_price (8, LE)`. Answers `0` with `pay_root (32)` or `1` with a UTF-8 rejection reason.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chan_sign_state(ptr: *const u8, len: usize) -> i32 {
-    // SAFETY: forwarded from this function's contract.
-    let req = unsafe { request(ptr, len) };
-    run(|| session::<()>(|s| sign_channel_state_in_session(s, req)))
-}
-
-/// Monotonic checkpoint-tracked `DRGCHN/STATE/v1` signer.
-/// `channel (32)`, `seq (8, LE)`, `cum_fee (8, LE)`, `mmr_root (32)`, `receipt_leaf (32)`: answers
-/// `0` with `msg (127) || sig (64)` and advances the session checkpoint, or `1` with a UTF-8 reason
-/// when `channel` is zero, `seq` is `0`, the recovery latch is armed, or `seq`/`cum_fee` regress
-/// against the checkpoint held for `channel`.
-///
-/// # Safety
-/// `ptr..ptr + len` must be readable linear memory.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chan_sign_tracked(ptr: *const u8, len: usize) -> i32 {
-    // SAFETY: forwarded from this function's contract.
-    let req = unsafe { request(ptr, len) };
-    run(|| session::<()>(|s| sign_channel_state_in_session(s, req)))
-}
-
-/// Monotonic batch `DRGCHN/STATE/v1` signer (`channel (32)`, `count (4, LE)`): signs `count`
-/// consecutive states (`seq = 1..=count`, `cum_fee = seq`) strictly through
-/// [`chan::Session::sign_tracked_state`] and answers the last `64`-byte signature, or `1` when
-/// `count == 0`, the recovery latch is armed, or `channel` has already signed `seq >= 1`.
-///
-/// # Safety
-/// `ptr..ptr + len` must be readable linear memory.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chan_sign_loop(ptr: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn tab_init(ptr: *const u8, len: usize) -> i32 {
     // SAFETY: forwarded from this function's contract.
     let req = unsafe { request(ptr, len) };
     run(|| {
         let mut f = Fields(req);
-        let channel = f.array::<32>("channel")?;
+        let tab_id = f.array::<32>("tab_id")?;
+        let allowance_id = f.array::<32>("allowance_id")?;
+        let chain_id = f.array::<32>("chain_id")?;
+        let max_ticks = le32(f.next()?, "max_ticks")?;
+        let unit_price = le64(f.next()?, "unit_price")?;
+        f.finish()?;
+        session::<()>(|s| match s.init_tab(tab_id, allowance_id, chain_id, max_ticks, unit_price) {
+            Ok(pay_root) => Ok((0, pay_root.to_vec())),
+            Err(why) => Ok((1, why.into_bytes())),
+        })
+    })
+}
+
+/// Monotonic checkpoint-tracked `DRGTAB01` (`DTIK0001`) PayWord tick emitter.
+/// Fields: `tab_id (32)`, `tick (4, LE)`: answers `0` with the canonical `108`-byte `DTIK0001`
+/// [`chan::TabTickFrame`] wire bytes and advances the session checkpoint, or `1` with a UTF-8
+/// rejection reason when `tab_id` is zero/uninitialized, `tick` is `0` or `> max_ticks`, the
+/// recovery latch is armed, or `tick` regresses against the checkpoint held for `tab_id`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tab_emit_tick(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let tab_id = f.array::<32>("tab_id")?;
+        let tick = le32(f.next()?, "tick")?;
+        f.finish()?;
+        session::<()>(|s| match s.emit_tab_tick(&tab_id, tick) {
+            Ok(frame) => Ok((0, frame.to_wire_bytes().to_vec())),
+            Err(why) => Ok((1, why.into_bytes())),
+        })
+    })
+}
+
+/// Monotonic batch `DRGTAB01` (`DTIK0001`) tick emitter (`tab_id (32)`, `count (4, LE)`): emits
+/// `count` consecutive ticks (`1..=count`) strictly through [`chan::Session::emit_tab_tick`] and
+/// answers the last `108`-byte `DTIK0001` frame, or `1` when `count == 0`, the recovery latch is
+/// armed, or `tab_id` has already emitted `tick >= 1`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tab_emit_loop(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let tab_id = f.array::<32>("tab_id")?;
         let count = le32(f.next()?, "count")?;
         f.finish()?;
         session::<()>(|s| {
             if count == 0 {
-                return Ok((1, b"DRGCHN01 sign loop count must be >= 1".to_vec()));
+                return Ok((1, b"DRGTAB01 emit loop count must be >= 1".to_vec()));
             }
-            let mut last = [0u8; 64];
-            for seq in 1..=u64::from(count) {
-                match s.sign_tracked_state(&channel, seq, seq, &[0; 32], &[0; 32]) {
-                    Ok((_, sig)) => last = sig,
+            let mut last = [0u8; chan::TAB_TICK_WIRE_BYTES];
+            for tick in 1..=count {
+                match s.emit_tab_tick(&tab_id, tick) {
+                    Ok(frame) => last = frame.to_wire_bytes(),
                     Err(why) => return Ok((1, why.into_bytes())),
                 }
             }
@@ -715,24 +718,26 @@ pub unsafe extern "C" fn chan_sign_loop(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// `pk (32)`, `message`, `signature (64)`: `0` when the `DRGCHN/STATE/v1` signature verifies, else `1`.
+/// `chain_id (32)`, `pay_root (32)`, `max_ticks (4, LE)`, `wire (108 B DTIK0001 or DVCH0001)`:
+/// answers `0` when the `dregg-tab` PayWord preimage satisfies `H^{tick}(preimage) == pay_root`,
+/// else `1` with a UTF-8 rejection reason.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chan_verify(ptr: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn tab_verify_voucher(ptr: *const u8, len: usize) -> i32 {
     // SAFETY: forwarded from this function's contract.
     let req = unsafe { request(ptr, len) };
     run(|| {
         let mut f = Fields(req);
-        let pk = f.array::<32>("pk")?;
-        let msg = f.next()?;
-        let sig = f.array::<64>("signature")?;
+        let chain_id = f.array::<32>("chain_id")?;
+        let pay_root = f.array::<32>("pay_root")?;
+        let max_ticks = le32(f.next()?, "max_ticks")?;
+        let wire = f.next()?;
         f.finish()?;
-        Ok(if chan::verify_state(&pk, msg, &sig) {
-            (0, Vec::new())
-        } else {
-            (1, b"bad DRGCHN/STATE/v1 voucher or signature".to_vec())
+        Ok(match chan::verify_tab_voucher(&chain_id, &pay_root, max_ticks, wire) {
+            Ok(_) => (0, Vec::new()),
+            Err(why) => (1, why.into_bytes()),
         })
     })
 }
@@ -952,11 +957,11 @@ pub unsafe extern "C" fn chan_clear(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// Pack a canonical unlinkable channel-scoped `DRGDEL02` [`DelegationBundle`] ready for
+/// Pack a canonical unlinkable tab-scoped `DRGDEL02` [`DelegationBundle`] ready for
 /// `dreggference-node` / `keygate`.
 /// `tier (1)`, `rp_id`, `origin`, `key_commitment (32)`, `policy (1)`, `stored_sign_count (4, LE)`,
 /// `cdj_len (4, LE)`, `pk_chan (32)`, `epoch (8, LE)`, `channel_id (32)`, `spend_cap (8, LE)`,
-/// `expiry_epoch (8, LE)`, `proof`, `voucher_msg (127 or empty)`, `voucher_sig (64 or empty)`.
+/// `expiry_epoch (8, LE)`, `proof`, `tab_voucher_binding (184 B DVCH0001 binding or empty)`.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -983,8 +988,7 @@ pub fn pack_delegation_bundle(req: &[u8]) -> Result<Vec<u8>, String> {
     let spend_cap = le64(f.next()?, "spend_cap")?;
     let expiry_epoch = le64(f.next()?, "expiry_epoch")?;
     let proof_bytes = f.next()?;
-    let voucher_msg = f.next()?;
-    let voucher_sig = f.next()?;
+    let voucher_bytes = f.next()?;
     f.finish()?;
     let scope = ChannelDelegationScope { channel_id, spend_cap, expiry_epoch };
     scope.validate(epoch).map_err(|e| format!("{e:?}"))?;
@@ -992,17 +996,17 @@ pub fn pack_delegation_bundle(req: &[u8]) -> Result<Vec<u8>, String> {
     if proof.profile != profile {
         return Err("bundle tier does not match ZkSpinePasskeyProof profile".into());
     }
-    let voucher = if voucher_msg.is_empty() && voucher_sig.is_empty() {
+    let voucher = if voucher_bytes.is_empty() {
         None
     } else {
-        if voucher_msg.len() != STATE_MESSAGE_LEN || voucher_sig.len() != 64 {
-            return Err("voucher requires a 127 B message and 64 B signature".into());
+        if voucher_bytes.len() != TAB_VOUCHER_BINDING_LEN {
+            return Err("tab voucher binding must be 184 bytes".into());
         }
-        let payload = ChannelVoucherPayload::decode(voucher_msg)
-            .ok_or_else(|| "voucher message does not begin with DRGCHN/STATE/v1".to_string())?;
-        scope.admits_voucher(&payload).map_err(|e| format!("{e:?}"))?;
-        let signature: [u8; 64] = voucher_sig.try_into().unwrap();
-        Some(SignedChannelVoucher { payload, signature })
+        let binding = TabVoucherBinding::decode(voucher_bytes)
+            .ok_or_else(|| "invalid 184 B DVCH0001 DRGTAB01 voucher binding".to_string())?;
+        scope.admits_tab_voucher(&binding).map_err(|e| format!("{e:?}"))?;
+        binding.verify_payword().map_err(|e| format!("{e:?}"))?;
+        Some(binding)
     };
     let bundle = DelegationBundle {
         profile,
@@ -1024,11 +1028,11 @@ pub fn pack_delegation_bundle(req: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Verify a serialized `DRGDEL02` [`DelegationBundle`] (recomputing the
 /// `DRGCHN/PASSKEY-DELEGATE/v2` challenge from `(pk_chan, epoch, scope)`, checking the ZK passkey
-/// proof, and checking any attached `DRGCHN01` voucher against `scope` and `pk_chan` under strict
-/// RFC 8032 verification).
+/// proof, and checking any attached `184 B` `DVCH0001` `DRGTAB01` [`TabVoucherBinding`] against
+/// `scope` and `dregg-tab`).
 /// `bundle`: answers `0` with packed fields `tier (1)`, `rp_id`, `origin`, `key_commitment (32)`,
 /// `pk_chan (32)`, `epoch (8, LE)`, `channel_id (32)`, `spend_cap (8, LE)`,
-/// `expiry_epoch (8, LE)`, `challenge (32)`, `voucher (112 or empty)`, or `1` with a UTF-8
+/// `expiry_epoch (8, LE)`, `challenge (32)`, `voucher (184 B or empty)`, or `1` with a UTF-8
 /// rejection reason.
 ///
 /// # Safety
@@ -1058,21 +1062,14 @@ pub fn verify_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, String>, S
     if bundle.cdj_len == 0 || bundle.cdj_len > panzk_passkey::glue_gen::MAX_CDJ_LEN {
         return Ok(Err("bundle cdj_len out of supported bounds".into()));
     }
-    match bundle.verify_with(chan::verify_state) {
+    match bundle.verify() {
         Ok(voucher_opt) => {
             let ptag = [bundle.profile.tag()];
             let epoch_b = bundle.epoch.to_le_bytes();
             let spend_b = bundle.scope.spend_cap.to_le_bytes();
             let exp_b = bundle.scope.expiry_epoch.to_le_bytes();
             let chal = chan::delegation_challenge(&bundle.pk_chan, bundle.epoch, &bundle.scope);
-            let mut vp_b = Vec::new();
-            if let Some(vp) = voucher_opt {
-                vp_b.extend_from_slice(&vp.channel);
-                vp_b.extend_from_slice(&vp.seq.to_le_bytes());
-                vp_b.extend_from_slice(&vp.cum_fee.to_le_bytes());
-                vp_b.extend_from_slice(&vp.mmr_root);
-                vp_b.extend_from_slice(&vp.receipt_leaf);
-            }
+            let vp_b = voucher_opt.map(|vb| vb.encode().to_vec()).unwrap_or_default();
             Ok(Ok(pack_fields(&[
                 &ptag,
                 &bundle.rp_id,
@@ -1446,7 +1443,7 @@ pub fn commit_snap2_attempt_req(
 /// Fields: `expected_depth (1)`, `expected_pool_id (32)`, `bundle`.
 /// Answers `0` with packed fields `tier (1)`, `rp_id`, `origin`, `depth (1)`, `pool_id (32)`,
 /// `pool_root (32)`, `channel_pda (32)`, `ticket_nonce (32)`, `chan_nym (32)`, `nullifier (32)`,
-/// `pk_chan (32)`, `epoch (8, LE)`, `spend_cap (8, LE)`, `expiry_epoch (8, LE)`, `voucher (112 or empty)`,
+/// `pk_chan (32)`, `epoch (8, LE)`, `spend_cap (8, LE)`, `expiry_epoch (8, LE)`, `voucher (184 or empty)`,
 /// or `1` with a UTF-8 rejection reason.
 ///
 /// # Safety
@@ -1479,21 +1476,14 @@ pub fn verify_pool_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, Strin
     if bundle.cdj_len == 0 || bundle.cdj_len > panzk_passkey::glue_gen::MAX_CDJ_LEN {
         return Ok(Err("pool bundle cdj_len out of supported bounds".into()));
     }
-    match bundle.verify_with(expected_depth, &expected_pool_id, chan::verify_state) {
+    match bundle.verify(expected_depth, &expected_pool_id) {
         Ok(voucher_opt) => {
             let ptag = [bundle.profile.tag()];
             let depth_b = [bundle.pool.depth as u8];
             let epoch_b = bundle.epoch.to_le_bytes();
             let spend_b = bundle.scope.spend_cap.to_le_bytes();
             let exp_b = bundle.scope.expiry_epoch.to_le_bytes();
-            let mut vp_b = Vec::new();
-            if let Some(vp) = voucher_opt {
-                vp_b.extend_from_slice(&vp.channel);
-                vp_b.extend_from_slice(&vp.seq.to_le_bytes());
-                vp_b.extend_from_slice(&vp.cum_fee.to_le_bytes());
-                vp_b.extend_from_slice(&vp.mmr_root);
-                vp_b.extend_from_slice(&vp.receipt_leaf);
-            }
+            let vp_b = voucher_opt.map(|vb| vb.encode().to_vec()).unwrap_or_default();
             Ok(Ok(pack_fields(&[
                 &ptag,
                 &bundle.rp_id,
@@ -1510,6 +1500,7 @@ pub fn verify_pool_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, Strin
                 &spend_b,
                 &exp_b,
                 &vp_b,
+                &bundle.pool.pq_key_id,
             ])))
         }
         Err(e) => Ok(Err(format!("{e:?}"))),

@@ -30,6 +30,9 @@ pub const POOL_REDELEGATE_NONCE_DOMAIN: &[u8] = b"DRGDEL02/REDELEGATE/v1";
 
 /// BLAKE3 `KEYED_HASH` (`flags = 0x1b`) domain tag for `pk_hash`.
 pub const POOL_DOM_PKHASH: &[u8] = b"DRGDEL02/DOM/PKHASH/v1";
+/// BLAKE3 `KEYED_HASH` (`flags = 0x1b`) domain tag binding the per-deposit post-quantum `Baggy`
+/// verifying-key identity `pq_key_id` to `pk_hash` before mixing `nk`.
+pub const POOL_DOM_PQBIND: &[u8] = b"DRGDEL02/DOM/PQBIND/v1";
 /// BLAKE3 `KEYED_HASH` (`flags = 0x1b`) domain tag for `id_leaf`.
 pub const POOL_DOM_IDLEAF: &[u8] = b"DRGDEL02/DOM/IDLEAF/v1";
 /// BLAKE3 `KEYED_HASH` (`flags = 0x1b`) domain tag for `chan_nym`.
@@ -44,16 +47,19 @@ pub const BLAKE3_UNKEYED_ROOT_FLAGS: u32 = CHUNK_START | CHUNK_END | ROOT;
 /// `chan_nym`, and `nullifier` (zero extra ARX rows in-circuit).
 pub const BLAKE3_KEYED_ROOT_FLAGS: u32 = CHUNK_START | CHUNK_END | ROOT | KEYED_HASH;
 
-/// Public anonymous-pool statement extension for known-key-unlinkable `DRGDEL02` proofs.
+/// Public anonymous-pool statement extension for known-key-unlinkable conjunctive-PQ `DRGDEL02` proofs.
 ///
 /// Replaces the static `SHA-256(COSE_Key || blind)` commitment with a `D`-level `sol_blake3`-exact
 /// Merkle membership proof over domain-separated `KEYED_HASH` (`flags = 0x1b`) primitives:
 /// * `pk_hash = BLAKE3_KEYED(K_PKHASH, qx || qy)`,
-/// * `id_leaf = BLAKE3_KEYED(K_IDLEAF, pk_hash || nk)`,
+/// * `leaf_key = BLAKE3(POOL_DOM_PQBIND || pq_key_id)`,
+/// * `id_leaf = BLAKE3_KEYED(leaf_key, pk_hash || nk)`,
 /// * `chan_nym = BLAKE3_KEYED(K_CHANYM, nk || channel_pda)`,
 /// * `nullifier = BLAKE3_KEYED(K_NULLIF, nk || ticket_nonce)`,
 ///
-/// Bound to `pool_id` and `depth`.
+/// Bound to `pool_id`, `depth`, and non-zero per-deposit post-quantum `Baggy` key identity
+/// `pq_key_id` (enforcing conjunctive `P-256 + Baggy` custody while preserving full deposit-to-open
+/// and cross-deposit unlinkability).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolStatement {
     /// Merkle tree depth `D` (`1..=MAX_POOL_DEPTH`; production default `20`, fast `10`).
@@ -72,6 +78,8 @@ pub struct PoolStatement {
     pub chan_nym: [u8; 32],
     /// Single-use spend/redelegation nullifier `BLAKE3_KEYED(K_NULLIF, nk || ticket_nonce)`.
     pub nullifier: [u8; 32],
+    /// Per-deposit post-quantum `Baggy` (`SHA3_128F`) verifying-key identity bound into `id_leaf`.
+    pub pq_key_id: [u8; 32],
 }
 
 /// Private witness extension for anonymous-pool `DRGDEL02` proofs (zeroized on drop; never
@@ -179,10 +187,28 @@ pub fn pool_pk_hash(qx: &[u8; 32], qy: &[u8; 32]) -> [u8; 32] {
     blake3_pair_with_cv(&pool_cv_pkhash(), BLAKE3_KEYED_ROOT_FLAGS, qx, qy)
 }
 
-/// Domain-separated anonymous-pool identity leaf `id_leaf = BLAKE3_KEYED(K_IDLEAF, pk_hash || nk)`
-/// (`flags = 0x1b`), cryptographically disjoint from Merkle internal nodes (`flags = 0x0b`).
-pub fn pool_id_leaf(qx: &[u8; 32], qy: &[u8; 32], nk: &[u8; 32]) -> [u8; 32] {
-    blake3_pair_with_cv(&pool_cv_idleaf(), BLAKE3_KEYED_ROOT_FLAGS, &pool_pk_hash(qx, qy), nk)
+/// Derive the 256-bit `KEYED_HASH` leaf chaining value `BLAKE3(POOL_DOM_PQBIND || pq_key_id)`
+/// that binds the per-deposit post-quantum `Baggy` key identity into [`pool_id_leaf`] at zero
+/// extra in-circuit BLAKE3 compressions.
+pub fn pool_pq_bind(pq_key_id: &[u8; 32]) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(POOL_DOM_PQBIND.len() + 32);
+    pre.extend_from_slice(POOL_DOM_PQBIND);
+    pre.extend_from_slice(pq_key_id);
+    blake3_hash(&pre)
+}
+
+/// Domain-separated anonymous-pool identity leaf
+/// `id_leaf = BLAKE3_KEYED(pool_pq_bind(pq_key_id), pool_pk_hash(qx, qy) || nk)` (`flags = 0x1b`),
+/// cryptographically disjoint from Merkle internal nodes (`flags = 0x0b`) and hiding
+/// `(qx, qy, pq_key_id)` behind private `nk`.
+pub fn pool_id_leaf(
+    qx: &[u8; 32],
+    qy: &[u8; 32],
+    pq_key_id: &[u8; 32],
+    nk: &[u8; 32],
+) -> [u8; 32] {
+    let cv = le_words_8(&pool_pq_bind(pq_key_id));
+    blake3_pair_with_cv(&cv, BLAKE3_KEYED_ROOT_FLAGS, &pool_pk_hash(qx, qy), nk)
 }
 
 /// Domain-separated channel-scoped unlinkable pseudonym

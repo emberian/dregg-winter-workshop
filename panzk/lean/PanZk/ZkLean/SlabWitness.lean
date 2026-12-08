@@ -37,7 +37,7 @@ inductive Ref where
 inductive Cell where
   | n (v : Nat)
   | r (x : Ref)
-  deriving Repr, Inhabited
+  deriving BEq, Hashable, Repr, Inhabited
 
 /-- A public fact the statement asserts. -/
 inductive PubSpec where
@@ -56,6 +56,9 @@ structure St where
   priv : Array (Array Cell × Nat) := #[]
   ctxMemo : Std.HashMap LCtx Ref := {}
   opMemo : Std.HashMap (Nat × Nat × Nat × Nat × Nat) (Ref × Expr) := {}
+  /-- Private fact rows by kind and cells: a row is a judgement fixed by them, so an identical
+  row (and with it an identical sub-derivation) is written once. -/
+  rowMemo : Std.HashMap (Nat × Array Cell) Ref := {}
   /-- `false` while collecting the public facts, `true` once they are fixed. -/
   sealed : Bool := false
   wanted : Array PubSpec := #[]
@@ -82,25 +85,44 @@ partial def lvlRow (l : Level) : M Nat := do
   set { s with L := s.L.push row, lmap := s.lmap.insert l s.L.size }
   return s.L.size
 
+/-- The range fields (`8`: loose bound variable range, `9`: one above the largest free
+variable) of entry `h`. -/
+def rangeOf (h : Nat) : M (Nat × Nat) := do
+  let row := (← get).E.getD h #[]
+  return (row.getD 8 0, row.getD 9 0)
+
 partial def exprRow (e : Expr) : M Nat := do
   if let some h := (← get).emap[e]? then return h
+  let bin := fun (hA hb : Nat) => do
+    let (rA, vA) ← rangeOf hA; let (rb, vb) ← rangeOf hb; pure (max rA (rb - 1), max vA vb)
   let row ← match e with
-    | .bvar i => pure #[0, i, 0, 0, 0, 0, 0, 0]
-    | .fvar x => pure #[1, x, 0, 0, 0, 0, 0, 0]
-    | .sort u => do let l ← lvlRow u; pure #[2, 0, 0, 0, 0, 0, l, 0]
+    | .bvar i => pure #[0, i, 0, 0, 0, 0, 0, 0, i + 1, 0]
+    | .fvar x => pure #[1, x, 0, 0, 0, 0, 0, 0, 0, x + 1]
+    | .sort u => do let l ← lvlRow u; pure #[2, 0, 0, 0, 0, 0, l, 0, 0, 0]
     | .const c us => do
       match us with
-      | [] => pure #[3, c, 0, 0, 0, 0, 0, 0]
-      | [u] => do let l ← lvlRow u; pure #[3, c, 0, 0, 0, 1, l, 0]
-      | [u, v] => do let l ← lvlRow u; let m ← lvlRow v; pure #[3, c, 0, 0, 0, 2, l, m]
+      | [] => pure #[3, c, 0, 0, 0, 0, 0, 0, 0, 0]
+      | [u] => do let l ← lvlRow u; pure #[3, c, 0, 0, 0, 1, l, 0, 0, 0]
+      | [u, v] => do let l ← lvlRow u; let m ← lvlRow v; pure #[3, c, 0, 0, 0, 2, l, m, 0, 0]
       | _ => throw "constant with more than two universe arguments"
-    | .app f a => do let hf ← exprRow f; let ha ← exprRow a; pure #[4, 0, hf, ha, 0, 0, 0, 0]
-    | .lam A b => do let hA ← exprRow A; let hb ← exprRow b; pure #[5, 0, hA, hb, 0, 0, 0, 0]
-    | .forallE A b => do let hA ← exprRow A; let hb ← exprRow b; pure #[6, 0, hA, hb, 0, 0, 0, 0]
+    | .app f a => do
+      let hf ← exprRow f; let ha ← exprRow a
+      let (rf, vf) ← rangeOf hf; let (ra, va) ← rangeOf ha
+      pure #[4, 0, hf, ha, 0, 0, 0, 0, max rf ra, max vf va]
+    | .lam A b => do
+      let hA ← exprRow A; let hb ← exprRow b; let (r, v) ← bin hA hb
+      pure #[5, 0, hA, hb, 0, 0, 0, 0, r, v]
+    | .forallE A b => do
+      let hA ← exprRow A; let hb ← exprRow b; let (r, v) ← bin hA hb
+      pure #[6, 0, hA, hb, 0, 0, 0, 0, r, v]
     | .letE A v b => do
-      let hA ← exprRow A; let hv ← exprRow v; let hb ← exprRow b; pure #[7, 0, hA, hv, hb, 0, 0, 0]
-    | .lit (.natVal n) => pure #[8, n, 0, 0, 0, 0, 0, 0]
-    | .proj s i x => do let hx ← exprRow x; pure #[9, s, hx, 0, 0, i, 0, 0]
+      let hA ← exprRow A; let hv ← exprRow v; let hb ← exprRow b
+      let (r1, v1) ← bin hA hb; let (r2, v2) ← rangeOf hv
+      pure #[7, 0, hA, hv, hb, 0, 0, 0, max r1 r2, max v1 v2]
+    | .lit (.natVal n) => pure #[8, n, 0, 0, 0, 0, 0, 0, 0, 0]
+    | .proj s i x => do
+      let hx ← exprRow x; let (r, v) ← rangeOf hx
+      pure #[9, s, hx, 0, 0, i, 0, 0, r, v]
   let s ← get
   set { s with E := s.E.push row, emap := s.emap.insert e s.E.size }
   return s.E.size
@@ -112,7 +134,8 @@ def cells (cls : Nat) (g : Ref) (ps : List Ref) (a b c d : Nat) (ns : List Nat) 
 def push (k : List Atom) (cs : Array Cell) : M Ref := do
   let i ← kindIdx k
   let s ← get
-  set { s with priv := s.priv.push (cs, i) }
+  if let some r := s.rowMemo[(i, cs)]? then return r
+  set { s with priv := s.priv.push (cs, i), rowMemo := s.rowMemo.insert (i, cs) (.priv s.priv.size) }
   return .priv s.priv.size
 
 /-- The public row of a fact, created when the public facts are fixed. -/
@@ -174,7 +197,9 @@ partial def opRow (tag k : Nat) (v : Expr) (cut : Nat) (e : Expr) : M (Ref × Ex
   let hres ← exprRow res
   let mk := fun (ps : List Ref) => cells 4 .zero ps he hres hv 0 [tag, k, cut]
   let sub := fun (c : Nat) (x : Expr) => opRow tag k v c x
-  let row ← match e with
+  let (rng, fvb) ← rangeOf he
+  let row ← if tag ≤ 1 ∧ rng ≤ cut then push kOpKeep (mk [])
+    else if tag = 2 ∧ fvb ≤ k then push kOpAbsKeep (mk []) else match e with
     | .bvar i =>
       if tag = 0 then
         if i < cut then push kInstBvarLt (mk [])
@@ -402,6 +427,10 @@ structure Flat where
   kE : Array Nat
   kF : Array (Option Nat)
   pubIo : Array Nat
+  /-- With a fixed interface: the level and expression entries of the interface's facts, which
+  precede the goal's own entries (`0, 0` otherwise). -/
+  ifaceL : Nat := 0
+  ifaceE : Nat := 0
 
 def ceilLog2 (n : Nat) : Nat := Id.run do
   let mut b := 0
@@ -427,18 +456,30 @@ def resolve (npub : Nat) : Cell → Nat
   | .r (.priv i) => npub + i
   | .r .zero => 0
 
-/-- Flatten `cert : pf : goal` (closed, in `env`). -/
-def flatten (env : Env) (goal : Expr) (cert : TyCert) (minBitsF : Nat := 0) : Except String Flat := do
+/-- Flatten `cert : pf : goal` (closed, in `env`). The public fact rows are the facts the
+certificate uses, in the order it first uses them; or, when `pubSpecs` is not empty, exactly
+`pubSpecs` in that order (a fixed interface: the public prefix then does not depend on the proof,
+and a certificate using a fact outside it is refused). -/
+def flatten (env : Env) (goal : Expr) (cert : TyCert) (minBitsF : Nat := 0)
+    (pubSpecs : Array PubSpec := #[]) : Except String Flat := do
   -- pass 1: which public facts the certificate uses
   let run := fun (st : St) => (tyRow env [] cert).run st
   let (_, st1) ← run {}
-  -- pass 2: public prefixes first
-  let pre : M Unit := do
+  -- pass 2: public prefixes first; a fixed interface's facts before the goal, so the prefix of
+  -- every statement over one interface is the same
+  let pre : M (Nat × Nat) := do
     let _ ← lvlRow .zero
+    if pubSpecs.isEmpty then
+      let _ ← exprRow goal
+      for spec in st1.wanted do let _ ← pubRow spec env
+      modify fun s => { s with sealed := true }
+      return (0, 0)
+    for spec in pubSpecs do let _ ← pubRow spec env
+    let s ← get
     let _ ← exprRow goal
-    for spec in st1.wanted do let _ ← pubRow spec env
     modify fun s => { s with sealed := true }
-  let ((), st2) ← pre.run {}
+    return (s.L.size, s.E.size)
+  let ((ifaceL, ifaceE), st2) ← pre.run {}
   let pubL := st2.L.size; let pubE := st2.E.size; let pubF := st2.pubRows.size
   let ((top, pf, ty), st) ← (tyRow env [] cert).run st2
   if ty != goal then throw "certificate does not conclude the goal"
@@ -453,7 +494,7 @@ def flatten (env : Env) (goal : Expr) (cert : TyCert) (minBitsF : Nat := 0) : Ex
   let sh : ZkLeanShape := ⟨bitsL, bitsE, bitsF, pubL, pubE, pubF⟩
   let res := resolve pubF
   let L := st.L ++ Array.replicate (capL - st.L.size) #[0, 0, 0, 0]
-  let E := st.E ++ Array.replicate (capE - st.E.size) #[0, 0, 0, 0, 0, 0, 0, 0]
+  let E := st.E ++ Array.replicate (capE - st.E.size) #[0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
   let pubRows := st.pubRows.map (·.map res)
   let privRows := st.priv.map (fun (cs, _) => cs.map res)
   let pad := cells 2 .zero [] 0 0 0 0 [0, 0, 0]
@@ -464,7 +505,7 @@ def flatten (env : Env) (goal : Expr) (cert : TyCert) (minBitsF : Nat := 0) : Ex
     Array.replicate (capF - nF) (some padIdx) ++ #[some 0]
   let goalH := (st.emap[goal]?).getD 0
   let pubIo := (L.extract 0 pubL).flatten ++ (E.extract 0 pubE).flatten ++ (F.extract 0 pubF).flatten ++ #[goalH]
-  return ⟨sh, L, E, F, L.map (lvlKind · L), E.map exprKind, kF, pubIo⟩
+  return ⟨sh, L, E, F, L.map (lvlKind · L), E.map exprKind, kF, pubIo, ifaceL, ifaceE⟩
 
 def Flat.pubWords (f : Flat) : List (BitVec 64) := f.pubIo.toList.map (BitVec.ofNat 64)
 
@@ -496,6 +537,16 @@ def zlprog (sh : ZkLeanShape) : String :=
   s!"ZLPROG 2\nshape {sh.bitsL} {sh.bitsE} {sh.bitsF} {sh.pubL} {sh.pubE} {sh.pubF}\n" ++
   s!"layout {sh.offE} {sh.offF} {sh.auxL} {sh.auxE} {sh.auxF} {sh.awL} {sh.awE} {sh.awF} {sh.numWords}\n" ++
   progTxt "lvl" lvlProg ++ progTxt "expr" exprProg ++ progTxt "fact" factProg ++ progTxt "goal" goalProg
+
+/-- `ZLFACE` v1: the public prefix a fixed interface puts before any goal over it: the goal's
+head constant, the interface's level and expression entries, and the public fact rows. Every
+statement `head code` over the interface starts with these words. -/
+def zlface (f : Flat) (head : Nat) : String :=
+  let L := (f.L.extract 0 f.ifaceL).flatten
+  let E := (f.E.extract 0 f.ifaceE).flatten
+  let F := (f.F.extract 0 f.shape.pubF).flatten
+  let ws := fun (xs : Array Nat) => String.join (xs.toList.map (fun v => s!" {v}"))
+  s!"ZLFACE 1\nhead {head}\nL {f.ifaceL}{ws L}\nE {f.ifaceE}{ws E}\nF {f.shape.pubF}{ws F}\n"
 
 def rowTxt (k : String) (row : Array Nat) : String :=
   k ++ String.join (row.toList.map (fun v => s!" {v}")) ++ "\n"

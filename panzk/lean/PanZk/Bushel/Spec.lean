@@ -1,3 +1,4 @@
+import Dsig.Digest50
 import PanZk.Bushel.Authmesh
 
 /-! # `PanZk.Bushel.Spec` — bushels: classes of durable objects with conservation ports
@@ -15,8 +16,9 @@ and its preservation proofs. An *object* is a `BushelInstance`: the id of its bu
 and the commitment of its state. The bushel is itself an object, an instance of `MetaBushel`
 (`PanZk.Bushel.Meta`).
 
-* **Authority.** `step` takes the verified call context (`PanZk.Bushel.Authmesh`); the era an
-  operation may compare against a deadline is `AuthCtx.verifiedEra` and no operation carries one.
+* **Authority.** `step` takes the verified call context (`PanZk.Bushel.Authmesh`): the caller, the
+  object the call is on and the grant that applies to it. The era an operation may compare
+  against a deadline is `AuthCtx.verifiedEra` and no operation carries one.
 * **Refusals.** A step is `accepted` with a new state and deltas, or `refused` with a typed
   reason. A refusal is a result, recorded like an acceptance (`PanZk.Bushel.Modality`), not the
   absence of one.
@@ -34,7 +36,8 @@ and the commitment of its state. The bushel is itself an object, an instance of 
   unchanged (`MixedJoint.commits_mapVk`).
 * A leg is public (`PubLeg`: spec, context, state and operation are in the statement) or private
   (`PrivLeg`: two state commitments and the deltas). `privLeg_binding` is the binding property of
-  the commitments, stated with an explicit collision witness.
+  the commitments, stated with an explicit collision witness. A private leg of a bonded cohort
+  (`LegBody.peer`) also carries a `CohortWitness`: the cohort and who signed the step.
 * `settle_total` is the ledger form: crediting every leg's deltas to its owner changes the total
   holding of an asset by the joint's net delta.
 
@@ -44,18 +47,9 @@ namespace PanZk.Bushel
 
 set_option autoImplicit false
 
-/-- A 50-byte digest (content address of compiled code, or a state commitment). -/
-structure Digest50 where
-  bytes : List UInt8
-  size_eq : bytes.length = 50
-  deriving DecidableEq
-
-/-- The name of a bushel. It is assigned when the bushel is registered and never derived from
-its code. -/
-abbrev BushelId := BitVec 64
-
-/-- The name of an object among the instances of its bushel. -/
-abbrev InstanceId := BitVec 64
+/-- A 50-byte digest (content address of compiled code, or a state commitment),
+re-exporting canonical `Dsig.Digest50`. -/
+abbrev Digest50 := Dsig.Digest50
 
 /-- An object: which bushel it is an instance of, which instance it is, and the commitment of
 its state. -/
@@ -64,6 +58,10 @@ structure BushelInstance where
   instanceId : InstanceId
   stateCommit : Digest50
   deriving DecidableEq
+
+/-- The self-bound target identity of a `BushelInstance`. -/
+def BushelInstance.target (inst : BushelInstance) : Target :=
+  ⟨inst.bushelId, inst.instanceId⟩
 
 /-- Where the ordered history of an object is anchored. There are several, and an object can
 leave one for another (`PanZk.Bushel.Meta`). -/
@@ -78,8 +76,8 @@ inductive OrderingDomain where
   deriving DecidableEq
 
 /-- The name of an asset: the id of the bushel that issues it. It is independent of any code
-digest. -/
-abbrev AssetId := BushelId
+digest (re-exporting canonical `Dsig.AssetId`). -/
+abbrev AssetId := Dsig.AssetId
 
 /-- A signed change of one asset: `delta` is a two's-complement 64-bit integer, read with
 `BitVec.toInt`. -/
@@ -224,11 +222,11 @@ def emptyConfluent (step : StepFn State Params Op Refusal) : ConfluentClass step
     ⟨by intro c s o s' ds h; simp at h, by intro s a b h; simp at h, by intro s a h; simp at h⟩
 
 /-- Which operations read the verified era, with the proof that the others give the same outcome
-at every era. -/
+at every era: in any two contexts that differ at most in the era (`AuthCtx.SameAuthority`). -/
 structure EraClass (step : StepFn State Params Op Refusal) where
   readsEra : Op → Bool
-  indep : ∀ (c c' : AuthCtx) p s o, readsEra o = false → c.caller = c'.caller →
-    c.grant = c'.grant → step c p s o = step c' p s o
+  indep : ∀ (c c' : AuthCtx) p s o, readsEra o = false → c.SameAuthority c' →
+    step c p s o = step c' p s o
 
 /-- Every operation reads the era. This is the default. -/
 def allEra (step : StepFn State Params Op Refusal) : EraClass step where
@@ -289,6 +287,30 @@ theorem step?_eq_none {c : AuthCtx} {p : B.Params} {s : B.State} {o : B.Op} :
 theorem inv_step? (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) (s' : B.State)
     (ds : DeltaVec) (hi : B.Inv p s) (h : B.step? c p s o = some (s', ds)) : B.Inv p s' :=
   B.inv_step c p s o s' ds hi (B.step?_eq_some.mp h)
+
+/-- **Self-bound object dispatch.** Executes `B.step?` on object `self` only when `c.target = self`;
+a context whose `target` names any other object is refused before the step runs. -/
+def stepOn (self : Target) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) :
+    Option (B.State × DeltaVec) :=
+  if c.target = self then B.step? c p s o else none
+
+theorem stepOn_refuses_spoofed_target (self : Target) (c : AuthCtx) (p : B.Params)
+    (s : B.State) (o : B.Op) (hne : c.target ≠ self) :
+    B.stepOn self c p s o = none := by
+  simp [stepOn, hne]
+
+theorem stepOn_eq_step?_of_eq (self : Target) (c : AuthCtx) (p : B.Params)
+    (s : B.State) (o : B.Op) (heq : c.target = self) :
+    B.stepOn self c p s o = B.step? c p s o := by
+  simp [stepOn, heq]
+
+theorem inv_stepOn (self : Target) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
+    (s' : B.State) (ds : DeltaVec) (hi : B.Inv p s) (h : B.stepOn self c p s o = some (s', ds)) :
+    B.Inv p s' := by
+  unfold stepOn at h
+  split at h
+  · exact B.inv_step? c p s o s' ds hi h
+  · cases h
 
 /-- A sequence of calls, all of which must be accepted; the deltas are concatenated. -/
 def run (p : B.Params) : B.State → List B.Call → Option (B.State × DeltaVec)
@@ -357,10 +379,28 @@ structure PrivLeg where
   after : Digest50
   deltas : DeltaVec
 
+/-- The bonded cohort a private leg names, and the principals who signed the step. -/
+structure CohortWitness where
+  cohort : List PrincipalId
+  cosigners : List PrincipalId
+
+/-- Every member of a non-empty cohort signed. -/
+def CohortWitness.unanimous (w : CohortWitness) : Bool :=
+  !w.cohort.isEmpty && w.cohort.all fun m => w.cosigners.contains m
+
+theorem CohortWitness.unanimous_mem {w : CohortWitness} (h : w.unanimous = true) :
+    w.cohort ≠ [] ∧ ∀ m ∈ w.cohort, m ∈ w.cosigners := by
+  simp only [CohortWitness.unanimous, Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
+    List.all_eq_true, List.contains_iff_mem] at h
+  exact h
+
 /-- What a leg is. -/
 inductive LegBody where
   | pub (l : PubLeg)
   | priv (l : PrivLeg)
+  /-- A private leg of a bonded cohort: the state stays with the cohort, and the statement
+  carries the cohort and the signatures of the step. -/
+  | peer (l : PrivLeg) (w : CohortWitness)
 
 /-- One participant of a joint: who is credited, which code digest ran, and the leg itself. -/
 structure Leg where
@@ -373,6 +413,7 @@ a private leg contributes its stated deltas. -/
 def LegBody.deltas? : LegBody → Option DeltaVec
   | .pub l => (l.B.step? l.c l.p l.s l.o).map Prod.snd
   | .priv l => some l.deltas
+  | .peer l _ => some l.deltas
 
 /-- A joint of legs over several bushels. -/
 abbrev MixedJoint := List Leg
@@ -479,13 +520,6 @@ theorem conservation_not_behaviour_rectangular :
 
 /-! ## Private legs: commitment binding with an explicit collision witness -/
 
-/-- Two distinct inputs with the same digest. -/
-structure HashCollisionWitness {α : Type} (H : α → Digest50) where
-  x : α
-  y : α
-  ne : x ≠ y
-  eq : H x = H y
-
 /-- `(c, s, o)` opens the private leg `l` of bushel `B` under the state commitment `H`: `s` has
 the consumed commitment, the call is accepted with exactly the stated deltas, and the new state
 has the created commitment. -/
@@ -496,7 +530,7 @@ def PrivLeg.Opens (B : BushelSpec) (H : B.State → Digest50) (p : B.Params) (l 
 /-- The collision two different openings of one consumed commitment exhibit. -/
 def PrivLeg.collision {B : BushelSpec} {H : B.State → Digest50} {l : PrivLeg}
     {s₁ s₂ : B.State} (h₁ : H s₁ = l.before) (h₂ : H s₂ = l.before) (hne : s₁ ≠ s₂) :
-    HashCollisionWitness H :=
+    Dsig.Digest50.Collision H :=
   ⟨s₁, s₂, hne, h₁.trans h₂.symm⟩
 
 /-- **Binding.** Two openings of the same private leg start from the same state, or they exhibit
@@ -504,7 +538,7 @@ a collision of the commitment. -/
 theorem privLeg_binding (B : BushelSpec) (H : B.State → Digest50) (p : B.Params) (l : PrivLeg)
     (c₁ c₂ : AuthCtx) (s₁ s₂ : B.State) (o₁ o₂ : B.Op)
     (h₁ : PrivLeg.Opens B H p l c₁ s₁ o₁) (h₂ : PrivLeg.Opens B H p l c₂ s₂ o₂) :
-    s₁ = s₂ ∨ Nonempty (HashCollisionWitness H) := by
+    s₁ = s₂ ∨ Nonempty (Dsig.Digest50.Collision H) := by
   by_cases he : s₁ = s₂
   · exact .inl he
   · exact .inr ⟨PrivLeg.collision h₁.1 h₂.1 he⟩
@@ -515,6 +549,21 @@ theorem privLeg_inv (B : BushelSpec) (H : B.State → Digest50) (p : B.Params) (
     ∃ s', B.step c p s o = .accepted (s', l.deltas) ∧ H s' = l.after ∧ B.Inv p s' := by
   obtain ⟨_, s', hs, ha⟩ := h
   exact ⟨s', hs, ha, B.inv_step c p s o s' l.deltas hi hs⟩
+
+/-- `(c, s, o)` opens the bonded leg `(l, w)`: it opens `l`, and the cohort the witness names is
+the cohort of the state consumed. -/
+def PrivLeg.OpensBonded (B : BushelSpec) (H : B.State → Digest50) (p : B.Params) (l : PrivLeg)
+    (w : CohortWitness) (c : AuthCtx) (s : B.State) (o : B.Op) : Prop :=
+  PrivLeg.Opens B H p l c s o ∧ B.cohort p s = w.cohort
+
+/-- **A unanimous bonded leg is signed by everyone the instance is bonded to.** The cohort is
+read off the opened state, not off the statement. -/
+theorem peerLeg_signed_by_cohort (B : BushelSpec) (H : B.State → Digest50) (p : B.Params)
+    (l : PrivLeg) (w : CohortWitness) (c : AuthCtx) (s : B.State) (o : B.Op)
+    (h : PrivLeg.OpensBonded B H p l w c s o) (hu : w.unanimous = true) :
+    B.cohort p s ≠ [] ∧ ∀ m ∈ B.cohort p s, m ∈ w.cosigners := by
+  rw [h.2]
+  exact CohortWitness.unanimous_mem hu
 
 /-! ## The ledger form of conservation -/
 
@@ -630,5 +679,73 @@ theorem MixedJoint.commit_conserves (j : MixedJoint) (n : Nat) (hown : ∀ l ∈
     simp only [Option.map_some, Option.some.injEq] at hmap
     exact ⟨es, rfl, settle_conserves a n es h (MixedJoint.entries_owner j n hown es he)
       (hmap ▸ hbal)⟩
+
+/-! ## Contested-exit clock freeze (grief-repellent off-spine exit) -/
+
+/-- Whether a grant is live at evaluation era `evalEra` (`evalEra ≤ g.expiryEra`). -/
+def grantLiveAt (evalEra : BitVec 64) (g : AuthGrant) : Bool :=
+  decide (evalEra.toNat ≤ g.expiryEra.toNat)
+
+/-- Whether a third-party discharge token is live at `evalEra` (`evalEra ≤ d.expiryEra`). -/
+def dischargeLiveAt (evalEra : BitVec 64) (d : DischargeToken) : Bool :=
+  decide (evalEra.toNat ≤ d.expiryEra.toNat)
+
+/-- Clock snapshot of an off-spine contested exit: `holdEra` is the anchor era at which the
+off-spine hold (or contest) was initiated, and `finalizationEra` is the later anchor era when the
+contested exit lands (`holdEra ≤ finalizationEra`). -/
+structure ContestedExitClock where
+  holdEra : BitVec 64
+  finalizationEra : BitVec 64
+  hMono : holdEra.toNat ≤ finalizationEra.toNat
+
+/-- The frozen expiry-evaluation era of a contested exit: always `holdEra` (the hold/contest
+initiation era), never `finalizationEra`. -/
+def ContestedExitClock.freezeEra (clk : ContestedExitClock) : BitVec 64 :=
+  clk.holdEra
+
+/-- **Grief-repellent contested-exit clock freeze (`contestedExit_clockFreeze_griefRepellent`):**
+For any non-era-reading off-spine operation (`B.era.readsEra o = false`) and any context `cHold`
+authenticated at `clk.holdEra`:
+1. Evaluating grant, companion, and discharge expiry against `clk.freezeEra = clk.holdEra` keeps
+   all of them live even if a silent counterparty stalls past `cHold.grant.expiryEra` to
+   `clk.finalizationEra`;
+2. Evaluating against `clk.finalizationEra` would have bricked the honest exit
+   (`grantLiveAt clk.finalizationEra cHold.grant = false`);
+3. For any `cFinal` with the same authority (`cHold.SameAuthority cFinal`), `B.step` produces the
+   exact same outcome at `clk.holdEra` and at `clk.finalizationEra`. -/
+theorem contestedExit_clockFreeze_griefRepellent (B : BushelSpec) (clk : ContestedExitClock)
+    (cHold : AuthCtx) (hHold : cHold.verifiedEra = clk.holdEra)
+    (hStall : cHold.grant.expiryEra.toNat < clk.finalizationEra.toNat)
+    (p : B.Params) (s : B.State) (o : B.Op) (hNoEra : B.era.readsEra o = false) :
+    grantLiveAt clk.freezeEra cHold.grant = true ∧
+      (∀ a, cHold.amplifier = some a → grantLiveAt clk.freezeEra a.companion = true) ∧
+      (∀ d ∈ cHold.discharges, dischargeLiveAt clk.freezeEra d = true) ∧
+      grantLiveAt clk.finalizationEra cHold.grant = false ∧
+      ∀ cFinal : AuthCtx, cHold.SameAuthority cFinal → B.step cHold p s o = B.step cFinal p s o := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · unfold grantLiveAt ContestedExitClock.freezeEra
+    rw [← hHold]
+    exact decide_eq_true cHold.live
+  · intro a ha
+    unfold grantLiveAt ContestedExitClock.freezeEra
+    rw [← hHold]
+    exact decide_eq_true (cHold.companion_ok a ha).2
+  · intro d hd
+    unfold dischargeLiveAt ContestedExitClock.freezeEra
+    rw [← hHold]
+    exact decide_eq_true (cHold.discharges_live d hd)
+  · unfold grantLiveAt
+    exact decide_eq_false (by omega)
+  · intro cFinal hSame
+    exact B.era.indep cHold cFinal p s o hNoEra hSame
+
+/-- **Negative tooth (`tooth_preHold_expired_grant_still_refused`):**
+Freezing the contested-exit clock at `holdEra` does NOT revive a grant that had already expired
+before the hold began (`g.expiryEra < clk.holdEra`). -/
+theorem tooth_preHold_expired_grant_still_refused (clk : ContestedExitClock) (g : AuthGrant)
+    (hPreExpired : g.expiryEra.toNat < clk.holdEra.toNat) :
+    grantLiveAt clk.freezeEra g = false := by
+  unfold grantLiveAt ContestedExitClock.freezeEra
+  exact decide_eq_false (by omega)
 
 end PanZk.Bushel

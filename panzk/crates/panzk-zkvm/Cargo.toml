@@ -14,5 +14,16 @@ dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 dsig-compress = { workspace = true }
 dsig-twist = { workspace = true }
+dark-pouw = { workspace = true }
+dregg-tab = { workspace = true, features = ["alloc"] }
 panzk-xorand = { path = "../panzk-xorand" }
 panzk-voleith = { path = "../panzk-voleith" }
+qsag-cred = { path = "../../../qsag/crates/qsag-cred", features = ["cap-fold"], optional = true }
+
+[dev-dependencies]
+dregg-id = { path = "../../../identity/crates/dregg-id" }
+qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
+
+[features]
+# `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
+cap-fold = ["dep:qsag-cred"]

@@ -32,6 +32,10 @@
 //! run `statementOk` on it.
 
 use dsig_binfield::BinZkProfile;
+use dsig_compress::{
+    SecurityTier, SlabCircuitSlbzError, SlabCircuitSlbzProof, prove_slab_circuit_slbz_v2,
+    verify_slab_circuit_slbz_v2,
+};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
@@ -49,12 +53,39 @@ pub const DEFAULT_PROG: &str = include_str!("../artifacts/zklean_default.zlprog"
 /// `ZLWIT` v1: the flat tables of `fun n => @Eq.refl.{1} Nat n` proving
 /// `∀ n : Nat, @Eq.{1} Nat (Nat.rec.{1} (fun _ => Nat) n (fun _ ih => Nat.succ ih) Nat.zero) n`.
 pub const DEFAULT_WIT: &str = include_str!("../artifacts/zklean_default.zlwit");
-pub const DEFAULT_SLBC_SHA256: &str = "8b131bb27133f61c8746b7820003c0a95c1bbc89e2d7a51c1962b12fceb61ddb";
-pub const DEFAULT_PROG_SHA256: &str = "56c36ae809b6df81d1b11cde8d48e4e79ee212937b989dcc5835520154e25f36";
-pub const DEFAULT_WIT_SHA256: &str = "507a664a6b86861a6be1f601d2e2bf5d999c5316bbfec157d8c26161217c3e14";
+pub const DEFAULT_SLBC_SHA256: &str = "9bf17068a1fab56b041420c765256d273b0a5e75a0a324bcbb8fe33231f96051";
+pub const DEFAULT_PROG_SHA256: &str = "ef62be5e6eb29067ec4a3350c69cebbf5288ed8d61fd76d67427224c4be1fae6";
+pub const DEFAULT_WIT_SHA256: &str = "5cb7d0b0ff0eed61632a8febc9652d120ae78a187aced02d2a95c630a88430d2";
+
+/// `ZLFACE` v1: the public prefix of every statement over the bushel upgrade floor of
+/// `PanZk.ZkLean.UpgradeFloor` (its interface: the reference transition, `Refines`, `Live`,
+/// `Code` and its interpreter `evalStep`), and the id of the statement former `FloorStatement`.
+pub const FLOOR_FACE: &str = include_str!("../artifacts/zklean_floor.zlface");
+pub const FLOOR_FACE_SHA256: &str = "f390f0ea06a54f33a3e3ad183331b4ce1ee56ebf8e125e2b4f650ab83e140d59";
+
+/// `SLBC` v2 bytes of `zkLeanSlabCircuit` for the upgrade to the new code,
+/// `FloorStatement newCode` (`Refines (evalStep newCode) ∧ Live (evalStep newCode)`), emitted by
+/// `panzk/lean/ZkLeanUpgradeEmit.lean` from the declarations the Lean kernel checked.
+pub const UPGRADE_SLBC: &[u8] = include_bytes!("../artifacts/zklean_upgrade.slbc");
+/// `ZLPROG` v2 of the same circuit.
+pub const UPGRADE_PROG: &str = include_str!("../artifacts/zklean_upgrade.zlprog");
+/// `ZLPUB` v1: the public words of the statement (the floor's interface and the goal), checked by
+/// Lean's `statementOk` when emitted.
+pub const UPGRADE_PUB: &str = include_str!("../artifacts/zklean_upgrade.zlpub");
+pub const UPGRADE_SLBC_SHA256: &str = "c61b223f76f3e69dc931df6af2637b9edbea8ae49d1ff62eca70233de4312e52";
+pub const UPGRADE_PROG_SHA256: &str = "7a06cd54eaa839282f338bbe3ff6f3674eea8f4777f3b022699b9cbedc4a2719";
+pub const UPGRADE_PUB_SHA256: &str = "abb81eb14a1838b3651f6c90e4d1841eec36c5bcd8568cfddc3dfe764be38bfb";
+
+/// The same for `FloorStatement floorCode`, the floor's own behaviour as code (`floor_self`).
+pub const FLOORREF_SLBC: &[u8] = include_bytes!("../artifacts/zklean_upgrade_floorref.slbc");
+pub const FLOORREF_PROG: &str = include_str!("../artifacts/zklean_upgrade_floorref.zlprog");
+pub const FLOORREF_PUB: &str = include_str!("../artifacts/zklean_upgrade_floorref.zlpub");
+pub const FLOORREF_SLBC_SHA256: &str = "a1c066e55b22358f1b000387225fc7fbf12e881fcb8ec520b743e335578c653d";
+pub const FLOORREF_PROG_SHA256: &str = "52eaaa79f39628215e368bb9b80675b648c21a33abdc1604a36e62bb61905a1a";
+pub const FLOORREF_PUB_SHA256: &str = "78714bb09cd9081e0bb43d472aa67a2e8e1ea44a5bc14c79eb6b5538371a80f3";
 
 /// Tuple widths of the level, expression and fact tables.
-const TW: [usize; 3] = [4, 8, 17];
+const TW: [usize; 3] = [4, 10, 17];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZkLeanError {
@@ -63,9 +94,10 @@ pub enum ZkLeanError {
     /// An artifact does not match its pin, or the tables do not fit the program.
     Artifact(&'static str),
     Circuit(SlabCircuitError),
+    Slbz(SlabCircuitSlbzError),
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -266,6 +298,20 @@ impl ZkLeanTables {
     }
 }
 
+/// The public words of a statement (`ZLPUB` v1).
+pub fn parse_zlpub(s: &str) -> Result<Vec<u64>, ZkLeanError> {
+    let mut t = Toks::new(s);
+    t.expect("ZLPUB")?;
+    t.expect("1")?;
+    t.expect("pubio")?;
+    let n = t.usize()?;
+    let words = (0..n).map(|_| t.num()).collect::<Result<_, _>>()?;
+    if t.it.next().is_some() {
+        return Err(ZkLeanError::Parse("trailing words".into()));
+    }
+    Ok(words)
+}
+
 // ------------------------------------------------------------------------------------------------
 // The witness filler
 // ------------------------------------------------------------------------------------------------
@@ -387,10 +433,15 @@ impl Inst<'_> {
         for k in 0..prog.reads.len() {
             self.fill_read(p, w, k);
         }
-        // the selected kind pins its free addresses, in order
+        // the selected kind pins its free words, in order (an address by `eq`, a sum by `add`)
         for atom in &prog.kinds[kind] {
-            if let Atom::Eq(Sym::Ra(k), s) = *atom {
-                w[self.base() + k] = self.val(w, s);
+            let pinned = match *atom {
+                Atom::Eq(Sym::Ra(k), s) => Some((k, self.val(w, s))),
+                Atom::Add(a, b, Sym::Ra(k)) => Some((k, self.val(w, a).wrapping_add(self.val(w, b)))),
+                _ => None,
+            };
+            if let Some((k, x)) = pinned {
+                w[self.base() + k] = x;
                 for slot in 0..prog.reads.len() {
                     if prog.reads[slot].1 == Sym::Ra(k) {
                         self.fill_read(p, w, slot);
@@ -492,8 +543,31 @@ impl ZkLeanCircuit {
         Self::pinned(DEFAULT_SLBC, DEFAULT_PROG, DEFAULT_SLBC_SHA256, DEFAULT_PROG_SHA256)
     }
 
+    /// The upgrade-gate circuit with its pinned public statement.
+    pub fn upgrade_pinned() -> Result<(Self, Vec<u64>), ZkLeanError> {
+        if hex(&sha256(UPGRADE_PUB.as_bytes())) != UPGRADE_PUB_SHA256 {
+            return Err(ZkLeanError::Artifact("artifact hash"));
+        }
+        let c = Self::pinned(UPGRADE_SLBC, UPGRADE_PROG, UPGRADE_SLBC_SHA256, UPGRADE_PROG_SHA256)?;
+        Ok((c, parse_zlpub(UPGRADE_PUB)?))
+    }
+
+    /// The pinned statement about the floor's own code, with its public words.
+    pub fn floorref_pinned() -> Result<(Self, Vec<u64>), ZkLeanError> {
+        if hex(&sha256(FLOORREF_PUB.as_bytes())) != FLOORREF_PUB_SHA256 {
+            return Err(ZkLeanError::Artifact("artifact hash"));
+        }
+        let c = Self::pinned(FLOORREF_SLBC, FLOORREF_PROG, FLOORREF_SLBC_SHA256, FLOORREF_PROG_SHA256)?;
+        Ok((c, parse_zlpub(FLOORREF_PUB)?))
+    }
+
     pub fn num_words(&self) -> usize {
         self.circuit.num_words()
+    }
+
+    /// Underlying Lean-emitted `SLBC` v2 circuit.
+    pub fn circuit(&self) -> &LoadedSlabCircuit {
+        &self.circuit
     }
 
     pub fn witness(&self, tab: &ZkLeanTables) -> Result<Vec<u64>, ZkLeanError> {
@@ -507,14 +581,70 @@ impl ZkLeanCircuit {
 
     /// Prove, in zero knowledge of the tables, that the statement `tab.pub_io` holds.
     pub fn prove(&self, tab: &ZkLeanTables, seed: [u8; 32]) -> Result<SlabCircuitProof, ZkLeanError> {
-        let words = self.witness(tab)?;
-        let mut rng = XofRng::from_seed(seed);
-        prove_slab_circuit(&self.circuit, &tab.pub_io, &words, CONTEXT, PROFILE, PCS_MODE, &mut rng).map_err(ZkLeanError::Circuit)
+        self.prove_in(CONTEXT, tab, seed)
     }
 
     /// Verify a proof of statement `pub_io`.
     pub fn verify(&self, pub_io: &[u64], proof: &SlabCircuitProof) -> Result<(), ZkLeanError> {
-        verify_slab_circuit(&self.circuit, pub_io, CONTEXT, PROFILE, PCS_MODE, proof).map_err(ZkLeanError::Circuit)
+        self.verify_in(CONTEXT, pub_io, proof)
+    }
+
+    /// [`Self::prove`] with the transcript bound to `context` instead of the default context.
+    pub fn prove_in(&self, context: &[u8], tab: &ZkLeanTables, seed: [u8; 32]) -> Result<SlabCircuitProof, ZkLeanError> {
+        let words = self.witness(tab)?;
+        let mut rng = XofRng::from_seed(seed);
+        prove_slab_circuit(&self.circuit, &tab.pub_io, &words, context, PROFILE, PCS_MODE, &mut rng).map_err(ZkLeanError::Circuit)
+    }
+
+    /// [`Self::verify`] for a proof bound to `context`.
+    pub fn verify_in(&self, context: &[u8], pub_io: &[u64], proof: &SlabCircuitProof) -> Result<(), ZkLeanError> {
+        verify_slab_circuit(&self.circuit, pub_io, context, PROFILE, PCS_MODE, proof).map_err(ZkLeanError::Circuit)
+    }
+
+    /// Prove, in end-to-end zero knowledge under `SLBZ` v2 (`Ring243` Tier-0 + `Ring71` `LNP-Lite`
+    /// + `OuterLab`), that the statement `tab.pub_io` holds.
+    pub fn prove_slbz_v2(
+        &self,
+        tab: &ZkLeanTables,
+        tier: SecurityTier,
+        seed: [u8; 32],
+    ) -> Result<SlabCircuitSlbzProof, ZkLeanError> {
+        self.prove_slbz_v2_in(CONTEXT, tab, tier, seed)
+    }
+
+    /// Verify an `SLBZ` v2 proof of statement `pub_io` at `tier`.
+    pub fn verify_slbz_v2(
+        &self,
+        pub_io: &[u64],
+        tier: SecurityTier,
+        proof: &SlabCircuitSlbzProof,
+    ) -> Result<(), ZkLeanError> {
+        self.verify_slbz_v2_in(CONTEXT, pub_io, tier, proof)
+    }
+
+    /// [`Self::prove_slbz_v2`] bound to an explicit transcript `context`.
+    pub fn prove_slbz_v2_in(
+        &self,
+        context: &[u8],
+        tab: &ZkLeanTables,
+        tier: SecurityTier,
+        seed: [u8; 32],
+    ) -> Result<SlabCircuitSlbzProof, ZkLeanError> {
+        let words = self.witness(tab)?;
+        let mut rng = XofRng::from_seed(seed);
+        prove_slab_circuit_slbz_v2(&self.circuit, &tab.pub_io, &words, context, tier, &mut rng)
+            .map_err(ZkLeanError::Slbz)
+    }
+
+    /// [`Self::verify_slbz_v2`] bound to an explicit transcript `context`.
+    pub fn verify_slbz_v2_in(
+        &self,
+        context: &[u8],
+        pub_io: &[u64],
+        tier: SecurityTier,
+        proof: &SlabCircuitSlbzProof,
+    ) -> Result<(), ZkLeanError> {
+        verify_slab_circuit_slbz_v2(&self.circuit, pub_io, context, tier, proof).map_err(ZkLeanError::Slbz)
     }
 }
 
@@ -552,7 +682,7 @@ mod tests {
     #[test]
     fn zklean_artifacts_pinned_and_honest_trace_satisfies() {
         let (c, tab) = setup();
-        assert_eq!(c.program.shape, [1, 7, 8, 2, 38, 3]);
+        assert_eq!(c.program.shape, [1, 7, 7, 2, 38, 3]);
         let w = c.witness(&tab).unwrap();
         c.check(&tab.pub_io, &w).unwrap();
         // the example uses a recursor rule, a λ and a Π
@@ -645,5 +775,60 @@ mod tests {
         let g = pub_io.len() - 1;
         pub_io[g] = (pub_io[g] + 1) % 38;
         assert!(c.verify(&pub_io, &proof).is_err());
+    }
+
+    #[test]
+    fn zklean_slbz_v2_prove_verify_and_measure() {
+        let (c, tab) = setup();
+        let tier = SecurityTier::Everyday80;
+        // Warm up transparent CRS cache before timing prove & verify.
+        let params = dsig_compress::slab_circuit_slbz_params(c.circuit(), &tab.pub_io, tier).unwrap();
+
+        let t0 = Instant::now();
+        let proof = c.prove_slbz_v2(&tab, tier, [0x57; 32]).unwrap();
+        let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let wire = proof.to_bytes(&params);
+        let decoded = SlabCircuitSlbzProof::from_bytes(&params, &wire).unwrap();
+        assert_eq!(decoded, proof);
+
+        let t1 = Instant::now();
+        c.verify_slbz_v2(&tab.pub_io, tier, &decoded).unwrap();
+        let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let sizes = proof.bytes(&params);
+        let open_sizes = proof.opening.bytes(&params);
+        eprintln!(
+            "zklean SLBZ v2 [Everyday80]: words={} bit_vars={} cop_bits={} | total={} B ({:.2} KiB) | \
+             wire={} B ({:.2} KiB) | and={} B shout={} B ({} tables) wiring={} B slbz_opening={} B ({:.2} KiB) | \
+             prove={:.1} ms verify={:.1} ms | slbz_parts={:?}",
+            c.num_words(),
+            params.bit_vars,
+            params.shape.cop_bits_len,
+            sizes.total(),
+            sizes.total() as f64 / 1024.0,
+            sizes.wire_total,
+            sizes.wire_total as f64 / 1024.0,
+            sizes.and_proof,
+            sizes.shout_proofs,
+            proof.shout_proofs.len(),
+            sizes.wiring_proof,
+            sizes.slbz_opening,
+            sizes.slbz_opening as f64 / 1024.0,
+            prove_ms,
+            verify_ms,
+            open_sizes,
+        );
+        assert!(proof.mul_proof.is_none());
+
+        let mut bad_pub = tab.pub_io.clone();
+        let g = bad_pub.len() - 1;
+        bad_pub[g] = (bad_pub[g] + 1) % 38;
+        assert!(c.verify_slbz_v2(&bad_pub, tier, &proof).is_err());
+        assert!(c.verify_slbz_v2_in(b"other-ctx", &tab.pub_io, tier, &proof).is_err());
+        assert!(c.verify_slbz_v2(&tab.pub_io, SecurityTier::Standard128, &proof).is_err());
+        let mut bad = proof.clone();
+        bad.opening.blinded_parity[0] += 1;
+        assert!(c.verify_slbz_v2(&tab.pub_io, tier, &bad).is_err());
     }
 }

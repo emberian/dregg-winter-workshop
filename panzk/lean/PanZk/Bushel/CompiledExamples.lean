@@ -9,7 +9,8 @@ import PanZk.Bushel.Examples
 
 `tabProg` is the only circuit of the tab escrow. Its argument words are the operation and what
 the step reads of the verified call context: the caller, the principal the operation is done
-for, the cap of the caller's grant, and the verified era. The circuit checks the escrow's
+for on this escrow, the first unit and the end of the slice of the caller's grant, and the
+verified era. The circuit checks the escrow's
 authority rules on those words; that the words come from a verified context is the host's
 check, not the circuit's. A refused call returns `0` and leaves memory as it was; the circuit
 does not output the refusal's reason. Its exit stores five of the ten cells
@@ -76,30 +77,35 @@ theorem rev_prog_fits : (opCircuit revProgSrc revProgBody).FitsU32 :=
 def tabBase : Word := 8192#64
 
 /-- The argument words of a call: the operation's tag and operand, then the caller, the principal
-the operation is done for, the cap of the caller's grant, and the verified era. -/
+the operation is done for, the first unit of the slice of the caller's grant and the word one
+past its last, and the verified era. -/
 def tabArgs (c : AuthCtx) (o : TabOp) : List Word :=
   match o with
-  | .settle tick => [0#64, tick, c.caller, c.actsFor 0, c.grant.budget, c.verifiedEra]
-  | .roll e => [1#64, e, c.caller, c.actsFor 1, c.grant.budget, c.verifiedEra]
-  | .expire => [2#64, 0#64, c.caller, c.actsFor 2, c.grant.budget, c.verifiedEra]
+  | .settle tick =>
+    [0#64, tick, c.caller, c.actsFor 0, c.grant.offset, c.sliceEnd, c.verifiedEra]
+  | .roll e => [1#64, e, c.caller, c.actsFor 1, c.grant.offset, c.sliceEnd, c.verifiedEra]
+  | .expire => [2#64, 0#64, c.caller, c.actsFor 2, c.grant.offset, c.sliceEnd, c.verifiedEra]
 
-/-- Six arguments (`tag x caller actor cap era`, slots `0 .. 5`) and the cells `asset budget
-grace expiry settled closed payer payee dAsset dDelta`, in slots `6 .. 15`. -/
-def tabSg : ProgSig := ⟨6, 10, tabBase⟩
+/-- Seven arguments (`tag x caller actor floor ceil era`, slots `0 .. 6`) and the cells `asset
+budget grace expiry settled closed payer payee dAsset dDelta`, in slots `7 .. 16`. -/
+def tabSg : ProgSig := ⟨7, 10, tabBase⟩
 
 /-- Tag `0` settles up to the tick `x`, tag `1` rolls the expiry to `x`, tag `2` expires at the
-verified era. Each arm checks authority first. -/
+verified era. Each arm checks authority first. A settlement must draw its units from the slice:
+`floor ≤ settled` and `x ≤ ceil`. -/
 def tabProg : BushelProg :=
   .ite (.eq (.var 0) (.lit 0))
-    (.ite (.eq (.var 2) (.var 13))
-      (.ite (.eq (.var 3) (.var 12))
-        (.ite (.eq (.var 11) (.lit 0))
-          (.ite (.ltu (.var 10) (.var 1))
-            (.ite (.le (.var 1) (.var 7))
-              (.ite (.le (.var 1) (.var 4))
-                (.block (.seq (.set 14 (.var 6))
-                  (.seq (.set 15 (.sub (.lit 0) (.sub (.var 1) (.var 10)))) (.set 10 (.var 1))))
-                  .accept)
+    (.ite (.eq (.var 2) (.var 14))
+      (.ite (.eq (.var 3) (.var 13))
+        (.ite (.eq (.var 12) (.lit 0))
+          (.ite (.ltu (.var 11) (.var 1))
+            (.ite (.le (.var 1) (.var 8))
+              (.ite (.le (.var 4) (.var 11))
+                (.ite (.le (.var 1) (.var 5))
+                  (.block (.seq (.set 15 (.var 7))
+                    (.seq (.set 16 (.sub (.lit 0) (.sub (.var 1) (.var 11)))) (.set 11 (.var 1))))
+                    .accept)
+                  .reject)
                 .reject)
               .reject)
             .reject)
@@ -107,18 +113,18 @@ def tabProg : BushelProg :=
         .reject)
       .reject)
     (.ite (.eq (.var 0) (.lit 1))
-      (.ite (.eq (.var 3) (.var 12))
-        (.ite (.eq (.var 11) (.lit 0))
-          (.ite (.le (.var 9) (.var 1)) (.block (.set 9 (.var 1)) .accept) .reject)
+      (.ite (.eq (.var 3) (.var 13))
+        (.ite (.eq (.var 12) (.lit 0))
+          (.ite (.le (.var 10) (.var 1)) (.block (.set 10 (.var 1)) .accept) .reject)
           .reject)
         .reject)
       (.ite (.eq (.var 0) (.lit 2))
-        (.ite (.eq (.var 3) (.var 12))
-          (.ite (.eq (.var 11) (.lit 0))
-            (.ite (.le (.var 9) (.var 5))
-              (.ite (.le (.var 8) (.sub (.var 5) (.var 9)))
-                (.block (.seq (.set 14 (.var 6))
-                  (.seq (.set 15 (.sub (.lit 0) (.sub (.var 7) (.var 10)))) (.set 11 (.lit 1))))
+        (.ite (.eq (.var 3) (.var 13))
+          (.ite (.eq (.var 12) (.lit 0))
+            (.ite (.le (.var 10) (.var 6))
+              (.ite (.le (.var 9) (.sub (.var 6) (.var 10)))
+                (.block (.seq (.set 15 (.var 7))
+                  (.seq (.set 16 (.sub (.lit 0) (.sub (.var 8) (.var 11)))) (.set 12 (.lit 1))))
                   .accept)
                 .reject)
               .reject)
@@ -147,8 +153,12 @@ theorem tab_prog_step (c : AuthCtx) (q : TabParams) (s : TabState) (o : TabOp) :
       · by_cases h3 : closed = 0#64
         · by_cases h4 : settled.toNat < tick.toNat
           · by_cases h5 : tick.toNat ≤ budget.toNat
-            · by_cases h6 : tick.toNat ≤ c.grant.budget.toNat
-              · tab_run [h1, h2, h3, h4, h5, h6, Nat.not_lt.mpr h5, Nat.not_lt.mpr h6]
+            · by_cases h6 : c.grant.offset.toNat ≤ settled.toNat
+              · by_cases h7 : tick.toNat ≤ c.sliceEnd.toNat
+                · tab_run [h1, h2, h3, h4, h5, h6, h7, Nat.not_lt.mpr h5, Nat.not_lt.mpr h6,
+                    Nat.not_lt.mpr h7]
+                · tab_run [h1, h2, h3, h4, h5, h6, h7, Nat.not_lt.mpr h5, Nat.not_lt.mpr h6,
+                    Nat.lt_of_not_le h7]
               · tab_run [h1, h2, h3, h4, h5, h6, Nat.not_lt.mpr h5, Nat.lt_of_not_le h6]
             · tab_run [h1, h2, h3, h4, h5, Nat.lt_of_not_le h5]
           · tab_run [h1, h2, h3, h4]

@@ -42,7 +42,7 @@ def factReads : List ReadSlot :=
     [⟨1, .ra 0⟩, ⟨1, .ra 1⟩, ⟨1, .ra 2⟩, ⟨1, .ra 3⟩, ⟨0, .ra 4⟩, ⟨0, .ra 5⟩]
 
 def lvlProg : Prog := ⟨[⟨0, .f 1⟩, ⟨0, .f 2⟩], 0, [], lvlKinds⟩
-def exprProg : Prog := ⟨[], 0, [], exprKinds⟩
+def exprProg : Prog := ⟨[⟨1, .f 2⟩, ⟨1, .f 3⟩, ⟨1, .f 4⟩], 1, [], exprKinds⟩
 def factProg : Prog := ⟨factReads, 6, factCommon, factKinds⟩
 def goalProg : Prog := ⟨factReads, 6, factCommon, goalKinds⟩
 
@@ -59,10 +59,10 @@ def capE : Nat := 2 ^ sh.bitsE
 def capF : Nat := 2 ^ sh.bitsF
 
 def offE : Nat := sh.capL * 4
-def offF : Nat := sh.offE + sh.capE * 8
+def offF : Nat := sh.offE + sh.capE * 10
 
 def tables : List ShoutTableDecl :=
-  [⟨sh.bitsL, 4, .witnessSlice 0⟩, ⟨sh.bitsE, 8, .witnessSlice sh.offE⟩,
+  [⟨sh.bitsL, 4, .witnessSlice 0⟩, ⟨sh.bitsE, 10, .witnessSlice sh.offE⟩,
    ⟨sh.bitsF, 17, .witnessSlice sh.offF⟩]
 
 def awL : Nat := lvlProg.auxWidth sh.tables
@@ -88,7 +88,7 @@ def entryBlock (P : Prog) (count idxBase fieldOff tw auxOff aw : Nat) : UniformR
 row. Public fact rows carry no local rule (the verifier checks them). -/
 def blocks : List UniformRowBlock :=
   [sh.entryBlock lvlProg sh.capL 0 0 4 sh.auxL sh.awL,
-   sh.entryBlock exprProg sh.capE 0 sh.offE 8 sh.auxE sh.awE,
+   sh.entryBlock exprProg sh.capE 0 sh.offE 10 sh.auxE sh.awE,
    sh.entryBlock factProg (sh.capF - 1 - sh.pubF) sh.pubF sh.offF 17 sh.auxF sh.awF,
    sh.entryBlock goalProg 1 (sh.capF - 1) sh.offF 17 sh.auxF sh.awF]
 
@@ -96,7 +96,7 @@ def blocks : List UniformRowBlock :=
 def goalWord : Nat := sh.offF + (sh.capF - 1) * 17 + 10
 
 def pubIoWords : List Nat :=
-  List.range (sh.pubL * 4) ++ (List.range (sh.pubE * 8)).map (sh.offE + ·) ++
+  List.range (sh.pubL * 4) ++ (List.range (sh.pubE * 10)).map (sh.offE + ·) ++
     (List.range (sh.pubF * 17)).map (sh.offF + ·) ++ [sh.goalWord]
 
 end ZkLeanShape
@@ -117,10 +117,10 @@ variable (sh : ZkLeanShape) (pubIo : List (BitVec 64))
 def pubWord (i : Nat) : Nat := (pubIo.getD i 0#64).toNat
 
 def pubL (h j : Nat) : Nat := if h < sh.pubL then pubWord pubIo (h * 4 + j) else 0
-def pubE (h j : Nat) : Nat := if h < sh.pubE then pubWord pubIo (sh.pubL * 4 + h * 8 + j) else 0
+def pubE (h j : Nat) : Nat := if h < sh.pubE then pubWord pubIo (sh.pubL * 4 + h * 10 + j) else 0
 def pubF (r j : Nat) : Nat :=
-  if r < sh.pubF then pubWord pubIo (sh.pubL * 4 + sh.pubE * 8 + r * 17 + j) else 0
-def goalHandle : Nat := pubWord pubIo (sh.pubL * 4 + sh.pubE * 8 + sh.pubF * 17)
+  if r < sh.pubF then pubWord pubIo (sh.pubL * 4 + sh.pubE * 10 + r * 17 + j) else 0
+def goalHandle : Nat := pubWord pubIo (sh.pubL * 4 + sh.pubE * 10 + sh.pubF * 17)
 
 /-- The goal type the statement names. -/
 def decodedGoalTy : Expr := denE (pubL sh pubIo) (pubE sh pubIo) (goalHandle sh pubIo)
@@ -334,7 +334,7 @@ section Bridge
 variable (sh : ZkLeanShape) (w : Nat → BitVec 64)
 
 def tabsOf : Tabs :=
-  ⟨fun h j => (w (h * 4 + j)).toNat, fun h j => (w (sh.offE + h * 8 + j)).toNat,
+  ⟨fun h j => (w (h * 4 + j)).toNat, fun h j => (w (sh.offE + h * 10 + j)).toNat,
    fun h j => (w (sh.offF + h * 17 + j)).toNat⟩
 
 theorem view_field (P : Prog) (count idxBase fieldOff tw auxOff aw r j : Nat) (hj : j < tw) :
@@ -376,7 +376,7 @@ theorem blocks_sat {b : UniformRowBlock} (hb : ∀ b ∈ sh.blocks, b.Sat sh.tab
     (hm : b ∈ sh.blocks) : b.Sat sh.tables w := hb b hm
 
 theorem tables_get0 : sh.tables[0]? = some ⟨sh.bitsL, 4, .witnessSlice 0⟩ := rfl
-theorem tables_get1 : sh.tables[1]? = some ⟨sh.bitsE, 8, .witnessSlice sh.offE⟩ := rfl
+theorem tables_get1 : sh.tables[1]? = some ⟨sh.bitsE, 10, .witnessSlice sh.offE⟩ := rfl
 theorem tables_get2 : sh.tables[2]? = some ⟨sh.bitsF, 17, .witnessSlice sh.offF⟩ := rfl
 
 /-- A satisfied read of table `t` returns the addressed tuple of the flat tables. -/
@@ -385,7 +385,7 @@ theorem read_tab {P : Prog} {pl : Place} {v : Nat → BitVec 64} {k : Nat} {s : 
     (s.table = 0 → pl.val sh.tables P v s.addr < sh.capL ∧
       ∀ j < 4, pl.val sh.tables P v (.rd k j) = (tabsOf sh w).L (pl.val sh.tables P v s.addr) j) ∧
     (s.table = 1 → pl.val sh.tables P v s.addr < sh.capE ∧
-      ∀ j < 8, pl.val sh.tables P v (.rd k j) = (tabsOf sh w).E (pl.val sh.tables P v s.addr) j) ∧
+      ∀ j < 10, pl.val sh.tables P v (.rd k j) = (tabsOf sh w).E (pl.val sh.tables P v s.addr) j) ∧
     (s.table = 2 → pl.val sh.tables P v s.addr < sh.capF ∧
       ∀ j < 17, pl.val sh.tables P v (.rd k j) = (tabsOf sh w).F (pl.val sh.tables P v s.addr) j) := by
   obtain ⟨decl, hd, ha, hv⟩ := hok
@@ -411,13 +411,27 @@ theorem lvl_wf (hb : ∀ b ∈ sh.blocks, b.Sat sh.tables w) :
     (fun j hj => by rw [r0.2 j hj, hf' 1 (by decide)])
     (fun j hj => by rw [r1.2 j hj, hf' 2 (by decide)]) atoms (List.mem_of_getElem? hi) hk
 
-theorem expr_wf (hb : ∀ b ∈ sh.blocks, b.Sat sh.tables w) :
-    ∀ h < sh.capE, ExprWF (tabsOf sh w).E h := by
+theorem expr_local (hb : ∀ b ∈ sh.blocks, b.Sat sh.tables w) :
+    ∀ h < sh.capE, ExprWF (tabsOf sh w).E h ∧ ExprRangeLocal (tabsOf sh w).E h := by
   intro h hh
-  obtain ⟨v, -, -, ⟨i, atoms, hi, hk⟩, hf, hme⟩ := entryBlock_sound sh w exprProg sh.capE 0 sh.offE 8 sh.auxE sh.awE
+  obtain ⟨v, hreads, -, ⟨i, atoms, hi, hk⟩, hf, hme⟩ := entryBlock_sound sh w exprProg sh.capE 0 sh.offE 10 sh.auxE sh.awE
     (by simp [exprProg, exprKinds]) (hb _ (by simp [ZkLeanShape.blocks])) h hh
-  exact exprKinds_sound _ h _ (fun j hj => by rw [hf j hj]; simp [tabsOf]) (Place.val_c _ _ _ v)
-    (by rw [hme, Nat.zero_add]) atoms (List.mem_of_getElem? hi) hk
+  have hf' : ∀ j, j < 10 → (tplPlace 10 sh.awE).val sh.tables exprProg v (.f j) = (tabsOf sh w).E h j :=
+    fun j hj => by rw [hf j hj]; simp [tabsOf]
+  have r0 := (read_tab sh w (hreads 0 _ rfl)).2.1 rfl
+  have r1 := (read_tab sh w (hreads 1 _ rfl)).2.1 rfl
+  have r2 := (read_tab sh w (hreads 2 _ rfl)).2.1 rfl
+  exact exprKinds_sound _ h _ hf' (Place.val_c _ _ _ v) (by rw [hme, Nat.zero_add])
+    (fun j hj => by rw [r0.2 j hj, hf' 2 (by decide)])
+    (fun j hj => by rw [r1.2 j hj, hf' 3 (by decide)])
+    (fun j hj => by rw [r2.2 j hj, hf' 4 (by decide)]) atoms (List.mem_of_getElem? hi) hk
+
+theorem expr_wf (hb : ∀ b ∈ sh.blocks, b.Sat sh.tables w) :
+    ∀ h < sh.capE, ExprWF (tabsOf sh w).E h := fun h hh => (expr_local sh w hb h hh).1
+
+theorem expr_range (hb : ∀ b ∈ sh.blocks, b.Sat sh.tables w) :
+    ∀ h < sh.capE, RangeWF (tabsOf sh w).L (tabsOf sh w).E h :=
+  rangeWF_of_local _ _ _ (expr_wf sh w hb) (fun h hh => (expr_local sh w hb h hh).2)
 
 theorem factReads_get (k : Nat) (hk : k < 8) : factReads[k]? = some ⟨2, .f (k + 1)⟩ := by
   unfold factReads
@@ -502,22 +516,22 @@ theorem seg1 (h j : Nat) (hh : h < sh.pubL) (hj : j < 4) : sh.pubIoWords[h * 4 +
     List.getElem?_append_left (by simp; omega)]
   simp [hi]
 
-theorem seg2 (h j : Nat) (hh : h < sh.pubE) (hj : j < 8) :
-    sh.pubIoWords[sh.pubL * 4 + (h * 8 + j)]? = some (sh.offE + (h * 8 + j)) := by
-  have hi : h * 8 + j < sh.pubE * 8 := by omega
+theorem seg2 (h j : Nat) (hh : h < sh.pubE) (hj : j < 10) :
+    sh.pubIoWords[sh.pubL * 4 + (h * 10 + j)]? = some (sh.offE + (h * 10 + j)) := by
+  have hi : h * 10 + j < sh.pubE * 10 := by omega
   unfold ZkLeanShape.pubIoWords
   rw [List.getElem?_append_left (by simp; omega), List.getElem?_append_left (by simp; omega),
     List.getElem?_append_right (by simp)]
   simp [hi]
 
 theorem seg3 (r j : Nat) (hr : r < sh.pubF) (hj : j < 17) :
-    sh.pubIoWords[sh.pubL * 4 + sh.pubE * 8 + (r * 17 + j)]? = some (sh.offF + (r * 17 + j)) := by
+    sh.pubIoWords[sh.pubL * 4 + sh.pubE * 10 + (r * 17 + j)]? = some (sh.offF + (r * 17 + j)) := by
   have hi : r * 17 + j < sh.pubF * 17 := by omega
   unfold ZkLeanShape.pubIoWords
   rw [List.getElem?_append_left (by simp; omega), List.getElem?_append_right (by simp)]
   simp [hi]
 
-theorem seg4 : sh.pubIoWords[sh.pubL * 4 + sh.pubE * 8 + sh.pubF * 17]? = some sh.goalWord := by
+theorem seg4 : sh.pubIoWords[sh.pubL * 4 + sh.pubE * 10 + sh.pubF * 17]? = some sh.goalWord := by
   unfold ZkLeanShape.pubIoWords
   rw [List.getElem?_append_right (by simp; omega)]
   simp [Nat.add_assoc]
@@ -539,16 +553,17 @@ theorem zkLeanSlabCircuit_sat_implies_hasType (sh : ZkLeanShape) (env : Env) (pu
   let tb := tabsOf sh w
   have hLwf := lvl_wf sh w hp
   have hEwf := expr_wf sh w hp
+  have hRwf := expr_range sh w hp
   have pn := pin sh pubIo w hlen hpin
   have agL : ∀ h < sh.pubL, ∀ j < 4, tb.L h j = pubL sh pubIo h j := fun h hh j hj => by
     unfold pubL; rw [ite_t hh]; exact pn _ _ (seg1 sh h j hh hj)
   have agE : ∀ h < sh.pubE, ∀ j < 8, tb.E h j = pubE sh pubIo h j := fun h hh j hj => by
-    unfold pubE; rw [ite_t hh, show sh.pubL * 4 + h * 8 + j = sh.pubL * 4 + (h * 8 + j) by omega]
-    have := pn _ _ (seg2 sh h j hh hj)
-    rw [← this]; show (w (sh.offE + h * 8 + j)).toNat = _; rw [Nat.add_assoc]
+    unfold pubE; rw [ite_t hh, show sh.pubL * 4 + h * 10 + j = sh.pubL * 4 + (h * 10 + j) by omega]
+    have := pn _ _ (seg2 sh h j hh (by omega))
+    rw [← this]; show (w (sh.offE + h * 10 + j)).toNat = _; rw [Nat.add_assoc]
   have agF : ∀ r < sh.pubF, ∀ j < 17, tb.F r j = pubF sh pubIo r j := fun r hr j hj => by
-    unfold pubF; rw [ite_t hr, show sh.pubL * 4 + sh.pubE * 8 + r * 17 + j =
-      sh.pubL * 4 + sh.pubE * 8 + (r * 17 + j) by omega]
+    unfold pubF; rw [ite_t hr, show sh.pubL * 4 + sh.pubE * 10 + r * 17 + j =
+      sh.pubL * 4 + sh.pubE * 10 + (r * 17 + j) by omega]
     have := pn _ _ (seg3 sh r j hr hj)
     rw [← this]; show (w (sh.offF + r * 17 + j)).toNat = _; rw [Nat.add_assoc]
   have dL : ∀ l < sh.pubL, denL tb.L l = denL (pubL sh pubIo) l := fun l hl =>
@@ -568,7 +583,7 @@ theorem zkLeanSlabCircuit_sat_implies_hasType (sh : ZkLeanShape) (env : Env) (pu
     · exact dE _ h10
     · exact dE _ h11
   have hcap : 0 < sh.capF := Nat.two_pow_pos _
-  have hall := flat_sound ⟨env, []⟩ tb sh.capL sh.capE sh.capF sh.pubF hLwf hEwf hpub
+  have hall := flat_sound ⟨env, []⟩ tb sh.capL sh.capE sh.capF sh.pubF hLwf hEwf hRwf hpub
     (fact_view sh w hp)
   have hlast : sh.capF - 1 < sh.capF := by omega
   have hrow := hall _ hlast

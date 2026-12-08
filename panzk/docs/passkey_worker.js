@@ -1,5 +1,5 @@
 // Runs panzk_passkey.wasm off the main thread. All cryptography, snapshot serialization/AEAD, and
-// DRGDEL01 DelegationBundle verification live inside the WebAssembly module; this worker only
+// DRGDEL02 DelegationBundle verification live inside the WebAssembly module; this worker only
 // marshals length-prefixed byte slices in and out of linear memory.
 let wasm;
 const TIERS = { Everyday80: 0, Standard128: 1 };
@@ -140,42 +140,71 @@ const handlers = {
   },
 };
 
-// Channel session, structured DRGSNAP1 vault, and DRGDEL01 DelegationBundle:
+// Tab session, structured DRGSNAP1 vault, and DRGDEL02 DelegationBundle:
 function chan(name, fields, okCodes = [0]) {
   const r = call(name, fields);
   if (!okCodes.includes(r.code)) throw new Error(dec.decode(r.out) || `${name} returned ${r.code}`);
   return r;
 }
 
+function buildTabVoucherBinding(frame, chainId, payRoot, maxTicks, unitPrice) {
+  if (frame.length !== 108) throw new Error(`expected 108 B DTIK0001 frame, got ${frame.length}`);
+  const out = new Uint8Array(184);
+  out.set(enc.encode("DVCH0001"), 0);
+  out.set(frame.slice(8, 108), 8);
+  out.set(chainId, 108);
+  out.set(payRoot, 140);
+  out.set(u32(maxTicks), 172);
+  out.set(u64(unitPrice), 176);
+  return out;
+}
+
 Object.assign(handlers, {
   chanNew({ epoch, seed }) { return { pk: chan("chan_new", [u64(epoch), seed]).out }; },
-  chanChallenge() { return { challenge: chan("chan_challenge", []).out }; },
-  delegationChallengeFor({ pk, epoch }) { return { challenge: chan("delegation_challenge_for", [pk, u64(epoch)]).out }; },
+  chanChallenge({ channelId, spendCap, expiryEpoch }) {
+    return { challenge: chan("chan_challenge", [channelId, u64(spendCap), u64(expiryEpoch)]).out };
+  },
+  delegationChallengeFor({ pk, epoch, channelId, spendCap, expiryEpoch }) {
+    return {
+      challenge: chan("delegation_challenge_for", [
+        pk, u64(epoch), channelId, u64(spendCap), u64(expiryEpoch),
+      ]).out,
+    };
+  },
   sessionOpen({ prf, nonce }) { return { wrapped: chan("session_open", [prf, nonce]).out }; },
   sessionRestore({ prf, epoch, pk, wrapped }) {
     const r = chan("session_restore", [prf, u64(epoch), pk, wrapped], [0, 1]);
     return { ok: r.code === 0, reason: r.code === 0 ? "" : dec.decode(r.out) };
   },
-  chanSign({ channel, seq, cumFee, mmrRoot, receiptLeaf }) {
-    const r = chan("chan_sign_state", [channel, u64(seq), u64(cumFee), mmrRoot, receiptLeaf]);
-    return { message: r.out.slice(0, 127), signature: r.out.slice(127), ms: r.ms };
+  sessionRestoreAnchored({ prf, epoch, pk, wrapped, minAnchor }) {
+    const r = chan("session_restore_anchored", [prf, u64(epoch), pk, wrapped, minAnchor], [0, 1]);
+    return { ok: r.code === 0, reason: r.code === 0 ? "" : dec.decode(r.out) };
   },
-  chanSignTracked({ channel, seq, cumFee, mmrRoot, receiptLeaf }) {
-    const r = chan("chan_sign_tracked", [channel, u64(seq), u64(cumFee), mmrRoot, receiptLeaf], [0, 1]);
+  tabInit({ tabId, allowanceId, chainId, maxTicks, unitPrice }) {
+    const r = chan("tab_init", [tabId, allowanceId, chainId, u32(maxTicks), u64(unitPrice)], [0, 1]);
     if (r.code === 1) return { ok: false, reason: dec.decode(r.out), ms: r.ms };
-    return { ok: true, message: r.out.slice(0, 127), signature: r.out.slice(127), ms: r.ms };
+    return { ok: true, payRoot: r.out, ms: r.ms };
   },
-  chanSignLoop({ channel, count }) {
-    const r = chan("chan_sign_loop", [channel, u32(count)]);
+  tabEmitTick({ tabId, tick }) {
+    const r = chan("tab_emit_tick", [tabId, u32(tick)], [0, 1]);
+    if (r.code === 1) return { ok: false, reason: dec.decode(r.out), ms: r.ms };
+    return { ok: true, frame: r.out, ms: r.ms };
+  },
+  tabEmitLoop({ tabId, count }) {
+    const r = chan("tab_emit_loop", [tabId, u32(count)]);
     return { last: r.out, ms: r.ms };
   },
-  chanVerify({ pk, message, signature }) {
-    const r = chan("chan_verify", [pk, message, signature], [0, 1]);
-    return { ok: r.code === 0 };
+  tabVerifyVoucher({ chainId, payRoot, maxTicks, wire }) {
+    const r = chan("tab_verify_voucher", [chainId, payRoot, u32(maxTicks), wire], [0, 1]);
+    return { ok: r.code === 0, reason: r.code === 0 ? "" : dec.decode(r.out) };
   },
   kvPrefixTag({ prefix }) {
     const r = chan("kv_prefix_tag", [prefix]);
     return { hmac: r.out };
+  },
+  snapshotLatchAnchor() {
+    const r = chan("snapshot_latch_anchor", []);
+    return { anchor: r.out };
   },
   snapshotSeal({ nonce, steering, kvEntries, note }) {
     const hasSt = steering ? new Uint8Array([1]) : new Uint8Array([0]);
@@ -193,12 +222,14 @@ Object.assign(handlers, {
     const f = unpack(r.out);
     const cpRaw = f[2];
     const checkpoint = cpRaw.length === 176 ? {
-      channelPda: cpRaw.slice(0, 32),
-      seq: readU64(cpRaw, 32),
-      cumFee: readU64(cpRaw, 40),
-      mmrRoot: cpRaw.slice(48, 80),
-      receiptLeaf: cpRaw.slice(80, 112),
-      userSig: cpRaw.slice(112, 176),
+      tabId: cpRaw.slice(0, 32),
+      allowanceId: cpRaw.slice(32, 64),
+      chainId: cpRaw.slice(64, 96),
+      payRoot: cpRaw.slice(96, 128),
+      maxTicks: readU32(cpRaw, 128),
+      tick: readU32(cpRaw, 132),
+      unitPrice: readU64(cpRaw, 136),
+      preimage: cpRaw.slice(144, 176),
     } : null;
     const steering = f[3][0] === 1 ? {
       layerIdx: readU16(f[4], 0),
@@ -226,19 +257,22 @@ Object.assign(handlers, {
   },
   chanClear() { chan("chan_clear", []); return {}; },
   delegationBundlePack(a) {
+    const voucherBinding = a.voucherBinding
+      ? a.voucherBinding
+      : (a.frame ? buildTabVoucherBinding(a.frame, a.chainId, a.payRoot, a.maxTicks, a.unitPrice) : new Uint8Array(0));
     const r = chan("delegation_bundle_pack", [
       tierByte(a.tier), enc.encode(a.rpId), enc.encode(a.origin), a.commitment,
       new Uint8Array([a.requireUV ? 1 : 0]), u32(a.storedSignCount >>> 0), u32(a.cdjLen >>> 0),
-      a.pk, u64(a.epoch), a.proof,
-      a.voucherMsg || new Uint8Array(0), a.voucherSig || new Uint8Array(0),
+      a.pk, u64(a.epoch), a.channelId, u64(a.spendCap), u64(a.expiryEpoch), a.proof,
+      voucherBinding,
     ]);
-    return { bundle: r.out, ms: r.ms };
+    return { bundle: r.out, voucherBinding, ms: r.ms };
   },
   delegationBundleVerify({ bundle }) {
     const r = chan("delegation_bundle_verify", [bundle], [0, 1]);
     if (r.code === 1) return { accepted: false, reason: dec.decode(r.out), ms: r.ms };
     const f = unpack(r.out);
-    const vp = f[7];
+    const vp = f[10];
     return {
       accepted: true,
       ms: r.ms,
@@ -249,13 +283,19 @@ Object.assign(handlers, {
         commitment: f[3],
         pkChan: f[4],
         epoch: readU64(f[5], 0),
-        challenge: f[6],
-        voucher: vp.length === 112 ? {
-          channel: vp.slice(0, 32),
-          seq: readU64(vp, 32),
-          cumFee: readU64(vp, 40),
-          mmrRoot: vp.slice(48, 80),
-          receiptLeaf: vp.slice(80, 112),
+        channelId: f[6],
+        spendCap: readU64(f[7], 0),
+        expiryEpoch: readU64(f[8], 0),
+        challenge: f[9],
+        voucher: vp.length === 184 ? {
+          tabId: vp.slice(8, 40),
+          allowanceId: vp.slice(40, 72),
+          tick: readU32(vp, 72),
+          preimage: vp.slice(76, 108),
+          chainId: vp.slice(108, 140),
+          payRoot: vp.slice(140, 172),
+          maxTicks: readU32(vp, 172),
+          unitPrice: readU64(vp, 176),
         } : null,
       },
     };

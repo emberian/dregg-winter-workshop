@@ -32,7 +32,7 @@ use crate::schedule::{Event, Schedule};
 use crate::statement::{
     AUTH_DATA_LEN, Assertion, BLAKE3_KEYED_ROOT_FLAGS, BLAKE3_UNKEYED_ROOT_FLAGS, COSE_KEY_LEN,
     MAX_POOL_DEPTH, PoolStatement, PoolWitness, Statement, le_words, pool_cv_channym,
-    pool_cv_idleaf, pool_cv_nullif, pool_cv_pkhash,
+    pool_cv_nullif, pool_cv_pkhash, pool_pq_bind,
 };
 use crate::PasskeyError;
 use crate::schedule::{CALL_JSON, CALL_P256, CALL_SHA_CDJ, CALL_SHA_KEY, CALL_SHA_MSG, public_words};
@@ -141,6 +141,18 @@ impl PoolRows {
     /// * `(pool_cv_*(), BLAKE3_KEYED_ROOT_FLAGS = 0x1b)` is used for domain-separated `pk_hash`,
     ///   `id_leaf`, `chan_nym`, and `nullifier` at zero extra ARX rows.
     fn compress(&mut self, cv_words: &[u32; 8], flags: u32, left: &[Lin; 256], right: &[Lin; 256]) -> [Lin; 256] {
+        let cv_bits: [Lin; 256] =
+            core::array::from_fn(|k| konst(((cv_words[k / 32] >> (k % 32)) & 1) == 1));
+        self.compress_with_cv_bits(&cv_bits, flags, left, right)
+    }
+
+    fn compress_with_cv_bits(
+        &mut self,
+        cv_bits: &[Lin; 256],
+        flags: u32,
+        left: &[Lin; 256],
+        right: &[Lin; 256],
+    ) -> [Lin; 256] {
         let b3 = blake3_compress();
         assert_eq!(b3.inputs(), BLAKE3_INPUT_BITS, "blake3_compress input width mismatch");
         assert_eq!(b3.rows().len(), BLAKE3_ARX_ROWS + 512, "blake3_compress template row count mismatch");
@@ -148,7 +160,7 @@ impl PoolRows {
         let mut in_forms = vec![konst(false); BLAKE3_INPUT_BITS];
         for i in 0..8 {
             for j in 0..32 {
-                in_forms[blake3_cv_wire(i, j)] = konst(((cv_words[i] >> j) & 1) == 1);
+                in_forms[blake3_cv_wire(i, j)] = cv_bits[32 * i + j].clone();
             }
         }
         for t in 0..8 {
@@ -228,6 +240,7 @@ struct PoolCircuitMeta {
     depth: usize,
     channel_pda0: usize,
     ticket_nonce0: usize,
+    pq_key_id0: usize,
     chan_nym: Vec<Lin>,
     nullifier: Vec<Lin>,
     root: Vec<Lin>,
@@ -317,23 +330,24 @@ impl VoleSystem {
             compress(&mut cdj_init_h, &block);
         }
 
-        let (mem0, channel_pda0, ticket_nonce0, nk0, sibs0, dirs0, b0, inputs) = match pool_depth {
+        let (mem0, channel_pda0, ticket_nonce0, pq_key_id0, nk0, sibs0, dirs0, b0, inputs) = match pool_depth {
             None => {
                 let mem0 = 64 * STMT_INPUT_WORDS;
                 let b0 = mem0 + 64 * sh.input_cells;
                 let inputs = b0 + MASK_BITS;
-                (mem0, 0, 0, 0, 0, 0, b0, inputs)
+                (mem0, 0, 0, 0, 0, 0, 0, b0, inputs)
             }
             Some(depth) => {
                 let channel_pda0 = 64 * STMT_INPUT_WORDS_POOL;
                 let ticket_nonce0 = channel_pda0 + 256;
-                let mem0 = ticket_nonce0 + 256;
+                let pq_key_id0 = ticket_nonce0 + 256;
+                let mem0 = pq_key_id0 + 256;
                 let nk0 = mem0 + 64 * sh.input_cells;
                 let sibs0 = nk0 + 256;
                 let dirs0 = sibs0 + 256 * depth;
                 let b0 = dirs0 + depth;
                 let inputs = b0 + MASK_BITS;
-                (mem0, channel_pda0, ticket_nonce0, nk0, sibs0, dirs0, b0, inputs)
+                (mem0, channel_pda0, ticket_nonce0, pq_key_id0, nk0, sibs0, dirs0, b0, inputs)
             }
         };
 
@@ -581,15 +595,20 @@ impl VoleSystem {
             let nk_bits: [Lin; 256] = core::array::from_fn(|k| wire(nk0 + k));
             let chan_pda_bits: [Lin; 256] = core::array::from_fn(|k| wire(channel_pda0 + k));
             let nonce_bits: [Lin; 256] = core::array::from_fn(|k| wire(ticket_nonce0 + k));
+            let leaf_cv_bits: [Lin; 256] = core::array::from_fn(|k| wire(pq_key_id0 + k));
 
             let cv_pk = pool_cv_pkhash();
-            let cv_leaf = pool_cv_idleaf();
             let cv_nym = pool_cv_channym();
             let cv_null = pool_cv_nullif();
 
             let mut pool_rows = PoolRows::new(inputs + combined.len());
             let pk_hash = pool_rows.compress(&cv_pk, BLAKE3_KEYED_ROOT_FLAGS, &qx_bits, &qy_bits);
-            let id_leaf = pool_rows.compress(&cv_leaf, BLAKE3_KEYED_ROOT_FLAGS, &pk_hash, &nk_bits);
+            let id_leaf = pool_rows.compress_with_cv_bits(
+                &leaf_cv_bits,
+                BLAKE3_KEYED_ROOT_FLAGS,
+                &pk_hash,
+                &nk_bits,
+            );
             let chan_nym = pool_rows.compress(&cv_nym, BLAKE3_KEYED_ROOT_FLAGS, &nk_bits, &chan_pda_bits);
             let nullifier = pool_rows.compress(&cv_null, BLAKE3_KEYED_ROOT_FLAGS, &nk_bits, &nonce_bits);
 
@@ -613,6 +632,7 @@ impl VoleSystem {
                 depth,
                 channel_pda0,
                 ticket_nonce0,
+                pq_key_id0,
                 chan_nym: chan_nym.to_vec(),
                 nullifier: nullifier.to_vec(),
                 root: cur.to_vec(),
@@ -770,6 +790,12 @@ impl VoleSystem {
                 reason: "pool_id must be non-zero".into(),
             });
         }
+        if pool_stmt.pq_key_id == [0u8; 32] {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: "pq_key_id must be non-zero".into(),
+            });
+        }
         Ok(())
     }
 
@@ -907,7 +933,7 @@ impl VoleSystem {
                 ),
             });
         }
-        let mut fixed = Vec::with_capacity(64 * STMT_INPUT_WORDS_POOL + 512 + 2048);
+        let mut fixed = Vec::with_capacity(64 * STMT_INPUT_WORDS_POOL + 768 + 2048);
         for (slot, val) in self.pool_stmt_input_words(stmt).into_iter().enumerate() {
             for i in 0..64 {
                 fixed.push(((64 * slot + i) as u32, (val >> i) & 1 == 1));
@@ -915,6 +941,8 @@ impl VoleSystem {
         }
         push_bytes_fixed(&mut fixed, pm.channel_pda0, &pool_stmt.channel_pda);
         push_bytes_fixed(&mut fixed, pm.ticket_nonce0, &pool_stmt.ticket_nonce);
+        let leaf_cv = pool_pq_bind(&pool_stmt.pq_key_id);
+        push_bytes_fixed(&mut fixed, pm.pq_key_id0, &leaf_cv);
         fixed.extend(self.invariant_fixed());
 
         let mut claims = self.base_claims(stmt);
@@ -1011,6 +1039,8 @@ impl VoleSystem {
         pin.extend((0..64 * STMT_INPUT_WORDS_POOL).map(|i| (stmt_words[i / 64] >> (i % 64)) & 1 == 1));
         push_bytes_bits(&mut pin, &pool_stmt.channel_pda);
         push_bytes_bits(&mut pin, &pool_stmt.ticket_nonce);
+        let leaf_cv = pool_pq_bind(&pool_stmt.pq_key_id);
+        push_bytes_bits(&mut pin, &leaf_cv);
         let mem_words = self.input_words_pool(a);
         pin.extend((0..64 * sh.input_cells).map(|i| (mem_words[i / 64] >> (i % 64)) & 1 == 1));
         push_bytes_bits(&mut pin, &pw.nk);

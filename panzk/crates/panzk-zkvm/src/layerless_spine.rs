@@ -1,0 +1,4717 @@
+//! Runnable `LayerlessSpineHost` implementing `PanZk/Layerless/SpineTransition.lean` end-to-end.
+//!
+//! Connects all four verified subsystems on one pruned consensus state [`NecessityState`]:
+//! 1. **Lean-emitted `ZkSlab` conservation & `BushelHost` turn verification** (zero Rust-authored
+//!    constraint builders):
+//!    - `conservation_k4.wprog` (`PanZk.Layerless.WprgEmit.conservationKernelWprg`, `28,246 B`);
+//!    - `permuted_conservation_k4.slbc` (`PanZk.Layerless.PermutedConservation.permutedConservationSlbc`,
+//!      `32,339 B`, unsorted 8-leg `SelfShout` bijection + strict-run 128-bit conservation);
+//!    - `tab_escrow.wprog` (`PanZk.Bushel.Examples.tabWprg`, `645,622 B`) via [`BushelHost`] and
+//!      [`TabCircuit::default_pinned`].
+//! 2. **ERA-pinned burned `fake_exp` scalar bucket fee & exact signed `fee_excess` telescoping**
+//!    matching `PanZk/Layerless/SpineTransition.lean §4`.
+//! 3. **Orchard reorg-invariant nullifier derivation** (`rho_j = TurboShake12("RHO" || nf_in_0 || j)`,
+//!    `nf = TurboShake12("NF" || nk || rho)`) batch-inserted into [`SortedGapTree`] (`(nft_root,
+//!    nft_next_free)`) plus a sparse 4-ary `TurboShake12` Tiered Commitment Tree ([`Tct4`]) for
+//!    `tct_root`.
+//! 4. **Public committee-free `DPWT` useful-inference checkpoints** via `dark-pouw`:
+//!    era-gated [`BondedWorkerSet`] (`active_since_era + 1 <= current_era`, `eta == 0` 1-pass),
+//!    canonical [`WeightRegistry`] Merkle membership against `weight_registry_root`, strict Ed448
+//!    verification, exact integer ASERT difficulty-weighted `cum_work` with discounted idle audit
+//!    weight `gamma < 1`, and [`prefers_fork`] fork choice (strictly by `cum_work`, never block
+//!    count).
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
+
+use dark_pouw::chain::{
+    AsertParams, BondedWorkerSet, ChainState, DpwtCheckpointBlock, DpwtReject,
+    VerifiedDpwtCheckpoint, verify_dpwt_checkpoint_block,
+};
+use dark_pouw::xof::Digest as Digest32;
+use dsig_binfield::{BinTarget, BinTranscript};
+use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_compress::{
+    SecurityTier, SlabCircuitSlbzError, SlabCircuitSlbzProof, prove_slab_circuit_slbz_v2,
+    verify_slab_circuit_slbz_v2,
+};
+use dsig_field::keccak::{DIGEST_BYTES, turboshake256};
+use dsig_field::rng::XofRng;
+use dsig_realcrypto::sha256::sha256;
+use dsig_slab::layout::Layout;
+use dsig_slab::slab_circuit::{
+    LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
+};
+use dsig_slab::wiring::{Wiring, WiringZk, WiringZkProof};
+use dsig_slab::word_ops::{WordAndZkCo, WordAndZkProof, WordCircuitBundle};
+use dsig_slab::zk::{ZkCoProver, ZkPcsMode, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
+
+use crate::bundle::{WordBundleStatement, WordBundleZkProof};
+use crate::bushel_host::{
+    AnchorView, AssetDelta, BushelHost, BushelId, CallAuthenticator, FloorChecker, HostError,
+    HostOp, InstanceId, SignedCall, TAB_VOUCHER_WIRE_BYTES, TabCircuit, TabState, tab_image_cells,
+};
+use crate::co_receipt::{AssembledCoReceipt, verify_assembled_co_receipt_with_circuits};
+use crate::sorted_gap_nft::{
+    BatchInsertProof, BatchInsertStatement, BatchInsertWitness, Digest50, GapLeaf, GapNftError,
+    KEY_MAX, KEY_MIN, SortedGapTree, cmp_digest50, merkle_root_from_path, nft_state_digest,
+    prove_batch_nullifier_insert, verify_batch_nullifier_insert,
+};
+
+/// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Layerless.WprgEmit.conservationKernelWprg`.
+pub const CONSERVATION_K4_WPROG_BYTES: &[u8] =
+    include_bytes!("../artifacts/conservation_k4.wprog");
+
+/// Pinned SHA-256 hex digest of [`CONSERVATION_K4_WPROG_BYTES`].
+pub const CONSERVATION_K4_WPROG_SHA256: &str =
+    "295bc340fe68b922b39a4df79a48f4fe00994728b1ec18f1e5881ee74c6d2d73";
+
+/// Exact Lean-emitted `SLBC` v1 bytes for `PanZk.Layerless.PermutedConservation.permutedConservationSlbc`.
+pub const PERMUTED_CONSERVATION_K4_SLBC_BYTES: &[u8] =
+    include_bytes!("../artifacts/permuted_conservation_k4.slbc");
+
+/// Pinned SHA-256 hex digest of [`PERMUTED_CONSERVATION_K4_SLBC_BYTES`].
+pub const PERMUTED_CONSERVATION_K4_SLBC_SHA256: &str =
+    "fdab9c915af510c758b63e05ef11c1c56267107b3d58610a48429600d8c4f060";
+
+const PROTOCOL_CONSERVATION_K4: &[u8] = b"panzk-zkvm/layerless-conservation-k4/v1";
+const CONTEXT_PERMUTED_CONSERVATION: &[u8] = b"panzk-zkvm/layerless-permuted-conservation-k4/v1";
+const DOMAIN_SPINE_HASH: u8 = 0x1F;
+const DOMAIN_TCT_NODE: u8 = 0x1D;
+const TAG_RHO: &[u8] = b"RHO";
+const TAG_NF: &[u8] = b"NF";
+/// Canonical 11-byte ASCII tag for authenticated intra-batch ephemeral note commitments
+/// matching `PanZk.Layerless.Spine.tagEphemeralNote`.
+pub const TAG_EPHEMERAL_NOTE: &[u8; 11] = b"EPH_NOTE_V1";
+/// Default maximum lifetime window in eras for mortal nullifier turns.
+pub const DEFAULT_MORTAL_WINDOW_ERAS: u64 = 64;
+/// Default coarse bucket quantization stride in eras for mortal nullifier turns.
+/// Mortal turns must align `expiry_era % mortal_bucket_stride == 0`, capping simultaneously live
+/// mortal buckets to at most `mortal_window_eras / mortal_bucket_stride + 1` (e.g., `<= 5` for
+/// `(64, 16)`), protecting anonymity-set thickness and shrinking `MortalRingCommit` state `16x`.
+pub const DEFAULT_MORTAL_BUCKET_STRIDE: u64 = 16;
+
+/// Maximum depth supported by the 4-ary Tiered Commitment Tree (`4^16 = 2^32` commitments).
+pub const MAX_TCT4_DEPTH: usize = 16;
+
+static PINNED_CONSERVATION_K4: OnceLock<WordCircuitBundle> = OnceLock::new();
+static PINNED_PERMUTED_CONSERVATION_K4: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn digest50_tagged(label: &[u8], parts: &[&[u8]]) -> Digest50 {
+    let cap = 8 + label.len() + parts.iter().map(|p| p.len() + 8).sum::<usize>();
+    let mut buf = Vec::with_capacity(cap);
+    buf.extend_from_slice(&(label.len() as u64).to_le_bytes());
+    buf.extend_from_slice(label);
+    for p in parts {
+        buf.extend_from_slice(&(p.len() as u64).to_le_bytes());
+        buf.extend_from_slice(p);
+    }
+    let mut out = [0u8; DIGEST_BYTES];
+    turboshake256(&buf, DOMAIN_SPINE_HASH, &mut out);
+    out
+}
+
+/// Load and SHA-256-verify the canonical Lean-emitted `conservation_k4.wprog` circuit.
+pub fn pinned_conservation_k4_bundle() -> Result<&'static WordCircuitBundle, SpineError> {
+    let got = hex_lower(&sha256(CONSERVATION_K4_WPROG_BYTES));
+    if got != CONSERVATION_K4_WPROG_SHA256 {
+        return Err(SpineError::ArtifactPinMismatch {
+            name: "conservation_k4.wprog",
+            expected: CONSERVATION_K4_WPROG_SHA256,
+            got,
+        });
+    }
+    if let Some(b) = PINNED_CONSERVATION_K4.get() {
+        return Ok(b);
+    }
+    let parsed = WordCircuitBundle::from_lean_wprg_bytes(CONSERVATION_K4_WPROG_BYTES)
+        .map_err(|e| SpineError::Circuit(format!("conservation_k4.wprog decode: {e:?}")))?;
+    Ok(PINNED_CONSERVATION_K4.get_or_init(|| parsed))
+}
+
+/// Load and SHA-256-verify the canonical Lean-emitted `permuted_conservation_k4.slbc` circuit.
+pub fn pinned_permuted_conservation_k4_circuit() -> Result<&'static LoadedSlabCircuit, SpineError> {
+    let got = hex_lower(&sha256(PERMUTED_CONSERVATION_K4_SLBC_BYTES));
+    if got != PERMUTED_CONSERVATION_K4_SLBC_SHA256 {
+        return Err(SpineError::ArtifactPinMismatch {
+            name: "permuted_conservation_k4.slbc",
+            expected: PERMUTED_CONSERVATION_K4_SLBC_SHA256,
+            got,
+        });
+    }
+    if let Some(c) = PINNED_PERMUTED_CONSERVATION_K4.get() {
+        return Ok(c);
+    }
+    let parsed = LoadedSlabCircuit::from_slbc_bytes(PERMUTED_CONSERVATION_K4_SLBC_BYTES)
+        .map_err(|e| SpineError::Circuit(format!("permuted_conservation_k4.slbc decode: {e:?}")))?;
+    Ok(PINNED_PERMUTED_CONSERVATION_K4.get_or_init(|| parsed))
+}
+
+/// Embed a 32-byte `dark-pouw` `WeightRegistry` root losslessly into a 50-byte [`Digest50`].
+pub fn encode_weight_registry_root(root32: &Digest32) -> Digest50 {
+    let mut out = [0u8; DIGEST_BYTES];
+    out[..32].copy_from_slice(root32);
+    out
+}
+
+/// Extract the 32-byte `dark-pouw` `WeightRegistry` root from [`NecessityState::weight_registry_root`],
+/// rejecting non-canonical trailing bytes.
+pub fn decode_weight_registry_root(root50: &Digest50) -> Result<Digest32, SpineError> {
+    if root50[32..].iter().any(|&b| b != 0) {
+        return Err(SpineError::MalformedWeightRegistryRoot);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&root50[..32]);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// Errors produced by [`LayerlessSpineHost`] and its proof/state helpers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpineError {
+    ArtifactPinMismatch { name: &'static str, expected: &'static str, got: String },
+    InvalidParams(&'static str),
+    MalformedWeightRegistryRoot,
+    Circuit(String),
+    TctFull,
+    BadEnvelopeShape { turn_idx: usize },
+    EraMismatch { turn_idx: usize, expected: u8, got: u8 },
+    MortalWindowViolation {
+        turn_idx: usize,
+        expiry_era: u64,
+        current_era: u64,
+        max_window: u64,
+        bucket_stride: u64,
+    },
+    MortalBucketRejected(String),
+    EphemeralCutRejected(String),
+    AnchorMismatch { turn_idx: usize },
+    FeeMismatch { turn_idx: usize, expected: u64, got: u64 },
+    NativeAssetMismatch { turn_idx: usize, expected: u64, got: u64 },
+    UnauthorizedMint { turn_idx: usize },
+    TurnProofRejected { turn_idx: usize, reason: String },
+    BushelRejected { turn_idx: usize, reason: String },
+    NftBatchRejected(String),
+    NftError(GapNftError),
+    FeeExcessOverflow,
+    HeightOverflow,
+    CumWorkOverflow,
+    DpwtRejected(DpwtReject),
+    EraDesync { spine_era: u64, dpwt_era: u64 },
+    CumWorkDesync { spine_work: u128, dpwt_work: u128 },
+    Host(HostError),
+}
+
+impl From<GapNftError> for SpineError {
+    fn from(e: GapNftError) -> Self {
+        SpineError::NftError(e)
+    }
+}
+
+impl From<HostError> for SpineError {
+    fn from(e: HostError) -> Self {
+        SpineError::Host(e)
+    }
+}
+
+impl From<SlabCircuitError> for SpineError {
+    fn from(e: SlabCircuitError) -> Self {
+        SpineError::Circuit(format!("{e:?}"))
+    }
+}
+
+impl From<SlabCircuitSlbzError> for SpineError {
+    fn from(e: SlabCircuitSlbzError) -> Self {
+        SpineError::Circuit(format!("{e:?}"))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Core State, Era Ring, Bucket & Turn Envelope (`SpineTransition.lean §2`)
+// ---------------------------------------------------------------------------------------------
+
+/// The era clock (`PanZk.Layerless.Spine.EraRing`).
+/// `anchors` holds recent `(tct_root_at_era_start, fee_excess_at_era_start)`, most recent first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EraRing {
+    pub era: u64,
+    pub anchors: Vec<(Digest50, i64)>,
+}
+
+/// Consensus commitment to one `expiry_era`-bucketed mortal `SortedGapNft` tree
+/// (`PanZk.Layerless.Spine.MortalBucketCommit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MortalBucketCommit {
+    pub expiry_era: u64,
+    pub nft_root: Digest50,
+    pub nft_next_free: u64,
+}
+
+/// Consensus-level `ERA`-windowed ring of live mortal nullifier bucket commitments
+/// (`PanZk.Layerless.Spine.MortalRingCommit`). Expired buckets (`expiry_era < current_era`) are
+/// evicted down to `0` bytes on era advancement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MortalRingCommit {
+    pub buckets: Vec<MortalBucketCommit>,
+}
+
+impl MortalRingCommit {
+    pub fn lookup(&self, expiry_era: u64) -> Option<MortalBucketCommit> {
+        self.buckets.iter().copied().find(|b| b.expiry_era == expiry_era)
+    }
+
+    pub fn upsert(&mut self, nb: MortalBucketCommit) {
+        if let Some(slot) = self.buckets.iter_mut().find(|b| b.expiry_era == nb.expiry_era) {
+            *slot = nb;
+        } else {
+            self.buckets.push(nb);
+            self.buckets.sort_by_key(|b| b.expiry_era);
+        }
+    }
+
+    pub fn evict_expired(&mut self, new_era: u64) -> usize {
+        let before = self.buckets.len();
+        self.buckets.retain(|b| b.expiry_era >= new_era);
+        before - self.buckets.len()
+    }
+
+    pub fn digest(&self) -> Digest50 {
+        let mut buf = Vec::with_capacity(8 + self.buckets.len() * (8 + DIGEST_BYTES + 8));
+        buf.extend_from_slice(&(self.buckets.len() as u64).to_le_bytes());
+        for b in &self.buckets {
+            buf.extend_from_slice(&b.expiry_era.to_le_bytes());
+            buf.extend_from_slice(&b.nft_root);
+            buf.extend_from_slice(&b.nft_next_free.to_le_bytes());
+        }
+        digest50_tagged(b"layerless.mortal_ring.commit.v1", &[&buf])
+    }
+}
+
+/// Mortal era validity-window & coarse-bucket alignment check matching
+/// `PanZk.Layerless.Spine.mortalWindowOk`:
+/// every mortal turn's `expiry_era` must satisfy `current_era <= exp <= current_era + max_window`
+/// AND `exp % bucket_stride == 0` (`bucket_stride > 0`).
+pub const fn mortal_window_ok(
+    current_era: u64,
+    max_window: u64,
+    bucket_stride: u64,
+    expiry_era: Option<u64>,
+) -> bool {
+    match expiry_era {
+        None => true,
+        Some(exp) => {
+            bucket_stride > 0
+                && exp >= current_era
+                && (exp - current_era) <= max_window
+                && exp % bucket_stride == 0
+        }
+    }
+}
+
+/// Upper bound on the number of simultaneously live coarse mortal buckets
+/// (`PanZk.Layerless.Spine.active_mortal_buckets_le`): `max_window / bucket_stride + 1`.
+pub const fn max_active_mortal_buckets(max_window: u64, bucket_stride: u64) -> u64 {
+    if bucket_stride == 0 {
+        0
+    } else {
+        (max_window / bucket_stride) + 1
+    }
+}
+
+/// Quantize a desired expiry era upward to the nearest valid coarse bucket boundary
+/// (`exp % bucket_stride == 0`).
+pub const fn align_mortal_expiry(target_era: u64, bucket_stride: u64) -> u64 {
+    if bucket_stride == 0 {
+        return target_era;
+    }
+    let rem = target_era % bucket_stride;
+    if rem == 0 {
+        target_era
+    } else {
+        target_era.saturating_add(bucket_stride - rem)
+    }
+}
+
+/// Full-node `ERA`-windowed ring of evictable coarse-bucketed mortal `SortedGapTree` trees
+/// (`PanZk.Layerless.Spine.MortalNullifierRing`).
+#[derive(Clone, Debug)]
+pub struct MortalNullifierRing {
+    current_era: u64,
+    max_window: u64,
+    bucket_stride: u64,
+    nft_depth: usize,
+    buckets: BTreeMap<u64, SortedGapTree>,
+}
+
+impl MortalNullifierRing {
+    pub fn new(
+        start_era: u64,
+        max_window: u64,
+        bucket_stride: u64,
+        nft_depth: usize,
+    ) -> Result<Self, SpineError> {
+        if bucket_stride == 0 {
+            return Err(SpineError::InvalidParams("mortal_bucket_stride must be positive"));
+        }
+        // Validate depth eagerly using a fresh SortedGapTree.
+        let _ = SortedGapTree::new(nft_depth)?;
+        Ok(Self {
+            current_era: start_era,
+            max_window,
+            bucket_stride,
+            nft_depth,
+            buckets: BTreeMap::new(),
+        })
+    }
+
+    pub fn current_era(&self) -> u64 {
+        self.current_era
+    }
+
+    pub fn max_window(&self) -> u64 {
+        self.max_window
+    }
+
+    pub fn bucket_stride(&self) -> u64 {
+        self.bucket_stride
+    }
+
+    pub fn max_live_buckets(&self) -> u64 {
+        max_active_mortal_buckets(self.max_window, self.bucket_stride)
+    }
+
+    pub fn nft_depth(&self) -> usize {
+        self.nft_depth
+    }
+
+    pub fn live_bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    pub fn window_valid(&self, expiry_era: u64) -> bool {
+        mortal_window_ok(self.current_era, self.max_window, self.bucket_stride, Some(expiry_era))
+    }
+
+    pub fn bucket(&self, expiry_era: u64) -> Option<&SortedGapTree> {
+        self.buckets.get(&expiry_era)
+    }
+
+    /// Bytes retained for `expiry_era` (`100` bytes per live `GapLeaf`, `0` once evicted!).
+    pub fn bytes_for_expiry(&self, expiry_era: u64) -> usize {
+        self.buckets
+            .get(&expiry_era)
+            .map_or(0, |t| (t.next_free_idx() as usize).saturating_mul(2 * DIGEST_BYTES))
+    }
+
+    /// Total bytes retained across all expired buckets (`expiry_era < current_era`).
+    /// Always `0` after [`Self::advance_era`].
+    pub fn expired_bytes(&self) -> usize {
+        self.buckets
+            .iter()
+            .filter(|&(&exp, _)| exp < self.current_era)
+            .map(|(_, t)| (t.next_free_idx() as usize).saturating_mul(2 * DIGEST_BYTES))
+            .sum()
+    }
+
+    pub fn contains_nullifier(&self, expiry_era: u64, nf: &Digest50) -> bool {
+        self.buckets.get(&expiry_era).is_some_and(|t| t.contains_nullifier(nf))
+    }
+
+    /// Snapshot the consensus [`MortalRingCommit`] over all currently live buckets.
+    pub fn commit(&self) -> MortalRingCommit {
+        let buckets = self
+            .buckets
+            .iter()
+            .map(|(&expiry_era, tree)| MortalBucketCommit {
+                expiry_era,
+                nft_root: tree.root(),
+                nft_next_free: tree.next_free_idx(),
+            })
+            .collect();
+        MortalRingCommit { buckets }
+    }
+
+    /// Check window guard and insert sorted nullifiers into `expiry_era`'s bucket.
+    pub fn insert_mortal(
+        &mut self,
+        expiry_era: u64,
+        sorted_nfs: &[Digest50],
+    ) -> Result<BatchInsertWitness, SpineError> {
+        if !self.window_valid(expiry_era) {
+            return Err(SpineError::MortalWindowViolation {
+                turn_idx: 0,
+                expiry_era,
+                current_era: self.current_era,
+                max_window: self.max_window,
+                bucket_stride: self.bucket_stride,
+            });
+        }
+        if sorted_nfs.is_empty() {
+            return Err(SpineError::MortalBucketRejected("empty mortal nullifier batch".into()));
+        }
+        let tree = match self.buckets.get_mut(&expiry_era) {
+            Some(t) => t,
+            None => {
+                let fresh = SortedGapTree::new(self.nft_depth)?;
+                self.buckets.entry(expiry_era).or_insert(fresh)
+            }
+        };
+        Ok(tree.apply_batch(sorted_nfs)?)
+    }
+
+    /// Monotonically advance `current_era` to `new_era` and evict ALL buckets with
+    /// `expiry_era < new_era` down to `0` permanent bytes!
+    pub fn advance_era(&mut self, new_era: u64) -> Result<usize, SpineError> {
+        if new_era < self.current_era {
+            return Err(SpineError::MortalBucketRejected("era must advance monotonically".into()));
+        }
+        self.current_era = new_era;
+        let before = self.buckets.len();
+        self.buckets.retain(|&exp, _| exp >= new_era);
+        Ok(before - self.buckets.len())
+    }
+}
+
+/// The pruned Tier-2 spine state (`PanZk.Layerless.Spine.NecessityState`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NecessityState {
+    pub tct_root: Digest50,
+    pub nft_root: Digest50,
+    pub nft_next_free: u64,
+    pub era_ring: EraRing,
+    pub fee_excess: i64,
+    pub height: u64,
+    pub cum_work: u128,
+    pub weight_registry_root: Digest50,
+    pub mortal_ring: MortalRingCommit,
+}
+
+/// Bucket silhouette class (`PanZk.Layerless.Spine.EnvelopeBucket`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvelopeBucket {
+    Small,
+    Large,
+}
+
+impl EnvelopeBucket {
+    /// Nullifiers and commitments per side of a bucket (`EnvelopeBucket.k`).
+    pub const fn k(self) -> usize {
+        match self {
+            EnvelopeBucket::Small => 2,
+            EnvelopeBucket::Large => 8,
+        }
+    }
+
+    const fn tag(self) -> u8 {
+        match self {
+            EnvelopeBucket::Small => 0,
+            EnvelopeBucket::Large => 1,
+        }
+    }
+}
+
+/// Parameters governing the layerless spine transition (`PanZk.Layerless.Spine.SpineParams`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpineParams {
+    pub native_asset: u64,
+    pub target_gas: i64,
+    pub small_weight: i64,
+    pub large_weight: i64,
+    pub small_factor: u64,
+    pub large_factor: u64,
+    pub fee_den: u64,
+    pub era_len: u64,
+    pub era_window: usize,
+    pub mortal_window_eras: u64,
+    pub mortal_bucket_stride: u64,
+    pub nft_depth: usize,
+    pub tct_depth: usize,
+    pub zk_profile: BinZkProfile,
+    pub zk_pcs_mode: ZkPcsMode,
+}
+
+impl SpineParams {
+    pub fn validate(&self) -> Result<(), SpineError> {
+        if self.fee_den == 0 {
+            return Err(SpineError::InvalidParams("fee_den must be positive"));
+        }
+        if self.era_len == 0 {
+            return Err(SpineError::InvalidParams("era_len must be positive"));
+        }
+        if self.era_window == 0 {
+            return Err(SpineError::InvalidParams("era_window must be positive"));
+        }
+        if self.mortal_bucket_stride == 0 {
+            return Err(SpineError::InvalidParams("mortal_bucket_stride must be positive"));
+        }
+        if self.tct_depth == 0 || self.tct_depth > MAX_TCT4_DEPTH {
+            return Err(SpineError::InvalidParams("tct_depth out of range 1..=16"));
+        }
+        Ok(())
+    }
+
+    pub const fn max_active_mortal_buckets(&self) -> u64 {
+        max_active_mortal_buckets(self.mortal_window_eras, self.mortal_bucket_stride)
+    }
+
+    pub const fn bucket_weight(&self, bucket: EnvelopeBucket) -> i64 {
+        match bucket {
+            EnvelopeBucket::Small => self.small_weight,
+            EnvelopeBucket::Large => self.large_weight,
+        }
+    }
+
+    pub const fn bucket_factor(&self, bucket: EnvelopeBucket) -> u64 {
+        match bucket {
+            EnvelopeBucket::Small => self.small_factor,
+            EnvelopeBucket::Large => self.large_factor,
+        }
+    }
+}
+
+/// Era tag every envelope of the current era must carry (`SpineTransition.eraTag`).
+pub const fn era_tag(s: &NecessityState) -> u8 {
+    (s.era_ring.era % 256) as u8
+}
+
+/// `(tct_root, fee_excess)` pinned at the start of the current era (`SpineTransition.pinned`).
+pub fn pinned(s: &NecessityState) -> (Digest50, i64) {
+    s.era_ring.anchors.first().copied().unwrap_or((s.tct_root, s.fee_excess))
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Orchard Reorg-Invariant Nullifier Derivation (`SpineTransition.lean §3`)
+// ---------------------------------------------------------------------------------------------
+
+/// Encode `"RHO" || nf_in_0 || j` (`SpineTransition.encRho`).
+pub fn enc_rho(nf0: &Digest50, j: u8) -> [u8; 54] {
+    let mut out = [0u8; 54];
+    out[..3].copy_from_slice(TAG_RHO);
+    out[3..53].copy_from_slice(nf0);
+    out[53] = j;
+    out
+}
+
+/// Derive `rho_j = TurboShake12("RHO" || nf_in_0 || j)` (`SpineTransition.rhoOf`).
+pub fn rho_of(nf0: &Digest50, j: u8) -> Digest50 {
+    let pre = enc_rho(nf0, j);
+    let mut out = [0u8; DIGEST_BYTES];
+    turboshake256(&pre, DOMAIN_SPINE_HASH, &mut out);
+    out
+}
+
+/// Encode `"NF" || nk || rho` (`SpineTransition.encNf`).
+pub fn enc_nf(nk: &Digest50, rho: &Digest50) -> [u8; 102] {
+    let mut out = [0u8; 102];
+    out[..2].copy_from_slice(TAG_NF);
+    out[2..52].copy_from_slice(nk);
+    out[52..102].copy_from_slice(rho);
+    out
+}
+
+/// Derive `nf = TurboShake12("NF" || nk || rho)` (`SpineTransition.nfOf`).
+pub fn nf_of(nk: &Digest50, rho: &Digest50) -> Digest50 {
+    let pre = enc_nf(nk, rho);
+    let mut out = [0u8; DIGEST_BYTES];
+    turboshake256(&pre, DOMAIN_SPINE_HASH, &mut out);
+    out
+}
+
+/// Reorg-invariant output nullifier `nf = H("NF" || nk || H("RHO" || nf_in_0 || j))`
+/// (`SpineTransition.outputNf`). Independent of block/tree position.
+pub fn output_nf(nk: &Digest50, nf0: &Digest50, j: u8) -> Digest50 {
+    nf_of(nk, &rho_of(nf0, j))
+}
+
+/// Encode `"EPH_NOTE_V1" || asset_le8 || amount_le8 || nf_50 || salt_32` (`109` bytes),
+/// matching `PanZk.Layerless.Spine.encEphemeralNote` byte-for-byte.
+pub fn enc_ephemeral_note(asset: u64, amount: u64, nf: &Digest50, salt: &[u8; 32]) -> [u8; 109] {
+    let mut out = [0u8; 109];
+    out[..11].copy_from_slice(TAG_EPHEMERAL_NOTE);
+    out[11..19].copy_from_slice(&asset.to_le_bytes());
+    out[19..27].copy_from_slice(&amount.to_le_bytes());
+    out[27..77].copy_from_slice(nf);
+    out[77..109].copy_from_slice(salt);
+    out
+}
+
+/// Authenticated intra-batch ephemeral note commitment (`PanZk.Layerless.Spine.ephemeralNoteCm`),
+/// binding `(asset, amount, nf, salt)` without exposing the spending key `nk`.
+pub fn ephemeral_note_cm(asset: u64, amount: u64, nf: &Digest50, salt: &[u8; 32]) -> Digest50 {
+    let pre = enc_ephemeral_note(asset, amount, nf, salt);
+    let mut out = [0u8; DIGEST_BYTES];
+    turboshake256(&pre, DOMAIN_SPINE_HASH, &mut out);
+    out
+}
+
+/// Authenticated intra-batch ephemeral note cut-elimination link
+/// (`PanZk.Layerless.Spine.EphemeralLink`): cancels output
+/// `turns[producer_turn].cms[producer_out_slot]` against input
+/// `turns[consumer_turn].nfs[consumer_in_slot]` inside the same spine block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EphemeralLink {
+    pub producer_turn: usize,
+    pub producer_out_slot: usize,
+    pub consumer_turn: usize,
+    pub consumer_in_slot: usize,
+    pub cm: Digest50,
+    pub nf: Digest50,
+    pub asset: u64,
+    pub amount: u64,
+    pub salt: [u8; 32],
+}
+
+/// Result of running [`cut_eliminate_batch`] across a block's turns and ephemeral links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutEliminatedBatch {
+    pub eternal_nfs: Vec<Digest50>,
+    pub mortal_nfs: BTreeMap<u64, Vec<Digest50>>,
+    pub surviving_cms: Vec<Digest50>,
+    pub eliminated_count: usize,
+}
+
+/// Extract verified `(input_legs, output_legs)` as `(asset, amount)` multisets from a turn proof
+/// so [`cut_eliminate_batch`] can verify every cut against the turns' proven conservation legs.
+fn turn_proof_legs<P>(proof: &TurnProof<P>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let mut ins = Vec::new();
+    let mut outs = Vec::new();
+    match proof {
+        TurnProof::ConservationK4(p) => {
+            for leg in &p.legs {
+                if leg.is_output {
+                    outs.push((leg.asset, leg.amount));
+                } else {
+                    ins.push((leg.asset, leg.amount));
+                }
+            }
+        }
+        TurnProof::PermutedConservationK4(p) => {
+            for leg in &p.unsorted_legs {
+                if leg.is_output {
+                    outs.push((leg.asset, leg.amount));
+                } else {
+                    ins.push((leg.asset, leg.amount));
+                }
+            }
+        }
+        TurnProof::BushelTab(p) => {
+            for leg in &p.conservation.legs {
+                if leg.is_output {
+                    outs.push((leg.asset, leg.amount));
+                } else {
+                    ins.push((leg.asset, leg.amount));
+                }
+            }
+        }
+        TurnProof::PaywordTab(p) => {
+            for leg in &p.conservation.legs {
+                if leg.is_output {
+                    outs.push((leg.asset, leg.amount));
+                } else {
+                    ins.push((leg.asset, leg.amount));
+                }
+            }
+        }
+        TurnProof::CoReceipt(p) => {
+            for leg in &p.conservation.legs {
+                if leg.is_output {
+                    outs.push((leg.asset, leg.amount));
+                } else {
+                    ins.push((leg.asset, leg.amount));
+                }
+            }
+        }
+    }
+    (ins, outs)
+}
+
+/// **Intra-batch ephemeral note cut-elimination (`cut_eliminate_batch`)**, matching
+/// `PanZk.Layerless.Spine.cutEliminateBatch`:
+///
+/// Validates every [`EphemeralLink`] for:
+/// 1. Strict causal DAG order (`producer_turn < consumer_turn < turns.len()`);
+/// 2. Linearity (no producer output slot or consumer input slot cut more than once);
+/// 3. Exact slot binding (`turns[i].cms[out_slot] == cm`, `turns[j].nfs[in_slot] == nf`);
+/// 4. Cryptographic commitment authentication (`cm == ephemeral_note_cm(asset, amount, &nf, &salt)`);
+/// 5. Exact per-turn conservation-leg matching (the producer turn's verified proof outputs
+///    `(asset, amount)` and the consumer turn's verified proof consumes `(asset, amount)`).
+///
+/// Eliminates the cancelled `(cm, nf)` pairs from persistent TCT and NFT/mortal-ring I/O while
+/// leaving every turn's burned fee 100% intact.
+pub fn cut_eliminate_batch<P>(
+    turns: &[TurnEnvelope<P>],
+    links: &[EphemeralLink],
+) -> Result<CutEliminatedBatch, SpineError> {
+    let mut cut_outs: HashSet<(usize, usize)> = HashSet::with_capacity(links.len());
+    let mut cut_ins: HashSet<(usize, usize)> = HashSet::with_capacity(links.len());
+
+    // Remaining unmatched verified legs per turn: (in_legs, out_legs) multisets.
+    let mut remaining_legs: Vec<(Vec<(u64, u64)>, Vec<(u64, u64)>)> =
+        turns.iter().map(|t| turn_proof_legs(&t.proof)).collect();
+
+    for (idx, link) in links.iter().enumerate() {
+        if link.producer_turn >= link.consumer_turn || link.consumer_turn >= turns.len() {
+            return Err(SpineError::EphemeralCutRejected(format!(
+                "link {idx}: invalid causal order ({} -> {} of {})",
+                link.producer_turn,
+                link.consumer_turn,
+                turns.len()
+            )));
+        }
+        let prod = &turns[link.producer_turn];
+        let cons = &turns[link.consumer_turn];
+        let Some(&cm_slot) = prod.cms.get(link.producer_out_slot) else {
+            return Err(SpineError::EphemeralCutRejected(format!(
+                "link {idx}: producer_out_slot {} out of bounds",
+                link.producer_out_slot
+            )));
+        };
+        let Some(&nf_slot) = cons.nfs.get(link.consumer_in_slot) else {
+            return Err(SpineError::EphemeralCutRejected(format!(
+                "link {idx}: consumer_in_slot {} out of bounds",
+                link.consumer_in_slot
+            )));
+        };
+        if cm_slot != link.cm || nf_slot != link.nf {
+            return Err(SpineError::EphemeralCutRejected(format!(
+                "link {idx}: cm/nf slot binding mismatch"
+            )));
+        }
+        if ephemeral_note_cm(link.asset, link.amount, &link.nf, &link.salt) != link.cm {
+            return Err(SpineError::EphemeralCutRejected(format!(
+                "link {idx}: ephemeral note commitment authentication failed"
+            )));
+        }
+        if !cut_outs.insert((link.producer_turn, link.producer_out_slot)) {
+            return Err(SpineError::EphemeralCutRejected(format!(
+                "link {idx}: double-cut of producer slot ({}, {})",
+                link.producer_turn, link.producer_out_slot
+            )));
+        }
+        if !cut_ins.insert((link.consumer_turn, link.consumer_in_slot)) {
+            return Err(SpineError::EphemeralCutRejected(format!(
+                "link {idx}: double-cut of consumer slot ({}, {})",
+                link.consumer_turn, link.consumer_in_slot
+            )));
+        }
+        // Match and consume one verified output leg on producer and one input leg on consumer.
+        let prod_outs = &mut remaining_legs[link.producer_turn].1;
+        let Some(pos_out) = prod_outs.iter().position(|&l| l == (link.asset, link.amount)) else {
+            return Err(SpineError::EphemeralCutRejected(format!(
+                "link {idx}: producer turn {} lacks output leg ({}, {})",
+                link.producer_turn, link.asset, link.amount
+            )));
+        };
+        prod_outs.swap_remove(pos_out);
+
+        let cons_ins = &mut remaining_legs[link.consumer_turn].0;
+        let Some(pos_in) = cons_ins.iter().position(|&l| l == (link.asset, link.amount)) else {
+            return Err(SpineError::EphemeralCutRejected(format!(
+                "link {idx}: consumer turn {} lacks input leg ({}, {})",
+                link.consumer_turn, link.asset, link.amount
+            )));
+        };
+        cons_ins.swap_remove(pos_in);
+    }
+
+    let mut eternal_nfs = Vec::new();
+    let mut mortal_nfs: BTreeMap<u64, Vec<Digest50>> = BTreeMap::new();
+    let mut surviving_cms = Vec::new();
+
+    for (t_idx, turn) in turns.iter().enumerate() {
+        for (slot, &nf) in turn.nfs.iter().enumerate() {
+            if !cut_ins.contains(&(t_idx, slot)) {
+                match turn.expiry_era {
+                    None => eternal_nfs.push(nf),
+                    Some(exp) => mortal_nfs.entry(exp).or_default().push(nf),
+                }
+            }
+        }
+        for (slot, &cm) in turn.cms.iter().enumerate() {
+            if !cut_outs.contains(&(t_idx, slot)) {
+                surviving_cms.push(cm);
+            }
+        }
+    }
+
+    Ok(CutEliminatedBatch {
+        eternal_nfs,
+        mortal_nfs,
+        surviving_cms,
+        eliminated_count: links.len(),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Era-Pinned Burned `fake_exp` Fee & Exact Signed Telescoping (`SpineTransition.lean §4`)
+// ---------------------------------------------------------------------------------------------
+
+/// Integer Taylor accumulation of `factor * e^(num / den)` with 128-step fuel, matching
+/// `PanZk.Layerless.Spine.fakeExpNat` step for step.
+pub fn fake_exp_nat(factor: u64, num: u64, den: u64) -> u64 {
+    assert!(den > 0, "fake_exp denominator must be positive");
+    let num128 = num as u128;
+    let den128 = den as u128;
+    let mut acc = (factor as u128).saturating_mul(den128);
+    let mut out: u128 = 0;
+    for i in 1u128..=128 {
+        if acc == 0 {
+            break;
+        }
+        out = out.saturating_add(acc);
+        acc = acc.saturating_mul(num128) / den128.saturating_mul(i);
+    }
+    (out / den128).min(u64::MAX as u128) as u64
+}
+
+/// Signed unclamped exponential `factor * e^(x / den)` (`PanZk.Layerless.Spine.fakeExp`).
+pub fn fake_exp(factor: u64, x: i64, den: u64) -> u64 {
+    assert!(den > 0, "fake_exp denominator must be positive");
+    if x >= 0 {
+        fake_exp_nat(factor, x as u64, den)
+    } else {
+        let abs_x = (-(x as i128)) as u64;
+        let denom = fake_exp_nat(factor, abs_x, den).max(1) as u128;
+        let num = (factor as u128) * (factor as u128);
+        (num / denom).min(u64::MAX as u128) as u64
+    }
+}
+
+/// Uniform scalar fee per `(era, bucket)` (`SpineTransition.envelopeFee`).
+pub fn envelope_fee(params: &SpineParams, state: &NecessityState, bucket: EnvelopeBucket) -> u64 {
+    let (_, era_excess) = pinned(state);
+    fake_exp(params.bucket_factor(bucket), era_excess, params.fee_den)
+}
+
+/// Era ring after a block (`SpineTransition.nextEraRing`).
+pub fn next_era_ring(
+    params: &SpineParams,
+    state: &NecessityState,
+    tct_post: Digest50,
+    excess_post: i64,
+) -> EraRing {
+    if (state.height + 1).is_multiple_of(params.era_len) {
+        let mut anchors = Vec::with_capacity((state.era_ring.anchors.len() + 1).min(params.era_window));
+        anchors.push((tct_post, excess_post));
+        for &a in state.era_ring.anchors.iter().take(params.era_window.saturating_sub(1)) {
+            anchors.push(a);
+        }
+        EraRing { era: state.era_ring.era + 1, anchors }
+    } else {
+        state.era_ring.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Sparse 4-ary `TurboShake12` Tiered Commitment Tree (`Tct4`)
+// ---------------------------------------------------------------------------------------------
+
+const TCT4_EMPTY_LEAF: Digest50 = [0u8; DIGEST_BYTES];
+
+/// Domain-separated 4-ary internal node hash `TurboShake12("TCT4_NODE_V1" || c0 || c1 || c2 || c3)`.
+pub fn hash_tct4_node(children: &[Digest50; 4]) -> Digest50 {
+    let mut pre = [0u8; 12 + 4 * DIGEST_BYTES];
+    pre[..12].copy_from_slice(b"TCT4_NODE_V1");
+    for (k, child) in children.iter().enumerate() {
+        pre[12 + k * DIGEST_BYTES..12 + (k + 1) * DIGEST_BYTES].copy_from_slice(child);
+    }
+    let mut out = [0u8; DIGEST_BYTES];
+    turboshake256(&pre, DOMAIN_TCT_NODE, &mut out);
+    out
+}
+
+/// 4-ary Merkle inclusion opening for one note commitment in [`Tct4`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tct4Opening {
+    pub position: u64,
+    /// Per level from leaf (`0`) up to `depth - 1`: the 3 sibling digests in ascending child order.
+    pub siblings: Vec<[Digest50; 3]>,
+}
+
+/// Sparse append-only 4-ary `TurboShake12` Tiered Commitment Tree for `NecessityState.tct_root`.
+#[derive(Clone, Debug)]
+pub struct Tct4 {
+    depth: usize,
+    next_pos: u64,
+    zero_hashes: Vec<Digest50>,
+    nodes: HashMap<(usize, u64), Digest50>,
+}
+
+impl Tct4 {
+    pub fn new(depth: usize) -> Result<Self, SpineError> {
+        if depth == 0 || depth > MAX_TCT4_DEPTH {
+            return Err(SpineError::InvalidParams("tct_depth out of range 1..=16"));
+        }
+        let mut zero_hashes = Vec::with_capacity(depth + 1);
+        zero_hashes.push(TCT4_EMPTY_LEAF);
+        for _ in 0..depth {
+            let z = *zero_hashes.last().unwrap();
+            zero_hashes.push(hash_tct4_node(&[z, z, z, z]));
+        }
+        Ok(Self { depth, next_pos: 0, zero_hashes, nodes: HashMap::new() })
+    }
+
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub fn capacity(&self) -> u64 {
+        1u64 << (2 * self.depth)
+    }
+
+    pub fn len(&self) -> u64 {
+        self.next_pos
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.next_pos == 0
+    }
+
+    pub fn root(&self) -> Digest50 {
+        self.node_hash(self.depth, 0)
+    }
+
+    fn node_hash(&self, level: usize, idx: u64) -> Digest50 {
+        self.nodes.get(&(level, idx)).copied().unwrap_or(self.zero_hashes[level])
+    }
+
+    /// Append one note commitment and update the root path.
+    pub fn append(&mut self, cm: Digest50) -> Result<u64, SpineError> {
+        if self.next_pos >= self.capacity() {
+            return Err(SpineError::TctFull);
+        }
+        let pos = self.next_pos;
+        self.next_pos += 1;
+        let mut idx = pos;
+        let mut cur = cm;
+        self.nodes.insert((0, idx), cur);
+        for level in 0..self.depth {
+            let parent = idx >> 2;
+            let base = parent << 2;
+            let slot = (idx & 3) as usize;
+            let mut children = [
+                self.node_hash(level, base),
+                self.node_hash(level, base + 1),
+                self.node_hash(level, base + 2),
+                self.node_hash(level, base + 3),
+            ];
+            children[slot] = cur;
+            cur = hash_tct4_node(&children);
+            self.nodes.insert((level + 1, parent), cur);
+            idx = parent;
+        }
+        Ok(pos)
+    }
+
+    /// Append a batch of commitments (`tctAppend`) and return the post-state root.
+    pub fn append_batch(&mut self, cms: &[Digest50]) -> Result<Digest50, SpineError> {
+        if self.next_pos.saturating_add(cms.len() as u64) > self.capacity() {
+            return Err(SpineError::TctFull);
+        }
+        for &cm in cms {
+            self.append(cm)?;
+        }
+        Ok(self.root())
+    }
+
+    /// Compute a 4-ary Merkle inclusion opening for a previously appended commitment at `pos`.
+    pub fn opening(&self, pos: u64) -> Option<Tct4Opening> {
+        if pos >= self.next_pos {
+            return None;
+        }
+        let mut siblings = Vec::with_capacity(self.depth);
+        let mut idx = pos;
+        for level in 0..self.depth {
+            let base = (idx >> 2) << 2;
+            let slot = (idx & 3) as usize;
+            let mut sibs = [TCT4_EMPTY_LEAF; 3];
+            let mut out_k = 0;
+            for c in 0..4 {
+                if c != slot {
+                    sibs[out_k] = self.node_hash(level, base + c as u64);
+                    out_k += 1;
+                }
+            }
+            siblings.push(sibs);
+            idx >>= 2;
+        }
+        Some(Tct4Opening { position: pos, siblings })
+    }
+
+    /// Verify a 4-ary Merkle inclusion opening against an era-pinned `root`.
+    pub fn verify_opening(root: &Digest50, cm: &Digest50, opening: &Tct4Opening) -> bool {
+        let mut cur = *cm;
+        let mut idx = opening.position;
+        for sibs in &opening.siblings {
+            let slot = (idx & 3) as usize;
+            let mut children = [TCT4_EMPTY_LEAF; 4];
+            let mut in_k = 0;
+            for c in 0..4 {
+                if c == slot {
+                    children[c] = cur;
+                } else {
+                    children[c] = sibs[in_k];
+                    in_k += 1;
+                }
+            }
+            cur = hash_tct4_node(&children);
+            idx >>= 2;
+        }
+        &cur == root
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Turn Proofs Over Real Lean-Emitted Circuits (`conservation_k4`, `permuted_conservation_k4`, `tab_escrow`)
+// ---------------------------------------------------------------------------------------------
+
+/// One sorted conservation leg matching `PanZk.Layerless.WprgEmit` (`K = 4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConservationK4Leg {
+    pub asset: u64,
+    pub amount: u64,
+    pub is_output: bool,
+    pub same_next: bool,
+}
+
+/// One unsorted conservation leg matching `PanZk.Layerless.PermutedConservation.RawLeg` (`2K = 8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermutedRawLeg {
+    pub asset: u64,
+    pub amount: u64,
+    pub is_output: bool,
+}
+
+/// Hiding `ZkSlab` proof of the Lean-emitted `conservation_k4.wprog` kernel bound to a turn envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConservationK4Proof {
+    pub anchor_tct_root: Digest50,
+    pub native_asset: u64,
+    pub fee: u64,
+    pub legs: [ConservationK4Leg; 4],
+    pub word_proof: WordAndZkProof,
+    pub wiring_proof: WiringZkProof,
+    pub opening: ZkSlabOpening,
+}
+
+impl ConservationK4Proof {
+    /// Assemble the 25-word input vector of `PanZk.Layerless.WprgEmit.kernelS`.
+    pub fn input_words(native_asset: u64, fee: u64, legs: &[ConservationK4Leg; 4]) -> [u64; 25] {
+        let mut out = [0u64; 25];
+        out[7] = native_asset;
+        out[8] = fee;
+        for (i, leg) in legs.iter().enumerate() {
+            out[9 + 4 * i] = leg.asset;
+            out[10 + 4 * i] = leg.amount;
+            out[11 + 4 * i] = u64::from(leg.is_output);
+            out[12 + 4 * i] = u64::from(leg.same_next);
+        }
+        out
+    }
+
+    fn digest(&self) -> Digest50 {
+        let mut words = Vec::with_capacity(25 * 8);
+        for w in Self::input_words(self.native_asset, self.fee, &self.legs) {
+            words.extend_from_slice(&w.to_le_bytes());
+        }
+        digest50_tagged(b"layerless.proof.conservation_k4", &[&self.anchor_tct_root, &words])
+    }
+}
+
+/// Hiding `ZkSlab` proof of the Lean-emitted `permuted_conservation_k4.slbc` circuit (unsorted
+/// 8-leg `SelfShout` bijection + strict-run 128-bit conservation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermutedConservationK4Proof {
+    pub anchor_tct_root: Digest50,
+    /// `[sp, mint, burn]` (`Target.fee native fee` is `[native, 0, fee]`).
+    pub target: [u64; 3],
+    pub unsorted_legs: [PermutedRawLeg; 8],
+    pub slab_proof: SlabCircuitProof,
+}
+
+impl PermutedConservationK4Proof {
+    /// Assemble the 27 public I/O words matching `PermutedConservation.encodePubIo`.
+    pub fn pub_io(target: [u64; 3], legs: &[PermutedRawLeg; 8]) -> [u64; 27] {
+        let mut out = [0u64; 27];
+        out[0] = target[0];
+        out[1] = target[1];
+        out[2] = target[2];
+        for (i, leg) in legs.iter().enumerate() {
+            out[3 + 3 * i] = leg.asset;
+            out[4 + 3 * i] = leg.amount;
+            out[5 + 3 * i] = u64::from(leg.is_output);
+        }
+        out
+    }
+
+    fn digest(&self) -> Digest50 {
+        let mut words = Vec::with_capacity(27 * 8);
+        for w in Self::pub_io(self.target, &self.unsorted_legs) {
+            words.extend_from_slice(&w.to_le_bytes());
+        }
+        digest50_tagged(b"layerless.proof.permuted_conservation_k4", &[&self.anchor_tct_root, &words])
+    }
+}
+
+/// Joint proof for a `TabEscrowBushel` turn: authenticates the [`SignedCall`] on [`BushelHost`],
+/// verifies a hiding `ZkSlab` [`WordBundleZkProof`] over Lean's pinned `tab_escrow.wprog`, and
+/// verifies the accompanying `conservation_k4.wprog` proof carrying the escrow delta and era-pinned fee.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BushelTabTurnProof<P = core::convert::Infallible> {
+    pub anchor_tct_root: Digest50,
+    pub call: SignedCall<P>,
+    pub tab_state_before: TabState,
+    pub tab_stmt: WordBundleStatement,
+    pub tab_proof: WordBundleZkProof,
+    pub conservation: ConservationK4Proof,
+}
+
+impl<P> BushelTabTurnProof<P> {
+    fn digest(&self) -> Digest50 {
+        let call_msg = self.call.message();
+        let cons_dig = self.conservation.digest();
+        digest50_tagged(
+            b"layerless.proof.bushel_tab",
+            &[&self.anchor_tct_root, &call_msg, &cons_dig],
+        )
+    }
+}
+
+/// Permissionless `108 B` `dregg-tab` `DVCH0001` 24-round `Keccak-256` PayWord voucher settlement
+/// turn on [`LayerlessSpineHost`]: settles the voucher against a PayWord-anchored `Tab` escrow on
+/// [`BushelHost`] (cross-checked against Lean's `tab_escrow.wprog`) and binds the emitted payout
+/// and era-pinned burned fee inside a hiding `ZkSlab` [`ConservationK4Proof`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaywordTabTurnProof {
+    pub anchor_tct_root: Digest50,
+    pub bushel_id: BushelId,
+    pub instance_id: InstanceId,
+    pub voucher_bytes: [u8; TAB_VOUCHER_WIRE_BYTES],
+    pub conservation: ConservationK4Proof,
+}
+
+impl PaywordTabTurnProof {
+    fn digest(&self) -> Digest50 {
+        let cons_dig = self.conservation.digest();
+        digest50_tagged(
+            b"layerless.proof.payword_tab",
+            &[
+                &self.anchor_tct_root,
+                &self.bushel_id.to_le_bytes(),
+                &self.instance_id.to_le_bytes(),
+                &self.voucher_bytes,
+                &cons_dig,
+            ],
+        )
+    }
+}
+
+/// Proof carried by a shielded [`TurnEnvelope`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnProof<P = core::convert::Infallible> {
+    ConservationK4(Box<ConservationK4Proof>),
+    PermutedConservationK4(Box<PermutedConservationK4Proof>),
+    BushelTab(Box<BushelTabTurnProof<P>>),
+    PaywordTab(Box<PaywordTabTurnProof>),
+    CoReceipt(Box<AssembledCoReceipt>),
+}
+
+impl<P> TurnProof<P> {
+    pub fn digest(&self) -> Digest50 {
+        match self {
+            TurnProof::ConservationK4(p) => p.digest(),
+            TurnProof::PermutedConservationK4(p) => p.digest(),
+            TurnProof::BushelTab(p) => p.digest(),
+            TurnProof::PaywordTab(p) => p.digest(),
+            TurnProof::CoReceipt(p) => p.digest(),
+        }
+    }
+}
+
+/// A shielded turn envelope with bucket-fixed silhouette (`PanZk.Layerless.Spine.TurnEnvelope`).
+/// Carries no fee field: the burned fee is pinned solely by `(era, bucket)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnEnvelope<P = core::convert::Infallible> {
+    pub nfs: Vec<Digest50>,
+    pub cms: Vec<Digest50>,
+    pub era_idx: u8,
+    pub bucket: EnvelopeBucket,
+    /// `None` = eternal bearer note routed to permanent `SortedGapNft`;
+    /// `Some(exp)` = mortal authority routed to bucket `exp` of [`MortalNullifierRing`].
+    pub expiry_era: Option<u64>,
+    pub proof: TurnProof<P>,
+}
+
+impl<P> TurnEnvelope<P> {
+    /// `TurnEnvelope.wellShaped` (`nfs.len() == bucket.k() && cms.len() == bucket.k()`).
+    pub fn well_shaped(&self) -> bool {
+        self.nfs.len() == self.bucket.k() && self.cms.len() == self.bucket.k()
+    }
+
+    /// Public silhouette observable apart from opaque digests (`TurnEnvelope.silhouette`).
+    /// Honestly includes `expiry_era`, which travels in the clear on the wire; mortal turns
+    /// quantize `expiry_era` to coarse `mortal_bucket_stride` boundaries so at most
+    /// `mortal_window_eras / mortal_bucket_stride + 1` buckets can be live simultaneously.
+    pub fn silhouette(&self) -> (EnvelopeBucket, usize, usize, u8, Option<u64>) {
+        (self.bucket, self.nfs.len(), self.cms.len(), self.era_idx, self.expiry_era)
+    }
+
+    /// Canonical 50-byte digest of the envelope's proof (`TurnEnvelope.proofDigest`).
+    pub fn proof_digest(&self) -> Digest50 {
+        self.proof.digest()
+    }
+}
+
+fn envelope_binding_bytes(
+    anchor_tct_root: &Digest50,
+    era_idx: u8,
+    bucket: EnvelopeBucket,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+    expiry_era: Option<u64>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(73 + (nfs.len() + cms.len()) * DIGEST_BYTES);
+    out.extend_from_slice(anchor_tct_root);
+    out.push(era_idx);
+    out.push(bucket.tag());
+    match expiry_era {
+        None => out.push(0),
+        Some(exp) => {
+            out.push(1);
+            out.extend_from_slice(&exp.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&(nfs.len() as u32).to_le_bytes());
+    for nf in nfs {
+        out.extend_from_slice(nf);
+    }
+    out.extend_from_slice(&(cms.len() as u32).to_le_bytes());
+    for cm in cms {
+        out.extend_from_slice(cm);
+    }
+    out
+}
+
+/// Causal bit-by-bit witness solver for `mul_rows`-free Lean `WPRG` v1 circuits.
+/// Reads every constraint strictly from the decoded Lean `WordCircuitBundle`.
+fn solve_causal_lean_wprg_witness(
+    bundle: &WordCircuitBundle,
+    inputs: &[u64; 25],
+) -> Result<Vec<u64>, SpineError> {
+    if bundle.input_words != inputs.len() || !bundle.mul_rows.is_empty() {
+        return Err(SpineError::Circuit("unexpected conservation_k4.wprog shape".into()));
+    }
+    let sys = &bundle.and_system;
+    if bundle.num_words() != bundle.input_words + sys.num_rows() {
+        return Err(SpineError::Circuit("non-causal conservation_k4.wprog word count".into()));
+    }
+    let mut w = vec![0u64; bundle.num_words()];
+    w[..inputs.len()].copy_from_slice(inputs);
+    for row in 0..sys.num_rows() {
+        let target_word = bundle.input_words + row;
+        let mut val = 0u64;
+        for bit in 0..64 {
+            w[target_word] = val;
+            let [a, b, c] = sys.eval_row(row, &w);
+            if (((a & b) ^ c) >> bit) & 1 != 0 {
+                val |= 1u64 << bit;
+            }
+        }
+        w[target_word] = val;
+        let [a, b, c] = sys.eval_row(row, &w);
+        if (a & b) ^ c != 0 {
+            return Err(SpineError::Circuit(format!("causal solve failed at row {row}")));
+        }
+    }
+    if !bundle.eval_check(&w) {
+        return Err(SpineError::Circuit("solved witness failed conservation_k4.wprog".into()));
+    }
+    Ok(w)
+}
+
+fn build_conservation_k4_wiring(
+    layout: &Layout,
+    co: &WordAndZkCo<'_>,
+    bundle: &WordCircuitBundle,
+    inputs: &[u64; 25],
+) -> Wiring {
+    let mut wiring = Wiring::default();
+    for (idx, &val) in inputs.iter().enumerate() {
+        wiring.fix_word(co.bit_position(layout, idx, 0), val, 64);
+    }
+    // Pin output verdict word (slot 4) to 1 (`conservationWprg_sound_iff`).
+    wiring.fix_word(co.bit_position(layout, bundle.output_offset + 4, 0), 1, 64);
+    wiring
+}
+
+fn conservation_k4_statement_bytes(
+    anchor_tct_root: &Digest50,
+    era_idx: u8,
+    bucket: EnvelopeBucket,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+    expiry_era: Option<u64>,
+    inputs: &[u64; 25],
+) -> Vec<u8> {
+    let env_bind = envelope_binding_bytes(anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era);
+    let mut stmt = Vec::with_capacity(32 + env_bind.len() + 25 * 8);
+    stmt.extend_from_slice(&sha256(CONSERVATION_K4_WPROG_BYTES));
+    stmt.extend_from_slice(&env_bind);
+    for &x in inputs {
+        stmt.extend_from_slice(&x.to_le_bytes());
+    }
+    stmt
+}
+
+/// Prove a sorted `K = 4` conservation turn directly on Lean's pinned `conservation_k4.wprog`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_conservation_k4_proof(
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    bucket: EnvelopeBucket,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+    expiry_era: Option<u64>,
+    native_asset: u64,
+    fee: u64,
+    legs: [ConservationK4Leg; 4],
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<ConservationK4Proof, SpineError> {
+    let bundle = pinned_conservation_k4_bundle()?;
+    let inputs = ConservationK4Proof::input_words(native_asset, fee, &legs);
+    let witness = solve_causal_lean_wprg_witness(bundle, &inputs)?;
+    if witness[bundle.output_offset + 4] != 1 {
+        return Err(SpineError::Circuit("conservation_k4 verdict is 0 (turn does not conserve)".into()));
+    }
+    let sys = &bundle.and_system;
+    let layout = Layout::new(&[("cons", sys.segment_vars())])
+        .map_err(|e| SpineError::Circuit(format!("layout: {e:?}")))?;
+    let co = WordAndZkCo::new(&layout, "cons", sys)
+        .map_err(|e| SpineError::Circuit(format!("word co: {e:?}")))?;
+    let wiring = build_conservation_k4_wiring(&layout, &co, bundle, &inputs);
+    let wiring_zk = WiringZk(&wiring);
+
+    let mut rng = XofRng::from_seed(seed);
+    let mut data = vec![0u64; layout.words()];
+    co.fill(&layout, &witness, &mut data, &mut rng);
+    let shapes = vec![
+        ZkCoProver::mask_degrees(&co, &layout),
+        ZkCoProver::mask_degrees(&wiring_zk, &layout),
+    ];
+    let stmt =
+        conservation_k4_statement_bytes(&anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era, &inputs);
+    let mut tp = BinTranscript::new(PROTOCOL_CONSERVATION_K4);
+    let mut sp = ZkSlabProver::commit_with_mode(
+        layout, &data, &shapes, &stmt, profile, mode, &mut rng, &mut tp,
+    )
+    .map_err(|e| SpineError::Circuit(format!("commit: {e:?}")))?;
+    let word_proof = sp
+        .run(&co, &mut rng, &mut tp)
+        .map_err(|e| SpineError::Circuit(format!("prove word: {e:?}")))?;
+    let wiring_proof = sp
+        .run(&wiring_zk, &mut rng, &mut tp)
+        .map_err(|e| SpineError::Circuit(format!("prove wiring: {e:?}")))?;
+    let opening = sp
+        .open_slab(&mut tp)
+        .map_err(|e| SpineError::Circuit(format!("open: {e:?}")))?;
+    Ok(ConservationK4Proof {
+        anchor_tct_root,
+        native_asset,
+        fee,
+        legs,
+        word_proof,
+        wiring_proof,
+        opening,
+    })
+}
+
+/// Verify a [`ConservationK4Proof`] against Lean's pinned `conservation_k4.wprog`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_conservation_k4_proof(
+    proof: &ConservationK4Proof,
+    era_idx: u8,
+    bucket: EnvelopeBucket,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+    expiry_era: Option<u64>,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+) -> Result<(), SpineError> {
+    let bundle = pinned_conservation_k4_bundle()?;
+    let inputs = ConservationK4Proof::input_words(proof.native_asset, proof.fee, &proof.legs);
+    let sys = &bundle.and_system;
+    let layout = Layout::new(&[("cons", sys.segment_vars())])
+        .map_err(|e| SpineError::Circuit(format!("layout: {e:?}")))?;
+    let co = WordAndZkCo::new(&layout, "cons", sys)
+        .map_err(|e| SpineError::Circuit(format!("word co: {e:?}")))?;
+    let wiring = build_conservation_k4_wiring(&layout, &co, bundle, &inputs);
+    let wiring_zk = WiringZk(&wiring);
+    let shapes = vec![
+        ZkCoProver::mask_degrees(&co, &layout),
+        ZkCoProver::mask_degrees(&wiring_zk, &layout),
+    ];
+    let stmt = conservation_k4_statement_bytes(
+        &proof.anchor_tct_root,
+        era_idx,
+        bucket,
+        nfs,
+        cms,
+        expiry_era,
+        &inputs,
+    );
+    let mut tv = BinTranscript::new(PROTOCOL_CONSERVATION_K4);
+    let mut sv = ZkSlabVerifier::new_with_mode(
+        layout,
+        &shapes,
+        &proof.opening,
+        &stmt,
+        profile,
+        mode,
+        &mut tv,
+    )
+    .map_err(|e| SpineError::Circuit(format!("verifier init: {e:?}")))?;
+    sv.run(&co, &proof.word_proof, &mut tv)
+        .map_err(|e| SpineError::Circuit(format!("verify word: {e:?}")))?;
+    sv.run(&wiring_zk, &proof.wiring_proof, &mut tv)
+        .map_err(|e| SpineError::Circuit(format!("verify wiring: {e:?}")))?;
+    sv.finish_slab(&proof.opening, &mut tv)
+        .map_err(|e| SpineError::Circuit(format!("finish: {e:?}")))
+}
+
+/// Build the exact 436-word witness for `PanZk.Layerless.PermutedConservation.permutedConservationSlab`
+/// from unsorted 8-leg turn inputs and `(sp, mint, burn)` target, matching `stepLocalVal` in Lean.
+pub fn build_permuted_conservation_witness(
+    target: [u64; 3],
+    unsorted: &[PermutedRawLeg; 8],
+) -> Result<Vec<u64>, SpineError> {
+    const UNSORTED_OFF: usize = 3;
+    const PERM_OFF: usize = 27;
+    const INV_OFF: usize = 35;
+    const SORTED_OFF: usize = 43;
+    const W_ZERO: usize = 67;
+    const W_ONE: usize = 68;
+    const INIT_ST_OFF: usize = 69;
+    const STEP_OFF: usize = 74;
+    const STEP_STRIDE: usize = 45;
+    const FINAL_OFF: usize = STEP_OFF + 8 * STEP_STRIDE;
+    const TOTAL_WORDS: usize = FINAL_OFF + 2;
+
+    let mut perm: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    perm.sort_by_key(|&u| (unsorted[u].asset, u));
+    let mut inv: [usize; 8] = [0; 8];
+    for (s, &u) in perm.iter().enumerate() {
+        inv[u] = s;
+    }
+
+    let mut w = vec![0u64; TOTAL_WORDS];
+    w[0] = target[0];
+    w[1] = target[1];
+    w[2] = target[2];
+    for (u, leg) in unsorted.iter().enumerate() {
+        w[UNSORTED_OFF + 3 * u] = leg.asset;
+        w[UNSORTED_OFF + 3 * u + 1] = leg.amount;
+        w[UNSORTED_OFF + 3 * u + 2] = u64::from(leg.is_output);
+    }
+    for s in 0..8 {
+        w[PERM_OFF + s] = perm[s] as u64;
+        w[INV_OFF + s] = inv[s] as u64;
+        let leg = unsorted[perm[s]];
+        w[SORTED_OFF + 3 * s] = leg.asset;
+        w[SORTED_OFF + 3 * s + 1] = leg.amount;
+        w[SORTED_OFF + 3 * s + 2] = u64::from(leg.is_output);
+    }
+    w[W_ZERO] = 0;
+    w[W_ONE] = 1;
+    // Initial state `(credLo, credHi, debLo, debHi, seen) = (0, 0, 0, 0, 0)` already zeroed at 69..74.
+
+    let st_off = |s: usize| -> usize {
+        if s == 0 { INIT_ST_OFF } else { STEP_OFF + (s - 1) * STEP_STRIDE + 40 }
+    };
+
+    for s in 0..8 {
+        let base = STEP_OFF + s * STEP_STRIDE;
+        let st = st_off(s);
+        let out_b = w[SORTED_OFF + 3 * s + 2];
+        let out_hi = out_b << 63;
+        let in_b = out_b ^ 1;
+        let in_hi = in_b << 63;
+        let amt = w[SORTED_OFF + 3 * s + 1];
+        let add_cred = if in_b == 1 { amt } else { 0 };
+        let add_deb = if out_b == 1 { amt } else { 0 };
+        let (c_lo, c_hi, d_lo, d_hi, seen) = (w[st], w[st + 1], w[st + 2], w[st + 3], w[st + 4]);
+        let (c1_lo, c1_ov) = c_lo.overflowing_add(add_cred);
+        let c1_car = u64::from(c1_ov);
+        let c1_hi = c_hi.wrapping_add(c1_car);
+        let (d1_lo, d1_ov) = d_lo.overflowing_add(add_deb);
+        let d1_car = u64::from(d1_ov);
+        let d1_hi = d_hi.wrapping_add(d1_car);
+
+        let a_cur = w[SORTED_OFF + 3 * s];
+        let a_nxt = if s < 7 { w[SORTED_OFF + 3 * (s + 1)] } else { 0 };
+        let sm = if s < 7 && a_cur == a_nxt { 1u64 } else { 0u64 };
+        let sm_hi = sm << 63;
+        let is_cl = if s < 7 { sm ^ 1 } else { 1 };
+        let cl_hi = is_cl << 63;
+        let bnd_lo = if sm == 1 { 0 } else { a_cur };
+        let bnd_hi = if sm == 1 { 1 } else { a_nxt };
+        let bnd_a1 = bnd_lo.wrapping_add(1);
+        let bnd_diff = bnd_hi.wrapping_sub(bnd_a1);
+
+        let sp = w[0];
+        let is_tgt = u64::from(a_cur == sp);
+        let is_tgt_hi = is_tgt << 63;
+        let lt_dir = u64::from(a_cur < sp);
+        let lt_dir_hi = lt_dir << 63;
+        let mx_lo = if lt_dir == 1 { a_cur } else { sp };
+        let mx_hi = if lt_dir == 1 { sp } else { a_cur };
+        let eq_lo = if is_tgt == 1 { 0 } else { mx_lo };
+        let eq_hi = if is_tgt == 1 { 1 } else { mx_hi };
+        let eq_a1 = eq_lo.wrapping_add(1);
+        let eq_diff = eq_hi.wrapping_sub(eq_a1);
+
+        let add_mint = if is_tgt == 1 { w[1] } else { 0 };
+        let add_burn = if is_tgt == 1 { w[2] } else { 0 };
+        let (cf_lo, cf_ov) = c1_lo.overflowing_add(add_mint);
+        let cf_car = u64::from(cf_ov);
+        let cf_hi = c1_hi.wrapping_add(cf_car);
+        let (df_lo, df_ov) = d1_lo.overflowing_add(add_burn);
+        let df_car = u64::from(df_ov);
+        let df_hi = d1_hi.wrapping_add(df_car);
+
+        let close_tgt = is_cl & is_tgt;
+        let next_seen = seen | close_tgt;
+        let nx_c_lo = if is_cl == 1 { 0 } else { c1_lo };
+        let nx_c_hi = if is_cl == 1 { 0 } else { c1_hi };
+        let nx_d_lo = if is_cl == 1 { 0 } else { d1_lo };
+        let nx_d_hi = if is_cl == 1 { 0 } else { d1_hi };
+
+        let locals = [
+            out_hi, in_b, in_hi, add_cred, add_deb, c1_lo, c1_car, c1_hi, d1_lo, d1_car, d1_hi,
+            sm, sm_hi, is_cl, cl_hi, bnd_lo, bnd_hi, bnd_a1, bnd_diff, is_tgt, is_tgt_hi, lt_dir,
+            lt_dir_hi, mx_lo, mx_hi, eq_lo, eq_hi, eq_a1, eq_diff, add_mint, add_burn, cf_lo,
+            cf_car, cf_hi, df_lo, df_car, df_hi, close_tgt, 0, 0, nx_c_lo, nx_c_hi, nx_d_lo,
+            nx_d_hi, next_seen,
+        ];
+        w[base..base + STEP_STRIDE].copy_from_slice(&locals);
+    }
+
+    let seen8 = w[st_off(8) + 4];
+    w[FINAL_OFF] = seen8 ^ 1;
+    w[FINAL_OFF + 1] = w[FINAL_OFF] << 63;
+
+    let circuit = pinned_permuted_conservation_k4_circuit()?;
+    let pub_io = PermutedConservationK4Proof::pub_io(target, unsorted);
+    circuit.check_witness(&pub_io, &w)?;
+    Ok(w)
+}
+
+fn permuted_conservation_context(
+    anchor_tct_root: &Digest50,
+    era_idx: u8,
+    bucket: EnvelopeBucket,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+    expiry_era: Option<u64>,
+) -> Vec<u8> {
+    let bind = envelope_binding_bytes(anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era);
+    let mut ctx = Vec::with_capacity(CONTEXT_PERMUTED_CONSERVATION.len() + bind.len());
+    ctx.extend_from_slice(CONTEXT_PERMUTED_CONSERVATION);
+    ctx.extend_from_slice(&bind);
+    ctx
+}
+
+/// Prove an unsorted 8-leg conservation turn directly on Lean's pinned `permuted_conservation_k4.slbc`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_permuted_conservation_k4_proof(
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    bucket: EnvelopeBucket,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+    expiry_era: Option<u64>,
+    target: [u64; 3],
+    unsorted_legs: [PermutedRawLeg; 8],
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<PermutedConservationK4Proof, SpineError> {
+    let circuit = pinned_permuted_conservation_k4_circuit()?;
+    let pub_io = PermutedConservationK4Proof::pub_io(target, &unsorted_legs);
+    let witness = build_permuted_conservation_witness(target, &unsorted_legs)?;
+    let ctx = permuted_conservation_context(&anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era);
+    let mut rng = XofRng::from_seed(seed);
+    let slab_proof = prove_slab_circuit(circuit, &pub_io, &witness, &ctx, profile, mode, &mut rng)?;
+    Ok(PermutedConservationK4Proof { anchor_tct_root, target, unsorted_legs, slab_proof })
+}
+
+/// Verify a [`PermutedConservationK4Proof`] against Lean's pinned `permuted_conservation_k4.slbc`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_permuted_conservation_k4_proof(
+    proof: &PermutedConservationK4Proof,
+    era_idx: u8,
+    bucket: EnvelopeBucket,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+    expiry_era: Option<u64>,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+) -> Result<(), SpineError> {
+    let circuit = pinned_permuted_conservation_k4_circuit()?;
+    let pub_io = PermutedConservationK4Proof::pub_io(proof.target, &proof.unsorted_legs);
+    let ctx = permuted_conservation_context(&proof.anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era);
+    verify_slab_circuit(circuit, &pub_io, &ctx, profile, mode, &proof.slab_proof)?;
+    Ok(())
+}
+
+/// Unsorted 8-leg conservation proof compressed under `SLBZ` v2 (`Ring243` + `Ring71` `LNP-Lite` + `OuterLab`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermutedConservationK4SlbzProof {
+    pub anchor_tct_root: Digest50,
+    pub target: [u64; 3],
+    pub unsorted_legs: [PermutedRawLeg; 8],
+    pub slab_proof: SlabCircuitSlbzProof,
+}
+
+/// Prove an unsorted 8-leg conservation turn directly on Lean's pinned `permuted_conservation_k4.slbc`
+/// under end-to-end zero-knowledge `SLBZ` v2.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_permuted_conservation_k4_slbz_v2(
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    bucket: EnvelopeBucket,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+    expiry_era: Option<u64>,
+    target: [u64; 3],
+    unsorted_legs: [PermutedRawLeg; 8],
+    tier: SecurityTier,
+    seed: [u8; 32],
+) -> Result<PermutedConservationK4SlbzProof, SpineError> {
+    let circuit = pinned_permuted_conservation_k4_circuit()?;
+    let pub_io = PermutedConservationK4Proof::pub_io(target, &unsorted_legs);
+    let witness = build_permuted_conservation_witness(target, &unsorted_legs)?;
+    let ctx = permuted_conservation_context(&anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era);
+    let mut rng = XofRng::from_seed(seed);
+    let slab_proof = prove_slab_circuit_slbz_v2(circuit, &pub_io, &witness, &ctx, tier, &mut rng)?;
+    Ok(PermutedConservationK4SlbzProof { anchor_tct_root, target, unsorted_legs, slab_proof })
+}
+
+/// Verify a [`PermutedConservationK4SlbzProof`] against Lean's pinned `permuted_conservation_k4.slbc`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_permuted_conservation_k4_slbz_v2(
+    proof: &PermutedConservationK4SlbzProof,
+    era_idx: u8,
+    bucket: EnvelopeBucket,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+    expiry_era: Option<u64>,
+    tier: SecurityTier,
+) -> Result<(), SpineError> {
+    let circuit = pinned_permuted_conservation_k4_circuit()?;
+    let pub_io = PermutedConservationK4Proof::pub_io(proof.target, &proof.unsorted_legs);
+    let ctx = permuted_conservation_context(&proof.anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era);
+    verify_slab_circuit_slbz_v2(circuit, &pub_io, &ctx, tier, &proof.slab_proof)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Run-Grouped `SortedGapNft` Stateless Merkle & Slab Verification
+// ---------------------------------------------------------------------------------------------
+
+/// Nullifier batch proof attached to a [`CheckpointBlock`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NftBatchProof {
+    /// Valid iff the block contains zero nullifiers (`post_nft_root == pre_nft_root`).
+    Empty,
+    /// Stateless run-grouped Merkle batch proof mirroring `PanZk.Zkvm.SortedGapNft.verifyBatchInsert`.
+    MerkleWitness(BatchInsertWitness),
+    /// Full `dsig-slab` proof verified via `sorted_gap_nft::verify_batch_nullifier_insert`.
+    SlabProof {
+        post_nft_root: Digest50,
+        proof: Box<BatchInsertProof>,
+        target: BinTarget,
+    },
+}
+
+/// Stateless verification of a run-grouped [`BatchInsertWitness`] matching
+/// `PanZk.Zkvm.SortedGapNft.verifyBatchInsert` check-for-check.
+pub fn verify_sorted_gap_witness(
+    depth: usize,
+    pre_root: &Digest50,
+    pre_next_free: u64,
+    sorted_nfs: &[Digest50],
+    wit: &BatchInsertWitness,
+) -> Result<(Digest50, u64), SpineError> {
+    if sorted_nfs.is_empty() {
+        return Err(SpineError::NftBatchRejected("non-empty witness supplied for empty batch".into()));
+    }
+    let expected_post_next = pre_next_free
+        .checked_add(sorted_nfs.len() as u64)
+        .ok_or_else(|| SpineError::NftBatchRejected("next_free_idx overflow".into()))?;
+    let cap = 1u64.checked_shl(depth as u32).ok_or_else(|| SpineError::NftBatchRejected("bad depth".into()))?;
+    if expected_post_next > cap {
+        return Err(SpineError::NftBatchRejected("tree capacity exceeded".into()));
+    }
+    if wit.statement.depth != depth
+        || wit.pre_root != *pre_root
+        || wit.pre_next_free_idx != pre_next_free
+        || wit.post_next_free_idx != expected_post_next
+        || wit.statement.nullifiers != sorted_nfs
+    {
+        return Err(SpineError::NftBatchRejected("batch statement header mismatch".into()));
+    }
+    if wit.statement.pre_state_digest != nft_state_digest(pre_root, pre_next_free)
+        || wit.statement.post_state_digest != nft_state_digest(&wit.post_root, expected_post_next)
+    {
+        return Err(SpineError::NftBatchRejected("NftStateDigest binding mismatch".into()));
+    }
+    // Check strict key bounds & ordering across runs and sequential Merkle chaining.
+    let mut cur_root = *pre_root;
+    let mut cur_tail = pre_next_free;
+    let mut flat_nfs = Vec::with_capacity(sorted_nfs.len());
+    let mut prev_hi: Option<Digest50> = None;
+    let mut upd_idx = 0usize;
+
+    for run in &wit.runs {
+        if run.nullifiers.is_empty() {
+            return Err(SpineError::NftBatchRejected("empty gap run".into()));
+        }
+        if run.slot >= pre_next_free {
+            return Err(SpineError::NftBatchRejected("run slot >= pre_next_free".into()));
+        }
+        if !run.pre_leaf.is_live() {
+            return Err(SpineError::NftBatchRejected("pre_leaf is not live (lo < hi)".into()));
+        }
+        if let Some(ph) = prev_hi {
+            if cmp_digest50(&ph, &run.pre_leaf.lo) == Ordering::Greater {
+                return Err(SpineError::NftBatchRejected("runs are not disjoint / ordered".into()));
+            }
+        }
+        prev_hi = Some(run.pre_leaf.hi);
+
+        // Strict chain `lo < nf_0 < ... < nf_{m-1} < hi` and `KEY_MIN < nf < KEY_MAX`.
+        let mut prev_k = run.pre_leaf.lo;
+        for &nf in &run.nullifiers {
+            if cmp_digest50(&nf, &KEY_MIN) != Ordering::Greater
+                || cmp_digest50(&nf, &KEY_MAX) != Ordering::Less
+            {
+                return Err(SpineError::NftBatchRejected("nullifier out of open range (KEY_MIN, KEY_MAX)".into()));
+            }
+            if cmp_digest50(&prev_k, &nf) != Ordering::Less {
+                return Err(SpineError::NftBatchRejected("strict gap ordering violated".into()));
+            }
+            prev_k = nf;
+            flat_nfs.push(nf);
+        }
+        if cmp_digest50(&prev_k, &run.pre_leaf.hi) != Ordering::Less {
+            return Err(SpineError::NftBatchRejected("nullifier >= pre_leaf.hi".into()));
+        }
+
+        // 1. Verify in-place slot update `(lo, hi) -> (lo, nf_0)`.
+        let head_upd = wit
+            .updates
+            .get(upd_idx)
+            .ok_or_else(|| SpineError::NftBatchRejected("missing head slot update".into()))?;
+        upd_idx += 1;
+        let expected_head = GapLeaf { lo: run.pre_leaf.lo, hi: run.nullifiers[0] };
+        if head_upd.idx != run.slot
+            || head_upd.old_leaf != run.pre_leaf
+            || head_upd.new_leaf != expected_head
+            || head_upd.old_root != cur_root
+            || head_upd.siblings.len() != depth
+        {
+            return Err(SpineError::NftBatchRejected("head slot update mismatch".into()));
+        }
+        if merkle_root_from_path(head_upd.old_leaf.hash(), head_upd.idx, &head_upd.siblings) != cur_root {
+            return Err(SpineError::NftBatchRejected("head slot old Merkle root mismatch".into()));
+        }
+        let next_root = merkle_root_from_path(head_upd.new_leaf.hash(), head_upd.idx, &head_upd.siblings);
+        if next_root != head_upd.new_root {
+            return Err(SpineError::NftBatchRejected("head slot new Merkle root mismatch".into()));
+        }
+        cur_root = next_root;
+
+        // 2. Verify monotonic tail appends `(nf_0, nf_1), ..., (nf_{m-1}, hi)` over `GapLeaf::EMPTY`.
+        let m = run.nullifiers.len();
+        for k in 0..m {
+            let tail_upd = wit
+                .updates
+                .get(upd_idx)
+                .ok_or_else(|| SpineError::NftBatchRejected("missing tail slot update".into()))?;
+            upd_idx += 1;
+            let next_hi = if k + 1 < m { run.nullifiers[k + 1] } else { run.pre_leaf.hi };
+            let expected_leaf = GapLeaf { lo: run.nullifiers[k], hi: next_hi };
+            if tail_upd.idx != cur_tail
+                || tail_upd.old_leaf != GapLeaf::EMPTY
+                || tail_upd.new_leaf != expected_leaf
+                || tail_upd.old_root != cur_root
+                || tail_upd.siblings.len() != depth
+            {
+                return Err(SpineError::NftBatchRejected("tail slot update mismatch".into()));
+            }
+            if merkle_root_from_path(GapLeaf::EMPTY.hash(), tail_upd.idx, &tail_upd.siblings) != cur_root {
+                return Err(SpineError::NftBatchRejected("tail slot old EMPTY Merkle root mismatch".into()));
+            }
+            let next_root = merkle_root_from_path(expected_leaf.hash(), tail_upd.idx, &tail_upd.siblings);
+            if next_root != tail_upd.new_root {
+                return Err(SpineError::NftBatchRejected("tail slot new Merkle root mismatch".into()));
+            }
+            cur_root = next_root;
+            cur_tail += 1;
+        }
+    }
+
+    if upd_idx != wit.updates.len()
+        || flat_nfs != sorted_nfs
+        || cur_root != wit.post_root
+        || cur_tail != expected_post_next
+    {
+        return Err(SpineError::NftBatchRejected("final root/tail/nullifier count mismatch".into()));
+    }
+    Ok((cur_root, expected_post_next))
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. Checkpoint Block, Fork Choice (`prefers_fork`), and Runnable `LayerlessSpineHost`
+// ---------------------------------------------------------------------------------------------
+
+/// Per-bucket `SortedGapNft` nullifier batch proof for one mortal `expiry_era` bucket in a block
+/// (`PanZk.Layerless.Spine.MortalBucketBatch`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MortalBucketBatchProof {
+    pub expiry_era: u64,
+    pub nft_proof: NftBatchProof,
+}
+
+/// A full spine checkpoint block combining shielded/bushel/co-receipt turns, eternal & mortal
+/// sorted-gap NFT batch proofs, authenticated intra-batch ephemeral cut-elimination links, and a
+/// public committee-free `DPWT` useful-inference checkpoint.
+#[derive(Clone, Debug)]
+pub struct CheckpointBlock<P = core::convert::Infallible> {
+    pub turns: Vec<TurnEnvelope<P>>,
+    pub nft_proof: NftBatchProof,
+    pub mortal_proofs: Vec<MortalBucketBatchProof>,
+    pub ephemeral_links: Vec<EphemeralLink>,
+    pub dpwt: DpwtCheckpointBlock,
+    pub now_ms: u64,
+}
+
+/// Summary returned by [`LayerlessSpineHost::apply_checkpoint_block`] upon atomic acceptance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedCheckpoint {
+    pub tip_hash: Digest50,
+    pub height: u64,
+    pub era: u64,
+    pub fee_excess: i64,
+    pub cum_work: u128,
+    pub work_delta: u128,
+    pub is_idle: bool,
+    pub turns_verified: usize,
+    pub nullifiers_inserted: usize,
+    pub mortal_nullifiers_inserted: usize,
+    pub ephemeral_cuts_eliminated: usize,
+    pub evicted_mortal_buckets: usize,
+    pub commitments_appended: usize,
+    pub dpwt: VerifiedDpwtCheckpoint,
+}
+
+/// Difficulty-weighted `DPWT` fork-choice rule matching `PanZk.Layerless.DpwtForkChoice.prefersChain`
+/// and `dark_pouw::chain::prefers_chain`: strictly prefers higher ASERT `cum_work` (NEVER block
+/// height / sub-block count), breaking exact ties by lexicographically smaller tip digest.
+pub fn prefers_fork(
+    candidate: &NecessityState,
+    candidate_tip: &Digest50,
+    current: &NecessityState,
+    current_tip: &Digest50,
+) -> bool {
+    candidate.cum_work > current.cum_work
+        || (candidate.cum_work == current.cum_work && candidate_tip < current_tip)
+}
+
+fn tip_digest_from(dpwt_block_hash: &Digest32, state: &NecessityState) -> Digest50 {
+    let mortal_dig = state.mortal_ring.digest();
+    digest50_tagged(
+        b"layerless.spine.tip.v1",
+        &[
+            dpwt_block_hash,
+            &state.tct_root,
+            &state.nft_root,
+            &state.nft_next_free.to_le_bytes(),
+            &state.era_ring.era.to_le_bytes(),
+            &state.fee_excess.to_le_bytes(),
+            &state.height.to_le_bytes(),
+            &state.cum_work.to_le_bytes(),
+            &state.weight_registry_root,
+            &mortal_dig,
+        ],
+    )
+}
+
+/// Runnable end-to-end host for `PanZk.Layerless.SpineTransition`.
+#[derive(Clone)]
+pub struct LayerlessSpineHost<A: CallAuthenticator + Clone, F: FloorChecker + Clone> {
+    chain_id: Digest32,
+    params: SpineParams,
+    state: NecessityState,
+    tct: Tct4,
+    nft_tree: SortedGapTree,
+    mortal_ring: MortalNullifierRing,
+    dpwt_chain: ChainState,
+    workers: BondedWorkerSet,
+    bushel_host: BushelHost<A, F>,
+    tip_hash: Digest50,
+}
+
+impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A, F> {
+    /// Construct a genesis [`LayerlessSpineHost`] initialized at `height = 0`, `era = 1`,
+    /// `cum_work = 0`, matching both `PanZk.Layerless.SpineTransition` and `dark_pouw::chain`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        chain_id: Digest32,
+        params: SpineParams,
+        weight_registry_root_32: Digest32,
+        initial_target: u64,
+        genesis_time_ms: u64,
+        asert: AsertParams,
+        workers: BondedWorkerSet,
+        mut bushel_host: BushelHost<A, F>,
+    ) -> Result<Self, SpineError> {
+        params.validate()?;
+        if workers.era_length_blocks != params.era_len || workers.genesis_era != 1 {
+            return Err(SpineError::InvalidParams(
+                "BondedWorkerSet era_length_blocks must equal SpineParams.era_len and genesis_era == 1",
+            ));
+        }
+        // Ensure the embedded BushelHost executes Lean's pinned `tab_escrow.wprog` on every step.
+        if bushel_host.tab_circuit().is_none() {
+            bushel_host.set_tab_circuit(TabCircuit::default_pinned()?);
+        }
+        bushel_host.set_anchor(AnchorView { root_era: 1, now_era: 1 });
+
+        let tct = Tct4::new(params.tct_depth)?;
+        let nft_tree = SortedGapTree::new(params.nft_depth)?;
+        let mortal_ring = MortalNullifierRing::new(
+            1,
+            params.mortal_window_eras,
+            params.mortal_bucket_stride,
+            params.nft_depth,
+        )?;
+        let tct_root = tct.root();
+        let nft_root = nft_tree.root();
+        let nft_next_free = nft_tree.next_free_idx();
+        let weight_registry_root = encode_weight_registry_root(&weight_registry_root_32);
+        let state = NecessityState {
+            tct_root,
+            nft_root,
+            nft_next_free,
+            era_ring: EraRing { era: 1, anchors: vec![(tct_root, 0)] },
+            fee_excess: 0,
+            height: 0,
+            cum_work: 0,
+            weight_registry_root,
+            mortal_ring: mortal_ring.commit(),
+        };
+        let dpwt_chain = ChainState::new(initial_target, genesis_time_ms, asert);
+        let tip_hash = tip_digest_from(&dpwt_chain.tip_hash, &state);
+        Ok(Self {
+            chain_id,
+            params,
+            state,
+            tct,
+            nft_tree,
+            mortal_ring,
+            dpwt_chain,
+            workers,
+            bushel_host,
+            tip_hash,
+        })
+    }
+
+    /// Configure discounted idle ticket weight `gamma = num / den` (`0 < num < den`).
+    pub fn with_idle_gamma(mut self, num: u64, den: u64) -> Self {
+        self.dpwt_chain = self.dpwt_chain.with_idle_gamma(num, den);
+        self
+    }
+
+    pub fn chain_id(&self) -> &Digest32 {
+        &self.chain_id
+    }
+
+    pub fn params(&self) -> &SpineParams {
+        &self.params
+    }
+
+    pub fn state(&self) -> &NecessityState {
+        &self.state
+    }
+
+    pub fn tip_hash(&self) -> Digest50 {
+        self.tip_hash
+    }
+
+    pub fn tct(&self) -> &Tct4 {
+        &self.tct
+    }
+
+    pub fn nft_tree(&self) -> &SortedGapTree {
+        &self.nft_tree
+    }
+
+    pub fn mortal_ring(&self) -> &MortalNullifierRing {
+        &self.mortal_ring
+    }
+
+    pub fn dpwt_chain(&self) -> &ChainState {
+        &self.dpwt_chain
+    }
+
+    pub fn workers(&self) -> &BondedWorkerSet {
+        &self.workers
+    }
+
+    pub fn workers_mut(&mut self) -> &mut BondedWorkerSet {
+        &mut self.workers
+    }
+
+    pub fn bushel_host(&self) -> &BushelHost<A, F> {
+        &self.bushel_host
+    }
+
+    pub fn bushel_host_mut(&mut self) -> &mut BushelHost<A, F> {
+        &mut self.bushel_host
+    }
+
+    /// Current era-pinned burned fee for `bucket` (`SpineTransition.envelopeFee`).
+    pub fn current_fee(&self, bucket: EnvelopeBucket) -> u64 {
+        envelope_fee(&self.params, &self.state, bucket)
+    }
+
+    /// Fork-choice comparison: returns `true` iff `candidate` beats `self` strictly by ASERT
+    /// `cum_work` (breaking ties by smaller `tip_hash`).
+    pub fn prefers_fork(&self, candidate: &Self) -> bool {
+        prefers_fork(&candidate.state, &candidate.tip_hash, &self.state, &self.tip_hash)
+    }
+
+    /// Prepare stateless eternal + per-expiry mortal [`BatchInsertWitness`] proofs after running
+    /// intra-batch ephemeral cut-elimination without mutating the host's live trees.
+    pub fn prepare_block_nullifier_proofs(
+        &self,
+        turns: &[TurnEnvelope<A::Folded>],
+        ephemeral_links: &[EphemeralLink],
+    ) -> Result<(NftBatchProof, Vec<MortalBucketBatchProof>), SpineError> {
+        let cut = cut_eliminate_batch(turns, ephemeral_links)?;
+        let eternal_proof = if cut.eternal_nfs.is_empty() {
+            NftBatchProof::Empty
+        } else {
+            let mut nfs = cut.eternal_nfs;
+            nfs.sort_by(cmp_digest50);
+            let mut preview = self.nft_tree.clone();
+            let wit = preview.apply_batch(&nfs)?;
+            NftBatchProof::MerkleWitness(wit)
+        };
+        let mut mortal_proofs = Vec::with_capacity(cut.mortal_nfs.len());
+        let mut preview_ring = self.mortal_ring.clone();
+        for (exp, mut nfs) in cut.mortal_nfs {
+            if nfs.is_empty() {
+                continue;
+            }
+            nfs.sort_by(cmp_digest50);
+            let wit = preview_ring.insert_mortal(exp, &nfs)?;
+            mortal_proofs.push(MortalBucketBatchProof {
+                expiry_era: exp,
+                nft_proof: NftBatchProof::MerkleWitness(wit),
+            });
+        }
+        Ok((eternal_proof, mortal_proofs))
+    }
+
+    /// Prepare a stateless [`BatchInsertWitness`] for eternal turn nullifiers without mutating the
+    /// host's live [`SortedGapTree`].
+    pub fn prepare_nft_witness(&self, turns: &[TurnEnvelope<A::Folded>]) -> Result<NftBatchProof, SpineError> {
+        let mut nfs: Vec<Digest50> = turns
+            .iter()
+            .filter(|t| t.expiry_era.is_none())
+            .flat_map(|t| t.nfs.iter().copied())
+            .collect();
+        if nfs.is_empty() {
+            return Ok(NftBatchProof::Empty);
+        }
+        nfs.sort_by(cmp_digest50);
+        let mut preview = self.nft_tree.clone();
+        let wit = preview.apply_batch(&nfs)?;
+        Ok(NftBatchProof::MerkleWitness(wit))
+    }
+
+    /// Prepare a full `dsig-slab` [`NftBatchProof::SlabProof`] for eternal turn nullifiers without
+    /// mutating the host's live [`SortedGapTree`].
+    pub fn prepare_nft_slab_proof(
+        &self,
+        turns: &[TurnEnvelope<A::Folded>],
+        target: BinTarget,
+        seed: [u8; 32],
+    ) -> Result<NftBatchProof, SpineError> {
+        let mut nfs: Vec<Digest50> = turns
+            .iter()
+            .filter(|t| t.expiry_era.is_none())
+            .flat_map(|t| t.nfs.iter().copied())
+            .collect();
+        if nfs.is_empty() {
+            return Ok(NftBatchProof::Empty);
+        }
+        nfs.sort_by(cmp_digest50);
+        let mut preview = self.nft_tree.clone();
+        let wit = preview.apply_batch(&nfs)?;
+        let proof = prove_batch_nullifier_insert(&wit, target, seed)?;
+        Ok(NftBatchProof::SlabProof {
+            post_nft_root: wit.post_root,
+            proof: Box::new(proof),
+            target,
+        })
+    }
+
+    /// Atomically verify and apply a [`CheckpointBlock`] matching `PanZk.Layerless.Spine.spineStep`
+    /// and `PanZk.Layerless.DpwtForkChoice.dpwtSpineStep` check-for-check.
+    ///
+    /// On ANY error (invalid DPWT checkpoint, ephemeral worker, bad conservation/tab ZkSlab proof,
+    /// wrong era-pinned fee, duplicate/spent nullifier, or integer overflow), returns `Err` and
+    /// leaves every field of `self` untouched.
+    pub fn apply_checkpoint_block(
+        &mut self,
+        block: &CheckpointBlock<A::Folded>,
+    ) -> Result<AppliedCheckpoint, SpineError> {
+        // 0. Internal invariants between spine state and DPWT chain state.
+        let weight_registry_root_32 = decode_weight_registry_root(&self.state.weight_registry_root)?;
+        if self.dpwt_chain.cum_work != self.state.cum_work {
+            return Err(SpineError::CumWorkDesync {
+                spine_work: self.state.cum_work,
+                dpwt_work: self.dpwt_chain.cum_work,
+            });
+        }
+        let next_dpwt_h = self.dpwt_chain.next_height();
+        let dpwt_era = self.workers.era_for_height(next_dpwt_h);
+        if dpwt_era != self.state.era_ring.era {
+            return Err(SpineError::EraDesync { spine_era: self.state.era_ring.era, dpwt_era });
+        }
+
+        // 1. Public committee-free DPWT checkpoint verification (era-gated BondedWorkerSet,
+        //    eta == 0 1-pass sigma binding, WeightRegistry Merkle root, Ed448, ASERT work).
+        let verified_dpwt = verify_dpwt_checkpoint_block(
+            &self.chain_id,
+            &self.dpwt_chain,
+            &self.workers,
+            &weight_registry_root_32,
+            block.now_ms,
+            &block.dpwt,
+        )
+        .map_err(SpineError::DpwtRejected)?;
+
+        let post_height = self.state.height.checked_add(1).ok_or(SpineError::HeightOverflow)?;
+        let post_cum_work = self
+            .state
+            .cum_work
+            .checked_add(verified_dpwt.work_delta)
+            .ok_or(SpineError::CumWorkOverflow)?;
+
+        // 2. Exact signed `fee_excess` telescoping bounds (`-2^63 <= newExcess < 2^63`).
+        let mut block_gas: i128 = 0;
+        for turn in &block.turns {
+            block_gas += self.params.bucket_weight(turn.bucket) as i128;
+        }
+        let new_excess_i128 =
+            (self.state.fee_excess as i128) + (block_gas - self.params.target_gas as i128);
+        if new_excess_i128 < i64::MIN as i128 || new_excess_i128 > i64::MAX as i128 {
+            return Err(SpineError::FeeExcessOverflow);
+        }
+        let post_fee_excess = new_excess_i128 as i64;
+
+        // 3. Verify every turn envelope against era-pinned anchor, mortal window guard, fee,
+        //    Lean ZkSlab circuits, and staged BushelHost (with Lean's pinned `tab_escrow.wprog`).
+        let (pinned_tct_root, _) = pinned(&self.state);
+        let expected_era_tag = era_tag(&self.state);
+        let current_era = self.state.era_ring.era;
+        let mut staged_bushel = self.bushel_host.clone();
+        staged_bushel.set_anchor(AnchorView {
+            root_era: current_era,
+            now_era: current_era,
+        });
+        let tab_circuit = TabCircuit::default_pinned()?;
+
+        for (turn_idx, turn) in block.turns.iter().enumerate() {
+            if !turn.well_shaped() {
+                return Err(SpineError::BadEnvelopeShape { turn_idx });
+            }
+            if turn.era_idx != expected_era_tag {
+                return Err(SpineError::EraMismatch {
+                    turn_idx,
+                    expected: expected_era_tag,
+                    got: turn.era_idx,
+                });
+            }
+            if let Some(exp) = turn.expiry_era {
+                if !mortal_window_ok(
+                    current_era,
+                    self.params.mortal_window_eras,
+                    self.params.mortal_bucket_stride,
+                    Some(exp),
+                ) {
+                    return Err(SpineError::MortalWindowViolation {
+                        turn_idx,
+                        expiry_era: exp,
+                        current_era,
+                        max_window: self.params.mortal_window_eras,
+                        bucket_stride: self.params.mortal_bucket_stride,
+                    });
+                }
+            }
+            let expected_fee = envelope_fee(&self.params, &self.state, turn.bucket);
+
+            match &turn.proof {
+                TurnProof::ConservationK4(p) => {
+                    if p.anchor_tct_root != pinned_tct_root {
+                        return Err(SpineError::AnchorMismatch { turn_idx });
+                    }
+                    if p.native_asset != self.params.native_asset {
+                        return Err(SpineError::NativeAssetMismatch {
+                            turn_idx,
+                            expected: self.params.native_asset,
+                            got: p.native_asset,
+                        });
+                    }
+                    if p.fee != expected_fee {
+                        return Err(SpineError::FeeMismatch {
+                            turn_idx,
+                            expected: expected_fee,
+                            got: p.fee,
+                        });
+                    }
+                    verify_conservation_k4_proof(
+                        p,
+                        turn.era_idx,
+                        turn.bucket,
+                        &turn.nfs,
+                        &turn.cms,
+                        turn.expiry_era,
+                        self.params.zk_profile,
+                        self.params.zk_pcs_mode,
+                    )
+                    .map_err(|e| SpineError::TurnProofRejected {
+                        turn_idx,
+                        reason: format!("{e:?}"),
+                    })?;
+                }
+                TurnProof::PermutedConservationK4(p) => {
+                    if p.anchor_tct_root != pinned_tct_root {
+                        return Err(SpineError::AnchorMismatch { turn_idx });
+                    }
+                    if p.target[0] != self.params.native_asset {
+                        return Err(SpineError::NativeAssetMismatch {
+                            turn_idx,
+                            expected: self.params.native_asset,
+                            got: p.target[0],
+                        });
+                    }
+                    if p.target[1] != 0 {
+                        return Err(SpineError::UnauthorizedMint { turn_idx });
+                    }
+                    if p.target[2] != expected_fee {
+                        return Err(SpineError::FeeMismatch {
+                            turn_idx,
+                            expected: expected_fee,
+                            got: p.target[2],
+                        });
+                    }
+                    verify_permuted_conservation_k4_proof(
+                        p,
+                        turn.era_idx,
+                        turn.bucket,
+                        &turn.nfs,
+                        &turn.cms,
+                        turn.expiry_era,
+                        self.params.zk_profile,
+                        self.params.zk_pcs_mode,
+                    )
+                    .map_err(|e| SpineError::TurnProofRejected {
+                        turn_idx,
+                        reason: format!("{e:?}"),
+                    })?;
+                }
+                TurnProof::BushelTab(p) => {
+                    if p.anchor_tct_root != pinned_tct_root {
+                        return Err(SpineError::AnchorMismatch { turn_idx });
+                    }
+                    let HostOp::Tab(tab_op) = &p.call.op else {
+                        return Err(SpineError::BushelRejected {
+                            turn_idx,
+                            reason: "BushelTab turn must carry HostOp::Tab".into(),
+                        });
+                    };
+                    let Some(&live_state) = staged_bushel.tab(p.call.bushel_id, p.call.instance_id) else {
+                        return Err(SpineError::BushelRejected {
+                            turn_idx,
+                            reason: "unknown tab escrow instance".into(),
+                        });
+                    };
+                    if live_state != p.tab_state_before {
+                        return Err(SpineError::BushelRejected {
+                            turn_idx,
+                            reason: "tab_state_before does not match live BushelHost state".into(),
+                        });
+                    }
+                    let (ctx, _) = staged_bushel.authenticate_call(&p.call).map_err(|f| {
+                        SpineError::BushelRejected {
+                            turn_idx,
+                            reason: format!("auth failed: {f:?}"),
+                        }
+                    })?;
+                    // Execute on BushelHost (cross-checked against Lean's `tab_escrow.wprog`).
+                    let submitted = staged_bushel.submit(&p.call)?;
+                    let Some(accepted) = submitted.accepted() else {
+                        return Err(SpineError::BushelRejected {
+                            turn_idx,
+                            reason: format!("tab step refused: {:?}", submitted.refusal()),
+                        });
+                    };
+                    let live_after = *staged_bushel
+                        .tab(p.call.bushel_id, p.call.instance_id)
+                        .expect("tab exists after accepted step");
+
+                    // Bind BushelHost receipt nullifier and post-state commitment into the envelope!
+                    if turn.nfs[0] != accepted.nullifier || turn.cms[0] != accepted.next_commit {
+                        return Err(SpineError::BushelRejected {
+                            turn_idx,
+                            reason: "envelope nfs[0]/cms[0] do not match BushelHost receipt".into(),
+                        });
+                    }
+
+                    // Verify the hiding ZkSlab proof of Lean's pinned `tab_escrow.wprog`.
+                    let args = tab_op.args(&ctx);
+                    let cells_in = tab_image_cells(&p.tab_state_before, &[]);
+                    let cells_out = tab_image_cells(&live_after, &accepted.deltas);
+                    tab_circuit
+                        .verify_step_zk(
+                            &args,
+                            &cells_in,
+                            1,
+                            &cells_out,
+                            &p.tab_stmt,
+                            self.params.zk_profile,
+                            &p.tab_proof,
+                        )
+                        .map_err(|e| SpineError::TurnProofRejected {
+                            turn_idx,
+                            reason: format!("tab_escrow.wprog ZkSlab verify failed: {e:?}"),
+                        })?;
+
+                    // Verify paired `conservation_k4.wprog` proof at the era-pinned fee AND bind
+                    // any emitted escrow payout delta directly into the turn's conservation legs.
+                    if p.conservation.anchor_tct_root != pinned_tct_root {
+                        return Err(SpineError::AnchorMismatch { turn_idx });
+                    }
+                    if p.conservation.native_asset != self.params.native_asset {
+                        return Err(SpineError::NativeAssetMismatch {
+                            turn_idx,
+                            expected: self.params.native_asset,
+                            got: p.conservation.native_asset,
+                        });
+                    }
+                    if p.conservation.fee != expected_fee {
+                        return Err(SpineError::FeeMismatch {
+                            turn_idx,
+                            expected: expected_fee,
+                            got: p.conservation.fee,
+                        });
+                    }
+                    if let [AssetDelta { asset, delta }] = accepted.deltas.as_slice() {
+                        let payout = 0u64.wrapping_sub(*delta);
+                        if payout > 0
+                            && !p.conservation.legs.iter().any(|l| {
+                                l.asset == *asset && !l.is_output && l.amount == payout
+                            })
+                        {
+                            return Err(SpineError::BushelRejected {
+                                turn_idx,
+                                reason: "conservation legs missing escrow payout input leg".into(),
+                            });
+                        }
+                    }
+                    verify_conservation_k4_proof(
+                        &p.conservation,
+                        turn.era_idx,
+                        turn.bucket,
+                        &turn.nfs,
+                        &turn.cms,
+                        turn.expiry_era,
+                        self.params.zk_profile,
+                        self.params.zk_pcs_mode,
+                    )
+                    .map_err(|e| SpineError::TurnProofRejected {
+                        turn_idx,
+                        reason: format!("bushel conservation_k4 verify failed: {e:?}"),
+                    })?;
+                }
+                TurnProof::PaywordTab(p) => {
+                    if p.anchor_tct_root != pinned_tct_root {
+                        return Err(SpineError::AnchorMismatch { turn_idx });
+                    }
+                    let submitted = staged_bushel.settle_payword_voucher(
+                        p.bushel_id,
+                        p.instance_id,
+                        &p.voucher_bytes,
+                    )?;
+                    let Some(accepted) = submitted.accepted() else {
+                        return Err(SpineError::BushelRejected {
+                            turn_idx,
+                            reason: format!("payword voucher refused: {:?}", submitted.refusal()),
+                        });
+                    };
+                    if turn.nfs[0] != accepted.nullifier || turn.cms[0] != accepted.next_commit {
+                        return Err(SpineError::BushelRejected {
+                            turn_idx,
+                            reason: "envelope nfs[0]/cms[0] do not match PayWord BushelHost receipt".into(),
+                        });
+                    }
+                    if p.conservation.anchor_tct_root != pinned_tct_root {
+                        return Err(SpineError::AnchorMismatch { turn_idx });
+                    }
+                    if p.conservation.native_asset != self.params.native_asset {
+                        return Err(SpineError::NativeAssetMismatch {
+                            turn_idx,
+                            expected: self.params.native_asset,
+                            got: p.conservation.native_asset,
+                        });
+                    }
+                    if p.conservation.fee != expected_fee {
+                        return Err(SpineError::FeeMismatch {
+                            turn_idx,
+                            expected: expected_fee,
+                            got: p.conservation.fee,
+                        });
+                    }
+                    if let [AssetDelta { asset, delta }] = accepted.deltas.as_slice() {
+                        let payout = 0u64.wrapping_sub(*delta);
+                        if payout > 0
+                            && !p.conservation.legs.iter().any(|l| {
+                                l.asset == *asset && !l.is_output && l.amount == payout
+                            })
+                        {
+                            return Err(SpineError::BushelRejected {
+                                turn_idx,
+                                reason: "conservation legs missing PayWord escrow payout input leg".into(),
+                            });
+                        }
+                    }
+                    verify_conservation_k4_proof(
+                        &p.conservation,
+                        turn.era_idx,
+                        turn.bucket,
+                        &turn.nfs,
+                        &turn.cms,
+                        turn.expiry_era,
+                        self.params.zk_profile,
+                        self.params.zk_pcs_mode,
+                    )
+                    .map_err(|e| SpineError::TurnProofRejected {
+                        turn_idx,
+                        reason: format!("payword conservation_k4 verify failed: {e:?}"),
+                    })?;
+                }
+                TurnProof::CoReceipt(assembled) => {
+                    if turn.bucket != EnvelopeBucket::Small {
+                        return Err(SpineError::BadEnvelopeShape { turn_idx });
+                    }
+                    if assembled.co_receipt.expiry_era != turn.expiry_era {
+                        return Err(SpineError::TurnProofRejected {
+                            turn_idx,
+                            reason: "CoReceipt expiry_era mismatch with TurnEnvelope".into(),
+                        });
+                    }
+                    let leg_a_circuit = staged_bushel.resolve_bushel_leg_circuit(
+                        assembled.co_receipt.bushel_id,
+                        &assembled.co_receipt.leg_a_vk,
+                    )?;
+                    let leg_b_circuit = staged_bushel.resolve_bushel_leg_circuit(
+                        assembled.co_receipt.bushel_id,
+                        &assembled.fill.leg_b_vk,
+                    )?;
+                    verify_assembled_co_receipt_with_circuits(
+                        assembled,
+                        leg_a_circuit,
+                        leg_b_circuit,
+                        &pinned_tct_root,
+                        turn.era_idx,
+                        current_era,
+                        self.params.native_asset,
+                        expected_fee,
+                        &turn.nfs,
+                        &turn.cms,
+                    )
+                    .map_err(|e| SpineError::TurnProofRejected {
+                        turn_idx,
+                        reason: format!("CoReceipt verify failed: {e:?}"),
+                    })?;
+                    // Journal the balanced 2-party MixedJoint on the embedded BushelHost.
+                    let sub = staged_bushel.accept_co_receipt(assembled)?;
+                    if sub.accepted().is_none() {
+                        return Err(SpineError::BushelRejected {
+                            turn_idx,
+                            reason: format!("BushelHost refused CoReceipt: {:?}", sub.refusal()),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3b. Run intra-batch ephemeral note cut-elimination (`cut_eliminate_batch`), cancelling
+        //     authenticated `(cm, nf)` links while keeping every turn's burned fee intact.
+        let cut = cut_eliminate_batch(&block.turns, &block.ephemeral_links)?;
+        let block_nfs = cut.eternal_nfs;
+        let block_cms = cut.surviving_cms;
+
+        // 4a. Verify and stage eternal `SortedGapNft` run-grouped nullifier batch insertion.
+        let post_nft_next_free = self
+            .state
+            .nft_next_free
+            .checked_add(block_nfs.len() as u64)
+            .ok_or_else(|| SpineError::NftBatchRejected("nft_next_free overflow".into()))?;
+
+        let mut staged_nft = self.nft_tree.clone();
+        let post_nft_root = if block_nfs.is_empty() {
+            match &block.nft_proof {
+                NftBatchProof::Empty => self.state.nft_root,
+                _ => {
+                    return Err(SpineError::NftBatchRejected(
+                        "non-empty NftBatchProof provided for 0-eternal-nullifier block".into(),
+                    ));
+                }
+            }
+        } else {
+            let mut sorted_nfs = block_nfs.clone();
+            sorted_nfs.sort_by(cmp_digest50);
+            // Reject duplicate nullifiers within the same block explicitly.
+            for pair in sorted_nfs.windows(2) {
+                if pair[0] == pair[1] {
+                    return Err(SpineError::NftError(GapNftError::DuplicateNullifier));
+                }
+            }
+
+            let verified_post_root = match &block.nft_proof {
+                NftBatchProof::Empty => {
+                    return Err(SpineError::NftBatchRejected(
+                        "missing NftBatchProof for non-empty nullifier batch".into(),
+                    ));
+                }
+                NftBatchProof::MerkleWitness(wit) => {
+                    let (root, next_free) = verify_sorted_gap_witness(
+                        self.params.nft_depth,
+                        &self.state.nft_root,
+                        self.state.nft_next_free,
+                        &sorted_nfs,
+                        wit,
+                    )?;
+                    if next_free != post_nft_next_free {
+                        return Err(SpineError::NftBatchRejected("next_free_idx mismatch".into()));
+                    }
+                    root
+                }
+                NftBatchProof::SlabProof { post_nft_root, proof, target } => {
+                    let stmt = BatchInsertStatement {
+                        depth: self.params.nft_depth,
+                        pre_state_digest: nft_state_digest(&self.state.nft_root, self.state.nft_next_free),
+                        post_state_digest: nft_state_digest(post_nft_root, post_nft_next_free),
+                        nullifiers: sorted_nfs.clone(),
+                    };
+                    verify_batch_nullifier_insert(&stmt, proof, *target)?;
+                    *post_nft_root
+                }
+            };
+
+            // Lockstep update of the host's SortedGapTree must reproduce the exact verified root.
+            let local_wit = staged_nft.apply_batch(&sorted_nfs)?;
+            if local_wit.post_root != verified_post_root || local_wit.post_next_free_idx != post_nft_next_free {
+                return Err(SpineError::NftBatchRejected(
+                    "local SortedGapTree root/next_free diverged from verified batch proof".into(),
+                ));
+            }
+            verified_post_root
+        };
+
+        // 4b. Verify and stage `ERA`-windowed `MortalNullifierRing` per-expiry buckets.
+        let mut staged_mortal_ring = self.mortal_ring.clone();
+        let mut seen_mortal_eras: HashSet<u64> = HashSet::with_capacity(block.mortal_proofs.len());
+        let mut mortal_proof_map: BTreeMap<u64, &NftBatchProof> = BTreeMap::new();
+        for mp in &block.mortal_proofs {
+            if !seen_mortal_eras.insert(mp.expiry_era) {
+                return Err(SpineError::MortalBucketRejected(format!(
+                    "duplicate mortal batch proof for expiry era {}",
+                    mp.expiry_era
+                )));
+            }
+            if !mortal_window_ok(
+                current_era,
+                self.params.mortal_window_eras,
+                self.params.mortal_bucket_stride,
+                Some(mp.expiry_era),
+            ) {
+                return Err(SpineError::MortalWindowViolation {
+                    turn_idx: 0,
+                    expiry_era: mp.expiry_era,
+                    current_era,
+                    max_window: self.params.mortal_window_eras,
+                    bucket_stride: self.params.mortal_bucket_stride,
+                });
+            }
+            mortal_proof_map.insert(mp.expiry_era, &mp.nft_proof);
+        }
+        let mut mortal_nullifiers_inserted = 0usize;
+        for (exp, mut nfs) in cut.mortal_nfs {
+            if nfs.is_empty() {
+                continue;
+            }
+            nfs.sort_by(cmp_digest50);
+            for pair in nfs.windows(2) {
+                if pair[0] == pair[1] {
+                    return Err(SpineError::NftError(GapNftError::DuplicateNullifier));
+                }
+            }
+            let Some(m_proof) = mortal_proof_map.remove(&exp) else {
+                return Err(SpineError::MortalBucketRejected(format!(
+                    "missing MortalBucketBatchProof for expiry era {exp}"
+                )));
+            };
+            let (pre_root, pre_next_free) = match staged_mortal_ring.bucket(exp) {
+                Some(t) => (t.root(), t.next_free_idx()),
+                None => {
+                    let g = SortedGapTree::new(self.params.nft_depth)?;
+                    (g.root(), g.next_free_idx())
+                }
+            };
+            let expected_post_next = pre_next_free
+                .checked_add(nfs.len() as u64)
+                .ok_or_else(|| SpineError::MortalBucketRejected("mortal bucket next_free overflow".into()))?;
+            let verified_post_root = match m_proof {
+                NftBatchProof::Empty => {
+                    return Err(SpineError::MortalBucketRejected(format!(
+                        "empty proof supplied for non-empty mortal bucket {exp}"
+                    )));
+                }
+                NftBatchProof::MerkleWitness(wit) => {
+                    let (root, next_free) = verify_sorted_gap_witness(
+                        self.params.nft_depth,
+                        &pre_root,
+                        pre_next_free,
+                        &nfs,
+                        wit,
+                    )?;
+                    if next_free != expected_post_next {
+                        return Err(SpineError::MortalBucketRejected(
+                            "mortal bucket next_free mismatch".into(),
+                        ));
+                    }
+                    root
+                }
+                NftBatchProof::SlabProof { post_nft_root, proof, target } => {
+                    let stmt = BatchInsertStatement {
+                        depth: self.params.nft_depth,
+                        pre_state_digest: nft_state_digest(&pre_root, pre_next_free),
+                        post_state_digest: nft_state_digest(post_nft_root, expected_post_next),
+                        nullifiers: nfs.clone(),
+                    };
+                    verify_batch_nullifier_insert(&stmt, proof, *target)?;
+                    *post_nft_root
+                }
+            };
+            let local_wit = staged_mortal_ring.insert_mortal(exp, &nfs)?;
+            if local_wit.post_root != verified_post_root
+                || local_wit.post_next_free_idx != expected_post_next
+            {
+                return Err(SpineError::MortalBucketRejected(format!(
+                    "local mortal bucket {exp} root/next_free diverged from verified batch proof"
+                )));
+            }
+            mortal_nullifiers_inserted += nfs.len();
+        }
+        // Reject extraneous non-empty mortal proofs for untouched buckets.
+        for (extra_exp, extra_proof) in mortal_proof_map {
+            if !matches!(extra_proof, NftBatchProof::Empty) {
+                return Err(SpineError::MortalBucketRejected(format!(
+                    "unexpected non-empty mortal batch proof for untouched expiry era {extra_exp}"
+                )));
+            }
+        }
+
+        // 5. Stage 4-ary TCT output commitment appends.
+        let mut staged_tct = self.tct.clone();
+        let post_tct_root = staged_tct.append_batch(&block_cms)?;
+
+        // 6. Compute post era ring, evict expired mortal buckets down to 0 bytes on era rollover,
+        //    and build post NecessityState.
+        let post_era_ring = next_era_ring(&self.params, &self.state, post_tct_root, post_fee_excess);
+        let evicted_mortal_buckets = if post_era_ring.era > current_era {
+            staged_mortal_ring.advance_era(post_era_ring.era)?
+        } else {
+            0
+        };
+        let post_state = NecessityState {
+            tct_root: post_tct_root,
+            nft_root: post_nft_root,
+            nft_next_free: post_nft_next_free,
+            era_ring: post_era_ring,
+            fee_excess: post_fee_excess,
+            height: post_height,
+            cum_work: post_cum_work,
+            weight_registry_root: self.state.weight_registry_root,
+            mortal_ring: staged_mortal_ring.commit(),
+        };
+        let post_tip_hash = tip_digest_from(&verified_dpwt.block_hash, &post_state);
+
+        // 7. Commit all staged state atomically!
+        staged_bushel.set_anchor(AnchorView {
+            root_era: post_state.era_ring.era,
+            now_era: post_state.era_ring.era,
+        });
+        self.dpwt_chain.apply_dpwt_checkpoint(&verified_dpwt);
+        self.tct = staged_tct;
+        self.nft_tree = staged_nft;
+        self.mortal_ring = staged_mortal_ring;
+        self.bushel_host = staged_bushel;
+        self.state = post_state;
+        self.tip_hash = post_tip_hash;
+
+        Ok(AppliedCheckpoint {
+            tip_hash: self.tip_hash,
+            height: self.state.height,
+            era: self.state.era_ring.era,
+            fee_excess: self.state.fee_excess,
+            cum_work: self.state.cum_work,
+            work_delta: verified_dpwt.work_delta,
+            is_idle: verified_dpwt.is_idle,
+            turns_verified: block.turns.len(),
+            nullifiers_inserted: block_nfs.len(),
+            mortal_nullifiers_inserted,
+            ephemeral_cuts_eliminated: cut.eliminated_count,
+            evicted_mortal_buckets,
+            commitments_appended: block_cms.len(),
+            dpwt: verified_dpwt,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bushel_host::{
+        AuthGrant, BushelId, CallAuthority, CallEvidence, DelegationLink, Digest50 as BushelDigest50,
+        GrantScope, HostOp, META_BUSHEL_ID, MacKeyring, MetaState, OrderingDomain, PrincipalId,
+        TAB_SETTLE_BIT, TabOp, TabParams, link_message, table_digest,
+    };
+    use dark_pouw::bonsai_ternary_pouw::IntWeight;
+    use dark_pouw::chain::{
+        DpwtProofPayload, DpwtTicketKind, WeightRegistry, WeightRegistryProof,
+        derive_job_miner_sigma, mine_block_lpn_cpu_one_pass, miner_pk_digest, sign_dpwt_checkpoint,
+    };
+    use dark_pouw::lpn_pouw::LpnJob;
+    use dark_pouw::pouw::{DigestMode, Dims};
+    use dark_pouw::vulkan_miner::{Ptq1Weight, TILE};
+    use dark_pouw::weight_binding::Ptq1WeightTree;
+    use dregg_id::ed448::{Ed448SigningKey, PUBLIC_KEY_LEN, SECRET_KEY_LEN};
+    use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed};
+
+    #[derive(Clone, Copy)]
+    struct TestFloor;
+    impl FloorChecker for TestFloor {
+        fn check(&self, _vk: &BushelDigest50, floor: &BushelDigest50, cert: &[u8]) -> bool {
+            cert == floor
+        }
+    }
+
+    const ADMIN: PrincipalId = 10;
+    const PAYER: PrincipalId = 1;
+    const PAYEE: PrincipalId = 2;
+    const TAB_BUSHEL: BushelId = 7;
+    const NATIVE_ASSET: u64 = 1;
+
+    struct DpwtFixture {
+        chain_id: Digest32,
+        iw: IntWeight,
+        ptq: Ptq1Weight,
+        wtree: Ptq1WeightTree,
+        job: LpnJob,
+        dims: Dims,
+        registry: WeightRegistry,
+        w_proof: WeightRegistryProof,
+        sk_gen: Ed448SigningKey,
+        pk_gen: [u8; PUBLIC_KEY_LEN],
+        id_gen: Digest32,
+        sk_eph: Ed448SigningKey,
+        pk_eph: [u8; PUBLIC_KEY_LEN],
+        id_eph: Digest32,
+        /// `ML-DSA-44` (public key, signing key) bonded with `pk_gen` / `pk_eph`.
+        pq_gen: (Vec<u8>, MlDsaSigningKey),
+        pq_eph: (Vec<u8>, MlDsaSigningKey),
+    }
+
+    impl DpwtFixture {
+        fn pq_for(&self, pk: &[u8; PUBLIC_KEY_LEN]) -> &(Vec<u8>, MlDsaSigningKey) {
+            if *pk == self.pk_gen { &self.pq_gen } else { &self.pq_eph }
+        }
+    }
+
+    fn make_dpwt_fixture(seed: u64) -> DpwtFixture {
+        let (k, n) = (256usize, 128usize);
+        let mut s = seed;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        let codes: Vec<i8> = (0..n * k).map(|_| (next() % 3) as i8 - 1).collect();
+        let scales = vec![0.01f32; n * k / TILE];
+        let iw = IntWeight::from_ternary("layerless_spine_test", &codes, &scales, n, k, 10);
+        let ptq = Ptq1Weight::from_int_weight(&iw.w, k, n).unwrap();
+        let wtree = Ptq1WeightTree::commit(&ptq);
+        let dims = Dims { m: 16, k, n, r: TILE };
+        let a_pad: Vec<u32> = (0..dims.m * k)
+            .map(|i| ((i as u64 * 1_000_003 + 19) % dark_pouw::lpn_mask::P31) as u32)
+            .collect();
+        let job = LpnJob::commit_raw(a_pad, 16, dims, wtree.record.root);
+        let registry = WeightRegistry::commit(vec![wtree.record.clone()]);
+        let w_proof = registry.proof_for(&wtree.record).unwrap();
+
+        let sk_gen = Ed448SigningKey::from_seed([0x11; SECRET_KEY_LEN]);
+        let pk_gen = *sk_gen.verifying_key().as_bytes();
+        let id_gen = miner_pk_digest(&pk_gen);
+
+        let sk_eph = Ed448SigningKey::from_seed([0x22; SECRET_KEY_LEN]);
+        let pk_eph = *sk_eph.verifying_key().as_bytes();
+        let id_eph = miner_pk_digest(&pk_eph);
+
+        DpwtFixture {
+            chain_id: [0x5A; 32],
+            iw,
+            ptq,
+            wtree,
+            job,
+            dims,
+            registry,
+            w_proof,
+            sk_gen,
+            pk_gen,
+            id_gen,
+            sk_eph,
+            pk_eph,
+            id_eph,
+            pq_gen: ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x11; 32]),
+            pq_eph: ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x22; 32]),
+        }
+    }
+
+    fn mine_useful_dpwt(
+        fx: &DpwtFixture,
+        chain: &ChainState,
+        sk: &Ed448SigningKey,
+        pk: [u8; PUBLIC_KEY_LEN],
+        miner_id: Digest32,
+        job_id: u64,
+        timestamp_ms: u64,
+    ) -> DpwtCheckpointBlock {
+        let next_h = chain.next_height();
+        let tx_root = derive_job_miner_sigma(
+            &chain.tip_hash,
+            next_h,
+            chain.required_target(),
+            job_id,
+            &fx.job.a_root(),
+            &miner_id,
+        );
+        let tmpl = chain.next_template(miner_id, tx_root);
+        let mined = mine_block_lpn_cpu_one_pass(
+            &tmpl,
+            timestamp_ms,
+            &fx.job,
+            &fx.ptq,
+            &fx.iw.w,
+            &fx.wtree,
+            DigestMode::TurboShake256,
+        )
+        .expect("1-pass DPWT tile winner under test target");
+        let kind = DpwtTicketKind::UsefulBounty {
+            job_id,
+            payload_digest: fx.job.a_root(),
+            miner_pk: pk,
+        };
+        let payload = DpwtProofPayload::LpnM31 {
+            block: mined.block,
+            dims: fx.dims,
+            dm: DigestMode::TurboShake256,
+        };
+        let (pq_pk, pq_sk) = fx.pq_for(&pk);
+        sign_dpwt_checkpoint(
+            &fx.chain_id,
+            kind,
+            payload,
+            fx.wtree.record.clone(),
+            fx.w_proof.clone(),
+            sk,
+            pq_sk,
+            pq_pk,
+        )
+        .expect("ML-DSA-44 signing")
+    }
+
+    fn make_bushel_host_with_tab() -> (BushelHost<MacKeyring, TestFloor>, MacKeyring) {
+        let mut k = MacKeyring::new();
+        for p in [ADMIN, PAYER, PAYEE] {
+            k.enroll(p, [p as u8; 32]);
+        }
+        let meta = MetaState {
+            vk: table_digest(&[]),
+            floor_spec: [3u8; 50],
+            controller: ADMIN,
+            anchor_domain: OrderingDomain::LocalPeer,
+            method_table: Vec::new(),
+            layout: [1u8; 50],
+            layout_epoch: 0,
+        };
+        let mut h = BushelHost::new(k.clone(), TestFloor, meta.clone(), AnchorView { root_era: 1, now_era: 1 });
+        let mut reg = SignedCall {
+            caller: ADMIN,
+            root: ADMIN,
+            authority: CallAuthority::Chain(Vec::new()),
+            evidence: CallEvidence::default(),
+            bushel_id: META_BUSHEL_ID,
+            instance_id: TAB_BUSHEL,
+            seq: 0,
+            op: HostOp::Register { genesis: meta, cert: vec![3u8; 50] },
+            tag: Vec::new(),
+        };
+        reg.tag = k.tag(ADMIN, &reg.message()).unwrap();
+        assert!(h.register_bushel(&reg).unwrap().accepted().is_some());
+
+        let mut open = SignedCall {
+            caller: PAYER,
+            root: PAYER,
+            authority: CallAuthority::Chain(Vec::new()),
+            evidence: CallEvidence::default(),
+            bushel_id: TAB_BUSHEL,
+            instance_id: 1,
+            seq: 0,
+            op: HostOp::OpenTab(TabParams {
+                asset: NATIVE_ASSET,
+                budget: 1000,
+                grace: 2,
+                expiry: 10,
+                payer: PAYER,
+                payee: PAYEE,
+            }),
+            tag: Vec::new(),
+        };
+        open.tag = k.tag(PAYER, &open.message()).unwrap();
+        assert!(h.submit(&open).unwrap().accepted().is_some());
+        (h, k)
+    }
+
+    fn make_spine_params() -> SpineParams {
+        SpineParams {
+            native_asset: NATIVE_ASSET,
+            target_gas: 2,
+            small_weight: 1,
+            large_weight: 4,
+            small_factor: 10,
+            large_factor: 40,
+            fee_den: 800,
+            era_len: 2,
+            era_window: 8,
+            mortal_window_eras: DEFAULT_MORTAL_WINDOW_ERAS,
+            mortal_bucket_stride: DEFAULT_MORTAL_BUCKET_STRIDE,
+            nft_depth: 6,
+            tct_depth: 4,
+            zk_profile: BinZkProfile::Everyday80,
+            zk_pcs_mode: ZkPcsMode::CosetBaseFold,
+        }
+    }
+
+    fn fresh_nf(tag: u8) -> Digest50 {
+        let mut nk = [0u8; 50];
+        nk[0] = tag;
+        let mut seed_nf0 = [0u8; 50];
+        seed_nf0[1] = tag;
+        output_nf(&nk, &seed_nf0, tag)
+    }
+
+    #[test]
+    fn fake_exp_and_telescoping_match_lean_spine_transition() {
+        // Matches `PanZk/Layerless/SpineTransition.lean::multiplicative_update_drifts`:
+        // `fakeExp 1000 0 800 == 1000`, `fakeExp 1000 800 800 == 2718`, symmetric negative decay.
+        assert_eq!(fake_exp(1000, 0, 800), 1000);
+        assert_eq!(fake_exp(1000, 800, 800), 2718);
+        assert_eq!(fake_exp(1000, -800, 800), 1_000_000 / 2718);
+        assert!(fake_exp(1000, 400, 800) > 1000);
+        assert!(fake_exp(1000, -400, 800) < 1000);
+
+        // Orchard reorg-invariant nullifier derivation depends only on `(nk, nf0, j)`.
+        let nk = [0x11; 50];
+        let nf0 = [0x22; 50];
+        let nf_a = output_nf(&nk, &nf0, 0);
+        let nf_b = output_nf(&nk, &nf0, 1);
+        assert_ne!(nf_a, nf_b);
+        assert_eq!(nf_a, nf_of(&nk, &rho_of(&nf0, 0)));
+    }
+
+    #[test]
+    fn tct4_append_and_opening_verify_and_reject_tamper() {
+        let mut tct = Tct4::new(4).unwrap();
+        let cms: Vec<Digest50> = (1u8..=9).map(|i| digest50_tagged(b"cm", &[&[i]])).collect();
+        let root = tct.append_batch(&cms).unwrap();
+        assert_eq!(tct.len(), 9);
+        for (pos, cm) in cms.iter().enumerate() {
+            let op = tct.opening(pos as u64).unwrap();
+            assert!(Tct4::verify_opening(&root, cm, &op));
+            let mut bad_cm = *cm;
+            bad_cm[0] ^= 1;
+            assert!(!Tct4::verify_opening(&root, &bad_cm, &op));
+        }
+    }
+
+    #[test]
+    fn permuted_conservation_k4_slbc_proves_unsorted_and_rejects_wrap_forgery() {
+        let circuit = pinned_permuted_conservation_k4_circuit().unwrap();
+        assert_eq!(circuit.num_words(), 436);
+        assert_eq!(circuit.pub_io_len(), 27);
+
+        // Matches `PanZk.Layerless.PermutedConservation.unsortedHonestLegs` (128-bit carry across 2^63).
+        let honest_legs = [
+            PermutedRawLeg { asset: 9, amount: 40, is_output: false },
+            PermutedRawLeg { asset: 1, amount: (1u64 << 63) + 5, is_output: false },
+            PermutedRawLeg { asset: 9, amount: 30, is_output: true },
+            PermutedRawLeg { asset: 1, amount: (1u64 << 63) + 3, is_output: true },
+            PermutedRawLeg { asset: 9, amount: 10, is_output: false },
+            PermutedRawLeg { asset: 1, amount: (1u64 << 63) + 5, is_output: false },
+            PermutedRawLeg { asset: 9, amount: 20, is_output: true },
+            PermutedRawLeg { asset: 1, amount: (1u64 << 63) + 5, is_output: true },
+        ];
+        let anchor = [0xAA; 50];
+        let nfs = [fresh_nf(1), fresh_nf(2)];
+        let cms = [fresh_nf(3), fresh_nf(4)];
+        let proof = prove_permuted_conservation_k4_proof(
+            anchor,
+            1,
+            EnvelopeBucket::Small,
+            &nfs,
+            &cms,
+            None,
+            [1, 0, 2],
+            honest_legs,
+            BinZkProfile::Everyday80,
+            ZkPcsMode::CosetBaseFold,
+            [0x33; 32],
+        )
+        .expect("unsorted 8-leg 128-bit-carry honest turn must prove on Lean SLBC");
+        verify_permuted_conservation_k4_proof(
+            &proof,
+            1,
+            EnvelopeBucket::Small,
+            &nfs,
+            &cms,
+            None,
+            BinZkProfile::Everyday80,
+            ZkPcsMode::CosetBaseFold,
+        )
+        .expect("unsorted 8-leg proof must verify");
+
+        // Unsorted 64-bit-wrap inflation (`2^63 + 2^63 = 0 mod 2^64`) must fail witness check!
+        let wrap_legs = [
+            PermutedRawLeg { asset: 9, amount: 1u64 << 63, is_output: true },
+            PermutedRawLeg { asset: 1, amount: 7, is_output: false },
+            PermutedRawLeg { asset: 9, amount: 1u64 << 63, is_output: true },
+            PermutedRawLeg { asset: 1, amount: 5, is_output: true },
+            PermutedRawLeg { asset: 5, amount: 10, is_output: false },
+            PermutedRawLeg { asset: 5, amount: 10, is_output: true },
+            PermutedRawLeg { asset: 3, amount: 1, is_output: false },
+            PermutedRawLeg { asset: 3, amount: 1, is_output: true },
+        ];
+        assert!(build_permuted_conservation_witness([1, 0, 2], &wrap_legs).is_err());
+    }
+
+    #[test]
+    fn layerless_spine_end_to_end_conservation_permuted_bushel_tab_nft_tct_dpwt_and_fork_choice() {
+        let fx = make_dpwt_fixture(0xCAFE_BABE);
+        let params = make_spine_params();
+        let (bushel_host, keyring) = make_bushel_host_with_tab();
+
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+        // Register ephemeral attacker key IN era 1 (must be rejected during era 1, accepted in era 2!).
+        workers.register_worker(fx.pk_eph, &fx.pq_eph.0, 200, 1).unwrap();
+
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let initial_target = u64::MAX / 2;
+        let mut host = LayerlessSpineHost::new(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            initial_target,
+            1_000,
+            asert,
+            workers,
+            bushel_host,
+        )
+        .unwrap()
+        .with_idle_gamma(1, 2);
+
+        // ------------------------------------------------------------------
+        // Block 0 (height 0 -> 1, era 1):
+        //   Turn 0: sorted `conservation_k4.wprog` turn (2 assets + burned fee = 10)
+        //   Turn 1: unsorted `permuted_conservation_k4.slbc` turn (8 legs, 128-bit carry, fee = 10)
+        //   Turn 2: `BushelTab` settlement (tick=300 on TabEscrowBushel via `tab_escrow.wprog` + `conservation_k4.wprog`)
+        // ------------------------------------------------------------------
+        let anchor0 = pinned(host.state()).0;
+        let era0 = era_tag(host.state());
+        let fee0 = host.current_fee(EnvelopeBucket::Small);
+        assert_eq!(fee0, 10);
+
+        // Turn 0: ConservationK4
+        let nfs0 = vec![fresh_nf(10), fresh_nf(11)];
+        let cms0 = vec![
+            digest50_tagged(b"note.cm", &[&rho_of(&nfs0[0], 0), b"out0"]),
+            digest50_tagged(b"note.cm", &[&rho_of(&nfs0[0], 1), b"out1"]),
+        ];
+        let legs0 = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 40, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 9, amount: 100, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 9, amount: 100, is_output: true, same_next: false },
+        ];
+        let p0 = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &nfs0,
+            &cms0,
+            None,
+            NATIVE_ASSET,
+            fee0,
+            legs0,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x10; 32],
+        )
+        .unwrap();
+        let turn0 = TurnEnvelope {
+            nfs: nfs0.clone(),
+            cms: cms0.clone(),
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::ConservationK4(Box::new(p0)),
+        };
+
+        // Turn 1: PermutedConservationK4 (unsorted 8 legs paying era-pinned fee0 = 10)
+        let nfs1 = vec![fresh_nf(20), fresh_nf(21)];
+        let cms1 = vec![
+            digest50_tagged(b"note.cm", &[&rho_of(&nfs1[0], 0), b"p0"]),
+            digest50_tagged(b"note.cm", &[&rho_of(&nfs1[0], 1), b"p1"]),
+        ];
+        let perm_legs1 = [
+            PermutedRawLeg { asset: 42, amount: 75, is_output: false },
+            PermutedRawLeg { asset: NATIVE_ASSET, amount: 15, is_output: false },
+            PermutedRawLeg { asset: 42, amount: 50, is_output: true },
+            PermutedRawLeg { asset: NATIVE_ASSET, amount: 10, is_output: true },
+            PermutedRawLeg { asset: 42, amount: 25, is_output: true },
+            PermutedRawLeg { asset: NATIVE_ASSET, amount: 20, is_output: false },
+            PermutedRawLeg { asset: NATIVE_ASSET, amount: 15, is_output: true },
+            PermutedRawLeg { asset: 7, amount: 0, is_output: false },
+        ];
+        let p1 = prove_permuted_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &nfs1,
+            &cms1,
+            None,
+            [NATIVE_ASSET, 0, fee0],
+            perm_legs1,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x20; 32],
+        )
+        .unwrap();
+        let turn1 = TurnEnvelope {
+            nfs: nfs1.clone(),
+            cms: cms1.clone(),
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::PermutedConservationK4(Box::new(p1)),
+        };
+
+        // Turn 2: BushelTab settlement (payee settles tick = 300 under payer's attenuated allowance)
+        let parent_grant = AuthGrant::own(PAYER);
+        let allow_grant = AuthGrant {
+            root: PAYER,
+            holder: PAYEE,
+            scope: GrantScope::Object(TAB_BUSHEL, 1),
+            ops_mask: 1 << TAB_SETTLE_BIT,
+            offset: 0,
+            cap: 500,
+            expiry_era: u64::MAX,
+            caveats: Vec::new(),
+        };
+        let allow_tag = keyring.tag(PAYER, &link_message(&parent_grant, &allow_grant)).unwrap();
+        let chain = vec![DelegationLink { grant: allow_grant, tag: allow_tag }];
+        let mut settle_call = SignedCall {
+            caller: PAYEE,
+            root: PAYER,
+            authority: CallAuthority::Chain(chain),
+            evidence: CallEvidence::default(),
+            bushel_id: TAB_BUSHEL,
+            instance_id: 1,
+            seq: 1,
+            op: HostOp::Tab(TabOp::Settle { tick: 300 }),
+            tag: Vec::new(),
+        };
+        settle_call.tag = keyring.tag(PAYEE, &settle_call.message()).unwrap();
+        let tab_before = *host.bushel_host().tab(TAB_BUSHEL, 1).unwrap();
+        let (tab_ctx, _) = host.bushel_host().authenticate_call(&settle_call).unwrap();
+        let tab_circuit = TabCircuit::default_pinned().unwrap();
+        let (rv, _cells_out, tab_stmt, tab_proof) = tab_circuit
+            .prove_step_zk(
+                &TabOp::Settle { tick: 300 }.args(&tab_ctx),
+                &tab_image_cells(&tab_before, &[]),
+                params.zk_profile,
+                [0x30; 32],
+            )
+            .unwrap();
+        assert_eq!(rv, 1);
+
+        // Preview BushelHost receipt to bind exact nullifier & next_commit into TurnEnvelope!
+        let mut preview_bushel = host.bushel_host().clone();
+        let preview_sub = preview_bushel.submit(&settle_call).unwrap();
+        let preview_acc = preview_sub.accepted().unwrap();
+        let nfs2 = vec![preview_acc.nullifier, fresh_nf(31)];
+        let cms2 = vec![
+            preview_acc.next_commit,
+            digest50_tagged(b"note.cm", &[&rho_of(&nfs2[0], 1), b"payee_payout"]),
+        ];
+        // Conservation kernel: 300 from tab escrow payout -> 290 to payee + 10 burned era-pinned fee!
+        let legs2 = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 300, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 290, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 99, amount: 0, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 99, amount: 0, is_output: true, same_next: false },
+        ];
+        let cons2 = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &nfs2,
+            &cms2,
+            None,
+            NATIVE_ASSET,
+            fee0,
+            legs2,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x31; 32],
+        )
+        .unwrap();
+        let turn2 = TurnEnvelope {
+            nfs: nfs2.clone(),
+            cms: cms2.clone(),
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::BushelTab(Box::new(BushelTabTurnProof {
+                anchor_tct_root: anchor0,
+                call: settle_call,
+                tab_state_before: tab_before,
+                tab_stmt,
+                tab_proof,
+                conservation: cons2,
+            })),
+        };
+
+        let turns_b0 = vec![turn0, turn1, turn2];
+        let nft_proof_b0 = host.prepare_nft_witness(&turns_b0).unwrap();
+
+        // Ephemeral worker registered IN era 1 MUST be rejected and leave host untouched!
+        let eph_dpwt = mine_useful_dpwt(
+            &fx,
+            host.dpwt_chain(),
+            &fx.sk_eph,
+            fx.pk_eph,
+            fx.id_eph,
+            100,
+            1_500,
+        );
+        let bad_blk = CheckpointBlock {
+            turns: turns_b0.clone(),
+            nft_proof: nft_proof_b0.clone(),
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: eph_dpwt,
+            now_ms: 2_000,
+        };
+        let state_before = host.state().clone();
+        assert_eq!(
+            host.apply_checkpoint_block(&bad_blk),
+            Err(SpineError::DpwtRejected(DpwtReject::WorkerNotActiveForEra {
+                active_since_era: Some(1),
+                current_era: 1,
+            }))
+        );
+        assert_eq!(host.state(), &state_before, "rejected block must leave state untouched");
+
+        // Genesis bonded worker succeeds on Block 0!
+        let gen_dpwt0 = mine_useful_dpwt(
+            &fx,
+            host.dpwt_chain(),
+            &fx.sk_gen,
+            fx.pk_gen,
+            fx.id_gen,
+            101,
+            1_500,
+        );
+        // Conjunctive Ed448 + ML-DSA-44: the same checkpoint with only its Ed448 signature valid is
+        // refused, and so is one re-signed by a holder of the Ed448 secret (a Shor adversary) under an
+        // ML-DSA-44 key the worker never bonded. Neither touches the host.
+        let mut ed448_only = gen_dpwt0.clone();
+        ed448_only.mldsa44_signature = vec![0u8; dark_pouw::chain::MLDSA44_SIG_LEN];
+        let rogue_pq = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x99; 32]);
+        let shor_forged = sign_dpwt_checkpoint(
+            &fx.chain_id,
+            gen_dpwt0.kind.clone(),
+            gen_dpwt0.payload.clone(),
+            gen_dpwt0.weight.clone(),
+            gen_dpwt0.weight_proof.clone(),
+            &fx.sk_gen,
+            &rogue_pq.1,
+            &rogue_pq.0,
+        )
+        .unwrap();
+        for (forged, why) in [(ed448_only, DpwtReject::InvalidPqSignature), (shor_forged, DpwtReject::PqKeyNotBonded)] {
+            let blk = CheckpointBlock {
+                turns: turns_b0.clone(),
+                nft_proof: nft_proof_b0.clone(),
+                mortal_proofs: Vec::new(),
+                ephemeral_links: Vec::new(),
+                dpwt: forged,
+                now_ms: 2_000,
+            };
+            assert_eq!(host.apply_checkpoint_block(&blk), Err(SpineError::DpwtRejected(why)));
+            assert_eq!(host.state(), &state_before, "rejected block must leave state untouched");
+        }
+
+        let blk0 = CheckpointBlock {
+            turns: turns_b0,
+            nft_proof: nft_proof_b0,
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: gen_dpwt0,
+            now_ms: 2_000,
+        };
+        let app0 = host.apply_checkpoint_block(&blk0).expect("Block 0 must apply cleanly");
+        assert_eq!(app0.height, 1);
+        assert_eq!(app0.era, 1);
+        // 3 Small turns * weight 1 - target_gas 2 = +1 excess!
+        assert_eq!(app0.fee_excess, 1);
+        assert_eq!(app0.turns_verified, 3);
+        assert_eq!(app0.nullifiers_inserted, 6);
+        assert_eq!(app0.commitments_appended, 6);
+        assert!(app0.cum_work > 0);
+        assert_eq!(host.bushel_host().tab(TAB_BUSHEL, 1).unwrap().settled, 300);
+        assert!(host.bushel_host().verify_log());
+        for nf in nfs0.iter().chain(&nfs1).chain(&nfs2) {
+            assert!(host.nft_tree().contains_nullifier(nf));
+        }
+        // Verify 4-ary TCT opening for the committed note at position 0.
+        let op0 = host.tct().opening(0).unwrap();
+        assert!(Tct4::verify_opening(&host.state().tct_root, &cms0[0], &op0));
+
+        // Double-spending `nfs0[0]` in Block 1 MUST be rejected by SortedGapNft!
+        let dup_nfs = vec![nfs0[0], fresh_nf(40)];
+        let dup_cms = vec![fresh_nf(41), fresh_nf(42)];
+        let dup_proof = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &dup_nfs,
+            &dup_cms,
+            None,
+            NATIVE_ASSET,
+            fee0,
+            legs0,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x40; 32],
+        )
+        .unwrap();
+        let dup_turn = TurnEnvelope {
+            nfs: dup_nfs,
+            cms: dup_cms,
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::ConservationK4(Box::new(dup_proof)),
+        };
+        assert_eq!(
+            host.prepare_nft_witness(&[dup_turn]),
+            Err(SpineError::NftError(GapNftError::AlreadySpent))
+        );
+
+        // ------------------------------------------------------------------
+        // Block 1 (height 1 -> 2, opens era 2 since `era_len == 2`)
+        // ------------------------------------------------------------------
+        let gen_dpwt1 = mine_useful_dpwt(
+            &fx,
+            host.dpwt_chain(),
+            &fx.sk_gen,
+            fx.pk_gen,
+            fx.id_gen,
+            102,
+            2_500,
+        );
+        let blk1 = CheckpointBlock {
+            turns: Vec::new(),
+            nft_proof: NftBatchProof::Empty,
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: gen_dpwt1,
+            now_ms: 3_000,
+        };
+        let app1 = host.apply_checkpoint_block(&blk1).expect("Block 1 opens era 2");
+        assert_eq!(app1.height, 2);
+        assert_eq!(app1.era, 2);
+        // Telescoped fee_excess: 1 + (0 - 2) = -1!
+        assert_eq!(app1.fee_excess, -1);
+        assert_eq!(host.state().era_ring.anchors[0], (host.state().tct_root, -1));
+
+        // ------------------------------------------------------------------
+        // Block 2 (height 2 -> 3, era 2):
+        //   Now `pk_eph` (registered at active_since_era = 1) satisfies `1 + 1 <= 2` and succeeds!
+        // ------------------------------------------------------------------
+        let eph_dpwt2 = mine_useful_dpwt(
+            &fx,
+            host.dpwt_chain(),
+            &fx.sk_eph,
+            fx.pk_eph,
+            fx.id_eph,
+            103,
+            3_500,
+        );
+        let blk2 = CheckpointBlock {
+            turns: Vec::new(),
+            nft_proof: NftBatchProof::Empty,
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: eph_dpwt2,
+            now_ms: 4_000,
+        };
+        let app2 = host.apply_checkpoint_block(&blk2).expect("Block 2 by era-2 eligible worker");
+        assert_eq!(app2.height, 3);
+        assert!(app2.cum_work > app1.cum_work);
+
+        // ------------------------------------------------------------------
+        // Fork-choice test (`prefers_fork`): higher `cum_work` strictly beats higher `height`!
+        // ------------------------------------------------------------------
+        let mut high_work_tip = host.state().clone();
+        high_work_tip.height = 10;
+        high_work_tip.cum_work = 100_000;
+        let mut longer_easy_fork = host.state().clone();
+        longer_easy_fork.height = 70;
+        longer_easy_fork.cum_work = 87_500;
+        assert!(prefers_fork(&high_work_tip, &[0xFF; 50], &longer_easy_fork, &[0x00; 50]));
+        assert!(!prefers_fork(&longer_easy_fork, &[0x00; 50], &high_work_tip, &[0xFF; 50]));
+    }
+
+    #[test]
+    fn layerless_spine_slab_nft_proof_and_adversarial_rejections() {
+        let fx = make_dpwt_fixture(0xBADC_0FFE);
+        let mut params = make_spine_params();
+        params.nft_depth = 4;
+        let (bushel_host, _keyring) = make_bushel_host_with_tab();
+
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let mut host = LayerlessSpineHost::new(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            u64::MAX / 2,
+            1_000,
+            asert,
+            workers,
+            bushel_host,
+        )
+        .unwrap();
+
+        let anchor0 = pinned(host.state()).0;
+        let era0 = era_tag(host.state());
+        let fee0 = host.current_fee(EnvelopeBucket::Small);
+        let nfs = vec![fresh_nf(60), fresh_nf(61)];
+        let cms = vec![fresh_nf(62), fresh_nf(63)];
+        let legs = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 40, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 5, amount: 20, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 5, amount: 20, is_output: true, same_next: false },
+        ];
+        let good_p = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &nfs,
+            &cms,
+            None,
+            NATIVE_ASSET,
+            fee0,
+            legs,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x61; 32],
+        )
+        .unwrap();
+        let good_turn = TurnEnvelope {
+            nfs: nfs.clone(),
+            cms: cms.clone(),
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::ConservationK4(Box::new(good_p.clone())),
+        };
+        let slab_nft_proof = host
+            .prepare_nft_slab_proof(&[good_turn.clone()], BinTarget::Classical128, [0x62; 32])
+            .unwrap();
+        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500);
+
+        let snap = host.state().clone();
+
+        // 1. Wrong era tag rejected atomically.
+        let mut bad_era_turn = good_turn.clone();
+        bad_era_turn.era_idx = era0.wrapping_add(1);
+        let res = host.apply_checkpoint_block(&CheckpointBlock {
+            turns: vec![bad_era_turn],
+            nft_proof: slab_nft_proof.clone(),
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: dpwt.clone(),
+            now_ms: 2_000,
+        });
+        assert_eq!(res, Err(SpineError::EraMismatch { turn_idx: 0, expected: era0, got: era0.wrapping_add(1) }));
+        assert_eq!(host.state(), &snap);
+
+        // 2. Wrong anchor root rejected atomically.
+        let mut bad_anchor_p = good_p.clone();
+        bad_anchor_p.anchor_tct_root[0] ^= 1;
+        let res = host.apply_checkpoint_block(&CheckpointBlock {
+            turns: vec![TurnEnvelope {
+                proof: TurnProof::ConservationK4(Box::new(bad_anchor_p)),
+                ..good_turn.clone()
+            }],
+            nft_proof: slab_nft_proof.clone(),
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: dpwt.clone(),
+            now_ms: 2_000,
+        });
+        assert_eq!(res, Err(SpineError::AnchorMismatch { turn_idx: 0 }));
+        assert_eq!(host.state(), &snap);
+
+        // 3. Underpaid fee rejected atomically.
+        let mut bad_fee_p = good_p.clone();
+        bad_fee_p.fee = fee0 - 1;
+        let res = host.apply_checkpoint_block(&CheckpointBlock {
+            turns: vec![TurnEnvelope {
+                proof: TurnProof::ConservationK4(Box::new(bad_fee_p)),
+                ..good_turn.clone()
+            }],
+            nft_proof: slab_nft_proof.clone(),
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: dpwt.clone(),
+            now_ms: 2_000,
+        });
+        assert_eq!(res, Err(SpineError::FeeMismatch { turn_idx: 0, expected: fee0, got: fee0 - 1 }));
+        assert_eq!(host.state(), &snap);
+
+        // 4. Tampered ZkSlab proof rejected atomically.
+        let mut bad_zk_p = good_p;
+        bad_zk_p.wiring_proof.value ^= dsig_binfield::BinExt::ONE;
+        let res = host.apply_checkpoint_block(&CheckpointBlock {
+            turns: vec![TurnEnvelope {
+                proof: TurnProof::ConservationK4(Box::new(bad_zk_p)),
+                ..good_turn.clone()
+            }],
+            nft_proof: slab_nft_proof.clone(),
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: dpwt.clone(),
+            now_ms: 2_000,
+        });
+        assert!(matches!(res, Err(SpineError::TurnProofRejected { turn_idx: 0, .. })));
+        assert_eq!(host.state(), &snap);
+
+        // 5. Unauthorized mint on PermutedConservationK4 rejected atomically.
+        let perm_legs = [
+            PermutedRawLeg { asset: NATIVE_ASSET, amount: 50, is_output: false },
+            PermutedRawLeg { asset: NATIVE_ASSET, amount: 40, is_output: true },
+            PermutedRawLeg { asset: 5, amount: 20, is_output: false },
+            PermutedRawLeg { asset: 5, amount: 20, is_output: true },
+            PermutedRawLeg { asset: 7, amount: 0, is_output: false },
+            PermutedRawLeg { asset: 7, amount: 0, is_output: true },
+            PermutedRawLeg { asset: 8, amount: 0, is_output: false },
+            PermutedRawLeg { asset: 8, amount: 0, is_output: true },
+        ];
+        let mint_p = prove_permuted_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &nfs,
+            &cms,
+            None,
+            [NATIVE_ASSET, 1, fee0 + 1],
+            perm_legs,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x63; 32],
+        )
+        .unwrap();
+        let res = host.apply_checkpoint_block(&CheckpointBlock {
+            turns: vec![TurnEnvelope {
+                proof: TurnProof::PermutedConservationK4(Box::new(mint_p)),
+                ..good_turn.clone()
+            }],
+            nft_proof: slab_nft_proof.clone(),
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: dpwt.clone(),
+            now_ms: 2_000,
+        });
+        assert_eq!(res, Err(SpineError::UnauthorizedMint { turn_idx: 0 }));
+        assert_eq!(host.state(), &snap);
+
+        // 6. Honest turn with full `dsig-slab` SortedGapNft `SlabProof` succeeds!
+        let applied = host
+            .apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![good_turn],
+                nft_proof: slab_nft_proof,
+                mortal_proofs: Vec::new(),
+                ephemeral_links: Vec::new(),
+                dpwt,
+                now_ms: 2_000,
+            })
+            .expect("full ZkSlab conservation + dsig-slab SortedGapNft SlabProof block must succeed");
+        assert_eq!(applied.height, 1);
+        assert_eq!(applied.nullifiers_inserted, 2);
+        assert!(host.nft_tree().contains_nullifier(&nfs[0]));
+        assert!(host.nft_tree().contains_nullifier(&nfs[1]));
+    }
+
+    #[test]
+    fn layerless_spine_dual_host_asert_fork_choice_rejects_longer_timestamp_jump_fork() {
+        let fx = make_dpwt_fixture(0x1357_9BDF);
+        let mut params = make_spine_params();
+        params.era_len = 16;
+        let (bushel_host, _) = make_bushel_host_with_tab();
+
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+
+        // Target spacing 1_000 ms, halflife 1_500 ms -> +4_500 ms drift relaxes target by 8x!
+        let asert = AsertParams::new(1_000, 1_500, 1, u64::MAX);
+        let initial_target = u64::MAX / 4;
+        let mut base_host = LayerlessSpineHost::new(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            initial_target,
+            1_000,
+            asert,
+            workers,
+            bushel_host,
+        )
+        .unwrap();
+
+        // Shared genesis checkpoint block at height 0 -> 1, t = 1_000 ms.
+        let b0 = mine_useful_dpwt(&fx, base_host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 1, 1_000);
+        base_host
+            .apply_checkpoint_block(&CheckpointBlock {
+                turns: Vec::new(),
+                nft_proof: NftBatchProof::Empty,
+                mortal_proofs: Vec::new(),
+                ephemeral_links: Vec::new(),
+                dpwt: b0,
+                now_ms: 2_000,
+            })
+            .unwrap();
+
+        let mut honest = base_host.clone();
+        let mut attacker = base_host;
+
+        // Honest fork mines 3 on-schedule / slightly-fast blocks (`height = 4`, tighter ASERT target).
+        for (i, ts) in [1_500u64, 2_000, 2_500].into_iter().enumerate() {
+            let dpwt = mine_useful_dpwt(
+                &fx,
+                honest.dpwt_chain(),
+                &fx.sk_gen,
+                fx.pk_gen,
+                fx.id_gen,
+                10 + i as u64,
+                ts,
+            );
+            honest
+                .apply_checkpoint_block(&CheckpointBlock {
+                    turns: Vec::new(),
+                    nft_proof: NftBatchProof::Empty,
+                    mortal_proofs: Vec::new(),
+                    ephemeral_links: Vec::new(),
+                    dpwt,
+                    now_ms: ts + 1_000,
+                })
+                .unwrap();
+        }
+
+        // Attacker fork accelerates timestamps by +5_500 ms per block (within 6*spacing drift bound),
+        // relaxing ASERT target all the way to `u64::MAX` and producing 5 blocks (`height = 6 > 4`)!
+        let mut att_t = 1_000u64;
+        for i in 0..5u64 {
+            att_t += 5_500;
+            let dpwt = mine_useful_dpwt(
+                &fx,
+                attacker.dpwt_chain(),
+                &fx.sk_gen,
+                fx.pk_gen,
+                fx.id_gen,
+                50 + i,
+                att_t,
+            );
+            attacker
+                .apply_checkpoint_block(&CheckpointBlock {
+                    turns: Vec::new(),
+                    nft_proof: NftBatchProof::Empty,
+                    mortal_proofs: Vec::new(),
+                    ephemeral_links: Vec::new(),
+                    dpwt,
+                    now_ms: att_t + 1_000,
+                })
+                .unwrap();
+        }
+
+        assert_eq!(honest.state().height, 4);
+        assert_eq!(attacker.state().height, 6);
+        assert!(
+            attacker.state().height > honest.state().height,
+            "attacker fork must have strictly higher block count"
+        );
+        assert!(
+            honest.state().cum_work > attacker.state().cum_work,
+            "honest fork must have strictly higher ASERT cum_work ({} vs {})",
+            honest.state().cum_work,
+            attacker.state().cum_work
+        );
+        assert!(attacker.prefers_fork(&honest), "prefers_fork must switch from longer low-work fork to honest fork");
+        assert!(!honest.prefers_fork(&attacker), "prefers_fork must reject longer timestamp-jumped fork");
+    }
+
+    #[test]
+    fn permuted_conservation_k4_slbz_v2_prove_verify_and_measure() {
+        use std::time::Instant;
+        let anchor = [0x33u8; DIGEST_BYTES];
+        let nfs = [[0x11u8; DIGEST_BYTES], [0x12u8; DIGEST_BYTES]];
+        let cms = [[0x21u8; DIGEST_BYTES], [0x22u8; DIGEST_BYTES]];
+        let target = [7u64, 0, 50]; // asset 7: mint=0, burn=50 (fee)
+        // Unsorted 8 legs: asset 7 has inputs 30+70=100, outputs 20+30=50 -> net burn 50;
+        // asset 99 has inputs 40+60=100, outputs 55+45=100 -> balanced.
+        let unsorted = [
+            PermutedRawLeg { asset: 99, amount: 40, is_output: false },
+            PermutedRawLeg { asset: 7, amount: 20, is_output: true },
+            PermutedRawLeg { asset: 7, amount: 30, is_output: false },
+            PermutedRawLeg { asset: 99, amount: 55, is_output: true },
+            PermutedRawLeg { asset: 7, amount: 70, is_output: false },
+            PermutedRawLeg { asset: 99, amount: 60, is_output: false },
+            PermutedRawLeg { asset: 7, amount: 30, is_output: true },
+            PermutedRawLeg { asset: 99, amount: 45, is_output: true },
+        ];
+        let tier = SecurityTier::Everyday80;
+        let circuit = pinned_permuted_conservation_k4_circuit().unwrap();
+        let pub_io = PermutedConservationK4Proof::pub_io(target, &unsorted);
+        let params = dsig_compress::slab_circuit_slbz_params(circuit, &pub_io, tier).unwrap();
+
+        let t0 = Instant::now();
+        let proof = prove_permuted_conservation_k4_slbz_v2(
+            anchor,
+            1,
+            EnvelopeBucket::Small,
+            &nfs,
+            &cms,
+            None,
+            target,
+            unsorted,
+            tier,
+            [0x67; 32],
+        )
+        .unwrap();
+        let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        verify_permuted_conservation_k4_slbz_v2(&proof, 1, EnvelopeBucket::Small, &nfs, &cms, None, tier).unwrap();
+        let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let sizes = proof.slab_proof.bytes(&params);
+        eprintln!(
+            "permuted_conservation_k4 SLBZ v2 [Everyday80]: bit_vars={} cop_bits={} | total={} B ({:.2} KiB) | \
+             wire={} B ({:.2} KiB) | slbz_opening={} B ({:.2} KiB) | prove={:.1} ms verify={:.1} ms",
+            params.bit_vars,
+            params.shape.cop_bits_len,
+            sizes.total(),
+            sizes.total() as f64 / 1024.0,
+            sizes.wire_total,
+            sizes.wire_total as f64 / 1024.0,
+            sizes.slbz_opening,
+            sizes.slbz_opening as f64 / 1024.0,
+            prove_ms,
+            verify_ms,
+        );
+        assert!(verify_permuted_conservation_k4_slbz_v2(&proof, 2, EnvelopeBucket::Small, &nfs, &cms, None, tier).is_err());
+    }
+
+    #[test]
+    fn mortal_nullifier_ring_blocks_double_spend_and_evicts_expired_buckets_to_zero_bytes() {
+        let fx = make_dpwt_fixture(0xA11C_E001);
+        let mut params = make_spine_params();
+        params.era_len = 1; // every block advances era by 1 for crisp era-eviction testing
+        params.mortal_window_eras = 4;
+        params.mortal_bucket_stride = 2;
+        let (bushel_host, _) = make_bushel_host_with_tab();
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let mut host = LayerlessSpineHost::new(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            u64::MAX / 2,
+            1_000,
+            asert,
+            workers,
+            bushel_host,
+        )
+        .unwrap();
+
+        let anchor0 = pinned(host.state()).0;
+        let era0 = era_tag(host.state());
+        let fee0 = host.current_fee(EnvelopeBucket::Small);
+
+        // 1a. Unaligned mortal turn (`expiry_era = 3`, not divisible by stride 2) MUST be rejected!
+        let unaligned_nfs = vec![fresh_nf(86), fresh_nf(87)];
+        let unaligned_cms = vec![fresh_nf(88), fresh_nf(89)];
+        let legs = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 40, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 9, amount: 30, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 9, amount: 30, is_output: true, same_next: false },
+        ];
+        let unaligned_p = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &unaligned_nfs,
+            &unaligned_cms,
+            Some(3),
+            NATIVE_ASSET,
+            fee0,
+            legs,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x70; 32],
+        )
+        .unwrap();
+        let unaligned_turn = TurnEnvelope {
+            nfs: unaligned_nfs,
+            cms: unaligned_cms,
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: Some(3),
+            proof: TurnProof::ConservationK4(Box::new(unaligned_p)),
+        };
+        let dpwt_try0 = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 299, 1_500);
+        assert_eq!(
+            host.apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![unaligned_turn],
+                nft_proof: NftBatchProof::Empty,
+                mortal_proofs: Vec::new(),
+                ephemeral_links: Vec::new(),
+                dpwt: dpwt_try0,
+                now_ms: 2_000,
+            }),
+            Err(SpineError::MortalWindowViolation {
+                turn_idx: 0,
+                expiry_era: 3,
+                current_era: 1,
+                max_window: 4,
+                bucket_stride: 2,
+            })
+        );
+
+        // 1b. Over-window aligned mortal turn (`expiry_era = 6 > 1 + 4`) MUST be rejected!
+        let bad_nfs = vec![fresh_nf(90), fresh_nf(91)];
+        let bad_cms = vec![fresh_nf(92), fresh_nf(93)];
+        let far_p = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &bad_nfs,
+            &bad_cms,
+            Some(6),
+            NATIVE_ASSET,
+            fee0,
+            legs,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x71; 32],
+        )
+        .unwrap();
+        let far_turn = TurnEnvelope {
+            nfs: bad_nfs,
+            cms: bad_cms,
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: Some(6),
+            proof: TurnProof::ConservationK4(Box::new(far_p)),
+        };
+        let dpwt_try = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 300, 1_500);
+        assert_eq!(
+            host.apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![far_turn],
+                nft_proof: NftBatchProof::Empty,
+                mortal_proofs: Vec::new(),
+                ephemeral_links: Vec::new(),
+                dpwt: dpwt_try,
+                now_ms: 2_000,
+            }),
+            Err(SpineError::MortalWindowViolation {
+                turn_idx: 0,
+                expiry_era: 6,
+                current_era: 1,
+                max_window: 4,
+                bucket_stride: 2,
+            })
+        );
+
+        // 2. Live mortal turn (`expiry_era = Some(2)` submitted at era 1) routes into bucket 2
+        //    WITHOUT touching the eternal `SortedGapTree`!
+        let m_nfs = vec![fresh_nf(100), fresh_nf(101)];
+        let m_cms = vec![fresh_nf(102), fresh_nf(103)];
+        let m_p = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &m_nfs,
+            &m_cms,
+            Some(2),
+            NATIVE_ASSET,
+            fee0,
+            legs,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x72; 32],
+        )
+        .unwrap();
+        let m_turn = TurnEnvelope {
+            nfs: m_nfs.clone(),
+            cms: m_cms.clone(),
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: Some(2),
+            proof: TurnProof::ConservationK4(Box::new(m_p)),
+        };
+        let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[m_turn.clone()], &[]).unwrap();
+        assert_eq!(et_proof, NftBatchProof::Empty);
+        assert_eq!(m_proofs.len(), 1);
+        let eternal_root_before = host.state().nft_root;
+        let dpwt0 = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 301, 1_500);
+        let app0 = host
+            .apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![m_turn],
+                nft_proof: et_proof,
+                mortal_proofs: m_proofs,
+                ephemeral_links: Vec::new(),
+                dpwt: dpwt0,
+                now_ms: 2_000,
+            })
+            .expect("mortal turn in live window must succeed");
+        assert_eq!(app0.era, 2);
+        assert_eq!(app0.nullifiers_inserted, 0, "mortal turn must not touch eternal SortedGapNft");
+        assert_eq!(app0.mortal_nullifiers_inserted, 2);
+        assert_eq!(app0.evicted_mortal_buckets, 0, "bucket 2 is still live at era 2");
+        assert_eq!(host.state().nft_root, eternal_root_before);
+        assert!(!host.nft_tree().contains_nullifier(&m_nfs[0]));
+        assert!(host.mortal_ring().contains_nullifier(2, &m_nfs[0]));
+        assert!(host.mortal_ring().bytes_for_expiry(2) > 0);
+
+        // 3. Double-spending `m_nfs[0]` while bucket 2 is still live at era 2 MUST be rejected!
+        let anchor1 = pinned(host.state()).0;
+        let era1 = era_tag(host.state());
+        let fee1 = host.current_fee(EnvelopeBucket::Small);
+        let dup_legs = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50 - fee1, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 9, amount: 10, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 9, amount: 10, is_output: true, same_next: false },
+        ];
+        let dup_m_nfs = vec![m_nfs[0], fresh_nf(104)];
+        let dup_m_cms = vec![fresh_nf(105), fresh_nf(106)];
+        let dup_m_p = prove_conservation_k4_proof(
+            anchor1,
+            era1,
+            EnvelopeBucket::Small,
+            &dup_m_nfs,
+            &dup_m_cms,
+            Some(2),
+            NATIVE_ASSET,
+            fee1,
+            dup_legs,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x73; 32],
+        )
+        .unwrap();
+        let dup_m_turn = TurnEnvelope {
+            nfs: dup_m_nfs,
+            cms: dup_m_cms,
+            era_idx: era1,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: Some(2),
+            proof: TurnProof::ConservationK4(Box::new(dup_m_p)),
+        };
+        assert_eq!(
+            host.prepare_block_nullifier_proofs(&[dup_m_turn], &[]),
+            Err(SpineError::NftError(GapNftError::AlreadySpent))
+        );
+
+        // 4. Advance era 2 -> 3: bucket 2 is evicted down to ZERO bytes!
+        let dpwt1 = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 302, 2_500);
+        let app1 = host
+            .apply_checkpoint_block(&CheckpointBlock {
+                turns: Vec::new(),
+                nft_proof: NftBatchProof::Empty,
+                mortal_proofs: Vec::new(),
+                ephemeral_links: Vec::new(),
+                dpwt: dpwt1,
+                now_ms: 3_000,
+            })
+            .expect("empty block advancing era 2 -> 3");
+        assert_eq!(app1.era, 3);
+        assert_eq!(app1.evicted_mortal_buckets, 1);
+        assert_eq!(host.mortal_ring().bytes_for_expiry(2), 0, "expired bucket 2 must occupy 0 bytes");
+        assert_eq!(host.mortal_ring().expired_bytes(), 0);
+        assert!(host.state().mortal_ring.lookup(2).is_none());
+
+        // 5. Attempting to replay `m_nfs[0]` with `expiry_era = Some(2)` AFTER eviction is
+        //    unconditionally rejected by the era window guard (`2 < 3`)!
+        let anchor2 = pinned(host.state()).0;
+        let era2 = era_tag(host.state());
+        let fee2 = host.current_fee(EnvelopeBucket::Small);
+        let rep_legs = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50 - fee2, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 9, amount: 10, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 9, amount: 10, is_output: true, same_next: false },
+        ];
+        let rep_p = prove_conservation_k4_proof(
+            anchor2,
+            era2,
+            EnvelopeBucket::Small,
+            &m_nfs,
+            &m_cms,
+            Some(2),
+            NATIVE_ASSET,
+            fee2,
+            rep_legs,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x74; 32],
+        )
+        .unwrap();
+        let rep_turn = TurnEnvelope {
+            nfs: m_nfs,
+            cms: m_cms,
+            era_idx: era2,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: Some(2),
+            proof: TurnProof::ConservationK4(Box::new(rep_p)),
+        };
+        let dpwt2 = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 303, 3_500);
+        assert_eq!(
+            host.apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![rep_turn],
+                nft_proof: NftBatchProof::Empty,
+                mortal_proofs: Vec::new(),
+                ephemeral_links: Vec::new(),
+                dpwt: dpwt2,
+                now_ms: 4_000,
+            }),
+            Err(SpineError::MortalWindowViolation {
+                turn_idx: 0,
+                expiry_era: 2,
+                current_era: 3,
+                max_window: 4,
+                bucket_stride: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn intra_batch_cut_elimination_chains_ephemeral_note_burns_both_fees_and_rejects_forged_cuts() {
+        let fx = make_dpwt_fixture(0xC07E_1141);
+        let params = make_spine_params();
+        let (bushel_host, _) = make_bushel_host_with_tab();
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let mut host = LayerlessSpineHost::new(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            u64::MAX / 2,
+            1_000,
+            asert,
+            workers,
+            bushel_host,
+        )
+        .unwrap();
+
+        let anchor0 = pinned(host.state()).0;
+        let era0 = era_tag(host.state());
+        let fee0 = host.current_fee(EnvelopeBucket::Small);
+        assert_eq!(fee0, 10);
+
+        // Turn 0 creates an ephemeral asset-9 note (`amount = 40`) in `cms[0]` and burns fee `10`.
+        // Turn 1 spends that EXACT ephemeral note in `nfs[0]` inside the SAME block and burns fee `10`!
+        let eph_nf = fresh_nf(120);
+        let eph_salt = [0x5Cu8; 32];
+        let eph_cm = ephemeral_note_cm(9, 40, &eph_nf, &eph_salt);
+
+        let nfs0 = vec![fresh_nf(110), fresh_nf(111)];
+        let cms0 = vec![eph_cm, fresh_nf(112)];
+        let legs0 = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 40, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 9, amount: 40, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 9, amount: 40, is_output: true, same_next: false },
+        ];
+        let p0 = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &nfs0,
+            &cms0,
+            None,
+            NATIVE_ASSET,
+            fee0,
+            legs0,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x81; 32],
+        )
+        .unwrap();
+        let turn0 = TurnEnvelope {
+            nfs: nfs0.clone(),
+            cms: cms0.clone(),
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::ConservationK4(Box::new(p0)),
+        };
+
+        let nfs1 = vec![eph_nf, fresh_nf(121)];
+        let cms1 = vec![fresh_nf(122), fresh_nf(123)];
+        let legs1 = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 30, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 20, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 9, amount: 40, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 9, amount: 40, is_output: true, same_next: false },
+        ];
+        let p1 = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &nfs1,
+            &cms1,
+            None,
+            NATIVE_ASSET,
+            fee0,
+            legs1,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x82; 32],
+        )
+        .unwrap();
+        let turn1 = TurnEnvelope {
+            nfs: nfs1.clone(),
+            cms: cms1.clone(),
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::ConservationK4(Box::new(p1)),
+        };
+
+        let turns = vec![turn0, turn1];
+        let good_link = EphemeralLink {
+            producer_turn: 0,
+            producer_out_slot: 0,
+            consumer_turn: 1,
+            consumer_in_slot: 0,
+            cm: eph_cm,
+            nf: eph_nf,
+            asset: 9,
+            amount: 40,
+            salt: eph_salt,
+        };
+
+        // Negative teeth: forged cm/salt, mismatched amount, cyclic order, double-cut all rejected!
+        let mut forged_salt = good_link.clone();
+        forged_salt.salt[0] ^= 1;
+        assert!(matches!(
+            cut_eliminate_batch(&turns, &[forged_salt]),
+            Err(SpineError::EphemeralCutRejected(_))
+        ));
+
+        let mut forged_amt = good_link.clone();
+        forged_amt.amount = 41;
+        forged_amt.cm = ephemeral_note_cm(9, 41, &eph_nf, &eph_salt);
+        assert!(matches!(
+            cut_eliminate_batch(&turns, &[forged_amt]),
+            Err(SpineError::EphemeralCutRejected(_))
+        ));
+
+        let mut cyclic = good_link.clone();
+        cyclic.producer_turn = 1;
+        cyclic.consumer_turn = 0;
+        assert!(matches!(
+            cut_eliminate_batch(&turns, &[cyclic]),
+            Err(SpineError::EphemeralCutRejected(_))
+        ));
+
+        assert!(matches!(
+            cut_eliminate_batch(&turns, &[good_link.clone(), good_link.clone()]),
+            Err(SpineError::EphemeralCutRejected(_))
+        ));
+
+        // Honest cut-eliminated checkpoint block applies cleanly!
+        let (et_proof, m_proofs) = host
+            .prepare_block_nullifier_proofs(&turns, &[good_link.clone()])
+            .unwrap();
+        assert!(m_proofs.is_empty());
+        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 400, 1_500);
+        let app = host
+            .apply_checkpoint_block(&CheckpointBlock {
+                turns,
+                nft_proof: et_proof,
+                mortal_proofs: m_proofs,
+                ephemeral_links: vec![good_link],
+                dpwt,
+                now_ms: 2_000,
+            })
+            .expect("intra-batch cut-eliminated block must apply");
+
+        // Both turns counted (gas = 2 * 1 = target 2 -> excess 0), BOTH fees verified & burned,
+        // and intermediate `(eph_cm, eph_nf)` cut from 4 -> 3 persistent I/O entries!
+        assert_eq!(app.turns_verified, 2);
+        assert_eq!(app.ephemeral_cuts_eliminated, 1);
+        assert_eq!(app.nullifiers_inserted, 3);
+        assert_eq!(app.commitments_appended, 3);
+        assert_eq!(app.fee_excess, 0);
+        assert!(!host.nft_tree().contains_nullifier(&eph_nf), "cut ephemeral nf must not pollute SortedGapNft");
+        assert!(host.nft_tree().contains_nullifier(&nfs0[0]));
+        assert!(host.nft_tree().contains_nullifier(&nfs1[1]));
+    }
+
+    #[test]
+    fn layerless_spine_accepts_async_mortal_co_receipt_end_to_end() {
+        use crate::co_receipt::{HolePredicate, assemble_co_receipt_turn, create_co_receipt, fill_co_receipt};
+        use crate::residual_membrane::{canonical_vault_caveat_spec, capture_membrane};
+        use dsig_slab::blinded_port::sample_port_salt;
+
+        let fx = make_dpwt_fixture(0xC04E_CE17);
+        let mut params = make_spine_params();
+        params.era_len = 1;
+        params.mortal_window_eras = 4;
+        params.mortal_bucket_stride = 1;
+        let (bushel_host, _) = make_bushel_host_with_tab();
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let mut host = LayerlessSpineHost::new(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            u64::MAX / 2,
+            1_000,
+            asert,
+            workers,
+            bushel_host,
+        )
+        .unwrap();
+
+        let (tables, spec) = canonical_vault_caveat_spec();
+        let cap_b = capture_membrane(&tables, &spec, &[0, 0x3, 100], &[1_000, 2], [1, 2, 3, 4]).unwrap();
+        let mut rng = XofRng::from_seed([0x99; 32]);
+        let r_port = sample_port_salt(&mut rng);
+
+        let anchor0 = pinned(host.state()).0;
+        let era0 = era_tag(host.state());
+        let fee0 = host.current_fee(EnvelopeBucket::Small);
+        let pre_a = fresh_nf(140);
+        let post_a = fresh_nf(141);
+        let pre_b = fresh_nf(142);
+        let post_b = fresh_nf(143);
+
+        // Party A creates a mortal CoReceipt (`expiry_era = Some(1)`) without Party B's witness.
+        let co = create_co_receipt(
+            PAYER,
+            TAB_BUSHEL,
+            99,
+            pre_a,
+            post_a,
+            75_000,
+            0xA55E_0007,
+            100,
+            200,
+            &r_port,
+            cap_b.vk_residual.clone(),
+            Some(cap_b.c_membrane),
+            HolePredicate::default(),
+            Some(1),
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0x91; 32],
+        )
+        .unwrap();
+
+        // Party B fills independently without Party A's witness.
+        let fill = fill_co_receipt(
+            &co,
+            PAYEE,
+            pre_b,
+            post_b,
+            250_000,
+            0xA55E_0007,
+            100,
+            200,
+            &r_port,
+            &cap_b,
+            &[100, 1, 2],
+            [0x92; 32],
+            [0x93; 32],
+        )
+        .unwrap();
+
+        // Stateless assembler packages into a spine TurnEnvelope.
+        let turn = assemble_co_receipt_turn(
+            co,
+            fill,
+            anchor0,
+            era0,
+            NATIVE_ASSET,
+            fee0,
+            50,
+            [0x94; 32],
+        )
+        .unwrap();
+
+        let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
+        assert_eq!(et_proof, NftBatchProof::Empty);
+        assert_eq!(m_proofs.len(), 1);
+        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500);
+        let app = host
+            .apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![turn],
+                nft_proof: et_proof,
+                mortal_proofs: m_proofs,
+                ephemeral_links: Vec::new(),
+                dpwt,
+                now_ms: 2_000,
+            })
+            .expect("LayerlessSpineHost must accept verified 2-party mortal CoReceipt");
+
+        // Block advanced era 1 -> 2, so mortal bucket 1 was immediately evicted to 0 bytes!
+        assert_eq!(app.turns_verified, 1);
+        assert_eq!(app.nullifiers_inserted, 0);
+        assert_eq!(app.mortal_nullifiers_inserted, 2);
+        assert_eq!(app.evicted_mortal_buckets, 1);
+        assert_eq!(app.commitments_appended, 2);
+        assert_eq!(host.mortal_ring().bytes_for_expiry(1), 0);
+        assert!(host.bushel_host().verify_log());
+    }
+
+    #[test]
+    fn coarse_mortal_buckets_cap_live_buckets_at_five_and_silhouette_includes_expiry_era() {
+        // Default `(64, 16)`: at most `64 / 16 + 1 = 5` coarse mortal buckets can be live at once!
+        assert_eq!(max_active_mortal_buckets(DEFAULT_MORTAL_WINDOW_ERAS, DEFAULT_MORTAL_BUCKET_STRIDE), 5);
+        assert_eq!(align_mortal_expiry(1, 16), 16);
+        assert_eq!(align_mortal_expiry(16, 16), 16);
+        assert_eq!(align_mortal_expiry(17, 16), 32);
+
+        let mut ring = MortalNullifierRing::new(16, DEFAULT_MORTAL_WINDOW_ERAS, DEFAULT_MORTAL_BUCKET_STRIDE, 4)
+            .expect("valid coarse mortal ring");
+        assert_eq!(ring.max_live_buckets(), 5);
+
+        // Unaligned expiry era (e.g. 17) is unconditionally rejected!
+        assert!(matches!(
+            ring.insert_mortal(17, &[fresh_nf(150)]),
+            Err(SpineError::MortalWindowViolation { expiry_era: 17, bucket_stride: 16, .. })
+        ));
+
+        // Populate every valid coarse bucket in `[16, 16 + 64] = {16, 32, 48, 64, 80}` (exactly 5).
+        for (i, exp) in [16u64, 32, 48, 64, 80].into_iter().enumerate() {
+            ring.insert_mortal(exp, &[fresh_nf(160 + i as u8)]).unwrap();
+        }
+        assert_eq!(ring.live_bucket_count(), 5);
+        assert!(ring.live_bucket_count() as u64 <= ring.max_live_buckets());
+        assert_eq!(ring.commit().buckets.len(), 5);
+        // Any next aligned bucket (`96`) is outside `[16, 80]` and rejected.
+        assert!(ring.insert_mortal(96, &[fresh_nf(170)]).is_err());
+
+        // Advance to era 17 -> bucket 16 evicted (`4` live), bucket `96` still outside (`17 + 64 = 81`).
+        assert_eq!(ring.advance_era(17).unwrap(), 1);
+        assert_eq!(ring.live_bucket_count(), 4);
+        assert!(ring.insert_mortal(96, &[fresh_nf(170)]).is_err());
+
+        // Advance to era 32 -> bucket 96 now valid (`32 + 64 = 96`), still `<= 5` live buckets!
+        ring.advance_era(32).unwrap();
+        ring.insert_mortal(96, &[fresh_nf(170)]).unwrap();
+        assert_eq!(ring.live_bucket_count(), 5);
+
+        // Honest TurnEnvelope::silhouette includes `expiry_era`: eternal (`None`) vs coarse mortal
+        // buckets (`Some(16)` vs `Some(32)`) are truthfully distinguished, while same-bucket turns
+        // share one silhouette!
+        let params = make_spine_params();
+        let anchor = [0xAA; 50];
+        let nfs_a = vec![fresh_nf(180), fresh_nf(181)];
+        let cms_a = vec![fresh_nf(182), fresh_nf(183)];
+        let legs = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 50, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 40, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 9, amount: 10, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 9, amount: 10, is_output: true, same_next: false },
+        ];
+        let mk_env = |exp: Option<u64>, seed: u8| {
+            let p = prove_conservation_k4_proof(
+                anchor,
+                1,
+                EnvelopeBucket::Small,
+                &nfs_a,
+                &cms_a,
+                exp,
+                NATIVE_ASSET,
+                10,
+                legs,
+                params.zk_profile,
+                params.zk_pcs_mode,
+                [seed; 32],
+            )
+            .unwrap();
+            TurnEnvelope::<core::convert::Infallible> {
+                nfs: nfs_a.clone(),
+                cms: cms_a.clone(),
+                era_idx: 1,
+                bucket: EnvelopeBucket::Small,
+                expiry_era: exp,
+                proof: TurnProof::ConservationK4(Box::new(p)),
+            }
+        };
+        let t_et = mk_env(None, 1);
+        let t_m16_a = mk_env(Some(16), 2);
+        let t_m16_b = mk_env(Some(16), 3);
+        let t_m32 = mk_env(Some(32), 4);
+        assert_eq!(t_et.silhouette(), (EnvelopeBucket::Small, 2, 2, 1, None));
+        assert_eq!(t_m16_a.silhouette(), t_m16_b.silhouette());
+        assert_ne!(t_et.silhouette(), t_m16_a.silhouette());
+        assert_ne!(t_m16_a.silhouette(), t_m32.silhouette());
+    }
+
+    #[test]
+    fn layerless_spine_settles_dvch0001_payword_voucher_end_to_end() {
+        use crate::bushel_host::{TabPaywordParams, bushel_tab_chain_id};
+        use dregg_tab::{CheckpointedTabPayer, TabTickVerifier};
+
+        let fx = make_dpwt_fixture(0xDA7A_7AB1);
+        let params = make_spine_params();
+        let (mut bushel_host, keyring) = make_bushel_host_with_tab();
+
+        // Pin a dregg-tab DVCH0001 24-round Keccak-256 PayWord hash chain onto Tab (TAB_BUSHEL, 1)!
+        let payword_id = [0x42u8; 32];
+        let allowance_id = [0x99u8; 32];
+        let chain_id = bushel_tab_chain_id(TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+        let max_ticks = 20u32;
+        let fee_per_tick = 15u64;
+        let (mut payer, pay_root) =
+            CheckpointedTabPayer::new(payword_id, allowance_id, chain_id, max_ticks, [0x33u8; 32])
+                .unwrap();
+        let mut pin_call = SignedCall {
+            caller: PAYER,
+            root: PAYER,
+            authority: CallAuthority::Chain(Vec::new()),
+            evidence: CallEvidence::default(),
+            bushel_id: TAB_BUSHEL,
+            instance_id: 1,
+            seq: 1,
+            op: HostOp::PinPayword(TabPaywordParams {
+                payword_id,
+                allowance_id,
+                chain_id,
+                pay_root,
+                max_ticks,
+                fee_per_tick,
+                max_step_ticks: 10,
+                worker: PAYEE,
+            }),
+            tag: Vec::new(),
+        };
+        pin_call.tag = keyring.tag(PAYER, &pin_call.message()).unwrap();
+        assert!(bushel_host.submit(&pin_call).unwrap().accepted().is_some());
+
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let mut host = LayerlessSpineHost::new(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            u64::MAX / 2,
+            1_000,
+            asert,
+            workers,
+            bushel_host,
+        )
+        .unwrap();
+
+        // Worker aggregates 8 PayWord ticks off-chain into one 108 B DVCH0001 wire voucher
+        // (`payout = 8 * 15 = 120` native units; era-pinned fee = `10` -> `110` net to worker!).
+        let mut verifier = TabTickVerifier::new(
+            payword_id,
+            allowance_id,
+            chain_id,
+            pay_root,
+            max_ticks,
+            fee_per_tick,
+            10,
+        )
+        .unwrap();
+        for _ in 1..=8u32 {
+            verifier.verify_tick(&payer.next_tick().unwrap()).unwrap();
+        }
+        let voucher_bytes = verifier.current_voucher().to_wire_bytes();
+
+        // Preview BushelHost settlement to bind exact receipt nullifier & post-state commitment.
+        let mut preview = host.bushel_host().clone();
+        let preview_sub = preview
+            .settle_payword_voucher(TAB_BUSHEL, 1, &voucher_bytes)
+            .unwrap();
+        let preview_acc = preview_sub.accepted().unwrap();
+
+        let anchor0 = pinned(host.state()).0;
+        let era0 = era_tag(host.state());
+        let fee0 = host.current_fee(EnvelopeBucket::Small);
+        assert_eq!(fee0, 10);
+        let nfs = vec![preview_acc.nullifier, fresh_nf(201)];
+        let cms = vec![
+            preview_acc.next_commit,
+            digest50_tagged(b"note.cm", &[&rho_of(&nfs[0], 1), b"payword_worker_payout"]),
+        ];
+        let legs = [
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 120, is_output: false, same_next: true },
+            ConservationK4Leg { asset: NATIVE_ASSET, amount: 110, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 77, amount: 0, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 77, amount: 0, is_output: true, same_next: false },
+        ];
+        let cons = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &nfs,
+            &cms,
+            None,
+            NATIVE_ASSET,
+            fee0,
+            legs,
+            params.zk_profile,
+            params.zk_pcs_mode,
+            [0xD1; 32],
+        )
+        .unwrap();
+        let turn = TurnEnvelope {
+            nfs: nfs.clone(),
+            cms: cms.clone(),
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::PaywordTab(Box::new(PaywordTabTurnProof {
+                anchor_tct_root: anchor0,
+                bushel_id: TAB_BUSHEL,
+                instance_id: 1,
+                voucher_bytes,
+                conservation: cons,
+            })),
+        };
+        let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
+        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 600, 1_500);
+
+        // Tampered voucher byte MUST be rejected atomically!
+        let mut bad_turn = turn.clone();
+        if let TurnProof::PaywordTab(ref mut p) = bad_turn.proof {
+            p.voucher_bytes[100] ^= 0x01;
+        }
+        let state_before = host.state().clone();
+        assert!(matches!(
+            host.apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![bad_turn],
+                nft_proof: et_proof.clone(),
+                mortal_proofs: Vec::new(),
+                ephemeral_links: Vec::new(),
+                dpwt: dpwt.clone(),
+                now_ms: 2_000,
+            }),
+            Err(SpineError::BushelRejected { turn_idx: 0, .. })
+        ));
+        assert_eq!(host.state(), &state_before);
+
+        // Honest 108 B DVCH0001 PayWord settlement applies cleanly on LayerlessSpineHost!
+        let app = host
+            .apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![turn],
+                nft_proof: et_proof,
+                mortal_proofs: m_proofs,
+                ephemeral_links: Vec::new(),
+                dpwt,
+                now_ms: 2_000,
+            })
+            .expect("LayerlessSpineHost must accept verified DVCH0001 PayWord turn");
+        assert_eq!(app.turns_verified, 1);
+        assert_eq!(app.nullifiers_inserted, 2);
+        assert_eq!(host.bushel_host().tab(TAB_BUSHEL, 1).unwrap().settled, 120);
+        assert_eq!(host.bushel_host().tab_payword(TAB_BUSHEL, 1).unwrap().settled_ticks, 8);
+        assert!(host.nft_tree().contains_nullifier(&nfs[0]));
+        assert!(host.bushel_host().verify_log());
+    }
+}
