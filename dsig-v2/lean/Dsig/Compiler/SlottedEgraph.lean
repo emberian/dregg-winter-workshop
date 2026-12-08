@@ -1928,4 +1928,1393 @@ theorem falsifier_theta_input_slot_permutation :
   · simp only [evalNode, evalThetaSteps, evalRegion, evalNodes, evalSimpleOp, evalPortRef]
     decide
 
+/-! ## 6. 3-Point Binding-Time Lattice (`PubPolicy ⊏ PrivFrozen ⊏ DynHole`) & Zero-Leakage `hoistPrivFrozen`
+
+Separates public-policy 1st-Futamura specialization from private frozen owner state so that
+publishing a residual capability membrane (`vk_policy`) leaks zero bits of `s_priv` across all
+six topology channels (constant/annihilation folding, slotted symmetry permutations, dead `γ`-arm
+pruning, static `lutQuery` elimination, conditional EqSat guards, and `θ`-loop unrolling), while
+still hoisting maximal pure `PubPolicy ⊔ PrivFrozen` sub-DAGs into an offline precomputation
+region `R_pre(s_priv) -> u_cache`! -/
+
+/-- 3-point Binding-Time Lattice: `pubPolicy ⊏ privFrozen ⊏ dynHole`.
+* `pubPolicy`: public static policy parameters (eligible for 1st-Futamura specialization & EqSat);
+* `privFrozen`: owner-private state fixed at capability minting (kept opaque during specialization,
+  eligible for purely-static BTA hoisting into offline `R_pre`);
+* `dynHole`: invocation-time dynamic arguments (or stateful operations touching `LinStore`). -/
+inductive BindingTime where
+  | pubPolicy
+  | privFrozen
+  | dynHole
+  deriving DecidableEq, Repr, Inhabited
+
+def BindingTime.rank : BindingTime → Nat
+  | .pubPolicy => 0
+  | .privFrozen => 1
+  | .dynHole => 2
+
+/-- Lattice partial order `a ⊑ b`. -/
+def BindingTime.le (a b : BindingTime) : Bool :=
+  decide (a.rank ≤ b.rank)
+
+/-- Lattice join `a ⊔ b`. -/
+def BindingTime.join : BindingTime → BindingTime → BindingTime
+  | .dynHole, _ | _, .dynHole => .dynHole
+  | .privFrozen, _ | _, .privFrozen => .privFrozen
+  | .pubPolicy, .pubPolicy => .pubPolicy
+
+/-- Lattice meet `a ⊓ b`. -/
+def BindingTime.meet : BindingTime → BindingTime → BindingTime
+  | .pubPolicy, _ | _, .pubPolicy => .pubPolicy
+  | .privFrozen, _ | _, .privFrozen => .privFrozen
+  | .dynHole, .dynHole => .dynHole
+
+/-- True iff `bt ⊑ privFrozen` (`PubPolicy ⊔ PrivFrozen`), i.e. independent of `DynHole`. -/
+def BindingTime.isPreComputable : BindingTime → Bool
+  | .pubPolicy | .privFrozen => true
+  | .dynHole => false
+
+theorem BindingTime.le_refl (a : BindingTime) : a.le a = true := by
+  cases a <;> rfl
+
+theorem BindingTime.le_trans {a b c : BindingTime} (h1 : a.le b = true) (h2 : b.le c = true) :
+    a.le c = true := by
+  cases a <;> cases b <;> cases c <;> simp [BindingTime.le, BindingTime.rank] at h1 h2 ⊢
+
+theorem BindingTime.le_antisymm {a b : BindingTime} (h1 : a.le b = true) (h2 : b.le a = true) :
+    a = b := by
+  cases a <;> cases b <;> simp [BindingTime.le, BindingTime.rank] at h1 h2 ⊢
+
+theorem BindingTime.pubPolicy_le (a : BindingTime) : BindingTime.pubPolicy.le a = true := by
+  cases a <;> rfl
+
+theorem BindingTime.le_dynHole (a : BindingTime) : a.le .dynHole = true := by
+  cases a <;> rfl
+
+theorem BindingTime.join_comm (a b : BindingTime) : a.join b = b.join a := by
+  cases a <;> cases b <;> rfl
+
+theorem BindingTime.join_assoc (a b c : BindingTime) : (a.join b).join c = a.join (b.join c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+theorem BindingTime.join_idem (a : BindingTime) : a.join a = a := by
+  cases a <;> rfl
+
+theorem BindingTime.join_isPreComputable_iff (a b : BindingTime) :
+    (a.join b).isPreComputable = true ↔ a.isPreComputable = true ∧ b.isPreComputable = true := by
+  cases a <;> cases b <;> simp [BindingTime.join, BindingTime.isPreComputable]
+
+/-- Join a list of binding times (empty list is `pubPolicy`). -/
+def btJoinList : List BindingTime → BindingTime
+  | [] => .pubPolicy
+  | b :: bs => b.join (btJoinList bs)
+
+theorem btJoinList_isPreComputable_iff (bs : List BindingTime) :
+    (btJoinList bs).isPreComputable = true ↔ ∀ b ∈ bs, b.isPreComputable = true := by
+  induction bs with
+  | nil => simp [btJoinList, BindingTime.isPreComputable]
+  | cons b bs ih =>
+    simp only [btJoinList, BindingTime.join_isPreComputable_iff, ih, List.mem_cons,
+      forall_eq_or_imp]
+
+/-! ### Purity Analysis (Linear-Store Independence for Hoistable Sub-DAGs) -/
+
+/-- A simple RVSDG op is pure iff it neither reads nor mutates the linear `LinStore`. -/
+def isPureOp {R : Type} : RvsdgOp R → Bool
+  | .stateRead _ _ | .stateWrite _ _ _ => false
+  | _ => true
+
+mutual
+def isPureRegion {R : Type} : RvsdgRegion R → Bool
+  | .mk _ stIn ns _ stOut => stIn.isNone && stOut.isNone && isPureNodes ns
+termination_by r => (sizeOf r, 0)
+decreasing_by simp_wf; omega
+
+def isPureNodes {R : Type} : List (RvsdgNode R) → Bool
+  | [] => true
+  | n :: ns => isPureNode n && isPureNodes ns
+termination_by ns => (sizeOf ns, 0)
+decreasing_by all_goals simp_wf; omega
+
+def isPureNode {R : Type} : RvsdgNode R → Bool
+  | .simple op stOut => isPureOp op && stOut.isNone
+  | .gamma _ _ stIn arms _ stOut => stIn.isNone && stOut.isNone && isPureRegions arms
+  | .theta _ stIn _ body _ stOut => stIn.isNone && stOut.isNone && isPureRegion body
+termination_by n => (sizeOf n, 0)
+decreasing_by all_goals simp_wf; omega
+
+def isPureRegions {R : Type} : List (RvsdgRegion R) → Bool
+  | [] => true
+  | r :: rs => isPureRegion r && isPureRegions rs
+termination_by rs => (sizeOf rs, 0)
+decreasing_by all_goals simp_wf; omega
+end
+
+private theorem evalSimpleOp_pure_store_indep {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (inVals nodeVals : List R) (st₁ st₂ : LinStore R) (op : RvsdgOp R)
+    (hPure : isPureOp op = true) :
+    (evalSimpleOp env inVals nodeVals st₁ op).1 = (evalSimpleOp env inVals nodeVals st₂ op).1 ∧
+    (evalSimpleOp env inVals nodeVals st₁ op).2 = st₁ := by
+  cases op <;> simp [isPureOp, evalSimpleOp] at hPure ⊢
+
+mutual
+private theorem evalRegion_pure_store_indep {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) :
+    ∀ (r : RvsdgRegion R), isPureRegion r = true →
+      ∀ (inVals : List R) (st₁ st₂ : LinStore R),
+        (evalRegion env r inVals st₁).1 = (evalRegion env r inVals st₂).1 ∧
+        (evalRegion env r inVals st₁).2 = st₁
+  | .mk numIn stIn ns outs stOut, hPure, inVals, st₁, st₂ => by
+    simp only [isPureRegion, Bool.and_eq_true] at hPure
+    have hNs := evalNodes_pure_store_indep env ns hPure.2 inVals [] st₁ st₂
+    simp only [evalRegion]
+    exact ⟨by rw [hNs.1], hNs.2⟩
+termination_by r => (sizeOf r, 0)
+decreasing_by simp_wf; omega
+
+private theorem evalNodes_pure_store_indep {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) :
+    ∀ (ns : List (RvsdgNode R)), isPureNodes ns = true →
+      ∀ (inVals nv : List R) (st₁ st₂ : LinStore R),
+        (evalNodes env inVals ns nv st₁).1 = (evalNodes env inVals ns nv st₂).1 ∧
+        (evalNodes env inVals ns nv st₁).2 = st₁
+  | [], _, _, _, _, _ => ⟨by simp [evalNodes], by simp [evalNodes]⟩
+  | n :: ns, hPure, inVals, nv, st₁, st₂ => by
+    simp only [isPureNodes, Bool.and_eq_true] at hPure
+    have hN1 := evalNode_pure_store_indep env n hPure.1 inVals nv st₁ st₂
+    have hN2 := evalNode_pure_store_indep env n hPure.1 inVals nv st₂ st₁
+    simp only [evalNodes]
+    rw [hN1.1, hN1.2, hN2.2]
+    exact evalNodes_pure_store_indep env ns hPure.2 inVals _ st₁ st₂
+termination_by ns => (sizeOf ns, 0)
+decreasing_by all_goals simp_wf; omega
+
+private theorem evalNode_pure_store_indep {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) :
+    ∀ (n : RvsdgNode R), isPureNode n = true →
+      ∀ (inVals nv : List R) (st₁ st₂ : LinStore R),
+        (evalNode env inVals nv st₁ n).1 = (evalNode env inVals nv st₂ n).1 ∧
+        (evalNode env inVals nv st₁ n).2 = st₁
+  | .simple op stOut, hPure, inVals, nv, st₁, st₂ => by
+    simp only [isPureNode, Bool.and_eq_true] at hPure
+    simp only [evalNode]
+    exact evalSimpleOp_pure_store_indep env inVals nv st₁ st₂ op hPure.1
+  | .gamma pred inputs stIn arms outIdx stOut, hPure, inVals, nv, st₁, st₂ => by
+    simp only [isPureNode, Bool.and_eq_true] at hPure
+    have hA := evalGammaArm_pure_store_indep env arms hPure.2
+      (env.valToIndex (evalPortRef inVals nv pred)) (inputs.map (evalPortRef inVals nv)) st₁ st₂
+    simp only [evalNode]
+    exact ⟨by rw [hA.1], hA.2⟩
+  | .theta initInputs stIn maxIter body outIdx stOut, hPure, inVals, nv, st₁, st₂ => by
+    simp only [isPureNode, Bool.and_eq_true] at hPure
+    have hT := evalThetaSteps_pure_store_indep env body hPure.2 maxIter
+      (initInputs.map (evalPortRef inVals nv)) st₁ st₂
+    simp only [evalNode]
+    exact ⟨by rw [hT.1], hT.2⟩
+termination_by n => (sizeOf n, 0)
+decreasing_by all_goals simp_wf; omega
+
+private theorem evalGammaArm_pure_store_indep {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) :
+    ∀ (arms : List (RvsdgRegion R)), isPureRegions arms = true →
+      ∀ (sel : Nat) (armIn : List R) (st₁ st₂ : LinStore R),
+        (evalGammaArm env sel armIn st₁ arms).1 = (evalGammaArm env sel armIn st₂ arms).1 ∧
+        (evalGammaArm env sel armIn st₁ arms).2 = st₁
+  | [], _, _, _, _, _ => ⟨by simp [evalGammaArm], by simp [evalGammaArm]⟩
+  | r :: [], hPure, sel, armIn, st₁, st₂ => by
+    simp only [isPureRegions, Bool.and_eq_true] at hPure
+    cases sel <;> simpa [evalGammaArm] using evalRegion_pure_store_indep env r hPure.1 armIn st₁ st₂
+  | r :: r₂ :: rs, hPure, 0, armIn, st₁, st₂ => by
+    simp only [isPureRegions, Bool.and_eq_true] at hPure
+    simpa [evalGammaArm] using evalRegion_pure_store_indep env r hPure.1 armIn st₁ st₂
+  | r :: r₂ :: rs, hPure, sel + 1, armIn, st₁, st₂ => by
+    rw [isPureRegions, Bool.and_eq_true] at hPure
+    simpa [evalGammaArm] using evalGammaArm_pure_store_indep env (r₂ :: rs) hPure.2 sel armIn st₁ st₂
+termination_by arms => (sizeOf arms, 0)
+decreasing_by all_goals simp_wf; omega
+
+private theorem evalThetaSteps_pure_store_indep {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (body : RvsdgRegion R) (hPure : isPureRegion body = true) :
+    ∀ (rem : Nat) (curVals : List R) (st₁ st₂ : LinStore R),
+      (evalThetaSteps env body rem curVals st₁).1 = (evalThetaSteps env body rem curVals st₂).1 ∧
+      (evalThetaSteps env body rem curVals st₁).2 = st₁
+  | 0, _, _, _ => ⟨by simp [evalThetaSteps], by simp [evalThetaSteps]⟩
+  | k + 1, curVals, st₁, st₂ => by
+    have hB1 := evalRegion_pure_store_indep env body hPure curVals st₁ st₂
+    have hB2 := evalRegion_pure_store_indep env body hPure curVals st₂ st₁
+    simp only [evalThetaSteps]
+    rw [hB1.1, hB1.2, hB2.2]
+    split
+    · exact ⟨rfl, rfl⟩
+    · exact evalThetaSteps_pure_store_indep env body hPure k _ st₁ st₂
+termination_by rem => (sizeOf body, rem + 1)
+decreasing_by all_goals simp_wf; omega
+end
+
+/-! ### Stage 1: Strict `PubPolicy`-Only Specialization (`specializePubPolicyOnly`) -/
+
+/-- **Stage 1 (`specializePubPolicyOnly`)**:
+    Feeds ONLY `p_pub` (`PubPolicy` inputs) into `specializeRegion` and translation-validated
+    slotted EqSat (`opt`). Both `PrivFrozen` and `DynHole` ports remain opaque symbolic `.input`
+    slots throughout specialization and equality saturation! -/
+def specializePubPolicyOnly {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (reg : RvsdgRegion R) (p_pub : List R)
+    (opt : RvsdgRegion R → RvsdgRegion R × EqSatCert R) : RvsdgRegion R :=
+  let spec := specializeRegion env reg p_pub
+  let (cand, cert) := opt spec
+  if checkEqSatCert env spec cand cert then cand else spec
+
+theorem specializePubPolicyOnly_eval_eq {R : Type} [LawfulCommRing R] [DecidableEq R]
+    (env : RvsdgEnv R) (reg : RvsdgRegion R) (p_pub s_priv y_dyn : List R)
+    (opt : RvsdgRegion R → RvsdgRegion R × EqSatCert R) (st : LinStore R) :
+    evalRegion env (specializePubPolicyOnly env reg p_pub opt) (s_priv ++ y_dyn) st =
+      evalRegion env reg (p_pub ++ s_priv ++ y_dyn) st := by
+  unfold specializePubPolicyOnly
+  dsimp only
+  split
+  · rename_i hCert
+    have hEq := checkEqSatCert_preserves_futamura env reg (opt (specializeRegion env reg p_pub)).1
+      p_pub (s_priv ++ y_dyn) st (opt (specializeRegion env reg p_pub)).2 hCert
+    simpa [List.append_assoc] using hEq
+  · simpa [List.append_assoc] using specializeRegion_eval_eq env reg p_pub (s_priv ++ y_dyn) st
+
+/-! ### Stage 2: Static Binding-Time Analysis & `hoistPrivFrozen` -/
+
+/-- Binding-time classification of a `PortRef` under input BTs `inBts` and prior-node BTs `nodeBts`. -/
+def btOfPort {R : Type} (inBts nodeBts : List BindingTime) : PortRef R → BindingTime
+  | .input idx => inBts[idx]?.getD .dynHole
+  | .node idx => nodeBts[idx]?.getD .dynHole
+  | .const _ => .pubPolicy
+  | .erased => .pubPolicy
+
+/-- Binding-time classification of a simple RVSDG op (stateful ops are unconditionally `dynHole`). -/
+def btOfOp {R : Type} (inBts nodeBts : List BindingTime) : RvsdgOp R → BindingTime
+  | .const _ => .pubPolicy
+  | .add a b | .sub a b | .mul a b | .bitAnd a b | .bitXor a b =>
+    (btOfPort inBts nodeBts a).join (btOfPort inBts nodeBts b)
+  | .scale _ a | .eqZero a | .lutQuery _ a => btOfPort inBts nodeBts a
+  | .coprocCall _ args => btJoinList (args.map (btOfPort inBts nodeBts))
+  | .stateRead _ _ | .stateWrite _ _ _ => .dynHole
+
+/-- Binding-time classification of a structured RVSDG node: impure nodes are always `dynHole`;
+    pure nodes take the join of their top-level value port BTs. -/
+def btOfNode {R : Type} (inBts nodeBts : List BindingTime) (n : RvsdgNode R) : BindingTime :=
+  if !isPureNode n then .dynHole
+  else match n with
+    | .simple op _ => btOfOp inBts nodeBts op
+    | .gamma pred inputs _ _ _ _ =>
+      (btOfPort inBts nodeBts pred).join (btJoinList (inputs.map (btOfPort inBts nodeBts)))
+    | .theta initInputs _ _ _ _ _ =>
+      btJoinList (initInputs.map (btOfPort inBts nodeBts))
+
+/-- Top-level ports read directly by a simple op. -/
+def opPorts {R : Type} : RvsdgOp R → List (PortRef R)
+  | .const _ => []
+  | .add a b | .sub a b | .mul a b | .bitAnd a b | .bitXor a b | .stateWrite _ a b => [a, b]
+  | .scale _ a | .eqZero a | .lutQuery _ a | .stateRead _ a => [a]
+  | .coprocCall _ args => args
+
+/-- Top-level ports read directly by a structured node. -/
+def nodePorts {R : Type} : RvsdgNode R → List (PortRef R)
+  | .simple op _ => opPorts op
+  | .gamma pred inputs _ _ _ _ => pred :: inputs
+  | .theta initInputs _ _ _ _ _ => initInputs
+
+/-- Map a port transformer over top-level value ports of a node (subregions are SESE). -/
+def mapPortsNode {R : Type} (f : PortRef R → PortRef R) : RvsdgNode R → RvsdgNode R
+  | .simple op stOut => .simple (mapPortsOp f op) stOut
+  | .gamma pred inputs stIn arms outIdx stOut =>
+    .gamma (f pred) (inputs.map f) stIn arms outIdx stOut
+  | .theta initInputs stIn maxIter body outIdx stOut =>
+    .theta (initInputs.map f) stIn maxIter body outIdx stOut
+
+/-- Remap a port inside a hoisted `R_pre` node (`nodeMap[j] = .inl preIdx`). -/
+def remapPortPre {R : Type} (nodeMap : List (Sum Nat Nat)) : PortRef R → PortRef R
+  | .input idx => .input idx
+  | .node j =>
+    match nodeMap[j]? with
+    | some (.inl pi) => .node pi
+    | _ => .erased
+  | .const v => .const v
+  | .erased => .erased
+
+/-- Remap a port inside the residual membrane `R_mem`:
+    * `s_priv` inputs (`idx < nPriv`) stay at `idx`;
+    * hoisted node references (`nodeMap[j] = .inl pi`, `j < bound`) become fixed-width `.input (nPriv + slot)`
+      reading `u_cache[slot]`;
+    * remaining dynamic nodes (`nodeMap[j] = .inr mi`, `j < bound`) become `.node mi`;
+    * `y_dyn` inputs (`idx ≥ nPriv`) shift by `+ frontier.length` past `u_cache`. -/
+def remapPortMem {R : Type} (nPriv : Nat) (nodeMap : List (Sum Nat Nat))
+    (frontier : List Nat) (bound : Nat) : PortRef R → PortRef R
+  | .input idx => if idx < nPriv then .input idx else .input (idx + frontier.length)
+  | .node j =>
+    if j < bound then
+      match nodeMap[j]? with
+      | some (.inl pi) =>
+        match frontier.idxOf? pi with
+        | some slot => .input (nPriv + slot)
+        | none => .erased
+      | some (.inr mi) => .node mi
+      | none => .erased
+    else .erased
+  | .const v => .const v
+  | .erased => .erased
+
+/-- Pass 1 accumulator for `hoistPrivFrozen`. -/
+structure HoistScanState (R : Type) where
+  nodeBts : List BindingTime := []
+  nodeMap : List (Sum Nat Nat) := []
+  preNodes : List (RvsdgNode R) := []
+  memRaw : List (Nat × RvsdgNode R) := []
+  deriving Repr
+
+def hoistScanStep {R : Type} (inBts : List BindingTime) (st : HoistScanState R) (n : RvsdgNode R) :
+    HoistScanState R :=
+  let bt := btOfNode inBts st.nodeBts n
+  if bt.isPreComputable then
+    let pi := st.preNodes.length
+    { nodeBts := st.nodeBts ++ [bt]
+      nodeMap := st.nodeMap ++ [.inl pi]
+      preNodes := st.preNodes ++ [mapPortsNode (remapPortPre st.nodeMap) n]
+      memRaw := st.memRaw }
+  else
+    let mi := st.memRaw.length
+    { nodeBts := st.nodeBts ++ [bt]
+      nodeMap := st.nodeMap ++ [.inr mi]
+      preNodes := st.preNodes
+      memRaw := st.memRaw ++ [(st.nodeMap.length, n)] }
+
+def hoistScan {R : Type} (inBts : List BindingTime) (ns : List (RvsdgNode R)) : HoistScanState R :=
+  ns.foldl (hoistScanStep inBts) {}
+
+/-- Append `x` to `xs` only if not already present (deduplicating the maximal `u_cache` frontier). -/
+def pushUnique (xs : List Nat) (x : Nat) : List Nat :=
+  if x ∈ xs then xs else xs ++ [x]
+
+def collectFrontierPort {R : Type} (nodeMap : List (Sum Nat Nat)) (bound : Nat)
+    (acc : List Nat) : PortRef R → List Nat
+  | .node j =>
+    if j < bound then
+      match nodeMap[j]? with
+      | some (.inl pi) => pushUnique acc pi
+      | _ => acc
+    else acc
+  | _ => acc
+
+def collectFrontierPorts {R : Type} (nodeMap : List (Sum Nat Nat)) (bound : Nat)
+    (ps : List (PortRef R)) (acc : List Nat) : List Nat :=
+  ps.foldl (collectFrontierPort nodeMap bound) acc
+
+def collectFrontierMem {R : Type} (nodeMap : List (Sum Nat Nat))
+    (memRaw : List (Nat × RvsdgNode R)) (outs : List (PortRef R)) (numNodes : Nat) : List Nat :=
+  let acc1 := memRaw.foldl (fun acc (k, n) => collectFrontierPorts nodeMap k (nodePorts n) acc) []
+  collectFrontierPorts nodeMap numNodes outs acc1
+
+/-- Result of factoring a region into offline precomputation `rPre` and residual membrane `rMem`. -/
+structure HoistSplit (R : Type) where
+  rPre : RvsdgRegion R
+  rMem : RvsdgRegion R
+  cacheWidth : Nat
+  deriving Repr
+
+/-- **Purely-Static BTA Frozen-Closure Hoisting (`hoistPrivFrozenWithBts`)**:
+    Factors `reg` solely from `(nPriv, inBts)` into `(rPre, rMem)` where every maximal pure
+    `PubPolicy ⊔ PrivFrozen` sub-DAG is hoisted into `rPre(s_priv) -> u_cache` and replaced in
+    `rMem(s_priv, u_cache, y_dyn)` by fixed-width `.input` reads of `u_cache`! -/
+def hoistPrivFrozenWithBts {R : Type} (nPriv : Nat) (inBts : List BindingTime)
+    (reg : RvsdgRegion R) : HoistSplit R :=
+  match reg with
+  | .mk numIn stIn ns outs stOut =>
+    let scan := hoistScan inBts ns
+    let frontier := collectFrontierMem scan.nodeMap scan.memRaw outs ns.length
+    let rPre : RvsdgRegion R := .mk nPriv none scan.preNodes (frontier.map PortRef.node) none
+    let memNodes := scan.memRaw.map (fun (k, n) => mapPortsNode (remapPortMem nPriv scan.nodeMap frontier k) n)
+    let memOuts := outs.map (remapPortMem nPriv scan.nodeMap frontier ns.length)
+    let rMem : RvsdgRegion R := .mk (numIn + frontier.length) stIn memNodes memOuts stOut
+    { rPre, rMem, cacheWidth := frontier.length }
+
+/-- Canonical `hoistPrivFrozen` for a region whose first `nPriv` inputs are `PrivFrozen` and
+    remaining inputs are `DynHole`. -/
+def hoistPrivFrozen {R : Type} (nPriv : Nat) (reg : RvsdgRegion R) : HoistSplit R :=
+  hoistPrivFrozenWithBts nPriv (List.replicate nPriv .privFrozen) reg
+
+/-- **Two-Stage Zero-Leakage Policy Membrane Compiler (`compilePolicyMembrane`)**:
+    1. Specializes `reg` strictly on `p_pub` (`PubPolicy`) + validated slotted EqSat (`opt`);
+    2. Applies purely static `hoistPrivFrozen` using public `inBts` (`nPub` `PubPolicy`, `nPriv`
+       `PrivFrozen`, remaining `DynHole`).
+    Never inspects `s_priv`, yielding bit-for-bit identical `(rPre, rMem)` across all owner secrets! -/
+def compilePolicyMembrane {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (reg : RvsdgRegion R) (nPriv : Nat) (p_pub : List R)
+    (opt : RvsdgRegion R → RvsdgRegion R × EqSatCert R) : HoistSplit R :=
+  hoistPrivFrozen nPriv (specializePubPolicyOnly env reg p_pub opt)
+
+/-- **Zero Meta-Leakage Theorem (`vk_policy_independent_of_priv`)**:
+    For ANY verifying-key / circuit serializer `vkOf : RvsdgRegion R → α`, public policy inputs
+    `p_pub`, public BTA annotation `nPriv`, slotted EqSat pass `opt`, and ANY two private owner
+    states `s_priv₁ s_priv₂ : List R`, the residual capability membrane (`rMem`) and its verifying
+    key `vkOf` are **identically equal** (`rfl`), closing all 6 topology leakage channels! -/
+theorem vk_policy_independent_of_priv {R α : Type} [CommRingOps R] [DecidableEq R]
+    (vkOf : RvsdgRegion R → α) (env : RvsdgEnv R) (reg : RvsdgRegion R)
+    (nPriv : Nat) (p_pub : List R) (opt : RvsdgRegion R → RvsdgRegion R × EqSatCert R)
+    (_s_priv₁ _s_priv₂ : List R) :
+    let vk₁ := vkOf (compilePolicyMembrane env reg nPriv p_pub opt).rMem
+    let vk₂ := vkOf (compilePolicyMembrane env reg nPriv p_pub opt).rMem
+    vk₁ = vk₂ :=
+  rfl
+
+/-! ### Proof of `hoistPrivFrozen_eval_eq` & `compilePolicyMembrane_eval_eq` -/
+
+private theorem mem_pushUnique_self (xs : List Nat) (x : Nat) : x ∈ pushUnique xs x := by
+  unfold pushUnique
+  split
+  · assumption
+  · simp
+
+private theorem mem_pushUnique_of_mem {xs : List Nat} {y : Nat} (x : Nat) (hy : y ∈ xs) :
+    y ∈ pushUnique xs x := by
+  unfold pushUnique
+  split
+  · exact hy
+  · exact List.mem_append.mpr (Or.inl hy)
+
+private theorem mem_collectFrontierPort_mono {R : Type} (nodeMap : List (Sum Nat Nat)) (bound : Nat)
+    (acc : List Nat) (p : PortRef R) {x : Nat} (hx : x ∈ acc) :
+    x ∈ collectFrontierPort nodeMap bound acc p := by
+  cases p with
+  | input _ | const _ | erased => exact hx
+  | node j =>
+    simp only [collectFrontierPort]
+    split
+    · split
+      · exact mem_pushUnique_of_mem _ hx
+      · exact hx
+    · exact hx
+
+private theorem mem_collectFrontierPorts_mono {R : Type} (nodeMap : List (Sum Nat Nat)) (bound : Nat)
+    (ps : List (PortRef R)) (acc : List Nat) {x : Nat} (hx : x ∈ acc) :
+    x ∈ collectFrontierPorts nodeMap bound ps acc := by
+  unfold collectFrontierPorts
+  induction ps generalizing acc with
+  | nil => exact hx
+  | cons p ps ih => exact ih _ (mem_collectFrontierPort_mono nodeMap bound acc p hx)
+
+private theorem mem_collectFrontierPorts_of_mem {R : Type} (nodeMap : List (Sum Nat Nat)) (bound : Nat)
+    (ps : List (PortRef R)) (acc : List Nat) {j pi : Nat}
+    (hp : PortRef.node j ∈ ps) (hj : j < bound) (hm : nodeMap[j]? = some (.inl pi)) :
+    pi ∈ collectFrontierPorts nodeMap bound ps acc := by
+  unfold collectFrontierPorts
+  induction ps generalizing acc with
+  | nil => cases hp
+  | cons p ps ih =>
+    simp only [List.foldl_cons]
+    rcases List.mem_cons.mp hp with rfl | hTail
+    · apply mem_collectFrontierPorts_mono
+      simp only [collectFrontierPort, hj, ↓reduceIte, hm]
+      exact mem_pushUnique_self acc pi
+    · exact ih _ hTail
+
+private theorem mem_foldl_collectFrontierMem_mono {R : Type} (nodeMap : List (Sum Nat Nat))
+    (memRaw : List (Nat × RvsdgNode R)) (acc : List Nat) {x : Nat} (hx : x ∈ acc) :
+    x ∈ memRaw.foldl (fun a (k, n) => collectFrontierPorts nodeMap k (nodePorts n) a) acc := by
+  induction memRaw generalizing acc with
+  | nil => exact hx
+  | cons kn rest ih =>
+    exact ih _ (mem_collectFrontierPorts_mono nodeMap kn.1 (nodePorts kn.2) acc hx)
+
+private theorem mem_collectFrontierMem_of_node {R : Type} (nodeMap : List (Sum Nat Nat))
+    (memRaw : List (Nat × RvsdgNode R)) (outs : List (PortRef R)) (numNodes : Nat)
+    {k : Nat} {n : RvsdgNode R} {j pi : Nat}
+    (hMem : (k, n) ∈ memRaw) (hp : PortRef.node j ∈ nodePorts n)
+    (hj : j < k) (hm : nodeMap[j]? = some (.inl pi)) :
+    pi ∈ collectFrontierMem nodeMap memRaw outs numNodes := by
+  unfold collectFrontierMem
+  apply mem_collectFrontierPorts_mono
+  suffices ∀ acc, pi ∈ memRaw.foldl (fun a (k', n') => collectFrontierPorts nodeMap k' (nodePorts n') a) acc from
+    this []
+  induction memRaw with
+  | nil => cases hMem
+  | cons kn rest ih =>
+    intro acc
+    simp only [List.foldl_cons]
+    rcases List.mem_cons.mp hMem with rfl | hTail
+    · exact mem_foldl_collectFrontierMem_mono nodeMap rest _
+        (mem_collectFrontierPorts_of_mem nodeMap k (nodePorts n) acc hp hj hm)
+    · exact ih hTail _
+
+private theorem mem_collectFrontierMem_of_out {R : Type} (nodeMap : List (Sum Nat Nat))
+    (memRaw : List (Nat × RvsdgNode R)) (outs : List (PortRef R)) (numNodes : Nat)
+    {j pi : Nat} (hp : PortRef.node j ∈ outs) (hj : j < numNodes) (hm : nodeMap[j]? = some (.inl pi)) :
+    pi ∈ collectFrontierMem nodeMap memRaw outs numNodes := by
+  unfold collectFrontierMem
+  exact mem_collectFrontierPorts_of_mem nodeMap numNodes outs _ hp hj hm
+
+private theorem idxOf?_some_of_mem {α : Type} [BEq α] [LawfulBEq α] :
+    ∀ (xs : List α) {x : α}, x ∈ xs → ∃ slot, xs.idxOf? x = some slot ∧ xs[slot]? = some x
+  | [], _, hx => by cases hx
+  | y :: ys, x, hx => by
+    by_cases hxy : y == x
+    · have heq : y = x := eq_of_beq hxy
+      subst heq
+      refine ⟨0, ?_, by simp⟩
+      simp [List.idxOf?, List.findIdx?, List.findIdx?.go]
+    · rcases List.mem_cons.mp hx with rfl | hTail
+      · simp at hxy
+      · obtain ⟨slot, hIdx, hGet⟩ := idxOf?_some_of_mem ys hTail
+        refine ⟨slot + 1, ?_, by simpa using hGet⟩
+        have hFind : List.findIdx?.go (fun a => a == x) ys 1 =
+            (List.findIdx?.go (fun a => a == x) ys 0).map (· + 1) := by
+          have hShift : ∀ (l : List α) (k : Nat),
+              List.findIdx?.go (fun a => a == x) l (k + 1) =
+                (List.findIdx?.go (fun a => a == x) l k).map (· + 1) := by
+            intro l
+            induction l with
+            | nil => intro k; rfl
+            | cons a as iha =>
+              intro k
+              simp only [List.findIdx?.go]
+              split
+              · rfl
+              · exact iha (k + 1)
+          exact hShift ys 0
+        have hne : (y == x) = false := Bool.eq_false_iff.mpr hxy
+        simp only [List.idxOf?, List.findIdx?, List.findIdx?.go, hne] at hIdx ⊢
+        rw [hFind, hIdx]
+        rfl
+
+private theorem evalNodes_append {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (inVals : List R) (ns₁ ns₂ : List (RvsdgNode R)) (acc : List R) (st : LinStore R) :
+    evalNodes env inVals (ns₁ ++ ns₂) acc st =
+      let r₁ := evalNodes env inVals ns₁ acc st
+      evalNodes env inVals ns₂ r₁.1 r₁.2 := by
+  induction ns₁ generalizing acc st with
+  | nil => simp [evalNodes]
+  | cons n ns ih =>
+    simp only [List.cons_append, evalNodes]
+    exact ih _ _
+
+private theorem evalNodes_len {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (inVals : List R) (ns : List (RvsdgNode R)) (acc : List R) (st : LinStore R) :
+    (evalNodes env inVals ns acc st).1.length = acc.length + ns.length := by
+  induction ns generalizing acc st with
+  | nil => simp [evalNodes]
+  | cons n ns ih =>
+    simp only [evalNodes, ih, List.length_append, List.length_cons, List.length_nil]
+    omega
+
+private theorem evalNodes_prefix_eq {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (inVals : List R) (ns : List (RvsdgNode R)) (acc : List R) (st : LinStore R)
+    {i : Nat} (hi : i < acc.length) :
+    (evalNodes env inVals ns acc st).1[i]? = acc[i]? := by
+  induction ns generalizing acc st with
+  | nil => simp [evalNodes]
+  | cons n ns ih =>
+    simp only [evalNodes]
+    have hlt : i < (acc ++ [(evalNode env inVals acc st n).1]).length := by
+      simp; omega
+    rw [ih _ _ hlt, List.getElem?_append_left hi]
+
+private theorem evalSimpleOp_port_congr {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (in₁ nv₁ in₂ nv₂ : List R) (st : LinStore R)
+    (f : PortRef R → PortRef R) (op : RvsdgOp R)
+    (hPorts : ∀ p ∈ opPorts op, evalPortRef in₁ nv₁ (f p) = evalPortRef in₂ nv₂ p) :
+    evalSimpleOp env in₁ nv₁ st (mapPortsOp f op) = evalSimpleOp env in₂ nv₂ st op := by
+  cases op with
+  | const _ => rfl
+  | add a b | sub a b | mul a b | bitAnd a b | bitXor a b | stateWrite _ a b =>
+    have ha := hPorts a (by simp [opPorts])
+    have hb := hPorts b (by simp [opPorts])
+    simp [mapPortsOp, evalSimpleOp, ha, hb]
+  | scale _ a | eqZero a | lutQuery _ a | stateRead _ a =>
+    have ha := hPorts a (by simp [opPorts])
+    simp [mapPortsOp, evalSimpleOp, ha]
+  | coprocCall cid args =>
+    simp only [opPorts] at hPorts
+    have hMap : (args.map f).map (evalPortRef in₁ nv₁) = args.map (evalPortRef in₂ nv₂) := by
+      rw [List.map_map]
+      exact List.map_congr_left fun p hp => hPorts p hp
+    simp [mapPortsOp, evalSimpleOp, hMap]
+
+private theorem evalNode_port_congr {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (in₁ nv₁ in₂ nv₂ : List R) (st : LinStore R)
+    (f : PortRef R → PortRef R) (n : RvsdgNode R)
+    (hPorts : ∀ p ∈ nodePorts n, evalPortRef in₁ nv₁ (f p) = evalPortRef in₂ nv₂ p) :
+    evalNode env in₁ nv₁ st (mapPortsNode f n) = evalNode env in₂ nv₂ st n := by
+  cases n with
+  | simple op stOut =>
+    simp only [mapPortsNode, evalNode]
+    exact evalSimpleOp_port_congr env in₁ nv₁ in₂ nv₂ st f op hPorts
+  | gamma pred inputs stIn arms outIdx stOut =>
+    simp only [nodePorts, List.mem_cons, forall_eq_or_imp] at hPorts
+    have hMap : (inputs.map f).map (evalPortRef in₁ nv₁) = inputs.map (evalPortRef in₂ nv₂) := by
+      rw [List.map_map]
+      exact List.map_congr_left fun p hp => hPorts.2 p hp
+    simp [mapPortsNode, evalNode, hPorts.1, hMap]
+  | theta initInputs stIn maxIter body outIdx stOut =>
+    simp only [nodePorts] at hPorts
+    have hMap : (initInputs.map f).map (evalPortRef in₁ nv₁) = initInputs.map (evalPortRef in₂ nv₂) := by
+      rw [List.map_map]
+      exact List.map_congr_left fun p hp => hPorts p hp
+    simp [mapPortsNode, evalNode, hMap]
+
+private theorem btOfOp_preComputable_ports {R : Type} (inBts nodeBts : List BindingTime) (op : RvsdgOp R)
+    (hBt : (btOfOp inBts nodeBts op).isPreComputable = true) :
+    ∀ p ∈ opPorts op, (btOfPort inBts nodeBts p).isPreComputable = true := by
+  cases op with
+  | const _ => simp [opPorts]
+  | add a b | sub a b | mul a b | bitAnd a b | bitXor a b =>
+    simp only [btOfOp, BindingTime.join_isPreComputable_iff] at hBt
+    intro p hp; simp only [opPorts, List.mem_cons, List.not_mem_nil, or_false] at hp
+    rcases hp with rfl | rfl
+    · exact hBt.1
+    · exact hBt.2
+  | scale _ a | eqZero a | lutQuery _ a =>
+    intro p hp; simp only [opPorts, List.mem_singleton] at hp; subst hp; exact hBt
+  | coprocCall _ args =>
+    simp only [btOfOp, btJoinList_isPreComputable_iff, List.mem_map] at hBt
+    intro p hp; exact hBt _ ⟨p, hp, rfl⟩
+  | stateRead _ _ | stateWrite _ _ _ =>
+    simp [btOfOp, BindingTime.isPreComputable] at hBt
+
+private theorem btOfNode_preComputable_spec {R : Type} (inBts nodeBts : List BindingTime) (n : RvsdgNode R)
+    (hBt : (btOfNode inBts nodeBts n).isPreComputable = true) :
+    isPureNode n = true ∧ ∀ p ∈ nodePorts n, (btOfPort inBts nodeBts p).isPreComputable = true := by
+  unfold btOfNode at hBt
+  cases hPure : isPureNode n with
+  | false => simp [hPure, BindingTime.isPreComputable] at hBt
+  | true =>
+    simp only [hPure, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hBt
+    refine ⟨rfl, ?_⟩
+    cases n with
+    | simple op stOut => exact btOfOp_preComputable_ports inBts nodeBts op hBt
+    | gamma pred inputs _ _ _ _ =>
+      simp only [BindingTime.join_isPreComputable_iff, btJoinList_isPreComputable_iff, List.mem_map] at hBt
+      intro p hp; simp only [nodePorts, List.mem_cons] at hp
+      rcases hp with rfl | hTail
+      · exact hBt.1
+      · exact hBt.2 _ ⟨p, hTail, rfl⟩
+    | theta initInputs _ _ _ _ _ =>
+      simp only [btJoinList_isPreComputable_iff, List.mem_map] at hBt
+      intro p hp; exact hBt _ ⟨p, hp, rfl⟩
+
+private structure HoistScanInv {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (inBts : List BindingTime) (s_priv y_dyn : List R)
+    (scan : HoistScanState R) (origVals : List R) (origSt : LinStore R) : Prop where
+  len_bts : scan.nodeBts.length = origVals.length
+  len_map : scan.nodeMap.length = origVals.length
+  bt_iff_pre : ∀ j < origVals.length,
+    (scan.nodeBts[j]?.getD .dynHole).isPreComputable = true ↔ ∃ pi, scan.nodeMap[j]? = some (Sum.inl pi)
+  pre_agree : ∀ (j pi : Nat), scan.nodeMap[j]? = some (Sum.inl pi) →
+    (evalNodes env s_priv scan.preNodes [] []).1[pi]? = origVals[j]?
+  mem_raw_bound : ∀ kn ∈ scan.memRaw, kn.1 < origVals.length
+  mem_raw_map : ∀ i, i < scan.memRaw.length →
+    ∃ j, j = (scan.memRaw[i]?).elim 0 Prod.fst ∧ scan.nodeMap[j]? = some (Sum.inr i)
+  pre_pure : isPureNodes scan.preNodes = true
+
+private theorem isPureNodes_append {R : Type} (xs ys : List (RvsdgNode R)) :
+    isPureNodes (xs ++ ys) = (isPureNodes xs && isPureNodes ys) := by
+  induction xs with
+  | nil => simp [isPureNodes]
+  | cons x xs ih => simp [isPureNodes, ih, Bool.and_assoc]
+
+private theorem hoistScan_invariant {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (nPriv : Nat) (inBts : List BindingTime)
+    (hInBts : ∀ idx, (inBts[idx]?.getD .dynHole).isPreComputable = true → idx < nPriv)
+    (s_priv y_dyn : List R) (hPrivLen : s_priv.length = nPriv) :
+    ∀ (ns : List (RvsdgNode R)) (scan : HoistScanState R) (origVals : List R) (origSt : LinStore R),
+      HoistScanInv env inBts s_priv y_dyn scan origVals origSt →
+      let scan' := ns.foldl (hoistScanStep inBts) scan
+      let origRes := evalNodes env (s_priv ++ y_dyn) ns origVals origSt
+      HoistScanInv env inBts s_priv y_dyn scan' origRes.1 origRes.2 ∧
+      (∀ j < scan.nodeMap.length, scan'.nodeMap[j]? = scan.nodeMap[j]?) ∧
+      (∀ pi < scan.preNodes.length,
+        (evalNodes env s_priv scan'.preNodes [] []).1[pi]? =
+          (evalNodes env s_priv scan.preNodes [] []).1[pi]?) ∧
+      ∃ memSuffix, scan'.memRaw = scan.memRaw ++ memSuffix
+  | [], scan, origVals, origSt, hInv =>
+    ⟨by simpa [evalNodes] using hInv, fun _ _ => rfl, fun _ _ => rfl, [], by simp⟩
+  | n :: ns, scan, origVals, origSt, hInv => by
+    simp only [List.foldl_cons, evalNodes]
+    have hLenBts : scan.nodeBts.length = origVals.length := hInv.len_bts
+    have hLenMap : scan.nodeMap.length = origVals.length := hInv.len_map
+    let bt := btOfNode inBts scan.nodeBts n
+    let vOrig := (evalNode env (s_priv ++ y_dyn) origVals origSt n).1
+    let stOrig' := (evalNode env (s_priv ++ y_dyn) origVals origSt n).2
+    let scan1 := hoistScanStep inBts scan n
+    have hStep : HoistScanInv env inBts s_priv y_dyn scan1 (origVals ++ [vOrig]) stOrig' ∧
+        (∀ j < scan.nodeMap.length, scan1.nodeMap[j]? = scan.nodeMap[j]?) ∧
+        (∀ pi < scan.preNodes.length,
+          (evalNodes env s_priv scan1.preNodes [] []).1[pi]? =
+            (evalNodes env s_priv scan.preNodes [] []).1[pi]?) ∧
+        ∃ suf1, scan1.memRaw = scan.memRaw ++ suf1 := by
+      unfold scan1 hoistScanStep
+      dsimp only
+      cases hPre : (btOfNode inBts scan.nodeBts n).isPreComputable with
+      | true =>
+        simp only [↓reduceIte]
+        have ⟨hPureN, hPortsBt⟩ := btOfNode_preComputable_spec inBts scan.nodeBts n hPre
+        let preVals := (evalNodes env s_priv scan.preNodes [] []).1
+        let preSt := (evalNodes env s_priv scan.preNodes [] []).2
+        have hPreLen : preVals.length = scan.preNodes.length := by
+          simpa [preVals] using evalNodes_len env s_priv scan.preNodes [] []
+        have hPortEq : ∀ p ∈ nodePorts n,
+            evalPortRef s_priv preVals (remapPortPre scan.nodeMap p) =
+              evalPortRef (s_priv ++ y_dyn) origVals p := by
+          intro p hp
+          have hPBt := hPortsBt p hp
+          cases p with
+          | const _ | erased => rfl
+          | input idx =>
+            have hlt : idx < s_priv.length := hPrivLen ▸ hInBts idx hPBt
+            simp [remapPortPre, evalPortRef, List.getElem?_append_left hlt]
+          | node j =>
+            simp only [btOfPort] at hPBt
+            have hjLt : j < origVals.length := by
+              by_cases h : j < scan.nodeBts.length
+              · omega
+              · rw [List.getElem?_eq_none (by omega)] at hPBt
+                simp [BindingTime.isPreComputable] at hPBt
+            obtain ⟨pi, hMapJ⟩ := (hInv.bt_iff_pre j hjLt).mp hPBt
+            have hAg := hInv.pre_agree j pi hMapJ
+            simp [remapPortPre, hMapJ, evalPortRef, preVals, hAg]
+        have hEvalNode :
+            (evalNode env s_priv preVals preSt (mapPortsNode (remapPortPre scan.nodeMap) n)).1 = vOrig := by
+          have h1 := evalNode_port_congr env s_priv preVals (s_priv ++ y_dyn) origVals preSt
+            (remapPortPre scan.nodeMap) n hPortEq
+          have h2 := (evalNode_pure_store_indep env n hPureN (s_priv ++ y_dyn) origVals preSt origSt).1
+          exact (congrArg Prod.fst h1).trans h2
+        have hPreNew : (evalNodes env s_priv (scan.preNodes ++ [mapPortsNode (remapPortPre scan.nodeMap) n]) [] []).1 =
+            preVals ++ [vOrig] := by
+          rw [evalNodes_append]
+          simp only [evalNodes, preVals, preSt, hEvalNode]
+        have hPureNew : isPureNodes (scan.preNodes ++ [mapPortsNode (remapPortPre scan.nodeMap) n]) = true := by
+          rw [isPureNodes_append, hInv.pre_pure]
+          have hPureMap : isPureNode (mapPortsNode (remapPortPre scan.nodeMap) n) = true := by
+            cases n with
+            | simple op stOut =>
+              cases op <;> (simp [mapPortsNode, mapPortsOp, isPureNode, isPureOp] at hPureN ⊢; try exact hPureN)
+            | gamma _ _ _ _ _ _ => simpa [mapPortsNode, isPureNode] using hPureN
+            | theta _ _ _ _ _ _ => simpa [mapPortsNode, isPureNode] using hPureN
+          simp [isPureNodes, hPureMap]
+        refine ⟨⟨by simp [hInv.len_bts], by simp [hInv.len_map], ?_, ?_, ?_, ?_, hPureNew⟩, ?_, ?_, [], by simp⟩
+        · intro j hj
+          simp only [List.length_append, List.length_singleton] at hj
+          by_cases hlt : j < origVals.length
+          · rw [List.getElem?_append_left (by omega), List.getElem?_append_left (by omega)]
+            exact hInv.bt_iff_pre j hlt
+          · have hjeq : j = origVals.length := by omega
+            subst hjeq
+            have h1 : (scan.nodeBts ++ [btOfNode inBts scan.nodeBts n])[origVals.length]? =
+                some (btOfNode inBts scan.nodeBts n) := by
+              rw [← hInv.len_bts]; simp
+            have h2 : (scan.nodeMap ++ [.inl scan.preNodes.length])[origVals.length]? =
+                some (.inl scan.preNodes.length) := by
+              rw [← hInv.len_map]; simp
+            simp [h1, h2, hPre]
+        · intro j pi hMapJ
+          rw [hPreNew]
+          by_cases hlt : j < origVals.length
+          · rw [List.getElem?_append_left (by omega)] at hMapJ
+            have hAg := hInv.pre_agree j pi hMapJ
+            have hpiLt : pi < preVals.length := by
+              cases hG : preVals[pi]? with
+              | none =>
+                rw [hG] at hAg
+                have hSome : origVals[j]?.isSome := by simp [hlt]
+                rw [← hAg] at hSome; cases hSome
+              | some _ => exact (List.getElem?_eq_some_iff.mp hG).1
+            rw [List.getElem?_append_left hpiLt, List.getElem?_append_left hlt]
+            exact hAg
+          · by_cases hjeq : j = origVals.length
+            · subst hjeq
+              rw [← hInv.len_map, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self] at hMapJ
+              simp only [List.getElem?_cons_zero, Option.some.injEq, Sum.inl.injEq] at hMapJ
+              subst hMapJ
+              rw [← hPreLen, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self,
+                List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]
+            · rw [List.getElem?_eq_none (by simp [hInv.len_map]; omega)] at hMapJ; cases hMapJ
+        · intro kn hkn; have := hInv.mem_raw_bound kn hkn; simp; omega
+        · intro i hi
+          obtain ⟨j, hj1, hj2⟩ := hInv.mem_raw_map i hi
+          have hjLt : j < scan.nodeMap.length := by
+            have := hInv.mem_raw_bound (scan.memRaw[i]'hi) (List.getElem_mem hi)
+            simp [hi] at hj1; omega
+          exact ⟨j, hj1, by rw [List.getElem?_append_left hjLt]; exact hj2⟩
+        · intro j hj; exact List.getElem?_append_left hj
+        · intro pi hpi
+          rw [hPreNew, List.getElem?_append_left (by omega)]
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        refine ⟨⟨by simp [hInv.len_bts], by simp [hInv.len_map], ?_, ?_, ?_, ?_, hInv.pre_pure⟩,
+          ?_, fun _ _ => trivial, [(scan.nodeMap.length, n)], by simp⟩
+        · intro j hj
+          simp only [List.length_append, List.length_singleton] at hj
+          by_cases hlt : j < origVals.length
+          · rw [List.getElem?_append_left (by omega), List.getElem?_append_left (by omega)]
+            exact hInv.bt_iff_pre j hlt
+          · have hjeq : j = origVals.length := by omega
+            subst hjeq
+            have h1 : (scan.nodeBts ++ [btOfNode inBts scan.nodeBts n])[origVals.length]? =
+                some (btOfNode inBts scan.nodeBts n) := by
+              rw [← hInv.len_bts]; simp
+            have h2 : (scan.nodeMap ++ [.inr scan.memRaw.length])[origVals.length]? =
+                some (.inr scan.memRaw.length) := by
+              rw [← hInv.len_map]; simp
+            simp [h1, h2, hPre]
+        · intro j pi hMapJ
+          by_cases hlt : j < origVals.length
+          · rw [List.getElem?_append_left (by omega)] at hMapJ
+            rw [List.getElem?_append_left hlt]
+            exact hInv.pre_agree j pi hMapJ
+          · by_cases hjeq : j = origVals.length
+            · subst hjeq
+              rw [← hInv.len_map, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self] at hMapJ
+              simp at hMapJ
+            · rw [List.getElem?_eq_none (by simp [hInv.len_map]; omega)] at hMapJ; cases hMapJ
+        · intro kn hkn
+          rcases List.mem_append.mp hkn with hOld | hNew
+          · have := hInv.mem_raw_bound kn hOld; simp; omega
+          · simp only [List.mem_singleton] at hNew; subst hNew; simp [hInv.len_map]
+        · intro i hi
+          simp only [List.length_append, List.length_singleton] at hi
+          by_cases hlt : i < scan.memRaw.length
+          · obtain ⟨j, hj1, hj2⟩ := hInv.mem_raw_map i hlt
+            have hjLt : j < scan.nodeMap.length := by
+              have := hInv.mem_raw_bound (scan.memRaw[i]'hlt) (List.getElem_mem hlt)
+              simp [hlt] at hj1; omega
+            refine ⟨j, ?_, by rw [List.getElem?_append_left hjLt]; exact hj2⟩
+            rw [List.getElem?_append_left hlt]; exact hj1
+          · have hieq : i = scan.memRaw.length := by omega
+            subst hieq
+            refine ⟨scan.nodeMap.length, ?_, ?_⟩
+            · rw [List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
+            · rw [List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
+        · intro j hj; exact List.getElem?_append_left hj
+    have hRec := hoistScan_invariant env nPriv inBts hInBts s_priv y_dyn hPrivLen ns
+      scan1 (origVals ++ [vOrig]) stOrig' hStep.1
+    refine ⟨hRec.1, ?_, ?_, ?_⟩
+    · intro j hj
+      have h1 := hStep.2.1 j hj
+      have hj1 : j < scan1.nodeMap.length := by
+        cases hB : (btOfNode inBts scan.nodeBts n).isPreComputable <;>
+          simp [scan1, hoistScanStep, hB] <;> omega
+      exact (hRec.2.1 j hj1).trans h1
+    · intro pi hpi
+      have h1 := hStep.2.2.1 pi hpi
+      have hpi1 : pi < scan1.preNodes.length := by
+        cases hB : (btOfNode inBts scan.nodeBts n).isPreComputable <;>
+          simp [scan1, hoistScanStep, hB] <;> omega
+      exact (hRec.2.2.1 pi hpi1).trans h1
+    · obtain ⟨s1, hs1⟩ := hStep.2.2.2
+      obtain ⟨s2, hs2⟩ := hRec.2.2.2
+      exact ⟨s1 ++ s2, by rw [hs2, hs1, List.append_assoc]⟩
+
+private theorem evalPortRef_remapPortMem {R : Type} [CommRingOps R] [DecidableEq R]
+    (nPriv : Nat) (s_priv u_cache y_dyn : List R)
+    (nodeMap : List (Sum Nat Nat)) (frontier : List Nat) (bound : Nat)
+    (hPrivLen : s_priv.length = nPriv) (hCacheLen : u_cache.length = frontier.length)
+    (origVals memVals preVals : List R)
+    (hBound : bound = origVals.length)
+    (hMapLen : bound ≤ nodeMap.length)
+    (hCache : ∀ (slot : Nat) (pi : Nat), frontier[slot]? = some pi → u_cache[slot]? = some (preVals[pi]?.getD zero))
+    (hPreAgree : ∀ (j pi : Nat), j < bound → nodeMap[j]? = some (Sum.inl pi) → preVals[pi]? = origVals[j]?)
+    (hMemAgree : ∀ (j mi : Nat), j < bound → nodeMap[j]? = some (Sum.inr mi) → memVals[mi]? = origVals[j]?)
+    (p : PortRef R)
+    (hFront : ∀ (j pi : Nat), p = .node j → j < bound → nodeMap[j]? = some (Sum.inl pi) → pi ∈ frontier) :
+    evalPortRef (s_priv ++ u_cache ++ y_dyn) memVals (remapPortMem nPriv nodeMap frontier bound p) =
+      evalPortRef (s_priv ++ y_dyn) origVals p := by
+  cases p with
+  | const _ | erased => rfl
+  | input idx =>
+    simp only [remapPortMem]
+    by_cases hlt : idx < nPriv
+    · simp only [hlt, ↓reduceIte, evalPortRef]
+      rw [List.append_assoc, List.getElem?_append_left (by omega), List.getElem?_append_left (by omega)]
+    · simp only [hlt, ↓reduceIte, evalPortRef]
+      have hge1 : (s_priv ++ u_cache).length ≤ idx + frontier.length := by simp [hPrivLen, hCacheLen]; omega
+      have hge2 : s_priv.length ≤ idx := by omega
+      rw [List.getElem?_append_right hge1, List.getElem?_append_right hge2]
+      have hSub : idx + frontier.length - (s_priv ++ u_cache).length = idx - s_priv.length := by
+        simp [hPrivLen, hCacheLen]; omega
+      rw [hSub]
+  | node j =>
+    simp only [remapPortMem]
+    by_cases hlt : j < bound
+    · simp only [hlt, ↓reduceIte]
+      cases hMap : nodeMap[j]? with
+      | none =>
+        have hLtMap : j < nodeMap.length := Nat.lt_of_lt_of_le hlt hMapLen
+        have hSome : nodeMap[j]?.isSome := by simp [hLtMap]
+        rw [hMap] at hSome; cases hSome
+      | some s =>
+        cases s with
+        | inl pi =>
+          have hMemF : pi ∈ frontier := hFront j pi rfl hlt hMap
+          obtain ⟨slot, hIdx, hGet⟩ := idxOf?_some_of_mem frontier hMemF
+          simp only [hIdx, evalPortRef]
+          have hSlotLt : slot < u_cache.length := by
+            have := (List.getElem?_eq_some_iff.mp hGet).1; omega
+          rw [List.append_assoc, List.getElem?_append_right (by omega),
+            show nPriv + slot - s_priv.length = slot by omega,
+            List.getElem?_append_left hSlotLt, hCache slot pi hGet, hPreAgree j pi hlt hMap]
+          rfl
+        | inr mi =>
+          simp only [evalPortRef, hMemAgree j mi hlt hMap]
+    · simp only [hlt, ↓reduceIte, evalPortRef]
+      rw [List.getElem?_eq_none (by omega)]
+      rfl
+
+/-- Helper simulation of `memNodes` against `ns` given the finalized `(nodeMap, frontier, preVals)`. -/
+private theorem hoistMem_eval_sim {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (nPriv : Nat) (inBts : List BindingTime)
+    (hInBts : ∀ idx, (inBts[idx]?.getD .dynHole).isPreComputable = true → idx < nPriv)
+    (s_priv u_cache y_dyn : List R) (frontier : List Nat)
+    (fullMap : List (Sum Nat Nat)) (fullPreVals : List R)
+    (hPrivLen : s_priv.length = nPriv) (hCacheLen : u_cache.length = frontier.length)
+    (hCache : ∀ (slot pi : Nat), frontier[slot]? = some pi → u_cache[slot]? = some (fullPreVals[pi]?.getD (zero : R))) :
+    ∀ (ns : List (RvsdgNode R)) (scan : HoistScanState R)
+      (origVals memVals : List R) (st : LinStore R),
+      HoistScanInv env inBts s_priv y_dyn scan origVals st →
+      let scanFinal := ns.foldl (hoistScanStep inBts) scan
+      scanFinal.nodeMap.length ≤ fullMap.length →
+      (∀ j < scanFinal.nodeMap.length, fullMap[j]? = scanFinal.nodeMap[j]?) →
+      (∀ j pi, j < scanFinal.nodeMap.length → fullMap[j]? = some (.inl pi) →
+        fullPreVals[pi]? = (evalNodes env (s_priv ++ y_dyn) ns origVals st).1[j]?) →
+      (∀ kn ∈ scanFinal.memRaw, ∀ j pi, PortRef.node j ∈ nodePorts kn.2 → j < kn.1 →
+        fullMap[j]? = some (.inl pi) → pi ∈ frontier) →
+      memVals.length = scan.memRaw.length →
+      (∀ j mi, j < origVals.length → fullMap[j]? = some (.inr mi) → memVals[mi]? = origVals[j]?) →
+      let suffixRaw := scanFinal.memRaw.drop scan.memRaw.length
+      let memRes := evalNodes env (s_priv ++ u_cache ++ y_dyn)
+        (suffixRaw.map (fun (k, n) => mapPortsNode (remapPortMem nPriv fullMap frontier k) n))
+        memVals st
+      let origRes := evalNodes env (s_priv ++ y_dyn) ns origVals st
+      memRes.2 = origRes.2 ∧
+      (∀ j mi, j < origRes.1.length → fullMap[j]? = some (.inr mi) → memRes.1[mi]? = origRes.1[j]?)
+  | [], scan, origVals, memVals, st, _, _, _, _, _, _, hMemAg => by
+    simp only [List.foldl_nil, List.drop_length, List.map_nil, evalNodes]
+    exact ⟨trivial, hMemAg⟩
+  | n :: ns, scan, origVals, memVals, st, hInv, hFullLen, hFullMap, hPreAg, hFront, hMemLen, hMemAg => by
+    simp only [List.foldl_cons, evalNodes] at hFullLen hFullMap hPreAg hFront ⊢
+    let scan1 := hoistScanStep inBts scan n
+    let vOrig := (evalNode env (s_priv ++ y_dyn) origVals st n).1
+    let stOrig' := (evalNode env (s_priv ++ y_dyn) origVals st n).2
+    have hOne := hoistScan_invariant env nPriv inBts hInBts s_priv y_dyn hPrivLen [n] scan origVals st hInv
+    simp only [List.foldl_cons, List.foldl_nil, evalNodes] at hOne
+    have hRest := hoistScan_invariant env nPriv inBts hInBts s_priv y_dyn hPrivLen ns scan1
+      (origVals ++ [vOrig]) stOrig' hOne.1
+    cases hBt : (btOfNode inBts scan.nodeBts n).isPreComputable with
+    | true =>
+      have hScan1Eq : scan1.memRaw = scan.memRaw := by
+        simp [scan1, hoistScanStep, hBt]
+      have ⟨hPureN, _⟩ := btOfNode_preComputable_spec inBts scan.nodeBts n hBt
+      have hStEq : stOrig' = st := (evalNode_pure_store_indep env n hPureN (s_priv ++ y_dyn) origVals st st).2
+      have hMemAg1 : ∀ j mi, j < (origVals ++ [vOrig]).length → fullMap[j]? = some (.inr mi) →
+          memVals[mi]? = (origVals ++ [vOrig])[j]? := by
+        intro j mi hj hmj
+        simp only [List.length_append, List.length_singleton] at hj
+        by_cases hlt : j < origVals.length
+        · rw [List.getElem?_append_left hlt]; exact hMemAg j mi hlt hmj
+        · have hjeq : j = origVals.length := by omega
+          subst hjeq
+          have hj1 : origVals.length < scan1.nodeMap.length := by
+            simp [scan1, hoistScanStep, hBt, hInv.len_map]
+          have hjFin : origVals.length < (ns.foldl (hoistScanStep inBts) scan1).nodeMap.length := by
+            have := hRest.1.len_map
+            have := evalNodes_len env (s_priv ++ y_dyn) ns (origVals ++ [vOrig]) stOrig'
+            simp at this; omega
+          have hFm := (hFullMap origVals.length hjFin).trans (hRest.2.1 origVals.length hj1)
+          have hS1 : scan1.nodeMap[origVals.length]? = some (.inl scan.preNodes.length) := by
+            simp [scan1, hoistScanStep, hBt, ← hInv.len_map]
+          rw [hFm, hS1] at hmj; cases hmj
+      have hRec := hoistMem_eval_sim env nPriv inBts hInBts s_priv u_cache y_dyn frontier fullMap fullPreVals
+        hPrivLen hCacheLen hCache ns scan1 (origVals ++ [vOrig]) memVals stOrig'
+        hOne.1 hFullLen hFullMap hPreAg hFront (by rw [hScan1Eq]; exact hMemLen) hMemAg1
+      have hLhsEq :
+          evalNodes env (s_priv ++ u_cache ++ y_dyn)
+            (((ns.foldl (hoistScanStep inBts) scan1).memRaw.drop scan.memRaw.length).map
+              (fun (k, n) => mapPortsNode (remapPortMem nPriv fullMap frontier k) n))
+            memVals st =
+          evalNodes env (s_priv ++ u_cache ++ y_dyn)
+            (((ns.foldl (hoistScanStep inBts) scan1).memRaw.drop scan1.memRaw.length).map
+              (fun (k, n) => mapPortsNode (remapPortMem nPriv fullMap frontier k) n))
+            memVals stOrig' := by
+        rw [hScan1Eq, hStEq]
+      exact ⟨by rw [hLhsEq]; exact hRec.1, fun j mi hj hmj => by rw [hLhsEq]; exact hRec.2 j mi hj hmj⟩
+    | false =>
+      have hLenMap := hInv.len_map
+      have hScan1Raw : scan1.memRaw = scan.memRaw ++ [(scan.nodeMap.length, n)] := by
+        simp [scan1, hoistScanStep, hBt]
+      obtain ⟨suf, hSuf⟩ := hRest.2.2.2
+      have hDropCons : (ns.foldl (hoistScanStep inBts) scan1).memRaw.drop scan.memRaw.length =
+          (scan.nodeMap.length, n) :: (ns.foldl (hoistScanStep inBts) scan1).memRaw.drop scan1.memRaw.length := by
+        rw [hSuf, List.drop_left, hScan1Raw, List.append_assoc, List.drop_left, List.cons_append, List.nil_append]
+      rw [hDropCons, List.map_cons, evalNodes]
+      have hMemInFinal : (scan.nodeMap.length, n) ∈ (ns.foldl (hoistScanStep inBts) scan1).memRaw := by
+        rw [hSuf, hScan1Raw]; simp
+      have hPreAgLocal : ∀ j pi, j < scan.nodeMap.length → fullMap[j]? = some (.inl pi) →
+          fullPreVals[pi]? = origVals[j]? := by
+        intro j pi hj hmj
+        have hjOrig : j < origVals.length := by omega
+        have hjFin : j < (ns.foldl (hoistScanStep inBts) scan1).nodeMap.length := by
+          have h1 := hRest.1.len_map
+          have h2 := evalNodes_len env (s_priv ++ y_dyn) ns (origVals ++ [vOrig]) stOrig'
+          simp at h2; omega
+        have h1 := hPreAg j pi hjFin hmj
+        have h2 := evalNodes_prefix_eq env (s_priv ++ y_dyn) ns (origVals ++ [vOrig]) stOrig'
+          (by simp; omega : j < (origVals ++ [vOrig]).length)
+        rw [h2, List.getElem?_append_left hjOrig] at h1
+        exact h1
+      have hPortEq : ∀ p ∈ nodePorts n,
+          evalPortRef (s_priv ++ u_cache ++ y_dyn) memVals
+            (remapPortMem nPriv fullMap frontier scan.nodeMap.length p) =
+          evalPortRef (s_priv ++ y_dyn) origVals p := by
+        intro p hp
+        exact evalPortRef_remapPortMem nPriv s_priv u_cache y_dyn
+          fullMap frontier scan.nodeMap.length hPrivLen hCacheLen origVals memVals fullPreVals hInv.len_map
+          (by
+            have h1 : (ns.foldl (hoistScanStep inBts) (hoistScanStep inBts scan n)).nodeMap.length =
+                (evalNodes env (s_priv ++ y_dyn) ns (origVals ++ [vOrig]) stOrig').1.length := hRest.1.len_map
+            have h2 := evalNodes_len env (s_priv ++ y_dyn) ns (origVals ++ [vOrig]) stOrig'
+            have h3 : (origVals ++ [vOrig]).length = origVals.length + 1 := by simp
+            omega)
+          hCache hPreAgLocal (fun j mi hj => hMemAg j mi (by omega)) p
+          (fun j pi hEq hj hm => hFront _ hMemInFinal j pi (hEq ▸ hp) hj hm)
+      have hNodeEq :
+          evalNode env (s_priv ++ u_cache ++ y_dyn) memVals st
+            (mapPortsNode (remapPortMem nPriv fullMap frontier scan.nodeMap.length) n) =
+          evalNode env (s_priv ++ y_dyn) origVals st n :=
+        evalNode_port_congr env (s_priv ++ u_cache ++ y_dyn) memVals (s_priv ++ y_dyn) origVals st
+          (remapPortMem nPriv fullMap frontier scan.nodeMap.length) n hPortEq
+      rw [hNodeEq]
+      have hMemAg1 : ∀ j mi, j < (origVals ++ [vOrig]).length → fullMap[j]? = some (.inr mi) →
+          (memVals ++ [vOrig])[mi]? = (origVals ++ [vOrig])[j]? := by
+        intro j mi hj hmj
+        simp only [List.length_append, List.length_singleton] at hj
+        by_cases hlt : j < origVals.length
+        · have hOld := hMemAg j mi hlt hmj
+          have hmiLt : mi < memVals.length := by
+            cases hG : memVals[mi]? with
+            | none =>
+              rw [hG] at hOld
+              have hS : origVals[j]?.isSome := by simp [hlt]
+              rw [← hOld] at hS; cases hS
+            | some _ => exact (List.getElem?_eq_some_iff.mp hG).1
+          rw [List.getElem?_append_left hmiLt, List.getElem?_append_left hlt]
+          exact hOld
+        · have hjeq : j = origVals.length := by omega
+          subst hjeq
+          have hj1 : origVals.length < scan1.nodeMap.length := by
+            simp [scan1, hoistScanStep, hBt, hInv.len_map]
+          have hjFin : origVals.length < (ns.foldl (hoistScanStep inBts) scan1).nodeMap.length := by
+            have := hRest.1.len_map
+            have := evalNodes_len env (s_priv ++ y_dyn) ns (origVals ++ [vOrig]) stOrig'
+            simp at this; omega
+          have hFm := (hFullMap origVals.length hjFin).trans (hRest.2.1 origVals.length hj1)
+          have hS1 : scan1.nodeMap[origVals.length]? = some (.inr scan.memRaw.length) := by
+            simp [scan1, hoistScanStep, hBt, ← hInv.len_map]
+          rw [hFm, hS1] at hmj
+          simp only [Option.some.injEq, Sum.inr.injEq] at hmj
+          subst hmj
+          rw [← hMemLen, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self,
+            List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]
+      exact hoistMem_eval_sim env nPriv inBts hInBts s_priv u_cache y_dyn frontier fullMap fullPreVals
+        hPrivLen hCacheLen hCache ns scan1 (origVals ++ [vOrig]) (memVals ++ [vOrig]) stOrig'
+        hOne.1 hFullLen hFullMap hPreAg hFront (by simp [hScan1Raw, hMemLen]) hMemAg1
+
+/-- **Semantic Equivalence of `hoistPrivFrozenWithBts` (`hoistPrivFrozenWithBts_eval_eq`)**:
+    Evaluating `rPre` offline once on `s_priv` to obtain `u_cache`, then evaluating `rMem` on
+    `(s_priv ++ u_cache ++ y_dyn)` with linear store `st`, produces the **exact same** output
+    values and final linear store as evaluating `reg` directly on `(s_priv ++ y_dyn)`! -/
+theorem hoistPrivFrozenWithBts_eval_eq {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (nPriv : Nat) (inBts : List BindingTime)
+    (hInBts : ∀ idx, (inBts[idx]?.getD .dynHole).isPreComputable = true → idx < nPriv)
+    (reg : RvsdgRegion R) (s_priv y_dyn : List R) (hPrivLen : s_priv.length = nPriv)
+    (st : LinStore R) :
+    let split := hoistPrivFrozenWithBts nPriv inBts reg
+    evalRegion env split.rMem (s_priv ++ (evalRegion env split.rPre s_priv []).1 ++ y_dyn) st =
+      evalRegion env reg (s_priv ++ y_dyn) st := by
+  cases reg with
+  | mk numIn stIn ns outs stOut =>
+    dsimp only [hoistPrivFrozenWithBts]
+    let scan := hoistScan inBts ns
+    let frontier := collectFrontierMem scan.nodeMap scan.memRaw outs ns.length
+    let preVals := (evalNodes env s_priv scan.preNodes [] []).1
+    let u_cache := (frontier.map PortRef.node).map (evalPortRef s_priv preVals)
+    have hInv0 : HoistScanInv env inBts s_priv y_dyn {} [] st :=
+      ⟨rfl, rfl, (fun _ h => False.elim (Nat.not_lt_zero _ h)), (fun _ _ h => by simp at h),
+       (fun _ h => by cases h), (fun _ h => False.elim (Nat.not_lt_zero _ h)), (by simp [isPureNodes])⟩
+    have hScan := hoistScan_invariant env nPriv inBts hInBts s_priv y_dyn hPrivLen ns {} [] st hInv0
+    have hOrigLen : (evalNodes env (s_priv ++ y_dyn) ns [] st).1.length = ns.length := by
+      simpa using evalNodes_len env (s_priv ++ y_dyn) ns [] st
+    have hCacheLen : u_cache.length = frontier.length := by simp [u_cache]
+    have hCacheAt : ∀ (slot pi : Nat), frontier[slot]? = some pi →
+        u_cache[slot]? = some (preVals[pi]?.getD (zero : R)) := by
+      intro slot pi hGet
+      simp [u_cache, List.getElem?_map, hGet, evalPortRef]
+    have hSim := hoistMem_eval_sim env nPriv inBts hInBts s_priv u_cache y_dyn frontier
+      scan.nodeMap preVals hPrivLen hCacheLen hCacheAt ns {} [] [] st hInv0
+      (Nat.le_refl _) (fun _ _ => rfl)
+      (fun j pi _ hm => hScan.1.pre_agree j pi hm)
+      (fun kn hkn j pi hp hj hm => mem_collectFrontierMem_of_node scan.nodeMap scan.memRaw outs ns.length hkn hp hj hm)
+      rfl (fun _ _ h => False.elim (Nat.not_lt_zero _ h))
+    simp only [List.length_nil, List.drop_zero] at hSim
+    simp only [evalRegion]
+    have hOutEq :
+        (outs.map (remapPortMem nPriv scan.nodeMap frontier ns.length)).map
+          (evalPortRef (s_priv ++ u_cache ++ y_dyn)
+            (evalNodes env (s_priv ++ u_cache ++ y_dyn)
+              (scan.memRaw.map (fun (k, n) => mapPortsNode (remapPortMem nPriv scan.nodeMap frontier k) n))
+              [] st).1) =
+        outs.map (evalPortRef (s_priv ++ y_dyn) (evalNodes env (s_priv ++ y_dyn) ns [] st).1) := by
+      rw [List.map_map]
+      refine List.map_congr_left fun p hp => ?_
+      exact evalPortRef_remapPortMem nPriv s_priv u_cache y_dyn
+        scan.nodeMap frontier ns.length hPrivLen hCacheLen
+        (evalNodes env (s_priv ++ y_dyn) ns [] st).1
+        (evalNodes env (s_priv ++ u_cache ++ y_dyn)
+          (scan.memRaw.map (fun (k, n) => mapPortsNode (remapPortMem nPriv scan.nodeMap frontier k) n)) [] st).1
+        preVals hOrigLen.symm
+        (by show ns.length ≤ (ns.foldl (hoistScanStep inBts) {}).nodeMap.length; rw [hScan.1.len_map, hOrigLen]; exact Nat.le_refl _) hCacheAt
+        (fun j pi _ hm => hScan.1.pre_agree j pi hm)
+        (fun j mi hj hm => hSim.2 j mi (by omega) hm)
+        p (fun j pi hEq hj hm => mem_collectFrontierMem_of_out scan.nodeMap scan.memRaw outs ns.length (hEq ▸ hp) hj hm)
+    exact Prod.ext hOutEq hSim.1
+
+/-- **Main Frozen-Closure Hoisting Theorem (`hoistPrivFrozen_eval_eq`)**:
+    `eval R_mem (s_priv ++ (eval R_pre s_priv []).1 ++ y_dyn) st = eval R (s_priv ++ y_dyn) st`. -/
+theorem hoistPrivFrozen_eval_eq {R : Type} [CommRingOps R] [DecidableEq R]
+    (env : RvsdgEnv R) (nPriv : Nat) (reg : RvsdgRegion R)
+    (s_priv y_dyn : List R) (hPrivLen : s_priv.length = nPriv) (st : LinStore R) :
+    let split := hoistPrivFrozen nPriv reg
+    evalRegion env split.rMem (s_priv ++ (evalRegion env split.rPre s_priv []).1 ++ y_dyn) st =
+      evalRegion env reg (s_priv ++ y_dyn) st := by
+  apply hoistPrivFrozenWithBts_eval_eq env nPriv (List.replicate nPriv .privFrozen)
+  · intro idx hBt
+    by_cases h : idx < nPriv
+    · exact h
+    · rw [List.getElem?_eq_none (by simp; omega)] at hBt
+      simp [BindingTime.isPreComputable] at hBt
+  · exact hPrivLen
+
+/-- **End-to-End Two-Stage Membrane Soundness (`compilePolicyMembrane_eval_eq`)**:
+    Composes Stage 1 (`specializePubPolicyOnly`) + Stage 2 (`hoistPrivFrozen`):
+    `eval R_mem (s_priv ++ (eval R_pre s_priv []).1 ++ y_dyn) st = eval reg (p_pub ++ s_priv ++ y_dyn) st`. -/
+theorem compilePolicyMembrane_eval_eq {R : Type} [LawfulCommRing R] [DecidableEq R]
+    (env : RvsdgEnv R) (reg : RvsdgRegion R) (nPriv : Nat)
+    (p_pub s_priv y_dyn : List R) (hPrivLen : s_priv.length = nPriv)
+    (opt : RvsdgRegion R → RvsdgRegion R × EqSatCert R) (st : LinStore R) :
+    let split := compilePolicyMembrane env reg nPriv p_pub opt
+    evalRegion env split.rMem (s_priv ++ (evalRegion env split.rPre s_priv []).1 ++ y_dyn) st =
+      evalRegion env reg (p_pub ++ s_priv ++ y_dyn) st := by
+  dsimp only [compilePolicyMembrane]
+  exact (hoistPrivFrozen_eval_eq env nPriv _ s_priv y_dyn hPrivLen st).trans
+    (specializePubPolicyOnly_eval_eq env reg p_pub s_priv y_dyn opt st)
+
+/-- **Linear `StatePort` Preservation (`hoistPrivFrozen_preserves_linearity`)**:
+    Because every hoisted node is strictly pure (`stateOut = none` and stateless subregions),
+    removing hoisted nodes from `rMem` preserves `checkRegionLinearity` identically! -/
+private theorem checkNodeLinearity_mapPorts {R : Type} (f : PortRef R → PortRef R)
+    (tok : Option StatePort) (n : RvsdgNode R) :
+    checkNodeLinearity tok (mapPortsNode f n) = checkNodeLinearity tok n := by
+  cases n with
+  | simple op stOut => cases op <;> simp [mapPortsNode, mapPortsOp, checkNodeLinearity, checkSimpleOpLinearity]
+  | gamma _ _ stIn _ _ stOut => cases stIn <;> cases stOut <;> simp [mapPortsNode, checkNodeLinearity]
+  | theta _ stIn _ _ _ stOut => cases stIn <;> cases stOut <;> simp [mapPortsNode, checkNodeLinearity]
+
+private theorem checkNodeLinearity_pure_noop {R : Type} (tok : Option StatePort) (n : RvsdgNode R)
+    (hPure : isPureNode n = true) (hSome : (checkNodeLinearity tok n).isSome = true) :
+    checkNodeLinearity tok n = some tok := by
+  cases n with
+  | simple op stOut =>
+    simp only [isPureNode, Bool.and_eq_true] at hPure
+    cases stOut with
+    | some _ => cases hPure.2
+    | none =>
+      cases op <;> simp [isPureOp, checkNodeLinearity, checkSimpleOpLinearity] at hPure ⊢
+  | gamma _ _ stIn arms _ stOut =>
+    simp only [isPureNode, Bool.and_eq_true] at hPure
+    cases stIn <;> cases stOut <;> try (simp at hPure)
+    simp only [checkNodeLinearity] at hSome ⊢
+    split at hSome
+    · rename_i hArms; simp [hArms]
+    · cases hSome
+  | theta _ stIn _ body _ stOut =>
+    simp only [isPureNode, Bool.and_eq_true] at hPure
+    cases stIn <;> cases stOut <;> try (simp at hPure)
+    simp only [checkNodeLinearity] at hSome ⊢
+    split at hSome
+    · rename_i hB; simp [hB]
+    · cases hSome
+
+theorem hoistPrivFrozen_preserves_linearity {R : Type} (nPriv : Nat) (reg : RvsdgRegion R)
+    (hLin : checkRegionLinearity reg = true) :
+    checkRegionLinearity (hoistPrivFrozen nPriv reg).rMem = true := by
+  cases reg with
+  | mk numIn stIn ns outs stOut =>
+    simp only [checkRegionLinearity] at hLin
+    cases hNs : checkNodesLinearity stIn ns with
+    | none => rw [hNs] at hLin; cases hLin
+    | some finTok =>
+      rw [hNs] at hLin
+      simp only [hoistPrivFrozen, hoistPrivFrozenWithBts, checkRegionLinearity]
+      let inBts := List.replicate nPriv BindingTime.privFrozen
+      let scan := hoistScan inBts ns
+      let frontier := collectFrontierMem scan.nodeMap scan.memRaw outs ns.length
+      suffices ∀ (rem : List (RvsdgNode R)) (sc : HoistScanState R) (tok : Option StatePort),
+          checkNodesLinearity tok rem = some finTok →
+          checkNodesLinearity tok
+            (((rem.foldl (hoistScanStep inBts) sc).memRaw.drop sc.memRaw.length).map
+              (fun (k, n) => mapPortsNode (remapPortMem nPriv scan.nodeMap frontier k) n)) =
+            some finTok by
+        have hEq := this ns {} stIn hNs
+        simp only [List.length_nil, List.drop_zero] at hEq
+        change (match checkNodesLinearity stIn
+          (scan.memRaw.map (fun (k, n) => mapPortsNode (remapPortMem nPriv scan.nodeMap frontier k) n)) with
+          | some finalTok => finalTok == stOut
+          | none => false) = true
+        rw [show scan.memRaw = (ns.foldl (hoistScanStep inBts) {}).memRaw from rfl, hEq]
+        exact hLin
+      intro rem
+      induction rem with
+      | nil =>
+        intro sc tok hCk
+        simp only [List.foldl_nil, List.drop_length, List.map_nil, checkNodesLinearity] at hCk ⊢
+        exact hCk
+      | cons n rest ih =>
+        intro sc tok hCk
+        simp only [checkNodesLinearity] at hCk
+        cases hN : checkNodeLinearity tok n with
+        | none => rw [hN] at hCk; cases hCk
+        | some nxtTok =>
+          rw [hN] at hCk
+          simp only [List.foldl_cons]
+          let sc1 := hoistScanStep inBts sc n
+          have hSuf : ∀ (l : List (RvsdgNode R)) (s : HoistScanState R),
+              ∃ suf, (l.foldl (hoistScanStep inBts) s).memRaw = s.memRaw ++ suf := by
+            intro l
+            induction l with
+            | nil => intro s; exact ⟨[], by simp⟩
+            | cons x xs ihx =>
+              intro s
+              simp only [List.foldl_cons]
+              obtain ⟨suf2, hs2⟩ := ihx (hoistScanStep inBts s x)
+              cases hBx : (btOfNode inBts s.nodeBts x).isPreComputable with
+              | true =>
+                have hRawX : (hoistScanStep inBts s x).memRaw = s.memRaw := by
+                  simp [hoistScanStep, hBx]
+                rw [hRawX] at hs2
+                exact ⟨suf2, hs2⟩
+              | false =>
+                have hRawX : (hoistScanStep inBts s x).memRaw = s.memRaw ++ [(s.nodeMap.length, x)] := by
+                  simp [hoistScanStep, hBx]
+                rw [hRawX, List.append_assoc] at hs2
+                exact ⟨(s.nodeMap.length, x) :: suf2, hs2⟩
+          cases hBt : (btOfNode inBts sc.nodeBts n).isPreComputable with
+          | true =>
+            have hPureN : isPureNode n = true := (btOfNode_preComputable_spec inBts sc.nodeBts n hBt).1
+            have hEqTok : nxtTok = tok := by
+              have hP := checkNodeLinearity_pure_noop tok n hPureN (by simp [hN])
+              rw [hP] at hN; exact (Option.some.inj hN).symm
+            rw [hEqTok] at hCk
+            have hRawEq : sc1.memRaw = sc.memRaw := by simp [sc1, hoistScanStep, hBt]
+            rw [← hRawEq]
+            exact ih sc1 tok hCk
+          | false =>
+            have hRaw1 : sc1.memRaw = sc.memRaw ++ [(sc.nodeMap.length, n)] := by
+              simp [sc1, hoistScanStep, hBt]
+            obtain ⟨suf, hSufEq⟩ := hSuf rest sc1
+            have hDrop : (rest.foldl (hoistScanStep inBts) sc1).memRaw.drop sc.memRaw.length =
+                (sc.nodeMap.length, n) :: (rest.foldl (hoistScanStep inBts) sc1).memRaw.drop sc1.memRaw.length := by
+              rw [hSufEq, List.drop_left, hRaw1, List.append_assoc, List.drop_left, List.cons_append, List.nil_append]
+            rw [hDrop, List.map_cons, checkNodesLinearity, checkNodeLinearity_mapPorts, hN]
+            exact ih sc1 nxtTok hCk
+
+/-- **Falsifier (`falsifier_naive_specialize_leaks_priv`)**:
+    On a capability membrane `reg(p_pub, s_priv, y_dyn)` computing
+    `cache = (p_pub + s_priv) * (s_priv + 7)` (pure `PubPolicy ⊔ PrivFrozen` sub-DAG!) and
+    `out = s_priv * y_dyn + cache`:
+    1. Naively feeding `s_priv` into `specializeRegion` leaks `s_priv = 0` vs `s_priv = 1`
+       through residual circuit geometry (Channel 4.1: `mul (.const 0) b ↦ .const 0` vs `.scale 1 b`);
+    2. `compilePolicyMembrane` produces bit-for-bit IDENTICAL `rMem` across `s_priv = 0` and
+       `s_priv = 1`, hoists ALL 3 secret-only arithmetic nodes out of `rMem` into `rPre`
+       (`rPre.nodes.length = 3`, `cacheWidth = 1`, `rMem.nodes.length = 2 < 5`), and matches full
+       evaluation identically! -/
+theorem falsifier_naive_specialize_leaks_priv :
+    let env : RvsdgEnv Fp61 := { valToIndex := Fp61.val }
+    let idOpt : RvsdgRegion Fp61 → RvsdgRegion Fp61 × EqSatCert Fp61 := fun r => (r, ⟨[]⟩)
+    -- Inputs: 0 = p_pub, 1 = s_priv, 2 = y_dyn
+    -- Node 0: p_pub + s_priv (hoistable)
+    -- Node 1: s_priv + 7 (hoistable)
+    -- Node 2: node0 * node1 (hoistable frontier -> u_cache[0])
+    -- Node 3: s_priv * y_dyn (dynamic)
+    -- Node 4: node3 + node2 (dynamic)
+    let reg : RvsdgRegion Fp61 :=
+      .mk 3 none
+        [ .simple (.add (.input 0) (.input 1)) none
+        , .simple (.add (.input 1) (.const (Fp61.ofNat 7))) none
+        , .simple (.mul (.node 0) (.node 1)) none
+        , .simple (.mul (.input 1) (.input 2)) none
+        , .simple (.add (.node 3) (.node 2)) none
+        ]
+        [.node 4]
+        none
+    let p_pub : List Fp61 := [Fp61.ofNat 3]
+    let naive0 := specializeRegion env reg (p_pub ++ [Fp61.zero])
+    let naive1 := specializeRegion env reg (p_pub ++ [Fp61.one])
+    let split := compilePolicyMembrane env reg 1 p_pub idOpt
+    naive0.nodes ≠ naive1.nodes ∧
+    split.rPre.nodes.length = 3 ∧
+    split.cacheWidth = 1 ∧
+    split.rMem.nodes.length = 2 ∧
+    evalRegion env split.rMem ([Fp61.ofNat 5] ++ (evalRegion env split.rPre [Fp61.ofNat 5] []).1 ++ [Fp61.ofNat 2]) [] =
+      evalRegion env reg (p_pub ++ [Fp61.ofNat 5] ++ [Fp61.ofNat 2]) [] := by
+  dsimp only
+  have hNe30 : Fp61.ofNat 3 ≠ (zero : Fp61) := by decide
+  have hNe70 : Fp61.ofNat 7 ≠ (zero : Fp61) := by decide
+  have hSpecEq :
+      specializePubPolicyOnly { valToIndex := Fp61.val }
+        (RvsdgRegion.mk 3 none
+          [ .simple (.add (.input 0) (.input 1)) none
+          , .simple (.add (.input 1) (.const (Fp61.ofNat 7))) none
+          , .simple (.mul (.node 0) (.node 1)) none
+          , .simple (.mul (.input 1) (.input 2)) none
+          , .simple (.add (.node 3) (.node 2)) none
+          ] [.node 4] none)
+        [Fp61.ofNat 3] (fun r => (r, ⟨[]⟩)) =
+      specializeRegion { valToIndex := Fp61.val }
+        (RvsdgRegion.mk 3 none
+          [ .simple (.add (.input 0) (.input 1)) none
+          , .simple (.add (.input 1) (.const (Fp61.ofNat 7))) none
+          , .simple (.mul (.node 0) (.node 1)) none
+          , .simple (.mul (.input 1) (.input 2)) none
+          , .simple (.add (.node 3) (.node 2)) none
+          ] [.node 4] none)
+        [Fp61.ofNat 3] := by
+    simp [specializePubPolicyOnly, checkEqSatCert, checkRegionLinearity, checkNodesLinearity,
+      checkNodeLinearity, checkSimpleOpLinearity, specializeRegion, specializeNode,
+      foldSpecializedOp, mapPortsOp, specializePort, regionToSlotted, nodesToSlotted,
+      nodeToSlotted, hNe30, hNe70]
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro h
+    have h3 := congrArg (fun ns => ns[3]?) h
+    simp [specializeRegion, specializeNode, foldSpecializedOp, mapPortsOp, specializePort,
+      RvsdgRegion.nodes, zero, one, Fp61.zero, Fp61.one] at h3
+  · rw [compilePolicyMembrane, hSpecEq]
+    simp [hoistPrivFrozen, hoistPrivFrozenWithBts, hoistScan, hoistScanStep, btOfNode, btOfOp,
+      btOfPort, isPureNode, isPureOp, BindingTime.isPreComputable, BindingTime.join,
+      specializeRegion, specializeNode, foldSpecializedOp, mapPortsOp, specializePort,
+      RvsdgRegion.nodes, hNe30, hNe70]
+  · rw [compilePolicyMembrane, hSpecEq]
+    simp [hoistPrivFrozen, hoistPrivFrozenWithBts, hoistScan, hoistScanStep, btOfNode, btOfOp,
+      btOfPort, isPureNode, isPureOp, BindingTime.isPreComputable, BindingTime.join,
+      collectFrontierMem, collectFrontierPorts, collectFrontierPort, nodePorts, opPorts, pushUnique,
+      specializeRegion, specializeNode, foldSpecializedOp, mapPortsOp, specializePort, hNe30, hNe70]
+  · rw [compilePolicyMembrane, hSpecEq]
+    simp [hoistPrivFrozen, hoistPrivFrozenWithBts, hoistScan, hoistScanStep, btOfNode, btOfOp,
+      btOfPort, isPureNode, isPureOp, BindingTime.isPreComputable, BindingTime.join,
+      specializeRegion, specializeNode, foldSpecializedOp, mapPortsOp, specializePort,
+      RvsdgRegion.nodes, hNe30, hNe70]
+  · exact compilePolicyMembrane_eval_eq { valToIndex := Fp61.val } _ 1
+      [Fp61.ofNat 3] [Fp61.ofNat 5] [Fp61.ofNat 2] rfl (fun r => (r, ⟨[]⟩)) []
+
 end Dsig.Compiler

@@ -647,49 +647,194 @@ impl LoadedSlabCircuit {
 
         let word = |idx: usize, bit: usize| word_co.bit_position(&layout, idx, bit);
         let mut wiring = Wiring::default();
-        for (&idx, &value) in self.pub_io_words.iter().zip(pub_io) {
-            wiring.fix_word(word(idx, 0), value, 64);
+        // Coalesce contiguous ascending `pub_io_words` into compact `FixedWordSlice`s.
+        {
+            let mut i = 0usize;
+            while i < self.pub_io_words.len() {
+                let w0 = self.pub_io_words[i];
+                let mut len = 1usize;
+                while i + len < self.pub_io_words.len() && self.pub_io_words[i + len] == w0 + len {
+                    len += 1;
+                }
+                if len >= 2 {
+                    wiring.fix_word_slice(word(w0, 0), 1, pub_io[i..i + len].to_vec());
+                } else {
+                    wiring.fix_word(word(w0, 0), pub_io[i], 64);
+                }
+                i += len;
+            }
         }
         if let Some(mul) = &mul_co {
+            let n_mul = self.mul_slots.len();
             for (k, &[lhs, rhs, lo, hi]) in self.mul_slots.iter().enumerate() {
                 let at = |field: usize, bit: usize| mul.bit_position(&layout, k, MUL_OFF[field], bit);
                 wiring.equal_run(word(lhs, 0), at(0, 0), 64);
                 wiring.equal_run(word(rhs, 0), at(1, 0), 64);
                 wiring.equal_run(word(lo, 0), at(2, 0), 64);
                 wiring.equal_run(word(hi, 0), at(2, 64), 64);
+            }
+            if n_mul > 0 {
+                let slot_stride = mul.bit_position(&layout, 1, 0, 0) - mul.bit_position(&layout, 0, 0, 0);
                 for (field, used) in [(0, 64), (1, 64), (2, 128)] {
-                    for bit in used..MUL_BITS[field] {
-                        wiring.fix(at(field, bit), false);
-                    }
+                    wiring.fix_zero_strided(
+                        mul.bit_position(&layout, 0, MUL_OFF[field], used),
+                        slot_stride,
+                        n_mul,
+                        MUL_BITS[field] - used,
+                    );
                 }
             }
-        }
-        for rd in &self.reads {
-            let addr_bits = self.tables[rd.table].addr_bits;
-            wiring.fix_word(word(rd.addr, addr_bits), 0, 64 - addr_bits);
         }
         for (batch, co) in self.shout_batches.iter().zip(&shout_cos) {
             let table = &self.tables[batch.table];
             let tw = table.tuple_words;
-            for k in 0..1usize << table.addr_bits {
-                for comp in 0..tw {
-                    let arena = co.tuple_arena_bit_position(&layout, k, comp, 0);
-                    match &table.source {
-                        TableSource::Public(rows) => wiring.fix_word(arena, rows[k * tw + comp], 64),
-                        TableSource::WitnessSlice(off) => {
-                            wiring.equal_run(word(off + k * tw + comp, 0), arena, 64);
+            let k_size = 1usize << table.addr_bits;
+            let arena_entry_stride =
+                co.tuple_arena_bit_position(&layout, 1, 0, 0) - co.tuple_arena_bit_position(&layout, 0, 0, 0);
+            debug_assert_eq!(arena_entry_stride & 63, 0);
+            let arena_entry_word_stride = arena_entry_stride >> 6;
+            match &table.source {
+                TableSource::Public(rows) => {
+                    if arena_entry_word_stride == tw {
+                        wiring.fix_word_slice(co.tuple_arena_bit_position(&layout, 0, 0, 0), 1, rows.clone());
+                    } else {
+                        for comp in 0..tw {
+                            let col: Vec<u64> = (0..k_size).map(|k| rows[k * tw + comp]).collect();
+                            wiring.fix_word_slice(
+                                co.tuple_arena_bit_position(&layout, 0, comp, 0),
+                                arena_entry_word_stride,
+                                col,
+                            );
+                        }
+                    }
+                }
+                TableSource::WitnessSlice(off) => {
+                    if arena_entry_word_stride == tw {
+                        wiring.equal_word_slice(
+                            word(*off, 0),
+                            co.tuple_arena_bit_position(&layout, 0, 0, 0),
+                            k_size * tw,
+                        );
+                    } else {
+                        for comp in 0..tw {
+                            wiring.equal_strided(
+                                word(off + comp, 0),
+                                tw << 6,
+                                co.tuple_arena_bit_position(&layout, 0, comp, 0),
+                                arena_entry_stride,
+                                k_size,
+                                64,
+                            );
                         }
                     }
                 }
             }
-            for (i, &read) in batch.reads.iter().enumerate() {
-                let rd = &self.reads[read];
-                // Shared address wired once across all `tuple_words` components.
-                for bit in 0..table.addr_bits {
-                    wiring.equal(word(rd.addr, bit), co.addr_bit_position(&layout, i, bit));
+
+            let query_stride = co.tuple_val_bit_position(&layout, 1, 0, 0) - co.tuple_val_bit_position(&layout, 0, 0, 0);
+            debug_assert_eq!(
+                co.addr_bit_position(&layout, 0, table.addr_bits - 1),
+                co.addr_bit_position(&layout, 0, 0) + table.addr_bits - 1
+            );
+            let mut q_cursor = 0usize;
+            for blk in &self.blocks {
+                let m = blk.reads.iter().filter(|rd| rd.table == batch.table).count();
+                if m == 0 || blk.count == 0 {
+                    continue;
+                }
+                let span = blk.count * m;
+                debug_assert!(q_cursor + span <= batch.reads.len());
+                if blk.count >= 2 {
+                    for slot in 0..m {
+                        let q0 = q_cursor + slot;
+                        let q_stride = m * query_stride;
+                        let check_ap = |f: &dyn Fn(usize) -> usize| -> Option<(usize, usize)> {
+                            let x0 = f(0);
+                            let x1 = f(1);
+                            let step = x1.checked_sub(x0)?;
+                            for inst in 2..blk.count {
+                                if f(inst) != x0 + inst * step {
+                                    return None;
+                                }
+                            }
+                            Some((x0, step))
+                        };
+                        if let Some((a0, da)) = check_ap(&|inst| self.reads[batch.reads[q0 + inst * m]].addr) {
+                            wiring.equal_strided(
+                                word(a0, 0),
+                                da << 6,
+                                co.addr_bit_position(&layout, q0, 0),
+                                q_stride,
+                                blk.count,
+                                table.addr_bits,
+                            );
+                            if table.addr_bits < 64 {
+                                wiring.fix_zero_strided(
+                                    word(a0, table.addr_bits),
+                                    da << 6,
+                                    blk.count,
+                                    64 - table.addr_bits,
+                                );
+                            }
+                        } else {
+                            for inst in 0..blk.count {
+                                let qi = q0 + inst * m;
+                                let rd = &self.reads[batch.reads[qi]];
+                                wiring.equal_run(
+                                    word(rd.addr, 0),
+                                    co.addr_bit_position(&layout, qi, 0),
+                                    table.addr_bits,
+                                );
+                                if table.addr_bits < 64 {
+                                    wiring.fix_word(word(rd.addr, table.addr_bits), 0, 64 - table.addr_bits);
+                                }
+                            }
+                        }
+                        for comp in 0..tw {
+                            if let Some((v0, dv)) = check_ap(&|inst| self.reads[batch.reads[q0 + inst * m]].vals[comp])
+                            {
+                                wiring.equal_strided(
+                                    word(v0, 0),
+                                    dv << 6,
+                                    co.tuple_val_bit_position(&layout, q0, comp, 0),
+                                    q_stride,
+                                    blk.count,
+                                    64,
+                                );
+                            } else {
+                                for inst in 0..blk.count {
+                                    let qi = q0 + inst * m;
+                                    let rd = &self.reads[batch.reads[qi]];
+                                    wiring.equal_run(
+                                        word(rd.vals[comp], 0),
+                                        co.tuple_val_bit_position(&layout, qi, comp, 0),
+                                        64,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for qi in q_cursor..q_cursor + span {
+                        let rd = &self.reads[batch.reads[qi]];
+                        wiring.equal_run(word(rd.addr, 0), co.addr_bit_position(&layout, qi, 0), table.addr_bits);
+                        if table.addr_bits < 64 {
+                            wiring.fix_word(word(rd.addr, table.addr_bits), 0, 64 - table.addr_bits);
+                        }
+                        for comp in 0..tw {
+                            wiring.equal_run(word(rd.vals[comp], 0), co.tuple_val_bit_position(&layout, qi, comp, 0), 64);
+                        }
+                    }
+                }
+                q_cursor += span;
+            }
+            for qi in q_cursor..batch.reads.len() {
+                let rd = &self.reads[batch.reads[qi]];
+                wiring.equal_run(word(rd.addr, 0), co.addr_bit_position(&layout, qi, 0), table.addr_bits);
+                if table.addr_bits < 64 {
+                    wiring.fix_word(word(rd.addr, table.addr_bits), 0, 64 - table.addr_bits);
                 }
                 for comp in 0..tw {
-                    wiring.equal_run(word(rd.vals[comp], 0), co.tuple_val_bit_position(&layout, i, comp, 0), 64);
+                    wiring.equal_run(word(rd.vals[comp], 0), co.tuple_val_bit_position(&layout, qi, comp, 0), 64);
                 }
             }
         }

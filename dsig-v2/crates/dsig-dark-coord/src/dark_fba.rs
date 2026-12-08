@@ -121,7 +121,7 @@ pub fn scan_histogram(bids: &[u32; K], asks: &[u32; K]) -> HistogramScan {
     scan
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub order: Digest,
     pub packets: [Digest; 3],
@@ -132,14 +132,58 @@ pub struct Packet {
     witness: [u64; WORDS],
     salt: [u8; 32],
 }
-pub struct OwnerKey(u64);
+/// The owner's secret of an admitted order: the committed words of its row, whose second word
+/// pads the cleared note.
+pub struct OwnerKey([u64; WORDS]);
 impl OwnerKey {
     /// The verified batch supplies the uniform payment tick. Low 16 bits are
     /// fill lots, high bits are the original packed order.
     pub fn open(&self, ciphertext: u64) -> (u64, u16) {
-        let plain = self.0 ^ ciphertext;
+        let plain = self.0[1] ^ ciphertext;
         (plain >> 16, plain as u16)
     }
+
+    /// The opening of the order's admission commitment. Publishing it reveals this order and
+    /// its fill to anyone holding the verified batch; no other order is affected.
+    pub fn opening(&self) -> OrderOpening {
+        OrderOpening(self.0)
+    }
+}
+
+/// The committed words of one admitted order row, published by its owner to settle its fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrderOpening(pub [u64; 6]);
+
+/// Check an owner's opening of slot `slot` against the admitted manifest row `m` and the slot's
+/// note in a verified [`PublicBatch`], and return the order and the lots it was filled. The
+/// opening is bound by the order commitment, and the note is bound to the committed row by the
+/// batch proof, so a verified batch has exactly one order and fill per slot.
+pub fn open_admitted_order(
+    epoch: Epoch,
+    slot: usize,
+    m: &Manifest,
+    note: u64,
+    opening: &OrderOpening,
+) -> Result<(Order, u16), Error> {
+    let row = opening.0;
+    if m.order != hash_words(&order_words::<Clear>(epoch, slot, &row)) {
+        return Err(Error::Admission);
+    }
+    let packed = row[0];
+    let plain = row[1] ^ note;
+    if packed >> 23 != 0 || plain >> 16 != packed {
+        return Err(Error::Certificate);
+    }
+    let order = Order {
+        buy: (packed >> 22) & 1 == 1,
+        tick: ((packed >> 16) & 63) as u8,
+        quantity: packed as u16,
+    };
+    let fill = plain as u16;
+    if fill > order.quantity {
+        return Err(Error::Certificate);
+    }
+    Ok((order, fill))
 }
 fn order_words<C: Circuit>(epoch: Epoch, slot: usize, row: &[C::W]) -> Vec<C::W> {
     let mut msg = vec![
@@ -213,7 +257,7 @@ pub fn submit(
         order: hash_words(&order_words::<Clear>(epoch, slot, &row)),
         packets: array::from_fn(|i| packet_hash(epoch, slot, i, &packets[i])),
     };
-    Ok((m, packets, OwnerKey(row[1])))
+    Ok((m, packets, OwnerKey(row)))
 }
 
 fn extend_root(previous: Digest, m: &Manifest) -> Digest {
@@ -351,7 +395,7 @@ pub struct Outcome {
     pub tick: u8,
     pub volume: u64,
 }
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicBatch {
     pub input_root: Digest,
     pub epoch: Epoch,
@@ -3447,6 +3491,13 @@ mod tests {
         for (i, expected) in [1, 1, 0].into_iter().enumerate() {
             assert_eq!(keys[i].open(cand.public.notes[i]).1, expected);
         }
+        // An owner's published opening gives its order and fill for its own slot and note only.
+        let opened = open_admitted_order([7, 9], 0, &m[0], cand.public.notes[0], &keys[0].opening()).unwrap();
+        assert_eq!(opened, (Order { buy: true, tick: 10, quantity: 2 }, 1));
+        assert_eq!(open_admitted_order([7, 9], 1, &m[0], cand.public.notes[0], &keys[0].opening()), Err(Error::Admission));
+        assert_eq!(open_admitted_order([7, 9], 0, &m[0], cand.public.notes[0], &keys[1].opening()), Err(Error::Admission));
+        assert_eq!(open_admitted_order([7, 9], 0, &m[0], cand.public.notes[0] ^ 2, &keys[0].opening()).unwrap().1, 3);
+        assert_eq!(open_admitted_order([7, 9], 0, &m[0], cand.public.notes[0] ^ (1 << 20), &keys[0].opening()), Err(Error::Certificate));
         let mut proof = prove(&m, &cand, &mut rng).unwrap();
         verify([7, 9], &m, &cand.public, &proof).unwrap();
         let mut alt = cand.public.clone();
