@@ -159,26 +159,26 @@ fn blake3_pair_matches_full_blake3_and_pool_circuit_satisfies_both_dirs() {
         };
         let pw = PoolWitness { nk, merkle_sibs: sibs, merkle_dirs: dirs };
         let sys = ZkPasskeySystem::new_pool(&stmt, depth).expect("new_pool");
-        let w = sys.vole().witness_pool(&stmt, &pool_stmt, &assertion, &pw).expect("witness_pool");
-        assert!(sys.vole().holds_pool(&stmt, &pool_stmt, &w), "honest witness must hold at D={depth}");
+        let w = sys.binary_half().witness_pool(&stmt, &pool_stmt, &assertion, &pw).expect("witness_pool");
+        assert!(sys.binary_half().holds_pool(&stmt, &pool_stmt, &w), "honest witness must hold at D={depth}");
 
         // Wrong nk -> fails.
         let mut bad_nk = pw.clone();
         bad_nk.nk[0] ^= 1;
-        let w_bad_nk = sys.vole().witness_pool(&stmt, &pool_stmt, &assertion, &bad_nk).unwrap();
-        assert!(!sys.vole().holds_pool(&stmt, &pool_stmt, &w_bad_nk));
+        let w_bad_nk = sys.binary_half().witness_pool(&stmt, &pool_stmt, &assertion, &bad_nk).unwrap();
+        assert!(!sys.binary_half().holds_pool(&stmt, &pool_stmt, &w_bad_nk));
 
         // Wrong sibling -> fails.
         let mut bad_sib = pw.clone();
         bad_sib.merkle_sibs[depth / 2][7] ^= 1;
-        let w_bad_sib = sys.vole().witness_pool(&stmt, &pool_stmt, &assertion, &bad_sib).unwrap();
-        assert!(!sys.vole().holds_pool(&stmt, &pool_stmt, &w_bad_sib));
+        let w_bad_sib = sys.binary_half().witness_pool(&stmt, &pool_stmt, &assertion, &bad_sib).unwrap();
+        assert!(!sys.binary_half().holds_pool(&stmt, &pool_stmt, &w_bad_sib));
 
         // Flipped direction bit -> fails.
         let mut bad_dir = pw.clone();
         bad_dir.merkle_dirs[0] = !bad_dir.merkle_dirs[0];
-        let w_bad_dir = sys.vole().witness_pool(&stmt, &pool_stmt, &assertion, &bad_dir).unwrap();
-        assert!(!sys.vole().holds_pool(&stmt, &pool_stmt, &w_bad_dir));
+        let w_bad_dir = sys.binary_half().witness_pool(&stmt, &pool_stmt, &assertion, &bad_dir).unwrap();
+        assert!(!sys.binary_half().holds_pool(&stmt, &pool_stmt, &w_bad_dir));
     }
 }
 
@@ -311,13 +311,13 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
         let mut wrong_nk_pw = pw.clone();
         wrong_nk_pw.nk[5] ^= 1;
         assert!(
-            sys.prove_pool_spine(&stmt_1, &pool_stmt, &assertion_1, &wrong_nk_pw, [0x99; 32]).is_err(),
+            sys.prove_pool_spine_everyday80(&stmt_1, &pool_stmt, &assertion_1, &wrong_nk_pw, [0x99; 32]).is_err(),
             "wrong nk must be rejected"
         );
         let mut wrong_sib_pw = pw.clone();
         wrong_sib_pw.merkle_sibs[0][0] ^= 1;
         assert!(
-            sys.prove_pool_spine(&stmt_1, &pool_stmt, &assertion_1, &wrong_sib_pw, [0x99; 32]).is_err(),
+            sys.prove_pool_spine_everyday80(&stmt_1, &pool_stmt, &assertion_1, &wrong_sib_pw, [0x99; 32]).is_err(),
             "wrong Merkle sibling must be rejected"
         );
     }
@@ -477,11 +477,11 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
     };
     let t0 = Instant::now();
     let p_chrome = sys_chrome
-        .prove_pool_spine(&stmt_chrome, &pool_stmt_c, &a_chrome, &pw, [0x77; 32])
+        .prove_pool_spine_everyday80(&stmt_chrome, &pool_stmt_c, &a_chrome, &pw, [0x77; 32])
         .expect("prove chrome D=20");
     let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
-    sys_chrome.verify_pool_spine(&stmt_chrome, &pool_stmt_c, &p_chrome).expect("verify chrome D=20");
+    sys_chrome.verify_pool_spine_everyday80(&stmt_chrome, &pool_stmt_c, &p_chrome).expect("verify chrome D=20");
     let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
     let sz_c = p_chrome.size_breakdown();
     eprintln!(
@@ -498,7 +498,7 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
 }
 
 #[test]
-fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_panic() {
+fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_mode_confusion() {
     let key = TestKey::from_u256(U256([0xA1A2, 0xB1B2, 0xC1C2, 0xD1D2]));
     let prf = [0x44u8; 32];
     let pool_a = [0x11u8; 32];
@@ -602,16 +602,16 @@ fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_p
     };
     let sys_d_minus_1 = ZkPasskeySystem::new_pool(&stmt, depth - 1).expect("new_pool D-1");
     let w_forged = sys_d_minus_1
-        .vole()
+        .binary_half()
         .witness_pool(&stmt, &forged_stmt, &assertion, &forged_pw)
         .expect("witness_pool");
     assert!(
-        !sys_d_minus_1.vole().holds_pool(&stmt, &forged_stmt, &w_forged),
+        !sys_d_minus_1.binary_half().holds_pool(&stmt, &forged_stmt, &w_forged),
         "D-1 internal-node-as-leaf forgery MUST fail in-circuit"
     );
     assert!(
         sys_d_minus_1
-            .prove_pool_spine(&stmt, &forged_stmt, &assertion, &forged_pw, [0x11; 32])
+            .prove_pool_spine_everyday80(&stmt, &forged_stmt, &assertion, &forged_pw, [0x11; 32])
             .is_err(),
         "proving D-1 internal-node-as-leaf forgery MUST be rejected"
     );
@@ -643,12 +643,10 @@ fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_p
         "verify MUST reject depth D-1 bundle when expected_depth is D"
     );
 
-    // (c) Calling VOLEitH `prove` / `try_instance` on a pool system returns `Err`, never panics (A-P2-2)!
-    assert!(sys_d_minus_1.vole().try_instance(&stmt).is_err());
+    // (c) Pinned-key entry points on a pool system return `Err`, never panic (A-P2-2).
+    assert!(sys_d_minus_1.binary_half().try_instance(&stmt).is_err());
     assert!(
-        sys_d_minus_1
-            .prove(&stmt, &assertion, &panzk_voleith::Params::everyday_80(), [0x22; 32])
-            .is_err(),
-        "ZkPasskeySystem::prove on pool system must return Err instead of panicking"
+        sys_d_minus_1.prove_spine(&stmt, &assertion, [0x22; 32]).is_err(),
+        "ZkPasskeySystem::prove_spine on a pool system must return Err instead of panicking"
     );
 }
