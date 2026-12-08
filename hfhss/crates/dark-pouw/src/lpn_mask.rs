@@ -714,7 +714,9 @@ impl LpnSettleKey {
         &self.w_digest
     }
 
-    pub(crate) fn registered_weight_root(&self) -> Option<Digest> {
+    /// The `PTQ1_0` weight-registry root this key settles against (`None` if the weight is not `PTQ1_0`-encodable),
+    /// committed once and cached, so a settlement caller can check it against a pinned registry.
+    pub fn registered_weight_root(&self) -> Option<Digest> {
         *self.registered_root.get_or_init(|| {
             let w = crate::vulkan_miner::Ptq1Weight::from_int_weight(&self.weight.w, self.k, self.n).ok()?;
             Some(crate::weight_binding::Ptq1WeightTree::try_commit(&w).ok()?.record.root)

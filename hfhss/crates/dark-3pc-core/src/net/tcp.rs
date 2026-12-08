@@ -8,11 +8,11 @@
 //! # Link handshake
 //!
 //! For each link the higher seat (initiator `a`) connects to the lower one (responder `b`; custodians connect to the
-//! client and miner as initiators). With `D = "dark-3pc-core/tcp-mesh/v1"`, `sid` the session id and `R` the roster
+//! client and miner as initiators). With `D = "dark-3pc-core/tcp-mesh/v2"`, `sid` the session id and `R` the roster
 //! digest:
 //!
 //! ```text
-//! M1  a -> b : "H1" || sid || R || a || b || eA || nA || ek_A
+//! M1  a -> b : body = "H2" || sid || R || a || b || eA || nA || ek_A ;  body || Sig_a(D || "hello" || h1)
 //! M2  b -> a : eB || nB || ct_kem || Sig_b(D || "resp" || th)
 //! M3  a -> b : Sig_a(D || "init" || th)
 //! keys       : TurboSHAKE256(D || "keys/pq-hybrid-v1" || x25519_ss || mlkem768_ss || th)[0..64]
@@ -20,13 +20,32 @@
 //! ```
 //!
 //! `eA`/`eB` are fresh X25519 ephemerals, `ek_A` is a fresh ML-KEM-768 encapsulation key, and `ct_kem` encapsulates
-//! `mlkem768_ss` to it. `th = TurboSHAKE256(D || "th" || M1 || eB || nB || ct_kem)` binds every handshake value.
-//! `Sig_s` is the pair (Ed25519, ML-DSA-44 with context `D`) under seat `s`'s pinned keys. Both signatures cover
-//! `th`, so a recorded handshake cannot be replayed into another link, seat, session or roster. The all-zero X25519
-//! result and non-canonical ML-KEM keys are refused; decapsulation keeps FIPS 203 implicit rejection. Both shared
-//! secrets, the decapsulation key and the derived key material are zeroized. `M4` tells the initiator that its own
-//! identity was accepted, so a refused initiator fails at setup rather than at its first read. Handshake frames are
-//! at most [`HS_MAX`] bytes; handshake bytes are not counted in [`Link::sent`] / [`Link::recv`].
+//! `mlkem768_ss` to it. `h1 = TurboSHAKE256(D || "h1" || body)` and `th = TurboSHAKE256(D || "th" || M1 || eB || nB ||
+//! ct_kem)` with `M1` including its signature, so `th` binds every handshake value. `Sig_s` is the pair (Ed25519,
+//! ML-DSA-44 with context `D`) under seat `s`'s pinned keys; the three labels `hello`, `resp`, `init` keep the roles
+//! apart.
+//!
+//! The initiator signs first: the responder verifies `Sig_a` on `M1` against the pinned seat before it encapsulates
+//! or signs anything, so a stranger who learns `sid` (it travels in clear) cannot make a responder spend an ML-DSA-44
+//! signature. A replayed `M1` from a real initiator passes that check, which is why the responder still requires
+//! `M3`: `th` covers the responder's fresh `eB`, `nB` and `ct_kem`, so only the holder of `a`'s long-term keys can
+//! sign it, and only the holder of `eA`'s and `ek_A`'s secrets could use the resulting keys. A replayed `M1` is
+//! additionally refused before signing when the same accept loop has already verified it once.
+//!
+//! The all-zero X25519 result and non-canonical ML-KEM keys are refused; decapsulation keeps FIPS 203 implicit
+//! rejection. Both shared secrets, the decapsulation key and the derived key material are zeroized. `M4` tells the
+//! initiator that its own identity was accepted, so a refused initiator fails at setup rather than at its first
+//! read. Handshake frames are at most [`HS_MAX`] bytes; handshake bytes are not counted in [`Link::sent`] /
+//! [`Link::recv`].
+//!
+//! # Setup deadlines and strangers
+//!
+//! Every handshake read and write gets only the time left before an absolute deadline, recomputed per syscall, so
+//! a peer dribbling one byte at a time cannot stretch it. A listener runs its handshakes concurrently (at most
+//! [`MAX_PENDING_HANDSHAKES`] at once), each capped at [`HANDSHAKE_BUDGET`] and at the setup deadline. A connection
+//! whose handshake fails, times out or claims a seat that is already filled is dropped alone; the listener keeps
+//! accepting until every wanted seat holds an authenticated link or the setup deadline passes. Handshakes still in
+//! flight when setup ends are shut down.
 //!
 //! # Frames
 //!
@@ -35,8 +54,9 @@
 //! the 96-bit nonce `seq (u64 LE) || 0^32`, `seq` counting frames from zero. A dropped, replayed, reordered, truncated
 //! or modified frame fails authentication; the receiving half is then dead and the session aborts with
 //! [`WireError::Transport`](super::WireError::Transport). The body is read incrementally, so an unauthenticated
-//! sender cannot make the receiver allocate more than it actually sends. Reads and writes carry a timeout, so a dead
-//! peer ends the session instead of hanging it.
+//! sender cannot make the receiver allocate more than it actually sends. Each frame has an absolute deadline of
+//! [`TcpEndpoint::io_timeout`] plus `len` at [`MIN_FRAME_RATE`] bytes per second, so a dead or dribbling peer ends
+//! the session instead of hanging it.
 
 use super::{urandom32, FrameRead, FrameWrite, Link, Mesh, MAX_FRAME};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
@@ -46,13 +66,14 @@ use dark_nonlin::turboshake::turboshake256;
 use dsig_realcrypto::mlkem768::{self, MlKem768DecapsKey};
 use ed25519_dalek::Signer as _;
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, MlDsa44};
+use std::collections::HashSet;
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-pub const DOMAIN: &[u8] = b"dark-3pc-core/tcp-mesh/v1";
+pub const DOMAIN: &[u8] = b"dark-3pc-core/tcp-mesh/v2";
 /// Custodian seats are `0..3`.
 pub const CUSTODIANS: usize = 3;
 pub const CLIENT_SEAT: usize = 3;
@@ -69,8 +90,15 @@ pub const HYBRID_SIG_BYTES: usize = ED25519_SIG_BYTES + MLDSA44_SIG_BYTES;
 pub const MLKEM768_EK_BYTES: usize = mlkem768::EK_BYTES;
 pub const MLKEM768_CT_BYTES: usize = mlkem768::CT_BYTES;
 pub const TAG_BYTES: usize = 16;
+/// Longest a listener spends on one inbound handshake, whatever is left of the setup deadline.
+pub const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
+/// Inbound handshakes a listener runs at once; further connections wait in the kernel backlog.
+pub const MAX_PENDING_HANDSHAKES: usize = 16;
+/// Throughput floor for session frames: a frame of `len` bytes gets `io_timeout + len / MIN_FRAME_RATE` seconds.
+pub const MIN_FRAME_RATE: u64 = 1 << 20;
 const M1_FIXED_BYTES: usize = 2 + 32 + 32 + 1 + 1 + 32 + 32;
-const M1_BYTES: usize = M1_FIXED_BYTES + MLKEM768_EK_BYTES;
+const M1_BODY_BYTES: usize = M1_FIXED_BYTES + MLKEM768_EK_BYTES;
+const M1_BYTES: usize = M1_BODY_BYTES + HYBRID_SIG_BYTES;
 const M2_BYTES: usize = 64 + MLKEM768_CT_BYTES + HYBRID_SIG_BYTES;
 const CONFIRM: &[u8] = b"confirm";
 
@@ -104,12 +132,20 @@ pub struct SeatPublic {
 pub struct SeatSecret {
     ed: ed25519_dalek::SigningKey,
     mldsa: ExpandedSigningKey<MlDsa44>,
+    /// Hybrid signatures produced so far.
+    #[cfg(test)]
+    signs: std::sync::atomic::AtomicUsize,
 }
 
 impl SeatSecret {
     pub fn from_seeds(ed_seed: &[u8; 32], mldsa_seed: &[u8; 32]) -> Self {
         let seed = ml_dsa::Seed::from(*mldsa_seed);
-        Self { ed: ed25519_dalek::SigningKey::from_bytes(ed_seed), mldsa: ExpandedSigningKey::from_seed(&seed) }
+        Self {
+            ed: ed25519_dalek::SigningKey::from_bytes(ed_seed),
+            mldsa: ExpandedSigningKey::from_seed(&seed),
+            #[cfg(test)]
+            signs: Default::default(),
+        }
     }
 
     /// Fresh keys from `/dev/urandom`.
@@ -130,6 +166,8 @@ impl SeatSecret {
     }
 
     fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        #[cfg(test)]
+        self.signs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut out = self.ed.sign(msg).to_bytes().to_vec();
         let sig = self.mldsa.sign_deterministic(msg, DOMAIN).expect("ML-DSA context within 255 bytes");
         out.extend_from_slice(&sig.encode());
@@ -245,9 +283,11 @@ pub struct TcpEndpoint {
     pub session_id: [u8; 32],
     pub roster: Arc<Roster>,
     pub secret: Arc<SeatSecret>,
-    /// Read and write timeout of every established link (a peer silent this long ends the session).
+    /// Per-frame deadline of every established link: a frame of `len` bytes must be fully read or written within
+    /// `io_timeout + len / MIN_FRAME_RATE` seconds of starting, so a silent or dribbling peer ends the session.
     pub io_timeout: Duration,
-    /// Deadline for connecting to, accepting and handshaking with every peer of the mesh.
+    /// Absolute deadline for connecting to, accepting and handshaking with every peer of the mesh; one inbound
+    /// handshake additionally gets at most [`HANDSHAKE_BUDGET`].
     pub setup_timeout: Duration,
 }
 
@@ -255,22 +295,73 @@ pub struct TcpEndpoint {
 // Handshake
 // ------------------------------------------------------------------------------------------------------
 
-fn hs_send(s: &mut TcpStream, b: &[u8]) -> std::io::Result<()> {
+/// Time left before `deadline`, or `TimedOut` once it has passed.
+fn left(deadline: Instant) -> std::io::Result<Duration> {
+    let d = deadline.saturating_duration_since(Instant::now());
+    if d.is_zero() {
+        return Err(err(ErrorKind::TimedOut, "deadline passed"));
+    }
+    Ok(d)
+}
+
+/// `start + span`, with `span` clamped so an absurd timeout cannot overflow `Instant`.
+fn after(start: Instant, span: Duration) -> Instant {
+    start + span.min(Duration::from_secs(1 << 30))
+}
+
+/// Some platforms report an expired socket timeout as `WouldBlock`.
+fn timed_out(e: Error) -> Error {
+    if e.kind() == ErrorKind::WouldBlock {
+        err(ErrorKind::TimedOut, "socket timeout")
+    } else {
+        e
+    }
+}
+
+/// A socket whose every read and write syscall gets only the time left before one absolute `deadline`, so a peer
+/// moving one byte per syscall cannot extend the operation past it.
+struct Timed<'a> {
+    s: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.s.set_read_timeout(Some(left(self.deadline)?))?;
+        let mut s = self.s;
+        s.read(buf).map_err(timed_out)
+    }
+}
+
+impl Write for Timed<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.s.set_write_timeout(Some(left(self.deadline)?))?;
+        let mut s = self.s;
+        s.write(buf).map_err(timed_out)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hs_send(s: &TcpStream, deadline: Instant, b: &[u8]) -> std::io::Result<()> {
     debug_assert!(b.len() <= HS_MAX);
     let mut f = (b.len() as u64).to_le_bytes().to_vec();
     f.extend_from_slice(b);
-    s.write_all(&f)
+    Timed { s, deadline }.write_all(&f)
 }
 
-fn hs_recv(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+fn hs_recv(s: &TcpStream, deadline: Instant) -> std::io::Result<Vec<u8>> {
+    let mut t = Timed { s, deadline };
     let mut l = [0u8; 8];
-    s.read_exact(&mut l)?;
+    t.read_exact(&mut l)?;
     let n = u64::from_le_bytes(l);
     if n > HS_MAX as u64 {
         return Err(err(ErrorKind::InvalidData, "oversized handshake frame"));
     }
     let mut b = vec![0u8; n as usize];
-    s.read_exact(&mut b)?;
+    t.read_exact(&mut b)?;
     Ok(b)
 }
 
@@ -324,31 +415,34 @@ fn transcript(m1: &[u8], e_b: &[u8], n_b: &[u8], ct_kem: &[u8]) -> [u8; 32] {
     th
 }
 
+/// `h1`, the digest of the unsigned part of `M1` that the initiator's hello signature covers.
+fn hello_hash(body: &[u8]) -> [u8; 32] {
+    let mut h1 = [0u8; 32];
+    ts(&[DOMAIN, b"h1", body], &mut h1);
+    h1
+}
+
 fn signed(role: &[u8], th: &[u8; 32]) -> Vec<u8> {
     [DOMAIN, role, th].concat()
 }
 
-fn configure(s: &TcpStream, t: Duration) -> std::io::Result<()> {
-    s.set_nodelay(true)?;
-    s.set_read_timeout(Some(t))?;
-    s.set_write_timeout(Some(t))
-}
-
 /// Run the initiator side as `ep.seat` towards responder seat `b`, returning the authenticated link.
-fn initiate(ep: &TcpEndpoint, mut s: TcpStream, b: usize) -> std::io::Result<Link> {
-    configure(&s, ep.setup_timeout)?;
+fn initiate(ep: &TcpEndpoint, s: TcpStream, b: usize, deadline: Instant) -> std::io::Result<Link> {
+    s.set_nodelay(true)?;
     let eph = Ephemeral::new();
     let kem_dk = MlKem768DecapsKey::generate();
     let mut m1 = Vec::with_capacity(M1_BYTES);
-    m1.extend_from_slice(b"H1");
+    m1.extend_from_slice(b"H2");
     m1.extend_from_slice(&ep.session_id);
     m1.extend_from_slice(&ep.roster.digest);
     m1.extend_from_slice(&[ep.seat as u8, b as u8]);
     m1.extend_from_slice(&eph.pk);
     m1.extend_from_slice(&eph.nonce);
     m1.extend_from_slice(kem_dk.encapsulation_key());
-    hs_send(&mut s, &m1)?;
-    let m2 = hs_recv(&mut s)?;
+    let h1 = hello_hash(&m1);
+    m1.extend_from_slice(&ep.secret.sign(&signed(b"hello", &h1)));
+    hs_send(&s, deadline, &m1)?;
+    let m2 = hs_recv(&s, deadline)?;
     if m2.len() != M2_BYTES {
         return Err(err(ErrorKind::InvalidData, "malformed handshake response"));
     }
@@ -359,7 +453,7 @@ fn initiate(ep: &TcpEndpoint, mut s: TcpStream, b: usize) -> std::io::Result<Lin
     if !ep.roster.verify(b, &signed(b"resp", &th), &m2[ct_end..]) {
         return Err(err(ErrorKind::PermissionDenied, "responder identity signature rejected"));
     }
-    hs_send(&mut s, &ep.secret.sign(&signed(b"init", &th)))?;
+    hs_send(&s, deadline, &ep.secret.sign(&signed(b"init", &th)))?;
     let mlkem768_ss = Zeroizing::new(
         kem_dk
             .decapsulate(ct_kem.try_into().unwrap())
@@ -367,26 +461,73 @@ fn initiate(ep: &TcpEndpoint, mut s: TcpStream, b: usize) -> std::io::Result<Lin
     );
     drop(kem_dk);
     let (k_ab, k_ba) = eph.keys(e_b.try_into().unwrap(), *mlkem768_ss, &th)?;
-    finish(s, k_ab, k_ba, ep.io_timeout, false)
+    finish(s, k_ab, k_ba, ep.io_timeout, deadline, false)
 }
 
-/// Run the responder side as `ep.seat`; `accept_seat` decides which initiator seats may connect. Returns the
-/// initiator's seat and the authenticated link.
-fn respond(ep: &TcpEndpoint, mut s: TcpStream, accept_seat: impl Fn(usize) -> bool) -> std::io::Result<(usize, Link)> {
-    configure(&s, ep.setup_timeout)?;
-    let m1 = hs_recv(&mut s)?;
-    if m1.len() != M1_BYTES || &m1[..2] != b"H1" {
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The inbound seats one accept loop still waits for, shared by its concurrent handshakes.
+struct Seats {
+    /// `open[a]`: initiator seat `a` may still claim a link.
+    open: Mutex<[bool; SEATS]>,
+    /// `h1` of every hello whose signature verified in this accept loop.
+    hellos: Mutex<HashSet<[u8; 32]>>,
+}
+
+impl Seats {
+    fn new(want: impl Fn(usize) -> bool) -> Self {
+        Self { open: Mutex::new(std::array::from_fn(want)), hellos: Mutex::default() }
+    }
+
+    fn is_open(&self, a: usize) -> bool {
+        lock(&self.open)[a]
+    }
+
+    /// Close seat `a` for this handshake; false if another handshake already holds it.
+    fn claim(&self, a: usize) -> bool {
+        std::mem::replace(&mut lock(&self.open)[a], false)
+    }
+
+    fn reopen(&self, a: usize) {
+        lock(&self.open)[a] = true;
+    }
+
+    /// Record a verified hello; false if this exact hello was verified before.
+    fn first_hello(&self, h1: [u8; 32]) -> bool {
+        lock(&self.hellos).insert(h1)
+    }
+}
+
+/// Run the responder side as `ep.seat` for one inbound connection, admitting only an initiator whose seat is open
+/// in `seats`, with every read and write done by `deadline`. Returns the initiator's seat and the authenticated link.
+fn respond(ep: &TcpEndpoint, s: TcpStream, seats: &Seats, deadline: Instant) -> std::io::Result<(usize, Link)> {
+    s.set_nodelay(true)?;
+    let m1 = hs_recv(&s, deadline)?;
+    if m1.len() != M1_BYTES || &m1[..2] != b"H2" {
         return Err(err(ErrorKind::InvalidData, "malformed handshake hello"));
     }
     if m1[2..34] != ep.session_id || m1[34..66] != ep.roster.digest {
         return Err(err(ErrorKind::PermissionDenied, "handshake for another session or roster"));
     }
     let (a, b) = (m1[66] as usize, m1[67] as usize);
-    if b != ep.seat || a == b || a >= SEATS || ep.roster.seat(a).is_none() || !accept_seat(a) {
+    if b != ep.seat || a == b || a >= SEATS || ep.roster.seat(a).is_none() || !seats.is_open(a) {
         return Err(err(ErrorKind::PermissionDenied, "unexpected handshake seats"));
     }
-    let e_a: [u8; 32] = m1[68..100].try_into().unwrap();
-    let ek_a: [u8; MLKEM768_EK_BYTES] = m1[M1_FIXED_BYTES..].try_into().unwrap();
+    let (body, sig_a) = m1.split_at(M1_BODY_BYTES);
+    let h1 = hello_hash(body);
+    // Encapsulation and the responder's own signature run only for a hello signed by seat `a`'s pinned keys.
+    if !ep.roster.verify(a, &signed(b"hello", &h1), sig_a) {
+        return Err(err(ErrorKind::PermissionDenied, "initiator hello signature rejected"));
+    }
+    // A recorded hello still verifies; refusing a repeat here keeps it from buying a second responder signature.
+    // A first-seen replay gets M2 but cannot produce M3 over the fresh `th`, nor derive the keys.
+    if !seats.first_hello(h1) {
+        return Err(err(ErrorKind::PermissionDenied, "replayed handshake hello"));
+    }
+    let e_a: [u8; 32] = body[68..100].try_into().unwrap();
+    let ek_a: [u8; MLKEM768_EK_BYTES] = body[M1_FIXED_BYTES..].try_into().unwrap();
     mlkem768::validate_ek(&ek_a).map_err(|_| err(ErrorKind::InvalidData, "invalid ML-KEM-768 encapsulation key"))?;
     let (ct_kem, ss_kem) = mlkem768::encapsulate(&ek_a)
         .map_err(|_| err(ErrorKind::InvalidData, "ML-KEM-768 encapsulation failed"))?;
@@ -398,27 +539,45 @@ fn respond(ep: &TcpEndpoint, mut s: TcpStream, accept_seat: impl Fn(usize) -> bo
     m2.extend_from_slice(&eph.nonce);
     m2.extend_from_slice(&ct_kem);
     m2.extend_from_slice(&ep.secret.sign(&signed(b"resp", &th)));
-    hs_send(&mut s, &m2)?;
-    let m3 = hs_recv(&mut s)?;
+    hs_send(&s, deadline, &m2)?;
+    let m3 = hs_recv(&s, deadline)?;
     if !ep.roster.verify(a, &signed(b"init", &th), &m3) {
         return Err(err(ErrorKind::PermissionDenied, "initiator identity signature rejected"));
     }
     let (k_ab, k_ba) = eph.keys(&e_a, *mlkem768_ss, &th)?;
-    Ok((a, finish(s, k_ba, k_ab, ep.io_timeout, true)?))
+    // Only an initiator that produced M3 can claim, so two claims for one seat mean the seat's own keys connected
+    // twice; the second is refused before M4, so its initiator fails setup instead of holding a dead link.
+    if !seats.claim(a) {
+        return Err(err(ErrorKind::PermissionDenied, "seat already holds a link"));
+    }
+    match finish(s, k_ba, k_ab, ep.io_timeout, deadline, true) {
+        Ok(link) => Ok((a, link)),
+        Err(e) => {
+            seats.reopen(a);
+            Err(e)
+        }
+    }
 }
 
-/// Build the frame halves and run `M4`: the responder sends the confirmation, the initiator requires it.
-fn finish(s: TcpStream, mut k_send: [u8; 32], mut k_recv: [u8; 32], io_timeout: Duration, responder: bool) -> std::io::Result<Link> {
-    let mut w = AeadWriter { s: s.try_clone()?, aead: ChaCha20Poly1305::new(Key::from_slice(&k_send)), seq: 0, dead: false };
-    let mut r = AeadReader { s, aead: ChaCha20Poly1305::new(Key::from_slice(&k_recv)), seq: 0, dead: false };
+/// Build the frame halves and run `M4` by `hs_deadline`: the responder sends the confirmation, the initiator
+/// requires it.
+fn finish(
+    s: TcpStream,
+    mut k_send: [u8; 32],
+    mut k_recv: [u8; 32],
+    io_timeout: Duration,
+    hs_deadline: Instant,
+    responder: bool,
+) -> std::io::Result<Link> {
+    let mut w = AeadWriter { s: s.try_clone()?, aead: ChaCha20Poly1305::new(Key::from_slice(&k_send)), seq: 0, dead: false, io_timeout };
+    let mut r = AeadReader { s, aead: ChaCha20Poly1305::new(Key::from_slice(&k_recv)), seq: 0, dead: false, io_timeout };
     k_send.zeroize();
     k_recv.zeroize();
     if responder {
-        w.write_frame(CONFIRM)?;
-    } else if r.read_frame()? != CONFIRM {
+        w.write_by(CONFIRM, Some(hs_deadline))?;
+    } else if r.read_by(Some(hs_deadline))? != CONFIRM {
         return Err(err(ErrorKind::InvalidData, "bad key confirmation"));
     }
-    configure(&r.s, io_timeout)?;
     Ok(Link::from_halves(Box::new(w), Box::new(r), true))
 }
 
@@ -432,21 +591,31 @@ fn nonce(seq: u64) -> Nonce {
     *Nonce::from_slice(&n)
 }
 
+/// Deadline of a frame of `len` bytes started at `start`: `io_timeout` plus `len` at [`MIN_FRAME_RATE`], never past
+/// `cap`.
+fn frame_deadline(start: Instant, io_timeout: Duration, len: usize, cap: Option<Instant>) -> Instant {
+    let allowance = Duration::from_micros((len as u64).saturating_mul(1_000_000) / MIN_FRAME_RATE);
+    let d = after(start, io_timeout.saturating_add(allowance));
+    cap.map_or(d, |c| d.min(c))
+}
+
 struct AeadWriter {
     s: TcpStream,
     aead: ChaCha20Poly1305,
     seq: u64,
     dead: bool,
+    io_timeout: Duration,
 }
 
 impl AeadWriter {
-    fn write_inner(&mut self, payload: &[u8]) -> std::io::Result<()> {
+    fn write_inner(&mut self, payload: &[u8], cap: Option<Instant>) -> std::io::Result<()> {
         if payload.len() > MAX_FRAME {
             return Err(err(ErrorKind::InvalidInput, "oversized frame"));
         }
         if self.seq == u64::MAX {
             return Err(err(ErrorKind::Other, "frame sequence exhausted"));
         }
+        let deadline = frame_deadline(Instant::now(), self.io_timeout, payload.len(), cap);
         let hdr = (payload.len() as u64).to_le_bytes();
         let mut f = Vec::with_capacity(8 + payload.len() + TAG_BYTES);
         f.extend_from_slice(&hdr);
@@ -456,18 +625,16 @@ impl AeadWriter {
             .encrypt_in_place_detached(&nonce(self.seq), &hdr, &mut f[8..])
             .map_err(|_| err(ErrorKind::Other, "frame encryption failed"))?;
         f.extend_from_slice(&tag);
-        self.s.write_all(&f)?;
+        Timed { s: &self.s, deadline }.write_all(&f)?;
         self.seq += 1;
         Ok(())
     }
-}
 
-impl FrameWrite for AeadWriter {
-    fn write_frame(&mut self, payload: &[u8]) -> std::io::Result<()> {
+    fn write_by(&mut self, payload: &[u8], cap: Option<Instant>) -> std::io::Result<()> {
         if self.dead {
             return Err(err(ErrorKind::BrokenPipe, "link closed after an earlier failure"));
         }
-        let r = self.write_inner(payload);
+        let r = self.write_inner(payload, cap);
         if r.is_err() {
             self.dead = true;
             let _ = self.s.shutdown(Shutdown::Both);
@@ -476,25 +643,34 @@ impl FrameWrite for AeadWriter {
     }
 }
 
+impl FrameWrite for AeadWriter {
+    fn write_frame(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        self.write_by(payload, None)
+    }
+}
+
 struct AeadReader {
     s: TcpStream,
     aead: ChaCha20Poly1305,
     seq: u64,
     dead: bool,
+    io_timeout: Duration,
 }
 
 impl AeadReader {
-    fn read_inner(&mut self) -> std::io::Result<Vec<u8>> {
+    fn read_inner(&mut self, cap: Option<Instant>) -> std::io::Result<Vec<u8>> {
+        let start = Instant::now();
         let mut hdr = [0u8; 8];
-        self.s.read_exact(&mut hdr)?;
+        Timed { s: &self.s, deadline: frame_deadline(start, self.io_timeout, 0, cap) }.read_exact(&mut hdr)?;
         let len = u64::from_le_bytes(hdr);
         if len > MAX_FRAME as u64 {
             return Err(err(ErrorKind::InvalidData, "oversized frame"));
         }
         let total = len as usize + TAG_BYTES;
+        let deadline = frame_deadline(start, self.io_timeout, len as usize, cap);
         // grows with the bytes actually received, never ahead of them by more than 1 MiB
         let mut buf = Vec::with_capacity(total.min(1 << 20));
-        (&mut self.s).take(total as u64).read_to_end(&mut buf)?;
+        Timed { s: &self.s, deadline }.take(total as u64).read_to_end(&mut buf)?;
         if buf.len() != total {
             return Err(err(ErrorKind::UnexpectedEof, "truncated frame"));
         }
@@ -506,14 +682,12 @@ impl AeadReader {
         self.seq += 1;
         Ok(buf)
     }
-}
 
-impl FrameRead for AeadReader {
-    fn read_frame(&mut self) -> std::io::Result<Vec<u8>> {
+    fn read_by(&mut self, cap: Option<Instant>) -> std::io::Result<Vec<u8>> {
         if self.dead {
             return Err(err(ErrorKind::BrokenPipe, "link closed after an earlier failure"));
         }
-        let r = self.read_inner();
+        let r = self.read_inner(cap);
         if r.is_err() {
             self.dead = true;
             let _ = self.s.shutdown(Shutdown::Both);
@@ -522,9 +696,18 @@ impl FrameRead for AeadReader {
     }
 }
 
+impl FrameRead for AeadReader {
+    fn read_frame(&mut self) -> std::io::Result<Vec<u8>> {
+        self.read_by(None)
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------
 // Mesh setup
 // ------------------------------------------------------------------------------------------------------
+
+/// How long the accept loop sleeps between listener polls when nothing is pending.
+const ACCEPT_POLL: Duration = Duration::from_millis(2);
 
 fn connect_until(addr: SocketAddr, deadline: Instant) -> std::io::Result<TcpStream> {
     loop {
@@ -539,31 +722,75 @@ fn connect_until(addr: SocketAddr, deadline: Instant) -> std::io::Result<TcpStre
     }
 }
 
-fn accept_until(l: &TcpListener, deadline: Instant) -> std::io::Result<TcpStream> {
+/// One handshake's outcome, tagged with the accept loop's connection number.
+type Inbound = (u64, std::io::Result<(usize, Link)>);
+
+/// Accept on `l` until every seat `want` admits holds an authenticated link, or fail with `TimedOut` at `deadline`.
+///
+/// Handshakes run concurrently, at most [`MAX_PENDING_HANDSHAKES`] at a time, each by
+/// `min(deadline, accepted + HANDSHAKE_BUDGET)`. A failed handshake costs only its own connection. Handshakes still in
+/// flight when the loop ends are shut down, so a stalled stranger does not hold up the return.
+fn accept_seats(ep: &TcpEndpoint, l: &TcpListener, deadline: Instant, want: impl Fn(usize) -> bool) -> std::io::Result<[Option<Link>; SEATS]> {
+    let need = (0..SEATS).filter(|&a| want(a)).count();
+    let seats = Seats::new(want);
     l.set_nonblocking(true)?;
-    let r = loop {
-        match l.accept() {
-            Ok((s, _)) => break Ok(s),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    break Err(err(ErrorKind::TimedOut, "mesh setup deadline passed while accepting"));
-                }
-                std::thread::sleep(Duration::from_millis(2));
+    let out = std::thread::scope(|sc| {
+        let (tx, rx) = mpsc::channel::<Inbound>();
+        let mut links: [Option<Link>; SEATS] = std::array::from_fn(|_| None);
+        let mut got = 0usize;
+        let mut inflight: Vec<(u64, TcpStream)> = Vec::new();
+        let mut next = 0u64;
+        let r = loop {
+            if got == need {
+                break Ok(());
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => break Err(e),
+            let now = Instant::now();
+            if now >= deadline {
+                break Err(err(ErrorKind::TimedOut, "mesh setup deadline passed while accepting"));
+            }
+            if inflight.len() < MAX_PENDING_HANDSHAKES {
+                match l.accept() {
+                    Ok((s, _)) => {
+                        // a socket that cannot be prepared is dropped alone
+                        let Ok(handle) = s.set_nonblocking(false).and_then(|()| s.try_clone()) else { continue };
+                        let (id, tx, seats) = (next, tx.clone(), &seats);
+                        next += 1;
+                        inflight.push((id, handle));
+                        let hs_deadline = deadline.min(after(now, HANDSHAKE_BUDGET));
+                        sc.spawn(move || {
+                            let _ = tx.send((id, respond(ep, s, seats, hs_deadline)));
+                        });
+                        continue;
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset) => {}
+                    Err(e) => break Err(e),
+                }
+            }
+            if let Ok((id, res)) = rx.recv_timeout(ACCEPT_POLL.min(deadline.saturating_duration_since(now))) {
+                inflight.retain(|(i, _)| *i != id);
+                if let Ok((a, link)) = res {
+                    links[a] = Some(link);
+                    got += 1;
+                }
+            }
+        };
+        for (_, s) in &inflight {
+            let _ = s.shutdown(Shutdown::Both);
         }
-    };
-    l.set_nonblocking(false)?;
-    let s = r?;
-    s.set_nonblocking(false)?;
-    Ok(s)
+        r.map(|()| links)
+    });
+    let restore = l.set_nonblocking(false);
+    let links = out?;
+    restore?;
+    Ok(links)
 }
 
 impl TcpEndpoint {
     /// Custodian side: connect to every lower custodian at `addrs[j]`, accept every higher custodian on `listener`
     /// (required for seats 0 and 1), then connect to the client at `addrs[CLIENT_SEAT]` and, if `miner`, to the miner
-    /// at `addrs[MINER_SEAT]`. Every link is authenticated against the roster; any failed handshake aborts setup.
+    /// at `addrs[MINER_SEAT]`. Every link is authenticated against the roster. A failed outbound handshake aborts
+    /// setup; a failed inbound one drops only that connection, and setup fails if the higher custodians have not all
+    /// connected by the setup deadline.
     pub fn start_mesh(&self, listener: Option<&TcpListener>, addrs: &[Option<SocketAddr>; SEATS], miner: bool) -> std::io::Result<Mesh> {
         let id = self.seat;
         if id >= CUSTODIANS {
@@ -572,38 +799,33 @@ impl TcpEndpoint {
         if miner && self.roster.seat(MINER_SEAT).is_none() {
             return Err(err(ErrorKind::InvalidInput, "roster has no miner seat"));
         }
-        let deadline = Instant::now() + self.setup_timeout;
+        let deadline = after(Instant::now(), self.setup_timeout);
         let addr = |j: usize| addrs[j].ok_or_else(|| err(ErrorKind::InvalidInput, "missing peer address"));
         let mut peers: [Option<Link>; 3] = [None, None, None];
         for j in 0..id {
-            peers[j] = Some(initiate(self, connect_until(addr(j)?, deadline)?, j)?);
+            peers[j] = Some(initiate(self, connect_until(addr(j)?, deadline)?, j, deadline)?);
         }
         if id + 1 < CUSTODIANS {
             let l = listener.ok_or_else(|| err(ErrorKind::InvalidInput, "custodian seat needs a listener"))?;
-            for _ in id + 1..CUSTODIANS {
-                let s = accept_until(l, deadline)?;
-                let (a, link) = respond(self, s, |a| a > id && a < CUSTODIANS && peers[a].is_none())?;
-                peers[a] = Some(link);
+            let mut inbound = accept_seats(self, l, deadline, |a| a > id && a < CUSTODIANS)?;
+            for a in id + 1..CUSTODIANS {
+                peers[a] = inbound[a].take();
             }
         }
-        let client = initiate(self, connect_until(addr(CLIENT_SEAT)?, deadline)?, CLIENT_SEAT)?;
-        let miner = if miner { Some(initiate(self, connect_until(addr(MINER_SEAT)?, deadline)?, MINER_SEAT)?) } else { None };
+        let client = initiate(self, connect_until(addr(CLIENT_SEAT)?, deadline)?, CLIENT_SEAT, deadline)?;
+        let miner = if miner { Some(initiate(self, connect_until(addr(MINER_SEAT)?, deadline)?, MINER_SEAT, deadline)?) } else { None };
         Ok(Mesh::assemble(id, peers, client, miner))
     }
 
     /// Client or miner side: accept the three custodians on `listener`, returning their links indexed by custodian.
+    /// Connections that fail their handshake are dropped and the listener keeps accepting until the setup deadline.
     pub fn accept_custodians(&self, listener: &TcpListener) -> std::io::Result<Vec<Link>> {
         if self.seat != CLIENT_SEAT && self.seat != MINER_SEAT {
             return Err(err(ErrorKind::InvalidInput, "not a client or miner seat"));
         }
-        let deadline = Instant::now() + self.setup_timeout;
-        let mut links: [Option<Link>; CUSTODIANS] = [None, None, None];
-        for _ in 0..CUSTODIANS {
-            let s = accept_until(listener, deadline)?;
-            let (a, link) = respond(self, s, |a| a < CUSTODIANS && links[a].is_none())?;
-            links[a] = Some(link);
-        }
-        Ok(links.into_iter().map(Option::unwrap).collect())
+        let deadline = after(Instant::now(), self.setup_timeout);
+        let mut links = accept_seats(self, listener, deadline, |a| a < CUSTODIANS)?;
+        Ok(links[..CUSTODIANS].iter_mut().map(|l| l.take().expect("every custodian seat is filled")).collect())
     }
 }
 

@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// 30-bit native uint32 zero-spill scalarized W-slot CRT convolution (`SlotConv::apply`).
+// Pure 32-bit arithmetic (zero uint64_t, 0 scratch VRAM spills, 82 32-bit umulExtendeds).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common32.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Data { uint d[]; };
+layout(set = 0, binding = 1) readonly buffer Tab { uint tab[]; };
+layout(push_constant) uniform Push {
+    uint plane;
+    uint pb;
+    uint hoff; // pb + TAB32_SLOT_FWD or pb + TAB32_SLOT_INV
+    uint base;
+    uint gx;
+    uint count; // elements * plane
+} pc;
+
+uint mul3(uint x, uint p) {
+    uint x2 = addmod32(x, x, p);
+    return addmod32(x2, x, p);
+}
+
+void main() {
+    uint g = LINEAR_ID32(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint e = g / pc.plane, pt = g - e * pc.plane;
+    uint b0 = pc.base + e * 18u * pc.plane + pt;
+    uint p = tab[pc.pb + TAB32_P], mu = tab[pc.pb + TAB32_MU], hoff = pc.hoff;
+
+    uint xs[18];
+    [[unroll]] for (uint w = 0u; w < 18u; w++) {
+        xs[w] = d[b0 + w * pc.plane];
+    }
+
+    // Reduce x~_v = x[-v mod 18] modulo x^9 -/+ 1, canonical in [0, p).
+    uint a[9], b[9];
+    a[0] = addmod32(xs[0], xs[9], p);
+    b[0] = submod32(xs[0], xs[9], p);
+    [[unroll]] for (uint k = 1u; k < 9u; k++) {
+        uint lo = xs[18u - k];
+        uint hi = xs[9u - k];
+        a[k] = addmod32(lo, hi, p);
+        b[k] = submod32(lo, hi, p);
+    }
+
+    // Positive branch (mod x^9 - 1).
+    uint sa0 = addmod32(addmod32(a[0], a[3], p), a[6], p);
+    uint sa1 = addmod32(addmod32(a[1], a[4], p), a[7], p);
+    uint sa2 = addmod32(addmod32(a[2], a[5], p), a[8], p);
+    uint o1a = montmul32(tab[hoff], addmod32(addmod32(sa0, sa1, p), sa2, p), p, mu);
+    uint r2a0 = submod32(sa0, sa2, p);
+    uint r2a1 = submod32(sa1, sa2, p);
+    uint hi, lo;
+    hi = 0u; lo = 0u;
+    mac64(hi, lo, tab[hoff + 2u], r2a0);
+    mac64(hi, lo, tab[hoff + 3u], r2a1);
+    uint o2a0 = redc32(hi, lo, p, mu);
+    hi = 0u; lo = 0u;
+    mac64(hi, lo, tab[hoff + 4u], r2a0);
+    mac64(hi, lo, tab[hoff + 5u], r2a1);
+    uint o2a1 = redc32(hi, lo, p, mu);
+    uint s2a = submod32(submod32(o1a, o2a0, p), o2a1, p);
+    uint ra[3] = uint[3](addmod32(mul3(o2a0, p), s2a, p), addmod32(mul3(o2a1, p), s2a, p), s2a);
+
+    uint t6[6], o6[6];
+    [[unroll]] for (uint k = 0u; k < 3u; k++) {
+        t6[k] = submod32(a[k], a[k + 6u], p);
+        t6[k + 3u] = submod32(a[k + 3u], a[k + 6u], p);
+    }
+    [[unroll]] for (uint r = 0u; r < 6u; r++) {
+        // Split 6 terms into two 3-term mac64s (3 p^2 < 0.75 p 2^32 => hi < p guaranteed!).
+        uint h0 = 0u, l0 = 0u, h1 = 0u, l1 = 0u;
+        mac64(h0, l0, tab[hoff + 10u + r * 6u + 0u], t6[0]);
+        mac64(h0, l0, tab[hoff + 10u + r * 6u + 1u], t6[1]);
+        mac64(h0, l0, tab[hoff + 10u + r * 6u + 2u], t6[2]);
+        mac64(h1, l1, tab[hoff + 10u + r * 6u + 3u], t6[3]);
+        mac64(h1, l1, tab[hoff + 10u + r * 6u + 4u], t6[4]);
+        mac64(h1, l1, tab[hoff + 10u + r * 6u + 5u], t6[5]);
+        o6[r] = addmod32(redc32(h0, l0, p, mu), redc32(h1, l1, p, mu), p);
+    }
+    [[unroll]] for (uint k = 0u; k < 3u; k++) {
+        uint a2 = submod32(submod32(ra[k], o6[k], p), o6[k + 3u], p);
+        a[k] = addmod32(mul3(o6[k], p), a2, p);
+        a[k + 3u] = addmod32(mul3(o6[k + 3u], p), a2, p);
+        a[k + 6u] = a2;
+    }
+
+    // Negative branch (mod x^9 + 1).
+    uint sb0 = addmod32(submod32(b[0], b[3], p), b[6], p);
+    uint sb1 = addmod32(submod32(b[1], b[4], p), b[7], p);
+    uint sb2 = addmod32(submod32(b[2], b[5], p), b[8], p);
+    uint o1b = montmul32(tab[hoff + 1u], addmod32(submod32(sb0, sb1, p), sb2, p), p, mu);
+    uint r2b0 = submod32(sb0, sb2, p);
+    uint r2b1 = addmod32(sb1, sb2, p);
+    hi = 0u; lo = 0u;
+    mac64(hi, lo, tab[hoff + 6u], r2b0);
+    mac64(hi, lo, tab[hoff + 7u], r2b1);
+    uint o2b0 = redc32(hi, lo, p, mu);
+    hi = 0u; lo = 0u;
+    mac64(hi, lo, tab[hoff + 8u], r2b0);
+    mac64(hi, lo, tab[hoff + 9u], r2b1);
+    uint o2b1 = redc32(hi, lo, p, mu);
+    uint s2b = addmod32(submod32(o1b, o2b0, p), o2b1, p);
+    uint rb[3] = uint[3](addmod32(mul3(o2b0, p), s2b, p), submod32(mul3(o2b1, p), s2b, p), s2b);
+
+    [[unroll]] for (uint k = 0u; k < 3u; k++) {
+        t6[k] = submod32(b[k], b[k + 6u], p);
+        t6[k + 3u] = addmod32(b[k + 3u], b[k + 6u], p);
+    }
+    [[unroll]] for (uint r = 0u; r < 6u; r++) {
+        uint h0 = 0u, l0 = 0u, h1 = 0u, l1 = 0u;
+        mac64(h0, l0, tab[hoff + 46u + r * 6u + 0u], t6[0]);
+        mac64(h0, l0, tab[hoff + 46u + r * 6u + 1u], t6[1]);
+        mac64(h0, l0, tab[hoff + 46u + r * 6u + 2u], t6[2]);
+        mac64(h1, l1, tab[hoff + 46u + r * 6u + 3u], t6[3]);
+        mac64(h1, l1, tab[hoff + 46u + r * 6u + 4u], t6[4]);
+        mac64(h1, l1, tab[hoff + 46u + r * 6u + 5u], t6[5]);
+        o6[r] = addmod32(redc32(h0, l0, p, mu), redc32(h1, l1, p, mu), p);
+    }
+    [[unroll]] for (uint k = 0u; k < 3u; k++) {
+        uint b2 = addmod32(submod32(rb[k], o6[k], p), o6[k + 3u], p);
+        b[k] = addmod32(mul3(o6[k], p), b2, p);
+        b[k + 3u] = submod32(mul3(o6[k + 3u], p), b2, p);
+        b[k + 6u] = b2;
+    }
+
+    // Reconstruct mod x^18 - 1, canonical in [0, p).
+    [[unroll]] for (uint l = 0u; l < 9u; l++) {
+        d[b0 + l * pc.plane] = addmod32(a[l], b[l], p);
+        d[b0 + (l + 9u) * pc.plane] = submod32(a[l], b[l], p);
+    }
+}

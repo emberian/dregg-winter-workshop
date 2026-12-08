@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// 30-bit native uint32 arbitrary-(alpha, beta) RNS basis conversion with centered lift:
+//   c'_i = (x_i qhat_i^{-1} + h_i) mod q_i
+//   y_j  = redc32(sum_i c'_i M'_ij) - H_j mod p_j   (M'_ij = M_ij 2^32 mod p_j)
+// Supports arbitrary multi-limb chains (alpha, beta <= 64), ModUp, ModDown, and CKKS rescaling.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common32.glsl"
+
+#define MAXA 64u
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer X { uint x[]; };
+layout(set = 0, binding = 1) writeonly buffer Y { uint y[]; };
+layout(set = 0, binding = 2) readonly buffer T { uint t[]; };
+layout(push_constant) uniform Push {
+    uint npts;
+    uint alpha;
+    uint beta;
+    uint gx;
+} pc;
+
+shared uint sc[MAXA * 64u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint g = LINEAR_ID32(pc.gx, 64u);
+    bool valid = g < pc.npts;
+    uint A = pc.alpha, B = pc.beta;
+    uint tj = 4u * A, tm = 4u * A + 3u * B;
+    for (uint i = 0u; i < A; i++) {
+        uint qi = t[4u * i], mui = t[4u * i + 1u];
+        uint xv = valid ? x[i * pc.npts + g] : 0u;
+        sc[i * 64u + tid] = addmod32(montmul32(xv, t[4u * i + 2u], qi, mui), t[4u * i + 3u], qi);
+    }
+    for (uint j = 0u; j < B; j++) {
+        uint pj = t[tj + 3u * j], muj = t[tj + 3u * j + 1u];
+        uint acc = 0u;
+        // Fold in 4-limb chunks: 4 * p^2 < p * 2^32 => hi < p guaranteed!
+        for (uint i0 = 0u; i0 < A; i0 += 4u) {
+            uint hi = 0u, lo = 0u;
+            uint end = min(i0 + 4u, A);
+            for (uint i = i0; i < end; i++) {
+                mac64(hi, lo, sc[i * 64u + tid], t[tm + j * A + i]);
+            }
+            acc = addmod32(acc, redc32(hi, lo, pj, muj), pj);
+        }
+        uint r = submod32(acc, t[tj + 3u * j + 2u], pj);
+        if (valid) {
+            y[j * pc.npts + g] = r;
+        }
+    }
+}

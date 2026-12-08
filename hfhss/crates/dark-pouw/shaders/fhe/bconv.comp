@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Fast RNS basis conversion, 64-bit-word multiply-accumulates (see bconv_body.glsl).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "bconv_body.glsl"

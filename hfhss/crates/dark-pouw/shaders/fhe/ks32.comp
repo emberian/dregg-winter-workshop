@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// 30-bit native uint32 arbitrary-L key-switching inner product:
+//   u0[g] (+)= d[g] * kb[g] * 2^-32 mod p,   u1[g] (+)= d[g] * ka[g] * 2^-32 mod p
+// No L == 2 hardcode: accumulates any digit index cleanly into (u0, u1).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common32.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer D { uint d[]; };
+layout(set = 0, binding = 1) readonly buffer KB { uint kb[]; };
+layout(set = 0, binding = 2) readonly buffer KA { uint ka[]; };
+layout(set = 0, binding = 3) buffer U0 { uint u0[]; };
+layout(set = 0, binding = 4) buffer U1 { uint u1[]; };
+layout(set = 0, binding = 5) readonly buffer Tab { uint tab[]; };
+layout(push_constant) uniform Push {
+    uint count;
+    uint gx;
+    uint pb;
+    uint first;
+} pc;
+
+void main() {
+    uint g = LINEAR_ID32(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint p = tab[pc.pb + TAB32_P], mu = tab[pc.pb + TAB32_MU];
+    uint x = d[g];
+    uint s0 = montmul32(x, kb[g], p, mu);
+    uint s1 = montmul32(x, ka[g], p, mu);
+    if (pc.first != 0u) {
+        u0[g] = s0;
+        u1[g] = s1;
+    } else {
+        u0[g] = addmod32(u0[g], s0, p);
+        u1[g] = addmod32(u1[g], s1, p);
+    }
+}

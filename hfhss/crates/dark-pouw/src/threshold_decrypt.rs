@@ -1145,6 +1145,13 @@ impl ThresholdStream {
         }
     }
 
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_read_timeout(timeout),
+            Self::Tcp(s) => s.set_read_timeout(timeout),
+        }
+    }
+
     fn set_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Unix(s) => s.set_read_timeout(timeout).and_then(|()| s.set_write_timeout(timeout)),
@@ -1198,21 +1205,55 @@ fn write_framed(stream: &mut ThresholdStream, payload: &[u8]) -> Result<(), Thre
     stream.write_all(&hdr).and_then(|()| stream.write_all(payload)).map_err(io)
 }
 
-/// Read one frame of at most `cap` bytes. The length prefix is checked before any allocation.
-fn read_framed(stream: &mut ThresholdStream, cap: usize) -> Result<Vec<u8>, ThresholdDecryptError> {
+fn read_exact_until(
+    stream: &mut ThresholdStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), ThresholdDecryptError> {
+    let mut done = 0;
+    while done < buf.len() {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+            .ok_or_else(|| ThresholdDecryptError::Transport("handshake read deadline expired".into()))?;
+        stream.set_read_timeout(Some(left)).map_err(|e| ThresholdDecryptError::Transport(e.to_string()))?;
+        match stream.read(&mut buf[done..]) {
+            Ok(0) => return Err(ThresholdDecryptError::Transport("handshake socket closed".into())),
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return Err(ThresholdDecryptError::Transport("handshake read deadline expired".into()));
+            }
+            Err(e) => return Err(ThresholdDecryptError::Transport(format!("handshake socket read failed: {e}"))),
+        }
+    }
+    Ok(())
+}
+
+/// Read one frame of at most `cap` bytes. The length prefix is checked before any allocation. When a
+/// deadline is present, every partial socket read gets only the time remaining on that one absolute clock.
+fn read_framed(
+    stream: &mut ThresholdStream,
+    cap: usize,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, ThresholdDecryptError> {
     let cap = cap.min(MAX_THRESHOLD_FRAME_BYTES);
     let mut hdr = [0u8; 8];
-    stream
-        .read_exact(&mut hdr)
-        .map_err(|e| ThresholdDecryptError::Transport(format!("socket read header failed: {e}")))?;
+    if let Some(deadline) = deadline {
+        read_exact_until(stream, &mut hdr, deadline)?;
+    } else {
+        stream.read_exact(&mut hdr)
+            .map_err(|e| ThresholdDecryptError::Transport(format!("socket read header failed: {e}")))?;
+    }
     let len_u64 = u64::from_le_bytes(hdr);
     if len_u64 > cap as u64 {
         return Err(ThresholdDecryptError::Transport(format!("inbound frame {len_u64} exceeds cap {cap}")));
     }
     let mut buf = vec![0u8; len_u64 as usize];
-    stream
-        .read_exact(&mut buf)
-        .map_err(|e| ThresholdDecryptError::Transport(format!("socket read body failed: {e}")))?;
+    if let Some(deadline) = deadline {
+        read_exact_until(stream, &mut buf, deadline)?;
+    } else {
+        stream.read_exact(&mut buf)
+            .map_err(|e| ThresholdDecryptError::Transport(format!("socket read body failed: {e}")))?;
+    }
     Ok(buf)
 }
 
@@ -1300,8 +1341,24 @@ impl ThresholdLink {
     /// Receive a frame whose plaintext is at most `max_plain` bytes. An oversized length prefix is
     /// rejected before allocation.
     pub fn recv_bounded(&mut self, max_plain: usize) -> Result<Vec<u8>, ThresholdDecryptError> {
+        self.recv_bounded_inner(max_plain, None)
+    }
+
+    pub(crate) fn recv_bounded_until(
+        &mut self,
+        max_plain: usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, ThresholdDecryptError> {
+        self.recv_bounded_inner(max_plain, Some(deadline))
+    }
+
+    fn recv_bounded_inner(
+        &mut self,
+        max_plain: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<u8>, ThresholdDecryptError> {
         let tag = if self.rx.is_some() { FRAME_TAG_BYTES } else { 0 };
-        let buf = read_framed(&mut self.stream, max_plain.saturating_add(tag))?;
+        let buf = read_framed(&mut self.stream, max_plain.saturating_add(tag), deadline)?;
         self.recv += 8 + buf.len() as u64;
         if let Some(rx) = &mut self.rx {
             use aes_gcm_siv::aead::Aead;
@@ -2126,12 +2183,19 @@ pub struct NetworkedExt2Custodian {
     pub opened_log: Vec<(&'static str, usize)>,
 }
 
-// A durable in-flight marker also covers process death. Only successful completion releases it.
-// The state directory is stable across process restarts and belongs to the local custodian.
-struct SessionLease { dir: PathBuf, marker: PathBuf }
+// Reservation and irreversible key use are distinct durable states. A clean pre-hint failure releases
+// `in-flight`; `key-used` is synced before the first secret-dependent partial can leave the custodian.
+struct SessionLease {
+    dir: PathBuf,
+    marker: PathBuf,
+    used: PathBuf,
+    committed: bool,
+    used_created: bool,
+    released: bool,
+}
 
 impl SessionLease {
-    /// Journal directory of the local pair seeds: burned nonces, the in-flight marker and the row ledger.
+    /// Journal directory of the local pair seeds: burned nonces, lease markers and the row ledger.
     fn key_dir(state: &Path, id: usize, pair: &[[u8; 32]; 3]) -> PathBuf {
         let mut h = Ts::new(ds::KEYGEN);
         h.absorb(b"threshold/local-key-id/v1").absorb_u64(id as u64);
@@ -2139,8 +2203,22 @@ impl SessionLease {
         state.join(h.digest().iter().map(|b| format!("{b:02x}")).collect::<String>())
     }
 
+    fn create_marker(path: &Path) -> Result<std::fs::File, ThresholdDecryptError> {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => ThresholdDecryptError::SessionUnavailable,
+            _ => ThresholdDecryptError::Transport(e.to_string()),
+        })
+    }
+
+    fn remove_if_present(path: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            out => out,
+        }
+    }
+
     fn reserve(state: &Path, id: usize, pair: &[[u8; 32]; 3], nonce: &Digest) -> Result<Self, ThresholdDecryptError> {
-        use std::fs::{File, OpenOptions};
+        use std::fs::File;
         let io = |e: std::io::Error| ThresholdDecryptError::Transport(e.to_string());
         let hex = |d: &Digest| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let dir = Self::key_dir(state, id, pair);
@@ -2154,22 +2232,83 @@ impl SessionLease {
             File::open(parent).and_then(|f| f.sync_all()).map_err(io)?;
         }
         File::open(state).and_then(|f| f.sync_all()).map_err(io)?;
-        let reserve = |path| OpenOptions::new().write(true).create_new(true).open(path)
-            .and_then(|f| f.sync_all()).map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => ThresholdDecryptError::SessionUnavailable,
-                _ => io(e),
-            });
         let marker = dir.join("in-flight");
-        reserve(dir.join(hex(nonce)))?;
-        reserve(marker.clone())?;
-        File::open(&dir).and_then(|f| f.sync_all()).map_err(io)?;
-        Ok(Self { dir, marker })
+        let used = dir.join("key-used");
+        for path in [&marker, &used] {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => return Err(ThresholdDecryptError::SessionUnavailable),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io(e)),
+            }
+        }
+        Self::create_marker(&dir.join(hex(nonce)))?;
+        Self::create_marker(&marker)?;
+        let lease = Self { dir, marker, used, committed: false, used_created: false, released: false };
+        File::open(&lease.dir).and_then(|f| f.sync_all()).map_err(io)?;
+        Ok(lease)
     }
 
-    fn finish(self) -> Result<(), ThresholdDecryptError> {
-        std::fs::remove_file(self.marker).and_then(|()| std::fs::File::open(self.dir)?.sync_all())
-            .map_err(|e| ThresholdDecryptError::Transport(e.to_string()))
+    /// Durably commit before the first hint-dependent MPC exchange. No such output occurs if this fails.
+    fn commit(&mut self) -> Result<(), ThresholdDecryptError> {
+        if self.committed {
+            return Ok(());
+        }
+        let io = |e: std::io::Error| ThresholdDecryptError::Transport(e.to_string());
+        let file = Self::create_marker(&self.used)?;
+        self.used_created = true;
+        file.sync_all().map_err(io)?;
+        std::fs::File::open(&self.dir).and_then(|f| f.sync_all()).map_err(io)?;
+        self.committed = true;
+        Ok(())
     }
+
+    fn release(&mut self) -> Result<(), ThresholdDecryptError> {
+        if self.released {
+            return Ok(());
+        }
+        let io = |e: std::io::Error| ThresholdDecryptError::Transport(e.to_string());
+        Self::remove_if_present(&self.marker).map_err(io)?;
+        if self.used_created {
+            Self::remove_if_present(&self.used).map_err(io)?;
+        }
+        std::fs::File::open(&self.dir).and_then(|f| f.sync_all()).map_err(io)?;
+        self.released = true;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), ThresholdDecryptError> {
+        self.release()
+    }
+
+    /// At daemon startup no session can still be live. Without `key-used`, a marker left by process
+    /// death names only a burned nonce, not a retired committee key.
+    fn recover_pre_hint(state: &Path, id: usize, pair: &[[u8; 32]; 3]) -> Result<(), ThresholdDecryptError> {
+        let dir = Self::key_dir(state, id, pair);
+        let used = dir.join("key-used");
+        match std::fs::symlink_metadata(&used) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ThresholdDecryptError::Transport(e.to_string())),
+        }
+        match std::fs::remove_file(dir.join("in-flight")) {
+            Ok(()) => std::fs::File::open(&dir).and_then(|f| f.sync_all()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+        .map_err(|e| ThresholdDecryptError::Transport(e.to_string()))
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        if !self.committed && !self.released {
+            let _ = self.release();
+        }
+    }
+}
+
+pub(crate) fn recover_q5_pre_hint_lease(state: &Path, id: usize, pair: &[[u8; 32]; 3]) -> Result<(), ThresholdDecryptError> {
+    SessionLease::recover_pre_hint(state, id, pair)
 }
 
 /// Rows custodian `id` may still decrypt under its local pair seeds, read from its durable ledger
@@ -3351,6 +3490,12 @@ impl NetworkedExt2Custodian {
         for peer in (0..3).filter(|&peer| peer != self.id) {
             hints[peer] = Some(key.hint_partial_pair(peer, a_pub, m_rows, params)?);
         }
+        // A slow or dropped peer during local hint computation is still a transient reservation failure.
+        // Only after every custodian is ready does durable key-use commitment precede the first MPC output.
+        if !self.mesh.broadcast_ok(true)? {
+            return Err(ThresholdDecryptError::PeerAborted { stage: "pre_hint_ready" });
+        }
+        self.lease.as_mut().ok_or(ThresholdDecryptError::SessionUnavailable)?.commit()?;
         let mut plaintexts = Vec::with_capacity(len);
         for start in (0..len).step_by(ROUND_BATCH_ENTRIES) {
             let batch = start..(start + ROUND_BATCH_ENTRIES).min(len);
@@ -3603,6 +3748,44 @@ mod tests {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
+    }
+
+    #[test]
+    fn pre_hint_transport_failure_and_restart_release_but_commitment_retires() {
+        let state = std::env::temp_dir().join(format!("q5-two-phase-lease-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir(&state).unwrap();
+        let pair = [[0u8; 32], [7u8; 32], [8u8; 32]];
+        let journal = SessionLease::key_dir(&state, 0, &pair);
+        let burned = |nonce: &Digest| journal.join(nonce.iter().map(|b| format!("{b:02x}")).collect::<String>());
+
+        // A real pre-keyed peer transport failure drops an uncommitted lease and permits a fresh nonce.
+        let (mut meshes, _clients) = ThresholdMesh::local_three().unwrap();
+        let mut mesh = meshes.remove(0);
+        mesh.peers[1] = None;
+        let failed = NetworkedExt2Custodian::new(0, mesh, pair, &[1u8; 32], &state);
+        assert!(matches!(failed, Err(ThresholdDecryptError::Transport(_))));
+        assert!(burned(&[1u8; 32]).exists(), "the failed nonce stays burned");
+        assert!(!journal.join("in-flight").exists());
+        assert!(!journal.join("key-used").exists());
+
+        // Process death before commitment is recoverable at startup; the nonce is still not reusable.
+        std::mem::forget(SessionLease::reserve(&state, 0, &pair, &[2u8; 32]).unwrap());
+        assert!(journal.join("in-flight").exists());
+        SessionLease::recover_pre_hint(&state, 0, &pair).unwrap();
+        assert!(!journal.join("in-flight").exists());
+        assert!(burned(&[2u8; 32]).exists());
+        SessionLease::reserve(&state, 0, &pair, &[3u8; 32]).unwrap().finish().unwrap();
+
+        // Once the synced key-use marker exists, an abort stays retired across the same recovery path.
+        let mut committed = SessionLease::reserve(&state, 0, &pair, &[4u8; 32]).unwrap();
+        committed.commit().unwrap();
+        drop(committed);
+        assert!(journal.join("in-flight").exists() && journal.join("key-used").exists());
+        SessionLease::recover_pre_hint(&state, 0, &pair).unwrap();
+        assert!(journal.join("in-flight").exists());
+        assert!(matches!(SessionLease::reserve(&state, 0, &pair, &[5u8; 32]), Err(ThresholdDecryptError::SessionUnavailable)));
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]

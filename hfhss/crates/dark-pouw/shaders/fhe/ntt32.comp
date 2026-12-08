@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// 30-bit native uint32 Negacyclic NTT / INTT over one RNS prime (p < 2^30), Harvey lazy butterflies
+// with 32-bit Shoup twiddles (`[0, 4p) < 2^32`).
+// Uses 32 KiB shared memory (`shared uint sm[8192]` -> 2x more lines per workgroup than 64-bit!).
+// Mode bits: bit 0 = inverse, bit 1 = column mode.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common32.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Data { uint d[]; };
+layout(set = 0, binding = 1) readonly buffer Tab { uint tab[]; };
+layout(push_constant) uniform Push {
+    uint n;
+    uint logn;
+    uint mode; // bit 0: inverse, bit 1: column mode
+    uint pb;
+    uint base;
+    uint gx;
+    uint groups;
+    uint logs;
+} pc;
+
+shared uint sm[8192];
+
+void bfly_fwd(inout uint u, inout uint v, uint w, uint ws, uint p, uint p2) {
+    uint uu = u >= p2 ? u - p2 : u;
+    uint vv = mul_lazy32(v, w, ws, p);
+    u = uu + vv;
+    v = uu + p2 - vv;
+}
+
+void bfly_inv(inout uint u, inout uint v, uint w, uint ws, uint p, uint p2) {
+    uint s = u + v;
+    uint diff = u + p2 - v;
+    u = s >= p2 ? s - p2 : s;
+    v = mul_lazy32(diff, w, ws, p);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.y * pc.gx + gl_WorkGroupID.x;
+    if (g >= pc.groups) {
+        return;
+    }
+    uint n = pc.n, hn = n >> 1, S = 1u << pc.logs, cm = S - 1u;
+    bool inverse = (pc.mode & 1u) != 0u;
+    uint a0, estride, cstride;
+    if ((pc.mode & 2u) != 0u) {
+        uint per = n >> pc.logs;
+        uint l = g / per, zs = g - l * per;
+        a0 = pc.base + l * n * n + (zs << pc.logs);
+        estride = n;
+        cstride = 1u;
+    } else {
+        a0 = pc.base + (g << pc.logs) * n;
+        estride = 1u;
+        cstride = n;
+    }
+    uint total = n << pc.logs, bfs = hn << pc.logs;
+    uint p = tab[pc.pb + TAB32_P], p2 = p << 1;
+    for (uint q = tid; q < total; q += 256u) {
+        uint a = a0 + (q >> pc.logs) * estride + (q & cm) * cstride;
+        sm[q] = d[a];
+    }
+    memoryBarrierShared();
+    barrier();
+    if (!inverse) {
+        uint tw = pc.pb + TAB32_TW;
+        uint lt = pc.logn - 1u, m = 1u;
+        if ((pc.logn & 1u) != 0u) {
+            uint t = 1u << lt;
+            uint w = tab[tw + 2u], ws = tab[tw + 3u];
+            for (uint q = tid; q < bfs; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
+                uint j = b & (t - 1u);
+                uint iu = (j << pc.logs) + c, iv = iu + (t << pc.logs);
+                uint u = sm[iu], v = sm[iv];
+                bfly_fwd(u, v, w, ws, p, p2);
+                sm[iu] = u;
+                sm[iv] = v;
+            }
+            memoryBarrierShared();
+            barrier();
+            m = 2u;
+            lt -= 1u;
+        }
+        uint quads = (n >> 2) << pc.logs;
+        while (m < n) {
+            uint t = 1u << (lt - 1u);
+            for (uint q = tid; q < quads; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
+                uint I = b >> (lt - 1u), j = b & (t - 1u);
+                uint e0 = 4u * I * t + j;
+                uint i0 = (e0 << pc.logs) + c, i1 = ((e0 + t) << pc.logs) + c;
+                uint i2 = ((e0 + 2u * t) << pc.logs) + c, i3 = ((e0 + 3u * t) << pc.logs) + c;
+                uint x0 = sm[i0], x1 = sm[i1], x2 = sm[i2], x3 = sm[i3];
+                uint ma = m + I, mb = 2u * m + 2u * I;
+                uint wa = tab[tw + 2u * ma], wsa = tab[tw + 2u * ma + 1u];
+                bfly_fwd(x0, x2, wa, wsa, p, p2);
+                bfly_fwd(x1, x3, wa, wsa, p, p2);
+                bfly_fwd(x0, x1, tab[tw + 2u * mb], tab[tw + 2u * mb + 1u], p, p2);
+                bfly_fwd(x2, x3, tab[tw + 2u * (mb + 1u)], tab[tw + 2u * (mb + 1u) + 1u], p, p2);
+                sm[i0] = x0;
+                sm[i1] = x1;
+                sm[i2] = x2;
+                sm[i3] = x3;
+            }
+            memoryBarrierShared();
+            barrier();
+            m <<= 2;
+            lt = lt >= 2u ? lt - 2u : 0u;
+        }
+        for (uint q = tid; q < total; q += 256u) {
+            uint x = sm[q];
+            x = x >= p2 ? x - p2 : x;
+            d[a0 + (q >> pc.logs) * estride + (q & cm) * cstride] = x >= p ? x - p : x;
+        }
+    } else {
+        uint tw = pc.pb + TAB32_TW + 2u * n;
+        uint lt = 0u, m = hn, quads = (n >> 2) << pc.logs;
+        for (; m >= 2u; m >>= 2) {
+            uint t = 1u << lt;
+            for (uint q = tid; q < quads; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
+                uint I = b >> lt, j = b & (t - 1u);
+                uint e0 = 4u * I * t + j;
+                uint i0 = (e0 << pc.logs) + c, i1 = ((e0 + t) << pc.logs) + c;
+                uint i2 = ((e0 + 2u * t) << pc.logs) + c, i3 = ((e0 + 3u * t) << pc.logs) + c;
+                uint x0 = sm[i0], x1 = sm[i1], x2 = sm[i2], x3 = sm[i3];
+                uint ma = m + 2u * I, mb = (m >> 1) + I;
+                bfly_inv(x0, x1, tab[tw + 2u * ma], tab[tw + 2u * ma + 1u], p, p2);
+                bfly_inv(x2, x3, tab[tw + 2u * (ma + 1u)], tab[tw + 2u * (ma + 1u) + 1u], p, p2);
+                bfly_inv(x0, x2, tab[tw + 2u * mb], tab[tw + 2u * mb + 1u], p, p2);
+                bfly_inv(x1, x3, tab[tw + 2u * mb], tab[tw + 2u * mb + 1u], p, p2);
+                sm[i0] = x0;
+                sm[i1] = x1;
+                sm[i2] = x2;
+                sm[i3] = x3;
+            }
+            memoryBarrierShared();
+            barrier();
+            lt += 2u;
+        }
+        if (m == 1u) {
+            uint t = 1u << lt;
+            for (uint q = tid; q < bfs; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
+                uint j = b & (t - 1u);
+                uint iu = (j << pc.logs) + c, iv = iu + (t << pc.logs);
+                uint u = sm[iu], v = sm[iv];
+                bfly_inv(u, v, tab[tw + 2u], tab[tw + 3u], p, p2);
+                sm[iu] = u;
+                sm[iv] = v;
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+        uint ni = tab[pc.pb + TAB32_NINV], nis = tab[pc.pb + TAB32_NINV + 1u];
+        for (uint q = tid; q < total; q += 256u) {
+            uint x = mul_lazy32(sm[q], ni, nis, p);
+            x = x >= p2 ? x - p2 : x;
+            d[a0 + (q >> pc.logs) * estride + (q & cm) * cstride] = x >= p ? x - p : x;
+        }
+    }
+}

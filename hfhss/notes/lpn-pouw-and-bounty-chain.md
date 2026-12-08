@@ -5,7 +5,7 @@
 This note documents two coupled upgrades to `crates/dark-pouw`:
 
 1. **Single-Plane Exact `LPN-PoUW`** (`src/lpn_pouw.rs`, `dark-pouw/lpn_pouw.comp`, `lean/Hfhss/LpnPouw.lean`): fuses three-custodian sparse-LPN masking over the Mersenne prime `M31 = 2^31 - 1` (`src/lpn_mask.rs`) with K-slab `GL_128(GF(M31))` Useful PoUW Mining over plane-independent `PTQ1_0` ternary weight commitments (`src/weight_binding.rs`). Computing in **one exact `M31` plane** eliminates the `5×–7×` Ozaki-II residue-plane multiplier, Garner CRT reconstruction, `B_hi * W` quotient lift, 3-party joint rounding (`0` decryption failure budget, full `[-128, 127]` `i8` activation headroom), and the LWE per-key sample cap.
-2. **Multi-`TM` GPU Block-Chain, Exact Integer ASERT & `BountyPool` Escrow** (`dark-pouw/dpw_mine.comp`, `src/vulkan_miner.rs`, `src/chain.rs`, `src/bounty_pool.rs`, `src/cheater.rs`, `src/bin/dark_pouw_chain_bench.rs`): upgrades `VulkanMiner` with batch-aware `TM ∈ {16, 32, 64, 128}` row-tile pipelines and `F_WONLY` GPU denoising, wires both `VulkanMiner` and `LpnVulkanMiner` into live block mining (`mine_block_gpu`, `mine_block_lpn_gpu`) with deterministic fixed-point ASERT difficulty retargeting, and couples consensus verification (`PTQ1_0` root + full/off-diagonal/Kronecker rank admissibility) with pre-decrypt settlement (`Settled` / `SettledLpn`) in an escrow/slashing `BountyPool`.
+2. **Multi-`TM` GPU Block-Chain, Exact Integer ASERT & `BountyPool` Escrow** (`dark-pouw/dpw_mine.comp`, `src/vulkan_miner.rs`, `src/chain.rs`, `src/bounty_pool.rs`, `src/cheater.rs`, `src/bin/dark_pouw_chain_bench.rs`): upgrades `VulkanMiner` with batch-aware `TM ∈ {16, 32, 64, 128}` row-tile pipelines and `F_WONLY` GPU denoising, wires both `VulkanMiner` and `LpnVulkanMiner` into live block mining (`mine_block_gpu`, `mine_block_lpn_gpu`) with deterministic fixed-point ASERT difficulty retargeting, and couples consensus verification (`PTQ1_0` root + full/off-diagonal/Kronecker rank admissibility) with pre-decrypt settlement (`Settled` / `SettledLpn`) in an escrow/slashing `BountyPool`. (`bounty_pool.rs` was removed on 2026-12-08: no binary, program or other crate used it. The measurements below are historical; the chain verifier in `chain.rs` remains and is consumed by the layerless spine.)
 
 All GPU results below were measured on an **AMD Radeon RX 6750 XT** (Mesa RADV, Vulkan 1.3.289, `shaderIntegerDotProduct`) hosted on an **Intel Core i9-12900** (24 threads) using real **Ternary-Bonsai-2.5-27B** layer-0 weights (`mlp.[gate|up]_proj` `5120 × 34816` and `mlp.down_proj` `17408 × 5120`, `lq = 12`). CPU comparisons were measured on a **32-core AMD EPYC-Milan** server (`RUSTFLAGS="-C target-cpu=native"`). Raw data is archived in `validation/results/dark_pouw_gpu_chain_and_lpn.json`.
 
@@ -133,7 +133,6 @@ done
 # 2. Run unit tests + Lean proof verification
 cargo test --manifest-path crates/dark-pouw/Cargo.toml --lib 'lpn_pouw::tests'
 cargo test --manifest-path crates/dark-pouw/Cargo.toml --lib 'chain::tests'
-cargo test --manifest-path crates/dark-pouw/Cargo.toml --lib 'bounty_pool::tests'
 cargo test --manifest-path crates/dark-pouw/Cargo.toml --lib 'vulkan_miner::tests'
 (cd lean && lake env lean Hfhss/LpnPouw.lean)
 

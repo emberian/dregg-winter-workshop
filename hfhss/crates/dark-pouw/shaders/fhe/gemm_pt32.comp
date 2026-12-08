@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// 30-bit native uint32 plaintext-weight GEMM over ciphertext coefficients:
+//   out[j][i] = sum_k w[k][j] c[k][i] mod p   (p < 2^30, 4 bytes/residue!)
+//
+// Features:
+//   - Only 5 unsigned 7-bit chunks per 30-bit residue (5 * 7 = 35 >= 30 bits -> 5 signed u7 x i8
+//     dot4s per 4 steps vs 7-8 for 54-bit!), ZERO +128 weight offset, ZERO colsum pass!
+//   - Larger 64 x 64 output tile (BR=4, BC=4, LDS = 12.3 KiB < 32 KiB) doubling src reuse!
+//   - 2D Infinity-Cache workgroup swizzling (`swizzle_r = 8` row tiles x all column tiles -> ~10.5 MB
+//     of 30-bit src + 26 MB W = 36.5 MB 100% resident in RX 6750 XT's 96 MB Infinity Cache!).
+//   - Pure 32-bit fold & Montgomery restore (zero uint64_t!).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common32.glsl"
+
+#ifndef BR
+#define BR 4u
+#endif
+#ifndef BC
+#define BC 2u
+#endif
+#define NB (BR * BC)
+#define TR (16u * BR)
+#define TC (16u * BC)
+#ifndef KQ
+#define KQ 8u
+#endif
+#define KC (4u * KQ)
+#define NCHUNK 5u
+#define KFOLD 65536u
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer Src { uint src[]; };
+layout(set = 0, binding = 1) readonly buffer Wt { uint wp[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { uint outv[]; };
+layout(set = 0, binding = 3) readonly buffer Tab { uint tab[]; };
+layout(push_constant) uniform Push {
+    uint rows;
+    uint kdim;
+    uint nout;
+    uint pb;
+    uint k4;
+    uint swizzle_r;
+} pc;
+
+// [point][chunk][k/4] (64 * 5 * 8 * 4 B = 10 KiB) and [output][k/4] (64 * 8 * 4 B = 2 KiB)
+shared uint sl[TR * NCHUNK * KQ];
+shared uint sw[TC * KQ];
+
+void fold32(inout uint res, int dacc[NCHUNK], uint p, uint mu) {
+    uint plo = 0u, phi = 0u, nlo = 0u, nhi = 0u;
+    [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+        int dv = dacc[u];
+        uint sh = 7u * u;
+        if (dv >= 0) {
+            uint mag = uint(dv);
+            uint t = mag << sh;
+            uint prev = plo;
+            plo += t;
+            phi += (sh == 0u ? 0u : (mag >> (32u - sh))) + (plo < prev ? 1u : 0u);
+        } else {
+            uint mag = uint(-dv);
+            uint t = mag << sh;
+            uint prev = nlo;
+            nlo += t;
+            nhi += (sh == 0u ? 0u : (mag >> (32u - sh))) + (nlo < prev ? 1u : 0u);
+        }
+    }
+    // phi, nhi < 2^26 < p for every 30-bit prime p > 2^26; handle arbitrary p cleanly just in case.
+    if (phi >= p) { phi %= p; }
+    if (nhi >= p) { nhi %= p; }
+    uint pr = redc32(phi, plo, p, mu);
+    uint nr = redc32(nhi, nlo, p, mu);
+    res = addmod32(res, submod32(pr, nr, p), p);
+}
+
+void main() {
+    uint swz = pc.swizzle_r == 0u ? 1u : pc.swizzle_r;
+    uint tile_c = gl_WorkGroupID.x / swz;
+    uint tile_r = gl_WorkGroupID.y * swz + (gl_WorkGroupID.x - tile_c * swz);
+    uint rows = pc.rows, K = pc.kdim;
+    uint i0 = tile_r * TR, j0 = tile_c * TC;
+    if (i0 >= rows || j0 >= pc.nout) {
+        return;
+    }
+    uint lr = gl_LocalInvocationID.y, lc = gl_LocalInvocationID.x, lid = lr * 16u + lc;
+    uint p = tab[pc.pb + TAB32_P], mu = tab[pc.pb + TAB32_MU];
+    uint res[NB];
+    int dacc[NB][NCHUNK];
+    [[unroll]] for (uint q = 0u; q < NB; q++) {
+        res[q] = 0u;
+        [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+            dacc[q][u] = 0;
+        }
+    }
+    uint since = 0u;
+    for (uint k0 = 0u; k0 < K; k0 += KC) {
+        for (uint e = lid; e < TR * KQ; e += 256u) {
+            uint rr = e % TR, kq = e / TR;
+            uint w[NCHUNK];
+            [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                w[u] = 0u;
+            }
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                uint k = k0 + 4u * kq + t;
+                uint v = (k < K && i0 + rr < rows) ? src[k * rows + i0 + rr] : 0u;
+                [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                    w[u] |= ((v >> (7u * u)) & 0x7Fu) << (8u * t);
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                sl[(rr * NCHUNK + u) * KQ + kq] = w[u];
+            }
+        }
+        for (uint e = lid; e < TC * KQ; e += 256u) {
+            uint cc = e / KQ, kq = e % KQ;
+            uint kw = k0 / 4u + kq;
+            sw[cc * KQ + kq] = (j0 + cc < pc.nout && kw < pc.k4) ? wp[(j0 + cc) * pc.k4 + kw] : 0u;
+        }
+        memoryBarrierShared();
+        barrier();
+        for (uint kq = 0u; kq < KQ; kq++) {
+            uint b[BC];
+            [[unroll]] for (uint s = 0u; s < BC; s++) {
+                b[s] = sw[(BC * lc + s) * KQ + kq];
+            }
+            [[unroll]] for (uint sr = 0u; sr < BR; sr++) {
+                uint base_a = ((BR * lr + sr) * NCHUNK) * KQ + kq;
+                [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                    int av = int(sl[base_a + u * KQ]);
+                    [[unroll]] for (uint sc = 0u; sc < BC; sc++) {
+                        uint q = sr * BC + sc;
+                        dacc[q][u] = dotPacked4x8AccSatEXT(av, int(b[sc]), dacc[q][u]);
+                    }
+                }
+            }
+        }
+        since += KC;
+        if (since + KC > KFOLD || k0 + KC >= K) {
+            since = 0u;
+            [[unroll]] for (uint q = 0u; q < NB; q++) {
+                fold32(res[q], dacc[q], p, mu);
+                [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                    dacc[q][u] = 0;
+                }
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    uint r2 = tab[pc.pb + TAB32_R2];
+    [[unroll]] for (uint q = 0u; q < NB; q++) {
+        uint i = i0 + BR * lr + q / BC, j = j0 + BC * lc + q % BC;
+        if (i < rows && j < pc.nout) {
+            outv[j * rows + i] = montmul32(res[q], r2, p, mu);
+        }
+    }
+}

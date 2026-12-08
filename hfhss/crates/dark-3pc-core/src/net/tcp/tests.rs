@@ -30,6 +30,16 @@ fn bind() -> (TcpListener, SocketAddr) {
     (l, a)
 }
 
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(20)
+}
+
+/// Accept one connection on `l` and run the responder for initiator seat `a` alone.
+fn respond_one(ep: &TcpEndpoint, l: &TcpListener, a: usize) -> std::io::Result<(usize, Link)> {
+    let (s, _) = l.accept()?;
+    respond(ep, s, &Seats::new(|x| x == a), soon())
+}
+
 #[test]
 fn roster_refuses_shared_operators_and_keys() {
     let pubs: Vec<SeatPublic> = (0..SEATS).map(|i| secret(i).public(format!("op{i}").as_bytes())).collect();
@@ -152,15 +162,14 @@ fn link_pair(proxy: Option<Proxy>, init_secret: Option<SeatSecret>, init_session
         let roster = roster.clone();
         move || {
             let ep = endpoint(0, &roster, 7);
-            let s = accept_until(&l0, Instant::now() + Duration::from_secs(20))?;
-            respond(&ep, s, |a| a == 1)
+            respond_one(&ep, &l0, 1)
         }
     });
     let mut ep = endpoint(1, &roster, init_session);
     if let Some(s) = init_secret {
         ep.secret = Arc::new(s);
     }
-    let init = initiate(&ep, TcpStream::connect(target).unwrap(), 0);
+    let init = initiate(&ep, TcpStream::connect(target).unwrap(), 0, soon());
     (init, resp.join().unwrap())
 }
 
@@ -184,7 +193,7 @@ fn hybrid_mlkem768_x25519_derivation_and_malformed_key_rejection() {
         let (e_a, e_b) = (a.pk, b.pk);
         let (mut ct, ss_b) = mlkem768::encapsulate_deterministic(dk.encapsulation_key(), &[0x43; 32]).unwrap();
         let mut m1 = Vec::with_capacity(M1_BYTES);
-        m1.extend_from_slice(b"H1");
+        m1.extend_from_slice(b"H2");
         m1.extend_from_slice(&e_a);
         m1.extend_from_slice(&a.nonce);
         m1.extend_from_slice(dk.encapsulation_key());
@@ -242,9 +251,17 @@ fn handshake_refuses_tampered_kem_ciphertext_and_noncanonical_key() {
     assert_eq!(init.err().unwrap().kind(), ErrorKind::PermissionDenied, "ct_kem is signed in th");
     assert!(resp.is_err());
 
+    // the hello signature covers ek_A, so an on-path edit is refused before the key is even parsed
     let (init, resp) = link_pair(Some(Box::new(make_m1_kem_key_noncanonical)), None, 7);
     assert!(init.is_err());
-    assert_eq!(resp.err().unwrap().kind(), ErrorKind::InvalidData);
+    assert_eq!(resp.err().unwrap().kind(), ErrorKind::PermissionDenied);
+
+    // a pinned initiator that signs a non-canonical ek_A is refused by the key check
+    let roster = Arc::new(roster_with(false));
+    let (l, a) = bind();
+    let m1 = hello_with(&secret(1), 7, &roster, 1, 0, |body| body[M1_FIXED_BYTES..M1_FIXED_BYTES + 2].fill(0xff));
+    std::thread::spawn(move || junk(a, &m1));
+    assert_eq!(respond_one(&endpoint(0, &roster, 7), &l, 1).err().unwrap().kind(), ErrorKind::InvalidData);
 }
 
 /// Forward responder -> initiator untouched; initiator -> responder: the two handshake frames, then `edit` the first
@@ -336,11 +353,10 @@ fn unpinned_identity_other_session_and_other_roster_are_refused() {
     let (l0, a0) = bind();
     let resp = std::thread::spawn(move || {
         let ep = endpoint(0, &Arc::new(roster_with(false)), 7);
-        let s = accept_until(&l0, Instant::now() + Duration::from_secs(20))?;
-        respond(&ep, s, |a| a == 1).map(|_| ())
+        respond_one(&ep, &l0, 1).map(|_| ())
     });
     let ep = endpoint(1, &Arc::new(roster_with(true)), 7);
-    assert!(initiate(&ep, TcpStream::connect(a0).unwrap(), 0).is_err());
+    assert!(initiate(&ep, TcpStream::connect(a0).unwrap(), 0, soon()).is_err());
     assert_eq!(resp.join().unwrap().unwrap_err().kind(), ErrorKind::PermissionDenied);
 }
 
@@ -393,4 +409,279 @@ fn authenticated_link_failure_aborts_the_session_with_a_wire_error() {
     assert_eq!(res[0], Err(want.clone()));
     assert_eq!(res[1], Err(want));
     assert_eq!(res[2], Ok(()));
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Strangers on the listeners
+// ------------------------------------------------------------------------------------------------------
+
+fn signs(s: &SeatSecret) -> usize {
+    s.signs.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A framed, well-formed hello from seat `a` to seat `b`, signed by `signer` (pinned or not).
+fn hello(signer: &SeatSecret, session: u8, roster: &Roster, a: usize, b: usize) -> Vec<u8> {
+    hello_with(signer, session, roster, a, b, |_| ())
+}
+
+/// [`hello`] with `edit` applied to the body before it is signed.
+fn hello_with(signer: &SeatSecret, session: u8, roster: &Roster, a: usize, b: usize, edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let eph = Ephemeral::new();
+    let dk = MlKem768DecapsKey::generate();
+    let mut m1 = b"H2".to_vec();
+    m1.extend_from_slice(&[session; 32]);
+    m1.extend_from_slice(&roster.digest());
+    m1.extend_from_slice(&[a as u8, b as u8]);
+    m1.extend_from_slice(&eph.pk);
+    m1.extend_from_slice(&eph.nonce);
+    m1.extend_from_slice(dk.encapsulation_key());
+    edit(&mut m1);
+    let h1 = hello_hash(&m1);
+    m1.extend_from_slice(&signer.sign(&signed(b"hello", &h1)));
+    assert_eq!(m1.len(), M1_BYTES);
+    framed(&m1)
+}
+
+fn framed(b: &[u8]) -> Vec<u8> {
+    let mut f = (b.len() as u64).to_le_bytes().to_vec();
+    f.extend_from_slice(b);
+    f
+}
+
+/// Connect, send `bytes`, half-close, and wait for the listener to drop the connection.
+fn junk(to: SocketAddr, bytes: &[u8]) {
+    let mut s = TcpStream::connect(to).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let _ = s.write_all(bytes);
+    let _ = s.shutdown(Shutdown::Write);
+    let _ = std::io::copy(&mut s, &mut std::io::sink());
+}
+
+/// A stranger that connects and then, in the background, sends nothing (`dribble = false`) or, one byte every
+/// 20 ms, a hello length header followed by zeros, until the listener closes the connection.
+fn lurker(to: SocketAddr, dribble: bool) {
+    let mut s = TcpStream::connect(to).unwrap();
+    std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(60);
+        if dribble {
+            let hdr = (M1_BYTES as u64).to_le_bytes();
+            let mut sent = 0usize;
+            while Instant::now() < end && s.write_all(&[hdr.get(sent).copied().unwrap_or(0)]).is_ok() {
+                sent += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else {
+            s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let _ = std::io::copy(&mut s, &mut std::io::sink());
+        }
+    });
+}
+
+/// Run the three custodians and the client over TCP after `strangers(listener addresses)` has run, returning the
+/// setup time and the client's and custodian 0's signature counts.
+fn mesh_after(strangers: impl FnOnce(&[SocketAddr; 3]), session: u8) -> (Duration, usize, usize) {
+    let roster = Arc::new(roster_with(false));
+    let (l0, a0) = bind();
+    let (l1, a1) = bind();
+    let (lc, ac) = bind();
+    strangers(&[a0, a1, ac]);
+    std::thread::sleep(Duration::from_millis(50)); // the strangers are first in every backlog
+    let addrs = [Some(a0), Some(a1), None, Some(ac), None];
+    let ls = [Some(l0), Some(l1), None];
+    let client = endpoint(CLIENT_SEAT, &roster, session);
+    let eps: Vec<TcpEndpoint> = (0..3).map(|id| endpoint(id, &roster, session)).collect();
+    let (client_secret, c0_secret) = (client.secret.clone(), eps[0].secret.clone());
+    let t = Instant::now();
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = ls
+            .into_iter()
+            .zip(&eps)
+            .map(|(l, ep)| {
+                sc.spawn(move || {
+                    let m = ep.start_mesh(l.as_ref(), &addrs, false).unwrap();
+                    assert!(m.peers.iter().flatten().all(Link::is_authenticated) && m.client.is_authenticated());
+                })
+            })
+            .collect();
+        let cl = client.accept_custodians(&lc).unwrap();
+        assert_eq!(cl.len(), CUSTODIANS);
+        for h in hs {
+            h.join().unwrap();
+        }
+    });
+    (t.elapsed(), signs(&client_secret), signs(&c0_secret))
+}
+
+#[test]
+fn eight_random_bytes_before_the_custodians_do_not_cost_the_mesh() {
+    let (took, client_signs, c0_signs) = mesh_after(
+        |addrs| {
+            for &a in addrs {
+                std::thread::spawn(move || junk(a, &urandom32()[..8]));
+            }
+        },
+        11,
+    );
+    assert!(took < HANDSHAKE_BUDGET / 2, "setup waited on strangers: {took:?}");
+    // the client signs one M2 per custodian; custodian 0 one M2 per higher custodian plus hello and M3 to the client
+    assert_eq!((client_signs, c0_signs), (3, 4));
+}
+
+#[test]
+fn silent_and_dribbling_strangers_do_not_stall_setup() {
+    let (took, _, _) = mesh_after(
+        |addrs| {
+            for &a in addrs {
+                for i in 0..6 {
+                    lurker(a, i % 2 == 1);
+                }
+            }
+        },
+        12,
+    );
+    assert!(took < HANDSHAKE_BUDGET / 2, "setup waited on strangers: {took:?}");
+}
+
+#[test]
+fn a_dribbled_hello_times_out_at_the_absolute_deadline() {
+    let roster = Arc::new(roster_with(false));
+    let ep = endpoint(0, &roster, 7);
+    let (l, a) = bind();
+    lurker(a, true);
+    let (s, _) = l.accept().unwrap();
+    let t = Instant::now();
+    let r = respond(&ep, s, &Seats::new(|x| x == 1), t + Duration::from_millis(300));
+    assert_eq!(r.err().unwrap().kind(), ErrorKind::TimedOut);
+    assert!(t.elapsed() < Duration::from_millis(1500), "a byte every 20 ms stretched a 300 ms deadline to {:?}", t.elapsed());
+}
+
+#[test]
+fn a_listener_with_only_strangers_fails_at_the_setup_deadline() {
+    let roster = Arc::new(roster_with(false));
+    let mut client = endpoint(CLIENT_SEAT, &roster, 7);
+    client.setup_timeout = Duration::from_millis(400);
+    let (l, a) = bind();
+    lurker(a, true);
+    lurker(a, false);
+    let t = Instant::now();
+    assert_eq!(client.accept_custodians(&l).err().unwrap().kind(), ErrorKind::TimedOut);
+    assert!(t.elapsed() < Duration::from_millis(2000), "in-flight strangers held the loop: {:?}", t.elapsed());
+}
+
+/// Run `before` against a client listener that is already accepting, then connect the three real custodians as
+/// initiators. Returns the client's signature count after `before` and after setup.
+fn client_after(session: u8, before: impl FnOnce(&Roster, SocketAddr)) -> (usize, usize) {
+    let roster = Arc::new(roster_with(false));
+    let client = endpoint(CLIENT_SEAT, &roster, session);
+    let secret = client.secret.clone();
+    let (l, a) = bind();
+    std::thread::scope(|sc| {
+        let acc = sc.spawn(|| client.accept_custodians(&l));
+        before(&roster, a);
+        let junk_signs = signs(&secret);
+        for id in 0..CUSTODIANS {
+            let ep = endpoint(id, &roster, session);
+            initiate(&ep, TcpStream::connect(a).unwrap(), CLIENT_SEAT, soon()).unwrap();
+        }
+        assert_eq!(acc.join().unwrap().unwrap().len(), CUSTODIANS);
+        (junk_signs, signs(&secret))
+    })
+}
+
+#[test]
+fn junk_hellos_cost_the_responder_no_signature() {
+    let (junk_signs, total) = client_after(13, |roster, a| {
+        let stranger = SeatSecret::from_seeds(&[200; 32], &[201; 32]);
+        for i in 0..40u8 {
+            let mut forged = hello(&secret(0), 13, roster, 0, CLIENT_SEAT);
+            forged[8 + M1_BODY_BYTES + 5] ^= 1 + i % 7; // a valid-looking hello with a broken signature
+            let mut random = framed(&[0u8; M1_BYTES]);
+            random[8..].iter_mut().zip(urandom32().iter().cycle()).for_each(|(b, r)| *b = r.wrapping_add(i));
+            random[8..10].copy_from_slice(b"H2");
+            junk(a, &urandom32()[..8]);
+            junk(a, &random);
+            junk(a, &forged);
+            junk(a, &hello(&stranger, 13, roster, 0, CLIENT_SEAT)); // unpinned key
+            junk(a, &hello(&secret(1), 13, roster, 0, CLIENT_SEAT)); // a pinned key claiming another seat
+        }
+    });
+    assert_eq!(junk_signs, 0, "200 junk hellos made the responder sign");
+    assert_eq!(total, 3);
+}
+
+#[test]
+fn a_replayed_hello_buys_one_signature_at_most_and_cannot_finish() {
+    let (junk_signs, total) = client_after(14, |roster, a| {
+        let m1 = hello(&secret(0), 14, roster, 0, CLIENT_SEAT);
+        // first copy: the responder answers, but the replayer cannot sign M3 over the fresh transcript
+        let mut s = TcpStream::connect(a).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(&m1).unwrap();
+        assert_eq!(copy_frame(&mut s, false).unwrap().len(), 8 + M2_BYTES);
+        s.write_all(&framed(&[0u8; HYBRID_SIG_BYTES])).unwrap();
+        assert!(copy_frame(&mut s, true).is_none(), "no key confirmation for a replayer");
+        // second copy: refused before the responder signs again
+        junk(a, &m1);
+    });
+    assert_eq!(junk_signs, 1);
+    assert_eq!(total, 4);
+}
+
+#[test]
+fn a_second_authenticated_connection_for_a_filled_seat_is_refused() {
+    let roster = Arc::new(roster_with(false));
+    let client = endpoint(CLIENT_SEAT, &roster, 15);
+    let (l, a) = bind();
+    std::thread::scope(|sc| {
+        let acc = sc.spawn(|| client.accept_custodians(&l));
+        let ep0 = endpoint(0, &roster, 15);
+        initiate(&ep0, TcpStream::connect(a).unwrap(), CLIENT_SEAT, soon()).unwrap();
+        assert!(initiate(&ep0, TcpStream::connect(a).unwrap(), CLIENT_SEAT, soon()).is_err());
+        for id in 1..CUSTODIANS {
+            initiate(&endpoint(id, &roster, 15), TcpStream::connect(a).unwrap(), CLIENT_SEAT, soon()).unwrap();
+        }
+        assert_eq!(acc.join().unwrap().unwrap().len(), CUSTODIANS);
+    });
+}
+
+#[test]
+fn a_dribbled_session_frame_hits_its_frame_deadline() {
+    let roster = Arc::new(roster_with(false));
+    let (l0, a0) = bind();
+    let (lp, ap) = bind();
+    // forward the handshake, then deliver the first session frame one byte every 20 ms
+    std::thread::spawn(move || {
+        let (mut ri, _) = lp.accept().unwrap();
+        let mut wr = TcpStream::connect(a0).unwrap();
+        let (mut rr, mut wi) = (wr.try_clone().unwrap(), ri.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut rr, &mut wi);
+        });
+        for _ in 0..2 {
+            let f = copy_frame(&mut ri, false).unwrap();
+            wr.write_all(&f).unwrap();
+        }
+        let f = copy_frame(&mut ri, true).unwrap();
+        for b in f {
+            if wr.write_all(&[b]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let resp = std::thread::spawn({
+        let roster = roster.clone();
+        move || {
+            let mut ep = endpoint(0, &roster, 7);
+            ep.io_timeout = Duration::from_millis(300);
+            let (_, mut r) = respond_one(&ep, &l0, 1).unwrap();
+            let t = Instant::now();
+            (r.recv().map_err(|e| e.kind()), t.elapsed())
+        }
+    });
+    let mut i = initiate(&endpoint(1, &roster, 7), TcpStream::connect(ap).unwrap(), 0, soon()).unwrap();
+    i.send(&[7u8; 200]).unwrap();
+    let (got, took) = resp.join().unwrap();
+    assert_eq!(got, Err(ErrorKind::TimedOut));
+    assert!(took < Duration::from_millis(1500), "a byte every 20 ms stretched a 300 ms frame deadline to {took:?}");
 }

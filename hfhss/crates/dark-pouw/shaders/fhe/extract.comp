@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// The first r Z-coefficients of an R2 component whose rows are already in Z-coefficient form, as r R elements:
+//   o[zz 18 n + row] = s[row n + zz]      for zz < r, row < 18 n       (`C127Ring::extract_cols` after its INTT)
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer S { uint64_t s[]; };
+layout(set = 0, binding = 1) writeonly buffer O { uint64_t o[]; };
+layout(push_constant) uniform Push {
+    uint n;
+    uint rl; // 18 n
+    uint count; // r * rl
+    uint gx;
+} pc;
+
+void main() {
+    uint g = (gl_WorkGroupID.y * pc.gx + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    if (g >= pc.count) {
+        return;
+    }
+    uint zz = g / pc.rl, row = g - zz * pc.rl;
+    o[g] = s[row * pc.n + zz];
+}

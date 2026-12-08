@@ -37,7 +37,7 @@ use crate::bonsai_ternary_pouw::{settle_q5_lift, IntWeight, D_LWE5, SAMPLE_CAP5}
 use crate::pouw_receipt::{decode_signed_i40, encode_bc_row_i40};
 use crate::proof_freivalds::{signed_operand_digest, Settled};
 use crate::threshold_decrypt::{
-    client_collect_threshold_decrypt, q5_rows_remaining, BonsaiHintCustodianKey,
+    client_collect_threshold_decrypt, q5_rows_remaining, recover_q5_pre_hint_lease, BonsaiHintCustodianKey,
     NetworkedExt2Custodian, Q5DecryptionContext, ThresholdDecryptError, ThresholdDecryptParams,
     ThresholdLink, ThresholdMesh, ThresholdStream, MAX_HANDSHAKE_FRAME_BYTES,
 };
@@ -222,6 +222,7 @@ fn initiate(
 ) -> Result<ThresholdLink, Error> {
     let mut link = ThresholdLink::new(endpoint.connect()?);
     link.set_timeouts(HANDSHAKE_TIMEOUT)?;
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let secret = ephemeral_secret()?;
     let mut hello = HELLO_MAGIC.to_vec();
     hello.extend_from_slice(&[from, to]);
@@ -229,16 +230,16 @@ fn initiate(
     hello.extend_from_slice(&secret.public_key().0);
     link.send(&hello)?;
     let theirs: [u8; X448_LEN] =
-        link.recv_bounded(X448_LEN)?.try_into().map_err(|_| transport("handshake: malformed reply"))?;
+        link.recv_bounded_until(X448_LEN, deadline)?.try_into().map_err(|_| transport("handshake: malformed reply"))?;
     let (th, tx, rx) = channel_keys(&hello, &theirs, &secret, &theirs, pair_key)?;
     link.set_keys(tx, rx);
-    check_signature(peer, &th, true, &link.recv_bounded(ed448::SIGNATURE_LEN)?)?;
+    check_signature(peer, &th, true, &link.recv_bounded_until(ed448::SIGNATURE_LEN, deadline)?)?;
     link.send(&identity.sign(&handshake_signature_input(&th, false)).0)?;
     Ok(link)
 }
 
-fn read_hello(link: &mut ThresholdLink) -> Result<Hello, Error> {
-    let bytes = link.recv_bounded(MAX_HANDSHAKE_FRAME_BYTES)?;
+fn read_hello(link: &mut ThresholdLink, deadline: Instant) -> Result<Hello, Error> {
+    let bytes = link.recv_bounded_until(MAX_HANDSHAKE_FRAME_BYTES, deadline)?;
     if bytes.len() != HELLO_BYTES || &bytes[..8] != HELLO_MAGIC {
         return Err(transport("handshake: malformed hello"));
     }
@@ -253,6 +254,7 @@ fn read_hello(link: &mut ThresholdLink) -> Result<Hello, Error> {
 
 fn respond(
     link: &mut ThresholdLink, hello: &Hello, identity: &Ed448SigningKey, peer: &Ed448VerifyingKey, pair_key: &Digest,
+    deadline: Instant,
 ) -> Result<(), Error> {
     let secret = ephemeral_secret()?;
     let mine = secret.public_key().0;
@@ -260,7 +262,7 @@ fn respond(
     link.send(&mine)?;
     link.set_keys(tx, rx);
     link.send(&identity.sign(&handshake_signature_input(&th, true)).0)?;
-    check_signature(peer, &th, false, &link.recv_bounded(ed448::SIGNATURE_LEN)?)
+    check_signature(peer, &th, false, &link.recv_bounded_until(ed448::SIGNATURE_LEN, deadline)?)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -613,6 +615,7 @@ impl Custodian {
         }
         let state = PathBuf::from(&cfg.state_dir);
         std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
+        recover_q5_pre_hint_lease(&state, id, &cfg.pair_keys).map_err(|e| format!("lease recovery: {e:?}"))?;
         let weight = decode_weight_file(&std::fs::read(&cfg.weights).map_err(|e| format!("{}: {e}", cfg.weights))?)?;
         let key = BonsaiHintCustodianKey::from_coheld_weight(id, cfg.key_id, &weight, cfg.pair_keys)
             .map_err(|e| format!("{e:?}"))?;
@@ -644,17 +647,18 @@ impl Custodian {
     fn connection(&self, stream: ThresholdStream) -> Result<(), Error> {
         let mut link = ThresholdLink::new(stream);
         link.set_timeouts(HANDSHAKE_TIMEOUT)?;
-        let hello = read_hello(&mut link)?;
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let hello = read_hello(&mut link, deadline)?;
         if hello.to as usize != self.id {
             return Err(transport("handshake: addressed to another custodian"));
         }
         let from = hello.from as usize;
         if hello.from == ROLE_OWNER {
-            respond(&mut link, &hello, &self.identity, role_key(&self.roles, ROLE_OWNER)?, &[0; 32])?;
+            respond(&mut link, &hello, &self.identity, role_key(&self.roles, ROLE_OWNER)?, &[0; 32], deadline)?;
             link.set_timeouts(LINK_TIMEOUT)?;
             self.session(link)
         } else if from < 3 && from > self.id {
-            respond(&mut link, &hello, &self.identity, &self.roles[from], &self.pair_keys[from])?;
+            respond(&mut link, &hello, &self.identity, &self.roles[from], &self.pair_keys[from], deadline)?;
             link.set_timeouts(LINK_TIMEOUT)?;
             self.rendezvous.park(hello.session, from, link);
             Ok(())
@@ -936,8 +940,10 @@ mod tests {
         let out = std::thread::scope(|scope| {
             let server = scope.spawn(|| {
                 let mut link = ThresholdLink::new(listener.accept().unwrap().0);
-                let hello = read_hello(&mut link)?;
-                respond(&mut link, &hello, &responder, expect, pair.1)
+                link.set_timeouts(HANDSHAKE_TIMEOUT)?;
+                let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+                let hello = read_hello(&mut link, deadline)?;
+                respond(&mut link, &hello, &responder, expect, pair.1, deadline)
             });
             let client = initiate(&endpoint, 1, 0, &[9; 32], initiator, &responder_key, pair.0);
             (server.join().unwrap(), client)
@@ -961,14 +967,37 @@ mod tests {
     }
 
     #[test]
+    fn handshake_deadline_is_absolute_across_dribbled_partial_reads() {
+        let (mut raw, rx) = UnixStream::pair().unwrap();
+        let mut link = ThresholdLink::new(rx);
+        link.set_timeouts(Duration::from_millis(50)).unwrap();
+        let mut frame = (HELLO_BYTES as u64).to_le_bytes().to_vec();
+        frame.resize(8 + HELLO_BYTES, 0);
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for byte in frame {
+                    if raw.write_all(&[byte]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let out = read_hello(&mut link, Instant::now() + Duration::from_millis(60));
+            drop(link);
+            out
+        });
+        assert!(matches!(outcome, Err(Error::Transport(m)) if m.contains("deadline expired")));
+    }
+
+    #[test]
     fn stream_sections_reject_oversized_and_short_frames() {
         let (mut tx, mut rx) = linked();
         // A hello longer than the handshake cap is refused from its length prefix.
         tx.send(&vec![0; MAX_HANDSHAKE_FRAME_BYTES + 1]).unwrap();
-        assert!(matches!(read_hello(&mut rx), Err(Error::Transport(m)) if m.contains("exceeds cap")));
+        assert!(matches!(read_hello(&mut rx, Instant::now() + HANDSHAKE_TIMEOUT), Err(Error::Transport(m)) if m.contains("exceeds cap")));
         let (mut tx, mut rx) = linked();
         tx.send(&[0; HELLO_BYTES - 1]).unwrap();
-        assert!(matches!(read_hello(&mut rx), Err(Error::Transport(m)) if m.contains("malformed hello")));
+        assert!(matches!(read_hello(&mut rx, Instant::now() + HANDSHAKE_TIMEOUT), Err(Error::Transport(m)) if m.contains("malformed hello")));
         // A section frame must have exactly the length the header fixes.
         let (mut tx, mut rx) = linked();
         tx.send(&[0; 9]).unwrap();

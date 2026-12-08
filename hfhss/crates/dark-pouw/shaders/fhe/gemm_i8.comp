@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// The tensor GEMM of gemm.comp computed through packed unsigned 8-bit dot products (v_dot4_u32_u8 on RDNA2),
+// for measuring the byte-decomposed form against the native-word kernel. Same bindings, push block, output
+// routing and result (Montgomery, canonical) as gemm.comp.
+//
+// A canonical residue (< 2^54) is 7 bytes, x = sum_u x_u 2^(8u). Over a chunk of KC contraction steps,
+//   sum_k a[k] b[k] = sum_{d=0}^{12} 2^(8d) D_d,   D_d = sum_{u+v=d} sum_k a_u[k] b_v[k],
+// and every inner sum over 4 consecutive k is one dot product of two words of 4 packed bytes. Each D_d has at
+// most 7 terms of KC products below 2^16 each: 7 KC 65025 < 2^32 for KC = 32, so the u32 accumulators never
+// saturate. Per output and per 4 contraction steps: 49 dot products. The diagonals are recombined into 128 bits
+// (below KC p^2 < p 2^64) and Montgomery-reduced once per chunk.
+//
+// A workgroup of 16 x 16 invocations owns a (16 BR) x (16 BC) output tile; each invocation owns BR x BC outputs
+// (13 u32 accumulators each). BR = 2, BC = 1, KQ = 8 was the fastest of the 2 x 2, 4 x 2, 2 x 4, 1 x 2, 2 x 1 and
+// 4 x 4 blockings and KQ = 4, 8, 16 on the RX 6750 XT (4 x 4 spills: ten times slower). Operand rows of a chunk are staged in workgroup memory already byte-transposed: word
+// [row][u][k/4] packs byte u of 4 consecutive contraction steps.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+#ifndef BR
+#define BR 2u
+#endif
+#ifndef BC
+#define BC 1u
+#endif
+#define NB (BR * BC)
+#define TR (16u * BR)
+#define TC (16u * BC)
+#ifndef KQ
+#define KQ 8u
+#endif
+#define KC (4u * KQ)
+#define NBYTE 7u
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer GL { uint64_t gl[]; };
+layout(set = 0, binding = 1) readonly buffer GR { uint64_t gr[]; };
+layout(set = 0, binding = 2) writeonly buffer C0 { uint64_t c0[]; };
+layout(set = 0, binding = 3) writeonly buffer C1 { uint64_t c1[]; };
+layout(set = 0, binding = 4) writeonly buffer C2 { uint64_t c2[]; };
+layout(set = 0, binding = 5) writeonly buffer C3 { uint64_t c3[]; };
+layout(set = 0, binding = 6) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint n;
+    uint cols;
+    uint kdim;
+    uint pb;
+    uint mode;
+    uint r;
+    uint rp;
+} pc;
+
+// [row][byte][k/4]
+shared uint sl[TR * NBYTE * KQ];
+shared uint sr[TC * NBYTE * KQ];
+
+void store(uint l, uint i, uint j, uint64_t res) {
+    uint n = pc.n;
+    if (j >= pc.cols || i >= 2u * n) {
+        return;
+    }
+    uint hx = i >= n ? 1u : 0u, x = i - hx * n;
+    uint comp, dst;
+    if (pc.mode == 0u) {
+        uint hz = j >= n ? 1u : 0u, z = j - hz * n;
+        comp = hx + 2u * hz;
+        dst = (l * n + x) * n + z;
+    } else if (j < pc.r) {
+        comp = hx;
+        dst = j * 18u * n + l * n + x;
+    } else if (j < pc.rp) {
+        return;
+    } else {
+        comp = 2u + hx;
+        dst = (l * n + x) * n + (j - pc.rp);
+    }
+    if (comp == 0u) {
+        c0[dst] = res;
+    } else if (comp == 1u) {
+        c1[dst] = res;
+    } else if (comp == 2u) {
+        c2[dst] = res;
+    } else {
+        c3[dst] = res;
+    }
+}
+
+void main() {
+    uint lr = gl_LocalInvocationID.y, lc = gl_LocalInvocationID.x, lid = lr * 16u + lc;
+    uint rows = 2u * pc.n, K = pc.kdim, l = gl_WorkGroupID.z;
+    uint i0 = gl_WorkGroupID.y * TR, j0 = gl_WorkGroupID.x * TC;
+    uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
+    uint64_t res[NB];
+    [[unroll]] for (uint q = 0u; q < NB; q++) {
+        res[q] = 0ul;
+    }
+    for (uint k0 = 0u; k0 < K; k0 += KC) {
+        // Stage: invocation e packs 4 consecutive contraction steps of one row (zero past K).
+        for (uint e = lid; e < (TR + TC) * KQ; e += 256u) {
+            uint side = e < TR * KQ ? 0u : 1u, rem = side == 0u ? e : e - TR * KQ;
+            uint rr = rem / KQ, kq = rem - rr * KQ;
+            uint w[NBYTE];
+            [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                w[u] = 0u;
+            }
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                uint k = k0 + 4u * kq + t;
+                uint64_t v = 0ul;
+                if (k < K) {
+                    if (side == 0u) {
+                        v = (i0 + rr) < rows ? gl[(l * rows + i0 + rr) * K + k] : 0ul;
+                    } else {
+                        v = (j0 + rr) < pc.cols ? gr[(l * pc.cols + j0 + rr) * K + k] : 0ul;
+                    }
+                }
+                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                    w[u] |= uint((v >> (8u * u)) & 0xFFul) << (8u * t);
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                if (side == 0u) {
+                    sl[(rr * NBYTE + u) * KQ + kq] = w[u];
+                } else {
+                    sr[(rr * NBYTE + u) * KQ + kq] = w[u];
+                }
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+        uint dacc[NB * 13u];
+        [[unroll]] for (uint q = 0u; q < NB * 13u; q++) {
+            dacc[q] = 0u;
+        }
+        for (uint kq = 0u; kq < KQ; kq++) {
+            uint a[BR * NBYTE], b[BC * NBYTE];
+            [[unroll]] for (uint s = 0u; s < BR; s++) {
+                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                    a[s * NBYTE + u] = sl[((BR * lr + s) * NBYTE + u) * KQ + kq];
+                }
+            }
+            [[unroll]] for (uint s = 0u; s < BC; s++) {
+                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                    b[s * NBYTE + u] = sr[((BC * lc + s) * NBYTE + u) * KQ + kq];
+                }
+            }
+            [[unroll]] for (uint q = 0u; q < NB; q++) {
+                uint sa = (q / BC) * NBYTE, sb = (q % BC) * NBYTE;
+                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                    [[unroll]] for (uint v = 0u; v < NBYTE; v++) {
+                        dacc[q * 13u + u + v] = dotPacked4x8AccSatEXT(a[sa + u], b[sb + v], dacc[q * 13u + u + v]);
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint q = 0u; q < NB; q++) {
+            uint64_t lo = 0ul, hi = 0ul;
+            [[unroll]] for (uint d = 0u; d < 13u; d++) {
+                uint64_t dv = uint64_t(dacc[q * 13u + d]);
+                uint sh = 8u * d;
+                if (sh < 64u) {
+                    uint64_t t = dv << sh;
+                    lo += t;
+                    hi += (sh == 0u ? 0ul : dv >> (64u - sh)) + (lo < t ? 1ul : 0ul);
+                } else {
+                    hi += dv << (sh - 64u);
+                }
+            }
+            res[q] = addmod(res[q], redc(hi, lo, p, mu), p);
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    [[unroll]] for (uint q = 0u; q < NB; q++) {
+        store(l, i0 + BR * lr + q / BC, j0 + BC * lc + q % BC, res[q]);
+    }
+}
