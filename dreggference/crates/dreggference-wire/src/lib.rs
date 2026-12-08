@@ -23,9 +23,12 @@ pub mod anon_pool;
 pub mod ed25519_strict;
 pub mod ed448_slash;
 pub mod mldsa44;
+pub mod pay_channel;
+pub mod pool_spend;
 pub mod pq_receipt;
 pub mod protocol;
 pub mod receipt;
+pub mod scan_slash;
 pub mod tab_escrow;
 
 /// The shared `PayWord` tick / voucher core (`DTIK0001` / `DVCH0001`, single-block `Keccak-256`).

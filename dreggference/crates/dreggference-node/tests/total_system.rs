@@ -187,8 +187,14 @@ fn chain_double(accounts: Accounts) -> String {
 
 /// Open a lamport `DRGTAB01` escrow from a fresh payer to `worker`: write the payer session file
 /// `open-tab` would write and put the account `OPEN_PQ_TAB` would create on the chain double.
-fn open_tab(accounts: &Accounts, program: Address, worker: Address, session: &Path, salt: u8) {
-    let payer = Address::new_unique();
+fn open_tab(
+    accounts: &Accounts,
+    program: Address,
+    worker: Address,
+    payer: Address,
+    session: &Path,
+    salt: u8,
+) {
     let terms = PqTabTerms {
         nonce: [salt; 32],
         allowance_id: [0x5A; 32],
@@ -242,7 +248,7 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         "--max-rows",
         "2",
         "--out",
-        &path("m.sketch"),
+        &path("m.dsketch"),
     ]);
 
     let serve = |cheat: bool| {
@@ -292,12 +298,14 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         .collect();
 
     let url = worker.field("url");
-    let (sketch, input, out) = (path("m.sketch"), path("x.i8"), path("y.i64"));
+    let (sketch, input, out) = (path("m.dsketch"), path("x.i8"), path("y.i64"));
 
     // 1. Two prompts over persistent DRGBIN01 (0 B raw weights on client, 0 committees), each
     //    paid in PayWord ticks from the escrow session after its pre-decrypt check.
     let session = path("tab.session");
-    open_tab(&accounts, program_id, worker_key.pubkey(), Path::new(&session), 0x41);
+    // The escrow's payer signs the bind of every session `query` stages.
+    let (payer_kp, payer_key) = keypair_file(d, "payer.json");
+    open_tab(&accounts, program_id, worker_key.pubkey(), payer_key.pubkey(), Path::new(&session), 0x41);
     let stdout = ok(&[
         "--rpc-url",
         &rpc,
@@ -308,9 +316,11 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         &url,
         "--tab-session",
         &session,
+        "--keypair",
+        &payer_kp,
         "--client-tier",
         "browser",
-        "--sketch",
+        "--dsketch",
         &sketch,
         "--input",
         &input,
@@ -342,9 +352,11 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         &url,
         "--tab-session",
         &session,
+        "--keypair",
+        &payer_kp,
         "--client-tier",
         "browser",
-        "--sketch",
+        "--dsketch",
         &sketch,
         "--input",
         &input,
@@ -365,7 +377,14 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
     // 3. A worker that flips one coefficient is refused pre-decrypt (0 sk reads, 0 ticks).
     let cheat = serve(true);
     let session_cheat = path("tab-cheat.session");
-    open_tab(&accounts, program_id, worker_key.pubkey(), Path::new(&session_cheat), 0x43);
+    open_tab(
+        &accounts,
+        program_id,
+        worker_key.pubkey(),
+        payer_key.pubkey(),
+        Path::new(&session_cheat),
+        0x43,
+    );
     let err = fails(&[
         "--rpc-url",
         &rpc,
@@ -376,9 +395,11 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         &cheat.field("url"),
         "--tab-session",
         &session_cheat,
+        "--keypair",
+        &payer_kp,
         "--client-tier",
         "browser",
-        "--sketch",
+        "--dsketch",
         &sketch,
         "--input",
         &input,

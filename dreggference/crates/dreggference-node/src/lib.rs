@@ -3,7 +3,7 @@
 //! node, `Everyday80` 58-bit `StreamReinsPIRe` client, post-quantum `DRGTAB01` `PayWord` escrow
 //! sessions (the only payment path: every answer is paid in `DTIK0001` ticks released after it
 //! verified, and settled by `CLAIM_PQ_TAB_TICKS`), `Dispute58` / `Ed448` slashing evidence, and
-//! Solana RPC / LiteSVM drivers.
+//! Solana JSON-RPC drivers (the in-process LiteSVM harness is behind the `litesvm-harness` feature).
 
 pub mod admissibility;
 pub mod binwire;
@@ -14,16 +14,25 @@ pub mod cli_total;
 mod connections;
 pub mod dsketch;
 pub mod dpw_packed_gpu;
+pub mod fast_lm_head;
 pub mod gguf_import;
 pub mod http_node;
 pub mod inference;
 pub mod mtp_conveyor;
-pub mod ntt_q;
+pub mod onion_transport;
+pub mod operator_keys;
 pub mod passkey;
+pub mod preflight;
 pub mod receipt_pq;
+pub mod settlement;
 pub mod stream_dispute;
 pub mod stream_failover;
 pub mod worker_ed448;
+
+pub use operator_keys::{
+    derive_operator_keys, derive_operator_keys_from_file, derive_operator_keys_from_keypair,
+    OperatorKeys,
+};
 
 use thiserror::Error;
 

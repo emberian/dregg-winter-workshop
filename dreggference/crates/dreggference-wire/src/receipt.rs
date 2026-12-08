@@ -55,6 +55,7 @@ pub fn dispute58_width(k: u32) -> bool {
 }
 
 pub const STREAM_RECEIPT_DOMAIN: &[u8; 15] = b"DRGCHN/SRCPT/v1";
+pub const WORKER_STREAM_RECEIPT_DOMAIN: &[u8; 15] = b"DRGCHN/SRCPT/v2";
 pub const STREAM_ATTEST_DOMAIN: &[u8; 15] = b"DRGCHN/SATTS/v1";
 pub const QAUTH_DOMAIN: &[u8; 15] = b"DRGCHN/QAUTH/v1";
 pub const STREAM_ATTEST_MESSAGE_LEN: usize = 15 + 32;
@@ -200,6 +201,129 @@ impl StreamReceipt {
             return Err("StreamReceipt issued_slot is skewed into the future");
         }
         Ok(())
+    }
+}
+
+/// The two fields a `DRGCHN/SRCPT/v2` body adds to the court's common receipt statement.
+/// The `Ed448` signature itself is not needed on chain: the accepted `ML-DSA-44` job attests the
+/// same digest, while `OperatorNodeIdentity` pins both of these fields to the bonded operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerReceiptBinding {
+    pub ed448_pk: [u8; 57],
+    pub mldsa44_pk_hash: [u8; 32],
+}
+
+impl WorkerReceiptBinding {
+    pub const LEN: usize = 57 + 32;
+}
+
+/// Canonical `289 B` body signed by live workers under `DRGCHN/SRCPT/v2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerStreamReceiptBody {
+    pub channel: [u8; 32],
+    pub worker_ed448_pk: [u8; 57],
+    pub model_id: u64,
+    pub matrix_idx: u32,
+    pub m_rows: u32,
+    pub seq: u64,
+    pub issued_slot: u64,
+    pub query_root: [u8; 32],
+    pub ksk_root: [u8; 32],
+    pub y_root: [u8; 32],
+    pub b_star_root: [u8; 32],
+    pub fee: u64,
+    pub mldsa44_pk_hash: [u8; 32],
+}
+
+impl WorkerStreamReceiptBody {
+    pub const LEN: usize = 32 + 57 + 8 + 4 + 4 + 8 + 8 + 32 * 4 + 8 + 32;
+
+    pub fn from_dispute_receipt(receipt: &StreamReceipt, binding: WorkerReceiptBinding) -> Self {
+        Self {
+            channel: receipt.tab,
+            worker_ed448_pk: binding.ed448_pk,
+            model_id: receipt.model_id,
+            matrix_idx: receipt.matrix_idx,
+            m_rows: receipt.m_rows,
+            seq: receipt.seq,
+            issued_slot: receipt.issued_slot,
+            query_root: receipt.query_root,
+            ksk_root: receipt.ksk_root,
+            y_root: receipt.y_root,
+            b_star_root: receipt.b_star_root,
+            fee: receipt.fee,
+            mldsa44_pk_hash: binding.mldsa44_pk_hash,
+        }
+    }
+
+    pub fn binding(&self) -> WorkerReceiptBinding {
+        WorkerReceiptBinding {
+            ed448_pk: self.worker_ed448_pk,
+            mldsa44_pk_hash: self.mldsa44_pk_hash,
+        }
+    }
+
+    /// Project to the common statement the `Dispute58` court judges; `worker` is the Solana
+    /// operator identity from `OperatorBond`, not the `57 B` worker transport key.
+    pub fn to_dispute_receipt(&self, worker: [u8; 32]) -> StreamReceipt {
+        StreamReceipt {
+            tab: self.channel,
+            worker,
+            model_id: self.model_id,
+            matrix_idx: self.matrix_idx,
+            m_rows: self.m_rows,
+            seq: self.seq,
+            issued_slot: self.issued_slot,
+            query_root: self.query_root,
+            ksk_root: self.ksk_root,
+            y_root: self.y_root,
+            b_star_root: self.b_star_root,
+            fee: self.fee,
+        }
+    }
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..32].copy_from_slice(&self.channel);
+        out[32..89].copy_from_slice(&self.worker_ed448_pk);
+        out[89..97].copy_from_slice(&self.model_id.to_le_bytes());
+        out[97..101].copy_from_slice(&self.matrix_idx.to_le_bytes());
+        out[101..105].copy_from_slice(&self.m_rows.to_le_bytes());
+        out[105..113].copy_from_slice(&self.seq.to_le_bytes());
+        out[113..121].copy_from_slice(&self.issued_slot.to_le_bytes());
+        out[121..153].copy_from_slice(&self.query_root);
+        out[153..185].copy_from_slice(&self.ksk_root);
+        out[185..217].copy_from_slice(&self.y_root);
+        out[217..249].copy_from_slice(&self.b_star_root);
+        out[249..257].copy_from_slice(&self.fee.to_le_bytes());
+        out[257..289].copy_from_slice(&self.mldsa44_pk_hash);
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() != Self::LEN {
+            return None;
+        }
+        Some(Self {
+            channel: array(src, 0),
+            worker_ed448_pk: src[32..89].try_into().ok()?,
+            model_id: word(src, 89),
+            matrix_idx: u32::from_le_bytes(src[97..101].try_into().ok()?),
+            m_rows: u32::from_le_bytes(src[101..105].try_into().ok()?),
+            seq: word(src, 105),
+            issued_slot: word(src, 113),
+            query_root: array(src, 121),
+            ksk_root: array(src, 153),
+            y_root: array(src, 185),
+            b_star_root: array(src, 217),
+            fee: word(src, 249),
+            mldsa44_pk_hash: array(src, 257),
+        })
+    }
+
+    /// `SHA-256("DRGCHN/SRCPT/v2" || body_289)`, exactly the digest signed by both worker keys.
+    pub fn digest(&self, h: Hashv) -> [u8; 32] {
+        h(&[WORKER_STREAM_RECEIPT_DOMAIN, &self.encode()])
     }
 }
 
@@ -439,13 +563,16 @@ pub struct BondDisputeRecord {
     pub challenger: [u8; 32],
     pub dispute58_pda: [u8; 32],
     pub receipt_digest: [u8; 32],
+    /// The disputed receipt's `tab`: whose payer the finder share of a slash belongs to
+    /// ([`TabPayerProof`]).
+    pub tab: [u8; 32],
     pub issued_slot: u64,
     pub deadline_slot: u64,
     pub bump: u8,
 }
 
 impl BondDisputeRecord {
-    pub const LEN: usize = 8 + 4 * 32 + 2 * 8 + 1; // 153 B
+    pub const LEN: usize = 8 + 5 * 32 + 2 * 8 + 1; // 185 B
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() != Self::LEN {
@@ -456,9 +583,10 @@ impl BondDisputeRecord {
         dst[40..72].copy_from_slice(&self.challenger);
         dst[72..104].copy_from_slice(&self.dispute58_pda);
         dst[104..136].copy_from_slice(&self.receipt_digest);
-        dst[136..144].copy_from_slice(&self.issued_slot.to_le_bytes());
-        dst[144..152].copy_from_slice(&self.deadline_slot.to_le_bytes());
-        dst[152] = self.bump;
+        dst[136..168].copy_from_slice(&self.tab);
+        dst[168..176].copy_from_slice(&self.issued_slot.to_le_bytes());
+        dst[176..184].copy_from_slice(&self.deadline_slot.to_le_bytes());
+        dst[184] = self.bump;
         Some(())
     }
 
@@ -471,11 +599,132 @@ impl BondDisputeRecord {
             challenger: array(src, 40),
             dispute58_pda: array(src, 72),
             receipt_digest: array(src, 104),
-            issued_slot: word(src, 136),
-            deadline_slot: word(src, 144),
-            bump: src[152],
+            tab: array(src, 136),
+            issued_slot: word(src, 168),
+            deadline_slot: word(src, 176),
+            bump: src[184],
         })
     }
+}
+
+/// Opens a receipt's `tab` address to the key that paid for the query, the only key a slash of
+/// that receipt pays its finder share to.
+///
+/// The worker signs `tab` and the client's `QAUTH` names it, but neither signature names the
+/// client: any key can sign a `QAUTH` over a receipt's public fields, so the key that signed one
+/// identifies nobody. A `tab` is the program address of an escrow or channel whose seeds contain
+/// its payer, and only that payer's seeds derive it. The body of `SETTLE_BOND_SLASH` and
+/// `INSTANT_SCAN_COLUMN_SLASH` is one of these, or empty:
+///
+/// ```text
+/// PqTab       payer(32) || nonce(32) || bump(1)                                   65 B
+///             tab = [SEED_PQ_TAB, payer, nonce, bump]
+/// PayChannel  owner(32) || vault_nonce(32) || vault_bump(1) || channel_id(32) || channel_bump(1)   98 B
+///             tab = [SEED_PAY_CHANNEL, [SEED_USER_VAULT, owner, vault_nonce, vault_bump], channel_id, channel_bump]
+/// ```
+///
+/// With an empty body the whole slash goes to the treasury. A receipt with a nonzero `tab` takes
+/// an empty body only once its payer's priority has lapsed ([`finder_priority_end`] for the scan
+/// path, the dispute record's `deadline_slot` for the court path), so nobody else can burn the
+/// payer's share by slashing first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabPayerProof {
+    PqTab { payer: [u8; 32], nonce: [u8; 32], bump: u8 },
+    PayChannel {
+        owner: [u8; 32],
+        vault_nonce: [u8; 32],
+        vault_bump: u8,
+        channel_id: [u8; 32],
+        channel_bump: u8,
+    },
+}
+
+impl TabPayerProof {
+    pub const PQ_TAB_LEN: usize = 32 + 32 + 1;
+    pub const PAY_CHANNEL_LEN: usize = 32 + 32 + 1 + 32 + 1;
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        match body.len() {
+            Self::PQ_TAB_LEN => Some(Self::PqTab {
+                payer: array(body, 0),
+                nonce: array(body, 32),
+                bump: body[64],
+            }),
+            Self::PAY_CHANNEL_LEN => Some(Self::PayChannel {
+                owner: array(body, 0),
+                vault_nonce: array(body, 32),
+                vault_bump: body[64],
+                channel_id: array(body, 65),
+                channel_bump: body[97],
+            }),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::PAY_CHANNEL_LEN);
+        match self {
+            Self::PqTab { payer, nonce, bump } => {
+                out.extend_from_slice(payer);
+                out.extend_from_slice(nonce);
+                out.push(*bump);
+            }
+            Self::PayChannel { owner, vault_nonce, vault_bump, channel_id, channel_bump } => {
+                out.extend_from_slice(owner);
+                out.extend_from_slice(vault_nonce);
+                out.push(*vault_bump);
+                out.extend_from_slice(channel_id);
+                out.push(*channel_bump);
+            }
+        }
+        out
+    }
+
+    /// The key the finder share is paid to.
+    pub fn payer(&self) -> &[u8; 32] {
+        match self {
+            Self::PqTab { payer, .. } => payer,
+            Self::PayChannel { owner, .. } => owner,
+        }
+    }
+
+    /// Whether `tab` is the address this proof derives. `program_address` is the layer's
+    /// `create_program_address` under the settlement program (`None` for seeds on the curve).
+    pub fn derives(
+        &self,
+        tab: &[u8; 32],
+        mut program_address: impl FnMut(&[&[u8]]) -> Option<[u8; 32]>,
+    ) -> bool {
+        let derived = match self {
+            Self::PqTab { payer, nonce, bump } => {
+                program_address(&[crate::tab_escrow::SEED_PQ_TAB, payer, nonce, &[*bump]])
+            }
+            Self::PayChannel { owner, vault_nonce, vault_bump, channel_id, channel_bump } => {
+                program_address(&[
+                    crate::pay_channel::SEED_USER_VAULT,
+                    owner,
+                    vault_nonce,
+                    &[*vault_bump],
+                ])
+                .and_then(|vault| {
+                    program_address(&[
+                        crate::pay_channel::SEED_PAY_CHANNEL,
+                        &vault,
+                        channel_id,
+                        &[*channel_bump],
+                    ])
+                })
+            }
+        };
+        *tab != [0u8; 32] && derived == Some(*tab)
+    }
+}
+
+/// Last slot at which only the payer of a receipt's nonzero `tab` may be the finder of an
+/// `INSTANT_SCAN_COLUMN_SLASH`: half the challenge window after the receipt was issued.
+pub const fn finder_priority_end(issued_slot: u64, challenge_window_slots: u64) -> u64 {
+    issued_slot.saturating_add(challenge_window_slots / 2)
 }
 
 /// Zero-copy borrowed view of `OPEN_BOND_DISPUTE` instruction body (`0 B` heap on SBF).
@@ -495,6 +744,8 @@ pub struct OpenBondDisputeArgsRef<'a> {
     pub client_pubkey: [u8; 32],
     /// Signed client slot freshness floor (`receipt.issued_slot >= min_slot`).
     pub min_slot: u64,
+    /// `Some` selects the `289 B` `DRGCHN/SRCPT/v2` digest and pinned worker identity gate.
+    pub worker_binding: Option<WorkerReceiptBinding>,
     pub manifest: Option<ManifestProofRef<'a>>,
     pub h_manifest: Option<ManifestProofRef<'a>>,
     pub b_star_opening: Option<(u32, u32, u64, &'a [u8])>,
@@ -504,7 +755,7 @@ impl<'a> OpenBondDisputeArgsRef<'a> {
     pub fn decode(body: &'a [u8]) -> Option<Self> {
         let mut r = Reader(body);
         let flags = r.u8()?;
-        if flags & !0x0f != 0 {
+        if flags & !0x1f != 0 {
             return None;
         }
         let tab = if flags & 0x01 != 0 {
@@ -523,6 +774,14 @@ impl<'a> OpenBondDisputeArgsRef<'a> {
         let b_star_root = r.array()?;
         let client_pubkey = r.array()?;
         let min_slot = r.u64()?;
+        let worker_binding = if flags & 0x10 != 0 {
+            Some(WorkerReceiptBinding {
+                ed448_pk: r.take(57)?.try_into().ok()?,
+                mldsa44_pk_hash: r.array()?,
+            })
+        } else {
+            None
+        };
         let manifest = if flags & 0x02 != 0 {
             Some(ManifestProofRef {
                 entry: ManifestEntry::read(&mut r)?,
@@ -561,6 +820,7 @@ impl<'a> OpenBondDisputeArgsRef<'a> {
             b_star_root,
             client_pubkey,
             min_slot,
+            worker_binding,
             manifest,
             h_manifest,
             b_star_opening,
@@ -584,6 +844,14 @@ impl<'a> OpenBondDisputeArgsRef<'a> {
         }
     }
 
+    pub fn receipt_digest(&self, worker: [u8; 32], model_id: u64, h: Hashv) -> [u8; 32] {
+        let receipt = self.into_receipt(worker, model_id);
+        match self.worker_binding {
+            Some(binding) => WorkerStreamReceiptBody::from_dispute_receipt(&receipt, binding).digest(h),
+            None => receipt.digest(h),
+        }
+    }
+
     pub fn qauth_message(&self) -> [u8; QAUTH_MESSAGE_LEN] {
         qauth_message(
             &self.tab,
@@ -603,6 +871,8 @@ pub struct OpenBondDisputeArgs {
     pub receipt: StreamReceipt,
     pub client_pubkey: [u8; 32],
     pub min_slot: u64,
+    /// `Some` encodes and digests this dispute as a live worker `DRGCHN/SRCPT/v2` receipt.
+    pub worker_binding: Option<WorkerReceiptBinding>,
     pub manifest: Option<ManifestProof>,
     pub h_manifest: Option<ManifestProof>,
     pub b_star_opening: Option<(u32, u32, u64, Vec<u8>)>,
@@ -610,6 +880,36 @@ pub struct OpenBondDisputeArgs {
 
 #[cfg(feature = "alloc")]
 impl OpenBondDisputeArgs {
+    /// Convert a live `289 B` worker receipt body into the exact instruction arguments the court
+    /// verifies. `operator` is the bonded Solana owner looked up from its `OperatorNodeIdentity`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_worker_receipt(
+        worker: WorkerStreamReceiptBody,
+        operator: [u8; 32],
+        client_pubkey: [u8; 32],
+        min_slot: u64,
+        manifest: Option<ManifestProof>,
+        h_manifest: Option<ManifestProof>,
+        b_star_opening: Option<(u32, u32, u64, Vec<u8>)>,
+    ) -> Self {
+        Self {
+            receipt: worker.to_dispute_receipt(operator),
+            client_pubkey,
+            min_slot,
+            worker_binding: Some(worker.binding()),
+            manifest,
+            h_manifest,
+            b_star_opening,
+        }
+    }
+
+    pub fn receipt_digest(&self, h: Hashv) -> [u8; 32] {
+        match self.worker_binding {
+            Some(binding) => WorkerStreamReceiptBody::from_dispute_receipt(&self.receipt, binding).digest(h),
+            None => self.receipt.digest(h),
+        }
+    }
+
     pub fn qauth_message(&self) -> [u8; QAUTH_MESSAGE_LEN] {
         qauth_message(
             &self.receipt.tab,
@@ -636,6 +936,9 @@ impl OpenBondDisputeArgs {
             assert_eq!(p.len() % 32, 0);
             flags |= 0x08;
         }
+        if self.worker_binding.is_some() {
+            flags |= 0x10;
+        }
         let mut out = alloc::vec![ix::OPEN_BOND_DISPUTE, flags];
         if self.receipt.tab != [0u8; 32] {
             out.extend_from_slice(&self.receipt.tab);
@@ -651,6 +954,10 @@ impl OpenBondDisputeArgs {
         out.extend_from_slice(&self.receipt.b_star_root);
         out.extend_from_slice(&self.client_pubkey);
         out.extend_from_slice(&self.min_slot.to_le_bytes());
+        if let Some(binding) = self.worker_binding {
+            out.extend_from_slice(&binding.ed448_pk);
+            out.extend_from_slice(&binding.mldsa44_pk_hash);
+        }
         if let Some(ref m) = self.manifest {
             out.extend_from_slice(&m.entry.encode());
             write_path(&mut out, &m.path);
@@ -837,6 +1144,7 @@ mod tests {
             receipt,
             client_pubkey: [0x77; 32],
             min_slot: 1000,
+            worker_binding: None,
             manifest: None,
             h_manifest: None,
             b_star_opening: Some((3, 17, 12345, alloc::vec![0xAB; 64])),
@@ -849,5 +1157,33 @@ mod tests {
         assert_eq!(dec.min_slot, 1000);
         assert_eq!(dec.qauth_message(), args.qauth_message());
         assert_eq!(dec.b_star_opening, Some((3, 17, 12345, &[0xAB; 64][..])));
+
+        let binding = WorkerReceiptBinding {
+            ed448_pk: [0x91; 57],
+            mldsa44_pk_hash: [0xA1; 32],
+        };
+        let worker = WorkerStreamReceiptBody::from_dispute_receipt(&receipt, binding);
+        assert_eq!(WorkerStreamReceiptBody::LEN, 289);
+        assert_eq!(WorkerStreamReceiptBody::decode(&worker.encode()), Some(worker));
+        assert_eq!(worker.to_dispute_receipt(receipt.worker), receipt);
+        let worker_args = OpenBondDisputeArgs::from_worker_receipt(
+            worker,
+            receipt.worker,
+            args.client_pubkey,
+            args.min_slot,
+            args.manifest.clone(),
+            args.h_manifest.clone(),
+            args.b_star_opening.clone(),
+        );
+        let worker_enc = worker_args.encode();
+        let worker_dec = OpenBondDisputeArgsRef::decode(&worker_enc[1..]).unwrap();
+        assert_eq!(worker_dec.worker_binding, Some(binding));
+        assert_eq!(worker_args.receipt_digest(sha256), worker.digest(sha256));
+        assert_eq!(
+            worker_dec.receipt_digest(receipt.worker, receipt.model_id, sha256),
+            worker.digest(sha256)
+        );
+        assert_ne!(worker_args.receipt_digest(sha256), args.receipt_digest(sha256));
+        assert!(OpenBondDisputeArgsRef::decode(&worker_enc[1..worker_enc.len() - 1]).is_none());
     }
 }

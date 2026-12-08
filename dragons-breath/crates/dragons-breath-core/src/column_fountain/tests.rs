@@ -779,6 +779,7 @@ fn slash_cert_to_fraud_envelope_verifies_on_chain_and_rejects_mismatches() {
     let worker_nonce = [0xABu8; 32];
     let pq_root = [0xCDu8; 32];
     let (sks, vks) = keys(5);
+    let pq_keys: Vec<FraudStatementPqKey> = sks.iter().map(FraudStatementPqKey::from_ed448).collect();
 
     let mut signed = Vec::new();
     for t in 0..5u32 {
@@ -795,6 +796,7 @@ fn slash_cert_to_fraud_envelope_verifies_on_chain_and_rejects_mismatches() {
             epoch,
             worker_nonce,
             pq_root,
+            &pq_keys[t as usize],
             &sks[t as usize],
         ));
     }
@@ -819,8 +821,14 @@ fn slash_cert_to_fraud_envelope_verifies_on_chain_and_rejects_mismatches() {
     assert_eq!(env.accused_pk, vks[&3]);
     assert!(env.equivocation_b.is_none());
     env.verify().expect("DRGSLSH1 FraudProofEnvelope must verify");
-    verify_accused_signed_statement(&env.accused_pk, &env.pq_root, &env.stmt_a, &env.sig_a)
-        .expect("zero-alloc on-chain verifier must accept DRGSLSH1 statement");
+    verify_accused_signed_statement(
+        &env.accused_pk,
+        &env.pq_root,
+        &env.stmt_a,
+        &env.sig_a,
+        &cert.accused_response().unwrap().pq,
+    )
+    .expect("zero-alloc on-chain verifier must accept the conjunctive statement");
 
     // Canonical wire round-trip
     let wire = env.to_bytes();
@@ -849,6 +857,7 @@ fn slash_cert_to_fraud_envelope_verifies_on_chain_and_rejects_mismatches() {
         epoch,
         worker_nonce,
         pq_root,
+        &pq_keys[0],
         &sks[0],
     );
     assert!(honest_resp.freivalds_hint_matches());
@@ -864,11 +873,30 @@ fn slash_cert_to_fraud_envelope_verifies_on_chain_and_rejects_mismatches() {
         worker_nonce,
         pq_root,
         Some(fadd(honest_eval, 1)),
+        &pq_keys[0],
         &sks[0],
     );
     corrupt_resp.verify(&vks[&0]).unwrap();
     assert!(!corrupt_resp.freivalds_hint_matches());
-    let (fstmt, fsig, fwit) = corrupt_resp.to_onchain_freivalds_fault_witness().unwrap();
-    assert_eq!(&fwit[..9], b"DRGCFLT1\x01");
-    verify_accused_signed_statement(&vks[&0], &pq_root, &fstmt, &fsig).unwrap();
+    let proof = corrupt_resp.to_onchain_freivalds_fault_witness().unwrap();
+    assert_eq!(&proof.witness[..9], b"DRGCFLT1\x01");
+    proof.verify(&vks[&0], &pq_root).unwrap();
+    verify_accused_signed_statement(&vks[&0], &pq_root, &proof.stmt, &proof.sig, &proof.pq)
+        .unwrap();
+
+    let mut missing_pq = corrupt_resp.clone();
+    missing_pq.pq = PqAttestation::UNSIGNED;
+    assert_eq!(missing_pq.verify(&vks[&0]), Err(CertError::Signature));
+    assert_eq!(
+        missing_pq.to_onchain_freivalds_fault_witness(),
+        Err(CertError::Signature)
+    );
+
+    let mut bad_freivalds_pq = corrupt_resp.clone();
+    bad_freivalds_pq.freivalds.as_mut().unwrap().pq.signature[0] ^= 1;
+    assert_eq!(bad_freivalds_pq.verify(&vks[&0]), Err(CertError::Signature));
+
+    let mut grafted_freivalds_key = corrupt_resp.clone();
+    grafted_freivalds_key.freivalds.as_mut().unwrap().pq.pk[0] ^= 1;
+    assert_eq!(grafted_freivalds_key.verify(&vks[&0]), Err(CertError::Signature));
 }

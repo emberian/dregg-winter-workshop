@@ -80,21 +80,16 @@
   }
 
   // Decodes by the account layouts of this tree (`dreggference-wire`). An account that carries a
-  // known discriminator at another size is reported by discriminator and size only.
+  // known discriminator at another size or version is reported by discriminator and size only.
   function decodeOnChainAccount(pubkey, raw) {
     const tag8 = raw.length >= 8 ? String.fromCharCode(...raw.slice(0, 8)) : "";
     const short = `${pubkey.slice(0, 10)}…`;
     const otherLayout = (kind, want) => ({ kind: "Other", summary: `${short} | ${tag8} ${raw.length} B (this tree's ${kind} is ${want} B)` });
-    if (tag8 === "DRGCONF4") {
-      if (raw.length < 178) return otherLayout("ProtocolConfig", 178);
+    if (tag8.startsWith("DRGCONF")) {
+      if (tag8 !== "DRGCONF5" || raw.length < 174) return otherLayout("DRGCONF5 ProtocolConfig", 174);
       const treasuryBps = C.readU16LE(raw, 136);
       const slashBps = C.readU16LE(raw, 138);
-      const activeOps = C.readU32LE(raw, 172);
-      return { kind: "ProtocolConfig", summary: `${short} | DRGCONF4 active_ops=${activeOps} treasury=${treasuryBps}bps (0 for $DREGG) slash=${slashBps}bps` };
-    }
-    if (tag8 === "DRGREG02" && raw.length >= 13) {
-      const count = C.readU32LE(raw, 8);
-      return { kind: "OperatorRegistry", summary: `${short} | DRGREG02 operators=${count}` };
+      return { kind: "ProtocolConfig", summary: `${short} | DRGCONF5 treasury=${treasuryBps}bps (0 for $DREGG) slash=${slashBps}bps` };
     }
     if (tag8 === "DRGMODL2") {
       if (raw.length < 206) return otherLayout("ModelRecord", 206);

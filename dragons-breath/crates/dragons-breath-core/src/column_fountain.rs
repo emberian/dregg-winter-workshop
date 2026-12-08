@@ -26,7 +26,13 @@ use dregg_id::ed448::{
     Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN,
 };
 use dregg_id::node::OperatorId;
-use dregg_id::slash::{verify_signed_statement, FraudKind, FraudProofEnvelope, FraudStatement};
+use dregg_id::slash::{verify_accused_signed_statement, FraudKind, FraudProofEnvelope, FraudStatement};
+use dreggference_wire::ed448_slash::{
+    build_droplet_freivalds_statement_and_witness, droplet_freivalds_honest_eval,
+    encode_droplet_signed_response_witness, AttestedCompFaultProof,
+};
+pub use dreggference_wire::ed448_slash::droplet_freivalds_gamma_at;
+pub use dreggference_wire::pq_receipt::{FraudStatementPqKey, PqAttestation};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;
 use zeroize::Zeroize;
@@ -1210,7 +1216,8 @@ pub fn post_commit_fullwidth_challenges(
 /// Maximum flat `M31` strip length for inline `DRGCFLT1/M31/PAYLOAD/v1` (`DROPLET_FREIVALDS`)
 /// post-commit Freivalds commitments (`136` elements = `544 B`, fitting the `600 B` single-tx
 /// on-chain computational fault witness cap).
-pub const MAX_DROPLET_FREIVALDS_STRIP_LEN: usize = 136;
+pub const MAX_DROPLET_FREIVALDS_STRIP_LEN: usize =
+    dreggference_wire::ed448_slash::comp_fault::MAX_DROPLET_STRIP_LEN;
 
 /// Canonical `BLAKE3` commitment to a coded strip matrix, bound into every [`SignedResponse`].
 pub fn strip_digest(strip: &Mat) -> [u8; 32] {
@@ -1256,66 +1263,6 @@ pub fn droplet_freivalds_session_id(
     *h.finalize().as_bytes()
 }
 
-/// Deterministic nonzero `M31` Fiat-Shamir challenge scalar `gamma_i in 1..M31` derived from
-/// `commitment_header`, byte-identical to `dreggference-wire::ed448_slash::droplet_freivalds_gamma_at`.
-#[inline]
-pub fn droplet_freivalds_gamma_at(commitment_header: &[u8; 32], idx: u32) -> u32 {
-    let mut h = blake3::Hasher::new();
-    h.update(b"DRGCFLT1/M31/GAMMA/v1");
-    h.update(commitment_header);
-    h.update(&(idx / 4).to_le_bytes());
-    let digest = *h.finalize().as_bytes();
-    let lane = ((idx % 4) as usize) * 8;
-    let word = u64::from_le_bytes(digest[lane..lane + 8].try_into().unwrap());
-    1 + (word % u64::from(P - 1)) as u32
-}
-
-fn freivalds_commitment_header(
-    session_id: &[u8; 32],
-    task: u32,
-    session_context: &[u8; 32],
-    values: &[u32],
-) -> [u8; 32] {
-    let len_le = (values.len() as u32).to_le_bytes();
-    let mut hs = blake3::Hasher::new();
-    hs.update(b"DRGCFLT1/M31/STRIP_VALUES/v1");
-    hs.update(&len_le);
-    le_blocks(values, |b| {
-        hs.update(b);
-    });
-    let strip_values_digest = *hs.finalize().as_bytes();
-
-    let mut hc = blake3::Hasher::new();
-    hc.update(b"DRGCFLT1/M31/COMMIT_HDR/v1");
-    hc.update(session_id);
-    hc.update(&(task as u64).to_le_bytes());
-    hc.update(session_context);
-    hc.update(&strip_values_digest);
-    *hc.finalize().as_bytes()
-}
-
-fn freivalds_honest_eval(commitment_header: &[u8; 32], values: &[u32]) -> u32 {
-    let mut acc = 0u32;
-    for (i, &v) in values.iter().enumerate() {
-        let g = droplet_freivalds_gamma_at(commitment_header, i as u32);
-        acc = fadd(acc, fmul(g, v));
-    }
-    acc
-}
-
-fn freivalds_payload_digest(
-    commitment_header: &[u8; 32],
-    spark_hint_eval: u32,
-    strip_len: usize,
-) -> [u8; 32] {
-    let mut hp = blake3::Hasher::new();
-    hp.update(b"DRGCFLT1/M31/PAYLOAD/v1");
-    hp.update(commitment_header);
-    hp.update(&spark_hint_eval.to_le_bytes());
-    hp.update(&(strip_len as u32).to_le_bytes());
-    *hp.finalize().as_bytes()
-}
-
 /// Worker-signed `DRGCFLT1/M31/PAYLOAD/v1` (`DROPLET_FREIVALDS`) post-commit Fiat-Shamir
 /// inner-product commitment over a compact (`<= 136` `M31` words) strip answer.
 ///
@@ -1329,6 +1276,7 @@ pub struct SignedFreivaldsCommitment {
     pub session_id: [u8; 32],
     pub spark_hint_eval: u32,
     pub signature: [u8; SIGNATURE_LEN],
+    pub pq: PqAttestation,
 }
 
 impl SignedFreivaldsCommitment {
@@ -1345,35 +1293,24 @@ impl SignedFreivaldsCommitment {
         epoch: u64,
         pq_root: [u8; 32],
         claimed_eval: Option<u32>,
+        pq_key: &FraudStatementPqKey,
         key: &Ed448SigningKey,
     ) -> Option<Self> {
-        if values.is_empty()
-            || values.len() > MAX_DROPLET_FREIVALDS_STRIP_LEN
-            || values.iter().any(|&v| v >= P)
-        {
-            return None;
-        }
         let session_id = droplet_freivalds_session_id(&context, &strip_digest, &worker_nonce);
-        let header = freivalds_commitment_header(&session_id, task, &context, values);
-        let honest = freivalds_honest_eval(&header, values);
-        let spark_hint_eval = claimed_eval.unwrap_or(honest);
-        if spark_hint_eval >= P {
-            return None;
-        }
-        let payload_digest = freivalds_payload_digest(&header, spark_hint_eval, values.len());
-        let stmt = FraudStatement {
-            kind: FraudKind::CorruptDropletStrip,
+        let (stmt, _, honest_eval) = build_droplet_freivalds_statement_and_witness(
             epoch,
             session_id,
-            round_or_step: task as u64,
-            accused_operator: OperatorId::derive(&key.verifying_key(), &pq_root),
-            payload_digest,
-        };
-        let signature = stmt.sign(key).to_bytes();
+            task as u64,
+            OperatorId::derive(&key.verifying_key(), &pq_root),
+            context,
+            values,
+            claimed_eval,
+        )?;
         Some(Self {
             session_id,
-            spark_hint_eval,
-            signature,
+            spark_hint_eval: claimed_eval.unwrap_or(honest_eval),
+            signature: stmt.sign(key).to_bytes(),
+            pq: pq_key.attest(&stmt),
         })
     }
 
@@ -1386,36 +1323,28 @@ impl SignedFreivaldsCommitment {
         epoch: u64,
         accused_pk: &Ed448VerifyingKey,
         pq_root: [u8; 32],
-    ) -> FraudStatement {
-        let header = freivalds_commitment_header(&self.session_id, task, context, values);
-        let payload_digest = freivalds_payload_digest(&header, self.spark_hint_eval, values.len());
-        FraudStatement {
-            kind: FraudKind::CorruptDropletStrip,
+    ) -> Option<FraudStatement> {
+        build_droplet_freivalds_statement_and_witness(
             epoch,
-            session_id: self.session_id,
-            round_or_step: task as u64,
-            accused_operator: OperatorId::derive(accused_pk, &pq_root),
-            payload_digest,
-        }
+            self.session_id,
+            task as u64,
+            OperatorId::derive(accused_pk, &pq_root),
+            *context,
+            values,
+            Some(self.spark_hint_eval),
+        )
+        .map(|(stmt, _, _)| stmt)
     }
 
-    /// Recompute `<gamma, values> mod M31` from `commitment_header` and return whether it equals
-    /// `self.spark_hint_eval`.
+    /// Recompute `<gamma, values> mod M31` and return whether it equals `self.spark_hint_eval`.
     pub fn hint_matches(&self, task: u32, context: &[u8; 32], values: &[u32]) -> bool {
-        if values.is_empty()
-            || values.len() > MAX_DROPLET_FREIVALDS_STRIP_LEN
-            || self.spark_hint_eval >= P
-            || values.iter().any(|&v| v >= P)
-        {
-            return false;
-        }
-        let header = freivalds_commitment_header(&self.session_id, task, context, values);
-        freivalds_honest_eval(&header, values) == self.spark_hint_eval
+        droplet_freivalds_honest_eval(&self.session_id, task as u64, context, values)
+            == Some(self.spark_hint_eval)
     }
 }
 
-/// An answer matrix signed by the worker that produced it with strict RFC 8032 Ed448 under
-/// context `DRGSLSH1`. The canonical [`FraudStatement`] binds `(FraudKind::CorruptDropletStrip,
+/// An answer matrix conjunctively signed by its worker with strict RFC 8032 Ed448 under
+/// `DRGSLSH1` and ML-DSA-44 under `DRGMLJF1`. The canonical [`FraudStatement`] binds `(FraudKind::CorruptDropletStrip,
 /// epoch, session_id, task, OperatorId::derive(&signer_pk, &pq_root), payload_digest)`, where
 /// `session_id = droplet_response_session_id(&context, &strip_digest, &worker_nonce)` and
 /// `payload_digest` covers the task, worker-derived query context, [`strip_digest`], shape, and M31
@@ -1434,6 +1363,7 @@ pub struct SignedResponse {
     pub session_id: [u8; 32],
     pub pq_root: [u8; 32],
     pub worker_nonce: [u8; 32],
+    pub pq: PqAttestation,
     pub freivalds: Option<SignedFreivaldsCommitment>,
 }
 
@@ -1461,7 +1391,18 @@ impl SignedResponse {
         response: &Mat,
         key: &Ed448SigningKey,
     ) -> SignedResponse {
-        Self::sign_for_epoch(task, context, strip_digest, response, 0, [0u8; 32], [0u8; 32], key)
+        let pq_key = FraudStatementPqKey::from_ed448(key);
+        Self::sign_for_epoch(
+            task,
+            context,
+            strip_digest,
+            response,
+            0,
+            [0u8; 32],
+            [0u8; 32],
+            &pq_key,
+            key,
+        )
     }
 
     /// Sign a strip answer binding explicit `(epoch, worker_nonce, pq_root)` into the canonical
@@ -1478,6 +1419,7 @@ impl SignedResponse {
         epoch: u64,
         worker_nonce: [u8; 32],
         pq_root: [u8; 32],
+        pq_key: &FraudStatementPqKey,
         key: &Ed448SigningKey,
     ) -> SignedResponse {
         Self::sign_for_epoch_with_freivalds_override(
@@ -1489,6 +1431,7 @@ impl SignedResponse {
             worker_nonce,
             pq_root,
             None,
+            pq_key,
             key,
         )
     }
@@ -1505,6 +1448,7 @@ impl SignedResponse {
         worker_nonce: [u8; 32],
         pq_root: [u8; 32],
         freivalds_eval_override: Option<u32>,
+        pq_key: &FraudStatementPqKey,
         key: &Ed448SigningKey,
     ) -> SignedResponse {
         let signer_pk = key.verifying_key();
@@ -1518,6 +1462,7 @@ impl SignedResponse {
             epoch,
             pq_root,
             freivalds_eval_override,
+            pq_key,
             key,
         );
         let mut out = SignedResponse {
@@ -1533,10 +1478,12 @@ impl SignedResponse {
             session_id,
             pq_root,
             worker_nonce,
+            pq: PqAttestation::UNSIGNED,
             freivalds,
         };
         let stmt = out.fraud_statement(epoch, session_id, &signer_pk, pq_root);
         out.signature = stmt.sign(key).to_bytes();
+        out.pq = pq_key.attest(&stmt);
         out
     }
 
@@ -1574,7 +1521,8 @@ impl SignedResponse {
         }
     }
 
-    /// Strictly verify the Ed448 `DRGSLSH1` signature(s) and worker-nonce session binding against `key`.
+    /// Strictly verify both conjunctive Ed448 + `DRGMLJF1` signatures and the worker-nonce
+    /// session binding against `key`.
     pub fn verify(&self, key: &Ed448VerifyingKey) -> Result<(), CertError> {
         if self.signer_pk != *key {
             return Err(CertError::Signature);
@@ -1586,7 +1534,8 @@ impl SignedResponse {
         }
         let sig = Ed448Signature::from_bytes(self.signature);
         let stmt = self.fraud_statement(self.epoch, self.session_id, key, self.pq_root);
-        verify_signed_statement(key, &stmt, &sig).map_err(|_| CertError::Signature)?;
+        verify_accused_signed_statement(key, &self.pq_root, &stmt, &sig, &self.pq)
+            .map_err(|_| CertError::Signature)?;
         if let Some(fc) = &self.freivalds {
             let expected_fsid = droplet_freivalds_session_id(
                 &self.context,
@@ -1596,16 +1545,22 @@ impl SignedResponse {
             if fc.session_id != expected_fsid || fc.spark_hint_eval >= P {
                 return Err(CertError::Context);
             }
-            let fstmt = fc.fraud_statement(
-                self.task,
-                &self.context,
-                &self.values,
-                self.epoch,
-                key,
-                self.pq_root,
-            );
+            if fc.pq.pk != self.pq.pk {
+                return Err(CertError::Signature);
+            }
+            let fstmt = fc
+                .fraud_statement(
+                    self.task,
+                    &self.context,
+                    &self.values,
+                    self.epoch,
+                    key,
+                    self.pq_root,
+                )
+                .ok_or(CertError::Shape)?;
             let fsig = Ed448Signature::from_bytes(fc.signature);
-            verify_signed_statement(key, &fstmt, &fsig).map_err(|_| CertError::Signature)?;
+            verify_accused_signed_statement(key, &self.pq_root, &fstmt, &fsig, &fc.pq)
+                .map_err(|_| CertError::Signature)?;
         }
         Ok(())
     }
@@ -1624,38 +1579,30 @@ impl SignedResponse {
     /// [`SignedFreivaldsCommitment`] whose `spark_hint_eval != <gamma, values> mod M31`.
     pub fn to_onchain_freivalds_fault_witness(
         &self,
-    ) -> Result<(FraudStatement, Ed448Signature, Vec<u8>), CertError> {
+    ) -> Result<AttestedCompFaultProof, CertError> {
         let Some(fc) = &self.freivalds else {
             return Err(CertError::NotBlamed);
         };
-        if self.values.is_empty()
-            || self.values.len() > MAX_DROPLET_FREIVALDS_STRIP_LEN
-            || self.values.iter().any(|&v| v >= P)
-            || fc.spark_hint_eval >= P
-        {
-            return Err(CertError::Shape);
-        }
         self.verify(&self.signer_pk)?;
         if fc.hint_matches(self.task, &self.context, &self.values) {
             return Err(CertError::NotBlamed);
         }
-        let stmt = fc.fraud_statement(
-            self.task,
-            &self.context,
-            &self.values,
+        let (stmt, witness, _) = build_droplet_freivalds_statement_and_witness(
             self.epoch,
-            &self.signer_pk,
-            self.pq_root,
-        );
-        let sig = Ed448Signature::from_bytes(fc.signature);
-        let mut witness = Vec::with_capacity(9 + 40 + 4 * self.values.len());
-        witness.extend_from_slice(b"DRGCFLT1");
-        witness.push(1u8); // comp_fault::DROPLET_FREIVALDS
-        witness.extend_from_slice(&self.context);
-        witness.extend_from_slice(&fc.spark_hint_eval.to_le_bytes());
-        witness.extend_from_slice(&(self.values.len() as u32).to_le_bytes());
-        le_blocks(&self.values, |b| witness.extend_from_slice(b));
-        Ok((stmt, sig, witness))
+            fc.session_id,
+            self.task as u64,
+            OperatorId::derive(&self.signer_pk, &self.pq_root),
+            self.context,
+            &self.values,
+            Some(fc.spark_hint_eval),
+        )
+        .ok_or(CertError::Shape)?;
+        Ok(AttestedCompFaultProof {
+            stmt,
+            sig: Ed448Signature::from_bytes(fc.signature),
+            pq: fc.pq,
+            witness,
+        })
     }
 
     pub fn to_mat(&self) -> Mat {
@@ -1670,6 +1617,7 @@ impl SignedResponse {
             + 4
             + 4 * self.values.len()
             + SIGNATURE_LEN
+            + PqAttestation::LEN
             + PUBLIC_KEY_LEN
             + 8
             + 32
@@ -1677,7 +1625,7 @@ impl SignedResponse {
             + 32
             + 1
             + if self.freivalds.is_some() {
-                32 + 4 + SIGNATURE_LEN
+                32 + 4 + SIGNATURE_LEN + PqAttestation::LEN
             } else {
                 0
             }
@@ -1900,8 +1848,7 @@ impl SlashCert {
         id: u64,
         query: &Mat,
         strip: &Mat,
-    ) -> Result<(FraudStatement, Ed448Signature, Vec<u8>), CertError> {
-        const MAX_ONCHAIN_WITNESS_BYTES: usize = 600;
+    ) -> Result<AttestedCompFaultProof, CertError> {
         let expected_ctx = query_context(id, query);
         if self.context != expected_ctx {
             return Err(CertError::Context);
@@ -1950,26 +1897,25 @@ impl SlashCert {
         if resp.values[flat] == honest_val {
             return Err(CertError::NotBlamed);
         }
-        let total_words = query.d.len() + strip.d.len() + resp.values.len();
-        let total_bytes = 9 + 50 + 4 * total_words;
-        if total_bytes > MAX_ONCHAIN_WITNESS_BYTES {
-            return Err(CertError::Shape);
-        }
-        let mut witness = Vec::with_capacity(total_bytes);
-        witness.extend_from_slice(b"DRGCFLT1");
-        witness.push(2u8); // comp_fault::DROPLET_SIGNED_RESPONSE
-        witness.extend_from_slice(&id.to_le_bytes());
-        witness.extend_from_slice(&resp.worker_nonce);
-        witness.extend_from_slice(&(query.r as u16).to_le_bytes());
-        witness.extend_from_slice(&(query.c as u16).to_le_bytes());
-        witness.extend_from_slice(&(strip.c as u16).to_le_bytes());
-        witness.extend_from_slice(&(flat as u32).to_le_bytes());
-        for slice in [&query.d[..], &strip.d[..], &resp.values[..]] {
-            le_blocks(slice, |b| witness.extend_from_slice(b));
-        }
+        let witness = encode_droplet_signed_response_witness(
+            id,
+            &resp.worker_nonce,
+            query.r as u16,
+            query.c as u16,
+            strip.c as u16,
+            flat as u32,
+            &query.d,
+            &strip.d,
+            &resp.values,
+        )
+        .ok_or(CertError::Shape)?;
         let stmt = resp.fraud_statement(resp.epoch, resp.session_id, &resp.signer_pk, resp.pq_root);
-        let sig = Ed448Signature::from_bytes(resp.signature);
-        Ok((stmt, sig, witness))
+        Ok(AttestedCompFaultProof {
+            stmt,
+            sig: Ed448Signature::from_bytes(resp.signature),
+            pq: resp.pq,
+            witness,
+        })
     }
 
     /// Wire size in bytes.

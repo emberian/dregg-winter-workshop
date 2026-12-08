@@ -3,6 +3,9 @@
 //! Sybil-capped reputation weight, and stack-only `PTQ1_0` admissibility checks shared
 //! between `dreggference-program` (SBF, `0 B` heap) and host clients.
 
+use hfhss_wire::col_dispute::dispute58::{
+    MAX_CASE_SLOTS, ROUND_TIMEOUT_SLOTS, WORKER_ROUND_TIMEOUT_SLOTS,
+};
 use hfhss_wire::col_dispute::{PTQ1_BLOCK_BYTES, TILE};
 use hfhss_wire::fp61::Prime;
 
@@ -47,11 +50,14 @@ pub const LOADER_ID: [u8; 32] = [
 
 /// Default protocol treasury fee on SOL/SPL `DRGTAB01` claims (`15%`). `$DREGG` claims pay `0%`.
 pub const DEFAULT_TREASURY_BPS: u16 = 1_500;
-/// Default bond slash percentage (`50%`, split `50/50` between challenger bounty and treasury).
+/// Default bond slash percentage (`50%`, split `10/90` between challenger bounty and treasury/burn).
 pub const DEFAULT_SLASH_BPS: u16 = 5_000;
+/// Finder bounty share in basis points across all bond slashing paths (`10%` finder / `90%`
+/// treasury/burn), ensuring a worker disputing itself from a second sybil wallet still loses
+/// `90%` of its slashed stake.
+pub const SLASH_FINDER_BPS: u16 = 1_000;
 pub const BPS_DENOM: u64 = 10_000;
 pub const MAX_ROYALTY_BPS: u16 = 2_500;
-pub const MAX_ACTIVE_OPERATORS: usize = 64;
 pub const MAX_CLEAN_EPOCHS: u64 = 15;
 pub const MAX_MANIFEST_MATRICES: u32 = 512;
 pub const MAX_MANIFEST_DEPTH: usize = 9;
@@ -59,22 +65,53 @@ pub const MAX_MANIFEST_DEPTH: usize = 9;
 pub const COLUMN_BOND_LAMPORTS: u64 = 10_000_000;
 pub const COLUMN_REVIEW_SLOTS: u64 = 1_500;
 
+/// Below this many already-active disputes, opening another costs exactly the base bond.
+pub const DISPUTE_ESCALATION_THRESHOLD: u32 = 4;
+
+/// Anti-grief bond for the next `OPEN_BOND_DISPUTE`. From four active disputes onward the linear
+/// escalator charges `base * (1 + active_disputes)`, so fifty concurrent fake cases no longer cost
+/// a flat cent-scale fee each. The Dispute58 PDA escrows this full amount: a winning challenger
+/// gets it all back plus the slash bounty; an exonerated/expired challenger forfeits it to the worker.
+pub fn required_challenger_bond_lamports(active_disputes: u32) -> Option<u64> {
+    let multiplier = if active_disputes >= DISPUTE_ESCALATION_THRESHOLD {
+        1u64.checked_add(u64::from(active_disputes))?
+    } else {
+        1
+    };
+    COLUMN_BOND_LAMPORTS.checked_mul(multiplier)
+}
+
 /// Default bond-direct receipt challenge window (`~1.6 h` at `400 ms/slot`).
 pub const DEFAULT_DISPUTE_OPEN_SLOTS: u64 = 14_400;
-/// Maximum `Dispute58` 4-round court resolution duration + settlement cushion (`1,200` slots).
-pub const COURT_WINDOW_SLOTS: u64 = 1_200;
+/// Settlement cushion after a `Dispute58` verdict (`150` slots).
+pub const COURT_SETTLE_CUSHION_SLOTS: u64 = 150;
+/// Longest `Dispute58` case (three worker turns, four challenger turns) plus the settlement
+/// cushion (`13,710` slots = `~1.5 h`).
+pub const COURT_WINDOW_SLOTS: u64 = MAX_CASE_SLOTS + COURT_SETTLE_CUSHION_SLOTS;
 /// Finality and clock-skew safety margin (`6,000` slots).
 pub const UNBOND_SAFETY_SLOTS: u64 = 6_000;
-/// Strict protocol floor on `unbond_slots` (`>= 21,600` slots = `~2.4 h`).
+/// Strict protocol floor on `unbond_slots` (`34,110` slots = `~3.8 h`).
 pub const MIN_UNBOND_SLOTS: u64 =
     DEFAULT_DISPUTE_OPEN_SLOTS + COURT_WINDOW_SLOTS + UNBOND_SAFETY_SLOTS;
+
+// A receipt disputed on the last slot of its challenge window still reaches a verdict, however
+// long every worker and challenger turn runs, before the bond that backs it can be withdrawn.
+const _: () = {
+    assert!(
+        MIN_UNBOND_SLOTS
+            >= DEFAULT_DISPUTE_OPEN_SLOTS
+                + 3 * WORKER_ROUND_TIMEOUT_SLOTS
+                + 4 * ROUND_TIMEOUT_SLOTS
+                + UNBOND_SAFETY_SLOTS
+    );
+    assert!(COURT_WINDOW_SLOTS >= MAX_CASE_SLOTS);
+};
 /// Maximum allowed future slot skew on a signed `StreamReceipt` (`10` slots).
 pub const MAX_RECEIPT_FUTURE_SKEW_SLOTS: u64 = 10;
 
 /// PDA seeds.
 pub mod seeds {
     pub const CONFIG: &[u8] = b"config";
-    pub const REGISTRY: &[u8] = b"registry";
     pub const MODEL: &[u8] = b"model";
     pub const OPERATOR: &[u8] = b"operator";
     pub const OPERATOR_VAULT: &[u8] = b"operator_vault";
@@ -85,8 +122,7 @@ pub mod seeds {
 
 /// Account discriminators (8-byte magic headers).
 pub mod disc {
-    pub const CONFIG: [u8; 8] = *b"DRGCONF4";
-    pub const REGISTRY: [u8; 8] = *b"DRGREG02";
+    pub const CONFIG: [u8; 8] = *b"DRGCONF5";
     pub const MODEL: [u8; 8] = *b"DRGMODL2";
     pub const OPERATOR: [u8; 8] = *b"DRGOPBD4";
     pub const ANON_POOL: [u8; 8] = crate::anon_pool::POOL_DISC;
@@ -109,8 +145,6 @@ pub mod ix {
     pub const INIT_ANON_POOL: u8 = 17;
     pub const DEPOSIT_ANON_POOL_LEAF: u8 = 18;
     pub const OPEN_ANON_POOL_TAB: u8 = 19;
-    pub const APPEND_POOL_ATTESTERS: u8 = 20;
-    pub const ROTATE_POOL_ATTESTER: u8 = 21;
 }
 
 /// Custom Solana program error codes (`ProgramError::Custom(code)`).
@@ -125,7 +159,6 @@ pub enum DreggError {
     InvalidBpsConfig = 6,
     InsufficientBond = 7,
     OperatorNotActive = 8,
-    RegistryFull = 9,
     UnbondAlreadyPending = 10,
     NoPendingUnbond = 11,
     UnbondCooldownActive = 12,
@@ -149,9 +182,10 @@ pub enum DreggError {
     AnonPoolDenominationMismatch = 31,
     AnonPoolInvalidFunding = 32,
     AnonPoolInsufficientVaultFunds = 33,
-    AnonPoolInvalidAttesters = 34,
-    AnonPoolUnattestedOpen = 35,
-    AnonPoolRosterIncomplete = 36,
+    /// The pool vault's verifier program or spend verifying-key digest is zero.
+    AnonPoolInvalidSpendGate = 34,
+    /// The open carries no verified pool-spend proof receipt for its claim.
+    AnonPoolUnprovenOpen = 35,
     /// `OperatorNodeIdentity` missing, malformed, already registered, or bound to another operator.
     NodeIdentityInvalid = 37,
     /// `OperatorNodeIdentity` proof of possession has not been verified yet.
@@ -174,6 +208,38 @@ pub enum DreggError {
     MldsaJobInvalid = 46,
     /// The operator has no pinned `ML-DSA-44` receipt key, or the staged key is not the pinned one.
     MldsaKeyNotPinned = 47,
+    /// Column-scan evidence missing, malformed, not owned by the challenger, too young, or its
+    /// openings do not authenticate against the receipt and the model.
+    ScanEvidenceInvalid = 51,
+    /// The evidence authenticates, and the worker's claimed output is the correct one.
+    ScanMatchesHonest = 52,
+    /// `UserVault` or `PayChannel` missing, malformed, at the wrong address, opened with
+    /// degenerate terms, or closed while channels are open.
+    VaultInvalid = 53,
+    /// The amount is more than the vault's free balance.
+    VaultInsufficientFree = 54,
+    /// `SETTLE_PAY_CHANNEL` tick stale, out of range, or not proven by its preimage and path, or
+    /// its release preimage is not the committed one.
+    ChannelSettleInvalid = 55,
+    /// Channel close already requested, not requested, or still inside its grace.
+    ChannelCloseWindow = 56,
+    /// `OPEN_PAY_CHANNEL` with a channel id not above every id the vault has already opened.
+    ChannelIdNotFresh = 57,
+}
+
+impl From<crate::pay_channel::VaultError> for DreggError {
+    #[inline]
+    fn from(e: crate::pay_channel::VaultError) -> Self {
+        use crate::pay_channel::VaultError;
+        match e {
+            VaultError::InvalidTerms | VaultError::ChannelsOpen => Self::VaultInvalid,
+            VaultError::InsufficientFree => Self::VaultInsufficientFree,
+            VaultError::Overflow => Self::ArithmeticOverflow,
+            VaultError::Voucher(_) | VaultError::BadRelease => Self::ChannelSettleInvalid,
+            VaultError::CloseWindow => Self::ChannelCloseWindow,
+            VaultError::ChannelIdNotFresh => Self::ChannelIdNotFresh,
+        }
+    }
 }
 
 impl From<crate::tab_escrow::TabEscrowError> for DreggError {
@@ -191,14 +257,26 @@ impl From<crate::tab_escrow::TabEscrowError> for DreggError {
     }
 }
 
+impl From<crate::scan_slash::ScanError> for DreggError {
+    #[inline]
+    fn from(e: crate::scan_slash::ScanError) -> Self {
+        match e {
+            crate::scan_slash::ScanError::MatchesHonest => Self::ScanMatchesHonest,
+            _ => Self::ScanEvidenceInvalid,
+        }
+    }
+}
+
 impl From<crate::anon_pool::AnonPoolError> for DreggError {
     #[inline]
     fn from(e: crate::anon_pool::AnonPoolError) -> Self {
         use crate::anon_pool::AnonPoolError;
         match e {
             AnonPoolError::ZeroPoolId
+            | AnonPoolError::TreeKindMismatch
             | AnonPoolError::InvalidDepth
             | AnonPoolError::InvalidDenomination
+            | AnonPoolError::UnpinnedQsagProgram
             | AnonPoolError::ZeroNullifier
             | AnonPoolError::ZeroChanNym
             | AnonPoolError::ZeroChannelPda => Self::AnonPoolInvalidConfig,
@@ -211,15 +289,10 @@ impl From<crate::anon_pool::AnonPoolError> for DreggError {
             AnonPoolError::NullifierAlreadySpent => Self::NullifierAlreadySpent,
             AnonPoolError::DenominationMismatch => Self::AnonPoolDenominationMismatch,
             AnonPoolError::AlreadyInitialized => Self::AlreadyInitialized,
-            AnonPoolError::InvalidAttesters | AnonPoolError::InvalidQuorumPolicy => {
-                Self::AnonPoolInvalidAttesters
-            }
-            AnonPoolError::RosterIncomplete => Self::AnonPoolRosterIncomplete,
-            AnonPoolError::AttestationNotPrecompile
-            | AnonPoolError::MalformedAttestation
-            | AnonPoolError::AttestationMessageMismatch
-            | AnonPoolError::AttestationSigner
-            | AnonPoolError::AttestationVendorCap => Self::AnonPoolUnattestedOpen,
+            AnonPoolError::InvalidSpendGate => Self::AnonPoolInvalidSpendGate,
+            AnonPoolError::SpendReceiptMissing
+            | AnonPoolError::SpendReceiptVkMismatch
+            | AnonPoolError::SpendReceiptStatementMismatch => Self::AnonPoolUnprovenOpen,
         }
     }
 }
@@ -276,35 +349,32 @@ pub fn compute_payment_split(
     })
 }
 
-/// Exact `50/50` slash split (`bounty + treasury == slash_total`), conserving every atomic unit.
+/// Exact `10/90` slash split (`bounty + treasury == slash_total`), conserving every atomic unit:
+/// `10%` (`SLASH_FINDER_BPS`) goes to the challenger/finder and `90%` goes to treasury/burn.
+/// Even a guilty worker that disputes its own receipt from a second sybil wallet loses `90%`
+/// of its slashed stake.
 pub fn compute_slash_split(total_at_risk: u64, slash_bps: u16) -> Option<(u64, u64, u64)> {
     if slash_bps == 0 || u64::from(slash_bps) > BPS_DENOM {
         return None;
     }
     let slash_total = ((total_at_risk as u128) * (slash_bps as u128) / (BPS_DENOM as u128)) as u64;
-    let bounty = slash_total / 2;
+    let bounty =
+        ((slash_total as u128) * (SLASH_FINDER_BPS as u128) / (BPS_DENOM as u128)) as u64;
     let treasury = slash_total - bounty;
     Some((slash_total, bounty, treasury))
 }
 
-/// Finder share in basis points for `Ed448` fraud slashes (`10%` finder / `90%` treasury/burn),
-/// ensuring even a front-running operator suffers a `90%` net loss on its slashed stake.
-pub const ED448_FRAUD_FINDER_BPS: u16 = 1_000;
+/// Finder share in basis points for `Ed448` fraud slashes (same `10%` finder / `90%` treasury/burn
+/// split as [`SLASH_FINDER_BPS`]).
+pub const ED448_FRAUD_FINDER_BPS: u16 = SLASH_FINDER_BPS;
 
-/// Exact `10/90` `Ed448` fraud slash split (`finder_bounty + treasury == slash_total`),
-/// sending `10%` to the challenger who locked the exclusive job PDA and `90%` to treasury/burn.
+/// Exact `10/90` `Ed448` fraud slash split (`finder_bounty + treasury == slash_total`), matching
+/// [`compute_slash_split`].
 pub fn compute_ed448_fraud_slash_split(
     total_at_risk: u64,
     slash_bps: u16,
 ) -> Option<(u64, u64, u64)> {
-    if slash_bps == 0 || u64::from(slash_bps) > BPS_DENOM {
-        return None;
-    }
-    let slash_total = ((total_at_risk as u128) * (slash_bps as u128) / (BPS_DENOM as u128)) as u64;
-    let bounty =
-        ((slash_total as u128) * (ED448_FRAUD_FINDER_BPS as u128) / (BPS_DENOM as u128)) as u64;
-    let treasury = slash_total - bounty;
-    Some((slash_total, bounty, treasury))
+    compute_slash_split(total_at_risk, slash_bps)
 }
 
 /// Check RFC 8032 canonical scalar `s < L` without heap allocation.
@@ -375,13 +445,12 @@ pub struct ProtocolConfig {
     pub challenge_window_slots: u64,
     pub max_bond_cap: u64,
     pub min_operator_bond: u64,
-    pub active_operator_count: u32,
     pub dregg_decimals: u8,
     pub bump: u8,
 }
 
 impl ProtocolConfig {
-    pub const LEN: usize = 8 + 32 * 4 + 2 * 2 + 8 * 4 + 4 + 2;
+    pub const LEN: usize = 8 + 32 * 4 + 2 * 2 + 8 * 4 + 2;
 
     /// Minimum `unbond_slots` required so an operator can never race `withdraw_unbond` past
     /// an in-window `StreamReceipt` challenge + `Dispute58` court resolution.
@@ -429,7 +498,6 @@ impl ProtocolConfig {
         write_u64(dst, &mut o, self.challenge_window_slots);
         write_u64(dst, &mut o, self.max_bond_cap);
         write_u64(dst, &mut o, self.min_operator_bond);
-        write_u32(dst, &mut o, self.active_operator_count);
         dst[o] = self.dregg_decimals;
         dst[o + 1] = self.bump;
         Some(())
@@ -451,133 +519,8 @@ impl ProtocolConfig {
             challenge_window_slots: read_u64(src, &mut o),
             max_bond_cap: read_u64(src, &mut o),
             min_operator_bond: read_u64(src, &mut o),
-            active_operator_count: read_u32(src, &mut o),
             dregg_decimals: src[o],
             bump: src[o + 1],
-        })
-    }
-}
-
-/// In-place zero-alloc operations on the `DRGREG02` `OperatorRegistry` account bytes (`3,085 B`).
-/// Layout: `disc(8) | count(u32) | bump(u8) | operators([u8; 32] * 64) | weights(u128 * 64)`.
-pub mod registry {
-    use super::{disc, DreggError, MAX_ACTIVE_OPERATORS};
-
-    pub const LEN: usize = 8 + 4 + 1 + 48 * MAX_ACTIVE_OPERATORS;
-    const OPS_OFF: usize = 13;
-    const WEIGHTS_OFF: usize = OPS_OFF + 32 * MAX_ACTIVE_OPERATORS;
-
-    pub fn init(dst: &mut [u8], bump: u8) -> Option<()> {
-        if dst.len() < LEN {
-            return None;
-        }
-        dst[..LEN].fill(0);
-        dst[..8].copy_from_slice(&disc::REGISTRY);
-        dst[12] = bump;
-        Some(())
-    }
-
-    pub fn header(src: &[u8]) -> Option<(u32, u8)> {
-        if src.len() < LEN || src[..8] != disc::REGISTRY {
-            return None;
-        }
-        let count = u32::from_le_bytes(src[8..12].try_into().unwrap());
-        if count as usize > MAX_ACTIVE_OPERATORS {
-            return None;
-        }
-        Some((count, src[12]))
-    }
-
-    pub fn insert(dst: &mut [u8], pk: &[u8; 32], weight: u128) -> Result<u32, DreggError> {
-        let (count, _) = header(dst).ok_or(DreggError::InvalidAccountData)?;
-        let n = count as usize;
-        for i in 0..n {
-            let off = OPS_OFF + i * 32;
-            if &dst[off..off + 32] == pk {
-                let woff = WEIGHTS_OFF + i * 16;
-                dst[woff..woff + 16].copy_from_slice(&weight.to_le_bytes());
-                return Ok(count);
-            }
-        }
-        if n >= MAX_ACTIVE_OPERATORS {
-            return Err(DreggError::RegistryFull);
-        }
-        let off = OPS_OFF + n * 32;
-        dst[off..off + 32].copy_from_slice(pk);
-        let woff = WEIGHTS_OFF + n * 16;
-        dst[woff..woff + 16].copy_from_slice(&weight.to_le_bytes());
-        let next = count + 1;
-        dst[8..12].copy_from_slice(&next.to_le_bytes());
-        Ok(next)
-    }
-
-    pub fn remove(dst: &mut [u8], pk: &[u8; 32]) -> Result<u32, DreggError> {
-        let (count, _) = header(dst).ok_or(DreggError::InvalidAccountData)?;
-        let n = count as usize;
-        for i in 0..n {
-            let off = OPS_OFF + i * 32;
-            if &dst[off..off + 32] == pk {
-                let last = n - 1;
-                if i != last {
-                    let loff = OPS_OFF + last * 32;
-                    dst.copy_within(loff..loff + 32, off);
-                    let woff = WEIGHTS_OFF + i * 16;
-                    let wloff = WEIGHTS_OFF + last * 16;
-                    dst.copy_within(wloff..wloff + 16, woff);
-                }
-                let loff = OPS_OFF + last * 32;
-                dst[loff..loff + 32].fill(0);
-                let wloff = WEIGHTS_OFF + last * 16;
-                dst[wloff..wloff + 16].fill(0);
-                let next = count - 1;
-                dst[8..12].copy_from_slice(&next.to_le_bytes());
-                return Ok(next);
-            }
-        }
-        Ok(count)
-    }
-
-    pub fn entry(src: &[u8], idx: usize) -> Option<([u8; 32], u128)> {
-        let (count, _) = header(src)?;
-        if idx >= count as usize {
-            return None;
-        }
-        let off = OPS_OFF + idx * 32;
-        let woff = WEIGHTS_OFF + idx * 16;
-        let pk: [u8; 32] = src[off..off + 32].try_into().unwrap();
-        let w = u128::from_le_bytes(src[woff..woff + 16].try_into().unwrap());
-        Some((pk, w))
-    }
-}
-
-/// Owned host view of `OperatorRegistry`.
-#[cfg(feature = "alloc")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OperatorRegistry {
-    pub count: u32,
-    pub bump: u8,
-    pub operators: alloc::vec::Vec<[u8; 32]>,
-    pub weights: alloc::vec::Vec<u128>,
-}
-
-#[cfg(feature = "alloc")]
-impl OperatorRegistry {
-    pub const LEN: usize = registry::LEN;
-
-    pub fn unpack(src: &[u8]) -> Option<Self> {
-        let (count, bump) = registry::header(src)?;
-        let mut operators = alloc::vec::Vec::with_capacity(count as usize);
-        let mut weights = alloc::vec::Vec::with_capacity(count as usize);
-        for i in 0..count as usize {
-            let (pk, w) = registry::entry(src, i)?;
-            operators.push(pk);
-            weights.push(w);
-        }
-        Some(Self {
-            count,
-            bump,
-            operators,
-            weights,
         })
     }
 }
@@ -1352,4 +1295,49 @@ fn read_u128(src: &[u8], o: &mut usize) -> u128 {
     let v = u128::from_le_bytes(src[*o..*o + 16].try_into().unwrap());
     *o += 16;
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn challenger_bond_stays_flat_below_four_then_escalates_linearly() {
+        for active in 0..DISPUTE_ESCALATION_THRESHOLD {
+            assert_eq!(required_challenger_bond_lamports(active), Some(COLUMN_BOND_LAMPORTS));
+        }
+        assert_eq!(
+            required_challenger_bond_lamports(4),
+            Some(5 * COLUMN_BOND_LAMPORTS)
+        );
+        assert_eq!(
+            required_challenger_bond_lamports(50),
+            Some(51 * COLUMN_BOND_LAMPORTS)
+        );
+        assert_eq!(
+            required_challenger_bond_lamports(u32::MAX),
+            COLUMN_BOND_LAMPORTS.checked_mul(1 + u64::from(u32::MAX))
+        );
+    }
+
+    #[test]
+    fn slash_split_is_10_90_finder_treasury_across_all_paths() {
+        assert_eq!(SLASH_FINDER_BPS, 1_000);
+        assert_eq!(ED448_FRAUD_FINDER_BPS, SLASH_FINDER_BPS);
+        assert_eq!(
+            compute_slash_split(50_000_000_000, DEFAULT_SLASH_BPS),
+            Some((25_000_000_000, 2_500_000_000, 22_500_000_000))
+        );
+        for total in [0, 1, 2, 9, 10, 19, 20, 10_000, u64::MAX] {
+            let (slash, bounty, treasury) = compute_slash_split(total, DEFAULT_SLASH_BPS).unwrap();
+            assert_eq!(bounty + treasury, slash);
+            assert!(treasury >= bounty * 9);
+            assert_eq!(
+                compute_ed448_fraud_slash_split(total, DEFAULT_SLASH_BPS),
+                Some((slash, bounty, treasury))
+            );
+        }
+        assert!(compute_slash_split(10_000, 0).is_none());
+        assert!(compute_slash_split(10_000, 10_001).is_none());
+    }
 }

@@ -236,7 +236,8 @@ impl TabTickRelease {
 pub struct ChannelPolicy {
     /// On-chain `DRGTAB01` escrow PDA (`tab_id`, `["pqtab", payer, nonce]`).
     pub channel_id: [u8; 32],
-    /// `DRGTAB01` `allowance_id` carried in every `DTIK0001` frame (`chan_nym` for pool tabs).
+    /// `DRGTAB01` `allowance_id` carried in every `DTIK0001` frame: the channel's `chan_nym` for a
+    /// passkey-enrolled channel, or the spent pool note's `nullifier` for an anonymous pool tab.
     pub allowance_id: [u8; 32],
     /// `DRGTAB01` PayWord domain `SHA256("DRGTAB/CHAIN/v1" || tab_id || allowance_id || payer_pq_root || worker || worker_ed448_id)`.
     pub chain_id: [u8; 32],
@@ -378,7 +379,7 @@ impl ChannelPolicy {
     }
 
     /// Authorize compact `OPEN_ANON_POOL_TAB` [`PoolTabTerms`] against this policy: expands the
-    /// terms via [`PoolTabTerms::expand`] (binding `allowance_id = chan_nym`, `unit_price =
+    /// terms via [`PoolTabTerms::expand`] (binding `allowance_id = nullifier`, `unit_price =
     /// denomination / max_ticks`, and `nonce = pool_tab_nonce`), validates `OpenPqTabArgs` under
     /// native SOL, and checks exact policy + spend-cap conformance.
     #[allow(clippy::too_many_arguments)]
@@ -388,14 +389,14 @@ impl ChannelPolicy {
         worker_ed448_id: &[u8; 32],
         refund_owner: &[u8; 32],
         denomination: u64,
-        chan_nym: &[u8; 32],
+        nullifier: &[u8; 32],
         terms: &PoolTabTerms,
         now_slot: u64,
         target_settle_dom: &[u8; 32],
         current_epoch: u64,
     ) -> Result<OpenPqTabArgs, ChannelError> {
         let expanded = terms
-            .expand(sha256, denomination, chan_nym, worker_ed448_id, refund_owner)
+            .expand(sha256, denomination, nullifier, worker_ed448_id, refund_owner)
             .ok_or(ChannelError::InvalidTabOpen(
                 "PoolTabTerms max_ticks does not divide pool denomination",
             ))?;

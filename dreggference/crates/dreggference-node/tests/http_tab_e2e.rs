@@ -6,25 +6,25 @@
 //!    with the pre-decrypt direct relation check, exact `X * W` recovery, `DTIK0001` tick payment
 //!    from a Token-2022 `$DREGG` `DRGTAB01` escrow, and the worker's on-chain voucher claim.
 //! 2. Persistent `DRGBIN01` stream with wavefront KSK pre-staging, `b*`-only downlink, a zero-weight
-//!    `DRGSKT03` sketch, and a `b*` cheat rejected pre-decrypt (`0` sk reads, `0` ticks released), paid from a SOL escrow.
+//!    `DRGSKT04` direct sketch, and a `b*` cheat rejected pre-decrypt (`0` sk reads, `0` ticks released), paid from a SOL escrow.
 
 use std::path::PathBuf;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use dark_pouw::stream_reinspire::DirectStreamSketch;
 use dark_pouw::xof::SeedSource;
-use dreggference_node::binwire::{DrgBinFrame, QueryBinReq, OP_INFO};
+use dreggference_node::binwire::{DrgBinFrame, QueryBinReq, SessionSigner, OP_INFO};
 use dreggference_node::chain::{ChainClient, LiteSvmChainClient};
 use dregg_id::ed448::Ed448SigningKey;
 use dreggference_node::channel::{PqTabPayer, PqTabSessionError, PqTabTerms, StreamAnswer};
+use dreggference_node::dsketch::{
+    build_direct_dsketch_from_ptq1, direct_dsketch_entry_name, retire_entry, DsketchError,
+    DsketchReader,
+};
 use dreggference_node::http_node::{
-    submit_tab_claim, HttpWorkerClient, QueryRequest, WorkerHttpServer, WorkerServerConfig,
-    STREAM_CRS,
+    submit_tab_claim, HttpWorkerClient, WorkerHttpServer, WorkerServerConfig, STREAM_CRS,
 };
 use dreggference_node::inference::{
-    MobileEdgeSpecRunner, ModelSketchBundle, Ptq1MatrixWorker, SecurityTier,
-    StreamReinsPireClient, DEFAULT_DIM_K,
+    MobileEdgeSpecRunner, Ptq1MatrixWorker, SecurityTier, StreamReinsPireClient, DEFAULT_DIM_K,
 };
 use dreggference_sdk::ed448_slash::{
     ix_finalize_node_id, ix_register_operator_node_id, ix_step_ed448, node_id_pda, pop_job_pda,
@@ -32,12 +32,12 @@ use dreggference_sdk::ed448_slash::{
 };
 use dreggference_sdk::pq_tab::TabToken;
 use dreggference_sdk::{
-    dregg_mint_address, ix_bond_operator, ix_init_config, ix_register_model, operator_vault_pda,
-    token_2022_program_address,
+    dregg_mint_address, ix_bond_operator, ix_compute_unit_limit, ix_init_config, ix_register_model,
+    operator_vault_pda, token_2022_program_address,
 };
 use dreggference_wire::ed448_slash::{job_state, Ed448Job, OperatorNodeIdentity};
 use dreggference_wire::protocol::{
-    InitConfigArgs, RegisterModelArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
+    InitConfigArgs, ProtocolConfig, RegisterModelArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
 };
 use dreggference_wire::tab_escrow::MIN_CLAIM_GRACE_SLOTS;
 use ed25519_dalek::SigningKey;
@@ -54,10 +54,6 @@ fn deploy_so(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn hex_of(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 struct Cluster {
     chain: LiteSvmChainClient,
     program_id: Address,
@@ -67,15 +63,21 @@ struct Cluster {
     worker_ed448_id: [u8; 32],
 }
 
+/// Ed448 proof-of-possession transactions run past the default 200k CU budget.
+const ED448_TX_CU_LIMIT: u32 = 1_400_000;
+
 /// Register `operator`'s Ed448 node identity and crank its proof of possession to acceptance.
 fn register_node_id(chain: &mut LiteSvmChainClient, program_id: &Address, operator: &Keypair) -> [u8; 32] {
     let op = operator.pubkey();
     let ed448_sk = Ed448SigningKey::from_seed([0x61; 57]);
     let mldsa44_pk_hash = dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&ed448_sk).pk_hash();
     let args = register_node_id_args(&op, &ed448_sk, [0x62; 56], [0x63; 32], mldsa44_pk_hash);
-    chain
-        .send_and_confirm(&[ix_register_operator_node_id(program_id, &op, &args)], operator, &[operator])
-        .unwrap();
+    let send = |chain: &mut LiteSvmChainClient, ix| {
+        chain
+            .send_and_confirm(&[ix_compute_unit_limit(ED448_TX_CU_LIMIT), ix], operator, &[operator])
+            .unwrap();
+    };
+    send(chain, ix_register_operator_node_id(program_id, &op, &args));
     let job = pop_job_pda(program_id, &op);
     for _ in 0..64 {
         let state = chain
@@ -88,13 +90,9 @@ fn register_node_id(chain: &mut LiteSvmChainClient, program_id: &Address, operat
             assert_eq!(state, job_state::ACCEPTED);
             break;
         }
-        chain
-            .send_and_confirm(&[ix_step_ed448(program_id, &op, &job, None)], operator, &[operator])
-            .unwrap();
+        send(chain, ix_step_ed448(program_id, &op, &job, None));
     }
-    chain
-        .send_and_confirm(&[ix_finalize_node_id(program_id, &op, &op)], operator, &[operator])
-        .unwrap();
+    send(chain, ix_finalize_node_id(program_id, &op, &op));
     let id = chain
         .get_account_data(&node_id_pda(program_id, &op).0)
         .unwrap()
@@ -102,6 +100,12 @@ fn register_node_id(chain: &mut LiteSvmChainClient, program_id: &Address, operat
         .expect("registered identity");
     assert_eq!(id.verified, 1);
     id.operator_id
+}
+
+/// Signs the session binds of `payer`'s escrow with `owner`, the escrow's on-chain payer.
+fn session_signer(owner: &Keypair, payer: &PqTabPayer) -> SessionSigner {
+    let seed: [u8; 32] = owner.to_bytes()[..32].try_into().unwrap();
+    SessionSigner::new(payer.tab().to_bytes(), SigningKey::from_bytes(&seed))
 }
 
 /// `OPEN_PQ_TAB` on chain from `owner` to the cluster's worker (in `token`, or lamports), then
@@ -189,7 +193,7 @@ fn boot_cluster() -> Cluster {
                     builder_treasury: treasury_pk.to_bytes(),
                     treasury_bps: DEFAULT_TREASURY_BPS,
                     slash_bps: DEFAULT_SLASH_BPS,
-                    unbond_slots: 100,
+                    unbond_slots: ProtocolConfig::min_required_unbond_slots(16).unwrap(),
                     challenge_window_slots: 16,
                     max_bond_cap: 100_000_000_000,
                     min_operator_bond: 1_000_000_000,
@@ -279,7 +283,7 @@ fn http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery() {
             stream_params_override: None,
             fee_per_prompt: 5_000,
             rpc_url: None,
-            cheat_cell: None,
+            defense_cache_capacity: 4096,
             ed448_signer: None,
         },
     )
@@ -323,26 +327,30 @@ fn http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery() {
     for prompt_idx in 0..2u64 {
         let seq = payer.next_seq();
         let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
-        assert_eq!(sc.upload_bytes(), 55_296); // 54.0 KiB Everyday80 upload
+        assert_eq!(sc.upload_bytes(), 118_784); // 116 KiB Everyday80 upload: ell 8 x n 2048 x 58-bit q
         let sid = format!("ev80-{seq}");
-        client_http.upload_ksk(&sid, sc.upload()).unwrap();
+        // A billing worker stages nothing for a session no escrow vouches for.
+        assert!(client_http.stage_ksk_bin(0, &sid, sc.upload(), None).is_err());
+        let bind = session_signer(&owner, &payer).bind(&sid, sc.upload()).unwrap();
+        client_http.stage_ksk_bin(0, &sid, sc.upload(), Some(&bind)).unwrap();
         let x: Vec<i8> = (0..DEFAULT_DIM_K)
             .map(|k| (((k + prompt_idx as usize * 7) % (2 * amp as usize + 1)) as i8) - amp)
             .collect();
         let (query, stream_query, pending) = sc.encrypt(&lp, &x).unwrap();
-        let qresp = client_http
-            .query(&QueryRequest {
-                tab_hex: hex_of(tab.as_array()),
-                seq,
-                fee: 5_000,
-                min_slot,
-                m_rows: 1,
-                query_b64: BASE64.encode(&query),
-                session_id: sid,
-                matrix_idx: 0,
-            })
+        let (receipt, resp, _) = client_http
+            .query_compact_bin(
+                0,
+                &QueryBinReq {
+                    tab: tab.to_bytes(),
+                    seq,
+                    fee: 5_000,
+                    min_slot,
+                    m_rows: 1,
+                    session_id: Some(sid),
+                    query,
+                },
+            )
             .unwrap();
-        let (receipt, resp) = qresp.to_signed().unwrap();
         // Checked before any secret is read; only then are the answer's five ticks released.
         let ticks = payer
             .accept_stream(&StreamAnswer {
@@ -390,6 +398,40 @@ fn http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery() {
     assert_eq!((again.settled_tick, again.claimed_ticks, again.payout), (10, 0, 0));
 }
 
+/// A voucher well past what the old checkpoint budget covered (about 1,430 PayWord steps at
+/// ~292 CU each) lands as ONE `CLAIM_PQ_TAB_TICKS` transaction under the budget
+/// `submit_tab_claim` requests.
+#[test]
+fn large_tab_voucher_settles_in_one_checkpoint_within_its_compute_budget() {
+    let mut c = boot_cluster();
+    let owner = Keypair::new();
+    c.chain.request_airdrop(&owner.pubkey(), 5_000_000_000).unwrap();
+    let terms = PqTabTerms {
+        nonce: [0x44; 32],
+        allowance_id: [0x5A; 32],
+        max_ticks: 4_000,
+        unit_price: 1_000,
+        expiry_slot: c.chain.get_slot().unwrap() + 10_000,
+        claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+        payer_pq_root: [0x71; 32],
+        worker_ed448_id: c.worker_ed448_id,
+        model_id: 1,
+        payment_decimals: 9,
+    };
+    let mut payer =
+        PqTabPayer::new(c.program_id, &owner.pubkey(), c.worker_kp.pubkey(), terms, None, [0x45; 32]).unwrap();
+    c.chain
+        .send_and_confirm(&[payer.open_ix().expect("payer-funded session")], &owner, &[&owner])
+        .unwrap();
+    payer.pay(3_000 * 1_000).unwrap();
+    let voucher = payer.released_voucher().unwrap().expect("released ticks");
+    assert_eq!(voucher.tick, 3_000);
+    let rep = submit_tab_claim(&mut c.chain, &c.program_id, &c.worker_kp, &payer.tab(), &voucher).unwrap();
+    assert_eq!((rep.settled_tick, rep.claimed_ticks, rep.signatures.len()), (3_000, 3_000, 1));
+    assert_eq!(rep.payout, 3_000_000);
+    assert!(rep.compute_units > 680_000, "{} CU: the old 200k + 160/step budget is too small", rep.compute_units);
+}
+
 #[test]
 fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3_tiers() {
     let mut c = boot_cluster();
@@ -402,27 +444,25 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
     let weights_mmap = Ptq1MatrixWorker::from_mmap(1, DEFAULT_DIM_K as u32, 128, &wpath).unwrap();
     assert!(weights_mmap.is_mmap());
 
-    // Build & persist a signed DRGSKT03 zero-weight sketch bundle (Everyday80 production n=2048!).
-    let reg_sk = SigningKey::from_bytes(&[0x91; 32]);
-    let bundle = ModelSketchBundle::build(
-        1,
-        SecurityTier::Everyday80,
-        None,
+    // Build & persist a DRGSKT04 zero-weight direct entry (Everyday80 production n=2048).
+    let sketch_path = dir.path().join("model.dsketch");
+    let report = build_direct_dsketch_from_ptq1(
+        &sketch_path,
+        &SecurityTier::Everyday80.stream_profile().params(),
         &STREAM_CRS,
         1,
         &[weights_mmap.clone()],
-        Some(&reg_sk),
     )
     .unwrap();
-    let sketch_path = dir.path().join("model.sketch");
-    let sketch_bytes = bundle.write_file(&sketch_path).unwrap();
-    println!("DRGSKT03 Everyday80 zero-weight bundle: {sketch_bytes} B");
+    println!("DRGSKT04 Everyday80 zero-weight direct cache: {} B", report.file_bytes);
 
-    // Client loads ONLY model.sketch (0 B raw weights on Tier M / Tier P client!).
-    let loaded = ModelSketchBundle::load_file(&sketch_path, false).unwrap();
-    assert_eq!(loaded.manifest_root, bonsai_column::ROOT);
-    let sm = &loaded.matrices[0];
-    assert_eq!(sm.sketch.layer.params.n, 2048);
+    // Client loads ONLY model.dsketch (0 B raw weights on Tier M / Tier P client).
+    let loaded = DsketchReader::open(&sketch_path)
+        .unwrap()
+        .load_direct(&direct_dsketch_entry_name(0))
+        .unwrap();
+    assert_eq!(weights_mmap.weight_root().unwrap(), bonsai_column::ROOT);
+    assert_eq!(loaded.layer.params.n, 2048);
 
     // Start honest worker serving DRGBIN01 + HTTP/1.1 Keep-Alive with wavefront ksk pre-staging!
     let srv = WorkerHttpServer::start(
@@ -437,7 +477,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
             stream_params_override: None,
             fee_per_prompt: 3_000,
             rpc_url: None,
-            cheat_cell: None,
+            defense_cache_capacity: 4096,
             ed448_signer: None,
         },
     )
@@ -463,7 +503,9 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         .unwrap();
     assert_eq!(info_frame.stream_id, 99);
 
-    let lp = &sm.sketch.layer;
+    let (worker_lp, mask) = client.stream_params().unwrap().to_layer_and_mask(false).unwrap();
+    assert_eq!(worker_lp, loaded.layer);
+    let lp = &loaded.layer;
     let amp = lp.x_abs_max().min(4).max(1) as i8;
     let w_int = weights_mmap.decode_int_weights().unwrap();
 
@@ -473,7 +515,8 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         let seq = payer.next_seq();
         let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
         let sid = format!("bin-ev80-{seq}");
-        client.stage_ksk_bin(0, &sid, sc.upload()).unwrap();
+        let bind = session_signer(&owner, &payer).bind(&sid, sc.upload()).unwrap();
+        client.stage_ksk_bin(0, &sid, sc.upload(), Some(&bind)).unwrap();
         let x: Vec<i8> = (0..DEFAULT_DIM_K)
             .map(|k| (((k + p_idx as usize * 11) % (2 * amp as usize + 1)) as i8) - amp)
             .collect();
@@ -503,8 +546,8 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
                 pending: &pending,
                 query: &stream_query,
                 lp,
-                mask: &sm.mask_public,
-                sketch: &sm.sketch.sketch,
+                mask: &mask,
+                sketch: &loaded.sketch,
                 ksk: sc.upload(),
                 min_slot,
                 max_fee: 10_000,
@@ -514,7 +557,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
             .unwrap();
         assert_eq!(sc.sk_reads(), 0);
         let clear = sc
-            .verify_and_decrypt(pending, lp, &resp, &sm.mask_public, &sm.sketch.sketch)
+            .verify_and_decrypt(pending, lp, &resp, &mask, &loaded.sketch)
             .unwrap();
         assert_eq!(sc.sk_reads(), 1);
         for col in 0..128 {
@@ -561,20 +604,32 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
             stream_params_override: None,
             fee_per_prompt: 3_000,
             rpc_url: None,
-            cheat_cell: Some((0, 17)),
+            defense_cache_capacity: 4096,
             ed448_signer: None,
         },
     )
     .unwrap();
+    cheat_srv.set_cheat_cell(Some((0, 17)));
 
     let cheat_client = HttpWorkerClient::new(cheat_srv.base_url());
     // A fresh load: the sketch used above is private to that run.
-    let tier_p_bundle = ModelSketchBundle::load_file(&sketch_path, false).unwrap();
-    let sm_p = &tier_p_bundle.matrices[0];
+    let tier_p_bundle = DsketchReader::open(&sketch_path)
+        .unwrap()
+        .load_direct(&direct_dsketch_entry_name(0))
+        .unwrap();
+    let (cheat_lp, cheat_mask) = cheat_client
+        .stream_params()
+        .unwrap()
+        .to_layer_and_mask(false)
+        .unwrap();
+    assert_eq!(cheat_lp, tier_p_bundle.layer);
     // A second escrow from the same payer to the same operator key, registered on the cheater.
     let mut tier_p = open_tab(&mut c, &cheat_srv, &owner, None, 100, 1_000, 0x43);
     let sc_p = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
-    cheat_client.stage_ksk_bin(0, "tier-p-1", sc_p.upload()).unwrap();
+    let bind_p = session_signer(&owner, &tier_p).bind("tier-p-1", sc_p.upload()).unwrap();
+    cheat_client
+        .stage_ksk_bin(0, "tier-p-1", sc_p.upload(), Some(&bind_p))
+        .unwrap();
     let x_p: Vec<i8> = (0..DEFAULT_DIM_K)
         .map(|k| (((k * 5) % (2 * amp as usize + 1)) as i8) - amp)
         .collect();
@@ -597,9 +652,9 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
     let err = tier_p.accept_stream(&StreamAnswer {
         pending: &pending_p,
         query: &stream_q_p,
-        lp: &sm_p.sketch.layer,
-        mask: &sm_p.mask_public,
-        sketch: &sm_p.sketch.sketch,
+        lp: &tier_p_bundle.layer,
+        mask: &cheat_mask,
+        sketch: &tier_p_bundle.sketch,
         ksk: sc_p.upload(),
         min_slot,
         max_fee: 10_000,
@@ -607,7 +662,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         resp: &cheat_resp,
     });
     assert!(matches!(err, Err(PqTabSessionError::CompactCheckFailed { row: 0 })));
-    assert!(sm_p.sketch.sketch.is_retired(), "the first failure retires the sketch");
+    assert!(tier_p_bundle.sketch.is_retired(), "the first failure retires the sketch");
     assert_eq!(sc_p.sk_reads(), 0, "Tier P must never touch sk on cheat!");
     assert_eq!(
         (tier_p.released_ticks(), tier_p.accepted_fee()),
@@ -615,7 +670,14 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         "Tier P must release 0 ticks on cheat!"
     );
     assert!(sc_p
-        .verify_and_decrypt(pending_p, &sm_p.sketch.layer, &cheat_resp, &sm_p.mask_public, &sm_p.sketch.sketch)
+        .verify_and_decrypt(pending_p, &tier_p_bundle.layer, &cheat_resp, &cheat_mask, &tier_p_bundle.sketch)
         .is_err());
     assert_eq!(sc_p.sk_reads(), 0);
+    retire_entry(&sketch_path, &direct_dsketch_entry_name(0)).unwrap();
+    assert!(matches!(
+        DsketchReader::open(&sketch_path)
+            .unwrap()
+            .load_direct(&direct_dsketch_entry_name(0)),
+        Err(DsketchError::Retired(_))
+    ));
 }

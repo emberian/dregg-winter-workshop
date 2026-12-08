@@ -38,12 +38,16 @@ use std::fmt;
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, SECRET_KEY_LEN, SIGNATURE_LEN};
 use dregg_id::node::{EpochDirectory, ROLE_FOUNTAIN_HOLDER, ROLE_FOUNTAIN_KING};
 use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
+use dreggference_wire::ed448_slash::AttestedCompFaultProof;
 
 use crate::packed_pss::{
     berlekamp_welch_decode_mod, lagrange_matrix_mod, m61_add, m61_batch_inv, m61_sqrt, mod_dot, poly_eval_mod,
     DecodeError, FountainRng, PssContext, M61,
 };
-use crate::roster::{HolderRoster, SignedScrapeShareCommitment, SimulatedCommittee};
+use crate::roster::{
+    FraudStatementPqKey, HolderRoster, PqAttestation, SignedScrapeShareCommitment,
+    SimulatedCommittee,
+};
 
 const DOMAIN: &[u8] = b"DRG-SF-CLUSTER-v1";
 
@@ -562,7 +566,7 @@ impl SlashReceipt {
     pub fn to_onchain_comp_fault_witness(
         &self,
         roster: &HolderRoster,
-    ) -> Option<(FraudStatement, Ed448Signature, Vec<u8>)> {
+    ) -> Option<AttestedCompFaultProof> {
         match self {
             Self::ScrapeParityFault { commitment } => commitment.to_onchain_comp_fault_witness(roster),
             _ => None,
@@ -688,6 +692,8 @@ impl SlashReceipt {
                 }
                 out.extend_from_slice(&commitment.shares_root);
                 out.extend_from_slice(&commitment.sig.0);
+                out.extend_from_slice(&commitment.pq.pk);
+                out.extend_from_slice(&commitment.pq.signature);
             }
         }
     }
@@ -756,6 +762,8 @@ impl SlashReceipt {
                 }
                 let shares_root = r.arr32()?;
                 let sig = r.sig()?;
+                let pq = PqAttestation::read(r.take(PqAttestation::LEN)?)
+                    .ok_or_else(|| ClusterError::Evidence("truncated SCRAPE PQ attestation".into()))?;
                 Ok(Self::ScrapeParityFault {
                     commitment: SignedScrapeShareCommitment {
                         kind,
@@ -768,6 +776,7 @@ impl SlashReceipt {
                         shares,
                         shares_root,
                         sig,
+                        pq,
                     },
                 })
             }
@@ -1582,6 +1591,7 @@ pub struct ClusterSession {
     pub offline_log: ClusterLog,
     session_id: [u8; 32],
     keys: Vec<Ed448SigningKey>,
+    pq_keys: Vec<FraudStatementPqKey>,
     directory: EpochDirectory,
     roster: HolderRoster,
     schedule: KingSchedule,
@@ -1629,6 +1639,7 @@ impl ClusterSession {
             ROLE_FOUNTAIN_HOLDER | ROLE_FOUNTAIN_KING,
         )
         .map_err(|e| ClusterError::Geometry(format!("committee directory: {e}")))?;
+        let pq_keys = committee.keys.iter().map(FraudStatementPqKey::from_ed448).collect();
         Ok(Self {
             ctx,
             geo,
@@ -1638,6 +1649,7 @@ impl ClusterSession {
             offline_log: ClusterLog::default(),
             session_id,
             keys: committee.keys,
+            pq_keys,
             directory: committee.directory,
             roster: committee.roster,
             schedule: KingSchedule::new(&session_id, geo.n),
@@ -1679,6 +1691,7 @@ impl ClusterSession {
             }
         }
         let ctx = PssContext::new_m61(geo.n, geo.l, geo.t);
+        let pq_keys = keys.iter().map(FraudStatementPqKey::from_ed448).collect();
         Ok(Self {
             ctx,
             geo,
@@ -1688,6 +1701,7 @@ impl ClusterSession {
             offline_log: ClusterLog::default(),
             session_id,
             keys,
+            pq_keys,
             directory,
             roster,
             schedule: KingSchedule::new(&session_id, geo.n),
@@ -1772,6 +1786,7 @@ impl ClusterSession {
             sd,
             pts,
             &self.roster,
+            &self.pq_keys[dealer],
             &self.keys[dealer],
         )
         .ok_or_else(|| ClusterError::Usage("failed to sign SCRAPE dealing commitment".into()))
@@ -1813,6 +1828,7 @@ impl ClusterSession {
             specs_digest,
             pts,
             &self.roster,
+            &self.pq_keys[king],
             &self.keys[king],
         )
         .ok_or_else(|| ClusterError::Usage("failed to sign King SCRAPE eval commitment".into()))
@@ -2829,9 +2845,10 @@ mod tests {
             SlashReceipt::from_fraud_envelope(&env, s.session_id(), s.roster()).unwrap(),
             receipt
         );
-        let (stmt, sig, wit) = receipt.to_onchain_comp_fault_witness(s.roster()).unwrap();
-        assert_eq!(stmt.kind, FraudKind::OffCodewordShare);
-        assert_eq!(&wit[..9], b"DRGCFLT1\x03");
-        assert!(s.roster().verify_member(0, ROLE_FOUNTAIN_HOLDER, &stmt, &sig));
+        let proof = receipt.to_onchain_comp_fault_witness(s.roster()).unwrap();
+        assert_eq!(proof.stmt.kind, FraudKind::OffCodewordShare);
+        assert_eq!(&proof.witness[..9], b"DRGCFLT1\x03");
+        let member = s.roster().member(0).unwrap();
+        proof.verify(&member.pk, &member.pq_root).unwrap();
     }
 }

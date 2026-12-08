@@ -7,44 +7,68 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use dark_pouw::stream_reinspire::{DirectStreamSketch, StreamParams};
 use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::Ed448SigningKey;
-use dreggference_node::binwire::QueryBinReq;
+use dregg_onion::blind_stream::{
+    encode_public_key, BlindEgressRelay, BlindIngressRelay, BlindRelayPolicy, BLIND_PUBLIC_KEY_LEN,
+};
+use dregg_onion::hornet::{
+    Decaf448Point, Decaf448Scalar, MlKem768DecapsKey, WorkerKeypair, WorkerPublicKey,
+};
+use dreggference_node::binwire::{QueryBinReq, SessionSigner};
 use dreggference_node::cli_total;
 use dreggference_node::chain::{derive_ata, load_keypair_file, ChainClient, RpcChainClient};
 use dreggference_node::channel::{PqTabPayer, PqTabSessionError, PqTabTerms, StreamAnswer};
 use dreggference_node::http_node::{
-    submit_tab_claim, HttpWorkerClient, QueryRequest, TabClaimRequest,
-    WorkerEd448PersistentConfig, WorkerHttpServer, WorkerServerConfig, STREAM_CRS,
+    submit_tab_claim, HttpWorkerClient, TabClaimRequest, WorkerEd448PersistentConfig, WorkerHttpServer,
+    WorkerServerConfig, DEFAULT_DEFENSE_CACHE_CAPACITY, STREAM_CRS,
+};
+use dreggference_node::dsketch::{
+    bonsai_dsketch_spec_from_gguf, build_direct_dsketch_from_ptq1, build_dsketch_from_gguf,
+    direct_dsketch_entry_name, retire_entry, DsketchReader, DEFAULT_DSKETCH_PACKED_ROWS,
 };
 use dreggference_node::inference::{
-    ClientTier, MobileEdgeSpecRunner, ModelSketchBundle, Ptq1MatrixWorker, SecurityTier,
-    StreamReinsPireClient, DEFAULT_DIM_K,
+    ClientTier, MobileEdgeSpecRunner, Ptq1MatrixWorker, SecurityTier, StreamReinsPireClient,
+    DEFAULT_DIM_K,
 };
+use dreggference_node::operator_keys::{
+    derive_operator_keys_from_file, derive_operator_keys_from_keypair,
+};
+use dreggference_node::preflight::{run_preflight, PreflightSpec};
 use dreggference_node::worker_ed448::DEFAULT_SIGNER_CACHE_CAPACITY;
 use dreggference_sdk::ed448_slash::{
     ix_finalize_node_id, ix_register_operator_node_id, ix_step_ed448, node_id_pda, pop_job_pda,
     register_node_id_args,
+};
+use dreggference_sdk::pay_channel::{
+    ix_close_vault, ix_open_pay_channel, ix_open_vault, ix_settle_pay_channel, pay_channel_pda,
+    user_vault_pda, ChannelPayees,
 };
 use dreggference_sdk::pq_tab::{ix_finalize_tab_expiry, ix_initiate_tab_expiry, tab_token, TabToken};
 use dreggference_sdk::{
     dregg_mint_address, ix_bond_operator, ix_compute_unit_limit, ix_init_config, ix_register_model,
     token_2022_program_address,
 };
-use dreggference_wire::ed448_slash::{job_state, Ed448Job, OperatorNodeIdentity};
+use dreggference_wire::ed448_slash::{job_state, Ed448Job, OperatorNodeIdentity, NODE_ID_DISC};
+use dreggference_wire::pay_channel::{
+    channel_payer, channel_verifier, release_commitment, ChannelTerms, OpenVaultArgs, PayChannel,
+    SettleChannelArgs, UserVault, PAY_CHANNEL_DISC, USER_VAULT_DISC,
+};
 use dreggference_wire::tab_escrow::{TabEscrow, TabEscrowStatus, MIN_CLAIM_GRACE_SLOTS, PQ_TAB_DISC};
+use dreggference_wire::tab_voucher::merkle::{keccak256_block104, MERKLE_TICK_MAX_WIRE_BYTES};
 use dreggference_wire::tab_voucher::{TabTickVoucher, TAB_VOUCHER_WIRE_BYTES};
 use dreggference_wire::protocol::{
     disc, InitConfigArgs, ModelRecord, OperatorBond, ProtocolConfig, RegisterModelArgs,
-    DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
+    DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, NATIVE_SOL_MINT,
 };
+use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use solana_signer::Signer;
+use zeroize::{Zeroize, Zeroizing};
 
 fn print_usage() {
     eprintln!(
@@ -57,13 +81,28 @@ GLOBAL OPTIONS:
   --rpc-url <URL>        Solana JSON-RPC URL (default: $DREGG_RPC_URL or http://127.0.0.1:8899)
   --program-id <PUBKEY>  Deployed dreggference-program ID (or $DREGG_PROGRAM_ID)
 
-ON-CHAIN ADMIN & DRGTAB01 ESCROWS:
-  init-config            Initialize ProtocolConfig & OperatorRegistry PDAs
+ON-CHAIN ADMIN, PREFLIGHT, USERVAULT/PAYCHANNEL & DRGTAB01 ESCROWS:
+  preflight              Check all 4 Devnet/localnet deployment phases before serving real traffic
+                         ([--rpc-url URL] [--program-id ID] [--court-id ID] [--zk-verifier-id ID]
+                          [--operator PUBKEY | --keypair KP] [--ed448-key FILE] [--mldsa44-pk-hash HEX64])
+  operator-keys          Derive deterministic single-seed Ed25519 + Ed448 + X448 + ML-DSA-44 operator keys
+                         (--keypair KP_OR_SEED [--write-ed448-key FILE])
+  init-config            Initialize the ProtocolConfig PDA (DRGCONF5, 174 B)
   register-model         Register a PTQ1_0 model (Dispute58 widths: K any multiple of 128 up to 32,640)
-  bond                   Bond Token-2022 $DREGG stake into an OperatorBondVault PDA
-  register-node-id       Register the bonded operator's Ed448 identity on chain and prove possession of it
-                         (--keypair KP --ed448-key FILE --x448-pk HEX --ed448-pq-root HEX); a DRGTAB01
-                         escrow can only be opened to an operator whose identity is verified
+  bond                   Bond Token-2022 $DREGG stake into an OperatorBondVault PDA (DRGOPBD4)
+  register-node-id       Register the bonded operator's Ed448 + ML-DSA-44 identity on chain (DRGNDID1) and
+                         prove possession of it (--keypair KP [--ed448-key FILE --x448-pk HEX --ed448-pq-root HEX];
+                         omitting --ed448-key derives Ed448 + X448 + pq_root + ML-DSA-44 deterministically from --keypair)
+  open-vault             Open a dynamic UserVault PDA (DRGUVLT1) in SOL or Token-2022 $DREGG/SPL
+                         (--keypair KP --deposit ATOMS [--mint MINT [--owner-token ATA] --decimals D] [--nonce HEX64])
+  open-channel           Open a PayChannel PDA (DRGPCHN1) backed by Merkle PayWord ticks against a UserVault
+                         (--keypair KP --vault PDA --payee PUBKEY --cap-ticks N --unit-price ATOMS
+                          [--log2-len 6] [--log2-chains 6] [--split-recipient PUBKEY --split-bps N]
+                          --session-out FILE)
+  settle-channel         Settle N Merkle PayWord ticks of a PayChannel in 1 tx (--keypair KP --channel-session FILE
+                         --ticks N [--release])
+  close-vault            Close an empty-channel UserVault PDA and reclaim free balance + rent
+                         (--keypair KP --vault PDA [--owner-token ATA])
   open-tab               Open a post-quantum DRGTAB01 PayWord escrow (SOL, or Token-2022 $DREGG / SPL with
                          --mint) and write the payer session file (--keypair KP --worker PUBKEY --model-id ID
                          --max-ticks N --unit-price ATOMS --expiry-slots N [--claim-grace-slots N]
@@ -73,22 +112,29 @@ ON-CHAIN ADMIN & DRGTAB01 ESCROWS:
                          once the public window has elapsed (--keypair KP --tab PDA [--payer-token ACCOUNT])
   claim-tab              Land a PayWord voucher as CLAIM_PQ_TAB_TICKS checkpoints; funds go to the escrow's
                          committed payees (--keypair KP --tab PDA --voucher HEX216 | --tick N --preimage HEX)
-  status                 Inspect live ProtocolConfig, OperatorBonds, and DRGTAB01 escrows
+  status                 Inspect live DRGCONF5 ProtocolConfig, OperatorBonds, Identities, UserVaults, PayChannels, and DRGTAB01 escrows
 
 OFF-CHAIN PREPARATION:
   import-gguf            Transcode the PTQ1_0 projection tensors of a GGUF v3 file into column-tile .ptq1
                          files plus import.json (--gguf FILE --out-dir DIR [--layers A..B | A..=B]
                          [--compute-court-roots] [--security 80|128])
-  export-sketch          Export compact signed DRGSKT03 zero-weight client verification bundle
-                         (--weights FILE --dim-k K --dim-n N | --matrix K:N:FILE ... | --import-dir DIR --out model.sketch)
+  export-sketch          Export indexed DRGSKT04 direct zero-weight client verification entries
+                         (--weights FILE --dim-k K --dim-n N | --matrix K:N:FILE ... | --import-dir DIR --out model.dsketch)
+  build-dsketch          Stream-build packed DRGSKT04 entries from a Bonsai GGUF
+                         (--gguf FILE --out FILE [--security everyday80|standard128] [--packed-rows 1|2|4|8])
 
 NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
+  blind-relay          Run a DRGBLND1 tunnel hop (--role ingress|egress --listen HOST:PORT
+                         --key-file FILE [--allow-next HOST:PORT]...). Creates a 120-byte key seed
+                         if FILE does not exist and prints the 2,480-hex hybrid public key.
   serve                  Run GPU worker (--listen HOST:PORT --weights FILE [--matrix K:N:FILE ...] --keypair KP
-                         [--ed448-key FILE --ed448-journal FILE [--ed448-epoch N] [--ed448-pq-root HEX] [--ed448-cache-capacity N]])
+                         [--derive-operator-keys --ed448-journal FILE | --ed448-key FILE --ed448-journal FILE]
+                         [--ed448-epoch N] [--ed448-pq-root HEX] [--ed448-cache-capacity N]
+                         [--defense-cache-capacity N >= 4096])
   query                  Stream verified confidential queries, paying each verified answer in DTIK0001
-                         PayWord ticks (--worker URL --tab-session FILE [--claim] ...)
-                         Tiers: --client-tier laptop (mmap --weights) | mobile (--sketch + EdgeSovereignHead/SpecBatcher T=8)
-                                | browser (--sketch only, 0 B weights).
+                         PayWord ticks (--worker URL --tab-session FILE --keypair PAYER [--claim] ...)
+                         Tiers: --client-tier laptop (mmap --weights) | mobile (--dsketch|--dsketch-cache + EdgeSovereignHead/SpecBatcher T=8)
+                                | browser (--dsketch|--dsketch-cache only, 0 B weights).
                          Defaults to Everyday80 (--security 80), persistent DRGBIN01 binary framing,
                          wavefront ksk pre-staging, and b*-only compact downlink (0 B of Y).
 "#
@@ -120,6 +166,16 @@ impl ArgParser {
     fn take_val(&mut self, flag: &str) -> Result<String, String> {
         self.next()
             .ok_or_else(|| format!("missing value for {flag}"))
+    }
+}
+
+/// Fault-injection and insecure-parameter flags exist only in a build with the
+/// `fault-injection` feature. Any other build refuses them, and has no code that acts on them.
+fn fault_flag(flag: &str) -> Result<(), String> {
+    if cfg!(feature = "fault-injection") {
+        Ok(())
+    } else {
+        Err(format!("{flag} needs a build with --features fault-injection"))
     }
 }
 
@@ -208,6 +264,10 @@ fn run() -> Result<(), String> {
     match sub.as_str() {
         "import-gguf" => return cmd_import_gguf(&mut p),
         "export-sketch" => return cmd_export_sketch(&mut p),
+        "build-dsketch" => return cmd_build_dsketch(&mut p),
+        "blind-relay" => return cmd_blind_relay(&mut p),
+        "operator-keys" => return cmd_operator_keys(&mut p),
+        "preflight" => return cmd_preflight(rpc_url, program_id_opt, &mut p),
         _ => {}
     }
 
@@ -232,6 +292,10 @@ fn run() -> Result<(), String> {
         "register-model" => cmd_register_model(&mut rpc, program_id, &mut p),
         "bond" => cmd_bond(&mut rpc, program_id, &mut p),
         "register-node-id" => cmd_register_node_id(&mut rpc, program_id, &mut p),
+        "open-vault" => cmd_open_vault(&mut rpc, program_id, &mut p),
+        "open-channel" => cmd_open_channel(&mut rpc, program_id, &mut p),
+        "settle-channel" => cmd_settle_channel(&mut rpc, program_id, &mut p),
+        "close-vault" => cmd_close_vault(&mut rpc, program_id, &mut p),
         "open-tab" => cmd_open_tab(&mut rpc, program_id, &mut p),
         "expire-tab" => cmd_expire_tab(&mut rpc, program_id, &mut p),
         "claim-tab" => cmd_claim_tab(&mut rpc, program_id, &mut p),
@@ -292,6 +356,7 @@ fn cmd_import_gguf(p: &mut ArgParser) -> Result<(), String> {
                 opts.security = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
             }
             "--allow-insecure-test-ring" => {
+                fault_flag("--allow-insecure-test-ring")?;
                 let n: usize = p
                     .take_val("--allow-insecure-test-ring")?
                     .parse()
@@ -343,6 +408,56 @@ fn cmd_import_gguf(p: &mut ArgParser) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_build_dsketch(p: &mut ArgParser) -> Result<(), String> {
+    let mut gguf: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut security = SecurityTier::Everyday80;
+    let mut packed_rows = DEFAULT_DSKETCH_PACKED_ROWS;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--gguf" => gguf = Some(PathBuf::from(p.take_val("--gguf")?)),
+            "--out" => out = Some(PathBuf::from(p.take_val("--out")?)),
+            "--security" => {
+                security = match p.take_val("--security")?.to_ascii_lowercase().as_str() {
+                    "everyday80" | "80" => SecurityTier::Everyday80,
+                    "standard128" | "128" => SecurityTier::Standard128,
+                    _ => return Err("--security expects everyday80 or standard128".into()),
+                };
+            }
+            "--packed-rows" => {
+                packed_rows = p.take_val("--packed-rows")?.parse().map_err(|_| "bad --packed-rows")?;
+                if !matches!(packed_rows, 1 | 2 | 4 | 8) {
+                    return Err("--packed-rows takes 1, 2, 4, or 8".into());
+                }
+            }
+            other => return Err(format!("unknown option for build-dsketch: '{other}'")),
+        }
+    }
+    let gguf = gguf.ok_or("missing --gguf <path>")?;
+    let out = out.ok_or("missing --out <model.dsketch>")?;
+    let spec = bonsai_dsketch_spec_from_gguf(
+        &gguf,
+        security.stream_profile().params(),
+        STREAM_CRS,
+        packed_rows,
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    let entries = spec.tensors.len();
+    let report = build_dsketch_from_gguf(&gguf, &out, &spec, &SeedSource::OsEntropy)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "build-dsketch OK | format=DRGSKT04 entries={} tier={} packed_rows={} bytes={} max_tensor_bytes={} out={}",
+        entries,
+        security.name(),
+        packed_rows,
+        report.file_bytes,
+        report.max_tensor_bytes,
+        out.display()
+    );
+    Ok(())
+}
+
 fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
     let mut weights_path: Option<PathBuf> = None;
     let mut matrix_specs: Vec<(u32, u32, PathBuf)> = Vec::new();
@@ -352,7 +467,6 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
     let mut dim_n: u32 = 128;
     let mut max_rows: usize = 1;
     let mut security = SecurityTier::Everyday80;
-    let mut sign_kp_path: Option<PathBuf> = None;
     let mut test_ring_n: Option<usize> = None;
 
     while let Some(flag) = p.next() {
@@ -373,8 +487,8 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
                 let bits: u32 = p.take_val("--security")?.parse().map_err(|_| "bad --security")?;
                 security = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
             }
-            "--sign-keypair" => sign_kp_path = Some(PathBuf::from(p.take_val("--sign-keypair")?)),
             "--allow-insecure-test-ring" => {
+                fault_flag("--allow-insecure-test-ring")?;
                 test_ring_n = Some(
                     p.take_val("--allow-insecure-test-ring")?
                         .parse()
@@ -385,7 +499,7 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
         }
     }
 
-    let out = out_path.ok_or("missing --out <model.sketch>")?;
+    let out = out_path.ok_or("missing --out <model.dsketch>")?;
     let mut workers = Vec::new();
     if let Some(wp) = weights_path {
         workers.push(
@@ -401,33 +515,32 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
     if workers.is_empty() {
         return Err("provide --weights <PTQ1> or at least one --matrix K:N:PATH".into());
     }
-    let signer_sk = match sign_kp_path {
-        Some(ref kp_path) => {
-            let kp = load_keypair_file(kp_path).map_err(|e| e.to_string())?;
-            let seed: [u8; 32] = kp.to_bytes()[..32].try_into().unwrap();
-            Some(SigningKey::from_bytes(&seed))
-        }
-        None => None,
-    };
-    let bundle = ModelSketchBundle::build(
-        model_id,
-        security,
-        test_ring_n.map(StreamParams::insecure_test),
-        &STREAM_CRS,
-        max_rows,
-        &workers,
-        signer_sk.as_ref(),
-    )
-    .map_err(|e| e.to_string())?;
-    let written = bundle.write_file(&out).map_err(|e| e.to_string())?;
+    let entries: Vec<ManifestEntry> = workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            Ok(ManifestEntry {
+                matrix_idx: i as u32,
+                dim_k: w.k_cols,
+                dim_n: w.n_cols,
+                matrix_ptq1_root: w.weight_root().map_err(|e| e.to_string())?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let model_manifest_root = manifest_root(sha256, &entries)
+        .ok_or("failed to compute ModelManifest root")?;
+    let params = test_ring_n
+        .map(StreamParams::insecure_test)
+        .unwrap_or_else(|| security.stream_profile().params());
+    let report = build_direct_dsketch_from_ptq1(&out, &params, &STREAM_CRS, max_rows, &workers)
+        .map_err(|e| e.to_string())?;
     println!(
-        "export-sketch OK | model_id={} matrices={} tier={} manifest_root={} signed={} bytes={} out={}",
-        bundle.model_id,
-        bundle.matrices.len(),
+        "export-sketch OK | format=DRGSKT04 model_id={} matrices={} tier={} manifest_root={} bytes={} out={}",
+        model_id,
+        workers.len(),
         security.name(),
-        hex_of(&bundle.manifest_root),
-        bundle.signer_pk != [0; 32],
-        written,
+        hex_of(&model_manifest_root),
+        report.file_bytes,
         out.display()
     );
     Ok(())
@@ -666,12 +779,34 @@ fn cmd_register_node_id(
     }
     let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?)
         .map_err(|e| e.to_string())?;
-    let ed448_sk = load_ed448_signing_key(ed448_key_path.as_deref().ok_or("missing --ed448-key")?)?;
-    let x448_pk = parse_hex_fixed::<56>(x448_hex.as_deref().ok_or("missing --x448-pk")?, "x448-pk")?;
-    let pq_root =
-        parse_hex_fixed::<32>(pq_root_hex.as_deref().ok_or("missing --ed448-pq-root")?, "ed448-pq-root")?;
+    let (ed448_sk, x448_pk, pq_root, mldsa44_pk_hash) = match ed448_key_path {
+        Some(path) => {
+            let ed448_sk = load_ed448_signing_key(&path)?;
+            let x448_pk =
+                parse_hex_fixed::<56>(x448_hex.as_deref().ok_or("missing --x448-pk")?, "x448-pk")?;
+            let pq_root = parse_hex_fixed::<32>(
+                pq_root_hex.as_deref().ok_or("missing --ed448-pq-root")?,
+                "ed448-pq-root",
+            )?;
+            let mldsa44_pk_hash =
+                dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&ed448_sk).pk_hash();
+            (ed448_sk, x448_pk, pq_root, mldsa44_pk_hash)
+        }
+        None => {
+            let derived = derive_operator_keys_from_keypair(&kp);
+            let x448_pk = match x448_hex {
+                Some(h) => parse_hex_fixed::<56>(&h, "x448-pk")?,
+                None => derived.x448_public_key().0,
+            };
+            let pq_root = match pq_root_hex {
+                Some(h) => parse_hex_fixed::<32>(&h, "ed448-pq-root")?,
+                None => derived.pq_root,
+            };
+            let mldsa44_pk_hash = derived.mldsa44_pk_hash();
+            (derived.ed448, x448_pk, pq_root, mldsa44_pk_hash)
+        }
+    };
     let operator = kp.pubkey();
-    let mldsa44_pk_hash = dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&ed448_sk).pk_hash();
     let args = register_node_id_args(&operator, &ed448_sk, x448_pk, pq_root, mldsa44_pk_hash);
     // Registration and every proof-of-possession step run Ed448 field arithmetic on chain, far
     // past the default 200,000 CU of a transaction.
@@ -724,11 +859,637 @@ fn cmd_register_node_id(
         .and_then(|d| OperatorNodeIdentity::unpack(&d))
         .ok_or("OperatorNodeIdentity missing after finalize")?;
     println!(
-        "register-node-id OK | operator={operator} operator_id={} verified={} cu={} sig={}",
+        "register-node-id OK | operator={operator} operator_id={} ed448_pk={} mldsa44_pk_hash={} verified={} cu={} sig={}",
         hex_of(&id.operator_id),
+        hex_of(&id.ed448_pk),
+        hex_of(&id.mldsa44_pk_hash),
         id.verified,
         cu + fin.compute_units,
         fin.signature
+    );
+    Ok(())
+}
+
+fn cmd_operator_keys(p: &mut ArgParser) -> Result<(), String> {
+    let mut kp_path: Option<PathBuf> = None;
+    let mut write_ed448: Option<PathBuf> = None;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--write-ed448-key" => write_ed448 = Some(PathBuf::from(p.take_val("--write-ed448-key")?)),
+            other => return Err(format!("unknown flag for operator-keys: {other}")),
+        }
+    }
+    let path = kp_path.ok_or("missing --keypair <SOLANA_KP_OR_32B_SEED>")?;
+    let keys = derive_operator_keys_from_file(&path).map_err(|e| e.to_string())?;
+    if let Some(out) = write_ed448 {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&out)
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        f.write_all(keys.ed448.as_seed())
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        f.sync_all().map_err(|e| format!("{}: {e}", out.display()))?;
+    }
+    println!(
+        "operator-keys OK | operator={} operator_id={} ed448_pk={} x448_pk={} pq_root={} mldsa44_pk_hash={}",
+        keys.operator_address(),
+        hex_of(&keys.operator_id().0),
+        hex_of(&keys.ed448_verifying_key().0),
+        hex_of(&keys.x448_public_key().0),
+        hex_of(&keys.pq_root),
+        hex_of(&keys.mldsa44_pk_hash()),
+    );
+    Ok(())
+}
+
+fn cmd_preflight(
+    mut rpc_url: String,
+    mut program_id_opt: Option<String>,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    let mut court_id_opt: Option<Address> = None;
+    let mut zk_verifier_opt: Option<Address> = None;
+    let mut operator_opt: Option<Address> = None;
+    let mut keypair_path: Option<PathBuf> = None;
+    let mut ed448_key_path: Option<PathBuf> = None;
+    let mut expected_mldsa44_hash: Option<[u8; 32]> = None;
+
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--rpc-url" => rpc_url = p.take_val("--rpc-url")?,
+            "--program-id" => program_id_opt = Some(p.take_val("--program-id")?),
+            "--court-id" => {
+                court_id_opt = Some(parse_addr(&p.take_val("--court-id")?, "court-id")?)
+            }
+            "--zk-verifier-id" => {
+                zk_verifier_opt = Some(parse_addr(
+                    &p.take_val("--zk-verifier-id")?,
+                    "zk-verifier-id",
+                )?)
+            }
+            "--operator" => {
+                operator_opt = Some(parse_addr(&p.take_val("--operator")?, "operator")?)
+            }
+            "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--ed448-key" => ed448_key_path = Some(PathBuf::from(p.take_val("--ed448-key")?)),
+            "--mldsa44-pk-hash" => {
+                expected_mldsa44_hash = Some(parse_hex_fixed::<32>(
+                    &p.take_val("--mldsa44-pk-hash")?,
+                    "mldsa44-pk-hash",
+                )?)
+            }
+            other => return Err(format!("unknown flag for preflight: {other}")),
+        }
+    }
+
+    let program_id = parse_addr(
+        program_id_opt
+            .as_deref()
+            .ok_or("missing --program-id (or DREGG_PROGRAM_ID)")?,
+        "program-id",
+    )?;
+
+    let mut expected_ed448_pk: Option<[u8; 57]> = None;
+    if let Some(kp_file) = keypair_path {
+        let derived = derive_operator_keys_from_file(&kp_file).map_err(|e| e.to_string())?;
+        let derived_addr = derived.operator_address();
+        if let Some(given_op) = operator_opt {
+            if given_op != derived_addr {
+                return Err(format!(
+                    "--operator {given_op} does not match --keypair address {derived_addr}"
+                ));
+            }
+        } else {
+            operator_opt = Some(derived_addr);
+        }
+        if ed448_key_path.is_none() {
+            expected_ed448_pk = Some(derived.ed448_verifying_key().0);
+            if expected_mldsa44_hash.is_none() {
+                expected_mldsa44_hash = Some(derived.mldsa44_pk_hash());
+            }
+        }
+    }
+    if let Some(ed448_file) = ed448_key_path {
+        let sk = load_ed448_signing_key(&ed448_file)?;
+        expected_ed448_pk = Some(sk.verifying_key().0);
+        if expected_mldsa44_hash.is_none() {
+            expected_mldsa44_hash =
+                Some(dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&sk).pk_hash());
+        }
+    }
+
+    let mut rpc = RpcChainClient::new(&rpc_url).map_err(|e| e.to_string())?;
+    let genesis_hash = rpc.verify_not_mainnet().map_err(|e| e.to_string())?;
+    let report = run_preflight(
+        &rpc,
+        &PreflightSpec {
+            rpc_url,
+            genesis_hash,
+            program_id,
+            court_id: court_id_opt,
+            zk_verifier_id: zk_verifier_opt,
+            operator: operator_opt,
+            expected_ed448_pk,
+            expected_mldsa44_pk_hash: expected_mldsa44_hash,
+        },
+    )?;
+    println!("{}", report.render());
+    if report.is_ok() {
+        Ok(())
+    } else {
+        Err(format!("preflight failed ({} issue(s))", report.failures.len()))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PayChannelSessionFile {
+    program_id: String,
+    vault: String,
+    channel: String,
+    channel_id_hex: String,
+    payee: String,
+    cap_ticks: u32,
+    unit_price: u64,
+    log2_len: u8,
+    log2_chains: u8,
+    pay_seed_hex: String,
+    release_secret_hex: String,
+    split_recipient: Option<String>,
+    split_bps: u16,
+}
+
+fn vault_token_info(rpc: &RpcChainClient, vault: &UserVault) -> Result<Option<TabToken>, String> {
+    if vault.asset == NATIVE_SOL_MINT {
+        return Ok(None);
+    }
+    let mint = Address::new_from_array(vault.asset);
+    let token_program = rpc
+        .get_account_owner(&mint)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("vault mint {mint} missing"))?;
+    Ok(Some(TabToken { mint, token_program }))
+}
+
+fn cmd_open_vault(
+    rpc: &mut RpcChainClient,
+    program_id: Address,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    let mut kp_path: Option<PathBuf> = None;
+    let mut deposit: Option<u64> = None;
+    let mut mint: Option<Address> = None;
+    let mut owner_token: Option<Address> = None;
+    let mut decimals: Option<u8> = None;
+    let mut nonce_hex: Option<String> = None;
+
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--deposit" => deposit = Some(p.take_val("--deposit")?.parse().map_err(|e| format!("{e}"))?),
+            "--mint" => mint = Some(parse_addr(&p.take_val("--mint")?, "mint")?),
+            "--owner-token" => {
+                owner_token = Some(parse_addr(&p.take_val("--owner-token")?, "owner-token")?)
+            }
+            "--decimals" => {
+                decimals = Some(p.take_val("--decimals")?.parse().map_err(|e| format!("{e}"))?)
+            }
+            "--nonce" => nonce_hex = Some(p.take_val("--nonce")?),
+            other => return Err(format!("unknown flag for open-vault: {other}")),
+        }
+    }
+
+    let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let deposit = deposit.ok_or("missing --deposit ATOMS")?;
+    let nonce = match nonce_hex {
+        Some(h) => parse_hex_fixed::<32>(&h, "nonce")?,
+        None => {
+            let mut n = [0u8; 32];
+            OsRng.fill_bytes(&mut n);
+            n
+        }
+    };
+    let (token, asset_decimals) = match mint {
+        None => {
+            if owner_token.is_some() || decimals.is_some_and(|d| d != 9) {
+                return Err("--owner-token / --decimals require --mint (SOL vaults use 9 decimals)".into());
+            }
+            (None, 9)
+        }
+        Some(mint) => {
+            let token_program = rpc
+                .get_account_owner(&mint)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("mint {mint} missing"))?;
+            let ata = owner_token.unwrap_or_else(|| derive_ata(&kp.pubkey(), &mint, &token_program));
+            let d = decimals.ok_or("token vaults require --decimals D")?;
+            (Some((TabToken { mint, token_program }, ata)), d)
+        }
+    };
+    let args = OpenVaultArgs {
+        nonce,
+        deposit,
+        decimals: asset_decimals,
+    };
+    let vault = user_vault_pda(&program_id, &kp.pubkey(), &nonce).0;
+    let tx = rpc
+        .send_and_confirm(&[ix_open_vault(&program_id, &kp.pubkey(), &args, token)], &kp, &[&kp])
+        .map_err(|e| e.to_string())?;
+    println!(
+        "open-vault OK | vault={vault} owner={} mint={} deposit={} nonce={} sig={} cu={}",
+        kp.pubkey(),
+        mint.map(|m| m.to_string()).unwrap_or_else(|| "SOL".into()),
+        deposit,
+        hex_of(&nonce),
+        tx.signature,
+        tx.compute_units
+    );
+    Ok(())
+}
+
+fn cmd_open_channel(
+    rpc: &mut RpcChainClient,
+    program_id: Address,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    let mut kp_path: Option<PathBuf> = None;
+    let mut vault_addr: Option<Address> = None;
+    let mut payee_addr: Option<Address> = None;
+    let mut cap_ticks: Option<u32> = None;
+    let mut unit_price: Option<u64> = None;
+    let mut log2_len: u8 = 6;
+    let mut log2_chains: u8 = 6;
+    let mut split_recipient: Option<Address> = None;
+    let mut split_bps: u16 = 0;
+    let mut session_out: Option<PathBuf> = None;
+
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--vault" => vault_addr = Some(parse_addr(&p.take_val("--vault")?, "vault")?),
+            "--payee" => payee_addr = Some(parse_addr(&p.take_val("--payee")?, "payee")?),
+            "--cap-ticks" => {
+                cap_ticks = Some(p.take_val("--cap-ticks")?.parse().map_err(|e| format!("{e}"))?)
+            }
+            "--unit-price" => {
+                unit_price = Some(p.take_val("--unit-price")?.parse().map_err(|e| format!("{e}"))?)
+            }
+            "--log2-len" => log2_len = p.take_val("--log2-len")?.parse().map_err(|e| format!("{e}"))?,
+            "--log2-chains" => {
+                log2_chains = p.take_val("--log2-chains")?.parse().map_err(|e| format!("{e}"))?
+            }
+            "--split-recipient" => {
+                split_recipient = Some(parse_addr(
+                    &p.take_val("--split-recipient")?,
+                    "split-recipient",
+                )?)
+            }
+            "--split-bps" => {
+                split_bps = p.take_val("--split-bps")?.parse().map_err(|e| format!("{e}"))?
+            }
+            "--session-out" => session_out = Some(PathBuf::from(p.take_val("--session-out")?)),
+            other => return Err(format!("unknown flag for open-channel: {other}")),
+        }
+    }
+
+    let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let vault = vault_addr.ok_or("missing --vault PDA")?;
+    let payee = payee_addr.ok_or("missing --payee PUBKEY")?;
+    let cap_ticks = cap_ticks.ok_or("missing --cap-ticks N")?;
+    let unit_price = unit_price.ok_or("missing --unit-price ATOMS")?;
+    let session_out = session_out.ok_or("missing --session-out FILE")?;
+    if session_out.exists() {
+        return Err(format!(
+            "{} exists: refusing to overwrite an existing PayChannel session file",
+            session_out.display()
+        ));
+    }
+
+    // A vault opens channel ids in increasing order: take the next one above its last.
+    let mut id_entropy = [0u8; 24];
+    OsRng.fill_bytes(&mut id_entropy);
+    let channel_id = rpc
+        .get_account_data(&vault)
+        .map_err(|e| e.to_string())?
+        .and_then(|d| UserVault::unpack(&d))
+        .ok_or_else(|| format!("UserVault {vault} missing on chain"))?
+        .next_channel_id(&id_entropy)
+        .map_err(|e| format!("next_channel_id: {e:?}"))?;
+    let mut pay_seed = Zeroizing::new([0u8; 32]);
+    let mut release_secret = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *pay_seed);
+    OsRng.fill_bytes(&mut *release_secret);
+
+    let settle_dom = *program_id.as_array();
+    let vault_id = *vault.as_array();
+    let (_, seg_root) = channel_payer(
+        &settle_dom,
+        &vault_id,
+        &channel_id,
+        log2_len,
+        log2_chains,
+        cap_ticks,
+        *pay_seed,
+    )
+    .map_err(|e| format!("channel_payer: {e:?}"))?;
+    let release_commit =
+        release_commitment(&vault_id, &channel_id, &*release_secret, keccak256_block104);
+    let terms = ChannelTerms {
+        channel_id,
+        payee: *payee.as_array(),
+        seg_root,
+        release_commit,
+        split_recipient: split_recipient.map(|a| *a.as_array()).unwrap_or([0u8; 32]),
+        unit_price,
+        cap_ticks,
+        split_bps,
+        log2_len,
+        log2_chains,
+    };
+    let channel = pay_channel_pda(&program_id, &vault, &channel_id).0;
+    let session = PayChannelSessionFile {
+        program_id: program_id.to_string(),
+        vault: vault.to_string(),
+        channel: channel.to_string(),
+        channel_id_hex: hex_of(&channel_id),
+        payee: payee.to_string(),
+        cap_ticks,
+        unit_price,
+        log2_len,
+        log2_chains,
+        pay_seed_hex: hex_of(&*pay_seed),
+        release_secret_hex: hex_of(&*release_secret),
+        split_recipient: split_recipient.map(|a| a.to_string()),
+        split_bps,
+    };
+    let session_json =
+        Zeroizing::new(serde_json::to_vec_pretty(&session).map_err(|e| e.to_string())?);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&session_out)
+        .map_err(|e| format!("{}: {e}", session_out.display()))?;
+    f.write_all(&session_json)
+        .map_err(|e| format!("{}: {e}", session_out.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("{}: {e}", session_out.display()))?;
+
+    let tx = rpc
+        .send_and_confirm(
+            &[ix_open_pay_channel(&program_id, &kp.pubkey(), &vault, &terms)],
+            &kp,
+            &[&kp],
+        )
+        .map_err(|e| e.to_string())?;
+    println!(
+        "open-channel OK | channel={channel} vault={vault} payee={payee} cap_ticks={cap_ticks} unit_price={unit_price} channel_id={} session={} sig={} cu={}",
+        hex_of(&channel_id),
+        session_out.display(),
+        tx.signature,
+        tx.compute_units
+    );
+    Ok(())
+}
+
+fn cmd_settle_channel(
+    rpc: &mut RpcChainClient,
+    program_id: Address,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    let mut kp_path: Option<PathBuf> = None;
+    let mut session_path: Option<PathBuf> = None;
+    let mut ticks: Option<u32> = None;
+    let mut release_flag = false;
+
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--channel-session" => {
+                session_path = Some(PathBuf::from(p.take_val("--channel-session")?))
+            }
+            "--ticks" => ticks = Some(p.take_val("--ticks")?.parse().map_err(|e| format!("{e}"))?),
+            "--release" => release_flag = true,
+            other => return Err(format!("unknown flag for settle-channel: {other}")),
+        }
+    }
+
+    let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let session_path = session_path.ok_or("missing --channel-session FILE")?;
+    let raw = Zeroizing::new(
+        std::fs::read_to_string(&session_path)
+            .map_err(|e| format!("{}: {e}", session_path.display()))?,
+    );
+    let session: PayChannelSessionFile =
+        serde_json::from_str(&raw).map_err(|e| format!("parse channel session: {e}"))?;
+    let target_tick = ticks.ok_or("missing --ticks N")?;
+    if target_tick == 0 || target_tick > session.cap_ticks {
+        return Err(format!(
+            "--ticks {target_tick} must be in 1..={}",
+            session.cap_ticks
+        ));
+    }
+
+    let vault_addr = parse_addr(&session.vault, "vault")?;
+    let channel_id = parse_hex_fixed::<32>(&session.channel_id_hex, "channel_id")?;
+    let channel_addr = pay_channel_pda(&program_id, &vault_addr, &channel_id).0;
+    if session.program_id != program_id.to_string() {
+        return Err(format!(
+            "channel session targets program {}, but --program-id is {program_id}",
+            session.program_id
+        ));
+    }
+    if session.channel != channel_addr.to_string() {
+        return Err(format!(
+            "channel session address {} != derived PDA {channel_addr}",
+            session.channel
+        ));
+    }
+    let pay_seed = Zeroizing::new(parse_hex_fixed::<32>(&session.pay_seed_hex, "pay_seed")?);
+    let release_secret = Zeroizing::new(parse_hex_fixed::<32>(
+        &session.release_secret_hex,
+        "release_secret",
+    )?);
+
+    let mut vault = rpc
+        .get_account_data(&vault_addr)
+        .map_err(|e| e.to_string())?
+        .and_then(|d| UserVault::unpack(&d))
+        .ok_or_else(|| format!("UserVault {vault_addr} missing on chain"))?;
+    let mut channel = rpc
+        .get_account_data(&channel_addr)
+        .map_err(|e| e.to_string())?
+        .and_then(|d| PayChannel::unpack(&d))
+        .ok_or_else(|| format!("PayChannel {channel_addr} missing on chain"))?;
+    let onchain_payee = Address::new_from_array(channel.payee).to_string();
+    if session.payee != onchain_payee
+        || session.unit_price != channel.unit_price
+        || session.split_bps != channel.split_bps
+        || session
+            .split_recipient
+            .as_deref()
+            .is_some_and(|s| s != Address::new_from_array(channel.split_recipient).to_string())
+    {
+        return Err(format!(
+            "channel session terms do not match on-chain PayChannel {channel_addr}"
+        ));
+    }
+    let cfg = rpc.fetch_config(&program_id).map_err(|e| e.to_string())?;
+
+    let settle_dom = *program_id.as_array();
+    let vault_id = *vault_addr.as_array();
+    let (mut tree, _) = channel_payer(
+        &settle_dom,
+        &vault_id,
+        &channel_id,
+        session.log2_len,
+        session.log2_chains,
+        session.cap_ticks,
+        *pay_seed,
+    )
+    .map_err(|e| format!("channel_payer: {e:?}"))?;
+    let mut verifier = channel_verifier(&settle_dom, &vault_id, &channel)
+        .map_err(|e| format!("channel_verifier: {e:?}"))?;
+    let mut wire = [0u8; MERKLE_TICK_MAX_WIRE_BYTES];
+    for _ in 0..target_tick {
+        let tick = tree.next_tick().map_err(|e| format!("next_tick: {e:?}"))?;
+        let len = tick.write_wire_bytes(&mut wire);
+        verifier
+            .verify_wire_tick(&wire[..len])
+            .map_err(|e| format!("verify_wire_tick: {e:?}"))?;
+    }
+    let voucher = verifier
+        .cold_voucher()
+        .ok_or("failed to build cold Merkle voucher")?;
+    let release = release_flag.then_some(*release_secret);
+    let fee_bps = if vault.asset == cfg.dregg_mint {
+        0
+    } else {
+        cfg.treasury_bps
+    };
+    let settled = vault
+        .settle(
+            &vault_id,
+            &mut channel,
+            voucher.tick,
+            &voucher.preimage,
+            voucher.path(),
+            release.as_ref(),
+            fee_bps,
+            keccak256_block104,
+        )
+        .map_err(|e| format!("local settle simulation failed: {e:?}"))?;
+
+    let token = vault_token_info(rpc, &vault)?;
+    let owner_pk = Address::new_from_array(vault.owner);
+    let payee_pk = Address::new_from_array(channel.payee);
+    let treasury_pk = Address::new_from_array(cfg.builder_treasury);
+    let split_pk = (channel.split_bps != 0)
+        .then(|| Address::new_from_array(channel.split_recipient));
+    let payees = match &token {
+        None => ChannelPayees {
+            owner: owner_pk,
+            payee: payee_pk,
+            treasury: treasury_pk,
+            split: split_pk,
+        },
+        Some(t) => ChannelPayees {
+            owner: owner_pk,
+            payee: derive_ata(&payee_pk, &t.mint, &t.token_program),
+            treasury: derive_ata(&treasury_pk, &t.mint, &t.token_program),
+            split: split_pk.map(|s| derive_ata(&s, &t.mint, &t.token_program)),
+        },
+    };
+    let args = SettleChannelArgs::new(voucher.tick, voucher.preimage, release, voucher.path())
+        .ok_or("voucher Merkle path too long")?;
+    let tx = rpc
+        .send_and_confirm(
+            &[ix_settle_pay_channel(
+                &program_id,
+                &vault_addr,
+                &channel_id,
+                &payees,
+                &args,
+                token,
+            )],
+            &kp,
+            &[&kp],
+        )
+        .map_err(|e| e.to_string())?;
+    println!(
+        "settle-channel OK | vault={vault_addr} channel={channel_addr} settled_tick={} paid={} payee_out={} fee={} split={} closed={} sig={} cu={}",
+        voucher.tick,
+        settled.paid,
+        settled.split.payee,
+        settled.split.fee,
+        settled.split.split,
+        settled.released.is_some(),
+        tx.signature,
+        tx.compute_units
+    );
+    Ok(())
+}
+
+fn cmd_close_vault(
+    rpc: &mut RpcChainClient,
+    program_id: Address,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    let mut kp_path: Option<PathBuf> = None;
+    let mut vault_addr: Option<Address> = None;
+    let mut owner_token: Option<Address> = None;
+
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--vault" => vault_addr = Some(parse_addr(&p.take_val("--vault")?, "vault")?),
+            "--owner-token" => {
+                owner_token = Some(parse_addr(&p.take_val("--owner-token")?, "owner-token")?)
+            }
+            other => return Err(format!("unknown flag for close-vault: {other}")),
+        }
+    }
+
+    let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let vault_addr = vault_addr.ok_or("missing --vault PDA")?;
+    let vault = rpc
+        .get_account_data(&vault_addr)
+        .map_err(|e| e.to_string())?
+        .and_then(|d| UserVault::unpack(&d))
+        .ok_or_else(|| format!("UserVault {vault_addr} missing on chain"))?;
+    let refund = vault
+        .close()
+        .map_err(|e| format!("vault cannot close yet: {e:?}"))?;
+    let token = vault_token_info(rpc, &vault)?.map(|t| {
+        let ata = owner_token.unwrap_or_else(|| derive_ata(&kp.pubkey(), &t.mint, &t.token_program));
+        (t, ata)
+    });
+    let tx = rpc
+        .send_and_confirm(
+            &[ix_close_vault(&program_id, &kp.pubkey(), &vault_addr, token)],
+            &kp,
+            &[&kp],
+        )
+        .map_err(|e| e.to_string())?;
+    println!(
+        "close-vault OK | vault={vault_addr} owner={} refunded={refund} sig={} cu={}",
+        kp.pubkey(),
+        tx.signature,
+        tx.compute_units
     );
     Ok(())
 }
@@ -1021,11 +1782,14 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
     let mut fee: u64 = 1_000;
     let mut cheat_cell: Option<(usize, usize)> = None;
     let mut test_ring_n: Option<usize> = None;
+    let mut relay_exits: Vec<std::net::IpAddr> = Vec::new();
     let mut ed448_key_path: Option<PathBuf> = None;
+    let mut derive_op_keys = false;
     let mut ed448_journal_path: Option<PathBuf> = None;
     let mut ed448_epoch: u64 = 0;
-    let mut ed448_pq_root = [0u8; 32];
+    let mut ed448_pq_root: Option<[u8; 32]> = None;
     let mut ed448_cache_capacity: usize = DEFAULT_SIGNER_CACHE_CAPACITY;
+    let mut defense_cache_capacity = DEFAULT_DEFENSE_CACHE_CAPACITY;
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
@@ -1042,7 +1806,13 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 security = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
             }
             "--fee" => fee = p.take_val("--fee")?.parse().map_err(|e| format!("{e}"))?,
+            "--onion-exit" => relay_exits.push(
+                p.take_val("--onion-exit")?
+                    .parse()
+                    .map_err(|_| "--onion-exit expects an IP address")?,
+            ),
             "--cheat-cell" => {
+                fault_flag("--cheat-cell")?;
                 let spec = p.take_val("--cheat-cell")?;
                 let (r, c) = spec
                     .split_once(':')
@@ -1053,6 +1823,7 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 ));
             }
             "--allow-insecure-test-ring" => {
+                fault_flag("--allow-insecure-test-ring")?;
                 test_ring_n = Some(
                     p.take_val("--allow-insecure-test-ring")?
                         .parse()
@@ -1060,6 +1831,7 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 );
             }
             "--ed448-key" => ed448_key_path = Some(PathBuf::from(p.take_val("--ed448-key")?)),
+            "--derive-operator-keys" => derive_op_keys = true,
             "--ed448-journal" => {
                 ed448_journal_path = Some(PathBuf::from(p.take_val("--ed448-journal")?))
             }
@@ -1070,7 +1842,10 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                     .map_err(|e| format!("{e}"))?
             }
             "--ed448-pq-root" => {
-                ed448_pq_root = parse_hex_fixed::<32>(&p.take_val("--ed448-pq-root")?, "ed448-pq-root")?
+                ed448_pq_root = Some(parse_hex_fixed::<32>(
+                    &p.take_val("--ed448-pq-root")?,
+                    "ed448-pq-root",
+                )?)
             }
             "--ed448-cache-capacity" => {
                 ed448_cache_capacity = p
@@ -1078,32 +1853,62 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--defense-cache-capacity" => {
+                defense_cache_capacity = p
+                    .take_val("--defense-cache-capacity")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             other => return Err(format!("unknown flag for serve: {other}")),
         }
     }
 
-    let ed448_signer = match (ed448_key_path, ed448_journal_path) {
-        (Some(_), None) => {
+    if derive_op_keys && ed448_key_path.is_some() {
+        return Err("--derive-operator-keys and --ed448-key are mutually exclusive".into());
+    }
+    if derive_op_keys && ed448_journal_path.is_none() {
+        return Err(
+            "--derive-operator-keys requires --ed448-journal for crash-persistent anti-equivocation journaling"
+                .into(),
+        );
+    }
+
+    let ed448_key_loaded = match (&ed448_key_path, &ed448_journal_path, derive_op_keys) {
+        (Some(_), None, _) => {
             return Err(
                 "--ed448-key requires --ed448-journal for crash-persistent anti-equivocation journaling"
                     .into(),
             );
         }
-        (None, Some(_)) => {
+        (None, Some(_), false) => {
             return Err("--ed448-journal requires --ed448-key".into());
         }
-        (Some(key_path), Some(journal_path)) => Some(WorkerEd448PersistentConfig {
-            signing_key: load_ed448_signing_key(&key_path)?,
-            epoch: ed448_epoch,
-            pq_root: ed448_pq_root,
-            journal_path,
-            max_entries: ed448_cache_capacity,
-        }),
-        (None, None) => None,
+        (Some(key_path), Some(_), false) => Some(load_ed448_signing_key(key_path)?),
+        _ => None,
     };
 
     let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
         .map_err(|e| e.to_string())?;
+    let ed448_signer = match (ed448_key_loaded, ed448_journal_path, derive_op_keys) {
+        (Some(signing_key), Some(journal_path), false) => Some(WorkerEd448PersistentConfig {
+            signing_key,
+            epoch: ed448_epoch,
+            pq_root: ed448_pq_root.unwrap_or([0u8; 32]),
+            journal_path,
+            max_entries: ed448_cache_capacity,
+        }),
+        (None, Some(journal_path), true) => {
+            let derived = derive_operator_keys_from_keypair(&kp);
+            Some(WorkerEd448PersistentConfig {
+                signing_key: derived.ed448,
+                epoch: ed448_epoch,
+                pq_root: ed448_pq_root.unwrap_or(derived.pq_root),
+                journal_path,
+                max_entries: ed448_cache_capacity,
+            })
+        }
+        _ => None,
+    };
     let weights = Ptq1MatrixWorker::from_mmap(
         max_rows,
         dim_k,
@@ -1131,11 +1936,16 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
             stream_params_override: test_ring_n.map(StreamParams::insecure_test),
             fee_per_prompt: fee,
             rpc_url: Some(rpc_url),
-            cheat_cell,
+            defense_cache_capacity,
             ed448_signer,
         },
     )
     .map_err(|e| e.to_string())?;
+    #[cfg(feature = "fault-injection")]
+    srv.set_cheat_cell(cheat_cell);
+    for relay in relay_exits {
+        srv.trust_relay(relay);
+    }
     println!(
         "worker serving | url={} pubkey={} ed448_pubkey={} model_id={} layers={} dims={}x{} security={} root={} drgbin=true cheat={:?}",
         srv.base_url(),
@@ -1157,14 +1967,129 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
     }
 }
 
+const BLIND_KEY_SEED_LEN: usize = 64 + 56;
+
+fn blind_keypair_from_seed(seed: &[u8; BLIND_KEY_SEED_LEN]) -> Result<WorkerKeypair, String> {
+    let d: &[u8; 32] = seed[..32].try_into().expect("32-byte ML-KEM d");
+    let z: &[u8; 32] = seed[32..64].try_into().expect("32-byte ML-KEM z");
+    let dh_bytes: &[u8; 56] = seed[64..].try_into().expect("56-byte Decaf448 scalar");
+    let dh_sk = Decaf448Scalar::from_canonical_bytes(dh_bytes)
+        .ok_or("blind relay key file has a non-canonical Decaf448 scalar")?;
+    let kem_dk = MlKem768DecapsKey::keygen_from_seed(d, z);
+    let decaf448_pk = Decaf448Point::mul_base(&dh_sk);
+    if decaf448_pk.is_identity() {
+        return Err("blind relay key file has the identity Decaf448 key".into());
+    }
+    let public = WorkerPublicKey {
+        mlkem768_ek: *kem_dk.encapsulation_key(),
+        decaf448_pk,
+    };
+    Ok(WorkerKeypair {
+        kem_dk: std::sync::Arc::new(kem_dk),
+        dh_sk,
+        public,
+    })
+}
+
+fn load_or_create_blind_keypair(path: &std::path::Path) -> Result<WorkerKeypair, String> {
+    if path.exists() {
+        let raw = Zeroizing::new(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let mut seed = [0u8; BLIND_KEY_SEED_LEN];
+        if raw.len() == BLIND_KEY_SEED_LEN {
+            seed.copy_from_slice(&raw);
+        } else if let Ok(text) = std::str::from_utf8(&raw) {
+            seed = parse_hex_fixed::<BLIND_KEY_SEED_LEN>(text.trim(), "blind relay key file")?;
+        } else {
+            return Err(format!(
+                "{}: expected {BLIND_KEY_SEED_LEN} raw bytes or {} hex chars",
+                path.display(),
+                BLIND_KEY_SEED_LEN * 2
+            ));
+        }
+        let result = blind_keypair_from_seed(&seed);
+        seed.zeroize();
+        return result;
+    }
+
+    let mut seed = Zeroizing::new([0u8; BLIND_KEY_SEED_LEN]);
+    OsRng.fill_bytes(&mut seed[..64]);
+    let mut wide = Zeroizing::new([0u8; 112]);
+    OsRng.fill_bytes(&mut *wide);
+    let dh = Decaf448Scalar::from_bytes_mod_order_wide(&wide);
+    seed[64..].copy_from_slice(&dh.to_bytes());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(mut file) => {
+            file.write_all(&seed[..]).map_err(|e| format!("{}: {e}", path.display()))?;
+            file.sync_all().map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return load_or_create_blind_keypair(path);
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    blind_keypair_from_seed(&seed)
+}
+
+fn cmd_blind_relay(p: &mut ArgParser) -> Result<(), String> {
+    let mut role: Option<String> = None;
+    let mut listen: Option<String> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut allow_next = Vec::new();
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--role" => role = Some(p.take_val("--role")?),
+            "--listen" => listen = Some(p.take_val("--listen")?),
+            "--key-file" => key_file = Some(PathBuf::from(p.take_val("--key-file")?)),
+            "--allow-next" => allow_next.push(p.take_val("--allow-next")?),
+            other => return Err(format!("unknown flag for blind-relay: {other}")),
+        }
+    }
+    let role = role.ok_or("missing --role ingress|egress")?;
+    if role != "ingress" && role != "egress" {
+        return Err("--role must be ingress or egress".into());
+    }
+    let listen = listen.ok_or("missing --listen HOST:PORT")?;
+    let keypair = load_or_create_blind_keypair(&key_file.ok_or("missing --key-file FILE")?)?;
+    let public_key = hex_of(&encode_public_key(&keypair.public));
+    let listener = std::net::TcpListener::bind(&listen).map_err(|e| format!("listen {listen}: {e}"))?;
+    let bound_addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let policy = if allow_next.is_empty() {
+        BlindRelayPolicy::default()
+    } else {
+        BlindRelayPolicy::only(allow_next)
+    };
+    let _handle = match role.as_str() {
+        "ingress" => BlindIngressRelay::new(keypair, policy).spawn(listener),
+        "egress" => BlindEgressRelay::new(keypair, policy).spawn(listener),
+        _ => unreachable!(),
+    }
+    .map_err(|e| format!("start blind relay: {e}"))?;
+    println!(
+        "blind-relay | role={role} listen={bound_addr} public_key={public_key} public_key_hex_chars={}",
+        BLIND_PUBLIC_KEY_LEN * 2
+    );
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    loop {
+        std::thread::park();
+    }
+}
+
 fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result<(), String> {
     let mut worker_url: Option<String> = None;
     let mut session_path: Option<PathBuf> = None;
+    let mut payer_kp_path: Option<PathBuf> = None;
     let mut claim_after = false;
-    let mut transport = "bin".to_string();
     let mut client_tier_opt: Option<ClientTier> = None;
     let mut security = SecurityTier::Everyday80;
-    let mut sketch_path: Option<PathBuf> = None;
+    let mut dsketch_path: Option<PathBuf> = None;
+    let mut dsketch_cache_path: Option<PathBuf> = None;
     let mut weights_path: Option<PathBuf> = None;
     let mut input_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -1179,8 +2104,8 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
         match flag.as_str() {
             "--worker" => worker_url = Some(p.take_val("--worker")?),
             "--tab-session" => session_path = Some(PathBuf::from(p.take_val("--tab-session")?)),
+            "--keypair" => payer_kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
             "--claim" => claim_after = true,
-            "--transport" => transport = p.take_val("--transport")?,
             "--client-tier" => {
                 client_tier_opt = Some(
                     ClientTier::parse(&p.take_val("--client-tier")?).map_err(|e| e.to_string())?,
@@ -1190,7 +2115,10 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                 let bits: u32 = p.take_val("--security")?.parse().map_err(|e| format!("{e}"))?;
                 security = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
             }
-            "--sketch" => sketch_path = Some(PathBuf::from(p.take_val("--sketch")?)),
+            "--dsketch" => dsketch_path = Some(PathBuf::from(p.take_val("--dsketch")?)),
+            "--dsketch-cache" => {
+                dsketch_cache_path = Some(PathBuf::from(p.take_val("--dsketch-cache")?))
+            }
             "--weights" => weights_path = Some(PathBuf::from(p.take_val("--weights")?)),
             "--matrix-idx" => {
                 matrix_idx = p.take_val("--matrix-idx")?.parse().map_err(|e| format!("{e}"))?
@@ -1199,7 +2127,10 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             "--out" => out_path = Some(PathBuf::from(p.take_val("--out")?)),
             "--prompts" => prompts = p.take_val("--prompts")?.parse().map_err(|e| format!("{e}"))?,
             "--max-fee" => max_fee = p.take_val("--max-fee")?.parse().map_err(|e| format!("{e}"))?,
-            "--allow-insecure-test-dim" => allow_insecure = true,
+            "--allow-insecure-test-dim" => {
+                fault_flag("--allow-insecure-test-dim")?;
+                allow_insecure = true;
+            }
             "--spec-batch" => spec_batch_enabled = true,
             "--edge-head-vocab" => {
                 edge_head_vocab = Some(
@@ -1213,6 +2144,12 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
         }
     }
 
+    if dsketch_path.is_some() && dsketch_cache_path.is_some() {
+        return Err("--dsketch and --dsketch-cache are mutually exclusive".into());
+    }
+    let auto_build_dsketch_cache = dsketch_cache_path.is_some();
+    let effective_dsketch_path = dsketch_path.or(dsketch_cache_path);
+
     let client_tier = client_tier_opt.unwrap_or_else(|| {
         if weights_path.is_some() {
             ClientTier::Laptop
@@ -1224,9 +2161,11 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     });
 
     // Enforce tier weight discipline: Mobile (Tier M) and Browser (Tier P) MUST run with 0 B raw weights!
-    if matches!(client_tier, ClientTier::Mobile | ClientTier::Browser) && sketch_path.is_none() {
+    if matches!(client_tier, ClientTier::Mobile | ClientTier::Browser)
+        && effective_dsketch_path.is_none()
+    {
         return Err(format!(
-            "--client-tier {} requires --sketch <model.sketch> (0 B raw trunk weights on client!)",
+            "--client-tier {} requires --dsketch or --dsketch-cache <model.dsketch> (0 B raw trunk weights on client!)",
             client_tier.name()
         ));
     }
@@ -1234,7 +2173,6 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     let worker_client = HttpWorkerClient::new(worker_url.ok_or("missing --worker URL")?);
     let info = worker_client.info().map_err(|e| e.to_string())?;
     let worker_pk = parse_addr(&info.worker_pubkey, "worker_pubkey")?;
-    let weight_root = parse_hex_fixed::<32>(&info.weight_root_hex, "weight_root")?;
     let mut payer = PqTabPayer::resume(session_path.ok_or("missing --tab-session FILE (written by open-tab)")?)
         .map_err(|e| e.to_string())?;
     if payer.worker() != worker_pk {
@@ -1246,25 +2184,54 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
         ));
     }
     let tab_pk = payer.tab();
+    // A worker that bills stages key material only for a session the escrow's payer signed.
+    let session_signer = match payer_kp_path {
+        Some(path) => {
+            let kp = load_keypair_file(&path).map_err(|e| e.to_string())?;
+            let seed: [u8; 32] = kp.to_bytes()[..32]
+                .try_into()
+                .map_err(|_| "bad payer keypair")?;
+            Some(SessionSigner::new(payer.payword_id(), SigningKey::from_bytes(&seed)))
+        }
+        None if info.fee_per_prompt > 0 => {
+            return Err("this worker bills its queries: pass --keypair FILE (the escrow's payer) to bind sessions to the escrow".into());
+        }
+        None => None,
+    };
     // The worker reads the escrow from the chain and verifies its ticks from here on.
     worker_client
         .register_tab(tab_pk.as_array())
         .map_err(|e| format!("worker refused escrow {tab_pk}: {e}"))?;
     let rpc = RpcChainClient::new(&rpc_url).map_err(|e| e.to_string())?;
 
-    let sketch_bundle = match &sketch_path {
-        Some(sp) => Some(ModelSketchBundle::load_file(sp, allow_insecure).map_err(|e| e.to_string())?),
+    let (worker_lp, worker_mask) = worker_client
+        .stream_params_for_matrix(matrix_idx)
+        .map_err(|e| e.to_string())?
+        .to_layer_and_mask(allow_insecure)
+        .map_err(|e| e.to_string())?;
+    let direct_entry = direct_dsketch_entry_name(matrix_idx);
+    let dsketch_path = effective_dsketch_path;
+    let cached_sketch = match &dsketch_path {
+        Some(path) => {
+            if auto_build_dsketch_cache && !path.exists() {
+                if let Some(wp) = &weights_path {
+                    let lw = Ptq1MatrixWorker::from_mmap(1, info.dim_k, info.dim_n, wp)
+                        .map_err(|e| e.to_string())?;
+                    build_direct_dsketch_from_ptq1(path, &worker_lp.params, &STREAM_CRS, 1, &[lw])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let mut reader = DsketchReader::open(path).map_err(|e| e.to_string())?;
+            let bundle = reader.load_direct(&direct_entry).map_err(|e| e.to_string())?;
+            if bundle.layer != worker_lp {
+                return Err(format!(
+                    "DRGSKT04 entry {direct_entry:?} does not match the worker's direct layer parameters"
+                ));
+            }
+            Some(bundle)
+        }
         None => None,
     };
-    if let Some(ref b) = sketch_bundle {
-        if b.manifest_root != weight_root {
-            return Err(format!(
-                "sketch bundle manifest_root {} does not match worker root {}",
-                hex_of(&b.manifest_root),
-                info.weight_root_hex
-            ));
-        }
-    }
 
     // Tier L (Laptop): POSIX mmap local weights with zero heap copy!
     let local_worker = if matches!(client_tier, ClientTier::Laptop) {
@@ -1279,18 +2246,9 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
         None
     };
 
-    let sketch_matrix = sketch_bundle
-        .as_ref()
-        .map(|b| {
-            b.matrices
-                .get(matrix_idx as usize)
-                .ok_or_else(|| format!("matrix_idx {matrix_idx} not in sketch bundle"))
-        })
-        .transpose()?;
-
-    let (eff_k, eff_n) = match sketch_matrix {
-        Some(m) => (m.entry.dim_k, m.entry.dim_n),
-        None => (info.dim_k, info.dim_n),
+    let (eff_k, eff_n) = match &cached_sketch {
+        Some(bundle) => (bundle.layer.k, bundle.layer.n_cols),
+        None => (info.dim_k as usize, info.dim_n as usize),
     };
 
     let input_bytes = match &input_path {
@@ -1310,32 +2268,21 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     let x_i8: Vec<i8> = input_bytes.iter().map(|&b| b as i8).collect();
 
     let mut final_output: Vec<i64> = Vec::new();
-    let use_bin = transport == "bin";
 
     {
-        let (lp, mask, local_sketch) = if let Some(sm) = sketch_matrix {
-            (sm.sketch.layer, sm.mask_public.clone(), None)
+        let (lp, mask, sketch) = if let Some(bundle) = cached_sketch {
+            (worker_lp, worker_mask, bundle.sketch)
         } else {
-            let sp_wire = worker_client
-                .stream_params_for_matrix(matrix_idx)
-                .map_err(|e| e.to_string())?;
-            let (lp, mask) = sp_wire
-                .to_layer_and_mask(allow_insecure)
-                .map_err(|e| e.to_string())?;
             let lw = local_worker
                 .as_ref()
-                .ok_or("provide --sketch <DRGSKT03> (0 B weights) or --weights <PTQ1> (Tier L)")?;
+                .ok_or("provide --dsketch <DRGSKT04> (0 B weights) or --weights <PTQ1> (Tier L)")?;
             let iw = lw.to_int_weight("stream-layer").map_err(|e| e.to_string())?;
-            let sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy)
+            let sketch = DirectStreamSketch::build(&worker_lp, &iw, &SeedSource::OsEntropy)
                 .map_err(|e| format!("{e:?}"))?;
-            (lp, mask, Some(sketch))
+            (worker_lp, worker_mask, sketch)
         };
         // One sketch serves every prompt of this run and retires on its first failed check.
-        let sketch: &DirectStreamSketch = match (&local_sketch, sketch_matrix) {
-            (Some(s), _) => s,
-            (None, Some(sm)) => &sm.sketch.sketch,
-            (None, None) => unreachable!("a sketch is built or loaded above"),
-        };
+        let sketch = &sketch;
 
         let amp = lp.x_abs_max().min(127) as i8;
         let clamped_x: Vec<i8> = x_i8.iter().map(|&v| v.clamp(-amp, amp)).collect();
@@ -1348,50 +2295,31 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             let sid = format!("{}-{seq}", hex_of(&tab_pk.to_bytes()[..8]));
 
             // Wavefront ksk pre-staging ahead of query execution!
-            if use_bin {
-                worker_client
-                    .stage_ksk_bin(matrix_idx as u16, &sid, client.upload())
-                    .map_err(|e| e.to_string())?;
-            } else {
-                worker_client
-                    .upload_ksk(&sid, client.upload())
-                    .map_err(|e| e.to_string())?;
-            }
+            let bind = session_signer
+                .as_ref()
+                .map(|signer| signer.bind(&sid, client.upload()))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            worker_client
+                .stage_ksk_bin(matrix_idx as u16, &sid, client.upload(), bind.as_ref())
+                .map_err(|e| e.to_string())?;
             let (query, stream_query, pending) =
                 client.encrypt(&lp, &clamped_x).map_err(|e| e.to_string())?;
 
-            let (receipt, resp, wire_bytes) = if use_bin {
-                worker_client
-                    .query_compact_bin(
-                        matrix_idx as u16,
-                        &QueryBinReq {
-                            tab: tab_pk.to_bytes(),
-                            seq,
-                            fee: info.fee_per_prompt,
-                            min_slot,
-                            m_rows: m_rows as u32,
-                            session_id: Some(sid),
-                            query: query.clone(),
-                        },
-                    )
-                    .map_err(|e| e.to_string())?
-            } else {
-                let qresp = worker_client
-                    .query(&QueryRequest {
-                        tab_hex: hex_of(tab_pk.as_array()),
+            let (receipt, resp, wire_bytes) = worker_client
+                .query_compact_bin(
+                    matrix_idx as u16,
+                    &QueryBinReq {
+                        tab: tab_pk.to_bytes(),
                         seq,
                         fee: info.fee_per_prompt,
                         min_slot,
                         m_rows: m_rows as u32,
-                        query_b64: BASE64.encode(&query),
-                        session_id: sid,
-                        matrix_idx,
-                    })
-                    .map_err(|e| e.to_string())?;
-                let wb = serde_json::to_vec(&qresp).map(|v| v.len()).unwrap_or(0);
-                let (receipt, resp) = qresp.to_signed().map_err(|e| e.to_string())?;
-                (receipt, resp, wb)
-            };
+                        session_id: Some(sid),
+                        query: query.clone(),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
 
             // 1. Pre-decrypt check strictly before any secret is read and before any tick is released.
             let ticks = match payer.accept_stream(&StreamAnswer {
@@ -1408,6 +2336,11 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             }) {
                 Ok(t) => t,
                 Err(PqTabSessionError::CompactCheckFailed { row }) => {
+                    if let Some(path) = &dsketch_path {
+                        retire_entry(path, &direct_entry).map_err(|e| {
+                            format!("direct check rejected; failed to retire {direct_entry:?}: {e}")
+                        })?;
+                    }
                     return Err(format!(
                         "ALERT: direct check REJECTED row={row} seq={seq} (0 sk reads, 0 ticks released, sketch retired); \
                          the worker-signed receipt commits to y_root={}",
@@ -1424,18 +2357,13 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             // 3. Pay for the verified answer: release the PayWord ticks to the worker.
             let mut paid_tick = payer.released_ticks();
             for tick in &ticks {
-                paid_tick = if use_bin {
-                    worker_client.pay_tab_tick_bin(tick).map_err(|e| e.to_string())?.highest_tick
-                } else {
-                    worker_client.pay_tab_tick(tick).map_err(|e| e.to_string())?.highest_tick
-                };
+                paid_tick = worker_client.pay_tab_tick_bin(tick).map_err(|e| e.to_string())?.highest_tick;
             }
             println!(
-                "query OK [{}/{}] | tier={} transport={} mode=StreamReinsPIRe({}) seq={} accepted_fee={} paid_tick={} downlink={}B tcp_conns={} sk_reads={}",
+                "query OK [{}/{}] | tier={} transport=bin mode=StreamReinsPIRe({}) seq={} accepted_fee={} paid_tick={} downlink={}B tcp_conns={} sk_reads={}",
                 p_idx + 1,
                 prompts,
                 client_tier.name(),
-                transport,
                 security.name(),
                 seq,
                 payer.accepted_fee(),
@@ -1501,19 +2429,19 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
 fn cmd_status(rpc: &RpcChainClient, program_id: Address, genesis: &str) -> Result<(), String> {
     let slot = rpc.get_slot().map_err(|e| e.to_string())?;
     let cfg = rpc.fetch_config(&program_id).map_err(|e| e.to_string())?;
-    let reg = rpc.fetch_registry(&program_id).map_err(|e| e.to_string())?;
     println!(
         "dreggference status | rpc={} genesis={} slot={slot} program={program_id}",
         rpc.rpc_url(),
         genesis
     );
     println!(
-        "  config: col_dispute={} dregg_mint={} treasury_bps={} (0 in $DREGG) slash_bps={} active_ops={}",
+        "  config (DRGCONF5, {} B): col_dispute={} dregg_mint={} treasury_bps={} (0 in $DREGG) slash_bps={} min_bond={}",
+        ProtocolConfig::LEN,
         Address::new_from_array(cfg.col_dispute_program_id),
         Address::new_from_array(cfg.dregg_mint),
         cfg.treasury_bps,
         cfg.slash_bps,
-        reg.count,
+        cfg.min_operator_bond,
     );
     for acc in rpc
         .get_program_accounts(&program_id, &disc::MODEL)
@@ -1538,14 +2466,64 @@ fn cmd_status(rpc: &RpcChainClient, program_id: Address, genesis: &str) -> Resul
     {
         if let Some(b) = OperatorBond::unpack(&acc.data) {
             println!(
-                "  operator {}: bonded={} unbonding={} active={} slashed={} challenges={} weight={}",
+                "  operator {}: bonded={} unbonding={} active={} active_disputes={} slashed={} challenges={} weight={}",
                 Address::new_from_array(b.operator),
                 b.bonded_amount,
                 b.unbonding_amount,
                 b.active,
+                b.active_disputes,
                 b.slashed_count,
                 b.active_challenges,
                 b.reputation_weight,
+            );
+        }
+    }
+    for acc in rpc
+        .get_program_accounts(&program_id, &NODE_ID_DISC)
+        .unwrap_or_default()
+    {
+        if let Some(id) = OperatorNodeIdentity::unpack(&acc.data) {
+            println!(
+                "  identity {}: verified={} operator_id={} mldsa44_pk_hash={}",
+                Address::new_from_array(id.operator),
+                id.verified,
+                hex_of(&id.operator_id),
+                hex_of(&id.mldsa44_pk_hash),
+            );
+        }
+    }
+    for acc in rpc
+        .get_program_accounts(&program_id, &USER_VAULT_DISC)
+        .unwrap_or_default()
+    {
+        if let Some(v) = UserVault::unpack(&acc.data) {
+            println!(
+                "  vault {}: owner={} asset={} free={} reserved={} open_channels={}",
+                acc.address,
+                Address::new_from_array(v.owner),
+                if v.asset == NATIVE_SOL_MINT {
+                    "SOL".into()
+                } else {
+                    Address::new_from_array(v.asset).to_string()
+                },
+                v.free_balance,
+                v.reserved_balance,
+                v.open_channels,
+            );
+        }
+    }
+    for acc in rpc
+        .get_program_accounts(&program_id, &PAY_CHANNEL_DISC)
+        .unwrap_or_default()
+    {
+        if let Some(c) = PayChannel::unpack(&acc.data) {
+            println!(
+                "  channel {}: payee={} settled_tick={}/{} unit_price={}",
+                acc.address,
+                Address::new_from_array(c.payee),
+                c.settled_tick,
+                c.cap_ticks,
+                c.unit_price,
             );
         }
     }
@@ -1639,5 +2617,48 @@ mod tests {
         let bad_p = dir.path().join("bad.key");
         std::fs::write(&bad_p, b"not-a-valid-key").unwrap();
         assert!(load_ed448_signing_key(&bad_p).is_err());
+    }
+
+    #[test]
+    fn serve_derive_operator_keys_enforces_journal_and_exclusivity() {
+        let mut p1 = ArgParser::new(vec!["--derive-operator-keys".into()]);
+        assert_eq!(
+            cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p1).unwrap_err(),
+            "--derive-operator-keys requires --ed448-journal for crash-persistent anti-equivocation journaling"
+        );
+        let mut p2 = ArgParser::new(vec![
+            "--derive-operator-keys".into(),
+            "--ed448-key".into(),
+            "worker.ed448".into(),
+            "--ed448-journal".into(),
+            "worker.journal".into(),
+        ]);
+        assert_eq!(
+            cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p2).unwrap_err(),
+            "--derive-operator-keys and --ed448-key are mutually exclusive"
+        );
+    }
+
+    #[test]
+    fn operator_keys_cli_writes_matching_57b_ed448_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_path = dir.path().join("operator.seed");
+        let ed448_out = dir.path().join("operator.ed448");
+        let seed = [0x91u8; 32];
+        std::fs::write(&seed_path, seed).unwrap();
+        let mut p = ArgParser::new(vec![
+            "--keypair".into(),
+            seed_path.to_string_lossy().into_owned(),
+            "--write-ed448-key".into(),
+            ed448_out.to_string_lossy().into_owned(),
+        ]);
+        cmd_operator_keys(&mut p).unwrap();
+        let loaded = load_ed448_signing_key(&ed448_out).unwrap();
+        let expected = dreggference_node::derive_operator_keys(&seed);
+        assert_eq!(loaded.verifying_key(), expected.ed448_verifying_key());
+        assert_eq!(
+            dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&loaded).pk_hash(),
+            expected.mldsa44_pk_hash()
+        );
     }
 }

@@ -181,3 +181,48 @@ fn cursor_resumes_from_bytes_one_row_per_step() {
     bad[200] = 136;
     assert!(Mldsa44Cursor::from_bytes(&bad).is_none());
 }
+
+#[test]
+fn cursor_chunking_splits_match_single_step_and_full_verify() {
+    for seed in [3u8, 42, 199] {
+        let (pk, msg, ctx, sig) = sample(seed, 47);
+        let init = Mldsa44Cursor::begin(&pk, &msg, &ctx, &sig).expect("begin").to_bytes();
+
+        // Single-tx 4-row step reference cursor state.
+        let mut ref_cur = Mldsa44Cursor::from_bytes(&init).expect("cursor");
+        ref_cur.step_rows(&pk, &sig, 4);
+        assert_eq!(ref_cur.rows_done(), 4);
+        assert!(ref_cur.finish(&sig));
+        let ref_bytes = ref_cur.to_bytes();
+
+        // Every valid chunking schedule (including 2+2 fallback, asymmetric splits, 0 no-ops,
+        // and clamped over-steps) must produce bit-identical serialized cursor state.
+        for schedule in [
+            &[4usize][..],
+            &[2, 2][..],
+            &[3, 1][..],
+            &[1, 3][..],
+            &[1, 1, 1, 1][..],
+            &[0, 2, 0, 2, 5][..],
+        ] {
+            let mut bytes = init;
+            for &rows in schedule {
+                let mut cur = Mldsa44Cursor::from_bytes(&bytes).expect("cursor");
+                cur.step_rows(&pk, &sig, rows);
+                bytes = cur.to_bytes();
+            }
+            assert_eq!(bytes, ref_bytes, "schedule {schedule:?} diverged for seed {seed}");
+            let done = Mldsa44Cursor::from_bytes(&bytes).unwrap();
+            assert_eq!(done.rows_done(), 4);
+            assert!(done.finish(&sig));
+        }
+
+        // Tampered z coefficient (still within ||z||_inf < gamma1 - beta) rejects on single-step.
+        let mut bad_sig = sig.clone();
+        bad_sig[32] ^= 1;
+        if let Some(mut bad_cur) = Mldsa44Cursor::begin(&pk, &msg, &ctx, &bad_sig) {
+            bad_cur.step_rows(&pk, &bad_sig, 4);
+            assert!(!bad_cur.finish(&bad_sig));
+        }
+    }
+}
