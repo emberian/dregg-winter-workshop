@@ -2,11 +2,10 @@
 //! transcript confirmation. Only the lower-numbered endpoint stores a decapsulation key.
 #![forbid(unsafe_code)]
 
-mod mlkem;
-
 use super::{FrameSequencer, MacSealedWireChannel, TransportError, WireTransport};
 use crate::hash::{h32, mac32};
 use alloc::{vec, vec::Vec};
+use dregg_id::mlkem768::{self, MlKem768DecapsKey};
 use dregg_id::x448::{X448_LEN, X448Public, X448Secret};
 use qsag_core::sponge::keccak::Cshake256Xof;
 use qsag_core::wipe::{SecretBuffer, SecretBytes, ct_eq_bytes};
@@ -23,7 +22,7 @@ const HS_FIXED: usize = DH_END + 32;
 
 struct Initiator {
     secret: X448Secret,
-    dk: mlkem::DecapsulationKey,
+    dk: MlKem768DecapsKey,
     init_hash: [u8; 32],
 }
 
@@ -171,10 +170,12 @@ pub(super) fn establish<T: WireTransport>(
         let ctx = context(hi);
         let mut coins = ctx.coins(seed, me)?;
         let secret = ephemeral(&mut coins);
-        let dk = mlkem::keygen(&draw(&mut coins), draw(&mut coins));
+        let d = draw::<32>(&mut coins);
+        let z = draw::<32>(&mut coins);
+        let dk = MlKem768DecapsKey::keygen_from_seed(&d, &z);
         let mut pkt = ctx.header(ROUND_PQ_HS_INIT).to_vec();
         pkt.extend_from_slice(secret.public_key().as_bytes());
-        pkt.extend_from_slice(&dk.ek);
+        pkt.extend_from_slice(dk.encapsulation_key());
         pkt.extend_from_slice(&mac32(&psks[hi], AUTH, &[&pkt]));
         channel.transport.send_frame(hi, ROUND_PQ_HS_INIT, &pkt)?;
         pending.push(alloc::boxed::Box::new(Initiator {
@@ -191,7 +192,7 @@ pub(super) fn establish<T: WireTransport>(
             lo,
             &ctx,
             ROUND_PQ_HS_INIT,
-            HS_FIXED + mlkem::EK_BYTES,
+            HS_FIXED + mlkem768::EK_BYTES,
         )?;
         let (body, tag) = pkt.split_at(pkt.len() - 32);
         if !ct_eq_bytes(tag, &mac32(&psks[lo], AUTH, &[body])) {
@@ -202,12 +203,14 @@ pub(super) fn establish<T: WireTransport>(
             let mut coins = ctx.coins(seed, me)?;
             let secret = ephemeral(&mut coins);
             let dh = agree(&secret, body)?;
-            let (ct, kem) = mlkem::encapsulate(
+            let (ct, kem) = mlkem768::encapsulate_deterministic(
                 body[DH_END..]
                     .try_into()
                     .map_err(|_| TransportError::AuthenticationFailed)?,
                 &draw(&mut coins),
-            )?;
+            )
+            .map(|(ct, ss)| (ct, SecretBuffer(ss)))
+            .map_err(|_| TransportError::AuthenticationFailed)?;
             resp.extend_from_slice(secret.public_key().as_bytes());
             resp.extend_from_slice(&ct);
             let transcript = h32(TRANSCRIPT, &[&h32(TRANSCRIPT, &[&pkt]), &resp]);
@@ -226,17 +229,21 @@ pub(super) fn establish<T: WireTransport>(
             hi,
             &ctx,
             ROUND_PQ_HS_RESP,
-            HS_FIXED + mlkem::CT_BYTES,
+            HS_FIXED + mlkem768::CT_BYTES,
         )?;
         let (body, tag) = pkt.split_at(pkt.len() - 32);
         let transcript = h32(TRANSCRIPT, &[&init.init_hash, body]);
         let keys = {
             let dh = agree(&init.secret, body)?;
-            let kem = init.dk.decapsulate(
-                body[DH_END..]
-                    .try_into()
-                    .map_err(|_| TransportError::AuthenticationFailed)?,
-            )?;
+            let kem = init
+                .dk
+                .decapsulate(
+                    body[DH_END..]
+                        .try_into()
+                        .map_err(|_| TransportError::AuthenticationFailed)?,
+                )
+                .map(SecretBuffer)
+                .map_err(|_| TransportError::AuthenticationFailed)?;
             ctx.keys(&psks[hi], &dh, &kem, &transcript)
         };
         drop(init);
@@ -394,8 +401,8 @@ mod tests {
         let a = a.lock().unwrap();
         let b = b.lock().unwrap();
         assert_eq!(a.len(), 4);
-        assert_eq!(a[0].1.len(), HS_FIXED + mlkem::EK_BYTES);
-        assert_eq!(a[1].1.len(), HS_FIXED + mlkem::CT_BYTES);
+        assert_eq!(a[0].1.len(), HS_FIXED + mlkem768::EK_BYTES);
+        assert_eq!(a[1].1.len(), HS_FIXED + mlkem768::CT_BYTES);
         assert_eq!(HS_FIXED, 32 + 56 + 32);
         assert_eq!(
             a.iter().map(|i| i.0).collect::<Vec<_>>(),

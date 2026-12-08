@@ -2,87 +2,12 @@
 //! 4-way SIMD-vectorizable `keccak_p1600_12_x4`, and zero-alloc GGM PRG expanders.
 
 pub use hfhss_wire::keccak::{
-    keccak_p12 as keccak_p1600_12, turboshake128, turboshake256, RC12,
+    keccak_p12 as keccak_p1600_12, keccak_p12_x4_portable as keccak_p1600_12_x4_portable,
+    keccak_p12_x4_transposed as keccak_p1600_12_x4, turboshake128, turboshake256, RC12,
 };
+#[cfg(target_arch = "x86_64")]
+pub use hfhss_wire::keccak::keccak_p12_x4_avx2_transposed as keccak_p1600_12_x4_avx2;
 use hfhss_wire::fp61::P61;
-const RHO: [u32; 24] = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
-const PI: [usize; 24] = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
-
-#[cfg(target_arch = "x86_64")]
-mod avx2 {
-    use super::RC12;
-    use std::arch::x86_64::*;
-
-    macro_rules! rotl {
-        ($x:expr, $l:literal, $r:literal) => {
-            _mm256_or_si256(_mm256_slli_epi64::<$l>($x), _mm256_srli_epi64::<$r>($x))
-        };
-    }
-
-    /// 4-way AVX2 `Keccak-p[1600, 12]`: lane `k` of every `__m256i` is instance `k`.
-    ///
-    /// # Safety
-    /// The CPU must support `avx2`.
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn keccak_p1600_12_x4_avx2(st: &mut [[u64; 4]; 25]) {
-        let mut a: [__m256i; 25] = std::array::from_fn(|i| _mm256_loadu_si256(st[i].as_ptr() as *const __m256i));
-        let ones = _mm256_set1_epi64x(-1);
-        for &rc in &RC12 {
-            let mut c = [_mm256_setzero_si256(); 5];
-            for x in 0..5 {
-                c[x] = _mm256_xor_si256(
-                    _mm256_xor_si256(_mm256_xor_si256(a[x], a[x + 5]), _mm256_xor_si256(a[x + 10], a[x + 15])),
-                    a[x + 20],
-                );
-            }
-            for x in 0..5 {
-                let d = _mm256_xor_si256(c[(x + 4) % 5], rotl!(c[(x + 1) % 5], 1, 63));
-                for y in 0..5 {
-                    a[x + 5 * y] = _mm256_xor_si256(a[x + 5 * y], d);
-                }
-            }
-            let mut b = [_mm256_setzero_si256(); 25];
-            b[0] = a[0];
-            b[10] = rotl!(a[1], 1, 63);
-            b[20] = rotl!(a[2], 62, 2);
-            b[5] = rotl!(a[3], 28, 36);
-            b[15] = rotl!(a[4], 27, 37);
-            b[16] = rotl!(a[5], 36, 28);
-            b[1] = rotl!(a[6], 44, 20);
-            b[11] = rotl!(a[7], 6, 58);
-            b[21] = rotl!(a[8], 55, 9);
-            b[6] = rotl!(a[9], 20, 44);
-            b[7] = rotl!(a[10], 3, 61);
-            b[17] = rotl!(a[11], 10, 54);
-            b[2] = rotl!(a[12], 43, 21);
-            b[12] = rotl!(a[13], 25, 39);
-            b[22] = rotl!(a[14], 39, 25);
-            b[23] = rotl!(a[15], 41, 23);
-            b[8] = rotl!(a[16], 45, 19);
-            b[18] = rotl!(a[17], 15, 49);
-            b[3] = rotl!(a[18], 21, 43);
-            b[13] = rotl!(a[19], 8, 56);
-            b[14] = rotl!(a[20], 18, 46);
-            b[24] = rotl!(a[21], 2, 62);
-            b[9] = rotl!(a[22], 61, 3);
-            b[19] = rotl!(a[23], 56, 8);
-            b[4] = rotl!(a[24], 14, 50);
-            for y in 0..5 {
-                for x in 0..5 {
-                    let nb = _mm256_xor_si256(b[(x + 1) % 5 + 5 * y], ones);
-                    a[x + 5 * y] = _mm256_xor_si256(b[x + 5 * y], _mm256_and_si256(nb, b[(x + 2) % 5 + 5 * y]));
-                }
-            }
-            a[0] = _mm256_xor_si256(a[0], _mm256_set1_epi64x(rc as i64));
-        }
-        for (dst, v) in st.iter_mut().zip(a) {
-            _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, v);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-pub use avx2::keccak_p1600_12_x4_avx2;
 
 /// Which 4-way permutation backend [`keccak_p1600_12_x4`] dispatches to on this CPU.
 pub fn keccak_x4_backend() -> &'static str {
@@ -91,50 +16,6 @@ pub fn keccak_x4_backend() -> &'static str {
         return "avx2";
     }
     "portable"
-}
-
-/// 4-way lane-parallel `Keccak-p[1600, 12]`, shared by the `DPF` GGM expanders here and the `Dark-PoUW`
-/// ticket digests (`dark_pouw::keccak_x4`): explicit AVX2 when the CPU has it, else the portable kernel.
-#[inline]
-pub fn keccak_p1600_12_x4(st: &mut [[u64; 4]; 25]) {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: `avx2` was detected at runtime.
-        unsafe { avx2::keccak_p1600_12_x4_avx2(st) };
-        return;
-    }
-    keccak_p1600_12_x4_portable(st)
-}
-
-/// Portable 4-way `Keccak-p[1600, 12]` (LLVM auto-vectorizes `[u64; 4]` to YMM / NEONx2).
-#[inline]
-pub fn keccak_p1600_12_x4_portable(st: &mut [[u64; 4]; 25]) {
-    for &rc in &RC12 {
-        let mut c = [[0u64; 4]; 5];
-        for x in 0..5 {
-            for k in 0..4 { c[x][k] = st[x][k] ^ st[x + 5][k] ^ st[x + 10][k] ^ st[x + 15][k] ^ st[x + 20][k]; }
-        }
-        for x in 0..5 {
-            let d: [u64; 4] = std::array::from_fn(|k| c[(x + 4) % 5][k] ^ c[(x + 1) % 5][k].rotate_left(1));
-            for y in 0..5 { for k in 0..4 { st[x + 5 * y][k] ^= d[k]; } }
-        }
-        let mut cur = st[1];
-        for t in 0..24 {
-            let idx = PI[t];
-            let tmp = st[idx];
-            let r = RHO[t];
-            st[idx] = std::array::from_fn(|k| cur[k].rotate_left(r));
-            cur = tmp;
-        }
-        for y in (0..25).step_by(5) {
-            let row = [st[y], st[y + 1], st[y + 2], st[y + 3], st[y + 4]];
-            for x in 0..5 {
-                let (a, b, g) = (row[x], row[(x + 1) % 5], row[(x + 2) % 5]);
-                st[y + x] = std::array::from_fn(|k| a[k] ^ ((!b[k]) & g[k]));
-            }
-        }
-        for lane in &mut st[0] { *lane ^= rc; }
-    }
 }
 
 #[inline]

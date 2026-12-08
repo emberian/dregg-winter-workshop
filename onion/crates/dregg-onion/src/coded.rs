@@ -341,35 +341,16 @@ pub fn rs_reconstruct(
     for (r, &(idx, _)) in picked.iter().enumerate() {
         params.generator_row(idx, &mut a[r * k..(r + 1) * k]);
     }
-    let mut inv = vec![0u8; k * k];
-    for i in 0..k {
-        inv[i * k + i] = 1;
-    }
-    for col in 0..k {
-        let pivot = (col..k)
-            .find(|&r| a[r * k + col] != 0)
-            .expect("every k x k submatrix of a systematic Cauchy generator is invertible");
-        if pivot != col {
-            for c in 0..k {
-                a.swap(pivot * k + c, col * k + c);
-                inv.swap(pivot * k + c, col * k + c);
-            }
-        }
-        let p_inv = gf_inv(a[col * k + col]);
-        for c in 0..k {
-            a[col * k + c] = gf_mul(a[col * k + c], p_inv);
-            inv[col * k + c] = gf_mul(inv[col * k + c], p_inv);
-        }
-        for r in 0..k {
-            let f = a[r * k + col];
-            if r != col && f != 0 {
-                for c in 0..k {
-                    a[r * k + c] ^= gf_mul(f, a[col * k + c]);
-                    inv[r * k + c] ^= gf_mul(f, inv[col * k + c]);
-                }
-            }
-        }
-    }
+    let inv = dsig_field::field::invert_square_matrix(
+        k,
+        &mut a,
+        0u8,
+        1u8,
+        gf_mul,
+        |x, f, y| x ^ gf_mul(f, y),
+        gf_inv,
+    )
+    .expect("every k x k submatrix of a systematic Cauchy generator is invertible");
     for j in 0..k {
         let dst = &mut out[j * shard_len..(j + 1) * shard_len];
         for (t, &(_, s)) in picked.iter().enumerate() {

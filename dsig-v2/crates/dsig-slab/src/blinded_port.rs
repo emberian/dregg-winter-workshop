@@ -168,14 +168,7 @@ pub fn turboshake12_commit_trace(msg: &[u8], domain: u8) -> Option<Vec<u64>> {
 }
 
 /// The 7 public words of a 50-byte digest: 6 little-endian words and the 16-bit tail.
-pub fn digest50_pub_words(digest: &[u8; DIGEST_BYTES]) -> [u64; 7] {
-    core::array::from_fn(|j| {
-        let mut le = [0u8; 8];
-        let chunk = &digest[8 * j..(8 * j + 8).min(DIGEST_BYTES)];
-        le[..chunk.len()].copy_from_slice(chunk);
-        u64::from_le_bytes(le)
-    })
-}
+pub use dsig_field::keccak::digest50_to_words as digest50_pub_words;
 
 /// Little-endian words of a 256-bit salt, as the leg circuit's 4 salt words.
 pub fn salt_words(salt: &PortSalt256) -> [u64; 4] {

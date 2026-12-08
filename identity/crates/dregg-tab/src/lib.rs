@@ -181,102 +181,14 @@ fn wipe_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// The `24` `Keccak-f[1600]` round constants (FIPS 202 `iota`).
-const KECCAK_RC: [u64; 24] = [
-    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808A, 0x8000_0000_8000_8000,
-    0x0000_0000_0000_808B, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
-    0x0000_0000_0000_008A, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000A,
-    0x0000_0000_8000_808B, 0x8000_0000_0000_008B, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
-    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800A, 0x8000_0000_8000_000A,
-    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
-];
-
 /// Byte length of one PayWord hash input (`"DTABPW01" || tab_id || chain_id || x`).
 pub const PAYWORD_INPUT_BYTES: usize = 8 + 32 + 32 + 32;
 
 /// Keccak-256 rate in bytes.
-const KECCAK256_RATE: usize = 136;
+const KECCAK256_RATE: usize = dsig_field::keccak::RATE;
 
-/// Full `24`-round `Keccak-f[1600]` permutation with straight-line `theta/rho/pi/chi` rounds.
-#[inline(always)]
-fn keccak_f1600(a: &mut [u64; 25]) {
-    macro_rules! kround {
-        ($rc:expr) => {{
-            let c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
-            let c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
-            let c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
-            let c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
-            let c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
-
-            let d0 = c4 ^ c1.rotate_left(1);
-            let d1 = c0 ^ c2.rotate_left(1);
-            let d2 = c1 ^ c3.rotate_left(1);
-            let d3 = c2 ^ c4.rotate_left(1);
-            let d4 = c3 ^ c0.rotate_left(1);
-
-            let b00 = a[0] ^ d0;
-            let b01 = (a[6] ^ d1).rotate_left(44);
-            let b02 = (a[12] ^ d2).rotate_left(43);
-            let b03 = (a[18] ^ d3).rotate_left(21);
-            let b04 = (a[24] ^ d4).rotate_left(14);
-            let b05 = (a[3] ^ d3).rotate_left(28);
-            let b06 = (a[9] ^ d4).rotate_left(20);
-            let b07 = (a[10] ^ d0).rotate_left(3);
-            let b08 = (a[16] ^ d1).rotate_left(45);
-            let b09 = (a[22] ^ d2).rotate_left(61);
-            let b10 = (a[1] ^ d1).rotate_left(1);
-            let b11 = (a[7] ^ d2).rotate_left(6);
-            let b12 = (a[13] ^ d3).rotate_left(25);
-            let b13 = (a[19] ^ d4).rotate_left(8);
-            let b14 = (a[20] ^ d0).rotate_left(18);
-            let b15 = (a[4] ^ d4).rotate_left(27);
-            let b16 = (a[5] ^ d0).rotate_left(36);
-            let b17 = (a[11] ^ d1).rotate_left(10);
-            let b18 = (a[17] ^ d2).rotate_left(15);
-            let b19 = (a[23] ^ d3).rotate_left(56);
-            let b20 = (a[2] ^ d2).rotate_left(62);
-            let b21 = (a[8] ^ d3).rotate_left(55);
-            let b22 = (a[14] ^ d4).rotate_left(39);
-            let b23 = (a[15] ^ d0).rotate_left(41);
-            let b24 = (a[21] ^ d1).rotate_left(2);
-
-            a[0] = b00 ^ ((!b01) & b02) ^ $rc;
-            a[1] = b01 ^ ((!b02) & b03);
-            a[2] = b02 ^ ((!b03) & b04);
-            a[3] = b03 ^ ((!b04) & b00);
-            a[4] = b04 ^ ((!b00) & b01);
-
-            a[5] = b05 ^ ((!b06) & b07);
-            a[6] = b06 ^ ((!b07) & b08);
-            a[7] = b07 ^ ((!b08) & b09);
-            a[8] = b08 ^ ((!b09) & b05);
-            a[9] = b09 ^ ((!b05) & b06);
-
-            a[10] = b10 ^ ((!b11) & b12);
-            a[11] = b11 ^ ((!b12) & b13);
-            a[12] = b12 ^ ((!b13) & b14);
-            a[13] = b13 ^ ((!b14) & b10);
-            a[14] = b14 ^ ((!b10) & b11);
-
-            a[15] = b15 ^ ((!b16) & b17);
-            a[16] = b16 ^ ((!b17) & b18);
-            a[17] = b17 ^ ((!b18) & b19);
-            a[18] = b18 ^ ((!b19) & b15);
-            a[19] = b19 ^ ((!b15) & b16);
-
-            a[20] = b20 ^ ((!b21) & b22);
-            a[21] = b21 ^ ((!b22) & b23);
-            a[22] = b22 ^ ((!b23) & b24);
-            a[23] = b23 ^ ((!b24) & b20);
-            a[24] = b24 ^ ((!b20) & b21);
-        }};
-    }
-    let mut r = 0usize;
-    while r < 24 {
-        kround!(KECCAK_RC[r]);
-        r += 1;
-    }
-}
+/// Canonical `24`-round `Keccak-f[1600]` permutation from `#![no_std]` `dsig-field`.
+use dsig_field::keccak::keccak_f as keccak_f1600;
 
 /// Single-block legacy `Keccak-256` (pad `0x01 .. 0x80`) of `data` with `data.len() < 136`:
 /// byte-identical to Solana's `sol_keccak256` over the same contiguous bytes. Returns `None`
@@ -285,53 +197,17 @@ pub fn keccak256_single_block(data: &[u8]) -> Option<Digest32> {
     if data.len() >= KECCAK256_RATE {
         return None;
     }
-    let mut block = [0u8; KECCAK256_RATE];
-    block[..data.len()].copy_from_slice(data);
-    block[data.len()] ^= 0x01;
-    block[KECCAK256_RATE - 1] ^= 0x80;
-    let mut st = [0u64; 25];
-    let mut i = 0usize;
-    while i < KECCAK256_RATE / 8 {
-        let mut w = [0u8; 8];
-        w.copy_from_slice(&block[8 * i..8 * i + 8]);
-        st[i] = u64::from_le_bytes(w);
-        i += 1;
-    }
-    keccak_f1600(&mut st);
-    Some(u64x4_to_bytes32(&[st[0], st[1], st[2], st[3]]))
+    Some(dsig_field::keccak::keccak256(data))
 }
 
 /// Legacy `Keccak-256` of the concatenation of `parts`, of any length: equal to `sol_keccak256`
 /// over the same slices.
 pub fn keccak256_parts(parts: &[&[u8]]) -> Digest32 {
-    fn absorb(st: &mut [u64; 25], block: &[u8; KECCAK256_RATE]) {
-        let mut i = 0usize;
-        while i < KECCAK256_RATE / 8 {
-            let mut w = [0u8; 8];
-            w.copy_from_slice(&block[8 * i..8 * i + 8]);
-            st[i] ^= u64::from_le_bytes(w);
-            i += 1;
-        }
-        keccak_f1600(st);
-    }
-    let mut st = [0u64; 25];
-    let mut block = [0u8; KECCAK256_RATE];
-    let mut fill = 0usize;
+    let mut h = dsig_field::keccak::Keccak256::new();
     for part in parts {
-        for &byte in *part {
-            block[fill] = byte;
-            fill += 1;
-            if fill == KECCAK256_RATE {
-                absorb(&mut st, &block);
-                fill = 0;
-            }
-        }
+        h.update(part);
     }
-    block[fill..].fill(0);
-    block[fill] ^= 0x01;
-    block[KECCAK256_RATE - 1] ^= 0x80;
-    absorb(&mut st, &block);
-    u64x4_to_bytes32(&[st[0], st[1], st[2], st[3]])
+    h.finalize()
 }
 
 /// The contiguous `104 B` PayWord hash input `"DTABPW01" || tab_id || chain_id || value`, exactly

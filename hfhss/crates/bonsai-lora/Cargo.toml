@@ -11,6 +11,7 @@ blake3 = { workspace = true }
 bonsai-model = { path = "../bonsai-model" }
 dark-pouw = { path = "../dark-pouw" }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
+dsig-field = { workspace = true }
 dragons-breath-core = { path = "../../../dragons-breath/crates/dragons-breath-core", features = ["std"] }
 getrandom = { workspace = true }
 serde = { workspace = true }

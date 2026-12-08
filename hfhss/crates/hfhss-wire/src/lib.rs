@@ -32,5 +32,8 @@ pub mod pouw;
 #[cfg(feature = "alloc")]
 pub mod zc;
 
+#[cfg(feature = "alloc")]
+pub use dsig_field::field::invert_square_matrix;
+
 #[cfg(feature = "wasm")]
 pub mod wasm_api;

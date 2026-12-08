@@ -244,3 +244,101 @@ impl FromXof for Ext5 {
         transcript.challenge_ext()
     }
 }
+
+/// Gauss–Jordan inverse of a row-major `n x n` square matrix `a` (overwritten in place) over any
+/// finite field with operations `(zero, one, mul, sub_mul, inv)`, where `sub_mul(x, f, y)` computes
+/// `x - f * y`. Returns the row-major `n x n` inverse, or `None` if `a` is singular or ill-sized.
+///
+/// Shared by systematic Cauchy Reed–Solomon decoders across `GF(2^8)` (`dregg-onion::coded`),
+/// `F_{Q_STREAM}` (`dark-pouw::stream_reinspire::colshard`), and 31-bit CRT primes
+/// (`bonsai-lora::public_bwd`).
+#[cfg(feature = "alloc")]
+pub fn invert_square_matrix<T: Copy + Eq>(
+    n: usize,
+    a: &mut [T],
+    zero: T,
+    one: T,
+    mul: impl Fn(T, T) -> T,
+    sub_mul: impl Fn(T, T, T) -> T,
+    inv: impl Fn(T) -> T,
+) -> Option<Vec<T>> {
+    if a.len() != n.checked_mul(n)? {
+        return None;
+    }
+    let mut out = alloc::vec![zero; n * n];
+    for i in 0..n {
+        out[i * n + i] = one;
+    }
+    for col in 0..n {
+        let piv = (col..n).find(|&r| a[r * n + col] != zero)?;
+        if piv != col {
+            for c in col..n {
+                a.swap(piv * n + c, col * n + c);
+            }
+            for c in 0..n {
+                out.swap(piv * n + c, col * n + c);
+            }
+        }
+        let p_inv = inv(a[col * n + col]);
+        for c in col..n {
+            a[col * n + c] = mul(a[col * n + c], p_inv);
+        }
+        for c in 0..n {
+            out[col * n + c] = mul(out[col * n + c], p_inv);
+        }
+        for r in 0..n {
+            let f = a[r * n + col];
+            if r != col && f != zero {
+                for c in col..n {
+                    a[r * n + c] = sub_mul(a[r * n + c], f, a[col * n + c]);
+                }
+                for c in 0..n {
+                    out[r * n + c] = sub_mul(out[r * n + c], f, out[col * n + c]);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invert_square_matrix_cauchy_over_fp() {
+        let n = 4usize;
+        let mut mat = alloc::vec![Fp::ZERO; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                mat[i * n + j] = (Fp::new((i + n) as u64) - Fp::new(j as u64)).inverse();
+            }
+        }
+        let orig = mat.clone();
+        let inv = invert_square_matrix(
+            n,
+            &mut mat,
+            Fp::ZERO,
+            Fp::ONE,
+            |x, y| x * y,
+            |x, f, y| x - f * y,
+            Fp::inverse,
+        )
+        .expect("Cauchy matrix is invertible");
+        for i in 0..n {
+            for j in 0..n {
+                let mut acc = Fp::ZERO;
+                for k in 0..n {
+                    acc += orig[i * n + k] * inv[k * n + j];
+                }
+                assert_eq!(acc, if i == j { Fp::ONE } else { Fp::ZERO });
+            }
+        }
+        // Singular matrix returns None.
+        let mut sing = alloc::vec![Fp::ONE, Fp::new(2), Fp::new(2), Fp::new(4)];
+        assert!(
+            invert_square_matrix(2, &mut sing, Fp::ZERO, Fp::ONE, |x, y| x * y, |x, f, y| x - f * y, Fp::inverse)
+                .is_none()
+        );
+    }
+}
