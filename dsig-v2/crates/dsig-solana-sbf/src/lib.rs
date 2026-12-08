@@ -11,15 +11,7 @@ pinocchio::no_allocator!();
 #[cfg(target_os = "solana")]
 pinocchio::program_entrypoint!(program::process, 4);
 
-pub mod field;
-pub mod keccak;
-pub mod mmr;
-pub mod pcs;
+pub use dsig_solana_wire::*;
+
 #[cfg(target_os = "solana")]
 pub mod program;
-#[cfg(feature = "std")]
-pub mod prover;
-pub mod slab;
-pub mod transcript;
-pub mod wire;
-pub mod wprg;

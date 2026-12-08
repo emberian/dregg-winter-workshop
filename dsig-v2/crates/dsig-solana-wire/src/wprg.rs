@@ -7,12 +7,34 @@ pub const WPRG_MAGIC: &[u8; 4] = b"WPRG";
 pub const WPRG_VERSION: u32 = 1;
 pub const WPRG_HEADER_BYTES: usize = 36;
 
-/// Maximum supported witness words (`2^9 = 512`, covering `layerless_conservation_k4`'s 465 words).
-pub const MAX_WORD_VARS: usize = 9;
+/// Maximum supported witness words per statement (`2^13 = 8,192`).
+pub const MAX_WORD_VARS: usize = 13;
 pub const MIN_WORD_VARS: usize = 8;
-pub const MAX_ROW_VARS: usize = 10;
+/// Maximum supported `WordAndRow`s per statement (`2^13 = 8,192`).
+pub const MAX_ROW_VARS: usize = 13;
+/// Largest word-index and row-index variable counts whose `eq` tables fit the fixed stage
+/// scratch (`2^9 = 512` entries each). A circuit above either one keeps its tables in the stage
+/// scratch tail ([`WprgView::needs_scratch_tail`]).
+pub const FIXED_SCRATCH_VARS: usize = 9;
+/// Weight buckets of a circuit with a scratch tail: one per `(side, shift tag, shift amount)`
+/// (`3 * 8 * 64`).
+pub const WEIGHT_BUCKETS: usize = 3 * 8 * 64;
 pub const MAX_SHOUT_READS: usize = 64;
 pub const MAX_SHOUT_LOG_T: usize = 8;
+
+/// Canonical shift amount (`< 64`) of the validated term `(tag, arg)`, or `None` when the op maps
+/// every word to zero. `(tag, bucket_amount(tag, arg))` decodes to an op acting identically.
+#[inline(always)]
+pub const fn bucket_amount(tag: u8, arg: u8) -> Option<u8> {
+    match tag {
+        0 => Some(0),
+        1 | 2 => if arg >= 64 { None } else { Some(arg) },
+        3 => Some(if arg > 63 { 63 } else { arg }),
+        4 => Some(arg & 31),
+        5 => Some(arg & 63),
+        _ => if arg >= 32 { None } else { Some(arg) },
+    }
+}
 
 /// Shift operation matching `PanZk.Zkvm.WordCompile.ShiftOp` tags `0..=7`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +76,17 @@ impl LeanShiftOp {
             Self::Rotr64(s) => (5, s),
             Self::Sll32(s) => (6, s),
             Self::Srl32(s) => (7, s),
+        }
+    }
+
+    /// Canonical `(tag, amount < 64)` of this op, or `None` when it maps every word to zero.
+    /// Two ops with the same value act identically on all 64-bit words.
+    #[inline]
+    pub const fn bucket(self) -> Option<(u8, u8)> {
+        let (tag, arg) = self.encode();
+        match bucket_amount(tag, arg) {
+            Some(amt) => Some((tag, amt)),
+            None => None,
         }
     }
 
@@ -167,6 +200,17 @@ pub struct WprgView<'a> {
 impl<'a> WprgView<'a> {
     /// Validate and wrap a raw 36-byte Lean `WPRG` v1 byte slice (zero allocation).
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let v = Self::parse_header(bytes)?;
+        if !v.offsets_valid() || !v.terms_valid(0, v.total_terms) {
+            return None;
+        }
+        Some(v)
+    }
+
+    /// Validate the header and the exact byte length only. The CSR offsets and the terms are
+    /// checked separately by [`Self::offsets_valid`] and [`Self::terms_valid`], so a large circuit
+    /// can be validated across several transactions.
+    pub fn parse_header(bytes: &'a [u8]) -> Option<Self> {
         if bytes.len() < WPRG_HEADER_BYTES || &bytes[0..4] != WPRG_MAGIC {
             return None;
         }
@@ -200,27 +244,6 @@ impl<'a> WprgView<'a> {
             return None;
         }
 
-        // Strict CSR monotonicity and term validity checks.
-        let mut prev = 0u32;
-        for k in 0..=num_lins {
-            let off = rd_u32(bytes, offsets_base + 4 * k);
-            if (k == 0 && off != 0) || off < prev || (off as usize) > total_terms {
-                return None;
-            }
-            prev = off;
-        }
-        if prev as usize != total_terms {
-            return None;
-        }
-        for idx in 0..total_terms {
-            let pos = terms_base + 6 * idx;
-            let w_idx = rd_u32(bytes, pos) as usize;
-            if w_idx >= num_words {
-                return None;
-            }
-            LeanShiftOp::decode(bytes[pos + 4], bytes[pos + 5])?;
-        }
-
         Some(Self {
             bytes,
             num_words,
@@ -233,6 +256,37 @@ impl<'a> WprgView<'a> {
             offsets_base,
             terms_base,
         })
+    }
+
+    /// Strict CSR monotonicity: offsets start at `0`, never decrease, and end at `total_terms`.
+    pub fn offsets_valid(&self) -> bool {
+        let mut prev = 0u32;
+        let mut first = true;
+        for c in self.bytes[self.offsets_base..self.terms_base].chunks_exact(4) {
+            let off = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if (first && off != 0) || off < prev {
+                return false;
+            }
+            first = false;
+            prev = off;
+        }
+        prev as usize == self.total_terms
+    }
+
+    /// Every term in `lo..hi` names a word below `num_words` and a decodable shift op.
+    pub fn terms_valid(&self, lo: usize, hi: usize) -> bool {
+        let hi = hi.min(self.total_terms);
+        if lo >= hi {
+            return true;
+        }
+        let num_words = self.num_words as u32;
+        for t in self.bytes[self.terms_base + 6 * lo..self.terms_base + 6 * hi].chunks_exact(6) {
+            let w_idx = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+            if w_idx >= num_words || LeanShiftOp::decode(t[4], t[5]).is_none() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Fast `O(1)` view over an already-validated immutable frozen `WprgVk` PDA payload.
@@ -264,10 +318,41 @@ impl<'a> WprgView<'a> {
         })
     }
 
-    /// Word-index variable count (`8` for `<= 256` words, `9` for `257..=512` words).
+    /// Word-index variable count: `ceil(log2(num_words))`, at least [`MIN_WORD_VARS`].
     #[inline]
     pub const fn word_vars(&self) -> usize {
-        if self.num_words <= 256 { MIN_WORD_VARS } else { MAX_WORD_VARS }
+        let v = self.num_words.next_power_of_two().trailing_zeros() as usize;
+        if v < MIN_WORD_VARS { MIN_WORD_VARS } else { v }
+    }
+
+    /// Whether this circuit's `eq` tables exceed the fixed stage scratch, so that its stage
+    /// carries a scratch tail of [`Self::scratch_tail_bytes`] bytes after the proof.
+    #[inline]
+    pub fn needs_scratch_tail(&self) -> bool {
+        self.word_vars() > FIXED_SCRATCH_VARS || self.row_vars() > FIXED_SCRATCH_VARS
+    }
+
+    /// Entries of the row `eq` table as laid out in stage scratch (at least `2^9`).
+    #[inline]
+    pub fn row_table_entries(&self) -> usize {
+        1usize << self.row_vars().max(FIXED_SCRATCH_VARS)
+    }
+
+    /// Entries of the word `eq` table as laid out in stage scratch (at least `2^9`).
+    #[inline]
+    pub fn word_table_entries(&self) -> usize {
+        1usize << self.word_vars().max(FIXED_SCRATCH_VARS)
+    }
+
+    /// Bytes of scratch tail a stage of this circuit carries after its proof: the row and word
+    /// `eq` tables plus the `(side, shift op)` weight buckets. Zero for circuits that fit the
+    /// fixed scratch.
+    #[inline]
+    pub fn scratch_tail_bytes(&self) -> usize {
+        if !self.needs_scratch_tail() {
+            return 0;
+        }
+        (self.row_table_entries() + self.word_table_entries() + WEIGHT_BUCKETS) * 24
     }
 
     /// Row-index variable count (`>= 4` so blinding quadrant sizing matches `WordAndZk`).
@@ -294,12 +379,31 @@ impl<'a> WprgView<'a> {
         rd_u64(self.bytes, self.consts_base + 8 * lin)
     }
 
+    /// The three side constants `(A, B, C)` of `row`.
+    #[inline(always)]
+    pub fn row_consts(&self, row: usize) -> [u64; 3] {
+        let at = self.consts_base + 24 * row;
+        let c: &[u8; 24] = self.bytes[at..at + 24].try_into().unwrap();
+        [
+            u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+            u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]),
+            u64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]),
+        ]
+    }
+
     #[inline(always)]
     pub fn row_term_range(&self, row: usize, side: usize) -> (usize, usize) {
         let lin = row * 3 + side;
         let lo = rd_u32(self.bytes, self.offsets_base + 4 * lin) as usize;
         let hi = rd_u32(self.bytes, self.offsets_base + 4 * (lin + 1)) as usize;
         (lo, hi)
+    }
+
+    /// The raw 6-byte terms `(word: u32 LE, tag: u8, amount: u8)` of `(row, side)`.
+    #[inline(always)]
+    pub fn side_terms(&self, row: usize, side: usize) -> &[u8] {
+        let (lo, hi) = self.row_term_range(row, side);
+        &self.bytes[self.terms_base + 6 * lo..self.terms_base + 6 * hi]
     }
 
     #[inline(always)]

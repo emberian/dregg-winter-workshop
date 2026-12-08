@@ -36,11 +36,15 @@ pub const MAX_CHUNK: usize = 920;
 /// Maximum single-instruction account growth permitted by Solana runtime.
 pub const MAX_RESIZE_STEP: usize = 10_240;
 
-/// Maximum supported VK payload size (`64 KiB`).
-pub const MAX_VK_BYTES: usize = 65_536;
+/// Maximum supported VK payload size (`1 MiB`).
+pub const MAX_VK_BYTES: usize = 1_048_576;
 
-/// Maximum supported proof payload size (`192 KiB`, covering up to `B = 8`, `m = 13`).
-pub const MAX_PROOF_BYTES: usize = 196_608;
+/// Terms `OP_FREEZE_VK` validates per call. A VK with at most this many terms freezes in one
+/// call; a larger one takes one call per chunk and a last call that hashes it.
+pub const FREEZE_VK_TERM_CHUNK: usize = 65_536;
+
+/// Maximum supported proof payload size (`320 KiB`, covering up to `m = 15`).
+pub const MAX_PROOF_BYTES: usize = 327_680;
 
 /// Maximum supported batch size `B = 2^{log_b}` (`log_b in 0..=3`, `B in {1, 2, 4, 8}`).
 pub const MAX_LOG_BATCH: usize = 3;
@@ -53,11 +57,13 @@ pub const PHASE_VERIFYING: u8 = 2;
 pub const PHASE_VERIFIED: u8 = 3;
 
 /// `WprgVk` PDA fixed header layout:
-/// `magic[8] | writer[32] | vk_digest[32] | phase[1] | reserved[3] | total_len[4] | written[4] = 84 B`
+/// `magic[8] | writer[32] | vk_digest[32] | phase[1] | checked_terms[3] | total_len[4] | written[4] = 84 B`
 /// followed by `total_len` bytes of `[wprg_len: u32][wprg_bytes][shout_spec_bytes]`.
+/// `checked_terms` (24-bit LE) counts the terms `OP_FREEZE_VK` has validated so far.
 pub const VK_WRITER: usize = 8;
 pub const VK_DIGEST: usize = VK_WRITER + 32;
 pub const VK_PHASE: usize = VK_DIGEST + 32;
+pub const VK_CHECKED_TERMS: usize = VK_PHASE + 1;
 pub const VK_TOTAL_LEN: usize = VK_PHASE + 4;
 pub const VK_WRITTEN: usize = VK_TOTAL_LEN + 4;
 pub const VK_HEADER_BYTES: usize = VK_WRITTEN + 4;
@@ -88,6 +94,9 @@ pub const MMR_BYTES: usize = MMR_RECENT_RING + MMR_RECENT_RING_LEN * 32;
 /// * `[STAGE_STATE_OFF..STAGE_SCRATCH_OFF]`: persistent verifier crank state (`2,432 B`)
 /// * `[STAGE_SCRATCH_OFF..STAGE_PAYLOAD_OFF]`: shared zero-alloc scratch workspace (`28,672 B`)
 /// * `[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + proof_len]`: immutable frozen proof bytes.
+/// * `[STAGE_PAYLOAD_OFF + proof_len..][..tail_len]`: scratch tail, present only for a circuit
+///   above `2^9` words or rows (`WprgView::scratch_tail_bytes`): its row and word `eq` tables and
+///   weight buckets.
 pub const STAGE_WRITER: usize = 8;
 pub const STAGE_VK_KEY: usize = STAGE_WRITER + 32;
 pub const STAGE_VK_DIGEST: usize = STAGE_VK_KEY + 32;
@@ -103,6 +112,12 @@ pub const STAGE_PROOF_CURSOR: usize = STAGE_ROW_CURSOR + 4;
 pub const STAGE_ACTIVE_COUNT: usize = STAGE_PROOF_CURSOR + 4;
 pub const STAGE_BATCH_COUNT: usize = STAGE_ACTIVE_COUNT + 2;
 pub const STAGE_RESERVED: usize = STAGE_BATCH_COUNT + 2;
+/// Scratch tail length in bytes (`u32`), fixed at `OP_INIT_STAGE` from the frozen VK.
+pub const STAGE_TAIL_LEN: usize = STAGE_RESERVED;
+/// Merkle levels already climbed in the tree being verified (`u8`).
+pub const STAGE_MERKLE_LVL: usize = STAGE_TAIL_LEN + 4;
+/// Nodes at the current level of the tree being verified (`u16`); `0` before its leaves are hashed.
+pub const STAGE_MERKLE_COUNT: usize = STAGE_MERKLE_LVL + 1;
 pub const STAGE_STATE_OFF: usize = 168;
 pub const STAGE_STATE_BYTES: usize = 2_432;
 pub const STAGE_SCRATCH_OFF: usize = STAGE_STATE_OFF + STAGE_STATE_BYTES;
@@ -133,6 +148,6 @@ const _: () = {
     assert!(VK_HEADER_BYTES == 84);
     assert!(RECEIPT_BYTES == 80);
     assert!(MMR_BYTES == 1_616);
-    assert!(STAGE_RESERVED <= STAGE_STATE_OFF);
+    assert!(STAGE_MERKLE_COUNT + 2 <= STAGE_STATE_OFF);
     assert!(STAGE_PAYLOAD_OFF == 168 + 2_432 + 28_672);
 };

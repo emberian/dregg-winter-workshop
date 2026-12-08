@@ -2,7 +2,7 @@
 //! the Wiedemann binary tower `(GF(2^64), Ext3 = GF(2^192))` with `32 B` `sol_keccak256`
 //! Octopus-deduplicated Merkle trees and `[HKKTW26]` pre-query proof-of-work grinding.
 //!
-//! # Security Regime (`Everyday80`, `word_vars in 8..=11`, `m in 10..=13`, `d0 in 13..=16`)
+//! # Security Regime (`Everyday80`, `word_vars in 8..=13`, `m in 10..=15`, `d0 in 13..=18`)
 //! * Analyzed strictly at the Unique Decoding Radius `delta = (1 - rho) / 2` (`rho = 1/8`,
 //!   `delta = 7/16`, `per_query = -log2(9/16) = 0.830075` bits/query), where `[BCIKS20]` Thm 1.4
 //!   holds unconditionally on additive domains over proper subfields (`GF(2^64) ⊂ GF(2^192)`).
@@ -12,6 +12,10 @@
 //!   * `m = 10..11`: `qrom_bits = 81.31 >= 80.0`, `classical_bits = 113.99 >= 104.0`
 //!   * `m = 12`: `qrom_bits = 81.25 >= 80.0`, `classical_bits = 112.99 >= 104.0`
 //!   * `m = 13`: `qrom_bits = 81.18 >= 80.0`, `classical_bits = 111.99 >= 104.0`
+//!   * `m = 14`, `m = 15`: same rate, radius, query count and grinding. The figures above lose
+//!     about `0.1` to `0.3` QROM bits and `1.0` classical bit per extra code variable, which puts
+//!     these two near `81.0 / 110.99` and `80.7 / 109.99`. That is an extrapolation of the
+//!     `m = 11..13` series, not a recomputation.
 
 use crate::field::{CosetDomain, EXT3_BYTES, Ext3, GF2_64, PreMulExt3, eq_at_index};
 use crate::keccak::{Digest, Keccak256Oracle};
@@ -25,7 +29,7 @@ pub const POW_BITS: u32 = 24;
 pub const NUM_QUERIES: usize = 190;
 pub const MAX_QUERIES: usize = 196;
 pub const STAGE0_SALT_BYTES: usize = 16;
-pub const MAX_TREES: usize = 6;
+pub const MAX_TREES: usize = 7;
 pub const MAX_FINAL_COEFFS: usize = 8;
 
 /// Merkle domain separators.
@@ -33,7 +37,7 @@ pub const DOMAIN_LEAF0: u8 = 0x00;
 pub const DOMAIN_LEAF_INNER: u8 = 0x01;
 pub const DOMAIN_NODE: u8 = 0x02;
 
-/// Canonical BaseFold dimensions for `word_vars_total in 8..=11` (`code_word_vars in 10..=13`).
+/// Canonical BaseFold dimensions for `word_vars_total in 8..=13` (`code_word_vars in 10..=15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BaseFoldParams {
     pub security_tier: u8,
@@ -49,7 +53,7 @@ pub struct BaseFoldParams {
 }
 
 impl BaseFoldParams {
-    /// Construct canonical `Everyday80` BaseFold parameters for `word_vars in 8..=11`.
+    /// Construct canonical `Everyday80` BaseFold parameters for `word_vars in 8..=13`.
     pub const fn everyday80(word_vars: usize) -> Option<Self> {
         match word_vars {
             8 => Some(Self {
@@ -60,7 +64,7 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE,
                 final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
                 num_trees: 4,
-                fold_schedule: [1, 2, 2, 2, 0, 0], // sum = 7 = 10 - 3
+                fold_schedule: [1, 2, 2, 2, 0, 0, 0], // sum = 7 = 10 - 3
                 queries: NUM_QUERIES,
                 pow_bits: POW_BITS,
             }),
@@ -72,7 +76,7 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE,
                 final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
                 num_trees: 5,
-                fold_schedule: [1, 2, 2, 2, 2, 0], // sum = 9 = 11 - 2
+                fold_schedule: [1, 2, 2, 2, 2, 0, 0], // sum = 9 = 11 - 2
                 queries: NUM_QUERIES,
                 pow_bits: POW_BITS,
             }),
@@ -84,7 +88,7 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE,
                 final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
                 num_trees: 5,
-                fold_schedule: [1, 2, 2, 2, 2, 0], // sum = 9 = 12 - 3
+                fold_schedule: [1, 2, 2, 2, 2, 0, 0], // sum = 9 = 12 - 3
                 queries: NUM_QUERIES,
                 pow_bits: POW_BITS,
             }),
@@ -96,7 +100,31 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE,
                 final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
                 num_trees: 6,
-                fold_schedule: [1, 2, 2, 2, 2, 2], // sum = 11 = 13 - 2
+                fold_schedule: [1, 2, 2, 2, 2, 2, 0], // sum = 11 = 13 - 2
+                queries: NUM_QUERIES,
+                pow_bits: POW_BITS,
+            }),
+            12 => Some(Self {
+                security_tier: TIER_EVERYDAY80,
+                word_vars: 12,
+                code_word_vars: 14, // 8,192 M words + 512 pads <= 16,384
+                pad_vars: 9,
+                log_inv_rate: LOG_INV_RATE,
+                final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
+                num_trees: 6,
+                fold_schedule: [1, 2, 2, 2, 2, 2, 0], // sum = 11 = 14 - 3
+                queries: NUM_QUERIES,
+                pow_bits: POW_BITS,
+            }),
+            13 => Some(Self {
+                security_tier: TIER_EVERYDAY80,
+                word_vars: 13,
+                code_word_vars: 15, // 16,384 M words + 512 pads <= 32,768
+                pad_vars: 9,
+                log_inv_rate: LOG_INV_RATE,
+                final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
+                num_trees: 7,
+                fold_schedule: [1, 2, 2, 2, 2, 2, 2], // sum = 13 = 15 - 2
                 queries: NUM_QUERIES,
                 pow_bits: POW_BITS,
             }),
@@ -124,7 +152,9 @@ impl BaseFoldParams {
         1usize << (self.d0() - self.fold_schedule[0])
     }
 
-    /// Canonical 16-byte parameter descriptor bound into the Fiat–Shamir transcript.
+    /// Canonical 16-byte parameter descriptor bound into the Fiat–Shamir transcript. It carries
+    /// the first six fold-schedule entries; a seventh tree exists only for `word_vars = 13`,
+    /// always folds by `2`, and is covered by the `word_vars` and `num_trees` bytes.
     pub const fn descriptor(&self) -> [u8; 16] {
         [
             self.security_tier,
@@ -335,11 +365,11 @@ pub fn ring_switch_w_final(
         *slot = Ext3::ZERO;
     }
 
-    let mut one_plus_r = [Ext3::ZERO; 13];
+    let mut one_plus_r = [Ext3::ZERO; 16];
     for t in 0..tf {
         one_plus_r[t] = Ext3::ONE ^ r_fold[t];
     }
-    let mut z_cur = [Ext3::ZERO; 13];
+    let mut z_cur = [Ext3::ZERO; 16];
     let z_len = z_hi.len();
     z_cur[..z_len].copy_from_slice(z_hi);
 
@@ -442,13 +472,20 @@ mod tests {
         ring_switch_w_final(alpha, &r_fold, &z_hi, final_vars, &mut w_final);
         assert_eq!(&w_final[..], &cur_w[..4], "ring_switch_w_final must match dense fold");
 
-        // Check BaseFoldParams::everyday80 for all word_vars 8..=11.
-        for wv in 8..=11 {
+        // Check BaseFoldParams::everyday80 for all word_vars 8..=13.
+        for wv in 8..=13 {
             let p = BaseFoldParams::everyday80(wv).unwrap();
             let sum_f: usize = p.fold_schedule[..p.num_trees].iter().sum();
             assert_eq!(sum_f, p.total_folds());
-            assert!(p.stage0_leaves() <= 32_768);
+            assert_eq!(p.code_word_vars, wv + 2);
+            assert!(p.fold_schedule[1..p.num_trees].iter().all(|&f| f == 2));
+            assert!(p.total_folds() <= crate::slab::MAX_TOTAL_FOLDS);
+            assert!(p.d0() <= crate::field::MAX_COSET_D);
+            assert!(p.stage0_leaves() <= 131_072);
+            // 190 two-symbol Stage-0 openings stay below the 512 uniform pads.
+            assert!(2 * p.queries < (1usize << p.pad_vars));
         }
+        assert!(BaseFoldParams::everyday80(14).is_none());
 
         // Check xor_transform involution.
         let mut p = w_final;

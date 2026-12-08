@@ -163,7 +163,7 @@ impl KeccakTranscript {
         true
     }
 
-    /// Draw `count` query indices in `0..num_fibers` (power of two `<= 65536`) into `out`,
+    /// Draw `count` query indices in `0..num_fibers` (power of two `<= 2^24`) into `out`,
     /// then sort & deduplicate in place, returning the number of distinct sorted fibers.
     #[inline(never)]
     pub fn sample_sorted_unique_queries<H: Keccak256Oracle>(
@@ -171,19 +171,25 @@ impl KeccakTranscript {
         h: &H,
         num_fibers: usize,
         count: usize,
-        out: &mut [u16],
+        out: &mut [u32],
     ) -> usize {
-        debug_assert!(num_fibers.is_power_of_two() && num_fibers <= 65536 && out.len() >= count);
-        let mask = (num_fibers - 1) as u16;
+        debug_assert!(num_fibers.is_power_of_two() && num_fibers <= (1 << 24) && out.len() >= count);
+        let mask = (num_fibers - 1) as u32;
+        // Up to `2^16` fibers one draw is 2 bytes; above that it is 4.
+        let width = if num_fibers <= 65536 { 2usize } else { 4usize };
         let mut drawn = 0usize;
         while drawn < count {
             let blk = self.squeeze32(h);
             let mut off = 0usize;
-            while off + 2 <= 32 && drawn < count {
-                let raw = u16::from_le_bytes([blk[off], blk[off + 1]]);
+            while off + width <= 32 && drawn < count {
+                let raw = if width == 2 {
+                    u16::from_le_bytes([blk[off], blk[off + 1]]) as u32
+                } else {
+                    u32::from_le_bytes([blk[off], blk[off + 1], blk[off + 2], blk[off + 3]])
+                };
                 out[drawn] = raw & mask;
                 drawn += 1;
-                off += 2;
+                off += width;
             }
         }
         // In-place insertion sort (`count <= 256` -> ~10k comparisons max, zero stack/heap).

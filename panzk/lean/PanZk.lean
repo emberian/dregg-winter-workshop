@@ -158,5 +158,6 @@ import PanZk.ZkLean.UpgradeFloor
 import PanZk.ZkHol.SlabEmit
 import PanZk.Authmesh.CapFoldSlabEmit
 import PanZk.Authmesh.OnionStampSlabEmit
+import PanZk.Authmesh.PoolSpendSlabEmit
 import PanZk.Bushel.HolDerivExport
 import PanZk.ZkTls.ChaChaPolyEmit
