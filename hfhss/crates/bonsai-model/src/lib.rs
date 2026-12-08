@@ -17,11 +17,13 @@
 //!   `shared_head_norm`, `lm_head`).
 //! - [`model_rns`]: full-trunk multi-layer 3PC runner (`step_with_backend`, `step`).
 //! - [`argmax`]: exact 3PC integer comparison and knockout argmax tree.
+//! - [`distributed`]: one custodian of a 3-host deployment over the authenticated TCP mesh.
 
 pub mod argmax;
 pub mod attn_rns;
 pub mod backend;
 pub mod config;
+pub mod distributed;
 pub mod fast_lm_head;
 pub mod hadamard;
 pub mod layer;
@@ -386,6 +388,8 @@ mod tests {
     use std::collections::BTreeSet;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::Arc;
+
+    mod distributed_e2e;
 
     const Q5: u64 = 771_400_770_593;
 
