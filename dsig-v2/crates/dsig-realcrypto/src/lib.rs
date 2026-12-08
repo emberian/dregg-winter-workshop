@@ -1,30 +1,45 @@
-//! `dsig-realcrypto`: the four deployed primitives a `dsig` statement most often has to speak
-//! about, implemented from their standards with no external crates.
+//! `dsig-realcrypto`: deployed cryptographic primitives implemented from their standards.
 //!
+//! * [`mlkem768`]: FIPS 203 ML-KEM-768, available without `std` for identity and transport crates.
 //! * [`sha256`]: FIPS 180-4 SHA-256 (message schedule and compression), with a per-round trace.
 //! * [`aes128_gcm`]: FIPS 197 AES-128 and NIST SP 800-38D GCM (GHASH over `GF(2^128)`).
 //! * [`mldsa65`]: FIPS 204 ML-DSA-65 verification (SHAKE via [`dsig_field::keccak`]).
 //! * [`p256_ecdsa`]: FIPS 186-5 ECDSA verification over P-256 (`secp256r1`).
 //!
-//! Each module exposes the computation as an explicit trace of the values a circuit has to
-//! constrain, so that witness synthesis and the reference algorithm are the same code.
+//! The circuit witness modules require the default `std` feature. The KEM remains available under
+//! `default-features = false, features = ["alloc"]`, with OS randomness gated on `std`.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![deny(warnings)]
 
+#[cfg(feature = "std")]
 pub mod aes128_gcm;
+#[cfg(feature = "std")]
 pub mod aes128_gcm_circuit;
+#[cfg(feature = "std")]
 pub mod mldsa65;
+#[cfg(feature = "std")]
 pub mod mldsa65_circuit;
+#[cfg(feature = "std")]
 pub mod mldsa65_residue_circuit;
+pub mod mlkem768;
+#[cfg(feature = "std")]
 pub mod p256_ecdsa;
+#[cfg(feature = "std")]
 pub mod p256_ecdsa_circuit;
+#[cfg(feature = "std")]
 pub mod p256_link;
+#[cfg(feature = "std")]
 pub mod pinned;
+#[cfg(feature = "std")]
 pub mod proof_size;
+#[cfg(feature = "std")]
 pub mod sha256;
+#[cfg(feature = "std")]
 pub mod sha256_circuit;
 
 /// Decode a hex string (test-vector convenience). Panics on malformed input.
+#[cfg(feature = "std")]
 pub fn hex(s: &str) -> Vec<u8> {
     let s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     assert!(s.len().is_multiple_of(2), "odd hex length");

@@ -37,14 +37,16 @@ pub use nitro::{
 };
 pub use snp::{
     amd_kds_cert_chain_url, amd_kds_crl_url, policy_bits, verify_snp_cert_chain,
-    verify_snp_cert_chain_at, verify_snp_evidence, verify_snp_signature, SnpChainError, SnpError,
-    SnpPolicy, SnpProduct, SnpReport, SnpTrust, SnpVerified, SnpVerifier, TcbVersion,
-    VcekEndorsement, REPORT_LEN as SNP_REPORT_LEN,
+    verify_snp_cert_chain_at, verify_snp_evidence, verify_snp_evidence_with_crl_requirement,
+    verify_snp_signature, SnpChainError, SnpError, SnpPolicy, SnpProduct, SnpReport, SnpTrust,
+    SnpVerified, SnpVerifier, TcbVersion, VcekEndorsement, PRODUCTION_MIN_SNP_TCB,
+    REPORT_LEN as SNP_REPORT_LEN,
 };
 pub use tdx::{
-    check_pck_chain_roots_at_pinned, fold_tdx_measurement, intel_sgx_root_ca_der, service_td_ok,
-    verify_tdx_chain_only, QuoteCollateralV3, TdxError, TdxVerifiedReport, TdxVerifier,
-    DEFAULT_ACCEPTED_STATUS, INTEL_SGX_ROOT_CA_PEM, INTEL_SGX_ROOT_CA_SHA256, MR_LEN,
+    check_pck_chain_roots_at_pinned, fold_tdx_measurement, intel_sgx_root_ca_der,
+    parse_collateral_json, service_td_ok, verify_tdx_chain_only, QuoteCollateralV3, TdxError,
+    TdxVerifiedReport, TdxVerifier, DEFAULT_ACCEPTED_STATUS, INTEL_SGX_ROOT_CA_PEM,
+    INTEL_SGX_ROOT_CA_SHA256, MR_LEN,
     NO_SERVICE_TD, TEE_TYPE_TDX,
 };
 pub use types::{
@@ -97,7 +99,7 @@ pub fn verify_evidence_with_policy(
             ask,
             ark,
         } => {
-            let verified = verify_snp_evidence(
+            let verified = verify_snp_evidence_with_crl_requirement(
                 report,
                 vcek,
                 ask,
@@ -107,6 +109,7 @@ pub fn verify_evidence_with_policy(
                 &policy.snp,
                 policy.snp_product,
                 time.now_unix,
+                policy.require_crl,
             )
             .map_err(map_snp_err)?;
             if policy.require_tcb_met && verified.tcb.is_refusal() {
@@ -147,20 +150,41 @@ pub fn verify_evidence_with_policy(
                     v = v.allow_debug_tds_insecure();
                 }
                 let rep = v.verify_tdx_core(quote, now_secs).map_err(map_tdx_err)?;
-                tdx::verify_intel_crls_for_quote(quote, &anchors.intel_crls, time.now_unix)
-                    .map_err(map_tdx_err)?;
+                let mut crls = anchors.intel_crls.clone();
+                if policy.require_crl {
+                    for crl in [&collateral.root_ca_crl, &collateral.pck_crl] {
+                        if !crls.contains(crl) {
+                            crls.push(crl.clone());
+                        }
+                    }
+                }
+                tdx::verify_intel_crls_for_quote(
+                    quote,
+                    &crls,
+                    time.now_unix,
+                    policy.require_crl,
+                )
+                .map_err(map_tdx_err)?;
                 rep
             } else if policy.require_tdx_collateral {
                 return Err(VerifyError::MissingCollateral);
             } else {
-                verify_tdx_chain_only(
+                let rep = verify_tdx_chain_only(
                     quote,
                     roots,
                     &anchors.intel_crls,
                     policy.tdx_allow_debug,
                     time.now_unix,
                 )
-                .map_err(map_tdx_err)?
+                .map_err(map_tdx_err)?;
+                tdx::verify_intel_crls_for_quote(
+                    quote,
+                    &anchors.intel_crls,
+                    time.now_unix,
+                    policy.require_crl,
+                )
+                .map_err(map_tdx_err)?;
+                rep
             };
 
             if policy.require_tcb_met && rep.tcb.is_refusal() {
@@ -221,6 +245,10 @@ fn map_snp_err(e: SnpError) -> VerifyError {
         SnpError::Chain(SnpChainError::Revoked { cert }) => {
             VerifyError::Revoked(format!("{cert} revoked by AMD CRL"))
         }
+        SnpError::Chain(SnpChainError::MissingCrl { cert }) => VerifyError::MissingCrl {
+            vendor: TeeVendor::AmdSevSnp,
+            cert,
+        },
         SnpError::Chain(SnpChainError::CrlNotCurrent(s))
         | SnpError::Chain(SnpChainError::CrlSignature(s)) => VerifyError::Revoked(s),
         SnpError::Chain(SnpChainError::CrlIssuerUnknown) => {
@@ -238,6 +266,10 @@ fn map_tdx_err(e: TdxError) -> VerifyError {
         TdxError::UnpinnedRoot => VerifyError::UnpinnedRoot,
         TdxError::CertChain(s) => VerifyError::Chain(s),
         TdxError::Crl(s) => VerifyError::Revoked(s),
+        TdxError::MissingCrl(cert) => VerifyError::MissingCrl {
+            vendor: TeeVendor::IntelTdx,
+            cert,
+        },
         TdxError::Signature(s) => VerifyError::Signature(s),
         TdxError::DebugTd
         | TdxError::UnpinnedServiceTd(_)
@@ -304,10 +336,12 @@ mod tests {
         verify_evidence(&Evidence::Nitro(tagged), &anchors, time)
             .expect("CBOR Tag 18 COSE_Sign1 must verify");
 
-        // 2. AMD SEV-SNP (full VCEK corroboration + launch policy + TCB floor)
+        // 2. AMD SEV-SNP (full VCEK corroboration + launch policy + TCB floor). These synthetic
+        // chains deliberately have no CRLs, so they use the explicit offline policy.
+        let offline = VerifyPolicy::chain_only_offline();
         let snp_ev = synthetic::evidence(TeeVendor::AmdSevSnp, &snp_pki, measurement, report_data, NOW)
             .unwrap();
-        let att_s = verify_evidence(&snp_ev, &anchors, time).unwrap();
+        let att_s = verify_evidence_with_policy(&snp_ev, &anchors, time, &offline).unwrap();
         assert_eq!(att_s.vendor, TeeVendor::AmdSevSnp);
         assert_eq!(att_s.measurement, measurement);
         assert_eq!(att_s.report_data, report_data);
@@ -318,7 +352,7 @@ mod tests {
             microcode: 250,
             ..synthetic::DEFAULT_SYNTH_SNP_TCB
         };
-        let strict_pol = VerifyPolicy::default().with_snp_policy(SnpPolicy::new(high_tcb, 0));
+        let strict_pol = offline.clone().with_snp_policy(SnpPolicy::new(high_tcb, 0));
         assert!(matches!(
             verify_evidence_with_policy(&snp_ev, &anchors, time, &strict_pol),
             Err(VerifyError::TcbBelowPolicy(_))
@@ -337,7 +371,22 @@ mod tests {
             verify_evidence(&Evidence::Tdx(q1.clone()), &anchors, time).unwrap_err(),
             VerifyError::MissingCollateral
         );
-        let offline = VerifyPolicy::chain_only_offline();
+        // Dropping only the collateral requirement does not silently drop mandatory PCK
+        // revocation coverage; `chain_only_offline` is the explicit opt-out for both.
+        let chain_with_crl = VerifyPolicy::default().with_require_tdx_collateral(false);
+        assert_eq!(
+            verify_evidence_with_policy(
+                &Evidence::Tdx(q1.clone()),
+                &anchors,
+                time,
+                &chain_with_crl,
+            )
+            .unwrap_err(),
+            VerifyError::MissingCrl {
+                vendor: TeeVendor::IntelTdx,
+                cert: "PCK leaf",
+            }
+        );
         let att_t =
             verify_evidence_with_policy(&Evidence::Tdx(q1.clone()), &anchors, time, &offline)
                 .unwrap();
@@ -403,6 +452,130 @@ mod tests {
         assert!(matches!(
             verify_evidence_with_policy(&ev, &anchors, time, &bound),
             Err(VerifyError::ReportData(_))
+        ));
+    }
+
+    #[test]
+    fn production_snp_floor_and_complete_crl_policy_have_refuting_tests() {
+        let make = |microcode| {
+            let tcb = TcbVersion {
+                microcode,
+                ..PRODUCTION_MIN_SNP_TCB
+            };
+            let bundle = synthetic::build_snp_pki_bundle(
+                SnpProduct::Milan,
+                tcb,
+                synthetic::default_synth_chip_id(),
+                None,
+                false,
+            );
+            let fields = synthetic::SnpFields {
+                version: 4,
+                guest_svn: 0,
+                policy: policy_bits::RESERVED_MBO,
+                vmpl: 0,
+                sig_algo: snp::SIG_ALGO_ECDSA_P384_SHA384,
+                key_info: 0,
+                reported_tcb: tcb,
+                current_tcb: None,
+                chip_id: bundle.hw_id,
+                measurement: [0x42; 48],
+                report_data: [0x99; 64],
+            };
+            let evidence = Evidence::SevSnp {
+                report: synthetic::snp_report_from_fields(&bundle.pki, &fields, SnpProduct::Milan),
+                vcek: bundle.pki.leaf.clone(),
+                ask: bundle.pki.int.clone(),
+                ark: bundle.pki.root.clone(),
+            };
+            let anchors = TrustAnchors {
+                amd_ark: vec![bundle.pki.root.clone()],
+                amd_crls: vec![bundle.ark_crl(&[], 2100), bundle.ask_crl(&[], 2100)],
+                ..Default::default()
+            };
+            (evidence, anchors, bundle)
+        };
+
+        assert_ne!(VerifyPolicy::default().snp.min_tcb, TcbVersion::ZERO);
+        let (good, good_anchors, good_bundle) = make(PRODUCTION_MIN_SNP_TCB.microcode);
+        assert_eq!(
+            verify_evidence(&good, &good_anchors, VerifyTime::at(NOW))
+                .unwrap()
+                .tcb,
+            TcbStatus::MetPolicy
+        );
+
+        // A correctly signed VCEK/report pair one microcode rung below production is rejected by
+        // the default policy itself, not by a test-only raised floor.
+        let low_tcb = TcbVersion {
+            microcode: PRODUCTION_MIN_SNP_TCB.microcode - 1,
+            ..PRODUCTION_MIN_SNP_TCB
+        };
+        let (low, low_anchors, _) = make(low_tcb.microcode);
+        assert!(matches!(
+            verify_evidence(&low, &low_anchors, VerifyTime::at(NOW)),
+            Err(VerifyError::TcbBelowPolicy(_))
+        ));
+        verify_evidence_with_policy(
+            &low,
+            &low_anchors,
+            VerifyTime::at(NOW),
+            &VerifyPolicy::default().with_min_snp_tcb(TcbVersion::ZERO),
+        )
+        .expect("the zero floor is an explicit opt-out");
+        let mut no_crls = low_anchors.clone();
+        no_crls.amd_crls.clear();
+        verify_evidence_with_policy(
+            &low,
+            &no_crls,
+            VerifyTime::at(NOW),
+            &VerifyPolicy::chain_only_offline(),
+        )
+        .expect("offline mode explicitly permits synthetic chains without CRLs");
+
+        let mut missing = good_anchors.clone();
+        missing.amd_crls.clear();
+        assert_eq!(
+            verify_evidence(&good, &missing, VerifyTime::at(NOW)).unwrap_err(),
+            VerifyError::MissingCrl {
+                vendor: TeeVendor::AmdSevSnp,
+                cert: "VCEK",
+            }
+        );
+        missing.amd_crls = vec![good_bundle.ark_crl(&[], 2100)];
+        assert!(matches!(
+            verify_evidence(&good, &missing, VerifyTime::at(NOW)),
+            Err(VerifyError::MissingCrl {
+                vendor: TeeVendor::AmdSevSnp,
+                cert: "VCEK",
+            })
+        ));
+        missing.amd_crls = vec![good_bundle.ask_crl(&[], 2100)];
+        assert!(matches!(
+            verify_evidence(&good, &missing, VerifyTime::at(NOW)),
+            Err(VerifyError::MissingCrl {
+                vendor: TeeVendor::AmdSevSnp,
+                cert: "ASK",
+            })
+        ));
+
+        let mut revoked = good_anchors.clone();
+        revoked.amd_crls[1] = good_bundle.ask_crl(&[synthetic::SYNTH_VCEK_SERIAL], 2100);
+        assert!(matches!(
+            verify_evidence(&good, &revoked, VerifyTime::at(NOW)),
+            Err(VerifyError::Revoked(_))
+        ));
+        let mut expired = good_anchors.clone();
+        expired.amd_crls[0] = good_bundle.ark_crl(&[], 2021);
+        assert!(matches!(
+            verify_evidence(&good, &expired, VerifyTime::at(NOW)),
+            Err(VerifyError::Revoked(_))
+        ));
+        let mut forged = good_anchors;
+        forged.amd_crls[0] = good_bundle.forged_ark_crl(&[], 2100);
+        assert!(matches!(
+            verify_evidence(&good, &forged, VerifyTime::at(NOW)),
+            Err(VerifyError::Revoked(_))
         ));
     }
 

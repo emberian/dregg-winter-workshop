@@ -46,6 +46,8 @@ pub enum CrlError {
     NotCurrent(String),
     #[error("{cert} certificate is REVOKED by a configured CRL")]
     Revoked { cert: &'static str },
+    #[error("no CRL covering the {cert} certificate is configured")]
+    Missing { cert: &'static str },
 }
 
 /// Strictly parse one DER-encoded X.509 certificate, refusing trailing bytes.
@@ -510,6 +512,47 @@ pub fn verify_crl_against_chain(
             Some(e) => Err(CrlError::Signature(e)),
             None => Err(CrlError::IssuerUnknown),
         };
+    }
+    Ok(())
+}
+
+/// Verify a set of DER CRLs against an already-verified chain, optionally requiring complete
+/// revocation coverage for every non-root certificate. With `require_complete`, each issuer in
+/// `chain[1..]` must have issued at least one supplied CRL; consequently an ARK/root CRL alone
+/// cannot silently leave the VCEK/PCK leaf unchecked. Every supplied CRL is still fully checked
+/// for issuer signature, currency, supported scope, and immediate-child serial membership.
+pub fn verify_crls_against_chain(
+    crls: &[Vec<u8>],
+    chain: &[(&'static str, &X509Certificate<'_>)],
+    at: ASN1Time,
+    require_complete: bool,
+) -> Result<(), CrlError> {
+    if chain.is_empty() {
+        return Err(CrlError::Parse("empty certificate chain".into()));
+    }
+    for crl in crls {
+        verify_crl_against_chain(crl, chain, at)?;
+    }
+    if !require_complete {
+        return Ok(());
+    }
+
+    let mut issuer_names = Vec::with_capacity(crls.len());
+    for der in crls {
+        let (rest, crl) = CertificateRevocationList::from_der(der)
+            .map_err(|e| CrlError::Parse(e.to_string()))?;
+        if !rest.is_empty() {
+            return Err(CrlError::Parse("trailing bytes after CRL".into()));
+        }
+        issuer_names.push(crl.issuer().as_raw().to_vec());
+    }
+    for i in 1..chain.len() {
+        let issuer = chain[i].1.subject().as_raw();
+        if !issuer_names.iter().any(|name| name.as_slice() == issuer) {
+            return Err(CrlError::Missing {
+                cert: chain[i - 1].0,
+            });
+        }
     }
     Ok(())
 }
