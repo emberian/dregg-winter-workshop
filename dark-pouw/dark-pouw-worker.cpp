@@ -98,6 +98,10 @@ constexpr size_t FRAME_HEAD_BYTES = 16;
 // Sessions one connection keeps, least recently used first out. A decode step holds one session
 // per activation limb and queries it for every matrix of the step.
 constexpr size_t MAX_TRACKED_SESSIONS = 256;
+// Trailing byte of the MSG_REGISTER_TAB_VERIFIER reply, present when it is non-zero: the registering connection does
+// not hold the Tab's barrier credit and claims it by delivering a tick the worker has not seen.
+constexpr uint8_t TAB_REG_FLAG_CLAIM_REQUIRED = 1;
+constexpr uint64_t PRESTAGE_CREDIT_MAX = 1ull << 20;
 
 std::atomic<bool> g_stop{false};
 
@@ -317,6 +321,19 @@ struct parsed_qauth {
         std::memcpy(msg, "DRGCHN/QAUTH/v1", 15);
         std::memcpy(msg + 15, p, QAUTH_BODY_BYTES);
         return ed448_verify_strict(out.client_pubkey, msg, QAUTH_MSG_BYTES, out.signature);
+    }
+};
+
+// What the barrier gate charged for one packed query. A SignedStreamReceipt states the QAUTH's fee, so a billed
+// query is only signed for when the two are the same number.
+struct query_charge {
+    bool billed = false; // a Tab on the connection was charged
+    bool exact = true;   // false when a barrier's fee does not divide by its queries
+    uint64_t fee = 0;
+    std::string check(uint64_t declared) const {
+        if (!billed || (exact && declared == fee)) return {};
+        return "QAUTH fee " + std::to_string(declared) + " is not the fee this worker charges for the query (" +
+               (exact ? std::to_string(fee) : std::string("the barrier fee does not divide by its queries")) + ")";
     }
 };
 
@@ -679,15 +696,45 @@ class tab_verifier_store {
     // Price per packed query (atomic units) a barrier must declare; UINT64_MAX (default) means the tab's unit price.
     void set_min_query_fee(uint64_t fee) { min_query_fee_ = fee; }
 
+    // Attach connection `conn` to a registered tab. The registration frame is a bearer token (its attestation names
+    // no connection and no payer key), so it does not by itself let a connection spend the tab's barrier credit. The
+    // first connection ever to attach a tab holds the credit; any later one holds it once it has delivered a tick
+    // this worker had not seen, which takes the PayWord chain only the payer has. Returns whether `conn` holds it.
+    bool attach(const tab_verifier_key & key, uint64_t conn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        barrier_ledger & led = ledgers_[key];
+        if (!led.ever_held) {
+            led.ever_held = true;
+            led.first_conn = conn;
+            led.holders.insert(conn);
+        }
+        return led.holders.count(conn) != 0;
+    }
+
+    // A closed connection holds nothing.
+    void drop_connection(uint64_t conn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto & kv : ledgers_) kv.second.holders.erase(conn);
+    }
+
     // Lag-one barrier gate. Admits a barrier of `queries` packed queries declaring `fee` against (tab_id, allowance_id)
-    // only if every barrier already served against that tab, on any connection, is paid, and charges `fee` to it.
+    // only from a connection that holds the tab's credit (see attach) and only if every barrier already served
+    // against that tab is paid, and charges `fee` to it.
     // "Paid" allows less than one tick of shortfall: ticks are indivisible and a PayWord payer rounds its owed fee up
-    // to whole ticks, so a payer may hold up to unit_price - 1 of credit the worker cannot see. The ledger starts at
-    // the tab's accrued payout when its first barrier arrives, after the payer re-presented its earlier ticks.
-    std::string admit_barrier(const tab_verifier_key & key, uint64_t fee, uint32_t queries) {
+    // to whole ticks, so a payer may hold up to unit_price - 1 of credit the worker cannot see. The ledger starts
+    // when the tab's first barrier arrives, after the payer re-presented its earlier ticks, at the accrued payout
+    // less one tick: a payer that claimed the tab with a tick ahead of its first barrier has that tick as credit.
+    std::string admit_barrier(const tab_verifier_key & key, uint64_t conn, uint64_t fee, uint32_t queries) {
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = verifiers_.find(key);
         if (it == verifiers_.end()) return "barrier gate: no PayWord verifier for this connection's Tab";
+        {
+            const auto lit = ledgers_.find(key);
+            if (lit == ledgers_.end() || lit->second.holders.count(conn) == 0) {
+                return "barrier gate: this Tab's credit is held by another connection; deliver a fresh DTIK0001 tick on "
+                       "this connection to claim it";
+            }
+        }
         const uint64_t unit = it->second.unit_price();
         const uint64_t floor = min_query_fee_ == UINT64_MAX ? unit : min_query_fee_;
         if (queries == 0 || (floor != 0 && queries > UINT64_MAX / floor) || fee < floor * queries) {
@@ -698,7 +745,7 @@ class tab_verifier_store {
         const uint64_t accrued = it->second.accrued_payout();
         if (!led.started) {
             led.started = true;
-            led.paid_base = accrued;
+            led.paid_base = accrued - std::min(accrued, unit);
         }
         const uint64_t paid = accrued - led.paid_base;
         if (led.owed > paid && led.owed - paid >= unit) {
@@ -725,7 +772,9 @@ class tab_verifier_store {
         return it == verifiers_.end() ? 0 : it->second.unit_price();
     }
 
-    bool verify_wire_tick(const uint8_t * data, size_t len, uint32_t & out_delta, uint32_t & out_highest_tick,
+    // Verify a tick delivered on connection `conn`. A tick that advances the chain makes `conn` a holder of the
+    // tab's barrier credit.
+    bool verify_wire_tick(uint64_t conn, const uint8_t * data, size_t len, uint32_t & out_delta, uint32_t & out_highest_tick,
                           uint64_t & out_accrued_payout, std::string & err) {
         tab_tick_frame frame;
         if (!tab_tick_frame::from_wire_bytes(data, len, frame)) {
@@ -733,16 +782,29 @@ class tab_verifier_store {
             return false;
         }
         std::lock_guard<std::mutex> lk(mu_);
-        const auto it = verifiers_.find(tab_verifier_key{frame.tab_id, frame.allowance_id});
+        const tab_verifier_key key{frame.tab_id, frame.allowance_id};
+        const auto it = verifiers_.find(key);
         if (it == verifiers_.end()) {
             err = "unknown (tab_id, allowance_id) PayWord verifier";
             return false;
         }
+        const uint64_t accrued_before = it->second.accrued_payout();
         if (!it->second.verify_tick(frame, out_delta, err)) {
             return false;
         }
         out_highest_tick = it->second.highest_tick();
         out_accrued_payout = it->second.accrued_payout();
+        if (out_delta > 0) {
+            barrier_ledger & led = ledgers_[key];
+            if (led.first_conn != 0 && led.first_conn != conn) {
+                // The first connection to attach never showed the chain. What it ran up is not billed to the payer.
+                if (led.started) led.owed = std::min(led.owed, accrued_before - led.paid_base);
+                led.holders.erase(led.first_conn);
+            }
+            led.first_conn = 0;
+            led.ever_held = true;
+            led.holders.insert(conn);
+        }
         return true;
     }
 
@@ -756,6 +818,9 @@ class tab_verifier_store {
         bool started = false;
         uint64_t paid_base = 0; // tab accrued payout when its first barrier was admitted
         uint64_t owed = 0;      // fees of every barrier admitted since
+        bool ever_held = false;       // some connection has attached this tab
+        uint64_t first_conn = 0;      // the connection that attached first, until any connection delivers a tick
+        std::set<uint64_t> holders;   // live connections that may spend this tab's credit
     };
     mutable std::mutex mu_;
     std::map<tab_verifier_key, tab_tick_verifier> verifiers_;
@@ -934,8 +999,13 @@ struct packed_shared_state {
     std::map<key, slot> cache;
     uint64_t clock = 0;
 
+    // Staged KSKs and packed masks held by every connection, against `mask_budget`.
+    std::atomic<uint64_t> live_mask_bytes{0};
+    uint64_t mask_budget = 0;
+
     packed_shared_state(gpu_ctx * g_, const miner_options & opt)
-        : g(g_), want_gpu(opt.stream_gpu), verify_twice(opt.verify_gpu_twice), budget((size_t) opt.packed_cache_mb << 20) {}
+        : g(g_), want_gpu(opt.stream_gpu), verify_twice(opt.verify_gpu_twice), budget((size_t) opt.packed_cache_mb << 20),
+          mask_budget((uint64_t) opt.packed_mask_total_mb << 20) {}
 
     ~packed_shared_state() {
         cache.clear(); // device copies go before the engines that own their buffers
@@ -1024,6 +1094,7 @@ struct packed_mask_state {
     std::vector<bool> consumed_rows;
     size_t consumed_count = 0;
     std::vector<uint64_t> m; // out_blocks * ring_n
+    size_t held_bytes = 0;   // counted against the mask budgets: reserved while it packs, then the size of `m`
 };
 
 struct packed_session_entry {
@@ -1035,6 +1106,8 @@ struct packed_session_entry {
     std::vector<uint64_t> ksk; // ell * ring_n canonical residues
     digest ksk_root{};
     std::map<uint64_t, packed_mask_state> masks;
+    size_t held_bytes = 0; // the KSK, counted against the mask budgets
+    bool evicted = false;  // dropped from the connection's sessions: a pack still running for it is discarded
 };
 
 struct packed_worker_state {
@@ -1053,6 +1126,13 @@ struct packed_worker_state {
     std::shared_ptr<packed_session_entry> want_s;
     uint64_t want_g = 0;
     int64_t packed_queries = 0;
+    // Under `mu`. Bytes of staged KSKs and of masks (reserved or packed) this connection holds, against `mask_budget`.
+    uint64_t live_mask_bytes = 0;
+    uint64_t mask_budget = 0;
+    // Under `mu`. On a connection that answers to a Tab, a mask no query has asked for is packed only against
+    // credit, and credit comes from queries the barrier gate admitted and the worker served.
+    bool prestage_metered = false;
+    uint64_t prestage_credit = 0;
 
     packed_shared_state * shared = nullptr;
 #ifdef DPW_HAVE_GPU
@@ -1063,7 +1143,7 @@ struct packed_worker_state {
     packed_worker_state(gpu_ctx * g_, const model_file * mf_,
                         std::vector<std::shared_ptr<std::vector<uint8_t>>> * held_,
                         const miner_options & opt_, packed_shared_state * shared_)
-        : g(g_), mf(mf_), held_fused(held_), opt(opt_), shared(shared_) {}
+        : g(g_), mf(mf_), held_fused(held_), opt(opt_), mask_budget((uint64_t) opt_.packed_mask_mb << 20), shared(shared_) {}
 
     ~packed_worker_state() {
         {
@@ -1073,6 +1153,8 @@ struct packed_worker_state {
         cv.notify_all();
         done_cv.notify_all();
         if (packer.joinable()) packer.join();
+        shared->live_mask_bytes.fetch_sub(live_mask_bytes, std::memory_order_relaxed);
+        live_mask_bytes = 0;
         // The weights stay in the shared cache (within its budget) for the next connection.
         groups.clear();
         shared->trim();
@@ -1128,10 +1210,89 @@ struct packed_worker_state {
         return true;
     }
 
-    // Called under `mu`.
+    // Bytes of the packed mask of (session, group): what stream_pack_packed allocates for it.
+    static size_t mask_bytes(const packed_session_entry & s, const packed_group_entry & gr) {
+        const uint64_t n = (uint64_t) s.params.n;
+        const uint64_t entries = (uint64_t) s.packed_rows * (uint64_t) gr.w->qweight.n;
+        return (size_t) (((entries + n - 1) / n) * n * sizeof(uint64_t));
+    }
+
+    // The mask budgets, called under `mu`. A reservation is taken against this connection's budget and the
+    // process-wide one together, or not at all.
+    bool fits_locked(uint64_t need) const {
+        return need <= mask_budget && live_mask_bytes <= mask_budget - need &&
+               shared->live_mask_bytes.load(std::memory_order_relaxed) + need <= shared->mask_budget;
+    }
+    bool reserve_bytes_locked(uint64_t need) {
+        if (need > mask_budget || live_mask_bytes > mask_budget - need) return false;
+        uint64_t cur = shared->live_mask_bytes.load(std::memory_order_relaxed);
+        do {
+            if (need > shared->mask_budget || cur > shared->mask_budget - need) return false;
+        } while (!shared->live_mask_bytes.compare_exchange_weak(cur, cur + need, std::memory_order_relaxed));
+        live_mask_bytes += need;
+        return true;
+    }
+    void release_bytes_locked(uint64_t n) {
+        live_mask_bytes -= n;
+        shared->live_mask_bytes.fetch_sub(n, std::memory_order_relaxed);
+    }
+    bool reserve_mask_locked(packed_mask_state & ms, size_t need) {
+        if (ms.held_bytes != 0) return true;
+        if (!reserve_bytes_locked(need)) return false;
+        ms.held_bytes = need;
+        return true;
+    }
+    void release_mask_locked(packed_mask_state & ms) {
+        if (ms.held_bytes != 0) release_bytes_locked(ms.held_bytes);
+        ms.held_bytes = 0;
+        ms.m.clear();
+        ms.m.shrink_to_fit();
+    }
+    // Drop one packed mask no query has touched, to make room: from the least recently used other session first,
+    // then from `keep_s` itself (never its mask of `keep_gid`). It is packed again when it is wanted.
+    bool evict_one_idle_mask_locked(const packed_session_entry * keep_s, uint64_t keep_gid) {
+        for (int pass = 0; pass < 2; ++pass) {
+            for (auto & sp : sessions) {
+                const bool is_keep = sp.get() == keep_s;
+                if (is_keep != (pass == 1)) continue;
+                for (auto it = sp->masks.rbegin(); it != sp->masks.rend(); ++it) {
+                    packed_mask_state & ms = it->second;
+                    if (is_keep && it->first == keep_gid) continue;
+                    if (!ms.done || ms.consumed || ms.consumed_count != 0 || ms.held_bytes == 0) continue;
+                    release_mask_locked(ms);
+                    ms.done = false;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Called under `mu` when a session leaves `sessions`.
+    void retire_session_locked(packed_session_entry & s) {
+        for (auto & kv : s.masks) release_mask_locked(kv.second);
+        if (s.held_bytes != 0) release_bytes_locked(s.held_bytes);
+        s.held_bytes = 0;
+        s.evicted = true;
+    }
+
+    void set_prestage_metered() {
+        std::lock_guard<std::mutex> lk(mu);
+        prestage_metered = true;
+    }
+    // `queries` packed queries were admitted by the barrier gate and served.
+    void grant_prestage_credit(uint64_t queries) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            const uint64_t add = queries * (uint64_t) std::max(0, opt.prestage_credit_per_query);
+            prestage_credit = std::min<uint64_t>(PRESTAGE_CREDIT_MAX, prestage_credit + add);
+        }
+        cv.notify_all();
+    }
+
+    // Called under `mu`. `out_background` tells a mask no query is waiting for from the one a query wants.
     bool next_pack_locked(std::shared_ptr<packed_session_entry> & out_s,
                           std::shared_ptr<packed_group_entry> & out_gr,
-                          size_t & out_bc) {
+                          size_t & out_bc, bool & out_background) {
         if (want_s) {
             const auto git = groups.find(want_g);
             if (git != groups.end()) {
@@ -1141,23 +1302,25 @@ struct packed_worker_state {
                     out_s = want_s;
                     out_gr = git->second;
                     out_bc = bc;
+                    out_background = false;
                     return true;
                 }
             }
         }
-        if (!opt.prestage) return false;
+        if (!opt.prestage || (prestage_metered && prestage_credit == 0)) return false;
         for (auto & s : sessions) {
             for (uint64_t gid : order) {
                 const auto git = groups.find(gid);
                 if (git == groups.end()) continue;
                 auto & ms = s->masks[gid];
                 size_t bc = 0;
-                if (!ms.done && !ms.consumed && eligible_for(*s, *git->second, bc)) {
-                    out_s = s;
-                    out_gr = git->second;
-                    out_bc = bc;
-                    return true;
-                }
+                if (ms.done || ms.consumed || !eligible_for(*s, *git->second, bc)) continue;
+                if (ms.held_bytes == 0 && !fits_locked(mask_bytes(*s, *git->second))) continue;
+                out_s = s;
+                out_gr = git->second;
+                out_bc = bc;
+                out_background = true;
+                return true;
             }
         }
         return false;
@@ -1169,8 +1332,20 @@ struct packed_worker_state {
             std::shared_ptr<packed_session_entry> s;
             std::shared_ptr<packed_group_entry> gr;
             size_t bc = 0;
-            cv.wait(lk, [&] { return stop || next_pack_locked(s, gr, bc); });
+            bool background = false;
+            cv.wait(lk, [&] { return stop || next_pack_locked(s, gr, bc, background); });
             if (stop) return;
+            // A query reserved the room for the mask it wants; a background mask takes its room here, and waits
+            // when another connection took it first.
+            if (!reserve_mask_locked(s->masks[gr->gid], mask_bytes(*s, *gr))) {
+                if (!background) {
+                    want_s.reset(); // the waiting query sees its mask was not packed and refuses
+                    done_cv.notify_all();
+                }
+                cv.wait_for(lk, std::chrono::milliseconds(200));
+                continue;
+            }
+            if (background && prestage_metered && prestage_credit > 0) --prestage_credit;
             stream_block_engine * eng = nullptr;
 #ifdef DPW_HAVE_GPU
             eng = pack_gpu;
@@ -1226,10 +1401,20 @@ struct packed_worker_state {
 
             lk.lock();
             packed_mask_state & mask = s->masks[gr->gid];
-            if (!mask.consumed) {
+            if (s->evicted || mask.consumed) {
+                release_mask_locked(mask);
+            } else {
                 mask.block_cols = bc;
                 mask.out_blocks = jobs[0].out.size() / (size_t) s->params.n;
                 mask.m = std::move(jobs[0].out);
+                const size_t actual = mask.m.size() * sizeof(uint64_t);
+                if (actual != mask.held_bytes) {
+                    // keep the books on what is really held
+                    release_bytes_locked(mask.held_bytes);
+                    live_mask_bytes += actual;
+                    shared->live_mask_bytes.fetch_add(actual, std::memory_order_relaxed);
+                    mask.held_bytes = actual;
+                }
                 mask.ms = ms;
                 mask.done = true;
             }
@@ -1256,7 +1441,7 @@ struct packed_worker_state {
         gr->name = md.name;
         gr->group_manifest_root = compute_group_manifest_root(d);
         std::lock_guard<std::mutex> lk(mu);
-        if (!groups.count(gr->gid)) {
+        if (!groups.count(gr->gid) && groups.size() < (size_t) opt.max_packed_groups) {
             groups.emplace(gr->gid, std::move(gr));
             order.push_back(d.id);
             cv.notify_all();
@@ -1290,6 +1475,9 @@ struct packed_worker_state {
         {
             std::lock_guard<std::mutex> lk(mu);
             if (groups.count(gid)) return "packed group id already registered";
+            if (groups.size() >= (size_t) opt.max_packed_groups) {
+                return "packed group limit of " + std::to_string(opt.max_packed_groups) + " per connection reached";
+            }
         }
         std::string qerr;
         auto w = weight_for(name, k, n, scale_mode, scale_bits, false, qerr);
@@ -1311,6 +1499,9 @@ struct packed_worker_state {
         {
             std::lock_guard<std::mutex> lk(mu);
             if (groups.count(gid)) return "packed group id already registered";
+            if (groups.size() >= (size_t) opt.max_packed_groups) {
+                return "packed group limit of " + std::to_string(opt.max_packed_groups) + " per connection reached";
+            }
             groups.emplace(gid, std::move(gr));
             order.push_back(gid);
         }
@@ -1364,6 +1555,15 @@ struct packed_worker_state {
             for (const auto & ex : sessions) {
                 if (ex->sid == sid) return "duplicate packed session id";
             }
+            // The KSK is held against the mask budgets. Masks no query has touched give way to it; a connection
+            // whose budget is all in use stages nothing more.
+            const uint64_t ksk_bytes = (uint64_t) s->ksk.size() * sizeof(uint64_t);
+            while (!reserve_bytes_locked(ksk_bytes)) {
+                if (!evict_one_idle_mask_locked(nullptr, 0)) {
+                    return "packed session RAM budget reached on this worker; finish the staged sessions before staging another";
+                }
+            }
+            s->held_bytes = (size_t) ksk_bytes;
             for (uint64_t gid : order) {
                 const auto git = groups.find(gid);
                 size_t bc = 0;
@@ -1372,7 +1572,10 @@ struct packed_worker_state {
                 }
             }
             sessions.push_back(std::move(s));
-            while (sessions.size() > MAX_TRACKED_SESSIONS) sessions.pop_front();
+            while (sessions.size() > MAX_TRACKED_SESSIONS) {
+                retire_session_locked(*sessions.front());
+                sessions.pop_front();
+            }
             if (!packer.joinable()) packer = std::thread([this] { pack_loop(); });
         }
         cv.notify_all();
@@ -1387,7 +1590,7 @@ struct packed_worker_state {
                                        const parsed_qauth & pipelined_qauth, const std::string & pipelined_qauth_err,
                                        const worker_identity & id, y_ring_buffer & y_ring,
                                        std::atomic<uint64_t> & seq_counter, uint64_t model_id,
-                                       bool compact_receipts, wire_out & out) {
+                                       bool compact_receipts, const query_charge & charge, wire_out & out) {
         const digest query_sha256 = sha256_bytes(raw_payload.data(), raw_payload.size());
         wire_in in(raw_payload);
         const uint64_t sid = in.u64();
@@ -1501,6 +1704,8 @@ struct packed_worker_state {
             if (s->ksk_root != qauth.ksk_root) {
                 return "QAUTH packed ksk_root mismatch";
             }
+            const std::string fee_err = charge.check(qauth.fee);
+            if (!fee_err.empty()) return fee_err;
         }
 
         uint64_t issued_slot = qauth.min_slot;
@@ -1511,6 +1716,15 @@ struct packed_worker_state {
 
         {
             std::lock_guard<std::mutex> lk(mu);
+            packed_mask_state & ms = s->masks[gid];
+            if (!ms.done && ms.held_bytes == 0) {
+                const size_t need = mask_bytes(*s, *gr);
+                while (!reserve_mask_locked(ms, need)) {
+                    if (!evict_one_idle_mask_locked(s.get(), gid)) {
+                        return "packed mask RAM budget exhausted on this worker; finish the staged sessions and retry";
+                    }
+                }
+            }
             want_s = s;
             want_g = gid;
             if (!packer.joinable()) packer = std::thread([this] { pack_loop(); });
@@ -1550,9 +1764,10 @@ struct packed_worker_state {
         double pack_ms = 0.0;
         {
             std::unique_lock<std::mutex> lk(mu);
-            done_cv.wait(lk, [&] { return stop || s->masks[gid].done; });
+            done_cv.wait(lk, [&] { return stop || s->masks[gid].done || want_s != s; });
             if (stop) return "worker shutting down";
             packed_mask_state & ms = s->masks[gid];
+            if (!ms.done) return "packed mask RAM budget exhausted on this worker; finish the staged sessions and retry";
             if (ms.consumed || ms.m.empty() || ms.consumed_rows.size() != s->packed_rows) {
                 want_s.reset();
                 return "packed mask row already consumed";
@@ -1577,8 +1792,7 @@ struct packed_worker_state {
             }
             if (ms.consumed_count == s->packed_rows) {
                 ms.consumed = true;
-                ms.m.clear();
-                ms.m.shrink_to_fit();
+                release_mask_locked(ms);
             }
             want_s.reset();
         }
@@ -1658,6 +1872,7 @@ struct packed_worker_state {
 
 struct client_conn {
     int fd = -1;
+    uint64_t conn_id = 0;   // unique per accepted connection, never reused: what a Tab's barrier credit is held by
     uint64_t y_session = 0; // this connection's session in the shared Y ring
     bool tab_attached = false; // registered an attested (or operator-pinned) Tab on this connection
     tab_verifier_key tab{};    // the Tab registered last: packed query barriers on this connection are charged to it
@@ -1915,27 +2130,33 @@ std::string serve_packed_multi(client_conn & c, const bytes & payload, const wor
     for (uint32_t t = 0; t < n_ticks; ++t) {
         uint32_t delta = 0;
         std::string err;
-        if (!tab_store.verify_wire_tick(p + ticks_off + (size_t) t * TAB_TICK_WIRE_BYTES_CONST, TAB_TICK_WIRE_BYTES_CONST,
-                                        delta, highest_tick, accrued, err)) {
+        if (!tab_store.verify_wire_tick(c.conn_id, p + ticks_off + (size_t) t * TAB_TICK_WIRE_BYTES_CONST,
+                                        TAB_TICK_WIRE_BYTES_CONST, delta, highest_tick, accrued, err)) {
             return "piggybacked tick refused: " + err;
         }
         delta_total += delta;
     }
 
     if (c.tab_attached) {
-        const std::string gerr = tab_store.admit_barrier(c.tab, barrier_fee, m);
+        const std::string gerr = tab_store.admit_barrier(c.tab, c.conn_id, barrier_fee, m);
         if (!gerr.empty()) return gerr;
     }
+    query_charge charge;
+    charge.billed = c.tab_attached;
+    charge.exact = barrier_fee % m == 0;
+    charge.fee = barrier_fee / m;
     std::vector<wire_out> outs(m);
     for (uint32_t i = 0; i < m; ++i) {
         const bytes sub(p + subs[i].first, p + subs[i].first + subs[i].second);
         const std::string err = c.packed_state->do_stream_packed_query(sub, false, parsed_qauth{}, std::string(), id, y_ring,
-                                                                       seq_counter, model_id, c.compact_receipts, outs[i]);
+                                                                       seq_counter, model_id, c.compact_receipts, charge,
+                                                                       outs[i]);
         if (!err.empty()) {
             if (c.tab_attached) tab_store.refund_barrier(c.tab, barrier_fee);
             return "MSG_QUERY_PACKED_MULTI query " + std::to_string(i) + ": " + err;
         }
     }
+    if (c.tab_attached) c.packed_state->grant_prestage_credit(m);
     o.u8((uint8_t) n_ticks);
     o.u8((uint8_t) m);
     o.u8(0);
@@ -2020,9 +2241,12 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
         }
         c.tab_attached = true;
         c.tab = tab_verifier_key{terms.tab_id, terms.allowance_id};
+        if (c.packed_state) c.packed_state->set_prestage_metered();
+        const bool holds_credit = tab_store.attach(c.tab, c.conn_id);
         wire_out o;
         o.u32(resolved_step);
         o.u32(highest_tick);
+        if (!holds_credit) o.u8(TAB_REG_FLAG_CLAIM_REQUIRED);
         rt = MSG_OK;
         reply = std::move(o.b);
         return true;
@@ -2032,7 +2256,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
         uint32_t delta = 0, highest_tick = 0;
         uint64_t accrued = 0;
         std::string err;
-        if (!tab_store.verify_wire_tick(payload.data(), payload.size(), delta, highest_tick, accrued, err)) {
+        if (!tab_store.verify_wire_tick(c.conn_id, payload.data(), payload.size(), delta, highest_tick, accrued, err)) {
             write_error_reply(err, rt, reply);
             return true;
         }
@@ -2087,11 +2311,15 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
                 c.pending_qauth_err.clear();
                 // a single query is a barrier of one, charged the worker's per-query price
                 const uint64_t fee = c.tab_attached ? tab_store.single_query_fee(c.tab) : 0;
-                if (c.tab_attached) err = tab_store.admit_barrier(c.tab, fee, 1);
+                if (c.tab_attached) err = tab_store.admit_barrier(c.tab, c.conn_id, fee, 1);
                 if (err.empty()) {
+                    query_charge charge;
+                    charge.billed = c.tab_attached;
+                    charge.fee = fee;
                     err = c.packed_state->do_stream_packed_query(payload, has_pipe, pipe_qa, pipe_err, id, y_ring,
-                                                                 seq_counter, model_id, c.compact_receipts, o);
+                                                                 seq_counter, model_id, c.compact_receipts, charge, o);
                     if (!err.empty() && c.tab_attached) tab_store.refund_barrier(c.tab, fee);
+                    if (err.empty() && c.tab_attached) c.packed_state->grant_prestage_credit(1);
                 }
             }
         } catch (const std::exception & e) {
@@ -2253,7 +2481,8 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
                     "       [--tab-verifier tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]] [--tab-attestor-pubkey hex114]\n"
                     "       [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
                     "       [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]\n"
-                    "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop] [--min-query-fee n]\n");
+                    "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop] [--min-query-fee n]\n"
+                    "       [--max-packed-groups n] [--packed-mask-mb n] [--packed-mask-total-mb n] [--prestage-credit-per-query n]\n");
     exit(2);
 }
 
@@ -2307,6 +2536,14 @@ int main(int argc, char ** argv) {
             if (!parse_int_range(value(), 0, 1 << 20, opt.weight_cache_mb)) usage();
         } else if (a == "--packed-cache-mb") {
             if (!parse_int_range(value(), 0, 1 << 20, opt.packed_cache_mb)) usage();
+        } else if (a == "--max-packed-groups") {
+            if (!parse_int_range(value(), 1, 1 << 20, opt.max_packed_groups)) usage();
+        } else if (a == "--packed-mask-mb") {
+            if (!parse_int_range(value(), 1, 1 << 20, opt.packed_mask_mb)) usage();
+        } else if (a == "--packed-mask-total-mb") {
+            if (!parse_int_range(value(), 1, 1 << 20, opt.packed_mask_total_mb)) usage();
+        } else if (a == "--prestage-credit-per-query") {
+            if (!parse_int_range(value(), 0, 65536, opt.prestage_credit_per_query)) usage();
         } else if (a == "--threads") {
             int n = 0;
             if (!parse_int_range(value(), 1, 1024, n)) usage();
@@ -2474,12 +2711,14 @@ int main(int argc, char ** argv) {
     // Registrations and sessions live as long as their connection; held_fused releases when the client closes.
     std::vector<std::unique_ptr<client_conn>> clients;
     bool served = false;
+    uint64_t next_conn_id = 1;
 
     auto close_client = [&](size_t idx, const char * reason) {
         client_conn & c = *clients[idx];
         ::close(c.fd);
         c.fd = -1;
         opt.y_ring->close_session(c.y_session);
+        tab_store.drop_connection(c.conn_id);
         fprintf(stderr, "dark-pouw worker: connection closed (%s) after %llu frames, %llu bytes in, %llu bytes out\n",
                 reason, (unsigned long long) c.frames, (unsigned long long) c.in_bytes, (unsigned long long) c.out_bytes);
         clients.erase(clients.begin() + (ptrdiff_t) idx);
@@ -2601,6 +2840,7 @@ int main(int argc, char ** argv) {
                 }
                 auto cc = std::make_unique<client_conn>();
                 cc->fd = fd;
+                cc->conn_id = next_conn_id++;
                 cc->accepted_at = steady_clock_t::now();
                 cc->y_session = opt.y_ring->open_session();
                 miner_options conn_opt = opt;
@@ -2613,6 +2853,8 @@ int main(int argc, char ** argv) {
                     },
                     conn_opt);
                 cc->packed_state = std::make_unique<packed_worker_state>(g, &mf, &raw_cc->held_fused, conn_opt, &packed_shared);
+                // With attestors pinned every connection answers to a Tab before it gets work.
+                if (tab_store.enforcing()) cc->packed_state->set_prestage_metered();
                 served = true;
                 clients.push_back(std::move(cc));
             }

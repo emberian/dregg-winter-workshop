@@ -83,6 +83,17 @@ struct stream_gpu::f_cache_state {
     size_t budget_bytes = (size_t) 8192 << 20; // default 8192 MiB (DPW_FHAT_CACHE_MB)
     uint64_t clock = 0;
 
+    // Store `ent` under `k`. An entry already there leaves the byte count with it.
+    void put(const key & k, entry && ent) {
+        const auto it = entries.find(k);
+        if (it != entries.end()) {
+            total_bytes -= it->second.bytes;
+            entries.erase(it);
+        }
+        total_bytes += ent.bytes;
+        entries.emplace(k, std::move(ent));
+    }
+
     void sweep_expired() {
         for (auto it = entries.begin(); it != entries.end();) {
             if (it->second.owner.expired() || !it->second.valid) {
@@ -358,8 +369,7 @@ bool stream_gpu::chain_inputs_packed(int n, const std::vector<uint64_t> & a_spec
             ent.bytes = f_bytes;
             ent.last_used = ++fcache->clock;
             ent.valid = false;
-            fcache->entries[ckey] = std::move(ent);
-            fcache->total_bytes += f_bytes;
+            fcache->put(ckey, std::move(ent));
             inserted_cache = true;
             ++f_cache_misses;
             for (uint32_t c0 = 0; c0 < (uint32_t) w.n; c0 += MAX_GROUPS) {
@@ -632,8 +642,7 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
             ent.bytes = f_bytes;
             ent.last_used = ++fcache->clock;
             ent.valid = false;
-            fcache->entries[ckey] = std::move(ent);
-            fcache->total_bytes += f_bytes;
+            fcache->put(ckey, std::move(ent));
             inserted_cache = true;
             ++f_cache_misses;
             if (!emit_colspec_t(f_buf)) return false;
