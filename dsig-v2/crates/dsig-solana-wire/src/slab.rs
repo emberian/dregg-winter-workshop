@@ -104,6 +104,97 @@ pub const TAG_BF_MASK: u8 = 0x50;
 pub const TAG_BF_RD: u8 = 0x51;
 pub const TAG_BF_ROOT: u8 = 0x52;
 pub const TAG_BF_FINAL: u8 = 0x53;
+pub const TAG_ZK_MASK_SUM: u8 = 0x32;
+pub const TAG_ZK_MASK_EVAL: u8 = 0x33;
+
+// HVZK mask of the inner sumcheck (GLM audit S-1).
+//
+// The inner sumcheck over `x = (j, w, b)` proves `sum_x W(x) M(x)`. Its blind half (`b = 1`)
+// cannot hide the round that folds `b`: that round's `s(0)` sums only the data half. So the prover
+// also commits, inside `P_M`, the `2n + 1` coefficients (`n = 6 + wv_total + 1`) of
+//
+//   g(x) = a_0 * prod_l x_l + sum_i (d_i + c_i * x_i^2) * prod_{l != i} x_l,
+//
+// sends `G = sum_x g(x) = a_0 + sum_i c_i`, draws `lambda`, and runs the sumcheck on
+// `W M + lambda g`. In round `k` the mask contributes `P_k (d_k + c_k X^2) + X * (...)` with
+// `P_k = prod_{l<k} rho_l`, so the published `c0` and `c2` of every round each carry a fresh
+// uniform coefficient (`d_k`, `c_k`) that occurs in no other message. The product `prod_{l != i} x_l`
+// replaces Libra's plain sum of univariates, whose hypercube sums vanish in characteristic 2.
+// `G` is masked by `a_0`. The prover then sends `g(rho)`; it is fixed by the round chain and the
+// already public `W(rho) * seg_val`, so it adds no information. The verifier binds `g(rho)` to the
+// committed coefficients through the BaseFold opening with weight `mu * L`, `L` below.
+//
+// Coefficient `v` (`0 = a_0`, `1 + i = d_i`, `1 + n + i = c_i`) is an `Ext3`; its three `GF(2^64)`
+// limbs live at `P_M[zk_mask_offset(m) + (limb << 6 | v)]`, the bottom of the upper half, below
+// the pads. `L[limb << 6 | v] = Y^limb * mono_v(rho)`.
+
+/// Mask coefficient slots: three limbs of up to `64` coefficients.
+pub const ZK_MASK_MAX_COEFFS: usize = 64;
+pub const ZK_MASK_SLOTS: usize = 3 * ZK_MASK_MAX_COEFFS;
+const MAX_INNER_VARS: usize = 6 + MAX_WORD_VARS_TOTAL + 1;
+
+const _: () = assert!(2 * MAX_INNER_VARS + 1 <= ZK_MASK_MAX_COEFFS);
+
+/// Number of mask coefficients for an inner sumcheck of `inner_vars` variables.
+#[inline(always)]
+pub const fn zk_mask_coeff_count(inner_vars: usize) -> usize {
+    2 * inner_vars + 1
+}
+
+/// First `P_M` slot of the mask block: the bottom of the upper half of the `m`-variable code.
+#[inline(always)]
+pub const fn zk_mask_offset(code_word_vars: usize) -> usize {
+    1usize << (code_word_vars - 1)
+}
+
+/// `Ext3` basis element `Y^limb` (`limb < 3`): `Ext3([l0, l1, l2]) = sum_t from_gf64(l_t) * Y^t`.
+#[inline(always)]
+pub const fn zk_mask_limb_basis(limb: usize) -> Ext3 {
+    let mut v = [0u64; 3];
+    v[limb] = 1;
+    Ext3(v)
+}
+
+/// `mono[v]` such that `g(rho) = sum_v coeff_v * mono[v]`; entries past `2n + 1` are zero.
+pub fn zk_mask_monomials(rho: &[Ext3], mono: &mut [Ext3; ZK_MASK_MAX_COEFFS]) {
+    let n = rho.len();
+    let mut suffix = [Ext3::ZERO; MAX_INNER_VARS];
+    let mut acc = Ext3::ONE;
+    for i in (0..n).rev() {
+        suffix[i] = acc;
+        acc *= rho[i];
+    }
+    let total = acc;
+    *mono = [Ext3::ZERO; ZK_MASK_MAX_COEFFS];
+    mono[0] = total;
+    let mut prefix = Ext3::ONE;
+    for i in 0..n {
+        mono[1 + i] = prefix * suffix[i];
+        mono[1 + n + i] = rho[i] * total;
+        prefix *= rho[i];
+    }
+}
+
+/// `sum_{s < 256} L[s] * eq(r8, s)`: the mask weight's multilinear extension in the low eight
+/// variables of its block.
+pub fn zk_mask_weight_mle(rho: &[Ext3], r8: &[Ext3]) -> Ext3 {
+    let mut v = [Ext3::ZERO; ZK_MASK_MAX_COEFFS];
+    zk_mask_monomials(rho, &mut v);
+    let mut len = ZK_MASK_MAX_COEFFS;
+    for &r in &r8[..6] {
+        len /= 2;
+        for i in 0..len {
+            let (a, b) = (v[2 * i], v[2 * i + 1]);
+            v[i] = a ^ (r * (a ^ b));
+        }
+    }
+    let (r6, r7) = (r8[6], r8[7]);
+    let e0 = (Ext3::ONE ^ r6) * (Ext3::ONE ^ r7);
+    let e1 = r6 * (Ext3::ONE ^ r7);
+    let e2 = (Ext3::ONE ^ r6) * r7;
+    let limbs = e0 ^ (e1 * zk_mask_limb_basis(1)) ^ (e2 * zk_mask_limb_basis(2));
+    limbs * v[0]
+}
 
 #[inline(always)]
 fn rd_u16(b: &[u8], off: usize) -> u16 {
@@ -229,13 +320,18 @@ const ST_CONST_ACC: usize = 2272; // -> 2296
 const ST_SLIR_ACC: usize = 2296; // -> 2320
 const ST_SLIR_BLK: usize = 2320;
 const ST_SLIR_PHASE: usize = 2324;
-const ST_SLIR_FLAG: usize = 2328; // -> 2332 <= 2432
+const ST_SLIR_FLAG: usize = 2328; // -> 2332
+/// HVZK inner-sumcheck mask: `lambda`, `mu` and the claimed `g(rho)`.
+const ST_ZK_LAMBDA: usize = 2336;
+const ST_ZK_MU: usize = 2360;
+const ST_ZK_G_EVAL: usize = 2384; // -> 2408 <= 2432
 
 const _: () = {
     assert!(ST_R_B == ST_R_I + MAX_ROW_VARS * EXT3_BYTES);
     assert!(ST_TAU_J_PUB == ST_RHO_W + MAX_WORD_VARS_TOTAL * EXT3_BYTES);
     assert!(ST_CONST_ACC + EXT3_BYTES <= ST_SLIR_ACC);
-    assert!(ST_SLIR_FLAG + 4 <= STAGE_STATE_BYTES);
+    assert!(ST_SLIR_FLAG + 4 <= ST_ZK_LAMBDA);
+    assert!(ST_ZK_G_EVAL + EXT3_BYTES <= STAGE_STATE_BYTES);
 };
 
 /// Fixed offsets inside `StageBuffer[STAGE_SCRATCH_OFF..STAGE_PAYLOAD_OFF]` (`28,672 B`).
@@ -1379,6 +1475,12 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
         inner_claim ^= (beta_sv * shout_v_read) ^ (beta_sa * shout_addr_target);
     }
 
+    // HVZK mask: the committed mask's hypercube sum `G`, then `lambda`.
+    let mask_sum = read_proof_ext3(proof, &mut cur)?;
+    t.absorb_ext3(h, TAG_ZK_MASK_SUM, &[mask_sum]);
+    let zk_lambda = t.challenge_nonzero_ext3(h);
+    inner_claim ^= zk_lambda * mask_sum;
+
     let inner_vars = 6 + wv_total + 1;
     let mut rho = [Ext3::ZERO; 6 + MAX_WORD_VARS_TOTAL + 1];
     for slot in rho.iter_mut().take(inner_vars) {
@@ -1391,6 +1493,8 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
     }
     let seg_val = read_proof_ext3(proof, &mut cur)?;
     t.absorb_ext3(h, TAG_SEG_VAL, &[seg_val]);
+    let mask_eval = read_proof_ext3(proof, &mut cur)?;
+    t.absorb_ext3(h, TAG_ZK_MASK_EVAL, &[mask_eval]);
     let rho_b = rho[6 + wv_total];
     if rho_b.is_zero() || rho_b == Ext3::ONE {
         return Err(ERR_INNER_SUMCHECK);
@@ -1415,6 +1519,8 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
     wr_ext3(state_buf, ST_INNER_CLAIM, inner_claim);
     wr_ext3(state_buf, ST_W_DATA_ACC, Ext3::ZERO);
     wr_ext3(state_buf, ST_RHO_B, rho_b);
+    wr_ext3(state_buf, ST_ZK_LAMBDA, zk_lambda);
+    wr_ext3(state_buf, ST_ZK_G_EVAL, mask_eval);
     for k in 0..6 {
         wr_ext3(state_buf, ST_RHO_J + k * EXT3_BYTES, rho[k]);
         wr_ext3(state_buf, ST_TAU_J_PUB + k * EXT3_BYTES, tau_j_pub[k]);
@@ -1699,7 +1805,8 @@ fn crank_wprg_weights(
 
 /// `STEP_SLIR_CONST`: add block `ST_SLIR_BLK`'s constant sum
 /// `sum_{r < count, t} eq(r_i, row_base | r << tpl_vars | t) * (c_A + gamma c_B + gamma^2 c_C)(r, t)`
-/// to the word target. Sub-phase `0` scans [`SLIR_TPL_ROWS_PER_STEP`] template rows per step,
+/// to the word target. Sub-phase `0` scans up to [`SLIR_TPL_ROWS_PER_STEP`] template rows and
+/// [`crate::slbc::SLIR_STEP_WORK`] work units per step,
 /// summing the static constants and folding every `Index`-ref term into 64 per-bit weights (kept
 /// in the free `SCR_EQ_RHO_J` slot); sub-phase `1` runs the instance-index carry automaton.
 #[inline(never)]
@@ -1724,7 +1831,7 @@ fn crank_slir_const(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Resu
         } else {
             (rd_ext3(state_buf, ST_SLIR_ACC), rd_u32(state_buf, ST_SLIR_FLAG))
         };
-        let end = (t_cur + SLIR_TPL_ROWS_PER_STEP).min(blk.n_rows);
+        let end = blk.row_run_end(t_cur, SLIR_TPL_ROWS_PER_STEP, 0);
         for t in t_cur..end {
             let et = eq_at_index(&r_i[..tv], t);
             let coeffs = [et, et * gamma, et * g2];
@@ -1821,7 +1928,7 @@ fn crank_slir_weights(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Re
             rho_j[k] = rd_ext3(state_buf, ST_RHO_J + k * EXT3_BYTES);
         }
         let mut cache = SmallShiftCache::new();
-        let end = (t_cur + SLIR_TPL_ROWS_PER_STEP).min(blk.n_rows);
+        let end = blk.row_run_end(t_cur, SLIR_TPL_ROWS_PER_STEP, 1);
         for t in t_cur..end {
             let et = eq_at_index(&r_i[..tv], t);
             let coeffs = [et, et * gamma, et * g2];
@@ -2090,7 +2197,8 @@ fn crank_inner_final(
     let w_pub = beta_pub * eq_eval(&tau_j_pub, &rho_j) * pub_w_acc;
 
     let w_total = ((Ext3::ONE ^ rho_b) * (w_data_total ^ w_shout ^ w_pub)) ^ (rho_b * w_blind);
-    if inner_claim != w_total * seg_val {
+    let mask_term = rd_ext3(state_buf, ST_ZK_LAMBDA) * rd_ext3(state_buf, ST_ZK_G_EVAL);
+    if inner_claim != (w_total * seg_val) ^ mask_term {
         return Err(ERR_INNER_SUMCHECK);
     }
 
@@ -2125,12 +2233,16 @@ fn crank_ring_switch<H: Keccak256Oracle>(
     }
     t.absorb(h, TAG_RS_S, &proof[s_start..cur]);
     let alpha_rs = t.challenge_nonzero_ext3(h);
+    // Batches the mask's `g(rho)` claim into the same BaseFold opening.
+    let zk_mu = t.challenge_nonzero_ext3(h);
 
     // ALL 64 Frobenius steps in ONE fast `d = 4` Frobenius-2^16/2^32 pass (~400k CU!).
-    let target_rs = ring_switch_lhs_d4_in_scratch(scratch, alpha_rs);
+    let target_rs = ring_switch_lhs_d4_in_scratch(scratch, alpha_rs)
+        ^ (zk_mu * rd_ext3(state_buf, ST_ZK_G_EVAL));
 
     state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].copy_from_slice(&t.to_bytes());
     wr_ext3(state_buf, ST_ALPHA_RS, alpha_rs);
+    wr_ext3(state_buf, ST_ZK_MU, zk_mu);
     wr_ext3(state_buf, ST_W_DATA_ACC, target_rs);
     wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
     header[STAGE_CRANK_STEP] = STEP_BF_SUMCHECK;
@@ -2156,6 +2268,9 @@ fn crank_bf_sumcheck<H: Keccak256Oracle>(
     let alpha_rs = rd_ext3(state_buf, ST_ALPHA_RS);
     let target_rs = rd_ext3(state_buf, ST_W_DATA_ACC);
     let rho_b = rd_ext3(state_buf, ST_RHO_B);
+    // `M` occupies the first `2^(wv_total + 1)` slots of the lower half; any `P_M` variable between
+    // `rho_b` and the top one (`word_vars = 8` commits at `m = 11`) is pinned to `0`.
+    let z_len = params.code_word_vars - 1;
     let mut z_hi = [Ext3::ZERO; MAX_WORD_VARS_TOTAL + 1];
     for k in 0..wv_total {
         z_hi[k] = rd_ext3(state_buf, ST_RHO_W + k * EXT3_BYTES);
@@ -2204,13 +2319,12 @@ fn crank_bf_sumcheck<H: Keccak256Oracle>(
     t.absorb(h, TAG_BF_FINAL, &proof[fc_start..cur]);
 
     let mut w_final = [Ext3::ZERO; MAX_FINAL_COEFFS];
-    let mut z0 = [Ext3::ZERO; MAX_WORD_VARS_TOTAL + 1];
-    z0[..wv_total + 1].copy_from_slice(&z_hi[..wv_total + 1]);
+    let mut z0 = z_hi;
     // Compute Frobenius quadrants `q = 0 (0..16)` and `q = 2 (32..48)` via 15 squarings + `frob32`!
     let a16 = ring_switch_w_final_paired_16(
         alpha_rs,
         &r_fold[..total_folds],
-        &mut z0[..wv_total + 1],
+        &mut z0[..z_len],
         params.final_vars,
         &mut w_final,
         None,
@@ -2228,7 +2342,7 @@ fn crank_bf_sumcheck<H: Keccak256Oracle>(
         wr_ext3(scratch, SCR_FINAL_TMP + i * EXT3_BYTES, w_final[i]);
     }
     // Store `z_hi^(2^16)` for `STEP_BF_WFINAL` (`q = 1 (16..32)` and `q = 3 (48..64)`).
-    for k in 0..wv_total + 1 {
+    for k in 0..z_len {
         wr_ext3(scratch, SCR_S_WORK + k * EXT3_BYTES, z_hi[k].frob16());
     }
     wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
@@ -2363,8 +2477,9 @@ fn crank_bf_wfinal_and_pow<H: Keccak256Oracle>(
         w_final[i] = rd_ext3(scratch, SCR_FINAL_TMP + i * EXT3_BYTES);
         final_hyp[i] = rd_ext3(scratch, SCR_FINAL_COEFFS + i * EXT3_BYTES);
     }
+    let z_len = params.code_word_vars - 1;
     let mut z1 = [Ext3::ZERO; MAX_WORD_VARS_TOTAL + 1];
-    for k in 0..wv_total + 1 {
+    for k in 0..z_len {
         z1[k] = rd_ext3(scratch, SCR_S_WORK + k * EXT3_BYTES);
     }
 
@@ -2372,11 +2487,30 @@ fn crank_bf_wfinal_and_pow<H: Keccak256Oracle>(
     ring_switch_w_final_paired_16(
         alpha_rs,
         &r_fold[..total_folds],
-        &mut z1[..wv_total + 1],
+        &mut z1[..z_len],
         params.final_vars,
         &mut w_final,
         Some(a16),
     );
+
+    // HVZK mask weight `mu * L`: its block starts at the top variable of `P_M` and spans the low
+    // eight, all of them folded (`total_folds >= 9`), so it lands in the one final slot `2^(fv-1)`.
+    {
+        let inner_vars = 6 + wv_total + 1;
+        let mut rho = [Ext3::ZERO; MAX_INNER_VARS];
+        for k in 0..6 {
+            rho[k] = rd_ext3(state_buf, ST_RHO_J + k * EXT3_BYTES);
+        }
+        for k in 0..wv_total {
+            rho[6 + k] = rd_ext3(state_buf, ST_RHO_W + k * EXT3_BYTES);
+        }
+        rho[6 + wv_total] = rd_ext3(state_buf, ST_RHO_B);
+        let mut tail = rd_ext3(state_buf, ST_ZK_MU);
+        for &r in &r_fold[8..total_folds] {
+            tail *= Ext3::ONE ^ r;
+        }
+        w_final[n_final / 2] ^= tail * zk_mask_weight_mle(&rho[..inner_vars], &r_fold[..8]);
+    }
     xor_transform_ext3(&mut final_hyp[..n_final]);
     let mut dot_val = Ext3::ZERO;
     for i in 0..n_final {

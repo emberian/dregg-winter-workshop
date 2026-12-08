@@ -27,6 +27,7 @@ use litesvm::{
     types::{FailedTransactionMetadata, TransactionMetadata, TransactionResult},
 };
 use sha2::{Digest as _, Sha256};
+use solana_account::Account;
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::{AccountMeta, Instruction};
@@ -49,6 +50,19 @@ fn rw(key: Address) -> AccountMeta {
 
 fn ro(key: Address) -> AccountMeta {
     AccountMeta::new_readonly(key, false)
+}
+
+fn prefund_one_lamport(svm: &mut LiteSVM, address: Address) {
+    svm.set_account(
+        address,
+        Account {
+            lamports: 1,
+            data: Vec::new(),
+            owner: SYSTEM,
+            ..Account::default()
+        },
+    )
+    .unwrap();
 }
 
 fn custom(e: FailedTransactionMetadata, code: u32) {
@@ -691,7 +705,7 @@ fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
         &PROGRAM,
     )
     .0;
-    h.svm.airdrop(&vk_pda, 1).unwrap();
+    prefund_one_lamport(&mut h.svm, vk_pda);
     assert_eq!(h.svm.get_balance(&vk_pda), Some(1));
     let (created_vk, _, _) = h.upload_vk(vk_salt, &vk_payload);
     assert_eq!(created_vk, vk_pda);
@@ -709,7 +723,7 @@ fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
     assert_ne!(mmr_pda, legacy_address);
     assert_ne!(mmr_pda, unowned_address);
     assert_ne!(mmr_pda, other_vk_address);
-    h.svm.airdrop(&mmr_pda, 1).unwrap();
+    prefund_one_lamport(&mut h.svm, mmr_pda);
     assert_eq!(h.svm.get_balance(&mmr_pda), Some(1));
     let (created_mmr, init_mmr) = h.init_mmr(namespace, vk_digest);
     assert_eq!(created_mmr, mmr_pda);
@@ -724,7 +738,7 @@ fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
         &PROGRAM,
     )
     .0;
-    h.svm.airdrop(&stage_pda, 1).unwrap();
+    prefund_one_lamport(&mut h.svm, stage_pda);
     assert_eq!(h.svm.get_balance(&stage_pda), Some(1));
     let (created_stage, _, _) = h.upload_stage_raw(
         vk_pda,
@@ -768,7 +782,7 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
     let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x1111_2222);
     let vk_view = VkView::parse(&vk_payload).unwrap();
     println!(
-        "\n=== Benchmark 1: zkLean Word + 16x256 ShoutRead (B=1, m=10, Everyday80 >=81.366940b QROM@2^40 / >=114.794772b classical@2^64) ==="
+        "\n=== Benchmark 1: zkLean Word + 16x256 ShoutRead (B=1, m=11, Everyday80 >=81.364634b QROM@2^40 / >=113.893740b classical@2^64) ==="
     );
     println!(
         "VK payload: {} B (words={}, rows={}, terms={}, shout={}x{}) | Proof: {} B ({:.2} KiB)",
@@ -832,14 +846,17 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
     let freeze_cu = h.freeze_stage(vk_pda, st_pack).unwrap().compute_units_consumed;
 
     let mut crank_cus = Vec::new();
-    // 15 substeps packed into 6 cranks (every crank strictly < 1.32M CU!).
+    // 16 substeps (`word_vars = 8` commits at m = 11 since the HVZK mask; 4 inner trees) packed
+    // into 8 cranks (every crank strictly < 1.34M CU).
     let schedule = [
         (2u8, "Crank1:Outer+ShoutT"),
         (3u8, "Crank2:ShoutGKR+PubInner+WprgWeights"),
         (3u8, "Crank3:InnerFinal+RingSwitch(d4)+BfSumcheck+Wf0"),
-        (2u8, "Crank4:BfWf1+PoW+Dom+Tree0Leaves"),
-        (2u8, "Crank5:Tree0Merkle+InnerTree1"),
-        (3u8, "Crank6:InnerTree2+InnerTree3+FinalPoly"),
+        (1u8, "Crank4:BfWf1+Mask+PoW+Dom"),
+        (2u8, "Crank5:Tree0Leaves+Tree0Merkle"),
+        (1u8, "Crank6:InnerTree1"),
+        (2u8, "Crank7:InnerTree2+InnerTree3"),
+        (2u8, "Crank8:InnerTree4+FinalPoly"),
     ];
     crank_cus.extend(h.run_packed_cranks(vk_pda, st_pack, &schedule, DEFAULT_ROW_CHUNK as u16, true));
 
@@ -947,15 +964,16 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
     let freeze_cu = h.freeze_stage(vk_pda, st_pack).unwrap().compute_units_consumed;
 
     // 15 substeps (no ShoutRead; 440 rows in two 224-row WprgWeights chunks; 4 inner trees)
-    // packed into 9 cranks.
+    // packed into 10 cranks.
     let schedule = [
         (1u8, "Crank1:Outer"),
         (1u8, "Crank2:PubInner"),
         (1u8, "Crank3:WprgWeights(rows 0..224)"),
         (2u8, "Crank4:WprgWeights(rows 224..440)+InnerFinal"),
         (2u8, "Crank5:RingSwitch(d4)+BfSumcheck+Wf0"),
-        (2u8, "Crank6:BfWf1+PoW+Dom+Tree0Leaves"),
-        (2u8, "Crank7:Tree0Merkle+InnerTree1"),
+        (1u8, "Crank6:BfWf1+Mask+PoW+Dom"),
+        (2u8, "Crank7:Tree0Leaves+Tree0Merkle"),
+        (1u8, "Crank7b:InnerTree1"),
         (2u8, "Crank8:InnerTree2+InnerTree3"),
         (2u8, "Crank9:InnerTree4+FinalPoly"),
     ];
@@ -1067,12 +1085,13 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
         &proved.proof_bytes,
     );
     let freeze_cu = h.freeze_stage(vk_pda, st_a).unwrap().compute_units_consumed;
-    // 16 substeps for B=4 (m=12, 4 inner trees) packed into 8 cranks (2.0 cranks/stmt, all <= 1.32M CU!).
+    // 16 substeps for B=4 (m=12, 4 inner trees) packed into 9 cranks (2.25 cranks/stmt, all <= 1.32M CU).
     let schedule = [
         (2u8, "Crank1:Outer(B=4)+ShoutT"),
         (2u8, "Crank2:ShoutGKR+PubInner"),
         (3u8, "Crank3:WprgWeights+InnerFinal+RingSwitch(d4)"),
-        (2u8, "Crank4:BfSumcheck(m=12)+BfWf1+PoW+Dom"),
+        (1u8, "Crank4:BfSumcheck(m=12)+Wf0"),
+        (1u8, "Crank4b:BfWf1+Mask+PoW+Dom"),
         (2u8, "Crank5:Tree0Leaves+Tree0Merkle"),
         (1u8, "Crank6:InnerTree1"),
         (1u8, "Crank7:InnerTree2"),
@@ -1106,9 +1125,11 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
         (2u8, "B1-1"),
         (3u8, "B1-2"),
         (3u8, "B1-3"),
-        (2u8, "B1-4"),
+        (1u8, "B1-4"),
         (2u8, "B1-5"),
-        (3u8, "B1-6"),
+        (1u8, "B1-6"),
+        (2u8, "B1-7"),
+        (2u8, "B1-8"),
     ];
 
     let (mmr_pda, mmr_init) = h.init_mmr([0xBB; 32], vk_digest);
@@ -1366,10 +1387,12 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
     let shout_off = outer_off + outer_bytes;
     let shout_bytes = 24 + 8 * 48 + 24 + (4 + 5 + 6) * 72 + 3 * 48;
     let inner_off = shout_off + shout_bytes;
-    let inner_bytes = (6 + wv + 1) * 48 + 24;
+    // HVZK mask sum `G`, the rounds, `seg_val`, and the mask evaluation `g(rho)`.
+    let inner_bytes = 24 + (6 + wv + 1) * 48 + 2 * 24;
     let rs_off = inner_off + inner_bytes;
     let bf_off = rs_off + 64 * 24;
-    let pow_off = bf_off + 24 + 7 * 48 + 3 * 32 + 8 * 24;
+    let bf = dsig_solana_sbf::pcs::BaseFoldParams::everyday80(wv).unwrap();
+    let pow_off = bf_off + 24 + bf.total_folds() * 48 + (bf.num_trees - 1) * 32 + (1 << bf.final_vars) * 24;
     let last_byte = proved.proof_bytes.len() - 1;
 
     for (case_idx, (name, flip_off, expect_err)) in [
