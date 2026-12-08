@@ -5,6 +5,7 @@ import Spec.Dispute58
 import Spec.CourtNoFramingReduction
 import Spec.ThresholdQuorumPhaseSim
 import Spec.StreamReinsPireGame
+import Spec.OnionHybridKemGame
 
 /-!
 # Top-Level Formal Specification (`Spec/Top.lean`)
@@ -104,6 +105,18 @@ export Spec.StreamReinsPireGame (
   uniformShift_fin2
   tooth_reused_A_e_distinguishes
   tooth_noiseless_circular_ksk_recovers_key
+)
+
+export Spec.OnionHybridKemGame (
+  protected_game_advantage
+  hybrid_kem_ind_cca_of_mlkem
+  hybrid_kem_ind_cca_of_decaf448
+  tooth_unframed_combiner_cca_malleable
+  tooth_stateless_hello_replays_session_key
+  drgblnd1_link_decorrelation
+  drgblnd1_bitwise_link_decorrelation
+  drgblnd1_real_data_vs_cover
+  tooth_unmasked_flag_cover_aad_advantage_one
 )
 
 end Spec.Top
@@ -386,5 +399,45 @@ info: 'Spec.ThresholdQuorumPhaseSim.threshold_quorum_phase_simulation_q_stream_1
 /-- info: 'Spec.StreamReinsPireGame.tooth_noiseless_circular_ksk_recovers_key' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms Spec.Top.tooth_noiseless_circular_ksk_recovers_key
+
+/-- info: 'Spec.OnionHybridKemGame.protected_game_advantage' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.protected_game_advantage
+
+/-- info: 'Spec.OnionHybridKemGame.hybrid_kem_ind_cca_of_mlkem' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.hybrid_kem_ind_cca_of_mlkem
+
+/-- info: 'Spec.OnionHybridKemGame.hybrid_kem_ind_cca_of_decaf448' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.hybrid_kem_ind_cca_of_decaf448
+
+/--
+info: 'Spec.OnionHybridKemGame.tooth_unframed_combiner_cca_malleable' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Spec.Top.tooth_unframed_combiner_cca_malleable
+
+/-- info: 'Spec.OnionHybridKemGame.tooth_stateless_hello_replays_session_key' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Spec.Top.tooth_stateless_hello_replays_session_key
+
+/-- info: 'Spec.OnionHybridKemGame.drgblnd1_link_decorrelation' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.drgblnd1_link_decorrelation
+
+/-- info: 'Spec.OnionHybridKemGame.drgblnd1_bitwise_link_decorrelation' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.drgblnd1_bitwise_link_decorrelation
+
+/-- info: 'Spec.OnionHybridKemGame.drgblnd1_real_data_vs_cover' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.drgblnd1_real_data_vs_cover
+
+/-- info: 'Spec.OnionHybridKemGame.tooth_unmasked_flag_cover_aad_advantage_one' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.tooth_unmasked_flag_cover_aad_advantage_one
 
 end AxiomAudit
