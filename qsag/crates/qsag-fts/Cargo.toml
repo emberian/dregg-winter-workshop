@@ -9,7 +9,6 @@ description = "Post-quantum compact few-time hash signatures: constant-time bije
 [features]
 test-dealer = []
 testing-ephemeral = ["qsag-core/testing-ephemeral"]
-test-params = []
 default = ["alloc"]
 alloc = ["qsag-accel/alloc"]
 std = ["qsag-core/std", "qsag-asm/std", "alloc", "qsag-accel/std"]

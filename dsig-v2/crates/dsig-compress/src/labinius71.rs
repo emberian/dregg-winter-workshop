@@ -78,7 +78,7 @@ use dsig_lattice_pcs::ring71::{
     CHAL71_MAX_TRIALS, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
     SecurityTier, add_mul_deg2_acc, ceil_log2_x8, centered_fp, digit_pow2, dot71, fp_from_signed,
     fp_from_small, mul_deg2_71, root_hermite_delta0_ring71, sample_deg2_71, sample_uniform71,
-    sis_rank_ring71_for_tier,
+    shoup_mul_exact, shoup_mul_lazy, shoup_precomp, sis_rank_ring71_for_tier, TWO_P, canon_4p,
 };
 use dsig_slab::zk::{
     Blinding, SPARSE_BLIND_WORDS, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkSlabError,
@@ -659,38 +659,6 @@ fn reduce_signed_mod_p(v: i32, p: u16) -> u16 {
 // ================================================================================================
 
 const NTT512_LEN: usize = 512;
-const TWO_P: u64 = P << 1;
-
-#[inline(always)]
-const fn shoup_precomp(w: u64) -> u64 {
-    (((w as u128) << 64) / (P as u128)) as u64
-}
-
-#[inline(always)]
-const fn shoup_mul_lazy(x: u64, w: u64, w_shoup: u64) -> u64 {
-    let q = ((x as u128 * w_shoup as u128) >> 64) as u64;
-    x.wrapping_mul(w).wrapping_sub(q.wrapping_mul(P))
-}
-
-#[inline(always)]
-const fn shoup_mul_exact(x: u64, w: u64, w_shoup: u64) -> u64 {
-    let r = shoup_mul_lazy(x, w, w_shoup);
-    if r >= P { r - P } else { r }
-}
-
-#[inline(always)]
-const fn canon_4p(mut x: u64) -> Fp {
-    if x >= TWO_P {
-        x -= TWO_P;
-    }
-    if x >= P {
-        x -= P;
-    }
-    match Fp::from_canonical(x) {
-        Some(v) => v,
-        None => unreachable!(),
-    }
-}
 
 struct Ntt512Tables {
     fwd_stages: Vec<Vec<u64>>,

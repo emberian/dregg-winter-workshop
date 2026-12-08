@@ -13,7 +13,7 @@
 
 #[cfg(feature = "bonsai")]
 pub mod bonsai_keys;
-pub mod dcbor;
+pub use dsig_field::dcbor;
 pub mod entropy;
 pub mod field;
 pub mod ggm;

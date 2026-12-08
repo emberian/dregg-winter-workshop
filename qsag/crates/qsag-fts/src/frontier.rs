@@ -51,7 +51,7 @@ pub enum FrontierFtsProfile {
     /// Full 256-bit chain-width `2,338 B` 1-use custody profile (`h=8, w=5, L=72, S=144, n=32, r=256, s=16`).
     Full256Bit,
     /// Fast small-tree 1-use profile (`h=5, w=4, L=8, S=12, n=32, r=24, s=16`, `290 B`) for rapid KATs & MPC bridges.
-    #[cfg(any(test, feature = "test-params"))]
+    #[cfg(test)]
     Fast256Test,
 }
 
@@ -91,7 +91,7 @@ impl FrontierFtsProfile {
                 counter_bits: 16,
                 max_safe_uses: 1,
             },
-            #[cfg(any(test, feature = "test-params"))]
+            #[cfg(test)]
             Self::Fast256Test => FrontierFtsParams {
                 node_bytes: 32,
                 tree_height: 5,

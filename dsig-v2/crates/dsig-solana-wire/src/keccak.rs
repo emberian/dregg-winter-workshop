@@ -240,4 +240,21 @@ mod tests {
         );
         assert_eq!(HostKeccak256.keccak256_slices(&[b"a", b"bc"]), host_keccak256(b"abc"));
     }
+
+    #[test]
+    fn keccak256_cross_checks_dsig_field_at_rate_boundaries() {
+        let mut input = [0u8; 273];
+        for (i, byte) in input.iter_mut().enumerate() {
+            *byte = (31 * i + 7) as u8;
+        }
+        for len in [0, 1, 135, 136, 137, 271, 273] {
+            assert_eq!(
+                host_keccak256(&input[..len]),
+                dsig_field::keccak::keccak256(&input[..len]),
+                "length {len}",
+            );
+        }
+        let split = HostKeccak256.keccak256_slices(&[&input[..1], &input[1..137], &input[137..]]);
+        assert_eq!(split, dsig_field::keccak::keccak256(&input));
+    }
 }

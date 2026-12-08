@@ -29,6 +29,7 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::layout::Layout;
+use crate::word_ops::{eq_inner_prefix, eq_prefix_sum};
 use crate::slab::{Claim, CoProver, CoVerifier, Bits};
 
 const LABEL: &[u8] = b"dsig-spine/wiring";
@@ -197,58 +198,6 @@ fn eq_at_index_safe(r: &[BinExt], idx: usize) -> BinExt {
         return BinExt::ZERO;
     }
     eq_at_index(r, idx)
-}
-
-/// Exact characteristic-2 prefix sum `sum_{x = 0..limit} eq(a, x)` in `O(a.len())` field muls.
-fn eq_prefix_sum(a: &[BinExt], limit: usize) -> BinExt {
-    let n = a.len();
-    if limit == 0 {
-        return BinExt::ZERO;
-    }
-    if n < usize::BITS as usize && limit == (1usize << n) {
-        return BinExt::ONE;
-    }
-    let mut prefix = BinExt::ONE;
-    let mut acc = BinExt::ZERO;
-    for k in (0..n).rev() {
-        if ((limit >> k) & 1) == 1 {
-            acc ^= prefix * (BinExt::ONE ^ a[k]);
-            prefix *= a[k];
-        } else {
-            prefix *= BinExt::ONE ^ a[k];
-        }
-    }
-    acc
-}
-
-/// Exact characteristic-2 prefix inner product `sum_{x = 0..limit} eq(a, x) * eq(b, x)` in
-/// `O(a.len())` field muls.
-fn eq_inner_prefix(a: &[BinExt], b: &[BinExt], limit: usize) -> BinExt {
-    let n = a.len();
-    debug_assert_eq!(n, b.len());
-    if limit == 0 {
-        return BinExt::ZERO;
-    }
-    let mut pref = [BinExt::ONE; 65];
-    for k in 0..n {
-        pref[k + 1] = pref[k] * (BinExt::ONE ^ a[k] ^ b[k]);
-    }
-    if n < usize::BITS as usize && limit == (1usize << n) {
-        return pref[n];
-    }
-    let mut hi_eq = BinExt::ONE;
-    let mut acc = BinExt::ZERO;
-    for k in (0..n).rev() {
-        let w0 = (BinExt::ONE ^ a[k]) * (BinExt::ONE ^ b[k]);
-        let w1 = a[k] * b[k];
-        if ((limit >> k) & 1) == 1 {
-            acc ^= hi_eq * w0 * pref[k];
-            hi_eq *= w1;
-        } else {
-            hi_eq *= w0;
-        }
-    }
-    acc
 }
 
 /// Exact carry automaton over `b in 0..width` (`1 <= width <= 2^B`, `B = r_b.len() = rho_lo.len()`,

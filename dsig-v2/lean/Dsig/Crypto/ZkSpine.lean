@@ -56,13 +56,13 @@ uniform random bits, masks and coins the two views are identically distributed.
 
 ## Discharged and remaining hypotheses
 
-* `JointSpans` — **mechanised** by `jointSpans_of_checked_regions` (`CheckedBlinding`): each
-  segment-blinded group has full joint `eq` span on its own data-half region
+* `JointSpans` — **mechanised** by `jointSpans_of_checked_regions` (`CheckedBlinding`) for the legacy
+  dense full-blinding-half model: each segment-blinded group has full joint `eq` span on its own region
   (`segment_blinding_holds` / `group_blinding_holds`), weighs no other group's region and nothing
   of the blinding half (`check_regions`), and the lanes and table-blinded claims have full joint
-  span on the blinding half (`table_blinding_holds`). The random bits are solved in three
-  block-triangular stages: segment regions `0 .. G - 1`, blinding-half lanes `1 .. U - 1`, and
-  blinding-half lane `0` (absorbing lane `0` together with all table-blinded claims).
+  span on the blinding half (`table_blinding_holds`). The current sparse-prefix Rust path separately
+  enforces `sparse_table_blinding_holds` at opening/finish; `check_regions` handles only segment regions.
+  The dense random bits are solved in three block-triangular stages: segment regions `0 .. G - 1`, blinding-half lanes `1 .. U - 1`, and blinding-half lane `0` (with all table-blinded claims).
   `segment_claim_weighing_blinding_half_breaks_joint_spans` and
   `segment_claim_weighing_other_region_breaks_joint_spans` prove that dropping either non-interference
   rule of `check_regions` breaks `JointSpans`.
@@ -671,13 +671,13 @@ theorem spine_simulator_of_triangular_pads (h2 : (2 : F) = 0)
 
 end Triangular
 
-/-! ## `JointSpans` from `check_regions`, `segment_blinding_holds`, and `table_blinding_holds` -/
+/-! ## Legacy dense `JointSpans` from `check_regions` and `table_blinding_holds` -/
 
 section CheckedRegions
 
 variable {F : Type} [CommRing F]
 
-/-- What the run-time blinding checks of `crates/dsig-spine/src/zk.rs` establish on `P : Pub F`:
+/-- What the legacy dense run-time blinding checks of `crates/dsig-spine/src/zk.rs` establish on `P : Pub F`:
 * the table has `P.Yw = Y + Y` words (data half `< Y`, blinding half `Y .. 2Y - 1`) and `0 < P.U`
   lanes (`U = 64`);
 * claims `i < P.nc` are partitioned by `claimGroup` into segment-blinded groups `some g` (`g < G`)
@@ -693,7 +693,7 @@ variable {F : Type} [CommRing F]
   invertible `zb` and `eRho` spanning `F` (`zk_bitpcs::blinding_spans(rho)`), and on lane `0` each
   table-blinded claim has weight `γ i * eTab i y` with invertible `γ i` (`z[n-1] ≠ 0` and
   `eq(z_lo, 0) ≠ 0`) such that `(eRho, eTab)` jointly span `F` and all table-blinded claims
-  (`table_blinding_holds`). -/
+  (`table_blinding_holds`). The current sparse-prefix predicate is outside this dense structure. -/
 structure CheckedBlinding (P : Pub F) where
   Y : Nat
   hYw : P.Yw = Y + Y

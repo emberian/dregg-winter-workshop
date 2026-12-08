@@ -905,13 +905,13 @@ pub struct ShoutZkCo<'a> {
 }
 
 /// Read the `slot`-th 320-bit blinding element from `blind_words` (contiguous bits `320*slot..320*(slot+1)`).
-fn read_blind_elem(blind_words: &[u64], slot: usize) -> BinExt {
+pub(crate) fn read_blind_elem(blind_words: &[u64], slot: usize) -> BinExt {
     let base_word = 5 * slot;
     BinExt(core::array::from_fn(|k| GF2_64(blind_words[base_word + k])))
 }
 
 /// Analytical `sum_{t=0}^{319} basis(t) * eq(rho_data, 320 * slot + t)`.
-fn blind_elem_weight(rho_data: &[BinExt], slot: usize) -> BinExt {
+pub(crate) fn blind_elem_weight(rho_data: &[BinExt], slot: usize) -> BinExt {
     let base = BLIND_ELEM_BITS * slot;
     let mut acc = BinExt::ZERO;
     for t in 0..BLIND_ELEM_BITS {
