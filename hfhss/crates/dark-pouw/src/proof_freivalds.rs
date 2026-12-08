@@ -156,31 +156,16 @@ pub fn verify_winning_tile(
 
 
 fn sample_ext5_vec(st: &mut FieldStream, len: usize) -> Vec<B61Ext5> {
-    (0..len).map(|_| B61Ext5(std::array::from_fn(|_| st.next_below(P61)))).collect()
+    (0..len).map(|_| st.next_ext5()).collect()
 }
 
 fn sample_m61x3_vec(st: &mut FieldStream, len: usize) -> Vec<[u64; 3]> {
     (0..len).map(|_| std::array::from_fn(|_| st.next_below(M61))).collect()
 }
 
-/// Residue in `[0, p)` of `|a| < p`: one branch-free conditional add.
-#[inline(always)]
-pub(crate) fn small_res(a: i64, p: u64) -> u64 {
-    debug_assert!(a.unsigned_abs() < p);
-    (a + ((a >> 63) & p as i64)) as u64
-}
-
-#[inline(always)]
-pub(crate) fn res_i128_p61(x: i128) -> u64 {
-    let r = reduce_p61_u128(x.unsigned_abs());
-    if x < 0 && r != 0 { P61 - r } else { r }
-}
-
-#[inline(always)]
-pub(crate) fn res_i128_m61(x: i128) -> u64 {
-    let r = reduce_m61_u128(x.unsigned_abs());
-    if x < 0 && r != 0 { M61 - r } else { r }
-}
+pub(crate) use hfhss_wire::fp61::{
+    add_m61, reduce_m61_u128, res_i128_m61, res_i128_p61, small_res,
+};
 
 #[inline(always)]
 fn identity_res(x: u64) -> u64 {
@@ -202,29 +187,15 @@ fn matvec_p61_ext5<E: Copy + Sync>(
             for (&e, vx) in rchunk.iter().zip(vchunk) {
                 let su = res(e) as u128;
                 for (dst, &limb) in acc.iter_mut().zip(&vx.0) {
-                    *dst += su * (limb as u128);
+                    *dst += su * (limb.value() as u128);
                 }
             }
             for (tot_l, &acc_l) in total.iter_mut().zip(&acc) {
                 *tot_l = add_p61(*tot_l, reduce_p61_u128(acc_l));
             }
         }
-        B61Ext5(total)
+        B61Ext5::from_raw_u64s(total).expect("canonical reduced limbs")
     })
-}
-
-#[inline]
-fn reduce_m61_u128(x: u128) -> u64 {
-    let m = M61 as u128;
-    let y = (x & m) + (x >> 61);
-    let z = ((y & m) + (y >> 61)) as u64;
-    if z >= M61 { z - M61 } else { z }
-}
-
-#[inline]
-fn add_m61(a: u64, b: u64) -> u64 {
-    let s = a + b;
-    if s >= M61 { s - M61 } else { s }
 }
 
 /// `rows x 3` product of a matrix (`res` mapping entries to residues `< M61`) with three independent probe
@@ -728,7 +699,7 @@ mod tests {
         vals.iter().map(|&v| v.rem_euclid(p as i128) as u64).collect()
     }
     fn old_fold_p61(a_q: &[u64], m: usize, k: usize, bv: &[B61Ext5]) -> Vec<B61Ext5> {
-        (0..m).map(|i| a_q[i * k..(i + 1) * k].iter().zip(bv).fold(B61Ext5::ZERO, |t, (&s, b)| t.add(b.scale_base(s)))).collect()
+        (0..m).map(|i| a_q[i * k..(i + 1) * k].iter().zip(bv).fold(B61Ext5::ZERO, |t, (&s, b)| t + b.mul_base_u64(s))).collect()
     }
 
     fn rand_case(seed: u64, m: usize, k: usize, n: usize, a_abs_max: u64) -> (Vec<i64>, Vec<i8>, Vec<i128>) {

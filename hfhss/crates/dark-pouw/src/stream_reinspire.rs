@@ -68,7 +68,7 @@ use crate::par::par_map;
 use crate::proof_freivalds::{exact_int_gemm, weight_digest_i8};
 use crate::xof::{ds, merkle_verify, Digest, FieldStream, Merkle, SeedSource, Ts};
 use dregg_id::ed448;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -95,18 +95,33 @@ pub const STREAM_RING_N_MAX: usize = 4096;
 /// Limb width of the centered split of an operand mod `q`.
 const LIMB_BITS: u32 = 29;
 /// Default (`Everyday80`, `n <= 2048`) centered binomial error parameter `CBD(eta)`: variance
-/// `eta / 2 = 256` (`sigma = 16`), kernel-proved in Lean
-/// `Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast80` (`80.1` bits under
-/// `validationQuantum` `0.257 * beta`, `82.8` bits primal `beta >= 322`, `82.7` bits dual; `92.2`
-/// bits Lean classical / `92.9` estimator) while keeping `Delta <= 2^28` (`Q_STREAM % Delta == 1`)
-/// at `delta_bits = 28`.
+/// `eta / 2 = 256` (`sigma = 16`). With the [`STREAM_SECRET_CBD_ETA`] secret, kernel-proved in Lean
+/// `Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast84` (`84.2` bits hybrid under
+/// `validationQuantum` `0.257 * beta`, `85.6` bits primal `beta >= 333`, `85.5` bits dual; `86.6` bits
+/// under `spikeQuantum` `0.265 * beta`; `96.3` bits Lean classical) while keeping `Delta <= 2^28`
+/// (`Q_STREAM % Delta == 1`) at `delta_bits = 28`.
 pub const STREAM_CBD_ETA: u32 = 512;
 /// `Standard128` (`n >= 4096`) centered binomial error parameter `CBD(256)`: variance `128`
-/// (`sigma = sqrt(128) ~ 11.31`), kernel-proved in Lean
-/// `Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.quantum.atLeast202` (`202.2` bits quantum,
-/// `209.2` bits primal `beta >= 814`, `208.9` bits dual) while keeping `Standard128` strictly
+/// (`sigma = sqrt(128) ~ 11.31`). With the [`STREAM_SECRET_CBD_ETA`] secret, kernel-proved in Lean
+/// `Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.quantum.atLeast212` (`212.7` bits hybrid,
+/// `215.9` bits primal `beta >= 840`, `215.3` bits dual) while keeping `Standard128` strictly
 /// Proth-aligned at `delta_bits = 28` (`Q_STREAM % 2^28 == 1`, `< STREAM_FAIL_LOG2_MAX` failure).
 pub const STREAM_CBD_ETA_STD128: u32 = 256;
+/// Centered binomial parameter of every session's RLWE secret `s`: `CBD(8)`, variance `4` (`sigma_s = 2`,
+/// `|s_i| <= 8`, ~3.05 bits of entropy per coefficient). The secret is as dense as the error is wide, so
+/// guess-and-reduce hybrids (probability-ordered dual, MitM, drop-zeros) and the `2n` signed-monomial
+/// isometry hybrids of ePrint 2026/279 and 2026/366 gain no more than on a dense secret: at the uniform
+/// ternary secret this replaced, the ordered dual hybrid was the cheapest attack (`80.1` Lean / `81.2`
+/// estimator bits at `0.257 * beta`). The secret multiplies no noise term (the scan noise is `E W`, the
+/// packing noise `sum_l D_l e_l` over the exact `z^ell > q` gadget), so the width leaves every
+/// decryption bound of [`StreamParams::window`] unchanged.
+pub const STREAM_SECRET_CBD_ETA: u32 = 8;
+/// Bits subtracted from every Core-SVP estimate for the ring-isometry hybrids of ePrint 2026/279
+/// (Ogilvie) and 2026/366 (Hou et al.): one BKZ preprocessing serves the `2n` derived guesses of the
+/// signed monomial isometries of `Z_q[X] / (X^n + 1)`, about one bit on a dense secret.
+pub const STREAM_ISOMETRY_SHAVE_BITS: f64 = 1.0;
+/// Quantum Core-SVP floor `Everyday80` must keep after [`STREAM_ISOMETRY_SHAVE_BITS`].
+pub const STREAM_EV80_QUANTUM_FLOOR_BITS: f64 = 83.0;
 /// Per-layer failure budget (`log2`) of the noise tails.
 pub const STREAM_FAIL_LOG2_MAX: f64 = -64.0;
 /// Freivalds probes of one [`DirectStreamSketch`]: each field probe misses a wrong answer with `1 / q`, so two probes
@@ -542,9 +557,10 @@ pub enum StreamReinsPireProfile {
 }
 
 /// Lattice-estimator & Lean-certified concrete security for a profile (`validation/concrete_lattice_estimator.py`
-/// and `Hfhss.ConcreteSecurity.Shipped.StreamReinsPire58`: `hybrid_ordered_dual` with `|Aut| = 2n`, CN11 primal,
-/// uniform ternary secret, `CBD(512)` on `Everyday80` / `CBD(256)` on `Standard128`, `m <= 2^24`,
-/// `0.292 * beta` classical, `0.257 * beta` quantum).
+/// and `Hfhss.ConcreteSecurity.Shipped.StreamReinsPire58`: minimum of primal, dual and probability-ordered dual
+/// hybrid with `|Aut| = 2n`, [`STREAM_SECRET_CBD_ETA`] secret, `CBD(512)` error on `Everyday80` / `CBD(256)` on
+/// `Standard128`, `m <= 2^24`, `0.292 * beta` classical, `0.257 * beta` quantum). [`StreamParams::core_svp`]
+/// recomputes the primal and dual parts from the parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StreamSecurity {
     pub classical_bits: f64,
@@ -572,11 +588,93 @@ impl StreamReinsPireProfile {
 
     pub fn security(self) -> StreamSecurity {
         match self {
-            Self::Everyday80 => StreamSecurity { classical_bits: 92.2, quantum_bits: 80.1 },
-            Self::Standard128 => StreamSecurity { classical_bits: 234.2, quantum_bits: 202.2 },
+            Self::Everyday80 => StreamSecurity { classical_bits: 96.3, quantum_bits: 84.2 },
+            Self::Standard128 => StreamSecurity { classical_bits: 242.3, quantum_bits: 212.7 },
             Self::Std128L127 => StreamSecurity { classical_bits: 219.6, quantum_bits: 191.2 },
         }
     }
+}
+
+/// Core-SVP sieving exponent: `2^(0.292 beta)` classical.
+pub const CORE_SVP_CLASSICAL: f64 = 0.292;
+/// Core-SVP sieving exponent: `2^(0.265 beta)` quantum (Laarhoven).
+pub const CORE_SVP_QUANTUM: f64 = 0.265;
+/// Core-SVP sieving exponent: `2^(0.257 beta)` quantum, the more conservative figure the Lean rows use.
+pub const CORE_SVP_QUANTUM_CONSERVATIVE: f64 = 0.257;
+/// `log2` of the number of short vectors one sieve in dimension `beta` returns, per `beta`.
+const CORE_SVP_SIEVE_VECTORS: f64 = 0.2075;
+
+/// Primal and dual Core-SVP costs (`log2`) of an RLWE instance, see [`core_svp_estimate`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoreSvpEstimate {
+    pub primal_beta: usize,
+    pub primal_bits: f64,
+    pub dual_beta: usize,
+    pub dual_bits: f64,
+}
+
+impl CoreSvpEstimate {
+    pub fn bits(&self) -> f64 {
+        self.primal_bits.min(self.dual_bits)
+    }
+}
+
+/// BKZ-`beta` root-Hermite factor (Chen 2013 asymptotic, `beta > 40`).
+fn bkz_delta0(beta: f64) -> f64 {
+    ((beta / (2.0 * std::f64::consts::PI * std::f64::consts::E)) * (std::f64::consts::PI * beta).powf(1.0 / beta))
+        .powf(1.0 / (2.0 * (beta - 1.0)))
+}
+
+/// Core-SVP estimate of ring-LWE in dimension `n` modulo `q` with secret variance `var_s` and error variance
+/// `var_e`, at sieving exponent `coeff`:
+/// - primal uSVP: Kannan embedding of `m` samples with the secret rescaled by `nu = sigma_e / sigma_s`, GSA
+///   profile, success when `sigma_e sqrt(beta) <= delta0^(2 beta - d) vol^(1/d)` (ADPS16), minimised over `m`;
+///   cost `coeff * beta`;
+/// - dual: a short vector of the rescaled dual lattice of length `l = delta0^d (q / nu)^(n / d)` distinguishes
+///   with advantage `eps = exp(-2 pi^2 (sigma_e l / q)^2)`; one sieve yields `2^(0.2075 beta)` vectors and the
+///   attack repeats until `1 / eps^2` of them, minimised over `(beta, m)`.
+pub fn core_svp_estimate(n: usize, q: u64, var_s: f64, var_e: f64, coeff: f64) -> CoreSvpEstimate {
+    let (ln_q, sigma_s, sigma_e) = ((q as f64).ln(), var_s.sqrt(), var_e.sqrt());
+    let ln_nu = (sigma_e / sigma_s).ln();
+    let mut primal = (usize::MAX, 0usize);
+    for m in (n / 4..=2 * n).step_by(16) {
+        let d = n + m + 1;
+        let ln_vol_d = (m as f64 * ln_q + n as f64 * ln_nu) / d as f64;
+        let ok = |beta: usize| {
+            let b = beta as f64;
+            sigma_e.ln() + 0.5 * b.ln() <= (2.0 * b - d as f64) * bkz_delta0(b).ln() + ln_vol_d
+        };
+        let (mut lo, mut hi) = (50usize, d - 1);
+        if !ok(hi) {
+            continue;
+        }
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if ok(mid) { hi = mid } else { lo = mid }
+        }
+        if hi < primal.0 {
+            primal = (hi, m);
+        }
+    }
+    let mut dual = (f64::INFINITY, 0usize);
+    for beta in (60..=3 * n).step_by(2) {
+        let b = beta as f64;
+        if coeff * b >= dual.0 {
+            break;
+        }
+        let ld = bkz_delta0(b).ln();
+        for m in (n / 4..=2 * n).step_by(16) {
+            let d = (n + m) as f64;
+            let ln_l = d * ld + n as f64 * (ln_q - ln_nu) / d;
+            let x = (ln_l + sigma_e.ln() - ln_q).exp();
+            let log2_inv_eps2 = 4.0 * std::f64::consts::PI.powi(2) * x * x / std::f64::consts::LN_2;
+            let bits = coeff * b + (log2_inv_eps2 - CORE_SVP_SIEVE_VECTORS * b).max(0.0);
+            if bits < dual.0 {
+                dual = (bits, beta);
+            }
+        }
+    }
+    CoreSvpEstimate { primal_beta: primal.0, primal_bits: coeff * primal.0 as f64, dual_beta: dual.1, dual_bits: dual.0 }
 }
 
 /// Ring and gadget dimensions of one deployment.
@@ -661,9 +759,10 @@ impl StreamParams {
         // `ell <= 64`: the block engine sums `2 ell` products below `2^116` per step in a `u128`
         let z_ok = (6..=16).contains(&self.z_bits) && (1..=64).contains(&self.ell);
         let covers = (self.z_bits as usize) * self.ell >= (STREAM_Q_BITS as usize) + 1;
-        // digit x key polynomial: ell terms; weight x mask: ceil(K / n) * n terms, bounded per layer in `derive`.
+        // digit x key polynomial: ell terms; weight x mask: ceil(K / n) * n terms, bounded per layer in `derive`;
+        // operand x secret: one term with `|s| <= STREAM_SECRET_CBD_ETA`.
         let ks_ok = z_ok && exact_bound_ok(self.n, self.ell, 1 << (self.z_bits - 1));
-        let sk_ok = exact_bound_ok(self.n, 1, 1);
+        let sk_ok = exact_bound_ok(self.n, 1, STREAM_SECRET_CBD_ETA as u64);
         if !self.executable() || !z_ok || !covers || !ks_ok || !sk_ok {
             return Err(StreamError::Params);
         }
@@ -789,11 +888,22 @@ fn tau_for(var: f64, l2sq: f64, bound: f64, budget_log2: f64) -> f64 {
 
 impl StreamParams {
     /// Centered binomial parameter `eta` (`CBD(eta)`, variance `eta / 2`) for this parameter set:
-    /// - `Everyday80` (`n <= 2048`): [`STREAM_CBD_ETA`] = `512` (`Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast80`),
-    /// - `Standard128` (`n >= 4096`): [`STREAM_CBD_ETA_STD128`] = `256` (`Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.quantum.atLeast202`).
+    /// - `Everyday80` (`n <= 2048`): [`STREAM_CBD_ETA`] = `512` (`Hfhss.ConcreteSecurity.Shipped.streamEv80_58b_eta512.quantum.atLeast84`),
+    /// - `Standard128` (`n >= 4096`): [`STREAM_CBD_ETA_STD128`] = `256` (`Hfhss.ConcreteSecurity.Shipped.streamStd128_58b.quantum.atLeast212`).
     #[inline]
     pub const fn cbd_eta(&self) -> u32 {
         if self.n >= 4096 { STREAM_CBD_ETA_STD128 } else { STREAM_CBD_ETA }
+    }
+
+    /// Ciphertext modulus: [`Q_STREAM`] for the executable profiles, `P_AUX` for the `Std128L127` sizing row.
+    pub const fn modulus(&self) -> u64 {
+        if self.q_bits == STREAM_Q_BITS { Q_STREAM } else { P_AUX }
+    }
+
+    /// [`core_svp_estimate`] of this parameter set's RLWE instance: secret `CBD(STREAM_SECRET_CBD_ETA)`, error
+    /// `CBD(cbd_eta())`, modulus [`Self::modulus`].
+    pub fn core_svp(&self, coeff: f64) -> CoreSvpEstimate {
+        core_svp_estimate(self.n, self.modulus(), STREAM_SECRET_CBD_ETA as f64 / 2.0, self.cbd_eta() as f64 / 2.0, coeff)
     }
 
     /// `(delta_bits, msg_abs_max, noise_bound)` of a layer whose worst column has `max |w| = wmax` and
@@ -3699,6 +3809,24 @@ fn stream_for(seed: &Digest, label: &[u8], row: usize, extra: u64) -> FieldStrea
     h.reader()
 }
 
+fn stream_for_packed_row(
+    seed: &Digest,
+    layer: u64,
+    packed_rows: usize,
+    block_cols: usize,
+    row_slot: usize,
+) -> FieldStream {
+    let mut h = Ts::new(ds::NOISE);
+    h.absorb(b"dark-pouw/stream-reinspire/client/v1")
+        .absorb(seed)
+        .absorb(b"packed-query-noise-row")
+        .absorb_u64(layer)
+        .absorb_u64(packed_rows as u64)
+        .absorb_u64(block_cols as u64)
+        .absorb_u64(row_slot as u64);
+    h.reader()
+}
+
 /// Whether `b = +- X^c tau_g(a)` for some odd `g` and shift `c`: such rows must not share a public `A`.
 pub fn secrets_related(a: &[i8], b: &[i8]) -> bool {
     let n = a.len();
@@ -3712,15 +3840,15 @@ pub fn secrets_related(a: &[i8], b: &[i8]) -> bool {
     }
     for g in (1..two_n).step_by(2) {
         for c in 0..two_n {
-            let mut sign = 0i8;
+            let mut sign = 0i16;
             let ok = support.iter().all(|&(i, v)| {
                 let e = (i * g + c) % two_n;
-                let (idx, flip) = if e < n { (e, 1i8) } else { (e - n, -1i8) };
-                let t = v * flip * b[idx].signum();
-                if b[idx] == 0 || (sign != 0 && t != sign) {
+                let (idx, image) = if e < n { (e, v as i16) } else { (e - n, -(v as i16)) };
+                let w = b[idx] as i16;
+                if w.abs() != image.abs() || (sign != 0 && w != sign * image) {
                     return false;
                 }
-                sign = t;
+                sign = w / image;
                 true
             });
             if ok {
@@ -3739,7 +3867,7 @@ pub struct StreamSession {
     secrets: Vec<Vec<i8>>,
     ksks: Vec<KskUpload>,
     used: Mutex<HashSet<(usize, u64)>>,
-    used_packed: Mutex<HashSet<(u64, usize, usize)>>,
+    used_packed: Mutex<HashMap<(u64, usize, usize), Vec<bool>>>,
     sk_reads: AtomicU64,
 }
 
@@ -3849,16 +3977,19 @@ impl StreamSession {
         let secrets: Vec<Vec<i8>> = (0..rows)
             .map(|t| {
                 let mut st = stream_for(&noise_seed, b"secret", t, 0);
-                (0..params.n).map(|_| st.next_below(3) as i8 - 1).collect()
+                (0..params.n).map(|_| cbd_with_eta(&mut st, STREAM_SECRET_CBD_ETA) as i8).collect()
             })
             .collect();
         Self::from_secrets(params, crs, noise_seed, secrets)
     }
 
-    /// A session over given secrets; refuses secrets that are equal up to sign, shift or automorphism.
+    /// A session over given secrets; refuses secrets outside `[-STREAM_SECRET_CBD_ETA, STREAM_SECRET_CBD_ETA]` and
+    /// secrets that are equal up to sign, shift or automorphism.
     pub fn from_secrets(params: &StreamParams, crs: &Digest, noise_seed: Digest, secrets: Vec<Vec<i8>>) -> Result<Self, StreamError> {
         params.validate()?;
-        if secrets.iter().any(|s| s.len() != params.n || s.iter().all(|&v| v == 0)) {
+        if secrets.iter().any(|s| {
+            s.len() != params.n || s.iter().all(|&v| v == 0) || s.iter().any(|&v| v.unsigned_abs() as u32 > STREAM_SECRET_CBD_ETA)
+        }) {
             return Err(StreamError::Shape);
         }
         for i in 0..secrets.len() {
@@ -3914,7 +4045,7 @@ impl StreamSession {
             secrets,
             ksks,
             used: Mutex::new(HashSet::new()),
-            used_packed: Mutex::new(HashSet::new()),
+            used_packed: Mutex::new(HashMap::new()),
             sk_reads: AtomicU64::new(0),
         })
     }
@@ -5918,6 +6049,8 @@ impl PackedStreamBatchQuery {
 /// [`StreamSession::verify_and_decrypt_packed`] so a query is never decrypted twice).
 pub struct PackedStreamPending {
     packed_rows: usize,
+    row_offset: usize,
+    send_rows: usize,
     active_rows: usize,
     layer: u64,
     k: usize,
@@ -5937,6 +6070,14 @@ impl PackedStreamPending {
 
     pub fn packed_rows(&self) -> usize {
         self.packed_rows
+    }
+
+    pub fn row_offset(&self) -> usize {
+        self.row_offset
+    }
+
+    pub fn send_rows(&self) -> usize {
+        self.send_rows
     }
 
     pub fn active_rows(&self) -> usize {
@@ -6293,10 +6434,18 @@ impl PackedStreamServerLayer {
         layers.iter().map(|&(s, w)| s.prestage_mask(w, upload_ksk)).collect()
     }
 
-    /// Exact packed scan `Y = B_packed * W mod q` (`packed_rows x n_cols`, row-major).
-    pub fn scan_packed(&self, w: &IntWeight, query: &PackedStreamBatchQuery) -> Option<Vec<u64>> {
+    /// Exact packed scan `Y = B_packed * W mod q` (`active_rows x n_cols`, row-major) for sub-row
+    /// slice `[row_offset .. row_offset + query.packed_rows)` of this `packed_rows` session geometry.
+    pub fn scan_packed_slice(
+        &self,
+        w: &IntWeight,
+        query: &PackedStreamBatchQuery,
+        row_offset: usize,
+    ) -> Option<Vec<u64>> {
         if query.layer != self.public.base.layer
-            || query.packed_rows != self.public.packed_rows
+            || query.packed_rows == 0
+            || row_offset >= self.public.packed_rows
+            || query.packed_rows > self.public.packed_rows - row_offset
             || query.k != w.k
             || query.block_cols != self.public.block_cols
             || query.ring_n != self.public.base.params.n
@@ -6309,6 +6458,45 @@ impl PackedStreamServerLayer {
         Some(scan_mod_q(&query.b_packed, w, query.packed_rows))
     }
 
+    /// Exact packed scan `Y = B_packed * W mod q` (`packed_rows x n_cols`, row-major).
+    pub fn scan_packed(&self, w: &IntWeight, query: &PackedStreamBatchQuery) -> Option<Vec<u64>> {
+        if query.packed_rows != self.public.packed_rows {
+            return None;
+        }
+        self.scan_packed_slice(w, query, 0)
+    }
+
+    /// Critical-path sub-row stage: scan ONLY `query.packed_rows` rows (`Y = B_slice * W`) and add
+    /// the corresponding prestaged mask slice `M_sess[row_offset * n_cols .. (row_offset + active_rows) * n_cols]`.
+    pub fn apply_prestaged_scan_slice(
+        &self,
+        w: &IntWeight,
+        query: &PackedStreamBatchQuery,
+        pre: &PackedPrestagedMask,
+        row_offset: usize,
+    ) -> Option<(PackedStreamResponse, ScanRecord)> {
+        if pre.packed_rows != self.public.packed_rows || pre.out_blocks != self.public.out_blocks {
+            return None;
+        }
+        let y = self.scan_packed_slice(w, query, row_offset)?;
+        let active_rows = query.packed_rows;
+        let slice_off = row_offset.checked_mul(w.n)?;
+        let total = active_rows.checked_mul(w.n)?;
+        let mask_slice = pre.m.get(slice_off..slice_off + total)?;
+        let mut b_star = Vec::with_capacity(total);
+        for idx in 0..total {
+            b_star.push(addq(y[idx], mask_slice[idx]));
+        }
+        let record = ScanRecord::new(self.public.query_context(), active_rows, w.n, y);
+        let resp = PackedStreamResponse {
+            packed_rows: active_rows,
+            n_cols: w.n,
+            b_star,
+            y_root: record.root(),
+        };
+        Some((resp, record))
+    }
+
     /// Critical-path stage: scan `Y = B_packed * W` and add the single-KSK prestaged mask `M_sess`
     /// across all `packed_rows * n_cols` live coefficients. Returns compact `b*`-only [`PackedStreamResponse`]
     /// plus the worker-retained [`ScanRecord`] (carrying `Y` for dispute openings).
@@ -6318,23 +6506,10 @@ impl PackedStreamServerLayer {
         query: &PackedStreamBatchQuery,
         pre: &PackedPrestagedMask,
     ) -> Option<(PackedStreamResponse, ScanRecord)> {
-        if pre.packed_rows != self.public.packed_rows || pre.out_blocks != self.public.out_blocks {
+        if query.packed_rows != self.public.packed_rows {
             return None;
         }
-        let y = self.scan_packed(w, query)?;
-        let total = query.packed_rows * w.n;
-        let mut b_star = Vec::with_capacity(total);
-        for idx in 0..total {
-            b_star.push(addq(y[idx], pre.m[idx]));
-        }
-        let record = ScanRecord::new(self.public.query_context(), query.packed_rows, w.n, y);
-        let resp = PackedStreamResponse {
-            packed_rows: query.packed_rows,
-            n_cols: w.n,
-            b_star,
-            y_root: record.root(),
-        };
-        Some((resp, record))
+        self.apply_prestaged_scan_slice(w, query, pre, 0)
     }
 
     /// Prestage and scan a [`PackedStreamBatchQuery`] in one call using the single uploaded Galois key.
@@ -6445,9 +6620,11 @@ pub fn packed_h_matrix_roots_ntt(
 
 /// Pre-decrypt Freivalds sketch for [`PackedStreamBatchQuery`] (`sk_reads == 0` on any worker tamper!).
 ///
-/// Checks the exact `Z_{Q_STREAM}` linear relation across all `packed_rows * n_cols` outputs simultaneously:
-/// `<rho_t, b*_packed> == <u_t, B_packed> + <c_t, ksk_b> mod Q_STREAM` (`tau = 2` probes => `2^-116` miss).
-/// Reads zero secret material and permanently retires on the first relation failure.
+/// Checks the exact `Z_{Q_STREAM}` linear relation over either all `packed_rows * n_cols` outputs OR any
+/// sub-row slice `[row_offset .. row_offset + active_rows)` independently:
+/// `<rho_{S, t}, b*_S> == <u_{S, t}, B_S> + <sum_{r in S} c_{r, t}, ksk_b> mod Q_STREAM` (`tau = 2`
+/// independent probes => `2^-116` miss). Reads zero secret material and permanently retires on the
+/// first relation failure.
 pub struct PackedDirectStreamSketch {
     params: StreamParams,
     layer: u64,
@@ -6457,7 +6634,8 @@ pub struct PackedDirectStreamSketch {
     block_cols: usize,
     rho: Vec<Vec<u64>>,
     u: Vec<Vec<u64>>,
-    c: Vec<Vec<Vec<u64>>>,
+    /// Per-row-slot adjoint probes `c_rows[row_slot][probe][digit_l]` (each length `ring_n`).
+    c_rows: Vec<Vec<Vec<Vec<u64>>>>,
     retired: AtomicBool,
 }
 
@@ -6507,35 +6685,50 @@ impl PackedDirectStreamSketch {
             return Err(StreamError::Weight);
         }
         let rho_seed = entropy.draw(b"dark-pouw/stream-reinspire/packed-sketch");
-        let total_outputs = plp.packed_rows * plp.base.n_cols;
+        let n_cols = plp.base.n_cols;
+        let total_outputs = plp.packed_rows * n_cols;
         let rho: Vec<Vec<u64>> = (0..tau_probes)
             .map(|t| packed_rho_live(&rho_seed, p, plp.base.layer, plp.packed_rows, plp.block_cols, t, total_outputs))
             .collect();
         let eng = PackedEngine::new(p, &plp.base.seed, plp.base.layer, w, plp.packed_rows, plp.block_cols);
         let n = p.n;
         let ell = p.ell;
-        let mut c_hat = vec![vec![0u64; ell * n]; tau_probes];
+        let mut c_hat_rows = vec![vec![vec![0u64; ell * n]; tau_probes]; plp.packed_rows];
         eng.for_packed_blocks(true, |jb, bc| {
             let lo = jb * n;
             let hi = ((jb + 1) * n).min(total_outputs);
-            let rhos_blk: Vec<Vec<u64>> = rho
-                .iter()
-                .map(|r| {
-                    let mut v = vec![0u64; n];
-                    v[..hi - lo].copy_from_slice(&r[lo..hi]);
-                    v
-                })
-                .collect();
-            eng.chain_eng.adjoint_hat(&bc, &rhos_blk, &mut c_hat);
-        });
-        let c: Vec<Vec<Vec<u64>>> = c_hat
-            .into_iter()
-            .map(|ct| {
-                ct.chunks_exact(n)
-                    .map(|cl| {
-                        let mut v = cl.to_vec();
-                        eng.chain_eng.ntt.fwd_transpose(&mut v);
+            if lo >= hi {
+                return;
+            }
+            let r_lo = lo / n_cols;
+            let r_hi = (hi - 1) / n_cols;
+            for r in r_lo..=r_hi {
+                let row_lo = (r * n_cols).max(lo);
+                let row_hi = ((r + 1) * n_cols).min(hi);
+                let rhos_blk: Vec<Vec<u64>> = rho
+                    .iter()
+                    .map(|rv| {
+                        let mut v = vec![0u64; n];
+                        v[row_lo - lo..row_hi - lo].copy_from_slice(&rv[row_lo..row_hi]);
                         v
+                    })
+                    .collect();
+                eng.chain_eng.adjoint_hat(&bc, &rhos_blk, &mut c_hat_rows[r]);
+            }
+        });
+        let c_rows: Vec<Vec<Vec<Vec<u64>>>> = c_hat_rows
+            .into_iter()
+            .map(|row_probes| {
+                row_probes
+                    .into_iter()
+                    .map(|ct| {
+                        ct.chunks_exact(n)
+                            .map(|cl| {
+                                let mut v = cl.to_vec();
+                                eng.chain_eng.ntt.fwd_transpose(&mut v);
+                                v
+                            })
+                            .collect()
                     })
                     .collect()
             })
@@ -6556,11 +6749,11 @@ impl PackedDirectStreamSketch {
             layer: plp.base.layer,
             packed_rows: plp.packed_rows,
             k: plp.base.k,
-            n_cols: plp.base.n_cols,
+            n_cols,
             block_cols: plp.block_cols,
             rho,
             u,
-            c,
+            c_rows,
             retired: AtomicBool::new(false),
         })
     }
@@ -6570,19 +6763,22 @@ impl PackedDirectStreamSketch {
     }
 
     pub fn probes(&self) -> usize {
-        self.c.len()
+        self.rho.len()
     }
 
     pub fn state_bytes(&self) -> usize {
-        32 + (self.c.len() * (self.params.ell * self.params.n + self.packed_rows * self.k) * STREAM_Q_BITS as usize)
+        let tau = self.rho.len();
+        32 + (tau * self.packed_rows * (self.params.ell * self.params.n + self.k) * STREAM_Q_BITS as usize)
             .div_ceil(8)
     }
 
-    /// Pre-decrypt check across all `packed_rows` packed rows with ONE key dot-product.
+    /// Pre-decrypt check for sub-row slice `[row_offset .. row_offset + active_rows)` of a packed session.
     /// Reads no secret; permanently retires on the first algebraic mismatch.
-    pub fn verify_packed(
+    pub fn verify_packed_slice(
         &self,
         plp: &PackedStreamLayerParams,
+        row_offset: usize,
+        active_rows: usize,
         b_packed: &[i64],
         b_star: &[u64],
         ksk: &KskUpload,
@@ -6594,8 +6790,11 @@ impl PackedDirectStreamSketch {
             || plp.base.k != self.k
             || plp.base.n_cols != self.n_cols
             || plp.block_cols != self.block_cols
-            || b_packed.len() != self.packed_rows * self.k
-            || b_star.len() != self.packed_rows * self.n_cols
+            || active_rows == 0
+            || row_offset >= self.packed_rows
+            || active_rows > self.packed_rows - row_offset
+            || b_packed.len() != active_rows * self.k
+            || b_star.len() != active_rows * self.n_cols
             || ksk.b.len() != p.ell
             || ksk.b.iter().any(|b| b.len() != n || b.iter().any(|&v| v >= Q_STREAM))
             || b_star.iter().any(|&v| v >= Q_STREAM)
@@ -6605,11 +6804,17 @@ impl PackedDirectStreamSketch {
         if self.is_retired() {
             return false;
         }
-        let ok = (0..self.c.len()).all(|t| {
-            let lhs = dot_q(&self.rho[t], b_star);
-            let mut rhs = dot_q_signed(&self.u[t], b_packed);
-            for l in 0..p.ell {
-                rhs = addq(rhs, dot_q(&self.c[t][l], &ksk.b[l]));
+        let y_lo = row_offset * self.n_cols;
+        let y_hi = (row_offset + active_rows) * self.n_cols;
+        let x_lo = row_offset * self.k;
+        let x_hi = (row_offset + active_rows) * self.k;
+        let ok = (0..self.rho.len()).all(|t| {
+            let lhs = dot_q(&self.rho[t][y_lo..y_hi], b_star);
+            let mut rhs = dot_q_signed(&self.u[t][x_lo..x_hi], b_packed);
+            for r in row_offset..row_offset + active_rows {
+                for l in 0..p.ell {
+                    rhs = addq(rhs, dot_q(&self.c_rows[r][t][l], &ksk.b[l]));
+                }
             }
             lhs == rhs
         });
@@ -6618,19 +6823,37 @@ impl PackedDirectStreamSketch {
         }
         ok
     }
+
+    /// Pre-decrypt check across all `packed_rows` packed rows with ONE key dot-product.
+    /// Reads no secret; permanently retires on the first algebraic mismatch.
+    pub fn verify_packed(
+        &self,
+        plp: &PackedStreamLayerParams,
+        b_packed: &[i64],
+        b_star: &[u64],
+        ksk: &KskUpload,
+    ) -> bool {
+        self.verify_packed_slice(plp, 0, self.packed_rows, b_packed, b_star, ksk)
+    }
 }
 
 impl StreamSession {
-    fn query_packed_rows_inner<T: Copy + Into<i128>>(
+    fn query_packed_slice_inner<T: Copy + Into<i128>>(
         &self,
         plp: &PackedStreamLayerParams,
         x: &[T],
+        row_offset: usize,
         active_rows: usize,
+        pad_to_full: bool,
     ) -> Result<(PackedStreamBatchQuery, PackedStreamPending), StreamError> {
+        let send_rows = if pad_to_full { plp.packed_rows } else { active_rows };
         if self.rows() == 0
             || plp.base.params != self.params
             || active_rows == 0
-            || active_rows > plp.packed_rows
+            || row_offset >= plp.packed_rows
+            || send_rows == 0
+            || send_rows > plp.packed_rows - row_offset
+            || active_rows > send_rows
             || x.len() != active_rows * plp.base.k
         {
             return Err(StreamError::Shape);
@@ -6638,8 +6861,17 @@ impl StreamSession {
         {
             let mut used = self.used_packed.lock().expect("packed session ledger");
             let key = (plp.base.layer, plp.packed_rows, plp.block_cols);
-            if !used.insert(key) {
-                return Err(StreamError::SecretReuse);
+            let slots = used.entry(key).or_insert_with(|| vec![false; plp.packed_rows]);
+            if slots.len() != plp.packed_rows {
+                return Err(StreamError::Shape);
+            }
+            for r in row_offset..row_offset + send_rows {
+                if slots[r] {
+                    return Err(StreamError::SecretReuse);
+                }
+            }
+            for r in row_offset..row_offset + send_rows {
+                slots[r] = true;
             }
         }
         let p = &self.params;
@@ -6650,14 +6882,14 @@ impl StreamSession {
         let mut s_hat: Vec<u64> = self.secrets[0].iter().map(|&sv| res_small(sv as i64)).collect();
         ntt.fwd(&mut s_hat);
         let mut mask = vec![0u64; p.n];
-        let mut b_packed = vec![0i64; plp.packed_rows * plp.base.k];
+        let mut b_packed = vec![0i64; send_rows * plp.base.k];
 
-        let mut st = stream_for(
-            &self.noise_seed,
-            b"packed-query-noise",
-            plp.packed_rows,
-            plp.base.layer ^ ((plp.block_cols as u64) << 32),
-        );
+        // Each packed row slot draws its own independent domain-separated CBD(eta) noise stream
+        // so sequential sub-row consumption across tokens never reuses any noise coordinate.
+        let mut row_streams: Vec<FieldStream> = (row_offset..row_offset + send_rows)
+            .map(|r| stream_for_packed_row(&self.noise_seed, plp.base.layer, plp.packed_rows, plp.block_cols, r))
+            .collect();
+
         for tb in 0..plp.k_tiles {
             let mut a = expand_packed_a_block(
                 &plp.base.seed,
@@ -6673,28 +6905,24 @@ impl StreamSession {
             }
             ntt.inv(&mut mask);
 
-            // Draw fresh independent CBD(eta) noise across all `n` ring slots (including padded rows
-            // `active_rows..packed_rows` and trailing slots) so zero rows are indistinguishable from live rows.
-            let mut e_poly = vec![0i64; p.n];
-            for ev in &mut e_poly {
-                *ev = cbd_with_eta(&mut st, eta);
-            }
-
             let k0 = tb * plp.block_cols;
             let rem = plp.block_cols.min(plp.base.k - k0);
-            for r in 0..plp.packed_rows {
+            for dr in 0..send_rows {
+                let r = row_offset + dr;
+                let st = &mut row_streams[dr];
                 for c in 0..rem {
                     let slot = r * plp.block_cols + c;
-                    let xv: i128 = if r < active_rows { x[r * plp.base.k + k0 + c].into() } else { 0 };
-                    let coeff = res_q(-(mask[slot] as i128) + e_poly[slot] as i128 + delta * xv);
-                    b_packed[r * plp.base.k + k0 + c] = center_q(coeff);
+                    let e_slot = cbd_with_eta(st, eta);
+                    let xv: i128 = if dr < active_rows { x[dr * plp.base.k + k0 + c].into() } else { 0 };
+                    let coeff = res_q(-(mask[slot] as i128) + e_slot as i128 + delta * xv);
+                    b_packed[dr * plp.base.k + k0 + c] = center_q(coeff);
                 }
             }
         }
 
         let query = PackedStreamBatchQuery {
             layer: plp.base.layer,
-            packed_rows: plp.packed_rows,
+            packed_rows: send_rows,
             k: plp.base.k,
             block_cols: plp.block_cols,
             ring_n: p.n,
@@ -6703,6 +6931,8 @@ impl StreamSession {
         };
         let pending = PackedStreamPending {
             packed_rows: plp.packed_rows,
+            row_offset,
+            send_rows,
             active_rows,
             layer: plp.base.layer,
             k: plp.base.k,
@@ -6714,7 +6944,7 @@ impl StreamSession {
     }
 
     /// Encrypt `active_rows <= plp.packed_rows` activation rows (`i8`) into disjoint negacyclic
-    /// coefficient slots of a single-KSK [`PackedStreamBatchQuery`]. Any padding rows
+    /// coefficient slots of a full-batch single-KSK [`PackedStreamBatchQuery`]. Any padding rows
     /// `active_rows..plp.packed_rows` receive full RLWE `-s*a + e` slot blinding.
     pub fn query_packed_rows(
         &self,
@@ -6726,7 +6956,7 @@ impl StreamSession {
             return Err(StreamError::Shape);
         }
         plp.check_window_i8(x)?;
-        self.query_packed_rows_inner(plp, x, active_rows)
+        self.query_packed_slice_inner(plp, x, 0, active_rows, true)
     }
 
     /// Direct `i16` limb-fused variant of [`Self::query_packed_rows`]: encodes wider activations
@@ -6742,12 +6972,53 @@ impl StreamSession {
             return Err(StreamError::Shape);
         }
         plp.check_window_i16(x)?;
-        self.query_packed_rows_inner(plp, x, active_rows)
+        self.query_packed_slice_inner(plp, x, 0, active_rows, true)
+    }
+
+    /// Encrypt ONLY `active_rows` activation rows (`i8`) into sub-row slice
+    /// `[row_offset .. row_offset + active_rows)` of this `R = plp.packed_rows` single-KSK session.
+    /// Each `(layer, row_slot)` can be consumed at most once (`StreamError::SecretReuse` otherwise).
+    pub fn query_packed_slice(
+        &self,
+        plp: &PackedStreamLayerParams,
+        x: &[i8],
+        row_offset: usize,
+        active_rows: usize,
+    ) -> Result<(PackedStreamBatchQuery, PackedStreamPending), StreamError> {
+        if active_rows == 0
+            || row_offset >= plp.packed_rows
+            || active_rows > plp.packed_rows - row_offset
+            || x.len() != active_rows * plp.base.k
+        {
+            return Err(StreamError::Shape);
+        }
+        plp.check_window_i8(x)?;
+        self.query_packed_slice_inner(plp, x, row_offset, active_rows, false)
+    }
+
+    /// Direct `i16` limb-fused sub-row slice variant of [`Self::query_packed_slice`]: encrypts and
+    /// transmits ONLY `active_rows * k` residues for slice `[row_offset .. row_offset + active_rows)`.
+    pub fn query_packed_slice_i16(
+        &self,
+        plp: &PackedStreamLayerParams,
+        x: &[i16],
+        row_offset: usize,
+        active_rows: usize,
+    ) -> Result<(PackedStreamBatchQuery, PackedStreamPending), StreamError> {
+        if active_rows == 0
+            || row_offset >= plp.packed_rows
+            || active_rows > plp.packed_rows - row_offset
+            || x.len() != active_rows * plp.base.k
+        {
+            return Err(StreamError::Shape);
+        }
+        plp.check_window_i16(x)?;
+        self.query_packed_slice_inner(plp, x, row_offset, active_rows, false)
     }
 
     /// Verify `resp` strictly BEFORE reading any secret key (`sk_reads == 0` on shape, mask, or
     /// [`PackedDirectStreamSketch`] failure), then decrypt and return the `active_rows * n_cols`
-    /// exact integer outputs.
+    /// exact integer outputs. Works for both full-batch and sub-row slice queries.
     pub fn verify_and_decrypt_packed(
         &self,
         pending: PackedStreamPending,
@@ -6763,12 +7034,15 @@ impl StreamSession {
             || pending.packed_rows != plp.packed_rows
             || pending.k != plp.base.k
             || pending.block_cols != plp.block_cols
+            || pending.row_offset >= plp.packed_rows
+            || pending.send_rows == 0
+            || pending.send_rows > plp.packed_rows - pending.row_offset
             || pending.active_rows == 0
-            || pending.active_rows > plp.packed_rows
+            || pending.active_rows > pending.send_rows
             || pending.context != plp.query_context()
-            || resp.packed_rows != plp.packed_rows
+            || resp.packed_rows != pending.send_rows
             || resp.n_cols != plp.base.n_cols
-            || resp.b_star.len() != plp.packed_rows * plp.base.n_cols
+            || resp.b_star.len() != pending.send_rows * plp.base.n_cols
             || resp.b_star.iter().any(|&v| v >= Q_STREAM)
         {
             return Err(StreamReject::Shape);
@@ -6788,18 +7062,27 @@ impl StreamSession {
         {
             return Err(StreamReject::MaskPublic);
         }
-        if !sketch.verify_packed(plp, &pending.b_packed, &resp.b_star, &self.ksks[0]) {
+        if !sketch.verify_packed_slice(
+            plp,
+            pending.row_offset,
+            pending.send_rows,
+            &pending.b_packed,
+            &resp.b_star,
+            &self.ksks[0],
+        ) {
             return Err(StreamReject::Direct);
         }
-        Ok(self.decrypt_packed_verified(plp, &resp.b_star, mask, pending.active_rows))
+        Ok(self.decrypt_packed_verified(plp, &resp.b_star, mask, pending.row_offset, pending.active_rows))
     }
 
     /// Private decryption after all public and Freivalds sketch checks pass.
+    /// Only evaluates the output ring blocks overlapping `[row_offset .. row_offset + active_rows)`.
     fn decrypt_packed_verified(
         &self,
         plp: &PackedStreamLayerParams,
         b_star: &[u64],
         mask: &StreamMaskPublic,
+        row_offset: usize,
         active_rows: usize,
     ) -> Vec<i64> {
         self.sk_reads.fetch_add(1, Ordering::SeqCst);
@@ -6809,17 +7092,19 @@ impl StreamSession {
         ntt.fwd(&mut s_hat);
 
         let delta = plp.delta() as i128;
+        let flat_start = row_offset * plp.base.n_cols;
         let active_outputs = active_rows * plp.base.n_cols;
+        let flat_end = flat_start + active_outputs;
+        let jb_start = flat_start / n;
+        let jb_end = flat_end.div_ceil(n);
+
         let mut out = Vec::with_capacity(active_outputs);
         let mut a1_hat = vec![0u64; n];
         let mut a2_hat = vec![0u64; n];
         let mut phase = vec![0u64; n];
 
-        for jb in 0..plp.out_blocks {
-            let block_off = jb * n;
-            if block_off >= active_outputs {
-                break;
-            }
+        for jb in jb_start..jb_end {
+            let blk_lo = jb * n;
             a1_hat.copy_from_slice(&mask.a1[jb]);
             a2_hat.copy_from_slice(&mask.a2[jb]);
             ntt.fwd(&mut a1_hat);
@@ -6828,9 +7113,12 @@ impl StreamSession {
                 phase[r] = addq(mulq(a1_hat[r], s_hat[r]), mulq(a2_hat[r], s_hat[n - 1 - r]));
             }
             ntt.inv(&mut phase);
-            let live = n.min(active_outputs - block_off);
-            for c in 0..live {
-                let v = addq(phase[c], b_star[block_off + c]);
+            let lo = flat_start.max(blk_lo);
+            let hi = flat_end.min(blk_lo + n);
+            for flat in lo..hi {
+                let c = flat - blk_lo;
+                let b_idx = flat - flat_start;
+                let v = addq(phase[c], b_star[b_idx]);
                 let cv = center_q(v) as i128;
                 out.push(((cv + delta / 2).div_euclid(delta)) as i64);
             }
@@ -7223,7 +7511,8 @@ mod tests {
         let n = 16usize;
         let p = StreamParams::insecure_test(n);
         let mut rng = SplitMix64::new(61);
-        let s0: Vec<i8> = (0..n).map(|_| (rng.next_u64() % 3) as i8 - 1).collect();
+        let eta = STREAM_SECRET_CBD_ETA as u64;
+        let s0: Vec<i8> = (0..n).map(|_| (rng.next_u64() % (2 * eta + 1)) as i8 - eta as i8).collect();
         let shifted: Vec<i8> = {
             let q: Vec<u64> = s0.iter().map(|&v| res_q(v as i128)).collect();
             let mut mono = vec![0u64; n];
@@ -7231,10 +7520,19 @@ mod tests {
             ring_mul_naive(&q, &mono).iter().map(|&v| center_q(v) as i8).collect()
         };
         let conj: Vec<i8> = tau_small(5, &s0.iter().map(|&v| v as i64).collect::<Vec<_>>()).iter().map(|&v| v as i8).collect();
-        for other in [shifted.clone(), conj] {
+        for other in [shifted.clone(), conj.clone()] {
             assert!(secrets_related(&s0, &other));
             assert_eq!(StreamSession::from_secrets(&p, &CRS, [1u8; 32], vec![s0.clone(), other]).err(), Some(StreamError::SecretReuse));
         }
+        // Same support and signs, one magnitude changed: not an image of `s0`, so it is admitted.
+        let mut near = conj;
+        let i = near.iter().position(|&v| v.abs() >= 2).expect("a coefficient of magnitude >= 2");
+        near[i] -= near[i].signum();
+        assert!(!secrets_related(&s0, &near));
+        assert!(StreamSession::from_secrets(&p, &CRS, [1u8; 32], vec![s0.clone(), near]).is_ok());
+        let mut wide = s0.clone();
+        wide[0] = STREAM_SECRET_CBD_ETA as i8 + 1;
+        assert_eq!(StreamSession::from_secrets(&p, &CRS, [1u8; 32], vec![wide]).err(), Some(StreamError::Shape));
         // The attack. One block, K = n, the same public `a`.
         let a = expand_a_block(&CRS, &p, 0, 0);
         let enc = |s: &[i8], x: &[i64], rng: &mut SplitMix64| -> Vec<u64> {
@@ -7265,8 +7563,9 @@ mod tests {
         let n = 16usize;
         let p = StreamParams::insecure_test(n);
         let mut rng = SplitMix64::new(71);
-        let s0: Vec<i8> = (0..n).map(|_| (rng.next_u64() % 3) as i8 - 1).collect();
-        let s1: Vec<i8> = (0..n).map(|_| (rng.next_u64() % 3) as i8 - 1).collect();
+        let eta = STREAM_SECRET_CBD_ETA as u64;
+        let s0: Vec<i8> = (0..n).map(|_| (rng.next_u64() % (2 * eta + 1)) as i8 - eta as i8).collect();
+        let s1: Vec<i8> = (0..n).map(|_| (rng.next_u64() % (2 * eta + 1)) as i8 - eta as i8).collect();
         assert!(!secrets_related(&s0, &s1));
         let a = expand_a_block(&CRS, &p, 0, 0);
         let mask = |s: &[i8]| ring_mul_naive(&s.iter().map(|&v| res_q(v as i128)).collect::<Vec<_>>(), &a);
@@ -7341,8 +7640,31 @@ mod tests {
         }
         assert_eq!(StreamReinsPireProfile::Everyday80.params().cbd_eta(), 512);
         assert_eq!(StreamReinsPireProfile::Standard128.params().cbd_eta(), 256);
-        assert!(StreamReinsPireProfile::Everyday80.security().quantum_bits >= 80.0);
         assert!(StreamReinsPireProfile::Standard128.security().quantum_bits >= 128.0);
+    }
+
+    /// `Everyday80` keeps `STREAM_EV80_QUANTUM_FLOOR_BITS` of quantum Core-SVP after the ring-isometry shave, from
+    /// its actual `(n, q, secret, error)`, under both quantum sieving exponents; the Lean-certified table (which
+    /// also bounds the hybrids) agrees. The uniform-ternary secret it replaced misses the floor.
+    #[test]
+    fn everyday80_core_svp_floor_survives_isometry_shave() {
+        let ev = StreamReinsPireProfile::Everyday80.params();
+        let need = STREAM_EV80_QUANTUM_FLOOR_BITS + STREAM_ISOMETRY_SHAVE_BITS;
+        for coeff in [CORE_SVP_QUANTUM, CORE_SVP_QUANTUM_CONSERVATIVE] {
+            let est = ev.core_svp(coeff);
+            assert!(est.primal_bits >= need && est.dual_bits >= need, "Everyday80 at {coeff} beta: {est:?}");
+        }
+        let lean = StreamReinsPireProfile::Everyday80.security();
+        assert!(lean.quantum_bits >= need, "Lean hybrid floor {}", lean.quantum_bits);
+        // The table is the hybrid-inclusive floor: never above what primal and dual alone give.
+        assert!(lean.quantum_bits <= ev.core_svp(CORE_SVP_QUANTUM_CONSERVATIVE).bits() + 0.5);
+        let ternary = core_svp_estimate(ev.n, Q_STREAM, 2.0 / 3.0, STREAM_CBD_ETA as f64 / 2.0, CORE_SVP_QUANTUM_CONSERVATIVE);
+        assert!(ternary.bits() < need, "uniform ternary secret: {ternary:?}");
+        // The estimator reproduces the independently computed primal block sizes (GSA, ADPS16).
+        assert_eq!(core_svp_estimate(2048, Q_STREAM, 2.0 / 3.0, 256.0, CORE_SVP_QUANTUM).primal_beta, 322);
+        assert_eq!(ev.core_svp(CORE_SVP_QUANTUM).primal_beta, 333);
+        let std = StreamReinsPireProfile::Standard128.params().core_svp(CORE_SVP_QUANTUM_CONSERVATIVE);
+        assert!(std.bits() >= 128.0 + STREAM_ISOMETRY_SHAVE_BITS, "Standard128: {std:?}");
     }
 
     #[test]
@@ -7437,6 +7759,7 @@ mod tests {
             "STREAM_DEFAULT_ELL = 8;".to_string(),
             format!("STREAM_CBD_ETA_CONST = {STREAM_CBD_ETA};"),
             format!("STREAM_CBD_ETA_STD128_CONST = {STREAM_CBD_ETA_STD128};"),
+            format!("STREAM_SECRET_CBD_ETA_CONST = {STREAM_SECRET_CBD_ETA};"),
             format!("STREAM_SKETCH_TAU_CONST = {STREAM_SKETCH_TAU};"),
             format!("STREAM_Y_CHUNK_CONST = {Y_CHUNK};"),
             "\"dark-pouw/stream-reinspire/a-block/v1\"".to_string(),
@@ -8143,5 +8466,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn packed_subrow_slot_consumption_parity_reuse_rejection_and_tamper() {
+        let mut rng = SplitMix64::new(0x5B0B_8888);
+        // Ragged n_cols (75 across n=128) forces single-row slices to straddle output ring blocks `jb`.
+        let p = StreamParams::insecure_test(128);
+        let (k, n_cols, packed_rows, bc) = (45usize, 75usize, 8usize, 16usize);
+        let w = small_weight(k, n_cols, 15, &mut rng);
+        let (server, mask) = PackedStreamServerLayer::setup(&p, &CRS, 314, &w, packed_rows, bc).unwrap();
+        let entropy = SeedSource::FixedForBenchmark(b"subrow-slot-consumption");
+        let sketch = PackedDirectStreamSketch::build(&server.public, &w, &entropy).unwrap();
+
+        // 1. Sequential 1-row consumption across all R = 8 slots of ONE StreamSession & ONE prestaged mask.
+        let session = StreamSession::new_single(&p, &CRS, &entropy).unwrap();
+        let pre = server.prestage_mask(&w, &session.upload()[0]).unwrap();
+        let mut single_q_bytes = 0usize;
+        let mut single_r_bytes = 0usize;
+        for row_slot in 0..packed_rows {
+            let x_i16: Vec<i16> = (0..k).map(|_| ((rng.next_u64() % 1023) as i16) - 511).collect();
+            let (q, pend) = session
+                .query_packed_slice_i16(&server.public, &x_i16, row_slot, 1)
+                .expect("query_packed_slice_i16");
+            assert_eq!(q.packed_rows, 1);
+            assert_eq!(pend.row_offset(), row_slot);
+            assert_eq!(pend.send_rows(), 1);
+            assert_eq!(pend.active_rows(), 1);
+            let q_bytes = q.to_bytes();
+            assert_eq!(PackedStreamBatchQuery::from_bytes(&q_bytes).as_ref(), Some(&q));
+            single_q_bytes = q_bytes.len();
+
+            let (resp, _rec) = server
+                .apply_prestaged_scan_slice(&w, &q, &pre, row_slot)
+                .expect("apply_prestaged_scan_slice");
+            assert_eq!(resp.packed_rows, 1);
+            let r_bytes = resp.to_bytes();
+            assert_eq!(PackedStreamResponse::from_bytes(&r_bytes).as_ref(), Some(&resp));
+            single_r_bytes = r_bytes.len();
+
+            let got = session
+                .verify_and_decrypt_packed(pend, &server.public, &resp, &mask, &sketch)
+                .expect("verify_and_decrypt_packed slice");
+            let xi64: Vec<i64> = x_i16.iter().map(|&v| v as i64).collect();
+            let want: Vec<i64> = exact_int_gemm(&xi64, &w.w, 1, w.k, w.n)
+                .into_iter()
+                .map(|v| v as i64)
+                .collect();
+            assert_eq!(got, want, "sub-row slot {row_slot} exact parity");
+        }
+        assert_eq!(session.sk_reads(), packed_rows as u64);
+        // Any attempt to reuse ANY slot on the same session MUST fail closed with SecretReuse.
+        let dummy = vec![1i16; k];
+        for row_slot in 0..packed_rows {
+            assert_eq!(
+                session.query_packed_slice_i16(&server.public, &dummy, row_slot, 1).err(),
+                Some(StreamError::SecretReuse)
+            );
+        }
+
+        // 2. Mixed-width slices [0..3), [3..4), [4..6), [6..8) + overlap rejection + wire size check.
+        let sess_mix = StreamSession::new_single(&p, &CRS, &SeedSource::FixedForBenchmark(b"subrow-mix")).unwrap();
+        let pre_mix = server.prestage_mask(&w, &sess_mix.upload()[0]).unwrap();
+        let mut cursor = 0usize;
+        for width in [3usize, 1, 2, 2] {
+            let x_i8 = activations(&server.public.base, width, &mut rng);
+            let (q, pend) = sess_mix
+                .query_packed_slice(&server.public, &x_i8, cursor, width)
+                .unwrap();
+            let (resp, _) = server.apply_prestaged_scan_slice(&w, &q, &pre_mix, cursor).unwrap();
+            let got = sess_mix
+                .verify_and_decrypt_packed(pend, &server.public, &resp, &mask, &sketch)
+                .unwrap();
+            assert_eq!(got, clear_product(&x_i8, &w, width));
+            cursor += width;
+        }
+        assert_eq!(cursor, packed_rows);
+
+        // Compare 1-row wire bytes vs full R-row wire bytes.
+        let sess_full = StreamSession::new_single(&p, &CRS, &SeedSource::FixedForBenchmark(b"subrow-full")).unwrap();
+        let x_full = activations(&server.public.base, packed_rows, &mut rng);
+        let (q_full, _) = sess_full.query_packed_rows(&server.public, &x_full, packed_rows).unwrap();
+        let (r_full, _, _) = server.respond_packed_rows(&w, &q_full, &sess_full.upload()[0]).unwrap();
+        assert!(single_q_bytes * 6 < q_full.wire_bytes(), "1-row query must be ~8x smaller");
+        assert!(single_r_bytes * 6 < r_full.wire_bytes(), "1-row response must be ~8x smaller");
+
+        // 3. Tamper on non-zero row_offset slice MUST reject at sk_reads == 0 and retire the sketch.
+        let sess_t = StreamSession::new_single(&p, &CRS, &SeedSource::FixedForBenchmark(b"subrow-tamper")).unwrap();
+        let pre_t = server.prestage_mask(&w, &sess_t.upload()[0]).unwrap();
+        let x_t = activations(&server.public.base, 1, &mut rng);
+        let (q_t, pend_t) = sess_t.query_packed_slice(&server.public, &x_t, 5, 1).unwrap();
+        let (mut bad_r, _) = server.apply_prestaged_scan_slice(&w, &q_t, &pre_t, 5).unwrap();
+        bad_r.b_star[n_cols - 1] = addq(bad_r.b_star[n_cols - 1], 1);
+        assert_eq!(
+            sess_t.verify_and_decrypt_packed(pend_t, &server.public, &bad_r, &mask, &sketch),
+            Err(StreamReject::Direct)
+        );
+        assert_eq!(sess_t.sk_reads(), 0, "sk_reads MUST remain 0 on tampered sub-row slice");
+        assert!(sketch.is_retired(), "sketch MUST retire immediately on sub-row tamper");
     }
 }

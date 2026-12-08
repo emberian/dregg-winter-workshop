@@ -696,14 +696,14 @@ fn w_times_ext5(w: &IntWeight, v: &[B61Ext5]) -> Vec<B61Ext5> {
             for (&s, vx) in rc.iter().zip(vc) {
                 let sv = s as i128;
                 for (dst, &limb) in acc.iter_mut().zip(&vx.0) {
-                    *dst = dst.wrapping_add(sv * limb as i128);
+                    *dst = dst.wrapping_add(sv * limb.value() as i128);
                 }
             }
             for l in 0..5 {
                 tot[l] = add_p61(tot[l], res_signed_mod(acc[l], P61, reduce_p61_u128));
             }
         }
-        B61Ext5(tot)
+        B61Ext5::from_raw_u64s(tot).expect("canonical reduced limbs")
     })
 }
 
@@ -756,7 +756,7 @@ fn q5_lift_probes(st: &SettledStatement, z_max: u64, y5: &[i64], z: &[i32]) -> (
         h.absorb(&buf);
     }
     let mut rd = h.reader();
-    let v_p: Vec<B61Ext5> = (0..st.n).map(|_| B61Ext5(std::array::from_fn(|_| rd.next_below(P61)))).collect();
+    let v_p: Vec<B61Ext5> = (0..st.n).map(|_| rd.next_ext5()).collect();
     let v_m: Vec<[u64; 3]> = (0..st.n).map(|_| std::array::from_fn(|_| rd.next_below(M61))).collect();
     (v_p, v_m)
 }
@@ -801,7 +801,7 @@ pub fn settle_q5_lift(
     // limbs -- each `< 2^83`, 64 of them `< 2^89` -- and reduce once per 64-term chunk, instead of one
     // modular add per term. Same residues, bit for bit.
     let rows_ok = par_map(t_tok, |t| {
-        let (mut lhs_p, mut rhs_p) = (B61Ext5::ZERO, B61Ext5::ZERO);
+        let (mut lhs_p, mut rhs_p) = ([0u64; 5], [0u64; 5]);
         let (mut lhs_m, mut rhs_m) = ([0u64; 3], [0u64; 3]);
         for ((bc, wc), mc) in b_c[t * k..(t + 1) * k].chunks(64).zip(wv_p.chunks(64)).zip(wv_m.chunks(64)) {
             let (mut ap, mut am) = ([0u128; 5], [0u128; 3]);
@@ -809,14 +809,14 @@ pub fn settle_q5_lift(
                 let bp = small_res(b, P61) as u128;
                 let bm = small_res(b, M61) as u128;
                 for l in 0..5 {
-                    ap[l] += bp * wp.0[l] as u128;
+                    ap[l] += bp * wp.0[l].value() as u128;
                 }
                 for l in 0..3 {
                     am[l] += bm * wm_ch[l] as u128;
                 }
             }
             for l in 0..5 {
-                lhs_p.0[l] = add_p61(lhs_p.0[l], reduce_p61_u128(ap[l]));
+                lhs_p[l] = add_p61(lhs_p[l], reduce_p61_u128(ap[l]));
             }
             for l in 0..3 {
                 lhs_m[l] = add_m61(lhs_m[l], reduce_m61_u128(am[l]));
@@ -834,14 +834,14 @@ pub fn settle_q5_lift(
                 let xp = res_i128_p61(x) as u128;
                 let xm = res_i128_m61(x) as u128;
                 for l in 0..5 {
-                    rp[l] += xp * vx.0[l] as u128;
+                    rp[l] += xp * vx.0[l].value() as u128;
                 }
                 for l in 0..3 {
                     rm[l] += xm * mx[l] as u128;
                 }
             }
             for l in 0..5 {
-                rhs_p.0[l] = add_p61(rhs_p.0[l], reduce_p61_u128(rp[l]));
+                rhs_p[l] = add_p61(rhs_p[l], reduce_p61_u128(rp[l]));
             }
             for l in 0..3 {
                 rhs_m[l] = add_m61(rhs_m[l], reduce_m61_u128(rm[l]));
@@ -1623,7 +1623,7 @@ mod tests {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             s
         };
-        let v_p: Vec<B61Ext5> = (0..n).map(|_| B61Ext5(std::array::from_fn(|_| next() % P61))).collect();
+        let v_p: Vec<B61Ext5> = (0..n).map(|_| B61Ext5::from_u64s(std::array::from_fn(|_| next() % P61))).collect();
         let v_m: Vec<[u64; 3]> = (0..n).map(|_| std::array::from_fn(|_| next() % M61)).collect();
         let ref_times_ext5 = |v: &[B61Ext5]| -> Vec<B61Ext5> {
             (0..k)
@@ -1635,14 +1635,14 @@ mod tests {
                             let a = sv.unsigned_abs() as u128;
                             let acc = if sv >= 0 { &mut pos } else { &mut neg };
                             for (dst, &limb) in acc.iter_mut().zip(&vx.0) {
-                                *dst += a * limb as u128;
+                                *dst += a * limb.value() as u128;
                             }
                         }
                         for l in 0..5 {
                             tot[l] = add_p61(tot[l], sub_p61(reduce_p61_u128(pos[l]), reduce_p61_u128(neg[l])));
                         }
                     }
-                    B61Ext5(tot)
+                    B61Ext5::from_raw_u64s(tot).expect("canonical reduced limbs")
                 })
                 .collect()
         };
@@ -1965,7 +1965,7 @@ mod tests {
         let hex = |d: &Digest| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(hex(&st.a_digest), "591beb2bb81141493e1eb30eb44b8c219690d8183f80f348f7e30d4bf0de40be");
         assert_eq!(hex(&st.w_digest), "c3abc0e34694f8e91b67efe8eed521710b4d24c759c84d2226bac8466d4cbc16");
-        assert_eq!((vp[0].0[0], vm[0][0]), (791_973_122_791_134_058, 56_359_847_569_286_415));
+        assert_eq!((vp[0].0[0].value(), vm[0][0]), (791_973_122_791_134_058, 56_359_847_569_286_415));
     }
 
     #[test]

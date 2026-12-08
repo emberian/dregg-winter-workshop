@@ -70,15 +70,15 @@ fn ext5_is_a_field_on_samples() {
     let mut h = TurboShake256::new(0x30);
     h.absorb(b"ext5");
     for _ in 0..50 {
-        let a = Ext5::sample(&mut h);
-        let b = Ext5::sample(&mut h);
-        let c = Ext5::sample(&mut h);
-        assert_eq!(a.mul(b), b.mul(a));
-        assert_eq!(a.mul(b).mul(c), a.mul(b.mul(c)));
-        assert_eq!(a.mul(b.add(c)), a.mul(b).add(a.mul(c)));
+        let a = field::sample_ext5(&mut h);
+        let b = field::sample_ext5(&mut h);
+        let c = field::sample_ext5(&mut h);
+        assert_eq!(a * b, b * a);
+        assert_eq!((a * b) * c, a * (b * c));
+        assert_eq!(a * (b + c), a * b + a * c);
     }
-    let x = Ext5([0, 1, 0, 0, 0]);
-    assert_eq!(x.mul(x).mul(x).mul(x).mul(x), Ext5([5, 1, 0, 0, 0]));
+    let x = Ext5::from_u64s([0, 1, 0, 0, 0]);
+    assert_eq!(x * x * x * x * x, Ext5::from_u64s([5, 1, 0, 0, 0]));
 }
 
 
@@ -120,14 +120,14 @@ fn sum3(v: [&[u64]; 3], k: usize) -> u64 {
 fn silent_triples_are_correct_and_authenticated() {
     let (c, pp) = three_custodians();
     let t: [TripleShare; 3] = std::array::from_fn(|i| c[i].triples(&pp, 5).unwrap());
-    let alpha = c[0].alpha_share().add(c[1].alpha_share()).add(c[2].alpha_share());
+    let alpha = c[0].alpha_share() + c[1].alpha_share() + c[2].alpha_share();
     for k in 0..RING_N {
         let x = sum3([&t[0].x.val, &t[1].x.val, &t[2].x.val], k);
         let y = sum3([&t[0].y.val, &t[1].y.val, &t[2].y.val], k);
         let z = sum3([&t[0].z, &t[1].z, &t[2].z], k);
         assert_eq!(z, field::mul(x, y));
-        let m = t[0].x.mac[k].add(t[1].x.mac[k]).add(t[2].x.mac[k]);
-        assert_eq!(m, alpha.scale(x));
+        let m = t[0].x.mac[k] + t[1].x.mac[k] + t[2].x.mac[k];
+        assert_eq!(m, alpha.mul_base_u64(x));
     }
     for i in 0..3 {
         assert_eq!(t[i].x.rep.own, t[(i + 1) % 3].x.rep.prev);
@@ -139,12 +139,12 @@ fn silent_triples_are_correct_and_authenticated() {
 #[test]
 fn direct_stream_scales_with_exact_len_and_pair_known_auth() {
     let (c, pp) = three_custodians();
-    let alpha = c[0].alpha_share().add(c[1].alpha_share()).add(c[2].alpha_share());
+    let alpha = c[0].alpha_share() + c[1].alpha_share() + c[2].alpha_share();
     // Works for tiny len = 1 and len > RING_N without truncation waste.
     let small: [AuthShare; 3] = std::array::from_fn(|i| c[i].auth_vector(&pp, 1, 0, 1).unwrap());
     let x = sum3([&small[0].val, &small[1].val, &small[2].val], 0);
-    let m = small[0].mac[0].add(small[1].mac[0]).add(small[2].mac[0]);
-    assert_eq!(m, alpha.scale(x));
+    let m = small[0].mac[0] + small[1].mac[0] + small[2].mac[0];
+    assert_eq!(m, alpha.mul_base_u64(x));
     let big: [AuthShare; 3] = std::array::from_fn(|i| c[i].auth_vector(&pp, 2, 0, RING_N + 17).unwrap());
     assert_eq!(big[0].val.len(), RING_N + 17);
     // pair_known_auth authenticates a pair-known scalar with zero messages.
@@ -152,7 +152,7 @@ fn direct_stream_scales_with_exact_len_and_pair_known_auth() {
         let v = 123_456_789u64;
         let parts: [(u64, Ext5); 3] = std::array::from_fn(|i| c[i].pair_known_auth(pair, v));
         assert_eq!(field::add(field::add(parts[0].0, parts[1].0), parts[2].0), v);
-        assert_eq!(parts[0].1.add(parts[1].1).add(parts[2].1), alpha.scale(v));
+        assert_eq!(parts[0].1 + parts[1].1 + parts[2].1, alpha.mul_base_u64(v));
     }
 }
 
@@ -208,7 +208,7 @@ fn generalized_cnf_committees_triples_macs_dots_and_sacrifice() {
     ] {
         let (c, pp, _) = n_custodians(n_parties, threshold);
         assert_eq!(c.len(), n_parties);
-        let alpha = c.iter().fold(Ext5::ZERO, |acc, p| acc.add(p.alpha_share()));
+        let alpha = c.iter().fold(Ext5::ZERO, |acc, p| acc + p.alpha_share());
 
         let t: Vec<TripleShare> = c.iter().map(|p| p.triples_len(&pp, 11, len).unwrap()).collect();
         let t2: Vec<TripleShare> = c.iter().map(|p| p.triples_len(&pp, 12, len).unwrap()).collect();
@@ -222,10 +222,10 @@ fn generalized_cnf_committees_triples_macs_dots_and_sacrifice() {
             let y = sum_n(&ys, k);
             let z = sum_n(&zs, k);
             assert_eq!(z, field::mul(x, y), "triple mismatch for ({threshold}, {n_parties}) at {k}");
-            let mx = t.iter().fold(Ext5::ZERO, |acc, s| acc.add(s.x.mac[k]));
-            let my = t.iter().fold(Ext5::ZERO, |acc, s| acc.add(s.y.mac[k]));
-            assert_eq!(mx, alpha.scale(x), "x MAC mismatch for ({threshold}, {n_parties}) at {k}");
-            assert_eq!(my, alpha.scale(y), "y MAC mismatch for ({threshold}, {n_parties}) at {k}");
+            let mx = t.iter().fold(Ext5::ZERO, |acc, s| acc + s.x.mac[k]);
+            let my = t.iter().fold(Ext5::ZERO, |acc, s| acc + s.y.mac[k]);
+            assert_eq!(mx, alpha.mul_base_u64(x), "x MAC mismatch for ({threshold}, {n_parties}) at {k}");
+            assert_eq!(my, alpha.mul_base_u64(y), "y MAC mismatch for ({threshold}, {n_parties}) at {k}");
             expected_dot = field::add(expected_dot, z);
         }
 
@@ -241,9 +241,9 @@ fn generalized_cnf_committees_triples_macs_dots_and_sacrifice() {
             let v = 987_654_321u64;
             let parts: Vec<(u64, Ext5)> = c.iter().map(|p| p.pair_known_auth(pair, v)).collect();
             let v_sum = parts.iter().fold(0u64, |acc, (x, _)| field::add(acc, *x));
-            let m_sum = parts.iter().fold(Ext5::ZERO, |acc, (_, m)| acc.add(*m));
+            let m_sum = parts.iter().fold(Ext5::ZERO, |acc, (_, m)| acc + *m);
             assert_eq!(v_sum, v, "pair_known_auth val for ({threshold}, {n_parties}) subset {pair}");
-            assert_eq!(m_sum, alpha.scale(v), "pair_known_auth mac for ({threshold}, {n_parties}) subset {pair}");
+            assert_eq!(m_sum, alpha.mul_base_u64(v), "pair_known_auth mac for ({threshold}, {n_parties}) subset {pair}");
         }
 
         // N-party sacrifice accepts honest triples and rejects tampering.
