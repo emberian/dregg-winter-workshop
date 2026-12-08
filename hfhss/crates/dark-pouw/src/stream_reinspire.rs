@@ -72,6 +72,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub mod colshard;
+pub mod sketch_io;
+
 // ---------------------------------------------------------------------------------------------------------
 // Moduli
 // ---------------------------------------------------------------------------------------------------------
@@ -5601,6 +5604,8 @@ pub enum BundleError {
     TrailingBytes,
     /// A field is out of its range (residue `>= q`, `delta_bits`, shape, profile, parameters).
     Invalid,
+    /// The sketch has retired: persisting it would let a reload forget the failure.
+    Retired,
 }
 
 /// A layer record with its direct sketch: all a thin client needs to verify a layer's responses, without the
@@ -5647,6 +5652,57 @@ fn profile_tag(p: &StreamParams) -> u8 {
     }
 }
 
+/// Canonical little-endian layer record: ring parameters and profile, `seed`, shape, window, digests.
+fn encode_layer_record(lp: &StreamLayerParams, o: &mut Vec<u8>) {
+    for v in [lp.params.n as u32, lp.params.q_bits, lp.params.z_bits, lp.params.ell as u32] {
+        o.extend_from_slice(&v.to_le_bytes());
+    }
+    o.push(profile_tag(&lp.params));
+    o.extend_from_slice(&lp.seed);
+    for v in [lp.layer, lp.k as u64, lp.n_cols as u64] {
+        o.extend_from_slice(&v.to_le_bytes());
+    }
+    o.extend_from_slice(&lp.delta_bits.to_le_bytes());
+    for v in [lp.msg_abs_max as u64, lp.col_l1_max, lp.col_l2sq_max, lp.max_rows as u64, lp.noise_bound] {
+        o.extend_from_slice(&v.to_le_bytes());
+    }
+    o.extend_from_slice(&lp.w_digest);
+    o.extend_from_slice(&lp.mask_digest);
+}
+
+/// Strict inverse of [`encode_layer_record`]: re-validates the parameters, profile, shape and window.
+fn decode_layer_record(r: &mut Reader<'_>) -> Result<StreamLayerParams, BundleError> {
+    let (n, q_bits, z_bits, ell) = (r.u32()? as usize, r.u32()?, r.u32()?, r.u32()? as usize);
+    let profile = match r.take(1)?[0] {
+        0 => None,
+        1 => Some(StreamReinsPireProfile::Everyday80),
+        2 => Some(StreamReinsPireProfile::Standard128),
+        3 => Some(StreamReinsPireProfile::Std128L127),
+        _ => return Err(BundleError::Invalid),
+    };
+    if !(n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n)) {
+        return Err(BundleError::Invalid);
+    }
+    let params = StreamParams { n, q_bits, z_bits, ell, profile };
+    if profile.is_some_and(|pr| pr.params() != params) || params.validate().is_err() {
+        return Err(BundleError::Invalid);
+    }
+    let seed = r.digest()?;
+    let (layer, k, n_cols) = (r.u64()?, r.u64()? as usize, r.u64()? as usize);
+    let delta_bits = r.u32()?;
+    let (msg, l1, l2, max_rows, noise_bound) = (r.u64()?, r.u64()?, r.u64()?, r.u64()? as usize, r.u64()?);
+    let (w_digest, mask_digest) = (r.digest()?, r.digest()?);
+    if k == 0 || n_cols == 0 || max_rows == 0 || !(4..=54).contains(&delta_bits)
+        || msg < 1 || msg > i64::MAX as u64 || noise_bound >= (1u64 << delta_bits) / 2 || k > 1 << 24 || n_cols > 1 << 24
+    {
+        return Err(BundleError::Invalid);
+    }
+    Ok(StreamLayerParams {
+        params, seed, layer, k, n_cols, delta_bits, msg_abs_max: msg as i64, col_l1_max: l1, col_l2sq_max: l2, max_rows,
+        w_digest, mask_digest, noise_bound,
+    })
+}
+
 impl SketchBundle {
     pub fn new(layer: StreamLayerParams, sketch: DirectStreamSketch) -> Self {
         Self { layer, sketch }
@@ -5656,20 +5712,7 @@ impl SketchBundle {
         let (lp, sk) = (&self.layer, &self.sketch);
         let mut o = Vec::new();
         o.extend_from_slice(BUNDLE_MAGIC);
-        for v in [lp.params.n as u32, lp.params.q_bits, lp.params.z_bits, lp.params.ell as u32] {
-            o.extend_from_slice(&v.to_le_bytes());
-        }
-        o.push(profile_tag(&lp.params));
-        o.extend_from_slice(&lp.seed);
-        for v in [lp.layer, lp.k as u64, lp.n_cols as u64] {
-            o.extend_from_slice(&v.to_le_bytes());
-        }
-        o.extend_from_slice(&lp.delta_bits.to_le_bytes());
-        for v in [lp.msg_abs_max as u64, lp.col_l1_max, lp.col_l2sq_max, lp.max_rows as u64, lp.noise_bound] {
-            o.extend_from_slice(&v.to_le_bytes());
-        }
-        o.extend_from_slice(&lp.w_digest);
-        o.extend_from_slice(&lp.mask_digest);
+        encode_layer_record(lp, &mut o);
         o.extend_from_slice(&sk.rho_seed);
         o.extend_from_slice(&(sk.c.len() as u32).to_le_bytes());
         let flat_c: Vec<u64> = sk.c.iter().flatten().flatten().copied().collect();
@@ -5686,38 +5729,13 @@ impl SketchBundle {
         if r.take(8)? != BUNDLE_MAGIC {
             return Err(BundleError::Magic);
         }
-        let (n, q_bits, z_bits, ell) = (r.u32()? as usize, r.u32()?, r.u32()?, r.u32()? as usize);
-        let tag = r.take(1)?[0];
-        let profile = match tag {
-            0 => None,
-            1 => Some(StreamReinsPireProfile::Everyday80),
-            2 => Some(StreamReinsPireProfile::Standard128),
-            3 => Some(StreamReinsPireProfile::Std128L127),
-            _ => return Err(BundleError::Invalid),
-        };
-        if !(n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&n)) {
-            return Err(BundleError::Invalid);
-        }
-        let params = StreamParams { n, q_bits, z_bits, ell, profile };
-        if profile.is_some_and(|pr| pr.params() != params) || params.validate().is_err() {
-            return Err(BundleError::Invalid);
-        }
-        let seed = r.digest()?;
-        let (layer, k, n_cols) = (r.u64()?, r.u64()? as usize, r.u64()? as usize);
-        let delta_bits = r.u32()?;
-        let (msg, l1, l2, max_rows, noise_bound) = (r.u64()?, r.u64()?, r.u64()?, r.u64()? as usize, r.u64()?);
-        let (w_digest, mask_digest) = (r.digest()?, r.digest()?);
+        let lp = decode_layer_record(&mut r)?;
+        let (params, layer, k, n_cols, ell, n) = (lp.params, lp.layer, lp.k, lp.n_cols, lp.params.ell, lp.params.n);
         let rho_seed = r.digest()?;
         let tau_probes = r.u32()? as usize;
-        if k == 0 || n_cols == 0 || max_rows == 0 || !(4..=54).contains(&delta_bits) || tau_probes == 0 || tau_probes > 64
-            || msg < 1 || msg > i64::MAX as u64 || noise_bound >= (1u64 << delta_bits) / 2 || k > 1 << 24 || n_cols > 1 << 24
-        {
+        if tau_probes == 0 || tau_probes > 64 {
             return Err(BundleError::Invalid);
         }
-        let lp = StreamLayerParams {
-            params, seed, layer, k, n_cols, delta_bits, msg_abs_max: msg as i64, col_l1_max: l1, col_l2sq_max: l2, max_rows,
-            w_digest, mask_digest, noise_bound,
-        };
         let c_len = tau_probes * ell * n;
         let c_bytes = (c_len * STREAM_Q_BITS as usize).div_ceil(8);
         let flat_c = unpack_bits(r.take(c_bytes)?, STREAM_Q_BITS, c_len).ok_or(BundleError::Invalid)?;
@@ -5817,6 +5835,29 @@ fn packed_mask_public_digest(
     h.digest()
 }
 
+/// Column-norm bounds a layer's window is derived from: `max |w|`, `max_n sum_k w^2`, `max_n sum_k |w|`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WeightEnvelope {
+    pub wmax: u32,
+    pub col_l2sq_max: u64,
+    pub col_l1_max: u64,
+}
+
+impl WeightEnvelope {
+    /// The smallest envelope covering every weight in `ws`.
+    pub fn of<'a>(ws: impl IntoIterator<Item = &'a IntWeight>) -> Self {
+        ws.into_iter().fold(Self::default(), |e, w| Self {
+            wmax: e.wmax.max(w.wmax),
+            col_l2sq_max: e.col_l2sq_max.max(w.col_l2sq_max),
+            col_l1_max: e.col_l1_max.max(w.col_l1_max),
+        })
+    }
+
+    pub fn covers(&self, w: &IntWeight) -> bool {
+        w.wmax <= self.wmax && w.col_l2sq_max <= self.col_l2sq_max && w.col_l1_max <= self.col_l1_max
+    }
+}
+
 /// Public per-layer descriptor for multi-row ring-slot packed `StreamReinsPIRe`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackedStreamLayerParams {
@@ -5841,6 +5882,24 @@ impl PackedStreamLayerParams {
         block_cols: usize,
         mask_digest: Digest,
     ) -> Result<Self, StreamError> {
+        Self::derive_in_envelope(params, seed, layer, w, packed_rows, block_cols, mask_digest, &WeightEnvelope::of([w]))
+    }
+
+    /// [`Self::derive`] with the window (`Delta`, `msg_abs_max`, column norms) taken from `env`, which must
+    /// cover `w`. Layers derived in one envelope share `Delta` and the activation window, so one
+    /// [`PackedStreamBatchQuery`] is valid for all of them (the column shards of
+    /// [`colshard::ColShardedLayer`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_in_envelope(
+        params: &StreamParams,
+        seed: &Digest,
+        layer: u64,
+        w: &IntWeight,
+        packed_rows: usize,
+        block_cols: usize,
+        mask_digest: Digest,
+        env: &WeightEnvelope,
+    ) -> Result<Self, StreamError> {
         params.validate()?;
         if packed_rows == 0
             || block_cols == 0
@@ -5851,9 +5910,12 @@ impl PackedStreamLayerParams {
         {
             return Err(StreamError::Shape);
         }
+        if !env.covers(w) {
+            return Err(StreamError::Weight);
+        }
         let entries = packed_rows.checked_mul(w.n).ok_or(StreamError::Weight)?;
         let (delta_bits, msg_abs_max, noise_bound) =
-            params.window(w.wmax as u64, w.col_l2sq_max, entries).ok_or(StreamError::Weight)?;
+            params.window(env.wmax as u64, env.col_l2sq_max, entries).ok_or(StreamError::Weight)?;
         let base = StreamLayerParams {
             params: *params,
             seed: *seed,
@@ -5862,8 +5924,8 @@ impl PackedStreamLayerParams {
             n_cols: w.n,
             delta_bits,
             msg_abs_max,
-            col_l1_max: w.col_l1_max,
-            col_l2sq_max: w.col_l2sq_max,
+            col_l1_max: env.col_l1_max,
+            col_l2sq_max: env.col_l2sq_max,
             max_rows: packed_rows,
             w_digest: weight_digest_i8(&w.w, w.k, w.n),
             mask_digest,
@@ -6337,6 +6399,19 @@ impl PackedStreamServerLayer {
         packed_rows: usize,
         block_cols: usize,
     ) -> Result<(Self, StreamMaskPublic), StreamError> {
+        Self::setup_in_envelope(params, seed, layer, w, packed_rows, block_cols, &WeightEnvelope::of([w]))
+    }
+
+    /// [`Self::setup`] with the layer window derived from `env` ([`PackedStreamLayerParams::derive_in_envelope`]).
+    pub fn setup_in_envelope(
+        params: &StreamParams,
+        seed: &Digest,
+        layer: u64,
+        w: &IntWeight,
+        packed_rows: usize,
+        block_cols: usize,
+        env: &WeightEnvelope,
+    ) -> Result<(Self, StreamMaskPublic), StreamError> {
         params.validate()?;
         if packed_rows == 0
             || block_cols == 0
@@ -6367,7 +6442,8 @@ impl PackedStreamServerLayer {
             &mask.a1,
             &mask.a2,
         );
-        let public = PackedStreamLayerParams::derive(params, seed, layer, w, packed_rows, block_cols, digest)?;
+        let public =
+            PackedStreamLayerParams::derive_in_envelope(params, seed, layer, w, packed_rows, block_cols, digest, env)?;
         Ok((Self { public }, mask))
     }
 
@@ -6685,11 +6761,32 @@ impl PackedDirectStreamSketch {
             return Err(StreamError::Weight);
         }
         let rho_seed = entropy.draw(b"dark-pouw/stream-reinspire/packed-sketch");
-        let n_cols = plp.base.n_cols;
-        let total_outputs = plp.packed_rows * n_cols;
+        let total_outputs = plp.packed_rows * plp.base.n_cols;
         let rho: Vec<Vec<u64>> = (0..tau_probes)
             .map(|t| packed_rho_live(&rho_seed, p, plp.base.layer, plp.packed_rows, plp.block_cols, t, total_outputs))
             .collect();
+        Self::build_with_probes(plp, w, rho)
+    }
+
+    /// Build from explicit probes `rho[t]` (`packed_rows * n_cols` residues each, row-major by
+    /// `(row_slot, col)`). `u` and `c_rows` are `F_q`-linear in `rho`, which is what
+    /// [`Self::from_linear_shares`] relies on.
+    pub fn build_with_probes(
+        plp: &PackedStreamLayerParams,
+        w: &IntWeight,
+        rho: Vec<Vec<u64>>,
+    ) -> Result<Self, StreamError> {
+        let p = &plp.base.params;
+        p.validate()?;
+        if weight_digest_i8(&w.w, w.k, w.n) != plp.base.w_digest || w.k != plp.base.k || w.n != plp.base.n_cols {
+            return Err(StreamError::Weight);
+        }
+        let n_cols = plp.base.n_cols;
+        let total_outputs = plp.packed_rows * n_cols;
+        let tau_probes = rho.len();
+        if tau_probes == 0 || rho.iter().any(|r| r.len() != total_outputs || r.iter().any(|&v| v >= Q_STREAM)) {
+            return Err(StreamError::Shape);
+        }
         let eng = PackedEngine::new(p, &plp.base.seed, plp.base.layer, w, plp.packed_rows, plp.block_cols);
         let n = p.n;
         let ell = p.ell;

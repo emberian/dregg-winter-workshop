@@ -73,6 +73,8 @@ use crate::stream_dispute::{
 };
 use crate::worker_ed448::{WorkerQueryAuth, WorkerReceiptError, WorkerStreamReceipt};
 
+pub mod colshard;
+
 /// Authentication and signed-receipt scheme used between [`GrieflessStreamWorkerPool`] and its
 /// [`StreamWorker`] instances.
 ///
