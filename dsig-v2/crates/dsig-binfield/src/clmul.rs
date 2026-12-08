@@ -615,7 +615,8 @@ unsafe fn additive_fft_chunk_arm(
 ) {
     use core::arch::aarch64::*;
 
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
     unsafe fn reduce_pair_arm(p0: u128, p1: u128) -> [u64; 2] {
         // SAFETY: little-endian 128-bit values reinterpret directly as `(lo, hi)` `uint64x2_t`.
         let v0: uint64x2_t = unsafe { core::mem::transmute(p0) };
