@@ -36,6 +36,13 @@ Formalizes asynchronous multi-party `MixedJoint` assembly without a central witn
    * `coReceiptEnvelope` lifts the assembled 2-party turn into a well-shaped `EnvelopeBucket.small`
      `TurnEnvelope` (supporting both eternal and `MortalNullifierRing` `expiryEra` routing!),
      accepted by `PanZk.Layerless.Spine.spineStep` (`spineStep_carries_coReceipt`).
+4. **`k`-party batch clearing (`BatchCoReceipt`, `2 ≤ k ≤ 8`):** `k` makers post half-turns
+   offline, an untrusted matcher fills every residual membrane with one clearing vector and
+   assembles one joint (`assembleBatchCoReceipts`). `batchCoReceipt_conserves_and_zero_leakage`:
+   balanced deltas commit and conserve, every maker's policy holds on its genuine hidden state
+   under the one clearing vector or the membrane hash collides, and no published residual circuit
+   depends on hidden state. The batch rides in a `large` envelope padded to eight slots whose
+   silhouette does not show `k` (`batchEnvelope_silhouette`, `spineStep_carries_batchCoReceipt`).
 -/
 
 namespace PanZk.Bushel
@@ -646,6 +653,203 @@ def tooth_coreceipt_handoff_salt_mismatch_collision {X Z : Type}
        fun hPre => hEqSalt (encodePortPreimage_injective hPre).2,
        legA.opens_port.trans legB.opens_port.symm⟩
 
+/-! ## 5c. `k`-Party Batch Clearing (`BatchCoReceipt`)
+
+`k` makers (`2 ≤ k ≤ 8`) each post a half-turn offline: a private leg, a salted port commitment
+and a residual membrane captured from their own hidden state. No maker sees another's witness. An
+untrusted matcher then supplies one clearing vector, the same hole arguments for every membrane,
+and assembles the `k` legs into one `MixedJoint`. The turn rides in a `large` envelope padded to
+eight slots, so an observer does not learn `k`.
+
+* `assembleBatchCoReceipts_deltas?`: the joint's deltas are the makers' deltas, in order.
+* **`batchCoReceipt_conserves_and_zero_leakage`**: when the deltas balance, the joint commits and
+  conserves every asset across all owners; every maker's membrane policy holds on that maker's
+  genuine hidden state under the one clearing vector, or the membrane hash collides; and every
+  published residual circuit is the same whatever the hidden state and salt it was captured from.
+* `batchEnvelope_silhouette`: the envelope looks the same for every `k ≤ 8`.
+* `spineStep_carries_batchCoReceipt`: an accepted spine block carrying the envelope appends every
+  maker's output commitment and spends every eternal maker's input. -/
+
+/-- One maker's half-turn in a batch. -/
+structure BatchHalfTurn where
+  owner : Nat
+  vk : Digest50
+  leg : PrivLeg
+  portCommit : Anchor50
+  vkResidual : ResidualCircuitVk
+  cMembrane : Digest50
+
+/-- The maker's leg in the assembled joint. -/
+def BatchHalfTurn.toLeg (h : BatchHalfTurn) : Leg :=
+  { owner := h.owner, vk := h.vk, body := .priv h.leg }
+
+/-- Assemble the half-turns of a batch into one joint. -/
+def assembleBatchCoReceipts (hs : List BatchHalfTurn) : MixedJoint :=
+  hs.map BatchHalfTurn.toLeg
+
+/-- The deltas of all makers, in order. -/
+def batchDeltas : List BatchHalfTurn → DeltaVec
+  | [] => []
+  | h :: hs => h.leg.deltas ++ batchDeltas hs
+
+theorem assembleBatchCoReceipts_deltas? : ∀ hs : List BatchHalfTurn,
+    MixedJoint.deltas? (assembleBatchCoReceipts hs) = some (batchDeltas hs)
+  | [] => rfl
+  | h :: hs => by
+    have ih := assembleBatchCoReceipts_deltas? hs
+    show MixedJoint.deltas? (h.toLeg :: assembleBatchCoReceipts hs) =
+      some (h.leg.deltas ++ batchDeltas hs)
+    simp only [MixedJoint.deltas?, BatchHalfTurn.toLeg, LegBody.deltas?, ih]
+
+/-- A verified fill of one maker's residual membrane with the batch's clearing vector. -/
+structure VerifiedBatchFill (HMem : List UInt8 → Digest50) (tables : List (List Word64))
+    (h : BatchHalfTurn) (clearing outputs : List Word64) where
+  hidFill : List Word64
+  saltFill : Vector Word64 4
+  commit_eq : commitMembraneState HMem hidFill saltFill = h.cMembrane
+  eval_eq : evalMembraneOutputs tables [] hidFill clearing h.vkResidual.residualOutputs = outputs
+  lut_safe : membraneOutputsLutSafe tables [] hidFill clearing h.vkResidual.residualOutputs = true
+  pred_accepts : outputs.head? = some 1#64
+
+/-- One maker: the published half-turn, and the policy and hidden state its membrane was
+captured from. The hidden fields stay with the maker; the theorems speak about them. -/
+structure BatchMaker (HMem : List UInt8 → Digest50) (tables : List (List Word64)) where
+  half : BatchHalfTurn
+  spec : BushelMembraneSpec
+  pub : List Word64
+  hidOwner : List Word64
+  saltOwner : Vector Word64 4
+  capVk : half.vkResidual =
+    (captureBushelMembrane HMem tables spec pub hidOwner saltOwner).vkResidual
+  capCm : half.cMembrane =
+    (captureBushelMembrane HMem tables spec pub hidOwner saltOwner).membraneCommitment
+
+/-- **One maker's policy under the clearing vector.** A verified fill of the maker's residual
+membrane with `clearing` shows the maker's own unspecialized policy accepting on the maker's
+genuine hidden state with the same `clearing`, LUT-safe, or the membrane hash collides. -/
+theorem batchFill_policy_or_collision {HMem : List UInt8 → Digest50}
+    {tables : List (List Word64)} (m : BatchMaker HMem tables) (clearing outputs : List Word64)
+    (f : VerifiedBatchFill HMem tables m.half clearing outputs) :
+    HasHashCollision HMem ∨
+      (evalMembraneOutputs tables m.pub m.hidOwner clearing m.spec.outputs = outputs ∧
+        outputs.head? = some 1#64 ∧
+        membraneOutputsLutSafe tables m.pub m.hidOwner clearing m.spec.outputs = true) := by
+  by_cases hPre : encodeMembranePreimage f.hidFill f.saltFill =
+      encodeMembranePreimage m.hidOwner m.saltOwner
+  · have hPair := encodeMembranePreimage_injective hPre
+    refine .inr ⟨?_, f.pred_accepts, ?_⟩
+    · have h1 := f.eval_eq
+      rw [m.capVk, hPair.1] at h1
+      rw [← h1]
+      exact (futamuraMembrane_eval_eq HMem tables m.spec m.pub m.hidOwner clearing
+        m.saltOwner).symm
+    · have h2 := f.lut_safe
+      rw [m.capVk, hPair.1] at h2
+      rw [← h2]
+      exact (futamuraMembrane_lutSafe_preserved HMem tables m.spec m.pub m.hidOwner clearing
+        m.saltOwner).symm
+  · exact .inl ⟨⟨encodeMembranePreimage f.hidFill f.saltFill,
+      encodeMembranePreimage m.hidOwner m.saltOwner, hPre, f.commit_eq.trans m.capCm⟩⟩
+
+/-- **`k`-party batch clearing: conservation, policies, zero leakage.** Let `k` makers post their
+half-turns and an untrusted matcher supply one clearing vector `clearing` with a verified fill of
+every maker's membrane. If the makers' deltas balance, then
+
+1. the assembled joint commits, and for every `n` above every maker's owner index it conserves
+   every asset across the `n` owners;
+2. for every maker, the maker's own policy accepts on the maker's genuine hidden state under the
+   same `clearing`, LUT-safe, or the membrane hash collides;
+3. every maker's published residual circuit is the one captured from any hidden state and any
+   salt: it carries nothing of the maker's state. -/
+theorem batchCoReceipt_conserves_and_zero_leakage (HMem : List UInt8 → Digest50)
+    (tables : List (List Word64)) (ms : List (BatchMaker HMem tables)) (clearing : List Word64)
+    (outs : BatchMaker HMem tables → List Word64)
+    (fills : ∀ m ∈ ms, VerifiedBatchFill HMem tables m.half clearing (outs m))
+    (hbal : Balanced (batchDeltas (ms.map BatchMaker.half))) :
+    (MixedJoint.Commits (assembleBatchCoReceipts (ms.map BatchMaker.half)) ∧
+      ∀ (n : Nat), (∀ m ∈ ms, m.half.owner < n) → ∀ (h : Holdings) (a : AssetId),
+        ∃ es, MixedJoint.entries? (assembleBatchCoReceipts (ms.map BatchMaker.half)) = some es ∧
+          total (settle h es) a n = total h a n) ∧
+    (∀ m ∈ ms, HasHashCollision HMem ∨
+      (evalMembraneOutputs tables m.pub m.hidOwner clearing m.spec.outputs = outs m ∧
+        (outs m).head? = some 1#64 ∧
+        membraneOutputsLutSafe tables m.pub m.hidOwner clearing m.spec.outputs = true)) ∧
+    (∀ m ∈ ms, ∀ (hid : List Word64) (salt : Vector Word64 4),
+      (captureBushelMembrane HMem tables m.spec m.pub hid salt).vkResidual = m.half.vkResidual) := by
+  have hComm : MixedJoint.Commits (assembleBatchCoReceipts (ms.map BatchMaker.half)) :=
+    ⟨_, assembleBatchCoReceipts_deltas? _, hbal⟩
+  refine ⟨⟨hComm, fun n hown h a => ?_⟩, fun m hm => batchFill_policy_or_collision m clearing
+    (outs m) (fills m hm), fun m _ hid salt => ?_⟩
+  · refine MixedJoint.commit_conserves _ n (fun l hl => ?_) hComm h a
+    obtain ⟨hh, hhm, rfl⟩ := List.mem_map.mp hl
+    obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hhm
+    exact hown m hm
+  · rw [m.capVk]
+    exact residualTopology_independent_of_hiddenState HMem tables m.spec m.pub hid m.hidOwner
+      salt m.saltOwner
+
+/-- Pad a list of digests to the eight slots of a `large` envelope with `pad 0, pad 1, …`. -/
+def padTo8 (xs : List Digest50) (pad : Nat → Digest50) : List Digest50 :=
+  xs ++ (List.range (8 - xs.length)).map pad
+
+theorem padTo8_length (xs : List Digest50) (pad : Nat → Digest50) (h : xs.length ≤ 8) :
+    (padTo8 xs pad).length = 8 := by
+  simp [padTo8]
+  omega
+
+/-- The envelope of an assembled batch: the makers' input commitments as nullifiers and their
+output commitments, each padded to eight slots. -/
+def batchCoReceiptEnvelope (era : UInt8) (proof : Digest50) (expiryEra : Option UInt64)
+    (hs : List BatchHalfTurn) (padNf padCm : Nat → Digest50) : TurnEnvelope where
+  nfs := (padTo8 (hs.map fun h => h.leg.before) padNf).toArray
+  cms := (padTo8 (hs.map fun h => h.leg.after) padCm).toArray
+  eraIdx := era
+  bucket := .large
+  proofDigest := proof
+  expiryEra := expiryEra
+
+theorem batchCoReceiptEnvelope_wellShaped (era : UInt8) (proof : Digest50)
+    (expiryEra : Option UInt64) (hs : List BatchHalfTurn) (padNf padCm : Nat → Digest50)
+    (hk : hs.length ≤ 8) :
+    (batchCoReceiptEnvelope era proof expiryEra hs padNf padCm).wellShaped = true := by
+  have h1 := padTo8_length (hs.map fun h => h.leg.before) padNf (by simpa using hk)
+  have h2 := padTo8_length (hs.map fun h => h.leg.after) padCm (by simpa using hk)
+  simp [batchCoReceiptEnvelope, TurnEnvelope.wellShaped, EnvelopeBucket.k, h1, h2]
+
+/-- **The envelope does not show `k`.** Every batch of at most eight makers has the silhouette of
+a full `large` envelope. -/
+theorem batchEnvelope_silhouette (era : UInt8) (proof : Digest50) (expiryEra : Option UInt64)
+    (hs : List BatchHalfTurn) (padNf padCm : Nat → Digest50) (hk : hs.length ≤ 8) :
+    (batchCoReceiptEnvelope era proof expiryEra hs padNf padCm).silhouette =
+      (.large, 8, 8, era, expiryEra) := by
+  have h1 := padTo8_length (hs.map fun h => h.leg.before) padNf (by simpa using hk)
+  have h2 := padTo8_length (hs.map fun h => h.leg.after) padCm (by simpa using hk)
+  simp [batchCoReceiptEnvelope, TurnEnvelope.silhouette, h1, h2]
+
+/-- **Spine acceptance of a batch.** When the envelope of an assembled batch rides in an accepted
+spine block without cut-elimination, it was verified at the era-pinned fee, every maker's output
+commitment is appended, and when the batch is eternal every maker's input is spent. -/
+theorem spineStep_carries_batchCoReceipt {P : SpineParams} {s s' : NecessityState}
+    {blk : SpineBlock} (hstep : spineStep P s blk = some s') (hnoCut : blk.ephemeralLinks = [])
+    {era : UInt8} {proof : Digest50} {expiryEra : Option UInt64} {hs : List BatchHalfTurn}
+    {padNf padCm : Nat → Digest50}
+    (ht : batchCoReceiptEnvelope era proof expiryEra hs padNf padCm ∈ blk.turns) :
+    era = eraTag s ∧
+      P.verifyTurn (pinned s).1
+        (envelopeFee P s (batchCoReceiptEnvelope era proof expiryEra hs padNf padCm))
+        (batchCoReceiptEnvelope era proof expiryEra hs padNf padCm) = true ∧
+      s'.tctRoot = P.tctAppend s.tctRoot (blockCms blk) ∧
+      (∀ h ∈ hs, h.leg.after ∈ blockCms blk) ∧
+      (expiryEra = none → ∀ h ∈ hs, h.leg.before.toNat ∈ blockNfs blk) := by
+  obtain ⟨_, hE, hv⟩ := spineStep_turns_verified hstep _ ht
+  refine ⟨hE, hv, by rw [(spineStep_some hstep).2]; rfl, fun h hh => ?_, fun hNone h hh => ?_⟩
+  · refine mem_blockCms_of_noCut ht hnoCut ?_
+    simp only [batchCoReceiptEnvelope, List.toList_toArray, padTo8]
+    exact List.mem_append_left _ (List.mem_map.mpr ⟨h, hh, rfl⟩)
+  · refine mem_blockNfs_of_eternal_noCut ht hNone hnoCut ?_
+    simp only [batchCoReceiptEnvelope, List.toList_toArray, padTo8]
+    exact List.mem_append_left _ (List.mem_map.mpr ⟨h, hh, rfl⟩)
+
 /-! ## 6. Axiom Audit -/
 
 /--
@@ -703,5 +907,8 @@ info: 'PanZk.Bushel.tooth_coreceipt_handoff_salt_mismatch_collision' depends on 
 -/
 #guard_msgs in
 #print axioms tooth_coreceipt_handoff_salt_mismatch_collision
+
+#print axioms batchCoReceipt_conserves_and_zero_leakage
+#print axioms spineStep_carries_batchCoReceipt
 
 end PanZk.Bushel

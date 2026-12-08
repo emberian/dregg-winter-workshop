@@ -288,6 +288,37 @@ theorem capped_refuses_what_tab_accepts : ∃ (c : AuthCtx) (s : TabState) (o : 
         2 ^ 64 := by decide
     simp only [tabStepCapped, hno, ↓reduceIte, StepOutcome.toOption]
 
+/-! ## Who can strand the reclaim under the uncapped floor
+
+The floor is `tabStep`, which accepts the roll the capped code refuses, and an exit proved under
+the floor (`admitsTurnVk`) is proved under `tabStep`. Two facts bound what that costs. Only the
+payer's own roll takes the deadline out of the era range; and an escrow so rolled with budget
+undrawn stays movable, by the payee's draw, which the floor accepts. So the escape hatch strands
+no value that a party other than the payer holds, and the payer only by its own call. -/
+
+/-- **Only the payer's roll takes the deadline out of the era range.** -/
+theorem deadline_leaves_range_only_by_payer_roll (c : AuthCtx) (s s' : TabState) (o : TabOp)
+    (ds : DeltaVec) (h : tabStep c s o = .accepted (s', ds)) (hd : DeadlineFits s)
+    (hd' : ¬ DeadlineFits s') : ∃ e, o = .roll e ∧ c.actsFor 1 = s.payer := by
+  cases o with
+  | settle tick =>
+    obtain ⟨_, _, _, _, _, _, _, rfl, _⟩ := tabStep_settle_accepted h
+    exact absurd hd hd'
+  | roll e =>
+    obtain ⟨ha, _, _, _, _⟩ := tabStep_roll_accepted h
+    exact ⟨e, rfl, ha⟩
+  | expire =>
+    obtain ⟨_, _, _, _, rfl, _⟩ := tabStep_expire_accepted h
+    exact absurd hd hd'
+
+/-- **Budget left behind an overflowed deadline is still drawn under the floor.** An open escrow
+with budget undrawn admits, under `tabStep`, a call that raises the amount settled, whatever its
+deadline. -/
+theorem overflowed_budget_still_drawable (s : TabState) (hc : s.closed = 0#64)
+    (hlt : s.settled.toNat < s.budget.toNat) (_hd : ¬ DeadlineFits s) :
+    ∃ b, Progress s b ∧ TabCode.shows tabStep b ∧ ∀ e, b.op ≠ .roll e :=
+  tab_exit s ⟨hc, .inl hlt⟩
+
 /-! ## Dead code -/
 
 /-- Code that refuses every call. -/

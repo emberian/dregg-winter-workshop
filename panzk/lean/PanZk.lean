@@ -129,6 +129,7 @@ import PanZk.Bushel.HolExport
 import PanZk.Bushel.Examples
 import PanZk.Bushel.CompiledExamples
 import PanZk.Bushel.SparseCompile
+import PanZk.Bushel.SaltedLeafSlab
 import PanZk.Bushel.Teeth
 import PanZk.Bushel.TabRefinement
 import PanZk.Bushel.TabFloorInstance
