@@ -230,6 +230,7 @@ import Dsig.Crypto.BitzZkHvzk
 import Dsig.Automata.BuchiAndAfa
 import Dsig.Automata.RmfePacking
 import Dsig.Logic.TuAndSos
+import Dsig.Logic.WfsDualRank
 import Dsig.Crypto.OuterLabSound
 import Dsig.Crypto.OuterLabHvzk
 import Dsig.Crypto.Ring71Crt
