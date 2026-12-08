@@ -23,7 +23,7 @@
 
     card((520, 250), <g1>, "ML-DSA-44 receipt job",
       [ops 30-34, PDA `["mldsajob", digest, owner]`. pk ‖ sig = 3,732 B in ≥ 4 writes of ≤ 1,000 B, then `STEP` (K = 4 rows). Ends `ACCEPTED` or `REJECTED`; consumed by the path.
-       #v(3pt) #text(fill: c-bad)[HEAD: anyone may `STEP` mid-upload. Working tree: owner must sign while `WRITING`.]], c-warn, w: 330pt),
+       #v(3pt) The first `STEP` is owner-signed while `WRITING`; once `RUNNING`, anyone may crank. Tabs also refuse a worker with any unbond pending and pin withdrawal through the tab/receipt dispute window.], c-warn, w: 330pt),
     card((520, 545), <g2>, "ML-DSA-44 statement job",
       [op 34 (`OPEN_MLDSA_FRAUD_STMT_JOB`): one `ACCEPTED` job per `FraudStatement`; identity must be verified with a pinned key], c-warn, w: 330pt),
 
