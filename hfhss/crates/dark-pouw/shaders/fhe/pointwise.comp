@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Pointwise RNS steps of hybrid key switching (ModUp, ModDown) over whole buffers of Montgomery residues.
+//   OP_CONVERT   b[g] = [centered_{p_i}(a[g])]_{p_j}                      ModUp digit extension i -> j
+//   OP_MD_DELTA  b[g] = k1 * [centered_{p_i}(k0 * a[g])]_{p_j} mod p_j    ModDown: delta = T [u T^-1]_P
+//   OP_MD_FIN    a[g] = k0 * (a[g] - b[g]) mod p_j                        ModDown: (u - delta) / P
+//   OP_ADD       a[g] = a[g] + b[g] mod p_j
+//   OP_MULADD    a[g] = a[g] + k0 * b[g] mod p_j
+//   OP_COPY      b[g] = a[g]
+// k0, k1 are Montgomery constants; `pbi`, `pbj` are the table blocks of p_i and p_j.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#define OP_CONVERT 0u
+#define OP_MD_DELTA 1u
+#define OP_MD_FIN 2u
+#define OP_ADD 3u
+#define OP_MULADD 4u
+#define OP_COPY 5u
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer A { uint64_t a[]; };
+layout(set = 0, binding = 1) buffer B { uint64_t b[]; };
+layout(set = 0, binding = 2) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint op;
+    uint count;
+    uint gx;
+    uint pbi;
+    uint pbj;
+    uint pad;
+    uint64_t k0;
+    uint64_t k1;
+} pc;
+
+void main() {
+    uint g = LINEAR_ID(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint64_t pj = tab[pc.pbj + TAB_P], muj = tab[pc.pbj + TAB_MU];
+    if (pc.op == OP_CONVERT || pc.op == OP_MD_DELTA) {
+        uint64_t pi = tab[pc.pbi + TAB_P], mui = tab[pc.pbi + TAB_MU];
+        uint64_t v = a[g];
+        if (pc.op == OP_MD_DELTA) {
+            v = montmul(v, pc.k0, pi, mui);
+        }
+        bool neg;
+        uint64_t mag;
+        centered(v, pi, mui, neg, mag);
+        uint64_t r = from_signed(neg, mag, pj, muj, tab[pc.pbj + TAB_R2]);
+        if (pc.op == OP_MD_DELTA) {
+            r = montmul(r, pc.k1, pj, muj);
+        }
+        b[g] = r;
+    } else if (pc.op == OP_MD_FIN) {
+        a[g] = montmul(submod(a[g], b[g], pj), pc.k0, pj, muj);
+    } else if (pc.op == OP_ADD) {
+        a[g] = addmod(a[g], b[g], pj);
+    } else if (pc.op == OP_MULADD) {
+        a[g] = addmod(a[g], montmul(b[g], pc.k0, pj, muj), pj);
+    } else {
+        b[g] = a[g];
+    }
+}

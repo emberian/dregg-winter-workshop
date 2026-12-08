@@ -52,5 +52,6 @@ import Hfhss.DeferredRmsNorm
 import Hfhss.LpnProfiles
 import Hfhss.RaaMvmdSound
 import Hfhss.PartialUplift
+import Hfhss.C127SingleServerFhe
 import Hfhss.Dec5Cryptanalysis
 import Hfhss.ConsensusTicketSound

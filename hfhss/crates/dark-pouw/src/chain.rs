@@ -1478,8 +1478,8 @@ pub fn sign_dpwt_checkpoint(
 /// `LpnSettleKey` probes or any secret share! Custodian probes gate ONLY off-spine escrow/Tab payout.
 ///
 /// `fee_burned` is the fee the caller's own verified state shows irreversibly burned for this
-/// checkpoint (the settled bounty job's `base_fee` in `BountyPool`; the era-pinned fees burned by the
-/// block's turns in the layerless spine). It only sizes the useful-work bonus of
+/// checkpoint (the era-pinned fees burned by the block's turns in the layerless spine). It only sizes
+/// the useful-work bonus of
 /// [`checkpoint_block_work`]; idle checkpoints ignore it.
 pub fn verify_dpwt_checkpoint_block(
     chain_id: &Digest,

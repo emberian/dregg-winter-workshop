@@ -4,7 +4,8 @@ import Hfhss.Tactics
 # Committee-Free `DPWT` Checkpoint Verification, Sybil-Proof 1-Pass Bonding, & ASERT Work Soundness
 
 Formalizes the layerless committee-free `DPWT` consensus checkpoint work rule implemented in
-`crates/dark-pouw/src/chain.rs` and `crates/dark-pouw/src/bounty_pool.rs`:
+`crates/dark-pouw/src/chain.rs` (the bounty escrow `bounty_pool.rs` it also modelled was removed on
+2026-12-08):
 
 1. **Constructive Merkle Binding (`merkle_verify_sound_or_collision`)**:
    Every verified Merkle inclusion path over a depth-`d` tree either opens the genuine leaf
