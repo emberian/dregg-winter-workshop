@@ -54,8 +54,8 @@ use dregg_onion::conveyor::{
     CellClass, CohortSize, ConveyorFaults, LiveTcpConveyor, TcpConveyorClient,
 };
 use dregg_onion::hornet::{
-    derive_worker_session_key_dh, generate_worker_keypair, ClientCircuit, ForwardPacket, RelayNode,
-    SurbEnvelope, SurbState, SURB_ENVELOPE_LEN,
+    decapsulate_worker_session_key, encapsulate_worker_session_key, generate_worker_keypair,
+    ClientCircuit, ForwardPacket, RelayNode, SurbEnvelope, SurbState, SURB_ENVELOPE_LEN,
 };
 
 use crate::wire::{map_id_error, BufferedTcpStream, Channel, Sealer};
@@ -1352,8 +1352,8 @@ fn decode_onion_query_body(msg: &[u8]) -> io::Result<DecodedOnionQuery> {
 }
 
 impl OnionWorkerPool {
-    /// Start a live 3-relay Decaf448 [`LiveTcpConveyor`] in front of an existing `DRGNET01`
-    /// [`TcpStripPool`] (e.g. real `dragon_worker` child processes).
+    /// Start a live 3-relay post-quantum `DRGHOR03` [`LiveTcpConveyor`] in front of an existing
+    /// `DRGNET01` [`TcpStripPool`] (e.g. real `dragon_worker` child processes).
     pub fn over_tcp_pool(backend: TcpStripPool, cfg: OnionPoolConfig) -> Result<Self, String> {
         if backend.is_empty() {
             return Err("cannot start OnionWorkerPool over an empty TcpStripPool".into());
@@ -1363,13 +1363,12 @@ impl OnionWorkerPool {
         }
         let relays = [RelayNode::new(101), RelayNode::new(102), RelayNode::new(103)];
         let worker_router_id = 9001u32;
-        let (worker_sk, worker_pk) = generate_worker_keypair();
-        let (client_sk, client_pk) = generate_worker_keypair();
-        let client_worker_key =
-            derive_worker_session_key_dh(&client_sk, &worker_pk, worker_router_id)
-                .map_err(|e| format!("HORNET E2E worker DH failed: {e}"))?;
-        let worker_key = derive_worker_session_key_dh(&worker_sk, &client_pk, worker_router_id)
-            .map_err(|e| format!("HORNET E2E worker DH failed: {e}"))?;
+        let worker_kp = generate_worker_keypair();
+        let (cap, client_worker_key) =
+            encapsulate_worker_session_key(&worker_kp.public, worker_router_id)
+                .map_err(|e| format!("HORNET E2E worker PQ KEM failed: {e}"))?;
+        let worker_key = decapsulate_worker_session_key(&worker_kp, &cap, worker_router_id)
+            .map_err(|e| format!("HORNET E2E worker PQ KEM failed: {e}"))?;
         let circuits: Vec<ClientCircuit> = (0..cfg.batch_size)
             .map(|_| {
                 ClientCircuit::setup_with_worker_key(
@@ -1499,13 +1498,12 @@ impl OnionWorkerPool {
 
         let relays = [RelayNode::new(201), RelayNode::new(202), RelayNode::new(203)];
         let worker_router_id = 9002u32;
-        let (worker_sk, worker_pk) = generate_worker_keypair();
-        let (client_sk, client_pk) = generate_worker_keypair();
-        let client_worker_key =
-            derive_worker_session_key_dh(&client_sk, &worker_pk, worker_router_id)
-                .map_err(|e| format!("HORNET E2E worker DH failed: {e}"))?;
-        let worker_key = derive_worker_session_key_dh(&worker_sk, &client_pk, worker_router_id)
-            .map_err(|e| format!("HORNET E2E worker DH failed: {e}"))?;
+        let worker_kp = generate_worker_keypair();
+        let (cap, client_worker_key) =
+            encapsulate_worker_session_key(&worker_kp.public, worker_router_id)
+                .map_err(|e| format!("HORNET E2E worker PQ KEM failed: {e}"))?;
+        let worker_key = decapsulate_worker_session_key(&worker_kp, &cap, worker_router_id)
+            .map_err(|e| format!("HORNET E2E worker PQ KEM failed: {e}"))?;
         let circuits: Vec<ClientCircuit> = (0..cfg.batch_size)
             .map(|_| {
                 ClientCircuit::setup_with_worker_key(

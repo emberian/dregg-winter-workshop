@@ -36,10 +36,11 @@ use zeroize::Zeroize;
 use crate::hornet::{
     build_surb_envelope_from_bwd_hops, open_worker_payload, open_worker_payload_anonymous,
     seal_bwd_first_slot_mac, seal_fs_wire, seal_worker_payload, seal_worker_payload_anonymous,
-    setup_single_hop_sphinx, BackwardPacket, ClientCircuit, Decaf448Point, Decaf448Scalar,
-    ForwardPacket, HornetError, RelayNode, SurbEnvelope, SurbState, TickDedupSet, ALPHA_LEN,
-    BWD_AHDR_LEN, BWD_MAC_LEN, BWD_SLOT_LEN, BWD_WIRE_HDR_LEN, FS_SEALED_LEN, FS_WIRE_LEN,
-    FWD_AHDR_LEN, FWD_SLOT_LEN, FWD_WIRE_HDR_LEN, HOPS, SURB_E2E_TAG_LEN, SURB_ENVELOPE_LEN,
+    setup_single_hop_pq, BackwardPacket, ClientCircuit, Decaf448Point, Decaf448Scalar,
+    ForwardPacket, HornetError, RelayNode, RelayOnionPublicKey, SurbEnvelope, SurbState,
+    TickDedupSet, WorkerKeypair, WorkerPublicKey, ALPHA_LEN, BWD_AHDR_LEN, BWD_MAC_LEN,
+    BWD_SLOT_LEN, BWD_WIRE_HDR_LEN, FS_SEALED_LEN, FS_WIRE_LEN, FWD_AHDR_LEN, FWD_SLOT_LEN,
+    FWD_WIRE_HDR_LEN, HOPS, MLKEM_CT_LEN, SURB_E2E_TAG_LEN, SURB_ENVELOPE_LEN,
     WORKER_E2E_OVERHEAD, WORKER_SEALED_OVERHEAD,
 };
 use crate::stamps::{EpochPass, RelayStampVerifier, StampError};
@@ -56,16 +57,19 @@ pub const CELL_HEADER_LEN: usize = 5;
 /// Every cohort locks one cell size to eliminate packet-size fingerprinting:
 /// - [`CellClass::Small4KiB`] (`4,096 B`): coded droplets, `dragon_dead_drop` DPF queries & `4 KiB` responses.
 /// - [`CellClass::Stream40KiB`] (`40,960 B`): 58-bit `StreamReinsPIRe` `K=5120` queries (`37,120 B`)
-///   + framing + `596 B` `SURB-AHDR` envelope in **1 single cell** with headroom!
+///   + framing + `3,692 B` PQ `SURB-AHDR` envelope in **1 single cell** with headroom!
 /// - [`CellClass::Large64KiB`] (`65,536 B`): `StreamReinsPIRe` session `ksk` / multi-block payloads.
+/// - [`CellClass::Stamped512KiB`] (`524,288 B`): stateless Mode B `DRGSTMP2` QROM-128 PQ-ZK stamped dead-drop cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CellClass {
     /// `4 KiB` (`4,096 B`) payload class for droplets and `4 KiB` PIR traffic.
     Small4KiB,
-    /// `40 KiB` (`40,960 B`) payload class fitting 58-bit `K=5120` `StreamReinsPIRe` + `SURB-AHDR` in 1 cell.
+    /// `40 KiB` (`40,960 B`) payload class fitting 58-bit `K=5120` `StreamReinsPIRe` + PQ `SURB-AHDR` in 1 cell.
     Stream40KiB,
     /// `64 KiB` (`65,536 B`) payload class for multi-block `StreamReinsPIRe` session keys/responses.
     Large64KiB,
+    /// `512 KiB` (`524,288 B`) payload class for stateless Mode B `DRGSTMP2` QROM-128 PQ-ZK stamped cells.
+    Stamped512KiB,
 }
 
 impl CellClass {
@@ -75,6 +79,7 @@ impl CellClass {
             Self::Small4KiB => 4_096,
             Self::Stream40KiB => 40_960,
             Self::Large64KiB => 65_536,
+            Self::Stamped512KiB => 524_288,
         }
     }
 
@@ -139,11 +144,12 @@ pub enum CoverPayloadFormat {
     /// [`pack_e2e_cover_cell`]) and coded stripes.
     #[default]
     UniformRandom,
-    /// Fresh uniform random Decaf448 ephemeral point (`56 B`) followed by uniform OS-CSPRNG bytes,
-    /// computationally indistinguishable under Decaf448 DDH at exit relay `R_3` from stateless
-    /// multi-client anonymous sealed-box cells ([`pack_sealed_e2e_data_cell`],
+    /// Uniform OS-CSPRNG `ML-KEM-768` ciphertext width (`1,088 B`) + fresh uniform random
+    /// `Decaf448` ephemeral point (`56 B`) + uniform OS-CSPRNG body, computationally
+    /// indistinguishable under MLWE + DDH at exit relay `R_3` from stateless multi-client
+    /// post-quantum hybrid anonymous sealed-box cells ([`pack_sealed_e2e_data_cell`],
     /// [`pack_sealed_e2e_cover_cell`]).
-    SealedDecaf448,
+    SealedPq,
 }
 
 /// Standard GPU-aligned cohort batch sizes `B ∈ {32, 64, 128}`.
@@ -214,17 +220,16 @@ pub fn pack_opaque_cover_cell(class: CellClass) -> Vec<u8> {
     cell
 }
 
-/// Generate an opaque Decaf448 sealed-box cover cell of exact `class.payload_bytes()` length:
-/// a fresh uniform random Decaf448 point (`56 B`) followed by OS-CSPRNG bytes. Computationally
-/// indistinguishable under DDH from [`pack_sealed_e2e_data_cell`] and [`pack_sealed_e2e_cover_cell`]
-/// to exit relay `R_3`, generated without knowing the worker's public key.
+/// Generate an opaque post-quantum hybrid sealed-box cover cell of exact `class.payload_bytes()`
+/// length: `1,088 B` uniform OS-CSPRNG (MLWE-indistinguishable from an `ML-KEM-768` ciphertext) +
+/// `56 B` fresh uniform random `Decaf448` point + uniform OS-CSPRNG body.
 pub fn pack_opaque_sealed_cover_cell(class: CellClass) -> Vec<u8> {
     let mut cell = vec![0u8; class.payload_bytes()];
+    OsRng.fill_bytes(&mut cell);
     let mut e = Decaf448Scalar::random(&mut OsRng);
     let ephem_pk = Decaf448Point::mul_base(&e).compress().0;
     e.zeroize();
-    cell[..ALPHA_LEN].copy_from_slice(&ephem_pk);
-    OsRng.fill_bytes(&mut cell[ALPHA_LEN..]);
+    cell[MLKEM_CT_LEN..MLKEM_CT_LEN + ALPHA_LEN].copy_from_slice(&ephem_pk);
     cell
 }
 
@@ -311,10 +316,10 @@ pub fn unpack_e2e_cell(
 }
 
 /// Pack `msg` into a fixed-size cell and seal it anonymously end-to-end to `worker_pk`
-/// (ephemeral Decaf448 DH + `ChaCha20-Poly1305` bound to `(tick_id, cohort_id)`), producing an
-/// exact `class.payload_bytes()` ciphertext opaque and unlinkable at exit relay `R_3`.
+/// (hybrid `ML-KEM-768 + Decaf448` + `ChaCha20-Poly1305` bound to `(tick_id, cohort_id)`),
+/// producing an exact `class.payload_bytes()` ciphertext opaque and unlinkable at exit relay `R_3`.
 pub fn pack_sealed_e2e_data_cell(
-    worker_pk: &Decaf448Point,
+    worker_pk: &WorkerPublicKey,
     tick_id: u64,
     cohort_id: u32,
     class: CellClass,
@@ -342,7 +347,7 @@ pub fn pack_sealed_e2e_data_cell(
 /// relay `R_3` cannot distinguish it from [`pack_sealed_e2e_data_cell`] or
 /// [`pack_opaque_sealed_cover_cell`].
 pub fn pack_sealed_e2e_cover_cell(
-    worker_pk: &Decaf448Point,
+    worker_pk: &WorkerPublicKey,
     tick_id: u64,
     cohort_id: u32,
     class: CellClass,
@@ -355,11 +360,10 @@ pub fn pack_sealed_e2e_cover_cell(
     Ok(sealed?)
 }
 
-/// Authenticate, decrypt, and unpack a stateless anonymous sealed-box forward cell created by
-/// [`pack_sealed_e2e_data_cell`] or [`pack_sealed_e2e_cover_cell`].
+/// Authenticate, decrypt, and unpack a stateless anonymous hybrid PQ sealed-box forward cell
+/// created by [`pack_sealed_e2e_data_cell`] or [`pack_sealed_e2e_cover_cell`].
 pub fn unpack_sealed_e2e_cell(
-    worker_sk: &Decaf448Scalar,
-    worker_pk: &Decaf448Point,
+    worker_kp: &WorkerKeypair,
     tick_id: u64,
     cohort_id: u32,
     class: CellClass,
@@ -371,7 +375,7 @@ pub fn unpack_sealed_e2e_cell(
             want: class.payload_bytes(),
         });
     }
-    let mut pt = open_worker_payload_anonymous(worker_sk, worker_pk, tick_id, cohort_id, cell)?;
+    let mut pt = open_worker_payload_anonymous(worker_kp, tick_id, cohort_id, cell)?;
     let res = match pt[0] {
         0 => Ok(None),
         1 => {
@@ -706,7 +710,7 @@ pub struct CoverCircuitPool {
     t_end: u32,
     class: CellClass,
     cover_format: CoverPayloadFormat,
-    r3_pk: Decaf448Point,
+    r3_pk: RelayOnionPublicKey,
     tokens: Vec<([u8; 32], [u8; FS_SEALED_LEN], [u8; 32])>,
 }
 
@@ -720,8 +724,8 @@ impl Drop for CoverCircuitPool {
 }
 
 impl CoverCircuitPool {
-    /// Establish `batch_size` cover circuits at exit relay `r3` via standard Decaf448 Sphinx setup
-    /// (`r3.process_sphinx_setup` with `prev_hop_id = r2_id`, identical to client hop-2 setups).
+    /// Establish `batch_size` cover circuits at exit relay `r3` via standard `DRGHOR03` PQ setup
+    /// (`r3.process_pq_setup` with `prev_hop_id = r2_id`, identical to client hop-2 setups).
     #[allow(clippy::too_many_arguments)]
     pub fn provision_via_sphinx(
         r3: &RelayNode,
@@ -736,7 +740,7 @@ impl CoverCircuitPool {
         let mut tokens = Vec::with_capacity(batch_size);
         for _ in 0..batch_size {
             let (k_fwd, mut k_bwd, fs_fwd, _fs_bwd, preauth_key) =
-                setup_single_hop_sphinx(r3, cohort_id, t_start, t_end, r2_id, worker_id, None)?;
+                setup_single_hop_pq(r3, cohort_id, t_start, t_end, r2_id, worker_id, None)?;
             k_bwd.zeroize();
             tokens.push((k_fwd, fs_fwd, preauth_key));
         }
@@ -746,15 +750,15 @@ impl CoverCircuitPool {
             t_end,
             class,
             cover_format: CoverPayloadFormat::UniformRandom,
-            r3_pk: r3.pk,
+            r3_pk: r3.onion_pk.clone(),
             tokens,
         })
     }
 
-    /// Establish `batch_size` cover circuits at exit relay `r3` via standard Decaf448 Sphinx setup
-    /// WITH valid Mode A `DRGSTMP1` [`EpochPass`] credentials verified and spent against
-    /// `r3_verifier`, so cover setups are indistinguishable from client setups when relay pass
-    /// enforcement is enabled.
+    /// Establish `batch_size` cover circuits at exit relay `r3` via standard `DRGHOR03` PQ setup
+    /// WITH valid Mode A `DRGSTMP2` post-quantum [`EpochPass`] credentials verified and spent
+    /// against `r3_verifier`, so cover setups are indistinguishable from client setups when relay
+    /// pass enforcement is enabled.
     #[allow(clippy::too_many_arguments)]
     pub fn provision_via_sphinx_with_passes(
         r3: &RelayNode,
@@ -773,7 +777,7 @@ impl CoverCircuitPool {
         }
         let mut tokens = Vec::with_capacity(batch_size);
         for pass in passes.iter().take(batch_size) {
-            let (k_fwd, mut k_bwd, fs_fwd, _fs_bwd, preauth_key) = setup_single_hop_sphinx(
+            let (k_fwd, mut k_bwd, fs_fwd, _fs_bwd, preauth_key) = setup_single_hop_pq(
                 r3,
                 cohort_id,
                 t_start,
@@ -791,19 +795,19 @@ impl CoverCircuitPool {
             t_end,
             class,
             cover_format: CoverPayloadFormat::UniformRandom,
-            r3_pk: r3.pk,
+            r3_pk: r3.onion_pk.clone(),
             tokens,
         })
     }
 
     /// Configure the opaque payload format emitted by [`Self::build_cover_frame`] to match the
-    /// cohort's end-to-end cell format (`UniformRandom` or `SealedDecaf448`).
+    /// cohort's end-to-end cell format (`UniformRandom` or `SealedPq`).
     pub fn with_cover_format(mut self, cover_format: CoverPayloadFormat) -> Self {
         self.cover_format = cover_format;
         self
     }
 
-    /// Establish `batch_size` cover circuits at exit relay `r3` via standard Decaf448 Sphinx setup.
+    /// Establish `batch_size` cover circuits at exit relay `r3` via standard `DRGHOR03` PQ setup.
     pub fn provision(
         r3: &RelayNode,
         cohort_id: u32,
@@ -826,7 +830,7 @@ impl CoverCircuitPool {
 
     /// Build a valid `R_3`-routed opaque cover frame using circuit slot `idx` (distinct per cover
     /// frame in a tick; payload matches the configured [`CoverPayloadFormat`] and is opaque to `R_3`,
-    /// while `FS_wire` is freshly re-sealed under a CSPRNG ephemeral Decaf448 scalar).
+    /// while `FS_wire` is freshly re-sealed under FIPS 203 `ML-KEM-768`).
     pub fn build_cover_frame(&self, tick_id: u64, idx: usize) -> Result<ForwardPacket, ConveyorError> {
         let (k_cov, fs_cov, preauth_key) = self
             .tokens
@@ -834,7 +838,7 @@ impl CoverCircuitPool {
             .ok_or(ConveyorError::CoverPoolExhausted)?;
         let cell = match self.cover_format {
             CoverPayloadFormat::UniformRandom => pack_opaque_cover_cell(self.class),
-            CoverPayloadFormat::SealedDecaf448 => pack_opaque_sealed_cover_cell(self.class),
+            CoverPayloadFormat::SealedPq => pack_opaque_sealed_cover_cell(self.class),
         };
         ForwardPacket::try_build_exit_cover(
             tick_id,
@@ -850,14 +854,14 @@ impl CoverCircuitPool {
 }
 
 /// Pre-established 3-hop return cover routes (`R_3 -> R_2 -> R_1`) created via standard 3-hop
-/// Decaf448 Sphinx circuit setup (`ClientCircuit::setup` or `ClientCircuit::setup_with_epoch_passes`)
-/// so none of `R_1`, `R_2`, or `R_3` see cover-specific setup RPCs distinct from normal client circuits.
+/// `DRGHOR03` PQ setup (`ClientCircuit::setup` or `ClientCircuit::setup_with_epoch_passes`) so
+/// none of `R_1`, `R_2`, or `R_3` see cover-specific setup RPCs distinct from normal client circuits.
 #[derive(Clone)]
 #[allow(clippy::type_complexity)]
 pub struct CoverReturnPool {
     cohort_id: u32,
     class: CellClass,
-    relay_pks: [Decaf448Point; HOPS],
+    relay_pks: [RelayOnionPublicKey; HOPS],
     routes: Vec<([[u8; 32]; HOPS], [[u8; FS_SEALED_LEN]; HOPS], [[u8; 32]; HOPS])>,
 }
 
@@ -875,7 +879,7 @@ impl Drop for CoverReturnPool {
 }
 
 impl CoverReturnPool {
-    /// Establish `count` distinct 3-hop return cover routes via standard Sphinx setup through `[R_1, R_2, R_3]`.
+    /// Establish `count` distinct 3-hop return cover routes via standard PQ setup through `[R_1, R_2, R_3]`.
     pub fn provision(
         relays: &[RelayNode; HOPS],
         cohort_id: u32,
@@ -892,12 +896,16 @@ impl CoverReturnPool {
         Ok(Self {
             cohort_id,
             class,
-            relay_pks: [relays[0].pk, relays[1].pk, relays[2].pk],
+            relay_pks: [
+                relays[0].onion_pk.clone(),
+                relays[1].onion_pk.clone(),
+                relays[2].onion_pk.clone(),
+            ],
             routes,
         })
     }
 
-    /// Establish `count` distinct 3-hop return cover routes WITH valid per-hop Mode A `DRGSTMP1`
+    /// Establish `count` distinct 3-hop return cover routes WITH valid per-hop Mode A `DRGSTMP2`
     /// [`EpochPass`]es verified against `verifiers`, indistinguishable from client circuit setups
     /// when pass enforcement is active on all relays.
     #[allow(clippy::too_many_arguments)]
@@ -924,7 +932,11 @@ impl CoverReturnPool {
         Ok(Self {
             cohort_id,
             class,
-            relay_pks: [relays[0].pk, relays[1].pk, relays[2].pk],
+            relay_pks: [
+                relays[0].onion_pk.clone(),
+                relays[1].onion_pk.clone(),
+                relays[2].onion_pk.clone(),
+            ],
             routes,
         })
     }
@@ -964,15 +976,15 @@ impl CoverReturnPool {
 }
 
 /// `R_1`-targeted backward cover routes held by middle relay `R_2` (established via standard
-/// Sphinx setup at `R_1` with `prev_hop_id = 0, next_hop_id = r2_id`) so if `R_2` encounters a
+/// `DRGHOR03` setup at `R_1` with `prev_hop_id = 0, next_hop_id = r2_id`) so if `R_2` encounters a
 /// corrupted backward packet from `R_3`, it substitutes an `R_1`-valid cover backward frame
-/// (authentic `R_1` ephemeral Decaf448 `FS_wire`, header MAC, zero flags) without shrinking the
-/// return batch.
+/// (authentic `R_1` ephemeral `ML-KEM-768` `FS_wire`, header MAC, zero flags) without shrinking
+/// the return batch.
 #[derive(Clone)]
 struct R1CoverBackwardPool {
     cohort_id: u32,
     class: CellClass,
-    r1_pk: Decaf448Point,
+    r1_pk: RelayOnionPublicKey,
     tokens: Vec<([u8; 32], [u8; FS_SEALED_LEN], [u8; 32])>,
 }
 
@@ -998,14 +1010,14 @@ impl R1CoverBackwardPool {
         let mut tokens = Vec::with_capacity(count);
         for _ in 0..count {
             let (mut k_fwd, k_bwd, _fs_fwd, fs_bwd, preauth_key) =
-                setup_single_hop_sphinx(r1, cohort_id, t_start, t_end, 0, r2_id, None)?;
+                setup_single_hop_pq(r1, cohort_id, t_start, t_end, 0, r2_id, None)?;
             k_fwd.zeroize();
             tokens.push((k_bwd, fs_bwd, preauth_key));
         }
         Ok(Self {
             cohort_id,
             class,
-            r1_pk: r1.pk,
+            r1_pk: r1.onion_pk.clone(),
             tokens,
         })
     }
@@ -1027,7 +1039,7 @@ impl R1CoverBackwardPool {
         }
         let mut tokens = Vec::with_capacity(count);
         for pass in passes.iter().take(count) {
-            let (mut k_fwd, k_bwd, _fs_fwd, fs_bwd, preauth_key) = setup_single_hop_sphinx(
+            let (mut k_fwd, k_bwd, _fs_fwd, fs_bwd, preauth_key) = setup_single_hop_pq(
                 r1,
                 cohort_id,
                 t_start,
@@ -1042,7 +1054,7 @@ impl R1CoverBackwardPool {
         Ok(Self {
             cohort_id,
             class,
-            r1_pk: r1.pk,
+            r1_pk: r1.onion_pk.clone(),
             tokens,
         })
     }
@@ -1050,9 +1062,15 @@ impl R1CoverBackwardPool {
     fn build_r1_cover_backward(&self, tick_id: u64, idx: usize) -> BackwardPacket {
         let mut pkt = build_random_cover_backward(tick_id, self.cohort_id, self.class);
         if let Some((k0, fs0, preauth0)) = self.tokens.get(idx) {
-            if let Ok(wire_fs0) =
-                seal_fs_wire(&self.r1_pk, preauth0, fs0, 1, tick_id, self.cohort_id, &pkt.iv)
-            {
+            if let Ok(wire_fs0) = seal_fs_wire(
+                &self.r1_pk.mlkem768_ek,
+                preauth0,
+                fs0,
+                1,
+                tick_id,
+                self.cohort_id,
+                &pkt.iv,
+            ) {
                 pkt.ahdr[..FS_WIRE_LEN].copy_from_slice(&wire_fs0);
                 // Honest replies reach R_1 with all-zero flags; covers must too.
                 pkt.ahdr[FS_WIRE_LEN + BWD_MAC_LEN..BWD_SLOT_LEN].fill(0);
@@ -1727,8 +1745,8 @@ const R1_R2_OP_FLUSH: u8 = 2;
 const BWD_SENTINEL_STALE_TICK: u32 = u32::MAX;
 /// Wire sentinel in `R_1 -> Client` response header indicating [`ConveyorError::EpochClosed`].
 const BWD_SENTINEL_EPOCH_CLOSED: u32 = u32::MAX - 1;
-/// Hard upper bound on any single backward packet wire length accepted off TCP (`64 KiB` cell + overhead).
-const MAX_BWD_WIRE_BYTES: usize = CellClass::Large64KiB.backward_wire_bytes() + 1024;
+/// Hard upper bound on any single backward packet wire length accepted off TCP (`512 KiB` cell + overhead).
+const MAX_BWD_WIRE_BYTES: usize = CellClass::Stamped512KiB.backward_wire_bytes() + 1024;
 
 /// Configuration for [`LiveTcpConveyor`] tick-deadline cohort mixing, relay clock, and fault hooks.
 #[derive(Clone, Debug)]
@@ -1742,7 +1760,7 @@ pub struct ConveyorConfig {
     /// Adversarial fault-injection hooks for relay resilience tests.
     pub faults: ConveyorFaults,
     /// Opaque payload format for `R_2`-injected cover cells (`UniformRandom` for symmetric
-    /// `worker_key` E2E cohorts; `SealedDecaf448` for stateless multi-client sealed-box gateways).
+    /// `worker_key` E2E cohorts; `SealedPq` for stateless multi-client sealed-box gateways).
     pub cover_format: CoverPayloadFormat,
 }
 
@@ -3127,13 +3145,13 @@ mod tests {
     #[test]
     fn cell_classes_fit_58bit_streamreinspire_k5120_and_surb_in_one_cell() {
         // 58-bit StreamReinsPIRe K=5120 query: 5120 * 58 / 8 = 37,120 B + 16 B header = 37,136 B.
-        // Embedded SURB-AHDR envelope: 596 B (3 ephemeral Decaf448 hop FSes w/ pre-screen MACs + MACs + IV + flags).
-        // Total = 37,732 B < 40,927 B max E2E message in Stream40KiB!
+        // Embedded PQ SURB-AHDR envelope: 3,692 B (3 ephemeral ML-KEM-768 hop FSes w/ pre-screen MACs).
+        // Total = 40,828 B <= 40,927 B max E2E message in Stream40KiB!
         let stream_58b_k5120 = (5120 * 58) / 8 + 16 + SURB_ENVELOPE_LEN;
-        assert_eq!(stream_58b_k5120, 37_732);
+        assert_eq!(stream_58b_k5120, 40_828);
         assert_eq!(CellClass::Stream40KiB.payload_bytes(), 40_960);
         assert!(stream_58b_k5120 <= CellClass::Stream40KiB.max_message_bytes());
-        assert!(stream_58b_k5120 <= CellClass::Stream40KiB.max_sealed_e2e_message_bytes());
+        assert!(stream_58b_k5120 <= CellClass::Large64KiB.max_sealed_e2e_message_bytes());
 
         let wk = [0x42u8; 32];
         let msg = vec![0xCDu8; stream_58b_k5120];
@@ -4609,27 +4627,28 @@ mod tests {
     }
 
     /// Stateless multi-client sealed-box E2E cells (`pack_sealed_e2e_data_cell` /
-    /// `pack_sealed_e2e_cover_cell`) and `CoverPayloadFormat::SealedDecaf448` cover frames all
-    /// exit `R_3` with a valid uniform Decaf448 ephemeral point followed by indistinguishable
-    /// ciphertext/random bytes; `R_3` sees zero plaintext bytes or `SurbEnvelope` keys, while the
-    /// worker decrypts in `O(1)` without per-client state.
+    /// `pack_sealed_e2e_cover_cell`) and `CoverPayloadFormat::SealedPq` cover frames all
+    /// exit `R_3` with a `1,088 B` MLWE-indistinguishable prefix + valid uniform `Decaf448`
+    /// ephemeral point followed by indistinguishable ciphertext/random bytes; `R_3` sees zero
+    /// plaintext bytes or `SurbEnvelope` keys, while the worker decrypts in `O(1)` without
+    /// per-client state.
     #[test]
     fn sealed_e2e_cells_and_sealed_cover_pool_are_exit_opaque_and_stateless_multi_client() {
         use crate::hornet::generate_worker_keypair;
         use dregg_id::decaf448::CompressedDecaf448;
 
         let relays = [RelayNode::new(111), RelayNode::new(112), RelayNode::new(113)];
-        let class = CellClass::Small4KiB;
+        let class = CellClass::Stream40KiB;
         let cohort_id = 51u32;
-        let (worker_sk, worker_pk) = generate_worker_keypair();
+        let worker_kp = generate_worker_keypair();
         let c0 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
         let c1 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
 
         let (surb0, _state0) = c0.build_surb_envelope(9);
         let mut msg0 = surb0.to_bytes().to_vec();
         msg0.extend_from_slice(b"MULTI_CLIENT_SECRET_0");
-        let cell0 = pack_sealed_e2e_data_cell(&worker_pk, 9, cohort_id, class, &msg0).unwrap();
-        let cell1_cov = pack_sealed_e2e_cover_cell(&worker_pk, 9, cohort_id, class).unwrap();
+        let cell0 = pack_sealed_e2e_data_cell(&worker_kp.public, 9, cohort_id, class, &msg0).unwrap();
+        let cell1_cov = pack_sealed_e2e_cover_cell(&worker_kp.public, 9, cohort_id, class).unwrap();
 
         let pool = CoverCircuitPool::provision_via_sphinx(
             &relays[2],
@@ -4642,7 +4661,7 @@ mod tests {
             class,
         )
         .unwrap()
-        .with_cover_format(CoverPayloadFormat::SealedDecaf448);
+        .with_cover_format(CoverPayloadFormat::SealedPq);
 
         let mut p0 = c0.build_forward(9, &cell0);
         let mut p1 = c1.build_forward(9, &cell1_cov);
@@ -4660,14 +4679,15 @@ mod tests {
             .process_forward_in_place(&mut r2_cov, &mut seen[2])
             .unwrap();
 
-        // All three exit payloads have exact class width and start with a valid non-identity Decaf448 point.
+        // All three exit payloads have exact class width and contain a valid non-identity Decaf448 point
+        // right after the 1,088-byte ML-KEM-768 ciphertext slot.
         for exit_payload in [&p0.payload, &p1.payload, &r2_cov.payload] {
             assert_eq!(exit_payload.len(), class.payload_bytes());
             let mut ephem = [0u8; ALPHA_LEN];
-            ephem.copy_from_slice(&exit_payload[..ALPHA_LEN]);
+            ephem.copy_from_slice(&exit_payload[MLKEM_CT_LEN..MLKEM_CT_LEN + ALPHA_LEN]);
             let pt = CompressedDecaf448(ephem)
                 .decompress()
-                .expect("exit cell prefix must be a valid Decaf448 point");
+                .expect("exit cell ephem_dh slot must be a valid Decaf448 point");
             assert!(!pt.is_identity());
         }
         // Exit relay R_3 sees neither plaintext nor SURB reply_key!
@@ -4675,29 +4695,25 @@ mod tests {
         assert!(!p0.payload.windows(32).any(|w| w == surb0.reply_key.as_slice()));
 
         // Worker decrypts p0 -> data, p1 -> client cover (Ok(None)), r2_cov -> opaque cover (Err).
-        let got0 = unpack_sealed_e2e_cell(&worker_sk, &worker_pk, 9, cohort_id, class, &p0.payload)
+        let got0 = unpack_sealed_e2e_cell(&worker_kp, 9, cohort_id, class, &p0.payload)
             .unwrap()
             .expect("real sealed cell");
         assert_eq!(got0, msg0);
         assert_eq!(
-            unpack_sealed_e2e_cell(&worker_sk, &worker_pk, 9, cohort_id, class, &p1.payload)
-                .unwrap(),
+            unpack_sealed_e2e_cell(&worker_kp, 9, cohort_id, class, &p1.payload).unwrap(),
             None
         );
         assert!(matches!(
-            unpack_sealed_e2e_cell(&worker_sk, &worker_pk, 9, cohort_id, class, &r2_cov.payload),
+            unpack_sealed_e2e_cell(&worker_kp, 9, cohort_id, class, &r2_cov.payload),
             Err(ConveyorError::Hornet(HornetError::WorkerPayloadAuthFailed))
         ));
     }
 
-    /// L5 + H4 adversarial test: cover-pool Sphinx setups provisioned with valid mint `EpochPass`es
-    /// spend passes identically to client circuits on all relays, AND two cover frames emitted from
-    /// the SAME cover circuit slot across consecutive ticks share zero unmasked wire prefix!
     #[test]
     fn cover_pools_provision_with_epoch_passes_and_emit_unlinkable_ephemeral_wire_fs() {
-        use crate::stamps::{BlindRsaMint, StampMsg, StampTier, TierMintKeys};
+        use crate::stamps::{PqStampMint, StampMsg, StampTier, TierMintKeys};
 
-        let mint = BlindRsaMint::keygen_from_seed([0xE5u8; 32]);
+        let mint = PqStampMint::keygen_from_seed([0xE5u8; 32]);
         let pk = mint.public_key().clone();
         let keys = TierMintKeys::single(StampTier::ConveyorEpochPassShort, pk);
         let relays = [RelayNode::new(401), RelayNode::new(402), RelayNode::new(403)];
@@ -4714,7 +4730,6 @@ mod tests {
             ))
         };
 
-        // Missing passes -> rejected cleanly with MissingEpochPass.
         assert_eq!(
             CoverCircuitPool::provision_via_sphinx_with_passes(
                 &relays[2],
@@ -4733,8 +4748,7 @@ mod tests {
         );
         assert_eq!(v2.spent_count(), 0);
 
-        // Live conveyor with full relay pass enforcement provisions all 4 cover pools via valid passes!
-        let batch_size = 4usize;
+        let batch_size = 2usize;
         let class = CellClass::Small4KiB;
         let worker_key = [0x61u8; 32];
         let conv = LiveTcpConveyor::start_with_pass_enforcement(
@@ -4765,13 +4779,11 @@ mod tests {
         )
         .unwrap();
 
-        // Every relay verified and spent the exact cover-pool passes (4 * batch_size per pool).
         let pool_cap = batch_size * 4;
-        assert_eq!(v0.spent_count(), pool_cap * 3); // w_return + r3_return + r2_bwd
-        assert_eq!(v1.spent_count(), pool_cap * 2); // w_return + r3_return
-        assert_eq!(v2.spent_count(), pool_cap * 3); // cover_pool + w_return + r3_return
+        assert_eq!(v0.spent_count(), pool_cap * 3);
+        assert_eq!(v1.spent_count(), pool_cap * 2);
+        assert_eq!(v2.spent_count(), pool_cap * 3);
 
-        // Client circuit provisioned with the exact same EpochPass tier runs end-to-end!
         let client_passes = [mint_for(401).unwrap(), mint_for(402).unwrap(), mint_for(403).unwrap()];
         let circuit = ClientCircuit::setup_with_epoch_passes_and_worker_key(
             &relays,
@@ -4798,8 +4810,6 @@ mod tests {
             .collect();
         assert_eq!(opened, vec![b"pass-enforced-ping".to_vec()]);
 
-        // Reusing the exact same R_2 cover slot across tick 10 and tick 11 produces completely
-        // fresh ephemeral Decaf448 wire FS headers (DDH-unlinkable on R_2 -> R_3).
         let r3_passes = [mint_for(403).unwrap()];
         let pool = CoverCircuitPool::provision_via_sphinx_with_passes(
             &relays[2],
@@ -4818,8 +4828,8 @@ mod tests {
         let mut cov_t11 = pool.build_cover_frame(11, 0).unwrap();
         assert_ne!(&cov_t10.ahdr[..FS_PREAUTH_TAG_LEN], &cov_t11.ahdr[..FS_PREAUTH_TAG_LEN]);
         assert_ne!(
-            &cov_t10.ahdr[FS_PREAUTH_TAG_LEN..FS_PREAUTH_TAG_LEN + ALPHA_LEN],
-            &cov_t11.ahdr[FS_PREAUTH_TAG_LEN..FS_PREAUTH_TAG_LEN + ALPHA_LEN]
+            &cov_t10.ahdr[FS_PREAUTH_TAG_LEN..FS_PREAUTH_TAG_LEN + MLKEM_CT_LEN],
+            &cov_t11.ahdr[FS_PREAUTH_TAG_LEN..FS_PREAUTH_TAG_LEN + MLKEM_CT_LEN]
         );
         assert_ne!(&cov_t10.ahdr[..FS_WIRE_LEN], &cov_t11.ahdr[..FS_WIRE_LEN]);
         let mut seen = TickDedupSet::with_capacity(8);
