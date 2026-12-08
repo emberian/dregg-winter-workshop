@@ -88,38 +88,10 @@ impl TernaryProj {
         Ok(Self { codes, scales, signs, rows, cols })
     }
 
-    /// `y = x W^T` for already-rotated `x` (`t x cols`), group sums in `f32`, groups combined in `f64`.
+    /// `y = x W^T` for already-rotated `x` (`t x cols`), cache-tiled SIMD (`AVX2+FMA` / `AArch64 ASIMD`
+    /// / scalar fallback), bit-identical to [`PackedTernary::apply`].
     pub fn apply(&self, x: &[f32], t: usize) -> Vec<f32> {
-        let (n, k, g) = (self.rows, self.cols, self.cols / GROUP);
-        let cols = par_map(n.div_ceil(64), |cb| {
-            let (n0, n1) = (cb * 64, ((cb + 1) * 64).min(n));
-            let mut out = vec![0f32; t * (n1 - n0)];
-            for j in n0..n1 {
-                let cr = &self.codes[j * k..(j + 1) * k];
-                let sr = &self.scales[j * g..(j + 1) * g];
-                for r in 0..t {
-                    let xr = &x[r * k..(r + 1) * k];
-                    let mut acc = 0f64;
-                    for gi in 0..g {
-                        let mut s = 0f32;
-                        for c in gi * GROUP..(gi + 1) * GROUP {
-                            s += cr[c] as f32 * xr[c];
-                        }
-                        acc += s as f64 * sr[gi] as f64;
-                    }
-                    out[r * (n1 - n0) + (j - n0)] = acc as f32;
-                }
-            }
-            out
-        });
-        let mut y = vec![0f32; t * n];
-        for (cb, blk) in cols.into_iter().enumerate() {
-            let (n0, n1) = (cb * 64, ((cb + 1) * 64).min(n));
-            for r in 0..t {
-                y[r * n + n0..r * n + n1].copy_from_slice(&blk[r * (n1 - n0)..(r + 1) * (n1 - n0)]);
-            }
-        }
-        y
+        crate::fast_lm_head::apply_i8_ternary_f32(self, x, t)
     }
 
     /// Rotate (`H_1024 (signs * x) / 32` per row), then apply.
@@ -184,37 +156,24 @@ impl PackedTernary {
 
     /// `y = x W^T` for already-rotated `x` (`t x cols`): [`TernaryProj::apply`]'s arithmetic, bit for bit.
     pub fn apply(&self, x: &[f32], t: usize) -> Vec<f32> {
-        let (n, k, g) = (self.rows, self.cols, self.cols / GROUP);
-        let cols = par_map(n.div_ceil(64), |cb| {
-            let (n0, n1) = (cb * 64, ((cb + 1) * 64).min(n));
-            let mut out = vec![0f32; t * (n1 - n0)];
-            let mut cr = vec![0i8; k];
-            for j in n0..n1 {
-                self.row_codes(j, &mut cr);
-                let sr = &self.scales[j * g..(j + 1) * g];
-                for r in 0..t {
-                    let xr = &x[r * k..(r + 1) * k];
-                    let mut acc = 0f64;
-                    for gi in 0..g {
-                        let mut s = 0f32;
-                        for c in gi * GROUP..(gi + 1) * GROUP {
-                            s += cr[c] as f32 * xr[c];
-                        }
-                        acc += s as f64 * sr[gi] as f64;
-                    }
-                    out[r * (n1 - n0) + (j - n0)] = acc as f32;
-                }
-            }
-            out
-        });
-        let mut y = vec![0f32; t * n];
-        for (cb, blk) in cols.into_iter().enumerate() {
-            let (n0, n1) = (cb * 64, ((cb + 1) * 64).min(n));
-            for r in 0..t {
-                y[r * n + n0..r * n + n1].copy_from_slice(&blk[r * (n1 - n0)..(r + 1) * (n1 - n0)]);
-            }
-        }
-        y
+        crate::fast_lm_head::apply_packed_ternary_f32(self, x, t)
+    }
+
+    /// Quantized single-token `y = x W^T` (`1 x rows`) using exact per-token symmetric `absmax`
+    /// `b_act`-bit activations and shuffle-free 2-bit SIMD dot products (`AVX-512 VNNI` / `AVX2` /
+    /// `AArch64 dotprod` / scalar) with zero FP32 weight expansion.
+    pub fn apply_quantized(&self, x: &[f32], b_act: u8) -> Vec<f32> {
+        crate::fast_lm_head::apply_packed_ternary_quantized(self, x, b_act)
+    }
+
+    /// Fused single-pass quantized `lm_head` + greedy argmax (zero full-vocab logit allocation).
+    pub fn apply_quantized_argmax(&self, x: &[f32], b_act: u8) -> (u32, f32) {
+        crate::fast_lm_head::apply_packed_ternary_quantized_argmax(self, x, b_act)
+    }
+
+    /// Fused single-pass quantized `lm_head` + top-K selection (zero full-vocab logit allocation).
+    pub fn apply_quantized_topk(&self, x: &[f32], b_act: u8, top_k: usize) -> Vec<(u32, f32)> {
+        crate::fast_lm_head::apply_packed_ternary_quantized_topk(self, x, b_act, top_k)
     }
 
     /// Bytes held by the weights (words, scales, signs).

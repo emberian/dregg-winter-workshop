@@ -64,33 +64,17 @@ fn res_i64(v: i64) -> u64 {
 /// Gauss-Jordan inverse of a square matrix of residues; `None` if singular mod `Q_STREAM`.
 fn inv_mod_q(m: &[Vec<u64>]) -> Option<Vec<Vec<u64>>> {
     let t = m.len();
-    let mut a: Vec<Vec<u64>> = m
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let mut r = row.clone();
-            r.extend((0..t).map(|j| u64::from(i == j)));
-            r
-        })
-        .collect();
-    for col in 0..t {
-        let piv = (col..t).find(|&r| a[r][col] != 0)?;
-        a.swap(col, piv);
-        let inv = powq(a[col][col], Q_STREAM - 2);
-        for v in a[col].iter_mut() {
-            *v = mulq(*v, inv);
-        }
-        for r in 0..t {
-            if r != col && a[r][col] != 0 {
-                let f = a[r][col];
-                for c in 0..2 * t {
-                    let sub = mulq(f, a[col][c]);
-                    a[r][c] = subq(a[r][c], sub);
-                }
-            }
-        }
-    }
-    Some(a.into_iter().map(|r| r[t..].to_vec()).collect())
+    let mut flat: Vec<u64> = m.iter().flat_map(|row| row.iter().copied()).collect();
+    let inv = hfhss_wire::invert_square_matrix(
+        t,
+        &mut flat,
+        0u64,
+        1u64,
+        mulq,
+        |x, f, y| subq(x, mulq(f, y)),
+        |x| powq(x, Q_STREAM - 2),
+    )?;
+    Some((0..t).map(|i| inv[i * t..(i + 1) * t].to_vec()).collect())
 }
 
 /// Balanced radix-128 digits of `v` (`v = sum_l 128^l d_l`, `d_l` in `[-64, 63]`), at least `limbs` of them.

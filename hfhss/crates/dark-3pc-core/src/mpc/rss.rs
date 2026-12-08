@@ -144,80 +144,11 @@ impl RssWeight {
     }
 }
 
-/// `y = x a^T + x2 b^T` for `x`, `x2` (`t x k`) and `a`, `b` (`n x k`), over `Fp61`. Each weight row is streamed
-/// once per block of [`TB`] tokens (the activations are transposed so that block is contiguous); lazy reduction:
-/// 16 steps of two products below `2^122` each stay below `2^127`.
+/// `y = x a^T + x2 b^T` for `x`, `x2` (`t x k`) and `a`, `b` (`n x k`), over `Fp61`,
+/// using cache-tiled 4x4 register-blocked lazy-`u128` (`K_TILE = 32` dual = `64` products/fold).
 pub fn gemm2_nt(x: &[u64], a: &[u64], x2: &[u64], b: &[u64], t: usize, k: usize, n: usize) -> Vec<u64> {
-    assert!(x.len() == t * k && x2.len() == t * k && a.len() == n * k && b.len() == n * k);
-    let tp = t.div_ceil(TB) * TB;
-    // `xt[c * tp + r] = x[r][c]`, zero-padded to a whole number of token blocks.
-    let transpose = |m: &[u64]| -> Vec<u64> {
-        let mut o = vec![0u64; k * tp];
-        for r in 0..t {
-            for c in 0..k {
-                o[c * tp + r] = m[r * k + c];
-            }
-        }
-        o
-    };
-    let (xt, x2t) = (transpose(x), transpose(x2));
-    // A block of NB weight rows is produced together, one KC-column slice at a time, so the slice of the
-    // activations (KC x tp x 16 bytes) stays in cache for all NB rows instead of being re-read for each row.
-    const NB: usize = 16;
-    const KC: usize = 512;
-    let blocks = par_map(n.div_ceil(NB), |cb| {
-        let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-        let nb = n1 - n0;
-        let mut res = vec![0u64; nb * tp];
-        for k0 in (0..k).step_by(KC) {
-            let k1 = (k0 + KC).min(k);
-            for jj in 0..nb {
-                let j = n0 + jj;
-                let (ar, br) = (&a[j * k..(j + 1) * k], &b[j * k..(j + 1) * k]);
-                for r0 in (0..tp).step_by(TB) {
-                    let mut part = [0u64; TB];
-                    let mut c0 = k0;
-                    while c0 < k1 {
-                        let c1 = (c0 + 16).min(k1);
-                        let mut acc = [0u128; TB];
-                        for c in c0..c1 {
-                            let (av, bv) = (ar[c] as u128, br[c] as u128);
-                            let (xs, x2s) = (&xt[c * tp + r0..c * tp + r0 + TB], &x2t[c * tp + r0..c * tp + r0 + TB]);
-                            for q in 0..TB {
-                                acc[q] += xs[q] as u128 * av + x2s[q] as u128 * bv;
-                            }
-                        }
-                        for q in 0..TB {
-                            part[q] = fp61_add(part[q], fp61_reduce128(acc[q]));
-                        }
-                        c0 = c1;
-                    }
-                    for q in 0..TB {
-                        res[jj * tp + r0 + q] = fp61_add(res[jj * tp + r0 + q], part[q]);
-                    }
-                }
-            }
-        }
-        let mut out = vec![0u64; t * nb];
-        for jj in 0..nb {
-            for r in 0..t {
-                out[r * nb + jj] = res[jj * tp + r];
-            }
-        }
-        out
-    });
-    let mut y = vec![0u64; t * n];
-    for (cb, blk) in blocks.into_iter().enumerate() {
-        let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-        for r in 0..t {
-            y[r * n + n0..r * n + n1].copy_from_slice(&blk[r * (n1 - n0)..(r + 1) * (n1 - n0)]);
-        }
-    }
-    y
+    super::gemm_m61::gemm2_fp61(x, a, x2, b, t, k, n, true)
 }
-
-/// Token block of [`gemm2_nt`].
-const TB: usize = 4;
 
 /// `(a^T r, b^T r)` for `a`, `b` (`n x k`) and `r` (`n`): the `k`-vectors `sum_j r_j a_j`.
 fn gemv2_t(a: &[u64], b: &[u64], r: &[u64], n: usize, k: usize) -> (Vec<u64>, Vec<u64>) {
@@ -225,24 +156,26 @@ fn gemv2_t(a: &[u64], b: &[u64], r: &[u64], n: usize, k: usize) -> (Vec<u64>, Ve
     let parts = par_map(k.div_ceil(KB), |cb| {
         let (k0, k1) = (cb * KB, ((cb + 1) * KB).min(k));
         let w = k1 - k0;
-        let (mut ra, mut rb) = (vec![0u64; w], vec![0u64; w]);
         let (mut aa, mut ab) = (vec![0u128; w], vec![0u128; w]);
-        for j in 0..n {
-            let rj = r[j] as u128;
-            for c in 0..w {
-                aa[c] += a[j * k + k0 + c] as u128 * rj;
-                ab[c] += b[j * k + k0 + c] as u128 * rj;
-            }
-            if j % 32 == 31 || j == n - 1 {
+        let mut j0 = 0usize;
+        while j0 < n {
+            let j1 = (j0 + super::gemm_m61::K_TILE_SINGLE).min(n);
+            for j in j0..j1 {
+                let rj = r[j] as u128;
+                let ar = &a[j * k + k0..j * k + k0 + w];
+                let br = &b[j * k + k0..j * k + k0 + w];
                 for c in 0..w {
-                    ra[c] = fp61_add(ra[c], fp61_reduce128(aa[c]));
-                    rb[c] = fp61_add(rb[c], fp61_reduce128(ab[c]));
-                    aa[c] = 0;
-                    ab[c] = 0;
+                    aa[c] = aa[c].wrapping_add((ar[c] as u128).wrapping_mul(rj));
+                    ab[c] = ab[c].wrapping_add((br[c] as u128).wrapping_mul(rj));
                 }
             }
+            for c in 0..w {
+                aa[c] = fp61_reduce128(aa[c]) as u128;
+                ab[c] = fp61_reduce128(ab[c]) as u128;
+            }
+            j0 = j1;
         }
-        (ra, rb)
+        (aa.into_iter().map(|v| v as u64).collect::<Vec<_>>(), ab.into_iter().map(|v| v as u64).collect::<Vec<_>>())
     });
     let (mut ya, mut yb) = (Vec::with_capacity(k), Vec::with_capacity(k));
     for (ra, rb) in parts {
@@ -254,26 +187,12 @@ fn gemv2_t(a: &[u64], b: &[u64], r: &[u64], n: usize, k: usize) -> (Vec<u64>, Ve
 
 /// `s^T M` for `M` (`t x k`).
 fn vec_mat(s: &[u64], m: &[u64], t: usize, k: usize) -> Vec<u64> {
-    let mut out = vec![0u64; k];
-    for i in 0..t {
-        for c in 0..k {
-            out[c] = fp61_add(out[c], fp61_mul(s[i], m[i * k + c]));
-        }
-    }
-    out
+    super::gemm_m61::vec_mat_fp61(s, m, t, k)
 }
 
 /// `s^T M r` for `M` (`t x n`).
 fn bilin(s: &[u64], m: &[u64], r: &[u64], t: usize, n: usize) -> u64 {
-    let mut acc = 0u64;
-    for i in 0..t {
-        let mut row = 0u64;
-        for j in 0..n {
-            row = fp61_add(row, fp61_mul(m[i * n + j], r[j]));
-        }
-        acc = fp61_add(acc, fp61_mul(s[i], row));
-    }
-    acc
+    super::gemm_m61::bilin_fp61(s, m, r, t, n)
 }
 
 impl Party {

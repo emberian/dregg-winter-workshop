@@ -3,9 +3,12 @@
 // and signed WorkerReceipt interoperability between Rust (hfhss/crates/dark-pouw)
 // and C++ (dark-pouw).
 //
-// Every constant in this header is checked byte-for-byte against
-// hfhss/crates/dark-pouw/src/stream_reinspire.rs by unit tests and
-// `stream_reinspire_interop --check-header`.
+// Every definition below is pinned, by name, to the Rust constant it must equal, and the pins
+// are evaluated while the Rust crates compile: hfhss/crates/dark-pouw/src/stream_reinspire/
+// cpp_header.rs pins the values this crate's constants derive from, and
+// dreggference/crates/dreggference-node/src/dpw_packed_gpu/cpp_header.rs pins the wire, scale
+// and Tab constants. To add a definition, add its pin to whichever crate owns the Rust
+// constant; a definition that no crate pins, or a pin whose definition is gone, does not compile.
 #pragma once
 
 #include <cstddef>
@@ -110,10 +113,28 @@ constexpr uint32_t DPW_MSG_STREAM_PACKED_QUERY_CONST   = 15;
 constexpr uint32_t DPW_MSG_PAY_TAB_TICK_CONST          = 16;
 constexpr uint32_t DPW_MSG_REGISTER_TAB_VERIFIER_CONST = 17;
 constexpr uint32_t DPW_MSG_REGISTER_PACKED_GROUP_CONST = 18;
+// One barrier: 1..=8 independent DPW_MSG_STREAM_PACKED_QUERY payloads served together, plus up to
+// DPW_MULTI_MAX_TICKS DTIK0001 ticks settling the previous barrier. Request:
+//   n_ticks u8 | m u8 | reserved u16 (0) | barrier_fee u64 | n_ticks x 108 B tick | m x (len u32 | query payload)
+// Reply:
+//   n_ticks u8 | m u8 | reserved u16 | delta_ticks u32 | highest_tick u32 | accrued u64 | m x (len u32 | query reply)
+constexpr uint32_t DPW_MSG_QUERY_PACKED_MULTI_CONST    = 19;
+constexpr uint32_t DPW_MULTI_MAX_QUERIES_CONST         = 8;
+constexpr uint32_t DPW_MULTI_MAX_TICKS_CONST           = 4;
+constexpr size_t   DPW_MULTI_HEADER_BYTES_CONST        = 1 + 1 + 2 + 8;
+constexpr size_t   DPW_MULTI_REPLY_HEADER_BYTES_CONST  = 1 + 1 + 2 + 4 + 4 + 8;
 
 // Header flag bits for DPW_MSG_STREAM_PACKED_QUERY (byte offset 19).
 constexpr uint8_t DPW_PACKED_QFLAG_INLINE_QAUTH_CONST  = 0x01;
 constexpr uint8_t DPW_PACKED_QFLAG_ROW_SLICE_CONST     = 0x02;
+
+// Optional u32 after the HELLO wire version. Bit 0: the client keeps the worker's ML-DSA-44 public key from
+// the HELLO reply, so stream receipts on this connection omit it (2,823 B instead of 4,135 B).
+constexpr uint32_t DPW_HELLO_FLAG_COMPACT_RECEIPTS_CONST = 0x01;
+// has_stream_receipt byte in a packed query reply.
+constexpr uint8_t DPW_STREAM_RECEIPT_NONE_CONST        = 0;
+constexpr uint8_t DPW_STREAM_RECEIPT_FULL_CONST        = 1;
+constexpr uint8_t DPW_STREAM_RECEIPT_COMPACT_CONST     = 2;
 
 // Standard GGUF Q4_0 block geometry (32 4-bit weights + 1 f16 scale = 18 B).
 constexpr int64_t Q4_0_BLOCK_ELEMS_CONST               = 32;

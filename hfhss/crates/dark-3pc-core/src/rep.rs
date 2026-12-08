@@ -11,7 +11,7 @@
 
 use super::mpc::{Au, Party};
 use super::net::*;
-use dark_nonlin::field61::{fp61_add, fp61_reduce128, fp61_sub};
+use dark_nonlin::field61::{fp61_add, fp61_sub};
 
 pub fn vadd(a: &[u64], b: &[u64]) -> Vec<u64> {
     a.iter().zip(b).map(|(&x, &y)| fp61_add(x, y)).collect()
@@ -90,26 +90,7 @@ pub fn replicate(p: &mut Party, seeds: &mut RepSeeds, x: &Au, class: &str, delta
 
 /// `x a + x2 b` for `x`, `x2` (`m x k`) and `a`, `b` (`k x n`) row-major, over `Fp61`.
 pub fn gemm2_nn(x: &[u64], a: &[u64], x2: &[u64], b: &[u64], m: usize, k: usize, n: usize) -> Vec<u64> {
-    assert!(x.len() == m * k && x2.len() == m * k && a.len() == k * n && b.len() == k * n);
-    let rows = crate::par::par_map(m, |i| {
-        let mut acc = vec![0u128; n];
-        let mut out = vec![0u64; n];
-        for t in 0..k {
-            let (xv, x2v) = (x[i * k + t] as u128, x2[i * k + t] as u128);
-            let (ar, br) = (&a[t * n..(t + 1) * n], &b[t * n..(t + 1) * n]);
-            for j in 0..n {
-                acc[j] += xv * ar[j] as u128 + x2v * br[j] as u128;
-            }
-            if t % 16 == 15 || t == k - 1 {
-                for j in 0..n {
-                    out[j] = fp61_add(out[j], fp61_reduce128(acc[j]));
-                    acc[j] = 0;
-                }
-            }
-        }
-        out
-    });
-    rows.concat()
+    super::mpc::gemm_m61::gemm2_fp61(x, a, x2, b, m, k, n, false)
 }
 
 /// How a product's right operand is stored.
@@ -139,44 +120,16 @@ pub fn local_product(p: &mut Party, seeds: &mut RepSeeds, x: &Rep, y: &Rep, layo
 
 /// `s^T M` for `M` (`t x k`).
 pub fn vec_mat(s: &[u64], m: &[u64], t: usize, k: usize) -> Vec<u64> {
-    let mut acc = vec![0u128; k];
-    let mut out = vec![0u64; k];
-    for i in 0..t {
-        let si = s[i] as u128;
-        for c in 0..k {
-            acc[c] += si * m[i * k + c] as u128;
-        }
-        if i % 32 == 31 || i == t - 1 {
-            for c in 0..k {
-                out[c] = fp61_add(out[c], fp61_reduce128(acc[c]));
-                acc[c] = 0;
-            }
-        }
-    }
-    out
+    super::mpc::gemm_m61::vec_mat_fp61(s, m, t, k)
 }
 
 /// `M r` for `M` (`t x k`).
 pub fn mat_vec(m: &[u64], r: &[u64], t: usize, k: usize) -> Vec<u64> {
-    (0..t)
-        .map(|i| {
-            let mut res = 0u64;
-            for c0 in (0..k).step_by(32) {
-                let acc: u128 = (c0..(c0 + 32).min(k)).map(|c| m[i * k + c] as u128 * r[c] as u128).sum();
-                res = fp61_add(res, fp61_reduce128(acc));
-            }
-            res
-        })
-        .collect()
+    super::mpc::gemm_m61::mat_vec_fp61(m, r, t, k)
 }
 
 pub fn dot(a: &[u64], b: &[u64]) -> u64 {
-    let mut res = 0u64;
-    for c0 in (0..a.len()).step_by(32) {
-        let acc: u128 = (c0..(c0 + 32).min(a.len())).map(|c| a[c] as u128 * b[c] as u128).sum();
-        res = fp61_add(res, fp61_reduce128(acc));
-    }
-    res
+    super::mpc::gemm_m61::dot_fp61(a, b)
 }
 
 /// One product `Z = X Y` to check, with `X` (`m x k`) and `Y` the authenticated operands.

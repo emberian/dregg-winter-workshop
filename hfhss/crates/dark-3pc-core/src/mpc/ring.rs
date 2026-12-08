@@ -268,6 +268,63 @@ pub trait Arith: Sized + 'static {
     fn vneg(a: &[Self::E]) -> Vec<Self::E> {
         a.iter().map(|&x| Self::neg(x)).collect()
     }
+    /// Cache-tiled, register-blocked `x1 * a + x2 * b` (`m x k` times `k x n`, or `n x k` if `ytrans`).
+    fn gemm2_fast(
+        x1: &[Self::E],
+        a: &[Self::E],
+        x2: &[Self::E],
+        b: &[Self::E],
+        m: usize,
+        k: usize,
+        n: usize,
+        ytrans: bool,
+    ) -> Vec<Self::E> {
+        let rows = crate::par::par_map(m, |i| {
+            let mut acc = vec![Self::Acc::default(); n];
+            let mut out = vec![Self::zero(); n];
+            for t in 0..k {
+                let (xv, x2v) = (x1[i * k + t], x2[i * k + t]);
+                for j in 0..n {
+                    let (av, bv) = if ytrans { (a[j * k + t], b[j * k + t]) } else { (a[t * n + j], b[t * n + j]) };
+                    acc[j] = Self::acc(Self::acc(acc[j], xv, av), x2v, bv);
+                }
+                if t % 16 == 15 || t == k - 1 {
+                    for j in 0..n {
+                        out[j] = Self::add(out[j], Self::fold(acc[j]));
+                        acc[j] = Self::Acc::default();
+                    }
+                }
+            }
+            out
+        });
+        rows.concat()
+    }
+    /// `s^T * m` (`1 x t` times `t x k`) with lazy accumulation.
+    fn vec_mat_fast(s: &[Self::E], m: &[Self::E], t: usize, k: usize) -> Vec<Self::E> {
+        let mut acc = vec![Self::Acc::default(); k];
+        let mut out = vec![Self::zero(); k];
+        for i in 0..t {
+            for c in 0..k {
+                acc[c] = Self::acc(acc[c], s[i], m[i * k + c]);
+            }
+            if i % 32 == 31 || i == t - 1 {
+                for c in 0..k {
+                    out[c] = Self::add(out[c], Self::fold(acc[c]));
+                    acc[c] = Self::Acc::default();
+                }
+            }
+        }
+        out
+    }
+    /// Inner product `sum_i a[i] * b[i]` with lazy accumulation.
+    fn dot_fast(a: &[Self::E], b: &[Self::E]) -> Self::E {
+        let mut res = Self::zero();
+        for c0 in (0..a.len()).step_by(32) {
+            let acc = (c0..(c0 + 32).min(a.len())).fold(Self::Acc::default(), |acc, c| Self::acc(acc, a[c], b[c]));
+            res = Self::add(res, Self::fold(acc));
+        }
+        res
+    }
 }
 
 /// One plane: a prime field of 61-bit words.
@@ -311,6 +368,15 @@ impl Arith for Fp61 {
     fn fold(acc: u128) -> u64 {
         fp61_reduce128(acc)
     }
+    fn gemm2_fast(x1: &[u64], a: &[u64], x2: &[u64], b: &[u64], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<u64> {
+        super::gemm_m61::gemm2_fp61(x1, a, x2, b, m, k, n, ytrans)
+    }
+    fn vec_mat_fast(s: &[u64], m: &[u64], t: usize, k: usize) -> Vec<u64> {
+        super::gemm_m61::vec_mat_fp61(s, m, t, k)
+    }
+    fn dot_fast(a: &[u64], b: &[u64]) -> u64 {
+        super::gemm_m61::dot_fp61(a, b)
+    }
 }
 
 impl Plane for Fp61 {
@@ -346,6 +412,15 @@ impl Arith for Fm61 {
     #[inline]
     fn fold(acc: u128) -> u64 {
         m61_reduce128(acc)
+    }
+    fn gemm2_fast(x1: &[u64], a: &[u64], x2: &[u64], b: &[u64], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<u64> {
+        super::gemm_m61::gemm2_m61(x1, a, x2, b, m, k, n, ytrans)
+    }
+    fn vec_mat_fast(s: &[u64], m: &[u64], t: usize, k: usize) -> Vec<u64> {
+        super::gemm_m61::vec_mat_m61(s, m, t, k)
+    }
+    fn dot_fast(a: &[u64], b: &[u64]) -> u64 {
+        super::gemm_m61::dot_m61(a, b)
     }
 }
 
@@ -387,6 +462,30 @@ impl Arith for Zm {
     #[inline]
     fn fold(acc: (u128, u128)) -> (u64, u64) {
         (fp61_reduce128(acc.0), m61_reduce128(acc.1))
+    }
+    fn gemm2_fast(
+        x1: &[(u64, u64)],
+        a: &[(u64, u64)],
+        x2: &[(u64, u64)],
+        b: &[(u64, u64)],
+        m: usize,
+        k: usize,
+        n: usize,
+        ytrans: bool,
+    ) -> Vec<(u64, u64)> {
+        super::gemm_m61::gemm2_zm(x1, a, x2, b, m, k, n, ytrans)
+    }
+    fn vec_mat_fast(s: &[(u64, u64)], m: &[(u64, u64)], t: usize, k: usize) -> Vec<(u64, u64)> {
+        let (sp, sq): (Vec<u64>, Vec<u64>) = s.iter().copied().unzip();
+        let (mp, mq): (Vec<u64>, Vec<u64>) = m.iter().copied().unzip();
+        let rp = super::gemm_m61::vec_mat_fp61(&sp, &mp, t, k);
+        let rq = super::gemm_m61::vec_mat_m61(&sq, &mq, t, k);
+        rp.into_iter().zip(rq).collect()
+    }
+    fn dot_fast(a: &[(u64, u64)], b: &[(u64, u64)]) -> (u64, u64) {
+        let (ap, aq): (Vec<u64>, Vec<u64>) = a.iter().copied().unzip();
+        let (bp, bq): (Vec<u64>, Vec<u64>) = b.iter().copied().unzip();
+        (super::gemm_m61::dot_fp61(&ap, &bp), super::gemm_m61::dot_m61(&aq, &bq))
     }
 }
 
@@ -699,6 +798,24 @@ impl Arith for ZmExt2 {
     #[inline]
     fn fold(acc: (u128, u128)) -> (u64, u64) {
         Zm::fold(acc)
+    }
+    fn gemm2_fast(
+        x1: &[(u64, u64)],
+        a: &[(u64, u64)],
+        x2: &[(u64, u64)],
+        b: &[(u64, u64)],
+        m: usize,
+        k: usize,
+        n: usize,
+        ytrans: bool,
+    ) -> Vec<(u64, u64)> {
+        Zm::gemm2_fast(x1, a, x2, b, m, k, n, ytrans)
+    }
+    fn vec_mat_fast(s: &[(u64, u64)], m: &[(u64, u64)], t: usize, k: usize) -> Vec<(u64, u64)> {
+        Zm::vec_mat_fast(s, m, t, k)
+    }
+    fn dot_fast(a: &[(u64, u64)], b: &[(u64, u64)]) -> (u64, u64) {
+        Zm::dot_fast(a, b)
     }
 }
 
@@ -1258,7 +1375,7 @@ pub mod linear {
     }
 
     /// `IntProj::gemm` over the plane `F`: `codes` (`n x k`, ternary), integer group scales `q` (`n x k / GROUP`).
-    /// Dispatches through the 4x15-bit signed-limb AVX2 `vpmaddwd` kernel (`S = 1`).
+    /// Dispatches through the 4x15-bit signed-limb SIMD (`AVX-512 BW` / `AVX2` / `AArch64 ASIMD`) kernel (`S = 1`).
     pub fn gemm<F: Plane>(codes: &Codes, q: &[i128], n: usize, k: usize, x: &[u64], t: usize) -> Vec<u64> {
         assert_eq!(x.len(), t * k);
         assert_eq!(codes.len(k), n * k);
@@ -1268,6 +1385,33 @@ pub mod linear {
         } else {
             gemm_streams::<1, 0b0>(q, n, k, &xs, t, CodeSource::from_codes(codes))
         };
+        y.into_iter().map(|o| o[0]).collect()
+    }
+
+    /// Single-plane `Fp61` ternary GEMM taking pre-reduced `u64` group scales (`n * (k / GROUP)`).
+    pub fn gemm_fp61_u64_scales(codes: &Codes, qp: &[u64], n: usize, k: usize, x: &[u64], t: usize) -> Vec<u64> {
+        assert_eq!(x.len(), t * k);
+        assert_eq!(codes.len(k), n * k);
+        let xs: Vec<[u64; 1]> = x.iter().map(|&v| [v]).collect();
+        let y = gemm_streams_with_scales::<1, 0b0>(qp, &[], n, k, &xs, t, CodeSource::from_codes(codes));
+        y.into_iter().map(|o| o[0]).collect()
+    }
+
+    /// Zero-clone `Fp61` ternary GEMM over borrowed `i8` codes and pre-reduced `u64` group scales.
+    pub fn gemm_fp61_i8_u64_scales(codes: &[i8], qp: &[u64], n: usize, k: usize, x: &[u64], t: usize) -> Vec<u64> {
+        assert_eq!(x.len(), t * k);
+        assert_eq!(codes.len(), n * k);
+        let xs: Vec<[u64; 1]> = x.iter().map(|&v| [v]).collect();
+        let y = gemm_streams_with_scales::<1, 0b0>(qp, &[], n, k, &xs, t, CodeSource::I8(codes));
+        y.into_iter().map(|o| o[0]).collect()
+    }
+
+    /// Single-plane `Fm61` (`M61 = 2^61 - 1`) ternary GEMM taking pre-reduced `u64` group scales (`n * (k / GROUP)`).
+    pub fn gemm_m61_u64_scales(codes: &Codes, qq: &[u64], n: usize, k: usize, x: &[u64], t: usize) -> Vec<u64> {
+        assert_eq!(x.len(), t * k);
+        assert_eq!(codes.len(k), n * k);
+        let xs: Vec<[u64; 1]> = x.iter().map(|&v| [v]).collect();
+        let y = gemm_streams_with_scales::<1, 0b1>(&[], qq, n, k, &xs, t, CodeSource::from_codes(codes));
         y.into_iter().map(|o| o[0]).collect()
     }
 
@@ -1415,18 +1559,37 @@ pub mod linear {
         t: usize,
         codes: CodeSource<'_>,
     ) -> Vec<[u64; S]> {
+        let has_p61 = S > 0 && (M61_MASK as u32 & ((1u32 << S) - 1)) != ((1u32 << S) - 1);
+        let qp: Vec<u64> = if has_p61 { q.iter().map(|&v| Fp61::from_i128(v)).collect() } else { Vec::new() };
+        let qq: Vec<u64> = if M61_MASK != 0 { q.iter().map(|&v| Fm61::from_i128(v)).collect() } else { Vec::new() };
+        gemm_streams_with_scales::<S, M61_MASK>(&qp, &qq, n, k, x, t, codes)
+    }
+
+    fn gemm_streams_with_scales<const S: usize, const M61_MASK: u8>(
+        qp: &[u64],
+        qq: &[u64],
+        n: usize,
+        k: usize,
+        x: &[[u64; S]],
+        t: usize,
+        codes: CodeSource<'_>,
+    ) -> Vec<[u64; S]> {
         assert_eq!(k % GROUP, 0);
         assert_eq!(x.len(), t * k);
         let g = k / GROUP;
-        assert_eq!(q.len(), n * g);
+        let has_p61 = S > 0 && (M61_MASK as u32 & ((1u32 << S) - 1)) != ((1u32 << S) - 1);
+        if has_p61 {
+            assert_eq!(qp.len(), n * g);
+        }
+        if M61_MASK != 0 {
+            assert_eq!(qq.len(), n * g);
+        }
         if n == 0 || t == 0 {
             return Vec::new();
         }
         if k == 0 {
             return vec![[0u64; S]; t * n];
         }
-        let qp: Vec<u64> = q.iter().map(|&v| Fp61::from_i128(v)).collect();
-        let qq: Vec<u64> = if M61_MASK != 0 { q.iter().map(|&v| Fm61::from_i128(v)).collect() } else { Vec::new() };
 
         // Group-outer limb layout: for fixed `gi`, all `t * S * 4 * GROUP` `i16` limbs form one contiguous slab
         // (`6 KB` for `t=1, S=6`, `49 KB` for `t=8, S=6`), staying resident in L1/L2 across all `NB` rows in a block.
@@ -1460,7 +1623,7 @@ pub mod linear {
             }
         }
         const NB: usize = 32;
-        let ctx = StreamGemm::<S, M61_MASK> { t, g, limbs: &limbs, qp: &qp, qq: &qq, codes };
+        let ctx = StreamGemm::<S, M61_MASK> { t, g, limbs: &limbs, qp, qq, codes };
         let blocks = par_map(n.div_ceil(NB), |cb| ctx.rows(cb * NB..((cb + 1) * NB).min(n)));
         let mut y = vec![[0u64; S]; t * n];
         for (cb, blk) in blocks.into_iter().enumerate() {
@@ -1612,6 +1775,154 @@ pub mod linear {
         out
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    unsafe fn unpack_packed_group_avx512(words: *const u32) -> [std::arch::x86_64::__m512i; 4] {
+        use std::arch::x86_64::*;
+        const SHUF_BYTES: [i8; 64] = [
+            0, -1, 0, -1, 0, -1, 0, -1, 1, -1, 1, -1, 1, -1, 1, -1,
+            2, -1, 2, -1, 2, -1, 2, -1, 3, -1, 3, -1, 3, -1, 3, -1,
+            0, -1, 0, -1, 0, -1, 0, -1, 1, -1, 1, -1, 1, -1, 1, -1,
+            2, -1, 2, -1, 2, -1, 2, -1, 3, -1, 3, -1, 3, -1, 3, -1,
+        ];
+        const MUL_SHIFT: [i16; 32] = [
+            16384, 4096, 1024, 256, 16384, 4096, 1024, 256,
+            16384, 4096, 1024, 256, 16384, 4096, 1024, 256,
+            16384, 4096, 1024, 256, 16384, 4096, 1024, 256,
+            16384, 4096, 1024, 256, 16384, 4096, 1024, 256,
+        ];
+        let shuf = _mm512_loadu_si512(SHUF_BYTES.as_ptr().cast());
+        let mul_shift = _mm512_loadu_si512(MUL_SHIFT.as_ptr().cast());
+        let ones = _mm512_set1_epi16(1);
+        macro_rules! unpack2 {
+            ($w0:expr, $w1:expr) => {{
+                let lo = _mm256_set1_epi32($w0 as i32);
+                let hi = _mm256_set1_epi32($w1 as i32);
+                let pair = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+                let b = _mm512_shuffle_epi8(pair, shuf);
+                let shifted = _mm512_mullo_epi16(b, mul_shift);
+                _mm512_sub_epi16(_mm512_srli_epi16::<14>(shifted), ones)
+            }};
+        }
+        [
+            unpack2!(*words.add(0), *words.add(1)),
+            unpack2!(*words.add(2), *words.add(3)),
+            unpack2!(*words.add(4), *words.add(5)),
+            unpack2!(*words.add(6), *words.add(7)),
+        ]
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    unsafe fn unpack_i8_group_avx512(ptr: *const i8) -> [std::arch::x86_64::__m512i; 4] {
+        use std::arch::x86_64::*;
+        [
+            _mm512_cvtepi8_epi16(_mm256_loadu_si256(ptr.add(0) as *const __m256i)),
+            _mm512_cvtepi8_epi16(_mm256_loadu_si256(ptr.add(32) as *const __m256i)),
+            _mm512_cvtepi8_epi16(_mm256_loadu_si256(ptr.add(64) as *const __m256i)),
+            _mm512_cvtepi8_epi16(_mm256_loadu_si256(ptr.add(96) as *const __m256i)),
+        ]
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    unsafe fn dot4_avx512(c: &[std::arch::x86_64::__m512i; 4], ptr: *const i16) -> [i32; 4] {
+        use std::arch::x86_64::*;
+        let p0 = ptr;
+        let p1 = ptr.add(GROUP);
+        let p2 = ptr.add(2 * GROUP);
+        let p3 = ptr.add(3 * GROUP);
+
+        let mut a0 = _mm512_madd_epi16(c[0], _mm512_loadu_si512(p0.cast()));
+        let mut a1 = _mm512_madd_epi16(c[0], _mm512_loadu_si512(p1.cast()));
+        let mut a2 = _mm512_madd_epi16(c[0], _mm512_loadu_si512(p2.cast()));
+        let mut a3 = _mm512_madd_epi16(c[0], _mm512_loadu_si512(p3.cast()));
+
+        for u in 1..4 {
+            let off = u * 32;
+            let cu = c[u];
+            a0 = _mm512_add_epi32(a0, _mm512_madd_epi16(cu, _mm512_loadu_si512(p0.add(off).cast())));
+            a1 = _mm512_add_epi32(a1, _mm512_madd_epi16(cu, _mm512_loadu_si512(p1.add(off).cast())));
+            a2 = _mm512_add_epi32(a2, _mm512_madd_epi16(cu, _mm512_loadu_si512(p2.add(off).cast())));
+            a3 = _mm512_add_epi32(a3, _mm512_madd_epi16(cu, _mm512_loadu_si512(p3.add(off).cast())));
+        }
+        [
+            _mm512_reduce_add_epi32(a0),
+            _mm512_reduce_add_epi32(a1),
+            _mm512_reduce_add_epi32(a2),
+            _mm512_reduce_add_epi32(a3),
+        ]
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn unpack_packed_group_aarch64(words: *const u32) -> [core::arch::aarch64::int16x8_t; 16] {
+        use core::arch::aarch64::*;
+        const SHUF_LO: [u8; 16] = [0, 255, 0, 255, 0, 255, 0, 255, 1, 255, 1, 255, 1, 255, 1, 255];
+        const SHUF_HI: [u8; 16] = [2, 255, 2, 255, 2, 255, 2, 255, 3, 255, 3, 255, 3, 255, 3, 255];
+        const MUL_SHIFT: [u16; 8] = [16384, 4096, 1024, 256, 16384, 4096, 1024, 256];
+        let shuf_lo = vld1q_u8(SHUF_LO.as_ptr());
+        let shuf_hi = vld1q_u8(SHUF_HI.as_ptr());
+        let mul_shift = vld1q_u16(MUL_SHIFT.as_ptr());
+        let ones = vdupq_n_s16(1);
+        let mut out = [vdupq_n_s16(0); 16];
+        for w_idx in 0..8 {
+            let wb = vreinterpretq_u8_u32(vdupq_n_u32(*words.add(w_idx)));
+            let lo_u16 = vreinterpretq_u16_u8(vqtbl1q_u8(wb, shuf_lo));
+            let hi_u16 = vreinterpretq_u16_u8(vqtbl1q_u8(wb, shuf_hi));
+            out[2 * w_idx] = vsubq_s16(vreinterpretq_s16_u16(vshrq_n_u16::<14>(vmulq_u16(lo_u16, mul_shift))), ones);
+            out[2 * w_idx + 1] = vsubq_s16(vreinterpretq_s16_u16(vshrq_n_u16::<14>(vmulq_u16(hi_u16, mul_shift))), ones);
+        }
+        out
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn unpack_i8_group_aarch64(ptr: *const i8) -> [core::arch::aarch64::int16x8_t; 16] {
+        use core::arch::aarch64::*;
+        let mut out = [vdupq_n_s16(0); 16];
+        for u in 0..16 {
+            out[u] = vmovl_s8(vld1_s8(ptr.add(u * 8)));
+        }
+        out
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    unsafe fn dot4_aarch64(c: &[core::arch::aarch64::int16x8_t; 16], ptr: *const i16) -> [i32; 4] {
+        use core::arch::aarch64::*;
+        let p0 = ptr;
+        let p1 = ptr.add(GROUP);
+        let p2 = ptr.add(2 * GROUP);
+        let p3 = ptr.add(3 * GROUP);
+
+        let mut a0 = vdupq_n_s32(0);
+        let mut a1 = vdupq_n_s32(0);
+        let mut a2 = vdupq_n_s32(0);
+        let mut a3 = vdupq_n_s32(0);
+        for u in 0..16 {
+            let off = u * 8;
+            let cu = c[u];
+            let cu_lo = vget_low_s16(cu);
+            let v0 = vld1q_s16(p0.add(off));
+            let v1 = vld1q_s16(p1.add(off));
+            let v2 = vld1q_s16(p2.add(off));
+            let v3 = vld1q_s16(p3.add(off));
+            a0 = vmlal_s16(a0, cu_lo, vget_low_s16(v0));
+            a0 = vmlal_high_s16(a0, cu, v0);
+            a1 = vmlal_s16(a1, cu_lo, vget_low_s16(v1));
+            a1 = vmlal_high_s16(a1, cu, v1);
+            a2 = vmlal_s16(a2, cu_lo, vget_low_s16(v2));
+            a2 = vmlal_high_s16(a2, cu, v2);
+            a3 = vmlal_s16(a3, cu_lo, vget_low_s16(v3));
+            a3 = vmlal_high_s16(a3, cu, v3);
+        }
+        [vaddvq_s32(a0), vaddvq_s32(a1), vaddvq_s32(a2), vaddvq_s32(a3)]
+    }
+
     /// The read-only inputs of [`gemm_streams`]' row blocks.
     struct StreamGemm<'a, const S: usize, const M61_MASK: u8> {
         t: usize,
@@ -1623,16 +1934,165 @@ pub mod linear {
     }
 
     impl<const S: usize, const M61_MASK: u8> StreamGemm<'_, S, M61_MASK> {
-        /// Rows `rows` for every token (`t x |rows|`, token-major), dispatching to AVX2 `vpmaddwd` when available.
+        /// Rows `rows` for every token (`t x |rows|`, token-major), dispatching to AVX-512 BW / AVX2 / AArch64 ASIMD.
         fn rows(&self, rows: std::ops::Range<usize>) -> Vec<[u64; S]> {
             #[cfg(target_arch = "x86_64")]
             {
+                if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                {
+                    // SAFETY: AVX-512F + AVX-512BW verified present on the running CPU.
+                    return unsafe { self.rows_avx512(rows) };
+                }
                 if std::arch::is_x86_feature_detected!("avx2") {
                     // SAFETY: AVX2 is verified present on the running CPU.
                     return unsafe { self.rows_avx2(rows) };
                 }
             }
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: AArch64 base ISA guarantees Advanced SIMD.
+                return unsafe { self.rows_aarch64(rows) };
+            }
+            #[allow(unreachable_code)]
             self.rows_scalar(rows)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx512f,avx512bw")]
+        unsafe fn rows_avx512(&self, rows: std::ops::Range<usize>) -> Vec<[u64; S]> {
+            const T_TILE: usize = 8;
+            let (t, g) = (self.t, self.g);
+            let nb = rows.len();
+            let r_start = rows.start;
+            let mut out = vec![[0u64; S]; t * nb];
+            let limbs_ptr = self.limbs.as_ptr();
+            let mut acc = vec![[0u128; S]; T_TILE.min(t) * nb];
+
+            let mut r0 = 0usize;
+            while r0 < t {
+                let r1 = (r0 + T_TILE).min(t);
+                let rt = r1 - r0;
+                for a in &mut acc[..rt * nb] {
+                    *a = [0u128; S];
+                }
+                for gi in 0..g {
+                    for jj in 0..nb {
+                        let j = r_start + jj;
+                        let c_regs = match self.codes {
+                            CodeSource::Packed(words) => unpack_packed_group_avx512(words.as_ptr().add((j * g + gi) * (GROUP / 16))),
+                            CodeSource::I8(v) => unpack_i8_group_avx512(v.as_ptr().add((j * g + gi) * GROUP)),
+                        };
+                        let qpj = if !self.qp.is_empty() { *self.qp.get_unchecked(j * g + gi) as u128 } else { 0 };
+                        let qqj = if M61_MASK != 0 { *self.qq.get_unchecked(j * g + gi) as u128 } else { 0 };
+                        for r in r0..r1 {
+                            let acc_row = acc.get_unchecked_mut((r - r0) * nb + jj);
+                            let base_ptr = limbs_ptr.add(limb_at::<S>(t, gi, r, 0));
+                            for s in 0..S {
+                                let [s0, s1, s2, s3] = dot4_avx512(&c_regs, base_ptr.add(s * 4 * GROUP));
+                                let p = (s0 as i128)
+                                    .wrapping_add((s1 as i128) << 15)
+                                    .wrapping_add((s2 as i128) << 30)
+                                    .wrapping_add((s3 as i128) << 45);
+                                if ((M61_MASK >> s) & 1) != 0 {
+                                    let pf = reduce_group_m61(p) as u128;
+                                    acc_row[s] = acc_row[s].wrapping_add(pf.wrapping_mul(qqj));
+                                } else {
+                                    let pf = reduce_group_p61(p) as u128;
+                                    acc_row[s] = acc_row[s].wrapping_add(pf.wrapping_mul(qpj));
+                                }
+                            }
+                        }
+                    }
+                    if gi % 64 == 63 || gi + 1 == g {
+                        for dr in 0..rt {
+                            let r = r0 + dr;
+                            for jj in 0..nb {
+                                let a = &mut acc[dr * nb + jj];
+                                let res = &mut out[r * nb + jj];
+                                for s in 0..S {
+                                    res[s] = if ((M61_MASK >> s) & 1) != 0 {
+                                        Fm61::add(res[s], Fm61::fold(a[s]))
+                                    } else {
+                                        Fp61::add(res[s], Fp61::fold(a[s]))
+                                    };
+                                    a[s] = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                r0 = r1;
+            }
+            out
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        unsafe fn rows_aarch64(&self, rows: std::ops::Range<usize>) -> Vec<[u64; S]> {
+            const T_TILE: usize = 8;
+            let (t, g) = (self.t, self.g);
+            let nb = rows.len();
+            let r_start = rows.start;
+            let mut out = vec![[0u64; S]; t * nb];
+            let limbs_ptr = self.limbs.as_ptr();
+            let mut acc = vec![[0u128; S]; T_TILE.min(t) * nb];
+
+            let mut r0 = 0usize;
+            while r0 < t {
+                let r1 = (r0 + T_TILE).min(t);
+                let rt = r1 - r0;
+                for a in &mut acc[..rt * nb] {
+                    *a = [0u128; S];
+                }
+                for gi in 0..g {
+                    for jj in 0..nb {
+                        let j = r_start + jj;
+                        let c_regs = match self.codes {
+                            CodeSource::Packed(words) => unpack_packed_group_aarch64(words.as_ptr().add((j * g + gi) * (GROUP / 16))),
+                            CodeSource::I8(v) => unpack_i8_group_aarch64(v.as_ptr().add((j * g + gi) * GROUP)),
+                        };
+                        let qpj = if !self.qp.is_empty() { *self.qp.get_unchecked(j * g + gi) as u128 } else { 0 };
+                        let qqj = if M61_MASK != 0 { *self.qq.get_unchecked(j * g + gi) as u128 } else { 0 };
+                        for r in r0..r1 {
+                            let acc_row = acc.get_unchecked_mut((r - r0) * nb + jj);
+                            let base_ptr = limbs_ptr.add(limb_at::<S>(t, gi, r, 0));
+                            for s in 0..S {
+                                let [s0, s1, s2, s3] = dot4_aarch64(&c_regs, base_ptr.add(s * 4 * GROUP));
+                                let p = (s0 as i128)
+                                    .wrapping_add((s1 as i128) << 15)
+                                    .wrapping_add((s2 as i128) << 30)
+                                    .wrapping_add((s3 as i128) << 45);
+                                if ((M61_MASK >> s) & 1) != 0 {
+                                    let pf = reduce_group_m61(p) as u128;
+                                    acc_row[s] = acc_row[s].wrapping_add(pf.wrapping_mul(qqj));
+                                } else {
+                                    let pf = reduce_group_p61(p) as u128;
+                                    acc_row[s] = acc_row[s].wrapping_add(pf.wrapping_mul(qpj));
+                                }
+                            }
+                        }
+                    }
+                    if gi % 64 == 63 || gi + 1 == g {
+                        for dr in 0..rt {
+                            let r = r0 + dr;
+                            for jj in 0..nb {
+                                let a = &mut acc[dr * nb + jj];
+                                let res = &mut out[r * nb + jj];
+                                for s in 0..S {
+                                    res[s] = if ((M61_MASK >> s) & 1) != 0 {
+                                        Fm61::add(res[s], Fm61::fold(a[s]))
+                                    } else {
+                                        Fp61::add(res[s], Fp61::fold(a[s]))
+                                    };
+                                    a[s] = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                r0 = r1;
+            }
+            out
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -1660,7 +2120,7 @@ pub mod linear {
                             CodeSource::Packed(words) => unpack_packed_group_avx2(words.as_ptr().add((j * g + gi) * (GROUP / 16))),
                             CodeSource::I8(v) => unpack_i8_group_avx2(v.as_ptr().add((j * g + gi) * GROUP)),
                         };
-                        let qpj = *self.qp.get_unchecked(j * g + gi) as u128;
+                        let qpj = if !self.qp.is_empty() { *self.qp.get_unchecked(j * g + gi) as u128 } else { 0 };
                         let qqj = if M61_MASK != 0 { *self.qq.get_unchecked(j * g + gi) as u128 } else { 0 };
                         for r in r0..r1 {
                             let acc_row = acc.get_unchecked_mut((r - r0) * nb + jj);
@@ -1681,7 +2141,7 @@ pub mod linear {
                             }
                         }
                     }
-                    if gi % 32 == 31 || gi + 1 == g {
+                    if gi % 64 == 63 || gi + 1 == g {
                         for dr in 0..rt {
                             let r = r0 + dr;
                             for jj in 0..nb {
@@ -1724,7 +2184,7 @@ pub mod linear {
                     for jj in 0..nb {
                         let j = r_start + jj;
                         self.codes.unpack_group_i16(j, g, gi, &mut cs);
-                        let qpj = self.qp[j * g + gi] as u128;
+                        let qpj = if !self.qp.is_empty() { self.qp[j * g + gi] as u128 } else { 0 };
                         let qqj = if M61_MASK != 0 { self.qq[j * g + gi] as u128 } else { 0 };
                         for r in r0..r1 {
                             let acc_row = &mut acc[(r - r0) * nb + jj];
@@ -1745,7 +2205,7 @@ pub mod linear {
                             }
                         }
                     }
-                    if gi % 32 == 31 || gi + 1 == g {
+                    if gi % 64 == 63 || gi + 1 == g {
                         for dr in 0..rt {
                             let r = r0 + dr;
                             for jj in 0..nb {
@@ -1769,239 +2229,16 @@ pub mod linear {
         }
     }
 
-    /// Multithreaded cache-blocked matrix multiplication over prime plane `F`: `X (m x k) * Y` (`k x n`, or `n x k`
-    /// when `ytrans` is set). Uses `k`-partitioning on small-output GEMVs (such as `T = 1` LoRA), 4-row unrolled IKJ
-    /// tiles for row-major `Y`, and 4x4 register-blocked tiles for transposed `Y`.
+    /// Multithreaded cache-tiled, register-blocked matrix multiplication over prime plane `F`:
+    /// `X (m x k) * Y` (`k x n`, or `n x k` when `ytrans` is set). Dispatches to `AVX-512 IFMA` /
+    /// `AVX-512F` / `AVX2` / `AArch64 ASIMD` split-limb kernels on `Fm61` (`M61 = 2^61 - 1`) and
+    /// 4x4 cache-tiled `K_TILE = 64` lazy-`u128` kernels on `Fp61`.
     pub fn matmul_plane<F: Plane>(x: &[u64], y: &[u64], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<u64> {
-        assert_eq!(x.len(), m * k);
-        assert_eq!(y.len(), if ytrans { n * k } else { k * n });
-        if m == 0 || n == 0 || k == 0 {
-            return vec![0u64; m * n];
-        }
-        let nth = crate::par::num_threads().max(1);
-        if m * n <= 256 && k >= 512 && nth > 1 {
-            let chunks = nth.min(k / 256).max(1);
-            let step = k.div_ceil(chunks);
-            let parts = par_map(chunks, |ci| {
-                let (k0, k1) = (ci * step, ((ci + 1) * step).min(k));
-                let mut out = vec![0u64; m * n];
-                if k0 >= k1 {
-                    return out;
-                }
-                if !ytrans {
-                    let mut acc = vec![0u128; n];
-                    for i in 0..m {
-                        let or = &mut out[i * n..(i + 1) * n];
-                        let mut t0 = k0;
-                        while t0 < k1 {
-                            let t1 = (t0 + 32).min(k1);
-                            acc.fill(0);
-                            for t in t0..t1 {
-                                let xv = x[i * k + t] as u128;
-                                let yr = &y[t * n..(t + 1) * n];
-                                for j in 0..n {
-                                    acc[j] = acc[j].wrapping_add(xv.wrapping_mul(yr[j] as u128));
-                                }
-                            }
-                            for j in 0..n {
-                                or[j] = F::add(or[j], F::fold(acc[j]));
-                            }
-                            t0 = t1;
-                        }
-                    }
-                } else {
-                    for i in 0..m {
-                        let xr = &x[i * k..(i + 1) * k];
-                        for j in 0..n {
-                            let yr = &y[j * k..(j + 1) * k];
-                            let mut res = 0u64;
-                            let mut t0 = k0;
-                            while t0 < k1 {
-                                let t1 = (t0 + 32).min(k1);
-                                let mut acc = 0u128;
-                                for t in t0..t1 {
-                                    acc = acc.wrapping_add((xr[t] as u128).wrapping_mul(yr[t] as u128));
-                                }
-                                res = F::add(res, F::fold(acc));
-                                t0 = t1;
-                            }
-                            out[i * n + j] = res;
-                        }
-                    }
-                }
-                out
-            });
-            let mut out = vec![0u64; m * n];
-            for p in parts {
-                for (a, b) in out.iter_mut().zip(p) {
-                    *a = F::add(*a, b);
-                }
-            }
-            return out;
-        }
-        let mb = if m >= 64 { 16 } else if m >= 16 { 8 } else { m };
-        let nb = if n >= 64 { 32 } else if n >= 16 { 16 } else { n };
-        let mt = m.div_ceil(mb);
-        let nt = n.div_ceil(nb);
-        let tiles = mt * nt;
-        let eval_tile = |tid: usize| -> Vec<u64> {
-            let (mi, ni) = (tid / nt, tid % nt);
-            let (i0, i1) = (mi * mb, ((mi + 1) * mb).min(m));
-            let (j0, j1) = (ni * nb, ((ni + 1) * nb).min(n));
-            let (lm, ln) = (i1 - i0, j1 - j0);
-            let mut out = vec![0u64; lm * ln];
-            if !ytrans {
-                let mut ii = 0;
-                while ii + 4 <= lm {
-                    let (mut a0, mut a1, mut a2, mut a3) = ([0u128; 32], [0u128; 32], [0u128; 32], [0u128; 32]);
-                    let (r0, r1, r2, r3) = ((i0 + ii) * k, (i0 + ii + 1) * k, (i0 + ii + 2) * k, (i0 + ii + 3) * k);
-                    let mut t0 = 0;
-                    while t0 < k {
-                        let t1 = (t0 + 32).min(k);
-                        for jj in 0..ln {
-                            a0[jj] = 0;
-                            a1[jj] = 0;
-                            a2[jj] = 0;
-                            a3[jj] = 0;
-                        }
-                        for t in t0..t1 {
-                            let (x0, x1, x2, x3) = (x[r0 + t] as u128, x[r1 + t] as u128, x[r2 + t] as u128, x[r3 + t] as u128);
-                            let yr = &y[t * n + j0..t * n + j1];
-                            for jj in 0..ln {
-                                let yv = yr[jj] as u128;
-                                a0[jj] = a0[jj].wrapping_add(x0.wrapping_mul(yv));
-                                a1[jj] = a1[jj].wrapping_add(x1.wrapping_mul(yv));
-                                a2[jj] = a2[jj].wrapping_add(x2.wrapping_mul(yv));
-                                a3[jj] = a3[jj].wrapping_add(x3.wrapping_mul(yv));
-                            }
-                        }
-                        for jj in 0..ln {
-                            out[ii * ln + jj] = F::add(out[ii * ln + jj], F::fold(a0[jj]));
-                            out[(ii + 1) * ln + jj] = F::add(out[(ii + 1) * ln + jj], F::fold(a1[jj]));
-                            out[(ii + 2) * ln + jj] = F::add(out[(ii + 2) * ln + jj], F::fold(a2[jj]));
-                            out[(ii + 3) * ln + jj] = F::add(out[(ii + 3) * ln + jj], F::fold(a3[jj]));
-                        }
-                        t0 = t1;
-                    }
-                    ii += 4;
-                }
-                while ii < lm {
-                    let mut a0 = [0u128; 32];
-                    let r0 = (i0 + ii) * k;
-                    let mut t0 = 0;
-                    while t0 < k {
-                        let t1 = (t0 + 32).min(k);
-                        for jj in 0..ln {
-                            a0[jj] = 0;
-                        }
-                        for t in t0..t1 {
-                            let x0 = x[r0 + t] as u128;
-                            let yr = &y[t * n + j0..t * n + j1];
-                            for jj in 0..ln {
-                                a0[jj] = a0[jj].wrapping_add(x0.wrapping_mul(yr[jj] as u128));
-                            }
-                        }
-                        for jj in 0..ln {
-                            out[ii * ln + jj] = F::add(out[ii * ln + jj], F::fold(a0[jj]));
-                        }
-                        t0 = t1;
-                    }
-                    ii += 1;
-                }
-            } else {
-                let mut ii = 0;
-                while ii < lm {
-                    let im = (lm - ii).min(4);
-                    let mut jj = 0;
-                    while jj < ln {
-                        let jn = (ln - jj).min(4);
-                        let mut res = [[0u64; 4]; 4];
-                        if im == 4 && jn == 4 {
-                            let xr0 = &x[(i0 + ii) * k..(i0 + ii + 1) * k];
-                            let xr1 = &x[(i0 + ii + 1) * k..(i0 + ii + 2) * k];
-                            let xr2 = &x[(i0 + ii + 2) * k..(i0 + ii + 3) * k];
-                            let xr3 = &x[(i0 + ii + 3) * k..(i0 + ii + 4) * k];
-                            let yr0 = &y[(j0 + jj) * k..(j0 + jj + 1) * k];
-                            let yr1 = &y[(j0 + jj + 1) * k..(j0 + jj + 2) * k];
-                            let yr2 = &y[(j0 + jj + 2) * k..(j0 + jj + 3) * k];
-                            let yr3 = &y[(j0 + jj + 3) * k..(j0 + jj + 4) * k];
-                            let mut t0 = 0;
-                            while t0 < k {
-                                let t1 = (t0 + 32).min(k);
-                                let mut acc = [[0u128; 4]; 4];
-                                for t in t0..t1 {
-                                    let xv = [xr0[t] as u128, xr1[t] as u128, xr2[t] as u128, xr3[t] as u128];
-                                    let yv = [yr0[t] as u128, yr1[t] as u128, yr2[t] as u128, yr3[t] as u128];
-                                    for a in 0..4 {
-                                        let xa = xv[a];
-                                        for b in 0..4 {
-                                            acc[a][b] = acc[a][b].wrapping_add(xa.wrapping_mul(yv[b]));
-                                        }
-                                    }
-                                }
-                                for a in 0..4 {
-                                    for b in 0..4 {
-                                        res[a][b] = F::add(res[a][b], F::fold(acc[a][b]));
-                                    }
-                                }
-                                t0 = t1;
-                            }
-                        } else {
-                            let mut t0 = 0;
-                            while t0 < k {
-                                let t1 = (t0 + 32).min(k);
-                                let mut acc = [[0u128; 4]; 4];
-                                for t in t0..t1 {
-                                    let mut xv = [0u128; 4];
-                                    let mut yv = [0u128; 4];
-                                    for a in 0..im {
-                                        xv[a] = x[(i0 + ii + a) * k + t] as u128;
-                                    }
-                                    for b in 0..jn {
-                                        yv[b] = y[(j0 + jj + b) * k + t] as u128;
-                                    }
-                                    for a in 0..im {
-                                        for b in 0..jn {
-                                            acc[a][b] = acc[a][b].wrapping_add(xv[a].wrapping_mul(yv[b]));
-                                        }
-                                    }
-                                }
-                                for a in 0..im {
-                                    for b in 0..jn {
-                                        res[a][b] = F::add(res[a][b], F::fold(acc[a][b]));
-                                    }
-                                }
-                                t0 = t1;
-                            }
-                        }
-                        for a in 0..im {
-                            for b in 0..jn {
-                                out[(ii + a) * ln + (jj + b)] = res[a][b];
-                            }
-                        }
-                        jj += jn;
-                    }
-                    ii += im;
-                }
-            }
-            out
-        };
-        let blocks: Vec<Vec<u64>> = if tiles > 1 && m * k * n >= 131_072 && nth > 1 {
-            par_map(tiles, eval_tile)
+        if F::NAME == "m61" {
+            super::super::gemm_m61::matmul_m61(x, y, m, k, n, ytrans)
         } else {
-            (0..tiles).map(eval_tile).collect()
-        };
-        let mut out = vec![0u64; m * n];
-        for (tid, blk) in blocks.into_iter().enumerate() {
-            let (mi, ni) = (tid / nt, tid % nt);
-            let (i0, i1) = (mi * mb, ((mi + 1) * mb).min(m));
-            let (j0, j1) = (ni * nb, ((ni + 1) * nb).min(n));
-            let ln = j1 - j0;
-            for ii in 0..(i1 - i0) {
-                out[(i0 + ii) * n + j0..(i0 + ii) * n + j1].copy_from_slice(&blk[ii * ln..(ii + 1) * ln]);
-            }
+            super::super::gemm_m61::matmul_fp61(x, y, m, k, n, ytrans)
         }
-        out
     }
 }
 
