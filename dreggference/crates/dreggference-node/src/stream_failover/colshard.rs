@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Column-sharded projections across `n = k + r` untrusted workers
+//! ([`dark_pouw::stream_reinspire::colshard`]).
+//!
+//! The client encrypts `x` once and sends the same packed query and Galois key to every live shard
+//! worker, each under its own signed `QAUTH`. Replies are checked as they arrive, before any secret
+//! is read: the worker's Ed448/`ML-DSA-44` receipt must bind the client's `QAUTH` and `b*`, then every
+//! limb must pass the shard's [`PackedDirectStreamSketch`]. The projection decrypts as soon as `k`
+//! shards verify; replies that have already arrived by then are still checked, so a fast liar is
+//! caught. Stragglers are erasures and are not waited for.
+//!
+//! Only verified shards are paid. A shard whose receipt verifies but whose `b*` fails a sketch is
+//! suspended; [`ColShardPool::judge`] recomputes the shard's `b*` from its public weights between
+//! tokens. A differing cell quarantines the worker and queues [`ColShardEvidence`] against that
+//! shard alone; a match means the sketch was at fault and the worker is live again.
+
+use std::collections::VecDeque;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
+use dark_pouw::stream_reinspire::colshard::{ColShardError, ColShardedLayer, ColShardedSetup, VerifiedShard};
+use dark_pouw::stream_reinspire::{
+    ksk_upload_dispute58_root, KskUpload, PackedDirectStreamSketch, PackedStreamBatchQuery,
+    PackedStreamResponse, PackedStreamServerLayer, StreamError, StreamMaskPublic, StreamReject,
+    StreamSession,
+};
+use dregg_id::ed448::{Ed448SigningKey, Ed448VerifyingKey};
+use thiserror::Error;
+
+use crate::worker_ed448::{WorkerQueryAuth, WorkerStreamReceipt};
+
+/// One limb's answer: `b*` and the worker's receipt over it.
+#[derive(Clone, Debug)]
+pub struct ShardLimbReply {
+    pub resp: PackedStreamResponse,
+    pub receipt: WorkerStreamReceipt,
+}
+
+/// One untrusted shard worker: the public limb weights of one shard, no key.
+pub trait ColShardWorker: Send + Sync {
+    fn worker_key(&self) -> Ed448VerifyingKey;
+    /// Answer the shared query once per limb, each with a receipt binding `auth`.
+    fn query(
+        &self,
+        upload: &KskUpload,
+        query: &PackedStreamBatchQuery,
+        auth: &WorkerQueryAuth,
+    ) -> Result<Vec<ShardLimbReply>, String>;
+}
+
+/// Recomputes an honest limb `b*` from public data, as the court would.
+pub trait ShardRecompute: Send + Sync {
+    fn honest_b_star(&self, shard: usize, limb: usize, query: &PackedStreamBatchQuery, upload: &KskUpload) -> Option<Vec<u64>>;
+}
+
+/// The public shard weights and their server records.
+pub struct PublicShardWeights {
+    pub servers: Vec<Vec<PackedStreamServerLayer>>,
+    pub weights: Vec<Vec<IntWeight>>,
+}
+
+impl PublicShardWeights {
+    pub fn from_setup(setup: ColShardedSetup) -> Self {
+        Self { servers: setup.servers, weights: setup.weights }
+    }
+}
+
+impl ShardRecompute for PublicShardWeights {
+    fn honest_b_star(&self, shard: usize, limb: usize, query: &PackedStreamBatchQuery, upload: &KskUpload) -> Option<Vec<u64>> {
+        let srv = self.servers.get(shard)?.get(limb)?;
+        let w = self.weights.get(shard)?.get(limb)?;
+        srv.respond_packed_rows(w, query, upload).map(|(r, _, _)| r.b_star)
+    }
+}
+
+/// The client's state for one column-sharded layer: public records and masks, private sketches.
+pub struct ColShardClientLayer {
+    pub layer: ColShardedLayer,
+    pub masks: Vec<Vec<StreamMaskPublic>>,
+    pub sketches: Vec<Vec<PackedDirectStreamSketch>>,
+    /// `matrix_idx` of limb `l` of shard `s` in receipts: `matrix_base + s * MAX_LIMBS + l`.
+    pub matrix_base: u32,
+}
+
+impl ColShardClientLayer {
+    pub fn matrix_idx(&self, shard: usize, limb: usize) -> u32 {
+        self.matrix_base + (shard * dark_pouw::stream_reinspire::colshard::COLSHARD_MAX_LIMBS + limb) as u32
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ColShardConfig {
+    pub channel: [u8; 32],
+    pub model_id: u64,
+    pub fee: u64,
+    pub max_skew: u64,
+    /// Hard deadline for `k` shards to verify.
+    pub deadline: Duration,
+}
+
+/// What became of one shard in one projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShardOutcome {
+    /// Verified and decrypted.
+    Decoded,
+    /// Verified, not needed for decoding (paid all the same).
+    VerifiedSpare,
+    /// Still running when `k` shards had verified: an erasure, not a fault.
+    Straggler,
+    /// No reply by the deadline while fewer than `k` had verified.
+    Timeout,
+    WorkerError(String),
+    /// The receipt does not bind this worker, layer, the client's `QAUTH` or the `b*`.
+    ReceiptRejected(&'static str),
+    /// Shape or mask-digest failure.
+    Malformed(StreamReject),
+    /// Signed `b*` failed a sketch: suspended until [`ColShardPool::judge`].
+    AwaitingJudgement,
+    /// Quarantined before this projection.
+    Skipped,
+}
+
+pub struct ColShardProjection {
+    pub output: Vec<i64>,
+    pub outcomes: Vec<ShardOutcome>,
+    /// Shards whose replies were decrypted.
+    pub decoded_from: Vec<usize>,
+    /// Shards whose fee is owed (verified replies only).
+    pub paid: Vec<usize>,
+    pub sk_reads: u64,
+    /// Secret reads before the `k`-th verified shard: always `0`.
+    pub sk_reads_before_decode: u64,
+    pub elapsed: Duration,
+}
+
+#[derive(Debug, Error)]
+pub enum ColShardPoolError {
+    #[error("stream session: {0:?}")]
+    Session(StreamError),
+    #[error("query or upload has non-canonical residues")]
+    Roots,
+    #[error("only {verified} of the {needed} needed shards verified")]
+    TooFewShards { verified: usize, needed: usize, outcomes: Vec<ShardOutcome> },
+    #[error("column-shard decode: {0:?}")]
+    Decode(ColShardError),
+}
+
+/// What the pool keeps against a shard worker whose signed `b*` differs from the recomputation.
+#[derive(Clone)]
+pub struct ColShardEvidence {
+    pub shard: usize,
+    pub limb: usize,
+    pub worker: Ed448VerifyingKey,
+    pub row: usize,
+    pub col: usize,
+    pub receipt: WorkerStreamReceipt,
+    pub auth: WorkerQueryAuth,
+    pub query: PackedStreamBatchQuery,
+    pub upload: KskUpload,
+    pub resp: PackedStreamResponse,
+}
+
+impl ColShardEvidence {
+    /// The receipt is the worker's signature over this `b*`, under the client's `QAUTH` for this query.
+    pub fn verify_admissibility(&self, observed_slot: u64, max_skew: u64) -> Result<(), String> {
+        if self.receipt.worker != self.worker {
+            return Err("receipt worker key mismatch".into());
+        }
+        let b_root = self.resp.dispute58_b_star_root().ok_or("non-canonical b*")?;
+        self.receipt.verify_against_client_auth(&self.auth, &b_root, observed_slot, max_skew).map_err(|e| e.to_string())?;
+        if self.query.dispute58_query_root() != Some(self.auth.query_root) {
+            return Err("query_root mismatch against QAUTH".into());
+        }
+        if ksk_upload_dispute58_root(std::slice::from_ref(&self.upload)) != Some(self.auth.ksk_root) {
+            return Err("ksk_root mismatch against QAUTH".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColShardVerdict {
+    Convicted { shard: usize, limb: usize, row: usize, col: usize },
+    SketchFault { shard: usize },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_receipts(
+    cfg: &ColShardConfig,
+    key: &Ed448VerifyingKey,
+    layer: &ColShardClientLayer,
+    shard: usize,
+    auth: &WorkerQueryAuth,
+    replies: &[ShardLimbReply],
+    send_rows: usize,
+    slot: u64,
+) -> Result<(), &'static str> {
+    if replies.len() != layer.layer.limbs(shard) {
+        return Err("limb count");
+    }
+    for (l, r) in replies.iter().enumerate() {
+        let b_root = r.resp.dispute58_b_star_root().ok_or("non-canonical b*")?;
+        if r.receipt.worker != *key {
+            return Err("worker key");
+        }
+        if r.receipt.model_id != cfg.model_id
+            || r.receipt.matrix_idx != layer.matrix_idx(shard, l)
+            || r.receipt.m_rows as usize != send_rows
+            || r.receipt.y_root != r.resp.y_root
+        {
+            return Err("receipt does not bind this layer");
+        }
+        if r.receipt.verify_against_client_auth(auth, &b_root, slot, cfg.max_skew).is_err() {
+            return Err("receipt does not bind the client's QAUTH");
+        }
+    }
+    Ok(())
+}
+
+enum Arrival<'a> {
+    Verified(VerifiedShard<'a>),
+    Failed(ShardOutcome, SlotState, Option<Suspect>),
+}
+
+struct Suspect {
+    shard: usize,
+    auth: WorkerQueryAuth,
+    query: PackedStreamBatchQuery,
+    upload: KskUpload,
+    replies: Vec<ShardLimbReply>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    Live,
+    Suspended,
+    Quarantined,
+}
+
+pub struct ColShardPool {
+    workers: Vec<Arc<dyn ColShardWorker>>,
+    state: Vec<SlotState>,
+    client_sk: Ed448SigningKey,
+    cfg: ColShardConfig,
+    seq: u64,
+    suspects: VecDeque<Suspect>,
+    outbox: Vec<ColShardEvidence>,
+}
+
+impl ColShardPool {
+    /// `workers[s]` serves shard `s`.
+    pub fn new(workers: Vec<Arc<dyn ColShardWorker>>, client_sk: Ed448SigningKey, cfg: ColShardConfig) -> Self {
+        let state = vec![SlotState::Live; workers.len()];
+        Self { workers, state, client_sk, cfg, seq: 0, suspects: VecDeque::new(), outbox: Vec::new() }
+    }
+
+    pub fn outbox(&self) -> &[ColShardEvidence] {
+        &self.outbox
+    }
+
+    pub fn is_live(&self, shard: usize) -> bool {
+        self.state.get(shard) == Some(&SlotState::Live)
+    }
+
+    /// One projection of `active_rows` rows of `x` through `layer` under `session`.
+    pub fn project(
+        &mut self,
+        session: &StreamSession,
+        layer: &ColShardClientLayer,
+        x: &[i8],
+        active_rows: usize,
+        slot: u64,
+    ) -> Result<ColShardProjection, ColShardPoolError> {
+        let t0 = Instant::now();
+        let n = layer.layer.n();
+        let k = layer.layer.code.k();
+        let reads0 = session.sk_reads();
+        let (query, pending) =
+            session.query_packed_rows(&layer.layer.query, x, active_rows).map_err(ColShardPoolError::Session)?;
+        let upload = session.upload()[0].clone();
+        let query_root = query.dispute58_query_root().ok_or(ColShardPoolError::Roots)?;
+        let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&upload)).ok_or(ColShardPoolError::Roots)?;
+        let send_rows = query.packed_rows;
+        let shared = Arc::new((query.clone(), upload.clone()));
+
+        let mut outcomes = vec![ShardOutcome::Skipped; n];
+        let mut auths = Vec::with_capacity(n);
+        let (tx, rx) = mpsc::channel::<(usize, Result<Vec<ShardLimbReply>, String>)>();
+        let mut in_flight = 0usize;
+        for (s, worker) in self.workers.iter().enumerate().take(n) {
+            let auth = WorkerQueryAuth::sign(
+                self.cfg.channel,
+                self.seq,
+                query_root,
+                ksk_root,
+                slot,
+                self.cfg.fee,
+                &self.client_sk,
+            );
+            self.seq += 1;
+            auths.push(auth);
+            if self.state[s] != SlotState::Live {
+                continue;
+            }
+            outcomes[s] = ShardOutcome::Straggler;
+            in_flight += 1;
+            let (worker, tx, shared) = (worker.clone(), tx.clone(), shared.clone());
+            thread::spawn(move || {
+                let _ = tx.send((s, worker.query(&shared.1, &shared.0, &auth)));
+            });
+        }
+        drop(tx);
+
+        let deadline = t0 + self.cfg.deadline;
+        let keys: Vec<Ed448VerifyingKey> = self.workers.iter().map(|w| w.worker_key()).collect();
+        let cfg = self.cfg.clone();
+        let arrive = |s: usize, res: Result<Vec<ShardLimbReply>, String>| {
+            let replies = match res {
+                Ok(r) => r,
+                Err(e) => return Arrival::Failed(ShardOutcome::WorkerError(e), SlotState::Quarantined, None),
+            };
+            if let Err(why) = check_receipts(&cfg, &keys[s], layer, s, &auths[s], &replies, send_rows, slot) {
+                return Arrival::Failed(ShardOutcome::ReceiptRejected(why), SlotState::Quarantined, None);
+            }
+            let resps: Vec<PackedStreamResponse> = replies.iter().map(|r| r.resp.clone()).collect();
+            match session.verify_colshard_reply(&pending, &layer.layer, s, resps, &layer.masks[s], &layer.sketches[s]) {
+                Ok(v) => Arrival::Verified(v),
+                Err(rej) if rej.reject == StreamReject::Direct => {
+                    let suspect = Suspect { shard: s, auth: auths[s], query: query.clone(), upload: upload.clone(), replies };
+                    Arrival::Failed(ShardOutcome::AwaitingJudgement, SlotState::Suspended, Some(suspect))
+                }
+                Err(rej) => Arrival::Failed(ShardOutcome::Malformed(rej.reject), SlotState::Quarantined, None),
+            }
+        };
+
+        let mut verified = Vec::with_capacity(n);
+        let mut paid = Vec::new();
+        let mut draining = false;
+        loop {
+            // Wait for replies until `k` verify or the deadline; then take only what has already arrived,
+            // so a fast liar does not escape because `k` were enough.
+            let (s, res) = if !draining && verified.len() < k && in_flight > 0 {
+                let now = Instant::now();
+                match deadline.checked_duration_since(now).map(|left| rx.recv_timeout(left)) {
+                    Some(Ok(m)) => m,
+                    _ => {
+                        draining = true;
+                        continue;
+                    }
+                }
+            } else {
+                match rx.try_recv() {
+                    Ok(m) => m,
+                    Err(_) => break,
+                }
+            };
+            in_flight -= 1;
+            match arrive(s, res) {
+                Arrival::Verified(v) => {
+                    outcomes[s] = ShardOutcome::VerifiedSpare;
+                    paid.push(s);
+                    verified.push(v);
+                }
+                Arrival::Failed(outcome, st, suspect) => {
+                    outcomes[s] = outcome;
+                    self.state[s] = st;
+                    self.suspects.extend(suspect);
+                }
+            }
+        }
+        if verified.len() < k {
+            for (s, o) in outcomes.iter_mut().enumerate() {
+                if *o == ShardOutcome::Straggler {
+                    *o = ShardOutcome::Timeout;
+                    self.state[s] = SlotState::Quarantined;
+                }
+            }
+        }
+        let sk_reads_before_decode = session.sk_reads() - reads0;
+        if verified.len() < k {
+            return Err(ColShardPoolError::TooFewShards { verified: verified.len(), needed: k, outcomes });
+        }
+        verified.sort_by_key(VerifiedShard::shard);
+        let decoded_from: Vec<usize> = verified.iter().take(k).map(VerifiedShard::shard).collect();
+        let output = session.decrypt_colshard(pending, &layer.layer, &verified).map_err(ColShardPoolError::Decode)?;
+        for &s in &decoded_from {
+            outcomes[s] = ShardOutcome::Decoded;
+        }
+        paid.sort_unstable();
+        Ok(ColShardProjection {
+            output,
+            outcomes,
+            decoded_from,
+            paid,
+            sk_reads: session.sk_reads() - reads0,
+            sk_reads_before_decode,
+            elapsed: t0.elapsed(),
+        })
+    }
+
+    /// Recompute every suspended shard's `b*` from public weights. A differing cell convicts that shard
+    /// and queues [`ColShardEvidence`]; agreement exonerates it (the sketch was wrong).
+    pub fn judge(&mut self, recompute: &dyn ShardRecompute) -> Vec<ColShardVerdict> {
+        let mut out = Vec::new();
+        while let Some(sus) = self.suspects.pop_front() {
+            let located = sus.replies.iter().enumerate().find_map(|(l, r)| {
+                let honest = recompute.honest_b_star(sus.shard, l, &sus.query, &sus.upload)?;
+                let cell = r.resp.b_star.iter().zip(&honest).position(|(a, b)| a != b)?;
+                Some((l, cell))
+            });
+            match located {
+                Some((limb, cell)) => {
+                    let r = &sus.replies[limb];
+                    let n_cols = r.resp.n_cols.max(1);
+                    let (row, col) = (cell / n_cols, cell % n_cols);
+                    self.outbox.push(ColShardEvidence {
+                        shard: sus.shard,
+                        limb,
+                        worker: self.workers[sus.shard].worker_key(),
+                        row,
+                        col,
+                        receipt: r.receipt,
+                        auth: sus.auth,
+                        query: sus.query,
+                        upload: sus.upload,
+                        resp: r.resp.clone(),
+                    });
+                    self.state[sus.shard] = SlotState::Quarantined;
+                    out.push(ColShardVerdict::Convicted { shard: sus.shard, limb, row, col });
+                }
+                None => {
+                    self.state[sus.shard] = SlotState::Live;
+                    out.push(ColShardVerdict::SketchFault { shard: sus.shard });
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dark_pouw::stream_reinspire::colshard::ColShardCode;
+    use dark_pouw::stream_reinspire::{StreamParams, Q_STREAM};
+    use dark_pouw::xof::SeedSource;
+    use dregg_id::ed448::{Ed448Signature, SIGNATURE_LEN};
+    use dreggference_wire::pq_receipt::PqAttestation;
+
+    const CRS: [u8; 32] = [0x6d; 32];
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Behaviour {
+        Honest { delay_ms: u64 },
+        Stall,
+        Liar,
+    }
+
+    struct Worker {
+        shard: usize,
+        sk: Ed448SigningKey,
+        behaviour: Behaviour,
+        public: Arc<PublicShardWeights>,
+        model_id: u64,
+        matrix_base: u32,
+    }
+
+    impl ColShardWorker for Worker {
+        fn worker_key(&self) -> Ed448VerifyingKey {
+            self.sk.verifying_key()
+        }
+
+        fn query(&self, upload: &KskUpload, query: &PackedStreamBatchQuery, auth: &WorkerQueryAuth) -> Result<Vec<ShardLimbReply>, String> {
+            match self.behaviour {
+                Behaviour::Stall => thread::sleep(Duration::from_secs(5)),
+                Behaviour::Honest { delay_ms } => thread::sleep(Duration::from_millis(delay_ms)),
+                Behaviour::Liar => {}
+            }
+            let srvs = &self.public.servers[self.shard];
+            let ws = &self.public.weights[self.shard];
+            srvs.iter()
+                .zip(ws)
+                .enumerate()
+                .map(|(l, (srv, w))| {
+                    let (mut resp, _, _) = srv.respond_packed_rows(w, query, upload).ok_or("respond")?;
+                    if self.behaviour == Behaviour::Liar && l + 1 == srvs.len() {
+                        resp.b_star[11] = (resp.b_star[11] + 1) % Q_STREAM;
+                    }
+                    let receipt = WorkerStreamReceipt {
+                        channel: auth.channel,
+                        worker: self.sk.verifying_key(),
+                        model_id: self.model_id,
+                        matrix_idx: self.matrix_base + (self.shard * dark_pouw::stream_reinspire::colshard::COLSHARD_MAX_LIMBS + l) as u32,
+                        m_rows: query.packed_rows as u32,
+                        seq: auth.seq,
+                        issued_slot: auth.min_slot,
+                        query_root: auth.query_root,
+                        ksk_root: auth.ksk_root,
+                        y_root: resp.y_root,
+                        b_star_root: resp.dispute58_b_star_root().ok_or("b* root")?,
+                        fee: auth.fee,
+                        signature: Ed448Signature([0; SIGNATURE_LEN]),
+                        pq: PqAttestation::UNSIGNED,
+                    }
+                    .sign(&self.sk);
+                    Ok(ShardLimbReply { resp, receipt })
+                })
+                .collect()
+        }
+    }
+
+    fn weight(k: usize, n: usize, seed: u64) -> IntWeight {
+        let mut s = seed;
+        let w = (0..k * n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((s >> 33) % 255) as i64 - 127) as i8
+            })
+            .collect();
+        IntWeight::from_integers(k, n, w).unwrap()
+    }
+
+    /// `(k, r) = (2, 2)` over full-range weights: shard 1 stalls past the projection, shard 3 signs a corrupted
+    /// `b*` and answers first. The liar is rejected before any secret read and is not paid, data shard 0 and
+    /// parity shard 2 decode bit-exactly, and the judge convicts shard 3 alone.
+    #[test]
+    fn stall_plus_signed_liar_decodes_from_k_and_slashes_only_the_liar() {
+        let p = StreamParams::insecure_test(128);
+        let (k_in, n_cols, rows) = (32usize, 40usize, 4usize);
+        let w = weight(k_in, n_cols, 0xC01_5A4D);
+        let setup = ColShardedSetup::setup(&p, &CRS, 4, &w, ColShardCode::cauchy(2, 2).unwrap(), rows, None).unwrap();
+        let entropy = SeedSource::OsEntropy;
+        let client = ColShardClientLayer {
+            sketches: setup.build_sketches(&entropy).unwrap(),
+            masks: setup.masks.clone(),
+            layer: setup.layer.clone(),
+            matrix_base: 100,
+        };
+        let public = Arc::new(PublicShardWeights::from_setup(setup));
+        let behaviours = [
+            Behaviour::Honest { delay_ms: 200 },
+            Behaviour::Stall,
+            Behaviour::Honest { delay_ms: 200 },
+            Behaviour::Liar,
+        ];
+        let workers: Vec<Arc<dyn ColShardWorker>> = behaviours
+            .iter()
+            .enumerate()
+            .map(|(s, &behaviour)| {
+                Arc::new(Worker {
+                    shard: s,
+                    sk: Ed448SigningKey::from_seed([0x40 + s as u8; 57]),
+                    behaviour,
+                    public: public.clone(),
+                    model_id: 7,
+                    matrix_base: 100,
+                }) as Arc<dyn ColShardWorker>
+            })
+            .collect();
+        let cfg = ColShardConfig { channel: [0xC5; 32], model_id: 7, fee: 10, max_skew: 4, deadline: Duration::from_secs(3) };
+        let mut pool = ColShardPool::new(workers, Ed448SigningKey::from_seed([0x11; 57]), cfg);
+        let session = StreamSession::new_single(&p, &CRS, &entropy).unwrap();
+        let x: Vec<i8> = (0..rows * k_in).map(|i| ((i * 7 + 3) % 31) as i8 - 15).collect();
+
+        let proj = pool.project(&session, &client, &x, rows, 1_000).unwrap();
+        let xi: Vec<i64> = x.iter().map(|&v| v as i64).collect();
+        let truth: Vec<i64> = dark_pouw::proof_freivalds::exact_int_gemm(&xi, &w.w, rows, k_in, n_cols)
+            .into_iter()
+            .map(|v| v as i64)
+            .collect();
+        assert_eq!(proj.output, truth);
+        assert_eq!(proj.decoded_from, vec![0, 2]);
+        assert_eq!(proj.paid, vec![0, 2]);
+        assert_eq!(proj.sk_reads_before_decode, 0);
+        assert_eq!(
+            proj.outcomes,
+            vec![ShardOutcome::Decoded, ShardOutcome::Straggler, ShardOutcome::Decoded, ShardOutcome::AwaitingJudgement]
+        );
+        assert!(proj.elapsed < Duration::from_secs(3), "did not wait for the straggler");
+        assert!(client.sketches[3].last().unwrap().is_retired());
+        assert!(!pool.is_live(3) && pool.is_live(1));
+
+        let verdicts = pool.judge(public.as_ref());
+        let last_limb = client.layer.limbs(3) - 1;
+        assert_eq!(verdicts, vec![ColShardVerdict::Convicted { shard: 3, limb: last_limb, row: 0, col: 11 }]);
+        assert_eq!(pool.outbox().len(), 1);
+        let ev = &pool.outbox()[0];
+        assert_eq!((ev.shard, ev.worker), (3, Ed448SigningKey::from_seed([0x43; 57]).verifying_key()));
+        ev.verify_admissibility(1_000, 4).unwrap();
+    }
+}
