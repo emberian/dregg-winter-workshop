@@ -1,6 +1,6 @@
 [package]
 name = "panzk-passkey"
-description = "Zero-knowledge WebAuthn assertion verifier on the semantic zkVM: VOLEitH binary half (lowered Pancake glue, SHA-256, prefix-folded clientDataJSON DFA) linked via 3-repetition GF(2^128) MACs to hiding WHIR P-256 ECDSA"
+description = "Zero-knowledge WebAuthn assertion verifier: the binary half (lowered Pancake glue, SHA-256, prefix-folded clientDataJSON DFA) on the GF(2^64) ZkSlab spine, linked via 3-repetition GF(2^128) MACs to native Circle-P256 ECDSA"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,6 @@ dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 panzk-xorand = { path = "../panzk-xorand" }
 flate2 = "1"
-panzk-voleith = { path = "../panzk-voleith" }
 zeroize = "1"
 
 [dev-dependencies]

@@ -4,12 +4,13 @@
 //! assertion for a public RP ID, challenge and origin, signed by the credential behind a public
 //! key commitment, passes the checks of WebAuthn L3 §7.2.
 //!
-//! * **Zero-knowledge composed proof ([`zk_passkey::ZkPasskeySystem`]):** combines the compact
-//!   prefix-folded VOLE-in-the-head binary half ([`vole::VoleSystem`], proving the lowered glue,
-//!   SHA-256 compressions, and reachability-pruned `clientDataJSON` DFA for any valid origin and
-//!   `1 <= prefix_len < cdj_len <= 512`) with the hiding WHIR P-256 ECDSA + 3-repetition
-//!   `GF(2^128)` Frigo–shelat MAC link (`p256_ecdsa_a_linked`), bridging only the 768 interface
-//!   bits `(qx, qy, e)` under fresh one-time-padded MAC masks.
+//! * **Zero-knowledge composed proof ([`zk_passkey::ZkPasskeySystem`]):** the binary half
+//!   ([`binary_half::BinaryHalf`]: the lowered glue, SHA-256 compressions and the
+//!   reachability-pruned `clientDataJSON` DFA for any valid origin and
+//!   `1 <= prefix_len < cdj_len <= 512`) is proved on the `GF(2^64)` `ZkSlab` spine and linked to
+//!   native `Circle-P256` ECDSA by a 3-repetition `GF(2^128)` Frigo–shelat MAC over only the 768
+//!   interface bits `(qx, qy, e)`, under fresh one-time-padded MAC masks. This is the crate's one
+//!   proof engine; [`zk_passkey::STANDARD128_PROOF_BUDGET_BYTES`] is its proof-size budget.
 #![deny(warnings)]
 pub mod schedule;
 pub mod json;
@@ -18,7 +19,7 @@ pub mod artifacts;
 pub mod cdj_xorand;
 pub mod glue_gen;
 pub mod mac;
-pub mod vole;
+pub mod binary_half;
 pub mod zk_passkey;
 pub mod delegation;
 pub use zeroize::Zeroizing;

@@ -762,8 +762,7 @@ pub fn build_cdj_xorand_after_prefix(desc: &PiopDescriptor, prefix: &[u8], cdj_l
 
 /// Sound `GF(2)` constant-propagation pass on an XOR-AND circuit under unconditionally fixed input
 /// wires `fixed_inputs`: preserves every wire index (`0..circuit.wires()`), turning any row whose
-/// product simplifies (`0 * B`, `1 * B`, `A * A`, `A * (A + 1)`) into a linear row (`Slot::Derived`
-/// in `panzk-voleith`, zero committed wires).
+/// product simplifies (`0 * B`, `1 * B`, `A * A`, `A * (A + 1)`) into a linear row.
 pub fn simplify_circuit_with_fixed(circuit: Circuit, fixed_inputs: &[(u32, bool)]) -> Circuit {
     simplify_circuit_with_fixed_and_roots(circuit, fixed_inputs, &[])
 }
@@ -1193,7 +1192,7 @@ mod tests {
     use super::*;
     use crate::artifacts;
     use crate::statement::{Assertion, Statement};
-    use crate::vole::VoleSystem;
+    use crate::binary_half::BinaryHalf;
 
     #[test]
     fn lowered_glue_preserves_output_ports_and_the_acceptance_predicate() {
@@ -1288,10 +1287,10 @@ mod tests {
         // The schedule and lowered program support this shape.
         assert!(artifacts::schedule(stmt.cdj_len, prefix_len).is_some());
 
-        // 2. Dynamic glue + dynamic DFA XOR-AND circuit work in `VoleSystem`.
-        let vsys = VoleSystem::new(&stmt).expect("vole system builds for arbitrary origin/length");
+        // 2. Dynamic glue + dynamic DFA XOR-AND circuit work in `BinaryHalf`.
+        let vsys = BinaryHalf::new(&stmt).expect("binary half builds for arbitrary origin/length");
         let w = vsys.witness(&stmt, &assertion).expect("witness");
-        assert!(vsys.holds(&stmt, &w), "honest custom-origin assertion satisfies VoleSystem");
+        assert!(vsys.holds(&stmt, &w), "honest custom-origin assertion satisfies BinaryHalf");
 
         // 3. Rejections are enforced dynamically too (counter replay, missing UV).
         let mut replay_stmt = stmt.clone();

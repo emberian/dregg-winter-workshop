@@ -1,7 +1,7 @@
-//! The passkey's binary half as one XOR-AND instance (`panzk_passkey::vole`), on the vectors.
+//! The passkey's binary half as one XOR-AND instance (`panzk_passkey::binary_half`), on the vectors.
 
 use panzk_passkey::statement::{Assertion, Statement};
-use panzk_passkey::vole::VoleSystem;
+use panzk_passkey::binary_half::BinaryHalf;
 
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
@@ -61,7 +61,7 @@ fn vectors() -> Vec<(String, Statement, Assertion)> {
 /// claim. The assignment must exist for an assertion of the program's shape: a builder failure is
 /// a test failure, not a rejection.
 fn accepts(stmt: &Statement, a: &Assertion) -> bool {
-    let Ok(sys) = VoleSystem::new(stmt) else { return false };
+    let Ok(sys) = BinaryHalf::new(stmt) else { return false };
     let w = sys.witness(stmt, a).expect("an assignment for an assertion of the program's shape");
     sys.check_statement(stmt).is_ok() && sys.holds(stmt, &w)
 }
@@ -85,7 +85,7 @@ fn the_binary_half_decides_every_check_but_the_signature() {
 #[test]
 fn the_shared_bits_are_the_key_and_digest() {
     let (_, stmt, a) = vectors().into_iter().find(|(n, _, _)| n == "valid").unwrap();
-    let sys = VoleSystem::new(&stmt).unwrap();
+    let sys = BinaryHalf::new(&stmt).unwrap();
     let w = sys.witness(&stmt, &a).unwrap();
     let (_, _, shared) = sys.instance(&stmt);
     let number = |k: usize| -> Vec<u8> {
@@ -99,6 +99,8 @@ fn the_shared_bits_are_the_key_and_digest() {
     assert_eq!(number(2), dsig_realcrypto::sha256::sha256(&msg), "e = SHA-256(authData || SHA-256(clientDataJSON))");
 }
 
+/// A vector that fails only the signature has an honest binary half and no P-256 witness, so the
+/// default (`Standard128`) prover refuses it at the `Circle-P256` commitment.
 #[test]
 fn rejects_invalid_signatures_and_swapped_credentials() {
     use panzk_passkey::{PasskeyError, zk_passkey::ZkPasskeySystem};
@@ -106,10 +108,36 @@ fn rejects_invalid_signatures_and_swapped_credentials() {
     for (name, stmt, assertion, failing) in vectors_with_failing() {
         if failing == ["signature"] {
             let system = ZkPasskeySystem::new(&stmt).unwrap();
-            let result = system.prove(&stmt, &assertion, &panzk_voleith::Params::faest_128s(), [41; 32]);
+            let result = system.prove_spine(&stmt, &assertion, [41; 32]);
             assert!(matches!(result, Err(PasskeyError::Witness(_))), "{name}");
             checked += 1;
         }
     }
     assert!(checked >= 2);
+}
+
+/// Every public statement field is baked into the binary half or checked against it: a system
+/// built for one statement refuses a statement that differs in the challenge, the origin, the RP
+/// ID or the `clientDataJSON` length.
+#[test]
+fn a_system_refuses_a_statement_it_was_not_built_for() {
+    let (_, stmt, _) = vectors().into_iter().find(|(n, _, _)| n == "valid").unwrap();
+    let sys = BinaryHalf::new(&stmt).unwrap();
+    assert!(sys.check_statement(&stmt).is_ok());
+
+    let mut challenge = stmt.clone();
+    challenge.challenge[0] ^= 1;
+    assert!(sys.check_statement(&challenge).is_err());
+
+    let mut origin = stmt.clone();
+    origin.origin.push_str("/x");
+    assert!(sys.check_statement(&origin).is_err());
+
+    let mut rp_id = stmt.clone();
+    rp_id.rp_id.push(b'x');
+    assert!(sys.check_statement(&rp_id).is_err());
+
+    let mut len = stmt.clone();
+    len.cdj_len += 1;
+    assert!(sys.check_statement(&len).is_err());
 }
