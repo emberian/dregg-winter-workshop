@@ -4,11 +4,13 @@
 //!
 //! A spine's keeper (anyone) builds each block with [`SpineBlock::build`], posts its tip with
 //! [`ix_assert_spine_tip`], and finalizes it after the window with [`ix_finalize_spine_tip`].
-//! Payouts are appended to a [`SpineOutbox`] whose root the seal names; a recipient (or anyone)
-//! proves a payout with [`SpineOutbox::payout_witness`] and the pinned outbox circuit, stages the
-//! proof in the verifier, and calls [`ix_claim_zk_spine_outbox`]. Fault answers too large for a
-//! transaction (faults 1 and 2) are staged in a `DRGSCN01` evidence account with
-//! [`ixs_stage_spine_evidence`].
+//! The block appends its lanes' payouts to the vault's outbox mirror ([`SpineOutbox`] on the
+//! pool rail, [`SpineOutboxSlbc`] on the prefix-spine rail); a recipient (or anyone) proves a
+//! payout with its `payout_witness` and the pinned outbox circuit, stages the proof in the
+//! verifier, and claims it. Fault answers too large for a transaction (faults 1, 2 and 4) are
+//! staged in a `DRGSCN01` evidence account with [`ixs_stage_spine_evidence`]; a keyed lane's
+//! object answer ([`SpineBlock::object_answer`]) carries the key's path in the vault's
+//! [`AdmittedLaneVks`].
 
 use dreggference_wire::pool_spend::{
     pool_spend_witness, QuadStep, SparseQuadPoolTree, POOL_QUAD_DEPTH,
@@ -20,15 +22,15 @@ use dreggference_wire::spine_outbox::{
 };
 use dreggference_wire::spine_vault::{
     encode_assert_tip, encode_challenge, encode_claim_outbox, encode_respond_object, ix,
-    FaultKind, InitSpineVaultArgs, LaneOpening, OutboxPayoutClaim, SpineTipFields,
-    SpineVaultRules, SEED_SPINE_CHALLENGE, SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP,
-    SEED_ZK_SPINE_VAULT,
+    outbox_rail, FaultKind, InitSpineVaultArgs, ObjectLaneAnswer, OutboxPayoutClaim,
+    SpineOutboxAppend, SpineTipFields, SpineVaultRules, SEED_SPINE_CHALLENGE,
+    SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP, SEED_ZK_SPINE_VAULT,
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_system_interface::program as system_program;
 
-pub use dreggference_wire::spine_vault::{SpineBlock, SpineNftTree, SpineObject};
+pub use dreggference_wire::spine_vault::{AdmittedLaneVks, OutboxPayout, SpineBlock, SpineNftTree, SpineObject};
 
 use crate::scan_slash::{ix_create_scan_evidence_account, ix_init_scan_evidence, ix_write_scan_evidence};
 
@@ -172,9 +174,10 @@ impl SpineDispute {
     }
 }
 
-/// `RESPOND_SPINE_HEADER_FOLD` / `RESPOND_SPINE_NFT_GAP` (by `d.fault`), judged from the
-/// evidence staged in `evidence` ([`SpineBlock::header_fold_evidence`] /
-/// [`SpineBlock::nft_gap_evidence`]).
+/// `RESPOND_SPINE_HEADER_FOLD` / `RESPOND_SPINE_NFT_GAP` / `RESPOND_SPINE_OUTBOX_APPEND` (by
+/// `d.fault`), judged from the evidence staged in `evidence`
+/// ([`SpineBlock::header_fold_evidence`] / [`SpineBlock::nft_gap_evidence`] /
+/// [`SpineBlock::outbox_append_evidence`]).
 pub fn ix_respond_spine_evidence(
     program: &Address,
     responder: &Address,
@@ -183,6 +186,7 @@ pub fn ix_respond_spine_evidence(
 ) -> Instruction {
     let op = match d.fault {
         FaultKind::ReceiptHeaderFold => ix::RESPOND_SPINE_HEADER_FOLD,
+        FaultKind::OutboxAppend { .. } => ix::RESPOND_SPINE_OUTBOX_APPEND,
         _ => ix::RESPOND_SPINE_NFT_GAP,
     };
     let mut accounts = d.answer_head(program, responder, false);
@@ -190,20 +194,22 @@ pub fn ix_respond_spine_evidence(
     instruction(program, vec![op], accounts)
 }
 
-/// `RESPOND_SPINE_OBJECT_ZK`: answer an object-lane fault with the lane's opening and, for a lane
-/// with a key, the verified stage `zk_stage` that `responder` wrote in `verifier`.
+/// `RESPOND_SPINE_OBJECT_ZK`: answer an object-lane fault with the lane's opening and key
+/// admission path ([`SpineBlock::object_answer`]) and, for a lane with a key, the verified stage
+/// `zk_stage` that `responder` wrote in `verifier` for the lane's statement
+/// ([`SpineBlock::lane_statement`]).
 pub fn ix_respond_spine_object_zk(
     program: &Address,
     responder: &Address,
     d: &SpineDispute,
     zk_stage: &Address,
     verifier: &Address,
-    opening: &LaneOpening,
+    answer: &ObjectLaneAnswer,
 ) -> Instruction {
     let mut accounts = d.answer_head(program, responder, true);
     accounts.push(AccountMeta::new(*zk_stage, false));
     accounts.push(AccountMeta::new_readonly(*verifier, false));
-    instruction(program, encode_respond_object(opening).to_vec(), accounts)
+    instruction(program, encode_respond_object(answer).to_vec(), accounts)
 }
 
 /// `SLASH_UNANSWERED_SPINE_TIP`: anyone, after the challenge's deadline.
@@ -300,14 +306,6 @@ pub fn spine_evidence_account_len(payload: &[u8]) -> usize {
 // The outbox
 // -------------------------------------------------------------------------------------------------
 
-/// One payout a spine appends to its outbox.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OutboxPayout {
-    pub recipient: [u8; 32],
-    pub amount_lamports: u64,
-    pub payout_nonce: [u8; 32],
-}
-
 /// Host mirror of a vault's append-only outbox: a 4-ary `TurboSHAKE256` tree of depth
 /// [`POOL_QUAD_DEPTH`] whose leaves are the payouts' notes
 /// ([`OutboxPayoutClaim::note`]).
@@ -367,6 +365,10 @@ impl SpineOutbox {
         self.payouts.is_empty()
     }
 
+    pub fn vault(&self) -> [u8; 32] {
+        self.vault
+    }
+
     /// The proof input for payout `index` against the outbox as it stood after its first
     /// `outbox_len` payouts (a finalized root the vault still knows), bound to `program`.
     pub fn payout_witness(&self, program: &Address, index: u32, outbox_len: u32) -> Option<OutboxPayoutProofInput> {
@@ -389,6 +391,31 @@ impl SpineOutbox {
     }
 }
 
+/// A block's payouts go to the outbox through [`SpineBlock::build`], which also takes the fault 4
+/// witness of each append.
+impl SpineOutboxAppend for SpineOutbox {
+    fn rail(&self) -> u8 {
+        outbox_rail::POOL_QUAD
+    }
+
+    fn root32(&self) -> [u8; 32] {
+        self.tree.root()
+    }
+
+    fn count(&self) -> u64 {
+        self.payouts.len() as u64
+    }
+
+    fn append_payout(&mut self, vault: &[u8; 32], payout: &OutboxPayout) -> Option<Vec<u8>> {
+        if vault != &self.vault {
+            return None;
+        }
+        let w = self.tree.append_payout(vault, payout)?;
+        self.payouts.push(*payout);
+        Some(w)
+    }
+}
+
 // -------------------------------------------------------------------------------------------------
 // The outbox on the prefix-spine `SLBC` rail
 // -------------------------------------------------------------------------------------------------
@@ -396,7 +423,7 @@ impl SpineOutbox {
 /// The Lean-emitted `SLBC` bytes of `PanZk.Bushel.PrefixSpine.prefixSpineSlabCircuit 4`: the
 /// outbox-inclusion circuit of the prefix-spine rail (`dreggference_wire::spine_outbox`). A
 /// vault takes the rail by pinning as `SpineVaultRules::outbox_vk_digest` the digest the proof
-/// verifier freezes for these bytes (`dsig_solana_wire::prover::encode_slbc_vk_payload`), and a
+/// verifier freezes for these bytes (`dreggference_wire::spine_outbox::SPINE_OUTBOX_SLBC_VK_DIGEST`), and a
 /// payout is proved with `dsig_solana_wire::prover::prove_slbc_for_sbf` on
 /// [`SpineOutboxProofInput::witness`].
 pub const OUTBOX_SPINE_SLBC: &[u8] = include_bytes!("../../../../panzk/crates/panzk-zkvm/descriptors/prefix_spine_d4.slbc");
@@ -437,6 +464,14 @@ impl SpineOutboxSlbc {
         outbox_root32(&self.tree.root())
     }
 
+    pub fn len(&self) -> usize {
+        self.payouts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.payouts.is_empty()
+    }
+
     /// The proof input for the payout in slot `index` against the tree as it is, bound to
     /// `program`.
     pub fn payout_witness(&self, program: &Address, index: usize) -> Option<SpineOutboxProofInput> {
@@ -452,6 +487,29 @@ impl SpineOutboxSlbc {
         let witness = spine_outbox_witness(&claim.leaf(), index, &self.tree.siblings(index)?, &claim.salt(&program));
         let public_words = SPINE_OUTBOX_PUB_WORD_INDEX.into_iter().zip(claim.public_words(&program)).collect();
         Some(SpineOutboxProofInput { claim, witness, public_words })
+    }
+}
+
+impl SpineOutboxAppend for SpineOutboxSlbc {
+    fn rail(&self) -> u8 {
+        outbox_rail::PREFIX_SPINE_SLBC
+    }
+
+    fn root32(&self) -> [u8; 32] {
+        self.root()
+    }
+
+    fn count(&self) -> u64 {
+        self.payouts.len() as u64
+    }
+
+    fn append_payout(&mut self, vault: &[u8; 32], payout: &OutboxPayout) -> Option<Vec<u8>> {
+        if vault != &self.vault {
+            return None;
+        }
+        let w = self.tree.append_payout(vault, payout)?;
+        self.payouts.push(*payout);
+        Some(w)
     }
 }
 
@@ -505,7 +563,7 @@ mod tests {
         let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], 0x0B0C5).expect("an honest payout proves");
         assert_eq!(out.vk_payload, vk_payload);
         assert_eq!(out.pub_words, vec![input.public_words.clone()]);
-        assert_ne!(vk_digest, [0u8; 32]);
+        assert_eq!(vk_digest, dreggference_wire::spine_outbox::SPINE_OUTBOX_SLBC_VK_DIGEST, "the pinned digest is the Lean circuit's");
 
         // The instruction carries the `50 B` root next to the `32 B` one the tip asserted.
         let c = ix_claim_zk_spine_outbox_slbc(&program, &vault, &vault, &vault, &input.claim);
@@ -535,9 +593,12 @@ mod tests {
             verifier_program: [4; 32],
             outbox_vk_digest: [5; 32],
             challenge_window_slots: MIN_SPINE_WINDOW_SLOTS,
-            asserter_bond_lamports: 1_000,
-            challenger_bond_lamports: 100,
+            asserter_bond_lamports: dreggference_wire::spine_vault::MIN_ASSERTER_BOND_LAMPORTS,
+            challenger_bond_lamports: dreggference_wire::spine_vault::MIN_CHALLENGER_RESPONSE_BOND,
             genesis_tip_root: [6; 32],
+            admitted_lane_vk_root: [10; 32],
+            genesis_agent_state_root: [11; 32],
+            outbox_rail: outbox_rail::POOL_QUAD,
         };
         let creator = Address::new_from_array([8; 32]);
         let init = ix_init_zk_spine_vault(&program, &creator, &InitSpineVaultArgs { rules, initial_deposit: 9 });

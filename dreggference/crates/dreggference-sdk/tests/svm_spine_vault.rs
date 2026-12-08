@@ -12,7 +12,11 @@
 //!    deadline (`10%` to the challenger, `90%` into the vault), its other challenge refunded, and
 //!    an honest tip finalized at the same height afterwards;
 //! 4. answers on the last slot of a window reopening a full challenge window, with concurrent
-//!    challenges of other faults staying open and holding finalization until each is answered.
+//!    challenges of other faults staying open and holding finalization until each is answered;
+//! 5. the review's section 1.1 drain (one lane under a key the asserter froze itself, with a
+//!    verified proof of exactly the lane's statement, an outbox paying the asserter the vault's
+//!    whole balance): the object fault has no answer, the tip is slashed for its full value, and
+//!    nothing leaves the vault.
 
 use std::path::PathBuf;
 
@@ -28,15 +32,19 @@ use dreggference_sdk::spine_vault::{
     ix_init_zk_spine_vault, ix_respond_spine_evidence, ix_respond_spine_object_zk,
     ix_slash_unanswered_spine_tip, ixs_stage_spine_evidence, spine_challenge_pda,
     spine_evidence_account_len, spine_payout_nf_pda, spine_tip_pda, zk_spine_vault_pda,
-    OutboxPayout, SpineBlock, SpineDispute, SpineNftTree, SpineObject, SpineOutbox,
+    AdmittedLaneVks, OutboxPayout, SpineBlock, SpineDispute, SpineNftTree, SpineObject, SpineOutbox,
 };
 use dreggference_wire::anon_pool::{ZK_MAX_CHUNK, ZK_STAGE_PAYLOAD_OFF};
-use dreggference_wire::pool_spend::{pool_spend_vk_payload, POOL_SPEND_VK_DIGEST};
+use dreggference_wire::anon_pool::zk_public_words;
+use dreggference_wire::pool_spend::{
+    pool_note, pool_spend_vk_payload, pool_spend_witness, QuadStep, SparseQuadPoolTree, POOL_QUAD_DEPTH,
+    POOL_SPEND_VK_DIGEST,
+};
 use dreggference_wire::protocol::DreggError;
 use dreggference_wire::spine_vault::{
-    spine_slash_split, spine_tip_root, tip_status, FaultKind, InitSpineVaultArgs,
-    OutboxPayoutClaim, SpinePayoutRecord, SpineTipAssertion, SpineTipFields, SpineVaultRules,
-    ZkSpineVault, MIN_SPINE_WINDOW_SLOTS,
+    lane_binding, outbox_rail, spine_slash_split, spine_tip_root, tip_status, FaultKind,
+    InitSpineVaultArgs, OutboxPayoutClaim, SpineOutboxAppend, SpinePayoutRecord, SpineTipAssertion,
+    SpineTipFields, SpineVaultRules, ZkSpineVault, MIN_SPINE_WINDOW_SLOTS,
 };
 use litesvm::LiteSVM;
 use solana_address::Address;
@@ -201,8 +209,19 @@ impl Env {
     }
 
     /// A vault whose outbox circuit is the pool-spend circuit, created by a throwaway key that
-    /// keeps no rights, with `deposit_sol` in it.
+    /// keeps no rights, with `deposit_sol` in it, admitting [`admitted`]'s lane keys.
     fn open_vault(&mut self, spine_byte: u8, deposit_sol: u64) -> (Address, SpineVaultRules) {
+        self.open_vault_with(spine_byte, deposit_sol, [0x62 ^ spine_byte; 32], &admitted())
+    }
+
+    /// [`Self::open_vault`] from agent state `genesis_agent` admitting `lane_keys`.
+    fn open_vault_with(
+        &mut self,
+        spine_byte: u8,
+        deposit_sol: u64,
+        genesis_agent: [u8; 32],
+        lane_keys: &AdmittedLaneVks,
+    ) -> (Address, SpineVaultRules) {
         let rules = SpineVaultRules {
             spine_id: [spine_byte; 32],
             agent_bushel_id: 0xC0FF_EE00 + spine_byte as u64,
@@ -213,6 +232,9 @@ impl Env {
             asserter_bond_lamports: ASSERTER_BOND,
             challenger_bond_lamports: CHALLENGER_BOND,
             genesis_tip_root: [0x60 ^ spine_byte; 32],
+            admitted_lane_vk_root: lane_keys.root(),
+            genesis_agent_state_root: genesis_agent,
+            outbox_rail: outbox_rail::POOL_QUAD,
         };
         let creator = funded(&mut self.svm, deposit_sol + 1);
         let init = ix_init_zk_spine_vault(
@@ -240,16 +262,68 @@ impl Env {
     }
 }
 
-/// An honest block at the vault's next height whose first lane carries `object` and whose seal
-/// names `outbox_root`.
-fn honest_block(vault: &ZkSpineVault, nft: &mut SpineNftTree, objects: &[SpineObject], outbox_root: &[u8; 32]) -> SpineBlock {
+/// The lane keys the suite's vaults admit: the pool-spend circuit (standing in for an agent's
+/// lane circuit: its statement layout is the lane statement's) and three keys no proof is ever
+/// made under.
+fn admitted() -> AdmittedLaneVks {
+    AdmittedLaneVks::new(&[POOL_SPEND_VK_DIGEST, [0x0B; 32], [0x0C; 32], [0x0D; 32]]).unwrap()
+}
+
+/// An honest block at the next height of the vault at `addr` (state `vault`) from `objects`,
+/// appending their payouts to `outbox`.
+fn honest_block(
+    addr: &Address,
+    vault: &ZkSpineVault,
+    nft: &mut SpineNftTree,
+    objects: &[SpineObject],
+    outbox: &mut dyn SpineOutboxAppend,
+) -> SpineBlock {
     let seal_nf = [0xEE - vault.finalized_height as u8; 32];
-    SpineBlock::build(vault.finalized_height + 1, &vault.finalized_tip_root, objects, &seal_nf, outbox_root, nft)
-        .expect("a well-formed block")
+    SpineBlock::build(&addr.to_bytes(), vault, objects, &seal_nf, nft, outbox).expect("a well-formed block")
 }
 
 fn filler_with_nullifier(nf: u8) -> SpineObject {
     SpineObject { nullifier: [nf; 32], ..SpineObject::default() }
+}
+
+/// A keyed lane paying `amount` to `recipient` under nonce `[nonce; 32]`.
+fn paying(vk: [u8; 32], nf: u8, recipient: &Address, amount: u64, nonce: u8) -> SpineObject {
+    SpineObject {
+        vk_digest: vk,
+        nullifier: [nf; 32],
+        post_agent_state: [nf ^ 0x80; 32],
+        payout: Some(OutboxPayout { recipient: recipient.to_bytes(), amount_lamports: amount, payout_nonce: [nonce; 32] }),
+    }
+}
+
+/// A one-note side tree whose root and note nullifier a pool-spend proof publishes as its first
+/// two statement values: a lane under the pool-spend key whose agent step is `root -> nullifier`
+/// is proved by it, with the lane's binding as the third value.
+struct LaneProofTree {
+    seed: [u8; 32],
+    path: [QuadStep; POOL_QUAD_DEPTH],
+    root: [u8; 32],
+    nullifier: [u8; 32],
+}
+
+impl LaneProofTree {
+    fn new(seed: [u8; 32]) -> Self {
+        let mut t = SparseQuadPoolTree::new(POOL_QUAD_DEPTH).unwrap();
+        let note = pool_note(&seed, &[0u8; 32]);
+        t.insert(note.leaf).unwrap();
+        let (path, root) = t.opening(0).unwrap();
+        Self { seed, path: path.try_into().unwrap(), root, nullifier: note.nullifier }
+    }
+
+    /// The pool-spend witness and public words proving lane `i` of `block` under `rules`.
+    fn lane_witness(&self, block: &SpineBlock, rules: &SpineVaultRules, i: usize) -> (Vec<u64>, Vec<(u16, u64)>) {
+        let lane = &block.lanes[i];
+        assert_eq!((lane.prev_agent_state, lane.post_agent_state), (self.root, self.nullifier));
+        let binding = lane_binding(&block.vault, rules, lane);
+        let witness = pool_spend_witness(&self.seed, &[0u8; 32], &self.path, &binding);
+        let words = zk_public_words(&self.root, &self.nullifier, &binding).iter().enumerate().map(|(i, w)| (i as u16, *w)).collect();
+        (witness, words)
+    }
 }
 
 #[test]
@@ -265,38 +339,23 @@ fn keyless_vault_funds_finalizes_a_tip_and_pays_a_proven_outbox_payout_once() {
     assert_eq!((v0.finalized_height, v0.pending_tip_seq, v0.outbox_liability), (0, 0, 0));
     assert_eq!(env.svm.get_account(&vault).unwrap().owner, program, "the program alone holds it");
 
-    // The spine's block: one object lane paying out two outbox entries.
+    // The spine's block: two object lanes, each paying one outbox entry.
     let alice = Address::new_unique();
     let bob = Address::new_unique();
     let mut outbox = SpineOutbox::new(&vault);
-    let pay_alice = OutboxPayout { recipient: alice.to_bytes(), amount_lamports: 1_250_000_000, payout_nonce: [0xA1; 32] };
-    let pay_bob = OutboxPayout { recipient: bob.to_bytes(), amount_lamports: 500_000_000, payout_nonce: [0xB0; 32] };
-    outbox.push(pay_alice).unwrap();
-    outbox.push(pay_bob).unwrap();
     let mut nft = SpineNftTree::new();
-    let object = SpineObject {
-        vk_digest: [0x0B; 32],
-        statements_root: [0x5B; 32],
-        nullifier: [0x31; 32],
-        payout_lamports: 1_750_000_000,
-    };
-    let block = honest_block(&v0, &mut nft, &[object, filler_with_nullifier(0x32)], &outbox.root());
+    let objects = [
+        paying([0x0B; 32], 0x31, &alice, 1_250_000_000, 0xA1),
+        paying([0x0B; 32], 0x33, &bob, 500_000_000, 0xB0),
+        filler_with_nullifier(0x32),
+    ];
+    let block = honest_block(&vault, &v0, &mut nft, &objects, &mut outbox);
+    assert_eq!((block.fields.payouts_total, block.fields.outbox_count), (1_750_000_000, 2));
 
     // A tip whose payouts the vault cannot cover is refused.
-    let asserter = funded(&mut env.svm, 3);
-    let greedy = SpineTipFields { payouts_total: 6 * SOL, ..block.fields };
-    let greedy = SpineTipFields {
-        tip_root: spine_tip_root(
-            &greedy.prev_tip_root,
-            1,
-            &greedy.receipts_commitment,
-            &greedy.lane_vk_commitment,
-            &greedy.outbox_root,
-            &greedy.nft_root,
-            greedy.payouts_total,
-        ),
-        ..greedy
-    };
+    let asserter = funded(&mut env.svm, 8);
+    let mut greedy = SpineTipFields { payouts_total: 6 * SOL, ..block.fields };
+    greedy.tip_root = spine_tip_root(&greedy);
     let e = send_err(&mut env.svm, &[ix_assert_spine_tip(&program, &asserter.pubkey(), &vault, 1, &greedy)], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineTipInvalid);
     // So is a tip root that is not its fields' hash.
@@ -308,7 +367,7 @@ fn keyless_vault_funds_finalizes_a_tip_and_pays_a_proven_outbox_payout_once() {
     let assert_cu = send(&mut env.svm, &[ix_assert_spine_tip(&program, &asserter.pubkey(), &vault, 1, &block.fields)], &asserter, &[&asserter]);
     println!("CU[assert_spine_tip]: {assert_cu}");
     let asserted_at = slot(&env.svm);
-    assert_eq!(env.tip(&tip).bond_lamports, ASSERTER_BOND);
+    assert_eq!(env.tip(&tip).bond_lamports, 1_750_000_000, "the bond is the value the tip moves");
     assert_eq!(env.vault(&vault).pending_tip_seq, 1);
     // One pending tip at a time.
     let e = send_err(&mut env.svm, &[ix_assert_spine_tip(&program, &asserter.pubkey(), &vault, 2, &block.fields)], &asserter, &[&asserter]);
@@ -329,6 +388,7 @@ fn keyless_vault_funds_finalizes_a_tip_and_pays_a_proven_outbox_payout_once() {
     assert_eq!((v1.finalized_height, v1.finalized_tip_root), (1, block.fields.tip_root));
     assert_eq!((v1.finalized_outbox_root, v1.finalized_nft_root), (outbox.root(), block.fields.nft_root));
     assert_eq!((v1.pending_tip_seq, v1.outbox_liability), (0, 1_750_000_000));
+    assert_eq!((v1.finalized_agent_state_root, v1.finalized_outbox_count), (block.fields.agent_state_root, 2));
 
     // Alice's payout, proven by a keeper who is neither Alice nor anyone with a key to the vault.
     let input = outbox.payout_witness(&program, 0, outbox.len()).unwrap();
@@ -374,38 +434,36 @@ fn keyless_vault_funds_finalizes_a_tip_and_pays_a_proven_outbox_payout_once() {
 fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds() {
     let mut env = setup();
     let program = env.program;
-    let (vault, _) = env.open_vault(0x52, 4);
+    // Lane 0's agent step is the side tree's `root -> nullifier`, so a real pool-spend proof
+    // under the admitted pool-spend key carries exactly the lane's statement.
+    let lp = LaneProofTree::new([0x5D; 32]);
+    let (vault, rules) = env.open_vault_with(0x52, 4, lp.root, &admitted());
     let v0 = env.vault(&vault);
-
-    // The object lane's proof: a pool-spend statement (here, a payout of an unrelated outbox).
-    let side = Address::new_unique();
-    let mut side_outbox = SpineOutbox::new(&side);
-    side_outbox.push(OutboxPayout { recipient: [7; 32], amount_lamports: 1, payout_nonce: [8; 32] }).unwrap();
-    let object_input = side_outbox.payout_witness(&program, 0, 1).unwrap();
-    let object_stmt = object_input.claim.statements_root(&program.to_bytes());
-
     let mut outbox = SpineOutbox::new(&vault);
-    outbox.push(OutboxPayout { recipient: [9; 32], amount_lamports: SOL, payout_nonce: [1; 32] }).unwrap();
     let object = SpineObject {
         vk_digest: POOL_SPEND_VK_DIGEST,
-        statements_root: object_stmt,
         nullifier: [0x41; 32],
-        payout_lamports: SOL,
+        post_agent_state: lp.nullifier,
+        payout: Some(OutboxPayout { recipient: [9; 32], amount_lamports: SOL, payout_nonce: [1; 32] }),
     };
     let mut nft = SpineNftTree::new();
-    let block = honest_block(&v0, &mut nft, &[object, filler_with_nullifier(0x40)], &outbox.root());
+    let block = honest_block(&vault, &v0, &mut nft, &[object, filler_with_nullifier(0x40)], &mut outbox);
+    let (object_witness, object_words) = lp.lane_witness(&block, &rules, 0);
+    let object_stmt = block.lane_statement(&rules, 0);
     let asserter = funded(&mut env.svm, 5);
     send(&mut env.svm, &[ix_assert_spine_tip(&program, &asserter.pubkey(), &vault, 1, &block.fields)], &asserter, &[&asserter]);
     let tip = spine_tip_pda(&program, &vault, 1).0;
     let asserted_at = slot(&env.svm);
 
-    // Four challengers, four faults: the fold, step 1 of the nullifier chain, lane 0's proof and
-    // filler lane 1.
+    // Six challengers, six faults: the fold, step 1 of the nullifier chain, lane 0's proof,
+    // filler lane 1, lane 0's outbox append and the seal's outbox step.
     let faults = [
         FaultKind::ReceiptHeaderFold,
         FaultKind::NullifierGapInsertion { step_idx: 1 },
         FaultKind::ObjectLaneProof { lane_idx: 0 },
         FaultKind::ObjectLaneProof { lane_idx: 1 },
+        FaultKind::OutboxAppend { step_idx: 0 },
+        FaultKind::OutboxAppend { step_idx: 63 },
     ];
     let challengers: Vec<Keypair> = faults.iter().map(|_| funded(&mut env.svm, 2)).collect();
     let mut before = Vec::new();
@@ -413,7 +471,7 @@ fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds()
         before.push(lamports(&env.svm, &c.pubkey()));
         send(&mut env.svm, &[ix_challenge_spine_tip(&program, &c.pubkey(), &vault, &tip, f)], c, &[c]);
     }
-    assert_eq!(env.tip(&tip).open_challenges, 4);
+    assert_eq!(env.tip(&tip).open_challenges, 6);
     // The same fault cannot be opened twice.
     let late = funded(&mut env.svm, 2);
     send_err(&mut env.svm, &[ix_challenge_spine_tip(&program, &late.pubkey(), &vault, &tip, faults[0])], &late, &[&late]);
@@ -441,7 +499,7 @@ fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds()
     // Fault 1: the 64 lanes, staged as evidence. A tampered copy does not answer it, nor does an
     // answer of another kind.
     let mut tampered = block.header_fold_evidence();
-    tampered[128] ^= 1;
+    tampered[224] ^= 1;
     let bad_ev = env.stage_evidence(&asserter, &tampered);
     let e = send_err(&mut env.svm, &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &asserter.pubkey(), &dispute(0), &bad_ev)], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineResponseInvalid);
@@ -458,19 +516,42 @@ fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds()
     assert_eq!(gain, bond_gain);
     println!("CU[respond_spine_nft_gap, depth 32]: {gap_cu}");
 
-    // Fault 3: lane 0's proof, staged by the asserter and consumed by the answer.
-    let stage = env.prove_and_stage(&asserter, [0x21; 32], &object_input.witness, &object_input.public_words, object_stmt);
+    // Fault 3: lane 0's proof, staged by the asserter and consumed by the answer. Without the
+    // key's admission path the same answer is refused and the stage stays.
+    let stage = env.prove_and_stage(&asserter, [0x21; 32], &object_witness, &object_words, object_stmt);
     let stage_rent = lamports(&env.svm, &stage) as i128;
     let verifier = env.verifier;
+    let mut unadmitted = block.object_answer(0, &admitted());
+    unadmitted.admit_path[0][0] ^= 1;
+    let e = send_err(
+        &mut env.svm,
+        &[ix_compute_unit_limit(400_000), ix_respond_spine_object_zk(&program, &a_key, &dispute(2), &stage, &verifier, &unadmitted)],
+        &asserter,
+        &[&asserter],
+    );
+    expect(&e, DreggError::SpineResponseInvalid);
+    assert!(zk_stage_verified(&env.svm.get_account(&stage).unwrap().data));
     let (obj_cu, gain) = answer(
         &mut env,
-        &[ix_compute_unit_limit(400_000), ix_respond_spine_object_zk(&program, &a_key, &dispute(2), &stage, &verifier, &block.opening(0))],
+        &[ix_compute_unit_limit(400_000), ix_respond_spine_object_zk(&program, &a_key, &dispute(2), &stage, &verifier, &block.object_answer(0, &admitted()))],
     );
     assert_eq!(gain, bond_gain + stage_rent, "the bond, and the consumed stage's rent back");
     println!("CU[respond_spine_object_zk, receipt by CPI]: {obj_cu}");
     assert!(closed(&env.svm, &stage));
     // Filler lane 1 answers with its opening alone.
-    let (_, gain) = answer(&mut env, &[ix_respond_spine_object_zk(&program, &a_key, &dispute(3), &stage, &verifier, &block.opening(1))]);
+    let (_, gain) = answer(&mut env, &[ix_respond_spine_object_zk(&program, &a_key, &dispute(3), &stage, &verifier, &block.object_answer(1, &admitted()))]);
+    assert_eq!(gain, bond_gain);
+
+    // Fault 4: lane 0 appends exactly its payout to the empty outbox; the seal ends on the tip's.
+    // The seal's no-op evidence does not answer the paying step.
+    let seal_ev = env.stage_evidence(&asserter, &block.outbox_append_evidence(63));
+    let e = send_err(&mut env.svm, &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(4), &seal_ev)], &asserter, &[&asserter]);
+    expect(&e, DreggError::SpineResponseInvalid);
+    let append_ev = env.stage_evidence(&asserter, &block.outbox_append_evidence(0));
+    let (append_cu, gain) = answer(&mut env, &[ix_compute_unit_limit(1_400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(4), &append_ev)]);
+    assert_eq!(gain, bond_gain);
+    println!("CU[respond_spine_outbox_append, pool rail depth 10]: {append_cu}");
+    let (_, gain) = answer(&mut env, &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(5), &seal_ev)]);
     assert_eq!(gain, bond_gain);
 
     for (i, c) in challengers.iter().enumerate() {
@@ -489,17 +570,16 @@ fn a_tip_inflating_its_payouts_cannot_answer_and_is_slashed_ten_ninety() {
     let program = env.program;
     let (vault, _) = env.open_vault(0x53, 6);
     let v0 = env.vault(&vault);
-    let mut outbox = SpineOutbox::new(&vault);
-    outbox.push(OutboxPayout { recipient: [3; 32], amount_lamports: SOL / 2, payout_nonce: [3; 32] }).unwrap();
-    let object = SpineObject { vk_digest: [0x0C; 32], statements_root: [0x5C; 32], nullifier: [0x51; 32], payout_lamports: SOL / 2 };
-    let honest = honest_block(&v0, &mut SpineNftTree::new(), &[object], &outbox.root());
+    let object = paying([0x0C; 32], 0x51, &Address::new_from_array([3; 32]), SOL / 2, 3);
+    let honest = honest_block(&vault, &v0, &mut SpineNftTree::new(), &[object], &mut SpineOutbox::new(&vault));
 
     // The fraud: the same lanes, but five SOL of payouts declared on top. The tip root is the
-    // hash of the inflated fields, so the tip is admitted.
+    // hash of the inflated fields, so the tip is admitted, escrowing a bond of its full value.
     let mut f = honest.fields;
     f.payouts_total += 5 * SOL;
-    f.tip_root = spine_tip_root(&f.prev_tip_root, 1, &f.receipts_commitment, &f.lane_vk_commitment, &f.outbox_root, &f.nft_root, f.payouts_total);
-    let asserter = funded(&mut env.svm, 3);
+    f.tip_root = spine_tip_root(&f);
+    let fraud_bond = f.payouts_total;
+    let asserter = funded(&mut env.svm, 8);
     send(&mut env.svm, &[ix_assert_spine_tip(&program, &asserter.pubkey(), &vault, 1, &f)], &asserter, &[&asserter]);
     let tip = spine_tip_pda(&program, &vault, 1).0;
     let asserted_at = slot(&env.svm);
@@ -536,8 +616,8 @@ fn a_tip_inflating_its_payouts_cannot_answer_and_is_slashed_ten_ninety() {
     let watcher_before = lamports(&env.svm, &watcher.pubkey());
     let challenge_lamports = lamports(&env.svm, &spine_challenge_pda(&program, &tip, fold).0);
     send(&mut env.svm, &[ix_slash_unanswered_spine_tip(&program, &fold_d)], &keeper, &[&keeper]);
-    let (finder, to_vault) = spine_slash_split(ASSERTER_BOND);
-    assert_eq!((finder, to_vault), (ASSERTER_BOND / 10, ASSERTER_BOND - ASSERTER_BOND / 10));
+    let (finder, to_vault) = spine_slash_split(fraud_bond);
+    assert_eq!((finder, to_vault), (fraud_bond / 10, fraud_bond - fraud_bond / 10));
     assert_eq!(lamports(&env.svm, &vault), vault_before + to_vault, "90% into the vault");
     assert_eq!(lamports(&env.svm, &watcher.pubkey()), watcher_before + finder + challenge_lamports, "10% + bond + rent");
     assert_eq!(lamports(&env.svm, &watcher.pubkey()), watcher_start - FEE + finder, "a watcher nets the finder share");
@@ -572,10 +652,8 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
     let program = env.program;
     let (vault, _) = env.open_vault(0x54, 4);
     let v0 = env.vault(&vault);
-    let mut outbox = SpineOutbox::new(&vault);
-    outbox.push(OutboxPayout { recipient: [5; 32], amount_lamports: SOL, payout_nonce: [5; 32] }).unwrap();
-    let object = SpineObject { vk_digest: [0x0D; 32], statements_root: [0x5D; 32], nullifier: [0x61; 32], payout_lamports: SOL };
-    let block = honest_block(&v0, &mut SpineNftTree::new(), &[object, filler_with_nullifier(0x60)], &outbox.root());
+    let object = paying([0x0D; 32], 0x61, &Address::new_from_array([5; 32]), SOL, 5);
+    let block = honest_block(&vault, &v0, &mut SpineNftTree::new(), &[object, filler_with_nullifier(0x60)], &mut SpineOutbox::new(&vault));
     let asserter = funded(&mut env.svm, 5);
     let a_key = asserter.pubkey();
     send(&mut env.svm, &[ix_assert_spine_tip(&program, &a_key, &vault, 1, &block.fields)], &asserter, &[&asserter]);
@@ -621,7 +699,7 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
     let verifier = env.verifier;
     send(
         &mut env.svm,
-        &[ix_respond_spine_object_zk(&program, &a_key, &dispute(filler, &c_filler), &no_stage, &verifier, &block.opening(1))],
+        &[ix_respond_spine_object_zk(&program, &a_key, &dispute(filler, &c_filler), &no_stage, &verifier, &block.object_answer(1, &admitted()))],
         &asserter,
         &[&asserter],
     );
@@ -644,4 +722,286 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
     warp(&mut env.svm, t0 + 3 * WINDOW + 1);
     send(&mut env.svm, &[finalize], &keeper, &[&keeper]);
     assert_eq!(env.vault(&vault).finalized_tip_root, block.fields.tip_root);
+}
+
+// -------------------------------------------------------------------------------------------------
+// The prefix-spine `SLBC` outbox rail
+// -------------------------------------------------------------------------------------------------
+
+impl Env {
+    /// Upload `payload` as a verifying key of the verifier and freeze it (an `SLBC` key is
+    /// re-lowered on chain over several calls).
+    fn freeze_vk(&mut self, payload: &[u8], salt: [u8; 32]) -> Address {
+        let writer = funded(&mut self.svm, 40);
+        let v = self.verifier;
+        let vk = zk_vk_pda(&v, &writer.pubkey(), &salt);
+        send(&mut self.svm, &[ix_zk_init_vk(&v, &writer.pubkey(), &salt, payload.len() as u32)], &writer, &[&writer]);
+        for ix in ixs_zk_write_vk(&v, &writer.pubkey(), &salt, payload) {
+            send(&mut self.svm, &[ix], &writer, &[&writer]);
+        }
+        for _ in 0..64 {
+            if zk_vk_frozen(&self.svm.get_account(&vk).unwrap().data) {
+                return vk;
+            }
+            let ixs = [ix_compute_unit_limit(1_400_000), ix_zk_freeze_vk(&v, &writer.pubkey(), &salt)];
+            send(&mut self.svm, &ixs, &writer, &[&writer]);
+        }
+        panic!("the verifying key did not freeze within 64 calls");
+    }
+
+    /// Stage `proved` (a proof under the frozen key `vk` with payload `vk_payload`) as `writer`
+    /// and crank it to verified.
+    fn stage_proved(
+        &mut self,
+        writer: &Keypair,
+        salt: [u8; 32],
+        vk: &Address,
+        vk_payload: &[u8],
+        proved: &dsig_solana_sbf::prover::ProvedSlab,
+    ) -> Address {
+        let tail = dsig_solana_sbf::wprg::VkView::parse(vk_payload).unwrap().wprg.scratch_tail_bytes();
+        let proof = &proved.proof_bytes;
+        let (v, w) = (self.verifier, writer.pubkey());
+        let stage = zk_stage_pda(&v, &w, &salt);
+        let len = |svm: &LiteSVM| svm.get_account(&stage).map_or(0, |a| a.data.len());
+        send(&mut self.svm, &[ix_zk_init_stage(&v, &w, vk, &salt, &proved.statements_root, proof.len() as u32)], writer, &[writer]);
+        while len(&self.svm) < ZK_STAGE_PAYLOAD_OFF + ZK_MAX_CHUNK {
+            send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer, &[writer]);
+        }
+        for ix in ixs_zk_write_stage(&v, &w, &stage, proof) {
+            send(&mut self.svm, &[ix], writer, &[writer]);
+        }
+        while len(&self.svm) < ZK_STAGE_PAYLOAD_OFF + proof.len() + tail {
+            send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer, &[writer]);
+        }
+        send(&mut self.svm, &[ix_zk_freeze_stage(&v, &w, vk, &stage)], writer, &[writer]);
+        for _ in 0..400 {
+            if zk_stage_verified(&self.svm.get_account(&stage).unwrap().data) {
+                return stage;
+            }
+            let ixs = [ix_compute_unit_limit(1_400_000), ix_zk_verify_crank(&v, vk, &stage, 1, None)];
+            send(&mut self.svm, &ixs, writer, &[writer]);
+        }
+        panic!("the proof did not verify within 400 cranks");
+    }
+}
+
+/// A vault that pins the frozen key of the Lean prefix-spine circuit pays an outbox payout
+/// proven under it, once, and takes neither another payout's statement nor a pool-rail claim.
+#[test]
+fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_circuit() {
+    use dreggference_sdk::spine_vault::{ix_claim_zk_spine_outbox_slbc, SpineOutboxSlbc, OUTBOX_SPINE_SLBC};
+    use dreggference_wire::spine_outbox::SpineOutboxClaim;
+    use dsig_solana_sbf::prover::{encode_slbc_vk_payload, prove_slbc_for_sbf};
+
+    let mut env = setup();
+    let program = env.program;
+    let (vk_payload, vk_digest) = encode_slbc_vk_payload(OUTBOX_SPINE_SLBC).expect("the circuit fits the SBF verifier");
+    assert_eq!(vk_digest, dreggference_wire::spine_outbox::SPINE_OUTBOX_SLBC_VK_DIGEST);
+    let spine_vk = env.freeze_vk(&vk_payload, [0x5B; 32]);
+
+    let rules = SpineVaultRules {
+        spine_id: [0x61; 32],
+        agent_bushel_id: 0xC0FF_EE61,
+        agent_instance_id: 1,
+        verifier_program: env.verifier.to_bytes(),
+        outbox_vk_digest: vk_digest,
+        challenge_window_slots: WINDOW,
+        asserter_bond_lamports: ASSERTER_BOND,
+        challenger_bond_lamports: CHALLENGER_BOND,
+        genesis_tip_root: [0x01; 32],
+        admitted_lane_vk_root: admitted().root(),
+        genesis_agent_state_root: [0x02; 32],
+        outbox_rail: outbox_rail::PREFIX_SPINE_SLBC,
+    };
+    let creator = funded(&mut env.svm, 6);
+    let init = ix_init_zk_spine_vault(&program, &creator.pubkey(), &InitSpineVaultArgs { rules, initial_deposit: 5 * SOL });
+    send(&mut env.svm, &[ix_compute_unit_limit(400_000), init], &creator, &[&creator]);
+    let vault = zk_spine_vault_pda(&program, &rules).0;
+    let v0 = env.vault(&vault);
+
+    let alice = Address::new_unique();
+    let bob = Address::new_unique();
+    let mut outbox = SpineOutboxSlbc::new(&vault);
+    let mut nft = SpineNftTree::new();
+    let objects = [
+        paying([0x0B; 32], 0x31, &alice, 1_250_000_000, 0xA1),
+        paying([0x0B; 32], 0x33, &bob, 500_000_000, 0xB0),
+        filler_with_nullifier(0x32),
+    ];
+    let block = honest_block(&vault, &v0, &mut nft, &objects, &mut outbox);
+    assert_eq!(outbox.len(), 2);
+
+    let asserter = funded(&mut env.svm, 3);
+    let tip = spine_tip_pda(&program, &vault, 1).0;
+    send(&mut env.svm, &[ix_assert_spine_tip(&program, &asserter.pubkey(), &vault, 1, &block.fields)], &asserter, &[&asserter]);
+    let asserted_at = slot(&env.svm);
+    let keeper = funded(&mut env.svm, 40);
+    warp(&mut env.svm, asserted_at + WINDOW + 1);
+    send(&mut env.svm, &[ix_finalize_spine_tip(&program, &vault, &tip, &asserter.pubkey())], &keeper, &[&keeper]);
+    assert_eq!(env.vault(&vault).finalized_outbox_root, outbox.root());
+
+    // Alice's payout under the Lean circuit.
+    let input = outbox.payout_witness(&program, 0).unwrap();
+    let claim = input.claim;
+    let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], 0x0B0C5).expect("an honest payout proves");
+    assert_eq!(out.proved.vk_digest, vk_digest);
+    assert_eq!(out.proved.statements_root, claim.statements_root(&program.to_bytes()));
+    let stage = env.stage_proved(&keeper, [0x31; 32], &spine_vk, &vk_payload, &out.proved);
+    let verifier = env.verifier;
+    let keeper_key = keeper.pubkey();
+    let claim_ix = |c: &SpineOutboxClaim, stage: &Address| {
+        [ix_compute_unit_limit(600_000), ix_claim_zk_spine_outbox_slbc(&program, &keeper_key, stage, &verifier, c)]
+    };
+    // The proof is for this payout: another amount, recipient or nonce is another statement.
+    for other in [
+        SpineOutboxClaim { amount_lamports: claim.amount_lamports + 1, ..claim },
+        SpineOutboxClaim { recipient: bob.to_bytes(), ..claim },
+        SpineOutboxClaim { payout_nonce: [0xB0; 32], ..claim },
+    ] {
+        expect(&send_err(&mut env.svm, &claim_ix(&other, &stage), &keeper, &[&keeper]), DreggError::SpineUnprovenPayout);
+    }
+    // A tree root the vault never finalized.
+    let unknown = SpineOutboxClaim { outbox_root: [0x99; 50], ..claim };
+    expect(&send_err(&mut env.svm, &claim_ix(&unknown, &stage), &keeper, &[&keeper]), DreggError::SpineUnprovenPayout);
+    // The same payout claimed with the pool rail's body: the vault's rail fixes the body.
+    let pool_rail = OutboxPayoutClaim {
+        vault: claim.vault,
+        outbox_root: outbox.root(),
+        recipient: claim.recipient,
+        amount_lamports: claim.amount_lamports,
+        payout_nonce: claim.payout_nonce,
+    };
+    let pool_ix = [ix_compute_unit_limit(600_000), ix_claim_zk_spine_outbox(&program, &keeper_key, &stage, &verifier, &pool_rail)];
+    expect(&send_err(&mut env.svm, &pool_ix, &keeper, &[&keeper]), DreggError::InvalidInstruction);
+    assert!(zk_stage_verified(&env.svm.get_account(&stage).unwrap().data));
+
+    let vault_before = lamports(&env.svm, &vault);
+    let claim_cu = send(&mut env.svm, &claim_ix(&claim, &stage), &keeper, &[&keeper]);
+    println!("CU[claim_zk_spine_outbox, prefix-spine SLBC rail]: {claim_cu}");
+    assert_eq!(lamports(&env.svm, &alice), 1_250_000_000);
+    assert_eq!(lamports(&env.svm, &vault), vault_before - 1_250_000_000);
+    assert!(closed(&env.svm, &stage));
+    let v2 = env.vault(&vault);
+    assert_eq!((v2.outbox_liability, v2.total_paid_out), (500_000_000, 1_250_000_000));
+
+    // A second, freshly verified proof of the same payout pays nothing.
+    let again = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], 0x0B0C6).unwrap();
+    let stage2 = env.stage_proved(&keeper, [0x32; 32], &spine_vk, &vk_payload, &again.proved);
+    send_err(&mut env.svm, &claim_ix(&claim, &stage2), &keeper, &[&keeper]);
+    assert_eq!(lamports(&env.svm, &alice), 1_250_000_000);
+    assert_eq!(env.vault(&vault).outbox_liability, 500_000_000);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Review 2026-12-08 section 1.1: the fabricated-tip drain
+// -------------------------------------------------------------------------------------------------
+
+/// The attack of section 1.1, run against the compiled program: the attacker freezes a verifying
+/// key of its own in the permissionless verifier, asserts tip `1` with the correct
+/// `prev_tip_root` and agent state, one lane under that key, `payouts_total` the vault's whole
+/// spendable balance, and an outbox holding one note paying it all to the attacker. The block is
+/// internally consistent (it answers the fold and outbox faults) and the attacker even holds a
+/// verified proof of exactly the lane's statement under its key. The key is not in the vault's
+/// admitted-key root, so the object fault has no answer: the tip is slashed for its full value
+/// (the bond escrowed with it), it never finalizes, and no payout can name its outbox.
+#[test]
+fn a_self_keyed_self_paying_tip_cannot_answer_and_is_slashed_for_its_full_value() {
+    let mut env = setup();
+    let program = env.program;
+    // The vault admits three keys; the pool-spend circuit is not one of them, so a copy of it the
+    // attacker freezes under its own writer and salt is "a key the asserter made up".
+    let lp = LaneProofTree::new([0xBA; 32]);
+    let lane_keys = AdmittedLaneVks::new(&[[0x0B; 32], [0x0C; 32], [0x0D; 32]]).unwrap();
+    let (vault, rules) = env.open_vault_with(0x55, 6, lp.root, &lane_keys);
+    let v0 = env.vault(&vault);
+    let attacker = funded(&mut env.svm, 20);
+    let a_key = attacker.pubkey();
+    let own_salt = [0xAA; 32];
+    let own_vk = zk_vk_pda(&env.verifier, &a_key, &own_salt);
+    send(&mut env.svm, &[ix_zk_init_vk(&env.verifier, &a_key, &own_salt, env.vk_payload.len() as u32)], &attacker, &[&attacker]);
+    for ix in ixs_zk_write_vk(&env.verifier, &a_key, &own_salt, &env.vk_payload.clone()) {
+        send(&mut env.svm, &[ix], &attacker, &[&attacker]);
+    }
+    for _ in 0..8 {
+        if zk_vk_frozen(&env.svm.get_account(&own_vk).unwrap().data) {
+            break;
+        }
+        let ixs = [ix_compute_unit_limit(1_400_000), ix_zk_freeze_vk(&env.verifier, &a_key, &own_salt)];
+        send(&mut env.svm, &ixs, &attacker, &[&attacker]);
+    }
+    assert!(zk_vk_frozen(&env.svm.get_account(&own_vk).unwrap().data), "registration is permissionless");
+
+    // The drain: everything spendable, to the attacker.
+    let vault_rent = env.svm.minimum_balance_for_rent_exemption(ZkSpineVault::LEN);
+    let spendable = lamports(&env.svm, &vault) - vault_rent;
+    let mut outbox = SpineOutbox::new(&vault);
+    let drain = SpineObject {
+        vk_digest: POOL_SPEND_VK_DIGEST,
+        nullifier: [0x71; 32],
+        post_agent_state: lp.nullifier,
+        payout: Some(OutboxPayout { recipient: a_key.to_bytes(), amount_lamports: spendable, payout_nonce: [0x7E; 32] }),
+    };
+    let block = honest_block(&vault, &v0, &mut SpineNftTree::new(), &[drain], &mut outbox);
+    assert_eq!(block.fields.payouts_total, spendable);
+    send(&mut env.svm, &[ix_assert_spine_tip(&program, &a_key, &vault, 1, &block.fields)], &attacker, &[&attacker]);
+    let tip = spine_tip_pda(&program, &vault, 1).0;
+    let asserted_at = slot(&env.svm);
+    assert_eq!(env.tip(&tip).bond_lamports, spendable, "the bond is the value the tip moves");
+
+    // A watcher names the lane's object proof.
+    let watcher = funded(&mut env.svm, 2);
+    let fault = FaultKind::ObjectLaneProof { lane_idx: 0 };
+    send(&mut env.svm, &[ix_challenge_spine_tip(&program, &watcher.pubkey(), &vault, &tip, fault)], &watcher, &[&watcher]);
+    let d = SpineDispute { vault, tip, fault, asserter: a_key, challenger: watcher.pubkey() };
+
+    // The attacker's verified proof of exactly the lane's statement, under its own key.
+    let (witness, words) = lp.lane_witness(&block, &rules, 0);
+    let stmt = block.lane_statement(&rules, 0);
+    let saved_vk = env.vk;
+    env.vk = own_vk;
+    let stage = env.prove_and_stage(&attacker, [0x7A; 32], &witness, &words, stmt);
+    env.vk = saved_vk;
+    let verifier = env.verifier;
+    // No admission path opens the key under the vault's root: not an empty one, not any admitted
+    // key's slot.
+    let mut answer = block.object_answer(0, &lane_keys);
+    for (index, path) in std::iter::once((0u8, answer.admit_path)).chain(
+        [[0x0B; 32], [0x0C; 32], [0x0D; 32]].iter().map(|k| lane_keys.path(k).unwrap()),
+    ) {
+        answer.admit_index = index;
+        answer.admit_path = path;
+        let e = send_err(
+            &mut env.svm,
+            &[ix_compute_unit_limit(400_000), ix_respond_spine_object_zk(&program, &a_key, &d, &stage, &verifier, &answer)],
+            &attacker,
+            &[&attacker],
+        );
+        expect(&e, DreggError::SpineResponseInvalid);
+    }
+    assert!(zk_stage_verified(&env.svm.get_account(&stage).unwrap().data), "the proof was never consumed");
+
+    // The window ends unanswered; finalization is refused and anyone slashes.
+    let keeper = funded(&mut env.svm, 2);
+    warp(&mut env.svm, asserted_at + 2 * WINDOW + 2);
+    expect(&send_err(&mut env.svm, &[ix_finalize_spine_tip(&program, &vault, &tip, &a_key)], &keeper, &[&keeper]), DreggError::SpineWindow);
+    let vault_before = lamports(&env.svm, &vault);
+    send(&mut env.svm, &[ix_slash_unanswered_spine_tip(&program, &d)], &keeper, &[&keeper]);
+    let (_, to_vault) = spine_slash_split(spendable);
+    assert_eq!(lamports(&env.svm, &vault), vault_before + to_vault, "90% of the full-value bond into the vault");
+    let v1 = env.vault(&vault);
+    assert_eq!((v1.finalized_height, v1.outbox_liability, v1.pending_tip_seq), (0, 0, 0));
+    assert!(!v1.knows_outbox_root(&block.fields.outbox_root), "no payout can name the attacker's outbox");
+
+    // A claim of the attacker's note names a root the vault never finalized: refused before any
+    // proof stage is read.
+    let input = outbox.payout_witness(&program, 0, 1).unwrap();
+    let e = send_err(
+        &mut env.svm,
+        &[ix_compute_unit_limit(400_000), ix_claim_zk_spine_outbox(&program, &a_key, &Address::new_unique(), &verifier, &input.claim)],
+        &attacker,
+        &[&attacker],
+    );
+    expect(&e, DreggError::SpineUnprovenPayout);
+    assert_eq!(lamports(&env.svm, &vault), vault_before + to_vault);
 }

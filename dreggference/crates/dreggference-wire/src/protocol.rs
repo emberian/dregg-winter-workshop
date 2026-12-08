@@ -137,7 +137,7 @@ pub mod disc {
 /// Instruction opcodes for `dreggference-program` (`0..=6`, bond-direct disputes `14..=16` in
 /// [`crate::receipt::ix`], anon pool `17..=21`, `Ed448` identity and fraud slashing `22..=25` in
 /// [`crate::ed448_slash::ix`], `DRGTAB01` escrows `26..=29` in [`crate::tab_escrow::ix`],
-/// `ZkSpineVault` and spine tips `80..=89` in [`crate::spine_vault::ix`]), and the authority's
+/// `ZkSpineVault` and spine tips `80..=90` in [`crate::spine_vault::ix`]), and the authority's
 /// parameter updates `7..=8`. Opcodes `9..=13` are unassigned.
 pub mod ix {
     pub const INIT_CONFIG: u8 = 0;
