@@ -41,6 +41,9 @@ use core::sync::atomic::{compiler_fence, Ordering};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
+pub mod merkle;
+pub mod vault;
+
 /// 32-byte canonical digest / identifier.
 pub type Digest32 = [u8; 32];
 /// 32-byte unique `Tab` / escrow identifier.
@@ -68,6 +71,10 @@ pub const DEFAULT_MAX_STEP_TICKS: u32 = 4_096;
 
 /// Upper bound on `max_ticks` of one inference allowance (`1 << 20`).
 pub const MAX_ALLOWANCE_TICKS: u32 = 1 << 20;
+/// Step cap for [`TabTickVoucher::verify_against_root_capped`] on a voucher whose terms the
+/// sender chose (a delegation bundle, an RPC argument): `2^16` permutations, a few milliseconds,
+/// where an uncapped check runs up to [`MAX_ALLOWANCE_TICKS`] of them from `108 B` of input.
+pub const UNTRUSTED_ROOT_VERIFY_MAX_STEPS: u32 = 1 << 16;
 
 /// Checkpoint stride inside [`CheckpointedTabPayer`] for amortized `O(1)` tick emission.
 #[cfg(feature = "alloc")]
@@ -96,6 +103,8 @@ pub enum TabVoucherError {
     InvalidPaywordPreimage,
     /// Verifier or payer is already closed / exhausted.
     AlreadyClosed,
+    /// A Merkle-indexed tick outside the chain of the last verified one came without its path.
+    MerklePathRequired,
 }
 
 impl fmt::Display for TabVoucherError {
@@ -290,6 +299,39 @@ pub fn keccak256_single_block(data: &[u8]) -> Option<Digest32> {
     }
     keccak_f1600(&mut st);
     Some(u64x4_to_bytes32(&[st[0], st[1], st[2], st[3]]))
+}
+
+/// Legacy `Keccak-256` of the concatenation of `parts`, of any length: equal to `sol_keccak256`
+/// over the same slices.
+pub fn keccak256_parts(parts: &[&[u8]]) -> Digest32 {
+    fn absorb(st: &mut [u64; 25], block: &[u8; KECCAK256_RATE]) {
+        let mut i = 0usize;
+        while i < KECCAK256_RATE / 8 {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&block[8 * i..8 * i + 8]);
+            st[i] ^= u64::from_le_bytes(w);
+            i += 1;
+        }
+        keccak_f1600(st);
+    }
+    let mut st = [0u64; 25];
+    let mut block = [0u8; KECCAK256_RATE];
+    let mut fill = 0usize;
+    for part in parts {
+        for &byte in *part {
+            block[fill] = byte;
+            fill += 1;
+            if fill == KECCAK256_RATE {
+                absorb(&mut st, &block);
+                fill = 0;
+            }
+        }
+    }
+    block[fill..].fill(0);
+    block[fill] ^= 0x01;
+    block[KECCAK256_RATE - 1] ^= 0x80;
+    absorb(&mut st, &block);
+    u64x4_to_bytes32(&[st[0], st[1], st[2], st[3]])
 }
 
 /// The contiguous `104 B` PayWord hash input `"DTABPW01" || tab_id || chain_id || value`, exactly
@@ -508,8 +550,30 @@ impl TabTickVoucher {
         })
     }
 
+    /// [`Self::verify_against_root`] for a voucher from an untrusted sender: a voucher more than
+    /// `max_steps` ticks from the root is refused with [`TabVoucherError::TickStepTooLarge`]
+    /// before anything is hashed, so one call costs at most `max_steps` permutations. A verifier
+    /// that must accept a longer chain keeps a checkpoint ([`TabTickVerifier`]) instead.
+    pub fn verify_against_root_capped(
+        &self,
+        chain_id: &Digest32,
+        pay_root: &Digest32,
+        max_steps: u32,
+    ) -> Result<(), TabVoucherError> {
+        if self.tick > max_steps {
+            return Err(TabVoucherError::TickStepTooLarge);
+        }
+        let reached = payword_iterate_public(&self.tab_id, chain_id, self.preimage, self.tick);
+        if !ct_eq_32(&reached, pay_root) {
+            return Err(TabVoucherError::InvalidPaywordPreimage);
+        }
+        Ok(())
+    }
+
     /// Stateless escrow/settlement verification against `(chain_id, pay_root, max_ticks)`.
     /// Checks `H^{tick}(preimage) == pay_root` in constant time (`tick == 0` requires `preimage == pay_root`).
+    /// Costs `tick` permutations, up to [`MAX_ALLOWANCE_TICKS`]: for a voucher whose sender is
+    /// not trusted use [`Self::verify_against_root_capped`].
     pub fn verify_against_root(
         &self,
         chain_id: &Digest32,
@@ -543,6 +607,8 @@ pub struct TabTickVerifier {
     max_ticks: u32,
     unit_price: u64,
     max_step_ticks: u32,
+    /// Tick this verifier started from (`0` unless built by [`Self::resume`]).
+    base_tick: u32,
     highest_tick: u32,
     highest_preimage: Digest32,
     highest_preimage_w: [u64; 4],
@@ -581,11 +647,51 @@ impl TabTickVerifier {
             max_ticks,
             unit_price,
             max_step_ticks,
+            base_tick: 0,
             highest_tick: 0,
             highest_preimage: pay_root,
             highest_preimage_w: bytes32_to_u64x4(&pay_root),
             closed: false,
         })
+    }
+
+    /// Construct a verifier that continues a chain from an already settled checkpoint
+    /// `(settled_tick, settled_preimage)`, as a payee does when it takes over a chain whose
+    /// earlier ticks were paid to a predecessor. The checkpoint is trusted input: the caller
+    /// reads it from the settlement layer, which verified it against `pay_root`.
+    /// [`Self::accrued_payout`] counts only ticks verified past `settled_tick`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume(
+        tab_id: TabId,
+        allowance_id: AllowanceId,
+        chain_id: Digest32,
+        pay_root: Digest32,
+        max_ticks: u32,
+        unit_price: u64,
+        max_step_ticks: u32,
+        settled_tick: u32,
+        settled_preimage: Digest32,
+    ) -> Result<Self, TabVoucherError> {
+        let mut v = Self::new(
+            tab_id,
+            allowance_id,
+            chain_id,
+            pay_root,
+            max_ticks,
+            unit_price,
+            max_step_ticks,
+        )?;
+        if settled_tick > max_ticks {
+            return Err(TabVoucherError::TickExceedsMax);
+        }
+        if settled_tick == 0 && !ct_eq_32(&settled_preimage, &pay_root) {
+            return Err(TabVoucherError::InvalidPaywordPreimage);
+        }
+        v.base_tick = settled_tick;
+        v.highest_tick = settled_tick;
+        v.highest_preimage = settled_preimage;
+        v.highest_preimage_w = bytes32_to_u64x4(&settled_preimage);
+        Ok(v)
     }
 
     #[inline]
@@ -623,6 +729,12 @@ impl TabTickVerifier {
         self.highest_tick
     }
 
+    /// Tick this verifier started from (`0` unless built by [`Self::resume`]).
+    #[inline]
+    pub fn base_tick(&self) -> u32 {
+        self.base_tick
+    }
+
     #[inline]
     pub fn highest_preimage(&self) -> Digest32 {
         self.highest_preimage
@@ -633,10 +745,10 @@ impl TabTickVerifier {
         self.closed
     }
 
-    /// Accrued payout owed to the worker (`highest_tick * unit_price`).
+    /// Accrued payout owed to the worker (`(highest_tick - base_tick) * unit_price`).
     #[inline]
     pub fn accrued_payout(&self) -> Result<u64, TabVoucherError> {
-        u64::from(self.highest_tick)
+        u64::from(self.highest_tick - self.base_tick)
             .checked_mul(self.unit_price)
             .ok_or(TabVoucherError::BudgetOverflow)
     }
@@ -775,8 +887,22 @@ impl StackTabPayer {
     /// Emit the next sequential tick (`1..=max_ticks`).
     #[inline]
     pub fn next_tick(&mut self) -> Result<TabTickFrame, TabVoucherError> {
-        let t = self.next_tick;
-        self.issue_tick(t)
+        self.advance_by(1)
+    }
+
+    /// Pay `delta_ticks >= 1` ticks at once: emit the single frame `delta_ticks` past the last
+    /// one emitted. The payee verifies it in `delta_ticks` hashes, so `delta_ticks` must not
+    /// exceed its `max_step_ticks`. This payer keeps no checkpoints and walks
+    /// `max_ticks - tick` hashes from the seed on every emission, whatever the step.
+    pub fn advance_by(&mut self, delta_ticks: u32) -> Result<TabTickFrame, TabVoucherError> {
+        if delta_ticks == 0 {
+            return Err(TabVoucherError::StaleOrReplayTick);
+        }
+        let tick = self
+            .ticks_emitted()
+            .checked_add(delta_ticks)
+            .ok_or(TabVoucherError::TickExceedsMax)?;
+        self.issue_tick(tick)
     }
 
     /// Emit explicit tick `tick` (`self.next_tick <= tick <= self.max_ticks`).
@@ -921,8 +1047,22 @@ impl CheckpointedTabPayer {
     /// Emit the next sequential tick (`1..=max_ticks`).
     #[inline]
     pub fn next_tick(&mut self) -> Result<TabTickFrame, TabVoucherError> {
-        let t = self.next_tick;
-        self.issue_tick(t)
+        self.advance_by(1)
+    }
+
+    /// Pay `delta_ticks >= 1` ticks at once: emit the single frame `delta_ticks` past the last
+    /// one emitted, in fewer than [`PAYER_CHECKPOINT_STRIDE`] hashes whatever the step. The
+    /// payee verifies it in `delta_ticks` hashes, so `delta_ticks` must not exceed its
+    /// `max_step_ticks`.
+    pub fn advance_by(&mut self, delta_ticks: u32) -> Result<TabTickFrame, TabVoucherError> {
+        if delta_ticks == 0 {
+            return Err(TabVoucherError::StaleOrReplayTick);
+        }
+        let tick = self
+            .ticks_emitted()
+            .checked_add(delta_ticks)
+            .ok_or(TabVoucherError::TickExceedsMax)?;
+        self.issue_tick(tick)
     }
 
     /// Emit explicit tick `tick` (`self.next_tick <= tick <= self.max_ticks`).
@@ -1072,6 +1212,18 @@ mod tests {
         let v_dec = TabTickVoucher::from_wire_bytes(&v_wire).unwrap();
         assert_eq!(v_dec, voucher);
         v_dec.verify_against_root(&chain_id, &root_cp, max_ticks).unwrap();
+        // The capped check agrees inside its cap and refuses past it before hashing: a voucher
+        // with a garbage preimage one tick over the cap is `TickStepTooLarge`, not a bad preimage.
+        v_dec.verify_against_root_capped(&chain_id, &root_cp, v_dec.tick).unwrap();
+        assert_eq!(
+            v_dec.verify_against_root_capped(&chain_id, &root_cp, v_dec.tick - 1),
+            Err(TabVoucherError::TickStepTooLarge)
+        );
+        let far = TabTickVoucher { tick: MAX_ALLOWANCE_TICKS, preimage: [0xEE; 32], ..v_dec };
+        assert_eq!(
+            far.verify_against_root_capped(&chain_id, &root_cp, UNTRUSTED_ROOT_VERIFY_MAX_STEPS),
+            Err(TabVoucherError::TickStepTooLarge)
+        );
 
         // Tampered voucher fails root check
         let mut bad_v = voucher;
@@ -1085,5 +1237,95 @@ mod tests {
         verifier.close();
         let next = stack_payer.issue_tick(21).unwrap();
         assert_eq!(verifier.verify_tick(&next), Err(TabVoucherError::AlreadyClosed));
+    }
+
+    #[test]
+    fn variable_delta_advance_matches_explicit_ticks_and_respects_the_step_cap() {
+        let (tab_id, allowance_id, chain_id, seed) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
+        let max_ticks = 1_000u32;
+        let (mut stack, root) =
+            StackTabPayer::new(tab_id, allowance_id, chain_id, max_ticks, seed).unwrap();
+        let (mut cp, _) =
+            CheckpointedTabPayer::new(tab_id, allowance_id, chain_id, max_ticks, seed).unwrap();
+        let (mut explicit, _) =
+            CheckpointedTabPayer::new(tab_id, allowance_id, chain_id, max_ticks, seed).unwrap();
+        let mut verifier =
+            TabTickVerifier::new(tab_id, allowance_id, chain_id, root, max_ticks, 7, 128).unwrap();
+
+        assert_eq!(cp.advance_by(0), Err(TabVoucherError::StaleOrReplayTick));
+        assert_eq!(stack.advance_by(0), Err(TabVoucherError::StaleOrReplayTick));
+        let mut at = 0u32;
+        // Steps on both sides of a checkpoint stride, and the largest the verifier admits.
+        for delta in [1u32, 5, 1, 63, 64, 65, 128, 3] {
+            at += delta;
+            let frame = cp.advance_by(delta).unwrap();
+            assert_eq!(frame.tick, at);
+            assert_eq!(frame, stack.advance_by(delta).unwrap());
+            assert_eq!(frame, explicit.issue_tick(at).unwrap());
+            assert_eq!(verifier.verify_tick(&frame).unwrap(), delta);
+            assert_eq!(cp.ticks_emitted(), at);
+        }
+        assert_eq!(verifier.accrued_payout().unwrap(), u64::from(at) * 7);
+
+        // A step past the verifier's cap is refused before hashing and leaves it unchanged;
+        // the same tick is then reachable only through an intermediate frame.
+        let over = cp.advance_by(129).unwrap();
+        assert_eq!(verifier.verify_tick(&over), Err(TabVoucherError::TickStepTooLarge));
+        assert_eq!(verifier.highest_tick(), at);
+
+        // The allowance bounds the step, and a refused step emits nothing.
+        let emitted = cp.ticks_emitted();
+        assert_eq!(cp.advance_by(max_ticks), Err(TabVoucherError::TickExceedsMax));
+        assert_eq!(cp.advance_by(u32::MAX), Err(TabVoucherError::TickExceedsMax));
+        assert_eq!(cp.ticks_emitted(), emitted);
+        let last = cp.advance_by(max_ticks - emitted).unwrap();
+        assert_eq!(last.tick, max_ticks);
+        assert_eq!(cp.remaining_ticks(), 0);
+        assert_eq!(cp.advance_by(1), Err(TabVoucherError::TickExceedsMax));
+    }
+
+    #[test]
+    fn resumed_verifier_continues_a_settled_chain() {
+        let (tab_id, allowance_id, chain_id, seed) = ([5u8; 32], [6u8; 32], [7u8; 32], [8u8; 32]);
+        let max_ticks = 300u32;
+        let (mut payer, root) =
+            CheckpointedTabPayer::new(tab_id, allowance_id, chain_id, max_ticks, seed).unwrap();
+        let settled = payer.advance_by(100).unwrap();
+        let mut successor = TabTickVerifier::resume(
+            tab_id, allowance_id, chain_id, root, max_ticks, 9, 64, settled.tick, settled.preimage,
+        )
+        .unwrap();
+        assert_eq!(successor.base_tick(), 100);
+        assert_eq!(successor.accrued_payout().unwrap(), 0);
+        // Ticks at or before the checkpoint are stale; later ones chain back to it.
+        assert_eq!(successor.verify_tick(&settled), Err(TabVoucherError::StaleOrReplayTick));
+        assert_eq!(successor.verify_tick(&payer.advance_by(40).unwrap()).unwrap(), 40);
+        assert_eq!(successor.accrued_payout().unwrap(), 40 * 9);
+        successor
+            .current_voucher()
+            .verify_against_root(&chain_id, &root, max_ticks)
+            .unwrap();
+
+        // A checkpoint that is not on the chain accepts nothing.
+        let mut wrong = TabTickVerifier::resume(
+            tab_id, allowance_id, chain_id, root, max_ticks, 9, 64, 140, [0xEE; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            wrong.verify_tick(&payer.advance_by(1).unwrap()),
+            Err(TabVoucherError::InvalidPaywordPreimage)
+        );
+        assert_eq!(
+            TabTickVerifier::resume(tab_id, allowance_id, chain_id, root, max_ticks, 9, 64, 0, [1; 32])
+                .err(),
+            Some(TabVoucherError::InvalidPaywordPreimage)
+        );
+        assert_eq!(
+            TabTickVerifier::resume(
+                tab_id, allowance_id, chain_id, root, max_ticks, 9, 64, max_ticks + 1, root
+            )
+            .err(),
+            Some(TabVoucherError::TickExceedsMax)
+        );
     }
 }

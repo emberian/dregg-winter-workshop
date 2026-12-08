@@ -262,7 +262,7 @@ impl From<TabVoucherError> for TabError {
         match e {
             TabVoucherError::InvalidConfig => Self::InvalidScope,
             TabVoucherError::BudgetOverflow => Self::BudgetOverflow,
-            TabVoucherError::MalformedWire => Self::MalformedWire,
+            TabVoucherError::MalformedWire | TabVoucherError::MerklePathRequired => Self::MalformedWire,
             TabVoucherError::TabIdMismatch => Self::TabIdMismatch,
             TabVoucherError::AllowanceIdMismatch => Self::AllowanceIdMismatch,
             TabVoucherError::TickExceedsMax => Self::TickExceedsMax,
