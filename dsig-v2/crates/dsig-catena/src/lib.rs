@@ -54,6 +54,7 @@
 pub mod bridge;
 pub mod lean;
 pub mod sources;
+pub mod umem_program;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

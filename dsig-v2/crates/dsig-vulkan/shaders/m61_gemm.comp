@@ -1,0 +1,169 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+
+// C = A*B, A0*B0 + A0*B1 + A1*B0, or X1*A + X2*B modulo 2^61 - 1.
+// A is MxK; B is KxN (or both right operands are NxK when pc.ytrans != 0).
+// One 16x16 output tile per workgroup, two K steps per shared-memory tile.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer A0 { uint64_t a0[]; };
+layout(std430, set = 0, binding = 1) readonly buffer B0 { uint64_t b0[]; };
+layout(std430, set = 0, binding = 2) readonly buffer A1 { uint64_t a1[]; };
+layout(std430, set = 0, binding = 3) readonly buffer B1 { uint64_t b1[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer C { uint64_t c[]; };
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n;
+    uint k;
+    uint mode; // 0: single, 1: replicated three-term, 2: independent two-term; bit 2: transposed B
+} pc;
+
+const uint MODE_REPLICATED = 1u;
+const uint MODE_SUM2 = 2u;
+const uint MODE_YTRANS = 4u;
+const uint64_t P = 0x1fffffffffffffffUL;
+const uint64_t MASK30 = 0x3fffffffUL;
+const uint64_t MASK31 = 0x7fffffffUL;
+
+shared uint64_t a0_lo[2][16];
+shared uint64_t a0_hi[2][16];
+shared uint64_t b0_lo[2][16];
+shared uint64_t b0_hi[2][16];
+shared uint64_t a1_lo[2][16];
+shared uint64_t a1_hi[2][16];
+shared uint64_t b1_lo[2][16];
+shared uint64_t b1_hi[2][16];
+
+struct ProductAcc {
+    uint64_t lo;
+    uint64_t mid;
+    uint64_t hi;
+};
+
+void accumulate(inout ProductAcc acc, uint64_t al, uint64_t ah, uint64_t bl, uint64_t bh) {
+    acc.lo += al * bl;
+    acc.mid += al * bh + ah * bl;
+    acc.hi += ah * bh;
+}
+
+uint64_t fold61(uint64_t x) {
+    return (x & P) + (x >> 61);
+}
+
+uint64_t canonical(uint64_t x) {
+    uint64_t r = fold61(fold61(x));
+    return r >= P ? r - P : r;
+}
+
+// x*2^31 mod P. The first sum is below 2^61 + 2^33 for x < 2^63.
+uint64_t fold_shift31(uint64_t x) {
+    return fold61(((x & MASK30) << 31) + (x >> 30));
+}
+
+uint64_t reduce_product(ProductAcc acc) {
+    // lo + mid*2^31 + hi*2^62, and 2^62 == 2 (mod P).
+    uint64_t s = fold61(acc.lo) + fold_shift31(acc.mid) + 2UL * fold61(acc.hi);
+    return canonical(s);
+}
+
+uint64_t add_mod(uint64_t a, uint64_t b) {
+    uint64_t s = a + b;
+    return s >= P ? s - P : s;
+}
+
+uint right_index(uint col, uint kidx) {
+    return (pc.mode & MODE_YTRANS) != 0u ? col * pc.k + kidx : kidx * pc.n + col;
+}
+
+void main() {
+    uint tiles_x = (pc.n + 15u) / 16u;
+    uint tile_x = gl_WorkGroupID.x % tiles_x;
+    uint tile_y = gl_WorkGroupID.x / tiles_x;
+    uint row = tile_y * 16u + gl_LocalInvocationID.y;
+    uint col = tile_x * 16u + gl_LocalInvocationID.x;
+    uint lane = gl_LocalInvocationID.y;
+    uint kt = gl_LocalInvocationID.x;
+
+    uint operation = pc.mode & 3u;
+    uint64_t total = 0UL;
+
+    for (uint kbase = 0u; kbase < pc.k; kbase += 2u) {
+        ProductAcc p00 = ProductAcc(0UL, 0UL, 0UL);
+        ProductAcc p01 = ProductAcc(0UL, 0UL, 0UL);
+        ProductAcc p10 = ProductAcc(0UL, 0UL, 0UL);
+        ProductAcc p11 = ProductAcc(0UL, 0UL, 0UL);
+
+        if (kt < 2u) {
+            uint kidx = kbase + kt;
+            uint64_t av0 = 0UL;
+            uint64_t bv0 = 0UL;
+            uint64_t av1 = 0UL;
+            uint64_t bv1 = 0UL;
+            if (kidx < pc.k) {
+                if (row < pc.m) {
+                    av0 = a0[row * pc.k + kidx];
+                    if (operation != 0u) {
+                        av1 = a1[row * pc.k + kidx];
+                    }
+                }
+                if (col < pc.n) {
+                    uint bidx = right_index(col, kidx);
+                    bv0 = b0[bidx];
+                    if (operation != 0u) {
+                        bv1 = b1[bidx];
+                    }
+                }
+            }
+            a0_lo[kt][lane] = av0 & MASK31;
+            a0_hi[kt][lane] = av0 >> 31;
+            b0_lo[kt][lane] = bv0 & MASK31;
+            b0_hi[kt][lane] = bv0 >> 31;
+            a1_lo[kt][lane] = av1 & MASK31;
+            a1_hi[kt][lane] = av1 >> 31;
+            b1_lo[kt][lane] = bv1 & MASK31;
+            b1_hi[kt][lane] = bv1 >> 31;
+        }
+        barrier();
+
+        for (uint t = 0u; t < 2u; ++t) {
+            if (kbase + t < pc.k) {
+                uint64_t a0l = a0_lo[t][gl_LocalInvocationID.y];
+                uint64_t a0h = a0_hi[t][gl_LocalInvocationID.y];
+                uint64_t b0l = b0_lo[t][gl_LocalInvocationID.x];
+                uint64_t b0h = b0_hi[t][gl_LocalInvocationID.x];
+                accumulate(p00, a0l, a0h, b0l, b0h);
+                if (operation != 0u) {
+                    uint64_t a1l = a1_lo[t][gl_LocalInvocationID.y];
+                    uint64_t a1h = a1_hi[t][gl_LocalInvocationID.y];
+                    uint64_t b1l = b1_lo[t][gl_LocalInvocationID.x];
+                    uint64_t b1h = b1_hi[t][gl_LocalInvocationID.x];
+                    if (operation == MODE_REPLICATED) {
+                        accumulate(p01, a0l, a0h, b1l, b1h);
+                        accumulate(p10, a1l, a1h, b0l, b0h);
+                    } else if (operation == MODE_SUM2) {
+                        accumulate(p11, a1l, a1h, b1l, b1h);
+                    }
+                }
+            }
+        }
+        barrier();
+
+        // Every ProductAcc holds only two products: lo,mid < 2^63 and hi < 2^61.
+        // Fold and reset here, so arbitrary K cannot overflow u64.
+        if (row < pc.m && col < pc.n) {
+            total = add_mod(total, reduce_product(p00));
+            if (operation == MODE_REPLICATED) {
+                total = add_mod(total, reduce_product(p01));
+                total = add_mod(total, reduce_product(p10));
+            } else if (operation == MODE_SUM2) {
+                total = add_mod(total, reduce_product(p11));
+            }
+        }
+    }
+
+    if (row < pc.m && col < pc.n) {
+        c[row * pc.n + col] = total;
+    }
+}
