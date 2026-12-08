@@ -427,7 +427,9 @@ impl ColShardedSetup {
 /// [`StreamSession::decrypt_colshard`].
 pub struct VerifiedShard<'a> {
     shard: usize,
-    context: Digest,
+    /// [`PackedStreamPending::query_binding`] of the query this reply was checked against: the layer
+    /// context is the same for every query of a layer, this is not.
+    query: Digest,
     resps: Vec<PackedStreamResponse>,
     masks: &'a [StreamMaskPublic],
 }
@@ -472,7 +474,7 @@ impl StreamSession {
         sketches: &[PackedDirectStreamSketch],
     ) -> Result<VerifiedShard<'a>, RejectedShard> {
         match self.check_colshard_reply(pending, set, shard, &resps, masks, sketches) {
-            Ok(()) => Ok(VerifiedShard { shard, context: pending.context, resps, masks }),
+            Ok(()) => Ok(VerifiedShard { shard, query: pending.query_binding(), resps, masks }),
             Err(reject) => Err(RejectedShard { reject, resps }),
         }
     }
@@ -513,8 +515,7 @@ impl StreamSession {
             return Err(StreamReject::Shape);
         }
         for (plp, mask) in limbs.iter().zip(masks) {
-            if mask.a1.len() != plp.out_blocks
-                || mask.a2.len() != plp.out_blocks
+            if !mask.is_canonical(plp.base.params.n, plp.out_blocks)
                 || packed_mask_public_digest(
                     &plp.base.params,
                     &plp.base.seed,
@@ -538,7 +539,8 @@ impl StreamSession {
     }
 
     /// Decrypt `k` verified shards of the shared query and decode the `active_rows x n_cols` product.
-    /// Refuses, before any secret read, unless `verified` holds `k` distinct shards of this query.
+    /// Refuses, before any secret read, unless `verified` holds `k` distinct shards of this query: a shard
+    /// verified against another pending of the same layer is [`ColShardError::Shape`].
     pub fn decrypt_colshard(
         &self,
         pending: PackedStreamPending,
@@ -546,8 +548,9 @@ impl StreamSession {
         verified: &[VerifiedShard<'_>],
     ) -> Result<Vec<i64>, ColShardError> {
         let k = set.code.k();
+        let query = pending.query_binding();
         if pending.context != set.query.query_context()
-            || verified.iter().any(|v| v.context != pending.context || set.limbs(v.shard) != v.resps.len())
+            || verified.iter().any(|v| v.query != query || set.limbs(v.shard) != v.resps.len())
         {
             return Err(ColShardError::Shape);
         }
@@ -740,5 +743,46 @@ mod tests {
             ColShardError::TooFewShards { verified: 2, needed: 3 }
         );
         assert_eq!(session.sk_reads(), 0);
+    }
+
+    /// R2-4: two slices of one session share the layer context. A shard verified against the first slice
+    /// must not decrypt under the second: it would be read at the wrong row offset with no rejection.
+    #[test]
+    fn a_shard_verified_for_one_query_is_refused_for_another_of_the_same_layer() {
+        let mut rng = SplitMix64::new(0x5EED_0244);
+        let p = StreamParams::insecure_test(128);
+        let (k_in, n_cols, packed_rows) = (32usize, 40usize, 4usize);
+        let w = weight(k_in, n_cols, 3, &mut rng);
+        let set = ColShardedSetup::setup(&p, &CRS, 4, &w, ColShardCode::cauchy(2, 1).unwrap(), packed_rows, None).unwrap();
+        let entropy = SeedSource::FixedForBenchmark(b"colshard-cross-query");
+        let sketches = set.build_sketches(&entropy).unwrap();
+        let session = StreamSession::new_single(&p, &CRS, &entropy).unwrap();
+        let ksk = &session.upload()[0];
+        let x_a: Vec<i8> = (0..2 * k_in).map(|_| ((rng.next_u64() % 3) as i64 - 1) as i8).collect();
+        let x_b: Vec<i8> = (0..2 * k_in).map(|_| ((rng.next_u64() % 3) as i64 - 1) as i8).collect();
+        let (query_a, pending_a) = session.query_packed_slice(&set.layer.query, &x_a, 0, 2).unwrap();
+        let (_query_b, pending_b) = session.query_packed_slice(&set.layer.query, &x_b, 2, 2).unwrap();
+        assert_eq!(pending_a.context(), pending_b.context(), "the layer context cannot tell the two queries apart");
+
+        let mut for_a = Vec::new();
+        for s in 0..2 {
+            let resps: Vec<PackedStreamResponse> = set.servers[s]
+                .iter()
+                .zip(&set.weights[s])
+                .map(|(srv, wl)| {
+                    let pre = srv.prestage_mask(wl, ksk).unwrap();
+                    srv.apply_prestaged_scan_slice(wl, &query_a, &pre, 0).unwrap().0
+                })
+                .collect();
+            match session.verify_colshard_reply(&pending_a, &set.layer, s, resps, &set.masks[s], &sketches[s]) {
+                Ok(v) => for_a.push(v),
+                Err(e) => panic!("honest shard {s} rejected: {:?}", e.reject),
+            }
+        }
+        assert_eq!(session.sk_reads(), 0);
+
+        assert_eq!(session.decrypt_colshard(pending_b, &set.layer, &for_a).unwrap_err(), ColShardError::Shape);
+        assert_eq!(session.sk_reads(), 0, "refused before any secret read");
+        assert_eq!(session.decrypt_colshard(pending_a, &set.layer, &for_a).unwrap(), clear(&x_a, &w, 2));
     }
 }

@@ -146,6 +146,23 @@ impl PackedDirectStreamSketch {
         (self.params, self.layer, self.packed_rows, self.k, self.n_cols, self.block_cols)
             == (plp.base.params, plp.base.layer, plp.packed_rows, plp.base.k, plp.base.n_cols, plp.block_cols)
     }
+
+    /// Whether some row slot is left unchecked: a probe that is zero on a row's outputs, a zero scan image
+    /// or a zero packing image for a row (the relation of that row reads `0 == 0` or ignores `b*`), a probe
+    /// repeated (fewer independent probes than stored), or vectors of the wrong shape. A sketch built from a
+    /// nonzero weight on uniform probes is degenerate with probability about `rows * tau / q`; an all-zero
+    /// weight always is.
+    pub fn is_degenerate(&self) -> bool {
+        let zero = |v: &[u64]| v.iter().all(|&x| x == 0);
+        let (rows, k, n_cols, tau) = (self.packed_rows, self.k, self.n_cols, self.rho.len());
+        if tau == 0 || rows == 0 || k == 0 || n_cols == 0 || self.u.len() != tau || self.c_rows.len() != rows {
+            return true;
+        }
+        self.rho.iter().any(|r| r.len() != rows * n_cols || r.chunks(n_cols).any(|row| zero(row)))
+            || self.u.iter().any(|u| u.len() != rows * k || u.chunks(k).any(|row| zero(row)))
+            || self.c_rows.iter().any(|ct| ct.len() != tau || ct.iter().any(|cl| cl.iter().all(|c| zero(c.as_slice()))))
+            || (0..tau).any(|i| (0..i).any(|j| self.rho[i] == self.rho[j]))
+    }
 }
 
 /// One packed layer's weight-free client record: layer record, public mask, private sketch.
@@ -167,9 +184,9 @@ impl PackedSketchRecord {
     ) -> Result<Self, BundleError> {
         let n = layer.base.params.n;
         if !sketch.matches(&layer)
-            || mask.a1.len() != layer.out_blocks
-            || mask.a2.len() != layer.out_blocks
-            || mask.a1.iter().chain(&mask.a2).any(|a| a.len() != n)
+            || sketch.is_degenerate()
+            || !mask.is_canonical(n, layer.out_blocks)
+            || mask.is_zero()
             || packed_mask_public_digest(
                 &layer.base.params,
                 &layer.base.seed,
@@ -184,6 +201,15 @@ impl PackedSketchRecord {
             return Err(BundleError::Invalid);
         }
         Ok(Self { layer, mask, sketch })
+    }
+
+    /// The checks of [`Self::new`] that depend on the content alone, for a record assembled field by field:
+    /// a zero or non-canonical mask, or a sketch that leaves a row unchecked.
+    pub fn is_degenerate(&self) -> bool {
+        !self.sketch.matches(&self.layer)
+            || self.sketch.is_degenerate()
+            || !self.mask.is_canonical(self.layer.base.params.n, self.layer.out_blocks)
+            || self.mask.is_zero()
     }
 
     fn residue_count(layer: &PackedStreamLayerParams, tau: usize) -> Option<usize> {
@@ -799,6 +825,33 @@ impl SingleServerRaaPirOracle for SingleServerRaaPirHost {
     }
 }
 
+/// Floor on the sparse RAA challenge of one production profile: at least `t_sparse` indices per probe and
+/// `tau_probes` probes. The values are `(t, ell)` of `profileEveryday80QStream` and
+/// `profileStandard128QStream` in `Hfhss/RaaMvmdSound.lean`, whose soundness theorems take relative code
+/// distance `>= 1/4` of the public RAA code as a hypothesis; that distance is not proved there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaaProfile {
+    pub t_sparse: usize,
+    pub tau_probes: usize,
+}
+
+impl RaaProfile {
+    pub const EVERYDAY80: Self = Self { t_sparse: 100, tau_probes: 2 };
+    pub const STANDARD128: Self = Self { t_sparse: 108, tau_probes: 3 };
+
+    /// The floor of `p`'s production profile; `None` for a test ring.
+    pub fn for_params(p: &StreamParams) -> Option<Self> {
+        match p.profile()? {
+            StreamReinsPireProfile::Everyday80 => Some(Self::EVERYDAY80),
+            StreamReinsPireProfile::Standard128 | StreamReinsPireProfile::Std128L127 => Some(Self::STANDARD128),
+        }
+    }
+
+    pub fn admits(&self, tau_probes: usize, t_sparse: usize) -> bool {
+        tau_probes >= self.tau_probes && t_sparse >= self.t_sparse
+    }
+}
+
 /// **1-Server Zero-Collusion Merkle-Authenticated RAA PIR Sketch Setup.**
 ///
 /// A zero-weight client holding only public layer metadata `plp` and the pinned 32-byte
@@ -815,6 +868,11 @@ impl SingleServerRaaPirOracle for SingleServerRaaPirHost {
 /// 4. Linearly combines `sum_{s=1}^t alpha_s (u_{j_s}, c_{j_s}) mod Q_STREAM` into a valid
 ///    [`PackedDirectStreamSketch`] for `rho = G e_y` (`e_y = sum alpha_s e_{j_s}`), bit-identical to
 ///    `PackedDirectStreamSketch::build_with_probes(plp, w, &rhos)`.
+///
+/// Production only ([`StreamError::Params`] otherwise): `plp` must carry a production profile,
+/// `(tau_probes, t_sparse)` must meet that profile's [`RaaProfile`] floor, and the PIR layer the server
+/// proposes must itself be a production ring at least as large as `plp`'s. The PIR ciphertext is all that
+/// hides the challenge support from the server, and a party that knows the support forges in its kernel.
 pub fn fetch_raa_sketch_via_single_server_pir(
     plp: &PackedStreamLayerParams,
     pinned_raa_sketch_root: &Digest,
@@ -822,6 +880,35 @@ pub fn fetch_raa_sketch_via_single_server_pir(
     t_sparse: usize,
     pir_server: &dyn SingleServerRaaPirOracle,
     entropy: &SeedSource,
+) -> Result<PackedDirectStreamSketch, StreamError> {
+    let floor = RaaProfile::for_params(&plp.base.params).ok_or(StreamError::Params)?;
+    if !floor.admits(tau_probes, t_sparse) {
+        return Err(StreamError::Params);
+    }
+    fetch_raa_sketch_inner(plp, pinned_raa_sketch_root, tau_probes, t_sparse, pir_server, entropy, true)
+}
+
+/// [`fetch_raa_sketch_via_single_server_pir`] on test rings and short challenges.
+#[cfg(test)]
+pub(crate) fn fetch_raa_sketch_insecure_test(
+    plp: &PackedStreamLayerParams,
+    pinned_raa_sketch_root: &Digest,
+    tau_probes: usize,
+    t_sparse: usize,
+    pir_server: &dyn SingleServerRaaPirOracle,
+    entropy: &SeedSource,
+) -> Result<PackedDirectStreamSketch, StreamError> {
+    fetch_raa_sketch_inner(plp, pinned_raa_sketch_root, tau_probes, t_sparse, pir_server, entropy, false)
+}
+
+fn fetch_raa_sketch_inner(
+    plp: &PackedStreamLayerParams,
+    pinned_raa_sketch_root: &Digest,
+    tau_probes: usize,
+    t_sparse: usize,
+    pir_server: &dyn SingleServerRaaPirOracle,
+    entropy: &SeedSource,
+    production: bool,
 ) -> Result<PackedDirectStreamSketch, StreamError> {
     let p = &plp.base.params;
     p.validate()?;
@@ -841,13 +928,24 @@ pub fn fetch_raa_sketch_via_single_server_pir(
     let pir_n_cols = pir_cols_for_record_bytes(record_byte_len).ok_or(StreamError::Shape)?;
 
     let (pir_plp, pir_mask) = pir_server.pir_layer();
-    pir_plp.base.params.validate()?;
-    if pir_plp.base.k != m || pir_plp.base.n_cols != pir_n_cols || pir_plp.packed_rows == 0 {
+    let pir_p = &pir_plp.base.params;
+    if production && (!pir_p.is_production() || pir_p.n < p.n) {
+        return Err(StreamError::Params);
+    }
+    // The server wrote this record: range-check it and re-derive its packed geometry before encrypting under it.
+    pir_plp.base.check_ranges()?;
+    if pir_plp.base.k != m
+        || pir_plp.base.n_cols != pir_n_cols
+        || pir_plp.packed_rows == 0
+        || pir_plp.block_cols == 0
+        || pir_plp.packed_rows.checked_mul(pir_plp.block_cols).is_none_or(|v| v > pir_p.n)
+        || pir_plp.base.max_rows != pir_plp.packed_rows
+        || pir_plp.k_tiles != pir_plp.base.k.div_ceil(pir_plp.block_cols)
+        || pir_plp.packed_rows.checked_mul(pir_plp.base.n_cols).is_none_or(|v| v.div_ceil(pir_p.n) != pir_plp.out_blocks)
+    {
         return Err(StreamError::Shape);
     }
-    if pir_mask.a1.len() != pir_plp.out_blocks
-        || pir_mask.a2.len() != pir_plp.out_blocks
-        || pir_mask.a1.iter().chain(&pir_mask.a2).any(|a| a.len() != pir_plp.base.params.n)
+    if !pir_mask.is_canonical(pir_p.n, pir_plp.out_blocks)
         || packed_mask_public_digest(
             &pir_plp.base.params,
             &pir_plp.base.seed,
@@ -1120,7 +1218,7 @@ mod tests {
 
         // 1. Honest fetch: zero weights on client, bit-identical to `build_with_probes(plp, w, &[rho])`.
         let entropy = SeedSource::FixedForBenchmark(b"single-server-merkle-pir-honest");
-        let fetched = fetch_raa_sketch_via_single_server_pir(&plp, &pinned_root, 1, 6, &honest_pir, &entropy).unwrap();
+        let fetched = fetch_raa_sketch_insecure_test(&plp, &pinned_root, 1, 6, &honest_pir, &entropy).unwrap();
         let local = PackedDirectStreamSketch::build_with_probes(&plp, &w, fetched.probes_rho().to_vec()).unwrap();
         assert_eq!(
             (&fetched.rho, &fetched.u, &fetched.c_rows),
@@ -1139,7 +1237,7 @@ mod tests {
         assert_eq!(sess.sk_reads(), 0, "tampered inference reply must read zero secrets");
         assert!(fetched.is_retired());
 
-        let fresh = fetch_raa_sketch_via_single_server_pir(
+        let fresh = fetch_raa_sketch_insecure_test(
             &plp,
             &pinned_root,
             1,
@@ -1162,7 +1260,7 @@ mod tests {
         .unwrap();
         let zero_pir = SingleServerRaaPirHost::from_weight(&pir_params, &pir_seed, 701, zero_w, 4).unwrap();
         assert_eq!(
-            fetch_raa_sketch_via_single_server_pir(
+            fetch_raa_sketch_insecure_test(
                 &plp,
                 &pinned_root,
                 1,
@@ -1180,7 +1278,7 @@ mod tests {
         swapped_db.records.rotate_left(1);
         let swapped_pir = swapped_db.build_single_server_pir_host(&pir_params, &pir_seed, 702, 4).unwrap();
         assert_eq!(
-            fetch_raa_sketch_via_single_server_pir(
+            fetch_raa_sketch_insecure_test(
                 &plp,
                 &pinned_root,
                 1,
@@ -1199,7 +1297,7 @@ mod tests {
         }
         let forged_pir = forged_db.build_single_server_pir_host(&pir_params, &pir_seed, 703, 4).unwrap();
         assert_eq!(
-            fetch_raa_sketch_via_single_server_pir(
+            fetch_raa_sketch_insecure_test(
                 &plp,
                 &pinned_root,
                 1,
@@ -1226,7 +1324,7 @@ mod tests {
         }
         let tamper_reply = TamperReplyOracle(&honest_pir);
         assert_eq!(
-            fetch_raa_sketch_via_single_server_pir(
+            fetch_raa_sketch_insecure_test(
                 &plp,
                 &pinned_root,
                 1,
@@ -1237,5 +1335,118 @@ mod tests {
             .err(),
             Some(StreamError::MerkleMismatch)
         );
+    }
+
+    /// R2-1: an all-zero sketch accepts every `b*` (`0 == 0`), and under an all-zero mask the worker then
+    /// chooses the decoded integers. Neither such a record nor a partly degenerate one is constructible or
+    /// decodable.
+    #[test]
+    fn vacuous_and_degenerate_records_are_refused() {
+        let mut rng = SplitMix64::new(0x0DE6_E4E8);
+        let p = StreamParams::insecure_test(64);
+        let (k, n_cols, rows, bc) = (24usize, 30usize, 2usize, 32usize);
+        let w = weight(k, n_cols, &mut rng);
+        let (srv, mask) = PackedStreamServerLayer::setup(&p, &CRS, 8, &w, rows, bc).unwrap();
+        let plp = srv.public;
+        let build = || PackedDirectStreamSketch::build(&plp, &w, &SeedSource::OsEntropy).unwrap();
+
+        let zero_mask =
+            StreamMaskPublic { a1: vec![vec![0u64; p.n]; plp.out_blocks], a2: vec![vec![0u64; p.n]; plp.out_blocks] };
+        let mut zero_plp = plp;
+        zero_plp.base.mask_digest = packed_mask_public_digest(
+            &p, &plp.base.seed, plp.base.layer, plp.packed_rows, plp.block_cols, &plp.base.w_digest, &zero_mask.a1, &zero_mask.a2,
+        );
+        let zero_sketch = || {
+            let mut sk = build();
+            sk.rho.iter_mut().chain(sk.u.iter_mut()).for_each(|v| v.fill(0));
+            sk.c_rows.iter_mut().flatten().flatten().for_each(|v| v.fill(0));
+            sk
+        };
+
+        // The attack the refusal closes: the zero sketch passes any reply.
+        let session = StreamSession::new_single(&p, &CRS, &SeedSource::OsEntropy).unwrap();
+        let x = vec![1i8; rows * k];
+        let (_q, pending) = session.query_packed_rows(&zero_plp, &x, rows).unwrap();
+        let forged: Vec<u64> = (0..rows * n_cols).map(|_| rng.next_u64() % Q_STREAM).collect();
+        let vacuous = zero_sketch();
+        assert!(vacuous.is_degenerate());
+        assert!(vacuous.verify_packed(&zero_plp, pending.centered(), &forged, &session.upload()[0]));
+
+        assert_eq!(PackedSketchRecord::new(zero_plp, zero_mask.clone(), zero_sketch()).err(), Some(BundleError::Invalid));
+        // The same content assembled field by field encodes, and the decoder refuses it.
+        let literal = PackedSketchRecord { layer: zero_plp, mask: zero_mask.clone(), sketch: zero_sketch() };
+        assert!(literal.is_degenerate());
+        assert_eq!(PackedSketchRecord::decode(&literal.encode().unwrap()).err(), Some(BundleError::Invalid));
+
+        // An honest sketch under the zero mask, and each single degenerate field under the honest mask.
+        assert_eq!(PackedSketchRecord::new(zero_plp, zero_mask, build()).err(), Some(BundleError::Invalid));
+        let mut sk = build();
+        sk.rho[1][n_cols..2 * n_cols].fill(0);
+        assert_eq!(PackedSketchRecord::new(plp, mask.clone(), sk).err(), Some(BundleError::Invalid), "probe 1 blind on row 1");
+        let mut sk = build();
+        sk.u[0][..k].fill(0);
+        assert_eq!(PackedSketchRecord::new(plp, mask.clone(), sk).err(), Some(BundleError::Invalid), "zero scan image");
+        let mut sk = build();
+        sk.c_rows[1][0].iter_mut().for_each(|v| v.fill(0));
+        assert_eq!(PackedSketchRecord::new(plp, mask.clone(), sk).err(), Some(BundleError::Invalid), "zero packing image");
+        let mut sk = build();
+        sk.rho[1] = sk.rho[0].clone();
+        assert_eq!(PackedSketchRecord::new(plp, mask.clone(), sk).err(), Some(BundleError::Invalid), "repeated probe");
+        // A mask residue `>= q` under a digest computed over it.
+        let mut wide = mask.clone();
+        wide.a2[0][3] += Q_STREAM;
+        let mut wide_plp = plp;
+        wide_plp.base.mask_digest = packed_mask_public_digest(
+            &p, &plp.base.seed, plp.base.layer, plp.packed_rows, plp.block_cols, &plp.base.w_digest, &wide.a1, &wide.a2,
+        );
+        assert_eq!(PackedSketchRecord::new(wide_plp, wide, build()).err(), Some(BundleError::Invalid));
+        assert!(PackedSketchRecord::new(plp, mask, build()).is_ok());
+    }
+
+    /// R2-2 / R2-3: the production fetch refuses a test ring for the layer, a challenge below the profile's
+    /// `(t, tau)` floor, and a PIR layer on a non-production ring, all before any query is encrypted.
+    #[test]
+    fn production_fetch_enforces_profile_floors_and_a_production_pir_ring() {
+        struct CountingOracle<'a>(&'a SingleServerRaaPirHost, std::cell::Cell<usize>);
+        impl SingleServerRaaPirOracle for CountingOracle<'_> {
+            fn pir_layer(&self) -> (&PackedStreamLayerParams, &StreamMaskPublic) {
+                self.0.pir_layer()
+            }
+            fn answer_pir_query(&self, query: &PackedStreamBatchQuery, ksk: &KskUpload) -> Option<PackedStreamResponse> {
+                self.1.set(self.1.get() + 1);
+                self.0.answer_pir_query(query, ksk)
+            }
+        }
+
+        let mut rng = SplitMix64::new(0x0F10_0421);
+        let root: Digest = [0x6d; 32];
+        let entropy = SeedSource::FixedForBenchmark(b"raa-floor");
+        let host = SingleServerRaaPirHost::from_weight(&StreamParams::insecure_test(64), &[0x99; 32], 700, weight(8, 8, &mut rng), 2).unwrap();
+        let oracle = CountingOracle(&host, std::cell::Cell::new(0));
+        let w = weight(16, 16, &mut rng);
+        let layer_for = |p: &StreamParams| {
+            let bc = default_packed_block_cols(p.n, w.k, 2).unwrap();
+            PackedStreamLayerParams::derive(p, &CRS, 21, &w, 2, bc, [0x44; 32]).unwrap()
+        };
+        let fetch = |plp: &PackedStreamLayerParams, tau: usize, t: usize| {
+            fetch_raa_sketch_via_single_server_pir(plp, &root, tau, t, &oracle, &entropy).err()
+        };
+
+        assert_eq!(RaaProfile::for_params(&StreamParams::insecure_test(64)), None);
+        assert_eq!(fetch(&layer_for(&StreamParams::insecure_test(64)), 2, 100), Some(StreamError::Params), "test ring for the layer");
+
+        let ev80 = layer_for(&StreamReinsPireProfile::Everyday80.params());
+        assert_eq!(RaaProfile::for_params(&ev80.base.params), Some(RaaProfile::EVERYDAY80));
+        for (tau, t) in [(1, 6), (1, 100), (2, 99), (2, 6)] {
+            assert_eq!(fetch(&ev80, tau, t), Some(StreamError::Params), "(tau, t) = ({tau}, {t}) is below the Everyday80 floor");
+        }
+        let std128 = layer_for(&StreamReinsPireProfile::Standard128.params());
+        for (tau, t) in [(2, 108), (3, 107), (2, 100)] {
+            assert_eq!(fetch(&std128, tau, t), Some(StreamError::Params), "(tau, t) = ({tau}, {t}) is below the Standard128 floor");
+        }
+        // At the floor, the server's `insecure_test(64)` PIR ring is what refuses.
+        assert_eq!(fetch(&ev80, 2, 100), Some(StreamError::Params), "non-production PIR ring");
+        assert_eq!(fetch(&std128, 3, 108), Some(StreamError::Params), "non-production PIR ring");
+        assert_eq!(oracle.1.get(), 0, "no challenge index was ever encrypted to the server");
     }
 }
