@@ -24,8 +24,8 @@
 //! `TurboSHAKE256(msg_320_bytes, DOMAIN_RECEIPT_CHAIN)` across three 136-byte rate blocks (`40`
 //! aligned `u64` words = `320` bytes), binding every scalar field and all four 400-bit digests.
 //!
-//! Not checked: that the object step proof named by `step_proof_tag` verifies under `vk_digest`.
-//! That is the object circuit's own proof; a receipt binds its commitment and nothing more.
+//! Not checked here: that the object step proof named by `step_proof_tag` verifies under
+//! `vk_digest`. The chain binds those words; [`crate::block`] verifies the proof they name.
 //! Nullifier freshness here is strict 400-bit ascent along one chain, not sorted-gap tree
 //! insertion (that is [`crate::nft_step`]).
 //!

@@ -175,7 +175,7 @@
     certs: {
       title: "dsig-certs, dsig-agg & dsig-zkstripe — Guardrails, PQ Sigs & Certificates",
       body: "Provides Lean-emitted AKIA secret-absence NFA descriptors (driving keygate's 16.5 ms PQ broker guardrails), leanSPHINCS / leanXMSS aggregation with Keccak-GKR + Ring71/OuterLab wrapping (dsig-compress), integer LRAT/Farkas/tropical checkers, Kripke/mu-calculus, and three-hop notarized agent receipts.",
-      badges: ["NfaAbsenceCircuit::akia()", "dsig-agg XMSS", "lrat_farkas::check_farkas_unsat", "zkstripeExfil_sound"],
+      badges: ["NfaAbsenceCircuit::akia()", "dsig-agg XMSS", "lrat_farkas::check_farkas_unsat", "zkstripeJson_sound"],
       boundary: "Boundary: dsig-lattice-pcs (Ring71/OuterLab) is binding, not hiding; NFA absence checks a single 128-byte window per proof.",
     },
     gpu: {

@@ -6,7 +6,10 @@
 //!   pointers), with tensor, cospan composition, topological layering for segmented evaluation,
 //!   and partial evaluation with hash-consed common-subexpression elimination.
 //! * [`dsigc`]: persistent `dsigc serve` bridge to the verified Lean compilers (`lowerChecked`,
-//!   `toOptic`, `trainingStep`, `chainLink`, model/certificate compilers).
+//!   `toOptic`, `trainingStep`, `chainLink`, model/certificate compilers), and the pinned bundle
+//!   of their responses that answers a pinned request without the compiler.
+//! * [`kernel_receipt`]: receipts for pinned kernels (`Optic + Shout` compute on a region,
+//!   chained SGD steps on committed weights), bound to a kernel digest and a caller context.
 //! * [`coeffects`]: semiring-graded affine usage + tropical noise/width coeffect checker
 //!   (`Usage × WidthGrade`, mirroring `lean/Dsig/Compiler/Coeffects.lean`).
 //! * [`optic_adjoint`]: the optic functor `f -> (fwd, rev)` with minimal forward residuals, and
@@ -40,6 +43,7 @@
 pub mod chained_training;
 pub mod coeffects;
 pub mod dsigc;
+pub mod kernel_receipt;
 pub mod open_hypergraph;
 pub mod optic_adjoint;
 pub mod optic_shout;
@@ -57,6 +61,11 @@ pub use coeffects::{
     check_region_coeffects, fanout,
 };
 pub use dsigc::{DsigcError, compile_cert};
+pub use kernel_receipt::{
+    ChainKernel, ChainedLearningReceipt, CoeffectCertificate, HypergraphComputeReceipt, KernelDigest,
+    ReceiptError, RegionKernel, prove_chained_learning, prove_compute, verify_chained_learning,
+    verify_compute,
+};
 pub use optic_shout::{
     OneHotLookup, OpticShoutError, OpticShoutProof, prove_optic_with_shout,
     verify_optic_with_shout,

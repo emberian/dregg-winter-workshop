@@ -3,12 +3,21 @@
 //! Runs a single warmed `dsigc serve` child process over length-prefixed stdio frames
 //! (`u32le len` + `[cmd_tag, canonical_dcbor_payload]` -> `u32le len` + `[status, body]`)
 //! and caches deterministic compilation outputs in memory.
+//!
+//! The compiler is needed only for a request no one has made before. Every answered exchange can
+//! be exported as a pinned bundle ([`export_pins`]) and installed in another process
+//! ([`install_pins`], or the bundle this crate ships, [`KERNEL_PINS_CBOR`]); a pinned request is
+//! answered from the bundle, so the kernels it covers are lowered, proved and verified with no
+//! compiler binary present. A bundle is trusted through its pin, as the fixture bundles of
+//! [`crate::open_hypergraph::loader`] are.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+
+use dsig_field::dcbor::Cbor;
 
 pub const CMD_LOWER_REGION: u8 = 1;
 pub const CMD_TO_OPTIC: u8 = 2;
@@ -247,17 +256,129 @@ pub fn call_uncached(cmd_tag: u8, payload: &[u8]) -> Result<Vec<u8>, DsigcError>
     call_uncached_with_gen(cmd_tag, payload).map(|(b, _)| b)
 }
 
-/// Execute one deterministic `dsigc` command, caching successful responses in memory.
-pub fn call(cmd_tag: u8, payload: &[u8]) -> Result<Vec<u8>, DsigcError> {
-    let key = (cmd_tag, payload.to_vec());
-    if let Some(hit) = cache_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-    {
-        return Ok(hit.clone());
+/// The pinned compiler responses shipped with this crate (`[[name, cmd, payload, response], ..]`,
+/// canonical dCBOR, written by [`export_pins`]): every `dsigc` exchange the pinned kernels need,
+/// so proving and verifying them starts no compiler process.
+pub const KERNEL_PINS_CBOR: &[u8] = include_bytes!("../descriptors/kernel_pins.dsig.cbor");
+/// `TurboSHAKE256(KERNEL_PINS_CBOR, 0x21, 32)`.
+pub const KERNEL_PINS_PIN: &str = "4373a1a72e43eb47357fb7b41f1a5240369f1051bcf15f864fe285c11615a997";
+
+/// Names of pinned exchanges: `name -> (cmd, payload)`.
+fn name_slot() -> &'static Mutex<BTreeMap<String, (u8, Vec<u8>)>> {
+    static NAMES: OnceLock<Mutex<BTreeMap<String, (u8, Vec<u8>)>>> = OnceLock::new();
+    NAMES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn builtin_pins() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        install_pin_entries(KERNEL_PINS_CBOR, KERNEL_PINS_PIN).expect("the pinned kernel bundle loads");
+    });
+}
+
+fn install_pin_entries(bytes: &[u8], pin_hex: &str) -> Result<usize, DsigcError> {
+    let bad = || DsigcError::Protocol("pin bundle: not a pinned canonical `[[name, cmd, payload, response], ..]`".into());
+    let item = crate::open_hypergraph::loader::pinned_cbor(bytes, pin_hex).map_err(|_| bad())?;
+    let Cbor::Array(entries) = item else { return Err(bad()) };
+    let mut cache = cache_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let mut names = name_slot().lock().unwrap_or_else(|e| e.into_inner());
+    for entry in &entries {
+        let Cbor::Array(fields) = entry else { return Err(bad()) };
+        let [Cbor::Text(name), Cbor::Uint(cmd), Cbor::Bytes(payload), Cbor::Bytes(response)] = fields.as_slice() else {
+            return Err(bad());
+        };
+        let cmd = u8::try_from(*cmd).map_err(|_| bad())?;
+        if !name.is_empty() {
+            let name = String::from_utf8(name.clone()).map_err(|_| bad())?;
+            names.insert(name, (cmd, payload.clone()));
+        }
+        cache.insert((cmd, payload.clone()), response.clone());
     }
-    let out = call_uncached(cmd_tag, payload)?;
+    Ok(entries.len())
+}
+
+/// Install a bundle of pinned compiler responses (the format of [`export_pins`]) after checking
+/// it against `pin_hex` (`TurboSHAKE256(bytes, 0x21, 32)`). Every later [`call`] or [`call_keyed`]
+/// with a pinned request is answered from the bundle. Returns the number of exchanges installed.
+pub fn install_pins(bytes: &[u8], pin_hex: &str) -> Result<usize, DsigcError> {
+    builtin_pins();
+    install_pin_entries(bytes, pin_hex)
+}
+
+/// Every exchange answered so far (pinned or compiled in this process) as a pin bundle, with its
+/// pin: canonical dCBOR `[[name, cmd, payload, response], ..]` in `(cmd, payload)` order.
+pub fn export_pins() -> (Vec<u8>, String) {
+    builtin_pins();
+    let cache = cache_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let names = name_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let mut name_of: BTreeMap<&(u8, Vec<u8>), &str> = BTreeMap::new();
+    for (name, key) in names.iter() {
+        name_of.insert(key, name);
+    }
+    let mut keys: Vec<&(u8, Vec<u8>)> = cache.keys().collect();
+    keys.sort();
+    let entries = keys
+        .into_iter()
+        .map(|key| {
+            Cbor::Array(vec![
+                Cbor::Text(name_of.get(key).copied().unwrap_or("").as_bytes().to_vec()),
+                Cbor::Uint(u64::from(key.0)),
+                Cbor::Bytes(key.1.clone()),
+                Cbor::Bytes(cache[key].clone()),
+            ])
+        })
+        .collect();
+    let bytes = dsig_field::dcbor::encode_to_vec(&Cbor::Array(entries));
+    let mut pin = [0u8; 32];
+    dsig_field::keccak::turboshake256(&bytes, 0x21, &mut pin);
+    (bytes, pin.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Give the answered exchange `(cmd_tag, payload)` a name, so [`pinned_by_name`] finds it in a
+/// later process that installed the exported bundle. `false` when it has not been answered.
+pub fn name_pin(name: &str, cmd_tag: u8, payload: &[u8]) -> bool {
+    builtin_pins();
+    let key = (cmd_tag, payload.to_vec());
+    if !cache_slot().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+        return false;
+    }
+    name_slot().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), key);
+    true
+}
+
+/// The pinned exchange called `name`: `(cmd_tag, payload, response)`.
+pub fn pinned_by_name(name: &str) -> Option<(u8, Vec<u8>, Vec<u8>)> {
+    builtin_pins();
+    let (cmd, payload) = name_slot().lock().unwrap_or_else(|e| e.into_inner()).get(name)?.clone();
+    let response = cache_slot().lock().unwrap_or_else(|e| e.into_inner()).get(&(cmd, payload.clone()))?.clone();
+    Some((cmd, payload, response))
+}
+
+fn cached(key: &(u8, Vec<u8>)) -> Option<Vec<u8>> {
+    builtin_pins();
+    cache_slot().lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+}
+
+/// Execute one deterministic `dsigc` command. A request that is pinned ([`KERNEL_PINS_CBOR`],
+/// [`install_pins`]) or was already answered in this process is answered from memory; only an
+/// unseen request starts the compiler.
+pub fn call(cmd_tag: u8, payload: &[u8]) -> Result<Vec<u8>, DsigcError> {
+    call_keyed(cmd_tag, payload, || call_uncached(cmd_tag, payload))
+}
+
+/// [`call`] for an exchange whose wire request is not its own key (a request that names a
+/// per-process handle): `key` stands for the request in the pin bundle, and `compile` runs the
+/// exchange when `key` is neither pinned nor answered yet.
+pub fn call_keyed(
+    cmd_tag: u8,
+    key: &[u8],
+    compile: impl FnOnce() -> Result<Vec<u8>, DsigcError>,
+) -> Result<Vec<u8>, DsigcError> {
+    let key = (cmd_tag, key.to_vec());
+    if let Some(hit) = cached(&key) {
+        return Ok(hit);
+    }
+    let out = compile()?;
     cache_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

@@ -2,13 +2,13 @@
 //!
 //! A three-hop agent workflow (1) fetches a JSON record from a payments API with a private bearer
 //! credential and redacts PII spans, (2) fetches the organisation's public dCBOR refund policy
-//! manifest, and (3) sends an outbound refund or webhook built from the two. A stateful XMSS
+//! manifest, and (3) sends the outbound refund or webhook those two determine. A stateful XMSS
 //! [`TranscriptSigner`] commits to each public segment with a 32-byte salt and to each private
 //! segment (credentials and redacted JSON spans) with a 244-bit hiding width-16 `Poseidon2`
 //! [`commit::WordCommitment`], signing the 3-hop transcript header.
 //!
-//! The receipt carries **two** HVZK proofs over Lean-emitted, pinned descriptors
-//! (`Dsig.ZkStripe.CallTree`) plus a deterministic check for Hop 2:
+//! The receipt carries **one** HVZK proof over a Lean-emitted, pinned descriptor
+//! (`Dsig.ZkStripe.CallTree`); Hops 2 and 3 are checked deterministically and add no proof bytes:
 //!
 //! * [`json`] (Hop 1, HVZK proof): the response parses under the escape-safe JSON `DetVpa` with
 //!   PII spans confined to string bodies, every redacted byte's class verified against `bclass`,
@@ -17,21 +17,30 @@
 //! * [`policy`] (Hop 2, deterministic — zero ZK proof bytes): because the manifest is 100%
 //!   public, the verifier checks its pinned digest, decodes canonical RFC 8949 §4.2 dCBOR, and
 //!   runs the Lean-emitted `zkPolicyAut` hedge automaton directly;
-//! * [`exfil`] (Hop 3, HVZK proof): every guarded secret (Hop-1 credential, Hop-3 credential,
-//!   and every Hop-1 redacted span) is proven in-circuit to hash to its exact signed
-//!   [`commit::WordCommitment`], and no 8-byte chunk of any guarded secret occurs in the outbound
-//!   request.
+//! * [`synth`] (Hop 3, deterministic — zero ZK proof bytes): the outbound request is computed
+//!   from a fixed template per action kind, the clear Hop-1 fields `charge`, `amount` and
+//!   `customer`, the Hop-2 manifest and the call id, with the credential only as a private
+//!   segment in the `Authorization` header. The verifier recomputes the request and requires the
+//!   signed Hop-3 request to equal it byte for byte.
 //!
-//! [`datalog`] evaluates the stratified authorization program over the public facts, with
-//! `¬ exfiltrate` discharged by the [`exfil`] proof. [`calltree::verify_zkstripe_calltree_receipt`]
+//! [`datalog`] evaluates the stratified authorization program over the public facts; its
+//! `synthesized` premise is that byte equality. [`calltree::verify_zkstripe_calltree_receipt`]
 //! is the stranger's verifier.
+//!
+//! **What Hop 3 states, and what it does not.** The public bytes of an outbound request that
+//! verifies are a deterministic function of (template kind, `charge`, `amount`, `customer`,
+//! manifest, call id), so the request carries no information beyond those inputs and the
+//! credential in its slot. Whatever the Hop-1 server puts in those three fields does leave, and
+//! the receipt says nothing about the credential's bytes beyond the signer's commitment to them,
+//! nor about other calls or channels. See [`synth`].
 //!
 //! **Trust boundary.** The [`TranscriptSigner`] (e.g. a real credential broker or TLS notary) is
 //! trusted solely for the authenticity of the transcripts it relays and signs — NOT for honest
-//! proof generation. Because private segments are cryptographically bound in-circuit to the
-//! signed `WordCommitment`s (and proofs are excluded from the XMSS header), a malicious prover
-//! holding a genuine broker-signed transcript cannot substitute secret or PII bytes between the
-//! signed transcript and either HVZK proof.
+//! proof generation. Because redacted spans are cryptographically bound in-circuit to the
+//! signed `WordCommitment`s (and the proof is excluded from the XMSS header), a malicious prover
+//! holding a genuine broker-signed transcript cannot substitute PII bytes between the signed
+//! transcript and the Hop-1 proof, and a signed Hop-3 request that differs from the synthesized
+//! one in any byte is refused.
 
 #![deny(warnings)]
 
@@ -39,12 +48,12 @@ pub mod calltree;
 pub mod commit;
 pub mod datalog;
 pub mod descriptors;
-pub mod exfil;
 pub mod json;
 pub mod net;
 pub mod policy;
 pub mod receipt;
 pub mod scenario;
+pub mod synth;
 
 pub use calltree::{
     CallTreeWitness, PrivateOpening, PublicAction, ReceiptError, SignerError, TranscriptSigner, VerifiedCallTree,

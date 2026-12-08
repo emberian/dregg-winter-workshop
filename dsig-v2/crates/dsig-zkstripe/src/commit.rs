@@ -1,12 +1,12 @@
-//! Shared hiding width-16 `Poseidon2` segment commitments (`zkSegmentCommit` in
-//! `Dsig.ZkStripe.CallTree`) and circuit column builders for `tok`/`sec`, `acc_bnd`, and `perm`.
+//! Hiding width-16 `Poseidon2` segment commitments (`zkSegmentCommit` in
+//! `Dsig.ZkStripe.CallTree`) and circuit column builders for `tok`, `acc_bnd`, and `perm`.
 //!
 //! Every private segment (credentials and redacted JSON spans) is packed in base `257`
 //! (`b + 1` per byte, `7` bytes per `Fp` limb; `257^7 < p61`, injective across all byte lists
 //! and lengths by `zkPackSegmentLimbs_inj`), then absorbed in 8-limb (`56`-byte) blocks through
-//! width-16 `Poseidon2` initialized with 4 blinding salt limbs (`244` bits). Both Hop 1
-//! (`zkstripe_json`) and Hop 3 (`zkstripe_exfil`) enforce this commitment in-circuit via
-//! `zkSegmentBinding_sound`.
+//! width-16 `Poseidon2` initialized with 4 blinding salt limbs (`244` bits). Hop 1
+//! (`zkstripe_json`) enforces this commitment in-circuit for every redacted span via
+//! `zkSegmentBinding_sound`; credential commitments are signed and never opened.
 
 
 use dsig_field::Fp;
@@ -27,7 +27,7 @@ pub type WordCommitment = [Fp; 4];
 /// 4-limb (`244`-bit) blinding salt sampled per private segment.
 pub type WordSalt = [Fp; 4];
 
-/// Public layout of one committed private segment span inside a byte table (`tok` or `sec`).
+/// Public layout of one committed private segment span inside a byte table (`tok`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitSpan {
     pub start: usize,
@@ -100,7 +100,7 @@ fn h_name(k: usize) -> String {
     s
 }
 
-/// Public commitment-layout columns shared by Hop 1 (`tok` + `perm`) and Hop 3 (`sec` + `perm`).
+/// Public commitment-layout columns of Hop 1 (`tok` + `perm`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitPublicCols {
     pub is_cstart: Vec<Fp>,
@@ -215,7 +215,7 @@ impl CommitPublicCols {
     }
 }
 
-/// Committed commitment columns shared by Hop 1 (`tok` + `acc_bnd` + `perm`) and Hop 3 (`sec` + `acc_bnd` + `perm`).
+/// Committed commitment columns of Hop 1 (`tok` + `acc_bnd` + `perm`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitWitnessCols {
     pub acc_in: Vec<Fp>,

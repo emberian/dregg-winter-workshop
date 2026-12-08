@@ -18,13 +18,13 @@ use crate::descriptors::{CallTreeDescriptors, TrustedPins};
 use crate::json::{self, DeltaRows, Hop1Error};
 use crate::net::{self, HttpError, HttpMessage, MockServer, http_response};
 use crate::policy::{self, ActionKind, Hop2Error};
-use crate::receipt::{CREDENTIAL_SLOT, HopTranscript, Receipt, Role};
+use crate::receipt::{HopTranscript, Receipt, Role};
+use crate::synth::SynthError;
 
 /// Synthetic bearer credential used by the loopback test servers. It appears in no receipt.
 pub const CREDENTIAL: &[u8] = b"sk_live_51NzQ8vKt3pW7yR2mX9cB4dF6";
 pub const API_HOST: &str = "api.payments.local";
 pub const POLICY_HOST: &str = "policy.org.local";
-pub const REFUND_HOST: &str = "refunds.payments.local";
 pub const DISPUTE_PATH: &str = "/v1/disputes/dp_7";
 pub const POLICY_PATH: &str = "/policy/refunds.cbor";
 /// Response keys whose string values are redacted in Hop 1.
@@ -39,7 +39,7 @@ pub enum HarnessError {
     Transport(io::Error),
     Http(HttpError),
     Signer(SignerError),
-    Template(&'static str),
+    Credential(SynthError),
     Hop1(Hop1Error),
     Hop2(Hop2Error),
     Refused(ReceiptError),
@@ -111,29 +111,8 @@ pub fn spawn_refunds(exchanges: usize) -> io::Result<MockServer> {
     })
 }
 
-/// The outbound request template: one `{{cap}}` slot and a JSON body.
-pub fn refund_template(call_id: &[u8; 16], body: &[u8]) -> Vec<u8> {
-    let call = String::from_utf8(hex(call_id)).expect("hex");
-    let mut t = format!(
-        "POST /v1/refunds HTTP/1.1\r\nHost: {REFUND_HOST}\r\nX-Call-Id: {call}\r\nAuthorization: Bearer {{{{cap}}}}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    t.extend_from_slice(body);
-    t
-}
-
-pub fn refund_body(amount: u64, customer: &[u8], extra: &[u8]) -> Vec<u8> {
-    [
-        format!(r#"{{"charge":"ch_3Qx","amount":{amount},"customer":""#).as_bytes(),
-        customer,
-        br#"","reason":"dispute_settlement""#,
-        extra,
-        b"}",
-    ]
-    .concat()
-}
-
+/// The refund of `amount` on the dispute's charge to its customer. The request synthesized for
+/// [`dispute_body`] under [`manifest_bytes`] refunds the full charge, `4200`.
 pub fn expected_action(amount: u64) -> PublicAction {
     PublicAction { kind: ActionKind::Refund, amount, recipient: b"cus_9xQ".to_vec(), charge: b"ch_3Qx".to_vec() }
 }
@@ -161,12 +140,11 @@ fn exchange(addr: SocketAddr, req: &[u8]) -> Result<(HttpMessage, Vec<u8>), Harn
     Ok((msg, raw))
 }
 
-/// Recorded Hop 1 + Hop 2 transcript segments and private openings for one call.
+/// Recorded Hop 1 + Hop 2 transcript segments and redacted-span openings for one call.
 pub struct RecordedFetch {
     pub call_id: [u8; 16],
     pub hop1: HopTranscript,
     pub hop2: HopTranscript,
-    pub cred1: PrivateOpening,
     pub redacted: Vec<PrivateOpening>,
     pub raw_body1: Vec<u8>,
 }
@@ -177,7 +155,7 @@ pub fn record_hop1(
     delta: &DeltaRows,
     api: SocketAddr,
     call_id: [u8; 16],
-) -> Result<(HopTranscript, PrivateOpening, Vec<PrivateOpening>, Vec<u8>), HarnessError> {
+) -> Result<(HopTranscript, Vec<PrivateOpening>, Vec<u8>), HarnessError> {
     let call_hex = String::from_utf8(hex(&call_id)).expect("hex");
     let pre = format!("GET {DISPUTE_PATH} HTTP/1.1\r\nHost: {API_HOST}\r\nX-Call-Id: {call_hex}\r\nAuthorization: Bearer ")
         .into_bytes();
@@ -188,7 +166,7 @@ pub fn record_hop1(
     let spans = json::value_spans(delta, &msg.body, &REDACT_KEYS).map_err(HarnessError::Hop1)?;
     let mut segments = Vec::new();
     segments.push(signer.public_segment(Role::Request, pre));
-    let (cred_seg, cred1) = signer.private_segment(Role::Request, CREDENTIAL);
+    let (cred_seg, _) = signer.private_segment(Role::Request, CREDENTIAL);
     segments.push(cred_seg);
     segments.push(signer.public_segment(Role::Request, suf));
     segments.push(signer.public_segment(Role::Head, raw[..msg.body_at].to_vec()));
@@ -207,7 +185,7 @@ pub fn record_hop1(
     if cursor < msg.body.len() {
         segments.push(signer.public_segment(Role::Body, msg.body[cursor..].to_vec()));
     }
-    Ok((HopTranscript { segments }, cred1, redacted, msg.body))
+    Ok((HopTranscript { segments }, redacted, msg.body))
 }
 
 /// Record Hop 2 (public canonical dCBOR policy manifest fetch) over loopback.
@@ -245,56 +223,46 @@ pub fn record_fetch(
     call_id: [u8; 16],
 ) -> Result<RecordedFetch, HarnessError> {
     let delta = DeltaRows::of(&desc.json);
-    let (hop1, cred1, redacted, raw_body1) = record_hop1(signer, &delta, api, call_id)?;
+    let (hop1, redacted, raw_body1) = record_hop1(signer, &delta, api, call_id)?;
     let hop2 = record_hop2(signer, desc, pins, policy_addr, call_id)?;
-    Ok(RecordedFetch { call_id, hop1, hop2, cred1, redacted, raw_body1 })
+    Ok(RecordedFetch { call_id, hop1, hop2, redacted, raw_body1 })
 }
 
-/// Check authorization & no-exfiltration BEFORE sending Hop 3, then send Hop 3 over loopback,
-/// sign the completed 3-hop transcript with `signer`, and prove the 2-proof [`Receipt`].
+/// Synthesize and authorize the Hop-3 request of `kind` BEFORE sending anything, send it over
+/// loopback with the credential in its slot, sign the completed 3-hop transcript with `signer`,
+/// and prove the [`Receipt`]. The caller chooses the kind and supplies no request bytes.
 pub fn execute_and_prove(
     signer: &mut TranscriptSigner,
     desc: &CallTreeDescriptors,
     pins: &TrustedPins,
     fetch: RecordedFetch,
     refunds: SocketAddr,
-    template: &[u8],
+    kind: ActionKind,
     prover_rng: &mut XofRng,
 ) -> Result<(Receipt, PublicAction, CallTreeWitness), HarnessError> {
-    let pos = template
-        .windows(CREDENTIAL_SLOT.len())
-        .position(|w| w == CREDENTIAL_SLOT)
-        .ok_or(HarnessError::Template("missing credential slot"))?;
-    let pre = &template[..pos];
-    let suf = &template[pos + CREDENTIAL_SLOT.len()..];
-    if suf.windows(CREDENTIAL_SLOT.len()).any(|w| w == CREDENTIAL_SLOT) {
-        return Err(HarnessError::Template("duplicate credential slot"));
-    }
+    let witness = CallTreeWitness { redacted: fetch.redacted };
+
+    // Pre-send gate: an unauthorized action is refused here and nothing reaches the wire.
+    let outbound = prepare_calltree(desc, pins, &fetch.call_id, &fetch.hop1, &fetch.hop2, &witness, kind)
+        .map_err(HarnessError::Refused)?
+        .outbound;
+    let wire = outbound.wire(CREDENTIAL).map_err(HarnessError::Credential)?;
 
     let mut hop3 = HopTranscript { segments: Vec::new() };
-    hop3.segments.push(signer.public_segment(Role::Request, pre.to_vec()));
-    let (cred3_seg, cred3) = signer.private_segment(Role::Request, CREDENTIAL);
+    hop3.segments.push(signer.public_segment(Role::Request, outbound.prefix));
+    let (cred3_seg, _) = signer.private_segment(Role::Request, CREDENTIAL);
     hop3.segments.push(cred3_seg);
-    hop3.segments.push(signer.public_segment(Role::Request, suf.to_vec()));
+    hop3.segments.push(signer.public_segment(Role::Request, outbound.suffix));
 
-    let witness = CallTreeWitness { cred1: fetch.cred1, redacted: fetch.redacted, cred3 };
-    let pre_hops = [fetch.hop1, fetch.hop2, hop3];
-
-    // Pre-send gate: refuse exfiltration or unauthorized actions BEFORE sending Hop 3 on the wire.
-    let _ = prepare_calltree(desc, pins, &fetch.call_id, &pre_hops, &witness).map_err(HarnessError::Refused)?;
-
-    // Send Hop 3 with credential injected and append response segments.
-    let (msg, raw) = exchange(refunds, &[pre, CREDENTIAL, suf].concat())?;
-    let [hop1, hop2, mut hop3] = pre_hops;
+    let (msg, raw) = exchange(refunds, &wire)?;
     hop3.segments.push(signer.public_segment(Role::Head, raw[..msg.body_at].to_vec()));
     if !msg.body.is_empty() {
         hop3.segments.push(signer.public_segment(Role::Body, msg.body));
     }
-    let hops = [hop1, hop2, hop3];
+    let hops = [fetch.hop1, fetch.hop2, hop3];
 
-    let pin_arr = [pins.json, pins.policy, pins.exfil];
     let sig = signer
-        .sign_transcript(&fetch.call_id, &pin_arr, &pins.policy_manifest, &hops)
+        .sign_transcript(&fetch.call_id, &[pins.json, pins.policy], &pins.policy_manifest, &hops)
         .map_err(HarnessError::Signer)?;
     let (receipt, action) = prove_calltree_receipt(
         desc,
@@ -304,17 +272,17 @@ pub fn execute_and_prove(
         hops,
         sig,
         &witness,
+        kind,
         prover_rng,
     )
     .map_err(HarnessError::Refused)?;
     Ok((receipt, action, witness))
 }
 
-/// A full honest loopback run: refund `amount` to the dispute's customer.
+/// A full honest loopback run: refund the dispute's charge to its customer.
 pub fn honest_receipt(
     seed: u8,
     call_id: [u8; 16],
-    amount: u64,
 ) -> Result<(Receipt, PublicAction, TranscriptSigner, CallTreeWitness, World), HarnessError> {
     let pins = trusted_pins();
     let desc = CallTreeDescriptors::load(&pins).expect("pinned descriptors load");
@@ -322,8 +290,7 @@ pub fn honest_receipt(
     let mut signer = TranscriptSigner::new([seed; 32]);
     let mut prover_rng = XofRng::from_seed([seed.wrapping_add(128); 32]);
     let fetched = record_fetch(&mut signer, &desc, &pins, world.api.addr, world.policy.addr, call_id)?;
-    let template = refund_template(&call_id, &refund_body(amount, b"cus_9xQ", b""));
     let (receipt, action, witness) =
-        execute_and_prove(&mut signer, &desc, &pins, fetched, world.refunds.addr, &template, &mut prover_rng)?;
+        execute_and_prove(&mut signer, &desc, &pins, fetched, world.refunds.addr, ActionKind::Refund, &mut prover_rng)?;
     Ok((receipt, action, signer, witness, world))
 }

@@ -5,11 +5,20 @@
 //! This module performs **zero** region or circuit authoring in Rust (`OPEN_MOVES = 0` in Law #1):
 //! every operation classification, soft-float lowering, `Gamma`/`Theta` construction, `WRegion`
 //! emission, and `Weld.Region` emission runs inside the native Lean `dsigc` compiler.
+//!
+//! A lowering is keyed by the digest of the compiled program ([`program_digest`]) and the
+//! definition's name, so its result can be pinned (`dsig_hypergraph::dsigc::export_pins`): a
+//! process holding a bundle with that key lowers the kernel without a `dsigc` binary, and
+//! `examples/pin_kernels.rs` writes the bundle `dsig-hypergraph` ships. Evaluation through
+//! `dsigc` ([`eval_words`], [`eval_wregion`]) is not pinned; a lowered [`Region`] evaluates in
+//! Rust (`Region::eval`).
 
 use dsig_field::dcbor::{Cbor, decode as decode_cbor};
+use dsig_field::keccak::turboshake256;
 use dsig_hypergraph::dsigc::{
     CMD_EVAL_CATENA, CMD_EVAL_WREGION, CMD_LOAD_CATENA_PROG, CMD_LOWER_CATENA_REGION,
-    CMD_LOWER_CATENA_WREGION, CborBuf, DsigcError, call_uncached, call_uncached_with_gen,
+    CMD_LOWER_CATENA_WREGION, CborBuf, DsigcError, call_keyed, call_uncached,
+    call_uncached_with_gen,
     current_generation,
 };
 use dsig_hypergraph::pancake_catena_weld::{Region, region_of_lean_term};
@@ -152,6 +161,44 @@ fn map_dsigc_err(e: DsigcError) -> CatenaError {
     }
 }
 
+/// The pinned digest of a compiled program: `TurboSHAKE256(encode_program(prog), 0x21, 32)`,
+/// over every runtime graph upstream produced and the entry points it lowered. Two programs with
+/// the same digest hand the Lean lowering the same bytes.
+pub fn program_digest(prog: &CatenaProgram) -> Result<[u8; 32], CatenaError> {
+    let mut out = [0u8; 32];
+    turboshake256(&encode_program(prog)?, 0x21, &mut out);
+    Ok(out)
+}
+
+/// The start of a lowering's key in the pin bundle (`dsig_hypergraph::dsigc::call_keyed`): the
+/// first two items of a three-item array, `program digest` and `definition`. The wire request
+/// names a per-process handle instead, so it cannot be the key.
+fn pin_key(prog: &CatenaProgram, def: &str) -> Result<CborBuf, CatenaError> {
+    let mut key = CborBuf::with_capacity(def.len() + 48);
+    key.array_head(3);
+    key.bytes(&program_digest(prog)?);
+    key.text(def);
+    Ok(key)
+}
+
+/// The pin-bundle key of [`catena_to_region`]`(prog, def)`.
+pub fn region_pin_key(prog: &CatenaProgram, def: &str) -> Result<Vec<u8>, CatenaError> {
+    let mut key = pin_key(prog, def)?;
+    key.uint(0);
+    Ok(key.into_bytes())
+}
+
+/// An error of this crate as the compiler-error text [`map_dsigc_err`] reads back.
+fn compiler_text(e: &CatenaError) -> String {
+    match e {
+        CatenaError::Definition(m) => format!("DEF|{m}"),
+        CatenaError::Trap(m) => format!("TRAP|{m}"),
+        CatenaError::Graph(m) => format!("GRAPH|{m}"),
+        CatenaError::Unsupported { op, reason } => format!("UNSUPPORTED|{op}|{reason}"),
+        other => format!("GRAPH|{other}"),
+    }
+}
+
 fn ensure_loaded_handle(prog: &CatenaProgram) -> Result<u64, CatenaError> {
     let cur_gen = current_generation();
     if let Some((generation, handle)) = prog.cached_dsigc_handle() {
@@ -181,13 +228,18 @@ pub fn catena_to_wregion(
     def: &str,
     allow_ram_deref: bool,
 ) -> Result<WRegionArtifact, CatenaError> {
-    let handle = ensure_loaded_handle(prog)?;
-    let mut buf = CborBuf::with_capacity(def.len() + 24);
-    buf.array_head(3);
-    buf.uint(handle);
-    buf.text(def);
-    buf.uint(u64::from(allow_ram_deref));
-    let resp = call_uncached(CMD_LOWER_CATENA_WREGION, &buf.into_bytes()).map_err(map_dsigc_err)?;
+    let mut key = pin_key(prog, def)?;
+    key.uint(u64::from(allow_ram_deref));
+    let resp = call_keyed(CMD_LOWER_CATENA_WREGION, &key.into_bytes(), || {
+        let handle = ensure_loaded_handle(prog).map_err(|e| DsigcError::Compiler(compiler_text(&e)))?;
+        let mut buf = CborBuf::with_capacity(def.len() + 24);
+        buf.array_head(3);
+        buf.uint(handle);
+        buf.text(def);
+        buf.uint(u64::from(allow_ram_deref));
+        call_uncached(CMD_LOWER_CATENA_WREGION, &buf.into_bytes())
+    })
+    .map_err(map_dsigc_err)?;
     let Cbor::Array(items) = decode_cbor(&resp)
         .ok_or_else(|| CatenaError::Graph("dsigc lower-catena-wregion returned invalid dCBOR".into()))?
     else {
@@ -267,12 +319,15 @@ pub fn eval_wregion(
 /// (`Dsig.Compiler.CatenaLower.lowerCatenaProgToWeldRegion` = `lowerCatenaProgToWRegion` +
 /// `wregionToWeldRegion`).
 pub fn catena_to_region(prog: &CatenaProgram, def: &str) -> Result<Region, CatenaError> {
-    let handle = ensure_loaded_handle(prog)?;
-    let mut buf = CborBuf::with_capacity(def.len() + 16);
-    buf.array_head(2);
-    buf.uint(handle);
-    buf.text(def);
-    let resp = call_uncached(CMD_LOWER_CATENA_REGION, &buf.into_bytes()).map_err(map_dsigc_err)?;
+    let resp = call_keyed(CMD_LOWER_CATENA_REGION, &region_pin_key(prog, def)?, || {
+        let handle = ensure_loaded_handle(prog).map_err(|e| DsigcError::Compiler(compiler_text(&e)))?;
+        let mut buf = CborBuf::with_capacity(def.len() + 16);
+        buf.array_head(2);
+        buf.uint(handle);
+        buf.text(def);
+        call_uncached(CMD_LOWER_CATENA_REGION, &buf.into_bytes())
+    })
+    .map_err(map_dsigc_err)?;
     let Cbor::Text(term_bytes) = decode_cbor(&resp)
         .ok_or_else(|| CatenaError::Graph("dsigc lower-catena-region returned invalid dCBOR".into()))?
     else {

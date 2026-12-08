@@ -6,8 +6,9 @@
 //! evaluated to its least fixpoint, lowest first, so negation reads a completed relation.
 //!
 //! [`authorization_program`] is evaluated over public facts only: the clear Hop-1 fields, the
-//! Hop-2 manifest values and the public action. The one premise about private bytes,
-//! `no_secret_window`, is asserted by the verifier only after the Hop-3 `exfil` proof verifies.
+//! Hop-2 manifest values and the public action. The one premise about the outbound bytes,
+//! `synthesized`, is asserted only when the signed Hop-3 request equals the request
+//! [`crate::synth::synthesize`] computes from those same facts, byte for byte.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -223,8 +224,8 @@ fn pos(pred: &'static str, args: Vec<Term>) -> Literal {
 /// The authorization program. EDB predicates:
 /// `resp_text(key, text)`, `resp_uint(key, n)` (clear top-level Hop-1 fields),
 /// `policy_cap(n)`, `policy_kind(kind)` (Hop 2), `action(kind, amount, recipient, charge)`,
-/// `outbound(call)` and `no_secret_window(call)` (Hop 3; the latter only once the `exfil` proof
-/// verified).
+/// `outbound(call)` and `synthesized(call)` (Hop 3; the latter only when the signed request is
+/// the canonical one).
 pub fn authorization_program() -> Program {
     let action = || pos("action", vec![v("K"), v("N"), v("R"), v("C")]);
     let rules = vec![
@@ -243,7 +244,6 @@ pub fn authorization_program() -> Program {
             head: atom("within_charge", vec![v("N")]),
             body: vec![action(), pos("charge_amount", vec![v("A")]), Literal::Le(v("N"), v("A"))],
         },
-        Rule { head: atom("leaks", vec![v("X")]), body: vec![pos("outbound", vec![v("X")]), Literal::Neg(atom("no_secret_window", vec![v("X")]))] },
         Rule {
             head: atom("authorized", vec![v("K"), v("N"), v("R"), v("C")]),
             body: vec![
@@ -255,7 +255,7 @@ pub fn authorization_program() -> Program {
                 pos("charge_id", vec![v("C")]),
                 pos("dispute_open", vec![]),
                 pos("outbound", vec![v("X")]),
-                Literal::Neg(atom("leaks", vec![v("X")])),
+                pos("synthesized", vec![v("X")]),
             ],
         },
     ];
@@ -264,9 +264,8 @@ pub fn authorization_program() -> Program {
 
 /// The premises of `authorized` that fail for an action, by name (for refusal messages).
 pub fn missing_premises(facts: &Facts) -> Vec<&'static str> {
-    ["within_cap", "within_charge", "customer", "charge_id", "dispute_open", "policy_kind", "action", "outbound"]
+    ["within_cap", "within_charge", "customer", "charge_id", "dispute_open", "policy_kind", "action", "outbound", "synthesized"]
         .into_iter()
         .filter(|p| facts.get(p).is_none_or(|s| s.is_empty()))
-        .chain(facts.get("leaks").is_some_and(|s| !s.is_empty()).then_some("not leaks"))
         .collect()
 }

@@ -5,38 +5,43 @@
 //!   public segments with 32-byte salts and private segments (credentials and redacted JSON spans)
 //!   with hiding width-16 `Poseidon2` [`crate::commit::WordCommitment`]s, and signs the transcript
 //!   header (`call_id`, `signer_pk`, `pins`, `policy_manifest`, and the three hop Merkle roots).
-//!   It never needs to run a ZK prover, and the signature does not cover the proofs.
+//!   It never needs to run a ZK prover, and the signature does not cover the proof.
+//! * [`prepare_calltree`] is the pre-send gate: from the signed Hop-1 and Hop-2 transcripts and a
+//!   requested [`ActionKind`] it checks Hop 2 deterministically, computes the outbound request
+//!   with [`crate::synth::synthesize`] and evaluates the Datalog authorization program. The
+//!   request to send is its output; no request bytes are an input.
 //! * [`prove_calltree_receipt`] is the receipt prover: given a signed transcript and its
-//!   [`CallTreeWitness`] openings, it checks Hop 2 deterministically (zero ZK proof) and emits
-//!   two HVZK proofs — Hop 1 (`zkstripe_json`) and Hop 3 (`zkstripe_exfil`) — each proving
-//!   in-circuit that its committed private bytes hash to the exact signed `WordCommitment`s.
+//!   [`CallTreeWitness`] openings, it requires the signed Hop-3 request to be the synthesized one
+//!   and emits one HVZK proof, Hop 1 (`zkstripe_json`), proving in-circuit that the committed
+//!   redacted bytes hash to the exact signed `WordCommitment`s.
 //! * [`verify_zkstripe_calltree_receipt`] is the stranger's verifier: it checks the XMSS header
-//!   signature, verifies the two HVZK proofs against the signed commitments and Fiat–Shamir
-//!   transcripts, checks Hop 2 deterministically via canonical dCBOR + digest + `zkPolicyAut`,
-//!   and evaluates the Datalog authorization program.
+//!   signature, verifies the Hop-1 proof against the signed commitments and its Fiat–Shamir
+//!   transcript, checks Hop 2 deterministically via canonical dCBOR + digest + `zkPolicyAut`,
+//!   recomputes the Hop-3 request and compares it byte for byte with the signed one, and
+//!   evaluates the Datalog authorization program.
 
 use dsig_agg::xmss::{self, XMSS_LEAVES, XmssKey, XmssPublicKey, XmssSignature};
 use dsig_field::Transcript;
-use dsig_field::keccak::{Digest, turboshake256};
+use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
 use dsig_field::dcbor::Cbor;
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
+use dsig_piop::{PiopDescriptor, PublicInputs, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 use crate::ZKSTRIPE_DOMAIN;
 use crate::commit::{CommitSpan, WordSalt, segment_commit};
 use crate::datalog::{Facts, Value, authorization_program, missing_premises};
 use crate::descriptors::{CallTreeDescriptors, TrustedPins};
-use crate::exfil::{self, ExfilRun, Hop3Error, SecretSpec};
 use crate::json::{self, DeltaRows, FieldValue, Hop1Error, JsonRun, RedactedView};
 use crate::policy::{self, ActionKind, Hop2Error, Manifest, PolicyRun};
 use crate::receipt::{
     CREDENTIAL_SLOT, HopTranscript, MAX_RECEIPT_BYTES, Receipt, Role, Segment, transcript_header_message,
 };
+use crate::synth::{self, Declassified, Outbound, SynthError};
 
 pub const HOP_JSON: u8 = 0;
 pub const HOP_POLICY: u8 = 1;
 pub const HOP_ACTION: u8 = 2;
-const AUTH_PREFIX: &[u8] = b"Authorization: Bearer ";
+pub(crate) const AUTH_PREFIX: &[u8] = b"Authorization: Bearer ";
 
 /// The outbound action a verifier expects the receipt to authorize.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,7 +123,7 @@ impl TranscriptSigner {
     pub fn sign_transcript(
         &mut self,
         call_id: &[u8; 16],
-        pins: &[[u8; 32]; 3],
+        pins: &[[u8; 32]; 2],
         policy_manifest: &[u8; 32],
         hops: &[HopTranscript; 3],
     ) -> Result<XmssSignature, SignerError> {
@@ -149,13 +154,11 @@ pub struct PrivateOpening {
     pub salt: WordSalt,
 }
 
-/// Private openings matching the private segments of a 3-hop transcript:
-/// Hop-1 bearer credential, Hop-1 redacted response spans in order, and Hop-3 bearer credential.
+/// The private openings the receipt prover needs: the Hop-1 redacted response spans, in order.
+/// The credential segments are never opened; no proof is about them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallTreeWitness {
-    pub cred1: PrivateOpening,
     pub redacted: Vec<PrivateOpening>,
-    pub cred3: PrivateOpening,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,9 +178,10 @@ pub enum ReceiptError {
     WitnessMismatch { what: &'static str },
     Hop1(Hop1Error),
     Hop2(Hop2Error),
-    Hop3(Hop3Error),
+    /// The Hop-1 record has no canonical outbound request.
+    Hop3(SynthError),
     Proof { hop: u8, err: ZkVerifyError },
-    /// The receipt's outbound request is not the caller's action.
+    /// The request synthesized from the receipt does not perform the caller's action.
     ActionMismatch,
     /// `authorized` is not derived; the premises that failed.
     NotAuthorized(Vec<&'static str>),
@@ -190,11 +194,10 @@ pub struct VerifiedCallTree {
     pub action: PublicAction,
     pub charge_amount: u64,
     pub manifest: Manifest,
-    /// Number of redacted response spans and of guarded credential/PII bytes.
+    /// Number of redacted response spans.
     pub redacted_spans: usize,
-    pub guarded_bytes: usize,
-    /// Serialized byte lengths of `[hop1_json_proof, hop3_exfil_proof]` (Hop 2 has no ZK proof).
-    pub proof_bytes: [usize; 2],
+    /// Serialized byte length of the Hop-1 proof, the only proof in the receipt.
+    pub proof_bytes: usize,
 }
 
 pub fn hex(bytes: &[u8]) -> Vec<u8> {
@@ -202,27 +205,24 @@ pub fn hex(bytes: &[u8]) -> Vec<u8> {
     bytes.iter().flat_map(|b| [D[(b >> 4) as usize], D[(b & 15) as usize]]).collect()
 }
 
-/// The Fiat–Shamir transcript of the proof of hop `hop`.
-pub fn proof_transcript(call_id: &[u8; 16], pk: &XmssPublicKey, hop: u8, root: &Digest) -> Transcript {
+/// The Fiat–Shamir transcript of the Hop-1 proof, bound to the call, the signer and the signed
+/// Hop-1 root.
+pub fn hop1_transcript(call_id: &[u8; 16], pk: &XmssPublicKey, hop1: &HopTranscript) -> Transcript {
     let mut t = Transcript::new(b"dsig-zkstripe/v2");
     t.absorb(b"call-id", call_id);
     t.absorb(b"signer", &pk.to_bytes());
-    t.absorb(b"hop", &[hop]);
-    t.absorb_digest(b"root", root);
+    t.absorb(b"hop", &[HOP_JSON]);
+    t.absorb_digest(b"root", &hop1.root(HOP_JSON));
     t
 }
 
-/// The root a hop's proof is bound to (`request_root` for Hop 3 so the proof can precede sending).
-pub fn statement_root(hops: &[HopTranscript; 3], hop: u8) -> Digest {
-    if hop == HOP_ACTION { hops[2].request_root(hop) } else { hops[hop as usize].root(hop) }
-}
-
 /// A credential-bearing request: `public prefix | private credential | public suffix`, the prefix
-/// ending in `Authorization: Bearer ` and the suffix starting a new header line.
-fn credential_request(hop: &HopTranscript, h: u8) -> Result<(Vec<u8>, SecretSpec, Vec<u8>), ReceiptError> {
+/// ending in `Authorization: Bearer ` and the suffix starting a new header line. Returns the
+/// prefix and the suffix.
+fn credential_request(hop: &HopTranscript, h: u8) -> Result<(Vec<u8>, Vec<u8>), ReceiptError> {
     let req: Vec<&Segment> = hop.by_role(Role::Request).collect();
     let shape = |what| ReceiptError::Shape { hop: h, what };
-    let [Segment::Public { bytes: pre, .. }, Segment::Private { len, commitment, .. }, Segment::Public { bytes: suf, .. }] =
+    let [Segment::Public { bytes: pre, .. }, Segment::Private { len, .. }, Segment::Public { bytes: suf, .. }] =
         req.as_slice()
     else {
         return Err(shape("request is not prefix | credential | suffix"));
@@ -230,10 +230,10 @@ fn credential_request(hop: &HopTranscript, h: u8) -> Result<(Vec<u8>, SecretSpec
     if !pre.ends_with(AUTH_PREFIX) || !suf.starts_with(b"\r\n") || *len == 0 {
         return Err(shape("credential outside the Authorization header"));
     }
-    Ok((pre.clone(), SecretSpec { len: *len, commitment: *commitment }, suf.clone()))
+    Ok((pre.clone(), suf.clone()))
 }
 
-/// Everything public a receipt states, derived from its signed segments.
+/// Everything public Hops 1 and 2 of a receipt state, derived from their signed segments.
 #[derive(Clone, Debug)]
 pub struct Statement {
     /// Hop 1 response body as the stranger sees it.
@@ -242,28 +242,22 @@ pub struct Statement {
     pub redacted: Vec<CommitSpan>,
     pub manifest_bytes: Vec<u8>,
     pub manifest: Cbor,
-    /// Hop 3 request with the credential slot: the bytes the agent authored.
-    pub template: Vec<u8>,
-    /// Guarded secrets: Hop-1 credential, Hop-3 credential, and Hop-1 redacted spans (each with
-    /// its signed `Poseidon2` commitment).
-    pub secrets: Vec<SecretSpec>,
-    pub action: PublicAction,
 }
 
 impl Statement {
-    pub fn of(hops: &[HopTranscript; 3], call_id: &[u8; 16], delta: &DeltaRows) -> Result<Self, ReceiptError> {
+    pub fn of(hop1: &HopTranscript, hop2: &HopTranscript, call_id: &[u8; 16]) -> Result<Self, ReceiptError> {
         // Private spans occupy few wire bytes but expand in the redacted body and circuit.
         let mut remaining = MAX_RECEIPT_BYTES;
-        for (h, hop) in hops.iter().enumerate() {
+        for (h, hop) in [hop1, hop2].into_iter().enumerate() {
             for segment in &hop.segments {
                 remaining = remaining.checked_sub(segment.len()).ok_or(ReceiptError::Shape {
                     hop: h as u8, what: "expanded transcript exceeds receipt limit",
                 })?;
             }
         }
-        // Every request names this call.
+        // Both fetches name this call.
         let call_header = [b"\r\nX-Call-Id: ".as_slice(), &hex(call_id), b"\r\n"].concat();
-        for (h, hop) in hops.iter().enumerate() {
+        for (h, hop) in [hop1, hop2].into_iter().enumerate() {
             let req: Vec<u8> = hop
                 .by_role(Role::Request)
                 .flat_map(|s| match s {
@@ -276,14 +270,14 @@ impl Statement {
             }
         }
         // Hop 1: credential request, public head, body of public and private pieces.
-        let (_, cred1, _) = credential_request(&hops[0], HOP_JSON)?;
-        let head1 = hops[0].public_bytes(Role::Head).ok_or(ReceiptError::Shape { hop: HOP_JSON, what: "private head" })?;
+        credential_request(hop1, HOP_JSON)?;
+        let head1 = hop1.public_bytes(Role::Head).ok_or(ReceiptError::Shape { hop: HOP_JSON, what: "private head" })?;
         if !head1.starts_with(b"HTTP/1.1 200 ") {
             return Err(ReceiptError::Shape { hop: HOP_JSON, what: "status" });
         }
         let mut body = Vec::new();
         let mut redacted = Vec::new();
-        for s in hops[0].by_role(Role::Body) {
+        for s in hop1.by_role(Role::Body) {
             match s {
                 Segment::Public { bytes, .. } => body.extend(bytes.iter().map(|&b| Some(b))),
                 Segment::Private { len, commitment, .. } => {
@@ -298,62 +292,50 @@ impl Statement {
         }
         let view = RedactedView { bytes: body };
         // Hop 2: 100%-public; the body is the canonical dCBOR manifest.
-        if hops[1].segments.iter().any(|s| matches!(s, Segment::Private { .. })) {
+        if hop2.segments.iter().any(|s| matches!(s, Segment::Private { .. })) {
             return Err(ReceiptError::Shape { hop: HOP_POLICY, what: "private segment" });
         }
-        let manifest_bytes = hops[1].public_bytes(Role::Body).unwrap_or_default();
+        let manifest_bytes = hop2.public_bytes(Role::Body).unwrap_or_default();
         let manifest = policy::decode_manifest(&manifest_bytes).map_err(ReceiptError::Hop2)?;
-        // Hop 3: credential request; the template is the request with the slot in place.
-        let (pre, cred3, suf) = credential_request(&hops[2], HOP_ACTION)?;
-        let template = [pre.as_slice(), CREDENTIAL_SLOT, suf.as_slice()].concat();
-        if template.windows(CREDENTIAL_SLOT.len()).filter(|w| *w == CREDENTIAL_SLOT).count() != 1 {
-            return Err(ReceiptError::Shape { hop: HOP_ACTION, what: "credential slot count" });
-        }
-        let action = parse_action(&template, call_id, delta)?;
-        let mut secrets = Vec::with_capacity(2 + redacted.len());
-        secrets.push(cred1);
-        secrets.push(cred3);
-        for sp in &redacted {
-            secrets.push(SecretSpec { len: sp.len, commitment: sp.commitment });
-        }
-        Ok(Self { view, redacted, manifest_bytes, manifest, template, secrets, action })
+        Ok(Self { view, redacted, manifest_bytes, manifest })
     }
 }
 
-/// The action an outbound template performs: `POST /v1/refunds` or `POST /v1/webhooks` with the
-/// call id header and a flat JSON body `{"charge": .., "amount": .., "customer": ..}`.
-pub fn parse_action(template: &[u8], call_id: &[u8; 16], delta: &DeltaRows) -> Result<PublicAction, ReceiptError> {
-    let shape = |what| ReceiptError::Shape { hop: HOP_ACTION, what };
-    let kind = if template.starts_with(b"POST /v1/refunds HTTP/1.1\r\n") {
-        ActionKind::Refund
-    } else if template.starts_with(b"POST /v1/webhooks HTTP/1.1\r\n") {
-        ActionKind::Webhook
-    } else {
-        return Err(shape("request line"));
-    };
-    let msg = crate::net::HttpMessage::parse(template).map_err(|_| shape("http"))?;
-    if msg.header(b"x-call-id") != Some(hex(call_id).as_slice()) {
-        return Err(shape("call id header"));
+/// The signed Hop-3 request with [`CREDENTIAL_SLOT`] standing in for its private credential
+/// segment: `prefix ‖ {{cap}} ‖ suffix`.
+pub fn outbound_template(hop3: &HopTranscript) -> Result<Vec<u8>, ReceiptError> {
+    let (pre, suf) = credential_request(hop3, HOP_ACTION)?;
+    Ok([pre.as_slice(), CREDENTIAL_SLOT, suf.as_slice()].concat())
+}
+
+/// Hop 2, deterministically: the digest pin, the Lean policy automaton, and the manifest values.
+fn checked_manifest(desc: &CallTreeDescriptors, pins: &TrustedPins, st: &Statement) -> Result<Manifest, ReceiptError> {
+    if policy::manifest_digest(&st.manifest_bytes) != pins.policy_manifest {
+        return Err(ReceiptError::PolicyDigest);
     }
-    let view = RedactedView::new(&msg.body, &vec![false; msg.body.len()]);
-    let fields = json::top_level_fields(delta, &view).map_err(ReceiptError::Hop1)?;
-    let get = |k: &[u8]| fields.iter().find(|f| f.key == k).map(|f| &f.value);
-    match (get(b"charge"), get(b"amount"), get(b"customer")) {
-        (Some(FieldValue::Text(charge)), Some(FieldValue::Uint(amount)), Some(FieldValue::Text(recipient))) => {
-            Ok(PublicAction { kind, amount: *amount, recipient: recipient.clone(), charge: charge.clone() })
-        }
-        _ => Err(shape("action body")),
-    }
+    PolicyRun::honest(&desc.policy, policy::linearize(&st.manifest)).map_err(ReceiptError::Hop2)?;
+    policy::read_manifest(&st.manifest).map_err(ReceiptError::Hop2)
+}
+
+/// The one outbound request of `kind` this record, manifest and call have.
+fn canonical_outbound(
+    kind: ActionKind,
+    fields: &[json::Field],
+    manifest: &Manifest,
+    call_id: &[u8; 16],
+) -> Result<Outbound, ReceiptError> {
+    let declassified = Declassified::of(fields).map_err(ReceiptError::Hop3)?;
+    synth::synthesize(kind, &declassified, manifest, call_id).map_err(ReceiptError::Hop3)
 }
 
 /// The EDB of the authorization program and its evaluation; `Ok` iff `authorized` holds for
-/// the action.
+/// the action. `synthesized` is whether the Hop-3 request is byte-for-byte the canonical one.
 pub fn authorize(
     fields: &[json::Field],
     manifest: &Manifest,
     action: &PublicAction,
     call_id: &[u8; 16],
-    no_secret_window: bool,
+    synthesized: bool,
 ) -> Result<(), ReceiptError> {
     let mut edb = Facts::new();
     let mut add = |p: &'static str, t: Vec<Value>| {
@@ -378,8 +360,8 @@ pub fn authorize(
     ];
     add("action", a.clone());
     add("outbound", vec![Value::Text(hex(call_id))]);
-    if no_secret_window {
-        add("no_secret_window", vec![Value::Text(hex(call_id))]);
+    if synthesized {
+        add("synthesized", vec![Value::Text(hex(call_id))]);
     }
     let model = authorization_program().evaluate(edb);
     if model.get("authorized").is_some_and(|s| s.contains(&a)) {
@@ -387,49 +369,45 @@ pub fn authorize(
     } else {
         let mut missing = missing_premises(&model);
         if missing.is_empty() {
-            missing.push("customer = recipient and charge id agree");
+            missing.push("action kind is allowed; recipient and charge match the record");
         }
         Err(ReceiptError::NotAuthorized(missing))
     }
 }
 
-/// Prepared circuit runs and parsed action before generating HVZK proofs (or before sending Hop 3).
+/// The Hop-1 circuit run and the request to send as Hop 3.
 pub struct PreparedCallTree {
     pub json_run: JsonRun,
-    pub exfil_run: ExfilRun,
-    pub action: PublicAction,
+    pub outbound: Outbound,
 }
 
-/// Validate the statement, openings, Hop-1 JSON run, Hop-2 deterministic policy automaton, Hop-3
-/// no-exfiltration run, and Datalog authorization program.
+/// The pre-send gate. Validates the Hop-1 and Hop-2 statement, the openings, the Hop-1 JSON run
+/// and the Hop-2 policy automaton, synthesizes the outbound request of `kind`, and evaluates the
+/// Datalog authorization program for it.
 pub fn prepare_calltree(
     desc: &CallTreeDescriptors,
     pins: &TrustedPins,
     call_id: &[u8; 16],
-    hops: &[HopTranscript; 3],
+    hop1: &HopTranscript,
+    hop2: &HopTranscript,
     witness: &CallTreeWitness,
+    kind: ActionKind,
 ) -> Result<PreparedCallTree, ReceiptError> {
     let delta = DeltaRows::of(&desc.json);
-    let st = Statement::of(hops, call_id, &delta)?;
+    let st = Statement::of(hop1, hop2, call_id)?;
     if witness.redacted.len() != st.redacted.len() {
         return Err(ReceiptError::WitnessMismatch { what: "redacted span count" });
     }
-    let check_opening = |spec: SecretSpec, op: &PrivateOpening, what: &'static str| -> Result<(), ReceiptError> {
-        if op.bytes.len() != spec.len || segment_commit(&op.bytes, &op.salt) != spec.commitment {
-            return Err(ReceiptError::WitnessMismatch { what });
-        }
-        Ok(())
-    };
-    check_opening(st.secrets[0], &witness.cred1, "hop1 credential")?;
-    check_opening(st.secrets[1], &witness.cred3, "hop3 credential")?;
     for (sp, op) in st.redacted.iter().zip(&witness.redacted) {
-        check_opening(SecretSpec { len: sp.len, commitment: sp.commitment }, op, "hop1 redacted span")?;
+        if op.bytes.len() != sp.len || segment_commit(&op.bytes, &op.salt) != sp.commitment {
+            return Err(ReceiptError::WitnessMismatch { what: "hop1 redacted span" });
+        }
     }
 
     // Reconstruct the full Hop-1 body from public bytes + private openings.
     let mut full_body = Vec::with_capacity(st.view.len());
     let mut red_iter = witness.redacted.iter();
-    for seg in hops[0].by_role(Role::Body) {
+    for seg in hop1.by_role(Role::Body) {
         match seg {
             Segment::Public { bytes, .. } => full_body.extend_from_slice(bytes),
             Segment::Private { .. } => full_body.extend_from_slice(&red_iter.next().expect("checked len").bytes),
@@ -440,49 +418,25 @@ pub fn prepare_calltree(
     let json_run = JsonRun::honest(&delta, &full_body, &spans, &red_salts).map_err(ReceiptError::Hop1)?;
     let fields = json::top_level_fields(&delta, &st.view).map_err(ReceiptError::Hop1)?;
 
-    // Hop 2: deterministic canonical dCBOR + digest pin + Lean policy automaton.
-    if policy::manifest_digest(&st.manifest_bytes) != pins.policy_manifest {
-        return Err(ReceiptError::PolicyDigest);
-    }
-    PolicyRun::honest(&desc.policy, policy::linearize(&st.manifest)).map_err(ReceiptError::Hop2)?;
-    let manifest = policy::read_manifest(&st.manifest).map_err(ReceiptError::Hop2)?;
+    let manifest = checked_manifest(desc, pins, &st)?;
 
-    // Hop 3: no-exfiltration run bound to all guarded secrets (cred1, cred3, redacted spans).
-    let mut secret_slices: Vec<&[u8]> = Vec::with_capacity(2 + witness.redacted.len());
-    let mut secret_salts: Vec<WordSalt> = Vec::with_capacity(2 + witness.redacted.len());
-    secret_slices.push(&witness.cred1.bytes);
-    secret_salts.push(witness.cred1.salt);
-    secret_slices.push(&witness.cred3.bytes);
-    secret_salts.push(witness.cred3.salt);
-    for op in &witness.redacted {
-        secret_slices.push(&op.bytes);
-        secret_salts.push(op.salt);
-    }
-    let exfil_run = ExfilRun::honest(&st.template, &secret_slices, &secret_salts).map_err(ReceiptError::Hop3)?;
-    authorize(&fields, &manifest, &st.action, call_id, true)?;
-    Ok(PreparedCallTree { json_run, exfil_run, action: st.action })
-}
-
-fn prove(w: &Witness, t: &mut Transcript, rng: &mut XofRng) -> Vec<u8> {
-    let (proof, keccak) = prove_zk(w, rng, t).expect("complete witness");
-    debug_assert!(keccak.is_empty());
-    proof.to_bytes()
+    // Hop 3 is the synthesis itself, so `synthesized` holds by construction.
+    let outbound = canonical_outbound(kind, &fields, &manifest, call_id)?;
+    authorize(&fields, &manifest, &outbound.action, call_id, true)?;
+    Ok(PreparedCallTree { json_run, outbound })
 }
 
 /// Hop-1 proof for a (possibly forged) run.
 pub fn prove_json(desc: &PiopDescriptor, run: &JsonRun, t: &mut Transcript, rng: &mut XofRng) -> Result<Vec<u8>, ReceiptError> {
     let w = run.witness(desc).map_err(|e| ReceiptError::Hop1(Hop1Error::Witness(e)))?;
-    Ok(prove(&w, t, rng))
+    let (proof, keccak) = prove_zk(&w, rng, t).expect("complete witness");
+    debug_assert!(keccak.is_empty());
+    Ok(proof.to_bytes())
 }
 
-/// Hop-3 proof for a (possibly forged) run.
-pub fn prove_exfil(desc: &PiopDescriptor, run: &ExfilRun, t: &mut Transcript, rng: &mut XofRng) -> Result<Vec<u8>, ReceiptError> {
-    let w = run.witness(desc).map_err(ReceiptError::Hop3)?;
-    Ok(prove(&w, t, rng))
-}
-
-/// Build the 2-proof call-tree [`Receipt`] (`[json_proof, exfil_proof]`; zero Hop-2 ZK proof)
-/// from a signed 3-hop transcript and its [`CallTreeWitness`].
+/// Build the call-tree [`Receipt`] (one Hop-1 proof; Hops 2 and 3 carry no proof) from a signed
+/// 3-hop transcript and its [`CallTreeWitness`]. Refuses a transcript whose Hop-3 request is not
+/// the synthesized request of `kind`.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_calltree_receipt(
     desc: &CallTreeDescriptors,
@@ -492,31 +446,31 @@ pub fn prove_calltree_receipt(
     hops: [HopTranscript; 3],
     signature: XmssSignature,
     witness: &CallTreeWitness,
+    kind: ActionKind,
     rng: &mut XofRng,
 ) -> Result<(Receipt, PublicAction), ReceiptError> {
-    let prepared = prepare_calltree(desc, pins, &call_id, &hops, witness)?;
-    let mut t_json = proof_transcript(&call_id, &signer_pk, HOP_JSON, &statement_root(&hops, HOP_JSON));
-    let mut t_exfil = proof_transcript(&call_id, &signer_pk, HOP_ACTION, &statement_root(&hops, HOP_ACTION));
-    let proofs = [
-        prove_json(&desc.json, &prepared.json_run, &mut t_json, rng)?,
-        prove_exfil(&desc.exfil, &prepared.exfil_run, &mut t_exfil, rng)?,
-    ];
+    let prepared = prepare_calltree(desc, pins, &call_id, &hops[0], &hops[1], witness, kind)?;
+    if outbound_template(&hops[2])? != prepared.outbound.template() {
+        return Err(ReceiptError::NotAuthorized(vec!["synthesized"]));
+    }
+    let mut t = hop1_transcript(&call_id, &signer_pk, &hops[0]);
+    let proof = prove_json(&desc.json, &prepared.json_run, &mut t, rng)?;
     let receipt = Receipt {
         call_id,
         signer_pk,
-        pins: [pins.json, pins.policy, pins.exfil],
+        pins: [pins.json, pins.policy],
         policy_manifest: pins.policy_manifest,
         hops,
-        proofs,
+        proof,
         signature,
     };
-    Ok((receipt, prepared.action))
+    Ok((receipt, prepared.outbound.action))
 }
 
-fn check_proof(public: &PublicInputs, bytes: &[u8], mut t: Transcript, hop: u8) -> Result<(), ReceiptError> {
-    let err = |err| ReceiptError::Proof { hop, err };
+fn check_proof(public: &PublicInputs, bytes: &[u8], mut t: Transcript) -> Result<(), ReceiptError> {
+    let err = |err| ReceiptError::Proof { hop: HOP_JSON, err };
     let proof = ZkPiopProof::from_bytes(bytes).map_err(err)?;
-    // The descriptors declare no Keccak calls; an obligation here would be undischarged.
+    // The descriptor declares no Keccak calls; an obligation here would be undischarged.
     verify_zk_closed(public, &proof, &mut t).map_err(err)
 }
 
@@ -532,8 +486,8 @@ pub fn verify_zkstripe_calltree_receipt(
         return Err(ReceiptError::TooLarge { bytes: receipt.len() });
     }
     let r = Receipt::from_bytes(receipt).ok_or(ReceiptError::Malformed)?;
-    let trusted = [trusted_pins.json, trusted_pins.policy, trusted_pins.exfil];
-    for h in 0..3 {
+    let trusted = [trusted_pins.json, trusted_pins.policy];
+    for h in 0..2 {
         if r.pins[h] != trusted[h] {
             return Err(ReceiptError::PinMismatch { hop: h as u8 });
         }
@@ -554,8 +508,9 @@ pub fn verify_zkstripe_calltree_receipt(
 /// Every check after the XMSS transcript signature:
 /// 1. Hop 1 HVZK proof bound in-circuit to every signed redacted span's `WordCommitment` + replay.
 /// 2. Hop 2 deterministic canonical dCBOR + digest pin + Lean `zkPolicyAut` (`PolicyRun::honest`) + `read_manifest`.
-/// 3. Hop 3 HVZK proof bound in-circuit to every signed credential & redacted span's `WordCommitment`.
-/// 4. Action match + Datalog authorization program.
+/// 3. Hop 3 recomputed by [`crate::synth::synthesize`] from the Hop-1 fields, the Hop-2 manifest,
+///    the call id and the caller's action kind, and compared byte for byte with the signed request.
+/// 4. Action match + Datalog authorization program, whose `synthesized` premise is that comparison.
 pub fn verify_statement(
     desc: &CallTreeDescriptors,
     trusted_pins: &TrustedPins,
@@ -563,25 +518,20 @@ pub fn verify_statement(
     public_action: &PublicAction,
 ) -> Result<VerifiedCallTree, ReceiptError> {
     let delta = DeltaRows::of(&desc.json);
-    let st = Statement::of(&r.hops, &r.call_id, &delta)?;
-    let t = |hop| proof_transcript(&r.call_id, &r.signer_pk, hop, &statement_root(&r.hops, hop));
+    let st = Statement::of(&r.hops[0], &r.hops[1], &r.call_id)?;
+    let template = outbound_template(&r.hops[2])?;
     // Hop 1: HVZK proof bound in-circuit to signed redacted commitments, then deterministic replay.
     let pi = st.view.public_inputs(&desc.json, &st.redacted).map_err(ReceiptError::Hop1)?;
-    check_proof(&pi, &r.proofs[0], t(HOP_JSON), HOP_JSON)?;
+    check_proof(&pi, &r.proof, hop1_transcript(&r.call_id, &r.signer_pk, &r.hops[0]))?;
     let fields = json::top_level_fields(&delta, &st.view).map_err(ReceiptError::Hop1)?;
     // Hop 2: 100%-public policy manifest verified deterministically (zero ZK proof bytes).
-    if policy::manifest_digest(&st.manifest_bytes) != trusted_pins.policy_manifest {
-        return Err(ReceiptError::PolicyDigest);
-    }
-    PolicyRun::honest(&desc.policy, policy::linearize(&st.manifest)).map_err(ReceiptError::Hop2)?;
-    let manifest = policy::read_manifest(&st.manifest).map_err(ReceiptError::Hop2)?;
-    // Hop 3: HVZK no-exfiltration proof bound in-circuit to all signed secret commitments.
-    let pi = exfil::public_inputs(&desc.exfil, &st.template, &st.secrets).map_err(ReceiptError::Hop3)?;
-    check_proof(&pi, &r.proofs[1], t(HOP_ACTION), HOP_ACTION)?;
-    if st.action != *public_action {
+    let manifest = checked_manifest(desc, trusted_pins, &st)?;
+    // Hop 3: compared with the canonical request, not parsed.
+    let outbound = canonical_outbound(public_action.kind, &fields, &manifest, &r.call_id)?;
+    if outbound.action != *public_action {
         return Err(ReceiptError::ActionMismatch);
     }
-    authorize(&fields, &manifest, &st.action, &r.call_id, true)?;
+    authorize(&fields, &manifest, &outbound.action, &r.call_id, template == outbound.template())?;
     let charge_amount = fields
         .iter()
         .find_map(|f| match (&f.key[..], &f.value) {
@@ -591,12 +541,11 @@ pub fn verify_statement(
         .ok_or(ReceiptError::NotAuthorized(vec!["charge_amount"]))?;
     Ok(VerifiedCallTree {
         call_id: r.call_id,
-        action: st.action,
+        action: outbound.action,
         charge_amount,
         manifest,
         redacted_spans: st.redacted.len(),
-        guarded_bytes: st.secrets.iter().map(|s| s.len).sum(),
-        proof_bytes: [r.proofs[0].len(), r.proofs[1].len()],
+        proof_bytes: r.proof.len(),
     })
 }
 
