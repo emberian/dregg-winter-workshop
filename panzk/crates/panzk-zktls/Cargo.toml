@@ -15,3 +15,8 @@ dreggference-wire = { workspace = true }
 
 [dev-dependencies]
 qsag-cred = { workspace = true }
+
+[features]
+# Send large `ZkSlab` sumchecks and `ZK-Ligero` commitments to a Vulkan device when one is present
+# (`dsig_slab::gpu`); proofs are byte-identical to the CPU's.
+vulkan = ["dsig-slab/vulkan"]

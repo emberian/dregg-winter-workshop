@@ -9,7 +9,7 @@ use dsig_field::rng::XofRng;
 use panzk_zktls::aead::chacha20_poly1305_encrypt;
 use panzk_zktls::{
     BinZkProfile, ProxyProvenancePolicy, ProxyTranscriptAttestation, WordChaChaPolyReceipt,
-    prove_notarized_oracle_response, prove_tls_record_word_spine, proxy_key_hash, tls13_record_aad,
+    prove_notarized_oracle_response, prove_tls_record_word_spine, proxy_key_hash, request_commitment, tls13_record_aad,
     verify_notarized_oracle_response, verify_tls_record_word_spine, word_chacha_poly_stats,
 };
 use qsag_cred::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
@@ -84,6 +84,7 @@ fn bench_word_spine_record(
 
 fn bench_notarized_oracle_response(key: &[u8; 32], nonce: &[u8; 12], pt: &[u8], attested: &[u8]) {
     const SNI: &[u8] = b"price.oracle.example";
+    const REQUEST: &[u8] = b"GET /v1/price";
     const NOW: u64 = 1_765_152_000;
     let profile = BinZkProfile::Standard128;
     let aad = tls13_record_aad(pt.len()).unwrap();
@@ -93,7 +94,7 @@ fn bench_notarized_oracle_response(key: &[u8; 32], nonce: &[u8; 12], pt: &[u8], 
 
     let (proxy_pk, proxy_sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x11; 32]);
     let ts = Instant::now();
-    let attestation = ProxyTranscriptAttestation::issue(&proxy_pk, SNI, NOW, 1, nonce, &aad, &ct, &tag, |m, c| {
+    let attestation = ProxyTranscriptAttestation::issue(&proxy_pk, SNI, NOW, 1, request_commitment(REQUEST), nonce, &aad, &ct, &tag, |m, c| {
         ml_dsa_sign_deterministic(&proxy_sk, m, c)
     })
     .expect("proxy attestation");
@@ -103,6 +104,8 @@ fn bench_notarized_oracle_response(key: &[u8; 32], nonce: &[u8; 12], pt: &[u8], 
         sni_hostname: SNI.to_vec(),
         min_timestamp: NOW - 300,
         max_timestamp: NOW + 300,
+        expected_request_commitment: Some(request_commitment(REQUEST)),
+        expected_record_seq: Some(1),
     };
 
     let mut rng = XofRng::from_seed([0xC7; 32]);
@@ -124,7 +127,7 @@ fn bench_notarized_oracle_response(key: &[u8; 32], nonce: &[u8; 12], pt: &[u8], 
         prove_ms,
         verify_ms,
         receipt.receipt.to_bytes().len(),
-        attestation.proxy_public_key.len() + attestation.signature.len() + attestation.sni_hostname.len() + 16,
+        attestation.proxy_public_key.len() + attestation.signature.len() + attestation.sni_hostname.len() + 48,
         attestation.proxy_public_key.len(),
         attestation.signature.len(),
     );
