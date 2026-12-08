@@ -21,7 +21,8 @@ sha3 = "0.10"
 anyhow = "1"
 num-bigint = "0.4"
 num-rational = "0.4"
-panzk-xorand = { workspace = true }
+# Resolved by path: this crate is built standalone, not as a member of a workspace that owns it.
+panzk-xorand = { path = "../../../panzk/crates/panzk-xorand" }
 
 [features]
 # The scheme without the QAP's Booleanity points, for one negative test. Never enable it
