@@ -45,7 +45,7 @@ pub const LOADER_ID: [u8; 32] = [
     193, 36, 210, 192, 83, 122, 16, 4, 128, 0, 0,
 ];
 
-/// Default protocol treasury fee on SOL/SPL channels (`15%`). `$DREGG` channels pay `0%`.
+/// Default protocol treasury fee on SOL/SPL `DRGTAB01` claims (`15%`). `$DREGG` claims pay `0%`.
 pub const DEFAULT_TREASURY_BPS: u16 = 1_500;
 /// Default bond slash percentage (`50%`, split `50/50` between challenger bounty and treasury).
 pub const DEFAULT_SLASH_BPS: u16 = 5_000;
@@ -94,8 +94,10 @@ pub mod disc {
     pub const POOL_NULLIFIER: [u8; 8] = crate::anon_pool::POOL_NULLIFIER_DISC;
 }
 
-/// Instruction opcodes for `dreggference-program` (`0..=6`, channels `7..=16`, anon pool `17..=21`,
-/// `Ed448` identity and fraud slashing `22..=25` in [`crate::ed448_slash::ix`]).
+/// Instruction opcodes for `dreggference-program` (`0..=6`, bond-direct disputes `14..=16` in
+/// [`crate::receipt::ix`], anon pool `17..=21`, `Ed448` identity and fraud slashing `22..=25` in
+/// [`crate::ed448_slash::ix`], `DRGTAB01` escrows `26..=29` in [`crate::tab_escrow::ix`]). Opcodes
+/// `7..=13` are unassigned.
 pub mod ix {
     pub const INIT_CONFIG: u8 = 0;
     pub const REGISTER_MODEL: u8 = 1;
@@ -106,7 +108,7 @@ pub mod ix {
     pub const DISPUTE_WINNING_TILE: u8 = 6;
     pub const INIT_ANON_POOL: u8 = 17;
     pub const DEPOSIT_ANON_POOL_LEAF: u8 = 18;
-    pub const OPEN_ANON_POOL_CHANNEL: u8 = 19;
+    pub const OPEN_ANON_POOL_TAB: u8 = 19;
     pub const APPEND_POOL_ATTESTERS: u8 = 20;
     pub const ROTATE_POOL_ATTESTER: u8 = 21;
 }
@@ -131,9 +133,8 @@ pub enum DreggError {
     TileDisputeFailed = 14,
     ArithmeticOverflow = 15,
     MintMismatch = 16,
-    ChannelStateInvalid = 17,
-    ChannelWindow = 18,
-    ChannelDisputeInvalid = 19,
+    /// `OPEN_BOND_DISPUTE` receipt, model, or manifest opening is not disputable.
+    StreamDisputeInvalid = 19,
     OperatorUnbonding = 20,
     ReceiptExpiredOrSkewed = 21,
     ReceiptAlreadySlashed = 22,
@@ -236,22 +237,22 @@ pub const fn compute_reputation_weight(bond: u64, max_bond_cap: u64, epochs_clea
     (capped as u128) * (factor as u128)
 }
 
-/// Exact channel settlement split with strict conservation (`creator_royalty + worker_payout + treasury_payout == total`).
-/// Channels settling in `$DREGG` charge `0%` treasury fee (`100%` to the GPU worker net of model royalty).
-/// Channels settling in SOL or other SPL tokens charge `treasury_bps` (default `15%`, i.e., `85/15`).
+/// Exact `DRGTAB01` claim split with strict conservation (`creator_royalty + worker_payout + treasury_payout == total`).
+/// Escrows funded in `$DREGG` charge `0%` treasury fee (`100%` to the GPU worker net of model royalty).
+/// Escrows funded in SOL or other SPL tokens charge `treasury_bps` (default `15%`, i.e., `85/15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChannelSplit {
+pub struct PaymentSplit {
     pub creator_royalty: u64,
     pub worker_payout: u64,
     pub treasury_payout: u64,
 }
 
-pub fn compute_channel_split(
+pub fn compute_payment_split(
     total_amount: u64,
     is_dregg_payment: bool,
     treasury_bps: u16,
     royalty_bps: u16,
-) -> Option<ChannelSplit> {
+) -> Option<PaymentSplit> {
     if u64::from(royalty_bps) > BPS_DENOM || u64::from(treasury_bps) > BPS_DENOM {
         return None;
     }
@@ -264,7 +265,7 @@ pub fn compute_channel_split(
         ((net as u128) * (treasury_bps as u128) / (BPS_DENOM as u128)) as u64
     };
     let worker_payout = net.checked_sub(treasury_payout)?;
-    Some(ChannelSplit {
+    Some(PaymentSplit {
         creator_royalty,
         worker_payout,
         treasury_payout,
@@ -395,7 +396,7 @@ impl ProtocolConfig {
         }
     }
 
-    /// Minimum active staked `$DREGG` required to open a new channel.
+    /// Minimum active staked `$DREGG` a worker needs for a `DRGTAB01` escrow to be opened to it.
     #[inline]
     pub const fn slash_penalty_floor(&self) -> u64 {
         let p =

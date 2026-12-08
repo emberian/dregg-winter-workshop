@@ -49,7 +49,7 @@ use bonsai_model::{BonsaiConfig, MtpConfig};
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{h_matrix_root_ntt, StreamParams};
 use dark_pouw::xof::Digest;
-use dreggference_wire::channel::{manifest_root, sha256, ManifestEntry};
+use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
 use dreggference_wire::col_dispute::{PTQ1_BLOCK_BYTES, TILE};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -62,10 +62,16 @@ use crate::inference::{InferenceError, Ptq1MatrixWorker, SecurityTier, PTQ1_TILE
 pub const GGML_TYPE_F32: u32 = 0;
 /// `ggml_type` of `F16`.
 pub const GGML_TYPE_F16: u32 = 1;
+/// `ggml_type` of `Q4_0` (`32` 4-bit weights + `1` `f16` scale = `18 B`/block).
+pub const GGML_TYPE_Q4_0: u32 = 2;
 /// `ggml_type` of `PTQ1_0`.
 pub const GGML_TYPE_PTQ1_0: u32 = 143;
 /// Bytes per `128`-weight `PTQ1_0` block: `26` packed trit bytes and an `f16` scale.
 pub const PTQ1_0_BLOCK_BYTES: usize = PTQ1_BLOCK_BYTES;
+/// Weights per `Q4_0` block (`QK4_0 = 32`).
+pub const Q4_0_BLOCK_ELEMS: usize = 32;
+/// Bytes per `32`-weight `Q4_0` block: `f16` scale (`2 B`) followed by `16` packed nibble bytes.
+pub const Q4_0_BLOCK_BYTES: usize = 18;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const DEFAULT_ALIGNMENT: u64 = 32;
@@ -111,6 +117,10 @@ pub struct PrismHadamardMeta {
     pub sign_widths: Vec<u32>,
     #[serde(default)]
     pub sign_values: Vec<i8>,
+    /// `blk.<l>.ssm_out.weight` keeps its value heads grouped by key head (`kh * ratio + r`)
+    /// instead of in the tiled order (`r * key_heads + kh`) every other GDN tensor uses.
+    #[serde(default)]
+    pub gdn_v_grouped: bool,
 }
 
 impl PrismHadamardMeta {
@@ -176,6 +186,8 @@ pub struct GgufArchMeta {
     pub context_length: Option<u32>,
     pub vocab_size: Option<u32>,
     pub mtp_block_count: Option<u32>,
+    /// Trailing blocks of `block_count` that are next-token-prediction (MTP) blocks, not trunk.
+    pub nextn_predict_layers: Option<u32>,
 }
 
 /// Parsed GGUF header: architecture metadata, optional `prism.hadamard.*` rotation metadata,
@@ -396,7 +408,8 @@ fn arch_suffix(key: &str) -> Option<&str> {
         | "context_length"
         | "vocab_size"
         | "mtp_block_count"
-        | "mtp_num_hidden_layers" => Some(rest),
+        | "mtp_num_hidden_layers"
+        | "nextn_predict_layers" => Some(rest),
         _ => None,
     }
 }
@@ -445,6 +458,7 @@ impl GgufHeader {
                     ("axis", 8) => hm.axis = rd_string(r)?,
                     ("sign_mode", 8) => hm.sign_mode = Some(rd_string(r)?),
                     ("tied_output", _) => hm.tied_output = rd_bool_compat(r, ty)?,
+                    ("gdn_v_grouped", _) => hm.gdn_v_grouped = rd_bool_compat(r, ty)?,
                     ("weight_names", 9) => hm.weight_names = rd_string_array(r)?,
                     ("inverse_weight_names", 9) => hm.inverse_weight_names = rd_string_array(r)?,
                     ("sign_widths", 9) => hm.sign_widths = rd_u32_array(r)?,
@@ -491,6 +505,9 @@ impl GgufHeader {
                     "vocab_size" => arch_meta.vocab_size = Some(rd_u32_compat(r, ty)?),
                     "mtp_block_count" | "mtp_num_hidden_layers" => {
                         arch_meta.mtp_block_count = Some(rd_u32_compat(r, ty)?)
+                    }
+                    "nextn_predict_layers" => {
+                        arch_meta.nextn_predict_layers = Some(rd_u32_compat(r, ty)?)
                     }
                     _ => skip_value(r, ty, 0)?,
                 }
@@ -559,15 +576,69 @@ impl GgufHeader {
         self.tensors.iter().find(|t| t.name == name)
     }
 
-    /// Whether the GGUF includes a `blk.<num_layers>` / `mtp.*` Multi-Token Prediction head.
+    /// Trunk blocks: `block_count` less the trailing `nextn_predict_layers` MTP blocks it counts.
+    pub fn trunk_block_count(&self) -> Option<u32> {
+        let nextn = self.arch_meta.nextn_predict_layers.unwrap_or(0);
+        self.arch_meta
+            .block_count
+            .map(|bc| if nextn < bc { bc - nextn } else { bc })
+    }
+
+    /// GGUF name of the MTP head tensor `part` (`eh_proj`, `enorm`, `hnorm`, `shared_head_norm`)
+    /// of the MTP block `blk.<layer>`: `blk.<layer>.nextn.<part>.weight`, or `mtp.<part>.weight`
+    /// in files that keep the head outside the block.
+    pub fn mtp_tensor_name(&self, layer: usize, part: &str) -> String {
+        let in_block = format!("blk.{layer}.nextn.{part}.weight");
+        if self.find_tensor(&in_block).is_some() {
+            in_block
+        } else {
+            format!("mtp.{part}.weight")
+        }
+    }
+
+    /// Whether every projection of the MTP block `blk.<layer>` is stored as `PTQ1_0`.
+    pub fn mtp_head_is_ptq1(&self, layer: usize) -> bool {
+        let block = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"]
+            .map(|part| format!("blk.{layer}.{part}.weight"));
+        block
+            .iter()
+            .chain(std::iter::once(&self.mtp_tensor_name(layer, "eh_proj")))
+            .all(|name| self.find_tensor(name).is_some_and(|t| t.ggml_type == GGML_TYPE_PTQ1_0))
+    }
+
+    /// Whether every projection of the MTP block `blk.<layer>` is stored in a supported quantized
+    /// format (`PTQ1_0` or `Q4_0`), with each fused group (`attn_q+k+v` and `ffn_gate+up`) sharing
+    /// one homogeneous quantization type.
+    pub fn mtp_head_is_supported(&self, layer: usize) -> bool {
+        let is_ok_type = |ty: u32| ty == GGML_TYPE_PTQ1_0 || ty == GGML_TYPE_Q4_0;
+        let ty_of = |name: &str| self.find_tensor(name).map(|t| t.ggml_type).filter(|&ty| is_ok_type(ty));
+        let Some(q_ty) = ty_of(&format!("blk.{layer}.attn_q.weight")) else { return false };
+        let Some(k_ty) = ty_of(&format!("blk.{layer}.attn_k.weight")) else { return false };
+        let Some(v_ty) = ty_of(&format!("blk.{layer}.attn_v.weight")) else { return false };
+        if q_ty != k_ty || q_ty != v_ty {
+            return false;
+        }
+        let Some(g_ty) = ty_of(&format!("blk.{layer}.ffn_gate.weight")) else { return false };
+        let Some(u_ty) = ty_of(&format!("blk.{layer}.ffn_up.weight")) else { return false };
+        if g_ty != u_ty {
+            return false;
+        }
+        ty_of(&format!("blk.{layer}.attn_output.weight")).is_some()
+            && ty_of(&format!("blk.{layer}.ffn_down.weight")).is_some()
+            && ty_of(&self.mtp_tensor_name(layer, "eh_proj")).is_some()
+    }
+
+    /// Whether the GGUF includes a `blk.<num_layers>` Multi-Token Prediction block.
     pub fn has_mtp(&self) -> bool {
-        if self.arch_meta.mtp_block_count.unwrap_or(0) > 0 {
+        if self.arch_meta.mtp_block_count.unwrap_or(0) > 0
+            || self.arch_meta.nextn_predict_layers.unwrap_or(0) > 0
+        {
             return true;
         }
         if self.find_tensor("mtp.eh_proj.weight").is_some() {
             return true;
         }
-        if let Some(bc) = self.arch_meta.block_count {
+        if let Some(bc) = self.trunk_block_count() {
             let probe = format!("blk.{bc}.attn_q.weight");
             if self.find_tensor(&probe).is_some() {
                 return true;
@@ -593,8 +664,8 @@ impl GgufHeader {
             .map(|v| v as usize)
             .or_else(|| self.find_tensor("output_norm.weight").map(|t| t.dims[0] as usize))
             .ok_or_else(|| bad("missing embedding_length / output_norm.weight"))?;
-        let num_layers = m
-            .block_count
+        let num_layers = self
+            .trunk_block_count()
             .map(|v| v as usize)
             .unwrap_or_else(|| if hidden_size <= 2048 { 24 } else { 64 });
         if num_layers == 0 || num_layers > 1024 {
@@ -726,6 +797,7 @@ impl GgufHeader {
             linear_num_value_heads,
             linear_head_dim,
             linear_conv_kernel_dim,
+            gdn_v_grouped: self.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped),
             num_attention_heads,
             num_key_value_heads,
             head_dim,
@@ -816,6 +888,43 @@ impl GgufHeader {
             .and_then(|b| b.checked_mul(PTQ1_0_BLOCK_BYTES as u64))
             .filter(|&b| b <= MAX_TENSOR_BYTES)
             .ok_or_else(|| bad(format!("tensor {name}: implausible size")))?;
+        let start = self
+            .data_start
+            .checked_add(t.offset)
+            .ok_or_else(|| bad("tensor offset overflow"))?;
+        if start.checked_add(bytes).is_none_or(|end| end > self.file_len) {
+            return Err(bad(format!("tensor {name} extends past the end of the file")));
+        }
+        r.seek(SeekFrom::Start(start))?;
+        let mut rows = vec![0u8; bytes as usize];
+        r.read_exact(&mut rows)?;
+        Ok((k as usize, n as usize, rows))
+    }
+
+    /// Read raw `Q4_0` block bytes for a 2-D tensor `name`, returning `(k, n, raw_rows)`.
+    pub fn read_q4_0_bytes<R: Read + Seek>(
+        &self,
+        r: &mut R,
+        name: &str,
+    ) -> Result<(usize, usize, Vec<u8>), InferenceError> {
+        let t = self
+            .find_tensor(name)
+            .ok_or_else(|| bad(format!("missing tensor '{name}'")))?;
+        if t.ggml_type != GGML_TYPE_Q4_0 || t.dims.len() != 2 {
+            return Err(bad(format!(
+                "tensor {name}: expected 2-D Q4_0, got type={} dims={:?}",
+                t.ggml_type, t.dims
+            )));
+        }
+        let (k, n) = (t.dims[0], t.dims[1]);
+        if k < Q4_0_BLOCK_ELEMS as u64 || k % Q4_0_BLOCK_ELEMS as u64 != 0 || n == 0 {
+            return Err(bad(format!("tensor {name}: invalid Q4_0 shape {k}x{n}")));
+        }
+        let bytes = (k / Q4_0_BLOCK_ELEMS as u64)
+            .checked_mul(n)
+            .and_then(|b| b.checked_mul(Q4_0_BLOCK_BYTES as u64))
+            .filter(|&b| b <= MAX_TENSOR_BYTES)
+            .ok_or_else(|| bad(format!("tensor {name}: implausible Q4_0 size")))?;
         let start = self
             .data_start
             .checked_add(t.offset)
@@ -1256,6 +1365,216 @@ pub fn quantize_ptq1_columns(
         mode,
         trits,
         group_scales,
+        col_scales,
+        stats,
+    })
+}
+
+/// Decode one 18-byte GGUF `Q4_0` block (`f16` scale `d` + 16 split-half nibble bytes) into
+/// `32` signed integer nibbles in `[-8, +7]` and return `d` (which may be negative per `ggml`).
+///
+/// Matches `ggml`'s `dequantize_row_q4_0` layout: low nibbles of `qs[0..16]` fill positions
+/// `0..16` and high nibbles fill positions `16..32`.
+#[inline]
+pub fn decode_q4_0_block(blk: &[u8], out: &mut [i8; Q4_0_BLOCK_ELEMS]) -> f32 {
+    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+    let qs = &blk[2..18];
+    for j in 0..16 {
+        let b = qs[j];
+        out[j] = ((b & 0x0F) as i8) - 8;
+        out[16 + j] = ((b >> 4) as i8) - 8;
+    }
+    d
+}
+
+/// Per-column integer-quantized `Q4_0` weight matrix supporting `ColMaxNorm7` (`i8` in `[-127, 127]`),
+/// `ColMaxNorm8` (`i16` in `[-255, 255]`), and `ColSharedExp(11..=14)` (`i16`).
+///
+/// Matches `dpw::q4_0_quantize_columns` in `dark-pouw/stream-reinspire.cpp` bit-for-bit.
+#[derive(Clone, Debug)]
+pub struct QuantizedQ4Matrix {
+    pub k: usize,
+    pub n: usize,
+    pub mode: ScaleQuantMode,
+    /// Row-major `K x N` signed `i8` entries in `[-127, 127]` when `mode == ColMaxNorm7`.
+    pub w8: Vec<i8>,
+    /// Row-major `K x N` signed `i16` entries when `mode` is `ColMaxNorm8` or `ColSharedExp(_)`.
+    pub w16: Vec<i16>,
+    /// Per-column dequantization scales (`N`): `W_approx[k, j] = col_scales[j] * w[k, j]`.
+    pub col_scales: Vec<f32>,
+    pub stats: ScaleStats,
+}
+
+impl QuantizedQ4Matrix {
+    /// Convert a `ColMaxNorm7` (`i8` in `[-127, 127]`) `Q4_0` matrix into a `dark_pouw::IntWeight`.
+    pub fn to_int_weight(&self, name: &str) -> Result<IntWeight, InferenceError> {
+        if self.mode != ScaleQuantMode::ColMaxNorm7 {
+            return Err(bad(format!(
+                "Q4_0 to_int_weight requires ColMaxNorm7 (i8 entries in [-127, 127]), got {:?}",
+                self.mode
+            )));
+        }
+        let mut col_l2sq_max = 0u64;
+        let mut col_l1_max = 0u64;
+        let mut wmax = 0u32;
+        for col in 0..self.n {
+            let mut l2 = 0u64;
+            let mut l1 = 0u64;
+            for kk in 0..self.k {
+                let vi = self.w8[kk * self.n + col];
+                debug_assert_ne!(vi, i8::MIN);
+                let a = vi.unsigned_abs() as u64;
+                l2 += a * a;
+                l1 += a;
+                wmax = wmax.max(a as u32);
+            }
+            col_l2sq_max = col_l2sq_max.max(l2);
+            col_l1_max = col_l1_max.max(l1);
+        }
+        Ok(IntWeight {
+            name: name.to_string(),
+            k: self.k,
+            n: self.n,
+            w: self.w8.clone(),
+            col_scale: self.col_scales.clone(),
+            lq: 7,
+            col_l2sq_max,
+            wmax,
+            col_l1_max,
+            scale_rel_err_rms: f64::from(self.stats.rms_rel_err),
+        })
+    }
+}
+
+/// Quantize raw GGUF `Q4_0` bytes (`N` rows of `K / 32` blocks, `18 B`/block) per output column,
+/// bit-for-bit aligned with `dpw::q4_0_quantize_columns` in `dark-pouw/stream-reinspire.cpp`.
+pub fn quantize_q4_0_columns(
+    rows: &[u8],
+    k: usize,
+    n: usize,
+    mode: ScaleQuantMode,
+) -> Result<QuantizedQ4Matrix, InferenceError> {
+    if k < Q4_0_BLOCK_ELEMS || k % Q4_0_BLOCK_ELEMS != 0 || n == 0 {
+        return Err(bad(format!("shape {k} x {n} is invalid for Q4_0")));
+    }
+    let kb = k / Q4_0_BLOCK_ELEMS;
+    let need = n
+        .checked_mul(kb)
+        .and_then(|v| v.checked_mul(Q4_0_BLOCK_BYTES))
+        .ok_or_else(|| bad("Q4_0 tensor size overflow"))?;
+    if rows.len() != need {
+        return Err(bad(format!(
+            "Q4_0 tensor holds {} bytes, expected {need}",
+            rows.len()
+        )));
+    }
+    let q_max = mode.q_max()?;
+    let mut col_scales = vec![0f32; n];
+    let mut w8 = if mode == ScaleQuantMode::ColMaxNorm7 {
+        vec![0i8; k * n]
+    } else {
+        Vec::new()
+    };
+    let mut w16 = if mode == ScaleQuantMode::ColMaxNorm7 {
+        Vec::new()
+    } else {
+        vec![0i16; k * n]
+    };
+
+    let mut zero_columns = 0usize;
+    let mut nonzero_elems = 0usize;
+    let (mut max_rel, mut sum_rel, mut sum_rel_sq) = (0f32, 0f64, 0f64);
+    let mut max_step = 0f32;
+
+    for col in 0..n {
+        let mut w_max = 0f32;
+        for bl in 0..kb {
+            let blk = &rows[(col * kb + bl) * Q4_0_BLOCK_BYTES..][..Q4_0_BLOCK_BYTES];
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            if !d.is_finite() {
+                return Err(bad(format!(
+                    "Q4_0 column {col} block {bl}: scale {d} is not finite"
+                )));
+            }
+            let qs = &blk[2..18];
+            for &b in qs {
+                let q0 = i32::from(b & 0x0F) - 8;
+                let q1 = i32::from(b >> 4) - 8;
+                let a0 = ((q0 as f32) * d).abs();
+                let a1 = ((q1 as f32) * d).abs();
+                if a0 > w_max {
+                    w_max = a0;
+                }
+                if a1 > w_max {
+                    w_max = a1;
+                }
+            }
+        }
+        if w_max == 0.0 {
+            zero_columns += 1;
+            col_scales[col] = 0.0;
+            continue;
+        }
+        let (step, _) = mode.column_step(w_max)?;
+        col_scales[col] = step;
+        max_step = max_step.max(step);
+        let qm_f = f64::from(q_max);
+        for bl in 0..kb {
+            let blk = &rows[(col * kb + bl) * Q4_0_BLOCK_BYTES..][..Q4_0_BLOCK_BYTES];
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            if d == 0.0 {
+                continue;
+            }
+            let qs = &blk[2..18];
+            let k0 = bl * Q4_0_BLOCK_ELEMS;
+            for e in 0..Q4_0_BLOCK_ELEMS {
+                let qv = if e < 16 {
+                    i32::from(qs[e] & 0x0F) - 8
+                } else {
+                    i32::from(qs[e - 16] >> 4) - 8
+                };
+                if qv == 0 {
+                    continue;
+                }
+                let w_val = f64::from(qv) * f64::from(d);
+                let raw = match mode {
+                    ScaleQuantMode::ColSharedExp(_) => w_val / f64::from(step),
+                    ScaleQuantMode::ColMaxNorm7 | ScaleQuantMode::ColMaxNorm8 => {
+                        (w_val * qm_f) / f64::from(w_max)
+                    }
+                };
+                let wi = raw.round().clamp(-qm_f, qm_f) as i16;
+                if mode == ScaleQuantMode::ColMaxNorm7 {
+                    w8[(k0 + e) * n + col] = wi as i8;
+                } else {
+                    w16[(k0 + e) * n + col] = wi;
+                }
+                let approx = f64::from(wi) * f64::from(step);
+                let rel = ((approx - w_val) / w_val).abs() as f32;
+                max_rel = max_rel.max(rel);
+                sum_rel += f64::from(rel);
+                sum_rel_sq += f64::from(rel) * f64::from(rel);
+                nonzero_elems += 1;
+            }
+        }
+    }
+
+    let denom = nonzero_elems.max(1) as f64;
+    let stats = ScaleStats {
+        mode,
+        col_scales: col_scales.clone(),
+        step: max_step,
+        max_rel_err: max_rel,
+        mean_rel_err: (sum_rel / denom) as f32,
+        rms_rel_err: (sum_rel_sq / denom).sqrt() as f32,
+        zero_columns,
+    };
+    Ok(QuantizedQ4Matrix {
+        k,
+        n,
+        mode,
+        w8,
+        w16,
         col_scales,
         stats,
     })
@@ -1866,7 +2185,7 @@ pub fn import_gguf_with_options(
     let mut f = BufReader::new(File::open(gguf)?);
     let header = GgufHeader::read(&mut f)?;
     std::fs::create_dir_all(out_dir)?;
-    let mtp_layer = header.arch_meta.block_count;
+    let mtp_layer = header.trunk_block_count();
     let has_mtp = header.has_mtp();
     let picked: Vec<&TensorInfo> = header
         .tensors
@@ -2229,6 +2548,105 @@ mod tests {
         let iw = q7.to_int_weight("test_w").unwrap();
         assert_eq!(iw.col_scale, q7.col_scales);
         assert_eq!((iw.k, iw.n), (512, 128));
+    }
+
+    #[test]
+    fn nextn_block_is_counted_in_block_count_and_its_quantization_is_checked() {
+        let head = ["eh_proj", "enorm", "hnorm", "shared_head_norm"];
+        let block = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"];
+        let header = |proj_type: u32| GgufHeader {
+            architecture: Some("qwen35".into()),
+            model_name: None,
+            arch_meta: GgufArchMeta {
+                block_count: Some(65),
+                nextn_predict_layers: Some(1),
+                ..GgufArchMeta::default()
+            },
+            hadamard: None,
+            tensors: block
+                .iter()
+                .map(|part| (format!("blk.64.{part}.weight"), proj_type))
+                .chain(head.iter().map(|part| {
+                    let ty = if *part == "eh_proj" { proj_type } else { 0 };
+                    (format!("blk.64.nextn.{part}.weight"), ty)
+                }))
+                .map(|(name, ggml_type)| TensorInfo {
+                    name,
+                    dims: vec![128, 128],
+                    ggml_type,
+                    offset: 0,
+                })
+                .collect(),
+            data_start: 0,
+            file_len: 0,
+        };
+        // The layout of the 27B release: 64 trunk blocks, then `blk.64` holding the head in Q4_0.
+        let q4 = header(GGML_TYPE_Q4_0);
+        assert_eq!(q4.trunk_block_count(), Some(64));
+        assert!(q4.has_mtp());
+        assert_eq!(q4.mtp_tensor_name(64, "eh_proj"), "blk.64.nextn.eh_proj.weight");
+        assert!(!q4.mtp_head_is_ptq1(64));
+        assert!(q4.mtp_head_is_supported(64));
+        assert!(header(GGML_TYPE_PTQ1_0).mtp_head_is_ptq1(64));
+        assert!(header(GGML_TYPE_PTQ1_0).mtp_head_is_supported(64));
+        assert!(!header(GGML_TYPE_F16).mtp_head_is_supported(64));
+        // A head kept outside the block keeps its `mtp.*` names.
+        let mut outside = header(GGML_TYPE_PTQ1_0);
+        outside.tensors.retain(|t| !t.name.contains(".nextn."));
+        assert_eq!(outside.mtp_tensor_name(64, "enorm"), "mtp.enorm.weight");
+        assert!(!outside.mtp_head_is_ptq1(64));
+        assert!(!outside.mtp_head_is_supported(64));
+    }
+
+    #[test]
+    fn q4_0_decode_and_column_quantization_handles_signed_scales() {
+        // 2 blocks per column (K = 64), 3 columns (col 0 positive d, col 1 negative d, col 2 zero).
+        let (k, n) = (64usize, 3usize);
+        let mut raw = Vec::with_capacity(n * 2 * Q4_0_BLOCK_BYTES);
+        let pos_d: u16 = 0x3800; // +0.5
+        let neg_d: u16 = 0xB400; // -0.25
+        let zero_d: u16 = 0x0000;
+        let blocks_spec = [
+            // col 0
+            (pos_d, 0xF0u8), // lo nibble = 0 (-8), hi nibble = 15 (+7)
+            (neg_d, 0x93u8), // lo nibble = 3 (-5), hi nibble = 9 (+1)
+            // col 1
+            (neg_d, 0x0Fu8), // lo nibble = 15 (+7), hi nibble = 0 (-8)
+            (neg_d, 0x88u8), // all zeros (8 - 8 = 0)
+            // col 2 (all-zero column)
+            (zero_d, 0xFFu8),
+            (zero_d, 0x00u8),
+        ];
+        for (d_bits, byte_fill) in blocks_spec {
+            raw.extend_from_slice(&d_bits.to_le_bytes());
+            raw.extend_from_slice(&[byte_fill; 16]);
+        }
+
+        let mut nibs = [0i8; Q4_0_BLOCK_ELEMS];
+        let d0 = decode_q4_0_block(&raw[..Q4_0_BLOCK_BYTES], &mut nibs);
+        assert_eq!(d0, 0.5);
+        assert!(nibs[..16].iter().all(|&v| v == -8));
+        assert!(nibs[16..].iter().all(|&v| v == 7));
+
+        let q7 = quantize_q4_0_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7).unwrap();
+        assert_eq!(q7.stats.zero_columns, 1);
+        assert_eq!(q7.col_scales[2], 0.0);
+        // Col 0 max |w| = |-8 * 0.5| = 4.0 -> step = 4.0 / 127.0; entry 0 = -127, entry 16 = +111.
+        assert_eq!(q7.w8[0 * n + 0], -127);
+        assert_eq!(q7.w8[16 * n + 0], 111);
+        // Col 0 block 1: d = -0.25, lo = -5 => +1.25 => round(1.25 * 127 / 4.0) = +40.
+        assert_eq!(q7.w8[32 * n + 0], 40);
+        // Col 1 block 0: d = -0.25, hi = -8 => +2.0 (max!) => +127, lo = +7 => -1.75 => -111.
+        assert_eq!(q7.w8[0 * n + 1], -111);
+        assert_eq!(q7.w8[16 * n + 1], 127);
+        assert!(q7.w8.iter().all(|&v| v != i8::MIN));
+
+        let iw = q7.to_int_weight("blk.64.test").unwrap();
+        assert_eq!(iw.wmax, 127);
+        assert_eq!(iw.col_scale, q7.col_scales);
+
+        let q14 = quantize_q4_0_columns(&raw, k, n, ScaleQuantMode::ColSharedExp(14)).unwrap();
+        assert!(q14.stats.max_rel_err < 1e-3);
     }
 
     #[test]

@@ -3,9 +3,10 @@
 #
 # Build and deploy the two zero-alloc SBF programs (dreggference_program.so +
 # dreggference_col_dispute.so) to an isolated local solana-test-validator, bond $DREGG,
-# open a DRGCHN01 channel, stream multi-prompt Everyday80 HTTP/TCP queries settled in
-# 2 Solana txs (100% worker payout / 0% protocol cut in $DREGG), and exercise a live
-# 1-trit worker cheat caught pre-decrypt by the HTTP Bounty Watcher & slashed 50/50 via PTJ1.
+# register each operator's Ed448 identity, open a post-quantum DRGTAB01 PayWord escrow in $DREGG,
+# stream multi-prompt Everyday80 queries paid in DTIK0001 ticks and claimed on chain
+# (100% worker payout / 0% protocol cut in $DREGG), and exercise a live 1-trit worker cheat
+# rejected by the client's pre-decrypt check with no secret read and no tick released.
 
 set -euo pipefail
 
@@ -100,7 +101,6 @@ stop_pid_file() {
 cleanup() {
     stop_pid_file "${WORK_DIR}/pids/worker-honest.pid"
     stop_pid_file "${WORK_DIR}/pids/worker-cheat.pid"
-    stop_pid_file "${WORK_DIR}/pids/watcher.pid"
     stop_pid_file "${VALIDATOR_PID_FILE}"
 }
 trap cleanup EXIT
@@ -241,9 +241,8 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     USER_KP="${WORK_DIR}/keys/user.json"
     WORKER_KP="${WORK_DIR}/keys/worker-honest.json"
     CHEAT_KP="${WORK_DIR}/keys/worker-cheat.json"
-    WATCHER_KP="${WORK_DIR}/keys/watcher.json"
     MINT_KP="${WORK_DIR}/keys/dregg-mint.json"
-    for kp in "${TREASURY_KP}" "${USER_KP}" "${WORKER_KP}" "${CHEAT_KP}" "${WATCHER_KP}" "${MINT_KP}"; do
+    for kp in "${TREASURY_KP}" "${USER_KP}" "${WORKER_KP}" "${CHEAT_KP}" "${MINT_KP}"; do
         gen_kp "${kp}"
     done
 
@@ -257,13 +256,11 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     fund_kp "${USER_KP}" 5
     fund_kp "${WORKER_KP}" 5
     fund_kp "${CHEAT_KP}" 5
-    fund_kp "${WATCHER_KP}" 10
 
     TOKEN_2022_ID="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
     TREASURY_PK="$(solana-keygen pubkey "${TREASURY_KP}")"
     WORKER_PK="$(solana-keygen pubkey "${WORKER_KP}")"
     CHEAT_PK="$(solana-keygen pubkey "${CHEAT_KP}")"
-    USER_PK="$(solana-keygen pubkey "${USER_KP}")"
     spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --fee-payer "${AUTH_KP}" --program-id "${TOKEN_2022_ID}" \
         create-token --decimals 6 "${MINT_KP}" >/dev/null
     DREGG_MINT="$(solana-keygen pubkey "${MINT_KP}")"
@@ -288,7 +285,6 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     USER_ATA="$(mint_ata "${USER_KP}" 1000)"
     WORKER_ATA="$(mint_ata "${WORKER_KP}" 50000)"
     CHEAT_ATA="$(mint_ata "${CHEAT_KP}" 50000)"
-    WATCHER_ATA="$(mint_ata "${WATCHER_KP}" 0)"
 
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" init-config \
         --keypair "${AUTH_KP}" \
@@ -296,7 +292,6 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --treasury "${TREASURY_PK}" \
         --col-dispute-program "${COURT_PROGRAM_ID}" \
         --challenge-window-slots 8 \
-        --unbond-slots 100 \
         --min-bond 1000000000 \
         --max-bond-cap 100000000000
 
@@ -317,8 +312,23 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" bond \
         --keypair "${CHEAT_KP}" --dregg-mint "${DREGG_MINT}" --operator-ata "${CHEAT_ATA}" --amount 50000000000
 
+    # Each operator registers an Ed448 identity on chain and proves possession of it: a DRGTAB01
+    # escrow can only be opened to an operator whose identity is verified.
+    register_node_id() {
+        local name="$1" kp="$2"
+        openssl rand -hex 57 > "${WORK_DIR}/${name}.ed448"
+        openssl rand -hex 56 > "${WORK_DIR}/${name}.x448pk"
+        openssl rand -hex 32 > "${WORK_DIR}/${name}.pqroot"
+        "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" register-node-id \
+            --keypair "${kp}" --ed448-key "${WORK_DIR}/${name}.ed448" \
+            --x448-pk "$(cat "${WORK_DIR}/${name}.x448pk")" \
+            --ed448-pq-root "$(cat "${WORK_DIR}/${name}.pqroot")"
+    }
+    echo "[smoke] Registering both operators' Ed448 node identities (on-chain proof of possession)..."
+    register_node_id worker-honest "${WORKER_KP}"
+    register_node_id worker-cheat "${CHEAT_KP}"
+
     WORKER_PORT=$((RPC_PORT + 10301))
-    WATCHER_PORT=$((RPC_PORT + 10302))
     CHEAT_PORT=$((RPC_PORT + 10303))
 
     echo "[smoke] Starting honest HTTP worker (Everyday80 StreamReinsPIRe default) on 127.0.0.1:${WORKER_PORT}..."
@@ -327,60 +337,46 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --weights "${MATRIX_WEIGHTS}" \
         --keypair "${WORKER_KP}" \
         --model-id 1 --dim-k 5120 --dim-n 128 --max-rows 1 \
+        --ed448-key "${WORK_DIR}/worker-honest.ed448" --ed448-journal "${WORK_DIR}/worker-honest.journal" \
+        --ed448-pq-root "$(cat "${WORK_DIR}/worker-honest.pqroot")" \
         --security 80 --fee 100000 >"${WORK_DIR}/logs/worker-honest.log" 2>&1 &
     echo $! > "${WORK_DIR}/pids/worker-honest.pid"
 
-    echo "[smoke] Starting HTTP Bounty Watcher on 127.0.0.1:${WATCHER_PORT}..."
-    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" watcher \
-        --listen "127.0.0.1:${WATCHER_PORT}" \
-        --weights "${MATRIX_WEIGHTS}" \
-        --keypair "${WATCHER_KP}" \
-        --col-dispute-program "${COURT_PROGRAM_ID}" \
-        --model-id 1 --dim-k 5120 --dim-n 128 \
-        --watcher-dregg "${WATCHER_ATA}" \
-        --treasury-dregg "${TREASURY_ATA}" >"${WORK_DIR}/logs/watcher.log" 2>&1 &
-    echo $! > "${WORK_DIR}/pids/watcher.pid"
-
-    for port in "${WORKER_PORT}" "${WATCHER_PORT}"; do
-        for _ in $(seq 1 40); do
-            if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
-                break
-            fi
-            sleep 0.25
-        done
-        curl -sf "http://127.0.0.1:${port}/health" >/dev/null
+    for _ in $(seq 1 40); do
+        if curl -sf "http://127.0.0.1:${WORKER_PORT}/health" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.25
     done
+    curl -sf "http://127.0.0.1:${WORKER_PORT}/health" >/dev/null
 
-    # Part 1: Open DRGCHN01 channel in $DREGG (tx #1), stream 3 Everyday80 HTTP queries, close (tx #2).
-    echo "[smoke] Opening DRGCHN01 \$DREGG channel (tx #1 of 2)..."
-    OPEN_OUT="$("${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" open-channel \
+    # Part 1: open a post-quantum DRGTAB01 PayWord escrow in $DREGG, stream 3 Everyday80 queries paid
+    # in DTIK0001 ticks, and let the worker claim its voucher on chain.
+    echo "[smoke] Opening DRGTAB01 \$DREGG escrow (10 ticks x 0.1 \$DREGG)..."
+    OPEN_OUT="$("${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" open-tab \
         --keypair "${USER_KP}" --worker "${WORKER_PK}" --model-id 1 \
-        --deposit 1000000 --payment-mint "${DREGG_MINT}" --owner-ata "${USER_ATA}" \
-        --token-program "${TOKEN_2022_ID}" --decimals 6)"
+        --max-ticks 10 --unit-price 100000 --expiry-slots 100000 \
+        --mint "${DREGG_MINT}" --payer-token "${USER_ATA}" --decimals 6 \
+        --session-out "${WORK_DIR}/tab-honest.session")"
     echo "${OPEN_OUT}"
-    CH_PDA="$(printf '%s' "${OPEN_OUT}" | sed -n 's/.*channel=\([^ ]*\).*/\1/p')"
-    CH_NONCE="$(printf '%s' "${OPEN_OUT}" | sed -n 's/.*nonce=\([^ ]*\).*/\1/p')"
 
-    echo "[smoke] Exporting signed Everyday80 DRGSKT02 zero-weight sketch bundle..."
+    echo "[smoke] Exporting signed Everyday80 DRGSKT03 zero-weight sketch bundle..."
     "${NODE_BIN}" export-sketch \
         --weights "${MATRIX_WEIGHTS}" --dim-k 5120 --dim-n 128 \
         --model-id 1 --security 80 --sign-keypair "${AUTH_KP}" \
         --out "${WORK_DIR}/model.sketch"
 
-    echo "[smoke] Streaming 3 Everyday80 DRGBIN01 b*-only queries (Tier M mobile, --sketch, 0 B weights on client!) & closing channel (tx #2 of 2)..."
+    echo "[smoke] Streaming 3 Everyday80 DRGBIN01 b*-only queries (Tier M mobile, --sketch, 0 B weights on client), paying one PayWord tick per verified answer, then claiming on chain..."
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
         --worker "http://127.0.0.1:${WORKER_PORT}" \
-        --watcher "http://127.0.0.1:${WATCHER_PORT}" \
-        --channel "${CH_PDA}" \
-        --owner "${USER_PK}" \
-        --keypair "${USER_KP}" \
+        --tab-session "${WORK_DIR}/tab-honest.session" \
         --client-tier mobile --transport bin --spec-batch \
-        --mode stream --security 80 \
+        --security 80 \
         --sketch "${WORK_DIR}/model.sketch" \
         --input "${MATRIX_INPUT}" \
         --prompts 3 --max-fee 100000 \
         --out "${WORK_DIR}/output.i64" \
-        --close-nonce "${CH_NONCE}"
+        --claim
 
     python3 - "${MATRIX_INPUT}" "${MATRIX_WEIGHTS}" "${WORK_DIR}/output.i64" <<'PYTHON'
 import struct, sys
@@ -407,16 +403,19 @@ PYTHON
 
     WORKER_BAL="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${WORKER_ATA}")"
     TREAS_BAL="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${TREASURY_ATA}")"
-    echo "[smoke] Post-channel balances: worker=${WORKER_BAL} \$DREGG (expected 0.3), treasury=${TREAS_BAL} \$DREGG (expected 0)"
+    echo "[smoke] Post-claim balances: worker=${WORKER_BAL} \$DREGG (expected 0.3), treasury=${TREAS_BAL} \$DREGG (expected 0)"
     python3 -c 'from decimal import Decimal; import sys; assert Decimal(sys.argv[1]) == Decimal("0.3") and Decimal(sys.argv[2]) == Decimal("0")' "${WORKER_BAL}" "${TREAS_BAL}"
 
-    # Part 2: Live 1-trit worker cheat caught pre-decrypt & slashed 50/50 by HTTP Bounty Watcher via PTJ1!
+    # Part 2: a 1-trit worker cheat is caught by the pre-decrypt check; the client reads no secret
+    # and releases no tick.
     echo "[smoke] Starting cheating HTTP worker (--cheat-cell 0:17) on 127.0.0.1:${CHEAT_PORT}..."
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" serve \
         --listen "127.0.0.1:${CHEAT_PORT}" \
         --weights "${MATRIX_WEIGHTS}" \
         --keypair "${CHEAT_KP}" \
         --model-id 1 --dim-k 5120 --dim-n 128 --max-rows 1 \
+        --ed448-key "${WORK_DIR}/worker-cheat.ed448" --ed448-journal "${WORK_DIR}/worker-cheat.journal" \
+        --ed448-pq-root "$(cat "${WORK_DIR}/worker-cheat.pqroot")" \
         --security 80 --fee 100000 --cheat-cell 0:17 >"${WORK_DIR}/logs/worker-cheat.log" 2>&1 &
     echo $! > "${WORK_DIR}/pids/worker-cheat.pid"
     for _ in $(seq 1 40); do
@@ -427,49 +426,29 @@ PYTHON
     done
     curl -sf "http://127.0.0.1:${CHEAT_PORT}/health" >/dev/null
 
-    CHEAT_OPEN="$("${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" open-channel \
-        --keypair "${USER_KP}" --worker "${CHEAT_PK}" --model-id 1 --deposit 1000000)"
-    echo "${CHEAT_OPEN}"
-    CHEAT_CH="$(printf '%s' "${CHEAT_OPEN}" | sed -n 's/.*channel=\([^ ]*\).*/\1/p')"
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" open-tab \
+        --keypair "${USER_KP}" --worker "${CHEAT_PK}" --model-id 1 \
+        --max-ticks 10 --unit-price 100000 --expiry-slots 100000 \
+        --session-out "${WORK_DIR}/tab-cheat.session"
 
-    echo "[smoke] Part 2a: Querying cheating worker as Tier P browser (--sketch only, 0 B weights, DRGBIN01 b*-only) -> asserts 0 sk reads & 0 payment signed..."
+    echo "[smoke] Querying cheating worker as Tier P browser (--sketch only, 0 B weights, DRGBIN01 b*-only) -> asserts 0 sk reads & 0 ticks released..."
     if "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
         --worker "http://127.0.0.1:${CHEAT_PORT}" \
-        --channel "${CHEAT_CH}" \
-        --keypair "${USER_KP}" \
+        --tab-session "${WORK_DIR}/tab-cheat.session" \
         --client-tier browser --transport bin \
-        --mode stream --security 80 \
+        --security 80 \
         --sketch "${WORK_DIR}/model.sketch" \
         --input "${MATRIX_INPUT}" \
         --prompts 1 --max-fee 100000 >"${WORK_DIR}/logs/stream-reject.log" 2>&1; then
         echo "[smoke] ERROR: cheating stream response was not rejected!" >&2
         exit 1
     fi
-    grep -q "0 sk reads, 0 payment signed, sketch retired" "${WORK_DIR}/logs/stream-reject.log"
-    echo "[smoke] Verified StreamReinsPIRe pre-decrypt rejection (0 sk reads, 0 payment signed, sketch retired)!"
-
-    CHEAT_OPEN_TCH1="$("${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" open-channel \
-        --keypair "${USER_KP}" --worker "${CHEAT_PK}" --model-id 1 --deposit 1000000)"
-    CHEAT_CH_TCH1="$(printf '%s' "${CHEAT_OPEN_TCH1}" | sed -n 's/.*channel=\([^ ]*\).*/\1/p')"
-
-    echo "[smoke] Part 2b: Querying cheating worker in --mode tch1 -> pre-decrypt Unsettled -> HTTP Watcher slashes 50/50 via PTJ1..."
-    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
-        --worker "http://127.0.0.1:${CHEAT_PORT}" \
-        --watcher "http://127.0.0.1:${WATCHER_PORT}" \
-        --channel "${CHEAT_CH_TCH1}" \
-        --keypair "${USER_KP}" \
-        --transport bin \
-        --mode tch1 --security 80 \
-        --weights "${MATRIX_WEIGHTS}" \
-        --input "${MATRIX_INPUT}" \
-        --prompts 1 --max-fee 100000
-
-    WATCHER_BAL="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${WATCHER_ATA}")"
-    TREAS_POST="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${TREASURY_ATA}")"
-    echo "[smoke] Post-slash \$DREGG balances: watcher_bounty=${WATCHER_BAL} (expected 12500), treasury=${TREAS_POST} (expected 12500)"
-    python3 -c 'from decimal import Decimal; import sys; assert Decimal(sys.argv[1]) == Decimal("12500") and Decimal(sys.argv[2]) == Decimal("12500")' "${WATCHER_BAL}" "${TREAS_POST}"
+    grep -q "0 sk reads, 0 ticks released, sketch retired" "${WORK_DIR}/logs/stream-reject.log"
+    echo "[smoke] Verified StreamReinsPIRe pre-decrypt rejection (0 sk reads, 0 ticks released, sketch retired)."
+    echo "[smoke] The unspent SOL escrow refunds to the payer through expire-tab once slot > expiry + grace;"
+    echo "[smoke] on-chain bond slashing of the signed false receipt (OPEN_BOND_DISPUTE -> Dispute58) is not driven by this script."
 
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" status
 fi
 
-echo "[smoke] BOTH ZERO-ALLOC SBF PROGRAMS DEPLOYED, 2-TX DRGCHN01 CHANNEL SETTLED, AND LIVE 1-TRIT CHEAT SLASHED 50/50!"
+echo "[smoke] BOTH ZERO-ALLOC SBF PROGRAMS DEPLOYED, DRGTAB01 \$DREGG ESCROW PAID IN PAYWORD TICKS AND CLAIMED, AND LIVE 1-TRIT CHEAT REJECTED PRE-DECRYPT."

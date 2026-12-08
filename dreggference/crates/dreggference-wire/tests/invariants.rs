@@ -5,7 +5,7 @@ use dreggference_wire::pouw::{
     TileDisputeBundle, TileOpeningKind,
 };
 use dreggference_wire::protocol::{
-    compute_channel_split, compute_ed448_fraud_slash_split, compute_reputation_weight,
+    compute_payment_split, compute_ed448_fraud_slash_split, compute_reputation_weight,
     compute_slash_split, ptq1_inadmissible_minor_noalloc, registry, InitConfigArgs, ModelRecord,
     OperatorBond, ProtocolConfig, RegisterModelArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
     ED448_FRAUD_FINDER_BPS,
@@ -17,12 +17,12 @@ const FIXTURE_INADMISSIBLE_H128: &[u8] =
     include_bytes!("../../../tests/fixtures/inadmissible_ptq1_stacked_h_r128.bin");
 
 #[test]
-fn channel_split_conserves_every_atomic_unit() {
+fn payment_split_conserves_every_atomic_unit() {
     for total in [0, 1, 2, 3, 7, 99, 101, 1_000_000, u64::MAX] {
         for royalty in [0, 1, 500, 2_500] {
             for is_dregg in [false, true] {
                 let s =
-                    compute_channel_split(total, is_dregg, DEFAULT_TREASURY_BPS, royalty).unwrap();
+                    compute_payment_split(total, is_dregg, DEFAULT_TREASURY_BPS, royalty).unwrap();
                 assert_eq!(s.creator_royalty + s.worker_payout + s.treasury_payout, total);
                 if is_dregg {
                     assert_eq!(s.treasury_payout, 0);
@@ -31,8 +31,8 @@ fn channel_split_conserves_every_atomic_unit() {
             }
         }
     }
-    assert!(compute_channel_split(100, false, 10_001, 0).is_none());
-    assert!(compute_channel_split(100, false, 0, 10_001).is_none());
+    assert!(compute_payment_split(100, false, 10_001, 0).is_none());
+    assert!(compute_payment_split(100, false, 0, 10_001).is_none());
 }
 
 #[test]

@@ -13,7 +13,7 @@ use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_system_interface::program as system_program;
 
-use crate::channel::opslash_pda;
+use crate::bond_dispute::opslash_pda;
 use crate::{config_pda, operator_bond_pda, operator_vault_pda, registry_pda};
 use crate::token_2022_program_address;
 

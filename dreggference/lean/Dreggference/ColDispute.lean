@@ -53,7 +53,7 @@ def cacheHeaderBytes   : Nat := 45
 def cacheBytes         : Nat := cacheHeaderBytes + ptq1GroupsK5120 * ptq1ColGroupBytes -- 1,205 B
 def ptj1JobBytes       : Nat := 198
 def ptj1WideJobBytes   : Nat := 202
-def disputeRecordBytes : Nat := 177
+def bondDisputeRecordBytes : Nat := 153
 def courtWidths        : List Nat := [5120, 6144, 10240, 17408]
 
 def cacheBytesForWidth (k : Nat) : Nat :=
@@ -66,7 +66,7 @@ theorem shipped_sbf_court_constants_exact :
     ptq1GroupsK5120 * ptq1ColGroupBytes = 1160 ∧
     courtWidths.map cacheBytesForWidth = [1205, 1437, 2365, 3989] ∧
     ptj1WideJobBytes = ptj1JobBytes + 4 ∧
-    disputeRecordBytes = 8 + 5 * 32 + 8 + 1 := by
+    bondDisputeRecordBytes = 8 + 4 * 32 + 2 * 8 + 1 := by
   decide
 
 /-- Exact `PTJ1` 198-byte account layout (`dreggference-col-dispute/src/lib.rs:23,164-209,241-264`). -/

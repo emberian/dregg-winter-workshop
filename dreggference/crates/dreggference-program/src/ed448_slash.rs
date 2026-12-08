@@ -5,7 +5,7 @@
 //! temporary `Ed448Job` PDA, so no single transaction exceeds the `1.4M CU` mainnet ceiling.
 //! See [`dreggference_wire::ed448_slash`] for the account layouts and the lifecycle.
 
-use dreggference_wire::channel::{OPSLASH_DISC, SEED_OPSLASH};
+use dreggference_wire::receipt::{OPSLASH_DISC, SEED_OPSLASH};
 use dreggference_wire::dregg_id::ed448::{
     Ed448Signature, Ed448VerifyCursor, Ed448VerifyStatus, Ed448VerifyingKey,
     ED448_VERIFY_CURSOR_LEN, SIGNATURE_LEN,
