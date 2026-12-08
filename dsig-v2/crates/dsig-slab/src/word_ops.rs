@@ -2411,7 +2411,7 @@ fn eval_index_bit_sum(r_r: &[BinExt], count: usize, idx_base: usize, bit_w: &[Bi
 
 /// Exact carry-automaton evaluation of
 /// `sum_{d = 0..init_dp.len()} init_dp[d] * sum_{r = 0..count} eq(r_r, r) * eq(rho_hi, base_hi + d + r * s_odd)`
-/// in `O(max(init_dp.len(), s_odd) * log(count))` field operations (`s_odd >= 1`, `count >= 2`).
+/// in `O(max(init_dp.len(), s_odd) * log(count))` field operations (`s_odd >= 1`, `count >= 1`).
 fn eval_affine_cluster_sum(
     r_r: &[BinExt],
     count: usize,
@@ -2421,7 +2421,7 @@ fn eval_affine_cluster_sum(
     init_dp: &[BinExt],
 ) -> BinExt {
     let iv = r_r.len();
-    debug_assert!(count >= 2 && s_odd >= 1 && iv <= rho_hi.len() && !init_dp.is_empty());
+    debug_assert!(count >= 1 && s_odd >= 1 && iv <= rho_hi.len() && !init_dp.is_empty());
     let hi_base = base_hi >> iv;
     let rho_tail = &rho_hi[iv..];
 
@@ -6179,6 +6179,80 @@ mod tests {
         sv_zk_w.run(&word_zk, &wp_zk_w, &mut tv_zk_w).unwrap();
         sv_zk_w.run(&mul_zk, &mp_zk_w, &mut tv_zk_w).unwrap();
         assert!(sv_zk_w.run(&wiring_zk, &wire_zk_w, &mut tv_zk_w).is_err(), "ZK word<->mul mismatch must fail WiringZk verifier");
+    }
+
+    #[test]
+    fn uniform_block_carry_automata_match_naive_odd_counts_and_strides() {
+        let mut rng = XofRng::from_seed([0xA7; 32]);
+        let mut rand_ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
+        let counts = [1usize, 3, 5, 7, 13, 17, 31, 33, 63, 65, 127];
+        let shapes = [
+            (0usize, 0usize), (0, 5), (1, 0), (1, 3), (2, 1), (2, 6),
+            (3, 2), (4, 3), (5, 7), (6, 5), (7, 11), (8, 9), (16, 13),
+        ];
+        let bit_w: [BinExt; 64] = core::array::from_fn(|_| rand_ext());
+
+        for count in counts {
+            let iv = count.next_power_of_two().trailing_zeros() as usize;
+            let r_r: Vec<BinExt> = (0..iv).map(|_| rand_ext()).collect();
+            let eq_r = eq_table(&r_r);
+
+            for idx_base in [0usize, 1, 3, 31, u32::MAX as usize] {
+                let naive = (0..count).fold(BinExt::ZERO, |acc, r| {
+                    let x = (idx_base as u64) + r as u64;
+                    let bits = (0..64).fold(BinExt::ZERO, |s, k| {
+                        if ((x >> k) & 1) == 1 { s ^ bit_w[k] } else { s }
+                    });
+                    acc ^ (eq_r[r] * bits)
+                });
+                assert_eq!(
+                    eval_index_bit_sum(&r_r, count, idx_base, &bit_w),
+                    naive,
+                    "index automaton count={count} idx_base={idx_base}"
+                );
+            }
+
+            for (stride, off) in shapes {
+                let rho_w: Vec<BinExt> = (0..18).map(|_| rand_ext()).collect();
+                let coeff = rand_ext();
+                if stride == 0 {
+                    // This is the dedicated stride==0 branch in eval_step_weight.
+                    let point = coeff * eq_at_index(&rho_w, off);
+                    let naive = (0..count).fold(BinExt::ZERO, |acc, r| acc ^ (eq_r[r] * point));
+                    assert_eq!(
+                        point * eq_prefix_sum(&r_r, count),
+                        naive,
+                        "zero-stride prefix count={count} off={off}"
+                    );
+                    continue;
+                }
+
+                let tz = stride.trailing_zeros() as usize;
+                let s_odd = stride >> tz;
+                let base_hi = off >> tz;
+                let lo_mask = (1usize << tz) - 1;
+                let lo_wt = if tz == 0 {
+                    BinExt::ONE
+                } else {
+                    eq_at_index(&rho_w[..tz], off & lo_mask)
+                };
+                let weights: [BinExt; 4] = core::array::from_fn(|_| rand_ext());
+                let init_dp: Vec<BinExt> = weights.iter().map(|&w| w * lo_wt).collect();
+                let rho_hi = &rho_w[tz..];
+                let naive = (0..count).fold(BinExt::ZERO, |acc, r| {
+                    weights.iter().enumerate().fold(acc, |acc, (d, &w)| {
+                        let scattered = w * lo_wt * eq_r[r]
+                            * eq_at_index(rho_hi, base_hi + d + r * s_odd);
+                        acc ^ scattered
+                    })
+                });
+                assert_eq!(
+                    eval_affine_cluster_sum(&r_r, count, rho_hi, base_hi, s_odd, &init_dp),
+                    naive,
+                    "affine automaton count={count} stride={stride} off={off}"
+                );
+            }
+        }
     }
 
     #[test]

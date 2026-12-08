@@ -245,7 +245,18 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             v[COMMITTEE_ROOT..COMMITTEE_ROOT + n].copy_from_slice(&data[33 + n..33 + pk_len]);
             save_latch(&mut v, &BeltLatchFixedState::new_empty())
         }
-        (SPEND_ATOMIC_1TX, [vault, recipient]) => spend_atomic_1tx(id, vault, recipient, data),
+        (SPEND_ATOMIC_1TX, [vault, recipient]) => {
+            spend_atomic_1tx(id, vault, recipient, data, None)
+        }
+        (SPEND_ATOMIC_1TX_POOL, [vault, recipient]) if data.len() > POOL_BINDING_BYTES => {
+            let (binding, spend) = data.split_at(POOL_BINDING_BYTES);
+            let binding: &[u8; POOL_BINDING_BYTES] = field(binding, 0);
+            // A zero pool id or leaf names no deposit.
+            if binding[..32] == [0u8; 32] || binding[32..] == [0u8; 32] {
+                return Err(BAD);
+            }
+            spend_atomic_1tx(id, vault, recipient, spend, Some(binding))
+        }
         (OPEN_PQ_STAGE, [writer, vault, stage, system])
             if data.len() == 32 && system.address() == &pinocchio_system::ID =>
         {
@@ -306,12 +317,15 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
     }
 }
 
+/// `data` is `amount_le8 || sig`. With a `binding` the signature is checked over
+/// [`pool_spend_digest_1tx_with`] of it, and over [`spend_digest_1tx_with`] otherwise.
 #[inline(never)]
 fn spend_atomic_1tx(
     id: &Address,
     vault: &mut AccountView,
     recipient: &mut AccountView,
     data: &[u8],
+    binding: Option<&[u8; POOL_BINDING_BYTES]>,
 ) -> ProgramResult {
     if !vault.owned_by(id) || vault.data_len() != VAULT_BYTES {
         return Err(STATE);
@@ -359,13 +373,13 @@ fn spend_atomic_1tx(
         VAULT_PROFILE_EV80_1TX => {
             let pk_seed = field::<EV80_N>(&v, COMMITTEE_SEED);
             let pk_root = field::<EV80_N>(&v, COMMITTEE_ROOT);
-            let digest = spend_digest_1tx_with(
-                &SolKeccak256,
+            let digest = atomic_digest(
                 &domain,
                 &vault_addr,
                 profile,
                 pk_seed,
                 pk_root,
+                binding,
                 &recipient_addr,
                 amount,
                 leaf,
@@ -382,13 +396,13 @@ fn spend_atomic_1tx(
         VAULT_PROFILE_CAT1_1TX => {
             let pk_seed = field::<CAT1_N>(&v, COMMITTEE_SEED);
             let pk_root = field::<CAT1_N>(&v, COMMITTEE_ROOT);
-            let digest = spend_digest_1tx_with(
-                &SolKeccak256,
+            let digest = atomic_digest(
                 &domain,
                 &vault_addr,
                 profile,
                 pk_seed,
                 pk_root,
+                binding,
                 &recipient_addr,
                 amount,
                 leaf,
@@ -412,6 +426,45 @@ fn spend_atomic_1tx(
     drop(v);
     vault.set_lamports(remaining);
     credit(recipient, amount)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn atomic_digest(
+    domain: &[u8; 32],
+    vault: &[u8; 32],
+    profile: u8,
+    pk_seed: &[u8],
+    pk_root: &[u8],
+    binding: Option<&[u8; POOL_BINDING_BYTES]>,
+    recipient: &[u8; 32],
+    amount: u64,
+    leaf: u32,
+) -> [u8; 32] {
+    match binding {
+        Some(binding) => pool_spend_digest_1tx_with(
+            &SolKeccak256,
+            domain,
+            vault,
+            profile,
+            pk_seed,
+            pk_root,
+            binding,
+            recipient,
+            amount,
+            leaf,
+        ),
+        None => spend_digest_1tx_with(
+            &SolKeccak256,
+            domain,
+            vault,
+            profile,
+            pk_seed,
+            pk_root,
+            recipient,
+            amount,
+            leaf,
+        ),
+    }
 }
 
 #[inline(never)]

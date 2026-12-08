@@ -1,5 +1,5 @@
 //! Zero-alloc `#![no_std]` fixed-size 32-peak Keccak-256 Merkle Mountain Range (MMR) accumulator
-//! (`StatementMmrAccumulator`, `1,616 B` constant size forever for up to `2^32` verified statements).
+//! (`StatementMmrAccumulator`, `1,648 B` constant size forever for up to `2^32` verified statements).
 //!
 //! * Appending a verified statement leaf costs `O(trailing_ones(leaf_count))` `sol_keccak256` calls
 //!   and **0 new lamports** forever (zero resize, zero per-proof PDA bloat!).
@@ -79,32 +79,52 @@ pub fn compute_mmr_root<H: Keccak256Oracle>(h: &H, leaf_count: u64, peaks_bytes:
     h.keccak256(&buf[..len])
 }
 
-/// Initialize a zeroed `1,616 B` `StatementMmrAccumulator` account slice.
-pub fn mmr_init<H: Keccak256Oracle>(h: &H, mmr: &mut [u8], namespace: &[u8; 32]) -> Result<(), u32> {
+/// Initialize a zeroed `1,648 B` `StatementMmrAccumulator` account slice. An all-zero
+/// `pinned_vk_digest` leaves the namespace open; a nonzero digest restricts every later append.
+pub fn mmr_init<H: Keccak256Oracle>(
+    h: &H,
+    mmr: &mut [u8],
+    namespace: &[u8; 32],
+    pinned_vk_digest: &Digest,
+) -> Result<(), u32> {
     if mmr.len() != MMR_BYTES {
         return Err(ERR_INVALID_MMR);
     }
     mmr[0..8].copy_from_slice(MMR_MAGIC);
-    mmr[MMR_NAMESPACE..MMR_LEAF_COUNT].copy_from_slice(namespace);
+    mmr[MMR_NAMESPACE..MMR_PINNED_VK_DIGEST].copy_from_slice(namespace);
+    mmr[MMR_PINNED_VK_DIGEST..MMR_LEAF_COUNT].copy_from_slice(pinned_vk_digest);
     wr_u64(mmr, MMR_LEAF_COUNT, 0);
     let empty_root = compute_mmr_root(h, 0, &mmr[MMR_PEAKS..MMR_RECENT_RING]);
     mmr[MMR_ROOT..MMR_PEAKS].copy_from_slice(&empty_root);
     Ok(())
 }
 
-/// Append `leaf` into a `1,616 B` `StatementMmrAccumulator` account slice in-place.
-/// Returns the assigned 0-based `leaf_index` (`old leaf_count`).
+/// Append one verified statement into a `1,648 B` `StatementMmrAccumulator` in-place.
+/// Returns the assigned 0-based `leaf_index` (`old leaf_count`). A VK-pinned accumulator rejects
+/// a foreign VK before hashing or mutating any accumulator state.
 #[inline(never)]
-pub fn mmr_append<H: Keccak256Oracle>(h: &H, mmr: &mut [u8], leaf: &Digest) -> Result<u64, u32> {
+pub fn mmr_append<H: Keccak256Oracle>(
+    h: &H,
+    mmr: &mut [u8],
+    vk_digest: &Digest,
+    statements_root: &Digest,
+    batch_count: u16,
+    security_tier: u8,
+) -> Result<u64, u32> {
     if mmr.len() != MMR_BYTES || &mmr[0..8] != MMR_MAGIC {
         return Err(ERR_INVALID_MMR);
     }
+    let pinned = &mmr[MMR_PINNED_VK_DIGEST..MMR_LEAF_COUNT];
+    if pinned.iter().any(|&b| b != 0) && pinned != vk_digest {
+        return Err(ERR_VK_MISMATCH);
+    }
+    let leaf = hash_stmt_leaf(h, vk_digest, statements_root, batch_count, security_tier);
     let idx = rd_u64(mmr, MMR_LEAF_COUNT);
     if idx >= (1u64 << MMR_MAX_PEAKS) - 1 {
         return Err(ERR_INVALID_MMR);
     }
     // Carry-merge across trailing 1-bits of `idx` (binary counter carry = exact MMR mountain merge!).
-    let mut cur = *leaf;
+    let mut cur = leaf;
     let mut lvl = 0usize;
     while ((idx >> lvl) & 1) == 1 {
         let off = MMR_PEAKS + lvl * 32;
@@ -120,7 +140,7 @@ pub fn mmr_append<H: Keccak256Oracle>(h: &H, mmr: &mut [u8], leaf: &Digest) -> R
     // Record leaf in recent 16-entry ring buffer for `< 1,000 CU` fast-path inclusion checks.
     let ring_slot = (idx as usize) & (MMR_RECENT_RING_LEN - 1);
     let ring_off = MMR_RECENT_RING + ring_slot * 32;
-    mmr[ring_off..ring_off + 32].copy_from_slice(leaf);
+    mmr[ring_off..ring_off + 32].copy_from_slice(&leaf);
 
     let new_count = idx + 1;
     wr_u64(mmr, MMR_LEAF_COUNT, new_count);
@@ -129,7 +149,7 @@ pub fn mmr_append<H: Keccak256Oracle>(h: &H, mmr: &mut [u8], leaf: &Digest) -> R
     Ok(idx)
 }
 
-/// Verify inclusion of `leaf` at `leaf_index` against a `1,616 B` `StatementMmrAccumulator`.
+/// Verify inclusion of `leaf` at `leaf_index` against a `1,648 B` `StatementMmrAccumulator`.
 ///
 /// * If `siblings.is_empty()` and `leaf_count - leaf_index <= 16`: checks `recent_ring` directly
 ///   (`0` extra hashes, `< 1,000 CU`!).
@@ -259,7 +279,7 @@ mod tests {
     fn mmr_append_and_verify_all_historical_and_recent_leaves() {
         let h = HostKeccak256;
         let mut mmr = [0u8; MMR_BYTES];
-        mmr_init(&h, &mut mmr, &[0xAB; 32]).unwrap();
+        mmr_init(&h, &mut mmr, &[0xAB; 32], &[0u8; 32]).unwrap();
 
         #[cfg(feature = "std")]
         let mut tracker = host::HostMmr::new();
@@ -269,13 +289,13 @@ mod tests {
             let mut sr = [0u8; 32];
             vk[0..8].copy_from_slice(&n.to_le_bytes());
             sr[0..8].copy_from_slice(&(n ^ 0xDEAD_BEEF).to_le_bytes());
-            let leaf = hash_stmt_leaf(&h, &vk, &sr, 4, 1);
-            let idx = mmr_append(&h, &mut mmr, &leaf).unwrap();
+            let idx = mmr_append(&h, &mut mmr, &vk, &sr, 4, 1).unwrap();
             assert_eq!(idx, n);
             assert_eq!(rd_u64(&mmr, MMR_LEAF_COUNT), n + 1);
 
             #[cfg(feature = "std")]
             {
+                let leaf = hash_stmt_leaf(&h, &vk, &sr, 4, 1);
                 assert_eq!(tracker.push(leaf), n);
                 // Verify EVERY leaf `0..=n` via full historical peak proof!
                 for k in 0..=n {
@@ -321,5 +341,25 @@ mod tests {
             bad_recent[0] ^= 1;
             assert_eq!(mmr_verify_inclusion(&h, &mmr, 39, &bad_recent, &[]), Err(ERR_MMR_INCLUSION));
         }
+    }
+
+    #[test]
+    fn vk_pinned_mmr_rejects_foreign_vk_without_mutation() {
+        let h = HostKeccak256;
+        let pinned_vk = [0x42; 32];
+        let foreign_vk = [0x24; 32];
+        let statements_root = [0xA5; 32];
+        let mut mmr = [0u8; MMR_BYTES];
+        mmr_init(&h, &mut mmr, &[0xAB; 32], &pinned_vk).unwrap();
+        let before = mmr;
+
+        assert_eq!(
+            mmr_append(&h, &mut mmr, &foreign_vk, &statements_root, 1, 1),
+            Err(ERR_VK_MISMATCH)
+        );
+        assert_eq!(mmr, before, "a rejected append must be atomic");
+        assert_eq!(mmr_append(&h, &mut mmr, &pinned_vk, &statements_root, 1, 1), Ok(0));
+        let leaf = hash_stmt_leaf(&h, &pinned_vk, &statements_root, 1, 1);
+        mmr_verify_inclusion(&h, &mmr, 0, &leaf, &[]).unwrap();
     }
 }

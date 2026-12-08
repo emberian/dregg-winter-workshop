@@ -8,14 +8,18 @@
 //!   holds unconditionally on additive domains over proper subfields (`GF(2^64) ⊂ GF(2^192)`).
 //! * `32 B` (`256`-bit) `sol_keccak256` Merkle commitments (`123.36` bits QROM at `t = 2^40`,
 //!   `126.0` bits classical at `t = 2^64`).
-//! * `pow_bits = 24` (`12.0` bits Grover-halved QROM, `24.0` bits classical), `q = 190` queries:
-//!   * `m = 10..11`: `qrom_bits = 81.31 >= 80.0`, `classical_bits = 113.99 >= 104.0`
-//!   * `m = 12`: `qrom_bits = 81.25 >= 80.0`, `classical_bits = 112.99 >= 104.0`
-//!   * `m = 13`: `qrom_bits = 81.18 >= 80.0`, `classical_bits = 111.99 >= 104.0`
-//!   * `m = 14`, `m = 15`: same rate, radius, query count and grinding. The figures above lose
-//!     about `0.1` to `0.3` QROM bits and `1.0` classical bit per extra code variable, which puts
-//!     these two near `81.0 / 110.99` and `80.7 / 109.99`. That is an extrapolation of the
-//!     `m = 11..13` series, not a recomputation.
+//! * `pow_bits = 24` (`12.0` bits Grover-halved QROM, `24.0` bits classical), `q = 190` queries.
+//!   The exact `[BCIKS20]` unique-decoding MCA term is `192 - d0`; it, not query count alone,
+//!   caps classical ROM security at the largest dimensions. `[CDHZ25]` is evaluated at `t = 2^40`
+//!   quantum queries and `t = 2^64` classical queries (no extrapolation):
+//!   * `m = 10`: `qrom = 81.366940`, `classical = 114.794772`, `rbr_classical = 178.795383`
+//!   * `m = 11`: `qrom = 81.364634`, `classical = 113.893740`, `rbr_classical = 177.894067`
+//!   * `m = 12`: `qrom = 81.360033`, `classical = 112.945892`, `rbr_classical = 176.946061`
+//!   * `m = 13`: `qrom = 81.350876`, `classical = 111.972692`, `rbr_classical = 175.972779`
+//!   * `m = 14`: `qrom = 81.332733`, `classical = 110.986281`, `rbr_classical = 174.986325`
+//!   * `m = 15`: `qrom = 81.297117`, `classical = 109.993124`, `rbr_classical = 173.993146`
+//!   Everyday80 is `>= 81.29` QROM bits at `2^40` and `>= 109.99` classical ROM bits at
+//!   `2^64`. The separate host QROM-128 profile uses `Ext5 = GF(2^320)` at `t = 2^64`.
 
 use crate::field::{CosetDomain, EXT3_BYTES, Ext3, GF2_64, PreMulExt3, eq_at_index};
 use crate::keccak::{Digest, Keccak256Oracle};
@@ -407,6 +411,47 @@ pub fn eval_phi(alpha: Ext3, mut x: Ext3) -> Ext3 {
 mod tests {
     use super::*;
     use crate::field::{fill_eq_table, xor_transform_ext3};
+
+    #[test]
+    fn everyday80_security_is_recomputed_not_extrapolated() {
+        fn sum_bits(a: f64, b: f64) -> f64 {
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            lo - (1.0 + (lo - hi).exp2()).log2()
+        }
+        fn security(p: &BaseFoldParams) -> (f64, f64, f64) {
+            let per_query = -(9.0f64 / 16.0).log2();
+            let mca = 192.0 - p.d0() as f64;
+            let rounds = 6 + p.code_word_vars + p.num_trees + 1;
+            let pair = 80.0
+                + (2 * rounds + 1) as f64 * (-40.0f64).exp2() * core::f64::consts::LOG2_E;
+            let rbr_qrom = sum_bits(p.queries as f64 * per_query + 0.5 * p.pow_bits as f64, mca);
+            let qrom = sum_bits(rbr_qrom - 8.322 - pair, 123.36) - 0.023;
+            let rbr_classical = sum_bits(p.queries as f64 * per_query + p.pow_bits as f64, mca);
+            let classical = sum_bits(rbr_classical - 64.0, 126.0);
+            (qrom, classical, rbr_classical)
+        }
+
+        let expected = [
+            (81.366_940_122_038, 114.794_771_674_371, 178.795_382_836_860),
+            (81.364_634_209_692, 113.893_739_605_726, 177.894_066_853_183),
+            (81.360_033_412_513, 112.945_891_709_804, 176.946_061_347_322),
+            (81.350_875_601_813, 111.972_692_203_280, 175.972_778_609_925),
+            (81.332_732_550_219, 110.986_281_491_257, 174.986_325_102_804),
+            (81.297_116_916_480, 109.993_124_439_621, 173.993_146_348_903),
+        ];
+        for (wv, &(eq, ec, er)) in (8..=13).zip(expected.iter()) {
+            let p = BaseFoldParams::everyday80(wv).unwrap();
+            assert_eq!((p.queries, p.pow_bits), (190, 24));
+            let (q, c, r) = security(&p);
+            assert!((q - eq).abs() < 1e-9, "m={} qrom {q} != {eq}", p.code_word_vars);
+            assert!((c - ec).abs() < 1e-9, "m={} classical {c} != {ec}", p.code_word_vars);
+            assert!((r - er).abs() < 1e-9, "m={} RBR {r} != {er}", p.code_word_vars);
+            assert!(q >= 80.0 && c >= 109.9 && r >= 173.99);
+            if p.code_word_vars >= 14 {
+                assert!(q >= 81.0, "m={} QROM floor regressed", p.code_word_vars);
+            }
+        }
+    }
 
     #[test]
     fn tower_basis_dot_and_ring_switching_match_dense_sum() {
