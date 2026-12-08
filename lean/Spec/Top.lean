@@ -8,8 +8,8 @@ import Spec.ThresholdQuorumPhaseSim
 /-!
 # Top-Level Formal Specification (`Spec/Top.lean`)
 
-Single authoritative Lean 4 (`v4.36.0`, standalone `Init` core, zero `sorry`, zero `native_decide`,
-zero custom `axiom`s) specification uniting all four cryptographic, coding-theoretic, onion-routing,
+Single authoritative Lean 4 (`v4.36.0`, standalone `Init` core) specification uniting all four cryptographic,
+coding-theoretic, onion-routing,
 and on-chain settlement pillars of the shipped `(t, N, e)` grief-repellent Shamir + `Ed448` + `Dispute58`
 architecture — together with **sharp cryptanalytic attack floors** and compile-time
 `#guard_msgs in #print axioms` verification on every headline theorem!

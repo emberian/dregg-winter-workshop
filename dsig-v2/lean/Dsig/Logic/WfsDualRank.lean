@@ -23,7 +23,7 @@ ground normal Datalog programs (`H(r) <- B+(r), ~B-(r)`) and proves **`wfs_dualR
      per-rule `Borrow64Eq` and closure constraints;
    - Proves `emitWfsDualRankCircuit_wf` (`SlabCircuit.WF`), `emitWfsDualRankCircuit_sound`,
      `circuit_rejects_clark_circular_spoof`, and `circuit_rejects_even_neg_cycle_2val_spoof`,
-     together with `buildWfsDualRankWitness`, under standard Lean axioms only.
+     together with `buildWfsDualRankWitness`.
 -/
 
 namespace Dsig.Logic.WfsDualRank

@@ -4,7 +4,7 @@ import Dsig.Crypto.TailExtraction
 # `Dsig.Crypto.PikkuFoldSound` — Formal Reductions for `TTRP-PikkuFold` & `Radix8-Ajtai-Dot4`
 
 Mechanizes the cryptographic soundness invariants of
-`crates/dsig-lattice-pcs/src/{radix8_ajtai.rs, pikkufold.rs, ring71.rs}` with **0 `sorry`**:
+`crates/dsig-lattice-pcs/src/{radix8_ajtai.rs, pikkufold.rs, ring71.rs}`:
 
 1. **Elementary `[LS18]` Gaussian-Norm Unit Theorem for `p ≡ 5 (mod 8)` (`Q_6^*` & `Q_8^*`)**:
    Proves for every prime `p` with `p % 8 = 5` and `r^2 ≡ -1 (mod p)` that any `(y0, y1) ∈ ℤ²`

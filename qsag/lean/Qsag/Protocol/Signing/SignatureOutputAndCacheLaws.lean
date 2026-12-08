@@ -3,8 +3,8 @@ module
 # Qsag.Protocol.Signing.SignatureOutputAndCacheLaws — First-Success WOTS+C Grinding Coupling & Waistband Cache Laws
 
 Self-contained Lean 4.35 cryptanalytic output-distribution and cache-soundness foundation over
-`Qsag.HashSigs` and `Qsag.HypertreeEufCma` (`0 sorry`, `0 Classical.choice`, `0 native_decide`,
-`0 bv_decide`, `0 grind`):
+`Qsag.HashSigs` and `Qsag.HypertreeEufCma`. Every proof is constructive
+(`0 Classical.choice`):
 1. **First-Success WOTS+C Grinding Coupling, Tail-Abort & Non-First-Hit Bias
    (`firstValidCounter_some_iff`, `firstValidCounter_none_iff`, `grindTswCounter_4_128_192_eq_firstValidCounter`,
    `threshold_standalone_grinding_coupling`, `tooth_non_first_hit_lsb_bias_positive_tvd`)**:

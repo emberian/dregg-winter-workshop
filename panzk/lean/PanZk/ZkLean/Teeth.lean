@@ -346,7 +346,7 @@ theorem bvarRange_nonzero_cutoff_sound :
   · exact (Row.unpack_pack 4 0 0 70000 70001 0 (by decide) (by decide) (by decide) (by decide)
       (by decide) (by decide)).2.2.2.2.1
 
-/-! ## 7. No `sorry`, no dangling locals -/
+/-! ## 7. Undeclared constants and dangling locals are refused -/
 
 /-- `sorryAx` is not a constant of `E` (no environment has axioms). -/
 def sorryAx : Nat := 999

@@ -12,7 +12,7 @@ import Qsag.Tactic.AssuranceKit
 /-
 # Qsag.Exec.PosixCrashWal — Conditional storage contracts and crash safety models
 
-Choice-free formalization (`0` proof gaps, `0` custom axioms, `≤ 12` `@[expose]`)
+Choice-free formalization (`≤ 12` `@[expose]`)
 of explicitly contracted three-tier crash semantics, POSIX inode/dentry/symlink/`flock` behavior,
 `CuttleFS`/`fsyncgate` sticky I/O-error handle poisoning, dual-bound `lockGenesisId` inode sealing,
 unified `CeremonyJournalRecord` crash-prefix atomicity, and reserve-before-sign multi-crash safety:

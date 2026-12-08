@@ -2,7 +2,7 @@ module
 /-
 # Qsag.Protocol.Signing.JortsKeccakProfiles — `WOTS+C` Target-Sum `T` Security Bounds for Native `sol_keccak256` Profiles
 
-Constructive Lean 4.35 certification (`0 sorry`, `0 Classical.choice`, axioms `{propext, Quot.sound}`)
+Constructive Lean 4.35 certification (`0 Classical.choice`, axioms `{propext, Quot.sound}`)
 of the Solana `sol_keccak256` `JortsKeccak256` custody profiles (`Ev80-1TX`, `Std128`, `Cat1-1TX`):
 1. Exact 16-byte little-endian `KeccakAdrs` framing injectivity (`encodeKeccakAdrs_injective`),
    guaranteeing prefix-disjoint addressable domain separation across all profiles and roles.

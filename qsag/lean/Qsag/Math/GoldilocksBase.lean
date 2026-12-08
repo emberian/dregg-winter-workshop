@@ -2,7 +2,7 @@ module
 /-
 # Qsag.Math.Goldilocks — Commutative Rings, Goldilocks Field, Ext2 & Root Bounds
 
-Self-contained Lean 4.35 algebraic foundation (`Init` only, 0 Mathlib, 0 sorry, 0 custom axioms):
+Self-contained Lean 4.35 algebraic foundation (`Init` only, 0 Mathlib):
 1. `CommRingOps R`, `LawfulCommRing R`, and `NoZeroDivisors R` with derived ring identities.
 2. Canonical 64-bit `Goldilocks` prime field ($p = 2^{64} - 2^{32} + 1 = 18446744069414584321$)
    backed by hardware-exact 128-to-64 shift/mask modular reduction (`goldilocksReduce128Spec_sound`).

@@ -1638,7 +1638,7 @@ inductive MirRssMlDsaAbort where
   | epochReplayOrOverflow
   | attemptRejected (leak : MirMlDsaAttemptLeakage)
 
-/-- Kernel-constructive `UInt64` equality check (`0` axioms). -/
+/-- Kernel-constructive `UInt64` equality check. -/
 def u64Eq (a b : UInt64) : Bool :=
   match UInt64.decEq a b with
   | isTrue _ => true
