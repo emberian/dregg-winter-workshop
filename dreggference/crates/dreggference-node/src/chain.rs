@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Unified Solana chain client abstraction ([`ChainClient`]) with two real backends:
-//! - [`LiteSvmChainClient`]: executes compiled SBF `.so` inside Agave's `LiteSVM`.
+//! Unified Solana chain client abstraction ([`ChainClient`]) with two backends:
 //! - [`RpcChainClient`]: talks real Solana JSON-RPC 2.0 over HTTP/HTTPS (`http://127.0.0.1:8899`
-//!   or `https://api.devnet.solana.com`), strictly refusing Solana Mainnet-Beta.
+//!   or `https://api.devnet.solana.com`), strictly refusing Solana Mainnet-Beta. This is the only
+//!   backend in a default build.
+//! - `LiteSvmChainClient` (feature `litesvm-harness`): executes compiled SBF `.so` inside Agave's
+//!   `LiteSVM`, for tests and local harnesses. The release node does not link the simulator.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -12,31 +13,31 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dreggference_sdk::{
     config_pda, ix_loader_close_buffer, ix_loader_init_buffer,
-    ix_loader_write_buffer, loader_program_address, model_pda, operator_bond_pda, registry_pda,
+    ix_loader_write_buffer, loader_program_address, model_pda, operator_bond_pda,
     LOADER_BUFFER_HEADER, LOADER_WRITE_CHUNK,
 };
 use dreggference_wire::tab_escrow::TabEscrow;
 use dreggference_wire::protocol::{
-    ModelRecord, OperatorBond, OperatorRegistry, ProtocolConfig,
+    ModelRecord, OperatorBond, ProtocolConfig,
 };
-use litesvm::LiteSVM;
 use serde_json::{json, Value};
-use solana_account::Account;
 use solana_address::Address;
-use solana_clock::Clock;
 use solana_hash::Hash;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
 use solana_message::Message;
-use solana_program_option::COption;
 use solana_program_pack::Pack;
 use solana_signer::Signer;
 use solana_system_interface::instruction as system_ix;
 use solana_transaction::Transaction;
-use spl_token_2022_interface::state::{
-    Account as TokenAccountState, AccountState, Mint as TokenMintState,
-};
+use spl_token_2022_interface::state::Account as TokenAccountState;
 use thiserror::Error;
+
+#[cfg(feature = "litesvm-harness")]
+#[path = "chain_litesvm.rs"]
+mod litesvm_backend;
+#[cfg(feature = "litesvm-harness")]
+pub use litesvm_backend::{LiteSvmChainClient, LiteSvmDisputeExecutor};
 
 /// Canonical Solana Mainnet-Beta genesis hash (strictly blocked by safety rail).
 pub const MAINNET_GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
@@ -77,6 +78,15 @@ pub struct ProgramAccount {
     pub lamports: u64,
 }
 
+/// Summary of an on-chain account returned by `getAccountInfo`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountInfoSummary {
+    pub owner: Address,
+    pub lamports: u64,
+    pub executable: bool,
+    pub data: Vec<u8>,
+}
+
 /// Chain client interface shared across CLI, worker, watcher, and integration tests.
 pub trait ChainClient {
     fn get_slot(&self) -> Result<u64, ChainError>;
@@ -90,6 +100,7 @@ pub trait ChainClient {
         }
         Ok(())
     }
+    fn get_account_info(&self, address: &Address) -> Result<Option<AccountInfoSummary>, ChainError>;
     fn get_account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, ChainError>;
     fn get_account_owner(&self, address: &Address) -> Result<Option<Address>, ChainError>;
     fn get_lamports(&self, address: &Address) -> Result<u64, ChainError>;
@@ -125,15 +136,6 @@ pub trait ChainClient {
             .ok_or_else(|| ChainError::AccountNotFound(pda.to_string()))?;
         ProtocolConfig::unpack(&data)
             .ok_or_else(|| ChainError::Decode("failed to unpack ProtocolConfig".into()))
-    }
-
-    fn fetch_registry(&self, program_id: &Address) -> Result<OperatorRegistry, ChainError> {
-        let (pda, _) = registry_pda(program_id);
-        let data = self
-            .get_account_data(&pda)?
-            .ok_or_else(|| ChainError::AccountNotFound(pda.to_string()))?;
-        OperatorRegistry::unpack(&data)
-            .ok_or_else(|| ChainError::Decode("failed to unpack OperatorRegistry".into()))
     }
 
     fn fetch_model(&self, program_id: &Address, model_id: u64) -> Result<ModelRecord, ChainError> {
@@ -208,260 +210,6 @@ pub trait ChainClient {
     ) -> Result<TxReceipt, ChainError> {
         let close = ix_loader_close_buffer(buffer, &payer.pubkey(), &payer.pubkey());
         self.send_and_confirm(&[close], payer, &[payer])
-    }
-}
-
-// ===============================================================================================
-// LiteSVM In-Process Real Agave SBF VM Backend
-// ===============================================================================================
-
-pub struct LiteSvmChainClient {
-    pub svm: LiteSVM,
-    indexed_accounts: BTreeSet<Address>,
-}
-
-impl LiteSvmChainClient {
-    pub fn new() -> Self {
-        let mut svm = LiteSVM::new();
-        // The same spec-compliant precompile the tab end-to-end harness runs: inline (`0xFFFF`)
-        // and cross-instruction (`Instructions` sysvar) offsets both behave as on Solana L1.
-        crate::channel::install_full_ed25519_precompile(&mut svm);
-        Self {
-            svm,
-            indexed_accounts: BTreeSet::new(),
-        }
-    }
-
-    pub fn load_program_from_file(
-        &mut self,
-        program_id: Address,
-        so_path: &Path,
-    ) -> Result<(), ChainError> {
-        self.svm
-            .add_program_from_file(program_id, so_path)
-            .map_err(|e| ChainError::Rpc(format!("load SBF {}: {e:?}", so_path.display())))
-    }
-
-    pub fn set_program_authority(
-        &mut self,
-        program_id: &Address,
-        authority: &Address,
-    ) -> Result<(), ChainError> {
-        let pdata = dreggference_sdk::program_data_address(program_id);
-        let mut bytes = vec![0u8; 45];
-        bytes[..4].copy_from_slice(&3u32.to_le_bytes());
-        bytes[12] = 1;
-        bytes[13..45].copy_from_slice(authority.as_ref());
-        self.set_raw_account(pdata, bytes, loader_program_address())
-    }
-
-    pub fn warp_to_slot(&mut self, slot: u64) {
-        let mut clock = self.svm.get_sysvar::<Clock>();
-        clock.slot = slot;
-        self.svm.set_sysvar::<Clock>(&clock);
-    }
-
-    pub fn advance_slots(&mut self, delta: u64) -> u64 {
-        let next = self.get_slot().unwrap_or(0).saturating_add(delta);
-        self.warp_to_slot(next);
-        next
-    }
-
-    pub fn set_raw_account(
-        &mut self,
-        address: Address,
-        data: Vec<u8>,
-        owner: Address,
-    ) -> Result<(), ChainError> {
-        let lamports = self
-            .svm
-            .minimum_balance_for_rent_exemption(data.len())
-            .max(1);
-        let acc = Account {
-            lamports,
-            data,
-            owner,
-            executable: false,
-            rent_epoch: 0,
-        };
-        self.svm
-            .set_account(address, acc)
-            .map_err(|e| ChainError::Rpc(format!("set_raw_account: {e:?}")))?;
-        self.indexed_accounts.insert(address);
-        Ok(())
-    }
-
-    pub fn create_mint(
-        &mut self,
-        mint_addr: Address,
-        token_program: Address,
-        mint_authority: Address,
-        decimals: u8,
-    ) -> Result<(), ChainError> {
-        let mint = TokenMintState {
-            mint_authority: COption::Some(mint_authority),
-            supply: 1_000_000_000_000_000,
-            decimals,
-            is_initialized: true,
-            freeze_authority: COption::None,
-        };
-        let mut data = vec![0u8; TokenMintState::LEN];
-        TokenMintState::pack(mint, &mut data)
-            .map_err(|e| ChainError::Decode(format!("pack mint: {e:?}")))?;
-        self.svm
-            .set_account(
-                mint_addr,
-                Account {
-                    lamports: 10_000_000,
-                    data,
-                    owner: token_program,
-                    executable: false,
-                    rent_epoch: 0,
-                },
-            )
-            .map_err(|e| ChainError::Rpc(format!("set_account mint: {e:?}")))?;
-        Ok(())
-    }
-
-    pub fn create_token_account(
-        &mut self,
-        token_program: Address,
-        mint: Address,
-        owner: Address,
-        amount: u64,
-    ) -> Result<Address, ChainError> {
-        let addr = Address::new_unique();
-        self.create_token_account_at(addr, token_program, mint, owner, amount)?;
-        Ok(addr)
-    }
-
-    pub fn create_token_account_at(
-        &mut self,
-        addr: Address,
-        token_program: Address,
-        mint: Address,
-        owner: Address,
-        amount: u64,
-    ) -> Result<(), ChainError> {
-        let acc = TokenAccountState {
-            mint,
-            owner,
-            amount,
-            delegate: COption::None,
-            state: AccountState::Initialized,
-            is_native: COption::None,
-            delegated_amount: 0,
-            close_authority: COption::None,
-        };
-        let mut data = vec![0u8; TokenAccountState::LEN];
-        TokenAccountState::pack(acc, &mut data)
-            .map_err(|e| ChainError::Decode(format!("pack token acc: {e:?}")))?;
-        self.svm
-            .set_account(
-                addr,
-                Account {
-                    lamports: 10_000_000,
-                    data,
-                    owner: token_program,
-                    executable: false,
-                    rent_epoch: 0,
-                },
-            )
-            .map_err(|e| ChainError::Rpc(format!("set_account token: {e:?}")))?;
-        Ok(())
-    }
-}
-
-impl Default for LiteSvmChainClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ChainClient for LiteSvmChainClient {
-    fn wait_for_slot(&mut self, target: u64) -> Result<(), ChainError> {
-        self.svm.warp_to_slot(target);
-        Ok(())
-    }
-
-    fn get_slot(&self) -> Result<u64, ChainError> {
-        Ok(self.svm.get_sysvar::<Clock>().slot)
-    }
-
-    fn get_account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, ChainError> {
-        Ok(self.svm.get_account(address).map(|a| a.data))
-    }
-
-    fn get_account_owner(&self, address: &Address) -> Result<Option<Address>, ChainError> {
-        Ok(self.svm.get_account(address).map(|a| a.owner))
-    }
-
-    fn get_lamports(&self, address: &Address) -> Result<u64, ChainError> {
-        Ok(self.svm.get_account(address).map(|a| a.lamports).unwrap_or(0))
-    }
-
-    fn get_program_accounts(
-        &self,
-        program_id: &Address,
-        discriminator: &[u8; 8],
-    ) -> Result<Vec<ProgramAccount>, ChainError> {
-        let mut out = Vec::new();
-        for addr in &self.indexed_accounts {
-            if let Some(acc) = self.svm.get_account(addr) {
-                if acc.owner == *program_id
-                    && acc.data.len() >= 8
-                    && &acc.data[..8] == discriminator
-                {
-                    out.push(ProgramAccount {
-                        address: *addr,
-                        data: acc.data,
-                        lamports: acc.lamports,
-                    });
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn send_and_confirm(
-        &mut self,
-        ixs: &[Instruction],
-        payer: &Keypair,
-        signers: &[&Keypair],
-    ) -> Result<TxReceipt, ChainError> {
-        self.svm.expire_blockhash();
-        let bh = self.svm.latest_blockhash();
-        let msg = Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh);
-        let tx = Transaction::new(signers, msg, bh);
-        let meta = self
-            .svm
-            .send_transaction(tx)
-            .map_err(|e| ChainError::TransactionFailed {
-                message: format!("{:?}", e.err),
-                logs: e.meta.logs.join("\n"),
-            })?;
-        for ix in ixs {
-            for acc in &ix.accounts {
-                if acc.is_writable {
-                    self.indexed_accounts.insert(acc.pubkey);
-                }
-            }
-        }
-        Ok(TxReceipt {
-            signature: meta.signature.to_string(),
-            slot: self.get_slot()?,
-            compute_units: meta.compute_units_consumed,
-            fee_lamports: meta.fee,
-            logs: meta.logs,
-        })
-    }
-
-    fn request_airdrop(&mut self, address: &Address, lamports: u64) -> Result<String, ChainError> {
-        let meta = self
-            .svm
-            .airdrop(address, lamports)
-            .map_err(|e| ChainError::Rpc(format!("airdrop failed: {:?}", e.err)))?;
-        Ok(meta.signature.to_string())
     }
 }
 
@@ -714,7 +462,7 @@ impl ChainClient for RpcChainClient {
                 for &(offset, chunk) in &remaining {
                     let ix = ix_loader_write_buffer(&buf.pubkey(), &payer.pubkey(), offset, chunk);
                     let msg = Message::new_with_blockhash(&[ix], Some(&payer.pubkey()), &bh);
-                    let tx = Transaction::new(&[payer], msg, bh);
+                    let tx = Transaction::new(&[payer], msg, bh.clone());
                     let wire = bincode::serialize(&tx)
                         .map_err(|e| ChainError::Decode(format!("serialize tx: {e}")))?;
                     let b64 = BASE64.encode(wire);
@@ -780,6 +528,39 @@ impl ChainClient for RpcChainClient {
         let res = self.rpc_call("getSlot", json!([{"commitment": "confirmed"}]))?;
         res.as_u64()
             .ok_or_else(|| ChainError::Rpc(format!("getSlot non-u64: {res}")))
+    }
+
+    fn get_account_info(&self, address: &Address) -> Result<Option<AccountInfoSummary>, ChainError> {
+        let res = self.rpc_call(
+            "getAccountInfo",
+            json!([address.to_string(), {"encoding": "base64", "commitment": "confirmed"}]),
+        )?;
+        let val = res.get("value").unwrap_or(&Value::Null);
+        if val.is_null() {
+            return Ok(None);
+        }
+        let owner_str = val
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ChainError::Decode(format!("missing owner: {val}")))?;
+        let owner = owner_str
+            .parse()
+            .map_err(|e| ChainError::Decode(format!("parse owner {owner_str}: {e}")))?;
+        let lamports = val.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
+        let executable = val.get("executable").and_then(|v| v.as_bool()).unwrap_or(false);
+        let b64 = val
+            .pointer("/data/0")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ChainError::Decode(format!("missing base64 data: {val}")))?;
+        let data = BASE64
+            .decode(b64)
+            .map_err(|e| ChainError::Decode(format!("base64 decode: {e}")))?;
+        Ok(Some(AccountInfoSummary {
+            owner,
+            lamports,
+            executable,
+            data,
+        }))
     }
 
     fn get_account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, ChainError> {
@@ -908,6 +689,13 @@ impl ChainClient for RpcChainClient {
                     std::thread::sleep(Duration::from_millis(600));
                     continue;
                 }
+                // Preflight simulated the transaction and the runtime or program refused it.
+                Err(ChainError::Rpc(msg)) if msg.contains("Transaction simulation failed") => {
+                    return Err(ChainError::TransactionFailed {
+                        message: msg,
+                        logs: String::new(),
+                    })
+                }
                 Err(e) => return Err(e),
             };
             let sig = res
@@ -986,53 +774,6 @@ pub fn load_keypair_file(path: &Path) -> Result<Keypair, ChainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreggference_sdk::{ed25519_program_address, instructions_sysvar_address};
-    use ed25519_dalek::{Signer, SigningKey};
-    use solana_instruction::AccountMeta;
-    use solana_signer::Signer as _;
-
-    /// One-signature `Ed25519SigVerify` data whose offsets point into instruction `ix` (or this
-    /// instruction for `u16::MAX`), followed by `tail`.
-    fn ed25519_ix(ix: u16, pk_off: u16, sig_off: u16, msg_off: u16, msg_len: u16, tail: &[u8]) -> Instruction {
-        let mut data = vec![1u8, 0];
-        for (v, x) in [(sig_off, ix), (pk_off, ix), (msg_off, msg_len)] {
-            data.extend_from_slice(&v.to_le_bytes());
-            data.extend_from_slice(&x.to_le_bytes());
-        }
-        data.extend_from_slice(&ix.to_le_bytes());
-        data.extend_from_slice(tail);
-        Instruction {
-            program_id: ed25519_program_address(),
-            accounts: vec![AccountMeta::new_readonly(instructions_sysvar_address(), false)],
-            data,
-        }
-    }
-
-    #[test]
-    fn litesvm_ed25519_precompile_resolves_cross_instruction_offsets() {
-        let mut chain = LiteSvmChainClient::new();
-        let payer = Keypair::new();
-        chain.request_airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
-        let sk = SigningKey::from_bytes(&[0x5A; 32]);
-        let msg = b"DRGCHN cross-instruction precompile offsets";
-        let (pk_off, sig_off, msg_off) = (16u16, 48u16, 112u16);
-        let mut tail = sk.verifying_key().to_bytes().to_vec();
-        tail.extend_from_slice(&sk.sign(msg).to_bytes());
-        tail.extend_from_slice(msg);
-        let n = msg.len() as u16;
-        // ix 0 carries the key, signature and message inline; ix 1 verifies the same triple by
-        // pointing at ix 0 through the Instructions sysvar.
-        let inline = ed25519_ix(u16::MAX, pk_off, sig_off, msg_off, n, &tail);
-        let cross = ed25519_ix(0, pk_off, sig_off, msg_off, n, &[]);
-        chain.send_and_confirm(&[inline.clone(), cross], &payer, &[&payer]).expect("cross-ix offsets verify");
-
-        // A message window shifted by one byte inside ix 0, or an instruction index past the
-        // transaction, must fail exactly as Solana's precompile does.
-        let shifted = ed25519_ix(0, pk_off, sig_off, msg_off + 1, n - 1, &[]);
-        assert!(chain.send_and_confirm(&[inline.clone(), shifted], &payer, &[&payer]).is_err());
-        let missing = ed25519_ix(5, pk_off, sig_off, msg_off, n, &[]);
-        assert!(chain.send_and_confirm(&[inline, missing], &payer, &[&payer]).is_err());
-    }
 
     #[test]
     fn rpc_client_strictly_blocks_mainnet_urls() {

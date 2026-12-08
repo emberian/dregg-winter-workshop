@@ -11,14 +11,16 @@ use std::path::{Path, PathBuf};
 
 use dreggference_node::binwire::QueryBinReq;
 use dreggference_node::channel::StreamAnswer;
+use dreggference_node::dsketch::{
+    build_direct_dsketch_from_ptq1, direct_dsketch_entry_name, DsketchReader,
+};
 use dreggference_node::gguf_import::{import_gguf, ImportManifest};
 use dreggference_node::http_node::{
     HttpWorkerClient, WorkerHttpServer, WorkerServerConfig, STREAM_CRS,
 };
 use dreggference_node::inference::{
-    ModelSketchBundle, Ptq1MatrixWorker, SecurityTier, StreamReinsPireClient, PTQ1_TILE_BYTES,
+    Ptq1MatrixWorker, SecurityTier, StreamReinsPireClient, PTQ1_TILE_BYTES,
 };
-use ed25519_dalek::SigningKey;
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
@@ -29,24 +31,16 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
     let w_int = worker.decode_int_weights().unwrap();
     let worker_kp = Keypair::new();
 
-    let bundle = ModelSketchBundle::build(
-        1,
-        security,
-        None,
-        &STREAM_CRS,
-        1,
-        &[worker.clone()],
-        Some(&SigningKey::from_bytes(&[0x91; 32])),
-    )
-    .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let sketch_path = dir.path().join("model.sketch");
-    bundle.write_file(&sketch_path).unwrap();
-    let loaded = ModelSketchBundle::load_file(&sketch_path, false).unwrap();
-    assert_eq!(loaded.manifest_root, bundle.manifest_root);
-    let sm = &loaded.matrices[0];
-    assert_eq!(sm.sketch.layer.params.n, if security == SecurityTier::Everyday80 { 2048 } else { 4096 });
-    assert_eq!((sm.entry.dim_k, sm.entry.dim_n), (k, n));
+    let sketch_path = dir.path().join("model.dsketch");
+    let params = security.stream_profile().params();
+    build_direct_dsketch_from_ptq1(&sketch_path, &params, &STREAM_CRS, 1, &[worker.clone()]).unwrap();
+    let loaded = DsketchReader::open(&sketch_path)
+        .unwrap()
+        .load_direct(&direct_dsketch_entry_name(0))
+        .unwrap();
+    assert_eq!(loaded.layer.params.n, if security == SecurityTier::Everyday80 { 2048 } else { 4096 });
+    assert_eq!((loaded.layer.k, loaded.layer.n_cols), (k as usize, n as usize));
 
     let program_id = Address::new_unique();
     let srv = WorkerHttpServer::start(
@@ -61,22 +55,25 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
             stream_params_override: None,
             fee_per_prompt: 3_000,
             rpc_url: None,
-            cheat_cell: None,
+            defense_cache_capacity: 4096,
             ed448_signer: None,
         },
     )
     .unwrap();
 
     let client = HttpWorkerClient::new(srv.base_url());
+    let (worker_lp, mask) = client.stream_params().unwrap().to_layer_and_mask(false).unwrap();
+    assert_eq!(worker_lp, loaded.layer, "DRGSKT04 direct layer must match the worker");
     // Ten ticks of 1,000 lamports: the 3,000-lamport prompt costs three.
-    let mut payer = common::open_sol_tab(&srv, program_id, worker_kp.pubkey(), 1, 10, 1_000, 0x31);
+    let (mut payer, signer) = common::open_sol_tab(&srv, program_id, worker_kp.pubkey(), 1, 10, 1_000, 0x31);
     let tab = payer.tab();
-    let lp = &sm.sketch.layer;
+    let lp = &loaded.layer;
     let amp = lp.x_abs_max().min(4).max(1) as i8;
     let seq = payer.next_seq();
     let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
     let sid = format!("w{k}x{n}");
-    client.stage_ksk_bin(0, &sid, sc.upload()).unwrap();
+    let bind = signer.bind(&sid, sc.upload()).unwrap();
+    client.stage_ksk_bin(0, &sid, sc.upload(), Some(&bind)).unwrap();
     let x: Vec<i8> = (0..k as usize).map(|i| ((i % (2 * amp as usize + 1)) as i8) - amp).collect();
     let (query, stream_query, pending) = sc.encrypt(lp, &x).unwrap();
     let (receipt, resp, _) = client
@@ -99,8 +96,8 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
             pending: &pending,
             query: &stream_query,
             lp,
-            mask: &sm.mask_public,
-            sketch: &sm.sketch.sketch,
+            mask: &mask,
+            sketch: &loaded.sketch,
             ksk: sc.upload(),
             min_slot: 0,
             max_fee: 10_000,
@@ -109,7 +106,7 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
         })
         .unwrap();
     assert_eq!(sc.sk_reads(), 0);
-    let clear = sc.verify_and_decrypt(pending, lp, &resp, &sm.mask_public, &sm.sketch.sketch).unwrap();
+    let clear = sc.verify_and_decrypt(pending, lp, &resp, &mask, &loaded.sketch).unwrap();
     assert_eq!(sc.sk_reads(), 1);
     for col in 0..n as usize {
         let expected: i64 = (0..k as usize).map(|i| i64::from(x[i]) * i64::from(w_int[i * n as usize + col])).sum();

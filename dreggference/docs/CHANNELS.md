@@ -55,7 +55,7 @@ Each instruction has a SOL account list and a longer token account list; the pro
 | 27 | `CLAIM_PQ_TAB_TICKS` | none required | `ClaimPqTabArgs` (`36 B`): `tick_le4 \|\| preimage` |
 | 28 | `INITIATE_TAB_EXPIRY` | none required | empty |
 | 29 | `FINALIZE_TAB_EXPIRY` | none required | empty |
-| 19 | `OPEN_ANON_POOL_TAB` | fee payer | `"DRGPOOL2/VERIFIED_OPEN/v1" (25 B) \|\| PoolOpenClaim (201 B) \|\| PoolTabTerms (92 B) \|\| refund_owner (32 B)` (`350 B`) |
+| 19 | `OPEN_ANON_POOL_TAB` | fee payer (the writer of the proof stage) | `PoolOpenClaim (201 B) \|\| PoolTabTerms (92 B) \|\| refund_owner (32 B)` (`325 B`) |
 
 ### `OPEN_PQ_TAB`
 
@@ -75,7 +75,7 @@ The program then creates the escrow PDA, moves the deposit in (a system transfer
 
 ### `CLAIM_PQ_TAB_TICKS`
 
-Accounts (SOL, 6): `tab (writable)`, `config`, `model`, `worker (writable)`, `treasury (writable)`, `royalty (writable)`. For a token escrow (11) the three payees are token accounts and the list continues with `worker_bond (writable)`, `registry (writable)`, `vault (writable)`, `mint`, `token_program`.
+Accounts (SOL, 6): `tab (writable)`, `config`, `model`, `worker (writable)`, `treasury (writable)`, `royalty (writable)`. For a token escrow (10) the three payees are token accounts and the list continues with `worker_bond (writable)`, `vault (writable)`, `mint`, `token_program`.
 
 Anyone may submit a claim. The payees are not chosen by the caller: the worker payee must be the escrow's `worker` (or a token account it owns), the treasury payee must be `config.builder_treasury` (or its token account), and the royalty payee must be the model's `creator_royalty_pubkey` (or its token account). A payee whose share is zero is not checked.
 
@@ -138,7 +138,7 @@ treasury_payout = 0                                  if payment_mint == config.d
 worker_payout   = net - treasury_payout
 ```
 
-The three parts sum to the payout exactly. Token payouts are `TransferChecked` transfers out of the vault signed by the escrow PDA. When the escrow pays `$DREGG` and the worker's `OperatorBond` has auto-compounding enabled, is active, and is not unbonding, the worker's share goes into its bond vault and raises `bonded_amount` and its registry weight; the worker payee account must then be that bond vault.
+The three parts sum to the payout exactly. Token payouts are `TransferChecked` transfers out of the vault signed by the escrow PDA. When the escrow pays `$DREGG` and the worker's `OperatorBond` has auto-compounding enabled, is active, and is not unbonding, the worker's share goes into its bond vault and raises `bonded_amount` and its reputation weight; the worker payee account must then be that bond vault.
 
 ## Two-Phase Expiry
 
@@ -153,17 +153,17 @@ Claims are accepted in both the `Open` and the `Expiring` state, up to the momen
 
 ## Opening From an Anonymous Pool
 
-`OPEN_ANON_POOL_TAB` (opcode `19`) funds a SOL escrow from a `DRGPOOL2` anonymous pool vault with exactly the pool denomination. Accounts (11): `fee_payer (signer, writable)`, `instructions_sysvar`, `anon_pool`, `pool_vault (writable)`, `pool_nullifier (writable)`, `tab (writable)`, `config`, `model`, `worker_bond`, `worker_node_id`, `system_program`.
+`OPEN_ANON_POOL_TAB` (opcode `19`) funds a SOL escrow from a `DRGPOOL2` anonymous pool vault with exactly the pool denomination. Accounts (12): `fee_payer (signer, writable)`, `zk_stage (writable)`, `anon_pool`, `pool_vault (writable)`, `pool_nullifier (writable)`, `tab (writable)`, `config`, `model`, `worker_bond`, `worker_node_id`, `zk_verifier_program`, `system_program`.
 
-The body carries the attested message (the `25 B` domain tag followed by the `201 B` `PoolOpenClaim`), the `92 B` `PoolTabTerms` (`pay_root`, `payer_pq_root`, `max_ticks`, `expiry_slot`, `claim_grace_slots`, `model_id`), and a `refund_owner`. The remaining terms are implied: the deposit is the claim's `amount`, so `unit_price = amount / max_ticks` and `max_ticks` must divide `amount`; `allowance_id` is the claim's spend `nullifier` (the `chan_nym` cannot serve, because it is derived from the escrow address, which commits to the allowance); `worker_ed448_id` is read from the supplied `OperatorNodeIdentity`; `payment_decimals` is `9`.
+The body carries the `201 B` `PoolOpenClaim`, the `92 B` `PoolTabTerms` (`pay_root`, `payer_pq_root`, `max_ticks`, `expiry_slot`, `claim_grace_slots`, `model_id`), and a `refund_owner`. The remaining terms are implied: the deposit is the claim's `amount`, so `unit_price = amount / max_ticks` and `max_ticks` must divide `amount`; `allowance_id` is the claim's spend `nullifier` (the `chan_nym` cannot serve, because it is derived from the escrow address, which commits to the allowance); `worker_ed448_id` is read from the supplied `OperatorNodeIdentity`; `payment_decimals` is `9`.
 
-Nobody signs for the payer in this instruction. The transaction is sent by a relayer (`fee_payer`), and the pool's zero-knowledge open claim, attested by the vault's pinned verifier quorum through the preceding `Ed25519SigVerify` instruction, names only an escrow address (`PoolOpenClaim.channel_pda`). What authorizes the terms is the escrow `nonce`:
+Nobody signs for the payer in this instruction. The transaction is sent by a relayer (`fee_payer`), and no key vouches for the open. The pool vault pins one verifier program and the digest of one spend verifying key at `INIT_ANON_POOL`. The open invokes that program's finalize on `zk_stage`, a proof stage `fee_payer` wrote and cranked to verified, which closes the stage back to `fee_payer` and returns an `80 B` `PQVERF02` receipt; the open requires that receipt to name the pinned key and the statement of this claim: `pool_root`, `nullifier`, and `keccak256("DRGPOOL2/ZK_SPEND/v1" || program_id || claim)`. The claim names only an escrow address (`PoolOpenClaim.channel_pda`). What authorizes the terms is the escrow `nonce`:
 
 ```text
 nonce = SHA256("DRGTAB/POOLNONCE/v1" || OpenPqTabArgs[32..197] || refund_owner)
 ```
 
-`OpenPqTabArgs[32..197]` is every term after the nonce field: `allowance_id`, `pay_root`, `max_ticks`, `unit_price`, `expiry_slot`, `claim_grace_slots`, `payer_pq_root`, `worker_ed448_id`, `model_id`, `payment_decimals`. The program expands the terms, recomputes this nonce, and requires the account at `claim.channel_pda` to be the PDA `["pqtab", refund_owner, nonce]`. The attested claim fixes the address, the address fixes the nonce, and the nonce fixes every term and the refund recipient. A relayer that substitutes its own `pay_root`, or supplies another worker's identity account (which changes `worker_ed448_id`), produces a different nonce and a different PDA, and the open fails. The escrow's committed payer is `refund_owner`, which may not be zero, the worker, or the pool's `qsag` vault. The open also creates the single-use `["poolnull", pool_id, nullifier]` record, so one pool note funds one escrow.
+`OpenPqTabArgs[32..197]` is every term after the nonce field: `allowance_id`, `pay_root`, `max_ticks`, `unit_price`, `expiry_slot`, `claim_grace_slots`, `payer_pq_root`, `worker_ed448_id`, `model_id`, `payment_decimals`. The program expands the terms, recomputes this nonce, and requires the account at `claim.channel_pda` to be the PDA `["pqtab", refund_owner, nonce]`. The proven claim fixes the address, the address fixes the nonce, and the nonce fixes every term and the refund recipient. A relayer that substitutes its own `pay_root`, or supplies another worker's identity account (which changes `worker_ed448_id`), produces a different nonce and a different PDA, and the open fails. The escrow's committed payer is `refund_owner`, which may not be zero, the worker, or the pool's `qsag` vault. The open also creates the single-use `["poolnull", pool_id, nullifier]` record, so one pool note funds one escrow.
 
 Because that address commits to `pay_root`, the PayWord chain of a pool-funded escrow cannot be bound to the address (the root would have to be known before the address it determines). Its `payword_id` is `SHA256("DRGTAB/POOLID/v1" || pool_id || nullifier)` (`pool_payword_id`), which the payer knows before the escrow exists; `chain_id` is derived from that id, and every tick frame, query and receipt of the escrow carries it as `tab_id`. A nullifier is spent once per pool, so no two escrows share a `payword_id`.
 

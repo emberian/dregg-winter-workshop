@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc instruction processor for `dreggference-program` (opcodes `0..=6` and `14..=29`,
-//! `0 B` heap).
+//! Zero-alloc instruction processor for `dreggference-program` (opcodes `0..=6`, `14..=34`, `45..=48` and
+//! `64..=71`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolParams, AnonPoolState,
-    AppendPoolAttestersArgs, DepositAnonPoolLeafArgs, InitAnonPoolArgs, PoolVaultState,
-    RotatePoolAttesterArgs,
-    ANON_POOL_DEPTH, ANON_POOL_STATE_LEN, DEPOSIT_MODE_DIRECT_SIGNER, DEPOSIT_MODE_QSAG_ATOMIC_1TX,
+    DepositAnonPoolLeafArgs, InitAnonPoolArgs, PoolVaultState,
+    ANON_POOL_STATE_LEN, DEPOSIT_MODE_DIRECT_SIGNER, DEPOSIT_MODE_QSAG_ATOMIC_1TX,
     POOL_VAULT_STATE_LEN, QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES,
     QSAG_VAULT_MAGIC, QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
 };
+use dreggference_wire::pool_spend::POOL_QUAD_DEPTH;
 use dreggference_wire::receipt::{
     dispute58_width, expected_manifest_depth, ix as dispute_ix, manifest_root_from_path_bytes,
     ManifestEntry,
@@ -18,11 +18,11 @@ use dreggference_wire::col_dispute::{
     ptq1_block_leaf_hash, COL_DISPUTE_MAX_N, PTQ1_BLOCK_BYTES, TILE,
 };
 use dreggference_wire::protocol::{
-    compute_ed448_fraud_slash_split, compute_reputation_weight, compute_slash_split, ix,
-    ptq1_check_defect_noalloc, registry, seeds, BondOperatorArgs, DisputeWinningTileArgs,
+    compute_reputation_weight, compute_slash_split, ix,
+    ptq1_check_defect_noalloc, seeds, BondOperatorArgs, DisputeWinningTileArgs,
     DreggError, InitConfigArgs, ModelRecord, OperatorBond, ProtocolConfig, RegisterModelArgs,
-    RegisterStreamModelArgs, BPS_DENOM, LOADER_ID, MAX_CLEAN_EPOCHS, MAX_MANIFEST_MATRICES,
-    MAX_ROYALTY_BPS, NATIVE_SOL_MINT, TOKEN_2022_PROGRAM_ID,
+    RegisterStreamModelArgs, BPS_DENOM, LOADER_ID, MAX_CLEAN_EPOCHS,
+    MAX_MANIFEST_MATRICES, MAX_ROYALTY_BPS, NATIVE_SOL_MINT, TOKEN_2022_PROGRAM_ID,
 };
 use dreggference_wire::{node_hash, Prime, PRIMES18};
 use pinocchio::{
@@ -36,9 +36,13 @@ use solana_sha256_hasher::hashv;
 
 use crate::bond_dispute;
 use crate::ed448_slash;
+use crate::pay_channel;
 use crate::pq_tab;
+use crate::scan_slash;
 use dreggference_wire::ed448_slash::ix as ed448_ix;
 use dreggference_wire::pq_receipt::ix as mldsa_ix;
+use dreggference_wire::pay_channel::{accounts as vault_accounts, ix as vault_ix};
+use dreggference_wire::scan_slash::{accounts as scan_accounts, ix as scan_ix};
 use dreggference_wire::tab_escrow::{accounts as tab_accounts, ix as tab_ix};
 use crate::cpi::{
     create_pda_account, err, is_token_2022_program, token_initialize_account3,
@@ -56,16 +60,20 @@ pub fn process_instruction(
         .ok_or(err(DreggError::InvalidInstruction))?;
 
     let system_index = match op {
-        ix::INIT_CONFIG | ix::REGISTER_MODEL => Some(3),
-        ix::BOND_OPERATOR => Some(8),
+        ix::INIT_CONFIG => Some(2),
+        ix::REGISTER_MODEL => Some(3),
+        ix::BOND_OPERATOR => Some(7),
         dispute_ix::OPEN_BOND_DISPUTE => Some(6),
-        dispute_ix::SETTLE_BOND_SLASH => Some(12),
+        dispute_ix::SETTLE_BOND_SLASH => Some(11),
         ix::INIT_ANON_POOL => Some(4),
         ix::OPEN_ANON_POOL_TAB => Some(tab_accounts::POOL_OPEN_LEN - 1),
         ed448_ix::REGISTER_OPERATOR_NODE_ID => Some(4),
         ed448_ix::OPEN_ED448_FRAUD_SLASH => Some(5),
         tab_ix::OPEN_PQ_TAB => Some(tab_accounts::OPEN_SYSTEM),
-        mldsa_ix::OPEN_MLDSA_RECEIPT_JOB => Some(3),
+        mldsa_ix::OPEN_MLDSA_RECEIPT_JOB | mldsa_ix::OPEN_MLDSA_FRAUD_STMT_JOB => Some(3),
+        scan_ix::INSTANT_SCAN_COLUMN_SLASH => Some(scan_accounts::SLASH_SYSTEM),
+        vault_ix::OPEN_VAULT => Some(vault_accounts::OPEN_VAULT_SYSTEM),
+        vault_ix::OPEN_PAY_CHANNEL => Some(vault_accounts::OPEN_CHANNEL_SYSTEM),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -97,8 +105,6 @@ pub fn process_instruction(
         ix::INIT_ANON_POOL => handle_init_anon_pool(program_id, accounts, body),
         ix::DEPOSIT_ANON_POOL_LEAF => handle_deposit_anon_pool_leaf(program_id, accounts, body),
         ix::OPEN_ANON_POOL_TAB => pq_tab::open_anon_pool_tab(program_id, accounts, body),
-        ix::APPEND_POOL_ATTESTERS => handle_append_pool_attesters(program_id, accounts, body),
-        ix::ROTATE_POOL_ATTESTER => handle_rotate_pool_attester(program_id, accounts, body),
         ed448_ix::REGISTER_OPERATOR_NODE_ID => {
             ed448_slash::register_node_id(program_id, accounts, body)
         }
@@ -113,6 +119,21 @@ pub fn process_instruction(
         mldsa_ix::WRITE_MLDSA_RECEIPT_JOB => crate::pq_receipt::write(program_id, accounts, body),
         mldsa_ix::STEP_MLDSA_RECEIPT_JOB => crate::pq_receipt::step(program_id, accounts, body),
         mldsa_ix::CLOSE_MLDSA_RECEIPT_JOB => crate::pq_receipt::close(program_id, accounts, body),
+        mldsa_ix::OPEN_MLDSA_FRAUD_STMT_JOB => {
+            crate::pq_receipt::open_fraud_stmt(program_id, accounts, body)
+        }
+        scan_ix::INIT_SCAN_EVIDENCE => scan_slash::init(program_id, accounts, body),
+        scan_ix::WRITE_SCAN_EVIDENCE => scan_slash::write(program_id, accounts, body),
+        scan_ix::INSTANT_SCAN_COLUMN_SLASH => scan_slash::slash(program_id, accounts, body),
+        scan_ix::CLOSE_SCAN_EVIDENCE => scan_slash::close(program_id, accounts, body),
+        vault_ix::OPEN_VAULT => pay_channel::open_vault(program_id, accounts, body),
+        vault_ix::TOP_UP_VAULT => pay_channel::top_up(program_id, accounts, body),
+        vault_ix::WITHDRAW_VAULT_FREE => pay_channel::withdraw_free(program_id, accounts, body),
+        vault_ix::CLOSE_VAULT => pay_channel::close_vault(program_id, accounts, body),
+        vault_ix::OPEN_PAY_CHANNEL => pay_channel::open_channel(program_id, accounts, body),
+        vault_ix::SETTLE_PAY_CHANNEL => pay_channel::settle(program_id, accounts, body),
+        vault_ix::REQUEST_CHANNEL_CLOSE => pay_channel::request_close(program_id, accounts, body),
+        vault_ix::CLOSE_PAY_CHANNEL => pay_channel::close_channel(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }
@@ -145,14 +166,6 @@ pub(crate) fn load_config(
         .ok_or(err(DreggError::InvalidAccountData))?;
     check_bump(account, program_id, &[seeds::CONFIG], state.bump)?;
     Ok(state)
-}
-
-fn check_registry(account: &AccountView, program_id: &Address) -> Result<(u32, u8), ProgramError> {
-    require_program_owned(account, program_id)?;
-    let (count, bump) =
-        registry::header(&account.try_borrow()?).ok_or(err(DreggError::InvalidAccountData))?;
-    check_bump(account, program_id, &[seeds::REGISTRY], bump)?;
-    Ok((count, bump))
 }
 
 pub(crate) fn load_model(
@@ -209,19 +222,6 @@ pub(crate) fn store_bond(account: &mut AccountView, bond: &OperatorBond) -> Prog
         .ok_or(err(DreggError::InvalidAccountData))
 }
 
-pub(crate) fn update_registry_weight(
-    account: &mut AccountView,
-    program: &Address,
-    bond: &OperatorBond,
-) -> ProgramResult {
-    if bond.active != 0 {
-        check_registry(account, program)?;
-        let mut dst = writable_data(account)?;
-        registry::insert(&mut dst, &bond.operator, bond.reputation_weight).map_err(err)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn release_bond_dispute_count(
     account: &mut AccountView,
     program: &Address,
@@ -258,22 +258,22 @@ pub(crate) fn verify_token_account(
     Ok(())
 }
 
-/// Accounts: authority(signer), config, registry, system, program_data, col_dispute_prog, dregg_mint.
+/// Accounts: authority(signer), config, system, program_data, col_dispute_prog, dregg_mint.
 #[inline(never)]
 fn handle_init_config(
     program_id: &Address,
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    if accounts.len() != 7 {
+    if accounts.len() != 6 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
     let loader = Address::new_from_array(LOADER_ID);
     let (expected, _) = Address::find_program_address(&[program_id.as_ref()], &loader);
     let authorized = {
-        let bytes = accounts[4].try_borrow()?;
-        accounts[4].address() == &expected
-            && accounts[4].owned_by(&loader)
+        let bytes = accounts[3].try_borrow()?;
+        accounts[3].address() == &expected
+            && accounts[3].owned_by(&loader)
             && bytes.get(..4) == Some(&3u32.to_le_bytes())
             && bytes.get(12) == Some(&1)
             && bytes.get(13..45) == Some(accounts[0].address().as_ref())
@@ -282,7 +282,7 @@ fn handle_init_config(
         return Err(err(DreggError::Unauthorized));
     }
     let args = InitConfigArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    let court = &accounts[5];
+    let court = &accounts[4];
     if !court.executable()
         || court.address().as_array() != &args.col_dispute_program_id
         || args.col_dispute_program_id == [0; 32]
@@ -290,7 +290,7 @@ fn handle_init_config(
     {
         return Err(ProgramError::IncorrectProgramId);
     }
-    let dregg_mint_acc = &accounts[6];
+    let dregg_mint_acc = &accounts[5];
     if dregg_mint_acc.address().as_array() != &args.dregg_mint
         || !dregg_mint_acc.owned_by(&Address::new_from_array(TOKEN_2022_PROGRAM_ID))
     {
@@ -314,12 +314,11 @@ fn handle_init_config(
     if !accounts[0].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    if accounts[1].data_len() != 0 || accounts[2].data_len() != 0 {
+    if accounts[1].data_len() != 0 {
         return Err(err(DreggError::AlreadyInitialized));
     }
 
     let cfg_bump = verify_pda(accounts[1].address(), &[seeds::CONFIG], program_id)?;
-    let reg_bump = verify_pda(accounts[2].address(), &[seeds::REGISTRY], program_id)?;
     let authority = *accounts[0].address().as_array();
     let cfg_bump_s = [cfg_bump];
     create_pda_account(
@@ -328,14 +327,6 @@ fn handle_init_config(
         ProtocolConfig::LEN,
         program_id,
         &[Seed::from(seeds::CONFIG), Seed::from(&cfg_bump_s)],
-    )?;
-    let reg_bump_s = [reg_bump];
-    create_pda_account(
-        &accounts[0],
-        &accounts[2],
-        registry::LEN,
-        program_id,
-        &[Seed::from(seeds::REGISTRY), Seed::from(&reg_bump_s)],
     )?;
 
     let cfg = ProtocolConfig {
@@ -349,13 +340,10 @@ fn handle_init_config(
         challenge_window_slots: args.challenge_window_slots,
         max_bond_cap: args.max_bond_cap,
         min_operator_bond: args.min_operator_bond,
-        active_operator_count: 0,
         dregg_decimals: args.dregg_decimals,
         bump: cfg_bump,
     };
     cfg.pack(&mut writable_data(&mut accounts[1])?)
-        .ok_or(err(DreggError::InvalidAccountData))?;
-    registry::init(&mut writable_data(&mut accounts[2])?, reg_bump)
         .ok_or(err(DreggError::InvalidAccountData))
 }
 
@@ -591,13 +579,15 @@ fn handle_dispute_winning_tile(
         .ok_or(err(DreggError::InvalidAccountData))
 }
 
+/// Accounts: operator(signer, w), config, bond(w), vault(w), operator_token(w), dregg_mint,
+/// token_2022_program, system.
 #[inline(never)]
 fn handle_bond_operator(
     program_id: &Address,
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    if accounts.len() != 9 {
+    if accounts.len() != 8 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
     let args = BondOperatorArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
@@ -607,34 +597,33 @@ fn handle_bond_operator(
     if !accounts[0].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    check_registry(&accounts[2], program_id)?;
-    if !is_token_2022_program(accounts[7].address()) {
+    if !is_token_2022_program(accounts[6].address()) {
         return Err(ProgramError::IncorrectProgramId);
     }
 
-    let mut cfg = load_config(&accounts[1], program_id)?;
-    if accounts[6].address().as_ref() != &cfg.dregg_mint {
+    let cfg = load_config(&accounts[1], program_id)?;
+    if accounts[5].address().as_ref() != &cfg.dregg_mint {
         return Err(err(DreggError::MintMismatch));
     }
 
     let op_pk = *accounts[0].address().as_array();
-    let vault_pk = *accounts[4].address().as_array();
+    let vault_pk = *accounts[3].address().as_array();
     let bond_bump = verify_pda(
-        accounts[3].address(),
+        accounts[2].address(),
         &[seeds::OPERATOR, &op_pk],
         program_id,
     )?;
     let vault_bump = verify_pda(
-        accounts[4].address(),
+        accounts[3].address(),
         &[seeds::OPERATOR_VAULT, &op_pk],
         program_id,
     )?;
 
-    let mut bond = if accounts[3].data_len() == 0 {
+    let mut bond = if accounts[2].data_len() == 0 {
         let bb = [bond_bump];
         create_pda_account(
             &accounts[0],
-            &accounts[3],
+            &accounts[2],
             OperatorBond::LEN,
             program_id,
             &[
@@ -646,9 +635,9 @@ fn handle_bond_operator(
         let vb = [vault_bump];
         create_pda_account(
             &accounts[0],
-            &accounts[4],
+            &accounts[3],
             SPL_TOKEN_ACCOUNT_LEN,
-            accounts[7].address(),
+            accounts[6].address(),
             &[
                 Seed::from(seeds::OPERATOR_VAULT),
                 Seed::from(&op_pk[..]),
@@ -656,10 +645,10 @@ fn handle_bond_operator(
             ],
         )?;
         token_initialize_account3(
-            &accounts[7],
-            &accounts[4],
             &accounts[6],
-            accounts[3].address(),
+            &accounts[3],
+            &accounts[5],
+            accounts[2].address(),
         )?;
         OperatorBond {
             operator: op_pk,
@@ -682,7 +671,7 @@ fn handle_bond_operator(
             last_clean_epoch: Clock::get()?.epoch,
         }
     } else {
-        let b = load_bond(&accounts[3], program_id)?;
+        let b = load_bond(&accounts[2], program_id)?;
         if b.operator != op_pk || b.vault != vault_pk {
             return Err(err(DreggError::Unauthorized));
         }
@@ -690,66 +679,68 @@ fn handle_bond_operator(
     };
 
     token_transfer_checked(
-        &accounts[7],
-        &accounts[5],
         &accounts[6],
         &accounts[4],
+        &accounts[5],
+        &accounts[3],
         &accounts[0],
         args.amount,
         cfg.dregg_decimals,
         &[],
     )?;
 
+    bond.auto_compound = if args.auto_compound != 0 { 1 } else { 0 };
+    credit_bond_stake(&mut accounts[2], &cfg, &mut bond, args.amount)
+}
+
+/// Credit `amount` of `$DREGG` already moved into an operator's bond vault to its stake, and
+/// store the bond. An operator whose stake reaches `min_operator_bond` (and is not unbonding)
+/// becomes active.
+#[inline(never)]
+pub(crate) fn credit_bond_stake(
+    bond_account: &mut AccountView,
+    cfg: &ProtocolConfig,
+    bond: &mut OperatorBond,
+    amount: u64,
+) -> ProgramResult {
     bond.bonded_amount = bond
         .bonded_amount
-        .checked_add(args.amount)
+        .checked_add(amount)
         .ok_or(err(DreggError::ArithmeticOverflow))?;
-    bond.auto_compound = if args.auto_compound != 0 { 1 } else { 0 };
     if bond.active == 0 {
         bond.epochs_clean = 0;
     }
     bond.reputation_weight =
         compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
 
-    if bond.bonded_amount >= cfg.min_operator_bond
-        && (bond.unbonding_amount == 0 || bond.active != 0)
+    if bond.active == 0
+        && bond.bonded_amount >= cfg.min_operator_bond
+        && bond.unbonding_amount == 0
     {
-        if bond.active == 0 {
-            bond.last_clean_epoch = Clock::get()?.epoch;
-        }
+        bond.last_clean_epoch = Clock::get()?.epoch;
         bond.active = 1;
-        let count = registry::insert(
-            &mut writable_data(&mut accounts[2])?,
-            &bond.operator,
-            bond.reputation_weight,
-        )
-        .map_err(err)?;
-        cfg.active_operator_count = count;
     }
-
-    store_bond(&mut accounts[3], &bond)?;
-    cfg.pack(&mut writable_data(&mut accounts[1])?)
-        .ok_or(err(DreggError::InvalidAccountData))
+    store_bond(bond_account, bond)
 }
 
+/// Accounts: operator(signer), config, bond(w).
 #[inline(never)]
 fn handle_request_unbond(
     program_id: &Address,
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    if accounts.len() != 4 || body.len() != 8 {
+    if accounts.len() != 3 || body.len() != 8 {
         return Err(err(DreggError::InvalidInstruction));
     }
     let amount = u64::from_le_bytes(body.try_into().unwrap());
     if !accounts[0].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    check_registry(&accounts[2], program_id)?;
 
     let op_pk = *accounts[0].address().as_array();
-    let mut cfg = load_config(&accounts[1], program_id)?;
-    let mut bond = load_bond(&accounts[3], program_id)?;
+    let cfg = load_config(&accounts[1], program_id)?;
+    let mut bond = load_bond(&accounts[2], program_id)?;
     if bond.operator != op_pk {
         return Err(err(DreggError::Unauthorized));
     }
@@ -774,19 +765,10 @@ fn handle_request_unbond(
     bond.reputation_weight =
         compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
 
-    if bond.active != 0 && bond.bonded_amount >= cfg.min_operator_bond {
-        update_registry_weight(&mut accounts[2], program_id, &bond)?;
-    }
     if bond.bonded_amount < cfg.min_operator_bond {
         bond.active = 0;
-        let count =
-            registry::remove(&mut writable_data(&mut accounts[2])?, &bond.operator).map_err(err)?;
-        cfg.active_operator_count = count;
     }
-
-    cfg.pack(&mut writable_data(&mut accounts[1])?)
-        .ok_or(err(DreggError::InvalidAccountData))?;
-    store_bond(&mut accounts[3], &bond)
+    store_bond(&mut accounts[2], &bond)
 }
 
 #[inline(never)]
@@ -852,13 +834,14 @@ fn handle_withdraw_unbond(
     store_bond(&mut accounts[2], &bond)
 }
 
+/// Accounts: authority(signer), config, bond(w).
 #[inline(never)]
 fn handle_advance_operator_epoch(
     program_id: &Address,
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    if accounts.len() != 4 || body.len() != 8 {
+    if accounts.len() != 3 || body.len() != 8 {
         return Err(err(DreggError::InvalidInstruction));
     }
     let delta = u64::from_le_bytes(body.try_into().unwrap());
@@ -881,116 +864,48 @@ fn handle_advance_operator_epoch(
     bond.epochs_clean = bond.epochs_clean.saturating_add(delta).min(MAX_CLEAN_EPOCHS);
     bond.reputation_weight =
         compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
-    update_registry_weight(&mut accounts[3], program_id, &bond)?;
     store_bond(&mut accounts[2], &bond)
 }
 
-/// Shared `50/50` bond slashing routine operating directly on an indexed accounts slice.
+/// Shared bond slashing routine of every conviction path (`bond_dispute`, `scan_slash`, and
+/// `ed448_slash`). With a `finder`, the slash splits `10%` to the `$DREGG` account at
+/// `finder_dregg_idx`, which that key must own, and `90%` to the treasury; with none the treasury
+/// takes all of it and the account at `finder_dregg_idx` is not read.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn slash_operator_bond_indexed(
     program_id: &Address,
     accounts: &mut [AccountView],
-    challenger_idx: usize,
+    finder: Option<&[u8; 32]>,
     config_idx: usize,
-    registry_idx: usize,
     offender_bond_idx: usize,
     offender_vault_idx: usize,
-    challenger_dregg_idx: usize,
+    finder_dregg_idx: usize,
     treasury_dregg_idx: usize,
     dregg_mint_idx: usize,
     token_2022_idx: usize,
     expected_offender: &[u8; 32],
 ) -> ProgramResult {
-    slash_operator_bond_indexed_inner(
-        program_id,
-        accounts,
-        challenger_idx,
-        config_idx,
-        registry_idx,
-        offender_bond_idx,
-        offender_vault_idx,
-        challenger_dregg_idx,
-        treasury_dregg_idx,
-        dregg_mint_idx,
-        token_2022_idx,
-        expected_offender,
-        false,
-    )
-}
-
-/// `10%` finder / `90%` treasury bond slashing routine for `Ed448` fraud court convictions
-/// (`ed448_slash`), ensuring even a front-running offender suffers a `90%` net stake loss.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-pub(crate) fn slash_operator_bond_ed448_indexed(
-    program_id: &Address,
-    accounts: &mut [AccountView],
-    challenger_idx: usize,
-    config_idx: usize,
-    registry_idx: usize,
-    offender_bond_idx: usize,
-    offender_vault_idx: usize,
-    challenger_dregg_idx: usize,
-    treasury_dregg_idx: usize,
-    dregg_mint_idx: usize,
-    token_2022_idx: usize,
-    expected_offender: &[u8; 32],
-) -> ProgramResult {
-    slash_operator_bond_indexed_inner(
-        program_id,
-        accounts,
-        challenger_idx,
-        config_idx,
-        registry_idx,
-        offender_bond_idx,
-        offender_vault_idx,
-        challenger_dregg_idx,
-        treasury_dregg_idx,
-        dregg_mint_idx,
-        token_2022_idx,
-        expected_offender,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn slash_operator_bond_indexed_inner(
-    program_id: &Address,
-    accounts: &mut [AccountView],
-    challenger_idx: usize,
-    config_idx: usize,
-    registry_idx: usize,
-    offender_bond_idx: usize,
-    offender_vault_idx: usize,
-    challenger_dregg_idx: usize,
-    treasury_dregg_idx: usize,
-    dregg_mint_idx: usize,
-    token_2022_idx: usize,
-    expected_offender: &[u8; 32],
-    use_ed448_split: bool,
-) -> ProgramResult {
-    check_registry(&accounts[registry_idx], program_id)?;
     if !is_token_2022_program(accounts[token_2022_idx].address()) {
         return Err(ProgramError::IncorrectProgramId);
     }
 
-    let mut cfg = load_config(&accounts[config_idx], program_id)?;
+    let cfg = load_config(&accounts[config_idx], program_id)?;
     if accounts[dregg_mint_idx].address().as_ref() != &cfg.dregg_mint {
         return Err(err(DreggError::MintMismatch));
     }
-    let challenger_pk = *accounts[challenger_idx].address().as_array();
-    if use_ed448_split && &challenger_pk == expected_offender {
-        return Err(err(DreggError::OffenderCannotSelfChallenge));
-    }
     let tok_prog_addr = accounts[token_2022_idx].address().clone();
-    verify_token_account(
-        &accounts[challenger_dregg_idx],
-        &tok_prog_addr,
-        &cfg.dregg_mint,
-        &challenger_pk,
-    )?;
+    if let Some(finder) = finder {
+        if finder == expected_offender {
+            return Err(err(DreggError::OffenderCannotSelfChallenge));
+        }
+        verify_token_account(
+            &accounts[finder_dregg_idx],
+            &tok_prog_addr,
+            &cfg.dregg_mint,
+            finder,
+        )?;
+    }
     verify_token_account(
         &accounts[treasury_dregg_idx],
         &tok_prog_addr,
@@ -1009,12 +924,14 @@ fn slash_operator_bond_indexed_inner(
         .bonded_amount
         .checked_add(bond.unbonding_amount)
         .ok_or(err(DreggError::ArithmeticOverflow))?;
-    let (slash_total, challenger_bounty, treasury_cut) = if use_ed448_split {
-        compute_ed448_fraud_slash_split(total_at_risk, cfg.slash_bps)
-    } else {
+    let (slash_total, finder_bounty, treasury_cut) =
         compute_slash_split(total_at_risk, cfg.slash_bps)
-    }
-    .ok_or(err(DreggError::ArithmeticOverflow))?;
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+    let (finder_bounty, treasury_cut) = if finder.is_some() {
+        (finder_bounty, treasury_cut)
+    } else {
+        (0, slash_total)
+    };
     if slash_total > 0 {
         let bump_s = [bond.bump];
         let signer_seeds = [
@@ -1023,16 +940,18 @@ fn slash_operator_bond_indexed_inner(
             Seed::from(&bump_s),
         ];
         let signers = [Signer::from(&signer_seeds)];
-        token_transfer_checked(
-            &accounts[token_2022_idx],
-            &accounts[offender_vault_idx],
-            &accounts[dregg_mint_idx],
-            &accounts[challenger_dregg_idx],
-            &accounts[offender_bond_idx],
-            challenger_bounty,
-            cfg.dregg_decimals,
-            &signers,
-        )?;
+        if finder_bounty > 0 {
+            token_transfer_checked(
+                &accounts[token_2022_idx],
+                &accounts[offender_vault_idx],
+                &accounts[dregg_mint_idx],
+                &accounts[finder_dregg_idx],
+                &accounts[offender_bond_idx],
+                finder_bounty,
+                cfg.dregg_decimals,
+                &signers,
+            )?;
+        }
         token_transfer_checked(
             &accounts[token_2022_idx],
             &accounts[offender_vault_idx],
@@ -1060,35 +979,16 @@ fn slash_operator_bond_indexed_inner(
     bond.slashed_count = bond.slashed_count.saturating_add(1);
     bond.reputation_weight =
         compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
-    if bond.active != 0 && bond.bonded_amount >= cfg.min_operator_bond {
-        update_registry_weight(&mut accounts[registry_idx], program_id, &bond)?;
-    }
     if bond.bonded_amount < cfg.min_operator_bond {
         bond.active = 0;
-        let count = registry::remove(&mut writable_data(&mut accounts[registry_idx])?, &bond.operator)
-            .map_err(err)?;
-        cfg.active_operator_count = count;
-        cfg.pack(&mut writable_data(&mut accounts[config_idx])?)
-            .ok_or(err(DreggError::InvalidAccountData))?;
     }
 
     store_bond(&mut accounts[offender_bond_idx], &bond)
 }
 
 // =================================================================================================
-// `DRGPOOL2` Anonymous `sol_blake3` Merkle Pool (`INIT_ANON_POOL`, `DEPOSIT_ANON_POOL_LEAF`)
+// `DRGPOOL4` Anonymous 4-ary `TurboSHAKE256` Merkle Pool (`INIT_ANON_POOL`, `DEPOSIT_ANON_POOL_LEAF`)
 // =================================================================================================
-
-/// Two-input 64-byte BLAKE3 compression (`BLAKE3(left || right)`).
-///
-/// Uses the zero-alloc `#![no_std]` [`dreggference_wire::anon_pool::blake3_compress_pair`]
-/// compression directly rather than `sol_blake3` because `blake3_syscall_enabled`
-/// (`HTW2pSyErTj4BV6KBM9NZ9VBUJVxt7sacNWcf76wtzb3`) is not activated on Solana mainnet-beta and
-/// causes `EbpfError::UnsupportedInstruction` on live clusters.
-#[inline(always)]
-pub(crate) fn blake3_pair_onchain(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    dreggference_wire::anon_pool::blake3_compress_pair(left, right)
-}
 
 pub(crate) fn load_anon_pool_header(
     account: &AccountView,
@@ -1106,7 +1006,7 @@ pub(crate) fn load_anon_pool_header(
     Ok(pool.header())
 }
 
-/// Run `f` over the zero-copy `DRGPVLT3` vault in `account` after checking its owner, layout,
+/// Run `f` over the zero-copy `DRGPVLT4` vault in `account` after checking its owner, layout,
 /// pool id and canonical bump.
 pub(crate) fn read_pool_vault<R>(
     account: &AccountView,
@@ -1129,19 +1029,13 @@ pub(crate) fn read_pool_vault<R>(
     f(&vault)
 }
 
-/// The vault's `liability_lamports`, refusing a vault whose roster is not yet complete (no
-/// deposit may enter a pool that cannot open).
+/// The vault's `liability_lamports`.
 pub(crate) fn live_pool_vault_liability(
     account: &AccountView,
     program_id: &Address,
     expected_pool_id: &[u8; 32],
 ) -> Result<u64, ProgramError> {
-    read_pool_vault(account, program_id, expected_pool_id, |v| {
-        if !v.is_roster_complete() {
-            return Err(err(DreggError::AnonPoolRosterIncomplete));
-        }
-        Ok(v.liability_lamports())
-    })
+    read_pool_vault(account, program_id, expected_pool_id, |v| Ok(v.liability_lamports()))
 }
 
 /// Run `f` over the writable zero-copy vault (already checked by [`read_pool_vault`]).
@@ -1157,19 +1051,20 @@ pub(crate) fn update_pool_vault(
 pub(crate) fn init_anon_pool_accounts_in_place(
     pool_acc: &mut AccountView,
     vault_acc: &mut AccountView,
-    args: &InitAnonPoolArgs<'_>,
+    args: &InitAnonPoolArgs,
     pool_bump: u8,
     vault_bump: u8,
 ) -> ProgramResult {
     {
         let mut pool_data = writable_data(pool_acc)?;
-        AnonPoolState::init(
+        AnonPoolState::init_quad(
             &mut *pool_data,
             &AnonPoolParams {
                 pool_id: args.pool_id,
                 payment_mint: args.payment_mint,
                 denomination: args.denomination,
                 qsag_vault: args.qsag_vault,
+                qsag_program: args.qsag_program,
                 depth: args.depth,
                 bump: pool_bump,
             },
@@ -1177,8 +1072,7 @@ pub(crate) fn init_anon_pool_accounts_in_place(
         .map_err(|e| err(DreggError::from(e)))?;
     }
     let mut vault_data = writable_data(vault_acc)?;
-    PoolVaultState::init(&mut *vault_data, &args.pool_id, vault_bump, &args.policy)
-        .and_then(|mut v| v.append_attesters(args.attesters, crate::cpi::strict_ed25519_point))
+    PoolVaultState::init(&mut *vault_data, &args.pool_id, vault_bump, &args.gate)
         .map(|_| ())
         .map_err(|e| err(DreggError::from(e)))
 }
@@ -1205,13 +1099,15 @@ fn handle_init_anon_pool(
     if args.payment_mint != NATIVE_SOL_MINT {
         return Err(err(DreggError::MintMismatch));
     }
-    args.policy
+    args.gate
         .validate()
         .map_err(|e| err(DreggError::from(e)))?;
+    // The pool is the tree the pool-spend circuit proves membership in: 4-ary, exactly
+    // `POOL_QUAD_DEPTH` levels. A pool of any other shape could take deposits and never open.
     if args.pool_id == [0u8; 32]
         || args.denomination == 0
-        || args.depth == 0
-        || usize::from(args.depth) > ANON_POOL_DEPTH
+        || usize::from(args.depth) != POOL_QUAD_DEPTH
+        || &args.qsag_program == program_id.as_array()
     {
         return Err(err(DreggError::AnonPoolInvalidConfig));
     }
@@ -1259,81 +1155,25 @@ fn handle_init_anon_pool(
     init_anon_pool_accounts_in_place(&mut head[2], &mut tail[0], &args, pool_bump, vault_bump)
 }
 
-/// Append roster entries to a pool vault whose roster `INIT_ANON_POOL` left incomplete.
-///
-/// Accounts (`3`): `0: authority(s) | 1: config(ro) | 2: pool_vault(w)`.
-#[inline(never)]
-pub(crate) fn handle_append_pool_attesters(
-    program_id: &Address,
-    accounts: &mut [AccountView],
-    body: &[u8],
-) -> ProgramResult {
-    if accounts.len() != 3 {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    }
-    let args = AppendPoolAttestersArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    if !accounts[0].is_signer() {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
-    let cfg = load_config(&accounts[1], program_id)?;
-    if accounts[0].address().as_array() != &cfg.authority {
-        return Err(err(DreggError::Unauthorized));
-    }
-    read_pool_vault(&accounts[2], program_id, &args.pool_id, |_| Ok(()))?;
-    update_pool_vault(&mut accounts[2], |v| {
-        v.append_attesters(args.attesters, crate::cpi::strict_ed25519_point)
-            .map(|_| ())
-            .map_err(|e| err(DreggError::from(e)))
-    })
-}
-
-/// Replace one pinned attester key/vendor in a complete pool vault roster, preserving strict
-/// Ed25519 point validity, uniqueness, and multi-vendor outage liveness.
-///
-/// Accounts (`3`): `0: authority(s) | 1: config(ro) | 2: pool_vault(w)`.
-#[inline(never)]
-pub(crate) fn handle_rotate_pool_attester(
-    program_id: &Address,
-    accounts: &mut [AccountView],
-    body: &[u8],
-) -> ProgramResult {
-    if accounts.len() != 3 {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    }
-    let args = RotatePoolAttesterArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    if !accounts[0].is_signer() {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
-    let cfg = load_config(&accounts[1], program_id)?;
-    if accounts[0].address().as_array() != &cfg.authority {
-        return Err(err(DreggError::Unauthorized));
-    }
-    read_pool_vault(&accounts[2], program_id, &args.pool_id, |_| Ok(()))?;
-    update_pool_vault(&mut accounts[2], |v| {
-        v.rotate_attester(
-            &args.old_attester,
-            args.new_attester,
-            crate::cpi::strict_ed25519_point,
-        )
-        .map_err(|e| err(DreggError::from(e)))
-    })
-}
-
-/// Verify atomic co-execution with an immediately preceding `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX`
-/// instruction (`Ev80-1TX` or `Cat1-1TX`) transferring exactly `pool_hdr.denomination` lamports
-/// from `pool_hdr.qsag_vault` to `pool_vault_addr`.
+/// Verify atomic co-execution with an immediately preceding `SPEND_ATOMIC_1TX_POOL` instruction
+/// (`Ev80-1TX` or `Cat1-1TX`) of the pool's pinned `qsag` program, transferring exactly
+/// `pool_hdr.denomination` lamports from `pool_hdr.qsag_vault` to `pool_vault_addr` under a
+/// signature that covers this pool's id and `id_leaf`. Whoever copies that instruction into a
+/// transaction of its own can deposit `id_leaf` and nothing else.
 pub(crate) fn verify_qsag_spend_atomic_1tx_ix(
     pool_hdr: &AnonPoolHeader,
+    id_leaf: &[u8; 32],
     pool_vault_addr: &Address,
     qsag_vault: &AccountView,
     qsag_program: &AccountView,
     instructions_sysvar: &AccountView,
     program_id: &Address,
 ) -> ProgramResult {
-    if pool_hdr.qsag_vault == [0u8; 32] {
+    if pool_hdr.qsag_vault == [0u8; 32] || pool_hdr.qsag_program == [0u8; 32] {
         return Err(err(DreggError::Unauthorized));
     }
     if qsag_vault.address().as_array() != &pool_hdr.qsag_vault
+        || qsag_program.address().as_array() != &pool_hdr.qsag_program
         || !qsag_program.executable()
         || qsag_program.address() == program_id
         || !qsag_vault.owned_by(qsag_program.address())
@@ -1377,6 +1217,9 @@ pub(crate) fn verify_qsag_spend_atomic_1tx_ix(
     }
     let decoded = decode_qsag_spend_atomic_1tx(prev.get_instruction_data(), profile)
         .ok_or(err(DreggError::AnonPoolInvalidFunding))?;
+    if decoded.pool_id != pool_hdr.pool_id || &decoded.id_leaf != id_leaf {
+        return Err(err(DreggError::AnonPoolInvalidFunding));
+    }
     if decoded.amount != pool_hdr.denomination {
         return Err(err(DreggError::AnonPoolDenominationMismatch));
     }
@@ -1404,7 +1247,7 @@ pub(crate) fn commit_deposit_anon_pool_leaf(
         let mut pool_data = writable_data(pool_acc)?;
         let mut pool =
             AnonPoolState::load(&mut *pool_data).ok_or(err(DreggError::InvalidAccountData))?;
-        pool.insert_leaf_with(id_leaf, blake3_pair_onchain)
+        pool.insert_leaf_quad(id_leaf)
             .map_err(|e| err(DreggError::from(e)))?;
     }
     update_pool_vault(vault_acc, |v| {
@@ -1421,7 +1264,7 @@ pub(crate) fn commit_deposit_anon_pool_leaf(
 /// Deposit `id_leaf` into `AnonPoolState` funded by `pool.denomination` lamports:
 /// - Mode `0` (`DirectSigner`, `4` accounts):
 ///   `0: depositor(s,w) | 1: anon_pool(w) | 2: pool_vault(w) | 3: system_program(ro)`
-/// - Mode `1` (`QsagAtomic1Tx`, `5` accounts, immediately preceded by `qsag::SPEND_ATOMIC_1TX`):
+/// - Mode `1` (`QsagAtomic1Tx`, `5` accounts, immediately preceded by `qsag::SPEND_ATOMIC_1TX_POOL`):
 ///   `0: anon_pool(w) | 1: pool_vault(w) | 2: qsag_vault(ro) | 3: qsag_program(ro) | 4: instructions_sysvar(ro)`
 #[inline(never)]
 fn handle_deposit_anon_pool_leaf(
@@ -1484,6 +1327,7 @@ fn handle_deposit_anon_pool_leaf(
             let liability = live_pool_vault_liability(&accounts[1], program_id, &hdr.pool_id)?;
             verify_qsag_spend_atomic_1tx_ix(
                 &hdr,
+                &args.id_leaf,
                 accounts[1].address(),
                 &accounts[2],
                 &accounts[3],

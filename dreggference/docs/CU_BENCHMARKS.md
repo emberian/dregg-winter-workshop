@@ -60,7 +60,7 @@ Sizes fixed by constants in the source.
 | `StreamReceipt` | `232 B` | `StreamReceipt::LEN` |
 | Query authorization message | `135 B` | `QAUTH_MESSAGE_LEN` |
 | `Everyday80` key-switch upload per row | `118,784 B` | `StreamParams::upload_bytes_per_row` (asserted in `inference.rs` tests) |
-| `DRGSKT03` sketch bundle | printed by `export-sketch` | depends on the model |
+| `DRGSKT04` direct/packed cache | printed by `export-sketch` / `build-dsketch` | depends on the model |
 
 ## Reproducing
 

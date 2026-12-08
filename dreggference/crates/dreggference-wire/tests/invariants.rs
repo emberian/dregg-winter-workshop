@@ -6,9 +6,9 @@ use dreggference_wire::pouw::{
 };
 use dreggference_wire::protocol::{
     compute_payment_split, compute_ed448_fraud_slash_split, compute_reputation_weight,
-    compute_slash_split, ptq1_inadmissible_minor_noalloc, registry, InitConfigArgs, ModelRecord,
+    compute_slash_split, ptq1_inadmissible_minor_noalloc, InitConfigArgs, ModelRecord,
     OperatorBond, ProtocolConfig, RegisterModelArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
-    ED448_FRAUD_FINDER_BPS,
+    ED448_FRAUD_FINDER_BPS, SLASH_FINDER_BPS,
 };
 use dreggference_wire::{merkle_verify, Prime, PRIMES18};
 
@@ -37,18 +37,27 @@ fn payment_split_conserves_every_atomic_unit() {
 
 #[test]
 fn slash_split_and_reputation_weight_invariants() {
+    assert_eq!(SLASH_FINDER_BPS, 1_000);
+    assert_eq!(ED448_FRAUD_FINDER_BPS, SLASH_FINDER_BPS);
+    assert_eq!(
+        compute_slash_split(50_000_000_000, DEFAULT_SLASH_BPS),
+        Some((25_000_000_000, 2_500_000_000, 22_500_000_000))
+    );
     for total in [0, 1, 2, 3, 10_000, u64::MAX] {
         let (slash, bounty, treasury) = compute_slash_split(total, DEFAULT_SLASH_BPS).unwrap();
         assert_eq!(bounty + treasury, slash);
         assert!(slash <= total);
+        // 10% finder / 90% treasury-burn: a sybil self-slash loses 90% of its slashed stake.
+        assert!(slash == 0 || bounty < slash);
+        assert_eq!(bounty, ((slash as u128) * (SLASH_FINDER_BPS as u128) / 10_000) as u64);
+        assert!(treasury >= bounty * 9);
 
         let (ed_slash, finder, ed_treasury) =
             compute_ed448_fraud_slash_split(total, DEFAULT_SLASH_BPS).unwrap();
-        assert_eq!(ed_slash, slash);
-        assert_eq!(finder + ed_treasury, ed_slash);
-        assert_eq!(finder, ((ed_slash as u128) * (ED448_FRAUD_FINDER_BPS as u128) / 10_000) as u64);
-        assert!(ed_treasury >= finder * 9);
+        assert_eq!((ed_slash, finder, ed_treasury), (slash, bounty, treasury));
     }
+    assert!(compute_slash_split(10_000, 0).is_none());
+    assert!(compute_slash_split(10_000, 10_001).is_none());
     assert!(compute_ed448_fraud_slash_split(10_000, 10_001).is_none());
     assert_eq!(compute_reputation_weight(100, 50, 0), 50);
     assert_eq!(compute_reputation_weight(100, 50, 15), 200);
@@ -127,7 +136,7 @@ fn zero_alloc_ptq1_inadmissible_matches_hfhss_wire_exactly() {
 }
 
 #[test]
-fn account_and_registry_in_place_codecs_roundtrip() {
+fn account_in_place_codecs_roundtrip() {
     let cfg = ProtocolConfig {
         authority: [1; 32],
         dregg_mint: [2; 32],
@@ -139,7 +148,6 @@ fn account_and_registry_in_place_codecs_roundtrip() {
         challenge_window_slots: 10,
         max_bond_cap: 100_000,
         min_operator_bond: 1_000,
-        active_operator_count: 1,
         dregg_decimals: 6,
         bump: 254,
     };
@@ -196,15 +204,6 @@ fn account_and_registry_in_place_codecs_roundtrip() {
     let mut bbuf = [0u8; OperatorBond::LEN];
     bond.pack(&mut bbuf).unwrap();
     assert_eq!(OperatorBond::unpack(&bbuf), Some(bond));
-
-    let mut reg = vec![0u8; registry::LEN];
-    registry::init(&mut reg, 250).unwrap();
-    assert_eq!(registry::insert(&mut reg, &[1; 32], 10).unwrap(), 1);
-    assert_eq!(registry::insert(&mut reg, &[2; 32], 20).unwrap(), 2);
-    assert_eq!(registry::insert(&mut reg, &[1; 32], 30).unwrap(), 2);
-    assert_eq!(registry::entry(&reg, 0), Some(([1; 32], 30)));
-    assert_eq!(registry::remove(&mut reg, &[1; 32]).unwrap(), 1);
-    assert_eq!(registry::entry(&reg, 0), Some(([2; 32], 20)));
 
     let init_args = InitConfigArgs {
         col_dispute_program_id: [1; 32],

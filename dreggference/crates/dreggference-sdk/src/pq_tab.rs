@@ -14,7 +14,7 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_system_interface::program as system_program;
 
 use crate::ed448_slash::node_id_pda;
-use crate::{config_pda, model_pda, operator_bond_pda, operator_vault_pda, registry_pda};
+use crate::{config_pda, model_pda, operator_bond_pda, operator_vault_pda};
 
 /// The mint an SPL / Token-2022 escrow is funded in, and the token program that owns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +138,6 @@ pub fn ix_claim_pq_tab_ticks(
     if let Some(token) = token {
         accounts.extend([
             AccountMeta::new(operator_bond_pda(program, worker).0, false),
-            AccountMeta::new(registry_pda(program).0, false),
             AccountMeta::new(pq_tab_vault_pda(program, tab).0, false),
             AccountMeta::new_readonly(token.mint, false),
             AccountMeta::new_readonly(token.token_program, false),
@@ -319,7 +318,6 @@ mod tests {
         assert_eq!(ix.accounts.len(), acc::CLAIM_SPL_LEN);
         assert_eq!(ix.accounts[acc::CLAIM_WORKER_PAY].pubkey, operator_vault_pda(&program, &worker).0);
         assert_eq!(ix.accounts[acc::CLAIM_WORKER_BOND].pubkey, operator_bond_pda(&program, &worker).0);
-        assert_eq!(ix.accounts[acc::CLAIM_REGISTRY].pubkey, registry_pda(&program).0);
         assert_eq!(ix.accounts[acc::CLAIM_VAULT].pubkey, vault);
         assert_eq!(ix.accounts[acc::CLAIM_MINT].pubkey, token.mint);
         assert_eq!(ix.accounts[acc::CLAIM_TOKEN_PROGRAM].pubkey, token.token_program);

@@ -8,7 +8,7 @@ window.DREGG_FIXTURES = {
     coreProgramId: "Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En",
     courtProgramId: "CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4",
     txs: [
-      { label: "INIT_CONFIG", sig: "V28ikbsMgR3DXr2UeSq9vqnFB3YEtFukonQHUPYznTbJLU6hF4rmK5uL3uqkvfmdFkv3HB3wpoJgx47v2MDJLHD", cu: 11069, note: "ProtocolConfig + OperatorRegistry" },
+      { label: "INIT_CONFIG", sig: "V28ikbsMgR3DXr2UeSq9vqnFB3YEtFukonQHUPYznTbJLU6hF4rmK5uL3uqkvfmdFkv3HB3wpoJgx47v2MDJLHD", cu: 11069, note: "ProtocolConfig" },
       { label: "REGISTER_MODEL", sig: "4ySFtULDSaKW2ZypmjzMzmWoNMUV182QPmir68DvcgRMAcPTgLabB2w4pAGZzen7qxskTXUm5rMBrSada3BCUWyU", cu: 11083, note: "ModelManifest with num_layers = 2" },
       { label: "BOND_OPERATOR", sig: "3F2F8w2VEwcSJFyxLgq4ZniLuiuiBswdkVJw72Xe8RMhH2hMmtwwhDBjJkQYU3SDcUrQreG8T57SRhFb83UWyFoo", cu: 18837, note: "Token-2022 $DREGG operator bond" },
     ],

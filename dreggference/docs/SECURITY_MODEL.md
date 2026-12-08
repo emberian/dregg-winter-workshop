@@ -21,13 +21,15 @@ A client that decrypts an unverified response and then reacts to the plaintext g
 4. Only after the check passes does the client read its secret key to recover `X * W`, and only then does it reveal the next `DTIK0001` PayWord tick for the answer.
 5. On a failed check the client reads no secret key and reveals no tick. The worker's highest voucher does not advance, so the response earns nothing from the escrow.
 
-## Thin-Client Tiers and `DRGSKT03` Sketch Bundles
+## Thin-Client Tiers and `DRGSKT04` Direct Caches
 
 - `--client-tier laptop`: maps `--weights` read-only and derives its verification sketch locally.
-- `--client-tier mobile`: holds no trunk weights; loads a signed `DRGSKT03` bundle produced by `export-sketch` and may run the local `EdgeSovereignHead` and `SpecBatcher`.
-- `--client-tier browser`: holds no weights; loads a `DRGSKT03` bundle and runs the same pre-decrypt check.
+- `--client-tier mobile`: holds no trunk weights; loads direct entry `matrix.N` from a `DRGSKT04` file produced by `export-sketch` and may run the local `EdgeSovereignHead` and `SpecBatcher`.
+- `--client-tier browser`: holds no weights; loads a direct `DRGSKT04` entry and runs the same pre-decrypt check.
 
-A bundle's sketch is private to its client and retires on its first failed check.
+Packed `bonsai-infer --dsketch` / `--dsketch-cache` files are built separately by `build-dsketch`; packed and direct entries have different kinds and are not interchangeable. The direct loader checks exact public-layer equality with the worker. Packed loading additionally checks every record against the GGUF weight digest and packed-layer geometry. Entry digests are local integrity checksums, not authentication; cache files contain private probes and must be protected as client secrets.
+
+A sketch is private to its client and retires on its first failed check. Cache-backed rejection overwrites the entry in place so reload cannot resurrect it.
 
 ## Payment (`DRGTAB01`)
 
@@ -57,7 +59,7 @@ Each answer comes with a `StreamReceipt` signed by the worker's `OperatorBond` o
 - For a model with one matrix the court is given the model's `w_mat_root` and dimensions. For a `ModelManifest` (`2..=512` matrices) the challenger supplies a manifest Merkle path for the receipt's `matrix_idx`, and the program checks it against the model's committed root, so a receipt for one matrix cannot be judged against another.
 - The instruction creates a `DRGBDC01` record at `["bondcase", dispute58_pda]`, opens the case in the `dreggference-col-dispute` program by CPI, increments `bond.active_disputes`, and extends `withdraw_locked_until_slot` to the court deadline. `WITHDRAW_UNBOND` is refused while `active_disputes > 0`.
 - The court adjudicates Case B (`Y = B_in * W mod Q_STREAM`) and Case A (`b* - Y = <h_j, ksk_b> mod Q_STREAM`) by a two-round `(Coarse, Fine)` bisection.
-- `SETTLE_BOND_SLASH` is accepted only when the court account shows a conviction for this record, worker, and receipt digest. It creates the permanent marker `["opslash", worker, receipt_digest]`, so one receipt is slashed at most once, and splits the slashed amount evenly between the challenger and the treasury (`compute_slash_split`; `DEFAULT_SLASH_BPS = 5,000`).
+- `SETTLE_BOND_SLASH` is accepted only when the court account shows a conviction for this record, worker, and receipt digest. It creates the permanent marker `["opslash", worker, receipt_digest]`, so one receipt is slashed at most once, and splits the slashed amount `10%` to the challenger/finder and `90%` to the treasury/burn (`compute_slash_split`; `DEFAULT_SLASH_BPS = 5,000`, `SLASH_FINDER_BPS = 1,000`), while refunding 100% of the honest challenger's `Dispute58` bond lamports. The non-interactive `INSTANT_SCAN_COLUMN_SLASH` path applies the same `10/90` split and refunds 100% of the challenger's evidence and job rent.
 - `RELEASE_BOND_DISPUTE` closes the record and decrements `active_disputes` when the court exonerates the worker, or after the record deadline when the court state does not block release. It is refused while the worker is convicted or while it is the worker's turn in the court, so a worker cannot escape by stalling.
 
 ### `Ed448` identity and fraud slashing (opcodes `22..=25`)
@@ -68,6 +70,8 @@ Each answer comes with a `StreamReceipt` signed by the worker's `OperatorBond` o
 
 - **Computational fault:** one statement signed by the accused, with a self-verifying fault witness bound to the statement's payload digest.
 - **Equivocation:** two statements signed by the accused for the same `(kind, epoch, session_id, round_or_step, accused_operator)` slot with different payload digests.
+
+Both purposes are conjunctive with the operator's post-quantum key. `OPEN_ED448_FRAUD_SLASH` consumes one accepted `ML-DSA-44` job per statement of the proof (`OPEN_MLDSA_FRAUD_STMT_JOB`, opcode `34`, then the shared `WRITE` / `STEP` instructions): the signature is over `"DRGCHN/FSTMT/v1" || SHA-256("dreggference/fraud-stmt/digest/v1" || statement)` with context `dreggference/fraud-stmt`, under the key whose hash the operator pinned at registration. An equivocation needs both statements attested, since otherwise one honestly attested statement and one forged `Ed448` signature would convict. A forged `Ed448` signature alone therefore opens no fraud job, and an operator with no pinned `ML-DSA-44` key cannot be accused on this path; clients should refuse such operators and should not accept a statement that comes without its `ML-DSA-44` attestation.
 
 When every required signature verifies, `FINALIZE` records the `opslash` marker and slashes the bond, `10%` to the finder and `90%` to the treasury (`ED448_FRAUD_FINDER_BPS = 1,000`).
 
@@ -83,5 +87,5 @@ A model registrar could commit structured low-rank tiles. Anyone may stage a `12
 
 - **Traffic metadata.** Request timing and batch dimensions are visible to network observers unless the transport pads or anonymizes them.
 - **Weights are public.** Confidentiality covers the client's prompts and activations. The weights committed under the model root are known to every worker and challenger.
-- **Classical components.** The PayWord payment path uses only hashes. The receipt and query-authorization signatures checked by `OPEN_BOND_DISPUTE` are Ed25519, and the `OPEN_ANON_POOL_TAB` attestation quorum is Ed25519.
+- **Classical components.** The PayWord payment path uses only hashes. The receipt and query-authorization signatures checked by `OPEN_BOND_DISPUTE` are Ed25519. `OPEN_ANON_POOL_TAB` is authorized by a hash-based zero-knowledge proof receipt and by no signature.
 - **Mainnet.** `RpcChainClient`, `scripts/localnet_validator_smoke.sh`, `scripts/devnet_smoke.sh` and `docs/app.js` refuse Solana Mainnet-Beta URLs and the genesis hash `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`.

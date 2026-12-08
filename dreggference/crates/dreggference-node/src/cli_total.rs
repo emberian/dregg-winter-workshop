@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Command line for confidential Ternary Bonsai 2.5 inference (`bonsai-infer`, `bonsai-reference`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::Ed448SigningKey;
+use dregg_onion::blind_stream::{
+    decode_public_key, BlindRoute, BLIND_PUBLIC_KEY_LEN,
+};
+use dregg_onion::hornet::WorkerPublicKey;
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 
@@ -20,7 +25,12 @@ use crate::bonsai_engine::{
 };
 use crate::chain::load_keypair_file;
 use crate::channel::{hex_decode_fixed, hex_encode, PqTabPayer};
-use crate::dpw_packed_gpu::{DpwPackedGpuClient, DpwPackedGpuConfig, DpwPackedTabPayer};
+use crate::dpw_packed_gpu::{
+    DpwPackedGpuClient, DpwPackedGpuConfig, DpwPackedTabPayer, DEFAULT_TAB_SYNC_LEASE_TICKS,
+};
+use crate::dsketch::{
+    build_dsketch_from_gguf, validate_dsketch_from_gguf, DsketchBuildSpec,
+};
 use crate::gguf_import::ScaleQuantMode;
 use crate::inference::{InferenceError, SecurityTier};
 use crate::mtp_conveyor::{
@@ -36,11 +46,16 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                          [--failover-deadline-ms N] [--failover-hedge-ms N]
                          [--pin-manifest-root HEX] [--tokens ID1,ID2,...] [--max-new 8]
                          [--security 80|128] [--chunk-w 8|16|32] [--act-bits 8|10]
-                         [--packed-gpu 1|2|4|8 [--mtp T]
-                          [--tab-session FILE [--tab-fee N] [--tab-voucher-out FILE]]]
+                         [--packed-gpu 1|2|4|8 [--mtp T] [--no-barrier-multi]
+                          [--blind-tunnel INGRESS_ADDR,INGRESS_PK_HEX,EGRESS_ADDR,EGRESS_PK_HEX]
+                          [--dsketch FILE | --dsketch-cache FILE]
+                          [--worker-operator PUBKEY | --mldsa44-pin HEX64]
+                          [--tab-session FILE [--tab-fee N] [--tab-sync-lease T]
+                          [--tab-voucher-out FILE]]]
                          [--stream-lm-head] [--verify-fp32]
                          [--dispute-keypair KP [--channel HEX] [--model-id N] [--min-slot N]
-                          [--fee N] [--dispute-evidence-out FILE]]
+                          [--fee N] [--dispute-evidence-out FILE]
+                          [--drive-dispute-court PUBKEY --challenger-keypair KP]]
                          [--in-process-dev]
                          Run end-to-end confidential StreamReinsPIRe Bonsai 2.5 inference over DPW1 TCP
                          to a pinned remote Ed448 worker (requires --worker + 114-hex --worker-pubkey or
@@ -48,19 +63,38 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                          in-process development). Repeat --standby-worker + --standby-worker-pubkey to
                          enable GrieflessStreamWorkerPool failover across warm standbys with automatic
                          slashing outbox. Pass --dispute-keypair to sign Ed448 DRGCHN/QAUTH/v1
-                         authorizations (291 B), verify Ed448 DRGCHN/SRCPT/v1 WorkerStreamReceipts
-                         (371 B), and export evidence JSON on any pre-decrypt sketch rejection.
+                         authorizations (291 B), verify Ed448 DRGCHN/SRCPT/v2 WorkerStreamReceipts
+                         (4,135 B), and export evidence JSON on any pre-decrypt sketch rejection.
+                         With --in-process-dev, --drive-dispute-court PUBKEY --challenger-keypair KP
+                         also opens each rejected projection as a bond-direct Dispute58 case over
+                         JSON-RPC (ML-DSA-44 receipt job, OPEN_BOND_DISPUTE on --program-id, court
+                         rounds in PUBKEY) and drives it to a verdict as the challenger.
                          Pass --packed-gpu R to run every trunk projection as an S4 multi-row packed
                          GPU query (R activation rows per ring) on one pinned worker. With
                          --tab-session FILE (written by open-tab) the worker is paid from that
                          DRGTAB01 escrow: its PayWord verifier is registered on the worker, every
                          packed query that passes its pre-decrypt check owes --tab-fee atomic units
                          (default: the escrow's unit price, one tick per query), each release is
-                         recorded in FILE before its DTIK0001 tick is sent, and the run ends by
+                         covered by FILE before its DTIK0001 tick is sent (one write of FILE covers
+                         the next --tab-sync-lease ticks, default 128; a run that is killed leaves
+                         the unused ones released to the worker; 0 writes FILE on every release
+                         and leaves none), and the run ends by
                          printing the DVCH0001 voucher for every tick released (hex, also written
                          to --tab-voucher-out) after checking it against the escrow's claim rule.
                          --mtp T (2..=8, T <= R) decodes through the blk.64 MTP speculative
                          conveyor with exact greedy verification (models with an MTP head).
+                         Each projection's packed queries go out as one DPW_MSG_QUERY_PACKED_MULTI
+                         barrier that also carries the ticks for the previous one (the worker
+                         serves at most one unpaid barrier); --no-barrier-multi sends one query
+                         and one tick per round trip. --worker-operator reads the operator's
+                         OperatorNodeIdentity (--rpc-url, --program-id) and refuses a worker whose
+                         HELLO ML-DSA-44 key is not the pinned one, or an operator with no pin;
+                         --mldsa44-pin gives that pin directly. --blind-tunnel carries the packed
+                         DPW1 byte stream through the two pinned DRGBLND1 relays to --worker; each
+                         relay public key is the 2,480-hex key printed by blind-relay. --dsketch loads a prebuilt DRGSKT04
+                         cache and fails closed on any GGUF weight or packed-layer mismatch;
+                         --dsketch-cache validates the same file when present, otherwise stream-builds
+                         and atomically persists it before registering the first packed matrix.
   bonsai-reference       --gguf FILE [--tokens ID1,ID2,...] [--max-new 8] [--mtp T]
                          Run cleartext exact FP32 Bonsai 2.5 reference inference directly on a PTQ1_0 GGUF.
 "#;
@@ -116,10 +150,10 @@ fn ed448_signing_key(path: &std::path::Path) -> Result<Ed448SigningKey, String> 
     ))
 }
 
-pub fn run(sub: &str, _rpc_url: &str, _program_id: Option<&str>, args: Vec<String>) -> Result<(), String> {
+pub fn run(sub: &str, rpc_url: &str, program_id: Option<&str>, args: Vec<String>) -> Result<(), String> {
     let args = Flags(args.into_iter());
     match sub {
-        "bonsai-infer" => bonsai_infer(args),
+        "bonsai-infer" => bonsai_infer(args, rpc_url, program_id),
         "bonsai-reference" => bonsai_reference(args),
         other => Err(format!("unknown subcommand '{other}'")),
     }
@@ -146,6 +180,15 @@ struct BonsaiDisputeCliOpts {
     min_slot: u64,
     fee: u64,
     evidence_out: Option<PathBuf>,
+    drive: Option<BonsaiDriveDisputeCliOpts>,
+}
+
+/// On-chain adjudication of the `Dispute58` evidence a run records (`--drive-dispute-court`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BonsaiDriveDisputeCliOpts {
+    /// Address of the `Dispute58` column-court program.
+    court: String,
+    challenger_keypair: PathBuf,
 }
 
 /// Payment of a `--packed-gpu` run from a `DRGTAB01` escrow session file.
@@ -154,6 +197,8 @@ struct BonsaiTabCliOpts {
     session: PathBuf,
     /// Atomic units owed per verified packed query (`None`: the escrow's unit price).
     fee_per_query: Option<u64>,
+    /// Releases one write of the session file covers (`0`: a write per release).
+    sync_lease_ticks: u32,
     voucher_out: Option<PathBuf>,
 }
 
@@ -169,6 +214,71 @@ struct BonsaiInferCliOpts {
     /// `Some(T)`: decode through the `blk.64` MTP speculative conveyor, `T` tokens per round.
     mtp_tokens: Option<usize>,
     verify_fp32: bool,
+    mldsa44_pin: Option<MldsaPinSource>,
+    barrier_multi: bool,
+    dsketch: Option<PathBuf>,
+    dsketch_cache: Option<PathBuf>,
+    blind_tunnel: Option<BlindTunnelCliOpts>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlindTunnelCliOpts {
+    ingress_addr: String,
+    ingress_pk: WorkerPublicKey,
+    egress_addr: String,
+    egress_pk: WorkerPublicKey,
+}
+
+fn parse_blind_tunnel(value: &str) -> Result<BlindTunnelCliOpts, String> {
+    let parts: Vec<_> = value.split(',').collect();
+    if parts.len() != 4 || parts.iter().any(|p| p.is_empty()) {
+        return Err("--blind-tunnel requires INGRESS_ADDR,INGRESS_PK_HEX,EGRESS_ADDR,EGRESS_PK_HEX".into());
+    }
+    let decode = |text: &str, role: &str| {
+        let raw = hex_decode_fixed::<BLIND_PUBLIC_KEY_LEN>(text)
+            .map_err(|e| format!("{role} relay public key: {e}"))?;
+        decode_public_key(&raw).map_err(|e| format!("{role} relay public key: {e}"))
+    };
+    Ok(BlindTunnelCliOpts {
+        ingress_addr: parts[0].to_string(),
+        ingress_pk: decode(parts[1], "ingress")?,
+        egress_addr: parts[2].to_string(),
+        egress_pk: decode(parts[3], "egress")?,
+    })
+}
+
+/// Where the packed client takes the worker operator's `ML-DSA-44` pin from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MldsaPinSource {
+    /// `OperatorNodeIdentity.mldsa44_pk_hash` of this operator, read over RPC.
+    OnChain(String),
+    Given([u8; 32]),
+}
+
+/// The `ML-DSA-44` pin of `operator`'s verified `OperatorNodeIdentity` (all zero if it has none,
+/// which the packed client refuses).
+fn onchain_mldsa44_pin(rpc_url: &str, program_id: Option<&str>, operator: &str) -> Result<[u8; 32], String> {
+    use crate::chain::{ChainClient, RpcChainClient};
+    use dreggference_sdk::ed448_slash::node_id_pda;
+    use dreggference_wire::ed448_slash::OperatorNodeIdentity;
+    use solana_address::Address;
+    let program_id: Address = program_id
+        .ok_or("--worker-operator reads the chain: pass --program-id")?
+        .parse()
+        .map_err(|_| "--program-id is not a valid address".to_string())?;
+    let operator: Address = operator
+        .parse()
+        .map_err(|_| format!("--worker-operator {operator} is not a valid address"))?;
+    let rpc = RpcChainClient::new(rpc_url).map_err(|e| e.to_string())?;
+    let id = rpc
+        .get_account_data(&node_id_pda(&program_id, &operator).0)
+        .map_err(|e| e.to_string())?
+        .and_then(|d| OperatorNodeIdentity::unpack(&d))
+        .ok_or_else(|| format!("operator {operator} has no OperatorNodeIdentity on chain"))?;
+    if id.verified != 1 {
+        return Err(format!("operator {operator} has not proven possession of its Ed448 identity"));
+    }
+    Ok(id.mldsa44_pk_hash)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,12 +321,20 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut dispute_min_slot = 0u64;
     let mut dispute_fee = 0u64;
     let mut dispute_evidence_out: Option<PathBuf> = None;
+    let mut drive_dispute_court: Option<String> = None;
+    let mut challenger_kp: Option<PathBuf> = None;
     let mut in_process_dev = false;
     let mut verify_fp32 = false;
+    let mut mldsa44_pin: Option<MldsaPinSource> = None;
+    let mut barrier_multi = true;
     let mut tab_session: Option<PathBuf> = None;
     let mut tab_fee: Option<u64> = None;
+    let mut tab_sync_lease: Option<u32> = None;
     let mut tab_voucher_out: Option<PathBuf> = None;
     let mut mtp_tokens: Option<usize> = None;
+    let mut dsketch: Option<PathBuf> = None;
+    let mut dsketch_cache: Option<PathBuf> = None;
+    let mut blind_tunnel: Option<BlindTunnelCliOpts> = None;
 
     while let Some(f) = args.next() {
         match f.as_str() {
@@ -229,8 +347,12 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             "--chunk-w" => run_cfg.chunk_w = args.parsed(&f)?,
             "--act-bits" => run_cfg.act_bits = args.parsed(&f)?,
             "--packed-gpu" => packed_gpu_rows = Some(args.parsed(&f)?),
+            "--blind-tunnel" => blind_tunnel = Some(parse_blind_tunnel(&args.value(&f)?)?),
+            "--dsketch" => dsketch = Some(PathBuf::from(args.value(&f)?)),
+            "--dsketch-cache" => dsketch_cache = Some(PathBuf::from(args.value(&f)?)),
             "--tab-session" => tab_session = Some(PathBuf::from(args.value(&f)?)),
             "--tab-fee" => tab_fee = Some(args.parsed(&f)?),
+            "--tab-sync-lease" => tab_sync_lease = Some(args.parsed(&f)?),
             "--tab-voucher-out" => tab_voucher_out = Some(PathBuf::from(args.value(&f)?)),
             "--mtp" => mtp_tokens = Some(args.parsed(&f)?),
             "--no-decayed-ef" => run_cfg.decayed_ef = false,
@@ -254,8 +376,15 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             "--min-slot" => dispute_min_slot = args.parsed(&f)?,
             "--fee" => dispute_fee = args.parsed(&f)?,
             "--dispute-evidence-out" => dispute_evidence_out = Some(PathBuf::from(args.value(&f)?)),
+            "--drive-dispute-court" => drive_dispute_court = Some(args.value(&f)?),
+            "--challenger-keypair" => challenger_kp = Some(PathBuf::from(args.value(&f)?)),
             "--in-process-dev" => in_process_dev = true,
             "--verify-fp32" => verify_fp32 = true,
+            "--worker-operator" => mldsa44_pin = Some(MldsaPinSource::OnChain(args.value(&f)?)),
+            "--mldsa44-pin" => {
+                mldsa44_pin = Some(MldsaPinSource::Given(hex_decode_fixed::<32>(&args.value(&f)?)?))
+            }
+            "--no-barrier-multi" => barrier_multi = false,
             other => return Err(format!("unknown flag for bonsai-infer: {other}")),
         }
     }
@@ -278,6 +407,18 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     }
 
     let dispute_kp_given = dispute_kp.is_some();
+    let drive = match (drive_dispute_court, challenger_kp) {
+        (Some(court), Some(challenger_keypair)) => {
+            if !dispute_kp_given || !in_process_dev {
+                return Err(
+                    "--drive-dispute-court adjudicates the SignedStreamReceipt evidence of an --in-process-dev run recorded with --dispute-keypair".into(),
+                );
+            }
+            Some(BonsaiDriveDisputeCliOpts { court, challenger_keypair })
+        }
+        (None, None) => None,
+        _ => return Err("--drive-dispute-court and --challenger-keypair go together".into()),
+    };
     let dispute = match dispute_kp {
         Some(keypair_path) => Some(BonsaiDisputeCliOpts {
             keypair_path,
@@ -286,6 +427,7 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             min_slot: dispute_min_slot,
             fee: dispute_fee,
             evidence_out: dispute_evidence_out,
+            drive,
         }),
         None => {
             if dispute_channel.is_some() || dispute_evidence_out.is_some() {
@@ -306,6 +448,7 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             || failover_hedge_ms.is_some()
             || manifest_root.is_some()
             || packed_gpu_rows.is_some()
+            || blind_tunnel.is_some()
         {
             return Err(
                 "cannot combine --in-process-dev with --worker / --worker-pubkey / --standby-worker / --standby-worker-pubkey / --pin-manifest-root".into(),
@@ -355,6 +498,15 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
         BonsaiInferMode::RemoteWorker { packed_gpu_rows, .. } => *packed_gpu_rows,
         BonsaiInferMode::InProcessDev => None,
     };
+    if dsketch.is_some() && dsketch_cache.is_some() {
+        return Err("--dsketch and --dsketch-cache are mutually exclusive".into());
+    }
+    if (dsketch.is_some() || dsketch_cache.is_some()) && packed_rows.is_none() {
+        return Err("--dsketch and --dsketch-cache require --packed-gpu R".into());
+    }
+    if blind_tunnel.is_some() && packed_rows.is_none() {
+        return Err("--blind-tunnel carries packed DPW1 inference; pass --packed-gpu R".into());
+    }
     let tab = match tab_session {
         Some(session) => {
             if packed_rows.is_none() {
@@ -366,12 +518,15 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             Some(BonsaiTabCliOpts {
                 session,
                 fee_per_query: tab_fee,
+                sync_lease_ticks: tab_sync_lease.unwrap_or(DEFAULT_TAB_SYNC_LEASE_TICKS),
                 voucher_out: tab_voucher_out,
             })
         }
         None => {
-            if tab_fee.is_some() || tab_voucher_out.is_some() {
-                return Err("--tab-fee and --tab-voucher-out require --tab-session FILE".into());
+            if tab_fee.is_some() || tab_sync_lease.is_some() || tab_voucher_out.is_some() {
+                return Err(
+                    "--tab-fee, --tab-sync-lease and --tab-voucher-out require --tab-session FILE".into(),
+                );
             }
             None
         }
@@ -394,6 +549,11 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
         tab,
         mtp_tokens,
         verify_fp32,
+        mldsa44_pin,
+        barrier_multi,
+        dsketch,
+        dsketch_cache,
+        blind_tunnel,
     })
 }
 
@@ -563,6 +723,79 @@ fn export_pending_dispute_evidence(
     std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Slot skew tolerated between a recorded receipt's `issued_slot` and the slot it is judged at
+/// (the `max_slot_skew` the in-process recorder runs with).
+const IN_PROCESS_DISPUTE_MAX_SLOT_SKEW: u64 = 64;
+
+/// Open and adjudicate every pending `Dispute58` evidence bundle of `backend` on the cluster at
+/// `rpc_url`: bond-direct on `program_id` (`OPEN_BOND_DISPUTE` behind the challenger's `ML-DSA-44`
+/// receipt job), with the court rounds in `drive.court`. The worker is a remote party here, so a
+/// round it leaves unanswered is claimed as a timeout. Each case is left decided for
+/// `SETTLE_BOND_SLASH` / `RELEASE_BOND_DISPUTE`. The open carries no manifest opening, which fits
+/// a model registered with a single matrix.
+fn drive_pending_disputes_on_chain(
+    rpc_url: &str,
+    program_id: Option<&str>,
+    drive: &BonsaiDriveDisputeCliOpts,
+    observed_slot: u64,
+    max_slot_skew: u64,
+    backend: &mut InProcessStreamReinsPireBackend,
+    trunk: &[&crate::bonsai_engine::BonsaiPtq1Weight],
+) -> Result<(), String> {
+    use crate::chain::RpcChainClient;
+    use crate::stream_dispute::{Dispute58Counterparty, Dispute58Opening};
+    use solana_address::Address;
+    let pending = match backend.dispute_recorder() {
+        Some(rec) => rec.pending_disputes().to_vec(),
+        None => Vec::new(),
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let program_id: Address = program_id
+        .ok_or("--drive-dispute-court opens OPEN_BOND_DISPUTE: pass --program-id")?
+        .parse()
+        .map_err(|_| "--program-id is not a valid address".to_string())?;
+    let court: Address = drive
+        .court
+        .parse()
+        .map_err(|_| format!("--drive-dispute-court {} is not a valid address", drive.court))?;
+    let challenger = load_keypair_file(&drive.challenger_keypair).map_err(|e| e.to_string())?;
+    let mut rpc = RpcChainClient::new(rpc_url).map_err(|e| e.to_string())?;
+    rpc.verify_not_mainnet().map_err(|e| e.to_string())?;
+    for ev in &pending {
+        let weight = trunk
+            .iter()
+            .copied()
+            .find(|w| w.name == ev.weight_name)
+            .ok_or_else(|| format!("no trunk weight named {}", ev.weight_name))?;
+        let commits = backend.commitments_for(weight).map_err(|e| e.to_string())?;
+        let challenger_side = ev.challenger(&commits)?;
+        let out = challenger_side.drive_dispute58_with_executor(
+            ev,
+            &mut rpc,
+            court,
+            &Dispute58Opening::Bond {
+                program_id,
+                manifest: None,
+                h_manifest: None,
+                pq_step_rows: dreggference_sdk::pq_receipt::DEFAULT_STEP_ROWS,
+            },
+            &challenger,
+            Dispute58Counterparty::Remote,
+            observed_slot,
+            max_slot_skew,
+            None,
+            None,
+        )?;
+        println!(
+            "dispute58 | weight={} case={} verdict={:?} fault={:?} txs={} max_tx_bytes={}",
+            ev.weight_name, out.pda, out.verdict, out.fault_kind, out.tx_count, out.max_tx_bytes
+        );
+    }
+    Ok(())
+}
+
 fn export_pending_worker_ed448_evidence(
     path: &std::path::Path,
     pending: &[PendingWorkerEd448Evidence],
@@ -572,8 +805,56 @@ fn export_pending_worker_ed448_evidence(
     std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn bonsai_infer(args: Flags) -> Result<(), String> {
+fn prepare_packed_dsketch(
+    gguf: &Path,
+    run_cfg: &BonsaiRunConfig,
+    dsketch: Option<&Path>,
+    dsketch_cache: Option<&Path>,
+    weights: &[&crate::bonsai_engine::BonsaiPtq1Weight],
+    packed_rows: usize,
+) -> Result<Option<PathBuf>, String> {
+    let (path, auto_build) = match (dsketch, dsketch_cache) {
+        (Some(path), None) => (path, false),
+        (None, Some(path)) => (path, true),
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => unreachable!("parser rejects simultaneous cache modes"),
+    };
+    let spec = DsketchBuildSpec {
+        params: run_cfg.stream_params(),
+        crs: run_cfg.crs_seed,
+        packed_rows,
+        tensors: weights
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.name.clone(), i as u64 + 1))
+            .collect(),
+    };
+    if auto_build {
+        if let Err(err) = validate_dsketch_from_gguf(gguf, path, &spec) {
+            println!("dsketch-cache | rebuilding {} after validation: {err}", path.display());
+            let report = build_dsketch_from_gguf(gguf, path, &spec, &SeedSource::OsEntropy)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "dsketch-cache | built entries={} bytes={} max_tensor_bytes={} out={}",
+                report.entries.len(),
+                report.file_bytes,
+                report.max_tensor_bytes,
+                path.display()
+            );
+        }
+    } else {
+        validate_dsketch_from_gguf(gguf, path, &spec).map_err(|e| e.to_string())?;
+    }
+    Ok(Some(path.to_path_buf()))
+}
+
+fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<(), String> {
     let opts = parse_bonsai_infer_args(args)?;
+    let expected_mldsa44_pk_hash = match &opts.mldsa44_pin {
+        None => None,
+        Some(MldsaPinSource::Given(pin)) => Some(*pin),
+        Some(MldsaPinSource::OnChain(operator)) => Some(onchain_mldsa44_pin(rpc_url, program_id, operator)?),
+    };
     let model = BonsaiGgufModel::load(&opts.gguf, true).map_err(|e| e.to_string())?;
     let prompt = opts.tokens.unwrap_or_else(|| default_bonsai_prompt(&model));
     let local_lm = if opts.run_cfg.stream_lm_head {
@@ -585,6 +866,7 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
     let mut failover_summary: Option<(u64, usize, u64, u64)> = None;
     let mut conveyor_stats: Option<MtpConveyorStats> = None;
     let mut packed_summary: Option<String> = None;
+    let blind_tunnel = opts.blind_tunnel.clone();
     let conf = match opts.mode {
         BonsaiInferMode::RemoteWorker {
             addr,
@@ -614,28 +896,58 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
                 None => None,
             };
             if let Some(packed_rows) = packed_gpu_rows {
+                let t_setup = std::time::Instant::now();
+                let weights = if opts.mtp_tokens.is_some() {
+                    model.trunk_weights()
+                } else {
+                    model.trunk_only_weights()
+                };
+                let dsketch_path = prepare_packed_dsketch(
+                    &opts.gguf,
+                    &opts.run_cfg,
+                    opts.dsketch.as_deref(),
+                    opts.dsketch_cache.as_deref(),
+                    &weights,
+                    packed_rows,
+                )?;
                 let prestage_next_session =
                     opts.mtp_tokens.is_some() || prompt.len() + opts.max_new > packed_rows;
-                let mut backend = DpwPackedGpuClient::connect_pinned(
-                    &addr,
-                    worker_pubkey,
-                    DpwPackedGpuConfig {
-                        params: opts.run_cfg.stream_params(),
-                        crs_seed: opts.run_cfg.crs_seed,
-                        packed_rows,
-                        act_bits: opts.run_cfg.act_bits,
-                        expected_manifest_root: manifest_root,
-                        prestage_next_session,
-                        ..DpwPackedGpuConfig::default()
-                    },
-                )
+                let packed_cfg = DpwPackedGpuConfig {
+                    params: opts.run_cfg.stream_params(),
+                    crs_seed: opts.run_cfg.crs_seed,
+                    packed_rows,
+                    act_bits: opts.run_cfg.act_bits,
+                    expected_manifest_root: manifest_root,
+                    prestage_next_session,
+                    expected_mldsa44_pk_hash,
+                    barrier_multi: opts.barrier_multi,
+                    ..DpwPackedGpuConfig::default()
+                };
+                let mut backend = match &blind_tunnel {
+                    Some(tunnel) => {
+                        let route = BlindRoute {
+                            ingress_addr: &tunnel.ingress_addr,
+                            ingress_pk: &tunnel.ingress_pk,
+                            egress_addr: &tunnel.egress_addr,
+                            egress_pk: &tunnel.egress_pk,
+                            worker_addr: &addr,
+                        };
+                        DpwPackedGpuClient::connect_blind_pinned(&route, worker_pubkey, packed_cfg)
+                    }
+                    None => DpwPackedGpuClient::connect_pinned(&addr, worker_pubkey, packed_cfg),
+                }
                 .map_err(|e| e.to_string())?;
+                if let Some(path) = dsketch_path {
+                    backend.load_dsketch(&path).map_err(|e| e.to_string())?;
+                }
                 let mut ticks_at_start = 0u32;
                 if let Some(tab) = &opts.tab {
                     let session = PqTabPayer::resume(&tab.session).map_err(|e| e.to_string())?;
                     ticks_at_start = session.released_ticks();
                     let fee = tab.fee_per_query.unwrap_or(session.open_args().unit_price);
-                    let payer = DpwPackedTabPayer::new(session, fee).map_err(|e| e.to_string())?;
+                    let payer = DpwPackedTabPayer::new(session, fee)
+                        .map_err(|e| e.to_string())?
+                        .with_release_lease(tab.sync_lease_ticks);
                     let attached = backend
                         .attach_tab_payer(payer, DEFAULT_MAX_STEP_TICKS)
                         .map_err(|e| e.to_string())?;
@@ -647,12 +959,6 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
                         attached.max_step_ticks,
                     );
                 }
-                let t_setup = std::time::Instant::now();
-                let weights = if opts.mtp_tokens.is_some() {
-                    model.trunk_weights()
-                } else {
-                    model.trunk_only_weights()
-                };
                 for w in weights {
                     backend.prepare_weight(w).map_err(|e| e.to_string())?;
                 }
@@ -667,7 +973,9 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
                     local_lm,
                     opts.mtp_tokens,
                 );
-                // Ticks released before a failure are still owed: settle the report either way.
+                // Ticks released before a failure are still owed: deliver the last barrier's
+                // deferred ticks, then settle the report either way.
+                let delivered = backend.settle_pending_ticks().map(|_| ()).map_err(|e| e.to_string());
                 let settled = match (&opts.tab, backend.tab_payer()) {
                     (Some(tab), Some(payer)) => {
                         report_tab_settlement(payer, ticks_at_start, tab.voucher_out.as_deref())
@@ -675,15 +983,18 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
                     _ => Ok(()),
                 };
                 let (res, cs) = generated.map_err(|e| e.to_string())?;
+                delivered?;
                 settled?;
                 conveyor_stats = cs;
                 let st = DpwPackedGpuClient::stats(&backend);
                 packed_summary = Some(format!(
-                    "packed-gpu | backend={:?} rows_per_query={packed_rows} weight_registration_ms={setup_ms:.0} sessions_staged={} packed_queries={} rejected_queries={} worker_scan_ms={:.0} worker_mask_wait_ms={:.0} worker_mask_pack_ms={:.0} tab_ticks_released={} tab_ticks_blocked={}",
+                    "packed-gpu | backend={:?} rows_per_query={packed_rows} weight_registration_ms={setup_ms:.0} sessions_staged={} packed_queries={} barriers={} rejected_queries={} dsketch_hits={} worker_scan_ms={:.0} worker_mask_wait_ms={:.0} worker_mask_pack_ms={:.0} tab_ticks_released={} tab_ticks_blocked={}",
                     backend.worker_info.backend,
                     st.staged_ksks,
                     st.packed_queries,
+                    st.multi_barriers,
                     st.rejected_queries,
+                    st.dsketch_hits,
                     st.total_scan_ms,
                     st.total_wait_pack_ms,
                     st.total_pack_ms,
@@ -853,6 +1164,19 @@ fn bonsai_infer(args: Flags) -> Result<(), String> {
                     if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.dispute_recorder()) {
                         if !rec.pending_disputes().is_empty() {
                             export_pending_dispute_evidence(path, rec.pending_disputes())?;
+                        }
+                    }
+                    if let Some(d) = &opts.dispute {
+                        if let Some(drive) = &d.drive {
+                            drive_pending_disputes_on_chain(
+                                rpc_url,
+                                program_id,
+                                drive,
+                                d.min_slot,
+                                IN_PROCESS_DISPUTE_MAX_SLOT_SKEW,
+                                &mut backend,
+                                &trunk,
+                            )?;
                         }
                     }
                     return Err(err.to_string());
@@ -1183,6 +1507,7 @@ mod tests {
             Some(BonsaiTabCliOpts {
                 session: PathBuf::from("tab.session"),
                 fee_per_query: Some(25),
+                sync_lease_ticks: DEFAULT_TAB_SYNC_LEASE_TICKS,
                 voucher_out: Some(PathBuf::from("v.hex")),
             })
         );
@@ -1193,6 +1518,20 @@ mod tests {
         assert!(packed(&["--mtp", "4"]).is_err());
         assert!(packed(&["--packed-gpu", "4", "--mtp", "8"]).is_err());
         assert!(packed(&["--packed-gpu", "8", "--mtp", "1"]).is_err());
+
+        let strict_cache = packed(&["--packed-gpu", "8", "--dsketch", "model.dsketch"])
+            .expect("strict DRGSKT04 cache");
+        assert_eq!(strict_cache.dsketch, Some(PathBuf::from("model.dsketch")));
+        assert_eq!(strict_cache.dsketch_cache, None);
+        let auto_cache = packed(&["--packed-gpu", "4", "--dsketch-cache", "auto.dsketch"])
+            .expect("automatic DRGSKT04 cache");
+        assert_eq!(auto_cache.dsketch_cache, Some(PathBuf::from("auto.dsketch")));
+        assert!(packed(&["--dsketch", "model.dsketch"]).is_err());
+        assert!(packed(&["--dsketch-cache", "auto.dsketch"]).is_err());
+        assert!(packed(&[
+            "--packed-gpu", "8", "--dsketch", "model.dsketch", "--dsketch-cache", "auto.dsketch",
+        ])
+        .is_err());
 
         // Valid Dispute58 flags parse cleanly on remote worker mode.
         let with_d58 = parse_bonsai_infer_args(flags(&[
@@ -1225,6 +1564,7 @@ mod tests {
                 min_slot: 12345,
                 fee: 500,
                 evidence_out: Some(PathBuf::from("ev.json")),
+                drive: None,
             })
         );
     }

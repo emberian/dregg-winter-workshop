@@ -1100,6 +1100,11 @@ pub fn decode_ptq1_f32_blocks(
     Ok((trits, scales))
 }
 
+/// Smallest mantissa bit width `M` accepted by [`ScaleQuantMode::ColSharedExp`].
+pub const PTQ1_SHARED_EXP_MIN_BITS: u8 = 11;
+/// Largest mantissa bit width `M` accepted by [`ScaleQuantMode::ColSharedExp`].
+pub const PTQ1_SHARED_EXP_MAX_BITS: u8 = 14;
+
 /// Per-column scale quantization mode for `PTQ1_0` weights.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScaleQuantMode {
@@ -1127,9 +1132,11 @@ impl ScaleQuantMode {
         match self {
             Self::ColMaxNorm7 => Ok(127),
             Self::ColMaxNorm8 => Ok(255),
-            Self::ColSharedExp(m) if (11..=14).contains(&m) => Ok((1u32 << m) - 1),
+            Self::ColSharedExp(m) if (PTQ1_SHARED_EXP_MIN_BITS..=PTQ1_SHARED_EXP_MAX_BITS).contains(&m) => {
+                Ok((1u32 << m) - 1)
+            }
             Self::ColSharedExp(m) => Err(bad(format!(
-                "ColSharedExp bit width {m} out of supported range 11..=14"
+                "ColSharedExp bit width {m} out of supported range {PTQ1_SHARED_EXP_MIN_BITS}..={PTQ1_SHARED_EXP_MAX_BITS}"
             ))),
         }
     }

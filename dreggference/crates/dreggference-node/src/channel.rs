@@ -31,8 +31,8 @@ use dreggference_sdk::{
 };
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, spend_ticket_nonce, AnonPoolError, AnonPoolParams, AnonPoolState,
-    OpenAnonPoolTabArgs, PoolAttester, PoolNullifierRecord, PoolOpenClaim, PoolQuorumPolicy,
-    PoolVaultState, SparseAnonPoolTree,
+    OpenAnonPoolTabArgs, PoolNullifierRecord, PoolOpenClaim, PoolSpendGate, PoolVaultState,
+    SparseAnonPoolTree,
 };
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
 use dreggference_wire::receipt::sha256;
@@ -217,6 +217,19 @@ pub struct PqTabPayer {
     accepted_fee: u64,
     next_seq: u64,
     session_path: Option<PathBuf>,
+    /// Ticks and sequence numbers the session file may record ahead of the last release
+    /// ([`Self::with_release_lease`]); `0` writes the file on every release.
+    release_lease: u32,
+    /// `(released_ticks, accepted_fee, next_seq)` as the session file holds them. Each is at
+    /// least the session's own value, so no tick leaves that the file does not cover.
+    durable: Option<(u32, u64, u64)>,
+}
+
+impl Drop for PqTabPayer {
+    /// Hand an unused lease back: the file then records exactly what was released.
+    fn drop(&mut self) {
+        let _ = self.sync_session();
+    }
 }
 
 impl PqTabPayer {
@@ -274,6 +287,8 @@ impl PqTabPayer {
             accepted_fee: 0,
             next_seq: 1,
             session_path: None,
+            release_lease: 0,
+            durable: None,
         })
     }
 
@@ -329,6 +344,8 @@ impl PqTabPayer {
             accepted_fee: 0,
             next_seq: 1,
             session_path: None,
+            release_lease: 0,
+            durable: None,
         })
     }
 
@@ -355,9 +372,40 @@ impl PqTabPayer {
     /// before the tick is returned.
     pub fn persist_to(mut self, path: impl Into<PathBuf>) -> Result<Self, PqTabSessionError> {
         let path = path.into();
-        self.write_session(&path, self.stream.ticks_emitted(), self.accepted_fee, self.next_seq)?;
+        let exact = (self.stream.ticks_emitted(), self.accepted_fee, self.next_seq);
+        self.write_session(&path, exact.0, exact.1, exact.2)?;
+        self.durable = Some(exact);
         self.session_path = Some(path);
         Ok(self)
+    }
+
+    /// Let the session file run up to `ticks` ticks ahead of the releases, so that one write
+    /// covers the next `ticks` of them instead of one write (temp file, `fsync`, rename) each.
+    /// The file still covers every tick before its frame is returned. The price is paid only by
+    /// a process that dies without [`Self::sync_session`] (or a drop): the session resumes at
+    /// the recorded position, and the at most `ticks` ticks it never released go to the worker
+    /// when the next release steps over them.
+    pub fn with_release_lease(mut self, ticks: u32) -> Self {
+        self.release_lease = ticks;
+        self
+    }
+
+    /// See [`Self::with_release_lease`].
+    pub fn set_release_lease(&mut self, ticks: u32) {
+        self.release_lease = ticks;
+    }
+
+    /// Rewrite the session file, if it is ahead, to exactly what was released. Call it where a
+    /// barrier or a token step ends and the session goes idle.
+    pub fn sync_session(&mut self) -> Result<(), PqTabSessionError> {
+        let exact = (self.stream.ticks_emitted(), self.accepted_fee, self.next_seq);
+        if let Some(path) = &self.session_path {
+            if self.durable != Some(exact) {
+                self.write_session(path, exact.0, exact.1, exact.2)?;
+                self.durable = Some(exact);
+            }
+        }
+        Ok(())
     }
 
     /// Reload the session written at `path`, positioned after the ticks it already released.
@@ -445,6 +493,7 @@ impl PqTabPayer {
         }
         session.accepted_fee = file.accepted_fee;
         session.next_seq = file.next_seq;
+        session.durable = Some((file.released_ticks, file.accepted_fee, file.next_seq));
         session.session_path = Some(path);
         Ok(session)
     }
@@ -612,8 +661,22 @@ impl PqTabPayer {
 
     /// Owe the worker `fee` more atomic units and release the ticks that cover everything owed
     /// (`ceil(accepted_fee / unit_price)`), in frames of at most `MAX_CLAIM_STEP_TICKS` steps.
-    /// The session file, if any, records the release before a frame is returned.
+    /// The session file, if any, covers the release before a frame is returned: it is written
+    /// here unless an earlier write under [`Self::with_release_lease`] already covers it.
     pub fn pay(&mut self, fee: u64) -> Result<Vec<TabTickFrame>, PqTabSessionError> {
+        self.release_for(fee, true)
+    }
+
+    /// Release, before the query is sent, the ticks that cover one more answer of `fee`. A worker
+    /// extends no credit to an escrow it paid to open from an anonymous pool, so that escrow's
+    /// first tick precedes its first answer. The session owes nothing more and its sequence does
+    /// not move; the [`Self::pay`] of the same fee that follows the answer releases no further
+    /// tick. What is released here is spent whether or not the answer arrives.
+    pub fn prepay(&mut self, fee: u64) -> Result<Vec<TabTickFrame>, PqTabSessionError> {
+        self.release_for(fee, false)
+    }
+
+    fn release_for(&mut self, fee: u64, accept: bool) -> Result<Vec<TabTickFrame>, PqTabSessionError> {
         let deposit = u64::from(self.open.max_ticks) * self.open.unit_price;
         let owed = self
             .accepted_fee
@@ -624,17 +687,33 @@ impl PqTabPayer {
                 deposit,
             })?;
         let target = owed.div_ceil(self.open.unit_price) as u32;
+        let ticks = target.max(self.stream.ticks_emitted());
+        let seq = self.next_seq + 1;
         if let Some(path) = &self.session_path {
-            self.write_session(path, target.max(self.stream.ticks_emitted()), owed, self.next_seq + 1)?;
+            let covered = self
+                .durable
+                .is_some_and(|(t, f, s)| ticks <= t && owed <= f && seq <= s);
+            if !covered {
+                let lease = self.release_lease.min(self.open.max_ticks.saturating_sub(ticks));
+                let record = (
+                    ticks + lease,
+                    owed + u64::from(lease) * self.open.unit_price,
+                    seq + u64::from(lease),
+                );
+                self.write_session(path, record.0, record.1, record.2)?;
+                self.durable = Some(record);
+            }
         }
-        self.accepted_fee = owed;
-        self.next_seq += 1;
+        if accept {
+            self.accepted_fee = owed;
+            self.next_seq += 1;
+        }
         let mut frames = Vec::new();
         while self.stream.ticks_emitted() < target {
             let step = (target - self.stream.ticks_emitted()).min(MAX_CLAIM_STEP_TICKS);
             frames.push(
                 self.stream
-                    .issue_tick(self.stream.ticks_emitted() + step)
+                    .advance_by(step)
                     .map_err(PqTabSessionError::Stream)?,
             );
         }
@@ -913,6 +992,44 @@ pub fn decode_baggy_pk(bytes: &[u8; 64]) -> BaggyPublicKey {
     }
 }
 
+/// Lamports a serving worker spends on one `OPEN_ANON_POOL_TAB` it submits: the rent of the
+/// `416 B` escrow (which expiry refunds to the opener, not to the worker), the rent of the `152 B`
+/// nullifier record, and the signature fee of the open. The fees of staging and cranking the
+/// spend proof in the verifier program are not counted here: they scale with the proof of the
+/// pool's pinned spend circuit.
+pub const POOL_OPEN_WORKER_COST_LAMPORTS: u64 = (416 + 128) * 6_960 + (152 + 128) * 6_960 + 5_000;
+/// A worker submits a pool open only for a deposit of at least this many times
+/// [`POOL_OPEN_WORKER_COST_LAMPORTS`].
+pub const MIN_POOL_TAB_DEPOSIT_COST_MULTIPLE: u64 = 4;
+/// A worker submits a pool open only if the escrow stays open at least this many slots past the
+/// chain's current slot (about an hour).
+pub const MIN_POOL_TAB_TERM_SLOTS: u64 = 9_000;
+
+/// The serving worker's minimum terms for an open it pays to submit. `chain_slot` is the slot the
+/// worker read from its own RPC. An opener that never pays still costs the worker
+/// [`POOL_OPEN_WORKER_COST_LAMPORTS`]; these terms make each such open lock
+/// [`MIN_POOL_TAB_DEPOSIT_COST_MULTIPLE`] times that for [`MIN_POOL_TAB_TERM_SLOTS`] plus the
+/// claim grace.
+pub fn pool_open_worker_terms(
+    denomination: u64,
+    terms: &PoolTabTerms,
+    chain_slot: u64,
+) -> Result<(), String> {
+    let min_deposit = POOL_OPEN_WORKER_COST_LAMPORTS * MIN_POOL_TAB_DEPOSIT_COST_MULTIPLE;
+    if denomination < min_deposit {
+        return Err(format!(
+            "deposit {denomination} is below the {min_deposit} lamports this worker opens an escrow for"
+        ));
+    }
+    let term = terms.expiry_slot.saturating_sub(chain_slot);
+    if term < MIN_POOL_TAB_TERM_SLOTS {
+        return Err(format!(
+            "escrow expires {term} slots after chain slot {chain_slot}: this worker opens an escrow for at least {MIN_POOL_TAB_TERM_SLOTS}"
+        ));
+    }
+    Ok(())
+}
+
 /// Configuration for hosting a `DRGPOOL2` anonymous Merkle pool on a `dreggference-node`.
 #[derive(Clone, Debug)]
 pub struct AnonPoolPolicyConfig {
@@ -925,24 +1042,9 @@ pub struct AnonPoolPolicyConfig {
     pub origin: String,
     pub require_uv: bool,
     pub min_epoch: u64,
-    /// The pool's `(k, M, max_per_vendor)` open quorum (mirrors the on-chain `DRGPVLT3` vault).
-    pub quorum: PoolQuorumPolicy,
-    /// The pool's `M` pinned `VERIFIED_OPEN` attesters, in roster order.
-    pub attesters: Vec<PoolAttester>,
-    /// Base URLs of the other attesters' nodes (`POST /v1/pool/attest-open`), asked in parallel
-    /// for the signatures an open needs beyond this node's own.
-    pub attest_peers: Vec<String>,
-    /// How long an open waits for `k` valid signatures before giving up. Collection returns as
-    /// soon as the `k`-th arrives; only a pool with fewer than `k` live honest attesters waits
-    /// this long.
-    pub attest_deadline: std::time::Duration,
-    /// Optional URL -> pinned attester Ed25519 pubkey mapping for `attest_peers`. When a peer URL
-    /// is pinned here, responses claiming any other attester key are immediately blamed (preventing
-    /// cross-peer key echoing and honest-peer framing).
-    pub attest_peer_keys: BTreeMap<String, [u8; 32]>,
-    /// Optional on-chain Solana Address Lookup Table address holding `anon_pool_open_lookup_addresses`,
-    /// enabling `v0` transaction submission for `k = 4..=5` quorum opens under the 1,232 B MTU.
-    pub lookup_table: Option<Address>,
+    /// The pool's pinned zero-knowledge spend gate (mirrors the on-chain `DRGPVLT4` vault): the
+    /// verifier program and the digest of the spend verifying key.
+    pub spend_gate: PoolSpendGate,
     /// `OperatorNodeIdentity::operator_id` of the worker this node serves as: the on-chain open
     /// reads it from the worker's identity account, and every escrow this pool opens commits it.
     pub worker_ed448_id: [u8; 32],
@@ -1021,16 +1123,13 @@ impl AnonPoolOpenError {
 }
 
 /// Prepared, verified `OPEN_ANON_POOL_TAB` transition ready to commit locally and/or submit
-/// on-chain after [`ix_verified_open_attestation`](dreggference_sdk::pool_tab::ix_verified_open_attestation)
-/// carrying the vault's `k` vendor-diverse attesters' signatures over
-/// `claim.verified_open_message()`.
+/// on-chain ([`AnonPoolLedger::open_ix`]) against a verified spend-proof stage.
 #[derive(Clone, Debug)]
 pub struct PreparedAnonPoolOpen {
     pub claim: PoolOpenClaim,
     pub binding: AnonPoolTabBinding,
     pub nullifier_record: PoolNullifierRecord,
     pub open_args: OpenAnonPoolTabArgs,
-    pub open_ix: Instruction,
 }
 
 /// A bundle that verified for one open: its claim and the escrow it opens.
@@ -1091,24 +1190,6 @@ impl PendingPoolOpen {
     }
 }
 
-/// Pre-checked peer co-attestation bundle ready for lock-free ZK proof verification.
-pub struct PendingPoolAttest {
-    bundle: PoolDelegationBundle,
-    depth: usize,
-    pool_id: [u8; 32],
-    claim: PoolOpenClaim,
-}
-
-impl PendingPoolAttest {
-    /// Run the CPU-intensive `panzk-passkey` zero-knowledge verification with NO ledger lock held.
-    pub fn verify_zk_proof(self) -> Result<PoolOpenClaim, AnonPoolOpenError> {
-        self.bundle
-            .verify(self.depth, &self.pool_id)
-            .map_err(|e| AnonPoolOpenError::ZkProofRejected(format!("{e:?}")))?;
-        Ok(self.claim)
-    }
-}
-
 impl AnonPoolLedger {
     pub fn new(
         program_id: Address,
@@ -1124,16 +1205,11 @@ impl AnonPoolLedger {
             payment_mint: NATIVE_SOL_MINT,
             denomination: policy.denomination,
             qsag_vault: policy.qsag_vault,
+            qsag_program: policy.qsag_program_id.map_or([0u8; 32], |program| program.to_bytes()),
             depth: policy.depth,
             bump: pool_bump,
         })?;
-        let vault = PoolVaultState::new_boxed(
-            &policy.pool_id,
-            vault_bump,
-            &policy.quorum,
-            &policy.attesters,
-            dreggference_wire::ed25519_strict::strict_point,
-        )?;
+        let vault = PoolVaultState::new_boxed(&policy.pool_id, vault_bump, &policy.spend_gate)?;
         let tree = SparseAnonPoolTree::new(usize::from(policy.depth))?;
         debug_assert_eq!(state.current_root(), tree.root());
         let rp_id_hash = sha256(&[&policy.rp_id]);
@@ -1153,20 +1229,18 @@ impl AnonPoolLedger {
         })
     }
 
-    /// Mirror on-chain `ROTATE_POOL_ATTESTER`: replace one pinned attester in `vault` while
-    /// enforcing strict Ed25519 validity, uniqueness, and multi-vendor liveness.
-    pub fn rotate_attester(
-        &mut self,
-        old_key: &[u8; 32],
-        new_entry: PoolAttester,
-    ) -> Result<(), AnonPoolOpenError> {
-        self.vault
-            .rotate_attester(old_key, new_entry, dreggference_wire::ed25519_strict::strict_point)
-            .map_err(AnonPoolOpenError::Pool)?;
-        if let Some(slot) = self.policy.attesters.iter_mut().find(|a| &a.key == old_key) {
-            *slot = new_entry;
-        }
-        Ok(())
+    /// The `OPEN_ANON_POOL_TAB` instruction of `prepared`, paid by this ledger's payer and
+    /// consuming `zk_stage`: a proof stage in the pool's pinned verifier program, written by that
+    /// payer, whose spend proof for `prepared.claim` has been cranked to verified.
+    pub fn open_ix(&self, prepared: &PreparedAnonPoolOpen, zk_stage: &Address) -> Instruction {
+        ix_open_anon_pool_tab(
+            &self.program_id,
+            &self.payer,
+            &self.worker,
+            &Address::new_from_array(self.policy.spend_gate.verifier_program),
+            zk_stage,
+            &prepared.open_args,
+        )
     }
 
     /// Release an in-flight nullifier reservation after a failed/aborted open attempt.
@@ -1188,6 +1262,16 @@ impl AnonPoolLedger {
 
     pub fn policy(&self) -> &AnonPoolPolicyConfig {
         &self.policy
+    }
+
+    /// [`pool_open_worker_terms`] for an open of this pool's denomination.
+    pub fn check_worker_open_terms(
+        &self,
+        terms: &PoolTabTerms,
+        chain_slot: u64,
+    ) -> Result<(), AnonPoolOpenError> {
+        pool_open_worker_terms(self.state.denomination(), terms, chain_slot)
+            .map_err(AnonPoolOpenError::PolicyRejected)
     }
 
     pub fn nullifier_record(&self, nullifier: &[u8; 32]) -> Option<&PoolNullifierRecord> {
@@ -1224,7 +1308,7 @@ impl AnonPoolLedger {
                 }
                 let decoded = decode_qsag_spend_atomic_1tx(ix_bytes, profile).ok_or_else(|| {
                     AnonPoolOpenError::InvalidFunding(
-                        "invalid qsag SPEND_ATOMIC_1TX instruction payload".into(),
+                        "invalid qsag SPEND_ATOMIC_1TX_POOL instruction payload".into(),
                     )
                 })?;
                 if decoded.amount != denomination {
@@ -1233,10 +1317,12 @@ impl AnonPoolLedger {
                         got: decoded.amount,
                     });
                 }
-                let qsag_prog = self
-                    .policy
-                    .qsag_program_id
-                    .unwrap_or_else(|| Address::new_from_array(qsag_vault));
+                if decoded.pool_id != pool_id || decoded.id_leaf != id_leaf {
+                    return Err(AnonPoolOpenError::InvalidFunding(
+                        "qsag spend is signed for another pool or leaf".into(),
+                    ));
+                }
+                let qsag_prog = Address::new_from_array(*self.state.qsag_program());
                 ix_deposit_anon_pool_leaf_qsag_1tx(
                     &self.program_id,
                     &pool_id,
@@ -1417,7 +1503,7 @@ impl AnonPoolLedger {
         )
     }
 
-    /// The open instruction, nullifier record and escrow binding of a verified bundle.
+    /// The open arguments, nullifier record and escrow binding of a verified bundle.
     fn prepared_open(&self, v: &VerifiedPoolBundle, current_slot: u64) -> PreparedAnonPoolOpen {
         let claim = v.claim;
         let (_, null_bump) = pool_nullifier_pda(&self.program_id, &claim.pool_id, &claim.nullifier);
@@ -1447,69 +1533,8 @@ impl AnonPoolLedger {
                 spent_slot: current_slot,
                 bump: null_bump,
             },
-            open_ix: ix_open_anon_pool_tab(&self.program_id, &self.payer, &self.worker, &open_args),
             open_args,
         }
-    }
-
-    /// Cheap precheck for peer co-attestation so callers can drop the ledger lock before running
-    /// [`PendingPoolAttest::verify_zk_proof`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn precheck_attest_open(
-        &self,
-        bundle_bytes: &[u8],
-        pq_key: Option<&BaggyPublicKey>,
-        pq_signature: Option<&[u8]>,
-        terms: &PoolTabTerms,
-        refund_owner: Option<[u8; 32]>,
-        current_slot: u64,
-        worker: Address,
-        worker_ed448_id: &[u8; 32],
-    ) -> Result<PendingPoolAttest, AnonPoolOpenError> {
-        let (bundle, v) = self.precheck_open_bundle(
-            bundle_bytes,
-            pq_key,
-            pq_signature,
-            terms,
-            refund_owner,
-            current_slot,
-            worker,
-            worker_ed448_id,
-        )?;
-        Ok(PendingPoolAttest {
-            bundle,
-            depth: usize::from(self.state.depth()),
-            pool_id: v.claim.pool_id,
-            claim: v.claim,
-        })
-    }
-
-    /// As one of the pool's attesters, verify the bundle + conjunctive `Baggy` PQ leg of an open
-    /// whose escrow pays `worker` (on-chain identity `worker_ed448_id`) under `terms`, and return
-    /// the claim to sign.
-    #[allow(clippy::too_many_arguments)]
-    pub fn attest_open(
-        &self,
-        bundle_bytes: &[u8],
-        pq_key: Option<&BaggyPublicKey>,
-        pq_signature: Option<&[u8]>,
-        terms: &PoolTabTerms,
-        refund_owner: Option<[u8; 32]>,
-        current_slot: u64,
-        worker: Address,
-        worker_ed448_id: &[u8; 32],
-    ) -> Result<PoolOpenClaim, AnonPoolOpenError> {
-        self.precheck_attest_open(
-            bundle_bytes,
-            pq_key,
-            pq_signature,
-            terms,
-            refund_owner,
-            current_slot,
-            worker,
-            worker_ed448_id,
-        )?
-        .verify_zk_proof()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1776,6 +1801,7 @@ impl AnonPoolLedger {
     }
 }
 
+#[cfg(feature = "litesvm-harness")]
 /// Parse instruction `ix_idx`'s raw data slice from a serialized Solana `Instructions` sysvar.
 fn sysvar_ix_data(sysvar: &[u8], ix_idx: usize) -> Option<&[u8]> {
     let n = u16::from_le_bytes(sysvar.get(0..2)?.try_into().ok()?) as usize;
@@ -1790,6 +1816,7 @@ fn sysvar_ix_data(sysvar: &[u8], ix_idx: usize) -> Option<&[u8]> {
     sysvar.get(p + 2..p + 2 + dlen)
 }
 
+#[cfg(feature = "litesvm-harness")]
 fn verify_full_ed25519_precompile(data: &[u8], sysvar: Option<&[u8]>) -> Result<(), ()> {
     if data.len() < 2 {
         return Err(());
@@ -1832,6 +1859,7 @@ fn verify_full_ed25519_precompile(data: &[u8], sysvar: Option<&[u8]>) -> Result<
     Ok(())
 }
 
+#[cfg(feature = "litesvm-harness")]
 solana_program_runtime::declare_process_instruction!(
     FullEd25519SigVerifyPrecompile,
     2_280,
@@ -1858,6 +1886,7 @@ solana_program_runtime::declare_process_instruction!(
     }
 );
 
+#[cfg(feature = "litesvm-harness")]
 /// Install a spec-compliant `Ed25519SigVerify` precompile into `svm` supporting both inline
 /// (`0xFFFF`) and cross-instruction (`Instructions` sysvar) pubkey/signature/message offsets.
 pub fn install_full_ed25519_precompile(svm: &mut litesvm::LiteSVM) {
@@ -1896,6 +1925,29 @@ mod tests {
             treasury: Address::new_from_array([0xE1; 32]),
             royalty: Address::new_from_array([0xE2; 32]),
         }
+    }
+
+    #[test]
+    fn pool_open_worker_terms_refuse_short_and_tiny_escrows() {
+        let pool_terms = |expiry_slot| PoolTabTerms {
+            pay_root: [1; 32],
+            payer_pq_root: [2; 32],
+            max_ticks: 1,
+            expiry_slot,
+            claim_grace_slots: 150,
+            model_id: 1,
+        };
+        let deposit = POOL_OPEN_WORKER_COST_LAMPORTS * MIN_POOL_TAB_DEPOSIT_COST_MULTIPLE;
+        let slot = 1_000_000;
+        assert!(pool_open_worker_terms(deposit, &pool_terms(slot + MIN_POOL_TAB_TERM_SLOTS), slot).is_ok());
+        // The rent-farming open: one tick, expiring two slots from now.
+        assert!(pool_open_worker_terms(deposit, &pool_terms(slot + 2), slot).is_err());
+        assert!(pool_open_worker_terms(deposit, &pool_terms(slot - 1), slot).is_err());
+        assert!(
+            pool_open_worker_terms(deposit - 1, &pool_terms(slot + MIN_POOL_TAB_TERM_SLOTS), slot).is_err()
+        );
+        // A term measured from a slot the opener claims is not the term the chain enforces.
+        assert!(pool_open_worker_terms(deposit, &pool_terms(slot + MIN_POOL_TAB_TERM_SLOTS), slot + 1).is_err());
     }
 
     #[test]
@@ -1991,6 +2043,56 @@ mod tests {
         ));
         assert_eq!((s.released_ticks(), s.accepted_fee(), s.next_seq()), before);
         assert_eq!(s.pay(s.remaining_budget()).unwrap().last().unwrap().tick, 10_000);
+    }
+
+    #[test]
+    fn pq_tab_release_lease_writes_once_covers_every_tick_and_trims_on_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tab.session");
+        let program = Address::new_from_array([3; 32]);
+        let payer = Address::new_from_array([4; 32]);
+        let worker = Address::new_from_array([5; 32]);
+        let on_disk = |path: &Path| -> (u64, u64, u64) {
+            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            (
+                v["released_ticks"].as_u64().unwrap(),
+                v["accepted_fee"].as_u64().unwrap(),
+                v["next_seq"].as_u64().unwrap(),
+            )
+        };
+        let mut s = PqTabPayer::new(program, &payer, worker, terms(), None, [8; 32])
+            .unwrap()
+            .persist_to(&path)
+            .unwrap()
+            .with_release_lease(8);
+        let unit = s.open_args().unit_price;
+
+        // The first release writes the lease; the next eight ride on it without a write.
+        assert_eq!(s.pay(unit).unwrap().last().unwrap().tick, 1);
+        let leased = on_disk(&path);
+        assert_eq!(leased, (9, 9 * unit, 10));
+        for tick in 2..=9u32 {
+            assert_eq!(s.pay(unit).unwrap().last().unwrap().tick, tick);
+            assert_eq!(on_disk(&path), leased, "tick {tick} is inside the lease");
+            assert!(u64::from(s.released_ticks()) <= on_disk(&path).0);
+        }
+        // The tenth is outside it: the file moves first.
+        assert_eq!(s.pay(unit).unwrap().last().unwrap().tick, 10);
+        assert_eq!(on_disk(&path), (18, 18 * unit, 19));
+
+        // A process that died here resumes at the leased position, never below a released tick.
+        let crashed = PqTabPayer::resume(&path).unwrap();
+        assert_eq!(crashed.released_ticks(), 18);
+        assert!(crashed.released_ticks() >= s.released_ticks());
+        drop(crashed);
+
+        // A clean stop hands the unused lease back.
+        s.sync_session().unwrap();
+        assert_eq!(on_disk(&path), (10, 10 * unit, 11));
+        s.pay(unit).unwrap();
+        drop(s);
+        assert_eq!(on_disk(&path), (11, 11 * unit, 12));
+        assert_eq!(PqTabPayer::resume(&path).unwrap().released_ticks(), 11);
     }
 
     #[test]

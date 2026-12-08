@@ -321,6 +321,50 @@ pub fn token_transfer_checked(
     Ok(())
 }
 
+/// Invoke SPL Token or Token-2022 `CloseAccount` (opcode `9`) on an empty token account, sending
+/// its lamports to `destination`, with optional PDA signers for `authority`.
+pub fn token_close_account(
+    token_program: &AccountView,
+    account: &AccountView,
+    destination: &AccountView,
+    authority: &AccountView,
+    signers: &[Signer],
+) -> ProgramResult {
+    if !is_valid_token_program(token_program.address()) {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    if !account.is_writable()
+        || !destination.is_writable()
+        || !account.owned_by(token_program.address())
+        || account.address() == destination.address()
+    {
+        return Err(err(DreggError::InvalidAccountData));
+    }
+    let data = [9u8]; // CloseAccount
+    let ix_accounts = [
+        InstructionAccount::writable(account.address()),
+        InstructionAccount::writable(destination.address()),
+        InstructionAccount::readonly_signer(authority.address()),
+    ];
+    let ix = InstructionView {
+        program_id: token_program.address(),
+        accounts: &ix_accounts,
+        data: &data,
+    };
+
+    if account.is_borrowed() || destination.is_borrowed() || authority.is_borrowed() {
+        return Err(ProgramError::AccountBorrowFailed);
+    }
+    let mut cpi_accounts = [const { MaybeUninit::<CpiAccount>::uninit() }; 3];
+    CpiAccount::init_from_account_view(account, &mut cpi_accounts[0]);
+    CpiAccount::init_from_account_view(destination, &mut cpi_accounts[1]);
+    CpiAccount::init_from_account_view(authority, &mut cpi_accounts[2]);
+    unsafe {
+        invoke_signed_unchecked(&ix, from_raw_parts(cpi_accounts.as_ptr() as _, 3), signers);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

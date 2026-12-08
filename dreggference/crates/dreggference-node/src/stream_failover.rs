@@ -230,6 +230,9 @@ impl StreamAuthScheme for WorkerEd448Auth {
                 WorkerReceiptError::Envelope(_) | WorkerReceiptError::NotAReceiptCommitment => {
                     "invalid WorkerStreamReceipt commitment"
                 }
+                WorkerReceiptError::BadFraudStatementPq => {
+                    "invalid fraud-statement ML-DSA-44 attestation"
+                }
             })
     }
 }

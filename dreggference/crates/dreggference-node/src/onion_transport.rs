@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! `DRGBIN01` over `DRGSTRM1` onion streams.
+//!
+//! A client sends the frames of one request (`OP_STAGE_PACKED_KSK`, `OP_QUERY_PACKED_COMPACT`, ...)
+//! as one stream over `n = k + m` relay-disjoint 3-relay conveyors and reads the worker's reply
+//! frame from the in-band SURBs. The relays see fixed-size cells at a constant rate, and any `m`
+//! circuits may drop or corrupt their cells in either direction.
+//!
+//! - [`OnionStreamClient`] is the client end: it owns the coded circuits and one entry connection
+//!   per circuit.
+//! - [`OnionExitBridge`] is the worker end: the exit relays of the `n` circuits hand it their
+//!   cells, it reassembles each request stream, runs a handler on it and seals the reply.
+//!   [`forward_to_worker`] is the handler that replays the request to a `DRGBIN01` listener.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+use dark_pouw::stream_reinspire::PackedStreamResponse;
+use dregg_id::ed448::SIGNATURE_LEN as ED448_SIGNATURE_LEN;
+use dregg_onion::coded::stream::{stream_reply_ticks, CodedStreamAssembler, StreamEvent, StreamLimits};
+use dregg_onion::coded::{derive_stripe_key, CodeParams, CodedMultiCircuitConveyor};
+use dregg_onion::conveyor::{pack_e2e_cover_cell, CellClass, TcpConveyorClient};
+use dregg_onion::hornet::{BackwardPacket, ForwardPacket};
+
+use crate::binwire::{DrgBinFrame, DRGBIN_MAGIC, FRAME_HEADER_LEN, OP_ERROR};
+use crate::worker_ed448::WORKER_STREAM_RECEIPT_WIRE_BYTES;
+use crate::NodeError;
+
+/// How long an exit handler waits for the other circuits' cells of its tick.
+const EXIT_TICK_WAIT: Duration = Duration::from_secs(120);
+/// Ticks an exit bridge remembers as processed.
+const EXIT_TICK_MEMORY: u64 = 4096;
+/// I/O timeout of the bridge's connection to its worker.
+const WORKER_IO_TIMEOUT: Duration = Duration::from_secs(240);
+
+fn onion_err(what: &str, e: impl std::fmt::Debug) -> NodeError {
+    NodeError::Http(format!("onion {what}: {e:?}"))
+}
+
+/// Exact length of the reply to one `OP_QUERY_PACKED_COMPACT` for `rows x n_cols` outputs that
+/// carries the worker's Ed448 receipt and no `Dispute58` open signatures.
+pub fn packed_query_reply_len(rows: usize, n_cols: usize) -> usize {
+    let resp = PackedStreamResponse {
+        packed_rows: rows,
+        n_cols,
+        b_star: vec![0; rows * n_cols],
+        y_root: [0; 32],
+    };
+    FRAME_HEADER_LEN
+        + 4
+        + resp.wire_bytes()
+        + 1
+        + WORKER_STREAM_RECEIPT_WIRE_BYTES
+        + ED448_SIGNATURE_LEN
+        + 8
+        + 32
+        + 2
+}
+
+/// Client end of a `DRGSTRM1` circuit bundle to one worker.
+pub struct OnionStreamClient {
+    coded: CodedMultiCircuitConveyor,
+    /// Entry-relay connection of circuit `i`.
+    entries: Vec<TcpConveyorClient>,
+    class: CellClass,
+    params: CodeParams,
+    limits: StreamLimits,
+    next_tick: u64,
+}
+
+impl OnionStreamClient {
+    /// `entries[i]` is connected to the entry relay of `coded.circuits()[i]`; `first_tick` is
+    /// the first tick the circuits are valid for that this client has not used.
+    pub fn new(
+        coded: CodedMultiCircuitConveyor,
+        entries: Vec<TcpConveyorClient>,
+        class: CellClass,
+        params: CodeParams,
+        first_tick: u64,
+    ) -> Result<Self, NodeError> {
+        if entries.len() != coded.circuits().len() {
+            return Err(NodeError::Http(format!(
+                "onion client has {} entry connections for {} circuits",
+                entries.len(),
+                coded.circuits().len()
+            )));
+        }
+        Ok(Self {
+            coded,
+            entries,
+            class,
+            params,
+            limits: StreamLimits::default(),
+            next_tick: first_tick,
+        })
+    }
+
+    /// The tick the next request starts at.
+    pub fn next_tick(&self) -> u64 {
+        self.next_tick
+    }
+
+    /// Reply ticks a reply of `reply_len` bytes takes.
+    pub fn reply_ticks(&self, reply_len: usize) -> usize {
+        stream_reply_ticks(self.class, self.params, reply_len)
+    }
+
+    fn send_tick(
+        &mut self,
+        tick: u64,
+        packets: Vec<ForwardPacket>,
+    ) -> Result<Vec<Vec<BackwardPacket>>, NodeError> {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .entries
+                .iter_mut()
+                .zip(packets)
+                .map(|(entry, packet)| {
+                    s.spawn(move || entry.send_tick(tick, &[packet]).map_err(|e| format!("{e:?}")))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(replies) => replies.map_err(|e| NodeError::Http(format!("onion entry relay: {e}"))),
+                    Err(_) => Err(NodeError::Http("onion entry relay thread panicked".into())),
+                })
+                .collect()
+        })
+    }
+
+    /// Send `request` as one stream and return the reply stream, for which `reply_len` bytes
+    /// are provisioned. A shorter reply (an error frame) still arrives; a longer one cannot be
+    /// sealed by the worker.
+    pub fn call_raw(&mut self, request: &[u8], reply_len: usize) -> Result<Vec<u8>, NodeError> {
+        let reply_ticks = self.reply_ticks(reply_len);
+        let emitted = self
+            .coded
+            .emit_stream_with_surbs(self.next_tick, reply_ticks, request, &self.limits)
+            .map_err(|e| onion_err("emit", e))?;
+        let mut handle = emitted
+            .reply
+            .ok_or_else(|| NodeError::Http("onion stream provisioned no reply".into()))?;
+        let reply_range = handle.tick_ids();
+        // Ticks are spent whether or not the round trip completes.
+        self.next_tick = reply_range.end;
+        for tick in emitted.ticks {
+            self.send_tick(tick.tick_id, tick.packets)?;
+        }
+        let mut body = None;
+        for tick in reply_range {
+            let covers = self
+                .coded
+                .circuits()
+                .iter()
+                .map(|c| {
+                    pack_e2e_cover_cell(c.worker_key(), tick, c.cohort_id, self.class)
+                        .map(|cell| c.build_forward(tick, &cell))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| onion_err("cover cell", e))?;
+            let replies = self.send_tick(tick, covers)?;
+            let events = self
+                .coded
+                .open_stream_reply_tick(&mut handle, tick, &replies)
+                .map_err(|e| onion_err("reply tick", e))?;
+            for event in events {
+                match event {
+                    StreamEvent::Progress { .. } => {}
+                    StreamEvent::Complete(stream) => body = Some(stream.payload),
+                    failed => return Err(onion_err("reply stream", failed)),
+                }
+            }
+        }
+        body.ok_or_else(|| NodeError::Http("onion reply stream did not complete".into()))
+    }
+
+    /// Send `frames` as one request stream and decode the reply frames. An `OP_ERROR` reply is
+    /// returned as an error.
+    pub fn call(
+        &mut self,
+        frames: &[DrgBinFrame],
+        reply_len: usize,
+    ) -> Result<Vec<DrgBinFrame>, NodeError> {
+        let mut request = Vec::new();
+        for frame in frames {
+            frame.write_to(&mut request)?;
+        }
+        let body = self.call_raw(&request, reply_len)?;
+        let mut cur = body.as_slice();
+        let mut replies = Vec::new();
+        while let Some(frame) = DrgBinFrame::read_from(&mut cur)? {
+            if frame.op == OP_ERROR {
+                return Err(NodeError::Http(
+                    String::from_utf8_lossy(&frame.payload).into_owned(),
+                ));
+            }
+            replies.push(frame);
+        }
+        Ok(replies)
+    }
+}
+
+struct ExitState {
+    /// Cells per tick, by circuit, until every circuit has delivered.
+    deposits: BTreeMap<u64, Vec<Option<Vec<Vec<u8>>>>>,
+    processed: BTreeSet<u64>,
+    assembler: CodedStreamAssembler,
+    /// Sealed reply shards per tick, by circuit.
+    pending: BTreeMap<u64, Vec<Option<BackwardPacket>>>,
+    failures: Vec<String>,
+}
+
+/// Worker end of `n` conveyors. Each exit relay calls [`Self::deposit`] with the cells it
+/// delivers in a tick; the call that completes the tick reassembles the streams, runs the
+/// handler on every completed request and seals its reply onto the request's SURBs.
+pub struct OnionExitBridge<H> {
+    n: usize,
+    class: CellClass,
+    stripe_key: [u8; 32],
+    handler: H,
+    state: Mutex<ExitState>,
+    tick_done: Condvar,
+}
+
+impl<H: Fn(&[u8]) -> Vec<u8>> OnionExitBridge<H> {
+    /// `worker_key` is the session key the client's circuits end at; `handler` maps one request
+    /// stream to its reply stream.
+    pub fn new(n: usize, class: CellClass, worker_key: &[u8; 32], limits: StreamLimits, handler: H) -> Self {
+        let stripe_key = derive_stripe_key(worker_key);
+        Self {
+            n,
+            class,
+            stripe_key,
+            handler,
+            state: Mutex::new(ExitState {
+                deposits: BTreeMap::new(),
+                processed: BTreeSet::new(),
+                assembler: CodedStreamAssembler::forward(&stripe_key, limits),
+                pending: BTreeMap::new(),
+                failures: Vec::new(),
+            }),
+            tick_done: Condvar::new(),
+        }
+    }
+
+    /// Hand over the cells circuit `circuit` delivered in `tick`; returns that circuit's reply
+    /// shard for the tick, if a reply is due.
+    pub fn deposit(&self, circuit: usize, tick: u64, cells: Vec<Vec<u8>>) -> Option<BackwardPacket> {
+        if circuit >= self.n {
+            return None;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let n = self.n;
+        let slot = st.deposits.entry(tick).or_insert_with(|| vec![None; n]);
+        slot[circuit] = Some(cells);
+        if slot.iter().all(Option::is_some) {
+            let all: Vec<Vec<u8>> = st
+                .deposits
+                .remove(&tick)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .flatten()
+                .collect();
+            for event in st.assembler.ingest_exit_cells(self.class, tick, &all) {
+                match event {
+                    StreamEvent::Progress { .. } => {}
+                    StreamEvent::Complete(stream) => {
+                        let body = (self.handler)(&stream.payload);
+                        let Some(reply) = stream.reply else {
+                            continue;
+                        };
+                        match reply.seal_reply(self.class, &self.stripe_key, &body) {
+                            Ok(ticks) => {
+                                for (t, packets) in ticks {
+                                    st.pending.insert(t, packets.into_iter().map(Some).collect());
+                                }
+                            }
+                            Err(e) => st.failures.push(format!("seal_reply: {e:?}")),
+                        }
+                    }
+                    failed => st.failures.push(format!("{failed:?}")),
+                }
+            }
+            st.processed.insert(tick);
+            let floor = tick.saturating_sub(EXIT_TICK_MEMORY);
+            st.processed.retain(|&t| t >= floor);
+            st.deposits.retain(|&t, _| t >= floor);
+            st.pending.retain(|&t, _| t >= floor);
+            self.tick_done.notify_all();
+        } else {
+            st = self
+                .tick_done
+                .wait_timeout_while(st, EXIT_TICK_WAIT, |s| !s.processed.contains(&tick))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        st.pending
+            .get_mut(&tick)
+            .and_then(|shards| shards.get_mut(circuit))
+            .and_then(Option::take)
+    }
+
+    /// Stream failures recorded since the last call (rejected streams, replies that did not fit).
+    pub fn take_failures(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).failures)
+    }
+}
+
+/// A handler for [`OnionExitBridge`] that replays a request stream's frames to the `DRGBIN01`
+/// listener at `worker` over one connection and returns the reply to the last frame, or the
+/// first error reply. The worker sees the bridge's address, so it must count it as a relay.
+pub fn forward_to_worker(worker: SocketAddr) -> impl Fn(&[u8]) -> Vec<u8> + Send + Sync {
+    move |request: &[u8]| {
+        let reply = replay_frames(worker, request)
+            .unwrap_or_else(|e| DrgBinFrame::error(0, format!("onion exit: {e}")));
+        let mut out = Vec::new();
+        // Writing to a `Vec` cannot fail.
+        let _ = reply.write_to(&mut out);
+        out
+    }
+}
+
+fn replay_frames(worker: SocketAddr, mut request: &[u8]) -> Result<DrgBinFrame, NodeError> {
+    let mut stream = TcpStream::connect_timeout(&worker, Duration::from_secs(15))?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(WORKER_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(WORKER_IO_TIMEOUT))?;
+    stream.write_all(&DRGBIN_MAGIC)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut last = None;
+    while let Some(frame) = DrgBinFrame::read_from(&mut request)? {
+        frame.write_to(&mut stream)?;
+        stream.flush()?;
+        let reply = DrgBinFrame::read_from(&mut reader)?
+            .ok_or_else(|| NodeError::Http("worker closed the connection".into()))?;
+        if reply.op == OP_ERROR {
+            return Ok(reply);
+        }
+        last = Some(reply);
+    }
+    last.ok_or_else(|| NodeError::Http("empty request stream".into()))
+}

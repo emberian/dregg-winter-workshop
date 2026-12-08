@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Instruction builders for on-chain `Ed448` operator identity and chunked `Ed448` fraud
 //! slashing (`REGISTER_OPERATOR_NODE_ID`, `OPEN` / `STEP` / `FINALIZE_ED448_FRAUD_SLASH`).
+//!
+//! `OPEN_ED448_FRAUD_SLASH` consumes the challenger's `ACCEPTED` `ML-DSA-44` job of every
+//! statement of the proof, so stage and run those first ([`crate::pq_receipt`]:
+//! `ix_open_mldsa_fraud_stmt_job` over [`crate::pq_receipt::fraud_stmt_job_digest`]).
 
 use dreggference_wire::dregg_id::ed448::{Ed448SigningKey, SIGNATURE_LEN};
 use dreggference_wire::dregg_id::slash::FraudStatement;
@@ -14,7 +18,8 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_system_interface::program as system_program;
 
 use crate::bond_dispute::opslash_pda;
-use crate::{config_pda, operator_bond_pda, operator_vault_pda, registry_pda};
+use crate::pq_receipt::{fraud_stmt_job_digest, mldsa_job_pda};
+use crate::{config_pda, operator_bond_pda, operator_vault_pda};
 use crate::token_2022_program_address;
 
 /// `[SEED_NODE_ID, operator]`.
@@ -106,6 +111,8 @@ pub fn ix_open_ed448_fraud_slash(
             AccountMeta::new(ed448_job_pda(program, &digest, challenger).0, false),
             AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
             AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new(mldsa_job_pda(program, &fraud_stmt_job_digest(&args.stmt_a), challenger), false),
+            AccountMeta::new(mldsa_job_pda(program, &fraud_stmt_job_digest(&args.stmt_b), challenger), false),
         ],
         data: args.encode_bytes().to_vec(),
     }
@@ -129,6 +136,7 @@ pub fn ix_open_ed448_comp_fault_slash(
             AccountMeta::new(ed448_job_pda(program, &digest, challenger).0, false),
             AccountMeta::new_readonly(opslash_pda(program, offender, &digest), false),
             AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new(mldsa_job_pda(program, &fraud_stmt_job_digest(&args.stmt), challenger), false),
         ],
         data,
     })
@@ -185,8 +193,7 @@ pub fn ix_finalize_ed448_fraud_slash(
             AccountMeta::new(*caller, true),
             AccountMeta::new(ed448_job_pda(program, digest, challenger).0, false),
             AccountMeta::new(*challenger, false),
-            AccountMeta::new(config_pda(program).0, false),
-            AccountMeta::new(registry_pda(program).0, false),
+            AccountMeta::new_readonly(config_pda(program).0, false),
             AccountMeta::new(operator_bond_pda(program, offender).0, false),
             AccountMeta::new(operator_vault_pda(program, offender).0, false),
             AccountMeta::new(*challenger_dregg, false),

@@ -4,16 +4,17 @@
 
 use dreggference_wire::receipt::{
     ed25519_ix_data, ix, qauth_message, sha256, stream_attest_message, OpenBondDisputeArgs,
-    StreamReceipt, SEED_BONDCASE, SEED_OPSLASH,
+    StreamReceipt, TabPayerProof, SEED_BONDCASE, SEED_OPSLASH,
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_system_interface::program as system_program;
 
 use crate::pq_receipt::mldsa_job_pda;
+use crate::ed448_slash::node_id_pda;
 use crate::{
     config_pda, dispute58_program_pda, ed25519_program_address, instructions_sysvar_address,
-    model_pda, operator_bond_pda, operator_vault_pda, registry_pda, token_2022_program_address,
+    model_pda, operator_bond_pda, operator_vault_pda, token_2022_program_address,
 };
 
 /// An `Ed25519SigVerify` precompile instruction over `(pubkey, signature, message)` entries.
@@ -58,6 +59,17 @@ pub fn ix_stream_receipt_sig(
     ])
 }
 
+/// Precompile carrying only the client's `QAUTH` for a `DRGCHN/SRCPT/v2` dispute. The worker's
+/// `ML-DSA-44` signature is proved by the accepted job; no worker `Ed25519` entry exists.
+pub fn ix_worker_receipt_client_sig(
+    args: &OpenBondDisputeArgs,
+    client_qauth_sig: &[u8; 64],
+) -> Instruction {
+    assert!(args.worker_binding.is_some(), "v2 worker receipt binding required");
+    let qauth_msg = args.qauth_message();
+    ix_ed25519(&[(&args.client_pubkey, client_qauth_sig, &qauth_msg)])
+}
+
 /// `OPEN_BOND_DISPUTE`; `challenger`'s `ML-DSA-44` job for this receipt
 /// ([`crate::pq_receipt`]) must be `ACCEPTED`.
 pub fn ix_open_bond_dispute(
@@ -67,27 +79,34 @@ pub fn ix_open_bond_dispute(
     args: &OpenBondDisputeArgs,
 ) -> Instruction {
     let worker = Address::new_from_array(args.receipt.worker);
-    let receipt_digest = args.receipt.digest(sha256);
+    let receipt_digest = args.receipt_digest(sha256);
     let (d58_pda, _) = dispute58_program_pda(court, program, &worker, &receipt_digest, challenger);
     let bondcase = bond_dispute_record_pda(program, &d58_pda);
+    let mut accounts = vec![
+        AccountMeta::new(*challenger, true),
+        AccountMeta::new_readonly(config_pda(program).0, false),
+        AccountMeta::new(operator_bond_pda(program, &worker).0, false),
+        AccountMeta::new_readonly(model_pda(program, args.receipt.model_id).0, false),
+        AccountMeta::new(bondcase, false),
+        AccountMeta::new(d58_pda, false),
+        AccountMeta::new_readonly(system_program::ID, false),
+        AccountMeta::new_readonly(*court, false),
+        AccountMeta::new_readonly(instructions_sysvar_address(), false),
+        AccountMeta::new(mldsa_job_pda(program, &receipt_digest, challenger), false),
+    ];
+    if args.worker_binding.is_some() {
+        accounts.push(AccountMeta::new_readonly(node_id_pda(program, &worker).0, false));
+    }
     Instruction {
         program_id: *program,
-        accounts: vec![
-            AccountMeta::new(*challenger, true),
-            AccountMeta::new_readonly(config_pda(program).0, false),
-            AccountMeta::new(operator_bond_pda(program, &worker).0, false),
-            AccountMeta::new_readonly(model_pda(program, args.receipt.model_id).0, false),
-            AccountMeta::new(bondcase, false),
-            AccountMeta::new(d58_pda, false),
-            AccountMeta::new_readonly(system_program::ID, false),
-            AccountMeta::new_readonly(*court, false),
-            AccountMeta::new_readonly(instructions_sysvar_address(), false),
-            AccountMeta::new(mldsa_job_pda(program, &receipt_digest, challenger), false),
-        ],
+        accounts,
         data: args.encode(),
     }
 }
 
+/// `SETTLE_BOND_SLASH` of a convicted case `challenger` opened. `finder` opens the disputed
+/// receipt's `tab` to its payer, who owns `finder_dregg` and is paid the finder share; with
+/// `None` the treasury takes the whole slash and `finder_dregg` is not read.
 #[allow(clippy::too_many_arguments)]
 pub fn ix_settle_bond_slash(
     program: &Address,
@@ -96,21 +115,25 @@ pub fn ix_settle_bond_slash(
     worker: &Address,
     dispute58_case: &Address,
     receipt_digest: &[u8; 32],
-    challenger_dregg: &Address,
+    finder: Option<&TabPayerProof>,
+    finder_dregg: &Address,
     treasury_dregg: &Address,
     dregg_mint: &Address,
 ) -> Instruction {
+    let mut data = vec![ix::SETTLE_BOND_SLASH];
+    if let Some(finder) = finder {
+        data.extend_from_slice(&finder.encode());
+    }
     Instruction {
         program_id: *program,
-        data: vec![ix::SETTLE_BOND_SLASH],
+        data,
         accounts: vec![
             AccountMeta::new(*payer, true),
-            AccountMeta::new(config_pda(program).0, false),
-            AccountMeta::new(registry_pda(program).0, false),
+            AccountMeta::new_readonly(config_pda(program).0, false),
             AccountMeta::new(bond_dispute_record_pda(program, dispute58_case), false),
             AccountMeta::new(operator_bond_pda(program, worker).0, false),
             AccountMeta::new(operator_vault_pda(program, worker).0, false),
-            AccountMeta::new(*challenger_dregg, false),
+            AccountMeta::new(*finder_dregg, false),
             AccountMeta::new(*treasury_dregg, false),
             AccountMeta::new_readonly(*dregg_mint, false),
             AccountMeta::new_readonly(token_2022_program_address(), false),

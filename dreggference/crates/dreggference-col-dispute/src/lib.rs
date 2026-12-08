@@ -350,6 +350,14 @@ fn handle_open(
     init_dispute_state(&mut dst, &params, b_star_opening, now_slot).map_err(map_err)
 }
 
+/// Split a CPI-opened exonerated case's lamports into `(worker_forfeit, challenger_rent_refund)`.
+/// The caller supplies rent for the original full state account; everything above it is the bond,
+/// including any active-dispute escalation.
+fn cpi_exoneration_bond_split(distributable: u64, state_rent: u64) -> (u64, u64) {
+    let refund = distributable.min(state_rent);
+    (distributable - refund, refund)
+}
+
 /// Settle anti-griefing bond + excess rent and shrink `dispute58_pda` to a permanent `16 B`
 /// tombstone (`*b"DRGD58CL"`) so `(worker, receipt_digest)` can never be reopened (`P2`).
 #[inline(never)]
@@ -431,8 +439,16 @@ fn handle_close(id: &Address, accounts: &mut [AccountView], args: &[u8]) -> Prog
             accounts[1].set_lamports(new_chal);
         }
         Dispute58Status::ExonerateWorker => {
-            let forfeit = distributable.min(CHALLENGER_BOND_LAMPORTS);
-            let refund = distributable - forfeit;
+            let (forfeit, refund) = if close_fully {
+                // CPI callers may escalate the bond above CHALLENGER_BOND_LAMPORTS. Refund only
+                // the original state account's rent: every lamport of the actual challenger bond
+                // is forfeited on exoneration/expiry, not merely its first base-bond slice.
+                let state_rent = Rent::get()?.try_minimum_balance(DISPUTE58_STATE_LEN)?;
+                cpi_exoneration_bond_split(distributable, state_rent)
+            } else {
+                let forfeit = distributable.min(CHALLENGER_BOND_LAMPORTS);
+                (forfeit, distributable - forfeit)
+            };
             let new_worker = accounts[2]
                 .lamports()
                 .checked_add(forfeit)
@@ -658,5 +674,19 @@ mod tests {
         let (pda_again, _) =
             Address::find_program_address(&[SEED_DISPUTE58, &worker, &receipt], &court);
         assert_eq!(pda, pda_again);
+    }
+
+    #[test]
+    fn cpi_exoneration_forfeits_the_entire_escalated_bond_and_only_rents_back() {
+        let rent = 1_500_000;
+        assert_eq!(
+            cpi_exoneration_bond_split(rent + CHALLENGER_BOND_LAMPORTS, rent),
+            (CHALLENGER_BOND_LAMPORTS, rent)
+        );
+        assert_eq!(
+            cpi_exoneration_bond_split(rent + 5 * CHALLENGER_BOND_LAMPORTS, rent),
+            (5 * CHALLENGER_BOND_LAMPORTS, rent)
+        );
+        assert_eq!(cpi_exoneration_bond_split(rent / 2, rent), (0, rent / 2));
     }
 }

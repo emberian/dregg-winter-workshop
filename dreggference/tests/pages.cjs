@@ -102,7 +102,7 @@ async function main() {
       () => document.querySelector("#rpc-status-text").textContent.includes("Live RPC sync complete"),
       { timeout: 20000 }
     );
-    assert.match(await page.locator("#rpc-account-log").innerText(), /ProtocolConfig:.*DRGCONF4/);
+    assert.match(await page.locator("#rpc-account-log").innerText(), /DRGCONF4 178 B \(this tree's DRGCONF5 ProtocolConfig is 174 B\)/);
 
     // Tab 1: claim split, tick tamper rejection, and a signed OPEN_PQ_TAB tx preview.
     await page.locator("#btn-pay-sol").click();

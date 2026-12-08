@@ -13,21 +13,28 @@ use dregg_id::node::{
     sign_descriptor, DirectoryEntry, EpochDirectory, ExecutionDomain, OperatorId,
     ROLE_FOUNTAIN_HOLDER, ROLE_FOUNTAIN_KING,
 };
-use dregg_id::slash::{verify_signed_statement, FraudKind, FraudProofEnvelope, FraudStatement};
+use dregg_id::slash::{
+    verify_accused_signed_statement, verify_signed_statement, FraudKind, FraudProofEnvelope,
+    FraudStatement,
+};
 use dregg_id::x448::{X448Secret, X448_LEN};
 use dregg_id::IdError;
+use dreggference_wire::ed448_slash::{
+    encode_fountain_scrape_witness, fountain_scrape_payload_digest, fountain_scrape_shares_root,
+    AttestedCompFaultProof, MAX_COMP_FAULT_WITNESS_LEN,
+};
+pub use dreggference_wire::pq_receipt::{FraudStatementPqKey, PqAttestation};
 use zeroize::Zeroize;
 
 use crate::packed_pss::{m61_add, m61_inv, m61_mul, m61_sub, M61};
 
 /// Maximum evaluation points supported by `DRGCFLT1/M61` (`FOUNTAIN_SCRAPE_PARITY`) commitments.
-pub const MAX_SCRAPE_COMMIT_POINTS: usize = 32;
+pub const MAX_SCRAPE_COMMIT_POINTS: usize = dreggference_wire::ed448_slash::comp_fault::MAX_SCRAPE_POINTS;
 /// Maximum Merkle tree depth supported by `DRGCFLT1/M61` (`FOUNTAIN_SCRAPE_PARITY`) witnesses.
-pub const MAX_SCRAPE_TREE_DEPTH: u8 = 4;
+pub const MAX_SCRAPE_TREE_DEPTH: u8 =
+    dreggference_wire::ed448_slash::comp_fault::MAX_SCRAPE_TREE_DEPTH as u8;
 /// Maximum serialized byte length of a single-transaction on-chain `DRGCFLT1` fault witness.
-pub const MAX_ONCHAIN_SCRAPE_WITNESS_LEN: usize = 600;
-const COMP_FAULT_MAGIC: [u8; 8] = *b"DRGCFLT1";
-const COMP_FAULT_FOUNTAIN_SCRAPE_PARITY: u8 = 3;
+pub const MAX_ONCHAIN_SCRAPE_WITNESS_LEN: usize = MAX_COMP_FAULT_WITNESS_LEN;
 
 /// One indexed committee member, copied from its verified directory descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,23 +217,6 @@ impl SimulatedCommittee {
     }
 }
 
-fn scrape_leaf_hash(idx: u16, x: u64, y: u64) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"DRGCFLT1/M61/SHARE_LEAF/v1");
-    h.update(&(idx as u32).to_le_bytes());
-    h.update(&x.to_le_bytes());
-    h.update(&y.to_le_bytes());
-    *h.finalize().as_bytes()
-}
-
-fn scrape_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"DRGCFLT1/M61/SHARE_NODE/v1");
-    h.update(left);
-    h.update(right);
-    *h.finalize().as_bytes()
-}
-
 /// Evaluate the `SCRAPE` dual Reed-Solomon syndrome `sum_{j=0}^{m-1} v_j * y_j mod M61` where
 /// `v_j = 1 / prod_{k != j} (x_j - x_k)` over `m = degree_d + 2` distinct evaluation points.
 /// Returns `Some(true)` iff the syndrome is non-zero (strictly off any degree-`<= d` polynomial).
@@ -295,48 +285,13 @@ pub struct SignedScrapeShareCommitment {
     pub shares: Vec<(u64, u64)>,
     pub shares_root: [u8; 32],
     pub sig: Ed448Signature,
+    pub pq: PqAttestation,
 }
 
 impl SignedScrapeShareCommitment {
-    /// Compute the canonical `shares_root` (`depth == 0` flat commitment or `1 <= depth <= 4`
-    /// binary Merkle tree over `scrape_leaf_hash` / `scrape_node_hash`).
+    /// Compute the canonical flat or binary-Merkle `shares_root` with the shared wire rules.
     pub fn compute_shares_root(depth: u8, shares: &[(u64, u64)]) -> Option<[u8; 32]> {
-        if shares.is_empty()
-            || depth > MAX_SCRAPE_TREE_DEPTH
-            || shares.iter().any(|&(x, y)| x >= M61 || y >= M61)
-        {
-            return None;
-        }
-        if depth == 0 {
-            if shares.len() > MAX_SCRAPE_COMMIT_POINTS {
-                return None;
-            }
-            let mut h = blake3::Hasher::new();
-            h.update(b"DRGCFLT1/M61/SHARE_FLAT/v1");
-            h.update(&(shares.len() as u32).to_le_bytes());
-            for &(x, y) in shares {
-                h.update(&x.to_le_bytes());
-                h.update(&y.to_le_bytes());
-            }
-            return Some(*h.finalize().as_bytes());
-        }
-        let d_usize = depth as usize;
-        let cap = 1usize << d_usize;
-        if shares.len() > cap {
-            return None;
-        }
-        let mut level = vec![[0u8; 32]; cap];
-        for (i, &(x, y)) in shares.iter().enumerate() {
-            level[i] = scrape_leaf_hash(i as u16, x, y);
-        }
-        for _ in 0..d_usize {
-            let mut next = Vec::with_capacity(level.len() / 2);
-            for pair in level.chunks_exact(2) {
-                next.push(scrape_node_hash(&pair[0], &pair[1]));
-            }
-            level = next;
-        }
-        Some(level[0])
+        fountain_scrape_shares_root(depth, shares)
     }
 
     /// Sign a `DRGCFLT1/M61/PAYLOAD/v1` share commitment for member `signer`.
@@ -351,6 +306,7 @@ impl SignedScrapeShareCommitment {
         specs_digest: [u8; 32],
         shares: Vec<(u64, u64)>,
         roster: &HolderRoster,
+        pq_key: &FraudStatementPqKey,
         sk: &Ed448SigningKey,
     ) -> Option<Self> {
         if !matches!(kind, FraudKind::OffCodewordShare | FraudKind::ForgedKingRoot) {
@@ -376,24 +332,25 @@ impl SignedScrapeShareCommitment {
             shares,
             shares_root,
             sig: Ed448Signature([0u8; dregg_id::ed448::SIGNATURE_LEN]),
+            pq: PqAttestation::UNSIGNED,
         };
         let stmt = out.statement(roster)?;
         out.sig = stmt.sign(sk);
+        out.pq = pq_key.attest(&stmt);
         Some(out)
     }
 
     /// Canonical `DRGCFLT1/M61/PAYLOAD/v1` payload digest bound into the signed `FraudStatement`.
-    pub fn payload_digest(&self) -> [u8; 32] {
-        let mut h = blake3::Hasher::new();
-        h.update(b"DRGCFLT1/M61/PAYLOAD/v1");
-        h.update(&self.session_id);
-        h.update(&self.round.to_le_bytes());
-        h.update(&(self.degree_d as u32).to_le_bytes());
-        h.update(&(self.shares.len() as u32).to_le_bytes());
-        h.update(&[self.depth]);
-        h.update(&self.specs_digest);
-        h.update(&self.shares_root);
-        *h.finalize().as_bytes()
+    pub fn payload_digest(&self) -> Option<[u8; 32]> {
+        fountain_scrape_payload_digest(
+            &self.session_id,
+            self.round,
+            self.degree_d,
+            self.depth,
+            &self.specs_digest,
+            self.shares.len(),
+            &self.shares_root,
+        )
     }
 
     /// Reconstruct the canonical `DRGSLSH1` [`FraudStatement`] signed by this commitment.
@@ -409,12 +366,12 @@ impl SignedScrapeShareCommitment {
             self.kind,
             &self.session_id,
             self.round,
-            self.payload_digest(),
+            self.payload_digest()?,
         )
     }
 
     /// Strictly verify member role, canonical `< M61` coordinates, distinct abscissae, root
-    /// integrity, and the Ed448 `DRGSLSH1` signature.
+    /// integrity, and the conjunctive Ed448 + `DRGMLJF1` signatures.
     pub fn verify_signature(&self, roster: &HolderRoster) -> bool {
         let required_role = match self.kind {
             FraudKind::OffCodewordShare => ROLE_FOUNTAIN_HOLDER,
@@ -432,8 +389,19 @@ impl SignedScrapeShareCommitment {
         if Self::compute_shares_root(self.depth, &self.shares) != Some(self.shares_root) {
             return false;
         }
-        self.statement(roster)
-            .is_some_and(|st| roster.verify_member(self.signer, required_role, &st, &self.sig))
+        self.statement(roster).is_some_and(|st| {
+            roster.member(self.signer).is_some_and(|member| {
+                member.roles_mask & required_role == required_role
+                    && verify_accused_signed_statement(
+                        &member.pk,
+                        &member.pq_root,
+                        &st,
+                        &self.sig,
+                        &self.pq,
+                    )
+                    .is_ok()
+            })
+        })
     }
 
     /// Deterministically find a strictly sorted `(degree_d + 2)`-index subset whose `SCRAPE` dual
@@ -494,106 +462,41 @@ impl SignedScrapeShareCommitment {
     /// increasing `selected_indices` (`selected_indices.len() == degree_d + 2`), checking that it
     /// fits within [`MAX_ONCHAIN_SCRAPE_WITNESS_LEN`].
     pub fn encode_onchain_witness(&self, selected_indices: &[u16]) -> Option<Vec<u8>> {
-        let m = (self.degree_d as usize) + 2;
-        let d_usize = self.depth as usize;
-        if self.degree_d == 0
-            || m > MAX_SCRAPE_COMMIT_POINTS
-            || selected_indices.len() != m
-            || self.shares.len() < m
-            || self.depth > MAX_SCRAPE_TREE_DEPTH
-            || self.shares.iter().any(|&(x, y)| x >= M61 || y >= M61)
-        {
-            return None;
-        }
-        for w in selected_indices.windows(2) {
-            if w[0] >= w[1] {
-                return None;
-            }
-        }
-        if selected_indices
-            .last()
-            .is_some_and(|&idx| (idx as usize) >= self.shares.len())
-        {
-            return None;
-        }
-
-        let mut witness = Vec::new();
-        witness.extend_from_slice(&COMP_FAULT_MAGIC);
-        witness.push(COMP_FAULT_FOUNTAIN_SCRAPE_PARITY);
-        witness.push(self.degree_d);
-        witness.push(self.depth);
-        witness.extend_from_slice(&(self.shares.len() as u16).to_le_bytes());
-        witness.extend_from_slice(&self.specs_digest);
-
-        if d_usize == 0 {
-            if self.shares.len() > MAX_SCRAPE_COMMIT_POINTS {
-                return None;
-            }
-            for &idx in selected_indices {
-                witness.extend_from_slice(&idx.to_le_bytes());
-            }
-            for &(x, y) in &self.shares {
-                witness.extend_from_slice(&x.to_le_bytes());
-                witness.extend_from_slice(&y.to_le_bytes());
-            }
-        } else {
-            let cap = 1usize << d_usize;
-            if self.shares.len() > cap {
-                return None;
-            }
-            let mut levels = Vec::with_capacity(d_usize + 1);
-            let mut leaves = vec![[0u8; 32]; cap];
-            for (i, &(x, y)) in self.shares.iter().enumerate() {
-                leaves[i] = scrape_leaf_hash(i as u16, x, y);
-            }
-            levels.push(leaves);
-            for lvl in 0..d_usize {
-                let prev = &levels[lvl];
-                let mut next = Vec::with_capacity(prev.len() / 2);
-                for pair in prev.chunks_exact(2) {
-                    next.push(scrape_node_hash(&pair[0], &pair[1]));
-                }
-                levels.push(next);
-            }
-            for &idx in selected_indices {
-                let i = idx as usize;
-                let (x, y) = self.shares[i];
-                witness.extend_from_slice(&idx.to_le_bytes());
-                witness.extend_from_slice(&x.to_le_bytes());
-                witness.extend_from_slice(&y.to_le_bytes());
-                for lvl in 0..d_usize {
-                    witness.extend_from_slice(&levels[lvl][(i >> lvl) ^ 1]);
-                }
-            }
-        }
-        if witness.len() > MAX_ONCHAIN_SCRAPE_WITNESS_LEN {
-            return None;
-        }
-        Some(witness)
+        let (witness, root) = encode_fountain_scrape_witness(
+            self.degree_d,
+            self.depth,
+            &self.specs_digest,
+            &self.shares,
+            selected_indices,
+        )?;
+        (root == self.shares_root).then_some(witness)
     }
 
-    /// Export `(FraudStatement, Ed448Signature, DRGCFLT1_witness)` directly for
-    /// `OPEN_ED448_FRAUD_SLASH` (`purpose::COMPUTATIONAL_FAULT`) iff the signature verifies AND
-    /// the committed shares violate the degree-`degree_d` Reed-Solomon codeword. Returns `None`
-    /// for every honest codeword.
+    /// Export the conjunctively signed statement, `DRGMLJF1` attestation, and canonical
+    /// `DRGCFLT1` witness iff the committed shares violate the degree-`degree_d` codeword.
     pub fn to_onchain_comp_fault_witness(
         &self,
         roster: &HolderRoster,
-    ) -> Option<(FraudStatement, Ed448Signature, Vec<u8>)> {
+    ) -> Option<AttestedCompFaultProof> {
         if !self.verify_signature(roster) {
             return None;
         }
         let subset = self.find_fault_subset()?;
         let witness = self.encode_onchain_witness(&subset)?;
         let stmt = self.statement(roster)?;
-        Some((stmt, self.sig, witness))
+        Some(AttestedCompFaultProof {
+            stmt,
+            sig: self.sig,
+            pq: self.pq,
+            witness,
+        })
     }
 
     /// Export as a `dregg_id` [`FraudProofEnvelope`] carrying the `DRGCFLT1` witness in
     /// `aux_evidence` iff this commitment is demonstrably off-codeword.
     pub fn to_fraud_envelope(&self, roster: &HolderRoster) -> Option<FraudProofEnvelope> {
-        let (stmt, sig, witness) = self.to_onchain_comp_fault_witness(roster)?;
-        roster.envelope(self.signer, stmt, sig, None, witness)
+        let proof = self.to_onchain_comp_fault_witness(roster)?;
+        roster.envelope(self.signer, proof.stmt, proof.sig, None, proof.witness)
     }
 }
 
@@ -653,6 +556,8 @@ mod tests {
     #[test]
     fn signed_scrape_commitment_convicts_off_codeword_and_never_frames_honest() {
         let c = committee(6, ROLE_FOUNTAIN_HOLDER | ROLE_FOUNTAIN_KING);
+        let pq_keys: Vec<FraudStatementPqKey> =
+            c.keys.iter().map(FraudStatementPqKey::from_ed448).collect();
         let sid = [0xC1; 32];
         let specs = [0xD2; 32];
         let eval_deg2 = |x: u64| {
@@ -676,6 +581,7 @@ mod tests {
                 specs,
                 honest_shares.clone(),
                 &c.roster,
+                &pq_keys[1],
                 &c.keys[1],
             )
             .unwrap();
@@ -696,15 +602,18 @@ mod tests {
                 specs,
                 lying_shares,
                 &c.roster,
+                &pq_keys[2],
                 &c.keys[2],
             )
             .unwrap();
             assert!(liar.verify_signature(&c.roster));
             assert!(!liar.verify_codeword());
-            let (stmt, sig, wit) = liar.to_onchain_comp_fault_witness(&c.roster).unwrap();
-            assert_eq!(stmt.kind, kind);
-            assert_eq!(&wit[..9], b"DRGCFLT1\x03");
-            assert!(wit.len() <= MAX_ONCHAIN_SCRAPE_WITNESS_LEN);
+            let proof = liar.to_onchain_comp_fault_witness(&c.roster).unwrap();
+            assert_eq!(proof.stmt.kind, kind);
+            assert_eq!(&proof.witness[..9], b"DRGCFLT1\x03");
+            assert!(proof.witness.len() <= MAX_ONCHAIN_SCRAPE_WITNESS_LEN);
+            let member = c.roster.member(2).unwrap();
+            proof.verify(&member.pk, &member.pq_root).unwrap();
             assert!(c.roster.verify_member(
                 2,
                 if kind == FraudKind::OffCodewordShare {
@@ -712,9 +621,13 @@ mod tests {
                 } else {
                     ROLE_FOUNTAIN_KING
                 },
-                &stmt,
-                &sig,
+                &proof.stmt,
+                &proof.sig,
             ));
+            let mut bad_pq = liar.clone();
+            bad_pq.pq.signature[0] ^= 1;
+            assert!(!bad_pq.verify_signature(&c.roster));
+            assert!(bad_pq.to_onchain_comp_fault_witness(&c.roster).is_none());
             let env = liar.to_fraud_envelope(&c.roster).unwrap();
             env.verify().unwrap();
         }

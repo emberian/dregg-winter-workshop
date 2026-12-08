@@ -551,8 +551,14 @@ pub mod dispute58 {
     /// Maximum batch rows for 1-TX Case A `SELECT_CASE` at `N <= 248,320` (`d_n <= 18, d_m <= 8`).
     pub const MAX_STREAM_ROWS: usize = 256;
 
-    /// Per-round response timeout (`~60 s` at `400 ms/slot`).
+    /// Challenger turn deadline (`~60 s` at `400 ms/slot`). A challenger that misses it forfeits
+    /// its bond and the worker is exonerated.
     pub const ROUND_TIMEOUT_SLOTS: u64 = 150;
+    /// Worker turn deadline (`~29 min` at `400 ms/slot`). A worker that misses it is slashed, so
+    /// the deadline outlasts a restart, an RPC outage, or a leader withholding its transactions.
+    pub const WORKER_ROUND_TIMEOUT_SLOTS: u64 = 4_320;
+    /// Longest a case can run from open to verdict: three worker turns and four challenger turns.
+    pub const MAX_CASE_SLOTS: u64 = 3 * WORKER_ROUND_TIMEOUT_SLOTS + 4 * ROUND_TIMEOUT_SLOTS;
     /// Challenger anti-griefing bond (`0.01 SOL`) forfeited to honest worker on exoneration.
     pub const CHALLENGER_BOND_LAMPORTS: u64 = 10_000_000;
 
@@ -1536,19 +1542,17 @@ pub mod dispute58 {
         w_u32(dst, off::DIM_K, p.dim_k);
         w_u32(dst, off::DIM_N, p.dim_n);
         w_u32(dst, off::CASE_A_LEN, p.case_a_len);
-        if let Some((row_t, col_j, b_star_val)) = b_star_opening {
+        let turn_slots = if let Some((row_t, col_j, b_star_val)) = b_star_opening {
             w_u32(dst, off::ROW_T, row_t);
             w_u32(dst, off::COL_J, col_j);
             w_u64(dst, off::B_STAR_VAL, b_star_val);
             dst[off::STATUS] = Dispute58Status::WaitingWorkerY as u8;
+            WORKER_ROUND_TIMEOUT_SLOTS
         } else {
             dst[off::STATUS] = Dispute58Status::WaitingBStar as u8;
-        }
-        w_u64(
-            dst,
-            off::DEADLINE_SLOT,
-            now_slot.saturating_add(ROUND_TIMEOUT_SLOTS),
-        );
+            ROUND_TIMEOUT_SLOTS
+        };
+        w_u64(dst, off::DEADLINE_SLOT, now_slot.saturating_add(turn_slots));
         Ok(())
     }
 
@@ -1589,7 +1593,7 @@ pub mod dispute58 {
         w_u64(
             dst,
             off::DEADLINE_SLOT,
-            now_slot.saturating_add(ROUND_TIMEOUT_SLOTS),
+            now_slot.saturating_add(WORKER_ROUND_TIMEOUT_SLOTS),
         );
         Ok(())
     }
@@ -1761,7 +1765,7 @@ pub mod dispute58 {
         w_u64(
             dst,
             off::DEADLINE_SLOT,
-            now_slot.saturating_add(ROUND_TIMEOUT_SLOTS),
+            now_slot.saturating_add(WORKER_ROUND_TIMEOUT_SLOTS),
         );
         Ok(())
     }
@@ -1843,7 +1847,7 @@ pub mod dispute58 {
         w_u64(
             dst,
             off::DEADLINE_SLOT,
-            now_slot.saturating_add(ROUND_TIMEOUT_SLOTS),
+            now_slot.saturating_add(WORKER_ROUND_TIMEOUT_SLOTS),
         );
         Ok(())
     }
@@ -3103,7 +3107,7 @@ pub mod dispute58 {
             {
                 let mut st = open_case(100);
                 assert_eq!(st[off::STATUS], Dispute58Status::WaitingWorkerCoarse as u8);
-                apply_claim_timeout(&mut st, 102 + ROUND_TIMEOUT_SLOTS + 1).unwrap();
+                apply_claim_timeout(&mut st, 102 + WORKER_ROUND_TIMEOUT_SLOTS + 1).unwrap();
                 assert_eq!(st[off::STATUS], Dispute58Status::SlashWorker as u8);
                 assert_eq!(st[off::FAULT_KIND], FaultKind::WorkerTimeoutCoarse as u8);
             }
@@ -3125,7 +3129,7 @@ pub mod dispute58 {
                 assert_eq!(st[off::STATUS], Dispute58Status::WaitingPickChunk as u8);
                 apply_challenger_pick_chunk(&mut st, &0u32.to_le_bytes(), 106).unwrap();
                 assert_eq!(st[off::STATUS], Dispute58Status::WaitingWorkerFine as u8);
-                apply_claim_timeout(&mut st, 106 + ROUND_TIMEOUT_SLOTS + 1).unwrap();
+                apply_claim_timeout(&mut st, 106 + WORKER_ROUND_TIMEOUT_SLOTS + 1).unwrap();
                 assert_eq!(st[off::STATUS], Dispute58Status::SlashWorker as u8);
                 assert_eq!(st[off::FAULT_KIND], FaultKind::WorkerTimeoutFine as u8);
             }

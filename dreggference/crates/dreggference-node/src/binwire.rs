@@ -13,10 +13,13 @@
 use std::io::{Read, Write};
 
 use dark_pouw::stream_reinspire::{
-    pack_bits, unpack_bits, KskUpload, PackedStreamBatchQuery, PackedStreamResponse,
+    ksk_upload_dispute58_root, pack_bits, unpack_bits, KskUpload, PackedStreamBatchQuery, PackedStreamResponse,
     StreamResponse, Q_STREAM, STREAM_Q_BITS,
 };
 use dregg_id::ed448::SIGNATURE_LEN as ED448_SIGNATURE_LEN;
+use dreggference_wire::mldsa44::MLDSA44_SIG_LEN;
+use dreggference_wire::pq_receipt::{fraud_stmt_digest, PqAttestation};
+use dreggference_wire::receipt::sha256;
 use dreggference_wire::tab_voucher::{TabTickFrame, TAB_TICK_WIRE_BYTES};
 
 use crate::stream_dispute::{SignedStreamReceipt, SIGNED_STREAM_RECEIPT_WIRE_BYTES};
@@ -204,9 +207,158 @@ fn read_arr<const N: usize>(s: &mut &[u8]) -> Result<[u8; N], NodeError> {
     Ok(take(s, N)?.try_into().unwrap())
 }
 
+/// Domain tag of the message an escrow payer signs to bind one staged session to its escrow.
+pub const SESSION_BIND_DOMAIN: &[u8; 15] = b"DRGSESS/BIND/v1";
+const SESSION_PROOF_PAYER: u8 = 1;
+const SESSION_PROOF_TICK: u8 = 2;
+
+/// The bytes a [`SessionProof::Payer`] signature covers: the escrow, the session name and the
+/// `Dispute58` root of the staged key-switch material.
+pub fn session_bind_message(tab: &[u8; 32], session_id: &str, ksk_root: &[u8; 32]) -> Vec<u8> {
+    let sid = session_id.as_bytes();
+    let mut msg = Vec::with_capacity(SESSION_BIND_DOMAIN.len() + 32 + 2 + sid.len() + 32);
+    msg.extend_from_slice(SESSION_BIND_DOMAIN);
+    msg.extend_from_slice(tab);
+    msg.extend_from_slice(&(sid.len() as u16).to_le_bytes());
+    msg.extend_from_slice(sid);
+    msg.extend_from_slice(ksk_root);
+    msg
+}
+
+/// How a staging request proves it comes from the holder of an escrow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionProof {
+    /// Ed25519 signature of the escrow's payer over [`session_bind_message`]. Costs nothing.
+    Payer([u8; 64]),
+    /// The escrow's next unpaid `DTIK0001` tick. Only the payer can produce it, and the worker
+    /// keeps it as payment, so a client that pays after verifying an answer should sign instead.
+    Tick(TabTickFrame),
+}
+
+/// Binds one staged KSK session to the `DRGTAB01` escrow that pays for its queries. Appended to
+/// an `OP_STAGE_KSK` / `OP_STAGE_PACKED_KSK` payload after the packed key material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionBind {
+    /// The escrow's `payword_id`, as queries and ticks name it.
+    pub tab: [u8; 32],
+    pub proof: SessionProof,
+}
+
+impl SessionBind {
+    /// Bind `session_id` and the key material under `ksk_root` to `tab` with the payer's key.
+    pub fn sign_payer(
+        tab: [u8; 32],
+        session_id: &str,
+        ksk_root: &[u8; 32],
+        payer: &ed25519_dalek::SigningKey,
+    ) -> Self {
+        use ed25519_dalek::Signer;
+        let sig = payer.sign(&session_bind_message(&tab, session_id, ksk_root));
+        Self {
+            tab,
+            proof: SessionProof::Payer(sig.to_bytes()),
+        }
+    }
+
+    /// Bind a session to the escrow of `tick`, which must be the escrow's next unpaid tick.
+    pub fn with_tick(tick: TabTickFrame) -> Self {
+        Self {
+            tab: tick.tab_id,
+            proof: SessionProof::Tick(tick),
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + 1 + TAB_TICK_WIRE_BYTES);
+        out.extend_from_slice(&self.tab);
+        match &self.proof {
+            SessionProof::Payer(sig) => {
+                out.push(SESSION_PROOF_PAYER);
+                out.extend_from_slice(sig);
+            }
+            SessionProof::Tick(tick) => {
+                out.push(SESSION_PROOF_TICK);
+                out.extend_from_slice(&tick.to_wire_bytes());
+            }
+        }
+        out
+    }
+
+    /// Append this binding to an encoded staging payload.
+    pub fn append_to(&self, payload: &mut Vec<u8>) {
+        payload.extend_from_slice(&self.encode());
+    }
+
+    pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
+        let tab = read_arr::<32>(&mut src)?;
+        let proof = match read_u8(&mut src)? {
+            SESSION_PROOF_PAYER if src.len() == 64 => SessionProof::Payer(src.try_into().unwrap()),
+            SESSION_PROOF_TICK => {
+                let tick = decode_pay_tab_tick_req(src)?;
+                if tick.tab_id != tab {
+                    return Err(NodeError::Serialization(
+                        "session bind tick names another escrow".into(),
+                    ));
+                }
+                SessionProof::Tick(tick)
+            }
+            _ => return Err(NodeError::Serialization("malformed session bind".into())),
+        };
+        Ok(Self { tab, proof })
+    }
+
+    /// The binding after a staging payload's key material, if any bytes follow it.
+    fn decode_trailer(src: &[u8]) -> Result<Option<Self>, NodeError> {
+        if src.is_empty() {
+            Ok(None)
+        } else {
+            Self::decode(src).map(Some)
+        }
+    }
+}
+
+/// Signs the session binds of one escrow with its payer's Ed25519 key.
+pub struct SessionSigner {
+    tab: [u8; 32],
+    payer: ed25519_dalek::SigningKey,
+}
+
+impl SessionSigner {
+    /// `tab` is the escrow's `payword_id`; `payer` is the key the escrow account names as payer.
+    pub fn new(tab: [u8; 32], payer: ed25519_dalek::SigningKey) -> Self {
+        Self { tab, payer }
+    }
+
+    pub fn tab(&self) -> [u8; 32] {
+        self.tab
+    }
+
+    /// The payer's public key, as the worker must know it to accept these binds.
+    pub fn payer(&self) -> [u8; 32] {
+        self.payer.verifying_key().to_bytes()
+    }
+
+    /// Bind `session_id` and the key material `uploads` to the escrow.
+    pub fn bind(&self, session_id: &str, uploads: &[KskUpload]) -> Result<SessionBind, NodeError> {
+        let ksk_root = ksk_upload_dispute58_root(uploads)
+            .ok_or_else(|| NodeError::Serialization("non-canonical KSK residues".into()))?;
+        Ok(SessionBind::sign_payer(self.tab, session_id, &ksk_root, &self.payer))
+    }
+}
+
+/// Bytes `count` residues occupy at `STREAM_Q_BITS` bits each.
+fn packed_q_len(count: usize) -> Result<usize, NodeError> {
+    count
+        .checked_mul(STREAM_Q_BITS as usize)
+        .map(|bits| bits.div_ceil(8))
+        .ok_or_else(|| NodeError::Serialization("KSK count overflow".into()))
+}
+
 pub struct StageKskBin {
     pub session_id: String,
     pub uploads: Vec<KskUpload>,
+    /// The escrow this session is staged for (`None`: an unbilled session).
+    pub bind: Option<SessionBind>,
 }
 
 impl StageKskBin {
@@ -255,7 +407,8 @@ impl StageKskBin {
             .checked_mul(ell)
             .and_then(|v| v.checked_mul(ring_n))
             .ok_or_else(|| NodeError::Serialization("KSK count overflow".into()))?;
-        let flat = unpack_q(src, count)?;
+        let flat = unpack_q(take(&mut src, packed_q_len(count)?)?, count)?;
+        let bind = SessionBind::decode_trailer(src)?;
         let mut uploads = Vec::with_capacity(rows);
         let mut idx = 0usize;
         for _ in 0..rows {
@@ -269,6 +422,7 @@ impl StageKskBin {
         Ok(Self {
             session_id: sid,
             uploads,
+            bind,
         })
     }
 }
@@ -374,6 +528,8 @@ pub struct StagePackedKskBin {
     pub packed_rows: u32,
     pub block_cols: u32,
     pub upload: KskUpload,
+    /// The escrow this session is staged for (`None`: an unbilled session).
+    pub bind: Option<SessionBind>,
 }
 
 impl StagePackedKskBin {
@@ -440,13 +596,15 @@ impl StagePackedKskBin {
         let count = ell
             .checked_mul(ring_n)
             .ok_or_else(|| NodeError::Serialization("packed KSK count overflow".into()))?;
-        let flat = unpack_q(src, count)?;
+        let flat = unpack_q(take(&mut src, packed_q_len(count)?)?, count)?;
+        let bind = SessionBind::decode_trailer(src)?;
         let b = flat.chunks_exact(ring_n).map(|c| c.to_vec()).collect();
         Ok(Self {
             session_id,
             packed_rows,
             block_cols,
             upload: KskUpload { b },
+            bind,
         })
     }
 }
@@ -551,13 +709,33 @@ impl QueryPackedCompactBinReq {
 }
 
 /// Worker-signed off-chain Ed448 receipt + crash-persistent anti-equivocation commitment
-/// (`WorkerEd448Signer::sign_receipt_and_commitment`) attached to a packed query reply.
+/// (`WorkerEd448Signer::sign_receipt_and_commitment`) attached to a packed query reply. The
+/// commitment's `ML-DSA-44` attestation reuses `receipt.pq.pk`; only its signature is on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackedEd448ReceiptBundle {
     pub receipt: WorkerStreamReceipt,
     pub commitment_sig: [u8; ED448_SIGNATURE_LEN],
+    pub commitment_pq_sig: [u8; MLDSA44_SIG_LEN],
     pub epoch: u64,
     pub pq_root: [u8; 32],
+}
+
+impl PackedEd448ReceiptBundle {
+    /// The `DRGMLJF1` attestation of this bundle's `CorruptStreamColumn` statement.
+    pub fn commitment_pq(&self) -> PqAttestation {
+        PqAttestation {
+            pk: self.receipt.pq.pk,
+            signature: self.commitment_pq_sig,
+        }
+    }
+
+    /// Verify the post-quantum half of the commitment under the key already carried by the receipt.
+    /// The classical half and receipt binding are checked by `verify_stream_column_envelope`.
+    pub fn verify_commitment_pq(&self) -> bool {
+        let stmt = self.receipt.commitment(self.epoch, &self.pq_root);
+        self.commitment_pq()
+            .verify_fraud_statement(&fraud_stmt_digest(sha256, &stmt.to_bytes()))
+    }
 }
 
 /// `OP_QUERY_PACKED_COMPACT` response payload: `b*`-only [`PackedStreamResponse`] + optional
@@ -588,7 +766,7 @@ impl QueryPackedCompactBinResp {
         let d58_rows = u16::try_from(self.per_row_y_roots.len())
             .map_err(|_| NodeError::Serialization("too many packed Dispute58 rows".into()))?;
         let ed_len = if self.ed448_bundle.is_some() {
-            WORKER_STREAM_RECEIPT_WIRE_BYTES + ED448_SIGNATURE_LEN + 8 + 32
+            WORKER_STREAM_RECEIPT_WIRE_BYTES + ED448_SIGNATURE_LEN + MLDSA44_SIG_LEN + 8 + 32
         } else {
             0
         };
@@ -602,6 +780,7 @@ impl QueryPackedCompactBinResp {
                 out.push(1);
                 out.extend_from_slice(&b.receipt.to_bytes());
                 out.extend_from_slice(&b.commitment_sig);
+                out.extend_from_slice(&b.commitment_pq_sig);
                 out.extend_from_slice(&b.epoch.to_le_bytes());
                 out.extend_from_slice(&b.pq_root);
             }
@@ -631,11 +810,13 @@ impl QueryPackedCompactBinResp {
                     NodeError::Serialization("malformed WorkerStreamReceipt".into())
                 })?;
                 let commitment_sig = read_arr::<ED448_SIGNATURE_LEN>(&mut src)?;
+                let commitment_pq_sig = read_arr::<MLDSA44_SIG_LEN>(&mut src)?;
                 let epoch = read_u64(&mut src)?;
                 let pq_root = read_arr::<32>(&mut src)?;
                 Some(PackedEd448ReceiptBundle {
                     receipt,
                     commitment_sig,
+                    commitment_pq_sig,
                     epoch,
                     pq_root,
                 })
@@ -740,10 +921,27 @@ mod packed_and_tab_codec_tests {
         assert_eq!(dec_ksk.packed_rows, 4);
         assert_eq!(dec_ksk.block_cols, 1);
         assert_eq!(dec_ksk.upload.b, upload.b);
+        assert_eq!(dec_ksk.bind, None);
         // Reject trailing bytes and invalid geometry
         let mut bad_ksk = enc_ksk.clone();
         bad_ksk.push(0);
         assert!(StagePackedKskBin::decode(&bad_ksk).is_err());
+
+        // A session bind rides after the key material and survives the round trip.
+        let payer = ed25519_dalek::SigningKey::from_bytes(&[0x44; 32]);
+        let bind = SessionBind::sign_payer([0xAB; 32], "sess-packed-1", &[0x5C; 32], &payer);
+        let mut bound_ksk = enc_ksk.clone();
+        bind.append_to(&mut bound_ksk);
+        assert_eq!(StagePackedKskBin::decode(&bound_ksk).unwrap().bind, Some(bind.clone()));
+        bound_ksk.push(0);
+        assert!(StagePackedKskBin::decode(&bound_ksk).is_err());
+        let tick_bind = SessionBind::with_tick(TabTickFrame {
+            tab_id: [0xAB; 32],
+            allowance_id: [0xCD; 32],
+            tick: 3,
+            preimage: [0xEF; 32],
+        });
+        assert_eq!(SessionBind::decode(&tick_bind.encode()).unwrap(), tick_bind);
 
         let client_sk = Ed448SigningKey::from_seed([0x21; 57]);
         let worker_sk = Ed448SigningKey::from_seed([0x32; 57]);
@@ -791,6 +989,8 @@ mod packed_and_tab_codec_tests {
             pq: dreggference_wire::pq_receipt::PqAttestation::UNSIGNED,
         }
         .sign(&worker_sk);
+        let mut signer = crate::worker_ed448::WorkerEd448Signer::new(worker_sk.clone(), 5, [0x88; 32]);
+        let (commitment_sig, commitment_pq) = signer.sign_commitment_pq(&rc).unwrap();
         let resp = QueryPackedCompactBinResp {
             resp: PackedStreamResponse {
                 packed_rows: 4,
@@ -800,7 +1000,8 @@ mod packed_and_tab_codec_tests {
             },
             ed448_bundle: Some(PackedEd448ReceiptBundle {
                 receipt: rc,
-                commitment_sig: [0x77; ED448_SIGNATURE_LEN],
+                commitment_sig: commitment_sig.0,
+                commitment_pq_sig: commitment_pq.signature,
                 epoch: 5,
                 pq_root: [0x88; 32],
             }),
@@ -810,6 +1011,15 @@ mod packed_and_tab_codec_tests {
         let enc_resp = resp.encode().unwrap();
         let dec_resp = QueryPackedCompactBinResp::decode(&enc_resp).unwrap();
         assert_eq!(dec_resp, resp);
+        let decoded_bundle = dec_resp.ed448_bundle.as_ref().unwrap();
+        assert_eq!(decoded_bundle.commitment_pq(), commitment_pq);
+        assert_eq!(decoded_bundle.commitment_pq().pk, rc.pq.pk);
+        assert!(decoded_bundle.verify_commitment_pq());
+        let mut forged = dec_resp.clone();
+        forged.ed448_bundle.as_mut().unwrap().commitment_pq_sig[17] ^= 1;
+        assert!(!forged.ed448_bundle.as_ref().unwrap().verify_commitment_pq());
+        let forged = QueryPackedCompactBinResp::decode(&forged.encode().unwrap()).unwrap();
+        assert!(!forged.ed448_bundle.as_ref().unwrap().verify_commitment_pq());
         let mut bad_resp = enc_resp.clone();
         bad_resp.push(1);
         assert!(QueryPackedCompactBinResp::decode(&bad_resp).is_err());

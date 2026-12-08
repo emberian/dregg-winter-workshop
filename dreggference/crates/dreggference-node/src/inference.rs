@@ -4,7 +4,8 @@
 //! - `Ptq1MatrixWorker`: any-width (`K >= 128`, multiple of 128) `PTQ1_0` tiled matmul.
 //! - `StreamReinsPireClient` / `StreamReinsPireServer`: Zero-Custodian Hintless mode backed directly
 //!   by `dark_pouw::stream_reinspire` (`Everyday80` default: `n = 2048`, `54.0 KiB` upload; `Standard128`: `n = 4096`).
-//! - `ModelSketchBundle` (`DRGSKT03`): signed zero-weight client verification sketches.
+//! - `DRGSKT04`: indexed direct/packed zero-weight client verification caches (`crate::dsketch`).
+//!   The legacy `DRGSKT03` decoder below exists only for test fixtures; production cannot generate it.
 //! - `SubprocessBridgeBackend`: owner-side `llama-dark-pouw` bridge.
 
 use std::io::Write;
@@ -21,16 +22,18 @@ use dark_pouw::stream_reinspire::{
     pack_bits, unpack_bits, DirectStreamSketch, KskUpload, PrestagedMask, ScanRecord, SketchBundle,
     StreamError, StreamLayerParams, StreamMaskPublic, StreamParams, StreamPending, StreamQuery,
     StreamReinsPireProfile, StreamReject, StreamResponse, StreamServerLayer, StreamSession,
-    Q_STREAM, STREAM_Q_BITS,
+    Q_STREAM, STREAM_Q_BITS, STREAM_TAG_MASK,
 };
 use dark_pouw::xof::{ds as pouw_ds, Digest, SeedSource, Ts};
-use dreggference_wire::receipt::{
-    manifest_root, manifest_tree, sha256, ManifestEntry,
-};
+use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
+#[cfg(test)]
+use dreggference_wire::receipt::manifest_tree;
 use dreggference_wire::col_dispute::{ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE};
 use dreggference_wire::protocol::ModelRecord;
 use dreggference_wire::{node_hash, TurboShake256};
-use ed25519_dalek::{Signature, Signer as EdSigner, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer as EdSigner, SigningKey};
 use sha2::{Digest as Sha2Digest, Sha256};
 use thiserror::Error;
 
@@ -425,7 +428,7 @@ pub fn stream_mask_digest(
     mask: &StreamMaskPublic,
 ) -> Digest {
     let mut h = Ts::new(pouw_ds::FREIVALDS);
-    h.absorb(b"dark-pouw/stream-reinspire/mask/v1")
+    h.absorb(STREAM_TAG_MASK)
         .absorb(seed)
         .absorb_u64(layer)
         .absorb(w_digest)
@@ -582,7 +585,7 @@ impl StreamReinsPireClient {
 }
 
 // -----------------------------------------------------------------------------------------------
-// Zero-Weight `DRGSKT03` Sketch Bundle (`export-sketch`) and 3-Tier Thin-Client Spectrum
+// 3-Tier Thin-Client Spectrum and legacy `DRGSKT03` test fixture (production uses `DRGSKT04`)
 // -----------------------------------------------------------------------------------------------
 
 /// Thin-Client Spectrum tier (`--client-tier laptop|mobile|browser`).
@@ -590,9 +593,9 @@ impl StreamReinsPireClient {
 pub enum ClientTier {
     /// `Tier L` (Laptop): local read-only `mmap` of `--weights`, zero external sketch needed.
     Laptop,
-    /// `Tier M` (Mobile): `--sketch model.sketch` (`0 B` trunk weights) + optional local `EdgeSovereignHead` + `SpecBatcher` (`T = 8`).
+    /// `Tier M` (Mobile): `--dsketch model.dsketch` (`0 B` trunk weights) + optional local `EdgeSovereignHead` + `SpecBatcher` (`T = 8`).
     Mobile,
-    /// `Tier P` (Ultra-Thin Browser/Phone): `--sketch model.sketch` only (`0 B` weights), `b*`-only compact wire + Watcher auto-slash on cheat.
+    /// `Tier P` (Ultra-Thin Browser/Phone): `--dsketch model.dsketch` only (`0 B` weights), `b*`-only compact wire + Watcher auto-slash on cheat.
     Browser,
 }
 
@@ -626,10 +629,8 @@ pub struct MatrixSketchEntry {
     pub sketch: SketchBundle,
 }
 
-/// Compact signed/pinned client verification sketch bundle (`DRGSKT03`, **`0 B` raw weights**!).
-/// Enables `Tier M` (Mobile) and `Tier P` (Browser/Phone) clients to run full pre-decrypt
-/// `StreamReinsPIRe-PTQ1` (`b*`-only happy path) AND generate `ModelManifest` Watcher evidence
-/// without downloading `15 GB` model weights.
+/// Legacy whole-model `DRGSKT03` fixture. Production uses indexed `DRGSKT04` direct entries;
+/// this type is retained only to read old test vectors and has no production encoder.
 pub struct ModelSketchBundle {
     pub model_id: u64,
     pub security_bits: u32,
@@ -639,10 +640,12 @@ pub struct ModelSketchBundle {
     pub matrices: Vec<MatrixSketchEntry>,
 }
 
+/// Magic of the retired one-shot signed bundle. No production encoder or CLI consumer remains.
 const SKETCH_BUNDLE_MAGIC: [u8; 8] = *b"DRGSKT03";
 const SKETCH_SIGN_DOMAIN: &[u8] = b"DRGSKT03/SIGN/v1";
 
 impl ModelSketchBundle {
+    #[cfg(test)]
     pub fn build(
         model_id: u64,
         security: SecurityTier,
@@ -701,6 +704,7 @@ impl ModelSketchBundle {
         Ok(bundle)
     }
 
+    #[cfg(test)]
     fn encode_unsigned_body(&self) -> Result<Vec<u8>, InferenceError> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.model_id.to_le_bytes());
@@ -730,6 +734,7 @@ impl ModelSketchBundle {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn write_file(&self, path: &Path) -> Result<usize, InferenceError> {
         let body = self.encode_unsigned_body()?;
         let dir = path
@@ -746,7 +751,11 @@ impl ModelSketchBundle {
         Ok(8 + 32 + 64 + body.len())
     }
 
+    /// `allow_insecure_test` admits a non-production ring only in a build with fault injection
+    /// compiled in.
     pub fn load_file(path: &Path, allow_insecure_test: bool) -> Result<Self, InferenceError> {
+        let allow_insecure_test =
+            allow_insecure_test && cfg!(any(test, feature = "fault-injection"));
         let raw = std::fs::read(path)?;
         let bad = |msg: &str| InferenceError::InvalidMatrixDims(format!("DRGSKT03: {msg}"));
         if raw.len() < 8 + 32 + 64 + 8 + 4 + 4 + 32 || raw[..8] != SKETCH_BUNDLE_MAGIC {

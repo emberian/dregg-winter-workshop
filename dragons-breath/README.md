@@ -180,7 +180,8 @@ cargo test --release --workspace
 cargo run --release -p dragons-breath-condenser --bin dragon_chat -- --backend spray --prompt "How many r's are in strawberry?"
 cargo build --release -p dragons-breath-condenser --bins
 target/release/dragon_chat --backend spray --spawn-local-workers 32 --loss 0.1 --byzantine 0.05 --spec-draft 8
-cargo build --release --target wasm32-unknown-unknown -p dragons-breath-wasm
+# The Studio opts into the deterministic demo seeds; a wasm32 build without them is refused.
+cargo build --release --target wasm32-unknown-unknown -p dragons-breath-wasm --features sim-test-seeds
 cp target/wasm32-unknown-unknown/release/dragons_breath_wasm.wasm docs/dragons_breath.wasm
 ```
 

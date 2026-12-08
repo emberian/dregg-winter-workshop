@@ -18,29 +18,37 @@
 //! [`DsketchError::Retired`].
 //!
 //! [`build_dsketch_from_gguf`] streams a GGUF one tensor at a time: read the tensor, quantize it, run the
-//! packed setup and sketch, append the record, and drop everything before the next tensor. Its weight
-//! buffer is one tensor. The packed-engine scratch (`(ell + 2) * n^2 * 8` bytes per block in flight) is
-//! the floor of the builder's RAM; a client that must stay small builds its sketch from probe shares
-//! instead ([`PackedDirectStreamSketch::from_linear_shares`]) and never runs the engine.
+//! fused single-pass streaming packed setup and Horner-step adjoint
+//! ([`PackedStreamServerLayer::setup_and_build_sketch_streaming`]), append the record, and drop everything
+//! before the next tensor. Because the streaming adjoint allocates zero `bc.d` digit buffers and tiles
+//! column spectra one bounded block at a time, a phone or laptop builds `.dsketch` directly from streamed
+//! public GGUF bytes in `< 32 MiB` peak RSS with zero external providers. A zero-weight client that never
+//! streams weights at all uses 1-server Merkle-authenticated RAA PIR
+//! (`dark_pouw::stream_reinspire::sketch_io::fetch_raa_sketch_via_single_server_pir`) rather than legacy
+//! multi-provider linear probe shares.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use dark_pouw::bonsai_ternary_pouw::IntWeight;
+use dark_pouw::proof_freivalds::weight_digest_i8;
 use dark_pouw::stream_reinspire::sketch_io::PackedSketchRecord;
 use dark_pouw::stream_reinspire::{
-    default_packed_block_cols, BundleError, PackedDirectStreamSketch, PackedStreamServerLayer, SketchBundle,
-    StreamError, StreamParams,
+    default_packed_block_cols, BundleError, PackedStreamLayerParams, PackedStreamServerLayer,
+    SketchBundle, StreamError, StreamParams,
 };
-use dark_pouw::xof::SeedSource;
+use dark_pouw::xof::{Digest, SeedSource};
 use thiserror::Error;
 
 use crate::gguf_import::{
     quantize_ptq1_columns, quantize_q4_0_columns, GgufHeader, ScaleQuantMode, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0,
 };
-use crate::inference::InferenceError;
+use crate::inference::{InferenceError, Ptq1MatrixWorker, StreamReinsPireServer};
 
+/// Magic of the indexed, seekable cache, built in under `32 MiB` with one layer in memory at a
+/// time. `DRGSKT03` was retired: all production readers and writers use this container.
 pub const DSKETCH_MAGIC: [u8; 8] = *b"DRGSKT04";
 const DSKETCH_VERSION: u32 = 1;
 const HEADER_LEN: u64 = 16;
@@ -85,12 +93,14 @@ pub enum DsketchError {
     Corrupt(String),
     #[error("DRGSKT04: entry {name:?} is {found:?}, not {want:?}")]
     Kind { name: String, found: DsketchKind, want: DsketchKind },
+    #[error("DRGSKT04: {0}")]
+    Mismatch(String),
     #[error("DRGSKT04 record: {0:?}")]
     Record(BundleError),
     #[error("StreamReinsPIRe: {0:?}")]
     Stream(StreamError),
-    #[error("GGUF: {0}")]
-    Gguf(#[from] InferenceError),
+    #[error("inference: {0}")]
+    Inference(#[from] InferenceError),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,6 +344,188 @@ pub struct DsketchBuildReport {
     pub max_tensor_bytes: usize,
 }
 
+/// Packing used by `build-dsketch` unless the operator selects another width.
+pub const DEFAULT_DSKETCH_PACKED_ROWS: usize = 8;
+
+/// Name of the direct, unpacked record used by `query --matrix-idx N`.
+pub fn direct_dsketch_entry_name(matrix_idx: u32) -> String {
+    format!("matrix.{matrix_idx}")
+}
+
+/// Enumerate exactly the fused projection names and one-based layer ids registered by
+/// `bonsai-infer --packed-gpu`, without loading any tensor bodies.
+pub fn bonsai_dsketch_spec_from_gguf(
+    gguf: &Path,
+    params: StreamParams,
+    crs: [u8; 32],
+    packed_rows: usize,
+    include_mtp: bool,
+) -> Result<DsketchBuildSpec, DsketchError> {
+    let mut f = BufReader::new(File::open(gguf)?);
+    let header = GgufHeader::read(&mut f)?;
+    let config = header.to_bonsai_config()?;
+    let mut tensors = Vec::new();
+    let mut next_layer = 1u64;
+    let mut push = |name: String| {
+        tensors.push((name, next_layer));
+        next_layer += 1;
+    };
+    for layer in 0..config.num_layers {
+        if config.is_full_attention(layer) {
+            push(format!(
+                "blk.{layer}.attn_q.weight+blk.{layer}.attn_k.weight+blk.{layer}.attn_v.weight"
+            ));
+            push(format!("blk.{layer}.attn_output.weight"));
+        } else {
+            push(format!("blk.{layer}.attn_qkv.weight+blk.{layer}.attn_gate.weight"));
+            push(format!("blk.{layer}.ssm_out.weight"));
+        }
+        push(format!("blk.{layer}.ffn_gate.weight+blk.{layer}.ffn_up.weight"));
+        push(format!("blk.{layer}.ffn_down.weight"));
+    }
+    if include_mtp {
+        if let Some(mtp) = config.mtp.as_ref().filter(|m| header.mtp_head_is_supported(m.layer_index)) {
+            let layer = mtp.layer_index;
+            push(format!(
+                "blk.{layer}.attn_q.weight+blk.{layer}.attn_k.weight+blk.{layer}.attn_v.weight"
+            ));
+            push(format!("blk.{layer}.attn_output.weight"));
+            push(format!("blk.{layer}.ffn_gate.weight+blk.{layer}.ffn_up.weight"));
+            push(format!("blk.{layer}.ffn_down.weight"));
+            push(header.mtp_tensor_name(layer, "eh_proj"));
+        }
+    }
+    Ok(DsketchBuildSpec { params, crs, packed_rows, tensors })
+}
+
+/// Read one real tensor or a `+`-joined same-input fusion into the exact integer matrix registered
+/// by `BonsaiFusedProj::fuse` followed by `ColMaxNorm7` quantization.
+fn read_gguf_int_weight<R: Read + Seek>(
+    header: &GgufHeader,
+    r: &mut R,
+    name: &str,
+    max_tensor_bytes: &mut usize,
+) -> Result<IntWeight, DsketchError> {
+    let mut parts = Vec::new();
+    let mut part_type = None;
+    for part_name in name.split('+') {
+        let tensor = header.find_tensor(part_name).ok_or_else(|| DsketchError::Missing(part_name.to_string()))?;
+        if part_type.is_some_and(|ty| ty != tensor.ggml_type) {
+            return Err(DsketchError::Format("fused tensor parts use different GGUF types"));
+        }
+        part_type = Some(tensor.ggml_type);
+        let iw = match tensor.ggml_type {
+            GGML_TYPE_PTQ1_0 => {
+                let (k, n, raw) = header.read_ptq1_bytes(r, part_name)?;
+                *max_tensor_bytes = (*max_tensor_bytes).max(raw.len());
+                quantize_ptq1_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7)?.to_int_weight(part_name)?
+            }
+            GGML_TYPE_Q4_0 => {
+                let (k, n, raw) = header.read_q4_0_bytes(r, part_name)?;
+                *max_tensor_bytes = (*max_tensor_bytes).max(raw.len());
+                quantize_q4_0_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7)?.to_int_weight(part_name)?
+            }
+            _ => return Err(DsketchError::Format("tensor is neither PTQ1_0 nor Q4_0")),
+        };
+        if parts.first().is_some_and(|first: &IntWeight| first.k != iw.k) {
+            return Err(DsketchError::Format("fused tensor parts have different input widths"));
+        }
+        parts.push(iw);
+    }
+    if parts.len() == 1 {
+        Ok(parts.pop().expect("one part"))
+    } else {
+        let refs: Vec<&IntWeight> = parts.iter().collect();
+        Ok(IntWeight::hstack(name, &refs))
+    }
+}
+
+/// Verify a packed record against the actual GGUF-derived integer weight and the public layer
+/// geometry `bonsai-infer` would register. Decoding has already checked the mask and sketch binding.
+pub fn validate_packed_record(
+    rec: &PackedSketchRecord,
+    params: &StreamParams,
+    crs: &Digest,
+    layer: u64,
+    iw: &IntWeight,
+    packed_rows: usize,
+) -> Result<(), DsketchError> {
+    let expected_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
+    if rec.layer.base.w_digest != expected_digest {
+        return Err(DsketchError::Mismatch(format!("entry {:?} weight digest mismatch", iw.name)));
+    }
+    let block_cols = default_packed_block_cols(params.n, iw.k, packed_rows)
+        .ok_or(DsketchError::Stream(StreamError::Shape))?;
+    let expected = PackedStreamLayerParams::derive(
+        params,
+        crs,
+        layer,
+        iw,
+        packed_rows,
+        block_cols,
+        rec.layer.base.mask_digest,
+    )
+    .map_err(DsketchError::Stream)?;
+    if rec.layer != expected {
+        return Err(DsketchError::Mismatch(format!("entry {:?} packed layer parameters mismatch", iw.name)));
+    }
+    Ok(())
+}
+
+/// Validate every requested cache entry against `gguf`, one tensor and one record at a time.
+/// Extra entries (for example an MTP head unused by this run) are allowed.
+pub fn validate_dsketch_from_gguf(
+    gguf: &Path,
+    cache: &Path,
+    spec: &DsketchBuildSpec,
+) -> Result<usize, DsketchError> {
+    let mut reader = DsketchReader::open(cache)?;
+    let mut f = BufReader::new(File::open(gguf)?);
+    let header = GgufHeader::read(&mut f)?;
+    let mut max_tensor_bytes = 0usize;
+    for (name, layer) in &spec.tensors {
+        let iw = read_gguf_int_weight(&header, &mut f, name, &mut max_tensor_bytes)?;
+        let rec = reader.load_packed(name)?;
+        validate_packed_record(&rec, &spec.params, &spec.crs, *layer, &iw, spec.packed_rows)?;
+    }
+    Ok(spec.tensors.len())
+}
+
+/// Build direct `matrix.N` entries for the binary/HTTP `query` client. No `DRGSKT03` bundle or
+/// optional self-signed wrapper is emitted; the worker's public layer and mask are pinned on load.
+pub fn build_direct_dsketch_from_ptq1(
+    out: &Path,
+    params: &StreamParams,
+    crs: &Digest,
+    max_rows: usize,
+    workers: &[Ptq1MatrixWorker],
+) -> Result<DsketchBuildReport, DsketchError> {
+    if workers.is_empty()
+        || workers.len() > dreggference_wire::protocol::MAX_MANIFEST_MATRICES as usize
+    {
+        return Err(DsketchError::Format("direct cache requires 1..=512 matrices"));
+    }
+    let mut writer = DsketchWriter::create(out)?;
+    let mut report = DsketchBuildReport::default();
+    for (i, worker) in workers.iter().enumerate() {
+        let t0 = Instant::now();
+        let name = direct_dsketch_entry_name(i as u32);
+        let server = StreamReinsPireServer::setup(params, crs, i as u64, worker, max_rows)?;
+        let bundle = SketchBundle::new(server.layer.public, server.build_direct_sketch()?);
+        let bytes = writer.append_direct(&name, &bundle)?;
+        report.max_tensor_bytes = report.max_tensor_bytes.max(worker.weight_tiles().len());
+        report.entries.push((
+            name,
+            worker.k_cols as usize,
+            worker.n_cols as usize,
+            bytes,
+            t0.elapsed().as_secs_f64() * 1e3,
+        ));
+    }
+    report.file_bytes = writer.finish()?;
+    Ok(report)
+}
+
 /// Stream `gguf` one tensor at a time into a fresh `DRGSKT04` at `out`. Only `PTQ1_0` and `Q4_0`
 /// tensors (`ColMaxNorm7` integer weights) are accepted.
 pub fn build_dsketch_from_gguf(
@@ -348,25 +540,19 @@ pub fn build_dsketch_from_gguf(
     let mut report = DsketchBuildReport::default();
     for (name, layer) in &spec.tensors {
         let t0 = Instant::now();
-        let ty = header.find_tensor(name).ok_or_else(|| DsketchError::Missing(name.clone()))?.ggml_type;
-        let iw = match ty {
-            GGML_TYPE_PTQ1_0 => {
-                let (k, n, raw) = header.read_ptq1_bytes(&mut f, name)?;
-                report.max_tensor_bytes = report.max_tensor_bytes.max(raw.len());
-                quantize_ptq1_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7)?.to_int_weight(name)?
-            }
-            GGML_TYPE_Q4_0 => {
-                let (k, n, raw) = header.read_q4_0_bytes(&mut f, name)?;
-                report.max_tensor_bytes = report.max_tensor_bytes.max(raw.len());
-                quantize_q4_0_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7)?.to_int_weight(name)?
-            }
-            _ => return Err(DsketchError::Format("tensor is neither PTQ1_0 nor Q4_0")),
-        };
+        let iw = read_gguf_int_weight(&header, &mut f, name, &mut report.max_tensor_bytes)?;
         let bc = default_packed_block_cols(spec.params.n, iw.k, spec.packed_rows)
             .ok_or(DsketchError::Stream(StreamError::Shape))?;
-        let (srv, mask) = PackedStreamServerLayer::setup(&spec.params, &spec.crs, *layer, &iw, spec.packed_rows, bc)
-            .map_err(DsketchError::Stream)?;
-        let sketch = PackedDirectStreamSketch::build(&srv.public, &iw, entropy).map_err(DsketchError::Stream)?;
+        let (srv, mask, sketch) = PackedStreamServerLayer::setup_and_build_sketch_streaming(
+            &spec.params,
+            &spec.crs,
+            *layer,
+            &iw,
+            spec.packed_rows,
+            bc,
+            entropy,
+        )
+        .map_err(DsketchError::Stream)?;
         let (k, n_cols) = (iw.k, iw.n);
         drop(iw);
         let rec = PackedSketchRecord::new(srv.public, mask, sketch).map_err(DsketchError::Record)?;
@@ -392,7 +578,9 @@ pub fn peak_rss_bytes() -> u64 {
 mod tests {
     use super::*;
     use dark_pouw::bonsai_ternary_pouw::IntWeight;
-    use dark_pouw::stream_reinspire::{StreamSession, DirectStreamSketch, StreamServerLayer, Q_STREAM};
+    use dark_pouw::stream_reinspire::{
+        DirectStreamSketch, PackedDirectStreamSketch, StreamServerLayer, StreamSession, Q_STREAM,
+    };
 
     const CRS: [u8; 32] = [0x71; 32];
 
@@ -433,6 +621,15 @@ mod tests {
         let back = rd.load_packed("blk.1.w").unwrap();
         assert_eq!(back.layer, recs[1].1.layer);
         assert_eq!(back.encode().unwrap(), recs[1].1.encode().unwrap());
+        validate_packed_record(&back, &p, &CRS, 1, &ws[1], 2).unwrap();
+        let mut wrong_weight = ws[1].clone();
+        wrong_weight.w[0] += 1;
+        assert!(matches!(
+            validate_packed_record(&back, &p, &CRS, 1, &wrong_weight, 2),
+            Err(DsketchError::Mismatch(_))
+        ));
+        assert!(validate_packed_record(&back, &p, &CRS, 2, &ws[1], 2).is_err());
+        assert!(validate_packed_record(&back, &p, &CRS, 1, &ws[1], 1).is_err());
         assert_eq!(rd.load_direct("direct.w").unwrap().layer, dsrv.public);
         assert!(matches!(rd.load_direct("blk.0.w"), Err(DsketchError::Kind { .. })));
         assert!(matches!(rd.load_packed("nope"), Err(DsketchError::Missing(_))));
