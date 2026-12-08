@@ -19,10 +19,10 @@ use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::keccak::{RC, State, keccak_f, round};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::{Boundary, GkrError, GkrProof, ROW_VARS, Variant, boundary_words, stacked_boundary_words};
-use dsig_lattice_pcs::commit::{AkitaCommitment, AkitaProverState, commit_bits_packed_with_mask};
+use dsig_lattice_pcs::commit::{AkitaCommitment, AkitaMaskedProverState, commit_bits_packed_with_mask};
 use dsig_lattice_pcs::fold_rel::BridgeMaskClaim;
 use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
-use dsig_lattice_pcs::prover::{AkitaProof, prove_open_linear_with_mask};
+use dsig_lattice_pcs::prover::AkitaProof;
 use dsig_lattice_pcs::verifier::{AkitaVerifyError, verify_open_linear_with_mask};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout};
 
@@ -383,7 +383,7 @@ pub fn prove_wrapped_with_rng<X, E: From<WrapError>>(
     rng.fill(&mut blinder_seed);
     let masks = sample_bridge_masks(params.bridge_l2(), rng);
     let state = commit_bits_packed_with_mask(&params.akita, &stacked, masks, blinder_seed);
-    let root_bytes = state.root.to_wire_bytes();
+    let root_bytes = state.root().to_wire_bytes();
     t.absorb(b"dsig-compress/params", &params.descriptor());
 
     let mut replay = t.clone();
@@ -398,13 +398,25 @@ pub fn prove_wrapped_with_rng<X, E: From<WrapError>>(
     claims.extend(lift_extra(params, more).map_err(E::from)?);
 
     let (batch, point) = prove_batch(&stacked, &claims, t).map_err(WrapError::from)?;
-    let (bridge, form) = prove_bridge_with_masks(&stacked, &point, params.bridge_l1, &state.mask_raw, t)
-        .map_err(WrapError::from)?;
-    let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
-    let (value, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), t.inner_mut())
-        .map_err(|e| E::from(WrapError::Proving(e)))?;
-    debug_assert_eq!(value, form.value);
-    Ok((outputs, WrappedProof { root: state.root, gkr, batch, bridge, opening }, x))
+    let (root, value, opening, (bridge, form_val)) = state
+        .open_once(
+            &params.akita,
+            t,
+            |mask_raw, tr| {
+                let (bridge, form) = prove_bridge_with_masks(&stacked, &point, params.bridge_l1, mask_raw, tr)?;
+                let eta_powers = form.eta_powers.clone();
+                let mask_eval = form.mask_eval;
+                let form_val = form.value;
+                Ok::<_, BridgeError>((form, eta_powers, mask_eval, (bridge, form_val)))
+            },
+            |tr| tr.inner_mut(),
+        )
+        .map_err(|res| match res {
+            Ok(be) => E::from(WrapError::Bridge(be)),
+            Err(pe) => E::from(WrapError::Proving(pe)),
+        })?;
+    debug_assert_eq!(value, form_val);
+    Ok((outputs, WrappedProof { root, gkr, batch, bridge, opening }, x))
 }
 
 /// Verifier of [`prove_wrapped`].
@@ -511,15 +523,16 @@ impl SlabAkitaParams {
 
 /// Prover commitment state returned by [`commit_slab_akita`] and consumed by [`prove_slab_akita`].
 ///
-/// The inner [`AkitaProverState`] (containing the one-time parity mask `mask_raw`) is `pub(crate)`
-/// and non-`Clone` so external callers cannot extract or reuse the commitment's parity mask.
+/// The inner [`AkitaMaskedProverState`] (containing the one-time parity mask `mask_raw`) is private
+/// and non-`Clone`, so callers cannot extract or reuse the commitment's parity mask across two
+/// openings in safe Rust.
 pub struct SlabAkitaCommitState {
-    pub(crate) state: AkitaProverState,
+    state: AkitaMaskedProverState,
 }
 
 impl SlabAkitaCommitState {
     pub fn root(&self) -> &AkitaCommitment {
-        &self.state.root
+        self.state.root()
     }
 }
 
@@ -606,7 +619,7 @@ pub fn commit_slab_akita(
     let masks = sample_bridge_masks(params.bridge_l2(), rng);
     let state = commit_bits_packed_with_mask(&params.akita, table.words, masks, blinder_seed);
     t.absorb(LABEL_SPINE_PARAMS, &params.descriptor());
-    t.absorb(LABEL_SPINE_ROOT, &state.root.to_wire_bytes());
+    t.absorb(LABEL_SPINE_ROOT, &state.root().to_wire_bytes());
     Ok(SlabAkitaCommitState { state })
 }
 
@@ -650,21 +663,35 @@ pub fn prove_slab_akita(
     params.check()?;
     if table.layout.bit_vars() != params.bit_vars
         || table.words.len() != table.layout.words()
-        || commit.state.root.0.len() != params.akita.shape.kappa_0
+        || commit.state.root().0.len() != params.akita.shape.kappa_0
         || claims.is_empty()
         || claims.iter().any(|(z, _)| z.len() != params.bit_vars)
     {
         return Err(WrapError::Shape);
     }
     t.absorb(LABEL_SPINE_OPEN, &params.descriptor());
-    t.absorb(LABEL_SPINE_OPEN, &commit.state.root.to_wire_bytes());
+    t.absorb(LABEL_SPINE_OPEN, &commit.state.root().to_wire_bytes());
     let (batch, point) = prove_batch(table.words, claims, t)?;
-    let (bridge, form) = prove_bridge_with_masks(table.words, &point, params.bridge_l1, &commit.state.mask_raw, t)?;
-    let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
-    let (value, opening) = prove_open_linear_with_mask(&params.akita, &commit.state, &form, Some(mc), t.inner_mut())
-        .map_err(WrapError::Proving)?;
-    debug_assert_eq!(value, form.value);
-    Ok(SlabAkitaProof { root: commit.state.root.clone(), batch, bridge, opening })
+    let (root, value, opening, (bridge, form_val)) = commit
+        .state
+        .open_once(
+            &params.akita,
+            t,
+            |mask_raw, tr| {
+                let (bridge, form) = prove_bridge_with_masks(table.words, &point, params.bridge_l1, mask_raw, tr)?;
+                let eta_powers = form.eta_powers.clone();
+                let mask_eval = form.mask_eval;
+                let form_val = form.value;
+                Ok::<_, BridgeError>((form, eta_powers, mask_eval, (bridge, form_val)))
+            },
+            |tr| tr.inner_mut(),
+        )
+        .map_err(|res| match res {
+            Ok(be) => WrapError::Bridge(be),
+            Err(pe) => WrapError::Proving(pe),
+        })?;
+    debug_assert_eq!(value, form_val);
+    Ok(SlabAkitaProof { root, batch, bridge, opening })
 }
 
 /// Verify a [`SlabAkitaProof`] discharging `claims` against `expected_root` on the shared

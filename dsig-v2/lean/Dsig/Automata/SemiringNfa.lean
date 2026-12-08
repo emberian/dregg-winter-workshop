@@ -1,5 +1,5 @@
-
-/-! Finite run certificates and semiring evaluation of finite branching automata. -/
+/-! NFA run/absence certificates, register automata over data words, semiring-weighted
+    branching automata, and encoding-aware non-exfiltration soundness. -/
 namespace Dsig.Automata
 
 attribute [local instance high] instBEqOfDecidableEq
@@ -269,32 +269,6 @@ theorem falsifier_stale_session_reused_rejected :
   let a : RegAut Unit 1 := ⟨0, fun _ => true, fun _ _ => [⟨0,.globalMax,some 0⟩]⟩
   let witness := List.replicate 2 ⟨0,.globalMax,some 0⟩
   checkRegAutRun a [((),0),((),1)] witness && !checkRegAutRun a [((),7),((),5)] witness
-
-/-! ## Subsequential transducers -/
-
-structure Subseq (Q A B : Type) where
-  initial : Q
-  transition : Q → A → Option (Q × List B)
-  finish : Q → Option (List B)
-
-inductive Emits (t : Subseq Q A B) : Q → List A → List B → Prop where
-  | stop : t.finish q = some out → Emits t q [] out
-  | take : t.transition q a = some (r, chunk) → Emits t r w out →
-      Emits t q (a :: w) (chunk ++ out)
-
-def transduce (t : Subseq Q A B) (q : Q) : List A → Option (List B)
-  | [] => t.finish q
-  | a :: w => do
-    let (r,chunk) ← t.transition q a
-    return chunk ++ (← transduce t r w)
-
-theorem emits_eval (h : Emits t q w out) : transduce t q w = some out := by
-  induction h with
-  | stop hf => exact hf
-  | take he _ ih => simp [transduce, he, ih]
-
-theorem subsequential_determinism (h : Emits t q w u) (h' : Emits t q w v) : u = v :=
-  Option.some.inj ((emits_eval h).symm.trans (emits_eval h'))
 
 /-! ## Semiring weights
 

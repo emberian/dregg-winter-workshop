@@ -41,10 +41,13 @@
 #![deny(warnings)]
 
 pub mod binext_mul;
+mod bit_stream;
 pub mod blinded_port;
 pub mod channel;
 pub mod circuit;
 pub mod ext5;
+#[cfg(feature = "vulkan")]
+pub mod gpu;
 pub mod intmul;
 pub mod keccak;
 pub mod layout;
@@ -73,12 +76,17 @@ pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
 pub use layout::{Layout, LayoutError, SegId, Segment};
 pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof};
 pub use shout::{ShoutCo, ShoutProof};
-pub use slab_circuit::{LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+pub use slab_circuit::{
+    LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitError, SlabCircuitPlan,
+    SlabCircuitProof, decode_coprocessor_proofs, encode_coprocessor_proofs, prove_slab_circuit,
+    verify_slab_circuit,
+};
 pub use slab::{Bits, Claim, CoProver, CoVerifier, SlabError, SlabOpening, SlabProver, SlabVerifier};
 pub use wiring::{Wiring, WiringError, WiringProof, WordWiring, WordWiringProof};
 pub use word_ops::{
     PackedWordTerm, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, SimdWordAndCo,
-    SimdWordAndProof, WordAndCo, WordAndProof, WordSystem,
+    SimdWordAndProof, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordSystem,
+    WordSystemComposer,
 };
 pub use zk::{
     Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkCosetBaseFoldOpening, ZkOpening,

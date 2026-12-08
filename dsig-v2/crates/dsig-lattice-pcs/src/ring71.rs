@@ -1235,7 +1235,7 @@ pub const JL_LEMMA_ERROR_LOG2: u32 = 128;
 /// Ceiling on the Tier-0 `R_243` Module-SIS rank `kappa_0` covered by the round-0 trace term.
 pub const SLB_KAPPA0_MAX: usize = 32;
 /// Ceiling on the hypercube dimension `bit_vars` covered by the binary-field terms.
-pub const SLB_BIT_VARS_MAX: usize = 24;
+pub const SLB_BIT_VARS_MAX: usize = 26;
 /// Ceiling on `OuterLab` rounds covered by the accounting (every schedule of
 /// `OuterLabPlan::build_for_tier` has at most `4` rounds).
 pub const OUTER_LAB_ROUNDS_MAX: usize = 4;

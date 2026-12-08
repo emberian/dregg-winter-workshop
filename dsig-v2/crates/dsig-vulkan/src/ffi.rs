@@ -51,6 +51,8 @@ const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: u32 = 1_000_225_000;
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: u32 = 1_000_225_001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT: u32 = 1_000_225_002;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: u32 = 1_000_506_000;
@@ -99,7 +101,7 @@ const VK_ACCESS_HOST_READ_BIT: u32 = 8192;
 
 const FEATURE_SHADER_INT64_INDEX: usize = 40;
 const MAX_SETS: u32 = 1024;
-const MAX_BINDINGS: usize = 4;
+const MAX_BINDINGS: usize = 5;
 pub(crate) const PUSH_BYTES: usize = 16;
 
 type VkInstance = *mut c_void;
@@ -230,6 +232,27 @@ struct VkPhysicalDeviceSubgroupSizeControlFeaturesEXT {
     compute_full_subgroups: u32,
 }
 const _: () = assert!(size_of::<VkPhysicalDeviceSubgroupSizeControlFeaturesEXT>() == 24);
+
+#[repr(C)]
+struct VkPhysicalDeviceProperties2 {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    properties: VkPhysicalDeviceProperties,
+}
+const _: () = assert!(size_of::<VkPhysicalDeviceProperties2>() == 840);
+
+#[repr(C)]
+struct VkPhysicalDeviceSubgroupSizeControlProperties {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    min_subgroup_size: u32,
+    max_subgroup_size: u32,
+    max_compute_workgroup_subgroups: u32,
+    required_subgroup_size_stages: u32,
+}
+const _: () = assert!(size_of::<VkPhysicalDeviceSubgroupSizeControlProperties>() == 32);
 
 #[repr(C)]
 struct VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
@@ -684,8 +707,11 @@ pub struct DeviceInfo {
     pub max_compute_shared_memory: u32,
     pub max_storage_buffer_range: u32,
     pub max_work_group_count_x: u32,
+    /// True iff the device supports `VK_EXT_subgroup_size_control` with compute subgroup size 32
+    /// and full subgroups.
+    pub has_subgroup_size_control_32: bool,
     /// True iff the device supports `VK_KHR_cooperative_matrix` `16x16x16` `s8 x s8 -> s32`
-    /// non-saturating subgroup WMMA with `shaderInt8`, `storageBuffer8BitAccess`, and wave32
+    /// non-saturating subgroup WMMA with `shaderInt8`, `storageBuffer8BitAccess`, and size-32
     /// subgroup size control.
     pub has_coopmat_int8: bool,
     pub loader: String,
@@ -697,6 +723,7 @@ pub(crate) struct KernelSpec<'a> {
     pub words: &'a [u32],
     pub bindings: usize,
     pub required_subgroup_size: Option<u32>,
+    pub requires_subgroup_size_32: bool,
     pub requires_coopmat_int8: bool,
 }
 
@@ -906,6 +933,7 @@ impl Engine {
         let f = |n: *const c_char| unsafe { gipa(instance, n) };
         type EnumDevs = unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32;
         type GetProps = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
+        type GetProps2 = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
         type GetFeats = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures);
         type GetFeats2 = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
         type GetCoopProps = unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkCooperativeMatrixPropertiesKHR) -> i32;
@@ -915,6 +943,7 @@ impl Engine {
         type EnumDevExts = unsafe extern "C" fn(VkPhysicalDevice, *const c_char, *mut u32, *mut ExtensionProperties) -> i32;
         let enum_devs: EnumDevs = unsafe { load_fn(f, c"vkEnumeratePhysicalDevices")? };
         let get_props: GetProps = unsafe { load_fn(f, c"vkGetPhysicalDeviceProperties")? };
+        let get_props2: Option<GetProps2> = unsafe { load_fn(f, c"vkGetPhysicalDeviceProperties2").ok() };
         let get_feats: GetFeats = unsafe { load_fn(f, c"vkGetPhysicalDeviceFeatures")? };
         let get_feats2: Option<GetFeats2> = unsafe { load_fn(f, c"vkGetPhysicalDeviceFeatures2").ok() };
         let get_coop_props: Option<GetCoopProps> =
@@ -1003,9 +1032,30 @@ impl Engine {
                     }
                 }
             }
+            let mut has_subgroup_size_control_32 = false;
             let mut has_coopmat_int8 = false;
-            if ext_coopmat && ext_sg_ctrl && props.api_version >= VK_API_VERSION_1_2 {
-                if let (Some(gf2), Some(gcp)) = (get_feats2, get_coop_props) {
+            if ext_sg_ctrl && props.api_version >= VK_API_VERSION_1_2 {
+                if let (Some(gf2), Some(gp2)) = (get_feats2, get_props2) {
+                    let mut sg_p = VkPhysicalDeviceSubgroupSizeControlProperties {
+                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+                        _pad0: 0,
+                        p_next: null_mut(),
+                        min_subgroup_size: 0,
+                        max_subgroup_size: 0,
+                        max_compute_workgroup_subgroups: 0,
+                        required_subgroup_size_stages: 0,
+                    };
+                    let mut p2 = VkPhysicalDeviceProperties2 {
+                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                        _pad0: 0,
+                        p_next: (&mut sg_p as *mut VkPhysicalDeviceSubgroupSizeControlProperties).cast(),
+                        properties: unsafe { MaybeUninit::zeroed().assume_init() },
+                    };
+                    unsafe { gp2(pd, &mut p2) };
+                    let sg32_prop_ok = sg_p.min_subgroup_size <= 32
+                        && sg_p.max_subgroup_size >= 32
+                        && (sg_p.required_subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+
                     let mut cm_f = VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
                         s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
                         _pad0: 0,
@@ -1016,7 +1066,11 @@ impl Engine {
                     let mut sg_f = VkPhysicalDeviceSubgroupSizeControlFeaturesEXT {
                         s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT,
                         _pad0: 0,
-                        p_next: (&mut cm_f as *mut VkPhysicalDeviceCooperativeMatrixFeaturesKHR).cast(),
+                        p_next: if ext_coopmat {
+                            (&mut cm_f as *mut VkPhysicalDeviceCooperativeMatrixFeaturesKHR).cast()
+                        } else {
+                            null_mut()
+                        },
                         subgroup_size_control: 0,
                         compute_full_subgroups: 0,
                     };
@@ -1034,57 +1088,70 @@ impl Engine {
                         _pad1: 0,
                     };
                     unsafe { gf2(pd, &mut f2) };
-                    let feats_ok = cm_f.cooperative_matrix != 0
-                        && sg_f.subgroup_size_control != 0
-                        && sg_f.compute_full_subgroups != 0
-                        && vk12_f.flags[VK12_STORAGE_BUFFER_8BIT] != 0
-                        && vk12_f.flags[VK12_SHADER_INT8] != 0
-                        && vk12_f.flags[VK12_VULKAN_MEMORY_MODEL] != 0
-                        && vk12_f.flags[VK12_VULKAN_MEMORY_MODEL_DEVICE_SCOPE] != 0;
-                    if feats_ok {
-                        let mut cnt = 0u32;
-                        if unsafe { gcp(pd, &mut cnt, null_mut()) } == VK_SUCCESS && cnt > 0 {
-                            let mut props_cm = vec![
-                                VkCooperativeMatrixPropertiesKHR {
-                                    s_type: VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
-                                    _pad0: 0,
-                                    p_next: null_mut(),
-                                    m_size: 0,
-                                    n_size: 0,
-                                    k_size: 0,
-                                    a_type: 0,
-                                    b_type: 0,
-                                    c_type: 0,
-                                    result_type: 0,
-                                    saturating_accumulation: 0,
-                                    scope: 0,
-                                    _pad1: 0,
-                                };
-                                cnt as usize
-                            ];
-                            if unsafe { gcp(pd, &mut cnt, props_cm.as_mut_ptr()) } == VK_SUCCESS {
-                                has_coopmat_int8 = props_cm[..cnt as usize].iter().any(|p| {
-                                    p.m_size == 16
-                                        && p.n_size == 16
-                                        && p.k_size == 16
-                                        && p.a_type == VK_COMPONENT_TYPE_SINT8_KHR
-                                        && p.b_type == VK_COMPONENT_TYPE_SINT8_KHR
-                                        && p.c_type == VK_COMPONENT_TYPE_SINT32_KHR
-                                        && p.result_type == VK_COMPONENT_TYPE_SINT32_KHR
-                                        && p.saturating_accumulation == 0
-                                        && p.scope == VK_SCOPE_SUBGROUP_KHR
-                                });
+                    has_subgroup_size_control_32 =
+                        sg32_prop_ok && sg_f.subgroup_size_control != 0 && sg_f.compute_full_subgroups != 0;
+                    if ext_coopmat && has_subgroup_size_control_32 {
+                        if let Some(gcp) = get_coop_props {
+                            let feats_ok = cm_f.cooperative_matrix != 0
+                                && vk12_f.flags[VK12_STORAGE_BUFFER_8BIT] != 0
+                                && vk12_f.flags[VK12_SHADER_INT8] != 0
+                                && vk12_f.flags[VK12_VULKAN_MEMORY_MODEL] != 0
+                                && vk12_f.flags[VK12_VULKAN_MEMORY_MODEL_DEVICE_SCOPE] != 0;
+                            if feats_ok {
+                                let mut cnt = 0u32;
+                                if unsafe { gcp(pd, &mut cnt, null_mut()) } == VK_SUCCESS && cnt > 0 {
+                                    let mut props_cm = vec![
+                                        VkCooperativeMatrixPropertiesKHR {
+                                            s_type: VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+                                            _pad0: 0,
+                                            p_next: null_mut(),
+                                            m_size: 0,
+                                            n_size: 0,
+                                            k_size: 0,
+                                            a_type: 0,
+                                            b_type: 0,
+                                            c_type: 0,
+                                            result_type: 0,
+                                            saturating_accumulation: 0,
+                                            scope: 0,
+                                            _pad1: 0,
+                                        };
+                                        cnt as usize
+                                    ];
+                                    if unsafe { gcp(pd, &mut cnt, props_cm.as_mut_ptr()) } == VK_SUCCESS {
+                                        has_coopmat_int8 = props_cm[..cnt as usize].iter().any(|p| {
+                                            p.m_size == 16
+                                                && p.n_size == 16
+                                                && p.k_size == 16
+                                                && p.a_type == VK_COMPONENT_TYPE_SINT8_KHR
+                                                && p.b_type == VK_COMPONENT_TYPE_SINT8_KHR
+                                                && p.c_type == VK_COMPONENT_TYPE_SINT32_KHR
+                                                && p.result_type == VK_COMPONENT_TYPE_SINT32_KHR
+                                                && p.saturating_accumulation == 0
+                                                && p.scope == VK_SCOPE_SUBGROUP_KHR
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            seen.push(format!("{name} ({kind}): eligible (coopmat_int8={has_coopmat_int8})"));
+            seen.push(format!("{name} ({kind}): eligible (sg32={has_subgroup_size_control_32}, coopmat_int8={has_coopmat_int8})"));
             if best.as_ref().is_none_or(|b| rank > b.0) {
-                best = Some((rank, pd, props, qfi as u32, qs[qfi].timestamp_valid_bits, portability_subset, has_coopmat_int8, ext_sg_ctrl));
+                best = Some((
+                    rank,
+                    pd,
+                    props,
+                    qfi as u32,
+                    qs[qfi].timestamp_valid_bits,
+                    portability_subset,
+                    has_coopmat_int8,
+                    has_subgroup_size_control_32,
+                ));
             }
         }
-        let Some((_, pd, props, qfi, ts_bits, portability_subset, has_coopmat_int8, _ext_sg_ctrl)) = best else {
+        let Some((_, pd, props, qfi, ts_bits, portability_subset, has_coopmat_int8, has_subgroup_size_control_32)) = best else {
             return Err(VulkanError::NoSuitableDevice(if seen.is_empty() { "no physical devices".into() } else { seen.join("; ") }));
         };
         let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { MaybeUninit::zeroed().assume_init() };
@@ -1115,7 +1182,11 @@ impl Engine {
         let mut sg_enable = VkPhysicalDeviceSubgroupSizeControlFeaturesEXT {
             s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT,
             _pad0: 0,
-            p_next: (&mut cm_enable as *mut VkPhysicalDeviceCooperativeMatrixFeaturesKHR).cast(),
+            p_next: if has_coopmat_int8 {
+                (&mut cm_enable as *mut VkPhysicalDeviceCooperativeMatrixFeaturesKHR).cast()
+            } else {
+                null_mut()
+            },
             subgroup_size_control: 1,
             compute_full_subgroups: 1,
         };
@@ -1132,12 +1203,16 @@ impl Engine {
         vk12_enable.flags[VK12_VULKAN_MEMORY_MODEL_DEVICE_SCOPE] = 1;
         if has_coopmat_int8 {
             enabled_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
+        }
+        if has_subgroup_size_control_32 || has_coopmat_int8 {
             enabled_exts.push(c"VK_EXT_subgroup_size_control".as_ptr());
         }
         let dci = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             p_next: if has_coopmat_int8 {
                 (&vk12_enable as *const VkPhysicalDeviceVulkan12Features).cast()
+            } else if has_subgroup_size_control_32 {
+                (&sg_enable as *const VkPhysicalDeviceSubgroupSizeControlFeaturesEXT).cast()
             } else {
                 null()
             },
@@ -1175,6 +1250,7 @@ impl Engine {
             max_compute_shared_memory: props.max_compute_shared_memory(),
             max_storage_buffer_range: props.max_storage_buffer_range(),
             max_work_group_count_x: props.max_compute_work_group_count_x(),
+            has_subgroup_size_control_32,
             has_coopmat_int8,
             loader,
         };
@@ -1230,7 +1306,9 @@ impl Engine {
         for spec in spirv {
             let bindings = spec.bindings;
             assert!((1..=MAX_BINDINGS).contains(&bindings));
-            if spec.requires_coopmat_int8 && !self.info.has_coopmat_int8 {
+            if (spec.requires_coopmat_int8 && !self.info.has_coopmat_int8)
+                || (spec.requires_subgroup_size_32 && !self.info.has_subgroup_size_control_32)
+            {
                 self.pipelines.push(Pipeline { module: 0, layout: 0, pipeline: 0, bindings });
                 continue;
             }

@@ -220,6 +220,7 @@ fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
         .map(|_| (rng.next_u64() % (2 * BRIDGE_MASK_MAX as u64 + 1)) as i64 - BRIDGE_MASK_MAX)
         .collect();
     let mst = commit_bits_packed_with_mask(&mparams, &words, masks.clone(), [10u8; 32]);
+    let mroot = mst.root().clone();
     let eta = rng.ext5();
     let eta_powers: Vec<Ext5> = core::iter::successors(Some(Ext5::ONE), |p| Some(*p * eta))
         .take(mask_counts)
@@ -230,13 +231,13 @@ fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
         .map(|(&m, &ep)| ep.mul_base(fp_from_signed(m)))
         .sum();
     let mc = BridgeMaskClaim { eta_powers: &eta_powers, mask_eval };
-    let (mv, mproof) = prove_open_linear_with_mask(&mparams, &mst, &weights[..], Some(mc), &mut Transcript::new(b"akita-mask")).unwrap();
-    verify_open_linear_with_mask(&mparams, &mst.root, &weights[..], mv, ColumnKind::Bit, None, Some(mc), &mproof, &mut Transcript::new(b"akita-mask"))
+    let (mv, mproof) = prove_open_linear_with_mask(&mparams, mst, &weights[..], Some(mc), &mut Transcript::new(b"akita-mask")).unwrap();
+    verify_open_linear_with_mask(&mparams, &mroot, &weights[..], mv, ColumnKind::Bit, None, Some(mc), &mproof, &mut Transcript::new(b"akita-mask"))
         .unwrap();
 
     let bad_mc = BridgeMaskClaim { eta_powers: &eta_powers, mask_eval: mask_eval + Ext5::ONE };
     assert!(verify_open_linear_with_mask(
-        &mparams, &mst.root, &weights[..], mv, ColumnKind::Bit, None, Some(bad_mc),
+        &mparams, &mroot, &weights[..], mv, ColumnKind::Bit, None, Some(bad_mc),
         &mproof, &mut Transcript::new(b"akita-mask"),
     ).is_err());
 }
@@ -501,12 +502,12 @@ fn adversarial_completeness_torture() {
                 let mc = BridgeMaskClaim { eta_powers: &eta_powers, mask_eval };
                 let mut tr = Transcript::new(b"torture-mask");
                 tr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
-                let (v, pf) = prove_open_linear_with_mask(&mask_params, &st, &form, Some(mc), &mut tr)?;
+                let (v, pf) = crate::prover::prove_open_linear_with_mask_ref(&mask_params, &st.state, &form, Some(mc), &mut tr)?;
                 let mut vtr = Transcript::new(b"torture-mask");
                 vtr.absorb(b"seed", &(seed_idx as u64).to_le_bytes());
                 verify_open_linear_with_mask(
                     &mask_params,
-                    &st.root,
+                    st.root(),
                     &form,
                     v,
                     ColumnKind::Bit,

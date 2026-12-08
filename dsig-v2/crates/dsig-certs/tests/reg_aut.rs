@@ -4,7 +4,7 @@
 use dsig_certs::reg_aut::*;
 use dsig_field::rng::SplitMix64;
 
-/// `Dsig.Automata.session` from AdvancedZoo (not [`session_protocol`]).
+/// `Dsig.Automata.session` from `Dsig.Automata.SemiringNfa` (not [`session_protocol`]).
 fn lean_session() -> RegAut {
     RegAut {
         registers: 1,

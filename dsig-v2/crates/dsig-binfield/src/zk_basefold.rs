@@ -52,14 +52,15 @@ use std::sync::OnceLock;
 use dsig_field::keccak::pow::{grind_pow, pow_ok};
 use dsig_field::keccak::{
     DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, DOMAIN_NODE, Digest, Digest32, Sponge, State,
-    keccak_p, keccak_p12_batch,
+    hash_nodes32_batch, keccak_p, keccak_p12_batch,
 };
 use dsig_field::merkle::{MerkleTree, root_from_opening};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::ext::{
-    BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt, dot, dot_gf64, pair_products_c02, scale_slice,
+    BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt, coset_fold_ext_slice, dot, dot_gf64, lerp_gf64_ext_slice,
+    pair_products_c02, scale_slice,
 };
 use crate::gf64::{GF2_64, dual_basis, trace_one_elem};
 use crate::pcs::{PhiLut, dual_x_frob_tables, dual_y_frob_tables, proximity_radius};
@@ -76,11 +77,13 @@ pub const TRACE_AUX_WORDS: usize = 320 + 5 + 5;
 pub const SLAB_TRACE_AUX_WORDS: usize = TRACE_AUX_WORDS + 5;
 
 #[inline(never)]
-fn zeroize_slice<T: Copy>(slice: &mut [T], zero: T) {
-    for slot in slice.iter_mut() {
-        // SAFETY: `slot` is a valid, aligned, uniquely borrowed mutable reference.
-        unsafe { core::ptr::write_volatile(slot, zero) };
-    }
+fn zeroize_slice<T: Copy + Send + Sync>(slice: &mut [T], zero: T) {
+    par::for_each_chunk_mut(slice, 1 << 14, |_, chunk| {
+        for slot in chunk.iter_mut() {
+            // SAFETY: `slot` is a valid, aligned, uniquely borrowed mutable reference.
+            unsafe { core::ptr::write_volatile(slot, zero) };
+        }
+    });
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
@@ -1078,7 +1081,7 @@ fn bit_reverse(x: usize, bits: usize) -> usize {
 }
 
 /// Evaluate `2^m` LCH novel-basis coefficients over `GF2_64` on `dom` starting at `start_step`
-/// using the SIMD `additive_fft_chunk` kernel.
+/// using the SIMD `additive_fft_chunk` kernel with L2-cache-fused tiling on the bottom rounds.
 pub fn coset_additive_fft_gf64_at(
     coeffs: &[GF2_64],
     d: usize,
@@ -1090,16 +1093,64 @@ pub fn coset_additive_fft_gf64_at(
     assert!(d >= m);
     let n = 1usize << d;
     let mut cur = vec![GF2_64::ZERO; n];
-    par::for_each_chunk_mut(&mut cur, 1 << 14, |off, chunk| {
-        for (k, slot) in chunk.iter_mut().enumerate() {
-            *slot = coeffs[bit_reverse((off + k) >> (d - m), m)];
-        }
-    });
     if m == 0 {
+        let c0 = coeffs[0];
+        par::for_each_chunk_mut(&mut cur, 1 << 14, |_, chunk| chunk.fill(c0));
+        return cur;
+    }
+
+    // Fuse the initial bit-reverse scatter and every bottom round whose butterfly block fits inside
+    // an L2-resident tile (`block = 2^(d - s) <= tile_len`), eliminating DRAM ping-pong passes.
+    let tile_bits = if d >= 18 { 13 } else { 12 }.min(d);
+    let tile_len = 1usize << tile_bits;
+    let s_tile_end = d - tile_bits; // fused rounds: `s` in `(s_tile_end..m).rev()`
+    let num_fused = m.saturating_sub(s_tile_end);
+
+    if num_fused > 0 {
+        let luts: Vec<[[GF2_64; 256]; 4]> = (s_tile_end..m).map(|s| dom.byte_luts(start_step + s)).collect();
+        let shift = d - m;
+        let start_in_out = num_fused.is_multiple_of(2);
+        par::for_each_aligned_chunk_mut(&mut cur, tile_len, 1, |chunk_off, chunk| {
+            let mut scratch = vec![GF2_64::ZERO; tile_len];
+            for (t_idx, out_tile) in chunk.chunks_exact_mut(tile_len).enumerate() {
+                let tile_off = chunk_off + t_idx * tile_len;
+                // Choose starting buffer so the final fused round writes directly into `out_tile`.
+                let init_dst = if start_in_out { &mut *out_tile } else { &mut scratch[..] };
+                for (k, slot) in init_dst.iter_mut().enumerate() {
+                    *slot = coeffs[bit_reverse((tile_off + k) >> shift, m)];
+                }
+                let mut in_out = start_in_out;
+                for step_idx in (0..num_fused).rev() {
+                    let s = s_tile_end + step_idx;
+                    let half_bits = d - s - 1;
+                    let half = 1usize << half_bits;
+                    let half_mask = half - 1;
+                    let block = half << 1;
+                    let lut = &luts[step_idx];
+                    if in_out {
+                        crate::clmul::additive_fft_chunk(out_tile, &mut scratch, 0, half_bits, half, half_mask, block, lut);
+                    } else {
+                        crate::clmul::additive_fft_chunk(&scratch, out_tile, 0, half_bits, half, half_mask, block, lut);
+                    }
+                    in_out = !in_out;
+                }
+                debug_assert!(in_out);
+            }
+        });
+    } else {
+        par::for_each_chunk_mut(&mut cur, 1 << 14, |off, chunk| {
+            for (k, slot) in chunk.iter_mut().enumerate() {
+                *slot = coeffs[bit_reverse((off + k) >> (d - m), m)];
+            }
+        });
+    }
+
+    let top_rounds = s_tile_end.min(m);
+    if top_rounds == 0 {
         return cur;
     }
     let mut next = vec![GF2_64::ZERO; n];
-    for s in (0..m).rev() {
+    for s in (0..top_rounds).rev() {
         let half_bits = d - s - 1;
         let half = 1usize << half_bits;
         let half_mask = half - 1;
@@ -1130,33 +1181,45 @@ pub fn coset_additive_fft_ext(
     start_step: usize,
 ) -> Vec<BinExt> {
     let n = 1usize << d;
-    let limb_codes: Vec<Vec<GF2_64>> = par::map_range(5, 1, |limb| {
-        let limb_in: Vec<GF2_64> = coeffs.iter().map(|c| c.0[limb]).collect();
-        coset_additive_fft_gf64_at(&limb_in, d, dom, start_step)
-    });
-    par::map_range(n, 1 << 13, |j| {
-        BinExt([
-            limb_codes[0][j],
-            limb_codes[1][j],
-            limb_codes[2][j],
-            limb_codes[3][j],
-            limb_codes[4][j],
-        ])
-    })
+    // One limb at a time, written straight into the output: the transient is one limb's
+    // ping-pong buffers, not five limb codes beside the output.
+    let mut out = vec![BinExt::ZERO; n];
+    for limb in 0..5 {
+        let code = coset_limb_code(coeffs, limb, d, dom, start_step);
+        par::for_each_chunk_mut(&mut out, 1 << 13, |off, part| {
+            for (slot, &x) in part.iter_mut().zip(&code[off..]) {
+                slot.0[limb] = x;
+            }
+        });
+    }
+    out
+}
+
+/// Limb `limb` of `Enc(v)` for a message `v` in hypercube form: the Möbius transform and the
+/// encoding both act limb by limb, so this is the encoding of the limb's coefficients.
+fn coset_limb_code_of_message(v: &[BinExt], limb: usize, d: usize, dom: &CosetDomain) -> Vec<GF2_64> {
+    let mut c: Vec<GF2_64> = v.iter().map(|x| x.0[limb]).collect();
+    mobius_gf64(&mut c);
+    let code = coset_additive_fft_gf64_at(&c, d, dom, 0);
+    zeroize_slice(&mut c, GF2_64::ZERO);
+    code
+}
+
+/// Limb `limb` of [`coset_additive_fft_ext`] (the encoding is `GF2_64`-linear, so it acts limb
+/// by limb).
+fn coset_limb_code(coeffs: &[BinExt], limb: usize, d: usize, dom: &CosetDomain, start_step: usize) -> Vec<GF2_64> {
+    let limb_in: Vec<GF2_64> = coeffs.iter().map(|c| c.0[limb]).collect();
+    coset_additive_fft_gf64_at(&limb_in, d, dom, start_step)
 }
 
 /// Fold a `BinExt` coset codeword by one BaseFold round at `step` with challenge `r`.
 fn coset_fold_code_ext(code: &[BinExt], step: usize, r: BinExt, dom: &CosetDomain) -> Vec<BinExt> {
     let lut = dom.byte_luts(step);
-    par::map_range(code.len() / 2, 1 << 12, |j| {
-        let (lo, hi) = (code[2 * j], code[2 * j + 1]);
-        let jb = (j as u32).to_le_bytes();
-        let tw = lut[0][jb[0] as usize]
-            ^ lut[1][jb[1] as usize]
-            ^ lut[2][jb[2] as usize]
-            ^ lut[3][jb[3] as usize];
-        lo ^ ((BinExt::from_gf64(tw) ^ r) * (lo ^ hi))
-    })
+    let mut out = vec![BinExt::ZERO; code.len() / 2];
+    par::for_each_chunk_mut(&mut out, 1 << 12, |off, chunk| {
+        coset_fold_ext_slice(&code[2 * off..2 * (off + chunk.len())], r, &lut, off, chunk);
+    });
+    out
 }
 
 /// Fold one opened `BinExt` fiber of width `2^k` at fiber index `q` starting from `step0`.
@@ -1293,37 +1356,15 @@ fn hash_node32(left: &Digest32, right: &Digest32) -> Digest32 {
     out
 }
 
-fn hash_nodes32_batch(children: &[Digest32], parents: &mut [Digest32]) {
-    const CHUNK: usize = 16;
-    let mut states = [[0u64; 25]; CHUNK];
-    let mut i = 0usize;
-    while i < parents.len() {
-        let take = CHUNK.min(parents.len() - i);
-        for k in 0..take {
-            states[k] = hash_node32_state(&children[2 * (i + k)], &children[2 * (i + k) + 1]);
-        }
-        keccak_p12_batch(&mut states[..take]);
-        for k in 0..take {
-            for lane in 0..4 {
-                parents[i + k][8 * lane..8 * lane + 8]
-                    .copy_from_slice(&states[k][lane].to_le_bytes());
-            }
-        }
-        i += take;
-    }
-}
-
 struct MerkleTree32 {
     nodes: Vec<Digest32>,
     leaves: usize,
 }
 
 impl MerkleTree32 {
-    fn from_leaves(leaves: Vec<Digest32>) -> Self {
-        let count = leaves.len();
-        assert!(count.is_power_of_two() && count >= 1);
-        let mut nodes = vec![[0u8; DIGEST32_BYTES]; 2 * count];
-        nodes[count..].copy_from_slice(&leaves);
+    fn from_heap_nodes(mut nodes: Vec<Digest32>) -> Self {
+        assert!(nodes.len() >= 2 && nodes.len().is_power_of_two());
+        let count = nodes.len() / 2;
         let mut width = count;
         while width > 1 {
             let half = width / 2;
@@ -1336,6 +1377,14 @@ impl MerkleTree32 {
             width = half;
         }
         Self { nodes, leaves: count }
+    }
+
+    fn from_leaves(leaves: Vec<Digest32>) -> Self {
+        let count = leaves.len();
+        assert!(count.is_power_of_two() && count >= 1);
+        let mut nodes = vec![[0u8; DIGEST32_BYTES]; 2 * count];
+        nodes[count..].copy_from_slice(&leaves);
+        Self::from_heap_nodes(nodes)
     }
 
     #[inline]
@@ -1410,6 +1459,107 @@ fn root_from_opening32(
     sib.next().is_none().then_some(level[0].1)
 }
 
+#[inline]
+fn hash_stage0_chunk_states(
+    code_m: &[GF2_64],
+    code_omega: &[BinExt],
+    salts: &[u8],
+    w0: usize,
+    salt_len: usize,
+    states: &mut [State],
+) {
+    const RATE_LANES: usize = 17;
+    let take = states.len();
+    debug_assert!(salt_len.is_multiple_of(8));
+    let salt_words = salt_len / 8;
+    for st in states.iter_mut() {
+        *st = [0u64; 25];
+    }
+    let mut pos = 0usize;
+    for u in 0..w0 {
+        for k in 0..take {
+            states[k][pos] ^= code_m[k * w0 + u].0;
+        }
+        pos += 1;
+        if pos == RATE_LANES {
+            keccak_p12_batch(states);
+            pos = 0;
+        }
+    }
+    for u in 0..w0 {
+        for limb in 0..5 {
+            for k in 0..take {
+                states[k][pos] ^= code_omega[k * w0 + u].0[limb].0;
+            }
+            pos += 1;
+            if pos == RATE_LANES {
+                keccak_p12_batch(states);
+                pos = 0;
+            }
+        }
+    }
+    for s_idx in 0..salt_words {
+        for k in 0..take {
+            let off = k * salt_len + 8 * s_idx;
+            states[k][pos] ^= u64::from_le_bytes(salts[off..off + 8].try_into().unwrap());
+        }
+        pos += 1;
+        if pos == RATE_LANES {
+            keccak_p12_batch(states);
+            pos = 0;
+        }
+    }
+    for st in states.iter_mut() {
+        st[pos] ^= DOMAIN_LEAF as u64;
+        st[RATE_LANES - 1] ^= 0x8000_0000_0000_0000;
+    }
+    keccak_p12_batch(states);
+}
+
+#[inline]
+fn hash_inner_chunk_states(code: &[BinExt], width: usize, states: &mut [State]) {
+    const RATE_LANES: usize = 17;
+    let take = states.len();
+    for st in states.iter_mut() {
+        *st = [0u64; 25];
+    }
+    let mut pos = 0usize;
+    for u in 0..width {
+        for limb in 0..5 {
+            for k in 0..take {
+                states[k][pos] ^= code[k * width + u].0[limb].0;
+            }
+            pos += 1;
+            if pos == RATE_LANES {
+                keccak_p12_batch(states);
+                pos = 0;
+            }
+        }
+    }
+    for st in states.iter_mut() {
+        st[pos] ^= DOMAIN_LEAF as u64;
+        st[RATE_LANES - 1] ^= 0x8000_0000_0000_0000;
+    }
+    keccak_p12_batch(states);
+}
+
+#[inline(always)]
+fn store_state_d32(s: &State, out: &mut Digest32) {
+    for i in 0..4 {
+        out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
+    }
+}
+
+#[inline(always)]
+fn store_state_d50(s: &State, out: &mut Digest) {
+    for i in 0..6 {
+        out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
+    }
+    let tail = s[6].to_le_bytes();
+    out[48] = tail[0];
+    out[49] = tail[1];
+}
+
 enum ZkMerkleTree {
     M32(MerkleTree32),
     M50(MerkleTree),
@@ -1431,6 +1581,124 @@ impl ZkMerkleTree {
                     ZkDigest::D32(_) => unreachable!(),
                 });
                 Self::M50(MerkleTree::new(digests))
+            }
+        }
+    }
+
+    /// Hash stage-0 interleaved `(code_m, code_omega, salts)` fibers 8-wide via SIMD
+    /// `keccak_p12_batch` directly into the Merkle heap buffer.
+    fn from_stage0_leaves(
+        profile: BinZkProfile,
+        code_m: &[GF2_64],
+        code_omega: &[BinExt],
+        salts: &[u8],
+        w0: usize,
+        salt_len: usize,
+    ) -> Self {
+        const BATCH: usize = 8;
+        let count = code_m.len() / w0;
+        assert!(count.is_power_of_two() && count >= 1);
+        debug_assert_eq!(code_omega.len(), count * w0);
+        debug_assert_eq!(salts.len(), count * salt_len);
+        match profile {
+            BinZkProfile::Everyday80 => {
+                let mut nodes = vec![[0u8; DIGEST32_BYTES]; 2 * count];
+                par::for_each_chunk_mut(&mut nodes[count..], 256, |off, chunk| {
+                    let mut states = [[0u64; 25]; BATCH];
+                    let mut i = 0usize;
+                    while i < chunk.len() {
+                        let take = BATCH.min(chunk.len() - i);
+                        let base = off + i;
+                        hash_stage0_chunk_states(
+                            &code_m[base * w0..(base + take) * w0],
+                            &code_omega[base * w0..(base + take) * w0],
+                            &salts[base * salt_len..(base + take) * salt_len],
+                            w0,
+                            salt_len,
+                            &mut states[..take],
+                        );
+                        for k in 0..take {
+                            store_state_d32(&states[k], &mut chunk[i + k]);
+                        }
+                        i += take;
+                    }
+                });
+                Self::M32(MerkleTree32::from_heap_nodes(nodes))
+            }
+            BinZkProfile::Standard128 => {
+                let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * count];
+                par::for_each_chunk_mut(&mut nodes[count..], 256, |off, chunk| {
+                    let mut states = [[0u64; 25]; BATCH];
+                    let mut i = 0usize;
+                    while i < chunk.len() {
+                        let take = BATCH.min(chunk.len() - i);
+                        let base = off + i;
+                        hash_stage0_chunk_states(
+                            &code_m[base * w0..(base + take) * w0],
+                            &code_omega[base * w0..(base + take) * w0],
+                            &salts[base * salt_len..(base + take) * salt_len],
+                            w0,
+                            salt_len,
+                            &mut states[..take],
+                        );
+                        for k in 0..take {
+                            store_state_d50(&states[k], &mut chunk[i + k]);
+                        }
+                        i += take;
+                    }
+                });
+                Self::M50(MerkleTree::from_heap_nodes(nodes))
+            }
+        }
+    }
+
+    /// Hash inner-stage `BinExt` fibers 8-wide via SIMD `keccak_p12_batch` directly into the heap buffer.
+    fn from_inner_leaves(profile: BinZkProfile, code: &[BinExt], width: usize) -> Self {
+        const BATCH: usize = 8;
+        let count = code.len() / width;
+        assert!(count.is_power_of_two() && count >= 1);
+        match profile {
+            BinZkProfile::Everyday80 => {
+                let mut nodes = vec![[0u8; DIGEST32_BYTES]; 2 * count];
+                par::for_each_chunk_mut(&mut nodes[count..], 256, |off, chunk| {
+                    let mut states = [[0u64; 25]; BATCH];
+                    let mut i = 0usize;
+                    while i < chunk.len() {
+                        let take = BATCH.min(chunk.len() - i);
+                        let base = off + i;
+                        hash_inner_chunk_states(
+                            &code[base * width..(base + take) * width],
+                            width,
+                            &mut states[..take],
+                        );
+                        for k in 0..take {
+                            store_state_d32(&states[k], &mut chunk[i + k]);
+                        }
+                        i += take;
+                    }
+                });
+                Self::M32(MerkleTree32::from_heap_nodes(nodes))
+            }
+            BinZkProfile::Standard128 => {
+                let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * count];
+                par::for_each_chunk_mut(&mut nodes[count..], 256, |off, chunk| {
+                    let mut states = [[0u64; 25]; BATCH];
+                    let mut i = 0usize;
+                    while i < chunk.len() {
+                        let take = BATCH.min(chunk.len() - i);
+                        let base = off + i;
+                        hash_inner_chunk_states(
+                            &code[base * width..(base + take) * width],
+                            width,
+                            &mut states[..take],
+                        );
+                        for k in 0..take {
+                            store_state_d50(&states[k], &mut chunk[i + k]);
+                        }
+                        i += take;
+                    }
+                });
+                Self::M50(MerkleTree::from_heap_nodes(nodes))
             }
         }
     }
@@ -1688,15 +1956,21 @@ fn build_psi_images(eq_lo_scaled: &[BinExt], gamma_scaled: &[BinExt; 320]) -> [B
                 return acc;
             }
             let au = alpha[u];
+            let mut inputs = [BinExt::ZERO; 320];
             let mut base_y = eu;
             for d in 0..5 {
                 let mut cur = base_y;
                 let off = 64 * d;
                 for b in 0..64 {
-                    acc[off + b] ^= phi_gamma.apply(cur).mul_gf64(au);
+                    inputs[off + b] = cur;
                     cur = cur.mul_x();
                 }
                 base_y = base_y.mul_y();
+            }
+            let mut mapped = [BinExt::ZERO; 320];
+            phi_gamma.apply_xor_slice(&inputs, &mut mapped);
+            for m in 0..320 {
+                acc[m] ^= mapped[m].mul_gf64(au);
             }
             acc
         },
@@ -1709,11 +1983,32 @@ fn build_psi_images(eq_lo_scaled: &[BinExt], gamma_scaled: &[BinExt; 320]) -> [B
     )
 }
 
+/// Branchless constant-time in-place 64x64 bit-matrix transpose:
+/// output `a[b]` has bit `v` equal to input bit `b` of `a[v]`.
+#[inline]
+fn transpose_64x64_bits(a: &mut [u64; 64]) {
+    let mut m: u64 = 0x0000_0000_FFFF_FFFF;
+    let mut j: usize = 32;
+    while j != 0 {
+        let mut k = 0usize;
+        while k < 64 {
+            for i in k..k + j {
+                let t = ((a[i] >> j) ^ a[i + j]) & m;
+                a[i + j] ^= t;
+                a[i] ^= t << j;
+            }
+            k += j << 1;
+        }
+        j >>= 1;
+        m ^= m << j;
+    }
+}
+
 /// Constant-time trace-sum accumulation
 /// `S[k] ^= sum_{u=0..63} alpha[u] * sum_{v=0..63} bit_k(eq_lo_scaled[u] * lanes[v]) * X^v`.
 ///
-/// Runs branchlessly over fixed 64-lane / 5-limb / 64-bit / 320-column bounds using bitwise
-/// masks (`0u64.wrapping_sub(bit)`), with zero secret-dependent branches or table lookups.
+/// Runs branchlessly over fixed 64-entry / 5-limb / 64-bit / 320-column bounds using
+/// vectorized multiplication and constant-time SWAR 64x64 bit-matrix transposition.
 fn accumulate_trace_sums(
     dst: &mut [GF2_64; 320],
     eq_lo_scaled: &[BinExt],
@@ -1731,21 +2026,15 @@ fn accumulate_trace_sums(
                 return acc;
             }
             let au = alpha[u];
-            let mut col_words = [0u64; 320];
-            for (v, &lv) in lane_vals.iter().enumerate() {
-                let prod = eu * lv;
-                let v_bit = 1u64 << v;
-                for limb in 0..5 {
-                    let bits = prod.0[limb].0;
-                    let base = 64 * limb;
-                    for b in 0..64 {
-                        let mask = 0u64.wrapping_sub((bits >> b) & 1);
-                        col_words[base + b] |= v_bit & mask;
-                    }
+            let mut prods = [BinExt::ZERO; 64];
+            scale_slice(eu, lane_vals, &mut prods);
+            for limb in 0..5 {
+                let mut mat: [u64; 64] = core::array::from_fn(|v| prods[v].0[limb].0);
+                transpose_64x64_bits(&mut mat);
+                let base = 64 * limb;
+                for b in 0..64 {
+                    acc[base + b] ^= au * GF2_64(mat[b]);
                 }
-            }
-            for k in 0..320 {
-                acc[k] ^= au * GF2_64(col_words[k]);
             }
             acc
         },
@@ -1827,14 +2116,14 @@ fn build_dense_weight_and_target(
             let lo_tab = eq_hi.lo_table();
             let data_dst = &mut w_total[..data_len];
             par::for_each_aligned_chunk_mut(data_dst, lo_len, 4, |start, chunk| {
+                let mut scaled = vec![BinExt::ZERO; lo_len];
                 for (sub_idx, sub) in chunk.chunks_exact_mut(lo_len).enumerate() {
                     let blk_s = eq_hi.block_scale((start >> lo_vars) + sub_idx);
                     if blk_s == BinExt::ZERO {
                         continue;
                     }
-                    for (slot, &e_lo) in sub.iter_mut().zip(lo_tab) {
-                        *slot ^= psi.apply(blk_s * e_lo);
-                    }
+                    scale_slice(blk_s, lo_tab, &mut scaled);
+                    psi.apply_xor_slice(&scaled, sub);
                 }
             });
         }
@@ -2002,7 +2291,6 @@ pub struct ZkBaseFoldTraceState {
     p_m: Vec<GF2_64>,
     omega: Vec<BinExt>,
     code_m: Vec<GF2_64>,
-    code_omega: Vec<BinExt>,
     salts: Vec<u8>,
     tree0: ZkMerkleTree,
 }
@@ -2034,7 +2322,6 @@ impl ZkBaseFoldTraceState {
         zeroize_slice(&mut self.p_m, GF2_64::ZERO);
         zeroize_slice(&mut self.omega, BinExt::ZERO);
         zeroize_slice(&mut self.code_m, GF2_64::ZERO);
-        zeroize_slice(&mut self.code_omega, BinExt::ZERO);
         zeroize_slice(&mut self.salts, 0u8);
     }
 }
@@ -2270,6 +2557,19 @@ fn next_ext(rng: &mut XofRng) -> BinExt {
     BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
 }
 
+/// Sample `n` uniform `BinExt` elements bit-identically to `(0..n).map(|_| next_ext(rng))`
+/// using parallelized counter-mode `XofRng::fill`.
+fn sample_exts_bulk(n: usize, rng: &mut XofRng) -> Vec<BinExt> {
+    let mut raw = vec![0u8; n * BIN_EXT_BYTES];
+    rng.fill(&mut raw);
+    let out = par::map_range(n, 1 << 12, |i| {
+        let base = i * BIN_EXT_BYTES;
+        BinExt::from_bytes(raw[base..base + BIN_EXT_BYTES].try_into().unwrap())
+    });
+    zeroize_slice(&mut raw, 0u8);
+    out
+}
+
 /// Sample a uniform element of `ker(Tr_{GF(2^64)/GF(2)})` via branchless exact 2-to-1 projection.
 #[inline]
 fn sample_trace_zero(rng: &mut XofRng) -> GF2_64 {
@@ -2350,7 +2650,7 @@ pub fn commit_zk_basefold(
         *slot = GF2_64(rng.next_u64());
     }
 
-    let omega: Vec<BinExt> = (0..n_words).map(|_| next_ext(rng)).collect();
+    let omega = sample_exts_bulk(n_words, rng);
 
     let mut coeffs_m = p_m.clone();
     mobius_gf64(&mut coeffs_m);
@@ -2367,19 +2667,10 @@ pub fn commit_zk_basefold(
     let num_fibers = code_m.len() / w0;
     let salt_len = params.salt_bytes;
     let mut salts = vec![0u8; num_fibers * salt_len];
-    for chunk in salts.chunks_exact_mut(8) {
-        chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
-    }
+    rng.fill(&mut salts);
 
     let profile = params.profile;
-    let tree0 = ZkMerkleTree::from_leaves(profile, num_fibers, |j| {
-        hash_stage0_leaf(
-            profile,
-            &code_m[j * w0..(j + 1) * w0],
-            &code_omega[j * w0..(j + 1) * w0],
-            &salts[j * salt_len..(j + 1) * salt_len],
-        )
-    });
+    let tree0 = ZkMerkleTree::from_stage0_leaves(profile, &code_m, &code_omega, &salts, w0, salt_len);
     let commitment = ZkBaseFoldCommitment { profile, root: tree0.root() };
     Ok((
         commitment,
@@ -2449,13 +2740,21 @@ impl FoldDriver<'_> {
     }
 }
 
+/// The stage-0 codeword `Enc(P^gamma)` handed to [`run_basefold_fold_and_inner`]: materialized,
+/// or as its first fold computed on demand from the challenge (never held whole).
+enum Stage0Code<'a> {
+    Dense(Vec<BinExt>),
+    /// The first fold from the folded message `fold(P^gamma, r)`.
+    Lazy(&'a dyn Fn(&[BinExt]) -> Vec<BinExt>),
+}
+
 /// Run the lockstep Disjoint-Coset BaseFold folding phase on `(p_gamma, w_hyp, code_gamma)` and
 /// build the inner openings with known-slot elision.
 fn run_basefold_fold_and_inner(
     core: BaseFoldCore<'_>,
     mut p_gamma: Vec<BinExt>,
     mut w_hyp: Vec<BinExt>,
-    mut code: Vec<BinExt>,
+    code0: Stage0Code<'_>,
     dom: &CosetDomain,
     driver: &mut FoldDriver<'_>,
 ) -> (
@@ -2471,6 +2770,13 @@ fn run_basefold_fold_and_inner(
     let mut fold_sumcheck = Vec::with_capacity(total_folds);
     let mut inner_roots = Vec::with_capacity(n_stages - 1);
     let mut inner_trees: Vec<(Vec<BinExt>, ZkMerkleTree, usize)> = Vec::with_capacity(n_stages - 1);
+    let (mut code, mut first_fold) = match code0 {
+        Stage0Code::Dense(code) => (code, None),
+        Stage0Code::Lazy(f) => {
+            assert!(core.fold_schedule[0] >= 1, "a lazy stage-0 codeword is folded before any inner tree");
+            (Vec::new(), Some(f))
+        }
+    };
 
     const SC_PAIRS: usize = 1 << 11;
     let mut step = 0usize;
@@ -2493,17 +2799,17 @@ fn run_basefold_fold_and_inner(
             fold_sumcheck.push(msg);
             p_gamma = fold(&p_gamma, r);
             w_hyp = fold(&w_hyp, r);
-            code = coset_fold_code_ext(&code, step, r, dom);
+            code = match first_fold.take() {
+                Some(f) => f(&p_gamma),
+                None => coset_fold_code_ext(&code, step, r, dom),
+            };
             step += 1;
         }
         if stage_idx + 1 < n_stages {
             let next_fold = core.fold_schedule[stage_idx + 1];
             let width = 1usize << next_fold;
-            let n_fib = code.len() / width;
             let profile = core.profile;
-            let tree = ZkMerkleTree::from_leaves(profile, n_fib, |j| {
-                hash_inner_leaf(profile, &code[j * width..(j + 1) * width])
-            });
+            let tree = ZkMerkleTree::from_inner_leaves(profile, &code, width);
             let root = tree.root();
             driver.on_inner_root(&root);
             inner_roots.push(root);
@@ -2603,17 +2909,31 @@ pub fn open_zk_basefold(
     let gamma = sample_nonzero_ext(t);
     let one_plus_gamma = BinExt::ONE ^ gamma;
 
-    let p_gamma: Vec<BinExt> = par::map_range(state.p_m.len(), 1 << 12, |i| {
-        one_plus_gamma.mul_gf64(state.p_m[i]) ^ (gamma * state.omega[i])
+    let mut p_gamma = vec![BinExt::ZERO; state.p_m.len()];
+    par::for_each_chunk_mut(&mut p_gamma, 1 << 12, |off, chunk| {
+        lerp_gf64_ext_slice(
+            one_plus_gamma,
+            &state.p_m[off..off + chunk.len()],
+            gamma,
+            &state.omega[off..off + chunk.len()],
+            chunk,
+        );
     });
-    let code_gamma: Vec<BinExt> = par::map_range(state.code_m.len(), 1 << 12, |i| {
-        one_plus_gamma.mul_gf64(state.code_m[i]) ^ (gamma * state.code_omega[i])
+    let mut code_gamma = vec![BinExt::ZERO; state.code_m.len()];
+    par::for_each_chunk_mut(&mut code_gamma, 1 << 12, |off, chunk| {
+        lerp_gf64_ext_slice(
+            one_plus_gamma,
+            &state.code_m[off..off + chunk.len()],
+            gamma,
+            &state.code_omega[off..off + chunk.len()],
+            chunk,
+        );
     });
 
     let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
     let mut driver = FoldDriver::Transcript(t);
     let (fold_sumcheck, inner_roots, final_coeffs, pow_nonce, queries, inner) =
-        run_basefold_fold_and_inner(params.core(), p_gamma, w_hyp, code_gamma, &dom, &mut driver);
+        run_basefold_fold_and_inner(params.core(), p_gamma, w_hyp, Stage0Code::Dense(code_gamma), &dom, &mut driver);
 
     let w0 = 1usize << params.fold_schedule[0];
     let salt_len = params.salt_bytes;
@@ -3004,14 +3324,14 @@ fn build_dense_trace_weight_and_target(
             let lo_tab = eq_hi.lo_table();
             let data_dst = &mut w_total[..data_len];
             par::for_each_aligned_chunk_mut(data_dst, lo_len, 4, |start, chunk| {
+                let mut scaled = vec![BinExt::ZERO; lo_len];
                 for (sub_idx, sub) in chunk.chunks_exact_mut(lo_len).enumerate() {
                     let blk_s = eq_hi.block_scale((start >> lo_vars) + sub_idx);
                     if blk_s == BinExt::ZERO {
                         continue;
                     }
-                    for (slot, &e_lo) in sub.iter_mut().zip(lo_tab) {
-                        *slot ^= psi_data.apply(blk_s * e_lo);
-                    }
+                    scale_slice(blk_s, lo_tab, &mut scaled);
+                    psi_data.apply_xor_slice(&scaled, sub);
                 }
             });
         }
@@ -3247,37 +3567,38 @@ pub fn commit_zk_basefold_trace(
         *slot = GF2_64(rng.next_u64());
     }
 
-    let omega: Vec<BinExt> = (0..n_words).map(|_| next_ext(rng)).collect();
+    let omega = sample_exts_bulk(n_words, rng);
 
+    // `Enc(omega)` limb by limb, then `Enc(P_M)`, so no two encodings' work buffers coexist.
+    let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
+    let mut code_omega = vec![BinExt::ZERO; 1 << params.d0()];
+    for limb in 0..5 {
+        let mut c = coset_limb_code_of_message(&omega, limb, params.d0(), &dom);
+        par::for_each_chunk_mut(&mut code_omega, 1 << 13, |off, part| {
+            for (slot, &x) in part.iter_mut().zip(&c[off..]) {
+                slot.0[limb] = x;
+            }
+        });
+        zeroize_slice(&mut c, GF2_64::ZERO);
+    }
     let mut coeffs_m = p_m.clone();
     mobius_gf64(&mut coeffs_m);
-    let mut coeffs_omega = omega.clone();
-    xor_transform_ext(&mut coeffs_omega);
-
-    let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
     let code_m = coset_additive_fft_gf64(&coeffs_m, params.d0(), &dom);
-    let code_omega = coset_additive_fft_ext(&coeffs_omega, params.d0(), &dom, 0);
     zeroize_slice(&mut coeffs_m, GF2_64::ZERO);
-    zeroize_slice(&mut coeffs_omega, BinExt::ZERO);
+    drop(coeffs_m);
 
     let w0 = 1usize << params.fold_schedule[0];
     let num_fibers = code_m.len() / w0;
     let salt_len = params.salt_bytes;
     let mut salts = vec![0u8; num_fibers * salt_len];
-    for chunk in salts.chunks_exact_mut(8) {
-        chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
-    }
+    rng.fill(&mut salts);
 
     let profile = params.profile;
-    let tree0 = ZkMerkleTree::from_leaves(profile, num_fibers, |j| {
-        hash_stage0_leaf(
-            profile,
-            &code_m[j * w0..(j + 1) * w0],
-            &code_omega[j * w0..(j + 1) * w0],
-            &salts[j * salt_len..(j + 1) * salt_len],
-        )
-    });
+    let tree0 = ZkMerkleTree::from_stage0_leaves(profile, &code_m, &code_omega, &salts, w0, salt_len);
     let commitment = ZkBaseFoldCommitment { profile, root: tree0.root() };
+    // `Enc(omega)` is a function of `omega`; the opening re-encodes the parts it needs.
+    zeroize_slice(&mut code_omega, BinExt::ZERO);
+    drop(code_omega);
     Ok((
         commitment,
         ZkBaseFoldTraceState {
@@ -3291,7 +3612,6 @@ pub fn commit_zk_basefold_trace(
             p_m,
             omega,
             code_m,
-            code_omega,
             salts,
             tree0,
         },
@@ -3375,27 +3695,48 @@ pub fn open_zk_basefold_trace(
     let gamma = sample_nonzero_ext(t);
     let one_plus_gamma = BinExt::ONE ^ gamma;
 
-    let p_gamma: Vec<BinExt> = par::map_range(state.p_m.len(), 1 << 12, |i| {
-        one_plus_gamma.mul_gf64(state.p_m[i]) ^ (gamma * state.omega[i])
-    });
-    let code_gamma: Vec<BinExt> = par::map_range(state.code_m.len(), 1 << 12, |i| {
-        one_plus_gamma.mul_gf64(state.code_m[i]) ^ (gamma * state.code_omega[i])
+    let mut p_gamma = vec![BinExt::ZERO; state.p_m.len()];
+    par::for_each_chunk_mut(&mut p_gamma, 1 << 12, |off, chunk| {
+        lerp_gf64_ext_slice(
+            one_plus_gamma,
+            &state.p_m[off..off + chunk.len()],
+            gamma,
+            &state.omega[off..off + chunk.len()],
+            chunk,
+        );
     });
 
+    // `Enc(P^gamma)` is never held whole: folding a codeword at `r` is encoding the folded message
+    // on the next domain, so the first fold is `Enc_1(fold(P^gamma, r))`, half a re-encoding.
     let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
+    let first_fold = |p_folded: &[BinExt]| -> Vec<BinExt> {
+        let mut coeffs = p_folded.to_vec();
+        xor_transform_ext(&mut coeffs);
+        let code = coset_additive_fft_ext(&coeffs, params.d0() - 1, &dom, 1);
+        zeroize_slice(&mut coeffs, BinExt::ZERO);
+        code
+    };
     let mut driver = FoldDriver::Transcript(t);
     let (fold_sumcheck, inner_roots, final_coeffs, pow_nonce, queries, inner) =
-        run_basefold_fold_and_inner(params.core(), p_gamma, w_hyp, code_gamma, &dom, &mut driver);
+        run_basefold_fold_and_inner(params.core(), p_gamma, w_hyp, Stage0Code::Lazy(&first_fold), &dom, &mut driver);
 
     let w0 = 1usize << params.fold_schedule[0];
     let salt_len = params.salt_bytes;
     let mut fibers_m = Vec::with_capacity(queries.len() * w0);
-    let mut fibers_omega = Vec::with_capacity(queries.len() * w0);
     let mut opened_salts = Vec::with_capacity(queries.len() * salt_len);
     for &q in &queries {
         fibers_m.extend_from_slice(&state.code_m[q * w0..(q + 1) * w0]);
-        fibers_omega.extend_from_slice(&state.code_omega[q * w0..(q + 1) * w0]);
         opened_salts.extend_from_slice(&state.salts[q * salt_len..(q + 1) * salt_len]);
+    }
+    let mut fibers_omega = vec![BinExt::ZERO; queries.len() * w0];
+    for limb in 0..5 {
+        let mut c = coset_limb_code_of_message(&state.omega, limb, params.d0(), &dom);
+        for (fiber, &q) in fibers_omega.chunks_exact_mut(w0).zip(&queries) {
+            for (slot, &x) in fiber.iter_mut().zip(&c[q * w0..(q + 1) * w0]) {
+                slot.0[limb] = x;
+            }
+        }
+        zeroize_slice(&mut c, GF2_64::ZERO);
     }
     let stage0 = ZkBaseFoldStage0Opening {
         fibers_m,
@@ -3628,7 +3969,7 @@ pub fn open_zk_basefold_interactive(
         idx: 0,
     };
     let (fold_sumcheck, inner_roots, final_coeffs, pow_nonce, queries, inner) =
-        run_basefold_fold_and_inner(params.core(), p_gamma, w_hyp, code_gamma, &dom, &mut driver);
+        run_basefold_fold_and_inner(params.core(), p_gamma, w_hyp, Stage0Code::Dense(code_gamma), &dom, &mut driver);
 
     let w0 = 1usize << params.fold_schedule[0];
     let salt_len = params.salt_bytes;
@@ -3773,7 +4114,7 @@ pub fn simulate_zk_basefold_transcript(
             params.core(),
             p_gamma,
             w_hyp,
-            code_gamma.clone(),
+            Stage0Code::Dense(code_gamma.clone()),
             &dom,
             &mut driver,
         );
@@ -4773,6 +5114,51 @@ mod tests {
                 ),
                 Err(ZkBaseFoldError::TraceNonZero)
             );
+        }
+    }
+
+    #[test]
+    fn batched_simd_merkle_leaves_and_bit_transpose_match_scalar() {
+        let mut rng = XofRng::from_seed([0xA5; 32]);
+        let mut mat: [u64; 64] = core::array::from_fn(|_| rng.next_u64());
+        let orig = mat;
+        transpose_64x64_bits(&mut mat);
+        for b in 0..64 {
+            let mut want = 0u64;
+            for v in 0..64 {
+                want |= ((orig[v] >> b) & 1) << v;
+            }
+            assert_eq!(mat[b], want, "transpose_64x64_bits row {b}");
+        }
+
+        for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+            let salt_len = salt_bytes_for(profile);
+            for w0 in [1usize, 2, 4, 8] {
+                for count in [1usize, 4, 8, 16, 32] {
+                    let code_m: Vec<GF2_64> = (0..count * w0).map(|_| GF2_64(rng.next_u64())).collect();
+                    let code_omega: Vec<BinExt> = (0..count * w0).map(|_| next_ext(&mut rng)).collect();
+                    let mut salts = vec![0u8; count * salt_len];
+                    for chunk in salts.chunks_exact_mut(8) {
+                        chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+                    }
+                    let scalar0 = ZkMerkleTree::from_leaves(profile, count, |j| {
+                        hash_stage0_leaf(
+                            profile,
+                            &code_m[j * w0..(j + 1) * w0],
+                            &code_omega[j * w0..(j + 1) * w0],
+                            &salts[j * salt_len..(j + 1) * salt_len],
+                        )
+                    });
+                    let batched0 = ZkMerkleTree::from_stage0_leaves(profile, &code_m, &code_omega, &salts, w0, salt_len);
+                    assert_eq!(batched0.root(), scalar0.root(), "stage0 {profile:?} w0={w0} count={count}");
+
+                    let scalar_in = ZkMerkleTree::from_leaves(profile, count, |j| {
+                        hash_inner_leaf(profile, &code_omega[j * w0..(j + 1) * w0])
+                    });
+                    let batched_in = ZkMerkleTree::from_inner_leaves(profile, &code_omega, w0);
+                    assert_eq!(batched_in.root(), scalar_in.root(), "inner {profile:?} w0={w0} count={count}");
+                }
+            }
         }
     }
 }

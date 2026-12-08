@@ -1,0 +1,450 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// 32-invocation subgroup-bitsliced GF(2^64)/GF(2^320) Karatsuba + Chimera dense sumcheck kernel.
+//
+// Optimized for <= 128 VGPRs (high subgroup-32 occupancy, 0 spills, compact L1 I-cache footprint) and
+// 100%-coalesced 128-byte subgroup transfers staged through per-subgroup LDS (`shW`/`shM`).
+//
+// Modes (pc.mode):
+//   0: binext_mul_batch              -- w_out[i] = w_in[i] * m_in[i] (i < pc.count)
+//   1: dense_pair_products           -- [c0, c1, c2] over pc.count pairs -> atomicXor aux[0..30]
+//   2: chimera_fold_and_pair_products-- fused fold by r=aux[0..10] into w_out/m_out (2*pc.count
+//                                       elems = pc.count folded pairs) + next-round [c0, c1, c2]
+//                                       -> atomicXor aux[10..40]
+//   3: chimera_fold_only             -- fold pc.count pairs by r=aux[0..10] -> w_out/m_out
+//                                       (pc.flags & 1u != 0 skips folding m)
+
+#include "include/binext_bitsliced.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufWIn { uint w_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufMIn { uint m_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufWOut { uint w_out[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufMOut { uint m_out[]; };
+layout(std430, set = 0, binding = 4) buffer BufAux { uint aux[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint mode;
+    uint param;
+    uint flags;
+} pc;
+
+// Per-subgroup coalesced staging: 4 subgroups x 640 uint32 for W (10 KiB) and M (10 KiB) = 20 KiB.
+shared uint shW[4u * 640u];
+shared uint shM[4u * 640u];
+shared uint shRed[4u * 30u];
+
+void stage_32_w(uint sb, uint elem0, uint elem_limit) {
+    uint lid = gl_SubgroupInvocationID;
+    uint u32_base = elem0 * 10u;
+    uint u32_limit = elem_limit * 10u;
+    [[unroll]] for (uint k = 0u; k < 10u; ++k) {
+        uint off = k * 32u + lid;
+        uint g = u32_base + off;
+        shW[sb + off] = (g < u32_limit) ? w_in[g] : 0u;
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+void stage_32_m(uint sb, uint elem0, uint elem_limit) {
+    uint lid = gl_SubgroupInvocationID;
+    uint u32_base = elem0 * 10u;
+    uint u32_limit = elem_limit * 10u;
+    [[unroll]] for (uint k = 0u; k < 10u; ++k) {
+        uint off = k * 32u + lid;
+        uint g = u32_base + off;
+        shM[sb + off] = (g < u32_limit) ? m_in[g] : 0u;
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+void stage_64_pairs_w(uint sb, uint pair0, uint pair_limit) {
+    uint lid = gl_SubgroupInvocationID;
+    uint u32_base = pair0 * 20u;
+    uint u32_limit = pair_limit * 20u;
+    [[unroll]] for (uint k = 0u; k < 20u; ++k) {
+        uint off = k * 32u + lid;
+        uint g = u32_base + off;
+        shW[sb + off] = (g < u32_limit) ? w_in[g] : 0u;
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+void stage_64_pairs_m(uint sb, uint pair0, uint pair_limit) {
+    uint lid = gl_SubgroupInvocationID;
+    uint u32_base = pair0 * 20u;
+    uint u32_limit = pair_limit * 20u;
+    [[unroll]] for (uint k = 0u; k < 20u; ++k) {
+        uint off = k * 32u + lid;
+        uint g = u32_base + off;
+        shM[sb + off] = (g < u32_limit) ? m_in[g] : 0u;
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+void fold_32_pairs_from_shW_to_out(uint sb, uint dst_off, uint r_lo[5], uint r_hi[5], out uint ol[5], out uint oh[5]) {
+    uint lid = gl_SubgroupInvocationID;
+    uint eb = sb + lid * 20u;
+    uint e0l[5], e0h[5], dl[5], dh[5], pl[5], ph[5];
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        e0l[c] = shW[eb + 2u * c];
+        e0h[c] = shW[eb + 2u * c + 1u];
+        dl[c] = e0l[c] ^ shW[eb + 10u + 2u * c];
+        dh[c] = e0h[c] ^ shW[eb + 10u + 2u * c + 1u];
+    }
+    bs_transpose_binext(dl, dh);
+    bs_binext_mul_scalar(dl, dh, r_lo, r_hi, pl, ph);
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        ol[c] = bs_transpose32(pl[c]) ^ e0l[c];
+        oh[c] = bs_transpose32(ph[c]) ^ e0h[c];
+    }
+    uint _unused = dst_off;
+}
+
+void fold_32_pairs_from_shM_to_out(uint sb, uint r_lo[5], uint r_hi[5], out uint ol[5], out uint oh[5]) {
+    uint lid = gl_SubgroupInvocationID;
+    uint eb = sb + lid * 20u;
+    uint e0l[5], e0h[5], dl[5], dh[5], pl[5], ph[5];
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        e0l[c] = shM[eb + 2u * c];
+        e0h[c] = shM[eb + 2u * c + 1u];
+        dl[c] = e0l[c] ^ shM[eb + 10u + 2u * c];
+        dh[c] = e0h[c] ^ shM[eb + 10u + 2u * c + 1u];
+    }
+    bs_transpose_binext(dl, dh);
+    bs_binext_mul_scalar(dl, dh, r_lo, r_hi, pl, ph);
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        ol[c] = bs_transpose32(pl[c]) ^ e0l[c];
+        oh[c] = bs_transpose32(ph[c]) ^ e0h[c];
+    }
+}
+
+// Compute pair_products over 32 pairs staged in shW[sb..sb+640] & shM[sb..sb+640], using
+// shared-rotation bs_binext_pair_products_accum (saves 1/3 of all subgroup shuffles and defers
+// gf64_reduce until the end of the entire grid-stride loop!).
+void pair_products_from_staged_unreduced(
+    uint sb,
+    inout uint c0_0[5], inout uint c0_1[5], inout uint c0_2[5], inout uint c0_3[5],
+    inout uint c1_0[5], inout uint c1_1[5], inout uint c1_2[5], inout uint c1_3[5],
+    inout uint c2_0[5], inout uint c2_1[5], inout uint c2_2[5], inout uint c2_3[5]
+) {
+    uint lid = gl_SubgroupInvocationID;
+    uint pb = sb + lid * 20u;
+    uint w0l[5], w0h[5], w1l[5], w1h[5], m0l[5], m0h[5], m1l[5], m1h[5];
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        w0l[c] = shW[pb + 2u * c];
+        w0h[c] = shW[pb + 2u * c + 1u];
+        w1l[c] = shW[pb + 10u + 2u * c];
+        w1h[c] = shW[pb + 10u + 2u * c + 1u];
+        m0l[c] = shM[pb + 2u * c];
+        m0h[c] = shM[pb + 2u * c + 1u];
+        m1l[c] = shM[pb + 10u + 2u * c];
+        m1h[c] = shM[pb + 10u + 2u * c + 1u];
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    bs_transpose_binext(w0l, w0h);
+    bs_transpose_binext(w1l, w1h);
+    bs_transpose_binext(m0l, m0h);
+    bs_transpose_binext(m1l, m1h);
+    bs_binext_pair_products_accum(
+        w0l, w0h, w1l, w1h, m0l, m0h, m1l, m1h,
+        c0_0, c0_1, c0_2, c0_3,
+        c1_0, c1_1, c1_2, c1_3,
+        c2_0, c2_1, c2_2, c2_3
+    );
+}
+
+void commit_triple_unreduced(
+    uint off,
+    uint c0_0[5], uint c0_1[5], uint c0_2[5], uint c0_3[5],
+    uint c1_0[5], uint c1_1[5], uint c1_2[5], uint c1_3[5],
+    uint c2_0[5], uint c2_1[5], uint c2_2[5], uint c2_3[5]
+) {
+    uint c0l[5], c0h[5], c1l[5], c1h[5], c2l[5], c2h[5];
+    bs_binext_reduce(c0_0, c0_1, c0_2, c0_3, c0l, c0h);
+    bs_binext_reduce(c1_0, c1_1, c1_2, c1_3, c1l, c1h);
+    bs_binext_reduce(c2_0, c2_1, c2_2, c2_3, c2l, c2h);
+
+    uint s0l[5], s0h[5], s1l[5], s1h[5], s2l[5], s2h[5];
+    bs_subgroup_xor_sum(c0l, c0h, s0l, s0h);
+    bs_subgroup_xor_sum(c1l, c1h, s1l, s1h);
+    bs_subgroup_xor_sum(c2l, c2h, s2l, s2h);
+
+    uint sg = gl_LocalInvocationID.x >> 5u;
+    if (gl_SubgroupInvocationID == 0u) {
+        uint base = sg * 30u;
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            shRed[base + 2u * c]            = s0l[c];
+            shRed[base + 2u * c + 1u]       = s0h[c];
+            shRed[base + 10u + 2u * c]      = s1l[c];
+            shRed[base + 10u + 2u * c + 1u] = s1h[c];
+            shRed[base + 20u + 2u * c]      = s2l[c];
+            shRed[base + 20u + 2u * c + 1u] = s2h[c];
+        }
+    }
+    barrier();
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 30u) {
+        uint v = shRed[tid] ^ shRed[30u + tid] ^ shRed[60u + tid] ^ shRed[90u + tid];
+        if (v != 0u) {
+            atomicXor(aux[off + tid], v);
+        }
+    }
+}
+
+void load_scalar_r(out uint r_lo[5], out uint r_hi[5]) {
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        r_lo[c] = aux[2u * c];
+        r_hi[c] = aux[2u * c + 1u];
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lid = gl_SubgroupInvocationID;
+    uint sg_local = tid >> 5u;
+    uint sb = sg_local * 640u;
+    uint sg_global = gl_WorkGroupID.x * 4u + sg_local;
+    uint sg_stride = gl_NumWorkGroups.x * 4u;
+
+    if (pc.mode == 0u) {
+        uint total_sg = (pc.count + 31u) >> 5u;
+        for (uint g = sg_global; g < total_sg; g += sg_stride) {
+            uint elem0 = g << 5u;
+            stage_32_w(sb, elem0, pc.count);
+            stage_32_m(sb, elem0, pc.count);
+            uint eb = sb + lid * 10u;
+            uint al[5], ah[5], bl[5], bh[5], ol[5], oh[5];
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                al[c] = shW[eb + 2u * c];
+                ah[c] = shW[eb + 2u * c + 1u];
+                bl[c] = shM[eb + 2u * c];
+                bh[c] = shM[eb + 2u * c + 1u];
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            bs_transpose_binext(al, ah);
+            bs_transpose_binext(bl, bh);
+            bs_binext_mul(al, ah, bl, bh, ol, oh);
+            bs_transpose_binext(ol, oh);
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                shW[eb + 2u * c] = ol[c];
+                shW[eb + 2u * c + 1u] = oh[c];
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            uint u32_base = elem0 * 10u;
+            uint u32_limit = pc.count * 10u;
+            [[unroll]] for (uint k = 0u; k < 10u; ++k) {
+                uint off = k * 32u + lid;
+                uint gidx = u32_base + off;
+                if (gidx < u32_limit) {
+                    w_out[gidx] = shW[sb + off];
+                }
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        uint c0_0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c0_1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c0_2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c0_3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c1_0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c1_1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c1_2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c1_3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c2_0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c2_1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c2_2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c2_3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+
+        uint total_sg = (pc.count + 31u) >> 5u;
+        for (uint g = sg_global; g < total_sg; g += sg_stride) {
+            uint pair0 = g << 5u;
+            stage_64_pairs_w(sb, pair0, pc.count);
+            stage_64_pairs_m(sb, pair0, pc.count);
+            pair_products_from_staged_unreduced(
+                sb,
+                c0_0, c0_1, c0_2, c0_3,
+                c1_0, c1_1, c1_2, c1_3,
+                c2_0, c2_1, c2_2, c2_3
+            );
+        }
+        commit_triple_unreduced(
+            0u,
+            c0_0, c0_1, c0_2, c0_3,
+            c1_0, c1_1, c1_2, c1_3,
+            c2_0, c2_1, c2_2, c2_3
+        );
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        uint r_lo[5], r_hi[5];
+        load_scalar_r(r_lo, r_hi);
+
+        uint c0_0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c0_1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c0_2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c0_3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c1_0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c1_1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c1_2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c1_3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c2_0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c2_1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c2_2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint c2_3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+
+        uint total_sg = (pc.count + 31u) >> 5u;
+        for (uint g = sg_global; g < total_sg; g += sg_stride) {
+            uint pair0 = g << 6u;
+            uint pair_limit = pc.count * 2u;
+            uint u32_base = pair0 * 10u;
+            uint u32_limit = pair_limit * 10u;
+            uint eb0 = sb + lid * 10u;
+            uint eb1 = sb + 320u + lid * 10u;
+
+            // Fold 64 pairs of W -> store coalesced to w_out AND leave 64 folded W elems in shW!
+            {
+                uint h0l[5], h0h[5], h1l[5], h1h[5];
+                stage_64_pairs_w(sb, pair0, pair_limit);
+                fold_32_pairs_from_shW_to_out(sb, 0u, r_lo, r_hi, h0l, h0h);
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                stage_64_pairs_w(sb, pair0 + 32u, pair_limit);
+                fold_32_pairs_from_shW_to_out(sb, 0u, r_lo, r_hi, h1l, h1h);
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    shW[eb0 + 2u * c]      = h0l[c];
+                    shW[eb0 + 2u * c + 1u] = h0h[c];
+                    shW[eb1 + 2u * c]      = h1l[c];
+                    shW[eb1 + 2u * c + 1u] = h1h[c];
+                }
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                [[unroll]] for (uint k = 0u; k < 20u; ++k) {
+                    uint off = k * 32u + lid;
+                    uint gidx = u32_base + off;
+                    if (gidx < u32_limit) {
+                        w_out[gidx] = shW[sb + off];
+                    }
+                }
+            }
+            // Fold 64 pairs of M -> store coalesced to m_out AND leave 64 folded M elems in shM!
+            {
+                uint h0l[5], h0h[5], h1l[5], h1h[5];
+                stage_64_pairs_m(sb, pair0, pair_limit);
+                fold_32_pairs_from_shM_to_out(sb, r_lo, r_hi, h0l, h0h);
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                stage_64_pairs_m(sb, pair0 + 32u, pair_limit);
+                fold_32_pairs_from_shM_to_out(sb, r_lo, r_hi, h1l, h1h);
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    shM[eb0 + 2u * c]      = h0l[c];
+                    shM[eb0 + 2u * c + 1u] = h0h[c];
+                    shM[eb1 + 2u * c]      = h1l[c];
+                    shM[eb1 + 2u * c + 1u] = h1h[c];
+                }
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                [[unroll]] for (uint k = 0u; k < 20u; ++k) {
+                    uint off = k * 32u + lid;
+                    uint gidx = u32_base + off;
+                    if (gidx < u32_limit) {
+                        m_out[gidx] = shM[sb + off];
+                    }
+                }
+            }
+            pair_products_from_staged_unreduced(
+                sb,
+                c0_0, c0_1, c0_2, c0_3,
+                c1_0, c1_1, c1_2, c1_3,
+                c2_0, c2_1, c2_2, c2_3
+            );
+        }
+        commit_triple_unreduced(
+            10u,
+            c0_0, c0_1, c0_2, c0_3,
+            c1_0, c1_1, c1_2, c1_3,
+            c2_0, c2_1, c2_2, c2_3
+        );
+        return;
+    }
+
+    // Mode 3: coalesced fold `pc.count` pairs of w_in (and m_in unless flags & 1u != 0).
+    uint r_lo[5], r_hi[5];
+    load_scalar_r(r_lo, r_hi);
+    bool fold_m = (pc.flags & 1u) == 0u;
+    uint total_sg = (pc.count + 31u) >> 5u;
+    for (uint g = sg_global; g < total_sg; g += sg_stride) {
+        uint pair0 = g << 5u;
+        uint eb = sb + lid * 10u;
+        uint u32_base = pair0 * 10u;
+        uint u32_limit = pc.count * 10u;
+        {
+            uint ol[5], oh[5];
+            stage_64_pairs_w(sb, pair0, pc.count);
+            fold_32_pairs_from_shW_to_out(sb, 0u, r_lo, r_hi, ol, oh);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                shW[eb + 2u * c] = ol[c];
+                shW[eb + 2u * c + 1u] = oh[c];
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (uint k = 0u; k < 10u; ++k) {
+                uint off = k * 32u + lid;
+                uint gidx = u32_base + off;
+                if (gidx < u32_limit) {
+                    w_out[gidx] = shW[sb + off];
+                }
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+        if (fold_m) {
+            uint ol[5], oh[5];
+            stage_64_pairs_m(sb, pair0, pc.count);
+            fold_32_pairs_from_shM_to_out(sb, r_lo, r_hi, ol, oh);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                shM[eb + 2u * c] = ol[c];
+                shM[eb + 2u * c + 1u] = oh[c];
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (uint k = 0u; k < 10u; ++k) {
+                uint off = k * 32u + lid;
+                uint gidx = u32_base + off;
+                if (gidx < u32_limit) {
+                    m_out[gidx] = shM[sb + off];
+                }
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

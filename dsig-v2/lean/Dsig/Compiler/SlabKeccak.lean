@@ -1,3 +1,4 @@
+import Dsig.Digest50
 import Dsig.Compiler.SlabGadgets
 import Dsig.Emit.MlDsa.KeccakBits
 
@@ -607,6 +608,17 @@ def turboShake256Block50 (msg : List UInt8) (domain : UInt8) : List (BitVec 64) 
   [turboShakeOut msg domain 0, turboShakeOut msg domain 1, turboShakeOut msg domain 2,
     turboShakeOut msg domain 3, turboShakeOut msg domain 4, turboShakeOut msg domain 5,
     turboShakeOut msg domain 6 &&& 0xFFFF#64]
+
+/-- The same one-block `TurboSHAKE256(msg, domain)` output packed into canonical `Dsig.Digest50`. -/
+def turboShake256Block50Digest (msg : List UInt8) (domain : UInt8) : Dsig.Digest50 :=
+  Dsig.Digest50.ofWords
+    (turboShakeOut msg domain 0) (turboShakeOut msg domain 1) (turboShakeOut msg domain 2)
+    (turboShakeOut msg domain 3) (turboShakeOut msg domain 4) (turboShakeOut msg domain 5)
+    (turboShakeOut msg domain 6)
+
+theorem turboShake256Block50Digest_toWords (msg : List UInt8) (domain : UInt8) :
+    (turboShake256Block50Digest msg domain).toWords = turboShake256Block50 msg domain :=
+  Dsig.Digest50.toWords_ofWords _ _ _ _ _ _ _
 
 /-- **The commitment rows hold exactly on an honest trace.** -/
 theorem turboShake12Commit_sat_iff (base : Nat) (pfx : List UInt8) (msgWords : List Nat)

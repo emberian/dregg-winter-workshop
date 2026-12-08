@@ -1,5 +1,5 @@
 import Dsig.Ir.UnifiedSatAndDcbor
-import Dsig.Automata.AdvancedZoo
+import Dsig.Automata.SemiringNfa
 import Dsig.Emit.GuardrailDescriptor
 
 /-! # Certificate descriptors
