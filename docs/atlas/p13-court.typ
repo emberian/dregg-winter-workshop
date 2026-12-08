@@ -12,8 +12,8 @@
 }
 #let op(s) = text(size: 12.5pt, s)
 
-#let p06 = [
-  #header(6, "The Dispute58 court", "Two-level bisection of one 58-bit StreamReinsPIRe cell (dreggference-col-dispute program, state machine in hfhss-wire col_dispute.rs). Whose turn, what each timeout decides.")
+#let p13 = [
+  #header(13, "The Dispute58 court", [Two-level bisection of one 58-bit StreamReinsPIRe cell: the `optimistic_extracts` carrier for inference receipts. Whose turn it is, and what each timeout decides.], part: "IV · Accountability")
   #place(top + left, dx: 0pt, dy: 95pt, diagram(spacing: 0pt, edge-stroke: 1.6pt, mark-scale: 75%, label-size: 12.5pt, label-sep: 9pt, edge-corner-radius: 6pt,
     node(P(170, 0), text(size: 15pt, weight: "bold", fill: ch-c)[CHALLENGER TURNS], stroke: none),
     node(P(620, 0), text(size: 15pt, weight: "bold", fill: wk-c)[WORKER TURNS], stroke: none),
@@ -41,8 +41,8 @@
     edge(<s4>, P(880, 390), P(880, 730), P(502, 730), "-|>", stroke: (paint: c-bad, dash: "dashed"), label: op[`BoundaryFault`: last coarse sum ≠ target], label-fill: paper, label-side: left, label-pos: 0.8),
     edge(<s6>, P(840, 550), P(840, 705), P(460, 705), P(460, 712), "-|>", stroke: (paint: c-bad, dash: "dashed"), label: op[`ContinuityFault`: last fine sum ≠ next coarse sum], label-fill: paper, label-side: right, label-pos: 0.75),
   ))
-  #place(top + left, dx: 1010pt, dy: 95pt, box(width: 500pt, stroke: 1.5pt + c-bad, radius: 5pt, inset: 12pt, fill: white)[
-    #text(size: 17pt, weight: "bold")[Turn timeouts]
+  #place(top + left, dx: 1010pt, dy: 95pt, box(width: 500pt, stroke: 1.2pt + faint, radius: 5pt, inset: 12pt, fill: white)[
+    #text(size: 17pt, weight: "bold")[Turn timeouts] #h(5pt) #live
     #v(4pt)
     #set text(size: 14pt)
     #grid(columns: (1fr, auto), row-gutter: 8pt, column-gutter: 14pt,
@@ -56,16 +56,16 @@
     #v(6pt)
     #text(size: 12.5pt, fill: muted)[The turns are symmetric: 4,320 slots ≈ 29 min at 400 ms per slot. Anyone may call `CLAIM_TIMEOUT` (8).]
   ])
-  #place(top + left, dx: 1010pt, dy: 445pt, box(width: 500pt, stroke: 1.2pt + faint, radius: 5pt, inset: 12pt, fill: white)[
+  #place(top + left, dx: 1010pt, dy: 330pt, box(width: 500pt, stroke: 1.2pt + faint, radius: 5pt, inset: 12pt, fill: white)[
     #text(size: 17pt, weight: "bold")[What is bisected]
     #v(4pt)
     #set text(size: 14pt)
     One cell of Y = `B_in`·W mod `Q_STREAM` = 2⁵⁸ − 9·2²⁸ + 1 (hence "58").\
     Coarse: ≤ 64 cumulative chunk sums (`MAX_COARSE_CHUNKS`).\
     Fine: 32 step sums of 16 scalars (`FINE_STEPS`, `SUB_CHUNK`).\
-    ≤ 32,768 scalars per case. Case B: the matmul; Case A: the packing (b\* − Y).
+    ≤ 32,768 scalars per case. Case B: the matmul; Case A: the packing (b\* − Y). A batch receipt with one shared Galois-key row is adjudicable in Case A: the one-row root is a leaf hash, a deeper root a node hash, so the shapes cannot be confused.
   ])
-  #place(top + left, dx: 1010pt, dy: 650pt, box(width: 500pt, stroke: 1.2pt + faint, radius: 5pt, inset: 12pt, fill: white)[
+  #place(top + left, dx: 1010pt, dy: 580pt, box(width: 500pt, stroke: 1.2pt + faint, radius: 5pt, inset: 12pt, fill: white)[
     #text(size: 17pt, weight: "bold")[Closing a case] #text(size: 13pt, fill: muted)[`CLOSE_DISPUTE` (9)]
     #v(4pt)
     #set text(size: 14pt)

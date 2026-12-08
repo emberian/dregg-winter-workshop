@@ -8,8 +8,8 @@
   inset: 8pt, text(size: 13pt, weight: "bold", fill: c, title)))
 #let pill(s) = box(fill: white, stroke: 1pt + c-dsig, radius: 8pt, inset: (x: 5pt, y: 2.5pt), text(size: 10.5pt, font: "Menlo", s))
 
-#let p08 = [
-  #header(8, "Anonymous pool and the on-chain ZK verifier", "A deposit becomes a leaf; a spend proof is uploaded in chunks, cranked across many transactions, and consumed once to open a pool-funded tab.")
+#let p10 = [
+  #header(10, "Anonymous pool and the on-chain ZK verifier", [`AnonPool` + `qsag`: a deposit becomes a leaf; a spend proof is uploaded, cranked across many transactions, and consumed once to open an unlinkable tab.], part: "III · Economy and transport")
   #block(width: 100%, height: 830pt, {
     lane(0pt, 170pt, "DEPOSITOR · qsag treasury", c-qs)
     lane(180pt, 150pt, "OFF-CHAIN (client)", c-misc)
@@ -21,20 +21,20 @@
       step((850, 95), <tree>, [Pool tree], [4-ary, depth `POOL_QUAD_DEPTH` = 10 → 4¹⁰ = 1,048,576 leaves (`ANON_POOL_DEPTH` = 20 binary is legacy, refused at init)], c-pz, w: 400pt),
       step((300, 260), <note>, [Note], [secret + nullifier kept by the user; Merkle path from the node's `/v1/pool/merkle-proof`], c-misc, w: 420pt),
       step((850, 260), <prove>, [Spend proof], [host prover in `dsig-solana-wire` (`std`): a Lean WPRG / SLBC circuit pinned by `spend_vk_digest` in the pool's `PoolSpendGate`], c-misc, w: 400pt),
-      step((1330, 260), <limits>, [Circuit limits], [`MAX_WORD_VARS` = `MAX_ROW_VARS` = 13: ≤ 8,192 words (batch axis included). GF(2⁶⁴) ⊂ GF(2¹⁹²), `sol_keccak256`, 24 PoW bits. ≥ 81.29 bits QROM, ≥ 109.99 classical.], c-bad, w: 330pt, dash: "dashed"),
+      step((1330, 260), <limits>, [Circuit budget], [`MAX_WORD_VARS` = `MAX_ROW_VARS` = 13: ≤ 8,192 words (batch axis included). GF(2⁶⁴) ⊂ GF(2¹⁹²), `sol_keccak256`, 24 PoW bits. ≥ 81.29 bits QROM, ≥ 109.99 classical.], c-misc, w: 330pt, dash: "dashed"),
       step((200, 420), <up>, [Upload], [`INIT_STAGE` (3) `["pq-zk-stage", writer, salt]`, `WRITE_STAGE` (4) in chunks ≤ 920 B (proof ≤ 655,360 B → ≤ 713 writes), `FREEZE_STAGE` (5)], c-dsig, w: 340pt),
-      step((1330, 420), <fail>, [No rejection state], [a failing check reverts the transaction; the stage stays `FROZEN` / `VERIFYING` until its writer closes it (8). The chain never records "invalid".], c-bad, w: 330pt, dash: "dashed"),
+      step((1330, 420), <fail>, [No rejection state], [a failing check reverts the transaction; the stage stays `FROZEN` / `VERIFYING` until its writer closes it (8). The chain never records "invalid".], c-misc, w: 330pt, dash: "dashed"),
       step((200, 560), <stage>, [Stage phases], [`WRITING` 0 → `FROZEN` 1 → `VERIFYING` 2 → `VERIFIED` 3], c-dsig, w: 340pt),
       step((300, 740), <open>, [`OPEN_ANON_POOL_TAB` (19)], [12 accounts; any relayer may submit, terms are fixed by the proof. CPI the verifier's `FINALIZE_EPHEMERAL_CLOSE` (7): closes the stage to the fee payer, returns an 80 B `PQVERF02` receipt; `check_spend_receipt` validates it], c-dreg, w: 440pt),
       step((850, 740), <null>, [`PoolNullifierRecord`], [`["poolnull", pool_id, nullifier]`, 152 B: the note is spent once], c-pz, w: 330pt),
-      step((1290, 740), <tab>, [`DRGTAB01` tab, Open], [`["pqtab", refund_owner, nonce]`; payword\_id = SHA-256("DRGTAB/POOLID/v1" ‖ pool ‖ nullifier). Serves like any tab (page 4).], c-warn, w: 380pt),
+      step((1290, 740), <tab>, [`DRGTAB01` tab, Open], [`["pqtab", refund_owner, nonce]`; payword\_id = SHA-256("DRGTAB/POOLID/v1" ‖ pool ‖ nullifier). Serves like any tab (page 8).], c-warn, w: 380pt),
       edge(<dep>, <tree>, "-|>", label: text(size: 12pt)[leaf], label-side: left),
       edge(<dep>, <note>, "-|>"),
       edge(<note>, <prove>, "-|>", label: text(size: 12pt)[witness], label-side: left),
       edge(<prove>, P(850, 330), P(300, 330), P(300, 380), "-|>", label: text(size: 12pt)[proof bytes], label-side: left, label-pos: 0.3),
       edge(<up>, P(398, 430), "-|>"),
       edge(<up>, <stage>, "-|>"),
-      edge(<stage>, P(200, 650), P(150, 650), P(150, 740), <open>, "-|>", label: text(size: 12pt)[`VERIFIED`], label-side: right, label-pos: 0.2),
+      edge(<stage>, P(200, 650), P(150, 650), P(150, 740), <open>, "-|>", label: text(size: 12pt)[`VERIFIED`], label-side: left, label-pos: 0.12),
       edge(<open>, <null>, "-|>"), edge(<null>, <tab>, "-|>"),
       edge(<tree>, <prove>, "-|>", stroke: (paint: muted, dash: "dotted"), label: text(size: 12pt)[root], label-side: left),
     ))

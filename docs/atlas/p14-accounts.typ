@@ -1,7 +1,7 @@
 #import "style.typ": *
 
 #let acct(name, disc, seeds, size, mk, rm, c: c-dreg, never: false) = box(width: 100%, stroke: (left: 4pt + c, rest: 0.8pt + faint), radius: 3pt, inset: (x: 8pt, y: 7pt), fill: white,
-  stack(spacing: 3.5pt,
+  stack(spacing: 5pt,
     [#text(size: 14.5pt, weight: "bold", name) #h(1fr) #text(size: 12pt, fill: muted, font: "Menlo", disc) #if size != "" [#text(size: 12pt, fill: muted)[· #size]]],
     text(size: 12.5pt, font: "Menlo", fill: c.darken(20%), seeds),
     text(size: 13pt)[#text(fill: c-ok, weight: "bold")[+] #mk #h(10pt) #text(fill: if rm == "never" { muted } else { c-bad }, weight: "bold")[−] #text(fill: if rm == "never" { muted } else { ink }, rm)]))
@@ -11,8 +11,8 @@
 #let panel(title, sub, c, body, dash: none) = box(width: 100%, stroke: (paint: c, thickness: 1.8pt, dash: dash), radius: 5pt, inset: 10pt, fill: tint(c, a: 95%),
   stack(spacing: 8pt, [#text(size: 18pt, weight: "bold", fill: c, title) #h(6pt) #text(size: 12.5pt, fill: muted, sub)], body))
 
-#let p07 = [
-  #header(7, "On-chain account map", [Every PDA and account type, with seeds, size, the instruction that creates it (+) and the one that closes it (−). Op numbers in parentheses.])
+#let p14 = [
+  #header(14, "On-chain account map", [Every PDA and account type, with seeds, size, the instruction that creates it (+) and the one that closes it (−). Lifecycles are complete: every rent-bearing account now has a close.], part: "IV · Accountability")
   #grid(columns: (1090pt, 1fr), column-gutter: 14pt,
     panel("dreggference-program", "zero-alloc Pinocchio, 0 B heap", c-dreg, grid(columns: (1fr, 1fr, 1fr), column-gutter: 10pt, row-gutter: 10pt,
       stack(spacing: 10pt,
@@ -20,9 +20,9 @@
           acct("ProtocolConfig", "DRGCONF5", "[\"config\"]", "174 B", [`INIT_CONFIG` (0)], "never"),
           acct("ModelRecord", "DRGMODL2", "[\"model\", model_id u64]", "206 B", [`REGISTER_MODEL` (1)], "never")),
         group("bond + identity", c-id,
-          acct("OperatorBond", "DRGOPBD4", "[\"operator\", operator]", "168 B", [`BOND_OPERATOR` (2)], "never", c: c-id),
-          acct("Operator vault (Token-2022)", "", "[\"operator_vault\", operator]", "", [`BOND_OPERATOR` (2)], "never", c: c-id),
-          acct("OperatorNodeIdentity", "DRGNDID1", "[\"nodeid\", operator]", "428 B", [`REGISTER_OPERATOR_NODE_ID` (22); keys rotate via `ROTATE_OPERATOR_NODE_ID` (21)], [only on a rejected proof of possession (25)], c: c-id)),
+          acct("OperatorBond", "DRGOPBD4", "[\"operator\", operator]", "168 B", [`BOND_OPERATOR` (2)], [`CLOSE_OPERATOR` (10): nothing bonded, owed, disputed or locked], c: c-id),
+          acct("Operator vault (Token-2022)", "", "[\"operator_vault\", operator]", "", [`BOND_OPERATOR` (2)], [(10), with the bond], c: c-id),
+          acct("OperatorNodeIdentity", "DRGNDID1", "[\"nodeid\", operator]", "428 B", [`REGISTER_OPERATOR_NODE_ID` (22); keys rotate via `ROTATE_OPERATOR_NODE_ID` (21)], [(10), or a rejected proof of possession (25)], c: c-id)),
       ),
       stack(spacing: 10pt,
         group("slashing", c-bad,
@@ -61,12 +61,12 @@
     ),
   )
   #v(8pt)
-  #panel("dreggference-program · spine vault", "ops 80-90: hardened optimistic respond-or-slash bridge for sheetpan receipt chains", c-misc, grid(columns: (1fr, 1fr, 1fr, 1fr), column-gutter: 10pt,
+  #panel("dreggference-program · spine vault", "ops 80-90: the optimistic respond-or-slash bridge for sheetpan receipt chains (page 11)", c-misc, grid(columns: (1fr, 1fr, 1fr, 1fr), column-gutter: 10pt,
     acct("ZkSpineVault", "DRGSPV02 · 682 B", "[\"zk_spine_vault\", spine_id, bushel, instance, digest]", "", [(80)], "never", c: c-misc),
-    acct("SpineTip", "DRGSPT03 · 398 B", "[\"spine_tip\", vault, seq]", "", [(81)], [`close_indexed`], c: c-misc),
-    acct("SpineChallenge", "DRGSPC01 · 99 B", "[\"spine_challenge\", tip, fault]", "", [(82)], [`close_indexed`], c: c-misc),
+    acct("SpineTip", "DRGSPT04 · 422 B", "[\"spine_tip\", vault, seq]", "", [(81)], [finalize (87) / slash (86)], c: c-misc),
+    acct("SpineChallenge", "DRGSPC01 · 99 B", "[\"spine_challenge\", tip, fault]", "", [(82)], [`CLOSE_SPINE_CHALLENGE` (89)], c: c-misc),
     acct("SpinePayout", "DRGSPN01 · 121 B", "[\"spine_payout_nf\", vault, nonce]", "", [(88)], "never", c: c-misc)))
   #v(8pt)
-  #text(size: 14pt)[*Cross-program edges.* op 14 → court `OPEN_FROM_PROGRAM` (CPI); the court never calls back, op 15/16 read its status byte. Op 19 and the spine vault → verifier op 7 (CPI) and read the 80 B `PQVERF02` return data. Op 18 and qsag use the forward `Instructions` sysvar in both directions: the spend must immediately precede the exact deposit, and the deposit must immediately follow that spend. PDA creation uses `CreateAccountAllowPrefund`, so prefunded rent is topped up rather than overcharged. The hardened spine vault pins `admitted_lane_vk_root`, chains `prev_agent_state_root` → `agent_state_root` and append-only outbox roots/counts, and escrows `max(base_bond, payouts_total)` per tip.]
-  #footer("dreggference-wire protocol.rs, receipt.rs, ed448_slash.rs, pq_receipt.rs, tab_escrow.rs, pay_channel.rs, anon_pool.rs, spine_vault.rs, scan_slash.rs; dreggference-col-dispute lib.rs:127,145; dsig-solana-wire wire.rs:8-38; qsag-solana-sbf wire.rs, treasury.rs. VK rent reclaim is OP_CLOSE_VK (12); MMR rent reclaim is OP_CLOSE_MMR (13). MMR seeds include the nonzero pinned VK digest.")
+  #text(size: 14pt)[*Cross-program edges.* op 14 → court `OPEN_FROM_PROGRAM` (CPI); the court never calls back, op 15/16 read its status byte. Op 19 and the spine vault → verifier op 7 (CPI) and read the 80 B `PQVERF02` return data. Op 18 and qsag use the forward `Instructions` sysvar in both directions: the spend must immediately precede the exact deposit, and the deposit must immediately follow that spend. PDA creation uses `CreateAccountAllowPrefund`, so prefunded rent is topped up rather than overcharged. Authority-only parameter updates are `UPDATE_CONFIG` (7) and `UPDATE_MODEL_RECORD` (8); `DISPUTE_UNDECODABLE_SCALE` (9) is permissionless and stops new tabs on a model whose committed weight block does not decode.]
+  #footer("dreggference-wire protocol.rs, receipt.rs, ed448_slash.rs, pq_receipt.rs, tab_escrow.rs, pay_channel.rs, anon_pool.rs, spine_vault.rs, scan_slash.rs; dreggference-col-dispute lib.rs; dsig-solana-wire wire.rs; qsag-solana-sbf wire.rs, treasury.rs. VK rent reclaim is OP_CLOSE_VK (12); MMR rent reclaim is OP_CLOSE_MMR (13); MMR seeds include the nonzero pinned VK digest. CLOSE_OPERATOR and the DRGSPT04 layout are in the tree; their LiteSVM runs belong to the batch integrator.")
 ]
