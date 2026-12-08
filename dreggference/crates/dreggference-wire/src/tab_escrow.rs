@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `DRGTAB01` on-chain post-quantum `Tab` escrow: the settlement side of the
-//! [`crate::tab_voucher`] `PayWord` stream, and the only payment account of the protocol.
+//! [`crate::tab_voucher`] `PayWord` stream for one worker fixed at open.
 //!
 //! A payer funds one escrow PDA `[SEED_PQ_TAB, payer, nonce]` with `max_ticks * unit_price` atomic
 //! units of `payment_mint` (SOL lamports held by the escrow account itself, or Token-2022 `$DREGG`
@@ -104,8 +104,8 @@ pub mod accounts {
     pub const CLAIM_SOL_LEN: usize = 6;
     /// `CLAIM_PQ_TAB_TICKS` (SPL): the three payees are token accounts (the worker payee is the
     /// operator's bond vault when a `$DREGG` payout auto-compounds), followed by
-    /// `[worker_bond (w), registry (w), vault (w), mint, token_program]`.
-    pub const CLAIM_SPL_LEN: usize = 11;
+    /// `[worker_bond (w), vault (w), mint, token_program]`.
+    pub const CLAIM_SPL_LEN: usize = 10;
     pub const CLAIM_TAB: usize = 0;
     pub const CLAIM_CONFIG: usize = 1;
     pub const CLAIM_MODEL: usize = 2;
@@ -113,10 +113,9 @@ pub mod accounts {
     pub const CLAIM_TREASURY_PAY: usize = 4;
     pub const CLAIM_ROYALTY_PAY: usize = 5;
     pub const CLAIM_WORKER_BOND: usize = 6;
-    pub const CLAIM_REGISTRY: usize = 7;
-    pub const CLAIM_VAULT: usize = 8;
-    pub const CLAIM_MINT: usize = 9;
-    pub const CLAIM_TOKEN_PROGRAM: usize = 10;
+    pub const CLAIM_VAULT: usize = 7;
+    pub const CLAIM_MINT: usize = 8;
+    pub const CLAIM_TOKEN_PROGRAM: usize = 9;
 
     /// `INITIATE_TAB_EXPIRY`: `[tab (w)]`.
     pub const INITIATE_LEN: usize = 1;
@@ -133,9 +132,11 @@ pub mod accounts {
     pub const FINALIZE_TOKEN_PROGRAM: usize = 5;
 
     /// `OPEN_ANON_POOL_TAB` (SOL only):
-    /// `[fee_payer (signer, w), instructions_sysvar, anon_pool, pool_vault (w), pool_nullifier (w),
-    ///   tab (w), config, model, worker_bond, worker_node_id, system]`.
-    pub const POOL_OPEN_LEN: usize = 11;
+    /// `[fee_payer (signer, w), zk_stage (w), anon_pool, pool_vault (w), pool_nullifier (w),
+    ///   tab (w), config, model, worker_bond, worker_node_id, zk_verifier_program, system]`.
+    /// `fee_payer` is the writer of the verified proof stage `zk_stage`, which the open closes
+    /// back to it.
+    pub const POOL_OPEN_LEN: usize = 12;
 }
 
 /// Escrow lifecycle status.
@@ -191,8 +192,8 @@ pub fn pool_tab_nonce(h: Hashv, args: &OpenPqTabArgs, refund_owner: &[u8; 32]) -
     h(&[POOL_NONCE_DOMAIN, &args.encode()[32..], refund_owner])
 }
 
-/// The `92 B` terms an `OPEN_ANON_POOL_TAB` instruction carries. Everything else is implied, which
-/// keeps the attested open inside one packet at the largest attester quorum: the deposit is the
+/// The `92 B` terms an `OPEN_ANON_POOL_TAB` instruction carries. Everything else is implied: the
+/// deposit is the
 /// pool denomination (so `unit_price = amount / max_ticks`, exactly), the allowance is named by
 /// the claim's spend `nullifier` (unlike its `chan_nym`, the nullifier does not depend on the
 /// escrow address, which itself commits to the allowance), the worker identity is read from its on-chain `OperatorNodeIdentity`,
@@ -543,24 +544,17 @@ impl TabEscrow {
     pub fn claim(
         &mut self,
         args: &ClaimPqTabArgs,
-        mut keccak: impl FnMut(&[u8; PAYWORD_INPUT_BYTES]) -> Digest32,
+        keccak: impl FnMut(&[u8; PAYWORD_INPUT_BYTES]) -> Digest32,
     ) -> Result<u64, TabEscrowError> {
-        if args.tick <= self.settled_tick || args.tick > self.max_ticks {
-            return Err(TabEscrowError::StaleOrOutOfRange);
-        }
-        let delta = args.tick - self.settled_tick;
-        if delta > MAX_CLAIM_STEP_TICKS {
-            return Err(TabEscrowError::StepTooLarge);
-        }
-        let mut cur = args.preimage;
-        let mut step = 0u32;
-        while step < delta {
-            cur = keccak(&payword_input(&self.payword_id, &self.chain_id, &cur));
-            step += 1;
-        }
-        if !ct_eq_32(&cur, &self.last_preimage) {
-            return Err(TabEscrowError::InvalidPreimage);
-        }
+        let delta = verify_claim_step(
+            &self.payword_id,
+            &self.chain_id,
+            self.settled_tick,
+            self.max_ticks,
+            &self.last_preimage,
+            args,
+            keccak,
+        )?;
         let payout = u64::from(delta)
             .checked_mul(self.unit_price)
             .ok_or(TabEscrowError::Overflow)?;
@@ -595,6 +589,39 @@ impl TabEscrow {
         }
         self.remaining_deposit()
     }
+}
+
+/// The checkpoint rule a `PayWord` settlement applies: a
+/// claim of `args.tick` past `settled_tick` is valid when
+/// `delta = args.tick - settled_tick <= MAX_CLAIM_STEP_TICKS` (checked before any hashing) and
+/// `H^{delta}(args.preimage) == last_preimage` on the chain of `(payword_id, chain_id)`. Returns
+/// `delta`; the caller advances its checkpoint to `(args.tick, args.preimage)`.
+pub fn verify_claim_step(
+    payword_id: &Digest32,
+    chain_id: &Digest32,
+    settled_tick: u32,
+    max_ticks: u32,
+    last_preimage: &Digest32,
+    args: &ClaimPqTabArgs,
+    mut keccak: impl FnMut(&[u8; PAYWORD_INPUT_BYTES]) -> Digest32,
+) -> Result<u32, TabEscrowError> {
+    if args.tick <= settled_tick || args.tick > max_ticks {
+        return Err(TabEscrowError::StaleOrOutOfRange);
+    }
+    let delta = args.tick - settled_tick;
+    if delta > MAX_CLAIM_STEP_TICKS {
+        return Err(TabEscrowError::StepTooLarge);
+    }
+    let mut cur = args.preimage;
+    let mut step = 0u32;
+    while step < delta {
+        cur = keccak(&payword_input(payword_id, chain_id, &cur));
+        step += 1;
+    }
+    if !ct_eq_32(&cur, last_preimage) {
+        return Err(TabEscrowError::InvalidPreimage);
+    }
+    Ok(delta)
 }
 
 fn array(src: &[u8], at: usize) -> [u8; 32] {

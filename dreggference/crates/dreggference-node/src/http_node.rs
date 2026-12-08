@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,25 +23,22 @@ use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
     default_packed_block_cols, ksk_upload_dispute58_root, packed_h_matrix_roots_ntt, KskUpload,
     PackedPrestagedMask, PackedStreamServerLayer, PrestagedMask, StreamLayerParams,
-    StreamMaskPublic, StreamParams, StreamResponse, Q_STREAM,
+    StreamMaskPublic, StreamParams, StreamResponse,
 };
 use dregg_id::ed448::{
     Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, SIGNATURE_LEN as ED448_SIGNATURE_LEN,
 };
-use dreggference_sdk::pool_tab::{
-    build_open_anon_pool_v0_tx, decode_address_lookup_table_addresses,
-    ix_verified_open_attestation, pool_payword_chain,
-};
+use dreggference_sdk::pool_tab::pool_payword_chain;
 use dreggference_sdk::pq_tab::{
     ix_claim_pq_tab_ticks, pq_tab_claim_checkpoints, TabPayees, TabToken,
 };
 use dreggference_sdk::{anon_pool_pda, anon_pool_vault_pda, pool_nullifier_pda};
 use dreggference_wire::anon_pool::{
-    spend_ticket_nonce, AnonPoolState, OpenQuorumBuilder, PoolNullifierRecord, PoolOpenClaim,
-    PoolVaultState, QuorumReject, POOL_ATTEST_K_MAX_LEGACY_TX,
+    spend_ticket_nonce, AnonPoolState, PoolNullifierRecord,
 };
 use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
-use dreggference_wire::tab_escrow::{OpenPqTabArgs, PoolTabTerms, MAX_CLAIM_STEP_TICKS};
+use dreggference_wire::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS;
+use dreggference_wire::tab_escrow::{OpenPqTabArgs, PoolTabTerms, TabEscrow, MAX_CLAIM_STEP_TICKS};
 use dreggference_wire::col_dispute::dispute58::host::{
     build_w_mat_tree_from_ptq1_tiles, build_y58_tree,
 };
@@ -49,21 +46,19 @@ use dreggference_wire::col_dispute::dispute58::ScaleMode;
 use dreggference_wire::tab_voucher::{
     AllowanceId, TabId, TabTickFrame, TabTickVerifier, TabTickVoucher,
 };
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value as JsonValue};
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_hash::Hash;
 use solana_keypair::Keypair;
-use solana_message::AddressLookupTableAccount;
 use solana_signer::Signer;
 
 use crate::binwire::{
     decode_pay_tab_tick_req, encode_pay_tab_tick_req, DrgBinFrame, PackedEd448ReceiptBundle,
     PayTabTickBinResp, QueryBinReq, QueryCompactBinResp, QueryPackedCompactBinReq,
-    QueryPackedCompactBinResp, StageKskBin, StagePackedKskBin, DRGBIN_MAGIC,
+    QueryPackedCompactBinResp, SessionBind, SessionProof, StageKskBin, StagePackedKskBin,
+    session_bind_message, DRGBIN_MAGIC,
     FLAG_COMPACT_BSTAR_ONLY, FLAG_HAS_D58_OPEN_SIGS, FLAG_HAS_ED448_RECEIPT, FLAG_MANIFEST_MATRIX,
     FLAG_PACKED_MULTI_ROW, OP_CLAIM_TAB, OP_ERROR, OP_INFO, OP_PAY_TAB_TICK, OP_QUERY_COMPACT,
     OP_QUERY_PACKED_COMPACT, OP_RESP_BIT, OP_STAGE_KSK, OP_STAGE_PACKED_KSK, OP_STREAM_PARAMS,
@@ -79,37 +74,75 @@ use crate::inference::{
 };
 use crate::stream_dispute::{
     produce_packed_row_d58_sigs_and_defenses, produce_signed_stream_receipt_from_scan,
-    SignedStreamReceipt, StreamWorkerDefense, SIGNED_STREAM_RECEIPT_WIRE_BYTES,
+    SignedStreamReceipt, StreamWorkerDefense,
 };
 use crate::worker_ed448::{WorkerEd448Signer, WorkerSignerError, WorkerStreamReceipt};
 use crate::NodeError;
 
 const MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
 const WORKER_POOL_THREADS: usize = 16;
-/// `Dispute58` defenses retained per escrow (times `8` escrows) before eviction.
-const MAX_DEFENSE_CACHE_PER_TAB: usize = 32;
+/// Default number of answered queries whose `Dispute58` defenses remain openable, matching the
+/// native worker's per-session Y-ring quota. Smaller configured rings are refused at startup.
+pub const DEFAULT_DEFENSE_CACHE_CAPACITY: usize = 4096;
+const MIN_DEFENSE_CACHE_CAPACITY: usize = 4096;
 /// Maximum base64 length of a `DRGDEL02` anonymous-pool bundle (`768 KiB` decoded).
 const MAX_POOL_BUNDLE_B64_LEN: usize = MAX_POOL_BUNDLE_BYTES.div_ceil(3) * 4 + 4;
 const MAX_POOL_PQ_SIG_B64_LEN: usize = MAX_POOL_PQ_SIG_BYTES.div_ceil(3) * 4 + 4;
-/// Maximum JSON response body accepted from an attestation peer (`4 KiB`).
-const MAX_ATTEST_RESPONSE_BYTES: usize = 4096;
-/// Global cap on concurrent outbound peer-attestation threads (prevents thread-exhaustion DoS).
-const MAX_GLOBAL_PEER_THREADS: usize = 64;
 /// Maximum concurrent background wavefront prestage threads per worker process.
 const MAX_PRESTAGE_THREADS: usize = 8;
 /// Maximum cached sessions / escrows per worker before refusing new entries (memory cap).
 const MAX_SESSIONS: usize = 4096;
 const MAX_TABS: usize = 4096;
+/// Staged sessions one escrow may hold; staging past it drops that escrow's least recently used.
+const MAX_SESSIONS_PER_TAB: usize = 256;
+/// Sessions an escrow may stage since its last verified tick: prestage compute is extended on
+/// this much credit and no more.
+const STAGE_CREDIT_SESSIONS: u32 = 16;
+/// Queries one escrow may have executing at once, whatever addresses they arrive from.
+const MAX_INFLIGHT_PER_TAB: u32 = 4;
+/// Owner of the sessions staged without an escrow, which only a worker charging nothing admits.
+const UNBILLED_TAB: TabId = [0u8; 32];
 /// Unpaid queries a worker extends to one escrow. A billed query of fee `f` is served only while
 /// `answered_fee + f <= accrued_payout + TAB_CREDIT_QUERIES * f`: with the bound at one, every
 /// earlier answer on the escrow must already be covered by verified ticks, so the worker's
 /// exposure never exceeds the fee of the single answer it is waiting to be paid for.
 pub const TAB_CREDIT_QUERIES: u64 = 1;
+/// Unpaid queries a worker extends to an escrow funded from an anonymous pool: none. The worker
+/// paid to open it for an identity it cannot refuse again, so a verified tick covers every
+/// answer, the first included, before the answer is computed.
+pub const POOL_TAB_CREDIT_QUERIES: u64 = 0;
+/// Slots after `expiry_slot + claim_grace_slots` before the payer can close an escrow
+/// (`FINALIZE_TAB_EXPIRY` follows `INITIATE_TAB_EXPIRY` by this much). Past them the escrow may
+/// be gone and the worker drops its verifier when the table is full.
+const TAB_EXPIRY_FINALIZE_SLOTS: u64 = 150;
 /// Timeout waiting for background wavefront prestage so a stalled/failed prestage never deadlocks.
 const PRESTAGE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pool threads that may sleep on an unfinished prestage at once, one per escrow at most (every
+/// unbilled session counts as one escrow). A query past the budget is refused with `503` and
+/// `Retry-After` instead of holding a thread, so `WORKER_POOL_THREADS - MAX_PRESTAGE_WAITERS`
+/// threads always remain for queries whose prestage is ready and for `/health`.
+const MAX_PRESTAGE_WAITERS: usize = 4;
+const _: () = assert!(MAX_PRESTAGE_WAITERS + 12 <= WORKER_POOL_THREADS);
+/// Seconds a refused query is told to wait (`Retry-After`).
+const PRESTAGE_RETRY_AFTER_SECS: u64 = 1;
+const STATUS_UNAVAILABLE: &str = "503 Service Unavailable";
+/// Error text of a query refused because its prestage is not ready and no waiter slot is free
+/// (HTTP `503`; an `OP_ERROR` frame with exactly this payload on `DRGBIN01`). The query was not
+/// charged and its sequence number is free: send it again.
+pub const PRESTAGE_BUSY: &str = "prestage pending, retry after 1 s";
 pub const STREAM_CRS: [u8; 32] = *b"dreggference/stream-reinspire/v1";
 
-static ACTIVE_PEER_THREADS: AtomicUsize = AtomicUsize::new(0);
+fn receipt_slot_at(current: u64, min_slot: u64) -> Result<u64, String> {
+    let oldest = current.saturating_sub(MAX_RECEIPT_FUTURE_SKEW_SLOTS);
+    let newest = current.saturating_add(MAX_RECEIPT_FUTURE_SKEW_SLOTS);
+    if !(oldest..=newest).contains(&min_slot) {
+        return Err(format!(
+            "QAUTH min_slot {min_slot} outside worker slot window [{oldest}, {newest}]"
+        ));
+    }
+    Ok(current.max(min_slot))
+}
+
 static ACTIVE_PRESTAGE_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII counter slot for bounding background thread concurrency.
@@ -133,6 +166,78 @@ impl ThreadSlot {
 impl Drop for ThreadSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Why a query did not get its prestaged mask.
+enum PrestageWaitError {
+    /// Not ready, and no waiter slot (or the wait ran out): retry.
+    Busy,
+    /// The prestage itself failed.
+    Failed(String),
+}
+
+impl PrestageWaitError {
+    fn into_http(self) -> (&'static str, String) {
+        match self {
+            Self::Busy => (STATUS_UNAVAILABLE, PRESTAGE_BUSY.to_string()),
+            Self::Failed(msg) => ("400 Bad Request", msg),
+        }
+    }
+
+    fn into_message(self) -> String {
+        self.into_http().1
+    }
+}
+
+/// One of the [`MAX_PRESTAGE_WAITERS`] slots, held by a pool thread while it sleeps on a prestage.
+struct PrestageWaiter<'a> {
+    waiting: &'a Mutex<BTreeSet<TabId>>,
+    tab: TabId,
+}
+
+impl<'a> PrestageWaiter<'a> {
+    fn try_acquire(waiting: &'a Mutex<BTreeSet<TabId>>, tab: TabId) -> Option<Self> {
+        let mut set = waiting.lock().unwrap_or_else(|e| e.into_inner());
+        if set.len() >= MAX_PRESTAGE_WAITERS || !set.insert(tab) {
+            return None;
+        }
+        Some(Self { waiting, tab })
+    }
+}
+
+impl Drop for PrestageWaiter<'_> {
+    fn drop(&mut self) {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.tab);
+    }
+}
+
+/// The result of prestaging `matrix_idx`: at once when it is there, else after sleeping on it in
+/// one of the waiter slots, else [`PrestageWaitError::Busy`].
+fn wait_prestage_result<T: Clone>(
+    waiting: &Mutex<BTreeSet<TabId>>,
+    tab: TabId,
+    prestaged: &(Mutex<BTreeMap<usize, Result<T, String>>>, Condvar),
+    matrix_idx: usize,
+) -> Result<T, PrestageWaitError> {
+    let (lock, cv) = prestaged;
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(res) = map.get(&matrix_idx) {
+        return res.clone().map_err(PrestageWaitError::Failed);
+    }
+    let Some(_waiter) = PrestageWaiter::try_acquire(waiting, tab) else {
+        return Err(PrestageWaitError::Busy);
+    };
+    let deadline = Instant::now() + PRESTAGE_WAIT_TIMEOUT;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(PrestageWaitError::Busy);
+        };
+        let (next_map, _) = cv.wait_timeout(map, remaining).unwrap_or_else(|e| e.into_inner());
+        map = next_map;
+        if let Some(res) = map.get(&matrix_idx) {
+            return res.clone().map_err(PrestageWaitError::Failed);
+        }
     }
 }
 
@@ -162,9 +267,9 @@ impl<T: Send + 'static> ConnPool<T> {
             workers.push(thread::spawn(move || loop {
                 let item = {
                     let (lock, cv) = &*q;
-                    let mut guard = lock.lock().unwrap();
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while guard.is_empty() && !cl.load(Ordering::Relaxed) {
-                        guard = cv.wait(guard).unwrap();
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
                     guard.pop_front()
                 };
@@ -184,7 +289,7 @@ impl<T: Send + 'static> ConnPool<T> {
 
     fn submit(&self, item: T) {
         let (lock, cv) = &*self.queue;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.push_back(item);
         cv.notify_one();
     }
@@ -287,6 +392,8 @@ impl StreamParamsWire {
         }
     }
 
+    /// `allow_insecure_test` admits a non-production ring only in a build with fault injection
+    /// compiled in; a release build refuses it whatever the caller passes.
     pub fn to_layer_and_mask(
         &self,
         allow_insecure_test: bool,
@@ -295,7 +402,7 @@ impl StreamParamsWire {
             SecurityTier::Everyday80.stream_profile().params()
         } else if self.ring_n == 4096 && self.security_bits == 128 {
             SecurityTier::Standard128.stream_profile().params()
-        } else if allow_insecure_test {
+        } else if allow_insecure_test && cfg!(any(test, feature = "fault-injection")) {
             StreamParams::insecure_test(self.ring_n)
         } else {
             return Err(NodeError::Serialization(format!(
@@ -331,54 +438,6 @@ impl StreamParamsWire {
             .map(|s| decode_u64_slice(s))
             .collect::<Result<Vec<_>, _>>()?;
         Ok((lp, StreamMaskPublic { a1, a2 }))
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct KskUploadRequest {
-    pub session_id: String,
-    pub rows_b_b64: Vec<Vec<String>>,
-    #[serde(default)]
-    pub matrix_idx: u32,
-}
-
-/// Request payload for `POST /query`: one stream query billed to the `DRGTAB01` escrow `tab_hex`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct QueryRequest {
-    pub tab_hex: String,
-    pub seq: u64,
-    pub fee: u64,
-    /// Slot floor the worker's receipt must not be dated below.
-    pub min_slot: u64,
-    pub m_rows: u32,
-    /// The `STREAM_Q_BITS`-packed stream query of session `session_id`.
-    pub query_b64: String,
-    pub session_id: String,
-    #[serde(default)]
-    pub matrix_idx: u32,
-}
-
-/// Response payload for `POST /query`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct QueryResponse {
-    /// The worker's `296 B` signed `StreamReceipt`.
-    pub receipt_hex: String,
-    /// The `StreamResponse` (`b*` at `STREAM_Q_BITS` bits and the `y_root`).
-    pub stream_b64: String,
-}
-
-impl QueryResponse {
-    pub fn to_signed(&self) -> Result<(SignedStreamReceipt, StreamResponse), NodeError> {
-        let receipt = hex_decode_fixed::<SIGNED_STREAM_RECEIPT_WIRE_BYTES>(&self.receipt_hex)
-            .ok()
-            .and_then(|b| SignedStreamReceipt::from_bytes(&b))
-            .ok_or_else(|| NodeError::Serialization("malformed SignedStreamReceipt".into()))?;
-        let stream = BASE64
-            .decode(&self.stream_b64)
-            .ok()
-            .and_then(|b| StreamResponse::from_bytes(&b))
-            .ok_or_else(|| NodeError::Serialization("malformed StreamResponse".into()))?;
-        Ok((receipt, stream))
     }
 }
 
@@ -548,41 +607,15 @@ pub struct PoolOpenTabRequest {
     /// Slot the open is made at: the escrow must expire after it, and the off-chain
     /// `PoolNullifierRecord` is stamped with it.
     pub current_slot: u64,
-    /// Collect the pool's `k`-of-`M` attestation quorum (this node's own signature, if it is
-    /// pinned, plus the pool's `attest_peers` asked in parallel) and, if this node has an RPC URL
-    /// configured, submit `[Ed25519SigVerify attestation, OPEN_ANON_POOL_TAB]` on Solana.
+    /// If this node has an RPC URL configured, submit `OPEN_ANON_POOL_TAB` on Solana, consuming
+    /// the verified spend-proof stage `zk_stage_hex`.
     #[serde(default)]
     pub submit_onchain: bool,
-}
-
-/// Request payload for `POST /v1/pool/attest-open`: the bundle + conjunctive `Baggy` PQ leg of an
-/// open whose escrow pays the node `worker` under `terms`, which an attester verifies and signs.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PoolAttestOpenRequest {
-    pub pool_id_hex: String,
-    pub bundle_b64: String,
+    /// The spend-proof stage account (32-byte hex) in the pool's pinned verifier program: written
+    /// by this worker's fee payer and cranked to verified for this open's claim. Required with
+    /// `submit_onchain`; the chain refuses the open for any other stage.
     #[serde(default)]
-    pub pq_key_hex: Option<String>,
-    #[serde(default)]
-    pub pq_signature_b64: Option<String>,
-    pub terms: PoolTabTermsWire,
-    #[serde(default)]
-    pub refund_owner_hex: Option<String>,
-    pub current_slot: u64,
-    /// The serving worker's pubkey (32-byte hex): the escrow address, and so the claim, binds it.
-    pub worker_hex: String,
-    /// The serving worker's `OperatorNodeIdentity::operator_id` (32-byte hex), likewise bound.
-    pub worker_ed448_id_hex: String,
-}
-
-/// Response payload for `POST /v1/pool/attest-open`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PoolAttestOpenResponse {
-    pub pool_id_hex: String,
-    /// This attester's Ed25519 pubkey (32-byte hex).
-    pub attester_hex: String,
-    /// Its signature (64-byte hex) over the claim's `VERIFIED_OPEN` message.
-    pub signature_hex: String,
+    pub zk_stage_hex: Option<String>,
 }
 
 /// Response payload for `POST /v1/pool/open-tab`.
@@ -604,18 +637,9 @@ pub struct PoolOpenTabResponse {
     pub denomination: u64,
     pub spent_slot: u64,
     pub open_tab_ix_data_b64: String,
-    /// The `VERIFIED_OPEN` message (`226 B`) pinned attesters sign for this open.
-    pub attestation_message_b64: String,
-    /// This node's `pubkey || signature` (96-byte hex) over the message, if it is a pinned attester.
-    #[serde(default)]
-    pub node_attestation_hex: Option<String>,
-    /// The `k` attestations (`pubkey || signature`, 96-byte hex) of the quorum `submit_onchain`
-    /// collected, in arrival order.
-    #[serde(default)]
-    pub quorum_attestations_hex: Vec<String>,
-    /// Peers whose answers were evidence against them while collecting (`url: reason`).
-    #[serde(default)]
-    pub blamed_peers: Vec<String>,
+    /// The 32-byte statements root the pinned verifier's receipt must carry for this open (hex):
+    /// what a spend proof for this claim is staged under.
+    pub spend_statements_root_hex: String,
     #[serde(default)]
     pub tx_signature: Option<String>,
 }
@@ -668,8 +692,13 @@ fn write_http_response(
     keep_alive: bool,
 ) -> std::io::Result<()> {
     let conn = if keep_alive { "keep-alive" } else { "close" };
+    let retry = if status == STATUS_UNAVAILABLE {
+        format!("Retry-After: {PRESTAGE_RETRY_AFTER_SECS}\r\n")
+    } else {
+        String::new()
+    };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{retry}Connection: {conn}\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -825,19 +854,20 @@ pub struct WorkerServerConfig {
     pub stream_params_override: Option<StreamParams>,
     pub fee_per_prompt: u64,
     pub rpc_url: Option<String>,
-    /// Optional adversarial fault `(row, col)` adding `+1 mod Q_STREAM` to `b*` (fraud-slashing tests only).
-    pub cheat_cell: Option<(usize, usize)>,
+    /// Bounded FIFO ring of answered `Dispute58` defenses; must be at least `4,096`.
+    pub defense_cache_capacity: usize,
     /// Optional crash-persistent Ed448 anti-equivocation signer opened via
     /// [`WorkerEd448Signer::open_persistent`].
     pub ed448_signer: Option<WorkerEd448PersistentConfig>,
 }
 
 /// Adversarial fault injection mode for packed multi-row `OP_QUERY_PACKED_COMPACT` testing.
+#[cfg(any(test, feature = "fault-injection"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackedCheatMode {
-    /// Follow `WorkerServerConfig::cheat_cell` if configured, otherwise honest.
+    /// Follow [`WorkerHttpServer::set_cheat_cell`] if configured, otherwise honest.
     None,
-    /// Force honest packed execution on all matrices (overrides `WorkerServerConfig::cheat_cell`).
+    /// Force honest packed execution on all matrices (overrides the cheat cell).
     Honest,
     /// Case A packing fault: corrupts `b*[row, col] += delta mod Q_STREAM` while keeping `Y` honest.
     CorruptBStar {
@@ -884,6 +914,103 @@ struct StagedPackedSession {
     started: Mutex<BTreeSet<usize>>,
 }
 
+struct SessionSlot<S> {
+    session: Arc<S>,
+    /// `Dispute58` root of the staged key material.
+    ksk_root: [u8; 32],
+    /// Stamp of the last staging or query of this session.
+    used: u64,
+}
+
+/// Staged sessions by `(escrow, session_id)`. A session can only be replaced through its own
+/// escrow, and the table sheds the least recently used: unbilled sessions before any escrow's.
+struct SessionTable<S> {
+    slots: BTreeMap<(TabId, String), SessionSlot<S>>,
+    /// Use order: stamp -> session.
+    order: BTreeMap<u64, (TabId, String)>,
+    clock: u64,
+}
+
+impl<S> SessionTable<S> {
+    fn new() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            order: BTreeMap::new(),
+            clock: 0,
+        }
+    }
+
+    /// The session `tab` staged as `session_id`, marked as used now.
+    fn get(&mut self, tab: &TabId, session_id: &str) -> Option<Arc<S>> {
+        let key = (*tab, session_id.to_string());
+        let slot = self.slots.get_mut(&key)?;
+        self.order.remove(&slot.used);
+        self.clock += 1;
+        slot.used = self.clock;
+        let session = Arc::clone(&slot.session);
+        self.order.insert(self.clock, key);
+        Some(session)
+    }
+
+    /// Whether `tab` already staged exactly this key material as `session_id`.
+    fn holds(&self, tab: &TabId, session_id: &str, ksk_root: &[u8; 32]) -> bool {
+        self.slots
+            .get(&(*tab, session_id.to_string()))
+            .is_some_and(|slot| slot.ksk_root == *ksk_root)
+    }
+
+    fn of_tab(&self, tab: &TabId) -> impl Iterator<Item = (&(TabId, String), &SessionSlot<S>)> {
+        let tab = *tab;
+        self.slots
+            .range((tab, String::new())..)
+            .take_while(move |(key, _)| key.0 == tab)
+    }
+
+    fn least_recent_of_tab(&self, tab: &TabId) -> Option<(TabId, String)> {
+        self.of_tab(tab)
+            .min_by_key(|(_, slot)| slot.used)
+            .map(|(key, _)| key.clone())
+    }
+
+    fn remove(&mut self, key: &(TabId, String)) {
+        if let Some(slot) = self.slots.remove(key) {
+            self.order.remove(&slot.used);
+        }
+    }
+
+    fn insert(&mut self, tab: TabId, session_id: String, ksk_root: [u8; 32], session: Arc<S>) {
+        let key = (tab, session_id);
+        self.remove(&key);
+        if tab != UNBILLED_TAB {
+            while self.of_tab(&tab).count() >= MAX_SESSIONS_PER_TAB {
+                match self.least_recent_of_tab(&tab) {
+                    Some(old) => self.remove(&old),
+                    None => break,
+                }
+            }
+        }
+        while self.slots.len() >= MAX_SESSIONS {
+            let victim = self
+                .least_recent_of_tab(&UNBILLED_TAB)
+                .or_else(|| self.order.values().next().cloned());
+            match victim {
+                Some(old) => self.remove(&old),
+                None => break,
+            }
+        }
+        self.clock += 1;
+        self.order.insert(self.clock, key.clone());
+        self.slots.insert(
+            key,
+            SessionSlot {
+                session,
+                ksk_root,
+                used: self.clock,
+            },
+        );
+    }
+}
+
 /// One registered `DRGTAB01` escrow: its tick verifier and what the worker has billed to it.
 struct TabAccount {
     /// Verifies the chain above the on-chain checkpoint the escrow had at registration: its tick
@@ -897,9 +1024,55 @@ struct TabAccount {
     answered_fee: u64,
     /// Sequence number of the latest query answered (`0` before the first).
     last_seq: u64,
+    /// Ed25519 key of the escrow's payer, which signs the escrow's session binds.
+    payer: Option<[u8; 32]>,
+    /// Queries of this escrow executing now.
+    in_flight: u32,
+    /// Sessions staged since the escrow's last verified tick.
+    staged_unpaid: u32,
+    /// Unpaid queries this escrow is extended: [`TAB_CREDIT_QUERIES`], or
+    /// [`POOL_TAB_CREDIT_QUERIES`] for a pool-funded escrow.
+    credit_queries: u64,
+    /// Last slot at which the escrow can still be claimed from (`None` for a verifier registered
+    /// without its escrow account).
+    last_claim_slot: Option<u64>,
+}
+
+/// Drop every idle escrow that can no longer be claimed from at `slot`. Returns how many went.
+fn evict_expired_tabs(map: &mut BTreeMap<(TabId, AllowanceId), TabAccount>, slot: u64) -> usize {
+    let before = map.len();
+    map.retain(|_, acct| acct.in_flight > 0 || acct.last_claim_slot.is_none_or(|last| slot <= last));
+    before - map.len()
 }
 
 impl TabAccount {
+    /// The escrow's bill after one more query of `fee`, if its deposit and its credit bound
+    /// (`credit_queries`) allow that query.
+    fn billable(&self, fee: u64) -> Result<u64, (&'static str, String)> {
+        let accrued = self
+            .verifier
+            .accrued_payout()
+            .map_err(|e| ("500 Internal Server Error", e.to_string()))?;
+        let deposit = u64::from(self.verifier.max_ticks()).saturating_mul(self.verifier.unit_price());
+        let billed = self.answered_fee.saturating_add(fee);
+        if billed > deposit {
+            return Err((
+                "402 Payment Required",
+                format!("escrow deposit {deposit} cannot cover {billed} billed"),
+            ));
+        }
+        if billed > accrued.saturating_add(self.credit_queries.saturating_mul(fee)) {
+            return Err((
+                "402 Payment Required",
+                format!(
+                    "answered_fee {} exceeds accrued_payout {accrued}: pay the outstanding answer first",
+                    self.answered_fee
+                ),
+            ));
+        }
+        Ok(billed)
+    }
+
     fn highest_tick(&self) -> u32 {
         self.settled_tick + self.verifier.highest_tick()
     }
@@ -911,7 +1084,8 @@ impl TabAccount {
 }
 
 /// A query fee charged to an escrow before the query runs. Dropped without [`Self::keep`] (the
-/// query failed), the charge and its sequence number are returned.
+/// query failed), the charge and its sequence number are returned. Dropping it either way frees
+/// the escrow's execution slot.
 struct TabCharge<'a> {
     state: &'a WorkerState,
     key: (TabId, AllowanceId),
@@ -929,15 +1103,47 @@ impl TabCharge<'_> {
 
 impl Drop for TabCharge<'_> {
     fn drop(&mut self) {
-        if self.kept {
-            return;
-        }
-        if let Some(acct) = self.state.tab_verifiers.lock().unwrap().get_mut(&self.key) {
+        if let Some(acct) = self.state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.key) {
+            acct.in_flight = acct.in_flight.saturating_sub(1);
+            if self.kept {
+                return;
+            }
             acct.answered_fee = acct.answered_fee.saturating_sub(self.fee);
             if acct.last_seq == self.seq {
                 acct.last_seq = self.prev_seq;
             }
         }
+    }
+}
+
+struct DefenseCache {
+    capacity: usize,
+    entries: BTreeMap<([u8; 32], u64), Vec<StreamWorkerDefense>>,
+    fifo: VecDeque<([u8; 32], u64)>,
+}
+
+impl DefenseCache {
+    fn new(capacity: usize) -> Self {
+        Self { capacity, entries: BTreeMap::new(), fifo: VecDeque::new() }
+    }
+
+    fn insert(&mut self, key: ([u8; 32], u64), defenses: Vec<StreamWorkerDefense>) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key, defenses);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.fifo.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.fifo.push_back(key);
+        self.entries.insert(key, defenses);
+    }
+
+    fn get(&self, key: &([u8; 32], u64)) -> Option<&Vec<StreamWorkerDefense>> {
+        self.entries.get(key)
     }
 }
 
@@ -953,14 +1159,21 @@ struct WorkerState {
     security: SecurityTier,
     fee_per_prompt: u64,
     rpc_url: Option<String>,
-    cheat_cell: Option<(usize, usize)>,
+    /// Serve pool opens that are not submitted on chain ([`WorkerHttpServer::set_offline_pool_open`]).
+    #[cfg(any(test, feature = "fault-injection"))]
+    offline_pool_open: AtomicBool,
+    #[cfg(any(test, feature = "fault-injection"))]
+    cheat_cell: Mutex<Option<(usize, usize)>>,
+    #[cfg(any(test, feature = "fault-injection"))]
     packed_cheat: Mutex<PackedCheatMode>,
-    sessions: Mutex<BTreeMap<String, Arc<StagedSession>>>,
-    packed_sessions: Mutex<BTreeMap<String, Arc<StagedPackedSession>>>,
-    /// `Dispute58` defenses of answered queries, by `(tab, seq)`.
-    packed_defense_cache: Mutex<BTreeMap<([u8; 32], u64), Vec<StreamWorkerDefense>>>,
+    sessions: Mutex<SessionTable<StagedSession>>,
+    packed_sessions: Mutex<SessionTable<StagedPackedSession>>,
+    /// `Dispute58` defenses of answered queries, in a bounded FIFO by `(tab, seq)`.
+    packed_defense_cache: Mutex<DefenseCache>,
     tab_verifiers: Mutex<BTreeMap<(TabId, AllowanceId), TabAccount>>,
     anon_pools: Mutex<BTreeMap<[u8; 32], Arc<Mutex<AnonPoolLedger>>>>,
+    /// Escrows with a pool thread asleep on a prestage ([`MAX_PRESTAGE_WAITERS`]).
+    prestage_waiters: Mutex<BTreeSet<TabId>>,
     prestaged_hits: AtomicU64,
     packed_queries_served: AtomicU64,
     total_tab_ticks_verified: AtomicU64,
@@ -976,14 +1189,18 @@ impl WorkerState {
 
     /// Spawn off-critical-path wavefront `prestage_mask` (`H' * vec(ksk)`) for `matrix_idx`
     /// (and next matrix in a multi-matrix manifest!) as soon as `ksk` is staged.
+    /// `inline_fallback` says what happens when every prestage thread is taken: run the work on
+    /// the calling thread (a staging request, which is that work), or leave it unstarted and
+    /// return `false` (a query, which must not hold its pool thread).
     fn trigger_wavefront_prestage(
         &self,
         session: &Arc<StagedSession>,
         start_matrix: usize,
-    ) {
+        inline_fallback: bool,
+    ) -> bool {
         let mut to_run = Vec::new();
         {
-            let mut started = session.started.lock().unwrap();
+            let mut started = session.started.lock().unwrap_or_else(|e| e.into_inner());
             for m_idx in start_matrix..self.matrices.len() {
                 if started.insert(m_idx) {
                     if let Some(ref srv) = self.matrices[m_idx].stream {
@@ -993,91 +1210,235 @@ impl WorkerState {
             }
         }
         if to_run.is_empty() {
-            return;
+            return true;
         }
+        let Some(slot) = ThreadSlot::try_acquire(&ACTIVE_PRESTAGE_THREADS, MAX_PRESTAGE_THREADS) else {
+            if !inline_fallback {
+                let mut started = session.started.lock().unwrap_or_else(|e| e.into_inner());
+                for (m_idx, _) in &to_run {
+                    started.remove(m_idx);
+                }
+                return false;
+            }
+            Self::run_prestage(&session.uploads, &session.prestaged, to_run);
+            return true;
+        };
         let uploads = session.uploads.clone();
         let prestaged = Arc::clone(&session.prestaged);
-        let run_work = move || {
-            for (m_idx, srv) in to_run {
-                let res = srv
-                    .prestage(&uploads)
-                    .map(Arc::new)
-                    .map_err(|e| e.to_string());
-                let (lock, cv) = &*prestaged;
-                let mut map = lock.lock().unwrap();
-                map.insert(m_idx, res);
-                cv.notify_all();
-            }
-        };
-        if let Some(slot) = ThreadSlot::try_acquire(&ACTIVE_PRESTAGE_THREADS, MAX_PRESTAGE_THREADS) {
-            thread::spawn(move || {
-                let _slot = slot;
-                run_work();
-            });
-        } else {
-            // Bounded concurrency fallback: execute inline instead of unbounded thread fan-out.
-            run_work();
+        thread::spawn(move || {
+            let _slot = slot;
+            Self::run_prestage(&uploads, &prestaged, to_run);
+        });
+        true
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn run_prestage(
+        uploads: &[KskUpload],
+        prestaged: &(Mutex<BTreeMap<usize, Result<Arc<PrestagedMask>, String>>>, Condvar),
+        to_run: Vec<(usize, Arc<StreamReinsPireServer>)>,
+    ) {
+        for (m_idx, srv) in to_run {
+            let res = srv.prestage(uploads).map(Arc::new).map_err(|e| e.to_string());
+            let (lock, cv) = prestaged;
+            let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(m_idx, res);
+            cv.notify_all();
         }
     }
 
-    fn stage_session_ksk(&self, session_id: String, uploads: Vec<KskUpload>, matrix_idx: usize) {
+    /// The escrow a staging request claims, refused before any hashing if the request cannot
+    /// be admitted at all: no bind on a worker that bills, or a bind to an unknown escrow.
+    fn claimed_session_tab(&self, bind: Option<&SessionBind>) -> Result<TabId, String> {
+        match bind {
+            None if self.fee_per_prompt == 0 => Ok(UNBILLED_TAB),
+            None => Err(
+                "this worker stages key material only for a DRGTAB01 escrow: bind the session to one"
+                    .into(),
+            ),
+            Some(bind) if bind.tab == UNBILLED_TAB => Err("session bind names no escrow".into()),
+            Some(bind) if !self.tab_registered(&bind.tab) => {
+                Err("no tick verifier is registered for this escrow".into())
+            }
+            Some(bind) => Ok(bind.tab),
+        }
+    }
+
+    /// Admit new key material for `session_id` under the escrow `bind` proves. The proof is the
+    /// payer's signature over `(tab, session_id, ksk_root)` or the escrow's next unpaid tick; the
+    /// escrow must still be able to pay for a query and must not have used up its staging
+    /// credit. Runs before any prestage work.
+    fn admit_session(
+        &self,
+        session_id: &str,
+        ksk_root: &[u8; 32],
+        bind: &SessionBind,
+    ) -> Result<(), String> {
+        let mut paid_ticks = 0u32;
+        {
+            let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((_, acct)) = map
+                .range_mut((bind.tab, [0u8; 32])..=(bind.tab, [0xFFu8; 32]))
+                .next()
+            else {
+                return Err("no tick verifier is registered for this escrow".into());
+            };
+            match &bind.proof {
+                SessionProof::Payer(sig) => {
+                    let payer = acct
+                        .payer
+                        .and_then(|pk| VerifyingKey::from_bytes(&pk).ok())
+                        .ok_or_else(|| {
+                            "escrow has no Ed25519 payer key on this worker: bind the session with a tick"
+                                .to_string()
+                        })?;
+                    payer
+                        .verify_strict(
+                            &session_bind_message(&bind.tab, session_id, ksk_root),
+                            &Signature::from_bytes(sig),
+                        )
+                        .map_err(|_| {
+                            "session bind is not signed by the escrow's payer".to_string()
+                        })?;
+                }
+                SessionProof::Tick(tick) => {
+                    let local = local_tick(tick, acct.settled_tick)
+                        .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
+                    paid_ticks = acct
+                        .verifier
+                        .verify_tick(&local)
+                        .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
+                    acct.staged_unpaid = 0;
+                }
+            }
+            acct.billable(self.fee_per_prompt).map_err(|(_, msg)| msg)?;
+            if acct.staged_unpaid >= STAGE_CREDIT_SESSIONS {
+                return Err(format!(
+                    "escrow staged {} sessions since its last tick: pay before staging more",
+                    acct.staged_unpaid
+                ));
+            }
+            acct.staged_unpaid += 1;
+        }
+        self.total_tab_ticks_verified
+            .fetch_add(u64::from(paid_ticks), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Stage the key material of one session and start its prestage. The session belongs to the
+    /// escrow `bind` proves, or to nobody on a worker that charges nothing, and only its owner
+    /// can replace it. Staging the same material again changes nothing.
+    fn stage_session_ksk(
+        &self,
+        session_id: String,
+        uploads: Vec<KskUpload>,
+        matrix_idx: usize,
+        bind: Option<&SessionBind>,
+    ) -> Result<(), String> {
+        let tab = self.claimed_session_tab(bind)?;
+        let ksk_root = ksk_upload_dispute58_root(&uploads)
+            .ok_or_else(|| "non-canonical KSK residues".to_string())?;
+        if self.sessions.lock().unwrap_or_else(|e| e.into_inner()).holds(&tab, &session_id, &ksk_root) {
+            return Ok(());
+        }
+        if let Some(bind) = bind {
+            self.admit_session(&session_id, &ksk_root, bind)?;
+        }
         let staged = Arc::new(StagedSession {
             uploads,
             prestaged: Arc::new((Mutex::new(BTreeMap::new()), Condvar::new())),
             started: Mutex::new(BTreeSet::new()),
         });
-        {
-            let mut sessions = self.sessions.lock().unwrap();
-            if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&session_id) {
-                if let Some(oldest) = sessions.keys().next().cloned() {
-                    sessions.remove(&oldest);
-                }
-            }
-            sessions.insert(session_id, Arc::clone(&staged));
-        }
-        self.trigger_wavefront_prestage(&staged, matrix_idx.min(self.matrices.len().saturating_sub(1)));
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tab, session_id, ksk_root, Arc::clone(&staged));
+        self.trigger_wavefront_prestage(
+            &staged,
+            matrix_idx.min(self.matrices.len().saturating_sub(1)),
+            true,
+        );
+        Ok(())
     }
 
     fn wait_prestaged(
         &self,
+        tab: TabId,
         session: &Arc<StagedSession>,
         matrix_idx: usize,
-    ) -> Result<Arc<PrestagedMask>, String> {
-        self.trigger_wavefront_prestage(session, matrix_idx);
-        let deadline = Instant::now() + PRESTAGE_WAIT_TIMEOUT;
-        let (lock, cv) = &*session.prestaged;
-        let mut map = lock.lock().unwrap();
-        loop {
-            if let Some(res) = map.get(&matrix_idx) {
-                return res.clone();
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(format!(
-                    "prestage timed out after {}s for matrix {matrix_idx}",
-                    PRESTAGE_WAIT_TIMEOUT.as_secs()
-                ));
-            };
-            let (next_map, wait_res) = cv.wait_timeout(map, remaining).unwrap();
-            map = next_map;
-            if wait_res.timed_out() && !map.contains_key(&matrix_idx) {
-                return Err(format!(
-                    "prestage timed out after {}s for matrix {matrix_idx}",
-                    PRESTAGE_WAIT_TIMEOUT.as_secs()
-                ));
-            }
+    ) -> Result<Arc<PrestagedMask>, PrestageWaitError> {
+        let started = self.trigger_wavefront_prestage(session, matrix_idx, false);
+        let ready = session
+            .prestaged
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&matrix_idx);
+        if !started && !ready {
+            return Err(PrestageWaitError::Busy);
+        }
+        wait_prestage_result(&self.prestage_waiters, tab, &*session.prestaged, matrix_idx)
+    }
+
+    /// Whether a pool open that is not submitted on chain is served. Never in a production build.
+    fn offline_pool_open(&self) -> bool {
+        #[cfg(any(test, feature = "fault-injection"))]
+        {
+            self.offline_pool_open.load(Ordering::Relaxed)
+        }
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        {
+            false
         }
     }
 
+    /// The chain's current slot, from the worker's own RPC.
+    fn chain_slot(&self) -> Option<u64> {
+        let rpc = RpcChainClient::new(self.rpc_url.as_deref()?).ok()?;
+        rpc.get_slot().ok()
+    }
+
+    /// Bind a signed receipt to the worker's clock, not the client's chosen challenge window.
+    /// With an RPC configured, clock failure is fatal rather than silently disabling enforcement.
+    fn checked_receipt_slot(&self, min_slot: u64) -> Result<u64, String> {
+        if self.rpc_url.is_none() {
+            return Ok(min_slot);
+        }
+        let current = self
+            .chain_slot()
+            .ok_or_else(|| "worker slot clock unavailable; refusing to sign a receipt".to_string())?;
+        receipt_slot_at(current, min_slot)
+    }
+
+    /// Whether the escrow table has room for one more, after dropping the escrows that expired
+    /// before `slot` if it is full.
+    fn tab_capacity_at(&self, slot: Option<u64>) -> bool {
+        let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_TABS {
+            if let Some(slot) = slot {
+                evict_expired_tabs(&mut map, slot);
+            }
+        }
+        map.len() < MAX_TABS
+    }
+
     /// Start verifying the ticks of one escrow. Refuses a second registration of the same escrow
-    /// (it would forget the ticks and the bill of the first) and a full table.
+    /// (it would forget the ticks and the bill of the first) and a table still full once its
+    /// expired escrows are dropped.
     fn register_tab(
         &self,
         verifier: TabTickVerifier,
         settled_tick: u32,
         address: Address,
+        payer: Option<[u8; 32]>,
+        credit_queries: u64,
+        last_claim_slot: Option<u64>,
     ) -> Result<(), String> {
         let tab = verifier.tab_id();
-        let mut map = self.tab_verifiers.lock().unwrap();
+        if self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_TABS {
+            self.tab_capacity_at(self.chain_slot());
+        }
+        let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
         if map.range((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next().is_some() {
             return Err("escrow is already registered on this worker".into());
         }
@@ -1092,6 +1453,11 @@ impl WorkerState {
                 address,
                 answered_fee: 0,
                 last_seq: 0,
+                payer,
+                in_flight: 0,
+                staged_unpaid: 0,
+                credit_queries,
+                last_claim_slot,
             },
         );
         Ok(())
@@ -1101,7 +1467,7 @@ impl WorkerState {
     fn tab_registered(&self, tab: &TabId) -> bool {
         self.tab_verifiers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .range((*tab, [0u8; 32])..=(*tab, [0xFFu8; 32]))
             .next()
             .is_some()
@@ -1135,13 +1501,28 @@ impl WorkerState {
                 self.model_id
             ));
         }
-        self.register_tab(*session.verifier(), session.escrow().settled_tick, tab)
+        let escrow = session.escrow();
+        // An escrow whose ticks are not named by its own address was funded from a pool.
+        let credit_queries = if escrow.payword_id == tab.to_bytes() {
+            TAB_CREDIT_QUERIES
+        } else {
+            POOL_TAB_CREDIT_QUERIES
+        };
+        self.register_tab(
+            *session.verifier(),
+            escrow.settled_tick,
+            tab,
+            Some(escrow.payer),
+            credit_queries,
+            Some(last_claim_slot(escrow.expiry_slot, escrow.claim_grace_slots)),
+        )
     }
 
     /// Charge `fee` for query `seq` to escrow `tab` before running it. The worker serves an
     /// escrow only if it holds its verifier, only in increasing `seq`, only inside the deposit,
-    /// and only inside the credit bound [`TAB_CREDIT_QUERIES`]. An all-zero `tab` is an unbilled
-    /// query, which only a worker charging nothing serves.
+    /// only inside the credit bound [`TAB_CREDIT_QUERIES`], and only [`MAX_INFLIGHT_PER_TAB`] at
+    /// a time. An all-zero `tab` is an unbilled query, which only a worker charging nothing
+    /// serves.
     fn charge_tab(
         &self,
         tab: &TabId,
@@ -1158,7 +1539,7 @@ impl WorkerState {
                 ))
             };
         }
-        let mut map = self.tab_verifiers.lock().unwrap();
+        let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
         let Some((key, acct)) = map
             .range_mut((*tab, [0u8; 32])..=(*tab, [0xFFu8; 32]))
             .next()
@@ -1174,27 +1555,13 @@ impl WorkerState {
                 format!("seq {seq} is not above the last answered seq {}", acct.last_seq),
             ));
         }
-        let accrued = acct
-            .verifier
-            .accrued_payout()
-            .map_err(|e| ("500 Internal Server Error", e.to_string()))?;
-        let deposit = u64::from(acct.verifier.max_ticks()).saturating_mul(acct.verifier.unit_price());
-        let billed = acct.answered_fee.saturating_add(fee);
-        if billed > deposit {
+        if acct.in_flight >= MAX_INFLIGHT_PER_TAB {
             return Err((
-                "402 Payment Required",
-                format!("escrow deposit {deposit} cannot cover {billed} billed"),
+                "429 Too Many Requests",
+                format!("escrow already has {} queries executing", acct.in_flight),
             ));
         }
-        if billed > accrued.saturating_add(TAB_CREDIT_QUERIES.saturating_mul(fee)) {
-            return Err((
-                "402 Payment Required",
-                format!(
-                    "answered_fee {} exceeds accrued_payout {accrued}: pay the outstanding answer first",
-                    acct.answered_fee
-                ),
-            ));
-        }
+        let billed = acct.billable(fee)?;
         let charge = TabCharge {
             state: self,
             key: *key,
@@ -1205,17 +1572,15 @@ impl WorkerState {
         };
         acct.answered_fee = billed;
         acct.last_seq = seq;
+        acct.in_flight += 1;
         Ok(Some(charge))
     }
 
     fn cache_defenses(&self, tab: [u8; 32], seq: u64, defenses: Vec<StreamWorkerDefense>) {
-        let mut cache = self.packed_defense_cache.lock().unwrap();
-        if cache.len() >= MAX_DEFENSE_CACHE_PER_TAB * 8 {
-            if let Some(first_key) = cache.keys().next().copied() {
-                cache.remove(&first_key);
-            }
-        }
-        cache.insert((tab, seq), defenses);
+        self.packed_defense_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((tab, seq), defenses);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1230,6 +1595,9 @@ impl WorkerState {
         query: &[u8],
         session_id: &str,
     ) -> Result<(SignedStreamReceipt, StreamResponse), (&'static str, String)> {
+        let issued_slot = self
+            .checked_receipt_slot(min_slot)
+            .map_err(|e| ("400 Bad Request", e))?;
         let slot = self
             .matrix(matrix_idx)
             .map_err(|e| ("400 Bad Request", e))?;
@@ -1240,10 +1608,9 @@ impl WorkerState {
         let staged = self
             .sessions
             .lock()
-            .unwrap()
-            .get(session_id)
-            .cloned()
-            .ok_or_else(|| ("404 Not Found", "unknown session_id".into()))?;
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tab, session_id)
+            .ok_or_else(|| ("404 Not Found", "unknown session_id for this escrow".into()))?;
         let lp = &srv.layer.public;
         let stream_query = stream_query_from_bytes(lp.layer, m_rows as usize, lp.k, query).ok_or((
             "400 Bad Request",
@@ -1251,25 +1618,21 @@ impl WorkerState {
         ))?;
         let charge = self.charge_tab(&tab, seq, fee)?;
         let prestaged = self
-            .wait_prestaged(&staged, matrix_idx)
-            .map_err(|e| ("400 Bad Request", e))?;
+            .wait_prestaged(tab, &staged, matrix_idx)
+            .map_err(PrestageWaitError::into_http)?;
         self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
         // `Y` stays unopened: the signed receipt commits the worker to its `y_root`.
-        let (mut resp, scan) = srv
+        let (resp, scan) = srv
             .respond(&stream_query, &prestaged)
             .map_err(|e| ("400 Bad Request", e.to_string()))?;
-        if let Some((row, col)) = self.cheat_cell {
-            let idx = row * resp.n_cols + col;
-            if idx < resp.b_star.len() {
-                resp.b_star[idx] = (resp.b_star[idx] + 1) % Q_STREAM;
-            }
-        }
+        #[cfg(any(test, feature = "fault-injection"))]
+        let resp = self.with_stream_fault(resp);
         let (receipt, defense) = produce_signed_stream_receipt_from_scan(
             tab,
             self.model_id,
             matrix_idx as u32,
             seq,
-            min_slot,
+            issued_slot,
             fee,
             &stream_query,
             &staged.uploads,
@@ -1284,6 +1647,72 @@ impl WorkerState {
             charge.keep();
         }
         Ok((receipt, resp))
+    }
+
+    /// A stream answer with the configured cheat cell of `b*` corrupted.
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn with_stream_fault(&self, mut resp: StreamResponse) -> StreamResponse {
+        use dark_pouw::stream_reinspire::Q_STREAM;
+        if let Some((row, col)) = *self.cheat_cell.lock().unwrap_or_else(|e| e.into_inner()) {
+            let idx = row * resp.n_cols + col;
+            if idx < resp.b_star.len() {
+                resp.b_star[idx] = (resp.b_star[idx] + 1) % Q_STREAM;
+            }
+        }
+        resp
+    }
+
+    /// Apply the configured [`PackedCheatMode`] (or the cheat cell) to a packed answer; returns
+    /// the possibly corrupted `Y`.
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn with_packed_fault(
+        &self,
+        matrix_idx: usize,
+        resp: &mut dark_pouw::stream_reinspire::PackedStreamResponse,
+        mut y_row_major: Vec<u64>,
+    ) -> Vec<u64> {
+        use dark_pouw::stream_reinspire::Q_STREAM;
+        let active_cheat = *self.packed_cheat.lock().unwrap_or_else(|e| e.into_inner());
+        match active_cheat {
+            PackedCheatMode::CorruptBStar {
+                matrix_idx: target_m,
+                row,
+                col,
+                delta,
+            } => {
+                if target_m.is_none_or(|m| m == matrix_idx) {
+                    let idx = row * resp.n_cols + col;
+                    if idx < resp.b_star.len() {
+                        resp.b_star[idx] = (resp.b_star[idx] + (delta % Q_STREAM)) % Q_STREAM;
+                    }
+                }
+            }
+            PackedCheatMode::CorruptYAndBStar {
+                matrix_idx: target_m,
+                row,
+                col,
+                delta,
+            } => {
+                if target_m.is_none_or(|m| m == matrix_idx) {
+                    let idx = row * resp.n_cols + col;
+                    if idx < resp.b_star.len() {
+                        let d = delta % Q_STREAM;
+                        y_row_major[idx] = (y_row_major[idx] + d) % Q_STREAM;
+                        resp.b_star[idx] = (resp.b_star[idx] + d) % Q_STREAM;
+                    }
+                }
+            }
+            PackedCheatMode::Honest => {}
+            PackedCheatMode::None => {
+                if let Some((row, col)) = *self.cheat_cell.lock().unwrap_or_else(|e| e.into_inner()) {
+                    let idx = row * resp.n_cols + col;
+                    if idx < resp.b_star.len() {
+                        resp.b_star[idx] = (resp.b_star[idx] + 1) % Q_STREAM;
+                    }
+                }
+            }
+        }
+        y_row_major
     }
 
     fn resolve_packed_block_cols(
@@ -1331,7 +1760,7 @@ impl WorkerState {
             .w_mat_root
             .ok_or_else(|| format!("matrix {matrix_idx} has no Dispute58 W root"))?;
         let key = (packed_rows, block_cols);
-        if let Some(existing) = slot.packed.lock().unwrap().get(&key).cloned() {
+        if let Some(existing) = slot.packed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
             return Ok((existing, iw));
         }
         let (layer, _mask_pub) = PackedStreamServerLayer::setup(
@@ -1359,19 +1788,21 @@ impl WorkerState {
             h_mat_roots_per_row,
             case_a_len,
         });
-        let mut map = slot.packed.lock().unwrap();
+        let mut map = slot.packed.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(key).or_insert_with(|| Arc::clone(&built));
         Ok((Arc::clone(entry), iw))
     }
 
+    /// See [`Self::trigger_wavefront_prestage`] for `inline_fallback` and the result.
     fn trigger_wavefront_packed_prestage(
         self: &Arc<Self>,
         session: &Arc<StagedPackedSession>,
         start_matrix: usize,
-    ) {
+        inline_fallback: bool,
+    ) -> bool {
         let mut indices = Vec::new();
         {
-            let mut started = session.started.lock().unwrap();
+            let mut started = session.started.lock().unwrap_or_else(|e| e.into_inner());
             for m_idx in start_matrix..self.matrices.len() {
                 if started.insert(m_idx) && self.matrices[m_idx].int_weight.is_some() {
                     indices.push(m_idx);
@@ -1379,7 +1810,15 @@ impl WorkerState {
             }
         }
         if indices.is_empty() {
-            return;
+            return true;
+        }
+        let slot = ThreadSlot::try_acquire(&ACTIVE_PRESTAGE_THREADS, MAX_PRESTAGE_THREADS);
+        if slot.is_none() && !inline_fallback {
+            let mut started = session.started.lock().unwrap_or_else(|e| e.into_inner());
+            for m_idx in &indices {
+                started.remove(m_idx);
+            }
+            return false;
         }
         let st = Arc::clone(self);
         let sess = Arc::clone(session);
@@ -1399,12 +1838,12 @@ impl WorkerState {
                     Ok(Arc::new(pre))
                 })();
                 let (lock, cv) = &*sess.prestaged;
-                let mut map = lock.lock().unwrap();
+                let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
                 map.insert(m_idx, res);
                 cv.notify_all();
             }
         };
-        if let Some(slot) = ThreadSlot::try_acquire(&ACTIVE_PRESTAGE_THREADS, MAX_PRESTAGE_THREADS) {
+        if let Some(slot) = slot {
             thread::spawn(move || {
                 let _slot = slot;
                 run_work();
@@ -1412,6 +1851,7 @@ impl WorkerState {
         } else {
             run_work();
         }
+        true
     }
 
     fn stage_packed_session_ksk(
@@ -1421,7 +1861,17 @@ impl WorkerState {
         explicit_block_cols: usize,
         upload: KskUpload,
         matrix_idx: usize,
-    ) {
+        bind: Option<&SessionBind>,
+    ) -> Result<(), String> {
+        let tab = self.claimed_session_tab(bind)?;
+        let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&upload))
+            .ok_or_else(|| "non-canonical packed KSK residues".to_string())?;
+        if self.packed_sessions.lock().unwrap_or_else(|e| e.into_inner()).holds(&tab, &session_id, &ksk_root) {
+            return Ok(());
+        }
+        if let Some(bind) = bind {
+            self.admit_session(&session_id, &ksk_root, bind)?;
+        }
         let staged = Arc::new(StagedPackedSession {
             packed_rows,
             explicit_block_cols,
@@ -1429,49 +1879,35 @@ impl WorkerState {
             prestaged: Arc::new((Mutex::new(BTreeMap::new()), Condvar::new())),
             started: Mutex::new(BTreeSet::new()),
         });
-        {
-            let mut sessions = self.packed_sessions.lock().unwrap();
-            if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&session_id) {
-                if let Some(oldest) = sessions.keys().next().cloned() {
-                    sessions.remove(&oldest);
-                }
-            }
-            sessions.insert(session_id, Arc::clone(&staged));
-        }
+        self.packed_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tab, session_id, ksk_root, Arc::clone(&staged));
         self.trigger_wavefront_packed_prestage(
             &staged,
             matrix_idx.min(self.matrices.len().saturating_sub(1)),
+            true,
         );
+        Ok(())
     }
 
     fn wait_packed_prestaged(
         self: &Arc<Self>,
+        tab: TabId,
         session: &Arc<StagedPackedSession>,
         matrix_idx: usize,
-    ) -> Result<Arc<PackedPrestagedMask>, String> {
-        self.trigger_wavefront_packed_prestage(session, matrix_idx);
-        let deadline = Instant::now() + PRESTAGE_WAIT_TIMEOUT;
-        let (lock, cv) = &*session.prestaged;
-        let mut map = lock.lock().unwrap();
-        loop {
-            if let Some(res) = map.get(&matrix_idx) {
-                return res.clone();
-            }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(format!(
-                    "packed prestage timed out after {}s for matrix {matrix_idx}",
-                    PRESTAGE_WAIT_TIMEOUT.as_secs()
-                ));
-            };
-            let (next_map, wait_res) = cv.wait_timeout(map, remaining).unwrap();
-            map = next_map;
-            if wait_res.timed_out() && !map.contains_key(&matrix_idx) {
-                return Err(format!(
-                    "packed prestage timed out after {}s for matrix {matrix_idx}",
-                    PRESTAGE_WAIT_TIMEOUT.as_secs()
-                ));
-            }
+    ) -> Result<Arc<PackedPrestagedMask>, PrestageWaitError> {
+        let started = self.trigger_wavefront_packed_prestage(session, matrix_idx, false);
+        let ready = session
+            .prestaged
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&matrix_idx);
+        if !started && !ready {
+            return Err(PrestageWaitError::Busy);
         }
+        wait_prestage_result(&self.prestage_waiters, tab, &*session.prestaged, matrix_idx)
     }
 
     fn execute_packed_query(
@@ -1488,10 +1924,9 @@ impl WorkerState {
         let staged = self
             .packed_sessions
             .lock()
-            .unwrap()
-            .get(&req.session_id)
-            .cloned()
-            .ok_or_else(|| "unknown packed session_id".to_string())?;
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&req.tab, &req.session_id)
+            .ok_or_else(|| "unknown packed session_id for this escrow".to_string())?;
         if staged.packed_rows != req.query.packed_rows {
             return Err(format!(
                 "packed query rows {} != staged packed_rows {}",
@@ -1506,7 +1941,9 @@ impl WorkerState {
             req.query.block_cols,
         )?;
         let pre = if req.query.block_cols == expected_bc {
-            let p = self.wait_packed_prestaged(&staged, matrix_idx)?;
+            let p = self
+                .wait_packed_prestaged(req.tab, &staged, matrix_idx)
+                .map_err(PrestageWaitError::into_message)?;
             self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
             p
         } else {
@@ -1546,6 +1983,11 @@ impl WorkerState {
             }
         }
 
+        let issued_slot = if self.ed448_signer.is_some() {
+            Some(self.checked_receipt_slot(req.min_slot)?)
+        } else {
+            None
+        };
         let charge = self
             .charge_tab(&req.tab, req.seq, req.fee)
             .map_err(|(_, msg)| msg)?;
@@ -1553,49 +1995,9 @@ impl WorkerState {
             .layer
             .apply_prestaged_scan(&iw, &req.query, &pre)
             .ok_or_else(|| "PackedStreamServerLayer refused query".to_string())?;
-        let mut y_row_major = scan.y().to_vec();
-
-        // Apply configured adversarial cheat (explicit PackedCheatMode or WorkerServerConfig::cheat_cell).
-        let active_cheat = *self.packed_cheat.lock().unwrap();
-        match active_cheat {
-            PackedCheatMode::CorruptBStar {
-                matrix_idx: target_m,
-                row,
-                col,
-                delta,
-            } => {
-                if target_m.is_none_or(|m| m == matrix_idx) {
-                    let idx = row * resp.n_cols + col;
-                    if idx < resp.b_star.len() {
-                        resp.b_star[idx] = (resp.b_star[idx] + (delta % Q_STREAM)) % Q_STREAM;
-                    }
-                }
-            }
-            PackedCheatMode::CorruptYAndBStar {
-                matrix_idx: target_m,
-                row,
-                col,
-                delta,
-            } => {
-                if target_m.is_none_or(|m| m == matrix_idx) {
-                    let idx = row * resp.n_cols + col;
-                    if idx < resp.b_star.len() {
-                        let d = delta % Q_STREAM;
-                        y_row_major[idx] = (y_row_major[idx] + d) % Q_STREAM;
-                        resp.b_star[idx] = (resp.b_star[idx] + d) % Q_STREAM;
-                    }
-                }
-            }
-            PackedCheatMode::Honest => {}
-            PackedCheatMode::None => {
-                if let Some((row, col)) = self.cheat_cell {
-                    let idx = row * resp.n_cols + col;
-                    if idx < resp.b_star.len() {
-                        resp.b_star[idx] = (resp.b_star[idx] + 1) % Q_STREAM;
-                    }
-                }
-            }
-        }
+        let y_row_major = scan.y().to_vec();
+        #[cfg(any(test, feature = "fault-injection"))]
+        let y_row_major = self.with_packed_fault(matrix_idx, &mut resp, y_row_major);
 
         let y_batch_root = build_y58_tree(&y_row_major)
             .ok_or_else(|| "non-canonical packed Y residues".to_string())?
@@ -1608,7 +2010,7 @@ impl WorkerState {
         let fee = req.fee;
         let (ed448_bundle, receipt_digest) = match self.ed448_signer.as_ref() {
             Some(signer_mtx) => {
-                let mut signer = signer_mtx.lock().unwrap();
+                let mut signer = signer_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 let rc_unsigned = WorkerStreamReceipt {
                     channel: req.tab,
                     worker: signer.verifying_key(),
@@ -1616,7 +2018,7 @@ impl WorkerState {
                     matrix_idx: matrix_idx as u32,
                     m_rows: req.query.packed_rows as u32,
                     seq: req.seq,
-                    issued_slot: req.min_slot,
+                    issued_slot: issued_slot.expect("checked before signing a packed receipt"),
                     query_root,
                     ksk_root,
                     y_root: y_batch_root,
@@ -1625,13 +2027,19 @@ impl WorkerState {
                     signature: Ed448Signature([0u8; ED448_SIGNATURE_LEN]),
                     pq: dreggference_wire::pq_receipt::PqAttestation::UNSIGNED,
                 };
-                let (signed_rc, commit_sig) = signer
+                let (signed_rc, commit_sig, commitment_pq) = signer
                     .sign_receipt_and_commitment(rc_unsigned)
                     .map_err(|e| format!("WorkerEd448Signer refused packed receipt: {e}"))?;
+                if signed_rc.mldsa44_pk_hash() != self.receipt_pq.pk_hash()
+                    || commitment_pq.pk != signed_rc.pq.pk
+                {
+                    return Err("worker receipt and fraud-statement ML-DSA-44 keys diverged".into());
+                }
                 let dig = signed_rc.digest();
                 let bundle = PackedEd448ReceiptBundle {
                     receipt: signed_rc,
                     commitment_sig: commit_sig.0,
+                    commitment_pq_sig: commitment_pq.signature,
                     epoch: signer.epoch(),
                     pq_root: signer.pq_root(),
                 };
@@ -1687,7 +2095,7 @@ impl WorkerState {
     /// escrow's highest verified tick and total payout as the escrow numbers them.
     fn verify_tab_tick_wire(&self, wire: &[u8]) -> Result<PayTabTickBinResp, String> {
         let tick = decode_pay_tab_tick_req(wire).map_err(|e| e.to_string())?;
-        let mut map = self.tab_verifiers.lock().unwrap();
+        let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
         let acct = map
             .get_mut(&(tick.tab_id, tick.allowance_id))
             .ok_or_else(|| "unknown (tab_id, allowance_id) PayWord verifier".to_string())?;
@@ -1697,6 +2105,7 @@ impl WorkerState {
             .verifier
             .verify_tick(&local)
             .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
+        acct.staged_unpaid = 0;
         let reply = PayTabTickBinResp {
             delta_ticks: delta,
             highest_tick: acct.highest_tick(),
@@ -1718,6 +2127,12 @@ pub struct WorkerHttpServer {
 
 impl WorkerHttpServer {
     pub fn start(bind_addr: &str, cfg: WorkerServerConfig) -> Result<Self, NodeError> {
+        if cfg.defense_cache_capacity < MIN_DEFENSE_CACHE_CAPACITY {
+            return Err(NodeError::Http(format!(
+                "defense_cache_capacity {} is below the {MIN_DEFENSE_CACHE_CAPACITY}-entry dispute-retention floor",
+                cfg.defense_cache_capacity
+            )));
+        }
         let seed: [u8; 32] = cfg.worker_keypair.to_bytes()[..32].try_into().unwrap();
         let receipt_pq = match cfg.ed448_signer.as_ref() {
             Some(edcfg) => crate::receipt_pq::ReceiptPqKey::from_ed448(&edcfg.signing_key),
@@ -1796,13 +2211,18 @@ impl WorkerHttpServer {
             security: cfg.security,
             fee_per_prompt: cfg.fee_per_prompt,
             rpc_url: cfg.rpc_url,
-            cheat_cell: cfg.cheat_cell,
+            #[cfg(any(test, feature = "fault-injection"))]
+            offline_pool_open: AtomicBool::new(false),
+            #[cfg(any(test, feature = "fault-injection"))]
+            cheat_cell: Mutex::new(None),
+            #[cfg(any(test, feature = "fault-injection"))]
             packed_cheat: Mutex::new(PackedCheatMode::None),
-            sessions: Mutex::new(BTreeMap::new()),
-            packed_sessions: Mutex::new(BTreeMap::new()),
-            packed_defense_cache: Mutex::new(BTreeMap::new()),
+            sessions: Mutex::new(SessionTable::new()),
+            packed_sessions: Mutex::new(SessionTable::new()),
+            packed_defense_cache: Mutex::new(DefenseCache::new(cfg.defense_cache_capacity)),
             tab_verifiers: Mutex::new(BTreeMap::new()),
             anon_pools: Mutex::new(BTreeMap::new()),
+            prestage_waiters: Mutex::new(BTreeSet::new()),
             prestaged_hits: AtomicU64::new(0),
             packed_queries_served: AtomicU64::new(0),
             total_tab_ticks_verified: AtomicU64::new(0),
@@ -1894,10 +2314,32 @@ impl WorkerHttpServer {
     /// Register a post-quantum `PayWord` [`TabTickVerifier`] on this worker server so incoming
     /// `OP_PAY_TAB_TICK` (`108 B` `DTIK0001`) frames are verified in `~114 ns` and queries billed
     /// to its escrow are served. The verifier's chain starts at the escrow's `pay_root`, and the
-    /// escrow account is taken to be at the verifier's `tab_id`.
-    pub fn register_tab_verifier(&self, verifier: TabTickVerifier) -> Result<(), NodeError> {
+    /// escrow account is taken to be at the verifier's `tab_id`. `payer` is the Ed25519 key that
+    /// signs the escrow's session binds; without one its sessions are bound by tick only.
+    pub fn register_tab_verifier(
+        &self,
+        verifier: TabTickVerifier,
+        payer: Option<[u8; 32]>,
+    ) -> Result<(), NodeError> {
         let address = Address::new_from_array(verifier.tab_id());
-        self.state.register_tab(verifier, 0, address).map_err(NodeError::Http)
+        self.state
+            .register_tab(verifier, 0, address, payer, TAB_CREDIT_QUERIES, None)
+            .map_err(NodeError::Http)
+    }
+
+    /// Serve pool opens that this worker does not submit on chain (`submit_onchain == false`, or
+    /// no RPC configured), taking the opener's `current_slot`. Such an escrow does not exist and
+    /// its ticks pay nothing: this is for tests of bundle verification and of the open's wire.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn set_offline_pool_open(&self, on: bool) {
+        self.state.offline_pool_open.store(on, Ordering::Relaxed);
+    }
+
+    /// Exempt `relay` from the per-address connection cap: it is an onion exit or a proxy that
+    /// carries many clients on one source address. Loopback peers are exempt already. Clients
+    /// behind it are still bounded per escrow.
+    pub fn trust_relay(&self, relay: std::net::IpAddr) {
+        crate::connections::HTTP_REQUESTS.trust_relay(relay);
     }
 
     /// Register a verifier pinned to the `DRGTAB01` escrow account bytes `account_data` at `tab`.
@@ -1917,7 +2359,7 @@ impl WorkerHttpServer {
         self.state
             .tab_verifiers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(*tab_id, *allowance_id))
             .map(|a| absolute_voucher(&a.verifier, a.settled_tick))
     }
@@ -1928,7 +2370,7 @@ impl WorkerHttpServer {
         tab_id: &TabId,
         allowance_id: &AllowanceId,
     ) -> Option<(u32, u64)> {
-        let map = self.state.tab_verifiers.lock().unwrap();
+        let map = self.state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
         let a = map.get(&(*tab_id, *allowance_id))?;
         Some((a.highest_tick(), a.total_payout()))
     }
@@ -1936,13 +2378,20 @@ impl WorkerHttpServer {
     /// Fees of every query this worker answered on `(tab_id, allowance_id)` since it registered
     /// the escrow.
     pub fn tab_answered_fee(&self, tab_id: &TabId, allowance_id: &AllowanceId) -> Option<u64> {
-        let map = self.state.tab_verifiers.lock().unwrap();
+        let map = self.state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&(*tab_id, *allowance_id)).map(|a| a.answered_fee)
     }
 
+    /// Corrupt `b*[row, col]` by `+1 mod Q_STREAM` in every answer (`None`: answer honestly).
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn set_cheat_cell(&self, cell: Option<(usize, usize)>) {
+        *self.state.cheat_cell.lock().unwrap_or_else(|e| e.into_inner()) = cell;
+    }
+
     /// Configure adversarial fault injection for packed multi-row `OP_QUERY_PACKED_COMPACT` calls.
+    #[cfg(any(test, feature = "fault-injection"))]
     pub fn set_packed_cheat_mode(&self, mode: PackedCheatMode) {
-        *self.state.packed_cheat.lock().unwrap() = mode;
+        *self.state.packed_cheat.lock().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
     /// Retrieve cached per-row [`StreamWorkerDefense`] bundles retained for `(tab, seq)` so
@@ -1951,7 +2400,7 @@ impl WorkerHttpServer {
         self.state
             .packed_defense_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(*tab, seq))
             .cloned()
     }
@@ -1965,7 +2414,7 @@ impl WorkerHttpServer {
         self.state
             .ed448_signer
             .as_ref()
-            .map(|s| s.lock().unwrap().verifying_key())
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).verifying_key())
     }
 
     /// Sign (or return the idempotently cached) `CorruptStreamColumn` commitment via the worker's
@@ -1979,7 +2428,7 @@ impl WorkerHttpServer {
             .ed448_signer
             .as_ref()
             .ok_or(WorkerSignerError::SignerNotConfigured)?;
-        signer.lock().unwrap().sign_commitment(receipt)
+        signer.lock().unwrap_or_else(|e| e.into_inner()).sign_commitment(receipt)
     }
 
     /// Start the worker HTTP server and register a `DRGPOOL2` anonymous Merkle pool in one call.
@@ -2008,14 +2457,14 @@ impl WorkerHttpServer {
         self.state
             .anon_pools
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(pool_id, Arc::new(Mutex::new(ledger)));
         Ok(pda)
     }
 
     pub fn anon_pool_state(&self, pool_id: &[u8; 32]) -> Option<AnonPoolState<Box<[u8]>>> {
-        let ledger = self.state.anon_pools.lock().unwrap().get(pool_id).cloned()?;
-        let guard = ledger.lock().unwrap();
+        let ledger = self.state.anon_pools.lock().unwrap_or_else(|e| e.into_inner()).get(pool_id).cloned()?;
+        let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
         Some(guard.state().clone())
     }
 
@@ -2024,8 +2473,8 @@ impl WorkerHttpServer {
         pool_id: &[u8; 32],
         nullifier: &[u8; 32],
     ) -> Option<PoolNullifierRecord> {
-        let ledger = self.state.anon_pools.lock().unwrap().get(pool_id).cloned()?;
-        let guard = ledger.lock().unwrap();
+        let ledger = self.state.anon_pools.lock().unwrap_or_else(|e| e.into_inner()).get(pool_id).cloned()?;
+        let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
         guard.nullifier_record(nullifier).copied()
     }
 
@@ -2113,10 +2562,15 @@ fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgB
             None => DrgBinFrame::error(sid, "StreamReinsPIRe not enabled for matrix_idx"),
         },
         OP_STAGE_KSK => match StageKskBin::decode(&frame.payload) {
-            Ok(staged) => {
-                state.stage_session_ksk(staged.session_id, staged.uploads, m_idx);
-                DrgBinFrame::response(sid, OP_STAGE_KSK, 0, frame.matrix_idx, vec![1])
-            }
+            Ok(staged) => match state.stage_session_ksk(
+                staged.session_id,
+                staged.uploads,
+                m_idx,
+                staged.bind.as_ref(),
+            ) {
+                Ok(()) => DrgBinFrame::response(sid, OP_STAGE_KSK, 0, frame.matrix_idx, vec![1]),
+                Err(msg) => DrgBinFrame::error(sid, msg),
+            },
             Err(e) => DrgBinFrame::error(sid, e.to_string()),
         },
         OP_QUERY_COMPACT => {
@@ -2165,22 +2619,23 @@ fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgB
             }
         }
         OP_STAGE_PACKED_KSK => match StagePackedKskBin::decode(&frame.payload) {
-            Ok(staged) => {
-                state.stage_packed_session_ksk(
-                    staged.session_id,
-                    staged.packed_rows as usize,
-                    staged.block_cols as usize,
-                    staged.upload,
-                    m_idx,
-                );
-                DrgBinFrame::response(
+            Ok(staged) => match state.stage_packed_session_ksk(
+                staged.session_id,
+                staged.packed_rows as usize,
+                staged.block_cols as usize,
+                staged.upload,
+                m_idx,
+                staged.bind.as_ref(),
+            ) {
+                Ok(()) => DrgBinFrame::response(
                     sid,
                     OP_STAGE_PACKED_KSK,
                     FLAG_PACKED_MULTI_ROW,
                     frame.matrix_idx,
                     vec![1],
-                )
-            }
+                ),
+                Err(msg) => DrgBinFrame::error(sid, msg),
+            },
             Err(e) => DrgBinFrame::error(sid, e.to_string()),
         },
         OP_QUERY_PACKED_COMPACT => {
@@ -2247,7 +2702,7 @@ fn build_worker_info(state: &WorkerState) -> WorkerInfoResponse {
         ed448_pubkey_hex: state
             .ed448_signer
             .as_ref()
-            .map(|s| hex_encode(s.lock().unwrap().verifying_key().as_bytes())),
+            .map(|s| hex_encode(s.lock().unwrap_or_else(|e| e.into_inner()).verifying_key().as_bytes())),
     }
 }
 
@@ -2263,7 +2718,7 @@ fn handle_tab_claim(
     let (address, voucher) = state
         .tab_verifiers
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .range((tab, [0u8; 32])..=(tab, [0xFFu8; 32]))
         .next()
         .map(|(_, a)| (a.address, absolute_voucher(&a.verifier, a.settled_tick)))
@@ -2297,7 +2752,7 @@ fn handle_tab_register(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
             return (status, err_json(msg));
         }
     }
-    let map = state.tab_verifiers.lock().unwrap();
+    let map = state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
     match map.range((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next() {
         Some((_, a)) => (
             "200 OK",
@@ -2338,7 +2793,9 @@ fn handle_worker_http_req(
         return match DrgBinFrame::decode_http_body(body) {
             Ok(frame) => {
                 let resp = handle_worker_bin_frame(state, frame);
-                let status = if resp.op == OP_ERROR {
+                let status = if resp.op == OP_ERROR && resp.payload == PRESTAGE_BUSY.as_bytes() {
+                    STATUS_UNAVAILABLE
+                } else if resp.op == OP_ERROR {
                     "400 Bad Request"
                 } else {
                     "200 OK"
@@ -2385,65 +2842,6 @@ fn handle_worker_json_req(
                 ),
             }
         }
-        ("POST", "/session/ksk") => {
-            let req: KskUploadRequest = match serde_json::from_slice(body) {
-                Ok(r) => r,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let mut uploads = Vec::with_capacity(req.rows_b_b64.len());
-            for row in &req.rows_b_b64 {
-                let mut b = Vec::with_capacity(row.len());
-                for poly_b64 in row {
-                    match decode_u64_slice(poly_b64) {
-                        Ok(p) => b.push(p),
-                        Err(e) => return ("400 Bad Request", err_json(e)),
-                    }
-                }
-                uploads.push(KskUpload { b });
-            }
-            state.stage_session_ksk(req.session_id.clone(), uploads, req.matrix_idx as usize);
-            (
-                "200 OK",
-                serde_json::to_vec(&serde_json::json!({
-                    "ok": true,
-                    "session_id": req.session_id,
-                    "wavefront_prestaged": true,
-                }))
-                .unwrap(),
-            )
-        }
-        ("POST", "/query") => {
-            let req: QueryRequest = match serde_json::from_slice(body) {
-                Ok(r) => r,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let tab = match hex_decode_fixed::<32>(&req.tab_hex) {
-                Ok(c) => c,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let query = match BASE64.decode(&req.query_b64) {
-                Ok(b) => b,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let (receipt, stream) = match state.execute_query(
-                req.matrix_idx as usize,
-                tab,
-                req.seq,
-                req.fee,
-                req.min_slot,
-                req.m_rows,
-                &query,
-                &req.session_id,
-            ) {
-                Ok(v) => v,
-                Err((status, msg)) => return (status, err_json(msg)),
-            };
-            let resp = QueryResponse {
-                receipt_hex: hex_encode(&receipt.to_bytes()),
-                stream_b64: BASE64.encode(stream.to_bytes()),
-            };
-            ("200 OK", serde_json::to_vec(&resp).unwrap())
-        }
         ("POST", "/v1/tab/register") => handle_tab_register(state, body),
         ("POST", "/v1/tab/tick") => {
             let req: TabTickRequest = match serde_json::from_slice(body) {
@@ -2483,7 +2881,6 @@ fn handle_worker_json_req(
         ("GET", "/v1/pool/merkle-proof") => handle_pool_merkle_proof_query(state, query_str),
         ("POST", "/v1/pool/merkle-proof") => handle_pool_merkle_proof_post(state, body),
         ("POST", "/v1/pool/open-tab") => handle_pool_open_tab(state, body),
-        ("POST", "/v1/pool/attest-open") => handle_pool_attest_open(state, body),
         _ => ("404 Not Found", err_json("not found")),
     }
 }
@@ -2495,7 +2892,7 @@ fn get_pool_ledger(
     state
         .anon_pools
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(pool_id)
         .cloned()
         .ok_or_else(|| ("404 Not Found", err_json("unknown anon pool_id")))
@@ -2547,7 +2944,7 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         Ok(l) => l,
         Err(e) => return e,
     };
-    let mut guard = ledger.lock().unwrap();
+    let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
     let qsag_ref = qsag_bytes
         .as_ref()
         .map(|(profile, raw)| (*profile, raw.as_slice()));
@@ -2586,7 +2983,7 @@ fn respond_pool_merkle_proof(
         Ok(l) => l,
         Err(e) => return e,
     };
-    let guard = ledger.lock().unwrap();
+    let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
     let Some(proof) = guard.merkle_proof_detailed(leaf_index) else {
         return (
             "404 Not Found",
@@ -2668,95 +3065,48 @@ impl Drop for InFlightNullifierGuard {
     }
 }
 
-/// Submit a signed Solana `v0` transaction (`VersionedTransaction`) with an on-chain Address
-/// Lookup Table via JSON-RPC `sendTransaction` and wait for confirmation.
-fn submit_v0_open_anon_pool_rpc(
-    rpc_url: &str,
+/// Last slot at which an escrow with these terms can still be claimed from.
+fn last_claim_slot(expiry_slot: u64, claim_grace_slots: u64) -> u64 {
+    expiry_slot
+        .saturating_add(claim_grace_slots)
+        .saturating_add(TAB_EXPIRY_FINALIZE_SLOTS)
+}
+
+/// Read the escrow account a confirmed `OPEN_ANON_POOL_TAB` left at `tab` and check that it is
+/// the escrow `open` describes, paying `worker` on the chain `chain_id` of `payword_id`.
+fn confirm_pool_escrow(
     rpc: &RpcChainClient,
-    payer: &Keypair,
-    att_ix: solana_instruction::Instruction,
-    open_ix: solana_instruction::Instruction,
-    alt_address: Address,
-) -> Result<String, String> {
-    let alt_data = rpc
-        .get_account_data(&alt_address)
-        .map_err(|e| format!("fetch lookup table {alt_address}: {e}"))?
-        .ok_or_else(|| format!("lookup table account {alt_address} not found on chain"))?;
-    let alt_addresses = decode_address_lookup_table_addresses(&alt_data)?;
-    let lookup_table = AddressLookupTableAccount {
-        key: alt_address,
-        addresses: alt_addresses,
-    };
-
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
-        .build();
-    let rpc_call = |method: &str, params: JsonValue| -> Result<JsonValue, String> {
-        let payload = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let resp: JsonValue = agent
-            .post(rpc_url)
-            .set("Content-Type", "application/json")
-            .send_json(payload)
-            .map_err(|e| format!("RPC {method} transport: {e}"))?
-            .into_json()
-            .map_err(|e| format!("RPC {method} json: {e}"))?;
-        if let Some(err) = resp.get("error") {
-            return Err(format!("RPC {method} error: {err}"));
-        }
-        resp.get("result")
-            .cloned()
-            .ok_or_else(|| format!("RPC {method} missing result"))
-    };
-
-    let bh_res = rpc_call("getLatestBlockhash", json!([{"commitment": "confirmed"}]))?;
-    let bh_str = bh_res["value"]["blockhash"]
-        .as_str()
-        .ok_or_else(|| format!("missing blockhash in {bh_res}"))?;
-    let bh_bytes = bs58::decode(bh_str)
-        .into_vec()
-        .map_err(|e| format!("decode blockhash: {e}"))?;
-    let bh_arr: [u8; 32] = bh_bytes
-        .try_into()
-        .map_err(|_| "decoded blockhash is not 32 bytes".to_string())?;
-    let blockhash = Hash::new_from_array(bh_arr);
-
-    let (_v0_tx, wire) =
-        build_open_anon_pool_v0_tx(payer, att_ix, open_ix, blockhash, Some(lookup_table))?;
-    let b64 = BASE64.encode(&wire);
-    let send_res = rpc_call(
-        "sendTransaction",
-        json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed", "skipPreflight": false, "maxSupportedTransactionVersion": 0}]),
-    )?;
-    let sig = send_res
-        .as_str()
-        .ok_or_else(|| format!("sendTransaction returned non-string: {send_res}"))?
-        .to_string();
-
-    let deadline = Instant::now() + Duration::from_secs(45);
-    while Instant::now() < deadline {
-        let st = rpc_call(
-            "getSignatureStatuses",
-            json!([[sig], {"searchTransactionHistory": true}]),
-        )?;
-        if let Some(entry) = st["value"].as_array().and_then(|a| a.first()) {
-            if !entry.is_null() {
-                if let Some(err) = entry.get("err") {
-                    if !err.is_null() {
-                        return Err(format!("v0 open tx failed on chain: {err}"));
-                    }
-                }
-                let status = entry
-                    .get("confirmationStatus")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if status == "confirmed" || status == "finalized" {
-                    return Ok(sig);
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(250));
+    program_id: &Address,
+    tab: &Address,
+    worker: &Address,
+    payword_id: &[u8; 32],
+    chain_id: &[u8; 32],
+    open: &OpenPqTabArgs,
+) -> Result<(), String> {
+    let owner = rpc
+        .get_account_owner(tab)
+        .map_err(|e| format!("read escrow {tab}: {e}"))?;
+    if owner != Some(*program_id) {
+        return Err(format!("the confirmed open left no escrow account at {tab}"));
     }
-    Err(format!("v0 open tx confirmation timeout for {sig}"))
+    let data = rpc
+        .get_account_data(tab)
+        .map_err(|e| format!("read escrow {tab}: {e}"))?
+        .ok_or_else(|| format!("the confirmed open left no escrow account at {tab}"))?;
+    let escrow = TabEscrow::unpack(&data)
+        .ok_or_else(|| format!("account {tab} is not a DRGTAB01 escrow"))?;
+    if escrow.worker != worker.to_bytes()
+        || escrow.payword_id != *payword_id
+        || escrow.chain_id != *chain_id
+        || escrow.pay_root != open.pay_root
+        || escrow.settled_tick != 0
+        || escrow.max_ticks != open.max_ticks
+        || escrow.unit_price != open.unit_price
+        || escrow.expiry_slot != open.expiry_slot
+    {
+        return Err(format!("escrow {tab} does not carry the terms of this open"));
+    }
+    Ok(())
 }
 
 fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
@@ -2817,13 +3167,50 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
         Ok(t) => t,
         Err(e) => return ("400 Bad Request", err_json(e)),
     };
-    let current_slot = req.current_slot;
+    let zk_stage = match &req.zk_stage_hex {
+        Some(h) => match hex_decode_fixed::<32>(h) {
+            Ok(a) => Some(Address::new_from_array(a)),
+            Err(e) => return ("400 Bad Request", err_json(e)),
+        },
+        None => None,
+    };
     let ledger = match get_pool_ledger(state, &pool_id) {
         Ok(l) => l,
         Err(e) => return e,
     };
+    // An escrow is served only if this worker put it on chain itself.
+    let mut rpc = match state.rpc_url.as_deref().map(RpcChainClient::new) {
+        Some(Ok(rpc)) => Some(rpc),
+        Some(Err(e)) => return ("500 Internal Server Error", err_json(e)),
+        None => None,
+    };
+    if (rpc.is_none() || !req.submit_onchain) && !state.offline_pool_open() {
+        return (
+            "400 Bad Request",
+            err_json(
+                "this worker serves a pool escrow only after submitting OPEN_ANON_POOL_TAB itself: set submit_onchain, and the worker needs a Solana RPC",
+            ),
+        );
+    }
+    // The slot is the chain's, never the opener's, whenever there is a chain to ask.
+    let current_slot = match &rpc {
+        Some(rpc) => match rpc.get_slot() {
+            Ok(slot) => slot,
+            Err(e) => return ("502 Bad Gateway", err_json(e)),
+        },
+        None => req.current_slot,
+    };
+    if req.submit_onchain && rpc.is_some() {
+        let policy = ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_worker_open_terms(&terms, current_slot);
+        if let Err(e) = policy {
+            return (e.http_status(), err_json(e));
+        }
+    }
     // The worker must be able to verify the ticks of the escrow it is about to open.
-    if state.tab_verifiers.lock().unwrap().len() >= MAX_TABS {
+    if !state.tab_capacity_at(rpc.is_some().then_some(current_slot)) {
         return (
             "503 Service Unavailable",
             err_json("tab_verifiers capacity exceeded"),
@@ -2831,26 +3218,20 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
     }
 
     // Phase 1 (under lock, microseconds): policy/PQ-leg/root/nullifier precheck + atomic reservation.
-    let (pending, vault, peers, peer_keys, deadline, lookup_table, worker_ed448_id) = {
-        let mut guard = ledger.lock().unwrap();
-        let pending = match guard.precheck_and_reserve_open_tab(
+    let reserved = ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .precheck_and_reserve_open_tab(
             &bundle_bytes,
             pq_key.as_ref(),
             pq_signature.as_deref(),
             &terms,
             refund_owner,
             current_slot,
-        ) {
-            Ok(p) => p,
-            Err(e) => return (e.http_status(), err_json(e)),
-        };
-        let vault = guard.vault().clone();
-        let peers = guard.policy().attest_peers.clone();
-        let peer_keys = guard.policy().attest_peer_keys.clone();
-        let deadline = guard.policy().attest_deadline;
-        let lookup_table = guard.policy().lookup_table;
-        let worker_ed448_id = guard.policy().worker_ed448_id;
-        (pending, vault, peers, peer_keys, deadline, lookup_table, worker_ed448_id)
+        );
+    let pending = match reserved {
+        Ok(p) => p,
+        Err(e) => return (e.http_status(), err_json(e)),
     };
     let mut in_flight = InFlightNullifierGuard {
         ledger: Arc::clone(&ledger),
@@ -2864,83 +3245,24 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
         Err(e) => return (e.http_status(), err_json(e)),
     };
 
-    // This node verified the bundle; if it is a pinned attester it vouches for the claim.
-    let message = prepared.claim.verified_open_message();
-    let node_pk = state.worker_sk.verifying_key().to_bytes();
-    let node_attestation = vault
-        .slot_of(&node_pk)
-        .map(|_| (node_pk, state.worker_sk.sign(&message).to_bytes()));
-
-    let mut quorum = QuorumCollection::default();
+    // The bundle check above is this worker's own admission decision. What moves pool funds is
+    // the spend proof the chain's pinned verifier accepted: the open consumes its stage.
     let mut tx_signature = None;
     if req.submit_onchain {
-        let peer_req = PoolAttestOpenRequest {
-            pool_id_hex: hex_encode(&pool_id),
-            bundle_b64: req.bundle_b64.clone(),
-            pq_key_hex: req.pq_key_hex.clone(),
-            pq_signature_b64: req.pq_signature_b64.clone(),
-            terms: req.terms.clone(),
-            refund_owner_hex: Some(hex_encode(&prepared.binding.refund_owner)),
-            current_slot,
-            worker_hex: hex_encode(&node_pk),
-            worker_ed448_id_hex: hex_encode(&worker_ed448_id),
-        };
-        quorum = match collect_quorum_attestations_pinned(
-            &vault,
-            &prepared.claim,
-            node_attestation,
-            &peers,
-            &peer_keys,
-            &peer_req,
-            deadline,
-        ) {
-            Ok(q) => q,
-            Err(e) => return ("500 Internal Server Error", err_json(e)),
-        };
-        if !quorum.is_complete() {
-            return (
-                "503 Service Unavailable",
-                err_json(format!(
-                    "no {}-of-{} attestation quorum within {deadline:?}: {}",
-                    quorum.threshold,
-                    vault.num_attesters(),
-                    quorum.summary()
-                )),
-            );
-        }
-        if let Some(ref rpc_url) = state.rpc_url {
-            let att_ix = match ix_verified_open_attestation(&quorum.signers, 1) {
-                Ok(ix) => ix,
-                Err(e) => return ("500 Internal Server Error", err_json(format!("{e:?}"))),
+        if let Some(rpc) = rpc.as_mut() {
+            let Some(zk_stage) = zk_stage else {
+                return (
+                    "400 Bad Request",
+                    err_json("submit_onchain requires zk_stage_hex: the verified spend-proof stage this open consumes"),
+                );
             };
-            let mut rpc = match RpcChainClient::new(rpc_url) {
-                Ok(r) => r,
+            let open_ix = ledger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .open_ix(&prepared, &zk_stage);
+            match rpc.send_and_confirm(&[open_ix], &state.worker_kp, &[&state.worker_kp]) {
+                Ok(tx) => tx_signature = Some(tx.signature),
                 Err(e) => return ("500 Internal Server Error", err_json(e)),
-            };
-            if quorum.signers.len() > POOL_ATTEST_K_MAX_LEGACY_TX || lookup_table.is_some() {
-                let Some(alt_addr) = lookup_table else {
-                    return (
-                        "400 Bad Request",
-                        err_json("an attested open with k > 3 requires policy.lookup_table (Solana Address Lookup Table) for v0 packet MTU fit"),
-                    );
-                };
-                match submit_v0_open_anon_pool_rpc(
-                    rpc_url,
-                    &rpc,
-                    &state.worker_kp,
-                    att_ix,
-                    prepared.open_ix.clone(),
-                    alt_addr,
-                ) {
-                    Ok(sig) => tx_signature = Some(sig),
-                    Err(e) => return ("500 Internal Server Error", err_json(e)),
-                }
-            } else {
-                let ixs = [att_ix, prepared.open_ix.clone()];
-                match rpc.send_and_confirm(&ixs, &state.worker_kp, &[&state.worker_kp]) {
-                    Ok(tx) => tx_signature = Some(tx.signature),
-                    Err(e) => return ("500 Internal Server Error", err_json(e)),
-                }
             }
         }
     }
@@ -2967,16 +3289,40 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
         Ok(v) => v,
         Err(e) => return ("400 Bad Request", err_json(format!("escrow terms: {e}"))),
     };
+    // A submitted open is served only once its escrow account is read back from the chain.
+    if tx_signature.is_some() {
+        let Some(rpc) = rpc.as_ref() else {
+            return ("500 Internal Server Error", err_json("open submitted without an RPC client"));
+        };
+        if let Err(e) = confirm_pool_escrow(
+            rpc,
+            &state.program_id,
+            &tab_address,
+            &state.worker_kp.pubkey(),
+            &payword_id,
+            &chain_id,
+            open,
+        ) {
+            return ("502 Bad Gateway", err_json(e));
+        }
+    }
 
-    let mut guard = ledger.lock().unwrap();
+    let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = guard.commit_open_tab(&prepared) {
         return (e.http_status(), err_json(e));
     }
     in_flight.committed = true;
     drop(guard);
 
-    // The worker serves the new escrow from now on.
-    if let Err(e) = state.register_tab(verifier, 0, tab_address) {
+    // The worker serves the new escrow from now on, on no credit.
+    if let Err(e) = state.register_tab(
+        verifier,
+        0,
+        tab_address,
+        Some(prepared.binding.refund_owner),
+        POOL_TAB_CREDIT_QUERIES,
+        Some(last_claim_slot(open.expiry_slot, open.claim_grace_slots)),
+    ) {
         return ("503 Service Unavailable", err_json(e));
     }
 
@@ -2998,328 +3344,21 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
         pool_root_hex: hex_encode(&prepared.claim.pool_root),
         denomination: prepared.binding.denomination,
         spent_slot: prepared.binding.spent_slot,
-        open_tab_ix_data_b64: BASE64.encode(&prepared.open_ix.data),
-        attestation_message_b64: BASE64.encode(message),
-        node_attestation_hex: node_attestation
-            .map(|(pk, sig)| hex_encode(&[&pk[..], &sig[..]].concat())),
-        quorum_attestations_hex: quorum
-            .signers
-            .iter()
-            .map(|(pk, sig)| hex_encode(&[&pk[..], &sig[..]].concat()))
-            .collect(),
-        blamed_peers: quorum
-            .blamed
-            .iter()
-            .map(|(peer, why)| format!("{peer}: {why:?}"))
-            .collect(),
+        open_tab_ix_data_b64: BASE64.encode(prepared.open_args.encode_bytes()),
+        spend_statements_root_hex: hex_encode(
+            &prepared.claim.spend_statements_root(state.program_id.as_array()),
+        ),
         tx_signature,
     };
     ("200 OK", serde_json::to_vec(&resp).unwrap())
 }
 
-fn handle_pool_attest_open(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
-    let req: PoolAttestOpenRequest = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(e) => return ("400 Bad Request", err_json(e)),
-    };
-    if req.bundle_b64.len() > MAX_POOL_BUNDLE_B64_LEN {
-        return (
-            "413 Payload Too Large",
-            err_json("bundle_b64 exceeds maximum DRGDEL02 bundle size"),
-        );
-    }
-    let parsed = (|| {
-        let pool_id = hex_decode_fixed::<32>(&req.pool_id_hex)?;
-        let worker = hex_decode_fixed::<32>(&req.worker_hex)?;
-        let worker_ed448_id = hex_decode_fixed::<32>(&req.worker_ed448_id_hex)?;
-        let terms = req.terms.to_terms()?;
-        let refund_owner = req
-            .refund_owner_hex
-            .as_deref()
-            .map(hex_decode_fixed::<32>)
-            .transpose()?;
-        let bundle = BASE64.decode(&req.bundle_b64).map_err(|e| e.to_string())?;
-        if bundle.len() > MAX_POOL_BUNDLE_BYTES {
-            return Err("decoded bundle exceeds 768 KiB limit".into());
-        }
-        let pq_key = req
-            .pq_key_hex
-            .as_deref()
-            .map(hex_decode_fixed::<64>)
-            .transpose()?
-            .map(|raw| decode_baggy_pk(&raw));
-        let pq_signature = match &req.pq_signature_b64 {
-            Some(b64) => {
-                if b64.len() > MAX_POOL_PQ_SIG_B64_LEN {
-                    return Err("pq_signature_b64 exceeds maximum Baggy signature size".into());
-                }
-                Some(BASE64.decode(b64).map_err(|e| e.to_string())?)
-            }
-            None => None,
-        };
-        Ok::<_, String>((pool_id, worker, worker_ed448_id, terms, refund_owner, bundle, pq_key, pq_signature))
-    })();
-    let (pool_id, worker, worker_ed448_id, terms, refund_owner, bundle, pq_key, pq_signature) = match parsed {
-        Ok(p) => p,
-        Err(e) => return ("400 Bad Request", err_json(e)),
-    };
-    let ledger = match get_pool_ledger(state, &pool_id) {
-        Ok(l) => l,
-        Err(e) => return e,
-    };
-    let node_pk = state.worker_sk.verifying_key().to_bytes();
-    let pending = {
-        let guard = ledger.lock().unwrap();
-        if guard.vault().slot_of(&node_pk).is_none() {
-            return (
-                "403 Forbidden",
-                err_json("this node is not a pinned attester of the pool"),
-            );
-        }
-        match guard.precheck_attest_open(
-            &bundle,
-            pq_key.as_ref(),
-            pq_signature.as_deref(),
-            &terms,
-            refund_owner,
-            req.current_slot,
-            Address::new_from_array(worker),
-            &worker_ed448_id,
-        ) {
-            Ok(p) => p,
-            Err(e) => return (e.http_status(), err_json(e)),
-        }
-    };
-    // Run CPU-intensive ZK proof verification completely lock-free!
-    let claim = match pending.verify_zk_proof() {
-        Ok(c) => c,
-        Err(e) => return (e.http_status(), err_json(e)),
-    };
-    let signature = state.worker_sk.sign(&claim.verified_open_message());
-    let resp = PoolAttestOpenResponse {
-        pool_id_hex: hex_encode(&pool_id),
-        attester_hex: hex_encode(&node_pk),
-        signature_hex: hex_encode(&signature.to_bytes()),
-    };
-    ("200 OK", serde_json::to_vec(&resp).unwrap())
-}
-
-/// Outcome of [`collect_quorum_attestations`].
-#[derive(Clone, Debug, Default)]
-pub struct QuorumCollection {
-    /// Signatures an open needs (`k`).
-    pub threshold: usize,
-    /// Accepted `(pubkey, signature)` in arrival order; `k` of them when complete.
-    pub signers: Vec<([u8; 32], [u8; 64])>,
-    /// Peers whose answer was evidence against them: a rogue key, a replay, or a signature
-    /// that does not verify over this claim.
-    pub blamed: Vec<(String, QuorumReject)>,
-    /// Peers that answered with an error or a malformed body, or timed out.
-    pub unavailable: Vec<(String, String)>,
-    /// Honest answers the quorum could not use (vendor cap reached, or after completion).
-    pub surplus: Vec<String>,
-    /// Peers that had not answered when collection ended.
-    pub pending: Vec<String>,
-}
-
-impl QuorumCollection {
-    pub fn is_complete(&self) -> bool {
-        self.threshold > 0 && self.signers.len() == self.threshold
-    }
-
-    /// One line for errors and logs.
-    pub fn summary(&self) -> String {
-        format!(
-            "{}/{} valid, blamed {:?}, unavailable {:?}, surplus {:?}, pending {:?}",
-            self.signers.len(),
-            self.threshold,
-            self.blamed,
-            self.unavailable,
-            self.surplus,
-            self.pending
-        )
-    }
-}
-
-/// Collect the `k` signatures `vault`'s policy requires for `claim`: offer `own` first, then ask
-/// every peer (`POST {peer}/v1/pool/attest-open` with `req`) in parallel and check each answer on
-/// arrival with [`OpenQuorumBuilder`] (pinned key, distinct signer, vendor cap, strict signature
-/// over this claim). Returns as soon as the `k`-th valid diverse signature arrives, so dead,
-/// slow or lying peers cost nothing once `k` honest ones have answered; otherwise returns what it
-/// has at `deadline`. Bad answers are classified, never fatal, and nothing unverified is kept.
-pub fn collect_quorum_attestations<D: AsRef<[u8]>>(
-    vault: &PoolVaultState<D>,
-    claim: &PoolOpenClaim,
-    own: Option<([u8; 32], [u8; 64])>,
-    peers: &[String],
-    req: &PoolAttestOpenRequest,
-    deadline: Duration,
-) -> Result<QuorumCollection, NodeError> {
-    collect_quorum_attestations_pinned(
-        vault,
-        claim,
-        own,
-        peers,
-        &BTreeMap::new(),
-        req,
-        deadline,
-    )
-}
-
-/// Hardened quorum attestation collector with:
-/// - bounded global peer-fetch thread concurrency (`MAX_GLOBAL_PEER_THREADS`),
-/// - capped peer response body reading (`MAX_ATTEST_RESPONSE_BYTES = 4 KiB`),
-/// - `pool_id_hex` verification against `claim.pool_id`,
-/// - optional URL -> pubkey pinning (`peer_keys`), blaming any peer returning a mismatched key,
-/// - honest-peer anti-framing: a valid signature echoing a remote peer's key on an unpinned URL
-///   cannot frame an honest peer as malicious (while invalid signatures and self-replays of `own`
-///   are strictly blamed).
-pub fn collect_quorum_attestations_pinned<D: AsRef<[u8]>>(
-    vault: &PoolVaultState<D>,
-    claim: &PoolOpenClaim,
-    own: Option<([u8; 32], [u8; 64])>,
-    peers: &[String],
-    peer_keys: &BTreeMap<String, [u8; 32]>,
-    req: &PoolAttestOpenRequest,
-    deadline: Duration,
-) -> Result<QuorumCollection, NodeError> {
-    let start = Instant::now();
-    let mut builder = OpenQuorumBuilder::new(vault, claim)
-        .map_err(|e| NodeError::Serialization(format!("pool roster: {e:?}")))?;
-    let verify = |pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]| {
-        VerifyingKey::from_bytes(pk)
-            .is_ok_and(|vk| vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
-    };
-    let strict = dreggference_wire::ed25519_strict::strict_point;
-    let claim_msg = claim.verified_open_message();
-    let own_pk = own.map(|(pk, _)| pk);
-    let mut out = QuorumCollection {
-        threshold: usize::from(vault.threshold_k()),
-        ..QuorumCollection::default()
-    };
-    if let Some((pk, sig)) = own {
-        builder.offer(&pk, &sig, verify, strict).map_err(|r| {
-            NodeError::Serialization(format!("this node's own attestation is refused: {r:?}"))
-        })?;
-    }
-    let body =
-        Arc::new(serde_json::to_vec(req).map_err(|e| NodeError::Serialization(e.to_string()))?);
-    let expected_pool_id = claim.pool_id;
-    let (tx, rx) = mpsc::channel();
-    let mut answered = vec![builder.is_complete(); peers.len()];
-    if !builder.is_complete() {
-        let connect_timeout = deadline.min(Duration::from_secs(5));
-        for (i, peer) in peers.iter().enumerate() {
-            let Some(slot) = ThreadSlot::try_acquire(&ACTIVE_PEER_THREADS, MAX_GLOBAL_PEER_THREADS)
-            else {
-                answered[i] = true;
-                out.unavailable.push((
-                    peer.clone(),
-                    "peer fan-out concurrency cap reached".to_string(),
-                ));
-                continue;
-            };
-            let (tx, body) = (tx.clone(), Arc::clone(&body));
-            let url = format!("{}/v1/pool/attest-open", peer.trim_end_matches('/'));
-            thread::spawn(move || {
-                let _slot = slot;
-                let agent = ureq::AgentBuilder::new()
-                    .timeout_connect(connect_timeout)
-                    .timeout(deadline)
-                    .build();
-                let answer = agent
-                    .post(&url)
-                    .set("Content-Type", "application/json")
-                    .send_bytes(&body)
-                    .map_err(ureq_err_msg)
-                    .and_then(|r| {
-                        let mut buf = Vec::with_capacity(512);
-                        r.into_reader()
-                            .take(MAX_ATTEST_RESPONSE_BYTES as u64 + 1)
-                            .read_to_end(&mut buf)
-                            .map_err(|e| format!("read response: {e}"))?;
-                        if buf.len() > MAX_ATTEST_RESPONSE_BYTES {
-                            return Err(format!(
-                                "peer response exceeds {MAX_ATTEST_RESPONSE_BYTES} B limit"
-                            ));
-                        }
-                        serde_json::from_slice::<PoolAttestOpenResponse>(&buf)
-                            .map_err(|e| format!("malformed response: {e}"))
-                    })
-                    .and_then(|r| {
-                        let resp_pool = hex_decode_fixed::<32>(&r.pool_id_hex)?;
-                        if resp_pool != expected_pool_id {
-                            return Err("response pool_id does not match requested pool".into());
-                        }
-                        Ok((
-                            hex_decode_fixed::<32>(&r.attester_hex)?,
-                            hex_decode_fixed::<64>(&r.signature_hex)?,
-                        ))
-                    });
-                let _ = tx.send((i, answer));
-            });
-        }
-    }
-    drop(tx);
-    while !builder.is_complete() {
-        let Some(left) = deadline.checked_sub(start.elapsed()) else {
-            break;
-        };
-        let Ok((i, answer)) = rx.recv_timeout(left) else {
-            break;
-        };
-        answered[i] = true;
-        match answer {
-            Err(e) => out.unavailable.push((peers[i].clone(), e)),
-            Ok((pk, sig)) => {
-                // If this peer URL is pinned to a specific attester pubkey, reject spoofing immediately.
-                let peer_norm = peers[i].trim_end_matches('/');
-                if let Some(expected_pk) = peer_keys
-                    .get(&peers[i])
-                    .or_else(|| peer_keys.get(peer_norm))
-                {
-                    if expected_pk != &pk {
-                        out.blamed.push((peers[i].clone(), QuorumReject::NotPinned));
-                        continue;
-                    }
-                }
-                match builder.offer(&pk, &sig, verify, strict) {
-                    Ok(_) => {}
-                    Err(QuorumReject::Duplicate) => {
-                        // Distinguish unambiguous misbehavior from unpinned valid-signature echo:
-                        // 1. A bad signature claiming an already-seen key is always `BadSignature`.
-                        // 2. Echoing our own locally-signed key is unambiguously a replay (`Duplicate`).
-                        // 3. A valid signature for another remote peer's key (unpinned URL) cannot
-                        //    reliably identify which responder echoed, so treat as `surplus` instead
-                        //    of framing an honest peer!
-                        if own_pk == Some(pk) {
-                            out.blamed.push((peers[i].clone(), QuorumReject::Duplicate));
-                        } else if !verify(&pk, &claim_msg, &sig) {
-                            out.blamed.push((peers[i].clone(), QuorumReject::BadSignature));
-                        } else {
-                            out.surplus.push(peers[i].clone());
-                        }
-                    }
-                    Err(r) if r.blames_peer() => out.blamed.push((peers[i].clone(), r)),
-                    Err(_) => out.surplus.push(peers[i].clone()),
-                }
-            }
-        }
-    }
-    out.pending = peers
-        .iter()
-        .zip(&answered)
-        .filter(|(_, done)| !**done)
-        .map(|(p, _)| p.clone())
-        .collect();
-    out.signers = builder.signers().to_vec();
-    Ok(out)
-}
-
 /// Compute units one `CLAIM_PQ_TAB_TICKS` checkpoint may need: a fixed part for the accounts and
-/// transfers, and one `sol_keccak256` per `PayWord` step.
+/// transfers, and one `sol_keccak256` per `PayWord` step. Measured on a local validator: about
+/// 11.5k + 292 CU per step for a SOL escrow (384 steps 123,616 CU, 768 steps 235,775 CU); the
+/// budget leaves room for Token-2022 transfers and stays under the cap for a 4,096-step checkpoint.
 fn tab_claim_compute_units(steps: u32) -> u32 {
-    (200_000 + 160 * steps).min(1_400_000)
+    60_000u32.saturating_add(320u32.saturating_mul(steps)).min(1_400_000)
 }
 
 /// Land `voucher` on the `DRGTAB01` escrow `tab` as `CLAIM_PQ_TAB_TICKS` checkpoints, one
@@ -3481,8 +3520,22 @@ impl HttpWorkerClient {
         self.bin_downlink_bytes.load(Ordering::Relaxed)
     }
 
+    /// [`Self::send_bin_frame_once`], sent again after `Retry-After` for as long as the worker
+    /// answers [`PRESTAGE_BUSY`] (it charged nothing and freed the sequence number).
     fn send_bin_frame(&self, frame: &DrgBinFrame) -> Result<(DrgBinFrame, usize), NodeError> {
-        let mut guard = self.bin_pool.lock().unwrap();
+        let deadline = Instant::now() + PRESTAGE_WAIT_TIMEOUT;
+        loop {
+            match self.send_bin_frame_once(frame) {
+                Err(NodeError::Http(msg)) if msg.ends_with(PRESTAGE_BUSY) && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_secs(PRESTAGE_RETRY_AFTER_SECS));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn send_bin_frame_once(&self, frame: &DrgBinFrame) -> Result<(DrgBinFrame, usize), NodeError> {
+        let mut guard = self.bin_pool.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
             if guard.is_none() {
                 let mut stream = TcpStream::connect(&self.tcp_addr)
@@ -3543,12 +3596,22 @@ impl HttpWorkerClient {
     /// Send a `DRGBIN01` frame over HTTP/1.1 `Keep-Alive` (`POST /bin`, `application/octet-stream`).
     pub fn post_http_bin(&self, frame: &DrgBinFrame) -> Result<(DrgBinFrame, usize), NodeError> {
         let raw = frame.encode_http_body();
-        let resp = self
-            .agent
-            .post(&format!("{}/bin", self.base_url))
-            .set("Content-Type", "application/octet-stream")
-            .send_bytes(&raw)
-            .map_err(|e| NodeError::Http(e.to_string()))?;
+        let deadline = Instant::now() + PRESTAGE_WAIT_TIMEOUT;
+        let resp = loop {
+            match self
+                .agent
+                .post(&format!("{}/bin", self.base_url))
+                .set("Content-Type", "application/octet-stream")
+                .send_bytes(&raw)
+            {
+                Ok(resp) => break resp,
+                // Prestage pending and no waiter slot: nothing was charged, ask again.
+                Err(ureq::Error::Status(503, _)) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_secs(PRESTAGE_RETRY_AFTER_SECS));
+                }
+                Err(e) => return Err(NodeError::Http(e.to_string())),
+            }
+        };
         let mut out = Vec::new();
         resp.into_reader()
             .take(MAX_HTTP_BODY as u64 + 1)
@@ -3571,13 +3634,19 @@ impl HttpWorkerClient {
 
     /// Pre-stage session `ksk` over persistent `DRGBIN01` (`54.0 KiB` `Everyday80` / `108.0 KiB` `Standard128`,
     /// exact `STREAM_Q_BITS` packing, triggers immediate background wavefront `H' * vec(ksk)` on the worker!).
+    /// `bind` ties the session to the escrow that pays for it; a worker that bills refuses a
+    /// session without one.
     pub fn stage_ksk_bin(
         &self,
         matrix_idx: u16,
         session_id: &str,
         uploads: &[KskUpload],
+        bind: Option<&SessionBind>,
     ) -> Result<(), NodeError> {
-        let payload = StageKskBin::encode(session_id, uploads)?;
+        let mut payload = StageKskBin::encode(session_id, uploads)?;
+        if let Some(bind) = bind {
+            bind.append_to(&mut payload);
+        }
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let frame = DrgBinFrame {
             stream_id: sid,
@@ -3646,8 +3715,12 @@ impl HttpWorkerClient {
         packed_rows: u32,
         block_cols: u32,
         upload: &KskUpload,
+        bind: Option<&SessionBind>,
     ) -> Result<usize, NodeError> {
-        let payload = StagePackedKskBin::encode(session_id, packed_rows, block_cols, upload)?;
+        let mut payload = StagePackedKskBin::encode(session_id, packed_rows, block_cols, upload)?;
+        if let Some(bind) = bind {
+            bind.append_to(&mut payload);
+        }
         let sent_bytes = payload.len();
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let frame = DrgBinFrame {
@@ -3718,31 +3791,6 @@ impl HttpWorkerClient {
             ))
             .call()
             .map_err(|e| NodeError::Http(e.to_string()))?
-            .into_json()
-            .map_err(|e| NodeError::Serialization(e.to_string()))
-    }
-
-    pub fn upload_ksk(&self, session_id: &str, uploads: &[KskUpload]) -> Result<(), NodeError> {
-        let req = KskUploadRequest {
-            session_id: session_id.to_string(),
-            rows_b_b64: uploads
-                .iter()
-                .map(|u| u.b.iter().map(|p| encode_u64_slice(p)).collect())
-                .collect(),
-            matrix_idx: 0,
-        };
-        self.agent
-            .post(&format!("{}/session/ksk", self.base_url))
-            .send_json(req)
-            .map_err(|e| NodeError::Http(e.to_string()))?;
-        Ok(())
-    }
-
-    pub fn query(&self, req: &QueryRequest) -> Result<QueryResponse, NodeError> {
-        self.agent
-            .post(&format!("{}/query", self.base_url))
-            .send_json(req)
-            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
@@ -3822,32 +3870,46 @@ impl HttpWorkerClient {
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
-
-    pub fn pool_attest_open(
-        &self,
-        req: &PoolAttestOpenRequest,
-    ) -> Result<PoolAttestOpenResponse, NodeError> {
-        self.agent
-            .post(&format!("{}/v1/pool/attest-open", self.base_url))
-            .send_json(req)
-            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
-            .into_json()
-            .map_err(|e| NodeError::Serialization(e.to_string()))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_table_keeps_an_escrow_session_through_floods_and_name_collisions() {
+        let mut table: SessionTable<u32> = SessionTable::new();
+        let paid = [7u8; 32];
+        table.insert(paid, "s".into(), [1; 32], Arc::new(1));
+        // More unbilled sessions than the table holds: they displace each other, and a name
+        // that sorts first does not choose the victim.
+        for i in 0..=MAX_SESSIONS {
+            table.insert(UNBILLED_TAB, format!("{i:08}"), [2; 32], Arc::new(0));
+        }
+        assert_eq!(table.slots.len(), MAX_SESSIONS);
+        assert_eq!(table.get(&paid, "s").as_deref(), Some(&1));
+        // Another escrow staging under the same name gets its own session.
+        let other = [8u8; 32];
+        table.insert(other, "s".into(), [3; 32], Arc::new(2));
+        assert_eq!(table.get(&paid, "s").as_deref(), Some(&1));
+        assert!(table.holds(&paid, "s", &[1; 32]) && !table.holds(&paid, "s", &[3; 32]));
+        // An escrow past its own cap sheds its own least recently used session.
+        for i in 0..=MAX_SESSIONS_PER_TAB {
+            table.insert(other, format!("o{i}"), [4; 32], Arc::new(3));
+        }
+        assert_eq!(table.of_tab(&other).count(), MAX_SESSIONS_PER_TAB);
+        assert!(table.get(&other, "s").is_none());
+        assert_eq!(table.get(&paid, "s").as_deref(), Some(&1));
+        assert_eq!(table.slots.len(), table.order.len());
+    }
     use crate::channel::{PqTabPayer, StreamAnswer};
     use crate::inference::StreamReinsPireClient;
     use dark_pouw::stream_reinspire::DirectStreamSketch;
     use dark_pouw::xof::SeedSource;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use dreggference_wire::anon_pool::{
-        blake3_compress_pair, check_verified_open_attestation, encode_qsag_spend_atomic_1tx,
-        encode_verified_open_attestation, redelegation_ticket_nonce, verify_merkle_inclusion_with,
-        OpenAnonPoolTabArgs, OpenAttestation, PoolAttester, PoolQuorumPolicy, ANON_POOL_DEPTH,
+        blake3_compress_pair, encode_qsag_spend_atomic_1tx, redelegation_ticket_nonce,
+        verify_merkle_inclusion_with, OpenAnonPoolTabArgs, PoolSpendGate, ANON_POOL_DEPTH,
         ANON_POOL_FAST_DEPTH, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES,
         QSAG_PROFILE_EV80_1TX,
     };
@@ -3930,6 +3992,7 @@ mod tests {
             refund_owner_hex,
             current_slot,
             submit_onchain,
+            zk_stage_hex: None,
         }
     }
 
@@ -4062,387 +4125,9 @@ mod tests {
         }
     }
 
-    /// Attester keys for a test pool: this node's worker key and two peers in other vendors.
-    fn test_peer_attesters() -> [SigningKey; 2] {
-        [
-            SigningKey::from_bytes(&[0x61; 32]),
-            SigningKey::from_bytes(&[0x62; 32]),
-        ]
-    }
-
-    const TEST_QUORUM_2_OF_3: PoolQuorumPolicy = PoolQuorumPolicy {
-        threshold_k: 2,
-        num_attesters: 3,
-        max_per_vendor: 1,
-    };
-
-    fn test_attesters(worker_kp: &Keypair) -> Vec<PoolAttester> {
-        let [a, b] = test_peer_attesters();
-        [
-            worker_kp.pubkey().to_bytes(),
-            a.verifying_key().to_bytes(),
-            b.verifying_key().to_bytes(),
-        ]
-        .into_iter()
-        .zip(1..)
-        .map(|(key, vendor)| PoolAttester { key, vendor })
-        .collect()
-    }
-
-    /// A canned HTTP peer answering every request with `body`; with `None` it never accepts, so
-    /// a caller connects and then hangs until its own timeout. Returns its base URL.
-    fn fake_attest_peer(body: Option<Vec<u8>>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        thread::spawn(move || {
-            let Some(body) = body else {
-                let _held = listener;
-                loop {
-                    thread::sleep(Duration::from_secs(3600));
-                }
-            };
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut len = 0usize;
-                let mut line = String::new();
-                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap();
-                    }
-                    line.clear();
-                }
-                let mut req = vec![0u8; len];
-                let _ = reader.read_exact(&mut req);
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(&body);
-            }
-        });
-        url
-    }
-
-    fn fake_attestation(pool_id: &[u8; 32], key: &[u8; 32], sig: &[u8; 64]) -> Option<Vec<u8>> {
-        Some(
-            serde_json::to_vec(&PoolAttestOpenResponse {
-                pool_id_hex: hex_encode(pool_id),
-                attester_hex: hex_encode(key),
-                signature_hex: hex_encode(sig),
-            })
-            .unwrap(),
-        )
-    }
-
-    /// A 3-of-6 pool (vendors `[1, 2, 3, 1, 2, 3]`, at most two signers per vendor) whose open
-    /// node fans out to two honest attester nodes and six Byzantine peers: a pinned liar with a
-    /// corrupted signature, a pinned liar signing another claim, a rogue key, a replay of the open
-    /// node's own key, a pinned attester that accepts the connection and never answers, and a
-    /// refused port. The open completes from the three honest signatures without waiting for the
-    /// hung peer, the submitted quorum passes the on-chain check and the precompile, and the
-    /// liars are named.
-    #[test]
-    fn http_pool_open_hedged_k_of_m_quorum_under_byzantine_peers() {
-        let program_id = Address::new_unique();
-        let pool_id = [0x4Au8; 32];
-        let denomination = 100_000_000u64;
-        let depth = ANON_POOL_FAST_DEPTH as u8;
-        let weights = tiny_worker_weights();
-        let [kp_a, kp_b, kp_c] = [Keypair::new(), Keypair::new(), Keypair::new()];
-        let liar_1 = SigningKey::from_bytes(&[0x71; 32]);
-        let liar_2 = SigningKey::from_bytes(&[0x72; 32]);
-        let hung = SigningKey::from_bytes(&[0x73; 32]);
-        let rogue = SigningKey::from_bytes(&[0x74; 32]);
-        let quorum = PoolQuorumPolicy {
-            threshold_k: 3,
-            num_attesters: 6,
-            max_per_vendor: 2,
-        };
-        let attesters: Vec<PoolAttester> = [
-            kp_a.pubkey().to_bytes(),
-            kp_b.pubkey().to_bytes(),
-            kp_c.pubkey().to_bytes(),
-            liar_1.verifying_key().to_bytes(),
-            liar_2.verifying_key().to_bytes(),
-            hung.verifying_key().to_bytes(),
-        ]
-        .into_iter()
-        .zip([1u8, 2, 3, 1, 2, 3])
-        .map(|(key, vendor)| PoolAttester { key, vendor })
-        .collect();
-        let start = |kp: &Keypair, peers: Vec<String>| {
-            WorkerHttpServer::start_with_anon_pool(
-                "127.0.0.1:0",
-                WorkerServerConfig {
-                    program_id,
-                    model_id: 1,
-                    worker_keypair: kp.insecure_clone(),
-                    weights: weights.clone(),
-                    extra_matrices: Vec::new(),
-                    security: SecurityTier::Everyday80,
-                    stream_params_override: Some(StreamParams::insecure_test(16)),
-                    fee_per_prompt: 1_000,
-                    rpc_url: None,
-                    cheat_cell: None,
-                    ed448_signer: None,
-                },
-                AnonPoolPolicyConfig {
-                    pool_id,
-                    depth,
-                    denomination,
-                    qsag_vault: [0x33; 32],
-                    qsag_program_id: None,
-                    rp_id: TEST_RP_ID.as_bytes().to_vec(),
-                    origin: TEST_ORIGIN.into(),
-                    require_uv: true,
-                    worker_ed448_id: TEST_WORKER_ED448_ID,
-                    min_epoch: 1,
-                    quorum,
-                    attesters: attesters.clone(),
-                    attest_peers: peers,
-                    attest_deadline: Duration::from_secs(120),
-                    attest_peer_keys: BTreeMap::new(),
-                    lookup_table: None,
-                },
-            )
-            .unwrap()
-        };
-        let srv_b = start(&kp_b, Vec::new());
-        let srv_c = start(&kp_c, Vec::new());
-        let garbage = [0x5Au8; 64];
-        let refused = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}", l.local_addr().unwrap())
-        };
-        let liar_1_url = fake_attest_peer(fake_attestation(&pool_id, &attesters[3].key, &garbage));
-        let liar_2_url = fake_attest_peer(fake_attestation(
-            &pool_id,
-            &attesters[4].key,
-            &liar_2.sign(b"some other claim").to_bytes(),
-        ));
-        let rogue_url = fake_attest_peer(fake_attestation(
-            &pool_id,
-            &rogue.verifying_key().to_bytes(),
-            &garbage,
-        ));
-        let replay_url = fake_attest_peer(fake_attestation(&pool_id, &attesters[0].key, &garbage));
-        let hung_url = fake_attest_peer(None);
-        let peers = vec![
-            liar_1_url.clone(),
-            hung_url.clone(),
-            rogue_url.clone(),
-            srv_b.base_url(),
-            liar_2_url.clone(),
-            refused.clone(),
-            replay_url.clone(),
-            srv_c.base_url(),
-        ];
-        let srv_a = start(&kp_a, peers.clone());
-
-        // Every attester node mirrors the same deposit, so every one knows the root.
-        let passkey = TestPasskey::new(0x19);
-        let leaf = passkey.id_leaf(&pool_id);
-        for srv in [&srv_a, &srv_b, &srv_c] {
-            HttpWorkerClient::new(srv.base_url())
-                .pool_deposit(&PoolDepositRequest {
-                    pool_id_hex: hex_encode(&pool_id),
-                    id_leaf_hex: hex_encode(&leaf),
-                    amount: denomination,
-                    funding_mode: "direct".into(),
-                    qsag_spend_ix_b64: None,
-                    qsag_profile: None,
-                })
-                .unwrap();
-        }
-        let client = HttpWorkerClient::new(srv_a.base_url());
-        let proof = client.pool_merkle_proof(&pool_id, 0).unwrap();
-        let sibs: Vec<[u8; 32]> = proof
-            .merkle_sibs_hex
-            .iter()
-            .map(|h| hex_decode_fixed::<32>(h).unwrap())
-            .collect();
-        let pool_root = hex_decode_fixed::<32>(&proof.pool_root_hex).unwrap();
-        let spend_nonce = spend_ticket_nonce(&pool_id);
-        let pk_chan = SigningKey::from_bytes(&[0x65; 32])
-            .verifying_key()
-            .to_bytes();
-        let refund_owner = [0x66u8; 32];
-        let open_slot = 2_222u64;
-        let keys = pool_session(
-            program_id,
-            pool_id,
-            &passkey,
-            denomination,
-            refund_owner,
-            kp_a.pubkey(),
-            open_slot,
-        );
-        let channel_pda = keys.tab().to_bytes();
-        let (bundle, pq_sig) = passkey.prove_pool_bundle(
-            pk_chan,
-            1,
-            ChannelDelegationScope {
-                channel_id: channel_pda,
-                spend_cap: denomination,
-                expiry_epoch: 10,
-            },
-            pool_id,
-            pool_root,
-            spend_nonce,
-            sibs,
-            proof.merkle_dirs.clone(),
-            [0x35; 32],
-        );
-        let bundle_b64 = BASE64.encode(bundle.to_bytes());
-
-        let t0 = Instant::now();
-        let open = client
-            .pool_open_tab(&open_tab_request(
-                &pool_id,
-                bundle_b64.clone(),
-                &passkey.pq_pk,
-                &pq_sig,
-                &keys,
-                Some(hex_encode(&refund_owner)),
-                open_slot + 1,
-                true,
-            ))
-            .unwrap();
-        let took = t0.elapsed();
-        assert!(
-            took < Duration::from_secs(60),
-            "open stalled {took:?} on the hung peer"
-        );
-        assert_eq!(open.tab_hex, hex_encode(&channel_pda));
-        let signers: Vec<([u8; 32], [u8; 64])> = open
-            .quorum_attestations_hex
-            .iter()
-            .map(|h| {
-                let b = hex_decode_fixed::<96>(h).unwrap();
-                (b[..32].try_into().unwrap(), b[32..].try_into().unwrap())
-            })
-            .collect();
-        assert_eq!(signers.len(), 3);
-        assert_eq!(signers[0].0, attesters[0].key);
-        let mut got_keys: Vec<_> = signers.iter().map(|s| s.0).collect();
-        got_keys.sort();
-        let mut want_keys = vec![attesters[0].key, attesters[1].key, attesters[2].key];
-        want_keys.sort();
-        assert_eq!(got_keys, want_keys);
-        // Every liar that answered before the quorum completed is named; none is fatal.
-        for blamed in &open.blamed_peers {
-            assert!(
-                [&liar_1_url, &liar_2_url, &rogue_url, &replay_url]
-                    .iter()
-                    .any(|u| blamed.starts_with(u.as_str())),
-                "{blamed}"
-            );
-        }
-
-        // The quorum is exactly what the open's on-chain check and the precompile accept.
-        let open_ix = BASE64.decode(&open.open_tab_ix_data_b64).unwrap();
-        let claim = OpenAnonPoolTabArgs::decode(&open_ix[1..]).unwrap().claim;
-        let vault = PoolVaultState::new_boxed(
-            &pool_id,
-            0,
-            &quorum,
-            &attesters,
-            dreggference_wire::ed25519_strict::strict_point,
-        )
-        .unwrap();
-        let pre = encode_verified_open_attestation(&signers, 1).unwrap();
-        assert_eq!(
-            check_verified_open_attestation(
-                &vault,
-                &claim,
-                &OpenAttestation {
-                    ed25519_program_id: &dreggference_wire::protocol::ED25519_PROGRAM_ID,
-                    ed25519_ix_data: &pre,
-                    open_ix_index: 1,
-                    open_ix_data: &open_ix,
-                },
-                dreggference_wire::ed25519_strict::strict_point,
-            )
-            .map(|m| m.count_ones()),
-            Ok(3)
-        );
-        for (pk, sig) in &signers {
-            VerifyingKey::from_bytes(pk)
-                .unwrap()
-                .verify_strict(&claim.verified_open_message(), &Signature::from_bytes(sig))
-                .unwrap();
-        }
-
-        // Classification, straight from the collector: the six Byzantine peers alone never reach
-        // a quorum, every liar is blamed, the refused port is unavailable, and only the hung peer
-        // is still pending at the deadline.
-        let peer_req = PoolAttestOpenRequest {
-            pool_id_hex: hex_encode(&pool_id),
-            bundle_b64,
-            pq_key_hex: Some(hex_encode(&encode_baggy_pk(&passkey.pq_pk))),
-            pq_signature_b64: Some(BASE64.encode(&pq_sig)),
-            terms: PoolTabTermsWire::from_terms(&keys.pool_terms().unwrap()),
-            refund_owner_hex: Some(hex_encode(&refund_owner)),
-            current_slot: open_slot + 1,
-            worker_hex: hex_encode(&kp_a.pubkey().to_bytes()),
-            worker_ed448_id_hex: hex_encode(&TEST_WORKER_ED448_ID),
-        };
-        let byzantine = [
-            liar_1_url.clone(),
-            hung_url.clone(),
-            rogue_url.clone(),
-            liar_2_url.clone(),
-            refused.clone(),
-            replay_url.clone(),
-        ];
-        let own = signers[0];
-        let t1 = Instant::now();
-        let got = collect_quorum_attestations(
-            &vault,
-            &claim,
-            Some(own),
-            &byzantine,
-            &peer_req,
-            Duration::from_secs(2),
-        )
-        .unwrap();
-        assert!(t1.elapsed() >= Duration::from_secs(2));
-        assert!(t1.elapsed() < Duration::from_secs(10));
-        assert!(!got.is_complete());
-        assert_eq!(got.signers, vec![own]);
-        let mut blamed: Vec<_> = got.blamed.iter().map(|(u, r)| (u.clone(), *r)).collect();
-        blamed.sort_by(|x, y| x.0.cmp(&y.0));
-        let mut want = vec![
-            (liar_1_url, QuorumReject::BadSignature),
-            (liar_2_url, QuorumReject::BadSignature),
-            (rogue_url, QuorumReject::NotPinned),
-            (replay_url, QuorumReject::Duplicate),
-        ];
-        want.sort_by(|x, y| x.0.cmp(&y.0));
-        assert_eq!(blamed, want);
-        assert_eq!(got.unavailable.len(), 1);
-        assert_eq!(got.unavailable[0].0, refused);
-        assert_eq!(got.pending, vec![hung_url]);
-
-        // With the honest nodes in the list the quorum completes the moment the third valid
-        // signature lands, while the hung peer is still pending.
-        let mut all = byzantine.to_vec();
-        all.push(srv_b.base_url());
-        all.push(srv_c.base_url());
-        let got = collect_quorum_attestations(
-            &vault,
-            &claim,
-            Some(own),
-            &all,
-            &peer_req,
-            Duration::from_secs(120),
-        )
-        .unwrap();
-        assert!(got.is_complete(), "{}", got.summary());
-        assert!(got.pending.contains(&byzantine[1]));
-    }
+    /// The spend gate every test pool pins.
+    const TEST_SPEND_GATE: PoolSpendGate =
+        PoolSpendGate { verifier_program: [0xE7; 32], spend_vk_digest: [0x5C; 32] };
 
     fn tiny_worker_weights() -> Ptq1MatrixWorker {
         let mut tiles = vec![0x55u8; 128 * 29];
@@ -4475,7 +4160,7 @@ mod tests {
                 stream_params_override: Some(StreamParams::insecure_test(16)),
                 fee_per_prompt: 1_000,
                 rpc_url: None,
-                cheat_cell: None,
+                defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
                 ed448_signer: None,
             },
             AnonPoolPolicyConfig {
@@ -4489,12 +4174,7 @@ mod tests {
                 require_uv: true,
                 worker_ed448_id: TEST_WORKER_ED448_ID,
                 min_epoch: 1,
-                quorum: TEST_QUORUM_2_OF_3,
-                attesters: test_attesters(&worker_kp),
-                attest_peers: Vec::new(),
-                attest_deadline: Duration::from_secs(5),
-                attest_peer_keys: BTreeMap::new(),
-                lookup_table: None,
+                spend_gate: TEST_SPEND_GATE,
             },
         )
         .unwrap();
@@ -4519,12 +4199,14 @@ mod tests {
         assert_eq!(dep_1.depth, depth);
         assert_eq!(dep_1.denomination, denomination);
 
-        // 2. Second user deposits via `qsag` `SPEND_ATOMIC_1TX` (`Ev80-1TX`, 877 B) funding mode!
+        // 2. Second user deposits via `qsag` `SPEND_ATOMIC_1TX_POOL` (`Ev80-1TX`, 941 B) funding mode!
         let mut fake_ev80_sig = [0x55u8; QSAG_EV80_SIG_BYTES];
         fake_ev80_sig[..4].copy_from_slice(&1u32.to_le_bytes());
         let mut spend_ix = [0u8; QSAG_EV80_SPEND_IX_BYTES];
         encode_qsag_spend_atomic_1tx(
             QSAG_PROFILE_EV80_1TX,
+            &pool_id,
+            &passkey_2.id_leaf(&pool_id),
             denomination,
             &fake_ev80_sig,
             &mut spend_ix,
@@ -4565,7 +4247,8 @@ mod tests {
         // 4. Prove real D=10 `panzk-passkey` `PoolDelegationBundle` bound to a fresh unlinkable channel.
         let chan_sk = SigningKey::from_bytes(&[0x61; 32]);
         let pk_chan = chan_sk.verifying_key().to_bytes();
-        let refund_owner = [0x62u8; 32];
+        let refund_key = SigningKey::from_bytes(&[0x62u8; 32]);
+        let refund_owner = refund_key.verifying_key().to_bytes();
         let open_slot = 1_234u64;
         let mut keys = pool_session(
             program_id,
@@ -4619,6 +4302,15 @@ mod tests {
             open_slot + 3,
             false,
         );
+        // A worker that cannot put the escrow on chain serves none: without an RPC, or with
+        // `submit_onchain` unset, a production worker refuses before it verifies anything.
+        let unfunded_err = client.pool_open_tab(&valid_req).unwrap_err().to_string();
+        assert!(
+            unfunded_err.contains("400") && unfunded_err.contains("OPEN_ANON_POOL_TAB"),
+            "expected 400 for an open the worker cannot submit, got: {unfunded_err}"
+        );
+        assert!(srv.anon_pool_nullifier(&pool_id, &pool_nullifier(&passkey_1.nk(&pool_id), &spend_nonce)).is_none());
+        srv.set_offline_pool_open(true);
         let missing_pq_err = client
             .pool_open_tab(&PoolOpenTabRequest {
                 pq_signature_b64: None,
@@ -4672,22 +4364,12 @@ mod tests {
         // The open carries exactly the compact terms of the payer's session.
         assert_eq!(Some(dec_open.terms), keys.pool_terms());
         assert_eq!(dec_open.refund_owner, refund_owner);
-        // The node vouches for the bundle it verified: its signature covers the claim the open
-        // instruction carries in place, which the attestation precompile reads.
-        let message = BASE64.decode(&open_resp.attestation_message_b64).unwrap();
-        assert_eq!(message, dec_open.claim.verified_open_message());
-        assert_eq!(&ix_raw[1..1 + message.len()], &message[..]);
-        let node_att =
-            hex_decode_fixed::<96>(open_resp.node_attestation_hex.as_deref().unwrap()).unwrap();
-        assert_eq!(&node_att[..32], &worker_kp.pubkey().to_bytes()[..]);
-        let node_vk =
-            ed25519_dalek::VerifyingKey::from_bytes(node_att[..32].try_into().unwrap()).unwrap();
-        node_vk
-            .verify_strict(
-                &message,
-                &ed25519_dalek::Signature::from_bytes(node_att[32..].try_into().unwrap()),
-            )
-            .unwrap();
+        // The response names the statement a spend proof for this claim must be staged under.
+        assert_eq!(
+            open_resp.spend_statements_root_hex,
+            hex_encode(&dec_open.claim.spend_statements_root(program_id.as_array()))
+        );
+        assert!(open_resp.tx_signature.is_none());
         assert_eq!(dec_open.claim.channel_pda, channel_pda);
         assert_eq!(dec_open.claim.nullifier, want_nullifier);
 
@@ -4697,8 +4379,8 @@ mod tests {
         assert_eq!(null_rec.channel_pda, channel_pda);
         assert_eq!(null_rec.spent_slot, open_slot + 3);
 
-        // 6. Execute a real `StreamReinsPIRe` `/query` over HTTP billed to the newly opened
-        //    unlinkable escrow, and pay for the verified answer in ticks. The escrow's ticks and
+        // 6. Execute a real `StreamReinsPIRe` `DRGBIN01` query over HTTP billed to the newly opened
+        //    unlinkable escrow, covered by a tick released before the query. The escrow's ticks and
         //    receipts carry its pool-derived `payword_id`, not its address.
         assert_ne!(keys.payword_id(), channel_pda);
         let (lp, mask) = client
@@ -4710,26 +4392,47 @@ mod tests {
         let sketch = DirectStreamSketch::build(&lp, &int_w, &SeedSource::OsEntropy).unwrap();
         let s_client = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
         let session_id = "pool-tab-1".to_string();
-        client.upload_ksk(&session_id, s_client.upload()).unwrap();
+        // A worker that bills stages nothing unbound, and nothing bound by another key.
+        assert!(client.stage_ksk_bin(0, &session_id, s_client.upload(), None).is_err());
+        let ksk_root = ksk_upload_dispute58_root(s_client.upload()).unwrap();
+        let stranger = SigningKey::from_bytes(&[0x63u8; 32]);
+        let forged = SessionBind::sign_payer(keys.payword_id(), &session_id, &ksk_root, &stranger);
+        assert!(client
+            .stage_ksk_bin(0, &session_id, s_client.upload(), Some(&forged))
+            .is_err());
+        let bind = SessionBind::sign_payer(keys.payword_id(), &session_id, &ksk_root, &refund_key);
+        // A pool-funded escrow gets no credit: nothing is staged for it before its first tick.
+        assert!(client
+            .stage_ksk_bin(0, &session_id, s_client.upload(), Some(&bind))
+            .is_err());
+        let prepaid = keys.prepay(1_000).unwrap();
+        // 1,000 lamports rounds up to one tick of the 100-tick escrow.
+        assert_eq!(prepaid.len(), 1);
+        let paid = client.pay_tab_tick(&prepaid[0]).unwrap();
+        assert_eq!((paid.highest_tick, paid.accrued_payout), (1, denomination / 100));
+        client
+            .stage_ksk_bin(0, &session_id, s_client.upload(), Some(&bind))
+            .unwrap();
         let amp = lp.x_abs_max().clamp(1, 127) as i8;
         let x: Vec<i8> = (0..weights.k_cols as usize)
             .map(|i| (((i % 7) as i8) - 3).clamp(-amp, amp))
             .collect();
         let (q_bytes, stream_query, pending) = s_client.encrypt(&lp, &x).unwrap();
         let min_slot = open_slot + 3;
-        let qresp = client
-            .query(&QueryRequest {
-                tab_hex: hex_encode(&keys.payword_id()),
-                seq: keys.next_seq(),
-                fee: 1_000,
-                min_slot,
-                m_rows: 1,
-                query_b64: BASE64.encode(&q_bytes),
-                session_id,
-                matrix_idx: 0,
-            })
+        let (receipt, stream_resp, _) = client
+            .query_compact_bin(
+                0,
+                &QueryBinReq {
+                    tab: keys.payword_id(),
+                    seq: keys.next_seq(),
+                    fee: 1_000,
+                    min_slot,
+                    m_rows: 1,
+                    session_id: Some(session_id),
+                    query: q_bytes,
+                },
+            )
             .unwrap();
-        let (receipt, stream_resp) = qresp.to_signed().unwrap();
         let ticks = keys
             .accept_stream(&StreamAnswer {
                 pending: &pending,
@@ -4744,10 +4447,9 @@ mod tests {
                 resp: &stream_resp,
             })
             .unwrap();
-        // 1,000 lamports owed rounds up to one tick of the 100-tick escrow.
-        assert_eq!(ticks.len(), 1);
-        let paid = client.pay_tab_tick(&ticks[0]).unwrap();
-        assert_eq!((paid.highest_tick, paid.accrued_payout), (1, denomination / 100));
+        // The tick released before the query already covers the answer.
+        assert!(ticks.is_empty());
+        assert_eq!(keys.released_ticks(), 1);
 
         // 7. Double-spend nullifier rejection (HTTP 409 Conflict + NullifierAlreadySpent):
         //    (a) Exact bundle replay rejected, AND
@@ -4961,7 +4663,7 @@ mod tests {
                 stream_params_override: Some(StreamParams::insecure_test(16)),
                 fee_per_prompt: 1_000,
                 rpc_url: None,
-                cheat_cell: None,
+                defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
                 ed448_signer: None,
             },
             AnonPoolPolicyConfig {
@@ -4975,15 +4677,11 @@ mod tests {
                 require_uv: true,
                 worker_ed448_id: TEST_WORKER_ED448_ID,
                 min_epoch: 1,
-                quorum: TEST_QUORUM_2_OF_3,
-                attesters: test_attesters(&worker_kp),
-                attest_peers: Vec::new(),
-                attest_deadline: Duration::from_secs(5),
-                attest_peer_keys: BTreeMap::new(),
-                lookup_table: None,
+                spend_gate: TEST_SPEND_GATE,
             },
         )
         .unwrap();
+        srv.set_offline_pool_open(true);
 
         let client = HttpWorkerClient::new(srv.base_url());
         let passkey = TestPasskey::new(0x41);
@@ -5055,7 +4753,6 @@ mod tests {
             .unwrap();
         assert_eq!(open.tab_hex, hex_encode(keys.tab().as_array()));
         assert_eq!(open.denomination, denomination);
-        assert!(open.node_attestation_hex.is_some());
 
         // Replay must fail closed with 409 NullifierAlreadySpent.
         let err = client
@@ -5096,7 +4793,7 @@ mod tests {
                 stream_params_override: Some(StreamParams::insecure_test(16)),
                 fee_per_prompt: 1_000,
                 rpc_url: None,
-                cheat_cell: None,
+                defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
                 ed448_signer: None,
             },
             AnonPoolPolicyConfig {
@@ -5110,15 +4807,11 @@ mod tests {
                 require_uv: true,
                 worker_ed448_id: TEST_WORKER_ED448_ID,
                 min_epoch: 1,
-                quorum: TEST_QUORUM_2_OF_3,
-                attesters: test_attesters(&worker_kp),
-                attest_peers: Vec::new(),
-                attest_deadline: Duration::from_secs(5),
-                attest_peer_keys: BTreeMap::new(),
-                lookup_table: None,
+                spend_gate: TEST_SPEND_GATE,
             },
         )
         .unwrap();
+        srv.set_offline_pool_open(true);
 
         let client = HttpWorkerClient::new(srv.base_url());
         let passkey_ckpt = TestPasskey::new(0x52);
@@ -5204,7 +4897,7 @@ mod tests {
             "checkpoint root_5 must survive fast-ring eviction flood"
         );
 
-        // Prover finishes proving against `root_5` and opens over HTTP -> succeeds with node attestation!
+        // Prover finishes proving against `root_5` and opens over HTTP -> succeeds!
         let chan_sk = SigningKey::from_bytes(&[0x73; 32]);
         let pk_chan = chan_sk.verifying_key().to_bytes();
         let open_slot = 5_000u64;
@@ -5247,7 +4940,6 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(open.pool_root_hex, hex_encode(&root_5));
-        assert!(open.node_attestation_hex.is_some());
     }
 
     #[test]
@@ -5292,264 +4984,6 @@ mod tests {
     }
 
     #[test]
-    fn quorum_collection_pinned_keys_catch_echoer_and_unpinned_echo_does_not_frame_honest_peer() {
-        use dreggference_wire::anon_pool::{PoolAttester, PoolQuorumPolicy, PoolVaultState};
-
-        let pool_id = [0x88u8; 32];
-        let sk_a = SigningKey::from_bytes(&[0x11; 32]);
-        let sk_b = SigningKey::from_bytes(&[0x22; 32]);
-        let sk_c = SigningKey::from_bytes(&[0x33; 32]);
-        let pk_a = sk_a.verifying_key().to_bytes();
-        let pk_b = sk_b.verifying_key().to_bytes();
-        let pk_c = sk_c.verifying_key().to_bytes();
-        let attesters = vec![
-            PoolAttester { key: pk_a, vendor: 1 },
-            PoolAttester { key: pk_b, vendor: 2 },
-            PoolAttester { key: pk_c, vendor: 3 },
-        ];
-        let vault = PoolVaultState::new_boxed(
-            &pool_id,
-            250,
-            &PoolQuorumPolicy {
-                threshold_k: 2,
-                num_attesters: 3,
-                max_per_vendor: 1,
-            },
-            &attesters,
-            dreggference_wire::ed25519_strict::strict_point,
-        )
-        .unwrap();
-        let claim = PoolOpenClaim {
-            pool_id,
-            depth: 10,
-            pool_root: [0x12; 32],
-            ticket_nonce: spend_ticket_nonce(&pool_id),
-            nullifier: [0x34; 32],
-            chan_nym: [0x56; 32],
-            channel_pda: [0x78; 32],
-            amount: 100_000_000,
-        };
-        let msg = claim.verified_open_message();
-        let sig_b = sk_b.sign(&msg).to_bytes();
-
-        // Spawn two HTTP peers that BOTH serve B's valid signature: peer1 is an echoer (malicious),
-        // peer2 is honest B.
-        let serve_sig = |resp_body: Vec<u8>, delay_ms: u64| -> String {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            thread::spawn(move || {
-                for _ in 0..2 {
-                    let Ok((mut s, _)) = listener.accept() else { break };
-                    let mut buf = [0u8; 4096];
-                    let _ = s.read(&mut buf);
-                    if delay_ms > 0 {
-                        thread::sleep(Duration::from_millis(delay_ms));
-                    }
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        resp_body.len()
-                    );
-                    let _ = s.write_all(hdr.as_bytes());
-                    let _ = s.write_all(&resp_body);
-                }
-            });
-            format!("http://{addr}")
-        };
-        let valid_b_json = serde_json::to_vec(&PoolAttestOpenResponse {
-            pool_id_hex: hex_encode(&pool_id),
-            attester_hex: hex_encode(&pk_b),
-            signature_hex: hex_encode(&sig_b),
-        })
-        .unwrap();
-        let echoer_url = serve_sig(valid_b_json.clone(), 0);
-        let honest_b_url = serve_sig(valid_b_json, 40);
-
-        let peer_req = PoolAttestOpenRequest {
-            pool_id_hex: hex_encode(&pool_id),
-            bundle_b64: String::new(),
-            pq_key_hex: None,
-            pq_signature_b64: None,
-            terms: PoolTabTermsWire::from_terms(&PoolTabTerms {
-                pay_root: [0xB8; 32],
-                payer_pq_root: [0xC9; 32],
-                max_ticks: 100,
-                expiry_slot: 10_001,
-                claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
-                model_id: 1,
-            }),
-            refund_owner_hex: None,
-            current_slot: 1,
-            worker_hex: hex_encode(&pk_a),
-            worker_ed448_id_hex: hex_encode(&TEST_WORKER_ED448_ID),
-        };
-
-        // Case 1 (unpinned): echoer races ahead with B's valid sig; honest B arriving second is
-        // classified as `surplus`, NEVER framed in `blamed`!
-        let unpinned = collect_quorum_attestations(
-            &vault,
-            &claim,
-            None,
-            &[echoer_url.clone(), honest_b_url.clone()],
-            &peer_req,
-            Duration::from_secs(1),
-        )
-        .unwrap();
-        assert!(unpinned.blamed.is_empty(), "honest peer must not be framed: {:?}", unpinned.blamed);
-        assert_eq!(unpinned.signers.len(), 1);
-        assert_eq!(unpinned.surplus, vec![honest_b_url.clone()]);
-
-        // Case 2 (pinned URL -> pubkey): echoer URL is pinned to C's key, so returning B's key
-        // immediately blames `echoer_url` while honest B is accepted!
-        let mut pinned_keys = BTreeMap::new();
-        pinned_keys.insert(echoer_url.clone(), pk_c);
-        pinned_keys.insert(honest_b_url.clone(), pk_b);
-        let pinned = collect_quorum_attestations_pinned(
-            &vault,
-            &claim,
-            None,
-            &[echoer_url.clone(), honest_b_url.clone()],
-            &pinned_keys,
-            &peer_req,
-            Duration::from_secs(1),
-        )
-        .unwrap();
-        assert_eq!(pinned.blamed, vec![(echoer_url, QuorumReject::NotPinned)]);
-        assert_eq!(pinned.signers, vec![(pk_b, sig_b)]);
-    }
-
-    #[test]
-    fn v0_alt_k5_open_anon_pool_fits_mtu_and_submits_via_rpc() {
-        use dreggference_sdk::pool_tab::{
-            anon_pool_open_lookup_addresses, encode_address_lookup_table_account,
-            ix_open_anon_pool_tab, SOLANA_PACKET_MTU,
-        };
-        use solana_transaction::versioned::VersionedTransaction;
-
-        let program_id = Address::new_unique();
-        let worker_kp = Keypair::new();
-        let pool_id = [0x99u8; 32];
-        let model_id = 7u64;
-        let alt_addr = Address::new_unique();
-        let lookup_addrs =
-            anon_pool_open_lookup_addresses(&program_id, &pool_id, model_id, &worker_kp.pubkey());
-        let alt_account_data = encode_address_lookup_table_account(&lookup_addrs);
-
-        let user_sk = SigningKey::from_bytes(&[0x44; 32]);
-        let user_pk = user_sk.verifying_key().to_bytes();
-        let nullifier = [0xB2u8; 32];
-        let session = PqTabPayer::for_pool(
-            program_id,
-            pool_id,
-            nullifier,
-            100_000_000,
-            &Address::new_from_array(user_pk),
-            worker_kp.pubkey(),
-            TEST_WORKER_ED448_ID,
-            PoolTabTerms {
-                pay_root: [0; 32],
-                payer_pq_root: [0xC9; 32],
-                max_ticks: 100,
-                expiry_slot: 10_100,
-                claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
-                model_id,
-            },
-            [0x5E; 32],
-        )
-        .unwrap();
-        let claim = PoolOpenClaim {
-            pool_id,
-            depth: 20,
-            pool_root: [0xA1; 32],
-            ticket_nonce: spend_ticket_nonce(&pool_id),
-            nullifier,
-            chan_nym: [0xC3; 32],
-            channel_pda: session.tab().to_bytes(),
-            amount: 100_000_000,
-        };
-        let open_args = OpenAnonPoolTabArgs {
-            claim,
-            terms: session.pool_terms().unwrap(),
-            refund_owner: user_pk,
-        };
-        let open_ix = ix_open_anon_pool_tab(&program_id, &worker_kp.pubkey(), &worker_kp.pubkey(), &open_args);
-
-        // Build k = 5 distinct attester signatures (exceeds legacy 1,232 B MTU!).
-        let msg = claim.verified_open_message();
-        let signers: Vec<([u8; 32], [u8; 64])> = (1u8..=5)
-            .map(|i| {
-                let sk = SigningKey::from_bytes(&[0x70 + i; 32]);
-                (sk.verifying_key().to_bytes(), sk.sign(&msg).to_bytes())
-            })
-            .collect();
-        let att_ix = ix_verified_open_attestation(&signers, 1).unwrap();
-
-        // Spin up a minimal local JSON-RPC server validating the submitted v0 ALT transaction!
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let rpc_addr = listener.local_addr().unwrap();
-        let captured_wire = Arc::new(Mutex::new(Vec::new()));
-        let cap_clone = Arc::clone(&captured_wire);
-        let alt_b64 = BASE64.encode(&alt_account_data);
-        let mock_bh = Hash::new_from_array([0x5Au8; 32]).to_string();
-        let mock_sig = "5v0AltOpenSigMock1111111111111111111111111111111111111111111111111111111111111111111111";
-        let rpc_thread = thread::spawn(move || {
-            for _ in 0..5 {
-                let Ok((mut stream, _)) = listener.accept() else { break };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let Ok(Some(req)) = read_http_request_keepalive(&mut reader) else { break };
-                let body: JsonValue = serde_json::from_slice(&req.body).unwrap();
-                let method = body["method"].as_str().unwrap_or("");
-                let result = match method {
-                    "getGenesisHash" => json!("DevnetMockGenesisHash11111111111111111111111"),
-                    "getAccountInfo" => json!({"value": {"data": [alt_b64, "base64"]}}),
-                    "getLatestBlockhash" => json!({"value": {"blockhash": mock_bh, "lastValidBlockHeight": 1000}}),
-                    "sendTransaction" => {
-                        let tx_b64 = body["params"][0].as_str().unwrap();
-                        let raw = BASE64.decode(tx_b64).unwrap();
-                        *cap_clone.lock().unwrap() = raw;
-                        json!(mock_sig)
-                    }
-                    "getSignatureStatuses" => json!({"value": [{"confirmationStatus": "confirmed", "err": null}]}),
-                    other => panic!("unexpected RPC method {other}"),
-                };
-                let resp = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": result})).unwrap();
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    resp.len()
-                );
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.write_all(&resp);
-                if method == "getSignatureStatuses" {
-                    break;
-                }
-            }
-        });
-
-        let rpc_url = format!("http://{rpc_addr}");
-        let rpc = RpcChainClient::new(&rpc_url).unwrap();
-        let sig = submit_v0_open_anon_pool_rpc(
-            &rpc_url,
-            &rpc,
-            &worker_kp,
-            att_ix,
-            open_ix,
-            alt_addr,
-        )
-        .expect("k=5 v0 ALT open submission must succeed");
-        rpc_thread.join().unwrap();
-        assert_eq!(sig, mock_sig);
-
-        let wire = captured_wire.lock().unwrap();
-        assert!(
-            wire.len() <= SOLANA_PACKET_MTU,
-            "k=5 v0 ALT wire tx {} B must fit <= {SOLANA_PACKET_MTU} B",
-            wire.len()
-        );
-        let decoded: VersionedTransaction = bincode::deserialize(&wire).unwrap();
-        assert!(matches!(decoded.message, solana_message::VersionedMessage::V0(_)));
-        println!("k=5 v0 ALT wire tx size: {} B (MTU {SOLANA_PACKET_MTU} B)", wire.len());
-    }
-
-    #[test]
     fn worker_http_server_persistent_ed448_signer_enforces_lock_and_restart_anti_equivocation() {
         use dregg_id::ed448::SIGNATURE_LEN;
 
@@ -5582,7 +5016,7 @@ mod tests {
                 stream_params_override: Some(StreamParams::insecure_test(16)),
                 fee_per_prompt: 1_000,
                 rpc_url: None,
-                cheat_cell: None,
+                defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
                 ed448_signer: Some(ed_cfg),
             }
         };
@@ -5656,5 +5090,25 @@ mod tests {
                 seq: rc.seq,
             })
         );
+    }
+
+    #[test]
+    fn receipt_slots_follow_the_worker_clock_and_reject_client_future_dating() {
+        assert_eq!(receipt_slot_at(50_000, 49_990).unwrap(), 50_000);
+        assert_eq!(receipt_slot_at(50_000, 50_010).unwrap(), 50_010);
+        assert!(receipt_slot_at(50_000, 49_989).is_err());
+        assert!(receipt_slot_at(50_000, 150_000).is_err());
+    }
+
+    #[test]
+    fn defense_ring_retains_4096_and_evicts_only_the_oldest_on_overflow() {
+        let mut cache = DefenseCache::new(DEFAULT_DEFENSE_CACHE_CAPACITY);
+        for seq in 0..=DEFAULT_DEFENSE_CACHE_CAPACITY as u64 {
+            cache.insert(([7; 32], seq), Vec::new());
+        }
+        assert_eq!(cache.entries.len(), DEFAULT_DEFENSE_CACHE_CAPACITY);
+        assert!(cache.get(&([7; 32], 0)).is_none());
+        assert!(cache.get(&([7; 32], 1)).is_some());
+        assert!(cache.get(&([7; 32], DEFAULT_DEFENSE_CACHE_CAPACITY as u64)).is_some());
     }
 }

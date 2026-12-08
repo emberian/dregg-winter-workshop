@@ -220,7 +220,7 @@
 
 #step-box(780pt, 416pt, 348pt, 150pt, "Bonded Farkas Settle (op 5)", accent: c-violet, tag: "31,091 CU · 0 B HEAP", {
   text(size: 9.7pt, fill: c-body, [
-    #mono("opcode 5", size: 8.6pt, fill: c-violet-hi) enforces pinned #mono("bond_program", size: 8.3pt, fill: c-ink) (`op 1/2` reject `142 B` bonded batches; tags `3/4` block close while `Frozen`), verifies #mono("OperatorRegistry", size: 8.3pt, fill: c-ink), and settles #strong[256 orders in 1 tx] (`31,091 CU`; `op 1` `2,000` in `167,429 CU`).
+    #mono("opcode 5", size: 8.6pt, fill: c-violet-hi) enforces pinned #mono("bond_program", size: 8.3pt, fill: c-ink) (`op 1/2` reject `142 B` bonded batches; tags `3/4` block close while `Frozen`), verifies #mono("OperatorBond", size: 8.3pt, fill: c-ink), and settles #strong[256 orders in 1 tx] (`31,091 CU`; `op 1` `2,000` in `167,429 CU`).
   ])
 })
 

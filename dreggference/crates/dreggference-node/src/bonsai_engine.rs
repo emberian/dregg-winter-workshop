@@ -64,14 +64,20 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use solana_address::Address;
 
-use crate::binwire::{PayTabTickBinResp, QueryPackedCompactBinReq};
+use crate::binwire::{PayTabTickBinResp, QueryPackedCompactBinReq, SessionBind};
 use crate::channel::hex_decode_fixed;
+use crate::fast_lm_head::{
+    apply_col_quant_argmax_fast, apply_col_quant_rows_fast, apply_col_quant_topk_fast,
+    apply_fp32_argmax_fast, apply_fp32_rows_fast, apply_fp32_topk_fast, argmax_f32_fast,
+    f16_to_f32_fast, topk_f32_fast,
+};
 use crate::gguf_import::{
-    decode_q4_0_block, quantize_activations_absmax, quantize_ptq1_columns, quantize_q4_0_columns,
+    quantize_activations_absmax, quantize_ptq1_columns, quantize_q4_0_columns,
     recombine_balanced_radix_i128, split_balanced_radix_i8, transcode_tensor, GgufHeader,
     PrismHadamardMeta, QuantizedActivations, ScaleQuantMode, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0,
-    Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMS,
 };
+#[cfg(test)]
+use crate::gguf_import::{Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMS};
 use crate::http_node::{HttpWorkerClient, STREAM_CRS};
 use crate::inference::{InferenceError, Ptq1MatrixWorker, SecurityTier};
 use crate::stream_dispute::{
@@ -106,33 +112,6 @@ fn res_q_stream_i64(v: i64) -> u64 {
         (v + q) as u64
     } else {
         v.rem_euclid(q) as u64
-    }
-}
-
-/// Bit-exact IEEE-754 half-precision (`f16`) to single-precision (`f32`) conversion using pure
-/// integer bit manipulation (avoids `2f32.powi` in hot `PTQ1_0` block loops).
-#[inline]
-fn f16_to_f32_fast(h: u16) -> f32 {
-    let s = u32::from(h & 0x8000) << 16;
-    let e = u32::from((h >> 10) & 0x1f);
-    let m = u32::from(h & 0x03ff);
-    if e == 0 {
-        if m == 0 {
-            f32::from_bits(s)
-        } else {
-            let shift = m.leading_zeros() - 21;
-            let norm_m = (m << shift) & 0x03ff;
-            let f_exp = 113u32 - shift;
-            f32::from_bits(s | (f_exp << 23) | (norm_m << 13))
-        }
-    } else if e == 31 {
-        if m == 0 {
-            f32::from_bits(s | 0x7f80_0000)
-        } else {
-            f32::NAN
-        }
-    } else {
-        f32::from_bits(s | ((e + 112) << 23) | (m << 13))
     }
 }
 
@@ -368,148 +347,15 @@ impl BonsaiPtq1Weight {
         })
     }
 
-    /// Exact FP32 reference matrix product `Y = X * W^T` (`rows x n`), parallelized over output columns.
-    ///
-    /// For `PTQ1_0`, computes each column independently from its packed blocks using SIMD algebraic trit
-    /// unpacking on AVX2+FMA hosts and a branchless scalar fallback elsewhere. For `Q4_0`, decodes each
-    /// 32-weight block (`f16` signed scale + split-half 4-bit nibbles) identically to `ggml`.
+    /// Cache-tiled, multi-threaded SIMD FP32 matrix product `Y = X * W^T` (`rows x n`) directly
+    /// from packed `PTQ1_0` or `Q4_0` blocks (zero FP32 weight expansion).
     pub fn apply_fp32_rows(&self, x: &[f32], rows: usize) -> Result<Vec<f32>, InferenceError> {
-        if x.len() != rows * self.k {
-            return Err(engine_err(format!(
-                "{}: input len {} != {}*{}",
-                self.name,
-                x.len(),
-                rows,
-                self.k
-            )));
-        }
-        if rows == 0 {
-            return Ok(Vec::new());
-        }
-        if self.quant == BonsaiWeightQuant::Q4_0 {
-            let kb = self.k / Q4_0_BLOCK_ELEMS;
-            let row_stride = kb * Q4_0_BLOCK_BYTES;
-            let k = self.k;
-            let raw = &self.raw_blocks;
-            if rows == 1 {
-                let mut out = vec![0f32; self.n];
-                out.par_iter_mut().enumerate().for_each(|(col, dst)| {
-                    let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
-                    let mut nibs = [0i8; Q4_0_BLOCK_ELEMS];
-                    let mut acc = 0f32;
-                    for bl in 0..kb {
-                        let blk = &col_raw[bl * Q4_0_BLOCK_BYTES..(bl + 1) * Q4_0_BLOCK_BYTES];
-                        let d = decode_q4_0_block(blk, &mut nibs);
-                        if d == 0.0 {
-                            continue;
-                        }
-                        let xr = &x[bl * Q4_0_BLOCK_ELEMS..(bl + 1) * Q4_0_BLOCK_ELEMS];
-                        let mut gsum = 0f32;
-                        for (&q, &xv) in nibs.iter().zip(xr) {
-                            gsum += f32::from(q) * xv;
-                        }
-                        acc += d * gsum;
-                    }
-                    *dst = acc;
-                });
-                return Ok(out);
-            }
-            let mut col_major = vec![0f32; self.n * rows];
-            col_major.par_chunks_mut(rows).enumerate().for_each(|(col, col_out)| {
-                let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
-                let mut nibs = [0i8; Q4_0_BLOCK_ELEMS];
-                for bl in 0..kb {
-                    let blk = &col_raw[bl * Q4_0_BLOCK_BYTES..(bl + 1) * Q4_0_BLOCK_BYTES];
-                    let d = decode_q4_0_block(blk, &mut nibs);
-                    if d == 0.0 {
-                        continue;
-                    }
-                    let k0 = bl * Q4_0_BLOCK_ELEMS;
-                    for (r, acc) in col_out.iter_mut().enumerate() {
-                        let xr = &x[r * k + k0..r * k + k0 + Q4_0_BLOCK_ELEMS];
-                        let mut gsum = 0f32;
-                        for (&q, &xv) in nibs.iter().zip(xr) {
-                            gsum += f32::from(q) * xv;
-                        }
-                        *acc += d * gsum;
-                    }
-                }
-            });
-            return Ok(columns_to_rows(col_major, rows, self.n));
-        }
-        let kb = self.k / 128;
-        let row_stride = kb * 28;
-        let k = self.k;
-        let raw = &self.raw_blocks;
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2_fma = std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma");
-
-        if rows == 1 {
-            let mut out = vec![0f32; self.n];
-            out.par_iter_mut().enumerate().for_each(|(col, dst)| {
-                let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2_fma {
-                    // SAFETY: feature-gated on runtime AVX2+FMA detection; col_raw has kb*28 bytes and x has kb*128 f32s.
-                    *dst = unsafe { dot_ptq1_col_f32_1row_avx2_fma(col_raw, x, kb) };
-                    return;
-                }
-                let mut trits = [0i8; 128];
-                let mut acc = 0f32;
-                for bl in 0..kb {
-                    let blk = &col_raw[bl * 28..(bl + 1) * 28];
-                    let d = f16_to_f32_fast(u16::from_le_bytes([blk[26], blk[27]]));
-                    if d == 0.0 {
-                        continue;
-                    }
-                    crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
-                    let xr = &x[bl * 128..bl * 128 + 128];
-                    let mut gsum = 0f32;
-                    for (&t, &xv) in trits.iter().zip(xr) {
-                        gsum += f32::from(t) * xv;
-                    }
-                    acc += d * gsum;
-                }
-                *dst = acc;
-            });
-            return Ok(out);
-        }
-
-        // Column-major output: each parallel task owns one column's `rows` contiguous slots.
-        let mut col_major = vec![0f32; self.n * rows];
-        col_major.par_chunks_mut(rows).enumerate().for_each(|(col, col_out)| {
-            let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2_fma {
-                // SAFETY: feature-gated on runtime AVX2+FMA detection; dimensions validated above.
-                unsafe { dot_ptq1_col_f32_rows_avx2_fma(col_raw, x, k, kb, col_out) };
-                return;
-            }
-            let mut trits = [0i8; 128];
-            for bl in 0..kb {
-                let blk = &col_raw[bl * 28..(bl + 1) * 28];
-                let d = f16_to_f32_fast(u16::from_le_bytes([blk[26], blk[27]]));
-                if d == 0.0 {
-                    continue;
-                }
-                crate::gguf_import::decode_ptq1_trit_block(&blk[..26], &mut trits);
-                let k0 = bl * 128;
-                for (r, acc) in col_out.iter_mut().enumerate() {
-                    let xr = &x[r * k + k0..r * k + k0 + 128];
-                    let mut gsum = 0f32;
-                    for (&t, &xv) in trits.iter().zip(xr) {
-                        gsum += f32::from(t) * xv;
-                    }
-                    *acc += d * gsum;
-                }
-            }
-        });
-        Ok(columns_to_rows(col_major, rows, self.n))
+        apply_fp32_rows_fast(self, x, rows)
     }
 
-    /// Local per-column `ColMaxNorm7` + exact `absmax` (`b_act`) matmul (used for client-local
-    /// `lm_head` when `stream_lm_head == false`).
+    /// Local per-column `ColMaxNorm7` / `ColMaxNorm8` / `ColSharedExp` + exact `absmax` (`b_act`)
+    /// SIMD matmul directly from packed `PTQ1_0` or `Q4_0` blocks (used for client-local `lm_head`
+    /// when `stream_lm_head == false`; zero weight expansion, bit-exact with scalar reference).
     pub fn apply_col_quant_rows(
         &self,
         x: &[f32],
@@ -517,140 +363,39 @@ impl BonsaiPtq1Weight {
         mode: ScaleQuantMode,
         b_act: u8,
     ) -> Result<Vec<f32>, InferenceError> {
-        let qa = quantize_activations_absmax(x, rows, self.k, b_act)?;
-        if rows == 0 {
-            return Ok(Vec::new());
-        }
-        if self.quant == BonsaiWeightQuant::Q4_0 {
-            let qm = quantize_q4_0_columns(&self.raw_blocks, self.k, self.n, mode)?;
-            let mut out = vec![0f32; rows * self.n];
-            for r in 0..rows {
-                let xr = &qa.data[r * self.k..(r + 1) * self.k];
-                let asc = f64::from(qa.act_scales[r]);
-                for col in 0..self.n {
-                    let cs = f64::from(qm.col_scales[col]);
-                    if cs == 0.0 {
-                        continue;
-                    }
-                    let mut acc = 0i64;
-                    if mode == ScaleQuantMode::ColMaxNorm7 {
-                        for (kk, &xv) in xr.iter().enumerate() {
-                            acc = acc.wrapping_add(
-                                i64::from(xv).wrapping_mul(i64::from(qm.w8[kk * self.n + col])),
-                            );
-                        }
-                    } else {
-                        for (kk, &xv) in xr.iter().enumerate() {
-                            acc = acc.wrapping_add(
-                                i64::from(xv).wrapping_mul(i64::from(qm.w16[kk * self.n + col])),
-                            );
-                        }
-                    }
-                    out[r * self.n + col] = (acc as f64 * asc * cs) as f32;
-                }
-            }
-            return Ok(out);
-        }
-        let kb = self.k / 128;
-        let row_stride = kb * 28;
-        let k = self.k;
-        let raw = &self.raw_blocks;
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        apply_col_quant_rows_fast(self, x, rows, mode, b_act)
+    }
 
-        if rows == 1 {
-            let act_scale0 = f64::from(qa.act_scales[0]);
-            let mut out = vec![0f32; self.n];
-            out.par_iter_mut().enumerate().try_for_each_init(
-                || if kb > 160 { vec![0f32; kb] } else { Vec::new() },
-                |heap_scales, (col, dst)| -> Result<(), InferenceError> {
-                    let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
-                    let mut stack_scales = [0f32; 160];
-                    let scales: &mut [f32] = if kb <= 160 {
-                        &mut stack_scales[..kb]
-                    } else {
-                        &mut heap_scales[..kb]
-                    };
-                    let mut s_max = 0f32;
-                    for (bl, blk) in col_raw.chunks_exact(28).enumerate() {
-                        let d = f16_to_f32_fast(u16::from_le_bytes([blk[26], blk[27]]));
-                        scales[bl] = d;
-                        s_max = s_max.max(d);
-                    }
-                    if s_max == 0.0 {
-                        return Ok(());
-                    }
-                    let (step, q_max) = mode.column_step(s_max)?;
-                    let acc_i64: i64 = {
-                        #[cfg(target_arch = "x86_64")]
-                        if use_avx2 {
-                            // SAFETY: runtime AVX2 verified; col_raw has kb*28 bytes and qa.data has kb*128 i16s.
-                            unsafe {
-                                dot_ptq1_col_i16_1row_avx2(col_raw, scales, &qa.data, kb, mode, s_max, step, q_max)
-                            }
-                        } else {
-                            dot_ptq1_col_i16_1row_scalar(col_raw, scales, &qa.data, kb, mode, s_max, step, q_max)
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        {
-                            dot_ptq1_col_i16_1row_scalar(col_raw, scales, &qa.data, kb, mode, s_max, step, q_max)
-                        }
-                    };
-                    *dst = (acc_i64 as f64 * act_scale0 * f64::from(step)) as f32;
-                    Ok(())
-                },
-            )?;
-            return Ok(out);
-        }
+    /// Fused single-pass quantized `lm_head` (`rows == 1`) + greedy argmax (`(token_id, logit)`),
+    /// bit-identical to `argmax_f32(&self.apply_col_quant_rows(x, 1, mode, b_act)?)`.
+    pub fn apply_col_quant_argmax(
+        &self,
+        x: &[f32],
+        mode: ScaleQuantMode,
+        b_act: u8,
+    ) -> Result<(u32, f32), InferenceError> {
+        apply_col_quant_argmax_fast(self, x, mode, b_act)
+    }
 
-        let mut col_major = vec![0f32; self.n * rows];
-        col_major.par_chunks_mut(rows).enumerate().try_for_each_init(
-            || (vec![0i64; rows], if kb > 160 { vec![0f32; kb] } else { Vec::new() }),
-            |(acc_i64, heap_scales), (col, col_out)| -> Result<(), InferenceError> {
-                let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
-                let mut stack_scales = [0f32; 160];
-                let scales: &mut [f32] = if kb <= 160 {
-                    &mut stack_scales[..kb]
-                } else {
-                    &mut heap_scales[..kb]
-                };
-                let mut s_max = 0f32;
-                for (bl, blk) in col_raw.chunks_exact(28).enumerate() {
-                    let d = f16_to_f32_fast(u16::from_le_bytes([blk[26], blk[27]]));
-                    scales[bl] = d;
-                    s_max = s_max.max(d);
-                }
-                if s_max == 0.0 {
-                    return Ok(());
-                }
-                let (step, q_max) = mode.column_step(s_max)?;
-                acc_i64.fill(0);
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    // SAFETY: runtime AVX2 verified; dimensions validated above.
-                    unsafe {
-                        dot_ptq1_col_i16_rows_avx2(
-                            col_raw, scales, &qa.data, k, kb, mode, s_max, step, q_max, acc_i64,
-                        );
-                    }
-                } else {
-                    dot_ptq1_col_i16_rows_scalar(
-                        col_raw, scales, &qa.data, k, kb, mode, s_max, step, q_max, acc_i64,
-                    );
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    dot_ptq1_col_i16_rows_scalar(
-                        col_raw, scales, &qa.data, k, kb, mode, s_max, step, q_max, acc_i64,
-                    );
-                }
-                for (r, out) in col_out.iter_mut().enumerate() {
-                    *out = (acc_i64[r] as f64 * f64::from(qa.act_scales[r]) * f64::from(step)) as f32;
-                }
-                Ok(())
-            },
-        )?;
-        Ok(columns_to_rows(col_major, rows, self.n))
+    /// Fused single-pass quantized `lm_head` (`rows == 1`) + top-K selection (descending).
+    pub fn apply_col_quant_topk(
+        &self,
+        x: &[f32],
+        mode: ScaleQuantMode,
+        b_act: u8,
+        top_k: usize,
+    ) -> Result<Vec<(u32, f32)>, InferenceError> {
+        apply_col_quant_topk_fast(self, x, mode, b_act, top_k)
+    }
+
+    /// Fused single-pass FP32 `lm_head` (`rows == 1`) + greedy argmax (`(token_id, logit)`).
+    pub fn apply_fp32_argmax(&self, x: &[f32]) -> Result<(u32, f32), InferenceError> {
+        apply_fp32_argmax_fast(self, x)
+    }
+
+    /// Fused single-pass FP32 `lm_head` (`rows == 1`) + top-K selection (descending).
+    pub fn apply_fp32_topk(&self, x: &[f32], top_k: usize) -> Result<Vec<(u32, f32)>, InferenceError> {
+        apply_fp32_topk_fast(self, x, top_k)
     }
 
     /// Build a `ColMaxNorm7` `IntWeight` (per-column `|w| <= 127`) from either `PTQ1_0` or `Q4_0`.
@@ -674,359 +419,6 @@ impl BonsaiPtq1Weight {
                 )?;
                 qm.to_int_weight(&self.name)
             }
-        }
-    }
-}
-
-/// Transpose a column-major `n x rows` buffer into row-major `rows x n` (a no-op for one row).
-fn columns_to_rows(col_major: Vec<f32>, rows: usize, n: usize) -> Vec<f32> {
-    if rows == 1 {
-        return col_major;
-    }
-    let mut out = vec![0f32; rows * n];
-    for (col, vals) in col_major.chunks_exact(rows).enumerate() {
-        for (r, &v) in vals.iter().enumerate() {
-            out[r * n + col] = v;
-        }
-    }
-    out
-}
-
-/// Scalar fallback for one `ColMaxNorm7` column (`rows == 1`) using wrapping arithmetic so
-/// `[profile.release] overflow-checks = true` does not inject panic branches into the inner loop.
-#[inline]
-fn dot_ptq1_col_i16_1row_scalar(
-    col_raw: &[u8],
-    scales: &[f32],
-    x: &[i16],
-    kb: usize,
-    mode: ScaleQuantMode,
-    s_max: f32,
-    step: f32,
-    q_max: u32,
-) -> i64 {
-    let mut trits = [0i8; 128];
-    let mut acc = 0i64;
-    for bl in 0..kb {
-        let d = scales[bl];
-        if d == 0.0 {
-            continue;
-        }
-        let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
-        if m == 0 {
-            continue;
-        }
-        let blk = &col_raw[bl * 28..bl * 28 + 26];
-        crate::gguf_import::decode_ptq1_trit_block(blk, &mut trits);
-        let xr = &x[bl * 128..bl * 128 + 128];
-        // |x| <= 2^14 over 128 trits: |gsum| <= 2^21 << i32::MAX (overflow impossible).
-        let mut gsum = 0i32;
-        for (&t, &xv) in trits.iter().zip(xr) {
-            gsum = gsum.wrapping_add(i32::from(t).wrapping_mul(i32::from(xv)));
-        }
-        acc = acc.wrapping_add(m.wrapping_mul(i64::from(gsum)));
-    }
-    acc
-}
-
-/// Scalar fallback for one `ColMaxNorm7` column (`rows > 1`).
-#[inline]
-fn dot_ptq1_col_i16_rows_scalar(
-    col_raw: &[u8],
-    scales: &[f32],
-    x: &[i16],
-    k: usize,
-    kb: usize,
-    mode: ScaleQuantMode,
-    s_max: f32,
-    step: f32,
-    q_max: u32,
-    acc_i64: &mut [i64],
-) {
-    let mut trits = [0i8; 128];
-    for bl in 0..kb {
-        let d = scales[bl];
-        if d == 0.0 {
-            continue;
-        }
-        let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
-        if m == 0 {
-            continue;
-        }
-        let blk = &col_raw[bl * 28..bl * 28 + 26];
-        crate::gguf_import::decode_ptq1_trit_block(blk, &mut trits);
-        let k0 = bl * 128;
-        for (r, acc) in acc_i64.iter_mut().enumerate() {
-            let xr = &x[r * k + k0..r * k + k0 + 128];
-            let mut gsum = 0i32;
-            for (&t, &xv) in trits.iter().zip(xr) {
-                gsum = gsum.wrapping_add(i32::from(t).wrapping_mul(i32::from(xv)));
-            }
-            *acc = acc.wrapping_add(m.wrapping_mul(i64::from(gsum)));
-        }
-    }
-}
-
-/// Algebraic AVX2 unpack of one 26-byte `PTQ1_0` trit block into 8 vectors of 16 signed `i16`
-/// trits `{-1, 0, +1}` matching `decode_ptq1_trit_block` bit-for-bit across all 128 coordinates.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn unpack_ptq1_block_i16_avx2(packed_ptr: *const u8) -> [std::arch::x86_64::__m256i; 8] {
-    use std::arch::x86_64::*;
-
-    let mask_ff = _mm256_set1_epi16(0x00ff);
-    let ones = _mm256_set1_epi16(1);
-
-    // Strip 0: bytes 0..16 -> 5 planes x 16 trits = coordinates 0..80.
-    let b0_15 = _mm_loadu_si128(packed_ptr as *const __m128i);
-    let mut d = _mm256_cvtepu8_epi16(b0_15);
-
-    let p0 = _mm256_add_epi16(d, _mm256_add_epi16(d, d));
-    let t0 = _mm256_sub_epi16(_mm256_srli_epi16(p0, 8), ones);
-    d = _mm256_and_si256(p0, mask_ff);
-
-    let p1 = _mm256_add_epi16(d, _mm256_add_epi16(d, d));
-    let t1 = _mm256_sub_epi16(_mm256_srli_epi16(p1, 8), ones);
-    d = _mm256_and_si256(p1, mask_ff);
-
-    let p2 = _mm256_add_epi16(d, _mm256_add_epi16(d, d));
-    let t2 = _mm256_sub_epi16(_mm256_srli_epi16(p2, 8), ones);
-    d = _mm256_and_si256(p2, mask_ff);
-
-    let p3 = _mm256_add_epi16(d, _mm256_add_epi16(d, d));
-    let t3 = _mm256_sub_epi16(_mm256_srli_epi16(p3, 8), ones);
-    d = _mm256_and_si256(p3, mask_ff);
-
-    let p4 = _mm256_add_epi16(d, _mm256_add_epi16(d, d));
-    let t4 = _mm256_sub_epi16(_mm256_srli_epi16(p4, 8), ones);
-
-    // Strip 1: bytes 16..24 -> 5 planes x 8 trits = coordinates 80..120.
-    let b16_23 = _mm_loadl_epi64(packed_ptr.add(16) as *const __m128i);
-    let s0 = _mm_cvtepu8_epi16(b16_23);
-    let sp0 = _mm_add_epi16(s0, _mm_add_epi16(s0, s0));
-    let s1 = _mm_and_si128(sp0, _mm_set1_epi16(0x00ff));
-
-    // Planes (0, 1) of strip 1 -> coordinates 80..96.
-    let d01 = _mm256_set_m128i(s1, s0);
-    let p01 = _mm256_add_epi16(d01, _mm256_add_epi16(d01, d01));
-    let t5 = _mm256_sub_epi16(_mm256_srli_epi16(p01, 8), ones);
-
-    // Advance both halves by *9 mod 256 -> planes (2, 3) = coordinates 96..112.
-    let d12 = _mm256_and_si256(p01, mask_ff);
-    let p12 = _mm256_add_epi16(d12, _mm256_add_epi16(d12, d12));
-    let d23 = _mm256_and_si256(p12, mask_ff);
-    let p23 = _mm256_add_epi16(d23, _mm256_add_epi16(d23, d23));
-    let t6 = _mm256_sub_epi16(_mm256_srli_epi16(p23, 8), ones);
-
-    // Low 8 lanes: plane 4 of strip 1 (112..120); High 8 lanes: planes 0..4 of strip 2 (120..128).
-    let s4 = _mm_and_si128(_mm256_extracti128_si256::<1>(p23), _mm_set1_epi16(0x00ff));
-    let b24 = *packed_ptr.add(24);
-    let b25 = *packed_ptr.add(25);
-    let tail_hi = _mm_setr_epi16(
-        i16::from(b24),
-        i16::from(b25),
-        i16::from(b24.wrapping_mul(3)),
-        i16::from(b25.wrapping_mul(3)),
-        i16::from(b24.wrapping_mul(9)),
-        i16::from(b25.wrapping_mul(9)),
-        i16::from(b24.wrapping_mul(27)),
-        i16::from(b25.wrapping_mul(27)),
-    );
-    let d_last = _mm256_set_m128i(tail_hi, s4);
-    let p_last = _mm256_add_epi16(d_last, _mm256_add_epi16(d_last, d_last));
-    let t7 = _mm256_sub_epi16(_mm256_srli_epi16(p_last, 8), ones);
-
-    [t0, t1, t2, t3, t4, t5, t6, t7]
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn hsum_epi32_avx2(v: std::arch::x86_64::__m256i) -> i32 {
-    use std::arch::x86_64::*;
-
-    let lo = _mm256_castsi256_si128(v);
-    let hi = _mm256_extracti128_si256::<1>(v);
-    let s4 = _mm_add_epi32(lo, hi);
-    let s2 = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
-    let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0x55>(s2));
-    _mm_cvtsi128_si32(s1)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn dot_unpacked_i16_avx2(
-    trits: &[std::arch::x86_64::__m256i; 8],
-    x_ptr: *const i16,
-) -> i32 {
-    use std::arch::x86_64::*;
-
-    let mut acc0 = _mm256_madd_epi16(trits[0], _mm256_loadu_si256(x_ptr as *const __m256i));
-    let mut acc1 = _mm256_madd_epi16(trits[1], _mm256_loadu_si256(x_ptr.add(16) as *const __m256i));
-    acc0 = _mm256_add_epi32(
-        acc0,
-        _mm256_madd_epi16(trits[2], _mm256_loadu_si256(x_ptr.add(32) as *const __m256i)),
-    );
-    acc1 = _mm256_add_epi32(
-        acc1,
-        _mm256_madd_epi16(trits[3], _mm256_loadu_si256(x_ptr.add(48) as *const __m256i)),
-    );
-    acc0 = _mm256_add_epi32(
-        acc0,
-        _mm256_madd_epi16(trits[4], _mm256_loadu_si256(x_ptr.add(64) as *const __m256i)),
-    );
-    acc1 = _mm256_add_epi32(
-        acc1,
-        _mm256_madd_epi16(trits[5], _mm256_loadu_si256(x_ptr.add(80) as *const __m256i)),
-    );
-    acc0 = _mm256_add_epi32(
-        acc0,
-        _mm256_madd_epi16(trits[6], _mm256_loadu_si256(x_ptr.add(96) as *const __m256i)),
-    );
-    acc1 = _mm256_add_epi32(
-        acc1,
-        _mm256_madd_epi16(trits[7], _mm256_loadu_si256(x_ptr.add(112) as *const __m256i)),
-    );
-    hsum_epi32_avx2(_mm256_add_epi32(acc0, acc1))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn dot_ptq1_col_i16_1row_avx2(
-    col_raw: &[u8],
-    scales: &[f32],
-    x: &[i16],
-    kb: usize,
-    mode: ScaleQuantMode,
-    s_max: f32,
-    step: f32,
-    q_max: u32,
-) -> i64 {
-    let raw_ptr = col_raw.as_ptr();
-    let x_ptr = x.as_ptr();
-    let mut acc = 0i64;
-    for bl in 0..kb {
-        let d = *scales.get_unchecked(bl);
-        if d == 0.0 {
-            continue;
-        }
-        let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
-        if m == 0 {
-            continue;
-        }
-        let trits = unpack_ptq1_block_i16_avx2(raw_ptr.add(bl * 28));
-        let gsum = dot_unpacked_i16_avx2(&trits, x_ptr.add(bl * 128));
-        acc = acc.wrapping_add(m.wrapping_mul(i64::from(gsum)));
-    }
-    acc
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn dot_ptq1_col_i16_rows_avx2(
-    col_raw: &[u8],
-    scales: &[f32],
-    x: &[i16],
-    k: usize,
-    kb: usize,
-    mode: ScaleQuantMode,
-    s_max: f32,
-    step: f32,
-    q_max: u32,
-    acc_i64: &mut [i64],
-) {
-    let raw_ptr = col_raw.as_ptr();
-    let x_ptr = x.as_ptr();
-    for bl in 0..kb {
-        let d = *scales.get_unchecked(bl);
-        if d == 0.0 {
-            continue;
-        }
-        let m = i64::from(mode.quantize_group(d, s_max, step, q_max));
-        if m == 0 {
-            continue;
-        }
-        let trits = unpack_ptq1_block_i16_avx2(raw_ptr.add(bl * 28));
-        let k0 = bl * 128;
-        for (r, acc) in acc_i64.iter_mut().enumerate() {
-            let gsum = dot_unpacked_i16_avx2(&trits, x_ptr.add(r * k + k0));
-            *acc = acc.wrapping_add(m.wrapping_mul(i64::from(gsum)));
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn dot_unpacked_f32_avx2_fma(
-    trits: &[std::arch::x86_64::__m256i; 8],
-    x_ptr: *const f32,
-) -> f32 {
-    use std::arch::x86_64::*;
-
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    for i in 0..8 {
-        let tv = *trits.get_unchecked(i);
-        let lo = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(tv)));
-        let hi = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(tv)));
-        let x0 = _mm256_loadu_ps(x_ptr.add(i * 16));
-        let x1 = _mm256_loadu_ps(x_ptr.add(i * 16 + 8));
-        acc0 = _mm256_fmadd_ps(lo, x0, acc0);
-        acc1 = _mm256_fmadd_ps(hi, x1, acc1);
-    }
-    let sum8 = _mm256_add_ps(acc0, acc1);
-    let lo = _mm256_castps256_ps128(sum8);
-    let hi = _mm256_extractf128_ps::<1>(sum8);
-    let s4 = _mm_add_ps(lo, hi);
-    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
-    let s1 = _mm_add_ss(s2, _mm_shuffle_ps::<0x55>(s2, s2));
-    _mm_cvtss_f32(s1)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_ptq1_col_f32_1row_avx2_fma(col_raw: &[u8], x: &[f32], kb: usize) -> f32 {
-    let raw_ptr = col_raw.as_ptr();
-    let x_ptr = x.as_ptr();
-    let mut acc = 0f32;
-    for bl in 0..kb {
-        let blk_ptr = raw_ptr.add(bl * 28);
-        let d = f16_to_f32_fast(u16::from_le_bytes([*blk_ptr.add(26), *blk_ptr.add(27)]));
-        if d == 0.0 {
-            continue;
-        }
-        let trits = unpack_ptq1_block_i16_avx2(blk_ptr);
-        let gsum = dot_unpacked_f32_avx2_fma(&trits, x_ptr.add(bl * 128));
-        acc += d * gsum;
-    }
-    acc
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_ptq1_col_f32_rows_avx2_fma(
-    col_raw: &[u8],
-    x: &[f32],
-    k: usize,
-    kb: usize,
-    col_out: &mut [f32],
-) {
-    let raw_ptr = col_raw.as_ptr();
-    let x_ptr = x.as_ptr();
-    for bl in 0..kb {
-        let blk_ptr = raw_ptr.add(bl * 28);
-        let d = f16_to_f32_fast(u16::from_le_bytes([*blk_ptr.add(26), *blk_ptr.add(27)]));
-        if d == 0.0 {
-            continue;
-        }
-        let trits = unpack_ptq1_block_i16_avx2(blk_ptr);
-        let k0 = bl * 128;
-        for (r, acc) in col_out.iter_mut().enumerate() {
-            let gsum = dot_unpacked_f32_avx2_fma(&trits, x_ptr.add(r * k + k0));
-            *acc += d * gsum;
         }
     }
 }
@@ -1553,6 +945,64 @@ impl BonsaiGgufModel {
             match local_lm_quant {
                 Some((mode, b_act)) => self.lm_head.apply_col_quant_rows(&xr, rows, mode, b_act),
                 None => self.lm_head.apply_fp32_rows(&xr, rows),
+            }
+        }
+    }
+
+    /// Apply `RMSNorm(hidden, norm_w)` and evaluate single-token `lm_head` fused with greedy
+    /// argmax (`(token_id, logit)`), avoiding full-vocabulary logit allocation when `!stream_lm_head`.
+    pub fn lm_head_argmax<B: BonsaiProjectionBackend>(
+        &self,
+        backend: &mut B,
+        hidden: &[f32],
+        norm_w: &[f32],
+        stream_lm_head: bool,
+        local_lm_quant: Option<(ScaleQuantMode, u8)>,
+    ) -> Result<(u32, f32), InferenceError> {
+        let d = self.config.hidden_size;
+        let xn_out = rmsnorm_rows(hidden, norm_w, 1, d, self.config.rms_norm_eps)?;
+        if stream_lm_head {
+            let logits = run_projection(self, backend, &self.lm_head, &xn_out, 1)?;
+            Ok(argmax_f32_fast(&logits))
+        } else {
+            let xr = if self.lm_head.rotated {
+                self.rotate_forward(&xn_out, 1, d)
+            } else {
+                xn_out
+            };
+            match local_lm_quant {
+                Some((mode, b_act)) => self.lm_head.apply_col_quant_argmax(&xr, mode, b_act),
+                None => self.lm_head.apply_fp32_argmax(&xr),
+            }
+        }
+    }
+
+    /// Apply `RMSNorm(hidden, norm_w)` and evaluate single-token `lm_head` fused with top-K
+    /// selection (descending `(token_id, logit)`), avoiding full-vocabulary logit allocation when
+    /// `!stream_lm_head`.
+    pub fn lm_head_topk<B: BonsaiProjectionBackend>(
+        &self,
+        backend: &mut B,
+        hidden: &[f32],
+        norm_w: &[f32],
+        stream_lm_head: bool,
+        local_lm_quant: Option<(ScaleQuantMode, u8)>,
+        top_k: usize,
+    ) -> Result<Vec<(u32, f32)>, InferenceError> {
+        let d = self.config.hidden_size;
+        let xn_out = rmsnorm_rows(hidden, norm_w, 1, d, self.config.rms_norm_eps)?;
+        if stream_lm_head {
+            let logits = run_projection(self, backend, &self.lm_head, &xn_out, 1)?;
+            Ok(topk_f32_fast(&logits, top_k))
+        } else {
+            let xr = if self.lm_head.rotated {
+                self.rotate_forward(&xn_out, 1, d)
+            } else {
+                xn_out
+            };
+            match local_lm_quant {
+                Some((mode, b_act)) => self.lm_head.apply_col_quant_topk(&xr, mode, b_act, top_k),
+                None => self.lm_head.apply_fp32_topk(&xr, top_k),
             }
         }
     }
@@ -4782,6 +4232,24 @@ pub struct DrgBinTabPayer {
     blocked_on_tamper: u32,
     last_tick: Option<TabTickFrame>,
     last_ack: Option<PayTabTickBinResp>,
+    /// Ed25519 key the worker knows as the escrow's payer; signs the binds of staged sessions.
+    session_key: Option<SigningKey>,
+}
+
+/// The bind of one packed session to the escrow `tab` its queries are billed to, if the payer
+/// holds the escrow's session key.
+fn packed_session_bind(
+    payer: Option<&DrgBinTabPayer>,
+    tab: [u8; 32],
+    session_id: &str,
+    upload: &KskUpload,
+) -> Result<Option<SessionBind>, InferenceError> {
+    let Some(key) = payer.and_then(|p| p.session_key.as_ref()) else {
+        return Ok(None);
+    };
+    let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(upload))
+        .ok_or_else(|| engine_err("non-canonical packed KSK residues"))?;
+    Ok(Some(SessionBind::sign_payer(tab, session_id, &ksk_root, key)))
 }
 
 impl DrgBinTabPayer {
@@ -4817,9 +4285,24 @@ impl DrgBinTabPayer {
                 blocked_on_tamper: 0,
                 last_tick: None,
                 last_ack: None,
+                session_key: None,
             },
             verifier,
         ))
+    }
+
+    /// Sign session binds with `payer`, the Ed25519 key the worker knows as the escrow's payer.
+    /// A worker that bills stages key material only for sessions bound to an escrow.
+    pub fn with_session_payer(mut self, payer: SigningKey) -> Self {
+        self.session_key = Some(payer);
+        self
+    }
+
+    /// Public key of the session payer, as the worker must register it with the escrow.
+    pub fn session_payer(&self) -> Option<[u8; 32]> {
+        self.session_key
+            .as_ref()
+            .map(|key| key.verifying_key().to_bytes())
     }
 
     /// Construct a fresh OS-CSPRNG seeded `(client_payer, server_verifier)` pair.
@@ -4832,7 +4315,11 @@ impl DrgBinTabPayer {
         let allowance_id = entropy.draw(b"dreggference/drgbin-tab/allowance-id");
         let chain_id = entropy.draw(b"dreggference/drgbin-tab/chain-id");
         let pay_seed = entropy.draw(b"dreggference/drgbin-tab/pay-seed");
-        Self::new(tab_id, allowance_id, chain_id, max_ticks, unit_price, pay_seed)
+        let session_key =
+            SigningKey::from_bytes(&entropy.draw(b"dreggference/drgbin-tab/session-key"));
+        let (payer, verifier) =
+            Self::new(tab_id, allowance_id, chain_id, max_ticks, unit_price, pay_seed)?;
+        Ok((payer.with_session_payer(session_key), verifier))
     }
 
     #[inline]
@@ -5178,6 +4665,7 @@ impl TcpDarkPouwWorkerBackend {
     pub fn enable_drgbin_tab_payer(&mut self, payer: DrgBinTabPayer) -> Result<(), InferenceError> {
         match &mut self.transport {
             TcpWorkerTransport::DrgBin(st) => {
+                st.packed_cfg.channel = payer.tab_id();
                 st.tab_payer = Some(payer);
                 Ok(())
             }
@@ -5484,8 +4972,21 @@ impl TcpDarkPouwWorkerBackend {
         let sid_num = st.next_packed_sid;
         st.next_packed_sid = sid_num.saturating_add(1);
         let session_id = format!("drgbin-packed-{sid_num}");
+        let bind = packed_session_bind(
+            st.tab_payer.as_ref(),
+            st.packed_cfg.channel,
+            &session_id,
+            &session.upload()[0],
+        )?;
         st.client
-            .stage_packed_ksk_bin(0, &session_id, packed_rows as u32, 0, &session.upload()[0])
+            .stage_packed_ksk_bin(
+                0,
+                &session_id,
+                packed_rows as u32,
+                0,
+                &session.upload()[0],
+                bind.as_ref(),
+            )
             .map_err(|e| engine_err(format!("DRGBIN01 OP_STAGE_PACKED_KSK failed: {e}")))?;
         st.active_packed_step = Some(ActiveDrgBinPackedStep {
             session_id,
@@ -5580,6 +5081,12 @@ impl TcpDarkPouwWorkerBackend {
                         st.next_packed_sid = sid_num.saturating_add(1);
                         let sid_str = format!("drgbin-packed-{sid_num}");
                         let upload_ksk = sess.upload()[0].clone();
+                        let bind = packed_session_bind(
+                            st.tab_payer.as_ref(),
+                            st.packed_cfg.channel,
+                            &sid_str,
+                            &upload_ksk,
+                        )?;
                         st.client
                             .stage_packed_ksk_bin(
                                 matrix_idx,
@@ -5587,6 +5094,7 @@ impl TcpDarkPouwWorkerBackend {
                                 packed_rows as u32,
                                 plp.block_cols as u32,
                                 &upload_ksk,
+                                bind.as_ref(),
                             )
                             .map_err(|e| {
                                 engine_err(format!("DRGBIN01 one-shot OP_STAGE_PACKED_KSK failed: {e}"))
@@ -5678,7 +5186,9 @@ impl TcpDarkPouwWorkerBackend {
                     Ed448Signature(ed448_bundle.commitment_sig),
                     &[],
                 );
-                if crate::worker_ed448::verify_stream_column_envelope(&commit_env).is_err() {
+                if !ed448_bundle.verify_commitment_pq()
+                    || crate::worker_ed448::verify_stream_column_envelope(&commit_env).is_err()
+                {
                     return Err(reject_receipt(st, &mut self.stats, use_wavefront));
                 }
 
@@ -5792,6 +5302,7 @@ impl TcpDarkPouwWorkerBackend {
                             qauth,
                             worker_receipt: ed448_bundle.receipt,
                             ed448_commitment_sig: ed448_bundle.commitment_sig,
+                            ed448_commitment_pq: ed448_bundle.commitment_pq(),
                             ed448_epoch: ed448_bundle.epoch,
                             ed448_pq_root: ed448_bundle.pq_root,
                             query,
@@ -5844,6 +5355,7 @@ impl TcpDarkPouwWorkerBackend {
                         qauth,
                         worker_receipt: ed448_bundle.receipt,
                         ed448_commitment_sig: ed448_bundle.commitment_sig,
+                        ed448_commitment_pq: ed448_bundle.commitment_pq(),
                         ed448_epoch: ed448_bundle.epoch,
                         ed448_pq_root: ed448_bundle.pq_root,
                         query,
@@ -8890,12 +8402,13 @@ pub fn forward_mtp<B: BonsaiProjectionBackend>(
 
 #[inline]
 pub fn argmax_f32(v: &[f32]) -> u32 {
-    v.iter()
-        .enumerate()
-        .filter(|(_, x)| !x.is_nan())
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(i, _)| i as u32)
-        .unwrap_or(0)
+    argmax_f32_fast(v).0
+}
+
+/// Top-K `(token_id, logit)` pairs sorted descending (matching [`argmax_f32`] tie-breaking and NaN filtering).
+#[inline]
+pub fn topk_f32(v: &[f32], top_k: usize) -> Vec<(u32, f32)> {
+    topk_f32_fast(v, top_k)
 }
 
 /// Cosine similarity between two equal-length `f32` slices computed in `f64`.
@@ -12785,7 +12298,7 @@ pub(crate) mod tests {
                 stream_params_override: Some(stream_params),
                 fee_per_prompt: 100,
                 rpc_url: None,
-                cheat_cell: None,
+                defense_cache_capacity: 4096,
                 ed448_signer: Some(WorkerEd448PersistentConfig {
                     signing_key: worker_ed448_sk,
                     epoch: 3,
@@ -12843,7 +12356,9 @@ pub(crate) mod tests {
             let chain_id = tab_payer.chain_id();
             let pay_root = tab_payer.pay_root();
             let max_ticks = tab_payer.max_ticks();
-            server.register_tab_verifier(tab_verifier).unwrap();
+            server
+                .register_tab_verifier(tab_verifier, tab_payer.session_payer())
+                .unwrap();
 
             let mut tcp_be = TcpDarkPouwWorkerBackend::connect_drgbin(
                 &server.base_url(),
@@ -12933,6 +12448,10 @@ pub(crate) mod tests {
             // Honest exoneration spot-check on captured live TCP packed receipt (zero framing risk!)
             if packed_rows == 4 {
                 let mut honest_ev = tcp_be.honest_packed_evidence()[0].clone();
+                assert_eq!(honest_ev.attested_fraud_proof(&[]).verify(), Ok(()));
+                let mut bad_pq = honest_ev.clone();
+                bad_pq.ed448_commitment_pq.signature[29] ^= 1;
+                assert!(bad_pq.attested_fraud_proof(&[]).verify().is_err());
                 honest_ev.per_row_worker_defense =
                     server.packed_defenses(&honest_ev.qauth.channel, honest_ev.qauth.seq);
                 assert!(honest_ev.per_row_worker_defense.is_some());
@@ -13010,7 +12529,7 @@ pub(crate) mod tests {
                 stream_params_override: Some(stream_params),
                 fee_per_prompt: 250,
                 rpc_url: None,
-                cheat_cell: Some((3, 139)),
+                defense_cache_capacity: 4096,
                 ed448_signer: Some(WorkerEd448PersistentConfig {
                     signing_key: worker_ed448_sk,
                     epoch: 11,
@@ -13021,6 +12540,7 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
+        server.set_cheat_cell(Some((3, 139)));
         server.prepare_packed_layers(packed_rows).unwrap();
 
         let (tab_payer, tab_verifier) = DrgBinTabPayer::ephemeral_os_seeded(256, 500).unwrap();
@@ -13029,7 +12549,9 @@ pub(crate) mod tests {
         let chain_id = tab_payer.chain_id();
         let pay_root = tab_payer.pay_root();
         let max_ticks = tab_payer.max_ticks();
-        server.register_tab_verifier(tab_verifier).unwrap();
+        server
+            .register_tab_verifier(tab_verifier, tab_payer.session_payer())
+            .unwrap();
 
         let run_cfg = BonsaiRunConfig {
             security: SecurityTier::Everyday80,

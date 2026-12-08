@@ -19,21 +19,102 @@
 //!    `ACCEPTED` or `REJECTED`.
 //! 4. `OPEN_BOND_DISPUTE` consumes an `ACCEPTED` job; `CLOSE_MLDSA_RECEIPT_JOB` refunds any other.
 
+use crate::dregg_id::slash::FraudStatement;
 use crate::mldsa44::{mldsa44_verify, MLDSA44_CURSOR_LEN, MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
-use crate::receipt::{stream_attest_message, Hashv};
+use crate::receipt::{stream_attest_message, Hashv, STREAM_ATTEST_MESSAGE_LEN};
+#[cfg(feature = "pq-sign")]
+use crate::mldsa44::{derive_mldsa44_seed, WORKER_MLDSA44_SEED_DOMAIN};
+#[cfg(feature = "pq-sign")]
+use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
 /// `ML-DSA-44` context string of the stream-receipt attestation.
 pub const STREAM_RECEIPT_MLDSA44_CTX: &[u8] = b"dreggference/stream-receipt";
 
-/// `[SEED_MLDSA_JOB, receipt_digest, owner]`: a challenger's staged receipt verification.
+/// `ML-DSA-44` context string of an operator's attestation of one of its own
+/// [`FraudStatement`]s (`OPEN_ED448_FRAUD_SLASH` consumes one accepted job per statement).
+pub const FRAUD_STMT_MLDSA44_CTX: &[u8] = b"dreggference/fraud-stmt";
+/// Domain prefix of the attested fraud-statement message, the same length as
+/// [`crate::receipt::STREAM_ATTEST_DOMAIN`].
+pub const FRAUD_STMT_ATTEST_DOMAIN: &[u8; 15] = b"DRGCHN/FSTMT/v1";
+/// Domain of [`fraud_stmt_digest`].
+pub const FRAUD_STMT_DIGEST_DOMAIN: &[u8] = b"dreggference/fraud-stmt/digest/v1";
+
+/// `[SEED_MLDSA_JOB, digest, owner]`: a challenger's staged `ML-DSA-44` verification, where
+/// `digest` is a receipt digest or a [`fraud_stmt_digest`] according to the job's
+/// [`MldsaJobKind`].
 pub const SEED_MLDSA_JOB: &[u8] = b"mldsajob";
+/// Discriminator of a [`MldsaJobKind::StreamReceipt`] job.
 pub const MLDSA_JOB_DISC: [u8; 8] = *b"DRGMLJB1";
+/// Discriminator of a [`MldsaJobKind::FraudStatement`] job.
+pub const MLDSA_FRAUD_JOB_DISC: [u8; 8] = *b"DRGMLJF1";
 
 pub mod ix {
     pub const OPEN_MLDSA_RECEIPT_JOB: u8 = 30;
     pub const WRITE_MLDSA_RECEIPT_JOB: u8 = 31;
     pub const STEP_MLDSA_RECEIPT_JOB: u8 = 32;
     pub const CLOSE_MLDSA_RECEIPT_JOB: u8 = 33;
+    /// Opens a [`super::MldsaJobKind::FraudStatement`] job; `WRITE`, `STEP` and `CLOSE` are shared.
+    pub const OPEN_MLDSA_FRAUD_STMT_JOB: u8 = 34;
+}
+
+/// What the `ML-DSA-44` signature staged in a job attests. The kind is the job account's
+/// discriminator, so a signature accepted for one kind never gates the other: the two kinds sign
+/// different messages under different contexts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MldsaJobKind {
+    /// `"DRGCHN/SATTS/v1" || receipt_digest` under [`STREAM_RECEIPT_MLDSA44_CTX`].
+    StreamReceipt,
+    /// `"DRGCHN/FSTMT/v1" || fraud_stmt_digest` under [`FRAUD_STMT_MLDSA44_CTX`].
+    FraudStatement,
+}
+
+impl MldsaJobKind {
+    pub const fn disc(self) -> [u8; 8] {
+        match self {
+            Self::StreamReceipt => MLDSA_JOB_DISC,
+            Self::FraudStatement => MLDSA_FRAUD_JOB_DISC,
+        }
+    }
+
+    pub fn from_disc(disc: &[u8]) -> Option<Self> {
+        if disc == MLDSA_JOB_DISC {
+            Some(Self::StreamReceipt)
+        } else if disc == MLDSA_FRAUD_JOB_DISC {
+            Some(Self::FraudStatement)
+        } else {
+            None
+        }
+    }
+
+    /// The `ML-DSA-44` context string of this kind.
+    pub const fn ctx(self) -> &'static [u8] {
+        match self {
+            Self::StreamReceipt => STREAM_RECEIPT_MLDSA44_CTX,
+            Self::FraudStatement => FRAUD_STMT_MLDSA44_CTX,
+        }
+    }
+
+    /// The signed message of a job of this kind over `digest`.
+    pub fn attest_message(self, digest: &[u8; 32]) -> [u8; STREAM_ATTEST_MESSAGE_LEN] {
+        match self {
+            Self::StreamReceipt => stream_attest_message(digest),
+            Self::FraudStatement => fraud_stmt_attest_message(digest),
+        }
+    }
+}
+
+/// `SHA-256("dreggference/fraud-stmt/digest/v1" || stmt)`: the digest of a [`FraudStatement`]'s
+/// canonical wire bytes, which keys its job and is what the operator's `ML-DSA-44` key attests.
+pub fn fraud_stmt_digest(h: Hashv, stmt_wire: &[u8; FraudStatement::WIRE_LEN]) -> [u8; 32] {
+    h(&[FRAUD_STMT_DIGEST_DOMAIN, stmt_wire])
+}
+
+/// `"DRGCHN/FSTMT/v1" || stmt_digest`.
+pub fn fraud_stmt_attest_message(stmt_digest: &[u8; 32]) -> [u8; STREAM_ATTEST_MESSAGE_LEN] {
+    let mut out = [0u8; STREAM_ATTEST_MESSAGE_LEN];
+    out[..15].copy_from_slice(FRAUD_STMT_ATTEST_DOMAIN);
+    out[15..].copy_from_slice(stmt_digest);
+    out
 }
 
 pub mod job_state {
@@ -85,12 +166,18 @@ impl PqAttestation {
 
     /// `ML-DSA-44` verification over the attestation of `receipt_digest`.
     pub fn verify(&self, receipt_digest: &[u8; 32]) -> bool {
-        mldsa44_verify(
-            &self.pk,
-            &stream_attest_message(receipt_digest),
-            STREAM_RECEIPT_MLDSA44_CTX,
-            &self.signature,
-        )
+        self.verify_kind(MldsaJobKind::StreamReceipt, receipt_digest)
+    }
+
+    /// `ML-DSA-44` verification over the attestation of the fraud statement with digest
+    /// `stmt_digest` ([`fraud_stmt_digest`]).
+    pub fn verify_fraud_statement(&self, stmt_digest: &[u8; 32]) -> bool {
+        self.verify_kind(MldsaJobKind::FraudStatement, stmt_digest)
+    }
+
+    /// `ML-DSA-44` verification of the message and context of `kind` over `digest`.
+    pub fn verify_kind(&self, kind: MldsaJobKind, digest: &[u8; 32]) -> bool {
+        mldsa44_verify(&self.pk, &kind.attest_message(digest), kind.ctx(), &self.signature)
     }
 
     pub fn write(&self, out: &mut [u8]) {
@@ -109,13 +196,70 @@ impl PqAttestation {
     }
 }
 
+#[cfg(feature = "alloc")]
+impl crate::dregg_id::slash::FraudStatementPqAttestation for PqAttestation {
+    fn verify_fraud_statement(&self, stmt: &FraudStatement) -> bool {
+        PqAttestation::verify_fraud_statement(
+            self,
+            &fraud_stmt_digest(crate::receipt::sha256, &stmt.to_bytes()),
+        )
+    }
+}
+
+/// An operator's cached `ML-DSA-44` fraud-statement co-signing key. Derived from the Ed448
+/// identity seed exactly like the worker receipt key pinned by `REGISTER_OPERATOR_NODE_ID`.
+#[cfg(feature = "pq-sign")]
+pub struct FraudStatementPqKey {
+    pk: [u8; MLDSA44_PK_LEN],
+    sk: MlDsaSigningKey,
+}
+
+#[cfg(feature = "pq-sign")]
+impl FraudStatementPqKey {
+    pub fn from_xi(xi: &[u8; 32]) -> Self {
+        let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, xi);
+        Self {
+            pk: pk.try_into().expect("ML-DSA-44 public key is 1312 B"),
+            sk,
+        }
+    }
+
+    pub fn from_ed448(sk: &crate::dregg_id::ed448::Ed448SigningKey) -> Self {
+        Self::from_xi(&derive_mldsa44_seed(WORKER_MLDSA44_SEED_DOMAIN, sk.as_seed()))
+    }
+
+    pub fn pk(&self) -> &[u8; MLDSA44_PK_LEN] {
+        &self.pk
+    }
+
+    pub fn pk_hash(&self) -> [u8; 32] {
+        crate::receipt::sha256(&[&self.pk])
+    }
+
+    /// Sign `"DRGCHN/FSTMT/v1" || SHA-256("dreggference/fraud-stmt/digest/v1" || stmt_wire)`
+    /// under context `"dreggference/fraud-stmt"`.
+    pub fn attest(&self, stmt: &FraudStatement) -> PqAttestation {
+        let digest = fraud_stmt_digest(crate::receipt::sha256, &stmt.to_bytes());
+        let kind = MldsaJobKind::FraudStatement;
+        let signature = ml_dsa_sign_deterministic(&self.sk, &kind.attest_message(&digest), kind.ctx())
+            .expect("short ML-DSA-44 context");
+        PqAttestation {
+            pk: self.pk,
+            signature: signature.try_into().expect("ML-DSA-44 signature is 2420 B"),
+        }
+    }
+}
+
 /// Header of a job account (everything before the cursor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MldsaJobHeader {
+    /// What the staged signature attests; stored as the account discriminator.
+    pub kind: MldsaJobKind,
     pub state: u8,
     pub bump: u8,
     pub owner: [u8; 32],
     pub operator: [u8; 32],
+    /// The receipt digest or the [`fraud_stmt_digest`], according to `kind`.
     pub receipt_digest: [u8; 32],
 }
 
@@ -124,7 +268,7 @@ impl MldsaJobHeader {
         if dst.len() != job::LEN {
             return None;
         }
-        dst[..8].copy_from_slice(&MLDSA_JOB_DISC);
+        dst[..8].copy_from_slice(&self.kind.disc());
         dst[job::STATE] = self.state;
         dst[job::BUMP] = self.bump;
         dst[job::OWNER..job::OWNER + 32].copy_from_slice(&self.owner);
@@ -134,10 +278,11 @@ impl MldsaJobHeader {
     }
 
     pub fn unpack(src: &[u8]) -> Option<Self> {
-        if src.len() != job::LEN || src[..8] != MLDSA_JOB_DISC || src[job::STATE] > job_state::REJECTED {
+        if src.len() != job::LEN || src[job::STATE] > job_state::REJECTED {
             return None;
         }
         Some(Self {
+            kind: MldsaJobKind::from_disc(&src[..8])?,
             state: src[job::STATE],
             bump: src[job::BUMP],
             owner: src[job::OWNER..job::OWNER + 32].try_into().ok()?,

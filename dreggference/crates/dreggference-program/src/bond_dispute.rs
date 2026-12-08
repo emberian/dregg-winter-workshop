@@ -2,26 +2,28 @@
 //! Zero-alloc bond-direct `Dispute58` slashing (instructions `14..=16`, `0 B` heap).
 //!
 //! A challenger presents a worker-signed `StreamReceipt` together with the client's signed query
-//! authorization. `OPEN_BOND_DISPUTE` verifies both `Ed25519` signatures, consumes the challenger's
-//! `ACCEPTED` `ML-DSA-44` job proving the worker also signed the receipt under its pinned
-//! post-quantum key ([`crate::pq_receipt`]), pins the disputed matrix through
-//! the model's manifest, and opens a case in the `Dispute58` column court; `SETTLE_BOND_SLASH`
+//! authorization. `OPEN_BOND_DISPUTE` checks a v1 worker Ed25519 signature, or a v2 worker Ed448
+//! and ML-DSA-44 binding against `OperatorNodeIdentity`, plus the client's Ed25519 QAUTH. Both
+//! forms consume the challenger's `ACCEPTED` `ML-DSA-44` job proving the worker also signed the
+//! receipt under its pinned post-quantum key ([`crate::pq_receipt`]), pin the disputed matrix
+//! through the model's manifest, and open a case in the `Dispute58` column court; `SETTLE_BOND_SLASH`
 //! slashes the worker's `$DREGG` bond once the court convicts, and `RELEASE_BOND_DISPUTE` frees
 //! the bond when the court exonerates or the challenger abandons the case. No payment account is
 //! read or written: the receipt binds the worker's `OperatorBond` owner key directly.
 
 use dreggference_wire::col_dispute::dispute58::{
-    off as d58_off, op as d58_op, Dispute58Status, DISPUTE58_MAGIC, DISPUTE58_STATE_LEN,
-    MAX_STREAM_ROWS,
+    off as d58_off, op as d58_op, Dispute58Status, CHALLENGER_BOND_LAMPORTS, DISPUTE58_MAGIC,
+    DISPUTE58_STATE_LEN, MAX_STREAM_ROWS,
 };
 use dreggference_wire::col_dispute::{COL_DISPUTE_MAX_N, TILE};
 use dreggference_wire::protocol::{
-    DreggError, COURT_WINDOW_SLOTS, ED25519_PROGRAM_ID, MAX_RECEIPT_FUTURE_SKEW_SLOTS,
+    DreggError, ModelRecord, OperatorBond, ProtocolConfig, COURT_WINDOW_SLOTS, ED25519_PROGRAM_ID,
+    MAX_RECEIPT_FUTURE_SKEW_SLOTS, required_challenger_bond_lamports,
 };
 use dreggference_wire::receipt::{
     dispute58_width, ed25519_ix_covers_with, manifest_root_from_path_bytes,
     stream_attest_message, BondDisputeRecord, OpenBondDisputeArgsRef, StreamReceipt,
-    MAX_MANIFEST_MATRICES, OPSLASH_DISC, SEED_BONDCASE, SEED_OPSLASH,
+    TabPayerProof, MAX_MANIFEST_MATRICES, OPSLASH_DISC, SEED_BONDCASE, SEED_OPSLASH,
 };
 use pinocchio::{
     cpi::{Seed, Signer},
@@ -31,7 +33,9 @@ use pinocchio::{
     AccountView, Address, ProgramResult,
 };
 use solana_sha256_hasher::hashv;
+use pinocchio_system::instructions::Transfer;
 
+use crate::ed448_slash::load_node_id;
 use crate::cpi::{
     close_pda_account, create_pda_account, err, is_token_2022_program, strict_ed25519_point,
     verify_pda, writable_data,
@@ -238,32 +242,43 @@ fn dispute58_blocks_release(
     Ok(now_slot <= turn_deadline)
 }
 
-/// Accounts (`10`):
-/// `0: challenger(signer, w) | 1: config(ro) | 2: operator_bond(w) | 3: model_record(ro) |`
-/// `4: bondcase_pda(w) | 5: dispute58_pda(w) | 6: system_program(ro) | 7: court_program(ro) | 8: instructions_sysvar(ro) |`
-/// `9: mldsa_job_pda(w)`.
-#[inline(never)]
-pub(crate) fn open_bond_dispute(
-    program: &Address,
-    accounts: &mut [AccountView],
-    body: &[u8],
-) -> ProgramResult {
-    if accounts.len() != 10 || !accounts[0].is_signer() {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    }
-    let cfg = load_config(&accounts[1], program)?;
-    let mut bond = crate::processor::load_bond(&accounts[2], program)?;
-    let model = load_model(&accounts[3], program)?;
-    if cfg.col_dispute_program_id != *accounts[7].address().as_array() || !accounts[7].executable()
-    {
-        return Err(ProgramError::IncorrectProgramId);
-    }
+/// What both slashing paths establish about a receipt before judging it: who signed it, that
+/// it is still disputable, and which registered matrix it answers for.
+pub(crate) struct AdmittedReceipt {
+    pub receipt: StreamReceipt,
+    pub receipt_digest: [u8; 32],
+    /// Root of the disputed matrix's `W` column tree.
+    pub w_matrix_root: [u8; 32],
+    /// Root of its `H'_W` column tree (all-zero when the dispute carries none).
+    pub h_matrix_root: [u8; 32],
+    pub dim_k: u32,
+    pub dim_n: u32,
+    pub case_a_len: u32,
+}
 
-    let args = OpenBondDisputeArgsRef::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    if accounts[0].address().as_array() == &bond.operator
-        || args.client_pubkey == [0u8; 32]
-        || args.client_pubkey == bond.operator
-    {
+/// The gate of `OPEN_BOND_DISPUTE` and `INSTANT_SCAN_COLUMN_SLASH`. A v1 receipt carries worker and
+/// client `Ed25519` signatures in the preceding precompile; a v2 receipt carries only the client
+/// signature there and instead checks its `Ed448` / `ML-DSA-44` binding against `node_identity`.
+/// The accepted `ML-DSA-44` job over the same receipt digest is consumed by both callers.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_receipt(
+    program: &Address,
+    cfg: &ProtocolConfig,
+    bond: &OperatorBond,
+    model: &ModelRecord,
+    args: &OpenBondDisputeArgsRef,
+    challenger: &[u8; 32],
+    instructions_sysvar: &AccountView,
+    node_identity: Option<&AccountView>,
+    now: u64,
+) -> Result<AdmittedReceipt, ProgramError> {
+    // An operator that disputes its own receipt would take the finder share of its own slash
+    // and spend the receipt's slash-once marker before the client it wronged can.
+    if challenger == &bond.operator {
+        return Err(err(DreggError::OffenderCannotSelfChallenge));
+    }
+    if args.client_pubkey == [0u8; 32] || args.client_pubkey == bond.operator {
         return Err(err(DreggError::Unauthorized));
     }
     if args.m_rows == 0
@@ -280,21 +295,40 @@ pub(crate) fn open_bond_dispute(
         return Err(err(DreggError::StreamDisputeInvalid));
     }
 
-    // Verify BOTH worker `StreamReceipt` signature AND client `QAUTH` signature (`query_root`, `ksk_root`, `min_slot`).
     let receipt = args.into_receipt(bond.operator, model.model_id);
-    let receipt_digest = receipt.digest(sha);
-    let attest_msg = stream_attest_message(&receipt_digest);
+    let receipt_digest = args.receipt_digest(bond.operator, model.model_id, sha);
     let qauth_msg = args.qauth_message();
-    require_signed(
-        program,
-        &accounts[8],
-        &[
-            (&bond.operator, &attest_msg),
-            (&args.client_pubkey, &qauth_msg),
-        ],
-    )?;
+    if let Some(binding) = args.worker_binding {
+        let identity_account = node_identity.ok_or(err(DreggError::NodeIdentityInvalid))?;
+        let identity = load_node_id(identity_account, program)?;
+        if identity.verified != 1
+            || identity.operator != bond.operator
+            || identity.ed448_pk != binding.ed448_pk
+            || identity.mldsa44_pk_hash == [0u8; 32]
+            || identity.mldsa44_pk_hash != binding.mldsa44_pk_hash
+        {
+            return Err(err(DreggError::NodeIdentityInvalid));
+        }
+        require_signed(
+            program,
+            instructions_sysvar,
+            &[(&args.client_pubkey, &qauth_msg)],
+        )?;
+    } else {
+        if node_identity.is_some() {
+            return Err(err(DreggError::InvalidInstruction));
+        }
+        let attest_msg = stream_attest_message(&receipt_digest);
+        require_signed(
+            program,
+            instructions_sysvar,
+            &[
+                (&bond.operator, &attest_msg),
+                (&args.client_pubkey, &qauth_msg),
+            ],
+        )?;
+    }
 
-    let now = Clock::get()?.slot;
     if receipt.issued_slot < args.min_slot
         || receipt.issued_slot > now.saturating_add(MAX_RECEIPT_FUTURE_SKEW_SLOTS)
         || now > receipt.issued_slot.saturating_add(cfg.challenge_window_slots)
@@ -302,7 +336,7 @@ pub(crate) fn open_bond_dispute(
         return Err(err(DreggError::ReceiptExpiredOrSkewed));
     }
 
-    let (w_matrix_root, h_matrix_root, dim_k, dim_n, cpi_case_a_len) = if model.num_layers == 1 {
+    let (w_matrix_root, h_matrix_root, dim_k, dim_n, case_a_len) = if model.num_layers == 1 {
         if args.matrix_idx != 0
             || args.manifest.is_some()
             || args.h_manifest.is_some()
@@ -363,6 +397,126 @@ pub(crate) fn open_bond_dispute(
         )
     };
 
+    Ok(AdmittedReceipt {
+        receipt,
+        receipt_digest,
+        w_matrix_root,
+        h_matrix_root,
+        dim_k,
+        dim_n,
+        case_a_len,
+    })
+}
+
+/// The key the finder share of a slash of a receipt billed to `tab` is paid to, from the slash
+/// instruction's `body`: the payer a [`TabPayerProof`] opens `tab` to, or `None` (the treasury
+/// takes the whole slash) for an empty body. A nonzero `tab` takes an empty body only once
+/// `payer_priority_over`.
+pub(crate) fn tab_finder(
+    program: &Address,
+    tab: &[u8; 32],
+    body: &[u8],
+    payer_priority_over: bool,
+) -> Result<Option<[u8; 32]>, ProgramError> {
+    if body.is_empty() {
+        if tab != &[0u8; 32] && !payer_priority_over {
+            return Err(err(DreggError::ChallengeWindowActive));
+        }
+        return Ok(None);
+    }
+    let proof = TabPayerProof::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let opens = proof.derives(tab, |seeds| {
+        Address::create_program_address(seeds, program)
+            .ok()
+            .map(|address| *address.as_array())
+    });
+    if !opens {
+        return Err(err(DreggError::InvalidPda));
+    }
+    Ok(Some(*proof.payer()))
+}
+
+/// Create the permanent `[SEED_OPSLASH, worker, receipt_digest]` marker, so a receipt is slashed
+/// at most once across every slashing path.
+pub(crate) fn mark_receipt_slashed(
+    program: &Address,
+    payer: &AccountView,
+    opslash: &mut AccountView,
+    worker: &[u8; 32],
+    receipt_digest: &[u8; 32],
+) -> ProgramResult {
+    let bump = verify_pda(opslash.address(), &[SEED_OPSLASH, worker, receipt_digest], program)?;
+    if opslash.data_len() != 0 || !opslash.owned_by(&pinocchio_system::ID) {
+        return Err(err(DreggError::ReceiptAlreadySlashed));
+    }
+    let bump_s = [bump];
+    create_pda_account(
+        payer,
+        opslash,
+        16,
+        program,
+        &[
+            Seed::from(SEED_OPSLASH),
+            Seed::from(&worker[..]),
+            Seed::from(&receipt_digest[..]),
+            Seed::from(&bump_s),
+        ],
+    )?;
+    let mut marker = writable_data(opslash)?;
+    marker[..8].copy_from_slice(&OPSLASH_DISC);
+    marker[8] = 1;
+    marker[9..16].fill(0);
+    Ok(())
+}
+
+/// Accounts (`10` for v1, `11` for v2):
+/// `0: challenger(signer, w) | 1: config(ro) | 2: operator_bond(w) | 3: model_record(ro) |`
+/// `4: bondcase_pda(w) | 5: dispute58_pda(w) | 6: system_program(ro) | 7: court_program(ro) | 8: instructions_sysvar(ro) |`
+/// `9: mldsa_job_pda(w) | 10: operator_node_identity(ro, v2 only)`.
+#[inline(never)]
+pub(crate) fn open_bond_dispute(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if (accounts.len() != 10 && accounts.len() != 11) || !accounts[0].is_signer() {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let cfg = load_config(&accounts[1], program)?;
+    let mut bond = crate::processor::load_bond(&accounts[2], program)?;
+    let model = load_model(&accounts[3], program)?;
+    if cfg.col_dispute_program_id != *accounts[7].address().as_array() || !accounts[7].executable()
+    {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+
+    let args = OpenBondDisputeArgsRef::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let node_identity = match (args.worker_binding, accounts.len()) {
+        (Some(_), 11) => Some(&accounts[10]),
+        (None, 10) => None,
+        _ => return Err(err(DreggError::InvalidInstruction)),
+    };
+    let now = Clock::get()?.slot;
+    let AdmittedReceipt {
+        receipt,
+        receipt_digest,
+        w_matrix_root,
+        h_matrix_root,
+        dim_k,
+        dim_n,
+        case_a_len: cpi_case_a_len,
+    } = admit_receipt(
+        program,
+        &cfg,
+        &bond,
+        &model,
+        &args,
+        accounts[0].address().as_array(),
+        &accounts[8],
+        node_identity,
+        now,
+    )?;
+
     let d58_key = *accounts[5].address().as_array();
     let bump = verify_pda(accounts[4].address(), &[SEED_BONDCASE, &d58_key], program)?;
     let bump_s = [bump];
@@ -385,6 +539,7 @@ pub(crate) fn open_bond_dispute(
         challenger: *accounts[0].address().as_array(),
         dispute58_pda: d58_key,
         receipt_digest,
+        tab: receipt.tab,
         issued_slot: receipt.issued_slot,
         deadline_slot,
         bump,
@@ -414,6 +569,22 @@ pub(crate) fn open_bond_dispute(
         Signer::from(&record_seeds),
     )?;
 
+    // The court escrowed the base bond during OPEN_FROM_PROGRAM. Top up that SAME PDA to the
+    // active-dispute escalator, so settlement/refund/forfeiture remains one atomic lamport path.
+    let required_bond = required_challenger_bond_lamports(bond.active_disputes)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    let escalation = required_bond
+        .checked_sub(CHALLENGER_BOND_LAMPORTS)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    if escalation > 0 {
+        Transfer {
+            from: &accounts[0],
+            to: &accounts[5],
+            lamports: escalation,
+        }
+        .invoke()?;
+    }
+
     bond.active_disputes = bond
         .active_disputes
         .checked_add(1)
@@ -431,38 +602,55 @@ pub(crate) fn open_bond_dispute(
     store_bond(&mut accounts[2], &bond)?;
 
     let (challenger, rest) = accounts.split_at_mut(1);
-    crate::pq_receipt::consume_accepted(program, &mut rest[8], &mut challenger[0], &bond.operator, &receipt_digest)
+    crate::pq_receipt::consume_accepted(
+        program,
+        &mut rest[8],
+        &mut challenger[0],
+        &bond.operator,
+        dreggference_wire::pq_receipt::MldsaJobKind::StreamReceipt,
+        &receipt_digest,
+    )
 }
 
-/// Accounts (`14`):
-/// `0: payer(signer, w) | 1: config(w) | 2: registry(w) | 3: bondcase_pda(w) |`
-/// `4: operator_bond(w) | 5: operator_vault(w) | 6: challenger_dregg(w) | 7: treasury_dregg(w) |`
-/// `8: dregg_mint(ro) | 9: token_2022_program(ro) | 10: dispute58_pda(ro) | 11: opslash_pda(w) |`
-/// `12: system_program(ro) | 13: challenger_wallet(w)`.
+/// Accounts (`13`):
+/// `0: payer(signer, w) | 1: config(ro) | 2: bondcase_pda(w) | 3: operator_bond(w) |`
+/// `4: operator_vault(w) | 5: finder_dregg(w) | 6: treasury_dregg(w) | 7: dregg_mint(ro) |`
+/// `8: token_2022_program(ro) | 9: dispute58_pda(ro) | 10: opslash_pda(w) |`
+/// `11: system_program(ro) | 12: challenger_wallet(w)`.
+///
+/// The body is a [`TabPayerProof`] of the disputed receipt's `tab`, whose payer owns
+/// `finder_dregg`, or empty ([`tab_finder`]): the challenger that opened the case gets its court
+/// bond and rent back and no part of the slash.
 #[inline(never)]
 pub(crate) fn settle_bond_slash(
     program: &Address,
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    if !body.is_empty() || accounts.len() != 14 || !accounts[0].is_signer() {
+    if accounts.len() != 13 || !accounts[0].is_signer() {
         return Err(err(DreggError::InvalidInstruction));
     }
     let cfg = load_config(&accounts[1], program)?;
-    if !is_token_2022_program(accounts[9].address()) {
+    if !is_token_2022_program(accounts[8].address()) {
         return Err(ProgramError::IncorrectProgramId);
     }
-    let record = load_bond_record(&accounts[3], program)?;
-    if record.dispute58_pda != *accounts[10].address().as_array()
-        || record.challenger != *accounts[13].address().as_array()
-        || !proven(&accounts[10], &cfg.col_dispute_program_id)?
+    let record = load_bond_record(&accounts[2], program)?;
+    let finder = tab_finder(
+        program,
+        &record.tab,
+        body,
+        Clock::get()?.slot > record.deadline_slot,
+    )?;
+    if record.dispute58_pda != *accounts[9].address().as_array()
+        || record.challenger != *accounts[12].address().as_array()
+        || !proven(&accounts[9], &cfg.col_dispute_program_id)?
     {
         return Err(err(DreggError::TileDisputeFailed));
     }
     {
-        let v = accounts[10].try_borrow()?;
+        let v = accounts[9].try_borrow()?;
         if v[d58_off::SOURCE_RECORD..d58_off::SOURCE_RECORD + 32]
-            != *accounts[3].address().as_array()
+            != *accounts[2].address().as_array()
             || v[d58_off::WORKER..d58_off::WORKER + 32] != record.worker
             || v[d58_off::RECEIPT_DIGEST..d58_off::RECEIPT_DIGEST + 32] != record.receipt_digest
         {
@@ -470,51 +658,27 @@ pub(crate) fn settle_bond_slash(
         }
     }
 
-    let opslash_bump = verify_pda(
-        accounts[11].address(),
-        &[SEED_OPSLASH, &record.worker, &record.receipt_digest],
-        program,
-    )?;
-    if accounts[11].data_len() != 0 || !accounts[11].owned_by(&pinocchio_system::ID) {
-        return Err(err(DreggError::ReceiptAlreadySlashed));
-    }
-    let opslash_bump_s = [opslash_bump];
-    create_pda_account(
-        &accounts[0],
-        &accounts[11],
-        16,
-        program,
-        &[
-            Seed::from(SEED_OPSLASH),
-            Seed::from(&record.worker[..]),
-            Seed::from(&record.receipt_digest[..]),
-            Seed::from(&opslash_bump_s),
-        ],
-    )?;
     {
-        let mut marker = writable_data(&mut accounts[11])?;
-        marker[..8].copy_from_slice(&OPSLASH_DISC);
-        marker[8] = 1;
-        marker[9..16].fill(0);
+        let (head, tail) = accounts.split_at_mut(10);
+        mark_receipt_slashed(program, &head[0], &mut tail[0], &record.worker, &record.receipt_digest)?;
     }
 
-    release_bond_dispute_count(&mut accounts[4], program, &record.worker)?;
+    release_bond_dispute_count(&mut accounts[3], program, &record.worker)?;
     slash_operator_bond_indexed(
         program,
         accounts,
-        13,
+        finder.as_ref(),
         1,
-        2,
+        3,
         4,
         5,
         6,
         7,
         8,
-        9,
         &record.worker,
     )?;
-    let (head, tail) = accounts.split_at_mut(13);
-    close_pda_account(&mut head[3], &mut tail[0])
+    let (head, tail) = accounts.split_at_mut(12);
+    close_pda_account(&mut head[2], &mut tail[0])
 }
 
 /// Accounts (`6`):

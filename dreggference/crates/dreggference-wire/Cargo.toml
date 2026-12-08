@@ -11,6 +11,7 @@ hfhss-wire = { workspace = true, default-features = false }
 dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false }
 dregg-tab = { path = "../../../identity/crates/dregg-tab", default-features = false }
 sha2 = { version = "0.10", default-features = false, optional = true }
+qsag-cred = { workspace = true, optional = true }
 
 [dev-dependencies]
 blake3 = { workspace = true }
@@ -26,3 +27,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"
 default = ["alloc"]
 alloc = ["dsig-field/alloc", "hfhss-wire/alloc", "dregg-id/alloc", "dregg-tab/alloc", "dep:sha2"]
 std = ["alloc", "dsig-field/std", "hfhss-wire/std", "dregg-id/std", "dregg-tab/std"]
+pq-sign = ["alloc", "dep:qsag-cred"]

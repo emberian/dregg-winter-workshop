@@ -60,8 +60,8 @@ Over the network, `TcpDarkPouwWorkerBackend` speaks the binary `DPW1` TCP protoc
 - **Post-quantum `Tab` payment (`tab_voucher.rs`, `tab_escrow.rs`, `pq_tab.rs`, `opcodes 26..=29`):** `OPEN_PQ_TAB` funds a `DRGTAB01` escrow PDA `[b"pqtab", payer, nonce]` with `max_ticks * unit_price` lamports and commits `(allowance_id, pay_root, max_ticks, unit_price, expiry_slot, claim_grace_slots, payer_pq_root, worker_ed448_id)`; the worker must hold an active `$DREGG` bond and a proof-of-possession-verified `Ed448` identity whose `operator_id` is `worker_ed448_id`. The escrow address is the `tab_id`, and `chain_id = SHA256("DRGTAB/CHAIN/v1" || tab_id || allowance_id || payer_pq_root || worker || worker_ed448_id)` keeps one chain from being replayed against another escrow or worker. Tick `k` reveals `H^{max_ticks - k}(pay_seed)` with `H(x) = Keccak256("DTABPW01" || tab_id || chain_id || x)`, byte-identical to `sol_keccak256` (`85 + 52 CU` per step by syscall pricing, so a `4,096`-step checkpoint is about `0.6M CU`; not yet measured in LiteSVM). `CLAIM_PQ_TAB_TICKS` is permissionless and always pays the committed worker: it checks `H^{delta}(preimage) == last_preimage` with `delta <= 4,096`, so each checkpoint hashes only the steps since the previous one. Expiry is two-phase and neutral: `INITIATE_TAB_EXPIRY` only after `expiry_slot + claim_grace_slots`, `FINALIZE_TAB_EXPIRY` only `150` slots after that public initiation, and claims still land while expiring, so a payer cannot reclaim the deposit ahead of a worker holding a valid tick.
 - **3-tier thin clients (`serve`, `query`):** `query` runs 58-bit `StreamReinsPIRe` (`b*`-only downlink) over persistent `DRGBIN01` TCP or HTTP/1.1 `Keep-Alive`, across three client tiers:
   - `--client-tier laptop --weights weights.ptq1`: local read-only POSIX `mmap` + local sketch derivation.
-  - `--client-tier mobile --sketch model.sketch [--spec-batch]`: `0 B` raw trunk weights (`DRGSKT03`) + optional local `EdgeSovereignHead` & `SpecBatcher`.
-  - `--client-tier browser --sketch model.sketch`: `0 B` raw weights (`DRGSKT03`) and pre-decrypt verification; a rejected response is slashed through `Dispute58` evidence (`stream_dispute.rs`).
+  - `--client-tier mobile --dsketch model.dsketch [--spec-batch]`: `0 B` raw trunk weights (indexed `DRGSKT04` direct entry) + optional local `EdgeSovereignHead` & `SpecBatcher`.
+  - `--client-tier browser --dsketch model.dsketch`: `0 B` raw weights (`DRGSKT04`) and pre-decrypt verification; a rejected response is slashed through `Dispute58` evidence (`stream_dispute.rs`).
 - **Payment & fees:** every query is paid through a `DRGTAB01` `PayWord` escrow: one `108 B` `DTIK0001` tick per unit, no signature per tick, settled by permissionless `CLAIM_PQ_TAB_TICKS` checkpoints of at most `4096` `sol_keccak256` steps. `$DREGG` (`XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`) escrows take `0%` protocol fee (`100%` operator payout net of model royalty, optional bond auto-compounding); SOL and other SPL escrows split `85%` worker / `15%` treasury. Unclaimed funds return to the payer by a two-phase expiry. An escrow can also be opened unlinkably from a `DRGPOOL2` pool under `panzk-passkey` `DRGDEL02` proofs (`passkey.rs`).
 
 ## Measured vs. Modeled Performance & Scope Limits
@@ -139,7 +139,7 @@ dreggference-node bonsai-infer \
 dreggference-node bonsai-infer \
   --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf \
   --worker 127.0.0.1:9100 --worker-pubkey <WORKER_ED448_HEX114> \
-  --packed-gpu 8 --tab-session tab.session --tab-voucher-out tab.voucher --max-new 4
+  --packed-gpu 8 --dsketch-cache bonsai2b.dsketch --tab-session tab.session --tab-voucher-out tab.voucher --max-new 4
 
 # Local CPU development & exact FP32 parity check (requires explicit --in-process-dev)
 dreggference-node bonsai-infer --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --in-process-dev --max-new 4 --verify-fp32
@@ -151,7 +151,10 @@ dreggference-node bonsai-reference --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --max-
 ```bash
 # Transcode PTQ1_0 projections from GGUF v3 into per-column .ptq1 tiles + import.json (+ Dispute58 court roots)
 dreggference-node import-gguf --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --out-dir bonsai2b --layers 0..4 --compute-court-roots
-dreggference-node export-sketch --import-dir bonsai2b --model-id 2 --security 80 --sign-keypair registrar.json --out bonsai2b.sketch
+dreggference-node export-sketch --import-dir bonsai2b --model-id 2 --security 80 --out bonsai2b.dsketch
+
+# Prebuild the packed cache used by bonsai-infer --packed-gpu 8 --dsketch bonsai2b.dsketch
+dreggference-node build-dsketch --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --security everyday80 --packed-rows 8 --out bonsai2b.dsketch
 
 # Run a bonded worker (DRGBIN01 + HTTP/1.1 Keep-Alive, optional crash-persistent Ed448 journal)
 dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> serve \
@@ -161,17 +164,17 @@ dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> serve \
 # Zero-weight Tier M (Mobile) or Tier P (Browser) DRGBIN01 b*-only query
 dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> query \
   --worker http://127.0.0.1:8080 \
-  --channel <CHANNEL_PDA> --keypair user.json \
-  --client-tier mobile --transport bin --spec-batch \
-  --sketch model.sketch --input activations.i8
+  --tab-session tab.session --keypair user.json \
+  --client-tier mobile --spec-batch \
+  --dsketch model.dsketch --input activations.i8
 ```
 
 ## Documentation
 
 - [docs/CHANNELS.md](docs/CHANNELS.md) — the `DRGTAB01` `PayWord` escrow: account layout, funding kinds, claim checkpoints and split, two-phase expiry, and the anonymous-pool opening.
-- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Post-quantum masking, direct-sketch verify-before-decrypt (`ePrint 2026/3039`), zero-weight `DRGSKT03` bundles, and `PTQ1_0` admissibility.
+- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Post-quantum masking, direct-sketch verify-before-decrypt (`ePrint 2026/3039`), indexed zero-weight `DRGSKT04` caches, and `PTQ1_0` admissibility.
 - [docs/CU_BENCHMARKS.md](docs/CU_BENCHMARKS.md) — Compiled SBF sizes, SHA-256 digests, and measured LiteSVM / localnet compute units.
-- [docs/VALIDATOR_SMOKE.md](docs/VALIDATOR_SMOKE.md) — Localnet validator deployment and live `DRGBIN01` + `--sketch` cheat-slashing walkthrough.
+- [docs/VALIDATOR_SMOKE.md](docs/VALIDATOR_SMOKE.md) — Localnet validator deployment and live `DRGBIN01` + `--dsketch` cheat-slashing walkthrough.
 - [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md) — Lean 4 module inventory and verified invariants.
 - [docs/index.html](docs/index.html) — Static browser explorer backed by compiled Rust `hfhss_wire.wasm`.
 

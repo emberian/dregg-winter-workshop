@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! `ML-DSA-44` stream-receipt verification jobs (instructions `30..=33`, `0 B` heap) that gate
-//! bond-direct `Dispute58` slashing: `OPEN_BOND_DISPUTE` consumes an `ACCEPTED` job for exactly its
-//! `(operator, receipt_digest, challenger)`, so a receipt is only slashable when its `ML-DSA-44`
-//! signature verifies under the key the operator pinned in its `OperatorNodeIdentity`.
+//! `ML-DSA-44` verification jobs (instructions `30..=34`, `0 B` heap) that gate every path
+//! slashing an operator's bond. A job is an `ML-DSA-44` signature checked under the key the
+//! operator pinned in its `OperatorNodeIdentity`, of one of two kinds:
+//! * [`MldsaJobKind::StreamReceipt`]: `OPEN_BOND_DISPUTE` consumes an `ACCEPTED` job for exactly
+//!   its `(operator, receipt_digest, challenger)`;
+//! * [`MldsaJobKind::FraudStatement`]: `OPEN_ED448_FRAUD_SLASH` consumes one `ACCEPTED` job per
+//!   operator-signed `FraudStatement` of its proof.
+//!
 //! See [`dreggference_wire::pq_receipt`] for the lifecycle and the account layout.
 
 use dreggference_wire::mldsa44::{Mldsa44Cursor, MLDSA44_PK_LEN, MLDSA44_ROWS};
 use dreggference_wire::pq_receipt::{
-    decode_write, job, job_state, MldsaJobHeader, MAX_STEP_ROWS, SEED_MLDSA_JOB,
-    STREAM_RECEIPT_MLDSA44_CTX,
+    decode_write, job, job_state, MldsaJobHeader, MldsaJobKind, MAX_STEP_ROWS, SEED_MLDSA_JOB,
 };
 use dreggference_wire::protocol::DreggError;
-use dreggference_wire::receipt::stream_attest_message;
 use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
 use solana_sha256_hasher::hashv;
 
@@ -28,15 +30,25 @@ fn load_job(acc: &AccountView, program: &Address) -> Result<MldsaJobHeader, Prog
     Ok(h)
 }
 
-fn set_state(acc: &mut AccountView, state: u8) -> ProgramResult {
-    writable_data(acc)?[job::STATE] = state;
-    Ok(())
-}
-
 /// `OPEN_MLDSA_RECEIPT_JOB` (`30`), body `receipt_digest (32)`.
 ///
 /// Accounts (`4`): `0: owner(signer, w) | 1: operator_node_id(ro) | 2: job_pda(w) | 3: system_program(ro)`.
 pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    open_kind(program, accounts, body, MldsaJobKind::StreamReceipt)
+}
+
+/// `OPEN_MLDSA_FRAUD_STMT_JOB` (`34`), body `fraud_stmt_digest (32)`; same accounts as
+/// [`open`]. `WRITE`, `STEP` and `CLOSE` are the receipt job's.
+pub(crate) fn open_fraud_stmt(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    open_kind(program, accounts, body, MldsaJobKind::FraudStatement)
+}
+
+fn open_kind(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+    kind: MldsaJobKind,
+) -> ProgramResult {
     if accounts.len() != 4 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
@@ -61,6 +73,7 @@ pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8])
         ],
     )?;
     MldsaJobHeader {
+        kind,
         state: job_state::WRITING,
         bump,
         owner,
@@ -111,31 +124,50 @@ pub(crate) fn step(program: &Address, accounts: &mut [AccountView], body: &[u8])
             if id.operator != h.operator {
                 return Err(err(DreggError::MldsaJobInvalid));
             }
-            if !begin_job(&mut accounts[0], &id.mldsa44_pk_hash, &h.receipt_digest)? {
-                return set_state(&mut accounts[0], job_state::REJECTED);
-            }
+            begin_and_run_rows(
+                &mut accounts[0],
+                &id.mldsa44_pk_hash,
+                h.kind,
+                &h.receipt_digest,
+                rows,
+            )
         }
-        job_state::RUNNING => {}
-        _ => return Err(err(DreggError::MldsaJobInvalid)),
+        job_state::RUNNING => run_rows(&mut accounts[0], rows),
+        _ => Err(err(DreggError::MldsaJobInvalid)),
     }
-    run_rows(&mut accounts[0], rows)
 }
 
-/// Pin check and [`Mldsa44Cursor::begin`]; `Ok(false)` when the signature is malformed.
+/// Pin check, [`Mldsa44Cursor::begin`], and immediate `rows` step without a cursor serialize round-trip.
 #[inline(never)]
-fn begin_job(acc: &mut AccountView, pinned: &[u8; 32], digest: &[u8; 32]) -> Result<bool, ProgramError> {
+fn begin_and_run_rows(
+    acc: &mut AccountView,
+    pinned: &[u8; 32],
+    kind: MldsaJobKind,
+    digest: &[u8; 32],
+    rows: usize,
+) -> ProgramResult {
     let mut data = writable_data(acc)?;
     let (head, payload) = data.split_at_mut(job::PAYLOAD);
     let (pk, sig) = payload.split_at(MLDSA44_PK_LEN);
     if hashv(&[pk]).to_bytes() != *pinned {
         return Err(err(DreggError::MldsaKeyNotPinned));
     }
-    let Some(cursor) = Mldsa44Cursor::begin(pk, &stream_attest_message(digest), STREAM_RECEIPT_MLDSA44_CTX, sig) else {
-        return Ok(false);
+    let Some(mut cursor) = Mldsa44Cursor::begin(pk, &kind.attest_message(digest), kind.ctx(), sig) else {
+        head[job::STATE] = job_state::REJECTED;
+        return Ok(());
     };
-    head[job::CURSOR..].copy_from_slice(&cursor.to_bytes());
-    head[job::STATE] = job_state::RUNNING;
-    Ok(true)
+    cursor.step_rows(pk, sig, rows);
+    if cursor.rows_done() == MLDSA44_ROWS {
+        head[job::STATE] = if cursor.finish_in_place(sig) {
+            job_state::ACCEPTED
+        } else {
+            job_state::REJECTED
+        };
+    } else {
+        head[job::STATE] = job_state::RUNNING;
+        head[job::CURSOR..].copy_from_slice(&cursor.to_bytes());
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -146,13 +178,14 @@ fn run_rows(acc: &mut AccountView, rows: usize) -> ProgramResult {
     let mut cursor = Mldsa44Cursor::from_bytes(&head[job::CURSOR..]).ok_or(err(DreggError::MldsaJobInvalid))?;
     cursor.step_rows(pk, sig, rows);
     if cursor.rows_done() == MLDSA44_ROWS {
-        head[job::STATE] = if cursor.finish(sig) {
+        head[job::STATE] = if cursor.finish_in_place(sig) {
             job_state::ACCEPTED
         } else {
             job_state::REJECTED
         };
+    } else {
+        head[job::CURSOR..].copy_from_slice(&cursor.to_bytes());
     }
-    head[job::CURSOR..].copy_from_slice(&cursor.to_bytes());
     Ok(())
 }
 
@@ -171,17 +204,19 @@ pub(crate) fn close(program: &Address, accounts: &mut [AccountView], _body: &[u8
     close_pda_account(&mut rest[0], &mut owner[0])
 }
 
-/// For `OPEN_BOND_DISPUTE`: require an `ACCEPTED` job of `challenger` for `(operator,
-/// receipt_digest)` and close it to `challenger`.
+/// For `OPEN_BOND_DISPUTE` and `OPEN_ED448_FRAUD_SLASH`: require an `ACCEPTED` job of `kind`
+/// owned by `challenger` for `(operator, digest)` and close it to `challenger`.
 pub(crate) fn consume_accepted(
     program: &Address,
     job_acc: &mut AccountView,
     challenger: &mut AccountView,
     operator: &[u8; 32],
+    kind: MldsaJobKind,
     receipt_digest: &[u8; 32],
 ) -> ProgramResult {
     let h = load_job(job_acc, program)?;
-    if h.state != job_state::ACCEPTED
+    if h.kind != kind
+        || h.state != job_state::ACCEPTED
         || h.owner != *challenger.address().as_array()
         || h.operator != *operator
         || h.receipt_digest != *receipt_digest

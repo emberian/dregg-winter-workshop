@@ -18,14 +18,22 @@
 //!   PayWord verifier (`max_step_ticks <= 4096`) and streams `108 B` `DTIK0001` [`TabTickFrame`]s
 //!   **strictly AFTER** Ed448 receipt checks and pre-decrypt [`PackedDirectStreamSketch`]
 //!   verification pass (`sk_reads == 0` and zero ticks emitted on any tamper).
+//! - `DPW_MSG_QUERY_PACKED_MULTI (19)`: one barrier of `1..=8` independent packed queries plus the
+//!   `DTIK0001` ticks paying the previous barrier, in one round trip. The worker refuses a barrier
+//!   while the one before it is unpaid, so the client still pays only after its pre-decrypt checks.
+//! - `DPW_MSG_HELLO` carries the worker's `1,312 B` `ML-DSA-44` key once; with
+//!   `DPW_HELLO_FLAG_COMPACT_RECEIPTS` stream receipts omit it (`2,823 B` instead of `4,135 B`) and
+//!   the client rebuilds the self-contained `WorkerStreamReceipt`.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::proof_freivalds::weight_digest_i8;
+use dark_pouw::stream_reinspire::sketch_io::PackedSketchRecord;
 use dark_pouw::stream_reinspire::{
     default_packed_block_cols, ksk_upload_dispute58_root, pack_bits, KskUpload,
     PackedDirectStreamSketch, PackedStreamBatchQuery, PackedStreamLayerParams, PackedStreamPending,
@@ -38,6 +46,7 @@ use dregg_id::ed448::{
     Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN,
     SIGNATURE_LEN as ED448_SIGNATURE_LEN,
 };
+use dregg_onion::blind_stream::{BlindRoute, BlindStreamClient, BlindStreamConfig};
 use dreggference_wire::tab_voucher::{
     Digest32 as TabDigest32, TabTickFrame, DEFAULT_MAX_STEP_TICKS, TAB_TICK_WIRE_BYTES,
 };
@@ -49,6 +58,7 @@ use crate::bonsai_engine::{
     public_balanced_radix_plan_i16, split_balanced_radix_i16, BonsaiProjStats,
     BonsaiProjectionBackend, BonsaiPtq1Weight, BonsaiWeightQuant,
 };
+use crate::dsketch::{retire_entry, validate_packed_record, DsketchReader};
 use crate::gguf_import::{
     quantize_activations_absmax, quantize_ptq1_columns, quantize_q4_0_columns,
     recombine_balanced_radix_i128, ScaleQuantMode,
@@ -56,8 +66,12 @@ use crate::gguf_import::{
 use crate::http_node::STREAM_CRS;
 use crate::inference::InferenceError;
 use crate::worker_ed448::{
-    WorkerQueryAuth, WorkerStreamReceipt, WORKER_QAUTH_WIRE_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES,
+    WorkerQueryAuth, WorkerStreamReceipt, WORKER_QAUTH_WIRE_BYTES,
+    WORKER_STREAM_RECEIPT_COMPACT_WIRE_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES,
 };
+use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
+
+pub mod cpp_header;
 
 /// `DPW1` binary framing magic (`"DPW1"`, little-endian) matching `dark-pouw/dpw-split.h`.
 pub const DPW_WIRE_MAGIC: u32 = 0x3157_5044;
@@ -71,6 +85,7 @@ pub const DPW_MSG_STREAM_PACKED_QUERY: u32 = 15;
 pub const DPW_MSG_PAY_TAB_TICK: u32 = 16;
 pub const DPW_MSG_REGISTER_TAB_VERIFIER: u32 = 17;
 pub const DPW_MSG_REGISTER_PACKED_GROUP: u32 = 18;
+pub const DPW_MSG_QUERY_PACKED_MULTI: u32 = 19;
 pub const DPW_MSG_OK: u32 = 100;
 pub const DPW_MSG_ERROR: u32 = 101;
 
@@ -87,6 +102,20 @@ pub const DPW_LIMB_FLAG_I16_FUSED: u8 = 1;
 pub const DPW_PACKED_QFLAG_INLINE_QAUTH: u8 = 0x01;
 pub const DPW_PACKED_QFLAG_ROW_SLICE: u8 = 0x02;
 
+/// `DPW_MSG_QUERY_PACKED_MULTI` limits and header sizes.
+pub const DPW_MULTI_MAX_QUERIES: usize = 8;
+pub const DPW_MULTI_MAX_TICKS: usize = 4;
+pub const DPW_MULTI_HEADER_BYTES: usize = 1 + 1 + 2 + 8;
+pub const DPW_MULTI_REPLY_HEADER_BYTES: usize = 1 + 1 + 2 + 4 + 4 + 8;
+
+/// Optional flags word after the `DPW_MSG_HELLO` wire version.
+pub const DPW_HELLO_FLAG_COMPACT_RECEIPTS: u32 = 0x01;
+
+/// `has_stream_receipt` byte of a packed query reply.
+pub const DPW_STREAM_RECEIPT_NONE: u8 = 0;
+pub const DPW_STREAM_RECEIPT_FULL: u8 = 1;
+pub const DPW_STREAM_RECEIPT_COMPACT: u8 = 2;
+
 const DPW_MAX_CTRL_FRAME_BYTES: usize = 64 * 1024;
 const DPW_READ_CHUNK_BYTES: usize = 1024 * 1024;
 const STREAM_OPERAND_LEAF_ENTRIES: usize = 65_536;
@@ -95,6 +124,23 @@ const STREAM_TAG_OPERAND: &[u8] = b"dark-pouw/operand/v1";
 
 fn client_err(msg: impl Into<String>) -> InferenceError {
     InferenceError::BlindHook(msg.into())
+}
+
+fn load_validated_packed_record(
+    reader: &mut DsketchReader,
+    name: &str,
+    params: &StreamParams,
+    crs: &Digest,
+    layer: u64,
+    iw: &IntWeight,
+    packed_rows: usize,
+) -> Result<PackedSketchRecord, InferenceError> {
+    let rec = reader
+        .load_packed(name)
+        .map_err(|e| client_err(format!("load DRGSKT04 entry {name:?}: {e}")))?;
+    validate_packed_record(&rec, params, crs, layer, iw, packed_rows)
+        .map_err(|e| client_err(format!("validate DRGSKT04 entry {name:?}: {e}")))?;
+    Ok(rec)
 }
 
 /// Convert [`ScaleQuantMode`] to `(wire_mode, wire_bits)` matching `dark-pouw/stream_reinspire_constants.h`.
@@ -273,7 +319,6 @@ fn read_u32_le(buf: &[u8], off: &mut usize) -> Result<u32, InferenceError> {
     Ok(u32::from_le_bytes(read_arr::<4>(buf, off)?))
 }
 
-#[cfg(test)]
 fn read_u64_le(buf: &[u8], off: &mut usize) -> Result<u64, InferenceError> {
     Ok(u64::from_le_bytes(read_arr::<8>(buf, off)?))
 }
@@ -299,6 +344,8 @@ pub struct DpwPackedWorkerInfo {
     pub manifest_root: [u8; 32],
     /// `SHA-256` of the worker's `ML-DSA-44` receipt key; every `WorkerStreamReceipt` must carry it.
     pub mldsa44_pk_hash: [u8; 32],
+    /// The `ML-DSA-44` key itself, checked against `mldsa44_pk_hash`; compact receipts are rebuilt with it.
+    pub mldsa44_pk: [u8; MLDSA44_PK_LEN],
 }
 
 /// Optional Ed448 `WorkerQueryAuth` / `WorkerStreamReceipt` channel binding for packed queries.
@@ -341,6 +388,15 @@ pub struct DpwPackedGpuConfig {
     /// `row_cursor` crosses `R / 2` so the worker's `pack_loop()` overlaps packing `sid_next`
     /// while slots `R / 2 .. R` are consumed.
     pub prestage_next_session: bool,
+    /// The worker operator's on-chain `OperatorNodeIdentity.mldsa44_pk_hash`. When set, HELLO must
+    /// present exactly this key, and an all-zero pin is refused: `OPEN_BOND_DISPUTE` cannot slash an
+    /// operator without one.
+    pub expected_mldsa44_pk_hash: Option<[u8; 32]>,
+    /// Ask the worker for compact stream receipts (its `ML-DSA-44` key arrives once, in HELLO).
+    pub compact_receipts: bool,
+    /// Send each projection's packed queries as one `DPW_MSG_QUERY_PACKED_MULTI` barrier that also
+    /// carries the ticks for the previous barrier (one round trip instead of query + tick).
+    pub barrier_multi: bool,
 }
 
 impl Default for DpwPackedGpuConfig {
@@ -354,6 +410,9 @@ impl Default for DpwPackedGpuConfig {
             expected_manifest_root: None,
             qauth: None,
             prestage_next_session: false,
+            expected_mldsa44_pk_hash: None,
+            compact_receipts: true,
+            barrier_multi: true,
         }
     }
 }
@@ -571,6 +630,10 @@ pub struct DpwTabAttachAck {
 /// packed query and releases the `108 B` `DTIK0001` [`TabTickFrame`]s covering it strictly AFTER
 /// the query passes the Ed448 receipt and pre-decrypt [`PackedDirectStreamSketch`] checks. A
 /// rejected query owes nothing. A session bound to a file records each release there first.
+/// Releases one write of the session file covers by default in the CLI: a little more than one
+/// decode step of a `96`-projection model at one tick per query.
+pub const DEFAULT_TAB_SYNC_LEASE_TICKS: u32 = 128;
+
 pub struct DpwPackedTabPayer {
     session: PqTabPayer,
     fee_per_query: u64,
@@ -580,6 +643,9 @@ pub struct DpwPackedTabPayer {
     last_tick: Option<TabTickFrame>,
     last_ack: Option<PayTabTickBinResp>,
     open_attestation: Option<DpwTabOpenAttestation>,
+    /// Ticks released for a verified barrier and recorded in the session, not yet delivered: they
+    /// ride on the next `DPW_MSG_QUERY_PACKED_MULTI`, or [`DpwPackedGpuClient::settle_pending_ticks`].
+    pending: Vec<TabTickFrame>,
 }
 
 impl DpwPackedTabPayer {
@@ -597,6 +663,7 @@ impl DpwPackedTabPayer {
             last_tick: None,
             last_ack: None,
             open_attestation: None,
+            pending: Vec::new(),
         })
     }
 
@@ -604,6 +671,14 @@ impl DpwPackedTabPayer {
     /// worker that pins Tab attestors requires.
     pub fn with_open_attestation(mut self, att: DpwTabOpenAttestation) -> Self {
         self.open_attestation = Some(att);
+        self
+    }
+
+    /// Let the session file cover `ticks` releases per write ([`PqTabPayer::with_release_lease`])
+    /// instead of one: a decode step of `96` paid projections then costs one `fsync`, not `96`.
+    /// [`DpwPackedGpuClient::settle_pending_ticks`] hands the unused part back.
+    pub fn with_release_lease(mut self, ticks: u32) -> Self {
+        self.session.set_release_lease(ticks);
         self
     }
 
@@ -656,6 +731,12 @@ impl DpwPackedTabPayer {
     #[inline]
     pub fn last_ack(&self) -> Option<PayTabTickBinResp> {
         self.last_ack
+    }
+
+    /// Ticks released and owed to the worker but not yet delivered to it.
+    #[inline]
+    pub fn pending_ticks(&self) -> usize {
+        self.pending.len()
     }
 }
 
@@ -717,11 +798,25 @@ pub struct DpwPackedBatchResult {
     pub pack_ms: f64,
 }
 
+/// A packed query payload ready for the wire, with what its reply is checked against.
+struct PreparedPackedQuery {
+    payload: Vec<u8>,
+    query_sha256: [u8; 32],
+    qauth: Option<WorkerQueryAuth>,
+    max_reply_bytes: usize,
+}
+
 /// Accumulated client telemetry for [`DpwPackedGpuClient`].
 #[derive(Clone, Debug, Default)]
 pub struct DpwPackedGpuStats {
     pub staged_ksks: u64,
     pub packed_queries: u64,
+    /// `DPW_MSG_QUERY_PACKED_MULTI` barriers sent (each holds one or more of `packed_queries`).
+    pub multi_barriers: u64,
+    /// Stream receipts that arrived without the `ML-DSA-44` key and were rebuilt from HELLO's copy.
+    pub compact_stream_receipts: u64,
+    /// Packed records loaded and verified from the attached DRGSKT04 cache.
+    pub dsketch_hits: u64,
     pub rejected_queries: u64,
     pub sk_reads: u64,
     pub rejected_sk_reads: u64,
@@ -805,16 +900,84 @@ impl ActivePrestagedPackedSession {
     }
 }
 
+/// The sessions of activation limbs `1..` that ride along one limb-0 session (`parent_sid`): limb
+/// `p` queries `limbs[p - 1]` at the row slots limb 0 takes on its own session. Each is an
+/// independent `StreamSession`, so no mask or key is shared between limbs, and each is staged
+/// once and then serves every matrix of every step its parent serves.
+#[derive(Default)]
+struct StepLimbSessions {
+    parent_sid: u64,
+    limbs: Vec<ActivePrestagedPackedSession>,
+}
+
+enum DpwPackedStream {
+    DirectTcp(TcpStream),
+    BlindTunnel(BlindStreamClient),
+}
+
+impl Read for DpwPackedStream {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::DirectTcp(stream) => stream.read(out),
+            Self::BlindTunnel(stream) => stream.read(out),
+        }
+    }
+}
+
+impl Write for DpwPackedStream {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::DirectTcp(stream) => stream.write(data),
+            Self::BlindTunnel(stream) => stream.write(data),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::DirectTcp(stream) => stream.flush(),
+            Self::BlindTunnel(stream) => stream.flush(),
+        }
+    }
+}
+
+impl DpwPackedStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::DirectTcp(stream) => stream.set_read_timeout(timeout),
+            Self::BlindTunnel(stream) => stream.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::DirectTcp(stream) => stream.set_write_timeout(timeout),
+            Self::BlindTunnel(stream) => stream.set_write_timeout(timeout),
+        }
+    }
+
+    fn shutdown(&mut self, how: Shutdown) -> std::io::Result<()> {
+        match self {
+            Self::DirectTcp(stream) => stream.shutdown(how),
+            Self::BlindTunnel(stream) => stream.shutdown(how),
+        }
+    }
+}
+
 /// Self-contained `DPW1` binary framing client for GPU `llama-dark-pouw-worker` S4 multi-row packed
 /// `StreamReinsPIRe`, per-column `PTQ1_0`/`Q4_0` scales, and `108 B` `DTIK0001` PayWord ticks.
 pub struct DpwPackedGpuClient {
-    stream: TcpStream,
+    stream: DpwPackedStream,
     broken: bool,
     pub cfg: DpwPackedGpuConfig,
     pub worker_info: DpwPackedWorkerInfo,
     groups: HashMap<String, RegisteredLocalPackedGroup>,
+    dsketch: Option<(PathBuf, DsketchReader)>,
     active_prestaged: Option<ActivePrestagedPackedSession>,
     next_prestaged: Option<ActivePrestagedPackedSession>,
+    /// Limb sessions of `active_prestaged`, staged when a projection first splits into that limb.
+    active_limbs: StepLimbSessions,
+    /// Limb sessions staged ahead with `next_prestaged`.
+    next_limbs: StepLimbSessions,
     tab_payer: Option<DpwPackedTabPayer>,
     next_gid: u64,
     next_sid: u64,
@@ -838,16 +1001,40 @@ impl DpwPackedGpuClient {
 
     /// Perform `DPW_MSG_HELLO` over an already-connected [`TcpStream`] with strict Ed448 key pinning.
     pub fn from_stream_pinned(
-        mut stream: TcpStream,
+        stream: TcpStream,
+        expected_worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN],
+        cfg: DpwPackedGpuConfig,
+    ) -> Result<Self, InferenceError> {
+        let _ = stream.set_nodelay(true);
+        Self::from_transport_pinned(DpwPackedStream::DirectTcp(stream), expected_worker_pubkey, cfg)
+    }
+
+    /// Connect to the worker of `route` through two pinned `DRGBLND1` relays, then run the same
+    /// `DPW_MSG_HELLO` and all later binary frames over the encrypted tunnel byte stream.
+    pub fn connect_blind_pinned(
+        route: &BlindRoute<'_>,
+        expected_worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN],
+        cfg: DpwPackedGpuConfig,
+    ) -> Result<Self, InferenceError> {
+        let stream = BlindStreamClient::connect(route, &BlindStreamConfig::default())
+            .map_err(|e| client_err(format!("DRGBLND1 connect: {e}")))?;
+        Self::from_transport_pinned(DpwPackedStream::BlindTunnel(stream), expected_worker_pubkey, cfg)
+    }
+
+    fn from_transport_pinned(
+        mut stream: DpwPackedStream,
         expected_worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN],
         cfg: DpwPackedGpuConfig,
     ) -> Result<Self, InferenceError> {
         cfg.validate()?;
         Ed448VerifyingKey::from_bytes(expected_worker_pubkey)
             .map_err(|_| client_err("pinned DPW1 worker Ed448 pubkey is non-canonical or small-order"))?;
-        let _ = stream.set_nodelay(true);
 
-        write_dpw_frame(&mut stream, DPW_MSG_HELLO, &DPW_WIRE_VERSION.to_le_bytes())?;
+        let mut hello = DPW_WIRE_VERSION.to_le_bytes().to_vec();
+        if cfg.compact_receipts {
+            hello.extend_from_slice(&DPW_HELLO_FLAG_COMPACT_RECEIPTS.to_le_bytes());
+        }
+        write_dpw_frame(&mut stream, DPW_MSG_HELLO, &hello)?;
         let (rtype, reply) = read_dpw_frame_bounded(&mut stream, DPW_MAX_CTRL_FRAME_BYTES)?;
         if rtype == DPW_MSG_ERROR {
             return Err(client_err(format!(
@@ -863,10 +1050,31 @@ impl DpwPackedGpuClient {
         let worker_pubkey = read_arr::<ED448_PUBLIC_KEY_LEN>(&reply, &mut off)?;
         let manifest_root = read_arr::<32>(&reply, &mut off)?;
         let mldsa44_pk_hash = read_arr::<32>(&reply, &mut off)?;
+        let mldsa44_pk = read_arr::<MLDSA44_PK_LEN>(&reply, &mut off)
+            .map_err(|_| client_err("DPW1 worker HELLO is missing its ML-DSA-44 public key"))?;
+        if off != reply.len() {
+            return Err(client_err("DPW1 trailing bytes in HELLO reply"));
+        }
         Ed448VerifyingKey::from_bytes(worker_pubkey)
             .map_err(|_| client_err("DPW1 worker HELLO Ed448 pubkey is non-canonical or small-order"))?;
         if worker_pubkey != expected_worker_pubkey {
             return Err(client_err("DPW1 worker Ed448 pubkey mismatch against pinned key"));
+        }
+        let pk_hash: [u8; 32] = Sha256::digest(mldsa44_pk).into();
+        if pk_hash != mldsa44_pk_hash {
+            return Err(client_err("DPW1 worker HELLO ML-DSA-44 key does not hash to its announced pin"));
+        }
+        if let Some(pin) = cfg.expected_mldsa44_pk_hash {
+            if pin == [0u8; 32] {
+                return Err(client_err(
+                    "worker operator has no on-chain ML-DSA-44 pin: its receipts cannot open a bond dispute",
+                ));
+            }
+            if pin != mldsa44_pk_hash {
+                return Err(client_err(
+                    "DPW1 worker ML-DSA-44 key does not match its operator's on-chain pin",
+                ));
+            }
         }
         if let Some(pin_root) = cfg.expected_manifest_root {
             if manifest_root != pin_root {
@@ -884,10 +1092,14 @@ impl DpwPackedGpuClient {
                 worker_pubkey,
                 manifest_root,
                 mldsa44_pk_hash,
+                mldsa44_pk,
             },
             groups: HashMap::new(),
+            dsketch: None,
             active_prestaged: None,
             next_prestaged: None,
+            active_limbs: StepLimbSessions::default(),
+            next_limbs: StepLimbSessions::default(),
             tab_payer: None,
             next_gid: 1,
             next_sid: 1,
@@ -908,6 +1120,16 @@ impl DpwPackedGpuClient {
         &self.stats
     }
 
+    /// Attach an indexed DRGSKT04 cache. Every entry is authenticated and checked against its actual
+    /// quantized weight and packed public layer when registered; a mismatch fails closed.
+    pub fn load_dsketch(&mut self, path: &Path) -> Result<usize, InferenceError> {
+        let reader = DsketchReader::open(path)
+            .map_err(|e| client_err(format!("open DRGSKT04 {}: {e}", path.display())))?;
+        let entries = reader.entries().len();
+        self.dsketch = Some((path.to_path_buf(), reader));
+        Ok(entries)
+    }
+
     pub fn tab_payer(&self) -> Option<&DpwPackedTabPayer> {
         self.tab_payer.as_ref()
     }
@@ -925,6 +1147,8 @@ impl DpwPackedGpuClient {
         self.broken = true;
         self.active_prestaged = None;
         self.next_prestaged = None;
+        self.active_limbs = StepLimbSessions::default();
+        self.next_limbs = StepLimbSessions::default();
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
@@ -1161,23 +1385,41 @@ impl DpwPackedGpuClient {
         }
 
         if let Some(iw) = maybe_iw {
-            let block_cols = default_packed_block_cols(self.cfg.params.n, k, self.cfg.packed_rows)
-                .ok_or_else(|| {
-                    client_err(format!(
-                        "invalid packed_rows {} for ring_n {}",
-                        self.cfg.packed_rows, self.cfg.params.n
-                    ))
-                })?;
-            let (server, mask_public) = PackedStreamServerLayer::setup(
-                &self.cfg.params,
-                &self.cfg.crs_seed,
-                layer_id,
-                &iw,
-                self.cfg.packed_rows,
-                block_cols,
-            )?;
-            let sketch =
-                PackedDirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+            let cached = match self.dsketch.as_mut() {
+                Some((_, reader)) => Some(load_validated_packed_record(
+                    reader,
+                    name,
+                    &self.cfg.params,
+                    &self.cfg.crs_seed,
+                    layer_id,
+                    &iw,
+                    self.cfg.packed_rows,
+                )?),
+                None => None,
+            };
+            let (plp, mask_public, sketch) = if let Some(rec) = cached {
+                self.stats.dsketch_hits += 1;
+                (rec.layer, rec.mask, rec.sketch)
+            } else {
+                let block_cols = default_packed_block_cols(self.cfg.params.n, k, self.cfg.packed_rows)
+                    .ok_or_else(|| {
+                        client_err(format!(
+                            "invalid packed_rows {} for ring_n {}",
+                            self.cfg.packed_rows, self.cfg.params.n
+                        ))
+                    })?;
+                let (server, mask_public) = PackedStreamServerLayer::setup(
+                    &self.cfg.params,
+                    &self.cfg.crs_seed,
+                    layer_id,
+                    &iw,
+                    self.cfg.packed_rows,
+                    block_cols,
+                )?;
+                let sketch =
+                    PackedDirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy)?;
+                (server.public, mask_public, sketch)
+            };
             self.groups.insert(
                 name.to_string(),
                 RegisteredLocalPackedGroup {
@@ -1185,7 +1427,7 @@ impl DpwPackedGpuClient {
                     scale_mode,
                     col_scale: iw.col_scale,
                     group_manifest_root,
-                    plp: server.public,
+                    plp,
                     mask_public,
                     sketch,
                 },
@@ -1341,14 +1583,12 @@ impl DpwPackedGpuClient {
         Ok(last)
     }
 
-    /// Execute one S4 multi-row packed query via `DPW_MSG_STREAM_PACKED_QUERY (15)` with strict
-    /// pre-decrypt Ed448 receipt verification AND [`PackedDirectStreamSketch`] verification
-    /// (`sk_reads == 0` on tamper) strictly **BEFORE** decrypting OR sending `DPW_MSG_PAY_TAB_TICK`.
-    pub fn query_packed_batch(
+    /// Build the `DPW_MSG_STREAM_PACKED_QUERY` payload of `req` (the same bytes ride inside a
+    /// `DPW_MSG_QUERY_PACKED_MULTI` barrier), signing its `WorkerQueryAuth` when configured.
+    fn prepare_packed_query(
         &mut self,
-        req: DpwPackedBatchRequest<'_>,
-    ) -> Result<DpwPackedBatchResult, InferenceError> {
-        self.ensure_connected()?;
+        req: &DpwPackedBatchRequest<'_>,
+    ) -> Result<PreparedPackedQuery, InferenceError> {
         let (sm, sb) = scale_mode_to_wire(req.scale_mode)?;
         let row_offset = req.pending.row_offset();
         let send_rows = req.pending.send_rows();
@@ -1364,13 +1604,12 @@ impl DpwPackedGpuClient {
                 req.query.packed_rows
             )));
         }
-        let before_reads = req.session.sk_reads();
         let q_bytes = req.query.to_bytes();
         let q_len = u32::try_from(q_bytes.len())
             .map_err(|_| client_err("PackedStreamBatchQuery exceeds u32 frame limit"))?;
 
         // Optional inline 291 B Ed448 WorkerQueryAuth.
-        let maybe_qauth = if let Some(ref qa_cfg) = self.cfg.qauth {
+        let qauth = if let Some(ref qa_cfg) = self.cfg.qauth {
             let seq = self.next_qauth_seq;
             self.next_qauth_seq = seq.saturating_add(1);
             let q_root = req
@@ -1384,7 +1623,7 @@ impl DpwPackedGpuClient {
                 .ok_or_else(|| client_err("missing KskUpload for QAUTH"))?;
             let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(upload))
                 .ok_or_else(|| client_err("non-canonical KskUpload residues for QAUTH"))?;
-            let auth = WorkerQueryAuth::sign(
+            Some(WorkerQueryAuth::sign(
                 qa_cfg.channel,
                 seq,
                 q_root,
@@ -1392,23 +1631,14 @@ impl DpwPackedGpuClient {
                 qa_cfg.current_slot,
                 qa_cfg.fee_per_query,
                 &qa_cfg.client_ed448_sk,
-            );
-            Some(auth)
+            ))
         } else {
             None
         };
 
-        let qauth_bytes = if maybe_qauth.is_some() {
-            WORKER_QAUTH_WIRE_BYTES
-        } else {
-            0
-        };
+        let qauth_bytes = if qauth.is_some() { WORKER_QAUTH_WIRE_BYTES } else { 0 };
         let query_flags = DPW_PACKED_QFLAG_ROW_SLICE
-            | if maybe_qauth.is_some() {
-                DPW_PACKED_QFLAG_INLINE_QAUTH
-            } else {
-                0
-            };
+            | if qauth.is_some() { DPW_PACKED_QFLAG_INLINE_QAUTH } else { 0 };
         let mut payload = Vec::with_capacity(32 + qauth_bytes + q_bytes.len());
         payload.extend_from_slice(&req.sid.to_le_bytes());
         payload.extend_from_slice(&req.gid.to_le_bytes());
@@ -1416,7 +1646,7 @@ impl DpwPackedGpuClient {
         payload.push(sb);
         payload.push(req.limb_flags);
         payload.push(query_flags);
-        if let Some(auth) = &maybe_qauth {
+        if let Some(auth) = &qauth {
             payload.extend_from_slice(&auth.to_bytes());
         }
         payload.extend_from_slice(&(row_offset as u32).to_le_bytes());
@@ -1425,12 +1655,7 @@ impl DpwPackedGpuClient {
         payload.extend_from_slice(&q_bytes);
 
         let query_sha256: [u8; 32] = Sha256::digest(&payload).into();
-        self.stats.packed_queries += 1;
-        self.stats.query_bytes += payload.len();
-
-        self.write_frame_checked(DPW_MSG_STREAM_PACKED_QUERY, &payload)?;
-
-        let max_resp_bytes = 24
+        let max_reply_bytes = 24
             + 4
             + (8 + (send_rows * req.plp.base.n_cols * STREAM_Q_BITS as usize).div_ceil(8) + 32)
             + 2
@@ -1439,19 +1664,25 @@ impl DpwPackedGpuClient {
             + 1
             + WORKER_STREAM_RECEIPT_WIRE_BYTES
             + 1024;
-        let (rtype, reply) = self.read_frame_checked(max_resp_bytes)?;
-        if rtype == DPW_MSG_ERROR {
-            return Err(client_err(format!(
-                "DPW1 STREAM_PACKED_QUERY refused: {}",
-                decode_error_msg(&reply)
-            )));
-        }
-        if rtype != DPW_MSG_OK {
-            return Err(client_err(format!(
-                "DPW1 unexpected STREAM_PACKED_QUERY reply type {rtype}"
-            )));
-        }
+        Ok(PreparedPackedQuery {
+            payload,
+            query_sha256,
+            qauth,
+            max_reply_bytes,
+        })
+    }
 
+    /// The checks of one packed query reply, in order: shape, Ed448 `WorkerReceipt`, the
+    /// `WorkerStreamReceipt` when `QAUTH` was sent, and the pre-decrypt [`PackedDirectStreamSketch`]
+    /// (`sk_reads == 0` on tamper); then decryption. Releases nothing: the caller pays.
+    fn verify_packed_reply(
+        &mut self,
+        req: DpwPackedBatchRequest<'_>,
+        prep: &PreparedPackedQuery,
+        reply: &[u8],
+    ) -> Result<DpwPackedBatchResult, InferenceError> {
+        let send_rows = req.pending.send_rows();
+        let before_reads = req.session.sk_reads();
         let record_pre_decrypt_reject = |this: &mut Self, delta_reads: u64, reject: StreamReject| -> InferenceError {
             this.stats.rejected_queries += 1;
             this.stats.rejected_sk_reads += delta_reads;
@@ -1463,10 +1694,10 @@ impl DpwPackedGpuClient {
         };
 
         let mut off = 0usize;
-        let scan_ms = read_f64_le(&reply, &mut off)?;
-        let wait_pack_ms = read_f64_le(&reply, &mut off)?;
-        let pack_ms = read_f64_le(&reply, &mut off)?;
-        let resp_len = read_u32_le(&reply, &mut off)? as usize;
+        let scan_ms = read_f64_le(reply, &mut off)?;
+        let wait_pack_ms = read_f64_le(reply, &mut off)?;
+        let pack_ms = read_f64_le(reply, &mut off)?;
+        let resp_len = read_u32_le(reply, &mut off)? as usize;
         if off + resp_len > reply.len() || resp_len < 40 {
             return Err(record_pre_decrypt_reject(self, 0, StreamReject::Shape));
         }
@@ -1479,31 +1710,40 @@ impl DpwPackedGpuClient {
             return Err(record_pre_decrypt_reject(self, 0, StreamReject::Shape));
         }
 
-        let row_roots_cnt = usize::from(read_u16_le(&reply, &mut off)?);
+        let row_roots_cnt = usize::from(read_u16_le(reply, &mut off)?);
         if row_roots_cnt != send_rows {
             return Err(record_pre_decrypt_reject(self, 0, StreamReject::Shape));
         }
         let mut per_row_y_roots = Vec::with_capacity(row_roots_cnt);
         for _ in 0..row_roots_cnt {
-            let yr = read_arr::<32>(&reply, &mut off)?;
+            let yr = read_arr::<32>(reply, &mut off)?;
             if yr == [0u8; 32] {
                 return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
             }
             per_row_y_roots.push(yr);
         }
 
-        let rc_raw = read_arr::<WORKER_RECEIPT_WIRE_BYTES>(&reply, &mut off)?;
+        let rc_raw = read_arr::<WORKER_RECEIPT_WIRE_BYTES>(reply, &mut off)?;
         let Some(worker_receipt) = WorkerReceipt::from_bytes(&rc_raw) else {
             return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
         };
-        let has_stream_receipt = read_u8(&reply, &mut off)?;
+        let has_stream_receipt = read_u8(reply, &mut off)?;
         let stream_receipt = match has_stream_receipt {
-            0 => None,
-            1 => {
-                let sr_raw = read_arr::<WORKER_STREAM_RECEIPT_WIRE_BYTES>(&reply, &mut off)?;
-                let Some(sr) = WorkerStreamReceipt::from_bytes(&sr_raw) else {
+            DPW_STREAM_RECEIPT_NONE => None,
+            DPW_STREAM_RECEIPT_FULL | DPW_STREAM_RECEIPT_COMPACT => {
+                let decoded = if has_stream_receipt == DPW_STREAM_RECEIPT_FULL {
+                    let sr_raw = read_arr::<WORKER_STREAM_RECEIPT_WIRE_BYTES>(reply, &mut off)?;
+                    WorkerStreamReceipt::from_bytes(&sr_raw)
+                } else {
+                    let sr_raw = read_arr::<WORKER_STREAM_RECEIPT_COMPACT_WIRE_BYTES>(reply, &mut off)?;
+                    WorkerStreamReceipt::from_compact_bytes(&sr_raw, &self.worker_info.mldsa44_pk)
+                };
+                let Some(sr) = decoded else {
                     return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
                 };
+                if has_stream_receipt == DPW_STREAM_RECEIPT_COMPACT {
+                    self.stats.compact_stream_receipts += 1;
+                }
                 Some(sr)
             }
             _ => return Err(record_pre_decrypt_reject(self, 0, StreamReject::Shape)),
@@ -1523,15 +1763,15 @@ impl DpwPackedGpuClient {
             || worker_receipt.worker_pubkey != self.worker_info.worker_pubkey
             || worker_receipt.manifest_root != expected_manifest
             || worker_receipt.layer_idx != req.plp.base.layer
-            || worker_receipt.query_sha256 != query_sha256
+            || worker_receipt.query_sha256 != prep.query_sha256
             || worker_receipt.b_star_sha256 != expected_b_star_sha256
             || worker_receipt.seq <= self.last_receipt_seq
         {
             return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
         }
 
-        // 2. Strict pre-decrypt Ed448 WorkerStreamReceipt verification when QAUTH was sent.
-        if let (Some(qauth), Some(qa_cfg)) = (&maybe_qauth, &self.cfg.qauth) {
+        // 2. Strict pre-decrypt Ed448 + ML-DSA-44 WorkerStreamReceipt verification when QAUTH was sent.
+        if let (Some(qauth), Some(qa_cfg)) = (&prep.qauth, &self.cfg.qauth) {
             let Some(sr) = stream_receipt else {
                 return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
             };
@@ -1560,7 +1800,7 @@ impl DpwPackedGpuClient {
         }
 
         // 3. STRICT PRE-DECRYPT `PackedDirectStreamSketch` VERIFICATION (`sk_reads == 0` on tamper!)
-        //    BEFORE decrypting AND BEFORE releasing any `DPW_MSG_PAY_TAB_TICK`!
+        //    BEFORE decrypting AND BEFORE releasing any tick.
         let dec_res = req.session.verify_and_decrypt_packed(
             req.pending,
             req.plp,
@@ -1580,18 +1820,6 @@ impl DpwPackedGpuClient {
             }
         };
 
-        // 4. ONLY AFTER Ed448 receipt + pre-decrypt PackedDirectStreamSketch succeeded: owe the
-        //    query's fee and stream the `DTIK0001` ticks covering it (`DPW_MSG_PAY_TAB_TICK`).
-        //    The session file, if any, records the release before a frame is written.
-        let tab_tick_ack = match self.tab_payer.take() {
-            Some(mut payer) => {
-                let paid = self.pay_verified_query(&mut payer);
-                self.tab_payer = Some(payer);
-                paid?
-            }
-            None => None,
-        };
-
         self.last_receipt_seq = worker_receipt.seq;
         self.last_receipt = Some(worker_receipt);
         self.stats.verified_receipts += 1;
@@ -1607,11 +1835,253 @@ impl DpwPackedGpuClient {
             per_row_y_roots,
             worker_receipt,
             stream_receipt,
-            tab_tick_ack,
+            tab_tick_ack: None,
             scan_ms,
             wait_pack_ms,
             pack_ms,
         })
+    }
+
+    /// Execute one S4 multi-row packed query via `DPW_MSG_STREAM_PACKED_QUERY (15)` with strict
+    /// pre-decrypt Ed448 receipt verification AND [`PackedDirectStreamSketch`] verification
+    /// (`sk_reads == 0` on tamper) strictly **BEFORE** decrypting OR sending `DPW_MSG_PAY_TAB_TICK`.
+    pub fn query_packed_batch(
+        &mut self,
+        req: DpwPackedBatchRequest<'_>,
+    ) -> Result<DpwPackedBatchResult, InferenceError> {
+        self.ensure_connected()?;
+        // A barrier's deferred ticks are owed before the worker serves another one.
+        self.settle_pending_ticks()?;
+        let prep = self.prepare_packed_query(&req)?;
+        self.stats.packed_queries += 1;
+        self.stats.query_bytes += prep.payload.len();
+        self.write_frame_checked(DPW_MSG_STREAM_PACKED_QUERY, &prep.payload)?;
+        let (rtype, reply) = self.read_frame_checked(prep.max_reply_bytes)?;
+        if rtype == DPW_MSG_ERROR {
+            return Err(client_err(format!(
+                "DPW1 STREAM_PACKED_QUERY refused: {}",
+                decode_error_msg(&reply)
+            )));
+        }
+        if rtype != DPW_MSG_OK {
+            return Err(client_err(format!(
+                "DPW1 unexpected STREAM_PACKED_QUERY reply type {rtype}"
+            )));
+        }
+        let mut res = self.verify_packed_reply(req, &prep, &reply)?;
+
+        // 4. ONLY AFTER Ed448 receipt + pre-decrypt PackedDirectStreamSketch succeeded: owe the
+        //    query's fee and stream the `DTIK0001` ticks covering it (`DPW_MSG_PAY_TAB_TICK`).
+        //    The session file, if any, records the release before a frame is written.
+        res.tab_tick_ack = match self.tab_payer.take() {
+            Some(mut payer) => {
+                let paid = self.pay_verified_query(&mut payer);
+                self.tab_payer = Some(payer);
+                paid?
+            }
+            None => None,
+        };
+        Ok(res)
+    }
+
+    /// One barrier: `reqs` (`1..=8` independent packed queries) in a single
+    /// `DPW_MSG_QUERY_PACKED_MULTI (19)` round trip, carrying the deferred ticks of the previous
+    /// barrier. Every reply passes the checks of [`Self::query_packed_batch`] before anything is
+    /// decrypted; only when all of them pass does the session release this barrier's fee, and its
+    /// ticks wait for the next barrier (the worker serves at most one unpaid barrier). A rejected
+    /// barrier releases nothing.
+    pub fn query_packed_multi(
+        &mut self,
+        reqs: Vec<DpwPackedBatchRequest<'_>>,
+    ) -> Result<Vec<DpwPackedBatchResult>, InferenceError> {
+        self.ensure_connected()?;
+        let m = reqs.len();
+        if m == 0 || m > DPW_MULTI_MAX_QUERIES {
+            return Err(client_err(format!(
+                "a packed query barrier holds 1..={DPW_MULTI_MAX_QUERIES} queries, got {m}"
+            )));
+        }
+        // More deferred ticks than one frame carries (a huge fee): deliver the excess first.
+        while self
+            .tab_payer
+            .as_ref()
+            .is_some_and(|p| p.pending.len() > DPW_MULTI_MAX_TICKS)
+        {
+            let frame = self.tab_payer.as_mut().expect("checked").pending.remove(0);
+            self.deliver_tick(&frame)?;
+        }
+        let mut preps = Vec::with_capacity(m);
+        for req in &reqs {
+            preps.push(self.prepare_packed_query(req)?);
+        }
+        let ticks: Vec<TabTickFrame> = self
+            .tab_payer
+            .as_ref()
+            .map(|p| p.pending.clone())
+            .unwrap_or_default();
+        let fee = self
+            .tab_payer
+            .as_ref()
+            .map_or(0, |p| p.fee_per_query.saturating_mul(m as u64));
+
+        let mut payload = Vec::with_capacity(
+            DPW_MULTI_HEADER_BYTES
+                + ticks.len() * TAB_TICK_WIRE_BYTES
+                + preps.iter().map(|q| 4 + q.payload.len()).sum::<usize>(),
+        );
+        payload.push(ticks.len() as u8);
+        payload.push(m as u8);
+        payload.extend_from_slice(&[0u8; 2]);
+        payload.extend_from_slice(&fee.to_le_bytes());
+        for t in &ticks {
+            payload.extend_from_slice(&t.to_wire_bytes());
+        }
+        for prep in &preps {
+            let len = u32::try_from(prep.payload.len())
+                .map_err(|_| client_err("packed query exceeds u32 frame limit"))?;
+            payload.extend_from_slice(&len.to_le_bytes());
+            payload.extend_from_slice(&prep.payload);
+            self.stats.packed_queries += 1;
+            self.stats.query_bytes += prep.payload.len();
+        }
+        self.stats.multi_barriers += 1;
+        self.write_frame_checked(DPW_MSG_QUERY_PACKED_MULTI, &payload)?;
+        let max_reply = DPW_MULTI_REPLY_HEADER_BYTES
+            + preps.iter().map(|q| 4 + q.max_reply_bytes).sum::<usize>();
+        let (rtype, reply) = self.read_frame_checked(max_reply)?;
+        if rtype == DPW_MSG_ERROR {
+            let msg = decode_error_msg(&reply);
+            // Whether the worker applied the ticks before refusing is not in the error: ask it.
+            if !ticks.is_empty() {
+                self.resync_pending_ticks()?;
+            }
+            return Err(client_err(format!("DPW1 QUERY_PACKED_MULTI refused: {msg}")));
+        }
+        if rtype != DPW_MSG_OK || reply.len() < DPW_MULTI_REPLY_HEADER_BYTES {
+            return Err(client_err(format!(
+                "DPW1 unexpected QUERY_PACKED_MULTI reply type {rtype}"
+            )));
+        }
+        let mut off = 0usize;
+        let echo_ticks = usize::from(read_u8(&reply, &mut off)?);
+        let echo_m = usize::from(read_u8(&reply, &mut off)?);
+        let _reserved = read_u16_le(&reply, &mut off)?;
+        let ack = PayTabTickBinResp {
+            delta_ticks: read_u32_le(&reply, &mut off)?,
+            highest_tick: read_u32_le(&reply, &mut off)?,
+            accrued_payout: read_u64_le(&reply, &mut off)?,
+        };
+        if echo_ticks != ticks.len() || echo_m != m {
+            return Err(client_err("DPW1 QUERY_PACKED_MULTI reply header does not echo the barrier"));
+        }
+        if let Some(last) = ticks.last() {
+            if ack.highest_tick != last.tick || ack.delta_ticks == 0 {
+                return Err(client_err(format!(
+                    "DPW1 QUERY_PACKED_MULTI tick ack mismatch: got delta={} highest={}, want tick={}",
+                    ack.delta_ticks, ack.highest_tick, last.tick
+                )));
+            }
+            let payer = self.tab_payer.as_mut().expect("ticks come from the payer");
+            let mut at = payer.last_tick.map_or(0, |t| t.tick);
+            for t in &ticks {
+                payer.sent_ticks += t.tick.saturating_sub(at);
+                at = t.tick;
+            }
+            payer.confirmed_ticks += ack.delta_ticks;
+            payer.last_tick = Some(*last);
+            payer.last_ack = Some(ack);
+            payer.pending.clear();
+            self.stats.tab_ticks_released += u64::from(ack.delta_ticks);
+        }
+
+        let mut subs = Vec::with_capacity(m);
+        for _ in 0..m {
+            let len = read_u32_le(&reply, &mut off)? as usize;
+            if reply.len() - off < len {
+                return Err(client_err("DPW1 truncated QUERY_PACKED_MULTI reply"));
+            }
+            subs.push(off..off + len);
+            off += len;
+        }
+        if off != reply.len() {
+            return Err(client_err("DPW1 trailing bytes in QUERY_PACKED_MULTI reply"));
+        }
+        let mut results = Vec::with_capacity(m);
+        for ((req, prep), range) in reqs.into_iter().zip(&preps).zip(subs) {
+            results.push(self.verify_packed_reply(req, prep, &reply[range])?);
+        }
+
+        // Every query of the barrier passed: owe its fee now, deliver the ticks with the next barrier.
+        if let Some(payer) = self.tab_payer.as_mut() {
+            let frames = payer
+                .session
+                .pay(fee)
+                .map_err(|e| client_err(format!("tab payment failed: {e}")))?;
+            payer.pending.extend(frames);
+        }
+        Ok(results)
+    }
+
+    /// Deliver one released tick with `DPW_MSG_PAY_TAB_TICK` and account for it.
+    fn deliver_tick(&mut self, frame: &TabTickFrame) -> Result<PayTabTickBinResp, InferenceError> {
+        let ack = self.pay_tab_tick(frame)?;
+        if let Some(payer) = self.tab_payer.as_mut() {
+            payer.sent_ticks += frame.tick.saturating_sub(payer.last_tick.map_or(0, |t| t.tick));
+            payer.confirmed_ticks += ack.delta_ticks;
+            payer.last_tick = Some(*frame);
+            payer.last_ack = Some(ack);
+        }
+        self.stats.tab_ticks_released += u64::from(ack.delta_ticks);
+        Ok(ack)
+    }
+
+    /// Deliver every deferred tick now (end of a run, or before a single query). Returns the
+    /// worker's last acknowledgement, `None` when nothing was pending.
+    pub fn settle_pending_ticks(&mut self) -> Result<Option<PayTabTickBinResp>, InferenceError> {
+        let mut last = None;
+        while let Some(frame) = self
+            .tab_payer
+            .as_mut()
+            .and_then(|p| (!p.pending.is_empty()).then(|| p.pending.remove(0)))
+        {
+            last = Some(self.deliver_tick(&frame)?);
+        }
+        if let Some(payer) = self.tab_payer.as_mut() {
+            payer
+                .session
+                .sync_session()
+                .map_err(|e| client_err(format!("tab session sync failed: {e}")))?;
+        }
+        Ok(last)
+    }
+
+    /// After a refused barrier that carried ticks: ask the worker (re-registering the same terms
+    /// changes nothing there) which tick it holds, and keep only the deferred ticks above it.
+    fn resync_pending_ticks(&mut self) -> Result<(), InferenceError> {
+        let Some(reg) = self
+            .tab_payer
+            .as_ref()
+            .map(|p| p.verifier_registration(DEFAULT_MAX_STEP_TICKS))
+        else {
+            return Ok(());
+        };
+        let (_, worker_tick) = self.register_tab_verifier(&reg)?;
+        let payer = self.tab_payer.as_mut().expect("checked");
+        let mut at = payer.last_tick.map_or(0, |t| t.tick);
+        let mut kept = Vec::new();
+        for t in payer.pending.drain(..) {
+            if t.tick <= worker_tick {
+                payer.sent_ticks += t.tick.saturating_sub(at);
+                payer.confirmed_ticks += t.tick.saturating_sub(at);
+                self.stats.tab_ticks_released += u64::from(t.tick.saturating_sub(at));
+                at = t.tick;
+                payer.last_tick = Some(t);
+            } else {
+                kept.push(t);
+            }
+        }
+        payer.pending = kept;
+        Ok(())
     }
 
     /// Pre-stage a lookahead `R`-row session into `next_prestaged` when configured and the active
@@ -1635,7 +2105,44 @@ impl DpwPackedGpuClient {
             StreamSession::new_single(&self.cfg.params, &self.cfg.crs_seed, &SeedSource::OsEntropy)?;
         let ack = self.stage_packed_ksk(packed_rows, 0, &session)?;
         self.next_prestaged = Some(ActivePrestagedPackedSession::new(ack.sid, packed_rows, session));
+        // The limbs in use now will be in use on the next session too: pack them ahead with it.
+        let mut next_limbs = StepLimbSessions { parent_sid: ack.sid, limbs: Vec::new() };
+        for _ in 0..self.active_limbs.limbs.len() {
+            next_limbs.limbs.push(self.stage_limb_session(packed_rows)?);
+        }
+        self.next_limbs = next_limbs;
         Ok(Some(ack))
+    }
+
+    /// Stage one more step-wide session, for an activation limb past the first.
+    fn stage_limb_session(&mut self, packed_rows: usize) -> Result<ActivePrestagedPackedSession, InferenceError> {
+        let session =
+            StreamSession::new_single(&self.cfg.params, &self.cfg.crs_seed, &SeedSource::OsEntropy)?;
+        let ack = self.stage_packed_ksk(packed_rows, 0, &session)?;
+        Ok(ActivePrestagedPackedSession::new(ack.sid, packed_rows, session))
+    }
+
+    /// Make `limbs` hold the session of activation limb `limb >= 1` under the limb-0 session
+    /// `parent_sid`: the ones staged ahead for that parent are adopted, the rest are staged now.
+    fn ensure_limb_session(
+        &mut self,
+        parent_sid: u64,
+        packed_rows: usize,
+        limbs: &mut StepLimbSessions,
+        limb: usize,
+    ) -> Result<(), InferenceError> {
+        if limbs.parent_sid != parent_sid {
+            *limbs = if self.next_limbs.parent_sid == parent_sid {
+                std::mem::take(&mut self.next_limbs)
+            } else {
+                StepLimbSessions { parent_sid, limbs: Vec::new() }
+            };
+        }
+        while limbs.limbs.len() < limb {
+            let staged = self.stage_limb_session(packed_rows)?;
+            limbs.limbs.push(staged);
+        }
+        Ok(())
     }
 
     /// Reserve slice `[row_cursor .. row_cursor + need)` from the active `R`-row `StreamSession`
@@ -1692,8 +2199,9 @@ impl DpwPackedGpuClient {
     /// implementation below calls it): auto-registers `weight`, splits activations with direct `i16` limb
     /// fusion (`DPW_LIMB_FLAG_I16_FUSED`), consumes sub-row slices `[row_offset .. row_offset + active_rows)`
     /// of the active `StreamSession` with strict pre-decrypt `PackedDirectStreamSketch` (`sk_reads == 0`)
-    /// BEFORE releasing `MSG_PAY_TAB_TICK`, refreshes burned sketches on rejection, and dequantizes with
-    /// per-token & per-column scales.
+    /// BEFORE releasing any tick, refreshes burned sketches on rejection, and dequantizes with
+    /// per-token & per-column scales. With `barrier_multi` the projection's queries (every limb and
+    /// row chunk) go out as `DPW_MSG_QUERY_PACKED_MULTI` barriers of up to 8.
     pub fn project_rotated_packed(
         &mut self,
         weight: &BonsaiPtq1Weight,
@@ -1709,140 +2217,215 @@ impl DpwPackedGpuClient {
             let layer_id = self.next_gid;
             let _ = self.register_packed_weight(weight, layer_id, self.cfg.scale_mode)?;
         }
-        let packed_rows = self.cfg.packed_rows;
         let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
-        let (gid, plp, group_manifest_root) = {
-            let reg = self.groups.get(&weight.name).expect("registered above");
-            (reg.gid, reg.plp, reg.group_manifest_root)
-        };
-        let (lmax, n_limbs, base) = public_balanced_radix_plan_i16(&plp.base, qa.q_max)?;
-        let limbs_i16 = split_balanced_radix_i16(&qa.data, rows, weight.k, lmax, n_limbs, base)?;
+        // Take `reg` and the active session out of `self` so the queries can borrow them while
+        // `self` sends; both go back afterwards (the session only on success).
+        let mut reg = self.groups.remove(&weight.name).expect("registered above");
+        let mut pre = self.active_prestaged.take();
+        let mut limbs = std::mem::take(&mut self.active_limbs);
+        let res = self.run_packed_projection(weight, &qa.data, rows, qa.q_max, &reg, &mut pre, &mut limbs);
+        match res {
+            Ok(y_limbs_and_plan) => {
+                self.active_prestaged = pre;
+                self.active_limbs = limbs;
+                let (y_limbs, n_limbs, base) = y_limbs_and_plan;
+                let y_int = recombine_balanced_radix_i128(&y_limbs, rows, weight.n, n_limbs, base);
+                let mut out = vec![0f32; rows * weight.n];
+                for r in 0..rows {
+                    let asc = f64::from(qa.act_scales[r]);
+                    for col in 0..weight.n {
+                        out[r * weight.n + col] =
+                            (y_int[r * weight.n + col] as f64 * asc * f64::from(reg.col_scale[col])) as f32;
+                    }
+                }
+                self.groups.insert(weight.name.clone(), reg);
+                Ok(out)
+            }
+            Err(err) => {
+                // Drop any staged sessions after an error/tamper so retries start clean, and
+                // retire & refresh the burned PackedDirectStreamSketch immediately.
+                self.active_prestaged = None;
+                self.next_prestaged = None;
+                self.active_limbs = StepLimbSessions::default();
+                self.next_limbs = StepLimbSessions::default();
+                let retirement_error = if reg.sketch.is_retired() {
+                    self.dsketch
+                        .as_ref()
+                        .and_then(|(path, _)| retire_entry(path, &weight.name).err())
+                } else {
+                    None
+                };
+                if let Ok(iw) = weight.to_col_max_norm7_int_weight() {
+                    if let Ok(fresh) =
+                        PackedDirectStreamSketch::build(&reg.plp, &iw, &SeedSource::OsEntropy)
+                    {
+                        reg.sketch = fresh;
+                    }
+                }
+                self.groups.insert(weight.name.clone(), reg);
+                if let Some(retirement) = retirement_error {
+                    return Err(client_err(format!(
+                        "{err}; failed to persist DRGSKT04 retirement for {:?}: {retirement}",
+                        weight.name
+                    )));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// The packed queries of one projection: plan every (limb, row chunk), take its row slot from
+    /// its limb's step-wide session (the first row chunk: limb 0 on the active session, limb `p`
+    /// on `limbs`, all at the same slot) or a freshly staged one-shot session (later row chunks),
+    /// send them (as barriers when `barrier_multi`), and return the decrypted limbs with the
+    /// radix plan. Every query consumes a row slot of its own session and matrix exactly once.
+    fn run_packed_projection(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        q_data: &[i16],
+        rows: usize,
+        q_max: i32,
+        reg: &RegisteredLocalPackedGroup,
+        pre: &mut Option<ActivePrestagedPackedSession>,
+        limbs: &mut StepLimbSessions,
+    ) -> Result<(Vec<i64>, usize, i64), InferenceError> {
+        let packed_rows = self.cfg.packed_rows;
+        let plp = reg.plp;
+        let (lmax, n_limbs, base) = public_balanced_radix_plan_i16(&plp.base, q_max)?;
+        let limbs_i16 = split_balanced_radix_i16(q_data, rows, weight.k, lmax, n_limbs, base)?;
         let limb_stride = rows * weight.k;
         let out_limb_stride = rows * weight.n;
-        let mut y_limbs = vec![0i64; n_limbs * out_limb_stride];
 
+        /// The session a planned query draws its row slot from.
+        #[derive(Clone, Copy)]
+        enum QuerySession {
+            /// The step-wide session of this activation limb.
+            Limb(usize),
+            /// `one_shots[i]`.
+            OneShot(usize),
+        }
+        struct Planned {
+            out_at: usize,
+            active_rows: usize,
+            limb_flags: u8,
+            sid: u64,
+            from: QuerySession,
+            query: PackedStreamBatchQuery,
+            pending: PackedStreamPending,
+        }
+        let mut one_shots: Vec<StreamSession> = Vec::new();
+        let mut planned: Vec<Planned> = Vec::new();
+        // The slot the first row chunk takes on the active (limb-0) session. Prefer the reserved
+        // step slice `[step_row_offset .. step_row_offset + active_rows)`; for out-of-step callers
+        // (e.g. sequential `blk.64` MTP drafts without `begin_step`), the next unused contiguous
+        // slice for this weight. Every further limb takes the same slot on its own session.
+        let first_rows = rows.min(packed_rows);
+        let step_slot = pre.as_ref().and_then(|ps| {
+            if ps.packed_rows != packed_rows {
+                None
+            } else if ps.step_rows == first_rows {
+                ps.slice_free(&weight.name, ps.step_row_offset, first_rows)
+                    .then_some((ps.sid, ps.step_row_offset))
+            } else {
+                ps.first_free_slice(&weight.name, first_rows).map(|off| (ps.sid, off))
+            }
+        });
         for p_idx in 0..n_limbs {
             let limb_data = &limbs_i16[p_idx * limb_stride..(p_idx + 1) * limb_stride];
-            let limb_flags = (if n_limbs == 1 {
-                DPW_LIMB_FLAG_I16_FUSED
-            } else {
-                0u8
-            }) | (((p_idx as u8) & 0x7F) << 1);
-
+            let limb_flags = (if n_limbs == 1 { DPW_LIMB_FLAG_I16_FUSED } else { 0u8 })
+                | (((p_idx as u8) & 0x7F) << 1);
             let mut r0 = 0usize;
             while r0 < rows {
                 let active_rows = (rows - r0).min(packed_rows);
                 let chunk = &limb_data[r0 * weight.k..(r0 + active_rows) * weight.k];
-
-                // Prefer the reserved step slice `[step_row_offset .. step_row_offset + active_rows)` on
-                // the active session; for out-of-step callers (e.g. sequential `blk.64` MTP drafts without
-                // `begin_step`), consume the next unused contiguous slice for this weight on `active_prestaged`.
-                let pre_slot = if p_idx == 0 && r0 == 0 {
-                    self.active_prestaged.as_ref().and_then(|pre| {
-                        if pre.packed_rows != packed_rows {
-                            return None;
-                        }
-                        if pre.step_rows == active_rows
-                            && pre.slice_free(&weight.name, pre.step_row_offset, active_rows)
-                        {
-                            Some(pre.step_row_offset)
-                        } else if pre.step_rows != active_rows {
-                            pre.first_free_slice(&weight.name, active_rows)
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    None
+                let limb_slot = match step_slot {
+                    Some((_, row_offset)) if r0 == 0 && p_idx == 0 => Some(row_offset),
+                    Some((parent_sid, row_offset)) if r0 == 0 => {
+                        self.ensure_limb_session(parent_sid, packed_rows, limbs, p_idx)?;
+                        limbs.limbs[p_idx - 1]
+                            .slice_free(&weight.name, row_offset, active_rows)
+                            .then_some(row_offset)
+                    }
+                    _ => None,
                 };
-
-                let (sid, one_shot_session, query, pending) = if let Some(row_offset) = pre_slot {
-                    let pre = self.active_prestaged.as_mut().unwrap();
-                    pre.mark_used(&weight.name, row_offset, active_rows);
-                    let (q, pend) = pre
-                        .session
-                        .query_packed_slice_i16(&plp, chunk, row_offset, active_rows)?;
-                    (pre.sid, None, q, pend)
+                let (sid, from, query, pending) = if let Some(row_offset) = limb_slot {
+                    let ps = if p_idx == 0 {
+                        pre.as_mut().expect("slot came from it")
+                    } else {
+                        &mut limbs.limbs[p_idx - 1]
+                    };
+                    ps.mark_used(&weight.name, row_offset, active_rows);
+                    let (q, pend) =
+                        ps.session.query_packed_slice_i16(&plp, chunk, row_offset, active_rows)?;
+                    (ps.sid, QuerySession::Limb(p_idx), q, pend)
                 } else {
-                    let sess = StreamSession::new_single(
-                        &self.cfg.params,
-                        &self.cfg.crs_seed,
-                        &SeedSource::OsEntropy,
-                    )?;
+                    let sess =
+                        StreamSession::new_single(&self.cfg.params, &self.cfg.crs_seed, &SeedSource::OsEntropy)?;
                     let ack = self.stage_packed_ksk(packed_rows, plp.block_cols, &sess)?;
                     let (q, pend) = sess.query_packed_slice_i16(&plp, chunk, 0, active_rows)?;
-                    (ack.sid, Some(sess), q, pend)
+                    one_shots.push(sess);
+                    (ack.sid, QuerySession::OneShot(one_shots.len() - 1), q, pend)
                 };
-
-                // Temporarily take `reg` out of `self.groups` so we can borrow `&mut self` cleanly.
-                let mut reg = self.groups.remove(&weight.name).expect("registered");
-                let pre_taken = if one_shot_session.is_none() {
-                    self.active_prestaged.take()
-                } else {
-                    None
-                };
-
-                let sess_ref = match one_shot_session.as_ref() {
-                    Some(s) => s,
-                    None => &pre_taken.as_ref().expect("prestaged").session,
-                };
-                let res = self.query_packed_batch(DpwPackedBatchRequest {
-                    sid,
-                    gid,
-                    scale_mode: reg.scale_mode,
+                planned.push(Planned {
+                    out_at: p_idx * out_limb_stride + r0 * weight.n,
+                    active_rows,
                     limb_flags,
-                    session: sess_ref,
-                    plp: &reg.plp,
-                    mask_public: &reg.mask_public,
-                    sketch: &reg.sketch,
-                    query: &query,
+                    sid,
+                    from,
+                    query,
                     pending,
-                    expected_group_manifest_root: group_manifest_root,
                 });
-
-                match res {
-                    Ok(batch_res) => {
-                        if let Some(pre) = pre_taken {
-                            self.active_prestaged = Some(pre);
-                        }
-                        self.groups.insert(weight.name.clone(), reg);
-                        y_limbs[p_idx * out_limb_stride + r0 * weight.n
-                            ..p_idx * out_limb_stride + (r0 + active_rows) * weight.n]
-                            .copy_from_slice(&batch_res.decrypted);
-                    }
-                    Err(err) => {
-                        // Drop any staged sessions after an error/tamper so retries start clean,
-                        // and retire & refresh the burned PackedDirectStreamSketch immediately.
-                        self.active_prestaged = None;
-                        self.next_prestaged = None;
-                        if let Ok(iw) = weight.to_col_max_norm7_int_weight() {
-                            if let Ok(fresh) = PackedDirectStreamSketch::build(
-                                &reg.plp,
-                                &iw,
-                                &SeedSource::OsEntropy,
-                            ) {
-                                reg.sketch = fresh;
-                            }
-                        }
-                        self.groups.insert(weight.name.clone(), reg);
-                        return Err(err);
-                    }
-                }
                 r0 += active_rows;
             }
         }
 
-        let col_scale = &self.groups.get(&weight.name).expect("registered").col_scale;
-        let y_int = recombine_balanced_radix_i128(&y_limbs, rows, weight.n, n_limbs, base);
-        let mut out = vec![0f32; rows * weight.n];
-        for r in 0..rows {
-            let asc = f64::from(qa.act_scales[r]);
-            for col in 0..weight.n {
-                out[r * weight.n + col] =
-                    (y_int[r * weight.n + col] as f64 * asc * f64::from(col_scale[col])) as f32;
+        let mut y_limbs = vec![0i64; n_limbs * out_limb_stride];
+        let per_frame = if self.cfg.barrier_multi { DPW_MULTI_MAX_QUERIES } else { 1 };
+        let mut it = planned.into_iter().peekable();
+        while it.peek().is_some() {
+            // Queries stay in `metas` (requests borrow them); pendings move into the requests.
+            let (metas, pendings): (Vec<_>, Vec<_>) = it
+                .by_ref()
+                .take(per_frame)
+                .map(|pq| ((pq.out_at, pq.active_rows, pq.limb_flags, pq.sid, pq.from, pq.query), pq.pending))
+                .unzip();
+            let spans: Vec<(usize, usize)> =
+                metas.iter().map(|m| (m.0, m.1 * weight.n)).collect();
+            let built: Vec<DpwPackedBatchRequest<'_>> = metas
+                .iter()
+                .zip(pendings)
+                .map(|((_, _, limb_flags, sid, from, query), pending)| DpwPackedBatchRequest {
+                    sid: *sid,
+                    gid: reg.gid,
+                    scale_mode: reg.scale_mode,
+                    limb_flags: *limb_flags,
+                    session: match *from {
+                        QuerySession::OneShot(i) => &one_shots[i],
+                        QuerySession::Limb(0) => &pre.as_ref().expect("planned from the active session").session,
+                        QuerySession::Limb(p) => &limbs.limbs[p - 1].session,
+                    },
+                    plp: &reg.plp,
+                    mask_public: &reg.mask_public,
+                    sketch: &reg.sketch,
+                    query,
+                    pending,
+                    expected_group_manifest_root: reg.group_manifest_root,
+                })
+                .collect();
+            let outs = if self.cfg.barrier_multi {
+                self.query_packed_multi(built)?
+            } else {
+                let mut v = Vec::with_capacity(built.len());
+                for req in built {
+                    v.push(self.query_packed_batch(req)?);
+                }
+                v
+            };
+            for ((at, len), out) in spans.into_iter().zip(outs) {
+                y_limbs[at..at + len].copy_from_slice(&out.decrypted);
             }
         }
-        Ok(out)
+        Ok((y_limbs, n_limbs, base))
     }
 
     /// Helper for building a standalone `IntWeight` registration digest (matches C++ `stream_weight::w_digest`).
@@ -1904,6 +2487,8 @@ mod tests {
     use std::thread;
 
     use dreggference_wire::tab_voucher::TabTickVerifier;
+    use dregg_onion::blind_stream::{BlindEgressRelay, BlindIngressRelay, BlindRelayPolicy};
+    use dregg_onion::hornet::generate_worker_keypair;
     use solana_address::Address;
 
     use crate::channel::PqTabTerms;
@@ -1975,6 +2560,10 @@ mod tests {
         accrued_total: u64,
         pack_count: u32,
         reuse_refusals: u32,
+        /// `DPW_MSG_PAY_TAB_TICK` frames (ticks that did not ride on a barrier).
+        standalone_tick_frames: u32,
+        multi_barriers: u32,
+        gate_refusals: u32,
     }
 
     struct MockGroup {
@@ -1989,6 +2578,226 @@ mod tests {
         masks: BTreeMap<u64, (PackedStreamServerLayer, PackedPrestagedMask, Vec<bool>)>,
     }
 
+    /// Mirror of the C++ worker's per-tab barrier ledger (`tab_verifier_store::admit_barrier`).
+    #[derive(Default)]
+    struct MockLedger {
+        started: bool,
+        paid_base: u64,
+        owed: u64,
+    }
+
+    struct MockWorker {
+        worker_seed: [u8; 57],
+        worker_pk: [u8; ED448_PUBLIC_KEY_LEN],
+        params: StreamParams,
+        crs: Digest,
+        tamper_b_star: bool,
+        registerable: HashMap<String, IntWeight>,
+        tab_verifiers: BTreeMap<(TabDigest32, TabDigest32), TabTickVerifier>,
+        ledgers: BTreeMap<(TabDigest32, TabDigest32), MockLedger>,
+        tab: Option<(TabDigest32, TabDigest32)>,
+        groups: BTreeMap<u64, MockGroup>,
+        sessions: BTreeMap<u64, MockSession>,
+        seq: u64,
+        summary: MockWorkerSummary,
+    }
+
+    fn mock_err(msg: &str) -> Vec<u8> {
+        let mut err = Vec::new();
+        put_wire_str(&mut err, msg);
+        err
+    }
+
+    impl MockWorker {
+        fn tick(&mut self, wire: &[u8]) -> Result<PayTabTickBinResp, String> {
+            let frame = TabTickFrame::from_wire_bytes(wire).map_err(|e| format!("{e:?}"))?;
+            let v = self
+                .tab_verifiers
+                .get_mut(&(frame.tab_id, frame.allowance_id))
+                .ok_or("unknown tab")?;
+            let delta = v.verify_wire_tick(wire).map_err(|e| format!("{e:?}"))?;
+            self.summary.verified_ticks += delta;
+            self.summary.accrued_total = v.accrued_payout().unwrap();
+            Ok(PayTabTickBinResp {
+                delta_ticks: delta,
+                highest_tick: v.highest_tick(),
+                accrued_payout: self.summary.accrued_total,
+            })
+        }
+
+        fn admit(&mut self, fee: u64, queries: u64) -> Result<(), String> {
+            let Some(key) = self.tab else { return Ok(()) };
+            let v = &self.tab_verifiers[&key];
+            let (unit, accrued) = (v.unit_price(), v.accrued_payout().unwrap());
+            if fee < unit * queries {
+                return Err("barrier fee is below this worker's price".into());
+            }
+            let led = self.ledgers.entry(key).or_default();
+            if !led.started {
+                led.started = true;
+                led.paid_base = accrued;
+            }
+            let paid = accrued - led.paid_base;
+            if led.owed > paid && led.owed - paid >= unit {
+                self.summary.gate_refusals += 1;
+                return Err("previous query barrier unpaid".into());
+            }
+            led.owed += fee;
+            Ok(())
+        }
+
+        fn refund(&mut self, fee: u64) {
+            if let Some(key) = self.tab {
+                let led = self.ledgers.entry(key).or_default();
+                led.owed -= fee.min(led.owed);
+            }
+        }
+
+        fn unit_price(&self) -> u64 {
+            self.tab.map_or(0, |k| self.tab_verifiers[&k].unit_price())
+        }
+
+        fn serve_query(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+            let query_sha256: [u8; 32] = Sha256::digest(payload).into();
+            let mut off = 0usize;
+            let sid = read_u64_le(payload, &mut off).unwrap();
+            let gid = read_u64_le(payload, &mut off).unwrap();
+            let _sm = read_u8(payload, &mut off).unwrap();
+            let _sb = read_u8(payload, &mut off).unwrap();
+            let _lf = read_u8(payload, &mut off).unwrap();
+            let qflags = read_u8(payload, &mut off).unwrap();
+            if (qflags & DPW_PACKED_QFLAG_INLINE_QAUTH) != 0 {
+                off += WORKER_QAUTH_WIRE_BYTES;
+            }
+            let (has_slice, req_off, req_act) = if (qflags & DPW_PACKED_QFLAG_ROW_SLICE) != 0 {
+                (
+                    true,
+                    read_u32_le(payload, &mut off).unwrap() as usize,
+                    read_u32_le(payload, &mut off).unwrap() as usize,
+                )
+            } else {
+                (false, 0, 0)
+            };
+            let q_len = read_u32_le(payload, &mut off).unwrap() as usize;
+            let query = PackedStreamBatchQuery::from_bytes(&payload[off..off + q_len]).unwrap();
+            let (params, crs) = (self.params, self.crs);
+            let sess = self.sessions.get_mut(&sid).expect("mock staged sid");
+            let grp = self.groups.get(&gid).expect("mock group gid");
+            let row_offset = if has_slice { req_off } else { 0 };
+            let active_rows = if has_slice { req_act } else { sess.packed_rows };
+            assert_eq!(query.packed_rows, active_rows);
+
+            let first_pack = !sess.masks.contains_key(&gid);
+            let pack_count = &mut self.summary.pack_count;
+            let (srv, pre, consumed_rows) = sess.masks.entry(gid).or_insert_with(|| {
+                *pack_count += 1;
+                let (srv, _) = PackedStreamServerLayer::setup(
+                    &params,
+                    &crs,
+                    grp.layer_id,
+                    &grp.iw,
+                    sess.packed_rows,
+                    query.block_cols,
+                )
+                .unwrap();
+                let pre = srv.prestage_mask(&grp.iw, &sess.upload).unwrap();
+                (srv, pre, vec![false; sess.packed_rows])
+            });
+            if consumed_rows[row_offset..row_offset + active_rows].iter().any(|&u| u) {
+                self.summary.reuse_refusals += 1;
+                return Err("packed mask row already consumed".into());
+            }
+            for c in &mut consumed_rows[row_offset..row_offset + active_rows] {
+                *c = true;
+            }
+            let (mut resp, rec) = srv
+                .apply_prestaged_scan_slice(&grp.iw, &query, pre, row_offset)
+                .unwrap();
+            if self.tamper_b_star {
+                resp.b_star[0] = (resp.b_star[0] + 1) % Q_STREAM;
+            }
+            let y_rm = rec.y();
+            resp.y_root = build_y58_tree(y_rm).unwrap().root();
+            let mut row_roots = Vec::with_capacity(active_rows);
+            for r in 0..active_rows {
+                let row = &y_rm[r * grp.iw.n..(r + 1) * grp.iw.n];
+                row_roots.push(build_y58_tree(row).unwrap().root());
+            }
+            let resp_bytes = resp.to_bytes();
+            let b_star_sha256: [u8; 32] = Sha256::digest(&resp_bytes[8..resp_bytes.len() - 32]).into();
+            let y_col_root = y_col_merkle_root(active_rows, grp.iw.n, y_rm);
+            self.seq += 1;
+            let mut rc = WorkerReceipt {
+                manifest_root: grp.manifest_root,
+                layer_idx: grp.layer_id,
+                query_sha256,
+                b_star_sha256,
+                y_col_merkle_root: y_col_root,
+                seq: self.seq,
+                worker_pubkey: self.worker_pk,
+                signature: [0u8; 114],
+            };
+            rc.sign_with_seed(&self.worker_seed);
+
+            let mut out = Vec::new();
+            out.extend_from_slice(&0.2f64.to_le_bytes());
+            out.extend_from_slice(&0.0f64.to_le_bytes());
+            out.extend_from_slice(&(if first_pack { 0.3f64 } else { 0.0f64 }).to_le_bytes());
+            out.extend_from_slice(&(resp_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&resp_bytes);
+            out.extend_from_slice(&(row_roots.len() as u16).to_le_bytes());
+            for rr in &row_roots {
+                out.extend_from_slice(rr);
+            }
+            out.extend_from_slice(&rc.to_bytes());
+            out.push(DPW_STREAM_RECEIPT_NONE);
+            Ok(out)
+        }
+
+        fn serve_multi(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+            let (n_ticks, m) = (usize::from(payload[0]), usize::from(payload[1]));
+            let fee = u64::from_le_bytes(payload[4..12].try_into().unwrap());
+            let mut off = DPW_MULTI_HEADER_BYTES;
+            let mut ack = PayTabTickBinResp {
+                delta_ticks: 0,
+                highest_tick: 0,
+                accrued_payout: 0,
+            };
+            for _ in 0..n_ticks {
+                let a = self.tick(&payload[off..off + TAB_TICK_WIRE_BYTES])?;
+                ack = PayTabTickBinResp {
+                    delta_ticks: ack.delta_ticks + a.delta_ticks,
+                    ..a
+                };
+                off += TAB_TICK_WIRE_BYTES;
+            }
+            self.admit(fee, m as u64)?;
+            self.summary.multi_barriers += 1;
+            let mut subs = Vec::new();
+            for _ in 0..m {
+                let len = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
+                off += 4;
+                match self.serve_query(&payload[off..off + len]) {
+                    Ok(r) => subs.push(r),
+                    Err(e) => {
+                        self.refund(fee);
+                        return Err(e);
+                    }
+                }
+                off += len;
+            }
+            let mut out = vec![n_ticks as u8, m as u8, 0, 0];
+            out.extend_from_slice(&ack.delta_ticks.to_le_bytes());
+            out.extend_from_slice(&ack.highest_tick.to_le_bytes());
+            out.extend_from_slice(&ack.accrued_payout.to_le_bytes());
+            for r in subs {
+                out.extend_from_slice(&(r.len() as u32).to_le_bytes());
+                out.extend_from_slice(&r);
+            }
+            Ok(out)
+        }
+    }
+
     fn mock_dpw_packed_worker_multi(
         listener: TcpListener,
         worker_seed: [u8; 57],
@@ -2001,26 +2810,42 @@ mod tests {
         thread::spawn(move || {
             let (mut sock, _) = listener.accept().expect("accept");
             let worker_sk = Ed448SigningKey::from_seed(worker_seed);
-            let worker_pk = worker_sk.verifying_key().0;
-            let mut tab_verifiers: BTreeMap<(TabDigest32, TabDigest32), TabTickVerifier> =
-                BTreeMap::new();
-            let mut groups: BTreeMap<u64, MockGroup> = initial_groups;
-            let mut sessions: BTreeMap<u64, MockSession> = BTreeMap::new();
-            let mut seq = 0u64;
-            let mut verified_ticks = 0u32;
-            let mut accrued_total = 0u64;
-            let mut pack_count = 0u32;
-            let mut reuse_refusals = 0u32;
+            let mut w = MockWorker {
+                worker_seed,
+                worker_pk: worker_sk.verifying_key().0,
+                params,
+                crs,
+                tamper_b_star,
+                registerable,
+                tab_verifiers: BTreeMap::new(),
+                ledgers: BTreeMap::new(),
+                tab: None,
+                groups: initial_groups,
+                sessions: BTreeMap::new(),
+                seq: 0,
+                summary: MockWorkerSummary {
+                    verified_ticks: 0,
+                    accrued_total: 0,
+                    pack_count: 0,
+                    reuse_refusals: 0,
+                    standalone_tick_frames: 0,
+                    multi_barriers: 0,
+                    gate_refusals: 0,
+                },
+            };
 
             while let Ok((mtype, payload)) = read_dpw_frame_bounded(&mut sock, 64 * 1024 * 1024) {
-                match mtype {
+                let reply: Result<Vec<u8>, String> = match mtype {
                     DPW_MSG_HELLO => {
+                        assert!(payload.len() == 4 || payload.len() == 8);
+                        let pq = crate::receipt_pq::ReceiptPqKey::from_ed448(&worker_sk);
                         let mut out = Vec::new();
                         put_wire_str(&mut out, "mock-gpu");
-                        out.extend_from_slice(&worker_pk);
+                        out.extend_from_slice(&w.worker_pk);
                         out.extend_from_slice(&[0u8; 32]);
-                        out.extend_from_slice(&crate::receipt_pq::ReceiptPqKey::from_ed448(&worker_sk).pk_hash());
-                        write_dpw_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                        out.extend_from_slice(&pq.pk_hash());
+                        out.extend_from_slice(pq.pk());
+                        Ok(out)
                     }
                     DPW_MSG_REGISTER_PACKED_GROUP => {
                         let mut off = 0usize;
@@ -2037,10 +2862,7 @@ mod tests {
                         let k = read_u64_le(&payload, &mut off).unwrap() as usize;
                         let n = read_u64_le(&payload, &mut off).unwrap() as usize;
                         let want_dig = read_arr::<32>(&payload, &mut off).unwrap();
-                        let iw = registerable
-                            .get(&name)
-                            .expect("mock registerable weight")
-                            .clone();
+                        let iw = w.registerable.get(&name).expect("mock registerable weight").clone();
                         let got_dig = weight_digest_i8(&iw.w, k, n);
                         assert_eq!(got_dig, want_dig);
                         let scales_hash = col_scales_sha256(&iw.col_scale);
@@ -2056,7 +2878,7 @@ mod tests {
                             &got_dig,
                         )
                         .unwrap();
-                        groups.insert(
+                        w.groups.insert(
                             gid,
                             MockGroup {
                                 layer_id,
@@ -2067,7 +2889,7 @@ mod tests {
                         let mut out = Vec::with_capacity(40);
                         out.extend_from_slice(&0.1f64.to_le_bytes());
                         out.extend_from_slice(&scales_hash);
-                        write_dpw_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                        Ok(out)
                     }
                     DPW_MSG_REGISTER_TAB_VERIFIER => {
                         assert!(
@@ -2088,10 +2910,11 @@ mod tests {
                             tab_id, aid, chain_id, pay_root, max_ticks, unit_price, max_step,
                         )
                         .unwrap();
-                        let held = tab_verifiers.entry((tab_id, aid)).or_insert(v);
+                        let held = w.tab_verifiers.entry((tab_id, aid)).or_insert(v);
                         let mut out = max_step.to_le_bytes().to_vec();
                         out.extend_from_slice(&held.highest_tick().to_le_bytes());
-                        write_dpw_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                        w.tab = Some((tab_id, aid));
+                        Ok(out)
                     }
                     DPW_MSG_STAGE_PACKED_KSK => {
                         let mut off = 0usize;
@@ -2106,10 +2929,9 @@ mod tests {
                         let flat = unpack_bits(&payload[off..], STREAM_Q_BITS, ell * ring_n).unwrap();
                         let b: Vec<Vec<u64>> = flat.chunks_exact(ring_n).map(|c| c.to_vec()).collect();
                         let upload = KskUpload { b };
-                        let ksk_root =
-                            ksk_upload_dispute58_root(std::slice::from_ref(&upload)).unwrap();
-                        let staged_groups = groups.len().max(1) as u32;
-                        sessions.insert(
+                        let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&upload)).unwrap();
+                        let staged_groups = w.groups.len().max(1) as u32;
+                        w.sessions.insert(
                             sid,
                             MockSession {
                                 packed_rows,
@@ -2121,140 +2943,27 @@ mod tests {
                         out.extend_from_slice(&staged_groups.to_le_bytes());
                         out.extend_from_slice(&ksk_root);
                         out.extend_from_slice(&0.5f64.to_le_bytes());
-                        write_dpw_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                        Ok(out)
                     }
                     DPW_MSG_STREAM_PACKED_QUERY => {
-                        let query_sha256: [u8; 32] = Sha256::digest(&payload).into();
-                        let mut off = 0usize;
-                        let sid = read_u64_le(&payload, &mut off).unwrap();
-                        let gid = read_u64_le(&payload, &mut off).unwrap();
-                        let _sm = read_u8(&payload, &mut off).unwrap();
-                        let _sb = read_u8(&payload, &mut off).unwrap();
-                        let _lf = read_u8(&payload, &mut off).unwrap();
-                        let qflags = read_u8(&payload, &mut off).unwrap();
-                        if (qflags & DPW_PACKED_QFLAG_INLINE_QAUTH) != 0 {
-                            off += WORKER_QAUTH_WIRE_BYTES;
-                        }
-                        let (has_slice, req_off, req_act) =
-                            if (qflags & DPW_PACKED_QFLAG_ROW_SLICE) != 0 {
-                                (
-                                    true,
-                                    read_u32_le(&payload, &mut off).unwrap() as usize,
-                                    read_u32_le(&payload, &mut off).unwrap() as usize,
-                                )
-                            } else {
-                                (false, 0, 0)
-                            };
-                        let q_len = read_u32_le(&payload, &mut off).unwrap() as usize;
-                        let query =
-                            PackedStreamBatchQuery::from_bytes(&payload[off..off + q_len]).unwrap();
-                        let sess = sessions.get_mut(&sid).expect("mock staged sid");
-                        let grp = groups.get(&gid).expect("mock group gid");
-                        let row_offset = if has_slice { req_off } else { 0 };
-                        let active_rows = if has_slice { req_act } else { sess.packed_rows };
-                        assert_eq!(query.packed_rows, active_rows);
-
-                        let first_pack = !sess.masks.contains_key(&gid);
-                        let (srv, pre, consumed_rows) = sess.masks.entry(gid).or_insert_with(|| {
-                            pack_count += 1;
-                            let (srv, _) = PackedStreamServerLayer::setup(
-                                &params,
-                                &crs,
-                                grp.layer_id,
-                                &grp.iw,
-                                sess.packed_rows,
-                                query.block_cols,
-                            )
-                            .unwrap();
-                            let pre = srv.prestage_mask(&grp.iw, &sess.upload).unwrap();
-                            (srv, pre, vec![false; sess.packed_rows])
-                        });
-                        if consumed_rows[row_offset..row_offset + active_rows]
-                            .iter()
-                            .any(|&u| u)
-                        {
-                            reuse_refusals += 1;
-                            let mut err = Vec::new();
-                            put_wire_str(&mut err, "packed mask row already consumed");
-                            write_dpw_frame(&mut sock, DPW_MSG_ERROR, &err).unwrap();
-                            continue;
-                        }
-                        for c in &mut consumed_rows[row_offset..row_offset + active_rows] {
-                            *c = true;
-                        }
-                        let (mut resp, rec) = srv
-                            .apply_prestaged_scan_slice(&grp.iw, &query, pre, row_offset)
-                            .unwrap();
-                        if tamper_b_star {
-                            resp.b_star[0] = (resp.b_star[0] + 1) % Q_STREAM;
-                        }
-                        let y_rm = rec.y();
-                        let y_batch_root = build_y58_tree(y_rm).unwrap().root();
-                        resp.y_root = y_batch_root;
-                        let mut row_roots = Vec::with_capacity(active_rows);
-                        for r in 0..active_rows {
-                            let row = &y_rm[r * grp.iw.n..(r + 1) * grp.iw.n];
-                            row_roots.push(build_y58_tree(row).unwrap().root());
-                        }
-                        let resp_bytes = resp.to_bytes();
-                        let b_star_sha256: [u8; 32] =
-                            Sha256::digest(&resp_bytes[8..resp_bytes.len() - 32]).into();
-                        let y_col_root = y_col_merkle_root(active_rows, grp.iw.n, y_rm);
-                        seq += 1;
-                        let mut rc = WorkerReceipt {
-                            manifest_root: grp.manifest_root,
-                            layer_idx: grp.layer_id,
-                            query_sha256,
-                            b_star_sha256,
-                            y_col_merkle_root: y_col_root,
-                            seq,
-                            worker_pubkey: worker_pk,
-                            signature: [0u8; 114],
-                        };
-                        rc.sign_with_seed(&worker_seed);
-
-                        let mut out = Vec::new();
-                        out.extend_from_slice(&0.2f64.to_le_bytes());
-                        out.extend_from_slice(&0.0f64.to_le_bytes());
-                        out.extend_from_slice(&(if first_pack { 0.3f64 } else { 0.0f64 }).to_le_bytes());
-                        out.extend_from_slice(&(resp_bytes.len() as u32).to_le_bytes());
-                        out.extend_from_slice(&resp_bytes);
-                        out.extend_from_slice(&(row_roots.len() as u16).to_le_bytes());
-                        for rr in &row_roots {
-                            out.extend_from_slice(rr);
-                        }
-                        out.extend_from_slice(&rc.to_bytes());
-                        out.push(0u8);
-                        write_dpw_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                        let fee = w.unit_price();
+                        w.admit(fee, 1).and_then(|()| {
+                            w.serve_query(&payload).inspect_err(|_| w.refund(fee))
+                        })
                     }
+                    DPW_MSG_QUERY_PACKED_MULTI => w.serve_multi(&payload),
                     DPW_MSG_PAY_TAB_TICK => {
-                        let frame = TabTickFrame::from_wire_bytes(&payload).unwrap();
-                        let v = tab_verifiers
-                            .get_mut(&(frame.tab_id, frame.allowance_id))
-                            .unwrap();
-                        let delta = v.verify_wire_tick(&payload).unwrap();
-                        verified_ticks += delta;
-                        accrued_total = v.accrued_payout().unwrap();
-                        let ack = PayTabTickBinResp {
-                            delta_ticks: delta,
-                            highest_tick: v.highest_tick(),
-                            accrued_payout: accrued_total,
-                        };
-                        write_dpw_frame(&mut sock, DPW_MSG_OK, &ack.encode()).unwrap();
+                        w.summary.standalone_tick_frames += 1;
+                        w.tick(&payload).map(|ack| ack.encode().to_vec())
                     }
-                    _ => {
-                        let mut err = Vec::new();
-                        put_wire_str(&mut err, "unexpected opcode");
-                        write_dpw_frame(&mut sock, DPW_MSG_ERROR, &err).unwrap();
-                    }
+                    _ => Err("unexpected opcode".into()),
+                };
+                match reply {
+                    Ok(out) => write_dpw_frame(&mut sock, DPW_MSG_OK, &out).unwrap(),
+                    Err(e) => write_dpw_frame(&mut sock, DPW_MSG_ERROR, &mock_err(&e)).unwrap(),
                 }
             }
-            MockWorkerSummary {
-                verified_ticks,
-                accrued_total,
-                pack_count,
-                reuse_refusals,
-            }
+            w.summary
         })
     }
 
@@ -2338,6 +3047,7 @@ mod tests {
                 expected_manifest_root: None,
                 qauth: None,
                 prestage_next_session: false,
+                ..DpwPackedGpuConfig::default()
             };
             let mut client =
                 DpwPackedGpuClient::connect_pinned(&addr.to_string(), worker_pk, cfg).unwrap();
@@ -2480,6 +3190,85 @@ mod tests {
     }
 
     #[test]
+    fn bonsai_infer_dsketch_reload_is_byte_exact_and_digest_checked() {
+        use crate::dsketch::DsketchWriter;
+
+        let params = StreamParams::insecure_test(128);
+        let crs = [0xC3u8; 32];
+        let (k, n, packed_rows, layer) = (64usize, 48usize, 8usize, 1u64);
+        let weight = make_synth_q4_weight("blk.64.nextn.eh_proj.weight", k, n);
+        let iw = weight.to_col_max_norm7_int_weight().unwrap();
+        let block_cols = default_packed_block_cols(params.n, k, packed_rows).unwrap();
+        let (server, mask, sketch) = PackedStreamServerLayer::setup_and_build_sketch_streaming(
+            &params,
+            &crs,
+            layer,
+            &iw,
+            packed_rows,
+            block_cols,
+            &SeedSource::FixedForBenchmark(b"cache-reload-test"),
+        )
+        .unwrap();
+        let record = PackedSketchRecord::new(server.public, mask, sketch).unwrap();
+        let expected_bytes = record.encode().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.dsketch");
+        let mut writer = DsketchWriter::create(&path).unwrap();
+        writer.append_packed(&weight.name, &record).unwrap();
+        writer.finish().unwrap();
+
+        let mut reader = DsketchReader::open(&path).unwrap();
+        let loaded = load_validated_packed_record(
+            &mut reader, &weight.name, &params, &crs, layer, &iw, packed_rows,
+        )
+        .unwrap();
+        assert_eq!(loaded.encode().unwrap(), expected_bytes);
+        let mut wrong_weight = iw.clone();
+        wrong_weight.w[0] ^= 1;
+        assert!(load_validated_packed_record(
+            &mut reader, &weight.name, &params, &crs, layer, &wrong_weight, packed_rows,
+        )
+        .is_err());
+        assert!(load_validated_packed_record(
+            &mut reader, &weight.name, &params, &crs, layer + 1, &iw, packed_rows,
+        )
+        .is_err());
+
+        let worker_seed = [0x6Bu8; 57];
+        let worker_pk = Ed448SigningKey::from_seed(worker_seed).verifying_key().0;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = mock_dpw_packed_worker_multi(
+            listener,
+            worker_seed,
+            BTreeMap::new(),
+            HashMap::from([(weight.name.clone(), iw)]),
+            params,
+            crs,
+            false,
+        );
+        let mut client = DpwPackedGpuClient::connect_pinned(
+            &addr.to_string(),
+            worker_pk,
+            DpwPackedGpuConfig {
+                params,
+                crs_seed: crs,
+                packed_rows,
+                ..DpwPackedGpuConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(client.load_dsketch(&path).unwrap(), 1);
+        client.prepare_weight(&weight).unwrap();
+        assert_eq!(client.stats().dsketch_hits, 1);
+        let group = client.groups.get(&weight.name).unwrap();
+        assert!(group.plp == record.layer);
+        assert!(group.mask_public == record.mask);
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn dpw_packed_gpu_subrow_session_amortizes_ksk_8x_cuts_wire_and_supports_q4_0() {
         let params = StreamParams::insecure_test(128);
         let crs = [0x29u8; 32];
@@ -2512,6 +3301,7 @@ mod tests {
                 expected_manifest_root: None,
                 qauth: None,
                 prestage_next_session: prestage_next,
+                ..DpwPackedGpuConfig::default()
             };
             let mut client =
                 DpwPackedGpuClient::connect_pinned(&addr.to_string(), worker_pk, cfg).unwrap();
@@ -2574,6 +3364,162 @@ mod tests {
         }
     }
 
+    fn tab_payer_at(path: &std::path::Path, unit_price: u64) -> DpwPackedTabPayer {
+        let session = PqTabPayer::new(
+            Address::new_from_array([3; 32]),
+            &Address::new_from_array([4; 32]),
+            Address::new_from_array([5; 32]),
+            PqTabTerms {
+                nonce: [9; 32],
+                allowance_id: [2; 32],
+                max_ticks: 64,
+                unit_price,
+                expiry_slot: 1_000,
+                claim_grace_slots: 300,
+                payer_pq_root: [6; 32],
+                worker_ed448_id: [7; 32],
+                model_id: 11,
+                payment_decimals: 9,
+            },
+            None,
+            [8; 32],
+        )
+        .unwrap()
+        .persist_to(path)
+        .unwrap();
+        DpwPackedTabPayer::new(session, unit_price).unwrap()
+    }
+
+    /// One projection with more rows than `R` is ONE `QUERY_PACKED_MULTI` barrier of two queries;
+    /// its fee is released only after both pass their pre-decrypt checks, and its ticks ride on the
+    /// next barrier. A client that withholds them is refused by the worker's lag-one gate, and a
+    /// tampered barrier releases nothing.
+    #[test]
+    fn dpw_packed_gpu_multi_barrier_piggybacks_ticks_gate_refuses_unpaid_and_tamper_pays_nothing() {
+        let params = StreamParams::insecure_test(128);
+        let crs = [0x3Bu8; 32];
+        let (k, n, packed_rows) = (64usize, 32usize, 4usize);
+        let w = make_synth_q4_weight("multi.proj", k, n);
+        let iw = w.to_col_max_norm7_int_weight().unwrap();
+        let worker_seed = [0x5Du8; 57];
+        let worker_pk = Ed448SigningKey::from_seed(worker_seed).verifying_key().0;
+        let x_of = |rows: usize, salt: usize| -> Vec<f32> {
+            (0..rows * k).map(|i| (((i * 7 + salt) % 17) as f32 - 8.0) * 0.125).collect()
+        };
+
+        for (tamper, blind_tunnel) in [(false, false), (true, false), (false, true)] {
+            let mut registerable = HashMap::new();
+            registerable.insert(w.name.clone(), iw.clone());
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = mock_dpw_packed_worker_multi(
+                listener,
+                worker_seed,
+                BTreeMap::new(),
+                registerable,
+                params,
+                crs,
+                tamper,
+            );
+            let cfg = DpwPackedGpuConfig {
+                params,
+                crs_seed: crs,
+                packed_rows,
+                ..DpwPackedGpuConfig::default()
+            };
+            let mut _relay_handles = None;
+            let mut client = if blind_tunnel {
+                let worker_addr = addr.to_string();
+                let ingress = BlindIngressRelay::new(generate_worker_keypair(), BlindRelayPolicy::default());
+                let egress = BlindEgressRelay::new(
+                    generate_worker_keypair(),
+                    BlindRelayPolicy::only([worker_addr.clone()]),
+                );
+                let (ingress_pk, egress_pk) = (ingress.public_key().clone(), egress.public_key().clone());
+                let egress = egress.spawn(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+                let ingress = ingress.spawn(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+                let (ingress_addr, egress_addr) =
+                    (ingress.local_addr().to_string(), egress.local_addr().to_string());
+                let route = BlindRoute {
+                    ingress_addr: &ingress_addr,
+                    ingress_pk: &ingress_pk,
+                    egress_addr: &egress_addr,
+                    egress_pk: &egress_pk,
+                    worker_addr: &worker_addr,
+                };
+                let client = DpwPackedGpuClient::connect_blind_pinned(&route, worker_pk, cfg).unwrap();
+                _relay_handles = Some((ingress, egress));
+                client
+            } else {
+                DpwPackedGpuClient::connect_pinned(&addr.to_string(), worker_pk, cfg).unwrap()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let session_path = dir.path().join("tab.session");
+            client
+                .attach_tab_payer(tab_payer_at(&session_path, 100), DEFAULT_MAX_STEP_TICKS)
+                .unwrap();
+            client.prepare_weight(&w).unwrap();
+
+            // Barrier 1: 6 rows = a 4-row slice of the step session + a 2-row one-shot session.
+            client.begin_step(6).unwrap();
+            let x1 = x_of(6, 1);
+            let got = client.project_rotated(&w, &x1, 6);
+            if tamper {
+                assert!(matches!(got, Err(InferenceError::StreamRejected(_))), "{got:?}");
+                let payer = client.tab_payer().unwrap();
+                assert_eq!(payer.session().released_ticks(), 0, "a rejected barrier releases nothing");
+                assert_eq!(payer.pending_ticks(), 0);
+                assert_eq!(client.stats().tab_ticks_blocked, 1);
+                assert_eq!(client.stats().sk_reads, 0);
+                drop(client);
+                let summary = handle.join().unwrap();
+                assert_eq!((summary.multi_barriers, summary.verified_ticks), (1, 0));
+                continue;
+            }
+            let got = got.unwrap();
+            let want = w.apply_col_quant_rows(&x1, 6, ScaleQuantMode::ColMaxNorm7, 10).unwrap();
+            for (g, e) in got.iter().zip(&want) {
+                assert!((g - e).abs() <= 1e-4 * e.abs().max(1.0), "got={g} want={e}");
+            }
+            assert_eq!((client.stats().multi_barriers, client.stats().packed_queries), (1, 2));
+            {
+                let payer = client.tab_payer().unwrap();
+                assert_eq!(payer.session().released_ticks(), 2, "fee of both queries owed after checks");
+                assert_eq!(payer.pending_ticks(), 1, "its tick waits for the next barrier");
+                assert_eq!(payer.confirmed_ticks(), 0);
+            }
+            assert_eq!(PqTabPayer::resume(&session_path).unwrap().released_ticks(), 2, "recorded first");
+
+            // Barrier 2 carries barrier 1's tick.
+            client.begin_step(1).unwrap();
+            client.project_rotated(&w, &x_of(1, 2), 1).unwrap();
+            {
+                let payer = client.tab_payer().unwrap();
+                assert_eq!((payer.confirmed_ticks(), payer.pending_ticks()), (2, 1));
+                assert_eq!(payer.last_ack().unwrap().highest_tick, 2);
+            }
+            // End of run: the last barrier's tick goes out on its own.
+            let ack = client.settle_pending_ticks().unwrap().unwrap();
+            assert_eq!(ack.highest_tick, 3);
+            assert_eq!(client.tab_payer().unwrap().confirmed_ticks(), 3);
+
+            // Barrier 3 is served; withholding its tick gets barrier 4 refused.
+            client.begin_step(1).unwrap();
+            client.project_rotated(&w, &x_of(1, 3), 1).unwrap();
+            client.tab_payer.as_mut().unwrap().pending.clear();
+            client.begin_step(1).unwrap();
+            let err = client.project_rotated(&w, &x_of(1, 4), 1).unwrap_err();
+            assert!(err.to_string().contains("previous query barrier unpaid"), "{err}");
+
+            drop(client);
+            let summary = handle.join().unwrap();
+            assert_eq!(summary.multi_barriers, 3, "the refused barrier is not served");
+            assert_eq!(summary.gate_refusals, 1);
+            assert_eq!(summary.standalone_tick_frames, 1);
+            assert_eq!((summary.verified_ticks, summary.accrued_total), (3, 300));
+        }
+    }
+
     #[test]
     fn dpw_packed_gpu_worker_refuses_reused_subrow_slot() {
         let params = StreamParams::insecure_test(64);
@@ -2632,6 +3578,7 @@ mod tests {
             expected_manifest_root: None,
             qauth: None,
             prestage_next_session: false,
+            ..DpwPackedGpuConfig::default()
         };
         let mut client =
             DpwPackedGpuClient::connect_pinned(&addr.to_string(), worker_pk, cfg).unwrap();
@@ -2780,6 +3727,7 @@ mod tests {
             expected_manifest_root: None,
             qauth: None,
             prestage_next_session: false,
+            ..DpwPackedGpuConfig::default()
         };
         let mut client =
             DpwPackedGpuClient::connect_pinned(&format!("127.0.0.1:{port}"), worker_pk, cfg)
@@ -2899,6 +3847,147 @@ mod tests {
             step_pack_ms[0],
             step_qbytes[0],
             step_rbytes[0],
+        );
+    }
+
+    /// Live C++ `llama-dark-pouw-worker` check of the barrier wire on a real 2B weight: HELLO's
+    /// `ML-DSA-44` key against an operator pin (zero and foreign pins refused, the Rust-derived pin
+    /// of the worker's seed accepted), compact `QAUTH` stream receipts rebuilt from that key, a
+    /// two-query `QUERY_PACKED_MULTI` barrier whose ticks ride on the next one, and the C++
+    /// worker's lag-one gate refusing a barrier whose predecessor was never paid.
+    #[test]
+    #[ignore = "requires DPW_LIVE_WORKER_BIN and DPW_LIVE_2B_GGUF"]
+    fn dpw_packed_gpu_live_cpp_worker_barrier_multi_compact_receipts_and_gate() {
+        use std::fs::File;
+        use std::io::BufReader;
+        use std::process::{Child, Command, Stdio};
+
+        use crate::gguf_import::GgufHeader;
+        use crate::receipt_pq::ReceiptPqKey;
+
+        struct KillChild(Child);
+        impl Drop for KillChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let worker_bin = std::env::var("DPW_LIVE_WORKER_BIN").expect("DPW_LIVE_WORKER_BIN");
+        let gguf_path = std::env::var("DPW_LIVE_2B_GGUF").expect("DPW_LIVE_2B_GGUF");
+        let dir = tempfile::tempdir().unwrap();
+        let port_file = dir.path().join("worker.port");
+        let key_file = dir.path().join("worker.key");
+        let worker_seed = [0x2Eu8; 57];
+        std::fs::write(&key_file, worker_seed).unwrap();
+        let worker_sk = Ed448SigningKey::from_seed(worker_seed);
+        let worker_pk = worker_sk.verifying_key().0;
+        let pin = ReceiptPqKey::from_ed448(&worker_sk).pk_hash();
+
+        let child = Command::new(&worker_bin)
+            .args(["--model", &gguf_path, "--host", "127.0.0.1", "--port", "0", "--port-file"])
+            .arg(&port_file)
+            .arg("--key-file")
+            .arg(&key_file)
+            .args(["--mode", "stream", "--model-id", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn llama-dark-pouw-worker");
+        let _guard = KillChild(child);
+        let mut port = None;
+        for _ in 0..400 {
+            if let Some(p) = std::fs::read_to_string(&port_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0)
+            {
+                port = Some(p);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let addr = format!("127.0.0.1:{}", port.expect("worker port"));
+        let packed_rows = 4usize;
+        let cfg = |pin: Option<[u8; 32]>| DpwPackedGpuConfig {
+            packed_rows,
+            expected_mldsa44_pk_hash: pin,
+            ..DpwPackedGpuConfig::default()
+        };
+
+        // 1. Operator pin at HELLO.
+        let e = DpwPackedGpuClient::connect_pinned(&addr, worker_pk, cfg(Some([0u8; 32]))).err().unwrap();
+        assert!(e.to_string().contains("no on-chain ML-DSA-44 pin"), "{e}");
+        let e = DpwPackedGpuClient::connect_pinned(&addr, worker_pk, cfg(Some([1u8; 32]))).err().unwrap();
+        assert!(e.to_string().contains("does not match its operator's on-chain pin"), "{e}");
+        let mut c = cfg(Some(pin));
+        c.qauth = Some(DpwPackedQAuthConfig {
+            channel: [0xC4; 32],
+            model_id: 1,
+            fee_per_query: 100,
+            client_ed448_sk: Ed448SigningKey::from_seed([0x71; 57]),
+            current_slot: 5_000,
+            max_slot_skew: 64,
+        });
+        let mut client = DpwPackedGpuClient::connect_pinned(&addr, worker_pk, c).expect("pinned worker");
+        assert_eq!(client.worker_info.mldsa44_pk_hash, pin, "C++ and Rust derive the same ML-DSA-44 key");
+
+        // 2. A real 2B projection, paid from a tab.
+        let mut f = BufReader::new(File::open(&gguf_path).unwrap());
+        let header = GgufHeader::read(&mut f).unwrap();
+        let hadamard = header.hadamard.clone().unwrap_or_default();
+        let w = BonsaiPtq1Weight::load(&header, &mut f, "blk.0.ffn_gate.weight", &hadamard).unwrap();
+        let session_path = dir.path().join("tab.session");
+        client
+            .attach_tab_payer(tab_payer_at(&session_path, 100), DEFAULT_MAX_STEP_TICKS)
+            .unwrap();
+        client.prepare_weight(&w).unwrap();
+        let x_of = |rows: usize, salt: usize| -> Vec<f32> {
+            (0..rows * w.k).map(|i| (((i * 13 + salt) % 23) as f32 - 11.0) * 0.0625).collect()
+        };
+        let check = |got: &[f32], x: &[f32], rows: usize| {
+            let want = w.apply_col_quant_rows(x, rows, ScaleQuantMode::ColMaxNorm7, 10).unwrap();
+            for (g, e) in got.iter().zip(&want) {
+                assert!((g - e).abs() <= 1e-4 * e.abs().max(1.0), "got={g} want={e}");
+            }
+        };
+
+        // Barrier 1: 6 rows -> two queries in one frame, both with compact receipts.
+        let r0 = client.stats().response_bytes;
+        client.begin_step(6).unwrap();
+        let x1 = x_of(6, 1);
+        let y1 = client.project_rotated(&w, &x1, 6).expect("live barrier 1");
+        check(&y1, &x1, 6);
+        let st = client.stats().clone();
+        assert_eq!((st.multi_barriers, st.packed_queries, st.compact_stream_receipts), (1, 2, 2));
+        assert_eq!(client.tab_payer().unwrap().pending_ticks(), 1);
+        assert_eq!(client.tab_payer().unwrap().confirmed_ticks(), 0);
+
+        // Barrier 2 carries barrier 1's ticks (fee 200 = 2 ticks).
+        client.begin_step(1).unwrap();
+        let x2 = x_of(1, 2);
+        check(&client.project_rotated(&w, &x2, 1).expect("live barrier 2"), &x2, 1);
+        assert_eq!(client.tab_payer().unwrap().confirmed_ticks(), 2);
+        assert_eq!(client.tab_payer().unwrap().last_ack().unwrap().highest_tick, 2);
+        let ack = client.settle_pending_ticks().unwrap().unwrap();
+        assert_eq!(ack.highest_tick, 3);
+
+        // 3. Barrier 3 served, its tick withheld: the C++ worker refuses barrier 4.
+        client.begin_step(1).unwrap();
+        client.project_rotated(&w, &x_of(1, 3), 1).expect("live barrier 3");
+        client.tab_payer.as_mut().unwrap().pending.clear();
+        client.begin_step(1).unwrap();
+        let err = client.project_rotated(&w, &x_of(1, 4), 1).unwrap_err();
+        assert!(err.to_string().contains("previous query barrier unpaid"), "{err}");
+        eprintln!(
+            "LIVE_CPP_BARRIER_MULTI_PASS: backend={} barriers={} packed_queries={} compact_receipts={} resp_bytes_barrier1={} ticks_confirmed={} gate_refused_unpaid=true pin_zero_refused=true pin_foreign_refused=true",
+            client.worker_info.backend,
+            client.stats().multi_barriers,
+            client.stats().packed_queries,
+            client.stats().compact_stream_receipts,
+            st.response_bytes - r0,
+            client.tab_payer().unwrap().confirmed_ticks(),
         );
     }
 }

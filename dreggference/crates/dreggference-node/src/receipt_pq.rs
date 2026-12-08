@@ -10,9 +10,10 @@
 //! cannot derive the `ML-DSA-44` key.
 
 use dregg_id::ed448::Ed448SigningKey;
+use dregg_id::slash::FraudStatement;
 use dreggference_wire::mldsa44::{derive_mldsa44_seed, MLDSA44_PK_LEN, WORKER_MLDSA44_SEED_DOMAIN};
-use dreggference_wire::pq_receipt::{PqAttestation, STREAM_RECEIPT_MLDSA44_CTX};
-use dreggference_wire::receipt::{sha256, stream_attest_message};
+use dreggference_wire::pq_receipt::{fraud_stmt_digest, MldsaJobKind, PqAttestation};
+use dreggference_wire::receipt::sha256;
 use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
 pub struct ReceiptPqKey {
@@ -56,12 +57,21 @@ impl ReceiptPqKey {
 
     /// Sign the attestation `"DRGCHN/SATTS/v1" || receipt_digest`.
     pub fn attest(&self, receipt_digest: &[u8; 32]) -> PqAttestation {
-        let sig = ml_dsa_sign_deterministic(
-            &self.sk,
-            &stream_attest_message(receipt_digest),
-            STREAM_RECEIPT_MLDSA44_CTX,
-        )
-        .expect("short ML-DSA-44 context");
+        self.attest_kind(MldsaJobKind::StreamReceipt, receipt_digest)
+    }
+
+    /// Sign the attestation `"DRGCHN/FSTMT/v1" || fraud_stmt_digest(stmt)` of one of the
+    /// operator's own fraud statements. `OPEN_ED448_FRAUD_SLASH` only accuses an operator of a
+    /// statement carrying this signature, so a statement's holder needs it next to the `Ed448`
+    /// signature to ever slash on it. Sign it only for a statement the `Ed448` key signed under
+    /// the same anti-equivocation discipline.
+    pub fn attest_fraud_statement(&self, stmt: &FraudStatement) -> PqAttestation {
+        self.attest_kind(MldsaJobKind::FraudStatement, &fraud_stmt_digest(sha256, &stmt.to_bytes()))
+    }
+
+    fn attest_kind(&self, kind: MldsaJobKind, digest: &[u8; 32]) -> PqAttestation {
+        let sig = ml_dsa_sign_deterministic(&self.sk, &kind.attest_message(digest), kind.ctx())
+            .expect("short ML-DSA-44 context");
         PqAttestation {
             pk: self.pk,
             signature: sig.try_into().expect("ML-DSA-44 signature is 2420 B"),
@@ -89,5 +99,23 @@ mod tests {
         assert!(att.verify(&[7; 32]));
         assert!(!att.verify(&[8; 32]));
         assert_eq!(att.pk_hash(sha256), key.pk_hash());
+
+        // A fraud-statement attestation verifies for its statement only, and the two kinds of
+        // attestation never verify as each other.
+        let stmt = FraudStatement {
+            kind: dregg_id::slash::FraudKind::CorruptStreamColumn,
+            epoch: 3,
+            session_id: [1; 32],
+            round_or_step: 9,
+            accused_operator: dregg_id::node::OperatorId([2; 32]),
+            payload_digest: [7; 32],
+        };
+        let d = fraud_stmt_digest(sha256, &stmt.to_bytes());
+        let fatt = key.attest_fraud_statement(&stmt);
+        assert!(fatt.verify_fraud_statement(&d));
+        assert!(!fatt.verify(&d));
+        assert!(!key.attest(&d).verify_fraud_statement(&d));
+        let other = FraudStatement { payload_digest: [8; 32], ..stmt };
+        assert!(!fatt.verify_fraud_statement(&fraud_stmt_digest(sha256, &other.to_bytes())));
     }
 }

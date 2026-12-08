@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Solana-L1-only strict Ed25519 point validation for host-side checks of keys that Solana's
 //! `Ed25519SigVerify` precompile will later verify (stream-receipt and query-authorization
-//! signers of a bond-direct dispute, anon-pool attesters). Off-chain protocol identities use `Ed448` (`dregg_id`); this module exists only
+//! signers of a bond-direct dispute). Off-chain protocol identities use `Ed448` (`dregg_id`); this module exists only
 //! because Solana L1 mandates Ed25519 for those keys. On-chain code uses `sol_curve_group_op`.
 
 const MASK51: u64 = (1u64 << 51) - 1;

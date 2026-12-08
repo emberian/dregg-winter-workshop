@@ -1,28 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `#![no_std]` `DRGPOOL2` anonymous `sol_blake3` Merkle pool (`D = 20`, `1,048,576` leaves), its
-//! two-tier root history, the `DRGPVLT3` pool vault with its `(k, M, max_per_vendor)`
-//! `VERIFIED_OPEN` attester roster, the `[b"poolnull", pool_id, nullifier]` single-use spend record, and `qsag`
-//! `PQVAULT2` `SPEND_ATOMIC_1TX` (`Ev80-1TX` / `Cat1-1TX`) pool-funding wire helpers.
+//! two-tier root history, the `DRGPVLT4` pool vault with its pinned zero-knowledge spend gate, the
+//! `[b"poolnull", pool_id, nullifier]` single-use spend record, and `qsag` `PQVAULT2`
+//! `SPEND_ATOMIC_1TX_POOL` (`Ev80-1TX` / `Cat1-1TX`) pool-funding wire helpers.
 //!
 //! **Root history.** A prover's proof names one pool root, which must still be known when the
 //! claim lands. A ring of recent roots alone lets anyone evict that root by depositing as many
-//! leaves as the ring holds while a browser proves (`2-5 s`). The pool keeps every root of the last
+//! leaves as the ring holds while the prover works. The pool keeps every root of the last
 //! [`RECENT_ROOTS_CAP`] deposits and, in a second ring, the root after every
 //! [`CHECKPOINT_INTERVAL`]-th deposit for [`CHECKPOINT_ROOTS_CAP`] checkpoints: a prover whose leaf
 //! is under a checkpoint names that root ([`AnonPoolState::checkpoint_root_covering`]), and evicting
-//! it takes `64 * 64 = 4,096` full-denomination deposits.
+//! it takes `64 * 64 = 4,096` full-denomination deposits. A spend proof is staged and cranked
+//! on-chain over many transactions, so the checkpoint root is the one to name.
 //!
-//! **Verified opens.** A `PoolDelegationBundle` (`~220 KiB`) cannot ride in a transaction, so
-//! its zero-knowledge verification happens off-chain. The vault pins `M <= 32` verifier
-//! attesters, each an enclave key tagged with its TEE vendor; an open must carry Ed25519
-//! signatures over `VERIFIED_OPEN_DOMAIN || claim` from `k <= 5` distinct pinned attesters with
-//! at most `max_per_vendor < k` from any one vendor, checked by Solana's `Ed25519SigVerify`
-//! precompile in the preceding instruction ([`check_verified_open_attestation`]). Keys of one
-//! vendor alone cannot forge an open, and the roster is refused unless a valid quorum survives
-//! any one vendor going dark ([`check_roster_vendor_liveness`]); `M - k` dead, slow or lying
-//! attesters stall nothing, since a client takes the first `k` valid diverse signatures.
+//! **Spend gate.** Nobody vouches for an open. The vault pins one verifier program and the digest
+//! of one spend verifying key ([`PoolSpendGate`]), both fixed at `INIT_ANON_POOL`. An open invokes
+//! that program's zero-rent finalize on a verified proof stage and reads back its `80 B`
+//! `PQVERF02` receipt; [`check_spend_receipt`] accepts it only if it comes from the pinned
+//! program, names the pinned key, and its statement is exactly this claim's public words
+//! ([`PoolOpenClaim::spend_statements_root`]): the pool root, the nullifier, and a digest binding
+//! the settlement program and every other claim field. The finalize closes the stage, so a
+//! receipt authorizes one open.
 //!
-//! All hash operations accept an injectable [`Blake3PairFn`] so Solana SBF programs call native
+//! **Tree kinds.** A pool account is one of two trees, told apart by its discriminator
+//! ([`PoolTree`]). `DRGPOOL4` is the 4-ary `TurboSHAKE256` tree of [`crate::pool_spend`]: the one
+//! the pool-spend circuit proves membership in, and the only kind the settlement program creates.
+//! `DRGPOOL2` is the binary `sol_blake3` tree of the `DRGDEL02` delegation statements; no spend
+//! circuit exists for it, so the program does not create one.
+//!
+//! The binary tree's hash operations accept an injectable [`Blake3PairFn`] so Solana SBF programs call native
 //! `sol_blake3::hashv(&[left, right])` directly while host and `#![no_std]` callers use the
 //! built-in bit-identical single-chunk root BLAKE3 compression [`blake3_compress_pair`], and
 //! empty-subtree roots are precomputed at compile time in [`ANON_POOL_ZERO_HASHES`].
@@ -37,6 +43,7 @@ use alloc::vec::Vec;
 #[cfg(not(target_os = "solana"))]
 use dsig_field::keccak::keccak256;
 
+use crate::pool_spend::{quad_node_hash, POOL_QUAD_DEPTH, POOL_QUAD_ZERO_HASHES};
 use crate::tab_escrow::PoolTabTerms;
 
 /// Two-input 64-byte BLAKE3 compression (`BLAKE3(left || right)`), matching Solana
@@ -45,8 +52,10 @@ pub type Blake3PairFn = fn(&[u8; 32], &[u8; 32]) -> [u8; 32];
 
 /// Account discriminator for [`AnonPoolState`] (`8` bytes).
 pub const POOL_DISC: [u8; 8] = *b"DRGPOOL2";
+/// Account discriminator for an [`AnonPoolState`] over the 4-ary `TurboSHAKE256` tree (`8` bytes).
+pub const POOL_QUAD_DISC: [u8; 8] = *b"DRGPOOL4";
 /// Account discriminator for [`PoolVaultState`] (`8` bytes).
-pub const POOL_VAULT_DISC: [u8; 8] = *b"DRGPVLT3";
+pub const POOL_VAULT_DISC: [u8; 8] = *b"DRGPVLT4";
 /// Account discriminator for [`PoolNullifierRecord`] (`8` bytes).
 pub const POOL_NULLIFIER_DISC: [u8; 8] = *b"DRGPNUL1";
 
@@ -61,7 +70,7 @@ pub const SEED_POOL_NULLIFIER: &[u8] = b"poolnull";
 /// `DEPOSIT_ANON_POOL_LEAF` funding mode: direct signer System Program lamport transfer.
 pub const DEPOSIT_MODE_DIRECT_SIGNER: u8 = 0;
 /// `DEPOSIT_ANON_POOL_LEAF` funding mode: atomic co-execution with immediately preceding
-/// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX` instruction in the same Solana transaction.
+/// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX_POOL` instruction in the same Solana transaction.
 pub const DEPOSIT_MODE_QSAG_ATOMIC_1TX: u8 = 1;
 
 /// `qsag` `PQVAULT2` account discriminator (`8` bytes).
@@ -82,63 +91,81 @@ pub const ANON_POOL_DEPTH: usize = 20;
 pub const ANON_POOL_FAST_DEPTH: usize = 10;
 /// Fast-ring capacity: the roots after each of the last `223` deposits and the one before them.
 pub const RECENT_ROOTS_CAP: usize = 224;
+/// Fast-ring capacity of a 4-ary pool: its frontier holds three siblings per level, and the
+/// account keeps the binary pool's length.
+pub const QUAD_RECENT_ROOTS_CAP: usize = 214;
 /// Checkpoint-ring capacity: the roots after the last `64` deposits whose count is a multiple of
 /// [`CHECKPOINT_INTERVAL`].
 pub const CHECKPOINT_ROOTS_CAP: usize = 64;
 /// Deposits between checkpoint roots.
 pub const CHECKPOINT_INTERVAL: u32 = 64;
-/// Maximum attesters `M` a pool vault pins (`(pubkey, vendor)` entries, `33 B` each).
-pub const POOL_ATTESTERS_MAX: usize = 32;
-/// Maximum open threshold `k`: the largest signature count whose attested open still fits the
-/// `1,232 B` packet. The precompile costs `2 + 110 * k` bytes; as a v0 transaction with the
-/// pool's static accounts in an address lookup table the attested open is `648 + 110 * k` B
-/// (`k >= 2`), so `k = 5` is `1,198 B` and `k = 6` would be `1,308 B`. As a legacy transaction
-/// only `k <= POOL_ATTEST_K_MAX_LEGACY_TX = 3` fits.
-pub const POOL_ATTEST_K_MAX: usize = 5;
-/// Largest `k` whose attested open fits the `1,232 B` packet as a legacy transaction (no lookup
-/// table): `829 + 110 * k` B (`k >= 2`), so `k = 3` is `1,159 B` and `k = 4` would be `1,269 B`.
-pub const POOL_ATTEST_K_MAX_LEGACY_TX: usize = 3;
-/// Packed bytes of one roster entry: `pubkey (32) || vendor (1)`.
-pub const POOL_ATTESTER_ENTRY_BYTES: usize = 33;
-/// Domain prefix of the message each attester signs: `VERIFIED_OPEN_DOMAIN || claim.to_bytes()`.
-pub const VERIFIED_OPEN_DOMAIN: &[u8; 25] = b"DRGPOOL2/VERIFIED_OPEN/v1";
 /// Canonical [`PoolOpenClaim::to_bytes`] length (`201 B`).
 pub const POOL_OPEN_CLAIM_BYTES: usize = 32 + 1 + 32 + 32 + 32 + 32 + 32 + 8;
-/// Signed message length (`226 B`).
-pub const VERIFIED_OPEN_MESSAGE_BYTES: usize = VERIFIED_OPEN_DOMAIN.len() + POOL_OPEN_CLAIM_BYTES;
-/// Offset of the signed message inside the `OPEN_ANON_POOL_TAB` instruction data (after the
-/// opcode), where the attestation's offsets point.
-pub const VERIFIED_OPEN_MESSAGE_OFFSET: u16 = 1;
-/// Bytes of one `Ed25519SignatureOffsets` entry.
-const ED25519_OFFSETS_BYTES: usize = 14;
-/// Bytes of the precompile header (`num_signatures`, padding).
-const ED25519_HEADER_BYTES: usize = 2;
-/// Bytes one attester adds to the precompile: offsets entry, pubkey, signature.
-pub const VERIFIED_OPEN_BYTES_PER_SIGNER: usize = ED25519_OFFSETS_BYTES + 32 + 64;
-/// Exact `VERIFIED_OPEN` precompile instruction data for `k` signers: header, `k` offsets
-/// entries, and `k` `(pubkey, signature)` pairs; the message is read from the open instruction
-/// itself (`2 + 110 * k` B).
-pub const fn verified_open_attestation_len(k: usize) -> usize {
-    ED25519_HEADER_BYTES + k * VERIFIED_OPEN_BYTES_PER_SIGNER
-}
-/// `instruction_index` meaning "the precompile instruction itself".
-const ED25519_THIS_IX: u16 = u16::MAX;
 
-/// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX` instruction opcode.
-pub const QSAG_OP_SPEND_ATOMIC_1TX: u8 = 1;
-/// `qsag` `Ev80-1TX` vault profile ID (`n = 20`, `868 B` signature, `877 B` ix data).
+/// Domain prefix of [`PoolOpenClaim::spend_binding`].
+pub const POOL_SPEND_BINDING_DOMAIN: &[u8; 20] = b"DRGPOOL2/ZK_SPEND/v1";
+/// Public words of the pool-spend statement: words `0..4` the pool root, `4..8` the nullifier,
+/// `8..12` the [`PoolOpenClaim::spend_binding`], each 32-byte value as four little-endian `u64`s.
+/// The pinned spend circuit keeps these as its first twelve input words.
+pub const POOL_SPEND_PUB_WORDS: usize = 12;
+/// Canonical public-I/O block of the statement: `count_le16 || (word_index_le16 || value_le64) * 12`.
+pub const POOL_SPEND_PUB_IO_BYTES: usize = 2 + 10 * POOL_SPEND_PUB_WORDS;
+
+/// Magic of the verifier's `80 B` verified-proof receipt (`dsig_solana_sbf::wire::RECEIPT_MAGIC`).
+pub const ZK_RECEIPT_MAGIC: [u8; 8] = *b"PQVERF02";
+/// Receipt layout (`dsig_solana_sbf::wire`):
+/// `magic(8) || vk_digest(32) || statements_root(32) || batch_count_le16 || tier(1) || reserved(1) || proof_len_le32`.
+pub const ZK_RECEIPT_BYTES: usize = 80;
+/// The verifier's only security tier (`dsig_solana_sbf::pcs::TIER_EVERYDAY80`).
+pub const ZK_RECEIPT_TIER: u8 = 1;
+/// The verifier's zero-rent finalize opcode (`dsig_solana_sbf::wire::OP_FINALIZE_EPHEMERAL_CLOSE`):
+/// accounts `[writer (signer, w), stage (w)]`, empty body; closes the verified stage to `writer`
+/// and returns the receipt.
+pub const ZK_OP_FINALIZE_EPHEMERAL_CLOSE: u8 = 7;
+
+/// The verifier program's remaining interface a spender drives to stage and verify a proof:
+/// PDA seeds, opcodes, the largest upload chunk, and the account offsets a client reads.
+pub const ZK_VK_SEED: &[u8] = b"pq-wprg-vk";
+pub const ZK_STAGE_SEED: &[u8] = b"pq-zk-stage";
+pub const ZK_OP_INIT_VK: u8 = 0;
+pub const ZK_OP_WRITE_VK: u8 = 1;
+pub const ZK_OP_FREEZE_VK: u8 = 2;
+pub const ZK_OP_INIT_STAGE: u8 = 3;
+pub const ZK_OP_WRITE_STAGE: u8 = 4;
+pub const ZK_OP_FREEZE_STAGE: u8 = 5;
+pub const ZK_OP_VERIFY_CRANK: u8 = 6;
+pub const ZK_OP_CLOSE_STAGE: u8 = 8;
+/// Largest payload of one `ZK_OP_WRITE_VK` / `ZK_OP_WRITE_STAGE`.
+pub const ZK_MAX_CHUNK: usize = 920;
+/// Verifying-key account: digest and phase offsets.
+pub const ZK_VK_DIGEST_OFF: usize = 40;
+pub const ZK_VK_PHASE_OFF: usize = 72;
+/// Proof-stage account: phase offset, and the offset of the proof bytes.
+pub const ZK_STAGE_PHASE_OFF: usize = 137;
+pub const ZK_STAGE_PAYLOAD_OFF: usize = 31_272;
+/// Phase of a frozen verifying key (and of a frozen, not yet verified, stage).
+pub const ZK_PHASE_FROZEN: u8 = 1;
+/// Phase of a stage whose proof verified.
+pub const ZK_PHASE_VERIFIED: u8 = 3;
+
+/// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX_POOL` instruction opcode: an atomic spend whose signed
+/// digest ([`qsag_pool_spend_digest_1tx`]) also covers the `(pool_id, id_leaf)` it carries.
+pub const QSAG_OP_SPEND_ATOMIC_1TX_POOL: u8 = 6;
+/// `qsag` `Ev80-1TX` vault profile ID (`n = 20`, `868 B` signature, `941 B` pool-spend ix data).
 pub const QSAG_PROFILE_EV80_1TX: u8 = 1;
-/// `qsag` `Cat1-1TX` vault profile ID (`n = 16`, `696 B` signature, `705 B` ix data).
+/// `qsag` `Cat1-1TX` vault profile ID (`n = 16`, `696 B` signature, `769 B` pool-spend ix data).
 pub const QSAG_PROFILE_CAT1_1TX: u8 = 4;
 pub const QSAG_EV80_N: usize = 20;
 pub const QSAG_CAT1_N: usize = 16;
 pub const QSAG_EV80_SIG_BYTES: usize = 868;
 pub const QSAG_CAT1_SIG_BYTES: usize = 696;
 pub const QSAG_MAX_LEAVES: usize = 1 << 10;
-/// Exact `SPEND_ATOMIC_1TX` instruction length for `Ev80-1TX`: `1 (op) + 8 (amount) + 868 (sig)`.
-pub const QSAG_EV80_SPEND_IX_BYTES: usize = 1 + 8 + QSAG_EV80_SIG_BYTES;
-/// Exact `SPEND_ATOMIC_1TX` instruction length for `Cat1-1TX`: `1 (op) + 8 (amount) + 696 (sig)`.
-pub const QSAG_CAT1_SPEND_IX_BYTES: usize = 1 + 8 + QSAG_CAT1_SIG_BYTES;
+/// Exact `SPEND_ATOMIC_1TX_POOL` instruction length for `Ev80-1TX`:
+/// `1 (op) + 64 (pool_id, id_leaf) + 8 (amount) + 868 (sig)`.
+pub const QSAG_EV80_SPEND_IX_BYTES: usize = 1 + 64 + 8 + QSAG_EV80_SIG_BYTES;
+/// Exact `SPEND_ATOMIC_1TX_POOL` instruction length for `Cat1-1TX`:
+/// `1 (op) + 64 (pool_id, id_leaf) + 8 (amount) + 696 (sig)`.
+pub const QSAG_CAT1_SPEND_IX_BYTES: usize = 1 + 64 + 8 + QSAG_CAT1_SIG_BYTES;
 
 const QSAG_DOMAIN_TAG: &[u8; 18] = b"QSAG.SOL.DOMAIN.v2";
 const QSAG_POOL_SPEND1_TAG: &[u8; 23] = b"QSAG.SOL.POOL.SPEND1.v2";
@@ -387,6 +414,8 @@ pub enum AnonPoolError {
     InvalidDepth,
     DepthMismatch,
     InvalidDenomination,
+    /// Exactly one of `qsag_vault` and `qsag_program` is zero.
+    UnpinnedQsagProgram,
     InvalidSpendTicketNonce,
     ZeroLeaf,
     PoolFull,
@@ -397,31 +426,22 @@ pub enum AnonPoolError {
     ZeroChannelPda,
     DenominationMismatch,
     AlreadyInitialized,
-    /// A roster entry has a zero, repeated or non-strict key or a zero vendor; the roster is
-    /// already complete; or, once complete, losing any one vendor leaves no valid quorum.
-    InvalidAttesters,
-    /// The `(k, M, max_per_vendor)` quorum policy is out of range: `1 <= k <= 5`,
-    /// `k <= M <= 32`, and `1 <= max_per_vendor < k` (`max_per_vendor = 1` when `k = 1`).
-    InvalidQuorumPolicy,
-    /// The vault's roster has fewer than `M` entries yet: no deposit or open until it is complete.
-    RosterIncomplete,
-    /// The attestation instruction is not the `Ed25519SigVerify` precompile.
-    AttestationNotPrecompile,
-    /// The precompile data is not the canonical `k`-signature `VERIFIED_OPEN` layout, or a
-    /// signature is non-canonical.
-    MalformedAttestation,
-    /// The signed message is not `VERIFIED_OPEN_DOMAIN || claim` inside the open instruction.
-    AttestationMessageMismatch,
-    /// A signer is not a pinned attester, or one attester signs twice.
-    AttestationSigner,
-    /// More than `max_per_vendor` of the `k` signers share one vendor.
-    AttestationVendorCap,
+    /// The operation is for the other tree kind than this pool's.
+    TreeKindMismatch,
+    /// The vault's verifier program or spend verifying-key digest is zero.
+    InvalidSpendGate,
+    /// No receipt, or one that is not a well-formed `PQVERF02` receipt set by the pinned verifier
+    /// program.
+    SpendReceiptMissing,
+    /// The receipt is for a verifying key other than the vault's pinned spend key.
+    SpendReceiptVkMismatch,
+    /// The receipt's statement is not exactly this claim's single pool-spend statement.
+    SpendReceiptStatementMismatch,
 }
 
 /// Public claim checked when opening an unlinkable payment channel (a `DRGTAB01` `PayWord`
-/// escrow) from `DRGPOOL2` via a verified `DRGDEL02` anonymous-pool proof and `qsag`
-/// `SPEND_ATOMIC_1TX` pool funding. `channel_pda` is the escrow address; the delegation proof
-/// binds it as an opaque 32-byte identifier.
+/// escrow) from `DRGPOOL2`. `channel_pda` is the escrow address. The spend proof's statement is
+/// `pool_root`, `nullifier` and [`Self::spend_binding`], which covers every field here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolOpenClaim {
     pub pool_id: [u8; 32],
@@ -469,363 +489,101 @@ impl PoolOpenClaim {
         }
     }
 
-    /// The message every attester signs after verifying the claim's `PoolDelegationBundle`:
-    /// `VERIFIED_OPEN_DOMAIN || self.to_bytes()` (`226 B`).
-    pub fn verified_open_message(&self) -> [u8; VERIFIED_OPEN_MESSAGE_BYTES] {
-        let mut out = [0u8; VERIFIED_OPEN_MESSAGE_BYTES];
-        out[..VERIFIED_OPEN_DOMAIN.len()].copy_from_slice(VERIFIED_OPEN_DOMAIN);
-        self.write_bytes(&mut out[VERIFIED_OPEN_DOMAIN.len()..]);
+    /// `keccak256(POOL_SPEND_BINDING_DOMAIN || program_id || self.to_bytes())`: binds a spend
+    /// proof to the settlement program and to every field of this claim, so a proof for one
+    /// escrow, pool, amount or program authorizes no other.
+    pub fn spend_binding(&self, program_id: &[u8; 32]) -> [u8; 32] {
+        let mut buf = [0u8; 20 + 32 + POOL_OPEN_CLAIM_BYTES];
+        buf[..20].copy_from_slice(POOL_SPEND_BINDING_DOMAIN);
+        buf[20..52].copy_from_slice(program_id);
+        self.write_bytes(&mut buf[52..]);
+        keccak256_hash(&buf)
+    }
+
+    /// The statement's [`POOL_SPEND_PUB_WORDS`] public words.
+    pub fn spend_public_words(&self, program_id: &[u8; 32]) -> [u64; POOL_SPEND_PUB_WORDS] {
+        let binding = self.spend_binding(program_id);
+        let mut out = [0u64; POOL_SPEND_PUB_WORDS];
+        for (k, src) in [&self.pool_root, &self.nullifier, &binding].into_iter().enumerate() {
+            for i in 0..4 {
+                out[4 * k + i] = u64::from_le_bytes(src[8 * i..8 * i + 8].try_into().expect("8"));
+            }
+        }
         out
     }
-}
 
-/// One verifier attester a pool trusts to check `PoolDelegationBundle`s off-chain: an Ed25519 key
-/// held in an enclave, tagged with its TEE vendor (`vendor != 0`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PoolAttester {
-    pub key: [u8; 32],
-    pub vendor: u8,
-}
-
-impl PoolAttester {
-    /// Packed `pubkey || vendor` (`33 B`).
-    pub fn write(&self, dst: &mut [u8]) {
-        dst[..32].copy_from_slice(&self.key);
-        dst[32] = self.vendor;
-    }
-
-    /// Inverse of [`Self::write`] over the first `33 B` of `src`.
-    pub fn read(src: &[u8]) -> Self {
-        Self {
-            key: src[..32].try_into().expect("32"),
-            vendor: src[32],
+    /// The verifier's canonical public-I/O block for [`Self::spend_public_words`].
+    pub fn spend_public_io(&self, program_id: &[u8; 32]) -> [u8; POOL_SPEND_PUB_IO_BYTES] {
+        let words = self.spend_public_words(program_id);
+        let mut out = [0u8; POOL_SPEND_PUB_IO_BYTES];
+        out[..2].copy_from_slice(&(POOL_SPEND_PUB_WORDS as u16).to_le_bytes());
+        for (i, w) in words.iter().enumerate() {
+            let at = 2 + 10 * i;
+            out[at..at + 2].copy_from_slice(&(i as u16).to_le_bytes());
+            out[at + 2..at + 10].copy_from_slice(&w.to_le_bytes());
         }
+        out
+    }
+
+    /// The verifier's statements root of the single-statement batch holding this claim:
+    /// `keccak256(1_le16 || keccak256(self.spend_public_io()))`.
+    pub fn spend_statements_root(&self, program_id: &[u8; 32]) -> [u8; 32] {
+        let mut buf = [0u8; 2 + 32];
+        buf[..2].copy_from_slice(&1u16.to_le_bytes());
+        buf[2..].copy_from_slice(&keccak256_hash(&self.spend_public_io(program_id)));
+        keccak256_hash(&buf)
     }
 }
 
-/// A pool's `(k, M, max_per_vendor)` open quorum: an open needs `k` distinct attesters of the `M`
-/// pinned, with at most `max_per_vendor` of the `k` from any one vendor. `max_per_vendor < k`
-/// (for `k > 1`) means every open spans at least two vendors, so no single vendor's silicon can
-/// forge one; [`check_roster_vendor_liveness`] means no single vendor's outage can freeze opens.
+/// The zero-knowledge spend gate a pool vault pins at `INIT_ANON_POOL`, immutable afterwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PoolQuorumPolicy {
-    pub threshold_k: u8,
-    pub num_attesters: u8,
-    pub max_per_vendor: u8,
+pub struct PoolSpendGate {
+    /// The proof verifier program whose receipts the pool accepts.
+    pub verifier_program: [u8; 32],
+    /// The verifier's digest of the frozen pool-spend verifying key.
+    pub spend_vk_digest: [u8; 32],
 }
 
-impl PoolQuorumPolicy {
-    /// `1 <= k <= POOL_ATTEST_K_MAX`, `k + 1 <= M <= POOL_ATTESTERS_MAX` (an `M == k` pool can
-    /// never satisfy vendor-outage liveness because losing any vendor leaves `< k` signers), and
-    /// `1 <= max_per_vendor < k` (`max_per_vendor = 1` when `k = 1`).
-    pub const fn validate(&self) -> Result<(), AnonPoolError> {
-        let k = self.threshold_k as usize;
-        let m = self.num_attesters as usize;
-        let cap_ok = if k == 1 {
-            self.max_per_vendor == 1
-        } else {
-            self.max_per_vendor >= 1 && self.max_per_vendor < self.threshold_k
-        };
-        if k == 0 || k > POOL_ATTEST_K_MAX || m <= k || m > POOL_ATTESTERS_MAX || !cap_ok {
-            return Err(AnonPoolError::InvalidQuorumPolicy);
+impl PoolSpendGate {
+    /// Both fields non-zero.
+    pub fn validate(&self) -> Result<(), AnonPoolError> {
+        if is_zero_32(&self.verifier_program) || is_zero_32(&self.spend_vk_digest) {
+            return Err(AnonPoolError::InvalidSpendGate);
         }
         Ok(())
     }
 }
 
-/// With `vendor_at(i)` for `i < M`: every vendor contributes at most `max_per_vendor` signers to
-/// an open, and after removing the largest such contribution (one vendor entirely dark, revoked
-/// or censoring) at least `k` usable signers remain. `O(M^2)` byte compares, no stack tables.
-pub fn check_roster_vendor_liveness(
-    policy: &PoolQuorumPolicy,
-    vendor_at: impl Fn(usize) -> u8,
+/// Accept the return data an open read back after invoking the verifier's finalize:
+/// `returning_program` set it, and `receipt` is its bytes.
+///
+/// It must be a well-formed receipt from `gate.verifier_program`, for `gate.spend_vk_digest`,
+/// over one statement at the verifier's tier whose statements root is
+/// `claim.spend_statements_root(program_id)`.
+pub fn check_spend_receipt(
+    gate: &PoolSpendGate,
+    claim: &PoolOpenClaim,
+    program_id: &[u8; 32],
+    returning_program: &[u8; 32],
+    receipt: &[u8],
 ) -> Result<(), AnonPoolError> {
-    let m = usize::from(policy.num_attesters);
-    let (mut total, mut worst) = (0usize, 0usize);
-    for i in 0..m {
-        let v = vendor_at(i);
-        if (0..i).any(|j| vendor_at(j) == v) {
-            continue;
-        }
-        let count = (i..m).filter(|&j| vendor_at(j) == v).count();
-        let cap = count.min(usize::from(policy.max_per_vendor));
-        total += cap;
-        worst = worst.max(cap);
+    if !ct_eq_32(returning_program, &gate.verifier_program)
+        || receipt.len() != ZK_RECEIPT_BYTES
+        || receipt[..8] != ZK_RECEIPT_MAGIC
+        || receipt[75] != 0
+    {
+        return Err(AnonPoolError::SpendReceiptMissing);
     }
-    if total - worst < usize::from(policy.threshold_k) {
-        return Err(AnonPoolError::InvalidAttesters);
+    if !ct_eq_32(arr32(receipt, 8), &gate.spend_vk_digest) {
+        return Err(AnonPoolError::SpendReceiptVkMismatch);
+    }
+    if receipt[72..74] != 1u16.to_le_bytes()
+        || receipt[74] != ZK_RECEIPT_TIER
+        || !ct_eq_32(arr32(receipt, 40), &claim.spend_statements_root(program_id))
+    {
+        return Err(AnonPoolError::SpendReceiptStatementMismatch);
     }
     Ok(())
-}
-
-/// Full roster check for host callers and tests: the policy is valid, `entries.len() == M`, every
-/// key is non-zero, pairwise distinct and accepted by `check_point`, every vendor is non-zero, and
-/// [`check_roster_vendor_liveness`] holds.
-pub fn validate_pool_roster(
-    policy: &PoolQuorumPolicy,
-    entries: &[PoolAttester],
-    check_point: fn(&[u8; 32]) -> bool,
-) -> Result<(), AnonPoolError> {
-    policy.validate()?;
-    if entries.len() != usize::from(policy.num_attesters) {
-        return Err(AnonPoolError::InvalidAttesters);
-    }
-    for (i, e) in entries.iter().enumerate() {
-        if is_zero_32(&e.key) || e.vendor == 0 || !check_point(&e.key) {
-            return Err(AnonPoolError::InvalidAttesters);
-        }
-        if entries[..i].iter().any(|p| p.key == e.key) {
-            return Err(AnonPoolError::InvalidAttesters);
-        }
-    }
-    check_roster_vendor_liveness(policy, |i| entries[i].vendor)
-}
-
-/// The instructions an open needs to prove its claim was attested: the `Ed25519SigVerify`
-/// precompile instruction (as loaded from the instructions sysvar) and the open instruction itself,
-/// which carries the signed message at [`VERIFIED_OPEN_MESSAGE_OFFSET`].
-#[derive(Clone, Copy, Debug)]
-pub struct OpenAttestation<'a> {
-    pub ed25519_program_id: &'a [u8; 32],
-    pub ed25519_ix_data: &'a [u8],
-    pub open_ix_index: u16,
-    pub open_ix_data: &'a [u8],
-}
-
-/// Encode into `out` the `VERIFIED_OPEN` precompile instruction data for `signers.len()` attester
-/// signatures `(pubkey, signature)` over the message of the open instruction at transaction index
-/// `open_ix_index`; returns the length written ([`verified_open_attestation_len`]).
-pub fn encode_verified_open_attestation_into(
-    signers: &[([u8; 32], [u8; 64])],
-    open_ix_index: u16,
-    out: &mut [u8],
-) -> Result<usize, AnonPoolError> {
-    let k = signers.len();
-    let len = verified_open_attestation_len(k);
-    if k == 0 || k > POOL_ATTEST_K_MAX || out.len() < len {
-        return Err(AnonPoolError::MalformedAttestation);
-    }
-    out[0] = k as u8;
-    out[1] = 0;
-    let data0 = ED25519_HEADER_BYTES + k * ED25519_OFFSETS_BYTES;
-    for (i, (pk, sig)) in signers.iter().enumerate() {
-        let pk_at = data0 + i * 96;
-        let fields = [
-            (pk_at + 32) as u16,
-            ED25519_THIS_IX,
-            pk_at as u16,
-            ED25519_THIS_IX,
-            VERIFIED_OPEN_MESSAGE_OFFSET,
-            VERIFIED_OPEN_MESSAGE_BYTES as u16,
-            open_ix_index,
-        ];
-        let at = ED25519_HEADER_BYTES + i * ED25519_OFFSETS_BYTES;
-        for (f_i, f) in fields.iter().enumerate() {
-            out[at + 2 * f_i..at + 2 * f_i + 2].copy_from_slice(&f.to_le_bytes());
-        }
-        out[pk_at..pk_at + 32].copy_from_slice(pk);
-        out[pk_at + 32..pk_at + 96].copy_from_slice(sig);
-    }
-    Ok(len)
-}
-
-/// Heap-allocating [`encode_verified_open_attestation_into`].
-#[cfg(feature = "alloc")]
-pub fn encode_verified_open_attestation(
-    signers: &[([u8; 32], [u8; 64])],
-    open_ix_index: u16,
-) -> Result<Vec<u8>, AnonPoolError> {
-    let mut out = alloc::vec![0u8; verified_open_attestation_len(signers.len())];
-    encode_verified_open_attestation_into(signers, open_ix_index, &mut out)?;
-    Ok(out)
-}
-
-/// Check that `att` proves the vault's `(k, M, max_per_vendor)` quorum signed `claim`: the
-/// attestation instruction is the `Ed25519SigVerify` precompile (whose signatures the runtime
-/// verified before the open ran, at no program compute) carrying exactly `k` signatures in the
-/// canonical layout of [`encode_verified_open_attestation_into`], each with a canonical scalar and
-/// a nonce point accepted by `check_point`, each over exactly `claim.verified_open_message()`
-/// inside the open instruction, from `k` distinct pinned attesters of which at most
-/// `max_per_vendor` share a vendor. Returns the signers' roster slots as a bitmask.
-pub fn check_verified_open_attestation<D: AsRef<[u8]>>(
-    vault: &PoolVaultState<D>,
-    claim: &PoolOpenClaim,
-    att: &OpenAttestation<'_>,
-    check_point: fn(&[u8; 32]) -> bool,
-) -> Result<u32, AnonPoolError> {
-    if !vault.is_roster_complete() {
-        return Err(AnonPoolError::RosterIncomplete);
-    }
-    if att.ed25519_program_id != &crate::protocol::ED25519_PROGRAM_ID {
-        return Err(AnonPoolError::AttestationNotPrecompile);
-    }
-    let k = usize::from(vault.threshold_k());
-    let cap = usize::from(vault.max_per_vendor());
-    let d = att.ed25519_ix_data;
-    if d.len() != verified_open_attestation_len(k) || usize::from(d[0]) != k || d[1] != 0 {
-        return Err(AnonPoolError::MalformedAttestation);
-    }
-    let msg_at = usize::from(VERIFIED_OPEN_MESSAGE_OFFSET);
-    if att.open_ix_data.get(msg_at..msg_at + VERIFIED_OPEN_MESSAGE_BYTES)
-        != Some(&claim.verified_open_message()[..])
-    {
-        return Err(AnonPoolError::AttestationMessageMismatch);
-    }
-    let data0 = ED25519_HEADER_BYTES + k * ED25519_OFFSETS_BYTES;
-    let mut slots = 0u32;
-    let mut vendors = [0u8; POOL_ATTEST_K_MAX];
-    for i in 0..k {
-        let at = ED25519_HEADER_BYTES + i * ED25519_OFFSETS_BYTES;
-        let field = |f: usize| u16::from_le_bytes([d[at + 2 * f], d[at + 2 * f + 1]]);
-        let pk_at = data0 + i * 96;
-        if field(0) != (pk_at + 32) as u16
-            || field(1) != ED25519_THIS_IX
-            || field(2) != pk_at as u16
-            || field(3) != ED25519_THIS_IX
-        {
-            return Err(AnonPoolError::MalformedAttestation);
-        }
-        if field(4) != VERIFIED_OPEN_MESSAGE_OFFSET
-            || usize::from(field(5)) != VERIFIED_OPEN_MESSAGE_BYTES
-            || field(6) != att.open_ix_index
-        {
-            return Err(AnonPoolError::AttestationMessageMismatch);
-        }
-        let sig = &d[pk_at + 32..pk_at + 96];
-        if !crate::protocol::scalar_is_canonical(sig[32..].try_into().expect("32"))
-            || !check_point(sig[..32].try_into().expect("32"))
-        {
-            return Err(AnonPoolError::MalformedAttestation);
-        }
-        let slot = vault
-            .slot_of(arr32(d, pk_at))
-            .ok_or(AnonPoolError::AttestationSigner)?;
-        if slots & (1u32 << slot) != 0 {
-            return Err(AnonPoolError::AttestationSigner);
-        }
-        slots |= 1u32 << slot;
-        let vendor = vault.attester(slot).vendor;
-        if vendors[..i].iter().filter(|&&v| v == vendor).count() >= cap {
-            return Err(AnonPoolError::AttestationVendorCap);
-        }
-        vendors[i] = vendor;
-    }
-    Ok(slots)
-}
-
-/// Why [`OpenQuorumBuilder::offer`] turned a signature away.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuorumReject {
-    /// The key is not pinned in the vault's roster (a rogue or misconfigured peer).
-    NotPinned,
-    /// The key's signature is already held (a replay or echo of another response).
-    Duplicate,
-    /// The signature does not verify over this claim's `VERIFIED_OPEN` message, or is not in the
-    /// strict form the open's on-chain check accepts (a lying or corrupted peer).
-    BadSignature,
-    /// The key's vendor already supplies `max_per_vendor` signers; the signature is honest but
-    /// cannot join this quorum.
-    VendorCapFull,
-    /// `k` signatures are already held.
-    Complete,
-}
-
-impl QuorumReject {
-    /// The response is evidence against the peer that sent it (not merely surplus).
-    pub const fn blames_peer(&self) -> bool {
-        matches!(self, Self::NotPinned | Self::Duplicate | Self::BadSignature)
-    }
-}
-
-/// Assembles the `k` attester signatures of one open as responses arrive, in any order: every
-/// offer is checked on arrival exactly as the open's on-chain check and the `Ed25519SigVerify`
-/// precompile will check it (pinned key, distinct signer, `max_per_vendor` cap, strict signature
-/// over this claim's message), so one bad signature can never reach the transaction and fail it
-/// for everyone. Accepting greedily is optimal: the per-vendor cap is a partition matroid, so the
-/// first `k` acceptable signatures complete a quorum whenever any `k` among the offers can.
-pub struct OpenQuorumBuilder<'v, D> {
-    vault: &'v PoolVaultState<D>,
-    message: [u8; VERIFIED_OPEN_MESSAGE_BYTES],
-    signers: [([u8; 32], [u8; 64]); POOL_ATTEST_K_MAX],
-    vendors: [u8; POOL_ATTEST_K_MAX],
-    slots: u32,
-    len: usize,
-}
-
-impl<'v, D: AsRef<[u8]>> OpenQuorumBuilder<'v, D> {
-    /// Start a quorum for `claim` under `vault`'s policy; refuses an incomplete roster.
-    pub fn new(vault: &'v PoolVaultState<D>, claim: &PoolOpenClaim) -> Result<Self, AnonPoolError> {
-        if !vault.is_roster_complete() {
-            return Err(AnonPoolError::RosterIncomplete);
-        }
-        Ok(Self {
-            vault,
-            message: claim.verified_open_message(),
-            signers: [([0; 32], [0; 64]); POOL_ATTEST_K_MAX],
-            vendors: [0; POOL_ATTEST_K_MAX],
-            slots: 0,
-            len: 0,
-        })
-    }
-
-    /// The message every attester signs for this claim.
-    pub fn message(&self) -> &[u8; VERIFIED_OPEN_MESSAGE_BYTES] {
-        &self.message
-    }
-
-    /// Offer one `(pubkey, signature)`. `verify(pubkey, message, signature)` must be strict
-    /// Ed25519 verification (`verify_strict`); `check_point` is the strict point check the open
-    /// applies to the signature's nonce point. Returns the signer's roster slot when accepted.
-    pub fn offer(
-        &mut self,
-        pubkey: &[u8; 32],
-        signature: &[u8; 64],
-        verify: impl Fn(&[u8; 32], &[u8], &[u8; 64]) -> bool,
-        check_point: fn(&[u8; 32]) -> bool,
-    ) -> Result<usize, QuorumReject> {
-        let k = usize::from(self.vault.threshold_k());
-        if self.len == k {
-            return Err(QuorumReject::Complete);
-        }
-        let slot = self.vault.slot_of(pubkey).ok_or(QuorumReject::NotPinned)?;
-        if self.slots & (1u32 << slot) != 0 {
-            return Err(QuorumReject::Duplicate);
-        }
-        if !crate::protocol::scalar_is_canonical(signature[32..].try_into().expect("32"))
-            || !check_point(signature[..32].try_into().expect("32"))
-            || !verify(pubkey, &self.message, signature)
-        {
-            return Err(QuorumReject::BadSignature);
-        }
-        let vendor = self.vault.attester(slot).vendor;
-        let same = self.vendors[..self.len]
-            .iter()
-            .filter(|&&v| v == vendor)
-            .count();
-        if same >= usize::from(self.vault.max_per_vendor()) {
-            return Err(QuorumReject::VendorCapFull);
-        }
-        self.signers[self.len] = (*pubkey, *signature);
-        self.vendors[self.len] = vendor;
-        self.slots |= 1u32 << slot;
-        self.len += 1;
-        Ok(slot)
-    }
-
-    /// `k` signatures are held.
-    pub fn is_complete(&self) -> bool {
-        self.len == usize::from(self.vault.threshold_k())
-    }
-
-    /// Accepted signatures in arrival order.
-    pub fn signers(&self) -> &[([u8; 32], [u8; 64])] {
-        &self.signers[..self.len]
-    }
-
-    /// Accepted roster slots as a bitmask.
-    pub fn slots(&self) -> u32 {
-        self.slots
-    }
 }
 
 /// Byte offsets of the packed `DRGPOOL2` account ([`AnonPoolState`]).
@@ -836,15 +594,86 @@ pub mod pool_off {
     pub const PAYMENT_MINT: usize = 40; // 32
     pub const DENOMINATION: usize = 72; // 8
     pub const QSAG_VAULT: usize = 80; // 32
-    pub const DEPTH: usize = 112; // 1
-    pub const BUMP: usize = 113; // 1
-    pub const NEXT_LEAF_INDEX: usize = 114; // 4
-    pub const FRONTIER: usize = 118; // ANON_POOL_DEPTH * 32
+    pub const QSAG_PROGRAM: usize = 112; // 32
+    pub const DEPTH: usize = 144; // 1
+    pub const BUMP: usize = 145; // 1
+    pub const NEXT_LEAF_INDEX: usize = 146; // 4
+    pub const FRONTIER: usize = 150; // ANON_POOL_DEPTH * 32
     pub const RECENT_ROOTS: usize = FRONTIER + super::ANON_POOL_DEPTH * 32; // RECENT_ROOTS_CAP * 32
     pub const CHECKPOINT_ROOTS: usize = RECENT_ROOTS + super::RECENT_ROOTS_CAP * 32; // CHECKPOINT_ROOTS_CAP * 32
+    /// A 4-ary pool's frontier is `POOL_QUAD_DEPTH * 3 * 32` bytes at `FRONTIER`; its fast ring
+    /// starts here and ends at `CHECKPOINT_ROOTS`.
+    pub const QUAD_RECENT_ROOTS: usize = FRONTIER + super::POOL_QUAD_DEPTH * 96;
 }
 
-/// Exact packed `DRGPOOL2` account size (`9,974 B`, under the `10,240 B` one `create_account` CPI
+const _: () = {
+    assert!(pool_off::QUAD_RECENT_ROOTS + QUAD_RECENT_ROOTS_CAP * 32 == pool_off::CHECKPOINT_ROOTS);
+};
+
+/// The Merkle tree a pool account holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolTree {
+    /// Binary `sol_blake3` tree, depth `1..=ANON_POOL_DEPTH` (`DRGPOOL2`).
+    Blake3Binary,
+    /// 4-ary `TurboSHAKE256` tree, `1..=POOL_QUAD_DEPTH` levels (`DRGPOOL4`).
+    TurboShakeQuad,
+}
+
+impl PoolTree {
+    #[inline]
+    const fn disc(self) -> [u8; 8] {
+        match self {
+            Self::Blake3Binary => POOL_DISC,
+            Self::TurboShakeQuad => POOL_QUAD_DISC,
+        }
+    }
+
+    /// Largest `depth` of this kind.
+    #[inline]
+    pub const fn max_depth(self) -> usize {
+        match self {
+            Self::Blake3Binary => ANON_POOL_DEPTH,
+            Self::TurboShakeQuad => POOL_QUAD_DEPTH,
+        }
+    }
+
+    /// Leaves of a tree of this kind with `depth` levels.
+    #[inline]
+    pub const fn capacity(self, depth: u8) -> u32 {
+        match self {
+            Self::Blake3Binary => 1u32 << depth,
+            Self::TurboShakeQuad => 1u32 << (2 * depth),
+        }
+    }
+
+    /// Fast root-ring capacity.
+    #[inline]
+    pub const fn recent_cap(self) -> usize {
+        match self {
+            Self::Blake3Binary => RECENT_ROOTS_CAP,
+            Self::TurboShakeQuad => QUAD_RECENT_ROOTS_CAP,
+        }
+    }
+
+    #[inline]
+    const fn recent_base(self) -> usize {
+        match self {
+            Self::Blake3Binary => pool_off::RECENT_ROOTS,
+            Self::TurboShakeQuad => pool_off::QUAD_RECENT_ROOTS,
+        }
+    }
+
+    /// Root of the empty tree with `depth` levels.
+    #[inline]
+    fn empty_root(self, depth: usize) -> &'static [u8; 32] {
+        match self {
+            Self::Blake3Binary => &ANON_POOL_ZERO_HASHES[depth],
+            Self::TurboShakeQuad => &POOL_QUAD_ZERO_HASHES[depth],
+        }
+    }
+}
+
+/// Exact packed `DRGPOOL2` account size (`10,006 B`, under the `10,240 B` one `create_account` CPI
 /// may allocate).
 pub const ANON_POOL_STATE_LEN: usize = pool_off::CHECKPOINT_ROOTS + CHECKPOINT_ROOTS_CAP * 32;
 
@@ -867,39 +696,46 @@ pub struct AnonPoolParams {
     pub payment_mint: [u8; 32],
     /// Fixed deposit and channel-open denomination (prevents deposit/open amount correlation).
     pub denomination: u64,
-    /// Authorized `qsag` `PQVAULT2` treasury PDA that funds pool spends via `SPEND_ATOMIC_1TX`.
+    /// Authorized `qsag` `PQVAULT2` treasury PDA that funds deposits via `SPEND_ATOMIC_1TX_POOL`
+    /// (all-zero: the pool takes no `qsag`-funded deposit).
     pub qsag_vault: [u8; 32],
+    /// The `qsag` program that owns `qsag_vault`, the only program whose spend funds a deposit
+    /// (all-zero exactly when `qsag_vault` is).
+    pub qsag_program: [u8; 32],
     /// Tree depth `D` in `1..=ANON_POOL_DEPTH` (default `20`, fast `10`).
     pub depth: u8,
     pub bump: u8,
 }
 
-/// Compact header snapshot of an on-chain `DRGPOOL2` [`AnonPoolState`] (`118 B`, safe on SBF stack).
+/// Compact header snapshot of an on-chain `DRGPOOL2` [`AnonPoolState`] (`150 B`, safe on SBF stack).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnonPoolHeader {
     pub pool_id: [u8; 32],
     pub payment_mint: [u8; 32],
     pub denomination: u64,
     pub qsag_vault: [u8; 32],
+    pub qsag_program: [u8; 32],
     pub depth: u8,
     pub bump: u8,
     pub next_leaf_index: u32,
+    pub tree: PoolTree,
 }
 
 impl AnonPoolHeader {
     #[inline]
     pub const fn capacity(&self) -> u32 {
-        1u32 << self.depth
+        self.tree.capacity(self.depth)
     }
 
-    /// Filled fast-ring slots: the empty root and every root since, up to [`RECENT_ROOTS_CAP`].
+    /// Filled fast-ring slots: the empty root and every root since, up to the ring's capacity.
     #[inline]
     pub const fn root_count(&self) -> usize {
         let n = self.next_leaf_index as usize + 1;
-        if n < RECENT_ROOTS_CAP {
+        let cap = self.tree.recent_cap();
+        if n < cap {
             n
         } else {
-            RECENT_ROOTS_CAP
+            cap
         }
     }
 
@@ -916,7 +752,7 @@ impl AnonPoolHeader {
 }
 
 /// Zero-copy view of an on-chain `DRGPOOL2` incremental `sol_blake3` Merkle pool account
-/// (`9,974 B`): header, `D`-level left-sibling frontier, `224`-entry fast root ring, and
+/// (`10,006 B`): header, `D`-level left-sibling frontier, `224`-entry fast root ring, and
 /// `64`-entry checkpoint root ring (every `64`th deposit, `4,096`-deposit eviction resistance).
 ///
 /// Ring positions and fill counts are derived purely from `next_leaf_index`. Every accessor reads
@@ -934,10 +770,20 @@ fn arr32(b: &[u8], at: usize) -> &[u8; 32] {
 }
 
 impl<D: AsRef<[u8]>> AnonPoolState<D> {
+    /// The tree kind, read from the discriminator.
+    #[inline]
+    pub fn tree(&self) -> PoolTree {
+        if self.bytes()[pool_off::DISC..pool_off::DISC + 8] == POOL_QUAD_DISC {
+            PoolTree::TurboShakeQuad
+        } else {
+            PoolTree::Blake3Binary
+        }
+    }
+
     /// Fast-ring slot of the root after `n` deposits.
     #[inline]
-    const fn root_slot(n: u32) -> usize {
-        n as usize % RECENT_ROOTS_CAP
+    fn root_slot(&self, n: u32) -> usize {
+        n as usize % self.tree().recent_cap()
     }
 
     /// Checkpoint-ring slot of checkpoint `j >= 1`.
@@ -948,20 +794,28 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
 
     /// Validate the header of a packed `DRGPOOL2` buffer and wrap it (no copy, `O(1)` CU).
     ///
-    /// Refuses wrong length/discriminator, zero `pool_id`, depth outside `1..=20`, zero
-    /// denomination, and `next_leaf_index > 2^depth`. Deliberately skips the `O(LEN)` zero scan of
+    /// Refuses wrong length/discriminator, zero `pool_id`, depth outside the tree kind's range,
+    /// zero denomination, and `next_leaf_index` above the capacity. Deliberately skips the `O(LEN)` zero scan of
     /// unwritten ring slots to save SBF CU; off-chain callers requiring canonical zero-fill
     /// verification can use [`Self::load_strict`].
     pub fn load(data: D) -> Option<Self> {
         let b = data.as_ref();
-        if b.len() != ANON_POOL_STATE_LEN || b[pool_off::DISC..pool_off::DISC + 8] != POOL_DISC {
+        if b.len() != ANON_POOL_STATE_LEN {
             return None;
         }
+        let disc = &b[pool_off::DISC..pool_off::DISC + 8];
+        let tree = if *disc == POOL_DISC {
+            PoolTree::Blake3Binary
+        } else if *disc == POOL_QUAD_DISC {
+            PoolTree::TurboShakeQuad
+        } else {
+            return None;
+        };
         if is_zero_32(arr32(b, pool_off::POOL_ID)) {
             return None;
         }
         let depth = b[pool_off::DEPTH];
-        if depth == 0 || usize::from(depth) > ANON_POOL_DEPTH {
+        if depth == 0 || usize::from(depth) > tree.max_depth() {
             return None;
         }
         let s = Self { data };
@@ -975,7 +829,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
     /// is zero (one canonical encoding per pool state).
     pub fn load_strict(data: D) -> Option<Self> {
         let s = Self::load(data)?;
-        for i in s.root_count()..RECENT_ROOTS_CAP {
+        for i in s.root_count()..s.tree().recent_cap() {
             if !is_zero_32(s.recent_root_at(i)) {
                 return None;
             }
@@ -993,7 +847,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         self.data.as_ref()
     }
 
-    /// Underlying packed `DRGPOOL2` account bytes (`ANON_POOL_STATE_LEN = 9,974 B`).
+    /// Underlying packed `DRGPOOL2` account bytes (`ANON_POOL_STATE_LEN = 10,006 B`).
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.data.as_ref()
@@ -1025,6 +879,11 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
     }
 
     #[inline]
+    pub fn qsag_program(&self) -> &[u8; 32] {
+        arr32(self.bytes(), pool_off::QSAG_PROGRAM)
+    }
+
+    #[inline]
     pub fn depth(&self) -> u8 {
         self.bytes()[pool_off::DEPTH]
     }
@@ -1045,7 +904,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         )
     }
 
-    /// Compact `118 B` header snapshot safe to copy across account borrow boundaries on SBF.
+    /// Compact `150 B` header snapshot safe to copy across account borrow boundaries on SBF.
     #[inline]
     pub fn header(&self) -> AnonPoolHeader {
         AnonPoolHeader {
@@ -1053,26 +912,29 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
             payment_mint: *self.payment_mint(),
             denomination: self.denomination(),
             qsag_vault: *self.qsag_vault(),
+            qsag_program: *self.qsag_program(),
             depth: self.depth(),
             bump: self.bump(),
             next_leaf_index: self.next_leaf_index(),
+            tree: self.tree(),
         }
     }
 
-    /// Maximum leaf capacity (`2^depth`).
+    /// Maximum leaf capacity (`2^depth`, or `4^depth` for a 4-ary pool).
     #[inline]
     pub fn capacity(&self) -> u32 {
-        1u32 << self.depth()
+        self.tree().capacity(self.depth())
     }
 
-    /// Filled fast-ring slots (`1..=RECENT_ROOTS_CAP`), derived from `next_leaf_index`.
+    /// Filled fast-ring slots (at most the ring's capacity), derived from `next_leaf_index`.
     #[inline]
     pub fn root_count(&self) -> usize {
         let n = self.next_leaf_index() as usize + 1;
-        if n < RECENT_ROOTS_CAP {
+        let cap = self.tree().recent_cap();
+        if n < cap {
             n
         } else {
-            RECENT_ROOTS_CAP
+            cap
         }
     }
 
@@ -1089,7 +951,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
 
     #[inline]
     fn recent_root_at(&self, slot: usize) -> &[u8; 32] {
-        arr32(self.bytes(), pool_off::RECENT_ROOTS + slot * 32)
+        arr32(self.bytes(), self.tree().recent_base() + slot * 32)
     }
 
     #[inline]
@@ -1110,7 +972,7 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
     /// Most recently committed Merkle root.
     #[inline]
     pub fn current_root(&self) -> [u8; 32] {
-        *self.recent_root_at(Self::root_slot(self.next_leaf_index()))
+        *self.recent_root_at(self.root_slot(self.next_leaf_index()))
     }
 
     /// Deposit count (`j * CHECKPOINT_INTERVAL`) of the newest checkpoint whose tree contains
@@ -1158,14 +1020,15 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
         }
         let next = self.next_leaf_index() as usize;
         let fast_count = self.root_count();
-        let mut idx = next % RECENT_ROOTS_CAP;
+        let cap = self.tree().recent_cap();
+        let mut idx = next % cap;
         let mut rem = fast_count;
         while rem > 0 {
             if Self::eq_root_words(self.recent_root_at(idx), r0, r1, r2, r3) {
                 return true;
             }
             idx = if idx == 0 {
-                RECENT_ROOTS_CAP - 1
+                cap - 1
             } else {
                 idx.wrapping_sub(1)
             };
@@ -1196,8 +1059,8 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
     /// * `claim.nullifier`, `claim.chan_nym`, and `claim.channel_pda` are non-zero;
     /// * `claim.amount == denomination`.
     ///
-    /// The claim's proof itself is checked off-chain; on-chain, [`check_verified_open_attestation`]
-    /// binds the claim to that check.
+    /// The claim's proof is checked by the pinned verifier program; [`check_spend_receipt`] binds
+    /// its receipt to the claim.
     pub fn verify_open_claim(
         &self,
         claim: &PoolOpenClaim,
@@ -1236,35 +1099,100 @@ impl<D: AsRef<[u8]>> AnonPoolState<D> {
 }
 
 impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
-    /// Initialize an empty `DRGPOOL2` pool in place over a freshly created (zeroed)
+    /// Initialize an empty binary `DRGPOOL2` pool in place over a freshly created (zeroed)
     /// `ANON_POOL_STATE_LEN`-byte account buffer; refuses a wrong length or a buffer that already
     /// carries a discriminator.
-    pub fn init(mut data: D, p: &AnonPoolParams) -> Result<Self, AnonPoolError> {
+    pub fn init(data: D, p: &AnonPoolParams) -> Result<Self, AnonPoolError> {
+        Self::init_tree(data, p, PoolTree::Blake3Binary)
+    }
+
+    /// [`Self::init`] for a 4-ary `DRGPOOL4` pool (`p.depth` levels, `1..=POOL_QUAD_DEPTH`).
+    pub fn init_quad(data: D, p: &AnonPoolParams) -> Result<Self, AnonPoolError> {
+        Self::init_tree(data, p, PoolTree::TurboShakeQuad)
+    }
+
+    fn init_tree(mut data: D, p: &AnonPoolParams, tree: PoolTree) -> Result<Self, AnonPoolError> {
         if is_zero_32(&p.pool_id) {
             return Err(AnonPoolError::ZeroPoolId);
         }
-        if p.depth == 0 || usize::from(p.depth) > ANON_POOL_DEPTH {
+        if p.depth == 0 || usize::from(p.depth) > tree.max_depth() {
             return Err(AnonPoolError::InvalidDepth);
         }
         if p.denomination == 0 {
             return Err(AnonPoolError::InvalidDenomination);
+        }
+        if is_zero_32(&p.qsag_vault) != is_zero_32(&p.qsag_program) {
+            return Err(AnonPoolError::UnpinnedQsagProgram);
         }
         let b = data.as_mut();
         if b.len() != ANON_POOL_STATE_LEN || b[pool_off::DISC..pool_off::DISC + 8] != [0u8; 8] {
             return Err(AnonPoolError::AlreadyInitialized);
         }
         b.fill(0);
-        b[pool_off::DISC..pool_off::DISC + 8].copy_from_slice(&POOL_DISC);
+        b[pool_off::DISC..pool_off::DISC + 8].copy_from_slice(&tree.disc());
         b[pool_off::POOL_ID..pool_off::POOL_ID + 32].copy_from_slice(&p.pool_id);
         b[pool_off::PAYMENT_MINT..pool_off::PAYMENT_MINT + 32].copy_from_slice(&p.payment_mint);
         b[pool_off::DENOMINATION..pool_off::DENOMINATION + 8]
             .copy_from_slice(&p.denomination.to_le_bytes());
         b[pool_off::QSAG_VAULT..pool_off::QSAG_VAULT + 32].copy_from_slice(&p.qsag_vault);
+        b[pool_off::QSAG_PROGRAM..pool_off::QSAG_PROGRAM + 32].copy_from_slice(&p.qsag_program);
         b[pool_off::DEPTH] = p.depth;
         b[pool_off::BUMP] = p.bump;
-        b[pool_off::RECENT_ROOTS..pool_off::RECENT_ROOTS + 32]
-            .copy_from_slice(&ANON_POOL_ZERO_HASHES[usize::from(p.depth)]);
+        let r = tree.recent_base();
+        b[r..r + 32].copy_from_slice(tree.empty_root(usize::from(p.depth)));
         Ok(Self { data })
+    }
+
+    /// Record `root` as the root after `n` deposits: the leaf count, the fast ring, and the
+    /// checkpoint ring after every [`CHECKPOINT_INTERVAL`]-th deposit.
+    fn commit_root(&mut self, n: u32, root: &[u8; 32]) {
+        let r = self.tree().recent_base() + self.root_slot(n) * 32;
+        let b = self.data.as_mut();
+        b[pool_off::NEXT_LEAF_INDEX..pool_off::NEXT_LEAF_INDEX + 4]
+            .copy_from_slice(&n.to_le_bytes());
+        b[r..r + 32].copy_from_slice(root);
+        if n % CHECKPOINT_INTERVAL == 0 {
+            let c = pool_off::CHECKPOINT_ROOTS
+                + Self::checkpoint_slot(n / CHECKPOINT_INTERVAL) * 32;
+            b[c..c + 32].copy_from_slice(root);
+        }
+    }
+
+    /// Insert one non-zero note leaf ([`crate::pool_spend::pool_note`]) into a 4-ary pool's
+    /// frontier in place, record the new root in both rings, and return `(leaf_index, new_root)`.
+    /// One `TurboSHAKE256` permutation per level.
+    pub fn insert_leaf_quad(&mut self, leaf: [u8; 32]) -> Result<(u32, [u8; 32]), AnonPoolError> {
+        if self.tree() != PoolTree::TurboShakeQuad {
+            return Err(AnonPoolError::TreeKindMismatch);
+        }
+        if is_zero_32(&leaf) {
+            return Err(AnonPoolError::ZeroLeaf);
+        }
+        let idx = self.next_leaf_index();
+        if idx >= self.capacity() {
+            return Err(AnonPoolError::PoolFull);
+        }
+        let depth = usize::from(self.depth());
+        let b = self.data.as_mut();
+        let mut cur = leaf;
+        let mut pos = idx;
+        for lvl in 0..depth {
+            // Slots `0..p` hold the finished subtrees to the left; slots after `p` are empty.
+            let p = (pos & 3) as usize;
+            let f = pool_off::FRONTIER + lvl * 96;
+            let mut children = [POOL_QUAD_ZERO_HASHES[lvl]; 4];
+            for (i, child) in children.iter_mut().enumerate().take(p) {
+                *child = *arr32(b, f + i * 32);
+            }
+            children[p] = cur;
+            if p < 3 {
+                b[f + p * 32..f + p * 32 + 32].copy_from_slice(&cur);
+            }
+            cur = quad_node_hash(&children);
+            pos >>= 2;
+        }
+        self.commit_root(idx + 1, &cur);
+        Ok((idx, cur))
     }
 
     /// Insert one non-zero `id_leaf = BLAKE3_KEYED(IDLEAF, pk_hash || nk)` into the incremental
@@ -1278,6 +1206,9 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
         id_leaf: [u8; 32],
         hash_pair: Blake3PairFn,
     ) -> Result<(u32, [u8; 32]), AnonPoolError> {
+        if self.tree() != PoolTree::Blake3Binary {
+            return Err(AnonPoolError::TreeKindMismatch);
+        }
         if is_zero_32(&id_leaf) {
             return Err(AnonPoolError::ZeroLeaf);
         }
@@ -1299,22 +1230,17 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> AnonPoolState<D> {
             }
             pos >>= 1;
         }
-        let n = idx + 1;
-        b[pool_off::NEXT_LEAF_INDEX..pool_off::NEXT_LEAF_INDEX + 4]
-            .copy_from_slice(&n.to_le_bytes());
-        let r = pool_off::RECENT_ROOTS + Self::root_slot(n) * 32;
-        b[r..r + 32].copy_from_slice(&cur);
-        if n % CHECKPOINT_INTERVAL == 0 {
-            let c = pool_off::CHECKPOINT_ROOTS
-                + Self::checkpoint_slot(n / CHECKPOINT_INTERVAL) * 32;
-            b[c..c + 32].copy_from_slice(&cur);
-        }
+        self.commit_root(idx + 1, &cur);
         Ok((idx, cur))
     }
 
-    /// Host convenience insertion using [`blake3_compress_pair`].
+    /// Host convenience insertion: [`blake3_compress_pair`] for a binary pool,
+    /// [`Self::insert_leaf_quad`] for a 4-ary one.
     pub fn insert_leaf(&mut self, id_leaf: [u8; 32]) -> Result<(u32, [u8; 32]), AnonPoolError> {
-        self.insert_leaf_with(id_leaf, blake3_compress_pair)
+        match self.tree() {
+            PoolTree::Blake3Binary => self.insert_leaf_with(id_leaf, blake3_compress_pair),
+            PoolTree::TurboShakeQuad => self.insert_leaf_quad(id_leaf),
+        }
     }
 }
 
@@ -1326,9 +1252,15 @@ impl AnonPoolState<Box<[u8]>> {
         let buf = alloc::vec![0u8; ANON_POOL_STATE_LEN].into_boxed_slice();
         Self::init(buf, p)
     }
+
+    /// [`Self::new_boxed`] for a 4-ary `DRGPOOL4` pool.
+    pub fn new_boxed_quad(p: &AnonPoolParams) -> Result<Self, AnonPoolError> {
+        let buf = alloc::vec![0u8; ANON_POOL_STATE_LEN].into_boxed_slice();
+        Self::init_quad(buf, p)
+    }
 }
 
-/// Byte offsets of the packed `DRGPVLT3` pool vault account ([`PoolVaultState`]).
+/// Byte offsets of the packed `DRGPVLT4` pool vault account ([`PoolVaultState`]).
 pub mod vault_off {
     pub const DISC: usize = 0; // 8
     pub const POOL_ID: usize = 8; // 32
@@ -1336,84 +1268,39 @@ pub mod vault_off {
     pub const TOTAL_DEPOSITS: usize = 48; // 8
     pub const TOTAL_OPENS: usize = 56; // 8
     pub const BUMP: usize = 64; // 1
-    pub const THRESHOLD_K: usize = 65; // 1
-    pub const NUM_ATTESTERS: usize = 66; // 1
-    pub const MAX_PER_VENDOR: usize = 67; // 1
-    pub const ROSTER_LEN: usize = 68; // 1
-    pub const PAD: usize = 69; // 3, zero
-    pub const ROSTER: usize = 72; // POOL_ATTESTERS_MAX * 33
+    pub const PAD: usize = 65; // 7, zero
+    pub const ZK_VERIFIER_PROGRAM: usize = 72; // 32
+    pub const SPEND_VK_DIGEST: usize = 104; // 32
 }
 
-/// Exact packed `DRGPVLT3` account size (`1,128 B`): header plus [`POOL_ATTESTERS_MAX`] roster
-/// slots; slots at or past the roster length are zero.
-pub const POOL_VAULT_STATE_LEN: usize =
-    vault_off::ROSTER + POOL_ATTESTERS_MAX * POOL_ATTESTER_ENTRY_BYTES;
+/// Exact packed `DRGPVLT4` account size (`136 B`).
+pub const POOL_VAULT_STATE_LEN: usize = vault_off::SPEND_VK_DIGEST + 32;
 
 /// Zero-copy view of the on-chain `[b"anonpool_vault", pool_id]` SOL escrow & accounting PDA
-/// (`DRGPVLT3`, `1,128 B`, `#![no_std]`).
+/// (`DRGPVLT4`, `136 B`, `#![no_std]`).
 ///
 /// Tracks `liability_lamports` across every `DEPOSIT_ANON_POOL_LEAF` (`+denomination`) and
 /// `OPEN_ANON_POOL_TAB` (`-denomination`) so neither a malformed `qsag` co-execution nor a
-/// rent-draining debit can violate pool SOL conservation, and pins the pool's
-/// [`PoolQuorumPolicy`] and its roster of up to [`POOL_ATTESTERS_MAX`] [`PoolAttester`]s, any `k`
-/// vendor-diverse of which vouch with `VERIFIED_OPEN` signatures that an open's `panzk-passkey`
-/// `PoolDelegationBundle` verified off-chain.
-///
-/// The roster is written by `INIT_ANON_POOL` and, past what one transaction carries, by
-/// `APPEND_POOL_ATTESTERS`; until it holds all `M` entries the pool takes no deposit and no open.
-/// Every accessor reads the account in place, so SBF handlers never copy the roster onto their
-/// stack.
+/// rent-draining debit can violate pool SOL conservation, and pins the pool's [`PoolSpendGate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolVaultState<D> {
     data: D,
 }
 
 impl<D: AsRef<[u8]>> PoolVaultState<D> {
-    /// Validate the header of a packed `DRGPVLT3` buffer and wrap it (no copy, `O(1)`): length,
-    /// discriminator, non-zero pool id, a valid [`PoolQuorumPolicy`], roster length at most `M`,
-    /// and zero padding. Roster entries were validated when the program wrote them; off-chain
-    /// callers wanting that re-checked use [`Self::load_strict`].
+    /// Validate a packed `DRGPVLT4` buffer and wrap it (no copy, `O(1)`): length, discriminator,
+    /// non-zero pool id, zero padding, and a valid [`PoolSpendGate`].
     pub fn load(data: D) -> Option<Self> {
         let b = data.as_ref();
         if b.len() != POOL_VAULT_STATE_LEN
             || b[vault_off::DISC..vault_off::DISC + 8] != POOL_VAULT_DISC
             || is_zero_32(arr32(b, vault_off::POOL_ID))
-            || b[vault_off::PAD..vault_off::ROSTER] != [0u8; 3]
+            || b[vault_off::PAD..vault_off::ZK_VERIFIER_PROGRAM] != [0u8; 7]
         {
             return None;
         }
         let s = Self { data };
-        if s.policy().validate().is_err() || s.roster_len() > s.num_attesters() {
-            return None;
-        }
-        Some(s)
-    }
-
-    /// [`Self::load`] plus the full roster rules: every written entry has a non-zero key accepted
-    /// by `check_point`, a non-zero vendor and a key distinct from every other; every unwritten
-    /// slot is zero; a complete roster passes [`check_roster_vendor_liveness`].
-    pub fn load_strict(data: D, check_point: fn(&[u8; 32]) -> bool) -> Option<Self> {
-        let s = Self::load(data)?;
-        let n = usize::from(s.roster_len());
-        for i in 0..n {
-            let e = s.attester(i);
-            if is_zero_32(&e.key)
-                || e.vendor == 0
-                || !check_point(&e.key)
-                || (0..i).any(|j| s.entry_key(j) == &e.key)
-            {
-                return None;
-            }
-        }
-        let tail = vault_off::ROSTER + n * POOL_ATTESTER_ENTRY_BYTES;
-        if s.bytes()[tail..].iter().any(|&b| b != 0) {
-            return None;
-        }
-        if s.is_roster_complete()
-            && check_roster_vendor_liveness(&s.policy(), |i| s.entry_vendor(i)).is_err()
-        {
-            return None;
-        }
+        s.spend_gate().validate().ok()?;
         Some(s)
     }
 
@@ -1458,92 +1345,30 @@ impl<D: AsRef<[u8]>> PoolVaultState<D> {
         self.bytes()[vault_off::BUMP]
     }
 
-    /// Signatures an open needs (`k`).
+    /// The pinned spend gate.
     #[inline]
-    pub fn threshold_k(&self) -> u8 {
-        self.bytes()[vault_off::THRESHOLD_K]
-    }
-
-    /// Attesters the roster pins once complete (`M`).
-    #[inline]
-    pub fn num_attesters(&self) -> u8 {
-        self.bytes()[vault_off::NUM_ATTESTERS]
-    }
-
-    /// Most signers of one open that may share a vendor.
-    #[inline]
-    pub fn max_per_vendor(&self) -> u8 {
-        self.bytes()[vault_off::MAX_PER_VENDOR]
-    }
-
-    #[inline]
-    pub fn policy(&self) -> PoolQuorumPolicy {
-        PoolQuorumPolicy {
-            threshold_k: self.threshold_k(),
-            num_attesters: self.num_attesters(),
-            max_per_vendor: self.max_per_vendor(),
+    pub fn spend_gate(&self) -> PoolSpendGate {
+        PoolSpendGate {
+            verifier_program: *arr32(self.bytes(), vault_off::ZK_VERIFIER_PROGRAM),
+            spend_vk_digest: *arr32(self.bytes(), vault_off::SPEND_VK_DIGEST),
         }
-    }
-
-    /// Roster entries written so far (`0..=M`).
-    #[inline]
-    pub fn roster_len(&self) -> u8 {
-        self.bytes()[vault_off::ROSTER_LEN]
-    }
-
-    /// All `M` attesters are pinned: deposits and opens are live.
-    #[inline]
-    pub fn is_roster_complete(&self) -> bool {
-        self.roster_len() == self.num_attesters()
-    }
-
-    #[inline]
-    fn entry_key(&self, i: usize) -> &[u8; 32] {
-        arr32(
-            self.bytes(),
-            vault_off::ROSTER + i * POOL_ATTESTER_ENTRY_BYTES,
-        )
-    }
-
-    #[inline]
-    fn entry_vendor(&self, i: usize) -> u8 {
-        self.bytes()[vault_off::ROSTER + i * POOL_ATTESTER_ENTRY_BYTES + 32]
-    }
-
-    /// Roster slot `i < roster_len()`.
-    #[inline]
-    pub fn attester(&self, i: usize) -> PoolAttester {
-        PoolAttester {
-            key: *self.entry_key(i),
-            vendor: self.entry_vendor(i),
-        }
-    }
-
-    /// The written roster entries, zero-copy.
-    pub fn attesters(&self) -> impl Iterator<Item = PoolAttester> + '_ {
-        (0..usize::from(self.roster_len())).map(|i| self.attester(i))
-    }
-
-    /// Roster slot holding `key`, if it is pinned.
-    pub fn slot_of(&self, key: &[u8; 32]) -> Option<usize> {
-        (0..usize::from(self.roster_len())).find(|&i| self.entry_key(i) == key)
     }
 }
 
 impl<D: AsRef<[u8]> + AsMut<[u8]>> PoolVaultState<D> {
-    /// Initialize an empty-roster vault in place over a freshly created (zeroed)
-    /// [`POOL_VAULT_STATE_LEN`]-byte buffer; refuses a zero pool id, an invalid policy, a wrong
-    /// length or a buffer that already carries a discriminator.
+    /// Initialize a vault in place over a freshly created (zeroed) [`POOL_VAULT_STATE_LEN`]-byte
+    /// buffer; refuses a zero pool id, an invalid gate, a wrong length or a buffer that already
+    /// carries a discriminator.
     pub fn init(
         mut data: D,
         pool_id: &[u8; 32],
         bump: u8,
-        policy: &PoolQuorumPolicy,
+        gate: &PoolSpendGate,
     ) -> Result<Self, AnonPoolError> {
         if is_zero_32(pool_id) {
             return Err(AnonPoolError::ZeroPoolId);
         }
-        policy.validate()?;
+        gate.validate()?;
         let b = data.as_mut();
         if b.len() != POOL_VAULT_STATE_LEN || b[vault_off::DISC..vault_off::DISC + 8] != [0u8; 8] {
             return Err(AnonPoolError::AlreadyInitialized);
@@ -1552,96 +1377,11 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> PoolVaultState<D> {
         b[vault_off::DISC..vault_off::DISC + 8].copy_from_slice(&POOL_VAULT_DISC);
         b[vault_off::POOL_ID..vault_off::POOL_ID + 32].copy_from_slice(pool_id);
         b[vault_off::BUMP] = bump;
-        b[vault_off::THRESHOLD_K] = policy.threshold_k;
-        b[vault_off::NUM_ATTESTERS] = policy.num_attesters;
-        b[vault_off::MAX_PER_VENDOR] = policy.max_per_vendor;
+        b[vault_off::ZK_VERIFIER_PROGRAM..vault_off::ZK_VERIFIER_PROGRAM + 32]
+            .copy_from_slice(&gate.verifier_program);
+        b[vault_off::SPEND_VK_DIGEST..vault_off::SPEND_VK_DIGEST + 32]
+            .copy_from_slice(&gate.spend_vk_digest);
         Ok(Self { data })
-    }
-
-    /// Append packed `pubkey || vendor` entries (`entries.len()` a multiple of `33`) to an
-    /// incomplete roster. Every new key must be non-zero, accepted by `check_point` and distinct
-    /// from every pinned and every other new key, every vendor non-zero, and the roster must not
-    /// overflow `M`; the entry that completes the roster also requires
-    /// [`check_roster_vendor_liveness`]. Validates everything before writing anything. Returns
-    /// whether the roster is now complete.
-    pub fn append_attesters(
-        &mut self,
-        entries: &[u8],
-        check_point: fn(&[u8; 32]) -> bool,
-    ) -> Result<bool, AnonPoolError> {
-        let have = usize::from(self.roster_len());
-        let m = usize::from(self.num_attesters());
-        if entries.len() % POOL_ATTESTER_ENTRY_BYTES != 0 {
-            return Err(AnonPoolError::InvalidAttesters);
-        }
-        let n = entries.len() / POOL_ATTESTER_ENTRY_BYTES;
-        if have + n > m {
-            return Err(AnonPoolError::InvalidAttesters);
-        }
-        let new_key = |j: usize| arr32(entries, j * POOL_ATTESTER_ENTRY_BYTES);
-        for j in 0..n {
-            let key = new_key(j);
-            let vendor = entries[j * POOL_ATTESTER_ENTRY_BYTES + 32];
-            if is_zero_32(key)
-                || vendor == 0
-                || !check_point(key)
-                || (0..have).any(|i| self.entry_key(i) == key)
-                || (0..j).any(|i| new_key(i) == key)
-            {
-                return Err(AnonPoolError::InvalidAttesters);
-            }
-        }
-        let complete = have + n == m;
-        if complete {
-            let vendor_at = |i: usize| {
-                if i < have {
-                    self.entry_vendor(i)
-                } else {
-                    entries[(i - have) * POOL_ATTESTER_ENTRY_BYTES + 32]
-                }
-            };
-            check_roster_vendor_liveness(&self.policy(), vendor_at)?;
-        }
-        let at = vault_off::ROSTER + have * POOL_ATTESTER_ENTRY_BYTES;
-        let b = self.data.as_mut();
-        b[at..at + entries.len()].copy_from_slice(entries);
-        b[vault_off::ROSTER_LEN] = (have + n) as u8;
-        Ok(complete)
-    }
-
-    /// Replace one existing pinned attester `old_key` in place with `new_entry`, re-checking
-    /// strict Ed25519 key validity, roster uniqueness, and full multi-vendor liveness before
-    /// writing. Requires a complete roster (`roster_len == M`).
-    pub fn rotate_attester(
-        &mut self,
-        old_key: &[u8; 32],
-        new_entry: PoolAttester,
-        check_point: fn(&[u8; 32]) -> bool,
-    ) -> Result<(), AnonPoolError> {
-        if !self.is_roster_complete() {
-            return Err(AnonPoolError::RosterIncomplete);
-        }
-        let m = usize::from(self.num_attesters());
-        let idx = self.slot_of(old_key).ok_or(AnonPoolError::InvalidAttesters)?;
-        if is_zero_32(&new_entry.key)
-            || new_entry.vendor == 0
-            || !check_point(&new_entry.key)
-            || new_entry.key == *old_key
-            || (0..m).any(|i| self.entry_key(i) == &new_entry.key)
-        {
-            return Err(AnonPoolError::InvalidAttesters);
-        }
-        let vendor_at = |i: usize| {
-            if i == idx {
-                new_entry.vendor
-            } else {
-                self.entry_vendor(i)
-            }
-        };
-        check_roster_vendor_liveness(&self.policy(), vendor_at)?;
-        let at = vault_off::ROSTER + idx * POOL_ATTESTER_ENTRY_BYTES;
-        new_entry.write(&mut self.data.as_mut()[at..at + POOL_ATTESTER_ENTRY_BYTES]);
-        Ok(())
     }
 
     #[inline]
@@ -1667,36 +1407,15 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> PoolVaultState<D> {
 
 #[cfg(feature = "alloc")]
 impl PoolVaultState<Box<[u8]>> {
-    /// Heap-allocated vault initialized with `policy` and the whole roster `entries`
-    /// (host mirrors and tests).
+    /// Heap-allocated vault pinning `gate` (host mirrors and tests).
     pub fn new_boxed(
         pool_id: &[u8; 32],
         bump: u8,
-        policy: &PoolQuorumPolicy,
-        entries: &[PoolAttester],
-        check_point: fn(&[u8; 32]) -> bool,
+        gate: &PoolSpendGate,
     ) -> Result<Self, AnonPoolError> {
         let buf = alloc::vec![0u8; POOL_VAULT_STATE_LEN].into_boxed_slice();
-        let mut vault = Self::init(buf, pool_id, bump, policy)?;
-        let packed = pack_pool_attesters(entries);
-        if !vault.append_attesters(&packed, check_point)? {
-            return Err(AnonPoolError::RosterIncomplete);
-        }
-        Ok(vault)
+        Self::init(buf, pool_id, bump, gate)
     }
-}
-
-/// Pack roster entries as consecutive `pubkey || vendor` records.
-#[cfg(feature = "alloc")]
-pub fn pack_pool_attesters(entries: &[PoolAttester]) -> Vec<u8> {
-    let mut out = alloc::vec![0u8; entries.len() * POOL_ATTESTER_ENTRY_BYTES];
-    for (e, dst) in entries
-        .iter()
-        .zip(out.chunks_exact_mut(POOL_ATTESTER_ENTRY_BYTES))
-    {
-        e.write(dst);
-    }
-    out
 }
 
 /// On-chain `[b"poolnull", pool_id, nullifier]` spent-nullifier PDA record (`152 B`, `#![no_std]`).
@@ -1756,108 +1475,33 @@ impl PoolNullifierRecord {
 // On-Chain Instruction Payloads (`INIT_ANON_POOL`, `DEPOSIT_ANON_POOL_LEAF`, `OPEN_ANON_POOL_TAB`)
 // ---------------------------------------------------------------------------
 
-/// Instruction payload for `INIT_ANON_POOL` (opcode `17`, `112 + 33 * n` B body): the pool
-/// parameters, the vault's [`PoolQuorumPolicy`], and the first `n <= M` roster entries (packed
-/// `pubkey || vendor`, read in place). A roster larger than one transaction carries
-/// ([`INIT_ANON_POOL_MAX_ATTESTERS`]) is completed by `APPEND_POOL_ATTESTERS`.
+/// Instruction payload for `INIT_ANON_POOL` (opcode `17`, `201 B` body): the pool parameters and
+/// the vault's [`PoolSpendGate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InitAnonPoolArgs<'a> {
+pub struct InitAnonPoolArgs {
     pub pool_id: [u8; 32],
     pub payment_mint: [u8; 32],
     pub denomination: u64,
     pub qsag_vault: [u8; 32],
+    pub qsag_program: [u8; 32],
     pub depth: u8,
-    pub policy: PoolQuorumPolicy,
-    pub attesters: &'a [u8],
+    pub gate: PoolSpendGate,
 }
 
-/// Most roster entries one `INIT_ANON_POOL` transaction carries within `1,232 B`
-/// (`412 + 33 * n` B with its five accounts and one signer).
-pub const INIT_ANON_POOL_MAX_ATTESTERS: usize = 24;
-/// Most roster entries one `APPEND_POOL_ATTESTERS` transaction carries within `1,232 B`
-/// (`270 + 33 * n` B with its three accounts and one signer).
-pub const APPEND_POOL_ATTESTERS_MAX_ATTESTERS: usize = 29;
+impl InitAnonPoolArgs {
+    pub const BODY_LEN: usize = 32 + 32 + 8 + 32 + 32 + 1 + 32 + 32;
 
-impl<'a> InitAnonPoolArgs<'a> {
-    /// Fixed body bytes before the roster entries.
-    pub const FIXED_LEN: usize = 32 + 32 + 8 + 32 + 1 + 3;
-
-    /// Body length (without the opcode).
-    #[inline]
-    pub fn body_len(&self) -> usize {
-        Self::FIXED_LEN + self.attesters.len()
-    }
-
-    /// Opcode and body into `out[..1 + body_len()]`.
-    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
-        let n = 1 + self.body_len();
-        if out.len() < n || self.attesters.len() % POOL_ATTESTER_ENTRY_BYTES != 0 {
-            return None;
-        }
+    pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut out = [0u8; 1 + Self::BODY_LEN];
         out[0] = crate::protocol::ix::INIT_ANON_POOL;
         out[1..33].copy_from_slice(&self.pool_id);
         out[33..65].copy_from_slice(&self.payment_mint);
         out[65..73].copy_from_slice(&self.denomination.to_le_bytes());
         out[73..105].copy_from_slice(&self.qsag_vault);
-        out[105] = self.depth;
-        out[106] = self.policy.threshold_k;
-        out[107] = self.policy.num_attesters;
-        out[108] = self.policy.max_per_vendor;
-        out[1 + Self::FIXED_LEN..n].copy_from_slice(self.attesters);
-        Some(n)
-    }
-
-    #[cfg(feature = "alloc")]
-    pub fn encode_vec(&self) -> Vec<u8> {
-        let mut out = alloc::vec![0u8; 1 + self.body_len()];
-        self.encode_into(&mut out)
-            .expect("roster entries are whole 33 B records");
-        out
-    }
-
-    /// Zero-copy decode; the roster entries borrow `body`.
-    pub fn decode(body: &'a [u8]) -> Option<Self> {
-        if body.len() < Self::FIXED_LEN
-            || (body.len() - Self::FIXED_LEN) % POOL_ATTESTER_ENTRY_BYTES != 0
-        {
-            return None;
-        }
-        Some(Self {
-            pool_id: body[0..32].try_into().ok()?,
-            payment_mint: body[32..64].try_into().ok()?,
-            denomination: u64::from_le_bytes(body[64..72].try_into().ok()?),
-            qsag_vault: body[72..104].try_into().ok()?,
-            depth: body[104],
-            policy: PoolQuorumPolicy {
-                threshold_k: body[105],
-                num_attesters: body[106],
-                max_per_vendor: body[107],
-            },
-            attesters: &body[Self::FIXED_LEN..],
-        })
-    }
-}
-
-/// Instruction payload for `ROTATE_POOL_ATTESTER` (opcode `21`, `97 B` body):
-/// `pool_id(32) || old_attester(32) || new_attester_key(32) || new_vendor(1)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RotatePoolAttesterArgs {
-    pub pool_id: [u8; 32],
-    pub old_attester: [u8; 32],
-    pub new_attester: PoolAttester,
-}
-
-impl RotatePoolAttesterArgs {
-    pub const BODY_LEN: usize = 32 + 32 + POOL_ATTESTER_ENTRY_BYTES;
-
-    #[cfg(feature = "alloc")]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = alloc::vec![0u8; 1 + Self::BODY_LEN];
-        out[0] = crate::protocol::ix::ROTATE_POOL_ATTESTER;
-        out[1..33].copy_from_slice(&self.pool_id);
-        out[33..65].copy_from_slice(&self.old_attester);
-        self.new_attester
-            .write(&mut out[65..65 + POOL_ATTESTER_ENTRY_BYTES]);
+        out[105..137].copy_from_slice(&self.qsag_program);
+        out[137] = self.depth;
+        out[138..170].copy_from_slice(&self.gate.verifier_program);
+        out[170..202].copy_from_slice(&self.gate.spend_vk_digest);
         out
     }
 
@@ -1866,43 +1510,16 @@ impl RotatePoolAttesterArgs {
             return None;
         }
         Some(Self {
-            pool_id: *arr32(body, 0),
-            old_attester: *arr32(body, 32),
-            new_attester: PoolAttester {
-                key: *arr32(body, 64),
-                vendor: body[96],
+            pool_id: body[0..32].try_into().ok()?,
+            payment_mint: body[32..64].try_into().ok()?,
+            denomination: u64::from_le_bytes(body[64..72].try_into().ok()?),
+            qsag_vault: body[72..104].try_into().ok()?,
+            qsag_program: body[104..136].try_into().ok()?,
+            depth: body[136],
+            gate: PoolSpendGate {
+                verifier_program: body[137..169].try_into().ok()?,
+                spend_vk_digest: body[169..201].try_into().ok()?,
             },
-        })
-    }
-}
-
-/// Instruction payload for `APPEND_POOL_ATTESTERS` (opcode `20`, `32 + 33 * n` B body): more
-/// packed `pubkey || vendor` roster entries for the incomplete vault of `pool_id`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AppendPoolAttestersArgs<'a> {
-    pub pool_id: [u8; 32],
-    pub attesters: &'a [u8],
-}
-
-impl<'a> AppendPoolAttestersArgs<'a> {
-    #[cfg(feature = "alloc")]
-    pub fn encode_vec(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(33 + self.attesters.len());
-        out.push(crate::protocol::ix::APPEND_POOL_ATTESTERS);
-        out.extend_from_slice(&self.pool_id);
-        out.extend_from_slice(self.attesters);
-        out
-    }
-
-    /// Zero-copy decode; refuses an empty or ragged entry list.
-    pub fn decode(body: &'a [u8]) -> Option<Self> {
-        let entries = body.get(32..)?;
-        if entries.is_empty() || entries.len() % POOL_ATTESTER_ENTRY_BYTES != 0 {
-            return None;
-        }
-        Some(Self {
-            pool_id: body[..32].try_into().ok()?,
-            attesters: entries,
         })
     }
 }
@@ -1943,15 +1560,13 @@ impl DepositAnonPoolLeafArgs {
     }
 }
 
-/// Instruction payload for `OPEN_ANON_POOL_TAB` (opcode `19`, `350 B` body): the pool's open claim,
-/// the compact `DRGTAB01` escrow terms, and the refund recipient. The body starts with the
-/// attested message `VERIFIED_OPEN_DOMAIN || claim.to_bytes()`, so the attestation's precompile
-/// reads it in place at [`VERIFIED_OPEN_MESSAGE_OFFSET`].
+/// Instruction payload for `OPEN_ANON_POOL_TAB` (opcode `19`, `325 B` body): the pool's open claim,
+/// the compact `DRGTAB01` escrow terms, and the refund recipient.
 ///
 /// The claim's `channel_pda` is the escrow address `[SEED_PQ_TAB, refund_owner, nonce]` with
 /// `nonce` the [`crate::tab_escrow::pool_tab_nonce`] of the expanded terms
-/// ([`PoolTabTerms::expand`]): the claim therefore binds every escrow term and the serving worker
-/// although no payer key signs the transaction.
+/// ([`PoolTabTerms::expand`]): the claim therefore binds every escrow term and the serving worker,
+/// and the spend proof binds the claim, although no payer key signs for the deposit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenAnonPoolTabArgs {
     pub claim: PoolOpenClaim,
@@ -1961,32 +1576,25 @@ pub struct OpenAnonPoolTabArgs {
 }
 
 impl OpenAnonPoolTabArgs {
-    pub const BODY_LEN: usize = VERIFIED_OPEN_MESSAGE_BYTES + PoolTabTerms::LEN + 32;
+    pub const BODY_LEN: usize = POOL_OPEN_CLAIM_BYTES + PoolTabTerms::LEN + 32;
 
     pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
         let mut out = [0u8; 1 + Self::BODY_LEN];
         out[0] = crate::protocol::ix::OPEN_ANON_POOL_TAB;
-        let m = 1 + VERIFIED_OPEN_MESSAGE_BYTES;
-        out[1..m].copy_from_slice(&self.claim.verified_open_message());
+        let m = 1 + POOL_OPEN_CLAIM_BYTES;
+        out[1..m].copy_from_slice(&self.claim.to_bytes());
         out[m..m + PoolTabTerms::LEN].copy_from_slice(&self.terms.encode());
         out[m + PoolTabTerms::LEN..].copy_from_slice(&self.refund_owner);
         out
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() != Self::BODY_LEN
-            || &body[..VERIFIED_OPEN_DOMAIN.len()] != VERIFIED_OPEN_DOMAIN
-        {
+        if body.len() != Self::BODY_LEN {
             return None;
         }
-        let claim = PoolOpenClaim::from_bytes(
-            body[VERIFIED_OPEN_DOMAIN.len()..VERIFIED_OPEN_MESSAGE_BYTES]
-                .try_into()
-                .ok()?,
-        );
-        let m = VERIFIED_OPEN_MESSAGE_BYTES;
+        let m = POOL_OPEN_CLAIM_BYTES;
         Some(Self {
-            claim,
+            claim: PoolOpenClaim::from_bytes(body[..m].try_into().ok()?),
             terms: PoolTabTerms::decode(&body[m..m + PoolTabTerms::LEN])?,
             refund_owner: body[m + PoolTabTerms::LEN..].try_into().ok()?,
         })
@@ -2016,7 +1624,7 @@ pub fn verify_merkle_inclusion_with(
 }
 
 // ---------------------------------------------------------------------------
-// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX` Pool Funding Helpers (`#![no_std]`)
+// `qsag` `PQVAULT2` `SPEND_ATOMIC_1TX_POOL` Pool Funding Helpers (`#![no_std]`)
 // ---------------------------------------------------------------------------
 
 /// Murmur3-32 Solana SBPFv3 static syscall hash (identical to `solana_define_syscall::sys_hash`).
@@ -2108,7 +1716,7 @@ pub fn qsag_migration_domain(
     keccak256_hash(&frame)
 }
 
-/// Compute the exact `SPEND_ATOMIC_1TX` anonymous-pool funding digest (`Ev80-1TX` or `Cat1-1TX`)
+/// Compute the exact `SPEND_ATOMIC_1TX_POOL` anonymous-pool funding digest (`Ev80-1TX` or `Cat1-1TX`)
 /// binding `(domain, vault, profile, pk_seed, pk_root, pool_id, id_leaf, recipient, amount, leaf)`
 /// under domain tag `QSAG.SOL.POOL.SPEND1.v2` (uses `sol_keccak256` on `target_os = "solana"`).
 ///
@@ -2165,63 +1773,80 @@ pub fn qsag_pool_spend_digest_1tx(
     Some(keccak256_hash(&frame[..p]))
 }
 
-/// Decoded `qsag` `SPEND_ATOMIC_1TX` pool-funding instruction payload (`877 B` for `Ev80-1TX`,
-/// `705 B` for `Cat1-1TX`; fits inside 1 single Solana legacy tx `<= 1,232 B`).
+/// Decoded `qsag` `SPEND_ATOMIC_1TX_POOL` pool-funding instruction (`941 B` for `Ev80-1TX`,
+/// `769 B` for `Cat1-1TX`). The `qsag` program verifies `sig` over
+/// [`qsag_pool_spend_digest_1tx`] of `pool_id` and `id_leaf`, so the deposit that follows it can
+/// insert no other leaf into no other pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QsagPoolFundingIx<'a> {
     pub profile: u8,
+    pub pool_id: [u8; 32],
+    pub id_leaf: [u8; 32],
     pub amount: u64,
     pub leaf: u32,
     pub sig: &'a [u8],
 }
 
-/// Encode a `qsag` `SPEND_ATOMIC_1TX` instruction (`[1] || amount_le8 || jorts_sig`) into `dst`,
-/// returning exact byte length (`877` for `Ev80-1TX`, `705` for `Cat1-1TX`).
+const fn qsag_atomic_sig_bytes(profile: u8) -> Option<usize> {
+    match profile {
+        QSAG_PROFILE_EV80_1TX => Some(QSAG_EV80_SIG_BYTES),
+        QSAG_PROFILE_CAT1_1TX => Some(QSAG_CAT1_SIG_BYTES),
+        _ => None,
+    }
+}
+
+/// Encode a `qsag` `SPEND_ATOMIC_1TX_POOL` instruction
+/// (`[6] || pool_id || id_leaf || amount_le8 || jorts_sig`) into `dst`, returning its length
+/// (`941` for `Ev80-1TX`, `769` for `Cat1-1TX`).
 pub fn encode_qsag_spend_atomic_1tx(
     profile: u8,
+    pool_id: &[u8; 32],
+    id_leaf: &[u8; 32],
     amount: u64,
     sig: &[u8],
     dst: &mut [u8],
 ) -> Option<usize> {
-    let want_sig = match profile {
-        QSAG_PROFILE_EV80_1TX => QSAG_EV80_SIG_BYTES,
-        QSAG_PROFILE_CAT1_1TX => QSAG_CAT1_SIG_BYTES,
-        _ => return None,
-    };
-    if sig.len() != want_sig || dst.len() < 1 + 8 + want_sig {
+    let want_sig = qsag_atomic_sig_bytes(profile)?;
+    let len = 1 + 64 + 8 + want_sig;
+    if sig.len() != want_sig || dst.len() < len || is_zero_32(pool_id) || is_zero_32(id_leaf) {
         return None;
     }
     let leaf = u32::from_le_bytes(sig[0..4].try_into().ok()?);
     if (leaf as usize) >= QSAG_MAX_LEAVES {
         return None;
     }
-    dst[0] = QSAG_OP_SPEND_ATOMIC_1TX;
-    dst[1..9].copy_from_slice(&amount.to_le_bytes());
-    dst[9..9 + want_sig].copy_from_slice(sig);
-    Some(1 + 8 + want_sig)
+    dst[0] = QSAG_OP_SPEND_ATOMIC_1TX_POOL;
+    dst[1..33].copy_from_slice(pool_id);
+    dst[33..65].copy_from_slice(id_leaf);
+    dst[65..73].copy_from_slice(&amount.to_le_bytes());
+    dst[73..len].copy_from_slice(sig);
+    Some(len)
 }
 
-/// Strictly decode a `qsag` `SPEND_ATOMIC_1TX` instruction for `profile`.
+/// Strictly decode a `qsag` `SPEND_ATOMIC_1TX_POOL` instruction for `profile`.
 pub fn decode_qsag_spend_atomic_1tx<'a>(
     ix_data: &'a [u8],
     profile: u8,
 ) -> Option<QsagPoolFundingIx<'a>> {
-    let want_sig = match profile {
-        QSAG_PROFILE_EV80_1TX => QSAG_EV80_SIG_BYTES,
-        QSAG_PROFILE_CAT1_1TX => QSAG_CAT1_SIG_BYTES,
-        _ => return None,
-    };
-    if ix_data.len() != 1 + 8 + want_sig || ix_data[0] != QSAG_OP_SPEND_ATOMIC_1TX {
+    let want_sig = qsag_atomic_sig_bytes(profile)?;
+    if ix_data.len() != 1 + 64 + 8 + want_sig || ix_data[0] != QSAG_OP_SPEND_ATOMIC_1TX_POOL {
         return None;
     }
-    let amount = u64::from_le_bytes(ix_data[1..9].try_into().ok()?);
-    let sig = &ix_data[9..];
+    let pool_id: [u8; 32] = ix_data[1..33].try_into().ok()?;
+    let id_leaf: [u8; 32] = ix_data[33..65].try_into().ok()?;
+    if is_zero_32(&pool_id) || is_zero_32(&id_leaf) {
+        return None;
+    }
+    let amount = u64::from_le_bytes(ix_data[65..73].try_into().ok()?);
+    let sig = &ix_data[73..];
     let leaf = u32::from_le_bytes(sig[0..4].try_into().ok()?);
     if (leaf as usize) >= QSAG_MAX_LEAVES {
         return None;
     }
     Some(QsagPoolFundingIx {
         profile,
+        pool_id,
+        id_leaf,
         amount,
         leaf,
         sig,
@@ -2385,44 +2010,9 @@ impl SparseAnonPoolTree {
 mod tests {
     use super::*;
     use alloc::vec;
-    use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-    use crate::ed25519_strict::strict_point;
 
-    /// `m` attester keys; slot `i` is in vendor `vendor_of(i)`.
-    fn roster(m: usize, vendor_of: impl Fn(usize) -> u8) -> (Vec<SigningKey>, Vec<PoolAttester>) {
-        let sks: Vec<SigningKey> = (0..m)
-            .map(|i| SigningKey::from_bytes(&[0x31 + i as u8; 32]))
-            .collect();
-        let entries = sks
-            .iter()
-            .enumerate()
-            .map(|(i, sk)| PoolAttester {
-                key: sk.verifying_key().to_bytes(),
-                vendor: vendor_of(i),
-            })
-            .collect();
-        (sks, entries)
-    }
-
-    const POLICY_2_OF_3: PoolQuorumPolicy = PoolQuorumPolicy {
-        threshold_k: 2,
-        num_attesters: 3,
-        max_per_vendor: 1,
-    };
-
-    /// The classic pool: three attesters in vendors `1`, `2`, `3`, any two of them open.
-    fn attester_keys() -> (Vec<SigningKey>, PoolVaultState<Box<[u8]>>) {
-        let (sks, entries) = roster(3, |i| i as u8 + 1);
-        let vault =
-            PoolVaultState::new_boxed(&[0x11; 32], 254, &POLICY_2_OF_3, &entries, strict_point)
-                .unwrap();
-        (sks, vault)
-    }
-
-    fn verify_strict(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
-        VerifyingKey::from_bytes(pk)
-            .is_ok_and(|vk| vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
-    }
+    const GATE: PoolSpendGate =
+        PoolSpendGate { verifier_program: [0xD5; 32], spend_vk_digest: [0x7C; 32] };
 
     fn pool_tab_terms() -> PoolTabTerms {
         PoolTabTerms {
@@ -2433,83 +2023,6 @@ mod tests {
             claim_grace_slots: crate::tab_escrow::MIN_CLAIM_GRACE_SLOTS,
             model_id: 1,
         }
-    }
-
-    fn open_ix_data(claim: &PoolOpenClaim) -> Vec<u8> {
-        OpenAnonPoolTabArgs { claim: *claim, terms: pool_tab_terms(), refund_owner: [0xF6; 32] }
-            .encode_bytes()
-            .to_vec()
-    }
-
-    /// Solana's `Ed25519SigVerify` precompile over a transaction's instruction datas: every
-    /// `(signature, pubkey, message)` triple, resolved through its offsets (`u16::MAX` = the
-    /// precompile's own data), must verify.
-    fn precompile_accepts(ix_datas: &[&[u8]], precompile_index: usize) -> bool {
-        let d = ix_datas[precompile_index];
-        if d.len() < 2 {
-            return false;
-        }
-        let slice = |ix: u16, off: u16, len: usize| -> Option<&[u8]> {
-            let src = if ix == u16::MAX {
-                d
-            } else {
-                *ix_datas.get(usize::from(ix))?
-            };
-            src.get(usize::from(off)..usize::from(off) + len)
-        };
-        (0..usize::from(d[0])).all(|i| {
-            let at = 2 + 14 * i;
-            let f = |k: usize| u16::from_le_bytes([d[at + 2 * k], d[at + 2 * k + 1]]);
-            let (Some(sig), Some(pk), Some(msg)) = (
-                slice(f(1), f(0), 64),
-                slice(f(3), f(2), 32),
-                slice(f(6), f(4), usize::from(f(5))),
-            ) else {
-                return false;
-            };
-            let Ok(vk) = VerifyingKey::from_bytes(pk.try_into().unwrap()) else {
-                return false;
-            };
-            vk.verify_strict(msg, &Signature::from_bytes(sig.try_into().unwrap()))
-                .is_ok()
-        })
-    }
-
-    /// Precompile data with attester slots `signers` signing `claim`, for an open instruction at
-    /// transaction index `1` (the precompile at `0`).
-    fn attest(sks: &[SigningKey], claim: &PoolOpenClaim, signers: &[usize]) -> Vec<u8> {
-        let msg = claim.verified_open_message();
-        let pairs: Vec<_> = signers
-            .iter()
-            .map(|&i| {
-                (
-                    sks[i].verifying_key().to_bytes(),
-                    sks[i].sign(&msg).to_bytes(),
-                )
-            })
-            .collect();
-        encode_verified_open_attestation(&pairs, 1).unwrap()
-    }
-
-    fn attestation<'a>(precompile: &'a [u8], open: &'a [u8]) -> OpenAttestation<'a> {
-        OpenAttestation {
-            ed25519_program_id: &crate::protocol::ED25519_PROGRAM_ID,
-            ed25519_ix_data: precompile,
-            open_ix_index: 1,
-            open_ix_data: open,
-        }
-    }
-
-    fn check(
-        vault: &PoolVaultState<Box<[u8]>>,
-        claim: &PoolOpenClaim,
-        att: &OpenAttestation<'_>,
-    ) -> Result<u32, AnonPoolError> {
-        check_verified_open_attestation(vault, claim, att, strict_point)
-    }
-
-    fn mask(slots: &[usize]) -> u32 {
-        slots.iter().fold(0, |m, &s| m | (1 << s))
     }
 
     #[test]
@@ -2532,6 +2045,7 @@ mod tests {
             payment_mint: [0x00; 32],
             denomination: 100_000_000,
             qsag_vault: [0x22; 32],
+            qsag_program: [0x2B; 32],
             depth: ANON_POOL_DEPTH as u8,
             bump: 254,
         };
@@ -2590,8 +2104,8 @@ mod tests {
             );
         }
 
-        // Exact 9,974 B layout (< 10,240 B one-CPI PDA allocation), re-init refusal, and strict encoding checks.
-        assert_eq!(ANON_POOL_STATE_LEN, 9_974);
+        // Exact 10,006 B layout (< 10,240 B one-CPI PDA allocation), re-init refusal, and strict encoding checks.
+        assert_eq!(ANON_POOL_STATE_LEN, 10_006);
         assert!(ANON_POOL_STATE_LEN < 10_240);
         assert_eq!(
             AnonPoolState::init(&mut acct.clone()[..], &params).err(),
@@ -2613,6 +2127,14 @@ mod tests {
         assert_eq!(pool.current_root(), *roots.last().unwrap());
         assert_eq!(pool.next_leaf_index(), RECENT_ROOTS_CAP as u32 + 6);
         assert_eq!(pool.qsag_vault(), &params.qsag_vault);
+        assert_eq!(pool.qsag_program(), &params.qsag_program);
+        // A funding vault with no pinned program, or the reverse, is not a pool.
+        for (qsag_vault, qsag_program) in [([0x22; 32], [0u8; 32]), ([0u8; 32], [0x2B; 32])] {
+            assert_eq!(
+                AnonPoolState::new_boxed(&AnonPoolParams { qsag_vault, qsag_program, ..params }).err(),
+                Some(AnonPoolError::UnpinnedQsagProgram)
+            );
+        }
 
         // Verify `#![no_std]` spend_ticket_nonce & redelegation_ticket_nonce match official blake3 crate.
         let want_spend_key = *blake3::hash(POOL_SPEND_NONCE_DOMAIN).as_bytes();
@@ -2686,20 +2208,45 @@ mod tests {
         let mut fake_ev80_sig = [0xABu8; QSAG_EV80_SIG_BYTES];
         fake_ev80_sig[0..4].copy_from_slice(&42u32.to_le_bytes());
         let mut ix = [0u8; QSAG_EV80_SPEND_IX_BYTES];
-        let n = encode_qsag_spend_atomic_1tx(QSAG_PROFILE_EV80_1TX, 100_000_000, &fake_ev80_sig, &mut ix)
-            .expect("encode Ev80-1TX");
-        assert_eq!(n, 877);
-        // 204 B Solana legacy tx envelope + 877 B ix = 1,081 B <= 1,232 B MTU!
+        let (bound_pool, bound_leaf) = ([0x11u8; 32], [0x77u8; 32]);
+        let n = encode_qsag_spend_atomic_1tx(
+            QSAG_PROFILE_EV80_1TX,
+            &bound_pool,
+            &bound_leaf,
+            100_000_000,
+            &fake_ev80_sig,
+            &mut ix,
+        )
+        .expect("encode Ev80-1TX");
+        assert_eq!(n, 941);
+        // 204 B Solana legacy tx envelope + 941 B ix = 1,145 B <= 1,232 B MTU!
         assert!(204 + n <= 1_232);
 
         let dec = decode_qsag_spend_atomic_1tx(&ix, QSAG_PROFILE_EV80_1TX).expect("decode");
+        assert_eq!((dec.pool_id, dec.id_leaf), (bound_pool, bound_leaf));
+        // The plain `SPEND_ATOMIC_1TX` opcode, whose signature covers no pool or leaf, and a
+        // zero pool or leaf are not pool funding.
+        let mut plain = ix;
+        plain[0] = 1;
+        assert!(decode_qsag_spend_atomic_1tx(&plain, QSAG_PROFILE_EV80_1TX).is_none());
+        let mut unbound = ix;
+        unbound[33..65].fill(0);
+        assert!(decode_qsag_spend_atomic_1tx(&unbound, QSAG_PROFILE_EV80_1TX).is_none());
         assert_eq!(dec.amount, 100_000_000);
         assert_eq!(dec.leaf, 42);
         assert_eq!(dec.sig, &fake_ev80_sig[..]);
 
         // Out-of-range leaf >= 1024 rejected.
         fake_ev80_sig[0..4].copy_from_slice(&(QSAG_MAX_LEAVES as u32).to_le_bytes());
-        assert!(encode_qsag_spend_atomic_1tx(QSAG_PROFILE_EV80_1TX, 100_000_000, &fake_ev80_sig, &mut ix).is_none());
+        assert!(encode_qsag_spend_atomic_1tx(
+            QSAG_PROFILE_EV80_1TX,
+            &bound_pool,
+            &bound_leaf,
+            100_000_000,
+            &fake_ev80_sig,
+            &mut ix
+        )
+        .is_none());
 
         let dom = qsag_migration_domain(&[1; 32], &[2; 32], &[3; 32]);
         let pool_id = [0x11; 32];
@@ -2809,6 +2356,7 @@ mod tests {
                 payment_mint: [0u8; 32],
                 denomination: 1,
                 qsag_vault: [0x32; 32],
+                qsag_program: [0x2B; 32],
                 depth: ANON_POOL_DEPTH as u8,
                 bump: 255,
             },
@@ -2850,6 +2398,7 @@ mod tests {
                 payment_mint: [0u8; 32],
                 denomination,
                 qsag_vault,
+                qsag_program: [0x2B; 32],
                 depth: ANON_POOL_DEPTH as u8,
                 bump: 254,
             },
@@ -2887,17 +2436,20 @@ mod tests {
         let raw_sig = sig.to_bytes();
         assert_eq!(raw_sig.len(), EV80_SIG_BYTES);
 
-        // Encode into exact 877 B `SPEND_ATOMIC_1TX` instruction and verify via `verify_jorts_ev80_wire`.
+        // Encode into the exact 941 B `SPEND_ATOMIC_1TX_POOL` instruction and verify via `verify_jorts_ev80_wire`.
         let mut ix = [0u8; QSAG_EV80_SPEND_IX_BYTES];
         let ix_len = encode_qsag_spend_atomic_1tx(
             QSAG_PROFILE_EV80_1TX,
+            &pool_id,
+            &deposited_leaf,
             denomination,
             &raw_sig,
             &mut ix,
         )
         .unwrap();
-        assert_eq!(ix_len, 877);
+        assert_eq!(ix_len, 941);
         let dec = decode_qsag_spend_atomic_1tx(&ix, QSAG_PROFILE_EV80_1TX).unwrap();
+        assert_eq!((dec.pool_id, dec.id_leaf), (pool_id, deposited_leaf));
         let sig_arr: &[u8; EV80_SIG_BYTES] = dec.sig.try_into().unwrap();
         assert_eq!(
             verify_jorts_ev80_wire(&HostKeccak256, pk_seed, pk_root, &spend_digest, sig_arr),
@@ -2965,13 +2517,13 @@ mod tests {
     fn zero_copy_pool_ops_match_boxed_byte_for_byte_and_codecs_roundtrip() {
         let pool_id = [0x42u8; 32];
         let qsag_vault = [0x24u8; 32];
-        let (_, entries) = roster(3, |i| i as u8 + 1);
         let denom = 50_000_000u64;
         let params = AnonPoolParams {
             pool_id,
             payment_mint: [0u8; 32],
             denomination: denom,
             qsag_vault,
+            qsag_program: [0x2B; 32],
             depth: ANON_POOL_FAST_DEPTH as u8,
             bump: 251,
         };
@@ -3047,35 +2599,21 @@ mod tests {
             Err(AnonPoolError::UnknownRoot)
         );
 
-        // Instruction argument codecs roundtrip (the vault itself is covered by
-        // `zero_copy_vault_roster_init_append_and_strict_load`).
-        let packed = pack_pool_attesters(&entries);
+        // Instruction argument codecs roundtrip.
         let init_args = InitAnonPoolArgs {
             pool_id,
             payment_mint: [0u8; 32],
             denomination: denom,
             qsag_vault,
+            qsag_program: [0x2B; 32],
             depth: ANON_POOL_DEPTH as u8,
-            policy: POLICY_2_OF_3,
-            attesters: &packed,
+            gate: GATE,
         };
-        let enc_init = init_args.encode_vec();
-        assert_eq!(enc_init.len(), 1 + 108 + 99);
+        let enc_init = init_args.encode_bytes();
+        assert_eq!(enc_init.len(), 1 + 201);
         assert_eq!(enc_init[0], crate::protocol::ix::INIT_ANON_POOL);
         assert_eq!(InitAnonPoolArgs::decode(&enc_init[1..]), Some(init_args));
         assert!(InitAnonPoolArgs::decode(&enc_init[1..enc_init.len() - 1]).is_none());
-        let append = AppendPoolAttestersArgs {
-            pool_id,
-            attesters: &packed[33..],
-        };
-        let enc_append = append.encode_vec();
-        assert_eq!(enc_append[0], crate::protocol::ix::APPEND_POOL_ATTESTERS);
-        assert_eq!(
-            AppendPoolAttestersArgs::decode(&enc_append[1..]),
-            Some(append)
-        );
-        assert!(AppendPoolAttestersArgs::decode(&enc_append[1..33]).is_none());
-        assert!(AppendPoolAttestersArgs::decode(&enc_append[1..enc_append.len() - 2]).is_none());
 
         let dep_args = DepositAnonPoolLeafArgs {
             funding_mode: DEPOSIT_MODE_QSAG_ATOMIC_1TX,
@@ -3089,20 +2627,13 @@ mod tests {
         let open_args =
             OpenAnonPoolTabArgs { claim, terms: pool_tab_terms(), refund_owner: [0xF6; 32] };
         let enc_open = open_args.encode_bytes();
-        assert_eq!(enc_open.len(), 1 + 350);
+        assert_eq!(enc_open.len(), 1 + 325);
         assert_eq!(enc_open[0], crate::protocol::ix::OPEN_ANON_POOL_TAB);
         let dec_open = OpenAnonPoolTabArgs::decode(&enc_open[1..]).unwrap();
         assert_eq!(dec_open, open_args);
         assert_eq!(dec_open.claim, claim);
-        // The attested message sits in place right after the opcode.
-        let m = usize::from(VERIFIED_OPEN_MESSAGE_OFFSET);
-        assert_eq!(
-            &enc_open[m..m + VERIFIED_OPEN_MESSAGE_BYTES],
-            &claim.verified_open_message()[..]
-        );
-        let mut wrong_domain = enc_open;
-        wrong_domain[1] ^= 1;
-        assert!(OpenAnonPoolTabArgs::decode(&wrong_domain[1..]).is_none());
+        assert_eq!(&enc_open[1..1 + POOL_OPEN_CLAIM_BYTES], &claim.to_bytes()[..]);
+        assert!(OpenAnonPoolTabArgs::decode(&enc_open[1..enc_open.len() - 1]).is_none());
     }
 
     #[test]
@@ -3112,6 +2643,7 @@ mod tests {
             payment_mint: [0; 32],
             denomination: 1,
             qsag_vault: [0x22; 32],
+            qsag_program: [0x2B; 32],
             depth: ANON_POOL_DEPTH as u8,
             bump: 254,
         };
@@ -3211,544 +2743,237 @@ mod tests {
         }
     }
 
+    fn receipt(vk: &[u8; 32], root: &[u8; 32]) -> [u8; ZK_RECEIPT_BYTES] {
+        let mut r = [0u8; ZK_RECEIPT_BYTES];
+        r[..8].copy_from_slice(&ZK_RECEIPT_MAGIC);
+        r[8..40].copy_from_slice(vk);
+        r[40..72].copy_from_slice(root);
+        r[72..74].copy_from_slice(&1u16.to_le_bytes());
+        r[74] = ZK_RECEIPT_TIER;
+        r[76..80].copy_from_slice(&40_000u32.to_le_bytes());
+        r
+    }
+
     #[test]
-    fn verified_open_attestation_layout_and_rejections() {
-        let (sks, vault) = attester_keys();
-        assert_eq!(VERIFIED_OPEN_MESSAGE_BYTES, 226);
-        assert_eq!(verified_open_attestation_len(2), 222);
-        assert_eq!(verified_open_attestation_len(POOL_ATTEST_K_MAX), 552);
-
+    fn spend_statement_layout_matches_the_verifier_public_io_encoding() {
         let claim = test_claim();
-        let open = open_ix_data(&claim);
-        for pair in [[0, 1], [0, 2], [1, 2], [2, 0]] {
-            let pre = attest(&sks, &claim, &pair);
-            assert!(precompile_accepts(&[&pre, &open], 0));
-            assert_eq!(
-                check(&vault, &claim, &attestation(&pre, &open)),
-                Ok(mask(&pair))
-            );
-        }
+        let program = [0xA9u8; 32];
+        let mut pre = Vec::new();
+        pre.extend_from_slice(POOL_SPEND_BINDING_DOMAIN);
+        pre.extend_from_slice(&program);
+        pre.extend_from_slice(&claim.to_bytes());
+        let binding = keccak256(&pre);
+        assert_eq!(claim.spend_binding(&program), binding);
 
-        let good = attest(&sks, &claim, &[0, 1]);
-        // One attester twice is not a quorum.
-        let twice = attest(&sks, &claim, &[2, 2]);
-        assert!(precompile_accepts(&[&twice, &open], 0));
-        assert_eq!(
-            check(&vault, &claim, &attestation(&twice, &open)),
-            Err(AnonPoolError::AttestationSigner)
-        );
-        // A valid signature by a key outside the pinned set.
-        let outsider = SigningKey::from_bytes(&[0x77; 32]);
-        let msg = claim.verified_open_message();
-        let foreign = encode_verified_open_attestation(
-            &[
-                (sks[0].verifying_key().to_bytes(), sks[0].sign(&msg).to_bytes()),
-                (outsider.verifying_key().to_bytes(), outsider.sign(&msg).to_bytes()),
-            ],
-            1,
-        )
-        .unwrap();
-        assert!(precompile_accepts(&[&foreign, &open], 0));
-        assert_eq!(
-            check(&vault, &claim, &attestation(&foreign, &open)),
-            Err(AnonPoolError::AttestationSigner)
-        );
-        // Not the precompile.
-        let other_program = [0x42u8; 32];
-        let not_pre = OpenAttestation {
-            ed25519_program_id: &other_program,
-            ..attestation(&good, &open)
-        };
-        assert_eq!(
-            check(&vault, &claim, &not_pre),
-            Err(AnonPoolError::AttestationNotPrecompile)
-        );
-        // A relayer that changes the claim cannot reuse the signatures: the open instruction would
-        // carry a message they do not sign (the precompile fails the transaction), and keeping the
-        // signed bytes while claiming something else fails the message check.
-        let forged = PoolOpenClaim {
-            chan_nym: [0x52; 32],
-            ..claim
-        };
-        let forged_open = open_ix_data(&forged);
-        assert!(!precompile_accepts(&[&good, &forged_open], 0));
-        assert_eq!(
-            check(&vault, &forged, &attestation(&good, &open)),
-            Err(AnonPoolError::AttestationMessageMismatch)
-        );
-        // Offsets reading the message from another instruction (where the attacker placed bytes
-        // the attesters signed for a different claim) are refused.
-        let mut elsewhere = good.clone();
-        for i in 0..2 {
-            let at = 2 + 14 * i + 12;
-            elsewhere[at..at + 2].copy_from_slice(&2u16.to_le_bytes());
+        // `dsig_solana_sbf::prover::encode_public_io`: count, then `(index, value)` pairs.
+        let words = claim.spend_public_words(&program);
+        let mut block = Vec::new();
+        block.extend_from_slice(&12u16.to_le_bytes());
+        for (i, w) in words.iter().enumerate() {
+            block.extend_from_slice(&(i as u16).to_le_bytes());
+            block.extend_from_slice(&w.to_le_bytes());
         }
-        assert!(precompile_accepts(&[&elsewhere, &forged_open, &open], 0));
-        assert_eq!(
-            check(&vault, &forged, &attestation(&elsewhere, &forged_open)),
-            Err(AnonPoolError::AttestationMessageMismatch)
-        );
-        // Signature read from another instruction, fewer or more than `k` signatures, a wrong
-        // length, or a non-canonical scalar (`S + L`).
-        let mut sig_elsewhere = good.clone();
-        sig_elsewhere[2 + 2..2 + 4].copy_from_slice(&1u16.to_le_bytes());
-        assert_eq!(
-            check(&vault, &claim, &attestation(&sig_elsewhere, &open)),
-            Err(AnonPoolError::MalformedAttestation)
-        );
-        let mut one = good.clone();
-        one[0] = 1;
-        assert_eq!(
-            check(&vault, &claim, &attestation(&one, &open)),
-            Err(AnonPoolError::MalformedAttestation)
-        );
-        let three = attest(&sks, &claim, &[0, 1, 2]);
-        assert!(precompile_accepts(&[&three, &open], 0));
-        assert_eq!(
-            check(&vault, &claim, &attestation(&three, &open)),
-            Err(AnonPoolError::MalformedAttestation)
-        );
-        assert_eq!(
-            check(&vault, &claim, &attestation(&good[..221], &open)),
-            Err(AnonPoolError::MalformedAttestation)
-        );
-        let mut high_s = good.clone();
-        let s_at = 2 + 28 + 32 + 32;
-        let mut carry = 0u16;
-        let l_order: [u8; 32] = [
-            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
-            0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+        assert_eq!(&claim.spend_public_io(&program)[..], &block[..]);
+        let value_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(&value_bytes[..32], &claim.pool_root[..]);
+        assert_eq!(&value_bytes[32..64], &claim.nullifier[..]);
+        assert_eq!(&value_bytes[64..], &binding[..]);
+
+        // `dsig_solana_sbf::slab::compute_statements_root` for `B = 1`.
+        let mut root_in = vec![1u8, 0];
+        root_in.extend_from_slice(&keccak256(&block));
+        assert_eq!(claim.spend_statements_root(&program), keccak256(&root_in));
+
+        // Every claim field and the program move the statement.
+        let base = claim.spend_statements_root(&program);
+        let variants = [
+            PoolOpenClaim { pool_id: [0x12; 32], ..claim },
+            PoolOpenClaim { depth: 19, ..claim },
+            PoolOpenClaim { pool_root: [0x22; 32], ..claim },
+            PoolOpenClaim { ticket_nonce: [0x32; 32], ..claim },
+            PoolOpenClaim { nullifier: [0x42; 32], ..claim },
+            PoolOpenClaim { chan_nym: [0x52; 32], ..claim },
+            PoolOpenClaim { channel_pda: [0x62; 32], ..claim },
+            PoolOpenClaim { amount: 8, ..claim },
         ];
-        for k in 0..32 {
-            let v = u16::from(high_s[s_at + k]) + u16::from(l_order[k]) + carry;
-            high_s[s_at + k] = v as u8;
-            carry = v >> 8;
+        for v in &variants {
+            assert_ne!(v.spend_statements_root(&program), base);
         }
-        if carry == 0 {
-            assert_eq!(
-                check(&vault, &claim, &attestation(&high_s, &open)),
-                Err(AnonPoolError::MalformedAttestation)
-            );
-        }
-        assert_eq!(
-            encode_verified_open_attestation(&[], 1),
-            Err(AnonPoolError::MalformedAttestation)
-        );
-        assert_eq!(
-            encode_verified_open_attestation(&[([1; 32], [2; 64]); POOL_ATTEST_K_MAX + 1], 1),
-            Err(AnonPoolError::MalformedAttestation)
-        );
+        assert_ne!(claim.spend_statements_root(&[0xAA; 32]), base);
     }
 
     #[test]
-    fn quorum_policy_and_roster_rules_refuse_n_of_n_and_single_vendor_pools() {
-        let pol = |k: u8, m: u8, c: u8| PoolQuorumPolicy {
-            threshold_k: k,
-            num_attesters: m,
-            max_per_vendor: c,
-        };
-        for ok in [
-            pol(1, 2, 1),
-            pol(2, 3, 1),
-            pol(3, 7, 2),
-            pol(5, 16, 2),
-            pol(5, 32, 4),
-        ] {
-            assert_eq!(ok.validate(), Ok(()), "{ok:?}");
-        }
-        for bad in [
-            pol(0, 3, 1),
-            pol(6, 16, 2),
-            pol(3, 2, 1),
-            pol(2, 33, 1),
-            pol(2, 3, 0),
-            pol(2, 3, 2),
-            pol(1, 3, 2),
-            pol(5, 16, 5),
-        ] {
-            assert_eq!(
-                bad.validate(),
-                Err(AnonPoolError::InvalidQuorumPolicy),
-                "{bad:?}"
-            );
-        }
-
-        let with = |policy: PoolQuorumPolicy, vendor_of: &dyn Fn(usize) -> u8| {
-            let (_, entries) = roster(usize::from(policy.num_attesters), vendor_of);
-            validate_pool_roster(&policy, &entries, strict_point)
-        };
-        // The classic 2-of-3 across three vendors survives any one vendor going dark.
-        assert_eq!(with(POLICY_2_OF_3, &|i| i as u8 + 1), Ok(()));
-        // `k = M` is all-of-N: mathematically uncompletable under vendor-outage liveness,
-        // so it is rejected immediately at policy validation (before creating a bricked PDA).
-        assert_eq!(
-            pol(3, 3, 2).validate(),
-            Err(AnonPoolError::InvalidQuorumPolicy)
-        );
-        assert_eq!(
-            with(pol(3, 3, 2), &|i| i as u8 + 1),
-            Err(AnonPoolError::InvalidQuorumPolicy)
-        );
-        assert_eq!(
-            pol(1, 1, 1).validate(),
-            Err(AnonPoolError::InvalidQuorumPolicy)
-        );
-        assert_eq!(
-            with(pol(1, 1, 1), &|_| 7),
-            Err(AnonPoolError::InvalidQuorumPolicy)
-        );
-        // Keys all in one vendor (with valid M > k) fail vendor-liveness at roster check.
-        assert_eq!(
-            with(pol(1, 2, 1), &|_| 7),
-            Err(AnonPoolError::InvalidAttesters)
-        );
-        assert_eq!(with(pol(1, 2, 1), &|i| i as u8 + 1), Ok(()));
-        assert_eq!(
-            with(pol(5, 16, 2), &|_| 1),
-            Err(AnonPoolError::InvalidAttesters)
-        );
-        // Two vendors with `max_per_vendor = 2` give at most 2 usable signers after one goes dark.
-        assert_eq!(
-            with(pol(3, 8, 2), &|i| (i % 2) as u8 + 1),
-            Err(AnonPoolError::InvalidAttesters)
-        );
-        // Four vendors of four: `4 * 2 - 2 = 6 >= 5`.
-        assert_eq!(with(pol(5, 16, 2), &|i| (i % 4) as u8 + 1), Ok(()));
-        // Zero vendor, zero, repeated or small-order key, wrong count.
-        let (_, entries) = roster(3, |i| i as u8 + 1);
-        let mut small_order = [0u8; 32];
-        small_order[0] = 1;
-        for (slot, bad) in [
-            (
-                0,
-                PoolAttester {
-                    vendor: 0,
-                    ..entries[0]
-                },
-            ),
-            (
-                1,
-                PoolAttester {
-                    key: entries[0].key,
-                    ..entries[1]
-                },
-            ),
-            (
-                2,
-                PoolAttester {
-                    key: [0; 32],
-                    ..entries[2]
-                },
-            ),
-            (
-                2,
-                PoolAttester {
-                    key: small_order,
-                    ..entries[2]
-                },
-            ),
-        ] {
-            let mut e = entries.clone();
-            e[slot] = bad;
-            assert_eq!(
-                validate_pool_roster(&POLICY_2_OF_3, &e, strict_point),
-                Err(AnonPoolError::InvalidAttesters)
-            );
-        }
-        assert_eq!(
-            validate_pool_roster(&POLICY_2_OF_3, &entries[..2], strict_point),
-            Err(AnonPoolError::InvalidAttesters)
-        );
-    }
-
-    #[test]
-    fn zero_copy_vault_roster_init_append_and_strict_load() {
-        assert_eq!(POOL_VAULT_STATE_LEN, 1_128);
-        let pool_id = [0x42u8; 32];
-        let policy = PoolQuorumPolicy {
-            threshold_k: 5,
-            num_attesters: 32,
-            max_per_vendor: 2,
-        };
-        let (sks, entries) = roster(32, |i| (i % 4) as u8 + 1);
-        let packed = pack_pool_attesters(&entries);
-        let mut buf = vec![0u8; POOL_VAULT_STATE_LEN];
-        let mut vault = PoolVaultState::init(&mut buf[..], &pool_id, 249, &policy).unwrap();
-        assert_eq!(vault.roster_len(), 0);
-        assert!(!vault.is_roster_complete());
-        // Ragged, overflowing, or internally repeated chunks are refused without writing.
-        assert_eq!(
-            vault.append_attesters(&packed[..40], strict_point),
-            Err(AnonPoolError::InvalidAttesters)
-        );
-        let mut dup = packed[..66].to_vec();
-        dup.copy_within(0..32, 33);
-        assert_eq!(
-            vault.append_attesters(&dup, strict_point),
-            Err(AnonPoolError::InvalidAttesters)
-        );
-        assert_eq!(vault.roster_len(), 0);
-        // Init carries 24, an append the other 8.
-        let split = INIT_ANON_POOL_MAX_ATTESTERS * POOL_ATTESTER_ENTRY_BYTES;
-        assert_eq!(
-            vault.append_attesters(&packed[..split], strict_point),
-            Ok(false)
-        );
-        assert_eq!(vault.roster_len(), 24);
-        // Opens are refused while the roster is incomplete.
+    fn spend_receipt_gate_accepts_only_the_pinned_verifier_key_and_statement() {
         let claim = test_claim();
-        let open = open_ix_data(&claim);
-        let pre = attest(&sks, &claim, &[0, 1, 2, 3, 4]);
+        let program = [0xA9u8; 32];
+        let root = claim.spend_statements_root(&program);
+        let good = receipt(&GATE.spend_vk_digest, &root);
+        let check = |from: &[u8; 32], r: &[u8]| check_spend_receipt(&GATE, &claim, &program, from, r);
+        assert_eq!(check(&GATE.verifier_program, &good), Ok(()));
+
+        // Return data set by any other program, truncated, or with another magic.
+        assert_eq!(check(&program, &good), Err(AnonPoolError::SpendReceiptMissing));
+        assert_eq!(check(&GATE.verifier_program, &[]), Err(AnonPoolError::SpendReceiptMissing));
         assert_eq!(
-            check_verified_open_attestation(
-                &vault,
-                &claim,
-                &attestation(&pre, &open),
-                strict_point
+            check(&GATE.verifier_program, &good[..79]),
+            Err(AnonPoolError::SpendReceiptMissing)
+        );
+        let mut bad = good;
+        bad[7] = b'1';
+        assert_eq!(check(&GATE.verifier_program, &bad), Err(AnonPoolError::SpendReceiptMissing));
+        let mut bad = good;
+        bad[75] = 1;
+        assert_eq!(check(&GATE.verifier_program, &bad), Err(AnonPoolError::SpendReceiptMissing));
+
+        // A verified proof of some other circuit.
+        assert_eq!(
+            check(&GATE.verifier_program, &receipt(&[0x7D; 32], &root)),
+            Err(AnonPoolError::SpendReceiptVkMismatch)
+        );
+
+        // The pinned circuit proven for another claim, another program, a batch, or another tier.
+        let other = PoolOpenClaim { channel_pda: [0x62; 32], ..claim };
+        assert_eq!(
+            check(
+                &GATE.verifier_program,
+                &receipt(&GATE.spend_vk_digest, &other.spend_statements_root(&program))
             ),
-            Err(AnonPoolError::RosterIncomplete)
-        );
-        assert!(OpenQuorumBuilder::new(&vault, &claim).is_err());
-        // A key already pinned by the first chunk is refused in the second.
-        let mut again = packed[split..].to_vec();
-        again[..32].copy_from_slice(&entries[3].key);
-        assert_eq!(
-            vault.append_attesters(&again, strict_point),
-            Err(AnonPoolError::InvalidAttesters)
+            Err(AnonPoolError::SpendReceiptStatementMismatch)
         );
         assert_eq!(
-            vault.append_attesters(&packed[split..], strict_point),
-            Ok(true)
+            check_spend_receipt(&GATE, &claim, &[0xAA; 32], &GATE.verifier_program, &good),
+            Err(AnonPoolError::SpendReceiptStatementMismatch)
         );
-        assert!(vault.is_roster_complete());
+        let mut bad = good;
+        bad[72] = 2;
         assert_eq!(
-            vault.append_attesters(&packed[..33], strict_point),
-            Err(AnonPoolError::InvalidAttesters)
+            check(&GATE.verifier_program, &bad),
+            Err(AnonPoolError::SpendReceiptStatementMismatch)
         );
-        vault.set_liability_lamports(3 * 50_000_000);
-        vault.set_total_deposits(5);
-        vault.set_total_opens(2);
+        let mut bad = good;
+        bad[74] = 2;
         assert_eq!(
-            check_verified_open_attestation(
-                &vault,
-                &claim,
-                &attestation(&pre, &open),
-                strict_point
-            ),
-            Ok(mask(&[0, 1, 2, 3, 4]))
-        );
-
-        let ro = PoolVaultState::load_strict(&buf[..], strict_point).unwrap();
-        assert_eq!(ro.pool_id(), &pool_id);
-        assert_eq!(ro.policy(), policy);
-        assert_eq!(
-            (
-                ro.liability_lamports(),
-                ro.total_deposits(),
-                ro.total_opens(),
-                ro.bump()
-            ),
-            (150_000_000, 5, 2, 249)
-        );
-        assert_eq!(ro.attesters().collect::<Vec<_>>(), entries);
-        assert_eq!(ro.slot_of(&entries[17].key), Some(17));
-        assert_eq!(ro.slot_of(&[0x99; 32]), None);
-        let boxed =
-            PoolVaultState::new_boxed(&pool_id, 249, &policy, &entries, strict_point).unwrap();
-        assert_eq!(&boxed.as_bytes()[72..], &buf[72..]);
-        assert!(PoolVaultState::init(&mut buf[..], &pool_id, 249, &policy).is_err());
-
-        // Tampering: a wrong discriminator, policy, padding, or roster length fails `load`; a
-        // repeated key or a non-zero unwritten slot fails `load_strict`.
-        let tamper = |at: usize, v: u8| {
-            let mut b = buf.clone();
-            b[at] = v;
-            b
-        };
-        assert!(PoolVaultState::load(&tamper(7, b'2')[..]).is_none());
-        assert!(PoolVaultState::load(&tamper(vault_off::THRESHOLD_K, 6)[..]).is_none());
-        assert!(PoolVaultState::load(&tamper(vault_off::MAX_PER_VENDOR, 5)[..]).is_none());
-        assert!(PoolVaultState::load(&tamper(vault_off::PAD + 1, 1)[..]).is_none());
-        assert!(PoolVaultState::load(&tamper(vault_off::ROSTER_LEN, 33)[..]).is_none());
-        let mut short = tamper(vault_off::ROSTER_LEN, 31);
-        assert!(PoolVaultState::load(&short[..]).is_some());
-        assert!(PoolVaultState::load_strict(&short[..], strict_point).is_none());
-        short[vault_off::ROSTER + 31 * 33..].fill(0);
-        assert!(PoolVaultState::load_strict(&short[..], strict_point).is_some());
-        let mut rep = buf.clone();
-        rep.copy_within(
-            vault_off::ROSTER..vault_off::ROSTER + 32,
-            vault_off::ROSTER + 33,
-        );
-        assert!(PoolVaultState::load(&rep[..]).is_some());
-        assert!(PoolVaultState::load_strict(&rep[..], strict_point).is_none());
-    }
-
-    /// `k = 5` of `M = 16` (four vendors of four, at most two signers per vendor): eleven of the
-    /// sixteen pinned attesters are dead, lying, replaying or vendor-surplus, a rogue outsider
-    /// answers too, and the responses arrive liars-first. The quorum completes from the five
-    /// honest diverse answers; nothing it accepts can fail the precompile or the on-chain check.
-    #[test]
-    fn k5_of_m16_quorum_completes_past_eleven_dead_or_lying_peers() {
-        let policy = PoolQuorumPolicy {
-            threshold_k: 5,
-            num_attesters: 16,
-            max_per_vendor: 2,
-        };
-        let (sks, entries) = roster(16, |i| (i % 4) as u8 + 1);
-        let vault =
-            PoolVaultState::new_boxed(&[0x11; 32], 254, &policy, &entries, strict_point).unwrap();
-        let claim = test_claim();
-        let msg = claim.verified_open_message();
-        let other = PoolOpenClaim { amount: 8, ..claim }.verified_open_message();
-        let pk = |i: usize| sks[i].verifying_key().to_bytes();
-        let sign = |i: usize, m: &[u8]| sks[i].sign(m).to_bytes();
-        let rogue = SigningKey::from_bytes(&[0xEE; 32]);
-
-        // Slots 0..=3 dead (never answer). Vendor of slot i is i % 4 + 1.
-        let mut garbage = sign(4, &msg);
-        garbage[40] ^= 1;
-        let offers: Vec<([u8; 32], [u8; 64], Result<usize, QuorumReject>)> = vec![
-            // Lying: a corrupted signature, a signature over another claim, a high-S scalar.
-            (pk(4), garbage, Err(QuorumReject::BadSignature)),
-            (pk(5), sign(5, &other), Err(QuorumReject::BadSignature)),
-            (pk(6), [0xFF; 64], Err(QuorumReject::BadSignature)),
-            // A rogue outsider with a valid signature.
-            (
-                rogue.verifying_key().to_bytes(),
-                rogue.sign(&msg).to_bytes(),
-                Err(QuorumReject::NotPinned),
-            ),
-            // Honest: slots 8 (vendor 1), 12 (vendor 1).
-            (pk(8), sign(8, &msg), Ok(8)),
-            (pk(12), sign(12, &msg), Ok(12)),
-            // Honest but vendor 1 is at its cap of two: surplus, not blame.
-            (pk(4), sign(4, &msg), Err(QuorumReject::VendorCapFull)),
-            // Replay of slot 8's response by another peer.
-            (pk(8), sign(8, &msg), Err(QuorumReject::Duplicate)),
-            // Slot 7 lies with slot 9's signature.
-            (pk(7), sign(9, &msg), Err(QuorumReject::BadSignature)),
-            // Honest: slots 9 (vendor 2), 10 (vendor 3), 15 (vendor 4) complete the quorum.
-            (pk(9), sign(9, &msg), Ok(9)),
-            (pk(10), sign(10, &msg), Ok(10)),
-            (pk(15), sign(15, &msg), Ok(15)),
-            // Late answers after completion change nothing.
-            (pk(11), sign(11, &msg), Err(QuorumReject::Complete)),
-        ];
-        let mut q = OpenQuorumBuilder::new(&vault, &claim).unwrap();
-        let mut blamed = 0;
-        for (i, (pk, sig, want)) in offers.iter().enumerate() {
-            let got = q.offer(pk, sig, verify_strict, strict_point);
-            assert_eq!(&got, want, "offer {i}");
-            blamed += usize::from(got.is_err_and(|r| r.blames_peer()));
-        }
-        assert_eq!(blamed, 6);
-        assert!(q.is_complete());
-        assert_eq!(q.slots(), mask(&[8, 9, 10, 12, 15]));
-        let pre = encode_verified_open_attestation(q.signers(), 1).unwrap();
-        assert_eq!(pre.len(), 552);
-        let open = open_ix_data(&claim);
-        assert!(precompile_accepts(&[&pre, &open], 0));
-        assert_eq!(
-            check(&vault, &claim, &attestation(&pre, &open)),
-            Ok(mask(&[8, 9, 10, 12, 15]))
-        );
-
-        // On-chain: three signers of one vendor exceed `max_per_vendor = 2` even though every
-        // signature verifies, and four of the five honest is not a quorum.
-        let same_vendor = attest(&sks, &claim, &[0, 4, 8, 1, 2]);
-        assert!(precompile_accepts(&[&same_vendor, &open], 0));
-        assert_eq!(
-            check(&vault, &claim, &attestation(&same_vendor, &open)),
-            Err(AnonPoolError::AttestationVendorCap)
-        );
-        let four = attest(&sks, &claim, &[8, 9, 10, 15]);
-        assert_eq!(
-            check(&vault, &claim, &attestation(&four, &open)),
-            Err(AnonPoolError::MalformedAttestation)
+            check(&GATE.verifier_program, &bad),
+            Err(AnonPoolError::SpendReceiptStatementMismatch)
         );
     }
 
     #[test]
-    fn rotate_attester_preserves_vendor_liveness_and_precomputed_spend_nonce_matches_blake3() {
+    fn vault_pins_its_spend_gate_and_refuses_a_zero_one() {
         let pool_id = [0x9Bu8; 32];
-        // Precomputed POOL_SPEND_NONCE_CV must match official blake3::keyed_hash bit-for-bit.
+        let mut vault = PoolVaultState::new_boxed(&pool_id, 250, &GATE).unwrap();
+        assert_eq!(vault.as_bytes().len(), 136);
+        assert_eq!(vault.spend_gate(), GATE);
+        assert_eq!((vault.pool_id(), vault.bump()), (&pool_id, 250));
+        vault.set_liability_lamports(5);
+        vault.set_total_deposits(2);
+        vault.set_total_opens(1);
+        let loaded = PoolVaultState::load(vault.as_bytes()).unwrap();
+        assert_eq!(
+            (loaded.liability_lamports(), loaded.total_deposits(), loaded.total_opens()),
+            (5, 2, 1)
+        );
+        assert_eq!(loaded.spend_gate(), GATE);
+
+        for gate in [
+            PoolSpendGate { verifier_program: [0; 32], ..GATE },
+            PoolSpendGate { spend_vk_digest: [0; 32], ..GATE },
+        ] {
+            assert_eq!(
+                PoolVaultState::new_boxed(&pool_id, 250, &gate).err(),
+                Some(AnonPoolError::InvalidSpendGate)
+            );
+        }
+        assert_eq!(
+            PoolVaultState::new_boxed(&[0; 32], 250, &GATE).err(),
+            Some(AnonPoolError::ZeroPoolId)
+        );
+        assert_eq!(
+            PoolVaultState::init(vault.as_bytes().to_vec(), &pool_id, 250, &GATE).err(),
+            Some(AnonPoolError::AlreadyInitialized)
+        );
+        let mut raw = vault.as_bytes().to_vec();
+        raw[vault_off::SPEND_VK_DIGEST..].fill(0);
+        assert!(PoolVaultState::load(&raw[..]).is_none());
+        let mut raw = vault.as_bytes().to_vec();
+        raw[vault_off::PAD] = 1;
+        assert!(PoolVaultState::load(&raw[..]).is_none());
+        assert!(PoolVaultState::load(&raw[..135]).is_none());
+    }
+
+    #[test]
+    fn quad_pool_matches_sparse_quad_tree_and_keeps_both_root_rings() {
+        use crate::pool_spend::{pool_note, quad_path_root, SparseQuadPoolTree};
+
+        let params = AnonPoolParams {
+            pool_id: [0x51; 32],
+            payment_mint: [0; 32],
+            denomination: 1_000_000,
+            qsag_vault: [0x52; 32],
+            qsag_program: [0x2B; 32],
+            depth: POOL_QUAD_DEPTH as u8,
+            bump: 254,
+        };
+        // Depth is bounded per tree kind.
+        assert_eq!(
+            AnonPoolState::new_boxed_quad(&AnonPoolParams { depth: 11, ..params }).unwrap_err(),
+            AnonPoolError::InvalidDepth
+        );
+        let mut pool = AnonPoolState::new_boxed_quad(&params).unwrap();
+        assert_eq!(pool.tree(), PoolTree::TurboShakeQuad);
+        assert_eq!(pool.capacity(), 1 << 20);
+        assert_eq!(pool.current_root(), POOL_QUAD_ZERO_HASHES[POOL_QUAD_DEPTH]);
+        assert!(AnonPoolState::load_strict(pool.as_bytes()).is_some());
+        // A binary insert is refused on a 4-ary pool, and the reverse.
+        assert_eq!(
+            pool.insert_leaf_with([1; 32], blake3_compress_pair).unwrap_err(),
+            AnonPoolError::TreeKindMismatch
+        );
+        let mut binary = AnonPoolState::new_boxed(&AnonPoolParams { depth: 20, ..params }).unwrap();
+        assert_eq!(binary.insert_leaf_quad([1; 32]).unwrap_err(), AnonPoolError::TreeKindMismatch);
+        assert_eq!(pool.insert_leaf_quad([0; 32]).unwrap_err(), AnonPoolError::ZeroLeaf);
+
+        let mut tree = SparseQuadPoolTree::new(POOL_QUAD_DEPTH).unwrap();
+        let total = QUAD_RECENT_ROOTS_CAP as u32 + 40;
+        let mut roots = alloc::vec![pool.current_root()];
+        let mut leaves = alloc::vec![];
+        for i in 0..total {
+            let note = pool_note(&[i as u8; 32], &[(i >> 8) as u8 ^ 0x77; 32]);
+            let (idx, root) = pool.insert_leaf_quad(note.leaf).unwrap();
+            assert_eq!((idx, root), tree.insert(note.leaf).unwrap());
+            assert_eq!(pool.current_root(), root);
+            roots.push(root);
+            leaves.push(note.leaf);
+        }
+        assert_eq!(pool.next_leaf_index(), total);
+        assert_eq!(pool.root_count(), QUAD_RECENT_ROOTS_CAP);
+        assert_eq!(pool.header().root_count(), QUAD_RECENT_ROOTS_CAP);
+        assert!(AnonPoolState::load_strict(pool.as_bytes()).is_some());
+
+        // The fast ring holds the last `QUAD_RECENT_ROOTS_CAP` roots; checkpoints outlive it.
+        for (n, root) in roots.iter().enumerate() {
+            let in_fast = n + QUAD_RECENT_ROOTS_CAP >= roots.len();
+            let is_ckpt = n > 0 && n % CHECKPOINT_INTERVAL as usize == 0;
+            assert_eq!(pool.is_known_root(root), in_fast || is_ckpt, "root after {n} deposits");
+        }
+        assert!(!pool.is_known_root(&[0u8; 32]));
+
+        // A depositor proves against the checkpoint covering its leaf, after later deposits.
+        let ckpt = pool.checkpoint_root_covering(5).unwrap();
+        let count = pool.checkpoint_deposit_count_covering(5).unwrap();
+        let (path, root) = tree.opening_at(5, count).unwrap();
+        assert_eq!(root, ckpt);
+        assert_eq!(quad_path_root(&leaves[5], &path), ckpt);
+        assert!(pool.is_known_root(&ckpt));
+    }
+
+    #[test]
+    fn precomputed_spend_nonce_matches_blake3() {
+        let pool_id = [0x9Bu8; 32];
         let expected_key = *blake3::hash(POOL_SPEND_NONCE_DOMAIN).as_bytes();
         let mut msg = [0u8; 64];
         msg[..32].copy_from_slice(&pool_id);
         let expected = *blake3::keyed_hash(&expected_key, &msg).as_bytes();
         assert_eq!(spend_ticket_nonce(&pool_id), expected);
-
-        let (keys, entries) = roster(3, &|i| i as u8 + 1);
-        let mut vault = PoolVaultState::new_boxed(&pool_id, 250, &POLICY_2_OF_3, &entries, strict_point).unwrap();
-
-        // Rotating vendor 2 -> fresh key on vendor 2 succeeds.
-        let fresh_sk = SigningKey::from_bytes(&[0xEE; 32]);
-        let fresh_pk = fresh_sk.verifying_key().to_bytes();
-        vault
-            .rotate_attester(
-                &entries[1].key,
-                PoolAttester {
-                    key: fresh_pk,
-                    vendor: 2,
-                },
-                strict_point,
-            )
-            .unwrap();
-        assert!(vault.slot_of(&entries[1].key).is_none());
-        assert_eq!(vault.slot_of(&fresh_pk), Some(1));
-
-        // Rotating vendor 3 -> vendor 1 would leave 2 keys on vendor 1 + 1 on vendor 2, failing
-        // vendor-outage liveness (removing vendor 1 leaves only 1 < k=2), so it MUST be rejected!
-        let fresh2_sk = SigningKey::from_bytes(&[0xEF; 32]);
-        let fresh2_pk = fresh2_sk.verifying_key().to_bytes();
-        assert_eq!(
-            vault.rotate_attester(
-                &entries[2].key,
-                PoolAttester {
-                    key: fresh2_pk,
-                    vendor: 1,
-                },
-                strict_point,
-            ),
-            Err(AnonPoolError::InvalidAttesters)
-        );
-        // Unknown old key or duplicate new key rejected.
-        assert_eq!(
-            vault.rotate_attester(
-                &entries[1].key,
-                PoolAttester {
-                    key: fresh2_pk,
-                    vendor: 3,
-                },
-                strict_point,
-            ),
-            Err(AnonPoolError::InvalidAttesters)
-        );
-        assert_eq!(
-            vault.rotate_attester(
-                &entries[0].key,
-                PoolAttester {
-                    key: fresh_pk,
-                    vendor: 1,
-                },
-                strict_point,
-            ),
-            Err(AnonPoolError::InvalidAttesters)
-        );
-
-        // Wire codec roundtrip.
-        let args = RotatePoolAttesterArgs {
-            pool_id,
-            old_attester: entries[2].key,
-            new_attester: PoolAttester {
-                key: fresh2_pk,
-                vendor: 3,
-            },
-        };
-        let enc = args.encode();
-        assert_eq!(enc[0], crate::protocol::ix::ROTATE_POOL_ATTESTER);
-        assert_eq!(RotatePoolAttesterArgs::decode(&enc[1..]), Some(args));
-        let _ = keys;
     }
 }

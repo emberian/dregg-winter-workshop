@@ -114,12 +114,12 @@
 #card(
   x: 40pt, y: 616pt, w: 328pt, h: 144pt,
   title: "Shared Security Pool",
-  tag: "ONE $DREGG REGISTRY",
+  tag: "ONE $DREGG BOND SET",
   accent: c-violet,
   bg: c-violet-bg,
   pad-y: 10pt,
   {
-    text(size: 10.1pt, fill: c-body, [One active #mono("$DREGG", size: 9.6pt, fill: c-amber-hi) #mono("OperatorRegistry", size: 9.2pt, fill: c-ink) secures inference, bonded Dark FBA (`op 5` + timeout slash), and `BPS2 + ZCLB` batch settlement.])
+    text(size: 10.1pt, fill: c-body, [One set of active #mono("$DREGG", size: 9.6pt, fill: c-amber-hi) #mono("OperatorBond", size: 9.2pt, fill: c-ink) accounts secures inference, bonded Dark FBA (`op 5` + timeout slash), and `BPS2 + ZCLB` batch settlement.])
     v(7pt)
     grid(
       columns: (1fr, 1fr, 1fr),
@@ -291,11 +291,11 @@
           text(font: font-mono, size: 9.3pt, weight: "bold", fill: c-violet-hi, "3-CUSTODIAN DRAW")
           v(5pt)
           text(size: 9.9pt, fill: c-body, [
-            Deterministic 3-of-N committee selection weighted by #mono("weight", size: 8.8pt, fill: c-ink) across active registry.
+            Deterministic 3-of-N committee selection weighted by #mono("weight", size: 8.8pt, fill: c-ink) across active operator bonds.
           ])
           v(5pt)
           text(size: 9.7pt, fill: c-dim, [
-            The first produced slot at or after submission + 2 supplies the beacon. Each draw removes its winner from the frozen registry.
+            The first produced slot at or after submission + 2 supplies the beacon. Each draw removes its winner from the frozen operator set.
           ])
         }
       ),

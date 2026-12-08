@@ -3,7 +3,7 @@ name = "dreggference-node"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
-description = "Networked HTTP/TCP confidential AI worker, Everyday80 StreamReinsPIRe/TCH1 client, Bounty Watcher, and Solana RPC/LiteSVM drivers for dreggference."
+description = "Networked HTTP/TCP confidential AI worker, Everyday80 StreamReinsPIRe/TCH1 client, Bounty Watcher, and Solana JSON-RPC drivers for dreggference (in-process LiteSVM harness behind the `litesvm-harness` feature)."
 
 [lib]
 name = "dreggference_node"
@@ -22,14 +22,16 @@ bs58 = "0.5"
 dark-3pc-core = { workspace = true }
 dark-pouw = { workspace = true }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
+dregg-onion = { workspace = true }
 dreggference-sdk = { path = "../dreggference-sdk" }
 dreggference-wire = { path = "../dreggference-wire", features = ["std"] }
 dsig-field = { workspace = true, features = ["std"] }
 ed25519-dalek = "2.2"
 hfhss-wire = { workspace = true, features = ["std"] }
 libc = "0.2"
-litesvm = "0.18.3"
+litesvm = { version = "0.18.3", optional = true }
 panzk-passkey = { workspace = true }
+panzk-zkvm = { workspace = true }
 qsag-core = { workspace = true }
 qsag-cred = { workspace = true }
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -37,9 +39,9 @@ rayon = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
-solana-account = "4.3.0"
+solana-account = { version = "4.3.0", optional = true }
 solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
-solana-clock = "~3.2.0"
+solana-clock = { version = "~3.2.0", optional = true }
 solana-compute-budget-interface = "~3.1.0"
 solana-hash = "4.6.0"
 solana-instruction = "~3.5.0"
@@ -47,10 +49,12 @@ solana-keypair = "3.1.2"
 solana-message = "4.2.4"
 solana-program-option = "3.1.0"
 solana-program-pack = "3.1.0"
-solana-program-runtime = "4.3.2"
+solana-program-runtime = { version = "4.3.2", optional = true }
 solana-signature = "3.5.2"
 solana-signer = "3.0.1"
-solana-system-interface = "3.2.0"
+# `bincode` gates the instruction builders (`create_account`); name it here instead of relying on
+# another dependency to switch it on.
+solana-system-interface = { version = "3.2.0", features = ["bincode"] }
 solana-transaction = { version = "4.1.5", features = ["verify", "serde"] }
 spl-associated-token-account-interface = "2.0.0"
 spl-token-2022-interface = "4.0.0"
@@ -60,7 +64,17 @@ thiserror = "2.0"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 zeroize = "1"
 
+[features]
+# In-process Agave SBF VM backend (`chain::LiteSvmChainClient`, `drive_dispute58_on_litesvm`) for
+# tests and local harnesses. Off by default: the release node binary does not link the simulator.
+litesvm-harness = ["dep:litesvm", "dep:solana-account", "dep:solana-clock", "dep:solana-program-runtime"]
+# Compiles in the worker's answer-corruption hooks (`--cheat-cell`, `set_cheat_cell`,
+# `PackedCheatMode`) and the insecure test ring / dimension switches. Off by default: a release
+# node has no code that acts on them.
+fault-injection = []
+
 [dev-dependencies]
-dregg-onion = { workspace = true }
+# The crate's own tests run the compiled programs in the in-process VM and drive the fault hooks.
+dreggference-node = { path = ".", features = ["litesvm-harness", "fault-injection"] }
 qsag-accel = { workspace = true }
 p256 = { version = "0.13", features = ["ecdsa"] }

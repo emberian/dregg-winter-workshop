@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc `DRGTAB01` post-quantum `Tab` escrow instructions (`19`, `26..=29`, `0 B` heap): the
-//! protocol's only payment path, in SOL lamports, Token-2022 `$DREGG`, or any SPL mint.
+//! Zero-alloc `DRGTAB01` post-quantum `Tab` escrow instructions (`19`, `26..=29`, `0 B` heap):
+//! the single-worker payment path, in SOL lamports, Token-2022 `$DREGG`, or any SPL mint.
 //!
 //! The state machine lives in [`dreggference_wire::tab_escrow`]; this module supplies account
 //! checks, the `sol_keccak256` `PayWord` step, fund movement, and the claim split (model creator
 //! royalty, protocol treasury fee, worker payout with `$DREGG` bond auto-compounding).
 
 use dreggference_wire::anon_pool::{
-    check_verified_open_attestation, AnonPoolState, OpenAnonPoolTabArgs, OpenAttestation,
-    PoolNullifierRecord, PoolOpenClaim, PoolVaultState, POOL_VAULT_STATE_LEN, SEED_ANON_POOL,
-    SEED_POOL_NULLIFIER,
+    check_spend_receipt, AnonPoolState, OpenAnonPoolTabArgs, PoolNullifierRecord, PoolOpenClaim,
+    PoolSpendGate, POOL_VAULT_STATE_LEN, SEED_ANON_POOL, SEED_POOL_NULLIFIER,
+    ZK_OP_FINALIZE_EPHEMERAL_CLOSE,
 };
 use dreggference_wire::protocol::{
-    compute_payment_split, compute_reputation_weight, DreggError, ModelRecord, PaymentSplit,
-    ProtocolConfig, NATIVE_SOL_MINT,
+    compute_payment_split, DreggError, ModelRecord, PaymentSplit, ProtocolConfig, NATIVE_SOL_MINT,
 };
 use dreggference_wire::receipt::{dispute58_width, Hashv, MAX_MANIFEST_MATRICES};
 use dreggference_wire::tab_escrow::{
@@ -25,35 +24,60 @@ use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
-    sysvars::{clock::Clock, instructions::Instructions, rent::Rent, Sysvar},
+    sysvars::{clock::Clock, rent::Rent, Sysvar},
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::Transfer;
 use solana_sha256_hasher::hashv;
 
 use crate::cpi::{
-    close_pda_account, create_pda_account, err, is_valid_token_program, strict_ed25519_point,
+    close_pda_account, create_pda_account, err, is_valid_token_program,
     token_initialize_account3, token_transfer_checked, transfer_pda_lamports_indexed, verify_pda,
     writable_data, SPL_TOKEN_ACCOUNT_LEN,
 };
 use crate::ed448_slash::load_node_id;
 use crate::processor::{
-    check_bump, load_config, load_model, operator_bond_for, read_pool_vault,
-    require_program_owned, store_bond, update_pool_vault, update_registry_weight,
-    verify_token_account,
+    check_bump, credit_bond_stake, load_config, load_model, operator_bond_for, read_pool_vault,
+    require_program_owned, update_pool_vault, verify_token_account,
 };
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     hashv(parts).to_bytes()
 }
 
-const SHA256: Hashv = sha256;
+pub(crate) const SHA256: Hashv = sha256;
+
+/// What holds and moves an escrow's deposit: the PDA
+/// `[seed, payer, nonce]` that owns it, and the mint and vault it is held in.
+pub(crate) struct EscrowFunds {
+    pub seed: &'static [u8],
+    pub payer: [u8; 32],
+    pub nonce: [u8; 32],
+    pub bump: u8,
+    pub payment_mint: [u8; 32],
+    pub payment_decimals: u8,
+    pub vault_bump: u8,
+}
+
+impl From<&TabEscrow> for EscrowFunds {
+    fn from(tab: &TabEscrow) -> Self {
+        Self {
+            seed: SEED_PQ_TAB,
+            payer: tab.payer,
+            nonce: tab.nonce,
+            bump: tab.bump,
+            payment_mint: tab.payment_mint,
+            payment_decimals: tab.payment_decimals,
+            vault_bump: tab.vault_bump,
+        }
+    }
+}
 
 /// One `PayWord` step over the contiguous `104 B` input via the native `sol_keccak256` syscall
 /// (`85 + 52 CU`).
 #[cfg(target_os = "solana")]
 #[inline(always)]
-fn payword_keccak(input: &[u8; PAYWORD_INPUT_BYTES]) -> Digest32 {
+pub(crate) fn payword_keccak(input: &[u8; PAYWORD_INPUT_BYTES]) -> Digest32 {
     #[repr(C)]
     struct SolSlice {
         ptr: *const u8,
@@ -78,7 +102,7 @@ fn payword_keccak(input: &[u8; PAYWORD_INPUT_BYTES]) -> Digest32 {
 /// Host build: the bit-identical software single-block Keccak-256.
 #[cfg(not(target_os = "solana"))]
 #[inline(always)]
-fn payword_keccak(input: &[u8; PAYWORD_INPUT_BYTES]) -> Digest32 {
+pub(crate) fn payword_keccak(input: &[u8; PAYWORD_INPUT_BYTES]) -> Digest32 {
     dreggference_wire::tab_voucher::keccak256_single_block(input).expect("104 B fits one block")
 }
 
@@ -97,7 +121,7 @@ fn store_tab(account: &mut AccountView, tab: &TabEscrow) -> ProgramResult {
 }
 
 /// `Some(true)` for the SPL / Token-2022 account layout, `Some(false)` for the SOL layout.
-fn layout(len: usize, sol_len: usize, spl_len: usize) -> Option<bool> {
+pub(crate) fn layout(len: usize, sol_len: usize, spl_len: usize) -> Option<bool> {
     if len == sol_len {
         Some(false)
     } else if len == spl_len {
@@ -107,11 +131,11 @@ fn layout(len: usize, sol_len: usize, spl_len: usize) -> Option<bool> {
     }
 }
 
-/// Admit the worker a new escrow pays: the operator named by a verified `OperatorNodeIdentity`
+/// Admit the worker an escrow pays: the operator named by a verified `OperatorNodeIdentity`
 /// must be bonded, active, and not unbonding. Returns its `OperatorBond` owner key and its
 /// `OperatorId`.
 #[inline(never)]
-fn admit_worker(
+pub(crate) fn admit_worker(
     program: &Address,
     config: &AccountView,
     worker_bond: &AccountView,
@@ -138,7 +162,7 @@ fn admit_worker(
 
 /// Admit the model a new escrow pays for: registered as `model_id` and judgeable by the
 /// `Dispute58` court.
-fn admit_model(program: &Address, model: &AccountView, model_id: u64) -> ProgramResult {
+pub(crate) fn admit_model(program: &Address, model: &AccountView, model_id: u64) -> ProgramResult {
     let model = load_model(model, program)?;
     if model.model_id != model_id
         || model.block_admissible_flag != 1
@@ -213,7 +237,19 @@ pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8])
     )?;
 
     let vault_bump = if spl {
-        fund_token_vault(program, accounts, deposit, args.payment_decimals)?
+        fund_token_vault(
+            program,
+            [
+                &accounts[acc::OPEN_PAYER],
+                &accounts[acc::OPEN_TAB],
+                &accounts[acc::OPEN_MINT],
+                &accounts[acc::OPEN_PAYER_TOKEN],
+                &accounts[acc::OPEN_VAULT],
+                &accounts[acc::OPEN_TOKEN_PROGRAM],
+            ],
+            deposit,
+            args.payment_decimals,
+        )?
     } else {
         Transfer {
             from: &accounts[acc::OPEN_PAYER],
@@ -229,56 +265,42 @@ pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8])
     store_tab(&mut accounts[acc::OPEN_TAB], &tab)
 }
 
-/// Create the escrow-owned token vault `[SEED_PQ_TAB_VAULT, tab]` and move `deposit` into it from
-/// the payer's token account. Returns the vault bump.
+/// Create the escrow-owned token vault `[SEED_PQ_TAB_VAULT, escrow]` and move `deposit` into it
+/// from the payer's token account. Returns the vault bump.
 #[inline(never)]
-fn fund_token_vault(
+pub(crate) fn fund_token_vault(
     program: &Address,
-    accounts: &[AccountView],
+    [payer, escrow, mint, payer_token, vault, token_program]: [&AccountView; 6],
     deposit: u64,
     decimals: u8,
 ) -> Result<u8, ProgramError> {
-    let tab_key = accounts[acc::OPEN_TAB].address().clone();
+    let escrow_key = escrow.address().clone();
     let vault_bump = verify_pda(
-        accounts[acc::OPEN_VAULT].address(),
-        &[SEED_PQ_TAB_VAULT, tab_key.as_ref()],
+        vault.address(),
+        &[SEED_PQ_TAB_VAULT, escrow_key.as_ref()],
         program,
     )?;
     let vault_bump_s = [vault_bump];
     create_pda_account(
-        &accounts[acc::OPEN_PAYER],
-        &accounts[acc::OPEN_VAULT],
+        payer,
+        vault,
         SPL_TOKEN_ACCOUNT_LEN,
-        accounts[acc::OPEN_TOKEN_PROGRAM].address(),
+        token_program.address(),
         &[
             Seed::from(SEED_PQ_TAB_VAULT),
-            Seed::from(tab_key.as_ref()),
+            Seed::from(escrow_key.as_ref()),
             Seed::from(&vault_bump_s),
         ],
     )?;
-    token_initialize_account3(
-        &accounts[acc::OPEN_TOKEN_PROGRAM],
-        &accounts[acc::OPEN_VAULT],
-        &accounts[acc::OPEN_MINT],
-        &tab_key,
-    )?;
-    token_transfer_checked(
-        &accounts[acc::OPEN_TOKEN_PROGRAM],
-        &accounts[acc::OPEN_PAYER_TOKEN],
-        &accounts[acc::OPEN_MINT],
-        &accounts[acc::OPEN_VAULT],
-        &accounts[acc::OPEN_PAYER],
-        deposit,
-        decimals,
-        &[],
-    )?;
+    token_initialize_account3(token_program, vault, mint, &escrow_key)?;
+    token_transfer_checked(token_program, payer_token, mint, vault, payer, deposit, decimals, &[])?;
     Ok(vault_bump)
 }
 
 /// The escrow's token vault, token program, and mint are the ones committed at open.
 fn check_vault(
     program: &Address,
-    tab: &TabEscrow,
+    tab: &EscrowFunds,
     tab_account: &AccountView,
     vault: &AccountView,
     mint: &AccountView,
@@ -308,7 +330,7 @@ fn check_vault(
 /// `CLAIM_PQ_TAB_TICKS`. Permissionless; the payees are fixed by the escrow, the config, and the
 /// model. SOL: `[tab (w), config, model, worker (w), treasury (w), royalty (w)]`; SPL / Token-2022:
 /// the three payees are token accounts, followed by
-/// `[worker_bond (w), registry (w), vault (w), mint, token_program]`.
+/// `[worker_bond (w), vault (w), mint, token_program]`.
 #[inline(never)]
 pub(crate) fn claim(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     let spl = layout(accounts.len(), acc::CLAIM_SOL_LEN, acc::CLAIM_SPL_LEN)
@@ -323,20 +345,34 @@ pub(crate) fn claim(program: &Address, accounts: &mut [AccountView], body: &[u8]
         .map_err(|e| err(e.into()))?;
     store_tab(&mut accounts[acc::CLAIM_TAB], &tab)?;
 
-    let cfg = load_config(&accounts[acc::CLAIM_CONFIG], program)?;
     let model = load_model(&accounts[acc::CLAIM_MODEL], program)?;
     if model.model_id != tab.model_id {
         return Err(err(DreggError::InvalidAccountData));
     }
-    let is_dregg = tab.payment_mint == cfg.dregg_mint;
+    settle_claim(program, accounts, &(&tab).into(), &tab.worker, &model, payout)
+}
+
+/// Split the gross `payout` of one claim between the model creator, the protocol treasury, and
+/// `worker`, and pay it out of the escrow at `acc::CLAIM_TAB` in the `DRGTAB01` claim layout.
+#[inline(never)]
+pub(crate) fn settle_claim(
+    program: &Address,
+    accounts: &mut [AccountView],
+    funds: &EscrowFunds,
+    worker: &[u8; 32],
+    model: &ModelRecord,
+    payout: u64,
+) -> ProgramResult {
+    let cfg = load_config(&accounts[acc::CLAIM_CONFIG], program)?;
+    let is_dregg = funds.payment_mint == cfg.dregg_mint;
     let split = compute_payment_split(payout, is_dregg, cfg.treasury_bps, model.royalty_bps)
         .ok_or(err(DreggError::ArithmeticOverflow))?;
 
-    if spl {
-        return pay_tokens(program, accounts, &cfg, &model, &tab, &split, is_dregg);
+    if funds.payment_mint != NATIVE_SOL_MINT {
+        return pay_tokens(program, accounts, &cfg, model, funds, worker, &split, is_dregg);
     }
     for (index, key, amount) in [
-        (acc::CLAIM_WORKER_PAY, tab.worker, split.worker_payout),
+        (acc::CLAIM_WORKER_PAY, *worker, split.worker_payout),
         (acc::CLAIM_TREASURY_PAY, cfg.builder_treasury, split.treasury_payout),
         (
             acc::CLAIM_ROYALTY_PAY,
@@ -355,54 +391,54 @@ pub(crate) fn claim(program: &Address, accounts: &mut [AccountView], body: &[u8]
     Ok(())
 }
 
-/// Pay one claim's split out of the token vault, signed by the escrow PDA. A `$DREGG` worker
-/// payout to an operator with auto-compounding enabled goes into its bond vault and raises its
-/// bonded amount and registry weight.
+/// Pay one claim's split out of the token vault, signed by the escrow PDA.
+///
+/// The worker's `$DREGG` payout goes into its bond vault, raising its bonded amount and reputation
+/// weight (and activating it once it reaches the minimum bond), in full when the operator
+/// auto-compounds, and otherwise to the worker's own token account. The claim passes the one
+/// account the payout goes to as `acc::CLAIM_WORKER_PAY`.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn pay_tokens(
     program: &Address,
     accounts: &mut [AccountView],
     cfg: &ProtocolConfig,
     model: &ModelRecord,
-    tab: &TabEscrow,
+    funds: &EscrowFunds,
+    worker: &[u8; 32],
     split: &PaymentSplit,
     is_dregg: bool,
 ) -> ProgramResult {
     check_vault(
         program,
-        tab,
+        funds,
         &accounts[acc::CLAIM_TAB],
         &accounts[acc::CLAIM_VAULT],
         &accounts[acc::CLAIM_MINT],
         &accounts[acc::CLAIM_TOKEN_PROGRAM],
     )?;
     let token_program = accounts[acc::CLAIM_TOKEN_PROGRAM].address().clone();
-    let mut bond = operator_bond_for(&accounts[acc::CLAIM_WORKER_BOND], program, &tab.worker)?;
+    let mut bond = operator_bond_for(&accounts[acc::CLAIM_WORKER_BOND], program, worker)?;
     let compound = is_dregg && bond.can_compound();
-    if split.worker_payout > 0 {
-        if compound {
-            if accounts[acc::CLAIM_WORKER_PAY].address().as_array() != &bond.vault {
-                return Err(err(DreggError::Unauthorized));
-            }
-        } else {
-            verify_token_account(
-                &accounts[acc::CLAIM_WORKER_PAY],
-                &token_program,
-                &tab.payment_mint,
-                &tab.worker,
-            )?;
-        }
+    let (to_bond, to_wallet) = if compound {
+        (split.worker_payout, 0)
+    } else {
+        (0, split.worker_payout)
+    };
+    if to_bond > 0 && accounts[acc::CLAIM_WORKER_PAY].address().as_array() != &bond.vault {
+        return Err(err(DreggError::Unauthorized));
     }
-    let bump = [tab.bump];
+    let bump = [funds.bump];
     let seeds = [
-        Seed::from(SEED_PQ_TAB),
-        Seed::from(&tab.payer[..]),
-        Seed::from(&tab.nonce[..]),
+        Seed::from(funds.seed),
+        Seed::from(&funds.payer[..]),
+        Seed::from(&funds.nonce[..]),
         Seed::from(&bump),
     ];
     let signer = [Signer::from(&seeds)];
     for (index, owner, amount) in [
-        (acc::CLAIM_WORKER_PAY, None, split.worker_payout),
+        (acc::CLAIM_WORKER_PAY, Some(*worker), to_wallet),
+        (acc::CLAIM_WORKER_PAY, None, to_bond),
         (
             acc::CLAIM_TREASURY_PAY,
             Some(cfg.builder_treasury),
@@ -418,7 +454,7 @@ fn pay_tokens(
             continue;
         }
         if let Some(owner) = owner {
-            verify_token_account(&accounts[index], &token_program, &tab.payment_mint, &owner)?;
+            verify_token_account(&accounts[index], &token_program, &funds.payment_mint, &owner)?;
         }
         token_transfer_checked(
             &accounts[acc::CLAIM_TOKEN_PROGRAM],
@@ -427,19 +463,12 @@ fn pay_tokens(
             &accounts[index],
             &accounts[acc::CLAIM_TAB],
             amount,
-            tab.payment_decimals,
+            funds.payment_decimals,
             &signer,
         )?;
     }
-    if compound && split.worker_payout > 0 {
-        bond.bonded_amount = bond
-            .bonded_amount
-            .checked_add(split.worker_payout)
-            .ok_or(err(DreggError::ArithmeticOverflow))?;
-        bond.reputation_weight =
-            compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
-        update_registry_weight(&mut accounts[acc::CLAIM_REGISTRY], program, &bond)?;
-        store_bond(&mut accounts[acc::CLAIM_WORKER_BOND], &bond)?;
+    if to_bond > 0 {
+        credit_bond_stake(&mut accounts[acc::CLAIM_WORKER_BOND], cfg, &mut bond, to_bond)?;
     }
     Ok(())
 }
@@ -484,7 +513,7 @@ pub(crate) fn finalize_expiry(
         .finalize_expiry(Clock::get()?.slot)
         .map_err(|e| err(e.into()))?;
     if spl {
-        refund_token_vault(program, accounts, &tab, refund)?;
+        refund_token_vault(program, accounts, &(&tab).into(), refund)?;
     } else if accounts[acc::FINALIZE_TAB].lamports() < refund {
         return Err(err(DreggError::ArithmeticOverflow));
     }
@@ -495,10 +524,10 @@ pub(crate) fn finalize_expiry(
 /// Return the vault's whole balance (at least `refund`) to the payer's token account and close
 /// the vault, sending its rent to the payer.
 #[inline(never)]
-fn refund_token_vault(
+pub(crate) fn refund_token_vault(
     program: &Address,
     accounts: &[AccountView],
-    tab: &TabEscrow,
+    tab: &EscrowFunds,
     refund: u64,
 ) -> ProgramResult {
     let token_program = &accounts[acc::FINALIZE_TOKEN_PROGRAM];
@@ -529,7 +558,7 @@ fn refund_token_vault(
     }
     let bump = [tab.bump];
     let seeds = [
-        Seed::from(SEED_PQ_TAB),
+        Seed::from(tab.seed),
         Seed::from(&tab.payer[..]),
         Seed::from(&tab.nonce[..]),
         Seed::from(&bump),
@@ -569,41 +598,50 @@ fn refund_token_vault(
 // `DRGPOOL2` unlinkable escrow opening (`OPEN_ANON_POOL_TAB`, opcode `19`)
 // =================================================================================================
 
-/// The instruction immediately before this one must be the `Ed25519SigVerify` precompile
-/// carrying the vault's `k` vendor-diverse pinned attesters' `VERIFIED_OPEN` signatures over the
-/// claim this instruction carries in place (`check_verified_open_attestation`).
+/// Consume the verified pool-spend proof for `claim`: invoke the pinned verifier's zero-rent
+/// finalize on `zk_stage`, which succeeds only for a stage `fee_payer` wrote whose proof verified,
+/// closes it to `fee_payer`, and returns its receipt. The receipt must name the vault's pinned
+/// verifying key and exactly this claim's statement ([`check_spend_receipt`]). The stage no
+/// longer exists afterwards, so one proof opens one escrow.
 #[inline(never)]
-fn require_verified_open(
+fn require_spend_receipt(
     program: &Address,
-    sysvar: &AccountView,
-    vault: &PoolVaultState<&[u8]>,
+    accounts: &[AccountView],
+    gate: &PoolSpendGate,
     claim: &PoolOpenClaim,
 ) -> ProgramResult {
-    let instructions = Instructions::try_from(sysvar)?;
-    let current = instructions.load_current_index();
-    let open = instructions.load_instruction_at(usize::from(current))?;
-    if open.get_program_id() != program {
-        return Err(err(DreggError::AnonPoolUnattestedOpen));
+    let verifier = &accounts[pool::ZK_VERIFIER];
+    if verifier.address().as_array() != &gate.verifier_program {
+        return Err(err(DreggError::AnonPoolUnprovenOpen));
     }
-    let previous = current
-        .checked_sub(1)
-        .ok_or(err(DreggError::AnonPoolUnattestedOpen))?;
-    let precompile = instructions.load_instruction_at(usize::from(previous))?;
-    let attestation = OpenAttestation {
-        ed25519_program_id: precompile.get_program_id().as_array(),
-        ed25519_ix_data: precompile.get_instruction_data(),
-        open_ix_index: current,
-        open_ix_data: open.get_instruction_data(),
-    };
-    check_verified_open_attestation(vault, claim, &attestation, strict_ed25519_point)
-        .map_err(|e| err(DreggError::from(e)))?;
-    Ok(())
+    let metas = [
+        InstructionAccount::writable_signer(accounts[pool::FEE_PAYER].address()),
+        InstructionAccount::writable(accounts[pool::ZK_STAGE].address()),
+    ];
+    pinocchio::cpi::invoke(
+        &InstructionView {
+            program_id: verifier.address(),
+            accounts: &metas,
+            data: &[ZK_OP_FINALIZE_EPHEMERAL_CLOSE],
+        },
+        &[&accounts[pool::FEE_PAYER], &accounts[pool::ZK_STAGE]],
+    )?;
+    let returned =
+        pinocchio::cpi::get_return_data().ok_or(err(DreggError::AnonPoolUnprovenOpen))?;
+    check_spend_receipt(
+        gate,
+        claim,
+        program.as_array(),
+        returned.program_id().as_array(),
+        returned.as_slice(),
+    )
+    .map_err(|e| err(DreggError::from(e)))
 }
 
 /// Pool-open account indices (`acc::POOL_OPEN_LEN`).
 mod pool {
     pub const FEE_PAYER: usize = 0;
-    pub const INSTRUCTIONS: usize = 1;
+    pub const ZK_STAGE: usize = 1;
     pub const POOL: usize = 2;
     pub const VAULT: usize = 3;
     pub const NULLIFIER: usize = 4;
@@ -612,7 +650,8 @@ mod pool {
     pub const MODEL: usize = 7;
     pub const WORKER_BOND: usize = 8;
     pub const WORKER_NODE_ID: usize = 9;
-    pub const SYSTEM: usize = 10;
+    pub const ZK_VERIFIER: usize = 10;
+    pub const SYSTEM: usize = 11;
 }
 
 struct ValidatedAnonPoolOpen {
@@ -621,6 +660,8 @@ struct ValidatedAnonPoolOpen {
     tab: OpenPqTabArgs,
     refund_owner: [u8; 32],
     vault_liability: u64,
+    /// The vault's pinned spend gate, which [`require_spend_receipt`] enforces.
+    gate: PoolSpendGate,
     worker: [u8; 32],
     nullifier_bump: u8,
     tab_bump: u8,
@@ -667,10 +708,10 @@ fn validate_open_anon_pool_tab(
             .map_err(|e| err(DreggError::from(e)))?;
         (*state.pool_id(), *state.qsag_vault())
     };
-    let vault_liability = read_pool_vault(&accounts[pool::VAULT], program, &pool_id, |vault| {
-        require_verified_open(program, &accounts[pool::INSTRUCTIONS], vault, &claim)?;
-        Ok(vault.liability_lamports())
-    })?;
+    let (vault_liability, gate) =
+        read_pool_vault(&accounts[pool::VAULT], program, &pool_id, |vault| {
+            Ok((vault.liability_lamports(), vault.spend_gate()))
+        })?;
     let nullifier_bump = verify_pda(
         nullifier_account.address(),
         &[SEED_POOL_NULLIFIER, &pool_id, &claim.nullifier],
@@ -698,9 +739,15 @@ fn validate_open_anon_pool_tab(
         return Err(err(DreggError::AnonPoolDenominationMismatch));
     }
     admit_model(program, &accounts[pool::MODEL], tab.model_id)?;
+    // A refund to the pool's own accounts would credit lamports no deposit accounts for.
+    let refund_to = |index: usize| accounts[index].address().as_array() == &args.refund_owner;
     if args.refund_owner == [0u8; 32]
         || args.refund_owner == worker
         || (qsag_vault != [0u8; 32] && args.refund_owner == qsag_vault)
+        || refund_to(pool::POOL)
+        || refund_to(pool::VAULT)
+        || refund_to(pool::NULLIFIER)
+        || refund_to(pool::CONFIG)
     {
         return Err(err(DreggError::InvalidInstruction));
     }
@@ -736,6 +783,7 @@ fn validate_open_anon_pool_tab(
         tab,
         refund_owner: args.refund_owner,
         vault_liability,
+        gate,
         worker,
         nullifier_bump,
         tab_bump,
@@ -796,10 +844,13 @@ fn finalize_open_anon_pool_tab(
 /// escrow with `pool.denomination` lamports (zero link between depositor / `qsag` vault and the
 /// escrow). The escrow's committed payer is `refund_owner`.
 ///
-/// Accounts (`11`):
-/// `0: fee_payer(s,w) | 1: instructions_sysvar(ro) | 2: anon_pool(ro) | 3: pool_vault(w) |`
+/// The open is authorized by a verified zero-knowledge pool-spend proof and by nothing else
+/// ([`require_spend_receipt`]); no key vouches for it.
+///
+/// Accounts (`12`):
+/// `0: fee_payer(s,w) | 1: zk_stage(w) | 2: anon_pool(ro) | 3: pool_vault(w) |`
 /// `4: pool_nullifier(w) | 5: tab(w) | 6: config(ro) | 7: model(ro) | 8: worker_bond(ro) |`
-/// `9: worker_node_id(ro) | 10: system_program(ro)`.
+/// `9: worker_node_id(ro) | 10: zk_verifier_program(ro) | 11: system_program(ro)`.
 #[inline(never)]
 pub(crate) fn open_anon_pool_tab(
     program: &Address,
@@ -810,6 +861,7 @@ pub(crate) fn open_anon_pool_tab(
     let vault_rent_min = Rent::get()?.try_minimum_balance(POOL_VAULT_STATE_LEN)?;
     let validated = validate_open_anon_pool_tab(program, accounts, body, slot, vault_rent_min)?;
     let claim = &validated.claim;
+    require_spend_receipt(program, accounts, &validated.gate, claim)?;
 
     let null_bump_s = [validated.nullifier_bump];
     create_pda_account(
@@ -848,9 +900,9 @@ mod tests {
     use dreggference_wire::ed448_slash::OperatorNodeIdentity;
     use dreggference_wire::tab_escrow::PoolTabTerms;
     use dreggference_wire::anon_pool::{
-        blake3_compress_pair, encode_qsag_spend_atomic_1tx, encode_verified_open_attestation_into,
+        encode_qsag_spend_atomic_1tx,
         redelegation_ticket_nonce, spend_ticket_nonce, InitAnonPoolArgs, PoolOpenClaim,
-        PoolQuorumPolicy, ANON_POOL_FAST_DEPTH, ANON_POOL_STATE_LEN, QSAG_CAT1_SIG_BYTES,
+        PoolVaultState, ANON_POOL_STATE_LEN, QSAG_CAT1_SIG_BYTES,
         QSAG_CAT1_SPEND_IX_BYTES, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES,
         QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES, QSAG_VAULT_MAGIC,
         QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
@@ -959,30 +1011,15 @@ mod tests {
         let qsag_program_id = Address::new_from_array([0xB3; 32]);
         let dregg_mint = Address::new_from_array([0xD4; 32]);
         let authority = Address::new_from_array([0x11; 32]);
-        // Attester keys and signature nonce points need only be strict points here: the
-        // runtime's precompile verifies the signatures before the program runs. A 3-of-6 roster
-        // in vendors `[1, 1, 1, 2, 2, 3]` with at most two signers per vendor: any one vendor
-        // dark still leaves `2 + 1 = 3` usable signers.
-        let policy = PoolQuorumPolicy {
-            threshold_k: 3,
-            num_attesters: 6,
-            max_per_vendor: 2,
-        };
-        let keys: Vec<[u8; 32]> = (0..6u8).map(|i| [0x22 + 2 * i; 32]).collect();
-        let vendors = [1u8, 1, 1, 2, 2, 3];
-        let mut roster = vec![0u8; 6 * 33];
-        for (i, e) in roster.chunks_exact_mut(33).enumerate() {
-            e[..32].copy_from_slice(&keys[i]);
-            e[32] = vendors[i];
-        }
-        assert!(keys.iter().all(strict_ed25519_point));
+        let gate = PoolSpendGate { verifier_program: [0xE7; 32], spend_vk_digest: [0x5C; 32] };
+        let zk_verifier = Address::new_from_array(gate.verifier_program);
         let relayer = Address::new_from_array([0x33; 32]);
         let worker = Address::new_from_array([0x44; 32]);
         let qsag_vault_addr = Address::new_from_array([0x55; 32]);
         let pool_id = [0x77u8; 32];
         let denomination = 100_000_000u64;
         let vault_rent_min = 2_000_000u64;
-        let depth = ANON_POOL_FAST_DEPTH as u8;
+        let depth = dreggference_wire::pool_spend::POOL_QUAD_DEPTH as u8;
         let current_slot = 510u64;
 
         let (cfg_pda, cfg_bump) =
@@ -1013,7 +1050,6 @@ mod tests {
             challenge_window_slots: 100,
             max_bond_cap: 100_000_000_000,
             min_operator_bond: 1_000_000_000,
-            active_operator_count: 1,
             dregg_decimals: 6,
             bump: cfg_bump,
         }
@@ -1073,9 +1109,9 @@ mod tests {
             payment_mint: NATIVE_SOL_MINT,
             denomination,
             qsag_vault: *qsag_vault_addr.as_array(),
+            qsag_program: *qsag_program_id.as_array(),
             depth,
-            policy,
-            attesters: &roster[..4 * 33],
+            gate,
         };
         let mut pool_buf = HostAccountBuf::new(
             pool_pda,
@@ -1105,56 +1141,18 @@ mod tests {
         .unwrap();
         let empty_root = AnonPoolState::load(pool_buf.data()).unwrap().current_root();
 
-        // INIT carried 4 of the 6 entries: the pool takes no deposit until the roster completes.
+        // The vault pins the gate and starts with no liability.
+        assert_eq!(
+            PoolVaultState::load(pool_vault_buf.data()).map(|v| v.spend_gate()),
+            Some(gate)
+        );
         assert_eq!(
             crate::processor::live_pool_vault_liability(
                 &pool_vault_buf.view(),
                 &program_id,
                 &pool_id
             ),
-            Err(err(DreggError::AnonPoolRosterIncomplete))
-        );
-        let mut cfg_init_buf =
-            HostAccountBuf::new(cfg_pda, program_id, 1, &cfg_bytes, false, false, false);
-        let mut authority_buf =
-            HostAccountBuf::new(authority, pinocchio_system::ID, 1, &[], true, true, false);
-        let mut intruder_buf =
-            HostAccountBuf::new(relayer, pinocchio_system::ID, 1, &[], true, true, false);
-        let append_body = |entries: &[u8]| [&pool_id[..], entries].concat();
-        let mut append = |signer: &mut HostAccountBuf, entries: &[u8]| {
-            let mut views = [signer.view(), cfg_init_buf.view(), pool_vault_buf.view()];
-            crate::processor::handle_append_pool_attesters(
-                &program_id,
-                &mut views,
-                &append_body(entries),
-            )
-        };
-        // Only the config authority appends; a repeated key or an overflow is refused.
-        assert_eq!(
-            append(&mut intruder_buf, &roster[4 * 33..]),
-            Err(err(DreggError::Unauthorized))
-        );
-        assert_eq!(
-            append(&mut authority_buf, &roster[33..3 * 33]),
-            Err(err(DreggError::AnonPoolInvalidAttesters))
-        );
-        assert_eq!(
-            append(
-                &mut authority_buf,
-                &[&roster[4 * 33..], &roster[4 * 33..5 * 33]].concat()
-            ),
-            Err(err(DreggError::AnonPoolInvalidAttesters))
-        );
-        append(&mut authority_buf, &roster[4 * 33..]).unwrap();
-        assert_eq!(
-            append(&mut authority_buf, &roster[..33]),
-            Err(err(DreggError::AnonPoolInvalidAttesters))
-        );
-        drop(append);
-        assert_eq!(
-            PoolVaultState::load_strict(pool_vault_buf.data(), strict_ed25519_point)
-                .map(|v| (v.roster_len(), v.policy())),
-            Some((6, policy))
+            Ok(0)
         );
 
         // 3. Deposit leaf 0 via verified `qsag` `SPEND_ATOMIC_1TX` (`Ev80-1TX`, 877 B) co-execution!
@@ -1178,12 +1176,14 @@ mod tests {
         let mut spend_ix_data = [0u8; QSAG_EV80_SPEND_IX_BYTES];
         let n = encode_qsag_spend_atomic_1tx(
             QSAG_PROFILE_EV80_1TX,
+            &pool_id,
+            &[0x91u8; 32],
             denomination,
             &ev80_sig,
             &mut spend_ix_data,
         )
         .unwrap();
-        assert_eq!(n, 877);
+        assert_eq!(n, 941);
 
         let sysvar_bytes = build_instructions_sysvar(
             &[
@@ -1215,6 +1215,7 @@ mod tests {
         .unwrap();
         crate::processor::verify_qsag_spend_atomic_1tx_ix(
             &hdr,
+            &[0x91u8; 32],
             &pool_vault_pda,
             &qsag_vault_buf.view(),
             &qsag_prog_buf.view(),
@@ -1222,6 +1223,19 @@ mod tests {
             &program_id,
         )
         .unwrap();
+        // The same funding instruction next to a deposit of another leaf funds nothing.
+        assert_eq!(
+            crate::processor::verify_qsag_spend_atomic_1tx_ix(
+                &hdr,
+                &[0x92u8; 32],
+                &pool_vault_pda,
+                &qsag_vault_buf.view(),
+                &qsag_prog_buf.view(),
+                &sysvar_buf.view(),
+                &program_id,
+            ),
+            Err(err(DreggError::AnonPoolInvalidFunding))
+        );
 
         // Trying to commit deposit BEFORE pool_vault actually receives lamports MUST FAIL CLOSED!
         let leaf_0 = [0x91u8; 32];
@@ -1276,6 +1290,7 @@ mod tests {
         assert_eq!(
             crate::processor::verify_qsag_spend_atomic_1tx_ix(
                 &hdr,
+                &[0x91u8; 32],
                 &pool_vault_pda,
                 &qsag_vault_buf.view(),
                 &qsag_prog_buf.view(),
@@ -1303,6 +1318,8 @@ mod tests {
         let mut bad_amt_ix = [0u8; QSAG_CAT1_SPEND_IX_BYTES];
         encode_qsag_spend_atomic_1tx(
             QSAG_PROFILE_CAT1_1TX,
+            &pool_id,
+            &[0x91u8; 32],
             denomination - 1,
             &cat1_sig,
             &mut bad_amt_ix,
@@ -1331,6 +1348,7 @@ mod tests {
         assert_eq!(
             crate::processor::verify_qsag_spend_atomic_1tx_ix(
                 &hdr,
+                &[0x91u8; 32],
                 &pool_vault_pda,
                 &cat1_vault_buf.view(),
                 &qsag_prog_buf.view(),
@@ -1397,28 +1415,26 @@ mod tests {
 
         let mut payer_buf =
             HostAccountBuf::new(relayer, pinocchio_system::ID, 1_000_000_000, &[], true, true, false);
-        // `Sysvar1nstructions` for `[Ed25519SigVerify attestation, this open]` with slots `signers`.
-        let ed25519_id = Address::new_from_array(dreggference_wire::protocol::ED25519_PROGRAM_ID);
-        let sysvar_id = Address::new_from_array(INSTRUCTIONS_SYSVAR_ID);
-        let attested = |args: &OpenAnonPoolTabArgs, signers: &[usize], precompile: Address| {
-            let sig = |slot: usize| {
-                let mut s = [0u8; 64];
-                s[..32].copy_from_slice(&keys[(slot + 1) % 6]);
-                s[32] = slot as u8 + 1;
-                (keys[slot], s)
-            };
-            let sigs: Vec<_> = signers.iter().map(|&i| sig(i)).collect();
-            let mut pre = [0u8; 552];
-            let n = encode_verified_open_attestation_into(&sigs, 1, &mut pre).unwrap();
-            let pre = &pre[..n];
-            let open = args.encode_bytes();
-            let sysvar = build_instructions_sysvar(
-                &[(precompile, &[], &pre[..]), (program_id, &[], &open[..])],
-                1,
-            );
-            HostAccountBuf::new(sysvar_id, sysvar_id, 1, &sysvar, false, false, false)
-        };
-        let mut verifier_buf = attested(&open_args, &[0, 3, 5], ed25519_id);
+        // The proof stage and the pinned verifier program. Their finalize CPI and its receipt run
+        // only on-chain; `validate_open_anon_pool_tab` is everything before it.
+        let mut stage_buf = HostAccountBuf::new(
+            Address::new_from_array([0x5A; 32]),
+            zk_verifier,
+            1,
+            &[],
+            false,
+            true,
+            false,
+        );
+        let mut zk_prog_buf = HostAccountBuf::new(
+            zk_verifier,
+            Address::new_from_array([0xFF; 32]),
+            1,
+            &[],
+            false,
+            false,
+            true,
+        );
         let mut null_fresh_buf = HostAccountBuf::new(
             nullifier_pda,
             pinocchio_system::ID,
@@ -1450,7 +1466,7 @@ mod tests {
 
         let mut open_views = [
             payer_buf.view(),
-            verifier_buf.view(),
+            stage_buf.view(),
             pool_buf.view(),
             pool_vault_buf.view(),
             null_fresh_buf.view(),
@@ -1459,6 +1475,7 @@ mod tests {
             model_buf.view(),
             bond_buf.view(),
             node_id_buf.view(),
+            zk_prog_buf.view(),
             sys_buf.view(),
         ];
 
@@ -1507,53 +1524,25 @@ mod tests {
             Some(err(DreggError::AnonPoolInvalidSpendNonce))
         );
 
-        // (d0) Unattested opens fail closed: no precompile before the open, one attester signing
-        //      twice, three signers of one vendor, fewer than `k` signers, or an attestation over
-        //      a different claim.
-        for (mut sysvar_buf, why) in [
-            (
-                attested(&open_args, &[0, 3, 5], program_id),
-                "previous instruction is not the precompile",
-            ),
-            (
-                attested(&open_args, &[1, 3, 1], ed25519_id),
-                "one attester twice",
-            ),
-            (
-                attested(&open_args, &[0, 1, 2], ed25519_id),
-                "three of vendor 1",
-            ),
-            (attested(&open_args, &[0, 3], ed25519_id), "two of three"),
-            (
-                attested(
-                    &OpenAnonPoolTabArgs {
-                        claim: PoolOpenClaim { chan_nym: [0x89; 32], ..claim },
-                        ..open_args
-                    },
-                    &[0, 1, 5],
-                    ed25519_id,
-                ),
-                "other claim",
-            ),
-        ] {
-            open_views[1] = sysvar_buf.view();
-            assert_eq!(
-                validate_open_anon_pool_tab(
-                    &program_id,
-                    &open_views,
-                    &open_args.encode_bytes()[1..],
-                    current_slot,
-                    vault_rent_min,
-                )
-                .err(),
-                Some(err(DreggError::AnonPoolUnattestedOpen)),
-                "{why}"
-            );
-        }
-        open_views[1] = verifier_buf.view();
+        // (d0) A verifier program other than the vault's pinned one is refused before any CPI.
+        let mut rogue_prog_buf = HostAccountBuf::new(
+            Address::new_from_array([0xE8; 32]),
+            Address::new_from_array([0xFF; 32]),
+            1,
+            &[],
+            false,
+            false,
+            true,
+        );
+        open_views[pool::ZK_VERIFIER] = rogue_prog_buf.view();
+        assert_eq!(
+            require_spend_receipt(&program_id, &open_views, &gate, &claim),
+            Err(err(DreggError::AnonPoolUnprovenOpen))
+        );
+        open_views[pool::ZK_VERIFIER] = zk_prog_buf.view();
 
         // (d1) A relayer cannot substitute its own PayWord root, price, worker identity, or refund
-        //      recipient under an honestly attested claim: the escrow address commits to them.
+        //      recipient under an honestly proven claim: the escrow address commits to them.
         for (swapped, want) in [
             (
                 OpenAnonPoolTabArgs { terms: PoolTabTerms { pay_root: [0xB9; 32], ..terms }, ..open_args },
@@ -1651,6 +1640,7 @@ mod tests {
             vault_rent_min,
         )
         .unwrap();
+        assert_eq!(validated.gate, gate);
 
         // Simulate System CreateAccount allocating the two PDAs owned by program_id.
         let mut null_alloc_buf = HostAccountBuf::new(
@@ -1710,7 +1700,7 @@ mod tests {
         assert_eq!(spent_rec.spent_slot, current_slot);
 
         let post_vault =
-            PoolVaultState::load_strict(pool_vault_buf.data(), strict_ed25519_point).unwrap();
+            PoolVaultState::load(pool_vault_buf.data()).unwrap();
         assert_eq!(post_vault.liability_lamports(), 0);
         assert_eq!(post_vault.total_deposits(), 1);
         assert_eq!(post_vault.total_opens(), 1);
@@ -1749,12 +1739,6 @@ mod tests {
             )
             .err(),
             Some(err(DreggError::NullifierAlreadySpent))
-        );
-
-        // Also check blake3_pair_onchain matches blake3_compress_pair.
-        assert_eq!(
-            crate::processor::blake3_pair_onchain(&leaf_0, &[0u8; 32]),
-            blake3_compress_pair(&leaf_0, &[0u8; 32])
         );
     }
 }

@@ -32,7 +32,8 @@ use std::path::{Path, PathBuf};
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use dregg_id::node::OperatorId;
 use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
-use dreggference_wire::pq_receipt::PqAttestation;
+use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
+use dreggference_wire::pq_receipt::{fraud_stmt_digest, PqAttestation};
 use dreggference_wire::receipt::{qauth_message, sha256, stream_attest_message, QAUTH_MESSAGE_LEN};
 
 use crate::receipt_pq::ReceiptPqKey;
@@ -60,6 +61,10 @@ pub const WORKER_STREAM_RECEIPT_BODY_BYTES: usize = 32 + PUBLIC_KEY_LEN + 8 + 4 
 /// Worker stream receipt wire size: body, Ed448 signature, `ML-DSA-44` key and signature.
 pub const WORKER_STREAM_RECEIPT_WIRE_BYTES: usize =
     WORKER_STREAM_RECEIPT_BODY_BYTES + SIGNATURE_LEN + PqAttestation::LEN;
+/// Compact wire on a connection that took the worker's `ML-DSA-44` key from `DPW_MSG_HELLO`: the full
+/// wire without that key, which [`WorkerStreamReceipt::from_compact_bytes`] puts back.
+pub const WORKER_STREAM_RECEIPT_COMPACT_WIRE_BYTES: usize =
+    WORKER_STREAM_RECEIPT_WIRE_BYTES - MLDSA44_PK_LEN;
 
 fn arr<const N: usize>(src: &[u8], off: usize) -> [u8; N] {
     src[off..off + N].try_into().expect("in bounds")
@@ -187,6 +192,8 @@ pub enum WorkerReceiptError {
     Envelope(dregg_id::IdError),
     #[error("envelope is not one CorruptStreamColumn statement over a signed receipt")]
     NotAReceiptCommitment,
+    #[error("fraud-statement ML-DSA-44 attestation is missing, mismatched, or invalid")]
+    BadFraudStatementPq,
 }
 
 impl WorkerStreamReceipt {
@@ -206,6 +213,13 @@ impl WorkerStreamReceipt {
         out[249..257].copy_from_slice(&self.fee.to_le_bytes());
         out[257..289].copy_from_slice(&self.mldsa44_pk_hash());
         out
+    }
+
+    /// The same body in the chain-independent wire crate, ready for
+    /// `OpenBondDisputeArgs::from_worker_receipt` and an accepted `DRGMLJB1` job over `self.digest()`.
+    pub fn court_body(&self) -> dreggference_wire::receipt::WorkerStreamReceiptBody {
+        dreggference_wire::receipt::WorkerStreamReceiptBody::decode(&self.body())
+            .expect("WorkerStreamReceipt::body has its canonical 289-byte length")
     }
 
     /// `SHA-256` of the worker's `ML-DSA-44` key, the value its operator pins on chain.
@@ -314,6 +328,31 @@ impl WorkerStreamReceipt {
         })
     }
 
+    /// The compact wire: [`Self::to_bytes`] without the `ML-DSA-44` key.
+    pub fn to_compact_bytes(&self) -> [u8; WORKER_STREAM_RECEIPT_COMPACT_WIRE_BYTES] {
+        let full = self.to_bytes();
+        let sig_end = WORKER_STREAM_RECEIPT_BODY_BYTES + SIGNATURE_LEN;
+        let mut out = [0u8; WORKER_STREAM_RECEIPT_COMPACT_WIRE_BYTES];
+        out[..sig_end].copy_from_slice(&full[..sig_end]);
+        out[sig_end..].copy_from_slice(&full[sig_end + MLDSA44_PK_LEN..]);
+        out
+    }
+
+    /// Rebuild the self-contained receipt from its compact wire and the worker's `ML-DSA-44` key
+    /// cached from `DPW_MSG_HELLO`, with the checks of [`Self::from_bytes`] (the body must commit to
+    /// that key's hash).
+    pub fn from_compact_bytes(src: &[u8], mldsa44_pk: &[u8; MLDSA44_PK_LEN]) -> Option<Self> {
+        if src.len() != WORKER_STREAM_RECEIPT_COMPACT_WIRE_BYTES {
+            return None;
+        }
+        let sig_end = WORKER_STREAM_RECEIPT_BODY_BYTES + SIGNATURE_LEN;
+        let mut full = [0u8; WORKER_STREAM_RECEIPT_WIRE_BYTES];
+        full[..sig_end].copy_from_slice(&src[..sig_end]);
+        full[sig_end..sig_end + MLDSA44_PK_LEN].copy_from_slice(mldsa44_pk);
+        full[sig_end + MLDSA44_PK_LEN..].copy_from_slice(&src[sig_end..]);
+        Self::from_bytes(&full)
+    }
+
     /// The `CorruptStreamColumn` statement committing the worker's staked operator
     /// (`OperatorId::derive(worker, pq_root)`) to this receipt at `epoch`.
     pub fn commitment(&self, epoch: u64, pq_root: &[u8; 32]) -> FraudStatement {
@@ -388,7 +427,114 @@ pub fn verify_stream_column_envelope(
     Ok((receipt, rest))
 }
 
-/// Errors returned by [`WorkerEd448Signer`] when guarding against self-equivocation.
+/// A self-contained stream fraud proof with the `DRGMLJF1` attestation of every statement.
+/// One attestation accompanies a computational column fault; an equivocation carries two.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttestedFraudProof {
+    pub envelope: FraudProofEnvelope,
+    pub pq_a: PqAttestation,
+    pub pq_b: Option<PqAttestation>,
+}
+
+impl AttestedFraudProof {
+    pub fn for_column(
+        receipt: &WorkerStreamReceipt,
+        epoch: u64,
+        pq_root: [u8; 32],
+        commitment_sig: Ed448Signature,
+        commitment_pq: PqAttestation,
+        fault_evidence: &[u8],
+    ) -> Self {
+        Self {
+            envelope: receipt.to_fraud_envelope(epoch, pq_root, commitment_sig, fault_evidence),
+            pq_a: commitment_pq,
+            pq_b: None,
+        }
+    }
+
+    /// Retain two conflicting signed receipts as an equivocation proof. Each tuple is
+    /// `(receipt, Ed448 commitment signature, ML-DSA-44 statement attestation)`.
+    pub fn for_equivocation(
+        epoch: u64,
+        pq_root: [u8; 32],
+        a: (&WorkerStreamReceipt, Ed448Signature, PqAttestation),
+        b: (&WorkerStreamReceipt, Ed448Signature, PqAttestation),
+    ) -> Self {
+        let (rc_a, sig_a, pq_a) = a;
+        let (rc_b, sig_b, pq_b) = b;
+        let stmt_a = rc_a.commitment(epoch, &pq_root);
+        let stmt_b = rc_b.commitment(epoch, &pq_root);
+        let mut aux_evidence = Vec::with_capacity(2 * WORKER_STREAM_RECEIPT_WIRE_BYTES);
+        aux_evidence.extend_from_slice(&rc_a.to_bytes());
+        aux_evidence.extend_from_slice(&rc_b.to_bytes());
+        Self {
+            envelope: FraudProofEnvelope {
+                accused_pk: rc_a.worker,
+                pq_root,
+                stmt_a,
+                sig_a,
+                equivocation_b: Some((stmt_b, sig_b)),
+                aux_evidence,
+            },
+            pq_a,
+            pq_b: Some(pq_b),
+        }
+    }
+
+    /// Verify the classical envelope, each statement's PQ attestation, and the signed receipt(s)
+    /// whose keys must be reused by those attestations. No attestation can float free of its receipt.
+    pub fn verify(&self) -> Result<(), WorkerReceiptError> {
+        if !self
+            .pq_a
+            .verify_fraud_statement(&fraud_stmt_digest(sha256, &self.envelope.stmt_a.to_bytes()))
+        {
+            return Err(WorkerReceiptError::BadFraudStatementPq);
+        }
+        match (&self.envelope.equivocation_b, self.pq_b) {
+            (None, None) => {
+                let (receipt, _) = verify_stream_column_envelope(&self.envelope)?;
+                if receipt.pq.pk != self.pq_a.pk {
+                    return Err(WorkerReceiptError::BadFraudStatementPq);
+                }
+            }
+            (Some((stmt_b, _)), Some(pq_b)) => {
+                self.envelope.verify().map_err(WorkerReceiptError::Envelope)?;
+                if self.envelope.stmt_a.kind != FraudKind::CorruptStreamColumn
+                    || pq_b.pk != self.pq_a.pk
+                    || !pq_b.verify_fraud_statement(&fraud_stmt_digest(sha256, &stmt_b.to_bytes()))
+                {
+                    return Err(WorkerReceiptError::BadFraudStatementPq);
+                }
+                let (a_raw, b_raw) = self
+                    .envelope
+                    .aux_evidence
+                    .split_at_checked(WORKER_STREAM_RECEIPT_WIRE_BYTES)
+                    .ok_or(WorkerReceiptError::NotAReceiptCommitment)?;
+                if b_raw.len() != WORKER_STREAM_RECEIPT_WIRE_BYTES {
+                    return Err(WorkerReceiptError::NotAReceiptCommitment);
+                }
+                let rc_a = WorkerStreamReceipt::from_bytes(a_raw)
+                    .ok_or(WorkerReceiptError::NotAReceiptCommitment)?;
+                let rc_b = WorkerStreamReceipt::from_bytes(b_raw)
+                    .ok_or(WorkerReceiptError::NotAReceiptCommitment)?;
+                if !rc_a.verify_worker_sig()
+                    || !rc_b.verify_worker_sig()
+                    || rc_a.worker != self.envelope.accused_pk
+                    || rc_b.worker != self.envelope.accused_pk
+                    || rc_a.commitment(self.envelope.stmt_a.epoch, &self.envelope.pq_root)
+                        != self.envelope.stmt_a
+                    || rc_b.commitment(stmt_b.epoch, &self.envelope.pq_root) != *stmt_b
+                    || rc_a.pq.pk != self.pq_a.pk
+                    || rc_b.pq.pk != pq_b.pk
+                {
+                    return Err(WorkerReceiptError::NotAReceiptCommitment);
+                }
+            }
+            _ => return Err(WorkerReceiptError::BadFraudStatementPq),
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum WorkerSignerError {
     #[error("receipt worker key does not match this signer")]
@@ -1026,15 +1172,30 @@ impl WorkerEd448Signer {
         Ok(sig)
     }
 
+    /// [`Self::sign_commitment`] together with the `ML-DSA-44` attestation of the same
+    /// commitment statement. The on-chain fraud court only accuses an operator of a statement
+    /// carrying both, so this pair is what a counterparty must hold to slash on the commitment.
+    /// The attestation is deterministic and is produced only for a commitment the `Ed448`
+    /// journal accepted, so it inherits the journal's refusal to equivocate.
+    pub fn sign_commitment_pq(
+        &mut self,
+        receipt: &WorkerStreamReceipt,
+    ) -> Result<(Ed448Signature, dreggference_wire::pq_receipt::PqAttestation), WorkerSignerError> {
+        let sig = self.sign_commitment(receipt)?;
+        let stmt = receipt.commitment(self.epoch, &self.pq_root);
+        Ok((sig, self.pq_key.attest_fraud_statement(&stmt)))
+    }
+
     /// Atomically sign a [`WorkerStreamReceipt`] (`DRGCHN/SATTS/v1`) AND its crash-persistent
-    /// anti-equivocation `CorruptStreamColumn` commitment (`DRGSLSH1`) under this signer's key.
+    /// anti-equivocation `CorruptStreamColumn` commitment (`DRGSLSH1`) under this signer's key,
+    /// returning the `DRGMLJF1` attestation that must accompany the commitment on the wire.
     pub fn sign_receipt_and_commitment(
         &mut self,
         receipt: WorkerStreamReceipt,
-    ) -> Result<(WorkerStreamReceipt, Ed448Signature), WorkerSignerError> {
+    ) -> Result<(WorkerStreamReceipt, Ed448Signature, PqAttestation), WorkerSignerError> {
         let signed_receipt = receipt.sign_with(&self.sk, &self.pq_key);
-        let commit_sig = self.sign_commitment(&signed_receipt)?;
-        Ok((signed_receipt, commit_sig))
+        let (commit_sig, commitment_pq) = self.sign_commitment_pq(&signed_receipt)?;
+        Ok((signed_receipt, commit_sig, commitment_pq))
     }
 }
 
@@ -1089,8 +1250,33 @@ mod tests {
         assert_eq!(&wire[257..289], &rc.mldsa44_pk_hash());
         assert_eq!(rc.pq.pk, *ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed([0x42; 57])).pk());
         assert_eq!(WorkerStreamReceipt::from_bytes(&wire), Some(rc));
+        assert_eq!(rc.court_body().digest(sha256), rc.digest());
+        assert_eq!(rc.court_body().binding().ed448_pk, rc.worker.0);
         assert!(WorkerStreamReceipt::from_bytes(&wire[1..]).is_none());
         assert_eq!(rc.verify_against_client_auth(&auth, &[0x22; 32], 1_001, 32), Ok(()));
+    }
+
+    #[test]
+    fn compact_receipt_drops_only_the_mldsa_key_and_rebuilds_the_signed_receipt() {
+        let (_, _, auth, rc) = fixture();
+        assert_eq!(WORKER_STREAM_RECEIPT_COMPACT_WIRE_BYTES, 2823);
+        let compact = rc.to_compact_bytes();
+        let full = rc.to_bytes();
+        let sig_end = WORKER_STREAM_RECEIPT_BODY_BYTES + SIGNATURE_LEN;
+        assert_eq!(&compact[..sig_end], &full[..sig_end]);
+        assert_eq!(&compact[sig_end..], &full[sig_end + MLDSA44_PK_LEN..]);
+        let rebuilt = WorkerStreamReceipt::from_compact_bytes(&compact, &rc.pq.pk).unwrap();
+        assert_eq!(rebuilt, rc);
+        assert_eq!(rebuilt.to_bytes(), full, "court evidence is the self-contained 4,135 B receipt");
+        assert_eq!(rebuilt.verify_against_client_auth(&auth, &[0x22; 32], 1_001, 32), Ok(()));
+        // A key other than the one the body commits to is refused before any signature check.
+        let other = ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed([0x43; 57]));
+        assert!(WorkerStreamReceipt::from_compact_bytes(&compact, other.pk()).is_none());
+        assert!(WorkerStreamReceipt::from_compact_bytes(&full, &rc.pq.pk).is_none());
+        let mut bad = compact;
+        bad[sig_end + 7] ^= 1;
+        let forged = WorkerStreamReceipt::from_compact_bytes(&bad, &rc.pq.pk).unwrap();
+        assert!(!forged.verify_worker_sig(), "the ML-DSA-44 signature is still checked");
     }
 
     #[test]
@@ -1147,6 +1333,46 @@ mod tests {
         let sig_b = other.sign_commitment(&worker, epoch, &pq_root);
         verify_equivocation(&worker.verifying_key(), &pq_root, &rc.commitment(epoch, &pq_root), &sig, &other.commitment(epoch, &pq_root), &sig_b)
             .unwrap();
+    }
+
+    #[test]
+    fn attested_column_and_equivocation_proofs_require_bound_pq_signatures() {
+        let (_, worker, _, rc) = fixture();
+        let (epoch, pq_root) = (4u64, [0x77; 32]);
+        let pq_key = ReceiptPqKey::from_ed448(&worker);
+        let sig_a = rc.sign_commitment(&worker, epoch, &pq_root);
+        let pq_a = pq_key.attest_fraud_statement(&rc.commitment(epoch, &pq_root));
+        let column = AttestedFraudProof::for_column(&rc, epoch, pq_root, sig_a, pq_a, b"fault");
+        assert_eq!(column.verify(), Ok(()));
+        let mut tampered = column.clone();
+        tampered.pq_a.signature[11] ^= 1;
+        assert_eq!(tampered.verify(), Err(WorkerReceiptError::BadFraudStatementPq));
+
+        // A valid signature under another ML-DSA key is not an attestation by this receipt's key.
+        let stranger = Ed448SigningKey::from_seed([0x99; 57]);
+        let foreign_pq = ReceiptPqKey::from_ed448(&stranger)
+            .attest_fraud_statement(&rc.commitment(epoch, &pq_root));
+        let foreign = AttestedFraudProof::for_column(&rc, epoch, pq_root, sig_a, foreign_pq, b"fault");
+        assert_eq!(foreign.verify(), Err(WorkerReceiptError::BadFraudStatementPq));
+
+        let mut other = rc;
+        other.y_root = [0x33; 32];
+        let other = other.sign(&worker);
+        let sig_b = other.sign_commitment(&worker, epoch, &pq_root);
+        let pq_b = pq_key.attest_fraud_statement(&other.commitment(epoch, &pq_root));
+        let equivocation = AttestedFraudProof::for_equivocation(
+            epoch,
+            pq_root,
+            (&rc, sig_a, pq_a),
+            (&other, sig_b, pq_b),
+        );
+        assert_eq!(equivocation.verify(), Ok(()));
+        let mut missing = equivocation.clone();
+        missing.pq_b = None;
+        assert_eq!(missing.verify(), Err(WorkerReceiptError::BadFraudStatementPq));
+        let mut mismatched = equivocation;
+        mismatched.pq_b.as_mut().unwrap().signature[23] ^= 1;
+        assert_eq!(mismatched.verify(), Err(WorkerReceiptError::BadFraudStatementPq));
     }
 
     #[test]

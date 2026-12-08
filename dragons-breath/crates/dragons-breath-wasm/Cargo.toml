@@ -9,8 +9,15 @@ repository.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Deterministic seeds for the Studio's `spray_run` demo, forwarded to `dragons-breath-core`. It is
+# opt-in and carried by no dependency edge, so no native build and no `cargo metadata` view of the
+# workspace ever enables the seeded constructors in `dragons-breath-core`. The wasm32 build refuses
+# to compile without it (`compile_error!` in `src/lib.rs`).
+sim-test-seeds = ["dragons-breath-core/sim-test-seeds"]
+
 [dependencies]
-dragons-breath-core = { path = "../dragons-breath-core", features = ["sim-test-seeds"] }
+dragons-breath-core = { path = "../dragons-breath-core" }
 dragons-breath-condenser = { path = "../dragons-breath-condenser" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

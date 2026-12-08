@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 #
-# Build and deploy the two zero-alloc SBF programs (dreggference_program.so +
-# dreggference_col_dispute.so) to an isolated local solana-test-validator, bond $DREGG,
-# register each operator's Ed448 identity, open a post-quantum DRGTAB01 PayWord escrow in $DREGG,
-# stream multi-prompt Everyday80 queries paid in DTIK0001 ticks and claimed on chain
-# (100% worker payout / 0% protocol cut in $DREGG), and exercise a live 1-trit worker cheat
-# rejected by the client's pre-decrypt check with no secret read and no tick released.
+# Build and deploy all three zero-alloc Solana SBF programs (dreggference_program.so +
+# dreggference_col_dispute.so + dsig_solana_sbf.so) to an isolated local solana-test-validator,
+# initialize ProtocolConfig (DRGCONF5, 174 B), bond $DREGG (DRGOPBD4), complete single-seed
+# Ed448 + ML-DSA-44 operator onboarding (DRGNDID1 PoP), run the 4-phase `preflight` check,
+# exercise dynamic UserVault (DRGUVLT1) + PayChannel (DRGPCHN1) 1-tx Merkle PayWord settlement,
+# open a post-quantum DRGTAB01 PayWord escrow in $DREGG, stream multi-prompt Everyday80 queries
+# verified with DRGSKT04 (--dsketch-cache) and claimed on chain (100% worker / 0% protocol cut),
+# and verify a live 1-trit worker cheat is rejected pre-decrypt with 0 sk reads and 0 ticks released.
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORKSPACE_DIR="$(cd "${ROOT_DIR}/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-${WORKSPACE_DIR}/target}"
 export PATH="${HOME}/.local/share/solana/install/active_release/bin:${PATH}"
 
 RPC_PORT=8899
@@ -31,7 +35,7 @@ Options:
   --pid-file <FILE>      Validator PID file (default: private run directory)
   --work-dir <DIR>       Working directory for ephemeral keys and logs (default: fresh directory)
   --skip-build           Skip `cargo-build-sbf` and `cargo build` if binaries already exist
-  --deploy-only          Deploy and verify both SBF programs without running live E2E
+  --deploy-only          Deploy and verify all three SBF programs without running live E2E
   -h, --help             Show this help
 EOF
 }
@@ -108,37 +112,39 @@ trap cleanup EXIT
 DEPLOY_DIR="${ROOT_DIR}/target/deploy"
 mkdir -p "${DEPLOY_DIR}"
 
+# Format: label|manifest_path|so_filename
 PROGRAMS=(
-    "dreggference-program:dreggference_program.so"
-    "dreggference-col-dispute:dreggference_col_dispute.so"
+    "dreggference-program|${ROOT_DIR}/crates/dreggference-program/Cargo.toml|dreggference_program.so"
+    "dreggference-col-dispute|${ROOT_DIR}/crates/dreggference-col-dispute/Cargo.toml|dreggference_col_dispute.so"
+    "dsig-solana-sbf|${WORKSPACE_DIR}/dsig-v2/crates/dsig-solana-sbf/Cargo.toml|dsig_solana_sbf.so"
 )
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-    echo "[smoke] Building both zero-alloc Solana SBF programs with cargo-build-sbf..."
+    echo "[smoke] Building all three zero-alloc Solana SBF programs with cargo-build-sbf..."
     for entry in "${PROGRAMS[@]}"; do
-        crate="${entry%%:*}"
-        echo "[smoke]   -> cargo-build-sbf crates/${crate}/Cargo.toml"
-        (cd "${ROOT_DIR}" && cargo-build-sbf \
-            --manifest-path "crates/${crate}/Cargo.toml" \
-            --sbf-out-dir "${DEPLOY_DIR}")
+        IFS='|' read -r crate manifest so <<< "${entry}"
+        echo "[smoke]   -> cargo-build-sbf ${manifest}"
+        cargo-build-sbf \
+            --manifest-path "${manifest}" \
+            --sbf-out-dir "${DEPLOY_DIR}"
     done
     if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
-        echo "[smoke] Building dreggference-node release binary..."
-        (cd "${ROOT_DIR}" && cargo build --release -p dreggference-node --bin dreggference-node)
+        echo "[smoke] Building dreggference-node release binary (--features fault-injection for live cheat test)..."
+        (cd "${WORKSPACE_DIR}" && cargo build --release -p dreggference-node --bin dreggference-node --features fault-injection)
     fi
 fi
 
 for entry in "${PROGRAMS[@]}"; do
-    so="${entry##*:}"
+    IFS='|' read -r crate manifest so <<< "${entry}"
     if [[ ! -f "${DEPLOY_DIR}/${so}" ]]; then
         echo "ERROR: Missing compiled SBF binary: ${DEPLOY_DIR}/${so}" >&2
         exit 1
     fi
 done
 
-echo "[smoke] Compiled SBF Binary Inventory (2 zero-alloc programs):"
+echo "[smoke] Compiled SBF Binary Inventory (3 zero-alloc programs):"
 for entry in "${PROGRAMS[@]}"; do
-    so="${entry##*:}"
+    IFS='|' read -r crate manifest so <<< "${entry}"
     path="${DEPLOY_DIR}/${so}"
     sz="$(wc -c < "${path}" | tr -d ' ')"
     sha="$(shasum -a 256 "${path}" | awk '{print $1}')"
@@ -211,18 +217,18 @@ done
 
 CORE_PROGRAM_ID=""
 COURT_PROGRAM_ID=""
-echo "[smoke] Deploying both SBF programs over live JSON-RPC..."
+ZK_VERIFIER_PROGRAM_ID=""
+echo "[smoke] Deploying all three SBF programs over live JSON-RPC..."
 for entry in "${PROGRAMS[@]}"; do
-    crate="${entry%%:*}"
-    so="${entry##*:}"
+    IFS='|' read -r crate manifest so <<< "${entry}"
     kp="${WORK_DIR}/keys/${crate}-program.json"
     gen_kp "${kp}"
     pid="$(solana-keygen pubkey "${kp}")"
-    if [[ "${crate}" == "dreggference-program" ]]; then
-        CORE_PROGRAM_ID="${pid}"
-    else
-        COURT_PROGRAM_ID="${pid}"
-    fi
+    case "${crate}" in
+        dreggference-program) CORE_PROGRAM_ID="${pid}" ;;
+        dreggference-col-dispute) COURT_PROGRAM_ID="${pid}" ;;
+        dsig-solana-sbf) ZK_VERIFIER_PROGRAM_ID="${pid}" ;;
+    esac
     solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" \
         program deploy "${DEPLOY_DIR}/${so}" \
         --program-id "${kp}" \
@@ -231,9 +237,9 @@ for entry in "${PROGRAMS[@]}"; do
 done
 
 if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
-    NODE_BIN="${ROOT_DIR}/target/release/dreggference-node"
+    NODE_BIN="${TARGET_DIR}/release/dreggference-node"
     if [[ ! -x "${NODE_BIN}" ]]; then
-        echo "ERROR: dreggference-node binary not found; re-run without --skip-build" >&2
+        echo "ERROR: dreggference-node binary not found at ${NODE_BIN}; re-run without --skip-build" >&2
         exit 1
     fi
 
@@ -286,6 +292,7 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     WORKER_ATA="$(mint_ata "${WORKER_KP}" 50000)"
     CHEAT_ATA="$(mint_ata "${CHEAT_KP}" 50000)"
 
+    echo "[smoke] Initializing ProtocolConfig PDA (DRGCONF5, 174 B)..."
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" init-config \
         --keypair "${AUTH_KP}" \
         --dregg-mint "${DREGG_MINT}" \
@@ -306,39 +313,62 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --creator "${TREASURY_PK}" \
         --royalty-bps 0
 
-    echo "[smoke] Bonding honest worker and adversarial worker with 50,000 \$DREGG each..."
+    echo "[smoke] Bonding honest worker and adversarial worker with 50,000 \$DREGG each (DRGOPBD4)..."
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" bond \
         --keypair "${WORKER_KP}" --dregg-mint "${DREGG_MINT}" --operator-ata "${WORKER_ATA}" --amount 50000000000
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" bond \
         --keypair "${CHEAT_KP}" --dregg-mint "${DREGG_MINT}" --operator-ata "${CHEAT_ATA}" --amount 50000000000
 
-    # Each operator registers an Ed448 identity on chain and proves possession of it: a DRGTAB01
-    # escrow can only be opened to an operator whose identity is verified.
-    register_node_id() {
-        local name="$1" kp="$2"
-        openssl rand -hex 57 > "${WORK_DIR}/${name}.ed448"
-        openssl rand -hex 56 > "${WORK_DIR}/${name}.x448pk"
-        openssl rand -hex 32 > "${WORK_DIR}/${name}.pqroot"
-        "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" register-node-id \
-            --keypair "${kp}" --ed448-key "${WORK_DIR}/${name}.ed448" \
-            --x448-pk "$(cat "${WORK_DIR}/${name}.x448pk")" \
-            --ed448-pq-root "$(cat "${WORK_DIR}/${name}.pqroot")"
-    }
-    echo "[smoke] Registering both operators' Ed448 node identities (on-chain proof of possession)..."
-    register_node_id worker-honest "${WORKER_KP}"
-    register_node_id worker-cheat "${CHEAT_KP}"
+    echo "[smoke] Registering both operators' single-seed Ed448 + ML-DSA-44 identities (DRGNDID1 PoP)..."
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" register-node-id \
+        --keypair "${WORKER_KP}"
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" register-node-id \
+        --keypair "${CHEAT_KP}"
+
+    echo "[smoke] Running 4-phase preflight check across all three deployed SBF programs and operator keys..."
+    "${NODE_BIN}" preflight \
+        --rpc-url "${RPC_URL}" \
+        --program-id "${CORE_PROGRAM_ID}" \
+        --court-id "${COURT_PROGRAM_ID}" \
+        --zk-verifier-id "${ZK_VERIFIER_PROGRAM_ID}" \
+        --keypair "${WORKER_KP}"
+
+    # Part 1: Dynamic UserVault (DRGUVLT1) + PayChannel (DRGPCHN1) 1-tx Merkle PayWord settlement.
+    field_of() { printf '%s' "$1" | sed -n "s/.*$2=\\([^ ]*\\).*/\\1/p"; }
+
+    echo "[smoke] Opening Token-2022 \$DREGG UserVault (1.0 \$DREGG) & PayChannel (10 ticks x 0.1 \$DREGG)..."
+    VAULT_OUT="$("${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" open-vault \
+        --keypair "${USER_KP}" --deposit 1000000 --mint "${DREGG_MINT}" --owner-token "${USER_ATA}" --decimals 6)"
+    echo "${VAULT_OUT}"
+    USER_VAULT="$(field_of "${VAULT_OUT}" vault)"
+
+    CHAN_OUT="$("${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" open-channel \
+        --keypair "${USER_KP}" --vault "${USER_VAULT}" --payee "${WORKER_PK}" \
+        --cap-ticks 10 --unit-price 100000 \
+        --session-out "${WORK_DIR}/pchan-honest.session")"
+    echo "${CHAN_OUT}"
+
+    echo "[smoke] Settling 3 Merkle PayWord ticks on PayChannel with cooperative release, then closing UserVault..."
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" settle-channel \
+        --keypair "${WORKER_KP}" --channel-session "${WORK_DIR}/pchan-honest.session" --ticks 3 --release
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" close-vault \
+        --keypair "${USER_KP}" --vault "${USER_VAULT}" --owner-token "${USER_ATA}"
+
+    WORKER_BAL="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${WORKER_ATA}")"
+    TREAS_BAL="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${TREASURY_ATA}")"
+    echo "[smoke] Post-PayChannel balances: worker=${WORKER_BAL} \$DREGG (expected 0.3), treasury=${TREAS_BAL} \$DREGG (expected 0)"
+    python3 -c 'from decimal import Decimal; import sys; assert Decimal(sys.argv[1]) == Decimal("0.3") and Decimal(sys.argv[2]) == Decimal("0")' "${WORKER_BAL}" "${TREAS_BAL}"
 
     WORKER_PORT=$((RPC_PORT + 10301))
     CHEAT_PORT=$((RPC_PORT + 10303))
 
-    echo "[smoke] Starting honest HTTP worker (Everyday80 StreamReinsPIRe default) on 127.0.0.1:${WORKER_PORT}..."
+    echo "[smoke] Starting honest HTTP worker (single-seed Ed448/ML-DSA-44 + Everyday80 StreamReinsPIRe) on 127.0.0.1:${WORKER_PORT}..."
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" serve \
         --listen "127.0.0.1:${WORKER_PORT}" \
         --weights "${MATRIX_WEIGHTS}" \
         --keypair "${WORKER_KP}" \
+        --derive-operator-keys --ed448-journal "${WORK_DIR}/worker-honest.journal" \
         --model-id 1 --dim-k 5120 --dim-n 128 --max-rows 1 \
-        --ed448-key "${WORK_DIR}/worker-honest.ed448" --ed448-journal "${WORK_DIR}/worker-honest.journal" \
-        --ed448-pq-root "$(cat "${WORK_DIR}/worker-honest.pqroot")" \
         --security 80 --fee 100000 >"${WORK_DIR}/logs/worker-honest.log" 2>&1 &
     echo $! > "${WORK_DIR}/pids/worker-honest.pid"
 
@@ -350,8 +380,8 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     done
     curl -sf "http://127.0.0.1:${WORKER_PORT}/health" >/dev/null
 
-    # Part 1: open a post-quantum DRGTAB01 PayWord escrow in $DREGG, stream 3 Everyday80 queries paid
-    # in DTIK0001 ticks, and let the worker claim its voucher on chain.
+    # Part 2: open a post-quantum DRGTAB01 PayWord escrow in $DREGG, stream 3 Everyday80 queries paid
+    # in DTIK0001 ticks using DRGSKT04 (--dsketch-cache), and let the worker claim its voucher on chain.
     echo "[smoke] Opening DRGTAB01 \$DREGG escrow (10 ticks x 0.1 \$DREGG)..."
     OPEN_OUT="$("${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" open-tab \
         --keypair "${USER_KP}" --worker "${WORKER_PK}" --model-id 1 \
@@ -360,19 +390,20 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --session-out "${WORK_DIR}/tab-honest.session")"
     echo "${OPEN_OUT}"
 
-    echo "[smoke] Exporting signed Everyday80 DRGSKT03 zero-weight sketch bundle..."
+    echo "[smoke] Exporting Everyday80 DRGSKT04 zero-weight direct cache..."
     "${NODE_BIN}" export-sketch \
         --weights "${MATRIX_WEIGHTS}" --dim-k 5120 --dim-n 128 \
-        --model-id 1 --security 80 --sign-keypair "${AUTH_KP}" \
-        --out "${WORK_DIR}/model.sketch"
+        --model-id 1 --security 80 \
+        --out "${WORK_DIR}/model.dsketch"
 
-    echo "[smoke] Streaming 3 Everyday80 DRGBIN01 b*-only queries (Tier M mobile, --sketch, 0 B weights on client), paying one PayWord tick per verified answer, then claiming on chain..."
+    echo "[smoke] Streaming 3 Everyday80 DRGBIN01 b*-only queries (Tier M mobile, --dsketch-cache, 0 B weights on client), paying 1 tick per verified answer, then claiming..."
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
         --worker "http://127.0.0.1:${WORKER_PORT}" \
         --tab-session "${WORK_DIR}/tab-honest.session" \
-        --client-tier mobile --transport bin --spec-batch \
+        --keypair "${USER_KP}" \
+        --client-tier mobile --spec-batch \
         --security 80 \
-        --sketch "${WORK_DIR}/model.sketch" \
+        --dsketch-cache "${WORK_DIR}/model.dsketch" \
         --input "${MATRIX_INPUT}" \
         --prompts 3 --max-fee 100000 \
         --out "${WORK_DIR}/output.i64" \
@@ -403,19 +434,18 @@ PYTHON
 
     WORKER_BAL="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${WORKER_ATA}")"
     TREAS_BAL="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${TREASURY_ATA}")"
-    echo "[smoke] Post-claim balances: worker=${WORKER_BAL} \$DREGG (expected 0.3), treasury=${TREAS_BAL} \$DREGG (expected 0)"
-    python3 -c 'from decimal import Decimal; import sys; assert Decimal(sys.argv[1]) == Decimal("0.3") and Decimal(sys.argv[2]) == Decimal("0")' "${WORKER_BAL}" "${TREAS_BAL}"
+    echo "[smoke] Post-claim balances: worker=${WORKER_BAL} \$DREGG (expected 0.6), treasury=${TREAS_BAL} \$DREGG (expected 0)"
+    python3 -c 'from decimal import Decimal; import sys; assert Decimal(sys.argv[1]) == Decimal("0.6") and Decimal(sys.argv[2]) == Decimal("0")' "${WORKER_BAL}" "${TREAS_BAL}"
 
-    # Part 2: a 1-trit worker cheat is caught by the pre-decrypt check; the client reads no secret
+    # Part 3: a 1-trit worker cheat is caught by the pre-decrypt check; the client reads no secret
     # and releases no tick.
     echo "[smoke] Starting cheating HTTP worker (--cheat-cell 0:17) on 127.0.0.1:${CHEAT_PORT}..."
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" serve \
         --listen "127.0.0.1:${CHEAT_PORT}" \
         --weights "${MATRIX_WEIGHTS}" \
         --keypair "${CHEAT_KP}" \
+        --derive-operator-keys --ed448-journal "${WORK_DIR}/worker-cheat.journal" \
         --model-id 1 --dim-k 5120 --dim-n 128 --max-rows 1 \
-        --ed448-key "${WORK_DIR}/worker-cheat.ed448" --ed448-journal "${WORK_DIR}/worker-cheat.journal" \
-        --ed448-pq-root "$(cat "${WORK_DIR}/worker-cheat.pqroot")" \
         --security 80 --fee 100000 --cheat-cell 0:17 >"${WORK_DIR}/logs/worker-cheat.log" 2>&1 &
     echo $! > "${WORK_DIR}/pids/worker-cheat.pid"
     for _ in $(seq 1 40); do
@@ -431,13 +461,14 @@ PYTHON
         --max-ticks 10 --unit-price 100000 --expiry-slots 100000 \
         --session-out "${WORK_DIR}/tab-cheat.session"
 
-    echo "[smoke] Querying cheating worker as Tier P browser (--sketch only, 0 B weights, DRGBIN01 b*-only) -> asserts 0 sk reads & 0 ticks released..."
+    echo "[smoke] Querying cheating worker as Tier P browser (--dsketch-cache only, 0 B weights, DRGBIN01 b*-only) -> asserts 0 sk reads & 0 ticks released..."
     if "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
         --worker "http://127.0.0.1:${CHEAT_PORT}" \
         --tab-session "${WORK_DIR}/tab-cheat.session" \
-        --client-tier browser --transport bin \
+        --keypair "${USER_KP}" \
+        --client-tier browser \
         --security 80 \
-        --sketch "${WORK_DIR}/model.sketch" \
+        --dsketch-cache "${WORK_DIR}/model.dsketch" \
         --input "${MATRIX_INPUT}" \
         --prompts 1 --max-fee 100000 >"${WORK_DIR}/logs/stream-reject.log" 2>&1; then
         echo "[smoke] ERROR: cheating stream response was not rejected!" >&2
@@ -446,9 +477,10 @@ PYTHON
     grep -q "0 sk reads, 0 ticks released, sketch retired" "${WORK_DIR}/logs/stream-reject.log"
     echo "[smoke] Verified StreamReinsPIRe pre-decrypt rejection (0 sk reads, 0 ticks released, sketch retired)."
     echo "[smoke] The unspent SOL escrow refunds to the payer through expire-tab once slot > expiry + grace;"
-    echo "[smoke] on-chain bond slashing of the signed false receipt (OPEN_BOND_DISPUTE -> Dispute58) is not driven by this script."
+    echo "[smoke] on-chain 10/90 bond slashing (OPEN_BOND_DISPUTE -> Dispute58 / INSTANT_SCAN_COLUMN_SLASH)"
+    echo "[smoke] is covered by dreggference-sdk LiteSVM tests and is not driven by this script."
 
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" status
 fi
 
-echo "[smoke] BOTH ZERO-ALLOC SBF PROGRAMS DEPLOYED, DRGTAB01 \$DREGG ESCROW PAID IN PAYWORD TICKS AND CLAIMED, AND LIVE 1-TRIT CHEAT REJECTED PRE-DECRYPT."
+echo "[smoke] ALL THREE ZERO-ALLOC SBF PROGRAMS DEPLOYED, PREFLIGHT PASSED, USERVAULT/PAYCHANNEL & DRGTAB01 \$DREGG SETTLED, AND LIVE 1-TRIT CHEAT REJECTED PRE-DECRYPT."

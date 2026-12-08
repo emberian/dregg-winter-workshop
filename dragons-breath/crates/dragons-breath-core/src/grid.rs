@@ -8,8 +8,8 @@
 //! the clear `X W`.
 
 use crate::column_fountain::{
-    query_context, strip_digest, task_point, Blame, ColumnFountain, FountainError, SignedResponse,
-    SlashCert, StripSparkHint,
+    query_context, strip_digest, task_point, Blame, ColumnFountain, FountainError,
+    FraudStatementPqKey, SignedResponse, SlashCert, StripSparkHint,
 };
 use crate::field::{Mat, P};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -661,6 +661,7 @@ pub struct SimFleet {
     strips: alloc::vec::Vec<Mat>,
     strip_digests: alloc::vec::Vec<[u8; 32]>,
     keys: alloc::vec::Vec<Ed448SigningKey>,
+    pq_keys: alloc::vec::Vec<FraudStatementPqKey>,
     byzantine: BTreeSet<u32>,
     silent: usize,
     rng: crate::field::Xof,
@@ -679,10 +680,12 @@ impl SimFleet {
     ) -> SimFleet {
         assert_eq!(strips.len(), keys.len());
         let strip_digests = strips.iter().map(strip_digest).collect();
+        let pq_keys = keys.iter().map(FraudStatementPqKey::from_ed448).collect();
         SimFleet {
             strips,
             strip_digests,
             keys,
+            pq_keys,
             byzantine,
             silent,
             rng: crate::field::Xof::new(seed),
@@ -750,6 +753,7 @@ impl StripDevice for SimFleet {
             0,
             worker_nonce,
             [0u8; 32],
+            &self.pq_keys[task as usize],
             &self.keys[task as usize],
         ))
     }
@@ -790,6 +794,7 @@ impl StripDevice for SimFleet {
                 0,
                 worker_nonce,
                 [0u8; 32],
+                &self.pq_keys[task as usize],
                 &self.keys[task as usize],
             ));
         }

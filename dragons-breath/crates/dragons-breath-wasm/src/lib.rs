@@ -12,10 +12,22 @@ use dragons_breath_condenser::tee_triad::{
     VerifyPolicy, VerifyTime,
 };
 use dragons_breath_core::column_fountain::Profile;
-use dragons_breath_core::engine::{SprayConfig, SprayEngine};
-use dragons_breath_core::field::{matmul, Mat, Xof};
 use dragons_breath_core::positive_cryptanalysis::evaluate;
-use dragons_breath_core::security::{Params, SecurityTier};
+#[cfg(feature = "sim-test-seeds")]
+use dragons_breath_core::security::Params;
+use dragons_breath_core::security::SecurityTier;
+
+// The Studio artifact exists to serve `spray_run`, which needs the seeded constructors that only
+// `sim-test-seeds` compiles into `dragons-breath-core`. Refuse a wasm32 build that forgot the
+// feature instead of shipping a module without the export.
+#[cfg(all(target_arch = "wasm32", not(feature = "sim-test-seeds")))]
+compile_error!("dragons-breath-wasm: build the Studio artifact with `--features sim-test-seeds`");
+
+// The seeded `SprayConfig` constructors exist only under `sim-test-seeds` (see `spray_run`).
+#[cfg(feature = "sim-test-seeds")]
+use dragons_breath_core::engine::{SprayConfig, SprayEngine};
+#[cfg(feature = "sim-test-seeds")]
+use dragons_breath_core::field::{matmul, Mat, Xof};
 
 #[cfg(target_arch = "wasm32")]
 fn no_entropy(_: &mut [u8]) -> Result<(), getrandom::Error> {
@@ -56,6 +68,11 @@ fn tier_of(t: u32) -> SecurityTier {
 /// slash_certs, honest_blamed, droplets_ok, spark_rejected, droplets_failed, noise_weight,
 /// isd_pq_bits, isd_classical_bits, devices, state_0 .. state_{devices-1}]`, with device states
 /// 0 honest, 1 silent, 2 poisoner, 3 silent poisoner.
+///
+/// Compiled only with `--features sim-test-seeds`: the demo seeds `SprayConfig` through the
+/// deterministic test constructors, which exist only under the feature it forwards to
+/// `dragons-breath-core`.
+#[cfg(feature = "sim-test-seeds")]
 #[no_mangle]
 pub extern "C" fn spray_run(k: u32, n_cols: u32, rows: u32, devices: u32, loss_pm: u32, byz_pm: u32, tier: u32, seed: u32) -> i32 {
     let (k, n_cols, rows, devices) = (k as usize, n_cols as usize, rows as usize, devices as usize);
