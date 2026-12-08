@@ -973,7 +973,7 @@ impl CodedMultiCircuitConveyor {
     pub fn build_surbs(&self, tick_id: u64) -> (Vec<SurbEnvelope>, Vec<SurbState>) {
         self.circuits
             .iter()
-            .map(|c| c.build_surb_envelope(tick_id))
+            .map(|c| c.build_surb_envelope(tick_id, self.class.payload_bytes()))
             .unzip()
     }
 

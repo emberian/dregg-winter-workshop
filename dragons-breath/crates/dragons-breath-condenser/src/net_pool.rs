@@ -61,7 +61,7 @@ use dregg_id::transport::{
 use dregg_id::x448::X448Secret;
 use dregg_onion::conveyor::{
     pack_e2e_cover_cell, pack_e2e_data_cell, seal_reply_cell, unpack_e2e_cell, unpack_reply_cell,
-    CellClass, CohortSize, ConveyorFaults, LiveTcpConveyor, TcpConveyorClient,
+    CellClass, CohortSize, ConveyorFaults, EpochLockedPacer, LiveTcpConveyor, TcpConveyorClient,
 };
 use dregg_onion::hornet::{
     decapsulate_worker_session_key, encapsulate_worker_session_key, generate_worker_keypair,
@@ -1369,6 +1369,15 @@ impl FleetProvider for TcpStripPool {
 // OnionWorkerPool / OnionDropletTransport over dregg-onion::conveyor::LiveTcpConveyor (Decaf448)
 // ---------------------------------------------------------------------------------------------
 
+/// Client-to-R1 cell schedule. EpochLocked sends exactly one real-or-cover cell per tick;
+/// CohortBatch retains the original full-cohort fan-out mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnionUplinkMode {
+    #[default]
+    CohortBatch,
+    EpochLocked,
+}
+
 /// Configuration for [`OnionWorkerPool`] / [`OnionDropletTransport`].
 #[derive(Clone, Debug)]
 pub struct OnionPoolConfig {
@@ -1384,6 +1393,8 @@ pub struct OnionPoolConfig {
     pub t_end: u32,
     /// Adversarial relay fault-injection hooks for active-tagging / cover-injection testing.
     pub faults: ConveyorFaults,
+    /// Select full-cohort batches or the one-cell-per-tick epoch-locked uplink.
+    pub uplink_mode: OnionUplinkMode,
 }
 
 impl Default for OnionPoolConfig {
@@ -1395,6 +1406,7 @@ impl Default for OnionPoolConfig {
             t_start: 0,
             t_end: 1_000_000,
             faults: ConveyorFaults::default(),
+            uplink_mode: OnionUplinkMode::CohortBatch,
         }
     }
 }
@@ -1425,6 +1437,7 @@ struct OnionInner {
     entry_addr: SocketAddr,
     client: Mutex<Option<TcpConveyorClient>>,
     circuits: Vec<ClientCircuit>,
+    pacer: Mutex<Option<EpochLockedPacer>>,
     next_tick: AtomicU64,
     cfg: OnionPoolConfig,
     fleet_size: usize,
@@ -1532,10 +1545,9 @@ fn establish_task_routers(n: usize) -> Result<(Vec<[u8; 32]>, Arc<Vec<TaskRouter
     Ok((client_keys, Arc::new(routers)))
 }
 
-/// `surb ‖ ONION_QUERY ‖ task ‖ seal_task(weight_key ‖ quorum ‖ query_id ‖ query)`.
+/// `ONION_QUERY ‖ task ‖ seal_task(weight_key ‖ quorum ‖ query_id ‖ query)`.
 #[allow(clippy::too_many_arguments)]
-fn encode_onion_query_body(
-    surb: &SurbEnvelope,
+fn encode_onion_query_payload(
     task: u32,
     router_key: &[u8; 32],
     tick_id: u64,
@@ -1551,11 +1563,39 @@ fn encode_onion_query_body(
     inner.extend_from_slice(&query_id.to_le_bytes());
     put_mat(&mut inner, query);
     let sealed = seal_for_router(router_key, task, tick_id, cohort_id, &inner)?;
-    let mut body = Vec::with_capacity(SURB_ENVELOPE_LEN + 1 + 4 + sealed.len());
-    body.extend_from_slice(&surb.to_bytes());
+    let mut body = Vec::with_capacity(1 + 4 + sealed.len());
     body.push(ONION_QUERY);
     body.extend_from_slice(&task.to_le_bytes());
     body.extend_from_slice(&sealed);
+    Ok(body)
+}
+
+/// `surb ‖ ONION_QUERY ‖ task ‖ seal_task(weight_key ‖ quorum ‖ query_id ‖ query)`.
+#[allow(clippy::too_many_arguments)]
+fn encode_onion_query_body(
+    surb: &SurbEnvelope,
+    task: u32,
+    router_key: &[u8; 32],
+    tick_id: u64,
+    cohort_id: u32,
+    weight_key: u64,
+    quorum: u32,
+    query_id: u64,
+    query: &Mat,
+) -> io::Result<Vec<u8>> {
+    let payload = encode_onion_query_payload(
+        task,
+        router_key,
+        tick_id,
+        cohort_id,
+        weight_key,
+        quorum,
+        query_id,
+        query,
+    )?;
+    let mut body = Vec::with_capacity(SURB_ENVELOPE_LEN + payload.len());
+    body.extend_from_slice(&surb.to_bytes());
+    body.extend_from_slice(&payload);
     Ok(body)
 }
 
@@ -1696,11 +1736,14 @@ impl OnionWorkerPool {
             .connect()
             .map_err(|e| format!("connecting to R_1 entry relay: {e}"))?;
 
+        let pacer = (cfg.uplink_mode == OnionUplinkMode::EpochLocked)
+            .then(|| EpochLockedPacer::new(circuits[0].clone(), class));
         let inner = OnionInner {
             conveyor: Mutex::new(Some(conveyor)),
             entry_addr,
             client: Mutex::new(Some(client)),
             circuits,
+            pacer: Mutex::new(pacer),
             next_tick: AtomicU64::new(cfg.t_start as u64),
             cfg,
             fleet_size,
@@ -1896,11 +1939,14 @@ impl OnionWorkerPool {
             .connect()
             .map_err(|e| format!("connecting to R_1 entry relay: {e}"))?;
 
+        let pacer = (cfg.uplink_mode == OnionUplinkMode::EpochLocked)
+            .then(|| EpochLockedPacer::new(circuits[0].clone(), class));
         let inner = OnionInner {
             conveyor: Mutex::new(Some(conveyor)),
             entry_addr,
             client: Mutex::new(Some(client)),
             circuits,
+            pacer: Mutex::new(pacer),
             next_tick: AtomicU64::new(cfg.t_start as u64),
             cfg,
             fleet_size,
@@ -1954,6 +2000,106 @@ impl OnionWorkerPool {
         st
     }
 
+    /// Emit one authenticated cover cell for the next epoch-locked tick. The epoch scheduler calls
+    /// this whenever no query is submitted so the client uplink remains one cell per tick.
+    pub fn send_idle_tick(&self) -> io::Result<u64> {
+        if self.inner.cfg.uplink_mode != OnionUplinkMode::EpochLocked {
+            return Err(bad("send_idle_tick requires OnionUplinkMode::EpochLocked"));
+        }
+        let mut client_guard = self.inner.client.lock().unwrap();
+        let client = client_guard.as_mut().ok_or_else(|| bad("onion client is closed"))?;
+        let mut pacer_guard = self.inner.pacer.lock().unwrap();
+        let pacer = pacer_guard.as_mut().ok_or_else(|| bad("epoch-locked pacer is missing"))?;
+        let tick = pacer.next_tick();
+        if let Some(conveyor) = self.inner.conveyor.lock().unwrap().as_ref() {
+            conveyor.advance_tick(tick);
+        }
+        let (sent, _replies, _) = client
+            .send_paced_tick(pacer, None, false)
+            .map_err(|e| bad(&format!("paced idle tick failed: {e}")))?;
+        debug_assert_eq!(sent, tick);
+        drop(pacer_guard);
+        drop(client_guard);
+        let class = self.inner.cfg.class;
+        let mut st = self.inner.stats.lock().unwrap();
+        st.ticks += 1;
+        st.cover_cells_sent += 1;
+        st.forward_wire_bytes_per_tick.push(class.forward_wire_bytes());
+        st.backward_wire_bytes_per_tick.push(
+            4 + self.inner.cfg.batch_size * (4 + class.backward_wire_bytes()),
+        );
+        Ok(tick)
+    }
+
+    fn fan_out_epoch_locked(
+        &self,
+        client: &mut TcpConveyorClient,
+        tasks: &[u32],
+        query_id: u64,
+        query: &Mat,
+        quorum: usize,
+    ) -> Vec<SignedResponse> {
+        let context = query_context(query_id, query);
+        let class = self.inner.cfg.class;
+        let mut answers = BTreeMap::new();
+        let mut pacer_guard = self.inner.pacer.lock().unwrap();
+        let Some(pacer) = pacer_guard.as_mut() else {
+            return Vec::new();
+        };
+        for &task in tasks {
+            let tick_id = pacer.next_tick();
+            let Ok(payload) = encode_onion_query_payload(
+                task,
+                &self.inner.router_keys[task as usize],
+                tick_id,
+                self.inner.cfg.cohort_id,
+                self.key,
+                quorum as u32,
+                query_id,
+                query,
+            ) else {
+                break;
+            };
+            if let Some(conveyor) = self.inner.conveyor.lock().unwrap().as_ref() {
+                conveyor.advance_tick(tick_id);
+            }
+            let Ok((_, replies, Some(state))) =
+                client.send_paced_tick(pacer, Some(&payload), true)
+            else {
+                break;
+            };
+            for bwd in &replies {
+                let Ok(raw) = pacer.circuit().open_surb_reply(&state, bwd) else {
+                    continue;
+                };
+                let Ok(Some(msg)) = unpack_reply_cell(class, &raw) else {
+                    break;
+                };
+                if msg.first() == Some(&ONION_ANSWER) {
+                    if let Ok(ans) = decode_answer(&msg[1..]) {
+                        if ans.task == task && ans.context == context {
+                            answers.insert(task, ans);
+                        }
+                    }
+                }
+                break;
+            }
+            let mut st = self.inner.stats.lock().unwrap();
+            st.ticks += 1;
+            st.real_cells_sent += 1;
+            st.forward_wire_bytes_per_tick.push(class.forward_wire_bytes());
+            st.backward_wire_bytes_per_tick.push(
+                4 + self.inner.cfg.batch_size * (4 + class.backward_wire_bytes()),
+            );
+        }
+        drop(pacer_guard);
+        let out: Vec<SignedResponse> = answers.into_values().collect();
+        let mut st = self.inner.stats.lock().unwrap();
+        st.droplets += 1;
+        st.answers_recovered += out.len();
+        out
+    }
+
     fn fan_out_onion(
         &self,
         tasks: &[u32],
@@ -1978,6 +2124,9 @@ impl OnionWorkerPool {
         let Some(client) = client_guard.as_mut() else {
             return Vec::new();
         };
+        if self.inner.cfg.uplink_mode == OnionUplinkMode::EpochLocked {
+            return self.fan_out_epoch_locked(client, &valid, query_id, query, quorum);
+        }
 
         let mut perm_rng = Xof::new(&[
             b"onion-uplink-shuffle",
@@ -1995,7 +2144,7 @@ impl OnionWorkerPool {
 
             for (slot, &task) in chunk.iter().enumerate() {
                 let circuit = &self.inner.circuits[slot];
-                let (surb, state) = circuit.build_surb_envelope(tick_id);
+                let (surb, state) = circuit.build_surb_envelope(tick_id, class.payload_bytes());
                 let Ok(body) = encode_onion_query_body(
                     &surb,
                     task,
@@ -2569,6 +2718,7 @@ mod tests {
             t_start: 0,
             t_end: 1000,
             faults: ConveyorFaults::default(),
+            uplink_mode: OnionUplinkMode::CohortBatch,
         };
         let mut onion = OnionWorkerPool::with_workers(workers, cfg).unwrap();
         let mut xof = Xof::new(&[b"wp5-router-exposure"]);
@@ -2600,6 +2750,45 @@ mod tests {
             1
         );
         assert_eq!(dragons_breath_core::grid::max_droplets_per_observer(&clusters, 3, None), 3);
+    }
+
+    #[test]
+    fn epoch_locked_onion_pool_sends_one_cell_per_idle_or_active_tick() {
+        let sk = Ed448SigningKey::from_seed([0x91u8; SECRET_KEY_LEN]);
+        let vk = sk.verifying_key();
+        let class = CellClass::Small4KiB;
+        let cfg = OnionPoolConfig {
+            class,
+            batch_size: 4,
+            cohort_id: 24,
+            t_start: 0,
+            t_end: 1000,
+            faults: ConveyorFaults::default(),
+            uplink_mode: OnionUplinkMode::EpochLocked,
+        };
+        let mut onion = OnionWorkerPool::with_workers(vec![WorkerConfig::new(0, sk)], cfg).unwrap();
+        let mut xof = Xof::new(&[b"epoch-locked-uplink"]);
+        let w = Mat::rand(4, 6, &mut xof);
+        let fountain = ColumnFountain::new(4, 6, 1).unwrap();
+        let strip = fountain.strip_for(&w, 0);
+        let mut device = onion.open(5, &|| vec![strip.clone()]).unwrap();
+
+        assert_eq!(onion.send_idle_tick().unwrap(), 0);
+        let query = Mat::rand(2, 4, &mut xof);
+        let answer = device.answer(0, 77, &query).unwrap();
+        answer.verify(&vk).unwrap();
+        assert_eq!(answer.to_mat(), ColumnFountain::respond(&strip, &query));
+        assert_eq!(onion.send_idle_tick().unwrap(), 2);
+
+        let stats = onion.stats();
+        assert_eq!(stats.ticks, 3);
+        assert_eq!(stats.real_cells_sent, 1);
+        assert_eq!(stats.cover_cells_sent, 2);
+        assert_eq!(
+            stats.forward_wire_bytes_per_tick,
+            vec![class.forward_wire_bytes(); 3],
+            "idle and active ticks must each carry exactly one uplink cell"
+        );
     }
 
     #[test]
@@ -3100,6 +3289,7 @@ mod tests {
             t_start: 0,
             t_end: 1000,
             faults: ConveyorFaults::default(),
+            uplink_mode: OnionUplinkMode::CohortBatch,
         };
         let mut onion = OnionWorkerPool::with_workers(
             vec![WorkerConfig::new(0, onion_sk)],

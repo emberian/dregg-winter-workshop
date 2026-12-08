@@ -35,13 +35,13 @@ use zeroize::Zeroize;
 
 use crate::hornet::{
     build_surb_envelope_from_bwd_hops, open_worker_payload, open_worker_payload_anonymous,
-    seal_bwd_first_slot_mac, seal_fs_wire, seal_worker_payload, seal_worker_payload_anonymous,
-    setup_single_hop_pq, BackwardPacket, ClientCircuit, Decaf448Point, Decaf448Scalar,
-    ForwardPacket, HornetError, RelayNode, RelayOnionPublicKey, SurbEnvelope, SurbState,
-    TickDedupSet, WorkerKeypair, WorkerPublicKey, ALPHA_LEN, BWD_AHDR_LEN, BWD_MAC_LEN,
-    BWD_SLOT_LEN, BWD_WIRE_HDR_LEN, FS_SEALED_LEN, FS_WIRE_LEN, FWD_AHDR_LEN, FWD_SLOT_LEN,
-    FWD_WIRE_HDR_LEN, HOPS, MLKEM_CT_LEN, SURB_E2E_TAG_LEN, SURB_ENVELOPE_LEN,
-    WORKER_E2E_OVERHEAD, WORKER_SEALED_OVERHEAD,
+    seal_bwd_first_slot_mac, seal_fs_wire, seal_r1_cover_backward_auth, seal_worker_payload,
+    seal_worker_payload_anonymous, setup_single_hop_pq, BackwardPacket, ClientCircuit, Decaf448Point,
+    Decaf448Scalar, ForwardPacket, HornetError, PendingPqSetup, RelayNode, RelayOnionPublicKey,
+    SurbEnvelope, SurbState, TickDedupSet, WorkerKeypair, WorkerPublicKey, ALPHA_LEN, BWD_AHDR_LEN,
+    BWD_WIRE_HDR_LEN, FS_SEALED_LEN, FS_WIRE_LEN, FWD_AHDR_LEN, FWD_SLOT_LEN, FWD_WIRE_HDR_LEN,
+    HOPS, MLKEM_CT_LEN, SURB_E2E_TAG_LEN, SURB_ENVELOPE_LEN, WORKER_E2E_OVERHEAD,
+    WORKER_SEALED_OVERHEAD,
 };
 use crate::relay_pay::{RelayPayError, RelayPayTable};
 use crate::stamps::{EpochPass, RelayStampVerifier, StampError};
@@ -596,6 +596,7 @@ impl StickyCohortGuard {
 pub struct EpochLockedPacer {
     circuit: ClientCircuit,
     class: CellClass,
+    sealed_worker_pk: Option<WorkerPublicKey>,
     next_tick: u64,
     real_sent: u64,
     cover_sent: u64,
@@ -607,9 +608,60 @@ impl EpochLockedPacer {
         Self {
             circuit,
             class,
+            sealed_worker_pk: None,
             next_tick,
             real_sent: 0,
             cover_sent: 0,
+        }
+    }
+
+    /// Epoch pacing for stateless multi-client anonymous sealed-box gateways. Active and cover
+    /// cells both use the same hybrid PQ sealed format as the gateway's ordinary traffic.
+    pub fn new_sealed(circuit: ClientCircuit, class: CellClass, worker_pk: WorkerPublicKey) -> Self {
+        let next_tick = circuit.t_start as u64;
+        Self {
+            circuit,
+            class,
+            sealed_worker_pk: Some(worker_pk),
+            next_tick,
+            real_sent: 0,
+            cover_sent: 0,
+        }
+    }
+
+    fn pack_data(&self, msg: &[u8]) -> Result<Vec<u8>, ConveyorError> {
+        match &self.sealed_worker_pk {
+            Some(pk) => pack_sealed_e2e_data_cell(
+                pk,
+                self.next_tick,
+                self.circuit.cohort_id,
+                self.class,
+                msg,
+            ),
+            None => pack_e2e_data_cell(
+                &self.circuit.worker_key,
+                self.next_tick,
+                self.circuit.cohort_id,
+                self.class,
+                msg,
+            ),
+        }
+    }
+
+    fn pack_cover(&self) -> Result<Vec<u8>, ConveyorError> {
+        match &self.sealed_worker_pk {
+            Some(pk) => pack_sealed_e2e_cover_cell(
+                pk,
+                self.next_tick,
+                self.circuit.cohort_id,
+                self.class,
+            ),
+            None => pack_e2e_cover_cell(
+                &self.circuit.worker_key,
+                self.next_tick,
+                self.circuit.cohort_id,
+                self.class,
+            ),
         }
     }
 
@@ -636,23 +688,12 @@ impl EpochLockedPacer {
         }
         let cell = match msg {
             Some(m) => {
-                let c = pack_e2e_data_cell(
-                    &self.circuit.worker_key,
-                    self.next_tick,
-                    self.circuit.cohort_id,
-                    self.class,
-                    m,
-                )?;
+                let c = self.pack_data(m)?;
                 self.real_sent += 1;
                 c
             }
             None => {
-                let c = pack_e2e_cover_cell(
-                    &self.circuit.worker_key,
-                    self.next_tick,
-                    self.circuit.cohort_id,
-                    self.class,
-                )?;
+                let c = self.pack_cover()?;
                 self.cover_sent += 1;
                 c
             }
@@ -675,17 +716,13 @@ impl EpochLockedPacer {
                 t_end: self.circuit.t_end,
             });
         }
-        let (surb, state) = self.circuit.build_surb_envelope(self.next_tick);
+        let (surb, state) = self
+            .circuit
+            .build_surb_envelope(self.next_tick, self.class.payload_bytes());
         let mut combined = Vec::with_capacity(SURB_ENVELOPE_LEN + msg.len());
         combined.extend_from_slice(&surb.to_bytes());
         combined.extend_from_slice(msg);
-        let cell_res = pack_e2e_data_cell(
-            &self.circuit.worker_key,
-            self.next_tick,
-            self.circuit.cohort_id,
-            self.class,
-            &combined,
-        );
+        let cell_res = self.pack_data(&combined);
         combined.zeroize();
         let cell = cell_res?;
         let pkt = self.circuit.build_forward(self.next_tick, &cell);
@@ -978,6 +1015,7 @@ impl CoverReturnPool {
             fs_bwd,
             tick_id,
             self.cohort_id,
+            self.class.payload_bytes(),
         ))
     }
 
@@ -1088,8 +1126,15 @@ impl R1CoverBackwardPool {
                 &pkt.iv,
             ) {
                 pkt.ahdr[..FS_WIRE_LEN].copy_from_slice(&wire_fs0);
-                // Honest replies reach R_1 with all-zero flags; covers must too.
-                pkt.ahdr[FS_WIRE_LEN + BWD_MAC_LEN..BWD_SLOT_LEN].fill(0);
+                // A substituted cover needs the same valid POLYVAL capsule/tag as an honest reply.
+                pkt.payload_tags[0] = seal_r1_cover_backward_auth(
+                    k0,
+                    tick_id,
+                    self.cohort_id,
+                    &pkt.iv,
+                    &mut pkt.ahdr,
+                    &pkt.payload,
+                );
                 seal_bwd_first_slot_mac(k0, tick_id, &pkt.iv, &mut pkt.ahdr);
             }
         }
@@ -1102,14 +1147,19 @@ fn build_random_cover_backward(tick_id: u64, cohort_id: u32, class: CellClass) -
     let mut iv = [0u8; 12];
     let mut ahdr = [0u8; BWD_AHDR_LEN];
     let mut payload = vec![0u8; class.payload_bytes()];
+    let mut payload_tags = [[0u8; 16]; HOPS];
     OsRng.fill_bytes(&mut iv);
     OsRng.fill_bytes(&mut ahdr);
     OsRng.fill_bytes(&mut payload);
+    for tag in &mut payload_tags {
+        OsRng.fill_bytes(tag);
+    }
     BackwardPacket {
         tick_id,
         cohort_id,
         iv,
         ahdr,
+        payload_tags,
         payload,
     }
 }
@@ -1839,6 +1889,12 @@ const BWD_SENTINEL_REPLY_BUDGET: u32 = u32::MAX - 3;
 pub const DEFAULT_R1_REPLY_BUDGET_BYTES: usize = 64 << 20;
 /// Hard upper bound on any single backward packet wire length accepted off TCP (`512 KiB` cell + overhead).
 const MAX_BWD_WIRE_BYTES: usize = CellClass::Stamped512KiB.backward_wire_bytes() + 1024;
+/// Bound on one nested setup cell, including optional per-hop epoch passes.
+const MAX_NESTED_SETUP_CELL_BYTES: usize = 4 * 1024 * 1024;
+/// Nested setup replies contain three fixed-size setup replies plus AEAD framing.
+const MAX_NESTED_SETUP_REPLY_BYTES: usize = 16 * 1024;
+/// Maximum setup sessions retained by one relay accept loop before it reaps the oldest.
+const MAX_NESTED_SETUP_SESSIONS: usize = 64;
 
 /// Configuration for [`LiveTcpConveyor`] tick-deadline cohort mixing, relay clock, and fault hooks.
 #[derive(Clone, Debug)]
@@ -1909,6 +1965,83 @@ struct OpenTickWindow {
     waiters: Vec<mpsc::SyncSender<ClientOutcome>>,
 }
 
+fn write_bounded_frame(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame exceeds u32 length"))?;
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(bytes)
+}
+
+fn read_bounded_frame(r: &mut impl Read, max_len: usize) -> io::Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > max_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bounded frame length"));
+    }
+    let mut out = vec![0u8; len];
+    r.read_exact(&mut out)?;
+    Ok(out)
+}
+
+fn serve_nested_setup_connection(
+    mut stream: TcpStream,
+    relay: RelayNode,
+    next_setup_addr: Option<SocketAddr>,
+    hop_index: u8,
+) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(TCP_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(TCP_IO_TIMEOUT))?;
+    let cell = read_bounded_frame(&mut stream, MAX_NESTED_SETUP_CELL_BYTES)?;
+    let opened = relay
+        .process_nested_setup_cell(hop_index, &cell)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let downstream_reply = if let Some(addr) = next_setup_addr {
+        let mut downstream = TcpStream::connect_timeout(&addr, TCP_IO_TIMEOUT)?;
+        downstream.set_nodelay(true)?;
+        downstream.set_read_timeout(Some(TCP_IO_TIMEOUT))?;
+        downstream.set_write_timeout(Some(TCP_IO_TIMEOUT))?;
+        write_bounded_frame(&mut downstream, &opened.next_cell)?;
+        read_bounded_frame(&mut downstream, MAX_NESTED_SETUP_REPLY_BYTES)?
+    } else {
+        Vec::new()
+    };
+    let reply = opened
+        .seal_reply(&downstream_reply)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    write_bounded_frame(&mut stream, &reply)
+}
+
+fn spawn_nested_setup_listener(
+    listener: TcpListener,
+    relay: RelayNode,
+    next_setup_addr: Option<SocketAddr>,
+    hop_index: u8,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut sessions: Vec<JoinHandle<()>> = Vec::new();
+        while !stop.load(Ordering::Acquire) {
+            let Ok((stream, _)) = listener.accept() else { break };
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            if sessions.len() >= MAX_NESTED_SETUP_SESSIONS {
+                let oldest = sessions.remove(0);
+                let _ = oldest.join();
+            }
+            let relay = relay.clone();
+            sessions.push(thread::spawn(move || {
+                let _ = serve_nested_setup_connection(stream, relay, next_setup_addr, hop_index);
+            }));
+        }
+        for session in sessions {
+            let _ = session.join();
+        }
+    })
+}
+
 /// Bidirectional live TCP 3-relay conveyor cluster (`R_1 -> R_2 Fisher-Yates + Cover-Fill -> R_3 -> Handler`)
 /// with `SURB-AHDR` return routing (`Handler -> R_3 -> R_2 -> R_1 -> Client`).
 ///
@@ -1921,6 +2054,7 @@ pub struct LiveTcpConveyor {
     /// The relays' secret state stays inside the conveyor: clients build circuits from
     /// [`Self::relay_publics`].
     relays: [RelayNode; HOPS],
+    setup_addrs: [SocketAddr; HOPS],
     pub cohort_id: u32,
     pub batch_size: usize,
     pub class: CellClass,
@@ -2240,6 +2374,14 @@ impl LiveTcpConveyor {
         let addr_r2 = l_r2.local_addr()?;
         let l_r1 = TcpListener::bind("127.0.0.1:0")?;
         let entry_addr = l_r1.local_addr()?;
+        let l_setup_r3 = TcpListener::bind("127.0.0.1:0")?;
+        let l_setup_r2 = TcpListener::bind("127.0.0.1:0")?;
+        let l_setup_r1 = TcpListener::bind("127.0.0.1:0")?;
+        let setup_addrs = [
+            l_setup_r1.local_addr()?,
+            l_setup_r2.local_addr()?,
+            l_setup_r3.local_addr()?,
+        ];
 
         let stop = Arc::new(AtomicBool::new(false));
         let r1_stale_tick_rejected_count = Arc::new(AtomicU64::new(0));
@@ -2260,6 +2402,28 @@ impl LiveTcpConveyor {
             r.attach_tick_clock(move || clk.now());
             let _ = r.advance_tick_from_clock();
         }
+
+        let t_setup3 = spawn_nested_setup_listener(
+            l_setup_r3,
+            relays[2].clone(),
+            None,
+            2,
+            stop.clone(),
+        );
+        let t_setup2 = spawn_nested_setup_listener(
+            l_setup_r2,
+            relays[1].clone(),
+            Some(setup_addrs[2]),
+            1,
+            stop.clone(),
+        );
+        let t_setup1 = spawn_nested_setup_listener(
+            l_setup_r1,
+            relays[0].clone(),
+            Some(setup_addrs[1]),
+            0,
+            stop.clone(),
+        );
 
         // Worker W thread
         let stop_w = stop.clone();
@@ -3042,6 +3206,7 @@ impl LiveTcpConveyor {
         Ok(Self {
             entry_addr,
             relays,
+            setup_addrs,
             cohort_id,
             batch_size,
             class,
@@ -3054,7 +3219,7 @@ impl LiveTcpConveyor {
             r3_drop_count,
             tick_clock,
             stop,
-            handles: vec![t1_accept, t1_mixer, t2, t3, tw],
+            handles: vec![t1_accept, t1_mixer, t2, t3, tw, t_setup1, t_setup2, t_setup3],
         })
     }
 
@@ -3079,6 +3244,22 @@ impl LiveTcpConveyor {
         ]
     }
 
+    /// Public hybrid onion keys for client setup. No KEM, DH, signing, SV, or pre-auth secret leaves
+    /// the conveyor through this method.
+    pub fn relay_publics(&self) -> [RelayOnionPublicKey; HOPS] {
+        std::array::from_fn(|i| self.relays[i].onion_pk.clone())
+    }
+
+    pub fn relay_ids(&self) -> [u32; HOPS] {
+        std::array::from_fn(|i| self.relays[i].id)
+    }
+
+    /// Public setup endpoints corresponding to [`Self::relay_publics`]. Clients connect only to the
+    /// first; the other two are used by R1 and R2 for nested downstream setup forwarding.
+    pub fn relay_setup_addrs(&self) -> [SocketAddr; HOPS] {
+        self.setup_addrs
+    }
+
     /// Connect an in-process scheduler client session to entry relay `R_1`.
     pub fn connect(&self) -> Result<TcpConveyorClient, ConveyorError> {
         let stream = TcpStream::connect_timeout(&self.entry_addr, TCP_IO_TIMEOUT)?;
@@ -3087,6 +3268,7 @@ impl LiveTcpConveyor {
         stream.set_write_timeout(Some(TCP_IO_TIMEOUT))?;
         Ok(TcpConveyorClient {
             stream,
+            setup_addr: self.setup_addrs[0],
             class: self.class,
             batch_size: self.batch_size,
         })
@@ -3095,8 +3277,11 @@ impl LiveTcpConveyor {
     /// Shut down the relay threads cleanly after closing client streams.
     pub fn shutdown(mut self) {
         self.stop.store(true, Ordering::Release);
-        // Wake R_1 if blocked inside accept().
+        // Wake every accept loop blocked inside accept().
         let _ = TcpStream::connect_timeout(&self.entry_addr, Duration::from_secs(2));
+        for addr in self.setup_addrs {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(2));
+        }
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
@@ -3106,11 +3291,32 @@ impl LiveTcpConveyor {
 /// Active TCP client handle connected to entry relay `R_1` of a [`LiveTcpConveyor`].
 pub struct TcpConveyorClient {
     stream: TcpStream,
+    setup_addr: SocketAddr,
     class: CellClass,
     batch_size: usize,
 }
 
 impl TcpConveyorClient {
+    /// Establish a circuit entirely in band: R1 opens hop 1 and forwards the sealed hop-2 cell,
+    /// R2 forwards the sealed hop-3 cell, and the nested encrypted replies return through the same
+    /// path. `pending` can be built from verified public [`crate::descriptor::SignedRelayDescriptor`]s.
+    pub fn establish_nested_circuit(
+        &mut self,
+        pending: PendingPqSetup,
+        worker_key: [u8; 32],
+    ) -> Result<ClientCircuit, ConveyorError> {
+        let cell = pending.build_nested_setup_cell()?;
+        let mut stream = TcpStream::connect_timeout(&self.setup_addr, TCP_IO_TIMEOUT)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(TCP_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(TCP_IO_TIMEOUT))?;
+        write_bounded_frame(&mut stream, &cell)?;
+        let reply = read_bounded_frame(&mut stream, MAX_NESTED_SETUP_REPLY_BYTES)?;
+        pending
+            .finalize_nested_with_worker_key(&reply, worker_key)
+            .map_err(ConveyorError::from)
+    }
+
     /// Submit a tick's forward frames (up to `B`; any missing slots are cover-filled by `R_2`)
     /// and collect the tick's returned `SURB-AHDR` backward frames.
     pub fn send_tick(
@@ -3305,7 +3511,10 @@ fn read_client_bwd_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hornet::{SurbEnvelope, DEFAULT_MAX_EPOCH_LEAD, FS_PREAUTH_TAG_LEN, SURB_ENVELOPE_LEN};
+    use crate::descriptor::{RelayDescriptor, RelayRole, SignedRelayDescriptor};
+    use crate::hornet::{SurbEnvelope, BWD_MAC_LEN, BWD_SLOT_LEN, DEFAULT_MAX_EPOCH_LEAD, FS_PREAUTH_TAG_LEN, SURB_ENVELOPE_LEN};
+    use dregg_id::ed448::Ed448SigningKey;
+    use qsag_cred::{ml_dsa_keygen_from_seed, MlDsaLevel};
     use std::sync::Barrier;
 
     /// The middle relay's substitute replies toward `R_1` must be indistinguishable to `R_1` from
@@ -3495,7 +3704,7 @@ mod tests {
         let mut states = Vec::new();
         let mut frames = Vec::with_capacity(active_clients);
         for slot in 0..active_clients {
-            let (surb, state) = circuits[slot].build_surb_envelope(1);
+            let (surb, state) = circuits[slot].build_surb_envelope(1, class.payload_bytes());
             let mut body = surb.to_bytes().to_vec();
             body.extend_from_slice(format!("slot-{slot}").as_bytes());
             let cell =
@@ -3699,7 +3908,7 @@ mod tests {
         .unwrap();
 
         let mk_frame = |circuit: &ClientCircuit, tick: u64, label: &[u8]| {
-            let (surb, state) = circuit.build_surb_envelope(tick);
+            let (surb, state) = circuit.build_surb_envelope(tick, class.payload_bytes());
             let mut body = surb.to_bytes().to_vec();
             body.extend_from_slice(label);
             let cell = pack_e2e_data_cell(circuit.worker_key(), tick, cohort_id, class, &body).unwrap();
@@ -3944,7 +4153,7 @@ mod tests {
 
             // 16 honest packets (frames[4] will be hit by r1_corrupt_slot = Some(4)!).
             for slot in 0..16usize {
-                let (surb, state) = circuits[slot].build_surb_envelope(1);
+                let (surb, state) = circuits[slot].build_surb_envelope(1, class.payload_bytes());
                 let mut body = surb.to_bytes().to_vec();
                 body.extend_from_slice(format!("honest-t1-{slot}").as_bytes());
                 let cell = pack_e2e_data_cell(&worker_key, 1, cohort_id, class, &body).unwrap();
@@ -3995,7 +4204,7 @@ mod tests {
             let mut t2_frames = Vec::new();
             let mut t2_states = Vec::new();
             for slot in 0..12usize {
-                let (surb, state) = circuits[slot].build_surb_envelope(2);
+                let (surb, state) = circuits[slot].build_surb_envelope(2, class.payload_bytes());
                 let mut body = surb.to_bytes().to_vec();
                 body.extend_from_slice(format!("honest-t2-{slot}").as_bytes());
                 let cell = pack_e2e_data_cell(&worker_key, 2, cohort_id, class, &body).unwrap();
@@ -4085,7 +4294,7 @@ mod tests {
                 let mut frames = Vec::new();
                 let mut states = Vec::new();
                 for slot in 0..10usize {
-                    let (surb, state) = circuits[slot].build_surb_envelope(tick);
+                    let (surb, state) = circuits[slot].build_surb_envelope(tick, class.payload_bytes());
                     let mut body = surb.to_bytes().to_vec();
                     body.extend_from_slice(format!("phase-b-t{tick}-s{slot}").as_bytes());
                     let cell = pack_e2e_data_cell(&worker_key, tick, cohort_id, class, &body).unwrap();
@@ -4422,7 +4631,7 @@ mod tests {
         drop(att);
 
         let mut cli = conveyor.connect().unwrap();
-        let (surb, state) = honest.build_surb_envelope(10);
+        let (surb, state) = honest.build_surb_envelope(10, class.payload_bytes());
         let mut body = surb.to_bytes().to_vec();
         body.extend_from_slice(b"served-at-t10");
         let pkt = honest.build_forward(
@@ -4531,7 +4740,7 @@ mod tests {
 
         // Honest client MUST still get served at tick 2 without StaleTick lockout!
         let mut honest = conveyor.connect().unwrap();
-        let (surb, state) = c0.build_surb_envelope(2);
+        let (surb, state) = c0.build_surb_envelope(2, class.payload_bytes());
         let mut body = surb.to_bytes().to_vec();
         body.extend_from_slice(b"alive-at-t2");
         let pkt = c0.build_forward(
@@ -4599,7 +4808,7 @@ mod tests {
         .unwrap();
 
         let mut client = conveyor.connect().unwrap();
-        let (surb, state) = c0.build_surb_envelope(5);
+        let (surb, state) = c0.build_surb_envelope(5, class.payload_bytes());
         let mut body = surb.to_bytes().to_vec();
         body.extend_from_slice(b"once-only");
         let pkt = c0.build_forward(
@@ -4701,7 +4910,7 @@ mod tests {
                         thread::sleep(Duration::from_millis(2));
                     }
                     let tag = [sender_idx as u8, tick as u8];
-                    let (surb, state) = circuit.build_surb_envelope(tick);
+                    let (surb, state) = circuit.build_surb_envelope(tick, class.payload_bytes());
                     let mut body = surb.to_bytes().to_vec();
                     body.extend_from_slice(&tag);
                     let pkt = circuit.build_forward(
@@ -4839,7 +5048,7 @@ mod tests {
         let c0 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
         let c1 = ClientCircuit::setup(&relays, 999, cohort_id, 0, 100).unwrap();
 
-        let (surb0, _state0) = c0.build_surb_envelope(9);
+        let (surb0, _state0) = c0.build_surb_envelope(9, class.payload_bytes());
         let mut msg0 = surb0.to_bytes().to_vec();
         msg0.extend_from_slice(b"MULTI_CLIENT_SECRET_0");
         let cell0 = pack_sealed_e2e_data_cell(&worker_kp.public, 9, cohort_id, class, &msg0).unwrap();
@@ -4992,7 +5201,7 @@ mod tests {
         )
         .unwrap();
         let mut cli = conv.connect().unwrap();
-        let (surb, state) = circuit.build_surb_envelope(10);
+        let (surb, state) = circuit.build_surb_envelope(10, class.payload_bytes());
         let mut body = surb.to_bytes().to_vec();
         body.extend_from_slice(b"pass-enforced-ping");
         let cell = pack_e2e_data_cell(&worker_key, 10, 7, class, &body).unwrap();
@@ -5116,7 +5325,7 @@ mod tests {
 
         schedule.advance_to(25);
         let mut cli = conveyor.connect().unwrap();
-        let (surb, state) = c0.build_surb_envelope(25);
+        let (surb, state) = c0.build_surb_envelope(25, class.payload_bytes());
         let mut body = surb.to_bytes().to_vec();
         body.extend_from_slice(b"tick-25");
         let pkt = c0.build_forward(
@@ -5303,6 +5512,113 @@ mod tests {
             assert_eq!(replies.len(), 4);
         }
         assert_eq!(pacer.counts(), (1, 3));
+        drop(client);
+        conveyor.shutdown();
+    }
+
+    #[test]
+    fn nested_setup_over_tcp_uses_only_public_descriptors_and_roundtrips_surb() {
+        let relays = [RelayNode::new(631), RelayNode::new(632), RelayNode::new(633)];
+        let class = CellClass::Small4KiB;
+        let cohort_id = 79u32;
+        let worker_id = 999u32;
+        let worker_key = [0x42u8; 32];
+        let conveyor = LiveTcpConveyor::start(
+            relays,
+            cohort_id,
+            0,
+            100,
+            worker_id,
+            1,
+            class,
+            ConveyorFaults::default(),
+            move |tick_id, cells| {
+                let mut replies = Vec::new();
+                for cell in cells {
+                    let Ok(Some(msg)) =
+                        unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, &cell)
+                    else {
+                        continue;
+                    };
+                    if msg.len() < SURB_ENVELOPE_LEN {
+                        continue;
+                    }
+                    let Ok(surb) = SurbEnvelope::from_bytes(&msg[..SURB_ENVELOPE_LEN]) else {
+                        continue;
+                    };
+                    if let Ok(reply) = seal_reply_cell(
+                        surb,
+                        tick_id,
+                        cohort_id,
+                        class,
+                        &msg[SURB_ENVELOPE_LEN..],
+                    ) {
+                        replies.push(reply);
+                    }
+                }
+                replies
+            },
+        )
+        .unwrap();
+
+        // Client provisioning sees only ids, addresses, public keys, and signatures. In particular,
+        // no RelayNode or private relay field is captured by the setup/round-trip flow below.
+        let relay_ids = conveyor.relay_ids();
+        let relay_pks = conveyor.relay_publics();
+        let setup_addrs = conveyor.relay_setup_addrs();
+        let descriptors: [SignedRelayDescriptor; HOPS] = std::array::from_fn(|i| {
+            let ed448 = Ed448SigningKey::from_seed([i as u8 + 1; 57]);
+            let (mldsa_pk, mldsa_sk) =
+                ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[i as u8 + 11; 32]);
+            SignedRelayDescriptor::sign(
+                RelayDescriptor {
+                    role: RelayRole::Hornet,
+                    listen_addr: setup_addrs[i].to_string(),
+                    not_before_unix_s: 100,
+                    not_after_unix_s: 200,
+                    kem_public: WorkerPublicKey {
+                        mlkem768_ek: relay_pks[i].mlkem768_ek,
+                        decaf448_pk: relay_pks[i].decaf448_pk,
+                    },
+                    ed448_pk: ed448.verifying_key().0,
+                    mldsa44_pk: mldsa_pk.try_into().unwrap(),
+                },
+                &ed448,
+                &mldsa_sk,
+            )
+            .unwrap()
+        });
+        let pending = ClientCircuit::build_pq_setup_verified(
+            relay_ids,
+            &descriptors,
+            150,
+            worker_id,
+            cohort_id,
+            0,
+            100,
+            None,
+        )
+        .unwrap();
+        let mut client = conveyor.connect().unwrap();
+        let circuit = client.establish_nested_circuit(pending, worker_key).unwrap();
+
+        let request = b"nested-public-descriptor-setup-roundtrip";
+        let mut pacer = EpochLockedPacer::new(circuit.clone(), class);
+        let (tick, replies, state) = client
+            .send_paced_tick(&mut pacer, Some(request), true)
+            .unwrap();
+        assert_eq!(tick, 0);
+        let state = state.unwrap();
+        let mut opened = None;
+        for reply in &replies {
+            if let Ok(raw) = circuit.open_surb_reply(&state, reply) {
+                if let Ok(Some(body)) = unpack_reply_cell(class, &raw) {
+                    opened = Some(body);
+                    break;
+                }
+            }
+        }
+        assert_eq!(opened.as_deref(), Some(request.as_slice()));
         drop(client);
         conveyor.shutdown();
     }

@@ -304,6 +304,7 @@ fn live_three_relay_onion_worker_pool_runs_spray_engine_and_blames_corrupt_worke
         cohort_id: 77,
         t_start: 0,
         t_end: 100_000,
+        uplink_mode: Default::default(),
         faults: ConveyorFaults::default(),
     };
     let onion = OnionWorkerPool::over_tcp_pool(tcp_pool, onion_cfg.clone())
@@ -421,6 +422,7 @@ fn live_three_relay_onion_pool_survives_r1_active_tamper_and_convicts_corrupt_wo
         cohort_id: 91,
         t_start: 0,
         t_end: 100_000,
+        uplink_mode: Default::default(),
         faults: ConveyorFaults { r1_flip_slot: Some(0), ..Default::default() },
     };
     let onion = OnionWorkerPool::with_workers(workers, onion_cfg.clone())
