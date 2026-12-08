@@ -1,5 +1,6 @@
 //! Zero-alloc Solana `SBPFv3` post-quantum zero-knowledge verifier (`SolanaKeccakSlab`) for
-//! Lean-emitted 36-byte `WPRG` v1 word circuits and `ShoutRead` public table lookups over
+//! Lean-emitted 36-byte `WPRG` v1 word circuits with `ShoutRead` public table lookups and Lean
+//! `SLBC` v1/v2 circuits (`UniformRowBlock`, `ShoutRead`, `IntMul`, lowered to `SLIR`) over
 //! native `sol_keccak256` and `GF(2^64) ⊂ GF(2^192)` (`Everyday80`: `>= 81.29` QROM bits at
 //! `2^40` queries / `>= 109.99` classical ROM bits at `2^64` queries).
 

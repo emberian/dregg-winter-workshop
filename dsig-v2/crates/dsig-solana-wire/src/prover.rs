@@ -20,6 +20,10 @@ use crate::pcs::{
 use crate::slab::*;
 use crate::transcript::KeccakTranscript;
 use crate::wire::MAX_BATCH_COUNT;
+use crate::slbc::{
+    BlockRef, LRow, LSide, LowerSink, SLBC_MAGIC, SLIR_MAGIC, SLIR_VERSION, SlbcError, SlbcHeader,
+    SlbcVk, ceil_log2, lower_and_rows, lower_tail, slir_layout,
+};
 use crate::wprg::{LeanShiftOp, VkView, WprgView};
 
 /// Deterministic host PRNG (SplitMix64) for reproducible tests & blinding pads.
@@ -387,10 +391,11 @@ pub fn prove_solana_slab_batch(
     let log_b = batch_count.trailing_zeros() as usize;
 
     let vk = VkView::parse(vk_payload).expect("valid VK payload");
+    let rows = host_rows(&vk);
     for inst in 0..batch_count {
         let w = witnesses[inst];
         assert_eq!(w.len(), vk.wprg.num_words);
-        assert!(vk.wprg.eval_check(w), "witness[{inst}] must satisfy WPRG WordAndRows");
+        assert!(host_rows_hold(&rows, w), "witness[{inst}] must satisfy every AND row");
         assert!(vk.shout.eval_check(w), "witness[{inst}] must satisfy ShoutRead table lookups");
         for &(w_idx, val) in pub_words_batch[inst] {
             assert_eq!(w[w_idx as usize], val, "witness[{inst}] must satisfy PublicIO word {w_idx}");
@@ -400,7 +405,7 @@ pub fn prove_solana_slab_batch(
     let vk_digest = host_keccak256(vk_payload);
     let (pub_blocks, statements_root) = encode_batched_statements(pub_words_batch);
     let wv_s = vk.wprg.word_vars();
-    let rv_s = vk.wprg.row_vars();
+    let rv_s = vk.row_vars();
     let wv_total = wv_s + log_b;
     let rv_total = rv_s + log_b;
     let params = BaseFoldParams::everyday80(wv_total).expect("supported word_vars_total in 8..=13");
@@ -512,8 +517,8 @@ pub fn prove_solana_slab_batch(
         for inst in 0..batch_count {
             let inst_words = &data_words[inst * single_words..(inst + 1) * single_words];
             let etb = eq_tau_b[inst];
-            for i in 0..vk.wprg.num_and_rows {
-                let [va, vb, vc] = vk.wprg.eval_row(i, inst_words);
+            for (i, row) in rows.iter().enumerate() {
+                let [va, vb, vc] = eval_host_row(row, inst_words);
                 let base = (inst << (rv_s + 6)) | (i << 6);
                 let eti = etb * eq_tau_i[i];
                 for j in 0..64 {
@@ -735,13 +740,11 @@ pub fn prove_solana_slab_batch(
         // Data half (`b = 0`): batched WPRG transpose weights.
         for inst in 0..batch_count {
             let inst_scale = scale_data * eq_r_b[inst];
-            for i in 0..vk.wprg.num_and_rows {
+            for (i, (_, sides)) in rows.iter().enumerate() {
                 let ei = inst_scale * eq_r_i[i];
                 let coeffs = [ei, ei * gamma_word, ei * g2];
                 for (side, &coeff) in coeffs.iter().enumerate() {
-                    let (lo, hi) = vk.wprg.row_term_range(i, side);
-                    for idx in lo..hi {
-                        let (w, op) = vk.wprg.term(idx);
+                    for &(w, op) in &sides[side] {
                         let base = ((inst << wv_s) | w) << 6;
                         for dst_bit in 0..64 {
                             if let Some(src_bit) = op.src_bit(dst_bit) {
@@ -1051,5 +1054,513 @@ impl LeanWprgBuilder {
         }
         assert!(WprgView::parse(&out).is_some());
         out
+    }
+}
+
+/// One unrolled AND row: side constants and `(word, op)` terms.
+pub type HostRow = ([u64; 3], [Vec<(usize, LeanShiftOp)>; 3]);
+
+/// `(A, B, C)` of `row` on `words`.
+pub fn eval_host_row(row: &HostRow, words: &[u64]) -> [u64; 3] {
+    let (consts, sides) = row;
+    let mut out = *consts;
+    for (side, terms) in sides.iter().enumerate() {
+        for &(w, op) in terms {
+            out[side] ^= op.apply(words[w]);
+        }
+    }
+    out
+}
+
+/// Every row satisfies `(A & B) ^ C = 0` on `words`.
+pub fn host_rows_hold(rows: &[HostRow], words: &[u64]) -> bool {
+    rows.iter().all(|row| {
+        let [a, b, c] = eval_host_row(row, words);
+        (a & b) ^ c == 0
+    })
+}
+
+fn decode_terms(bytes: &[u8]) -> Vec<(u32, LeanShiftOp)> {
+    bytes
+        .chunks_exact(6)
+        .map(|t| {
+            let idx = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+            (idx, LeanShiftOp::decode(t[4], t[5]).expect("validated shift op"))
+        })
+        .collect()
+}
+
+/// Every row `0..row_span` of a circuit as the prover's outer zerocheck sees it: a `WPRG`
+/// circuit's rows, or an `SLBC` circuit's flat rows at `flat_base + i` and every block instance
+/// row at `row_base | (r << tpl_vars) | t`, with the padding rows empty.
+pub fn host_rows(vk: &VkView<'_>) -> Vec<HostRow> {
+    let empty = || ([0u64; 3], [Vec::new(), Vec::new(), Vec::new()]);
+    let flat_row = |i: usize| -> HostRow {
+        let f = &vk.wprg;
+        let consts = f.row_consts(i);
+        let sides = [0, 1, 2].map(|side| {
+            let (lo, hi) = f.row_term_range(i, side);
+            (lo..hi).map(|idx| f.term(idx)).collect()
+        });
+        (consts, sides)
+    };
+    let Some(s) = &vk.slbc else {
+        return (0..vk.wprg.num_and_rows).map(flat_row).collect();
+    };
+    let mut rows: Vec<HostRow> = (0..s.row_span).map(|_| empty()).collect();
+    for i in 0..vk.wprg.num_and_rows {
+        rows[s.flat_base + i] = flat_row(i);
+    }
+    for b in 0..s.n_blocks {
+        let blk = s.block(b).expect("frozen block");
+        for t in 0..blk.n_rows {
+            let tpl = [0, 1, 2].map(|side| decode_terms(blk.side_terms(t, side)));
+            for r in 0..blk.count {
+                let mut consts = blk.row_consts(t);
+                let mut sides: [Vec<(usize, LeanShiftOp)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+                for side in 0..3 {
+                    for &(code, op) in &tpl[side] {
+                        match blk.reference(code as usize) {
+                            BlockRef::Affine { off, stride } => {
+                                sides[side].push((off as usize + r * stride as usize, op));
+                            }
+                            BlockRef::Index => consts[side] ^= op.apply((blk.idx_base + r) as u64),
+                        }
+                    }
+                }
+                rows[blk.row_base | (r << blk.tpl_vars) | t] = (consts, sides);
+            }
+        }
+    }
+    rows
+}
+
+/// Row-major CSR of lowered rows, as `WPRG` and `SLIR` block records store them.
+#[derive(Default)]
+struct CsrRows {
+    consts: Vec<u64>,
+    offsets: Vec<u32>,
+    terms: Vec<u8>,
+}
+
+impl CsrRows {
+    fn push(&mut self, row: &LRow<'_>) {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        for side in row {
+            self.consts.push(side.constant());
+            self.terms.extend_from_slice(side.lin_terms());
+            for t in side.extras() {
+                self.terms.extend_from_slice(&t.bytes());
+            }
+            self.offsets.push((self.terms.len() / 6) as u32);
+        }
+    }
+    fn rows(&self) -> usize {
+        self.consts.len() / 3
+    }
+    fn total_terms(&self) -> usize {
+        self.terms.len() / 6
+    }
+    fn write(&self, out: &mut Vec<u8>) {
+        for c in &self.consts {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        let offsets: &[u32] = if self.offsets.is_empty() { &[0] } else { &self.offsets };
+        for o in offsets {
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        out.extend_from_slice(&self.terms);
+    }
+}
+
+struct BlockRec {
+    count: u32,
+    idx_base: u32,
+    refs: Vec<BlockRef>,
+    rows: CsrRows,
+}
+
+/// [`LowerSink`] writing the canonical `SLIR` of a lowering walk.
+#[derive(Default)]
+struct SlirBuilder {
+    flat: CsrRows,
+    blocks: Vec<BlockRec>,
+    open: Option<BlockRec>,
+}
+
+impl LowerSink for SlirBuilder {
+    fn flat_row(&mut self, row: &LRow<'_>, _def: Option<u32>) -> Result<(), SlbcError> {
+        self.flat.push(row);
+        Ok(())
+    }
+    fn block_begin(&mut self, count: u32, idx_base: u32) -> Result<(), SlbcError> {
+        self.open = Some(BlockRec { count, idx_base, refs: Vec::new(), rows: CsrRows::default() });
+        Ok(())
+    }
+    fn block_ref(&mut self, r: BlockRef) -> Result<(), SlbcError> {
+        self.open.as_mut().ok_or(SlbcError::Malformed)?.refs.push(r);
+        Ok(())
+    }
+    fn block_row(&mut self, row: &LRow<'_>, _def: Option<u32>) -> Result<(), SlbcError> {
+        self.open.as_mut().ok_or(SlbcError::Malformed)?.rows.push(row);
+        Ok(())
+    }
+    fn block_end(&mut self) -> Result<(), SlbcError> {
+        let b = self.open.take().ok_or(SlbcError::Malformed)?;
+        self.blocks.push(b);
+        Ok(())
+    }
+}
+
+/// Encode the Solana VK payload `[slbc_len: u32][SLBC][SLIR]` of a Lean `SLBC` v1/v2 circuit and
+/// return `(payload, vk_digest)`. The payload passes the same check `OP_FREEZE_VK` runs.
+pub fn encode_slbc_vk_payload(slbc: &[u8]) -> Result<(Vec<u8>, Digest), SlbcError> {
+    let hdr = SlbcHeader::parse(slbc)?;
+    let mut sink = SlirBuilder::default();
+    let (_, pos) = lower_and_rows(slbc, &hdr, hdr.and_off, hdr.n_and, usize::MAX, &mut sink)?;
+    let ext_words = lower_tail(slbc, &hdr, pos, &mut sink)?;
+    if sink.flat.rows() == 0 {
+        sink.flat.push(&[LSide::ZERO; 3]);
+    }
+    if sink.blocks.len() > crate::slbc::MAX_SLIR_BLOCKS {
+        return Err(SlbcError::Unsupported);
+    }
+
+    let mut vars = vec![ceil_log2(sink.flat.rows()) as u8];
+    for b in &sink.blocks {
+        vars.push((ceil_log2(b.rows.rows()) + ceil_log2(b.count as usize)) as u8);
+    }
+    if vars.iter().any(|&v| v as usize > crate::wprg::MAX_ROW_VARS) {
+        return Err(SlbcError::Unsupported);
+    }
+    let mut bases = vec![0u32; vars.len()];
+    let span = slir_layout(&vars, &mut bases)?;
+
+    let mut wprg = Vec::new();
+    wprg.extend_from_slice(b"WPRG");
+    for v in [1, ext_words, hdr.num_words, 0, 0, sink.flat.rows(), 0, sink.flat.total_terms()] {
+        wprg.extend_from_slice(&(v as u32).to_le_bytes());
+    }
+    sink.flat.write(&mut wprg);
+
+    let mut blocks = Vec::new();
+    for (k, b) in sink.blocks.iter().enumerate() {
+        let n_rows = b.rows.rows();
+        for v in [b.count, b.idx_base, bases[k + 1]] {
+            blocks.extend_from_slice(&v.to_le_bytes());
+        }
+        blocks.push(ceil_log2(n_rows) as u8);
+        blocks.push(ceil_log2(b.count as usize) as u8);
+        blocks.extend_from_slice(&[0, 0]);
+        for v in [b.refs.len(), n_rows, b.rows.total_terms()] {
+            blocks.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        for r in &b.refs {
+            let (tag, off, stride) = match *r {
+                BlockRef::Affine { off, stride } => (0u32, off, stride),
+                BlockRef::Index => (1, 0, 0),
+            };
+            for v in [tag, off, stride] {
+                blocks.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        b.rows.write(&mut blocks);
+    }
+
+    let mut out = Vec::with_capacity(4 + slbc.len() + 32 + wprg.len() + blocks.len());
+    out.extend_from_slice(&(slbc.len() as u32).to_le_bytes());
+    out.extend_from_slice(slbc);
+    out.extend_from_slice(SLIR_MAGIC);
+    for v in [SLIR_VERSION as usize, ext_words, span, bases[0] as usize] {
+        out.extend_from_slice(&(v as u32).to_le_bytes());
+    }
+    out.push(vars[0]);
+    out.push(sink.blocks.len() as u8);
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&(wprg.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+    out.extend_from_slice(&wprg);
+    out.extend_from_slice(&blocks);
+    debug_assert_eq!(&out[4..8], SLBC_MAGIC);
+    SlbcVk::parse(&out)?;
+    let digest = host_keccak256(&out);
+    Ok((out, digest))
+}
+
+/// One template or flat row side with its terms decoded.
+#[derive(Clone)]
+struct HostSide {
+    konst: u64,
+    terms: Vec<(u32, LeanShiftOp)>,
+}
+
+fn host_side(s: &LSide<'_>) -> HostSide {
+    let mut terms = Vec::with_capacity(s.term_count());
+    s.for_each_term(|t| terms.push((t.idx, t.op().expect("lowered op decodes"))));
+    HostSide { konst: s.constant(), terms }
+}
+
+/// Fix word `target` bit by bit from bit `0` so that `eval(words)` satisfies its AND row.
+fn solve_def(w: &mut [u64], target: usize, eval: impl Fn(&[u64]) -> [u64; 3]) {
+    let mut val = 0u64;
+    for bit in 0..64 {
+        w[target] = val;
+        let [a, b, c] = eval(w);
+        val |= (((a & b) ^ c) >> bit & 1) << bit;
+    }
+    w[target] = val;
+}
+
+/// [`LowerSink`] solving the extended witness: every defining row in walk order, flat rows when
+/// emitted and block rows instance by instance at the end of their block.
+struct WitnessSolver {
+    w: Vec<u64>,
+    open: Option<(u32, u32, Vec<BlockRef>, Vec<([HostSide; 3], Option<u32>)>)>,
+}
+
+impl WitnessSolver {
+    fn eval_flat(row: &[HostSide; 3], w: &[u64]) -> [u64; 3] {
+        row.each_ref().map(|s| s.terms.iter().fold(s.konst, |acc, &(i, op)| acc ^ op.apply(w[i as usize])))
+    }
+}
+
+impl LowerSink for WitnessSolver {
+    fn flat_row(&mut self, row: &LRow<'_>, def: Option<u32>) -> Result<(), SlbcError> {
+        if let Some(target) = def {
+            let row = row.each_ref().map(host_side);
+            solve_def(&mut self.w, target as usize, |w| Self::eval_flat(&row, w));
+        }
+        Ok(())
+    }
+    fn block_begin(&mut self, count: u32, idx_base: u32) -> Result<(), SlbcError> {
+        self.open = Some((count, idx_base, Vec::new(), Vec::new()));
+        Ok(())
+    }
+    fn block_ref(&mut self, r: BlockRef) -> Result<(), SlbcError> {
+        self.open.as_mut().ok_or(SlbcError::Malformed)?.2.push(r);
+        Ok(())
+    }
+    fn block_row(&mut self, row: &LRow<'_>, def: Option<u32>) -> Result<(), SlbcError> {
+        self.open.as_mut().ok_or(SlbcError::Malformed)?.3.push((row.each_ref().map(host_side), def));
+        Ok(())
+    }
+    fn block_end(&mut self) -> Result<(), SlbcError> {
+        let (count, idx_base, refs, rows) = self.open.take().ok_or(SlbcError::Malformed)?;
+        for r in 0..count as usize {
+            for (tpl, def) in &rows {
+                let Some(code) = def else { continue };
+                let inst = tpl.each_ref().map(|s| {
+                    let mut out = HostSide { konst: s.konst, terms: Vec::with_capacity(s.terms.len()) };
+                    for &(c, op) in &s.terms {
+                        match refs[c as usize] {
+                            BlockRef::Affine { off, stride } => out.terms.push((off + r as u32 * stride, op)),
+                            BlockRef::Index => out.konst ^= op.apply((idx_base as usize + r) as u64),
+                        }
+                    }
+                    out
+                });
+                let BlockRef::Affine { off, stride } = refs[*code as usize] else {
+                    return Err(SlbcError::Malformed);
+                };
+                solve_def(&mut self.w, (off + r as u32 * stride) as usize, |w| Self::eval_flat(&inst, w));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Extend a Lean witness (`numWords` words) to the lowered circuit's witness: address and operand
+/// projections, bit-select and multiplexer words, and the `IntMul` Horner records.
+pub fn extend_slbc_witness(slbc: &[u8], lean: &[u64]) -> Result<Vec<u64>, SlbcError> {
+    let hdr = SlbcHeader::parse(slbc)?;
+    if lean.len() != hdr.num_words {
+        return Err(SlbcError::Malformed);
+    }
+    let mut w = vec![0u64; 1usize << crate::wprg::MAX_WORD_VARS];
+    w[..lean.len()].copy_from_slice(lean);
+    let mut solver = WitnessSolver { w, open: None };
+    let (_, pos) = lower_and_rows(slbc, &hdr, hdr.and_off, hdr.n_and, usize::MAX, &mut solver)?;
+    let ext_words = lower_tail(slbc, &hdr, pos, &mut solver)?;
+    solver.w.truncate(ext_words);
+    Ok(solver.w)
+}
+
+/// Why [`prove_slbc_for_sbf`] produced no proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlbcProveError {
+    Circuit(SlbcError),
+    /// No witnesses, more than [`MAX_BATCH_COUNT`], or not a power of two.
+    BatchSize,
+    /// Witness `k` has the wrong length or violates the circuit (`Sat` fails).
+    Unsatisfied(usize),
+}
+
+impl From<SlbcError> for SlbcProveError {
+    fn from(e: SlbcError) -> Self {
+        Self::Circuit(e)
+    }
+}
+
+/// A `SolanaKeccakSlab` proof of `B` statements of one `SLBC` circuit, with its VK payload and
+/// the pinned public words of each statement (the circuit's `pubIoWords`, in order).
+pub struct SlbcSbfProof {
+    pub vk_payload: Vec<u8>,
+    pub proved: ProvedSlab,
+    pub pub_words: Vec<Vec<(u16, u64)>>,
+}
+
+/// Prove `B = lean_witnesses.len()` (`1, 2, 4` or `8`) satisfying Lean witnesses of one `SLBC`
+/// v1/v2 circuit as one `SolanaKeccakSlab` proof that the `#![no_std]` crank verifies against the
+/// payload from [`encode_slbc_vk_payload`].
+pub fn prove_slbc_for_sbf(slbc: &[u8], lean_witnesses: &[&[u64]], seed: u64) -> Result<SlbcSbfProof, SlbcProveError> {
+    let b = lean_witnesses.len();
+    if b == 0 || !b.is_power_of_two() || b > MAX_BATCH_COUNT {
+        return Err(SlbcProveError::BatchSize);
+    }
+    let (vk_payload, _) = encode_slbc_vk_payload(slbc)?;
+    let vk = VkView::parse(&vk_payload).ok_or(SlbcError::Malformed)?;
+    let s = vk.slbc.ok_or(SlbcError::Malformed)?;
+    let rows = host_rows(&vk);
+    let mut exts = Vec::with_capacity(b);
+    let mut pub_words = Vec::with_capacity(b);
+    for (k, lean) in lean_witnesses.iter().enumerate() {
+        let ext = extend_slbc_witness(slbc, lean).map_err(|_| SlbcProveError::Unsatisfied(k))?;
+        if !host_rows_hold(&rows, &ext) {
+            return Err(SlbcProveError::Unsatisfied(k));
+        }
+        let pubs = (0..s.hdr.n_pub)
+            .map(|p| {
+                let w = s.hdr.pub_word(slbc, p);
+                (w as u16, ext[w])
+            })
+            .collect();
+        exts.push(ext);
+        pub_words.push(pubs);
+    }
+    let ext_refs: Vec<&[u64]> = exts.iter().map(Vec::as_slice).collect();
+    let pub_refs: Vec<&[(u16, u64)]> = pub_words.iter().map(Vec::as_slice).collect();
+    let proved = prove_solana_slab_batch(&vk_payload, &ext_refs, &pub_refs, seed);
+    Ok(SlbcSbfProof { vk_payload, proved, pub_words })
+}
+
+/// One linear form `constant ^ XOR_k op_k(word_k)` of an [`SlbcBuilder`] circuit (terms index
+/// codes inside a block template).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlbcLin {
+    pub constant: u64,
+    pub terms: Vec<(u32, LeanShiftOp)>,
+}
+
+impl SlbcLin {
+    pub fn new(constant: u64, terms: &[(u32, LeanShiftOp)]) -> Self {
+        Self { constant, terms: terms.to_vec() }
+    }
+    pub fn word(w: u32) -> Self {
+        Self::new(0, &[(w, LeanShiftOp::Id)])
+    }
+}
+
+/// `SLBC` `ShoutTable`: `2^addr_bits` rows of `tuple` words, public constants (row-major) or a
+/// witness slice starting at word `off`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlbcTable {
+    Public { addr_bits: u32, tuple: u32, rows: Vec<u64> },
+    Witness { addr_bits: u32, tuple: u32, off: u32 },
+}
+
+/// `SLBC` `ShoutRead`: `table[addr]` equals `vals` (one form per tuple word).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlbcRead {
+    pub table: u32,
+    pub addr: SlbcLin,
+    pub vals: Vec<SlbcLin>,
+}
+
+/// `SLBC` v2 `UniformRowBlock`: `count` instances of template AND rows and reads over `refs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlbcBlock {
+    pub count: u32,
+    pub idx_base: u32,
+    pub refs: Vec<BlockRef>,
+    pub and_rows: Vec<[SlbcLin; 3]>,
+    pub reads: Vec<SlbcRead>,
+}
+
+/// Host builder for Lean `SLBC` bytes in the layout `Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc`
+/// writes (v1 without blocks, v2 with). Encoding does not validate: [`encode_slbc_vk_payload`]
+/// does, exactly as the loader on chain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlbcBuilder {
+    pub num_words: u32,
+    pub pub_words: Vec<u32>,
+    pub and_rows: Vec<[SlbcLin; 3]>,
+    pub mul_rows: Vec<[SlbcLin; 4]>,
+    pub tables: Vec<SlbcTable>,
+    pub reads: Vec<SlbcRead>,
+    pub blocks: Vec<SlbcBlock>,
+}
+
+impl SlbcBuilder {
+    pub fn encode(&self) -> Vec<u8> {
+        fn u32s(o: &mut Vec<u8>, vs: &[u32]) {
+            vs.iter().for_each(|v| o.extend_from_slice(&v.to_le_bytes()));
+        }
+        fn lin(o: &mut Vec<u8>, l: &SlbcLin) {
+            o.extend_from_slice(&l.constant.to_le_bytes());
+            u32s(o, &[l.terms.len() as u32]);
+            for &(i, op) in &l.terms {
+                let (tag, amt) = op.encode();
+                u32s(o, &[i]);
+                o.extend_from_slice(&[tag, amt]);
+            }
+        }
+        fn read(o: &mut Vec<u8>, r: &SlbcRead) {
+            u32s(o, &[r.table, r.vals.len() as u32]);
+            lin(o, &r.addr);
+            r.vals.iter().for_each(|v| lin(o, v));
+        }
+        let v2 = !self.blocks.is_empty();
+        let mut o = SLBC_MAGIC.to_vec();
+        u32s(&mut o, &[if v2 { 2 } else { 1 }, self.num_words, self.pub_words.len() as u32]);
+        u32s(&mut o, &[self.and_rows.len() as u32, self.mul_rows.len() as u32]);
+        u32s(&mut o, &[self.tables.len() as u32, self.reads.len() as u32]);
+        if v2 {
+            u32s(&mut o, &[self.blocks.len() as u32]);
+        }
+        u32s(&mut o, &self.pub_words);
+        self.and_rows.iter().flatten().for_each(|l| lin(&mut o, l));
+        self.mul_rows.iter().flatten().for_each(|l| lin(&mut o, l));
+        for t in &self.tables {
+            match t {
+                SlbcTable::Public { addr_bits, tuple, rows } => {
+                    u32s(&mut o, &[*addr_bits, *tuple]);
+                    o.push(0);
+                    rows.iter().for_each(|r| o.extend_from_slice(&r.to_le_bytes()));
+                }
+                SlbcTable::Witness { addr_bits, tuple, off } => {
+                    u32s(&mut o, &[*addr_bits, *tuple]);
+                    o.push(1);
+                    u32s(&mut o, &[*off]);
+                }
+            }
+        }
+        self.reads.iter().for_each(|r| read(&mut o, r));
+        for b in &self.blocks {
+            u32s(&mut o, &[b.count, b.idx_base, b.refs.len() as u32, b.and_rows.len() as u32, b.reads.len() as u32]);
+            for r in &b.refs {
+                match *r {
+                    BlockRef::Affine { off, stride } => {
+                        o.push(0);
+                        u32s(&mut o, &[off, stride]);
+                    }
+                    BlockRef::Index => o.push(1),
+                }
+            }
+            b.and_rows.iter().flatten().for_each(|l| lin(&mut o, l));
+            b.reads.iter().for_each(|r| read(&mut o, r));
+        }
+        o
     }
 }

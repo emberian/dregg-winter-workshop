@@ -2,6 +2,7 @@
 //! `ShoutRead` public lookup table specs (`WprgVk` PDA payload).
 
 use crate::field::{Ext3, mle_u64_with_eq};
+use crate::slbc::{SLBC_MAGIC, SlbcVk};
 
 pub const WPRG_MAGIC: &[u8; 4] = b"WPRG";
 pub const WPRG_VERSION: u32 = 1;
@@ -318,6 +319,24 @@ impl<'a> WprgView<'a> {
         })
     }
 
+    /// The program bytes.
+    #[inline]
+    pub fn raw(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Byte offset of the `3 * num_and_rows + 1` CSR term offsets.
+    #[inline]
+    pub fn offsets_base(&self) -> usize {
+        self.offsets_base
+    }
+
+    /// Byte offset of the 6-byte terms.
+    #[inline]
+    pub fn terms_base(&self) -> usize {
+        self.terms_base
+    }
+
     /// Word-index variable count: `ceil(log2(num_words))`, at least [`MIN_WORD_VARS`].
     #[inline]
     pub const fn word_vars(&self) -> usize {
@@ -463,6 +482,10 @@ pub struct ShoutSpec<'a> {
 }
 
 impl<'a> ShoutSpec<'a> {
+    /// The disabled spec (`num_reads = 0`).
+    pub const DISABLED: ShoutSpec<'static> =
+        ShoutSpec { bytes: &[0; 4], num_reads: 0, log_table: 0, pairs_base: 4, table_base: 4 };
+
     pub fn parse(bytes: &'a [u8], num_words: usize) -> Option<Self> {
         if bytes.len() < 4 {
             return None;
@@ -562,16 +585,29 @@ impl<'a> ShoutSpec<'a> {
     }
 }
 
-/// Combined zero-copy view of a `WprgVk` PDA payload:
-/// `[wprg_len: u32][wprg_bytes][shout_spec_bytes]`.
+/// Combined zero-copy view of a `WprgVk` PDA payload, dispatched on the circuit magic at bytes
+/// `4..8`:
+/// * `WPRG`: `[wprg_len: u32][wprg_bytes][shout_spec_bytes]`;
+/// * `SLBC`: `[slbc_len: u32][slbc_bytes][SLIR]` ([`crate::slbc`]). `wprg` is then the lowered
+///   flat region over the extended witness, `shout` is disabled (reads are lowered to rows), and
+///   `slbc` carries the blocks and the row layout.
 #[derive(Clone, Copy, Debug)]
 pub struct VkView<'a> {
     pub wprg: WprgView<'a>,
     pub shout: ShoutSpec<'a>,
+    pub slbc: Option<SlbcVk<'a>>,
+}
+
+#[inline]
+fn is_slbc_payload(payload: &[u8]) -> bool {
+    payload.get(4..8) == Some(SLBC_MAGIC.as_slice())
 }
 
 impl<'a> VkView<'a> {
     pub fn parse(payload: &'a [u8]) -> Option<Self> {
+        if is_slbc_payload(payload) {
+            return Some(Self::of_slbc(SlbcVk::parse(payload).ok()?));
+        }
         if payload.len() < 4 {
             return None;
         }
@@ -581,12 +617,15 @@ impl<'a> VkView<'a> {
         }
         let wprg = WprgView::parse(&payload[4..4 + wprg_len])?;
         let shout = ShoutSpec::parse(&payload[4 + wprg_len..], wprg.num_words)?;
-        Some(Self { wprg, shout })
+        Some(Self { wprg, shout, slbc: None })
     }
 
-    /// Fast `O(1)` view over an already-validated immutable frozen `WprgVk` PDA payload
+    /// Fast view over an already-validated immutable frozen `WprgVk` PDA payload
     /// (full validation is enforced once in `OP_FREEZE_VK`).
     pub fn from_frozen(payload: &'a [u8]) -> Option<Self> {
+        if is_slbc_payload(payload) {
+            return Some(Self::of_slbc(SlbcVk::from_frozen(payload)?));
+        }
         if payload.len() < 4 {
             return None;
         }
@@ -596,7 +635,45 @@ impl<'a> VkView<'a> {
         }
         let wprg = WprgView::from_frozen(&payload[4..4 + wprg_len])?;
         let shout = ShoutSpec::from_frozen(&payload[4 + wprg_len..])?;
-        Some(Self { wprg, shout })
+        Some(Self { wprg, shout, slbc: None })
+    }
+
+    fn of_slbc(s: SlbcVk<'a>) -> Self {
+        Self { wprg: s.flat, shout: ShoutSpec::DISABLED, slbc: Some(s) }
+    }
+
+    /// Row-index variables of the whole circuit (the flat region's for a `WPRG` circuit).
+    #[inline]
+    pub fn row_vars(&self) -> usize {
+        match &self.slbc {
+            Some(s) => s.row_vars(),
+            None => self.wprg.row_vars(),
+        }
+    }
+
+    /// Rows `0..row_span` hold every constraint; the outer zerocheck's `eq` covers exactly them.
+    #[inline]
+    pub fn row_span(&self) -> usize {
+        match &self.slbc {
+            Some(s) => s.row_span,
+            None => self.wprg.num_and_rows,
+        }
+    }
+
+    /// `(flat_base, flat_vars)`: flat row `i` is circuit row `flat_base + i`, and the flat
+    /// region's `eq` table spans `flat_vars` row variables.
+    #[inline]
+    pub fn flat_region(&self) -> (usize, usize) {
+        match &self.slbc {
+            Some(s) => (s.flat_base, s.flat_vars),
+            None => (0, self.wprg.row_vars()),
+        }
+    }
+
+    /// Lowered blocks verified in closed form (`0` for a `WPRG` circuit).
+    #[inline]
+    pub fn n_blocks(&self) -> usize {
+        self.slbc.as_ref().map_or(0, |s| s.n_blocks)
     }
 }
 
