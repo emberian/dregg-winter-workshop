@@ -668,3 +668,57 @@ fn coded_exit_cells_are_fixed_class_width_and_hide_payload_length_from_exits() {
         long_payload
     );
 }
+
+#[test]
+fn stripe_circuits_must_be_operator_bound_operator_disjoint_and_domain_diverse() {
+    use dregg_id::node::{DirectoryEntry, EpochDirectory, OperatorId};
+    let class = CellClass::Small4KiB;
+    let params = CodeParams::new(1, 1).unwrap();
+    let r = [RelayNode::new(11), RelayNode::new(12), RelayNode::new(13)];
+    let s = [RelayNode::new(14), RelayNode::new(15), RelayNode::new(16)];
+    let a = ClientCircuit::setup(&r, WORKER_ID, 1, T_START, T_END).unwrap();
+    let b = ClientCircuit::setup(&s, WORKER_ID, 2, T_START, T_END).unwrap();
+
+    // Distinct relay ids, but one operator runs a relay in each shard's circuit.
+    let mut sybil = b.clone();
+    sybil.relay_operators[1] = a.relay_operators[0];
+    assert_eq!(
+        CodedMultiCircuitConveyor::new(vec![a.clone(), sybil], params, class, [0x11; 32]).err(),
+        Some(CodedError::NotOperatorDisjoint { circuit: 1 })
+    );
+    // A circuit with no operator binding proves nothing about who runs it.
+    let mut unbound = b.clone();
+    unbound.relay_operators[2] = OperatorId([0u8; 32]);
+    assert_eq!(
+        CodedMultiCircuitConveyor::new(vec![a.clone(), unbound], params, class, [0x11; 32]).err(),
+        Some(CodedError::UnboundOperator { circuit: 1 })
+    );
+
+    let bind = |mut circuits: Vec<ClientCircuit>| {
+        for c in &mut circuits {
+            c.worker_key = [0x11; 32];
+        }
+        circuits
+    };
+    let entries = |relays: &[&RelayNode]| -> Vec<DirectoryEntry> {
+        relays
+            .iter()
+            .map(|n| DirectoryEntry { descriptor: n.descriptor, bonded_dregg: 1_000, mlkem768_ek: None })
+            .collect()
+    };
+    let all: Vec<&RelayNode> = r.iter().chain(s.iter()).collect();
+    let full = EpochDirectory::new(0, entries(&all)).unwrap();
+    assert!(CodedMultiCircuitConveyor::from_circuits_in_directory(
+        bind(vec![a.clone(), b.clone()]),
+        params,
+        class,
+        &full
+    )
+    .is_ok());
+    // A stripe relay the directory does not list (or does not bond) is refused.
+    let partial = EpochDirectory::new(0, entries(&all[..5])).unwrap();
+    assert_eq!(
+        CodedMultiCircuitConveyor::from_circuits_in_directory(bind(vec![a, b]), params, class, &partial).err(),
+        Some(CodedError::DirectoryDiversity)
+    );
+}

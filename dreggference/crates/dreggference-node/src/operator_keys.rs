@@ -150,9 +150,18 @@ pub fn derive_operator_keys_from_file(path: &Path) -> Result<OperatorKeys, Chain
     if let Ok(kp) = load_keypair_file(path) {
         return Ok(derive_operator_keys_from_keypair(&kp));
     }
+    let invalid_key = || {
+        ChainError::Decode(format!(
+            "{}: expected a 64-byte Solana keypair JSON file or a 32-byte raw/hex master seed",
+            path.display()
+        ))
+    };
     let raw = Zeroizing::new(std::fs::read(path)?);
     if raw.len() == 32 {
-        let seed = Zeroizing::new(<[u8; 32]>::try_from(&raw[..32]).expect("32"));
+        let seed_bytes = raw.get(..32).ok_or_else(|| invalid_key())?;
+        let seed = Zeroizing::new(
+            <[u8; 32]>::try_from(seed_bytes).map_err(|_| invalid_key())?,
+        );
         return Ok(derive_operator_keys(&seed));
     }
     if let Ok(text) = std::str::from_utf8(&raw) {
@@ -174,10 +183,7 @@ pub fn derive_operator_keys_from_file(path: &Path) -> Result<OperatorKeys, Chain
             }
         }
     }
-    Err(ChainError::Decode(format!(
-        "{}: expected a 64-byte Solana keypair JSON file or a 32-byte raw/hex master seed",
-        path.display()
-    )))
+    Err(invalid_key())
 }
 
 #[cfg(test)]
@@ -262,5 +268,12 @@ mod tests {
         std::fs::write(&hex_path, format!("0x{hex}\n")).unwrap();
         let from_hex = derive_operator_keys_from_file(&hex_path).unwrap();
         assert_eq!(from_hex.mldsa44_pk_hash(), expected.mldsa44_pk_hash());
+
+        let short_path = dir.path().join("short.seed");
+        std::fs::write(&short_path, [0x7Bu8; 31]).unwrap();
+        assert!(matches!(
+            derive_operator_keys_from_file(&short_path),
+            Err(ChainError::Decode(_))
+        ));
     }
 }

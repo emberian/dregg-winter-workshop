@@ -288,7 +288,8 @@ fn rd_string_array<R: Read>(r: &mut R) -> Result<Vec<String>, InferenceError> {
     if n > MAX_COUNT {
         return Err(bad("metadata string array too large"));
     }
-    let mut out = Vec::with_capacity(n as usize);
+    let mut out = Vec::new();
+    out.reserve((n as usize).min(4096));
     for _ in 0..n {
         out.push(rd_string(r)?);
     }
@@ -301,7 +302,8 @@ fn rd_u32_array<R: Read>(r: &mut R) -> Result<Vec<u32>, InferenceError> {
     if n > MAX_COUNT {
         return Err(bad("metadata u32 array too large"));
     }
-    let mut out = Vec::with_capacity(n as usize);
+    let mut out = Vec::new();
+    out.reserve((n as usize).min(4096));
     for _ in 0..n {
         out.push(rd_u32_compat(r, item)?);
     }
@@ -314,7 +316,8 @@ fn rd_sign_i8_array<R: Read>(r: &mut R) -> Result<Vec<i8>, InferenceError> {
     if n > MAX_COUNT {
         return Err(bad("metadata sign array too large"));
     }
-    let mut out = Vec::with_capacity(n as usize);
+    let mut out = Vec::new();
+    out.reserve((n as usize).min(4096));
     for _ in 0..n {
         let v: i64 = match item {
             1 => i64::from(rd_i8(r)?),
@@ -536,7 +539,8 @@ impl GgufHeader {
             }
         }
 
-        let mut tensors = Vec::with_capacity(n_tensors as usize);
+        let mut tensors = Vec::new();
+        tensors.reserve((n_tensors as usize).min(4096));
         for _ in 0..n_tensors {
             let name = rd_string(r)?;
             let n_dims = rd_u32(r)?;

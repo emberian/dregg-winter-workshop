@@ -37,9 +37,10 @@
 //!   pre-screen cookie MAC + `16 B` header MAC `beta_i` + `4 B` flags) carrying an end-to-end
 //!   `ChaCha20-Poly1305` sealed worker reply back through `R_3 -> R_2 -> R_1 -> Client`.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
@@ -145,6 +146,9 @@ pub enum HornetError {
     SurbReplyAuthFailed,
     WorkerPayloadAuthFailed,
     CryptoError,
+    /// The relay's per-circuit pre-screen table is full of live circuits: no setup is admitted
+    /// until one expires or is revoked.
+    PreauthTableFull,
 }
 
 impl From<StampError> for HornetError {
@@ -396,6 +400,159 @@ pub struct RelayNode {
     fs_kem_decaps_ops: Arc<AtomicU64>,
     /// Number of packets rejected by the `O(1)` symmetric pre-screen cookie before KEM work.
     fs_preauth_rejected: Arc<AtomicU64>,
+    /// Per-circuit pre-screen cookies, decap budgets and strikes (shared across clones).
+    preauth: Arc<Mutex<PreauthTable>>,
+}
+
+/// Live circuits one relay accepts packets for (both SV generations together).
+pub const PREAUTH_TABLE_CAP: usize = 1 << 16;
+/// `ML-KEM-768` decapsulations one circuit may cause per tick (both directions, SURBs included).
+pub const PREAUTH_MAX_DECAPS_PER_TICK: u16 = 8;
+/// Packets that pass a circuit's pre-screen and then fail the KEM or `FS` AEAD before the
+/// circuit's cookie is revoked.
+pub const PREAUTH_MAX_STRIKES: u8 = 4;
+/// Length of the per-tick circuit id leading the `16 B` pre-screen field; the remaining bytes are
+/// the pre-screen MAC.
+pub const PREAUTH_ID_LEN: usize = 8;
+/// Ticks either side of the relay clock for which circuit ids are indexed.
+const PREAUTH_TICK_WINDOW: u64 = 2;
+/// Most ticks indexed at once by a relay without an attached clock.
+const PREAUTH_MAX_INDEXED_TICKS: usize = 4;
+
+/// One circuit's revocable pre-screen state at one relay.
+struct PreauthCircuit {
+    cookie: Zeroizing<[u8; 32]>,
+    generation: u64,
+    strikes: u8,
+    tick: u64,
+    decaps: u16,
+}
+
+/// Per-circuit pre-screen cookies replacing one epoch-wide cookie: a cookie learned from one
+/// setup opens the pre-screen for that circuit only, at most [`PREAUTH_MAX_DECAPS_PER_TICK`] times
+/// a tick, and is revoked after [`PREAUTH_MAX_STRIKES`] packets that pass it and fail the KEM.
+///
+/// The `16 B` field on the wire is `id || mac`: `id = BLAKE3(cookie, dir, tick)[..8]` changes every
+/// tick, so the field links no two ticks of a circuit for an observer; the relay finds the circuit
+/// through an index of the ids of the ticks around its clock.
+struct PreauthTable {
+    circuits: HashMap<[u8; 16], PreauthCircuit>,
+    index: HashMap<(u8, u64, [u8; PREAUTH_ID_LEN]), [u8; 16]>,
+    indexed_ticks: BTreeSet<u64>,
+    generation: u64,
+    cap: usize,
+}
+
+impl PreauthTable {
+    fn new(cap: usize) -> Self {
+        Self {
+            circuits: HashMap::new(),
+            index: HashMap::new(),
+            indexed_ticks: BTreeSet::new(),
+            generation: 0,
+            cap,
+        }
+    }
+
+    fn live(&self, c: &PreauthCircuit) -> bool {
+        c.generation + 1 >= self.generation
+    }
+
+    fn drop_circuit(&mut self, tag: &[u8; 16]) -> bool {
+        let found = self.circuits.remove(tag).is_some();
+        if found {
+            self.index.retain(|_, t| t != tag);
+        }
+        found
+    }
+
+    fn rotate(&mut self) {
+        self.generation += 1;
+        let expired: Vec<[u8; 16]> =
+            self.circuits.iter().filter(|(_, c)| !self.live(c)).map(|(t, _)| *t).collect();
+        for tag in expired {
+            self.drop_circuit(&tag);
+        }
+    }
+
+    fn register(&mut self, tag: [u8; 16], cookie: [u8; 32]) -> Result<(), HornetError> {
+        if self.circuits.len() >= self.cap {
+            return Err(HornetError::PreauthTableFull);
+        }
+        for &tick in &self.indexed_ticks {
+            for dir in 0..2u8 {
+                self.index.insert((dir, tick, preauth_circuit_id(&cookie, dir, tick)), tag);
+            }
+        }
+        let generation = self.generation;
+        self.circuits.insert(
+            tag,
+            PreauthCircuit { cookie: Zeroizing::new(cookie), generation, strikes: 0, tick: 0, decaps: 0 },
+        );
+        Ok(())
+    }
+
+    /// Index the ids of `tick`, dropping the indexed ticks outside `keep`.
+    fn ensure_indexed(&mut self, tick: u64, keep: impl Fn(u64) -> bool) {
+        if self.indexed_ticks.contains(&tick) {
+            return;
+        }
+        let stale: Vec<u64> = self.indexed_ticks.iter().copied().filter(|&t| !keep(t)).collect();
+        for t in stale {
+            self.indexed_ticks.remove(&t);
+            self.index.retain(|k, _| k.1 != t);
+        }
+        while self.indexed_ticks.len() >= PREAUTH_MAX_INDEXED_TICKS {
+            let Some(oldest) = self.indexed_ticks.pop_first() else { break };
+            self.index.retain(|k, _| k.1 != oldest);
+        }
+        for (tag, c) in &self.circuits {
+            for dir in 0..2u8 {
+                self.index.insert((dir, tick, preauth_circuit_id(&c.cookie, dir, tick)), *tag);
+            }
+        }
+        self.indexed_ticks.insert(tick);
+    }
+
+    /// The circuit and cookie behind the per-tick `id`, if it is live and within its decap budget.
+    fn lookup(&mut self, dir: u8, tick: u64, id: &[u8; PREAUTH_ID_LEN]) -> Option<([u8; 16], [u8; 32], bool)> {
+        let tag = *self.index.get(&(dir, tick, *id))?;
+        let generation = self.generation;
+        let c = self.circuits.get(&tag)?;
+        if c.generation + 1 < generation {
+            self.drop_circuit(&tag);
+            return None;
+        }
+        Some((tag, *c.cookie, c.generation == generation))
+    }
+
+    /// Charge one decapsulation to `tag` in `tick`; `false` once its budget for the tick is spent.
+    fn charge(&mut self, tag: &[u8; 16], tick: u64) -> bool {
+        let Some(c) = self.circuits.get_mut(tag) else { return false };
+        if c.tick != tick {
+            c.tick = tick;
+            c.decaps = 0;
+        }
+        if c.decaps >= PREAUTH_MAX_DECAPS_PER_TICK {
+            return false;
+        }
+        c.decaps += 1;
+        true
+    }
+
+    /// Record a packet that passed `tag`'s pre-screen and failed the KEM or `FS` AEAD.
+    fn strike(&mut self, tag: &[u8; 16]) {
+        let revoke = match self.circuits.get_mut(tag) {
+            Some(c) => {
+                c.strikes = c.strikes.saturating_add(1);
+                c.strikes >= PREAUTH_MAX_STRIKES
+            }
+            None => false,
+        };
+        if revoke {
+            self.drop_circuit(tag);
+        }
+    }
 }
 
 impl Drop for RelayNode {
@@ -465,6 +622,7 @@ impl RelayNode {
             max_epoch_lead: DEFAULT_MAX_EPOCH_LEAD,
             fs_kem_decaps_ops: Arc::new(AtomicU64::new(0)),
             fs_preauth_rejected: Arc::new(AtomicU64::new(0)),
+            preauth: Arc::new(Mutex::new(PreauthTable::new(PREAUTH_TABLE_CAP))),
         }
     }
 
@@ -522,6 +680,7 @@ impl RelayNode {
             max_epoch_lead: DEFAULT_MAX_EPOCH_LEAD,
             fs_kem_decaps_ops: Arc::new(AtomicU64::new(0)),
             fs_preauth_rejected: Arc::new(AtomicU64::new(0)),
+            preauth: Arc::new(Mutex::new(PreauthTable::new(PREAUTH_TABLE_CAP))),
         }
     }
 
@@ -583,6 +742,7 @@ impl RelayNode {
             max_epoch_lead: DEFAULT_MAX_EPOCH_LEAD,
             fs_kem_decaps_ops: Arc::new(AtomicU64::new(0)),
             fs_preauth_rejected: Arc::new(AtomicU64::new(0)),
+            preauth: Arc::new(Mutex::new(PreauthTable::new(PREAUTH_TABLE_CAP))),
         })
     }
 
@@ -636,9 +796,24 @@ impl RelayNode {
         self.max_epoch_lead
     }
 
-    /// Current epoch stateless symmetric pre-screen cookie key derived from `SV_e`.
-    pub fn preauth_cookie_key(&self) -> [u8; 32] {
-        preauth_cookie_key(&self.sv_current, self.id)
+    /// Revoke the pre-screen cookie of `circuit_tag`: its packets are refused before any KEM work.
+    pub fn revoke_circuit(&self, circuit_tag: &[u8; 16]) -> bool {
+        self.preauth.lock().unwrap_or_else(|e| e.into_inner()).drop_circuit(circuit_tag)
+    }
+
+    /// Circuits whose pre-screen cookie this relay currently accepts.
+    pub fn preauth_circuits(&self) -> usize {
+        self.preauth.lock().unwrap_or_else(|e| e.into_inner()).circuits.len()
+    }
+
+    /// Ticks whose circuit ids a packet of `tick` may be looked up under: around the attached
+    /// clock, or (without one) the last [`PREAUTH_MAX_INDEXED_TICKS`] ticks seen.
+    fn preauth_tick_ok(&self, tick: u64) -> bool {
+        if self.tick_clock.is_none() {
+            return true;
+        }
+        let now = self.current_tick();
+        tick + PREAUTH_TICK_WINDOW >= now && tick <= now + PREAUTH_TICK_WINDOW
     }
 
     /// Total `ML-KEM-768` decapsulations executed inside `open_fs_wire` (shared across clones).
@@ -664,6 +839,7 @@ impl RelayNode {
     /// `self.descriptor` at `epoch + 1`, and zeroizes the evicted two-epochs-old secrets.
     pub fn rotate_sv(&mut self) {
         let mut rng = OsRng;
+        self.preauth.lock().unwrap_or_else(|e| e.into_inner()).rotate();
         self.sv_prev = self.sv_current;
         rng.fill_bytes(&mut self.sv_current);
 
@@ -764,40 +940,68 @@ impl RelayNode {
         if wire_fs.len() != FS_WIRE_LEN {
             return Err(HornetError::FsLengthMismatch);
         }
-        let tag_in = &wire_fs[..FS_PREAUTH_TAG_LEN];
+        let mut id = [0u8; PREAUTH_ID_LEN];
+        id.copy_from_slice(&wire_fs[..PREAUTH_ID_LEN]);
+        let mac_in = &wire_fs[PREAUTH_ID_LEN..FS_PREAUTH_TAG_LEN];
         let body = &wire_fs[FS_PREAUTH_TAG_LEN..];
-        let cur_cookie = Zeroizing::new(preauth_cookie_key(&self.sv_current, self.id));
-        let cur_tag = fs_wire_preauth_tag(&cur_cookie, dir, tick_id, cohort_id, iv, body);
-        let (kem_dk, relay_ek) = if tags_equal_ct(&cur_tag, tag_in) {
+        let reject = || {
+            self.fs_preauth_rejected.fetch_add(1, Ordering::Relaxed);
+            HornetError::FsAuthFailed
+        };
+        // Pre-screen: per-tick circuit id -> live circuit -> MAC under its cookie -> decap budget,
+        // all before any KEM work.
+        if !self.preauth_tick_ok(tick_id) {
+            return Err(reject());
+        }
+        let (circuit_tag, current_generation) = {
+            let mut table = self.preauth.lock().unwrap_or_else(|e| e.into_inner());
+            let tick_now = self.current_tick();
+            let clocked = self.tick_clock.is_some();
+            table.ensure_indexed(tick_id, |t| {
+                !clocked || (t + PREAUTH_TICK_WINDOW >= tick_now && t <= tick_now + PREAUTH_TICK_WINDOW)
+            });
+            let Some((circuit_tag, cookie, current)) = table.lookup(dir, tick_id, &id) else {
+                drop(table);
+                return Err(reject());
+            };
+            let cookie = Zeroizing::new(cookie);
+            let want = fs_wire_preauth_tag(&cookie, dir, tick_id, cohort_id, iv, body);
+            if !tags_equal_ct(&want, mac_in) || !table.charge(&circuit_tag, tick_id) {
+                drop(table);
+                return Err(reject());
+            }
+            (circuit_tag, current)
+        };
+        let (kem_dk, relay_ek) = if current_generation {
             (&self.kem_dk_current, &self.onion_pk.mlkem768_ek)
         } else {
-            let prev_cookie = Zeroizing::new(preauth_cookie_key(&self.sv_prev, self.id));
-            let prev_tag = fs_wire_preauth_tag(&prev_cookie, dir, tick_id, cohort_id, iv, body);
-            if tags_equal_ct(&prev_tag, tag_in) {
-                (&self.kem_dk_prev, &self.onion_pk_prev.mlkem768_ek)
-            } else {
-                self.fs_preauth_rejected.fetch_add(1, Ordering::Relaxed);
-                return Err(HornetError::FsAuthFailed);
-            }
+            (&self.kem_dk_prev, &self.onion_pk_prev.mlkem768_ek)
         };
 
-        let ct: &[u8; MLKEM_CT_LEN] = body[..MLKEM_CT_LEN]
-            .try_into()
-            .map_err(|_| HornetError::FsLengthMismatch)?;
-        self.fs_kem_decaps_ops.fetch_add(1, Ordering::Relaxed);
-        let mut shared = kem_dk.decapsulate(ct).map_err(|_| HornetError::FsAuthFailed)?;
-        let key = fs_wire_key(&shared, ct, relay_ek, dir, tick_id, cohort_id, iv);
-        shared.zeroize();
-        let aad = fs_wire_aad(dir, tick_id, cohort_id, iv, ct, relay_ek);
-        let cipher = ChaCha20Poly1305::new((&*key).into());
-        let nonce = [0u8; 12];
-        let mut sealed = Zeroizing::new([0u8; FS_SEALED_LEN]);
-        sealed.copy_from_slice(&body[MLKEM_CT_LEN..MLKEM_CT_LEN + FS_SEALED_LEN]);
-        let tag = Tag::from_slice(&body[MLKEM_CT_LEN + FS_SEALED_LEN..]);
-        cipher
-            .decrypt_in_place_detached((&nonce).into(), &aad, &mut *sealed, tag)
-            .map_err(|_| HornetError::FsAuthFailed)?;
-        self.open_fs(&*sealed, dir)
+        let opened = (|| {
+            let ct: &[u8; MLKEM_CT_LEN] = body[..MLKEM_CT_LEN]
+                .try_into()
+                .map_err(|_| HornetError::FsLengthMismatch)?;
+            self.fs_kem_decaps_ops.fetch_add(1, Ordering::Relaxed);
+            let mut shared = kem_dk.decapsulate(ct).map_err(|_| HornetError::FsAuthFailed)?;
+            let key = fs_wire_key(&shared, ct, relay_ek, dir, tick_id, cohort_id, iv);
+            shared.zeroize();
+            let aad = fs_wire_aad(dir, tick_id, cohort_id, iv, ct, relay_ek);
+            let cipher = ChaCha20Poly1305::new((&*key).into());
+            let nonce = [0u8; 12];
+            let mut sealed = Zeroizing::new([0u8; FS_SEALED_LEN]);
+            sealed.copy_from_slice(&body[MLKEM_CT_LEN..MLKEM_CT_LEN + FS_SEALED_LEN]);
+            let tag = Tag::from_slice(&body[MLKEM_CT_LEN + FS_SEALED_LEN..]);
+            cipher
+                .decrypt_in_place_detached((&nonce).into(), &aad, &mut *sealed, tag)
+                .map_err(|_| HornetError::FsAuthFailed)?;
+            self.open_fs(&*sealed, dir)
+        })();
+        if opened.is_err() {
+            // The sender held this circuit's cookie and still failed: count it against the circuit.
+            self.preauth.lock().unwrap_or_else(|e| e.into_inner()).strike(&circuit_tag);
+        }
+        opened
     }
 
     /// Process 1 hop of the 3-hop post-quantum hybrid `ML-KEM-768 + Decaf448` setup without a pass.
@@ -921,7 +1125,13 @@ impl RelayNode {
         let sealed_fwd = self.seal_fs(&fs_fwd.encode(), 0)?;
         let sealed_bwd = self.seal_fs(&fs_bwd.encode(), 1)?;
 
-        let mut preauth_key = self.preauth_cookie_key();
+        let mut circuit_tag = [0u8; 16];
+        OsRng.fill_bytes(&mut circuit_tag);
+        let mut preauth_key = circuit_cookie(&self.sv_current, self.id, &circuit_tag);
+        self.preauth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register(circuit_tag, preauth_key)?;
         let mut reply_nonce = [0u8; 12];
         OsRng.fill_bytes(&mut reply_nonce);
         let mut reply_pt = Zeroizing::new([0u8; SETUP_REPLY_PT_LEN]);
@@ -980,7 +1190,7 @@ impl RelayNode {
         Ok((next_hop, session))
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn process_forward_scratch_untracked(
         &self,
         pkt: &mut ForwardPacket,
@@ -990,7 +1200,7 @@ impl RelayNode {
     }
 
     #[inline]
-    fn process_forward_scratch_inner(
+    pub(crate) fn process_forward_scratch_inner(
         &self,
         pkt: &mut ForwardPacket,
         tick_seen: Option<&mut TickDedupSet>,
@@ -2727,12 +2937,28 @@ pub(crate) fn derive_tick_slot_token(k_dir: &[u8; 32], dir: u8, tick_id: u64) ->
     out
 }
 
+/// The pre-screen cookie of one circuit at one relay: `BLAKE3_keyed(SV, "FS_PREAUTH_KEY" ||
+/// relay_id || circuit_tag)`. Handed to the client in that circuit's setup reply only.
 #[inline]
-fn preauth_cookie_key(sv: &[u8; 32], relay_id: u32) -> [u8; 32] {
+fn circuit_cookie(sv: &[u8; 32], relay_id: u32, circuit_tag: &[u8; 16]) -> [u8; 32] {
     let mut h = blake3::Hasher::new_keyed(sv);
-    h.update(b"DRGHOR03/FS_PREAUTH_KEY/v1");
+    h.update(b"DRGHOR03/FS_PREAUTH_KEY/v2");
     h.update(&relay_id.to_le_bytes());
+    h.update(circuit_tag);
     *h.finalize().as_bytes()
+}
+
+/// The circuit id leading a pre-screen field in `tick`: fresh every tick, so it links no two
+/// ticks of a circuit for anyone without the cookie.
+#[inline]
+fn preauth_circuit_id(cookie: &[u8; 32], dir: u8, tick_id: u64) -> [u8; PREAUTH_ID_LEN] {
+    let mut h = blake3::Hasher::new_keyed(cookie);
+    h.update(b"DRGHOR03/FS_PREAUTH_ID/v1");
+    h.update(&[dir]);
+    h.update(&tick_id.to_le_bytes());
+    let mut out = [0u8; PREAUTH_ID_LEN];
+    out.copy_from_slice(&h.finalize().as_bytes()[..PREAUTH_ID_LEN]);
+    out
 }
 
 #[inline]
@@ -2743,28 +2969,28 @@ fn fs_wire_preauth_tag(
     cohort_id: u32,
     iv: &[u8; 12],
     wire_body: &[u8],
-) -> [u8; FS_PREAUTH_TAG_LEN] {
+) -> [u8; FS_PREAUTH_TAG_LEN - PREAUTH_ID_LEN] {
     let mut h = blake3::Hasher::new_keyed(cookie_key);
-    h.update(b"DRGHOR03/FS_PREAUTH/v1");
+    h.update(b"DRGHOR03/FS_PREAUTH/v2");
     h.update(&[dir]);
     h.update(&tick_id.to_le_bytes());
     h.update(&cohort_id.to_le_bytes());
     h.update(iv);
     h.update(wire_body);
     let digest = h.finalize();
-    let mut out = [0u8; FS_PREAUTH_TAG_LEN];
-    out.copy_from_slice(&digest.as_bytes()[..FS_PREAUTH_TAG_LEN]);
+    let mut out = [0u8; FS_PREAUTH_TAG_LEN - PREAUTH_ID_LEN];
+    out.copy_from_slice(&digest.as_bytes()[..FS_PREAUTH_TAG_LEN - PREAUTH_ID_LEN]);
     out
 }
 
 #[inline]
-fn tags_equal_ct(a: &[u8; FS_PREAUTH_TAG_LEN], b: &[u8]) -> bool {
-    if b.len() != FS_PREAUTH_TAG_LEN {
+fn tags_equal_ct(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
         return false;
     }
     let mut diff = 0u8;
-    for i in 0..FS_PREAUTH_TAG_LEN {
-        diff |= a[i] ^ b[i];
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
     }
     diff == 0
 }
@@ -2846,7 +3072,7 @@ pub(crate) fn seal_fs_wire(
             .map_err(|_| HornetError::CryptoError)?;
         body[MLKEM_CT_LEN + FS_SEALED_LEN..].copy_from_slice(tag.as_slice());
     }
-    let preauth = fs_wire_preauth_tag(
+    let mac = fs_wire_preauth_tag(
         preauth_key,
         dir,
         tick_id,
@@ -2854,7 +3080,8 @@ pub(crate) fn seal_fs_wire(
         iv,
         &out[FS_PREAUTH_TAG_LEN..],
     );
-    out[..FS_PREAUTH_TAG_LEN].copy_from_slice(&preauth);
+    out[..PREAUTH_ID_LEN].copy_from_slice(&preauth_circuit_id(preauth_key, dir, tick_id));
+    out[PREAUTH_ID_LEN..FS_PREAUTH_TAG_LEN].copy_from_slice(&mac);
     Ok(out)
 }
 
@@ -3995,5 +4222,63 @@ mod tests {
             })
         );
         assert!(ClientCircuit::setup(&clocked, 999, 9, 30, 100).is_ok());
+    }
+
+    #[test]
+    fn preauth_cookie_is_per_circuit_budgeted_per_tick_and_revoked_after_strikes() {
+        let relays = [RelayNode::new(81), RelayNode::new(82), RelayNode::new(83)];
+        let victim = ClientCircuit::setup(&relays, 999, 17, 0, 200).unwrap();
+        let attacker = ClientCircuit::setup(&relays, 999, 17, 0, 200).unwrap();
+        assert_eq!(relays[0].preauth_circuits(), 2);
+        let cookie = attacker.preauth_keys()[0];
+        assert_ne!(cookie, victim.preauth_keys()[0], "one setup never yields another circuit's cookie");
+
+        // Garbage ML-KEM ciphertext behind a valid pre-screen field for the attacker's own circuit.
+        let garbage = |tick: u64, iv: [u8; 12]| {
+            let mut pkt = ForwardPacket { tick_id: tick, cohort_id: 17, iv, ahdr: [0u8; FWD_AHDR_LEN], payload: vec![0u8; 64] };
+            OsRng.fill_bytes(&mut pkt.ahdr[FS_PREAUTH_TAG_LEN..FS_WIRE_LEN]);
+            let mac = fs_wire_preauth_tag(&cookie, 0, tick, 17, &pkt.iv, &pkt.ahdr[FS_PREAUTH_TAG_LEN..FS_WIRE_LEN]);
+            pkt.ahdr[..PREAUTH_ID_LEN].copy_from_slice(&preauth_circuit_id(&cookie, 0, tick));
+            pkt.ahdr[PREAUTH_ID_LEN..FS_PREAUTH_TAG_LEN].copy_from_slice(&mac);
+            pkt
+        };
+        let mut seen = TickDedupSet::with_capacity(16);
+        // The attacker's cookie cannot name the victim's circuit: wrong id, refused before any KEM.
+        let mut forged = garbage(10, [1u8; 12]);
+        forged.ahdr[..PREAUTH_ID_LEN].copy_from_slice(&preauth_circuit_id(&victim.preauth_keys()[0], 0, 10));
+        assert_eq!(relays[0].process_forward_in_place(&mut forged, &mut seen), Err(HornetError::FsAuthFailed));
+        assert_eq!(relays[0].fs_kem_decaps_ops(), 0);
+
+        // Each garbage packet costs one decapsulation and one strike; the fourth revokes the cookie.
+        for i in 0..PREAUTH_MAX_STRIKES {
+            let mut pkt = garbage(10 + u64::from(i), [i + 2; 12]);
+            assert_eq!(relays[0].process_forward_in_place(&mut pkt, &mut seen), Err(HornetError::FsAuthFailed));
+        }
+        assert_eq!(relays[0].fs_kem_decaps_ops(), u64::from(PREAUTH_MAX_STRIKES));
+        assert_eq!(relays[0].preauth_circuits(), 1);
+        let mut after = garbage(20, [9u8; 12]);
+        assert_eq!(relays[0].process_forward_in_place(&mut after, &mut seen), Err(HornetError::FsAuthFailed));
+        assert_eq!(relays[0].fs_kem_decaps_ops(), u64::from(PREAUTH_MAX_STRIKES), "revoked: no more KEM work");
+
+        // The victim's circuit is untouched, and its own budget caps decapsulations per tick.
+        let mut honest = victim.build_forward(30, b"still-served");
+        relays[0].process_forward_in_place(&mut honest, &mut TickDedupSet::with_capacity(16)).unwrap();
+        let before = relays[0].fs_kem_decaps_ops();
+        let mut seen30 = TickDedupSet::with_capacity(16);
+        let mut spent = 1u64;
+        for _ in 0..2 * PREAUTH_MAX_DECAPS_PER_TICK {
+            let mut again = victim.build_forward(30, b"flood");
+            let _ = relays[0].process_forward_in_place(&mut again, &mut seen30);
+            spent += 1;
+        }
+        assert!(spent > u64::from(PREAUTH_MAX_DECAPS_PER_TICK));
+        assert_eq!(
+            relays[0].fs_kem_decaps_ops() - before,
+            u64::from(PREAUTH_MAX_DECAPS_PER_TICK) - 1,
+            "decapsulations per circuit per tick are capped"
+        );
+        // A new tick restores the budget.
+        let mut next = victim.build_forward(31, b"next-tick");
+        relays[0].process_forward_in_place(&mut next, &mut TickDedupSet::with_capacity(16)).unwrap();
     }
 }

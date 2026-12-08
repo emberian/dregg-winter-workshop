@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -100,6 +100,10 @@ pub const DPW_LIMB_FLAG_I16_FUSED: u8 = 1;
 /// `DPW_MSG_STREAM_PACKED_QUERY` header flag bits (byte offset 19), matching
 /// `dark-pouw/stream_reinspire_constants.h`.
 pub const DPW_PACKED_QFLAG_INLINE_QAUTH: u8 = 0x01;
+/// Trailing byte of the `DPW_MSG_REGISTER_TAB_VERIFIER` reply, sent only when non-zero: this
+/// connection does not hold the tab's barrier credit on the worker and claims it by delivering a
+/// tick the worker has not seen (the registration alone is a bearer token).
+pub const DPW_TAB_REG_FLAG_CLAIM_REQUIRED: u8 = 0x01;
 pub const DPW_PACKED_QFLAG_ROW_SLICE: u8 = 0x02;
 
 /// `DPW_MSG_QUERY_PACKED_MULTI` limits and header sizes.
@@ -118,6 +122,8 @@ pub const DPW_STREAM_RECEIPT_COMPACT: u8 = 2;
 
 const DPW_MAX_CTRL_FRAME_BYTES: usize = 64 * 1024;
 const DPW_READ_CHUNK_BYTES: usize = 1024 * 1024;
+const DPW_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DPW_DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_OPERAND_LEAF_ENTRIES: usize = 65_536;
 const STREAM_TAG_OPERAND_LEAF: &[u8] = b"dark-pouw/operand-leaf/v1";
 const STREAM_TAG_OPERAND: &[u8] = b"dark-pouw/operand/v1";
@@ -624,15 +630,19 @@ pub struct DpwTabAttachAck {
     pub worker_tick: u32,
     /// Ticks the session had released that the worker did not hold, re-presented on attach.
     pub resynced_ticks: u32,
+    /// Ticks released ahead of the next answer because the worker asked this connection to show
+    /// the escrow's `PayWord` chain and no re-presented tick did. The fee of the answers that
+    /// follow is counted against them first.
+    pub claim_ticks: u32,
 }
 
 /// The payer of a `DRGTAB01` escrow attached to [`DpwPackedGpuClient`]: owes `fee_per_query` per
 /// packed query and releases the `108 B` `DTIK0001` [`TabTickFrame`]s covering it strictly AFTER
 /// the query passes the Ed448 receipt and pre-decrypt [`PackedDirectStreamSketch`] checks. A
 /// rejected query owes nothing. A session bound to a file records each release there first.
-/// Releases one write of the session file covers by default in the CLI: a little more than one
-/// decode step of a `96`-projection model at one tick per query.
-pub const DEFAULT_TAB_SYNC_LEASE_TICKS: u32 = 128;
+/// Releases one write of the session file covers by default in the CLI. The exact released
+/// position is stored separately, so a hard crash never turns the unused lease into worker revenue.
+pub const DEFAULT_TAB_SYNC_LEASE_TICKS: u32 = crate::channel::MAX_TAB_SYNC_LEASE_TICKS;
 
 pub struct DpwPackedTabPayer {
     session: PqTabPayer,
@@ -674,8 +684,8 @@ impl DpwPackedTabPayer {
         self
     }
 
-    /// Let the session file cover `ticks` releases per write ([`PqTabPayer::with_release_lease`])
-    /// instead of one: a decode step of `96` paid projections then costs one `fsync`, not `96`.
+    /// Let the session file cover up to 16 releases per write ([`PqTabPayer::with_release_lease`])
+    /// instead of one, while recording the exact released position separately from the lease.
     /// [`DpwPackedGpuClient::settle_pending_ticks`] hands the unused part back.
     pub fn with_release_lease(mut self, ticks: u32) -> Self {
         self.session.set_release_lease(ticks);
@@ -995,7 +1005,25 @@ impl DpwPackedGpuClient {
         expected_worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN],
         cfg: DpwPackedGpuConfig,
     ) -> Result<Self, InferenceError> {
-        let stream = TcpStream::connect(addr)?;
+        let mut last_error = None;
+        let mut connected = None;
+        for socket_addr in addr.to_socket_addrs()? {
+            match TcpStream::connect_timeout(&socket_addr, DPW_CONNECT_TIMEOUT) {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+        let stream = connected.ok_or_else(|| {
+            last_error.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "DPW1 worker address resolved to no socket addresses",
+                )
+            })
+        })?;
         Self::from_stream_pinned(stream, expected_worker_pubkey, cfg)
     }
 
@@ -1029,6 +1057,8 @@ impl DpwPackedGpuClient {
         cfg.validate()?;
         Ed448VerifyingKey::from_bytes(expected_worker_pubkey)
             .map_err(|_| client_err("pinned DPW1 worker Ed448 pubkey is non-canonical or small-order"))?;
+        stream.set_read_timeout(Some(DPW_DEFAULT_IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(DPW_DEFAULT_IO_TIMEOUT))?;
 
         let mut hello = DPW_WIRE_VERSION.to_le_bytes().to_vec();
         if cfg.compact_receipts {
@@ -1179,6 +1209,16 @@ impl DpwPackedGpuClient {
         &mut self,
         reg: &DpwTabVerifierRegistration,
     ) -> Result<(u32, u32), InferenceError> {
+        let (max_step_ticks, worker_tick, _claim_required) = self.register_tab_verifier_claim(reg)?;
+        Ok((max_step_ticks, worker_tick))
+    }
+
+    /// [`Self::register_tab_verifier`], also returning whether the worker asks this connection to
+    /// claim the tab's barrier credit with a fresh tick before it serves a barrier here.
+    fn register_tab_verifier_claim(
+        &mut self,
+        reg: &DpwTabVerifierRegistration,
+    ) -> Result<(u32, u32, bool), InferenceError> {
         let payload = reg.to_wire_bytes()?;
         self.write_frame_checked(DPW_MSG_REGISTER_TAB_VERIFIER, &payload)?;
         let (rtype, reply) = self.read_frame_checked(DPW_MAX_CTRL_FRAME_BYTES)?;
@@ -1188,13 +1228,17 @@ impl DpwPackedGpuClient {
                 decode_error_msg(&reply)
             )));
         }
-        if rtype != DPW_MSG_OK || reply.len() != 8 {
+        if rtype != DPW_MSG_OK || (reply.len() != 8 && reply.len() != 9) {
             return Err(client_err("DPW1 malformed REGISTER_TAB_VERIFIER reply"));
         }
         let mut off = 0usize;
         let max_step_ticks = read_u32_le(&reply, &mut off)?;
         let worker_tick = read_u32_le(&reply, &mut off)?;
-        Ok((max_step_ticks, worker_tick))
+        let flags = if reply.len() == 9 { read_u8(&reply, &mut off)? } else { 0 };
+        if flags & !DPW_TAB_REG_FLAG_CLAIM_REQUIRED != 0 {
+            return Err(client_err("DPW1 unknown REGISTER_TAB_VERIFIER reply flags"));
+        }
+        Ok((max_step_ticks, worker_tick, flags & DPW_TAB_REG_FLAG_CLAIM_REQUIRED != 0))
     }
 
     /// Attach the payer of an escrow: register its verifier on the worker, re-present any tick
@@ -1207,7 +1251,7 @@ impl DpwPackedGpuClient {
         max_step_ticks: u32,
     ) -> Result<DpwTabAttachAck, InferenceError> {
         let reg = payer.verifier_registration(max_step_ticks);
-        let (max_step_ticks, worker_tick) = self.register_tab_verifier(&reg)?;
+        let (max_step_ticks, worker_tick, claim_required) = self.register_tab_verifier_claim(&reg)?;
         let catch_up = payer.session.released_frames_after(worker_tick).map_err(|e| {
             client_err(format!(
                 "worker holds tick {worker_tick} of this escrow, the session released {}: {e}",
@@ -1223,11 +1267,40 @@ impl DpwPackedGpuClient {
             payer.last_tick = Some(*frame);
             payer.last_ack = Some(ack);
         }
+        // The worker serves a tab's barriers only to a connection that has shown the escrow's
+        // PayWord chain. A re-presented tick did that; otherwise release the next tick ahead of its
+        // answer. The session owes nothing more for it: the fees accepted next count against it.
+        let mut claim_ticks = 0u32;
+        if claim_required && resynced_ticks == 0 {
+            let unit = payer.session.open_args().unit_price;
+            let mut ahead = unit;
+            let frames = loop {
+                let frames = payer
+                    .session
+                    .prepay(ahead)
+                    .map_err(|e| client_err(format!("tab claim tick failed: {e}")))?;
+                if !frames.is_empty() {
+                    break frames;
+                }
+                ahead = ahead
+                    .checked_add(unit)
+                    .ok_or_else(|| client_err("tab claim tick overflows the escrow"))?;
+            };
+            for frame in &frames {
+                let ack = self.pay_tab_tick(frame)?;
+                claim_ticks += ack.delta_ticks;
+                payer.sent_ticks += ack.delta_ticks;
+                payer.confirmed_ticks += ack.delta_ticks;
+                payer.last_tick = Some(*frame);
+                payer.last_ack = Some(ack);
+            }
+        }
         self.tab_payer = Some(payer);
         Ok(DpwTabAttachAck {
             max_step_ticks,
             worker_tick,
             resynced_ticks,
+            claim_ticks,
         })
     }
 
@@ -3088,6 +3161,7 @@ mod tests {
                     max_step_ticks: DEFAULT_MAX_STEP_TICKS,
                     worker_tick: 0,
                     resynced_ticks: 2,
+                    claim_ticks: 0,
                 }
             );
 
@@ -3430,14 +3504,21 @@ mod tests {
             let mut _relay_handles = None;
             let mut client = if blind_tunnel {
                 let worker_addr = addr.to_string();
-                let ingress = BlindIngressRelay::new(generate_worker_keypair(), BlindRelayPolicy::default());
+                let ingress_keypair = generate_worker_keypair();
+                let ingress_pk = ingress_keypair.public.clone();
                 let egress = BlindEgressRelay::new(
                     generate_worker_keypair(),
                     BlindRelayPolicy::only([worker_addr.clone()]),
-                );
-                let (ingress_pk, egress_pk) = (ingress.public_key().clone(), egress.public_key().clone());
+                )
+                .with_ingress(ingress_pk.clone());
+                let egress_pk = egress.public_key().clone();
                 let egress = egress.spawn(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
-                let ingress = ingress.spawn(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+                let ingress = BlindIngressRelay::new(
+                    ingress_keypair,
+                    BlindRelayPolicy::only([egress.local_addr().to_string()]),
+                )
+                .spawn(TcpListener::bind("127.0.0.1:0").unwrap())
+                .unwrap();
                 let (ingress_addr, egress_addr) =
                     (ingress.local_addr().to_string(), egress.local_addr().to_string());
                 let route = BlindRoute {
@@ -3989,5 +4070,161 @@ mod tests {
             st.response_bytes - r0,
             client.tab_payer().unwrap().confirmed_ticks(),
         );
+    }
+
+    /// Live `llama-dark-pouw-worker`: a tab registration replayed on a second connection buys
+    /// nothing (the worker serves a tab's barriers only to a connection that showed the escrow's
+    /// `PayWord` chain), the payer's own reconnect claims the tab with one tick released ahead and
+    /// is not charged again for it, and a `QAUTH` whose fee is not the charged fee is refused.
+    #[test]
+    #[ignore = "requires DPW_LIVE_WORKER_BIN and DPW_LIVE_2B_GGUF"]
+    fn dpw_packed_gpu_live_cpp_worker_replayed_tab_registration_and_qauth_fee() {
+        use std::fs::File;
+        use std::io::BufReader;
+        use std::process::{Child, Command, Stdio};
+
+        use crate::gguf_import::GgufHeader;
+        use crate::receipt_pq::ReceiptPqKey;
+
+        struct KillChild(Child);
+        impl Drop for KillChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let worker_bin = std::env::var("DPW_LIVE_WORKER_BIN").expect("DPW_LIVE_WORKER_BIN");
+        let gguf_path = std::env::var("DPW_LIVE_2B_GGUF").expect("DPW_LIVE_2B_GGUF");
+        let dir = tempfile::tempdir().unwrap();
+        let port_file = dir.path().join("worker.port");
+        let key_file = dir.path().join("worker.key");
+        let worker_seed = [0x2Eu8; 57];
+        std::fs::write(&key_file, worker_seed).unwrap();
+        let worker_sk = Ed448SigningKey::from_seed(worker_seed);
+        let worker_pk = worker_sk.verifying_key().0;
+        let pin = ReceiptPqKey::from_ed448(&worker_sk).pk_hash();
+
+        let child = Command::new(&worker_bin)
+            .args(["--model", &gguf_path, "--host", "127.0.0.1", "--port", "0", "--port-file"])
+            .arg(&port_file)
+            .arg("--key-file")
+            .arg(&key_file)
+            .args(["--mode", "stream", "--model-id", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn llama-dark-pouw-worker");
+        let _guard = KillChild(child);
+        let mut port = None;
+        for _ in 0..400 {
+            if let Some(p) = std::fs::read_to_string(&port_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0)
+            {
+                port = Some(p);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let addr = format!("127.0.0.1:{}", port.expect("worker port"));
+        let packed_rows = 4usize;
+        let cfg = |qauth_fee: Option<u64>| {
+            let mut c = DpwPackedGpuConfig {
+                packed_rows,
+                expected_mldsa44_pk_hash: Some(pin),
+                ..DpwPackedGpuConfig::default()
+            };
+            c.qauth = qauth_fee.map(|fee_per_query| DpwPackedQAuthConfig {
+                channel: [0xC5; 32],
+                model_id: 1,
+                fee_per_query,
+                client_ed448_sk: Ed448SigningKey::from_seed([0x72; 57]),
+                current_slot: 5_000,
+                max_slot_skew: 64,
+            });
+            c
+        };
+
+        let mut f = BufReader::new(File::open(&gguf_path).unwrap());
+        let header = GgufHeader::read(&mut f).unwrap();
+        let hadamard = header.hadamard.clone().unwrap_or_default();
+        let w = BonsaiPtq1Weight::load(&header, &mut f, "blk.0.ffn_gate.weight", &hadamard).unwrap();
+        let x_of = |salt: usize| -> Vec<f32> {
+            (0..w.k).map(|i| (((i * 13 + salt) % 23) as f32 - 11.0) * 0.0625).collect()
+        };
+        let check = |got: &[f32], x: &[f32]| {
+            let want = w.apply_col_quant_rows(x, 1, ScaleQuantMode::ColMaxNorm7, 10).unwrap();
+            for (g, e) in got.iter().zip(&want) {
+                assert!((g - e).abs() <= 1e-4 * e.abs().max(1.0), "got={g} want={e}");
+            }
+        };
+        let session_path = dir.path().join("tab.session");
+
+        // 1. The payer: first connection to attach the tab, one barrier, paid in full.
+        let mut payer_conn =
+            DpwPackedGpuClient::connect_pinned(&addr, worker_pk, cfg(Some(100))).expect("payer connection");
+        let first = payer_conn
+            .attach_tab_payer(tab_payer_at(&session_path, 100), DEFAULT_MAX_STEP_TICKS)
+            .unwrap();
+        assert_eq!((first.worker_tick, first.resynced_ticks, first.claim_ticks), (0, 0, 0));
+        payer_conn.prepare_weight(&w).unwrap();
+        payer_conn.begin_step(1).unwrap();
+        let x1 = x_of(1);
+        check(&payer_conn.project_rotated(&w, &x1, 1).expect("payer barrier"), &x1);
+        let ack = payer_conn.settle_pending_ticks().unwrap().unwrap();
+        assert_eq!(ack.highest_tick, 1);
+        let reg = payer_conn
+            .tab_payer()
+            .unwrap()
+            .verifier_registration(DEFAULT_MAX_STEP_TICKS);
+        drop(payer_conn);
+
+        // 2. The same registration bytes on another connection: the terms are known, the credit
+        //    is not this connection's, and no barrier is served against the payer's ticks.
+        let mut replay =
+            DpwPackedGpuClient::connect_pinned(&addr, worker_pk, cfg(None)).expect("second connection");
+        let (_, held_tick) = replay.register_tab_verifier(&reg).expect("known terms are accepted");
+        assert_eq!(held_tick, 1);
+        replay.prepare_weight(&w).unwrap();
+        replay.begin_step(1).unwrap();
+        let err = replay.project_rotated(&w, &x_of(2), 1).unwrap_err();
+        assert!(err.to_string().contains("held by another connection"), "{err}");
+        drop(replay);
+
+        // 3. The payer reconnects, settled: one tick released ahead claims the tab, the barrier it
+        //    covers releases no further tick, and the next barrier is owed as usual.
+        let mut back =
+            DpwPackedGpuClient::connect_pinned(&addr, worker_pk, cfg(Some(100))).expect("payer reconnect");
+        let resumed = DpwPackedTabPayer::new(PqTabPayer::resume(&session_path).unwrap(), 100).unwrap();
+        let again = back.attach_tab_payer(resumed, DEFAULT_MAX_STEP_TICKS).unwrap();
+        assert_eq!((again.worker_tick, again.resynced_ticks, again.claim_ticks), (1, 0, 1));
+        back.prepare_weight(&w).unwrap();
+        back.begin_step(1).unwrap();
+        let x3 = x_of(3);
+        check(&back.project_rotated(&w, &x3, 1).expect("barrier after the claim"), &x3);
+        assert_eq!(back.tab_payer().unwrap().pending_ticks(), 0, "the claim tick covers this barrier");
+        assert_eq!(back.tab_payer().unwrap().session().released_ticks(), 2);
+        back.begin_step(1).unwrap();
+        let x4 = x_of(4);
+        check(&back.project_rotated(&w, &x4, 1).expect("next barrier"), &x4);
+        assert_eq!(back.tab_payer().unwrap().pending_ticks(), 1);
+        let ack = back.settle_pending_ticks().unwrap().unwrap();
+        assert_eq!(ack.highest_tick, 3);
+        drop(back);
+
+        // 4. A QAUTH declaring 99 against a charged fee of 100 is refused before any work.
+        let mut odd =
+            DpwPackedGpuClient::connect_pinned(&addr, worker_pk, cfg(Some(99))).expect("odd-fee connection");
+        let resumed = DpwPackedTabPayer::new(PqTabPayer::resume(&session_path).unwrap(), 100).unwrap();
+        let claimed = odd.attach_tab_payer(resumed, DEFAULT_MAX_STEP_TICKS).unwrap();
+        assert_eq!((claimed.worker_tick, claimed.claim_ticks), (3, 1));
+        odd.prepare_weight(&w).unwrap();
+        odd.begin_step(1).unwrap();
+        let err = odd.project_rotated(&w, &x_of(5), 1).unwrap_err();
+        assert!(err.to_string().contains("is not the fee this worker charges"), "{err}");
+        eprintln!("LIVE_CPP_TAB_REPLAY_PASS: replay_refused=true claim_ticks=1 qauth_fee_mismatch_refused=true");
     }
 }

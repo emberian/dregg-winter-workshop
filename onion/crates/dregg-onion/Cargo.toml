@@ -23,4 +23,5 @@ dsig-slab = { workspace = true }
 qsag-cred = { workspace = true, features = ["std"] }
 rand = { workspace = true }
 rand_core = { workspace = true }
+sha2 = { workspace = true }
 zeroize = { workspace = true }

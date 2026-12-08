@@ -11,7 +11,8 @@ use dark_pouw::stream_reinspire::{DirectStreamSketch, StreamParams};
 use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::Ed448SigningKey;
 use dregg_onion::blind_stream::{
-    encode_public_key, BlindEgressRelay, BlindIngressRelay, BlindRelayPolicy, BLIND_PUBLIC_KEY_LEN,
+    decode_public_key, encode_public_key, BlindEgressRelay, BlindIngressRelay, BlindRelayPolicy,
+    BLIND_PUBLIC_KEY_LEN,
 };
 use dregg_onion::hornet::{
     Decaf448Point, Decaf448Scalar, MlKem768DecapsKey, WorkerKeypair, WorkerPublicKey,
@@ -125,8 +126,10 @@ OFF-CHAIN PREPARATION:
 
 NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
   blind-relay          Run a DRGBLND1 tunnel hop (--role ingress|egress --listen HOST:PORT
-                         --key-file FILE [--allow-next HOST:PORT]...). Creates a 120-byte key seed
-                         if FILE does not exist and prints the 2,480-hex hybrid public key.
+                         --key-file FILE --allow-next HOST:PORT... [--allow-ingress PK_HEX]...).
+                         Creates a 120-byte key seed if FILE does not exist and prints the 2,480-hex
+                         hybrid public key. Next hops are refused unless listed; an egress relay
+                         serves only the ingress relays whose public keys it is given.
   serve                  Run GPU worker (--listen HOST:PORT --weights FILE [--matrix K:N:FILE ...] --keypair KP
                          [--derive-operator-keys --ed448-journal FILE | --ed448-key FILE --ed448-journal FILE]
                          [--ed448-epoch N] [--ed448-pq-root HEX] [--ed448-cache-capacity N]
@@ -2042,8 +2045,14 @@ fn cmd_blind_relay(p: &mut ArgParser) -> Result<(), String> {
     let mut listen: Option<String> = None;
     let mut key_file: Option<PathBuf> = None;
     let mut allow_next = Vec::new();
+    let mut allow_ingress = Vec::new();
     while let Some(flag) = p.next() {
         match flag.as_str() {
+            "--allow-ingress" => {
+                let raw: [u8; BLIND_PUBLIC_KEY_LEN] =
+                    parse_hex_fixed(&p.take_val("--allow-ingress")?, "--allow-ingress")?;
+                allow_ingress.push(decode_public_key(&raw).map_err(|e| format!("--allow-ingress: {e}"))?);
+            }
             "--role" => role = Some(p.take_val("--role")?),
             "--listen" => listen = Some(p.take_val("--listen")?),
             "--key-file" => key_file = Some(PathBuf::from(p.take_val("--key-file")?)),
@@ -2060,14 +2069,22 @@ fn cmd_blind_relay(p: &mut ArgParser) -> Result<(), String> {
     let public_key = hex_of(&encode_public_key(&keypair.public));
     let listener = std::net::TcpListener::bind(&listen).map_err(|e| format!("listen {listen}: {e}"))?;
     let bound_addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let policy = if allow_next.is_empty() {
-        BlindRelayPolicy::default()
-    } else {
-        BlindRelayPolicy::only(allow_next)
-    };
+    if allow_next.is_empty() {
+        return Err("missing --allow-next HOST:PORT: a blind relay with no next hop listed refuses every stream".into());
+    }
+    if role == "egress" && allow_ingress.is_empty() {
+        return Err("missing --allow-ingress PK_HEX: an egress relay serves only pinned ingress relays".into());
+    }
+    if role == "ingress" && !allow_ingress.is_empty() {
+        return Err("--allow-ingress applies to --role egress only".into());
+    }
+    let policy = BlindRelayPolicy::only(allow_next);
     let _handle = match role.as_str() {
         "ingress" => BlindIngressRelay::new(keypair, policy).spawn(listener),
-        "egress" => BlindEgressRelay::new(keypair, policy).spawn(listener),
+        "egress" => allow_ingress
+            .into_iter()
+            .fold(BlindEgressRelay::new(keypair, policy), BlindEgressRelay::with_ingress)
+            .spawn(listener),
         _ => unreachable!(),
     }
     .map_err(|e| format!("start blind relay: {e}"))?;
@@ -2204,9 +2221,12 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
         .map_err(|e| format!("worker refused escrow {tab_pk}: {e}"))?;
     let rpc = RpcChainClient::new(&rpc_url).map_err(|e| e.to_string())?;
 
-    let (worker_lp, worker_mask) = worker_client
+    let stream_wire = worker_client
         .stream_params_for_matrix(matrix_idx)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    // Range-checked and self-consistent, but still the worker's word: nothing below decrypts under
+    // it until it equals a record this client derived from weights or loaded from its own cache.
+    let (worker_lp, worker_mask) = stream_wire
         .to_layer_and_mask(allow_insecure)
         .map_err(|e| e.to_string())?;
     let direct_entry = direct_dsketch_entry_name(matrix_idx);
@@ -2271,15 +2291,23 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
 
     {
         let (lp, mask, sketch) = if let Some(bundle) = cached_sketch {
-            (worker_lp, worker_mask, bundle.sketch)
+            // The cache entry's layer record (equal to the worker's, checked on load) carries the
+            // mask digest of the build that wrote the cache; `verify_and_decrypt` holds the
+            // worker's mask to that digest.
+            (bundle.layer, worker_mask, bundle.sketch)
         } else {
             let lw = local_worker
                 .as_ref()
                 .ok_or("provide --dsketch <DRGSKT04> (0 B weights) or --weights <PTQ1> (Tier L)")?;
             let iw = lw.to_int_weight("stream-layer").map_err(|e| e.to_string())?;
-            let sketch = DirectStreamSketch::build(&worker_lp, &iw, &SeedSource::OsEntropy)
+            // Derive the layer record and `A_1, A_2` from the local weight and require the
+            // worker's wire record to equal them exactly.
+            let (lp, mask) = stream_wire
+                .to_layer_and_mask_from_weight(allow_insecure, &STREAM_CRS, u64::from(matrix_idx), &iw)
+                .map_err(|e| e.to_string())?;
+            let sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy)
                 .map_err(|e| format!("{e:?}"))?;
-            (worker_lp, worker_mask, sketch)
+            (lp, mask, sketch)
         };
         // One sketch serves every prompt of this run and retires on its first failed check.
         let sketch = &sketch;
@@ -2293,6 +2321,20 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             let client = StreamReinsPireClient::new(&lp.params, &lp.seed, m_rows)
                 .map_err(|e| e.to_string())?;
             let sid = format!("{}-{seq}", hex_of(&tab_pk.to_bytes()[..8]));
+            let fee = info
+                .fee_per_prompt
+                .saturating_mul(m_rows.max(1) as u64);
+            if fee > max_fee {
+                return Err(format!(
+                    "row-scaled query fee {fee} exceeds --max-fee {max_fee}"
+                ));
+            }
+            // Zero-credit workers require the answer's ticks before staging or execution. The
+            // post-receipt `pay` below accounts for the answer but releases no second payment.
+            let prepaid = payer.prepay(fee).map_err(|e| e.to_string())?;
+            for tick in &prepaid {
+                worker_client.pay_tab_tick_bin(tick).map_err(|e| e.to_string())?;
+            }
 
             // Wavefront ksk pre-staging ahead of query execution!
             let bind = session_signer
@@ -2312,7 +2354,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                     &QueryBinReq {
                         tab: tab_pk.to_bytes(),
                         seq,
-                        fee: info.fee_per_prompt,
+                        fee,
                         min_slot,
                         m_rows: m_rows as u32,
                         session_id: Some(sid),
@@ -2321,7 +2363,8 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                 )
                 .map_err(|e| e.to_string())?;
 
-            // 1. Pre-decrypt check strictly before any secret is read and before any tick is released.
+            // 1. Pre-decrypt check strictly before any secret is read. Prepayment above already
+            // covered the answer; this validation must pass before its sequence is accepted.
             let ticks = match payer.accept_stream(&StreamAnswer {
                 pending: &pending,
                 query: &stream_query,
@@ -2342,7 +2385,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                         })?;
                     }
                     return Err(format!(
-                        "ALERT: direct check REJECTED row={row} seq={seq} (0 sk reads, 0 ticks released, sketch retired); \
+                        "ALERT: direct check REJECTED row={row} seq={seq} (0 sk reads; prepaid answer disputed, sketch retired); \
                          the worker-signed receipt commits to y_root={}",
                         hex_of(&resp.y_root)
                     ));
@@ -2354,7 +2397,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                 .verify_and_decrypt(pending, &lp, &resp, &mask, sketch)
                 .map_err(|e| format!("StreamReinsPIRe reject: {e}"))?;
 
-            // 3. Pay for the verified answer: release the PayWord ticks to the worker.
+            // 3. Deliver any ticks not already covered by prepayment (normally none).
             let mut paid_tick = payer.released_ticks();
             for tick in &ticks {
                 paid_tick = worker_client.pay_tab_tick_bin(tick).map_err(|e| e.to_string())?.highest_tick;

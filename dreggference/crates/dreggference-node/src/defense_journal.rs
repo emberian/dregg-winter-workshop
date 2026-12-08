@@ -1,0 +1,885 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Append-only, crash-persistent storage for [`StreamWorkerDefense`] bundles.
+//!
+//! Every frame is `payload_len: u32 LE || payload || tag: [u8; 32]`. The tag is BLAKE3 over the
+//! journal header, length word, and payload. `open` streams frames instead of loading the whole
+//! journal. Replay retains at most 4,096 keys and 512 MiB of resident defenses in append-order
+//! FIFO, returning the latest value for each retained key oldest-first. Replacing a duplicate key
+//! updates its value without changing its FIFO position. A partial final frame, a bad final tag,
+//! or a malformed final payload is truncated and synced. Corruption in a non-final frame is an
+//! error and never causes earlier valid records to be discarded.
+//!
+//! There is deliberately no on-disk compaction: disk use grows by one frame per append, including
+//! replacement values for an existing key. Reload collapses duplicates and evicts older entries
+//! before returning, so the caller's defense cache does not inherit an unbounded replay allocation.
+//! `y_tree` is derived data and is not serialized. It is rebuilt from canonical Y residues while
+//! decoding, so a reload cannot persist a tree that disagrees with `y_row_major`.
+
+use crate::stream_dispute::StreamWorkerDefense;
+use dark_pouw::stream_reinspire::Q_STREAM;
+use dreggference_wire::col_dispute::dispute58::host::build_y58_tree;
+use dreggference_wire::col_dispute::dispute58::{valid_dispute58_dims, MAX_STREAM_ROWS};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+const JOURNAL_MAGIC: &[u8; 8] = b"DRGDEFJ\0";
+const JOURNAL_VERSION: u16 = 1;
+const HEADER_BYTES: usize = JOURNAL_MAGIC.len() + 2;
+const LENGTH_BYTES: usize = 4;
+const TAG_BYTES: usize = 32;
+const KEY_BYTES: usize = 32 + 8;
+const DEFENSE_HEADER_BYTES: usize = 4 * 4;
+const MIN_PAYLOAD_BYTES: usize = KEY_BYTES + 4;
+const MIN_FRAME_BYTES: usize = LENGTH_BYTES + MIN_PAYLOAD_BYTES + TAG_BYTES;
+const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
+const MAX_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - LENGTH_BYTES - TAG_BYTES;
+const MAX_DEFENSES_PER_RECORD: usize = MAX_STREAM_ROWS;
+const MAX_REPLAY_ENTRIES: usize = 4096;
+const MAX_REPLAY_BYTES: usize = 512 << 20;
+
+struct ReplayEntry {
+    defenses: Vec<StreamWorkerDefense>,
+    bytes: usize,
+}
+
+struct ReplayCache {
+    entries: BTreeMap<([u8; 32], u64), ReplayEntry>,
+    fifo: VecDeque<([u8; 32], u64)>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl ReplayCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            fifo: VecDeque::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn evict_oldest(&mut self) -> Result<(), String> {
+        let oldest = self
+            .fifo
+            .pop_front()
+            .ok_or_else(|| "defense replay FIFO is empty while over budget".to_string())?;
+        let old = self
+            .entries
+            .remove(&oldest)
+            .ok_or_else(|| "defense replay FIFO references a missing key".to_string())?;
+        self.bytes = self
+            .bytes
+            .checked_sub(old.bytes)
+            .ok_or_else(|| "defense replay byte accounting underflow".to_string())?;
+        Ok(())
+    }
+
+    fn insert(
+        &mut self,
+        key: ([u8; 32], u64),
+        defenses: Vec<StreamWorkerDefense>,
+    ) -> Result<(), String> {
+        let bytes = defenses_bytes(&defenses)?;
+        if bytes > self.max_bytes {
+            return Err(format!(
+                "defense bundle reserves {bytes} bytes, above its replay byte budget"
+            ));
+        }
+
+        if let Some(old) = self.entries.get(&key) {
+            self.bytes = self
+                .bytes
+                .checked_sub(old.bytes)
+                .and_then(|remaining| remaining.checked_add(bytes))
+                .ok_or_else(|| "defense replay replacement byte accounting overflow".to_string())?;
+            let entry = self
+                .entries
+                .get_mut(&key)
+                .ok_or_else(|| "defense replay replacement key disappeared".to_string())?;
+            entry.defenses = defenses;
+            entry.bytes = bytes;
+        } else {
+            self.bytes = self
+                .bytes
+                .checked_add(bytes)
+                .ok_or_else(|| "defense replay byte accounting overflow".to_string())?;
+            self.fifo.push_back(key);
+            self.entries.insert(key, ReplayEntry { defenses, bytes });
+        }
+
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            self.evict_oldest()?;
+        }
+        debug_assert!(self.entries.len() <= self.max_entries);
+        debug_assert!(self.bytes <= self.max_bytes);
+        Ok(())
+    }
+
+    fn into_records(mut self) -> Result<Vec<(([u8; 32], u64), Vec<StreamWorkerDefense>)>, String> {
+        let mut records = try_vec_with_capacity(self.entries.len(), "recovered defense records")?;
+        while let Some(key) = self.fifo.pop_front() {
+            let entry = self
+                .entries
+                .remove(&key)
+                .ok_or_else(|| "defense replay output FIFO references a missing key".to_string())?;
+            records.push((key, entry.defenses));
+        }
+        if !self.entries.is_empty() {
+            return Err("defense replay output is missing FIFO entries".into());
+        }
+        Ok(records)
+    }
+}
+
+fn defenses_bytes(defenses: &[StreamWorkerDefense]) -> Result<usize, String> {
+    defenses
+        .iter()
+        .try_fold(0usize, |total, defense| {
+            let mut bytes = total.checked_add(std::mem::size_of::<StreamWorkerDefense>())?;
+            bytes = bytes.checked_add(defense.ksk_rows.capacity().checked_mul(24)?)?;
+            bytes = bytes.checked_add(defense.y_tree.layers.capacity().checked_mul(24)?)?;
+            bytes = bytes.checked_add(defense.query_b.capacity().checked_mul(8)?)?;
+            bytes = bytes.checked_add(defense.y_row_major.capacity().checked_mul(8)?)?;
+            for row in &defense.ksk_rows {
+                bytes = bytes
+                    .checked_add(24)?
+                    .checked_add(row.capacity().checked_mul(8)?)?;
+            }
+            for layer in &defense.y_tree.layers {
+                bytes = bytes
+                    .checked_add(24)?
+                    .checked_add(layer.capacity().checked_mul(32)?)?;
+            }
+            Some(bytes)
+        })
+        .ok_or_else(|| "defense byte geometry overflows".into())
+}
+
+pub(crate) struct DefenseJournal {
+    file: File,
+}
+
+fn journal_header() -> [u8; HEADER_BYTES] {
+    let mut header = [0u8; HEADER_BYTES];
+    header[..JOURNAL_MAGIC.len()].copy_from_slice(JOURNAL_MAGIC);
+    header[JOURNAL_MAGIC.len()..].copy_from_slice(&JOURNAL_VERSION.to_le_bytes());
+    header
+}
+
+fn record_tag(length: &[u8; LENGTH_BYTES], payload: &[u8]) -> [u8; TAG_BYTES] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&journal_header());
+    hasher.update(length);
+    hasher.update(payload);
+    *hasher.finalize().as_bytes()
+}
+
+fn try_vec_with_capacity<T>(capacity: usize, what: &str) -> Result<Vec<T>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity)
+        .map_err(|e| format!("cannot allocate {capacity} {what}: {e}"))?;
+    Ok(out)
+}
+
+fn truncate_tail(file: &mut File, len: u64) -> Result<(), String> {
+    file.set_len(len)
+        .map_err(|e| format!("truncate torn/corrupt defense journal tail to {len}: {e}"))?;
+    file.sync_data()
+        .map_err(|e| format!("sync defense journal tail truncation at {len}: {e}"))?;
+    file.seek(SeekFrom::Start(len))
+        .map_err(|e| format!("seek recovered defense journal tail at {len}: {e}"))?;
+    Ok(())
+}
+
+impl DefenseJournal {
+    /// Open or create `path`, replay every valid complete record, and recover a torn/corrupt tail.
+    /// Duplicate keys collapse to their latest value without moving their original FIFO position.
+    /// Replay itself enforces the production count/byte budgets. No on-disk compaction is performed.
+    pub(crate) fn open(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, Vec<(([u8; 32], u64), Vec<StreamWorkerDefense>)>), String> {
+        Self::open_with_budget(path, MAX_REPLAY_ENTRIES, MAX_REPLAY_BYTES)
+    }
+
+    fn open_with_budget(
+        path: impl AsRef<Path>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<(Self, Vec<(([u8; 32], u64), Vec<StreamWorkerDefense>)>), String> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path.as_ref())
+            .map_err(|e| format!("open defense journal {}: {e}", path.as_ref().display()))?;
+
+        let mut file_len = file
+            .metadata()
+            .map_err(|e| format!("read defense journal metadata: {e}"))?
+            .len();
+        if file_len < HEADER_BYTES as u64 {
+            // A crash while creating the fixed header leaves no recoverable records. Start it over.
+            file.set_len(0)
+                .map_err(|e| format!("reset incomplete defense journal header: {e}"))?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("seek new defense journal: {e}"))?;
+            file.write_all(&journal_header())
+                .map_err(|e| format!("write defense journal header: {e}"))?;
+            file.sync_data()
+                .map_err(|e| format!("sync new defense journal header: {e}"))?;
+            file_len = HEADER_BYTES as u64;
+        } else {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("seek defense journal header: {e}"))?;
+            let mut header = [0u8; HEADER_BYTES];
+            file.read_exact(&mut header)
+                .map_err(|e| format!("read defense journal header: {e}"))?;
+            if header != journal_header() {
+                return Err("defense journal magic/version mismatch".into());
+            }
+        }
+
+        let mut replay = ReplayCache::new(max_entries, max_bytes);
+        let mut offset = HEADER_BYTES as u64;
+        while offset < file_len {
+            let remaining = file_len - offset;
+            if remaining < MIN_FRAME_BYTES as u64 {
+                truncate_tail(&mut file, offset)?;
+                break;
+            }
+
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| format!("seek defense journal record at {offset}: {e}"))?;
+            let mut length = [0u8; LENGTH_BYTES];
+            file.read_exact(&mut length)
+                .map_err(|e| format!("read defense journal record length at {offset}: {e}"))?;
+            let payload_len = u32::from_le_bytes(length) as usize;
+            let declared_frame_len = LENGTH_BYTES as u64 + payload_len as u64 + TAG_BYTES as u64;
+            if !(MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&payload_len) {
+                // An exactly final bad length is tail corruption. Otherwise this is not safely
+                // skippable: in particular, never use it as an allocation size.
+                if remaining == declared_frame_len {
+                    truncate_tail(&mut file, offset)?;
+                    break;
+                }
+                return Err(format!(
+                    "invalid defense journal record length {payload_len} at byte {offset}"
+                ));
+            }
+
+            let frame_len = LENGTH_BYTES + payload_len + TAG_BYTES;
+            if remaining < frame_len as u64 {
+                truncate_tail(&mut file, offset)?;
+                break;
+            }
+            let is_tail = remaining == frame_len as u64;
+            let mut payload = try_vec_with_capacity(payload_len, "record bytes")?;
+            payload.resize(payload_len, 0);
+            file.read_exact(&mut payload)
+                .map_err(|e| format!("read defense journal payload at {offset}: {e}"))?;
+            let mut actual_tag = [0u8; TAG_BYTES];
+            file.read_exact(&mut actual_tag)
+                .map_err(|e| format!("read defense journal tag at {offset}: {e}"))?;
+
+            if actual_tag != record_tag(&length, &payload) {
+                if is_tail {
+                    truncate_tail(&mut file, offset)?;
+                    break;
+                }
+                return Err(format!(
+                    "non-tail defense journal record checksum mismatch at byte {offset}"
+                ));
+            }
+
+            let (key, defenses) = match decode_record(&payload) {
+                Ok(decoded) => decoded,
+                Err(_) if is_tail => {
+                    truncate_tail(&mut file, offset)?;
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "invalid non-tail defense journal record at byte {offset}: {e}"
+                    ));
+                }
+            };
+            replay
+                .insert(key, defenses)
+                .map_err(|e| format!("retain defense journal record at byte {offset}: {e}"))?;
+            offset += frame_len as u64;
+        }
+
+        let records = replay.into_records()?;
+        Ok((Self { file }, records))
+    }
+
+    /// Append and durably sync one complete record. Any write or sync failure triggers a rollback
+    /// to the original file length, followed by another sync attempt before the error is returned.
+    pub(crate) fn append(
+        &mut self,
+        key: ([u8; 32], u64),
+        defenses: &[StreamWorkerDefense],
+    ) -> Result<(), String> {
+        let payload = encode_record(key, defenses)?;
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| "defense journal payload exceeds u32 length encoding".to_string())?;
+        let length = payload_len.to_le_bytes();
+        let tag = record_tag(&length, &payload);
+        let len_before = self
+            .file
+            .metadata()
+            .map_err(|e| format!("read defense journal length before append: {e}"))?
+            .len();
+
+        let append_result = self
+            .file
+            .write_all(&length)
+            .and_then(|_| self.file.write_all(&payload))
+            .and_then(|_| self.file.write_all(&tag))
+            .and_then(|_| self.file.sync_data());
+        if let Err(error) = append_result {
+            let mut message = format!(
+                "defense journal append failed at {len_before}: {error}; rollback set_len({len_before})"
+            );
+            if let Err(e) = self.file.set_len(len_before) {
+                message.push_str(&format!("; rollback truncation failed: {e}"));
+            }
+            if let Err(e) = self.file.sync_data() {
+                message.push_str(&format!("; rollback sync failed: {e}"));
+            }
+            return Err(message);
+        }
+        Ok(())
+    }
+}
+
+fn validate_shape(shape: [u32; 4]) -> Result<(), String> {
+    let [m_rows, dim_k, dim_n, ksk_row_len] = shape;
+    if ksk_row_len == 0 || !valid_dispute58_dims(m_rows, dim_k, dim_n, ksk_row_len) {
+        return Err(format!(
+            "invalid defense shape m_rows={m_rows} dim_k={dim_k} dim_n={dim_n} ksk_row_len={ksk_row_len}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_values(
+    shape: [u32; 4],
+    query_b: &[i64],
+    ksk_rows: &[Vec<u64>],
+    y_row_major: &[u64],
+) -> Result<(), String> {
+    validate_shape(shape)?;
+    let [m_rows, dim_k, dim_n, ksk_row_len] = shape.map(|v| v as usize);
+    let query_len = m_rows
+        .checked_mul(dim_k)
+        .ok_or_else(|| "defense query shape overflow".to_string())?;
+    let y_len = m_rows
+        .checked_mul(dim_n)
+        .ok_or_else(|| "defense Y shape overflow".to_string())?;
+    if query_b.len() != query_len {
+        return Err(format!(
+            "defense query length {} does not equal m_rows*dim_k={query_len}",
+            query_b.len()
+        ));
+    }
+    if ksk_rows.len() != m_rows {
+        return Err(format!(
+            "defense KSK row count {} does not equal m_rows={m_rows}",
+            ksk_rows.len()
+        ));
+    }
+    if ksk_rows.iter().any(|row| row.len() != ksk_row_len) {
+        return Err("defense KSK rows have inconsistent lengths".into());
+    }
+    if y_row_major.len() != y_len {
+        return Err(format!(
+            "defense Y length {} does not equal m_rows*dim_n={y_len}",
+            y_row_major.len()
+        ));
+    }
+
+    let half_q = (Q_STREAM / 2) as i64;
+    if query_b.iter().any(|&v| !(-half_q..=half_q).contains(&v)) {
+        return Err("non-canonical centered query residue".into());
+    }
+    if ksk_rows.iter().flatten().any(|&v| v >= Q_STREAM) {
+        return Err("non-canonical KSK residue".into());
+    }
+    if y_row_major.iter().any(|&v| v >= Q_STREAM) {
+        return Err("non-canonical Y residue".into());
+    }
+    Ok(())
+}
+
+fn defense_shape(defense: &StreamWorkerDefense) -> Result<[u32; 4], String> {
+    let ksk_row_len = defense.ksk_rows.first().map_or(0, Vec::len);
+    let shape = [
+        u32::try_from(defense.m_rows).map_err(|_| "defense m_rows exceeds u32".to_string())?,
+        u32::try_from(defense.dim_k).map_err(|_| "defense dim_k exceeds u32".to_string())?,
+        u32::try_from(defense.dim_n).map_err(|_| "defense dim_n exceeds u32".to_string())?,
+        u32::try_from(ksk_row_len).map_err(|_| "defense KSK row length exceeds u32".to_string())?,
+    ];
+    validate_values(
+        shape,
+        &defense.query_b,
+        &defense.ksk_rows,
+        &defense.y_row_major,
+    )?;
+    Ok(shape)
+}
+
+fn extend_i64s(out: &mut Vec<u8>, values: &[i64]) {
+    for &value in values {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn extend_u64s(out: &mut Vec<u8>, values: &[u64]) {
+    for &value in values {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn encode_record(
+    key: ([u8; 32], u64),
+    defenses: &[StreamWorkerDefense],
+) -> Result<Vec<u8>, String> {
+    if defenses.len() > MAX_DEFENSES_PER_RECORD {
+        return Err(format!(
+            "defense count {} exceeds per-record bound {MAX_DEFENSES_PER_RECORD}",
+            defenses.len()
+        ));
+    }
+
+    let mut shapes = try_vec_with_capacity(defenses.len(), "defense shapes")?;
+    let mut payload_len = MIN_PAYLOAD_BYTES;
+    for defense in defenses {
+        let shape = defense_shape(defense)?;
+        let ksk_values = defense.ksk_rows.iter().try_fold(0usize, |total, row| {
+            total
+                .checked_add(row.len())
+                .ok_or_else(|| "defense KSK encoded length overflow".to_string())
+        })?;
+        let value_count = defense
+            .query_b
+            .len()
+            .checked_add(ksk_values)
+            .and_then(|n| n.checked_add(defense.y_row_major.len()))
+            .ok_or_else(|| "defense encoded value count overflow".to_string())?;
+        let defense_len = value_count
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(DEFENSE_HEADER_BYTES))
+            .ok_or_else(|| "defense encoded byte length overflow".to_string())?;
+        payload_len = payload_len
+            .checked_add(defense_len)
+            .ok_or_else(|| "defense record length overflow".to_string())?;
+        if payload_len > MAX_PAYLOAD_BYTES {
+            return Err(format!(
+                "defense record exceeds 512 MiB frame bound (payload {payload_len} bytes)"
+            ));
+        }
+        shapes.push(shape);
+    }
+
+    let mut out = try_vec_with_capacity(payload_len, "encoded record bytes")?;
+    out.extend_from_slice(&key.0);
+    out.extend_from_slice(&key.1.to_le_bytes());
+    out.extend_from_slice(&(defenses.len() as u32).to_le_bytes());
+    for (defense, shape) in defenses.iter().zip(shapes) {
+        for word in shape {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        extend_i64s(&mut out, &defense.query_b);
+        for row in &defense.ksk_rows {
+            extend_u64s(&mut out, row);
+        }
+        extend_u64s(&mut out, &defense.y_row_major);
+    }
+    debug_assert_eq!(out.len(), payload_len);
+    Ok(out)
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or_else(|| "defense record cursor overflow".to_string())?;
+        if end > self.bytes.len() {
+            return Err("truncated defense record payload".into());
+        }
+        let out = &self.bytes[self.offset..end];
+        self.offset = end;
+        Ok(out)
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let bytes = self.take(4)?;
+        let mut word = [0u8; 4];
+        word.copy_from_slice(bytes);
+        Ok(u32::from_le_bytes(word))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        let bytes = self.take(8)?;
+        let mut word = [0u8; 8];
+        word.copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(word))
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.offset != self.bytes.len() {
+            return Err(format!(
+                "defense record has {} trailing payload bytes",
+                self.bytes.len() - self.offset
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read_u64s(cursor: &mut Cursor<'_>, len: usize) -> Result<Vec<u64>, String> {
+    let byte_len = len
+        .checked_mul(8)
+        .ok_or_else(|| "decoded u64 vector byte length overflow".to_string())?;
+    let bytes = cursor.take(byte_len)?;
+    let mut out = try_vec_with_capacity(len, "decoded u64 values")?;
+    for chunk in bytes.chunks_exact(8) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        out.push(u64::from_le_bytes(word));
+    }
+    Ok(out)
+}
+
+fn read_i64s(cursor: &mut Cursor<'_>, len: usize) -> Result<Vec<i64>, String> {
+    let byte_len = len
+        .checked_mul(8)
+        .ok_or_else(|| "decoded i64 vector byte length overflow".to_string())?;
+    let bytes = cursor.take(byte_len)?;
+    let mut out = try_vec_with_capacity(len, "decoded i64 values")?;
+    for chunk in bytes.chunks_exact(8) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        out.push(i64::from_le_bytes(word));
+    }
+    Ok(out)
+}
+
+fn decode_record(payload: &[u8]) -> Result<(([u8; 32], u64), Vec<StreamWorkerDefense>), String> {
+    let mut cursor = Cursor::new(payload);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(cursor.take(32)?);
+    let sequence = cursor.u64()?;
+    let defense_count = cursor.u32()? as usize;
+    if defense_count > MAX_DEFENSES_PER_RECORD {
+        return Err(format!(
+            "decoded defense count {defense_count} exceeds bound {MAX_DEFENSES_PER_RECORD}"
+        ));
+    }
+    let mut defenses = try_vec_with_capacity(defense_count, "decoded defenses")?;
+    for _ in 0..defense_count {
+        let shape = [cursor.u32()?, cursor.u32()?, cursor.u32()?, cursor.u32()?];
+        validate_shape(shape)?;
+        let [m_rows, dim_k, dim_n, ksk_row_len] = shape.map(|v| v as usize);
+        let query_len = m_rows
+            .checked_mul(dim_k)
+            .ok_or_else(|| "decoded query shape overflow".to_string())?;
+        let y_len = m_rows
+            .checked_mul(dim_n)
+            .ok_or_else(|| "decoded Y shape overflow".to_string())?;
+        let query_b = read_i64s(&mut cursor, query_len)?;
+        let mut ksk_rows = try_vec_with_capacity(m_rows, "decoded KSK rows")?;
+        for _ in 0..m_rows {
+            ksk_rows.push(read_u64s(&mut cursor, ksk_row_len)?);
+        }
+        let y_row_major = read_u64s(&mut cursor, y_len)?;
+        validate_values(shape, &query_b, &ksk_rows, &y_row_major)?;
+        // This is the canonical builder used by dark-pouw's Dispute58 methods. The dark-pouw
+        // module does not re-export it, while dreggference-wire re-exports the same hfhss-wire type.
+        let y_tree = build_y58_tree(&y_row_major)
+            .ok_or_else(|| "cannot rebuild canonical defense Y tree".to_string())?;
+        defenses.push(StreamWorkerDefense {
+            m_rows,
+            dim_k,
+            dim_n,
+            query_b,
+            ksk_rows,
+            y_row_major,
+            y_tree,
+        });
+    }
+    cursor.finish()?;
+    Ok(((key, sequence), defenses))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_key(byte: u8, sequence: u64) -> ([u8; 32], u64) {
+        ([byte; 32], sequence)
+    }
+
+    fn test_defense(seed: u64, m_rows: usize) -> StreamWorkerDefense {
+        let dim_k = 128;
+        let dim_n = 256;
+        let query_b = (0..m_rows * dim_k)
+            .map(|i| ((i as i64 * 31 + seed as i64) % 257) - 128)
+            .collect();
+        let ksk_rows = (0..m_rows)
+            .map(|row| {
+                (0..16)
+                    .map(|col| (seed + (row * 16 + col) as u64 * 17) % Q_STREAM)
+                    .collect()
+            })
+            .collect();
+        let y_row_major: Vec<u64> = (0..m_rows * dim_n)
+            .map(|i| (seed + i as u64 * 29) % Q_STREAM)
+            .collect();
+        let y_tree = build_y58_tree(&y_row_major).unwrap();
+        StreamWorkerDefense {
+            m_rows,
+            dim_k,
+            dim_n,
+            query_b,
+            ksk_rows,
+            y_row_major,
+            y_tree,
+        }
+    }
+
+    fn assert_same_defense(expected: &StreamWorkerDefense, actual: &StreamWorkerDefense) {
+        assert_eq!(actual.m_rows, expected.m_rows);
+        assert_eq!(actual.dim_k, expected.dim_k);
+        assert_eq!(actual.dim_n, expected.dim_n);
+        assert_eq!(actual.query_b, expected.query_b);
+        assert_eq!(actual.ksk_rows, expected.ksk_rows);
+        assert_eq!(actual.y_row_major, expected.y_row_major);
+        assert_eq!(actual.y_tree.root(), expected.y_tree.root());
+        assert_eq!(actual.y_tree.depth, expected.y_tree.depth);
+        let cell = (expected.m_rows - 1, expected.dim_n - 1);
+        assert_eq!(
+            actual.open_y_args(cell.0, cell.1),
+            expected.open_y_args(cell.0, cell.1)
+        );
+    }
+
+    fn flip_byte(path: &Path, offset: u64) {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte).unwrap();
+        byte[0] ^= 1;
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&byte).unwrap();
+        file.sync_data().unwrap();
+    }
+
+    #[test]
+    fn roundtrip_rebuilds_tree_and_preserves_defenses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let key_a = test_key(1, 10);
+        let key_b = test_key(2, 20);
+        let defenses_a = vec![test_defense(3, 2)];
+        let defenses_b = vec![test_defense(5, 1), test_defense(7, 1)];
+
+        let (mut journal, recovered) = DefenseJournal::open(&path).unwrap();
+        assert!(recovered.is_empty());
+        journal.append(key_a, &defenses_a).unwrap();
+        journal.append(key_b, &defenses_b).unwrap();
+        drop(journal);
+
+        let (_journal, recovered) = DefenseJournal::open(&path).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].0, key_a);
+        assert_eq!(recovered[1].0, key_b);
+        assert_same_defense(&defenses_a[0], &recovered[0].1[0]);
+        assert_eq!(recovered[1].1.len(), 2);
+        assert_same_defense(&defenses_b[0], &recovered[1].1[0]);
+        assert_same_defense(&defenses_b[1], &recovered[1].1[1]);
+    }
+
+    #[test]
+    fn reload_keeps_latest_duplicate_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let key_a = test_key(1, 10);
+        let key_b = test_key(2, 20);
+        let old = vec![test_defense(3, 1)];
+        let middle = vec![test_defense(5, 1)];
+        let new = vec![test_defense(9, 2)];
+
+        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
+        journal.append(key_a, &old).unwrap();
+        journal.append(key_b, &middle).unwrap();
+        journal.append(key_a, &new).unwrap();
+        drop(journal);
+
+        let (_journal, recovered) = DefenseJournal::open(&path).unwrap();
+        assert_eq!(recovered.len(), 2);
+        // Replacing key_a changes its value but not its original FIFO position.
+        assert_eq!(recovered[0].0, key_a);
+        assert_eq!(recovered[1].0, key_b);
+        assert_same_defense(&new[0], &recovered[0].1[0]);
+        assert_same_defense(&middle[0], &recovered[1].1[0]);
+    }
+
+    #[test]
+    fn replay_small_budgets_bound_every_insert_and_keep_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
+        for sequence in 0..12u64 {
+            journal
+                .append(test_key(7, sequence), &[test_defense(20 + sequence, 1)])
+                .unwrap();
+        }
+        drop(journal);
+
+        let one_bytes = defenses_bytes(&[test_defense(99, 1)]).unwrap();
+        let byte_budget = one_bytes.checked_mul(2).unwrap();
+        let (journal, byte_records) =
+            DefenseJournal::open_with_budget(&path, 64, byte_budget).unwrap();
+        drop(journal);
+        let resident_bytes = byte_records
+            .iter()
+            .try_fold(0usize, |total, (_, defenses)| {
+                total.checked_add(defenses_bytes(defenses).unwrap())
+            })
+            .unwrap();
+        assert!(resident_bytes <= byte_budget);
+        assert_eq!(byte_records.len(), 2);
+        assert_eq!(byte_records[0].0, test_key(7, 10));
+        assert_eq!(byte_records[1].0, test_key(7, 11));
+
+        let (_journal, count_records) =
+            DefenseJournal::open_with_budget(&path, 3, usize::MAX).unwrap();
+        assert_eq!(count_records.len(), 3);
+        assert_eq!(count_records[0].0, test_key(7, 9));
+        assert_eq!(count_records[1].0, test_key(7, 10));
+        assert_eq!(count_records[2].0, test_key(7, 11));
+    }
+
+    #[test]
+    fn torn_tail_is_truncated_and_journal_remains_appendable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let key_a = test_key(1, 10);
+        let key_b = test_key(2, 20);
+        let key_c = test_key(3, 30);
+
+        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
+        journal.append(key_a, &[test_defense(3, 1)]).unwrap();
+        let valid_len = std::fs::metadata(&path).unwrap().len();
+        journal.append(key_b, &[test_defense(5, 1)]).unwrap();
+        drop(journal);
+
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(valid_len + 13).unwrap();
+        file.sync_data().unwrap();
+        drop(file);
+
+        let (mut journal, recovered) = DefenseJournal::open(&path).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, key_a);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), valid_len);
+        journal.append(key_c, &[test_defense(7, 1)]).unwrap();
+        drop(journal);
+
+        let (_journal, recovered) = DefenseJournal::open(&path).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].0, key_a);
+        assert_eq!(recovered[1].0, key_c);
+    }
+
+    #[test]
+    fn corrupt_tail_is_truncated_but_corrupt_middle_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let tail_path = dir.path().join("tail.journal");
+        let (mut journal, _) = DefenseJournal::open(&tail_path).unwrap();
+        journal
+            .append(test_key(1, 10), &[test_defense(3, 1)])
+            .unwrap();
+        let valid_len = std::fs::metadata(&tail_path).unwrap().len();
+        journal
+            .append(test_key(2, 20), &[test_defense(5, 1)])
+            .unwrap();
+        let full_len = std::fs::metadata(&tail_path).unwrap().len();
+        drop(journal);
+        flip_byte(&tail_path, full_len - 1);
+        let (_journal, recovered) = DefenseJournal::open(&tail_path).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(std::fs::metadata(&tail_path).unwrap().len(), valid_len);
+
+        let middle_path = dir.path().join("middle.journal");
+        let (mut journal, _) = DefenseJournal::open(&middle_path).unwrap();
+        journal
+            .append(test_key(1, 10), &[test_defense(3, 1)])
+            .unwrap();
+        journal
+            .append(test_key(2, 20), &[test_defense(5, 1)])
+            .unwrap();
+        let full_len = std::fs::metadata(&middle_path).unwrap().len();
+        drop(journal);
+        flip_byte(&middle_path, (HEADER_BYTES + LENGTH_BYTES) as u64);
+        let error = match DefenseJournal::open(&middle_path) {
+            Ok(_) => panic!("corrupt middle record was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("non-tail"), "unexpected error: {error}");
+        assert_eq!(std::fs::metadata(&middle_path).unwrap().len(), full_len);
+    }
+
+    #[test]
+    fn hostile_length_is_rejected_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let (_journal, _) = DefenseJournal::open(&path).unwrap();
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        file.write_all(&vec![0u8; MIN_FRAME_BYTES - LENGTH_BYTES])
+            .unwrap();
+        file.sync_data().unwrap();
+        drop(file);
+
+        let error = match DefenseJournal::open(&path) {
+            Ok(_) => panic!("oversized record length was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("record length"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn append_rejects_noncanonical_residue_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
+        let len_before = std::fs::metadata(&path).unwrap().len();
+        let mut bad = test_defense(3, 1);
+        bad.y_row_major[0] = Q_STREAM;
+        let error = journal.append(test_key(1, 10), &[bad]).unwrap_err();
+        assert!(error.contains("canonical Y"), "unexpected error: {error}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len_before);
+    }
+}

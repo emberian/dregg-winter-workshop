@@ -12,6 +12,7 @@ pub mod chain;
 pub mod channel;
 pub mod cli_total;
 mod connections;
+mod defense_journal;
 pub mod dsketch;
 pub mod dpw_packed_gpu;
 pub mod fast_lm_head;

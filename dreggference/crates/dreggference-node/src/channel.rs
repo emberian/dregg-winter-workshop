@@ -157,9 +157,12 @@ struct PqTabSessionFile {
     /// Pool the escrow is funded from, for a pool-funded session.
     #[serde(default)]
     pool_id: Option<String>,
+    /// Exact position at the write; `lease` is a separate upper bound of frames that may have
+    /// left before a hard crash. Neither value is folded into the other on disk.
     released_ticks: u32,
     accepted_fee: u64,
     next_seq: u64,
+    lease: u32,
 }
 
 impl Drop for PqTabSessionFile {
@@ -168,7 +171,10 @@ impl Drop for PqTabSessionFile {
     }
 }
 
-const PQ_TAB_SESSION_VERSION: u32 = 1;
+// Version 1 folded an unused lease into `released_ticks`, so its exact crash position is
+// ambiguous. Refuse it rather than silently re-releasing ticks the worker may never have earned.
+pub const MAX_TAB_SYNC_LEASE_TICKS: u32 = 16;
+const PQ_TAB_SESSION_VERSION: u32 = 2;
 
 /// Write `bytes` to `path` with mode `0600` through a sibling temp file, `fsync`, and `rename`,
 /// then `fsync` the directory, so a reader sees either the old or the new session.
@@ -220,9 +226,10 @@ pub struct PqTabPayer {
     /// Ticks and sequence numbers the session file may record ahead of the last release
     /// ([`Self::with_release_lease`]); `0` writes the file on every release.
     release_lease: u32,
-    /// `(released_ticks, accepted_fee, next_seq)` as the session file holds them. Each is at
-    /// least the session's own value, so no tick leaves that the file does not cover.
+    /// Exact `(released_ticks, accepted_fee, next_seq)` at the last durable write.
     durable: Option<(u32, u64, u64)>,
+    /// Additional ticks the durable write allowed to be released without another write.
+    durable_lease: u32,
 }
 
 impl Drop for PqTabPayer {
@@ -289,6 +296,7 @@ impl PqTabPayer {
             session_path: None,
             release_lease: 0,
             durable: None,
+            durable_lease: 0,
         })
     }
 
@@ -346,6 +354,7 @@ impl PqTabPayer {
             session_path: None,
             release_lease: 0,
             durable: None,
+            durable_lease: 0,
         })
     }
 
@@ -373,26 +382,24 @@ impl PqTabPayer {
     pub fn persist_to(mut self, path: impl Into<PathBuf>) -> Result<Self, PqTabSessionError> {
         let path = path.into();
         let exact = (self.stream.ticks_emitted(), self.accepted_fee, self.next_seq);
-        self.write_session(&path, exact.0, exact.1, exact.2)?;
+        self.write_session(&path, exact.0, exact.1, exact.2, 0)?;
         self.durable = Some(exact);
+        self.durable_lease = 0;
         self.session_path = Some(path);
         Ok(self)
     }
 
-    /// Let the session file run up to `ticks` ticks ahead of the releases, so that one write
-    /// covers the next `ticks` of them instead of one write (temp file, `fsync`, rename) each.
-    /// The file still covers every tick before its frame is returned. The price is paid only by
-    /// a process that dies without [`Self::sync_session`] (or a drop): the session resumes at
-    /// the recorded position, and the at most `ticks` ticks it never released go to the worker
-    /// when the next release steps over them.
+    /// Let one session-file write cover the next `ticks` releases. The file records the exact
+    /// position and the lease separately: after a hard crash, resume starts at the exact position
+    /// and only a worker that proves it already received a tick inside that lease can advance it.
     pub fn with_release_lease(mut self, ticks: u32) -> Self {
-        self.release_lease = ticks;
+        self.release_lease = ticks.min(MAX_TAB_SYNC_LEASE_TICKS);
         self
     }
 
     /// See [`Self::with_release_lease`].
     pub fn set_release_lease(&mut self, ticks: u32) {
-        self.release_lease = ticks;
+        self.release_lease = ticks.min(MAX_TAB_SYNC_LEASE_TICKS);
     }
 
     /// Rewrite the session file, if it is ahead, to exactly what was released. Call it where a
@@ -400,9 +407,10 @@ impl PqTabPayer {
     pub fn sync_session(&mut self) -> Result<(), PqTabSessionError> {
         let exact = (self.stream.ticks_emitted(), self.accepted_fee, self.next_seq);
         if let Some(path) = &self.session_path {
-            if self.durable != Some(exact) {
-                self.write_session(path, exact.0, exact.1, exact.2)?;
+            if self.durable != Some(exact) || self.durable_lease != 0 {
+                self.write_session(path, exact.0, exact.1, exact.2, 0)?;
                 self.durable = Some(exact);
+                self.durable_lease = 0;
             }
         }
         Ok(())
@@ -485,6 +493,14 @@ impl PqTabPayer {
         if session.open != open || session.tab != addr(&file.tab)? {
             return Err(bad("seed and terms do not reproduce the recorded escrow".into()));
         }
+        if file.lease > MAX_TAB_SYNC_LEASE_TICKS
+            || file
+                .released_ticks
+                .checked_add(file.lease)
+                .is_none_or(|covered| covered > open.max_ticks)
+        {
+            return Err(bad("session lease exceeds its bound or the escrow".into()));
+        }
         if file.released_ticks > 0 {
             session
                 .stream
@@ -494,6 +510,8 @@ impl PqTabPayer {
         session.accepted_fee = file.accepted_fee;
         session.next_seq = file.next_seq;
         session.durable = Some((file.released_ticks, file.accepted_fee, file.next_seq));
+        session.durable_lease = file.lease;
+        session.release_lease = file.lease;
         session.session_path = Some(path);
         Ok(session)
     }
@@ -504,6 +522,7 @@ impl PqTabPayer {
         released_ticks: u32,
         accepted_fee: u64,
         next_seq: u64,
+        lease: u32,
     ) -> Result<(), PqTabSessionError> {
         let file = PqTabSessionFile {
             version: PQ_TAB_SESSION_VERSION,
@@ -520,6 +539,7 @@ impl PqTabPayer {
             released_ticks,
             accepted_fee,
             next_seq,
+            lease,
         };
         let err = |reason: String| PqTabSessionError::SessionFile {
             path: path.to_path_buf(),
@@ -606,8 +626,8 @@ impl PqTabPayer {
             || (a.resp.rows, a.resp.n_cols) != (m, n)
             || a.resp.b_star.len() != m * n
             || a.pending.centered().len() != m * k
-            || a.mask.a1.len() != blocks
-            || a.mask.a2.len() != blocks
+            || a.lp.check_ranges().is_err()
+            || !a.mask.is_canonical(a.lp.params.n, blocks)
             || stream_mask_digest(&a.lp.params, &a.lp.seed, a.lp.layer, &a.lp.w_digest, a.mask)
                 != a.lp.mask_digest
         {
@@ -690,18 +710,17 @@ impl PqTabPayer {
         let ticks = target.max(self.stream.ticks_emitted());
         let seq = self.next_seq + 1;
         if let Some(path) = &self.session_path {
-            let covered = self
-                .durable
-                .is_some_and(|(t, f, s)| ticks <= t && owed <= f && seq <= s);
+            let covered = self.durable.is_some_and(|(t, f, s)| {
+                let lease = u64::from(self.durable_lease);
+                ticks <= t.saturating_add(self.durable_lease)
+                    && owed <= f.saturating_add(lease.saturating_mul(self.open.unit_price))
+                    && seq <= s.saturating_add(lease)
+            });
             if !covered {
                 let lease = self.release_lease.min(self.open.max_ticks.saturating_sub(ticks));
-                let record = (
-                    ticks + lease,
-                    owed + u64::from(lease) * self.open.unit_price,
-                    seq + u64::from(lease),
-                );
-                self.write_session(path, record.0, record.1, record.2)?;
-                self.durable = Some(record);
+                self.write_session(path, ticks, owed, seq, lease)?;
+                self.durable = Some((ticks, owed, seq));
+                self.durable_lease = lease;
             }
         }
         if accept {
@@ -739,17 +758,21 @@ impl PqTabPayer {
         .map_err(PqTabSessionError::Stream)
     }
 
-    /// Frames that bring a verifier holding `verifier_tick` up to the ticks this session has
-    /// already released (the session file records a release before the frame leaves, so a worker
-    /// that restarted, or missed the last frame, is behind). Steps of at most
-    /// `MAX_CLAIM_STEP_TICKS`; empty when the verifier is current. A verifier ahead of the session
-    /// means the session file was rolled back, and nothing is released to it.
+    /// Frames that bring a verifier holding `verifier_tick` up to the exact released position.
+    /// A worker ahead of that position is accepted only through the still-durable lease: its
+    /// signed registration is evidence that those frames were delivered before the crash. That
+    /// advances the in-memory position without re-sending frames; any higher claim is rejected.
     pub fn released_frames_after(
-        &self,
+        &mut self,
         verifier_tick: u32,
     ) -> Result<Vec<TabTickFrame>, PqTabSessionError> {
         let released = self.released_ticks();
-        if verifier_tick > released {
+        let durable = self.durable.unwrap_or((released, self.accepted_fee, self.next_seq));
+        let covered = durable
+            .0
+            .checked_add(self.durable_lease)
+            .ok_or(PqTabSessionError::Stream(TabVoucherError::StaleOrReplayTick))?;
+        if verifier_tick > covered {
             return Err(PqTabSessionError::Stream(TabVoucherError::StaleOrReplayTick));
         }
         let mut frames = Vec::new();
@@ -760,6 +783,17 @@ impl PqTabPayer {
                 at += (released - at).min(MAX_CLAIM_STEP_TICKS);
                 frames.push(chain.issue_tick(at).map_err(PqTabSessionError::Stream)?);
             }
+        } else if verifier_tick > released {
+            self.stream
+                .issue_tick(verifier_tick)
+                .map_err(PqTabSessionError::Stream)?;
+            self.accepted_fee = self
+                .accepted_fee
+                .max(u64::from(verifier_tick).saturating_mul(self.open.unit_price));
+            let leased_seq = durable
+                .2
+                .saturating_add(u64::from(verifier_tick.saturating_sub(durable.0)));
+            self.next_seq = self.next_seq.max(leased_seq);
         }
         Ok(frames)
     }
@@ -2067,24 +2101,35 @@ mod tests {
             .with_release_lease(8);
         let unit = s.open_args().unit_price;
 
-        // The first release writes the lease; the next eight ride on it without a write.
+        // The first release writes the exact position plus a lease; the next eight ride on it.
         assert_eq!(s.pay(unit).unwrap().last().unwrap().tick, 1);
         let leased = on_disk(&path);
-        assert_eq!(leased, (9, 9 * unit, 10));
+        assert_eq!(leased, (1, unit, 2));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["lease"].as_u64(), Some(8));
         for tick in 2..=9u32 {
             assert_eq!(s.pay(unit).unwrap().last().unwrap().tick, tick);
             assert_eq!(on_disk(&path), leased, "tick {tick} is inside the lease");
-            assert!(u64::from(s.released_ticks()) <= on_disk(&path).0);
+            assert!(u64::from(s.released_ticks()) <= on_disk(&path).0 + 8);
         }
         // The tenth is outside it: the file moves first.
         assert_eq!(s.pay(unit).unwrap().last().unwrap().tick, 10);
-        assert_eq!(on_disk(&path), (18, 18 * unit, 19));
+        assert_eq!(on_disk(&path), (10, 10 * unit, 11));
 
-        // A process that died here resumes at the leased position, never below a released tick.
+        // A hard crash resumes at tick 10, not at tick 18: unused lease ticks are not gifted.
         let crashed = PqTabPayer::resume(&path).unwrap();
-        assert_eq!(crashed.released_ticks(), 18);
-        assert!(crashed.released_ticks() >= s.released_ticks());
+        assert_eq!(crashed.released_ticks(), 10);
         drop(crashed);
+
+        // If the worker did receive leased ticks before that crash, its registration advances the
+        // exact position through the lease; a claim beyond the lease remains invalid.
+        let reconciled_path = dir.path().join("tab-reconciled.session");
+        std::fs::copy(&path, &reconciled_path).unwrap();
+        let mut reconciled = PqTabPayer::resume(&reconciled_path).unwrap();
+        assert!(reconciled.released_frames_after(18).unwrap().is_empty());
+        assert_eq!(reconciled.released_ticks(), 18);
+        assert!(reconciled.released_frames_after(19).is_err());
+        drop(reconciled);
 
         // A clean stop hands the unused lease back.
         s.sync_session().unwrap();

@@ -751,9 +751,43 @@ impl ModelSketchBundle {
         Ok(8 + 32 + 64 + body.len())
     }
 
-    /// `allow_insecure_test` admits a non-production ring only in a build with fault injection
-    /// compiled in.
-    pub fn load_file(path: &Path, allow_insecure_test: bool) -> Result<Self, InferenceError> {
+    /// The signature check of a `DRGSKT03` file. The signer key travels in the file, so it proves
+    /// nothing by itself: it must equal `pinned_signer`, which the caller holds from elsewhere. A
+    /// zero key means "unsigned" and is accepted only when `allow_unsigned` is set; the one caller
+    /// sets it to `cfg!(test)`.
+    fn check_signer(
+        signer_pk: &[u8; 32],
+        signature: &[u8; 64],
+        body: &[u8],
+        pinned_signer: &[u8; 32],
+        allow_unsigned: bool,
+    ) -> Result<(), InferenceError> {
+        let bad = |msg: &str| InferenceError::InvalidMatrixDims(format!("DRGSKT03: {msg}"));
+        if signer_pk != pinned_signer {
+            return Err(bad("signer is not the pinned key"));
+        }
+        if *signer_pk == [0; 32] {
+            return if allow_unsigned {
+                Ok(())
+            } else {
+                Err(bad("unsigned bundle (zero signer key)"))
+            };
+        }
+        let digest = sha256_parts(&[SKETCH_SIGN_DOMAIN, body]);
+        let vk = VerifyingKey::from_bytes(signer_pk)
+            .map_err(|_| bad("invalid signer Ed25519 pubkey"))?;
+        vk.verify_strict(&digest, &Signature::from_bytes(signature))
+            .map_err(|_| bad("Ed25519 signature verification failed"))
+    }
+
+    /// `pinned_signer` is the Ed25519 key the caller expects to have signed the file (see
+    /// [`Self::check_signer`]). `allow_insecure_test` admits a non-production ring only in a build
+    /// with fault injection compiled in.
+    pub fn load_file(
+        path: &Path,
+        pinned_signer: &[u8; 32],
+        allow_insecure_test: bool,
+    ) -> Result<Self, InferenceError> {
         let allow_insecure_test =
             allow_insecure_test && cfg!(any(test, feature = "fault-injection"));
         let raw = std::fs::read(path)?;
@@ -764,13 +798,7 @@ impl ModelSketchBundle {
         let signer_pk: [u8; 32] = raw[8..40].try_into().unwrap();
         let signature: [u8; 64] = raw[40..104].try_into().unwrap();
         let body = &raw[104..];
-        if signer_pk != [0; 32] {
-            let digest = sha256_parts(&[SKETCH_SIGN_DOMAIN, body]);
-            let vk = VerifyingKey::from_bytes(&signer_pk)
-                .map_err(|_| bad("invalid signer Ed25519 pubkey"))?;
-            vk.verify_strict(&digest, &Signature::from_bytes(&signature))
-                .map_err(|_| bad("Ed25519 signature verification failed"))?;
-        }
+        Self::check_signer(&signer_pk, &signature, body, pinned_signer, cfg!(test))?;
         let mut o = 0usize;
         let model_id = u64::from_le_bytes(body[o..o + 8].try_into().unwrap());
         o += 8;
@@ -1216,15 +1244,54 @@ mod tests {
         .unwrap();
         let spath = dir.path().join("model.sketch");
         assert!(bundle.write_file(&spath).unwrap() > 0);
-        assert!(ModelSketchBundle::load_file(&spath, false).is_err(), "test ring refused as production");
-        let cheat_bundle = ModelSketchBundle::load_file(&spath, true).unwrap();
-        let loaded = ModelSketchBundle::load_file(&spath, true).unwrap();
+        let pinned = sk.verifying_key().to_bytes();
+        assert!(ModelSketchBundle::load_file(&spath, &pinned, false).is_err(), "test ring refused as production");
+        let cheat_bundle = ModelSketchBundle::load_file(&spath, &pinned, true).unwrap();
+        let loaded = ModelSketchBundle::load_file(&spath, &pinned, true).unwrap();
         assert_eq!(loaded.manifest_root, worker_mmap.weight_root().unwrap());
         let mut flipped = std::fs::read(&spath).unwrap();
         *flipped.last_mut().unwrap() ^= 1;
         let bad_path = dir.path().join("bad.sketch");
         std::fs::write(&bad_path, flipped).unwrap();
-        assert!(ModelSketchBundle::load_file(&bad_path, true).is_err(), "signature covers the body");
+        assert!(ModelSketchBundle::load_file(&bad_path, &pinned, true).is_err(), "signature covers the body");
+
+        // R1-F2: the key in the file is not a trust root. A bundle validly signed by another key is
+        // refused against the pinned one, and an unsigned bundle (zero key) is refused wherever
+        // `allow_unsigned` is off, which is every build but this crate's tests.
+        let other_sk = SigningKey::from_bytes(&[0x34; 32]);
+        let resigned = ModelSketchBundle::build(
+            1,
+            SecurityTier::Everyday80,
+            Some(params),
+            &crs,
+            1,
+            &[worker_mmap.clone()],
+            Some(&other_sk),
+        )
+        .unwrap();
+        let resigned_path = dir.path().join("resigned.sketch");
+        resigned.write_file(&resigned_path).unwrap();
+        assert!(ModelSketchBundle::load_file(&resigned_path, &other_sk.verifying_key().to_bytes(), true).is_ok());
+        assert!(ModelSketchBundle::load_file(&resigned_path, &pinned, true).is_err(), "self-asserted signer");
+        let unsigned = ModelSketchBundle::build(
+            1,
+            SecurityTier::Everyday80,
+            Some(params),
+            &crs,
+            1,
+            &[worker_mmap.clone()],
+            None,
+        )
+        .unwrap();
+        let unsigned_path = dir.path().join("unsigned.sketch");
+        unsigned.write_file(&unsigned_path).unwrap();
+        let raw = std::fs::read(&unsigned_path).unwrap();
+        let (zero_pk, zero_sig, body) = ([0u8; 32], [0u8; 64], &raw[104..]);
+        assert_eq!(raw[8..40], zero_pk);
+        assert!(ModelSketchBundle::check_signer(&zero_pk, &zero_sig, body, &zero_pk, false).is_err());
+        assert!(ModelSketchBundle::check_signer(&zero_pk, &zero_sig, body, &pinned, true).is_err());
+        assert!(ModelSketchBundle::check_signer(&zero_pk, &zero_sig, body, &zero_pk, true).is_ok());
+        assert!(ModelSketchBundle::load_file(&unsigned_path, &pinned, true).is_err());
 
         let server = StreamReinsPireServer::setup(&params, &crs, 0, &worker_mmap, 1).unwrap();
         let x = stream_activations(&server.layer.public, 5);

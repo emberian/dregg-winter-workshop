@@ -72,6 +72,10 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
     let seq = payer.next_seq();
     let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
     let sid = format!("w{k}x{n}");
+    let prepaid = payer.prepay(3_000).unwrap();
+    for tick in &prepaid {
+        client.pay_tab_tick_bin(tick).unwrap();
+    }
     let bind = signer.bind(&sid, sc.upload()).unwrap();
     client.stage_ksk_bin(0, &sid, sc.upload(), Some(&bind)).unwrap();
     let x: Vec<i8> = (0..k as usize).map(|i| ((i % (2 * amp as usize + 1)) as i8) - amp).collect();
@@ -90,7 +94,7 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
             },
         )
         .unwrap();
-    // The answer is checked before any secret is read; only then are its ticks released.
+    // The answer is checked before any secret is read; prepayment above is not charged twice.
     let ticks = payer
         .accept_stream(&StreamAnswer {
             pending: &pending,
@@ -112,7 +116,7 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
         let expected: i64 = (0..k as usize).map(|i| i64::from(x[i]) * i64::from(w_int[i * n as usize + col])).sum();
         assert_eq!(clear[col], expected, "K={k} N={n} col {col}");
     }
-    let mut paid = 0;
+    let mut paid = payer.released_ticks();
     for tick in &ticks {
         paid = client.pay_tab_tick_bin(tick).unwrap().highest_tick;
     }

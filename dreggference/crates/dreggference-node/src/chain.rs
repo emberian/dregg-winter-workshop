@@ -217,6 +217,8 @@ pub trait ChainClient {
 // Real Solana JSON-RPC 2.0 Client (Localnet & Devnet; Strictly Blocks Mainnet-Beta)
 // ===============================================================================================
 
+/// Clones share the same `ureq::Agent` and its reusable connection pool.
+#[derive(Clone)]
 pub struct RpcChainClient {
     rpc_url: String,
     agent: ureq::Agent,

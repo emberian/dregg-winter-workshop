@@ -15,14 +15,32 @@ const MAX_ACTIVE_CONNS: usize = 64;
 const MAX_PER_PEER: usize = 16;
 /// Slots relays cannot take, so a direct peer can always reach the worker.
 const DIRECT_RESERVE: usize = 8;
-/// Idle/lifetime guard for persistent `Keep-Alive` and `DRGBIN01` pooled sessions.
-const MAX_CONN_LIFETIME: Duration = Duration::from_secs(600);
+/// Idle guard for persistent `Keep-Alive` and `DRGBIN01` pooled sessions. Activity is stamped
+/// after every complete frame, so a long-lived active session is never cut off mid-request.
+const MAX_CONN_IDLE: Duration = Duration::from_secs(600);
+
+/// Direct peers share one budget across an IPv4 /24 or IPv6 /64, rather than one budget per
+/// address (an IPv6 /64 otherwise gives one attacker an unbounded supply of apparent peers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerGroup {
+    V4(u32),
+    V6(u128),
+}
+
+impl PeerGroup {
+    fn of(peer: IpAddr) -> Self {
+        match peer {
+            IpAddr::V4(ip) => Self::V4(u32::from(ip) & 0xffff_ff00),
+            IpAddr::V6(ip) => Self::V6(u128::from(ip) & (u128::MAX << 64)),
+        }
+    }
+}
 
 struct Pending {
-    peer: IpAddr,
+    peer: PeerGroup,
     relay: bool,
     socket: TcpStream,
-    started: Instant,
+    last_activity: Instant,
     ticket: std::sync::Arc<()>,
 }
 
@@ -36,6 +54,19 @@ pub(crate) struct ConnectionSlots {
 pub(crate) struct Permit {
     slots: &'static ConnectionSlots,
     ticket: std::sync::Arc<()>,
+}
+
+impl Permit {
+    /// Mark a complete frame as activity for idle expiry.
+    pub(crate) fn touch(&self) {
+        let mut pending = self.slots.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = pending
+            .iter_mut()
+            .find(|entry| std::sync::Arc::ptr_eq(&entry.ticket, &self.ticket))
+        {
+            entry.last_activity = Instant::now();
+        }
+    }
 }
 
 impl ConnectionSlots {
@@ -58,9 +89,10 @@ impl ConnectionSlots {
 
     pub fn acquire(&'static self, peer: IpAddr, stream: &TcpStream) -> Option<Permit> {
         let relay = self.is_relay(&peer);
+        let peer = PeerGroup::of(peer);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.retain(|entry| {
-            if entry.started.elapsed() < MAX_CONN_LIFETIME {
+            if entry.last_activity.elapsed() < MAX_CONN_IDLE {
                 return true;
             }
             let _ = entry.socket.shutdown(Shutdown::Both);
@@ -79,7 +111,7 @@ impl ConnectionSlots {
             peer,
             relay,
             socket: stream.try_clone().ok()?,
-            started: Instant::now(),
+            last_activity: Instant::now(),
             ticket: ticket.clone(),
         });
         Some(Permit {
@@ -96,5 +128,28 @@ impl Drop for Permit {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|entry| !std::sync::Arc::ptr_eq(&entry.ticket, &self.ticket));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn direct_peer_groups_cover_whole_subnets() {
+        let a = PeerGroup::of(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        let b = PeerGroup::of(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)));
+        let other = PeerGroup::of(IpAddr::V4(Ipv4Addr::new(192, 0, 3, 1)));
+        assert_eq!(a, b);
+        assert_ne!(a, other);
+
+        let a = PeerGroup::of(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()));
+        let b = PeerGroup::of(IpAddr::V6(
+            "2001:db8::ffff:ffff:ffff:ffff".parse::<Ipv6Addr>().unwrap(),
+        ));
+        let other = PeerGroup::of(IpAddr::V6("2001:db8:0:1::1".parse::<Ipv6Addr>().unwrap()));
+        assert_eq!(a, b);
+        assert_ne!(a, other);
     }
 }

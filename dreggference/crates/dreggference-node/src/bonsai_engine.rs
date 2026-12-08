@@ -6154,6 +6154,8 @@ pub struct TcpDarkPouwStreamWorker {
     pub cfg: BonsaiRunConfig,
     pub worker_info: DpwWorkerInfo,
     expected_manifest_root: Option<[u8; 32]>,
+    addr: String,
+    io_timeout: Option<Duration>,
     conn: Mutex<TcpStreamWorkerConn>,
 }
 
@@ -6219,6 +6221,8 @@ impl TcpDarkPouwStreamWorker {
                 manifest_root,
             },
             expected_manifest_root,
+            addr: addr.to_string(),
+            io_timeout,
             conn: Mutex::new(TcpStreamWorkerConn {
                 stream,
                 broken: false,
@@ -6316,6 +6320,34 @@ impl BonsaiStreamWorker<WorkerEd448Auth> for TcpDarkPouwStreamWorker {
 impl StreamWorker<WorkerEd448Auth> for TcpDarkPouwStreamWorker {
     fn worker_key(&self) -> [u8; ED448_PUBLIC_KEY_LEN] {
         self.worker_info.worker_pubkey
+    }
+
+    fn reconnect(&self) -> Result<(), String> {
+        // Establish and pin the replacement outside the old connection lock. Registered groups
+        // are worker-global, so retain their gid/layer map across the fresh HELLO.
+        let fresh = Self::connect_pinned(
+            &self.addr,
+            self.cfg.clone(),
+            self.worker_info.worker_pubkey,
+            self.expected_manifest_root,
+            self.io_timeout,
+        )
+        .map_err(|e| e.to_string())?;
+        let fresh = Arc::try_unwrap(fresh).map_err(|_| "fresh TCP worker unexpectedly shared".to_string())?;
+        let fresh_conn = fresh
+            .conn
+            .into_inner()
+            .map_err(|_| "fresh TCP worker mutex poisoned".to_string())?;
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let layers = std::mem::take(&mut guard.layers);
+        let last_receipt_seq = guard.last_receipt_seq;
+        *guard = TcpStreamWorkerConn {
+            stream: fresh_conn.stream,
+            broken: false,
+            layers,
+            last_receipt_seq,
+        };
+        Ok(())
     }
 
     fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
@@ -7214,7 +7246,11 @@ impl<W: BonsaiStreamWorker<S> + ?Sized + 'static, S: StreamAuthScheme> BonsaiPro
     fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
         self.cfg.validate()?;
         if self.pool.pending_judgements() > 0 {
-            let _ = self.judge()?;
+            if let Err(e) = self.judge() {
+                // A failed honest recomputation keeps its worker suspended; it must not prevent
+                // later judgements or every subsequent generation step from making progress.
+                eprintln!("[bonsai] judgement remains unresolved: {e}");
+            }
         }
         if self.layers.is_empty() {
             return Ok(());
@@ -9428,6 +9464,7 @@ pub(crate) mod tests {
             fee: 100,
             max_skew: 16,
             deadline: Duration::from_secs(30),
+            suspect_cooldown: Duration::from_secs(30),
             hedge_after: None,
         };
         let mut pool_be = GrieflessBonsaiBackend::new(
@@ -10751,6 +10788,7 @@ pub(crate) mod tests {
             fee: 1_500,
             max_skew: 16,
             deadline: Duration::from_secs(30),
+            suspect_cooldown: Duration::from_secs(30),
             hedge_after: None,
         };
 
@@ -11642,6 +11680,7 @@ pub(crate) mod tests {
             fee: 10,
             max_skew: 16,
             deadline: Duration::from_secs(10),
+            suspect_cooldown: Duration::from_secs(30),
             hedge_after: None,
         };
         let dead_primary: Arc<dyn BonsaiStreamWorker> = Arc::new(FailingRegisterWorker { pk: [0x11; 32] });
@@ -11860,6 +11899,7 @@ pub(crate) mod tests {
                 fee: 50,
                 max_skew: 32,
                 deadline: Duration::from_secs(30),
+                suspect_cooldown: Duration::from_secs(30),
                 hedge_after: None,
             };
             let mut backend = GrieflessBonsaiBackend::new(
