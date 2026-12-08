@@ -95,75 +95,102 @@ inline void cyc(device const ulong * tab, threadgroup ulong * sh, bool inv, uint
 
 struct stream_push { uint a, b, c, d; };
 
+// f_{shift / bc, col} mod q, coefficient t + WG q in fq[q] (stream_aux_col.comp mask_poly).
+inline void mask_poly(device const ulong * tab, threadgroup ulong * sh, device const uint * wp, device const ulong * aspec,
+                      uint ncols, uint kdim, uint mode, uint col, uint shift, uint bc, uint t, thread ulong * fq) {
+    const uint nb = (kdim + bc - 1) / bc;
+    ulong alo[EPC], ahi[EPC];
+    for (uint q = 0; q < EPC; ++q) { alo[q] = 0; ahi[q] = 0; }
+    for (uint b = 0; b < nb; ++b) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = 0; q < EPC; ++q) {
+            const uint idx = t + WG * q;
+            const uint pos = idx == 0 ? 0 : N - idx;
+            int w = 0;
+            if (pos >= shift && pos < shift + bc) {
+                const uint k = b * bc + (pos - shift);
+                if (k < kdim) {
+                    w = (mode & 2u) != 0 ? extract_bits(int(wp[(k >> 1) * ncols + col]), (k & 1u) * 16u, 16u)
+                                         : extract_bits(int(wp[(k >> 2) * ncols + col]), (k & 3u) * 8u, 8u);
+                }
+            }
+            sh[rev(idx)] = mul_tw(tab, to_aux(idx == 0 ? long(w) : -long(w)), 2 * idx);
+        }
+        cyc(tab, sh, false, t);
+        for (uint q = 0; q < EPC; ++q) {
+            const uint j = t + WG * q;
+            const ulong w = sh[j];
+            alo[q] = addp(alo[q], montmul(aspec[(2 * b) * N + j], w));
+            ahi[q] = addp(ahi[q], montmul(aspec[(2 * b + 1) * N + j], w));
+        }
+    }
+    for (uint limb = 0; limb < 2; ++limb) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = 0; q < EPC; ++q) sh[rev(t + WG * q)] = limb == 0 ? alo[q] : ahi[q];
+        cyc(tab, sh, true, t);
+        for (uint q = 0; q < EPC; ++q) {
+            const uint idx = t + WG * q;
+            const ulong c = ulong(cen_aux(mul_tw(tab, sh[idx], 4 * N + 2 * idx)));
+            if (limb == 0) alo[q] = c; else ahi[q] = c;
+        }
+    }
+    const ulong ninv = tab[6 * N + N / 2];
+    for (uint q = 0; q < EPC; ++q) fq[q] = mulq(addq(signed_to_q(long(alo[q])), mulq29(signed_to_q(long(ahi[q])))), ninv);
+}
+
+// See stream_aux_col.comp: op (mode bits 30..31) 0 = direct, 1 = column spectra into F, 2 = rotated out of F.
 kernel void stream_aux_col(constant stream_push & pc [[buffer(0)]], device const ulong * tab [[buffer(1)]], device ulong * S [[buffer(2)]],
-                           device const uint * wp [[buffer(3)]], device const ulong * aspec [[buffer(4)]],
+                           device const uint * wp [[buffer(3)]], device const ulong * aspec [[buffer(4)]], device ulong * F [[buffer(5)]],
                            uint t [[thread_index_in_threadgroup]], uint i [[threadgroup_position_in_grid]]) {
     threadgroup ulong sh[DPW_N];
     const uint jb = pc.a, ncols = pc.b, kdim = pc.c, mode = pc.d;
+    const uint op = mode >> 30;
     const uint raw_bc = (mode >> 2) & 0x3FFFu;
     const uint raw_pr = (mode >> 16) & 0x3FFFu;
     const uint bc = raw_bc == 0u ? N : raw_bc;
     const uint pr = raw_pr == 0u ? 1u : raw_pr;
-    const uint flat_idx = jb * N + i;
-    const uint total_live = pr * ncols;
     ulong fq[EPC];
-    if (flat_idx >= total_live) {
+    if (op == 1u) {
+        const uint col = jb + i;
+        if (col >= ncols) return;
+        mask_poly(tab, sh, wp, aspec, ncols, kdim, mode, col, 0, bc, t, fq);
+        for (uint q = 0; q < EPC; ++q) F[ulong(col) * N + t + WG * q] = fq[q];
+        return;
+    }
+    const uint flat_idx = jb * N + i;
+    if (flat_idx >= pr * ncols) {
         for (uint q = 0; q < EPC; ++q) fq[q] = 0;
     } else {
         const uint row_slot = pr == 1u ? 0u : (flat_idx / ncols);
         const uint col = pr == 1u ? flat_idx : (flat_idx - row_slot * ncols);
         const uint shift = row_slot * bc;
-        const uint nb = (kdim + bc - 1) / bc;
-        ulong alo[EPC], ahi[EPC];
-        for (uint q = 0; q < EPC; ++q) { alo[q] = 0; ahi[q] = 0; }
-        for (uint b = 0; b < nb; ++b) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (op == 2u) {
             for (uint q = 0; q < EPC; ++q) {
-                const uint idx = t + WG * q;
-                const uint pos = idx == 0 ? 0 : N - idx;
-                int w = 0;
-                if (pos >= shift && pos < shift + bc) {
-                    const uint k = b * bc + (pos - shift);
-                    if (k < kdim) {
-                        w = (mode & 2u) != 0 ? extract_bits(int(wp[(k >> 1) * ncols + col]), (k & 1u) * 16u, 16u)
-                                             : extract_bits(int(wp[(k >> 2) * ncols + col]), (k & 3u) * 8u, 8u);
-                    }
+                const uint src = t + WG * q + shift;
+                if (src < N) {
+                    fq[q] = F[ulong(col) * N + src];
+                } else {
+                    const ulong v = F[ulong(col) * N + src - N];
+                    fq[q] = v == 0 ? 0 : QS - v;
                 }
-                sh[rev(idx)] = mul_tw(tab, to_aux(idx == 0 ? long(w) : -long(w)), 2 * idx);
             }
-            cyc(tab, sh, false, t);
-            for (uint q = 0; q < EPC; ++q) {
-                const uint j = t + WG * q;
-                const ulong w = sh[j];
-                alo[q] = addp(alo[q], montmul(aspec[(2 * b) * N + j], w));
-                ahi[q] = addp(ahi[q], montmul(aspec[(2 * b + 1) * N + j], w));
-            }
+        } else {
+            mask_poly(tab, sh, wp, aspec, ncols, kdim, mode, col, shift, bc, t, fq);
         }
-        for (uint limb = 0; limb < 2; ++limb) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint q = 0; q < EPC; ++q) sh[rev(t + WG * q)] = limb == 0 ? alo[q] : ahi[q];
-            cyc(tab, sh, true, t);
-            for (uint q = 0; q < EPC; ++q) {
-                const uint idx = t + WG * q;
-                const ulong c = ulong(cen_aux(mul_tw(tab, sh[idx], 4 * N + 2 * idx)));
-                if (limb == 0) alo[q] = c; else ahi[q] = c;
-            }
+    }
+    for (uint limb = 0; limb < 2; ++limb) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = 0; q < EPC; ++q) {
+            const uint idx = t + WG * q;
+            const long c = fq[q] > (QS >> 1) ? long(fq[q]) - long(QS) : long(fq[q]);
+            const long lo = long(ulong(c + (1L << 28)) & M29) - (1L << 28);
+            sh[rev(idx)] = mul_tw(tab, to_aux(limb == 0 ? lo : (c - lo) >> 29), 2 * idx);
         }
-        const ulong ninv = tab[6 * N + N / 2];
-        for (uint q = 0; q < EPC; ++q) fq[q] = mulq(addq(signed_to_q(long(alo[q])), mulq29(signed_to_q(long(ahi[q])))), ninv);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint q = 0; q < EPC; ++q) {
-        const uint idx = t + WG * q;
-        const long c = fq[q] > (QS >> 1) ? long(fq[q]) - long(QS) : long(fq[q]);
-        const long lo = long(ulong(c + (1L << 28)) & M29) - (1L << 28);
-        const long hi = (c - lo) >> 29;
-        sh[rev(idx)] = mul_tw(tab, to_aux((mode & 1u) != 0 ? hi : lo), 2 * idx);
-    }
-    cyc(tab, sh, false, t);
-    for (uint q = 0; q < EPC; ++q) {
-        const uint j = t + WG * q;
-        S[ulong(j) * N + i] = sh[j];
+        cyc(tab, sh, false, t);
+        for (uint q = 0; q < EPC; ++q) {
+            const uint j = t + WG * q;
+            S[ulong(limb) * N * N + ulong(j) * N + i] = sh[j];
+        }
     }
 }
 
@@ -187,19 +214,22 @@ kernel void stream_aux_out(constant stream_push & pc [[buffer(0)]], device const
     const bool minus = p >= N / 2;
     const uint k = minus ? p - N / 2 : p;
     const uint hk = uint(tab[6 * N + k]);
-    for (uint q = 0; q < EPC; ++q) {
-        const uint s = t + WG * q;
-        const uint r = minus ? N - 1 - s : s;
-        uint e = ((2 * r + 1) * hk) & (2 * N - 1);
-        if (minus) e = (2 * N - e) & (2 * N - 1);
-        sh[rev(s)] = S[ulong(r) * N + ((e - 1) >> 1)];
-    }
-    cyc(tab, sh, true, t);
-    for (uint q = 0; q < EPC; ++q) {
-        const uint idx = t + WG * q;
-        const ulong v = signed_to_q(cen_aux(mul_tw(tab, sh[idx], 4 * N + 2 * idx)));
-        const ulong o = ulong(p) * N + idx;
-        O[o] = pc.a == 0 ? v : addq(O[o], mulq29(v));
+    ulong vlo[EPC];
+    for (uint limb = 0; limb < 2; ++limb) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = 0; q < EPC; ++q) {
+            const uint s = t + WG * q;
+            const uint r = minus ? N - 1 - s : s;
+            uint e = ((2 * r + 1) * hk) & (2 * N - 1);
+            if (minus) e = (2 * N - e) & (2 * N - 1);
+            sh[rev(s)] = S[ulong(limb) * N * N + ulong(r) * N + ((e - 1) >> 1)];
+        }
+        cyc(tab, sh, true, t);
+        for (uint q = 0; q < EPC; ++q) {
+            const uint idx = t + WG * q;
+            const ulong v = signed_to_q(cen_aux(mul_tw(tab, sh[idx], 4 * N + 2 * idx)));
+            if (limb == 0) vlo[q] = v; else O[ulong(p) * N + idx] = addq(vlo[q], mulq29(v));
+        }
     }
 }
 

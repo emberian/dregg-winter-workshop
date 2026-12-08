@@ -28,7 +28,9 @@ constexpr uint8_t LEAF = 0x10, NODE = 0x11, NOISE = 0x12, TICKET = 0x13, FREIVAL
 // 7 byte primes; plane t uses PRIMES[t]
 constexpr uint32_t PRIMES[9] = {251, 241, 239, 233, 229, 227, 223, 211, 199};
 
+// Keccak-p[1600, 12] (TurboSHAKE) and the full 24-round Keccak-f[1600] (FIPS 202 SHAKE256, legacy Keccak-256).
 void keccak_p12(uint64_t st[25]);
+void keccak_f1600(uint64_t st[25]);
 
 // Fast shift-add reductions of a 128-bit value mod P61_PRIME and mod M61 (no division).
 uint64_t reduce_p61_u128(unsigned __int128 x);

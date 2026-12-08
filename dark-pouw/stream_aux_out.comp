@@ -1,6 +1,6 @@
-// One workgroup per Horner step plane p < N: p < N/2 is W+_p, p >= N/2 is W-_(p - N/2). Gathers the slot values from
-// the DFT rows of stream_aux_dft.comp, runs the inverse NTT and accumulates the limb into the output mod q (limb 0
-// writes, limb 1 adds 2^29 times).
+// One workgroup per Horner step plane p < N: p < N/2 is W+_p, p >= N/2 is W-_(p - N/2). For each limb L (DFT rows at
+// S[L N^2 ..] from stream_aux_dft.comp) gathers the slot values and runs the inverse NTT; writes limb 0 + 2^29 limb 1
+// mod q.
 //   W+_k[s] = D_s[(e - 1) / 2],  e = (2 s + 1) 5^-k mod 2N
 //   W-_k[s] = D_r[(e' - 1) / 2], r = N - 1 - s, e' = -(2 r + 1) 5^-k mod 2N
 #version 450
@@ -9,9 +9,9 @@
 
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 1) readonly buffer SB { uint64_t S[]; };
-layout(set = 0, binding = 2) buffer OB { uint64_t O[]; };
+layout(set = 0, binding = 2) writeonly buffer OB { uint64_t O[]; };
 layout(push_constant) uniform Push {
-    uint limb;
+    uint a;
     uint b;
     uint c;
     uint d;
@@ -23,24 +23,28 @@ void main() {
     bool minus = p >= N / 2u;
     uint k = minus ? p - N / 2u : p;
     uint hk = uint(tab[TW_HK + k]);
-    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-        uint s = t + WG * q;
-        uint r = minus ? N - 1u - s : s;
-        uint e = ((2u * r + 1u) * hk) & (2u * N - 1u);
-        if (minus) {
-            e = (2u * N - e) & (2u * N - 1u);
+    uint64_t vlo[EPC];
+    for (uint limb = 0u; limb < 2u; ++limb) {
+        memoryBarrierShared();
+        barrier();
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint s = t + WG * q;
+            uint r = minus ? N - 1u - s : s;
+            uint e = ((2u * r + 1u) * hk) & (2u * N - 1u);
+            if (minus) {
+                e = (2u * N - e) & (2u * N - 1u);
+            }
+            sh[rev(s)] = S[limb * N * N + r * N + ((e - 1u) >> 1)];
         }
-        sh[rev(s)] = S[r * N + ((e - 1u) >> 1)];
-    }
-    cyc(true, t);
-    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-        uint idx = t + WG * q;
-        uint64_t v = signed_to_q(cen_aux(mul_tw(sh[idx], TW_POST + 2u * idx)));
-        uint o = p * N + idx;
-        if (pc.limb == 0u) {
-            O[o] = v;
-        } else {
-            O[o] = addq(O[o], mulq29(v));
+        cyc(true, t);
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint idx = t + WG * q;
+            uint64_t v = signed_to_q(cen_aux(mul_tw(sh[idx], TW_POST + 2u * idx)));
+            if (limb == 0u) {
+                vlo[q] = v;
+            } else {
+                O[p * N + idx] = addq(vlo[q], mulq29(v));
+            }
         }
     }
 }

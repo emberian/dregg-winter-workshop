@@ -29,6 +29,7 @@ constexpr int STREAM_Q_BITS = STREAM_Q_BITS_CONST;
 constexpr uint64_t STREAM_Q_FOLD = STREAM_Q_FOLD_CONST;    // 2^58 - STREAM_Q = 9 * 2^28 - 1
 constexpr int STREAM_ETA = STREAM_CBD_ETA_CONST;                 // Everyday80 CBD(512), variance 256 (sigma = 16)
 constexpr int STREAM_ETA_STD128 = STREAM_CBD_ETA_STD128_CONST;   // Standard128 (n=4096) CBD(256), variance 128
+constexpr int STREAM_SECRET_ETA = STREAM_SECRET_CBD_ETA_CONST;   // session secret CBD(8), variance 4 (|s| <= 8)
 constexpr double STREAM_FAIL_LOG2_MAX = STREAM_FAIL_LOG2_MAX_CONST;
 constexpr int STREAM_SKETCH_TAU = STREAM_SKETCH_TAU_CONST;
 constexpr uint64_t STREAM_SAMPLE_CAP = 1ull << 24;         // LWE samples of one secret
@@ -162,6 +163,7 @@ struct stream_pack_job {
 };
 struct stream_pack_stats {
     double engine_ms = 0, wall_ms = 0;
+    double chain_ms = 0; // CPU chain phases (stream_pack_packed): slot transform of the inputs, chains, packing
     size_t engine_blocks = 0, blocks = 0;
 };
 // With an engine that supports the ring degree the chain inputs come from the device while the chains of the previous
@@ -227,11 +229,14 @@ struct ptq1_quantized_weight {
 };
 bool ptq1_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t scale_mode, uint8_t scale_bits,
                            ptq1_quantized_weight & out, std::string & err);
+// Per-column GGUF Q4_0 quantization matching dreggference-node::gguf_import::quantize_q4_0_columns bit-for-bit.
+bool q4_0_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t scale_mode, uint8_t scale_bits,
+                           ptq1_quantized_weight & out, std::string & err);
 
 // ---------------------------------------------------------------- Post-Quantum Tab / PayWord ("DTIK0001")
 
 // Canonical 108 B post-quantum PayWord tick frame ("DTIK0001" || tab_id || allowance_id || tick_le4 || preimage).
-// Bit-for-bit identical to dreggference-wire::tab_voucher::TabTickFrame.
+// Bit-for-bit identical to the Rust `dregg_tab::TabTickFrame`.
 struct tab_tick_frame {
     digest tab_id{};
     digest allowance_id{};
@@ -242,7 +247,8 @@ struct tab_tick_frame {
     std::array<uint8_t, TAB_TICK_WIRE_BYTES_CONST> to_wire_bytes() const;
 };
 
-// Evaluates H^{steps}(start) where H(x) = TurboSHAKE256("DTABPW01" || tab_id || chain_id || x)[0..32] (domain 0x1F).
+// Evaluates H^{steps}(start) where H(x) = Keccak256("DTABPW01" || tab_id || chain_id || x): one 24-round
+// Keccak-f[1600] block with the legacy 0x01 .. 0x80 pad, the hash Solana exposes as `sol_keccak256`.
 digest tab_payword_iterate(const digest & tab_id, const digest & chain_id, const digest & start, uint32_t steps);
 
 // Streaming O(delta) PayWord tick verifier capped strictly at max_step_ticks <= 4096 before any hashing.

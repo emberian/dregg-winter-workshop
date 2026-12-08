@@ -647,11 +647,44 @@ struct slot_ctx {
         }
     }
 
+    // accum_and_scatter for a chain whose digit spectra are not kept: they are contracted with one session key at once,
+    // acc[r] += sum_l dig[l n + s] key[so ell + l] with 2r + 1 = (2s + 1) 5^-k (h = 5^-k mod 2n) and so = s on the +
+    // chain, n - 1 - s on the - chain (the pack_rows sum, one step and one chain of it).
+    template <int ELL>
+    static inline void accum_and_pack_t(const uint64_t * dig, const shoup * a, const uint64_t * wk, uint64_t * c1, const uint64_t * key,
+                                        int h, bool minus, u128 * acc, int n, int ell_rt, int s0, int s1) {
+        const int ell = ELL ? ELL : ell_rt, mask = 2 * n - 1;
+        for (int s = s0; s < s1; ++s) {
+            uint64_t c = wk[s];
+            u128 x = 0;
+            const uint64_t * kv = key + (size_t) (minus ? n - 1 - s : s) * ell;
+            for (int l = 0; l < ell; ++l) {
+                const uint64_t dv = dig[(size_t) l * n + s];
+                c = red_2q(c + mul_shoup_lazy(dv, a[(size_t) l * n + s]));
+                x += (u128) dv * kv[l];
+            }
+            c1[s] = red_q(c);
+            acc[(((2 * s + 1) * h) & mask) >> 1] += x;
+        }
+    }
+    static inline void accum_and_pack(const uint64_t * dig, const shoup * a, const uint64_t * wk, uint64_t * c1, const uint64_t * key,
+                                      int h, bool minus, u128 * acc, int n, int ell, int s0, int s1) {
+        if (ell == 8) {
+            accum_and_pack_t<8>(dig, a, wk, c1, key, h, minus, acc, n, ell, s0, s1);
+        } else {
+            accum_and_pack_t<0>(dig, a, wk, c1, key, h, minus, acc, n, ell, s0, s1);
+        }
+    }
+
     // One public Horner chain, k = m - 1 .. 0: c1 <- INTT(sum_l a_l^ . NTT(D_l(tau_5(c1))) + W_k^). Writes the final c1
     // and every step's digit spectra d[(k n + s) ell + l]. Every phase (digit cut, forward NTTs, fused 8x8 tiled c1
     // accum + d scatter + bit-reversal, AND Gentleman-Sande inverse NTT) scales across all `team` workers, and step
     // k = m - 1 skips the zero digit NTTs.
-    void chain(int ch, const uint64_t * w_hat, uint64_t * c1_out, uint64_t * d, int team) const {
+    // With d null the digit spectra are not kept but contracted at once with the one session key `key` (key_slots
+    // layout, [s ell + l]): packed[r] (n words, mod q) receives this chain's part of the slot sum of pack_rows, so
+    // pack_rows(d+, d-) over that key is ntt->inv(packed+ + packed-), with no m n ell words of d in memory.
+    void chain(int ch, const uint64_t * w_hat, uint64_t * c1_out, uint64_t * d, int team, const uint64_t * key = nullptr,
+               uint64_t * packed = nullptr) const {
         const int ell = p.ell;
         const shoup * a = ksk_hat[ch].data();
         const int64_t half = 1ll << (p.z_bits - 1), dmask = (1ll << p.z_bits) - 1;
@@ -659,11 +692,18 @@ struct slot_ctx {
         while (team > 1 && ((team & (team - 1)) != 0 || (n >> 1) < team)) team >>= 1;
         std::unique_ptr<uint64_t[]> c1(new uint64_t[(size_t) n]);
         std::unique_ptr<uint64_t[]> dig(new uint64_t[(size_t) ell * n]);
+        // Fused packing: ell products below 2^116 per step and slot, so 2^11 / ell steps keep a u128 exact on top of a
+        // reduced (< 2^58) value.
+        const bool fused = d == nullptr;
+        GGML_ASSERT(!fused || (key && packed));
+        std::unique_ptr<u128[]> acc(fused ? new u128[(size_t) n]() : nullptr);
+        const int fold_every = std::max(1, 2048 / ell);
+        const bool minus = ch == 1;
 
         if (team == 1) {
             memcpy(c1.get(), w_hat + (size_t) (m - 1) * n, (size_t) n * sizeof(uint64_t));
             ntt->inv(c1.get());
-            memset(d + (size_t) (m - 1) * n * ell, 0, (size_t) n * ell * sizeof(uint64_t));
+            if (!fused) memset(d + (size_t) (m - 1) * n * ell, 0, (size_t) n * ell * sizeof(uint64_t));
             for (int k = m - 2; k >= 0; --k) {
                 for (int i = 0; i < n; ++i) {
                     const uint32_t src = tau5_src[i];
@@ -677,10 +717,20 @@ struct slot_ctx {
                     dig[(size_t) (ell - 1) * n + i] = res_small(v);
                 }
                 for (int l = 0; l < ell; ++l) ntt->fwd(dig.get() + (size_t) l * n);
-                accum_and_scatter(dig.get(), a, w_hat + (size_t) k * n, c1.get(), d + (size_t) k * n * ell, n, ell, 0, n);
+                if (fused) {
+                    accum_and_pack(dig.get(), a, w_hat + (size_t) k * n, c1.get(), key, hk[k], minus, acc.get(), n, ell, 0, n);
+                    if ((m - 1 - k) % fold_every == 0) {
+                        for (int r = 0; r < n; ++r) acc[r] = mod_q(acc[r]);
+                    }
+                } else {
+                    accum_and_scatter(dig.get(), a, w_hat + (size_t) k * n, c1.get(), d + (size_t) k * n * ell, n, ell, 0, n);
+                }
                 ntt->inv(c1.get());
             }
             memcpy(c1_out, c1.get(), (size_t) n * sizeof(uint64_t));
+            if (fused) {
+                for (int r = 0; r < n; ++r) packed[r] = mod_q(acc[r]);
+            }
             return;
         }
 
@@ -692,7 +742,7 @@ struct slot_ctx {
                 memcpy(c1.get(), w_hat + (size_t) (m - 1) * n, (size_t) n * sizeof(uint64_t));
                 ntt->inv(c1.get());
             }
-            memset(d + ((size_t) (m - 1) * n + i0) * ell, 0, (size_t) (i1 - i0) * ell * sizeof(uint64_t));
+            if (!fused) memset(d + ((size_t) (m - 1) * n + i0) * ell, 0, (size_t) (i1 - i0) * ell * sizeof(uint64_t));
             bar.wait();
 
             for (int k = m - 2; k >= 0; --k) {
@@ -726,9 +776,17 @@ struct slot_ctx {
                 // Phase 2: parallel forward NTTs.
                 for (int l = wid; l < ell; l += team) ntt->fwd(dig.get() + (size_t) l * n);
                 bar.wait();
-                // Phase 3: parallel fused 8x8 tiled c1 accum (contiguous, zero false sharing!) + d scatter.
-                accum_and_scatter(dig.get(), a, w_hat + (size_t) k * n, c1.get(), d + (size_t) k * n * ell, n, ell, i0, i1);
+                // Phase 3: parallel fused 8x8 tiled c1 accum (contiguous, zero false sharing!) + d scatter, or the key
+                // contraction (the slots s of one worker land on distinct r within a step).
+                if (fused) {
+                    accum_and_pack(dig.get(), a, w_hat + (size_t) k * n, c1.get(), key, hk[k], minus, acc.get(), n, ell, i0, i1);
+                } else {
+                    accum_and_scatter(dig.get(), a, w_hat + (size_t) k * n, c1.get(), d + (size_t) k * n * ell, n, ell, i0, i1);
+                }
                 bar.wait();
+                if (fused && (m - 1 - k) % fold_every == 0) {
+                    for (int r = i0; r < i1; ++r) acc[r] = mod_q(acc[r]);
+                }
                 // Phase 4: bit-reverse on worker 0 (L1-local, zero false sharing) then parallel inverse NTT.
                 if (wid == 0) ntt->bit_reverse(c1.get());
                 bar.wait();
@@ -742,6 +800,9 @@ struct slot_ctx {
         work(0);
         for (auto & t : helpers) t.join();
         memcpy(c1_out, c1.get(), (size_t) n * sizeof(uint64_t));
+        if (fused) {
+            for (int r = 0; r < n; ++r) packed[r] = mod_q(acc[r]);
+        }
     }
 
     // c0+ + c0- of one block for rows [t0, t1), as coefficients (rows x n). The digit spectra are streamed in storage
@@ -1651,7 +1712,8 @@ void stream_pack_packed(const stream_params & p, const digest & seed, const uint
     const std::vector<const uint64_t *> keys = {ksk};
     const auto ks = c.key_slots(keys);
 
-    const size_t per_block = (size_t) (p.ell + 2) * n * n * 8;
+    // Resident per block: its chain inputs (n^2 words) and the next batch's from the device; no digit spectra are kept.
+    const size_t per_block = (size_t) 2 * n * n * 8;
     const size_t batch = std::max<size_t>(1, std::min<size_t>(ENGINE_RESIDENT_BYTES / per_block, ((size_t) n_threads() + 1) / 2));
     using inputs = std::array<std::vector<uint64_t>, 2>;
     std::function<std::vector<inputs>(size_t)> produce;
@@ -1704,14 +1766,15 @@ void stream_pack_packed(const stream_params & p, const digest & seed, const uint
         advise_hugepages(scratch_v.get(), v_words * sizeof(uint64_t));
     }
 
-    std::vector<uint64_t> part((size_t) n);
     for (size_t u0 = 0; u0 < units.size(); u0 += batch) {
         const size_t cnt = std::min(batch, units.size() - u0);
         std::vector<inputs> in_dev;
         std::vector<std::array<std::unique_ptr<uint64_t[]>, 2>> in_cpu;
+        double c0 = 0;
         if (all_device_ok) {
             in_dev = next.get();
             if (u0 + batch < units.size()) next = std::async(std::launch::async, produce, u0 + batch);
+            c0 = now_ms();
             parallel_for((int64_t) (cnt * 2 * m), [&](int64_t i) {
                 const size_t b = (size_t) i / (2 * m), ch = ((size_t) i / m) % 2, k = (size_t) i % m;
                 c.ntt->fwd(in_dev[b][ch].data() + k * n);
@@ -1729,32 +1792,32 @@ void stream_pack_packed(const stream_params & p, const digest & seed, const uint
                 c.chain_inputs_hat(scratch_v.get(), in_cpu[i][0].get(), in_cpu[i][1].get());
             }
         }
-        std::vector<block_chains> bc_arr(cnt);
+        if (!all_device_ok) c0 = now_ms();
+        // Both public chains of every block side by side, each contracting its digit spectra with the key as it goes.
+        std::vector<std::array<std::vector<uint64_t>, 2>> c1s(cnt), parts(cnt);
         const int team = n >= 1024 ? chain_team(p.ell, 2 * cnt) : 1;
-        const size_t d_words = (size_t) m * n * p.ell;
         parallel_for((int64_t) (cnt * 2), [&](int64_t task) {
             const size_t i = (size_t) task / 2;
             const int ch = (int) (task % 2);
-            block_chains & b = bc_arr[i];
-            b.a[ch].resize((size_t) n);
-            b.own[ch].reset(new uint64_t[d_words]);
-            advise_hugepages(b.own[ch].get(), d_words * sizeof(uint64_t));
-            b.d[ch] = b.own[ch].get();
+            c1s[i][ch].resize((size_t) n);
+            parts[i][ch].resize((size_t) n);
             const uint64_t * w_hat = all_device_ok ? in_dev[i][ch].data() : in_cpu[i][ch].get();
-            c.chain(ch, w_hat, b.a[ch].data(), b.d[ch], team);
+            c.chain(ch, w_hat, c1s[i][ch].data(), nullptr, team, ks[0].data(), parts[i][ch].data());
         });
         in_dev.clear();
         in_cpu.clear();
-        for (size_t i = 0; i < cnt; ++i) {
-            const block_unit & u = units[u0 + i];
+        parallel_for((int64_t) cnt, [&](int64_t i) {
+            const block_unit & u = units[u0 + (size_t) i];
             stream_packed_job & job = jobs[u.job];
-            c.pack_rows(bc_arr[i].d[0], bc_arr[i].d[1], ks, 0, 1, part.data());
-            std::copy(part.begin(), part.end(), job.out.begin() + (size_t) u.jb * n);
+            uint64_t * v = job.out.data() + (size_t) u.jb * n;
+            for (int r = 0; r < n; ++r) v[r] = add_q(parts[i][0][r], parts[i][1][r]);
+            c.ntt->inv(v);
             if (job.want_masks) {
-                std::copy(bc_arr[i].a[0].begin(), bc_arr[i].a[0].end(), job.a1.begin() + (size_t) u.jb * n);
-                std::copy(bc_arr[i].a[1].begin(), bc_arr[i].a[1].end(), job.a2.begin() + (size_t) u.jb * n);
+                std::copy(c1s[i][0].begin(), c1s[i][0].end(), job.a1.begin() + (size_t) u.jb * n);
+                std::copy(c1s[i][1].begin(), c1s[i][1].end(), job.a2.begin() + (size_t) u.jb * n);
             }
-        }
+        });
+        if (stats) stats->chain_ms += now_ms() - c0;
     }
     if (stats) stats->wall_ms += now_ms() - wall0;
 }
@@ -1893,6 +1956,118 @@ bool ptq1_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t
     return true;
 }
 
+bool q4_0_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t scale_mode, uint8_t scale_bits,
+                           ptq1_quantized_weight & out, std::string & err) {
+    if (!blocks || k < Q4_0_BLOCK_ELEMS_CONST || (k % Q4_0_BLOCK_ELEMS_CONST) != 0 || n <= 0) {
+        err = "invalid Q4_0 matrix pointer or dimensions";
+        return false;
+    }
+    uint32_t q_max = 0;
+    uint8_t resolved_bits = scale_bits;
+    if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
+        if (resolved_bits == 0) resolved_bits = 7;
+        if (resolved_bits != 7) {
+            err = "ColMaxNorm7 requires scale_bits == 7";
+            return false;
+        }
+        q_max = 127u;
+    } else if (scale_mode == PTQ1_SCALE_COL_MAX_NORM8) {
+        if (resolved_bits == 0) resolved_bits = 8;
+        if (resolved_bits != 8) {
+            err = "ColMaxNorm8 requires scale_bits == 8";
+            return false;
+        }
+        q_max = 255u;
+    } else if (scale_mode == PTQ1_SCALE_COL_SHARED_EXP) {
+        if (resolved_bits == 0) resolved_bits = PTQ1_SHARED_EXP_MAX_BITS;
+        if (resolved_bits < PTQ1_SHARED_EXP_MIN_BITS || resolved_bits > PTQ1_SHARED_EXP_MAX_BITS) {
+            err = "ColSharedExp requires scale_bits in 11..=14";
+            return false;
+        }
+        q_max = (1u << resolved_bits) - 1u;
+    } else {
+        err = "unknown Q4_0 per-column scale mode";
+        return false;
+    }
+
+    const int64_t kb = k / Q4_0_BLOCK_ELEMS_CONST;
+    out = ptq1_quantized_weight{};
+    out.k = k;
+    out.n = n;
+    out.scale_mode = scale_mode;
+    out.scale_bits = resolved_bits;
+    out.col_scale.assign((size_t) n, 0.0f);
+    if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
+        out.w8.assign((size_t) k * (size_t) n, 0);
+    } else {
+        out.w16.assign((size_t) k * (size_t) n, 0);
+    }
+
+    std::atomic<bool> bad_scale{false};
+    parallel_for(n, [&](int64_t col) {
+        float w_max = 0.0f;
+        for (int64_t bl = 0; bl < kb; ++bl) {
+            const uint8_t * blk = blocks + (size_t) (col * kb + bl) * Q4_0_BLOCK_BYTES_CONST;
+            ggml_fp16_t dh;
+            memcpy(&dh, blk, 2);
+            const float d = ggml_fp16_to_fp32(dh);
+            if (!std::isfinite(d)) {
+                bad_scale.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const uint8_t * qs = blk + 2;
+            for (int j = 0; j < 16; ++j) {
+                const int q0 = (int) (qs[j] & 0x0Fu) - 8;
+                const int q1 = (int) (qs[j] >> 4) - 8;
+                const float a0 = std::fabs((float) q0 * d);
+                const float a1 = std::fabs((float) q1 * d);
+                if (a0 > w_max) w_max = a0;
+                if (a1 > w_max) w_max = a1;
+            }
+        }
+        if (w_max == 0.0f) {
+            out.col_scale[(size_t) col] = 0.0f;
+            return;
+        }
+        float step = 0.0f;
+        if (scale_mode == PTQ1_SCALE_COL_SHARED_EXP) {
+            const int e_max = (int) std::floor(std::log2(w_max));
+            step = std::ldexp(1.0f, e_max - ((int) resolved_bits - 1));
+        } else {
+            step = w_max / (float) q_max;
+        }
+        out.col_scale[(size_t) col] = step;
+        for (int64_t bl = 0; bl < kb; ++bl) {
+            const uint8_t * blk = blocks + (size_t) (col * kb + bl) * Q4_0_BLOCK_BYTES_CONST;
+            ggml_fp16_t dh;
+            memcpy(&dh, blk, 2);
+            const float d = ggml_fp16_to_fp32(dh);
+            if (d == 0.0f) continue;
+            const uint8_t * qs = blk + 2;
+            const int64_t k0 = bl * Q4_0_BLOCK_ELEMS_CONST;
+            for (int e = 0; e < 32; ++e) {
+                const int qv = (e < 16) ? ((int) (qs[e] & 0x0Fu) - 8) : ((int) (qs[e - 16] >> 4) - 8);
+                if (qv == 0) continue;
+                const double w_val = (double) qv * (double) d;
+                const double raw = (scale_mode == PTQ1_SCALE_COL_SHARED_EXP)
+                    ? (w_val / (double) step)
+                    : ((w_val * (double) q_max) / (double) w_max);
+                const int wi = (int) std::clamp(std::round(raw), -(double) q_max, (double) q_max);
+                if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
+                    out.w8[(size_t) (k0 + e) * (size_t) n + (size_t) col] = (int8_t) wi;
+                } else {
+                    out.w16[(size_t) (k0 + e) * (size_t) n + (size_t) col] = (int16_t) wi;
+                }
+            }
+        }
+    });
+    if (bad_scale.load(std::memory_order_relaxed)) {
+        err = "Q4_0 block contains non-finite scale";
+        return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------- Post-Quantum Tab / PayWord ("DTIK0001")
 
 namespace {
@@ -1919,10 +2094,10 @@ inline void payword_iterate_words(const uint64_t tab_w[4], const uint64_t chain_
             tab_w[0], tab_w[1], tab_w[2], tab_w[3],
             chain_w[0], chain_w[1], chain_w[2], chain_w[3],
             cur[0], cur[1], cur[2], cur[3],
-            (uint64_t) TAB_TURBOSHAKE_DOMAIN_CONST, 0ull, 0ull, 1ull << 63,
+            (uint64_t) TAB_KECCAK256_PAD_CONST, 0ull, 0ull, 1ull << 63,
             0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull,
         };
-        keccak_p12(st);
+        keccak_f1600(st);
         cur[0] = st[0];
         cur[1] = st[1];
         cur[2] = st[2];
@@ -2157,7 +2332,7 @@ stream_session::stream_session(const stream_params & p_, const digest & seed_, s
     parallel_for((int64_t) rows, [&](int64_t t) {
         int8_t * st = s.data() + (size_t) t * n;
         field_stream sr = client_stream(entropy, STREAM_TAG_CLIENT_SECRET, (uint64_t) t, 0);
-        for (int i = 0; i < n; ++i) st[i] = (int8_t) ((int64_t) sr.next_below(3) - 1);
+        for (int i = 0; i < n; ++i) st[i] = (int8_t) cbd(sr, STREAM_SECRET_ETA);
         const std::vector<uint64_t> s_hat = small_hat(*ntt, st);
         std::vector<uint64_t> t5((size_t) n, 0), prod((size_t) n);
         for (int i = 0; i < n; ++i) {
