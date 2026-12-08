@@ -166,6 +166,11 @@ struct miner_options {
     std::shared_ptr<y_ring_buffer> y_ring;           // optional ring shared across connections, isolated per session
     uint64_t y_session = 0;                          // this connection's session in the shared y_ring (0: own one)
     std::shared_ptr<std::atomic<uint64_t>> seq_counter; // optional monotonic receipt sequence shared across connections
+    // Optional trusted chain-slot source for QAUTH-bound SignedStreamReceipts. When set, a client
+    // min_slot outside current +/- receipt_max_slot_skew is refused before any query execution;
+    // the worker signs max(current, min_slot). A clock failure refuses the receipt, never bypasses.
+    std::function<bool(uint64_t & current_slot)> receipt_slot_clock;
+    uint64_t receipt_max_slot_skew = 10;
     bool verify_gpu_twice = false;                   // opt-in double execution of GPU packing blocks
 };
 
