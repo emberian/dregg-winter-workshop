@@ -57,15 +57,19 @@ pub const CELL_HEADER_LEN: usize = 5;
 ///
 /// Every cohort locks one cell size to eliminate packet-size fingerprinting:
 /// - [`CellClass::Small4KiB`] (`4,096 B`): coded droplets, `dragon_dead_drop` DPF queries & `4 KiB` responses.
-/// - [`CellClass::Stream40KiB`] (`40,960 B`): 58-bit `StreamReinsPIRe` `K=5120` queries (`37,120 B`)
-///   + framing + `3,692 B` PQ `SURB-AHDR` envelope in **1 single cell** with headroom!
+/// - [`CellClass::Stream40KiB`] (`43,008 B` = 42 KiB): one 58-bit `StreamReinsPIRe` `K=5120` query
+///   (`37,120 B` + `16 B` header) plus its `3,892 B` PQ `SURB-AHDR` envelope (3 hops x
+///   `FS_wire || MAC || sealed POLYVAL hop authenticator || flags`, then IV, reply key, reply length)
+///   in one cell: `41,028 B` against a `42,975 B` session-E2E and a `41,843 B` stateless sealed-box
+///   message limit, so both forward modes carry it. The class name is kept for wire/API stability;
+///   it grew from `40,960 B`, which stopped fitting when the 64 B backward hop authenticator landed.
 /// - [`CellClass::Large64KiB`] (`65,536 B`): `StreamReinsPIRe` session `ksk` / multi-block payloads.
 /// - [`CellClass::Stamped512KiB`] (`524,288 B`): stateless Mode B `DRGSTMP2` QROM-128 PQ-ZK stamped dead-drop cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CellClass {
     /// `4 KiB` (`4,096 B`) payload class for droplets and `4 KiB` PIR traffic.
     Small4KiB,
-    /// `40 KiB` (`40,960 B`) payload class fitting 58-bit `K=5120` `StreamReinsPIRe` + PQ `SURB-AHDR` in 1 cell.
+    /// `42 KiB` (`43,008 B`) payload class fitting 58-bit `K=5120` `StreamReinsPIRe` + PQ `SURB-AHDR` in 1 cell.
     Stream40KiB,
     /// `64 KiB` (`65,536 B`) payload class for multi-block `StreamReinsPIRe` session keys/responses.
     Large64KiB,
@@ -78,7 +82,7 @@ impl CellClass {
     pub const fn payload_bytes(self) -> usize {
         match self {
             Self::Small4KiB => 4_096,
-            Self::Stream40KiB => 40_960,
+            Self::Stream40KiB => 43_008,
             Self::Large64KiB => 65_536,
             Self::Stamped512KiB => 524_288,
         }
@@ -125,7 +129,7 @@ impl CellClass {
     }
 
     /// Plaintext byte length sealed inside a stateless multi-client anonymous sealed-box forward
-    /// cell so adding [`WORKER_SEALED_OVERHEAD`] (`72 B`) yields exact `self.payload_bytes()`.
+    /// cell so adding [`WORKER_SEALED_OVERHEAD`] (`1,160 B`) yields exact `self.payload_bytes()`.
     pub const fn sealed_e2e_plaintext_bytes(self) -> usize {
         self.payload_bytes() - WORKER_SEALED_OVERHEAD
     }
@@ -3512,41 +3516,66 @@ fn read_client_bwd_response(
 mod tests {
     use super::*;
     use crate::descriptor::{RelayDescriptor, RelayRole, SignedRelayDescriptor};
-    use crate::hornet::{SurbEnvelope, BWD_MAC_LEN, BWD_SLOT_LEN, DEFAULT_MAX_EPOCH_LEAD, FS_PREAUTH_TAG_LEN, SURB_ENVELOPE_LEN};
+    use crate::hornet::{
+        SurbEnvelope, BWD_AHDR_LEN, BWD_AUTH_AT, BWD_AUTH_SEALED_LEN, BWD_FLAGS_AT, BWD_MAC_LEN, BWD_SLOT_LEN,
+        DEFAULT_MAX_EPOCH_LEAD, FS_PREAUTH_TAG_LEN, SURB_ENVELOPE_LEN,
+    };
     use dregg_id::ed448::Ed448SigningKey;
     use qsag_cred::{ml_dsa_keygen_from_seed, MlDsaLevel};
     use std::sync::Barrier;
 
     /// The middle relay's substitute replies toward `R_1` must be indistinguishable to `R_1` from
-    /// honest ones: an authentic header MAC and all-zero flags.
+    /// honest ones: an authentic header MAC, a sealed hop authenticator `R_1` opens and checks
+    /// against the payload tag, and all-zero flags.
     #[test]
     fn r2_backward_cover_passes_r1_mac_with_zero_flags() {
         let relays = [RelayNode::new(61), RelayNode::new(62), RelayNode::new(63)];
         let class = CellClass::Small4KiB;
         let pool =
             R1CoverBackwardPool::provision(&relays[0], relays[1].id, 5, 0, 100, 4, class).unwrap();
+        assert_eq!(BWD_AUTH_AT, FS_WIRE_LEN + BWD_MAC_LEN);
+        assert_eq!(BWD_FLAGS_AT, BWD_AUTH_AT + BWD_AUTH_SEALED_LEN);
         for idx in 0..4 {
-            let mut cov = pool.build_r1_cover_backward(17, idx);
-            assert_eq!(cov.ahdr[FS_WIRE_LEN + BWD_MAC_LEN..BWD_SLOT_LEN], [0u8; 4]);
-            relays[0].process_backward_in_place(&mut cov).unwrap();
+            let cov = pool.build_r1_cover_backward(17, idx);
+            assert_eq!(cov.ahdr[BWD_FLAGS_AT..BWD_SLOT_LEN], [0u8; 4]);
+            relays[0].process_backward_in_place(&mut cov.clone()).unwrap();
+
+            // The authenticator is what admits the cover: any bit of it, or of the payload tag it
+            // keys, flipped and `R_1` refuses the packet.
+            for at in [BWD_AUTH_AT, BWD_FLAGS_AT - 1] {
+                let mut bad = cov.clone();
+                bad.ahdr[at] ^= 0x01;
+                assert!(relays[0].process_backward_in_place(&mut bad).is_err(), "auth byte {at} unchecked");
+            }
+            let mut bad = cov.clone();
+            bad.payload_tags[0][0] ^= 0x01;
+            assert!(relays[0].process_backward_in_place(&mut bad).is_err(), "payload tag unchecked");
         }
     }
 
     #[test]
     fn cell_classes_fit_58bit_streamreinspire_k5120_and_surb_in_one_cell() {
-        // 58-bit StreamReinsPIRe K=5120 query: 5120 * 58 / 8 = 37,120 B + 16 B header = 37,136 B.
-        // Embedded PQ SURB-AHDR envelope: 3,692 B (3 ephemeral ML-KEM-768 hop FSes w/ pre-screen MACs).
-        // Total = 40,828 B <= 40,927 B max E2E message in Stream40KiB!
+        // 58-bit StreamReinsPIRe K=5120 query: 5120 * 58 / 8 = 37,120 B + 16 B header.
+        // Embedded PQ SURB envelope: per hop `FS_wire || header MAC || sealed hop authenticator ||
+        // flags`, then IV, reply key and reply length.
+        assert_eq!(BWD_SLOT_LEN, FS_WIRE_LEN + BWD_MAC_LEN + BWD_AUTH_SEALED_LEN + 4);
+        assert_eq!(SURB_ENVELOPE_LEN, BWD_AHDR_LEN + 12 + 32 + 8);
+        assert_eq!(BWD_AHDR_LEN, HOPS * BWD_SLOT_LEN);
         let stream_58b_k5120 = (5120 * 58) / 8 + 16 + SURB_ENVELOPE_LEN;
-        assert_eq!(stream_58b_k5120, 40_828);
-        assert_eq!(CellClass::Stream40KiB.payload_bytes(), 40_960);
+        assert_eq!(SURB_ENVELOPE_LEN, 3_892);
+        assert_eq!(stream_58b_k5120, 41_028);
+        assert_eq!(CellClass::Stream40KiB.payload_bytes(), 43_008);
         assert!(stream_58b_k5120 <= CellClass::Stream40KiB.max_message_bytes());
+        assert!(stream_58b_k5120 <= CellClass::Stream40KiB.max_sealed_e2e_message_bytes());
         assert!(stream_58b_k5120 <= CellClass::Large64KiB.max_sealed_e2e_message_bytes());
-
+        // One byte past the limit must not pack: the fit above is the class bound, not slack.
         let wk = [0x42u8; 32];
+        let over = vec![0u8; CellClass::Stream40KiB.max_message_bytes() + 1];
+        assert!(pack_e2e_data_cell(&wk, 1, 7, CellClass::Stream40KiB, &over).is_err());
+
         let msg = vec![0xCDu8; stream_58b_k5120];
         let cell = pack_e2e_data_cell(&wk, 1, 7, CellClass::Stream40KiB, &msg).unwrap();
-        assert_eq!(cell.len(), 40_960);
+        assert_eq!(cell.len(), 43_008);
         assert_eq!(
             unpack_e2e_cell(&wk, 1, 7, CellClass::Stream40KiB, &cell).unwrap(),
             Some(msg)
