@@ -393,11 +393,14 @@ static void packed_parity(const stream_params & p, uint64_t want, size_t n_jobs 
 }
 
 // One packed matrix at the everyday80 ring degree (K = N = 2048 columns, 8 rows per block): wall and engine ms per block.
+// Pass 0 is cold (computes OP_COLSPEC and caches F_hat on the persistent device weight); pass 1 simulates the next session
+// with a fresh ksk under the same CRS seed so F_hat cache hits skip 100% of OP_COLSPEC.
 static void packed_bench(int64_t k, int64_t ncols, size_t rows) {
     const stream_params p = stream_params::everyday80();
     std::mt19937_64 rng(99);
-    std::vector<uint64_t> ksk((size_t) p.ell * p.n);
-    for (auto & v : ksk) v = rng() % STREAM_Q;
+    std::vector<uint64_t> ksk0((size_t) p.ell * p.n), ksk1((size_t) p.ell * p.n);
+    for (auto & v : ksk0) v = rng() % STREAM_Q;
+    for (auto & v : ksk1) v = rng() % STREAM_Q;
     const zc_weight w = random_weight(k, ncols, 127, rng);
     std::unique_ptr<stream_block_engine> engine;
 #ifdef DPW_HAVE_GPU
@@ -405,28 +408,283 @@ static void packed_bench(int64_t k, int64_t ncols, size_t rows) {
     gpu_ctx * g = gpu_init(err);
     if (g) engine = stream_gpu::open(g, err);
 #endif
+    std::shared_ptr<void> w_dev;
     for (int pass = 0; pass < 2; ++pass) {
         std::vector<stream_packed_job> js(1);
         js[0].layer = 3;
         js[0].packed_rows = rows;
         js[0].w = stream_weight(&w);
+        js[0].w.dev = &w_dev;
         stream_pack_stats st;
-        stream_pack_packed(p, dig_of(5), ksk.data(), js, engine.get(), &st);
+        stream_pack_packed(p, dig_of(5), (pass == 0 ? ksk0 : ksk1).data(), js, engine.get(), &st);
         double kernel = 0;
+        size_t hits = 0, misses = 0;
 #ifdef DPW_HAVE_GPU
         if (engine) {
-            kernel = static_cast<stream_gpu &>(*engine).kernel_ms;
-            static_cast<stream_gpu &>(*engine).kernel_ms = 0;
+            auto & sg = static_cast<stream_gpu &>(*engine);
+            kernel = sg.kernel_ms;
+            sg.kernel_ms = 0;
+            hits = sg.f_cache_hits;
+            misses = sg.f_cache_misses;
         }
 #endif
         const double nb = (double) std::max<size_t>(1, st.blocks);
         printf("[bench] packed n=%d K=%lld N=%lld rows=%zu %s: %zu blocks, wall %.1f ms/block, engine %.1f (kernels %.1f), CPU chains "
-               "%.1f ms/block (%s)\n", p.n, (long long) k, (long long) ncols, rows, engine ? "GPU" : "CPU", st.blocks, st.wall_ms / nb,
-               st.engine_ms / nb, kernel / nb, st.chain_ms / nb, pass ? "warm" : "cold");
+               "%.1f ms/block (F_hat hits=%zu misses=%zu, %s)\n", p.n, (long long) k, (long long) ncols, rows, engine ? "GPU" : "CPU", st.blocks, st.wall_ms / nb,
+               st.engine_ms / nb, kernel / nb, st.chain_ms / nb, hits, misses, pass ? "warm" : "cold");
     }
+    w_dev.reset();
 #ifdef DPW_HAVE_GPU
     engine.reset();
     if (g) gpu_free(g);
+#endif
+}
+
+// Microbenchmark of stream_gpu::scan across dense int8 and 2-bit packed ternary PTQ1_0 (ColMaxNorm7) weights.
+static void scan_bench(int64_t k, int64_t ncols, size_t rows, int iters = 10) {
+#ifdef DPW_HAVE_GPU
+    std::string err;
+    gpu_ctx * g = gpu_init(err);
+    if (!g) {
+        printf("[skip] scan bench: %s\n", err.c_str());
+        return;
+    }
+    auto engine = stream_gpu::open(g, err);
+    if (!engine) {
+        printf("[skip] scan bench: %s\n", err.c_str());
+        gpu_free(g);
+        return;
+    }
+    std::mt19937_64 rng(20261207);
+    const int64_t k_aligned = ((k + R - 1) / R) * R;
+    std::vector<uint8_t> ptq((size_t) ncols * (size_t) (k_aligned / R) * PTQ1_BLOCK_BYTES);
+    for (auto & v : ptq) v = (uint8_t) rng();
+    // Ensure valid positive finite f16 scales in every PTQ1_0 block.
+    for (int64_t c = 0; c < ncols; ++c) {
+        for (int64_t bl = 0; bl < k_aligned / R; ++bl) {
+            uint8_t * blk = ptq.data() + (size_t) (c * (k_aligned / R) + bl) * PTQ1_BLOCK_BYTES;
+            const uint16_t d16 = (uint16_t) (0x2C00u + (rng() % 0x1000u)); // positive normal f16
+            blk[26] = (uint8_t) (d16 & 0xFFu);
+            blk[27] = (uint8_t) (d16 >> 8);
+        }
+    }
+    ptq1_quantized_weight qw;
+    CHECK(ptq1_quantize_columns(ptq.data(), k_aligned, ncols, PTQ1_SCALE_COL_MAX_NORM7, 7, qw, err));
+
+    std::vector<int64_t> b(rows * (size_t) k_aligned);
+    for (auto & v : b) v = (int64_t) (rng() % STREAM_Q) - (int64_t) (STREAM_Q / 2);
+
+    std::vector<uint64_t> y_cpu, y_i8, y_t2;
+    const double c0 = now_ms();
+    stream_scan_cpu(qw.view(), b.data(), rows, y_cpu);
+    const double cpu_ms = now_ms() - c0;
+
+    std::shared_ptr<void> dev_i8, dev_t2;
+    stream_weight sw_i8 = qw.view(&dev_i8);
+    sw_i8.trits2 = nullptr;
+    sw_i8.trit_scales = nullptr;
+    stream_weight sw_t2 = qw.view(&dev_t2);
+
+    // Warmup + exactness check
+    CHECK(engine->scan(sw_i8, b.data(), rows, y_i8, err));
+    CHECK(engine->scan(sw_t2, b.data(), rows, y_t2, err));
+    CHECK(y_i8 == y_cpu);
+    CHECK(y_t2 == y_cpu);
+
+    engine->kernel_ms = 0;
+    const double t0 = now_ms();
+    for (int it = 0; it < iters; ++it) CHECK(engine->scan(sw_i8, b.data(), rows, y_i8, err));
+    const double i8_wall = (now_ms() - t0) / iters;
+    const double i8_kern = engine->kernel_ms / iters;
+
+    engine->kernel_ms = 0;
+    const double t1 = now_ms();
+    for (int it = 0; it < iters; ++it) CHECK(engine->scan(sw_t2, b.data(), rows, y_t2, err));
+    const double t2_wall = (now_ms() - t1) / iters;
+    const double t2_kern = engine->kernel_ms / iters;
+
+    printf("[bench] scan K=%lld N=%lld rows=%zu (%s): CPU %.2f ms | int8 wall %.2f ms (kern %.2f ms) | 2-bit ternary wall %.2f ms (kern %.2f ms) [exact=%s]\n",
+           (long long) k_aligned, (long long) ncols, rows, engine->has_wmma_i8() ? "WMMA" : "dot4",
+           cpu_ms, i8_wall, i8_kern, t2_wall, t2_kern, (y_i8 == y_cpu && y_t2 == y_cpu) ? "true" : "false");
+
+    dev_i8.reset();
+    dev_t2.reset();
+    engine.reset();
+    gpu_free(g);
+#else
+    (void) k; (void) ncols; (void) rows; (void) iters;
+    printf("[skip] scan bench: no GPU backend\n");
+#endif
+}
+
+// Verify WMMA int8, 2-bit packed ternary PTQ1_0 (including zero-scale blocks & non-divisible ncols/rows/planes),
+// int16 fallback, and persistent cross-session CRS F_hat cache across alternating matrices.
+static void wmma_ternary2_and_fhat_cache() {
+#ifdef DPW_HAVE_GPU
+    std::string err;
+    gpu_ctx * g = gpu_init(err);
+    if (!g) {
+        printf("[skip] WMMA/2-bit/F_hat cache parity: %s\n", err.c_str());
+        return;
+    }
+    auto engine = stream_gpu::open(g, err);
+    CHECK(engine != nullptr);
+    if (!engine) {
+        gpu_free(g);
+        return;
+    }
+    std::mt19937_64 rng(20261208);
+
+    // 1. 2-bit packed ternary PTQ1_0 scan + packed pack parity (non-divisible ncols=387, zero-scale blocks, rows 1,2,3,8,9,37).
+    {
+        const int64_t k = 512, ncols = 387;
+        std::vector<uint8_t> ptq((size_t) ncols * (size_t) (k / R) * PTQ1_BLOCK_BYTES);
+        for (auto & v : ptq) v = (uint8_t) rng();
+        for (int64_t c = 0; c < ncols; ++c) {
+            for (int64_t bl = 0; bl < k / R; ++bl) {
+                uint8_t * blk = ptq.data() + (size_t) (c * (k / R) + bl) * PTQ1_BLOCK_BYTES;
+                const uint16_t d16 = ((c + bl) % 7 == 0) ? 0u : (uint16_t) (0x2800u + (rng() % 0x1400u));
+                blk[26] = (uint8_t) (d16 & 0xFFu);
+                blk[27] = (uint8_t) (d16 >> 8);
+            }
+        }
+        ptq1_quantized_weight qw;
+        CHECK(ptq1_quantize_columns(ptq.data(), k, ncols, PTQ1_SCALE_COL_MAX_NORM7, 7, qw, err));
+        CHECK(!qw.trits2.empty() && !qw.trit_scales.empty());
+
+        std::shared_ptr<void> dev_t2, dev_i8;
+        stream_weight sw_t2 = qw.view(&dev_t2);
+        stream_weight sw_i8 = qw.view(&dev_i8);
+        sw_i8.trits2 = nullptr;
+        sw_i8.trit_scales = nullptr;
+
+        for (size_t rows : {(size_t) 1, (size_t) 2, (size_t) 3, (size_t) 8, (size_t) 9, (size_t) 37}) {
+            std::vector<int64_t> b(rows * (size_t) k);
+            // Exercise both 1-plane (small b) and 8-plane (full [-q/2, q/2]) paths.
+            for (int small_b = 0; small_b < 2; ++small_b) {
+                for (auto & v : b) {
+                    v = small_b ? ((int64_t) (rng() % 255) - 127)
+                                : ((int64_t) (rng() % STREAM_Q) - (int64_t) (STREAM_Q / 2));
+                }
+                if (!small_b) {
+                    b[0] = (int64_t) (STREAM_Q / 2);
+                    b[1] = -(int64_t) (STREAM_Q / 2);
+                }
+                std::vector<uint64_t> y_cpu, y_i8, y_t2;
+                stream_scan_cpu(sw_i8, b.data(), rows, y_cpu);
+                CHECK(engine->scan(sw_i8, b.data(), rows, y_i8, err));
+                CHECK(engine->scan(sw_t2, b.data(), rows, y_t2, err));
+                CHECK(y_i8 == y_cpu);
+                CHECK(y_t2 == y_cpu);
+            }
+        }
+
+        // Also test non-divisible K and N dense int8 + int16 scan (K=130, N=65; K=700, N=300).
+        for (auto kn : std::vector<std::pair<int64_t, int64_t>>{{130, 65}, {700, 300}}) {
+            const zc_weight rw = random_weight(kn.first, kn.second, 127, rng);
+            std::vector<int16_t> w16((size_t) (kn.first * kn.second));
+            for (auto & v : w16) v = (int16_t) ((int) (rng() % 65536) - 32768);
+            for (size_t rows : {(size_t) 1, (size_t) 2, (size_t) 7, (size_t) 17}) {
+                std::vector<int64_t> b(rows * (size_t) kn.first);
+                for (auto & v : b) v = (int64_t) (rng() % STREAM_Q) - (int64_t) (STREAM_Q / 2);
+                std::vector<uint64_t> c8, g8, c16, g16;
+                stream_scan_cpu(stream_weight(&rw), b.data(), rows, c8);
+                CHECK(engine->scan(stream_weight(&rw), b.data(), rows, g8, err));
+                CHECK(g8 == c8);
+                stream_weight sw16(kn.first, kn.second, w16.data());
+                stream_scan_cpu(sw16, b.data(), rows, c16);
+                CHECK(engine->scan(sw16, b.data(), rows, g16, err));
+                CHECK(g16 == c16);
+            }
+        }
+
+        // 2. Persistent cross-session CRS F_hat cache across alternating matrices (A -> B -> A -> B, fresh ksks, 2-bit ternary!).
+        const stream_params p = stream_params::insecure_test(256);
+        const digest seed = dig_of(88);
+        std::vector<uint64_t> ksk_a((size_t) p.ell * p.n), ksk_b((size_t) p.ell * p.n);
+        for (auto & v : ksk_a) v = rng() % STREAM_Q;
+        for (auto & v : ksk_b) v = rng() % STREAM_Q;
+
+        const zc_weight wb = random_weight(384, 211, 127, rng);
+        std::shared_ptr<void> dev_a, dev_b;
+        const size_t hits_before = engine->f_cache_hits;
+        const size_t misses_before = engine->f_cache_misses;
+
+        auto run_and_check = [&](uint64_t layer, stream_weight sw, const uint64_t * ksk_ptr, bool want_masks) {
+            std::vector<stream_packed_job> jc(1), jg(1);
+            jc[0].layer = jg[0].layer = layer;
+            jc[0].packed_rows = jg[0].packed_rows = 8;
+            jc[0].w = sw;
+            jc[0].w.dev = nullptr;
+            jg[0].w = sw;
+            jc[0].want_masks = jg[0].want_masks = want_masks;
+            stream_pack_packed(p, seed, ksk_ptr, jc, nullptr, nullptr);
+            stream_pack_packed(p, seed, ksk_ptr, jg, engine.get(), nullptr);
+            CHECK(jc[0].out == jg[0].out && jc[0].a1 == jg[0].a1 && jc[0].a2 == jg[0].a2);
+        };
+
+        stream_weight wa_t2 = qw.view(&dev_a);
+        stream_weight wb_i8(&wb);
+        wb_i8.dev = &dev_b;
+
+        // Session 1: Matrix A (2-bit ternary) then Matrix B (int8) -> 2 misses
+        run_and_check(10, wa_t2, ksk_a.data(), true);
+        run_and_check(11, wb_i8, ksk_a.data(), false);
+        const size_t misses_after_s1 = engine->f_cache_misses;
+        CHECK(misses_after_s1 == misses_before + 2);
+
+        // Session 2 (fresh ksk_b, SAME CRS seed): Matrix A then Matrix B -> ZERO new misses, 2+ cache hits!
+        run_and_check(10, wa_t2, ksk_b.data(), false);
+        run_and_check(11, wb_i8, ksk_b.data(), true);
+        CHECK(engine->f_cache_misses == misses_after_s1);
+        CHECK(engine->f_cache_hits >= hits_before + 2);
+
+        // 3. Full-GPU pack_blocks_gpu verify_twice + fault injection check.
+        {
+            setenv("DPW_STREAM_FAULT_RUNS", "1", 1);
+            auto vt = stream_gpu::open(g, err, /*verify_twice=*/true);
+            unsetenv("DPW_STREAM_FAULT_RUNS");
+            CHECK(vt != nullptr);
+            if (vt && vt->block_runs() > 1) {
+                std::vector<stream_packed_job> jc(1), jg(1);
+                jc[0].layer = jg[0].layer = 12;
+                jc[0].packed_rows = jg[0].packed_rows = 4;
+                jc[0].w = jg[0].w = stream_weight(&wb);
+                jc[0].want_masks = jg[0].want_masks = true;
+                stream_pack_packed(p, seed, ksk_a.data(), jc, nullptr, nullptr);
+                stream_pack_packed(p, seed, ksk_a.data(), jg, vt.get(), nullptr);
+                CHECK(jc[0].out == jg[0].out && jc[0].a1 == jg[0].a1 && jc[0].a2 == jg[0].a2);
+                CHECK(vt->recomputed >= 1);
+            }
+        }
+
+        // 4. Production ring degrees N = 2048 (Everyday80) and N = 4096 (Standard128) full-GPU Horner exact parity.
+        for (const stream_params & pp : {stream_params::everyday80(), stream_params::standard128()}) {
+            std::vector<uint64_t> pksk((size_t) pp.ell * pp.n);
+            for (auto & v : pksk) v = rng() % STREAM_Q;
+            const zc_weight pw = random_weight(512, 300, 127, rng);
+            std::vector<stream_packed_job> jc(1), jg(1);
+            jc[0].layer = jg[0].layer = 20 + (uint64_t) pp.n;
+            jc[0].packed_rows = jg[0].packed_rows = 8;
+            jc[0].w = jg[0].w = stream_weight(&pw);
+            jc[0].want_masks = jg[0].want_masks = true;
+            stream_pack_packed(pp, seed, pksk.data(), jc, nullptr, nullptr);
+            stream_pack_packed(pp, seed, pksk.data(), jg, engine.get(), nullptr);
+            CHECK(jc[0].out == jg[0].out && jc[0].a1 == jg[0].a1 && jc[0].a2 == jg[0].a2);
+        }
+
+        dev_a.reset();
+        dev_b.reset();
+        dev_t2.reset();
+        dev_i8.reset();
+    }
+
+    printf("[run] WMMA (%s) + 2-bit ternary PTQ1_0 scan/pack + persistent F_hat cache (hits=%zu misses=%zu) PASS\n",
+           engine->has_wmma_i8() ? "active" : "dot4-fallback", engine->f_cache_hits, engine->f_cache_misses);
+    engine.reset();
+    gpu_free(g);
+#else
+    printf("[skip] WMMA/2-bit/F_hat cache parity: no GPU backend\n");
 #endif
 }
 
@@ -458,7 +716,9 @@ static void batched_sessions() {
         CHECK(hin.str() == "test");
         const ed448_pub hello_pk = hin.pk();
         const digest hello_manifest = hin.dig();
+        const digest hello_mldsa44_pk_hash = hin.dig();
         CHECK(hin.ok && hin.left == 0);
+        CHECK(hello_mldsa44_pk_hash != digest{});
         (void) hello_manifest;
         group_desc d;
         d.scheme = split_scheme::stream;
@@ -1545,6 +1805,10 @@ int main(int argc, char ** argv) {
         packed_bench(argc > 2 ? atoll(argv[2]) : 2048, argc > 3 ? atoll(argv[3]) : 2048, argc > 4 ? (size_t) atoll(argv[4]) : 8);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "--scan-bench")) {
+        scan_bench(argc > 2 ? atoll(argv[2]) : 2048, argc > 3 ? atoll(argv[3]) : 6144, argc > 4 ? (size_t) atoll(argv[4]) : 8);
+        return failures ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[1], "--soak")) {
         if (!soak(atol(argv[2]), !(argc > 3 && !strcmp(argv[3], "alone")))) {
             printf("llama-dark-pouw-test-stream soak FAIL\n");
@@ -1566,6 +1830,7 @@ int main(int argc, char ** argv) {
     scan_parity();
     batched_sessions();
     engine_repeats();
+    wmma_ternary2_and_fhat_cache();
     packed_parity(stream_params::insecure_test(256), 0xf23346124866f1cdull);
     packed_parity(stream_params{256, 6, 20, false}, 0x40f61e766c4901f1ull);
     packed_parity(stream_params::insecure_test(1024), 0x2cd0f0140028efc6ull, 2);

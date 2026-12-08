@@ -7,6 +7,7 @@
 // and dregg_id::ed448 (strict RFC 8032 Ed448, empty context) byte-for-byte.
 #pragma once
 
+#include "dpw-mldsa44.h"
 #include "stream-reinspire.h"
 
 #include <array>
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -58,10 +60,18 @@ ed448_pub ed448_pubkey_from_seed(const ed448_seed & seed);
 ed448_sig ed448_sign(const ed448_seed & seed, const void * msg, size_t msg_len);
 bool ed448_verify_strict(const ed448_pub & pubkey, const void * msg, size_t msg_len, const ed448_sig & sig);
 
-// Worker Ed448 keypair. Secret seed is volatile-zeroized on destruction.
+// mldsa44_derive_seed domain turning the worker's Ed448 seed into its ML-DSA-44 seed.
+constexpr char WORKER_MLDSA44_SEED_DOMAIN[] = "dreggference/mldsa44-seed/v1";
+// ML-DSA-44 context of the stream receipt attestation "DRGCHN/SATTS/v1" || digest.
+constexpr char STREAM_RECEIPT_MLDSA44_CTX[] = "dreggference/stream-receipt";
+
+// Worker Ed448 keypair and the ML-DSA-44 keypair derived from the same seed. Secrets are volatile-zeroized on
+// destruction.
 struct worker_identity {
     ed448_seed seed{};
     ed448_pub pubkey{};
+    std::shared_ptr<const mldsa44_key> mldsa44;
+    digest mldsa44_pk_hash{}; // SHA-256 of the ML-DSA-44 public key
 
     worker_identity() = default;
     worker_identity(const worker_identity &) = default;
@@ -77,6 +87,7 @@ struct worker_identity {
     static bool load_or_create(const std::string & path, worker_identity & out, std::string & err);
 
     ed448_sig sign(const void * msg, size_t len) const;
+    mldsa44_sig sign_mldsa44(const void * msg, size_t len, const char * ctx) const;
 };
 
 // Canonical signed execution receipt attached to worker responses.

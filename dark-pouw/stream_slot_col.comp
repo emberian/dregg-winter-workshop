@@ -1,0 +1,144 @@
+// Native STREAM_Q slot-domain mask polynomials of one output block (no auxiliary prime P, no 2-limb split).
+//
+// Matches slot_ctx::{packed_col_spectra, packed_mask_rows} in stream-reinspire.cpp bit-for-bit:
+//   OP_COLSPEC (1): one workgroup per column col = jb + i < ncols: computes F_hat[col * N + u] =
+//                   n^{-1} sum_{tb} a_hat[tb * N + u] * NTT_q(w~_{tb, col})[u] mod QS.
+//   OP_FROM_F  (2): one workgroup per column i of block jb: reads F_hat[col * N + u], applies the exact slot-domain
+//                   rotation psi_q^{-((2u+1) * shift) mod 2N} with ZERO NTTs, and writes coalesced S[i * N + u].
+//   OP_DIRECT  (0): computes F_hat[col] directly and writes rotated S[i * N + u] (used under verify-twice).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "stream_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 1) writeonly buffer SB { uint64_t S[]; };
+layout(set = 0, binding = 2) readonly buffer WB { uint wp[]; };
+layout(set = 0, binding = 3) readonly buffer AB { uint64_t ahat[]; };
+layout(set = 0, binding = 4) buffer FB { uint64_t F[]; };
+layout(push_constant) uniform Push {
+    uint jb;    // output block (OP_DIRECT, OP_FROM_F) or first column (OP_COLSPEC)
+    uint ncols;
+    uint kdim;
+    uint mode;  // bit 0: 2-bit packed ternary PTQ1_0, bit 1: int16 weights, bits 2..15: block_cols (0 => N), bits 16..29: packed_rows (0 => 1), bits 30..31: op
+} pc;
+
+const uint OP_DIRECT = 0u;
+const uint OP_COLSPEC = 1u;
+const uint OP_FROM_F = 2u;
+
+int wval(uint col, uint k) {
+    if (k >= pc.kdim) {
+        return 0;
+    }
+    if ((pc.mode & 1u) != 0u) {
+        uint trit_w = wp[(k >> 4) * pc.ncols + col];
+        int trit = bitfieldExtract(int(trit_w), int((k & 15u) * 2u), 2);
+        uint bl = k >> 7;
+        uint scales_base = (pc.kdim >> 4) * pc.ncols;
+        uint sw = wp[scales_base + (bl >> 2) * pc.ncols + col];
+        int sc = int((sw >> ((bl & 3u) * 8u)) & 0xFFu);
+        return trit * sc;
+    }
+    if ((pc.mode & 2u) != 0u) {
+        return bitfieldExtract(int(wp[(k >> 1) * pc.ncols + col]), int((k & 1u) * 16u), 16);
+    }
+    return bitfieldExtract(int(wp[(k >> 2) * pc.ncols + col]), int((k & 3u) * 8u), 8);
+}
+
+// Compute base column slot spectrum F_hat[col][t + WG * q] mod QS. Workgroup-uniform control flow.
+void col_spec_q(uint col, uint bc, uint t, out uint64_t fhat[EPC]) {
+    uint nb = (pc.kdim + bc - 1u) / bc;
+    uint64_t acc_lo[EPC], acc_hi[EPC];
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        acc_lo[q] = 0ul;
+        acc_hi[q] = 0ul;
+    }
+    for (uint b = 0u; b < nb; ++b) {
+        memoryBarrierShared();
+        barrier();
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint idx = t + WG * q;
+            uint pos = idx == 0u ? 0u : N - idx;
+            int v = (pos < bc) ? wval(col, b * bc + pos) : 0;
+            int64_t sv = (idx == 0u) ? int64_t(v) : -int64_t(v);
+            uint64_t vq = sv >= 0l ? uint64_t(sv) : QS - uint64_t(-sv);
+            sh[rev(idx)] = mul_tw_q(vq, TWQ_POW + 2u * idx);
+        }
+        cyc_q(false, t);
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint u = t + WG * q;
+            u128_mac(acc_hi[q], acc_lo[q], sh[u], ahat[b * N + u]);
+        }
+        // Fold every 32 tiles so u128 stays strictly < 2^122 for arbitrary K.
+        if (((b + 1u) & 31u) == 0u && (b + 1u) < nb) {
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                acc_lo[q] = mod_q_128(acc_hi[q], acc_lo[q]);
+                acc_hi[q] = 0ul;
+            }
+        }
+    }
+    uint64_t ninv = tab[TW_NINVQ];
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        fhat[q] = mulq(mod_q_128(acc_hi[q], acc_lo[q]), ninv);
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint i = gl_WorkGroupID.x;
+    uint op = pc.mode >> 30;
+    uint raw_bc = (pc.mode >> 2) & 0x3FFFu;
+    uint raw_pr = (pc.mode >> 16) & 0x3FFFu;
+    uint bc = raw_bc == 0u ? N : raw_bc;
+    uint pr = raw_pr == 0u ? 1u : raw_pr;
+
+    if (op == OP_COLSPEC) {
+        uint col = pc.jb + i;
+        if (col >= pc.ncols) {
+            return;
+        }
+        uint64_t fhat[EPC];
+        col_spec_q(col, bc, t, fhat);
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            F[col * N + t + WG * q] = fhat[q];
+        }
+        return;
+    }
+
+    uint flat_idx = pc.jb * N + i;
+    if (flat_idx >= pr * pc.ncols) {
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            S[i * N + t + WG * q] = 0ul;
+        }
+        return;
+    }
+
+    uint row_slot = pr == 1u ? 0u : (flat_idx / pc.ncols);
+    uint col = pr == 1u ? flat_idx : (flat_idx - row_slot * pc.ncols);
+    uint shift = row_slot * bc;
+
+    if (op == OP_FROM_F) {
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint u = t + WG * q;
+            uint64_t val = F[col * N + u];
+            if (shift != 0u) {
+                uint e = (2u * N - (((2u * u + 1u) * shift) & (2u * N - 1u))) & (2u * N - 1u);
+                val = mul_tw_q(val, TWQ_POW + 2u * e);
+            }
+            S[i * N + u] = val;
+        }
+        return;
+    }
+
+    uint64_t fhat[EPC];
+    col_spec_q(col, bc, t, fhat);
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint u = t + WG * q;
+        uint64_t val = fhat[q];
+        if (shift != 0u) {
+            uint e = (2u * N - (((2u * u + 1u) * shift) & (2u * N - 1u))) & (2u * N - 1u);
+            val = mul_tw_q(val, TWQ_POW + 2u * e);
+        }
+        S[i * N + u] = val;
+    }
+}

@@ -1,0 +1,193 @@
+// 2D-tiled VK_KHR_cooperative_matrix (16x16x16 INT8 -> INT32) scan kernel: Y = B W mod STREAM_Q.
+//
+// Specialized at compile time by -DBM=64 (8 activation rows x 8 digit planes) or -DBM=16 (2 activation rows x 8 planes),
+// BN = 64 output columns, BK = 64 K-steps (16 packed int8x4 words = 4 WMMA K-steps of 16).
+// Supports both dense int8 weights (bit 6 clear) and 2-bit packed ternary PTQ1_0 weights (bit 6 set: 16 signed 2-bit
+// trits/uint32 + 1 uint8 group scale per 128 K-rows, unpacked directly into shared memory for WMMA without a dense int8 copy).
+// Requires 128 threads/workgroup = 4 subgroups of size 32 (enforced by pipeline requiredSubgroupSize = 32).
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "stream_common.glsl"
+
+#ifndef BM
+#define BM 64
+#endif
+
+#define BN 64u
+#define BK4 16u
+#define R_PER_WG (uint(BM) / 8u)
+#define SHA_STRIDE 20u
+#define SHB_STRIDE 20u
+#define SHC_STRIDE 68u
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer WB { uint wp[]; };
+layout(set = 0, binding = 1) readonly buffer BB { uint bp[]; };
+layout(set = 0, binding = 2) writeonly buffer OB { uint64_t outv[]; };
+layout(push_constant) uniform Push {
+    uint rows;
+    uint k4n;
+    uint ncols;
+    uint planes; // bits 0..3: digit planes (1..8); bit 6: 2-bit ternary weights; bits 8..31: first row of this dispatch
+} pc;
+
+shared uint shA[BM * SHA_STRIDE];
+shared uint shB[BN * SHB_STRIDE];
+shared int  shC[BM * SHC_STRIDE];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint planes = pc.planes & 15u;
+    bool ternary2 = (pc.planes & 0x40u) != 0u;
+    uint row0 = (pc.planes >> 8) + gl_WorkGroupID.y * R_PER_WG;
+    uint col0 = gl_WorkGroupID.x * BN;
+
+#if BM == 64
+    // 4 subgroups cover 4x4 grid of 16x16 tiles: each subgroup owns a 2x2 tile block (32x32).
+    uint sg_m = (sg >> 1) * 32u;
+    uint sg_n = (sg & 1u) * 32u;
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 =
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 =
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 =
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+#else
+    // BM == 16: 4 subgroups cover 1x4 grid of 16x16 tiles: subgroup sg owns (0, sg * 16).
+    uint sg_n = sg * 16u;
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+#endif
+
+    uint scales_base = (pc.k4n >> 2) * pc.ncols;
+
+    for (uint k4_base = 0u; k4_base < pc.k4n; k4_base += BK4) {
+        // Stage A tile (BM x BK4 packed int8x4 words, row-major in shA).
+        {
+            uint m_off = tid >> 4;
+            uint k4_loc = tid & 15u;
+            uint k4_glob = k4_base + k4_loc;
+            [[unroll]] for (uint m = m_off; m < BM; m += 8u) {
+                uint r_loc = m >> 3;
+                uint u = m & 7u;
+                uint r_glob = row0 + r_loc;
+                uint aval = (r_glob < pc.rows && u < planes && k4_glob < pc.k4n)
+                                ? bp[(u * pc.rows + r_glob) * pc.k4n + k4_glob]
+                                : 0u;
+                shA[m * SHA_STRIDE + k4_loc] = aval;
+            }
+        }
+
+        // Stage B tile (BK x BN packed int8x4 words, column-major in shB[col * SHB_STRIDE + k4_loc]).
+        if (ternary2) {
+            uint c_loc = tid & 63u;
+            uint k16_half = tid >> 6;
+            uint c_glob = col0 + c_loc;
+            uint bl = k4_base >> 5;
+            int sc = 0;
+            if (c_glob < pc.ncols && k4_base < pc.k4n) {
+                uint sw = wp[scales_base + (bl >> 2) * pc.ncols + c_glob];
+                sc = int((sw >> ((bl & 3u) * 8u)) & 0xFFu);
+            }
+            [[unroll]] for (uint it = 0u; it < 2u; ++it) {
+                uint k16_loc = k16_half + 2u * it;
+                uint k4_loc0 = k16_loc * 4u;
+                uint k16_glob = (k4_base >> 2) + k16_loc;
+                if (sc != 0 && c_glob < pc.ncols && (k4_base + k4_loc0) < pc.k4n) {
+                    uint tw = wp[k16_glob * pc.ncols + c_glob];
+                    [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+                        uint b0 = uint(bitfieldExtract(int(tw), int(8u * g + 0u), 2) * sc) & 0xFFu;
+                        uint b1 = uint(bitfieldExtract(int(tw), int(8u * g + 2u), 2) * sc) & 0xFFu;
+                        uint b2 = uint(bitfieldExtract(int(tw), int(8u * g + 4u), 2) * sc) & 0xFFu;
+                        uint b3 = uint(bitfieldExtract(int(tw), int(8u * g + 6u), 2) * sc) & 0xFFu;
+                        shB[c_loc * SHB_STRIDE + k4_loc0 + g] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    }
+                } else {
+                    [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+                        shB[c_loc * SHB_STRIDE + k4_loc0 + g] = 0u;
+                    }
+                }
+            }
+        } else {
+            uint c_loc = tid & 63u;
+            uint k4_half = tid >> 6;
+            uint c_glob = col0 + c_loc;
+            [[unroll]] for (uint it = 0u; it < 8u; ++it) {
+                uint k4_loc = k4_half + 2u * it;
+                uint k4_glob = k4_base + k4_loc;
+                uint bval = (c_glob < pc.ncols && k4_glob < pc.k4n)
+                                ? wp[k4_glob * pc.ncols + c_glob]
+                                : 0u;
+                shB[c_loc * SHB_STRIDE + k4_loc] = bval;
+            }
+        }
+
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+        // 4 WMMA K-steps of 16 elements (4 uint32s each).
+        [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+            uint k4_sub = ks * 4u;
+#if BM == 64
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA0, mA1;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0, mB1;
+            coopMatLoad(mA0, shA, sg_m * SHA_STRIDE + k4_sub, SHA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mA1, shA, (sg_m + 16u) * SHA_STRIDE + k4_sub, SHA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB0, shB, sg_n * SHB_STRIDE + k4_sub, SHB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(mB1, shB, (sg_n + 16u) * SHB_STRIDE + k4_sub, SHB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            acc00 = coopMatMulAdd(mA0, mB0, acc00);
+            acc01 = coopMatMulAdd(mA0, mB1, acc01);
+            acc10 = coopMatMulAdd(mA1, mB0, acc10);
+            acc11 = coopMatMulAdd(mA1, mB1, acc11);
+#else
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA0;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0;
+            coopMatLoad(mA0, shA, k4_sub, SHA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB0, shB, sg_n * SHB_STRIDE + k4_sub, SHB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            acc00 = coopMatMulAdd(mA0, mB0, acc00);
+#endif
+        }
+
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    }
+
+    // Store int32 accumulators to shared memory and recombine base-256 digit planes mod STREAM_Q.
+#if BM == 64
+    coopMatStore(acc00, shC, sg_m * SHC_STRIDE + sg_n, SHC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc01, shC, sg_m * SHC_STRIDE + (sg_n + 16u), SHC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc10, shC, (sg_m + 16u) * SHC_STRIDE + sg_n, SHC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc11, shC, (sg_m + 16u) * SHC_STRIDE + (sg_n + 16u), SHC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+#else
+    coopMatStore(acc00, shC, sg_n, SHC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+    const uint64_t M50 = (1ul << 50) - 1ul;
+    [[unroll]] for (uint idx = tid; idx < R_PER_WG * BN; idx += 128u) {
+        uint r_loc = idx / BN;
+        uint c_loc = idx % BN;
+        uint r_glob = row0 + r_loc;
+        uint c_glob = col0 + c_loc;
+        if (r_glob < pc.rows && c_glob < pc.ncols) {
+            uint64_t s = 0ul;
+            uint base_m = r_loc * 8u;
+            for (int u = int(planes) - 1; u >= 0; --u) {
+                // Horner base-256 mod QS: s = (s * 256 + plane_sum) mod QS (zero mul128 calls).
+                uint64_t shifted = ((s >> 50) * QC) + ((s & M50) << 8);
+                if (shifted >= QS) shifted -= QS;
+                if (shifted >= QS) shifted -= QS;
+                int v = shC[(base_m + uint(u)) * SHC_STRIDE + c_loc];
+                s = addq(shifted, signed_to_q(int64_t(v)));
+            }
+            outv[r_glob * pc.ncols + c_glob] = s;
+        }
+    }
+}

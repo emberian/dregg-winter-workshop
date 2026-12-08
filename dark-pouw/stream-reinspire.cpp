@@ -1676,6 +1676,8 @@ void stream_pack_packed(const stream_params & p, const digest & seed, const uint
     std::vector<size_t> out_blks(jobs.size(), 0);
     std::vector<block_unit> units;
     bool all_device_ok = (engine != nullptr && engine->supports(n));
+    bool all_gpu_horner_ok = (engine != nullptr && p.ell <= 63 && engine->supports_pack_blocks_gpu(n) &&
+                              getenv("DPW_STREAM_CPU_CHAIN") == nullptr);
 
     for (size_t j = 0; j < jobs.size(); ++j) {
         stream_packed_job & job = jobs[j];
@@ -1696,11 +1698,14 @@ void stream_pack_packed(const stream_params & p, const digest & seed, const uint
         }
         for (size_t jb = 0; jb < ob; ++jb) units.push_back({j, (int) jb});
 
-        if (all_device_ok) {
+        if (entries > 0xFFFFFFFFull || (uint64_t) ob * (uint64_t) n > 0xFFFFFFFFull) {
+            all_device_ok = false;
+            all_gpu_horner_ok = false;
+        } else if (all_device_ok) {
             const size_t k_tiles = ((size_t) job.w.k + bc - 1) / bc;
             const double wmax_est = job.w.w16 ? 32768.0 : 127.0;
             const double aux_bound = (double) k_tiles * (double) bc * std::ldexp(1.0, LIMB - 1) * wmax_est;
-            if (aux_bound >= (double) (P / 2) || entries > 0xFFFFFFFFull || (uint64_t) ob * (uint64_t) n > 0xFFFFFFFFull) {
+            if (aux_bound >= (double) (P / 2)) {
                 all_device_ok = false;
             }
         }
@@ -1711,6 +1716,53 @@ void stream_pack_packed(const stream_params & p, const digest & seed, const uint
     const slot_ctx c(p, seed);
     const std::vector<const uint64_t *> keys = {ksk};
     const auto ks = c.key_slots(keys);
+
+    // Native STREAM_Q slot-domain + full-GPU Horner chain fast path (no auxiliary prime P, zero CPU NTTs, 16 KB/block readback).
+    if (all_gpu_horner_ok) {
+        std::vector<uint64_t> ksk_a_hat((size_t) p.ell * (size_t) n);
+        std::vector<uint64_t> key_slots((size_t) p.ell * (size_t) n);
+        for (int l = 0; l < p.ell; ++l) {
+            for (int s = 0; s < n; ++s) {
+                ksk_a_hat[(size_t) l * (size_t) n + (size_t) s] = c.ksk_hat[0][(size_t) l * (size_t) n + (size_t) s].w;
+                key_slots[(size_t) l * (size_t) n + (size_t) s] = ks[0][(size_t) s * (size_t) p.ell + (size_t) l];
+            }
+        }
+        const size_t gpu_batch = n >= 4096 ? 4 : (n >= 2048 ? 16 : 32);
+        std::vector<std::shared_ptr<void>> local_dev(jobs.size());
+        for (size_t j = 0; j < jobs.size(); ++j) {
+            stream_packed_job & job = jobs[j];
+            stream_weight dw = job.w;
+            if (!dw.dev) dw.dev = &local_dev[j];
+            const auto ah = c.a_hat_packed(seed, job.layer, job.w.k, job.packed_rows, bcs[j]);
+            std::vector<uint64_t> a_hat_q(ah.size());
+            for (size_t i = 0; i < ah.size(); ++i) a_hat_q[i] = ah[i].w;
+            const size_t ob = out_blks[j];
+            for (size_t jb0 = 0; jb0 < ob; jb0 += gpu_batch) {
+                const size_t cnt = std::min(gpu_batch, ob - jb0);
+                std::vector<int> jbs(cnt);
+                for (size_t i = 0; i < cnt; ++i) jbs[i] = (int) (jb0 + i);
+                std::vector<uint64_t> out_blks_v, a1_v, a2_v;
+                std::string err;
+                const double t0 = now_ms();
+                if (!engine->pack_blocks_gpu(n, p.z_bits, p.ell, a_hat_q, dw, (int) job.packed_rows, (int) bcs[j],
+                                             ksk_a_hat.data(), key_slots.data(), jbs, job.want_masks,
+                                             out_blks_v, job.want_masks ? &a1_v : nullptr, job.want_masks ? &a2_v : nullptr, err)) {
+                    GGML_ABORT("dark-pouw: stream GPU Horner pack: %s", err.c_str());
+                }
+                if (stats) {
+                    stats->engine_ms += now_ms() - t0;
+                    stats->engine_blocks += cnt;
+                }
+                std::copy(out_blks_v.begin(), out_blks_v.end(), job.out.begin() + (ptrdiff_t) (jb0 * (size_t) n));
+                if (job.want_masks) {
+                    std::copy(a1_v.begin(), a1_v.end(), job.a1.begin() + (ptrdiff_t) (jb0 * (size_t) n));
+                    std::copy(a2_v.begin(), a2_v.end(), job.a2.begin() + (ptrdiff_t) (jb0 * (size_t) n));
+                }
+            }
+        }
+        if (stats) stats->wall_ms += now_ms() - wall0;
+        return;
+    }
 
     // Resident per block: its chain inputs (n^2 words) and the next batch's from the device; no digit spectra are kept.
     const size_t per_block = (size_t) 2 * n * n * 8;
@@ -1896,6 +1948,8 @@ bool ptq1_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t
     out.col_scale.assign((size_t) n, 0.0f);
     if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
         out.w8.assign((size_t) k * (size_t) n, 0);
+        out.trits2.assign((size_t) (k / 16) * (size_t) n, 0);
+        out.trit_scales.assign((size_t) kb * (size_t) n, 0);
     } else {
         out.w16.assign((size_t) k * (size_t) n, 0);
     }
@@ -1939,6 +1993,16 @@ bool ptq1_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t
             ptq1_0_decode_trits(blk, trits);
             const int64_t k0 = bl * R;
             if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
+                out.trit_scales[(size_t) bl * (size_t) n + (size_t) col] = (uint8_t) m;
+                for (int sub = 0; sub < R / 16; ++sub) {
+                    uint32_t word = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        const int t = (int) trits[sub * 16 + j];
+                        const uint32_t code = t > 0 ? 1u : (t < 0 ? 3u : 0u);
+                        word |= code << (unsigned) (2 * j);
+                    }
+                    out.trits2[(size_t) (bl * (R / 16) + sub) * (size_t) n + (size_t) col] = word;
+                }
                 for (int e = 0; e < R; ++e) {
                     out.w8[(size_t) (k0 + e) * (size_t) n + (size_t) col] = (int8_t) ((int) trits[e] * (int) m);
                 }
@@ -1999,6 +2063,8 @@ bool q4_0_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t
     out.col_scale.assign((size_t) n, 0.0f);
     if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
         out.w8.assign((size_t) k * (size_t) n, 0);
+        out.trits2.assign((size_t) (k / 16) * (size_t) n, 0);
+        out.trit_scales.assign((size_t) kb * (size_t) n, 0);
     } else {
         out.w16.assign((size_t) k * (size_t) n, 0);
     }

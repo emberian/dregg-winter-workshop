@@ -1159,6 +1159,10 @@ stream_dev * stream_dev_open(gpu_ctx * ctx, std::string & err) {
 void stream_dev_close(stream_dev * d) { delete d; }
 
 int stream_dev_block_runs(const stream_dev *) { return 1; }
+bool stream_dev_has_wmma_i8(const stream_dev *) { return false; }
+bool stream_dev_has_ternary2(const stream_dev *) { return false; }
+bool stream_dev_has_chain_pack(const stream_dev *, int) { return false; }
+bool stream_dev_has_transpose(const stream_dev *) { return false; }
 
 stream_buf * stream_buf_new(stream_dev * d, size_t bytes, std::string & err) {
     @autoreleasepool {
@@ -1197,7 +1201,11 @@ static id<MTLComputePipelineState> stream_pso(stream_dev * d, stream_kernel k, i
     const auto key = std::make_pair((int) k, ring_n);
     const auto it = d->pso.find(key);
     if (it != d->pso.end()) return it->second;
-    static NSString * const names[SK_COUNT] = {@"stream_aux_col", @"stream_aux_dft", @"stream_aux_out", @"stream_scan"};
+    static NSString * const names[SK_COUNT] = {@"stream_aux_col", @"stream_aux_dft", @"stream_aux_out", @"stream_scan", nil, nil, nil, nil, nil, nil};
+    if (k < 0 || k >= SK_COUNT || names[k] == nil) {
+        err = "stream kernel not implemented on Metal backend";
+        return nil;
+    }
     const int n = ring_n ? ring_n : 256;
     id<MTLLibrary> lib = nil;
     const auto lit = d->libs.find(n);
