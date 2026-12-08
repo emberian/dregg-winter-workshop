@@ -11,7 +11,8 @@ use dreggference_wire::tab_escrow::{
 use keygate_broker::client::Client;
 use keygate_broker::engine::AUDIT_FILE;
 use keygate_broker::solana_policy::{
-    ChannelError, ChannelPolicy, SignedChannelPolicy, TabTickRelease,
+    custody_epoch, settle_dom, ChannelError, ChannelPolicy, SignedChannelPolicy, TabTickRelease,
+    CUSTODY_EPOCH_SECS, NO_EXPIRY_EPOCH,
 };
 use keygate_broker::{Broker, BrokerOptions, Caller, ChannelVaultError, Listeners};
 use keygate_core::audit::AuditFaults;
@@ -32,6 +33,13 @@ const WORKER: [u8; 32] = [0x71; 32];
 const WORKER_ED448: [u8; 32] = [0x72; 32];
 const PAYER_PQ_ROOT: [u8; 32] = [0x73; 32];
 const MAX_TICKS: u32 = 2_000;
+const PROGRAM_ID: [u8; 32] = [0x70; 32];
+const TEST_CLUSTER: [u8; 32] = [0x9E; 32];
+const MAINNET: [u8; 32] = [0x9F; 32];
+
+fn settle() -> [u8; 32] {
+    settle_dom(&PROGRAM_ID, &TEST_CLUSTER)
+}
 const UNIT_PRICE: u64 = 1;
 
 fn chain_id() -> [u8; 32] {
@@ -45,19 +53,30 @@ fn chain_id() -> [u8; 32] {
     )
 }
 
-fn config() -> Config {
-    Config::parse(
+/// A development broker whose configuration names `owners` as the tab-policy owners.
+fn config_with_owners(owners: &[&Ed25519KeyPair]) -> Config {
+    let owners: Vec<String> = owners
+        .iter()
+        .map(|key| format!("\"{}\"", hex::encode(key.public_key().as_ref())))
+        .collect();
+    Config::parse(&format!(
         r#"
 [broker]
 deployment = "development"
+channel_owner_pubkeys = [{}]
 
 [services.solana-rpc]
 origin = "http://127.0.0.1:8899"
 methods = ["POST"]
 buffered_paths = ["/"]
 "#,
-    )
+        owners.join(", ")
+    ))
     .unwrap()
+}
+
+fn config() -> Config {
+    config_with_owners(&[&owner()])
 }
 
 fn init() -> (TempDir, PathBuf) {
@@ -86,13 +105,15 @@ fn policy(broker: &Broker, agent_uid: u32) -> ChannelPolicy {
         channel_id: CHANNEL,
         allowance_id: ALLOWANCE,
         chain_id: cid,
+        settle_dom: settle(),
         pay_root: broker
-            .tab_pay_root(&KEY_ID, &CHANNEL, &cid, MAX_TICKS)
+            .tab_pay_root(&KEY_ID, &CHANNEL, &cid, &settle(), MAX_TICKS)
             .unwrap(),
         key_id: KEY_ID,
         owner_pubkey: owner().public_key().as_ref().try_into().unwrap(),
         broker_pubkey: broker.channel_public_key(&KEY_ID).unwrap(),
         policy_version: 1,
+        expiry_epoch: NO_EXPIRY_EPOCH,
         max_ticks: MAX_TICKS,
         unit_price: UNIT_PRICE,
         deposit_cap: 1_000_000,
@@ -123,6 +144,214 @@ fn update(tick: u32, delta_ticks: u32, cum_fee: u64, delta_fee: u64) -> TabTickR
 
 fn agent() -> Caller {
     Caller { uid: Some(AGENT) }
+}
+
+fn operator() -> Caller {
+    Caller { uid: Some(0) }
+}
+
+fn now_unix_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A self-named policy is installed only for a configured owner: a caller of the operator
+/// surface who signs with a key of their own gets nothing, on a fresh tab or an existing one.
+#[test]
+fn a_policy_signed_by_an_unpinned_key_is_never_installed() {
+    let (_dir, state) = init();
+    let broker = open(&state, None);
+    let intruder = Ed25519KeyPair::from_seed_unchecked(&[0x66; 32]).unwrap();
+    let mut theirs = policy(&broker, AGENT + 1);
+    theirs.owner_pubkey = intruder.public_key().as_ref().try_into().unwrap();
+    let self_signed = SignedChannelPolicy::sign(theirs, &intruder).unwrap();
+    assert_eq!(self_signed.verify(), Ok(()));
+    assert!(matches!(
+        broker.set_channel_policy(self_signed, operator()),
+        Err(ChannelVaultError::OwnerNotPinned)
+    ));
+    assert!(matches!(
+        broker.channel_status(&CHANNEL),
+        Err(ChannelVaultError::UnknownChannel(_))
+    ));
+    assert!(!audit_text(&state).contains("channel_policy_set"));
+
+    // The pinned owner installs; the intruder cannot replace it with a higher version either.
+    install(&broker, policy(&broker, AGENT));
+    let mut takeover = theirs;
+    takeover.policy_version = 2;
+    assert!(matches!(
+        broker.set_channel_policy(
+            SignedChannelPolicy::sign(takeover, &intruder).unwrap(),
+            operator()
+        ),
+        Err(ChannelVaultError::OwnerNotPinned)
+    ));
+    assert_eq!(broker.channel_status(&CHANNEL).unwrap().policy.agent_uid, AGENT);
+    drop(broker);
+
+    // A broker configured with no owners installs no operator policy at all.
+    let (_dir, state) = init();
+    let unconfigured =
+        Broker::open(&state, config_with_owners(&[]), BrokerOptions::default()).unwrap();
+    assert!(matches!(
+        unconfigured.set_channel_policy(
+            SignedChannelPolicy::sign(policy(&unconfigured, AGENT), &owner()).unwrap(),
+            operator()
+        ),
+        Err(ChannelVaultError::OwnerNotPinned)
+    ));
+}
+
+/// `expiry_epoch` is enforced on the broker's clock at install and at every release. The
+/// broker's clock is the later of the system time and the latest time the tab's ledger has
+/// recorded, so the test moves the ledger ahead of the expiry to stand for elapsed time.
+#[test]
+fn an_expired_policy_is_not_installed_and_releases_no_tick() {
+    let (_dir, state) = init();
+    let today = custody_epoch(now_unix_s());
+    {
+        let broker = open(&state, None);
+        let mut stale = policy(&broker, AGENT);
+        stale.expiry_epoch = today - 2;
+        assert!(matches!(
+            broker.set_channel_policy(
+                SignedChannelPolicy::sign(stale, &owner()).unwrap(),
+                operator()
+            ),
+            Err(ChannelVaultError::Channel(ChannelError::PolicyExpired { .. }))
+        ));
+        assert!(matches!(
+            broker.channel_status(&CHANNEL),
+            Err(ChannelVaultError::UnknownChannel(_))
+        ));
+
+        let mut short = policy(&broker, AGENT);
+        short.expiry_epoch = today + 1;
+        install(&broker, short);
+        broker
+            .release_tab_tick(agent(), &update(10, 10, 10, 10).to_dcbor_bytes())
+            .unwrap();
+    }
+
+    let path = state.join("channels").join(hex::encode(CHANNEL) + ".json");
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["last_unix_s"] = ((today + 3) * CUSTODY_EPOCH_SECS).into();
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    let broker = open(&state, None);
+    let audit_before = audit_text(&state);
+    let refused = broker.release_tab_tick(agent(), &update(20, 10, 20, 10).to_dcbor_bytes());
+    assert!(
+        matches!(
+            refused,
+            Err(ChannelVaultError::Channel(ChannelError::PolicyExpired {
+                current_epoch,
+                expiry_epoch,
+            })) if current_epoch == today + 3 && expiry_epoch == today + 1
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(broker.channel_status(&CHANNEL).unwrap().last_tick, 10);
+    assert_eq!(audit_text(&state), audit_before);
+
+    // Only a later policy from the owner restores release.
+    let mut renewed = policy(&broker, AGENT);
+    renewed.policy_version = 2;
+    renewed.expiry_epoch = today + 3;
+    install(&broker, renewed);
+    broker
+        .release_tab_tick(agent(), &update(20, 10, 20, 10).to_dcbor_bytes())
+        .unwrap();
+}
+
+/// The PayWord chain and the policy belong to one deployment: the same tab terms on a twin
+/// deployment get another chain, and a policy cannot be pointed at it.
+#[test]
+fn a_tab_is_bound_to_one_settlement_domain() {
+    let (_dir, state) = init();
+    let broker = open(&state, None);
+    let mainnet = settle_dom(&PROGRAM_ID, &MAINNET);
+    let test_root = broker
+        .tab_pay_root(&KEY_ID, &CHANNEL, &chain_id(), &settle(), MAX_TICKS)
+        .unwrap();
+    let main_root = broker
+        .tab_pay_root(&KEY_ID, &CHANNEL, &chain_id(), &mainnet, MAX_TICKS)
+        .unwrap();
+    assert_ne!(test_root, main_root);
+    assert!(broker
+        .tab_pay_root(&KEY_ID, &CHANNEL, &chain_id(), &[0; 32], MAX_TICKS)
+        .is_err());
+
+    // A policy that names mainnet but carries the test cluster's root is refused.
+    let mut crossed = policy(&broker, AGENT);
+    crossed.settle_dom = mainnet;
+    assert!(matches!(
+        broker.set_channel_policy(
+            SignedChannelPolicy::sign(crossed, &owner()).unwrap(),
+            operator()
+        ),
+        Err(ChannelVaultError::PayRootMismatch)
+    ));
+
+    let installed = policy(&broker, AGENT);
+    install(&broker, installed);
+    let released = broker
+        .release_tab_tick(agent(), &update(40, 40, 40, 40).to_dcbor_bytes())
+        .unwrap();
+
+    // The tick released for the test cluster is not a preimage of the mainnet twin's chain.
+    let mut twin = TabTickVerifier::new(
+        CHANNEL,
+        ALLOWANCE,
+        installed.chain_id,
+        main_root,
+        MAX_TICKS,
+        UNIT_PRICE,
+        4_096,
+    )
+    .unwrap();
+    assert!(twin.verify_wire_tick(&released.frame_wire).is_err());
+
+    // The installed tab cannot be moved to mainnet, and its policy opens no mainnet escrow.
+    let mut moved = installed;
+    moved.policy_version = 2;
+    moved.settle_dom = mainnet;
+    moved.pay_root = main_root;
+    assert!(matches!(
+        broker.set_channel_policy(
+            SignedChannelPolicy::sign(moved, &owner()).unwrap(),
+            operator()
+        ),
+        Err(ChannelVaultError::Channel(ChannelError::PolicyIdentityMismatch))
+    ));
+    let open_args = OpenPqTabArgs {
+        nonce: [1; 32],
+        allowance_id: ALLOWANCE,
+        pay_root: installed.pay_root,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
+        expiry_slot: 5_000,
+        claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+        payer_pq_root: PAYER_PQ_ROOT,
+        worker_ed448_id: WORKER_ED448,
+        model_id: 1,
+        payment_decimals: 9,
+    };
+    assert_eq!(
+        installed.authorize_open_pq_tab(
+            &WORKER,
+            &open_args,
+            10,
+            &NATIVE_SOL_MINT,
+            &mainnet,
+            custody_epoch(now_unix_s()),
+        ),
+        Err(ChannelError::SettlementDomainMismatch)
+    );
 }
 
 fn audit_text(state: &Path) -> String {
@@ -173,7 +402,14 @@ fn releases_canonical_drgtab01_tick_audits_first_and_settles_on_escrow() {
         payment_decimals: 9,
     };
     assert_eq!(
-        policy.authorize_open_pq_tab(&WORKER, &open_args, 10, &NATIVE_SOL_MINT),
+        policy.authorize_open_pq_tab(
+            &WORKER,
+            &open_args,
+            10,
+            &NATIVE_SOL_MINT,
+            &settle(),
+            custody_epoch(now_unix_s()),
+        ),
         Ok(u64::from(MAX_TICKS) * UNIT_PRICE)
     );
     let mut escrow = TabEscrow::opened(
@@ -315,7 +551,7 @@ fn restart_keeps_tick_fee_and_velocity_window() {
     assert_eq!(broker.channel_public_key(&KEY_ID).unwrap(), first_key);
     assert_eq!(
         broker
-            .tab_pay_root(&KEY_ID, &CHANNEL, &chain_id(), MAX_TICKS)
+            .tab_pay_root(&KEY_ID, &CHANNEL, &chain_id(), &settle(), MAX_TICKS)
             .unwrap(),
         first_root
     );
@@ -431,6 +667,7 @@ async fn agent_releases_ticks_over_the_socket_and_strangers_cannot() {
             key_id: KEY_ID,
             tab_id: CHANNEL,
             chain_id: cid,
+            settle_dom: settle(),
             max_ticks: MAX_TICKS,
         })
         .await

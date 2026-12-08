@@ -99,7 +99,8 @@ pub enum Request {
         key_id: [u8; 32],
     },
     /// Operator: derive the deterministic `DRGTAB01` PayWord `pay_root = H^{max_ticks}(pay_seed)`
-    /// for `(key_id, tab_id, chain_id, max_ticks)` without exporting `pay_seed`.
+    /// for `(key_id, tab_id, chain_id, settle_dom, max_ticks)` without exporting `pay_seed`.
+    /// `settle_dom` names the deployment (program and cluster) the tab settles on.
     TabPayRoot {
         #[serde(with = "crate::hexser")]
         key_id: [u8; 32],
@@ -107,6 +108,8 @@ pub enum Request {
         tab_id: [u8; 32],
         #[serde(with = "crate::hexser")]
         chain_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        settle_dom: [u8; 32],
         max_ticks: u32,
     },
     /// Operator: install or replace an owner-signed `DRGTAB01` tab policy.
@@ -151,10 +154,14 @@ pub enum Request {
         allowance_id: [u8; 32],
         #[serde(with = "crate::hexser")]
         chain_id: [u8; 32],
+        /// Settlement domain (program and cluster) of the tab's escrow.
+        #[serde(with = "crate::hexser")]
+        settle_dom: [u8; 32],
         #[serde(with = "crate::hexser")]
         key_id: [u8; 32],
         agent_uid: u32,
         epoch: u64,
+        /// Last custody epoch (broker clock, one UTC day each) the tab may spend in.
         expiry_epoch: u64,
         max_ticks: u32,
         unit_price: u64,
@@ -378,8 +385,11 @@ pub enum Response {
         #[serde(with = "crate::hexser")]
         chain_id: [u8; 32],
         #[serde(with = "crate::hexser")]
+        settle_dom: [u8; 32],
+        #[serde(with = "crate::hexser")]
         pay_root: [u8; 32],
         policy_version: u64,
+        expiry_epoch: u64,
         last_tick: u32,
         max_ticks: u32,
         unit_price: u64,

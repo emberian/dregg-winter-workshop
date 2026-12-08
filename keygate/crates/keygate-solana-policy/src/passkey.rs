@@ -35,6 +35,10 @@
 //!
 //! Binding `(channel_id, spend_cap, expiry_epoch)` prevents a single passkey tap from enrolling
 //! unlimited channels, inflating cumulative lamport caps, or outliving its authorized expiry.
+//! `epoch` is the delegation's version: each one a tab accepts is higher than the last.
+//! `expiry_epoch` is a [`crate::channel::custody_epoch`] on the broker's clock; the broker copies
+//! it into the installed [`crate::channel::ChannelPolicy`], which refuses tab opens and tick
+//! releases after it.
 //!
 //! On the zero-knowledge [`PasskeyProof::ZkBundle`] path, the bundle carries an unlinkable
 //! per-channel commitment `key_commitment = SHA-256(COSE_Key || commitment_blind)` proved inside

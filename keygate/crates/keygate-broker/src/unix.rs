@@ -432,10 +432,12 @@ async fn channel_request(
             key_id,
             tab_id,
             chain_id,
+            settle_dom,
             max_ticks,
         } => {
             operator?;
-            let pay_root = broker.tab_pay_root(&key_id, &tab_id, &chain_id, max_ticks)?;
+            let pay_root =
+                broker.tab_pay_root(&key_id, &tab_id, &chain_id, &settle_dom, max_ticks)?;
             Ok(Response::TabPayRoot { pay_root })
         }
         Request::ChannelSetPolicy { signed_policy } => {
@@ -489,6 +491,7 @@ async fn channel_request(
             channel_id,
             allowance_id,
             chain_id,
+            settle_dom,
             key_id,
             agent_uid,
             epoch,
@@ -536,6 +539,7 @@ async fn channel_request(
                 channel_id,
                 allowance_id,
                 chain_id,
+                settle_dom,
                 key_id,
                 agent_uid,
                 epoch,
@@ -584,8 +588,10 @@ async fn channel_request(
                 signer_pubkey: status.policy.broker_pubkey,
                 allowance_id: status.policy.allowance_id,
                 chain_id: status.policy.chain_id,
+                settle_dom: status.policy.settle_dom,
                 pay_root: status.policy.pay_root,
                 policy_version: status.policy.policy_version,
+                expiry_epoch: status.policy.expiry_epoch,
                 last_tick: status.last_tick,
                 max_ticks: status.policy.max_ticks,
                 unit_price: status.policy.unit_price,
