@@ -1,11 +1,10 @@
-// Native STREAM_Q slot-domain mask polynomials of one output block (no auxiliary prime P, no 2-limb split).
+// Native STREAM_Q slot-domain column spectra (no auxiliary prime P, no 2-limb split).
 //
 // Matches slot_ctx::{packed_col_spectra, packed_mask_rows} in stream-reinspire.cpp bit-for-bit:
-//   OP_COLSPEC (1): one workgroup per column col = jb + i < ncols: computes F_hat[col * N + u] =
-//                   n^{-1} sum_{tb} a_hat[tb * N + u] * NTT_q(w~_{tb, col})[u] mod QS.
-//   OP_FROM_F  (2): one workgroup per column i of block jb: reads F_hat[col * N + u], applies the exact slot-domain
-//                   rotation psi_q^{-((2u+1) * shift) mod 2N} with ZERO NTTs, and writes coalesced S[i * N + u].
-//   OP_DIRECT  (0): computes F_hat[col] directly and writes rotated S[i * N + u] (used under verify-twice).
+//   OP_COLSPEC (1): one workgroup per column col = jb + i < ncols in a <= N-column chunk: computes F_hat[col][u] =
+//                   n^{-1} sum_{tb} a_hat[tb * N + u] * NTT_q(w~_{tb, col})[u] mod QS and writes coalesced S[i * N + u]
+//                   for 1-time cold-miss transpose into slot-major F_T[u * ncols + col].
+//   OP_DIRECT  (0): computes F_hat[col] directly and writes rotated S[i * N + u] (used when F_hat cache is bypassed, e.g. verify-twice).
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "stream_common.glsl"
@@ -14,17 +13,14 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 1) writeonly buffer SB { uint64_t S[]; };
 layout(set = 0, binding = 2) readonly buffer WB { uint wp[]; };
 layout(set = 0, binding = 3) readonly buffer AB { uint64_t ahat[]; };
-layout(set = 0, binding = 4) buffer FB { uint64_t F[]; };
 layout(push_constant) uniform Push {
-    uint jb;    // output block (OP_DIRECT, OP_FROM_F) or first column (OP_COLSPEC)
+    uint jb;    // output block (OP_DIRECT) or first column of chunk (OP_COLSPEC)
     uint ncols;
     uint kdim;
     uint mode;  // bit 0: 2-bit packed ternary PTQ1_0, bit 1: int16 weights, bits 2..15: block_cols (0 => N), bits 16..29: packed_rows (0 => 1), bits 30..31: op
 } pc;
 
-const uint OP_DIRECT = 0u;
 const uint OP_COLSPEC = 1u;
-const uint OP_FROM_F = 2u;
 
 int wval(uint col, uint k) {
     if (k >= pc.kdim) {
@@ -99,7 +95,7 @@ void main() {
         uint64_t fhat[EPC];
         col_spec_q(col, bc, t, fhat);
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-            F[col * N + t + WG * q] = fhat[q];
+            S[i * N + t + WG * q] = fhat[q];
         }
         return;
     }
@@ -115,19 +111,6 @@ void main() {
     uint row_slot = pr == 1u ? 0u : (flat_idx / pc.ncols);
     uint col = pr == 1u ? flat_idx : (flat_idx - row_slot * pc.ncols);
     uint shift = row_slot * bc;
-
-    if (op == OP_FROM_F) {
-        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-            uint u = t + WG * q;
-            uint64_t val = F[col * N + u];
-            if (shift != 0u) {
-                uint e = (2u * N - (((2u * u + 1u) * shift) & (2u * N - 1u))) & (2u * N - 1u);
-                val = mul_tw_q(val, TWQ_POW + 2u * e);
-            }
-            S[i * N + u] = val;
-        }
-        return;
-    }
 
     uint64_t fhat[EPC];
     col_spec_q(col, bc, t, fhat);

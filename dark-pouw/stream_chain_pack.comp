@@ -9,9 +9,9 @@
 //     negacyclic NTT mod QS, writing coefficient-domain `out_blocks[bi * N + idx]` (16 KB/block at N = 2048).
 //
 // Fast path (N = 2048, 4096):
-//   - Zero-reduction 10-mul32 Harvey-lazy Shoup NTT (`mul_shoup_q_lazy`: zero mid-NTT `red_2q` across all 11/12 stages,
-//     zero 64-bit shifts, zero multiplies for `q * QS` and `fold64`) + pure-32-bit `u128_mac` over 256 KB L1-resident
-//     `u64vec2 ksk_buf`.
+//   - Zero-reduction 8-mul32 Harvey-lazy Shoup NTT (`mul_shoup_q_lazy`: zero mid-NTT `red_2q` across all 11/12 stages,
+//     zero 64-bit shifts, zero multiplies for `q * QS` and `fold64_lazy`) + native 64-bit-carry `u128_mac` over 256 KB
+//     L1-resident `u64vec2 ksk_buf` and K-tiled `O` (zero standalone SK_TRANSPOSE round-trip).
 //   - Fused register-level s = 0..2 radix-8 input pass (0 LDS round-trip before s = 0), 1-shift XOR LDS swizzle
 //     eliminating 64-way bank collisions on bit-reversed stage-0 writes, looped s = 3, 6 radix-8 middle stages,
 //     and fused s = 9..10/11 output pass directly into `ksk_mac_slot` (37 barriers/step vs 74 prior radix-4 / 109
@@ -37,12 +37,12 @@ layout(push_constant) uniform Push {
 
 shared uint64_t sh_acc[N];
 
-// Fold dv (< 35 * QS) to canonical [0, QS) with 0 multiplies, then MAC against both ksk_a_hat and key_slots.
-// Canonical dv < QS guarantees hi < 2^58 for all ell <= 63 without any periodic mid-loop reduction.
+// Lazy-fold dv (< 46 * QS) into [0, QS + 64 * QC) with 0 multiplies and 0 compare/cndmask, then MAC against
+// both ksk_a_hat and key_slots (dv * ak < 1.000001 * 2^116 => hi < 2^58 for all ell <= 63).
 void ksk_mac_slot(inout uint64_t ch, inout uint64_t cl, inout uint64_t xh, inout uint64_t xl,
                   uint64_t dv_raw, uint l, uint s, bool minus, uint z_off) {
     uint sk = (minus ? (N - 1u - s) : s) + z_off;
-    uint64_t dv = fold64(dv_raw);
+    uint64_t dv = fold64_lazy(dv_raw);
     u64vec2 ak = ksk_buf[l * N + sk];
     u128_mac(ch, cl, dv, ak.x);
     u128_mac(xh, xl, dv, ak.y);
@@ -69,7 +69,7 @@ uint64_t mul_tiny_tw(int64_t d, uint idx, uint z_off) {
 }
 
 #if LOGN == 11
-// Fused zero-reduction s = 9..10 radix-4 DIT butterfly on swizzled `sh` (L = 512, outputs in [0, 32 * QS)).
+// Fused zero-reduction s = 9..10 radix-4 DIT butterfly on swizzled `sh` (L = 512, outputs in [0, 42 * QS)).
 // `z_off` is a runtime-uniform loop-dependent 0 preventing LICM from hoisting L0-resident twiddles across ki/l loops.
 void radix4_s9_lazy(uint bf, bool inv, uint z_off, out uint64_t r0, out uint64_t r1, out uint64_t r2, out uint64_t r3) {
     uint bfa = bf + z_off;
@@ -82,18 +82,18 @@ void radix4_s9_lazy(uint bf, bool inv, uint z_off, out uint64_t r0, out uint64_t
     uint64_t w0 = tab[o0], w0s = tab[o0 + 1u];
     uint64_t t1 = mul_shoup_q_lazy(a1, w0, w0s);
     uint64_t t3 = mul_shoup_q_lazy(a3, w0, w0s);
-    uint64_t b0 = a0 + t1; uint64_t b1 = a0 + Q3 - t1;
-    uint64_t b2 = a2 + t3; uint64_t b3 = a2 + Q3 - t3;
+    uint64_t b0 = a0 + t1; uint64_t b1 = a0 + Q4 - t1;
+    uint64_t b2 = a2 + t3; uint64_t b3 = a2 + Q4 - t3;
 
     uint64_t u2 = mul_tw_q_lazy(b2, twq_w2_off(bfa, inv));
     uint64_t u3 = mul_tw_q_lazy(b3, twq_w2_off(bfa + 512u, inv));
     r0 = b0 + u2;
     r1 = b1 + u3;
-    r2 = b0 + Q3 - u2;
-    r3 = b1 + Q3 - u3;
+    r2 = b0 + Q4 - u2;
+    r3 = b1 + Q4 - u3;
 }
 #elif LOGN == 12
-// Fused zero-reduction s = 9..11 radix-8 DIT butterfly on swizzled `sh` (L = 512, outputs in [0, 35 * QS)).
+// Fused zero-reduction s = 9..11 radix-8 DIT butterfly on swizzled `sh` (L = 512, outputs in [0, 46 * QS)).
 void radix8_s9_lazy(uint bf, bool inv, uint z_off,
                     out uint64_t r0, out uint64_t r1, out uint64_t r2, out uint64_t r3,
                     out uint64_t r4, out uint64_t r5, out uint64_t r6, out uint64_t r7) {
@@ -113,33 +113,33 @@ void radix8_s9_lazy(uint bf, bool inv, uint z_off,
     uint64_t t3 = mul_shoup_q_lazy(a3, w0, w0s);
     uint64_t t5 = mul_shoup_q_lazy(a5, w0, w0s);
     uint64_t t7 = mul_shoup_q_lazy(a7, w0, w0s);
-    uint64_t b0 = a0 + t1; uint64_t b1 = a0 + Q3 - t1;
-    uint64_t b2 = a2 + t3; uint64_t b3 = a2 + Q3 - t3;
-    uint64_t b4 = a4 + t5; uint64_t b5 = a4 + Q3 - t5;
-    uint64_t b6 = a6 + t7; uint64_t b7 = a6 + Q3 - t7;
+    uint64_t b0 = a0 + t1; uint64_t b1 = a0 + Q4 - t1;
+    uint64_t b2 = a2 + t3; uint64_t b3 = a2 + Q4 - t3;
+    uint64_t b4 = a4 + t5; uint64_t b5 = a4 + Q4 - t5;
+    uint64_t b6 = a6 + t7; uint64_t b7 = a6 + Q4 - t7;
 
     uint o10 = twq_w2_off(bfa * 2u, inv);
     uint64_t w10 = tab[o10], w10s = tab[o10 + 1u];
     uint64_t u2 = mul_shoup_q_lazy(b2, w10, w10s);
     uint64_t u6 = mul_shoup_q_lazy(b6, w10, w10s);
-    uint64_t c0 = b0 + u2; uint64_t c2 = b0 + Q3 - u2;
-    uint64_t c4 = b4 + u6; uint64_t c6 = b4 + Q3 - u6;
+    uint64_t c0 = b0 + u2; uint64_t c2 = b0 + Q4 - u2;
+    uint64_t c4 = b4 + u6; uint64_t c6 = b4 + Q4 - u6;
 
     uint o11 = twq_w2_off(bfa * 2u + 1024u, inv);
     uint64_t w11 = tab[o11], w11s = tab[o11 + 1u];
     uint64_t u3 = mul_shoup_q_lazy(b3, w11, w11s);
     uint64_t u7 = mul_shoup_q_lazy(b7, w11, w11s);
-    uint64_t c1 = b1 + u3; uint64_t c3 = b1 + Q3 - u3;
-    uint64_t c5 = b5 + u7; uint64_t c7 = b5 + Q3 - u7;
+    uint64_t c1 = b1 + u3; uint64_t c3 = b1 + Q4 - u3;
+    uint64_t c5 = b5 + u7; uint64_t c7 = b5 + Q4 - u7;
 
     uint64_t v4 = mul_tw_q_lazy(c4, twq_w2_off(bfa, inv));
     uint64_t v5 = mul_tw_q_lazy(c5, twq_w2_off(bfa + 512u, inv));
     uint64_t v6 = mul_tw_q_lazy(c6, twq_w2_off(bfa + 1024u, inv));
     uint64_t v7 = mul_tw_q_lazy(c7, twq_w2_off(bfa + 1536u, inv));
-    r0 = c0 + v4; r4 = c0 + Q3 - v4;
-    r1 = c1 + v5; r5 = c1 + Q3 - v5;
-    r2 = c2 + v6; r6 = c2 + Q3 - v6;
-    r3 = c3 + v7; r7 = c3 + Q3 - v7;
+    r0 = c0 + v4; r4 = c0 + Q4 - v4;
+    r1 = c1 + v5; r5 = c1 + Q4 - v5;
+    r2 = c2 + v6; r6 = c2 + Q4 - v6;
+    r3 = c3 + v7; r7 = c3 + Q4 - v7;
 }
 #endif
 
@@ -183,7 +183,7 @@ void main() {
     // Step k = m - 1: c1 = INTT_q(w_hat[m - 1]), digit spectra are identically zero.
     [[dont_unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint s = t + WG * q;
-        sh[rev(s)] = O[base_w + (m - 1u) * N + s];
+        sh[rev(s)] = O[base_w + o_tile_off(m - 1u, s)];
     }
     cyc_q_compact(true, t);
     [[dont_unroll]] for (uint q = 0u; q < EPC; ++q) {
@@ -229,9 +229,10 @@ void main() {
         }
 
         uint64_t c_lo[EPC], c_hi[EPC], x_lo[EPC], x_hi[EPC];
+        uint k_base = base_w + (((k >> O_TK_BITS) * N) << O_TK_BITS) + (k & O_TK_MASK);
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
             uint s = t + WG * q;
-            c_lo[q] = O[base_w + k * N + s];
+            c_lo[q] = O[k_base + (s << O_TK_BITS)];
             c_hi[q] = 0ul;
             x_lo[q] = 0ul;
             x_hi[q] = 0ul;
@@ -549,9 +550,10 @@ void main() {
         }
 
         uint64_t c_lo[EPC], c_hi[EPC], x_lo[EPC], x_hi[EPC];
+        uint k_base = base_w + (((k >> O_TK_BITS) * N) << O_TK_BITS) + (k & O_TK_MASK);
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
             uint s = t + WG * q;
-            c_lo[q] = O[base_w + k * N + s];
+            c_lo[q] = O[k_base + (s << O_TK_BITS)];
             c_hi[q] = 0ul;
             x_lo[q] = 0ul;
             x_hi[q] = 0ul;
