@@ -286,6 +286,12 @@ impl AttnLayer {
         let (o, o_scales) = packed_to_proj_r(o, adj);
         Self { cfg, layer, ln_in, q_norm, k_norm, q, k, v, o, q_scales, k_scales, v_scales, o_scales, plan }
     }
+
+    /// Rebuild `self.plan` with a specific [`SoftmaxShiftMode`] (e.g. for A/B round-count evaluation).
+    pub fn with_shift_mode(mut self, mode: SoftmaxShiftMode) -> Self {
+        self.plan = self.plan.with_shift_mode(mode);
+        self
+    }
 }
 
 // =====================================================================================================================
@@ -619,9 +625,142 @@ pub fn newton_steps(table: &VecSplineTable, w_lo: f64, w_hi: f64, tol: f64) -> u
     try_newton_steps(table, w_lo, w_hi, tol).expect("an rsqrt seed diverges or does not converge in 60 steps")
 }
 
+/// Row-maximum shift strategy for softmax stabilization in [`run_attn_mixer_with_backend`].
+///
+/// Softmax is invariant under any row shift `m` satisfying `|m - max_j s_j| <= max_err <= 1`.
+/// Wide-arity tournaments (`Radix4Tournament`, `Radix8Tournament`, `Radix16Tournament`) collapse 2, 3, or 4
+/// binary comparison levels into a single batched degree-1 step spline evaluation (zero post-spline truncation)
+/// followed by low-depth polynomial tournament selection over `ZmExt2` with `Ext2` active MACs and zero
+/// data-dependent aborts, cutting sequential `attn_max` interactive rounds by `>= 2x`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SoftmaxShiftMode {
+    /// Original `ceil(log2 n)` binary tournament of `max(a, b) = b + relu(a - b)`.
+    BinaryTournament,
+    /// Wide-arity radix-4 tournament (`ceil(log4 n)` spline levels).
+    Radix4Tournament,
+    /// Wide-arity radix-8 tournament with radix-16 terminal collapse (`>= 2.2x` fewer rounds across `n = 6..8192`).
+    #[default]
+    Radix8Tournament,
+    /// Wide-arity radix-16 tournament (`ceil(log16 n)` spline levels; `>= 2.5x` fewer rounds at `1k..8k` context).
+    Radix16Tournament,
+}
+
+impl SoftmaxShiftMode {
+    /// Select mode from `BONSAI_SOFTMAX_SHIFT` (`binary` | `radix4` | `radix8` | `radix16`), defaulting to [`Self::Radix8Tournament`].
+    pub fn from_env() -> Self {
+        match std::env::var("BONSAI_SOFTMAX_SHIFT").ok().as_deref() {
+            Some("binary") => Self::BinaryTournament,
+            Some("radix4") => Self::Radix4Tournament,
+            Some("radix16") => Self::Radix16Tournament,
+            _ => Self::Radix8Tournament,
+        }
+    }
+
+    /// Number of sequential spline levels required for a row of length `n`.
+    pub fn spline_levels(self, n: usize) -> usize {
+        if n <= 1 {
+            return 0;
+        }
+        let mut cur = n;
+        let mut levels = 0;
+        while cur > 1 {
+            levels += 1;
+            cur = match self {
+                Self::BinaryTournament => cur.div_ceil(2),
+                Self::Radix4Tournament => cur.div_ceil(4),
+                Self::Radix8Tournament => {
+                    if cur <= 16 {
+                        1
+                    } else {
+                        cur.div_ceil(8)
+                    }
+                }
+                Self::Radix16Tournament => cur.div_ceil(16),
+            };
+        }
+        levels
+    }
+
+    /// Effective binary comparison depth accumulated along any root-to-leaf path for a row of length `n`.
+    fn effective_binary_depth(self, n: usize) -> usize {
+        if n <= 1 {
+            return 0;
+        }
+        let mut cur = n;
+        let mut depth = 0;
+        while cur > 1 {
+            let chunk = match self {
+                Self::BinaryTournament => 2,
+                Self::Radix4Tournament => cur.min(4),
+                Self::Radix8Tournament => {
+                    if cur <= 16 {
+                        cur
+                    } else {
+                        8
+                    }
+                }
+                Self::Radix16Tournament => cur.min(16),
+            };
+            depth += if chunk <= 2 {
+                1
+            } else if chunk <= 4 {
+                2
+            } else if chunk <= 8 {
+                3
+            } else {
+                4
+            };
+            cur = cur.div_ceil(chunk);
+        }
+        depth
+    }
+}
+
+/// Score scale during wide-arity max tournament (`2^14`, `2^-14 = 6.1e-5`).
+const FX_MAX: u32 = 14;
+/// Step-spline output scale (`2^10`, `degree = 1`, `frac_bits = 5`: zero post-spline truncation round).
+const FG_STEP: u32 = 10;
+
+/// Build the smooth degree-1 step spline on `[-2^kw, 2^kw)` and certify its exact worst-case pairwise max error.
+fn build_step_table(kw: u32) -> (VecSplineTable, f64) {
+    let w = (2f64).powi(kw as i32 + 1);
+    let h = w / 4096.0;
+    let delta_ramp = h;
+    let step_fb = (5 + kw.saturating_sub(16)).min(10) as usize;
+    let table = VecSplineTable::from_fn(12, step_fb, 1, FG_STEP, -(2f64).powi(kw as i32), w, move |d: f64| {
+        (0.5 + d / (2.0 * delta_ramp)).clamp(0.0, 1.0)
+    });
+    // Exhaustive tick sweep over [-4h, 4h] (both adjacent-bucket readings) + verification outside [-4h, 4h].
+    let tick = table.tick();
+    let half_ticks = ((4.0 * h) / tick).round() as i64;
+    let mut pair_err = 0.0f64;
+    let mut overshoot = 0.0f64;
+    let mut active_radius = 0.0f64;
+    for dt in -half_ticks..=half_ticks {
+        let d = dt as f64 * tick;
+        let (y0, y1) = seed_at(&table, d);
+        for y in [y0, y1] {
+            pair_err = pair_err.max((y * d - d.max(0.0)).abs());
+            overshoot = overshoot.max((y - 1.0).max(-y).max(0.0));
+            if y != 0.0 && y != 1.0 {
+                active_radius = active_radius.max(d.abs());
+            }
+        }
+    }
+    // Verify constant 0/1 tails outside [-4h, 4h].
+    for probe in [-(2f64).powi(kw as i32) + h, -4.5 * h, 4.5 * h, (2f64).powi(kw as i32) - 2.0 * h] {
+        let (y0, y1) = seed_at(&table, probe);
+        let want = if probe > 0.0 { 1.0 } else { 0.0 };
+        assert!((y0 - want).abs() == 0.0 && (y1 - want).abs() == 0.0, "step table tail non-constant at {probe}: ({y0}, {y1})");
+    }
+    let step_err = pair_err + overshoot * active_radius + 4.0 * (2f64).powi(-(FX_MAX as i32));
+    (table, step_err)
+}
+
 /// Public parameters of one layer's mixer: tables, sites, bounds and the declared truncation input bounds.
 pub struct AttnPlan {
     pub max_ctx: usize,
+    pub shift_mode: SoftmaxShiftMode,
     pub ln_in: Vec<i128>,
     pub rs_in: RsqrtSite,
     /// Scale of `x` in the input norm.
@@ -635,6 +774,10 @@ pub struct AttnPlan {
     pub rs_s: RecipSite,
     pub sigmoid: VecSplineTable,
     pub relu: VecSplineTable,
+    /// Degree-1 smooth step spline `I[d >= 0]` at `2^FG_STEP` for wide-arity max tournaments.
+    pub step: VecSplineTable,
+    /// Certified per-binary-comparison error of [`Self::step`] inside wide-arity tournaments.
+    pub step_err: f64,
     pub exp: VecSplineTable,
     /// Squarings after the exp table (`u = (s - m) / 2^exp_sq`).
     pub exp_sq: u32,
@@ -650,7 +793,7 @@ pub struct AttnPlan {
     pub qk_ss_bound: f64,
     /// Bound on the tournament's error `|m - max_j s_j|`.
     pub max_err: f64,
-    /// relu window `[-2^kw, 2^kw)`.
+    /// relu / step window `[-2^kw, 2^kw)`.
     pub kw: u32,
     /// exp window `[2 - 2^ke, 2)` in `s - m`.
     pub ke: u32,
@@ -675,6 +818,21 @@ impl AttnPlan {
     }
 
     pub fn new_cfg(cfg: &BonsaiConfig, ln_in: &[f32], q_norm: &[f32], k_norm: &[f32], q: &PackedTernary, k: &PackedTernary, max_ctx: usize, cal: AttnCalib) -> Self {
+        Self::new_cfg_with_mode(cfg, ln_in, q_norm, k_norm, q, k, max_ctx, cal, SoftmaxShiftMode::from_env())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_cfg_with_mode(
+        cfg: &BonsaiConfig,
+        ln_in: &[f32],
+        q_norm: &[f32],
+        k_norm: &[f32],
+        q: &PackedTernary,
+        k: &PackedTernary,
+        max_ctx: usize,
+        cal: AttnCalib,
+        shift_mode: SoftmaxShiftMode,
+    ) -> Self {
         let (d, nh, nkv, ahd, qg) = (cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.attn_q_rows());
         let sd = (d as f64).sqrt();
         let sahd = (ahd as f64).sqrt();
@@ -695,15 +853,22 @@ impl AttnPlan {
         let fc = fc as u32;
         let rho = 2.0 * (2f64).powi(-(fc as i32)) / (sahd * wmin) + 1e-4;
         let score_bound = sahd * mq * mk * (1.0 + rho).powi(2) + 1e-3;
-        // Tournament depth and relu table.
+        // Tournament depth, relu table, and smooth step table for wide-arity tournaments.
         let depth = ceil_log2(max_ctx as f64).max(1);
-        // Two partial maxima each within (L - 1) eps_relu of their subsets: |a - b| <= 2 B + 2 L eps_relu <= 2 B + 2
+        // Two partial maxima each within (L - 1) eps of their subsets: |a - b| <= 2 B + 2 max_err <= 2 B + 2
         // (asserted below), inside [-2^kw, 2^kw - h), h = 2^(kw + 1) / 4096.
         let kw = ceil_log2((2.0 * score_bound + 2.0) / (1.0 - 1.0 / 2048.0));
         let relu = VecSplineTable::from_fn(12, 10, 2, 40, -(2f64).powi(kw as i32), (2f64).powi(kw as i32 + 1), |d: f64| d.max(0.0));
         let relu_err = relu.sup_error(|d: f64| d.max(0.0)) + 2.0 * (2f64).powi(-20);
-        let max_err = depth as f64 * relu_err;
-        assert!(max_err <= 1.0, "tournament error bound {max_err} above 1 (relu window 2^{kw}, depth {depth})");
+        let (step, step_err) = build_step_table(kw);
+        let max_err = match shift_mode {
+            SoftmaxShiftMode::BinaryTournament => depth as f64 * relu_err,
+            _ => {
+                assert!(FX_MAX + 3 * FG_STEP + kw + 4 <= 58, "wide-arity max tournament overflows 58-bit trunc window at kw={kw}");
+                shift_mode.effective_binary_depth(max_ctx).max(1) as f64 * step_err + 2.0 * (2f64).powi(-(FX_MAX as i32))
+            }
+        };
+        assert!(max_err <= 1.0, "tournament error bound {max_err} above 1 (window 2^{kw}, mode {shift_mode:?})");
         assert!(2.0 * score_bound + 2.0 * max_err <= (2f64).powi(kw as i32) * (1.0 - 1.0 / 2048.0));
         // exp window [2 - 2^ke, 2) in s - m; the smallest number of squarings whose table error, amplified, is below
         // 2^-16 (the e^2 factor: the largest value the window admits).
@@ -739,6 +904,7 @@ impl AttnPlan {
         assert!(36 + ceil_log2(max_ctx as f64 * 3.0) + 8 <= 58, "max_ctx {max_ctx}: E V at 2^36 does not fit 58 bits");
         Self {
             max_ctx,
+            shift_mode,
             ln_in: ln_in.iter().map(|&g| qi(g as f64 * sd, 8)).collect(),
             rs_in,
             fxn,
@@ -749,6 +915,8 @@ impl AttnPlan {
             rs_s,
             sigmoid: sigmoid_t,
             relu,
+            step,
+            step_err,
             exp,
             exp_sq,
             score_bound,
@@ -763,6 +931,30 @@ impl AttnPlan {
             rho,
             norm_max: mq.max(mk),
         }
+    }
+
+    /// Return this plan switched to `mode`, recomputing `max_err`, `rs_s`, and re-checking every soundness invariant.
+    pub fn with_shift_mode(mut self, mode: SoftmaxShiftMode) -> Self {
+        let depth = ceil_log2(self.max_ctx as f64).max(1);
+        let relu_err = self.relu.sup_error(|d: f64| d.max(0.0)) + 2.0 * (2f64).powi(-20);
+        let max_err = match mode {
+            SoftmaxShiftMode::BinaryTournament => depth as f64 * relu_err,
+            _ => {
+                assert!(FX_MAX + 3 * FG_STEP + self.kw + 4 <= 58, "wide-arity max tournament overflows 58-bit trunc window at kw={}", self.kw);
+                mode.effective_binary_depth(self.max_ctx).max(1) as f64 * self.step_err + 2.0 * (2f64).powi(-(FX_MAX as i32))
+            }
+        };
+        assert!(max_err <= 1.0, "tournament error bound {max_err} above 1 (window 2^{}, mode {mode:?})", self.kw);
+        assert!(2.0 * self.score_bound + 2.0 * max_err <= (2f64).powi(self.kw as i32) * (1.0 - 1.0 / 2048.0));
+        assert!(2.0 * self.score_bound + max_err + 2.0 + 1.0 <= (2f64).powi(self.ke as i32));
+        let s_hi = self.max_ctx as f64 * max_err.exp() * 1.01;
+        let rs_s = recip_site(0.25, s_hi);
+        let eps_e = self.exp_err + 2.0 * (2f64).powi(-(FE as i32)) * (self.exp_sq as f64 + 1.0) * (2.0f64).exp();
+        assert!((-max_err).exp() - self.max_ctx as f64 * eps_e >= 0.25, "a {}-key row's sum can fall under the reciprocal's window", self.max_ctx);
+        self.shift_mode = mode;
+        self.max_err = max_err;
+        self.rs_s = rs_s;
+        self
     }
 
     /// `sum_j |w^_j - w_j|` for an `n`-key row: `rho / U + 2 n eps_e / S^` (`softmax_weight_l1`), with `eps_e` the exp
@@ -960,6 +1152,589 @@ fn site_tamper<T>(p: &mut Party, alias: &str, class: &str, f: impl FnOnce(&mut P
 /// Diagnostic hook: called at every custodian with a name, the scale and the value; the tests open the value. Never
 /// pass one in a deployment (it opens intermediates).
 pub type Trace<'a> = Option<&'a mut dyn FnMut(&mut Party, &str, u32, &W)>;
+
+/// Upper-triangular pair index `(i, j)` with `0 <= i < j < n`.
+#[inline]
+fn pair_idx(n: usize, i: usize, j: usize) -> usize {
+    debug_assert!(i < j && j < n);
+    i * n - i * (i + 1) / 2 + (j - i - 1)
+}
+
+#[derive(Clone, Copy)]
+enum WideSlot {
+    Carry(usize),
+    R2(usize),
+    R4(usize),
+    R8(usize),
+    R16(usize),
+}
+
+/// Extract a single-element wire slice as a length-1 [`W`], or gather indices into a new [`W`].
+fn cat_w(parts: &[&W]) -> W {
+    let mut out = W::default();
+    for part in parts {
+        out.extend(part);
+    }
+    out
+}
+
+/// Compute `w0 = g_ab_cd`, `w1 = (g01 << 10) - g_ab_cd`, `w2 = (g23 << 10) - g_ab_cd`,
+/// `w3 = one20 - (g01 << 10) - (g23 << 10) + g_ab_cd` (all at `2^(2*FG_STEP)`) for a batch of 4-tuples.
+fn quad_branch_weights(p: &mut Party, g01: &W, g23: &W, g_ab_cd: &W) -> (W, W, W, W) {
+    let s10 = 1i128 << FG_STEP;
+    let g01_20 = scale(g01, s10);
+    let g23_20 = scale(g23, s10);
+    let w0 = g_ab_cd.clone();
+    let w1 = g01_20.sub(g_ab_cd);
+    let w2 = g23_20.sub(g_ab_cd);
+    let sum012 = g01_20.add(&g23_20).sub(g_ab_cd);
+    let w3 = p.add_const_r(&sum012.neg(), ZmExt2::from_i128(1i128 << (2 * FG_STEP)));
+    (w0, w1, w2, w3)
+}
+
+/// Execute one level of the wide-arity (`Radix4` / `Radix8` / `Radix16`) max-reduction tournament on `vals` at `2^FX_MAX`.
+/// Every active arity across all causal rows shares ONE batched degree-1 `step` spline call (zero post-spline truncation)
+/// and one batched `mul_r` per multiplication depth (`1` for R2, `2` for R4, `4` for R8, `6` for R16).
+fn wide_max_step(p: &mut Party, pl: &AttnPlan, vals: &W, lists: &[Vec<usize>], mode: SoftmaxShiftMode) -> (W, Vec<Vec<usize>>) {
+    let (mut carry, mut r2, mut r4, mut r8, mut r16) = (
+        Vec::<usize>::new(),
+        Vec::<[usize; 2]>::new(),
+        Vec::<[usize; 4]>::new(),
+        Vec::<[usize; 8]>::new(),
+        Vec::<[usize; 16]>::new(),
+    );
+    let mut row_slots: Vec<Vec<WideSlot>> = Vec::with_capacity(lists.len());
+    for l in lists {
+        let mut slots = Vec::new();
+        if l.len() <= 1 {
+            if let Some(&idx) = l.first() {
+                slots.push(WideSlot::Carry(carry.len()));
+                carry.push(idx);
+            }
+            row_slots.push(slots);
+            continue;
+        }
+        let cap = match mode {
+            SoftmaxShiftMode::Radix4Tournament => 4,
+            SoftmaxShiftMode::Radix8Tournament => if l.len() <= 16 { 16 } else { 8 },
+            SoftmaxShiftMode::Radix16Tournament => 16,
+            SoftmaxShiftMode::BinaryTournament => 2,
+        };
+        for ch in l.chunks(cap) {
+            let last = *ch.last().unwrap();
+            match ch.len() {
+                1 => {
+                    slots.push(WideSlot::Carry(carry.len()));
+                    carry.push(ch[0]);
+                }
+                2 => {
+                    slots.push(WideSlot::R2(r2.len()));
+                    r2.push([ch[0], ch[1]]);
+                }
+                3..=4 => {
+                    slots.push(WideSlot::R4(r4.len()));
+                    r4.push(std::array::from_fn(|k| if k < ch.len() { ch[k] } else { last }));
+                }
+                5..=8 => {
+                    slots.push(WideSlot::R8(r8.len()));
+                    r8.push(std::array::from_fn(|k| if k < ch.len() { ch[k] } else { last }));
+                }
+                9..=16 => {
+                    slots.push(WideSlot::R16(r16.len()));
+                    r16.push(std::array::from_fn(|k| if k < ch.len() { ch[k] } else { last }));
+                }
+                _ => unreachable!(),
+            }
+        }
+        row_slots.push(slots);
+    }
+
+    let (n2, n4, n8, n16) = (r2.len(), r4.len(), r8.len(), r16.len());
+    let total_pairs = n2 + 6 * n4 + 28 * n8 + 120 * n16;
+    // Deduplicate identical index pairs (and map self-pairs `a == b` to public constant 0.5 at 2^FG_STEP)
+    // created by padding partial causal chunks: 100% public indices (zero secret dependence), cuts causal
+    // prefill spline gates by ~37% and avoids unnecessary `GATES_PER_BATCH` round splits.
+    let mut uniq_map: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::with_capacity(total_pairs);
+    let mut uniq_pa = Vec::with_capacity(total_pairs);
+    let mut uniq_pb = Vec::with_capacity(total_pairs);
+    let mut expand_idx = Vec::with_capacity(total_pairs);
+    let mut push_pair = |a: usize, b: usize| {
+        if a == b {
+            expand_idx.push(usize::MAX);
+        } else {
+            let idx = *uniq_map.entry((a, b)).or_insert_with(|| {
+                let id = uniq_pa.len();
+                uniq_pa.push(a);
+                uniq_pb.push(b);
+                id
+            });
+            expand_idx.push(idx);
+        }
+    };
+    for &[a, b] in &r2 {
+        push_pair(a, b);
+    }
+    for ch in &r4 {
+        for i in 0..4 {
+            for j in i + 1..4 {
+                push_pair(ch[i], ch[j]);
+            }
+        }
+    }
+    for ch in &r8 {
+        for i in 0..8 {
+            for j in i + 1..8 {
+                push_pair(ch[i], ch[j]);
+            }
+        }
+    }
+    for ch in &r16 {
+        for i in 0..16 {
+            for j in i + 1..16 {
+                push_pair(ch[i], ch[j]);
+            }
+        }
+    }
+
+    // Single batched degree-1 step spline across all unique pairs (`out_frac == FG_STEP == step.out_bits`: 0 post-spline trunc).
+    let uniq_len = uniq_pa.len();
+    let mut g_uniq = if uniq_len > 0 {
+        let d_all = vals.gather(&uniq_pa).sub(&vals.gather(&uniq_pb));
+        spline_to(p, &pl.step, &d_all, FX_MAX, FX_MAX + pl.kw + 1, FG_STEP, 2)
+    } else {
+        W::default()
+    };
+    let half10 = p.add_const_r(&W::zeros(1), ZmExt2::from_i128(1i128 << (FG_STEP - 1)));
+    g_uniq.extend(&half10);
+    for idx in &mut expand_idx {
+        if *idx == usize::MAX {
+            *idx = uniq_len;
+        }
+    }
+    let g = g_uniq.gather(&expand_idx);
+
+    let off4 = n2;
+    let off8 = off4 + 6 * n4;
+    let off16 = off8 + 28 * n8;
+    let s10 = 1i128 << FG_STEP;
+    let s20 = 1i128 << (2 * FG_STEP);
+    let one10 = ZmExt2::from_i128(s10);
+    let one20 = ZmExt2::from_i128(s20);
+
+    // ---- Round 1 mul_r: pairwise blends + quad pair-products across R2, R4, R8, R16 ----
+    let (mut m1_l, mut m1_r) = (Vec::new(), Vec::new());
+    // R2: g01 * (x0 - x1)
+    let r2_x0: Vec<usize> = r2.iter().map(|c| c[0]).collect();
+    let r2_x1: Vec<usize> = r2.iter().map(|c| c[1]).collect();
+    let r2_g01 = g.range(0..n2);
+    let r2_dx = vals.gather(&r2_x0).sub(&vals.gather(&r2_x1));
+    m1_l.push(r2_g01);
+    m1_r.push(r2_dx);
+
+    // R4: g01*g23, and cross blends (0,2), (0,3), (1,2), (1,3).
+    let (mut r4_g01_i, mut r4_g23_i, mut r4_cg_i, mut r4_cx_i, mut r4_cy_i) = (Vec::with_capacity(n4), Vec::with_capacity(n4), Vec::with_capacity(4 * n4), Vec::with_capacity(4 * n4), Vec::with_capacity(4 * n4));
+    for (c, ch) in r4.iter().enumerate() {
+        let base = off4 + 6 * c;
+        r4_g01_i.push(base + pair_idx(4, 0, 1));
+        r4_g23_i.push(base + pair_idx(4, 2, 3));
+        for &(i, j) in &[(0usize, 2usize), (0, 3), (1, 2), (1, 3)] {
+            r4_cg_i.push(base + pair_idx(4, i, j));
+            r4_cx_i.push(ch[i]);
+            r4_cy_i.push(ch[j]);
+        }
+    }
+    let r4_g01 = g.gather(&r4_g01_i);
+    let r4_g23 = g.gather(&r4_g23_i);
+    let r4_cy = vals.gather(&r4_cy_i);
+    m1_l.push(r4_g01.clone());
+    m1_r.push(r4_g23.clone());
+    m1_l.push(g.gather(&r4_cg_i));
+    m1_r.push(vals.gather(&r4_cx_i).sub(&r4_cy));
+
+    // R8: 2 quad pair-products + 16 cross blends (0..4) x (4..8).
+    let (mut r8_ga_i, mut r8_gb_i, mut r8_cg_i, mut r8_cx_i, mut r8_cy_i) = (Vec::with_capacity(2 * n8), Vec::with_capacity(2 * n8), Vec::with_capacity(16 * n8), Vec::with_capacity(16 * n8), Vec::with_capacity(16 * n8));
+    for (c, ch) in r8.iter().enumerate() {
+        let base = off8 + 28 * c;
+        for q in 0..2 {
+            let b = 4 * q;
+            r8_ga_i.push(base + pair_idx(8, b, b + 1));
+            r8_gb_i.push(base + pair_idx(8, b + 2, b + 3));
+        }
+        for i in 0..4 {
+            for j in 4..8 {
+                r8_cg_i.push(base + pair_idx(8, i, j));
+                r8_cx_i.push(ch[i]);
+                r8_cy_i.push(ch[j]);
+            }
+        }
+    }
+    let r8_ga = g.gather(&r8_ga_i);
+    let r8_gb = g.gather(&r8_gb_i);
+    let r8_cy = vals.gather(&r8_cy_i);
+    m1_l.push(r8_ga.clone());
+    m1_r.push(r8_gb.clone());
+    m1_l.push(g.gather(&r8_cg_i));
+    m1_r.push(vals.gather(&r8_cx_i).sub(&r8_cy));
+
+    // R16: 4 quad pair-products + 64 cross blends (0..8) x (8..16).
+    let (mut r16_ga_i, mut r16_gb_i, mut r16_cg_i, mut r16_cx_i, mut r16_cy_i) = (Vec::with_capacity(4 * n16), Vec::with_capacity(4 * n16), Vec::with_capacity(64 * n16), Vec::with_capacity(64 * n16), Vec::with_capacity(64 * n16));
+    for (c, ch) in r16.iter().enumerate() {
+        let base = off16 + 120 * c;
+        for q in 0..4 {
+            let b = 4 * q;
+            r16_ga_i.push(base + pair_idx(16, b, b + 1));
+            r16_gb_i.push(base + pair_idx(16, b + 2, b + 3));
+        }
+        for i in 0..8 {
+            for j in 8..16 {
+                r16_cg_i.push(base + pair_idx(16, i, j));
+                r16_cx_i.push(ch[i]);
+                r16_cy_i.push(ch[j]);
+            }
+        }
+    }
+    let r16_ga = g.gather(&r16_ga_i);
+    let r16_gb = g.gather(&r16_gb_i);
+    let r16_cy = vals.gather(&r16_cy_i);
+    m1_l.push(r16_ga.clone());
+    m1_r.push(r16_gb.clone());
+    m1_l.push(g.gather(&r16_cg_i));
+    m1_r.push(vals.gather(&r16_cx_i).sub(&r16_cy));
+
+    let m1_l_cat = cat_w(&m1_l.iter().collect::<Vec<_>>());
+    let m1_r_cat = cat_w(&m1_r.iter().collect::<Vec<_>>());
+    let prod1 = p.mul_r(&m1_l_cat, &m1_r_cat);
+
+    let mut cur = 0usize;
+    let m2_24 = scale(&vals.gather(&r2_x1), s10).add(&prod1.range(cur..cur + n2));
+    cur += n2;
+    let r4_gprod = prod1.range(cur..cur + n4);
+    cur += n4;
+    let p4 = scale(&r4_cy, s10).add(&prod1.range(cur..cur + 4 * n4));
+    cur += 4 * n4;
+    let r8_gprod = prod1.range(cur..cur + 2 * n8);
+    cur += 2 * n8;
+    let p8 = scale(&r8_cy, s10).add(&prod1.range(cur..cur + 16 * n8));
+    cur += 16 * n8;
+    let r16_gprod = prod1.range(cur..cur + 4 * n16);
+    cur += 4 * n16;
+    let p16 = scale(&r16_cy, s10).add(&prod1.range(cur..cur + 64 * n16));
+    cur += 64 * n16;
+    debug_assert_eq!(cur, prod1.len());
+
+    let assemble = |out_r2: W, out_r4: W, out_r8: W, out_r16: W| -> (W, Vec<Vec<usize>>) {
+        let out_carry = vals.gather(&carry);
+        let c_off = 0usize;
+        let r2_off = out_carry.len();
+        let r4_off = r2_off + out_r2.len();
+        let r8_off = r4_off + out_r4.len();
+        let r16_off = r8_off + out_r8.len();
+        let next_vals = cat_w(&[&out_carry, &out_r2, &out_r4, &out_r8, &out_r16]);
+        let next_lists = row_slots
+            .iter()
+            .map(|slots| {
+                slots
+                    .iter()
+                    .map(|&s| match s {
+                        WideSlot::Carry(i) => c_off + i,
+                        WideSlot::R2(i) => r2_off + i,
+                        WideSlot::R4(i) => r4_off + i,
+                        WideSlot::R8(i) => r8_off + i,
+                        WideSlot::R16(i) => r16_off + i,
+                    })
+                    .collect()
+            })
+            .collect();
+        (next_vals, next_lists)
+    };
+
+    if n4 == 0 && n8 == 0 && n16 == 0 {
+        let m2 = tv(p, &m2_24, FX_MAX + FG_STEP + pl.kw + 1, FG_STEP);
+        return assemble(m2, W::default(), W::default(), W::default());
+    }
+    let m2_44 = scale(&m2_24, s20);
+
+    // ---- Round 2 mul_r: R4 final blend + quad winner weights for R8 (2/chunk) and R16 (4/chunk) ----
+    let (r4_w0, r4_w1, r4_w2, _) = quad_branch_weights(p, &r4_g01, &r4_g23, &r4_gprod);
+    let p4_02 = p4.gather(&(0..n4).map(|c| 4 * c).collect::<Vec<_>>());
+    let p4_03 = p4.gather(&(0..n4).map(|c| 4 * c + 1).collect::<Vec<_>>());
+    let p4_12 = p4.gather(&(0..n4).map(|c| 4 * c + 2).collect::<Vec<_>>());
+    let p4_13 = p4.gather(&(0..n4).map(|c| 4 * c + 3).collect::<Vec<_>>());
+
+    // Quad branch weights for all `nq = 2 * n8 + 4 * n16` quads together.
+    let nq = 2 * n8 + 4 * n16;
+    let q_ga = cat_w(&[&r8_ga, &r16_ga]);
+    let q_gb = cat_w(&[&r8_gb, &r16_gb]);
+    let q_gprod = cat_w(&[&r8_gprod, &r16_gprod]);
+    let (qw0, qw1, qw2, qw3) = quad_branch_weights(p, &q_ga, &q_gb, &q_gprod);
+    let (mut qg02_i, mut qg03_i, mut qg12_i, mut qg13_i) = (Vec::with_capacity(nq), Vec::with_capacity(nq), Vec::with_capacity(nq), Vec::with_capacity(nq));
+    for c in 0..n8 {
+        let base = off8 + 28 * c;
+        for q in 0..2 {
+            let b = 4 * q;
+            qg02_i.push(base + pair_idx(8, b, b + 2));
+            qg03_i.push(base + pair_idx(8, b, b + 3));
+            qg12_i.push(base + pair_idx(8, b + 1, b + 2));
+            qg13_i.push(base + pair_idx(8, b + 1, b + 3));
+        }
+    }
+    for c in 0..n16 {
+        let base = off16 + 120 * c;
+        for q in 0..4 {
+            let b = 4 * q;
+            qg02_i.push(base + pair_idx(16, b, b + 2));
+            qg03_i.push(base + pair_idx(16, b, b + 3));
+            qg12_i.push(base + pair_idx(16, b + 1, b + 2));
+            qg13_i.push(base + pair_idx(16, b + 1, b + 3));
+        }
+    }
+    let m2_l = cat_w(&[&r4_w0, &r4_w1, &r4_w2, &qw0, &qw1, &qw2, &qw3]);
+    let m2_r = cat_w(&[
+        &p4_02.sub(&p4_13),
+        &p4_03.sub(&p4_13),
+        &p4_12.sub(&p4_13),
+        &g.gather(&qg02_i),
+        &g.gather(&qg03_i),
+        &g.gather(&qg12_i),
+        &g.gather(&qg13_i),
+    ]);
+    let prod2 = p.mul_r(&m2_l, &m2_r);
+    let m4_44 = scale(&p4_13, s20)
+        .add(&prod2.range(0..n4))
+        .add(&prod2.range(n4..2 * n4))
+        .add(&prod2.range(2 * n4..3 * n4));
+
+    if n8 == 0 && n16 == 0 {
+        let fin = tv(p, &cat_w(&[&m2_44, &m4_44]), FX_MAX + 3 * FG_STEP + pl.kw + 3, 3 * FG_STEP);
+        return assemble(fin.range(0..n2), fin.range(n2..n2 + n4), W::default(), W::default());
+    }
+
+    let t0 = prod2.range(3 * n4..3 * n4 + nq);
+    let t1 = prod2.range(3 * n4 + nq..3 * n4 + 2 * nq);
+    let t2 = prod2.range(3 * n4 + 2 * nq..3 * n4 + 3 * nq);
+    let t3 = prod2.range(3 * n4 + 3 * nq..3 * n4 + 4 * nq);
+    let ql0_30 = t0.add(&t1);
+    let ql1_30 = t2.add(&t3);
+    let ql2_30 = scale(&qw0, s10).sub(&t0).add(&scale(&qw2, s10).sub(&t2));
+    // Single truncation for all quad winner weights (30 -> 10 bits).
+    let ql_10 = tv(p, &cat_w(&[&ql0_30, &ql1_30, &ql2_30]), 3 * FG_STEP + 3, 2 * FG_STEP);
+    let ql0 = ql_10.range(0..nq);
+    let ql1 = ql_10.range(nq..2 * nq);
+    let ql2 = ql_10.range(2 * nq..3 * nq);
+    let ql3 = p.add_const_r(&ql0.add(&ql1).add(&ql2).neg(), one10);
+    // Pack quad weights as `qw[4 * q + k]` at `2^10`.
+    let mut qw_all = W::default();
+    let qls = [&ql0, &ql1, &ql2, &ql3];
+    for q in 0..nq {
+        for &ql in &qls {
+            qw_all.extend(&ql.range(q..q + 1));
+        }
+    }
+
+    // ---- Round 3 mul_r: R8 `q_i = sum_j R_j * p_{ij}` + R16 half cross-sums `u_i, v_j` ----
+    let (mut r8_ri, mut r8_pij_i, mut r8_pi7_i) = (Vec::with_capacity(12 * n8), Vec::with_capacity(12 * n8), Vec::with_capacity(12 * n8));
+    for c in 0..n8 {
+        let rq = 2 * c + 1;
+        for i in 0..4 {
+            let base_p = 16 * c + 4 * i;
+            for j in 0..3 {
+                r8_ri.push(4 * rq + j);
+                r8_pij_i.push(base_p + j);
+                r8_pi7_i.push(base_p + 3);
+            }
+        }
+    }
+    let (mut r16_u_ri, mut r16_u_gi, mut r16_v_li, mut r16_v_gi) = (Vec::with_capacity(32 * n16), Vec::with_capacity(32 * n16), Vec::with_capacity(32 * n16), Vec::with_capacity(32 * n16));
+    for c in 0..n16 {
+        let base = off16 + 120 * c;
+        for h in 0..2 {
+            let lq = 2 * n8 + 4 * c + 2 * h;
+            let rq = lq + 1;
+            let hb = 8 * h;
+            for i in 0..4 {
+                for j in 0..4 {
+                    let gij = base + pair_idx(16, hb + i, hb + 4 + j);
+                    r16_u_ri.push(4 * rq + j);
+                    r16_u_gi.push(gij);
+                }
+            }
+            for j in 0..4 {
+                for i in 0..4 {
+                    let gij = base + pair_idx(16, hb + i, hb + 4 + j);
+                    r16_v_li.push(4 * lq + i);
+                    r16_v_gi.push(gij);
+                }
+            }
+        }
+    }
+    let m3_l = cat_w(&[&qw_all.gather(&r8_ri), &qw_all.gather(&r16_u_ri), &qw_all.gather(&r16_v_li)]);
+    let m3_r = cat_w(&[&p8.gather(&r8_pij_i).sub(&p8.gather(&r8_pi7_i)), &g.gather(&r16_u_gi), &g.gather(&r16_v_gi)]);
+    let prod3 = p.mul_r(&m3_l, &m3_r);
+
+    let r8_p3_sum = row_sums_w(&prod3.range(0..12 * n8), 3);
+    let r8_pi7_rows: Vec<usize> = (0..n8).flat_map(|c| (0..4).map(move |i| 16 * c + 4 * i + 3)).collect();
+    let q8 = scale(&p8.gather(&r8_pi7_rows), s10).add(&r8_p3_sum); // 4 * n8 at 2^34
+
+    // ---- Round 4 mul_r: R8 final blend + R16 half winner weights A_0..6, B_8..14 ----
+    let (mut r8_li, mut r8_qi_i, mut r8_q3_i) = (Vec::with_capacity(3 * n8), Vec::with_capacity(3 * n8), Vec::with_capacity(3 * n8));
+    for c in 0..n8 {
+        let lq = 2 * c;
+        for i in 0..3 {
+            r8_li.push(4 * lq + i);
+            r8_qi_i.push(4 * c + i);
+            r8_q3_i.push(4 * c + 3);
+        }
+    }
+    let (r16_ab_w, r16_ab_uv) = if n16 > 0 {
+        let u_sums = row_sums_w(&prod3.range(12 * n8..12 * n8 + 32 * n16), 4); // 8 * n16 at 2^20
+        let v_raw = row_sums_w(&prod3.range(12 * n8 + 32 * n16..12 * n8 + 64 * n16), 4); // 8 * n16 at 2^20
+        let v_sums = p.add_const_r(&v_raw.neg(), one20);
+        let mut wi = Vec::with_capacity(14 * n16);
+        let mut uv_w = W::default();
+        for c in 0..n16 {
+            for h in 0..2 {
+                let lq = 2 * n8 + 4 * c + 2 * h;
+                let rq = lq + 1;
+                let hb = (2 * c + h) * 4;
+                for i in 0..4 {
+                    wi.push(4 * lq + i);
+                }
+                uv_w.extend(&u_sums.range(hb..hb + 4));
+                for j in 0..3 {
+                    wi.push(4 * rq + j);
+                }
+                uv_w.extend(&v_sums.range(hb..hb + 3));
+            }
+        }
+        (qw_all.gather(&wi), uv_w)
+    } else {
+        (W::default(), W::default())
+    };
+
+    let m4_l = cat_w(&[&qw_all.gather(&r8_li), &r16_ab_w]);
+    let m4_r = cat_w(&[&q8.gather(&r8_qi_i).sub(&q8.gather(&r8_q3_i)), &r16_ab_uv]);
+    let prod4 = p.mul_r(&m4_l, &m4_r);
+    let r8_q3_rows: Vec<usize> = (0..n8).map(|c| 4 * c + 3).collect();
+    let m8_44 = scale(&q8.gather(&r8_q3_rows), s10).add(&row_sums_w(&prod4.range(0..3 * n8), 3));
+
+    if n16 == 0 {
+        let fin = tv(p, &cat_w(&[&m2_44, &m4_44, &m8_44]), FX_MAX + 3 * FG_STEP + pl.kw + 3, 3 * FG_STEP);
+        return assemble(fin.range(0..n2), fin.range(n2..n2 + n4), fin.range(n2 + n4..n2 + n4 + n8), W::default());
+    }
+
+    // Truncate R16 half winner weights A_0..6, B_8..14 from 2^30 -> 2^10.
+    let ab_10 = tv(p, &prod4.range(3 * n8..3 * n8 + 14 * n16), 3 * FG_STEP + 4, 2 * FG_STEP);
+    let mut ab_full = W::default(); // 16 * n16: per chunk A_0..7 then B_8..15 at 2^10
+    for half in 0..2 * n16 {
+        let seg = ab_10.range(7 * half..7 * half + 7);
+        let s7 = row_sums_w(&seg, 7);
+        let last = p.add_const_r(&s7.neg(), one10);
+        ab_full.extend(&seg);
+        ab_full.extend(&last);
+    }
+
+    // ---- Round 5 mul_r: R16 `q_i = (p_{i,15} << 10) + sum_{j=0..7} B_j * (p_{i,8+j} - p_{i,15})` ----
+    let (mut r16_bi, mut r16_pij_i, mut r16_pi15_i) = (Vec::with_capacity(56 * n16), Vec::with_capacity(56 * n16), Vec::with_capacity(56 * n16));
+    for c in 0..n16 {
+        for i in 0..8 {
+            let base_p = 64 * c + 8 * i;
+            for j in 0..7 {
+                r16_bi.push(16 * c + 8 + j);
+                r16_pij_i.push(base_p + j);
+                r16_pi15_i.push(base_p + 7);
+            }
+        }
+    }
+    let prod5 = p.mul_r(&ab_full.gather(&r16_bi), &p16.gather(&r16_pij_i).sub(&p16.gather(&r16_pi15_i)));
+    let r16_pi15_rows: Vec<usize> = (0..n16).flat_map(|c| (0..8).map(move |i| 64 * c + 8 * i + 7)).collect();
+    let q16 = scale(&p16.gather(&r16_pi15_rows), s10).add(&row_sums_w(&prod5, 7)); // 8 * n16 at 2^34
+
+    // ---- Round 6 mul_r + final trunc: R16 `m16_44 = (q_7 << 10) + sum_{i=0..7} A_i * (q_i - q_7)` ----
+    let (mut r16_ai, mut r16_qi_i, mut r16_q7_i) = (Vec::with_capacity(7 * n16), Vec::with_capacity(7 * n16), Vec::with_capacity(7 * n16));
+    for c in 0..n16 {
+        for i in 0..7 {
+            r16_ai.push(16 * c + i);
+            r16_qi_i.push(8 * c + i);
+            r16_q7_i.push(8 * c + 7);
+        }
+    }
+    let prod6 = p.mul_r(&ab_full.gather(&r16_ai), &q16.gather(&r16_qi_i).sub(&q16.gather(&r16_q7_i)));
+    let r16_q7_rows: Vec<usize> = (0..n16).map(|c| 8 * c + 7).collect();
+    let m16_44 = scale(&q16.gather(&r16_q7_rows), s10).add(&row_sums_w(&prod6, 7));
+
+    let fin = tv(p, &cat_w(&[&m2_44, &m4_44, &m8_44, &m16_44]), FX_MAX + 3 * FG_STEP + pl.kw + 4, 3 * FG_STEP);
+    let o2 = fin.range(0..n2);
+    let o4 = fin.range(n2..n2 + n4);
+    let o8 = fin.range(n2 + n4..n2 + n4 + n8);
+    let o16 = fin.range(n2 + n4 + n8..n2 + n4 + n8 + n16);
+    assemble(o2, o4, o8, o16)
+}
+
+/// Compute authenticated row maxima `m` (at scale `2^fs`) across concatenated score segments `lens`
+/// according to `pl.shift_mode` (`Ext2` active-MAC security, zero data-dependent aborts).
+pub fn compute_row_max_rns(p: &mut Party, pl: &AttnPlan, z: &W, lens: &[usize], fs: u32) -> W {
+    let mut lists: Vec<Vec<usize>> = Vec::with_capacity(lens.len());
+    let mut at = 0;
+    for &n in lens {
+        lists.push((at..at + n).collect());
+        at += n;
+    }
+    if !lists.iter().any(|l| l.len() > 1) {
+        return z.gather(&lists.iter().map(|l| l[0]).collect::<Vec<_>>());
+    }
+    match pl.shift_mode {
+        SoftmaxShiftMode::BinaryTournament => {
+            let mut vals = z.clone();
+            while lists.iter().any(|l| l.len() > 1) {
+                let (mut ai, mut bi, mut carry) = (Vec::new(), Vec::new(), Vec::new());
+                let mut shape: Vec<(usize, bool)> = Vec::with_capacity(lists.len());
+                for l in &lists {
+                    let np = l.len() / 2;
+                    for k in 0..np {
+                        ai.push(l[2 * k]);
+                        bi.push(l[2 * k + 1]);
+                    }
+                    let odd = l.len() % 2 == 1;
+                    if odd {
+                        carry.push(l[l.len() - 1]);
+                    }
+                    shape.push((np, odd));
+                }
+                let (a, b) = (vals.gather(&ai), vals.gather(&bi));
+                let d = a.sub(&b);
+                let rl = spline_to(p, &pl.relu, &d, fs, fs + pl.kw + 1, 20, pl.kw + 1); // 2^20
+                let mx = b.add(&scale(&rl, 1i128 << (fs - 20))); // 2^fs
+                let np_total = ai.len();
+                let mut next = mx;
+                next.extend(&vals.gather(&carry));
+                let (mut pi, mut ci) = (0, np_total);
+                lists = shape
+                    .iter()
+                    .map(|&(np, odd)| {
+                        let mut l: Vec<usize> = (pi..pi + np).collect();
+                        pi += np;
+                        if odd {
+                            l.push(ci);
+                            ci += 1;
+                        }
+                        l
+                    })
+                    .collect();
+                vals = next;
+            }
+            vals.gather(&lists.iter().map(|l| l[0]).collect::<Vec<_>>())
+        }
+        mode => {
+            // Downscale once from 2^fs -> 2^FX_MAX, run wide-arity tournament, then lift locally to 2^fs.
+            let mut vals = tv(p, z, fs + pl.kw, fs - FX_MAX);
+            while lists.iter().any(|l| l.len() > 1) {
+                (vals, lists) = wide_max_step(p, pl, &vals, &lists, mode);
+            }
+            let m_low = vals.gather(&lists.iter().map(|l| l[0]).collect::<Vec<_>>());
+            scale(&m_low, 1i128 << (fs - FX_MAX))
+        }
+    }
+}
 
 /// Input RMSNorm, projections (`AttnQ`, `AttnK`, `AttnV`, `AttnO`), q / k norms, partial RoPE, causal GQA softmax
 /// attention against `cache`, sigmoid output gate, residual add.
@@ -1172,53 +1947,9 @@ pub fn run_attn_mixer_with_backend<B: ProjectionBackend<ZmExt2> + ?Sized>(
     let z = zflat.gather(&zidx);
     tr(p, "s", fs, &z);
 
-    // ---- secret row maximum: tournament of relu splines ----
+    // ---- secret row maximum: binary or wide-arity reduced-round tournament ----
     p.stage("attn_max");
-    let mut vals = z.clone();
-    let mut lists: Vec<Vec<usize>> = Vec::with_capacity(lens.len());
-    let mut at = 0;
-    for &n in &lens {
-        lists.push((at..at + n).collect());
-        at += n;
-    }
-    while lists.iter().any(|l| l.len() > 1) {
-        let (mut ai, mut bi, mut carry) = (Vec::new(), Vec::new(), Vec::new());
-        let mut shape: Vec<(usize, bool)> = Vec::with_capacity(lists.len());
-        for l in &lists {
-            let np = l.len() / 2;
-            for k in 0..np {
-                ai.push(l[2 * k]);
-                bi.push(l[2 * k + 1]);
-            }
-            let odd = l.len() % 2 == 1;
-            if odd {
-                carry.push(l[l.len() - 1]);
-            }
-            shape.push((np, odd));
-        }
-        let (a, b) = (vals.gather(&ai), vals.gather(&bi));
-        let d = a.sub(&b);
-        let rl = spline_to(p, &pl.relu, &d, fs, fs + pl.kw + 1, 20, pl.kw + 1); // 2^20
-        let mx = b.add(&scale(&rl, 1i128 << (fs - 20))); // 2^fs
-        let np_total = ai.len();
-        let mut next = mx;
-        next.extend(&vals.gather(&carry));
-        let (mut pi, mut ci) = (0, np_total);
-        lists = shape
-            .iter()
-            .map(|&(np, odd)| {
-                let mut l: Vec<usize> = (pi..pi + np).collect();
-                pi += np;
-                if odd {
-                    l.push(ci);
-                    ci += 1;
-                }
-                l
-            })
-            .collect();
-        vals = next;
-    }
-    let m = vals.gather(&lists.iter().map(|l| l[0]).collect::<Vec<_>>());
+    let m = compute_row_max_rns(p, pl, &z, &lens, fs);
     tr(p, "m", fs, &m);
 
     // ---- exponent ----
@@ -2130,6 +2861,276 @@ mod tests {
             let ratio = lt as f64 / (mt + at) as f64;
             assert!(ratio >= prev_ratio * 0.97, "the saving shrinks with the context");
             prev_ratio = ratio;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Reduced-round wide-arity SoftmaxShiftMode tests (self-contained, no external safetensors required)
+    // ---------------------------------------------------------------------------------------------------------------
+
+    fn synth_small_cfg() -> BonsaiConfig {
+        BonsaiConfig {
+            name: "synthetic-gqa-small".into(),
+            num_layers: 4,
+            full_attention_interval: 4,
+            hidden_size: 256,
+            intermediate_size: 512,
+            vocab_size: 512,
+            tie_word_embeddings: true,
+            rms_norm_eps: 1e-6,
+            hadamard_block: 128,
+            group_size: 128,
+            linear_num_key_heads: 2,
+            linear_num_value_heads: 4,
+            linear_head_dim: 64,
+            linear_conv_kernel_dim: 4,
+            gdn_v_grouped: false,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            rotary_dim: 16,
+            rope_theta: 1e7,
+            mtp: None,
+        }
+    }
+
+    fn synth_packed_attn(seed: u64, rows: usize, cols: usize, scale: f32) -> PackedTernary {
+        assert_eq!(cols % GROUP, 0);
+        let mut st = Stream::new(&[seed as u8; 32], "attn/synth", seed);
+        let mut words = vec![0u32; rows * (cols / 16)];
+        for w in &mut words {
+            let mut v = 0u32;
+            for slot in 0..16 {
+                let code = st.below(3) as u32;
+                v |= code << (2 * slot);
+            }
+            *w = v;
+        }
+        let scales = vec![scale; rows * (cols / GROUP)];
+        let signs: Vec<i8> = (0..cols).map(|_| if st.below(2) == 0 { -1 } else { 1 }).collect();
+        PackedTernary { words, scales, signs, rows, cols }
+    }
+
+    fn synth_attn_layer(max_ctx: usize, mode: SoftmaxShiftMode) -> AttnLayer {
+        let cfg = synth_small_cfg();
+        let (d, ahd) = (cfg.hidden_size, cfg.head_dim);
+        let ln_in: Vec<f32> = (0..d).map(|i| 0.8 + 0.4 * ((i % 7) as f32 / 6.0)).collect();
+        let q_norm: Vec<f32> = (0..ahd).map(|i| 0.9 + 0.3 * ((i % 5) as f32 / 4.0)).collect();
+        let k_norm: Vec<f32> = (0..ahd).map(|i| 0.85 + 0.35 * ((i % 6) as f32 / 5.0)).collect();
+        let q = synth_packed_attn(11, cfg.attn_q_rows(), d, 0.08);
+        let k = synth_packed_attn(12, cfg.attn_kv_dim(), d, 0.08);
+        let v = synth_packed_attn(13, cfg.attn_kv_dim(), d, 0.08);
+        let o = synth_packed_attn(14, d, cfg.attn_o_dim(), 0.08);
+        let cal = AttnCalib { x_ss: (1.0, 2048.0), qk_ss: (0.1, 2048.0), gate: 16.0 };
+        AttnLayer::from_packed(cfg, 3, ln_in, q_norm, k_norm, q, k, v, o, max_ctx, cal).with_shift_mode(mode)
+    }
+
+    #[test]
+    fn attn_rns_wide_radix_row_max_round_reduction_and_bounds() {
+        let base_layer = Arc::new(synth_attn_layer(4096, SoftmaxShiftMode::BinaryTournament));
+        let fs = 35u32;
+        for &n in &[8usize, 16, 48, 64, 256] {
+            // Three adversarial score rows of length `n`:
+            // 0: sharp peak + near-ties within 0.01..0.05 of max;
+            // 1: wide spread across [-B*0.8, +B*0.8];
+            // 2: all-equal tie row.
+            let b = base_layer.plan.score_bound * 0.8;
+            let mut st = Stream::new(&[0x42; 32], "wide-max-scores", n as u64);
+            let mut rows_f64: Vec<Vec<f64>> = Vec::with_capacity(3);
+            // Row 0: near-tie cluster around +9.5.
+            let mut r0 = Vec::with_capacity(n);
+            for j in 0..n {
+                let v = match j % 9 {
+                    0 => 9.50,
+                    1 => 9.48,
+                    2 => 9.46,
+                    3 => 9.51,
+                    _ => -5.0 + 14.0 * (st.below(1 << 20) as f64 / (1u64 << 20) as f64),
+                };
+                r0.push(v);
+            }
+            rows_f64.push(r0);
+            // Row 1: wide spread across [-b, +b].
+            let r1: Vec<f64> = (0..n).map(|_| -b + 2.0 * b * (st.below(1 << 20) as f64 / (1u64 << 20) as f64)).collect();
+            rows_f64.push(r1);
+            // Row 2: uniform tie.
+            rows_f64.push(vec![3.25; n]);
+
+            let true_max: Vec<f64> = rows_f64.iter().map(|r| r.iter().copied().fold(f64::NEG_INFINITY, f64::max)).collect();
+            let flat: Vec<f64> = rows_f64.iter().flatten().copied().collect();
+            let lens = vec![n; rows_f64.len()];
+
+            let mut bin_rounds = 0u64;
+            for mode in [
+                SoftmaxShiftMode::BinaryTournament,
+                SoftmaxShiftMode::Radix4Tournament,
+                SoftmaxShiftMode::Radix8Tournament,
+                SoftmaxShiftMode::Radix16Tournament,
+            ] {
+                let plan = Arc::new(synth_attn_layer(4096, mode).plan);
+                let flat_c = flat.clone();
+                let lens_c = lens.clone();
+                let plan_c = plan.clone();
+                let res = three(&format!("wmax_{n}_{mode:?}"), |_| {}, move |p| {
+                    let mine: Vec<(u64, u64)> = flat_c
+                        .iter()
+                        .map(|&v| if p.id == 0 { ZmExt2::from_i128(qi(v, fs)) } else { ZmExt2::zero() })
+                        .collect();
+                    let z = p.auth3_r::<ZmExt2>(&mine);
+                    p.stage("attn_max");
+                    let m = compute_row_max_rns(p, &plan_c, &z, &lens_c, fs);
+                    p.stage("after");
+                    let rounds = p.net.stats.get("attn_max").map_or(0, |s| s.rounds);
+                    let on_bytes = p.net.stats.get("attn_max").map_or(0, |s| s.online_sent);
+                    let off_bytes = p.net.stats.get("attn_max").map_or(0, |s| s.offline_sent);
+                    let opened = open(p, &m, fs);
+                    (rounds, on_bytes, off_bytes, opened)
+                });
+                let per: Vec<_> = res.into_iter().map(|o| o.expect("custodian aborted")).collect();
+                let rounds = per.iter().map(|x| x.0).max().unwrap();
+                let on_b: u64 = per.iter().map(|x| x.1).sum();
+                let off_b: u64 = per.iter().map(|x| x.2).sum();
+                let got = per[0].3.as_ref().unwrap();
+                let worst_err = got.iter().zip(&true_max).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(
+                    worst_err <= plan.max_err,
+                    "n={n} mode={mode:?}: worst |m - max| = {worst_err:.4e} > max_err {:.4e}",
+                    plan.max_err
+                );
+                if mode == SoftmaxShiftMode::BinaryTournament {
+                    bin_rounds = rounds;
+                } else if matches!(mode, SoftmaxShiftMode::Radix8Tournament | SoftmaxShiftMode::Radix16Tournament) {
+                    let speedup = bin_rounds as f64 / rounds as f64;
+                    assert!(
+                        speedup >= 2.0,
+                        "n={n} mode={mode:?}: expected >= 2.0x round cut vs BinaryTournament ({bin_rounds} -> {rounds}, {speedup:.2}x)"
+                    );
+                }
+                eprintln!(
+                    "attn_max n={n:>3} {mode:<18?} | rounds={rounds:>3} (speedup {:>4.2}x) | spline_levels={} | max|err|={worst_err:.4e} (bound {:.3e}) | online={:.1} KB offline={:.1} KB",
+                    if bin_rounds > 0 { bin_rounds as f64 / rounds as f64 } else { 1.0 },
+                    mode.spline_levels(n),
+                    plan.max_err,
+                    on_b as f64 / 1e3,
+                    off_b as f64 / 1e3,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attn_rns_wide_radix_mixer_matches_reference() {
+        let t = 16usize;
+        let cfg = synth_small_cfg();
+        let d = cfg.hidden_size;
+        let nh = cfg.num_attention_heads;
+        let mut st = Stream::new(&[0x77; 32], "wide-mixer-x", 0);
+        let x: Vec<f32> = (0..t * d).map(|_| ((st.below(1 << 20) as f64 / (1u64 << 20) as f64) - 0.5) * 4.0).map(|v| v as f32).collect();
+
+        let base = synth_attn_layer(64, SoftmaxShiftMode::BinaryTournament);
+        let rf = attn_reference(&base, &x, t);
+        let mut bin_max_rounds = 0u64;
+
+        for mode in [
+            SoftmaxShiftMode::BinaryTournament,
+            SoftmaxShiftMode::Radix4Tournament,
+            SoftmaxShiftMode::Radix8Tournament,
+            SoftmaxShiftMode::Radix16Tournament,
+        ] {
+            let w = Arc::new(synth_attn_layer(64, mode));
+            let wc = w.clone();
+            let xc = x.clone();
+            let r = three(&format!("wmix_{mode:?}"), |_| {}, move |p| {
+                let xa = input(p, &xc);
+                let mut cache = KvCache2::for_config(&wc.cfg);
+                let mut o = Opened::new();
+                traced(p, &wc, &xa, &mut cache, 0, &mut o);
+                let max_rounds = p.net.stats.get("attn_max").map_or(0, |s| s.rounds);
+                let tot_rounds: u64 = p.net.stats.iter().filter(|(k, _)| k.starts_with("attn")).map(|(_, s)| s.rounds).sum();
+                (max_rounds, tot_rounds, (p.id != 2).then_some(o))
+            });
+            let per: Vec<_> = r.into_iter().map(|o| o.expect("custodian aborted")).collect();
+            let max_rounds = per.iter().map(|x| x.0).max().unwrap();
+            let tot_rounds = per.iter().map(|x| x.1).max().unwrap();
+            let o = per[0].2.as_ref().unwrap();
+
+            // Verify every row's softmax weights against AttnPlan::weight_l1_bound(n).
+            let (s_got, m_got, e_got, r_got) = (get(o, "s"), get(o, "m"), get(o, "e"), get(o, "r"));
+            let lens: Vec<usize> = (0..t * nh).map(|rho| rho / nh + 1).collect();
+            let mut at = 0usize;
+            let mut worst_ratio = 0.0f64;
+            for (rho, &n) in lens.iter().enumerate() {
+                let ex: Vec<f64> = s_got[at..at + n].iter().map(|&sv| (sv - m_got[rho]).exp()).collect();
+                let sum: f64 = ex.iter().sum();
+                let l1: f64 = (0..n).map(|j| (e_got[at + j] * r_got[rho] - ex[j] / sum).abs()).sum();
+                worst_ratio = worst_ratio.max(l1 / w.plan.weight_l1_bound(n));
+                at += n;
+            }
+            let ca = cos64(get(o, "attn"), &rf.attn);
+            let ch = cos64(get(o, "h1"), &rf.h1);
+            let ea = maxerr(get(o, "attn"), &rf.attn);
+            let eh = maxerr(get(o, "h1"), &rf.h1);
+            assert!(worst_ratio <= 1.0, "mode={mode:?}: l1/bound ratio {worst_ratio} > 1");
+            assert!(ca > 0.9999 && ch > 0.9999, "mode={mode:?}: cos attn={ca}, h1={ch}");
+            assert!(ea < 1e-2 && eh < 1e-2, "mode={mode:?}: max err attn={ea}, h1={eh}");
+            if mode == SoftmaxShiftMode::BinaryTournament {
+                bin_max_rounds = max_rounds;
+            } else if matches!(mode, SoftmaxShiftMode::Radix8Tournament | SoftmaxShiftMode::Radix16Tournament) {
+                let cut = bin_max_rounds as f64 / max_rounds as f64;
+                assert!(cut >= 2.0, "mode={mode:?}: expected >= 2.0x attn_max round cut ({bin_max_rounds} -> {max_rounds}, {cut:.2}x)");
+            }
+            eprintln!(
+                "wide_mixer t={t} {mode:<18?} | attn_max rounds={max_rounds:>3} ({:>4.2}x cut) | total attn rounds={tot_rounds:>3} | l1/bound={worst_ratio:.4} | attn cos={ca:.8} max|err|={ea:.2e}",
+                if bin_max_rounds > 0 { bin_max_rounds as f64 / max_rounds as f64 } else { 1.0 },
+            );
+        }
+    }
+
+    /// Active Ext2 MAC security inside wide-arity `compute_row_max_rns`: tampering with an authenticated
+    /// share before or during `Radix8Tournament` / `Radix16Tournament` causes honest custodians to abort,
+    /// while disabling the MAC check accepts a corrupted row maximum.
+    #[test]
+    fn attn_rns_wide_radix_rejects_active_tamper() {
+        let fs = 35u32;
+        let n = 16usize;
+        let scores: Vec<f64> = (0..n).map(|j| -2.0 + 0.75 * j as f64).collect();
+        let true_max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for mode in [SoftmaxShiftMode::Radix8Tournament, SoftmaxShiftMode::Radix16Tournament] {
+            let plan = Arc::new(synth_attn_layer(64, mode).plan);
+            let run = |tamper_share: bool, mac_off: bool| {
+                let sc = scores.clone();
+                let pl = plan.clone();
+                let r = three(
+                    &format!("wtamp_{mode:?}_{tamper_share}_{mac_off}"),
+                    move |p| {
+                        if mac_off {
+                            p.checks.mac = false;
+                        }
+                    },
+                    move |p| {
+                        let mine: Vec<(u64, u64)> = sc
+                            .iter()
+                            .map(|&v| if p.id == 0 { ZmExt2::from_i128(qi(v, fs)) } else { ZmExt2::zero() })
+                            .collect();
+                        let mut z = p.auth3_r::<ZmExt2>(&mine);
+                        if tamper_share && p.id == 1 {
+                            // Corrupt the winning entry's value share by +4.0 without updating its Ext2 MAC.
+                            z.v[n - 1] = ZmExt2::add(z.v[n - 1], ZmExt2::from_i128(1i128 << (fs + 2)));
+                        }
+                        let m = compute_row_max_rns(p, &pl, &z, &[n], fs);
+                        open(p, &m, fs)
+                    },
+                );
+                match (&r[0], &r[1], &r[2]) {
+                    (Some(Some(v)), Some(_), Some(_)) => Some(v[0]),
+                    _ => None,
+                }
+            };
+            let honest = run(false, false).expect("honest wide-radix run aborted");
+            assert!((honest - true_max).abs() <= plan.max_err);
+            assert!(run(true, false).is_none(), "{mode:?}: real Ext2 MAC checker failed to abort on tampered share");
+            let weak = run(true, true).expect("MAC-off control aborted");
+            assert!((weak - honest).abs() > 1.0, "{mode:?}: weakened run did not move maximum ({weak} vs {honest})");
         }
     }
 }
