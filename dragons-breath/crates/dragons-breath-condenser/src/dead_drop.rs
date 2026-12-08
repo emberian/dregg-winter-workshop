@@ -24,6 +24,10 @@
 //! * **Single-server Zero-Hint Packed-RLWE PIR** ([`PackedRlwePirServer`],
 //!   [`PackedRlwePirClient`], [`pickup_packed_rlwe`]). Native negacyclic NTT mod `Q_STREAM` with
 //!   `p = 2^16` (`1` polynomial per `4 KiB` slot) and **`0 B` client hint**.
+//!
+//! [`discovery`] layers recipient note discovery on the same frozen boards: senders deposit
+//! fixed-size sealed rows into pseudorandom per-epoch buckets, and recipients fetch their whole
+//! bucket by DPF PIR, so no directory ever sees a per-note tag lookup.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1273,6 +1277,10 @@ impl ShardedBoard {
 // ---------------------------------------------------------------------------------------------
 // Single-server StreamReinsPIRe-PIR & Zero-Hint Packed-RLWE PIR (reusing dark-pouw::stream_reinspire)
 // ---------------------------------------------------------------------------------------------
+
+/// Bucketed PIR dead drop for private `CoReceipt` / salted-leaf note discovery.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod discovery;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rlwe_pir {

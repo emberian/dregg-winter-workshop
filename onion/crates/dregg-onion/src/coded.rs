@@ -20,6 +20,10 @@
 //! backward relay) fails the shard tag. Any `k` authentic shards reconstruct the payload, so the
 //! receiver completes in the tick the stripe was sent whenever at most `m` circuits fail, with no
 //! retry and therefore no retry-timing signal.
+//!
+//! Payloads larger than one tick's `k * shard_capacity` travel as `DRGSTRM1` streams ([`stream`]):
+//! one stripe per consecutive tick, bound together by a keyed whole-stream tag, with the reply's
+//! return SURBs for every reply tick carried in-band.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -64,6 +68,10 @@ pub enum StripeDirection {
     Forward = 0,
     Reply = 1,
     ForwardWithSurbs = 2,
+    /// One chunk of a multi-tick `DRGSTRM1` forward stream ([`stream`]).
+    StreamForward = 3,
+    /// One chunk of a multi-tick `DRGSTRM1` reply stream ([`stream`]).
+    StreamReply = 4,
 }
 
 /// Errors produced by `DRGCODE1` coding and coded conveyor construction.
@@ -78,6 +86,8 @@ pub enum CodedError {
     PayloadTooLarge { have: usize, max: usize },
     InsufficientShards { have: usize, need: usize },
     MalformedSurbBundle,
+    /// A `DRGSTRM1` stream request whose shape (chunk count, tick span, reply plan) is unusable.
+    StreamShape(&'static str),
     Conveyor(ConveyorError),
 }
 
@@ -1127,6 +1137,8 @@ pub fn seal_coded_reply(
         })
         .collect()
 }
+
+pub mod stream;
 
 #[cfg(test)]
 mod tests;
