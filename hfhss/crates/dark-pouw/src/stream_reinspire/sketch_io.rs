@@ -27,7 +27,8 @@
 use super::*;
 
 /// Magic of an encoded [`PackedSketchRecord`].
-pub const PACKED_SKETCH_RECORD_MAGIC: &[u8; 8] = b"HFPSK\x01\0\0";
+pub const PACKED_SKETCH_RECORD_MAGIC: &[u8; 8] = b"HFPSK\x02\0\0";
+const PACKED_RECORD_INTEGRITY_DOMAIN: &[u8] = b"dark-pouw/stream-reinspire/packed-record-integrity/v1";
 
 /// Probe images a weight holder returns for probes (or shares of probes) it was handed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +63,8 @@ impl PackedDirectStreamSketch {
         parties: usize,
         entropy: &SeedSource,
     ) -> Result<Vec<Vec<Vec<u64>>>, StreamError> {
-        if tau == 0 || tau > 64 || parties == 0 {
+        plp.check_ranges()?;
+        if tau < STREAM_MIN_SKETCH_TAU || tau > 64 || parties == 0 {
             return Err(StreamError::Shape);
         }
         let total = plp.packed_rows * plp.base.n_cols;
@@ -92,11 +94,11 @@ impl PackedDirectStreamSketch {
         images: &[PackedProbeImages],
     ) -> Result<Self, StreamError> {
         let p = &plp.base.params;
-        p.validate()?;
+        plp.check_ranges()?;
         let (rows, k, n_cols, n, ell) = (plp.packed_rows, plp.base.k, plp.base.n_cols, p.n, p.ell);
         let tau = shares.first().map_or(0, Vec::len);
         let canon = |v: &[u64], len: usize| v.len() == len && v.iter().all(|&x| x < Q_STREAM);
-        if tau == 0
+        if tau < STREAM_MIN_SKETCH_TAU
             || shares.len() != images.len()
             || shares.iter().any(|s| s.len() != tau || s.iter().any(|r| !canon(r, rows * n_cols)))
             || images.iter().any(|im| {
@@ -155,7 +157,7 @@ impl PackedDirectStreamSketch {
     pub fn is_degenerate(&self) -> bool {
         let zero = |v: &[u64]| v.iter().all(|&x| x == 0);
         let (rows, k, n_cols, tau) = (self.packed_rows, self.k, self.n_cols, self.rho.len());
-        if tau == 0 || rows == 0 || k == 0 || n_cols == 0 || self.u.len() != tau || self.c_rows.len() != rows {
+        if tau < STREAM_MIN_SKETCH_TAU || rows == 0 || k == 0 || n_cols == 0 || self.u.len() != tau || self.c_rows.len() != rows {
             return true;
         }
         self.rho.iter().any(|r| r.len() != rows * n_cols || r.chunks(n_cols).any(|row| zero(row)))
@@ -183,7 +185,8 @@ impl PackedSketchRecord {
         sketch: PackedDirectStreamSketch,
     ) -> Result<Self, BundleError> {
         let n = layer.base.params.n;
-        if !sketch.matches(&layer)
+        if layer.check_ranges().is_err()
+            || !sketch.matches(&layer)
             || sketch.is_degenerate()
             || !mask.is_canonical(n, layer.out_blocks)
             || mask.is_zero()
@@ -223,16 +226,17 @@ impl PackedSketchRecord {
 
     /// Encoded size for a layer and probe count, without building anything.
     pub fn encoded_len_for(layer: &PackedStreamLayerParams, tau: usize) -> Option<usize> {
+        if layer.check_ranges().is_err() || !(STREAM_MIN_SKETCH_TAU..=64).contains(&tau) {
+            return None;
+        }
         let mut header = Vec::new();
         encode_layer_record(&layer.base, &mut header);
-        Some(8 + header.len() + 12 + (Self::residue_count(layer, tau)? * STREAM_Q_BITS as usize).div_ceil(8))
+        let packed = Self::residue_count(layer, tau)?.checked_mul(STREAM_Q_BITS as usize)?.div_ceil(8);
+        8usize.checked_add(1 + 32 + 12 + SKETCH_INTEGRITY_BYTES)?.checked_add(header.len())?.checked_add(packed)
     }
 
-    /// Refuses a retired sketch: a reload must never forget a relation failure.
+    /// The explicit retired flag is covered by the full-body digest and survives a round trip.
     pub fn encode(&self) -> Result<Vec<u8>, BundleError> {
-        if self.sketch.is_retired() {
-            return Err(BundleError::Retired);
-        }
         let tau = self.sketch.rho.len();
         let count = Self::residue_count(&self.layer, tau).ok_or(BundleError::Invalid)?;
         let mut flat = Vec::with_capacity(count);
@@ -245,11 +249,15 @@ impl PackedSketchRecord {
         debug_assert_eq!(flat.len(), count);
         let mut o = Vec::with_capacity(Self::encoded_len_for(&self.layer, tau).unwrap_or(0));
         o.extend_from_slice(PACKED_SKETCH_RECORD_MAGIC);
+        o.push(self.sketch.is_retired() as u8);
         encode_layer_record(&self.layer.base, &mut o);
+        o.extend_from_slice(&self.layer.digest());
         for v in [self.layer.packed_rows as u32, self.layer.block_cols as u32, tau as u32] {
             o.extend_from_slice(&v.to_le_bytes());
         }
         o.extend_from_slice(&pack_bits(&flat, STREAM_Q_BITS));
+        let tag = sketch_body_digest(PACKED_RECORD_INTEGRITY_DOMAIN, &o);
+        o.extend_from_slice(&tag);
         Ok(o)
     }
 
@@ -258,34 +266,46 @@ impl PackedSketchRecord {
         if r.take(8)? != PACKED_SKETCH_RECORD_MAGIC {
             return Err(BundleError::Magic);
         }
+        let retired = match r.take(1)?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(BundleError::Invalid),
+        };
         let base = decode_layer_record(&mut r)?;
+        let encoded_layer_digest = r.digest()?;
         let (packed_rows, block_cols, tau) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
         let (n, ell) = (base.params.n, base.params.ell);
         if packed_rows == 0
             || block_cols == 0
             || packed_rows.checked_mul(block_cols).is_none_or(|v| v > n)
-            || tau == 0
-            || tau > 64
+            || !(STREAM_MIN_SKETCH_TAU..=64).contains(&tau)
             || base.max_rows != packed_rows
         {
             return Err(BundleError::Invalid);
         }
+        let entries = packed_rows.checked_mul(base.n_cols).ok_or(BundleError::Invalid)?;
         let layer = PackedStreamLayerParams {
             base,
             packed_rows,
             block_cols,
             k_tiles: base.k.div_ceil(block_cols),
-            out_blocks: (packed_rows * base.n_cols).div_ceil(n),
+            out_blocks: entries.div_ceil(n),
         };
+        layer.check_ranges().map_err(|_| BundleError::Invalid)?;
         let count = Self::residue_count(&layer, tau).ok_or(BundleError::Invalid)?;
         let body_len = count.checked_mul(STREAM_Q_BITS as usize).ok_or(BundleError::Invalid)?.div_ceil(8);
-        if r.0.len() < body_len {
+        let expected_len = body_len.checked_add(SKETCH_INTEGRITY_BYTES).ok_or(BundleError::Invalid)?;
+        if r.0.len() < expected_len {
             return Err(BundleError::Truncated);
         }
-        if r.0.len() > body_len {
+        if r.0.len() > expected_len {
             return Err(BundleError::TrailingBytes);
         }
-        let flat = unpack_bits(r.0, STREAM_Q_BITS, count).ok_or(BundleError::Invalid)?;
+        verify_sketch_body(PACKED_RECORD_INTEGRITY_DOMAIN, bytes)?;
+        if encoded_layer_digest != layer.digest() {
+            return Err(BundleError::Invalid);
+        }
+        let flat = unpack_bits(r.take(body_len)?, STREAM_Q_BITS, count).ok_or(BundleError::Invalid)?;
         if flat.iter().any(|&v| v >= Q_STREAM) {
             return Err(BundleError::Invalid);
         }
@@ -307,7 +327,7 @@ impl PackedSketchRecord {
             rho,
             u,
             c_rows,
-            retired: AtomicBool::new(false),
+            retired: AtomicBool::new(retired),
         };
         Self::new(layer, StreamMaskPublic { a1, a2 }, sketch)
     }
@@ -1146,20 +1166,34 @@ mod tests {
         let mut long = bytes.clone();
         long.push(0);
         assert_eq!(PackedSketchRecord::decode(&long).err(), Some(BundleError::TrailingBytes));
-        // A flipped mask bit breaks the mask digest.
-        let mask_at = bytes.len() - PackedSketchRecord::residue_count(&srv.public, STREAM_SKETCH_TAU).unwrap() * 58 / 8;
+        // The full-body tag rejects bit rot before mask, probe, or window parsing can accept it.
+        let body_bytes = (PackedSketchRecord::residue_count(&srv.public, STREAM_SKETCH_TAU).unwrap() * 58).div_ceil(8);
+        let mask_at = bytes.len() - SKETCH_INTEGRITY_BYTES - body_bytes;
         let mut flipped = bytes.clone();
         flipped[mask_at + 1] ^= 1;
-        assert!(PackedSketchRecord::decode(&flipped).is_err());
+        assert_eq!(PackedSketchRecord::decode(&flipped).err(), Some(BundleError::Integrity));
+        for at in [6, 8, 40, mask_at, bytes.len() - 33, bytes.len() - 1] {
+            let mut tampered = bytes.clone();
+            tampered[at] ^= 1;
+            assert!(PackedSketchRecord::decode(&tampered).is_err(), "single-bit mutation at {at} was accepted");
+        }
 
-        // Retire it with a wrong relation, then persisting is refused.
+        // Retire it with a wrong relation. The explicit authenticated flag survives persistence and cannot
+        // be flipped back to live without invalidating the record.
         let session = StreamSession::new_single(&p, &CRS, &SeedSource::OsEntropy).unwrap();
         let x = vec![1i8; 2 * 24];
         let (q, pending) = session.query_packed_rows(&srv.public, &x, 2).unwrap();
         let (mut resp, _, _) = srv.respond_packed_rows(&w, &q, &session.upload()[0]).unwrap();
         resp.b_star[0] = addq(resp.b_star[0], 1);
         assert!(!back.sketch.verify_packed(&srv.public, pending.centered(), &resp.b_star, &session.upload()[0]));
-        assert_eq!(back.encode().err(), Some(BundleError::Retired));
+        let retired_bytes = back.encode().unwrap();
+        let retired = PackedSketchRecord::decode(&retired_bytes).unwrap();
+        assert!(retired.sketch.is_retired());
+        assert!(!retired.sketch.verify_packed(&srv.public, pending.centered(), &resp.b_star, &session.upload()[0]));
+        assert_eq!(retired.encode().unwrap(), retired_bytes);
+        let mut rearmed = retired_bytes;
+        rearmed[8] = 0;
+        assert_eq!(PackedSketchRecord::decode(&rearmed).err(), Some(BundleError::Integrity));
     }
 
     #[test]

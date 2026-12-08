@@ -584,12 +584,20 @@ impl StreamModelCommitments {
         let case_a_len = h_cols[0].len();
         let (h_mat_tree, h_col_trees, h_col_chunks) = build_h_mat_tree(&h_cols)
             .ok_or_else(|| "failed to build Dispute58 H'_W matrix tree".to_string())?;
+        let (scale_mode, scale_shift_s) = (ScaleMode::ColMaxNorm7Int, 0);
+        // Every committed block must decode to a scale the court can evaluate.
+        dreggference_wire::col_dispute::dispute58::validate_block_scales(
+            w_col_blocks.iter().flatten(),
+            scale_mode,
+            scale_shift_s,
+        )
+        .map_err(|e| format!("model commitment has an unjudgeable block scale: {e:?}"))?;
         Ok(Self {
             dim_k,
             dim_n,
             case_a_len,
-            scale_mode: ScaleMode::ColMaxNorm7Int,
-            scale_shift_s: 0,
+            scale_mode,
+            scale_shift_s,
             w_mat_tree,
             w_col_trees,
             w_col_blocks,
@@ -3069,6 +3077,36 @@ pub fn packed_row_open_statement(
     );
     let msg = open_statement_message(sha256v, court_id.as_array(), &body);
     (body, msg)
+}
+
+/// The defense of a packed batch receipt itself (`m_rows = packed_rows`, `Y` root over all
+/// `packed_rows * n` cells): the query, `Y` and `b*` trees of a packed answer are the ones a plain
+/// `packed_rows`-row answer has, and every row runs under the one staged KSK. `y_tree` must be
+/// the tree of `y_row_major`.
+pub fn packed_batch_defense(
+    query: &PackedStreamBatchQuery,
+    upload_ksk: &KskUpload,
+    n_cols: usize,
+    y_row_major: Vec<u64>,
+    y_tree: MerkleTree58,
+) -> Result<StreamWorkerDefense, String> {
+    let rows = query.packed_rows;
+    if rows == 0
+        || query.b_packed.len() != rows.saturating_mul(query.k)
+        || y_row_major.len() != rows.saturating_mul(n_cols)
+    {
+        return Err("packed batch defense shape mismatch".into());
+    }
+    let ksk_flat = upload_ksk.flatten_gadget_major();
+    Ok(StreamWorkerDefense {
+        m_rows: rows,
+        dim_k: query.k,
+        dim_n: n_cols,
+        query_b: query.b_packed.clone(),
+        ksk_rows: vec![ksk_flat; rows],
+        y_row_major,
+        y_tree,
+    })
 }
 
 /// Worker-side helper: compute canonical per-row `Dispute58` `y_root`s, per-row `DRGD58OP1`

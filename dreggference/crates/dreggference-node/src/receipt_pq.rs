@@ -12,8 +12,10 @@
 use dregg_id::ed448::Ed448SigningKey;
 use dregg_id::slash::FraudStatement;
 use dreggference_wire::mldsa44::{derive_mldsa44_seed, MLDSA44_PK_LEN, WORKER_MLDSA44_SEED_DOMAIN};
-use dreggference_wire::pq_receipt::{fraud_stmt_digest, MldsaJobKind, PqAttestation};
-use dreggference_wire::receipt::sha256;
+use dreggference_wire::pq_receipt::{
+    fraud_stmt_digest, fraud_stmt_digest_in, MldsaJobKind, PqAttestation,
+};
+use dreggference_wire::receipt::{sha256, DeploymentDomain};
 use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
 
 pub struct ReceiptPqKey {
@@ -55,9 +57,22 @@ impl ReceiptPqKey {
         sha256(&[&self.pk])
     }
 
+    /// Sign an arbitrary short-context protocol statement with this operator's `ML-DSA-44` key.
+    /// Callers must use a domain-separated context and a canonical message encoding; this key must
+    /// never sign uninterpreted attacker-controlled bytes.
+    pub fn sign_message(&self, msg: &[u8], ctx: &[u8]) -> Option<[u8; dreggference_wire::mldsa44::MLDSA44_SIG_LEN]> {
+        ml_dsa_sign_deterministic(&self.sk, msg, ctx)
+            .map(|sig| sig.try_into().expect("ML-DSA-44 signature is 2420 B"))
+    }
+
     /// Sign the attestation `"DRGCHN/SATTS/v1" || receipt_digest`.
     pub fn attest(&self, receipt_digest: &[u8; 32]) -> PqAttestation {
         self.attest_kind(MldsaJobKind::StreamReceipt, receipt_digest)
+    }
+
+    /// Sign a deployment-bound receipt attestation.
+    pub fn attest_in(&self, deployment: &DeploymentDomain, receipt_digest: &[u8; 32]) -> PqAttestation {
+        self.attest_kind_in(MldsaJobKind::StreamReceipt, deployment, receipt_digest)
     }
 
     /// Sign the attestation `"DRGCHN/FSTMT/v1" || fraud_stmt_digest(stmt)` of one of the
@@ -69,9 +84,39 @@ impl ReceiptPqKey {
         self.attest_kind(MldsaJobKind::FraudStatement, &fraud_stmt_digest(sha256, &stmt.to_bytes()))
     }
 
+    pub fn attest_fraud_statement_in(
+        &self,
+        deployment: &DeploymentDomain,
+        stmt: &FraudStatement,
+    ) -> PqAttestation {
+        self.attest_kind_in(
+            MldsaJobKind::FraudStatement,
+            deployment,
+            &fraud_stmt_digest_in(sha256, deployment, &stmt.to_bytes()),
+        )
+    }
+
     fn attest_kind(&self, kind: MldsaJobKind, digest: &[u8; 32]) -> PqAttestation {
         let sig = ml_dsa_sign_deterministic(&self.sk, &kind.attest_message(digest), kind.ctx())
             .expect("short ML-DSA-44 context");
+        PqAttestation {
+            pk: self.pk,
+            signature: sig.try_into().expect("ML-DSA-44 signature is 2420 B"),
+        }
+    }
+
+    fn attest_kind_in(
+        &self,
+        kind: MldsaJobKind,
+        deployment: &DeploymentDomain,
+        digest: &[u8; 32],
+    ) -> PqAttestation {
+        let sig = ml_dsa_sign_deterministic(
+            &self.sk,
+            &kind.attest_message_in(deployment, digest),
+            kind.ctx(),
+        )
+        .expect("short ML-DSA-44 context");
         PqAttestation {
             pk: self.pk,
             signature: sig.try_into().expect("ML-DSA-44 signature is 2420 B"),

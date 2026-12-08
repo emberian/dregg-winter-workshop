@@ -581,10 +581,8 @@ impl BountyPool {
         now_ms: u64,
         checkpoint: &DpwtCheckpointBlock,
     ) -> Result<VerifiedDpwtCheckpoint, DpwtReject> {
-        if let Some(pinned) = self.weight_registry_root {
-            if pinned != *weight_registry_root {
-                return Err(DpwtReject::UnregisteredWeight);
-            }
+        if self.weight_registry_root != Some(*weight_registry_root) {
+            return Err(DpwtReject::UnregisteredWeight);
         }
         let verified = verify_dpwt_checkpoint_block(
             &self.chain_id,
@@ -612,6 +610,9 @@ impl BountyPool {
         expiry_height: u64,
         payload_digest: Digest,
     ) -> Result<u64, PoolError> {
+        if self.weight_registry_root.is_none() {
+            return Err(PoolError::UnregisteredWeight);
+        }
         let (weight, dims, t_tok) = match &kind {
             BountyKind::Mlwe5Ptq1 { weight, dims, t_tok, primes, .. } => {
                 if *primes != crate::bonsai_ternary_pouw::primes5() {
@@ -621,10 +622,17 @@ impl BountyPool {
             }
             BountyKind::LpnM31Ptq1 { weight, dims, t_tok, .. } => (weight, dims, *t_tok),
         };
-        if self.weight_registry_root.is_some() && !self.allowed_weight_roots.contains(&weight.root) {
+        let canonical_dm = match &kind {
+            BountyKind::Mlwe5Ptq1 { dm, .. } | BountyKind::LpnM31Ptq1 { dm, .. } => *dm,
+        };
+        if canonical_dm != DigestMode::TurboShake256 {
+            return Err(PoolError::KindMismatch);
+        }
+        if self.weight_registry_root.is_none() || !self.allowed_weight_roots.contains(&weight.root) {
             return Err(PoolError::UnregisteredWeight);
         }
-        if dims.r != 128
+        if dims.m != 16
+            || dims.r != 128
             || dims.k == 0
             || dims.n == 0
             || dims.k % 128 != 0
@@ -864,6 +872,7 @@ impl BountyPool {
         miner_pk: &[u8; PUBLIC_KEY_LEN],
         signature: &[u8; SIGNATURE_LEN],
         block: &Ptq1Block,
+        now_ms: u64,
         b_c: &[i64],
         w: &IntWeight,
         y5: &[i64],
@@ -877,7 +886,7 @@ impl BountyPool {
         }
         let next_h = self.chain.next_height();
         self.check_bond_and_era(miner, next_h)?;
-        if !self.chain.timestamp_valid(block.timestamp_ms) {
+        if !self.chain.timestamp_valid_at(block.timestamp_ms, now_ms) {
             return Err(PoolError::InvalidTimestamp { prev: self.chain.tip_time_ms, got: block.timestamp_ms });
         }
         let req_target = self.chain.required_target();
@@ -909,7 +918,7 @@ impl BountyPool {
             }
             _ => return Err(PoolError::KindMismatch),
         };
-        if self.weight_registry_root.is_some() && !self.allowed_weight_roots.contains(&weight_rec.root) {
+        if self.weight_registry_root.is_none() || !self.allowed_weight_roots.contains(&weight_rec.root) {
             return Err(PoolError::UnregisteredWeight);
         }
         let ptq_root = || -> Option<Digest> {
@@ -1019,6 +1028,7 @@ impl BountyPool {
         miner_pk: &[u8; PUBLIC_KEY_LEN],
         signature: &[u8; SIGNATURE_LEN],
         block: &LpnBlock,
+        now_ms: u64,
         settle_key: &LpnSettleKey,
         msgs: [&MaskedMsg; 3],
         y: Vec<u32>,
@@ -1031,7 +1041,7 @@ impl BountyPool {
         }
         let next_h = self.chain.next_height();
         self.check_bond_and_era(miner, next_h)?;
-        if !self.chain.timestamp_valid(block.timestamp_ms) {
+        if !self.chain.timestamp_valid_at(block.timestamp_ms, now_ms) {
             return Err(PoolError::InvalidTimestamp { prev: self.chain.tip_time_ms, got: block.timestamp_ms });
         }
         let req_target = self.chain.required_target();
@@ -1061,7 +1071,7 @@ impl BountyPool {
             BountyKind::LpnM31Ptq1 { weight, dims, t_tok, dm } => (weight.clone(), *dims, *t_tok, *dm),
             _ => return Err(PoolError::KindMismatch),
         };
-        if self.weight_registry_root.is_some() && !self.allowed_weight_roots.contains(&weight_rec.root) {
+        if self.weight_registry_root.is_none() || !self.allowed_weight_roots.contains(&weight_rec.root) {
             return Err(PoolError::UnregisteredWeight);
         }
         if block.proof.a_root != self.jobs[idx].payload_digest
@@ -1173,6 +1183,7 @@ impl BountyPool {
         miner_pk: &[u8; PUBLIC_KEY_LEN],
         signature: &[u8; SIGNATURE_LEN],
         block: &LpnBlock,
+        now_ms: u64,
         dims: &Dims,
         dm: DigestMode,
         weight_rec: &RegisteredPtq1Weight,
@@ -1185,7 +1196,7 @@ impl BountyPool {
         }
         let next_h = self.chain.next_height();
         self.check_bond_and_era(miner, next_h)?;
-        if !self.chain.timestamp_valid(block.timestamp_ms) {
+        if !self.chain.timestamp_valid_at(block.timestamp_ms, now_ms) {
             return Err(PoolError::InvalidTimestamp { prev: self.chain.tip_time_ms, got: block.timestamp_ms });
         }
         let req_target = self.chain.required_target();
@@ -1374,13 +1385,13 @@ mod tests {
         let signed = sign_for(2, lpn_submission(&TEST_CHAIN, 0, &block, &[]));
         for bad_signature in [[0u8; SIGNATURE_LEN], sign_for(2, lpn_submission(&[19; 32], 0, &block, &[]))] {
             assert_eq!(
-                pool.submit_idle_audit_block_lpn(&pk, &bad_signature, &block, &fx.dims, mode, &fx.wtree.record),
+                pool.submit_idle_audit_block_lpn(&pk, &bad_signature, &block, u64::MAX, &fx.dims, mode, &fx.wtree.record),
                 Err(PoolError::InvalidSignature)
             );
         }
         block.proof.a_strip[0] ^= 1;
         assert_eq!(
-            pool.submit_idle_audit_block_lpn(&pk, &signed, &block, &fx.dims, mode, &fx.wtree.record),
+            pool.submit_idle_audit_block_lpn(&pk, &signed, &block, u64::MAX, &fx.dims, mode, &fx.wtree.record),
             Err(PoolError::InvalidSignature)
         );
         assert_eq!(pool.bond(&id), 40);
@@ -1411,12 +1422,12 @@ mod tests {
         let mut different = b.clone();
         different[0] = 1;
         let sig = sign_for(2, mlwe_submission(&TEST_CHAIN, jid, &block, &y, &z));
-        assert!(matches!(pool.submit_and_settle_mlwe5(jid, &pk, &sig, &block, &different, &w, &y, &z), Err(PoolError::TxRootMismatch)));
+        assert!(matches!(pool.submit_and_settle_mlwe5(jid, &pk, &sig, &block, u64::MAX, &different, &w, &y, &z), Err(PoolError::TxRootMismatch)));
         let (other_w, _, _) = test_weight(128, 128, 89);
-        assert!(matches!(pool.submit_and_settle_mlwe5(jid, &pk, &sig, &block, &b, &other_w, &y, &z), Err(PoolError::TxRootMismatch)));
+        assert!(matches!(pool.submit_and_settle_mlwe5(jid, &pk, &sig, &block, u64::MAX, &b, &other_w, &y, &z), Err(PoolError::TxRootMismatch)));
         assert_eq!(pool.chain.tip_height, None);
         assert_eq!(pool.job(jid).unwrap().status, JobStatus::Open);
-        pool.submit_and_settle_mlwe5(jid, &pk, &sig, &block, &b, &w, &y, &z).unwrap();
+        pool.submit_and_settle_mlwe5(jid, &pk, &sig, &block, u64::MAX, &b, &w, &y, &z).unwrap();
         assert_eq!(pool.chain.tip_height, Some(0));
     }
 
@@ -1460,7 +1471,7 @@ mod tests {
         forged_y[0] = add31(forged_y[0], 1);
         let bad_sig = sign_for(0xBA, lpn_submission(&TEST_CHAIN, j_high, &bad_mined.block, &forged_y));
         let err = pool.submit_and_settle_lpn(
-            j_high, &pk_bad, &bad_sig, &bad_mined.block, &settle_key, [&msgs[0], &msgs[1], &msgs[2]], forged_y,
+            j_high, &pk_bad, &bad_sig, &bad_mined.block, u64::MAX, &settle_key, [&msgs[0], &msgs[1], &msgs[2]], forged_y,
         );
         assert!(matches!(err, Err(PoolError::SettlementRejected { slashed: 40, .. })));
         assert_eq!(pool.bond(&id_bad), 110);
@@ -1473,7 +1484,7 @@ mod tests {
         bad_block.proof.m_sub[0] = add31(bad_block.proof.m_sub[0], 1);
         let bad_sig2 = sign_for(0xBA, lpn_submission(&TEST_CHAIN, j_high, &bad_block, &bad_mined.y_denoised));
         let err2 = pool.submit_and_settle_lpn(
-            j_high, &pk_bad, &bad_sig2, &bad_block, &settle_key, [&msgs[0], &msgs[1], &msgs[2]], bad_mined.y_denoised.clone(),
+            j_high, &pk_bad, &bad_sig2, &bad_block, u64::MAX, &settle_key, [&msgs[0], &msgs[1], &msgs[2]], bad_mined.y_denoised.clone(),
         );
         assert!(matches!(err2, Err(PoolError::InvalidBlock { slashed: 40 })));
         assert_eq!(pool.bond(&id_bad), 70);
@@ -1488,7 +1499,7 @@ mod tests {
         let hon_sig = sign_for(0xA1, lpn_submission(&TEST_CHAIN, j_high, &hon_mined.block, &hon_mined.y_denoised));
         let (receipt, settled) = pool
             .submit_and_settle_lpn(
-                j_high, &pk_hon, &hon_sig, &hon_mined.block, &settle_key, [&msgs[0], &msgs[1], &msgs[2]], hon_mined.y_denoised,
+                j_high, &pk_hon, &hon_sig, &hon_mined.block, u64::MAX, &settle_key, [&msgs[0], &msgs[1], &msgs[2]], hon_mined.y_denoised,
             )
             .unwrap();
         let expected_tip = 250 - base_fee;
@@ -1553,7 +1564,7 @@ mod tests {
         let sk = LpnSettleKey::generate(&fx.hint, &seeds);
         let eph_sig = sign_for(0xE1, lpn_submission(&TEST_CHAIN, jid, &eph_mined.block, &eph_mined.y_denoised));
         assert_eq!(
-            pool.submit_and_settle_lpn(jid, &pk_eph, &eph_sig, &eph_mined.block, &sk, [&msgs[0], &msgs[1], &msgs[2]], eph_mined.y_denoised).err(),
+            pool.submit_and_settle_lpn(jid, &pk_eph, &eph_sig, &eph_mined.block, u64::MAX, &sk, [&msgs[0], &msgs[1], &msgs[2]], eph_mined.y_denoised).err(),
             Some(PoolError::WorkerNotActiveForEra { miner: id_eph, active_since_era: Some(1), current_era: 1 })
         );
 
@@ -1615,7 +1626,7 @@ mod tests {
         let sk = LpnSettleKey::generate(&fx.hint, &seeds);
         let sig_real = sign_for(0xA2, lpn_submission(&TEST_CHAIN, jid, &mined.block, &mined.y_denoised));
         let (rec_real, _) = pool
-            .submit_and_settle_lpn(jid, &pk, &sig_real, &mined.block, &sk, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised)
+            .submit_and_settle_lpn(jid, &pk, &sig_real, &mined.block, u64::MAX, &sk, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised)
             .unwrap();
         assert_eq!(rec_real.base_fee_burned, 60);
         assert_eq!(rec_real.tip_paid, 20);
@@ -1633,7 +1644,7 @@ mod tests {
         );
         let sig_idle = sign_for(0xA2, lpn_submission(&TEST_CHAIN, 0, &idle_mined.block, &[]));
         let rec_idle = pool
-            .submit_idle_audit_block_lpn(&pk, &sig_idle, &idle_mined.block, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record)
+            .submit_idle_audit_block_lpn(&pk, &sig_idle, &idle_mined.block, u64::MAX, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record)
             .unwrap();
         let idle_work_added = rec_idle.cum_work - useful_work_added;
         assert_eq!(idle_work_added, target_work(req_before_idle) / 2, "an idle audit block earns gamma * W");
@@ -1702,7 +1713,7 @@ mod tests {
             let it = pool2.template_for_idle_audit(primary).unwrap();
             let im = mine_block_lpn_cpu(&it, t, &lpn_job, &fx.ptq, &fx.iw.w, &fx.wtree, DigestMode::TurboShake256);
             let isig = sign_for(s_pri, lpn_submission(&TEST_CHAIN, 0, &im.block, &[]));
-            pool2.submit_idle_audit_block_lpn(&miner_pk(s_pri), &isig, &im.block, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record).unwrap();
+            pool2.submit_idle_audit_block_lpn(&miner_pk(s_pri), &isig, &im.block, u64::MAX, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record).unwrap();
         }
         assert_eq!(pool2.select_job_for_miner(&backup).map(|j| j.job_id), Some(jid));
         let bt = pool2.template_for_job(jid, backup).unwrap();
@@ -1710,7 +1721,7 @@ mod tests {
         let sk_b = LpnSettleKey::generate(&fx.hint, &seeds);
         let bsig = sign_for(s_bak, lpn_submission(&TEST_CHAIN, jid, &bm.block, &bm.y_denoised));
         let (rec, _) = pool2
-            .submit_and_settle_lpn(jid, &miner_pk(s_bak), &bsig, &bm.block, &sk_b, [&msgs[0], &msgs[1], &msgs[2]], bm.y_denoised)
+            .submit_and_settle_lpn(jid, &miner_pk(s_bak), &bsig, &bm.block, u64::MAX, &sk_b, [&msgs[0], &msgs[1], &msgs[2]], bm.y_denoised)
             .unwrap();
         assert_eq!(rec.miner, backup);
         assert_eq!(rec.tip_paid, 200);

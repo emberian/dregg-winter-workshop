@@ -298,7 +298,7 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --dregg-mint "${DREGG_MINT}" \
         --treasury "${TREASURY_PK}" \
         --col-dispute-program "${COURT_PROGRAM_ID}" \
-        --challenge-window-slots 8 \
+        --challenge-window-slots 8 --unsafe-dev-short-window \
         --min-bond 1000000000 \
         --max-bond-cap 100000000000
 
@@ -362,12 +362,15 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     WORKER_PORT=$((RPC_PORT + 10301))
     CHEAT_PORT=$((RPC_PORT + 10303))
 
+    # On-demand claims spend the worker's fees, so the worker accepts them only with its operator token.
+    ( umask 077 && od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "${WORK_DIR}/worker-admin.token" )
     echo "[smoke] Starting honest HTTP worker (single-seed Ed448/ML-DSA-44 + Everyday80 StreamReinsPIRe) on 127.0.0.1:${WORKER_PORT}..."
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" serve \
         --listen "127.0.0.1:${WORKER_PORT}" \
         --weights "${MATRIX_WEIGHTS}" \
         --keypair "${WORKER_KP}" \
         --derive-operator-keys --ed448-journal "${WORK_DIR}/worker-honest.journal" \
+        --admin-token-file "${WORK_DIR}/worker-admin.token" \
         --model-id 1 --dim-k 5120 --dim-n 128 --max-rows 1 \
         --security 80 --fee 100000 >"${WORK_DIR}/logs/worker-honest.log" 2>&1 &
     echo $! > "${WORK_DIR}/pids/worker-honest.pid"
@@ -407,7 +410,7 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --input "${MATRIX_INPUT}" \
         --prompts 3 --max-fee 100000 \
         --out "${WORK_DIR}/output.i64" \
-        --claim
+        --claim --worker-admin-token-file "${WORK_DIR}/worker-admin.token"
 
     python3 - "${MATRIX_INPUT}" "${MATRIX_WEIGHTS}" "${WORK_DIR}/output.i64" <<'PYTHON'
 import struct, sys

@@ -2198,6 +2198,26 @@ pub fn matmul_fp61(x: &[u64], y: &[u64], m: usize, k: usize, n: usize, ytrans: b
     out
 }
 
+/// GPU `X1 * A + X2 * B mod (2^61 - 1)` on an explicitly attached Vulkan device.
+///
+/// This is the Mersenne-plane counterpart of [`gemm2_m61`], not `gemm2_fp61`: the latter uses
+/// `2^61 - 2^54 + 1`. Shape, canonicality, and Vulkan failures are returned; none silently runs
+/// the CPU implementation.
+#[cfg(feature = "vulkan")]
+pub fn gemm2_m61_vulkan(
+    dev: &dsig_vulkan::Device,
+    x1: &[u64],
+    a: &[u64],
+    x2: &[u64],
+    b: &[u64],
+    m: usize,
+    k: usize,
+    n: usize,
+    ytrans: bool,
+) -> Result<Vec<u64>, dsig_vulkan::Error> {
+    dev.m61_gemm_sum2_words(m, k, n, x1, a, x2, b, ytrans)
+}
+
 /// Fused 3PC replicated-share matrix multiply `X1 * A + X2 * B` modulo `M61 = 2^61 - 1`
 /// (`A, B` are `k x n` when `!ytrans`, or `n x k` transposed when `ytrans`), avoiding any
 /// intermediate transpose allocation and using cache-tiled 4x4/4x8 register blocking.

@@ -490,7 +490,8 @@ impl StreamSession {
     ) -> Result<(), StreamReject> {
         let limbs = set.shards.get(shard).ok_or(StreamReject::Shape)?;
         let q = &set.query;
-        if self.rows() == 0
+        if q.check_ranges().is_err()
+            || self.rows() == 0
             || q.base.params != self.params
             || pending.layer != q.base.layer
             || pending.packed_rows != q.packed_rows
@@ -539,17 +540,19 @@ impl StreamSession {
     }
 
     /// Decrypt `k` verified shards of the shared query and decode the `active_rows x n_cols` product.
-    /// Refuses, before any secret read, unless `verified` holds `k` distinct shards of this query: a shard
-    /// verified against another pending of the same layer is [`ColShardError::Shape`].
+    /// The pending query is borrowed, not consumed: [`ColShardError::TooFewShards`] leaves it available for
+    /// retry when a late verified shard arrives. A shard verified against another pending of the same layer
+    /// is [`ColShardError::Shape`].
     pub fn decrypt_colshard(
         &self,
-        pending: PackedStreamPending,
+        pending: &PackedStreamPending,
         set: &ColShardedLayer,
         verified: &[VerifiedShard<'_>],
     ) -> Result<Vec<i64>, ColShardError> {
         let k = set.code.k();
         let query = pending.query_binding();
-        if pending.context != set.query.query_context()
+        if set.query.check_ranges().is_err()
+            || pending.context != set.query.query_context()
             || verified.iter().any(|v| v.query != query || set.limbs(v.shard) != v.resps.len())
         {
             return Err(ColShardError::Shape);
@@ -701,7 +704,7 @@ mod tests {
         assert_eq!(verified.iter().map(VerifiedShard::shard).collect::<Vec<_>>(), vec![0, 2]);
 
         let limbs_used = set.layer.limbs(0) + set.layer.limbs(2);
-        let y = session.decrypt_colshard(pending, &set.layer, &verified).unwrap();
+        let y = session.decrypt_colshard(&pending, &set.layer, &verified).unwrap();
         assert_eq!(y, clear(&x, &w, packed_rows));
         assert_eq!(session.sk_reads(), limbs_used as u64);
     }
@@ -720,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn fewer_than_k_verified_reads_no_secret() {
+    fn too_few_shards_preserves_pending_for_late_retry() {
         let mut rng = SplitMix64::new(0x5EED_0001);
         let p = StreamParams::insecure_test(64);
         let w = weight(16, 12, 3, &mut rng);
@@ -733,16 +736,22 @@ mod tests {
         let resps: Vec<Vec<PackedStreamResponse>> = (0..2)
             .map(|s| vec![set.servers[s][0].respond_packed_rows(&set.weights[s][0], &query, &session.upload()[0]).unwrap().0])
             .collect();
-        let verified: Vec<_> = resps
+        let mut verified: Vec<_> = resps
             .into_iter()
             .enumerate()
             .map(|(s, r)| session.verify_colshard_reply(&pending, &set.layer, s, r, &set.masks[s], &sketches[s]).unwrap())
             .collect();
         assert_eq!(
-            session.decrypt_colshard(pending, &set.layer, &verified).unwrap_err(),
+            session.decrypt_colshard(&pending, &set.layer, &verified).unwrap_err(),
             ColShardError::TooFewShards { verified: 2, needed: 3 }
         );
         assert_eq!(session.sk_reads(), 0);
+
+        // TooFewShards is non-consuming: the same pending query accepts a slightly late third shard.
+        let late = vec![set.servers[2][0].respond_packed_rows(&set.weights[2][0], &query, &session.upload()[0]).unwrap().0];
+        verified.push(session.verify_colshard_reply(&pending, &set.layer, 2, late, &set.masks[2], &sketches[2]).unwrap());
+        assert_eq!(session.decrypt_colshard(&pending, &set.layer, &verified).unwrap(), clear(&x, &w, 2));
+        assert_eq!(session.sk_reads(), 3);
     }
 
     /// R2-4: two slices of one session share the layer context. A shard verified against the first slice
@@ -781,8 +790,8 @@ mod tests {
         }
         assert_eq!(session.sk_reads(), 0);
 
-        assert_eq!(session.decrypt_colshard(pending_b, &set.layer, &for_a).unwrap_err(), ColShardError::Shape);
+        assert_eq!(session.decrypt_colshard(&pending_b, &set.layer, &for_a).unwrap_err(), ColShardError::Shape);
         assert_eq!(session.sk_reads(), 0, "refused before any secret read");
-        assert_eq!(session.decrypt_colshard(pending_a, &set.layer, &for_a).unwrap(), clear(&x_a, &w, 2));
+        assert_eq!(session.decrypt_colshard(&pending_a, &set.layer, &for_a).unwrap(), clear(&x_a, &w, 2));
     }
 }

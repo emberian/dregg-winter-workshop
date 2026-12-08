@@ -71,6 +71,7 @@ use dregg_id::ed448;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use zeroize::Zeroizing;
 
 pub mod colshard;
 pub mod sketch_io;
@@ -132,6 +133,14 @@ pub const STREAM_FAIL_LOG2_MAX: f64 = -64.0;
 /// Freivalds probes of one [`DirectStreamSketch`]: each field probe misses a wrong answer with `1 / q`, so two probes
 /// leave `2^-116`.
 pub const STREAM_SKETCH_TAU: usize = 2;
+/// Minimum number of independent field probes in any persistent or production sketch.
+pub const STREAM_MIN_SKETCH_TAU: usize = 2;
+
+/// Unit tests may construct one-probe algebraic fixtures; production builders and all persistent
+/// records use the two-probe floor above.
+fn sketch_build_probe_floor() -> usize {
+    if cfg!(test) { 1 } else { STREAM_MIN_SKETCH_TAU }
+}
 /// Ring degree of the `Everyday80` shipping profile.
 pub const STREAM_EVERYDAY80_N: usize = 2048;
 /// Ring degree of the `Standard128` shipping profiles.
@@ -807,6 +816,27 @@ impl StreamParams {
 // Public randomness
 // ---------------------------------------------------------------------------------------------------------
 
+/// Derive the public CRS for one cluster and rotation epoch.
+///
+/// Epoch zero with a zero genesis returns `base_crs` unchanged, preserving the original deployment.
+/// Every other pair is separated by an explicit TurboSHAKE256 domain, so preprocessing against one
+/// cluster/epoch's public matrices cannot be amortized over another's sessions.
+pub fn derive_epoch_stream_crs(
+    base_crs: &Digest,
+    cluster_genesis: &Digest,
+    crs_epoch: u64,
+) -> Digest {
+    if crs_epoch == 0 && cluster_genesis == &[0u8; 32] {
+        return *base_crs;
+    }
+    let mut h = Ts::new(ds::KEYGEN);
+    h.absorb(b"stream-reinspire/crs-epoch/v1");
+    h.absorb(base_crs);
+    h.absorb(cluster_genesis);
+    h.absorb_u64(crs_epoch);
+    h.digest()
+}
+
 /// Block `b` of the public block-negacyclic matrix `A_l`: the polynomial `a_{l,b}`.
 pub fn expand_a_block(seed: &Digest, p: &StreamParams, layer: u64, b: usize) -> Vec<u64> {
     let mut h = Ts::new(ds::KEYGEN);
@@ -950,7 +980,7 @@ impl StreamParams {
         let eta = self.cbd_eta() as f64;
         let tau_scan = tau_for(eta / 2.0, col_l2sq_max as f64, eta * wmax as f64, -66.0 - log_e);
         let total = tau_scan + self.packing_noise_bound(entries) + 2.0;
-        let delta_bits = (4..=54u32).find(|&d| total < (1u64 << d) as f64 / 2.0)?;
+        let delta_bits = (4..=STREAM_PROTH_MAX_DELTA_BITS).find(|&d| total < (1u64 << d) as f64 / 2.0)?;
         let delta = (1u64 << delta_bits) as f64;
         let msg = (((Q_STREAM / 2) as f64 - delta / 2.0 - total) / delta).floor() as i64 - 1;
         (msg >= 1).then(|| (delta_bits, msg, total.ceil() as u64))
@@ -1001,12 +1031,14 @@ impl StreamLayerParams {
         }
         let entries = max_rows.checked_mul(w.n).ok_or(StreamError::Weight)?;
         let (delta_bits, msg_abs_max, noise_bound) = params.window(w.wmax as u64, w.col_l2sq_max, entries).ok_or(StreamError::Weight)?;
-        Ok(Self {
+        let lp = Self {
             params: *params, seed: *seed, layer, k: w.k, n_cols: w.n, delta_bits, msg_abs_max,
             col_l1_max: w.col_l1_max, col_l2sq_max: w.col_l2sq_max, max_rows,
             w_digest: weight_digest_i8(&w.w, w.k, w.n), mask_digest,
             noise_bound,
-        })
+        };
+        lp.check_ranges()?;
+        Ok(lp)
     }
 
     pub fn delta(&self) -> u64 {
@@ -1014,8 +1046,9 @@ impl StreamLayerParams {
     }
 
     /// Range check for a record that did not come from [`Self::derive`] (wire or file): executable
-    /// parameters, non-empty shape within the `2^24` caps, `4 <= delta_bits <= 54` (so `1 << delta_bits`
-    /// cannot overflow and `Delta` stays below `q / 8`), a positive window and `noise_bound <= Delta / 2`.
+    /// parameters, non-empty shape within the `2^24` caps, and the kernel's exact Proth-aligned
+    /// `4 <= delta_bits <= 28` ceiling. The centered plaintext plus all noise must remain below `q / 2`,
+    /// so rounding cannot wrap a hostile layer record into a different integer message.
     pub fn check_ranges(&self) -> Result<(), StreamError> {
         self.params.validate()?;
         if !(self.params.n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&self.params.n))
@@ -1024,10 +1057,14 @@ impl StreamLayerParams {
             || self.max_rows == 0
             || self.k > 1 << 24
             || self.n_cols > 1 << 24
-            || !(4..=54).contains(&self.delta_bits)
+            || !(4..=STREAM_PROTH_MAX_DELTA_BITS).contains(&self.delta_bits)
             || self.msg_abs_max < 1
             || self.noise_bound > (1u64 << self.delta_bits) / 2
         {
+            return Err(StreamError::Params);
+        }
+        let scaled = (self.msg_abs_max as u128) * (self.delta() as u128) + self.noise_bound as u128;
+        if scaled >= (Q_STREAM / 2) as u128 {
             return Err(StreamError::Params);
         }
         Ok(())
@@ -2858,7 +2895,7 @@ impl StreamSession {
     pub fn encrypt(&self, lp: &StreamLayerParams, x: &[i8]) -> Result<(StreamQuery, StreamPending), StreamError> {
         let rows = self.rows();
         lp.check_ranges()?;
-        if lp.params != self.params || x.len() != rows * lp.k {
+        if lp.params != self.params || rows > lp.max_rows || x.len() != rows * lp.k {
             return Err(StreamError::Shape);
         }
         lp.check_window(x)?;
@@ -2882,9 +2919,9 @@ impl StreamSession {
             })
             .collect();
         let mut b_c = vec![0i64; rows * lp.k];
-        let mut s_hat = vec![0u64; p.n];
-        let mut mask = vec![0u64; p.n];
-        let mut noise_buf = vec![0i64; p.n];
+        let mut s_hat = Zeroizing::new(vec![0u64; p.n]);
+        let mut mask = Zeroizing::new(vec![0u64; p.n]);
+        let mut noise_buf = Zeroizing::new(vec![0i64; p.n]);
         for t in 0..rows {
             for (o, &sv) in s_hat.iter_mut().zip(&self.secrets[t]) {
                 *o = res_small(sv as i64);
@@ -2910,7 +2947,6 @@ impl StreamSession {
                 );
             }
         }
-        crate::c127_ctct_lora::zeroize_slice(&mut s_hat, 0u64);
         let query = StreamQuery { layer: lp.layer, rows, k: lp.k, b: b_c.clone() };
         let pending = StreamPending { rows, layer: lp.layer, b_c, context: lp.query_context(rows) };
         Ok((query, pending))
@@ -2924,6 +2960,7 @@ impl StreamSession {
     ) -> Result<Vec<i64>, StreamReject> {
         let (p, rows, blocks) = (&self.params, pending.rows, lp.blocks());
         if lp.check_ranges().is_err() || lp.params != *p
+            || rows > lp.max_rows
             || rows != self.rows() || pending.layer != lp.layer || resp.rows != rows || resp.n_cols != lp.n_cols || resp.b_star.len() != rows * lp.n_cols
             || resp.b_star.iter().any(|&v| v >= Q_STREAM) || pending.context != lp.query_context(rows)
         {
@@ -2948,10 +2985,10 @@ impl StreamSession {
         ScanRecord::new(lp.query_context(pending.rows), pending.rows, lp.n_cols, scan_mod_q(&pending.b_c, w, pending.rows)).root()
     }
 
-    /// Largest `|phase - Delta * m|` over every output entry, for `truth = x W` (benchmarks and tests: it
-    /// reads the secret, so it takes the verified-response path's inputs and is not part of the protocol).
+    /// Benchmark-only measurement over a caller-supplied, potentially unverified response. This reads
+    /// secret-key-dependent phases and must never be used as a decryption or verification entry point.
     #[doc(hidden)]
-    pub fn measured_noise_max(&self, lp: &StreamLayerParams, resp: &StreamResponse, mask: &StreamMaskPublic, truth: &[i64]) -> u64 {
+    pub fn unsafe_unverified_bench_noise_max(&self, lp: &StreamLayerParams, resp: &StreamResponse, mask: &StreamMaskPublic, truth: &[i64]) -> u64 {
         let b_star = &resp.b_star;
         let (p, blocks, n) = (&self.params, lp.blocks(), self.params.n);
         let ntt = NttQ::for_degree(n);
@@ -2968,9 +3005,9 @@ impl StreamSession {
             .collect();
         let delta = lp.delta() as i128;
         let mut worst = 0u128;
-        let mut s_hat = vec![0u64; n];
-        let mut s_rev = vec![0u64; n];
-        let mut phase = vec![0u64; n];
+        let mut s_hat = Zeroizing::new(vec![0u64; n]);
+        let mut s_rev = Zeroizing::new(vec![0u64; n]);
+        let mut phase = Zeroizing::new(vec![0u64; n]);
         for (t, s) in self.secrets.iter().enumerate() {
             for (o, &sv) in s_hat.iter_mut().zip(s) {
                 *o = res_small(sv as i64);
@@ -2999,8 +3036,6 @@ impl StreamSession {
                 }
             }
         }
-        crate::c127_ctct_lora::zeroize_slice(&mut s_hat, 0u64);
-        crate::c127_ctct_lora::zeroize_slice(&mut s_rev, 0u64);
         let _ = p;
         worst as u64
     }
@@ -3022,9 +3057,9 @@ impl StreamSession {
             })
             .collect();
         let mut out = vec![0i64; self.rows() * lp.n_cols];
-        let mut s_hat = vec![0u64; n];
-        let mut s_rev = vec![0u64; n];
-        let mut phase = vec![0u64; n];
+        let mut s_hat = Zeroizing::new(vec![0u64; n]);
+        let mut s_rev = Zeroizing::new(vec![0u64; n]);
+        let mut phase = Zeroizing::new(vec![0u64; n]);
         for (t, s) in self.secrets.iter().enumerate() {
             for (o, &sv) in s_hat.iter_mut().zip(s) {
                 *o = res_small(sv as i64);
@@ -3054,8 +3089,6 @@ impl StreamSession {
                 );
             }
         }
-        crate::c127_ctct_lora::zeroize_slice(&mut s_hat, 0u64);
-        crate::c127_ctct_lora::zeroize_slice(&mut s_rev, 0u64);
         let _ = p;
         out
     }
@@ -4276,8 +4309,10 @@ impl DirectStreamSketch {
 
     pub fn build_tau(lp: &StreamLayerParams, w: &IntWeight, entropy: &SeedSource, tau_probes: usize) -> Result<Self, StreamError> {
         let p = &lp.params;
-        p.validate()?;
-        if weight_digest_i8(&w.w, w.k, w.n) != lp.w_digest || w.k != lp.k || w.n != lp.n_cols || tau_probes == 0 {
+        lp.check_ranges()?;
+        if weight_digest_i8(&w.w, w.k, w.n) != lp.w_digest || w.k != lp.k || w.n != lp.n_cols
+            || !(STREAM_MIN_SKETCH_TAU..=64).contains(&tau_probes)
+        {
             return Err(StreamError::Weight);
         }
         let rho_seed = entropy.draw(b"dark-pouw/stream-reinspire/sketch");
@@ -4304,11 +4339,14 @@ impl DirectStreamSketch {
         probes: &[Vec<u64>],
     ) -> Result<(Vec<Vec<u64>>, Vec<Vec<Vec<u64>>>), StreamError> {
         let p = &lp.params;
-        p.validate()?;
+        lp.check_ranges()?;
         if weight_digest_i8(&w.w, w.k, w.n) != lp.w_digest || w.k != lp.k || w.n != lp.n_cols {
             return Err(StreamError::Weight);
         }
-        if probes.is_empty() || probes.iter().any(|r| r.len() != lp.n_cols || r.iter().any(|&v| v >= Q_STREAM)) {
+        if probes.len() < STREAM_MIN_SKETCH_TAU
+            || probes.len() > 64
+            || probes.iter().any(|r| r.len() != lp.n_cols || r.iter().any(|&v| v >= Q_STREAM))
+        {
             return Err(StreamError::Shape);
         }
         let eng = Engine::new(p, &lp.seed, lp.layer, w);
@@ -4326,10 +4364,10 @@ impl DirectStreamSketch {
         Ok((probes.iter().map(|r| scan_image(w, r)).collect(), c))
     }
 
-    /// Wire size of the serialized sketch (excluding the layer record): `tau` packing probes and `tau` scan
-    /// vectors at `STREAM_Q_BITS` (58) bits per residue.
+    /// Wire size of the serialized sketch (excluding the layer record): every probe, its packing image
+    /// and its scan image at `STREAM_Q_BITS` (58) bits per residue, plus the 32-byte probe seed.
     pub fn state_bytes(&self) -> usize {
-        32 + (self.c.len() * (self.params.ell * self.params.n + self.k) * STREAM_Q_BITS as usize).div_ceil(8)
+        32 + (self.c.len() * (self.params.ell * self.params.n + self.k + self.n_cols) * STREAM_Q_BITS as usize).div_ceil(8)
     }
 
     pub fn probes(&self) -> usize {
@@ -4345,7 +4383,8 @@ impl DirectStreamSketch {
     /// the relation retires the sketch for good; a shape mismatch does not (it depends on no probe).
     pub fn verify_row(&self, lp: &StreamLayerParams, b_in: &[i64], b_star: &[u64], ksk: &KskUpload) -> bool {
         let (p, n) = (&self.params, self.params.n);
-        if lp.layer != self.layer || lp.params != *p || lp.k != self.k || lp.n_cols != self.n_cols
+        if self.c.len() < STREAM_MIN_SKETCH_TAU
+            || lp.layer != self.layer || lp.params != *p || lp.k != self.k || lp.n_cols != self.n_cols
             || b_in.len() != self.k || b_star.len() != self.n_cols
             || ksk.b.len() != p.ell || ksk.b.iter().any(|b| b.len() != n || b.iter().any(|&v| v >= Q_STREAM))
             || b_star.iter().any(|&v| v >= Q_STREAM)
@@ -4393,6 +4432,8 @@ pub enum BundleError {
     TrailingBytes,
     /// A field is out of its range (residue `>= q`, `delta_bits`, shape, profile, parameters).
     Invalid,
+    /// The domain-separated full-body integrity digest does not match the decoded bytes.
+    Integrity,
     /// The sketch has retired: persisting it would let a reload forget the failure.
     Retired,
 }
@@ -4407,7 +4448,24 @@ pub struct SketchBundle {
 }
 
 /// Six magic bytes, then one flags byte (bit 0: the sketch has retired) and one zero byte.
-const BUNDLE_MAGIC: &[u8; 6] = b"HFSKB\x02";
+const BUNDLE_MAGIC: &[u8; 6] = b"HFSKB\x03";
+const BUNDLE_INTEGRITY_DOMAIN: &[u8] = b"dark-pouw/stream-reinspire/bundle-integrity/v1";
+const SKETCH_INTEGRITY_BYTES: usize = 32;
+
+fn sketch_body_digest(domain: &[u8], body: &[u8]) -> Digest {
+    let mut h = Ts::new(ds::FREIVALDS);
+    h.absorb_u64(domain.len() as u64).absorb(domain).absorb_u64(body.len() as u64).absorb(body);
+    h.digest()
+}
+
+fn verify_sketch_body(domain: &[u8], bytes: &[u8]) -> Result<(), BundleError> {
+    let body_len = bytes.len().checked_sub(SKETCH_INTEGRITY_BYTES).ok_or(BundleError::Truncated)?;
+    let (body, tag) = bytes.split_at(body_len);
+    if sketch_body_digest(domain, body).as_slice() != tag {
+        return Err(BundleError::Integrity);
+    }
+    Ok(())
+}
 
 struct Reader<'a>(&'a [u8]);
 
@@ -4505,17 +4563,23 @@ impl SketchBundle {
         o.extend_from_slice(BUNDLE_MAGIC);
         o.extend_from_slice(&[sk.is_retired() as u8, 0]);
         encode_layer_record(lp, &mut o);
+        o.extend_from_slice(&lp.digest());
         o.extend_from_slice(&sk.rho_seed);
         o.extend_from_slice(&(sk.c.len() as u32).to_le_bytes());
         let flat_c: Vec<u64> = sk.c.iter().flatten().flatten().copied().collect();
         o.extend_from_slice(&pack_bits(&flat_c, STREAM_Q_BITS));
+        let flat_rho: Vec<u64> = sk.rho.iter().flatten().copied().collect();
+        o.extend_from_slice(&pack_bits(&flat_rho, STREAM_Q_BITS));
         let flat_u: Vec<u64> = sk.u.iter().flatten().copied().collect();
         o.extend_from_slice(&pack_bits(&flat_u, STREAM_Q_BITS));
+        let tag = sketch_body_digest(BUNDLE_INTEGRITY_DOMAIN, &o);
+        o.extend_from_slice(&tag);
         o
     }
 
-    /// Strict decode. The layer record is re-validated (`params`, window and noise fields); pin
-    /// [`StreamLayerParams::digest`] out of band to bind the bundle to a registered layer.
+    /// Strict decode with a full-body integrity check. The layer record is re-validated (`params`, window
+    /// and noise fields); pin [`StreamLayerParams::digest`] out of band to bind it to a registered layer.
+    /// All probe-derived allocations come after the encoded body length has bounded `tau * n_cols`.
     pub fn decode(bytes: &[u8]) -> Result<Self, BundleError> {
         let mut r = Reader(bytes);
         let head = r.take(8)?;
@@ -4529,25 +4593,45 @@ impl SketchBundle {
         };
         let lp = decode_layer_record(&mut r)?;
         let (params, layer, k, n_cols, ell, n) = (lp.params, lp.layer, lp.k, lp.n_cols, lp.params.ell, lp.params.n);
+        let encoded_layer_digest = r.digest()?;
         let rho_seed = r.digest()?;
         let tau_probes = r.u32()? as usize;
-        if tau_probes == 0 || tau_probes > 64 {
+        if !(STREAM_MIN_SKETCH_TAU..=64).contains(&tau_probes) {
             return Err(BundleError::Invalid);
         }
-        let c_len = tau_probes * ell * n;
-        let c_bytes = (c_len * STREAM_Q_BITS as usize).div_ceil(8);
-        let flat_c = unpack_bits(r.take(c_bytes)?, STREAM_Q_BITS, c_len).ok_or(BundleError::Invalid)?;
-        let u_len = tau_probes * k;
-        let flat_u = unpack_bits(r.take((u_len * STREAM_Q_BITS as usize).div_ceil(8))?, STREAM_Q_BITS, u_len).ok_or(BundleError::Invalid)?;
+        let packed_bytes = |count: usize| {
+            count.checked_mul(STREAM_Q_BITS as usize).map(|bits| bits.div_ceil(8)).ok_or(BundleError::Invalid)
+        };
+        let c_len = tau_probes.checked_mul(ell).and_then(|v| v.checked_mul(n)).ok_or(BundleError::Invalid)?;
+        let rho_len = tau_probes.checked_mul(n_cols).ok_or(BundleError::Invalid)?;
+        let u_len = tau_probes.checked_mul(k).ok_or(BundleError::Invalid)?;
+        let expected_min_bytes = packed_bytes(c_len)?
+            .checked_add(packed_bytes(rho_len)?)
+            .and_then(|v| v.checked_add(packed_bytes(u_len).ok()?))
+            .and_then(|v| v.checked_add(SKETCH_INTEGRITY_BYTES))
+            .ok_or(BundleError::Invalid)?;
+        if r.0.len() < expected_min_bytes {
+            return Err(BundleError::Truncated);
+        }
+        if r.0.len() > expected_min_bytes {
+            return Err(BundleError::TrailingBytes);
+        }
+        verify_sketch_body(BUNDLE_INTEGRITY_DOMAIN, bytes)?;
+        if encoded_layer_digest != lp.digest() {
+            return Err(BundleError::Invalid);
+        }
+        let flat_c = unpack_bits(r.take(packed_bytes(c_len)?)?, STREAM_Q_BITS, c_len).ok_or(BundleError::Invalid)?;
+        let flat_rho = unpack_bits(r.take(packed_bytes(rho_len)?)?, STREAM_Q_BITS, rho_len).ok_or(BundleError::Invalid)?;
+        let flat_u = unpack_bits(r.take(packed_bytes(u_len)?)?, STREAM_Q_BITS, u_len).ok_or(BundleError::Invalid)?;
         if !r.0.is_empty() {
             return Err(BundleError::TrailingBytes);
         }
-        if flat_c.iter().chain(&flat_u).any(|&v| v >= Q_STREAM) {
+        if flat_c.iter().chain(&flat_rho).chain(&flat_u).any(|&v| v >= Q_STREAM) {
             return Err(BundleError::Invalid);
         }
         let c: Vec<Vec<Vec<u64>>> = flat_c.chunks(ell * n).map(|t| t.chunks(n).map(|p| p.to_vec()).collect()).collect();
+        let rho: Vec<Vec<u64>> = flat_rho.chunks(n_cols).map(|t| t.to_vec()).collect();
         let u: Vec<Vec<u64>> = flat_u.chunks(k).map(|t| t.to_vec()).collect();
-        let rho: Vec<Vec<u64>> = (0..tau_probes).map(|t| rho_live(&rho_seed, &params, layer, t, n_cols)).collect();
         let sketch = DirectStreamSketch { params, rho_seed, layer, k, n_cols, rho, u, c, retired: AtomicBool::new(retired) };
         Ok(Self { layer: lp, sketch })
     }
@@ -4731,7 +4815,26 @@ impl PackedStreamLayerParams {
         };
         let k_tiles = w.k.div_ceil(block_cols);
         let out_blocks = entries.div_ceil(params.n);
-        Ok(Self { base, packed_rows, block_cols, k_tiles, out_blocks })
+        let plp = Self { base, packed_rows, block_cols, k_tiles, out_blocks };
+        plp.check_ranges()?;
+        Ok(plp)
+    }
+
+    /// Re-derive every packed dimension from the range-checked base record. `max_rows` is the
+    /// decryption-noise budget for exactly this packed batch, not an unrelated advisory field.
+    pub fn check_ranges(&self) -> Result<(), StreamError> {
+        self.base.check_ranges()?;
+        let entries = self.packed_rows.checked_mul(self.base.n_cols).ok_or(StreamError::Shape)?;
+        if self.packed_rows == 0
+            || self.block_cols == 0
+            || self.packed_rows.checked_mul(self.block_cols).is_none_or(|v| v > self.base.params.n)
+            || self.base.max_rows != self.packed_rows
+            || self.k_tiles != self.base.k.div_ceil(self.block_cols)
+            || self.out_blocks != entries.div_ceil(self.base.params.n)
+        {
+            return Err(StreamError::Shape);
+        }
+        Ok(())
     }
 
     pub fn delta(&self) -> u64 {
@@ -6071,11 +6174,11 @@ impl PackedDirectStreamSketch {
         tau_probes: usize,
     ) -> Result<Self, StreamError> {
         let p = &plp.base.params;
-        p.validate()?;
+        plp.check_ranges()?;
         if weight_digest_i8(&w.w, w.k, w.n) != plp.base.w_digest
             || w.k != plp.base.k
             || w.n != plp.base.n_cols
-            || tau_probes == 0
+            || !(STREAM_MIN_SKETCH_TAU..=64).contains(&tau_probes)
         {
             return Err(StreamError::Weight);
         }
@@ -6109,14 +6212,17 @@ impl PackedDirectStreamSketch {
         rho: Vec<Vec<u64>>,
     ) -> Result<Self, StreamError> {
         let p = &plp.base.params;
-        p.validate()?;
+        plp.check_ranges()?;
         if weight_digest_i8(&w.w, w.k, w.n) != plp.base.w_digest || w.k != plp.base.k || w.n != plp.base.n_cols {
             return Err(StreamError::Weight);
         }
         let n_cols = plp.base.n_cols;
         let total_outputs = plp.packed_rows * n_cols;
         let tau_probes = rho.len();
-        if tau_probes == 0 || rho.iter().any(|r| r.len() != total_outputs || r.iter().any(|&v| v >= Q_STREAM)) {
+        if tau_probes < sketch_build_probe_floor()
+            || tau_probes > 64
+            || rho.iter().any(|r| r.len() != total_outputs || r.iter().any(|&v| v >= Q_STREAM))
+        {
             return Err(StreamError::Shape);
         }
         let eng = PackedEngine::new(p, &plp.base.seed, plp.base.layer, w, plp.packed_rows, plp.block_cols);
@@ -6155,14 +6261,17 @@ impl PackedDirectStreamSketch {
         rho: Vec<Vec<u64>>,
     ) -> Result<Self, StreamError> {
         let p = &plp.base.params;
-        p.validate()?;
+        plp.check_ranges()?;
         if weight_digest_i8(&w.w, w.k, w.n) != plp.base.w_digest || w.k != plp.base.k || w.n != plp.base.n_cols {
             return Err(StreamError::Weight);
         }
         let n_cols = plp.base.n_cols;
         let total_outputs = plp.packed_rows * n_cols;
         let tau_probes = rho.len();
-        if tau_probes == 0 || rho.iter().any(|r| r.len() != total_outputs || r.iter().any(|&v| v >= Q_STREAM)) {
+        if tau_probes < sketch_build_probe_floor()
+            || tau_probes > 64
+            || rho.iter().any(|r| r.len() != total_outputs || r.iter().any(|&v| v >= Q_STREAM))
+        {
             return Err(StreamError::Shape);
         }
         let eng = PackedEngine::new(p, &plp.base.seed, plp.base.layer, w, plp.packed_rows, plp.block_cols);
@@ -6245,9 +6354,10 @@ impl PackedDirectStreamSketch {
         self.rho.len()
     }
 
+    /// Serialized residues: probes, scan images and packing images, with no phantom seed field.
     pub fn state_bytes(&self) -> usize {
         let tau = self.rho.len();
-        32 + (tau * self.packed_rows * (self.params.ell * self.params.n + self.k) * STREAM_Q_BITS as usize)
+        (tau * self.packed_rows * (self.params.ell * self.params.n + self.k + self.n_cols) * STREAM_Q_BITS as usize)
             .div_ceil(8)
     }
 
@@ -6263,7 +6373,9 @@ impl PackedDirectStreamSketch {
         ksk: &KskUpload,
     ) -> bool {
         let (p, n) = (&self.params, self.params.n);
-        if plp.base.layer != self.layer
+        if self.rho.len() < sketch_build_probe_floor()
+            || plp.check_ranges().is_err()
+            || plp.base.layer != self.layer
             || plp.base.params != *p
             || plp.packed_rows != self.packed_rows
             || plp.base.k != self.k
@@ -6359,6 +6471,7 @@ impl StreamSession {
         active_rows: usize,
         pad_to_full: bool,
     ) -> Result<(PackedStreamBatchQuery, PackedStreamPending), StreamError> {
+        plp.check_ranges()?;
         let send_rows = if pad_to_full { plp.packed_rows } else { active_rows };
         if self.rows() == 0
             || plp.base.params != self.params
@@ -6391,11 +6504,11 @@ impl StreamSession {
         let ntt = NttQ::for_degree(p.n);
         let eta = p.cbd_eta();
 
-        let mut s_hat: Vec<u64> = self.secrets[0].iter().map(|&sv| res_small(sv as i64)).collect();
+        let mut s_hat = Zeroizing::new(self.secrets[0].iter().map(|&sv| res_small(sv as i64)).collect::<Vec<u64>>());
         ntt.fwd(&mut s_hat);
         let mut s_shoup = ntt_q_simd::ShoupPoly::from_canonical(&s_hat);
         let mut b_packed = vec![0i64; send_rows * plp.base.k];
-        let mut noise_buf = vec![0i64; plp.block_cols];
+        let mut noise_buf = Zeroizing::new(vec![0i64; plp.block_cols]);
 
         // Each packed row slot draws its own independent domain-separated CBD(eta) noise stream
         // so sequential sub-row consumption across tokens never reuses any noise coordinate.
@@ -6404,14 +6517,14 @@ impl StreamSession {
             .collect();
 
         for tb in 0..plp.k_tiles {
-            let mut a = expand_packed_a_block(
+            let mut a = Zeroizing::new(expand_packed_a_block(
                 &plp.base.seed,
                 p,
                 plp.base.layer,
                 plp.packed_rows,
                 plp.block_cols,
                 tb,
-            );
+            ));
             ntt.fwd(&mut a);
             ntt_q_simd::pointwise_mul_shoup_lazy_inplace(&mut a, &s_shoup.w, &s_shoup.ws62);
             ntt.inv(&mut a);
@@ -6441,7 +6554,6 @@ impl StreamSession {
             }
         }
         s_shoup.zeroize();
-        crate::c127_ctct_lora::zeroize_slice(&mut s_hat, 0u64);
 
         let query = PackedStreamBatchQuery {
             layer: plp.base.layer,
@@ -6551,7 +6663,8 @@ impl StreamSession {
         sketch: &PackedDirectStreamSketch,
     ) -> Result<Vec<i64>, StreamReject> {
         let p = &self.params;
-        if self.rows() == 0
+        if plp.check_ranges().is_err()
+            || self.rows() == 0
             || plp.base.params != *p
             || pending.layer != plp.base.layer
             || pending.packed_rows != plp.packed_rows
@@ -6610,7 +6723,7 @@ impl StreamSession {
         self.sk_reads.fetch_add(1, Ordering::SeqCst);
         let n = self.params.n;
         let ntt = NttQ::for_degree(n);
-        let mut s_hat: Vec<u64> = self.secrets[0].iter().map(|&sv| res_small(sv as i64)).collect();
+        let mut s_hat = Zeroizing::new(self.secrets[0].iter().map(|&sv| res_small(sv as i64)).collect::<Vec<u64>>());
         ntt.fwd(&mut s_hat);
         let mut s_shoup = ntt_q_simd::ShoupPoly::from_canonical(&s_hat);
         let mut s_rev_shoup = s_shoup.reversed();
@@ -6622,9 +6735,9 @@ impl StreamSession {
         let jb_end = flat_end.div_ceil(n);
 
         let mut out = vec![0i64; active_outputs];
-        let mut a1_hat = vec![0u64; n];
-        let mut a2_hat = vec![0u64; n];
-        let mut phase = vec![0u64; n];
+        let mut a1_hat = Zeroizing::new(vec![0u64; n]);
+        let mut a2_hat = Zeroizing::new(vec![0u64; n]);
+        let mut phase = Zeroizing::new(vec![0u64; n]);
 
         for jb in jb_start..jb_end {
             let blk_lo = jb * n;
@@ -6653,7 +6766,6 @@ impl StreamSession {
         }
         s_shoup.zeroize();
         s_rev_shoup.zeroize();
-        crate::c127_ctct_lora::zeroize_slice(&mut s_hat, 0u64);
         out
     }
 
@@ -6671,7 +6783,8 @@ impl StreamSession {
         mask: &StreamMaskPublic,
     ) -> Result<Vec<i64>, StreamError> {
         let p = &self.params;
-        if self.rows() == 0
+        if plp.check_ranges().is_err()
+            || self.rows() == 0
             || plp.base.params != *p
             || pending.layer != plp.base.layer
             || pending.packed_rows != plp.packed_rows
@@ -7047,7 +7160,6 @@ mod tests {
         let x = activations(lp, 2, &mut rng);
         let (query, pending) = s.session.encrypt(lp, &x).unwrap();
         let (resp, _r, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
-        let b_in = pending.centered().to_vec();
         assert_eq!(s.session.verify_and_decrypt(pending, &back.layer, &resp, &mask, &back.sketch).unwrap(), clear_product(&x, &s.w, 2));
         // strict decode
         assert_eq!(SketchBundle::decode(&bytes[..bytes.len() - 1]).err(), Some(BundleError::Truncated));
@@ -7058,16 +7170,42 @@ mod tests {
         magic[0] ^= 1;
         assert_eq!(SketchBundle::decode(&magic).err(), Some(BundleError::Magic));
         let mut high = bytes.clone();
-        let len = high.len();
-        high[len - 8..].fill(0xFF);
+        let body_len = high.len() - SKETCH_INTEGRITY_BYTES;
+        high[body_len - 8..body_len].fill(0xFF);
+        let tag = sketch_body_digest(BUNDLE_INTEGRITY_DOMAIN, &high[..body_len]);
+        high[body_len..].copy_from_slice(&tag);
         assert_eq!(SketchBundle::decode(&high).err(), Some(BundleError::Invalid), "last residue is 2^58 - 1 >= q");
-        // a flipped probe entry decodes but fails to verify the honest response
+        // A one-bit probe/body mutation is rejected at load, not deferred to an oracle-consuming reply check.
         let mut flipped = bytes.clone();
-        let at = bytes.len() / 2;
+        let at = body_len / 2;
         flipped[at] ^= 1;
-        if let Ok(b) = SketchBundle::decode(&flipped) {
-            assert!(!b.sketch.verify_row(lp, &b_in[..lp.k], &resp.b_star[..lp.n_cols], &s.session.upload()[0]) || b.encode() != bytes);
+        assert_eq!(SketchBundle::decode(&flipped).err(), Some(BundleError::Integrity));
+        for at in [6, 80, 90, 188, body_len, bytes.len() - 1] {
+            let mut tampered = bytes.clone();
+            tampered[at] ^= 1;
+            assert!(SketchBundle::decode(&tampered).is_err(), "single-bit mutation at {at} was accepted");
         }
+    }
+
+    #[test]
+    fn bundle_decode_rejects_tiny_oversized_geometry_before_probe_allocation() {
+        let mut rng = SplitMix64::new(0xA110_CA7E);
+        let s = setup(16, 8, 5, 1, 1, &mut rng);
+        let honest = s.server.public;
+        assert!(DirectStreamSketch::build_tau(&honest, &s.w, &SeedSource::FixedForBenchmark(b"tau-floor"), 1).is_err());
+        let mut lp = honest;
+        lp.n_cols = 1 << 24;
+        let mut tiny = Vec::new();
+        tiny.extend_from_slice(BUNDLE_MAGIC);
+        tiny.extend_from_slice(&[0, 0]);
+        encode_layer_record(&lp, &mut tiny);
+        tiny.extend_from_slice(&lp.digest());
+        tiny.extend_from_slice(&[0x51; 32]);
+        tiny.extend_from_slice(&64u32.to_le_bytes());
+        assert_eq!(SketchBundle::decode(&tiny).err(), Some(BundleError::Truncated));
+        let tau_at = tiny.len() - 4;
+        tiny[tau_at..].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(SketchBundle::decode(&tiny).err(), Some(BundleError::Invalid));
     }
 
     /// R1-F4: a sketch that failed a relation stays retired through `SketchBundle::{encode, decode}`.
@@ -7139,11 +7277,11 @@ mod tests {
         assert_eq!(s.session.verify_and_decrypt(pending, &lp, &resp, &wide, &s.sketch).err(), Some(StreamReject::MaskPublic));
         assert_eq!(s.session.sk_reads(), 0);
 
-        // 3. `delta_bits` outside `4..=54`: refused at encryption and at verification.
+        // 3. `delta_bits` outside `4..=28`: refused at encryption and at verification.
         let s = setup(16, 40, 37, 1, 3, &mut rng);
         let honest = s.server.public;
         let x = activations(&honest, 1, &mut rng);
-        for bits in [0u32, 3, 55, 58, 64, 200] {
+        for bits in [0u32, 3, 29, 30, 54, 55, 58, 64, 200] {
             let mut lp = honest;
             lp.delta_bits = bits;
             assert_eq!(lp.check_ranges(), Err(StreamError::Params), "delta_bits {bits}");
@@ -7155,6 +7293,62 @@ mod tests {
         lp.delta_bits = 58;
         assert_eq!(s.session.verify_and_decrypt(pending, &lp, &resp, &mask, &s.sketch).err(), Some(StreamReject::Shape));
         assert_eq!(s.session.sk_reads(), 0);
+
+        // The first integer that makes `Delta * |m| + noise >= q / 2` is rejected; its predecessor fits.
+        let mut edge = honest;
+        edge.delta_bits = STREAM_PROTH_MAX_DELTA_BITS;
+        let room = (Q_STREAM / 2) as u128 - 1 - edge.noise_bound as u128;
+        let max_message = (room / edge.delta() as u128) as i64;
+        edge.msg_abs_max = max_message;
+        assert_eq!(edge.check_ranges(), Ok(()));
+        edge.msg_abs_max += 1;
+        assert_eq!(edge.check_ranges(), Err(StreamError::Params));
+    }
+
+    #[test]
+    fn layer_row_budget_gates_encryption_and_verification_before_secret_reads() {
+        let mut rng = SplitMix64::new(0xB0D6_E7);
+        let s = setup(16, 8, 5, 2, 1, &mut rng);
+        let lp = s.server.public;
+        assert_eq!(lp.max_rows, 1);
+        let x = activations(&lp, 2, &mut rng);
+        assert_eq!(s.session.encrypt(&lp, &x).err(), Some(StreamError::Shape));
+        let pending = StreamPending::from_centered(&lp, 2, vec![0; 2 * lp.k]);
+        let resp = StreamResponse { rows: 2, n_cols: lp.n_cols, b_star: vec![0; 2 * lp.n_cols], y_root: [0; 32] };
+        let empty_mask = StreamMaskPublic { a1: Vec::new(), a2: Vec::new() };
+        assert_eq!(
+            s.session.verify_and_decrypt(pending, &lp, &resp, &empty_mask, &s.sketch).err(),
+            Some(StreamReject::Shape)
+        );
+        assert_eq!(s.session.sk_reads(), 0);
+    }
+
+    #[test]
+    fn epoch_rotation_changes_every_public_matrix_and_preserves_legacy_epoch_zero() {
+        let p = StreamParams::insecure_test(16);
+        let base = [0x41; 32];
+        let genesis_a = [0xA1; 32];
+        let genesis_b = [0xB2; 32];
+        assert_eq!(derive_epoch_stream_crs(&base, &[0; 32], 0), base);
+
+        let crs = |genesis: &Digest, epoch: u64| derive_epoch_stream_crs(&base, genesis, epoch);
+        let a0 = crs(&genesis_a, 0);
+        let a1 = crs(&genesis_a, 1);
+        let a2 = crs(&genesis_a, 2);
+        assert_eq!(a1, crs(&genesis_a, 1));
+        for foreign in [a0, a2, crs(&genesis_b, 1), base] {
+            assert_ne!(a1, foreign);
+            for layer in [0, 7] {
+                for block in [0, 3] {
+                    assert_ne!(
+                        expand_a_block(&a1, &p, layer, block),
+                        expand_a_block(&foreign, &p, layer, block),
+                        "public A survived a cluster/epoch change at layer={layer} block={block}"
+                    );
+                }
+            }
+            assert_ne!(expand_ksk_a(&a1, &p), expand_ksk_a(&foreign, &p));
+        }
     }
 
     #[test]

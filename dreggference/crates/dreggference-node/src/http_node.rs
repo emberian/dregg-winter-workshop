@@ -21,16 +21,18 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
-    default_packed_block_cols, ksk_upload_dispute58_root, packed_h_matrix_roots_ntt, KskUpload,
+    default_packed_block_cols, derive_epoch_stream_crs, ksk_upload_dispute58_root,
+    packed_h_matrix_roots_ntt, KskUpload,
     PackedPrestagedMask, PackedStreamServerLayer, PrestagedMask, StreamLayerParams,
     StreamMaskPublic, StreamParams, StreamResponse, StreamServerLayer, STREAM_RING_N_MAX,
 };
 use dregg_id::ed448::{
-    Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, SIGNATURE_LEN as ED448_SIGNATURE_LEN,
+    Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN,
+    SIGNATURE_LEN as ED448_SIGNATURE_LEN,
 };
 use dreggference_sdk::pool_tab::pool_payword_chain;
 use dreggference_sdk::pq_tab::{
-    ix_claim_pq_tab_ticks, pq_tab_claim_checkpoints, TabPayees, TabToken,
+    ix_claim_pq_tab_ticks, pq_tab_claim_checkpoints, pq_tab_pda, TabPayees, TabToken,
 };
 use dreggference_sdk::{anon_pool_pda, anon_pool_vault_pda, pool_nullifier_pda};
 use dreggference_wire::anon_pool::{
@@ -38,11 +40,13 @@ use dreggference_wire::anon_pool::{
 };
 use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
 use dreggference_wire::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS;
-use dreggference_wire::tab_escrow::{OpenPqTabArgs, PoolTabTerms, TabEscrow, MAX_CLAIM_STEP_TICKS};
+use dreggference_wire::tab_escrow::{
+    OpenPqTabArgs, PoolTabTerms, TabEscrow, TabEscrowStatus, MAX_CLAIM_STEP_TICKS,
+};
 use dreggference_wire::col_dispute::dispute58::host::{
     build_w_mat_tree_from_ptq1_tiles, build_y58_tree,
 };
-use dreggference_wire::col_dispute::dispute58::ScaleMode;
+use dreggference_wire::col_dispute::dispute58::{off, ScaleMode, DISPUTE58_STATE_LEN};
 use dreggference_wire::tab_voucher::{
     AllowanceId, TabId, TabTickFrame, TabTickVerifier, TabTickVoucher,
 };
@@ -63,19 +67,26 @@ use crate::binwire::{
     FLAG_PACKED_MULTI_ROW, OP_CLAIM_TAB, OP_ERROR, OP_INFO, OP_PAY_TAB_TICK, OP_QUERY_COMPACT,
     OP_QUERY_PACKED_COMPACT, OP_RESP_BIT, OP_STAGE_KSK, OP_STAGE_PACKED_KSK, OP_STREAM_PARAMS,
 };
-use crate::chain::{derive_ata, ChainClient, RpcChainClient};
+use crate::chain::{derive_ata, AccountInfoSummary, ChainClient, RpcChainClient};
 use crate::channel::{
     absolute_voucher, decode_baggy_pk, hex_decode_fixed, hex_encode, local_tick, AnonPoolLedger,
     AnonPoolPolicyConfig, PqTabWorker, MAX_POOL_BUNDLE_BYTES, MAX_POOL_PQ_SIG_BYTES,
 };
 use crate::connections::Permit;
+use crate::worker_discovery::{
+    worker_advert_signing_bytes, HostedLayers, SignedWorkerAdvert, SignedWorkerAdvertJson,
+    WorkerAdvertPayload, WORKER_ADVERT_ED448_CTX, WORKER_ADVERT_MLDSA44_CTX,
+};
 use crate::defense_journal::DefenseJournal;
+use crate::tab_journal::{TabJournal, TabRecord};
 use crate::inference::{
     stream_query_from_bytes, Ptq1MatrixWorker, SecurityTier, StreamReinsPireServer,
 };
+use crate::court_watcher::{CaseDefenseSource, CourtWatcher, CourtWatcherConfig};
 use crate::stream_dispute::{
+    packed_batch_defense,
     produce_packed_row_d58_sigs_and_defenses, produce_signed_stream_receipt_from_scan,
-    SignedStreamReceipt, StreamWorkerDefense,
+    PackedModelCommitments, SignedStreamReceipt, StreamModelCommitments, StreamWorkerDefense,
 };
 use crate::worker_ed448::{WorkerEd448Signer, WorkerSignerError, WorkerStreamReceipt};
 use crate::NodeError;
@@ -103,6 +114,9 @@ const MAX_SESSION_BYTES_TOTAL: usize = 512 << 20;
 const MAX_DEFENSE_BYTES: usize = 512 << 20;
 const MAX_PACKED_GEOMETRIES: usize = 4;
 const MAX_CHAIN_RPC_CALLS: usize = 2;
+/// Chain-RPC calls reserved for claims, which nothing a client sends can occupy: a flood of
+/// registrations or pool opens cannot hold off the claim sweeper until an escrow expires.
+const MAX_CLAIM_RPC_CALLS: usize = 2;
 const CHAIN_SLOT_CACHE_TTL: Duration = Duration::from_secs(4);
 const INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -113,9 +127,11 @@ const STAGE_CREDIT_SESSIONS: u32 = 16;
 const MAX_INFLIGHT_PER_TAB: u32 = 4;
 /// Owner of the sessions staged without an escrow, which only a worker charging nothing admits.
 const UNBILLED_TAB: TabId = [0u8; 32];
-/// Unpaid queries a worker extends to an escrow: none. The first verified tick precedes the
-/// first answer, preventing refundable escrows from farming one free query apiece.
-pub const TAB_CREDIT_QUERIES: u64 = 0;
+/// Unpaid queries a worker extends to a direct on-chain `TabEscrow`: one query of verify-before-pay
+/// credit so `TcpDarkPouwWorkerBackend` releases `TabTickFrame`s strictly after `PreDecryptSketch`
+/// passes (`0` ticks paid on a forged worker reply; opening a `TabEscrow` on-chain already costs a
+/// 5,000-lamport tx fee + locked rent).
+pub const TAB_CREDIT_QUERIES: u64 = 1;
 /// Unpaid queries a worker extends to an escrow funded from an anonymous pool: none. The worker
 /// paid to open it for an identity it cannot refuse again, so a verified tick covers every
 /// answer, the first included, before the answer is computed.
@@ -124,6 +140,13 @@ pub const POOL_TAB_CREDIT_QUERIES: u64 = 0;
 /// (`FINALIZE_TAB_EXPIRY` follows `INITIATE_TAB_EXPIRY` by this much). Past them the escrow may
 /// be gone and the worker drops its verifier when the table is full.
 const TAB_EXPIRY_FINALIZE_SLOTS: u64 = 150;
+/// Slots before an escrow's last claim slot at which the worker stops serving it: an answer given
+/// later could not be claimed before the payer refunds the escrow. Matches the claim sweeper's
+/// default expiry margin, so every answer served is one the sweeper still claims.
+const TAB_SERVE_MARGIN_SLOTS: u64 = 1_500;
+/// How far one query's `seq` may jump past the escrow's last answered `seq`. Sequence numbers are
+/// dense on an honest client; the bound stops one query from parking `last_seq` near `u64::MAX`.
+const MAX_SEQ_ADVANCE: u64 = 1 << 20;
 /// Timeout waiting for background wavefront prestage so a stalled/failed prestage never deadlocks.
 const PRESTAGE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Pool threads that may sleep on an unfinished prestage at once, one per escrow at most (every
@@ -154,6 +177,7 @@ fn receipt_slot_at(current: u64, min_slot: u64) -> Result<u64, String> {
 
 static ACTIVE_PRESTAGE_THREADS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_CHAIN_RPC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_CLAIM_RPC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII counter slot for bounding background thread concurrency.
 struct ThreadSlot(&'static AtomicUsize);
@@ -347,6 +371,10 @@ fn default_one_u32() -> u32 {
     1
 }
 
+fn default_zero_digest_hex() -> String {
+    hex_encode(&[0u8; 32])
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamParamsWire {
     pub security_bits: u32,
@@ -355,6 +383,12 @@ pub struct StreamParamsWire {
     pub z_bits: u32,
     pub ell: usize,
     pub seed_hex: String,
+    /// Genesis hash whose CRS domain this record belongs to (zero is the legacy local domain).
+    #[serde(default = "default_zero_digest_hex")]
+    pub cluster_genesis_hex: String,
+    /// Rotation number of the CRS; clients must pin it along with the genesis.
+    #[serde(default)]
+    pub crs_epoch: u64,
     pub layer: u64,
     pub k: usize,
     pub n_cols: usize,
@@ -372,6 +406,15 @@ pub struct StreamParamsWire {
 
 impl StreamParamsWire {
     pub fn from_server(tier: SecurityTier, srv: &StreamReinsPireServer) -> Self {
+        Self::from_server_at_epoch(tier, srv, &[0u8; 32], 0)
+    }
+
+    pub fn from_server_at_epoch(
+        tier: SecurityTier,
+        srv: &StreamReinsPireServer,
+        cluster_genesis: &[u8; 32],
+        crs_epoch: u64,
+    ) -> Self {
         let lp = &srv.layer.public;
         Self {
             security_bits: tier.bits(),
@@ -380,6 +423,8 @@ impl StreamParamsWire {
             z_bits: lp.params.z_bits,
             ell: lp.params.ell,
             seed_hex: hex_encode(&lp.seed),
+            cluster_genesis_hex: hex_encode(cluster_genesis),
+            crs_epoch,
             layer: lp.layer,
             k: lp.k,
             n_cols: lp.n_cols,
@@ -514,6 +559,28 @@ impl StreamParamsWire {
         }
         Ok((local.public, local_mask))
     }
+
+    /// Verify the deployment metadata as well as the derived matrix. A record from another epoch or
+    /// cluster is refused before its `H'_W` or sketch is reused in this domain.
+    pub fn to_layer_and_mask_from_weight_at_epoch(
+        &self,
+        allow_insecure_test: bool,
+        base_crs: &[u8; 32],
+        cluster_genesis: &[u8; 32],
+        crs_epoch: u64,
+        layer: u64,
+        w: &IntWeight,
+    ) -> Result<(StreamLayerParams, StreamMaskPublic), NodeError> {
+        let wire_genesis = hex_decode_fixed::<32>(&self.cluster_genesis_hex)
+            .map_err(NodeError::Serialization)?;
+        if self.crs_epoch != crs_epoch || wire_genesis != *cluster_genesis {
+            return Err(NodeError::Serialization(
+                "worker StreamReinsPIRe record has a foreign cluster genesis or CRS epoch".into(),
+            ));
+        }
+        let crs = derive_epoch_stream_crs(base_crs, cluster_genesis, crs_epoch);
+        self.to_layer_and_mask_from_weight(allow_insecure_test, &crs, layer, w)
+    }
 }
 
 /// Request payload for `POST /v1/tab/register`: ask the worker to read the `DRGTAB01` escrow at
@@ -521,6 +588,22 @@ impl StreamParamsWire {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TabRegisterRequest {
     pub tab_hex: String,
+}
+
+/// Request payload for `POST /v1/tab/qauth-key`: the escrow's payer binds the Ed448 key whose
+/// `WorkerQueryAuth` alone may spend the escrow.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TabQauthKeyRequest {
+    pub tab_hex: String,
+    /// `57 B` Ed448 public key.
+    pub ed448_pk_hex: String,
+    /// Ed25519 signature of the escrow's payer over [`qauth_key_bind_message`].
+    pub payer_sig_hex: String,
+}
+
+/// What an escrow's payer signs to bind the Ed448 key of its query authorizations.
+pub fn qauth_key_bind_message(tab: &TabId, ed448_pk: &[u8; ED448_PUBLIC_KEY_LEN]) -> [u8; 32] {
+    sha256(&[b"DRGTAB/QAUTHKEY/v1", tab, ed448_pk])
 }
 
 /// Request payload for `POST /v1/tab/tick`: one `108 B` `DTIK0001` frame.
@@ -543,6 +626,71 @@ pub struct TabTickResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TabClaimRequest {
     pub tab_hex: String,
+    /// The operator token set with [`WorkerHttpServer::set_admin_token`]. A claim costs the
+    /// worker transaction fees, so a worker without a token refuses every on-demand claim and
+    /// claims only through its own sweeper ([`WorkerHttpServer::sweep_tab_claims`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_token: Option<String>,
+}
+
+/// Shortest operator token [`WorkerHttpServer::set_admin_token`] accepts.
+pub const MIN_ADMIN_TOKEN_LEN: usize = 32;
+
+/// When the claim sweeper lands an escrow's verified ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabSweepPolicy {
+    /// Claim once the unclaimed payout reaches this many atoms of the escrow's mint.
+    pub min_claim_payout: u64,
+    /// Claim any non-zero payout once the chain is this close to the escrow's last claim slot,
+    /// after which the payer can refund it.
+    pub expiry_margin_slots: u64,
+}
+
+/// What one escrow owes this worker beyond its last landed claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabBacklog {
+    pub tab_hex: String,
+    pub address: String,
+    /// Highest tick landed on chain by this worker (or settled when it registered the escrow).
+    pub claimed_tick: u32,
+    pub highest_tick: u32,
+    pub unit_price: u64,
+    /// `(highest_tick - claimed_tick) * unit_price`, before the royalty / treasury split.
+    pub unclaimed_payout: u64,
+    pub last_claim_slot: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepDecision {
+    Nothing,
+    Defer,
+    Claim,
+}
+
+/// Claim when the backlog reaches the policy threshold, or when any backlog is about to become
+/// refundable to the payer (`slot` within `expiry_margin_slots` of the last claim slot).
+fn sweep_due(b: &TabBacklog, slot: Option<u64>, policy: &TabSweepPolicy) -> SweepDecision {
+    if b.unclaimed_payout == 0 {
+        return SweepDecision::Nothing;
+    }
+    let near_expiry = matches!(
+        (slot, b.last_claim_slot),
+        (Some(now), Some(last)) if now.saturating_add(policy.expiry_margin_slots) >= last
+    );
+    if b.unclaimed_payout >= policy.min_claim_payout || near_expiry {
+        SweepDecision::Claim
+    } else {
+        SweepDecision::Defer
+    }
+}
+
+/// Result of one [`WorkerHttpServer::sweep_tab_claims`] pass.
+#[derive(Clone, Debug, Default)]
+pub struct TabSweepReport {
+    pub claimed: Vec<([u8; 32], TabClaimResponse)>,
+    /// Escrows with an unclaimed payout below the policy threshold and not near expiry.
+    pub deferred: usize,
+    pub errors: Vec<([u8; 32], String)>,
 }
 
 /// Response payload for `POST /v1/tab/claim`.
@@ -927,6 +1075,9 @@ pub struct WorkerServerConfig {
     pub extra_matrices: Vec<Ptq1MatrixWorker>,
     pub security: SecurityTier,
     pub stream_params_override: Option<StreamParams>,
+    /// Cluster genesis and rotation epoch of the public `A` matrices served by this worker.
+    pub cluster_genesis: [u8; 32],
+    pub crs_epoch: u64,
     pub fee_per_prompt: u64,
     pub rpc_url: Option<String>,
     /// Bounded FIFO ring of answered `Dispute58` defenses; must be at least `4,096`.
@@ -1125,6 +1276,9 @@ struct TabAccount {
     /// `k` is the escrow's tick `settled_tick + k`.
     verifier: TabTickVerifier,
     settled_tick: u32,
+    /// Highest tick this worker has landed on chain, numbered as the escrow numbers its ticks
+    /// (`settled_tick` until the first claim).
+    claimed_tick: u32,
     /// The escrow account claims land on. The table is keyed by the escrow's `payword_id`, which
     /// is this address unless the escrow is pool-funded.
     address: Address,
@@ -1144,6 +1298,9 @@ struct TabAccount {
     /// Last slot at which the escrow can still be claimed from (`None` for a verifier registered
     /// without its escrow account).
     last_claim_slot: Option<u64>,
+    /// Ed448 key the escrow's payer bound with [`qauth_key_bind_message`]. Once set, every query
+    /// billed to the escrow must carry a `WorkerQueryAuth` under this key.
+    qauth_key: Option<[u8; ED448_PUBLIC_KEY_LEN]>,
     /// Serializes competing claims of this escrow so only one voucher submission path runs.
     claim_lock: Arc<Mutex<()>>,
 }
@@ -1183,6 +1340,18 @@ impl TabAccount {
         Ok(billed)
     }
 
+    /// Refuse an escrow the chain at `now` has carried inside the serving cutoff: an answer
+    /// served now could not be claimed before the payer refunds the deposit.
+    fn check_serving(&self, now: Option<u64>) -> Result<(), (&'static str, String)> {
+        match (now, self.last_claim_slot) {
+            (Some(now), Some(last)) if !serve_window_open(now, last) => Err((
+                "410 Gone",
+                format!("escrow can be claimed only until slot {last}; the chain is at {now}"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn highest_tick(&self) -> u32 {
         self.settled_tick + self.verifier.highest_tick()
     }
@@ -1203,11 +1372,32 @@ struct TabCharge<'a> {
     seq: u64,
     prev_seq: u64,
     kept: bool,
+    /// The bill with this charge in it reached the tab journal.
+    persisted: bool,
 }
 
 impl TabCharge<'_> {
     fn keep(mut self) {
         self.kept = true;
+    }
+
+    /// Durably record the escrow's bill with this charge in it. Runs before the answer leaves,
+    /// so a restarted worker neither re-extends this credit nor accepts this `seq` again.
+    fn persist(&mut self) -> Result<(), String> {
+        if let Some(bill) = self.bill() {
+            self.state.journal_tab(&bill)?;
+            self.persisted = true;
+        }
+        Ok(())
+    }
+
+    fn bill(&self) -> Option<TabRecord> {
+        let map = self.state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&self.key).map(|acct| TabRecord::Bill {
+            tab: self.key.0,
+            last_seq: acct.last_seq,
+            answered_fee: acct.answered_fee,
+        })
     }
 }
 
@@ -1222,8 +1412,55 @@ impl Drop for TabCharge<'_> {
             if acct.last_seq == self.seq {
                 acct.last_seq = self.prev_seq;
             }
+        } else {
+            return;
+        }
+        // A persisted bill that is refunded is superseded by the refunded one. If this append
+        // fails too, a restart bills one unanswered query and skips its seq: the payer loses at
+        // most one fee of credit, never a claimable tick.
+        if self.persisted && !self.kept {
+            if let Some(bill) = self.bill() {
+                if let Err(e) = self.state.journal_tab(&bill) {
+                    eprintln!("[worker] refunded bill not persisted: {e}");
+                }
+            }
         }
     }
+}
+
+/// Where a retained defense sits in the answer it defends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefenseSlot {
+    /// Row `slot` of an answer of `rows` packed rows; `rows == 1` for an unpacked answer, whose
+    /// one defense covers all of its `m_rows`.
+    Row { rows: usize, slot: usize },
+    /// The batch receipt of an answer of `rows > 1` packed rows.
+    Batch { rows: usize },
+}
+
+/// The defense among `defs` (one answer's retained bundle) for a case naming `y_root` and the
+/// shape `(m_rows, dim_k, dim_n)`. A packed answer of `R > 1` rows retains its `R` single-row
+/// defenses in row order followed by its batch defense (`m_rows = R`).
+fn locate_defense(
+    defs: &[StreamWorkerDefense],
+    y_root: &[u8; 32],
+    m_rows: usize,
+    dim_k: usize,
+    dim_n: usize,
+) -> Option<(DefenseSlot, StreamWorkerDefense)> {
+    let i = defs.iter().position(|d| {
+        d.m_rows == m_rows && d.dim_k == dim_k && d.dim_n == dim_n && d.y_tree.root() == *y_root
+    })?;
+    let batch_rows = defs
+        .last()
+        .map(|d| d.m_rows)
+        .filter(|&r| r > 1 && defs.len() == r + 1 && defs[..r].iter().all(|d| d.m_rows == 1));
+    let place = match batch_rows {
+        Some(rows) if i == rows => DefenseSlot::Batch { rows },
+        Some(rows) => DefenseSlot::Row { rows, slot: i },
+        None => DefenseSlot::Row { rows: defs.len(), slot: i },
+    };
+    Some((place, defs[i].clone()))
 }
 
 struct DefenseCache {
@@ -1299,6 +1536,9 @@ struct WorkerState {
     worker_sk: SigningKey,
     receipt_pq: crate::receipt_pq::ReceiptPqKey,
     stream_params: StreamParams,
+    stream_crs: [u8; 32],
+    cluster_genesis: [u8; 32],
+    crs_epoch: u64,
     matrices: Vec<MatrixSlot>,
     manifest_root: [u8; 32],
     security: SecurityTier,
@@ -1320,6 +1560,9 @@ struct WorkerState {
     /// `Dispute58` defenses of answered queries, in a bounded FIFO by `(tab, seq)`.
     packed_defense_cache: Mutex<DefenseCache>,
     defense_journal: Option<Mutex<DefenseJournal>>,
+    /// Registrations, verified ticks and bills of the escrows served, replayed at start so a
+    /// crash loses no claimable tick and resets no `last_seq` (installed after replay).
+    tab_journal: Mutex<Option<TabJournal>>,
     tab_verifiers: Mutex<BTreeMap<(TabId, AllowanceId), TabAccount>>,
     anon_pools: Mutex<BTreeMap<[u8; 32], Arc<Mutex<AnonPoolLedger>>>>,
     /// Escrows with a pool thread asleep on a prestage ([`MAX_PRESTAGE_WAITERS`]).
@@ -1328,6 +1571,14 @@ struct WorkerState {
     packed_queries_served: AtomicU64,
     total_tab_ticks_verified: AtomicU64,
     ed448_signer: Option<Mutex<WorkerEd448Signer>>,
+    /// Smallest escrow `unit_price` this worker serves (`0`: no floor).
+    min_unit_price: AtomicU64,
+    /// Endpoint URL placed into live signed discovery adverts (`None` until the listener address is known).
+    advertised_endpoint: Mutex<Option<String>>,
+    /// Optional `(shard_index, shard_count)` served by this worker in a column-sharded deployment.
+    col_shard_assignment: Mutex<Option<(u16, u16)>>,
+    /// BLAKE3 of the operator token that authorizes on-demand claims (`None`: all refused).
+    admin_token_digest: Mutex<Option<[u8; 32]>>,
 }
 
 impl WorkerState {
@@ -1425,6 +1676,7 @@ impl WorkerState {
         bind: &SessionBind,
     ) -> Result<(), String> {
         let mut paid_ticks = 0u32;
+        let now = self.serve_clock().map_err(|(_, msg)| msg)?;
         {
             let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
             let Some((_, acct)) = map
@@ -1433,6 +1685,7 @@ impl WorkerState {
             else {
                 return Err("no tick verifier is registered for this escrow".into());
             };
+            acct.check_serving(now).map_err(|(_, msg)| msg)?;
             match &bind.proof {
                 SessionProof::Payer(sig) => {
                     let payer = acct
@@ -1469,6 +1722,10 @@ impl WorkerState {
                 ));
             }
             acct.staged_unpaid += 1;
+        }
+        if let (SessionProof::Tick(tick), true) = (&bind.proof, paid_ticks > 0) {
+            self.journal_tab(&TabRecord::Tick { frame: tick.to_wire_bytes() })
+                .map_err(|e| format!("tick verified but not persisted: {e}"))?;
         }
         self.total_tab_ticks_verified
             .fetch_add(u64::from(paid_ticks), Ordering::Relaxed);
@@ -1595,6 +1852,50 @@ impl WorkerState {
         wait_prestage_result(&self.prestage_waiters, tab, &*session.prestaged, matrix_idx)
     }
 
+    /// Live load exported in discovery adverts. This is deliberately a cheap local pressure
+    /// gauge, not a billing value: staged state, prestage waiters, and registered escrows raise it
+    /// immediately while remaining bounded to `0..=1000` permille.
+    fn live_load_permille(&self) -> u16 {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).slots.len();
+        let packed = self.packed_sessions.lock().unwrap_or_else(|e| e.into_inner()).slots.len();
+        let waiters = self.prestage_waiters.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let tabs = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner()).len();
+        (sessions.saturating_mul(50).saturating_add(packed.saturating_mul(70)).saturating_add(waiters.saturating_mul(100)).saturating_add(tabs.saturating_mul(2)).min(1000)) as u16
+    }
+
+    /// Build and dual-sign this worker's live `DRGWADV1` discovery advert. The Ed448 secret never
+    /// leaves the anti-equivocation signer: it signs only the canonical domain-separated advert.
+    fn signed_worker_advert(&self) -> Result<SignedWorkerAdvert, String> {
+        let signer_mtx = self.ed448_signer.as_ref()
+            .ok_or_else(|| "worker discovery requires a persistent Ed448 operator identity signer".to_string())?;
+        let signer = signer_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let endpoint = self.advertised_endpoint.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            .ok_or_else(|| "worker discovery endpoint is not initialized".to_string())?;
+        let payload = WorkerAdvertPayload {
+            cluster_genesis: self.cluster_genesis,
+            program_id: self.program_id.to_bytes(),
+            operator_pubkey: self.worker_kp.pubkey().to_bytes(),
+            endpoint_url: endpoint,
+            model_id: self.model_id,
+            manifest_root: self.manifest_root,
+            hosted_layers: HostedLayers::full_range(self.matrices.len().min(u16::MAX as usize) as u16),
+            col_shard_assignment: *self.col_shard_assignment.lock().unwrap_or_else(|e| e.into_inner()),
+            min_unit_price: self.min_unit_price.load(Ordering::Relaxed),
+            max_packed_rows: self.stream_params.n.min(u32::MAX as usize) as u32,
+            load_permille: self.live_load_permille(),
+            announced_slot: self.chain_slot().unwrap_or(0),
+        };
+        let ed448_pk = signer.verifying_key().0;
+        let mldsa44_pk = *signer.receipt_pq_key().pk();
+        let msg = worker_advert_signing_bytes(&payload, &ed448_pk, &mldsa44_pk);
+        let ed448_signature = signer.sign_identity_statement(&msg, WORKER_ADVERT_ED448_CTX).0;
+        let mldsa44_signature = signer.receipt_pq_key()
+            .sign_message(&msg, WORKER_ADVERT_MLDSA44_CTX)
+            .ok_or_else(|| "worker advert ML-DSA-44 context is invalid".to_string())?;
+        SignedWorkerAdvert::from_parts(payload, ed448_pk, mldsa44_pk, ed448_signature, mldsa44_signature)
+            .map_err(|e| format!("worker advert construction failed: {e:?}"))
+    }
+
     /// Whether a pool open that is not submitted on chain is served. Never in a production build.
     fn offline_pool_open(&self) -> bool {
         #[cfg(any(test, feature = "fault-injection"))]
@@ -1619,6 +1920,19 @@ impl WorkerState {
         let slot = rpc.get_slot().ok()?;
         *cache = Some((Instant::now(), slot));
         Some(slot)
+    }
+
+    /// The slot escrow serving is gated on: `None` for a worker without an RPC (tests and
+    /// offline operation, which also sign receipts at the client's `min_slot`), and an error when
+    /// an RPC is configured but its clock is down, so expiry is never silently unenforced.
+    fn serve_clock(&self) -> Result<Option<u64>, (&'static str, String)> {
+        if self.rpc_url.is_none() {
+            return Ok(None);
+        }
+        self.chain_slot().map(Some).ok_or((
+            "503 Service Unavailable",
+            "worker slot clock unavailable; refusing to serve an escrow it cannot date".into(),
+        ))
     }
 
     /// Bind a signed receipt to the worker's clock, not the client's chosen challenge window.
@@ -1673,6 +1987,7 @@ impl WorkerState {
             TabAccount {
                 verifier,
                 settled_tick,
+                claimed_tick: settled_tick,
                 address,
                 answered_fee: 0,
                 last_seq: 0,
@@ -1681,6 +1996,7 @@ impl WorkerState {
                 staged_unpaid: 0,
                 credit_queries,
                 last_claim_slot,
+                qauth_key: None,
                 claim_lock: Arc::new(Mutex::new(())),
             },
         );
@@ -1697,6 +2013,75 @@ impl WorkerState {
             .is_some()
     }
 
+    /// Durably record one billing event; a no-op without a journal.
+    fn journal_tab(&self, record: &TabRecord) -> Result<(), String> {
+        match self.tab_journal.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Some(journal) => journal.append(record),
+            None => Ok(()),
+        }
+    }
+
+    /// Rebuild the escrow table from the tab journal: registrations, then the verified ticks
+    /// (each re-verified against its escrow), then the latest bill of each escrow. A record that
+    /// no longer applies (a registration this worker now refuses, a tick below the checkpoint) is
+    /// reported and skipped.
+    fn replay_tab_journal(&self, records: Vec<TabRecord>) {
+        for record in records {
+            let applied = match record {
+                TabRecord::Register { address, escrow } => {
+                    self.register_tab_escrow(Address::new_from_array(address), &escrow[..])
+                }
+                TabRecord::Tick { frame } => self.verify_tab_tick_wire(&frame).map(|_| ()),
+                TabRecord::Bill { tab, last_seq, answered_fee } => {
+                    let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+                    match map.range_mut((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next() {
+                        Some((_, acct)) => {
+                            // The latest bill is authoritative: a refund lowers it again.
+                            acct.last_seq = last_seq;
+                            acct.answered_fee = answered_fee;
+                            Ok(())
+                        }
+                        None => Err("bill of an escrow that is not registered".into()),
+                    }
+                }
+            };
+            if let Err(e) = applied {
+                eprintln!("[worker] tab journal replay skipped a record: {e}");
+            }
+        }
+    }
+
+    /// Bind the Ed448 key `ed448_pk` as the only key whose `WorkerQueryAuth` may spend escrow
+    /// `tab`, on the Ed25519 signature `payer_sig` of the escrow's payer over
+    /// [`qauth_key_bind_message`]. A binding is final: rebinding the same key is a no-op, a
+    /// different key is refused (a replayed older binding cannot swap the key back).
+    fn bind_qauth_key(
+        &self,
+        tab: &TabId,
+        ed448_pk: &[u8; ED448_PUBLIC_KEY_LEN],
+        payer_sig: &[u8; 64],
+    ) -> Result<(), (&'static str, String)> {
+        let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, acct)) = map.range_mut((*tab, [0u8; 32])..=(*tab, [0xFFu8; 32])).next() else {
+            return Err(("404 Not Found", "no tick verifier is registered for this escrow".into()));
+        };
+        let payer = acct
+            .payer
+            .and_then(|pk| VerifyingKey::from_bytes(&pk).ok())
+            .ok_or(("400 Bad Request", "escrow has no Ed25519 payer key on this worker".to_string()))?;
+        payer
+            .verify_strict(&qauth_key_bind_message(tab, ed448_pk), &Signature::from_bytes(payer_sig))
+            .map_err(|_| ("401 Unauthorized", "query-key binding is not signed by the escrow's payer".to_string()))?;
+        match acct.qauth_key {
+            Some(bound) if bound == *ed448_pk => Ok(()),
+            Some(_) => Err(("409 Conflict", "the escrow's payer already bound a different query key".into())),
+            None => {
+                acct.qauth_key = Some(*ed448_pk);
+                Ok(())
+            }
+        }
+    }
+
     /// Read the escrow at `tab` from the chain and register a verifier pinned to it.
     fn register_tab_from_chain(&self, tab: &TabId) -> Result<(), (&'static str, String)> {
         if self.rpc_url.is_none() {
@@ -1707,19 +2092,40 @@ impl WorkerState {
             .as_ref()
             .ok_or(("500 Internal Server Error", "worker RPC client unavailable".into()))?;
         let address = Address::new_from_array(*tab);
-        let data = rpc
-            .get_account_data(&address)
+        let info = rpc
+            .get_account_info(&address)
             .map_err(|e| ("502 Bad Gateway", e.to_string()))?
             .ok_or_else(|| ("404 Not Found", format!("no account at {address}")))?;
-        self.register_tab_escrow(address, &data)
+        check_escrow_account(&self.program_id, &address, &info)
+            .map_err(|e| ("400 Bad Request", e))?;
+        let now = self
+            .chain_slot()
+            .ok_or(("503 Service Unavailable", "worker slot clock unavailable".to_string()))?;
+        self.register_tab_escrow_at(address, &info.data, Some(now))
             .map_err(|e| ("400 Bad Request", e))
     }
 
     /// Register a verifier pinned to the `DRGTAB01` account bytes `data` at `tab`: the escrow
     /// must pay this worker for the model it serves.
     fn register_tab_escrow(&self, tab: Address, data: &[u8]) -> Result<(), String> {
+        self.register_tab_escrow_at(tab, data, None)
+    }
+
+    /// [`Self::register_tab_escrow`], refusing an escrow that is no longer open or that the
+    /// chain at slot `now` (when known) has carried inside its serving cutoff.
+    fn register_tab_escrow_at(&self, tab: Address, data: &[u8], now: Option<u64>) -> Result<(), String> {
         let session = PqTabWorker::from_escrow(self.program_id, tab, self.worker_kp.pubkey(), data)
             .map_err(|e| e.to_string())?;
+        let terms = session.escrow();
+        if terms.status != TabEscrowStatus::Open as u8 || terms.expiry_initiated_slot != 0 {
+            return Err("escrow is expiring or closed".into());
+        }
+        let last = last_claim_slot(terms.expiry_slot, terms.claim_grace_slots);
+        if now.is_some_and(|now| !serve_window_open(now, last)) {
+            return Err(format!(
+                "escrow can be claimed until slot {last}, inside this worker's {TAB_SERVE_MARGIN_SLOTS}-slot serving cutoff"
+            ));
+        }
         if session.escrow().model_id != self.model_id {
             return Err(format!(
                 "escrow pays for model {} but this worker serves model {}",
@@ -1728,12 +2134,14 @@ impl WorkerState {
             ));
         }
         let escrow = session.escrow();
+        self.check_unit_price(escrow.unit_price)?;
         // An escrow whose ticks are not named by its own address was funded from a pool.
         let credit_queries = if escrow.payword_id == tab.to_bytes() {
             TAB_CREDIT_QUERIES
         } else {
             POOL_TAB_CREDIT_QUERIES
         };
+        let payword_id = escrow.payword_id;
         self.register_tab(
             *session.verifier(),
             escrow.settled_tick,
@@ -1741,7 +2149,22 @@ impl WorkerState {
             Some(escrow.payer),
             credit_queries,
             Some(last_claim_slot(escrow.expiry_slot, escrow.claim_grace_slots)),
-        )
+        )?;
+        let record = TabRecord::Register {
+            address: tab.to_bytes(),
+            escrow: Box::new(
+                data.try_into()
+                    .map_err(|_| "escrow account bytes are not one DRGTAB01 record".to_string())?,
+            ),
+        };
+        if let Err(e) = self.journal_tab(&record) {
+            self.tab_verifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(t, _), _| *t != payword_id);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Charge `fee` for query `seq` to escrow `tab` before running it. The worker serves an
@@ -1749,11 +2172,16 @@ impl WorkerState {
     /// only inside the credit bound [`TAB_CREDIT_QUERIES`], and only [`MAX_INFLIGHT_PER_TAB`] at
     /// a time. An all-zero `tab` is an unbilled query, which only a worker charging nothing
     /// serves.
+    ///
+    /// `qauth_key` is the key of the query's `WorkerQueryAuth` (`None` without one). An escrow
+    /// whose payer bound a query key is served only queries authorized under it; the caller then
+    /// verifies the signature, and the charge is refunded if it fails.
     fn charge_tab(
         &self,
         tab: &TabId,
         seq: u64,
         fee: u64,
+        qauth_key: Option<&[u8; ED448_PUBLIC_KEY_LEN]>,
     ) -> Result<Option<TabCharge<'_>>, (&'static str, String)> {
         if *tab == [0u8; 32] {
             return if self.fee_per_prompt == 0 {
@@ -1765,6 +2193,7 @@ impl WorkerState {
                 ))
             };
         }
+        let now = self.serve_clock()?;
         let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
         let Some((key, acct)) = map
             .range_mut((*tab, [0u8; 32])..=(*tab, [0xFFu8; 32]))
@@ -1775,10 +2204,28 @@ impl WorkerState {
                 "no tick verifier is registered for this escrow".into(),
             ));
         };
+        acct.check_serving(now)?;
+        if let Some(bound) = acct.qauth_key.as_ref() {
+            if qauth_key != Some(bound) {
+                return Err((
+                    "401 Unauthorized",
+                    "the escrow's payer bound a query key: authorize the query with it".into(),
+                ));
+            }
+        }
         if seq <= acct.last_seq {
             return Err((
                 "409 Conflict",
                 format!("seq {seq} is not above the last answered seq {}", acct.last_seq),
+            ));
+        }
+        if seq > acct.last_seq.saturating_add(MAX_SEQ_ADVANCE) {
+            return Err((
+                "409 Conflict",
+                format!(
+                    "seq {seq} jumps more than {MAX_SEQ_ADVANCE} past the last answered seq {}",
+                    acct.last_seq
+                ),
             ));
         }
         if acct.in_flight >= MAX_INFLIGHT_PER_TAB {
@@ -1795,11 +2242,212 @@ impl WorkerState {
             seq,
             prev_seq: acct.last_seq,
             kept: false,
+            persisted: false,
         };
         acct.answered_fee = billed;
         acct.last_seq = seq;
         acct.in_flight += 1;
         Ok(Some(charge))
+    }
+
+    fn check_unit_price(&self, unit_price: u64) -> Result<(), String> {
+        let floor = self.min_unit_price.load(Ordering::Relaxed);
+        if unit_price < floor {
+            return Err(format!(
+                "escrow unit_price {unit_price} is below this worker's floor {floor}: a claim of its ticks could cost more in fees than it pays"
+            ));
+        }
+        Ok(())
+    }
+
+    fn authorize_admin(&self, token: Option<&str>) -> Result<(), String> {
+        let Some(expected) = *self.admin_token_digest.lock().unwrap_or_else(|e| e.into_inner()) else {
+            return Err("on-demand tab claims are disabled: this worker claims its escrows itself".into());
+        };
+        let got = token.ok_or("missing admin_token")?;
+        if *blake3::hash(got.as_bytes()).as_bytes() != expected {
+            return Err("admin_token mismatch".into());
+        }
+        Ok(())
+    }
+
+    fn tab_backlog(&self) -> Vec<(TabId, TabBacklog)> {
+        let map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .map(|((tab, _), a)| {
+                let highest = a.highest_tick();
+                let unit_price = a.verifier.unit_price();
+                (
+                    *tab,
+                    TabBacklog {
+                        tab_hex: hex_encode(tab),
+                        address: a.address.to_string(),
+                        claimed_tick: a.claimed_tick,
+                        highest_tick: highest,
+                        unit_price,
+                        unclaimed_payout: u64::from(highest.saturating_sub(a.claimed_tick))
+                            .saturating_mul(unit_price),
+                        last_claim_slot: a.last_claim_slot,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn sweep_tab_claims(&self, policy: &TabSweepPolicy) -> TabSweepReport {
+        let slot = self.chain_slot();
+        let mut report = TabSweepReport::default();
+        for (tab, b) in self.tab_backlog() {
+            match sweep_due(&b, slot, policy) {
+                SweepDecision::Nothing => continue,
+                SweepDecision::Defer => {
+                    report.deferred += 1;
+                    continue;
+                }
+                SweepDecision::Claim => {}
+            }
+            match claim_tab_now(self, &tab) {
+                Ok(rep) => report.claimed.push((tab, rep)),
+                Err((_, e)) => report.errors.push((tab, e)),
+            }
+        }
+        report
+    }
+
+    /// The retained defense whose `Y` root is `y_root`, and where it sits in its answer. The
+    /// in-memory cache is searched first, then the journal, which keeps every defense the cache
+    /// has evicted: flushing the cache with cheap queries cannot strip a receipt of its defense.
+    fn find_defense_by_y_root(
+        &self,
+        y_root: &[u8; 32],
+        m_rows: usize,
+        dim_k: usize,
+        dim_n: usize,
+    ) -> Result<Option<(DefenseSlot, StreamWorkerDefense)>, String> {
+        {
+            let cache = self.packed_defense_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) =
+                cache.entries.values().find_map(|defs| locate_defense(defs, y_root, m_rows, dim_k, dim_n))
+            {
+                return Ok(Some(found));
+            }
+        }
+        let Some(journal) = &self.defense_journal else {
+            return Ok(None);
+        };
+        let record = journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .find_by_y_root(y_root)?;
+        Ok(record.and_then(|(_, defs)| locate_defense(&defs, y_root, m_rows, dim_k, dim_n)))
+    }
+
+    /// Row `row_slot` of the packed geometry (`packed_rows`, some block width) of matrix `idx`
+    /// that commits to `h_root`. Geometries already built are tried first, then the default
+    /// block width, which is all a restarted worker can recover.
+    fn packed_row_commitments(
+        &self,
+        idx: usize,
+        packed_rows: usize,
+        row_slot: usize,
+        h_root: &[u8; 32],
+    ) -> Result<Option<StreamModelCommitments>, String> {
+        let slot = self.matrix(idx)?;
+        let Some(iw) = slot.int_weight.as_ref() else {
+            return Ok(None);
+        };
+        let mut widths: Vec<usize> = slot
+            .packed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|(pr, _)| *pr == packed_rows)
+            .map(|(_, bc)| *bc)
+            .collect();
+        if let Ok(bc) = self.resolve_packed_block_cols(idx, packed_rows, 0) {
+            if !widths.contains(&bc) {
+                widths.push(bc);
+            }
+        }
+        for bc in widths {
+            let Ok((psrv, _)) = self.get_or_build_packed_server(idx, packed_rows, bc) else {
+                continue;
+            };
+            if psrv.h_mat_roots_per_row.get(row_slot) != Some(h_root) {
+                continue;
+            }
+            let packed = PackedModelCommitments::from_ptq1_packed(
+                slot.weights.weight_tiles(),
+                slot.weights.k_cols as usize,
+                slot.weights.n_cols as usize,
+                iw,
+                &self.stream_params,
+                &self.stream_crs,
+                idx as u64,
+                packed_rows,
+                bc,
+            )?;
+            return Ok(packed.row_model_commitments(row_slot));
+        }
+        Ok(None)
+    }
+
+    /// Defense material for the `Dispute58` case whose state is `st`: the retained defense the
+    /// case's `Y` root names, and the commitments of the matrix its `W` / `H'_W` roots name.
+    fn dispute58_defense_for_case(
+        &self,
+        st: &[u8],
+    ) -> Result<Option<(StreamWorkerDefense, StreamModelCommitments)>, String> {
+        if st.len() != DISPUTE58_STATE_LEN {
+            return Err("not a Dispute58 case state".into());
+        }
+        let r32 = |o: usize| -> [u8; 32] { st[o..o + 32].try_into().expect("32-byte field") };
+        let r_usize = |o: usize| u32::from_le_bytes(st[o..o + 4].try_into().expect("u32 field")) as usize;
+        let (y_root, w_root, h_root) = (r32(off::Y_ROOT), r32(off::W_MAT_ROOT), r32(off::H_MAT_ROOT));
+        let (m_rows, dim_k, dim_n) = (r_usize(off::M_ROWS), r_usize(off::DIM_K), r_usize(off::DIM_N));
+        let Some((place, defense)) = self.find_defense_by_y_root(&y_root, m_rows, dim_k, dim_n)? else {
+            return Ok(None);
+        };
+        let (bundle_rows, row_slots) = match place {
+            DefenseSlot::Row { rows, slot } => (rows, slot..slot + 1),
+            // A batch case names one `H'_W` root for every row; it is the root of whichever
+            // packed row slot the registered model commits to.
+            DefenseSlot::Batch { rows } => (rows, 0..rows),
+        };
+        for (idx, slot) in self.matrices.iter().enumerate() {
+            if slot.w_mat_root != Some(w_root)
+                || slot.weights.k_cols as usize != dim_k
+                || slot.weights.n_cols as usize != dim_n
+            {
+                continue;
+            }
+            for row_slot in row_slots.clone() {
+                if let Some(model) = self.packed_row_commitments(idx, bundle_rows, row_slot, &h_root)? {
+                    if model.h_mat_root() == h_root {
+                        return Ok(Some((defense, model)));
+                    }
+                }
+            }
+            let unpacked_model_fits = bundle_rows == 1 || matches!(place, DefenseSlot::Batch { .. });
+            if let (true, Some(srv)) = (unpacked_model_fits, slot.stream.as_ref()) {
+                let h_cols = StreamModelCommitments::extract_all_h_prime_rows_ntt(
+                    &self.stream_params,
+                    &self.stream_crs,
+                    idx as u64,
+                    &srv.weight,
+                )?;
+                let model = StreamModelCommitments::from_ptq1_and_h_cols(
+                    slot.weights.weight_tiles(),
+                    dim_k,
+                    dim_n,
+                    h_cols,
+                )?;
+                if model.h_mat_root() == h_root {
+                    return Ok(Some((defense, model)));
+                }
+            }
+        }
+        Err("a defense for this case is retained, but no served matrix commits to its W / H'_W roots".into())
     }
 
     fn cache_defenses(
@@ -1858,7 +2506,7 @@ impl WorkerState {
             "400 Bad Request",
             "malformed stream query".to_string(),
         ))?;
-        let charge = self.charge_tab(&tab, seq, fee)?;
+        let charge = self.charge_tab(&tab, seq, fee, None)?;
         let prestaged = self
             .wait_prestaged(tab, &staged, matrix_idx)
             .map_err(PrestageWaitError::into_http)?;
@@ -1886,7 +2534,8 @@ impl WorkerState {
         .map_err(|e| ("400 Bad Request", e))?;
         self.cache_defenses(tab, seq, vec![defense])
             .map_err(|e| ("500 Internal Server Error", e))?;
-        if let Some(charge) = charge {
+        if let Some(mut charge) = charge {
+            charge.persist().map_err(|e| ("500 Internal Server Error", e))?;
             charge.keep();
         }
         Ok((receipt, resp))
@@ -2017,7 +2666,7 @@ impl WorkerState {
         }
         let (layer, _mask_pub) = PackedStreamServerLayer::setup(
             &self.stream_params,
-            &STREAM_CRS,
+            &self.stream_crs,
             matrix_idx as u64,
             &iw,
             packed_rows,
@@ -2026,7 +2675,7 @@ impl WorkerState {
         .map_err(|e| format!("PackedStreamServerLayer::setup(m={matrix_idx}): {e:?}"))?;
         let h_mat_roots_per_row = packed_h_matrix_roots_ntt(
             &self.stream_params,
-            &STREAM_CRS,
+            &self.stream_crs,
             matrix_idx as u64,
             &iw,
             packed_rows,
@@ -2116,19 +2765,18 @@ impl WorkerState {
         bind: Option<&SessionBind>,
     ) -> Result<(), String> {
         let tab = self.claimed_session_tab(bind)?;
-        let max_rows = self
+        let _ = self
             .matrix(matrix_idx)?
             .stream
             .as_ref()
-            .ok_or_else(|| "StreamReinsPIRe disabled for this matrix".to_string())?
-            .layer
-            .public
-            .max_rows;
+            .ok_or_else(|| "StreamReinsPIRe disabled for this matrix".to_string())?;
+        let max_rows = hfhss_wire::col_dispute::dispute58::MAX_STREAM_ROWS.min(self.stream_params.n);
         if packed_rows == 0 || packed_rows > max_rows {
             return Err(format!(
                 "packed_rows {packed_rows} exceeds max_rows {max_rows}"
             ));
         }
+        let _ = self.resolve_packed_block_cols(matrix_idx, packed_rows, explicit_block_cols)?;
         let byte_charge = self.staged_packed_session_bytes(packed_rows, &upload)?;
         let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&upload))
             .ok_or_else(|| "non-canonical packed KSK residues".to_string())?;
@@ -2211,7 +2859,12 @@ impl WorkerState {
         // Payment, sequence and in-flight admission precede every expensive packed geometry or
         // mask operation. `TabCharge` refunds all subsequent early returns.
         let charge = self
-            .charge_tab(&req.tab, req.seq, req.fee)
+            .charge_tab(
+                &req.tab,
+                req.seq,
+                req.fee,
+                req.qauth.as_ref().map(|a| &a.client_pubkey.0),
+            )
             .map_err(|(_, msg)| msg)?;
         let expected_bc =
             self.resolve_packed_block_cols(matrix_idx, staged.packed_rows, staged.explicit_block_cols)?;
@@ -2266,19 +2919,22 @@ impl WorkerState {
         #[cfg(any(test, feature = "fault-injection"))]
         let y_row_major = self.with_packed_fault(matrix_idx, &mut resp, y_row_major);
 
-        let y_batch_root = build_y58_tree(&y_row_major)
-            .ok_or_else(|| "non-canonical packed Y residues".to_string())?
-            .root();
+        let y_batch_tree = build_y58_tree(&y_row_major)
+            .ok_or_else(|| "non-canonical packed Y residues".to_string())?;
+        let y_batch_root = y_batch_tree.root();
         let b_batch_root = resp
             .dispute58_b_star_root()
             .ok_or_else(|| "non-canonical packed b* residues".to_string())?;
         resp.y_root = y_batch_root;
 
+        // Every fallible step runs before the signer burns its `(channel, matrix_idx, seq)`
+        // slot: a failure after signing would refund the charge yet leave the slot spent, and a
+        // retry of the same seq could then never be signed.
         let fee = req.fee;
-        let (ed448_bundle, receipt_digest) = match self.ed448_signer.as_ref() {
+        let rc_unsigned = match self.ed448_signer.as_ref() {
             Some(signer_mtx) => {
-                let mut signer = signer_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                let rc_unsigned = WorkerStreamReceipt {
+                let signer = signer_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let rc = signer.bind_receipt_keys(WorkerStreamReceipt {
                     channel: req.tab,
                     worker: signer.verifying_key(),
                     model_id: self.model_id,
@@ -2293,41 +2949,33 @@ impl WorkerState {
                     fee,
                     signature: Ed448Signature([0u8; ED448_SIGNATURE_LEN]),
                     pq: dreggference_wire::pq_receipt::PqAttestation::UNSIGNED,
-                };
-                let (signed_rc, commit_sig, commitment_pq) = signer
-                    .sign_receipt_and_commitment(rc_unsigned)
-                    .map_err(|e| format!("WorkerEd448Signer refused packed receipt: {e}"))?;
-                if signed_rc.mldsa44_pk_hash() != self.receipt_pq.pk_hash()
-                    || commitment_pq.pk != signed_rc.pq.pk
-                {
+                });
+                if rc.mldsa44_pk_hash() != self.receipt_pq.pk_hash() {
                     return Err("worker receipt and fraud-statement ML-DSA-44 keys diverged".into());
                 }
-                let dig = signed_rc.digest();
-                let bundle = PackedEd448ReceiptBundle {
-                    receipt: signed_rc,
-                    commitment_sig: commit_sig.0,
-                    commitment_pq_sig: commitment_pq.signature,
-                    epoch: signer.epoch(),
-                    pq_root: signer.pq_root(),
-                };
-                (Some(bundle), dig)
+                Some(rc)
             }
-            None => {
-                let dig = sha256(&[
-                    b"DRGPACK/RCPT/v1",
-                    &req.tab,
-                    &req.seq.to_le_bytes(),
-                    &y_batch_root,
-                    &b_batch_root,
-                ]);
-                (None, dig)
-            }
+            None => None,
+        };
+        let receipt_digest = match rc_unsigned.as_ref() {
+            Some(rc) => rc.digest(),
+            None => sha256(&[
+                b"DRGPACK/RCPT/v1",
+                &req.tab,
+                &req.seq.to_le_bytes(),
+                &y_batch_root,
+                &b_batch_root,
+            ]),
         };
 
-        let needs_defenses = req.court_id != [0u8; 32] || self.defense_journal.is_some();
+        // A signed receipt is slashable, so its defense is retained whether or not the client
+        // named a court: the bond-direct court opens cases on the receipt alone.
+        let needs_defenses = req.court_id != [0u8; 32]
+            || self.defense_journal.is_some()
+            || rc_unsigned.is_some();
         let (per_row_y_roots, per_row_d58_open_sigs) = if needs_defenses {
             let court_addr = Address::new_from_array(req.court_id);
-            let (y_roots, open_sigs, defenses) = produce_packed_row_d58_sigs_and_defenses(
+            let (y_roots, open_sigs, mut defenses) = produce_packed_row_d58_sigs_and_defenses(
                 &court_addr,
                 ScaleMode::ColMaxNorm7Int,
                 0,
@@ -2341,6 +2989,17 @@ impl WorkerState {
                 &y_row_major,
                 &self.worker_sk,
             )?;
+            // The batch receipt names `m_rows = packed_rows` and the `Y` root over every row; a
+            // case opened on it is answered from this defense, not from the per-row ones.
+            if req.query.packed_rows > 1 {
+                defenses.push(packed_batch_defense(
+                    &req.query,
+                    &staged.upload,
+                    resp.n_cols,
+                    y_row_major,
+                    y_batch_tree,
+                )?);
+            }
             self.cache_defenses(req.tab, req.seq, defenses)?;
             if req.court_id == [0u8; 32] {
                 (Vec::new(), Vec::new())
@@ -2349,6 +3008,32 @@ impl WorkerState {
             }
         } else {
             (Vec::new(), Vec::new())
+        };
+
+        let mut charge = charge;
+        if let Some(c) = charge.as_mut() {
+            c.persist()?;
+        }
+
+        let ed448_bundle = match (self.ed448_signer.as_ref(), rc_unsigned) {
+            (Some(signer_mtx), Some(rc)) => {
+                let mut signer = signer_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                let (signed_rc, commit_sig, commitment_pq) = signer
+                    .sign_receipt_and_commitment(rc)
+                    .map_err(|e| format!("WorkerEd448Signer refused packed receipt: {e}"))?;
+                debug_assert_eq!(signed_rc.digest(), receipt_digest);
+                if commitment_pq.pk != signed_rc.pq.pk {
+                    return Err("worker receipt and fraud-statement ML-DSA-44 keys diverged".into());
+                }
+                Some(PackedEd448ReceiptBundle {
+                    receipt: signed_rc,
+                    commitment_sig: commit_sig.0,
+                    commitment_pq_sig: commitment_pq.signature,
+                    epoch: signer.epoch(),
+                    pq_root: signer.pq_root(),
+                })
+            }
+            _ => None,
         };
 
         if let Some(charge) = charge {
@@ -2384,6 +3069,10 @@ impl WorkerState {
             accrued_payout: acct.total_payout(),
         };
         drop(map);
+        if delta > 0 {
+            self.journal_tab(&TabRecord::Tick { frame: tick.to_wire_bytes() })
+                .map_err(|e| format!("tick verified but not persisted: {e}"))?;
+        }
         self.total_tab_ticks_verified
             .fetch_add(u64::from(delta), Ordering::Relaxed);
         Ok(reply)
@@ -2414,6 +3103,10 @@ impl WorkerHttpServer {
             .ed448_signer
             .as_ref()
             .map(|edcfg| edcfg.journal_path.with_extension("defenses"));
+        let tab_journal_path = cfg
+            .ed448_signer
+            .as_ref()
+            .map(|edcfg| edcfg.journal_path.with_extension("tabs"));
         // The signer's exclusive journal lock also protects its companion defense journal: open
         // the companion only after that lock succeeds.
         let ed448_signer = match cfg.ed448_signer {
@@ -2436,6 +3129,10 @@ impl WorkerHttpServer {
             }
             None => (None, Vec::new()),
         };
+        let tab_journal = match tab_journal_path {
+            Some(path) => Some(TabJournal::open(path).map_err(NodeError::Http)?),
+            None => None,
+        };
         let mut packed_defense_cache = DefenseCache::new(cfg.defense_cache_capacity);
         // Replay is in original append order (duplicates already collapsed to their latest value),
         // so count and byte FIFO eviction retain the newest answers when recovery exceeds a budget.
@@ -2447,6 +3144,12 @@ impl WorkerHttpServer {
         let stream_params = cfg
             .stream_params_override
             .unwrap_or_else(|| cfg.security.stream_profile().params());
+        if cfg.crs_epoch != 0 && cfg.cluster_genesis == [0u8; 32] {
+            return Err(NodeError::Serialization(
+                "a nonzero CRS epoch requires a nonzero cluster genesis".into(),
+            ));
+        }
+        let stream_crs = derive_epoch_stream_crs(&STREAM_CRS, &cfg.cluster_genesis, cfg.crs_epoch);
 
         let mut all_workers = Vec::with_capacity(1 + cfg.extra_matrices.len());
         all_workers.push(cfg.weights);
@@ -2472,7 +3175,7 @@ impl WorkerHttpServer {
             .map(|(t, _, _)| t.root());
             let stream = StreamReinsPireServer::setup(
                 &stream_params,
-                &STREAM_CRS,
+                &stream_crs,
                 idx as u64,
                 &w,
                 w.m_rows.max(1) as usize,
@@ -2504,6 +3207,9 @@ impl WorkerHttpServer {
             receipt_pq,
             worker_sk,
             stream_params,
+            stream_crs,
+            cluster_genesis: cfg.cluster_genesis,
+            crs_epoch: cfg.crs_epoch,
             matrices,
             manifest_root: mroot,
             security: cfg.security,
@@ -2521,6 +3227,7 @@ impl WorkerHttpServer {
             packed_sessions: Mutex::new(SessionTable::new()),
             packed_defense_cache: Mutex::new(packed_defense_cache),
             defense_journal,
+            tab_journal: Mutex::new(None),
             tab_verifiers: Mutex::new(BTreeMap::new()),
             anon_pools: Mutex::new(BTreeMap::new()),
             prestage_waiters: Mutex::new(BTreeSet::new()),
@@ -2528,10 +3235,20 @@ impl WorkerHttpServer {
             packed_queries_served: AtomicU64::new(0),
             total_tab_ticks_verified: AtomicU64::new(0),
             ed448_signer,
+            min_unit_price: AtomicU64::new(0),
+            advertised_endpoint: Mutex::new(None),
+            col_shard_assignment: Mutex::new(None),
+            admin_token_digest: Mutex::new(None),
         });
+        if let Some((journal, records)) = tab_journal {
+            state.replay_tab_journal(records);
+            *state.tab_journal.lock().unwrap_or_else(|e| e.into_inner()) = Some(journal);
+        }
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
+        *state.advertised_endpoint.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(format!("http://{addr}"));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let st = Arc::clone(&state);
@@ -2647,6 +3364,61 @@ impl WorkerHttpServer {
         crate::connections::HTTP_REQUESTS.trust_relay(relay);
     }
 
+    /// Refuse escrows (direct or pool-funded) whose `unit_price` is below `floor` atoms.
+    pub fn set_min_unit_price(&self, floor: u64) {
+        self.state.min_unit_price.store(floor, Ordering::Relaxed);
+    }
+
+    /// Authorize on-demand claims (`POST /v1/tab/claim`, `OP_CLAIM_TAB`) carrying `token`;
+    /// `None` refuses them all. The token must be at least [`MIN_ADMIN_TOKEN_LEN`] bytes.
+    pub fn set_admin_token(&self, token: Option<&str>) -> Result<(), NodeError> {
+        let digest = match token {
+            Some(t) if t.len() < MIN_ADMIN_TOKEN_LEN => {
+                return Err(NodeError::Http(format!(
+                    "admin token is {} bytes; at least {MIN_ADMIN_TOKEN_LEN} required",
+                    t.len()
+                )))
+            }
+            Some(t) => Some(*blake3::hash(t.as_bytes()).as_bytes()),
+            None => None,
+        };
+        *self.state.admin_token_digest.lock().unwrap_or_else(|e| e.into_inner()) = digest;
+        Ok(())
+    }
+
+    /// What every registered escrow owes this worker beyond its last landed claim.
+    pub fn tab_backlog(&self) -> Vec<TabBacklog> {
+        self.state.tab_backlog().into_iter().map(|(_, b)| b).collect()
+    }
+
+    /// Land the verified ticks of every escrow that `policy` says is due.
+    pub fn sweep_tab_claims(&self, policy: &TabSweepPolicy) -> TabSweepReport {
+        self.state.sweep_tab_claims(policy)
+    }
+
+    /// Defense material for the `Dispute58` case whose account data is `case_state`.
+    pub fn defense_for_case(
+        &self,
+        case_state: &[u8],
+    ) -> Result<Option<(StreamWorkerDefense, StreamModelCommitments)>, String> {
+        self.state.dispute58_defense_for_case(case_state)
+    }
+
+    /// This worker's retained defenses as a [`CaseDefenseSource`] for a court watcher.
+    pub fn case_defense_source(&self) -> Arc<dyn CaseDefenseSource> {
+        Arc::clone(&self.state) as Arc<dyn CaseDefenseSource>
+    }
+
+    /// Watch `cfg.court_id` for cases against this worker and answer them from its defenses.
+    pub fn spawn_court_watcher(&self, cfg: CourtWatcherConfig) -> Result<CourtWatcher, NodeError> {
+        CourtWatcher::spawn(
+            cfg,
+            Arc::new(self.state.worker_kp.insecure_clone()),
+            self.case_defense_source(),
+        )
+        .map_err(NodeError::Http)
+    }
+
     /// Register a verifier pinned to the `DRGTAB01` escrow account bytes `account_data` at `tab`.
     pub fn register_tab_escrow(&self, tab: Address, account_data: &[u8]) -> Result<(), NodeError> {
         self.state
@@ -2714,6 +3486,21 @@ impl WorkerHttpServer {
         self.state.matrices[0].stream.as_deref()
     }
 
+    /// The live dual-signed `DRGWADV1` discovery advert served at `GET /v1/worker/advert`.
+    pub fn signed_worker_advert(&self) -> Result<SignedWorkerAdvert, NodeError> {
+        self.state.signed_worker_advert().map_err(NodeError::Http)
+    }
+
+    /// Override the externally reachable endpoint URL in subsequently signed adverts.
+    pub fn set_worker_advert_endpoint(&self, endpoint: impl Into<String>) {
+        *self.state.advertised_endpoint.lock().unwrap_or_else(|e| e.into_inner()) = Some(endpoint.into());
+    }
+
+    /// Advertise this endpoint as column shard `Some((index, count))`, or as an unsharded worker for `None`.
+    pub fn set_col_shard_assignment(&self, assignment: Option<(u16, u16)>) {
+        *self.state.col_shard_assignment.lock().unwrap_or_else(|e| e.into_inner()) = assignment;
+    }
+
     /// Returns the Ed448 verifying key if this worker was started with a persistent Ed448 signer.
     pub fn ed448_verifying_key(&self) -> Option<Ed448VerifyingKey> {
         self.state
@@ -2752,6 +3539,7 @@ impl WorkerHttpServer {
         let pool_id = policy.pool_id;
         let ledger = AnonPoolLedger::new(
             self.state.program_id,
+            self.state.cluster_genesis,
             self.state.worker_kp.pubkey(),
             self.state.model_id,
             self.state.worker_kp.pubkey(),
@@ -2849,6 +3637,15 @@ impl Read for DeadlineReader {
     }
 }
 
+impl CaseDefenseSource for WorkerState {
+    fn defense_for_case(
+        &self,
+        case_state: &[u8],
+    ) -> Result<Option<(StreamWorkerDefense, StreamModelCommitments)>, String> {
+        self.dispute58_defense_for_case(case_state)
+    }
+}
+
 fn serve_worker_connection(state: &Arc<WorkerState>, stream: TcpStream, permit: &Permit) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
@@ -2913,7 +3710,12 @@ fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgB
         }
         OP_STREAM_PARAMS => match state.matrix(m_idx).ok().and_then(|s| s.stream.as_ref()) {
             Some(srv) => {
-                let wire = StreamParamsWire::from_server(state.security, srv);
+                let wire = StreamParamsWire::from_server_at_epoch(
+                    state.security,
+                    srv,
+                    &state.cluster_genesis,
+                    state.crs_epoch,
+                );
                 DrgBinFrame::response(
                     sid,
                     OP_STREAM_PARAMS,
@@ -3069,14 +3871,26 @@ fn build_worker_info(state: &WorkerState) -> WorkerInfoResponse {
     }
 }
 
-/// Land the worker's highest verified voucher of one escrow on chain.
+/// Land the worker's highest verified voucher of one escrow on chain, for the operator only.
 fn handle_tab_claim(
     state: &WorkerState,
     req: TabClaimRequest,
 ) -> Result<TabClaimResponse, (&'static str, String)> {
+    state
+        .authorize_admin(req.admin_token.as_deref())
+        .map_err(|e| ("403 Forbidden", e))?;
     let tab = hex_decode_fixed::<32>(&req.tab_hex).map_err(|e| ("400 Bad Request", e))?;
-    let _rpc_permit = ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS)
-        .ok_or(("429 Too Many Requests", "worker chain-RPC concurrency budget exhausted".into()))?;
+    claim_tab_now(state, &tab)
+}
+
+/// Land the highest verified voucher of escrow `tab` and record the landed tick.
+fn claim_tab_now(
+    state: &WorkerState,
+    tab: &TabId,
+) -> Result<TabClaimResponse, (&'static str, String)> {
+    let tab = *tab;
+    let _rpc_permit = ThreadSlot::try_acquire(&ACTIVE_CLAIM_RPC_CALLS, MAX_CLAIM_RPC_CALLS)
+        .ok_or(("429 Too Many Requests", "worker claim RPC concurrency budget exhausted".into()))?;
     let mut rpc = state
         .rpc_client
         .clone()
@@ -3098,7 +3912,7 @@ fn handle_tab_claim(
         .next()
         .map(|(_, a)| absolute_voucher(&a.verifier, a.settled_tick))
         .ok_or_else(|| ("404 Not Found", "escrow disappeared before its claim".into()))?;
-    submit_tab_claim(
+    let rep = submit_tab_claim(
         &mut rpc,
         &state.program_id,
         &state.worker_kp,
@@ -3106,9 +3920,37 @@ fn handle_tab_claim(
         &voucher,
     )
     .map_err(|e| {
-        eprintln!("[worker] /v1/tab/claim error: {e}");
+        eprintln!("[worker] tab claim error: {e}");
         ("500 Internal Server Error", e.to_string())
-    })
+    })?;
+    let mut map = state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, acct)) = map.range_mut((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next() {
+        acct.claimed_tick = acct.claimed_tick.max(rep.settled_tick);
+    }
+    Ok(rep)
+}
+
+/// Bind the query key named by a `POST /v1/tab/qauth-key` body to its registered escrow.
+fn handle_tab_qauth_key(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: TabQauthKeyRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let parsed = hex_decode_fixed::<32>(&req.tab_hex).and_then(|tab| {
+        Ok((
+            tab,
+            hex_decode_fixed::<ED448_PUBLIC_KEY_LEN>(&req.ed448_pk_hex)?,
+            hex_decode_fixed::<64>(&req.payer_sig_hex)?,
+        ))
+    });
+    let (tab, pk, sig) = match parsed {
+        Ok(p) => p,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    match state.bind_qauth_key(&tab, &pk, &sig) {
+        Ok(()) => ("200 OK", b"{}".to_vec()),
+        Err((status, msg)) => (status, err_json(msg)),
+    }
 }
 
 /// Register the escrow named by a `POST /v1/tab/register` body, reading it from the chain.
@@ -3207,10 +4049,21 @@ fn handle_worker_json_req(
             let info = build_worker_info(state);
             ("200 OK", serde_json::to_vec(&info).unwrap())
         }
+        ("GET", "/v1/worker/advert") => {
+            match state.signed_worker_advert() {
+                Ok(advert) => ("200 OK", serde_json::to_vec(&SignedWorkerAdvertJson::from(&advert)).unwrap()),
+                Err(e) => ("503 Service Unavailable", err_json(e)),
+            }
+        }
         ("GET", "/stream/params") => {
             match state.matrix(query_matrix_idx).ok().and_then(|s| s.stream.as_ref()) {
                 Some(srv) => {
-                    let wire = StreamParamsWire::from_server(state.security, srv);
+                    let wire = StreamParamsWire::from_server_at_epoch(
+                    state.security,
+                    srv,
+                    &state.cluster_genesis,
+                    state.crs_epoch,
+                );
                     ("200 OK", serde_json::to_vec(&wire).unwrap())
                 }
                 None => (
@@ -3220,6 +4073,7 @@ fn handle_worker_json_req(
             }
         }
         ("POST", "/v1/tab/register") => handle_tab_register(state, body),
+        ("POST", "/v1/tab/qauth-key") => handle_tab_qauth_key(state, body),
         ("POST", "/v1/tab/tick") => {
             let req: TabTickRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
@@ -3449,6 +4303,39 @@ fn last_claim_slot(expiry_slot: u64, claim_grace_slots: u64) -> u64 {
         .saturating_add(TAB_EXPIRY_FINALIZE_SLOTS)
 }
 
+/// Whether an escrow claimable until `last_claim_slot` may still be served at `now`.
+fn serve_window_open(now: u64, last_claim_slot: u64) -> bool {
+    now.saturating_add(TAB_SERVE_MARGIN_SLOTS) < last_claim_slot
+}
+
+/// Check that `info`, read at `address`, is a live `DRGTAB01` escrow of `program_id` at its
+/// canonical `[SEED_PQ_TAB, payer, nonce]` address. Every escrow, direct or pool-funded, lives
+/// there; an account under any other owner or address can carry escrow-shaped bytes naming any
+/// worker and any `payword_id`, and claims against it never pay.
+fn check_escrow_account(
+    program_id: &Address,
+    address: &Address,
+    info: &AccountInfoSummary,
+) -> Result<TabEscrow, String> {
+    if info.owner != *program_id {
+        return Err(format!("account {address} is owned by {}, not the escrow program", info.owner));
+    }
+    if info.lamports == 0 {
+        return Err(format!("account {address} holds no lamports"));
+    }
+    let escrow = TabEscrow::unpack(&info.data)
+        .ok_or_else(|| format!("account {address} is not a DRGTAB01 escrow"))?;
+    let (pda, bump) = pq_tab_pda(
+        program_id,
+        &Address::new_from_array(escrow.payer),
+        &escrow.nonce,
+    );
+    if pda != *address || bump != escrow.bump {
+        return Err(format!("account {address} is not the canonical escrow address of its payer and nonce"));
+    }
+    Ok(escrow)
+}
+
 /// Read the escrow account a confirmed `OPEN_ANON_POOL_TAB` left at `tab` and check that it is
 /// the escrow `open` describes, paying `worker` on the chain `chain_id` of `payword_id`.
 fn confirm_pool_escrow(
@@ -3460,18 +4347,11 @@ fn confirm_pool_escrow(
     chain_id: &[u8; 32],
     open: &OpenPqTabArgs,
 ) -> Result<(), String> {
-    let owner = rpc
-        .get_account_owner(tab)
-        .map_err(|e| format!("read escrow {tab}: {e}"))?;
-    if owner != Some(*program_id) {
-        return Err(format!("the confirmed open left no escrow account at {tab}"));
-    }
-    let data = rpc
-        .get_account_data(tab)
+    let info = rpc
+        .get_account_info(tab)
         .map_err(|e| format!("read escrow {tab}: {e}"))?
         .ok_or_else(|| format!("the confirmed open left no escrow account at {tab}"))?;
-    let escrow = TabEscrow::unpack(&data)
-        .ok_or_else(|| format!("account {tab} is not a DRGTAB01 escrow"))?;
+    let escrow = check_escrow_account(program_id, tab, &info)?;
     if escrow.worker != worker.to_bytes()
         || escrow.payword_id != *payword_id
         || escrow.chain_id != *chain_id
@@ -3487,18 +4367,24 @@ fn confirm_pool_escrow(
 }
 
 fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
-    let _rpc_permit = if state.rpc_client.is_some() {
-        match ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS) {
-            Some(permit) => Some(permit),
-            None => {
-                return (
+    // The permit covers chain reads and writes only. It is released across the CPU-bound proof
+    // verification below and taken again for the submission, so proof work never holds one.
+    let acquire_rpc = || -> Result<Option<ThreadSlot>, (&'static str, Vec<u8>)> {
+        if state.rpc_client.is_none() {
+            return Ok(None);
+        }
+        ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS)
+            .map(Some)
+            .ok_or_else(|| {
+                (
                     "429 Too Many Requests",
                     err_json("worker chain-RPC concurrency budget exhausted"),
                 )
-            }
-        }
-    } else {
-        None
+            })
+    };
+    let mut rpc_permit = match acquire_rpc() {
+        Ok(p) => p,
+        Err(e) => return e,
     };
     let req: PoolOpenTabRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -3626,10 +4512,19 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
     };
 
     // Phase 2 (lock-free, multi-core parallel): full zero-knowledge proof verification!
+    drop(rpc_permit.take());
     let prepared = match pending.verify_zk_proof() {
         Ok(p) => p,
         Err(e) => return (e.http_status(), err_json(e)),
     };
+    rpc_permit = match acquire_rpc() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let _rpc_permit = rpc_permit;
+    if let Err(e) = state.check_unit_price(prepared.binding.open.unit_price) {
+        return ("400 Bad Request", err_json(e));
+    }
 
     // The bundle check above is this worker's own admission decision. What moves pool funds is
     // the spend proof the chain's pinned verifier accepted: the open consumes its stage.
@@ -4067,8 +4962,18 @@ impl HttpWorkerClient {
 
     /// Ask the worker over `DRGBIN01` (`OP_CLAIM_TAB`) to land its highest voucher of `tab`.
     pub fn claim_tab_bin(&self, tab: &[u8; 32]) -> Result<TabClaimResponse, NodeError> {
+        self.claim_tab_bin_with_token(tab, None)
+    }
+
+    /// [`Self::claim_tab_bin`] carrying the worker operator's `admin_token`.
+    pub fn claim_tab_bin_with_token(
+        &self,
+        tab: &[u8; 32],
+        admin_token: Option<&str>,
+    ) -> Result<TabClaimResponse, NodeError> {
         let req = TabClaimRequest {
             tab_hex: hex_encode(tab),
+            admin_token: admin_token.map(str::to_owned),
         };
         let raw = self.call_bin(
             OP_CLAIM_TAB,
@@ -4350,6 +5255,49 @@ mod tests {
         assert_eq!(reader.read(&mut byte).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
+    #[test]
+    fn stream_params_wire_refuses_cross_epoch_and_cross_cluster_replay() {
+        use crate::inference::bonsai_column;
+
+        let worker = Ptq1MatrixWorker::new(1, 128)
+            .unwrap()
+            .with_weight_tiles(bonsai_column::packed_weights())
+            .unwrap();
+        let iw = worker.to_int_weight("epoch-stream-layer").unwrap();
+        let params = StreamParams::insecure_test(16);
+        let genesis = [0xA7; 32];
+        let crs = derive_epoch_stream_crs(&STREAM_CRS, &genesis, 7);
+        let srv = StreamReinsPireServer::setup(&params, &crs, 0, &worker, 1).unwrap();
+        let wire = StreamParamsWire::from_server_at_epoch(SecurityTier::Everyday80, &srv, &genesis, 7);
+        let (lp, mask) = wire
+            .to_layer_and_mask_from_weight_at_epoch(true, &STREAM_CRS, &genesis, 7, 0, &iw)
+            .unwrap();
+        assert_eq!((lp, mask), (srv.layer.public, srv.mask_public));
+
+        for (foreign_genesis, foreign_epoch) in [(genesis, 6), (genesis, 8), ([0xB8; 32], 7)] {
+            assert!(wire
+                .to_layer_and_mask_from_weight_at_epoch(
+                    true,
+                    &STREAM_CRS,
+                    &foreign_genesis,
+                    foreign_epoch,
+                    0,
+                    &iw,
+                )
+                .is_err());
+        }
+        let mut wrong_epoch = wire.clone();
+        wrong_epoch.crs_epoch = 8;
+        assert!(wrong_epoch
+            .to_layer_and_mask_from_weight_at_epoch(true, &STREAM_CRS, &genesis, 7, 0, &iw)
+            .is_err());
+        let mut wrong_genesis = wire;
+        wrong_genesis.cluster_genesis_hex = hex_encode(&[0xB8; 32]);
+        assert!(wrong_genesis
+            .to_layer_and_mask_from_weight_at_epoch(true, &STREAM_CRS, &genesis, 7, 0, &iw)
+            .is_err());
+    }
+
     /// R1-F1 and R1-F3 on the HTTP direct path. The worker's record is range-checked, and a client
     /// that holds the weight accepts only the record it derives itself.
     #[test]
@@ -4466,9 +5414,9 @@ mod tests {
     use dreggference_wire::protocol::ix as proto_ix;
     use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature as P256Sig, SigningKey as P256Sk};
     use panzk_passkey::delegation::{
-        delegation_challenge, derive_pool_nullifier_key, es256_cose_key, pool_chan_nym,
+        delegation_challenge_in, derive_pool_nullifier_key, es256_cose_key, pool_chan_nym,
         pool_id_leaf, pool_merkle_root, pool_nullifier, ChannelDelegationScope,
-        PoolDelegationBundle, PoolWitness, DEFAULT_STATEMENT_BASE,
+        DelegationDeployment, PoolDelegationBundle, PoolWitness, DEFAULT_STATEMENT_BASE,
     };
     use panzk_passkey::statement::Assertion;
     use panzk_passkey::zk_passkey::PasskeyProfile;
@@ -4616,6 +5564,7 @@ mod tests {
         #[allow(clippy::too_many_arguments)]
         fn prove_pool_bundle(
             &self,
+            program: Address,
             pk_chan: [u8; 32],
             epoch: u64,
             scope: ChannelDelegationScope,
@@ -4626,7 +5575,8 @@ mod tests {
             merkle_dirs: Vec<bool>,
             seed: [u8; 32],
         ) -> (PoolDelegationBundle, Vec<u8>) {
-            let challenge = delegation_challenge(&pk_chan, epoch, &scope);
+            let deployment = DelegationDeployment::new(program.to_bytes(), [0u8; 32]);
+            let challenge = delegation_challenge_in(&deployment, &pk_chan, epoch, &scope);
             let cdj = format!(
                 "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{TEST_ORIGIN}\",\"crossOrigin\":false}}",
                 URL_SAFE_NO_PAD.encode(challenge)
@@ -4650,7 +5600,8 @@ mod tests {
                 merkle_sibs,
                 merkle_dirs,
             };
-            let bundle = PoolDelegationBundle::prove(
+            let bundle = PoolDelegationBundle::prove_in(
+                &deployment,
                 PasskeyProfile::Everyday80,
                 DEFAULT_STATEMENT_BASE,
                 TEST_RP_ID.as_bytes().to_vec(),
@@ -4708,6 +5659,8 @@ mod tests {
                 extra_matrices: Vec::new(),
                 security: SecurityTier::Everyday80,
                 stream_params_override: Some(StreamParams::insecure_test(16)),
+                cluster_genesis: [0u8; 32],
+                crs_epoch: 0,
                 fee_per_prompt: 1_000,
                 rpc_url: None,
                 defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
@@ -4816,7 +5769,8 @@ mod tests {
             expiry_epoch: 10,
         };
         let (bundle, pq_sig_1) = passkey_1.prove_pool_bundle(
-            pk_chan,
+            program,
+pk_chan,
             1,
             scope,
             pool_id,
@@ -4825,6 +5779,16 @@ mod tests {
             sibs.clone(),
             proof_resp.merkle_dirs.clone(),
             [0x31; 32],
+        );
+        assert!(
+            bundle
+                .verify_in(
+                    ANON_POOL_FAST_DEPTH,
+                    &pool_id,
+                    &DelegationDeployment::new(program.to_bytes(), [0xF0; 32]),
+                )
+                .is_err(),
+            "a proof for this cluster must not verify under another genesis"
         );
         let bundle_bytes = bundle.to_bytes();
         // Zero secret/linkable depositor bytes on the wire!
@@ -5040,7 +6004,8 @@ mod tests {
             expiry_epoch: 10,
         };
         let (double_spend_bundle, double_spend_pq_sig) = passkey_1.prove_pool_bundle(
-            pk_chan_1b,
+            program,
+pk_chan_1b,
             1,
             scope_1b,
             pool_id,
@@ -5092,7 +6057,8 @@ mod tests {
             expiry_epoch: 10,
         };
         let (bad_depth_bundle, bad_depth_pq_sig) = passkey_2.prove_pool_bundle(
-            pk_chan_2,
+            program,
+pk_chan_2,
             1,
             scope_2,
             pool_id,
@@ -5127,7 +6093,8 @@ mod tests {
         let unknown_root =
             pool_merkle_root(&passkey_2.id_leaf(&pool_id), &fake_sibs, &proof_resp.merkle_dirs);
         let (bad_root_bundle, bad_root_pq_sig) = passkey_2.prove_pool_bundle(
-            pk_chan_2,
+            program,
+pk_chan_2,
             1,
             scope_2,
             pool_id,
@@ -5164,7 +6131,8 @@ mod tests {
             .collect();
         let redel_nonce = redelegation_ticket_nonce(&pool_id, &scope_2.channel_id, 1);
         let (redel_bundle, redel_pq_sig) = passkey_2.prove_pool_bundle(
-            pk_chan_2,
+            program,
+pk_chan_2,
             1,
             scope_2,
             pool_id,
@@ -5211,6 +6179,8 @@ mod tests {
                 extra_matrices: Vec::new(),
                 security: SecurityTier::Everyday80,
                 stream_params_override: Some(StreamParams::insecure_test(16)),
+                cluster_genesis: [0u8; 32],
+                crs_epoch: 0,
                 fee_per_prompt: 1_000,
                 rpc_url: None,
                 defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
@@ -5278,7 +6248,8 @@ mod tests {
             expiry_epoch: 5,
         };
         let (bundle, pq_sig) = passkey.prove_pool_bundle(
-            pk_chan,
+            program,
+pk_chan,
             1,
             scope,
             pool_id,
@@ -5341,6 +6312,8 @@ mod tests {
                 extra_matrices: Vec::new(),
                 security: SecurityTier::Everyday80,
                 stream_params_override: Some(StreamParams::insecure_test(16)),
+                cluster_genesis: [0u8; 32],
+                crs_epoch: 0,
                 fee_per_prompt: 1_000,
                 rpc_url: None,
                 defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
@@ -5467,7 +6440,8 @@ mod tests {
         };
         let spend_nonce = hex_decode_fixed::<32>(&proof_5.spend_ticket_nonce_hex).unwrap();
         let (bundle, pq_sig) = passkey_ckpt.prove_pool_bundle(
-            pk_chan,
+            program,
+pk_chan,
             1,
             scope,
             pool_id,
@@ -5564,6 +6538,8 @@ mod tests {
                 extra_matrices: Vec::new(),
                 security: SecurityTier::Everyday80,
                 stream_params_override: Some(StreamParams::insecure_test(16)),
+                cluster_genesis: [0u8; 32],
+                crs_epoch: 0,
                 fee_per_prompt: 1_000,
                 rpc_url: None,
                 defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
@@ -5682,5 +6658,318 @@ mod tests {
         assert!(cache.get(&([7; 32], 1)).is_none());
         assert!(cache.get(&([7; 32], 2)).is_some());
         assert!(cache.bytes <= one_bytes);
+    }
+
+    fn economics_test_server(model_id: u64) -> (WorkerHttpServer, Keypair) {
+        let worker_kp = Keypair::new();
+        let srv = WorkerHttpServer::start(
+            "127.0.0.1:0",
+            WorkerServerConfig {
+                program_id: Address::new_unique(),
+                model_id,
+                worker_keypair: worker_kp.insecure_clone(),
+                weights: tiny_worker_weights(),
+                extra_matrices: Vec::new(),
+                security: SecurityTier::Everyday80,
+                stream_params_override: Some(StreamParams::insecure_test(16)),
+                cluster_genesis: [0u8; 32],
+                crs_epoch: 0,
+                fee_per_prompt: 1_000,
+                rpc_url: None,
+                defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
+                ed448_signer: None,
+            },
+        )
+        .unwrap();
+        (srv, worker_kp)
+    }
+
+    /// `DRGTAB01` bytes of an open lamport escrow paying `worker` for `model_id` at `unit_price`.
+    fn open_escrow_bytes(worker: &Address, tab: &Address, model_id: u64, unit_price: u64) -> Vec<u8> {
+        let (allowance_id, payer_pq_root, worker_ed448_id) = ([0x11; 32], [0x22; 32], [0x33; 32]);
+        let chain_id = dreggference_sdk::pq_tab::pq_tab_chain_id(
+            tab,
+            &allowance_id,
+            &payer_pq_root,
+            worker,
+            &worker_ed448_id,
+        );
+        let escrow = TabEscrow {
+            payer: [0x44; 32],
+            nonce: [0x55; 32],
+            worker: worker.to_bytes(),
+            worker_ed448_id,
+            payer_pq_root,
+            allowance_id,
+            chain_id,
+            pay_root: [0x66; 32],
+            last_preimage: [0x66; 32],
+            settled_tick: 0,
+            max_ticks: 1_024,
+            unit_price,
+            expiry_slot: 1_000_000,
+            claim_grace_slots: 150,
+            expiry_initiated_slot: 0,
+            payment_mint: dreggference_wire::protocol::NATIVE_SOL_MINT,
+            model_id,
+            status: 0,
+            bump: 255,
+            payment_decimals: 9,
+            vault_bump: 0,
+            payword_id: tab.to_bytes(),
+        };
+        let mut out = vec![0u8; TabEscrow::LEN];
+        escrow.pack(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn tab_admission_refuses_unit_price_below_the_operator_floor() {
+        let (srv, worker_kp) = economics_test_server(7);
+        let worker = worker_kp.pubkey();
+        srv.set_min_unit_price(2);
+        let dust_tab = Address::new_unique();
+        let err = srv
+            .register_tab_escrow(dust_tab, &open_escrow_bytes(&worker, &dust_tab, 7, 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("below this worker's floor"), "{err}");
+        assert!(srv.tab_backlog().is_empty(), "a refused escrow is not registered");
+
+        let priced_tab = Address::new_unique();
+        srv.register_tab_escrow(priced_tab, &open_escrow_bytes(&worker, &priced_tab, 7, 2))
+            .unwrap();
+        let backlog = srv.tab_backlog();
+        assert_eq!(backlog.len(), 1);
+        assert_eq!((backlog[0].unit_price, backlog[0].unclaimed_payout), (2, 0));
+        assert_eq!(backlog[0].last_claim_slot, Some(1_000_000 + 150 + TAB_EXPIRY_FINALIZE_SLOTS));
+    }
+
+    fn repack_escrow(data: &[u8], edit: impl FnOnce(&mut TabEscrow)) -> Vec<u8> {
+        let mut escrow = TabEscrow::unpack(data).unwrap();
+        edit(&mut escrow);
+        let mut out = vec![0u8; TabEscrow::LEN];
+        escrow.pack(&mut out).unwrap();
+        out
+    }
+
+    /// Fable #1: escrow-shaped bytes count only in an account the escrow program owns, at the
+    /// canonical `[SEED_PQ_TAB, payer, nonce]` address. A 416-byte `DRGTAB01` blob under a foreign
+    /// owner (free inference) or at another address (squatting a real escrow's `payword_id`) is
+    /// refused before any verifier is registered.
+    #[test]
+    fn forged_escrow_under_foreign_owner_or_address_is_refused_at_registration() {
+        let (program, worker, payer) = (Address::new_unique(), Address::new_unique(), Address::new_unique());
+        let nonce = [0x55; 32];
+        let (pda, bump) = pq_tab_pda(&program, &payer, &nonce);
+        let data = repack_escrow(&open_escrow_bytes(&worker, &pda, 7, 5_000), |e| {
+            e.payer = payer.to_bytes();
+            e.nonce = nonce;
+            e.bump = bump;
+        });
+        let info = |owner: Address, lamports: u64| AccountInfoSummary {
+            owner,
+            lamports,
+            executable: false,
+            data: data.clone(),
+        };
+        check_escrow_account(&program, &pda, &info(program, 1_000_000)).unwrap();
+
+        let foreign = check_escrow_account(&program, &pda, &info(Address::new_unique(), 1_000_000));
+        assert!(foreign.unwrap_err().contains("not the escrow program"));
+        let squat = check_escrow_account(&program, &Address::new_unique(), &info(program, 1_000_000));
+        assert!(squat.unwrap_err().contains("canonical escrow address"));
+        let wrong_bump = AccountInfoSummary {
+            data: repack_escrow(&data, |e| e.bump = bump.wrapping_sub(1)),
+            ..info(program, 1_000_000)
+        };
+        assert!(check_escrow_account(&program, &pda, &wrong_bump).is_err());
+        assert!(check_escrow_account(&program, &pda, &info(program, 0)).is_err());
+    }
+
+    /// Fable #6: an escrow the chain has carried inside the serving cutoff, or one already
+    /// expiring, is neither registered nor served: its answers could not be claimed before the
+    /// payer refunds the deposit.
+    #[test]
+    fn escrow_past_the_serving_cutoff_or_expiring_is_refused() {
+        let (srv, worker_kp) = economics_test_server(7);
+        let worker = worker_kp.pubkey();
+        let last = 1_000_000 + 150 + TAB_EXPIRY_FINALIZE_SLOTS;
+        let cutoff = last - TAB_SERVE_MARGIN_SLOTS;
+        let tab = Address::new_unique();
+        let data = open_escrow_bytes(&worker, &tab, 7, 5_000);
+        let late = srv.state.register_tab_escrow_at(tab, &data, Some(cutoff)).unwrap_err();
+        assert!(late.contains("serving cutoff"), "{late}");
+        let expiring = repack_escrow(&data, |e| {
+            e.status = TabEscrowStatus::Expiring as u8;
+            e.expiry_initiated_slot = 1_000_200;
+        });
+        let err = srv.state.register_tab_escrow_at(tab, &expiring, Some(1_000)).unwrap_err();
+        assert!(err.contains("expiring"), "{err}");
+        assert!(srv.tab_backlog().is_empty());
+
+        srv.state.register_tab_escrow_at(tab, &data, Some(cutoff - 1)).unwrap();
+        let map = srv.state.tab_verifiers.lock().unwrap();
+        let (_, acct) = map.iter().next().unwrap();
+        acct.check_serving(Some(cutoff - 1)).unwrap();
+        acct.check_serving(None).unwrap();
+        assert_eq!(acct.check_serving(Some(cutoff)).unwrap_err().0, "410 Gone");
+        assert_eq!(acct.check_serving(Some(last + 1)).unwrap_err().0, "410 Gone");
+    }
+
+    /// Fable #5: one query cannot park `last_seq` near `u64::MAX`, and once the escrow's payer has
+    /// bound an Ed448 query key, a query without an authorization under that key is refused
+    /// before it is charged. Only the payer can bind, and a binding cannot be swapped.
+    #[test]
+    fn seq_jumps_are_bounded_and_a_payer_bound_query_key_is_mandatory() {
+        use ed25519_dalek::Signer as _;
+        let (srv, worker_kp) = economics_test_server(7);
+        let payer = SigningKey::from_bytes(&[0x61; 32]);
+        let tab = Address::new_unique();
+        let data = repack_escrow(&open_escrow_bytes(&worker_kp.pubkey(), &tab, 7, 5_000), |e| {
+            e.payer = payer.verifying_key().to_bytes();
+        });
+        srv.register_tab_escrow(tab, &data).unwrap();
+        let t = tab.to_bytes();
+        let fee = 1_000;
+        let status = |r: Result<Option<TabCharge<'_>>, (&'static str, String)>| r.err().unwrap().0;
+
+        assert_eq!(status(srv.state.charge_tab(&t, MAX_SEQ_ADVANCE + 1, fee, None)), "409 Conflict");
+        assert_eq!(status(srv.state.charge_tab(&t, u64::MAX - 1, fee, None)), "409 Conflict");
+        drop(srv.state.charge_tab(&t, MAX_SEQ_ADVANCE, fee, None).unwrap());
+
+        let key = Ed448SigningKey::from_seed([0x92; 57]).verifying_key().0;
+        let other = Ed448SigningKey::from_seed([0x93; 57]).verifying_key().0;
+        let bind_sig = |k: &[u8; ED448_PUBLIC_KEY_LEN], sk: &SigningKey| {
+            sk.sign(&qauth_key_bind_message(&t, k)).to_bytes()
+        };
+        let forged = bind_sig(&key, &SigningKey::from_bytes(&[0x62; 32]));
+        assert_eq!(srv.state.bind_qauth_key(&t, &key, &forged).unwrap_err().0, "401 Unauthorized");
+        srv.state.charge_tab(&t, 1, fee, None).unwrap().unwrap();
+        srv.state.bind_qauth_key(&t, &key, &bind_sig(&key, &payer)).unwrap();
+        srv.state.bind_qauth_key(&t, &key, &bind_sig(&key, &payer)).unwrap();
+        assert_eq!(
+            srv.state.bind_qauth_key(&t, &other, &bind_sig(&other, &payer)).unwrap_err().0,
+            "409 Conflict"
+        );
+        assert_eq!(status(srv.state.charge_tab(&t, 2, fee, None)), "401 Unauthorized");
+        assert_eq!(status(srv.state.charge_tab(&t, 2, fee, Some(&other))), "401 Unauthorized");
+        srv.state.charge_tab(&t, 2, fee, Some(&key)).unwrap().unwrap();
+    }
+
+    /// Fable #4 (persistence): a crash loses neither an escrow's registration nor its bill. The
+    /// restarted worker serves the escrow without a chain read, refuses the answered `seq` again,
+    /// and keeps the fee already billed; a refunded charge leaves no trace in the bill.
+    #[test]
+    fn restarted_worker_restores_escrow_bill_from_its_tab_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker_kp = Keypair::new();
+        let start = || {
+            (0..200)
+                .find_map(|_| {
+                    WorkerHttpServer::start(
+                        "127.0.0.1:0",
+                        WorkerServerConfig {
+                            program_id: Address::new_from_array([0x0D; 32]),
+                            model_id: 7,
+                            worker_keypair: worker_kp.insecure_clone(),
+                            weights: tiny_worker_weights(),
+                            extra_matrices: Vec::new(),
+                            security: SecurityTier::Everyday80,
+                            stream_params_override: Some(StreamParams::insecure_test(16)),
+                            cluster_genesis: [0u8; 32],
+                            crs_epoch: 0,
+                            fee_per_prompt: 1_000,
+                            rpc_url: None,
+                            defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
+                            ed448_signer: Some(WorkerEd448PersistentConfig {
+                                signing_key: Ed448SigningKey::from_seed([0x5A; 57]),
+                                epoch: 1,
+                                pq_root: [0xAB; 32],
+                                journal_path: dir.path().join("worker.log"),
+                                max_entries: 64,
+                            }),
+                        },
+                    )
+                    .map_err(|_| std::thread::sleep(Duration::from_millis(50)))
+                    .ok()
+                })
+                .expect("worker starts on its journals")
+        };
+        let tab = Address::new_unique();
+        let t = tab.to_bytes();
+        let fee = 1_000;
+        {
+            let srv = start();
+            srv.register_tab_escrow(tab, &open_escrow_bytes(&worker_kp.pubkey(), &tab, 7, 5_000))
+                .unwrap();
+            let mut refunded = srv.state.charge_tab(&t, 9, fee, None).unwrap().unwrap();
+            refunded.persist().unwrap();
+            drop(refunded);
+            let mut kept = srv.state.charge_tab(&t, 5, fee, None).unwrap().unwrap();
+            kept.persist().unwrap();
+            kept.keep();
+        }
+        let srv = start();
+        let map = srv.state.tab_verifiers.lock().unwrap();
+        let (_, acct) = map.iter().next().expect("escrow re-registered from the journal");
+        assert_eq!((acct.address, acct.last_seq, acct.answered_fee), (tab, 5, fee));
+        drop(map);
+        let replay = srv.state.charge_tab(&t, 5, fee, None).err().unwrap();
+        assert_eq!(replay.0, "409 Conflict");
+    }
+
+    #[test]
+    fn tab_claim_endpoint_is_operator_only() {
+        let (srv, worker_kp) = economics_test_server(7);
+        let tab = Address::new_unique();
+        srv.register_tab_escrow(tab, &open_escrow_bytes(&worker_kp.pubkey(), &tab, 7, 5_000))
+            .unwrap();
+        let client = HttpWorkerClient::new(srv.base_url());
+        let claim = |token: Option<&str>| {
+            client
+                .claim_tab(&TabClaimRequest {
+                    tab_hex: hex_encode(tab.as_array()),
+                    admin_token: token.map(str::to_owned),
+                })
+                .unwrap_err()
+                .to_string()
+        };
+        // No operator token configured: every on-demand claim is refused before any chain work.
+        let e = claim(None);
+        assert!(e.contains("403") && e.contains("disabled"), "{e}");
+        assert!(srv.set_admin_token(Some("too-short")).is_err());
+        let token = "operator-token-0123456789abcdef-xyz";
+        srv.set_admin_token(Some(token)).unwrap();
+        let e = claim(None);
+        assert!(e.contains("403") && e.contains("missing admin_token"), "{e}");
+        let e = claim(Some("operator-token-0123456789abcdef-XYZ"));
+        assert!(e.contains("403") && e.contains("mismatch"), "{e}");
+        // The operator's token passes authorization and reaches the chain step.
+        let e = claim(Some(token));
+        assert!(e.contains("400") && e.contains("no Solana RPC"), "{e}");
+    }
+
+    #[test]
+    fn claim_sweeper_defers_dust_and_claims_threshold_or_near_expiry() {
+        let policy = TabSweepPolicy { min_claim_payout: 250_000, expiry_margin_slots: 1_500 };
+        let backlog = |unclaimed_payout: u64, last_claim_slot: Option<u64>| TabBacklog {
+            tab_hex: String::new(),
+            address: String::new(),
+            claimed_tick: 0,
+            highest_tick: 0,
+            unit_price: 1,
+            unclaimed_payout,
+            last_claim_slot,
+        };
+        assert_eq!(sweep_due(&backlog(0, Some(10)), Some(10), &policy), SweepDecision::Nothing);
+        // Dust far from expiry waits: one claim checkpoint costs a 5,000-lamport signature.
+        assert_eq!(sweep_due(&backlog(4_999, Some(100_000)), Some(10), &policy), SweepDecision::Defer);
+        assert_eq!(sweep_due(&backlog(4_999, None), Some(10), &policy), SweepDecision::Defer);
+        assert_eq!(sweep_due(&backlog(4_999, Some(100_000)), None, &policy), SweepDecision::Defer);
+        assert_eq!(sweep_due(&backlog(250_000, None), None, &policy), SweepDecision::Claim);
+        // Within the margin of the last claim slot, any backlog is claimed before a refund.
+        assert_eq!(sweep_due(&backlog(1, Some(11_500)), Some(10_000), &policy), SweepDecision::Claim);
+        assert_eq!(sweep_due(&backlog(1, Some(11_501)), Some(10_000), &policy), SweepDecision::Defer);
     }
 }

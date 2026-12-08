@@ -13,6 +13,7 @@
 //!    supplied).
 
 use dreggference_sdk::ed448_slash::node_id_pda;
+use dreggference_sdk::preflight::verify_operator_active_bond;
 use dreggference_sdk::{config_pda, loader_program_address, operator_bond_pda};
 use dreggference_wire::ed448_slash::{OperatorNodeIdentity, NODE_ID_DISC};
 use dreggference_wire::protocol::{disc, OperatorBond, ProtocolConfig};
@@ -389,18 +390,12 @@ pub fn run_preflight<C: ChainClient>(
                                 "OperatorBond ({bond_pda}): owner/bump mismatch for {operator}"
                             ));
                         }
-                        if b.active != 1 {
+                        if let Err(refusal) = verify_operator_active_bond(&b, min_bond, slot) {
                             report.failures.push(format!(
-                                "OperatorBond ({bond_pda}): operator {operator} is NOT active (active={})",
-                                b.active
+                                "OperatorBond ({bond_pda}): operator {operator} does not back a query with its active stake (min_operator_bond {min_bond}): {refusal:?}"
                             ));
                         }
-                        if b.bonded_amount < min_bond {
-                            report.failures.push(format!(
-                                "OperatorBond ({bond_pda}): bonded_amount {} < min_operator_bond {min_bond}",
-                                b.bonded_amount
-                            ));
-                        }
+                        // A pending unbond already bars new escrows on chain, whatever is left.
                         if b.unbonding_amount > 0 {
                             report.failures.push(format!(
                                 "OperatorBond ({bond_pda}): operator {operator} has unbonding_amount={} (cannot open new escrows)",

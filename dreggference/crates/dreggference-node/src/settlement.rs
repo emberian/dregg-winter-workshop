@@ -335,6 +335,9 @@ impl<C: ChainClient> SettlementBackend for SolanaSettlementBackend<C> {
         let mut channel = self
             .channel(vault_id, channel_id)?
             .ok_or(SettlementError::Missing("channel"))?;
+        if release.is_some() && self.signer.pubkey().to_bytes() != channel.payee {
+            return Err(SettlementError::Unexpected("only the channel's payee may settle with its release"));
+        }
         let cfg = self.client.fetch_config(&self.program)?;
         let token = self.token_of(&vault)?;
         // A token vault pays each recipient at its associated token account.
@@ -347,6 +350,7 @@ impl<C: ChainClient> SettlementBackend for SolanaSettlementBackend<C> {
             payee: pays(&channel.payee),
             treasury: pays(&cfg.builder_treasury),
             split: (channel.split_bps != 0).then(|| pays(&channel.split_recipient)),
+            payee_authority: Address::new_from_array(channel.payee),
         };
         // The program runs this same transition; running it here first gives the outcome and
         // keeps a voucher the program would refuse from costing a transaction.

@@ -12,7 +12,9 @@ pub mod chain;
 pub mod channel;
 pub mod cli_total;
 mod connections;
+pub mod court_watcher;
 mod defense_journal;
+mod tab_journal;
 pub mod dsketch;
 pub mod dpw_packed_gpu;
 pub mod fast_lm_head;
@@ -25,9 +27,12 @@ pub mod operator_keys;
 pub mod passkey;
 pub mod preflight;
 pub mod receipt_pq;
+pub mod row_bucket;
 pub mod settlement;
+pub mod slot_clock;
 pub mod stream_dispute;
 pub mod stream_failover;
+pub mod worker_discovery;
 pub mod worker_ed448;
 
 pub use operator_keys::{

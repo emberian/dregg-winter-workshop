@@ -54,6 +54,9 @@ use sha2::{Digest as Sha2Digest, Sha256};
 
 use crate::binwire::PayTabTickBinResp;
 use crate::channel::PqTabPayer;
+use crate::row_bucket::{pad_rows_repeat_last, pad_speculative_rows_to_bucket, RowBucket};
+use crate::slot_clock::SlotClock;
+use crate::stream_failover::SLOT_WINDOW_PROBE_SKEW;
 use crate::bonsai_engine::{
     public_balanced_radix_plan_i16, split_balanced_radix_i16, BonsaiProjStats,
     BonsaiProjectionBackend, BonsaiPtq1Weight, BonsaiWeightQuant,
@@ -403,6 +406,14 @@ pub struct DpwPackedGpuConfig {
     /// Send each projection's packed queries as one `DPW_MSG_QUERY_PACKED_MULTI` barrier that also
     /// carries the ticks for the previous barrier (one round trip instead of query + tick).
     pub barrier_multi: bool,
+    /// Pad every projection's row count to this bucket before encryption, so the worker does not
+    /// learn how many speculative drafts a round accepted.
+    pub row_bucket: RowBucket,
+    /// Live slot for `QAUTH.min_slot` and receipt freshness; `None` uses `qauth.current_slot`.
+    pub slot_clock: Option<SlotClock>,
+    /// Synthetic tests only: let [`DpwPackedGpuClient::attach_tab_payer`] pay a worker without
+    /// `QAUTH` or an operator `ML-DSA-44` pin, i.e. for answers that carry no disputable receipt.
+    pub allow_unbacked_dev_payment: bool,
 }
 
 impl Default for DpwPackedGpuConfig {
@@ -419,6 +430,9 @@ impl Default for DpwPackedGpuConfig {
             expected_mldsa44_pk_hash: None,
             compact_receipts: true,
             barrier_multi: true,
+            row_bucket: RowBucket::default(),
+            slot_clock: None,
+            allow_unbacked_dev_payment: false,
         }
     }
 }
@@ -1164,6 +1178,27 @@ impl DpwPackedGpuClient {
         self.tab_payer.as_ref()
     }
 
+    /// The `QAUTH` sequence number the next query signs.
+    pub fn next_qauth_seq(&self) -> u64 {
+        self.next_qauth_seq
+    }
+
+    /// Continue the channel's `QAUTH` sequence from a persisted value; never moves backward.
+    pub fn resume_qauth_seq(&mut self, seq: u64) {
+        self.next_qauth_seq = self.next_qauth_seq.max(seq);
+    }
+
+    /// The slot to sign `QAUTH.min_slot` at and to judge receipt freshness by.
+    fn live_slot(&self, configured: u64) -> u64 {
+        match &self.cfg.slot_clock {
+            Some(c) => {
+                c.observe(configured);
+                c.now()
+            }
+            None => configured,
+        }
+    }
+
     fn ensure_connected(&self) -> Result<(), InferenceError> {
         if self.broken {
             return Err(client_err(
@@ -1245,11 +1280,30 @@ impl DpwPackedGpuClient {
     /// the session released that the worker does not hold, and from then on pay each packed
     /// query after its pre-decrypt [`PackedDirectStreamSketch`] check. Refuses a worker that
     /// claims more ticks than the session released.
+    ///
+    /// Paying requires recourse: unless `allow_unbacked_dev_payment` (synthetic tests), the
+    /// client must sign `QAUTH` and pin the operator's on-chain `ML-DSA-44` key, so every paid
+    /// answer carries a worker stream receipt the court can slash.
     pub fn attach_tab_payer(
         &mut self,
         mut payer: DpwPackedTabPayer,
         max_step_ticks: u32,
     ) -> Result<DpwTabAttachAck, InferenceError> {
+        if !self.cfg.allow_unbacked_dev_payment {
+            if self.cfg.qauth.is_none() {
+                return Err(client_err(
+                    "refusing to pay a worker without recourse: a tab needs QAUTH (--dispute-keypair) so every paid answer carries a disputable ML-DSA-44 stream receipt",
+                ));
+            }
+            if self.cfg.expected_mldsa44_pk_hash.is_none() {
+                return Err(client_err(
+                    "refusing to pay a worker without recourse: a tab needs the operator's on-chain ML-DSA-44 pin (--worker-operator or --mldsa44-pin)",
+                ));
+            }
+        }
+        // Continue this escrow channel's QAUTH sequence: never reuse a (channel, seq) signed
+        // on an earlier connection or by an earlier process.
+        self.next_qauth_seq = self.next_qauth_seq.max(payer.session.qauth_next_seq());
         let reg = payer.verifier_registration(max_step_ticks);
         let (max_step_ticks, worker_tick, claim_required) = self.register_tab_verifier_claim(&reg)?;
         let catch_up = payer.session.released_frames_after(worker_tick).map_err(|e| {
@@ -1682,9 +1736,21 @@ impl DpwPackedGpuClient {
             .map_err(|_| client_err("PackedStreamBatchQuery exceeds u32 frame limit"))?;
 
         // Optional inline 291 B Ed448 WorkerQueryAuth.
-        let qauth = if let Some(ref qa_cfg) = self.cfg.qauth {
-            let seq = self.next_qauth_seq;
+        let qauth = if self.cfg.qauth.is_some() {
+            // With a tab attached the seq comes from (and is persisted by) its session file.
+            let seq = match self.tab_payer.as_mut() {
+                Some(payer) => {
+                    let reserved = payer
+                        .session
+                        .reserve_qauth_seqs(1)
+                        .map_err(|e| client_err(format!("QAUTH seq reservation failed: {e}")))?;
+                    reserved.max(self.next_qauth_seq)
+                }
+                None => self.next_qauth_seq,
+            };
             self.next_qauth_seq = seq.saturating_add(1);
+            let min_slot = self.live_slot(self.cfg.qauth.as_ref().expect("checked").current_slot);
+            let qa_cfg = self.cfg.qauth.as_ref().expect("checked");
             let q_root = req
                 .query
                 .dispute58_query_root()
@@ -1701,7 +1767,7 @@ impl DpwPackedGpuClient {
                 seq,
                 q_root,
                 ksk_root,
-                qa_cfg.current_slot,
+                min_slot,
                 qa_cfg.fee_per_query,
                 &qa_cfg.client_ed448_sk,
             ))
@@ -1839,7 +1905,14 @@ impl DpwPackedGpuClient {
             || worker_receipt.query_sha256 != prep.query_sha256
             || worker_receipt.b_star_sha256 != expected_b_star_sha256
             || worker_receipt.seq <= self.last_receipt_seq
+            || worker_receipt.y_col_merkle_root == [0u8; 32]
+            || worker_receipt.y_col_merkle_root == resp.y_root
         {
+            return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
+        }
+        // Paying needs recourse: the stream receipt is what binds `resp.y_root` (and so the
+        // column-dispute commitment) under the worker's Ed448 and ML-DSA-44 keys.
+        if self.tab_payer.is_some() && !self.cfg.allow_unbacked_dev_payment && stream_receipt.is_none() {
             return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
         }
 
@@ -1851,22 +1924,33 @@ impl DpwPackedGpuClient {
             let Some(b_batch_root) = resp.dispute58_b_star_root() else {
                 return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
             };
+            let (model_id, configured_slot, max_skew) = (qa_cfg.model_id, qa_cfg.current_slot, qa_cfg.max_slot_skew);
             if sr.worker.0 != self.worker_info.worker_pubkey
                 || sr.mldsa44_pk_hash() != self.worker_info.mldsa44_pk_hash
-                || sr.model_id != qa_cfg.model_id
+                || sr.model_id != model_id
                 || sr.matrix_idx != req.plp.base.layer as u32
                 || sr.m_rows != send_rows as u32
                 || sr.y_root != resp.y_root
-                || sr
-                    .verify_against_client_auth(
-                        qauth,
-                        &b_batch_root,
-                        qa_cfg.current_slot,
-                        qa_cfg.max_slot_skew,
-                    )
-                    .is_err()
             {
                 return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
+            }
+            let observed = self.live_slot(configured_slot);
+            if sr.verify_against_client_auth(qauth, &b_batch_root, observed, max_skew).is_err() {
+                if sr
+                    .verify_against_client_auth(qauth, &b_batch_root, observed, SLOT_WINDOW_PROBE_SKEW)
+                    .is_err()
+                {
+                    return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
+                }
+                // Only the slot window failed: our slot may be stale. Refresh and check again;
+                // a receipt still outside is a clock disagreement, not tamper, and nothing is paid.
+                let refreshed = self.cfg.slot_clock.as_ref().map_or(observed, |c| c.refresh().max(observed));
+                if sr.verify_against_client_auth(qauth, &b_batch_root, refreshed, max_skew).is_err() {
+                    return Err(client_err(format!(
+                        "SlotSkew: receipt issued_slot {} outside {max_skew} of client slot {refreshed}",
+                        sr.issued_slot
+                    )));
+                }
             }
         } else if stream_receipt.is_some() {
             return Err(record_pre_decrypt_reject(self, 0, StreamReject::Shape));
@@ -2230,6 +2314,7 @@ impl DpwPackedGpuClient {
         if rows == 0 {
             return Ok(None);
         }
+        let rows = pad_speculative_rows_to_bucket(rows, self.cfg.row_bucket, usize::MAX);
         let packed_rows = self.cfg.packed_rows;
         let need = rows.min(packed_rows);
 
@@ -2275,7 +2360,26 @@ impl DpwPackedGpuClient {
     /// BEFORE releasing any tick, refreshes burned sketches on rejection, and dequantizes with
     /// per-token & per-column scales. With `barrier_multi` the projection's queries (every limb and
     /// row chunk) go out as `DPW_MSG_QUERY_PACKED_MULTI` barriers of up to 8.
+    ///
+    /// The row count is padded to `cfg.row_bucket` (repeating the last row) before encryption and
+    /// the padding rows' outputs are dropped.
     pub fn project_rotated_packed(
+        &mut self,
+        weight: &BonsaiPtq1Weight,
+        x_rot: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let padded = pad_speculative_rows_to_bucket(rows, self.cfg.row_bucket, usize::MAX);
+        if padded == rows || x_rot.len() != rows * weight.k {
+            return self.project_rotated_packed_exact(weight, x_rot, rows);
+        }
+        let x_pad = pad_rows_repeat_last(x_rot, rows, weight.k, padded);
+        let mut out = self.project_rotated_packed_exact(weight, &x_pad, padded)?;
+        out.truncate(rows * weight.n);
+        Ok(out)
+    }
+
+    fn project_rotated_packed_exact(
         &mut self,
         weight: &BonsaiPtq1Weight,
         x_rot: &[f32],
@@ -3120,6 +3224,8 @@ mod tests {
                 expected_manifest_root: None,
                 qauth: None,
                 prestage_next_session: false,
+                // The mock worker sends no stream receipt: this test covers tick accounting only.
+                allow_unbacked_dev_payment: true,
                 ..DpwPackedGpuConfig::default()
             };
             let mut client =
@@ -3499,6 +3605,8 @@ mod tests {
                 params,
                 crs_seed: crs,
                 packed_rows,
+                // The mock worker sends no stream receipt: this test covers tick accounting only.
+                allow_unbacked_dev_payment: true,
                 ..DpwPackedGpuConfig::default()
             };
             let mut _relay_handles = None;

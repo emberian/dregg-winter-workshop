@@ -8,8 +8,10 @@ description = "Shared audited 3-party active-malicious MPC core over F_p61 and Z
 
 [dependencies]
 dark-nonlin = { path = "../dark-nonlin" }
-# Cross-host custodian mesh (`net::tcp`): ChaCha20-Poly1305 frames, X25519 ephemerals, hybrid Ed25519 + ML-DSA-44
-# identities.
+dsig-realcrypto = { workspace = true }
+dsig-vulkan = { workspace = true, optional = true }
+# Cross-host custodian mesh (`net::tcp`): ChaCha20-Poly1305 frames, hybrid ML-KEM-768 + X25519
+# confidentiality, and hybrid Ed25519 + ML-DSA-44 identities.
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 curve25519-dalek = { version = "4.1", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
@@ -18,6 +20,7 @@ zeroize = "1"
 
 [features]
 default = []
+vulkan = ["dep:dsig-vulkan"]
 fault-injection = []
 # Measurement-only stubs for dealer-free Amdahl gate studies (env BONSAI3P_STUBS).
 # Insecure; never enabled by default.

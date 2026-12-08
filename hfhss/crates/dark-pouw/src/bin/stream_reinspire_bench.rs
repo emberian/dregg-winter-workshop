@@ -106,7 +106,7 @@ fn run(profile: StreamReinsPireProfile, w: &IntWeight, rows_list: &[usize]) -> R
         let verify_decrypt_ms = ms(t);
         let xi: Vec<i64> = x.iter().map(|&v| v as i64).collect();
         let want: Vec<i64> = exact_int_gemm(&xi, &w.w, rows, w.k, w.n).into_iter().map(|v| v as i64).collect();
-        let noise = session.measured_noise_max(&lp, &resp, mask_pub, &want);
+        let noise = session.unsafe_unverified_bench_noise_max(&lp, &resp, mask_pub, &want);
         let phases = server.block_phase_ms(w, 0, session.upload());
         if got != want {
             return Err(format!("{}: decryption differs from the integer product at rows={rows}", profile.name()));
