@@ -22,6 +22,10 @@ use crate::pcs::{
 };
 use crate::transcript::KeccakTranscript;
 use crate::wire::*;
+use crate::slbc::{
+    BlockRef, CLUSTER_SPAN, DP_CAP, MAX_BLOCK_REFS, MAX_ODD_STRIDE, SlbcVk, affine_cluster_sum,
+    eq_at_index_in_range, eq_prefix_sum, eval_index_bit_sum,
+};
 use crate::wprg::{LeanShiftOp, MAX_ROW_VARS, VkView, WEIGHT_BUCKETS, bucket_amount};
 
 pub const PROOF_MAGIC: &[u8; 4] = b"SLAB";
@@ -56,6 +60,14 @@ pub const STEP_OUTER_EQ: u8 = 14;
 pub const STEP_OUTER_CONST: u8 = 15;
 pub const STEP_INNER_EQ: u8 = 16;
 pub const STEP_WEIGHT_FOLD: u8 = 17;
+/// Steps taken only by an `SLBC` circuit with lowered blocks: each block's constant sum after the
+/// flat one, and each block's weight after the flat weights, in closed form over `count`.
+pub const STEP_SLIR_CONST: u8 = 18;
+pub const STEP_SLIR_WEIGHTS: u8 = 19;
+/// Template rows one `STEP_SLIR_CONST` / `STEP_SLIR_WEIGHTS` sub-step scans.
+pub const SLIR_TPL_ROWS_PER_STEP: usize = 64;
+/// Unstrided refs one `STEP_SLIR_WEIGHTS` sub-step evaluates.
+pub const SLIR_FLAT_REFS_PER_STEP: usize = 32;
 
 /// Default row chunk processed per `STEP_WPRG_WEIGHTS` step when `OP_VERIFY_CRANK` omits one.
 /// Per-row cost is roughly `4.5K CU`, so circuits with more than `~250` rows (the `440`-row `K = 4`
@@ -212,12 +224,18 @@ const ST_R_GKR_B: usize = 2128; // 3 * 24 = 72 B -> 2200
 const ST_SHOUT_VREAD: usize = 2200;
 const ST_SHOUT_ADDR: usize = 2224;
 const ST_SHOUT_EK: usize = 2248;
-const ST_CONST_ACC: usize = 2272; // -> 2296 <= 2432
+const ST_CONST_ACC: usize = 2272; // -> 2296
+/// `SLBC` block cursor: running block sum, block index, sub-phase and an `Index`-ref flag.
+const ST_SLIR_ACC: usize = 2296; // -> 2320
+const ST_SLIR_BLK: usize = 2320;
+const ST_SLIR_PHASE: usize = 2324;
+const ST_SLIR_FLAG: usize = 2328; // -> 2332 <= 2432
 
 const _: () = {
     assert!(ST_R_B == ST_R_I + MAX_ROW_VARS * EXT3_BYTES);
     assert!(ST_TAU_J_PUB == ST_RHO_W + MAX_WORD_VARS_TOTAL * EXT3_BYTES);
-    assert!(ST_CONST_ACC + EXT3_BYTES <= STAGE_STATE_BYTES);
+    assert!(ST_CONST_ACC + EXT3_BYTES <= ST_SLIR_ACC);
+    assert!(ST_SLIR_FLAG + 4 <= STAGE_STATE_BYTES);
 };
 
 /// Fixed offsets inside `StageBuffer[STAGE_SCRATCH_OFF..STAGE_PAYLOAD_OFF]` (`28,672 B`).
@@ -242,6 +260,17 @@ fn tbl_eq_rho_w(vk: &VkView<'_>) -> usize {
 fn tbl_buckets(vk: &VkView<'_>) -> usize {
     (vk.wprg.row_table_entries() + vk.wprg.word_table_entries()) * EXT3_BYTES
 }
+
+/// `STEP_SLIR_WEIGHTS` workspace in the row-table slot (free once the flat weights are done):
+/// per-ref coefficients, then the four carry-automaton arrays.
+const WS_REF_COEFF: usize = TBL_EQ_R_I;
+const WS_DP: usize = WS_REF_COEFF + MAX_BLOCK_REFS * EXT3_BYTES;
+
+const _: () = {
+    // The row table always has at least `2^9` entries.
+    assert!(WS_DP + 4 * DP_CAP * EXT3_BYTES <= 512 * EXT3_BYTES);
+    assert!(CLUSTER_SPAN < DP_CAP);
+};
 
 /// Layout B (`STEP_RING_SWITCH` .. `STEP_FINAL_CHECK`), fixed scratch only:
 const SCR_ACTIVE_IDX: usize = 0; // 200 * 4 = 800 B
@@ -357,7 +386,7 @@ pub fn validate_proof_prefix<H: Keccak256Oracle>(
     }
     let wv_s = proof[6] as usize;
     let rv_s = proof[7] as usize;
-    if wv_s != vk.wprg.word_vars() || rv_s != vk.wprg.row_vars() {
+    if wv_s != vk.wprg.word_vars() || rv_s != vk.row_vars() {
         return Err(ERR_PROOF_FORMAT);
     }
     let (log_b, pub_blocks) = parse_batched_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
@@ -372,7 +401,71 @@ pub fn validate_proof_prefix<H: Keccak256Oracle>(
     if computed_root != *expected_statements_root {
         return Err(ERR_PUBLIC_IO_MISMATCH);
     }
+    if let Some(s) = &vk.slbc {
+        check_pinned_pub_words(s, log_b, pub_blocks)?;
+    }
     Ok(())
+}
+
+/// Every statement of an `SLBC` proof names exactly the circuit's `pubIoWords`, in order
+/// (block lengths were already checked by [`compute_statements_root`]).
+fn check_pinned_pub_words(s: &SlbcVk<'_>, log_b: usize, pub_blocks: &[u8]) -> Result<(), u32> {
+    let mut pos = 0usize;
+    for _ in 0..(1usize << log_b) {
+        let num_pub = rd_u16(pub_blocks, pos) as usize;
+        if num_pub != s.hdr.n_pub {
+            return Err(ERR_PUBLIC_IO_MISMATCH);
+        }
+        for p in 0..num_pub {
+            if rd_u16(pub_blocks, pos + 2 + 10 * p) as usize != s.hdr.pub_word(s.slbc, p) {
+                return Err(ERR_PUBLIC_IO_MISMATCH);
+            }
+        }
+        pos += 2 + 10 * num_pub;
+    }
+    Ok(())
+}
+
+/// Single-instance outer row point `r_i` (`n <= MAX_ROW_VARS` entries) from the crank state.
+#[inline(always)]
+fn load_r_i(state_buf: &[u8], n: usize) -> [Ext3; MAX_ROW_VARS] {
+    let mut r = [Ext3::ZERO; MAX_ROW_VARS];
+    for (k, slot) in r.iter_mut().enumerate().take(n) {
+        *slot = rd_ext3(state_buf, ST_R_I + k * EXT3_BYTES);
+    }
+    r
+}
+
+/// `eq(r_i, flat_base + .)` factor of the flat region: its table spans `r_i[..flat_vars]`.
+#[inline(never)]
+fn flat_scale(vk: &VkView<'_>, r_i: &[Ext3]) -> Ext3 {
+    match &vk.slbc {
+        None => Ext3::ONE,
+        Some(s) => eq_at_index(&r_i[s.flat_vars..], s.flat_base >> s.flat_vars),
+    }
+}
+
+/// Step after the flat constant sum (and after the last block constant).
+fn step_after_consts(vk: &VkView<'_>) -> u8 {
+    if vk.shout.enabled() { STEP_SHOUT_T } else { STEP_PUB_AND_INNER }
+}
+
+/// Step after the flat weights.
+fn step_after_flat_weights(vk: &VkView<'_>) -> u8 {
+    if vk.n_blocks() > 0 { STEP_SLIR_WEIGHTS } else { STEP_INNER_FINAL }
+}
+
+/// Move the block cursor to block `next`, or to `done_step` after the last block.
+fn slir_advance(header: &mut [u8], state_buf: &mut [u8], next: usize, n_blocks: usize, done_step: u8) {
+    wr_u32(header, STAGE_ROW_CURSOR, 0);
+    wr_u32(state_buf, ST_SLIR_PHASE, 0);
+    wr_u32(state_buf, ST_SLIR_FLAG, 0);
+    if next >= n_blocks {
+        wr_u32(state_buf, ST_SLIR_BLK, 0);
+        header[STAGE_CRANK_STEP] = done_step;
+    } else {
+        wr_u32(state_buf, ST_SLIR_BLK, next as u32);
+    }
 }
 
 /// Fill `eq(r, .)` directly into `scratch[base_off .. base_off + (1 << r.len()) * 24]`
@@ -776,6 +869,14 @@ pub fn verify_crank_step<H: Keccak256Oracle>(
             crank_weight_fold(vk, stage, proof_len)?;
             Ok(false)
         }
+        STEP_SLIR_CONST if vk.n_blocks() > 0 => {
+            crank_slir_const(vk, stage, proof_len)?;
+            Ok(false)
+        }
+        STEP_SLIR_WEIGHTS if vk.n_blocks() > 0 => {
+            crank_slir_weights(vk, stage, proof_len)?;
+            Ok(false)
+        }
         STEP_INNER_FINAL => {
             crank_inner_final(vk, stage, proof_len)?;
             Ok(false)
@@ -928,7 +1029,7 @@ fn crank_outer<H: Keccak256Oracle>(
     validate_proof_prefix(h, vk, tier, batch_count, &statements_root, proof)?;
 
     let wv_s = vk.wprg.word_vars();
-    let rv_s = vk.wprg.row_vars();
+    let rv_s = vk.row_vars();
     let wv_total = wv_s + log_b;
     let params = BaseFoldParams::everyday80(wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let root0: Digest = proof[12..44].try_into().unwrap();
@@ -977,7 +1078,7 @@ fn crank_outer<H: Keccak256Oracle>(
         return Err(ERR_OUTER_SUMCHECK);
     }
     let scale_data = Ext3::ONE ^ r_rb;
-    let i_dot = prefix_eq_dot(&tau_i[..rv_s], r_i, vk.wprg.num_and_rows);
+    let i_dot = prefix_eq_dot(&tau_i[..rv_s], r_i, vk.row_span());
     let b_dot = eq_eval(&tau_b[..log_b], r_b);
     let e_eval = scale_data * eq_eval(&tau_j, &r_j) * i_dot * b_dot;
     if outer_claim != e_eval * ((va * vb) ^ vc) {
@@ -995,10 +1096,11 @@ fn crank_outer<H: Keccak256Oracle>(
         wr_ext3(state_buf, ST_CONST_ACC, Ext3::ZERO);
         word_claim
     } else {
-        fill_eq_in_scratch(tbl, TBL_EQ_R_I, r_i);
+        let (_, fv) = vk.flat_region();
+        fill_eq_in_scratch(tbl, TBL_EQ_R_I, &r_i[..fv]);
         let (const_sum, _) =
             const_sum_rows(vk, small, tbl, 0, vk.wprg.num_and_rows, gamma_word, usize::MAX);
-        word_claim ^ (scale_data * const_sum)
+        word_claim ^ (scale_data * flat_scale(vk, r_i) * const_sum)
     };
 
     state_buf[ST_TRANSCRIPT..ST_TRANSCRIPT + 36].copy_from_slice(&t.to_bytes());
@@ -1018,12 +1120,15 @@ fn crank_outer<H: Keccak256Oracle>(
     }
     wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
     wr_u32(header, STAGE_ROW_CURSOR, 0);
+    wr_u32(state_buf, ST_SLIR_BLK, 0);
+    wr_u32(state_buf, ST_SLIR_PHASE, 0);
+    wr_u32(state_buf, ST_SLIR_FLAG, 0);
     header[STAGE_CRANK_STEP] = if tailed {
         STEP_OUTER_EQ
-    } else if vk.shout.enabled() {
-        STEP_SHOUT_T
+    } else if vk.n_blocks() > 0 {
+        STEP_SLIR_CONST
     } else {
-        STEP_PUB_AND_INNER
+        step_after_consts(vk)
     };
     Ok(())
 }
@@ -1031,16 +1136,13 @@ fn crank_outer<H: Keccak256Oracle>(
 /// `STEP_OUTER_EQ`: build `eq(r_i, .)` in the scratch tail, [`EQ_FILL_CHUNK`] entries per step.
 #[inline(never)]
 fn crank_outer_eq(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
-    let rv_s = vk.wprg.row_vars();
+    let (_, fv) = vk.flat_region();
     let cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage(stage, proof_len);
     let (_small, tbl) = split_tables(vk, scratch, tail)?;
-    let mut r_i = [Ext3::ZERO; MAX_ROW_VARS];
-    for k in 0..rv_s {
-        r_i[k] = rd_ext3(state_buf, ST_R_I + k * EXT3_BYTES);
-    }
-    let cursor = fill_eq_resumable(tbl, TBL_EQ_R_I, &r_i[..rv_s], cursor, EQ_FILL_CHUNK);
-    if cursor + 1 >= (1usize << rv_s) {
+    let r_i = load_r_i(state_buf, fv);
+    let cursor = fill_eq_resumable(tbl, TBL_EQ_R_I, &r_i[..fv], cursor, EQ_FILL_CHUNK);
+    if cursor + 1 >= (1usize << fv) {
         wr_u32(header, STAGE_ROW_CURSOR, 0);
         header[STAGE_CRANK_STEP] = STEP_OUTER_CONST;
     } else {
@@ -1062,11 +1164,13 @@ fn crank_outer_const(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Res
     let acc = rd_ext3(state_buf, ST_CONST_ACC) ^ part;
     if hi >= vk.wprg.num_and_rows {
         let scale_data = rd_ext3(state_buf, ST_SCALE_DATA);
-        let word_target = rd_ext3(state_buf, ST_W_DATA_ACC) ^ (scale_data * acc);
+        let r_i = load_r_i(state_buf, vk.row_vars());
+        let scale = scale_data * flat_scale(vk, &r_i[..vk.row_vars()]);
+        let word_target = rd_ext3(state_buf, ST_W_DATA_ACC) ^ (scale * acc);
         wr_ext3(state_buf, ST_W_DATA_ACC, word_target);
         wr_u32(header, STAGE_ROW_CURSOR, 0);
         header[STAGE_CRANK_STEP] =
-            if vk.shout.enabled() { STEP_SHOUT_T } else { STEP_PUB_AND_INNER };
+            if vk.n_blocks() > 0 { STEP_SLIR_CONST } else { step_after_consts(vk) };
     } else {
         wr_ext3(state_buf, ST_CONST_ACC, acc);
         wr_u32(header, STAGE_ROW_CURSOR, hi as u32);
@@ -1458,9 +1562,11 @@ fn crank_weight_fold(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Res
 
     let mut w_data_acc = rd_ext3(state_buf, ST_W_DATA_ACC) ^ acc;
     if slot >= 512 {
-        w_data_acc = rd_ext3(state_buf, ST_SCALE_DATA) * w_data_acc;
+        let r_i = load_r_i(state_buf, vk.row_vars());
+        let scale = rd_ext3(state_buf, ST_SCALE_DATA) * flat_scale(vk, &r_i[..vk.row_vars()]);
+        w_data_acc = scale * w_data_acc;
         wr_u32(header, STAGE_ROW_CURSOR, 0);
-        header[STAGE_CRANK_STEP] = STEP_INNER_FINAL;
+        header[STAGE_CRANK_STEP] = step_after_flat_weights(vk);
     } else {
         wr_u32(header, STAGE_ROW_CURSOR, slot as u32);
     }
@@ -1574,13 +1680,244 @@ fn crank_wprg_weights(
         chunk_acc ^= sc * cache.get(op, &r_j, &rho_j, small);
     }
 
+    let scale = if vk.slbc.is_some() {
+        let r_i = load_r_i(state_buf, vk.row_vars());
+        scale_data * flat_scale(vk, &r_i[..vk.row_vars()])
+    } else {
+        scale_data
+    };
     let mut w_data_acc = rd_ext3(state_buf, ST_W_DATA_ACC);
-    w_data_acc ^= scale_data * chunk_acc;
+    w_data_acc ^= scale * chunk_acc;
     wr_ext3(state_buf, ST_W_DATA_ACC, w_data_acc);
     wr_u32(header, STAGE_ROW_CURSOR, row_end as u32);
     if row_end >= vk.wprg.num_and_rows {
-        header[STAGE_CRANK_STEP] = STEP_INNER_FINAL;
+        wr_u32(header, STAGE_ROW_CURSOR, 0);
+        header[STAGE_CRANK_STEP] = step_after_flat_weights(vk);
     }
+    Ok(())
+}
+
+/// `STEP_SLIR_CONST`: add block `ST_SLIR_BLK`'s constant sum
+/// `sum_{r < count, t} eq(r_i, row_base | r << tpl_vars | t) * (c_A + gamma c_B + gamma^2 c_C)(r, t)`
+/// to the word target. Sub-phase `0` scans [`SLIR_TPL_ROWS_PER_STEP`] template rows per step,
+/// summing the static constants and folding every `Index`-ref term into 64 per-bit weights (kept
+/// in the free `SCR_EQ_RHO_J` slot); sub-phase `1` runs the instance-index carry automaton.
+#[inline(never)]
+fn crank_slir_const(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
+    let s = vk.slbc.as_ref().ok_or(ERR_PROOF_FORMAT)?;
+    let rv_s = vk.row_vars();
+    let t_cur = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
+    let (header, state_buf, scratch, _proof, tail) = split_stage(stage, proof_len);
+    let (small, _tbl) = split_tables(vk, scratch, tail)?;
+    let b = rd_u32(state_buf, ST_SLIR_BLK) as usize;
+    let blk = s.block(b).ok_or(ERR_PROOF_FORMAT)?;
+    let r_i = load_r_i(state_buf, rv_s);
+    let (tv, cv) = (blk.tpl_vars, blk.tpl_vars + blk.inst_vars);
+    let r_r = &r_i[tv..cv];
+
+    let block_const = if rd_u32(state_buf, ST_SLIR_PHASE) == 0 {
+        let gamma = rd_ext3(state_buf, ST_GAMMA_WORD);
+        let g2 = gamma * gamma;
+        let (mut stat, mut flag) = if t_cur == 0 {
+            small[SCR_EQ_RHO_J..SCR_EQ_RHO_J + 64 * EXT3_BYTES].fill(0);
+            (Ext3::ZERO, 0u32)
+        } else {
+            (rd_ext3(state_buf, ST_SLIR_ACC), rd_u32(state_buf, ST_SLIR_FLAG))
+        };
+        let end = (t_cur + SLIR_TPL_ROWS_PER_STEP).min(blk.n_rows);
+        for t in t_cur..end {
+            let et = eq_at_index(&r_i[..tv], t);
+            let coeffs = [et, et * gamma, et * g2];
+            let c = blk.row_consts(t);
+            for side in 0..3 {
+                if c[side] != 0 {
+                    stat ^= coeffs[side] * mle_u64_from_scratch(c[side], small, SCR_EQ_R_J);
+                }
+                for term in blk.side_terms(t, side).chunks_exact(6) {
+                    let code = u32::from_le_bytes([term[0], term[1], term[2], term[3]]) as usize;
+                    if blk.reference(code) != BlockRef::Index {
+                        continue;
+                    }
+                    flag = 1;
+                    let op = LeanShiftOp::decode(term[4], term[5]).ok_or(ERR_PROOF_FORMAT)?;
+                    let pre = PreMulExt3::new(coeffs[side]);
+                    for dst in 0..64 {
+                        if let Some(src) = op.src_bit(dst) {
+                            let at = SCR_EQ_RHO_J + src * EXT3_BYTES;
+                            let v = rd_ext3(small, at) ^ pre.mul(rd_ext3(small, SCR_EQ_R_J + dst * EXT3_BYTES));
+                            wr_ext3(small, at, v);
+                        }
+                    }
+                }
+            }
+        }
+        if end < blk.n_rows {
+            wr_ext3(state_buf, ST_SLIR_ACC, stat);
+            wr_u32(state_buf, ST_SLIR_FLAG, flag);
+            wr_u32(header, STAGE_ROW_CURSOR, end as u32);
+            return Ok(());
+        }
+        let static_part = stat * eq_prefix_sum(r_r, blk.count);
+        if flag != 0 {
+            wr_ext3(state_buf, ST_SLIR_ACC, static_part);
+            wr_u32(state_buf, ST_SLIR_PHASE, 1);
+            wr_u32(header, STAGE_ROW_CURSOR, 0);
+            return Ok(());
+        }
+        static_part
+    } else {
+        rd_ext3(state_buf, ST_SLIR_ACC) ^ eval_index_bit_sum(r_r, blk.count, blk.idx_base, small, SCR_EQ_RHO_J)
+    };
+
+    let scale = rd_ext3(state_buf, ST_SCALE_DATA) * eq_at_index(&r_i[cv..rv_s], blk.row_base >> cv);
+    let target = rd_ext3(state_buf, ST_W_DATA_ACC) ^ (scale * block_const);
+    wr_ext3(state_buf, ST_W_DATA_ACC, target);
+    slir_advance(header, state_buf, b + 1, s.n_blocks, step_after_consts(vk));
+    Ok(())
+}
+
+/// `STEP_SLIR_WEIGHTS`: add block `ST_SLIR_BLK`'s data weight
+/// `sum_{r, t, side, term} eq(r_i, row) gamma^side eq(rho_w, word(r)) shift_bilinear(op)` to the
+/// data weight without touching its `count * template` rows. Sub-phase `0` folds the template
+/// onto one coefficient per affine ref ([`SLIR_TPL_ROWS_PER_STEP`] rows per step); sub-phase `1`
+/// sums, per step, either up to [`SLIR_FLAT_REFS_PER_STEP`] unstrided refs or one cluster of refs
+/// sharing a stride whose offsets lie within [`CLUSTER_SPAN`] stride units, by the carry
+/// automaton over the instance bits. A summed ref's coefficient is cleared, so the block is done
+/// when none is left.
+#[inline(never)]
+fn crank_slir_weights(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
+    let s = vk.slbc.as_ref().ok_or(ERR_PROOF_FORMAT)?;
+    let rv_s = vk.row_vars();
+    let wv_s = vk.wprg.word_vars();
+    let t_cur = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
+    let (header, state_buf, scratch, _proof, tail) = split_stage(stage, proof_len);
+    let (small, tbl) = split_tables(vk, scratch, tail)?;
+    let b = rd_u32(state_buf, ST_SLIR_BLK) as usize;
+    let blk = s.block(b).ok_or(ERR_PROOF_FORMAT)?;
+    if blk.n_refs > MAX_BLOCK_REFS {
+        return Err(ERR_PROOF_FORMAT);
+    }
+    let r_i = load_r_i(state_buf, rv_s);
+    let mut rho_w = [Ext3::ZERO; MAX_WORD_VARS_TOTAL];
+    for (k, slot) in rho_w.iter_mut().enumerate().take(wv_s) {
+        *slot = rd_ext3(state_buf, ST_RHO_W + k * EXT3_BYTES);
+    }
+    let rho_w = &rho_w[..wv_s];
+    let (tv, cv) = (blk.tpl_vars, blk.tpl_vars + blk.inst_vars);
+    let r_r = &r_i[tv..cv];
+    let coeff_at = |code: usize| WS_REF_COEFF + code * EXT3_BYTES;
+
+    if rd_u32(state_buf, ST_SLIR_PHASE) == 0 {
+        if t_cur == 0 {
+            tbl[coeff_at(0)..coeff_at(blk.n_refs)].fill(0);
+            wr_ext3(state_buf, ST_SLIR_ACC, Ext3::ZERO);
+        }
+        let gamma = rd_ext3(state_buf, ST_GAMMA_WORD);
+        let g2 = gamma * gamma;
+        let mut r_j = [Ext3::ZERO; 6];
+        let mut rho_j = [Ext3::ZERO; 6];
+        for k in 0..6 {
+            r_j[k] = rd_ext3(state_buf, ST_R_J + k * EXT3_BYTES);
+            rho_j[k] = rd_ext3(state_buf, ST_RHO_J + k * EXT3_BYTES);
+        }
+        let mut cache = SmallShiftCache::new();
+        let end = (t_cur + SLIR_TPL_ROWS_PER_STEP).min(blk.n_rows);
+        for t in t_cur..end {
+            let et = eq_at_index(&r_i[..tv], t);
+            let coeffs = [et, et * gamma, et * g2];
+            for side in 0..3 {
+                for term in blk.side_terms(t, side).chunks_exact(6) {
+                    let code = u32::from_le_bytes([term[0], term[1], term[2], term[3]]) as usize;
+                    if blk.reference(code) == BlockRef::Index {
+                        continue;
+                    }
+                    let op = LeanShiftOp::decode(term[4], term[5]).ok_or(ERR_PROOF_FORMAT)?;
+                    let v = coeffs[side] * cache.get(op, &r_j, &rho_j, small);
+                    wr_ext3(tbl, coeff_at(code), rd_ext3(tbl, coeff_at(code)) ^ v);
+                }
+            }
+        }
+        if end < blk.n_rows {
+            wr_u32(header, STAGE_ROW_CURSOR, end as u32);
+        } else {
+            wr_u32(header, STAGE_ROW_CURSOR, 0);
+            wr_u32(state_buf, ST_SLIR_PHASE, 1);
+        }
+        return Ok(());
+    }
+
+    let count = blk.count;
+    // A one-instance block has every ref at its offset: sum it like an unstrided ref.
+    let unstrided = |stride: u32| stride == 0 || count == 1;
+    let mut lead = None;
+    for code in 0..blk.n_refs {
+        if let BlockRef::Affine { stride, .. } = blk.reference(code)
+            && !rd_ext3(tbl, coeff_at(code)).is_zero()
+        {
+            lead = Some(stride);
+            break;
+        }
+    }
+    let Some(lead_stride) = lead else {
+        let scale = rd_ext3(state_buf, ST_SCALE_DATA) * eq_at_index(&r_i[cv..rv_s], blk.row_base >> cv);
+        let w = rd_ext3(state_buf, ST_W_DATA_ACC) ^ (scale * rd_ext3(state_buf, ST_SLIR_ACC));
+        wr_ext3(state_buf, ST_W_DATA_ACC, w);
+        slir_advance(header, state_buf, b + 1, s.n_blocks, STEP_INNER_FINAL);
+        return Ok(());
+    };
+
+    let part = if unstrided(lead_stride) {
+        let mut g = Ext3::ZERO;
+        let mut taken = 0usize;
+        for code in 0..blk.n_refs {
+            if taken == SLIR_FLAT_REFS_PER_STEP {
+                break;
+            }
+            let BlockRef::Affine { off, stride } = blk.reference(code) else { continue };
+            let c = rd_ext3(tbl, coeff_at(code));
+            if !unstrided(stride) || c.is_zero() {
+                continue;
+            }
+            g ^= c * eq_at_index_in_range(rho_w, off as usize);
+            wr_ext3(tbl, coeff_at(code), Ext3::ZERO);
+            taken += 1;
+        }
+        g * eq_prefix_sum(r_r, count)
+    } else {
+        let tz = lead_stride.trailing_zeros() as usize;
+        let s_odd = (lead_stride >> tz) as usize;
+        if s_odd > MAX_ODD_STRIDE || tz > wv_s {
+            return Err(ERR_PROOF_FORMAT);
+        }
+        let mut base_hi = usize::MAX;
+        for code in 0..blk.n_refs {
+            if let BlockRef::Affine { off, stride } = blk.reference(code)
+                && stride == lead_stride
+                && !rd_ext3(tbl, coeff_at(code)).is_zero()
+            {
+                base_hi = base_hi.min((off as usize) >> tz);
+            }
+        }
+        tbl[WS_DP..WS_DP + (CLUSTER_SPAN + 1) * EXT3_BYTES].fill(0);
+        let mut d_len = 1usize;
+        for code in 0..blk.n_refs {
+            let BlockRef::Affine { off, stride } = blk.reference(code) else { continue };
+            let c = rd_ext3(tbl, coeff_at(code));
+            let d = ((off as usize) >> tz).wrapping_sub(base_hi);
+            if stride != lead_stride || c.is_zero() || d > CLUSTER_SPAN {
+                continue;
+            }
+            let lo_mask = (1usize << tz) - 1;
+            let w = if tz == 0 { c } else { c * eq_at_index(&rho_w[..tz], off as usize & lo_mask) };
+            let at = WS_DP + d * EXT3_BYTES;
+            wr_ext3(tbl, at, rd_ext3(tbl, at) ^ w);
+            wr_ext3(tbl, coeff_at(code), Ext3::ZERO);
+            d_len = d_len.max(d + 1);
+        }
+        affine_cluster_sum(tbl, WS_DP, r_r, count, &rho_w[tz..], base_hi, s_odd, d_len)
+            .ok_or(ERR_PROOF_FORMAT)?
+    };
+    wr_ext3(state_buf, ST_SLIR_ACC, rd_ext3(state_buf, ST_SLIR_ACC) ^ part);
     Ok(())
 }
 
@@ -1591,7 +1928,7 @@ fn crank_inner_final(
     proof_len: usize,
 ) -> Result<(), u32> {
     let wv_s = vk.wprg.word_vars();
-    let rv_s = vk.wprg.row_vars();
+    let rv_s = vk.row_vars();
     let log_b = stage_log_b(stage)?;
     let batch_count = 1usize << log_b;
     let wv_total = wv_s + log_b;

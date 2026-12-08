@@ -8,15 +8,17 @@ use dsig_solana_sbf::keccak::{Digest, HostKeccak256};
 use dsig_solana_sbf::mmr::{hash_stmt_leaf, host::HostMmr};
 use dsig_solana_sbf::pcs::TIER_EVERYDAY80;
 use dsig_solana_sbf::prover::{
-    LeanWprgBuilder, encode_batched_statements, encode_vk_payload, prove_solana_slab,
-    prove_solana_slab_batch, solve_lean_wprg_trace,
+    LeanWprgBuilder, SlbcBlock, SlbcBuilder, SlbcLin, SlbcRead, SlbcTable, encode_batched_statements,
+    encode_vk_payload, prove_slbc_for_sbf, prove_solana_slab, prove_solana_slab_batch,
+    solve_lean_wprg_trace,
 };
+use dsig_solana_sbf::slbc::BlockRef;
 use dsig_solana_sbf::slab::{
     DEFAULT_ROW_CHUNK, PROOF_HEADER_BYTES, STEP_BF_SUMCHECK, STEP_BF_WFINAL, STEP_DONE,
     STEP_FINAL_CHECK, STEP_INNER_EQ, STEP_INNER_FINAL, STEP_INNER_TREES, STEP_OUTER,
     STEP_OUTER_CONST, STEP_OUTER_EQ, STEP_PUB_AND_INNER, STEP_RING_SWITCH, STEP_SHOUT_GKR,
-    STEP_SHOUT_T, STEP_TREE0_LEAVES, STEP_TREE0_MERKLE, STEP_WEIGHT_FOLD, STEP_WPRG_WEIGHTS,
-    compute_statements_root, parse_batched_pub_io, verify_crank_step,
+    STEP_SHOUT_T, STEP_SLIR_CONST, STEP_SLIR_WEIGHTS, STEP_TREE0_LEAVES, STEP_TREE0_MERKLE,
+    STEP_WEIGHT_FOLD, STEP_WPRG_WEIGHTS, compute_statements_root, parse_batched_pub_io, verify_crank_step,
 };
 use dsig_solana_sbf::wire::*;
 use dsig_solana_sbf::wprg::{LeanShiftOp, VkView, WprgView};
@@ -252,7 +254,8 @@ fn host_verify(
 ) -> Result<usize, u32> {
     let vk_view = VkView::parse(vk_payload).unwrap();
     let tail = vk_view.wprg.scratch_tail_bytes();
-    let step_cap = if tail == 0 { 24 } else { 2_000 };
+    // `SLBC` block sums add a few sub-steps per block.
+    let step_cap = if tail == 0 && vk_view.slbc.is_none() { 24 } else { 2_000 };
     let mut stage = vec![0u8; STAGE_PAYLOAD_OFF + proof_bytes.len() + tail];
     stage[0..8].copy_from_slice(STAGE_MAGIC);
     stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&vk_digest);
@@ -523,6 +526,8 @@ fn step_name(step: u8, tree: u8) -> String {
         STEP_OUTER_CONST => "OuterConst".into(),
         STEP_INNER_EQ => "InnerEq".into(),
         STEP_WEIGHT_FOLD => "WeightFold".into(),
+        STEP_SLIR_CONST => "SlirConst".into(),
+        STEP_SLIR_WEIGHTS => "SlirWeights".into(),
         _ => format!("Step{step}"),
     }
 }
@@ -1526,4 +1531,235 @@ fn litesvm_sbfv3_benchmark5_dense_3793_rows_scratch_tail() {
     assert!(rejected, "tampered Merkle sibling must be rejected");
     custom(h.finalize_ephemeral_close(bad_stage).unwrap_err(), ERR_NOT_VERIFIED);
     h.close_stage(bad_stage).unwrap();
+}
+
+/// A Lean-shaped `SLBC` v2 circuit: a 6-instance stride-3 block (`c = a & b`, and a read of a
+/// public 16-entry table at the instance index), one flat AND row and, with `with_mul`, one
+/// `IntMul` row; public words are the product and the masked operand.
+fn build_slbc_v2_instance(with_mul: bool, seed: u64) -> (Vec<u8>, Vec<u64>) {
+    use LeanShiftOp::*;
+    let mut x = seed | 1;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let table: Vec<u64> = (0..16u64).map(|k| k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x0F0F).collect();
+    let block = SlbcBlock {
+        count: 6,
+        idx_base: 2,
+        refs: vec![
+            BlockRef::Affine { off: 0, stride: 3 },
+            BlockRef::Affine { off: 1, stride: 3 },
+            BlockRef::Affine { off: 2, stride: 3 },
+            BlockRef::Index,
+        ],
+        and_rows: vec![[SlbcLin::word(0), SlbcLin::word(1), SlbcLin::word(2)]],
+        reads: vec![SlbcRead {
+            table: 0,
+            addr: SlbcLin::word(3),
+            vals: vec![SlbcLin::new(0x1234, &[(2, Rotr64(9))])],
+        }],
+    };
+    let circuit = SlbcBuilder {
+        num_words: 22,
+        pub_words: if with_mul { vec![19, 20, 21] } else { vec![21] },
+        and_rows: vec![[SlbcLin::word(18), SlbcLin::new(0xFF, &[]), SlbcLin::word(21)]],
+        mul_rows: if with_mul {
+            vec![[SlbcLin::new(0, &[(0, Id), (4, Id)]), SlbcLin::word(18), SlbcLin::word(19), SlbcLin::word(20)]]
+        } else {
+            vec![]
+        },
+        tables: vec![SlbcTable::Public { addr_bits: 4, tuple: 1, rows: table.clone() }],
+        reads: vec![],
+        blocks: vec![block],
+    };
+    let mut w = vec![0u64; 22];
+    for r in 0..6usize {
+        let c = (table[2 + r] ^ 0x1234).rotate_left(9);
+        w[3 * r..3 * r + 3].copy_from_slice(&[u64::MAX, c, c]);
+    }
+    w[18] = rnd();
+    let prod = (w[0] ^ w[4]) as u128 * w[18] as u128;
+    if with_mul {
+        w[19] = prod as u64;
+        w[20] = (prod >> 64) as u64;
+    }
+    w[21] = w[18] & 0xFF;
+    (circuit.encode(), w)
+}
+
+#[test]
+fn host_slbc_v2_roundtrip_and_tamper() {
+    for with_mul in [false, true] {
+        let (slbc, w) = build_slbc_v2_instance(with_mul, 0x5B1C);
+        let out = prove_slbc_for_sbf(&slbc, &[&w], 0xA11CE).expect("honest SLBC witness proves");
+        let p = &out.proved;
+        let steps = host_verify(&out.vk_payload, p.vk_digest, p.statements_root, 1, p.security_tier, &p.proof_bytes)
+            .expect("no_std crank verifies an SLBC proof");
+        let mut bad = p.proof_bytes.clone();
+        let at = bad.len() / 2;
+        bad[at] ^= 1;
+        assert!(host_verify(&out.vk_payload, p.vk_digest, p.statements_root, 1, p.security_tier, &bad).is_err());
+        let mut wrong = w.clone();
+        wrong[21] ^= 0x100;
+        assert!(prove_slbc_for_sbf(&slbc, &[&wrong], 1).is_err());
+        println!("SLBC v2 (IntMul: {with_mul}) host crank: {steps} sub-steps");
+    }
+}
+
+/// Upload, freeze (as many `OP_FREEZE_VK` calls as it takes), stage, crank one sub-step per
+/// transaction and append to a VK-pinned MMR, asserting every transaction stays under 1.4M CU.
+fn run_slbc_on_chain(h: &mut SvmHarness, with_mul: bool, salt: u8) {
+    let (slbc, w) = build_slbc_v2_instance(with_mul, 0xC0FFEE ^ salt as u64);
+    let t0 = std::time::Instant::now();
+    let out = prove_slbc_for_sbf(&slbc, &[&w], 0x51BC ^ salt as u64).expect("proves");
+    let (vk_payload, proved) = (&out.vk_payload, &out.proved);
+    let vk_view = VkView::parse(vk_payload).unwrap();
+    let s = vk_view.slbc.unwrap();
+    let tail = vk_view.wprg.scratch_tail_bytes();
+    println!(
+        "\n=== SLBC v2 on SBF (IntMul: {with_mul}) ===\n\
+         SLBC {} B -> SLIR: ext words {}, rows {} (flat {} + {} blocks), tail {tail} B | proof {} B | host prove {:.2} s",
+        slbc.len(),
+        s.ext_words,
+        s.row_span,
+        vk_view.wprg.num_and_rows,
+        s.n_blocks,
+        proved.proof_bytes.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    let writer_key = h.writer.pubkey();
+
+    let vk_pda = Address::find_program_address(&[VK_SEED, writer_key.as_ref(), &[salt; 32]], &PROGRAM).0;
+    let mut init = vec![OP_INIT_VK];
+    init.extend_from_slice(&[salt; 32]);
+    init.extend_from_slice(&(vk_payload.len() as u32).to_le_bytes());
+    h.send_with_cu(vec![h.signer(), rw(vk_pda), ro(SYSTEM)], init, None).0.unwrap();
+    for (i, chunk) in vk_payload.chunks(MAX_CHUNK).enumerate() {
+        let mut ix = vec![OP_WRITE_VK];
+        ix.extend_from_slice(&((i * MAX_CHUNK) as u32).to_le_bytes());
+        ix.extend_from_slice(chunk);
+        h.send_with_cu(vec![h.signer(), rw(vk_pda)], ix, None).0.unwrap();
+    }
+    let mut freeze_cus = Vec::new();
+    while h.svm.get_account(&vk_pda).unwrap().data[VK_PHASE] != PHASE_FROZEN {
+        let (r, _) = h.send_with_cu(vec![h.signer(), rw(vk_pda)], vec![OP_FREEZE_VK], Some(1_400_000));
+        freeze_cus.push(r.unwrap().compute_units_consumed);
+        assert!(freeze_cus.len() <= 64);
+    }
+    assert_eq!(&h.svm.get_account(&vk_pda).unwrap().data[VK_DIGEST..VK_PHASE], &proved.vk_digest);
+    println!("OP_FREEZE_VK (SLIR check): {freeze_cus:?} CU");
+    assert!(freeze_cus.iter().all(|&cu| cu <= 1_400_000));
+
+    let (stage_pda, _, _) = h.upload_stage_raw(
+        vk_pda,
+        [salt.wrapping_add(1); 32],
+        proved.statements_root,
+        proved.batch_count,
+        proved.security_tier,
+        &proved.proof_bytes,
+    );
+    let full = STAGE_PAYLOAD_OFF + proved.proof_bytes.len() + tail;
+    while h.svm.get_account(&stage_pda).unwrap().data.len() < full {
+        let mut grow = vec![OP_WRITE_STAGE];
+        grow.extend_from_slice(&u32::MAX.to_le_bytes());
+        h.send_with_cu(vec![h.signer(), rw(stage_pda)], grow, None).0.unwrap();
+    }
+    h.freeze_stage(vk_pda, stage_pda).unwrap();
+
+    let mut by_step: Vec<(String, usize, u64)> = Vec::new();
+    let mut cranks = 0usize;
+    loop {
+        let acc = h.svm.get_account(&stage_pda).unwrap();
+        if acc.data[STAGE_PHASE] == PHASE_VERIFIED {
+            break;
+        }
+        let lbl = step_name(acc.data[STAGE_CRANK_STEP], acc.data[STAGE_TREE_CURSOR]);
+        let meta = h
+            .send_with_cu(vec![ro(vk_pda), rw(stage_pda)], vec![OP_VERIFY_CRANK, 1], Some(1_400_000))
+            .0
+            .unwrap_or_else(|e| panic!("crank [{lbl}] failed: {e:?}"));
+        let cu = meta.compute_units_consumed;
+        cranks += 1;
+        match by_step.iter_mut().find(|(l, _, _)| *l == lbl) {
+            Some((_, n, mx)) => {
+                *n += 1;
+                *mx = (*mx).max(cu);
+            }
+            None => by_step.push((lbl, 1, cu)),
+        }
+        assert!(cranks <= 600);
+    }
+    for (lbl, n, mx) in &by_step {
+        println!("    - {lbl}: {n} sub-step(s), max {mx} CU");
+    }
+    assert!(by_step.iter().any(|(l, _, _)| l == "SlirConst") && by_step.iter().any(|(l, _, _)| l == "SlirWeights"));
+    assert!(by_step.iter().all(|&(_, _, mx)| mx <= 1_400_000));
+
+    let (mmr_pda, res) = h.init_mmr([salt.wrapping_add(2); 32], Some(proved.vk_digest));
+    res.unwrap();
+    let meta = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+    assert_receipt(&meta, proved.vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, proved.proof_bytes.len());
+
+    // A tampered proof on the same SLBC VK fails closed.
+    let mut bad = proved.proof_bytes.clone();
+    let at = bad.len() / 3;
+    bad[at] ^= 4;
+    let (bad_stage, _, _) =
+        h.upload_stage_raw(vk_pda, [salt.wrapping_add(3); 32], proved.statements_root, 1, proved.security_tier, &bad);
+    while h.svm.get_account(&bad_stage).unwrap().data.len() < full {
+        let mut grow = vec![OP_WRITE_STAGE];
+        grow.extend_from_slice(&u32::MAX.to_le_bytes());
+        h.send_with_cu(vec![h.signer(), rw(bad_stage)], grow, None).0.unwrap();
+    }
+    h.freeze_stage(vk_pda, bad_stage).unwrap();
+    let mut rejected = false;
+    for _ in 0..600 {
+        if h.send_with_cu(vec![ro(vk_pda), rw(bad_stage)], vec![OP_VERIFY_CRANK, 1], Some(1_400_000)).0.is_err() {
+            rejected = true;
+            break;
+        }
+        assert_ne!(h.svm.get_account(&bad_stage).unwrap().data[STAGE_PHASE], PHASE_VERIFIED);
+    }
+    assert!(rejected, "tampered SLBC proof must be rejected");
+    custom(h.finalize_append_mmr(bad_stage, mmr_pda).unwrap_err(), ERR_NOT_VERIFIED);
+    h.close_stage(bad_stage).unwrap();
+
+    // An uploaded `SLIR` that is not the canonical lowering of its `SLBC` bytes never freezes.
+    let mut forged = vk_payload.clone();
+    let at = forged.len() - 3;
+    forged[at] ^= 1;
+    let forged_pda = Address::find_program_address(&[VK_SEED, writer_key.as_ref(), &[salt ^ 0x80; 32]], &PROGRAM).0;
+    let mut init = vec![OP_INIT_VK];
+    init.extend_from_slice(&[salt ^ 0x80; 32]);
+    init.extend_from_slice(&(forged.len() as u32).to_le_bytes());
+    h.send_with_cu(vec![h.signer(), rw(forged_pda), ro(SYSTEM)], init, None).0.unwrap();
+    for (i, chunk) in forged.chunks(MAX_CHUNK).enumerate() {
+        let mut ix = vec![OP_WRITE_VK];
+        ix.extend_from_slice(&((i * MAX_CHUNK) as u32).to_le_bytes());
+        ix.extend_from_slice(chunk);
+        h.send_with_cu(vec![h.signer(), rw(forged_pda)], ix, None).0.unwrap();
+    }
+    let mut res = Ok(());
+    for _ in 0..64 {
+        match h.send_with_cu(vec![h.signer(), rw(forged_pda)], vec![OP_FREEZE_VK], Some(1_400_000)).0 {
+            Ok(_) if h.svm.get_account(&forged_pda).unwrap().data[VK_PHASE] == PHASE_FROZEN => break,
+            Ok(_) => continue,
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        }
+    }
+    custom(res.expect_err("forged SLIR must not freeze"), ERR_INVALID_VK);
+}
+
+#[test]
+fn litesvm_sbfv3_slbc_v2_blocks_shout_intmul_crank_and_mmr() {
+    let mut h = SvmHarness::new();
+    h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
+    run_slbc_on_chain(&mut h, false, 71);
+    run_slbc_on_chain(&mut h, true, 91);
 }

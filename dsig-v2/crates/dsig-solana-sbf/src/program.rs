@@ -1,6 +1,7 @@
 //! Zero-alloc Pinocchio Solana `SBPFv3` program entrypoint and instruction processor.
 //!
-//! * Reusable frozen `WprgVk` PDAs (`OP_INIT_VK` / `OP_WRITE_VK` / `OP_FREEZE_VK`).
+//! * Reusable frozen `WprgVk` PDAs (`OP_INIT_VK` / `OP_WRITE_VK` / `OP_FREEZE_VK`) holding a Lean
+//!   `WPRG` v1 circuit or a Lean `SLBC` v1/v2 circuit with its checked `SLIR` lowering.
 //! * Ephemeral multi-tx `StageBuffer` PDAs (`OP_INIT_STAGE` / `OP_WRITE_STAGE` / `OP_FREEZE_STAGE`)
 //!   with `100%` temporary SOL rent refunded on finalize or abort (`OP_CLOSE_STAGE`).
 //! * Multi-phase packed cursor verification (`OP_VERIFY_CRANK`, `<= 1.4M CU / tx`). A circuit above
@@ -24,6 +25,7 @@ use crate::mmr::{hash_stmt_leaf, mmr_append, mmr_init, mmr_verify_inclusion};
 use crate::pcs::TIER_EVERYDAY80;
 use crate::slab::{validate_proof_prefix, verify_crank_step};
 use crate::wire::*;
+use crate::slbc::{FREEZE_SLBC_TERM_CHUNK, SLBC_MAGIC, SlbcFreeze, slbc_freeze_step};
 use crate::wprg::{ShoutSpec, VkView, WprgView};
 
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
@@ -276,6 +278,24 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             let payload = &payload[..total_len];
             let checked = (rd_u32(head, VK_CHECKED_TERMS) & 0x00FF_FFFF) as usize;
             let bad = || ProgramError::Custom(ERR_INVALID_VK);
+
+            if payload.get(4..8) == Some(SLBC_MAGIC.as_slice()) {
+                // An `SLBC` payload's `SLIR` is checked against the canonical lowering of its
+                // `SLBC` bytes, `FREEZE_SLBC_TERM_CHUNK` flat-row terms per call. Until the VK is
+                // frozen, `VK_DIGEST[..4]` holds the byte offset of the next unchecked AND row.
+                let mut st = SlbcFreeze { rows_checked: checked, pos: rd_u32(head, VK_DIGEST) as usize };
+                let done = slbc_freeze_step(payload, &mut st, FREEZE_SLBC_TERM_CHUNK).map_err(|_| bad())?;
+                if !done {
+                    head[VK_CHECKED_TERMS..VK_CHECKED_TERMS + 3]
+                        .copy_from_slice(&(st.rows_checked as u32).to_le_bytes()[..3]);
+                    wr_u32(head, VK_DIGEST, st.pos as u32);
+                    return Ok(());
+                }
+                let digest = SolKeccak256.keccak256(payload);
+                head[VK_DIGEST..VK_PHASE].copy_from_slice(&digest);
+                head[VK_PHASE] = PHASE_FROZEN;
+                return Ok(());
+            }
 
             let wprg_len = rd_u32(payload, 0) as usize;
             let wprg_end =
