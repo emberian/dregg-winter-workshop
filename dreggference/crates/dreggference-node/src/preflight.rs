@@ -395,13 +395,6 @@ pub fn run_preflight<C: ChainClient>(
                                 "OperatorBond ({bond_pda}): operator {operator} does not back a query with its active stake (min_operator_bond {min_bond}): {refusal:?}"
                             ));
                         }
-                        // A pending unbond already bars new escrows on chain, whatever is left.
-                        if b.unbonding_amount > 0 {
-                            report.failures.push(format!(
-                                "OperatorBond ({bond_pda}): operator {operator} has unbonding_amount={} (cannot open new escrows)",
-                                b.unbonding_amount
-                            ));
-                        }
                         bond_opt = Some(b);
                     }
                 }
@@ -654,6 +647,13 @@ mod tests {
             verified: 1,
             bump: id_bump,
             mldsa44_pk_hash: keys.mldsa44_pk_hash(),
+            prev_operator_id: [0; 32],
+            prev_ed448_pk: [0; 57],
+            prev_pq_root: [0; 32],
+            prev_mldsa44_pk_hash: [0; 32],
+            rotated_at_slot: 0,
+            prev_valid_until_slot: 0,
+            generation: 0,
         };
         let mut id_bytes = vec![0u8; OperatorNodeIdentity::LEN];
         id.pack(&mut id_bytes).unwrap();

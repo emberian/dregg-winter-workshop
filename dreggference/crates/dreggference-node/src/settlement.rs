@@ -38,7 +38,9 @@ use dreggference_wire::pay_channel::{
     ChannelTerms, OpenVaultArgs, PayChannel, SettleChannelArgs, Settlement, UserVault, VaultError,
     CHANNEL_CLOSE_GRACE_SLOTS,
 };
-use dreggference_wire::pq_receipt::{job, job_state, PqAttestation, MAX_STEP_ROWS};
+use dreggference_wire::pq_receipt::{
+    job_state, MldsaJobHeader, MldsaJobKind, PqAttestation, MAX_STEP_ROWS,
+};
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
 use dreggference_wire::receipt::{sha256, OpenBondDisputeArgs, TabPayerProof};
 use dreggference_wire::scan_slash::SCAN_COMMIT_MIN_AGE_SLOTS;
@@ -230,11 +232,89 @@ impl<C: ChainClient> SolanaSettlementBackend<C> {
         Ok(self.token_of(vault)?.map(|token| (token, derive_ata(&owner, &token.mint, &token.token_program))))
     }
 
-    fn mldsa_job_state(&self, job_address: &Address) -> Result<u8, SettlementError> {
-        self.client
-            .get_account_data(job_address)?
-            .and_then(|data| data.get(job::STATE).copied())
-            .ok_or(SettlementError::Missing("ML-DSA-44 job"))
+    fn matching_mldsa_job(
+        &self,
+        job_address: &Address,
+        worker: &Address,
+        digest: &[u8; 32],
+    ) -> Result<Option<MldsaJobHeader>, SettlementError> {
+        let Some(data) = self.client.get_account_data(job_address)? else {
+            return Ok(None);
+        };
+        let header = MldsaJobHeader::unpack(&data)
+            .ok_or(SettlementError::Unexpected("ML-DSA-44 job account does not decode"))?;
+        if header.kind != MldsaJobKind::StreamReceipt
+            || header.owner != self.signer.pubkey().to_bytes()
+            || header.operator != worker.to_bytes()
+            || header.receipt_digest != *digest
+        {
+            return Err(SettlementError::Unexpected(
+                "existing ML-DSA-44 job does not match this receipt and challenger",
+            ));
+        }
+        Ok(Some(header))
+    }
+
+    /// Open or resume the challenger-owned verification job. Writes are idempotent while the job
+    /// is `WRITING`; a `RUNNING` or `ACCEPTED` job must never be reopened or have its cursor reset.
+    fn drive_mldsa_job(
+        &mut self,
+        worker: &Address,
+        digest: &[u8; 32],
+        attestation: &PqAttestation,
+    ) -> Result<(), SettlementError> {
+        let challenger = self.signer.pubkey();
+        let job_address = mldsa_job_pda(&self.program, digest, &challenger);
+        let mut state = match self.matching_mldsa_job(&job_address, worker, digest)? {
+            Some(header) => header.state,
+            None => {
+                self.send(ix_open_mldsa_receipt_job(&self.program, &challenger, worker, digest))?;
+                job_state::WRITING
+            }
+        };
+        if state == job_state::WRITING {
+            for ix in ixs_write_mldsa_receipt_job(
+                &self.program,
+                &challenger,
+                digest,
+                attestation,
+            ) {
+                self.send(ix)?;
+            }
+        }
+
+        let mut steps = 0u8;
+        loop {
+            match state {
+                job_state::ACCEPTED => return Ok(()),
+                job_state::REJECTED => {
+                    self.send(ix_close_mldsa_receipt_job(&self.program, &challenger, digest))?;
+                    return Err(SettlementError::Unexpected("the attestation is not the operator's"));
+                }
+                job_state::WRITING | job_state::RUNNING if steps < MAX_STEP_ROWS => {
+                    let step = ix_step_mldsa_receipt_job_all(
+                        &self.program,
+                        &challenger,
+                        worker,
+                        digest,
+                    );
+                    self.client.send_and_confirm(
+                        &[ix_compute_unit_limit(1_400_000), step],
+                        &self.signer,
+                        &[&self.signer],
+                    )?;
+                    steps += 1;
+                    state = self
+                        .matching_mldsa_job(&job_address, worker, digest)?
+                        .ok_or(SettlementError::Missing("ML-DSA-44 job"))?
+                        .state;
+                }
+                _ => {
+                    self.send(ix_close_mldsa_receipt_job(&self.program, &challenger, digest))?;
+                    return Err(SettlementError::Unexpected("ML-DSA-44 job did not finish"));
+                }
+            }
+        }
     }
 }
 
@@ -414,33 +494,7 @@ impl<C: ChainClient> SettlementBackend for SolanaSettlementBackend<C> {
         let worker = Address::new_from_array(dispute.receipt.worker);
         let digest = dispute.receipt_digest(sha256);
 
-        self.send(ix_open_mldsa_receipt_job(&self.program, &challenger, &worker, &digest))?;
-        for ix in ixs_write_mldsa_receipt_job(&self.program, &challenger, &digest, &evidence.attestation) {
-            self.send(ix)?;
-        }
-        let job_address = mldsa_job_pda(&self.program, &digest, &challenger);
-        let mut steps = 0;
-        loop {
-            match self.mldsa_job_state(&job_address)? {
-                job_state::ACCEPTED => break,
-                job_state::REJECTED => {
-                    self.send(ix_close_mldsa_receipt_job(&self.program, &challenger, &digest))?;
-                    return Err(SettlementError::Unexpected("the attestation is not the operator's"));
-                }
-                _ if steps == MAX_STEP_ROWS => {
-                    return Err(SettlementError::Unexpected("ML-DSA-44 job did not finish"));
-                }
-                _ => {
-                    let step = ix_step_mldsa_receipt_job_all(&self.program, &challenger, &worker, &digest);
-                    self.client.send_and_confirm(
-                        &[ix_compute_unit_limit(1_400_000), step],
-                        &self.signer,
-                        &[&self.signer],
-                    )?;
-                    steps += 1;
-                }
-            }
-        }
+        self.drive_mldsa_job(&worker, &digest, &evidence.attestation)?;
 
         let staged = Keypair::new();
         let space = scan_evidence_account_len(&payload);
@@ -695,18 +749,179 @@ mod tests {
     };
     use dreggference_wire::col_dispute::{ptq1_0_encode, PTQ1_BLOCK_BYTES, TILE};
     use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
-    use dreggference_wire::pq_receipt::MldsaJobKind;
+    use dreggference_wire::pq_receipt::{ix as pq_ix, job, MldsaJobKind};
     use dreggference_wire::protocol::{compute_slash_split, DEFAULT_SLASH_BPS};
     use dreggference_wire::receipt::StreamReceipt;
     use dreggference_wire::scan_slash::host::{build_opening, ScanWitness};
     use panzk_zkvm::spined::{Spined, SpinedGenesis};
     use qsag_cred::{ml_dsa_keygen_from_seed, MlDsaLevel};
     use std::net::TcpListener;
+    use crate::chain::{AccountInfoSummary, ProgramAccount, TxReceipt};
 
     const CONTROLLER: PrincipalId = 10;
     const PAYER: PrincipalId = 1;
     const WORKER: PrincipalId = 2;
     const CHAIN_ID: Id32 = [0x51; 32];
+
+    struct JobChain {
+        header: MldsaJobHeader,
+        present: bool,
+        drop_step_confirmation: bool,
+        sent: Vec<Vec<Instruction>>,
+    }
+
+    impl JobChain {
+        fn opcodes(&self, program: &Address) -> Vec<u8> {
+            self.sent
+                .iter()
+                .flat_map(|tx| tx.iter())
+                .filter(|ix| ix.program_id == *program)
+                .map(|ix| ix.data[0])
+                .collect()
+        }
+    }
+
+    impl ChainClient for JobChain {
+        fn get_slot(&self) -> Result<u64, ChainError> {
+            Ok(0)
+        }
+
+        fn get_account_info(&self, _address: &Address) -> Result<Option<AccountInfoSummary>, ChainError> {
+            Ok(None)
+        }
+
+        fn get_account_data(&self, _address: &Address) -> Result<Option<Vec<u8>>, ChainError> {
+            if !self.present {
+                return Ok(None);
+            }
+            let mut data = vec![0u8; job::LEN];
+            self.header.pack(&mut data).unwrap();
+            Ok(Some(data))
+        }
+
+        fn get_account_owner(&self, _address: &Address) -> Result<Option<Address>, ChainError> {
+            Ok(None)
+        }
+
+        fn get_lamports(&self, _address: &Address) -> Result<u64, ChainError> {
+            Ok(0)
+        }
+
+        fn get_program_accounts(
+            &self,
+            _program_id: &Address,
+            _discriminator: &[u8; 8],
+        ) -> Result<Vec<ProgramAccount>, ChainError> {
+            Ok(Vec::new())
+        }
+
+        fn send_and_confirm(
+            &mut self,
+            ixs: &[Instruction],
+            _payer: &Keypair,
+            _signers: &[&Keypair],
+        ) -> Result<TxReceipt, ChainError> {
+            self.sent.push(ixs.to_vec());
+            match ixs.last().unwrap().data[0] {
+                pq_ix::OPEN_MLDSA_RECEIPT_JOB => {
+                    self.present = true;
+                    self.header.state = job_state::WRITING;
+                }
+                pq_ix::WRITE_MLDSA_RECEIPT_JOB => {
+                    assert!(self.present && self.header.state == job_state::WRITING);
+                }
+                pq_ix::STEP_MLDSA_RECEIPT_JOB => {
+                    assert!(self.present);
+                    self.header.state = job_state::ACCEPTED;
+                    if self.drop_step_confirmation {
+                        self.drop_step_confirmation = false;
+                        return Err(ChainError::Rpc("step confirmation dropped".into()));
+                    }
+                }
+                pq_ix::CLOSE_MLDSA_RECEIPT_JOB => self.present = false,
+                other => panic!("unexpected instruction {other}"),
+            }
+            Ok(TxReceipt {
+                signature: String::new(),
+                slot: 0,
+                compute_units: 0,
+                fee_lamports: 0,
+                logs: Vec::new(),
+            })
+        }
+
+        fn request_airdrop(&mut self, _address: &Address, _lamports: u64) -> Result<String, ChainError> {
+            unreachable!()
+        }
+    }
+
+    fn job_backend(
+        state: u8,
+        present: bool,
+    ) -> (SolanaSettlementBackend<JobChain>, Address, Address, [u8; 32]) {
+        let program = Address::new_from_array([0xA5; 32]);
+        let worker = Address::new_from_array([0x77; 32]);
+        let digest = [0xD5; 32];
+        let signer = Keypair::new();
+        let header = MldsaJobHeader {
+            kind: MldsaJobKind::StreamReceipt,
+            state,
+            bump: 0,
+            owner: signer.pubkey().to_bytes(),
+            operator: worker.to_bytes(),
+            receipt_digest: digest,
+        };
+        let client = JobChain {
+            header,
+            present,
+            drop_step_confirmation: false,
+            sent: Vec::new(),
+        };
+        (SolanaSettlementBackend::new(client, program, signer), program, worker, digest)
+    }
+
+    #[test]
+    fn instant_slash_resumes_the_real_mldsa_job_phase() {
+        let attestation = PqAttestation::UNSIGNED;
+        let (mut accepted, program, worker, digest) = job_backend(job_state::ACCEPTED, true);
+        accepted.drive_mldsa_job(&worker, &digest, &attestation).unwrap();
+        assert!(accepted.client.opcodes(&program).is_empty());
+
+        let (mut running, program, worker, digest) = job_backend(job_state::RUNNING, true);
+        running.drive_mldsa_job(&worker, &digest, &attestation).unwrap();
+        assert_eq!(running.client.opcodes(&program), vec![pq_ix::STEP_MLDSA_RECEIPT_JOB]);
+
+        let (mut lost, program, worker, digest) = job_backend(job_state::RUNNING, true);
+        lost.client.drop_step_confirmation = true;
+        assert!(lost.drive_mldsa_job(&worker, &digest, &attestation).is_err());
+        lost.drive_mldsa_job(&worker, &digest, &attestation).unwrap();
+        assert_eq!(lost.client.opcodes(&program), vec![pq_ix::STEP_MLDSA_RECEIPT_JOB]);
+
+        let (mut writing, program, worker, digest) = job_backend(job_state::WRITING, true);
+        writing.drive_mldsa_job(&worker, &digest, &attestation).unwrap();
+        let opcodes = writing.client.opcodes(&program);
+        assert!(!opcodes.contains(&pq_ix::OPEN_MLDSA_RECEIPT_JOB));
+        assert_eq!(
+            opcodes.iter().filter(|&&op| op == pq_ix::WRITE_MLDSA_RECEIPT_JOB).count(),
+            ixs_write_mldsa_receipt_job(
+                &program,
+                &writing.signer.pubkey(),
+                &digest,
+                &attestation,
+            )
+            .len()
+        );
+        assert_eq!(opcodes.last(), Some(&pq_ix::STEP_MLDSA_RECEIPT_JOB));
+
+        let (mut missing, program, worker, digest) = job_backend(job_state::WRITING, false);
+        missing.drive_mldsa_job(&worker, &digest, &attestation).unwrap();
+        assert_eq!(missing.client.opcodes(&program).first(), Some(&pq_ix::OPEN_MLDSA_RECEIPT_JOB));
+
+        let (mut mismatched, program, worker, digest) = job_backend(job_state::RUNNING, true);
+        mismatched.client.header.operator = [0x99; 32];
+        assert!(mismatched.drive_mldsa_job(&worker, &digest, &attestation).is_err());
+        assert!(mismatched.client.opcodes(&program).is_empty());
+    }
 
     fn keypair(seed: u8) -> ([u8; MLDSA44_PK_LEN], MlDsaSigningKey) {
         let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);

@@ -47,6 +47,10 @@ pub const OP_QUERY_PACKED_COMPACT: u8 = 11;
 /// Client to worker: stream one `108 B` post-quantum `TabTickFrame` (`DTIK0001`), verified in
 /// `~114 ns` by `TabTickVerifier` on the server (`0` per-layer EC signatures).
 pub const OP_PAY_TAB_TICK: u8 = 12;
+/// Client to worker: admit one cold Merkle PayWord voucher (`DVCH0002`) of a registered
+/// `UserVault`/`PayChannel`; the response uses the same `16 B` acknowledgement as
+/// `OP_PAY_TAB_TICK`.
+pub const OP_PAY_CHANNEL_VOUCHER: u8 = 13;
 pub const OP_RESP_BIT: u8 = 0x80;
 pub const OP_ERROR: u8 = 0xFF;
 
@@ -126,6 +130,12 @@ impl DrgBinFrame {
         let op = hdr[4];
         let flags = hdr[5];
         let matrix_idx = u16::from_le_bytes(hdr[6..8].try_into().unwrap());
+        if hdr[12..16] != [0u8; 4] {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "DRGBIN01 reserved header bytes must be zero",
+            ));
+        }
         let payload_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
         if payload_len > MAX_FRAME_PAYLOAD {
             return Err(std::io::Error::new(
@@ -133,9 +143,14 @@ impl DrgBinFrame {
                 format!("DRGBIN01 payload {payload_len} exceeds {MAX_FRAME_PAYLOAD}"),
             ));
         }
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            r.read_exact(&mut payload)?;
+        // Grow only as bytes arrive: a header by itself must not reserve a 32 MiB allocation.
+        const PAYLOAD_READ_CHUNK: usize = 16 * 1024;
+        let mut payload = Vec::new();
+        while payload.len() < payload_len {
+            let at = payload.len();
+            let chunk = PAYLOAD_READ_CHUNK.min(payload_len - at);
+            payload.resize(at + chunk, 0);
+            r.read_exact(&mut payload[at..])?;
         }
         Ok(Some(Self {
             stream_id,
@@ -208,20 +223,26 @@ fn read_arr<const N: usize>(s: &mut &[u8]) -> Result<[u8; N], NodeError> {
 }
 
 /// Domain tag of the message an escrow payer signs to bind one staged session to its escrow.
-pub const SESSION_BIND_DOMAIN: &[u8; 15] = b"DRGSESS/BIND/v1";
+pub const SESSION_BIND_DOMAIN: &[u8; 15] = b"DRGSESS/BIND/v2";
 const SESSION_PROOF_PAYER: u8 = 1;
 const SESSION_PROOF_TICK: u8 = 2;
 
-/// The bytes a [`SessionProof::Payer`] signature covers: the escrow, the session name and the
-/// `Dispute58` root of the staged key-switch material.
-pub fn session_bind_message(tab: &[u8; 32], session_id: &str, ksk_root: &[u8; 32]) -> Vec<u8> {
+/// The bytes every staging signature covers. `min_slot` makes an observed bind expire instead of
+/// remaining a permanent capability; the key root and session name prevent substitution.
+pub fn session_bind_message(
+    tab: &[u8; 32],
+    session_id: &str,
+    ksk_root: &[u8; 32],
+    min_slot: u64,
+) -> Vec<u8> {
     let sid = session_id.as_bytes();
-    let mut msg = Vec::with_capacity(SESSION_BIND_DOMAIN.len() + 32 + 2 + sid.len() + 32);
+    let mut msg = Vec::with_capacity(SESSION_BIND_DOMAIN.len() + 32 + 2 + sid.len() + 32 + 8);
     msg.extend_from_slice(SESSION_BIND_DOMAIN);
     msg.extend_from_slice(tab);
     msg.extend_from_slice(&(sid.len() as u16).to_le_bytes());
     msg.extend_from_slice(sid);
     msg.extend_from_slice(ksk_root);
+    msg.extend_from_slice(&min_slot.to_le_bytes());
     msg
 }
 
@@ -230,9 +251,12 @@ pub fn session_bind_message(tab: &[u8; 32], session_id: &str, ksk_root: &[u8; 32
 pub enum SessionProof {
     /// Ed25519 signature of the escrow's payer over [`session_bind_message`]. Costs nothing.
     Payer([u8; 64]),
-    /// The escrow's next unpaid `DTIK0001` tick. Only the payer can produce it, and the worker
-    /// keeps it as payment, so a client that pays after verifying an answer should sign instead.
-    Tick(TabTickFrame),
+    /// The escrow's next unpaid tick plus the payer signature. A copied bearer tick alone is not
+    /// authority to stage a different session or key root.
+    Tick {
+        tick: TabTickFrame,
+        payer_sig: [u8; 64],
+    },
 }
 
 /// Binds one staged KSK session to the `DRGTAB01` escrow that pays for its queries. Appended to
@@ -241,44 +265,78 @@ pub enum SessionProof {
 pub struct SessionBind {
     /// The escrow's `payword_id`, as queries and ticks name it.
     pub tab: [u8; 32],
+    /// Freshness floor signed with the session name and key root.
+    pub min_slot: u64,
     pub proof: SessionProof,
 }
 
 impl SessionBind {
-    /// Bind `session_id` and the key material under `ksk_root` to `tab` with the payer's key.
+    /// Offline-compatible bind at slot zero. Network workers with a chain clock reject it as stale.
     pub fn sign_payer(
         tab: [u8; 32],
         session_id: &str,
         ksk_root: &[u8; 32],
         payer: &ed25519_dalek::SigningKey,
     ) -> Self {
+        Self::sign_payer_at(tab, session_id, ksk_root, 0, payer)
+    }
+
+    /// Bind `session_id`, `ksk_root`, and `min_slot` to `tab` with the payer's key.
+    pub fn sign_payer_at(
+        tab: [u8; 32],
+        session_id: &str,
+        ksk_root: &[u8; 32],
+        min_slot: u64,
+        payer: &ed25519_dalek::SigningKey,
+    ) -> Self {
         use ed25519_dalek::Signer;
-        let sig = payer.sign(&session_bind_message(&tab, session_id, ksk_root));
+        let sig = payer.sign(&session_bind_message(&tab, session_id, ksk_root, min_slot));
         Self {
             tab,
+            min_slot,
             proof: SessionProof::Payer(sig.to_bytes()),
         }
     }
 
-    /// Bind a session to the escrow of `tick`, which must be the escrow's next unpaid tick.
-    pub fn with_tick(tick: TabTickFrame) -> Self {
+    /// Pay for staging with the next unpaid tick, while authenticating the same tuple as a
+    /// signature-only bind. The worker verifies both before retaining the tick.
+    pub fn with_tick(
+        tick: TabTickFrame,
+        session_id: &str,
+        ksk_root: &[u8; 32],
+        min_slot: u64,
+        payer: &ed25519_dalek::SigningKey,
+    ) -> Self {
+        use ed25519_dalek::Signer;
+        let payer_sig = payer.sign(&session_bind_message(
+            &tick.tab_id,
+            session_id,
+            ksk_root,
+            min_slot,
+        ));
         Self {
             tab: tick.tab_id,
-            proof: SessionProof::Tick(tick),
+            min_slot,
+            proof: SessionProof::Tick {
+                tick,
+                payer_sig: payer_sig.to_bytes(),
+            },
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + 1 + TAB_TICK_WIRE_BYTES);
+        let mut out = Vec::with_capacity(32 + 8 + 1 + TAB_TICK_WIRE_BYTES + 64);
         out.extend_from_slice(&self.tab);
+        out.extend_from_slice(&self.min_slot.to_le_bytes());
         match &self.proof {
             SessionProof::Payer(sig) => {
                 out.push(SESSION_PROOF_PAYER);
                 out.extend_from_slice(sig);
             }
-            SessionProof::Tick(tick) => {
+            SessionProof::Tick { tick, payer_sig } => {
                 out.push(SESSION_PROOF_TICK);
                 out.extend_from_slice(&tick.to_wire_bytes());
+                out.extend_from_slice(payer_sig);
             }
         }
         out
@@ -291,20 +349,22 @@ impl SessionBind {
 
     pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
         let tab = read_arr::<32>(&mut src)?;
+        let min_slot = read_u64(&mut src)?;
         let proof = match read_u8(&mut src)? {
             SESSION_PROOF_PAYER if src.len() == 64 => SessionProof::Payer(src.try_into().unwrap()),
             SESSION_PROOF_TICK => {
-                let tick = decode_pay_tab_tick_req(src)?;
-                if tick.tab_id != tab {
+                let tick = decode_pay_tab_tick_req(take(&mut src, TAB_TICK_WIRE_BYTES)?)?;
+                let payer_sig = read_arr::<64>(&mut src)?;
+                if !src.is_empty() || tick.tab_id != tab {
                     return Err(NodeError::Serialization(
-                        "session bind tick names another escrow".into(),
+                        "malformed tick session bind or tick names another escrow".into(),
                     ));
                 }
-                SessionProof::Tick(tick)
+                SessionProof::Tick { tick, payer_sig }
             }
             _ => return Err(NodeError::Serialization("malformed session bind".into())),
         };
-        Ok(Self { tab, proof })
+        Ok(Self { tab, min_slot, proof })
     }
 
     /// The binding after a staging payload's key material, if any bytes follow it.
@@ -338,11 +398,27 @@ impl SessionSigner {
         self.payer.verifying_key().to_bytes()
     }
 
-    /// Bind `session_id` and the key material `uploads` to the escrow.
+    /// Offline-compatible bind at slot zero. Use [`Self::bind_at`] with a chain slot online.
     pub fn bind(&self, session_id: &str, uploads: &[KskUpload]) -> Result<SessionBind, NodeError> {
+        self.bind_at(session_id, uploads, 0)
+    }
+
+    /// Bind `session_id`, the key material `uploads`, and a freshness floor to the escrow.
+    pub fn bind_at(
+        &self,
+        session_id: &str,
+        uploads: &[KskUpload],
+        min_slot: u64,
+    ) -> Result<SessionBind, NodeError> {
         let ksk_root = ksk_upload_dispute58_root(uploads)
             .ok_or_else(|| NodeError::Serialization("non-canonical KSK residues".into()))?;
-        Ok(SessionBind::sign_payer(self.tab, session_id, &ksk_root, &self.payer))
+        Ok(SessionBind::sign_payer_at(
+            self.tab,
+            session_id,
+            &ksk_root,
+            min_slot,
+            &self.payer,
+        ))
     }
 }
 
@@ -917,6 +993,92 @@ mod packed_and_tab_codec_tests {
     use dregg_id::ed448::{Ed448Signature, Ed448SigningKey};
 
     #[test]
+    fn frame_header_is_canonical_and_payload_storage_follows_arriving_bytes() {
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        hdr[8..12].copy_from_slice(&(MAX_FRAME_PAYLOAD as u32).to_le_bytes());
+        struct HeaderThenEof {
+            hdr: [u8; FRAME_HEADER_LEN],
+            at: usize,
+            largest_payload_read: usize,
+        }
+        impl Read for HeaderThenEof {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.at < self.hdr.len() {
+                    let n = (self.hdr.len() - self.at).min(out.len());
+                    out[..n].copy_from_slice(&self.hdr[self.at..self.at + n]);
+                    self.at += n;
+                    return Ok(n);
+                }
+                self.largest_payload_read = self.largest_payload_read.max(out.len());
+                Ok(0)
+            }
+        }
+        let mut reader = HeaderThenEof {
+            hdr,
+            at: 0,
+            largest_payload_read: 0,
+        };
+        assert_eq!(
+            DrgBinFrame::read_from(&mut reader).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert!(
+            reader.largest_payload_read <= 16 * 1024,
+            "a promising header must not cause one upfront 32 MiB read/allocation"
+        );
+
+        hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
+        hdr[12] = 1;
+        assert_eq!(
+            DrgBinFrame::read_from(&mut std::io::Cursor::new(hdr))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn session_signature_covers_session_key_root_and_slot_for_both_proof_forms() {
+        let payer = ed25519_dalek::SigningKey::from_bytes(&[0x29; 32]);
+        let vk = payer.verifying_key();
+        let bind = SessionBind::sign_payer_at([7; 32], "session-a", &[9; 32], 77, &payer);
+        let SessionProof::Payer(sig) = bind.proof else {
+            unreachable!()
+        };
+        let sig = ed25519_dalek::Signature::from_bytes(&sig);
+        vk.verify_strict(
+            &session_bind_message(&[7; 32], "session-a", &[9; 32], 77),
+            &sig,
+        )
+        .unwrap();
+        for (session, root, slot) in [
+            ("session-b", [9; 32], 77),
+            ("session-a", [8; 32], 77),
+            ("session-a", [9; 32], 78),
+        ] {
+            assert!(vk
+                .verify_strict(&session_bind_message(&[7; 32], session, &root, slot), &sig)
+                .is_err());
+        }
+
+        let tick = SessionBind::with_tick(
+            TabTickFrame {
+                tab_id: [7; 32],
+                allowance_id: [3; 32],
+                tick: 1,
+                preimage: [4; 32],
+            },
+            "session-a",
+            &[9; 32],
+            77,
+            &payer,
+        );
+        let encoded = tick.encode();
+        assert!(SessionBind::decode(&encoded[..encoded.len() - 1]).is_err());
+        assert_eq!(SessionBind::decode(&encoded).unwrap(), tick);
+    }
+
+    #[test]
     fn packed_ksk_query_resp_and_tab_tick_wire_roundtrip() {
         let upload = KskUpload {
             b: vec![vec![1, 2, 3, 4], vec![5, 6, 7, Q_STREAM - 1]],
@@ -941,12 +1103,18 @@ mod packed_and_tab_codec_tests {
         assert_eq!(StagePackedKskBin::decode(&bound_ksk).unwrap().bind, Some(bind.clone()));
         bound_ksk.push(0);
         assert!(StagePackedKskBin::decode(&bound_ksk).is_err());
-        let tick_bind = SessionBind::with_tick(TabTickFrame {
-            tab_id: [0xAB; 32],
-            allowance_id: [0xCD; 32],
-            tick: 3,
-            preimage: [0xEF; 32],
-        });
+        let tick_bind = SessionBind::with_tick(
+            TabTickFrame {
+                tab_id: [0xAB; 32],
+                allowance_id: [0xCD; 32],
+                tick: 3,
+                preimage: [0xEF; 32],
+            },
+            "sess-packed-1",
+            &[0x5C; 32],
+            100,
+            &payer,
+        );
         assert_eq!(SessionBind::decode(&tick_bind.encode()).unwrap(), tick_bind);
 
         let client_sk = Ed448SigningKey::from_seed([0x21; 57]);

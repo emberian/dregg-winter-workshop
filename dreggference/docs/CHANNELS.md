@@ -173,7 +173,7 @@ The reusable vault rail complements `DRGTAB01`: one owner funds `vault = PDA ["u
 
 `UserVault::LEN = 192 B`: `DRGUVLT1`(8), five 32-byte fields (`owner`, `nonce`, `asset`, `settle_dom`, `last_channel_id`), `free_balance`(8), `reserved_balance`(8), `open_channels`(4), `asset_decimals`(1), `layer`(2), and zero padding(1). `next_channel_id` increments the leading big-endian `u64` of `last_channel_id` and fills the remaining 24 bytes with caller entropy; `open_channel` also requires the whole 32-byte id to be strictly above the last. A closed channel id and its PayWord segment therefore never become live again.
 
-`PayChannel::LEN = 200 B` and commits `(channel_id, payee, seg_root, release_commit, split_recipient, unit_price, close_requested_at, cap_ticks, settled_tick, split_bps, log2_len, log2_chains, close_requested, layer)`. A Merkle PayWord settlement may include a release preimage or reach its cap to close the channel; otherwise the owner can request close and the payee has `CHANNEL_CLOSE_GRACE_SLOTS = 150` to settle. Channel rent returns to the owner, and a vault closes only with no open channels or reserved balance.
+`PayChannel::LEN = 200 B` and commits `(channel_id, payee, seg_root, release_commit, split_recipient, unit_price, close_requested_at, cap_ticks, settled_tick, split_bps, log2_len, log2_chains, close_requested, layer)`. A Merkle PayWord settlement may include a release preimage or reach its cap to close the channel; otherwise the owner can request close and the payee has `CHANNEL_CLOSE_GRACE_SLOTS = 4,320` to settle. Channel rent returns to the owner, and a vault closes only with no open channels or reserved balance.
 
 ## Disputes Are Independent of the Escrow
 

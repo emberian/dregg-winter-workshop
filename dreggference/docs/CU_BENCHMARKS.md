@@ -68,7 +68,7 @@ Sizes fixed by constants in the source.
 | `OPEN_ANON_POOL_TAB` body | `325 B` | `OpenAnonPoolTabArgs::BODY_LEN` (`201 + 92 + 32`) |
 | `DRGPOOL2` anonymous-pool state | `10,006 B` | `ANON_POOL_STATE_LEN` (includes the pinned `qsag_program`) |
 | `qsag-solana-sbf` `SPEND_ATOMIC_1TX_POOL` (opcode `6`), Ev80 / Cat1 | `941 B` / `769 B` | `1 + 64 + 8 + signature` (`868 B` / `696 B`) |
-| `PQMMRA01` statement-MMR accumulator | `1,648 B` | `MMR_BYTES`; includes `pinned_vk_digest[32]`, 32 peaks and a 16-entry recent ring |
+| `PQMMRA02` statement-MMR accumulator | `1,680 B` | `MMR_BYTES`; includes `authority[32]`, `pinned_vk_digest[32]`, 32 peaks and a 16-entry recent ring |
 | `dsig-solana-sbf` proof payload ceiling | `640 KiB` (`655,360 B`) | `MAX_PROOF_BYTES` |
 | `StreamReceipt` | `232 B` | `StreamReceipt::LEN` |
 | Query authorization message | `135 B` | `QAUTH_MESSAGE_LEN` |

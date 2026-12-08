@@ -934,6 +934,7 @@ impl<'a> StreamDisputeChallenger<'a> {
     pub fn drive_dispute58_court(
         &self,
         evidence: &PendingDispute58Evidence,
+        expected: &StreamReceiptExpectation,
         court_id: Address,
         program_id: Address,
         challenger: Address,
@@ -945,7 +946,7 @@ impl<'a> StreamDisputeChallenger<'a> {
         force_case: Option<CaseKind>,
     ) -> Result<Dispute58CourtOutcome, String> {
         // 1. Verify full receipt + QAUTH + 2-signature Ed25519 precompile admissibility.
-        evidence.verify_admissibility(observed_slot, max_slot_skew)?;
+        evidence.verify_admissibility(expected, observed_slot, max_slot_skew)?;
 
         // 2. Locate disputed cell (automatic for cheating workers; explicit for honest-exoneration tests).
         let (row_t, col_j) = match explicit_cell {
@@ -1426,6 +1427,51 @@ impl<'a> StreamDisputeChallenger<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn validate_court_case_identity(
+        &self,
+        st: &[u8],
+        evidence: &PendingDispute58Evidence,
+        worker: &Address,
+        challenger: &Address,
+        source_record: Option<Address>,
+        row_t: usize,
+        col_j: usize,
+    ) -> Result<(), String> {
+        if st.len() != DISPUTE58_STATE_LEN {
+            return Err("malformed Dispute58 state length".into());
+        }
+        let expected_roots = [
+            (off::RECEIPT_DIGEST, evidence.receipt.digest()),
+            (off::WORKER, worker.to_bytes()),
+            (off::CHALLENGER, challenger.to_bytes()),
+            (off::SOURCE_RECORD, source_record.map(|a| a.to_bytes()).unwrap_or([0u8; 32])),
+            (off::W_MAT_ROOT, self.model.w_mat_root()),
+            (off::H_MAT_ROOT, self.model.h_mat_root()),
+            (off::QUERY_ROOT, evidence.receipt.receipt.query_root),
+            (off::KSK_ROOT, evidence.receipt.receipt.ksk_root),
+            (off::Y_ROOT, evidence.receipt.receipt.y_root),
+            (off::B_STAR_ROOT, evidence.receipt.receipt.b_star_root),
+        ];
+        for (at, expected) in expected_roots {
+            if st[at..at + 32] != expected {
+                return Err(format!("on-chain Dispute58 case identity mismatch at byte {at}"));
+            }
+        }
+        if st[off::SCALE_MODE] != self.model.scale_mode as u8
+            || st[off::SCALE_SHIFT_S] != self.model.scale_shift_s as u8
+            || state_u32(st, off::M_ROWS) != self.m_rows as u32
+            || state_u32(st, off::DIM_K) != self.model.dim_k as u32
+            || state_u32(st, off::DIM_N) != self.model.dim_n as u32
+            || state_u32(st, off::CASE_A_LEN) != self.model.case_a_len as u32
+            || state_u32(st, off::ROW_T) != row_t as u32
+            || state_u32(st, off::COL_J) != col_j as u32
+        {
+            return Err("on-chain Dispute58 case dimensions or disputed cell mismatch".into());
+        }
+        Ok(())
+    }
+
     /// Drive this evidence through the 2-round `(Coarse, Fine)` `Dispute58` court on any
     /// [`DisputeTxExecutor`]: a live cluster over JSON-RPC ([`crate::chain::RpcChainClient`]) or an
     /// in-process SBF VM. The driver is a function of the on-chain case state alone: each turn
@@ -1445,6 +1491,7 @@ impl<'a> StreamDisputeChallenger<'a> {
     pub fn drive_dispute58_with_executor<E: DisputeTxExecutor + ?Sized>(
         &self,
         evidence: &PendingDispute58Evidence,
+        expected: &StreamReceiptExpectation,
         exec: &mut E,
         court_id: Address,
         opening: &Dispute58Opening,
@@ -1455,7 +1502,7 @@ impl<'a> StreamDisputeChallenger<'a> {
         explicit_cell: Option<(usize, usize)>,
         force_case: Option<CaseKind>,
     ) -> Result<Dispute58ChainOutcome, String> {
-        evidence.verify_admissibility(observed_slot, max_slot_skew)?;
+        evidence.verify_admissibility(expected, observed_slot, max_slot_skew)?;
         let worker_addr = Address::new_from_array(evidence.receipt.receipt.worker);
         let (in_process, strategy) = match counterparty {
             Dispute58Counterparty::InProcess { worker, strategy } => {
@@ -1602,6 +1649,7 @@ impl<'a> StreamDisputeChallenger<'a> {
                     dispute58_program_pda(&court_id, program_id, &worker_addr, &receipt_digest, &chal_addr);
                 (pda, Some(bond_dispute_record_pda(program_id, &pda)))
             }
+            Dispute58Opening::Resume { pda, source_record } => (*pda, *source_record),
         };
 
         let lie_step = match strategy {
@@ -1616,6 +1664,17 @@ impl<'a> StreamDisputeChallenger<'a> {
         for _ in 0..COURT_MAX_TURNS {
             let st = court_state(&*exec, &pda)?;
             let status = check_state_magic(&st).map_err(|e| format!("{e:?}"))?;
+            self.validate_court_case_identity(
+                &st,
+                evidence,
+                &worker_addr,
+                &chal_addr,
+                source_record,
+                row_t,
+                col_j,
+            )?;
+            (case_kind, picked_chunk) =
+                recover_court_progress(&st, status, case_kind, picked_chunk)?;
             match status {
                 Dispute58Status::SlashWorker | Dispute58Status::ExonerateWorker => {
                     decided = Some(st);
@@ -1698,10 +1757,17 @@ impl<'a> StreamDisputeChallenger<'a> {
                     case_kind = kind;
                 }
                 Dispute58Status::WaitingPickChunk => {
-                    let c_star = self
-                        .pick_bad_chunk_args(&st, case_kind, row_t, col_j)
-                        .map(|(c, _)| c)
-                        .unwrap_or(0);
+                    let c_star = match self.pick_bad_chunk_args(&st, case_kind, row_t, col_j) {
+                        Some((c, _)) => c,
+                        // An honest challenge still needs a valid chunk to elicit the fine round
+                        // and reach exoneration. This is not recovery from an unknown case/chunk.
+                        None if self.honest_dots(case_kind, row_t, col_j).is_some() => 0,
+                        None => {
+                            return Err(
+                                "cannot pick a Dispute58 chunk without selected-case honest dots".into(),
+                            )
+                        }
+                    };
                     court_send(
                         exec,
                         &mut log,
@@ -1829,6 +1895,7 @@ impl<'a> StreamDisputeChallenger<'a> {
     pub fn drive_dispute58_on_litesvm(
         &self,
         evidence: &PendingDispute58Evidence,
+        expected: &StreamReceiptExpectation,
         svm: &mut litesvm::LiteSVM,
         court_id: Address,
         challenger: &Keypair,
@@ -1842,6 +1909,7 @@ impl<'a> StreamDisputeChallenger<'a> {
         let mut exec = crate::chain::LiteSvmDisputeExecutor(svm);
         self.drive_dispute58_with_executor(
             evidence,
+            expected,
             &mut exec,
             court_id,
             &Dispute58Opening::Standalone { worker_open_sig: None },
@@ -1931,6 +1999,12 @@ pub enum Dispute58Opening {
         h_manifest: Option<ManifestProof>,
         pq_step_rows: u8,
     },
+    /// Resume an existing case after a challenger restart without submitting another open. The
+    /// driver validates the fetched state's complete case identity before making any move.
+    Resume {
+        pda: Address,
+        source_record: Option<Address>,
+    },
 }
 
 /// Who answers the worker's rounds of a driven case.
@@ -2014,6 +2088,79 @@ fn state_u32(st: &[u8], at: usize) -> u32 {
 
 fn state_u64(st: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(st[at..at + 8].try_into().expect("8 bytes"))
+}
+
+/// Recover the selected case and picked chunk from the fetched court state after a restart, while
+/// ensuring a live process cannot silently disagree with the chain about either value.
+fn recover_court_progress(
+    st: &[u8],
+    status: Dispute58Status,
+    local_case: CaseKind,
+    local_picked: Option<usize>,
+) -> Result<(CaseKind, Option<usize>), String> {
+    if st.len() != DISPUTE58_STATE_LEN {
+        return Err("malformed Dispute58 state length while recovering progress".into());
+    }
+    let chain_case = CaseKind::from_u8(st[off::CASE_KIND])
+        .ok_or_else(|| "malformed Dispute58 CASE_KIND".to_string())?;
+    let case_required = matches!(
+        status,
+        Dispute58Status::WaitingWorkerCoarse
+            | Dispute58Status::WaitingPickChunk
+            | Dispute58Status::WaitingWorkerFine
+            | Dispute58Status::FinePosted
+    );
+    if case_required && chain_case == CaseKind::Unselected {
+        return Err(format!("{status:?} has no selected CASE_KIND"));
+    }
+    if matches!(
+        status,
+        Dispute58Status::Uninitialized
+            | Dispute58Status::WaitingBStar
+            | Dispute58Status::WaitingWorkerY
+            | Dispute58Status::WaitingSelectCase
+    ) && chain_case != CaseKind::Unselected
+    {
+        return Err(format!("{status:?} unexpectedly has a selected CASE_KIND"));
+    }
+    let case_kind = match (local_case, chain_case) {
+        (CaseKind::Unselected, chain) => chain,
+        (local, chain) if local == chain => local,
+        (local, chain) => {
+            return Err(format!(
+                "local Dispute58 case {local:?} disagrees with on-chain CASE_KIND {chain:?}"
+            ))
+        }
+    };
+
+    let fine_count = st[off::FINE_COUNT] as usize;
+    let pick_required = matches!(status, Dispute58Status::WaitingWorkerFine | Dispute58Status::FinePosted);
+    if !pick_required && fine_count == 0 {
+        if local_picked.is_some() {
+            return Err("local picked chunk exists before the on-chain pick".into());
+        }
+        return Ok((case_kind, None));
+    }
+
+    let coarse_count = st[off::COARSE_COUNT] as usize;
+    let total_steps = state_u32(st, off::TOTAL_STEPS) as usize;
+    let chain_picked = state_u32(st, off::PICKED_CHUNK) as usize;
+    if coarse_count == 0
+        || total_steps == 0
+        || chain_picked >= coarse_count
+        || fine_count == 0
+        || fine_count > FINE_STEPS
+    {
+        return Err("malformed Dispute58 picked-chunk state".into());
+    }
+    let remaining = total_steps.saturating_sub(chain_picked * FINE_STEPS);
+    if remaining == 0 || fine_count != remaining.min(FINE_STEPS) {
+        return Err("Dispute58 FINE_COUNT is inconsistent with PICKED_CHUNK/TOTAL_STEPS".into());
+    }
+    if local_picked.is_some_and(|local| local != chain_picked) {
+        return Err("local picked chunk disagrees with on-chain PICKED_CHUNK".into());
+    }
+    Ok((case_kind, Some(chain_picked)))
 }
 
 /// Submit one court transaction after checking it fits a legacy packet.
@@ -2287,6 +2434,20 @@ pub enum WorkerCourtStrategy {
     WithholdFine,
 }
 
+/// Independently trusted identity and dimensions a signed stream receipt must carry. Callers must
+/// construct this from their pinned worker/configuration and requested projection, never from the
+/// receipt being admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiptExpectation<W> {
+    pub worker: W,
+    pub model_id: u64,
+    pub matrix_idx: u32,
+    pub m_rows: u32,
+}
+
+pub type StreamReceiptExpectation = ReceiptExpectation<[u8; 32]>;
+pub type Ed448StreamReceiptExpectation = ReceiptExpectation<Ed448VerifyingKey>;
+
 /// Complete `Dispute58`-admissible evidence bundle captured during a confidential `StreamReinsPIRe`
 /// inference projection (`DirectStreamSketch` pre-decrypt rejection at `sk_reads == 0`, or optional
 /// honest audit capture).
@@ -2373,7 +2534,21 @@ impl PendingDispute58Evidence {
     /// verifies worker signature, client `QAUTH` signature, `(query_root, ksk_root, b_star_root)`
     /// parity with `(query, ksk_upload, response)`, slot freshness, and exact 2-signature Solana
     /// `Ed25519SigVerify` precompile coverage (`ix_stream_receipt_sig`).
-    pub fn verify_admissibility(&self, observed_slot: u64, max_skew: u64) -> Result<(), String> {
+    pub fn verify_admissibility(
+        &self,
+        expected: &StreamReceiptExpectation,
+        observed_slot: u64,
+        max_skew: u64,
+    ) -> Result<(), String> {
+        let r = &self.receipt.receipt;
+        if self.model_id != expected.model_id || self.matrix_idx != expected.matrix_idx {
+            return Err("evidence model_id/matrix_idx mismatch against independent expectation".into());
+        }
+        if (r.worker, r.model_id, r.matrix_idx, r.m_rows)
+            != (expected.worker, expected.model_id, expected.matrix_idx, expected.m_rows)
+        {
+            return Err("receipt worker/model_id/matrix_idx/m_rows mismatch against independent expectation".into());
+        }
         self.receipt
             .verify_against_client_auth(&self.auth, &self.response, observed_slot, max_skew)
             .map_err(|e| e.to_string())?;
@@ -3290,12 +3465,10 @@ pub fn verify_packed_ed448_slash_attribution(
     epoch: u64,
     pq_root: [u8; 32],
     aux_proof_bytes: &[u8],
-    expected_worker_ed448_pk: Option<Ed448VerifyingKey>,
+    expected_worker_ed448_pk: Ed448VerifyingKey,
 ) -> Result<PackedEd448SlashVerification, String> {
-    if let Some(exp_pk) = expected_worker_ed448_pk {
-        if receipt.worker != exp_pk {
-            return Err("WorkerStreamReceipt Ed448 key does not match expected worker".into());
-        }
+    if receipt.worker != expected_worker_ed448_pk {
+        return Err("WorkerStreamReceipt Ed448 key does not match expected worker".into());
     }
     let proof = AttestedFraudProof::for_column(
         receipt,
@@ -3430,9 +3603,20 @@ impl PendingPackedDispute58Evidence {
     pub fn verify_admissibility(
         &self,
         model: &PackedModelCommitments,
+        expected: &Ed448StreamReceiptExpectation,
+        expected_worker_ed25519: &[u8; 32],
         observed_slot: u64,
         max_skew: u64,
     ) -> Result<(), String> {
+        let r = &self.worker_receipt;
+        if self.model_id != expected.model_id
+            || self.matrix_idx != expected.matrix_idx
+            || &self.worker_ed25519 != expected_worker_ed25519
+            || (r.worker, r.model_id, r.matrix_idx, r.m_rows)
+                != (expected.worker, expected.model_id, expected.matrix_idx, expected.m_rows)
+        {
+            return Err("packed worker/model_id/matrix_idx/m_rows mismatch against independent expectation".into());
+        }
         let r_count = self.query.packed_rows;
         if r_count == 0
             || r_count != model.packed_rows
@@ -3470,7 +3654,7 @@ impl PendingPackedDispute58Evidence {
         if self.worker_receipt.m_rows as usize != r_count {
             return Err("WorkerStreamReceipt m_rows != packed_rows".into());
         }
-        let worker_vk = VerifyingKey::from_bytes(&self.worker_ed25519)
+        let worker_vk = VerifyingKey::from_bytes(expected_worker_ed25519)
             .map_err(|_| "invalid worker Ed25519 verifying key".to_string())?;
         let receipt_digest = self.worker_receipt.digest();
         let w_mat_root = model.w_mat_root();
@@ -3495,7 +3679,7 @@ impl PendingPackedDispute58Evidence {
                 model.scale_mode,
                 model.scale_shift_s,
                 &receipt_digest,
-                &self.worker_ed25519,
+                expected_worker_ed25519,
                 &w_mat_root,
                 &h_row_root,
                 &q_row_root,
@@ -3721,6 +3905,8 @@ impl<'a> PackedStreamDisputeChallenger<'a> {
     pub fn drive_standalone_dispute58(
         &self,
         evidence: &PendingPackedDispute58Evidence,
+        expected: &Ed448StreamReceiptExpectation,
+        expected_worker_ed25519: &[u8; 32],
         challenger: Address,
         start_slot: u64,
         observed_slot: u64,
@@ -3729,7 +3915,13 @@ impl<'a> PackedStreamDisputeChallenger<'a> {
         explicit_cell: Option<(usize, usize)>,
         force_case: Option<CaseKind>,
     ) -> Result<PackedDispute58Outcome, String> {
-        evidence.verify_admissibility(self.model, observed_slot, max_slot_skew)?;
+        evidence.verify_admissibility(
+            self.model,
+            expected,
+            expected_worker_ed25519,
+            observed_slot,
+            max_slot_skew,
+        )?;
         let standalone_proof =
             self.build_standalone_dispute58_proof(evidence, challenger, start_slot, explicit_cell)?;
         let row_slot = standalone_proof.row_slot;
@@ -3743,7 +3935,7 @@ impl<'a> PackedStreamDisputeChallenger<'a> {
             evidence.ed448_epoch,
             evidence.ed448_pq_root,
             &aux_bytes,
-            Some(evidence.worker_receipt.worker),
+            expected.worker,
         )?;
 
         // Project to row slot `row_slot` (`m_rows = 1`) for the exact 2-round Dispute58 court!
@@ -4017,6 +4209,68 @@ mod tests {
     use dark_pouw::stream_reinspire::{h_col_root, h_matrix_root, StreamSession};
     use dark_pouw::xof::SeedSource;
     use dreggference_wire::col_dispute::ptq1_0_encode;
+
+    #[test]
+    fn restart_progress_recovers_nonzero_chunk_and_rejects_inconsistent_state() {
+        let mut st = vec![0u8; DISPUTE58_STATE_LEN];
+        st[off::STATUS] = Dispute58Status::FinePosted as u8;
+        st[off::CASE_KIND] = CaseKind::CaseBMatmul as u8;
+        st[off::COARSE_COUNT] = 4;
+        st[off::FINE_COUNT] = FINE_STEPS as u8;
+        st[off::TOTAL_STEPS..off::TOTAL_STEPS + 4].copy_from_slice(&100u32.to_le_bytes());
+        st[off::PICKED_CHUNK..off::PICKED_CHUNK + 4].copy_from_slice(&2u32.to_le_bytes());
+
+        let (case, picked) = recover_court_progress(
+            &st,
+            Dispute58Status::FinePosted,
+            CaseKind::Unselected,
+            None,
+        )
+        .expect("restart must recover the selected case and nonzero picked chunk");
+        assert_eq!(case, CaseKind::CaseBMatmul);
+        assert_eq!(picked, Some(2));
+        assert_eq!(
+            recover_court_progress(&st, Dispute58Status::FinePosted, case, picked).unwrap(),
+            (CaseKind::CaseBMatmul, Some(2))
+        );
+        assert!(recover_court_progress(
+            &st,
+            Dispute58Status::FinePosted,
+            CaseKind::CaseAPacking,
+            None,
+        )
+        .is_err());
+        assert!(recover_court_progress(&st, Dispute58Status::FinePosted, case, Some(0)).is_err());
+
+        let mut no_case = st.clone();
+        no_case[off::CASE_KIND] = CaseKind::Unselected as u8;
+        assert!(recover_court_progress(
+            &no_case,
+            Dispute58Status::FinePosted,
+            CaseKind::Unselected,
+            None,
+        )
+        .is_err());
+        let mut bad_chunk = st.clone();
+        bad_chunk[off::PICKED_CHUNK..off::PICKED_CHUNK + 4]
+            .copy_from_slice(&4u32.to_le_bytes());
+        assert!(recover_court_progress(
+            &bad_chunk,
+            Dispute58Status::FinePosted,
+            CaseKind::Unselected,
+            None,
+        )
+        .is_err());
+        let mut bad_fine_count = st;
+        bad_fine_count[off::FINE_COUNT] = 31;
+        assert!(recover_court_progress(
+            &bad_fine_count,
+            Dispute58Status::FinePosted,
+            CaseKind::Unselected,
+            None,
+        )
+        .is_err());
+    }
 
     fn make_real_ptq1_worker(k: usize, n: usize, seed_init: u64) -> Ptq1MatrixWorker {
         let k_tiles = k / TILE;
@@ -4863,11 +5117,40 @@ mod tests {
             response: resp,
             worker_defense: Some(defense),
         };
+        let expected = StreamReceiptExpectation {
+            worker: worker_sk.verifying_key().to_bytes(),
+            model_id: 9,
+            matrix_idx: 4,
+            m_rows: 2,
+        };
+        ev.verify_admissibility(&expected, 5_005, 10).unwrap();
+
+        let stranger = SigningKey::from_bytes(&[0x53; 32]);
+        let mut wrong_worker = ev.clone();
+        wrong_worker.receipt = SignedStreamReceipt::sign(wrong_worker.receipt.receipt, &stranger);
+        assert!(wrong_worker.verify_admissibility(&expected, 5_005, 10).is_err());
+        for field in 0..3 {
+            let mut wrong = ev.clone();
+            match field {
+                0 => wrong.receipt.receipt.model_id += 1,
+                1 => wrong.receipt.receipt.matrix_idx += 1,
+                _ => wrong.receipt.receipt.m_rows = 1,
+            }
+            // Keep each negative receipt cryptographically valid: admission must fail on the
+            // independent expectation, not on the re-signed body.
+            wrong.receipt = SignedStreamReceipt::sign(wrong.receipt.receipt, &worker_sk);
+            let err = wrong
+                .verify_admissibility(&expected, 5_005, 10)
+                .expect_err("wrong model/matrix/rows must not be admitted");
+            assert!(err.contains("independent expectation"), "unexpected error: {err}");
+        }
+
         let chal = ev.challenger(&model_commits).unwrap();
         assert_eq!(chal.locate_bad_cell(), Some((1, 139)));
         let outcome = chal
             .drive_dispute58_court(
                 &ev,
+                &expected,
                 Address::new_from_array([0xDD; 32]),
                 Address::new_from_array([0xEE; 32]),
                 Address::new_from_array([0x22; 32]),
@@ -5098,6 +5381,14 @@ mod tests {
             }
         };
 
+        let expected = Ed448StreamReceiptExpectation {
+            worker: worker_ed448.verifying_key(),
+            model_id: 7,
+            matrix_idx: layer_idx as u32,
+            m_rows: packed_rows as u32,
+        };
+        let expected_worker_ed25519 = worker_ed25519.verifying_key().to_bytes();
+
         // 1. Case B (matmul lie) on packed row slot 3, col 139 (second ring block!)
         let mut resp_b = honest_resp.clone();
         let mut y_b = honest_scan.y().to_vec();
@@ -5107,9 +5398,19 @@ mod tests {
         let ev_b = build_ev(1, resp_b, y_b);
         let chal_b = ev_b.challenger(&model).unwrap();
         assert_eq!(chal_b.locate_bad_cell(), Some((3, 139)));
+        let mut wrong_expected = expected;
+        wrong_expected.worker = Ed448SigningKey::from_seed([0x99; 57]).verifying_key();
+        assert!(ev_b
+            .verify_admissibility(&model, &wrong_expected, &expected_worker_ed25519, 1_003, 16)
+            .is_err());
+        assert!(ev_b
+            .verify_admissibility(&model, &expected, &[0x99; 32], 1_003, 16)
+            .is_err());
         let out_b = chal_b
             .drive_standalone_dispute58(
                 &ev_b,
+                &expected,
+                &expected_worker_ed25519,
                 challenger,
                 1_010,
                 1_003,
@@ -5142,6 +5443,8 @@ mod tests {
         let out_a = chal_a
             .drive_standalone_dispute58(
                 &ev_a,
+                &expected,
+                &expected_worker_ed25519,
                 challenger,
                 1_020,
                 1_003,
@@ -5165,6 +5468,8 @@ mod tests {
             let out_h = chal_h
                 .drive_standalone_dispute58(
                     &ev_h,
+                    &expected,
+                    &expected_worker_ed25519,
                     challenger,
                     1_030,
                     1_003,

@@ -185,6 +185,9 @@ impl DsketchWriter {
     }
 
     pub fn append_packed(&mut self, name: &str, rec: &PackedSketchRecord) -> Result<usize, DsketchError> {
+        if rec.sketch.is_retired() {
+            return Err(DsketchError::Record(BundleError::Retired));
+        }
         let body = rec.encode().map_err(DsketchError::Record)?;
         self.append(name, DsketchKind::Packed, &body)?;
         Ok(body.len())
@@ -340,7 +343,11 @@ impl DsketchReader {
     }
 
     pub fn load_packed(&mut self, name: &str) -> Result<PackedSketchRecord, DsketchError> {
-        PackedSketchRecord::decode(&self.read_kind(name, DsketchKind::Packed)?).map_err(DsketchError::Record)
+        let record = PackedSketchRecord::decode(&self.read_kind(name, DsketchKind::Packed)?).map_err(DsketchError::Record)?;
+        if record.sketch.is_retired() {
+            return Err(DsketchError::Retired(name.to_string()));
+        }
+        Ok(record)
     }
 
     pub fn load_direct(&mut self, name: &str) -> Result<SketchBundle, DsketchError> {
@@ -1127,9 +1134,9 @@ mod tests {
         // Zero every residue of the body (mask, two probes, their images): `0 == 0` for every reply.
         let mut bytes = forged.encode().unwrap();
         let residues = 2 * layer.out_blocks * p.n + 2 * rows * n_cols + 2 * rows * k + rows * 2 * p.ell * p.n;
-        let at = bytes.len() - (residues * 58).div_ceil(8);
+        let at = bytes.len() - 32 - (residues * 58).div_ceil(8);
         bytes[at..].fill(0);
-        assert!(matches!(PackedSketchRecord::decode(&bytes), Err(BundleError::Invalid)));
+        assert!(matches!(PackedSketchRecord::decode(&bytes), Err(BundleError::Integrity)));
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vacuous.dsketch");
@@ -1138,7 +1145,7 @@ mod tests {
         writer.finish().unwrap();
         assert!(matches!(
             DsketchReader::open(&path).unwrap().load_packed("blk.0.w"),
-            Err(DsketchError::Record(BundleError::Invalid))
+            Err(DsketchError::Record(BundleError::Integrity))
         ));
     }
 

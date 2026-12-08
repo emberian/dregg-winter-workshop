@@ -64,6 +64,12 @@ impl LiteSvmChainClient {
         self.set_raw_account(pdata, bytes, loader_program_address())
     }
 
+    /// Every account this client created or a confirmed transaction wrote: the set
+    /// [`ChainClient::get_program_accounts`] scans.
+    pub fn indexed_addresses(&self) -> impl Iterator<Item = Address> + '_ {
+        self.indexed_accounts.iter().copied()
+    }
+
     pub fn warp_to_slot(&mut self, slot: u64) {
         let mut clock = self.svm.get_sysvar::<Clock>();
         clock.slot = slot;

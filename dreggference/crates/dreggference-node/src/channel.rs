@@ -103,6 +103,8 @@ pub enum PqTabSessionError {
     FeeTooHigh { fee: u64, max: u64 },
     #[error("compact b*-only pre-decrypt check failed on row {row}; no tick was released")]
     CompactCheckFailed { row: u32 },
+    #[error("invalid tab terms: {0}")]
+    InvalidTerms(&'static str),
     #[error("tab deposit exhausted: {owed} atoms owed, {deposit} deposited")]
     Exhausted { owed: u64, deposit: u64 },
     #[error("tab session file {path}: {reason}")]
@@ -186,7 +188,7 @@ const PQ_TAB_SESSION_VERSION: u32 = 2;
 
 /// Write `bytes` to `path` with mode `0600` through a sibling temp file, `fsync`, and `rename`,
 /// then `fsync` the directory, so a reader sees either the old or the new session.
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -213,6 +215,42 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// Stable sidecar used for the session's advisory lock. Locking the JSON inode itself would not
+/// survive `write_private_atomic`'s rename: another process could lock the replacement inode.
+struct SessionFileLock {
+    _file: std::fs::File,
+}
+
+impl SessionFileLock {
+    fn acquire(path: &Path) -> Result<Self, PqTabSessionError> {
+        use std::os::unix::io::AsRawFd;
+
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        let error = |reason: String| PqTabSessionError::SessionFile {
+            path: path.to_path_buf(),
+            reason,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| error(format!("open session lock {}: {e}", lock_path.display())))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(error(format!(
+                "session lock {} is already held or could not be acquired: {e}",
+                lock_path.display()
+            )));
+        }
+        Ok(Self { _file: file })
+    }
+}
+
 /// Payer side of a `DRGTAB01` escrow.
 pub struct PqTabPayer {
     program: Address,
@@ -231,6 +269,7 @@ pub struct PqTabPayer {
     accepted_fee: u64,
     next_seq: u64,
     session_path: Option<PathBuf>,
+    session_lock: Option<SessionFileLock>,
     /// Ticks and sequence numbers the session file may record ahead of the last release
     /// ([`Self::with_release_lease`]); `0` writes the file on every release.
     release_lease: u32,
@@ -262,6 +301,12 @@ impl PqTabPayer {
         token: Option<(TabToken, Address)>,
         pay_seed: [u8; 32],
     ) -> Result<Self, PqTabSessionError> {
+        if terms.unit_price == 0 {
+            return Err(PqTabSessionError::InvalidTerms("unit_price must be positive"));
+        }
+        u64::from(terms.max_ticks)
+            .checked_mul(terms.unit_price)
+            .ok_or(PqTabSessionError::InvalidTerms("max_ticks * unit_price overflows u64"))?;
         let pay_seed = Zeroizing::new(pay_seed);
         let tab = pq_tab_pda(&program, payer, &terms.nonce).0;
         let chain_id = pq_tab_chain_id(
@@ -306,6 +351,7 @@ impl PqTabPayer {
             accepted_fee: 0,
             next_seq: 1,
             session_path: None,
+            session_lock: None,
             release_lease: 0,
             qauth_next: 1,
             qauth_reserved: 1,
@@ -366,6 +412,7 @@ impl PqTabPayer {
             accepted_fee: 0,
             next_seq: 1,
             session_path: None,
+            session_lock: None,
             release_lease: 0,
             qauth_next: 1,
             qauth_reserved: 1,
@@ -393,15 +440,17 @@ impl PqTabPayer {
         self.payword_id
     }
 
-    /// Bind this session to `path` and write it there. Every later release rewrites the file
-    /// before the tick is returned.
+    /// Bind this session to `path`, take its exclusive advisory lock, and write it there. Every
+    /// later release rewrites the file before the tick is returned. The lock is held until drop.
     pub fn persist_to(mut self, path: impl Into<PathBuf>) -> Result<Self, PqTabSessionError> {
         let path = path.into();
+        let session_lock = SessionFileLock::acquire(&path)?;
         let exact = (self.stream.ticks_emitted(), self.accepted_fee, self.next_seq);
         self.write_session(&path, exact.0, exact.1, exact.2, 0)?;
         self.durable = Some(exact);
         self.durable_lease = 0;
         self.session_path = Some(path);
+        self.session_lock = Some(session_lock);
         Ok(self)
     }
 
@@ -433,8 +482,10 @@ impl PqTabPayer {
     }
 
     /// Reload the session written at `path`, positioned after the ticks it already released.
+    /// A second live session owning the same path is refused before the file is read.
     pub fn resume(path: impl Into<PathBuf>) -> Result<Self, PqTabSessionError> {
         let path = path.into();
+        let session_lock = SessionFileLock::acquire(&path)?;
         let bad = |reason: String| PqTabSessionError::SessionFile {
             path: path.clone(),
             reason,
@@ -531,6 +582,7 @@ impl PqTabPayer {
         session.durable_lease = file.lease;
         session.release_lease = file.lease;
         session.session_path = Some(path);
+        session.session_lock = Some(session_lock);
         Ok(session)
     }
 
@@ -756,24 +808,35 @@ impl PqTabPayer {
             })?;
         let target = owed.div_ceil(self.open.unit_price) as u32;
         let ticks = target.max(self.stream.ticks_emitted());
-        let seq = self.next_seq + 1;
+        let seq = if accept {
+            self.next_seq
+                .checked_add(1)
+                .ok_or(PqTabSessionError::Stream(TabVoucherError::StaleOrReplayTick))?
+        } else {
+            self.next_seq
+        };
         if let Some(path) = &self.session_path {
             let covered = self.durable.is_some_and(|(t, f, s)| {
                 let lease = u64::from(self.durable_lease);
                 ticks <= t.saturating_add(self.durable_lease)
-                    && owed <= f.saturating_add(lease.saturating_mul(self.open.unit_price))
-                    && seq <= s.saturating_add(lease)
+                    && (!accept
+                        || (owed <= f.saturating_add(lease.saturating_mul(self.open.unit_price))
+                            && seq <= s.saturating_add(lease)))
             });
             if !covered {
                 let lease = self.release_lease.min(self.open.max_ticks.saturating_sub(ticks));
-                self.write_session(path, ticks, owed, seq, lease)?;
-                self.durable = Some((ticks, owed, seq));
+                // A prepay releases ticks but does not accept an answer. Persisting `owed` here
+                // would bill the same fee again when a crashed session retries that answer.
+                let (durable_fee, durable_seq) =
+                    if accept { (owed, seq) } else { (self.accepted_fee, self.next_seq) };
+                self.write_session(path, ticks, durable_fee, durable_seq, lease)?;
+                self.durable = Some((ticks, durable_fee, durable_seq));
                 self.durable_lease = lease;
             }
         }
         if accept {
             self.accepted_fee = owed;
-            self.next_seq += 1;
+            self.next_seq = seq;
         }
         let mut frames = Vec::new();
         while self.stream.ticks_emitted() < target {
@@ -1238,6 +1301,7 @@ pub struct AnonPoolMerkleProof {
 
 /// Authoritative off-chain `DRGPOOL2` pool mirror paired with `SparseAnonPoolTree`,
 /// `PoolVaultState` conservation tracking, and `PoolNullifierRecord` double-spend protection.
+#[derive(Clone)]
 pub struct AnonPoolLedger {
     program_id: Address,
     cluster_genesis: [u8; 32],
@@ -2024,6 +2088,82 @@ mod tests {
     }
 
     #[test]
+    fn pq_tab_payer_rejects_zero_price_and_deposit_overflow() {
+        let program = Address::new_from_array([3; 32]);
+        let payer = Address::new_from_array([4; 32]);
+        let worker = Address::new_from_array([5; 32]);
+        for bad in [
+            PqTabTerms { unit_price: 0, ..terms() },
+            PqTabTerms { unit_price: u64::MAX, ..terms() },
+        ] {
+            assert!(matches!(
+                PqTabPayer::new(program, &payer, worker, bad, None, [8; 32]),
+                Err(PqTabSessionError::InvalidTerms(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn prepay_crash_image_does_not_bill_an_unanswered_fee_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tab.session");
+        let crash_path = dir.path().join("tab-crashed.session");
+        let program = Address::new_from_array([3; 32]);
+        let payer = Address::new_from_array([4; 32]);
+        let worker = Address::new_from_array([5; 32]);
+        let mut session = PqTabPayer::new(program, &payer, worker, terms(), None, [8; 32])
+            .unwrap()
+            .persist_to(&path)
+            .unwrap();
+        assert_eq!(session.prepay(30).unwrap().last().unwrap().tick, 3);
+        // Copy the write-ahead image before Drop can reconcile any lease, emulating a hard crash.
+        std::fs::copy(&path, &crash_path).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&crash_path).unwrap()).unwrap();
+        assert_eq!(raw["accepted_fee"], 0);
+        assert_eq!(raw["next_seq"], 1);
+        drop(session);
+
+        let mut resumed = PqTabPayer::resume(&crash_path).unwrap();
+        assert_eq!(
+            (resumed.released_ticks(), resumed.accepted_fee(), resumed.next_seq()),
+            (3, 0, 1)
+        );
+        assert!(resumed.prepay(30).unwrap().is_empty());
+        assert_eq!((resumed.accepted_fee(), resumed.next_seq()), (0, 1));
+        assert!(resumed.pay(30).unwrap().is_empty());
+        assert_eq!((resumed.accepted_fee(), resumed.next_seq()), (30, 2));
+    }
+
+    #[test]
+    fn file_backed_payer_has_one_exclusive_session_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tab.session");
+        let program = Address::new_from_array([3; 32]);
+        let payer = Address::new_from_array([4; 32]);
+        let worker = Address::new_from_array([5; 32]);
+        let first = PqTabPayer::new(program, &payer, worker, terms(), None, [8; 32])
+            .unwrap()
+            .persist_to(&path)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let error = PqTabPayer::resume(&path).err().expect("second resume must fail");
+        assert!(matches!(
+            error,
+            PqTabSessionError::SessionFile { ref reason, .. } if reason.contains("lock")
+        ));
+        let second = PqTabPayer::new(program, &payer, worker, terms(), None, [8; 32]).unwrap();
+        assert!(matches!(
+            second.persist_to(&path),
+            Err(PqTabSessionError::SessionFile { .. })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(first);
+        assert!(PqTabPayer::resume(&path).is_ok());
+    }
+
+    #[test]
     fn pool_open_worker_terms_refuse_short_and_tiny_escrows() {
         let pool_terms = |expiry_slot| PoolTabTerms {
             pay_root: [1; 32],
@@ -2179,7 +2319,10 @@ mod tests {
         assert_eq!(on_disk(&path), (10, 10 * unit, 11));
 
         // A hard crash resumes at tick 10, not at tick 18: unused lease ticks are not gifted.
-        let crashed = PqTabPayer::resume(&path).unwrap();
+        // Resume a copied crash image while the live session still owns the original lock.
+        let crash_path = dir.path().join("tab-crashed.session");
+        std::fs::copy(&path, &crash_path).unwrap();
+        let crashed = PqTabPayer::resume(&crash_path).unwrap();
         assert_eq!(crashed.released_ticks(), 10);
         drop(crashed);
 
@@ -2268,8 +2411,10 @@ mod tests {
         assert_eq!(on_disk["accepted_fee"], 30);
         assert_eq!(on_disk["next_seq"], 2);
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        // No temp file is left behind.
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // No temp file is left behind; the stable sidecar lock is intentionally retained.
+        assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")
+        }));
         drop(s);
 
         let mut resumed = PqTabPayer::resume(&path).unwrap();
