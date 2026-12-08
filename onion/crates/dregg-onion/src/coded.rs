@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `DRGCODE1`: zero-retry `k`-of-`n` erasure-coded transport striped across relay-disjoint
-//! `DRGHOR02` circuits in a single conveyor tick.
+//! `DRGHOR03` post-quantum circuits in a single conveyor tick.
 //!
 //! A payload is split into `k` data shards and extended with `m` parity shards by a systematic
 //! Cauchy Reed-Solomon code over `GF(2^8)`. Each of the `n = k + m` shards is sealed with its own
@@ -42,7 +42,7 @@ pub const CODED_PROTOCOL_TAG: &[u8] = b"DRGCODE1";
 pub const CODED_SURB_BUNDLE_MAGIC: &[u8; 8] = b"DRGSURB1";
 /// Header length of an in-band return-SURB bundle: `magic[8] || reply_tick_id u64 LE || surb_count u8 || reserved[3]`.
 pub const CODED_SURB_HEADER_LEN: usize = 20;
-/// Serialized length of one in-band return-SURB entry: `cohort_id u32 LE || SurbEnvelope[548]`.
+/// Serialized length of one in-band return-SURB entry: `cohort_id u32 LE || SurbEnvelope[3692]`.
 pub const CODED_SURB_ENTRY_LEN: usize = 4 + SURB_ENVELOPE_LEN;
 /// Shard header: `stripe_id[16] || k u8 || m u8 || index u8 || dir u8 || payload_len u32 LE`.
 ///

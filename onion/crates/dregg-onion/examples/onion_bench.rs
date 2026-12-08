@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Relay setup-path cost microbenchmark (per-packet relay CPU for honest setups, junk envelopes,
-//! forged and replayed `EpochPass` stamps, and the primitives they decompose into), plus the cost
-//! and single-tick delivery probability of `DRGCODE1` coded striping across disjoint circuits.
+//! Relay setup-path cost microbenchmark (per-packet relay CPU for honest `DRGHOR03` + `DRGSTMP2`
+//! setups, junk envelopes, forged and replayed `EpochPass` stamps, and the primitives they
+//! decompose into), plus `DRGCODE1` coded striping across disjoint post-quantum circuits.
 //!
 //! Run: `cargo run --release -p dregg-onion --example onion_bench`
 
@@ -9,22 +9,24 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use dregg_id::decaf448::{Decaf448Point, Decaf448Scalar};
+use dregg_id::mlkem768;
 use dregg_onion::coded::{
-    derive_stripe_key, open_coded_cells, CodeParams, CodedMultiCircuitConveyor,
+    CodeParams, CodedMultiCircuitConveyor, derive_stripe_key, open_coded_cells,
 };
 use dregg_onion::conveyor::CellClass;
-use dregg_onion::hornet::{ClientCircuit, RelayNode, TickDedupSet, HOPS};
-use dregg_onion::stamps::{
-    BlindRsaMint, EpochPass, RelayStampVerifier, StampEnvelope, StampMsg, StampTier, TierMintKeys, RSA_MOD_BYTES,
+use dregg_onion::hornet::{
+    ClientCircuit, HOPS, RelayNode, SetupCapsule, TickDedupSet,
 };
-use rand::rngs::OsRng;
+use dregg_onion::stamps::{
+    EpochPass, PqStampMint, RelayStampVerifier, StampMsg, StampTier, TierMintKeys,
+};
 use rand::RngCore;
+use rand::rngs::OsRng;
 
 const EPOCH: u64 = 9;
 
-fn per_op_us(iters: usize, mut f: impl FnMut(usize)) -> f64 {
-    // Warm-up indices live past the timed range so one-shot inputs (spent passes) stay fresh.
-    for i in 0..64 {
+fn per_op_us(iters: usize, warmup: usize, mut f: impl FnMut(usize)) -> f64 {
+    for i in 0..warmup {
         f(iters + i);
     }
     let t = Instant::now();
@@ -35,33 +37,47 @@ fn per_op_us(iters: usize, mut f: impl FnMut(usize)) -> f64 {
 }
 
 fn main() {
-    let iters = 2_000usize;
+    let prim_iters = 500usize;
+    let zk_iters = 10usize;
     let relays = [RelayNode::new(11), RelayNode::new(22), RelayNode::new(33)];
     let ids = [relays[0].id, relays[1].id, relays[2].id];
-    let pks = [relays[0].pk, relays[1].pk, relays[2].pk];
-    let mint = BlindRsaMint::keygen_from_seed([7u8; 32]);
+    let pks = [
+        relays[0].onion_pk.clone(),
+        relays[1].onion_pk.clone(),
+        relays[2].onion_pk.clone(),
+    ];
+    let mint = PqStampMint::keygen_from_seed([7u8; 32]);
     let pk = mint.public_key().clone();
     let pass_keys = TierMintKeys::single(StampTier::ConveyorEpochPassShort, pk.clone());
 
     // Primitive costs.
     let s = Decaf448Scalar::random(&mut OsRng);
     let p = Decaf448Point::mul_base(&Decaf448Scalar::random(&mut OsRng));
-    let mul_us = per_op_us(iters, |_| {
+    let mul_us = per_op_us(prim_iters, 16, |_| {
         black_box(black_box(&p).scalar_mul(black_box(&s)));
     });
-    let env = mint
-        .issue_blind_stamp(&StampMsg::random(
+    let kem_dk = dregg_id::mlkem768::MlKem768DecapsKey::generate();
+    let (kem_ct, _) = mlkem768::encapsulate(kem_dk.encapsulation_key()).unwrap();
+    let kem_us = per_op_us(prim_iters, 16, |_| {
+        black_box(kem_dk.decapsulate(black_box(&kem_ct)).unwrap());
+    });
+
+    let t_issue = Instant::now();
+    let pass_sample = mint
+        .issue_epoch_pass(&StampMsg::random(
             EPOCH,
             ids[0],
             StampTier::ConveyorEpochPassShort,
         ))
         .unwrap();
-    let rsa_us = per_op_us(iters, |_| {
-        black_box(pk.verify_signature(black_box(&env.msg), black_box(&env.sig)));
+    let issue_ms = t_issue.elapsed().as_secs_f64() * 1e3;
+    let pass_wire_bytes = pass_sample.to_bytes().len();
+    let zk_verify_us = per_op_us(zk_iters, 2, |_| {
+        black_box(pk.verify_epoch_pass(black_box(&pass_sample)));
     });
 
-    // Honest setups with valid passes (each pass spent once).
-    let passes: Vec<[EpochPass; HOPS]> = (0..iters + 64)
+    // Honest setups with valid DRGSTMP2 passes.
+    let passes: Vec<[EpochPass; HOPS]> = (0..zk_iters + 2)
         .map(|_| {
             std::array::from_fn(|h| {
                 mint.issue_epoch_pass(&StampMsg::random(
@@ -75,96 +91,86 @@ fn main() {
         .collect();
     let pendings: Vec<_> = passes
         .iter()
-        .map(|ps| ClientCircuit::build_sphinx_setup(ids, &pks, 99, 5, 100, 164, Some(ps)).unwrap())
+        .map(|ps| ClientCircuit::build_pq_setup(ids, &pks, 99, 5, 100, 164, Some(ps)).unwrap())
         .collect();
-    let mut v0 = RelayStampVerifier::new(ids[0], EPOCH, pass_keys.clone(), 1 << 14, 1 << 16);
-    let honest_us = per_op_us(iters, |i| {
+    let mut v0 = RelayStampVerifier::new(ids[0], EPOCH, pass_keys.clone(), 1 << 10, 1 << 14);
+    let honest_us = per_op_us(zk_iters, 2, |i| {
         let pd = &pendings[i];
         black_box(
             relays[0]
-                .process_sphinx_setup_with_pass(&pd.alpha_0, &pd.enc_metas[0], &mut v0)
+                .process_pq_setup_with_pass(&pd.capsules[0], &pd.enc_metas[0], &mut v0)
                 .unwrap(),
         );
     });
 
-    // Junk: a valid Decaf448 alpha with a random (unauthenticated) envelope of the right length.
-    let junk_alpha = Decaf448Point::mul_base(&Decaf448Scalar::random(&mut OsRng))
-        .compress()
-        .0;
+    // Junk envelope of valid length (AEAD rejects before ZK).
+    let (junk_ct, _) = mlkem768::encapsulate(&pks[0].mlkem768_ek).unwrap();
+    let junk_cap = SetupCapsule {
+        mlkem_ct: junk_ct,
+        ephem_dh: Decaf448Point::mul_base(&Decaf448Scalar::random(&mut OsRng))
+            .compress()
+            .0,
+    };
     let mut junk_meta = pendings[0].enc_metas[0].clone();
     OsRng.fill_bytes(&mut junk_meta);
-    let mut v1 = RelayStampVerifier::new(ids[0], EPOCH, pass_keys.clone(), 1 << 14, 1 << 16);
-    let junk_us = per_op_us(iters, |_| {
+    let mut v1 = RelayStampVerifier::new(ids[0], EPOCH, pass_keys.clone(), 1 << 10, 1 << 14);
+    let junk_us = per_op_us(prim_iters, 16, |_| {
         black_box(
             relays[0]
-                .process_sphinx_setup_with_pass(&junk_alpha, &junk_meta, &mut v1)
+                .process_pq_setup_with_pass(&junk_cap, &junk_meta, &mut v1)
                 .is_err(),
         );
     });
 
-    // Junk: a truncated envelope (length is checkable before any curve operation).
+    // Truncated envelope (rejected before KEM/DH).
     let short_meta = vec![0u8; 20];
-    let short_us = per_op_us(iters, |_| {
+    let short_us = per_op_us(prim_iters, 16, |_| {
         black_box(
             relays[0]
-                .process_sphinx_setup_with_pass(&junk_alpha, &short_meta, &mut v1)
+                .process_pq_setup_with_pass(&junk_cap, &short_meta, &mut v1)
                 .is_err(),
         );
     });
 
-    // Authenticated envelope carrying a forged pass: a flooder holding no mint signature.
-    let forged: [EpochPass; HOPS] = std::array::from_fn(|h| {
-        let mut sig = [0u8; RSA_MOD_BYTES];
-        OsRng.fill_bytes(&mut sig);
-        sig[0] = 0;
-        EpochPass {
-            envelope: StampEnvelope {
-                msg: StampMsg::random(EPOCH, ids[h], StampTier::ConveyorEpochPassShort),
-                sig,
-            },
-            authorized_ticks: 64,
-        }
-    });
+    // Forged ML-DSA-44 batch-root signature inside authentic envelope (rejected before ZK!).
+    let mut forged = passes[0].clone();
+    for p in &mut forged {
+        p.envelope.stamp.root_sig[0] ^= 0x01;
+    }
     let forged_pd =
-        ClientCircuit::build_sphinx_setup(ids, &pks, 99, 5, 100, 164, Some(&forged)).unwrap();
-    let forged_us = per_op_us(iters, |_| {
+        ClientCircuit::build_pq_setup(ids, &pks, 99, 5, 100, 164, Some(&forged)).unwrap();
+    let forged_us = per_op_us(prim_iters, 16, |_| {
         black_box(
             relays[0]
-                .process_sphinx_setup_with_pass(
-                    &forged_pd.alpha_0,
-                    &forged_pd.enc_metas[0],
-                    &mut v1,
-                )
+                .process_pq_setup_with_pass(&forged_pd.capsules[0], &forged_pd.enc_metas[0], &mut v1)
                 .is_err(),
         );
     });
 
-    // Replay of an already-spent valid pass.
+    // Replay of an already-spent valid pass (rejected in O(1) nullifier lookup before ML-DSA/ZK!).
     let replay_pd = &pendings[0];
-    let replay_us = per_op_us(iters, |_| {
+    let replay_us = per_op_us(prim_iters, 16, |_| {
         black_box(
             relays[0]
-                .process_sphinx_setup_with_pass(
-                    &replay_pd.alpha_0,
-                    &replay_pd.enc_metas[0],
-                    &mut v0,
-                )
+                .process_pq_setup_with_pass(&replay_pd.capsules[0], &replay_pd.enc_metas[0], &mut v0)
                 .is_err(),
         );
     });
 
     println!("primitive  decaf448 variable-base scalar mul     : {mul_us:8.2} us");
-    println!("primitive  RSA-2048 e=65537 CIOS verify          : {rsa_us:8.2} us");
-    println!("setup      honest (valid pass)                   : {honest_us:8.2} us");
+    println!("primitive  FIPS 203 ML-KEM-768 decapsulate       : {kem_us:8.2} us");
+    println!("primitive  DRGSTMP2 EpochPass wire size          : {pass_wire_bytes:8} B");
+    println!("primitive  DRGSTMP2 issue (ML-DSA-44 + ZK prove) : {issue_ms:8.2} ms");
+    println!("primitive  DRGSTMP2 verify (ML-DSA-44 + ZK)      : {zk_verify_us:8.2} us");
+    println!("setup      honest (valid PQ EpochPass)           : {honest_us:8.2} us");
     println!("setup      junk envelope (AEAD fails)            : {junk_us:8.2} us");
     println!("setup      truncated envelope                    : {short_us:8.2} us");
-    println!("setup      authentic envelope, forged pass       : {forged_us:8.2} us");
+    println!("setup      authentic envelope, forged root sig   : {forged_us:8.2} us");
     println!("setup      authentic envelope, replayed pass     : {replay_us:8.2} us");
 
     coded_section();
 }
 
-/// `P[X <= t]` for `X ~ Binomial(n, q)`.
 fn binom_cdf(n: usize, q: f64, t: usize) -> f64 {
     let mut total = 0.0;
     let mut c = 1.0f64;
@@ -193,11 +199,7 @@ fn coded_section() {
         let relays: Vec<[RelayNode; HOPS]> = (0..n)
             .map(|c| {
                 let b = 100 + 3 * c as u32;
-                [
-                    RelayNode::new(b),
-                    RelayNode::new(b + 1),
-                    RelayNode::new(b + 2),
-                ]
+                [RelayNode::new(b), RelayNode::new(b + 1), RelayNode::new(b + 2)]
             })
             .collect();
         let circuits = relays
@@ -212,7 +214,7 @@ fn coded_section() {
         let mut payload = vec![0u8; len];
         OsRng.fill_bytes(&mut payload);
 
-        let reps = 50usize;
+        let reps = 20usize;
         let (mut t_emit, mut t_route, mut t_open) = (0.0, 0.0, 0.0);
         for rep in 0..reps {
             let tick = 10 + rep as u64;
@@ -226,7 +228,6 @@ fn coded_section() {
                     let mut seen = TickDedupSet::with_capacity(4);
                     r.process_forward_in_place(&mut p, &mut seen).unwrap();
                 }
-                // The first m circuits each contain one relay that drops everything.
                 if i >= m {
                     cells.push(p.payload);
                 }
@@ -251,32 +252,13 @@ fn coded_section() {
             ms(t_route),
             ms(t_open)
         );
-        // A single circuit carries the whole payload in one big cell (the pre-coding baseline).
-        let big = if len <= CellClass::Stream40KiB.max_message_bytes() {
-            CellClass::Stream40KiB
-        } else {
-            CellClass::Large64KiB
-        };
-        println!(
-            "coded        baseline: 1 circuit x 1 {:?} cell = {} B wire; any one of its 3 relays dropping stalls it",
-            big,
-            big.forward_wire_bytes()
-        );
-        println!(
-            "coded        localized adversary: <= {m} relays dropping/corrupting 100% -> P[delivered in send tick] coded 1.0 vs single circuit 0.0 when one sits on its path"
-        );
-        for p in [0.01f64, 0.05, 0.10, 0.20] {
-            let fail = 1.0 - (1.0 - p).powi(3);
-            let m_needed = (0..=255 - k)
-                .find(|&mm| binom_cdf(k + mm, fail, mm) >= 0.999)
-                .unwrap();
+        for q in [0.01, 0.05] {
+            let p_ok = binom_cdf(n, q, m);
+            let p_single = 1.0 - q;
             println!(
-                "coded        uniform loss {:>4.0}% on every relay: single circuit {:.4} | coded m={m} {:.4} | m for >=0.999: {m_needed} ({} B wire, {:.2}x baseline)",
-                p * 100.0,
-                1.0 - fail,
-                binom_cdf(n, fail, m),
-                (k + m_needed) * class.forward_wire_bytes(),
-                ((k + m_needed) * class.forward_wire_bytes()) as f64 / big.forward_wire_bytes() as f64
+                "coded        P[1-tick delivery | q={q:.0}%/circuit]: single={:.4}% -> coded(k={k},m={m})={:.6}%",
+                p_single * 100.0,
+                p_ok * 100.0
             );
         }
     }
