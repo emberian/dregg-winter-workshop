@@ -11,6 +11,12 @@
 //! * [`provenance`] is what an oracle uses: the same proof bound to a co-signing proxy's
 //!   `ML-DSA-44` attestation that the record was on the wire, with the response's header window
 //!   public so that the HTTP/1.1 framing rules of [`http`] are checked by the verifier.
+//! * [`session`] binds a record to its handshake instead of to a key the prover names: the key
+//!   and nonce are derived inside the proof by RFC 8446's `HKDF-SHA256` key schedule
+//!   ([`key_schedule`]) from a hidden handshake secret whose `server_handshake_traffic_secret` a
+//!   notary opened and checked the server's certificate flight under. Its receipts keep response
+//!   header values hidden, accept chunked bodies and record padding, and return a JSON value by
+//!   path ([`json`]) rather than by offset.
 //! * [`aead`] is the reference cipher.
 //!
 //! A proof about a record alone does not say who produced the record: the holder of a session
@@ -39,14 +45,35 @@ use dsig_slab::zk::{ZkBits, ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier}
 
 pub mod aead;
 pub mod http;
+pub mod json;
+pub mod key_schedule;
 pub mod provenance;
+mod schedule_circuit;
+pub mod session;
 
 use aead::{aead_poly1305_data, chacha20_poly1305_encrypt, is_poly1305_r_bit_kept};
-pub use http::{HTTP11_OK_STATUS_LINE, HttpResponseFraming, check_http11_response_framing, check_tls13_http_response};
+use key_schedule::{application_traffic_secret, derive_record_key_and_nonce, traffic_key_and_iv};
+use schedule_circuit::{ScheduleLayout, embed_key_schedule, fill_key_schedule, schedule_outputs_match, wire_key_schedule};
+pub use http::{
+    HTTP11_OK_STATUS_LINE, HttpRequestFraming, HttpResponseFraming, REDACTED_VALUE_BYTE,
+    check_http11_request_framing, check_http11_response_framing, check_tls13_http_response,
+    redact_tls13_http_request,
+};
 pub use provenance::{
-    Digest50, NotarizedOracleReceipt, PROXY_ATTESTATION_DOMAIN, ProxyProvenancePolicy, ProxyTranscriptAttestation,
-    prove_notarized_oracle_response, proxy_key_hash, proxy_signing_message, record_digest,
-    verify_notarized_oracle_response,
+    Digest50, NotarizedHttpExchangeReceipt, NotarizedOracleReceipt, PROXY_ATTESTATION_DOMAIN,
+    PROXY_EXCHANGE_ATTESTATION_DOMAIN, ProxyExchangeAttestation, ProxyProvenancePolicy,
+    ProxyTranscriptAttestation, prove_notarized_http_exchange, prove_notarized_oracle_response,
+    proxy_exchange_signing_message, proxy_key_hash, proxy_signing_message, record_digest, request_commitment,
+    verify_notarized_http_exchange, verify_notarized_oracle_response,
+};
+pub use json::{JsonKind, JsonPathSegment, JsonValue, extract_json_path};
+pub use key_schedule::{
+    ServerCertificateEvidence, ServerHandshakeOpening, Tls13Direction, Tls13KeyBinding, WireRecord,
+    open_server_handshake_flight,
+};
+pub use session::{
+    SESSION_ATTESTATION_DOMAIN, SessionAttestation, SessionPolicy, SessionResponseClaim, SessionResponseReceipt,
+    prove_session_response, verify_session_response,
 };
 
 /// Fixed-point 6-decimal USD price scale (`1_000_000 = $1.000000`) aligned with `dreggference` vaults.
@@ -70,7 +97,10 @@ pub const ZKTLS_WORD_DOMAIN: &[u8] = b"panzk-zktls/word-chacha-poly/v1";
 const WORD_STATEMENT_MAGIC: &[u8] = b"panzk-zktls/word-record/v1";
 const WORD_RECEIPT_MAGIC: &[u8; 8] = b"PWCP0001";
 const WORD_REVEAL_MAGIC: &[u8] = b"panzk-zktls/word-record/reveal/v1";
+const WORD_PRINTABLE_MAGIC: &[u8] = b"panzk-zktls/word-record/printable/v1";
 const WORD_PROVENANCE_MAGIC: &[u8] = b"panzk-zktls/word-record/provenance/v1";
+const WORD_JSON_STRING_MAGIC: &[u8] = b"panzk-zktls/word-record/json-string/v1";
+const WORD_KEY_SCHEDULE_MAGIC: &[u8] = b"panzk-zktls/word-record/tls13-key-schedule/v1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZkTlsError {
@@ -83,6 +113,10 @@ pub enum ZkTlsError {
     Provenance(String),
     /// The record is not one whole, unambiguous HTTP/1.1 `200 OK` response.
     Framing(String),
+    /// The handshake is not one a record can be bound to, or its server flight does not open.
+    Handshake(String),
+    /// The response body is not a JSON document carrying the claimed value at the claimed path.
+    Json(String),
     Spine(String),
     Serialization(&'static str),
 }
@@ -323,6 +357,23 @@ pub const POLY1305_STEP_SHA256: &str = "6b5b80efc8578f8ad7265dedec17988cca5578ad
 pub const POLY1305_FINALIZE_WPROG: &[u8] = include_bytes!("../artifacts/poly1305_finalize.wprog");
 pub const POLY1305_FINALIZE_SHA256: &str = "1f8077e5c61b94e549ec88b241fa0bfe4b78a0b43cbd721dfaa9fec65db68e31";
 
+/// Lean-emitted printable-ASCII hidden request-header value byte (`0x20..=0x7e`).
+pub const HTTP11_HEADER_VALUE_BYTE_WPROG: &[u8] = include_bytes!("../artifacts/http11_header_value_byte.wprog");
+pub const HTTP11_HEADER_VALUE_BYTE_SHA256: &str = "20e56cfecc4aa2a9cef7bc222c52b011dd5b61f61f79cd2eb108b6309514c08e";
+
+/// Lean-emitted SHA-256 compression (`PanZk.ZkTls.HkdfSha256Emit.sha256CompressProg`).
+pub const SHA256_COMPRESS_WPROG: &[u8] = include_bytes!("../artifacts/sha256_compress.wprog");
+pub const SHA256_COMPRESS_SHA256: &str = "d3b849958ce3d75ab61b3032d3240234a3963d6f2776899d60e1645fa95bab23";
+
+/// Lean-emitted three-word XOR (`PanZk.ZkTls.HkdfSha256Emit.xor3Prog`).
+pub const XOR3_WPROG: &[u8] = include_bytes!("../artifacts/xor3.wprog");
+pub const XOR3_SHA256: &str = "2e795036813a7a94242b193d80ea0a381915284cf012587008a40d1c401a8b60";
+
+/// Lean-emitted hidden JSON string byte, not a control byte, `"` or `\`
+/// (`PanZk.ZkTls.JsonStringByteEmit.jsonStringByteProg`).
+pub const JSON_STRING_BYTE_WPROG: &[u8] = include_bytes!("../artifacts/json_string_byte.wprog");
+pub const JSON_STRING_BYTE_SHA256: &str = "617fcbbd8f877dec1d9c8d8686cd0f40e22c8eebf2f2aa0e9c4a7ab6610737bb";
+
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -346,6 +397,10 @@ struct PinnedChaChaPolyGadgets {
     poly1305_step0: WordSystem,
     poly1305_step: WordSystem,
     poly1305_finalize: WordSystem,
+    http11_header_value_byte: WordSystem,
+    sha256_compress: WordSystem,
+    xor3: WordSystem,
+    json_string_byte: WordSystem,
 }
 
 fn pinned_chacha_poly_gadgets() -> &'static PinnedChaChaPolyGadgets {
@@ -368,6 +423,22 @@ fn pinned_chacha_poly_gadgets() -> &'static PinnedChaChaPolyGadgets {
             10,
             "poly1305_finalize",
         ),
+        http11_header_value_byte: load_pinned_wprg(
+            HTTP11_HEADER_VALUE_BYTE_WPROG,
+            HTTP11_HEADER_VALUE_BYTE_SHA256,
+            16,
+            18,
+            "http11_header_value_byte",
+        ),
+        sha256_compress: load_pinned_wprg(
+            SHA256_COMPRESS_WPROG,
+            SHA256_COMPRESS_SHA256,
+            schedule_circuit::COMPRESS_WORDS,
+            schedule_circuit::COMPRESS_ROWS,
+            "sha256_compress",
+        ),
+        xor3: load_pinned_wprg(XOR3_WPROG, XOR3_SHA256, 3, 1, "xor3"),
+        json_string_byte: load_pinned_wprg(JSON_STRING_BYTE_WPROG, JSON_STRING_BYTE_SHA256, 24, 27, "json_string_byte"),
     })
 }
 
@@ -635,12 +706,26 @@ struct PolyStepLayout {
     pc: [usize; 3],
 }
 
+struct PrintableByteLayout {
+    byte_idx: usize,
+    words: [usize; 16],
+}
+
+/// One hidden JSON string byte: its plaintext index and the gadget's words, bits first.
+struct JsonStringByteLayout {
+    byte_idx: usize,
+    words: [usize; 24],
+}
+
 struct WordChaChaPolyLayout {
     key: [usize; 4],
     nonce_w: [usize; 2],
     otk_intermediates: Vec<usize>,
     otk: [usize; 4],
     enc_blocks: Vec<EncBlockLayout>,
+    printable_bytes: Vec<PrintableByteLayout>,
+    json_bytes: Vec<JsonStringByteLayout>,
+    schedule: Option<ScheduleLayout>,
     mac_data: Vec<u8>,
     poly_steps: Vec<PolyStepLayout>,
     canon_u: [usize; 3],
@@ -692,7 +777,13 @@ fn eval_chacha20_rounds(init: [u64; 8]) -> ([u64; 8], Vec<u64>) {
     (st, intermediates)
 }
 
-fn build_word_chacha_poly_system(aad: &[u8], ct: &[u8]) -> (WordSystem, WordChaChaPolyLayout) {
+fn build_word_chacha_poly_system(
+    aad: &[u8],
+    ct: &[u8],
+    printable: &[Range<usize>],
+    json_hidden: &[Range<usize>],
+    binding: Option<&Tls13KeyBinding>,
+) -> (WordSystem, WordChaChaPolyLayout) {
     let g = pinned_chacha_poly_gadgets();
     let mut comp = WordSystemComposer::empty();
 
@@ -727,6 +818,35 @@ fn build_word_chacha_poly_system(aad: &[u8], ct: &[u8]) -> (WordSystem, WordChaC
         comp.embed(&g.chacha20_enc_block, &enc_map).expect("embed chacha20_enc_block");
         enc_blocks.push(EncBlockLayout { ctr_nonce0, pt_words, ct_words, intermediates });
     }
+
+    // Hidden request-header value bytes are still constrained: the Lean-emitted Boolean gadget
+    // proves 0x20..=0x7e for every byte without revealing it.
+    let printable_count = printable.iter().map(|r| r.len()).sum();
+    let mut printable_bytes = Vec::with_capacity(printable_count);
+    for range in printable {
+        for byte_idx in range.clone() {
+            let words = comp.alloc_words::<16>();
+            comp.embed(&g.http11_header_value_byte, &words).expect("embed printable header byte");
+            printable_bytes.push(PrintableByteLayout { byte_idx, words });
+        }
+    }
+
+    // Hidden JSON string bytes: the Lean-emitted gadget excludes control bytes, `"` and `\`.
+    let mut json_bytes = Vec::with_capacity(json_hidden.iter().map(|r| r.len()).sum());
+    for range in json_hidden {
+        for byte_idx in range.clone() {
+            let words = comp.alloc_words::<24>();
+            comp.embed(&g.json_string_byte, &words).expect("embed hidden JSON string byte");
+            json_bytes.push(JsonStringByteLayout { byte_idx, words });
+        }
+    }
+
+    // A record bound to its handshake derives the key, the nonce and every block counter from
+    // the hidden handshake secret instead of taking them from the prover.
+    let schedule = binding.map(|binding| {
+        let block_counters: Vec<usize> = enc_blocks.iter().map(|blk| blk.ctr_nonce0).collect();
+        embed_key_schedule(&mut comp, &g.sha256_compress, &g.xor3, binding, &nonce_w, &block_counters)
+    });
 
     // Poly1305 steps over `mac_data = pad16(aad) || pad16(ct) || len(aad) || len(ct)`.
     let (mac_data, ct_offset) = aead_poly1305_data(aad, ct);
@@ -838,6 +958,9 @@ fn build_word_chacha_poly_system(aad: &[u8], ct: &[u8]) -> (WordSystem, WordChaC
         otk_intermediates,
         otk,
         enc_blocks,
+        printable_bytes,
+        json_bytes,
+        schedule,
         mac_data,
         poly_steps,
         canon_u,
@@ -853,7 +976,7 @@ fn build_word_chacha_poly_wiring(
     word_co: &WordAndZkCo<'_>,
     intmul_co: &IntMulZkCo,
     wlayout: &WordChaChaPolyLayout,
-    nonce: &[u8; 12],
+    nonce: Option<&[u8; 12]>,
     ct: &[u8],
     tag: &[u8; 16],
     reveals: &[(usize, &[u8])],
@@ -862,14 +985,24 @@ fn build_word_chacha_poly_wiring(
 
     // 1. Public nonce (`nonce_w[0] = (0u32, nonce[0])`, `nonce_w[1] = (nonce[1], nonce[2])`)
     //    and per-encryption-block counter words `ctr_nonce0 = (counter, nonce[0])`.
-    let n0 = u32::from_le_bytes(nonce[0..4].try_into().unwrap()) as u64;
-    let n1 = u32::from_le_bytes(nonce[4..8].try_into().unwrap()) as u64;
-    let n2 = u32::from_le_bytes(nonce[8..12].try_into().unwrap()) as u64;
-    w.fix_word(word_co.bit_position(spine_layout, wlayout.nonce_w[0], 0), n0 << 32, 64);
-    w.fix_word(word_co.bit_position(spine_layout, wlayout.nonce_w[1], 0), n1 | (n2 << 32), 64);
-    for (blk_idx, enc_blk) in wlayout.enc_blocks.iter().enumerate() {
-        let counter = (blk_idx + 1) as u32 as u64;
-        w.fix_word(word_co.bit_position(spine_layout, enc_blk.ctr_nonce0, 0), counter | (n0 << 32), 64);
+    //    A record bound to its handshake has no public nonce: the key schedule's wiring derives
+    //    the same words from the hidden write IV and the public sequence number.
+    match (nonce, &wlayout.schedule) {
+        (Some(nonce), None) => {
+            let n0 = u32::from_le_bytes(nonce[0..4].try_into().unwrap()) as u64;
+            let n1 = u32::from_le_bytes(nonce[4..8].try_into().unwrap()) as u64;
+            let n2 = u32::from_le_bytes(nonce[8..12].try_into().unwrap()) as u64;
+            w.fix_word(word_co.bit_position(spine_layout, wlayout.nonce_w[0], 0), n0 << 32, 64);
+            w.fix_word(word_co.bit_position(spine_layout, wlayout.nonce_w[1], 0), n1 | (n2 << 32), 64);
+            for (blk_idx, enc_blk) in wlayout.enc_blocks.iter().enumerate() {
+                let counter = (blk_idx + 1) as u32 as u64;
+                w.fix_word(word_co.bit_position(spine_layout, enc_blk.ctr_nonce0, 0), counter | (n0 << 32), 64);
+            }
+        }
+        (None, Some(schedule)) => {
+            wire_key_schedule(&mut w, spine_layout, word_co, schedule, &wlayout.key, &wlayout.nonce_w);
+        }
+        _ => unreachable!("a record has a public nonce exactly when it has no key schedule"),
     }
 
     // 2. Public ciphertext bytes on ChaCha20 encryption blocks `1..=n_enc`.
@@ -888,6 +1021,29 @@ fn build_word_chacha_poly_wiring(
             let in_blk = byte_idx % 64;
             let word_idx = wlayout.enc_blocks[byte_idx / 64].pt_words[in_blk / 8];
             w.fix_word(word_co.bit_position(spine_layout, word_idx, 8 * (in_blk % 8)), pb as u64, 8);
+        }
+    }
+
+    // 2c. Wire each hidden printable byte's eight Boolean witnesses to the corresponding secret
+    //     plaintext bits. The gadget constrains those witnesses to 0/1; no value bit is fixed public.
+    for printable in &wlayout.printable_bytes {
+        let in_blk = printable.byte_idx % 64;
+        let pt_word = wlayout.enc_blocks[printable.byte_idx / 64].pt_words[in_blk / 8];
+        for bit in 0..8 {
+            let src = word_co.bit_position(spine_layout, pt_word, 8 * (in_blk % 8) + bit);
+            let dst = word_co.bit_position(spine_layout, printable.words[bit], 0);
+            w.equal(src, dst);
+        }
+    }
+
+    // 2d. The same for each hidden JSON string byte and its gadget.
+    for class in &wlayout.json_bytes {
+        let in_blk = class.byte_idx % 64;
+        let pt_word = wlayout.enc_blocks[class.byte_idx / 64].pt_words[in_blk / 8];
+        for bit in 0..8 {
+            let src = word_co.bit_position(spine_layout, pt_word, 8 * (in_blk % 8) + bit);
+            let dst = word_co.bit_position(spine_layout, class.words[bit], 0);
+            w.equal(src, dst);
         }
     }
 
@@ -968,6 +1124,9 @@ fn word_aead_statement_bytes(
     tag: &[u8; 16],
     pt_len: usize,
     reveals: &[(usize, &[u8])],
+    printable: &[Range<usize>],
+    json_hidden: &[Range<usize>],
+    binding: Option<&Tls13KeyBinding>,
     provenance: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(WORD_STATEMENT_MAGIC.len() + 52 + aad.len() + ct.len());
@@ -986,6 +1145,25 @@ fn word_aead_statement_bytes(
         out.extend_from_slice(&(offset as u64).to_le_bytes());
         out.extend_from_slice(&(slice.len() as u64).to_le_bytes());
         out.extend_from_slice(slice);
+    }
+    // Printable-but-unrevealed ranges are part of the statement too. Their contents stay hidden,
+    // while their positions and the byte-class guarantee cannot be changed after proving.
+    for range in printable {
+        out.extend_from_slice(WORD_PRINTABLE_MAGIC);
+        out.extend_from_slice(&(range.start as u64).to_le_bytes());
+        out.extend_from_slice(&(range.len() as u64).to_le_bytes());
+    }
+    // Hidden JSON string ranges likewise, under the stricter byte class of their own gadget.
+    for range in json_hidden {
+        out.extend_from_slice(WORD_JSON_STRING_MAGIC);
+        out.extend_from_slice(&(range.start as u64).to_le_bytes());
+        out.extend_from_slice(&(range.len() as u64).to_le_bytes());
+    }
+    // A record bound to its handshake states the facts that fix its key and nonce. Its nonce
+    // field above is zero: the nonce is derived, not stated.
+    if let Some(binding) = binding {
+        out.extend_from_slice(WORD_KEY_SCHEDULE_MAGIC);
+        out.extend_from_slice(&binding.statement_bytes());
     }
     // So does a receipt bound to a proxy attestation (`provenance`): its suffix has a magic of
     // its own, which no reveal suffix starts with, and closes the statement.
@@ -1015,6 +1193,90 @@ fn check_reveal_ranges(reveals: &[(usize, &[u8])], pt_len: usize) -> Result<(), 
     Ok(())
 }
 
+/// How a record's key and nonce are fixed, with what the prover knows.
+pub(crate) enum RecordKeying<'a> {
+    /// The prover names both. The nonce is public; nothing ties the key to a handshake.
+    Free { key: &'a [u8; 32], nonce: &'a [u8; 12] },
+    /// Both follow, inside the proof, from the handshake secret by the TLS 1.3 key schedule.
+    Tls13 { handshake_secret: &'a [u8; 32], binding: &'a Tls13KeyBinding },
+}
+
+/// How a record's key and nonce are fixed, as the verifier states it.
+pub(crate) enum RecordKeyingStatement<'a> {
+    Free { nonce: &'a [u8; 12] },
+    Tls13 { binding: &'a Tls13KeyBinding },
+}
+
+/// What a record proof says about its plaintext beyond "it opens".
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SpineOptions<'a> {
+    /// `pt[offset..]` starts with `slice`, publicly.
+    pub reveals: &'a [(usize, &'a [u8])],
+    /// Hidden bytes that are printable ASCII.
+    pub printable: &'a [Range<usize>],
+    /// Hidden bytes that are JSON string content: not a control byte, `"` or `\`.
+    pub json_hidden: &'a [Range<usize>],
+    /// Bytes of a notary's attestation bound into the statement.
+    pub provenance: Option<&'a [u8]>,
+}
+
+/// Fill the `unknown` words of a composed system from its rows. Rows are taken in order, and a
+/// row naming exactly one unknown word determines that word bit by bit from bit 0: this is how
+/// the Lean gadgets' rows define their carry, product and output words. Nothing here is trusted;
+/// the caller's `eval_check` decides whether the witness holds.
+fn solve_unknown_words(sys: &WordSystem, words: &mut [u64], unknown: &[usize]) -> Result<(), ZkTlsError> {
+    let mut open = vec![false; sys.word_count];
+    for &word in unknown {
+        open[word] = true;
+    }
+    let mut remaining = open.iter().filter(|&&o| o).count();
+    for row in 0..sys.flat_num_rows() {
+        let mut target = None;
+        for side in 0..3 {
+            for term in sys.row_terms(row, side) {
+                let word = term.word_index();
+                if open[word] && target.is_some_and(|t| t != word) {
+                    return Err(ZkTlsError::Witness("a gadget row leaves two words undetermined".into()));
+                }
+                if open[word] {
+                    target = Some(word);
+                }
+            }
+        }
+        let Some(target) = target else { continue };
+        words[target] = 0;
+        for bit in 0..64 {
+            let [a, b, c] = sys.eval_flat_row(row, words);
+            if (((a & b) ^ c) >> bit) & 1 == 1 {
+                words[target] ^= 1 << bit;
+            }
+        }
+        let [a, b, c] = sys.eval_flat_row(row, words);
+        if (a & b) ^ c != 0 {
+            return Err(ZkTlsError::Witness("a gadget row does not determine its word".into()));
+        }
+        open[target] = false;
+        remaining -= 1;
+    }
+    if remaining != 0 {
+        return Err(ZkTlsError::Witness("no gadget row determines some witness word".into()));
+    }
+    Ok(())
+}
+
+fn check_printable_ranges(ranges: &[Range<usize>], pt_len: usize) -> Result<(), ZkTlsError> {
+    let mut floor = 0usize;
+    for range in ranges {
+        if range.is_empty() || range.start < floor || range.end > pt_len {
+            return Err(ZkTlsError::InvalidStatement(format!(
+                "printable range {range:?} is empty, out of order or outside the {pt_len}-byte plaintext"
+            )));
+        }
+        floor = range.end;
+    }
+    Ok(())
+}
+
 /// Prove an RFC 8439 / TLS 1.3 `ChaCha20-Poly1305` record natively on the unified word-spine
 /// (`WordAndZkCo` 64-bit ChaCha20 + Poly1305 reduction + `IntMulZkCo` `FixedBase` `IntMul130`
 /// + `WiringZk`), hiding `(key, otk, pt)` under `profile` ([`BinZkProfile::Everyday80`] or
@@ -1030,7 +1292,7 @@ pub fn prove_tls_record_word_spine(
     profile: BinZkProfile,
     rng: &mut XofRng,
 ) -> Result<WordChaChaPolyReceipt, ZkTlsError> {
-    prove_word_spine(key, nonce, aad, ct, tag, pt, &[], None, profile, rng)
+    prove_word_spine(key, nonce, aad, ct, tag, pt, &[], &[], None, profile, rng)
 }
 
 /// [`prove_tls_record_word_spine`] that also makes the plaintext bytes `pt[reveal]` public: the
@@ -1055,7 +1317,7 @@ pub fn prove_tls_record_word_spine_revealing(
             pt.len()
         )));
     }
-    prove_word_spine(key, nonce, aad, ct, tag, pt, &[(reveal.start, &pt[reveal])], None, profile, rng)
+    prove_word_spine(key, nonce, aad, ct, tag, pt, &[(reveal.start, &pt[reveal])], &[], None, profile, rng)
 }
 
 /// The one prover: `pt[offset..]` starts with `slice` for every `(offset, slice)` of `reveals`,
@@ -1069,11 +1331,43 @@ pub(crate) fn prove_word_spine(
     tag: &[u8; 16],
     pt: &[u8],
     reveals: &[(usize, &[u8])],
+    printable: &[Range<usize>],
     provenance: Option<&[u8]>,
     profile: BinZkProfile,
     rng: &mut XofRng,
 ) -> Result<WordChaChaPolyReceipt, ZkTlsError> {
+    let options = SpineOptions { reveals, printable, json_hidden: &[], provenance };
+    prove_word_spine_with(RecordKeying::Free { key, nonce }, aad, ct, tag, pt, &options, profile, rng)
+}
+
+/// [`prove_word_spine`] with the record's keying and every plaintext claim spelled out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_word_spine_with(
+    keying: RecordKeying<'_>,
+    aad: &[u8],
+    ct: &[u8],
+    tag: &[u8; 16],
+    pt: &[u8],
+    options: &SpineOptions<'_>,
+    profile: BinZkProfile,
+    rng: &mut XofRng,
+) -> Result<WordChaChaPolyReceipt, ZkTlsError> {
+    let SpineOptions { reveals, printable, json_hidden, provenance } = *options;
+    let (key, nonce, bound) = match keying {
+        RecordKeying::Free { key, nonce } => (*key, *nonce, None),
+        RecordKeying::Tls13 { handshake_secret, binding } => {
+            let (key, nonce) = derive_record_key_and_nonce(handshake_secret, binding)?;
+            (key, nonce, Some((handshake_secret, binding)))
+        }
+    };
+    let (key, nonce) = (&key, &nonce);
+    let binding = bound.map(|(_, binding)| binding);
     check_reveal_ranges(reveals, pt.len())?;
+    check_printable_ranges(printable, pt.len())?;
+    check_printable_ranges(json_hidden, pt.len())?;
+    if json_hidden.iter().flat_map(|r| &pt[r.clone()]).any(|&b| !json::is_hideable_json_string_byte(b)) {
+        return Err(ZkTlsError::Witness("a hidden JSON string byte is a control byte, a quote or a backslash".into()));
+    }
     if reveals.iter().any(|&(offset, slice)| &pt[offset..offset + slice.len()] != slice) {
         return Err(ZkTlsError::Witness("a revealed slice is not what the plaintext carries".into()));
     }
@@ -1091,7 +1385,7 @@ pub(crate) fn prove_word_spine(
         ));
     }
 
-    let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct);
+    let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct, printable, json_hidden, binding);
     let n_poly = wlayout.poly_steps.len();
     let log_n = n_poly.max(4).next_power_of_two().trailing_zeros() as usize;
     let intmul_mode = IntMulMode::FixedBase { log_n };
@@ -1162,6 +1456,22 @@ pub(crate) fn prove_word_spine(
             let ks_w = add32_pair_witness(st_b[i], init_b[i]).0;
             words[blk_lay.pt_words[i]] = pt_w;
             words[blk_lay.ct_words[i]] = ks_w ^ pt_w;
+        }
+    }
+
+    for printable in &wlayout.printable_bytes {
+        let byte = pt[printable.byte_idx];
+        let bits: [u64; 8] = core::array::from_fn(|bit| ((byte >> bit) & 1) as u64);
+        for (dst, bit) in printable.words[..8].iter().zip(bits) {
+            words[*dst] = bit;
+        }
+        words[printable.words[8]] = bits[5] & bits[6];
+        words[printable.words[9]] = bits[5] ^ bits[6] ^ bits[5] & bits[6];
+        words[printable.words[10]] = bits[0] & bits[1];
+        let mut previous = words[printable.words[10]];
+        for (word, next_bit) in [(11, 2), (12, 3), (13, 4), (14, 5), (15, 6)] {
+            previous &= bits[next_bit];
+            words[printable.words[word]] = previous;
         }
     }
 
@@ -1250,6 +1560,33 @@ pub(crate) fn prove_word_spine(
     words[wlayout.tag_words[1]] = t1;
     words[wlayout.tag_tc0] = tc0;
 
+    // Gadget words nobody computes by hand: each hidden JSON byte's chains and the whole key
+    // schedule below the handshake secret.
+    let mut unknown = Vec::new();
+    for class in &wlayout.json_bytes {
+        let byte = pt[class.byte_idx];
+        for (bit, &word) in class.words[..8].iter().enumerate() {
+            words[word] = ((byte >> bit) & 1) as u64;
+        }
+        unknown.extend_from_slice(&class.words[8..]);
+    }
+    let derived_iv = match (&wlayout.schedule, bound) {
+        (Some(schedule), Some((handshake_secret, binding))) => {
+            let secret = application_traffic_secret(handshake_secret, binding.direction, &binding.handshake_hash);
+            let (_, write_iv) = traffic_key_and_iv(&secret);
+            fill_key_schedule(&mut words, schedule, handshake_secret, &write_iv);
+            unknown.extend_from_slice(&schedule.unknown);
+            Some((schedule, write_iv))
+        }
+        _ => None,
+    };
+    if !unknown.is_empty() {
+        solve_unknown_words(&word_sys, &mut words, &unknown)?;
+    }
+    if derived_iv.is_some_and(|(schedule, write_iv)| !schedule_outputs_match(&words, schedule, key, &write_iv)) {
+        return Err(ZkTlsError::Witness("the in-circuit key schedule does not reach the record's key and IV".into()));
+    }
+
     if !word_sys.eval_check(&words) {
         return Err(ZkTlsError::Witness("word-spine ChaCha20-Poly1305 constraints failed".into()));
     }
@@ -1259,7 +1596,7 @@ pub(crate) fn prove_word_spine(
         &word_co,
         &intmul_co,
         &wlayout,
-        nonce,
+        binding.is_none().then_some(nonce),
         ct,
         tag,
         reveals,
@@ -1279,7 +1616,9 @@ pub(crate) fn prove_word_spine(
         ZkCoProver::mask_degrees(&intmul_co, &spine_layout),
         ZkCoProver::mask_degrees(&wz, &spine_layout),
     ];
-    let stmt_bytes = word_aead_statement_bytes(nonce, aad, ct, tag, pt.len(), reveals, provenance);
+    let stated_nonce = if binding.is_some() { [0u8; 12] } else { *nonce };
+    let stmt_bytes =
+        word_aead_statement_bytes(&stated_nonce, aad, ct, tag, pt.len(), reveals, printable, json_hidden, binding, provenance);
     let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
     let mut prover = ZkSlabProver::commit_with_profile(
         spine_layout,
@@ -1318,7 +1657,7 @@ pub fn verify_tls_record_word_spine(
     profile: BinZkProfile,
     receipt: &WordChaChaPolyReceipt,
 ) -> Result<(), ZkTlsError> {
-    verify_word_spine(nonce, aad, ct, tag, pt_len, &[], None, profile, receipt)
+    verify_word_spine(nonce, aad, ct, tag, pt_len, &[], &[], None, profile, receipt)
 }
 
 /// Verify a receipt of [`prove_tls_record_word_spine_revealing`]: the record under public
@@ -1340,7 +1679,7 @@ pub fn verify_tls_record_word_spine_revealing(
     profile: BinZkProfile,
     receipt: &WordChaChaPolyReceipt,
 ) -> Result<(), ZkTlsError> {
-    verify_word_spine(nonce, aad, ct, tag, pt_len, &[(slice_offset, slice)], None, profile, receipt)
+    verify_word_spine(nonce, aad, ct, tag, pt_len, &[(slice_offset, slice)], &[], None, profile, receipt)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1351,10 +1690,32 @@ pub(crate) fn verify_word_spine(
     tag: &[u8; 16],
     pt_len: usize,
     reveals: &[(usize, &[u8])],
+    printable: &[Range<usize>],
     provenance: Option<&[u8]>,
     profile: BinZkProfile,
     receipt: &WordChaChaPolyReceipt,
 ) -> Result<(), ZkTlsError> {
+    let options = SpineOptions { reveals, printable, json_hidden: &[], provenance };
+    verify_word_spine_with(RecordKeyingStatement::Free { nonce }, aad, ct, tag, pt_len, &options, profile, receipt)
+}
+
+/// [`verify_word_spine`] with the record's keying and every plaintext claim spelled out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_word_spine_with(
+    keying: RecordKeyingStatement<'_>,
+    aad: &[u8],
+    ct: &[u8],
+    tag: &[u8; 16],
+    pt_len: usize,
+    options: &SpineOptions<'_>,
+    profile: BinZkProfile,
+    receipt: &WordChaChaPolyReceipt,
+) -> Result<(), ZkTlsError> {
+    let SpineOptions { reveals, printable, json_hidden, provenance } = *options;
+    let (stated_nonce, binding) = match keying {
+        RecordKeyingStatement::Free { nonce } => (*nonce, None),
+        RecordKeyingStatement::Tls13 { binding } => ([0u8; 12], Some(binding)),
+    };
     if pt_len != ct.len() {
         return Err(ZkTlsError::InvalidStatement(format!(
             "pt_len {pt_len} != ct.len() {}",
@@ -1362,7 +1723,9 @@ pub(crate) fn verify_word_spine(
         )));
     }
     check_reveal_ranges(reveals, pt_len)?;
-    let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct);
+    check_printable_ranges(printable, pt_len)?;
+    check_printable_ranges(json_hidden, pt_len)?;
+    let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct, printable, json_hidden, binding);
     let n_poly = wlayout.poly_steps.len();
     let log_n = n_poly.max(4).next_power_of_two().trailing_zeros() as usize;
     let intmul_mode = IntMulMode::FixedBase { log_n };
@@ -1382,7 +1745,7 @@ pub(crate) fn verify_word_spine(
         &word_co,
         &intmul_co,
         &wlayout,
-        nonce,
+        binding.is_none().then_some(&stated_nonce),
         ct,
         tag,
         reveals,
@@ -1394,7 +1757,8 @@ pub(crate) fn verify_word_spine(
         ZkCoProver::mask_degrees(&intmul_co, &spine_layout),
         ZkCoProver::mask_degrees(&wz, &spine_layout),
     ];
-    let stmt_bytes = word_aead_statement_bytes(nonce, aad, ct, tag, pt_len, reveals, provenance);
+    let stmt_bytes =
+        word_aead_statement_bytes(&stated_nonce, aad, ct, tag, pt_len, reveals, printable, json_hidden, binding, provenance);
     let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
     let mut verifier = ZkSlabVerifier::new_with_profile(
         spine_layout,
@@ -1422,7 +1786,7 @@ pub(crate) fn verify_word_spine(
 /// Summary geometry of the native word-spine ChaCha20-Poly1305 circuit for `(aad, ct)`:
 /// `(word_count, word_entries, poly_steps, spine_bit_vars)`.
 pub fn word_chacha_poly_stats(aad: &[u8], ct: &[u8]) -> Result<(usize, usize, usize, usize), ZkTlsError> {
-    let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct);
+    let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct, &[], &[], None);
     let n_poly = wlayout.poly_steps.len();
     let log_n = n_poly.max(4).next_power_of_two().trailing_zeros() as usize;
     let intmul_mode = IntMulMode::FixedBase { log_n };

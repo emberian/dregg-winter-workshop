@@ -1,0 +1,720 @@
+//! A response record bound to its TLS 1.3 handshake, with private headers and a structural
+//! JSON claim.
+//!
+//! [`crate::provenance`] signs a nonce the client names and proves a record under a key the
+//! client names. Here neither is the client's to name.
+//!
+//! 1. The notary relays the connection. After the server's handshake flight the client opens
+//!    `SHTS` to it. The notary decrypts that flight ([`open_server_handshake_flight`]), has the
+//!    certificate chain and `CertificateVerify` checked for the server name, checks the server's
+//!    `Finished`, and so learns both transcript hashes. `SHTS` protects only that flight.
+//! 2. For a server record it relayed, the notary signs with `ML-DSA-44`
+//!
+//!    ```text
+//!    "PZKTLS/SESSION/v1" || len16(sni) || sni || timestamp || direction || hello_hash
+//!        || handshake_hash || SHTS || record_seq || H(aad, ciphertext, tag)
+//!    ```
+//!
+//!    ([`session_signing_message`]). It counts `record_seq` on the wire. No nonce appears.
+//! 3. [`prove_session_response`] proves, in one word-spine proof, that a handshake secret
+//!    deriving the signed `SHTS` also derives, through RFC 8446's key schedule and the signed
+//!    handshake hash, the key and nonce under which the record opens
+//!    ([`crate::schedule_circuit`]).
+//!
+//! The statement. Up to a forged notary signature, a 50-byte digest collision, a second preimage
+//! of `HMAC-SHA256` (the handshake secret behind `SHTS`) or an unsound proof: the notary relayed
+//! this record on a connection whose server flight a certificate verifier accepted for the server
+//! name, and the record opens, under the one key and nonce that connection's key schedule assigns
+//! to that sequence number, to the plaintext the receipt describes. No property of the AEAD is
+//! assumed: the opening key is derived, never searched for.
+//!
+//! What the receipt describes ([`verify_session_response`]): the record's plaintext with every
+//! byte either public or hidden under a byte class the proof enforces.
+//!
+//! * Response header values may be hidden as printable ASCII, so a `Set-Cookie` value is never
+//!   shown while header names, line structure, the body's delimiting headers and therefore the
+//!   body's offset and length stay public ([`crate::http::check_http11_response_head`]).
+//! * The body may be `Content-Length` or chunked, and the record may carry zero padding.
+//! * JSON string contents may be hidden as string bytes; the verifier parses the document and
+//!   returns the value at a path ([`crate::json::extract_json_path`]).
+//!
+//! Limits. One record carries the whole response. The client holds the application keys, so a
+//! notary colluding with the client can attest a record the client made: the notary is trusted
+//! for what was on the wire. The request is not covered here.
+
+use core::ops::Range;
+
+use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
+use dsig_field::keccak::digest50_framed as digest50;
+use dsig_field::rng::XofRng;
+
+use crate::http::{
+    HttpResponseHead, REDACTED_VALUE_BYTE, check_http11_response_head, response_body_pieces, split_tls13_padding,
+};
+use crate::json::{JsonKind, JsonPathSegment, extract_json_path};
+use crate::key_schedule::{
+    ServerCertificateEvidence, Tls13Direction, Tls13KeyBinding, WireRecord, open_server_handshake_flight,
+};
+use crate::provenance::{Digest50, proxy_key_hash, sni_is_canonical};
+use crate::{
+    BinZkProfile, RecordKeying, RecordKeyingStatement, SpineOptions, WordChaChaPolyReceipt, ZkTlsError,
+    check_printable_ranges, prove_word_spine_with, tls13_record_aad, verify_word_spine_with,
+};
+
+/// Domain of the notary's signed message, and the `ML-DSA` context string it signs under.
+pub const SESSION_ATTESTATION_DOMAIN: &[u8] = b"PZKTLS/SESSION/v1";
+
+fn provenance<T>(why: &str) -> Result<T, ZkTlsError> {
+    Err(ZkTlsError::Provenance(why.into()))
+}
+
+/// The digest of a record as it crossed the wire. A TLS 1.3 nonce is never on the wire and is
+/// not part of it.
+pub fn session_record_digest(aad: &[u8], ciphertext: &[u8], tag: &[u8; 16]) -> Digest50 {
+    digest50(b"PZKTLS/SESSION/v1/record", &[aad, ciphertext, tag])
+}
+
+/// The message a notary signs for one relayed record of a session whose handshake it opened.
+pub fn session_signing_message(
+    sni_hostname: &[u8],
+    timestamp_unix_s: u64,
+    binding: &Tls13KeyBinding,
+    record_digest: &Digest50,
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(SESSION_ATTESTATION_DOMAIN.len() + 2 + sni_hostname.len() + 8 + 105 + 50);
+    m.extend_from_slice(SESSION_ATTESTATION_DOMAIN);
+    m.extend_from_slice(&(sni_hostname.len() as u16).to_le_bytes());
+    m.extend_from_slice(sni_hostname);
+    m.extend_from_slice(&timestamp_unix_s.to_le_bytes());
+    m.extend_from_slice(&binding.statement_bytes());
+    m.extend_from_slice(record_digest);
+    m
+}
+
+/// A notary's word that it relayed one record of a TLS 1.3 session whose server handshake
+/// flight it opened under `SHTS` and found authentic for the server name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionAttestation {
+    /// The notary's `ML-DSA-44` public key.
+    pub proxy_public_key: Vec<u8>,
+    /// The server name of the `ClientHello`, which the certificate was verified for.
+    pub sni_hostname: Vec<u8>,
+    pub timestamp_unix_s: u64,
+    /// The transcript hashes, the opened `SHTS`, and the record's direction and sequence number.
+    pub binding: Tls13KeyBinding,
+    /// `ML-DSA-44` signature over [`session_signing_message`].
+    pub signature: Vec<u8>,
+}
+
+impl SessionAttestation {
+    /// Attest a relayed record. The notary supplies the handshake as it saw it on the wire
+    /// (`client_hello` and `server_hello` as whole handshake messages, `flight` as the server's
+    /// encrypted handshake records in order), the `SHTS` the client opened, and the record with
+    /// its sequence number under the application traffic key.
+    ///
+    /// `verify_certificate` is the notary's X.509 verifier: it must accept only a chain that is
+    /// valid now for `evidence.sni_hostname` under the notary's trust anchors and whose leaf key
+    /// signed `evidence.signed_content` under `evidence.signature_scheme`. `sign(message,
+    /// context)` is the notary's `ML-DSA-44` signer for `proxy_public_key`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue(
+        proxy_public_key: &[u8],
+        timestamp_unix_s: u64,
+        client_hello: &[u8],
+        server_hello: &[u8],
+        flight: &[WireRecord],
+        server_handshake_traffic_secret: &[u8; 32],
+        direction: Tls13Direction,
+        record_seq: u64,
+        aad: &[u8],
+        ciphertext: &[u8],
+        tag: &[u8; 16],
+        verify_certificate: impl FnOnce(&ServerCertificateEvidence) -> bool,
+        sign: impl FnOnce(&[u8], &[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Self, ZkTlsError> {
+        let opening = open_server_handshake_flight(client_hello, server_hello, flight, server_handshake_traffic_secret)?;
+        if !sni_is_canonical(&opening.certificate.sni_hostname) {
+            return provenance("the server name is not a canonical lowercase hostname");
+        }
+        if !verify_certificate(&opening.certificate) {
+            return provenance("the certificate verifier refused the server's chain or its CertificateVerify");
+        }
+        let binding = Tls13KeyBinding {
+            direction,
+            hello_hash: opening.hello_hash,
+            handshake_hash: opening.handshake_hash,
+            server_handshake_traffic_secret: *server_handshake_traffic_secret,
+            record_seq,
+        };
+        let sni_hostname = opening.certificate.sni_hostname;
+        let message =
+            session_signing_message(&sni_hostname, timestamp_unix_s, &binding, &session_record_digest(aad, ciphertext, tag));
+        let Some(signature) = sign(&message, SESSION_ATTESTATION_DOMAIN) else {
+            return provenance("the notary's signer refused the message");
+        };
+        let attestation =
+            Self { proxy_public_key: proxy_public_key.to_vec(), sni_hostname, timestamp_unix_s, binding, signature };
+        attestation.verify(aad, ciphertext, tag)?;
+        Ok(attestation)
+    }
+
+    /// The hash of this attestation's notary key.
+    pub fn proxy_key_hash(&self) -> Digest50 {
+        proxy_key_hash(&self.proxy_public_key)
+    }
+
+    /// Check that the attestation's key signed for exactly this record, and return the digest of
+    /// the signed message. Whether the key is one to trust is [`SessionPolicy`]'s question.
+    pub fn verify(&self, aad: &[u8], ciphertext: &[u8], tag: &[u8; 16]) -> Result<Digest50, ZkTlsError> {
+        if self.proxy_public_key.len() != MLDSA44_PK_LEN || self.signature.len() != MLDSA44_SIG_LEN {
+            return provenance("the notary key or signature is not ML-DSA-44 sized");
+        }
+        if !sni_is_canonical(&self.sni_hostname) {
+            return provenance("the server name is not a canonical lowercase hostname");
+        }
+        let message = session_signing_message(
+            &self.sni_hostname,
+            self.timestamp_unix_s,
+            &self.binding,
+            &session_record_digest(aad, ciphertext, tag),
+        );
+        if !mldsa44_verify(&self.proxy_public_key, &message, SESSION_ATTESTATION_DOMAIN, &self.signature) {
+            return provenance("the notary did not sign this record of this session");
+        }
+        Ok(digest50(b"PZKTLS/SESSION/v1/transcript", &[&message]))
+    }
+
+    /// The provenance part of a proof's statement.
+    fn statement_bytes(&self, transcript_digest: &Digest50) -> Vec<u8> {
+        let mut out = Vec::with_capacity(100);
+        out.extend_from_slice(&self.proxy_key_hash());
+        out.extend_from_slice(transcript_digest);
+        out
+    }
+}
+
+/// Whose session attestation a relying party accepts, for which server, and how fresh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionPolicy {
+    /// [`proxy_key_hash`] of the one notary key trusted.
+    pub proxy_key_hash: Digest50,
+    /// The server name the certificate must have been verified for.
+    pub sni_hostname: Vec<u8>,
+    /// The attested timestamp must lie in `min_timestamp..=max_timestamp`.
+    pub min_timestamp: u64,
+    pub max_timestamp: u64,
+    /// The exact server-record sequence number required, if any.
+    pub expected_record_seq: Option<u64>,
+}
+
+impl SessionPolicy {
+    /// Check a response attestation's claims. The signature is [`SessionAttestation::verify`]'s.
+    pub fn admits(&self, attestation: &SessionAttestation) -> Result<(), ZkTlsError> {
+        if attestation.proxy_key_hash() != self.proxy_key_hash {
+            return provenance("the attestation is not by the pinned notary key");
+        }
+        if attestation.sni_hostname != self.sni_hostname {
+            return provenance("the attestation is for another server name");
+        }
+        if !(self.min_timestamp..=self.max_timestamp).contains(&attestation.timestamp_unix_s) {
+            return provenance("the attested timestamp is outside the freshness window");
+        }
+        if attestation.binding.direction != Tls13Direction::Server {
+            return provenance("the attested record is not a server record");
+        }
+        if self.expected_record_seq.is_some_and(|expected| attestation.binding.record_seq != expected) {
+            return provenance("the attested record sequence is not the pinned sequence");
+        }
+        Ok(())
+    }
+}
+
+/// A proof that a notarized, handshake-bound record is one framing-valid HTTP `200 OK` response
+/// whose JSON body carries a value at a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionResponseReceipt {
+    pub attestation: SessionAttestation,
+    /// The record's inner plaintext (response, content type, padding) with every hidden byte
+    /// replaced by [`REDACTED_VALUE_BYTE`].
+    pub template: Vec<u8>,
+    /// Hidden header-value bytes, proved printable ASCII.
+    pub hidden_header_values: Vec<Range<usize>>,
+    /// Hidden JSON string bytes, proved to be no control byte, `"` or `\`.
+    pub hidden_json_strings: Vec<Range<usize>>,
+    pub receipt: WordChaChaPolyReceipt,
+}
+
+/// What a verified [`SessionResponseReceipt`] establishes about the response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionResponseClaim {
+    /// The bytes of the value at the path: a string's body as written, or a number, literal,
+    /// object or array.
+    pub value: Vec<u8>,
+    pub kind: JsonKind,
+    pub head: HttpResponseHead,
+}
+
+/// The reading of a template that prover and verifier share.
+struct TemplateReading {
+    /// The public byte runs of the record.
+    public: Vec<Range<usize>>,
+    claim: SessionResponseClaim,
+}
+
+fn read_template(
+    template: &[u8],
+    hidden_header_values: &[Range<usize>],
+    hidden_json_strings: &[Range<usize>],
+    path: &[JsonPathSegment<'_>],
+) -> Result<TemplateReading, ZkTlsError> {
+    check_printable_ranges(hidden_header_values, template.len())?;
+    check_printable_ranges(hidden_json_strings, template.len())?;
+    let mut hidden = vec![false; template.len()];
+    for range in hidden_header_values.iter().chain(hidden_json_strings) {
+        if template[range.clone()].iter().any(|&b| b != REDACTED_VALUE_BYTE) {
+            return Err(ZkTlsError::InvalidStatement("a hidden byte of the template is not the placeholder".into()));
+        }
+        hidden[range.clone()].fill(true);
+    }
+    let content_len = split_tls13_padding(template, &hidden)?;
+    let (content, content_hidden) = (&template[..content_len], &hidden[..content_len]);
+    let head = check_http11_response_head(content, content_hidden)?;
+    if hidden_header_values.iter().any(|r| r.end > head.body_offset)
+        || hidden_json_strings.iter().any(|r| r.start < head.body_offset)
+    {
+        return Err(ZkTlsError::InvalidStatement(
+            "a hidden header value lies in the body or a hidden JSON string in the head".into(),
+        ));
+    }
+    let mut body = Vec::with_capacity(content_len - head.body_offset);
+    let mut body_hidden = Vec::with_capacity(content_len - head.body_offset);
+    for piece in response_body_pieces(content, content_hidden, &head)? {
+        body.extend_from_slice(&content[piece.clone()]);
+        body_hidden.extend_from_slice(&content_hidden[piece]);
+    }
+    let value = extract_json_path(&body, &body_hidden, path)?;
+
+    let mut public = Vec::new();
+    let mut at = 0;
+    while at < template.len() {
+        let run = hidden[at..].iter().position(|&h| h != hidden[at]).unwrap_or(template.len() - at);
+        if !hidden[at] {
+            public.push(at..at + run);
+        }
+        at += run;
+    }
+    Ok(TemplateReading {
+        public,
+        claim: SessionResponseClaim { value: body[value.span].to_vec(), kind: value.kind, head },
+    })
+}
+
+/// The value ranges of every response header that may be hidden: all but `Content-Length`,
+/// `Transfer-Encoding` and `Content-Encoding`, each without the optional space after its colon.
+/// A prover that hides all of these shows a verifier header names and value lengths only.
+pub fn hideable_response_header_values(inner_plaintext: &[u8]) -> Result<Vec<Range<usize>>, ZkTlsError> {
+    let visible = vec![false; inner_plaintext.len()];
+    let content_len = split_tls13_padding(inner_plaintext, &visible)?;
+    let content = &inner_plaintext[..content_len];
+    let head = check_http11_response_head(content, &visible[..content_len])?;
+    let mut ranges = Vec::new();
+    let mut line_start = crate::http::HTTP11_OK_STATUS_LINE.len();
+    while line_start + 2 < head.body_offset {
+        let line_end = line_start + content[line_start..].windows(2).position(|w| w == b"\r\n").expect("a checked head");
+        let colon = line_start + content[line_start..line_end].iter().position(|&b| b == b':').expect("a checked head");
+        let name = &content[line_start..colon];
+        let mut value = colon + 1..line_end;
+        if content.get(value.start) == Some(&b' ') {
+            value.start += 1;
+        }
+        let delimits = [&b"content-length"[..], b"transfer-encoding", b"content-encoding"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n));
+        if !delimits && !value.is_empty() {
+            ranges.push(value);
+        }
+        line_start = line_end + 2;
+    }
+    Ok(ranges)
+}
+
+/// Prove that the record `(ciphertext, tag)` the notary attested opens, under the key and nonce
+/// its session's key schedule fixes, to `inner_plaintext`: one HTTP `200 OK` response, its
+/// content type and any padding. `hidden_header_values` and `hidden_json_strings` are the byte
+/// ranges of `inner_plaintext` to keep from the verifier; everything else becomes public. The
+/// JSON value at `path` must be public.
+///
+/// `handshake_secret` is the session's RFC 8446 handshake secret, the one hidden input.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_session_response(
+    handshake_secret: &[u8; 32],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+    inner_plaintext: &[u8],
+    hidden_header_values: &[Range<usize>],
+    hidden_json_strings: &[Range<usize>],
+    path: &[JsonPathSegment<'_>],
+    attestation: &SessionAttestation,
+    profile: BinZkProfile,
+    rng: &mut XofRng,
+) -> Result<SessionResponseReceipt, ZkTlsError> {
+    if attestation.binding.direction != Tls13Direction::Server {
+        return provenance("the attested record is not a server record");
+    }
+    check_printable_ranges(hidden_header_values, inner_plaintext.len())?;
+    check_printable_ranges(hidden_json_strings, inner_plaintext.len())?;
+    if hidden_header_values.iter().flat_map(|r| &inner_plaintext[r.clone()]).any(|b| !(0x20..=0x7E).contains(b)) {
+        return Err(ZkTlsError::Witness("a hidden header value contains a non-printable byte".into()));
+    }
+    let mut template = inner_plaintext.to_vec();
+    for range in hidden_header_values.iter().chain(hidden_json_strings) {
+        template[range.clone()].fill(REDACTED_VALUE_BYTE);
+    }
+    let reading = read_template(&template, hidden_header_values, hidden_json_strings, path)?;
+    let aad = tls13_record_aad(inner_plaintext.len())?;
+    let transcript_digest = attestation.verify(&aad, ciphertext, tag)?;
+    let reveals: Vec<(usize, &[u8])> = reading.public.iter().map(|r| (r.start, &inner_plaintext[r.clone()])).collect();
+    let statement = attestation.statement_bytes(&transcript_digest);
+    let options = SpineOptions {
+        reveals: &reveals,
+        printable: hidden_header_values,
+        json_hidden: hidden_json_strings,
+        provenance: Some(&statement),
+    };
+    let receipt = prove_word_spine_with(
+        RecordKeying::Tls13 { handshake_secret, binding: &attestation.binding },
+        &aad,
+        ciphertext,
+        tag,
+        inner_plaintext,
+        &options,
+        profile,
+        rng,
+    )?;
+    Ok(SessionResponseReceipt {
+        attestation: attestation.clone(),
+        template,
+        hidden_header_values: hidden_header_values.to_vec(),
+        hidden_json_strings: hidden_json_strings.to_vec(),
+        receipt,
+    })
+}
+
+/// Verify a [`SessionResponseReceipt`] for the record `(ciphertext, tag)` and return the JSON
+/// value at `path` with the response's framing.
+///
+/// Checked, cheapest first: `policy` admits the attestation; the notary key signed for exactly
+/// this record of the attested session; the template is one HTTP `200 OK` response whose hidden
+/// bytes lie only in header values and JSON string bodies, whose body is a JSON document with a
+/// public value at `path`; and the proof that the record opens to that template, with every
+/// hidden byte in its class, under the key and nonce the attested handshake fixes.
+pub fn verify_session_response(
+    policy: &SessionPolicy,
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+    path: &[JsonPathSegment<'_>],
+    profile: BinZkProfile,
+    receipt: &SessionResponseReceipt,
+) -> Result<SessionResponseClaim, ZkTlsError> {
+    policy.admits(&receipt.attestation)?;
+    let aad = tls13_record_aad(ciphertext.len())?;
+    let transcript_digest = receipt.attestation.verify(&aad, ciphertext, tag)?;
+    if receipt.template.len() != ciphertext.len() {
+        return Err(ZkTlsError::InvalidStatement("the template is not as long as the record".into()));
+    }
+    let reading = read_template(&receipt.template, &receipt.hidden_header_values, &receipt.hidden_json_strings, path)?;
+    let reveals: Vec<(usize, &[u8])> = reading.public.iter().map(|r| (r.start, &receipt.template[r.clone()])).collect();
+    let statement = receipt.attestation.statement_bytes(&transcript_digest);
+    let options = SpineOptions {
+        reveals: &reveals,
+        printable: &receipt.hidden_header_values,
+        json_hidden: &receipt.hidden_json_strings,
+        provenance: Some(&statement),
+    };
+    verify_word_spine_with(
+        RecordKeyingStatement::Tls13 { binding: &receipt.attestation.binding },
+        &aad,
+        ciphertext,
+        tag,
+        ciphertext.len(),
+        &options,
+        profile,
+        &receipt.receipt,
+    )?;
+    Ok(reading.claim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aead::chacha20_poly1305_encrypt;
+    use crate::json::JsonPathSegment::Key;
+    use crate::key_schedule::{
+        application_traffic_secret, hkdf_expand_label, record_nonce, server_handshake_traffic_secret, traffic_key_and_iv,
+    };
+    use dsig_realcrypto::sha256::{hmac_sha256, sha256};
+    use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+
+    const SNI: &[u8] = b"api.oracle.example";
+    const NOW: u64 = 1_765_152_000;
+    const PROFILE: BinZkProfile = BinZkProfile::Standard128;
+    const COOKIE: &[u8] = b"sid=sk_live_7f3a";
+    const EMAIL: &[u8] = b"ada@example.org";
+
+    fn msg(ty: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![ty, (body.len() >> 16) as u8, (body.len() >> 8) as u8, body.len() as u8];
+        m.extend_from_slice(body);
+        m
+    }
+
+    /// A session as its three parties see it: the handshake on the wire, the secret only the
+    /// endpoints hold, and one response record.
+    struct Session {
+        handshake_secret: [u8; 32],
+        shts: [u8; 32],
+        client_hello: Vec<u8>,
+        server_hello: Vec<u8>,
+        flight: Vec<WireRecord>,
+        seq: u64,
+        plaintext: Vec<u8>,
+        ciphertext: Vec<u8>,
+        tag: [u8; 16],
+    }
+
+    fn seal(key: &[u8; 32], iv: &[u8; 12], seq: u64, inner: &[u8]) -> (Vec<u8>, [u8; 16]) {
+        let aad = tls13_record_aad(inner.len()).unwrap();
+        chacha20_poly1305_encrypt(key, &record_nonce(iv, seq), &aad, inner)
+    }
+
+    fn session(handshake_secret: [u8; 32], response: &[u8], padding: usize, seq: u64) -> Session {
+        let mut name = vec![0u8, 0, SNI.len() as u8];
+        name.extend_from_slice(SNI);
+        let mut ext = vec![0, 0, 0, (name.len() + 2) as u8, 0, name.len() as u8];
+        ext.extend_from_slice(&name);
+        let mut ch = vec![3, 3];
+        ch.extend_from_slice(&[0x11; 32]);
+        ch.extend_from_slice(&[0, 0, 2, 0x13, 0x03, 1, 0, 0, ext.len() as u8]);
+        ch.extend_from_slice(&ext);
+        let client_hello = msg(1, &ch);
+        let mut sh = vec![3, 3];
+        sh.extend_from_slice(&[0x22; 32]);
+        sh.extend_from_slice(&[0, 0x13, 0x03, 0, 0, 6, 0, 43, 0, 2, 3, 4]);
+        let server_hello = msg(2, &sh);
+
+        let hello_hash = sha256(&[client_hello.clone(), server_hello.clone()].concat());
+        let shts = server_handshake_traffic_secret(&handshake_secret, &hello_hash);
+        let mut plain = msg(8, &[0, 0]);
+        plain.extend_from_slice(&msg(11, &[0, 0, 0, 8, 0, 0, 3, 0xAA, 0xBB, 0xCC, 0, 0]));
+        plain.extend_from_slice(&msg(15, &[0x08, 0x04, 0, 2, 0xDE, 0xAD]));
+        let mut transcript = [client_hello.clone(), server_hello.clone()].concat();
+        transcript.extend_from_slice(&plain);
+        let finished_key = hkdf_expand_label(&shts, b"finished", b"", 32);
+        plain.extend_from_slice(&msg(20, &hmac_sha256(&finished_key, &sha256(&transcript))));
+        transcript.extend_from_slice(&plain[plain.len() - 36..]);
+        let handshake_hash = sha256(&transcript);
+        let (hs_key, hs_iv) = traffic_key_and_iv(&shts);
+        plain.push(0x16);
+        let (ciphertext, tag) = seal(&hs_key, &hs_iv, 0, &plain);
+        let flight = vec![WireRecord { ciphertext, tag }];
+
+        let secret = application_traffic_secret(&handshake_secret, Tls13Direction::Server, &handshake_hash);
+        let (key, iv) = traffic_key_and_iv(&secret);
+        let mut plaintext = response.to_vec();
+        plaintext.push(crate::TLS13_APP_DATA_CONTENT_TYPE);
+        plaintext.extend(core::iter::repeat_n(0u8, padding));
+        let (ciphertext, tag) = seal(&key, &iv, seq, &plaintext);
+        Session { handshake_secret, shts, client_hello, server_hello, flight, seq, plaintext, ciphertext, tag }
+    }
+
+    struct Notary {
+        public_key: Vec<u8>,
+        signing_key: MlDsaSigningKey,
+    }
+
+    impl Notary {
+        fn new(seed: u8) -> Self {
+            let (public_key, signing_key) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
+            Self { public_key, signing_key }
+        }
+
+        fn attest_with(&self, s: &Session, shts: &[u8; 32], accept_certificate: bool) -> Result<SessionAttestation, ZkTlsError> {
+            let aad = tls13_record_aad(s.ciphertext.len()).unwrap();
+            SessionAttestation::issue(
+                &self.public_key,
+                NOW,
+                &s.client_hello,
+                &s.server_hello,
+                &s.flight,
+                shts,
+                Tls13Direction::Server,
+                s.seq,
+                &aad,
+                &s.ciphertext,
+                &s.tag,
+                |evidence| accept_certificate && evidence.sni_hostname == SNI,
+                |message, context| ml_dsa_sign_deterministic(&self.signing_key, message, context),
+            )
+        }
+
+        fn attest(&self, s: &Session) -> SessionAttestation {
+            self.attest_with(s, &s.shts, true).unwrap()
+        }
+
+        fn policy(&self) -> SessionPolicy {
+            SessionPolicy {
+                proxy_key_hash: proxy_key_hash(&self.public_key),
+                sni_hostname: SNI.to_vec(),
+                min_timestamp: NOW - 60,
+                max_timestamp: NOW + 60,
+                expected_record_seq: None,
+            }
+        }
+    }
+
+    fn find(haystack: &[u8], needle: &[u8]) -> Range<usize> {
+        let at = haystack.windows(needle.len()).position(|w| w == needle).unwrap();
+        at..at + needle.len()
+    }
+
+    fn response(chunked: bool) -> Vec<u8> {
+        let body = format!(
+            "{{\"note\":\"x\\\",\\\"price_e6\\\":999999,\\\"y\\\":\\\"\",\"email\":\"{}\",\"price_e6\":187420000}}",
+            String::from_utf8_lossy(EMAIL)
+        );
+        let cookie = String::from_utf8_lossy(COOKIE);
+        if chunked {
+            let (a, b) = body.split_at(20);
+            format!(
+                "HTTP/1.1 200 OK\r\nSet-Cookie: {cookie}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+                a.len(),
+                b.len()
+            )
+            .into_bytes()
+        } else {
+            format!("HTTP/1.1 200 OK\r\nSet-Cookie: {cookie}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+        }
+    }
+
+    fn prove(s: &Session, attestation: &SessionAttestation, rng_seed: u8) -> Result<SessionResponseReceipt, ZkTlsError> {
+        let headers = hideable_response_header_values(&s.plaintext).unwrap();
+        assert_eq!(headers, vec![find(&s.plaintext, COOKIE)]);
+        prove_session_response(
+            &s.handshake_secret,
+            &s.ciphertext,
+            &s.tag,
+            &s.plaintext,
+            &headers,
+            &[find(&s.plaintext, EMAIL)],
+            &[Key(b"price_e6")],
+            attestation,
+            PROFILE,
+            &mut XofRng::from_seed([rng_seed; 32]),
+        )
+    }
+
+    #[test]
+    fn a_bound_response_verifies_and_shows_neither_cookie_nor_email() {
+        let notary = Notary::new(1);
+        for (chunked, padding) in [(false, 0), (true, 5)] {
+            let s = session([0x42; 32], &response(chunked), padding, 2);
+            let receipt = prove(&s, &notary.attest(&s), 9).unwrap();
+            let claim =
+                verify_session_response(&notary.policy(), &s.ciphertext, &s.tag, &[Key(b"price_e6")], PROFILE, &receipt)
+                    .unwrap();
+            assert_eq!(claim.value, b"187420000");
+            assert_eq!(claim.kind, JsonKind::Number);
+            for secret in [COOKIE, EMAIL] {
+                assert!(!receipt.template.windows(secret.len()).any(|w| w == secret));
+            }
+            // The escaped look-alike inside `note` is not the member.
+            assert!(String::from_utf8_lossy(&receipt.template).contains("999999"));
+            // Another path, another record and another sequence number are other statements.
+            let policy = notary.policy();
+            assert!(verify_session_response(&policy, &s.ciphertext, &s.tag, &[Key(b"missing")], PROFILE, &receipt).is_err());
+            let mut bent = s.ciphertext.clone();
+            bent[40] ^= 1;
+            assert!(verify_session_response(&policy, &bent, &s.tag, &[Key(b"price_e6")], PROFILE, &receipt).is_err());
+            let pinned = SessionPolicy { expected_record_seq: Some(3), ..policy.clone() };
+            assert!(verify_session_response(&pinned, &s.ciphertext, &s.tag, &[Key(b"price_e6")], PROFILE, &receipt).is_err());
+            // A template that shows other bytes than the record carries.
+            let mut forged = receipt.clone();
+            let price = find(&forged.template, b"187420000");
+            forged.template[price.start] = b'9';
+            assert!(verify_session_response(&policy, &s.ciphertext, &s.tag, &[Key(b"price_e6")], PROFILE, &forged).is_err());
+            // A hidden range the proof was not made for.
+            let mut widened = receipt.clone();
+            widened.hidden_json_strings[0].end -= 1;
+            assert!(verify_session_response(&policy, &s.ciphertext, &s.tag, &[Key(b"price_e6")], PROFILE, &widened).is_err());
+        }
+    }
+
+    /// The forgery a free key allows: the client encrypts a response of its own under a key of
+    /// its own choosing. Bound to the handshake there is no such key to choose.
+    #[test]
+    fn a_record_under_a_key_outside_the_schedule_cannot_be_proved() {
+        let notary = Notary::new(1);
+        let honest = session([0x42; 32], &response(false), 0, 2);
+        // The same wire handshake, a record sealed under another secret's keys.
+        let mut forged = session([0x43; 32], &response(false), 0, 2);
+        forged.client_hello = honest.client_hello.clone();
+        forged.server_hello = honest.server_hello.clone();
+        forged.flight = honest.flight.clone();
+        forged.shts = honest.shts;
+        let attestation = notary.attest(&forged);
+        // With the session's real secret the record does not open; with the forger's, `SHTS` is
+        // not what the notary signed.
+        forged.handshake_secret = honest.handshake_secret;
+        assert!(prove(&forged, &attestation, 9).is_err());
+        forged.handshake_secret = [0x43; 32];
+        assert!(prove(&forged, &attestation, 9).is_err());
+    }
+
+    #[test]
+    fn the_notary_refuses_a_flight_it_cannot_authenticate() {
+        let notary = Notary::new(1);
+        let s = session([0x42; 32], &response(false), 0, 0);
+        assert!(notary.attest_with(&s, &s.shts, false).is_err());
+        assert!(notary.attest_with(&s, &[0x99; 32], true).is_err());
+        let attestation = notary.attest(&s);
+        let other = Notary::new(2);
+        assert!(other.policy().admits(&attestation).is_err());
+        let mut renamed = attestation.clone();
+        renamed.sni_hostname = b"evil.oracle.example".to_vec();
+        let aad = tls13_record_aad(s.ciphertext.len()).unwrap();
+        assert!(renamed.verify(&aad, &s.ciphertext, &s.tag).is_err());
+        let mut reseq = attestation;
+        reseq.binding.record_seq += 1;
+        assert!(reseq.verify(&aad, &s.ciphertext, &s.tag).is_err());
+    }
+
+    #[test]
+    fn hidden_bytes_outside_their_class_or_place_are_refused() {
+        let notary = Notary::new(1);
+        let s = session([0x42; 32], &response(false), 0, 2);
+        let attestation = notary.attest(&s);
+        let mut rng = XofRng::from_seed([3; 32]);
+        let mut try_hide = |headers: &[Range<usize>], strings: &[Range<usize>]| {
+            prove_session_response(
+                &s.handshake_secret,
+                &s.ciphertext,
+                &s.tag,
+                &s.plaintext,
+                headers,
+                strings,
+                &[Key(b"price_e6")],
+                &attestation,
+                PROFILE,
+                &mut rng,
+            )
+        };
+        // The price itself, a key, the escaped quote inside `note`, a `Content-Length` value.
+        assert!(try_hide(&[], &[find(&s.plaintext, b"187420000")]).is_err());
+        assert!(try_hide(&[], &[find(&s.plaintext, b"email")]).is_err());
+        assert!(try_hide(&[], &[find(&s.plaintext, b"x\\\"")]).is_err());
+        let length = find(&s.plaintext, b"Content-Length: ");
+        assert!(try_hide(&[length.end..length.end + 1], &[]).is_err());
+        // A header value named as a JSON string, and the reverse.
+        assert!(try_hide(&[], &[find(&s.plaintext, COOKIE)]).is_err());
+        assert!(try_hide(&[find(&s.plaintext, EMAIL)], &[]).is_err());
+    }
+}
