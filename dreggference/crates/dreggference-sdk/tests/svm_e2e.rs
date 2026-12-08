@@ -4621,7 +4621,7 @@ mod ed448_slash_e2e {
         use std::net::TcpListener;
         use std::time::Duration;
 
-        use dragons_breath_condenser::net_pool::{serve, PoolOptions, TcpStripPool, WorkerConfig};
+        use dragons_breath_condenser::net_pool::{serve_unauthenticated_dev, PoolOptions, TcpStripPool, WorkerConfig};
         use dragons_breath_core::column_fountain::{ColumnFountain, SlashCert};
         use dragons_breath_core::field::{Mat, Xof};
         use dragons_breath_core::grid::FleetProvider;
@@ -4700,7 +4700,7 @@ mod ed448_slash_e2e {
             let op_id = cfg.descriptor.operator_id;
             let vk = cfg.key.verifying_key();
             std::thread::spawn(move || {
-                let _ = serve(listener, cfg);
+                let _ = serve_unauthenticated_dev(listener, cfg);
             });
             endpoints.push((addr, op_id, Some(vk)));
         }
@@ -4765,7 +4765,7 @@ mod ed448_slash_e2e {
         let f_op_id = f_cfg.descriptor.operator_id;
         let f_vk = f_cfg.key.verifying_key();
         std::thread::spawn(move || {
-            let _ = serve(f_listener, f_cfg);
+            let _ = serve_unauthenticated_dev(f_listener, f_cfg);
         });
         let mut f_pool = TcpStripPool::connect_pinned_operators(
             &[(f_addr, f_op_id, Some(f_vk))],

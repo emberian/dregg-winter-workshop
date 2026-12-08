@@ -1,13 +1,18 @@
 //! The dead drop daemon and its command line clients (see `dragons_breath_condenser::dead_drop_net`).
 //!
 //! `dragon_dead_drop serve --epoch N --slots N --slot-bytes N [--listen HOST:PORT] [--query-log PATH]
-//! [--pid-file PATH] [--rollover-admin-token HEX64]` prints `LISTENING <addr>` and serves one board replica until stopped.
+//! [--pid-file PATH] [--rollover-admin-token HEX64] [--max-connections N] [--max-pir-inflight N]
+//! [--deposit-admission relay-stamp --stamp-mint-pk FILE --stamp-relay-id N --stamp-epoch N]`
+//! prints `LISTENING <addr>` and serves one board replica until stopped. With deposit admission,
+//! every `/post` and every `/pir-*` request spends one `DRGSTMP2` stamp minted under the
+//! `ML-DSA-44` public key in `--stamp-mint-pk` (raw `1,312 B`) for this relay id and epoch.
 //!
 //! `dragon_dead_drop submit --replica A --replica B --out-dir DIR --result FILE... [--deposit-credential FILE...]`
 //! seals each file, posts it to both replicas and writes `DIR/ticket-<i>`.
 //!
 //! `dragon_dead_drop rollover --replica A [--replica B] --rollover-admin-token HEX64` freezes the active epoch
-//! immutably for PIR pickup and opens the next epoch for new `/post`s.
+//! immutably for PIR pickup and opens the next epoch for new `/post`s. With two replicas it seals both,
+//! reconciles them slot by slot and bucket by bucket, and freezes both under one fence digest.
 //!
 //! `dragon_dead_drop pickup --replica A [--replica B] --mode dpf|rlwe|xor --ticket FILE --out FILE`
 
@@ -20,6 +25,10 @@ use dragons_breath_condenser::dead_drop::{os_rng, Board};
 use dragons_breath_condenser::dead_drop_net::{
     pickup_dpf_tcp, pickup_rlwe_tcp, pickup_xor_tcp, rollover_replicated_with_admin_token,
     rollover_tcp_with_admin_token, submit, submit_with_credential, unseal, Replica, Ticket,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PIR_INFLIGHT,
+};
+use dregg_onion::stamps::{
+    PqMintPublicKey, RelayStampVerifier, StampTier, TierMintKeys, MLDSA44_PK_BYTES,
 };
 
 struct Args(Vec<(String, String)>);
@@ -57,6 +66,28 @@ fn admin_token(args: &Args) -> Result<Option<[u8; 32]>, String> {
     Ok(Some(token))
 }
 
+/// The stamp admission policy named on the command line, if any.
+fn deposit_admission(args: &Args) -> Result<Option<RelayStampVerifier>, String> {
+    match args.get("--deposit-admission") {
+        None => Ok(None),
+        Some("relay-stamp") => {
+            let path = args.need("--stamp-mint-pk")?;
+            let raw = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let bytes: [u8; MLDSA44_PK_BYTES] =
+                raw.try_into().map_err(|_| format!("{path}: need a raw {MLDSA44_PK_BYTES}-byte ML-DSA-44 key"))?;
+            let pk = PqMintPublicKey::from_bytes(bytes).map_err(|e| format!("{path}: {e:?}"))?;
+            Ok(Some(RelayStampVerifier::new(
+                args.number("--stamp-relay-id")?,
+                args.number("--stamp-epoch")?,
+                TierMintKeys::single(StampTier::StatelessDeadDropPir, pk),
+                1024,
+                1 << 20,
+            )))
+        }
+        Some(other) => Err(format!("unknown --deposit-admission {other} (relay-stamp)")),
+    }
+}
+
 fn run() -> Result<(), String> {
     let mut raw = std::env::args().skip(1);
     let command = raw.next().ok_or("usage: dragon_dead_drop serve|submit|rollover|pickup ...")?;
@@ -83,10 +114,21 @@ fn run() -> Result<(), String> {
             }
             println!("LISTENING {addr}");
             std::io::stdout().flush().map_err(|e| e.to_string())?;
-            let replica = match admin_token(&args)? {
-                Some(token) => Replica::new(board, log).with_rollover_admin_token(token),
-                None => Replica::new(board, log),
+            let max_connections = match args.get("--max-connections") {
+                Some(_) => args.number("--max-connections")?,
+                None => DEFAULT_MAX_CONNECTIONS,
             };
+            let max_pir_inflight = match args.get("--max-pir-inflight") {
+                Some(_) => args.number("--max-pir-inflight")?,
+                None => DEFAULT_MAX_PIR_INFLIGHT,
+            };
+            let mut replica = Replica::new(board, log).with_limits(max_connections, max_pir_inflight);
+            if let Some(token) = admin_token(&args)? {
+                replica = replica.with_rollover_admin_token(token);
+            }
+            if let Some(verifier) = deposit_admission(&args)? {
+                replica = replica.with_relay_stamp_admission(verifier);
+            }
             Arc::new(replica).serve(listener).map_err(|e| e.to_string())
         }
         "submit" => {

@@ -177,7 +177,8 @@ pub struct TriadPolicy {
 
 impl TriadPolicy {
     /// Production policy anchored to embedded real vendor roots (AWS Nitro Root G1, AMD
-    /// Milan/Genoa/Turin ARKs, Intel SGX Root CA).
+    /// Milan/Genoa/Turin ARKs, Intel SGX Root CA) under the strict default [`VerifyPolicy`]: a
+    /// TDX offer is refused until `anchors.tdx_collateral` carries Intel's DCAP collateral.
     pub fn production(
         session_nonce: [u8; 32],
         allowed_measurements: BTreeMap<Vendor, BTreeSet<[u8; 48]>>,
@@ -310,6 +311,7 @@ fn map_verify_error(vendor: Vendor, err: VerifyError) -> TriadError {
             vendor,
             detail: "missing required DCAP collateral".into(),
         },
+        VerifyError::ReportData(_) => TriadError::ReportDataMismatch(vendor),
         VerifyError::Chain(msg) => {
             if msg.contains("signature") {
                 TriadError::BadSignature(vendor)
@@ -696,7 +698,7 @@ mod tests {
             allowed.insert(Vendor::AwsNitro, BTreeSet::from([sha384(bins[2])]));
             TriadPolicy {
                 anchors: self.anchors(),
-                verify_policy: VerifyPolicy::default(),
+                verify_policy: VerifyPolicy::chain_only_offline(),
                 time: VerifyTime::at(NOW),
                 allowed_measurements: allowed,
                 session_nonce: nonce,
@@ -842,13 +844,26 @@ mod tests {
             );
         }
 
-        // Production roots reject synthetic PKIs.
+        // Production roots reject synthetic PKIs. The production policy is the strict one, so
+        // a TDX offer is refused for its missing DCAP collateral before its chain is looked at;
+        // with that requirement dropped, it is refused for its root like the others.
         let prod = TriadPolicy::production(NONCE, pol.allowed_measurements.clone(), VerifyTime::at(NOW));
+        let prod_offline = TriadPolicy {
+            verify_policy: VerifyPolicy::chain_only_offline(),
+            ..prod.clone()
+        };
         for off in rig.offers(NONCE, BINS) {
-            assert_eq!(
-                prod.verify_offer(&off),
-                Err(TriadError::UnpinnedRoot(off.evidence.vendor()))
-            );
+            let vendor = off.evidence.vendor();
+            let strict = if vendor == Vendor::IntelTdx {
+                TriadError::Policy {
+                    vendor,
+                    detail: "missing required DCAP collateral".into(),
+                }
+            } else {
+                TriadError::UnpinnedRoot(vendor)
+            };
+            assert_eq!(prod.verify_offer(&off), Err(strict));
+            assert_eq!(prod_offline.verify_offer(&off), Err(TriadError::UnpinnedRoot(vendor)));
         }
     }
 

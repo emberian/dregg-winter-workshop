@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,19 @@ pub const MAX_FRAME: usize = 256 << 20;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 const DRGNET_AEAD_TAG_LEN: usize = 16;
+
+/// Decrypted frames a [`Channel`] holds for a consumer that has not called `recv` yet. Once full,
+/// the actor stops reading the socket and TCP flow control pushes back on the peer.
+pub const RX_QUEUE_FRAMES: usize = 4;
+
+/// Ciphertext bytes the feeder may buffer: exactly one maximal `DRGNET01` frame
+/// (`u32` length, body of at most `max_frame_bytes + 1` bytes, AEAD tag).
+fn rx_buf_cap(max_frame_bytes: usize) -> usize {
+    4usize
+        .saturating_add(max_frame_bytes)
+        .saturating_add(1)
+        .saturating_add(DRGNET_AEAD_TAG_LEN)
+}
 
 fn invalid(m: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.to_string())
@@ -137,6 +150,8 @@ struct OutboundFrame {
 
 struct ActorState {
     rx_buf: VecDeque<u8>,
+    /// Upper bound on `rx_buf.len()`; the feeder parks on the condvar instead of reading past it.
+    rx_cap: usize,
     rx_eof: bool,
     rx_err: Option<io::ErrorKind>,
     outbound: VecDeque<OutboundFrame>,
@@ -145,9 +160,10 @@ struct ActorState {
 }
 
 impl ActorState {
-    fn new() -> Self {
+    fn new(rx_cap: usize) -> Self {
         Self {
             rx_buf: VecDeque::new(),
+            rx_cap,
             rx_eof: false,
             rx_err: None,
             outbound: VecDeque::new(),
@@ -214,8 +230,12 @@ impl BufferedTcpStream {
         self.tx.set_write_timeout(dur)
     }
 
-    fn promote_to_buffered(&mut self) -> io::Result<Arc<(Mutex<ActorState>, Condvar)>> {
-        let shared = Arc::new((Mutex::new(ActorState::new()), Condvar::new()));
+    fn promote_to_buffered(
+        &mut self,
+        max_frame_bytes: usize,
+    ) -> io::Result<Arc<(Mutex<ActorState>, Condvar)>> {
+        let rx_cap = rx_buf_cap(max_frame_bytes);
+        let shared = Arc::new((Mutex::new(ActorState::new(rx_cap)), Condvar::new()));
         let prev = std::mem::replace(&mut self.rx, RxSource::Buffered(shared.clone()));
         let mut rx_stream = match prev {
             RxSource::Direct(s) => s,
@@ -223,9 +243,24 @@ impl BufferedTcpStream {
         };
         let reader_shared = shared.clone();
         std::thread::spawn(move || {
-            let mut chunk = vec![0u8; 64 * 1024];
+            let mut chunk = vec![0u8; (64 * 1024).min(rx_cap)];
             loop {
-                match rx_stream.read(&mut chunk) {
+                // Backpressure: never hold more than one maximal frame of ciphertext.
+                let room = {
+                    let mut st = reader_shared.0.lock().unwrap();
+                    loop {
+                        if st.rx_closed {
+                            return;
+                        }
+                        let room = st.rx_cap.saturating_sub(st.rx_buf.len());
+                        if room > 0 {
+                            break room;
+                        }
+                        st = reader_shared.1.wait(st).unwrap();
+                    }
+                };
+                let want = room.min(chunk.len());
+                match rx_stream.read(&mut chunk[..want]) {
                     Ok(0) => {
                         let mut st = reader_shared.0.lock().unwrap();
                         st.rx_eof = true;
@@ -268,9 +303,11 @@ impl Read for BufferedTcpStream {
                 }
                 if !st.rx_buf.is_empty() {
                     let n = out.len().min(st.rx_buf.len());
-                    for slot in out.iter_mut().take(n) {
-                        *slot = st.rx_buf.pop_front().unwrap();
+                    for (slot, b) in out.iter_mut().zip(st.rx_buf.drain(..n)) {
+                        *slot = b;
                     }
+                    // Room freed: wake a feeder parked on `rx_cap`.
+                    shared.1.notify_all();
                     return Ok(n);
                 }
                 if let Some(kind) = st.rx_err {
@@ -485,9 +522,14 @@ pub struct Opener {
 impl Opener {
     /// Receive the next decrypted `(tag, payload)` frame from the `DRGNET01` channel.
     pub fn recv_tagged(&mut self) -> io::Result<(u8, Vec<u8>)> {
-        self.rx
+        let out = self
+            .rx
             .recv()
-            .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::UnexpectedEof)))
+            .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::UnexpectedEof)));
+        // A queue slot is free: wake an actor holding a frame it could not deliver.
+        let _st = self.shared.0.lock().unwrap();
+        self.shared.1.notify_all();
+        out
     }
 
     pub fn recv(&mut self) -> io::Result<Vec<u8>> {
@@ -522,10 +564,14 @@ impl Channel {
         let ctl_tx = chan.stream_ref().try_clone_ctl()?;
         let ctl_rx = chan.stream_ref().try_clone_ctl()?;
         let ctl_actor = chan.stream_ref().try_clone_ctl()?;
-        let shared = chan.stream_mut().promote_to_buffered()?;
-        let (rx_tx, rx_rx) = mpsc::channel::<io::Result<(u8, Vec<u8>)>>();
+        let shared = chan.stream_mut().promote_to_buffered(max_frame_bytes)?;
+        let (rx_tx, rx_rx) = mpsc::sync_channel::<io::Result<(u8, Vec<u8>)>>(RX_QUEUE_FRAMES);
 
         let actor_shared = shared.clone();
+        // A decrypted frame the consumer's full queue could not take yet. While it is held the
+        // actor reads nothing more, but still serves outbound sends, so a consumer that sends
+        // before it receives never deadlocks against a peer that floods it.
+        let mut undelivered: Option<io::Result<(u8, Vec<u8>)>> = None;
         std::thread::spawn(move || loop {
             enum Work {
                 Send(OutboundFrame),
@@ -538,10 +584,23 @@ impl Channel {
                     if let Some(frame) = st.outbound.pop_front() {
                         break Work::Send(frame);
                     }
-                    if !st.rx_closed && st.has_rx_ready(max_frame_bytes) {
+                    if let Some(msg) = undelivered.take() {
+                        match rx_tx.try_send(msg) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(msg)) => undelivered = Some(msg),
+                            Err(TrySendError::Disconnected(_)) => {
+                                st.rx_closed = true;
+                                actor_shared.1.notify_all();
+                            }
+                        }
+                    }
+                    if undelivered.is_none() && !st.rx_closed && st.has_rx_ready(max_frame_bytes) {
                         break Work::Recv;
                     }
-                    if st.tx_closed && (st.rx_closed || st.rx_eof || st.rx_err.is_some()) {
+                    if st.tx_closed
+                        && undelivered.is_none()
+                        && (st.rx_closed || st.rx_eof || st.rx_err.is_some())
+                    {
                         break Work::Stop;
                     }
                     st = actor_shared.1.wait(st).unwrap();
@@ -574,20 +633,13 @@ impl Channel {
                     }
                 }
                 Work::Recv => match chan.recv_frame() {
-                    Ok(msg) => {
-                        if rx_tx.send(Ok(msg)).is_err() {
-                            let mut st = actor_shared.0.lock().unwrap();
-                            st.rx_closed = true;
-                        }
-                    }
+                    Ok(msg) => undelivered = Some(Ok(msg)),
                     Err(e) => {
-                        let _ = rx_tx.send(Err(map_id_error(e)));
+                        undelivered = Some(Err(map_id_error(e)));
                         let mut st = actor_shared.0.lock().unwrap();
                         st.rx_closed = true;
                         let _ = ctl_actor.shutdown(Shutdown::Read);
-                        if st.tx_closed {
-                            break;
-                        }
+                        actor_shared.1.notify_all();
                     }
                 },
                 Work::Stop => break,
@@ -714,11 +766,117 @@ impl<'a> Reader<'a> {
         }
         Ok(Mat { r, c, d })
     }
+    /// Bytes not yet consumed.
+    pub fn remaining(&self) -> usize {
+        self.0.len()
+    }
     pub fn end(self) -> io::Result<()> {
         if self.0.is_empty() {
             Ok(())
         } else {
             Err(invalid("trailing bytes"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dregg_id::ed448::SECRET_KEY_LEN;
+    use dregg_id::node::ROLE_DROPLET_STRIP;
+
+    const SMALL_FRAME: usize = 4096;
+
+    /// A duplex `DRGNET01` pair over loopback whose receive side caps frames at `SMALL_FRAME`.
+    fn duplex_pair() -> (Channel, Channel) {
+        let sk = Ed448SigningKey::from_seed([0x5Au8; SECRET_KEY_LEN]);
+        let vk = sk.verifying_key();
+        let desc = NodeDescriptor::sign_descriptor(
+            &sk,
+            X448Secret::generate().public_key(),
+            [0u8; 32],
+            [0u8; 32],
+            ExecutionDomain::BareMetal { asn: 64512, operator_tag: [7u8; 16] },
+            ROLE_DROPLET_STRIP,
+            0,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut chan = accept_server(
+                BufferedTcpStream::new(s).unwrap(),
+                &sk,
+                &desc,
+                ClientVerifyPolicy::ServerAuthOnly,
+            )
+            .unwrap();
+            chan.set_max_frame_bytes(SMALL_FRAME);
+            Channel::from_authenticated(chan).unwrap()
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        let mut chan = connect_pinned(
+            BufferedTcpStream::new(s).unwrap(),
+            OperatorId::derive(&vk, &[0u8; 32]),
+            Some(vk),
+            None,
+        )
+        .unwrap();
+        chan.set_max_frame_bytes(SMALL_FRAME);
+        let client = Channel::from_authenticated(chan).unwrap();
+        (server.join().unwrap(), client)
+    }
+
+    /// WP-2: a peer that streams frames faster than the consumer reads must be throttled by TCP
+    /// flow control, not absorbed into `rx_buf` / the decrypted-frame queue. The slow side keeps
+    /// sending while flooded, and every frame still arrives in order once it reads.
+    #[test]
+    fn drgnet_rx_buffer_and_frame_queue_stay_bounded_under_a_flooding_peer() {
+        let (mut slow, flood) = duplex_pair();
+        const FRAMES: usize = 20_000;
+        let frame_len = SMALL_FRAME - 64;
+        let sent = Arc::new(AtomicUsize::new(0));
+        let sent_bg = sent.clone();
+        let Channel { tx: mut flood_tx, rx: mut flood_rx, .. } = flood;
+        let blaster = std::thread::spawn(move || {
+            for i in 0..FRAMES {
+                let mut body = vec![0u8; frame_len];
+                body[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                flood_tx.send_tagged(9, &body).unwrap();
+                sent_bg.store(i + 1, Ordering::Relaxed);
+            }
+            flood_tx
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+
+        // The unbounded design read all ~80 MB into memory in this window.
+        let in_flight = sent.load(Ordering::Relaxed) * frame_len;
+        assert!(
+            in_flight < 32 << 20,
+            "peer pushed {in_flight} bytes into a non-reading consumer"
+        );
+        {
+            let st = slow.rx.shared.0.lock().unwrap();
+            assert!(st.rx_buf.len() <= rx_buf_cap(SMALL_FRAME));
+            assert_eq!(st.rx_cap, rx_buf_cap(SMALL_FRAME));
+        }
+
+        // The flooded side still sends synchronously while its receive queue is completely full:
+        // its actor is not wedged on `undelivered`. (`flood`'s own actor is currently parked in
+        // kernel `write_all` against `slow`'s closed TCP window, so `flood_rx` decrypts it as soon
+        // as `slow` reopens the window below.)
+        slow.tx.send_tagged(3, b"still-alive").unwrap();
+
+        for i in 0..FRAMES {
+            let (tag, body) = slow.rx.recv_tagged().unwrap();
+            assert_eq!(tag, 9);
+            assert_eq!(body.len(), frame_len);
+            assert_eq!(u64::from_le_bytes(body[..8].try_into().unwrap()), i as u64);
+        }
+        let (tag, body) = flood_rx.recv_tagged().unwrap();
+        assert_eq!((tag, body.as_slice()), (3, &b"still-alive"[..]));
+        drop(blaster.join().unwrap());
     }
 }

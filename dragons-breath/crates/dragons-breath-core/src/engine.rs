@@ -19,9 +19,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::column_fountain::{strip_digest, ColumnFountain, SlashCert, StripSparkHint};
+use crate::column_fountain::{strip_digest, ColumnFountain, SlashCert};
 use crate::field::{Mat, Xof};
-use crate::grid::{FleetProvider, Grid2D, SimFleet, StripDevice};
+use crate::grid::{max_droplets_per_observer, FleetProvider, Grid2D, SimFleet, StripDevice};
 use crate::raa::WeightHint;
 use crate::security::{Params, SecurityTier};
 use crate::spray::Sprayer;
@@ -56,6 +56,11 @@ pub struct SprayConfig {
     pub max_strip_bytes: usize,
     /// Pure `Cauchy-Ramp x Output-Column` mode: no dual-LPN noise, so the client keeps no `G^T W` and the
     /// per-weight hint shrinks to the probe images. Default `false`.
+    ///
+    /// Without the noise, any party reading more than `ramp_t` droplets of one call learns that many
+    /// minus `ramp_t` dimensions of `X`, and `k + ramp_t` droplets give it `X` exactly. A projection
+    /// in this mode is therefore refused unless every observer the fleet declares
+    /// ([`FleetProvider::observer_domains`]) reads at most `ramp_t` droplets per call.
     pub weightless_ramp: bool,
     master_entropy: [u8; 32],
     deterministic_test_mode: bool,
@@ -380,6 +385,9 @@ impl SprayEngine {
 
     fn build(&mut self, key: u64, w: Mat, x_rows: usize) -> Result<Projection, String> {
         let (k_rows, droplets_per_call, b, clusters) = self.plan_clusters(w.r, w.c, x_rows)?;
+        if self.cfg.weightless_ramp {
+            self.check_weightless_observers(&clusters, droplets_per_call, k_rows)?;
+        }
         let params = if self.cfg.weightless_ramp {
             let mut p = Params::new(SecurityTier::TestFast, w.r, k_rows, self.cfg.ramp_t)
                 .map_err(|e| format!("{e:?}"))?;
@@ -441,11 +449,35 @@ impl SprayEngine {
         Ok(Projection { params, hint, grid, fleet, droplets_per_call })
     }
 
+    /// Refuse a weightless-ramp projection in which one observer reads more than `ramp_t` droplets of
+    /// a call. Runs before any strip is loaded onto the fleet. The in-process simulated fleet has no
+    /// shared hop, so each task is observed only by its own worker.
+    fn check_weightless_observers(
+        &self,
+        clusters: &[Vec<u32>],
+        droplets: usize,
+        k_rows: usize,
+    ) -> Result<(), String> {
+        let domains = match self.provider.as_ref() {
+            Some(p) => p.observer_domains(),
+            None => Some(Vec::new()),
+        };
+        let seen = max_droplets_per_observer(clusters, droplets, domains.as_deref());
+        let t = self.cfg.ramp_t;
+        if seen > t {
+            let what = if seen >= k_rows + t { "recovers X exactly" } else { "learns part of X" };
+            return Err(format!(
+                "weightless_ramp refused: one observer reads {seen} droplets per call (> ramp_t = {t}; \
+                 k + T = {}), so with no LPN noise it {what}",
+                k_rows + t
+            ));
+        }
+        Ok(())
+    }
+
     /// Bytes of client-side hint held for the projection behind `key` and `rows`.
     pub fn hint_bytes(&self, key: u64, rows: usize) -> Option<usize> {
-        self.projections.get(&(key, rows)).map(|p| {
-            p.hint.bytes() + p.grid.spark.as_ref().map_or(0, StripSparkHint::bytes)
-        })
+        self.projections.get(&(key, rows)).map(|p| p.hint.bytes())
     }
 
     /// Strip count of the projection behind `key` for `rows`-row inputs.
@@ -624,7 +656,7 @@ mod tests {
 
         let proj = eng.projections.get(&(7, 4)).unwrap();
         assert!(
-            proj.grid.uses_fresh_fullwidth_freivalds() && proj.grid.spark.is_none(),
+            proj.grid.uses_fresh_fullwidth_freivalds(),
             "SprayEngine must default to fresh full-width post-commit Freivalds with zero static probe bank"
         );
         if !eng.blame_records().is_empty() {
@@ -717,5 +749,104 @@ mod tests {
         };
         let mut eng_byz = SprayEngine::new_simulated(byz_small);
         assert!(eng_byz.product(3, || w.clone(), &x).is_err());
+    }
+
+    /// Fleet whose transport topology is declared through `observer_domains`; counts `open` calls so
+    /// a refused projection can be shown to load no strip.
+    struct TopologyFleet {
+        keys: Vec<Ed448SigningKey>,
+        domains: Option<Vec<Vec<u32>>>,
+        opens: alloc::rc::Rc<core::cell::Cell<usize>>,
+    }
+
+    impl FleetProvider for TopologyFleet {
+        fn size(&self) -> usize {
+            self.keys.len()
+        }
+        fn keys(&self) -> BTreeMap<u32, Ed448VerifyingKey> {
+            self.keys.iter().enumerate().map(|(i, k)| (i as u32, k.verifying_key())).collect()
+        }
+        fn open(&mut self, _key: u64, strips: &dyn Fn() -> Vec<Mat>) -> Result<Box<dyn StripDevice>, String> {
+            self.opens.set(self.opens.get() + 1);
+            let keys = self.keys.iter().map(|k| Ed448SigningKey::from_seed(*k.as_seed())).collect();
+            Ok(Box::new(SimFleet::new(strips(), keys, BTreeSet::new(), 0, &[b"topology-fleet"])))
+        }
+        fn observer_domains(&self) -> Option<Vec<Vec<u32>>> {
+            self.domains.clone()
+        }
+    }
+
+    fn topology_engine(
+        weightless: bool,
+        domains: Option<Vec<Vec<u32>>>,
+    ) -> (SprayEngine, alloc::rc::Rc<core::cell::Cell<usize>>) {
+        let keys: Vec<Ed448SigningKey> = (0..24u8)
+            .map(|i| {
+                let mut seed = [0x5Du8; SECRET_KEY_LEN];
+                seed[0] = i;
+                Ed448SigningKey::from_seed(seed)
+            })
+            .collect();
+        let opens = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let cfg = SprayConfig {
+            tier: SecurityTier::TestFast,
+            loss: 0.0,
+            byzantine: 0.0,
+            ramp_t: 2,
+            droplets: 4,
+            weightless_ramp: weightless,
+            ..SprayConfig::with_test_seed_u64(0xF71)
+        };
+        let fleet = TopologyFleet { keys, domains, opens: opens.clone() };
+        (SprayEngine::with_provider(cfg, Box::new(fleet)), opens)
+    }
+
+    /// FT-1 / WP-5: with no LPN noise behind the ramp, a single router reading every droplet would
+    /// hold `k + T` of them and recover `X`. The engine must refuse that topology before loading any
+    /// strip, refuse partial over-threshold views, and accept views of at most `T` droplets.
+    #[test]
+    fn weightless_ramp_refuses_any_observer_reading_more_than_t_droplets() {
+        let mut xof = Xof::new(&[b"engine-weightless-observers"]);
+        let w = Mat::rand(16, 32, &mut xof);
+        let x = Mat::rand(4, 16, &mut xof);
+        let want = matmul(&x, &w);
+
+        // Undeclared topology: one party is assumed to read all `droplets >= k + T = 6` droplets.
+        let (mut eng, opens) = topology_engine(true, None);
+        let err = eng.product(1, || w.clone(), &x).unwrap_err();
+        assert!(err.contains("weightless_ramp refused") && err.contains("recovers X exactly"), "{err}");
+        assert_eq!(opens.get(), 0, "no strip may be loaded behind a refused topology");
+
+        // A shared hop over tasks 0, 1, 2 (three distinct clusters): 3 > T droplets, a partial leak.
+        let (mut eng, opens) = topology_engine(true, Some(alloc::vec![alloc::vec![0, 1, 2]]));
+        let err = eng.product(1, || w.clone(), &x).unwrap_err();
+        assert!(err.contains("weightless_ramp refused") && err.contains("learns part of X"), "{err}");
+        assert_eq!(opens.get(), 0);
+
+        // A shared hop over two clusters reads exactly T droplets: zero dimensions leak, accepted.
+        let (mut eng, opens) = topology_engine(true, Some(alloc::vec![alloc::vec![0, 1]]));
+        assert_eq!(eng.product(1, || w.clone(), &x).unwrap(), want);
+        assert_eq!(opens.get(), 1);
+
+        // Direct per-worker links: every observer reads one droplet.
+        let (mut eng, _) = topology_engine(true, Some(Vec::new()));
+        assert_eq!(eng.product(1, || w.clone(), &x).unwrap(), want);
+
+        // With LPN noise the same undeclared topology is not refused by this rule; its privacy past
+        // `T` is the dual-LPN assumption exercised in `positive_cryptanalysis`.
+        let (mut eng, _) = topology_engine(false, None);
+        assert_eq!(eng.product(1, || w.clone(), &x).unwrap(), want);
+    }
+
+    #[test]
+    fn max_droplets_per_observer_counts_cluster_hits() {
+        let clusters = Grid2D::partition_disjoint_clusters(12, 4);
+        assert_eq!(max_droplets_per_observer(&clusters, 4, None), 4);
+        assert_eq!(max_droplets_per_observer(&clusters, 4, Some(&[])), 1);
+        // Tasks 0 and 4 share cluster 0: one droplet. Tasks 0, 1, 2 span three clusters.
+        assert_eq!(max_droplets_per_observer(&clusters, 4, Some(&[alloc::vec![0, 4]])), 1);
+        assert_eq!(max_droplets_per_observer(&clusters, 4, Some(&[alloc::vec![0, 1, 2]])), 3);
+        // Eight droplets over four clusters: each worker alone already reads two.
+        assert_eq!(max_droplets_per_observer(&clusters, 8, Some(&[])), 2);
     }
 }

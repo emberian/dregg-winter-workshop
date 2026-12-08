@@ -9,7 +9,7 @@
 
 use crate::column_fountain::{
     query_context, strip_digest, task_point, Blame, ColumnFountain, FountainError,
-    FraudStatementPqKey, SignedResponse, SlashCert, StripSparkHint,
+    FraudStatementPqKey, SignedResponse, SlashCert,
 };
 use crate::field::{Mat, P};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -71,6 +71,45 @@ pub trait FleetProvider {
     fn known_faulty(&self) -> BTreeSet<u32> {
         BTreeSet::new()
     }
+    /// Groups of tasks whose droplets one single non-client party (a router, relay or shared
+    /// operator) can read in plaintext. A task in no group is seen only by its own worker.
+    ///
+    /// `None` means the topology is undeclared, and callers must assume one party reads every
+    /// droplet: that is the safe reading for a provider routing through a shared hop.
+    fn observer_domains(&self) -> Option<Vec<Vec<u32>>> {
+        None
+    }
+}
+
+/// Largest number of droplets any single observer reads when droplet `idx` is sent to
+/// `clusters[idx % clusters.len()]`. `domains == None` is a single observer that sees all tasks.
+pub fn max_droplets_per_observer(clusters: &[Vec<u32>], droplets: usize, domains: Option<&[Vec<u32>]>) -> usize {
+    if clusters.is_empty() || droplets == 0 {
+        return 0;
+    }
+    let Some(domains) = domains else {
+        return droplets;
+    };
+    let mut grouped: BTreeSet<u32> = BTreeSet::new();
+    let mut worst = 0usize;
+    let count = |members: &BTreeSet<u32>| {
+        (0..droplets)
+            .filter(|idx| clusters[idx % clusters.len()].iter().any(|t| members.contains(t)))
+            .count()
+    };
+    for d in domains {
+        let members: BTreeSet<u32> = d.iter().copied().collect();
+        grouped.extend(members.iter().copied());
+        worst = worst.max(count(&members));
+    }
+    for cl in clusters {
+        for &t in cl {
+            if !grouped.contains(&t) {
+                worst = worst.max(count(&BTreeSet::from([t])));
+            }
+        }
+    }
+    worst
 }
 
 impl<F> StripDevice for F
@@ -132,7 +171,8 @@ pub struct DropletOutcome {
     pub answered: usize,
     /// Tasks found wrong, with the position where each was first caught.
     pub bad: Vec<Blame>,
-    /// One certificate per bad task.
+    /// One certificate per bad task whose wrong entry was re-derived from the public strip. Empty
+    /// when the grid holds no public weight: decoder-located blame alone is never certified.
     pub certs: Vec<SlashCert>,
     /// Query matrix for this droplet when `certs` is non-empty (so callers can verify every
     /// [`SlashCert`] offline via [`SlashCert::verify_against_strip`]); `None` on the clean path.
@@ -180,9 +220,6 @@ pub struct Grid2D {
     pub clusters: Vec<Vec<u32>>,
     /// Hard cap on droplets of a single ramp polynomial sent to any one cluster (`0` = unguarded test code).
     pub max_droplets_per_cluster: usize,
-    /// Optional legacy client-private strip spark hint (`W_s * bank`). `None` when using the default
-    /// fresh per-query full-width post-commit Freivalds verifier (`fresh_fullwidth == true`).
-    pub spark: Option<StripSparkHint>,
     /// Whether to run fresh per-query full-width post-commit Fiat-Shamir `F_{M31}` Freivalds
     /// verification against `blame_weight` (ZERO static probe bank!).
     fresh_fullwidth: bool,
@@ -210,7 +247,6 @@ impl Grid2D {
             workers,
             clusters: vec![(0..n as u32).collect()],
             max_droplets_per_cluster: 0,
-            spark: None,
             fresh_fullwidth: false,
             strip_digests: BTreeMap::new(),
             blame_weight: None,
@@ -253,55 +289,9 @@ impl Grid2D {
             workers,
             clusters,
             max_droplets_per_cluster,
-            spark: None,
             fresh_fullwidth: true,
             strip_digests,
             blame_weight: Some(w),
-        })
-    }
-
-    /// Construct a disjoint-cluster `Grid2D` backed by the legacy low-RAM [`StripSparkHint`] static
-    /// 4-column bank. Prefer [`Grid2D::new_clustered_fullwidth`] in production.
-    pub fn new_clustered(
-        fountain: ColumnFountain,
-        clusters: Vec<Vec<u32>>,
-        e: usize,
-        max_droplets_per_cluster: usize,
-        spark: StripSparkHint,
-        workers: BTreeMap<u32, Ed448VerifyingKey>,
-    ) -> Result<Grid2D, FountainError> {
-        if clusters.is_empty()
-            || spark.k != fountain.k
-            || spark.strips != fountain.strips
-            || spark.width != fountain.width()
-        {
-            return Err(FountainError::Shape);
-        }
-        let mut seen = BTreeSet::new();
-        let mut max_task = 0u32;
-        for cl in &clusters {
-            if cl.len() < fountain.strips {
-                return Err(FountainError::Shape);
-            }
-            for &t in cl {
-                if t >= P - 1 || !seen.insert(t) {
-                    return Err(FountainError::Shape);
-                }
-                max_task = max_task.max(t + 1);
-            }
-        }
-        let n = seen.len().max(max_task as usize);
-        Ok(Grid2D {
-            fountain,
-            n,
-            e,
-            workers,
-            clusters,
-            max_droplets_per_cluster,
-            spark: Some(spark),
-            fresh_fullwidth: false,
-            strip_digests: BTreeMap::new(),
-            blame_weight: None,
         })
     }
 
@@ -310,9 +300,9 @@ impl Grid2D {
         self.fresh_fullwidth
     }
 
-    /// True if this grid uses any post-commitment Freivalds verifier (fresh full-width or legacy hint).
+    /// True if this grid uses a post-commitment Freivalds verifier (only the fresh full-width one exists).
     pub fn uses_postcommit_freivalds(&self) -> bool {
-        self.fresh_fullwidth || self.spark.is_some()
+        self.fresh_fullwidth
     }
 
     /// Public weight attached to this grid for fresh verification and blame checking, if any.
@@ -414,9 +404,6 @@ impl Grid2D {
                 post_commit_entropy,
                 &answers,
             )?
-        } else if let Some(spark) = &self.spark {
-            self.fountain
-                .decode_postcommit_freivalds(query, spark, &context, post_commit_entropy, &answers)?
         } else {
             let tasks: Vec<u32> = answers.iter().map(|a| a.task).collect();
             let mats: Vec<Mat> = answers.iter().map(SignedResponse::to_mat).collect();
@@ -437,6 +424,12 @@ impl Grid2D {
         bad: &[Blame],
         answers: &[SignedResponse],
     ) -> Result<Vec<SlashCert>, FountainError> {
+        // FT-4: a certificate is issued only after the accused entry is recomputed from the public
+        // strip. Past the error budget bounded-distance decoding can locate honest workers, so
+        // without the public weight decoder blame stays in `bad` and nothing slashable is emitted.
+        let Some(w) = &self.blame_weight else {
+            return Ok(Vec::new());
+        };
         let mut certs = Vec::with_capacity(bad.len());
         for b in bad {
             let cert = SlashCert::new(
@@ -447,11 +440,9 @@ impl Grid2D {
                 b.task,
                 answers.to_vec(),
             );
-            if let Some(w) = &self.blame_weight {
-                let strip = self.fountain.strip_for(w, b.task);
-                cert.verify_against_strip(id, query, &strip, &self.workers)
-                    .map_err(|_| FountainError::InvalidBlame)?;
-            }
+            let strip = self.fountain.strip_for(w, b.task);
+            cert.verify_against_strip(id, query, &strip, &self.workers)
+                .map_err(|_| FountainError::InvalidBlame)?;
             certs.push(cert);
         }
         Ok(certs)
@@ -476,9 +467,6 @@ impl Grid2D {
                 ),
                 None => Err(FountainError::Shape),
             }
-        } else if let Some(spark) = &self.spark {
-            self.fountain
-                .decode_postcommit_freivalds(query, spark, &context, post_commit_entropy, answers)
         } else {
             let tasks: Vec<u32> = answers.iter().map(|a| a.task).collect();
             let mats: Vec<Mat> = answers.iter().map(SignedResponse::to_mat).collect();

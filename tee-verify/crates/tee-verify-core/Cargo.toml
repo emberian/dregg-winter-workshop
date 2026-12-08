@@ -14,9 +14,6 @@ default = []
 # Enables synthetic X.509 PKI and mock hardware evidence generation via `rcgen`.
 # NEVER enable in production: synthetic evidence proves nothing about real hardware.
 insecure-synthetic-pki = ["dep:rcgen"]
-# Optional DCAP collateral HTTP client (Intel PCS / PCCS) for fetching QuoteCollateralV3.
-# OFF by default so the verifier core remains strictly offline / network-free.
-collateral-fetch = ["dcap-qvl/report", "dep:tokio"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -37,7 +34,6 @@ x509-parser = "0.16"
 
 # Strictly non-default optional dependencies
 rcgen = { version = "0.14", optional = true }
-tokio = { version = "1", features = ["rt", "macros"], optional = true }
 
 [dev-dependencies]
 rand = { workspace = true }

@@ -3,7 +3,11 @@
 //! In local testing builds compiled with `--features insecure-synthetic-pki`:
 //! `dragon_condenser_shard --vendor snp|tdx|nitro --evidence-pki DIR
 //! --pin-anchor snp=ROOT --pin-anchor tdx=ROOT --pin-anchor nitro=ROOT
-//! [--listen HOST:PORT] [--sessions N] [--transcript PREFIX] [--pid-file PATH]`
+//! [--listen HOST:PORT] [--sessions N] [--transcript PREFIX] [--pid-file PATH]
+//! [--hello-client-pk HEX]...`
+//!
+//! With `--hello-client-pk` the shard answers only `HELLO`s signed by one of those Ed448 keys; every
+//! `HELLO` is rate-limited before a TEE quote is produced.
 //!
 //! Default production builds refuse synthetic PKI flags and require hardware enclave attestation.
 
@@ -15,7 +19,10 @@ fn run() -> Result<(), String> {
     use std::net::TcpListener;
     use std::path::PathBuf;
 
-    use dragons_breath_condenser::condenser_net::{PkiAttestor, Shard, TEST_BINS};
+    use std::time::Duration;
+
+    use dragons_breath_condenser::condenser_net::{HelloGate, PkiAttestor, Shard, TEST_BINS};
+    use dragons_breath_condenser::net_pool::decode_verifying_key_hex;
     use dragons_breath_condenser::tee_triad::{sha384, TrustAnchors, Vendor};
 
     fn parse_vendor(value: &str) -> Result<Vendor, String> {
@@ -35,6 +42,7 @@ fn run() -> Result<(), String> {
     let mut sessions: Option<usize> = None;
     let mut transcript = None;
     let mut pid_file = None;
+    let mut hello_clients = Vec::new();
     let mut it = args.into_iter();
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -55,6 +63,7 @@ fn run() -> Result<(), String> {
             "--sessions" => sessions = Some(value.parse().map_err(|_| "--sessions needs a number")?),
             "--transcript" => transcript = Some(value),
             "--pid-file" => pid_file = Some(value),
+            "--hello-client-pk" => hello_clients.push(decode_verifying_key_hex(&value)?),
             f => return Err(format!("unknown flag {f}")),
         }
     }
@@ -80,7 +89,12 @@ fn run() -> Result<(), String> {
     }
     println!("LISTENING {addr}");
     std::io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut shard = Shard::new(listener, attestor);
+    let gate = if hello_clients.is_empty() {
+        HelloGate::default()
+    } else {
+        HelloGate::authenticated(hello_clients, 16, Duration::from_millis(250))
+    };
+    let mut shard = Shard::new(listener, attestor).with_hello_gate(gate);
     let mut n = 0;
     while sessions.is_none_or(|s| n < s) {
         let file = match &transcript {

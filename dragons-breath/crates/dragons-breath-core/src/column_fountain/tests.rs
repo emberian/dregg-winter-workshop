@@ -305,7 +305,6 @@ fn srpm3_obs1_colluding_precommit_forgery_fails_1000_of_1000() {
     let w = Mat::rand(k, n_cols, &mut rng);
     let fountain = ColumnFountain::new(k, n_cols, strips).unwrap();
     let coded_strips: Vec<Mat> = (0..n_resp as u32).map(|t| fountain.strip_for(&w, t)).collect();
-    let spark = StripSparkHint::new(&w, &fountain, &[0x33u8; 32]);
 
     let pts_all: Vec<u32> = (0..n_resp as u32).map(task_point).collect();
     let first_b = &pts_all[..strips];
@@ -375,28 +374,17 @@ fn srpm3_obs1_colluding_precommit_forgery_fails_1000_of_1000() {
         let mut ent = [0u8; 32];
         ent[..8].copy_from_slice(&trial.to_le_bytes());
 
-        // 1. Fresh full-width post-commitment Freivalds verification (ZERO static bank!):
+        // Fresh full-width post-commitment Freivalds verification (no static probe bank).
         let dec_fw = fountain
             .decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &ent, &signed)
             .expect("6 honest >= 6 strips decodes exact qW");
-        assert_eq!(dec_fw.product, clear, "trial {trial}: full-width fresh Freivalds must decode exact qW");
+        if dec_fw.product != clear {
+            postcommit_freivalds_accepted_forgery += 1;
+        }
         assert_eq!(
             dec_fw.bad.iter().map(|b| b.task).collect::<Vec<_>>(),
             vec![0, 1],
             "trial {trial}: full-width fresh Freivalds must convict exact [0, 1] with 0 honest framed"
-        );
-
-        // 2. Legacy precomputed `StripSparkHint` post-commitment 2-probe Freivalds verification:
-        let dec_fv = fountain
-            .decode_postcommit_freivalds(&q, &spark, &ctx, &ent, &signed)
-            .expect("6 honest >= 6 strips decodes exact qW");
-        if dec_fv.product != clear {
-            postcommit_freivalds_accepted_forgery += 1;
-        }
-        assert_eq!(
-            dec_fv.bad.iter().map(|b| b.task).collect::<Vec<_>>(),
-            vec![0, 1],
-            "trial {trial}: StripSparkHint must convict exact [0, 1] with 0 honest framed"
         );
     }
 
@@ -418,7 +406,6 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
         let q = Mat::rand(2, k, &mut rng);
         let clear = matmul(&q, &w);
         let fountain = ColumnFountain::new(k, n_cols, strips).unwrap();
-        let spark = StripSparkHint::new(&w, &fountain, &[0x77u8; 32]);
 
         let (_pts, _rec, other_poly) = over_radius_case(strips, e);
         let ctx = query_context(99, &q);
@@ -439,7 +426,7 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
             .collect();
 
         let dec = fountain
-            .decode_postcommit_freivalds(&q, &spark, &ctx, &[0x11u8; 32], &signed)
+            .decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &[0x11u8; 32], &signed)
             .expect("honest count >= strips must decode cleanly");
         assert_eq!(dec.product, clear, "exact output at strips={strips}, e={e}");
         let blamed: Vec<u32> = dec.bad.iter().map(|b| b.task).collect();
@@ -488,7 +475,6 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
     let q = Mat::rand(4, k, &mut rng);
     let clear = matmul(&q, &w);
     let fountain = ColumnFountain::new(k, strips * width, strips).unwrap();
-    let spark = StripSparkHint::new(&w, &fountain, &[0x5Cu8; 32]);
     let ctx = query_context(2026, &q);
     let coded: Vec<Mat> = (0..n_resp as u32).map(|t| fountain.strip_for(&w, t)).collect();
 
@@ -512,9 +498,9 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
         let refs: Vec<&Mat> = mats.iter().collect();
         assert!(fountain.decode(&tasks, &refs, e_singleton).is_err());
 
-        // `SRPM3 Remark 2` post-commitment 2-probe Freivalds decodes exact `qW` up to `a = 6 = 2 * e_singleton`!
+        // `SRPM3 Remark 2` post-commitment full-width Freivalds decodes exact `qW` up to `a = 6 = 2 * e_singleton`!
         let dec = fountain
-            .decode_postcommit_freivalds(&q, &spark, &ctx, &[a_byz as u8; 32], &signed)
+            .decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &[a_byz as u8; 32], &signed)
             .expect("decodes cleanly up to n_resp - B = 6 (2x Singleton!)");
         assert_eq!(dec.product, clear, "exact qW at a_byz={a_byz}");
         assert_eq!(
@@ -548,7 +534,7 @@ fn postcommit_freivalds_frames_zero_honest_when_e_plus_1_lie_and_decodes_2x_beyo
             SignedResponse::sign(t as u32, ctx, strip_digest(&coded[t]), &ans, &sks[t])
         })
         .collect();
-    match fountain.decode_postcommit_freivalds(&q, &spark, &ctx, &[7u8; 32], &signed_7) {
+    match fountain.decode_postcommit_fullwidth_freivalds(&q, &w, &ctx, &[7u8; 32], &signed_7) {
         Err(FountainError::StallAfterBlame { have: 11, need: 12, bad }) => {
             assert_eq!(bad.iter().map(|b| b.task).collect::<Vec<_>>(), (0..7u32).collect::<Vec<_>>());
         }
@@ -612,9 +598,9 @@ fn find_left_kernel_vector(bank: &Mat) -> Vec<u32> {
 #[test]
 fn fresh_fullwidth_freivalds_catches_static_bank_kernel_evasion_and_verifies_slash_cert() {
     // Regression test for DB-P1-6:
-    // 1. Construct a nonzero error vector `e` in the left kernel of a leaked 4-column `StripSparkHint`.
-    // 2. Confirm legacy `decode_postcommit_freivalds` FAILS to catch worker 0's kernel error.
-    // 3. Confirm default `decode_postcommit_fullwidth_freivalds` catches worker 0 100% of the time
+    // 1. Construct a nonzero error vector `e` in the left kernel of a fixed 4-column probe bank, the
+    //    shape of the deleted static `StripSparkHint` (FT-2): every check `err * bank == 0` passes.
+    // 2. Confirm default `decode_postcommit_fullwidth_freivalds` catches worker 0 100% of the time
     //    for BOTH `rows <= 4` (exact full-rank alpha) AND `rows = 8 > 4` (4 fresh independent rounds,
     //    `<= (1/(M31-1))^4 < 2^-123 < (4/M31)^4 < 2^-116`), pinpointing the exact bad `(row, col)`
     //    and passing `SlashCert::verify_against_strip` with 0 honest workers blamed!
@@ -626,8 +612,8 @@ fn fresh_fullwidth_freivalds_catches_static_bank_kernel_evasion_and_verifies_sla
     let w = Mat::rand(k, n_cols, &mut rng);
     let fountain = ColumnFountain::new(k, n_cols, strips).unwrap();
     let coded: Vec<Mat> = (0..n_resp as u32).map(|t| fountain.strip_for(&w, t)).collect();
-    let static_spark = StripSparkHint::new(&w, &fountain, &[0x9Au8; 32]);
-    let kern_err = find_left_kernel_vector(&static_spark.bank);
+    let static_bank = Mat::rand(width, 4, &mut rng);
+    let kern_err = find_left_kernel_vector(&static_bank);
     let first_nz_col = kern_err.iter().position(|&v| v != 0).unwrap();
 
     for &rows in &[1usize, 2, 4, 8] {
@@ -651,18 +637,9 @@ fn fresh_fullwidth_freivalds_catches_static_bank_kernel_evasion_and_verifies_sla
             })
             .collect();
 
-        // Legacy static 4-column bank CANNOT see `kern_err` at all: worker 0 slips past unblamed!
-        let legacy = fountain
-            .decode_postcommit_freivalds(&q, &static_spark, &ctx, &[0x44u8; 32], &signed)
-            .expect("legacy runs");
-        assert!(
-            legacy.bad.is_empty(),
-            "sanity: static 4-column bank fails to detect an error in its kernel"
-        );
-        assert_ne!(
-            legacy.product, clear,
-            "sanity: static bank accepted corrupted worker 0 into the interpolated product"
-        );
+        // A static bank is blind to `kern_err`: worker 0's error image under every bank column is zero.
+        let err_row = Mat { r: 1, c: width, d: kern_err.clone() };
+        assert!(matmul(&err_row, &static_bank).d.iter().all(|&v| v == 0));
 
         // New default fresh per-query full-width post-commit Freivalds catches worker 0 cleanly!
         let fresh = fountain
