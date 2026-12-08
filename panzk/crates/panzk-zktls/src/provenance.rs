@@ -673,7 +673,7 @@ pub struct NotarizedHttpExchangeReceipt {
     pub response_receipt: WordChaChaPolyReceipt,
 }
 
-fn check_body_opening(offset: usize, len: usize, content_length: usize, label: &str) -> Result<(), ZkTlsError> {
+pub(crate) fn check_body_opening(offset: usize, len: usize, content_length: usize, label: &str) -> Result<(), ZkTlsError> {
     match offset.checked_add(len) {
         Some(end) if len != 0 && end <= content_length => Ok(()),
         _ => Err(ZkTlsError::InvalidStatement(format!(
@@ -682,7 +682,7 @@ fn check_body_opening(offset: usize, len: usize, content_length: usize, label: &
     }
 }
 
-fn request_reveals<'a>(
+pub(crate) fn request_reveals<'a>(
     header_window: &'a [u8],
     redacted_values: &[Range<usize>],
     body_opening: Option<(usize, &'a [u8])>,

@@ -459,6 +459,160 @@ pub fn open_server_handshake_flight(
     })
 }
 
+/// `ecdsa_secp256r1_sha256` (RFC 8446 §4.2.3).
+pub const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+/// `ecdsa_secp384r1_sha384`.
+pub const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
+/// `rsa_pss_rsae_sha256`, `rsa_pss_rsae_sha384`, `rsa_pss_rsae_sha512`.
+pub const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+pub const SIG_RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+pub const SIG_RSA_PSS_RSAE_SHA512: u16 = 0x0806;
+/// `ed25519`.
+pub const SIG_ED25519: u16 = 0x0807;
+
+const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+const OID_RSA_ENCRYPTION: &str = "1.2.840.113549.1.1.1";
+const OID_ED25519: &str = "1.3.101.112";
+/// Smallest RSA modulus a `CertificateVerify` is accepted under (2048 bits).
+const MIN_RSA_MODULUS_BYTES: usize = 256;
+
+/// What a notary trusts a server's certificate chain to: its root certificates, and its clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerTrust {
+    /// DER root certificates. A chain is accepted when it ends in one of them, or when one of
+    /// them issued its last certificate.
+    pub anchors: Vec<Vec<u8>>,
+    /// Every certificate of the chain must be valid at this time.
+    pub now_unix_s: i64,
+}
+
+fn certificate<T>(why: impl Into<String>) -> Result<T, ZkTlsError> {
+    Err(ZkTlsError::Handshake(why.into()))
+}
+
+/// RFC 6125 §6.4 matching of one `dNSName` against the canonical lowercase server name: equal
+/// ASCII-case-insensitively, or a `*.` wildcard standing for exactly the leftmost label.
+fn dns_name_matches(pattern: &str, sni_hostname: &[u8]) -> bool {
+    let pattern = pattern.as_bytes();
+    if let Some(suffix) = pattern.strip_prefix(b"*.") {
+        let Some(dot) = sni_hostname.iter().position(|&b| b == b'.') else {
+            return false;
+        };
+        // The wildcard is the whole leftmost label and covers one non-empty label; the suffix
+        // must itself have two labels so `*.com` names no host.
+        return dot > 0
+            && suffix.contains(&b'.')
+            && !suffix.contains(&b'*')
+            && sni_hostname[dot + 1..].eq_ignore_ascii_case(suffix);
+    }
+    !pattern.contains(&b'*') && pattern.eq_ignore_ascii_case(sni_hostname)
+}
+
+/// Check the server's chain and `CertificateVerify` natively, as a notary does before it signs
+/// anything about the session:
+///
+/// * the chain, leaf first, verifies link by link to one of `trust.anchors` (the root sent or
+///   appended), every certificate valid at `trust.now_unix_s`, every issuer a CA within its path
+///   length ([`tee_verify_core::x509_chain::verify_chain`]);
+/// * the leaf is no CA, permits `digitalSignature` if it says, `serverAuth` if it names usages,
+///   and carries a `subjectAltName` `dNSName` matching the server name (no common-name fallback);
+/// * the `CertificateVerify` signature verifies under the leaf key over `signed_content`, which
+///   [`open_server_handshake_flight`] built from the transcript, for `ecdsa_secp256r1_sha256`,
+///   `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha{256,384,512}` (modulus at least 2048 bits,
+///   salt as long as the hash) or `ed25519`. Any other scheme is refused.
+pub fn verify_server_certificate(evidence: &ServerCertificateEvidence, trust: &ServerTrust) -> Result<(), ZkTlsError> {
+    use tee_verify_core::x509_chain::{check_end_entity_signing_leaf, parse_cert, verify_chain};
+
+    let chain: Vec<&[u8]> = evidence.certificate_chain.iter().map(Vec::as_slice).collect();
+    let Some(&last) = chain.last() else {
+        return certificate("the server sent no certificate");
+    };
+    let ends_in_anchor = trust.anchors.iter().any(|a| a.as_slice() == last);
+    let chained = if ends_in_anchor {
+        verify_chain(&chain, &trust.anchors, trust.now_unix_s).is_ok()
+    } else {
+        trust.anchors.iter().any(|anchor| {
+            let mut extended = chain.clone();
+            extended.push(anchor);
+            verify_chain(&extended, &trust.anchors, trust.now_unix_s).is_ok()
+        })
+    };
+    if !chained {
+        return certificate("the server's chain does not verify to a trust anchor at the notary's time");
+    }
+
+    let leaf = parse_cert(chain[0]).map_err(ZkTlsError::Handshake)?;
+    check_end_entity_signing_leaf(&leaf).map_err(ZkTlsError::Handshake)?;
+    match leaf.extended_key_usage() {
+        Ok(None) => {}
+        Ok(Some(eku)) if eku.value.server_auth || eku.value.any => {}
+        Ok(Some(_)) => return certificate("the leaf's extended key usage excludes serverAuth"),
+        Err(e) => return certificate(format!("a malformed leaf extended key usage: {e}")),
+    }
+    let names = match leaf.subject_alternative_name() {
+        Ok(Some(san)) => san.value.general_names.clone(),
+        Ok(None) => return certificate("the leaf names no subjectAltName"),
+        Err(e) => return certificate(format!("a malformed leaf subjectAltName: {e}")),
+    };
+    let named = names.iter().any(|name| match name {
+        x509_parser::extensions::GeneralName::DNSName(dns) => dns_name_matches(dns, &evidence.sni_hostname),
+        _ => false,
+    });
+    if !named {
+        return certificate("no subjectAltName of the leaf matches the server name");
+    }
+
+    let spki = leaf.public_key();
+    let algorithm = spki.algorithm.algorithm.to_id_string();
+    let key = spki.subject_public_key.data.as_ref();
+    let message = evidence.signed_content.as_slice();
+    let signature = evidence.signature.as_slice();
+    let verified = match evidence.signature_scheme {
+        SIG_ECDSA_SECP256R1_SHA256 if algorithm == OID_EC_PUBLIC_KEY => {
+            use p256::ecdsa::signature::Verifier;
+            let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(key).map_err(|e| ZkTlsError::Handshake(format!("P-256 leaf key: {e}")))?;
+            p256::ecdsa::Signature::from_der(signature).is_ok_and(|sig| key.verify(message, &sig).is_ok())
+        }
+        SIG_ECDSA_SECP384R1_SHA384 if algorithm == OID_EC_PUBLIC_KEY => {
+            use p384::ecdsa::signature::Verifier;
+            let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(key).map_err(|e| ZkTlsError::Handshake(format!("P-384 leaf key: {e}")))?;
+            p384::ecdsa::Signature::from_der(signature).is_ok_and(|sig| key.verify(message, &sig).is_ok())
+        }
+        scheme @ (SIG_RSA_PSS_RSAE_SHA256 | SIG_RSA_PSS_RSAE_SHA384 | SIG_RSA_PSS_RSAE_SHA512)
+            if algorithm == OID_RSA_ENCRYPTION =>
+        {
+            use rsa::pkcs1::DecodeRsaPublicKey;
+            use rsa::pss::{Signature, VerifyingKey};
+            use rsa::signature::Verifier;
+            use rsa::traits::PublicKeyParts;
+            let key = rsa::RsaPublicKey::from_pkcs1_der(key).map_err(|e| ZkTlsError::Handshake(format!("RSA leaf key: {e}")))?;
+            if key.size() < MIN_RSA_MODULUS_BYTES {
+                return certificate("the leaf's RSA modulus is below 2048 bits");
+            }
+            let Ok(sig) = Signature::try_from(signature) else {
+                return certificate("the CertificateVerify signature is not an RSA signature");
+            };
+            match scheme {
+                SIG_RSA_PSS_RSAE_SHA256 => VerifyingKey::<sha2::Sha256>::new(key).verify(message, &sig).is_ok(),
+                SIG_RSA_PSS_RSAE_SHA384 => VerifyingKey::<sha2::Sha384>::new(key).verify(message, &sig).is_ok(),
+                _ => VerifyingKey::<sha2::Sha512>::new(key).verify(message, &sig).is_ok(),
+            }
+        }
+        SIG_ED25519 if algorithm == OID_ED25519 => {
+            let (Ok(key), Ok(sig)) = (<&[u8; 32]>::try_from(key), <&[u8; 64]>::try_from(signature)) else {
+                return certificate("an Ed25519 key or signature of the wrong length");
+            };
+            ed25519_dalek::VerifyingKey::from_bytes(key)
+                .is_ok_and(|key| key.verify_strict(message, &ed25519_dalek::Signature::from_bytes(sig)).is_ok())
+        }
+        _ => return certificate("the CertificateVerify scheme is unsupported or does not match the leaf key"),
+    };
+    if !verified {
+        return certificate("the CertificateVerify signature does not verify under the leaf key");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,5 +763,108 @@ mod tests {
         // Another cipher suite.
         let aes = server_hello(0x1301);
         assert!(open_server_handshake_flight(&ch, &aes, &flight(&ch, &aes, &shts, false), &shts).is_err());
+    }
+
+    /// A P-256 root, and a leaf for `names` it issued, with the leaf's key.
+    pub(crate) struct TestPki {
+        pub(crate) root_der: Vec<u8>,
+        pub(crate) leaf_der: Vec<u8>,
+        pub(crate) leaf_key: rcgen::KeyPair,
+    }
+
+    pub(crate) fn test_pki(names: &[&str], leaf_is_ca: bool) -> TestPki {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256};
+        let root_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root_params.distinguished_name.push(rcgen::DnType::CommonName, "zktls test root");
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let root_der = root_params.self_signed(&root_key).unwrap().der().to_vec();
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut leaf_params = CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).unwrap();
+        leaf_params.distinguished_name.push(rcgen::DnType::CommonName, "zktls test leaf");
+        if leaf_is_ca {
+            leaf_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        }
+        let leaf_der = leaf_params.signed_by(&leaf_key, &Issuer::from_params(&root_params, &root_key)).unwrap().der().to_vec();
+        TestPki { root_der, leaf_der, leaf_key }
+    }
+
+    pub(crate) fn certificate_verify_content(transcript_hash: &[u8; 32]) -> Vec<u8> {
+        let mut content = vec![0x20u8; 64];
+        content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+        content.push(0);
+        content.extend_from_slice(transcript_hash);
+        content
+    }
+
+    fn evidence(pki: &TestPki, sni: &[u8]) -> ServerCertificateEvidence {
+        use rcgen::SigningKey;
+        let signed_content = certificate_verify_content(&[0x3C; 32]);
+        ServerCertificateEvidence {
+            sni_hostname: sni.to_vec(),
+            certificate_chain: vec![pki.leaf_der.clone()],
+            signature_scheme: SIG_ECDSA_SECP256R1_SHA256,
+            signature: pki.leaf_key.sign(&signed_content).unwrap(),
+            signed_content,
+        }
+    }
+
+    const NOW: i64 = 1_765_152_000;
+
+    #[test]
+    fn a_real_p256_chain_and_certificate_verify_are_accepted_for_the_named_host() {
+        let pki = test_pki(&["api.oracle.example", "*.cdn.oracle.example"], false);
+        let trust = ServerTrust { anchors: vec![pki.root_der.clone()], now_unix_s: NOW };
+        assert_eq!(verify_server_certificate(&evidence(&pki, b"api.oracle.example"), &trust), Ok(()));
+        assert_eq!(verify_server_certificate(&evidence(&pki, b"eu.cdn.oracle.example"), &trust), Ok(()));
+        // The root sent along is accepted too.
+        let mut with_root = evidence(&pki, b"api.oracle.example");
+        with_root.certificate_chain.push(pki.root_der.clone());
+        assert_eq!(verify_server_certificate(&with_root, &trust), Ok(()));
+    }
+
+    #[test]
+    fn a_chain_or_certificate_verify_not_for_this_host_is_refused() {
+        let pki = test_pki(&["api.oracle.example", "*.cdn.oracle.example"], false);
+        let trust = ServerTrust { anchors: vec![pki.root_der.clone()], now_unix_s: NOW };
+        // Another host, a wildcard over two labels, the wildcard's own parent.
+        for sni in [&b"evil.oracle.example"[..], b"a.b.cdn.oracle.example", b"cdn.oracle.example"] {
+            assert!(verify_server_certificate(&evidence(&pki, sni), &trust).is_err());
+        }
+        // A signature over other content, another scheme, a flipped signature byte.
+        let mut other = evidence(&pki, b"api.oracle.example");
+        other.signed_content[64] ^= 1;
+        assert!(verify_server_certificate(&other, &trust).is_err());
+        let mut scheme = evidence(&pki, b"api.oracle.example");
+        scheme.signature_scheme = SIG_ED25519;
+        assert!(verify_server_certificate(&scheme, &trust).is_err());
+        let mut bent = evidence(&pki, b"api.oracle.example");
+        let last = bent.signature.len() - 1;
+        bent.signature[last] ^= 1;
+        assert!(verify_server_certificate(&bent, &trust).is_err());
+        // Another root, no anchors, a clock outside the validity window.
+        let stranger = test_pki(&["api.oracle.example"], false);
+        let foreign = ServerTrust { anchors: vec![stranger.root_der], now_unix_s: NOW };
+        assert!(verify_server_certificate(&evidence(&pki, b"api.oracle.example"), &foreign).is_err());
+        let empty = ServerTrust { anchors: vec![], now_unix_s: NOW };
+        assert!(verify_server_certificate(&evidence(&pki, b"api.oracle.example"), &empty).is_err());
+        let late = ServerTrust { anchors: vec![pki.root_der.clone()], now_unix_s: 4_200_000_000_000 };
+        assert!(verify_server_certificate(&evidence(&pki, b"api.oracle.example"), &late).is_err());
+        // A CA certificate as the leaf.
+        let ca_leaf = test_pki(&["api.oracle.example"], true);
+        let ca_trust = ServerTrust { anchors: vec![ca_leaf.root_der.clone()], now_unix_s: NOW };
+        assert!(verify_server_certificate(&evidence(&ca_leaf, b"api.oracle.example"), &ca_trust).is_err());
+    }
+
+    #[test]
+    fn wildcards_cover_exactly_one_leftmost_label() {
+        assert!(dns_name_matches("API.Oracle.Example", b"api.oracle.example"));
+        assert!(dns_name_matches("*.oracle.example", b"api.oracle.example"));
+        assert!(!dns_name_matches("*.oracle.example", b"oracle.example"));
+        assert!(!dns_name_matches("*.oracle.example", b"a.api.oracle.example"));
+        assert!(!dns_name_matches("*.example", b"oracle.example"));
+        assert!(!dns_name_matches("a*.oracle.example", b"api.oracle.example"));
+        assert!(!dns_name_matches("*.*.example", b"a.b.example"));
     }
 }
