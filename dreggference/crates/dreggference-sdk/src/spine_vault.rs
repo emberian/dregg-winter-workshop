@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Addresses, instruction builders and host helpers for the keyless `ZkSpineVault` and its
+//! respond-or-slash `SpineTip` bridge ([`dreggference_wire::spine_vault`]).
+//!
+//! A spine's keeper (anyone) builds each block with [`SpineBlock::build`], posts its tip with
+//! [`ix_assert_spine_tip`], and finalizes it after the window with [`ix_finalize_spine_tip`].
+//! Payouts are appended to a [`SpineOutbox`] whose root the seal names; a recipient (or anyone)
+//! proves a payout with [`SpineOutbox::payout_witness`] and the pinned outbox circuit, stages the
+//! proof in the verifier, and calls [`ix_claim_zk_spine_outbox`]. Fault answers too large for a
+//! transaction (faults 1 and 2) are staged in a `DRGSCN01` evidence account with
+//! [`ixs_stage_spine_evidence`].
+
+use dreggference_wire::pool_spend::{
+    pool_spend_witness, QuadStep, SparseQuadPoolTree, POOL_QUAD_DEPTH,
+};
+use dreggference_wire::scan_slash::ScanEvidenceHeader;
+use dreggference_wire::spine_vault::{
+    encode_assert_tip, encode_challenge, encode_claim_outbox, encode_respond_object, ix,
+    FaultKind, InitSpineVaultArgs, LaneOpening, OutboxPayoutClaim, SpineTipFields,
+    SpineVaultRules, SEED_SPINE_CHALLENGE, SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP,
+    SEED_ZK_SPINE_VAULT,
+};
+use solana_address::Address;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_system_interface::program as system_program;
+
+pub use dreggference_wire::spine_vault::{SpineBlock, SpineNftTree, SpineObject};
+
+use crate::scan_slash::{ix_create_scan_evidence_account, ix_init_scan_evidence, ix_write_scan_evidence};
+
+// -------------------------------------------------------------------------------------------------
+// Addresses
+// -------------------------------------------------------------------------------------------------
+
+/// `[SEED_ZK_SPINE_VAULT, spine_id, agent_bushel_id_le8, agent_instance_id_le8, rules_digest]`.
+pub fn zk_spine_vault_pda(program: &Address, rules: &SpineVaultRules) -> (Address, u8) {
+    Address::find_program_address(
+        &[
+            SEED_ZK_SPINE_VAULT,
+            &rules.spine_id,
+            &rules.agent_bushel_id.to_le_bytes(),
+            &rules.agent_instance_id.to_le_bytes(),
+            &rules.digest(),
+        ],
+        program,
+    )
+}
+
+/// `[SEED_SPINE_TIP, vault, seq_le8]`: the vault's `seq`-th tip (`ZkSpineVault::next_tip_seq`
+/// when it is posted).
+pub fn spine_tip_pda(program: &Address, vault: &Address, seq: u64) -> (Address, u8) {
+    Address::find_program_address(&[SEED_SPINE_TIP, vault.as_ref(), &seq.to_le_bytes()], program)
+}
+
+/// `[SEED_SPINE_CHALLENGE, tip, fault.code()]`.
+pub fn spine_challenge_pda(program: &Address, tip: &Address, fault: FaultKind) -> (Address, u8) {
+    Address::find_program_address(&[SEED_SPINE_CHALLENGE, tip.as_ref(), &fault.code()], program)
+}
+
+/// `[SEED_SPINE_PAYOUT_NF, vault, payout_nonce]`.
+pub fn spine_payout_nf_pda(program: &Address, vault: &Address, payout_nonce: &[u8; 32]) -> (Address, u8) {
+    Address::find_program_address(&[SEED_SPINE_PAYOUT_NF, vault.as_ref(), payout_nonce], program)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Instructions
+// -------------------------------------------------------------------------------------------------
+
+fn instruction(program: &Address, data: Vec<u8>, accounts: Vec<AccountMeta>) -> Instruction {
+    Instruction { program_id: *program, accounts, data }
+}
+
+/// `INIT_ZK_SPINE_VAULT`: anyone creates the vault of `args.rules` and deposits
+/// `args.initial_deposit`.
+pub fn ix_init_zk_spine_vault(program: &Address, creator: &Address, args: &InitSpineVaultArgs) -> Instruction {
+    instruction(
+        program,
+        args.encode().to_vec(),
+        vec![
+            AccountMeta::new(*creator, true),
+            AccountMeta::new(zk_spine_vault_pda(program, &args.rules).0, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+    )
+}
+
+/// Fund a vault: a plain System `Transfer` from `funder`.
+pub fn ix_fund_zk_spine_vault(funder: &Address, vault: &Address, lamports: u64) -> Instruction {
+    let mut data = Vec::with_capacity(12);
+    data.extend_from_slice(&2u32.to_le_bytes()); // SystemInstruction::Transfer
+    data.extend_from_slice(&lamports.to_le_bytes());
+    Instruction {
+        program_id: system_program::ID,
+        accounts: vec![AccountMeta::new(*funder, true), AccountMeta::new(*vault, false)],
+        data,
+    }
+}
+
+/// `ASSERT_SPINE_TIP`: post `fields` as the vault's tip number `seq`.
+pub fn ix_assert_spine_tip(
+    program: &Address,
+    asserter: &Address,
+    vault: &Address,
+    seq: u64,
+    fields: &SpineTipFields,
+) -> Instruction {
+    instruction(
+        program,
+        encode_assert_tip(fields).to_vec(),
+        vec![
+            AccountMeta::new(*asserter, true),
+            AccountMeta::new(*vault, false),
+            AccountMeta::new(spine_tip_pda(program, vault, seq).0, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+    )
+}
+
+/// `CHALLENGE_SPINE_TIP`: open `fault` against `tip`.
+pub fn ix_challenge_spine_tip(
+    program: &Address,
+    challenger: &Address,
+    vault: &Address,
+    tip: &Address,
+    fault: FaultKind,
+) -> Instruction {
+    instruction(
+        program,
+        encode_challenge(fault).to_vec(),
+        vec![
+            AccountMeta::new(*challenger, true),
+            AccountMeta::new_readonly(*vault, false),
+            AccountMeta::new(*tip, false),
+            AccountMeta::new(spine_challenge_pda(program, tip, fault).0, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+    )
+}
+
+/// The parties of an answer, slash or refund.
+#[derive(Clone, Copy, Debug)]
+pub struct SpineDispute {
+    pub vault: Address,
+    pub tip: Address,
+    pub fault: FaultKind,
+    pub asserter: Address,
+    pub challenger: Address,
+}
+
+impl SpineDispute {
+    fn challenge(&self, program: &Address) -> Address {
+        spine_challenge_pda(program, &self.tip, self.fault).0
+    }
+
+    fn answer_head(&self, program: &Address, responder: &Address, responder_writable: bool) -> Vec<AccountMeta> {
+        vec![
+            if responder_writable {
+                AccountMeta::new(*responder, true)
+            } else {
+                AccountMeta::new_readonly(*responder, true)
+            },
+            AccountMeta::new_readonly(self.vault, false),
+            AccountMeta::new(self.tip, false),
+            AccountMeta::new(self.challenge(program), false),
+            AccountMeta::new(self.asserter, false),
+            AccountMeta::new(self.challenger, false),
+        ]
+    }
+}
+
+/// `RESPOND_SPINE_HEADER_FOLD` / `RESPOND_SPINE_NFT_GAP` (by `d.fault`), judged from the
+/// evidence staged in `evidence` ([`SpineBlock::header_fold_evidence`] /
+/// [`SpineBlock::nft_gap_evidence`]).
+pub fn ix_respond_spine_evidence(
+    program: &Address,
+    responder: &Address,
+    d: &SpineDispute,
+    evidence: &Address,
+) -> Instruction {
+    let op = match d.fault {
+        FaultKind::ReceiptHeaderFold => ix::RESPOND_SPINE_HEADER_FOLD,
+        _ => ix::RESPOND_SPINE_NFT_GAP,
+    };
+    let mut accounts = d.answer_head(program, responder, false);
+    accounts.push(AccountMeta::new_readonly(*evidence, false));
+    instruction(program, vec![op], accounts)
+}
+
+/// `RESPOND_SPINE_OBJECT_ZK`: answer an object-lane fault with the lane's opening and, for a lane
+/// with a key, the verified stage `zk_stage` that `responder` wrote in `verifier`.
+pub fn ix_respond_spine_object_zk(
+    program: &Address,
+    responder: &Address,
+    d: &SpineDispute,
+    zk_stage: &Address,
+    verifier: &Address,
+    opening: &LaneOpening,
+) -> Instruction {
+    let mut accounts = d.answer_head(program, responder, true);
+    accounts.push(AccountMeta::new(*zk_stage, false));
+    accounts.push(AccountMeta::new_readonly(*verifier, false));
+    instruction(program, encode_respond_object(opening).to_vec(), accounts)
+}
+
+/// `SLASH_UNANSWERED_SPINE_TIP`: anyone, after the challenge's deadline.
+pub fn ix_slash_unanswered_spine_tip(program: &Address, d: &SpineDispute) -> Instruction {
+    instruction(
+        program,
+        vec![ix::SLASH_UNANSWERED_SPINE_TIP],
+        vec![
+            AccountMeta::new(d.vault, false),
+            AccountMeta::new(d.tip, false),
+            AccountMeta::new(d.challenge(program), false),
+            AccountMeta::new(d.asserter, false),
+            AccountMeta::new(d.challenger, false),
+        ],
+    )
+}
+
+/// `CLOSE_SPINE_CHALLENGE`: refund a challenge of a cancelled tip.
+pub fn ix_close_spine_challenge(program: &Address, d: &SpineDispute) -> Instruction {
+    instruction(
+        program,
+        vec![ix::CLOSE_SPINE_CHALLENGE],
+        vec![
+            AccountMeta::new(d.tip, false),
+            AccountMeta::new(d.challenge(program), false),
+            AccountMeta::new(d.asserter, false),
+            AccountMeta::new(d.challenger, false),
+        ],
+    )
+}
+
+/// `FINALIZE_SPINE_TIP`: anyone, after the window with no open challenge.
+pub fn ix_finalize_spine_tip(program: &Address, vault: &Address, tip: &Address, asserter: &Address) -> Instruction {
+    instruction(
+        program,
+        vec![ix::FINALIZE_SPINE_TIP],
+        vec![
+            AccountMeta::new(*vault, false),
+            AccountMeta::new(*tip, false),
+            AccountMeta::new(*asserter, false),
+        ],
+    )
+}
+
+/// `CLAIM_ZK_SPINE_OUTBOX`: pay `claim` from its vault, consuming the verified stage `zk_stage`
+/// that `fee_payer` wrote in `verifier`.
+pub fn ix_claim_zk_spine_outbox(
+    program: &Address,
+    fee_payer: &Address,
+    zk_stage: &Address,
+    verifier: &Address,
+    claim: &OutboxPayoutClaim,
+) -> Instruction {
+    let vault = Address::new_from_array(claim.vault);
+    instruction(
+        program,
+        encode_claim_outbox(claim).to_vec(),
+        vec![
+            AccountMeta::new(*fee_payer, true),
+            AccountMeta::new(*zk_stage, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(spine_payout_nf_pda(program, &vault, &claim.payout_nonce).0, false),
+            AccountMeta::new(Address::new_from_array(claim.recipient), false),
+            AccountMeta::new_readonly(*verifier, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+    )
+}
+
+/// The transactions that stage `payload` in the fresh evidence account `evidence` (a keypair
+/// that signs the first one) owned by `owner`: create and initialize it, then one write per
+/// chunk. `rent` is the rent-exempt minimum for [`spine_evidence_account_len`].
+pub fn ixs_stage_spine_evidence(
+    program: &Address,
+    owner: &Address,
+    evidence: &Address,
+    payload: &[u8],
+    rent: u64,
+) -> Vec<Vec<Instruction>> {
+    let mut txs = vec![vec![
+        ix_create_scan_evidence_account(program, owner, evidence, rent, spine_evidence_account_len(payload)),
+        ix_init_scan_evidence(program, owner, evidence),
+    ]];
+    txs.extend(ix_write_scan_evidence(program, owner, evidence, payload).into_iter().map(|w| vec![w]));
+    txs
+}
+
+/// Byte length of an evidence account holding `payload`.
+pub fn spine_evidence_account_len(payload: &[u8]) -> usize {
+    ScanEvidenceHeader::LEN + payload.len()
+}
+
+// -------------------------------------------------------------------------------------------------
+// The outbox
+// -------------------------------------------------------------------------------------------------
+
+/// One payout a spine appends to its outbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboxPayout {
+    pub recipient: [u8; 32],
+    pub amount_lamports: u64,
+    pub payout_nonce: [u8; 32],
+}
+
+/// Host mirror of a vault's append-only outbox: a 4-ary `TurboSHAKE256` tree of depth
+/// [`POOL_QUAD_DEPTH`] whose leaves are the payouts' notes
+/// ([`OutboxPayoutClaim::note`]).
+#[derive(Clone, Debug)]
+pub struct SpineOutbox {
+    vault: [u8; 32],
+    tree: SparseQuadPoolTree,
+    payouts: Vec<OutboxPayout>,
+}
+
+/// Everything a claimant needs to prove and claim one payout.
+#[derive(Clone, Debug)]
+pub struct OutboxPayoutProofInput {
+    pub claim: OutboxPayoutClaim,
+    /// The outbox circuit's word trace (the pool-spend circuit's layout).
+    pub witness: Vec<u64>,
+    /// Its public words, `(index, value)`.
+    pub public_words: Vec<(u16, u64)>,
+}
+
+impl SpineOutbox {
+    pub fn new(vault: &Address) -> Self {
+        Self {
+            vault: vault.to_bytes(),
+            tree: SparseQuadPoolTree::new(POOL_QUAD_DEPTH).expect("depth 10"),
+            payouts: Vec::new(),
+        }
+    }
+
+    fn claim_of(&self, p: &OutboxPayout, outbox_root: [u8; 32]) -> OutboxPayoutClaim {
+        OutboxPayoutClaim {
+            vault: self.vault,
+            outbox_root,
+            recipient: p.recipient,
+            amount_lamports: p.amount_lamports,
+            payout_nonce: p.payout_nonce,
+        }
+    }
+
+    /// Append `payout`, returning its index.
+    pub fn push(&mut self, payout: OutboxPayout) -> Option<u32> {
+        let leaf = self.claim_of(&payout, [0u8; 32]).note().leaf;
+        let (index, _) = self.tree.insert(leaf)?;
+        self.payouts.push(payout);
+        Some(index)
+    }
+
+    pub fn root(&self) -> [u8; 32] {
+        self.tree.root()
+    }
+
+    pub fn len(&self) -> u32 {
+        self.payouts.len() as u32
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.payouts.is_empty()
+    }
+
+    /// The proof input for payout `index` against the outbox as it stood after its first
+    /// `outbox_len` payouts (a finalized root the vault still knows), bound to `program`.
+    pub fn payout_witness(&self, program: &Address, index: u32, outbox_len: u32) -> Option<OutboxPayoutProofInput> {
+        let payout = *self.payouts.get(index as usize)?;
+        let (path, root) = self.tree.opening_at(index, outbox_len)?;
+        let path: [QuadStep; POOL_QUAD_DEPTH] = path.try_into().ok()?;
+        let claim = self.claim_of(&payout, root);
+        let program = program.to_bytes();
+        let witness = pool_spend_witness(&claim.payout_seed(), &[0u8; 32], &path, &claim.binding(&program));
+        let public_words = dreggference_wire::anon_pool::zk_public_words(
+            &claim.outbox_root,
+            &claim.note().nullifier,
+            &claim.binding(&program),
+        )
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (i as u16, *w))
+        .collect();
+        Some(OutboxPayoutProofInput { claim, witness, public_words })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreggference_wire::spine_vault::{decode_claim_outbox, InitSpineVaultArgs, MIN_SPINE_WINDOW_SLOTS};
+
+    #[test]
+    fn builders_name_the_derived_accounts_and_encode_their_bodies() {
+        let program = Address::new_from_array([7; 32]);
+        let rules = SpineVaultRules {
+            spine_id: [1; 32],
+            agent_bushel_id: 2,
+            agent_instance_id: 3,
+            verifier_program: [4; 32],
+            outbox_vk_digest: [5; 32],
+            challenge_window_slots: MIN_SPINE_WINDOW_SLOTS,
+            asserter_bond_lamports: 1_000,
+            challenger_bond_lamports: 100,
+            genesis_tip_root: [6; 32],
+        };
+        let creator = Address::new_from_array([8; 32]);
+        let init = ix_init_zk_spine_vault(&program, &creator, &InitSpineVaultArgs { rules, initial_deposit: 9 });
+        let vault = zk_spine_vault_pda(&program, &rules).0;
+        assert_eq!(init.accounts[1].pubkey, vault);
+        assert_eq!(InitSpineVaultArgs::decode(&init.data[1..]).unwrap().rules, rules);
+        let other = SpineVaultRules { challenge_window_slots: MIN_SPINE_WINDOW_SLOTS + 1, ..rules };
+        assert_ne!(zk_spine_vault_pda(&program, &other).0, vault, "the rules are in the address");
+
+        let claim = OutboxPayoutClaim {
+            vault: vault.to_bytes(),
+            outbox_root: [3; 32],
+            recipient: [4; 32],
+            amount_lamports: 5,
+            payout_nonce: [6; 32],
+        };
+        let c = ix_claim_zk_spine_outbox(&program, &creator, &creator, &creator, &claim);
+        assert_eq!(c.accounts[3].pubkey, spine_payout_nf_pda(&program, &vault, &[6; 32]).0);
+        assert_eq!(decode_claim_outbox(&c.data[1..]), Some(([3; 32], 5, [6; 32])));
+    }
+
+    #[test]
+    fn outbox_witness_satisfies_the_statement_it_claims() {
+        let program = Address::new_from_array([7; 32]);
+        let vault = Address::new_from_array([9; 32]);
+        let mut outbox = SpineOutbox::new(&vault);
+        for i in 0..5u8 {
+            outbox
+                .push(OutboxPayout { recipient: [i; 32], amount_lamports: 10 + i as u64, payout_nonce: [0x40 + i; 32] })
+                .unwrap();
+        }
+        let at_three = outbox.payout_witness(&program, 1, 3).unwrap();
+        let latest = outbox.payout_witness(&program, 1, 5).unwrap();
+        assert_ne!(at_three.claim.outbox_root, latest.claim.outbox_root);
+        assert_eq!(latest.claim.outbox_root, outbox.root());
+        for input in [&at_three, &latest] {
+            let words: Vec<u64> = input.public_words.iter().map(|(_, w)| *w).collect();
+            assert_eq!(&input.witness[..12], &words[..]);
+            assert_eq!(input.claim.amount_lamports, 11);
+        }
+        assert!(outbox.payout_witness(&program, 5, 5).is_none());
+    }
+}

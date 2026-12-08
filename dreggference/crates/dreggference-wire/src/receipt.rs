@@ -58,8 +58,28 @@ pub const STREAM_RECEIPT_DOMAIN: &[u8; 15] = b"DRGCHN/SRCPT/v1";
 pub const WORKER_STREAM_RECEIPT_DOMAIN: &[u8; 15] = b"DRGCHN/SRCPT/v2";
 pub const STREAM_ATTEST_DOMAIN: &[u8; 15] = b"DRGCHN/SATTS/v1";
 pub const QAUTH_DOMAIN: &[u8; 15] = b"DRGCHN/QAUTH/v1";
+pub const STREAM_RECEIPT_DEPLOYMENT_DOMAIN: &[u8; 15] = b"DRGCHN/SRCPT/v3";
+pub const WORKER_STREAM_RECEIPT_DEPLOYMENT_DOMAIN: &[u8; 15] = b"DRGCHN/SRCPT/v4";
+pub const STREAM_ATTEST_DEPLOYMENT_DOMAIN: &[u8; 15] = b"DRGCHN/SATTS/v2";
+pub const QAUTH_DEPLOYMENT_DOMAIN: &[u8; 15] = b"DRGCHN/QAUTH/v2";
 pub const STREAM_ATTEST_MESSAGE_LEN: usize = 15 + 32;
+pub const STREAM_ATTEST_DEPLOYMENT_MESSAGE_LEN: usize = 15 + 32 + 32 + 32;
 pub const QAUTH_MESSAGE_LEN: usize = 15 + 32 + 8 + 32 + 32 + 8 + 8; // 135 B
+pub const QAUTH_DEPLOYMENT_MESSAGE_LEN: usize = QAUTH_MESSAGE_LEN + 64; // 199 B
+
+/// Verifier-pinned deployment of a signed receipt or authorization. Neither field is taken from
+/// the untrusted signature payload, so equal operator keys on two clusters cannot cross-replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeploymentDomain {
+    pub program_id: [u8; 32],
+    pub cluster_genesis: [u8; 32],
+}
+
+impl DeploymentDomain {
+    pub const fn new(program_id: [u8; 32], cluster_genesis: [u8; 32]) -> Self {
+        Self { program_id, cluster_genesis }
+    }
+}
 pub const MANIFEST_LEAF_DOMAIN: &[u8] = b"DRGMAN/LEAF/v1";
 pub const MANIFEST_NODE_DOMAIN: &[u8] = b"DRGMAN/NODE/v1";
 
@@ -95,6 +115,26 @@ pub fn qauth_message(
     out[87..119].copy_from_slice(ksk_root);
     out[119..127].copy_from_slice(&min_slot.to_le_bytes());
     out[127..135].copy_from_slice(&fee.to_le_bytes());
+    out
+}
+
+/// Deployment-bound query authorization (`199 B`):
+/// `"DRGCHN/QAUTH/v2" || program_id || cluster_genesis || tab || seq || query_root || ksk_root || min_slot || fee`.
+pub fn qauth_message_in(
+    deployment: &DeploymentDomain,
+    tab: &[u8; 32],
+    seq: u64,
+    query_root: &[u8; 32],
+    ksk_root: &[u8; 32],
+    min_slot: u64,
+    fee: u64,
+) -> [u8; QAUTH_DEPLOYMENT_MESSAGE_LEN] {
+    let mut out = [0u8; QAUTH_DEPLOYMENT_MESSAGE_LEN];
+    out[..15].copy_from_slice(QAUTH_DEPLOYMENT_DOMAIN);
+    out[15..47].copy_from_slice(&deployment.program_id);
+    out[47..79].copy_from_slice(&deployment.cluster_genesis);
+    let legacy = qauth_message(tab, seq, query_root, ksk_root, min_slot, fee);
+    out[79..].copy_from_slice(&legacy[15..]);
     out
 }
 
@@ -160,6 +200,23 @@ impl StreamReceipt {
 
     pub fn digest(&self, h: Hashv) -> [u8; 32] {
         h(&[STREAM_RECEIPT_DOMAIN, &self.encode()])
+    }
+
+    pub fn digest_in(&self, h: Hashv, deployment: &DeploymentDomain) -> [u8; 32] {
+        h(&[
+            STREAM_RECEIPT_DEPLOYMENT_DOMAIN,
+            &deployment.program_id,
+            &deployment.cluster_genesis,
+            &self.encode(),
+        ])
+    }
+
+    pub fn attest_message_in(
+        &self,
+        h: Hashv,
+        deployment: &DeploymentDomain,
+    ) -> [u8; STREAM_ATTEST_DEPLOYMENT_MESSAGE_LEN] {
+        stream_attest_message_in(deployment, &self.digest_in(h, deployment))
     }
 
     pub fn attest_message(&self, h: Hashv) -> [u8; STREAM_ATTEST_MESSAGE_LEN] {
@@ -325,12 +382,35 @@ impl WorkerStreamReceiptBody {
     pub fn digest(&self, h: Hashv) -> [u8; 32] {
         h(&[WORKER_STREAM_RECEIPT_DOMAIN, &self.encode()])
     }
+
+    /// `SHA-256("DRGCHN/SRCPT/v4" || program_id || cluster_genesis || body_289)`.
+    pub fn digest_in(&self, h: Hashv, deployment: &DeploymentDomain) -> [u8; 32] {
+        h(&[
+            WORKER_STREAM_RECEIPT_DEPLOYMENT_DOMAIN,
+            &deployment.program_id,
+            &deployment.cluster_genesis,
+            &self.encode(),
+        ])
+    }
 }
 
 pub fn stream_attest_message(receipt_digest: &[u8; 32]) -> [u8; STREAM_ATTEST_MESSAGE_LEN] {
     let mut out = [0u8; STREAM_ATTEST_MESSAGE_LEN];
     out[..15].copy_from_slice(STREAM_ATTEST_DOMAIN);
     out[15..47].copy_from_slice(receipt_digest);
+    out
+}
+
+/// `"DRGCHN/SATTS/v2" || program_id || cluster_genesis || receipt_digest`.
+pub fn stream_attest_message_in(
+    deployment: &DeploymentDomain,
+    receipt_digest: &[u8; 32],
+) -> [u8; STREAM_ATTEST_DEPLOYMENT_MESSAGE_LEN] {
+    let mut out = [0u8; STREAM_ATTEST_DEPLOYMENT_MESSAGE_LEN];
+    out[..15].copy_from_slice(STREAM_ATTEST_DEPLOYMENT_DOMAIN);
+    out[15..47].copy_from_slice(&deployment.program_id);
+    out[47..79].copy_from_slice(&deployment.cluster_genesis);
+    out[79..111].copy_from_slice(receipt_digest);
     out
 }
 
@@ -744,6 +824,8 @@ pub struct OpenBondDisputeArgsRef<'a> {
     pub client_pubkey: [u8; 32],
     /// Signed client slot freshness floor (`receipt.issued_slot >= min_slot`).
     pub min_slot: u64,
+    /// Present only in the deployment-bound instruction encoding (flag `0x20`).
+    pub cluster_genesis: Option<[u8; 32]>,
     /// `Some` selects the `289 B` `DRGCHN/SRCPT/v2` digest and pinned worker identity gate.
     pub worker_binding: Option<WorkerReceiptBinding>,
     pub manifest: Option<ManifestProofRef<'a>>,
@@ -753,11 +835,29 @@ pub struct OpenBondDisputeArgsRef<'a> {
 
 impl<'a> OpenBondDisputeArgsRef<'a> {
     pub fn decode(body: &'a [u8]) -> Option<Self> {
+        Self::decode_impl(body, false)
+    }
+
+    /// Decode the bound form and return its nonzero cluster genesis separately. The caller must
+    /// combine it with its own program id before verifying any signature.
+    pub fn decode_in(body: &'a [u8]) -> Option<(Self, [u8; 32])> {
+        let args = Self::decode_impl(body, true)?;
+        let genesis = args.cluster_genesis?;
+        (genesis != [0u8; 32]).then_some((args, genesis))
+    }
+
+    fn decode_impl(body: &'a [u8], allow_deployment: bool) -> Option<Self> {
         let mut r = Reader(body);
         let flags = r.u8()?;
-        if flags & !0x1f != 0 {
+        let allowed = if allow_deployment { 0x3f } else { 0x1f };
+        if flags & !allowed != 0 || (!allow_deployment && flags & 0x20 != 0) {
             return None;
         }
+        let cluster_genesis = if flags & 0x20 != 0 {
+            Some(r.array()?)
+        } else {
+            None
+        };
         let tab = if flags & 0x01 != 0 {
             r.array()?
         } else {
@@ -820,6 +920,7 @@ impl<'a> OpenBondDisputeArgsRef<'a> {
             b_star_root,
             client_pubkey,
             min_slot,
+            cluster_genesis,
             worker_binding,
             manifest,
             h_manifest,
@@ -850,6 +951,36 @@ impl<'a> OpenBondDisputeArgsRef<'a> {
             Some(binding) => WorkerStreamReceiptBody::from_dispute_receipt(&receipt, binding).digest(h),
             None => receipt.digest(h),
         }
+    }
+
+    pub fn receipt_digest_in(
+        &self,
+        worker: [u8; 32],
+        model_id: u64,
+        h: Hashv,
+        deployment: &DeploymentDomain,
+    ) -> [u8; 32] {
+        let receipt = self.into_receipt(worker, model_id);
+        match self.worker_binding {
+            Some(binding) => WorkerStreamReceiptBody::from_dispute_receipt(&receipt, binding)
+                .digest_in(h, deployment),
+            None => receipt.digest_in(h, deployment),
+        }
+    }
+
+    pub fn qauth_message_in(
+        &self,
+        deployment: &DeploymentDomain,
+    ) -> [u8; QAUTH_DEPLOYMENT_MESSAGE_LEN] {
+        qauth_message_in(
+            deployment,
+            &self.tab,
+            self.seq,
+            &self.query_root,
+            &self.ksk_root,
+            self.min_slot,
+            self.fee,
+        )
     }
 
     pub fn qauth_message(&self) -> [u8; QAUTH_MESSAGE_LEN] {
@@ -910,6 +1041,29 @@ impl OpenBondDisputeArgs {
         }
     }
 
+    pub fn receipt_digest_in(&self, h: Hashv, deployment: &DeploymentDomain) -> [u8; 32] {
+        match self.worker_binding {
+            Some(binding) => WorkerStreamReceiptBody::from_dispute_receipt(&self.receipt, binding)
+                .digest_in(h, deployment),
+            None => self.receipt.digest_in(h, deployment),
+        }
+    }
+
+    pub fn qauth_message_in(
+        &self,
+        deployment: &DeploymentDomain,
+    ) -> [u8; QAUTH_DEPLOYMENT_MESSAGE_LEN] {
+        qauth_message_in(
+            deployment,
+            &self.receipt.tab,
+            self.receipt.seq,
+            &self.receipt.query_root,
+            &self.receipt.ksk_root,
+            self.min_slot,
+            self.receipt.fee,
+        )
+    }
+
     pub fn qauth_message(&self) -> [u8; QAUTH_MESSAGE_LEN] {
         qauth_message(
             &self.receipt.tab,
@@ -922,6 +1076,18 @@ impl OpenBondDisputeArgs {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_inner(None)
+    }
+
+    /// Encode with flag `0x20` and a nonzero cluster genesis immediately after the flags.
+    pub fn encode_in(&self, cluster_genesis: &[u8; 32]) -> Option<Vec<u8>> {
+        if cluster_genesis == &[0u8; 32] {
+            return None;
+        }
+        Some(self.encode_inner(Some(*cluster_genesis)))
+    }
+
+    fn encode_inner(&self, cluster_genesis: Option<[u8; 32]>) -> Vec<u8> {
         let mut flags = 0u8;
         if self.receipt.tab != [0u8; 32] {
             flags |= 0x01;
@@ -939,7 +1105,13 @@ impl OpenBondDisputeArgs {
         if self.worker_binding.is_some() {
             flags |= 0x10;
         }
+        if cluster_genesis.is_some() {
+            flags |= 0x20;
+        }
         let mut out = alloc::vec![ix::OPEN_BOND_DISPUTE, flags];
+        if let Some(genesis) = cluster_genesis {
+            out.extend_from_slice(&genesis);
+        }
         if self.receipt.tab != [0u8; 32] {
             out.extend_from_slice(&self.receipt.tab);
         }
@@ -1185,5 +1357,27 @@ mod tests {
         );
         assert_ne!(worker_args.receipt_digest(sha256), args.receipt_digest(sha256));
         assert!(OpenBondDisputeArgsRef::decode(&worker_enc[1..worker_enc.len() - 1]).is_none());
+
+        let domain_a = DeploymentDomain::new([0xA1; 32], [0xA2; 32]);
+        let domain_b = DeploymentDomain::new([0xB1; 32], [0xA2; 32]);
+        assert_ne!(args.receipt_digest(sha256), args.receipt_digest_in(sha256, &domain_a));
+        assert_ne!(
+            args.receipt_digest_in(sha256, &domain_a),
+            args.receipt_digest_in(sha256, &domain_b)
+        );
+        assert_ne!(args.qauth_message().to_vec(), args.qauth_message_in(&domain_a).to_vec());
+        assert_ne!(args.qauth_message_in(&domain_a), args.qauth_message_in(&domain_b));
+        let bound_enc = args.encode_in(&domain_a.cluster_genesis).unwrap();
+        assert_eq!(bound_enc[1] & 0x20, 0x20);
+        assert!(OpenBondDisputeArgsRef::decode(&bound_enc[1..]).is_none());
+        let (bound_dec, genesis) = OpenBondDisputeArgsRef::decode_in(&bound_enc[1..]).unwrap();
+        assert_eq!(genesis, domain_a.cluster_genesis);
+        assert_eq!(bound_dec.into_receipt(receipt.worker, receipt.model_id), receipt);
+        assert_eq!(bound_dec.qauth_message_in(&domain_a), args.qauth_message_in(&domain_a));
+        assert_eq!(
+            bound_dec.receipt_digest_in(receipt.worker, receipt.model_id, sha256, &domain_a),
+            args.receipt_digest_in(sha256, &domain_a)
+        );
+        assert!(args.encode_in(&[0; 32]).is_none());
     }
 }

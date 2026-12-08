@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Zero-alloc keyless `ZkSpineVault` treasury and its optimistic respond-or-slash `SpineTip`
+//! bridge (instructions `80..=89`, `0 B` heap).
+//!
+//! The rules, layouts and every fault check live in [`dreggference_wire::spine_vault`]; this
+//! module supplies account checks, custody and the verifier CPI. No instruction here reads an
+//! owner key: lamports leave the vault only as a payout whose outbox proof the pinned verifier
+//! accepted, and bonds move only by the window and fault rules.
+//!
+//! Account discipline: every program account is checked for owner, discriminator and canonical
+//! PDA bump before it is read; the bond-holding PDAs (vault, tip, challenge) are distinct by
+//! derivation, and every lamport move between two indexed accounts refuses an aliased pair. An
+//! asserter may challenge its own tip (asserter and challenger may then be the same account):
+//! answering or slashing still works, and the slash returns only the `10%` finder share.
+
+use dreggference_wire::anon_pool::{check_zk_receipt, ZK_OP_FINALIZE_EPHEMERAL_CLOSE};
+use dreggference_wire::protocol::DreggError;
+use dreggference_wire::scan_slash::ScanEvidenceHeader;
+use dreggference_wire::spine_vault::{
+    accounts as acc, decode_claim_outbox, object_lane_obligation, spine_slash_split, tip_status,
+    verify_header_fold, verify_nft_gap_step, FaultKind, InitSpineVaultArgs, LaneOpening,
+    OutboxPayoutClaim, SpineChallenge, SpineError, SpinePayoutRecord, SpineTipAssertion,
+    SpineTipFields, ZkSpineVault, SEED_SPINE_CHALLENGE, SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP,
+    SEED_ZK_SPINE_VAULT,
+};
+use pinocchio::{
+    cpi::Seed,
+    error::ProgramError,
+    instruction::{InstructionAccount, InstructionView},
+    sysvars::{clock::Clock, rent::Rent, Sysvar},
+    AccountView, Address, ProgramResult,
+};
+use pinocchio_system::instructions::Transfer;
+
+use crate::cpi::{create_pda_account, err, transfer_pda_lamports_indexed, verify_pda, writable_data};
+use crate::processor::{check_bump, require_program_owned};
+
+#[inline]
+fn serr(e: SpineError) -> ProgramError {
+    err(e.into())
+}
+
+fn invalid() -> ProgramError {
+    serr(SpineError::InvalidAccount)
+}
+
+fn now_slot() -> Result<u64, ProgramError> {
+    Ok(Clock::get()?.slot)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Loading and storing
+// -------------------------------------------------------------------------------------------------
+
+fn load_vault(account: &AccountView, program: &Address) -> Result<ZkSpineVault, ProgramError> {
+    require_program_owned(account, program)?;
+    let vault = ZkSpineVault::unpack(&account.try_borrow()?).ok_or(invalid())?;
+    let r = &vault.rules;
+    check_bump(
+        account,
+        program,
+        &[
+            SEED_ZK_SPINE_VAULT,
+            &r.spine_id,
+            &r.agent_bushel_id.to_le_bytes(),
+            &r.agent_instance_id.to_le_bytes(),
+            &r.digest(),
+        ],
+        vault.bump,
+    )?;
+    Ok(vault)
+}
+
+fn store_vault(account: &mut AccountView, vault: &ZkSpineVault) -> ProgramResult {
+    vault.pack(&mut writable_data(account)?).ok_or(invalid())
+}
+
+/// The tip in `account`, checked to be a tip of the vault at `vault`.
+fn load_tip(account: &AccountView, program: &Address, vault: &Address) -> Result<SpineTipAssertion, ProgramError> {
+    require_program_owned(account, program)?;
+    let tip = SpineTipAssertion::unpack(&account.try_borrow()?).ok_or(invalid())?;
+    if &tip.vault != vault.as_array() {
+        return Err(invalid());
+    }
+    check_bump(account, program, &[SEED_SPINE_TIP, &tip.vault, &tip.seq.to_le_bytes()], tip.bump)?;
+    Ok(tip)
+}
+
+/// A tip loaded without its vault (its stored vault address is in its seeds).
+fn load_tip_any(account: &AccountView, program: &Address) -> Result<SpineTipAssertion, ProgramError> {
+    require_program_owned(account, program)?;
+    let tip = SpineTipAssertion::unpack(&account.try_borrow()?).ok_or(invalid())?;
+    check_bump(account, program, &[SEED_SPINE_TIP, &tip.vault, &tip.seq.to_le_bytes()], tip.bump)?;
+    Ok(tip)
+}
+
+fn store_tip(account: &mut AccountView, tip: &SpineTipAssertion) -> ProgramResult {
+    tip.pack(&mut writable_data(account)?).ok_or(invalid())
+}
+
+/// The challenge in `account`, checked to be a challenge of the tip at `tip`.
+fn load_challenge(account: &AccountView, program: &Address, tip: &Address) -> Result<SpineChallenge, ProgramError> {
+    require_program_owned(account, program)?;
+    let c = SpineChallenge::unpack(&account.try_borrow()?).ok_or(invalid())?;
+    if &c.tip != tip.as_array() {
+        return Err(invalid());
+    }
+    check_bump(account, program, &[SEED_SPINE_CHALLENGE, &c.tip, &c.fault.code()], c.bump)?;
+    Ok(c)
+}
+
+/// Every pair of `idx` names a different account.
+fn distinct(accounts: &[AccountView], idx: &[usize]) -> ProgramResult {
+    for i in 0..idx.len() {
+        for j in i + 1..idx.len() {
+            if accounts[idx[i]].address() == accounts[idx[j]].address() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Close the program account at `pda`, sending all its lamports to `to`.
+fn close_indexed(accounts: &mut [AccountView], pda: usize, to: usize) -> ProgramResult {
+    let all = accounts[pda].lamports();
+    transfer_pda_lamports_indexed(accounts, pda, to, all)?;
+    accounts[pda].close()
+}
+
+/// Lamports of the vault above its rent-exempt minimum.
+fn spendable(vault: &AccountView) -> Result<u64, ProgramError> {
+    let rent_min = Rent::get()?.try_minimum_balance(ZkSpineVault::LEN)?;
+    Ok(vault.lamports().saturating_sub(rent_min))
+}
+
+/// Invoke the pinned verifier's zero-rent finalize on `stage` (written by `writer`, who gets its
+/// rent back) and accept the returned receipt only for `(vk_digest, statements_root)`.
+#[allow(clippy::too_many_arguments)]
+fn consume_verified_stage(
+    accounts: &[AccountView],
+    writer: usize,
+    stage: usize,
+    verifier: usize,
+    verifier_program: &[u8; 32],
+    vk_digest: &[u8; 32],
+    statements_root: &[u8; 32],
+    refused: SpineError,
+) -> ProgramResult {
+    let verifier_account = &accounts[verifier];
+    if verifier_account.address().as_array() != verifier_program {
+        return Err(serr(refused));
+    }
+    if !accounts[writer].is_signer() || !accounts[writer].is_writable() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let metas = [
+        InstructionAccount::writable_signer(accounts[writer].address()),
+        InstructionAccount::writable(accounts[stage].address()),
+    ];
+    pinocchio::cpi::invoke(
+        &InstructionView {
+            program_id: verifier_account.address(),
+            accounts: &metas,
+            data: &[ZK_OP_FINALIZE_EPHEMERAL_CLOSE],
+        },
+        &[&accounts[writer], &accounts[stage]],
+    )?;
+    let returned = pinocchio::cpi::get_return_data().ok_or(serr(refused))?;
+    check_zk_receipt(
+        verifier_program,
+        vk_digest,
+        statements_root,
+        returned.program_id().as_array(),
+        returned.as_slice(),
+    )
+    .map_err(|_| serr(refused))
+}
+
+// -------------------------------------------------------------------------------------------------
+// INIT_ZK_SPINE_VAULT (80)
+// -------------------------------------------------------------------------------------------------
+
+/// `INIT_ZK_SPINE_VAULT`: `[creator (signer, w), vault (w), system]`. Anyone creates the vault of
+/// a spine under the rules its address commits to, optionally with a first deposit. The creator
+/// gets no rights over it.
+#[inline(never)]
+pub(crate) fn init_vault(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::INIT_LEN {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let args = InitSpineVaultArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let r = args.rules;
+    r.validate().map_err(serr)?;
+    let (bushel, instance, digest) =
+        (r.agent_bushel_id.to_le_bytes(), r.agent_instance_id.to_le_bytes(), r.digest());
+    let bump = verify_pda(
+        accounts[1].address(),
+        &[SEED_ZK_SPINE_VAULT, &r.spine_id, &bushel, &instance, &digest],
+        program,
+    )?;
+    let bump_s = [bump];
+    create_pda_account(
+        &accounts[0],
+        &accounts[1],
+        ZkSpineVault::LEN,
+        program,
+        &[
+            Seed::from(SEED_ZK_SPINE_VAULT),
+            Seed::from(&r.spine_id[..]),
+            Seed::from(&bushel[..]),
+            Seed::from(&instance[..]),
+            Seed::from(&digest[..]),
+            Seed::from(&bump_s),
+        ],
+    )?;
+    store_vault(&mut accounts[1], &ZkSpineVault::genesis(r, bump))?;
+    if args.initial_deposit > 0 {
+        Transfer { from: &accounts[0], to: &accounts[1], lamports: args.initial_deposit }.invoke()?;
+    }
+    Ok(())
+}
+
+// -------------------------------------------------------------------------------------------------
+// ASSERT_SPINE_TIP (81)
+// -------------------------------------------------------------------------------------------------
+
+/// `ASSERT_SPINE_TIP`, body [`SpineTipFields`]: `[asserter (signer, w), vault (w), tip (w),
+/// system]`. Posts the next tip and escrows the asserter bond in it.
+#[inline(never)]
+pub(crate) fn assert_tip(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::ASSERT_LEN {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let fields = SpineTipFields::from_bytes(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let mut vault = load_vault(&accounts[1], program)?;
+    vault.admit_tip(&fields, spendable(&accounts[1])?).map_err(serr)?;
+    if !fields.root_matches() {
+        return Err(serr(SpineError::InvalidTip));
+    }
+    let seq = vault.next_tip_seq;
+    let seq_le = seq.to_le_bytes();
+    let vault_key = *accounts[1].address().as_array();
+    let bump = verify_pda(accounts[2].address(), &[SEED_SPINE_TIP, &vault_key, &seq_le], program)?;
+    let bump_s = [bump];
+    create_pda_account(
+        &accounts[0],
+        &accounts[2],
+        SpineTipAssertion::LEN,
+        program,
+        &[
+            Seed::from(SEED_SPINE_TIP),
+            Seed::from(&vault_key[..]),
+            Seed::from(&seq_le[..]),
+            Seed::from(&bump_s),
+        ],
+    )?;
+    let bond = vault.rules.asserter_bond_lamports;
+    Transfer { from: &accounts[0], to: &accounts[2], lamports: bond }.invoke()?;
+    let tip = SpineTipAssertion {
+        vault: vault_key,
+        seq,
+        asserter: *accounts[0].address().as_array(),
+        height: fields.height,
+        fields,
+        asserted_slot: now_slot()?,
+        bond_lamports: bond,
+        open_challenges: 0,
+        status: tip_status::PENDING,
+        bump,
+    };
+    store_tip(&mut accounts[2], &tip)?;
+    vault.pending_tip_seq = seq;
+    vault.next_tip_seq = seq.checked_add(1).ok_or(err(DreggError::ArithmeticOverflow))?;
+    store_vault(&mut accounts[1], &vault)
+}
+
+// -------------------------------------------------------------------------------------------------
+// CHALLENGE_SPINE_TIP (82)
+// -------------------------------------------------------------------------------------------------
+
+/// `CHALLENGE_SPINE_TIP`, body `fault.code()`: `[challenger (signer, w), vault, tip (w),
+/// challenge (w), system]`. Opens one fault against the pending tip inside its window and
+/// escrows the challenger bond; the answer is due one window later.
+#[inline(never)]
+pub(crate) fn challenge(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::CHALLENGE_LEN {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let code: [u8; 2] = body.try_into().map_err(|_| err(DreggError::InvalidInstruction))?;
+    let fault = FaultKind::from_code(code).ok_or(serr(SpineError::InvalidFault))?;
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let vault = load_vault(&accounts[1], program)?;
+    let mut tip = load_tip(&accounts[2], program, accounts[1].address())?;
+    if tip.status != tip_status::PENDING || tip.seq != vault.pending_tip_seq {
+        return Err(serr(SpineError::InvalidTip));
+    }
+    let now = now_slot()?;
+    if now > tip.window_end(&vault.rules).ok_or(err(DreggError::ArithmeticOverflow))? {
+        return Err(serr(SpineError::Window));
+    }
+    let tip_key = *accounts[2].address().as_array();
+    let bump = verify_pda(accounts[3].address(), &[SEED_SPINE_CHALLENGE, &tip_key, &code], program)?;
+    let bump_s = [bump];
+    create_pda_account(
+        &accounts[0],
+        &accounts[3],
+        SpineChallenge::LEN,
+        program,
+        &[
+            Seed::from(SEED_SPINE_CHALLENGE),
+            Seed::from(&tip_key[..]),
+            Seed::from(&code[..]),
+            Seed::from(&bump_s),
+        ],
+    )?;
+    let bond = vault.rules.challenger_bond_lamports;
+    Transfer { from: &accounts[0], to: &accounts[3], lamports: bond }.invoke()?;
+    let c = SpineChallenge {
+        tip: tip_key,
+        challenger: *accounts[0].address().as_array(),
+        fault,
+        opened_slot: now,
+        respond_deadline_slot: now
+            .checked_add(vault.rules.challenge_window_slots)
+            .ok_or(err(DreggError::ArithmeticOverflow))?,
+        bond_lamports: bond,
+        bump,
+    };
+    c.pack(&mut writable_data(&mut accounts[3])?).ok_or(invalid())?;
+    tip.open_challenges = tip.open_challenges.checked_add(1).ok_or(err(DreggError::ArithmeticOverflow))?;
+    store_tip(&mut accounts[2], &tip)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Answers (83..=85)
+// -------------------------------------------------------------------------------------------------
+
+struct Answering {
+    vault: ZkSpineVault,
+    tip: SpineTipAssertion,
+    fault: FaultKind,
+}
+
+/// The common checks of an answer: `[responder (signer), vault, tip (w), challenge (w),
+/// asserter (w), challenger (w), ...]`, the tip pending, the challenge its own and still within
+/// its deadline, and the payees the ones the tip and challenge name.
+fn begin_answer(program: &Address, accounts: &[AccountView]) -> Result<Answering, ProgramError> {
+    if !accounts[acc::RESPONDER].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let vault = load_vault(&accounts[acc::VAULT], program)?;
+    let tip = load_tip(&accounts[acc::TIP], program, accounts[acc::VAULT].address())?;
+    if tip.status != tip_status::PENDING || tip.seq != vault.pending_tip_seq {
+        return Err(serr(SpineError::InvalidTip));
+    }
+    let c = load_challenge(&accounts[acc::CHALLENGE], program, accounts[acc::TIP].address())?;
+    if now_slot()? > c.respond_deadline_slot {
+        return Err(serr(SpineError::Window));
+    }
+    if accounts[acc::ASSERTER].address().as_array() != &tip.asserter
+        || accounts[acc::CHALLENGER].address().as_array() != &c.challenger
+    {
+        return Err(err(DreggError::Unauthorized));
+    }
+    distinct(accounts, &[acc::VAULT, acc::TIP, acc::CHALLENGE, acc::ASSERTER])?;
+    distinct(accounts, &[acc::VAULT, acc::TIP, acc::CHALLENGE, acc::CHALLENGER])?;
+    Ok(Answering { vault, tip, fault: c.fault })
+}
+
+/// The fault is answered: the challenger's bond goes to the asserter, the challenge account's
+/// rent back to the challenger, and the tip has one open challenge fewer.
+fn defended(accounts: &mut [AccountView], mut tip: SpineTipAssertion) -> ProgramResult {
+    let c = SpineChallenge::unpack(&accounts[acc::CHALLENGE].try_borrow()?).ok_or(invalid())?;
+    transfer_pda_lamports_indexed(accounts, acc::CHALLENGE, acc::ASSERTER, c.bond_lamports)?;
+    close_indexed(accounts, acc::CHALLENGE, acc::CHALLENGER)?;
+    tip.open_challenges = tip.open_challenges.checked_sub(1).ok_or(invalid())?;
+    store_tip(&mut accounts[acc::TIP], &tip)
+}
+
+/// The payload of the `DRGSCN01` evidence account at `idx` (anyone's: it proves itself).
+fn evidence_payload<'a>(
+    account: &'a AccountView,
+    program: &Address,
+) -> Result<pinocchio::account::Ref<'a, [u8]>, ProgramError> {
+    require_program_owned(account, program)?;
+    let data = account.try_borrow()?;
+    ScanEvidenceHeader::unpack(&data).ok_or(serr(SpineError::InvalidResponse))?;
+    Ok(pinocchio::account::Ref::map(data, |d| &d[ScanEvidenceHeader::LEN..]))
+}
+
+/// `RESPOND_SPINE_HEADER_FOLD`: answer [`FaultKind::ReceiptHeaderFold`] with the block's lanes
+/// staged in an evidence account ([`verify_header_fold`]).
+#[inline(never)]
+pub(crate) fn respond_header_fold(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::RESPOND_EVIDENCE_LEN || !body.is_empty() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let a = begin_answer(program, accounts)?;
+    if a.fault != FaultKind::ReceiptHeaderFold {
+        return Err(serr(SpineError::InvalidFault));
+    }
+    {
+        let payload = evidence_payload(&accounts[acc::EVIDENCE], program)?;
+        verify_header_fold(&a.tip.fields, &payload).map_err(serr)?;
+    }
+    defended(accounts, a.tip)
+}
+
+/// `RESPOND_SPINE_NFT_GAP`: answer [`FaultKind::NullifierGapInsertion`] with the step's lane
+/// openings and gap witness staged in an evidence account ([`verify_nft_gap_step`]).
+#[inline(never)]
+pub(crate) fn respond_nft_gap(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::RESPOND_EVIDENCE_LEN || !body.is_empty() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let a = begin_answer(program, accounts)?;
+    let FaultKind::NullifierGapInsertion { step_idx } = a.fault else {
+        return Err(serr(SpineError::InvalidFault));
+    };
+    {
+        let payload = evidence_payload(&accounts[acc::EVIDENCE], program)?;
+        verify_nft_gap_step(&a.tip.fields, &a.vault.finalized_nft_root, step_idx, &payload)
+            .map_err(serr)?;
+    }
+    defended(accounts, a.tip)
+}
+
+/// `RESPOND_SPINE_OBJECT_ZK`, body [`LaneOpening`]: answer [`FaultKind::ObjectLaneProof`]. The
+/// lane opens under the tip; a lane with a key needs a verified stage of the pinned verifier,
+/// written by the responder, for exactly its key and statements root, consumed here. A filler
+/// lane answers with its opening alone and the stage is not touched.
+#[inline(never)]
+pub(crate) fn respond_object_zk(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::RESPOND_OBJECT_LEN {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let opening = LaneOpening::from_bytes(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let a = begin_answer(program, accounts)?;
+    let FaultKind::ObjectLaneProof { lane_idx } = a.fault else {
+        return Err(serr(SpineError::InvalidFault));
+    };
+    if let Some((vk, statements_root)) =
+        object_lane_obligation(&a.tip.fields, lane_idx, &opening).map_err(serr)?
+    {
+        distinct(accounts, &[acc::VAULT, acc::TIP, acc::CHALLENGE, acc::ZK_STAGE, acc::RESPONDER])?;
+        consume_verified_stage(
+            accounts,
+            acc::RESPONDER,
+            acc::ZK_STAGE,
+            acc::ZK_VERIFIER,
+            &a.vault.rules.verifier_program,
+            &vk,
+            &statements_root,
+            SpineError::InvalidResponse,
+        )?;
+    }
+    defended(accounts, a.tip)
+}
+
+// -------------------------------------------------------------------------------------------------
+// SLASH_UNANSWERED_SPINE_TIP (86), CLOSE_SPINE_CHALLENGE (89)
+// -------------------------------------------------------------------------------------------------
+
+/// Release one challenge of the tip at `tip_idx`: its account (rent and bond) goes back to the
+/// challenger; when it was the last, the tip's account (rent and what is left of its bond) goes
+/// to the asserter.
+fn release_challenge(
+    accounts: &mut [AccountView],
+    mut tip: SpineTipAssertion,
+    tip_idx: usize,
+    challenge_idx: usize,
+    asserter_idx: usize,
+    challenger_idx: usize,
+) -> ProgramResult {
+    close_indexed(accounts, challenge_idx, challenger_idx)?;
+    tip.open_challenges = tip.open_challenges.checked_sub(1).ok_or(invalid())?;
+    if tip.open_challenges == 0 && tip.status == tip_status::CANCELLED {
+        close_indexed(accounts, tip_idx, asserter_idx)
+    } else {
+        store_tip(&mut accounts[tip_idx], &tip)
+    }
+}
+
+/// `SLASH_UNANSWERED_SPINE_TIP`: `[vault (w), tip (w), challenge (w), asserter (w),
+/// challenger (w)]`, anyone after the challenge's deadline. Cancels the tip, pays `10%` of the
+/// asserter bond to the challenger and `90%` into the vault, and refunds the challenger's bond.
+#[inline(never)]
+pub(crate) fn slash_unanswered(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::SLASH_LEN || !body.is_empty() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let mut vault = load_vault(&accounts[acc::SLASH_VAULT], program)?;
+    let mut tip = load_tip(&accounts[acc::SLASH_TIP], program, accounts[acc::SLASH_VAULT].address())?;
+    if tip.status != tip_status::PENDING || tip.seq != vault.pending_tip_seq {
+        return Err(serr(SpineError::InvalidTip));
+    }
+    let c = load_challenge(&accounts[acc::SLASH_CHALLENGE], program, accounts[acc::SLASH_TIP].address())?;
+    if now_slot()? <= c.respond_deadline_slot {
+        return Err(serr(SpineError::Window));
+    }
+    if accounts[acc::SLASH_ASSERTER].address().as_array() != &tip.asserter
+        || accounts[acc::SLASH_CHALLENGER].address().as_array() != &c.challenger
+    {
+        return Err(err(DreggError::Unauthorized));
+    }
+    distinct(accounts, &[acc::SLASH_VAULT, acc::SLASH_TIP, acc::SLASH_CHALLENGE, acc::SLASH_ASSERTER])?;
+    distinct(accounts, &[acc::SLASH_VAULT, acc::SLASH_TIP, acc::SLASH_CHALLENGE, acc::SLASH_CHALLENGER])?;
+
+    let (finder, to_vault) = spine_slash_split(tip.bond_lamports);
+    transfer_pda_lamports_indexed(accounts, acc::SLASH_TIP, acc::SLASH_CHALLENGER, finder)?;
+    transfer_pda_lamports_indexed(accounts, acc::SLASH_TIP, acc::SLASH_VAULT, to_vault)?;
+    vault.total_slashed_in =
+        vault.total_slashed_in.checked_add(to_vault).ok_or(err(DreggError::ArithmeticOverflow))?;
+    vault.pending_tip_seq = 0;
+    store_vault(&mut accounts[acc::SLASH_VAULT], &vault)?;
+    tip.bond_lamports = 0;
+    tip.status = tip_status::CANCELLED;
+    release_challenge(
+        accounts,
+        tip,
+        acc::SLASH_TIP,
+        acc::SLASH_CHALLENGE,
+        acc::SLASH_ASSERTER,
+        acc::SLASH_CHALLENGER,
+    )
+}
+
+/// `CLOSE_SPINE_CHALLENGE`: `[tip (w), challenge (w), asserter (w), challenger (w)]`, anyone once
+/// the tip is cancelled: refunds a challenge the slash did not settle.
+#[inline(never)]
+pub(crate) fn close_challenge(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::CLOSE_CHALLENGE_LEN || !body.is_empty() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let tip = load_tip_any(&accounts[0], program)?;
+    if tip.status != tip_status::CANCELLED {
+        return Err(serr(SpineError::InvalidTip));
+    }
+    let c = load_challenge(&accounts[1], program, accounts[0].address())?;
+    if accounts[2].address().as_array() != &tip.asserter
+        || accounts[3].address().as_array() != &c.challenger
+    {
+        return Err(err(DreggError::Unauthorized));
+    }
+    distinct(accounts, &[0, 1, 2])?;
+    distinct(accounts, &[0, 1, 3])?;
+    release_challenge(accounts, tip, 0, 1, 2, 3)
+}
+
+// -------------------------------------------------------------------------------------------------
+// FINALIZE_SPINE_TIP (87)
+// -------------------------------------------------------------------------------------------------
+
+/// `FINALIZE_SPINE_TIP`: `[vault (w), tip (w), asserter (w)]`, anyone once the window has passed
+/// with no open challenge. Promotes the tip and returns the asserter's bond and rent.
+#[inline(never)]
+pub(crate) fn finalize_tip(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::FINALIZE_LEN || !body.is_empty() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let mut vault = load_vault(&accounts[0], program)?;
+    let tip = load_tip(&accounts[1], program, accounts[0].address())?;
+    tip.finalizable(&vault.rules, now_slot()?).map_err(serr)?;
+    if accounts[2].address().as_array() != &tip.asserter {
+        return Err(err(DreggError::Unauthorized));
+    }
+    distinct(accounts, &[0, 1, 2])?;
+    vault.finalize(&tip).map_err(serr)?;
+    store_vault(&mut accounts[0], &vault)?;
+    close_indexed(accounts, 1, 2)
+}
+
+// -------------------------------------------------------------------------------------------------
+// CLAIM_ZK_SPINE_OUTBOX (88)
+// -------------------------------------------------------------------------------------------------
+
+/// `CLAIM_ZK_SPINE_OUTBOX`, body `outbox_root || amount_le8 || payout_nonce`: `[fee_payer
+/// (signer, w), zk_stage (w), vault (w), payout_nf (w), recipient (w), zk_verifier, system]`.
+///
+/// Anyone pays `amount` from the vault to `recipient` with a verified stage of the pinned
+/// verifier, written by the fee payer, proving the payout under the vault's outbox key against
+/// one of its finalized outbox roots ([`OutboxPayoutClaim::statements_root`]). The stage is
+/// consumed, `[SEED_SPINE_PAYOUT_NF, vault, payout_nonce]` is created so the payout is paid once,
+/// and the payout is booked against the finalized liability. No owner signs.
+#[inline(never)]
+pub(crate) fn claim_outbox(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::CLAIM_LEN {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let (outbox_root, amount, payout_nonce) =
+        decode_claim_outbox(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[acc::CLAIM_FEE_PAYER].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if amount == 0 {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let mut vault = load_vault(&accounts[acc::CLAIM_VAULT], program)?;
+    if !vault.knows_outbox_root(&outbox_root) {
+        return Err(serr(SpineError::UnprovenPayout));
+    }
+    distinct(
+        accounts,
+        &[acc::CLAIM_VAULT, acc::CLAIM_PAYOUT_NF, acc::CLAIM_ZK_STAGE, acc::CLAIM_RECIPIENT],
+    )?;
+    distinct(accounts, &[acc::CLAIM_VAULT, acc::CLAIM_PAYOUT_NF, acc::CLAIM_ZK_STAGE, acc::CLAIM_FEE_PAYER])?;
+    let vault_key = *accounts[acc::CLAIM_VAULT].address().as_array();
+    let nf_bump = verify_pda(
+        accounts[acc::CLAIM_PAYOUT_NF].address(),
+        &[SEED_SPINE_PAYOUT_NF, &vault_key, &payout_nonce],
+        program,
+    )?;
+    let claim = OutboxPayoutClaim {
+        vault: vault_key,
+        outbox_root,
+        recipient: *accounts[acc::CLAIM_RECIPIENT].address().as_array(),
+        amount_lamports: amount,
+        payout_nonce,
+    };
+    consume_verified_stage(
+        accounts,
+        acc::CLAIM_FEE_PAYER,
+        acc::CLAIM_ZK_STAGE,
+        acc::CLAIM_ZK_VERIFIER,
+        &vault.rules.verifier_program,
+        &vault.rules.outbox_vk_digest,
+        &claim.statements_root(program.as_array()),
+        SpineError::UnprovenPayout,
+    )?;
+
+    // A paid payout's marker exists, so this creation fails on replay.
+    let nf_bump_s = [nf_bump];
+    create_pda_account(
+        &accounts[acc::CLAIM_FEE_PAYER],
+        &accounts[acc::CLAIM_PAYOUT_NF],
+        SpinePayoutRecord::LEN,
+        program,
+        &[
+            Seed::from(SEED_SPINE_PAYOUT_NF),
+            Seed::from(&vault_key[..]),
+            Seed::from(&payout_nonce[..]),
+            Seed::from(&nf_bump_s),
+        ],
+    )?;
+    if amount > spendable(&accounts[acc::CLAIM_VAULT])? {
+        return Err(serr(SpineError::LiabilityExceeded));
+    }
+    vault.book_payout(amount).map_err(serr)?;
+    transfer_pda_lamports_indexed(accounts, acc::CLAIM_VAULT, acc::CLAIM_RECIPIENT, amount)?;
+    let record = SpinePayoutRecord {
+        vault: vault_key,
+        payout_nonce,
+        recipient: claim.recipient,
+        amount_lamports: amount,
+        paid_slot: now_slot()?,
+        bump: nf_bump,
+    };
+    record
+        .pack(&mut writable_data(&mut accounts[acc::CLAIM_PAYOUT_NF])?)
+        .ok_or(invalid())?;
+    store_vault(&mut accounts[acc::CLAIM_VAULT], &vault)
+}

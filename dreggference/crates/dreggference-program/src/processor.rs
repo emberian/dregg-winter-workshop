@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc instruction processor for `dreggference-program` (opcodes `0..=6`, `14..=34`, `45..=48` and
-//! `64..=71`, `0 B` heap).
+//! Zero-alloc instruction processor for `dreggference-program` (opcodes `0..=8`, `14..=34`, `45..=48`,
+//! `64..=71` and `80..=89`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolParams, AnonPoolState,
@@ -21,7 +21,7 @@ use dreggference_wire::protocol::{
     compute_reputation_weight, compute_slash_split, ix,
     ptq1_check_defect_noalloc, seeds, BondOperatorArgs, DisputeWinningTileArgs,
     DreggError, InitConfigArgs, ModelRecord, OperatorBond, ProtocolConfig, RegisterModelArgs,
-    RegisterStreamModelArgs, BPS_DENOM, LOADER_ID, MAX_CLEAN_EPOCHS,
+    RegisterStreamModelArgs, UpdateConfigArgs, UpdateModelRecordArgs, BPS_DENOM, LOADER_ID, MAX_CLEAN_EPOCHS,
     MAX_MANIFEST_MATRICES, MAX_ROYALTY_BPS, NATIVE_SOL_MINT, TOKEN_2022_PROGRAM_ID,
 };
 use dreggference_wire::{node_hash, Prime, PRIMES18};
@@ -39,6 +39,8 @@ use crate::ed448_slash;
 use crate::pay_channel;
 use crate::pq_tab;
 use crate::scan_slash;
+use crate::spine_vault;
+use dreggference_wire::spine_vault::{accounts as spine_accounts, ix as spine_ix};
 use dreggference_wire::ed448_slash::ix as ed448_ix;
 use dreggference_wire::pq_receipt::ix as mldsa_ix;
 use dreggference_wire::pay_channel::{accounts as vault_accounts, ix as vault_ix};
@@ -74,6 +76,10 @@ pub fn process_instruction(
         scan_ix::INSTANT_SCAN_COLUMN_SLASH => Some(scan_accounts::SLASH_SYSTEM),
         vault_ix::OPEN_VAULT => Some(vault_accounts::OPEN_VAULT_SYSTEM),
         vault_ix::OPEN_PAY_CHANNEL => Some(vault_accounts::OPEN_CHANNEL_SYSTEM),
+        spine_ix::INIT_ZK_SPINE_VAULT => Some(spine_accounts::INIT_SYSTEM),
+        spine_ix::ASSERT_SPINE_TIP => Some(spine_accounts::ASSERT_SYSTEM),
+        spine_ix::CHALLENGE_SPINE_TIP => Some(spine_accounts::CHALLENGE_SYSTEM),
+        spine_ix::CLAIM_ZK_SPINE_OUTBOX => Some(spine_accounts::CLAIM_SYSTEM),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -93,6 +99,8 @@ pub fn process_instruction(
         ix::WITHDRAW_UNBOND => handle_withdraw_unbond(program_id, accounts, body),
         ix::ADVANCE_OPERATOR_EPOCH => handle_advance_operator_epoch(program_id, accounts, body),
         ix::DISPUTE_WINNING_TILE => handle_dispute_winning_tile(program_id, accounts, body),
+        ix::UPDATE_CONFIG => handle_update_config(program_id, accounts, body),
+        ix::UPDATE_MODEL_RECORD => handle_update_model_record(program_id, accounts, body),
         dispute_ix::OPEN_BOND_DISPUTE => {
             bond_dispute::open_bond_dispute(program_id, accounts, body)
         }
@@ -134,6 +142,22 @@ pub fn process_instruction(
         vault_ix::SETTLE_PAY_CHANNEL => pay_channel::settle(program_id, accounts, body),
         vault_ix::REQUEST_CHANNEL_CLOSE => pay_channel::request_close(program_id, accounts, body),
         vault_ix::CLOSE_PAY_CHANNEL => pay_channel::close_channel(program_id, accounts, body),
+        spine_ix::INIT_ZK_SPINE_VAULT => spine_vault::init_vault(program_id, accounts, body),
+        spine_ix::ASSERT_SPINE_TIP => spine_vault::assert_tip(program_id, accounts, body),
+        spine_ix::CHALLENGE_SPINE_TIP => spine_vault::challenge(program_id, accounts, body),
+        spine_ix::RESPOND_SPINE_HEADER_FOLD => {
+            spine_vault::respond_header_fold(program_id, accounts, body)
+        }
+        spine_ix::RESPOND_SPINE_NFT_GAP => spine_vault::respond_nft_gap(program_id, accounts, body),
+        spine_ix::RESPOND_SPINE_OBJECT_ZK => {
+            spine_vault::respond_object_zk(program_id, accounts, body)
+        }
+        spine_ix::SLASH_UNANSWERED_SPINE_TIP => {
+            spine_vault::slash_unanswered(program_id, accounts, body)
+        }
+        spine_ix::FINALIZE_SPINE_TIP => spine_vault::finalize_tip(program_id, accounts, body),
+        spine_ix::CLAIM_ZK_SPINE_OUTBOX => spine_vault::claim_outbox(program_id, accounts, body),
+        spine_ix::CLOSE_SPINE_CHALLENGE => spine_vault::close_challenge(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }
@@ -297,17 +321,15 @@ fn handle_init_config(
         return Err(err(DreggError::MintMismatch));
     }
     validate_transfer_mint(&dregg_mint_acc.try_borrow()?, args.dregg_decimals)?;
-    let min_unbond = ProtocolConfig::min_required_unbond_slots(args.challenge_window_slots)
-        .ok_or(err(DreggError::InvalidBpsConfig))?;
     if args.dregg_mint == NATIVE_SOL_MINT
-        || u64::from(args.treasury_bps) > BPS_DENOM
-        || args.slash_bps == 0
-        || u64::from(args.slash_bps) > BPS_DENOM
-        || args.max_bond_cap == 0
-        || args.min_operator_bond == 0
-        || args.min_operator_bond > args.max_bond_cap
-        || args.challenge_window_slots == 0
-        || args.unbond_slots < min_unbond
+        || !config_params_valid(
+            args.treasury_bps,
+            args.slash_bps,
+            args.unbond_slots,
+            args.challenge_window_slots,
+            args.max_bond_cap,
+            args.min_operator_bond,
+        )
     {
         return Err(err(DreggError::InvalidBpsConfig));
     }
@@ -344,6 +366,112 @@ fn handle_init_config(
         bump: cfg_bump,
     };
     cfg.pack(&mut writable_data(&mut accounts[1])?)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
+/// The bounds `INIT_CONFIG` and `UPDATE_CONFIG` both hold the operational parameters to: shares
+/// within `100%`, a nonzero slash, `0 < min_operator_bond <= max_bond_cap`, a nonzero challenge
+/// window, and an unbonding delay that outlasts the window plus the longest court case.
+fn config_params_valid(
+    treasury_bps: u16,
+    slash_bps: u16,
+    unbond_slots: u64,
+    challenge_window_slots: u64,
+    max_bond_cap: u64,
+    min_operator_bond: u64,
+) -> bool {
+    let Some(min_unbond) = ProtocolConfig::min_required_unbond_slots(challenge_window_slots) else {
+        return false;
+    };
+    u64::from(treasury_bps) <= BPS_DENOM
+        && slash_bps != 0
+        && u64::from(slash_bps) <= BPS_DENOM
+        && max_bond_cap != 0
+        && min_operator_bond != 0
+        && min_operator_bond <= max_bond_cap
+        && challenge_window_slots != 0
+        && unbond_slots >= min_unbond
+}
+
+/// `UPDATE_CONFIG`, body [`UpdateConfigArgs`]: `[authority (signer), config (w)]`. Replaces the
+/// operational parameters under the bounds of `INIT_CONFIG`, rotates the authority, and leaves
+/// `dregg_mint`, `col_dispute_program_id`, `dregg_decimals` and the bump unchanged. An unbond
+/// already requested keeps the ready slot it was given.
+#[inline(never)]
+fn handle_update_config(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 2 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let args = UpdateConfigArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let mut cfg = load_config(&accounts[1], program_id)?;
+    if accounts[0].address().as_array() != &cfg.authority {
+        return Err(err(DreggError::Unauthorized));
+    }
+    if args.new_authority == [0u8; 32]
+        || args.builder_treasury == [0u8; 32]
+        || !config_params_valid(
+            args.treasury_bps,
+            args.slash_bps,
+            args.unbond_slots,
+            args.challenge_window_slots,
+            args.max_bond_cap,
+            args.min_operator_bond,
+        )
+    {
+        return Err(err(DreggError::InvalidBpsConfig));
+    }
+    cfg.authority = args.new_authority;
+    cfg.builder_treasury = args.builder_treasury;
+    cfg.treasury_bps = args.treasury_bps;
+    cfg.slash_bps = args.slash_bps;
+    cfg.unbond_slots = args.unbond_slots;
+    cfg.challenge_window_slots = args.challenge_window_slots;
+    cfg.max_bond_cap = args.max_bond_cap;
+    cfg.min_operator_bond = args.min_operator_bond;
+    cfg.pack(&mut writable_data(&mut accounts[1])?)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
+/// `UPDATE_MODEL_RECORD`, body [`UpdateModelRecordArgs`]: `[signer, config, model (w)]`. Only the
+/// royalty terms change. The config authority sets any rate up to `MAX_ROYALTY_BPS`; the current
+/// `creator_royalty_pubkey` may move its royalty to another key at a rate no higher than today's.
+#[inline(never)]
+fn handle_update_model_record(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 3 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let args = UpdateModelRecordArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let cfg = load_config(&accounts[1], program_id)?;
+    let mut model = load_model(&accounts[2], program_id)?;
+    let signer = accounts[0].address().as_array();
+    let allowed = if signer == &cfg.authority {
+        args.royalty_bps <= MAX_ROYALTY_BPS
+    } else if signer == &model.creator_royalty_pubkey && model.creator_royalty_pubkey != [0u8; 32] {
+        args.royalty_bps <= model.royalty_bps
+    } else {
+        return Err(err(DreggError::Unauthorized));
+    };
+    if !allowed || (args.royalty_bps != 0 && args.creator_royalty_pubkey == [0u8; 32]) {
+        return Err(err(DreggError::InvalidBpsConfig));
+    }
+    model.creator_royalty_pubkey = args.creator_royalty_pubkey;
+    model.royalty_bps = args.royalty_bps;
+    model
+        .pack(&mut writable_data(&mut accounts[2])?)
         .ok_or(err(DreggError::InvalidAccountData))
 }
 
@@ -758,9 +886,13 @@ fn handle_request_unbond(
     }
     bond.unbonding_amount = amount;
     bond.unbond_requested_slot = clock.slot;
+    // Never shorter than the window plus the longest court case, even under a config written
+    // before the protocol floor last rose.
+    let floor = ProtocolConfig::min_required_unbond_slots(cfg.challenge_window_slots)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
     bond.unbond_ready_slot = clock
         .slot
-        .checked_add(cfg.unbond_slots)
+        .checked_add(cfg.unbond_slots.max(floor))
         .ok_or(err(DreggError::ArithmeticOverflow))?;
     bond.reputation_weight =
         compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
@@ -1158,8 +1290,8 @@ fn handle_init_anon_pool(
 /// Verify atomic co-execution with an immediately preceding `SPEND_ATOMIC_1TX_POOL` instruction
 /// (`Ev80-1TX` or `Cat1-1TX`) of the pool's pinned `qsag` program, transferring exactly
 /// `pool_hdr.denomination` lamports from `pool_hdr.qsag_vault` to `pool_vault_addr` under a
-/// signature that covers this pool's id and `id_leaf`. Whoever copies that instruction into a
-/// transaction of its own can deposit `id_leaf` and nothing else.
+/// signature that covers this pool's id and `id_leaf`. The QSAG program reciprocally requires this
+/// deposit as the next top-level instruction, so neither half can execute without the other.
 pub(crate) fn verify_qsag_spend_atomic_1tx_ix(
     pool_hdr: &AnonPoolHeader,
     id_leaf: &[u8; 32],
@@ -1203,15 +1335,19 @@ pub(crate) fn verify_qsag_spend_atomic_1tx_ix(
         .checked_sub(1)
         .ok_or(err(DreggError::AnonPoolInvalidFunding))?;
     let prev = instructions.load_instruction_at(usize::from(prev_idx))?;
-    if prev.get_program_id() != qsag_program.address() || prev.num_account_metas() != 2 {
+    if prev.get_program_id() != qsag_program.address() || prev.num_account_metas() != 3 {
         return Err(err(DreggError::AnonPoolInvalidFunding));
     }
     let acc0 = prev.get_instruction_account_at(0)?;
     let acc1 = prev.get_instruction_account_at(1)?;
+    let acc2 = prev.get_instruction_account_at(2)?;
     if !acc0.is_writable()
         || &acc0.key != qsag_vault.address()
         || !acc1.is_writable()
         || &acc1.key != pool_vault_addr
+        || acc2.is_writable()
+        || acc2.is_signer()
+        || &acc2.key != instructions_sysvar.address()
     {
         return Err(err(DreggError::AnonPoolInvalidFunding));
     }

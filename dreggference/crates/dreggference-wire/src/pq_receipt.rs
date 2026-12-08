@@ -14,14 +14,18 @@
 //! a job PDA (`[SEED_MLDSA_JOB, receipt_digest, owner]`):
 //! 1. `OPEN_MLDSA_RECEIPT_JOB` creates the job for `(operator, receipt_digest)`.
 //! 2. `WRITE_MLDSA_RECEIPT_JOB` copies chunks of `pk || signature` into it.
-//! 3. `STEP_MLDSA_RECEIPT_JOB` (anyone) checks the key against the operator's pin on its first call,
-//!    then runs [`crate::mldsa44::Mldsa44Cursor`] a few rows per transaction until the job is
+//! 3. `STEP_MLDSA_RECEIPT_JOB` checks the key against the operator's pin on its first call, which
+//!    only the owner may sign (a stranger stepping a half-written job would reject it), then
+//!    anyone runs [`crate::mldsa44::Mldsa44Cursor`] a few rows per transaction until the job is
 //!    `ACCEPTED` or `REJECTED`.
 //! 4. `OPEN_BOND_DISPUTE` consumes an `ACCEPTED` job; `CLOSE_MLDSA_RECEIPT_JOB` refunds any other.
 
 use crate::dregg_id::slash::FraudStatement;
 use crate::mldsa44::{mldsa44_verify, MLDSA44_CURSOR_LEN, MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
-use crate::receipt::{stream_attest_message, Hashv, STREAM_ATTEST_MESSAGE_LEN};
+use crate::receipt::{
+    stream_attest_message, stream_attest_message_in, DeploymentDomain, Hashv,
+    STREAM_ATTEST_DEPLOYMENT_MESSAGE_LEN, STREAM_ATTEST_MESSAGE_LEN,
+};
 #[cfg(feature = "pq-sign")]
 use crate::mldsa44::{derive_mldsa44_seed, WORKER_MLDSA44_SEED_DOMAIN};
 #[cfg(feature = "pq-sign")]
@@ -36,8 +40,11 @@ pub const FRAUD_STMT_MLDSA44_CTX: &[u8] = b"dreggference/fraud-stmt";
 /// Domain prefix of the attested fraud-statement message, the same length as
 /// [`crate::receipt::STREAM_ATTEST_DOMAIN`].
 pub const FRAUD_STMT_ATTEST_DOMAIN: &[u8; 15] = b"DRGCHN/FSTMT/v1";
+pub const FRAUD_STMT_ATTEST_DEPLOYMENT_DOMAIN: &[u8; 15] = b"DRGCHN/FSTMT/v2";
 /// Domain of [`fraud_stmt_digest`].
 pub const FRAUD_STMT_DIGEST_DOMAIN: &[u8] = b"dreggference/fraud-stmt/digest/v1";
+/// Domain of [`fraud_stmt_digest_in`].
+pub const FRAUD_STMT_DIGEST_DEPLOYMENT_DOMAIN: &[u8] = b"dreggference/fraud-stmt/digest/v2";
 
 /// `[SEED_MLDSA_JOB, digest, owner]`: a challenger's staged `ML-DSA-44` verification, where
 /// `digest` is a receipt digest or a [`fraud_stmt_digest`] according to the job's
@@ -101,6 +108,17 @@ impl MldsaJobKind {
             Self::FraudStatement => fraud_stmt_attest_message(digest),
         }
     }
+
+    pub fn attest_message_in(
+        self,
+        deployment: &DeploymentDomain,
+        digest: &[u8; 32],
+    ) -> [u8; STREAM_ATTEST_DEPLOYMENT_MESSAGE_LEN] {
+        match self {
+            Self::StreamReceipt => stream_attest_message_in(deployment, digest),
+            Self::FraudStatement => fraud_stmt_attest_message_in(deployment, digest),
+        }
+    }
 }
 
 /// `SHA-256("dreggference/fraud-stmt/digest/v1" || stmt)`: the digest of a [`FraudStatement`]'s
@@ -109,11 +127,38 @@ pub fn fraud_stmt_digest(h: Hashv, stmt_wire: &[u8; FraudStatement::WIRE_LEN]) -
     h(&[FRAUD_STMT_DIGEST_DOMAIN, stmt_wire])
 }
 
+/// `SHA-256("dreggference/fraud-stmt/digest/v2" || program_id || cluster_genesis || stmt)`.
+pub fn fraud_stmt_digest_in(
+    h: Hashv,
+    deployment: &DeploymentDomain,
+    stmt_wire: &[u8; FraudStatement::WIRE_LEN],
+) -> [u8; 32] {
+    h(&[
+        FRAUD_STMT_DIGEST_DEPLOYMENT_DOMAIN,
+        &deployment.program_id,
+        &deployment.cluster_genesis,
+        stmt_wire,
+    ])
+}
+
 /// `"DRGCHN/FSTMT/v1" || stmt_digest`.
 pub fn fraud_stmt_attest_message(stmt_digest: &[u8; 32]) -> [u8; STREAM_ATTEST_MESSAGE_LEN] {
     let mut out = [0u8; STREAM_ATTEST_MESSAGE_LEN];
     out[..15].copy_from_slice(FRAUD_STMT_ATTEST_DOMAIN);
     out[15..].copy_from_slice(stmt_digest);
+    out
+}
+
+/// `"DRGCHN/FSTMT/v2" || program_id || cluster_genesis || stmt_digest`.
+pub fn fraud_stmt_attest_message_in(
+    deployment: &DeploymentDomain,
+    stmt_digest: &[u8; 32],
+) -> [u8; STREAM_ATTEST_DEPLOYMENT_MESSAGE_LEN] {
+    let mut out = [0u8; STREAM_ATTEST_DEPLOYMENT_MESSAGE_LEN];
+    out[..15].copy_from_slice(FRAUD_STMT_ATTEST_DEPLOYMENT_DOMAIN);
+    out[15..47].copy_from_slice(&deployment.program_id);
+    out[47..79].copy_from_slice(&deployment.cluster_genesis);
+    out[79..111].copy_from_slice(stmt_digest);
     out
 }
 
@@ -169,15 +214,41 @@ impl PqAttestation {
         self.verify_kind(MldsaJobKind::StreamReceipt, receipt_digest)
     }
 
+    pub fn verify_in(&self, deployment: &DeploymentDomain, receipt_digest: &[u8; 32]) -> bool {
+        self.verify_kind_in(MldsaJobKind::StreamReceipt, deployment, receipt_digest)
+    }
+
     /// `ML-DSA-44` verification over the attestation of the fraud statement with digest
     /// `stmt_digest` ([`fraud_stmt_digest`]).
     pub fn verify_fraud_statement(&self, stmt_digest: &[u8; 32]) -> bool {
         self.verify_kind(MldsaJobKind::FraudStatement, stmt_digest)
     }
 
+    pub fn verify_fraud_statement_in(
+        &self,
+        deployment: &DeploymentDomain,
+        stmt_digest: &[u8; 32],
+    ) -> bool {
+        self.verify_kind_in(MldsaJobKind::FraudStatement, deployment, stmt_digest)
+    }
+
     /// `ML-DSA-44` verification of the message and context of `kind` over `digest`.
     pub fn verify_kind(&self, kind: MldsaJobKind, digest: &[u8; 32]) -> bool {
         mldsa44_verify(&self.pk, &kind.attest_message(digest), kind.ctx(), &self.signature)
+    }
+
+    pub fn verify_kind_in(
+        &self,
+        kind: MldsaJobKind,
+        deployment: &DeploymentDomain,
+        digest: &[u8; 32],
+    ) -> bool {
+        mldsa44_verify(
+            &self.pk,
+            &kind.attest_message_in(deployment, digest),
+            kind.ctx(),
+            &self.signature,
+        )
     }
 
     pub fn write(&self, out: &mut [u8]) {
@@ -248,6 +319,22 @@ impl FraudStatementPqKey {
             signature: signature.try_into().expect("ML-DSA-44 signature is 2420 B"),
         }
     }
+
+    /// Attest a fraud statement in a verifier-pinned deployment.
+    pub fn attest_in(&self, deployment: &DeploymentDomain, stmt: &FraudStatement) -> PqAttestation {
+        let digest = fraud_stmt_digest_in(crate::receipt::sha256, deployment, &stmt.to_bytes());
+        let kind = MldsaJobKind::FraudStatement;
+        let signature = ml_dsa_sign_deterministic(
+            &self.sk,
+            &kind.attest_message_in(deployment, &digest),
+            kind.ctx(),
+        )
+        .expect("short ML-DSA-44 context");
+        PqAttestation {
+            pk: self.pk,
+            signature: signature.try_into().expect("ML-DSA-44 signature is 2420 B"),
+        }
+    }
 }
 
 /// Header of a job account (everything before the cursor).
@@ -300,4 +387,33 @@ pub fn decode_write(body: &[u8]) -> Option<(usize, &[u8])> {
     let offset = u16::from_le_bytes([body[0], body[1]]) as usize;
     let bytes = &body[2..];
     (offset + bytes.len() <= PqAttestation::LEN).then_some((offset, bytes))
+}
+
+#[cfg(all(test, feature = "pq-sign"))]
+mod tests {
+    use super::*;
+    use crate::dregg_id::node::OperatorId;
+    use crate::dregg_id::slash::FraudKind;
+
+    #[test]
+    fn deployment_attestation_refuses_cross_cluster_replay() {
+        let domain_a = DeploymentDomain::new([0xA1; 32], [0xA2; 32]);
+        let domain_b = DeploymentDomain::new([0xB1; 32], [0xB2; 32]);
+        let stmt = FraudStatement {
+            kind: FraudKind::CorruptStreamColumn,
+            epoch: 7,
+            session_id: [0x11; 32],
+            round_or_step: 9,
+            accused_operator: OperatorId([0x22; 32]),
+            payload_digest: [0x33; 32],
+        };
+        let key = FraudStatementPqKey::from_xi(&[0x44; 32]);
+        let attestation = key.attest_in(&domain_a, &stmt);
+        let digest_a = fraud_stmt_digest_in(crate::receipt::sha256, &domain_a, &stmt.to_bytes());
+        let digest_b = fraud_stmt_digest_in(crate::receipt::sha256, &domain_b, &stmt.to_bytes());
+        assert_ne!(digest_a, digest_b);
+        assert!(attestation.verify_fraud_statement_in(&domain_a, &digest_a));
+        assert!(!attestation.verify_fraud_statement_in(&domain_b, &digest_b));
+        assert!(!attestation.verify_fraud_statement(&digest_a));
+    }
 }

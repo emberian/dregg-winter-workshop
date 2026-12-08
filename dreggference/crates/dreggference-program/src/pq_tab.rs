@@ -132,7 +132,7 @@ pub(crate) fn layout(len: usize, sol_len: usize, spl_len: usize) -> Option<bool>
 }
 
 /// Admit the worker an escrow pays: the operator named by a verified `OperatorNodeIdentity`
-/// must be bonded, active, and not unbonding. Returns its `OperatorBond` owner key and its
+/// with a pinned `ML-DSA-44` key must be bonded, active, and not unbonding. Returns its `OperatorBond` owner key and its
 /// `OperatorId`.
 #[inline(never)]
 pub(crate) fn admit_worker(
@@ -144,6 +144,10 @@ pub(crate) fn admit_worker(
     let node = load_node_id(worker_node_id, program)?;
     if node.verified != 1 {
         return Err(err(DreggError::NodeIdentityUnverified));
+    }
+    // No escrow pays a worker that could never be slashed for what it serves.
+    if node.mldsa44_pk_hash == [0u8; 32] {
+        return Err(err(DreggError::MldsaKeyNotPinned));
     }
     let worker = node.operator;
     let cfg = load_config(config, program)?;
@@ -371,22 +375,23 @@ pub(crate) fn settle_claim(
     if funds.payment_mint != NATIVE_SOL_MINT {
         return pay_tokens(program, accounts, &cfg, model, funds, worker, &split, is_dregg);
     }
-    for (index, key, amount) in [
-        (acc::CLAIM_WORKER_PAY, *worker, split.worker_payout),
-        (acc::CLAIM_TREASURY_PAY, cfg.builder_treasury, split.treasury_payout),
-        (
-            acc::CLAIM_ROYALTY_PAY,
-            model.creator_royalty_pubkey,
-            split.creator_royalty,
-        ),
-    ] {
-        if amount == 0 {
-            continue;
-        }
-        if accounts[index].address().as_array() != &key {
+    // A treasury or royalty share that would leave its empty recipient below rent exemption goes
+    // to the worker, so a dust share can never revert the worker's claim.
+    let secondary = [
+        (acc::CLAIM_TREASURY_PAY, split.treasury_payout, &cfg.builder_treasury),
+        (acc::CLAIM_ROYALTY_PAY, split.creator_royalty, &model.creator_royalty_pubkey),
+    ];
+    let to_worker = crate::pay_channel::pay_lamports_or_fold(
+        accounts,
+        acc::CLAIM_TAB,
+        split.worker_payout,
+        &secondary,
+    )?;
+    if to_worker > 0 {
+        if accounts[acc::CLAIM_WORKER_PAY].address().as_array() != worker {
             return Err(err(DreggError::Unauthorized));
         }
-        transfer_pda_lamports_indexed(accounts, acc::CLAIM_TAB, index, amount)?;
+        transfer_pda_lamports_indexed(accounts, acc::CLAIM_TAB, acc::CLAIM_WORKER_PAY, to_worker)?;
     }
     Ok(())
 }
@@ -1189,7 +1194,11 @@ mod tests {
             &[
                 (
                     qsag_program_id,
-                    &[(qsag_vault_addr, false, true), (pool_vault_pda, false, true)],
+                    &[
+                    (qsag_vault_addr, false, true),
+                    (pool_vault_pda, false, true),
+                    (Address::new_from_array(INSTRUCTIONS_SYSVAR_ID), false, false),
+                ],
                     &spend_ix_data,
                 ),
                 (program_id, &[], &[18]),
@@ -1223,6 +1232,40 @@ mod tests {
             &program_id,
         )
         .unwrap();
+        // The legacy two-account spend has no instructions sysvar and must no longer satisfy the
+        // deposit's backward half of the atomicity check.
+        let legacy_sysvar = build_instructions_sysvar(
+            &[
+                (
+                    qsag_program_id,
+                    &[(qsag_vault_addr, false, true), (pool_vault_pda, false, true)],
+                    &spend_ix_data,
+                ),
+                (program_id, &[], &[18]),
+            ],
+            1,
+        );
+        let mut legacy_buf = HostAccountBuf::new(
+            Address::new_from_array(INSTRUCTIONS_SYSVAR_ID),
+            Address::new_from_array([0xFE; 32]),
+            1,
+            &legacy_sysvar,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            crate::processor::verify_qsag_spend_atomic_1tx_ix(
+                &hdr,
+                &[0x91u8; 32],
+                &pool_vault_pda,
+                &qsag_vault_buf.view(),
+                &qsag_prog_buf.view(),
+                &legacy_buf.view(),
+                &program_id,
+            ),
+            Err(err(DreggError::AnonPoolInvalidFunding))
+        );
         // The same funding instruction next to a deposit of another leaf funds nothing.
         assert_eq!(
             crate::processor::verify_qsag_spend_atomic_1tx_ix(
@@ -1270,7 +1313,11 @@ mod tests {
             &[
                 (
                     qsag_program_id,
-                    &[(qsag_vault_addr, false, true), (pool_vault_pda, false, true)],
+                    &[
+                    (qsag_vault_addr, false, true),
+                    (pool_vault_pda, false, true),
+                    (Address::new_from_array(INSTRUCTIONS_SYSVAR_ID), false, false),
+                ],
                     &spend_ix_data,
                 ),
                 (program_id, &[], &[18]),
@@ -1329,7 +1376,11 @@ mod tests {
             &[
                 (
                     qsag_program_id,
-                    &[(qsag_vault_addr, false, true), (pool_vault_pda, false, true)],
+                    &[
+                    (qsag_vault_addr, false, true),
+                    (pool_vault_pda, false, true),
+                    (Address::new_from_array(INSTRUCTIONS_SYSVAR_ID), false, false),
+                ],
                     &bad_amt_ix,
                 ),
                 (program_id, &[], &[18]),

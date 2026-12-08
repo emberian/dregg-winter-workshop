@@ -132,6 +132,29 @@ pub fn transfer_pda_lamports_indexed(
     Ok(())
 }
 
+/// `true` if crediting `lamports` to `to` would leave it below rent exemption for its data
+/// length. The runtime fails a transaction that leaves an account rent-paying, so a payout of
+/// this kind (a sub-rent share to an empty wallet) would revert the whole settlement.
+pub fn credit_leaves_rent_paying(to: &AccountView, lamports: u64) -> Result<bool, ProgramError> {
+    use pinocchio::sysvars::{rent::Rent, Sysvar};
+    let after = to.lamports().saturating_add(lamports);
+    Ok(after < Rent::get()?.try_minimum_balance(to.data_len())?)
+}
+
+/// The `amount` field (bytes `64..72`) of an initialized SPL Token / Token-2022 account owned by
+/// `token_program`.
+pub fn token_account_amount(account: &AccountView, token_program: &Address) -> Result<u64, ProgramError> {
+    if !account.owned_by(token_program) {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    let data = account.try_borrow()?;
+    let bytes: [u8; 8] = data
+        .get(64..72)
+        .and_then(|b| b.try_into().ok())
+        .ok_or(err(DreggError::InvalidAccountData))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
 /// Close a program-owned PDA, reclaiming all lamports to `recipient` and zeroing data.
 pub fn close_pda_account(pda: &mut AccountView, recipient: &mut AccountView) -> ProgramResult {
     transfer_pda_lamports(pda, recipient, pda.lamports())?;

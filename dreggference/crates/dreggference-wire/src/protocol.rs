@@ -83,14 +83,18 @@ pub fn required_challenger_bond_lamports(active_disputes: u32) -> Option<u64> {
 
 /// Default bond-direct receipt challenge window (`~1.6 h` at `400 ms/slot`).
 pub const DEFAULT_DISPUTE_OPEN_SLOTS: u64 = 14_400;
+/// Shortest challenge window an operator-facing `init-config` accepts (`1,500` slots = `10 min`).
+/// The fastest bond-direct open is seven sequential transactions (ML-DSA-44 job open, four
+/// writes, one step, `OPEN_BOND_DISPUTE`); a window below this cannot fit them under congestion.
+pub const MIN_DISPUTE_WINDOW_SLOTS: u64 = 1_500;
 /// Settlement cushion after a `Dispute58` verdict (`150` slots).
 pub const COURT_SETTLE_CUSHION_SLOTS: u64 = 150;
 /// Longest `Dispute58` case (three worker turns, four challenger turns) plus the settlement
-/// cushion (`13,710` slots = `~1.5 h`).
+/// cushion (`30,390` slots = `~3.4 h`).
 pub const COURT_WINDOW_SLOTS: u64 = MAX_CASE_SLOTS + COURT_SETTLE_CUSHION_SLOTS;
 /// Finality and clock-skew safety margin (`6,000` slots).
 pub const UNBOND_SAFETY_SLOTS: u64 = 6_000;
-/// Strict protocol floor on `unbond_slots` (`34,110` slots = `~3.8 h`).
+/// Strict protocol floor on `unbond_slots` (`50,790` slots = `~5.6 h`).
 pub const MIN_UNBOND_SLOTS: u64 =
     DEFAULT_DISPUTE_OPEN_SLOTS + COURT_WINDOW_SLOTS + UNBOND_SAFETY_SLOTS;
 
@@ -132,8 +136,9 @@ pub mod disc {
 
 /// Instruction opcodes for `dreggference-program` (`0..=6`, bond-direct disputes `14..=16` in
 /// [`crate::receipt::ix`], anon pool `17..=21`, `Ed448` identity and fraud slashing `22..=25` in
-/// [`crate::ed448_slash::ix`], `DRGTAB01` escrows `26..=29` in [`crate::tab_escrow::ix`]). Opcodes
-/// `7..=13` are unassigned.
+/// [`crate::ed448_slash::ix`], `DRGTAB01` escrows `26..=29` in [`crate::tab_escrow::ix`],
+/// `ZkSpineVault` and spine tips `80..=89` in [`crate::spine_vault::ix`]), and the authority's
+/// parameter updates `7..=8`. Opcodes `9..=13` are unassigned.
 pub mod ix {
     pub const INIT_CONFIG: u8 = 0;
     pub const REGISTER_MODEL: u8 = 1;
@@ -142,6 +147,10 @@ pub mod ix {
     pub const WITHDRAW_UNBOND: u8 = 4;
     pub const ADVANCE_OPERATOR_EPOCH: u8 = 5;
     pub const DISPUTE_WINNING_TILE: u8 = 6;
+    /// [`super::UpdateConfigArgs`]; accounts `[authority (signer), config (w)]`.
+    pub const UPDATE_CONFIG: u8 = 7;
+    /// [`super::UpdateModelRecordArgs`]; accounts `[signer, config, model (w)]`.
+    pub const UPDATE_MODEL_RECORD: u8 = 8;
     pub const INIT_ANON_POOL: u8 = 17;
     pub const DEPOSIT_ANON_POOL_LEAF: u8 = 18;
     pub const OPEN_ANON_POOL_TAB: u8 = 19;
@@ -225,6 +234,39 @@ pub enum DreggError {
     ChannelCloseWindow = 56,
     /// `OPEN_PAY_CHANNEL` with a channel id not above every id the vault has already opened.
     ChannelIdNotFresh = 57,
+    /// `ZkSpineVault`, spine tip, challenge or payout record missing, malformed, at the wrong
+    /// address, or created with degenerate rules.
+    SpineVaultInvalid = 80,
+    /// Spine tip at the wrong height, with a tip root that is not its fields' hash, while another
+    /// tip is pending, already cancelled, or with payouts the vault cannot cover.
+    SpineTipInvalid = 81,
+    /// Spine challenge, answer, slash or finalize outside its window.
+    SpineWindow = 82,
+    /// Spine fault out of range, or answered as another kind.
+    SpineFaultInvalid = 83,
+    /// The answer does not prove the challenged fault absent.
+    SpineResponseInvalid = 84,
+    /// The outbox payout carries no verified receipt for its statement.
+    SpineUnprovenPayout = 85,
+    /// The outbox payout exceeds the vault's finalized liability or its spendable lamports.
+    SpineLiabilityExceeded = 86,
+}
+
+impl From<crate::spine_vault::SpineError> for DreggError {
+    #[inline]
+    fn from(e: crate::spine_vault::SpineError) -> Self {
+        use crate::spine_vault::SpineError;
+        match e {
+            SpineError::InvalidAccount => Self::SpineVaultInvalid,
+            SpineError::InvalidTip => Self::SpineTipInvalid,
+            SpineError::Window => Self::SpineWindow,
+            SpineError::InvalidFault => Self::SpineFaultInvalid,
+            SpineError::InvalidResponse => Self::SpineResponseInvalid,
+            SpineError::UnprovenPayout => Self::SpineUnprovenPayout,
+            SpineError::LiabilityExceeded => Self::SpineLiabilityExceeded,
+            SpineError::Overflow => Self::ArithmeticOverflow,
+        }
+    }
 }
 
 impl From<crate::pay_channel::VaultError> for DreggError {
@@ -721,6 +763,89 @@ impl OperatorBond {
 // -----------------------------------------------------------------------------------------------
 // Instruction Payloads
 // -----------------------------------------------------------------------------------------------
+
+/// Body of `UPDATE_CONFIG`, signed by `ProtocolConfig::authority`. Replaces every operational
+/// parameter at once; `dregg_mint` and `col_dispute_program_id` stay as `INIT_CONFIG` set them,
+/// since bond vaults are denominated in the one and every pending slash is judged by the other.
+/// The program checks the same bounds `INIT_CONFIG` does, and that both keys are non-zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateConfigArgs {
+    pub new_authority: [u8; 32],
+    pub builder_treasury: [u8; 32],
+    pub treasury_bps: u16,
+    pub slash_bps: u16,
+    pub unbond_slots: u64,
+    pub challenge_window_slots: u64,
+    pub max_bond_cap: u64,
+    pub min_operator_bond: u64,
+}
+
+impl UpdateConfigArgs {
+    pub const BODY_LEN: usize = 32 * 2 + 2 * 2 + 8 * 4;
+
+    pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut out = [0u8; 1 + Self::BODY_LEN];
+        out[0] = ix::UPDATE_CONFIG;
+        let mut o = 1;
+        write_bytes(&mut out, &mut o, &self.new_authority);
+        write_bytes(&mut out, &mut o, &self.builder_treasury);
+        write_u16(&mut out, &mut o, self.treasury_bps);
+        write_u16(&mut out, &mut o, self.slash_bps);
+        write_u64(&mut out, &mut o, self.unbond_slots);
+        write_u64(&mut out, &mut o, self.challenge_window_slots);
+        write_u64(&mut out, &mut o, self.max_bond_cap);
+        write_u64(&mut out, &mut o, self.min_operator_bond);
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        let mut o = 0;
+        Some(Self {
+            new_authority: read_32(body, &mut o),
+            builder_treasury: read_32(body, &mut o),
+            treasury_bps: read_u16(body, &mut o),
+            slash_bps: read_u16(body, &mut o),
+            unbond_slots: read_u64(body, &mut o),
+            challenge_window_slots: read_u64(body, &mut o),
+            max_bond_cap: read_u64(body, &mut o),
+            min_operator_bond: read_u64(body, &mut o),
+        })
+    }
+}
+
+/// Body of `UPDATE_MODEL_RECORD`: the model's royalty terms, the only part of a `ModelRecord`
+/// that may change (its weight roots, dimensions and scale mode decide every dispute over a
+/// receipt already issued). `ProtocolConfig::authority` sets any terms up to `MAX_ROYALTY_BPS`;
+/// the current `creator_royalty_pubkey` may move its royalty to another key and lower its rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateModelRecordArgs {
+    pub creator_royalty_pubkey: [u8; 32],
+    pub royalty_bps: u16,
+}
+
+impl UpdateModelRecordArgs {
+    pub const BODY_LEN: usize = 32 + 2;
+
+    pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
+        let mut out = [0u8; 1 + Self::BODY_LEN];
+        out[0] = ix::UPDATE_MODEL_RECORD;
+        let mut o = 1;
+        write_bytes(&mut out, &mut o, &self.creator_royalty_pubkey);
+        write_u16(&mut out, &mut o, self.royalty_bps);
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != Self::BODY_LEN {
+            return None;
+        }
+        let mut o = 0;
+        Some(Self { creator_royalty_pubkey: read_32(body, &mut o), royalty_bps: read_u16(body, &mut o) })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitConfigArgs {
