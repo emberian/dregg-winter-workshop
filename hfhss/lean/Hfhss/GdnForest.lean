@@ -35,11 +35,11 @@ structure Forest where
 
 /-- The root path of `i`: `i`, its parent, ..., its root. -/
 def path (F : Forest) (i : Nat) : List Nat :=
-  match h : F.par i with
+  match _h : F.par i with
   | none => [i]
   | some p => i :: path F p
 termination_by i
-decreasing_by exact F.lt i p h
+decreasing_by exact F.lt i p _h
 
 /-- The strict ancestors of `i`. -/
 def anc (F : Forest) (i : Nat) : List Nat :=
@@ -54,28 +54,28 @@ def lsum (f : Nat → R) : List Nat → R
 
 /-- `∏` of `α` over the whole root path of `i`: the decay applied to `S₀`. -/
 def rootDecay (F : Forest) (α : Nat → R) (i : Nat) : R :=
-  match h : F.par i with
+  match _h : F.par i with
   | none => α i
   | some p => α i * rootDecay F α p
 termination_by i
-decreasing_by exact F.lt i p h
+decreasing_by exact F.lt i p _h
 
 /-- `∏` of `α` over the path from `r` (exclusive) to `i` (inclusive), for `r` on the root path of `i`; `1` at `r = i`. -/
 def decayTo (F : Forest) (α : Nat → R) (r i : Nat) : R :=
   if i = r then 1 else
-    match h : F.par i with
+    match _h : F.par i with
     | none => 1
     | some p => α i * decayTo F α r p
 termination_by i
-decreasing_by exact F.lt i p h
+decreasing_by exact F.lt i p _h
 
 /-- The recurrence along parents: the state after token `i`, entrywise. -/
 def state (F : Forest) (S0 : Nat → Nat → R) (α : Nat → R) (k δ : Nat → Nat → R) (i a b : Nat) : R :=
-  match h : F.par i with
+  match _h : F.par i with
   | none => α i * S0 a b + k i a * δ i b
   | some p => α i * state F S0 α k δ p a b + k i a * δ i b
 termination_by i
-decreasing_by exact F.lt i p h
+decreasing_by exact F.lt i p _h
 
 /-- The state token `i` reads: its parent's, or `S₀`. -/
 def before (F : Forest) (S0 : Nat → Nat → R) (α : Nat → R) (k δ : Nat → Nat → R) (i a b : Nat) : R :=

@@ -140,6 +140,7 @@ pub(crate) struct BigSigned8 {
 }
 
 impl BigSigned8 {
+    #[cfg(test)]
     pub const ZERO: Self = Self { neg: false, limbs: [0u64; 8] };
 
     #[cfg(test)]
@@ -164,6 +165,7 @@ impl BigSigned8 {
         acc
     }
 
+    #[cfg(test)]
     pub fn from_sign_mag(neg: bool, limbs: [u64; 8]) -> Self {
         if limbs.iter().all(|&w| w == 0) {
             Self::ZERO
@@ -731,21 +733,54 @@ pub(crate) fn validate_rns_ciphertext_well_formed(
     Ok(())
 }
 
+/// `x - p` if `x >= p`, else `x`, for `x < 2p` and `p < 2^63`, by mask (no branch on `x`).
+#[inline(always)]
+fn ct_reduce_once(x: u64, p: u64) -> u64 {
+    let t = x.wrapping_sub(p);
+    t.wrapping_add(p & 0u64.wrapping_sub(t >> 63))
+}
+
+/// A public multiplier `w < p` with its Shoup quotient `floor(w 2^64 / p)`: `x w mod p` for any `x < 2^64` is one
+/// high and two low 64-bit products plus one masked subtraction (no division, no data-dependent branch).
+#[derive(Clone, Copy, Debug, Default)]
+struct ShoupMul {
+    w: u64,
+    w_shoup: u64,
+}
+
+impl ShoupMul {
+    fn new(w: u64, p: u64) -> Self {
+        assert!(w < p && p < 1 << 62, "Shoup multiplier needs w < p < 2^62");
+        Self { w, w_shoup: (((w as u128) << 64) / p as u128) as u64 }
+    }
+
+    /// `x w mod p` in `[0, p)`: `x w - floor(x w' / 2^64) p` lies in `[0, 2p)`.
+    #[inline(always)]
+    fn mul(self, x: u64, p: u64) -> u64 {
+        let q = ((x as u128 * self.w_shoup as u128) >> 64) as u64;
+        ct_reduce_once(x.wrapping_mul(self.w).wrapping_sub(q.wrapping_mul(p)), p)
+    }
+}
+
 /// Exact centered multi-limb integer reconstruction `round_center(res) in (-Q_lvl / 2, Q_lvl / 2]` over `Z`
 /// (`BigSigned8`, up to `16` x 30-bit limbs = `480` bits with `0` truncation!).
+///
+/// Every operation on residue data is division-free and branch-free: the mixed-radix (Garner) digits use
+/// Shoup multiplication by the public constants `prod_{m<i} q_m mod q_j` and their inverses, sums are
+/// reduced by mask, both sign candidates are reconstructed, and the sign is chosen by mask. Divisions and
+/// modular inverses touch only the public moduli, once per call.
 pub(crate) fn garner_centered_exact(res_per_limb: &[Vec<u64>], q: &[u64], count: usize) -> Vec<BigSigned8> {
     let lvl = q.len();
     assert!(lvl >= 1 && lvl <= 16);
+    assert!(q.iter().all(|&p| p > 2 && p < 1 << 62), "Garner moduli must lie in (2, 2^62)");
     if lvl == 1 {
         let p0 = q[0];
         return (0..count)
             .map(|i| {
                 let v = res_per_limb[0][i];
-                if v > p0 / 2 {
-                    BigSigned8::from_sign_mag(true, [p0 - v, 0, 0, 0, 0, 0, 0, 0])
-                } else {
-                    BigSigned8::from_sign_mag(false, [v, 0, 0, 0, 0, 0, 0, 0])
-                }
+                let gt = 0u64.wrapping_sub(((p0 / 2) < v) as u64);
+                let mag = (v & !gt) | (p0.wrapping_sub(v) & gt);
+                BigSigned8 { neg: gt & 1 == 1, limbs: [mag, 0, 0, 0, 0, 0, 0, 0] }
             })
             .collect();
     }
@@ -755,28 +790,36 @@ pub(crate) fn garner_centered_exact(res_per_limb: &[Vec<u64>], q: &[u64], count:
             pre[j][i] = mulmod(pre[j][i - 1], q[i - 1] % q[j], q[j]);
         }
     }
-    let mut inv_pre = [0u64; 16];
+    let mut pre_sh = [[ShoupMul::default(); 16]; 16];
+    let mut inv_sh = [ShoupMul::default(); 16];
     for j in 0..lvl {
-        inv_pre[j] = invmod(pre[j][j], q[j]);
+        for i in 0..j {
+            pre_sh[j][i] = ShoupMul::new(pre[j][i], q[j]);
+        }
+        inv_sh[j] = ShoupMul::new(invmod(pre[j][j], q[j]), q[j]);
     }
+    // Digit `j`: `v_j = (r_j - sum_{i<j} v_i prod_{m<i} q_m) (prod_{m<j} q_m)^{-1} mod q_j`. Inputs need only be
+    // `< 2^63`; Shoup reduces any `x < 2^64`, so the canonical-residue and negated inputs share one path.
     let garner_stack = |r: &dyn Fn(usize) -> u64| -> [u64; 16] {
         let mut v = [0u64; 16];
         for j in 0..lvl {
+            let qj = q[j];
             let mut acc = 0u64;
             for i in 0..j {
-                acc = (acc + mulmod(v[i] % q[j], pre[j][i], q[j])) % q[j];
+                acc = ct_reduce_once(acc + pre_sh[j][i].mul(v[i], qj), qj);
             }
-            v[j] = mulmod((r(j) + q[j] - acc) % q[j], inv_pre[j], q[j]);
+            v[j] = inv_sh[j].mul(r(j) + qj - acc, qj);
         }
         v
     };
     let half = garner_stack(&|j| q[j] - invmod(2, q[j]));
     // Both reconstructions are always computed and the sign is chosen by mask: the comparison against
     // `Q / 2` scans every mixed-radix digit, so no branch or early exit depends on the (secret) value.
+    // `q_j - r` is `q_j` for `r = 0`, which the Shoup step reduces to `0` like any other multiple of `q_j`.
     (0..count)
         .map(|i| {
             let v = garner_stack(&|j| res_per_limb[j][i]);
-            let neg = garner_stack(&|j| (q[j] - res_per_limb[j][i]) % q[j]);
+            let neg = garner_stack(&|j| q[j] - res_per_limb[j][i]);
             let (mut gt, mut lt) = (0u64, 0u64);
             for k in (0..lvl).rev() {
                 let undecided = !(gt | lt);
@@ -1282,6 +1325,48 @@ mod tests {
             let m = v.unsigned_abs();
             let want = BigSigned8::from_sign_mag(v < 0, [m as u64, (m >> 64) as u64, 0, 0, 0, 0, 0, 0]);
             assert_eq!(*g, want, "value {v}");
+        }
+    }
+
+    /// Shoup multiplication by a public constant and the masked reduction agree with `%` on every input
+    /// width the Garner path feeds them, and the division-free Garner matches the signed lift at `1` and `16`
+    /// limbs (the extremes of its range), including the single-limb `p_0 / 2` boundary.
+    #[test]
+    fn shoup_garner_is_division_free_and_matches_the_division_reference() {
+        let mut st = 0x5400_9a12_u64;
+        let mut next = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            st
+        };
+        for &p in &primes_30bit(16, 6, &[]) {
+            for x in [0, 1, p - 1, p, 2 * p - 1] {
+                assert_eq!(ct_reduce_once(x, p), x % p);
+            }
+            for _ in 0..2_000 {
+                let w = next() % p;
+                let x = next() >> (next() % 40);
+                assert_eq!(ShoupMul::new(w, p).mul(x, p) as u128, (x as u128 * w as u128) % p as u128, "x={x} w={w} p={p}");
+            }
+            assert_eq!(ShoupMul::new(p - 1, p).mul(u64::MAX, p) as u128, (u64::MAX as u128 * (p - 1) as u128) % p as u128);
+        }
+        let q1 = primes_30bit(16, 1, &[]);
+        let p0 = q1[0];
+        let res1 = vec![vec![0, 1, p0 / 2, p0 / 2 + 1, p0 - 1]];
+        let got1 = garner_centered_exact(&res1, &q1, 5);
+        let want1 = [0i128, 1, (p0 / 2) as i128, -((p0 - p0 / 2 - 1) as i128), -1];
+        for (g, &v) in got1.iter().zip(&want1) {
+            let m = v.unsigned_abs();
+            assert_eq!(*g, BigSigned8::from_sign_mag(v < 0, [m as u64, 0, 0, 0, 0, 0, 0, 0]), "1-limb value {v}");
+        }
+        let q16 = primes_30bit(16, 16, &[]);
+        let vals: Vec<i128> = (0..64).map(|t| ((next() as i128) << 60 | next() as i128) >> (t % 64) ^ -(t & 1)).collect();
+        let res16: Vec<Vec<u64>> = q16
+            .iter()
+            .map(|&p| vals.iter().map(|&v| v.rem_euclid(p as i128) as u64).collect())
+            .collect();
+        for (g, &v) in garner_centered_exact(&res16, &q16, vals.len()).iter().zip(&vals) {
+            let m = v.unsigned_abs();
+            assert_eq!(*g, BigSigned8::from_sign_mag(v < 0, [m as u64, (m >> 64) as u64, 0, 0, 0, 0, 0, 0]), "16-limb value {v}");
         }
     }
 
