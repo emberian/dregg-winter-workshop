@@ -22,7 +22,8 @@ use dreggference_wire::protocol::{
 };
 use dreggference_wire::receipt::{
     dispute58_width, ed25519_ix_covers_with, manifest_root_from_path_bytes,
-    stream_attest_message, BondDisputeRecord, OpenBondDisputeArgsRef, StreamReceipt,
+    stream_attest_message, stream_attest_message_in, BondDisputeRecord, DeploymentDomain,
+    OpenBondDisputeArgsRef, StreamReceipt,
     TabPayerProof, MAX_MANIFEST_MATRICES, OPSLASH_DISC, SEED_BONDCASE, SEED_OPSLASH,
 };
 use pinocchio::{
@@ -296,8 +297,13 @@ pub(crate) fn admit_receipt(
     }
 
     let receipt = args.into_receipt(bond.operator, model.model_id);
-    let receipt_digest = args.receipt_digest(bond.operator, model.model_id, sha);
-    let qauth_msg = args.qauth_message();
+    let deployment = args.cluster_genesis.map(|genesis| {
+        DeploymentDomain::new(*program.as_array(), genesis)
+    });
+    let receipt_digest = match &deployment {
+        Some(domain) => args.receipt_digest_in(bond.operator, model.model_id, sha, domain),
+        None => args.receipt_digest(bond.operator, model.model_id, sha),
+    };
     if let Some(binding) = args.worker_binding {
         let identity_account = node_identity.ok_or(err(DreggError::NodeIdentityInvalid))?;
         let identity = load_node_id(identity_account, program)?;
@@ -309,24 +315,48 @@ pub(crate) fn admit_receipt(
         {
             return Err(err(DreggError::NodeIdentityInvalid));
         }
-        require_signed(
-            program,
-            instructions_sysvar,
-            &[(&args.client_pubkey, &qauth_msg)],
-        )?;
+        match &deployment {
+            Some(domain) => require_signed(
+                program,
+                instructions_sysvar,
+                &[(&args.client_pubkey, &args.qauth_message_in(domain))],
+            )?,
+            None => require_signed(
+                program,
+                instructions_sysvar,
+                &[(&args.client_pubkey, &args.qauth_message())],
+            )?,
+        }
     } else {
         if node_identity.is_some() {
             return Err(err(DreggError::InvalidInstruction));
         }
-        let attest_msg = stream_attest_message(&receipt_digest);
-        require_signed(
-            program,
-            instructions_sysvar,
-            &[
-                (&bond.operator, &attest_msg),
-                (&args.client_pubkey, &qauth_msg),
-            ],
-        )?;
+        match &deployment {
+            Some(domain) => {
+                let attest_msg = stream_attest_message_in(domain, &receipt_digest);
+                let qauth_msg = args.qauth_message_in(domain);
+                require_signed(
+                    program,
+                    instructions_sysvar,
+                    &[
+                        (&bond.operator, &attest_msg),
+                        (&args.client_pubkey, &qauth_msg),
+                    ],
+                )?;
+            }
+            None => {
+                let attest_msg = stream_attest_message(&receipt_digest);
+                let qauth_msg = args.qauth_message();
+                require_signed(
+                    program,
+                    instructions_sysvar,
+                    &[
+                        (&bond.operator, &attest_msg),
+                        (&args.client_pubkey, &qauth_msg),
+                    ],
+                )?;
+            }
+        }
     }
 
     if receipt.issued_slot < args.min_slot
@@ -490,7 +520,10 @@ pub(crate) fn open_bond_dispute(
         return Err(ProgramError::IncorrectProgramId);
     }
 
-    let args = OpenBondDisputeArgsRef::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let args = match OpenBondDisputeArgsRef::decode_in(body) {
+        Some((args, _)) => args,
+        None => OpenBondDisputeArgsRef::decode(body).ok_or(err(DreggError::InvalidInstruction))?,
+    };
     let node_identity = match (args.worker_binding, accounts.len()) {
         (Some(_), 11) => Some(&accounts[10]),
         (None, 10) => None,

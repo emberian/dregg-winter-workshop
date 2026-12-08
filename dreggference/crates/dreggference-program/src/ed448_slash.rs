@@ -12,14 +12,15 @@
 //! temporary `Ed448Job` PDA, so no single transaction exceeds the `1.4M CU` mainnet ceiling.
 //! See [`dreggference_wire::ed448_slash`] for the account layouts and the lifecycle.
 
-use dreggference_wire::receipt::{OPSLASH_DISC, SEED_OPSLASH};
+use dreggference_wire::receipt::{DeploymentDomain, OPSLASH_DISC, SEED_OPSLASH};
 use dreggference_wire::dregg_id::ed448::{
     Ed448Signature, Ed448VerifyCursor, Ed448VerifyStatus, Ed448VerifyingKey,
     ED448_VERIFY_CURSOR_LEN, SIGNATURE_LEN,
 };
 use dreggference_wire::dregg_id::node::OperatorId;
 use dreggference_wire::dregg_id::slash::{
-    begin_statement_cursor, check_equivocation_pair, FraudStatement,
+    begin_statement_cursor, begin_statement_cursor_in, check_equivocation_pair, FraudStatement,
+    StatementDeployment,
 };
 use dreggference_wire::ed448_slash::{
     computational_fraud_digest, equivocation_fraud_digest, job, job_state, pop_job_digest,
@@ -28,7 +29,7 @@ use dreggference_wire::ed448_slash::{
     MAX_COMP_FAULT_WITNESS_LEN, MAX_STEP_UNITS, MIN_CHALLENGER_SLASH_BOND, POP_CONTEXT,
     SEED_ED448_JOB, SEED_NODE_ID, SEED_SLASH_BURN_SINK, SIGNED_STATEMENT_LEN,
 };
-use dreggference_wire::pq_receipt::{fraud_stmt_digest, MldsaJobKind};
+use dreggference_wire::pq_receipt::{fraud_stmt_digest, fraud_stmt_digest_in, MldsaJobKind};
 use dreggference_wire::protocol::DreggError;
 use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
 use pinocchio_system::instructions::Transfer;
@@ -169,6 +170,7 @@ pub(crate) fn register_node_id(
             operator: op,
             digest,
             challenger_bond: 0,
+            cluster_genesis: [0u8; 32],
         },
     )?;
     begin_pop_cursor(&mut rest[2], &identity, &args.pop_sig)
@@ -196,6 +198,19 @@ fn begin_pop_cursor(
     )
     .map(|_| ())
     .map_err(|_| err(DreggError::NodeIdentityInvalid))
+}
+
+/// Split the optional `cluster_genesis` prefix of a deployment-bound fraud body. Legacy bodies
+/// start directly with `DRGSLSH1`; bound bodies start with 32 genesis bytes and then that magic.
+fn split_fraud_deployment(body: &[u8]) -> (Option<[u8; 32]>, &[u8]) {
+    if body.len() >= 32 + SIGNED_STATEMENT_LEN + 8 && body[32..40] == FraudStatement::MAGIC {
+        let genesis: [u8; 32] = body[..32].try_into().expect("32-byte prefix");
+        let tag = &body[32 + SIGNED_STATEMENT_LEN..32 + SIGNED_STATEMENT_LEN + 8];
+        if genesis != [0u8; 32] && (tag == &FraudStatement::MAGIC || tag == &COMP_FAULT_MAGIC) {
+            return (Some(genesis), &body[32..]);
+        }
+    }
+    (None, body)
 }
 
 /// `OPEN_ED448_FRAUD_SLASH` (`23`): opens either an equivocation proof (`purpose::EQUIVOCATION`,
@@ -230,6 +245,7 @@ pub(crate) fn open_fraud(
     if !accounts[0].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
+    let (cluster_genesis, body) = split_fraud_deployment(body);
     let (job_purpose, digest) = {
         let bond = load_bond(&accounts[1], program)?;
         let identity = load_node_id(&accounts[2], program)?;
@@ -299,6 +315,7 @@ pub(crate) fn open_fraud(
             operator: bond.operator,
             digest,
             challenger_bond: MIN_CHALLENGER_SLASH_BOND,
+            cluster_genesis: cluster_genesis.unwrap_or([0u8; 32]),
         },
     )?;
     Transfer {
@@ -307,8 +324,8 @@ pub(crate) fn open_fraud(
         lamports: MIN_CHALLENGER_SLASH_BOND,
     }
     .invoke()?;
-    begin_fraud_cursor(&mut rest[2], &identity, job_purpose, body)?;
-    consume_statement_pq_jobs(program, accounts, job_purpose, body, &bond.operator)
+    begin_fraud_cursor(program, &mut rest[2], &identity, job_purpose, cluster_genesis, body)?;
+    consume_statement_pq_jobs(program, accounts, job_purpose, cluster_genesis, body, &bond.operator)
 }
 
 /// Operator-signed statements a fraud proof of `job_purpose` carries.
@@ -330,6 +347,7 @@ fn consume_statement_pq_jobs(
     program: &Address,
     accounts: &mut [AccountView],
     job_purpose: u8,
+    cluster_genesis: Option<[u8; 32]>,
     body: &[u8],
     operator: &[u8; 32],
 ) -> ProgramResult {
@@ -340,13 +358,21 @@ fn consume_statement_pq_jobs(
         let stmt: &[u8; FraudStatement::WIRE_LEN] = body[at..at + w]
             .try_into()
             .map_err(|_| err(DreggError::Ed448FraudInvalid))?;
+        let digest = match cluster_genesis {
+            Some(genesis) => fraud_stmt_digest_in(
+                sha256,
+                &DeploymentDomain::new(*program.as_array(), genesis),
+                stmt,
+            ),
+            None => fraud_stmt_digest(sha256, stmt),
+        };
         crate::pq_receipt::consume_accepted(
             program,
             &mut rest[5 + i],
             &mut challenger[0],
             operator,
             MldsaJobKind::FraudStatement,
-            &fraud_stmt_digest(sha256, stmt),
+            &digest,
         )?;
     }
     Ok(())
@@ -421,9 +447,11 @@ fn classify_fraud_body(
 
 #[inline(never)]
 fn begin_fraud_cursor(
+    program: &Address,
     job_acc: &mut AccountView,
     identity: &OperatorNodeIdentity,
     job_purpose: u8,
+    cluster_genesis: Option<[u8; 32]>,
     body: &[u8],
 ) -> ProgramResult {
     let bad = || err(DreggError::Ed448FraudInvalid);
@@ -441,12 +469,21 @@ fn begin_fraud_cursor(
     } else {
         data[job::STMT_B..job::CURSOR].fill(0);
     }
-    begin_statement_cursor(
-        cursor_buf(&mut data)?,
-        &Ed448VerifyingKey(identity.ed448_pk),
-        &stmt_a,
-        &Ed448Signature(sig_a),
-    )
+    match cluster_genesis {
+        Some(genesis) => begin_statement_cursor_in(
+            cursor_buf(&mut data)?,
+            &Ed448VerifyingKey(identity.ed448_pk),
+            &StatementDeployment::new(*program.as_array(), genesis),
+            &stmt_a,
+            &Ed448Signature(sig_a),
+        ),
+        None => begin_statement_cursor(
+            cursor_buf(&mut data)?,
+            &Ed448VerifyingKey(identity.ed448_pk),
+            &stmt_a,
+            &Ed448Signature(sig_a),
+        ),
+    }
     .map(|_| ())
     .map_err(|_| bad())
 }
@@ -473,11 +510,16 @@ pub(crate) fn step(program: &Address, accounts: &mut [AccountView], body: &[u8])
     if header.state != job_state::RUNNING {
         return Err(err(DreggError::Ed448JobInvalid));
     }
-    step_job(&mut accounts[1], &header, budget as u32)
+    step_job(program, &mut accounts[1], &header, budget as u32)
 }
 
 #[inline(never)]
-fn step_job(job_acc: &mut AccountView, header: &Ed448Job, budget: u32) -> ProgramResult {
+fn step_job(
+    program: &Address,
+    job_acc: &mut AccountView,
+    header: &Ed448Job,
+    budget: u32,
+) -> ProgramResult {
     let mut data = writable_data(job_acc)?;
     let (status, pk) = {
         let mut cur =
@@ -490,7 +532,7 @@ fn step_job(job_acc: &mut AccountView, header: &Ed448Job, budget: u32) -> Progra
         Ed448VerifyStatus::Accepted => {
             if header.purpose == purpose::EQUIVOCATION && header.sig_index == 0 {
                 data[job::SIG_INDEX] = 1;
-                begin_second(&mut data, &pk)?;
+                begin_second(program, &mut data, &header.cluster_genesis, &pk)?;
             } else {
                 data[job::STATE] = job_state::ACCEPTED;
             }
@@ -501,14 +543,30 @@ fn step_job(job_acc: &mut AccountView, header: &Ed448Job, budget: u32) -> Progra
 
 /// First equivocation signature accepted: start the cursor for the second one.
 #[inline(never)]
-fn begin_second(data: &mut [u8], pk: &Ed448VerifyingKey) -> ProgramResult {
+fn begin_second(
+    program: &Address,
+    data: &mut [u8],
+    cluster_genesis: &[u8; 32],
+    pk: &Ed448VerifyingKey,
+) -> ProgramResult {
     let mut stmt_bytes = [0u8; FraudStatement::WIRE_LEN];
     stmt_bytes.copy_from_slice(&data[job::STMT_B..job::SIG_B]);
     let mut sig = [0u8; SIGNATURE_LEN];
     sig.copy_from_slice(&data[job::SIG_B..job::CURSOR]);
     let stmt_b =
         FraudStatement::from_bytes(&stmt_bytes).map_err(|_| err(DreggError::Ed448JobInvalid))?;
-    if begin_statement_cursor(cursor_buf(data)?, pk, &stmt_b, &Ed448Signature(sig)).is_err() {
+    let begun = if cluster_genesis == &[0u8; 32] {
+        begin_statement_cursor(cursor_buf(data)?, pk, &stmt_b, &Ed448Signature(sig))
+    } else {
+        begin_statement_cursor_in(
+            cursor_buf(data)?,
+            pk,
+            &StatementDeployment::new(*program.as_array(), *cluster_genesis),
+            &stmt_b,
+            &Ed448Signature(sig),
+        )
+    };
+    if begun.is_err() {
         data[job::STATE] = job_state::REJECTED;
     }
     Ok(())
