@@ -57,6 +57,7 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::descriptor::{RelayRole, SignedRelayDescriptor};
 use crate::stamps::{
     BLIND_STAMP_HEADER_BYTES, EpochPass, MAX_EPOCH_PASS_WIRE_BYTES, RelayStampVerifier,
     STAMP_CONTEXT_BYTES, StampError,
@@ -1625,6 +1626,43 @@ impl ClientCircuit {
             derive_relay_pay_session(&self.keys_fwd[1]),
             derive_relay_pay_session(&self.keys_fwd[2]),
         ]
+    }
+
+    /// Construct setup only after every `DRGRDSC1` descriptor has passed role, freshness, strict
+    /// Ed448, and ML-DSA-44 verification. The verification loop finishes before the first KEM
+    /// encapsulation, so an unauthenticated key is never used even transiently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_pq_setup_verified(
+        relay_ids: [u32; HOPS],
+        relay_descriptors: &[SignedRelayDescriptor; HOPS],
+        now_unix_s: u64,
+        worker_id: u32,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+        epoch_passes: Option<&[EpochPass; HOPS]>,
+    ) -> Result<PendingPqSetup, HornetError> {
+        for signed in relay_descriptors {
+            signed
+                .verify_at(now_unix_s, RelayRole::Hornet)
+                .map_err(|_| HornetError::InvalidRelayDescriptor)?;
+        }
+        let relay_pks: [RelayOnionPublicKey; HOPS] = std::array::from_fn(|i| {
+            let public = &relay_descriptors[i].descriptor.kem_public;
+            RelayOnionPublicKey {
+                mlkem768_ek: public.mlkem768_ek,
+                decaf448_pk: public.decaf448_pk,
+            }
+        });
+        Self::build_pq_setup(
+            relay_ids,
+            &relay_pks,
+            worker_id,
+            cohort_id,
+            t_start,
+            t_end,
+            epoch_passes,
+        )
     }
 
     /// Construct a 1-RTT post-quantum hybrid `ML-KEM-768 + Decaf448` setup request for 3 relays,

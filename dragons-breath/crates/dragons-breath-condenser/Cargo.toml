@@ -32,6 +32,7 @@ blake3 = { workspace = true }
 dark-3pc-core = { workspace = true }
 dark-pouw = { workspace = true }
 dregg-onion = { workspace = true }
+dregg-tab = { workspace = true, features = ["alloc"] }
 getrandom = "0.2"
 rayon = { workspace = true }
 dregg-id = { path = "../../../identity/crates/dregg-id" }

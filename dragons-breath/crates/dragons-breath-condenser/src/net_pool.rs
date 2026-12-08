@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dragons_breath_core::column_fountain::{
-    query_context, strip_digest, ColumnFountain, SignedFreivaldsCommitment, SignedResponse,
-    MAX_DROPLET_FREIVALDS_STRIP_LEN,
+    query_context, strip_digest, ColumnFountain, FraudStatementPqKey, PqAttestation,
+    SignedFreivaldsCommitment, SignedResponse, MAX_DROPLET_FREIVALDS_STRIP_LEN,
 };
 use dragons_breath_core::field::{fadd, Mat, Xof};
 use dragons_breath_core::grid::{FleetProvider, StripDevice};
@@ -229,6 +229,8 @@ fn encode_answer(a: &SignedResponse) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(&a.signature);
+    out.extend_from_slice(&a.pq.pk);
+    out.extend_from_slice(&a.pq.signature);
     out.extend_from_slice(a.signer_pk.as_bytes());
     out.extend_from_slice(&a.epoch.to_le_bytes());
     out.extend_from_slice(&a.session_id);
@@ -241,6 +243,8 @@ fn encode_answer(a: &SignedResponse) -> Vec<u8> {
             out.extend_from_slice(&fc.session_id);
             out.extend_from_slice(&fc.spark_hint_eval.to_le_bytes());
             out.extend_from_slice(&fc.signature);
+            out.extend_from_slice(&fc.pq.pk);
+            out.extend_from_slice(&fc.pq.signature);
         }
     }
     out
@@ -261,6 +265,8 @@ fn decode_answer(payload: &[u8]) -> io::Result<SignedResponse> {
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .collect();
     let signature = r.arr::<SIGNATURE_LEN>()?;
+    let pq = PqAttestation::read(r.take(PqAttestation::LEN)?)
+        .ok_or_else(|| bad("truncated response ML-DSA-44 attestation"))?;
     let pk_raw = r.arr::<PUBLIC_KEY_LEN>()?;
     let signer_pk = Ed448VerifyingKey::from_bytes(pk_raw)
         .map_err(|_| bad("invalid Ed448 signer public key in answer"))?;
@@ -274,10 +280,13 @@ fn decode_answer(payload: &[u8]) -> io::Result<SignedResponse> {
             let f_sid = r.arr::<32>()?;
             let spark_hint_eval = r.u32()?;
             let f_sig = r.arr::<SIGNATURE_LEN>()?;
+            let f_pq = PqAttestation::read(r.take(PqAttestation::LEN)?)
+                .ok_or_else(|| bad("truncated Freivalds ML-DSA-44 attestation"))?;
             Some(SignedFreivaldsCommitment {
                 session_id: f_sid,
                 spark_hint_eval,
                 signature: f_sig,
+                pq: f_pq,
             })
         }
         _ => return Err(bad("invalid freivalds commitment tag in answer")),
@@ -290,6 +299,7 @@ fn decode_answer(payload: &[u8]) -> io::Result<SignedResponse> {
         cols,
         values,
         signature,
+        pq,
         signer_pk,
         epoch,
         session_id,
@@ -308,6 +318,7 @@ fn decode_answer(payload: &[u8]) -> io::Result<SignedResponse> {
 pub struct WorkerConfig {
     pub task: u32,
     pub key: Ed448SigningKey,
+    pq_key: FraudStatementPqKey,
     pub descriptor: NodeDescriptor,
     /// Probability of staying silent on a query.
     pub drop_prob: f64,
@@ -324,6 +335,7 @@ impl Clone for WorkerConfig {
         Self {
             task: self.task,
             key: Ed448SigningKey::from_seed(*self.key.as_seed()),
+            pq_key: FraudStatementPqKey::from_ed448(&self.key),
             descriptor: self.descriptor,
             drop_prob: self.drop_prob,
             corrupt_prob: self.corrupt_prob,
@@ -370,9 +382,11 @@ impl WorkerConfig {
     /// Construct an honest worker config with a freshly signed default `ROLE_DROPLET_STRIP` descriptor.
     pub fn new(task: u32, key: Ed448SigningKey) -> Self {
         let descriptor = Self::default_descriptor(task, &key);
+        let pq_key = FraudStatementPqKey::from_ed448(&key);
         Self {
             task,
             key,
+            pq_key,
             descriptor,
             drop_prob: 0.0,
             corrupt_prob: 0.0,
@@ -388,9 +402,11 @@ impl WorkerConfig {
         key: Ed448SigningKey,
         descriptor: NodeDescriptor,
     ) -> Self {
+        let pq_key = FraudStatementPqKey::from_ed448(&key);
         Self {
             task,
             key,
+            pq_key,
             descriptor,
             drop_prob: 0.0,
             corrupt_prob: 0.0,
@@ -528,6 +544,7 @@ fn serve_conn(
                         cfg.descriptor.epoch,
                         cfg.descriptor.pq_root,
                         None,
+                        &cfg.pq_key,
                         &cfg.key,
                     );
                     honest.map(|h| fadd(h.spark_hint_eval, rng.m31_nonzero()))
@@ -543,6 +560,7 @@ fn serve_conn(
                     worker_nonce,
                     cfg.descriptor.pq_root,
                     freivalds_override,
+                    &cfg.pq_key,
                     &cfg.key,
                 );
                 chan.send_frame(ANSWER, &encode_answer(&signed))
@@ -1598,6 +1616,7 @@ impl OnionWorkerPool {
                             wcfg.descriptor.epoch,
                             wcfg.descriptor.pq_root,
                             None,
+                            &wcfg.pq_key,
                             &wcfg.key,
                         );
                         honest.map(|h| fadd(h.spark_hint_eval, delta_seed))
@@ -1613,6 +1632,7 @@ impl OnionWorkerPool {
                         worker_nonce,
                         wcfg.descriptor.pq_root,
                         freivalds_override,
+                        &wcfg.pq_key,
                         &wcfg.key,
                     );
                     let mut body = Vec::with_capacity(1 + signed.bytes());
@@ -2422,8 +2442,14 @@ mod tests {
         assert_eq!(env.stmt_a.kind, FraudKind::CorruptDropletStrip);
         assert_eq!(env.stmt_a.accused_operator, descs[&2].operator_id);
         env.verify().expect("on-chain DRGSLSH1 FraudProofEnvelope from live worker must verify");
-        verify_accused_signed_statement(&env.accused_pk, &env.pq_root, &env.stmt_a, &env.sig_a)
-            .unwrap();
+        verify_accused_signed_statement(
+            &env.accused_pk,
+            &env.pq_root,
+            &env.stmt_a,
+            &env.sig_a,
+            &cert.accused_response().unwrap().pq,
+        )
+        .unwrap();
 
         // 4. Worker missing ROLE_DROPLET_STRIP MUST be rejected by `connect_directory`.
         let l_wrong = TcpListener::bind("127.0.0.1:0").unwrap();
