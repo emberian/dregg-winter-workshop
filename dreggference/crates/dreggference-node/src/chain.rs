@@ -109,6 +109,22 @@ pub trait ChainClient {
         program_id: &Address,
         discriminator: &[u8; 8],
     ) -> Result<Vec<ProgramAccount>, ChainError>;
+    /// Accounts of `program_id` starting with `discriminator` whose data also equals `bytes` at
+    /// `offset` for every `(offset, bytes)` in `memcmp`. A JSON-RPC client filters on the server.
+    fn get_program_accounts_memcmp(
+        &self,
+        program_id: &Address,
+        discriminator: &[u8; 8],
+        memcmp: &[(usize, &[u8])],
+    ) -> Result<Vec<ProgramAccount>, ChainError> {
+        let mut all = self.get_program_accounts(program_id, discriminator)?;
+        all.retain(|a| {
+            memcmp
+                .iter()
+                .all(|(o, b)| a.data.get(*o..o.saturating_add(b.len())) == Some(*b))
+        });
+        Ok(all)
+    }
     fn send_and_confirm(
         &mut self,
         ixs: &[Instruction],
@@ -616,7 +632,25 @@ impl ChainClient for RpcChainClient {
         program_id: &Address,
         discriminator: &[u8; 8],
     ) -> Result<Vec<ProgramAccount>, ChainError> {
-        let disc_b58 = bs58::encode(discriminator).into_string();
+        self.get_program_accounts_memcmp(program_id, discriminator, &[])
+    }
+
+    fn get_program_accounts_memcmp(
+        &self,
+        program_id: &Address,
+        discriminator: &[u8; 8],
+        memcmp: &[(usize, &[u8])],
+    ) -> Result<Vec<ProgramAccount>, ChainError> {
+        let mut filters = vec![json!({"memcmp": {
+            "offset": 0,
+            "bytes": bs58::encode(discriminator).into_string(),
+        }})];
+        for (offset, bytes) in memcmp {
+            filters.push(json!({"memcmp": {
+                "offset": offset,
+                "bytes": bs58::encode(bytes).into_string(),
+            }}));
+        }
         let res = self.rpc_call(
             "getProgramAccounts",
             json!([
@@ -624,7 +658,7 @@ impl ChainClient for RpcChainClient {
                 {
                     "encoding": "base64",
                     "commitment": "confirmed",
-                    "filters": [{"memcmp": {"offset": 0, "bytes": disc_b58}}]
+                    "filters": filters,
                 }
             ]),
         )?;

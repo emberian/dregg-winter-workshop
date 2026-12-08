@@ -44,7 +44,9 @@ use dreggference_wire::tab_voucher::{
     TabVoucherError,
 };
 use ed25519_dalek::VerifyingKey;
-use panzk_passkey::delegation::{delegation_challenge, PoolDelegationBundle, DEFAULT_STATEMENT_BASE};
+use panzk_passkey::delegation::{
+    delegation_challenge_in, DelegationDeployment, PoolDelegationBundle, DEFAULT_STATEMENT_BASE,
+};
 use panzk_passkey::glue_gen::MAX_CDJ_LEN as MAX_ZK_CDJ_LEN;
 use panzk_passkey::zk_passkey::PasskeyProfile;
 use qsag_core::baggy::{baggy_verify, BaggyKeyBinding, BaggyParams, BaggyPublicKey, BaggySig};
@@ -163,6 +165,10 @@ struct PqTabSessionFile {
     accepted_fee: u64,
     next_seq: u64,
     lease: u32,
+    /// Every client `QAUTH` sequence number below this may already have been signed on this
+    /// escrow's channel; a resumed session continues from here (absent in older files: `0`).
+    #[serde(default)]
+    qauth_seq_reserved: u64,
 }
 
 impl Drop for PqTabSessionFile {
@@ -174,6 +180,8 @@ impl Drop for PqTabSessionFile {
 // Version 1 folded an unused lease into `released_ticks`, so its exact crash position is
 // ambiguous. Refuse it rather than silently re-releasing ticks the worker may never have earned.
 pub const MAX_TAB_SYNC_LEASE_TICKS: u32 = 16;
+/// `QAUTH` sequence numbers one session-file write reserves ahead ([`PqTabPayer::reserve_qauth_seqs`]).
+pub const QAUTH_SEQ_RESERVE_BLOCK: u64 = 256;
 const PQ_TAB_SESSION_VERSION: u32 = 2;
 
 /// Write `bytes` to `path` with mode `0600` through a sibling temp file, `fsync`, and `rename`,
@@ -230,6 +238,10 @@ pub struct PqTabPayer {
     durable: Option<(u32, u64, u64)>,
     /// Additional ticks the durable write allowed to be released without another write.
     durable_lease: u32,
+    /// Next client `QAUTH` sequence number on this escrow's channel.
+    qauth_next: u64,
+    /// Durable bound: the session file records that every `QAUTH` seq below it may be spent.
+    qauth_reserved: u64,
 }
 
 impl Drop for PqTabPayer {
@@ -295,6 +307,8 @@ impl PqTabPayer {
             next_seq: 1,
             session_path: None,
             release_lease: 0,
+            qauth_next: 1,
+            qauth_reserved: 1,
             durable: None,
             durable_lease: 0,
         })
@@ -353,6 +367,8 @@ impl PqTabPayer {
             next_seq: 1,
             session_path: None,
             release_lease: 0,
+            qauth_next: 1,
+            qauth_reserved: 1,
             durable: None,
             durable_lease: 0,
         })
@@ -509,6 +525,8 @@ impl PqTabPayer {
         }
         session.accepted_fee = file.accepted_fee;
         session.next_seq = file.next_seq;
+        session.qauth_next = file.qauth_seq_reserved.max(1);
+        session.qauth_reserved = session.qauth_next;
         session.durable = Some((file.released_ticks, file.accepted_fee, file.next_seq));
         session.durable_lease = file.lease;
         session.release_lease = file.lease;
@@ -540,6 +558,7 @@ impl PqTabPayer {
             accepted_fee,
             next_seq,
             lease,
+            qauth_seq_reserved: self.qauth_reserved,
         };
         let err = |reason: String| PqTabSessionError::SessionFile {
             path: path.to_path_buf(),
@@ -589,6 +608,35 @@ impl PqTabPayer {
     /// Sequence number the next query carries.
     pub fn next_seq(&self) -> u64 {
         self.next_seq
+    }
+
+    /// The next client `QAUTH` sequence number on this escrow's channel.
+    pub fn qauth_next_seq(&self) -> u64 {
+        self.qauth_next
+    }
+
+    /// Take `n` consecutive `QAUTH` sequence numbers and return the first. They stay monotonic
+    /// across reconnects and restarts: before handing out a number the session file has not
+    /// covered, it records a bound [`QAUTH_SEQ_RESERVE_BLOCK`] further, and a resumed session
+    /// continues above every number that bound allowed (skipping unused ones).
+    pub fn reserve_qauth_seqs(&mut self, n: u64) -> Result<u64, PqTabSessionError> {
+        let first = self.qauth_next;
+        let end = first
+            .checked_add(n)
+            .ok_or(PqTabSessionError::Stream(TabVoucherError::StaleOrReplayTick))?;
+        if end > self.qauth_reserved {
+            let prev = self.qauth_reserved;
+            self.qauth_reserved = end.saturating_add(QAUTH_SEQ_RESERVE_BLOCK);
+            if let Some(path) = &self.session_path {
+                let (t, f, s) = self.durable.unwrap_or((self.stream.ticks_emitted(), self.accepted_fee, self.next_seq));
+                if let Err(e) = self.write_session(path, t, f, s, self.durable_lease) {
+                    self.qauth_reserved = prev;
+                    return Err(e);
+                }
+            }
+        }
+        self.qauth_next = end;
+        Ok(first)
     }
 
     /// Atomic units of the deposit not yet owed to the worker.
@@ -1192,6 +1240,7 @@ pub struct AnonPoolMerkleProof {
 /// `PoolVaultState` conservation tracking, and `PoolNullifierRecord` double-spend protection.
 pub struct AnonPoolLedger {
     program_id: Address,
+    cluster_genesis: [u8; 32],
     worker: Address,
     model_id: u64,
     payer: Address,
@@ -1211,6 +1260,7 @@ pub struct PendingPoolOpen {
     bundle: PoolDelegationBundle,
     depth: usize,
     pool_id: [u8; 32],
+    deployment: DelegationDeployment,
     pub prepared: PreparedAnonPoolOpen,
 }
 
@@ -1218,15 +1268,20 @@ impl PendingPoolOpen {
     /// Run the CPU-intensive `panzk-passkey` zero-knowledge verification with NO ledger lock held.
     pub fn verify_zk_proof(self) -> Result<PreparedAnonPoolOpen, AnonPoolOpenError> {
         self.bundle
-            .verify(self.depth, &self.pool_id)
+            .verify_in(self.depth, &self.pool_id, &self.deployment)
             .map_err(|e| AnonPoolOpenError::ZkProofRejected(format!("{e:?}")))?;
         Ok(self.prepared)
     }
 }
 
 impl AnonPoolLedger {
+    fn deployment(&self) -> DelegationDeployment {
+        DelegationDeployment::new(self.program_id.to_bytes(), self.cluster_genesis)
+    }
+
     pub fn new(
         program_id: Address,
+        cluster_genesis: [u8; 32],
         worker: Address,
         model_id: u64,
         payer: Address,
@@ -1249,6 +1304,7 @@ impl AnonPoolLedger {
         let rp_id_hash = sha256(&[&policy.rp_id]);
         Ok(Self {
             program_id,
+            cluster_genesis,
             worker,
             model_id,
             payer,
@@ -1473,6 +1529,7 @@ impl AnonPoolLedger {
             bundle,
             depth: usize::from(self.state.depth()),
             pool_id,
+            deployment: self.deployment(),
             prepared,
         })
     }
@@ -1503,7 +1560,7 @@ impl AnonPoolLedger {
             return Err(AnonPoolOpenError::InsufficientVaultFunds);
         }
         bundle
-            .verify(usize::from(self.state.depth()), &pool_id)
+            .verify_in(usize::from(self.state.depth()), &pool_id, &self.deployment())
             .map_err(|e| AnonPoolOpenError::ZkProofRejected(format!("{e:?}")))?;
         Ok(self.prepared_open(&v, current_slot))
     }
@@ -1687,7 +1744,12 @@ impl AnonPoolLedger {
         if presented_pq_id != bundle.pool.pq_key_id {
             return Err(AnonPoolOpenError::PqLegBadSignature);
         }
-        let action_digest = delegation_challenge(&bundle.pk_chan, bundle.epoch, &bundle.scope);
+        let action_digest = delegation_challenge_in(
+            &self.deployment(),
+            &bundle.pk_chan,
+            bundle.epoch,
+            &bundle.scope,
+        );
         let pq_msg = anon_pool_pq_leg_message(
             &pool_id,
             &bundle.pool.pq_key_id,
@@ -2138,6 +2200,33 @@ mod tests {
         drop(s);
         assert_eq!(on_disk(&path), (11, 11 * unit, 12));
         assert_eq!(PqTabPayer::resume(&path).unwrap().released_ticks(), 11);
+    }
+
+    /// Fable #9 (client): `QAUTH` seqs on one escrow's channel never repeat across reconnects or
+    /// restarts, and a session-file write covers a whole block of them.
+    #[test]
+    fn pq_tab_qauth_seq_is_monotonic_across_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tab.session");
+        let worker = Address::new_from_array([5; 32]);
+        let mut s = PqTabPayer::new(Address::new_from_array([3; 32]), &Address::new_from_array([4; 32]), worker, terms(), None, [8; 32])
+            .unwrap()
+            .persist_to(&path)
+            .unwrap();
+        assert_eq!(s.reserve_qauth_seqs(1).unwrap(), 1);
+        assert_eq!(s.reserve_qauth_seqs(3).unwrap(), 2);
+        assert_eq!(s.qauth_next_seq(), 5);
+        let on_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["qauth_seq_reserved"], 2 + QAUTH_SEQ_RESERVE_BLOCK);
+        drop(s);
+
+        // A restart (or a crash after any number of in-block seqs) resumes above the whole block.
+        let mut resumed = PqTabPayer::resume(&path).unwrap();
+        let next = resumed.reserve_qauth_seqs(1).unwrap();
+        assert_eq!(next, 2 + QAUTH_SEQ_RESERVE_BLOCK);
+        assert!(next > 4, "no seq signed before the restart is reused");
+        drop(resumed);
+        assert!(PqTabPayer::resume(&path).unwrap().reserve_qauth_seqs(1).unwrap() > next);
     }
 
     #[test]

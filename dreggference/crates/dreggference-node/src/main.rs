@@ -21,9 +21,12 @@ use dreggference_node::binwire::{QueryBinReq, SessionSigner};
 use dreggference_node::cli_total;
 use dreggference_node::chain::{derive_ata, load_keypair_file, ChainClient, RpcChainClient};
 use dreggference_node::channel::{PqTabPayer, PqTabSessionError, PqTabTerms, StreamAnswer};
+use dreggference_node::court_watcher::{
+    defend_case, list_worker_cases, CourtWatcherConfig, DEFAULT_COURT_POLL,
+};
 use dreggference_node::http_node::{
-    submit_tab_claim, HttpWorkerClient, TabClaimRequest, WorkerEd448PersistentConfig, WorkerHttpServer,
-    WorkerServerConfig, DEFAULT_DEFENSE_CACHE_CAPACITY, STREAM_CRS,
+    submit_tab_claim, HttpWorkerClient, TabClaimRequest, TabSweepPolicy, WorkerEd448PersistentConfig,
+    WorkerHttpServer, WorkerServerConfig, DEFAULT_DEFENSE_CACHE_CAPACITY, STREAM_CRS,
 };
 use dreggference_node::dsketch::{
     bonsai_dsketch_spec_from_gguf, build_direct_dsketch_from_ptq1, build_dsketch_from_gguf,
@@ -49,7 +52,7 @@ use dreggference_sdk::pay_channel::{
 use dreggference_sdk::pq_tab::{ix_finalize_tab_expiry, ix_initiate_tab_expiry, tab_token, TabToken};
 use dreggference_sdk::{
     dregg_mint_address, ix_bond_operator, ix_compute_unit_limit, ix_init_config, ix_register_model,
-    token_2022_program_address,
+    ix_request_unbond, ix_withdraw_unbond, token_2022_program_address,
 };
 use dreggference_wire::ed448_slash::{job_state, Ed448Job, OperatorNodeIdentity, NODE_ID_DISC};
 use dreggference_wire::pay_channel::{
@@ -61,8 +64,10 @@ use dreggference_wire::tab_voucher::merkle::{keccak256_block104, MERKLE_TICK_MAX
 use dreggference_wire::tab_voucher::{TabTickVoucher, TAB_VOUCHER_WIRE_BYTES};
 use dreggference_wire::protocol::{
     disc, InitConfigArgs, ModelRecord, OperatorBond, ProtocolConfig, RegisterModelArgs,
-    DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, NATIVE_SOL_MINT,
+    DEFAULT_DISPUTE_OPEN_SLOTS, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, MIN_DISPUTE_WINDOW_SLOTS,
+    NATIVE_SOL_MINT,
 };
+use dreggference_wire::tab_escrow::MAX_CLAIM_STEP_TICKS;
 use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
@@ -88,9 +93,13 @@ ON-CHAIN ADMIN, PREFLIGHT, USERVAULT/PAYCHANNEL & DRGTAB01 ESCROWS:
                           [--operator PUBKEY | --keypair KP] [--ed448-key FILE] [--mldsa44-pk-hash HEX64])
   operator-keys          Derive deterministic single-seed Ed25519 + Ed448 + X448 + ML-DSA-44 operator keys
                          (--keypair KP_OR_SEED [--write-ed448-key FILE])
-  init-config            Initialize the ProtocolConfig PDA (DRGCONF5, 174 B)
+  init-config            Initialize the ProtocolConfig PDA (DRGCONF5, 174 B); --challenge-window-slots
+                         defaults to 14,400 and is refused below 1,500 without --unsafe-dev-short-window
   register-model         Register a PTQ1_0 model (Dispute58 widths: K any multiple of 128 up to 32,640)
   bond                   Bond Token-2022 $DREGG stake into an OperatorBondVault PDA (DRGOPBD4)
+  unbond                 Start the unbond cooldown for N atoms of bonded stake (--keypair KP --amount N)
+  withdraw-unbond        Withdraw the unbonding stake once its cooldown and any dispute lock have passed
+                         (--keypair KP [--dregg-mint MINT] [--operator-ata ATA])
   register-node-id       Register the bonded operator's Ed448 + ML-DSA-44 identity on chain (DRGNDID1) and
                          prove possession of it (--keypair KP [--ed448-key FILE --x448-pk HEX --ed448-pq-root HEX];
                          omitting --ed448-key derives Ed448 + X448 + pq_root + ML-DSA-44 deterministically from --keypair)
@@ -133,7 +142,14 @@ NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
   serve                  Run GPU worker (--listen HOST:PORT --weights FILE [--matrix K:N:FILE ...] --keypair KP
                          [--derive-operator-keys --ed448-journal FILE | --ed448-key FILE --ed448-journal FILE]
                          [--ed448-epoch N] [--ed448-pq-root HEX] [--ed448-cache-capacity N]
-                         [--defense-cache-capacity N >= 4096])
+                         [--defense-cache-capacity N >= 4096] [--court-id ID] [--court-poll-secs N]
+                         [--min-unit-price ATOMS] [--min-claim-payout ATOMS] [--claim-sweep-secs N]
+                         [--claim-expiry-margin-slots N] [--admin-token-file FILE])
+                         Answers every Dispute58 case against --keypair from its retained defenses
+                         (court from --court-id or the on-chain ProtocolConfig) and claims its escrows.
+  defend                 Answer Dispute58 cases against --keypair without serving: same key, weight and
+                         --ed448-journal flags as serve (defenses replay from the journal); [--once]
+                         defends the live cases and exits
   query                  Stream verified confidential queries, paying each verified answer in DTIK0001
                          PayWord ticks (--worker URL --tab-session FILE --keypair PAYER [--claim] ...)
                          Tiers: --client-tier laptop (mmap --weights) | mobile (--dsketch|--dsketch-cache + EdgeSovereignHead/SpecBatcher T=8)
@@ -282,7 +298,8 @@ fn run() -> Result<(), String> {
     )?;
 
     match sub.as_str() {
-        "serve" => return cmd_serve(rpc_url, program_id, &mut p),
+        "serve" => return cmd_serve(rpc_url, program_id, &mut p, ServeMode::Serve),
+        "defend" => return cmd_serve(rpc_url, program_id, &mut p, ServeMode::Defend),
         "query" => return cmd_query(rpc_url, program_id, &mut p),
         _ => {}
     }
@@ -294,6 +311,8 @@ fn run() -> Result<(), String> {
         "init-config" => cmd_init_config(&mut rpc, program_id, &mut p),
         "register-model" => cmd_register_model(&mut rpc, program_id, &mut p),
         "bond" => cmd_bond(&mut rpc, program_id, &mut p),
+        "unbond" => cmd_unbond(&mut rpc, program_id, &mut p),
+        "withdraw-unbond" => cmd_withdraw_unbond(&mut rpc, program_id, &mut p),
         "register-node-id" => cmd_register_node_id(&mut rpc, program_id, &mut p),
         "open-vault" => cmd_open_vault(&mut rpc, program_id, &mut p),
         "open-channel" => cmd_open_channel(&mut rpc, program_id, &mut p),
@@ -559,7 +578,8 @@ fn cmd_init_config(
     let mut treasury: Option<Address> = None;
     let mut court: Option<Address> = None;
     let mut unbond_slots: Option<u64> = None;
-    let mut challenge_window_slots: u64 = 10;
+    let mut challenge_window_slots: u64 = DEFAULT_DISPUTE_OPEN_SLOTS;
+    let mut unsafe_short_window = false;
     let mut max_bond_cap: u64 = 100_000_000_000;
     let mut min_operator_bond: u64 = 1_000_000_000;
     let mut dregg_decimals: u8 = 6;
@@ -584,6 +604,7 @@ fn cmd_init_config(
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
+            "--unsafe-dev-short-window" => unsafe_short_window = true,
             "--max-bond-cap" => {
                 max_bond_cap = p.take_val("--max-bond-cap")?.parse().map_err(|e| format!("{e}"))?
             }
@@ -600,6 +621,11 @@ fn cmd_init_config(
         }
     }
 
+    if challenge_window_slots < MIN_DISPUTE_WINDOW_SLOTS && !unsafe_short_window {
+        return Err(format!(
+            "--challenge-window-slots {challenge_window_slots} is below {MIN_DISPUTE_WINDOW_SLOTS}: a bond-direct dispute needs seven sequential transactions, so no receipt could be challenged in time (pass --unsafe-dev-short-window for a disposable localnet)"
+        ));
+    }
     let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
         .map_err(|e| e.to_string())?;
     let treasury_addr = treasury.unwrap_or_else(|| kp.pubkey());
@@ -629,7 +655,10 @@ fn cmd_init_config(
         },
     );
     let tx = rpc.send_and_confirm(&[ix], &kp, &[&kp]).map_err(|e| e.to_string())?;
-    println!("init-config OK | sig={} slot={} cu={}", tx.signature, tx.slot, tx.compute_units);
+    println!(
+        "init-config OK | challenge_window_slots={challenge_window_slots} unbond_slots={unbond_slots} sig={} slot={} cu={}",
+        tx.signature, tx.slot, tx.compute_units
+    );
     Ok(())
 }
 
@@ -742,6 +771,101 @@ fn cmd_bond(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) ->
         tx.signature,
         tx.slot,
         tx.compute_units
+    );
+    Ok(())
+}
+
+fn cmd_unbond(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
+    let mut keypair_path: Option<PathBuf> = None;
+    let mut amount: Option<u64> = None;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--amount" => amount = Some(p.take_val("--amount")?.parse().map_err(|e| format!("{e}"))?),
+            other => return Err(format!("unknown flag for unbond: {other}")),
+        }
+    }
+    let amount = amount.ok_or("missing --amount")?;
+    let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let bond = rpc
+        .fetch_operator_bond(&program_id, &kp.pubkey())
+        .map_err(|e| e.to_string())?;
+    if bond.unbonding_amount != 0 {
+        return Err(format!(
+            "an unbond of {} is already pending (ready at slot {}): run withdraw-unbond first",
+            bond.unbonding_amount, bond.unbond_ready_slot
+        ));
+    }
+    if amount == 0 || amount > bond.bonded_amount {
+        return Err(format!("--amount {amount} must be in 1..={}", bond.bonded_amount));
+    }
+    let ix = ix_request_unbond(&program_id, &kp.pubkey(), amount);
+    let tx = rpc.send_and_confirm(&[ix], &kp, &[&kp]).map_err(|e| e.to_string())?;
+    let after = rpc
+        .fetch_operator_bond(&program_id, &kp.pubkey())
+        .map_err(|e| e.to_string())?;
+    println!(
+        "unbond OK | operator={} unbonding={} bonded={} ready_slot={} withdraw_locked_until_slot={} sig={} slot={}",
+        kp.pubkey(),
+        after.unbonding_amount,
+        after.bonded_amount,
+        after.unbond_ready_slot,
+        after.withdraw_locked_until_slot,
+        tx.signature,
+        tx.slot
+    );
+    Ok(())
+}
+
+fn cmd_withdraw_unbond(
+    rpc: &mut RpcChainClient,
+    program_id: Address,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    let mut keypair_path: Option<PathBuf> = None;
+    let mut dregg_mint_opt: Option<Address> = None;
+    let mut operator_ata_opt: Option<Address> = None;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--dregg-mint" => {
+                dregg_mint_opt = Some(parse_addr(&p.take_val("--dregg-mint")?, "dregg-mint")?)
+            }
+            "--operator-ata" => {
+                operator_ata_opt = Some(parse_addr(&p.take_val("--operator-ata")?, "operator-ata")?)
+            }
+            other => return Err(format!("unknown flag for withdraw-unbond: {other}")),
+        }
+    }
+    let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let bond = rpc
+        .fetch_operator_bond(&program_id, &kp.pubkey())
+        .map_err(|e| e.to_string())?;
+    if bond.unbonding_amount == 0 {
+        return Err("no unbond is pending: run unbond first".into());
+    }
+    let ready = bond.unbond_ready_slot.max(bond.withdraw_locked_until_slot);
+    let now = rpc.get_slot().map_err(|e| e.to_string())?;
+    if now < ready {
+        return Err(format!(
+            "unbond of {} is not withdrawable until slot {ready} (now {now}; cooldown ready {}, dispute lock {})",
+            bond.unbonding_amount, bond.unbond_ready_slot, bond.withdraw_locked_until_slot
+        ));
+    }
+    let cfg = rpc.fetch_config(&program_id).map_err(|e| e.to_string())?;
+    let dregg_mint = dregg_mint_opt.unwrap_or_else(|| Address::new_from_array(cfg.dregg_mint));
+    let operator_ata = operator_ata_opt
+        .unwrap_or_else(|| derive_ata(&kp.pubkey(), &dregg_mint, &token_2022_program_address()));
+    let ix = ix_withdraw_unbond(&program_id, &kp.pubkey(), &operator_ata, &dregg_mint);
+    let tx = rpc.send_and_confirm(&[ix], &kp, &[&kp]).map_err(|e| e.to_string())?;
+    println!(
+        "withdraw-unbond OK | operator={} amount={} to={operator_ata} sig={} slot={}",
+        kp.pubkey(),
+        bond.unbonding_amount,
+        tx.signature,
+        tx.slot
     );
     Ok(())
 }
@@ -1408,14 +1532,22 @@ fn cmd_settle_channel(
             payee: payee_pk,
             treasury: treasury_pk,
             split: split_pk,
+            payee_authority: payee_pk,
         },
         Some(t) => ChannelPayees {
             owner: owner_pk,
             payee: derive_ata(&payee_pk, &t.mint, &t.token_program),
             treasury: derive_ata(&treasury_pk, &t.mint, &t.token_program),
             split: split_pk.map(|s| derive_ata(&s, &t.mint, &t.token_program)),
+            payee_authority: payee_pk,
         },
     };
+    if release.is_some() && kp.pubkey() != payee_pk {
+        return Err(format!(
+            "a settlement with the release secret must be signed by the channel's payee {payee_pk}, not {}",
+            kp.pubkey()
+        ));
+    }
     let args = SettleChannelArgs::new(voucher.tick, voucher.preimage, release, voucher.path())
         .ok_or("voucher Merkle path too long")?;
     let tx = rpc
@@ -1772,8 +1904,56 @@ fn cmd_claim_tab(
     Ok(())
 }
 
-fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
+/// Solana's base fee per signature; every claim checkpoint is one fee-payer signature.
+const SIGNATURE_FEE_LAMPORTS: u64 = 5_000;
+/// Smallest lamport `unit_price` at which a full claim checkpoint (`MAX_CLAIM_STEP_TICKS` ticks)
+/// still pays its signature fee after the 15% treasury share (`2` lamports).
+const DEFAULT_MIN_UNIT_PRICE: u64 =
+    (SIGNATURE_FEE_LAMPORTS * 100).div_ceil(MAX_CLAIM_STEP_TICKS as u64 * 85);
+/// Claim an escrow once it owes fifty signature fees, so fees stay under 2% of what is claimed.
+const DEFAULT_MIN_CLAIM_PAYOUT: u64 = 50 * SIGNATURE_FEE_LAMPORTS;
+const DEFAULT_CLAIM_SWEEP_SECS: u64 = 60;
+/// Claim whatever is owed once the escrow is within ten minutes of its last claim slot.
+const DEFAULT_CLAIM_EXPIRY_MARGIN_SLOTS: u64 = 1_500;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServeMode {
+    Serve,
+    /// Load the same worker state, answer court cases, serve nothing.
+    Defend,
+}
+
+fn read_admin_token(path: &std::path::Path) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(raw.trim().to_string())
+}
+
+/// The court program: `--court-id`, else the one the protocol's `ProtocolConfig` names.
+fn resolve_court_id(rpc_url: &str, program_id: &Address, explicit: Option<Address>) -> Result<Address, String> {
+    if let Some(c) = explicit {
+        return Ok(c);
+    }
+    let rpc = RpcChainClient::new(rpc_url).map_err(|e| e.to_string())?;
+    let cfg = rpc.fetch_config(program_id).map_err(|e| format!("read ProtocolConfig: {e}"))?;
+    Ok(Address::new_from_array(cfg.col_dispute_program_id))
+}
+
+fn cmd_serve(
+    rpc_url: String,
+    program_id: Address,
+    p: &mut ArgParser,
+    mode: ServeMode,
+) -> Result<(), String> {
     let mut listen = "127.0.0.1:8080".to_string();
+    let mut listen_given = false;
+    let mut court_id_opt: Option<Address> = None;
+    let mut court_poll = DEFAULT_COURT_POLL;
+    let mut defend_once = false;
+    let mut min_unit_price = DEFAULT_MIN_UNIT_PRICE;
+    let mut min_claim_payout = DEFAULT_MIN_CLAIM_PAYOUT;
+    let mut claim_sweep_secs = DEFAULT_CLAIM_SWEEP_SECS;
+    let mut claim_expiry_margin_slots = DEFAULT_CLAIM_EXPIRY_MARGIN_SLOTS;
+    let mut admin_token_path: Option<PathBuf> = None;
     let mut weights_path: Option<PathBuf> = None;
     let mut extra_specs: Vec<(u32, u32, PathBuf)> = Vec::new();
     let mut keypair_path: Option<PathBuf> = None;
@@ -1782,6 +1962,8 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
     let mut dim_n: u32 = 128;
     let mut max_rows: u32 = 1;
     let mut security = SecurityTier::Everyday80;
+    let mut cluster_genesis = [0u8; 32];
+    let mut crs_epoch = 0u64;
     let mut fee: u64 = 1_000;
     let mut cheat_cell: Option<(usize, usize)> = None;
     let mut test_ring_n: Option<usize> = None;
@@ -1796,7 +1978,42 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
-            "--listen" => listen = p.take_val("--listen")?,
+            "--listen" => {
+                listen = p.take_val("--listen")?;
+                listen_given = true;
+            }
+            "--court-id" => court_id_opt = Some(parse_addr(&p.take_val("--court-id")?, "court-id")?),
+            "--court-poll-secs" => {
+                let secs: u64 = p.take_val("--court-poll-secs")?.parse().map_err(|e| format!("{e}"))?;
+                if secs == 0 {
+                    return Err("--court-poll-secs must be at least 1".into());
+                }
+                court_poll = std::time::Duration::from_secs(secs);
+            }
+            "--once" if mode == ServeMode::Defend => defend_once = true,
+            "--min-unit-price" => {
+                min_unit_price = p.take_val("--min-unit-price")?.parse().map_err(|e| format!("{e}"))?
+            }
+            "--min-claim-payout" => {
+                min_claim_payout =
+                    p.take_val("--min-claim-payout")?.parse().map_err(|e| format!("{e}"))?
+            }
+            "--claim-sweep-secs" => {
+                claim_sweep_secs =
+                    p.take_val("--claim-sweep-secs")?.parse().map_err(|e| format!("{e}"))?;
+                if claim_sweep_secs == 0 {
+                    return Err("--claim-sweep-secs must be at least 1".into());
+                }
+            }
+            "--claim-expiry-margin-slots" => {
+                claim_expiry_margin_slots = p
+                    .take_val("--claim-expiry-margin-slots")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--admin-token-file" => {
+                admin_token_path = Some(PathBuf::from(p.take_val("--admin-token-file")?))
+            }
             "--weights" => weights_path = Some(PathBuf::from(p.take_val("--weights")?)),
             "--matrix" => extra_specs.push(parse_matrix_spec(&p.take_val("--matrix")?)?),
             "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
@@ -1809,6 +2026,15 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 security = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
             }
             "--fee" => fee = p.take_val("--fee")?.parse().map_err(|e| format!("{e}"))?,
+            "--cluster-genesis" => {
+                cluster_genesis = parse_hex_fixed::<32>(
+                    &p.take_val("--cluster-genesis")?,
+                    "cluster-genesis",
+                )?
+            }
+            "--crs-epoch" => {
+                crs_epoch = p.take_val("--crs-epoch")?.parse().map_err(|e| format!("{e}"))?
+            }
             "--onion-exit" => relay_exits.push(
                 p.take_val("--onion-exit")?
                     .parse()
@@ -1862,8 +2088,21 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                     .parse()
                     .map_err(|e| format!("{e}"))?
             }
-            other => return Err(format!("unknown flag for serve: {other}")),
+            other => return Err(format!("unknown flag for serve/defend: {other}")),
         }
+    }
+    if crs_epoch != 0 && cluster_genesis == [0u8; 32] {
+        return Err("--crs-epoch requires a nonzero --cluster-genesis".into());
+    }
+    if mode == ServeMode::Defend {
+        if listen_given {
+            return Err("defend serves nothing: --listen is not accepted".into());
+        }
+        if ed448_journal_path.is_none() {
+            return Err("defend answers from the retained defense journal: pass --ed448-journal".into());
+        }
+        // The worker state is loaded behind an unreachable loopback listener.
+        listen = "127.0.0.1:0".into();
     }
 
     if derive_op_keys && ed448_key_path.is_some() {
@@ -1926,6 +2165,8 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
         );
     }
     let worker_pk = kp.pubkey();
+    let defender_kp = kp.insecure_clone();
+    let has_defense_journal = ed448_signer.is_some();
     let num_layers = 1 + extra_matrices.len();
     let srv = WorkerHttpServer::start(
         &listen,
@@ -1937,13 +2178,58 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
             extra_matrices,
             security,
             stream_params_override: test_ring_n.map(StreamParams::insecure_test),
+            cluster_genesis,
+            crs_epoch,
             fee_per_prompt: fee,
-            rpc_url: Some(rpc_url),
+            rpc_url: Some(rpc_url.clone()),
             defense_cache_capacity,
             ed448_signer,
         },
     )
     .map_err(|e| e.to_string())?;
+    srv.set_min_unit_price(min_unit_price);
+    if let Some(path) = admin_token_path.as_deref() {
+        srv.set_admin_token(Some(&read_admin_token(path)?))
+            .map_err(|e| e.to_string())?;
+    }
+
+    if mode == ServeMode::Defend {
+        let court_id = resolve_court_id(&rpc_url, &program_id, court_id_opt)?;
+        if defend_once {
+            let mut rpc = RpcChainClient::new(&rpc_url).map_err(|e| e.to_string())?;
+            rpc.verify_not_mainnet().map_err(|e| e.to_string())?;
+            let cases = list_worker_cases(&rpc, &court_id, &worker_pk)?;
+            println!("defend | court={court_id} worker={worker_pk} live_cases={}", cases.len());
+            let source = srv.case_defense_source();
+            let mut failed = 0usize;
+            for case in &cases {
+                match defend_case(&mut rpc, &program_id, &court_id, case, &defender_kp, source.as_ref()) {
+                    Ok(verdict) => println!("defend | case={} verdict={verdict:?}", case.pda),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("defend | case={} FAILED: {e}", case.pda);
+                    }
+                }
+            }
+            return if failed == 0 {
+                Ok(())
+            } else {
+                Err(format!("{failed} of {} cases could not be defended", cases.len()))
+            };
+        }
+        let watcher = srv
+            .spawn_court_watcher(CourtWatcherConfig {
+                rpc_url,
+                program_id,
+                court_id,
+                poll: court_poll,
+            })
+            .map_err(|e| e.to_string())?;
+        println!("defending | court={court_id} worker={worker_pk} poll={}s", court_poll.as_secs());
+        watcher.join();
+        return Ok(());
+    }
+
     #[cfg(feature = "fault-injection")]
     srv.set_cheat_cell(cheat_cell);
     for relay in relay_exits {
@@ -1965,8 +2251,54 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
         hex_of(&srv.manifest_root()),
         cheat_cell
     );
+    if !has_defense_journal {
+        eprintln!(
+            "WARNING: no --ed448-journal: Dispute58 defenses are kept in memory only. A restart before a challenge closes leaves that receipt unanswerable, which the court slashes as a worker timeout."
+        );
+    }
+    let _watcher = match resolve_court_id(&rpc_url, &program_id, court_id_opt) {
+        Ok(court_id) => {
+            let w = srv
+                .spawn_court_watcher(CourtWatcherConfig {
+                    rpc_url: rpc_url.clone(),
+                    program_id,
+                    court_id,
+                    poll: court_poll,
+                })
+                .map_err(|e| e.to_string())?;
+            println!("court watcher | court={court_id} poll={}s", court_poll.as_secs());
+            Some(w)
+        }
+        Err(e) => {
+            eprintln!(
+                "WARNING: Dispute58 court watcher NOT running ({e}). Any case opened against {worker_pk} goes unanswered and is slashed as a worker timeout; pass --court-id."
+            );
+            None
+        }
+    };
+    let policy = TabSweepPolicy {
+        min_claim_payout,
+        expiry_margin_slots: claim_expiry_margin_slots,
+    };
+    println!(
+        "claim sweeper | every={claim_sweep_secs}s min_claim_payout={min_claim_payout} expiry_margin_slots={claim_expiry_margin_slots} min_unit_price={min_unit_price}"
+    );
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_secs(claim_sweep_secs));
+        let report = srv.sweep_tab_claims(&policy);
+        for (tab, rep) in &report.claimed {
+            println!(
+                "claim sweeper | tab={} settled_tick={} claimed_ticks={} payout={} checkpoints={}",
+                hex_of(tab),
+                rep.settled_tick,
+                rep.claimed_ticks,
+                rep.payout,
+                rep.signatures.len()
+            );
+        }
+        for (tab, e) in &report.errors {
+            eprintln!("claim sweeper | tab={} error: {e}", hex_of(tab));
+        }
     }
 }
 
@@ -2103,6 +2435,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     let mut session_path: Option<PathBuf> = None;
     let mut payer_kp_path: Option<PathBuf> = None;
     let mut claim_after = false;
+    let mut worker_admin_token_path: Option<PathBuf> = None;
     let mut client_tier_opt: Option<ClientTier> = None;
     let mut security = SecurityTier::Everyday80;
     let mut dsketch_path: Option<PathBuf> = None;
@@ -2123,6 +2456,10 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             "--tab-session" => session_path = Some(PathBuf::from(p.take_val("--tab-session")?)),
             "--keypair" => payer_kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
             "--claim" => claim_after = true,
+            "--worker-admin-token-file" => {
+                worker_admin_token_path =
+                    Some(PathBuf::from(p.take_val("--worker-admin-token-file")?))
+            }
             "--client-tier" => {
                 client_tier_opt = Some(
                     ClientTier::parse(&p.take_val("--client-tier")?).map_err(|e| e.to_string())?,
@@ -2451,9 +2788,16 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     }
 
     if claim_after {
+        // The worker lands claims only for its operator: a claim spends the worker's fees.
+        let admin_token = read_admin_token(
+            worker_admin_token_path
+                .as_deref()
+                .ok_or("--claim asks the worker to spend its own fees: pass the operator's --worker-admin-token-file")?,
+        )?;
         let rep = worker_client
             .claim_tab(&TabClaimRequest {
                 tab_hex: hex_of(tab_pk.as_array()),
+                admin_token: Some(admin_token),
             })
             .map_err(|e| e.to_string())?;
         println!(
@@ -2509,10 +2853,12 @@ fn cmd_status(rpc: &RpcChainClient, program_id: Address, genesis: &str) -> Resul
     {
         if let Some(b) = OperatorBond::unpack(&acc.data) {
             println!(
-                "  operator {}: bonded={} unbonding={} active={} active_disputes={} slashed={} challenges={} weight={}",
+                "  operator {}: bonded={} unbonding={} unbond_ready_slot={} withdraw_locked_until_slot={} active={} active_disputes={} slashed={} challenges={} weight={}",
                 Address::new_from_array(b.operator),
                 b.bonded_amount,
                 b.unbonding_amount,
+                b.unbond_ready_slot,
+                b.withdraw_locked_until_slot,
                 b.active,
                 b.active_disputes,
                 b.slashed_count,
@@ -2612,12 +2958,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn init_config_refuses_short_challenge_window_without_unsafe_flag() {
+        let mut rpc = RpcChainClient::new("http://127.0.0.1:1").unwrap();
+        let program = Address::new_unique();
+        let mut short = ArgParser::new(vec!["--challenge-window-slots".into(), "10".into()]);
+        let err = cmd_init_config(&mut rpc, program, &mut short).unwrap_err();
+        assert!(err.contains("is below 1500"), "{err}");
+        // The floor passes with the explicit dev flag, and by default (14,400 slots).
+        let mut dev = ArgParser::new(vec![
+            "--challenge-window-slots".into(),
+            "10".into(),
+            "--unsafe-dev-short-window".into(),
+        ]);
+        assert_eq!(cmd_init_config(&mut rpc, program, &mut dev).unwrap_err(), "missing --keypair");
+        let mut default = ArgParser::new(Vec::new());
+        assert_eq!(cmd_init_config(&mut rpc, program, &mut default).unwrap_err(), "missing --keypair");
+        assert_eq!(DEFAULT_MIN_UNIT_PRICE, 2);
+    }
+
+    #[test]
+    fn defend_serves_nothing_and_needs_the_defense_journal() {
+        let mut listen = ArgParser::new(vec!["--listen".into(), "0.0.0.0:1".into()]);
+        let err = cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut listen, ServeMode::Defend)
+            .unwrap_err();
+        assert!(err.contains("--listen is not accepted"), "{err}");
+        let mut bare = ArgParser::new(Vec::new());
+        let err = cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut bare, ServeMode::Defend)
+            .unwrap_err();
+        assert!(err.contains("--ed448-journal"), "{err}");
+        let mut once = ArgParser::new(vec!["--once".into()]);
+        let err = cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut once, ServeMode::Serve)
+            .unwrap_err();
+        assert!(err.contains("unknown flag"), "--once belongs to defend only: {err}");
+    }
+
+    #[test]
     fn serve_refuses_ed448_key_without_persistent_journal() {
         let mut p = ArgParser::new(vec![
             "--ed448-key".into(),
             "worker.ed448".into(),
         ]);
-        let err = cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p)
+        let err = cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p, ServeMode::Serve)
             .unwrap_err();
         assert_eq!(
             err,
@@ -2628,7 +3009,7 @@ mod tests {
             "--ed448-journal".into(),
             "worker.journal".into(),
         ]);
-        let err2 = cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p2)
+        let err2 = cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p2, ServeMode::Serve)
             .unwrap_err();
         assert_eq!(err2, "--ed448-journal requires --ed448-key");
     }
@@ -2666,7 +3047,7 @@ mod tests {
     fn serve_derive_operator_keys_enforces_journal_and_exclusivity() {
         let mut p1 = ArgParser::new(vec!["--derive-operator-keys".into()]);
         assert_eq!(
-            cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p1).unwrap_err(),
+            cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p1, ServeMode::Serve).unwrap_err(),
             "--derive-operator-keys requires --ed448-journal for crash-persistent anti-equivocation journaling"
         );
         let mut p2 = ArgParser::new(vec![
@@ -2677,7 +3058,7 @@ mod tests {
             "worker.journal".into(),
         ]);
         assert_eq!(
-            cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p2).unwrap_err(),
+            cmd_serve("http://127.0.0.1:8899".into(), Address::new_unique(), &mut p2, ServeMode::Serve).unwrap_err(),
             "--derive-operator-keys and --ed448-key are mutually exclusive"
         );
     }

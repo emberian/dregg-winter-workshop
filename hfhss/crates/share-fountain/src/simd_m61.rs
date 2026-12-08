@@ -2039,7 +2039,7 @@ mod avx2 {
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::{
-        add_qstream, m61_add, m61_mul, m61_sub, mul_qstream, reduce_u128_qstream, sub_qstream, M29, M30, M31_MASK, M58,
+        add_qstream, m61_add, m61_mul, m61_sub, mul_qstream, sub_qstream, M29, M30, M31_MASK, M58,
         M60, M61, Q_STREAM, TWO_Q,
     };
     use core::arch::aarch64::*;

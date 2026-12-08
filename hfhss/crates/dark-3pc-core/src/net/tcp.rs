@@ -12,19 +12,21 @@
 //! digest:
 //!
 //! ```text
-//! M1  a -> b : "H1" || sid || R || a || b || eA || nA          eA = X25519(xA, 9), nA fresh 32 bytes
-//! M2  b -> a : eB || nB || Sig_b(D || "resp" || th)            th = TurboSHAKE256(D || "th" || M1 || eB || nB)
+//! M1  a -> b : "H1" || sid || R || a || b || eA || nA || ek_A
+//! M2  b -> a : eB || nB || ct_kem || Sig_b(D || "resp" || th)
 //! M3  a -> b : Sig_a(D || "init" || th)
-//! keys       : TurboSHAKE256(D || "keys" || X25519(x, E) || th) -> k_ab || k_ba   (64 bytes)
+//! keys       : TurboSHAKE256(D || "keys/pq-hybrid-v1" || x25519_ss || mlkem768_ss || th)[0..64]
 //! M4  b -> a : AEAD_{k_ba}(seq 0, "confirm")                     key confirmation, before any session frame
 //! ```
 //!
+//! `eA`/`eB` are fresh X25519 ephemerals, `ek_A` is a fresh ML-KEM-768 encapsulation key, and `ct_kem` encapsulates
+//! `mlkem768_ss` to it. `th = TurboSHAKE256(D || "th" || M1 || eB || nB || ct_kem)` binds every handshake value.
 //! `Sig_s` is the pair (Ed25519, ML-DSA-44 with context `D`) under seat `s`'s pinned keys. Both signatures cover
-//! `th`, which binds the session, the roster, both seats, both ephemerals and both nonces, so a recorded handshake
-//! cannot be replayed into another link, seat, session or roster, and the low-order X25519 result (all-zero shared
-//! secret) is refused. `M4` tells the initiator that its own identity was accepted, so a refused initiator fails at
-//! setup rather than at its first read. Handshake frames are at most [`HS_MAX`] bytes; handshake bytes are not
-//! counted in [`Link::sent`] / [`Link::recv`].
+//! `th`, so a recorded handshake cannot be replayed into another link, seat, session or roster. The all-zero X25519
+//! result and non-canonical ML-KEM keys are refused; decapsulation keeps FIPS 203 implicit rejection. Both shared
+//! secrets, the decapsulation key and the derived key material are zeroized. `M4` tells the initiator that its own
+//! identity was accepted, so a refused initiator fails at setup rather than at its first read. Handshake frames are
+//! at most [`HS_MAX`] bytes; handshake bytes are not counted in [`Link::sent`] / [`Link::recv`].
 //!
 //! # Frames
 //!
@@ -41,13 +43,14 @@ use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use dark_nonlin::turboshake::turboshake256;
+use dsig_realcrypto::mlkem768::{self, MlKem768DecapsKey};
 use ed25519_dalek::Signer as _;
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, MlDsa44};
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const DOMAIN: &[u8] = b"dark-3pc-core/tcp-mesh/v1";
 /// Custodian seats are `0..3`.
@@ -56,15 +59,19 @@ pub const CLIENT_SEAT: usize = 3;
 pub const MINER_SEAT: usize = 4;
 pub const SEATS: usize = 5;
 /// Largest handshake frame.
-pub const HS_MAX: usize = 8 << 10;
+pub const HS_MAX: usize = 16 << 10;
 pub const MAX_OPERATOR_ID: usize = 64;
 pub const ED25519_PK_BYTES: usize = 32;
 pub const ED25519_SIG_BYTES: usize = 64;
 pub const MLDSA44_PK_BYTES: usize = 1312;
 pub const MLDSA44_SIG_BYTES: usize = 2420;
 pub const HYBRID_SIG_BYTES: usize = ED25519_SIG_BYTES + MLDSA44_SIG_BYTES;
+pub const MLKEM768_EK_BYTES: usize = mlkem768::EK_BYTES;
+pub const MLKEM768_CT_BYTES: usize = mlkem768::CT_BYTES;
 pub const TAG_BYTES: usize = 16;
-const M1_BYTES: usize = 2 + 32 + 32 + 1 + 1 + 32 + 32;
+const M1_FIXED_BYTES: usize = 2 + 32 + 32 + 1 + 1 + 32 + 32;
+const M1_BYTES: usize = M1_FIXED_BYTES + MLKEM768_EK_BYTES;
+const M2_BYTES: usize = 64 + MLKEM768_CT_BYTES + HYBRID_SIG_BYTES;
 const CONFIRM: &[u8] = b"confirm";
 
 fn err(kind: ErrorKind, msg: &'static str) -> Error {
@@ -273,22 +280,36 @@ struct Ephemeral {
     nonce: [u8; 32],
 }
 
+impl Drop for Ephemeral {
+    fn drop(&mut self) {
+        self.sk.zeroize();
+    }
+}
+
 impl Ephemeral {
     fn new() -> Self {
         let sk = urandom32();
         Self { pk: MontgomeryPoint::mul_base_clamped(sk).to_bytes(), sk, nonce: urandom32() }
     }
 
-    /// `(k_ab, k_ba)` from the peer's ephemeral and the transcript hash; refuses the all-zero shared secret.
-    fn keys(mut self, peer: &[u8; 32], th: &[u8; 32]) -> std::io::Result<([u8; 32], [u8; 32])> {
-        let mut shared = MontgomeryPoint(*peer).mul_clamped(self.sk).to_bytes();
+    /// `(k_ab, k_ba)` from both confidentialities and the transcript hash; refuses the all-zero X25519 secret.
+    fn keys(
+        mut self,
+        peer: &[u8; 32],
+        mut mlkem768_ss: [u8; mlkem768::SHARED_SECRET_BYTES],
+        th: &[u8; 32],
+    ) -> std::io::Result<([u8; 32], [u8; 32])> {
+        let mut x25519_ss = MontgomeryPoint(*peer).mul_clamped(self.sk).to_bytes();
         self.sk.zeroize();
-        if shared == [0u8; 32] {
+        let low_order = x25519_ss == [0u8; 32];
+        let mut k = [0u8; 64];
+        ts(&[DOMAIN, b"keys/pq-hybrid-v1", &x25519_ss, &mlkem768_ss, th], &mut k);
+        x25519_ss.zeroize();
+        mlkem768_ss.zeroize();
+        if low_order {
+            k.zeroize();
             return Err(err(ErrorKind::InvalidData, "low-order ephemeral"));
         }
-        let mut k = [0u8; 64];
-        ts(&[DOMAIN, b"keys", &shared, th], &mut k);
-        shared.zeroize();
         let (mut ab, mut ba) = ([0u8; 32], [0u8; 32]);
         ab.copy_from_slice(&k[..32]);
         ba.copy_from_slice(&k[32..]);
@@ -297,9 +318,9 @@ impl Ephemeral {
     }
 }
 
-fn transcript(m1: &[u8], e_b: &[u8], n_b: &[u8]) -> [u8; 32] {
+fn transcript(m1: &[u8], e_b: &[u8], n_b: &[u8], ct_kem: &[u8]) -> [u8; 32] {
     let mut th = [0u8; 32];
-    ts(&[DOMAIN, b"th", m1, e_b, n_b], &mut th);
+    ts(&[DOMAIN, b"th", m1, e_b, n_b, ct_kem], &mut th);
     th
 }
 
@@ -317,6 +338,7 @@ fn configure(s: &TcpStream, t: Duration) -> std::io::Result<()> {
 fn initiate(ep: &TcpEndpoint, mut s: TcpStream, b: usize) -> std::io::Result<Link> {
     configure(&s, ep.setup_timeout)?;
     let eph = Ephemeral::new();
+    let kem_dk = MlKem768DecapsKey::generate();
     let mut m1 = Vec::with_capacity(M1_BYTES);
     m1.extend_from_slice(b"H1");
     m1.extend_from_slice(&ep.session_id);
@@ -324,18 +346,27 @@ fn initiate(ep: &TcpEndpoint, mut s: TcpStream, b: usize) -> std::io::Result<Lin
     m1.extend_from_slice(&[ep.seat as u8, b as u8]);
     m1.extend_from_slice(&eph.pk);
     m1.extend_from_slice(&eph.nonce);
+    m1.extend_from_slice(kem_dk.encapsulation_key());
     hs_send(&mut s, &m1)?;
     let m2 = hs_recv(&mut s)?;
-    if m2.len() != 64 + HYBRID_SIG_BYTES {
+    if m2.len() != M2_BYTES {
         return Err(err(ErrorKind::InvalidData, "malformed handshake response"));
     }
     let (e_b, n_b) = (&m2[..32], &m2[32..64]);
-    let th = transcript(&m1, e_b, n_b);
-    if !ep.roster.verify(b, &signed(b"resp", &th), &m2[64..]) {
+    let ct_end = 64 + MLKEM768_CT_BYTES;
+    let ct_kem = &m2[64..ct_end];
+    let th = transcript(&m1, e_b, n_b, ct_kem);
+    if !ep.roster.verify(b, &signed(b"resp", &th), &m2[ct_end..]) {
         return Err(err(ErrorKind::PermissionDenied, "responder identity signature rejected"));
     }
     hs_send(&mut s, &ep.secret.sign(&signed(b"init", &th)))?;
-    let (k_ab, k_ba) = eph.keys(e_b.try_into().unwrap(), &th)?;
+    let mlkem768_ss = Zeroizing::new(
+        kem_dk
+            .decapsulate(ct_kem.try_into().unwrap())
+            .map_err(|_| err(ErrorKind::InvalidData, "ML-KEM-768 decapsulation failed"))?,
+    );
+    drop(kem_dk);
+    let (k_ab, k_ba) = eph.keys(e_b.try_into().unwrap(), *mlkem768_ss, &th)?;
     finish(s, k_ab, k_ba, ep.io_timeout, false)
 }
 
@@ -355,18 +386,24 @@ fn respond(ep: &TcpEndpoint, mut s: TcpStream, accept_seat: impl Fn(usize) -> bo
         return Err(err(ErrorKind::PermissionDenied, "unexpected handshake seats"));
     }
     let e_a: [u8; 32] = m1[68..100].try_into().unwrap();
+    let ek_a: [u8; MLKEM768_EK_BYTES] = m1[M1_FIXED_BYTES..].try_into().unwrap();
+    mlkem768::validate_ek(&ek_a).map_err(|_| err(ErrorKind::InvalidData, "invalid ML-KEM-768 encapsulation key"))?;
+    let (ct_kem, ss_kem) = mlkem768::encapsulate(&ek_a)
+        .map_err(|_| err(ErrorKind::InvalidData, "ML-KEM-768 encapsulation failed"))?;
+    let mlkem768_ss = Zeroizing::new(ss_kem);
     let eph = Ephemeral::new();
-    let th = transcript(&m1, &eph.pk, &eph.nonce);
-    let mut m2 = Vec::with_capacity(64 + HYBRID_SIG_BYTES);
+    let th = transcript(&m1, &eph.pk, &eph.nonce, &ct_kem);
+    let mut m2 = Vec::with_capacity(M2_BYTES);
     m2.extend_from_slice(&eph.pk);
     m2.extend_from_slice(&eph.nonce);
+    m2.extend_from_slice(&ct_kem);
     m2.extend_from_slice(&ep.secret.sign(&signed(b"resp", &th)));
     hs_send(&mut s, &m2)?;
     let m3 = hs_recv(&mut s)?;
     if !ep.roster.verify(a, &signed(b"init", &th), &m3) {
         return Err(err(ErrorKind::PermissionDenied, "initiator identity signature rejected"));
     }
-    let (k_ab, k_ba) = eph.keys(&e_a, &th)?;
+    let (k_ab, k_ba) = eph.keys(&e_a, *mlkem768_ss, &th)?;
     Ok((a, finish(s, k_ba, k_ab, ep.io_timeout, true)?))
 }
 

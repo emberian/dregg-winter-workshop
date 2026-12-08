@@ -270,7 +270,7 @@ echo "[devnet] Initializing ProtocolConfig PDA (DRGCONF5, 174 B)..."
     --dregg-mint "${DREGG_MINT}" \
     --treasury "${DEPLOYER_PK}" \
     --col-dispute-program "${COURT_PROGRAM_ID}" \
-    --challenge-window-slots 8 \
+    --challenge-window-slots 8 --unsafe-dev-short-window \
     --min-bond 1000000000 \
     --max-bond-cap 100000000000
 
@@ -367,6 +367,8 @@ TAB_EXPIRY_SLOTS=400
 WORKER_PORT=19301
 CHEAT_PORT=19303
 
+# On-demand claims spend the worker's fees, so the worker accepts them only with its operator token.
+( umask 077 && od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "${WORK_DIR}/worker-admin.token" )
 echo "[devnet] Starting honest GPU worker (single-seed Ed448/ML-DSA-44 + Everyday80 DRGBIN01 + 2-layer manifest) on 127.0.0.1:${WORKER_PORT}..."
 "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" serve \
     --listen "127.0.0.1:${WORKER_PORT}" \
@@ -374,6 +376,7 @@ echo "[devnet] Starting honest GPU worker (single-seed Ed448/ML-DSA-44 + Everyda
     --matrix "5120:128:${LAYER1_WEIGHTS}" \
     --keypair "${WORKER_KP}" \
     --derive-operator-keys --ed448-journal "${WORK_DIR}/worker-honest.journal" \
+    --admin-token-file "${WORK_DIR}/worker-admin.token" \
     --model-id "${MODEL_ID}" --max-rows 1 \
     --security 80 --fee 100000 >"${WORK_DIR}/logs/worker-honest.log" 2>&1 &
 echo $! > "${WORK_DIR}/pids/worker-honest.pid"
@@ -409,7 +412,7 @@ echo "[devnet] Streaming 3 Everyday80 DRGBIN01 b*-only queries (Tier M mobile, -
     --input "${MATRIX_INPUT}" \
     --prompts 3 --max-fee 100000 \
     --out "${WORK_DIR}/output.i64" \
-    --claim
+    --claim --worker-admin-token-file "${WORK_DIR}/worker-admin.token"
 
 python3 - "${MATRIX_INPUT}" "${LAYER0_WEIGHTS}" "${WORK_DIR}/output.i64" <<'PYTHON'
 import struct, sys

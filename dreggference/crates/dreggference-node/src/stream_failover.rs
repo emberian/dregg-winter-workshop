@@ -43,8 +43,19 @@
 //! goes to the [`PendingSlashOutbox`]; [`SlashEvidence::package`] builds the `Dispute58`
 //! `OPEN_BOND_DISPUTE` arguments. If every cell matches, the sketch was at fault and the worker is
 //! live again. Timeouts, transport errors, and staging failures make the worker suspect: after a
-//! cooldown, a successful reconnect and fresh stage re-admit it. A receipt that does not bind the
-//! client's query, a malformed response, or a located sketch fault quarantines the worker permanently.
+//! cooldown that doubles with each consecutive strike, a successful reconnect and fresh stage
+//! re-admit it. Strikes reset only on a verified answer; [`MAX_SUSPECT_STRIKES`] consecutive strikes
+//! quarantine a flapping worker permanently. A receipt that does not bind the client's query, a
+//! malformed response, or a located sketch fault quarantines the worker permanently, and no later
+//! judgement or recovery brings a quarantined worker back.
+//!
+//! # Slots
+//!
+//! Receipts carry the worker's `issued_slot` and are accepted within `max_skew` of the slot the
+//! client observes. With a [`SlotClock`] attached ([`GrieflessStreamWorkerPool::set_slot_clock`])
+//! every attempt reads the live slot; a receipt that fails only the observed-slot window refreshes
+//! the clock and is checked again, and if it still misses the worker is suspect for
+//! [`QuarantineReason::SlotSkew`], never quarantined for it.
 //!
 //! [`prepare`]: GrieflessStreamWorkerPool::prepare
 
@@ -72,9 +83,26 @@ use thiserror::Error;
 use crate::stream_dispute::{
     SignedStreamQueryAuth, SignedStreamReceipt, StreamDisputeChallenger, StreamModelCommitments,
 };
+use crate::slot_clock::SlotClock;
 use crate::worker_ed448::{WorkerQueryAuth, WorkerReceiptError, WorkerStreamReceipt};
 
 pub mod colshard;
+
+/// Consecutive transient failures (timeouts, transport, staging, slot skew) after which a worker
+/// that never answers verifiably is quarantined as [`QuarantineReason::Flapping`].
+pub const MAX_SUSPECT_STRIKES: u32 = 5;
+
+/// Greatest cooldown multiplier (`2^4`) for a repeatedly suspect worker.
+const MAX_COOLDOWN_SHIFT: u32 = 4;
+
+/// `max_skew` used to ask whether a receipt failed only the observed-slot window: every other check,
+/// including `issued_slot >= QAUTH.min_slot`, still applies.
+pub(crate) const SLOT_WINDOW_PROBE_SKEW: u64 = u64::MAX / 4;
+
+/// Cooldown for a suspect with `strikes` consecutive strikes: `base * 2^(strikes - 1)`, capped.
+pub(crate) fn suspect_cooldown(base: Duration, strikes: u32) -> Duration {
+    base.saturating_mul(1u32 << strikes.saturating_sub(1).min(MAX_COOLDOWN_SHIFT))
+}
 
 /// Authentication and signed-receipt scheme used between [`GrieflessStreamWorkerPool`] and its
 /// [`StreamWorker`] instances.
@@ -368,6 +396,11 @@ pub enum QuarantineReason {
     /// The sketch rejected `b*` and public recomputation was incomplete. This is neither slashable nor
     /// exonerating and is not a terminal quarantine: the judgement remains retryable.
     Unjudged,
+    /// The receipt is valid except that its `issued_slot` lies outside `max_skew` of the client's
+    /// slot even after a slot refresh. Transient: a clock disagreement, not a protocol fault.
+    SlotSkew,
+    /// [`MAX_SUSPECT_STRIKES`] consecutive transient failures without a verified answer.
+    Flapping { strikes: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -532,6 +565,8 @@ pub struct FailoverStats {
     pub sk_reads: u64,
     /// Secret-key reads performed on rejected responses (must stay 0!).
     pub rejected_sk_reads: u64,
+    /// Receipts that failed only the slot window and triggered a slot refresh.
+    pub slot_refreshes: u64,
 }
 
 /// A projection answered and verified.
@@ -554,7 +589,6 @@ enum WorkerState {
     Suspect {
         reason: QuarantineReason,
         since: Instant,
-        strikes: u32,
     },
     Quarantined(QuarantineReason),
 }
@@ -630,6 +664,8 @@ struct WorkerSlot<S: StreamAuthScheme> {
     lane: Option<mpsc::Sender<LaneCmd<S>>>,
     /// In-flight abandoned work (e.g. a lost hedge) still executing on this worker's lane.
     abandoned: Option<AbandonedOp>,
+    /// Consecutive transient failures; survives re-admission and resets only on a verified answer.
+    strikes: u32,
 }
 
 impl<S: StreamAuthScheme> WorkerSlot<S> {
@@ -714,6 +750,7 @@ pub struct GrieflessStreamWorkerPool<S: StreamAuthScheme = L1Ed25519Auth> {
     next_seq: u64,
     next_session: u64,
     stats: FailoverStats,
+    slot_clock: Option<SlotClock>,
 }
 
 impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
@@ -734,6 +771,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                 staged: None,
                 lane: None,
                 abandoned: None,
+                strikes: 0,
             })
             .collect();
         Self {
@@ -749,6 +787,40 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
             next_seq: 1,
             next_session: 1,
             stats: FailoverStats::default(),
+            slot_clock: None,
+        }
+    }
+
+    /// Read the observed slot from `clock` on every attempt instead of the caller's `slot`
+    /// argument (which then only raises the clock).
+    pub fn set_slot_clock(&mut self, clock: SlotClock) {
+        self.slot_clock = Some(clock);
+    }
+
+    pub fn slot_clock(&self) -> Option<&SlotClock> {
+        self.slot_clock.as_ref()
+    }
+
+    /// The `QAUTH` sequence number the next attempt signs. Persist it with the channel so a
+    /// restarted client never reuses `(channel, seq)`.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Continue the channel's sequence from `seq` (a persisted [`Self::next_seq`]). Never moves the
+    /// counter backward.
+    pub fn resume_seq(&mut self, seq: u64) {
+        self.next_seq = self.next_seq.max(seq);
+    }
+
+    /// The slot to sign and verify against now: the live clock (raised to `hint`), or `hint`.
+    fn live_slot(&self, hint: u64) -> u64 {
+        match &self.slot_clock {
+            Some(c) => {
+                c.observe(hint);
+                c.now()
+            }
+            None => hint,
         }
     }
 
@@ -945,14 +1017,21 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                 }
                 None if unknown => {
                     // Incomplete public recomputation is fail-closed but retryable: keep the worker
-                    // suspended and move this judgement behind the other pending entries.
-                    self.workers[slot].state = WorkerState::AwaitingJudgement;
+                    // suspended and move this judgement behind the other pending entries. A worker
+                    // quarantined meanwhile stays quarantined.
+                    if !matches!(self.workers[slot].state, WorkerState::Quarantined(_)) {
+                        self.workers[slot].state = WorkerState::AwaitingJudgement;
+                    }
                     self.judgements.push_back(j);
                     Verdict::Unjudged
                 }
                 None => {
                     self.stats.sketch_faults += 1;
-                    self.workers[slot].state = WorkerState::Live;
+                    // Exonerates this response only: a worker quarantined since (another conviction,
+                    // flapping, an external quarantine) is not brought back.
+                    if matches!(self.workers[slot].state, WorkerState::AwaitingJudgement) {
+                        self.workers[slot].state = WorkerState::Live;
+                    }
                     Verdict::SketchFault
                 }
             };
@@ -970,6 +1049,9 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
             return Err(FailoverError::Shape);
         }
         self.reap_abandoned();
+        if let Some(c) = &self.slot_clock {
+            c.maybe_refresh();
+        }
         let before = self.stats.upload_bytes;
         self.recover_suspects()?;
         let mut need = Vec::new();
@@ -1239,12 +1321,8 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                             let a = inflight.swap_remove(i);
                             self.workers[a.slot].worker.drop_session(a.staged.id);
                             self.quarantine(a.slot, QuarantineReason::Timeout);
-                            records.push(Self::record(
-                                &self.workers[a.slot],
-                                &a,
-                                lp.layer,
-                                AttemptOutcome::Suspect(QuarantineReason::Timeout),
-                            ));
+                            let outcome = self.failure_outcome(a.slot, QuarantineReason::Timeout);
+                            records.push(Self::record(&self.workers[a.slot], &a, lp.layer, outcome));
                         } else {
                             i += 1;
                         }
@@ -1356,7 +1434,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                                 query_root: [0; 32],
                                 ksk_root: [0; 32],
                                 warm: false,
-                                outcome: Self::failure_outcome(&reason),
+                                outcome: self.failure_outcome(i, reason),
                             });
                             continue;
                         }
@@ -1366,12 +1444,13 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
             let (query, pending) = staged.session.encrypt(lp, x).map_err(FailoverError::Session)?;
             let seq = self.next_seq;
             self.next_seq += 1;
+            let attempt_slot = self.live_slot(slot);
             let auth = S::sign_query_auth(
                 self.cfg.channel,
                 seq,
                 &query,
                 staged.session.upload(),
-                slot,
+                attempt_slot,
                 self.cfg.fee,
                 &self.client_sk,
             )
@@ -1403,7 +1482,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                     query_root,
                     ksk_root,
                     warm,
-                    outcome: Self::failure_outcome(&reason),
+                    outcome: self.failure_outcome(i, reason),
                 });
                 continue;
             }
@@ -1447,8 +1526,22 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                 None,
             ));
         }
+        let slot = self.live_slot(slot);
         if let Err(e) = S::verify_receipt_against_auth(&reply.receipt, &a.auth, &reply.resp, slot, self.cfg.max_skew) {
-            return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected(e)), None));
+            // Only the observed-slot window failed: our slot may be stale. Refresh and check again;
+            // a worker still outside the window is suspect (transient), never quarantined for it.
+            if S::verify_receipt_against_auth(&reply.receipt, &a.auth, &reply.resp, slot, SLOT_WINDOW_PROBE_SKEW)
+                .is_err()
+            {
+                return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected(e)), None));
+            }
+            self.stats.slot_refreshes += 1;
+            let refreshed = self.slot_clock.as_ref().map_or(slot, |c| c.refresh().max(slot));
+            if S::verify_receipt_against_auth(&reply.receipt, &a.auth, &reply.resp, refreshed, self.cfg.max_skew)
+                .is_err()
+            {
+                return Ok((self.fail(lp, a, QuarantineReason::SlotSkew), None));
+            }
         }
         let before_reads = a.staged.session.sk_reads();
         let verdict = {
@@ -1462,6 +1555,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
         match verdict {
             Ok(output) => {
                 self.stats.sk_reads += reads_delta;
+                self.workers[wslot].strikes = 0;
                 staged.used_layers.insert(lp.layer);
                 let record = AttemptRecord {
                     worker: key,
@@ -1520,7 +1614,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                     query_root,
                     ksk_root,
                     warm,
-                    outcome: Self::failure_outcome(&reason),
+                    outcome: self.failure_outcome(wslot, reason),
                 };
                 Ok((record, None))
             }
@@ -1529,8 +1623,8 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
 
     fn fail(&mut self, lp: &StreamLayerParams, a: Attempt<S>, reason: QuarantineReason) -> AttemptRecord<S> {
         self.workers[a.slot].worker.drop_session(a.staged.id);
-        let outcome = Self::failure_outcome(&reason);
-        self.quarantine(a.slot, reason);
+        self.quarantine(a.slot, reason.clone());
+        let outcome = self.failure_outcome(a.slot, reason);
         Self::record(&self.workers[a.slot], &a, lp.layer, outcome)
     }
 
@@ -1549,19 +1643,22 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
             QuarantineReason::SketchReject
                 | QuarantineReason::ReceiptRejected(_)
                 | QuarantineReason::Malformed(_)
+                | QuarantineReason::Flapping { .. }
         )
     }
 
-    fn failure_outcome(reason: &QuarantineReason) -> AttemptOutcome {
-        if Self::is_permanent(reason) {
-            AttemptOutcome::Quarantined(reason.clone())
-        } else {
-            AttemptOutcome::Suspect(reason.clone())
+    /// The outcome of a failed attempt of worker `i` after [`Self::quarantine`] recorded `reason`:
+    /// the state it ended in (a strike may have made it [`QuarantineReason::Flapping`]).
+    fn failure_outcome(&self, i: usize, reason: QuarantineReason) -> AttemptOutcome {
+        match &self.workers[i].state {
+            WorkerState::Quarantined(r) => AttemptOutcome::Quarantined(r.clone()),
+            _ => AttemptOutcome::Suspect(reason),
         }
     }
 
-    /// Re-admit only suspects whose cooldown elapsed and whose transport reconnect and fresh stage both
-    /// succeed. A failed probe starts a new cooldown and increments the consecutive strike count.
+    /// Re-admit only suspects whose cooldown (doubling per strike) elapsed and whose transport
+    /// reconnect and fresh stage both succeed. A failed probe starts a new cooldown and adds a strike;
+    /// re-admission keeps the strikes until a verified answer.
     fn recover_suspects(&mut self) -> Result<(), FailoverError<S>> {
         let now = Instant::now();
         let cooldown = self.cfg.suspect_cooldown;
@@ -1570,7 +1667,11 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
             .iter()
             .enumerate()
             .filter_map(|(i, w)| match &w.state {
-                WorkerState::Suspect { since, .. } if now.saturating_duration_since(*since) >= cooldown => Some(i),
+                WorkerState::Suspect { since, .. }
+                    if now.saturating_duration_since(*since) >= suspect_cooldown(cooldown, w.strikes) =>
+                {
+                    Some(i)
+                }
                 _ => None,
             })
             .collect();
@@ -1596,15 +1697,21 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
         }
         self.workers[i].abandoned = None;
         self.workers[i].lane = None;
-        self.workers[i].state = if Self::is_permanent(&reason) {
-            WorkerState::Quarantined(reason)
-        } else {
-            let strikes = match &self.workers[i].state {
-                WorkerState::Suspect { strikes, .. } => strikes.saturating_add(1),
-                _ => 1,
+        let w = &mut self.workers[i];
+        // Quarantine is permanent: a later transient failure (a lost hedge timing out) never
+        // downgrades it to suspect.
+        if !matches!(w.state, WorkerState::Quarantined(_)) {
+            w.state = if Self::is_permanent(&reason) {
+                WorkerState::Quarantined(reason)
+            } else {
+                w.strikes = w.strikes.saturating_add(1);
+                if w.strikes >= MAX_SUSPECT_STRIKES {
+                    WorkerState::Quarantined(QuarantineReason::Flapping { strikes: w.strikes })
+                } else {
+                    WorkerState::Suspect { reason, since: Instant::now() }
+                }
             };
-            WorkerState::Suspect { reason, since: Instant::now(), strikes }
-        };
+        }
         self.demote(i);
     }
 
@@ -1650,6 +1757,8 @@ mod tests {
         fault: Fault,
         staged: Mutex<HashMap<u64, (Vec<KskUpload>, PrestagedMask)>>,
         defenses: Mutex<HashMap<u64, StreamWorkerDefense>>,
+        /// Live chain slot the worker signs at (`max(chain, QAUTH.min_slot)`); `None` signs `min_slot`.
+        chain: Option<Arc<std::sync::atomic::AtomicU64>>,
     }
 
     impl InProcessWorker {
@@ -1661,7 +1770,14 @@ mod tests {
                 fault,
                 staged: Mutex::new(HashMap::new()),
                 defenses: Mutex::new(HashMap::new()),
+                chain: None,
             })
+        }
+
+        fn on_chain(seed: u8, server: &Arc<StreamReinsPireServer>, chain: &Arc<std::sync::atomic::AtomicU64>) -> Arc<Self> {
+            let mut w = Arc::try_unwrap(Self::new(seed, server, Fault::Honest)).ok().expect("fresh worker");
+            w.chain = Some(Arc::clone(chain));
+            Arc::new(w)
         }
     }
 
@@ -1694,7 +1810,7 @@ mod tests {
                 self.model_id,
                 query.layer as u32,
                 auth.seq,
-                auth.min_slot,
+                self.chain.as_ref().map_or(auth.min_slot, |c| c.load(Ordering::Acquire).max(auth.min_slot)),
                 auth.fee,
                 query,
                 upload,
@@ -2115,6 +2231,140 @@ mod tests {
         assert!(p.outbox().is_empty());
         let out = p.project(0, &x, SLOT + 1).expect("later successful recomputation unblocks projection");
         assert_eq!(out.output, expected);
+    }
+
+    /// Fable #10: the chain advances 500 slots during one generation while the caller keeps passing
+    /// its startup slot. With a [`SlotClock`] the honest worker, signing at the live chain slot,
+    /// stays live for every token; without one it becomes suspect for slot skew, never quarantined.
+    #[test]
+    fn stream_failover_honest_worker_stays_live_across_500_slots_of_chain_progress() {
+        use std::sync::atomic::AtomicU64;
+        let f = small();
+        let x = activations(&f, 5);
+        let expected = reference(&f, &x);
+        let chain = Arc::new(AtomicU64::new(SLOT));
+        let honest = InProcessWorker::on_chain(0x61, &f.server, &chain);
+        let mut p = pool(&f, vec![honest.clone()], 1, None, Duration::from_secs(30));
+        let feed = Arc::clone(&chain);
+        p.set_slot_clock(SlotClock::sourced(SLOT, Duration::from_secs(3600), move || {
+            Some(feed.load(Ordering::Acquire))
+        }));
+        p.prepare().unwrap();
+        for step in 1..=25u64 {
+            // 20 slots per token: twice `max_skew`, so every token needs the refresh path.
+            chain.store(SLOT + 20 * step, Ordering::Release);
+            let out = p.project(0, &x, SLOT).unwrap_or_else(|e| panic!("token {step}: {e}"));
+            assert_eq!(out.output, expected);
+            assert_eq!(out.attempts.len(), 1);
+            assert_eq!(p.worker_status(0), Some(WorkerStatus::Live));
+        }
+        assert_eq!(chain.load(Ordering::Acquire), SLOT + 500);
+        assert!(p.slot_clock().unwrap().now() >= SLOT + 500);
+        assert_eq!(p.stats().slot_refreshes, 25);
+
+        // The same progression without a clock: the receipt is valid but outside the window.
+        let chain2 = Arc::new(AtomicU64::new(SLOT + 500));
+        let honest2 = InProcessWorker::on_chain(0x62, &f.server, &chain2);
+        let mut q = pool(&f, vec![honest2], 1, None, Duration::from_secs(30));
+        q.prepare().unwrap();
+        match q.project(0, &x, SLOT) {
+            Err(FailoverError::NoLiveWorker { attempts }) => {
+                assert_eq!(attempts[0].outcome, AttemptOutcome::Suspect(QuarantineReason::SlotSkew));
+            }
+            other => panic!("expected slot skew, got {:?}", other.map(|o| o.worker)),
+        }
+        assert_eq!(q.worker_status(0), Some(WorkerStatus::Suspect(QuarantineReason::SlotSkew)));
+    }
+
+    struct AlwaysFailing(Arc<InProcessWorker>);
+
+    impl StreamWorker for AlwaysFailing {
+        fn worker_key(&self) -> [u8; 32] {
+            self.0.worker_key()
+        }
+        fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
+            self.0.stage(session_id, upload)
+        }
+        fn query(&self, _: u64, _: &StreamQuery, _: &SignedStreamQueryAuth) -> Result<WorkerReply, String> {
+            Err("connection reset".into())
+        }
+        fn drop_session(&self, session_id: u64) {
+            self.0.drop_session(session_id);
+        }
+    }
+
+    /// Fable R3 #4: strikes are read. A worker that fails transiently on every query is re-admitted
+    /// after each cooldown until `MAX_SUSPECT_STRIKES`, then quarantined as flapping for good.
+    #[test]
+    fn stream_failover_flapping_worker_is_quarantined_after_max_strikes() {
+        let f = small();
+        let x = activations(&f, 9);
+        let flaky: Arc<dyn StreamWorker> = Arc::new(AlwaysFailing(InProcessWorker::new(0x63, &f.server, Fault::Honest)));
+        let mut p = pool(&f, vec![flaky], 1, None, Duration::from_secs(30));
+        let base = Duration::from_millis(20);
+        p.cfg.suspect_cooldown = base;
+        p.prepare().unwrap();
+        for strike in 1..MAX_SUSPECT_STRIKES {
+            if strike > 1 {
+                thread::sleep(suspect_cooldown(base, strike - 1) + Duration::from_millis(5));
+            }
+            assert!(matches!(p.project(0, &x, SLOT), Err(FailoverError::NoLiveWorker { .. })));
+            assert_eq!(
+                p.worker_status(0),
+                Some(WorkerStatus::Suspect(QuarantineReason::WorkerError("connection reset".into()))),
+                "strike {strike}"
+            );
+        }
+        thread::sleep(suspect_cooldown(base, MAX_SUSPECT_STRIKES - 1) + Duration::from_millis(5));
+        match p.project(0, &x, SLOT) {
+            Err(FailoverError::NoLiveWorker { attempts }) => assert_eq!(
+                attempts.last().unwrap().outcome,
+                AttemptOutcome::Quarantined(QuarantineReason::Flapping { strikes: MAX_SUSPECT_STRIKES })
+            ),
+            other => panic!("expected NoLiveWorker, got {:?}", other.map(|o| o.worker)),
+        }
+        let flapping = Some(WorkerStatus::Quarantined(QuarantineReason::Flapping { strikes: MAX_SUSPECT_STRIKES }));
+        assert_eq!(p.worker_status(0), flapping);
+        p.prepare().unwrap();
+        assert!(p.project(0, &x, SLOT).is_err());
+        assert_eq!(p.worker_status(0), flapping, "no cooldown re-admits a flapping worker");
+        assert_eq!(suspect_cooldown(Duration::from_secs(30), 3), Duration::from_secs(120));
+        assert_eq!(suspect_cooldown(Duration::from_secs(30), 40), Duration::from_secs(480));
+    }
+
+    /// Fable R3 #3: a delayed exoneration from an earlier pending judgement never brings a worker
+    /// that was quarantined meanwhile back to live.
+    #[test]
+    fn stream_failover_late_exoneration_does_not_lift_quarantine() {
+        let f = small();
+        let x = activations(&f, 3);
+        let other = fixture_seeded(StreamParams::insecure_test(128), 512, 128, 4, 0xBAD5_EED0);
+        let lp = f.server.layer.public;
+        let mut stock = SketchStock::new();
+        stock.build_from_weights(&lp, &f.server.weight, 1).unwrap();
+        stock.push(0, DirectStreamSketch::build(&other.server.layer.public, &other.server.weight, &SeedSource::OsEntropy).unwrap());
+        let honest = InProcessWorker::new(0x64, &f.server, Fault::Honest);
+        let mut p = pool(&f, vec![honest], 0, None, Duration::from_secs(30));
+        p.supply = Box::new(stock);
+        let mut blind = (*f.model).clone();
+        for col in &mut blind.w_col_blocks {
+            col.pop();
+        }
+        p.add_layer(lp, f.server.mask_public.clone(), Arc::new(blind));
+        p.prepare().unwrap();
+        assert!(p.project(0, &x, SLOT).is_err());
+        assert_eq!(p.worker_status(0), Some(WorkerStatus::AwaitingJudgement));
+
+        let reason = QuarantineReason::WorkerError("refused layer registration".into());
+        p.quarantine_worker(0, QuarantineReason::Malformed(StreamReject::Shape));
+        p.quarantine_worker(0, reason);
+        let held = Some(WorkerStatus::Quarantined(QuarantineReason::Malformed(StreamReject::Shape)));
+        assert_eq!(p.worker_status(0), held, "a transient reason never downgrades quarantine");
+        assert_eq!(p.judge().unwrap()[0].verdict, Verdict::Unjudged);
+        assert_eq!(p.worker_status(0), held);
+        p.add_layer(lp, f.server.mask_public.clone(), Arc::clone(&f.model));
+        assert_eq!(p.judge().unwrap()[0].verdict, Verdict::SketchFault);
+        assert_eq!(p.worker_status(0), held);
     }
 
     #[test]

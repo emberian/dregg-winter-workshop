@@ -16,10 +16,13 @@
 //! reusing it as one would be a cross-protocol signature. A worker that wants its receipts to be
 //! slashable against its staked [`OperatorId`] additionally signs
 //! [`WorkerStreamReceipt::commitment`], a `CorruptStreamColumn` [`FraudStatement`] whose
-//! `session_id` is the channel, `round_or_step` the receipt `seq` and `payload_digest` the receipt
-//! digest. That commitment is harmless while the projection is honest. With it,
-//! [`WorkerStreamReceipt::to_fraud_envelope`] builds the envelope; two commitments to different
-//! receipts for one `(channel, seq)` are a self-contained equivocation proof; and
+//! `session_id` is the receipt's [`WorkerStreamReceipt::commitment_slot`] (the channel, refined by
+//! the matrix index for every matrix but the first), `round_or_step` the receipt `seq` and
+//! `payload_digest` the receipt digest. That commitment is harmless while the projection is
+//! honest. With it, [`WorkerStreamReceipt::to_fraud_envelope`] builds the envelope; two
+//! commitments to different receipts for one `(channel, matrix_idx, seq)` are a self-contained
+//! equivocation proof, while the limbs of one query (same channel and seq, one receipt per
+//! matrix) are not; and
 //! [`verify_stream_column_envelope`] checks that an envelope's `aux_evidence` opens with the
 //! signed receipt it commits to. Whether the committed column is actually wrong is decided by the
 //! column-dispute evidence that follows the receipt in `aux_evidence`, not by the envelope.
@@ -31,19 +34,31 @@ use std::path::{Path, PathBuf};
 
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use dregg_id::node::OperatorId;
-use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
+use dregg_id::slash::{
+    FraudKind, FraudProofEnvelope, FraudStatement, StatementDeployment,
+};
 use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
-use dreggference_wire::pq_receipt::{fraud_stmt_digest, PqAttestation};
-use dreggference_wire::receipt::{qauth_message, sha256, stream_attest_message, QAUTH_MESSAGE_LEN};
+use dreggference_wire::pq_receipt::{fraud_stmt_digest, fraud_stmt_digest_in, PqAttestation};
+use dreggference_wire::receipt::{
+    qauth_message, qauth_message_in, sha256, stream_attest_message, stream_attest_message_in,
+    DeploymentDomain, QAUTH_DEPLOYMENT_MESSAGE_LEN, QAUTH_MESSAGE_LEN,
+};
 
 use crate::receipt_pq::ReceiptPqKey;
+
+const COMMITMENT_SLOT_DOMAIN: &[u8] = b"DRGCHN/CSLOT/v1";
+
+fn statement_deployment(domain: &DeploymentDomain) -> StatementDeployment {
+    StatementDeployment::new(domain.program_id, domain.cluster_genesis)
+}
+
 use thiserror::Error;
 
 /// Default bounded cache size for [`WorkerEd448Signer`] (`65_536` recent `(channel, seq)` slots).
 pub const DEFAULT_SIGNER_CACHE_CAPACITY: usize = 65_536;
 
-const JOURNAL_MAGIC: &[u8; 8] = b"DRGWSG01";
-const JOURNAL_HEADER_LEN: usize = 8 + PUBLIC_KEY_LEN + 8 + 32; // 105 B
+const JOURNAL_MAGIC: &[u8; 8] = b"DRGWSG02";
+const JOURNAL_HEADER_LEN: usize = 8 + PUBLIC_KEY_LEN + 8 + 32 + 64; // 169 B
 const RECORD_KIND_COMMITMENT: u8 = 1;
 const RECORD_KIND_RETIRED: u8 = 2;
 const JOURNAL_RECORD_PAYLOAD_LEN: usize = 1 + 32 + 8 + 8 + 32 + 32 + SIGNATURE_LEN; // 227 B
@@ -116,6 +131,49 @@ impl WorkerQueryAuth {
 
     pub fn message(&self) -> [u8; QAUTH_MESSAGE_LEN] {
         qauth_message(&self.channel, self.seq, &self.query_root, &self.ksk_root, self.min_slot, self.fee)
+    }
+
+    /// Sign the same authorization under `QAUTH/v2` in a verifier-pinned deployment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_in(
+        deployment: &DeploymentDomain,
+        channel: [u8; 32],
+        seq: u64,
+        query_root: [u8; 32],
+        ksk_root: [u8; 32],
+        min_slot: u64,
+        fee: u64,
+        client_sk: &Ed448SigningKey,
+    ) -> Self {
+        let msg = qauth_message_in(deployment, &channel, seq, &query_root, &ksk_root, min_slot, fee);
+        Self {
+            channel,
+            seq,
+            query_root,
+            ksk_root,
+            min_slot,
+            fee,
+            client_pubkey: client_sk.verifying_key(),
+            signature: client_sk.sign(&msg),
+        }
+    }
+
+    pub fn message_in(&self, deployment: &DeploymentDomain) -> [u8; QAUTH_DEPLOYMENT_MESSAGE_LEN] {
+        qauth_message_in(
+            deployment,
+            &self.channel,
+            self.seq,
+            &self.query_root,
+            &self.ksk_root,
+            self.min_slot,
+            self.fee,
+        )
+    }
+
+    pub fn verify_in(&self, deployment: &DeploymentDomain) -> bool {
+        self.client_pubkey
+            .verify_strict(&self.message_in(deployment), &self.signature)
+            .is_ok()
     }
 
     pub fn verify(&self) -> bool {
@@ -232,6 +290,28 @@ impl WorkerStreamReceipt {
         sha256(&[WORKER_STREAM_RECEIPT_DOMAIN, &self.body()])
     }
 
+    pub fn digest_in(&self, deployment: &DeploymentDomain) -> [u8; 32] {
+        self.court_body().digest_in(sha256, deployment)
+    }
+
+    pub fn sign_in(self, deployment: &DeploymentDomain, worker_sk: &Ed448SigningKey) -> Self {
+        self.sign_with_in(deployment, worker_sk, &ReceiptPqKey::from_ed448(worker_sk))
+    }
+
+    pub fn sign_with_in(
+        mut self,
+        deployment: &DeploymentDomain,
+        worker_sk: &Ed448SigningKey,
+        pq_key: &ReceiptPqKey,
+    ) -> Self {
+        self.worker = worker_sk.verifying_key();
+        self.pq.pk = *pq_key.pk();
+        let digest = self.digest_in(deployment);
+        self.signature = worker_sk.sign(&stream_attest_message_in(deployment, &digest));
+        self.pq = pq_key.attest_in(deployment, &digest);
+        self
+    }
+
     /// [`Self::sign_with`] under the `ML-DSA-44` key derived from `worker_sk`.
     pub fn sign(self, worker_sk: &Ed448SigningKey) -> Self {
         self.sign_with(worker_sk, &ReceiptPqKey::from_ed448(worker_sk))
@@ -255,6 +335,14 @@ impl WorkerStreamReceipt {
             && self.pq.verify(&digest)
     }
 
+    pub fn verify_worker_sig_in(&self, deployment: &DeploymentDomain) -> bool {
+        let digest = self.digest_in(deployment);
+        self.worker
+            .verify_strict(&stream_attest_message_in(deployment, &digest), &self.signature)
+            .is_ok()
+            && self.pq.verify_in(deployment, &digest)
+    }
+
     /// Client acceptance before paying or decrypting: worker signature, client `QAUTH`, the
     /// `QAUTH` binding, distinct non-zero roots, `b*` parity with the response, and slot freshness.
     pub fn verify_against_client_auth(
@@ -268,6 +356,41 @@ impl WorkerStreamReceipt {
             return Err(WorkerReceiptError::BadSignature);
         }
         if !auth.verify() {
+            return Err(WorkerReceiptError::BadAuth);
+        }
+        if (self.channel, self.seq, self.fee, self.query_root, self.ksk_root)
+            != (auth.channel, auth.seq, auth.fee, auth.query_root, auth.ksk_root)
+        {
+            return Err(WorkerReceiptError::AuthMismatch);
+        }
+        if self.y_root == [0u8; 32] || self.b_star_root == [0u8; 32] || self.y_root == self.b_star_root {
+            return Err(WorkerReceiptError::DegenerateRoots);
+        }
+        if &self.b_star_root != response_b_star_root {
+            return Err(WorkerReceiptError::BStarMismatch);
+        }
+        if self.issued_slot < auth.min_slot
+            || observed_slot > self.issued_slot.saturating_add(max_skew)
+            || self.issued_slot > observed_slot.saturating_add(max_skew)
+        {
+            return Err(WorkerReceiptError::StaleSlot);
+        }
+        Ok(())
+    }
+
+    /// Deployment-bound client acceptance. Both signatures are checked in the same domain.
+    pub fn verify_against_client_auth_in(
+        &self,
+        deployment: &DeploymentDomain,
+        auth: &WorkerQueryAuth,
+        response_b_star_root: &[u8; 32],
+        observed_slot: u64,
+        max_skew: u64,
+    ) -> Result<(), WorkerReceiptError> {
+        if !self.verify_worker_sig_in(deployment) {
+            return Err(WorkerReceiptError::BadSignature);
+        }
+        if !auth.verify_in(deployment) {
             return Err(WorkerReceiptError::BadAuth);
         }
         if (self.channel, self.seq, self.fee, self.query_root, self.ksk_root)
@@ -353,17 +476,52 @@ impl WorkerStreamReceipt {
         Self::from_bytes(&full)
     }
 
+    /// The `session_id` of this receipt's commitment: one slot per `(channel, matrix_idx)`, so
+    /// the receipts a column-sharded worker signs for the limbs of one query (one per matrix,
+    /// same channel and seq) are distinct slots, not an equivocation. Matrix `0` keeps the bare
+    /// channel, which every commitment signed before limbs had slots of their own used.
+    pub fn commitment_slot(&self) -> [u8; 32] {
+        if self.matrix_idx == 0 {
+            self.channel
+        } else {
+            sha256(&[COMMITMENT_SLOT_DOMAIN, &self.channel, &self.matrix_idx.to_le_bytes()])
+        }
+    }
+
     /// The `CorruptStreamColumn` statement committing the worker's staked operator
     /// (`OperatorId::derive(worker, pq_root)`) to this receipt at `epoch`.
     pub fn commitment(&self, epoch: u64, pq_root: &[u8; 32]) -> FraudStatement {
         FraudStatement {
             kind: FraudKind::CorruptStreamColumn,
             epoch,
-            session_id: self.channel,
+            session_id: self.commitment_slot(),
             round_or_step: self.seq,
             accused_operator: OperatorId::derive(&self.worker, pq_root),
             payload_digest: self.digest(),
         }
+    }
+
+    pub fn commitment_in(
+        &self,
+        deployment: &DeploymentDomain,
+        epoch: u64,
+        pq_root: &[u8; 32],
+    ) -> FraudStatement {
+        FraudStatement {
+            payload_digest: self.digest_in(deployment),
+            ..self.commitment(epoch, pq_root)
+        }
+    }
+
+    pub(crate) fn sign_commitment_in(
+        &self,
+        deployment: &DeploymentDomain,
+        worker_sk: &Ed448SigningKey,
+        epoch: u64,
+        pq_root: &[u8; 32],
+    ) -> Ed448Signature {
+        self.commitment_in(deployment, epoch, pq_root)
+            .sign_in(&statement_deployment(deployment), worker_sk)
     }
 
     /// The worker's slashable commitment signature over [`Self::commitment`].
@@ -401,6 +559,26 @@ impl WorkerStreamReceipt {
             aux_evidence,
         }
     }
+
+    pub fn to_fraud_envelope_in(
+        &self,
+        deployment: &DeploymentDomain,
+        epoch: u64,
+        pq_root: [u8; 32],
+        commitment_sig: Ed448Signature,
+        fault_evidence: &[u8],
+    ) -> FraudProofEnvelope {
+        let mut aux_evidence = self.to_bytes().to_vec();
+        aux_evidence.extend_from_slice(fault_evidence);
+        FraudProofEnvelope {
+            accused_pk: self.worker,
+            pq_root,
+            stmt_a: self.commitment_in(deployment, epoch, &pq_root),
+            sig_a: commitment_sig,
+            equivocation_b: None,
+            aux_evidence,
+        }
+    }
 }
 
 /// Check a `CorruptStreamColumn` envelope's attribution: it verifies, and its `aux_evidence`
@@ -427,6 +605,32 @@ pub fn verify_stream_column_envelope(
     Ok((receipt, rest))
 }
 
+/// Deployment-bound form of [`verify_stream_column_envelope`].
+pub fn verify_stream_column_envelope_in(
+    deployment: &DeploymentDomain,
+    env: &FraudProofEnvelope,
+) -> Result<(WorkerStreamReceipt, &[u8]), WorkerReceiptError> {
+    env.verify_in(&statement_deployment(deployment))
+        .map_err(WorkerReceiptError::Envelope)?;
+    if env.stmt_a.kind != FraudKind::CorruptStreamColumn || env.equivocation_b.is_some() {
+        return Err(WorkerReceiptError::NotAReceiptCommitment);
+    }
+    let (head, rest) = env
+        .aux_evidence
+        .split_at_checked(WORKER_STREAM_RECEIPT_WIRE_BYTES)
+        .ok_or(WorkerReceiptError::NotAReceiptCommitment)?;
+    let receipt = WorkerStreamReceipt::from_bytes(head).ok_or(WorkerReceiptError::NotAReceiptCommitment)?;
+    if !receipt.verify_worker_sig_in(deployment) {
+        return Err(WorkerReceiptError::BadSignature);
+    }
+    if receipt.worker != env.accused_pk
+        || receipt.commitment_in(deployment, env.stmt_a.epoch, &env.pq_root) != env.stmt_a
+    {
+        return Err(WorkerReceiptError::NotAReceiptCommitment);
+    }
+    Ok((receipt, rest))
+}
+
 /// A self-contained stream fraud proof with the `DRGMLJF1` attestation of every statement.
 /// One attestation accompanies a computational column fault; an equivocation carries two.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -447,6 +651,28 @@ impl AttestedFraudProof {
     ) -> Self {
         Self {
             envelope: receipt.to_fraud_envelope(epoch, pq_root, commitment_sig, fault_evidence),
+            pq_a: commitment_pq,
+            pq_b: None,
+        }
+    }
+
+    pub fn for_column_in(
+        deployment: &DeploymentDomain,
+        receipt: &WorkerStreamReceipt,
+        epoch: u64,
+        pq_root: [u8; 32],
+        commitment_sig: Ed448Signature,
+        commitment_pq: PqAttestation,
+        fault_evidence: &[u8],
+    ) -> Self {
+        Self {
+            envelope: receipt.to_fraud_envelope_in(
+                deployment,
+                epoch,
+                pq_root,
+                commitment_sig,
+                fault_evidence,
+            ),
             pq_a: commitment_pq,
             pq_b: None,
         }
@@ -481,27 +707,88 @@ impl AttestedFraudProof {
         }
     }
 
+    pub fn for_equivocation_in(
+        deployment: &DeploymentDomain,
+        epoch: u64,
+        pq_root: [u8; 32],
+        a: (&WorkerStreamReceipt, Ed448Signature, PqAttestation),
+        b: (&WorkerStreamReceipt, Ed448Signature, PqAttestation),
+    ) -> Self {
+        let (rc_a, sig_a, pq_a) = a;
+        let (rc_b, sig_b, pq_b) = b;
+        let stmt_a = rc_a.commitment_in(deployment, epoch, &pq_root);
+        let stmt_b = rc_b.commitment_in(deployment, epoch, &pq_root);
+        let mut aux_evidence = Vec::with_capacity(2 * WORKER_STREAM_RECEIPT_WIRE_BYTES);
+        aux_evidence.extend_from_slice(&rc_a.to_bytes());
+        aux_evidence.extend_from_slice(&rc_b.to_bytes());
+        Self {
+            envelope: FraudProofEnvelope {
+                accused_pk: rc_a.worker,
+                pq_root,
+                stmt_a,
+                sig_a,
+                equivocation_b: Some((stmt_b, sig_b)),
+                aux_evidence,
+            },
+            pq_a,
+            pq_b: Some(pq_b),
+        }
+    }
+
     /// Verify the classical envelope, each statement's PQ attestation, and the signed receipt(s)
     /// whose keys must be reused by those attestations. No attestation can float free of its receipt.
     pub fn verify(&self) -> Result<(), WorkerReceiptError> {
-        if !self
-            .pq_a
-            .verify_fraud_statement(&fraud_stmt_digest(sha256, &self.envelope.stmt_a.to_bytes()))
-        {
+        self.verify_inner(None)
+    }
+
+    pub fn verify_in(&self, deployment: &DeploymentDomain) -> Result<(), WorkerReceiptError> {
+        self.verify_inner(Some(deployment))
+    }
+
+    fn verify_inner(
+        &self,
+        deployment: Option<&DeploymentDomain>,
+    ) -> Result<(), WorkerReceiptError> {
+        let pq_a_ok = match deployment {
+            Some(domain) => self.pq_a.verify_fraud_statement_in(
+                domain,
+                &fraud_stmt_digest_in(sha256, domain, &self.envelope.stmt_a.to_bytes()),
+            ),
+            None => self
+                .pq_a
+                .verify_fraud_statement(&fraud_stmt_digest(sha256, &self.envelope.stmt_a.to_bytes())),
+        };
+        if !pq_a_ok {
             return Err(WorkerReceiptError::BadFraudStatementPq);
         }
         match (&self.envelope.equivocation_b, self.pq_b) {
             (None, None) => {
-                let (receipt, _) = verify_stream_column_envelope(&self.envelope)?;
+                let (receipt, _) = match deployment {
+                    Some(domain) => verify_stream_column_envelope_in(domain, &self.envelope)?,
+                    None => verify_stream_column_envelope(&self.envelope)?,
+                };
                 if receipt.pq.pk != self.pq_a.pk {
                     return Err(WorkerReceiptError::BadFraudStatementPq);
                 }
             }
             (Some((stmt_b, _)), Some(pq_b)) => {
-                self.envelope.verify().map_err(WorkerReceiptError::Envelope)?;
+                match deployment {
+                    Some(domain) => self
+                        .envelope
+                        .verify_in(&statement_deployment(domain))
+                        .map_err(WorkerReceiptError::Envelope)?,
+                    None => self.envelope.verify().map_err(WorkerReceiptError::Envelope)?,
+                }
+                let pq_b_ok = match deployment {
+                    Some(domain) => pq_b.verify_fraud_statement_in(
+                        domain,
+                        &fraud_stmt_digest_in(sha256, domain, &stmt_b.to_bytes()),
+                    ),
+                    None => pq_b.verify_fraud_statement(&fraud_stmt_digest(sha256, &stmt_b.to_bytes())),
+                };
                 if self.envelope.stmt_a.kind != FraudKind::CorruptStreamColumn
                     || pq_b.pk != self.pq_a.pk
-                    || !pq_b.verify_fraud_statement(&fraud_stmt_digest(sha256, &stmt_b.to_bytes()))
+                    || !pq_b_ok
                 {
                     return Err(WorkerReceiptError::BadFraudStatementPq);
                 }
@@ -517,13 +804,23 @@ impl AttestedFraudProof {
                     .ok_or(WorkerReceiptError::NotAReceiptCommitment)?;
                 let rc_b = WorkerStreamReceipt::from_bytes(b_raw)
                     .ok_or(WorkerReceiptError::NotAReceiptCommitment)?;
-                if !rc_a.verify_worker_sig()
-                    || !rc_b.verify_worker_sig()
+                let (sigs_ok, commitment_a, commitment_b) = match deployment {
+                    Some(domain) => (
+                        rc_a.verify_worker_sig_in(domain) && rc_b.verify_worker_sig_in(domain),
+                        rc_a.commitment_in(domain, self.envelope.stmt_a.epoch, &self.envelope.pq_root),
+                        rc_b.commitment_in(domain, stmt_b.epoch, &self.envelope.pq_root),
+                    ),
+                    None => (
+                        rc_a.verify_worker_sig() && rc_b.verify_worker_sig(),
+                        rc_a.commitment(self.envelope.stmt_a.epoch, &self.envelope.pq_root),
+                        rc_b.commitment(stmt_b.epoch, &self.envelope.pq_root),
+                    ),
+                };
+                if !sigs_ok
                     || rc_a.worker != self.envelope.accused_pk
                     || rc_b.worker != self.envelope.accused_pk
-                    || rc_a.commitment(self.envelope.stmt_a.epoch, &self.envelope.pq_root)
-                        != self.envelope.stmt_a
-                    || rc_b.commitment(stmt_b.epoch, &self.envelope.pq_root) != *stmt_b
+                    || commitment_a != self.envelope.stmt_a
+                    || commitment_b != *stmt_b
                     || rc_a.pq.pk != self.pq_a.pk
                     || rc_b.pq.pk != pq_b.pk
                 {
@@ -687,6 +984,7 @@ pub struct WorkerEd448Signer {
     vk: Ed448VerifyingKey,
     epoch: u64,
     pq_root: [u8; 32],
+    deployment: Option<DeploymentDomain>,
     max_entries: usize,
     records: BTreeMap<([u8; 32], u64), SignedCommitmentRecord>,
     evict_order: BTreeSet<(u64, [u8; 32])>,
@@ -704,8 +1002,39 @@ impl WorkerEd448Signer {
             .expect("default capacity > 0")
     }
 
+    /// Create an in-memory signer whose receipt, commitment, and PQ signatures bind `deployment`.
+    pub fn new_in(
+        deployment: DeploymentDomain,
+        sk: Ed448SigningKey,
+        epoch: u64,
+        pq_root: [u8; 32],
+    ) -> Self {
+        Self::with_capacity_in(deployment, sk, epoch, pq_root, DEFAULT_SIGNER_CACHE_CAPACITY)
+            .expect("default capacity > 0")
+    }
+
     /// Create an in-memory guarded signer with explicit bounded cache capacity `max_entries >= 1`.
     pub fn with_capacity(
+        sk: Ed448SigningKey,
+        epoch: u64,
+        pq_root: [u8; 32],
+        max_entries: usize,
+    ) -> Result<Self, WorkerSignerError> {
+        Self::with_capacity_domain(None, sk, epoch, pq_root, max_entries)
+    }
+
+    pub fn with_capacity_in(
+        deployment: DeploymentDomain,
+        sk: Ed448SigningKey,
+        epoch: u64,
+        pq_root: [u8; 32],
+        max_entries: usize,
+    ) -> Result<Self, WorkerSignerError> {
+        Self::with_capacity_domain(Some(deployment), sk, epoch, pq_root, max_entries)
+    }
+
+    fn with_capacity_domain(
+        deployment: Option<DeploymentDomain>,
         sk: Ed448SigningKey,
         epoch: u64,
         pq_root: [u8; 32],
@@ -721,6 +1050,7 @@ impl WorkerEd448Signer {
             vk,
             epoch,
             pq_root,
+            deployment,
             max_entries,
             records: BTreeMap::new(),
             evict_order: BTreeSet::new(),
@@ -735,6 +1065,29 @@ impl WorkerEd448Signer {
     /// share a signing journal and self-equivocate, replaying all previously signed `(channel, seq)`
     /// records and retired watermarks, and compacting duplicate or retired entries on reload.
     pub fn open_persistent(
+        sk: Ed448SigningKey,
+        epoch: u64,
+        pq_root: [u8; 32],
+        path: impl AsRef<Path>,
+        max_entries: usize,
+    ) -> Result<Self, WorkerSignerError> {
+        Self::open_persistent_domain(None, sk, epoch, pq_root, path, max_entries)
+    }
+
+    /// Open a persistent signer whose journal and all signatures bind `deployment`.
+    pub fn open_persistent_in(
+        deployment: DeploymentDomain,
+        sk: Ed448SigningKey,
+        epoch: u64,
+        pq_root: [u8; 32],
+        path: impl AsRef<Path>,
+        max_entries: usize,
+    ) -> Result<Self, WorkerSignerError> {
+        Self::open_persistent_domain(Some(deployment), sk, epoch, pq_root, path, max_entries)
+    }
+
+    fn open_persistent_domain(
+        deployment: Option<DeploymentDomain>,
         sk: Ed448SigningKey,
         epoch: u64,
         pq_root: [u8; 32],
@@ -761,7 +1114,14 @@ impl WorkerEd448Signer {
         expected_hdr[8..8 + PUBLIC_KEY_LEN].copy_from_slice(vk.as_bytes());
         expected_hdr[8 + PUBLIC_KEY_LEN..8 + PUBLIC_KEY_LEN + 8]
             .copy_from_slice(&epoch.to_le_bytes());
-        expected_hdr[8 + PUBLIC_KEY_LEN + 8..].copy_from_slice(&pq_root);
+        expected_hdr[8 + PUBLIC_KEY_LEN + 8..8 + PUBLIC_KEY_LEN + 8 + 32]
+            .copy_from_slice(&pq_root);
+        let (program_id, cluster_genesis) = deployment
+            .map(|domain| (domain.program_id, domain.cluster_genesis))
+            .unwrap_or(([0u8; 32], [0u8; 32]));
+        expected_hdr[8 + PUBLIC_KEY_LEN + 8 + 32..8 + PUBLIC_KEY_LEN + 8 + 64]
+            .copy_from_slice(&program_id);
+        expected_hdr[8 + PUBLIC_KEY_LEN + 8 + 64..].copy_from_slice(&cluster_genesis);
 
         // Recover cleanly if a prior process crashed mid-compaction after syncing `.compact.tmp`.
         // Only promote `.compact.tmp` if the live journal is empty/corrupt OR `.compact.tmp`'s
@@ -812,6 +1172,7 @@ impl WorkerEd448Signer {
             vk,
             epoch,
             pq_root,
+            deployment,
             max_entries,
             records: BTreeMap::new(),
             evict_order: BTreeSet::new(),
@@ -1089,12 +1450,24 @@ impl WorkerEd448Signer {
         self.pq_root
     }
 
-    pub fn cached_record(&self, channel: &[u8; 32], seq: u64) -> Option<SignedCommitmentRecord> {
-        self.records.get(&(*channel, seq)).copied()
+    /// The record of commitment slot `slot` ([`WorkerStreamReceipt::commitment_slot`]) at `seq`.
+    pub fn cached_record(&self, slot: &[u8; 32], seq: u64) -> Option<SignedCommitmentRecord> {
+        self.records.get(&(*slot, seq)).copied()
     }
 
-    pub fn retired_through(&self, channel: &[u8; 32]) -> Option<u64> {
-        self.retired_through.get(channel).copied()
+    /// The retirement watermark of commitment slot `slot` ([`WorkerStreamReceipt::commitment_slot`]).
+    pub fn retired_through(&self, slot: &[u8; 32]) -> Option<u64> {
+        self.retired_through.get(slot).copied()
+    }
+
+    /// `receipt` with this signer's Ed448 and `ML-DSA-44` keys filled in, as
+    /// [`WorkerStreamReceipt::sign_with`] would: its [`WorkerStreamReceipt::digest`] is then the
+    /// digest the signed receipt will carry, so a caller can bind defense material to it before
+    /// spending the receipt's commitment slot.
+    pub fn bind_receipt_keys(&self, mut receipt: WorkerStreamReceipt) -> WorkerStreamReceipt {
+        receipt.worker = self.vk;
+        receipt.pq.pk = *self.pq_key.pk();
+        receipt
     }
 
     pub fn len(&self) -> usize {
@@ -1164,6 +1537,20 @@ impl WorkerEd448Signer {
         Ok(())
     }
 
+    /// Sign a non-equivocating worker-identity statement (for example a `DRGWADV1` discovery
+    /// advert) under the guarded Ed448 identity key. This is deliberately outside the commitment
+    /// journal: adverts are mutable discovery metadata, not slashable per-`(channel, seq)`
+    /// computational commitments, and their domain separation keeps the two signatures
+    /// non-interchangeable.
+    pub fn sign_identity_statement(&self, msg: &[u8], ctx: &[u8]) -> Ed448Signature {
+        self.sk.sign_ctx(ctx, msg).expect("worker identity context is short")
+    }
+
+    /// The `ML-DSA-44` receipt key derived from this Ed448 identity.
+    pub fn receipt_pq_key(&self) -> &ReceiptPqKey {
+        &self.pq_key
+    }
+
     /// Sign (or return the idempotently cached) `CorruptStreamColumn` commitment for `receipt`.
     ///
     /// - If `(receipt.channel, receipt.seq)` was already signed with identical `(issued_slot,
@@ -1185,8 +1572,12 @@ impl WorkerEd448Signer {
                 "commitment journal is broken after a failed append; reopen it before signing".into(),
             ));
         }
-        let payload_digest = receipt.digest();
-        let key = (receipt.channel, receipt.seq);
+        let payload_digest = match &self.deployment {
+            Some(domain) => receipt.digest_in(domain),
+            None => receipt.digest(),
+        };
+        let slot = receipt.commitment_slot();
+        let key = (slot, receipt.seq);
         if let Some(prev) = self.records.get(&key) {
             if prev.issued_slot == receipt.issued_slot
                 && prev.y_root == receipt.y_root
@@ -1199,7 +1590,7 @@ impl WorkerEd448Signer {
                 seq: receipt.seq,
             });
         }
-        if let Some(&retired) = self.retired_through.get(&receipt.channel) {
+        if let Some(&retired) = self.retired_through.get(&slot) {
             if receipt.seq <= retired {
                 return Err(WorkerSignerError::SlotRetired {
                     channel: receipt.channel,
@@ -1208,7 +1599,10 @@ impl WorkerEd448Signer {
                 });
             }
         }
-        let sig = receipt.sign_commitment(&self.sk, self.epoch, &self.pq_root);
+        let sig = match &self.deployment {
+            Some(domain) => receipt.sign_commitment_in(domain, &self.sk, self.epoch, &self.pq_root),
+            None => receipt.sign_commitment(&self.sk, self.epoch, &self.pq_root),
+        };
         let rec = SignedCommitmentRecord {
             issued_slot: receipt.issued_slot,
             y_root: receipt.y_root,
@@ -1216,8 +1610,8 @@ impl WorkerEd448Signer {
             signature: sig.0,
         };
         // Persist to disk BEFORE returning the signature so a crash cannot cause equivocation on restart.
-        self.append_journal(receipt.channel, receipt.seq, &rec)?;
-        self.insert_record(receipt.channel, receipt.seq, rec);
+        self.append_journal(slot, receipt.seq, &rec)?;
+        self.insert_record(slot, receipt.seq, rec);
         Ok(sig)
     }
 
@@ -1231,8 +1625,17 @@ impl WorkerEd448Signer {
         receipt: &WorkerStreamReceipt,
     ) -> Result<(Ed448Signature, dreggference_wire::pq_receipt::PqAttestation), WorkerSignerError> {
         let sig = self.sign_commitment(receipt)?;
-        let stmt = receipt.commitment(self.epoch, &self.pq_root);
-        Ok((sig, self.pq_key.attest_fraud_statement(&stmt)))
+        let attestation = match &self.deployment {
+            Some(domain) => {
+                let stmt = receipt.commitment_in(domain, self.epoch, &self.pq_root);
+                self.pq_key.attest_fraud_statement_in(domain, &stmt)
+            }
+            None => {
+                let stmt = receipt.commitment(self.epoch, &self.pq_root);
+                self.pq_key.attest_fraud_statement(&stmt)
+            }
+        };
+        Ok((sig, attestation))
     }
 
     /// Atomically sign a [`WorkerStreamReceipt`] (`DRGCHN/SATTS/v1`) AND its crash-persistent
@@ -1242,7 +1645,10 @@ impl WorkerEd448Signer {
         &mut self,
         receipt: WorkerStreamReceipt,
     ) -> Result<(WorkerStreamReceipt, Ed448Signature, PqAttestation), WorkerSignerError> {
-        let signed_receipt = receipt.sign_with(&self.sk, &self.pq_key);
+        let signed_receipt = match &self.deployment {
+            Some(domain) => receipt.sign_with_in(domain, &self.sk, &self.pq_key),
+            None => receipt.sign_with(&self.sk, &self.pq_key),
+        };
         let (commit_sig, commitment_pq) = self.sign_commitment_pq(&signed_receipt)?;
         Ok((signed_receipt, commit_sig, commitment_pq))
     }
@@ -1349,6 +1755,39 @@ mod tests {
         assert_eq!(rc.verify_against_client_auth(&foreign, &[0x22; 32], 1_001, 32), Err(WorkerReceiptError::AuthMismatch));
         assert_eq!(rc.verify_against_client_auth(&auth, &[0x23; 32], 1_001, 32), Err(WorkerReceiptError::BStarMismatch));
         assert_eq!(rc.verify_against_client_auth(&auth, &[0x22; 32], 2_000, 32), Err(WorkerReceiptError::StaleSlot));
+    }
+
+    /// A column-sharded worker answers every limb of one query (same channel and seq, one
+    /// matrix each) with its own receipt. The signer must sign all of them, and their commitments
+    /// must not form an on-chain equivocation pair; two receipts for one limb still are refused.
+    #[test]
+    fn limbs_of_one_query_are_distinct_commitment_slots() {
+        let (_, worker, _, rc) = fixture();
+        let (epoch, pq_root) = (4u64, [0x77; 32]);
+        let mut signer = WorkerEd448Signer::new(worker.clone(), epoch, pq_root);
+        let limb = |matrix_idx: u32| {
+            let mut r = rc;
+            r.matrix_idx = matrix_idx;
+            r.y_root = [matrix_idx as u8 + 1; 32];
+            r.sign(&worker)
+        };
+        let (a, b, first) = (limb(3), limb(4), limb(0));
+        let sig_a = signer.sign_commitment(&a).unwrap();
+        let sig_b = signer.sign_commitment(&b).unwrap();
+        signer.sign_commitment(&first).unwrap();
+        assert_eq!(first.commitment_slot(), first.channel);
+        assert_ne!(a.commitment_slot(), b.commitment_slot());
+        let (stmt_a, stmt_b) = (a.commitment(epoch, &pq_root), b.commitment(epoch, &pq_root));
+        assert!(stmt_a.session_id != stmt_b.session_id);
+        assert!(verify_equivocation(&worker.verifying_key(), &pq_root, &stmt_a, &sig_a, &stmt_b, &sig_b).is_err());
+
+        let mut other = a;
+        other.y_root = [0xEE; 32];
+        let other = other.sign(&worker);
+        assert_eq!(
+            signer.sign_commitment(&other),
+            Err(WorkerSignerError::EquivocationRefused { channel: rc.channel, seq: rc.seq })
+        );
     }
 
     #[test]
@@ -1499,7 +1938,7 @@ mod tests {
             reopened.sign_commitment(&r).unwrap();
         }
         assert_eq!(reopened.len(), 2);
-        assert_eq!(reopened.retired_through(&rc.channel), Some(13));
+        assert_eq!(reopened.retired_through(&rc.commitment_slot()), Some(13));
         assert_eq!(
             reopened.sign_commitment(&rc),
             Err(WorkerSignerError::SlotRetired {
@@ -1539,7 +1978,7 @@ mod tests {
             JOURNAL_HEADER_LEN + 3 * JOURNAL_RECORD_LEN,
             "compaction must shrink 7 records down to 1 retired watermark + 2 active entries"
         );
-        assert_eq!(compacted.retired_through(&rc.channel), Some(13));
+        assert_eq!(compacted.retired_through(&rc.commitment_slot()), Some(13));
         assert_eq!(
             compacted.sign_commitment(&rc),
             Err(WorkerSignerError::SlotRetired {
@@ -1555,7 +1994,7 @@ mod tests {
             WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 2)
                 .unwrap();
         assert_eq!(reloaded_twice.len(), 2);
-        assert_eq!(reloaded_twice.retired_through(&rc.channel), Some(13));
+        assert_eq!(reloaded_twice.retired_through(&rc.commitment_slot()), Some(13));
         assert_eq!(
             reloaded_twice.sign_commitment(&rc),
             Err(WorkerSignerError::SlotRetired {
