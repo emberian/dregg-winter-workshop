@@ -49,58 +49,13 @@ impl IntProj {
         Self { codes: p.codes.clone(), q: p.scales.iter().map(|&s| qint(s as f64, FQ)).collect(), signs: p.signs.clone(), n: p.rows, k: p.cols }
     }
 
-    /// `[X] W^T` on one share: each 61-bit share entry is split into 8 unsigned byte planes; per
-    /// `(row, 128-group)` the eight `u8 x s8` dot products accumulate exactly in `i32` (`|.| <= 128 * 255`),
-    /// recombine by shifts into an `i128`, reduce once into `Fp61`, and take the group scale.
+    /// `[X] W^T` on one share over `Fp61`, dispatched through the multithreaded 4x15-bit SIMD
+    /// (`AVX-512 BW` / `AVX2` / `AArch64 ASIMD`) ternary GEMM in `dark_3pc_core::mpc::ring::linear`.
     pub fn gemm(&self, x: &[u64], t: usize) -> Vec<u64> {
         let (n, k) = (self.n, self.k);
-        let g = k / GROUP;
         assert_eq!(x.len(), t * k);
         assert_eq!(self.codes.len(), n * k, "IntProj::gemm on a projection this custodian does not hold (--mode s)");
-        let mut planes = vec![0u8; t * 8 * k];
-        for r in 0..t {
-            for c in 0..k {
-                let v = x[r * k + c];
-                for l in 0..8 {
-                    planes[(r * 8 + l) * k + c] = (v >> (8 * l)) as u8;
-                }
-            }
-        }
-        const NB: usize = 32;
-        let blocks = par_map(n.div_ceil(NB), |cb| {
-            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-            let mut out = vec![0u64; t * (n1 - n0)];
-            for j in n0..n1 {
-                let cr = &self.codes[j * k..(j + 1) * k];
-                let qr = &self.q[j * g..(j + 1) * g];
-                for r in 0..t {
-                    let mut acc = 0u64;
-                    for gi in 0..g {
-                        let cs = &cr[gi * GROUP..(gi + 1) * GROUP];
-                        let mut p: i128 = 0;
-                        for l in 0..8 {
-                            let pl = &planes[(r * 8 + l) * k + gi * GROUP..(r * 8 + l) * k + (gi + 1) * GROUP];
-                            let mut s = 0i32;
-                            for c in 0..GROUP {
-                                s += cs[c] as i32 * pl[c] as i32;
-                            }
-                            p += (s as i128) << (8 * l);
-                        }
-                        acc = fp61_add(acc, fp61_mul(fp_from_i128(p), qr[gi]));
-                    }
-                    out[r * (n1 - n0) + (j - n0)] = acc;
-                }
-            }
-            out
-        });
-        let mut y = vec![0u64; t * n];
-        for (cb, blk) in blocks.into_iter().enumerate() {
-            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-            for r in 0..t {
-                y[r * n + n0..r * n + n1].copy_from_slice(&blk[r * (n1 - n0)..(r + 1) * (n1 - n0)]);
-            }
-        }
-        y
+        dark_3pc_core::mpc::ring::linear::gemm_fp61_i8_u64_scales(&self.codes, &self.q, n, k, x, t)
     }
 
     /// The matrix the secret-weight path multiplies by (`n x k`): `W_eff[j] = signs * H(W_int[j])` with

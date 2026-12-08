@@ -47,6 +47,7 @@ use dark_nonlin::turboshake::turboshake128;
 use dark_nonlin::vec_spline3pc::{blend_adjacent_leaf_slots, VecSplineTable};
 
 mod dealerfree;
+pub mod gemm_m61;
 pub mod vgates;
 pub mod rnsgates;
 pub mod rnsspline;
