@@ -84,13 +84,22 @@
 //! check aborted there, by the input). The layer's calibration keeps the `rsqrt` inputs below the table top with
 //! margin and the activation tables far from their edges; nothing in the gate enforces the window.
 //!
+//! ## Preprocessed spline (`--dealer-free`, [`Party::spline_pre`])
+//! Keys, masks and mask bits come from the distributed generation ([`dealerfree`]), in which the two evaluators of a
+//! run are the parties that could cheat: each feeds its own mask and point bits and its own shares of the payload.
+//! Every run is therefore bound by the bit-dealt spline's tests on the generation's authenticated bits (bit check,
+//! MAC half, one-hot, support, unit, point, payload), under public coins tossed after the generation. Two runs under
+//! helpers `d` and `d + 1` are still made and compared as below; with both bound, the comparison has no deviation
+//! left to be selective about.
+//!
 //! ## Old dual spline (`--spline-dual`, and `--dealer-free`)
 //! Every spline runs under two dealers. Each run evaluates bucket `b` or `b + 1` of the input (depending on its own
 //! mask), so `|y_1 - y_2|` is range-checked against the table's adjacent-bucket discrepancy `dmax`
 //! ([`adjacent_discrepancy`]). **This check has a selective failure**: a corrupt dealer whose key point is one bucket
 //! off is accepted where the function is flat and rejected where it is steep (test `falsifier_spline_selective_failure`:
-//! abort rate `0` against `1`). Under `--dealer-free` (keys from the distributed generation, no key dealer to bind)
-//! splines still use it.
+//! abort rate `0` against `1`). Alone it does not bind a mask to its key either: a custodian that evaluates both runs
+//! and moves both masks by `K / 2` makes them agree on the bucket half the table away (test
+//! `dealer_free_spline_rejects_a_mask_moved_off_its_key`).
 //!
 //! ## Polynomial checks ([`Party::poly_check`])
 //! `P(x) = prod_r (x - r) = 0` for public roots: the dealer deals an authenticated power tuple
@@ -857,29 +866,19 @@ impl Party {
     /// evaluators open `z = tr + u` (MAC-checked), evaluate the dealer's key for `r = u mod 2^R` at
     /// `hat = (z - bnd) mod 2^R` with `z` reduced to `[2 bnd, p)`, and read the MAC from the second half of the
     /// payload, `(Delta_a + Delta_b) (1, r_low, ...)`.
-    ///
-    /// With `pre` (`--dealer-free`), the keys, `u` and the MAC base of `u` come from the preprocessing phase
-    /// ([`super::dealerfree`]); `d` only hands its share of `tr` to the evaluators.
-    fn spline_lin(&mut self, spec: &SplineSpec, tr: &Au, bnd: u64, d: usize, pre: Option<super::dealerfree::PreSpline>) -> Au {
+    fn spline_lin(&mut self, spec: &SplineSpec, tr: &Au, bnd: u64, d: usize) -> Au {
         let n = tr.len();
         let t0 = &spec.tables[0];
         let rmask = t0.ring_mask() as u64;
         let l = t0.payload_len();
         let kb = t0.buckets();
         let fbits = t0.frac_bits;
-        let kb_cw = VdpfKey::key_bytes(t0.k_bits, 2 * l) - 16 + if pre.is_some() { 4 } else { 0 };
+        let kb_cw = VdpfKey::key_bytes(t0.k_bits, 2 * l) - 16;
         let tab = |i: usize| -> &VecSplineTable { &spec.tables[spec.tab_of.map(|v| v[i] as usize).unwrap_or(0)] };
         const CH: usize = 512;
         let chunks = n.div_ceil(CH);
         let (c, d, a, b) = self.begin(Some(d));
         let me = self.id;
-        if let Some(p) = &pre {
-            assert_eq!(p.d, d);
-        }
-        if me == d && pre.is_some() {
-            self.open_masked_dealer(d, tr);
-            return Au::zeros(n);
-        }
         if me == d {
             let (pa, pb, own) = (self.pair[a], self.pair[b], self.own);
             let kd = fp61_add(self.dk[a], self.dk[b]);
@@ -946,11 +945,7 @@ impl Party {
             return Au::zeros(n);
         }
         let lead = me == a;
-        let (off, us, roots, base) = if let Some(p) = pre {
-            let pd = p.data.expect("evaluator slot without correlations");
-            assert_eq!(pd.cws.len(), n * kb_cw);
-            (pd.cws, pd.u, pd.roots, pd.u_mac_base)
-        } else {
+        let (off, us, roots, base) = {
             let off = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
             assert_eq!(off.len(), n * kb_cw + if lead { 0 } else { 16 * n });
             let pd = self.pair[d];
@@ -1028,6 +1023,196 @@ impl Party {
             yv[0] = fp61_add(yv[0], TAMPER_DELTA);
         }
         Au { v: yv, m: ym }
+    }
+
+    /// Preprocessed spline run (`--dealer-free`): keys, mask `u`, its bits and the MAC-half mask `rho` come from the
+    /// distributed generation ([`super::dealerfree`]), in which each evaluator of the run chose its own inputs. An
+    /// evaluator can feed point bits other than its tree's, or shift its share of `u`, of the payload or of the leaf
+    /// one-hot vector, each with a consistent MAC (the MACs are built on the same inputs). So the run is bound here,
+    /// by the tests of the bit-dealt spline ([`Party::spline_x`], module doc) on the generation's authenticated bits:
+    /// 1. **MAC half:** `X + rho` opened, MAC-checked.
+    /// 2. **Bits:** every mask bit satisfies `b^2 = b`. `u` is a fixed linear form of them, so the opened mask is the
+    ///    one they spell: `r_low = sum_(i < F) 2^i b_i`, `alpha = sum_t 2^t b_(F + t)`.
+    /// 3. **One-hot, support, unit:** `A_0^2 - B_0`, `A_lambda - C_lambda A_0`, `C_0 - 1`.
+    /// 4. **Point:** `I - alpha = 0` for `I = sum_i i u_i`: the key's point is the one the mask was built on.
+    /// 5. **Payload:** `C_m - r_low^m = 0` for every `m >= 1`.
+    /// Here the adversary is an evaluator, which holds every pair seed of the run, so the challenges `coin`
+    /// (`chi`, `chi'`, `lambda_1..`) are public coins tossed after the generation ([`Party::coin_commit`]); the
+    /// products are verified PCG products. All of it is on preprocessed material: no abort depends on `tr`.
+    fn spline_pre(&mut self, spec: &SplineSpec, tr: &Au, bnd: u64, d: usize, pre: super::dealerfree::PreSpline, coin: &[u64]) -> Au {
+        assert!(self.dealer_free, "spline_pre: preprocessed runs exist only under --dealer-free");
+        let n = tr.len();
+        let t0 = &spec.tables[0];
+        let rmask = t0.ring_mask() as u64;
+        let l = t0.payload_len();
+        let kb = t0.buckets();
+        let (fbits, kbits) = (t0.frac_bits, t0.k_bits);
+        let kb_cw = VdpfKey::key_bytes(kbits, 2 * l) - 16 + 4;
+        let tab = |i: usize| -> &VecSplineTable { &spec.tables[spec.tab_of.map(|v| v[i] as usize).unwrap_or(0)] };
+        const CH: usize = 512;
+        let chunks = n.div_ceil(CH);
+        let (_, d, a, _) = self.begin(Some(d));
+        let me = self.id;
+        assert_eq!(pre.d, d);
+        let tb = pre.shape.total_bits();
+        assert_eq!(coin.len(), l + 1);
+        let (chi, chi2, lam) = (coin[0], coin[1], &coin[2..]);
+        // Check scalars per element: `X`, `A_0`, `B_0`, `C_0`, `I`, `A_lambda`, `C_lambda`, then `C_1..C_(l-1)`.
+        let nf = 7 + (l - 1);
+        let (y, bits, rho, sc) = if me == d {
+            self.open_masked_dealer(d, tr);
+            (Au::zeros(n), Au::zeros(n * tb), Au::zeros(n), vec![Au::zeros(n); nf])
+        } else {
+            let lead = me == a;
+            let pd = pre.data.expect("evaluator slot without correlations");
+            assert_eq!(pd.cws.len(), n * kb_cw);
+            assert_eq!((pd.bits.len(), pd.bit_mac_base.len(), pd.rho.len()), (n * tb, n * tb, n));
+            let bits = Au { m: self.mac_of(d, &pd.bit_mac_base, &pd.bits), v: pd.bits };
+            let rho = Au { m: self.mac_of(d, &pd.rho_mac_base, &pd.rho), v: pd.rho };
+            let mu_ = self.mac_of(d, &pd.u_mac_base, &pd.u);
+            let (zraw, mz, _) = self.open_masked(d, tr, &pd.u, &mu_, &[], "spline_open");
+            self.record(d, &zraw, &mz);
+            let hats: Vec<u32> = zraw
+                .iter()
+                .map(|&z| {
+                    let zt = fp61_add(z, bnd);
+                    assert!(zt >= 2 * bnd, "custodian {me}: ambiguous spline opening (honest abort, probability 2 bnd / p per gate)");
+                    ((zt - bnd) & rmask) as u32
+                })
+                .collect();
+            let powers = |x: u64, len: usize| -> Vec<u64> {
+                let mut v = Vec::with_capacity(len);
+                let mut acc = 1u64;
+                for _ in 0..len {
+                    v.push(acc);
+                    acc = fp61_mul(acc, x);
+                }
+                v
+            };
+            let pw = powers(chi, kb);
+            let pw2: Vec<u64> = pw.iter().map(|&x| fp61_mul(x, x)).collect();
+            // `chi'^(j + 1)`: no coefficient is a constant, so an error in `rho`'s MAC cannot cancel one on an entry.
+            let xp: Vec<u64> = powers(chi2, l * kb).into_iter().map(|v| fp61_mul(v, chi2)).collect();
+            let idx: Vec<u64> = (0..kb as u64).collect();
+            let party_bit = if lead { 0u8 } else { 1u8 };
+            let kdd = self.dk[d];
+            let g = &self.ggm;
+            let (cws, roots) = (&pd.cws, &pd.roots);
+            // Per element: `y`, then the `nf` check scalars, each as (value part, MAC part).
+            let res: Vec<Vec<Vec<(u64, u64)>>> = par_map(chunks, |chn| {
+                let mut scr = VdpfScratch::new();
+                let mut full = vec![0u64; kb * 2 * l];
+                (chn * CH..((chn + 1) * CH).min(n))
+                    .map(|i| {
+                        let t = tab(i);
+                        // the evaluator's root has its control bit cleared; `from_cw_bytes` refuses a root with it set (41f1117)
+                        let mut root = roots[i];
+                        root[0] &= 0xfe;
+                        let key = VdpfKey::from_cw_bytes(t.k_bits, 2 * l, party_bit, root, &cws[i * kb_cw..(i + 1) * kb_cw]).expect("cw");
+                        vdpf_eval_full_into(g, &key, &mut full, &mut scr);
+                        let hat = hats[i];
+                        let top = (hat >> fbits) as usize;
+                        let hl = (hat as u64) & ((1u64 << fbits) - 1);
+                        let hp: Vec<u64> = (0..=t.degree).map(|e| fpow(hl, e)).collect();
+                        let mut out = vec![(0u64, 0u64); 1 + nf];
+                        for half in 0..2 {
+                            let comp = |m: usize| &full[(half * l + m) * kb..(half * l + m + 1) * kb];
+                            let sum = |v: &[u64]| v.iter().fold(0u64, |s, &e| fp61_add(s, e));
+                            let mut vals = vec![0u64; 1 + nf];
+                            for m in 0..l {
+                                for j in m..l {
+                                    let cf = fp61_mul(binom(j, m), hp[j - m]);
+                                    let cf = if m % 2 == 1 { fp61_sub(0, cf) } else { cf };
+                                    vals[0] = fp61_add(vals[0], fp61_mul(cf, fp61_dot_rot(comp(m), &t.c[j], top)));
+                                }
+                                vals[1] = fp61_add(vals[1], fp61_dot_lazy(comp(m), &xp[m * kb..(m + 1) * kb]));
+                            }
+                            let u0 = comp(0);
+                            vals[2] = fp61_dot_lazy(u0, &pw);
+                            vals[3] = fp61_dot_lazy(u0, &pw2);
+                            vals[4] = sum(u0);
+                            vals[5] = fp61_dot_lazy(u0, &idx);
+                            for m in 1..l {
+                                let cm = sum(comp(m));
+                                vals[6] = fp61_add(vals[6], fp61_mul(lam[m - 1], fp61_dot_lazy(comp(m), &pw)));
+                                vals[7] = fp61_add(vals[7], fp61_mul(lam[m - 1], cm));
+                                vals[7 + m] = cm;
+                            }
+                            for (o, &v) in out.iter_mut().zip(&vals) {
+                                if half == 0 {
+                                    o.0 = v;
+                                } else {
+                                    o.1 = v;
+                                }
+                            }
+                        }
+                        // MAC share of each linear form: its MAC-half part plus `Delta_d` times its value part.
+                        for o in out.iter_mut() {
+                            o.1 = fp61_add(o.1, fp61_mul(kdd, o.0));
+                        }
+                        out
+                    })
+                    .collect()
+            });
+            let res: Vec<Vec<(u64, u64)>> = res.into_iter().flatten().collect();
+            let col = |k: usize| Au { v: res.iter().map(|r| r[k].0).collect(), m: res.iter().map(|r| r[k].1).collect() };
+            let mut y = col(0);
+            if lead && self.fire("spline_eval") {
+                y.v[0] = fp61_add(y.v[0], TAMPER_DELTA);
+            }
+            (y, bits, rho, (1..=nf).map(col).collect())
+        };
+        let tested = self.checks.bind;
+        // 1. MAC half.
+        let bk = self.checks.mac;
+        self.checks.mac = bk && tested;
+        let _ = self.open_pair(d, &sc[0].add(&rho), "spline_xopen");
+        self.checks.mac = bk;
+        // 2. Bits.
+        self.poly_check_if(&bits, &[0, 1], d, false, "bit_tuple", self.checks.bits);
+        if self.checks.bits {
+            self.bit_checked += n as u64;
+        }
+        let bitsum = |lo: usize, hi: usize| -> Au {
+            let f = |w: &[u64]| -> Vec<u64> { w.chunks_exact(tb).map(|ch| ch[lo..hi].iter().enumerate().fold(0u64, |acc, (j, &v)| fp61_add(acc, fp61_mul(1u64 << j, v)))).collect() };
+            Au { v: f(&bits.v), m: f(&bits.m) }
+        };
+        let r_low = bitsum(0, fbits);
+        let alpha = bitsum(fbits, fbits + kbits);
+        let (a0, b0, c0, ii, al, cl) = (&sc[1], &sc[2], &sc[3], &sc[4], &sc[5], &sc[6]);
+        let sub = |x: &Au, y: &Au| Au { v: vsub(&x.v, &y.v), m: vsub(&x.m, &y.m) };
+        // 3. Products `A_0^2`, `C_lambda A_0` and the powers `r_low^2..r_low^(l-1)`.
+        let (mut px, mut py) = (a0.clone(), a0.clone());
+        px.extend(cl);
+        py.extend(a0);
+        if l >= 3 {
+            px.extend(&r_low);
+            py.extend(&r_low);
+        }
+        let ident: Vec<u32> = (0..px.len() as u32).collect();
+        let prod = self.mul_map_at(&px, &py, &ident, None);
+        let mut rpow = vec![r_low.clone()];
+        if l >= 3 {
+            rpow.push(prod.range(2 * n..3 * n));
+        }
+        let ident: Vec<u32> = (0..n as u32).collect();
+        for m in 3..l {
+            let next = self.mul_map_at(&rpow[m - 2], &r_low, &ident, None);
+            rpow.push(next);
+        }
+        // 4. Zero tests.
+        let mut zt = sub(&prod.range(0..n), b0);
+        zt.extend(&sub(al, &prod.range(n..2 * n)));
+        zt.extend(&self.add_const(c0, fp61_sub(0, 1)));
+        zt.extend(&sub(ii, &alpha));
+        for m in 1..l {
+            zt.extend(&sub(&sc[6 + m], &rpow[m - 1]));
+        }
+        if tested {
+            self.zero_test(&zt);
+        }
+        self.spline_bound += n as u64;
+        y
     }
 
     /// Bit-dealt spline (the default): one run whose dealt material is checked independently of the data (module
@@ -1319,17 +1504,21 @@ impl Party {
             let d1 = (self.call % 3) as usize;
             return self.spline_x(spec, &tr, bnd, d1);
         }
-        let (d1, p1, p2) = if self.dealer_free {
+        let (y1, y2) = if self.dealer_free {
             let base = dark_nonlin::dpf_dkg3::Shape::of(t0);
             let p1 = self.next_preprocessed_spline(base, n);
             let p2 = self.next_preprocessed_spline(base, n);
             assert_eq!(p2.d, (p1.d + 1) % 3, "preprocessed helpers out of order");
-            (p1.d, Some(p1), Some(p2))
+            // Challenges of the binding tests of both runs: public coins, committed and opened now, after every key
+            // and mask bit of the two slots is fixed.
+            let commit = self.coin_commit("spline-pre/chal");
+            let coin = self.coin_reveal(commit, t0.payload_len() + 1);
+            let d1 = p1.d;
+            (self.spline_pre(spec, &tr, bnd, d1, p1, &coin), self.spline_pre(spec, &tr, bnd, (d1 + 1) % 3, p2, &coin))
         } else {
-            ((self.call % 3) as usize, None, None)
+            let d1 = (self.call % 3) as usize;
+            (self.spline_lin(spec, &tr, bnd, d1), self.spline_lin(spec, &tr, bnd, (d1 + 1) % 3))
         };
-        let y1 = self.spline_lin(spec, &tr, bnd, d1, p1);
-        let y2 = self.spline_lin(spec, &tr, bnd, (d1 + 1) % 3, p2);
         if self.checks.dual {
             // The two runs evaluate bucket `b` or `b + 1` (depending on each mask's low bits), so their outputs differ
             // by at most the adjacent-bucket discrepancy `dmax`; check `|y_1 - y_2| <= dmax`.
@@ -1733,6 +1922,118 @@ mod tests {
         assert_eq!((rate(&r[0]), rate(&r[1])), (0.0, 0.0));
         let wrong = r[1].iter().flatten().filter(|&&y| !spline_candidates(x_steep).contains(&fp_from_i128(y as i128))).count();
         assert_eq!(wrong, r[1].len(), "the non-bits give a wrong steep output when unchecked");
+    }
+
+    /// Three dealer-free custodians on threads over a temp-dir mesh; `f` runs on each.
+    fn run3_dealer_free<R: Send + 'static>(tag: &str, f: impl Fn(&mut Party) -> R + Send + Sync + Copy + 'static) -> Vec<R> {
+        let dir = std::env::temp_dir().join(format!("vg-df-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+        let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let (dir, tag) = (dir.clone(), tag.to_string());
+                std::thread::spawn(move || {
+                    let seed = |i: usize, j: usize| -> [u8; 32] {
+                        let mut h = [0u8; 32];
+                        turboshake128(format!("vg-df/{tag}/{}/{}", i.min(j), i.max(j)).as_bytes(), 0x1F, &mut h);
+                        h
+                    };
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(id, j) });
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, seed(id, id + 10));
+                    p.dealer_free = true;
+                    f(&mut p)
+                })
+            })
+            .collect();
+        let out = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        drop(client.join().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    /// Three one-element dealer-free spline calls on `x` after one preprocessing of all three. Per call: the opened
+    /// output, or `None` if a custodian aborted in it. A tampering custodian `c` deviates in the generation of the one
+    /// call it evaluates twice, call `c + 1 mod 3`.
+    fn dealer_free_splines(tag: &str, tamper: Option<(&'static str, usize)>, bind: bool, x: i64) -> Vec<Option<i64>> {
+        let per = run3_dealer_free(tag, move |p| {
+            p.checks.bind = bind;
+            if let Some((class, who)) = tamper {
+                if who == p.id {
+                    p.tamper = Some(class.into());
+                }
+            }
+            p.preprocess_splines(&[(dark_nonlin::dpf_dkg3::Shape::of(spline_table()), 1); 3]);
+            let share = if p.id == 0 { fp_from_i128(x as i128) } else { 0 };
+            (0..3)
+                .map(|_| {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let xa = p.auth3(&[share]);
+                        let tabs = std::slice::from_ref(spline_table());
+                        let spec = SplineSpec { tables: tabs, tab_of: None, in_frac: 19, val_bits: 21 };
+                        let y = p.spline_v(&spec, &xa);
+                        p.flush();
+                        y.v[0]
+                    }))
+                    .ok()
+                })
+                .collect::<Vec<Option<u64>>>()
+        });
+        (0..3)
+            .map(|k| match (per[0][k], per[1][k], per[2][k]) {
+                (Some(a), Some(b), Some(c)) => Some(fp_signed(fp61_add(fp61_add(a, b), c)) as i64),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// M1-B. Custodian 1 evaluates both runs of call 2 (helpers 2 and 0). In both generations it feeds the top point
+    /// bit of the gate flipped (`actual ^ (1 << (depth - 1))`): both masks move by `K / 2`, neither key does, so both
+    /// runs read the bucket half the table away and agree exactly. The dual check alone accepts that for every input
+    /// (control: binding tests off, the call completes with a value that is not a table value of `x`). With the
+    /// generation's bits authenticated and the point test on them, the call aborts; so does the same shift made on
+    /// the custodian's share of the bit with a consistent MAC. The two calls it evaluates once are untouched.
+    #[test]
+    fn dealer_free_spline_rejects_a_mask_moved_off_its_key() {
+        let x = (2i64 << 19) + 12_345;
+        let cand = spline_candidates(x);
+        let table_value = |y: Option<i64>| y.is_some_and(|y| cand.contains(&fp_from_i128(y as i128)));
+        let hon = dealer_free_splines("honest", None, true, x);
+        assert!(hon.iter().all(|&y| table_value(y)), "honest dealer-free splines: {hon:?}");
+        for class in ["dkg_point", "dkg_bit_share"] {
+            let r = dealer_free_splines(class, Some((class, 1)), true, x);
+            assert!(table_value(r[0]) && table_value(r[1]), "{class}: {r:?}");
+            assert_eq!(r[2], None, "{class}: the call whose masks left their keys must abort");
+        }
+        let weak = dealer_free_splines("dkg_point-unbound", Some(("dkg_point", 1)), false, x);
+        assert!(table_value(weak[0]) && table_value(weak[1]), "{weak:?}");
+        assert!(weak[2].is_some() && !table_value(weak[2]), "without the binding tests the shifted call is accepted with a wrong value: {weak:?}");
+    }
+
+    /// M1-C. A second `preprocess_splines` call (the next block) continues the session's slot counter: the same
+    /// schedule index gets other masks and other keys. Restarting at slot 0 reproduced both, so the two blocks' opened
+    /// `hat` values differed by exactly the difference of their inputs.
+    #[test]
+    fn second_preprocessing_call_draws_fresh_masks_and_keys() {
+        let per = run3_dealer_free("slots", |p| {
+            let sched = [(dark_nonlin::dpf_dkg3::Shape::of(spline_table()), 2)];
+            p.preprocess_splines(&sched);
+            p.preprocess_splines(&sched);
+            assert_eq!((p.dkg_slots, p.pre_spline.len()), (4, 4));
+            let take = |s: &super::dealerfree::PreSpline| s.data.as_ref().map(|d| (d.u.clone(), d.cws.clone(), d.roots.clone()));
+            (0..4).map(|k| take(&p.pre_spline[k])).collect::<Vec<_>>()
+        });
+        let mut compared = 0;
+        for slots in &per {
+            for k in 0..2 {
+                if let (Some(first), Some(second)) = (&slots[k], &slots[k + 2]) {
+                    assert!(first.0 != second.0 && first.1 != second.1 && first.2 != second.2, "slot {k} repeats in the second call");
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 4, "each of the two schedule slots has two evaluators");
     }
 
     /// Bytes and online rounds per spline element (one 1000-element `spline_v`, inputs in ticks inside the table's valid

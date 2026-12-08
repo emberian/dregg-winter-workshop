@@ -36,10 +36,19 @@
 //! The keys encode the ordinary DPF on the blinded prefix plus a private evaluator-side prefix translation, so [`crate::vec_spline3pc::vspline_eval_share`] and the one-hot check apply unchanged.
 //!
 //! ## What `H` is still trusted for
-//! Semi-honest `H` learns nothing: its view is its own two pair seeds. A *malicious* `H` can deal inconsistent
-//! commodity correlations, which yields wrong (or non-one-hot) keys; the evaluators' one-hot check catches a
-//! non-one-hot leaf vector but not a consistent shift of `alpha`. The evaluators' joint choice of `r` makes the
-//! mask unknown to every single custodian, which the dealer construction cannot provide.
+//! Semi-honest `H` learns nothing: its view is its own two pair seeds and, per batch, the sacrifice challenges it
+//! gets after its messages are delivered. A *malicious* `H` can deal inconsistent commodity correlations, which the
+//! evaluators' sacrifice ([`sacrifice`]) rejects. The evaluators' joint choice of `r` makes the mask unknown to every
+//! single custodian, which the dealer construction cannot provide.
+//!
+//! ## What an evaluator is not trusted for
+//! Every value an evaluator feeds in (its mask bits, the point bits among them, its shares of the payload and of
+//! the leaf one-hot vector) is an input it can replace, and nothing in this module compares the mask with the key's
+//! point. The binding is the consumer's: with `Shape::mac_payload` each mask bit leaves the run authenticated under
+//! the payload key ([`GateShare::bit_mac_base`]), and the consumer checks that they are bits and tests the key's
+//! one-hot vector, point and payload against them under challenges tossed after the run. A run whose mask and key
+//! disagree therefore completes here and aborts there ([`EvalCheat`], test
+//! `authenticated_bits_expose_a_mask_that_left_the_key`).
 
 use crate::aes_ggm::{Aes128, AesGgm, VdpfKey, VDPF_LEAF_BITS, VDPF_LEAF_SLOTS};
 use crate::field61::{fp61_add, fp61_mul, fp61_reduce128, fp61_sub, P61};
@@ -152,8 +161,9 @@ impl Shape {
         if self.mac_payload {
             v.push((1, l)); // k_A (x) beta_B
             v.push((l, 1)); // beta_A (x) k_B
-            v.push((1, 1)); // k_A u_B
-            v.push((1, 1)); // u_A k_B
+            // k (x) w for w = (every mask bit, rho): the MAC bases of [`GateShare::bit_fp`] and [`GateShare::rho_fp`].
+            v.push((1, self.total_bits() + 1)); // k_A (x) w_B
+            v.push((self.total_bits() + 1, 1)); // w_A (x) k_B
         }
         v.push((S, le));
         v.push((le, S));
@@ -183,7 +193,33 @@ pub struct GateShare {
     /// whose low `R` bits are the mask.
     pub u_fp: u64,
     /// With `mac_payload`: share of `k u` (`k` the payload MAC key); the holder adds its `Delta_d` share times `u`.
+    /// It is the same linear combination of [`GateShare::bit_mac_base`] that `u_fp` is of [`GateShare::bit_fp`].
     pub u_mac_base: u64,
+    /// `Fp61` shares of the `total_bits` mask bits: `frac_bits` bits of `r_low`, `k_bits` bits of the key's point
+    /// `alpha` (leaf slot, then prefix), `u_hi_bits` high bits of `u`.
+    pub bit_fp: Vec<u64>,
+    /// With `mac_payload`: shares of `k b` per mask bit. The consumer binds the mask to the key with them: the bits
+    /// are checked to be bits, and the key's point and payload are tested against `alpha` and `r_low` read off them
+    /// (`dark-3pc-core`, `Party::spline_pre`). Empty otherwise.
+    pub bit_mac_base: Vec<u64>,
+    /// Share of a uniform `rho` neither evaluator knows, and (with `mac_payload`) of `k rho`: the mask of the
+    /// consumer's MAC-half opening.
+    pub rho_fp: u64,
+    pub rho_mac_base: u64,
+}
+
+/// Deviations of a corrupt evaluator, for the negative tests (what [`run_helper_with`]'s `tamper` is for the helper).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvalCheat {
+    /// Feed prefix point bit `bit` of gate `gate` flipped into the mask-bit products: the mask moves, the key's
+    /// point does not.
+    FlipPointBit { gate: usize, bit: usize },
+    /// Add `delta` to this evaluator's `Fp61` share of mask bit `bit` of gate `gate`, consistently in everything
+    /// derived from it (`u`, the payload, the MAC OLEs): a mask shift with a valid MAC.
+    ShiftBitShare { gate: usize, bit: usize, delta: u64 },
+    /// Evaluator `A` in the sacrifice: with `bad_rho`, open a wrong `rho` for the first ring item; then wait for the
+    /// peer's residual message and send it back.
+    RushSacrifice { bad_rho: bool },
 }
 
 // ------------------------------------------------------------------------------------------------------
@@ -437,6 +473,9 @@ const TAG_CAND_TO_A: &str = "cand/to-a";
 const TAG_CAND_TO_B: &str = "cand/to-b";
 const TAG_SHARES_A: &str = "level-shares/a";
 const TAG_SHARES_B: &str = "level-shares/b";
+const TAG_SAC_RHO: &str = "sacrifice/rho";
+const TAG_SAC_A: &str = "sacrifice/residual/a";
+const TAG_SAC_B: &str = "sacrifice/residual/b";
 
 /// Collision-resistant digest of one batch's level material, bound to the batch (`sh`, `base`, `n`) and to its
 /// direction by `tag`. `body` is gate-major: gate, then level.
@@ -465,16 +504,17 @@ pub struct DkgCost {
 }
 
 fn cost(sh: &Shape, n: usize, check: bool, batched: bool) -> DkgCost {
-    let (r, d, l, le) = (sh.ring_bits(), sh.depth(), sh.payload_len, sh.key_payload_len());
+    let (d, l, le) = (sh.depth(), sh.payload_len, sh.key_payload_len());
     let nw = S * le;
     let n_pow = sh.degree() * sh.degree().saturating_sub(1) / 2;
     let receipt = if batched { PREFIX_RECEIPT } else { 32 + PREFIX_RECEIPT };
     let trailer = if batched && d > 0 { DIGEST } else { 0 };
     let helper_to_a = n * (16 + receipt) * d + trailer;
-    let helper_to_b = n * (helper_bytes_b(sh) - PREFIX_RECEIPT * d + receipt * d) + trailer;
+    // With the sacrifice, the digest of `A`'s opening follows in a second message to `B`.
+    let helper_to_b = n * (helper_bytes_b(sh) - PREFIX_RECEIPT * d + receipt * d) + trailer + if check { DIGEST } else { 0 };
     // Field words one evaluator sends in the four OLE rounds. Every product runs in both orientations, so the
     // two directions carry the same count.
-    let mac_words = if sh.mac_payload { l + 3 } else { 0 };
+    let mac_words = if sh.mac_payload { l + 1 + sh.total_bits() + 2 } else { 0 };
     let ole_words = (n_pow + 6) + (2 + mac_words) + (S + le) + (1 + nw);
     let level_bytes = match (d, batched) {
         (0, _) => 0,
@@ -485,8 +525,8 @@ fn cost(sh: &Shape, n: usize, check: bool, batched: bool) -> DkgCost {
     };
     let level_rounds = if batched { 4 * d.min(1) } else { 4 * d };
     let sacrifice_rounds = if check { 2 } else { 0 };
-    let residual = if check { 24 } else { 0 };
-    let rho = if check { n * (16 * r + 8 * (sh.fp_bits() + sh.ole_dims().iter().map(|x| x.0).sum::<usize>())) } else { 0 };
+    let residual = if check { DIGEST } else { 0 };
+    let rho = if check { n * rho_bytes(sh) } else { 0 };
     // Frame agreement, masked bits, OT choices, OLE openings, the leaf correction shares.
     let link = 1 + (n * sh.total_bits()).div_ceil(8) + (n * d).div_ceil(8) + 8 * n * ole_words + 8 * n * nw + residual + level_bytes;
     DkgCost { helper_to_a, helper_to_b, a_to_b: link + rho, b_to_a: link, rounds: 8 + sacrifice_rounds + level_rounds }
@@ -587,10 +627,11 @@ pub(crate) fn unpack_bits(b: &[u8], n: usize) -> Result<Vec<bool>, DkgAbort> {
 // Helper role
 // ------------------------------------------------------------------------------------------------------
 
-/// `H`: derive both sides' commodity material for `n` gates starting at gate index `base`, send A's and B's
-/// completions, receive nothing.
-pub fn run_helper(chan: &mut impl Chan3, sh: Shape, base: u64, n: usize, with_a: &[u8; 32], with_b: &[u8; 32]) {
-    run_helper_with(chan, sh, base, n, with_a, with_b, None);
+/// `H`: derive both sides' commodity material for `n` gates starting at gate index `base` and send A's and B's
+/// completions. With `check` (the evaluators' sacrifice), `H` then receives the batch's challenge seed from `B` and
+/// answers with the digest of the opening `A` owes `B` ([`sacrifice`]); it receives nothing else.
+pub fn run_helper(chan: &mut impl Chan3, sh: Shape, base: u64, n: usize, with_a: &[u8; 32], with_b: &[u8; 32], check: bool) {
+    run_helper_with(chan, sh, base, n, with_a, with_b, check, None);
 }
 
 /// Bytes of the helper's message to `B` per gate, and the offset inside it of B's pad for OT level `lvl`.
@@ -607,7 +648,7 @@ pub fn helper_offset_b_bit_product(sh: &Shape, bit: usize) -> usize {
 /// [`run_helper`] with an optional hook that may rewrite the two messages before they are sent (a cheating helper,
 /// for the malicious-helper tests).
 #[allow(clippy::type_complexity)]
-pub fn run_helper_with(chan: &mut impl Chan3, sh: Shape, base: u64, n: usize, with_a: &[u8; 32], with_b: &[u8; 32], tamper: Option<&mut dyn FnMut(&mut Vec<u8>, &mut Vec<u8>)>) {
+pub fn run_helper_with(chan: &mut impl Chan3, sh: Shape, base: u64, n: usize, with_a: &[u8; 32], with_b: &[u8; 32], check: bool, tamper: Option<&mut dyn FnMut(&mut Vec<u8>, &mut Vec<u8>)>) {
     sh.check();
     let (pka, pkb) = (PairKeys::new(with_a), PairKeys::new(with_b));
     let ggm = AesGgm::new();
@@ -638,6 +679,27 @@ pub fn run_helper_with(chan: &mut impl Chan3, sh: Shape, base: u64, n: usize, wi
     }
     chan.send(ROLE_A, to_a);
     chan.send(ROLE_B, to_b);
+    if check {
+        // `B` releases the seed only after both evaluators hold the two messages above (they have agreed on the
+        // frames), so the challenges come too late to shape a share. The digest fixes the one opening `A` may send.
+        let seed = chan.recv(ROLE_B);
+        let reply = match <[u8; 32]>::try_from(seed.as_slice()) {
+            Ok(seed) => {
+                let key = derive_key(&seed, "sacrifice");
+                let rho = par_map(n, |g| {
+                    let gate = base + g as u64;
+                    let a = corr_a_local(&pka, &sh, gate);
+                    let mut out = Vec::with_capacity(rho_bytes(&sh));
+                    sacrifice_rho(&sh, &sacrifice_chal(&key, &sh, gate), &a.bit_u, &a.bit_su, &a.bit_sufp, &a.ole_u, &a.ole_su, &mut out);
+                    out
+                })
+                .concat();
+                batch_digest(TAG_SAC_RHO, &sh, base, n, &rho).to_vec()
+            }
+            Err(_) => Vec::new(),
+        };
+        chan.send(ROLE_B, reply);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------
@@ -779,6 +841,63 @@ pub enum DkgAbort {
     CandidateMismatch,
 }
 
+/// Seed of one batch's sacrifice challenges, from the evaluators' pair seed. `B` hands it to the helper once both
+/// evaluators hold the helper's messages for the batch; seeds of other batches stay unknown to it.
+fn sacrifice_seed(with_peer: &[u8; 32], sh: &Shape, base: u64, n: usize) -> [u8; 32] {
+    let mut inp = b"hfhss/dpf-dkg3/v1/sacrifice-seed".to_vec();
+    inp.push(0);
+    inp.extend_from_slice(with_peer);
+    for w in [sh.k_bits as u64, sh.frac_bits as u64, sh.key_payload_len() as u64, sh.total_bits() as u64, base, n as u64] {
+        inp.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut s = [0u8; 32];
+    turboshake256(&inp, 0x1F, &mut s);
+    s
+}
+
+/// One gate's sacrifice challenges: `(t, w)` per bit product in each ring, `t` per OLE and `w` per OLE entry. The
+/// whole residual `t z - z' - rho v` of every item, shadow included, carries its own weight `w`, so errors in different
+/// items (shadows too) cannot cancel.
+struct SacChal {
+    t_ring: Vec<(u128, u128)>,
+    t_fp: Vec<(u64, u64)>,
+    t_ole: Vec<u64>,
+    w_ole: Vec<Vec<u64>>,
+}
+
+fn sacrifice_chal(key: &Aes128, sh: &Shape, gate: u64) -> SacChal {
+    let mut x = Xof::new(key, gate);
+    let dims = sh.ole_dims();
+    let t_ring = (0..sh.ring_bits()).map(|_| (x.u128(), x.u128())).collect();
+    let t_fp = (0..sh.fp_bits()).map(|_| (x.fp(), x.fp())).collect();
+    let t_ole = dims.iter().map(|_| x.fp()).collect();
+    let w_ole = dims.iter().map(|&(p, q)| (0..p * q).map(|_| x.fp()).collect()).collect();
+    SacChal { t_ring, t_fp, t_ole, w_ole }
+}
+
+/// Bytes of `A`'s sacrifice opening per gate.
+fn rho_bytes(sh: &Shape) -> usize {
+    16 * sh.ring_bits() + 8 * (sh.fp_bits() + sh.ole_dims().iter().map(|d| d.0).sum::<usize>())
+}
+
+/// `A`'s sacrifice opening `rho = t u - u'` for one gate: per ring bit product (16 bytes), per `Fp61` bit product (8),
+/// per OLE row (8). `A` computes it from its commodity half; the helper, which dealt that half, computes the same
+/// bytes once it has the challenges.
+#[allow(clippy::too_many_arguments)]
+fn sacrifice_rho(sh: &Shape, ch: &SacChal, bit_u: &[bool], bit_su: &[u128], bit_sufp: &[u64], ole_u: &[Vec<u64>], ole_su: &[Vec<u64>], out: &mut Vec<u8>) {
+    for i in 0..sh.ring_bits() {
+        out.extend_from_slice(&ch.t_ring[i].0.wrapping_mul(bit_u[i] as u128).wrapping_sub(bit_su[i]).to_le_bytes());
+    }
+    for i in 0..sh.fp_bits() {
+        out.extend_from_slice(&fp61_sub(fp61_mul(ch.t_fp[i].0, bit_u[i] as u64), bit_sufp[i]).to_le_bytes());
+    }
+    for (o, &(p, _)) in sh.ole_dims().iter().enumerate() {
+        for ii in 0..p {
+            out.extend_from_slice(&fp61_sub(fp61_mul(ch.t_ole[o], ole_u[o][ii]), ole_su[o][ii]).to_le_bytes());
+        }
+    }
+}
+
 /// Sacrifice every commodity correlation the helper completed against its shadow (Beaver-style, as in SPDZ):
 /// for a correlation `(u, v, z = u v + delta)` and its shadow `(u', v, z' = u' v + delta')` the pair draws `t` from
 /// its own seed, `A` opens `rho = t u - u'`, and `t z - z' - rho v = t delta - delta'` must vanish. Each item (each
@@ -787,60 +906,69 @@ pub enum DkgAbort {
 /// probability at most `2 / p61` per batch. In `Z_{2^128}` an error `delta` in a main share with `v_2(delta) < R` (one
 /// that changes the mask mod `2^R`) passes with probability at most `2^-(128 - R)`; an error confined to a shadow
 /// share or to bits `>= R` does not affect any output and is caught with probability `1 - 2^-(128 - v_2)`.
-fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) -> Result<(), DkgAbort> {
+///
+/// `B`'s residual is `t z_B - z'_B - rho v`: for an opening `rho + eps` it moves by `eps v`, so anything `B` reveals
+/// about it, the accept bit included, would tell `A` about `B`'s pads `v` (with `eps_i = 2^(k_i) / w_i` the old
+/// cleartext residual carried one pad bit per targeted item). Two rules close that:
+/// - **`rho` is bound by the helper.** `B` releases the batch's challenge seed to `H` ([`sacrifice_seed`]), `H`
+///   recomputes `rho` from the commodity half it dealt `A` and sends `B` its digest, and `B` computes a residual only
+///   for an opening with that digest. If `A` is the corrupt custodian, `H` is honest and `rho` is the honest opening,
+///   for which `B`'s residual is minus `A`'s own. If `H` is corrupt, `A` is honest and a wrong digest is an abort that
+///   depends on nothing private. `H` gets the challenges after both of its messages are delivered and sees no
+///   residual.
+/// - **No residual travels.** Each side sends a digest of its residual labelled with its role and the batch and
+///   compares the peer's with the digest of the negated own residual, so a peer that waits for the other digest and
+///   sends it back fails the comparison.
+fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64, cheat: Option<EvalCheat>) -> Result<(), DkgAbort> {
     let sh = ev.sh;
     let (r, fpb, dims) = (sh.ring_bits(), sh.fp_bits(), sh.ole_dims());
-    let key = derive_key(with_peer, "sacrifice");
+    let seed = sacrifice_seed(with_peer, &sh, base, ev.n);
+    let key = derive_key(&seed, "sacrifice");
+    let chs: Vec<SacChal> = (0..ev.n).map(|gi| sacrifice_chal(&key, &sh, base + gi as u64)).collect();
     let (mut res_ring, mut res_fp) = (0u128, 0u64);
-    let mut chs = Vec::with_capacity(ev.n);
-    for gi in 0..ev.n {
-        let mut x = Xof::new(&key, base + gi as u64);
-        // Per bit product: (t, w) in each ring. The whole residual t z - z' - rho v of every item, shadow included,
-        // carries its own weight w, so errors in different items (shadows too) cannot cancel.
-        let t_ring: Vec<(u128, u128)> = (0..r).map(|_| (x.u128(), x.u128())).collect();
-        let t_fp: Vec<(u64, u64)> = (0..fpb).map(|_| (x.fp(), x.fp())).collect();
-        let t_ole: Vec<u64> = dims.iter().map(|_| x.fp()).collect();
-        let w_ole: Vec<Vec<u64>> = dims.iter().map(|&(p, q)| (0..p * q).map(|_| x.fp()).collect()).collect();
-        chs.push((t_ring, t_fp, t_ole, w_ole));
-    }
     if ev.is_a {
-        let mut msg = Vec::new();
+        let mut msg = Vec::with_capacity(ev.n * rho_bytes(&sh));
         for (gi, c) in ev.corr.iter().enumerate() {
-            let (t_ring, t_fp, t_ole, w_ole) = &chs[gi];
+            let ch = &chs[gi];
+            sacrifice_rho(&sh, ch, &c.bit_mask, &c.bit_smask, &c.bit_smaskfp, &c.ole_mask, &c.ole_smask, &mut msg);
             for i in 0..r {
-                let (t, w) = t_ring[i];
-                msg.extend_from_slice(&t.wrapping_mul(c.bit_mask[i] as u128).wrapping_sub(c.bit_smask[i]).to_le_bytes());
+                let (t, w) = ch.t_ring[i];
                 res_ring = res_ring.wrapping_add(w.wrapping_mul(t.wrapping_mul(c.bit_z[i]).wrapping_sub(c.bit_sz[i])));
             }
             for i in 0..fpb {
-                let (t, w) = t_fp[i];
-                msg.extend_from_slice(&fp61_sub(fp61_mul(t, c.bit_mask[i] as u64), c.bit_smaskfp[i]).to_le_bytes());
+                let (t, w) = ch.t_fp[i];
                 res_fp = fp61_add(res_fp, fp61_mul(w, fp61_sub(fp61_mul(t, c.bit_zfp[i]), c.bit_szfp[i])));
             }
             for (o, &(p, q)) in dims.iter().enumerate() {
-                for ii in 0..p {
-                    msg.extend_from_slice(&fp61_sub(fp61_mul(t_ole[o], c.ole_mask[o][ii]), c.ole_smask[o][ii]).to_le_bytes());
-                }
                 for e in 0..p * q {
-                    res_fp = fp61_add(res_fp, fp61_mul(w_ole[o][e], fp61_sub(fp61_mul(t_ole[o], c.ole_z[o][e]), c.ole_sz[o][e])));
+                    res_fp = fp61_add(res_fp, fp61_mul(ch.w_ole[o][e], fp61_sub(fp61_mul(ch.t_ole[o], c.ole_z[o][e]), c.ole_sz[o][e])));
                 }
             }
         }
+        if cheat == Some(EvalCheat::RushSacrifice { bad_rho: true }) {
+            msg[0] ^= 1;
+        }
         ev.swap(chan, msg);
     } else {
+        chan.send(ROLE_H, seed.to_vec());
         let rho = ev.swap(chan, Vec::new());
-        if rho.len() != ev.n * (16 * r + 8 * (fpb + dims.iter().map(|d| d.0).sum::<usize>())) { return Err(DkgAbort::InvalidFrame); }
+        let bound = chan.recv(ROLE_H);
+        if rho.len() != ev.n * rho_bytes(&sh) || bound[..] != batch_digest(TAG_SAC_RHO, &sh, base, ev.n, &rho)[..] {
+            // Not the opening the commodity defines: no residual is computed. The empty message ends the peer's wait.
+            let _ = ev.swap(chan, Vec::new());
+            return Err(DkgAbort::SacrificeFailed);
+        }
         let mut off = 0;
         for (gi, c) in ev.corr.iter().enumerate() {
-            let (t_ring, t_fp, t_ole, w_ole) = &chs[gi];
+            let ch = &chs[gi];
             for i in 0..r {
-                let (t, w) = t_ring[i];
+                let (t, w) = ch.t_ring[i];
                 let rh = read_u128(&rho, &mut off);
                 let v = c.bit_mask[i] as u128;
                 res_ring = res_ring.wrapping_add(w.wrapping_mul(t.wrapping_mul(c.bit_z[i]).wrapping_sub(c.bit_sz[i]).wrapping_sub(rh.wrapping_mul(v))));
             }
             for i in 0..fpb {
-                let (t, w) = t_fp[i];
+                let (t, w) = ch.t_fp[i];
                 let rh = read_fp(&rho, &mut off)?;
                 let v = c.bit_mask[i] as u64;
                 res_fp = fp61_add(res_fp, fp61_mul(w, fp61_sub(fp61_sub(fp61_mul(t, c.bit_zfp[i]), c.bit_szfp[i]), fp61_mul(rh, v))));
@@ -848,20 +976,29 @@ fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) ->
             for (o, &(p, q)) in dims.iter().enumerate() {
                 let rh = get_fps(&rho, &mut off, p)?;
                 for e in 0..p * q {
-                    let term = fp61_sub(fp61_sub(fp61_mul(t_ole[o], c.ole_z[o][e]), c.ole_sz[o][e]), fp61_mul(rh[e / q], c.ole_mask[o][e % q]));
-                    res_fp = fp61_add(res_fp, fp61_mul(w_ole[o][e], term));
+                    let term = fp61_sub(fp61_sub(fp61_mul(ch.t_ole[o], c.ole_z[o][e]), c.ole_sz[o][e]), fp61_mul(rh[e / q], c.ole_mask[o][e % q]));
+                    res_fp = fp61_add(res_fp, fp61_mul(ch.w_ole[o][e], term));
                 }
             }
         }
         assert_eq!(off, rho.len(), "sacrifice message length");
     }
-    let mut mine = res_ring.to_le_bytes().to_vec();
-    mine.extend_from_slice(&res_fp.to_le_bytes());
-    let theirs = ev.swap(chan, mine);
-    if theirs.len() != 24 { return Err(DkgAbort::InvalidFrame); }
-    let mut off = 0;
-    let (tr, tf) = (read_u128(&theirs, &mut off), read_fp(&theirs, &mut off)?);
-    if res_ring.wrapping_add(tr) == 0 && fp61_add(res_fp, tf) == 0 {
+    let body = |ring: u128, fp: u64| {
+        let mut b = ring.to_le_bytes().to_vec();
+        b.extend_from_slice(&fp.to_le_bytes());
+        b
+    };
+    let (my_tag, peer_tag) = if ev.is_a { (TAG_SAC_A, TAG_SAC_B) } else { (TAG_SAC_B, TAG_SAC_A) };
+    let mine = batch_digest(my_tag, &sh, base, ev.n, &body(res_ring, res_fp)).to_vec();
+    let want = batch_digest(peer_tag, &sh, base, ev.n, &body(res_ring.wrapping_neg(), fp61_sub(0, res_fp)));
+    let theirs = if matches!(cheat, Some(EvalCheat::RushSacrifice { .. })) {
+        let got = chan.recv(ev.peer());
+        chan.send(ev.peer(), got.clone());
+        got
+    } else {
+        ev.swap(chan, mine)
+    };
+    if theirs[..] == want[..] {
         Ok(())
     } else {
         Err(DkgAbort::SacrificeFailed)
@@ -889,6 +1026,12 @@ static OT_CHEAT: std::sync::Mutex<Option<(u64, usize, usize)>> = std::sync::Mute
 
 
 pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n: usize, seeds: Seeds, check: bool) -> Result<Vec<GateShare>, DkgAbort> {
+    run_evaluator_with(chan, g, sh, base, n, seeds, check, None)
+}
+
+/// [`run_evaluator`] with an optional deviation of this evaluator ([`EvalCheat`], for the corrupt-evaluator tests).
+#[allow(clippy::too_many_arguments)]
+pub fn run_evaluator_with(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n: usize, seeds: Seeds, check: bool, cheat: Option<EvalCheat>) -> Result<Vec<GateShare>, DkgAbort> {
     sh.check();
     let (is_a, own, with_h, with_peer, kshare) = match seeds {
         Seeds::A { own, with_h, with_peer, mac_key_share } => (true, own, with_h, with_peer, mac_key_share),
@@ -966,7 +1109,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     let corr = agree_on_frame(chan, peer, parsed)?;
     let ev = Ev { is_a, sh, n, corr };
     if check {
-        sacrifice(chan, &ev, &with_peer, base)?;
+        sacrifice(chan, &ev, &with_peer, base, cheat)?;
     }
 
     // Private inputs: mask bits, root seed, selection masks.
@@ -975,6 +1118,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     let translation_key = derive_key(&with_peer, "private-prefix-translation/v1");
     let mut translations = Vec::with_capacity(n);
     let mut prefix = Vec::with_capacity(n);
+    let mut rho_fp = Vec::with_capacity(n);
     for gi in 0..n as u64 {
         let gate = base + gi;
         let mut xo = Xof::new(&own_key, gate);
@@ -982,8 +1126,14 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         let tree = prefix_input(&pk, gate, depth);
         let mut blind = Xof::new(&translation_key, gate);
         let [ma, mb] = std::array::from_fn(|_| blind.u128() as usize & ((1 << depth) - 1));
-        let actual = tree.bits ^ if is_a { ma } else { mb };
+        let mut actual = tree.bits ^ if is_a { ma } else { mb };
+        if let Some(EvalCheat::FlipPointBit { gate: cg, bit }) = cheat {
+            if cg as u64 == gi {
+                actual ^= 1 << bit;
+            }
+        }
         for j in 0..depth { local_bits[f + VDPF_LEAF_BITS + j] = (actual >> j) & 1 != 0; }
+        rho_fp.push(xo.fp());
         bits.push(local_bits);
         roots.push(tree.root);
         translations.push((ma ^ mb) as u32);
@@ -995,13 +1145,22 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     let choices: Vec<bool> = (0..n).flat_map(|gi| (0..depth).map(move |lvl| (gi, lvl))).map(|(gi, lvl)| lvl_bit(gi, lvl) ^ ev.corr[gi].ot_recv[lvl].0).collect();
     let their_choices = unpack_bits(&ev.swap(chan, pack_bits(&choices)), n * depth)?;
     let arith128 = |gi: usize, i: usize| (bits[gi][i] as u128).wrapping_sub(b64[gi][i].wrapping_mul(2));
-    let arithfp = |gi: usize, i: usize| fp61_sub(bits[gi][i] as u64, fp61_add(bfp[gi][i], bfp[gi][i]));
+    let arithfp = |gi: usize, i: usize| {
+        let b = fp61_sub(bits[gi][i] as u64, fp61_add(bfp[gi][i], bfp[gi][i]));
+        match cheat {
+            Some(EvalCheat::ShiftBitShare { gate, bit, delta }) if (gate, bit) == (gi, i) => fp61_add(b, delta),
+            _ => b,
+        }
+    };
     let rmask: u128 = (1u128 << r) - 1;
     let mut r_share = Vec::with_capacity(n);
     let mut r_fp = Vec::with_capacity(n);
     let mut u_fp: Vec<u64> = Vec::with_capacity(n);
     let mut lpow: Vec<Vec<u64>> = Vec::with_capacity(n);
     let mut slot_bits: Vec<[u64; 3]> = Vec::with_capacity(n);
+    // With a MAC-carrying payload: `w = (every mask bit, rho)`, authenticated under `k` by the two `k (x) w` OLEs.
+    let tb = sh.total_bits();
+    let mut wv: Vec<Vec<u64>> = Vec::with_capacity(n);
     for gi in 0..n {
         let mut acc = 0u128;
         for i in 0..f {
@@ -1033,6 +1192,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         }
         lpow.push(pw);
         slot_bits.push([arithfp(gi, f), arithfp(gi, f + 1), arithfp(gi, f + 2)]);
+        wv.push((0..tb).map(|i| arithfp(gi, i)).chain([rho_fp[gi]]).collect());
     }
 
     // 2. Payload powers and pairwise slot-bit products (one OLE round).
@@ -1094,12 +1254,14 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         if sh.mac_payload {
             items.push((gi, n_pow + 8, if is_a { vec![kshare] } else { beta[gi].clone() }));
             items.push((gi, n_pow + 9, if is_a { beta[gi].clone() } else { vec![kshare] }));
-            items.push((gi, n_pow + 10, vec![if is_a { kshare } else { u_fp[gi] }]));
-            items.push((gi, n_pow + 11, vec![if is_a { u_fp[gi] } else { kshare }]));
+            items.push((gi, n_pow + 10, if is_a { vec![kshare] } else { wv[gi].clone() }));
+            items.push((gi, n_pow + 11, if is_a { wv[gi].clone() } else { vec![kshare] }));
         }
     }
     let res = ev.oles(chan, &items)?;
     let mut u_mac: Vec<u64> = Vec::with_capacity(n);
+    let mut bit_mac: Vec<Vec<u64>> = Vec::with_capacity(n);
+    let mut rho_mac: Vec<u64> = Vec::with_capacity(n);
     for gi in 0..n {
         let rr = &res[per3 * gi..per3 * (gi + 1)];
         let (p01, b2) = (mono[gi][3], mono[gi][4]);
@@ -1107,9 +1269,20 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         if sh.mac_payload {
             let kb: Vec<u64> = (0..l).map(|m| fp61_add(fp61_mul(kshare, beta[gi][m]), fp61_add(rr[2][m], rr[3][m]))).collect();
             beta[gi].extend(kb);
-            u_mac.push(fp61_add(fp61_mul(kshare, u_fp[gi]), fp61_add(rr[4][0], rr[5][0])));
+            // Shares of `k w`; `k u` is the combination of them that `u` is of the bits, plus `k 2^R` for the constant.
+            let mut wm: Vec<u64> = (0..=tb).map(|i| fp61_add(fp61_mul(kshare, wv[gi][i]), fp61_add(rr[4][i], rr[5][i]))).collect();
+            let mut um = fp61_mul(kshare, 1u64 << r);
+            for (i, &m) in wm[..tb].iter().enumerate() {
+                let t = fp61_mul(m, 1u64 << i);
+                um = if (f..r).contains(&i) { fp61_sub(um, t) } else { fp61_add(um, t) };
+            }
+            u_mac.push(um);
+            rho_mac.push(wm.pop().unwrap());
+            bit_mac.push(wm);
         } else {
             u_mac.push(0);
+            rho_mac.push(0);
+            bit_mac.push(Vec::new());
         }
     }
     // One-hot over the leaf slots: e[s] = prod_i (s_i ? b_i : 1 - b_i), expanded over the monomials.
@@ -1314,6 +1487,10 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
                 r_fp: r_fp[gi],
                 u_fp: u_fp[gi],
                 u_mac_base: u_mac[gi],
+                bit_fp: wv[gi][..tb].to_vec(),
+                bit_mac_base: bit_mac[gi].clone(),
+                rho_fp: rho_fp[gi],
+                rho_mac_base: rho_mac[gi],
             }
         })
         .collect())
@@ -1408,8 +1585,8 @@ pub fn run_local_with(sh: Shape, base: u64, n: usize, sd: LocalSeeds, check: boo
         let thh = s.spawn(move || {
             set_threads(th);
             match tamper {
-                Some(f) => run_helper_with(&mut chh, sh, base, n, &sd.ah, &sd.bh, Some(f)),
-                None => run_helper(&mut chh, sh, base, n, &sd.ah, &sd.bh),
+                Some(f) => run_helper_with(&mut chh, sh, base, n, &sd.ah, &sd.bh, check, Some(f)),
+                None => run_helper(&mut chh, sh, base, n, &sd.ah, &sd.bh, check),
             }
             chh.traffic
         });
@@ -1721,16 +1898,123 @@ mod tests {
         assert!(same_shares(&ca, &ha) && same_shares(&cb, &hb));
     }
 
-    /// The helper only sends; each evaluator receives exactly one message from it.
+    /// The helper receives one message, `B`'s 32-byte challenge seed, after both of its commodity messages are out;
+    /// `A` sends it nothing. Without the sacrifice it only sends.
     #[test]
-    fn helper_sends_only() {
+    fn helper_receives_only_the_challenge_seed() {
         let sh = SHAPES[0];
         let sd = seeds(9);
         let (_, _, tr) = run_local(sh, 0, 16, sd);
+        assert_eq!(tr[ROLE_H].recv_bytes, 32);
+        assert_eq!((tr[ROLE_A].sent_msgs[ROLE_H], tr[ROLE_B].sent_msgs[ROLE_H]), (0, 1));
+        assert_eq!(tr[ROLE_H].sent_msgs, [1, 2, 0]);
+        assert_eq!(tr[ROLE_H].sent_bytes[ROLE_B] as usize, 16 * helper_bytes_b(&sh) + DIGEST + DIGEST);
+        let (oa, ob, tr) = run_local_with(sh, 0, 16, sd, false, None);
+        assert!(oa.is_ok() && ob.is_ok());
         assert_eq!(tr[ROLE_H].recv_bytes, 0);
-        assert_eq!(tr[ROLE_A].sent_msgs[ROLE_H] + tr[ROLE_B].sent_msgs[ROLE_H], 0);
         assert_eq!(tr[ROLE_H].sent_msgs, [1, 1, 0]);
-        assert_eq!(tr[ROLE_H].sent_bytes[ROLE_B] as usize, 16 * helper_bytes_b(&sh) + DIGEST);
+    }
+
+    /// Both evaluators on threads with a deviation for `A`; `A`'s result is `Err` if its thread died on a closed link.
+    #[allow(clippy::type_complexity)]
+    fn run_cheating_a(sh: Shape, base: u64, n: usize, sd: LocalSeeds, cheat: EvalCheat) -> (std::thread::Result<Result<Vec<GateShare>, DkgAbort>>, Result<Vec<GateShare>, DkgAbort>, Traffic) {
+        let [mut ca, mut cb, mut chh] = mem_mesh();
+        let ta = std::thread::spawn(move || run_evaluator_with(&mut ca, &AesGgm::new(), sh, base, n, Seeds::A { own: sd.a, with_h: sd.ah, with_peer: sd.ab, mac_key_share: sd.ka }, true, Some(cheat)));
+        let tb = std::thread::spawn(move || {
+            let out = run_evaluator(&mut cb, &AesGgm::new(), sh, base, n, Seeds::B { own: sd.b, with_h: sd.bh, with_peer: sd.ab, mac_key_share: sd.kb }, true);
+            (out, cb.traffic)
+        });
+        let th = std::thread::spawn(move || run_helper(&mut chh, sh, base, n, &sd.ah, &sd.bh, true));
+        let (ob, trb) = tb.join().unwrap();
+        let oa = ta.join();
+        th.join().unwrap();
+        (oa, ob, trb)
+    }
+
+    /// M1-A. `A` opens a wrong `rho` and then answers the residual exchange with whatever `B` sent. The old sacrifice
+    /// accepted this and handed `A` the cleartext residual `-res_A + sum_i w_i eps_i v_i`, i.e. `B`'s pad bits. Now `B`
+    /// refuses the opening on the helper's digest and sends `A` nothing that depends on a pad: over the whole run `A`
+    /// receives one byte from `B`, the frame verdict. With an honest `rho`, sending `B`'s own residual digest back
+    /// fails on its role label.
+    #[test]
+    fn rushing_evaluator_is_rejected_and_sees_no_residual() {
+        let sh = Shape { mac_payload: true, u_hi_bits: 60 - SHAPES[0].ring_bits(), ..SHAPES[0] };
+        let (oa, ob, trb) = run_cheating_a(sh, 21, 4, seeds(110), EvalCheat::RushSacrifice { bad_rho: true });
+        assert_eq!(ob.err(), Some(DkgAbort::SacrificeFailed));
+        assert_eq!(oa.ok().and_then(|r| r.err()), Some(DkgAbort::SacrificeFailed));
+        assert_eq!((trb.sent_msgs[ROLE_A], trb.sent_bytes[ROLE_A]), (3, 1), "B: frame verdict, empty rho slot, empty abort marker");
+        let (_, ob, trb) = run_cheating_a(sh, 21, 4, seeds(110), EvalCheat::RushSacrifice { bad_rho: false });
+        assert_eq!(ob.err(), Some(DkgAbort::SacrificeFailed), "an echoed residual digest carries the wrong role");
+        assert_eq!(trb.sent_bytes[ROLE_A] as usize, 1 + DIGEST);
+    }
+
+    /// The point and the low part the authenticated mask bits of gate `gi` spell, or `None` if one is not a bit or
+    /// its MAC base is not `k` times it.
+    fn bits_point_and_low(sh: &Shape, k: u64, a: &GateShare, b: &GateShare) -> Option<(usize, u64)> {
+        let f = sh.frac_bits;
+        let (mut alpha, mut low) = (0usize, 0u64);
+        for i in 0..sh.total_bits() {
+            let v = fp61_add(a.bit_fp[i], b.bit_fp[i]);
+            if v > 1 || fp61_add(a.bit_mac_base[i], b.bit_mac_base[i]) != fp61_mul(k, v) {
+                return None;
+            }
+            if i < f {
+                low |= v << i;
+            } else if i < sh.ring_bits() {
+                alpha |= (v as usize) << (i - f);
+            }
+        }
+        Some((alpha, low))
+    }
+
+    /// M1-B. Honest runs: every mask bit leaves authenticated under `k`, and the point and low part they spell are
+    /// the key's one-hot point and payload base; `rho` is authenticated too. A corrupt `A` that feeds the top point bit
+    /// flipped, or shifts its share of that bit with a consistent MAC, still completes the run (nothing here compares
+    /// mask and key), but the authenticated bits no longer spell the key's point (or are no longer bits): exactly the
+    /// statement the consumer's bit check and point test reject. Before the bits were authenticated the same runs
+    /// were indistinguishable from honest ones and evaluated the bucket `K / 2` away.
+    #[test]
+    fn authenticated_bits_expose_a_mask_that_left_the_key() {
+        let g = AesGgm::new();
+        let sh = Shape { mac_payload: true, u_hi_bits: 60 - SHAPES[0].ring_bits(), ..SHAPES[0] };
+        let sd = seeds(120);
+        let k = fp61_add(sd.ka, sd.kb);
+        let (kk, n) = (1usize << sh.k_bits, 6);
+        let key_point = |a: &GateShare, b: &GateShare| {
+            let full = sum_full(&g, a, b);
+            let at: Vec<usize> = (0..kk).filter(|&x| full[x] != 0).collect();
+            assert_eq!(at.len(), 1, "one-hot");
+            (at[0], full[kk + at[0]])
+        };
+        let (oa, ob, _) = run_local(sh, 33, n, sd);
+        for gi in 0..n {
+            assert_eq!(bits_point_and_low(&sh, k, &oa[gi], &ob[gi]), Some(key_point(&oa[gi], &ob[gi])), "gate {gi}");
+            assert_eq!(fp61_add(oa[gi].rho_mac_base, ob[gi].rho_mac_base), fp61_mul(k, fp61_add(oa[gi].rho_fp, ob[gi].rho_fp)));
+        }
+        assert_ne!(fp61_add(oa[0].rho_fp, ob[0].rho_fp), fp61_add(oa[1].rho_fp, ob[1].rho_fp));
+        let top = sh.depth() - 1;
+        let cheats = [EvalCheat::FlipPointBit { gate: 2, bit: top }, EvalCheat::ShiftBitShare { gate: 2, bit: sh.ring_bits() - 1, delta: 1 }];
+        for cheat in cheats {
+            let (ca, cb, _) = run_cheating_a(sh, 33, n, sd, cheat);
+            let (ca, cb) = (ca.unwrap().expect("the run itself cannot see the deviation"), cb.unwrap());
+            for gi in 0..n {
+                let (point, low) = key_point(&ca[gi], &cb[gi]);
+                let spelled = bits_point_and_low(&sh, k, &ca[gi], &cb[gi]);
+                if gi != 2 {
+                    assert_eq!(spelled, Some((point, low)), "{cheat:?} gate {gi}");
+                    continue;
+                }
+                match spelled {
+                    // Still bits: they spell the point half the table away from the key's.
+                    Some((alpha, l)) => assert_eq!((alpha ^ point, l), (kk / 2, low), "{cheat:?}"),
+                    // Or the shifted share is no longer a bit.
+                    None => assert!(matches!(cheat, EvalCheat::ShiftBitShare { .. })),
+                }
+                // The opened mask moves with the fed bits: `u`'s ring part is `K / 2` buckets from the key's point.
+                let u = fp61_add(ca[gi].u_fp, cb[gi].u_fp);
+                assert_eq!(fp61_add(ca[gi].u_mac_base, cb[gi].u_mac_base), fp61_mul(k, u), "the shifted mask carries a valid MAC");
+            }
+        }
     }
 
     /// The traffic counters of real runs equal [`batch_cost`], for the 3-process tables, the depth-0 table and the

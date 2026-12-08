@@ -79,11 +79,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mut weights = Vec::with_capacity(dims.ns.len());
     for &n in &dims.ns {
         let msg = p.net.client.recv().map_err(|e| e.to_string())?;
-        let w = RssWeight::from_message(&msg)?;
-        if (w.n, w.k) != (n, dims.k) {
-            return Err(format!("weight message is {} x {}, expected {n} x {}", w.n, w.k, dims.k));
-        }
-        weights.push(w);
+        weights.push(RssWeight::from_message(&msg, n, dims.k)?);
     }
     let setup_ms = t_setup.elapsed().as_secs_f64() * 1e3;
     let weight_bytes: usize = weights.iter().map(|w| 16 * w.w.len()).sum();

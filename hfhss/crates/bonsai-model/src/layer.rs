@@ -152,11 +152,7 @@ impl SecretWeights {
         }
         let mut ws = Vec::with_capacity(SECRET_SHAPES.len());
         for (msg, &(name, n, k)) in msgs.iter().zip(&SECRET_SHAPES) {
-            let w = RssWeight::from_message(msg)?;
-            if (w.n, w.k) != (n, k) {
-                return Err(format!("secret weight {name} is {} x {}, expected {n} x {k}", w.n, w.k));
-            }
-            ws.push(w);
+            ws.push(RssWeight::from_message(msg, n, k).map_err(|e| format!("secret weight {name}: {e}"))?);
         }
         let mut it = ws.into_iter();
         let mut next = || it.next().unwrap();
