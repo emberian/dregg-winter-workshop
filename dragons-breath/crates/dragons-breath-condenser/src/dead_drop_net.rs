@@ -5,8 +5,8 @@
 //! | route | request body | response body |
 //! |---|---|---|
 //! | `GET /epoch-meta` | | JSON [`EpochMeta`] (active + `frozen_epochs`) |
-//! | `POST /post` | payload | [`Receipt`] (48 bytes) into active open epoch `E` |
-//! | `POST /rollover` | | JSON [`RolloverMeta`]; freezes `E` immutably, opens `E + 1` |
+//! | `POST /post` | payload, or `DRGDEP01 || credential_len_le4 || credential || payload` when admission is configured | [`Receipt`] (48 bytes) into active open epoch `E` |
+//! | `POST /rollover` | `DRGROLL1 || operator_token_32` | JSON [`RolloverMeta`]; refuses `403` when no operator token is configured |
 //! | `POST /pir-dpf` | `epoch_le8 \|\| DpfKey` | board digest (32) + XOR of DPF-selected slots |
 //! | `POST /pir-dpf-batch` | `epoch_le8 \|\| Q_le4 \|\| [len_le2 \|\| DpfKey]*` | digest (32) + `Q_le4` + L2-tiled answers |
 //! | `GET /hint-rlwe[?epoch=E]` | | compact 58-bit `StreamReinsPIRe-PIR` `(A_1, A_2)` hint (`~29 KiB` for `4 KiB` slots) |
@@ -60,6 +60,7 @@ use dregg_onion::hornet::{
 use dregg_onion::stamps::{
     BlindStamp, RelayStampVerifier, StampError, StampTier, MAX_BLIND_STAMP_WIRE_BYTES,
 };
+use dregg_tab::TabTickVerifier;
 use serde_json::{json, Value};
 
 use crate::dead_drop::discovery::{
@@ -77,6 +78,8 @@ use crate::wire::os_random;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HEADER: u64 = 8 << 10;
 const MAX_RESPONSE: usize = 1 << 30;
+const ROLLOVER_AUTH_MAGIC: &[u8; 8] = b"DRGROLL1";
+const DEPOSIT_CREDENTIAL_MAGIC: &[u8; 8] = b"DRGDEP01";
 
 #[derive(Debug)]
 pub enum DropError {
@@ -163,10 +166,20 @@ struct CachedRlwe {
     hint_bytes: Vec<u8>,
 }
 
+/// Optional admission control for public HTTP deposits. The credential travels in a `DRGDEP01`
+/// envelope; successful stamps/ticks are spent before the payload enters the active board.
+pub enum DepositAdmission {
+    RelayStamp(Mutex<RelayStampVerifier>),
+    TabTick(Mutex<TabTickVerifier>),
+}
+
 /// One replica's state supporting immutable epoch rollover (`epoch E-1` frozen for PIR pickup
 /// while `epoch E` accepts `/post`s without ever rebuilding frozen hints or triggering `409`).
 pub struct Replica {
     manager: Mutex<EpochBoardManager>,
+    /// Remote rollover is refused unless this operator secret is explicitly configured.
+    rollover_admin_token: Option<[u8; 32]>,
+    deposit_admission: Option<DepositAdmission>,
     /// Immutable frozen-epoch `StreamReinsPIRe-PIR` servers keyed by epoch (built at most once!).
     rlwe_frozen: Mutex<BTreeMap<u64, Arc<CachedRlwe>>>,
     /// Serializes cold-miss frozen RLWE precomputation so concurrent `/hint-rlwe` or `/pir-rlwe`
@@ -246,6 +259,8 @@ impl Replica {
     ) -> Replica {
         Replica {
             manager: Mutex::new(EpochBoardManager::new(board)),
+            rollover_admin_token: None,
+            deposit_admission: None,
             rlwe_frozen: Mutex::new(BTreeMap::new()),
             rlwe_frozen_build: Mutex::new(()),
             rlwe_active: Mutex::new(None),
@@ -261,6 +276,85 @@ impl Replica {
     pub fn with_max_precomputed_blocks(mut self, max_precomputed_blocks: usize) -> Self {
         self.rlwe_max_precomputed_blocks = max_precomputed_blocks;
         self
+    }
+
+    /// Permit remote rollover only with this 32-byte operator token in the `DRGROLL1` request.
+    /// Without it, every network `/rollover` is refused; [`Self::rollover_direct`] remains local.
+    pub fn with_rollover_admin_token(mut self, token: [u8; 32]) -> Self {
+        self.rollover_admin_token = Some(token);
+        self
+    }
+
+    /// Require one compact `DRGSTMP2` stamp per public HTTP `/post`.
+    pub fn with_relay_stamp_admission(mut self, verifier: RelayStampVerifier) -> Self {
+        self.deposit_admission = Some(DepositAdmission::RelayStamp(Mutex::new(verifier)));
+        self
+    }
+
+    /// Require one fresh `DTIK0001` tick per public HTTP `/post`.
+    pub fn with_tab_tick_admission(mut self, verifier: TabTickVerifier) -> Self {
+        self.deposit_admission = Some(DepositAdmission::TabTick(Mutex::new(verifier)));
+        self
+    }
+
+    fn rollover_authorized(&self, body: &[u8]) -> bool {
+        let Some(expected) = &self.rollover_admin_token else {
+            return false;
+        };
+        if body.len() != ROLLOVER_AUTH_MAGIC.len() + expected.len()
+            || &body[..ROLLOVER_AUTH_MAGIC.len()] != ROLLOVER_AUTH_MAGIC
+        {
+            return false;
+        }
+        body[ROLLOVER_AUTH_MAGIC.len()..]
+            .iter()
+            .zip(expected)
+            .fold(0u8, |diff, (&actual, &wanted)| diff | (actual ^ wanted))
+            == 0
+    }
+
+    fn post_http(&self, body: &[u8]) -> Reply {
+        let payload = if let Some(admission) = &self.deposit_admission {
+            if body.len() < 12 || &body[..8] != DEPOSIT_CREDENTIAL_MAGIC {
+                return fail(402, "deposit admission credential required");
+            }
+            let Some(credential_len) = read_u32_le(body, 8).map(|n| n as usize) else {
+                return fail(400, "malformed deposit credential length");
+            };
+            if credential_len > body.len().saturating_sub(12) {
+                return fail(400, "truncated deposit credential");
+            }
+            let credential = &body[12..12 + credential_len];
+            let verdict = match admission {
+                DepositAdmission::RelayStamp(verifier) => BlindStamp::from_bytes(credential)
+                    .map_err(|e| e.to_string())
+                    .and_then(|stamp| {
+                        verifier
+                            .lock()
+                            .map_err(|_| "deposit stamp verifier lock poisoned".to_string())?
+                            .verify_and_spend_compact(&stamp, StampTier::StatelessDeadDropPir)
+                            .map_err(|e| e.to_string())
+                    }),
+                DepositAdmission::TabTick(verifier) => match verifier.lock() {
+                    Ok(mut verifier) => verifier
+                        .verify_wire_tick(credential)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                    Err(_) => Err("deposit tick verifier lock poisoned".to_string()),
+                },
+            };
+            if let Err(e) = verdict {
+                return fail(402, format!("deposit admission refused: {e}"));
+            }
+            &body[12 + credential_len..]
+        } else {
+            body
+        };
+        match self.post_direct(payload) {
+            Ok(r) => ok(r.to_bytes().to_vec()),
+            Err(e @ DeadDropError::PayloadTooLarge { .. }) => fail(413, e),
+            Err(e) => fail(409, e),
+        }
     }
 
     /// Post directly into the active open epoch `E` (never touches frozen epochs).
@@ -532,11 +626,10 @@ impl Replica {
                 });
                 ok(v.to_string().into_bytes())
             }
-            ("POST", "/post") => match self.post_direct(body) {
-                Ok(r) => ok(r.to_bytes().to_vec()),
-                Err(e @ DeadDropError::PayloadTooLarge { .. }) => fail(413, e),
-                Err(e) => fail(409, e),
-            },
+            ("POST", "/post") => self.post_http(body),
+            ("POST", "/rollover") if !self.rollover_authorized(body) => {
+                fail(403, "remote rollover requires the configured operator token")
+            }
             ("POST", "/rollover") => match self.rollover_direct() {
                 Ok(frozen) => {
                     let Ok(mgr) = self.manager.lock() else {
@@ -843,8 +936,8 @@ pub fn epoch_meta(addr: SocketAddr) -> Result<EpochMeta, DropError> {
     })
 }
 
-pub fn rollover_tcp(addr: SocketAddr) -> Result<RolloverMeta, DropError> {
-    let v: Value = serde_json::from_slice(&request(addr, "POST", "/rollover", &[])?)
+fn rollover_request(addr: SocketAddr, body: &[u8]) -> Result<RolloverMeta, DropError> {
+    let v: Value = serde_json::from_slice(&request(addr, "POST", "/rollover", body)?)
         .map_err(|_| DropError::Protocol("bad rollover response"))?;
     let n = |k: &str| v[k].as_u64().ok_or(DropError::Protocol("bad rollover response"));
     Ok(RolloverMeta {
@@ -860,6 +953,16 @@ pub fn rollover_tcp(addr: SocketAddr) -> Result<RolloverMeta, DropError> {
     })
 }
 
+/// Unauthenticated rollover request, retained as the negative-path client and for old deployments.
+/// Replicas built without an operator token always refuse it.
+pub fn rollover_tcp(addr: SocketAddr) -> Result<RolloverMeta, DropError> {
+    rollover_request(addr, &[])
+}
+
+pub fn rollover_tcp_with_admin_token(addr: SocketAddr, token: &[u8; 32]) -> Result<RolloverMeta, DropError> {
+    rollover_request(addr, &[ROLLOVER_AUTH_MAGIC.as_slice(), token].concat())
+}
+
 /// Freeze the current epoch on both replicas and confirm identical frozen digests.
 pub fn rollover_replicated(replicas: [SocketAddr; 2]) -> Result<RolloverMeta, DropError> {
     let a = rollover_tcp(replicas[0])?;
@@ -870,14 +973,42 @@ pub fn rollover_replicated(replicas: [SocketAddr; 2]) -> Result<RolloverMeta, Dr
     Ok(a)
 }
 
+pub fn rollover_replicated_with_admin_token(replicas: [SocketAddr; 2], token: &[u8; 32]) -> Result<RolloverMeta, DropError> {
+    let a = rollover_tcp_with_admin_token(replicas[0], token)?;
+    let b = rollover_tcp_with_admin_token(replicas[1], token)?;
+    if a != b {
+        return Err(DropError::ReplicaMismatch);
+    }
+    Ok(a)
+}
+
 pub fn post(addr: SocketAddr, payload: &[u8]) -> Result<Receipt, DropError> {
     Receipt::from_bytes(&request(addr, "POST", "/post", payload)?).ok_or(DropError::Protocol("bad receipt"))
+}
+
+pub fn post_with_credential(addr: SocketAddr, credential: &[u8], payload: &[u8]) -> Result<Receipt, DropError> {
+    let credential_len = u32::try_from(credential.len()).map_err(|_| DropError::Protocol("deposit credential too large"))?;
+    let mut body = Vec::with_capacity(12 + credential.len() + payload.len());
+    body.extend_from_slice(DEPOSIT_CREDENTIAL_MAGIC);
+    body.extend_from_slice(&credential_len.to_le_bytes());
+    body.extend_from_slice(credential);
+    body.extend_from_slice(payload);
+    Receipt::from_bytes(&request(addr, "POST", "/post", &body)?).ok_or(DropError::Protocol("bad receipt"))
 }
 
 /// Post to both replicas and require identical receipts.
 pub fn post_replicated(replicas: [SocketAddr; 2], payload: &[u8]) -> Result<Receipt, DropError> {
     let a = post(replicas[0], payload)?;
     let b = post(replicas[1], payload)?;
+    if a != b {
+        return Err(DropError::ReplicaMismatch);
+    }
+    Ok(a)
+}
+
+pub fn post_replicated_with_credential(replicas: [SocketAddr; 2], credential: &[u8], payload: &[u8]) -> Result<Receipt, DropError> {
+    let a = post_with_credential(replicas[0], credential, payload)?;
+    let b = post_with_credential(replicas[1], credential, payload)?;
     if a != b {
         return Err(DropError::ReplicaMismatch);
     }
@@ -1847,6 +1978,14 @@ pub fn submit(replicas: [SocketAddr; 2], result: &[u8]) -> Result<Ticket, DropEr
     Ok(Ticket { receipt, key })
 }
 
+/// Paid/stamped variant of [`submit`], using the same credential on both replicas.
+pub fn submit_with_credential(replicas: [SocketAddr; 2], credential: &[u8], result: &[u8]) -> Result<Ticket, DropError> {
+    let epoch = epoch_meta(replicas[0])?.epoch;
+    let key = os_random();
+    let receipt = post_replicated_with_credential(replicas, credential, &seal(&key, epoch, result))?;
+    Ok(Ticket { receipt, key })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1854,10 +1993,12 @@ mod tests {
     use dregg_onion::conveyor::CohortSize;
     use dregg_onion::stamps::{PqStampMint, StampMsg, TierMintKeys};
 
-    fn spawn_replica(board: Board, rlwe_params: StreamParams) -> (SocketAddr, Arc<Replica>) {
+    const TEST_ADMIN_TOKEN: [u8; 32] = [0xA7; 32];
+
+    fn spawn_configured_replica(rep: Replica) -> (SocketAddr, Arc<Replica>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let rep = Arc::new(Replica::with_rlwe_params(board, None, rlwe_params));
+        let rep = Arc::new(rep);
         let rep_bg = rep.clone();
         std::thread::spawn(move || {
             let _ = rep_bg.serve(listener);
@@ -1865,13 +2006,61 @@ mod tests {
         (addr, rep)
     }
 
+    fn spawn_replica(board: Board, rlwe_params: StreamParams) -> (SocketAddr, Arc<Replica>) {
+        spawn_configured_replica(Replica::with_rlwe_params(board, None, rlwe_params))
+    }
+
+    fn spawn_admin_replica(board: Board, rlwe_params: StreamParams) -> (SocketAddr, Arc<Replica>) {
+        spawn_configured_replica(
+            Replica::with_rlwe_params(board, None, rlwe_params).with_rollover_admin_token(TEST_ADMIN_TOKEN),
+        )
+    }
+
+    #[test]
+    fn http_rollover_refuses_missing_and_wrong_operator_tokens() {
+        let params = StreamParams::insecure_test(8);
+        let (open_addr, open_rep) = spawn_replica(Board::new(10, 8, 64).unwrap(), params);
+        assert!(matches!(rollover_tcp(open_addr), Err(DropError::Http { status: 403, .. })));
+        assert_eq!(epoch_meta(open_addr).unwrap().epoch, 10);
+        // Local automation and unit tests can still roll over without exposing the HTTP privilege.
+        open_rep.rollover_direct().unwrap();
+        assert_eq!(epoch_meta(open_addr).unwrap().epoch, 11);
+
+        let (admin_addr, _) = spawn_admin_replica(Board::new(20, 8, 64).unwrap(), params);
+        let wrong = [0x11; 32];
+        assert!(matches!(
+            rollover_tcp_with_admin_token(admin_addr, &wrong),
+            Err(DropError::Http { status: 403, .. })
+        ));
+        assert_eq!(epoch_meta(admin_addr).unwrap().epoch, 20);
+        assert_eq!(
+            rollover_tcp_with_admin_token(admin_addr, &TEST_ADMIN_TOKEN).unwrap().active_epoch,
+            21
+        );
+    }
+
+    #[test]
+    fn http_deposit_admission_rejects_an_unpaid_post() {
+        let verifier = TabTickVerifier::new([1; 32], [2; 32], [3; 32], [4; 32], 16, 1, 1).unwrap();
+        let (addr, _) = spawn_configured_replica(
+            Replica::with_rlwe_params(Board::new(30, 8, 64).unwrap(), None, StreamParams::insecure_test(8))
+                .with_tab_tick_admission(verifier),
+        );
+        assert!(matches!(post(addr, b"unpaid deposit"), Err(DropError::Http { status: 402, .. })));
+        assert!(matches!(
+            post_with_credential(addr, b"not a DTIK0001 tick", b"still unpaid"),
+            Err(DropError::Http { status: 402, .. })
+        ));
+        assert_eq!(epoch_meta(addr).unwrap().filled, 0);
+    }
+
     #[test]
     fn tcp_immutable_epoch_rollover_dpf_batch_and_rlwe_pir_under_concurrent_posts() {
         let b0 = Board::new(10, 64, 4096).unwrap();
         let b1 = Board::new(10, 64, 4096).unwrap();
         let params = StreamReinsPireProfile::Everyday80.params();
-        let (addr0, _r0) = spawn_replica(b0, params);
-        let (addr1, _r1) = spawn_replica(b1, params);
+        let (addr0, _r0) = spawn_admin_replica(b0, params);
+        let (addr1, _r1) = spawn_admin_replica(b1, params);
         let replicas = [addr0, addr1];
 
         // Post 20 4 KiB-class sealed payloads into epoch 10.
@@ -1886,7 +2075,7 @@ mod tests {
         }
 
         // Roll over epoch 10 -> frozen immutable epoch 10; open active epoch 11!
-        let roll = rollover_replicated(replicas).unwrap();
+        let roll = rollover_replicated_with_admin_token(replicas, &TEST_ADMIN_TOKEN).unwrap();
         assert_eq!((roll.frozen_epoch, roll.active_epoch, roll.filled), (10, 11, 20));
 
         // Legacy /hint and /pir-lwe routes are permanently removed (404).
