@@ -13,6 +13,10 @@ use dreggference_sdk::pool_tab::{
     encode_address_lookup_table_account, ix_open_anon_pool_tab, ix_verified_open_attestation,
     pool_payword_chain, pool_tab_address, ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
 };
+use dreggference_sdk::pq_receipt::{
+    ix_close_mldsa_receipt_job, ix_open_mldsa_receipt_job, ix_step_mldsa_receipt_job,
+    ixs_write_mldsa_receipt_job, mldsa_job_pda,
+};
 use dreggference_sdk::pq_tab::{
     compounding_worker_payee, ix_claim_pq_tab_ticks, ix_finalize_tab_expiry,
     ix_initiate_tab_expiry, ix_open_pq_tab, pq_tab_chain_id, pq_tab_claim_checkpoints, pq_tab_pda,
@@ -71,6 +75,10 @@ use dreggference_wire::receipt::{
 use dreggference_wire::tab_escrow::{
     ClaimPqTabArgs, OpenPqTabArgs, PoolTabTerms, TabEscrow, TabEscrowStatus, MAX_CLAIM_STEP_TICKS,
     MIN_CLAIM_GRACE_SLOTS,
+};
+use dreggference_wire::mldsa44::{derive_mldsa44_seed, WORKER_MLDSA44_SEED_DOMAIN};
+use dreggference_wire::pq_receipt::{
+    job as mldsa_job, job_state as mldsa_job_state, PqAttestation, STREAM_RECEIPT_MLDSA44_CTX,
 };
 use dreggference_wire::tab_voucher::{payword_iterate, CheckpointedTabPayer, TabTickVerifier};
 use ed25519_dalek::{Signer as EdSigner, SigningKey};
@@ -407,8 +415,95 @@ fn install_witness_account(svm: &mut LiteSVM, payload: &[u8]) -> Address {
     addr
 }
 
+/// The `ML-DSA-44` receipt key of an operator whose `Ed448` seed is `ed448_seed`, derived as the
+/// worker derives it.
+fn operator_mldsa44(ed448_seed: &[u8; 57]) -> (Vec<u8>, qsag_cred::MlDsaSigningKey) {
+    let xi = derive_mldsa44_seed(WORKER_MLDSA44_SEED_DOMAIN, ed448_seed);
+    qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &xi)
+}
+
+/// The `SHA-256` an operator pins at registration.
+fn mldsa44_pk_hash(ed448_seed: &[u8; 57]) -> [u8; 32] {
+    sha256(&[&operator_mldsa44(ed448_seed).0])
+}
+
+/// The operator's `ML-DSA-44` signature over the attestation of `receipt_digest`.
+fn pq_attestation(ed448_seed: &[u8; 57], receipt_digest: &[u8; 32]) -> PqAttestation {
+    let (pk, sk) = operator_mldsa44(ed448_seed);
+    let sig = qsag_cred::ml_dsa_sign_deterministic(
+        &sk,
+        &stream_attest_message(receipt_digest),
+        STREAM_RECEIPT_MLDSA44_CTX,
+    )
+    .unwrap();
+    PqAttestation {
+        pk: pk.try_into().unwrap(),
+        signature: sig.try_into().unwrap(),
+    }
+}
+
+/// `ML-DSA-44` rows per `STEP_MLDSA_RECEIPT_JOB` transaction.
+const PQ_ROWS_PER_STEP: u8 = 1;
+
+/// Open `challenger`'s `ML-DSA-44` job for `(operator, receipt_digest)` and stage `att` in it.
+fn stage_receipt_pq(
+    svm: &mut LiteSVM,
+    program: &Address,
+    challenger: &Keypair,
+    operator: &Address,
+    receipt_digest: &[u8; 32],
+    att: &PqAttestation,
+) {
+    let owner = challenger.pubkey();
+    send_tx(svm, &[ix_open_mldsa_receipt_job(program, &owner, operator, receipt_digest)], challenger, &[challenger]);
+    for ix in ixs_write_mldsa_receipt_job(program, &owner, receipt_digest, att) {
+        send_tx(svm, &[ix], challenger, &[challenger]);
+    }
+}
+
+/// Stage `att` and crank the job to a verdict. Returns the final state and the CU of every step.
+fn prove_receipt_pq(
+    svm: &mut LiteSVM,
+    program: &Address,
+    challenger: &Keypair,
+    operator: &Address,
+    receipt_digest: &[u8; 32],
+    att: &PqAttestation,
+) -> (u8, Vec<u64>) {
+    stage_receipt_pq(svm, program, challenger, operator, receipt_digest, att);
+    let job = mldsa_job_pda(program, receipt_digest, &challenger.pubkey());
+    let mut cus = Vec::new();
+    for _ in 0..8 {
+        let state = svm.get_account(&job).unwrap().data[mldsa_job::STATE];
+        if state == mldsa_job_state::ACCEPTED || state == mldsa_job_state::REJECTED {
+            return (state, cus);
+        }
+        let step = ix_step_mldsa_receipt_job(program, &challenger.pubkey(), operator, receipt_digest, PQ_ROWS_PER_STEP);
+        let cu = send_tx(svm, &[ix_compute_unit_limit(1_400_000), step], challenger, &[challenger]);
+        assert!(cu <= 1_350_000, "ML-DSA-44 step used {cu} CU");
+        cus.push(cu);
+    }
+    panic!("ML-DSA-44 job did not finish");
+}
+
+/// [`prove_receipt_pq`] with the operator's honest attestation; asserts `ACCEPTED`.
+fn prove_honest_receipt_pq(
+    svm: &mut LiteSVM,
+    program: &Address,
+    challenger: &Keypair,
+    operator: &Address,
+    ed448_seed: &[u8; 57],
+    receipt_digest: &[u8; 32],
+) {
+    let att = pq_attestation(ed448_seed, receipt_digest);
+    let (state, cus) = prove_receipt_pq(svm, program, challenger, operator, receipt_digest, &att);
+    assert_eq!(state, mldsa_job_state::ACCEPTED);
+    println!("CU[ML-DSA-44 receipt job steps, {PQ_ROWS_PER_STEP} row(s)/tx]: {cus:?}");
+}
+
 /// Register `op`'s `OperatorNodeIdentity` and verify its proof of possession on chain. Returns
-/// the `OperatorId` an escrow paying `op` names as `worker_ed448_id`.
+/// the `OperatorId` an escrow paying `op` names as `worker_ed448_id`. The identity pins the
+/// `ML-DSA-44` key derived from the `Ed448` seed `[seed; 57]`.
 fn verified_node_id(env: &mut TestEnv, op: &Keypair, seed: u8) -> [u8; 32] {
     use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
     use dreggference_wire::dregg_id::node::OperatorId;
@@ -1358,6 +1453,8 @@ fn bond_dispute58_cpi_slash_release_and_honest_worker_isolation() {
 
     let worker_kp = env.operators[1].0.insecure_clone();
     let worker_sk = kp_signing_key(&worker_kp);
+    let worker_pq_seed = [0x61u8; 57];
+    verified_node_id(&mut env, &worker_kp, 0x61);
     let challenger = Keypair::new();
     env.svm.airdrop(&challenger.pubkey(), 10_000_000_000).unwrap();
     let challenger_dregg =
@@ -1487,6 +1584,55 @@ fn bond_dispute58_cpi_slash_release_and_honest_worker_isolation() {
         &challenger.pubkey(),
     );
     assert_ne!(cpi_pda, standalone_pda);
+
+    // Post-quantum gate. The challenger holds valid Ed25519 receipt and QAUTH signatures throughout,
+    // which is all a quantum adversary forging the worker's Ed25519 key would hold.
+    let open_ixs = [
+        ix_stream_receipt_sig(&receipt, &worker_sig, &client_pk, 200, &client_sig),
+        ix_open_bond_dispute(&env.program_id, &env.court_id, &challenger.pubkey(), &bond_args),
+    ];
+    let job_addr = mldsa_job_pda(&env.program_id, &digest, &challenger.pubkey());
+    // (1) Without an ML-DSA-44 job the dispute does not open.
+    let _ = send_tx_err(&mut env.svm, &open_ixs, &challenger, &[&challenger]);
+    assert!(env.svm.get_account(&cpi_pda).is_none());
+    // (2) An ML-DSA-44 signature under any key but the worker's pinned one is refused at the first step.
+    let rogue = pq_attestation(&[0x99; 57], &digest);
+    assert!(rogue.verify(&digest), "the rogue attestation is itself a valid signature");
+    stage_receipt_pq(&mut env.svm, &env.program_id, &challenger, &worker_kp.pubkey(), &digest, &rogue);
+    let pin_refused = send_tx_err(
+        &mut env.svm,
+        &[
+            ix_compute_unit_limit(1_400_000),
+            ix_step_mldsa_receipt_job(&env.program_id, &challenger.pubkey(), &worker_kp.pubkey(), &digest, 1),
+        ],
+        &challenger,
+        &[&challenger],
+    );
+    expect_custom(&pin_refused, DreggError::MldsaKeyNotPinned);
+    let _ = send_tx_err(&mut env.svm, &open_ixs, &challenger, &[&challenger]);
+    send_tx(
+        &mut env.svm,
+        &[ix_close_mldsa_receipt_job(&env.program_id, &challenger.pubkey(), &digest)],
+        &challenger,
+        &[&challenger],
+    );
+    assert!(env.svm.get_account(&job_addr).map_or(true, |a| a.data.is_empty()));
+    // (3) The pinned key with a signature over another receipt is rejected and cannot open the case.
+    let mut replayed = pq_attestation(&worker_pq_seed, &digest);
+    replayed.signature = pq_attestation(&worker_pq_seed, &[0xEE; 32]).signature;
+    let (state, _) =
+        prove_receipt_pq(&mut env.svm, &env.program_id, &challenger, &worker_kp.pubkey(), &digest, &replayed);
+    assert_eq!(state, mldsa_job_state::REJECTED);
+    let rejected = send_tx_err(&mut env.svm, &open_ixs, &challenger, &[&challenger]);
+    expect_custom(&rejected, DreggError::MldsaJobInvalid);
+    send_tx(
+        &mut env.svm,
+        &[ix_close_mldsa_receipt_job(&env.program_id, &challenger.pubkey(), &digest)],
+        &challenger,
+        &[&challenger],
+    );
+    // (4) The worker's real ML-DSA-44 signature is verified on chain, and the dispute opens.
+    prove_honest_receipt_pq(&mut env.svm, &env.program_id, &challenger, &worker_kp.pubkey(), &worker_pq_seed, &digest);
     let open_bond_cu = send_tx(
         &mut env.svm,
         &[
@@ -1497,6 +1643,7 @@ fn bond_dispute58_cpi_slash_release_and_honest_worker_isolation() {
         &[&challenger],
     );
     println!("CU[open_bond_dispute CPI Dispute58]: {open_bond_cu}");
+    assert!(env.svm.get_account(&job_addr).map_or(true, |a| a.data.is_empty()), "the job is consumed");
     assert_eq!(
         env.svm.get_account(&cpi_pda).unwrap().data.len(),
         DISPUTE58_STATE_LEN
@@ -1603,6 +1750,7 @@ fn bond_dispute58_cpi_slash_release_and_honest_worker_isolation() {
         &s_digest,
         &challenger.pubkey(),
     );
+    prove_honest_receipt_pq(&mut env.svm, &env.program_id, &challenger, &worker_kp.pubkey(), &worker_pq_seed, &s_digest);
     send_tx(
         &mut env.svm,
         &[
@@ -1668,6 +1816,7 @@ fn bond_dispute58_cpi_slash_release_and_honest_worker_isolation() {
     // `RELEASE_BOND_DISPUTE` succeeds immediately -> `OP_CLOSE` closes CPI PDA cleanly to 0 B!
     let honest_worker_kp = env.operators[0].0.insecure_clone();
     let honest_worker_sk = kp_signing_key(&honest_worker_kp);
+    verified_node_id(&mut env, &honest_worker_kp, 0x62);
     let honest_fix = SyntheticDispute58Fixture::build(0x5EED_900D, None);
     let cur_slot = env.svm.get_sysvar::<Clock>().slot;
     send_tx(
@@ -1745,6 +1894,7 @@ fn bond_dispute58_cpi_slash_release_and_honest_worker_isolation() {
         &h_digest,
         &challenger.pubkey(),
     );
+    prove_honest_receipt_pq(&mut env.svm, &env.program_id, &challenger, &honest_worker_kp.pubkey(), &[0x62; 57], &h_digest);
     send_tx(
         &mut env.svm,
         &[
@@ -1963,6 +2113,7 @@ fn single_pda_model_manifest_401_matrices_dispute58_and_winning_tile_negative_ch
     let client_pk = client_sk.verifying_key().to_bytes();
     let worker_kp = env.operators[0].0.insecure_clone();
     let worker_sk = kp_signing_key(&worker_kp);
+    verified_node_id(&mut env, &worker_kp, 0x63);
     let issued_slot = env.svm.get_sysvar::<Clock>().slot;
 
     let sr = StreamReceipt {
@@ -2009,6 +2160,8 @@ fn single_pda_model_manifest_401_matrices_dispute58_and_winning_tile_negative_ch
             ix_open_bond_dispute(&env.program_id, &env.court_id, &opener.pubkey(), args),
         ]
     };
+
+    prove_honest_receipt_pq(&mut env.svm, &env.program_id, &opener, &worker_kp.pubkey(), &[0x63; 57], &digest);
 
     // Negative check 1: cross-matrix substitution (matrix 0 receipt + matrix 337 manifest proof) MUST fail!
     let bad_args = bond_args(Some(ManifestProof {
@@ -2172,9 +2325,9 @@ fn verified_node_id_on(svm: &mut LiteSVM, program_id: &Address, op: &Keypair, se
     use dreggference_wire::ed448_slash::{job_state, Ed448Job};
     let sk = Ed448SigningKey::from_seed([seed; 57]);
     let pq_root = [seed; 32];
-    let args = register_node_id_args(&op.pubkey(), &sk, [0x44; 56], pq_root);
+    let args = register_node_id_args(&op.pubkey(), &sk, [0x44; 56], pq_root, mldsa44_pk_hash(&[seed; 57]));
     // Every transaction of an Ed448 job asks for the full per-transaction compute budget.
-    let mut send = |svm: &mut LiteSVM, ix: Instruction| {
+    let send = |svm: &mut LiteSVM, ix: Instruction| {
         send_tx(svm, &[ix_compute_unit_limit(ed448_slash_e2e::TX_CU_LIMIT), ix], op, &[op])
     };
     send(svm, ix_register_operator_node_id(program_id, &op.pubkey(), &args));
@@ -3005,7 +3158,8 @@ mod ed448_slash_e2e {
         let pid = env.program_id;
         let x448 = X448Secret::from_bytes([0x44; 56]).public_key().0;
         // PoP signed by `signer` while claiming `claimed`'s public key.
-        let mut args = register_node_id_args(&op.pubkey(), signer, x448, pq_root);
+        let mut args =
+            register_node_id_args(&op.pubkey(), signer, x448, pq_root, super::mldsa44_pk_hash(signer.as_seed()));
         args.ed448_pk = claimed.verifying_key().0;
         let cu = send(env, ix_register_operator_node_id(&pid, &op.pubkey(), &args), op);
         log.push(cu);
@@ -3109,7 +3263,7 @@ mod ed448_slash_e2e {
         assert_eq!(id.ed448_pk, sk.verifying_key().0);
         log.report();
         // Re-registration is refused.
-        let args = register_node_id_args(&op.pubkey(), &sk, [1; 56], pq_root);
+        let args = register_node_id_args(&op.pubkey(), &sk, [1; 56], pq_root, [7; 32]);
         let f = send_err(&mut env, ix_register_operator_node_id(&pid, &op.pubkey(), &args), &op);
         expect_custom(&f, DreggError::NodeIdentityInvalid);
 

@@ -946,6 +946,7 @@ struct WorkerState {
     model_id: u64,
     worker_kp: Keypair,
     worker_sk: SigningKey,
+    receipt_pq: crate::receipt_pq::ReceiptPqKey,
     stream_params: StreamParams,
     matrices: Vec<MatrixSlot>,
     manifest_root: [u8; 32],
@@ -1275,6 +1276,7 @@ impl WorkerState {
             &resp,
             &scan,
             &self.worker_sk,
+            &self.receipt_pq,
         )
         .map_err(|e| ("400 Bad Request", e))?;
         self.cache_defenses(tab, seq, vec![defense]);
@@ -1621,6 +1623,7 @@ impl WorkerState {
                     b_star_root: b_batch_root,
                     fee,
                     signature: Ed448Signature([0u8; ED448_SIGNATURE_LEN]),
+                    pq: dreggference_wire::pq_receipt::PqAttestation::UNSIGNED,
                 };
                 let (signed_rc, commit_sig) = signer
                     .sign_receipt_and_commitment(rc_unsigned)
@@ -1715,6 +1718,11 @@ pub struct WorkerHttpServer {
 
 impl WorkerHttpServer {
     pub fn start(bind_addr: &str, cfg: WorkerServerConfig) -> Result<Self, NodeError> {
+        let seed: [u8; 32] = cfg.worker_keypair.to_bytes()[..32].try_into().unwrap();
+        let receipt_pq = match cfg.ed448_signer.as_ref() {
+            Some(edcfg) => crate::receipt_pq::ReceiptPqKey::from_ed448(&edcfg.signing_key),
+            None => crate::receipt_pq::ReceiptPqKey::from_ed25519(&SigningKey::from_bytes(&seed)),
+        };
         let ed448_signer = match cfg.ed448_signer {
             Some(edcfg) => Some(Mutex::new(
                 WorkerEd448Signer::open_persistent(
@@ -1780,6 +1788,7 @@ impl WorkerHttpServer {
             program_id: cfg.program_id,
             model_id: cfg.model_id,
             worker_kp: cfg.worker_keypair,
+            receipt_pq,
             worker_sk,
             stream_params,
             matrices,
@@ -5619,6 +5628,7 @@ mod tests {
             b_star_root: [0x44; 32],
             fee: 1_000,
             signature: Ed448Signature([0u8; SIGNATURE_LEN]),
+            pq: dreggference_wire::pq_receipt::PqAttestation::UNSIGNED,
         }
         .sign(&ed_sk);
         let sig1 = srv1.sign_ed448_commitment(&rc).unwrap();

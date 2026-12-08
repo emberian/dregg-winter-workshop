@@ -22,6 +22,8 @@ pub use hfhss_wire::pouw;
 pub mod anon_pool;
 pub mod ed25519_strict;
 pub mod ed448_slash;
+pub mod mldsa44;
+pub mod pq_receipt;
 pub mod protocol;
 pub mod receipt;
 pub mod tab_escrow;

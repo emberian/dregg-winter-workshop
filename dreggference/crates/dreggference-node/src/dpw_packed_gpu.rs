@@ -297,6 +297,8 @@ pub struct DpwPackedWorkerInfo {
     pub backend: String,
     pub worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN],
     pub manifest_root: [u8; 32],
+    /// `SHA-256` of the worker's `ML-DSA-44` receipt key; every `WorkerStreamReceipt` must carry it.
+    pub mldsa44_pk_hash: [u8; 32],
 }
 
 /// Optional Ed448 `WorkerQueryAuth` / `WorkerStreamReceipt` channel binding for packed queries.
@@ -860,6 +862,7 @@ impl DpwPackedGpuClient {
         let backend = read_wire_str(&reply, &mut off)?;
         let worker_pubkey = read_arr::<ED448_PUBLIC_KEY_LEN>(&reply, &mut off)?;
         let manifest_root = read_arr::<32>(&reply, &mut off)?;
+        let mldsa44_pk_hash = read_arr::<32>(&reply, &mut off)?;
         Ed448VerifyingKey::from_bytes(worker_pubkey)
             .map_err(|_| client_err("DPW1 worker HELLO Ed448 pubkey is non-canonical or small-order"))?;
         if worker_pubkey != expected_worker_pubkey {
@@ -880,6 +883,7 @@ impl DpwPackedGpuClient {
                 backend,
                 worker_pubkey,
                 manifest_root,
+                mldsa44_pk_hash,
             },
             groups: HashMap::new(),
             active_prestaged: None,
@@ -1535,6 +1539,7 @@ impl DpwPackedGpuClient {
                 return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
             };
             if sr.worker.0 != self.worker_info.worker_pubkey
+                || sr.mldsa44_pk_hash() != self.worker_info.mldsa44_pk_hash
                 || sr.model_id != qa_cfg.model_id
                 || sr.matrix_idx != req.plp.base.layer as u32
                 || sr.m_rows != send_rows as u32
@@ -2014,6 +2019,7 @@ mod tests {
                         put_wire_str(&mut out, "mock-gpu");
                         out.extend_from_slice(&worker_pk);
                         out.extend_from_slice(&[0u8; 32]);
+                        out.extend_from_slice(&crate::receipt_pq::ReceiptPqKey::from_ed448(&worker_sk).pk_hash());
                         write_dpw_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
                     }
                     DPW_MSG_REGISTER_PACKED_GROUP => {

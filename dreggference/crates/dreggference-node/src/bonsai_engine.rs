@@ -3296,6 +3296,7 @@ impl WorkerEd448ReceiptRecorder {
 struct InProcessDisputeHook {
     recorder: StreamDisputeRecorder,
     worker_sk: SigningKey,
+    receipt_pq: crate::receipt_pq::ReceiptPqKey,
 }
 
 /// Test-only worker corruption mode for exercising Case B (`Y` matmul fraud) and Case A (`b*`
@@ -3408,6 +3409,7 @@ impl InProcessStreamReinsPireBackend {
     ) {
         self.dispute = Some(InProcessDisputeHook {
             recorder: StreamDisputeRecorder::new(dispute_cfg),
+            receipt_pq: crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk),
             worker_sk,
         });
     }
@@ -4091,6 +4093,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                         &resp,
                         &y_row_major,
                         &hook.worker_sk,
+                        &hook.receipt_pq,
                     )
                     .map_err(engine_err)?;
                     if let Err(err) = hook.recorder.verify_receipt_pre_decrypt(&auth, &signed, &resp) {
@@ -4251,6 +4254,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                         &resp,
                         &y_row_major,
                         &hook.worker_sk,
+                        &hook.receipt_pq,
                     )
                     .map_err(engine_err)?;
                     if let Err(err) = hook.recorder.verify_receipt_pre_decrypt(&auth, &signed, &resp) {
@@ -7004,6 +7008,7 @@ struct InProcessStagedSession {
 /// retaining [`StreamWorkerDefense`] state for full `Dispute58` adjudication.
 pub struct InProcessBonsaiStreamWorker {
     sk: SigningKey,
+    receipt_pq: crate::receipt_pq::ReceiptPqKey,
     model_id: u64,
     layers: Mutex<HashMap<u64, (StreamServerLayer, IntWeight)>>,
     staged: Mutex<HashMap<u64, InProcessStagedSession>>,
@@ -7017,6 +7022,7 @@ pub struct InProcessBonsaiStreamWorker {
 impl InProcessBonsaiStreamWorker {
     pub fn new(sk: SigningKey, model_id: u64) -> Arc<Self> {
         Arc::new(Self {
+            receipt_pq: crate::receipt_pq::ReceiptPqKey::from_ed25519(&sk),
             sk,
             model_id,
             layers: Mutex::new(HashMap::new()),
@@ -7190,6 +7196,7 @@ impl StreamWorker for InProcessBonsaiStreamWorker {
             &resp,
             &y_vals,
             &self.sk,
+            &self.receipt_pq,
         )?;
         resp.y_root = receipt.receipt.y_root;
 
@@ -7256,6 +7263,7 @@ impl InProcessBonsaiStreamWorker {
             &resp,
             scan.y(),
             &self.sk,
+            &self.receipt_pq,
         )?;
         resp.y_root = receipt.receipt.y_root;
         drop(staged);
@@ -11874,6 +11882,7 @@ pub(crate) mod tests {
             &resp,
             rec.y(),
             &worker_sk,
+            &crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk),
         )
         .unwrap();
         // Honest receipt passes.

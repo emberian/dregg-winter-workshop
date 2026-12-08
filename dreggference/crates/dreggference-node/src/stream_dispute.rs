@@ -49,6 +49,9 @@ use dreggference_wire::col_dispute::dispute58::{
     OPEN_STMT_MSG_LEN, PACKED58_SUB16_BYTES, ROUND_TIMEOUT_SLOTS, SUB_CHUNK,
 };
 use dreggference_wire::col_dispute::{PTQ1_BLOCK_BYTES, TILE};
+use dreggference_wire::pq_receipt::PqAttestation;
+
+use crate::receipt_pq::ReceiptPqKey;
 use dreggference_wire::ed448_slash::{
     computational_fraud_digest, host_sha256, DEFAULT_STEP_UNITS,
 };
@@ -74,8 +77,9 @@ pub const DISPUTE58_STANDALONE_PROOF_MAX_BYTES: usize = 1_198;
 /// Wire size of a serialized [`SignedStreamQueryAuth`] (`216 B`).
 pub const SIGNED_QAUTH_WIRE_BYTES: usize = 32 + 8 + 32 + 32 + 8 + 8 + 32 + 64;
 
-/// Wire size of a serialized [`SignedStreamReceipt`] (`296 B = 232 B receipt + 64 B Ed25519 sig`).
-pub const SIGNED_STREAM_RECEIPT_WIRE_BYTES: usize = StreamReceipt::LEN + 64;
+/// Wire size of a serialized [`SignedStreamReceipt`]
+/// (`4,028 B = 232 B receipt + 64 B Ed25519 sig + 3,732 B ML-DSA-44 key and sig`).
+pub const SIGNED_STREAM_RECEIPT_WIRE_BYTES: usize = StreamReceipt::LEN + 64 + PqAttestation::LEN;
 
 /// Client-signed `DRGCHN/QAUTH/v1` pre-execution authorization binding `(channel, seq, query_root,
 /// ksk_root, min_slot, fee)` before the worker computes or issues a `StreamReceipt`.
@@ -170,20 +174,29 @@ impl SignedStreamQueryAuth {
     }
 }
 
-/// Worker-signed canonical 58-bit `StreamReceipt` (`DRGCHN/SATTS/v1 || digest(DRGCHN/SRCPT/v1 || encode)`).
+/// Worker-signed canonical 58-bit `StreamReceipt`: `DRGCHN/SATTS/v1 || digest(DRGCHN/SRCPT/v1 || encode)`
+/// signed with the operator's Ed25519 key and with its pinned `ML-DSA-44` key. `OPEN_BOND_DISPUTE`
+/// checks both, so the receipt is only slashable with both signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignedStreamReceipt {
     pub receipt: StreamReceipt,
     pub worker_sig: [u8; 64],
+    pub pq: PqAttestation,
 }
 
 impl SignedStreamReceipt {
+    /// [`Self::sign_with`] under the `ML-DSA-44` key derived from `worker_sk`'s seed.
     pub fn sign(receipt: StreamReceipt, worker_sk: &SigningKey) -> Self {
-        let msg = stream_attest_message(&receipt.digest(sha256));
-        let worker_sig = worker_sk.sign(&msg).to_bytes();
+        Self::sign_with(receipt, worker_sk, &ReceiptPqKey::from_ed25519(worker_sk))
+    }
+
+    pub fn sign_with(receipt: StreamReceipt, worker_sk: &SigningKey, pq_key: &ReceiptPqKey) -> Self {
+        let digest = receipt.digest(sha256);
+        let worker_sig = worker_sk.sign(&stream_attest_message(&digest)).to_bytes();
         Self {
             receipt,
             worker_sig,
+            pq: pq_key.attest(&digest),
         }
     }
 
@@ -191,13 +204,16 @@ impl SignedStreamReceipt {
         self.receipt.digest(sha256)
     }
 
+    /// Both the Ed25519 and the `ML-DSA-44` signature verify. On chain, the `ML-DSA-44` key must
+    /// also be the operator's pinned one.
     pub fn verify_worker_sig(&self) -> bool {
         let Ok(vk) = VerifyingKey::from_bytes(&self.receipt.worker) else {
             return false;
         };
-        let msg = stream_attest_message(&self.digest());
-        vk.verify_strict(&msg, &Signature::from_bytes(&self.worker_sig))
+        let digest = self.digest();
+        vk.verify_strict(&stream_attest_message(&digest), &Signature::from_bytes(&self.worker_sig))
             .is_ok()
+            && self.pq.verify(&digest)
     }
 
     /// Strict client-side acceptance gate before paying or decrypting: verifies worker signature,
@@ -241,7 +257,8 @@ impl SignedStreamReceipt {
     pub fn to_bytes(&self) -> [u8; SIGNED_STREAM_RECEIPT_WIRE_BYTES] {
         let mut out = [0u8; SIGNED_STREAM_RECEIPT_WIRE_BYTES];
         out[..StreamReceipt::LEN].copy_from_slice(&self.receipt.encode());
-        out[StreamReceipt::LEN..].copy_from_slice(&self.worker_sig);
+        out[StreamReceipt::LEN..StreamReceipt::LEN + 64].copy_from_slice(&self.worker_sig);
+        self.pq.write(&mut out[StreamReceipt::LEN + 64..]);
         out
     }
 
@@ -250,10 +267,11 @@ impl SignedStreamReceipt {
             return None;
         }
         let receipt = StreamReceipt::decode(&src[..StreamReceipt::LEN])?;
-        let worker_sig: [u8; 64] = src[StreamReceipt::LEN..].try_into().ok()?;
+        let worker_sig: [u8; 64] = src[StreamReceipt::LEN..StreamReceipt::LEN + 64].try_into().ok()?;
         Some(Self {
             receipt,
             worker_sig,
+            pq: PqAttestation::read(&src[StreamReceipt::LEN + 64..])?,
         })
     }
 }
@@ -337,6 +355,7 @@ pub fn produce_signed_stream_receipt(
     resp: &StreamResponse,
     y_row_major: &[u64],
     worker_sk: &SigningKey,
+    pq_key: &ReceiptPqKey,
 ) -> Result<(SignedStreamReceipt, StreamWorkerDefense), String> {
     if query.rows == 0
         || query.rows != upload.len()
@@ -368,7 +387,7 @@ pub fn produce_signed_stream_receipt(
         b_star_root: b_star_tree.root(),
         fee,
     };
-    let signed = SignedStreamReceipt::sign(receipt, worker_sk);
+    let signed = SignedStreamReceipt::sign_with(receipt, worker_sk, pq_key);
     let defense = StreamWorkerDefense {
         m_rows: query.rows,
         dim_k: query.k,
@@ -428,6 +447,7 @@ pub fn produce_worker_ed448_stream_receipt(
         b_star_root: b_star_tree.root(),
         fee,
         signature: dregg_id::ed448::Ed448Signature([0u8; dregg_id::ed448::SIGNATURE_LEN]),
+        pq: dreggference_wire::pq_receipt::PqAttestation::UNSIGNED,
     }
     .sign(worker_sk);
     let defense = StreamWorkerDefense {
@@ -457,6 +477,7 @@ pub fn produce_signed_stream_receipt_from_scan(
     resp: &StreamResponse,
     scan: &ScanRecord,
     worker_sk: &SigningKey,
+    pq_key: &ReceiptPqKey,
 ) -> Result<(SignedStreamReceipt, StreamWorkerDefense), String> {
     produce_signed_stream_receipt(
         channel,
@@ -470,6 +491,7 @@ pub fn produce_signed_stream_receipt_from_scan(
         resp,
         scan.y(),
         worker_sk,
+        pq_key,
     )
 }
 
@@ -3595,6 +3617,7 @@ mod tests {
             &honest_resp,
             &honest_scan,
             &worker_sk,
+            &crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk),
         )
         .unwrap();
         assert!(honest_signed
@@ -3730,6 +3753,7 @@ mod tests {
                 &bad_resp,
                 &bad_y,
                 &worker_sk,
+                &crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk),
             )
             .unwrap();
             assert!(bad_signed
@@ -3806,6 +3830,7 @@ mod tests {
                 &bad_resp,
                 honest_scan.y(),
                 &worker_sk,
+                &crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk),
             )
             .unwrap();
             let chal = StreamDisputeChallenger::new(
@@ -3952,6 +3977,7 @@ mod tests {
                 &bad_resp,
                 &bad_y,
                 &worker_sk,
+                &crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk),
             )
             .unwrap();
             let chal = StreamDisputeChallenger::new(
@@ -4110,7 +4136,7 @@ mod tests {
 
         let worker_sk = SigningKey::from_bytes(&[0x71; 32]);
         let receipt = |resp: &StreamResponse, y: &[u64]| {
-            produce_signed_stream_receipt([0xC6; 32], 1, 0, 1, 10_002, 5_000, &query, session.upload(), resp, y, &worker_sk)
+            produce_signed_stream_receipt([0xC6; 32], 1, 0, 1, 10_002, 5_000, &query, session.upload(), resp, y, &worker_sk, &crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk))
                 .unwrap()
         };
         let open = |signed: &SignedStreamReceipt, chal: &StreamDisputeChallenger, row_t: usize, col_j: usize, slot: u64| {
@@ -4295,6 +4321,7 @@ mod tests {
             &resp,
             &bad_y,
             &worker_sk,
+            &crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk),
         )
         .unwrap();
         assert_eq!(
@@ -4507,6 +4534,7 @@ mod tests {
                 b_star_root: b_batch_root,
                 fee: 250,
                 signature: Ed448Signature([0u8; ED448_SIGNATURE_LEN]),
+                pq: dreggference_wire::pq_receipt::PqAttestation::UNSIGNED,
             };
             let (worker_receipt, commit_sig) =
                 signer.sign_receipt_and_commitment(rc_unsigned).unwrap();
