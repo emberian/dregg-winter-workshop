@@ -27,6 +27,7 @@
 //! (`dark_pouw::stream_reinspire::sketch_io::fetch_raa_sketch_via_single_server_pir`) rather than legacy
 //! multi-provider linear probe shares.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -172,7 +173,11 @@ impl DsketchWriter {
         Ok(body.len())
     }
 
+    /// Refuses a retired sketch, as [`Self::append_packed`] does: a retired entry is zeros on disk.
     pub fn append_direct(&mut self, name: &str, bundle: &SketchBundle) -> Result<usize, DsketchError> {
+        if bundle.sketch.is_retired() {
+            return Err(DsketchError::Record(BundleError::Retired));
+        }
         let body = bundle.encode();
         self.append(name, DsketchKind::Direct, &body)?;
         Ok(body.len())
@@ -246,17 +251,19 @@ impl DsketchReader {
         }
         let mut src = index.as_slice();
         let mut entries = Vec::with_capacity(count as usize);
+        let mut names = HashSet::with_capacity(count as usize);
         let mut next = HEADER_LEN;
         for _ in 0..count {
             let name_len = u16::from_le_bytes(take(&mut src, 2)?.try_into().expect("2 bytes")) as usize;
-            let name = std::str::from_utf8(take(&mut src, name_len)?)
+            let name_bytes = take(&mut src, name_len)?;
+            let name = std::str::from_utf8(name_bytes)
                 .map_err(|_| DsketchError::Format("entry name is not UTF-8"))?
                 .to_string();
             let kind = DsketchKind::from_u8(take(&mut src, 1)?[0]).ok_or(DsketchError::Format("unknown entry kind"))?;
             let offset = u64::from_le_bytes(take(&mut src, 8)?.try_into().expect("8 bytes"));
             let len = u64::from_le_bytes(take(&mut src, 8)?.try_into().expect("8 bytes"));
             let digest: [u8; 32] = take(&mut src, 32)?.try_into().expect("32 bytes");
-            if offset != next || len == 0 || len > DSKETCH_MAX_ENTRY_BYTES || entries.iter().any(|e: &DsketchEntry| e.name == name) {
+            if offset != next || len == 0 || len > DSKETCH_MAX_ENTRY_BYTES || !names.insert(name_bytes) {
                 return Err(DsketchError::Format("entries overlap, leave gaps, or repeat a name"));
             }
             next = offset + len;
@@ -305,7 +312,12 @@ impl DsketchReader {
     }
 
     pub fn load_direct(&mut self, name: &str) -> Result<SketchBundle, DsketchError> {
-        SketchBundle::decode(&self.read_kind(name, DsketchKind::Direct)?).map_err(DsketchError::Record)
+        let bundle =
+            SketchBundle::decode(&self.read_kind(name, DsketchKind::Direct)?).map_err(DsketchError::Record)?;
+        if bundle.sketch.is_retired() {
+            return Err(DsketchError::Retired(name.to_string()));
+        }
+        Ok(bundle)
     }
 }
 
@@ -441,7 +453,11 @@ fn read_gguf_int_weight<R: Read + Seek>(
 }
 
 /// Verify a packed record against the actual GGUF-derived integer weight and the public layer
-/// geometry `bonsai-infer` would register. Decoding has already checked the mask and sketch binding.
+/// geometry `bonsai-infer` would register. Decoding has already checked the mask digest and the
+/// sketch geometry; a record assembled any other way is re-checked here for a zero or non-canonical
+/// mask and a sketch that leaves a row unchecked. The mask and the probe images are not recomputed
+/// from the weight (that is the build this cache replaces), and the container digests are unkeyed:
+/// the file must come from this client's own build.
 pub fn validate_packed_record(
     rec: &PackedSketchRecord,
     params: &StreamParams,
@@ -450,6 +466,12 @@ pub fn validate_packed_record(
     iw: &IntWeight,
     packed_rows: usize,
 ) -> Result<(), DsketchError> {
+    if rec.is_degenerate() {
+        return Err(DsketchError::Mismatch(format!(
+            "entry {:?} has a zero mask or a sketch that checks nothing on some row",
+            iw.name
+        )));
+    }
     let expected_digest = weight_digest_i8(&iw.w, iw.k, iw.n);
     if rec.layer.base.w_digest != expected_digest {
         return Err(DsketchError::Mismatch(format!("entry {:?} weight digest mismatch", iw.name)));
@@ -579,7 +601,8 @@ mod tests {
     use super::*;
     use dark_pouw::bonsai_ternary_pouw::IntWeight;
     use dark_pouw::stream_reinspire::{
-        DirectStreamSketch, PackedDirectStreamSketch, StreamServerLayer, StreamSession, Q_STREAM,
+        DirectStreamSketch, PackedDirectStreamSketch, StreamMaskPublic, StreamServerLayer, StreamSession,
+        Q_STREAM,
     };
 
     const CRS: [u8; 32] = [0x71; 32];
@@ -661,6 +684,81 @@ mod tests {
         raw[idx_at] ^= 1;
         std::fs::write(&path, &raw).unwrap();
         assert!(matches!(DsketchReader::open(&path), Err(DsketchError::Format(_))));
+    }
+
+    /// R2-1: a cache entry whose probes, images and mask are all zero accepts every `b*` and decrypts to
+    /// whatever the worker sent, under a layer record with the right weight digest and geometry.
+    #[test]
+    fn dsketch_refuses_a_vacuous_packed_record() {
+        let p = StreamParams::insecure_test(64);
+        let (k, n_cols, rows) = (32usize, 24usize, 2usize);
+        let w = weight(k, n_cols, 0xDE6);
+        let (srv, mask) = PackedStreamServerLayer::setup(&p, &CRS, 1, &w, rows, 32).unwrap();
+        let sketch = PackedDirectStreamSketch::build(&srv.public, &w, &SeedSource::OsEntropy).unwrap();
+        let honest = PackedSketchRecord::new(srv.public, mask, sketch).unwrap();
+        validate_packed_record(&honest, &p, &CRS, 1, &w, rows).unwrap();
+
+        // The honest sketch under an all-zero mask, with the layer record's digest recomputed over it.
+        let mut layer = honest.layer;
+        let zero_mask = StreamMaskPublic {
+            a1: vec![vec![0u64; p.n]; layer.out_blocks],
+            a2: vec![vec![0u64; p.n]; layer.out_blocks],
+        };
+        layer.base.mask_digest = zero_mask.packed_digest(&layer);
+        let forged = PackedSketchRecord { layer, mask: zero_mask, sketch: honest.sketch };
+        assert!(matches!(
+            validate_packed_record(&forged, &p, &CRS, 1, &w, rows),
+            Err(DsketchError::Mismatch(_))
+        ));
+
+        // Zero every residue of the body (mask, two probes, their images): `0 == 0` for every reply.
+        let mut bytes = forged.encode().unwrap();
+        let residues = 2 * layer.out_blocks * p.n + 2 * rows * n_cols + 2 * rows * k + rows * 2 * p.ell * p.n;
+        let at = bytes.len() - (residues * 58).div_ceil(8);
+        bytes[at..].fill(0);
+        assert!(matches!(PackedSketchRecord::decode(&bytes), Err(BundleError::Invalid)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vacuous.dsketch");
+        let mut writer = DsketchWriter::create(&path).unwrap();
+        writer.append("blk.0.w", DsketchKind::Packed, &bytes).unwrap();
+        writer.finish().unwrap();
+        assert!(matches!(
+            DsketchReader::open(&path).unwrap().load_packed("blk.0.w"),
+            Err(DsketchError::Record(BundleError::Invalid))
+        ));
+    }
+
+    /// R1-F4: a direct sketch that failed a relation is not persisted, and bytes that carry the retired
+    /// flag do not load as a live sketch.
+    #[test]
+    fn dsketch_never_persists_or_reloads_a_retired_direct_sketch() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = StreamParams::insecure_test(64);
+        let w = weight(32, 24, 0xF4);
+        let (dsrv, _) = StreamServerLayer::setup(&p, &CRS, 9, &w, 1).unwrap();
+        let lp = dsrv.public;
+        let bundle = SketchBundle::new(lp, DirectStreamSketch::build(&lp, &w, &SeedSource::OsEntropy).unwrap());
+        let session = StreamSession::new(&p, &CRS, 1, &SeedSource::OsEntropy).unwrap();
+        let (query, pending) = session.encrypt(&lp, &vec![1i8; 32]).unwrap();
+        let (mut resp, _, _) = dsrv.respond(&w, &query, session.upload()).unwrap();
+        resp.b_star[0] = (resp.b_star[0] + 1) % Q_STREAM;
+        assert!(!bundle.sketch.verify_row(&lp, pending.centered(), &resp.b_star, &session.upload()[0]));
+        assert!(bundle.sketch.is_retired());
+
+        let path = dir.path().join("retired.dsketch");
+        let mut writer = DsketchWriter::create(&path).unwrap();
+        assert!(matches!(
+            writer.append_direct("direct.w", &bundle),
+            Err(DsketchError::Record(BundleError::Retired))
+        ));
+        // The raw encoding still says so, for any other container.
+        writer.append("direct.w", DsketchKind::Direct, &bundle.encode()).unwrap();
+        writer.finish().unwrap();
+        assert!(matches!(
+            DsketchReader::open(&path).unwrap().load_direct("direct.w"),
+            Err(DsketchError::Retired(_))
+        ));
     }
 
     /// Real `Ternary-Bonsai-2-2B` tensors at `Everyday80` (`n = 2048`), `R = 8`: stream the GGUF into a

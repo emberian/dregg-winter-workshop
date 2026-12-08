@@ -329,6 +329,10 @@ fn http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery() {
         let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
         assert_eq!(sc.upload_bytes(), 118_784); // 116 KiB Everyday80 upload: ell 8 x n 2048 x 58-bit q
         let sid = format!("ev80-{seq}");
+        let prepaid = payer.prepay(5_000).unwrap();
+        for tick in &prepaid {
+            client_http.pay_tab_tick_bin(tick).unwrap();
+        }
         // A billing worker stages nothing for a session no escrow vouches for.
         assert!(client_http.stage_ksk_bin(0, &sid, sc.upload(), None).is_err());
         let bind = session_signer(&owner, &payer).bind(&sid, sc.upload()).unwrap();
@@ -351,7 +355,7 @@ fn http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery() {
                 },
             )
             .unwrap();
-        // Checked before any secret is read; only then are the answer's five ticks released.
+        // Checked before any secret is read; prepayment above is not released a second time.
         let ticks = payer
             .accept_stream(&StreamAnswer {
                 pending: &pending,
@@ -515,6 +519,10 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         let seq = payer.next_seq();
         let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
         let sid = format!("bin-ev80-{seq}");
+        let prepaid = payer.prepay(3_000).unwrap();
+        for tick in &prepaid {
+            client.pay_tab_tick_bin(tick).unwrap();
+        }
         let bind = session_signer(&owner, &payer).bind(&sid, sc.upload()).unwrap();
         client.stage_ksk_bin(0, &sid, sc.upload(), Some(&bind)).unwrap();
         let x: Vec<i8> = (0..DEFAULT_DIM_K)
@@ -566,7 +574,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
                 .sum();
             assert_eq!(clear[col], expected, "b*-only prompt {p_idx} col {col}");
         }
-        let mut paid = 0;
+        let mut paid = payer.released_ticks();
         for tick in &ticks {
             paid = client.pay_tab_tick_bin(tick).unwrap().highest_tick;
         }
@@ -626,6 +634,10 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
     // A second escrow from the same payer to the same operator key, registered on the cheater.
     let mut tier_p = open_tab(&mut c, &cheat_srv, &owner, None, 100, 1_000, 0x43);
     let sc_p = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
+    let prepaid = tier_p.prepay(3_000).unwrap();
+    for tick in &prepaid {
+        cheat_client.pay_tab_tick_bin(tick).unwrap();
+    }
     let bind_p = session_signer(&owner, &tier_p).bind("tier-p-1", sc_p.upload()).unwrap();
     cheat_client
         .stage_ksk_bin(0, "tier-p-1", sc_p.upload(), Some(&bind_p))
@@ -665,9 +677,9 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
     assert!(tier_p_bundle.sketch.is_retired(), "the first failure retires the sketch");
     assert_eq!(sc_p.sk_reads(), 0, "Tier P must never touch sk on cheat!");
     assert_eq!(
-        (tier_p.released_ticks(), tier_p.accepted_fee()),
-        (0, 0),
-        "Tier P must release 0 ticks on cheat!"
+        (tier_p.released_ticks(), tier_p.accepted_fee(), tier_p.next_seq()),
+        (3, 0, 1),
+        "cheating answer leaves its three prepaid ticks disputable and its sequence unaccepted"
     );
     assert!(sc_p
         .verify_and_decrypt(pending_p, &tier_p_bundle.layer, &cheat_resp, &cheat_mask, &tier_p_bundle.sketch)

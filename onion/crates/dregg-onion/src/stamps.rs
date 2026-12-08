@@ -200,6 +200,9 @@ pub enum StampError {
     MintKeySharedAcrossTiers { first: u8, second: u8 },
     Descriptor(&'static str),
     Circuit(SlabCircuitError),
+    /// [`RelayStampVerifier::rotate_epoch`] may only move forward: going back would clear the
+    /// nullifier set and re-admit every pass of an epoch already rotated away.
+    NonMonotonicEpoch { current: u64, next: u64 },
 }
 
 impl fmt::Display for StampError {
@@ -217,6 +220,9 @@ impl std::error::Error for StampError {}
 fn stamp_circuit() -> Result<&'static LoadedSlabCircuit, StampError> {
     static CIRCUIT: OnceLock<Result<LoadedSlabCircuit, StampError>> = OnceLock::new();
     let res = CIRCUIT.get_or_init(|| {
+        if !slbc_digest_matches_pin(ONION_STAMP_D16_SLBC) {
+            return Err(StampError::Descriptor("onion stamp SLBC does not match its pinned SHA-256"));
+        }
         let circuit = LoadedSlabCircuit::from_slbc_bytes(ONION_STAMP_D16_SLBC)
             .map_err(StampError::Circuit)?;
         if circuit.num_words() != NUM_WORDS {
@@ -228,6 +234,14 @@ fn stamp_circuit() -> Result<&'static LoadedSlabCircuit, StampError> {
         Ok(circuit)
     });
     res.as_ref().map_err(Clone::clone)
+}
+
+/// `true` when `slbc` hashes to [`ONION_STAMP_SLBC_SHA256_HEX`].
+fn slbc_digest_matches_pin(slbc: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(slbc);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    hex == ONION_STAMP_SLBC_SHA256_HEX
 }
 
 #[inline]
@@ -1418,10 +1432,16 @@ impl RelayStampVerifier {
         self.nullifiers.len()
     }
 
-    pub fn rotate_epoch(&mut self, next_epoch: u64, next_mint_keys: TierMintKeys) {
+    /// Move to `next_epoch` (strictly later than the current one) under `next_mint_keys`, clearing
+    /// the nullifier set: passes of earlier epochs are refused by the epoch binding from now on.
+    pub fn rotate_epoch(&mut self, next_epoch: u64, next_mint_keys: TierMintKeys) -> Result<(), StampError> {
+        if next_epoch <= self.epoch {
+            return Err(StampError::NonMonotonicEpoch { current: self.epoch, next: next_epoch });
+        }
         self.epoch = next_epoch;
         self.mint_keys = next_mint_keys;
         self.nullifiers.clear();
+        Ok(())
     }
 
     pub fn rotate_epoch_with_cap(
@@ -1429,9 +1449,10 @@ impl RelayStampVerifier {
         next_epoch: u64,
         next_mint_keys: TierMintKeys,
         max_epoch_pass_ticks: u32,
-    ) {
-        self.rotate_epoch(next_epoch, next_mint_keys);
+    ) -> Result<(), StampError> {
+        self.rotate_epoch(next_epoch, next_mint_keys)?;
         self.max_epoch_pass_ticks = max_epoch_pass_ticks;
+        Ok(())
     }
 
     /// Verify and atomically spend a Mode B stateless [`BlindStamp`] under this relay's
@@ -1584,6 +1605,37 @@ mod tests {
         assert_eq!(circuit.num_words(), NUM_WORDS);
         assert_eq!(circuit.pub_io_len(), PUB_IO_LEN);
         assert!(!ONION_STAMP_D16_SLBC.is_empty());
+    }
+
+    #[test]
+    fn slbc_pin_refuses_a_descriptor_one_bit_off() {
+        assert!(slbc_digest_matches_pin(ONION_STAMP_D16_SLBC));
+        let mut bad = ONION_STAMP_D16_SLBC.to_vec();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(!slbc_digest_matches_pin(&bad));
+    }
+
+    #[test]
+    fn rotate_epoch_refuses_going_back_and_never_readmits_a_spent_pass() {
+        let mint = test_mint(0x13);
+        let tier = StampTier::StatelessDeadDropPir;
+        let keys = || TierMintKeys::single(tier, mint.public_key().clone());
+        let env = mint.issue_blind_stamp(&StampMsg::random(42, 7, tier)).expect("issue");
+        let compact = env.to_compact();
+        let mut verifier = RelayStampVerifier::new(7, 42, keys(), 64, 1024);
+        verifier.verify_and_spend_compact(&compact, tier).expect("first spend");
+        verifier.rotate_epoch(43, keys()).expect("forward rotation");
+        assert_eq!(
+            verifier.rotate_epoch(42, keys()),
+            Err(StampError::NonMonotonicEpoch { current: 43, next: 42 })
+        );
+        assert_eq!(
+            verifier.rotate_epoch_with_cap(43, keys(), 1),
+            Err(StampError::NonMonotonicEpoch { current: 43, next: 43 })
+        );
+        assert_eq!(verifier.epoch(), 43);
+        assert!(verifier.verify_and_spend_compact(&compact, tier).is_err(), "an epoch-42 pass stays dead");
     }
 
     #[test]

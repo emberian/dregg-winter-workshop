@@ -39,6 +39,7 @@ use crate::conveyor::{CellClass, ConveyorError};
 use crate::hornet::{
     BackwardPacket, ClientCircuit, ForwardPacket, SurbEnvelope, SurbState, SURB_ENVELOPE_LEN,
 };
+use dregg_id::node::{EpochDirectory, OperatorId, ROLE_ONION_RELAY};
 
 /// Protocol identifier for coded multi-circuit stripes.
 pub const CODED_PROTOCOL_TAG: &[u8] = b"DRGCODE1";
@@ -80,6 +81,14 @@ pub enum CodedError {
     InvalidParams { k: usize, m: usize },
     CircuitCountMismatch { have: usize, want: usize },
     NotRelayDisjoint { relay_id: u32 },
+    /// A circuit whose relays carry no operator binding: disjointness by relay id alone lets one
+    /// operator run every shard's relays under distinct ids.
+    UnboundOperator { circuit: usize },
+    /// Two relays of the stripe belong to one operator.
+    NotOperatorDisjoint { circuit: usize },
+    /// The directory refused the stripe's operators: unknown, unbonded, not onion relays, or two
+    /// of them in one execution-domain bucket.
+    DirectoryDiversity,
     ZeroWorkerKey,
     WorkerKeyMismatch { circuit: usize },
     TickOutsideCircuit { circuit: usize, tick: u64 },
@@ -710,7 +719,8 @@ impl Drop for CodedMultiCircuitConveyor {
 }
 
 impl CodedMultiCircuitConveyor {
-    /// Construct from `params.n()` relay-disjoint circuits that already share a non-zero
+    /// Construct from `params.n()` relay- and operator-disjoint circuits (every relay operator-bound,
+    /// no operator twice across the stripe) that already share a non-zero
     /// end-to-end client<->worker [`ClientCircuit::worker_key`]. Derives `stripe_key` directly via
     /// [`derive_stripe_key`].
     pub fn from_circuits(
@@ -725,10 +735,19 @@ impl CodedMultiCircuitConveyor {
             });
         }
         let mut seen = BTreeSet::new();
-        for c in &circuits {
+        let mut seen_ops = BTreeSet::new();
+        for (i, c) in circuits.iter().enumerate() {
             for &id in &c.relay_ids {
                 if !seen.insert(id) {
                     return Err(CodedError::NotRelayDisjoint { relay_id: id });
+                }
+            }
+            for op in &c.relay_operators {
+                if *op == OperatorId([0u8; 32]) {
+                    return Err(CodedError::UnboundOperator { circuit: i });
+                }
+                if !seen_ops.insert(op.0) {
+                    return Err(CodedError::NotOperatorDisjoint { circuit: i });
                 }
             }
         }
@@ -748,6 +767,23 @@ impl CodedMultiCircuitConveyor {
             class,
             stripe_key,
         })
+    }
+
+    /// As [`Self::from_circuits`], and every one of the stripe's `3n` relays must be a bonded onion
+    /// relay of `directory` in an execution-domain bucket of its own, so one operator, provider or
+    /// enclave domain cannot hold more than one hop of the whole stripe.
+    pub fn from_circuits_in_directory(
+        circuits: Vec<ClientCircuit>,
+        params: CodeParams,
+        class: CellClass,
+        directory: &EpochDirectory,
+    ) -> Result<Self, CodedError> {
+        let ops: Vec<OperatorId> = circuits.iter().flat_map(|c| c.relay_operators).collect();
+        let conveyor = Self::from_circuits(circuits, params, class)?;
+        directory
+            .verify_cohort_diversity(&ops, ROLE_ONION_RELAY, ops.len(), 1, 1)
+            .map_err(|_| CodedError::DirectoryDiversity)?;
+        Ok(conveyor)
     }
 
     /// Convenience constructor that binds an end-to-end client<->worker `worker_key` onto all
