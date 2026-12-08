@@ -1,6 +1,6 @@
 [package]
 name = "dregg-onion"
-description = "DRGHOR03 post-quantum ML-KEM-768 + Decaf448 HORNET onion data plane, DRGCONV01 sticky-cohort conveyor scheduler, and DRGSTMP2 post-quantum ZK-Merkle bandwidth stamps"
+description = "DRGHOR03 post-quantum ML-KEM-768 + Decaf448 HORNET onion data plane, DRGCONV01 sticky-cohort conveyor scheduler, DRGSTMP2 post-quantum ZK-Merkle bandwidth stamps, and DRGRPAY1 per-hop PayWord relay metering"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,7 @@ blake3 = { workspace = true }
 chacha20 = "0.9"
 chacha20poly1305 = { workspace = true }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
+dregg-tab = { workspace = true, features = ["alloc"] }
 dsig-binfield = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-slab = { workspace = true }
