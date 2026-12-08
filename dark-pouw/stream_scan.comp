@@ -19,7 +19,7 @@ layout(push_constant) uniform Push {
     uint rows;
     uint k4n;
     uint ncols;
-    uint planes; // bits 0..3: digit planes (1..8); bit 7: int16 weights; bits 8..31: first row of this dispatch
+    uint planes; // bits 0..3: digit planes (1..8); bit 6: 2-bit ternary weights; bit 7: int16 weights; bits 8..31: first row of this dispatch
 } pc;
 
 #define RT 4u
@@ -40,6 +40,7 @@ int dot4(uint a, uint b) {
 void main() {
     uint col = gl_GlobalInvocationID.x;
     uint planes = pc.planes & 15u;
+    bool ternary2 = (pc.planes & 0x40u) != 0u;
     bool wide16 = (pc.planes & 0x80u) != 0u;
     uint row0 = (pc.planes >> 8) + gl_WorkGroupID.y * RT;
     if (col >= pc.ncols) {
@@ -93,13 +94,58 @@ void main() {
             acc[r][u] = 0;
         }
     }
-    for (uint k4 = 0u; k4 < pc.k4n; ++k4) {
-        uint w = wp[k4 * pc.ncols + col];
-        [[unroll]] for (uint r = 0u; r < RT; ++r) {
-            if (row0 + r < pc.rows) {
+    if (ternary2) {
+        uint k16n = pc.k4n >> 2;
+        uint scales_base = k16n * pc.ncols;
+        uint kblks = pc.k4n >> 5;
+        for (uint bl = 0u; bl < kblks; ++bl) {
+            uint sw = wp[scales_base + (bl >> 2) * pc.ncols + col];
+            int sc = int((sw >> ((bl & 3u) * 8u)) & 0xFFu);
+            if (sc == 0) {
+                continue;
+            }
+            int bacc[RT][MAXP];
+            [[unroll]] for (uint r = 0u; r < RT; ++r) {
                 [[unroll]] for (uint u = 0u; u < MAXP; ++u) {
-                    if (u < planes) {
-                        acc[r][u] += dot4(bp[(u * pc.rows + row0 + r) * pc.k4n + k4], w);
+                    bacc[r][u] = 0;
+                }
+            }
+            for (uint sub = 0u; sub < 8u; ++sub) {
+                uint k16 = bl * 8u + sub;
+                uint tw = wp[k16 * pc.ncols + col];
+                [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+                    uint k4 = k16 * 4u + g;
+                    uint b0 = uint(bitfieldExtract(int(tw), int(8u * g + 0u), 2)) & 0xFFu;
+                    uint b1 = uint(bitfieldExtract(int(tw), int(8u * g + 2u), 2)) & 0xFFu;
+                    uint b2 = uint(bitfieldExtract(int(tw), int(8u * g + 4u), 2)) & 0xFFu;
+                    uint b3 = uint(bitfieldExtract(int(tw), int(8u * g + 6u), 2)) & 0xFFu;
+                    uint w = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    [[unroll]] for (uint r = 0u; r < RT; ++r) {
+                        if (row0 + r < pc.rows) {
+                            [[unroll]] for (uint u = 0u; u < MAXP; ++u) {
+                                if (u < planes) {
+                                    bacc[r][u] += dot4(bp[(u * pc.rows + row0 + r) * pc.k4n + k4], w);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            [[unroll]] for (uint r = 0u; r < RT; ++r) {
+                [[unroll]] for (uint u = 0u; u < MAXP; ++u) {
+                    acc[r][u] += bacc[r][u] * sc;
+                }
+            }
+        }
+    } else {
+        for (uint k4 = 0u; k4 < pc.k4n; ++k4) {
+            uint w = wp[k4 * pc.ncols + col];
+            [[unroll]] for (uint r = 0u; r < RT; ++r) {
+                if (row0 + r < pc.rows) {
+                    [[unroll]] for (uint u = 0u; u < MAXP; ++u) {
+                        if (u < planes) {
+                            acc[r][u] += dot4(bp[(u * pc.rows + row0 + r) * pc.k4n + k4], w);
+                        }
                     }
                 }
             }

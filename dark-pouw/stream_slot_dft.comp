@@ -1,0 +1,34 @@
+// Native STREAM_Q slot-domain row NTT + in-LDS permutation into Horner plane order p = 0..N-1.
+// One workgroup per slot r < N (only N NTTs per block instead of 6N aux-prime NTTs!).
+// After a subsequent 1-limb transpose with minus-chain column reversal (SK_TRANSPOSE dir=2), O[bi] directly holds
+// slot-domain W+_hat[0..N/2) and W-_hat[0..N/2) for SK_CHAIN_PACK with zero SK_OUT pass.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "stream_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 1) buffer SB { uint64_t S[]; };
+layout(push_constant) uniform Push {
+    uint a;
+    uint b;
+    uint c;
+    uint d;
+} pc;
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x;
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint i = t + WG * q;
+        sh[rev(i)] = mul_tw_q(S[r * N + i], TWQ_POW + 2u * i);
+    }
+    cyc_q(false, t);
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint p = t + WG * q;
+        bool minus = p >= (N >> 1);
+        uint k = minus ? (p - (N >> 1)) : p;
+        uint hk = uint(tab[TW_HK + k]);
+        uint j = (((2u * r + 1u) * hk) & (2u * N - 1u)) >> 1;
+        S[r * N + p] = sh[minus ? (N - 1u - j) : j];
+    }
+}

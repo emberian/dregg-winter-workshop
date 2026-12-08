@@ -11,30 +11,25 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 1) readonly buffer SB { uint64_t S[]; };
 layout(set = 0, binding = 2) writeonly buffer OB { uint64_t O[]; };
 layout(push_constant) uniform Push {
-    uint a;
+    uint a; // output block index in O (0 for single-block)
     uint b;
     uint c;
-    uint d;
+    uint d; // 0: coefficient domain W+/W-, 1: fused forward negacyclic NTT mod STREAM_Q (slot domain W+_hat/W-_hat)
 } pc;
 
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint p = gl_WorkGroupID.x;
     bool minus = p >= N / 2u;
-    uint k = minus ? p - N / 2u : p;
-    uint hk = uint(tab[TW_HK + k]);
     uint64_t vlo[EPC];
+    uint64_t val[EPC];
     for (uint limb = 0u; limb < 2u; ++limb) {
         memoryBarrierShared();
         barrier();
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
             uint s = t + WG * q;
             uint r = minus ? N - 1u - s : s;
-            uint e = ((2u * r + 1u) * hk) & (2u * N - 1u);
-            if (minus) {
-                e = (2u * N - e) & (2u * N - 1u);
-            }
-            sh[rev(s)] = S[limb * N * N + r * N + ((e - 1u) >> 1)];
+            sh[rev(s)] = S[limb * N * N + p * N + r];
         }
         cyc(true, t);
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
@@ -43,8 +38,27 @@ void main() {
             if (limb == 0u) {
                 vlo[q] = v;
             } else {
-                O[p * N + idx] = addq(vlo[q], mulq29(v));
+                val[q] = addq(vlo[q], mulq29(v));
             }
+        }
+    }
+    uint out_base = (pc.a * N + p) * N;
+    if (pc.d != 0u) {
+        memoryBarrierShared();
+        barrier();
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint idx = t + WG * q;
+            sh[rev(idx)] = mul_tw_q(val[q], TWQ_POW + 2u * idx);
+        }
+        cyc_q(false, t);
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint j = t + WG * q;
+            O[out_base + j] = sh[j];
+        }
+    } else {
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint idx = t + WG * q;
+            O[out_base + idx] = val[q];
         }
     }
 }

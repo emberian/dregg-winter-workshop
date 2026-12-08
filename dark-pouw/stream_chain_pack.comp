@@ -1,0 +1,162 @@
+// Full-GPU fused Horner chain and key-switching contraction for StreamReinsPIRe packed blocks.
+//
+// Two modes (push `mode_flags` bit 0):
+//   mode 0 (gx = 2 * num_blocks): workgroup wg = 2 * bi + ch (ch=0: + chain, ch=1: - chain) runs the full
+//     Horner recurrence k = m - 1 .. 0 in shared memory + registers over slot-domain W_hat in `O`, accumulating
+//     the Galois key contraction into `sh_acc[N]` (slot domain) and writing `packed_ch[(2 * bi + ch) * N + idx]`,
+//     plus final public mask `c1` into `masks_out[(ch * num_blocks + bi) * N + idx]` when bit 1 (`want_masks`) is set.
+//   mode 1 (gx = num_blocks): workgroup bi sums packed_ch[2*bi] + packed_ch[2*bi + 1] mod QS and runs one inverse
+//     negacyclic NTT mod QS, writing coefficient-domain `out_blocks[bi * N + idx]` (16 KB/block at N = 2048).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "stream_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 1) readonly buffer OB { uint64_t O[]; };
+layout(set = 0, binding = 2) readonly buffer KB { uint64_t ksk_buf[]; };
+layout(set = 0, binding = 3) buffer TB { uint64_t packed_ch[]; };
+layout(set = 0, binding = 4) writeonly buffer CB { uint64_t out_blocks[]; };
+layout(set = 0, binding = 5) writeonly buffer MB { uint64_t masks_out[]; };
+layout(push_constant) uniform Push {
+    uint mode_flags; // bit 0: 0 = Horner chains, 1 = combine + INTT; bit 1: want_masks
+    uint num_blocks; // B
+    uint z_bits;     // gadget base bits (e.g. 8)
+    uint ell;        // gadget length (e.g. 8, must be <= 63)
+} pc;
+
+shared uint64_t sh_acc[N];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+
+    if ((pc.mode_flags & 1u) != 0u) {
+        uint bi = wg;
+        uint base0 = (2u * bi) * N;
+        uint base1 = (2u * bi + 1u) * N;
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint r = t + WG * q;
+            sh[rev(r)] = addq(packed_ch[base0 + r], packed_ch[base1 + r]);
+        }
+        cyc_q(true, t);
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint idx = t + WG * q;
+            out_blocks[bi * N + idx] = mul_tw_q(sh[idx], TWQ_POST + 2u * idx);
+        }
+        return;
+    }
+
+    uint bi = wg >> 1;
+    uint ch = wg & 1u;
+    bool minus = (ch == 1u);
+    uint m = N >> 1;
+    uint inv5 = uint(tab[TW_HK + 1u]);
+    uint ell = pc.ell;
+    uint z_bits = pc.z_bits;
+    int64_t half_z = 1l << (z_bits - 1u);
+    uint64_t dmask = (1ul << z_bits) - 1ul;
+    uint base_w = (2u * bi + ch) * m * N;
+
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        sh_acc[t + WG * q] = 0ul;
+    }
+
+    // Step k = m - 1: c1 = INTT_q(w_hat[m - 1]), digit spectra are identically zero.
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint s = t + WG * q;
+        sh[rev(s)] = O[base_w + (m - 1u) * N + s];
+    }
+    cyc_q(true, t);
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint idx = t + WG * q;
+        sh[idx] = mul_tw_q(sh[idx], TWQ_POST + 2u * idx);
+    }
+
+    // Steps k = m - 2 down to 0
+    for (int ki = int(m) - 2; ki >= 0; --ki) {
+        uint k = uint(ki);
+        memoryBarrierShared();
+        barrier();
+
+        int64_t v_cur[EPC];
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint idx = t + WG * q;
+            uint te = (idx * inv5) & (2u * N - 1u);
+            uint src_i = te & (N - 1u);
+            uint64_t raw = sh[src_i];
+            if (te >= N) {
+                raw = negq(raw);
+            }
+            v_cur[q] = center_q(raw);
+        }
+
+        uint64_t c_lo[EPC], c_hi[EPC], x_lo[EPC], x_hi[EPC];
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint s = t + WG * q;
+            c_lo[q] = O[base_w + k * N + s];
+            c_hi[q] = 0ul;
+            x_lo[q] = 0ul;
+            x_hi[q] = 0ul;
+        }
+
+        for (uint l = 0u; l < ell; ++l) {
+            memoryBarrierShared();
+            barrier();
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                uint idx = t + WG * q;
+                int64_t digit;
+                if (l + 1u < ell) {
+                    digit = int64_t(uint64_t(v_cur[q] + half_z) & dmask) - half_z;
+                    v_cur[q] = (v_cur[q] - digit) >> z_bits;
+                } else {
+                    digit = v_cur[q];
+                }
+                uint64_t dq = digit >= 0l ? uint64_t(digit) : QS - uint64_t(-digit);
+                sh[rev(idx)] = mul_tw_q(dq, TWQ_POW + 2u * idx);
+            }
+            cyc_q(false, t);
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                uint s = t + WG * q;
+                uint sk = minus ? (N - 1u - s) : s;
+                uint64_t dv = sh[s];
+                uint64_t al = ksk_buf[l * N + sk];
+                uint64_t kv = ksk_buf[(ell + l) * N + sk];
+                u128_mac(c_hi[q], c_lo[q], dv, al);
+                u128_mac(x_hi[q], x_lo[q], dv, kv);
+            }
+        }
+
+        uint hk = uint(tab[TW_HK + k]);
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint s = t + WG * q;
+            uint r = (((2u * s + 1u) * hk) & (2u * N - 1u)) >> 1u;
+            sh_acc[r] = addq(sh_acc[r], mod_q_128(x_hi[q], x_lo[q]));
+        }
+
+        memoryBarrierShared();
+        barrier();
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint s = t + WG * q;
+            sh[rev(s)] = mod_q_128(c_hi[q], c_lo[q]);
+        }
+        cyc_q(true, t);
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint idx = t + WG * q;
+            sh[idx] = mul_tw_q(sh[idx], TWQ_POST + 2u * idx);
+        }
+    }
+
+    memoryBarrierShared();
+    barrier();
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint idx = t + WG * q;
+        packed_ch[(2u * bi + ch) * N + idx] = sh_acc[idx];
+    }
+    if ((pc.mode_flags & 2u) != 0u) {
+        uint m_base = (ch * pc.num_blocks + bi) * N;
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint idx = t + WG * q;
+            masks_out[m_base + idx] = sh[idx];
+        }
+    }
+}
