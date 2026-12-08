@@ -441,6 +441,7 @@ impl Broker {
             options.journal_faults,
         )?;
         journal.set_max_uncertain(config.broker.max_uncertain_tickets);
+        journal.set_max_uncertain_per_seat(config.broker.max_uncertain_tickets_per_seat);
         let audit = match options.audit {
             Some(audit) => audit,
             None => AuditLog::open_with_faults(&state_dir.join(AUDIT_FILE), options.audit_faults)?,
@@ -483,6 +484,10 @@ impl Broker {
             config
                 .broker
                 .channel_owners()
+                .map_err(|e| BootError::Config(e.to_string()))?,
+            config
+                .broker
+                .channel_passkey_root_ids()
                 .map_err(|e| BootError::Config(e.to_string()))?,
         )?;
         let operator_uids = if config.broker.operator_uids.is_empty() {
@@ -701,7 +706,8 @@ impl Broker {
             .set_policy(signed, now, &self.inner.audit, by.uid)
     }
 
-    /// Pin an owner passkey and the ceilings its channels stay inside. Operator surface.
+    /// Pin an owner passkey and the ceilings its channels stay inside. Operator surface: the
+    /// custody root id must be one of the configured `channel_passkey_roots`.
     pub fn pin_channel_passkey(
         &self,
         pin: keygate_solana_policy::PasskeyOwnerPin,
@@ -1706,7 +1712,7 @@ impl Broker {
         };
         opened.map_err(|e| match e {
             JournalError::Budget { .. } => Refusal::new(Code::BudgetExceeded, e.to_string()),
-            JournalError::UncertainFull { .. } => {
+            JournalError::UncertainFull { .. } | JournalError::SeatUncertainFull { .. } => {
                 Refusal::new(Code::NoResendLedgerFull, e.to_string())
             }
             other => Refusal::new(Code::JournalFailed, other.to_string()),

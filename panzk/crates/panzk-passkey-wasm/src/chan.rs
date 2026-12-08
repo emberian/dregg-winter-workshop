@@ -48,6 +48,12 @@ pub use qsag_core::belt_latch::{
 };
 
 pub const VAULT_INFO: &[u8] = b"DRGCHN/VAULT/v1";
+/// The key [`Session::vault_seal`] and [`Session::vault_open`] use, derived from `vault_key`. The
+/// caller chooses the AAD of a generic vault blob, so it is sealed under a key no `DRGSNAP1`
+/// snapshot is: a generic blob can never authenticate as a snapshot.
+pub const VAULT_GENERIC_INFO: &[u8] = b"DRGCHN/VAULT-GENERIC/v2";
+/// Derives the key that turns `(host nonce, aad, plaintext)` into the AES-GCM nonce.
+pub const SIV_NONCE_INFO: &[u8] = b"DRGCHN/SIV-NONCE/v1";
 pub const WRAP_INFO: &[u8] = b"DRGCHN/CHANWRAP/v1";
 pub const KV_INDEX_INFO: &[u8] = b"DRGCHN/KV-INDEX/v1";
 pub const KV_PREFIX_DOMAIN: &[u8] = b"DRGCHN/KV-PREFIX/v1";
@@ -899,11 +905,15 @@ impl Drop for Session {
 }
 
 impl Session {
-    /// A fresh epoch key from 32 bytes of host randomness.
-    pub fn new(epoch: u64, seed: [u8; 32]) -> Self {
+    /// A fresh epoch key from 32 bytes of host randomness. The all-zero seed is what an
+    /// unfilled buffer looks like, and its channel key is known to everyone, so it is refused.
+    pub fn new(epoch: u64, seed: [u8; 32]) -> Result<Self, String> {
         let seed = Zeroizing::new(seed);
+        if *seed == [0u8; 32] {
+            return Err("the channel seed is all zero: fill it from crypto.getRandomValues".into());
+        }
         let nonce_seed = Zeroizing::new(hkdf32(&epoch.to_le_bytes(), &*seed, SNAP2_NONCE_SEED_INFO));
-        Self {
+        Ok(Self {
             epoch,
             key: SigningKey::from_bytes(&*seed),
             vault_key: None,
@@ -924,7 +934,7 @@ impl Session {
             latch_anchor: None,
             awaiting_anchor_sync: false,
             unanchored_genesis: false,
-        }
+        })
     }
 
     pub fn public(&self) -> [u8; 32] {
@@ -974,7 +984,8 @@ impl Session {
 
     /// Derive `vault_key`, `belt_wal_key`, `kv_index_key`, `latch_key`, `nk`, and `wrap_key` from
     /// the tap's `prf` output and wrap the channel key for later taps.
-    /// Returns `nonce (12) || ciphertext (32) || tag (16)`.
+    /// Returns `nonce (12) || ciphertext (32) || tag (16)`; the nonce is synthetic
+    /// ([`seal_siv`]), `nonce` is the host's contribution to it.
     pub fn open(&mut self, prf: &[u8; 32], nonce: [u8; 12]) -> Vec<u8> {
         let vk = Zeroizing::new(hkdf32(b"", prf, VAULT_INFO));
         let bwk = Zeroizing::new(hkdf32(b"", &*vk, SNAP2_BELT_WAL_KEY_INFO));
@@ -986,7 +997,7 @@ impl Session {
         let wrap = Zeroizing::new(hkdf32(b"", prf, WRAP_INFO));
         let aad = self.wrap_aad();
         let sk_bytes = Zeroizing::new(self.key.to_bytes());
-        seal(&*wrap, nonce, &aad, &*sk_bytes)
+        seal_siv(&*wrap, nonce, &aad, &*sk_bytes)
     }
 
     /// Derive the unlinkable per-channel pseudonym `chan_nym = BLAKE3_KEYED(K_CHANYM, nk || channel_pda)`.
@@ -1862,7 +1873,7 @@ impl Session {
         let encoded = Zeroizing::new(snap.encode()?);
         let anchor = self.compute_latch_anchor(&snap, &encoded)?;
         let aad = self.snapshot_aad();
-        let blob = seal(&**vk, nonce, &aad, &encoded);
+        let blob = seal_siv(&**vk, nonce, &aad, &encoded);
         self.revision = next_rev;
         self.latch_anchor = Some(anchor);
         Ok(blob)
@@ -2030,13 +2041,51 @@ impl Session {
         Ok(snap)
     }
 
-    pub fn vault_seal(&self, nonce: [u8; 12], aad: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
-        Some(seal(&**self.vault_key.as_ref()?, nonce, aad, plaintext))
+    fn generic_vault_key(&self) -> Option<Zeroizing<[u8; 32]>> {
+        let vk = self.vault_key.as_ref()?;
+        Some(Zeroizing::new(hkdf32(b"", &**vk, VAULT_GENERIC_INFO)))
     }
 
-    pub fn vault_open(&self, aad: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
-        open(&**self.vault_key.as_ref()?, aad, blob)
+    /// Seal `plaintext` under the generic vault key with a caller-chosen `aad`. An `aad` in the
+    /// `DRGSNAP1` snapshot domain is refused: snapshots are sealed only by
+    /// [`Self::snapshot_seal`], under a different key.
+    pub fn vault_seal(&self, nonce: [u8; 12], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        if aad.starts_with(SNAPSHOT_AAD_DOMAIN) {
+            return Err("the vault AAD is in the reserved DRGSNAP1 snapshot domain".into());
+        }
+        let key = self
+            .generic_vault_key()
+            .ok_or_else(|| "vault is locked: call session_open".to_string())?;
+        Ok(seal_siv(&*key, nonce, aad, plaintext))
     }
+
+    /// Open a blob [`Self::vault_seal`] produced. `None` when the vault is locked, the blob does
+    /// not authenticate, or `aad` is in the `DRGSNAP1` snapshot domain.
+    pub fn vault_open(&self, aad: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
+        if aad.starts_with(SNAPSHOT_AAD_DOMAIN) {
+            return None;
+        }
+        open(&*self.generic_vault_key()?, aad, blob)
+    }
+}
+
+/// AES-256-GCM under a long-lived key with a synthetic nonce:
+/// `BLAKE3_KEYED(HKDF(key, SIV_NONCE_INFO), host_nonce || len(aad) || aad || pt)[:12]`.
+/// Two seals share a nonce only when host nonce, AAD and plaintext are all equal, and then
+/// they are the same blob. A host that repeats its nonce therefore reveals that two blobs are
+/// equal and nothing else, where a repeated raw GCM nonce gives up the XOR of the plaintexts
+/// and the authentication key.
+fn seal_siv(key: &[u8; 32], host_nonce: [u8; 12], aad: &[u8], pt: &[u8]) -> Vec<u8> {
+    let nonce_key = Zeroizing::new(hkdf32(b"", key, SIV_NONCE_INFO));
+    let mut msg = Zeroizing::new(Vec::with_capacity(12 + 8 + aad.len() + pt.len()));
+    msg.extend_from_slice(&host_nonce);
+    msg.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+    msg.extend_from_slice(aad);
+    msg.extend_from_slice(pt);
+    let digest = blake3_keyed_hash(&nonce_key, &msg);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&digest[..12]);
+    seal(key, nonce, aad, pt)
 }
 
 /// `nonce (12) || ciphertext || tag (16)`.

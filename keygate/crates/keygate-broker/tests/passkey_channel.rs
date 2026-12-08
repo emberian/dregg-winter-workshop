@@ -41,6 +41,15 @@ const CEIL: PasskeyCeilings = PasskeyCeilings {
 };
 
 fn config() -> Config {
+    config_with_roots(&[])
+}
+
+/// A configuration whose `channel_passkey_roots` lists the custody roots of `roots`.
+fn config_with_roots(roots: &[&SoftPasskey]) -> Config {
+    let roots: Vec<String> = roots
+        .iter()
+        .map(|pk| format!("\"{}\"", hex::encode(pk.pin(CEIL).id())))
+        .collect();
     let owners: Vec<String> = OWNER_SEEDS
         .iter()
         .map(|seed| {
@@ -53,13 +62,15 @@ fn config() -> Config {
 [broker]
 deployment = "development"
 channel_owner_pubkeys = [{}]
+channel_passkey_roots = [{}]
 
 [services.solana-rpc]
 origin = "http://127.0.0.1:8899"
 methods = ["POST"]
 buffered_paths = ["/"]
 "#,
-        owners.join(", ")
+        owners.join(", "),
+        roots.join(", ")
     ))
     .unwrap()
 }
@@ -74,6 +85,11 @@ fn init() -> (TempDir, PathBuf) {
 
 fn open(state: &Path) -> Broker {
     Broker::open(state, config(), BrokerOptions::default()).unwrap()
+}
+
+/// A broker whose configuration names `pk`'s custody root.
+fn open_for(state: &Path, pk: &SoftPasskey) -> Broker {
+    Broker::open(state, config_with_roots(&[pk]), BrokerOptions::default()).unwrap()
 }
 
 fn operator() -> Caller {
@@ -185,8 +201,8 @@ fn update(tick: u32, delta_ticks: u32, cum_fee: u64, delta_fee: u64) -> TabTickR
 #[test]
 fn one_tap_enrolls_a_durable_channel_key_that_signs_within_the_pinned_limits() {
     let (_dir, state) = init();
-    let broker = open(&state);
     let pk = SoftPasskey::generate();
+    let broker = open_for(&state, &pk);
     let id = broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
     assert_eq!(id, pk.pin(CEIL).id());
     broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
@@ -226,7 +242,7 @@ fn one_tap_enrolls_a_durable_channel_key_that_signs_within_the_pinned_limits() {
 
     // Restart preserves the pin, tab, and ledger; a later epoch with its own bound deposit_cap moves the policy.
     drop(broker);
-    let broker = open(&state);
+    let broker = open_for(&state, &pk);
     assert_eq!(broker.channel_status(&CHANNEL).unwrap().last_cum_fee, 40);
     let e2 = enrollment_scoped(&broker, &pk, CHANNEL, KEY_ID, 2, EXPIRY_EPOCH, 900_000, AGENT);
     broker.enroll_passkey_channel(e2, operator()).unwrap();
@@ -244,8 +260,8 @@ fn one_tap_enrolls_a_durable_channel_key_that_signs_within_the_pinned_limits() {
 #[test]
 fn root_enrollment_needs_the_enrolled_pq_leg_over_the_same_challenge() {
     let (_dir, state) = init();
-    let broker = open(&state);
     let pk = SoftPasskey::generate_with_pq(SoftPqKey::from_seed([0x61; 32]));
+    let broker = open_for(&state, &pk);
     let id = broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
 
     // Passkey only: refused with a typed error, and nothing is enrolled.
@@ -284,7 +300,7 @@ fn root_enrollment_needs_the_enrolled_pq_leg_over_the_same_challenge() {
 
     // Both legs over the same challenge enroll, and the PQ key survives restart with the pin.
     drop(broker);
-    let broker = open(&state);
+    let broker = open_for(&state, &pk);
     broker.enroll_passkey_channel(enrollment(&broker, &pk, 1, AGENT), operator()).unwrap();
     assert_eq!(broker.channel_status(&CHANNEL).unwrap().policy.policy_version, 1);
 }
@@ -292,8 +308,8 @@ fn root_enrollment_needs_the_enrolled_pq_leg_over_the_same_challenge() {
 #[test]
 fn enrollment_binds_channel_cap_and_expiry_preventing_unlimited_channel_minting() {
     let (_dir, state) = init();
-    let broker = open(&state);
     let pk = SoftPasskey::generate();
+    let broker = open_for(&state, &pk);
     assert!(matches!(
         broker.enroll_passkey_channel(enrollment(&broker, &pk, 1, AGENT), operator()),
         Err(ChannelVaultError::UnknownPasskey)
@@ -406,8 +422,8 @@ fn enrollment_binds_channel_cap_and_expiry_preventing_unlimited_channel_minting(
 #[test]
 fn zk_panzk_passkey_drgdel02_enrolls_unlinkable_channels_and_rejects_replay() {
     let (_dir, state) = init();
-    let broker = open(&state);
     let pk = SoftPasskey::generate();
+    let broker = open_for(&state, &pk);
     broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
 
     let root_salt = [0x5Au8; 32];
@@ -478,7 +494,7 @@ fn zk_panzk_passkey_drgdel02_enrolls_unlinkable_channels_and_rejects_replay() {
 
     // Restart broker: consumed `key_commitment` set persists durably!
     drop(broker);
-    let broker = open(&state);
+    let broker = open_for(&state, &pk);
     // Replaying `e1` fails on ReusedKeyCommitment (cannot reuse a consumed key_commitment!).
     assert!(matches!(
         broker.enroll_passkey_channel(e1, operator()),
@@ -491,8 +507,8 @@ fn zk_panzk_passkey_drgdel02_enrolls_unlinkable_channels_and_rejects_replay() {
 #[test]
 fn a_delegation_whose_expiry_epoch_has_passed_enrolls_nothing() {
     let (_dir, state) = init();
-    let broker = open(&state);
     let pk = SoftPasskey::generate();
+    let broker = open_for(&state, &pk);
     broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
     let lapsed = enrollment_scoped(&broker, &pk, CHANNEL, KEY_ID, 1, 12, 800_000, AGENT);
     assert!(matches!(
@@ -518,8 +534,8 @@ fn a_delegation_whose_expiry_epoch_has_passed_enrolls_nothing() {
 #[test]
 fn the_operator_surface_cannot_replace_a_custody_root_tab() {
     let (_dir, state) = init();
-    let broker = open(&state);
     let pk = SoftPasskey::generate();
+    let broker = open_for(&state, &pk);
     broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
     broker.enroll_passkey_channel(enrollment(&broker, &pk, 1, AGENT), operator()).unwrap();
     let mut raised = broker.channel_status(&CHANNEL).unwrap().policy;
@@ -537,10 +553,78 @@ fn the_operator_surface_cannot_replace_a_custody_root_tab() {
     assert_eq!((after.policy_version, after.agent_uid), (1, AGENT));
 }
 
+/// A custody root is configuration, like an Ed25519 owner. An operator who generates its own
+/// P-256 and post-quantum keys holds both legs of that root, so nothing but the list stands
+/// between the operator uid and owner authority: the pin is refused, and so is an enrollment
+/// under a root a state directory carries but the configuration no longer names.
+#[test]
+fn an_operator_cannot_pin_a_custody_root_the_configuration_does_not_name() {
+    let (_dir, state) = init();
+    let owner = SoftPasskey::generate();
+    let attacker = SoftPasskey::generate();
+
+    let broker = open(&state);
+    assert!(matches!(
+        broker.pin_channel_passkey(attacker.pin(CEIL), operator()),
+        Err(ChannelVaultError::OwnerNotPinned)
+    ));
+    drop(broker);
+
+    let broker = open_for(&state, &owner);
+    assert!(matches!(
+        broker.pin_channel_passkey(attacker.pin(CEIL), operator()),
+        Err(ChannelVaultError::OwnerNotPinned)
+    ));
+    assert!(matches!(
+        broker.enroll_passkey_channel(enrollment(&broker, &attacker, 1, AGENT), operator()),
+        Err(ChannelVaultError::OwnerNotPinned)
+    ));
+    assert!(broker.channel_status(&CHANNEL).is_err());
+    let id = broker.pin_channel_passkey(owner.pin(CEIL), operator()).unwrap();
+    assert_eq!(id, owner.pin(CEIL).id());
+    drop(broker);
+
+    // The configured root is pinned on disk; a configuration that drops it enrolls nothing.
+    let broker = open(&state);
+    assert!(matches!(
+        broker.enroll_passkey_channel(enrollment(&broker, &owner, 1, AGENT), operator()),
+        Err(ChannelVaultError::OwnerNotPinned)
+    ));
+    drop(broker);
+    let broker = open_for(&state, &owner);
+    broker.enroll_passkey_channel(enrollment(&broker, &owner, 1, AGENT), operator()).unwrap();
+}
+
+/// A pin whose credential key is not a point on P-256 is refused.
+#[test]
+fn a_pin_whose_credential_key_is_off_the_curve_is_refused() {
+    let (_dir, state) = init();
+    let pk = SoftPasskey::generate();
+    let mut pin = pk.pin(CEIL);
+    pin.credential_pubkey[64] ^= 1;
+    let broker = Broker::open(
+        &state,
+        Config::parse(&format!(
+            "[broker]\ndeployment = \"development\"\nchannel_passkey_roots = [\"{}\"]\n\n\
+             [services.solana-rpc]\norigin = \"http://127.0.0.1:8899\"\nmethods = [\"POST\"]\n\
+             buffered_paths = [\"/\"]\n",
+            hex::encode(pin.id())
+        ))
+        .unwrap(),
+        BrokerOptions::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        broker.pin_channel_passkey(pin, operator()),
+        Err(ChannelVaultError::InvalidPasskeyPin(_))
+    ));
+}
+
 #[test]
 fn a_passkey_cannot_take_over_a_channel_another_owner_installed() {
     let (_dir, state) = init();
-    let broker = open(&state);
+    let pk = SoftPasskey::generate();
+    let broker = open_for(&state, &pk);
     let owner = Ed25519KeyPair::from_seed_unchecked(&[0x31; 32]).unwrap();
     let policy = ChannelPolicy {
         channel_id: CHANNEL,
@@ -566,7 +650,6 @@ fn a_passkey_cannot_take_over_a_channel_another_owner_installed() {
     broker
         .set_channel_policy(SignedChannelPolicy::sign(policy, &owner).unwrap(), operator())
         .unwrap();
-    let pk = SoftPasskey::generate();
     broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
     assert!(matches!(
         broker.enroll_passkey_channel(enrollment(&broker, &pk, 2, AGENT), operator()),
@@ -579,13 +662,13 @@ fn a_passkey_cannot_take_over_a_channel_another_owner_installed() {
 async fn pin_and_enroll_zk_drgdel02_over_the_socket_then_the_agent_signs() {
     let (_dir, state) = init();
     let me = std::fs::metadata(&state).unwrap().uid();
-    let broker = open(&state);
+    let pk = SoftPasskey::generate();
+    let broker = open_for(&state, &pk);
     let listeners = Listeners::bind(&broker).await.unwrap();
     let socket = listeners.socket_path.clone();
     let _server = tokio::spawn(listeners.run(broker.clone()));
     let mut client = Client::connect(&socket).await.unwrap();
 
-    let pk = SoftPasskey::generate();
     let pin = pk.pin(CEIL);
     let Response::ChannelPasskey { passkey_id } = client
         .call(&Request::ChannelPasskeyPin {
