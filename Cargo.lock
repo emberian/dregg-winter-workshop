@@ -1256,7 +1256,12 @@ dependencies = [
 name = "dark-3pc-core"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
+ "curve25519-dalek 4.1.3",
  "dark-nonlin",
+ "ed25519-dalek 2.2.0",
+ "ml-dsa",
+ "zeroize",
 ]
 
 [[package]]
@@ -3421,6 +3426,7 @@ dependencies = [
  "pkcs8 0.11.0",
  "shake",
  "signature 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -3432,6 +3438,7 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -3762,7 +3769,15 @@ dependencies = [
  "dsig-field",
  "dsig-realcrypto",
  "dsig-slab",
+ "ed25519-dalek 2.2.0",
+ "p256 0.13.2",
+ "p384",
  "qsag-cred",
+ "rcgen",
+ "rsa",
+ "sha2 0.10.9",
+ "tee-verify-core",
+ "x509-parser 0.16.0",
 ]
 
 [[package]]

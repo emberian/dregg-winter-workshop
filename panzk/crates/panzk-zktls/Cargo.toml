@@ -12,9 +12,19 @@ dsig-binfield = { workspace = true }
 dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 dreggference-wire = { workspace = true }
+# A notary's native check of the server's flight: the X.509 chain against its trust anchors
+# (`tee_verify_core::x509_chain`) and the `CertificateVerify` signature under the leaf key.
+tee-verify-core = { workspace = true }
+x509-parser = "0.16"
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = { workspace = true }
+ed25519-dalek = "2.2"
 
 [dev-dependencies]
 qsag-cred = { workspace = true }
+rcgen = "0.14"
 
 [features]
 # Send large `ZkSlab` sumchecks and `ZK-Ligero` commitments to a Vulkan device when one is present
