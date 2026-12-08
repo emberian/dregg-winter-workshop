@@ -18,7 +18,8 @@
 //! inserted again, in any order. The receipts' other words (`bushel_id`, commitments, the step
 //! proof tag) are not part of this proof; the receipt chain of [`crate::step`] binds those.
 //! These block proofs are verified one by one ([`verify_sheetpan_nft_chain`]); tree insertion is
-//! not folded into the recursive step.
+//! not a constraint of the recursive step. [`crate::block`] pairs one with each step and seals
+//! its two tree states into the receipt chain.
 
 use core::cmp::Ordering;
 
@@ -28,8 +29,8 @@ use dsig_field::rng::XofRng;
 use dsig_slab::wiring::{Wiring, WiringProof};
 use dsig_slab::word_ops::{SimdWordAndCo, SimdWordAndProof};
 use dsig_slab::{Layout, SlabOpening, SlabProver, SlabVerifier};
-use panzk_zkvm::sorted_gap_nft::{
-    BatchInsertStatement, BatchInsertWitness, Digest50, GapNftCoProofs, GapNftPlan, KEY_MAX,
+use crate::sorted_gap_nft::{
+    take_blob, take_front, BatchInsertStatement, BatchInsertWitness, Digest50, GapNftCoProofs, GapNftPlan, KEY_MAX,
     KEY_MIN, NftStateDigest, SortedGapTree, cmp_digest50,
 };
 
@@ -126,6 +127,96 @@ pub struct SheetpanNftBlockProof {
     pub exec_batch: SimdWordAndProof,
     pub nft: GapNftCoProofs,
     pub wiring: WiringProof,
+}
+
+/// Canonical 4-byte wire tag for [`SheetpanNftBlockProof::to_bytes`].
+pub const SHEETPAN_NFT_BLOCK_MAGIC: [u8; 4] = *b"SNB1";
+
+impl SheetpanNftBlockProof {
+    /// `SNB1 || height, depth, asset_id, anchor_era, pre_net, post_net (u64 LE) || pre, post
+    /// state (50 B each) || u32 count, nullifiers || u32 count, run lengths (u64 LE) || opening,
+    /// receipt batch, wiring (each u32 LE length || bytes) || nullifier-tree proofs`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let st = &self.stmt;
+        let mut out = Vec::new();
+        out.extend_from_slice(&SHEETPAN_NFT_BLOCK_MAGIC);
+        for w in [st.height, st.depth as u64, st.asset_id, st.anchor_era, st.pre_net, st.post_net] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&st.pre_nft_state);
+        out.extend_from_slice(&st.post_nft_state);
+        out.extend_from_slice(&(st.nullifiers.len() as u32).to_le_bytes());
+        for nf in &st.nullifiers {
+            out.extend_from_slice(nf);
+        }
+        out.extend_from_slice(&(self.run_lengths.len() as u32).to_le_bytes());
+        for &m in &self.run_lengths {
+            out.extend_from_slice(&(m as u64).to_le_bytes());
+        }
+        for part in [self.opening.to_bytes(), self.exec_batch.to_bytes(), self.wiring.to_bytes()] {
+            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            out.extend_from_slice(&part);
+        }
+        out.extend_from_slice(&self.nft.to_bytes());
+        out
+    }
+
+    /// Decode exactly one [`Self::to_bytes`] encoding. At most [`BATCH_LANES`] nullifiers and
+    /// run lengths; trailing bytes are refused.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut rest = bytes.strip_prefix(SHEETPAN_NFT_BLOCK_MAGIC.as_slice())?;
+        let r = &mut rest;
+        let u64_at = |r: &mut &[u8]| -> Option<u64> { Some(u64::from_le_bytes(take_front(r, 8)?.try_into().ok()?)) };
+        let u32_at = |r: &mut &[u8]| -> Option<usize> { Some(u32::from_le_bytes(take_front(r, 4)?.try_into().ok()?) as usize) };
+        let mut words = [0u64; 6];
+        for w in &mut words {
+            *w = u64_at(&mut *r)?;
+        }
+        let [height, depth, asset_id, anchor_era, pre_net, post_net] = words;
+        let pre_nft_state: Digest50 = take_front(r, DIGEST_BYTES)?.try_into().ok()?;
+        let post_nft_state: Digest50 = take_front(r, DIGEST_BYTES)?.try_into().ok()?;
+        let n = u32_at(&mut *r)?;
+        if n > BATCH_LANES {
+            return None;
+        }
+        let mut nullifiers = Vec::with_capacity(n);
+        for _ in 0..n {
+            nullifiers.push(take_front(r, DIGEST_BYTES)?.try_into().ok()?);
+        }
+        let runs = u32_at(&mut *r)?;
+        if runs > BATCH_LANES {
+            return None;
+        }
+        let mut run_lengths = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            run_lengths.push(usize::try_from(u64_at(&mut *r)?).ok()?);
+        }
+        let opening = SlabOpening::from_bytes(take_blob(r)?)?;
+        let exec_batch = SimdWordAndProof::from_bytes(take_blob(r)?)?;
+        let wiring = WiringProof::from_bytes(take_blob(r)?)?;
+        let (nft, tail) = GapNftCoProofs::take_from_bytes(rest)?;
+        if !tail.is_empty() {
+            return None;
+        }
+        Some(Self {
+            stmt: SheetpanNftBlockStmt {
+                height,
+                depth: usize::try_from(depth).ok()?,
+                asset_id,
+                anchor_era,
+                pre_net,
+                post_net,
+                pre_nft_state,
+                post_nft_state,
+                nullifiers,
+            },
+            run_lengths,
+            opening,
+            exec_batch,
+            nft,
+            wiring,
+        })
+    }
 }
 
 /// The full 400-bit block nullifier of a receipt (`Digest50`, zero truncation).
@@ -516,7 +607,7 @@ mod tests {
             ..BushelReceipt::default()
         }
     }
-    use panzk_zkvm::sorted_gap_nft::{
+    use crate::sorted_gap_nft::{
         GapLeaf, GapRun, SlotUpdateWitness, digest50_from_u64, nft_state_digest,
     };
 
@@ -681,13 +772,13 @@ mod tests {
 
             let upd1_new = GapLeaf { lo: n20, hi: n20 };
             let upd2_new = GapLeaf { lo: n20, hi: n30 };
-            let r1 = panzk_zkvm::sorted_gap_nft::merkle_root_from_path(upd0_new.hash(), 1, &sib0);
+            let r1 = crate::sorted_gap_nft::merkle_root_from_path(upd0_new.hash(), 1, &sib0);
 
             // Compute sibling paths after updating slot 1 -> (10, 20) and appending slot 3 -> (20, 20).
             let mut leaves = vec![
-                GapLeaf { lo: panzk_zkvm::sorted_gap_nft::KEY_MIN, hi: n10 },
+                GapLeaf { lo: crate::sorted_gap_nft::KEY_MIN, hi: n10 },
                 upd0_new,
-                GapLeaf { lo: n30, hi: panzk_zkvm::sorted_gap_nft::KEY_MAX },
+                GapLeaf { lo: n30, hi: crate::sorted_gap_nft::KEY_MAX },
             ];
             let build_path_and_root = |leaves: &[GapLeaf], idx: u64| -> (Vec<Digest50>, Digest50) {
                 let mut level_nodes: Vec<Digest50> = (0..(1usize << 4))
@@ -699,7 +790,7 @@ mod tests {
                     path.push(level_nodes[cur ^ 1]);
                     let mut next = Vec::with_capacity(level_nodes.len() / 2);
                     for pair in level_nodes.chunks_exact(2) {
-                        next.push(panzk_zkvm::sorted_gap_nft::hash_merkle_node(&pair[0], &pair[1]));
+                        next.push(crate::sorted_gap_nft::hash_merkle_node(&pair[0], &pair[1]));
                     }
                     level_nodes = next;
                     cur >>= 1;

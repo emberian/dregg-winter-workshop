@@ -5,7 +5,7 @@
 use dsig_field::Fp;
 use dsig_field::dcbor;
 use dsig_zkstripe::commit::{WordSalt, segment_commit};
-use dsig_zkstripe::descriptors::{EXFIL_CBOR, EXFIL_PIN, JSON_CBOR, JSON_PIN, POLICY_CBOR, POLICY_PIN};
+use dsig_zkstripe::descriptors::{JSON_CBOR, JSON_PIN, POLICY_CBOR, POLICY_PIN};
 use dsig_zkstripe::json::byte_class;
 use dsig_zkstripe::policy::{self, ActionKind, PolicyRun};
 use dsig_zkstripe::{CallTreeDescriptors, TrustedPins};
@@ -27,16 +27,10 @@ fn unhex(s: &str) -> Vec<u8> {
 #[test]
 fn kat_pins_and_sizes_match_embedded_descriptors() {
     let pins = lines("pin");
-    let ours = [
-        ("zkstripe_json", JSON_CBOR, JSON_PIN),
-        ("zkstripe_policy", POLICY_CBOR, POLICY_PIN),
-        ("zkstripe_exfil", EXFIL_CBOR, EXFIL_PIN),
-    ];
-    assert_eq!(pins.len(), 3);
-    for ((name, bytes, pin), kat) in ours.iter().zip(&pins) {
-        assert_eq!(kat[0], *name);
+    for (name, bytes, pin) in [("zkstripe_json", JSON_CBOR, JSON_PIN), ("zkstripe_policy", POLICY_CBOR, POLICY_PIN)] {
+        let kat = pins.iter().find(|l| l[0] == name).unwrap_or_else(|| panic!("no KAT pin for {name}"));
         assert_eq!(kat[1].parse::<usize>().unwrap(), bytes.len(), "{name} size");
-        assert_eq!(kat[2], *pin, "{name} pin");
+        assert_eq!(kat[2], pin, "{name} pin");
     }
     CallTreeDescriptors::load(&TrustedPins::lean_emitted([0; 32])).expect("embedded descriptors load under their pins");
 }

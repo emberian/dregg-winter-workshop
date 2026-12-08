@@ -1,6 +1,7 @@
-//! The call-tree receipt: per-hop transcript segments under salted commitments, two HVZK proofs
-//! (Hop 1 JSON and Hop 3 exfiltration; Hop 2 is 100%-public and verified deterministically), and
-//! the transcript signer's XMSS signature over the header. Encoded as canonical dCBOR arrays.
+//! The call-tree receipt: per-hop transcript segments under salted commitments, one HVZK proof
+//! (Hop 1 JSON; Hop 2 is 100%-public and verified deterministically, Hop 3 is recomputed and
+//! compared), and the transcript signer's XMSS signature over the header. Encoded as canonical
+//! dCBOR arrays.
 //!
 //! A segment is either:
 //! * **Public**: its raw bytes and 32-byte salt are in the receipt; its leaf is
@@ -11,9 +12,10 @@
 //!
 //! Each hop's segments are the leaves of a Merkle tree whose root the XMSS header signs. Because
 //! the XMSS signature covers the transcript header (including every private `WordCommitment`) and
-//! NOT the proofs, the transcript signing authority and the receipt prover are cleanly separated:
-//! an untrusted prover holding a genuine broker-signed transcript cannot substitute secret or PII
-//! bytes because both Hop 1 and Hop 3 prove the exact signed `WordCommitment`s in-circuit.
+//! NOT the proof, the transcript signing authority and the receipt prover are cleanly separated:
+//! an untrusted prover holding a genuine broker-signed transcript cannot substitute redacted
+//! bytes because Hop 1 proves the exact signed `WordCommitment`s in-circuit. The credential
+//! commitments are signed and never opened; no proof is about them.
 
 use dsig_agg::sphincs::{N, V};
 use dsig_agg::xmss::{XMSS_HEIGHT, XmssPublicKey, XmssSignature};
@@ -26,11 +28,10 @@ use dsig_field::dcbor::{self, Cbor};
 use crate::ZKSTRIPE_DOMAIN;
 use crate::commit::WordCommitment;
 
-pub const RECEIPT_VERSION: u64 = 2;
-/// Largest receipt a verifier reads. Honest receipts carry two HVZK proofs (Hop 1 JSON and
-/// Hop 3 exfil — Hop 2 is 100%-public and has zero ZK proof bytes).
+pub const RECEIPT_VERSION: u64 = 3;
+/// Largest receipt a verifier reads. Honest receipts carry one HVZK proof (Hop 1 JSON).
 pub const MAX_RECEIPT_BYTES: usize = 8 << 20;
-/// Where the outbound template carries the credential slot.
+/// What stands for the credential in an outbound template ([`crate::synth::Outbound::template`]).
 pub const CREDENTIAL_SLOT: &[u8] = b"{{cap}}";
 
 /// `role` of a segment: request bytes, response head (status line and headers), response body.
@@ -123,12 +124,6 @@ impl HopTranscript {
         Self::root_of(hop, &self.segments)
     }
 
-    /// Root over the request segments only (what exists before the request is sent).
-    pub fn request_root(&self, hop: u8) -> Digest {
-        let n = self.segments.iter().take_while(|s| s.role() == Role::Request).count();
-        Self::root_of(hop, &self.segments[..n])
-    }
-
     pub fn by_role(&self, role: Role) -> impl Iterator<Item = &Segment> {
         self.segments.iter().filter(move |s| s.role() == role)
     }
@@ -150,11 +145,11 @@ impl HopTranscript {
 pub fn transcript_header_message(
     call_id: &[u8; 16],
     signer_pk: &XmssPublicKey,
-    pins: &[[u8; 32]; 3],
+    pins: &[[u8; 32]; 2],
     policy_manifest: &[u8; 32],
     hops: &[HopTranscript; 3],
 ) -> [u8; 32] {
-    let mut input = b"dsig-zkstripe/receipt-header/v2".to_vec();
+    let mut input = b"dsig-zkstripe/receipt-header/v3".to_vec();
     input.extend_from_slice(&RECEIPT_VERSION.to_le_bytes());
     input.extend_from_slice(call_id);
     input.extend_from_slice(&signer_pk.to_bytes());
@@ -172,13 +167,13 @@ pub fn transcript_header_message(
 pub struct Receipt {
     pub call_id: [u8; 16],
     pub signer_pk: XmssPublicKey,
-    /// `json`, `policy`, `exfil` descriptor pins the receipt was built against.
-    pub pins: [[u8; 32]; 3],
+    /// `json`, `policy` descriptor pins the receipt was built against.
+    pub pins: [[u8; 32]; 2],
     pub policy_manifest: [u8; 32],
     pub hops: [HopTranscript; 3],
-    /// [`dsig_piop::ZkPiopProof::to_bytes`] of the Hop-1 (`json`) and Hop-3 (`exfil`) proofs.
-    /// Hop 2 has zero private segments and is verified deterministically without a ZK proof.
-    pub proofs: [Vec<u8>; 2],
+    /// [`dsig_piop::ZkPiopProof::to_bytes`] of the Hop-1 (`json`) proof. Hop 2 has no private
+    /// segment and is verified deterministically; the Hop-3 request is recomputed and compared.
+    pub proof: Vec<u8>,
     pub signature: XmssSignature,
 }
 
@@ -208,7 +203,7 @@ impl Receipt {
             Cbor::Array(self.pins.iter().map(|p| b(p)).collect()),
             b(&self.policy_manifest),
             Cbor::Array(self.hops.iter().map(|h| Cbor::Array(h.segments.iter().map(seg).collect())).collect()),
-            Cbor::Array(self.proofs.iter().map(|p| b(p)).collect()),
+            b(&self.proof),
             Cbor::Array(vec![
                 u(sig.leaf as u64),
                 u(sig.counter as u64),
@@ -232,15 +227,15 @@ impl Receipt {
             return None;
         }
         let Cbor::Array(top) = v else { return None };
-        let [ver, call_id, pk, pins, manifest, hops, proofs, sig] = <[Cbor; 8]>::try_from(top).ok()?;
+        let [ver, call_id, pk, pins, manifest, hops, proof, sig] = <[Cbor; 8]>::try_from(top).ok()?;
         if ver != Cbor::Uint(RECEIPT_VERSION) {
             return None;
         }
         let call_id = fixed_bytes::<16>(&call_id)?;
         let [seed, root, tree] = <[Cbor; 3]>::try_from(array(pk)?).ok()?;
         let signer_pk = XmssPublicKey { pk_seed: fixed_bytes::<N>(&seed)?, root: fixed_bytes::<N>(&root)?, tree: uint(&tree)? };
-        let pins: [Cbor; 3] = array(pins)?.try_into().ok()?;
-        let pins = [fixed_bytes::<32>(&pins[0])?, fixed_bytes::<32>(&pins[1])?, fixed_bytes::<32>(&pins[2])?];
+        let pins: [Cbor; 2] = array(pins)?.try_into().ok()?;
+        let pins = [fixed_bytes::<32>(&pins[0])?, fixed_bytes::<32>(&pins[1])?];
         let policy_manifest = fixed_bytes::<32>(&manifest)?;
         let hops: [Cbor; 3] = array(hops)?.try_into().ok()?;
         let mut parsed = Vec::with_capacity(3);
@@ -275,8 +270,7 @@ impl Receipt {
             parsed.push(HopTranscript { segments });
         }
         let hops: [HopTranscript; 3] = parsed.try_into().ok()?;
-        let proofs: [Cbor; 2] = array(proofs)?.try_into().ok()?;
-        let proofs = [bytes_of(&proofs[0])?.to_vec(), bytes_of(&proofs[1])?.to_vec()];
+        let proof = bytes_of(&proof)?.to_vec();
         let [leaf, counter, wots, path] = <[Cbor; 4]>::try_from(array(sig)?).ok()?;
         let (wots, path) = (bytes_of(&wots)?, bytes_of(&path)?);
         if wots.len() != V * N || path.len() != XMSS_HEIGHT * N {
@@ -288,7 +282,7 @@ impl Receipt {
             wots: core::array::from_fn(|i| wots[i * N..(i + 1) * N].try_into().unwrap()),
             path: core::array::from_fn(|i| path[i * N..(i + 1) * N].try_into().unwrap()),
         };
-        Some(Self { call_id, signer_pk, pins, policy_manifest, hops, proofs, signature })
+        Some(Self { call_id, signer_pk, pins, policy_manifest, hops, proof, signature })
     }
 }
 

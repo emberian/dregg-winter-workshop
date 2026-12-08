@@ -1,12 +1,16 @@
-//! The call-tree receipt against an honest run, ten structural/policy tamper classes, and
-//! dedicated in-circuit `Poseidon2` commitment-binding negative controls (T11–T13).
+//! The call-tree receipt against an honest run, structural/policy tamper classes, outbound
+//! requests that differ from the synthesized one, and in-circuit `Poseidon2` commitment-binding
+//! negative controls (T12–T13).
 //!
 //! Each class is attacked where it can be: pre-send refusal, forged circuit witness against the
 //! pinned descriptor, and stranger verification via [`verify_zkstripe_calltree_receipt`]. Where
 //! the XMSS signature alone would refuse a doctored transcript, the test also re-signs it with
 //! the signer's own key (modeling an honest broker/notary paired with a malicious prover) to show
-//! that the proofs, in-circuit commitments, deterministic Hop-2 policy check, and statement
-//! checks refuse it independently.
+//! that the proof, in-circuit commitments, deterministic Hop-2 policy check, Hop-3 byte
+//! comparison, and statement checks refuse it independently.
+//!
+//! The prover API takes no outbound bytes, so a non-canonical Hop-3 request can only be modeled
+//! by rewriting the signed request segments of a receipt.
 
 use core::ops::Range;
 
@@ -16,20 +20,23 @@ use dsig_field::rng::XofRng;
 use dsig_field::dcbor::{self, Cbor};
 use dsig_piop::{ZkVerifyError, prove_zk, verify_zk_closed};
 use dsig_zkstripe::calltree::{
-    CallTreeWitness, HOP_ACTION, HOP_JSON, HOP_POLICY, ReceiptError, Statement, TranscriptSigner, proof_transcript,
-    prove_exfil, prove_json, statement_root,
+    CallTreeWitness, HOP_ACTION, HOP_JSON, HOP_POLICY, ReceiptError, Statement, TranscriptSigner, hop1_transcript,
+    outbound_template, prove_calltree_receipt, prove_json, verify_statement,
 };
 use dsig_zkstripe::commit::{CommitPublicCols, CommitWitnessCols, WordSalt, segment_commit};
-use dsig_zkstripe::exfil::{self, ExfilRun, Hop3Error};
 use dsig_zkstripe::json::{self, DeltaRows, FieldValue, Hop1Error, JsonRun, RedactedView};
 use dsig_zkstripe::net::HttpError;
 use dsig_zkstripe::policy::{self, Hop2Error};
-use dsig_zkstripe::receipt::{HopTranscript, Role, Segment};
+use dsig_zkstripe::receipt::{RECEIPT_VERSION, Role, Segment};
 use dsig_zkstripe::scenario::{self, CREDENTIAL, EMAIL, HarnessError, NOTE, PHONE};
-use dsig_zkstripe::{CallTreeDescriptors, PublicAction, Receipt, TrustedPins, verify_zkstripe_calltree_receipt};
+use dsig_zkstripe::synth::SynthError;
+use dsig_zkstripe::{ActionKind, CallTreeDescriptors, PublicAction, Receipt, TrustedPins, verify_zkstripe_calltree_receipt};
 
 const CALL: [u8; 16] = *b"call-0000-000001";
 const CALL2: [u8; 16] = *b"call-0000-000002";
+/// The synthesized refund on the scenario's record: the full charge, which is under the cap.
+const REFUND: u64 = 4200;
+const SLOT: &[u8] = b"{{cap}}";
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
@@ -47,16 +54,12 @@ fn verify(signer: &TranscriptSigner, action: &PublicAction, r: &Receipt) -> Resu
     verify_zkstripe_calltree_receipt(&pins(), &signer.public_key(), action, &r.to_bytes())
 }
 
-fn zero_salts(n: usize) -> Vec<WordSalt> {
-    vec![[Fp::ZERO; 4]; n]
-}
-
 /// One full loopback session on an existing signer, against fresh servers serving `body`.
 fn session(
     signer: &mut TranscriptSigner,
     call: [u8; 16],
     body: Vec<u8>,
-    template: impl Fn(&[u8; 16]) -> Vec<u8>,
+    kind: ActionKind,
 ) -> Result<(Receipt, PublicAction, CallTreeWitness), HarnessError> {
     let p = pins();
     let d = CallTreeDescriptors::load(&p).unwrap();
@@ -65,16 +68,12 @@ fn session(
     let rf = scenario::spawn_refunds(1).map_err(HarnessError::Transport)?;
     let fetched = scenario::record_fetch(signer, &d, &p, api.addr, pol.addr, call)?;
     let mut prover_rng = XofRng::from_seed([0xA5; 32]);
-    scenario::execute_and_prove(signer, &d, &p, fetched, rf.addr, &template(&call), &mut prover_rng)
-}
-
-fn refund_of(amount: u64, extra: &'static [u8]) -> impl Fn(&[u8; 16]) -> Vec<u8> {
-    move |call| scenario::refund_template(call, &scenario::refund_body(amount, b"cus_9xQ", extra))
+    scenario::execute_and_prove(signer, &d, &p, fetched, rf.addr, kind, &mut prover_rng)
 }
 
 fn honest(seed: u8) -> (Receipt, TranscriptSigner, CallTreeWitness) {
     let mut signer = TranscriptSigner::new([seed; 32]);
-    let (r, _, w) = session(&mut signer, CALL, scenario::dispute_body(NOTE), refund_of(1200, b"")).expect("honest run");
+    let (r, _, w) = session(&mut signer, CALL, scenario::dispute_body(NOTE), ActionKind::Refund).expect("honest run");
     (r, signer, w)
 }
 
@@ -83,6 +82,91 @@ fn refused(e: HarnessError) -> ReceiptError {
         HarnessError::Refused(r) => r,
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+/// `body` with its one occurrence of `old` replaced by `new`.
+fn replaced(body: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let at = body.windows(old.len()).position(|w| w == old).expect("occurrence");
+    [&body[..at], new, &body[at + old.len()..]].concat()
+}
+
+/// `r` with its signed Hop-3 request rewritten by `edit`, which is given and returns the request
+/// with `{{cap}}` in the credential's place. The private credential segment is kept.
+fn rewrite_outbound(r: &Receipt, edit: impl FnOnce(&[u8]) -> Vec<u8>) -> Receipt {
+    let edited = edit(&outbound_template(&r.hops[2]).unwrap());
+    let slot = edited.windows(SLOT.len()).position(|w| w == SLOT).expect("slot kept");
+    let mut parts = [edited[..slot].to_vec(), edited[slot + SLOT.len()..].to_vec()].into_iter();
+    let mut out = r.clone();
+    for seg in out.hops[2].segments.iter_mut() {
+        if let Segment::Public { role: Role::Request, bytes, .. } = seg {
+            *bytes = parts.next().expect("two public request segments");
+        }
+    }
+    assert!(parts.next().is_none(), "two public request segments");
+    out
+}
+
+/// The request with `header` (a whole line, `\r\n` included) added after the request line.
+fn add_header(template: &[u8], header: &[u8]) -> Vec<u8> {
+    let at = template.windows(2).position(|w| w == b"\r\n").unwrap() + 2;
+    [&template[..at], header, &template[at..]].concat()
+}
+
+fn body_of(template: &[u8]) -> &[u8] {
+    let at = template.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    &template[at..]
+}
+
+/// The request with its JSON body replaced and `Content-Length` restated to match.
+fn with_body(template: &[u8], body: &[u8]) -> Vec<u8> {
+    const KEY: &[u8] = b"Content-Length: ";
+    let at = template.windows(KEY.len()).position(|w| w == KEY).unwrap() + KEY.len();
+    [&template[..at], body.len().to_string().as_bytes(), b"\r\n\r\n", body].concat()
+}
+
+/// The request with `members` (each `,"key":value`) added to its JSON body.
+fn add_members(template: &[u8], members: &[u8]) -> Vec<u8> {
+    let body = body_of(template);
+    with_body(template, &[&body[..body.len() - 1], members, b"}"].concat())
+}
+
+fn base64(bytes: &[u8]) -> Vec<u8> {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (c.get(1).copied().unwrap_or(0) as u32) << 8 | c.get(2).copied().unwrap_or(0) as u32;
+        for k in 0..4usize {
+            out.push(if k <= c.len() { A[((n >> (18 - 6 * k)) & 63) as usize] } else { b'=' });
+        }
+    }
+    out
+}
+
+/// Whether some `n` consecutive bytes of `secret` occur in `hay`.
+fn shares_run(hay: &[u8], secret: &[u8], n: usize) -> bool {
+    secret.windows(n).any(|w| contains(hay, w))
+}
+
+/// A receipt whose signed Hop-3 request is not the synthesized one is refused by the signature;
+/// re-signed by the signer, by the stranger's byte comparison; and the prover refuses to build it.
+fn assert_not_synthesized(signer: &mut TranscriptSigner, witness: &CallTreeWitness, mut forged: Receipt) {
+    let action = scenario::expected_action(REFUND);
+    assert_eq!(verify(signer, &action, &forged).unwrap_err(), ReceiptError::BadSignature);
+    signer.sign_receipt(&mut forged).unwrap();
+    assert_eq!(verify(signer, &action, &forged).unwrap_err(), ReceiptError::NotAuthorized(vec!["synthesized"]));
+    let e = prove_calltree_receipt(
+        &desc(),
+        &pins(),
+        forged.call_id,
+        signer.public_key(),
+        forged.hops.clone(),
+        forged.signature.clone(),
+        witness,
+        ActionKind::Refund,
+        &mut XofRng::from_seed([9; 32]),
+    )
+    .unwrap_err();
+    assert_eq!(e, ReceiptError::NotAuthorized(vec!["synthesized"]));
 }
 
 /// Prove `w` against the descriptor and verify it against the honest public inputs `pi`.
@@ -188,71 +272,18 @@ fn json_verdict(bytes: &[u8], spans: &[Range<usize>], salts: &[WordSalt], run: &
     forged_verdict(&w, &pi)
 }
 
-fn exfil_verdict(run: &ExfilRun) -> Result<(), ZkVerifyError> {
-    let d = desc();
-    let w = run.witness(&d.exfil).unwrap();
-    let pi = exfil::public_inputs(&d.exfil, &run.outbound, &run.specs).unwrap();
-    forged_verdict(&w, &pi)
-}
-
-/// Mismatch witnesses where they exist; a leaking window gets `fill(row, secret_base, off, start, chunk_bytes)`.
-fn exfil_run_with(
-    outbound: &[u8],
-    secrets: &[&[u8]],
-    salts: &[WordSalt],
-    fill: impl Fn(&mut ExfilRun, usize, usize, usize, usize, &[u8]),
-) -> ExfilRun {
-    let lengths: Vec<usize> = secrets.iter().map(|s| s.len()).collect();
-    let chunks = exfil::chunk_layout(&lengths).unwrap();
-    let wins = exfil::windows(&chunks, outbound.len()).unwrap();
-    let harmless: Vec<u8> = outbound.iter().map(|_| b'~').collect();
-    let mut run = ExfilRun::honest(&harmless, secrets, salts).expect("no secret is all tildes");
-    run.outbound = outbound.to_vec();
-    run.out_m = vec![0; exfil::OUT_ROWS];
-    run.sec_m = vec![0; exfil::SEC_ROWS];
-    run.k_rng_m = vec![0; exfil::K_RNG_ROWS];
-    let sec_base: Vec<usize> = lengths
-        .iter()
-        .scan(0, |acc, &len| {
-            let b = *acc;
-            *acc += len;
-            Some(b)
-        })
-        .collect();
-    for (r, &(s, off, start, len)) in wins.iter().enumerate() {
-        let bytes = &secrets[s][off..off + len];
-        match (0..len).find(|&k| outbound[start + k] != bytes[k]) {
-            Some(k) => {
-                let (ov, sv) = (outbound[start + k] as u64, bytes[k] as u64);
-                (run.k[r], run.ov[r], run.sv[r]) = (k as u64, ov, sv);
-                run.inv[r] = (Fp::new(ov) - Fp::new(sv)).inverse();
-                run.out_m[start + k] += 1;
-                run.sec_m[sec_base[s] + off + k] += 1;
-                run.k_rng_m[k] += 1;
-            }
-            None => fill(&mut run, r, sec_base[s], off, start, bytes),
-        }
-    }
-    run
-}
-
 // ---------------------------------------------------------------------------------------------
 // Honest run.
 
 #[test]
 fn honest_three_hop_receipt_verifies_and_hides_secrets() {
-    let (receipt, action, signer, _witness, world) = scenario::honest_receipt(1, CALL, 1200).expect("honest run");
+    let (receipt, action, signer, _witness, world) = scenario::honest_receipt(1, CALL).expect("honest run");
     let bytes = receipt.to_bytes();
-    let v = verify_zkstripe_calltree_receipt(&pins(), &signer.public_key(), &scenario::expected_action(1200), &bytes)
+    let v = verify_zkstripe_calltree_receipt(&pins(), &signer.public_key(), &scenario::expected_action(REFUND), &bytes)
         .expect("verifies");
     assert_eq!(v.action, action);
     assert_eq!((v.charge_amount, v.manifest.cap, v.redacted_spans), (4200, 5000, 3));
-    eprintln!(
-        "receipt {} bytes, proofs {:?} (Hop 2 deterministic, 0 bytes), guarded bytes {}",
-        bytes.len(),
-        v.proof_bytes,
-        v.guarded_bytes
-    );
+    eprintln!("receipt {} bytes, Hop-1 proof {} bytes (Hops 2 and 3 deterministic, 0 bytes)", bytes.len(), v.proof_bytes);
     assert!(bytes.len() < dsig_zkstripe::receipt::MAX_RECEIPT_BYTES);
     for secret in [CREDENTIAL, b"sk_live_".as_slice(), EMAIL, PHONE, NOTE, b"999999".as_slice()] {
         assert!(!contains(&bytes, secret), "receipt leaks {:?}", String::from_utf8_lossy(secret));
@@ -260,8 +291,13 @@ fn honest_three_hop_receipt_verifies_and_hides_secrets() {
     world.api.join().unwrap();
     world.policy.join().unwrap();
     let got = world.refunds.join().unwrap();
+    // The endpoint received the signed template with the credential in its slot, and nothing else.
+    assert_eq!(got[0], replaced(&outbound_template(&receipt.hops[2]).unwrap(), SLOT, CREDENTIAL));
     assert!(contains(&got[0], &[b"Authorization: Bearer ".as_slice(), CREDENTIAL].concat()), "credential injected");
-    assert!(!contains(&got[0], b"{{cap}}"));
+    assert!(!contains(&got[0], SLOT));
+    for pii in [EMAIL, PHONE, NOTE] {
+        assert!(!contains(&got[0], pii), "outbound carries {:?}", String::from_utf8_lossy(pii));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -285,11 +321,13 @@ fn t01_quote_injection_is_read_inside_the_string() {
         let amount = fields.iter().find(|f| f.key == b"amount").unwrap();
         assert_eq!(amount.value, FieldValue::Uint(4200));
     }
-    // Pre-send refuses a refund of the injected amount; a receipt for 1200 does not verify for 999999.
-    let (r, mut signer, _) = honest(3);
-    let e = session(&mut signer, CALL2, body, refund_of(999999, b"")).unwrap_err();
-    assert!(matches!(refused(e), ReceiptError::NotAuthorized(m) if m.contains(&"within_cap") && m.contains(&"within_charge")));
+    // The synthesized refund is of the top-level amount; the receipt does not verify for the
+    // injected one, and a signed request restated to the injected amount is not the synthesis.
+    let (r, mut signer, witness) = honest(3);
+    assert_eq!(verify(&signer, &scenario::expected_action(REFUND), &r).unwrap().action.amount, 4200);
     assert_eq!(verify(&signer, &scenario::expected_action(999999), &r).unwrap_err(), ReceiptError::ActionMismatch);
+    let restated = rewrite_outbound(&r, |t| with_body(t, &replaced(body_of(t), b"4200", b"999999")));
+    assert_not_synthesized(&mut signer, &witness, restated);
 }
 
 #[test]
@@ -343,7 +381,7 @@ fn t02_swapped_sibling_frames_rejected_by_stack_and_mate_order() {
 #[test]
 fn t03_forged_signer_signature_rejected() {
     let (r, signer, _) = honest(4);
-    let action = scenario::expected_action(1200);
+    let action = scenario::expected_action(REFUND);
     let mut bad = r.clone();
     bad.signature.wots[5][0] ^= 1;
     assert_eq!(verify(&signer, &action, &bad).unwrap_err(), ReceiptError::BadSignature);
@@ -367,25 +405,25 @@ fn t03_forged_signer_signature_rejected() {
 #[test]
 fn t04_cross_call_mix_and_match_rejected() {
     let (a, mut signer, _) = honest(5);
-    let (b, _, _) = session(&mut signer, CALL2, scenario::dispute_body(NOTE), refund_of(1200, b"")).unwrap();
-    let action = scenario::expected_action(1200);
+    let (b, _, _) = session(&mut signer, CALL2, scenario::dispute_body(NOTE), ActionKind::Refund).unwrap();
+    let action = scenario::expected_action(REFUND);
     assert!(verify(&signer, &action, &b).is_ok());
     // A's Hop-1 transcript and proof in B: unsigned -> BadSignature; re-signed -> call-id header mismatch.
     let mut spliced = b.clone();
     spliced.hops[0] = a.hops[0].clone();
-    spliced.proofs[0] = a.proofs[0].clone();
+    spliced.proof = a.proof.clone();
     assert_eq!(verify(&signer, &action, &spliced).unwrap_err(), ReceiptError::BadSignature);
     signer.sign_receipt(&mut spliced).unwrap();
     assert_eq!(verify(&signer, &action, &spliced).unwrap_err(), ReceiptError::Shape { hop: HOP_JSON, what: "call id header" });
     // A's Hop-1 proof alone in B (no re-sign needed because signature covers transcript header only):
     // Fiat–Shamir transcript binds call_id and hop root.
     let mut moved = b.clone();
-    moved.proofs[0] = a.proofs[0].clone();
+    moved.proof = a.proof.clone();
     assert!(matches!(verify(&signer, &action, &moved).unwrap_err(), ReceiptError::Proof { hop: HOP_JSON, .. }));
     // A's Hop-1 with its call-id header rewritten to B's: public bytes no longer open to A's root.
     let mut rewritten = b.clone();
     rewritten.hops[0] = a.hops[0].clone();
-    rewritten.proofs[0] = a.proofs[0].clone();
+    rewritten.proof = a.proof.clone();
     if let Segment::Public { bytes, .. } = &mut rewritten.hops[0].segments[0] {
         let (ha, hb) = (dsig_zkstripe::calltree::hex(&CALL), dsig_zkstripe::calltree::hex(&CALL2));
         let at = bytes.windows(ha.len()).position(|w| w == ha).unwrap();
@@ -393,140 +431,137 @@ fn t04_cross_call_mix_and_match_rejected() {
     }
     signer.sign_receipt(&mut rewritten).unwrap();
     assert!(matches!(verify(&signer, &action, &rewritten).unwrap_err(), ReceiptError::Proof { hop: HOP_JSON, .. }));
-    // Proofs swapped between Hop 1 and Hop 3 are refused.
-    let mut swapped = b.clone();
-    swapped.proofs.swap(0, 1);
-    assert!(matches!(verify(&signer, &action, &swapped).unwrap_err(), ReceiptError::Proof { hop: HOP_JSON, .. }));
+    // A's Hop-3 request in B names A's call: it is not B's synthesized request.
+    let mut replayed = b.clone();
+    replayed.hops[2] = a.hops[2].clone();
+    signer.sign_receipt(&mut replayed).unwrap();
+    assert_eq!(verify(&signer, &action, &replayed).unwrap_err(), ReceiptError::NotAuthorized(vec!["synthesized"]));
 }
 
 // ---------------------------------------------------------------------------------------------
-// (5) Omitted outbound header span (`window_degree`).
+// (5) An extra outbound header, carrying a secret verbatim or encoded.
 
 #[test]
-fn t05_omitted_outbound_header_windows_rejected_by_window_degree() {
-    let template = |call: &[u8; 16]| {
-        let t = scenario::refund_template(call, &scenario::refund_body(1200, b"cus_9xQ", b""));
-        let at = t.windows(2).position(|w| w == b"\r\n").unwrap() + 2;
-        [&t[..at], b"X-Debug: ".as_slice(), EMAIL, b"\r\n", &t[at..]].concat()
-    };
-    let (_, mut signer, _) = honest(6);
-    let e = refused(session(&mut signer, CALL2, scenario::dispute_body(NOTE), template).unwrap_err());
-    assert!(matches!(e, ReceiptError::Hop3(Hop3Error::Exfiltration { .. })), "{e:?}");
-    let out = template(&CALL);
-    let secrets: [&[u8]; 4] = [CREDENTIAL, CREDENTIAL, EMAIL, PHONE];
-    let salts = zero_salts(secrets.len());
-    let omitted = exfil_run_with(&out, &secrets, &salts, |run, r, _, _, _, _| {
-        run.live[r] = 0;
-        run.win_m[r] = 0;
-    });
-    assert!(exfil_verdict(&omitted).is_err(), "omitted windows accepted");
-    let mut pinned = omitted.clone();
-    let lengths: Vec<usize> = pinned.specs.iter().map(|s| s.len).collect();
-    let enumerated = exfil::windows(&exfil::chunk_layout(&lengths).unwrap(), out.len()).unwrap().len();
-    for r in 0..enumerated {
-        if pinned.live[r] == 0 {
-            pinned.win_m[r] = 1;
-        }
+fn t05_extra_outbound_header_refused_verbatim_or_base64() {
+    let (r, mut signer, witness) = honest(6);
+    // Verbatim PII in a header.
+    let verbatim = rewrite_outbound(&r, |t| add_header(t, &[b"X-Debug: ".as_slice(), EMAIL, b"\r\n"].concat()));
+    assert_not_synthesized(&mut signer, &witness, verbatim);
+    // The base64 of a secret shares no 8-byte run with it, so a scan for verbatim 8-byte windows
+    // of the secrets finds nothing in these requests.
+    for secret in [CREDENTIAL, EMAIL] {
+        let header = [b"X-Trace: ".as_slice(), &base64(secret), b"\r\n"].concat();
+        let forged = rewrite_outbound(&r, |t| add_header(t, &header));
+        let request = outbound_template(&forged.hops[2]).unwrap();
+        assert!(contains(&request, &header) && !shares_run(&request, secret, 8));
+        assert_not_synthesized(&mut signer, &witness, forged);
     }
-    assert!(exfil_verdict(&pinned).is_err());
-    let clean = scenario::refund_template(&CALL, &scenario::refund_body(1200, b"cus_9xQ", b""));
-    assert!(exfil_verdict(&ExfilRun::honest(&clean, &secrets, &salts).unwrap()).is_ok());
 }
 
 // ---------------------------------------------------------------------------------------------
-// (6) Amount over the policy cap.
+// (6) A charge over the policy cap.
 
 #[test]
-fn t06_amount_over_cap_refused_and_rejected() {
-    let body = scenario::dispute_body(NOTE)
-        .windows(4)
-        .position(|w| w == b"4200")
-        .map(|at| {
-            let mut b = scenario::dispute_body(NOTE);
-            b[at..at + 4].copy_from_slice(b"9000");
-            b
-        })
-        .unwrap();
+fn t06_refund_is_capped_and_a_restated_amount_is_refused() {
+    let body = replaced(&scenario::dispute_body(NOTE), b"4200", b"9000");
     let mut signer = TranscriptSigner::new([7; 32]);
-    let e = refused(session(&mut signer, CALL, body.clone(), refund_of(6000, b"")).unwrap_err());
-    assert_eq!(e, ReceiptError::NotAuthorized(vec!["within_cap"]));
-    // Take a receipt for 1200 on this record, rewrite the outbound amount to 6000, re-prove Hop 3
-    // honestly under the real openings/salts, and re-sign: Datalog rejects `within_cap`.
-    let (mut r, _, witness) = session(&mut signer, CALL2, body, refund_of(1200, b"")).unwrap();
-    for s in r.hops[2].segments.iter_mut() {
-        if let Segment::Public { role: Role::Request, bytes, .. } = s
-            && let Some(at) = bytes.windows(4).position(|w| w == b"1200")
-        {
-            bytes[at..at + 4].copy_from_slice(b"6000");
-        }
+    // The synthesized refund of a 9000 charge under a 5000 cap is 5000.
+    let (r, action, _) = session(&mut signer, CALL2, body, ActionKind::Refund).unwrap();
+    assert_eq!(action, scenario::expected_action(5000));
+    let v = verify(&signer, &action, &r).unwrap();
+    assert_eq!((v.charge_amount, v.manifest.cap, v.action.amount), (9000, 5000, 5000));
+    assert!(contains(body_of(&outbound_template(&r.hops[2]).unwrap()), b"\"amount\":5000,"));
+    // The signed request restated to 6000 (or to the whole charge) and re-signed: it is not the
+    // synthesized request, and no caller's expected action makes it one.
+    for over in [b"6000", b"9000"] {
+        let mut restated = rewrite_outbound(&r, |t| with_body(t, &replaced(body_of(t), b"5000", over)));
+        signer.sign_receipt(&mut restated).unwrap();
+        assert_eq!(verify(&signer, &action, &restated).unwrap_err(), ReceiptError::NotAuthorized(vec!["synthesized"]));
+        let claimed: u64 = core::str::from_utf8(over).unwrap().parse().unwrap();
+        assert_eq!(verify(&signer, &scenario::expected_action(claimed), &restated).unwrap_err(), ReceiptError::ActionMismatch);
     }
-    let d = desc();
+    // A private span whose stated length would expand past the receipt limit is refused.
     let mut oversized = r.hops.clone();
     for seg in &mut oversized[0].segments {
         if let Segment::Private { len, .. } = seg {
             *len = usize::MAX;
         }
     }
-    assert!(matches!(Statement::of(&oversized, &r.call_id, &DeltaRows::of(&d.json)), Err(ReceiptError::Shape { .. })));
-    let st = Statement::of(&r.hops, &r.call_id, &DeltaRows::of(&d.json)).unwrap();
-    let mut secrets: Vec<&[u8]> = vec![&witness.cred1.bytes, &witness.cred3.bytes];
-    let mut salts: Vec<WordSalt> = vec![witness.cred1.salt, witness.cred3.salt];
-    for op in &witness.redacted {
-        secrets.push(&op.bytes);
-        salts.push(op.salt);
-    }
-    let run = ExfilRun::honest(&st.template, &secrets, &salts).unwrap();
-    let mut t = proof_transcript(&r.call_id, &r.signer_pk, HOP_ACTION, &statement_root(&r.hops, HOP_ACTION));
-    r.proofs[1] = prove_exfil(&d.exfil, &run, &mut t, signer.rng()).unwrap();
-    signer.sign_receipt(&mut r).unwrap();
-    let action = PublicAction { amount: 6000, ..scenario::expected_action(6000) };
-    assert_eq!(verify(&signer, &action, &r).unwrap_err(), ReceiptError::NotAuthorized(vec!["within_cap"]));
+    assert!(matches!(Statement::of(&oversized[0], &oversized[1], &r.call_id), Err(ReceiptError::Shape { .. })));
 }
 
 // ---------------------------------------------------------------------------------------------
-// (7) Credential or PII bytes exfiltrated into the outbound body.
+// (7) Extra JSON members: a hex-encoded secret, and a secret split into 7-byte pieces. Any other
+//     byte of the request changed.
 
 #[test]
-fn t07_secret_and_pii_exfiltration_refused_and_unprovable() {
-    let (_, mut signer, _) = honest(8);
-    for extra in [br#","contact":"jane.doe@example.com""#.as_slice(), br#","k":"NzQ8vKt3pW7yR2mX9cB4""#] {
-        let tpl = move |call: &[u8; 16]| scenario::refund_template(call, &scenario::refund_body(1200, b"cus_9xQ", extra));
-        let e = refused(session(&mut signer, CALL2, scenario::dispute_body(NOTE), tpl).unwrap_err());
-        assert!(matches!(e, ReceiptError::Hop3(Hop3Error::Exfiltration { .. })), "{e:?}");
+fn t07_extra_json_members_refused_hex_encoded_or_split() {
+    let (r, mut signer, witness) = honest(8);
+    // Verbatim PII in an extra member.
+    let verbatim = rewrite_outbound(&r, |t| add_members(t, br#","contact":"jane.doe@example.com""#));
+    assert_not_synthesized(&mut signer, &witness, verbatim);
+    // A hex-encoded secret in an extra member: no byte run of the secret occurs in the request.
+    for secret in [CREDENTIAL, EMAIL] {
+        let member = [br#","reason":""#.as_slice(), &dsig_zkstripe::calltree::hex(secret), b"\""].concat();
+        let forged = rewrite_outbound(&r, |t| add_members(t, &member));
+        let request = outbound_template(&forged.hops[2]).unwrap();
+        assert!(contains(&request, &member) && !shares_run(&request, secret, 8));
+        assert_not_synthesized(&mut signer, &witness, forged);
     }
-    // Fewer than 15 consecutive credential bytes (here 7) are below the guarantee and pass.
-    let short = |call: &[u8; 16]| scenario::refund_template(call, &scenario::refund_body(1200, b"cus_9xQ", br#","k":"NzQ8vKt""#));
-    assert!(session(&mut signer, CALL2, scenario::dispute_body(NOTE), short).is_ok());
+    // The whole credential, verbatim, in 7-byte pieces: no 8 consecutive secret bytes occur.
+    let mut members = Vec::new();
+    for (i, piece) in CREDENTIAL.chunks(7).enumerate() {
+        members.extend_from_slice(format!(",\"k{i}\":\"").as_bytes());
+        members.extend_from_slice(piece);
+        members.push(b'"');
+    }
+    let split = rewrite_outbound(&r, |t| add_members(t, &members));
+    let request = outbound_template(&split.hops[2]).unwrap();
+    assert!(CREDENTIAL.chunks(7).all(|piece| contains(&request, piece)) && !shares_run(&request, CREDENTIAL, 8));
+    assert_not_synthesized(&mut signer, &witness, split);
+}
 
-    let out = scenario::refund_template(&CALL, &scenario::refund_body(1200, b"cus_9xQ", br#","contact":"jane.doe@example.com""#));
-    let secrets: [&[u8]; 3] = [CREDENTIAL, CREDENTIAL, EMAIL];
-    let salts = zero_salts(secrets.len());
-    // (a) lie about outbound byte: `out_byte` has no such row.
-    let lie_out = exfil_run_with(&out, &secrets, &salts, |run, r, base, off, start, bytes| {
-        let (ov, sv) = (bytes[0] as u64 ^ 1, bytes[0] as u64);
-        (run.k[r], run.ov[r], run.sv[r], run.inv[r]) = (0, ov, sv, (Fp::new(ov) - Fp::new(sv)).inverse());
-        run.out_m[start] += 1;
-        run.sec_m[base + off] += 1;
-        run.k_rng_m[0] += 1;
-    });
-    assert!(exfil_verdict(&lie_out).is_err());
-    // (b) lie about secret byte: `secret_byte` has no such row.
-    let lie_sec = exfil_run_with(&out, &secrets, &salts, |run, r, base, off, start, bytes| {
-        let (ov, sv) = (bytes[0] as u64, bytes[0] as u64 ^ 1);
-        (run.k[r], run.ov[r], run.sv[r], run.inv[r]) = (0, ov, sv, (Fp::new(ov) - Fp::new(sv)).inverse());
-        run.out_m[start] += 1;
-        run.sec_m[base + off] += 1;
-        run.k_rng_m[0] += 1;
-    });
-    assert!(exfil_verdict(&lie_sec).is_err());
-    // (c) tell the truth (equal bytes) with any inverse: `window_differs` has no solution.
-    let equal = exfil_run_with(&out, &secrets, &salts, |run, r, base, off, start, bytes| {
-        (run.k[r], run.ov[r], run.sv[r], run.inv[r]) = (0, bytes[0] as u64, bytes[0] as u64, Fp::ONE);
-        run.out_m[start] += 1;
-        run.sec_m[base + off] += 1;
-        run.k_rng_m[0] += 1;
-    });
-    assert!(exfil_verdict(&equal).is_err());
+#[test]
+fn t07_any_changed_outbound_byte_is_refused() {
+    let (r, _, _) = honest(15);
+    let (d, p, action) = (desc(), pins(), scenario::expected_action(REFUND));
+    assert!(verify_statement(&d, &p, &r, &action).is_ok());
+    let template = outbound_template(&r.hops[2]).unwrap();
+    let slot = template.windows(SLOT.len()).position(|w| w == SLOT).unwrap();
+    // One bit flipped at sampled positions outside the slot, the last byte included.
+    let positions = (0..template.len()).step_by(11).chain([template.len() - 1]).filter(|i| !(slot..slot + SLOT.len()).contains(i));
+    for i in positions {
+        let forged = rewrite_outbound(&r, |t| {
+            let mut t = t.to_vec();
+            t[i] ^= 1;
+            t
+        });
+        let e = verify_statement(&d, &p, &forged, &action).unwrap_err();
+        assert!(
+            matches!(e, ReceiptError::NotAuthorized(ref m) if m.as_slice() == ["synthesized"])
+                || matches!(e, ReceiptError::Shape { hop: HOP_ACTION, .. }),
+            "byte {i}: {e:?}"
+        );
+    }
+    // Bytes appended, a header renamed in case, two headers swapped, a space added to the body.
+    let edits: [&dyn Fn(&[u8]) -> Vec<u8>; 4] = [
+        &|t| [t, b"\n".as_slice()].concat(),
+        &|t| replaced(t, b"Host: ", b"host: "),
+        &|t| {
+            let host = b"Host: refunds.payments.local\r\n";
+            let rest = replaced(t, host, b"");
+            let at = rest.windows(15).position(|w| w == b"Authorization: ").unwrap();
+            [&rest[..at], host, &rest[at..]].concat()
+        },
+        &|t| with_body(t, &replaced(body_of(t), b"\"amount\":", b"\"amount\": ")),
+    ];
+    for edit in edits {
+        let forged = rewrite_outbound(&r, edit);
+        assert_eq!(
+            verify_statement(&d, &p, &forged, &action).unwrap_err(),
+            ReceiptError::NotAuthorized(vec!["synthesized"])
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -534,29 +569,29 @@ fn t07_secret_and_pii_exfiltration_refused_and_unprovable() {
 
 #[test]
 fn t08_mutated_descriptor_or_pin_rejected() {
-    use dsig_zkstripe::descriptors::{EXFIL_CBOR, JSON_CBOR, POLICY_CBOR};
+    use dsig_zkstripe::descriptors::{JSON_CBOR, POLICY_CBOR};
     let p = pins();
-    for (i, src) in [JSON_CBOR, POLICY_CBOR, EXFIL_CBOR].iter().enumerate() {
+    for (i, src) in [JSON_CBOR, POLICY_CBOR].iter().enumerate() {
         let mut bytes = src.to_vec();
         let mid = bytes.len() / 2;
         bytes[mid] ^= 1;
-        let mut set = [JSON_CBOR.to_vec(), POLICY_CBOR.to_vec(), EXFIL_CBOR.to_vec()];
+        let mut set = [JSON_CBOR.to_vec(), POLICY_CBOR.to_vec()];
         set[i] = bytes;
-        assert!(CallTreeDescriptors::load_bytes(&set[0], &set[1], &set[2], &p).is_err(), "mutated descriptor {i} loaded");
+        assert!(CallTreeDescriptors::load_bytes(&set[0], &set[1], &p).is_err(), "mutated descriptor {i} loaded");
     }
     let (r, signer, _) = honest(9);
-    let action = scenario::expected_action(1200);
+    let action = scenario::expected_action(REFUND);
     let mut bad = r.clone();
-    bad.pins[2][0] ^= 1;
-    assert_eq!(verify(&signer, &action, &bad).unwrap_err(), ReceiptError::PinMismatch { hop: 2 });
-    let other = TrustedPins { exfil: [0x55; 32], ..p };
+    bad.pins[1][0] ^= 1;
+    assert_eq!(verify(&signer, &action, &bad).unwrap_err(), ReceiptError::PinMismatch { hop: 1 });
+    let other = TrustedPins { policy: [0x55; 32], ..p };
     assert_eq!(
         verify_zkstripe_calltree_receipt(&other, &signer.public_key(), &action, &r.to_bytes()).unwrap_err(),
-        ReceiptError::PinMismatch { hop: 2 }
+        ReceiptError::PinMismatch { hop: 1 }
     );
-    let swapped = TrustedPins { exfil: p.json, ..p };
+    let swapped = TrustedPins { policy: p.json, ..p };
     let mut r2 = r.clone();
-    r2.pins[2] = p.json;
+    r2.pins[1] = p.json;
     assert_eq!(verify_zkstripe_calltree_receipt(&swapped, &signer.public_key(), &action, &r2.to_bytes()).unwrap_err(), ReceiptError::Descriptor);
 }
 
@@ -589,7 +624,7 @@ fn t09_non_canonical_and_invalid_manifest_rejected_deterministically() {
     r.policy_manifest = trusting.policy_manifest;
     signer.sign_receipt(&mut r).unwrap();
     assert_eq!(
-        verify_zkstripe_calltree_receipt(&trusting, &signer.public_key(), &scenario::expected_action(1200), &r.to_bytes()).unwrap_err(),
+        verify_zkstripe_calltree_receipt(&trusting, &signer.public_key(), &scenario::expected_action(REFUND), &r.to_bytes()).unwrap_err(),
         ReceiptError::Hop2(Hop2Error::NonCanonical)
     );
     // A canonical dCBOR manifest with cap >= 2^24 is rejected deterministically by `zkPolicyAut`.
@@ -604,7 +639,7 @@ fn t09_non_canonical_and_invalid_manifest_rejected_deterministically() {
     r_huge.policy_manifest = trusting_huge.policy_manifest;
     signer.sign_receipt(&mut r_huge).unwrap();
     assert!(matches!(
-        verify_zkstripe_calltree_receipt(&trusting_huge, &signer.public_key(), &scenario::expected_action(1200), &r_huge.to_bytes()).unwrap_err(),
+        verify_zkstripe_calltree_receipt(&trusting_huge, &signer.public_key(), &scenario::expected_action(REFUND), &r_huge.to_bytes()).unwrap_err(),
         ReceiptError::Hop2(Hop2Error::Rejected { .. })
     ));
     // Hop 2 carries no private segment.
@@ -614,7 +649,7 @@ fn t09_non_canonical_and_invalid_manifest_rejected_deterministically() {
     r_priv.policy_manifest = pins().policy_manifest;
     signer.sign_receipt(&mut r_priv).unwrap();
     assert_eq!(
-        verify(&signer, &scenario::expected_action(1200), &r_priv).unwrap_err(),
+        verify(&signer, &scenario::expected_action(REFUND), &r_priv).unwrap_err(),
         ReceiptError::Shape { hop: HOP_POLICY, what: "private segment" }
     );
 }
@@ -645,107 +680,8 @@ fn t10_truncated_response_refused_and_rejected() {
         bytes.truncate(bytes.len() - 2);
     }
     signer.sign_receipt(&mut r).unwrap();
-    let e = verify(&signer, &scenario::expected_action(1200), &r).unwrap_err();
+    let e = verify(&signer, &scenario::expected_action(REFUND), &r).unwrap_err();
     assert!(matches!(e, ReceiptError::Proof { hop: HOP_JSON, .. } | ReceiptError::Hop1(Hop1Error::Unterminated { .. })), "{e:?}");
-}
-
-// ---------------------------------------------------------------------------------------------
-// (11) In-circuit Poseidon2 binding negative control: substituted secret bytes in Hop 3 under a
-//      GENUINE XMSS transcript signature!
-
-#[test]
-fn t11_substituted_secret_in_exfil_rejected_under_valid_signature() {
-    let d = desc();
-    let delta = DeltaRows::of(&d.json);
-    let p = pins();
-    // Start with a valid honest receipt & its openings.
-    let (base, mut signer, witness) = honest(21);
-    let action = scenario::expected_action(1200);
-
-    // Construct a broker-signed transcript whose Hop-3 outbound request ACTUALLY LEAKS `EMAIL`!
-    let leaking_tpl = scenario::refund_template(
-        &CALL,
-        &scenario::refund_body(1200, b"cus_9xQ", br#","contact":"jane.doe@example.com""#),
-    );
-    let slot = leaking_tpl.windows(7).position(|w| w == b"{{cap}}").unwrap();
-    let pre = leaking_tpl[..slot].to_vec();
-    let suf = leaking_tpl[slot + 7..].to_vec();
-    let mut leaked = base.clone();
-    // Keep Hop 1's real signed redacted commitments (including real EMAIL commitment), replace
-    // Hop 3 request with the leaking outbound template + real credential commitment, and sign it
-    // with the genuine XMSS signer key (simulating an honest broker signing a transcript that
-    // actually leaked EMAIL).
-    leaked.hops[2] = HopTranscript {
-        segments: vec![
-            signer.public_segment(Role::Request, pre),
-            Segment::Private {
-                role: Role::Request,
-                len: witness.cred3.bytes.len(),
-                commitment: segment_commit(&witness.cred3.bytes, &witness.cred3.salt),
-            },
-            signer.public_segment(Role::Request, suf),
-        ],
-    };
-    signer.sign_receipt(&mut leaked).unwrap();
-
-    // Sanity: genuine XMSS signature is valid, and honest ExfilRun refuses because EMAIL leaks!
-    assert!(dsig_agg::xmss::verify(&signer.public_key(), &leaked.header_message(), &leaked.signature));
-    let st = Statement::of(&leaked.hops, &leaked.call_id, &delta).unwrap();
-    let real_secrets: Vec<&[u8]> = vec![
-        &witness.cred1.bytes,
-        &witness.cred3.bytes,
-        &witness.redacted[0].bytes,
-        &witness.redacted[1].bytes,
-        &witness.redacted[2].bytes,
-    ];
-    let real_salts: Vec<WordSalt> = vec![
-        witness.cred1.salt,
-        witness.cred3.salt,
-        witness.redacted[0].salt,
-        witness.redacted[1].salt,
-        witness.redacted[2].salt,
-    ];
-    assert!(matches!(
-        ExfilRun::honest(&st.template, &real_secrets, &real_salts),
-        Err(Hop3Error::Exfiltration { .. })
-    ));
-
-    // Identify which redacted index holds EMAIL and substitute benign `'x'` bytes of the EXACT SAME LENGTH.
-    let email_idx = witness.redacted.iter().position(|op| op.bytes == EMAIL).expect("email redacted");
-    let fake_email = vec![b'x'; EMAIL.len()];
-    let mut forged_secrets = real_secrets.clone();
-    forged_secrets[2 + email_idx] = &fake_email;
-
-    // Attack (a): prover generates an honest ExfilRun for the substituted fake email (passes
-    // ExfilRun::honest!), proves zkstripe_exfil under the real Fiat–Shamir transcript, and puts it
-    // into the genuinely XMSS-signed receipt.
-    let mut forged_run = ExfilRun::honest(&st.template, &forged_secrets, &real_salts).expect("fake secret does not leak");
-    let mut t = proof_transcript(&leaked.call_id, &leaked.signer_pk, HOP_ACTION, &statement_root(&leaked.hops, HOP_ACTION));
-    let mut rng = XofRng::from_seed([0x11; 32]);
-    let mut receipt_a = leaked.clone();
-    receipt_a.proofs[1] = prove_exfil(&d.exfil, &forged_run, &mut t, &mut rng).unwrap();
-    assert!(
-        matches!(
-            verify_zkstripe_calltree_receipt(&p, &signer.public_key(), &action, &receipt_a.to_bytes()),
-            Err(ReceiptError::Proof { hop: HOP_ACTION, .. })
-        ),
-        "substituted secret accepted in Hop 3 (attack a)"
-    );
-
-    // Attack (b): prover overwrites `forged_run.specs` with the REAL signed commitments (so the
-    // witness's public `perm.h0..3` match the verifier's public inputs!) while keeping `fake_email`
-    // in `sec.sb`, proves zkstripe_exfil, and submits it under the genuine XMSS signature.
-    forged_run.specs = st.secrets.clone();
-    let mut t = proof_transcript(&leaked.call_id, &leaked.signer_pk, HOP_ACTION, &statement_root(&leaked.hops, HOP_ACTION));
-    let mut receipt_b = leaked.clone();
-    receipt_b.proofs[1] = prove_exfil(&d.exfil, &forged_run, &mut t, &mut rng).unwrap();
-    assert!(
-        matches!(
-            verify_zkstripe_calltree_receipt(&p, &signer.public_key(), &action, &receipt_b.to_bytes()),
-            Err(ReceiptError::Proof { hop: HOP_ACTION, .. })
-        ),
-        "substituted secret accepted in Hop 3 (attack b)"
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -758,7 +694,7 @@ fn t12_substituted_redacted_span_in_json_rejected_under_valid_signature() {
     let delta = DeltaRows::of(&d.json);
     let p = pins();
     let (base, mut signer, witness) = honest(22);
-    let action = scenario::expected_action(1200);
+    let action = scenario::expected_action(REFUND);
 
     // Build a malicious unescaped quote-injection payload of the EXACT same length as NOTE.
     let unescaped_injection = br#"x","amount":999999,"y":"zzzzzzz"#;
@@ -769,7 +705,7 @@ fn t12_substituted_redacted_span_in_json_rejected_under_valid_signature() {
     let real_bad_commit = segment_commit(unescaped_injection, &note_salt);
 
     // Broker signs the Hop-1 transcript committing to the REAL unescaped-quote bytes in the note
-    // span (and Hop 3 still holds a clean non-leaking refund).
+    // span (Hop 3 is untouched).
     let mut doctored = base.clone();
     let mut red_seen = 0usize;
     for seg in doctored.hops[0].segments.iter_mut() {
@@ -783,7 +719,7 @@ fn t12_substituted_redacted_span_in_json_rejected_under_valid_signature() {
     signer.sign_receipt(&mut doctored).unwrap();
     assert!(dsig_agg::xmss::verify(&signer.public_key(), &doctored.header_message(), &doctored.signature));
 
-    let st = Statement::of(&doctored.hops, &doctored.call_id, &delta).unwrap();
+    let st = Statement::of(&doctored.hops[0], &doctored.hops[1], &doctored.call_id).unwrap();
     let spans: Vec<Range<usize>> = st.redacted.iter().map(|s| s.start..s.start + s.len).collect();
     let red_salts: Vec<WordSalt> = witness.redacted.iter().map(|o| o.salt).collect();
 
@@ -798,9 +734,9 @@ fn t12_substituted_redacted_span_in_json_rejected_under_valid_signature() {
     let mut rng = XofRng::from_seed([0x22; 32]);
 
     // Attack (a): prove with benign body's own commitments against the signed real commitment.
-    let mut t = proof_transcript(&doctored.call_id, &doctored.signer_pk, HOP_JSON, &statement_root(&doctored.hops, HOP_JSON));
+    let mut t = hop1_transcript(&doctored.call_id, &doctored.signer_pk, &doctored.hops[0]);
     let mut receipt_a = doctored.clone();
-    receipt_a.proofs[0] = prove_json(&d.json, &forged_run, &mut t, &mut rng).unwrap();
+    receipt_a.proof = prove_json(&d.json, &forged_run, &mut t, &mut rng).unwrap();
     assert!(
         matches!(
             verify_zkstripe_calltree_receipt(&p, &signer.public_key(), &action, &receipt_a.to_bytes()),
@@ -812,9 +748,9 @@ fn t12_substituted_redacted_span_in_json_rejected_under_valid_signature() {
     // Attack (b): overwrite `forged_run.commit_pub` with the REAL signed commitment of the
     // unescaped-quote payload while keeping the benign `'a'` bytes in `tok.byte`.
     forged_run.commit_pub = CommitPublicCols::build(json::TOK_ROWS, &st.redacted).unwrap();
-    let mut t = proof_transcript(&doctored.call_id, &doctored.signer_pk, HOP_JSON, &statement_root(&doctored.hops, HOP_JSON));
+    let mut t = hop1_transcript(&doctored.call_id, &doctored.signer_pk, &doctored.hops[0]);
     let mut receipt_b = doctored.clone();
-    receipt_b.proofs[0] = prove_json(&d.json, &forged_run, &mut t, &mut rng).unwrap();
+    receipt_b.proof = prove_json(&d.json, &forged_run, &mut t, &mut rng).unwrap();
     assert!(
         matches!(
             verify_zkstripe_calltree_receipt(&p, &signer.public_key(), &action, &receipt_b.to_bytes()),
@@ -825,12 +761,12 @@ fn t12_substituted_redacted_span_in_json_rejected_under_valid_signature() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// (13) Mutated or swapped private commitments & non-canonical field limb rejection.
+// (13) Mutated private commitments & non-canonical field limb rejection.
 
 #[test]
-fn t13_swapped_or_mutated_private_commitments_rejected() {
+fn t13_mutated_private_commitments_rejected() {
     let (r, mut signer, _) = honest(23);
-    let action = scenario::expected_action(1200);
+    let action = scenario::expected_action(REFUND);
 
     // (a) Flip 1 limb of a Hop-1 redacted commitment: unsigned -> BadSignature; re-signed -> Proof(HOP_JSON).
     let mut bad1 = r.clone();
@@ -844,18 +780,7 @@ fn t13_swapped_or_mutated_private_commitments_rejected() {
     signer.sign_receipt(&mut bad1).unwrap();
     assert!(matches!(verify(&signer, &action, &bad1).unwrap_err(), ReceiptError::Proof { hop: HOP_JSON, .. }));
 
-    // (b) Flip 1 limb of Hop-3's credential commitment, re-signed -> Proof(HOP_ACTION).
-    let mut bad3 = r.clone();
-    for seg in bad3.hops[2].segments.iter_mut() {
-        if let Segment::Private { role: Role::Request, commitment, .. } = seg {
-            commitment[3] = commitment[3] + Fp::ONE;
-            break;
-        }
-    }
-    signer.sign_receipt(&mut bad3).unwrap();
-    assert!(matches!(verify(&signer, &action, &bad3).unwrap_err(), ReceiptError::Proof { hop: HOP_ACTION, .. }));
-
-    // (c) Non-canonical `Fp` limb (`>= FP_MODULUS`) inside a private segment fails strict decode.
+    // (b) Non-canonical `Fp` limb (`>= FP_MODULUS`) inside a private segment fails strict decode.
     let mut cbor = dcbor::decode(&r.to_bytes()).unwrap();
     if let Cbor::Array(ref mut top) = cbor
         && let Cbor::Array(ref mut hops) = top[5]
@@ -874,6 +799,57 @@ fn t13_swapped_or_mutated_private_commitments_rejected() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// (14) The action kind selects the template and is bound by the policy manifest.
+
+#[test]
+fn t14_action_kind_is_bound_by_template_and_policy() {
+    let mut signer = TranscriptSigner::new([24; 32]);
+    let (r, action, _) = session(&mut signer, CALL, scenario::dispute_body(NOTE), ActionKind::Webhook).unwrap();
+    let webhook = PublicAction { kind: ActionKind::Webhook, ..scenario::expected_action(REFUND) };
+    assert_eq!(action, webhook);
+    assert!(outbound_template(&r.hops[2]).unwrap().starts_with(b"POST /v1/webhooks HTTP/1.1\r\n"));
+    assert!(verify(&signer, &webhook, &r).is_ok());
+    // The same receipt is not a refund.
+    assert_eq!(
+        verify(&signer, &scenario::expected_action(REFUND), &r).unwrap_err(),
+        ReceiptError::NotAuthorized(vec!["synthesized"])
+    );
+    // Under a manifest that allows refunds only, a webhook is refused before anything is sent.
+    let manifest = policy::encode_manifest(5000, &[ActionKind::Refund]);
+    let p = TrustedPins { policy_manifest: policy::manifest_digest(&manifest), ..pins() };
+    let d = CallTreeDescriptors::load(&p).unwrap();
+    let api = scenario::spawn_api(scenario::dispute_body(NOTE), 0).unwrap();
+    let pol = scenario::spawn_policy(manifest).unwrap();
+    let rf = scenario::spawn_refunds(1).unwrap();
+    let fetched = scenario::record_fetch(&mut signer, &d, &p, api.addr, pol.addr, CALL2).unwrap();
+    let e = scenario::execute_and_prove(&mut signer, &d, &p, fetched, rf.addr, ActionKind::Webhook, &mut XofRng::from_seed([1; 32]))
+        .unwrap_err();
+    assert!(matches!(refused(e), ReceiptError::NotAuthorized(_)));
+    assert!(rf.received.lock().unwrap().is_empty(), "a refused action reached the wire");
+}
+
+// ---------------------------------------------------------------------------------------------
+// (15) A record field outside the template charset has no outbound request.
+
+#[test]
+fn t15_record_fields_outside_the_charset_have_no_request() {
+    let mut signer = TranscriptSigner::new([25; 32]);
+    let base = scenario::dispute_body(NOTE);
+    for (old, new, field) in [
+        (b"cus_9xQ".as_slice(), b"cus-9xQ".as_slice(), "customer"),
+        (b"cus_9xQ".as_slice(), br#"cu\"9xQ"#.as_slice(), "customer"),
+        (b"ch_3Qx".as_slice(), b"ch.3Qx".as_slice(), "charge"),
+    ] {
+        let e = session(&mut signer, CALL, replaced(&base, old, new), ActionKind::Refund).unwrap_err();
+        assert_eq!(refused(e), ReceiptError::Hop3(SynthError::FieldRejected(field)));
+    }
+    // A record whose dispute is closed is refused by the authorization program.
+    let closed = replaced(&base, b"needs_response", b"won");
+    let e = session(&mut signer, CALL, closed, ActionKind::Refund).unwrap_err();
+    assert_eq!(refused(e), ReceiptError::NotAuthorized(vec!["dispute_open"]));
+}
+
+// ---------------------------------------------------------------------------------------------
 // Receipt codec.
 
 #[test]
@@ -881,7 +857,7 @@ fn receipt_codec_is_strict() {
     let (r, signer, _) = honest(14);
     let bytes = r.to_bytes();
     assert_eq!(Receipt::from_bytes(&bytes).as_ref(), Some(&r));
-    let action = scenario::expected_action(1200);
+    let action = scenario::expected_action(REFUND);
     assert_eq!(
         verify_zkstripe_calltree_receipt(&pins(), &signer.public_key(), &action, &bytes[..bytes.len() - 1]).unwrap_err(),
         ReceiptError::Malformed
@@ -892,22 +868,36 @@ fn receipt_codec_is_strict() {
         verify_zkstripe_calltree_receipt(&pins(), &signer.public_key(), &action, &trailing).unwrap_err(),
         ReceiptError::Malformed
     );
-    // Exactly 2 HVZK proofs (Hop 1 JSON and Hop 3 Exfil; Hop 2 is deterministic).
-    assert_eq!(r.proofs.len(), 2);
-    for p in &r.proofs {
-        let z = dsig_piop::ZkPiopProof::from_bytes(p).expect("proof decodes");
-        assert_eq!(&z.to_bytes(), p);
-        assert!(dsig_piop::ZkPiopProof::from_bytes(&p[..p.len() - 1]).is_err());
-        assert!(dsig_piop::ZkPiopProof::from_bytes(&[p.as_slice(), &[0]].concat()).is_err());
+    // One HVZK proof (Hop 1 JSON), itself strictly encoded.
+    let z = dsig_piop::ZkPiopProof::from_bytes(&r.proof).expect("proof decodes");
+    assert_eq!(z.to_bytes(), r.proof);
+    assert!(dsig_piop::ZkPiopProof::from_bytes(&r.proof[..r.proof.len() - 1]).is_err());
+    assert!(dsig_piop::ZkPiopProof::from_bytes(&[r.proof.as_slice(), &[0]].concat()).is_err());
+    // A corrupted proof is refused without needing re-signing.
+    let mut bad = r.clone();
+    let mid = bad.proof.len() / 2;
+    bad.proof[mid] ^= 1;
+    assert!(matches!(verify(&signer, &action, &bad).unwrap_err(), ReceiptError::Proof { hop: HOP_JSON, .. }));
+    // The previous version number, and the previous version's shape (a proof array) under the
+    // current number, are both refused.
+    let reencode = |edit: &dyn Fn(&mut Vec<Cbor>)| {
+        let Some(Cbor::Array(mut top)) = dcbor::decode(&bytes) else { panic!("receipt is an array") };
+        edit(&mut top);
+        let mut raw = Vec::new();
+        dcbor::encode(&Cbor::Array(top), &mut raw);
+        raw
+    };
+    assert_eq!(Receipt::from_bytes(&reencode(&|_| {})).as_ref(), Some(&r));
+    let old_version = reencode(&|top| {
+        assert_eq!(top[0], Cbor::Uint(RECEIPT_VERSION));
+        top[0] = Cbor::Uint(RECEIPT_VERSION - 1);
+    });
+    let old_shape = reencode(&|top| top[6] = Cbor::Array(vec![top[6].clone(), top[6].clone()]));
+    for raw in [old_version, old_shape] {
+        assert_eq!(Receipt::from_bytes(&raw), None);
+        assert_eq!(
+            verify_zkstripe_calltree_receipt(&pins(), &signer.public_key(), &action, &raw).unwrap_err(),
+            ReceiptError::Malformed
+        );
     }
-    // Corrupted Hop-1 and Hop-3 proofs are refused by their respective hops without needing re-signing.
-    let mut bad0 = r.clone();
-    let mid0 = bad0.proofs[0].len() / 2;
-    bad0.proofs[0][mid0] ^= 1;
-    assert!(matches!(verify(&signer, &action, &bad0).unwrap_err(), ReceiptError::Proof { hop: HOP_JSON, .. }));
-
-    let mut bad1 = r.clone();
-    let mid1 = bad1.proofs[1].len() / 2;
-    bad1.proofs[1][mid1] ^= 1;
-    assert!(matches!(verify(&signer, &action, &bad1).unwrap_err(), ReceiptError::Proof { hop: HOP_ACTION, .. }));
 }

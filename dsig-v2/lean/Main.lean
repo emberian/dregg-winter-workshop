@@ -28,6 +28,8 @@ import Dsig.Emit.P256.Link
 import Dsig.Category.BlindedPortSlabEmit
 import Dsig.Coalgebra.SymbolicBisimSlabEmit
 import Dsig.Spine.SheetpanReceiptSlabEmit
+import Dsig.Spine.SheetpanObligationDemo
+import Dsig.Compiler.SlabCircuitKat
 
 open Dsig.Ir
 open Dsig.Emit
@@ -167,7 +169,10 @@ private def allArtifacts (root : System.FilePath) :
        (root / "crates" / "dsig-certs" / "tests" / "descriptors",
          Dsig.Coalgebra.SymbolicBisimSlabEmit.slbcTestArtifacts),
        (root / "crates" / "dsig-sheetpan" / "descriptors",
-         Dsig.Spine.SheetpanReceiptSlabEmit.slbcArtifacts)] do
+         Dsig.Spine.SheetpanReceiptSlabEmit.slbcArtifacts),
+       (root / "crates" / "dsig-sheetpan" / "tests" / "descriptors",
+         Dsig.Spine.SheetpanObligationDemo.slbcTestArtifacts),
+       (slab / "tests" / "descriptors", Dsig.Compiler.SlabCircuit.slbcKatArtifacts)] do
     for (name, bytes) in arts do
       files := files ++ [(dir / name, bytes)]
       report := report ++ [s!"{name}\tslbc_bytes={bytes.size}"]

@@ -2431,10 +2431,12 @@ theorem falsifier_exfil_without_window_degree_leaks :
 
 /-! ## 4. Emission list and known-answer vectors -/
 
+-- `zkstripeExfilDescriptor` is not emitted: `dsig-zkstripe` synthesizes the outbound request from
+-- a closed template instead of scanning it (`Dsig.Automata.SemiringNfa` shows what a raw window
+-- scan misses).
 def zkstripeDescriptors : List (String × CanonicalDescriptor) := [
   ("zkstripe_json", zkstripeJsonDescriptor),
-  ("zkstripe_policy", zkstripePolicyDescriptor),
-  ("zkstripe_exfil", zkstripeExfilDescriptor)
+  ("zkstripe_policy", zkstripePolicyDescriptor)
 ]
 
 private def optNat : Option Nat → String
