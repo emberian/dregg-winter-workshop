@@ -9,6 +9,9 @@ description = "Zero-alloc #![no_std] SolanaKeccakSlab post-quantum ZK verifier c
 default = []
 std = []
 
+[dev-dependencies]
+dsig-field = { path = "../dsig-field", default-features = false }
+
 [target.'cfg(target_os = "solana")'.dependencies]
 pinocchio = { version = "0.12", default-features = false }
 

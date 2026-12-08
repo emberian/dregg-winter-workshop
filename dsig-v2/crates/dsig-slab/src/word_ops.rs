@@ -2234,7 +2234,7 @@ impl RowLayout {
 }
 
 /// Exact characteristic-2 prefix sum `sum_{x = 0..limit} eq(a, x)` in `O(a.len())` field muls.
-fn eq_prefix_sum(a: &[BinExt], limit: usize) -> BinExt {
+pub(crate) fn eq_prefix_sum(a: &[BinExt], limit: usize) -> BinExt {
     let n = a.len();
     if limit == 0 {
         return BinExt::ZERO;
@@ -2257,7 +2257,7 @@ fn eq_prefix_sum(a: &[BinExt], limit: usize) -> BinExt {
 
 /// Exact characteristic-2 prefix inner product `sum_{x = 0..limit} eq(a, x) * eq(b, x)` in
 /// `O(a.len())` field muls (zero heap allocation).
-fn eq_inner_prefix(a: &[BinExt], b: &[BinExt], limit: usize) -> BinExt {
+pub(crate) fn eq_inner_prefix(a: &[BinExt], b: &[BinExt], limit: usize) -> BinExt {
     let n = a.len();
     debug_assert_eq!(n, b.len());
     if limit == 0 {

@@ -139,23 +139,23 @@ pub struct Ring71Ntt(pub [Fp; NTT71_LEN]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring71Acc(pub [Fp; NTT71_LEN]);
 
-const TWO_P: u64 = P << 1;
+pub const TWO_P: u64 = P << 1;
 
 #[inline(always)]
-const fn shoup_precomp(w: u64) -> u64 {
+pub const fn shoup_precomp(w: u64) -> u64 {
     (((w as u128) << 64) / (P as u128)) as u64
 }
 
 /// Lazy Shoup product `x * w mod P` in `[0, 2 * P)` for any `x < 4 * P < 2^63` and `w < P`.
 #[inline(always)]
-const fn shoup_mul_lazy(x: u64, w: u64, w_shoup: u64) -> u64 {
+pub const fn shoup_mul_lazy(x: u64, w: u64, w_shoup: u64) -> u64 {
     let q = ((x as u128 * w_shoup as u128) >> 64) as u64;
     x.wrapping_mul(w).wrapping_sub(q.wrapping_mul(P))
 }
 
 /// Canonical Shoup product `x * w mod P` in `[0, P)` for any `x < 4 * P < 2^63` and `w < P`.
 #[inline(always)]
-const fn shoup_mul_exact(x: u64, w: u64, w_shoup: u64) -> u64 {
+pub const fn shoup_mul_exact(x: u64, w: u64, w_shoup: u64) -> u64 {
     let r = shoup_mul_lazy(x, w, w_shoup);
     if r >= P { r - P } else { r }
 }
@@ -615,7 +615,7 @@ fn ntt_16_lazy(a: &mut [u64; CRT71_HI], stages: &[[u64; 64]; 7], stages_shoup: &
 }
 
 #[inline(always)]
-const fn canon_4p(mut x: u64) -> Fp {
+pub const fn canon_4p(mut x: u64) -> Fp {
     if x >= TWO_P {
         x -= TWO_P;
     }
