@@ -1,6 +1,11 @@
-//! Process mesh over `UnixStream`: three custodians fully connected, each linked to the client (parent) and,
-//! in Mode B, to the miner. Every frame is length-prefixed; every byte written and read is counted per link
-//! and attributed to the current protocol stage as online or offline (dealer correlations) traffic.
+//! Process mesh: three custodians fully connected, each linked to the client (parent) and, in Mode B, to the
+//! miner. Every frame is length-prefixed; every byte written and read is counted per link and attributed to the
+//! current protocol stage as online or offline (dealer correlations) traffic.
+//!
+//! A [`Link`] is a pair of frame halves. Over `UnixStream` (same host) the halves are the plain length-prefixed
+//! framing; over TCP ([`tcp`], separate hosts) they are the directional ChaCha20-Poly1305 channels set up by a
+//! mutually authenticated handshake. Both count the same logical bytes (`8 + payload` per frame), so [`StageStat`]
+//! and [`Mesh::peer_bytes`] do not depend on the transport.
 
 use dark_nonlin::aes_ggm::Aes128;
 use dark_nonlin::field61::fp61_reduce128;
@@ -16,9 +21,11 @@ use std::time::{Duration, Instant};
 
 pub const MAX_FRAME: usize = 64 << 20;
 
+pub mod tcp;
+
 /// Write an 8-byte little-endian length prefix followed by `payload` using `write_vectored` (1 syscall in the common
 /// case, handling partial writes and `EINTR`).
-fn write_framed(w: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
+fn write_framed<W: Write>(w: &mut W, payload: &[u8]) -> std::io::Result<()> {
     if payload.len() > MAX_FRAME { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "oversized frame")); }
     let hdr = (payload.len() as u64).to_le_bytes();
     let total = 8 + payload.len();
@@ -58,33 +65,66 @@ pub fn os_random_32() -> [u8; 32] {
     out
 }
 
+/// Receiving half of a link: returns one whole frame payload (at most [`MAX_FRAME`] bytes).
+pub trait FrameRead: Send + Sync {
+    fn read_frame(&mut self) -> std::io::Result<Vec<u8>>;
+}
+
+/// Sending half of a link: writes one whole frame payload (at most [`MAX_FRAME`] bytes).
+pub trait FrameWrite: Send + Sync {
+    fn write_frame(&mut self, payload: &[u8]) -> std::io::Result<()>;
+}
+
+impl FrameRead for UnixStream {
+    fn read_frame(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut l = [0u8; 8];
+        self.read_exact(&mut l)?;
+        let len = u64::from_le_bytes(l);
+        if len > MAX_FRAME as u64 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversized frame")); }
+        let mut buf = vec![0u8; len as usize];
+        self.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+impl FrameWrite for UnixStream {
+    fn write_frame(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        write_framed(self, payload)
+    }
+}
+
 pub struct Link {
-    r: UnixStream,
-    w: Option<UnixStream>,
+    r: Box<dyn FrameRead>,
+    w: Option<Box<dyn FrameWrite>>,
+    /// Authenticated links abort the session through [`run_wire_session`] ([`WireError::Transport`]) on a failed
+    /// read or write instead of panicking.
+    authenticated: bool,
     pub sent: u64,
     pub recv: u64,
 }
 
 impl Link {
     pub fn new(s: UnixStream) -> std::io::Result<Self> {
-        Ok(Self { w: Some(s.try_clone()?), r: s, sent: 0, recv: 0 })
+        Ok(Self::from_halves(Box::new(s.try_clone()?), Box::new(s), false))
+    }
+
+    pub fn from_halves(w: Box<dyn FrameWrite>, r: Box<dyn FrameRead>, authenticated: bool) -> Self {
+        Self { r, w: Some(w), authenticated, sent: 0, recv: 0 }
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated
     }
 
     pub fn send(&mut self, payload: &[u8]) -> std::io::Result<()> {
-        write_framed(self.w.as_mut().expect("link writer moved"), payload)?;
+        self.w.as_mut().expect("link writer moved").write_frame(payload)?;
         self.sent += 8 + payload.len() as u64;
         Ok(())
     }
 
     pub fn recv(&mut self) -> std::io::Result<Vec<u8>> {
-        let mut l = [0u8; 8];
-        self.r.read_exact(&mut l)?;
-        let len = u64::from_le_bytes(l);
-        if len > MAX_FRAME as u64 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversized frame")); }
-        let n = len as usize;
-        let mut buf = vec![0u8; n];
-        self.r.read_exact(&mut buf)?;
-        self.recv += 8 + n as u64;
+        let buf = self.r.read_frame()?;
+        self.recv += 8 + buf.len() as u64;
         Ok(buf)
     }
 }
@@ -104,7 +144,7 @@ struct PeerWriter {
 }
 
 impl PeerWriter {
-    fn spawn(mut w: UnixStream) -> Self {
+    fn spawn(mut w: Box<dyn FrameWrite>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<WriteJob>(1);
         let (done_tx, done_rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
         let handle = std::thread::spawn(move || {
@@ -112,7 +152,7 @@ impl PeerWriter {
                 if job.delay_us > 0 {
                     std::thread::sleep(Duration::from_micros(job.delay_us));
                 }
-                let res = write_framed(&mut w, &job.payload);
+                let res = w.write_frame(&job.payload);
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -234,12 +274,6 @@ impl Mesh {
             let j = peer[0] as usize;
             peers[j] = Some(l);
         }
-        let mut writers: [Option<PeerWriter>; 3] = [None, None, None];
-        for j in 0..3 {
-            if let Some(l) = peers[j].as_mut() {
-                writers[j] = Some(PeerWriter::spawn(l.w.take().unwrap()));
-            }
-        }
         let mut client = Link::new(connect_retry(&dir.join("client.sock"))?)?;
         client.send(&[id as u8])?;
         let miner = if miner {
@@ -249,7 +283,18 @@ impl Mesh {
         } else {
             None
         };
-        Ok(Self { id, peers, writers, client, miner, stats: BTreeMap::new(), stage: "setup".into(), stage_t0: Instant::now() })
+        Ok(Self::assemble(id, peers, client, miner))
+    }
+
+    /// Spawn the persistent writer of every peer link.
+    fn assemble(id: usize, mut peers: [Option<Link>; 3], client: Link, miner: Option<Link>) -> Self {
+        let mut writers: [Option<PeerWriter>; 3] = [None, None, None];
+        for j in 0..3 {
+            if let Some(l) = peers[j].as_mut() {
+                writers[j] = Some(PeerWriter::spawn(l.w.take().unwrap()));
+            }
+        }
+        Self { id, peers, writers, client, miner, stats: BTreeMap::new(), stage: "setup".into(), stage_t0: Instant::now() }
     }
 
     pub fn set_stage(&mut self, s: &str) {
@@ -328,11 +373,22 @@ impl Mesh {
         let mut out: [Option<Vec<u8>>; 3] = [None, None, None];
         for &j in recv_from {
             let link = self.peers[j].as_mut().expect("missing peer link");
-            out[j] = Some(link.recv().unwrap_or_else(|e| panic!("custodian {id}: read from {j}: {e}")));
+            out[j] = Some(match link.recv() {
+                Ok(b) => b,
+                // a forged, replayed, reordered or truncated frame, or a dead peer past the read timeout
+                Err(_) if link.is_authenticated() => std::panic::resume_unwind(Box::new(WireError::Transport)),
+                Err(e) => panic!("custodian {id}: read from {j}: {e}"),
+            });
         }
         for j in 0..3 {
             if dispatched[j] {
-                self.writers[j].as_ref().unwrap().done.lock().unwrap().recv().expect("peer writer exited").expect("peer write");
+                let res = self.writers[j].as_ref().unwrap().done.lock().unwrap().recv().expect("peer writer exited");
+                if let Err(e) = res {
+                    if self.peers[j].as_ref().is_some_and(Link::is_authenticated) {
+                        std::panic::resume_unwind(Box::new(WireError::Transport));
+                    }
+                    panic!("peer write: {e:?}");
+                }
             }
         }
         recv_from.iter().map(|&j| out[j].take().unwrap()).collect()
@@ -364,7 +420,12 @@ pub fn enc_u64(v: &[u64]) -> Vec<u8> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WireError { InvalidLength, UnreducedElement }
+pub enum WireError {
+    InvalidLength,
+    UnreducedElement,
+    /// An authenticated link failed: frame authentication, sequence, length bound, timeout or close.
+    Transport,
+}
 
 impl From<WireError> for String {
     fn from(error: WireError) -> Self { format!("invalid protocol frame ({error:?})") }

@@ -8,6 +8,13 @@ description = "Shared audited 3-party active-malicious MPC core over F_p61 and Z
 
 [dependencies]
 dark-nonlin = { path = "../dark-nonlin" }
+# Cross-host custodian mesh (`net::tcp`): ChaCha20-Poly1305 frames, X25519 ephemerals, hybrid Ed25519 + ML-DSA-44
+# identities.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+curve25519-dalek = { version = "4.1", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"] }
+zeroize = "1"
 
 [features]
 default = []
