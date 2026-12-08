@@ -1,0 +1,63 @@
+#import "style.typ": *
+
+#let st(pos, nm, body, c, w: 190pt, fill: auto) = box-node(P(..pos), align(center, body), c, name: nm, w: w,
+  shape: fletcher.shapes.rect, r: 12pt, inset: 9pt, th: 2pt, fill: fill)
+#let L(body, c: ink) = text(size: 12.3pt, fill: c, body)
+#let fault(n, name, op, c, body) = box(width: 100%, stroke: (left: 4pt + c, rest: 0.8pt + faint), radius: 3pt, inset: 8pt, fill: white,
+  stack(spacing: 7pt, [#text(size: 11pt, weight: "bold", fill: muted)[FAULT #n] #h(4pt) #text(size: 13.8pt, weight: "bold", fill: c.darken(10%), name) #h(1fr) #mono(op, size: 10.5pt, c: muted)], text(size: 13.8pt, body)))
+
+#let p11 = [
+  #header(11, [`ZkSpineVault`: keyless settlement by respond-or-slash], [A vault with no signing key: an asserter posts a bonded tip folding 64 lanes of an agent's receipt chain, anyone may challenge a fault, and the asserter answers on chain or is slashed.], part: "III · Economy and transport")
+  #grid(columns: (530pt, 1fr, 1fr), column-gutter: 12pt,
+    panel("The life of a tip", c-chain, tag: landed, ht: 824pt, sub: [`DRGSPV02` vault (682 B) · `DRGSPT04` tip (422 B) · ops 80–90],
+      stack(spacing: 8pt,
+        diagram(spacing: 0pt, edge-stroke: 1.5pt, mark-scale: 72%, label-size: 12.3pt, edge-corner-radius: 7pt,
+          node(P(0, 0), [], stroke: none), node(P(500, 0), [], stroke: none),
+          st((120, 50), <a>, [*Pending*\ #text(size: 11.5pt)[bond = max(base, payouts)]], c-dreg),
+          st((390, 50), <c>, [*Challenged*\ #text(size: 11.5pt)[one fault, one bond]], c-warn, w: 180pt),
+          st((120, 210), <f>, [*Finalized*\ #text(size: 11.5pt)[roots become the vault's]], c-ok),
+          st((390, 210), <s>, [*Slashed*\ #text(size: 11.5pt)[90 % to the vault]], c-bad, w: 180pt, fill: tint(c-bad, a: 90%)),
+          st((120, 340), <o>, [*Outbox claimed*\ #text(size: 11.5pt)[one nullifier per payout]], c-pz),
+          edge(<a>, <c>, "-|>", bend: 22deg, label: L[`CHALLENGE` (82)], label-side: left),
+          edge(<c>, <a>, "-|>", bend: 22deg, label: L[answered (83–85, 90)], label-side: left),
+          edge(<a>, <f>, "-|>", label: L[`FINALIZE` (87)\ past the deadline], label-side: left),
+          edge(<c>, <s>, "-|>", stroke: c-bad, label: L(c: c-bad)[`SLASH` (86)\ unanswered], label-side: right),
+          edge(<f>, <o>, "-|>", label: L[`CLAIM_ZK_SPINE_OUTBOX` (88)], label-side: left),
+        ),
+        kv(kw: 100pt, size: 13.6pt, gap: 5pt,
+          key("admit"), [a tip must chain from the vault's finalized agent state, keep `outbox_count` within `[finalized, capacity]`, and *move the agent state*: empty and filler-only tips are refused, so nobody can park the single pending slot.],
+          key("one answer"), [192 fault codes map one to one onto a bitmap in the tip. An answered fault cannot be challenged again.],
+          key("bounded"), [each answer extends the deadline, never past `asserted + 4 windows`: a challenge opens by +4w and is answered or slashable by +5w. Alternating answers cannot stall finality.],
+          key("no free probe"), [a closed challenge forfeits its bond to the vault; only rent returns. A self-challenge is not a free way to mask the window.],
+          key("bonds"), [asserter ≥ 0.1 SOL and at least the value the tip moves; challenger response bond ≥ 0.01 SOL.]))),
+    stack(spacing: 10pt,
+      panel("Three chains through 64 lanes", c-dsig, tag: landed, ht: 276pt,
+        stack(spacing: 8pt,
+          kv(kw: 104pt, size: 13.6pt, gap: 4pt,
+            key("agent state"), [`prev_agent_state → post_agent_state`, from the tip's `prev_agent_state_root` to its seal.],
+            key("nullifiers"), [`post_nft_state`: a sparse tree with no gaps.],
+            key("outbox"), [`payout_commitment`, `post_outbox_state`: append-only, exactly this block's payouts.]),
+          text(size: 13pt, fill: muted)[A lane is 232 B. Its statement is *derived*, not chosen: `zk_statements_root(prev, post, lane_binding)` with the binding over vault, agent, amount, payout and nullifier. A proof for another vault, agent, amount, step or nullifier does not match.])),
+      fault(1, "Header fold", "83", c-dreg, [recompute the fold: continuity from the finalized state, the seal equals the tip, payouts sum to `payouts_total`, fillers move nothing and carry no nullifier.]),
+      fault(2, "Nullifier gap", "84", c-pz, [open the nullifier tree at the disputed step and show the insertion is exact.]),
+      fault(3, "Object lane", "85", c-dsig, [the lane's verifying key must open under `admitted_lane_vk_root` (depth-8 Merkle, pinned in the vault address) *before* any proof is looked at; then a verified `dsig-solana-sbf` proof of exactly the lane's statement. A key frozen permissionlessly is no answer.]),
+      fault(4, "Outbox append", "90", c-ok, [a non-paying lane leaves the outbox unchanged; a paying lane shows slot `pre_count` empty under `pre_root` and writes the rail's leaf for exactly that payout.])),
+    stack(spacing: 10pt,
+      panel("Pinned in the vault's address", c-chain, tag: landed, ht: 276pt,
+        kv(kw: 176pt, size: 13pt, gap: 5pt,
+          mono("admitted_lane_vk_root", size: 11pt), [which agent circuits may speak],
+          mono("genesis_agent_state_root", size: 11pt), [where the lineage starts],
+          mono("outbox_rail", size: 11pt), [`POOL_QUAD` (4-ary depth-10 note tree) or `PREFIX_SPINE_SLBC` (binary depth-4, 50 B)],
+          key("bonds, window"), [validated minima; a degenerate rule set moves the address seed],
+          key("verifier, outbox VK"), [`SPINE_OUTBOX_SLBC_VK_DIGEST`, computed from the Lean-emitted `prefix_spine_d4.slbc`])),
+      panel("What this closes", c-ok, tag: landed, ht: 236pt,
+        text(size: 13.6pt)[The drain where any bonded asserter named its own lane key, paid itself the whole balance and answered every fault. Now the self-keyed, self-paying tip *answers the header fold and has no object answer under any admission path*; it is slashed for a bond at least as large as what it tried to move, and its outbox root is never known, so its claim is refused. 20 wire tests ran green, including all 192 faults opened on the last slot.]),
+      panel("Stated limits", c-warn, tag: flight, ht: 292pt,
+        kv(kw: 12pt, size: 13.4pt, gap: 4pt,
+          [·], [The Lean *agent* circuit is not written: the tests stand the pool-spend circuit in, whose `(root, nullifier, binding)` statement has the lane layout.],
+          [·], [The prefix-spine rail is append-only across blocks, so a vault on it holds 16 payouts in its lifetime until a deeper circuit is emitted.],
+          [·], [Optimistic tips need *data availability*: a challenger must obtain the lane bytes it disputes (`dataAvailable`, page 4).],
+          [·], [The finder's share is front-runnable by an accomplice who pre-opens every fault (low).],
+          [·], [SBF compute for the pool-rail append (20 software quad hashes) and the LiteSVM suite belong to the batch integrator.]))))
+  #footer("dreggference-wire spine_vault.rs, spine_outbox.rs; dreggference-program spine_vault.rs, processor.rs; dreggference-sdk spine_vault.rs, tests/svm_spine_vault.rs; veil/CommonsMind/SpineRespondOrSlash.lean (the accomplice window-masking attack that the deadline extension closes); GLM_AUDIT V-1..V-4.")
+]

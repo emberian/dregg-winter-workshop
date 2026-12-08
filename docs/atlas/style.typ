@@ -23,6 +23,7 @@
 #let c-bad = rgb("#c62828")    // findings, slashes
 #let c-ok = rgb("#2e7d32")
 #let c-warn = rgb("#c77700")
+#let c-vat = rgb("#3a4c8c")    // the ideal vat world and its contract
 
 #let tint(c, a: 88%) = c.lighten(a)
 
@@ -35,11 +36,12 @@
   body
 }
 
-// Page header: title, one-line subtitle, page number tag.
-#let header(n, title, sub) = {
-  grid(columns: (auto, 1fr), column-gutter: 14pt, align: (left + horizon, left + horizon),
+// Page header: number, title, one-line subtitle, and the part of the atlas the page belongs to.
+#let header(n, title, sub, part: none) = {
+  grid(columns: (auto, 1fr, auto), column-gutter: 14pt, align: (left + horizon, left + horizon, right + top),
     box(fill: ink, inset: (x: 10pt, y: 6pt), radius: 3pt, text(fill: white, weight: "bold", size: 20pt)[#n]),
-    stack(spacing: 6pt, text(size: 28pt, weight: "bold")[#title], text(size: 15pt, fill: muted)[#sub]))
+    stack(spacing: 6pt, text(size: 28pt, weight: "bold")[#title], text(size: 15pt, fill: muted)[#sub]),
+    if part != none { text(size: 11.5pt, weight: "bold", fill: muted, tracking: 0.6pt, upper(part)) })
   v(10pt)
 }
 
@@ -70,3 +72,42 @@
   table(stroke: (x, y) => if y == 0 { (bottom: 1.2pt + ink) } else { (bottom: 0.5pt + faint) },
     inset: (x: 7pt, y: 5pt), ..args)
 }
+
+// Status vocabulary, used on every page.
+//   LIVE      proved in Lean, or exercised by tests that ran, or on the serving path
+//   LANDED    in the tree and compile-checked; its test gate belongs to the batch integrator
+//   IN FLIGHT a lane is open on it, or it is the stated target and not yet in the tree
+#let badge(s, c) = box(fill: c, inset: (x: 5pt, y: 2.5pt), radius: 2.5pt, baseline: 2.5pt, text(fill: white, size: 10pt, weight: "bold", tracking: 0.3pt, s))
+#let c-live = c-ok
+#let c-landed = c-dreg
+#let c-flight = c-warn
+#let live = badge("LIVE", c-live)
+#let landed = badge("LANDED", c-landed)
+#let flight = badge("IN FLIGHT", c-flight)
+#let assumed = badge("ASSUMED", c-dsig)
+#let status-legend = box(stroke: 0.8pt + faint, radius: 4pt, inset: (x: 9pt, y: 6pt), fill: white,
+  text(size: 11.5pt, stack(dir: ltr, spacing: 14pt,
+    [#live #h(4pt) proved, or tested and serving],
+    [#landed #h(4pt) in the tree, test gate pending],
+    [#flight #h(4pt) open lane or stated target])))
+#let page-legend(..extra) = place(bottom + right, dy: -2pt, stack(dir: ltr, spacing: 8pt, ..extra.pos(), status-legend))
+
+#let P(x, y) = (x * 1pt, -y * 1pt)
+
+// A titled panel; the workhorse container of the grid-laid pages.
+#let panel(title, c, body, sub: none, w: 100%, ht: auto, dash: none, fill: white, tag: none, ts: 17pt, inset: 11pt) = box(width: w, height: ht,
+  stroke: (paint: c, thickness: 1.5pt, dash: dash), radius: 5pt, inset: inset, fill: fill,
+  stack(spacing: 7pt,
+    [#text(size: ts, weight: "bold", fill: c.darken(12%), title) #if tag != none [#h(5pt) #tag]],
+    ..if sub != none { (pad(bottom: 5pt, text(size: 12.5pt, fill: muted, sub)),) } else { () },
+    body))
+// A quiet inner note.
+#let note(body, c: faint, size: 12.5pt, fill: none) = box(width: 100%, stroke: 1pt + c, radius: 4pt, inset: 8pt, fill: fill, text(size: size, body))
+// Key / value rows.
+#let kv(kw: auto, size: 12.5pt, gap: 6pt, ..xs) = {
+  set text(size: size)
+  grid(columns: (kw, 1fr), column-gutter: 9pt, row-gutter: gap + 5pt, ..xs.pos())
+}
+#let key(s, c: ink) = text(weight: "bold", fill: c, s)
+#let mono(s, size: 11.5pt, c: ink) = text(font: "Menlo", size: size, fill: c, s)
+#let chip(s, c) = box(fill: tint(c, a: 86%), stroke: 0.8pt + c, radius: 3pt, inset: (x: 5pt, y: 3pt), baseline: 3pt, text(size: 11.5pt, fill: c.darken(25%), s))
