@@ -29,6 +29,7 @@ pub mod model;
 pub mod model_full;
 pub mod model_rns;
 pub mod mtp;
+pub mod provision;
 
 pub use backend::{
     ClearProjectionBackend, DropletFleetBackend, DropletFleetExecutor, LocalClearMatmul, LocalShareMatmul,
@@ -44,6 +45,7 @@ pub use layer_rns::{
 };
 pub use model_rns::{step, step_with_backend, step_with_hidden_and_backend, AttnMixer, AttnRns, HeadR, LayerR, ModelR, ModelState};
 pub use mtp::{run_mtp_clear, run_mtp_r, run_mtp_with_backend, MtpLayer, MtpLayerR};
+pub use provision::Correlations;
 
 /// Pre-flush chunk snapshot captured lazily inside [`ChunkBufSpecTrace`] strictly when a
 /// speculative step crosses an oblivious `W`-step chunk flush boundary.

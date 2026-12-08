@@ -20,6 +20,14 @@
 //!   `not alpha_lvl`. That one-of-two selection by the XOR-shared bit runs as two commodity `OT`s whose outputs are
 //!   re-masked by each sender's private mask before the shares are opened. The control-bit corrections need only
 //!   the XOR shares of `alpha_lvl`.
+//! - **Levels in one pass.** `H` recomputes the blinded tree and sends each evaluator every level's correction
+//!   word and control bits (`18` bytes per gate and level), so an evaluator expands its whole tree under `H`'s
+//!   words before any level exchange. The OT candidates of all levels and gates then travel in one message, which
+//!   the receiver checks against one digest from `H` per batch; the shares of the correction words that the OTs
+//!   yield are compared with `H`'s words through one digest each way (an evaluator's share xor `H`'s word is the
+//!   share the other must hold). The level phase is four exchanges whatever the depth, and it accepts exactly when
+//!   the level-by-level run did: the same equations are checked, on the same values, before any key is output.
+//!   Costs: [`batch_cost`] against [`level_by_level_cost`].
 //! - **Leaf.** With `C_p = sum_j c_{p,j}` over all leaf words and `tau_p = sum_j t_{p,j}`, off-path leaves cancel
 //!   again: `C_B - C_A = c_1 - c_0` and `tau_A - tau_B = t_0 - t_1 = +-1`. The leaf correction is
 //!   `(tau_A - tau_B) (e_slot (x) beta - C_A + C_B)`, where the one-hot `e_slot` over the `8` leaf slots is a fixed
@@ -392,10 +400,14 @@ fn advance_level(kids: &Children, ts: &[bool], cw: &[u8; 16], cwl: bool, cwr: bo
     })).unzip()
 }
 
-// The two 32-byte ciphertexts (one pair per direction) are exactly the strings the
-// recipients will already see on their evaluator link. The independent copy from H
-// authenticates both candidates, including the unchosen one, without revealing a pad.
-fn prefix_receipts(g: &AesGgm, depth: usize, inputs: [PrefixInput; 2], a: &CorrA, b: &CorrB, to_a: &mut Vec<u8>, to_b: &mut Vec<u8>) {
+// The two 32-byte ciphertexts per level (one pair per direction) are exactly the strings the
+// recipients will already see on their evaluator link. H does not send them again: they go to
+// `cand_a` (what `B` sends `A`) and `cand_b` (what `A` sends `B`), and each evaluator gets one
+// digest of its whole batch ([`batch_digest`]), which authenticates both candidates of every
+// level, including the unchosen one, without revealing a pad. `to_a` and `to_b` get the
+// correction word and its two control bits per level.
+#[allow(clippy::too_many_arguments)]
+fn prefix_receipts(g: &AesGgm, depth: usize, inputs: [PrefixInput; 2], a: &CorrA, b: &CorrB, to_a: &mut Vec<u8>, to_b: &mut Vec<u8>, cand_a: &mut Vec<u8>, cand_b: &mut Vec<u8>) {
     let mut seeds = inputs.each_ref().map(|p| vec![p.root]);
     let mut ts = [vec![false], vec![true]];
     for lvl in 0..depth {
@@ -403,8 +415,8 @@ fn prefix_receipts(g: &AesGgm, depth: usize, inputs: [PrefixInput; 2], a: &CorrA
         let [ba, bb] = inputs.each_ref().map(|p| (p.bits >> (depth - 1 - lvl)) & 1);
         let ca = candidates(ga, ba, &inputs[0].masks[lvl], &a.ot1_r[lvl], bb ^ b.ot1_delta[lvl] as usize);
         let cb = candidates(gb, bb, &inputs[1].masks[lvl], &b.ot2_r[lvl], ba ^ a.ot2_delta[lvl] as usize);
-        for x in cb { to_a.extend_from_slice(&x); }
-        for x in ca { to_b.extend_from_slice(&x); }
+        for x in cb { cand_a.extend_from_slice(&x); }
+        for x in ca { cand_b.extend_from_slice(&x); }
         let bit = ba ^ bb != 0;
         let cw = if bit { xor16(&ga.0, &gb.0) } else { xor16(&ga.1, &gb.1) };
         let (tl,tr) = (ga.2 ^ gb.2 ^ bit ^ true, ga.3 ^ gb.3 ^ bit);
@@ -417,7 +429,81 @@ fn prefix_receipts(g: &AesGgm, depth: usize, inputs: [PrefixInput; 2], a: &CorrA
     }
 }
 
-const PREFIX_RECEIPT: usize = 32 + 18;
+/// Per level in H's message to an evaluator: the correction word (16) and its two control bits.
+const PREFIX_RECEIPT: usize = 18;
+/// One digest per batch closes H's message to an evaluator (none for a depth-0 shape).
+const DIGEST: usize = 32;
+const TAG_CAND_TO_A: &str = "cand/to-a";
+const TAG_CAND_TO_B: &str = "cand/to-b";
+const TAG_SHARES_A: &str = "level-shares/a";
+const TAG_SHARES_B: &str = "level-shares/b";
+
+/// Collision-resistant digest of one batch's level material, bound to the batch (`sh`, `base`, `n`) and to its
+/// direction by `tag`. `body` is gate-major: gate, then level.
+fn batch_digest(tag: &str, sh: &Shape, base: u64, n: usize, body: &[u8]) -> [u8; DIGEST] {
+    let mut inp = b"hfhss/dpf-dkg3/v1/".to_vec();
+    inp.extend_from_slice(tag.as_bytes());
+    inp.push(0);
+    for w in [sh.k_bits as u64, sh.frac_bits as u64, sh.key_payload_len() as u64, base, n as u64] {
+        inp.extend_from_slice(&w.to_le_bytes());
+    }
+    inp.extend_from_slice(body);
+    let mut d = [0u8; DIGEST];
+    turboshake256(&inp, 0x1F, &mut d);
+    d
+}
+
+/// Exact traffic of one batch: bytes of H's two messages, bytes each evaluator sends the other, and the number
+/// of simultaneous exchanges on the evaluator link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DkgCost {
+    pub helper_to_a: usize,
+    pub helper_to_b: usize,
+    pub a_to_b: usize,
+    pub b_to_a: usize,
+    pub rounds: usize,
+}
+
+fn cost(sh: &Shape, n: usize, check: bool, batched: bool) -> DkgCost {
+    let (r, d, l, le) = (sh.ring_bits(), sh.depth(), sh.payload_len, sh.key_payload_len());
+    let nw = S * le;
+    let n_pow = sh.degree() * sh.degree().saturating_sub(1) / 2;
+    let receipt = if batched { PREFIX_RECEIPT } else { 32 + PREFIX_RECEIPT };
+    let trailer = if batched && d > 0 { DIGEST } else { 0 };
+    let helper_to_a = n * (16 + receipt) * d + trailer;
+    let helper_to_b = n * (helper_bytes_b(sh) - PREFIX_RECEIPT * d + receipt * d) + trailer;
+    // Field words one evaluator sends in the four OLE rounds. Every product runs in both orientations, so the
+    // two directions carry the same count.
+    let mac_words = if sh.mac_payload { l + 3 } else { 0 };
+    let ole_words = (n_pow + 6) + (2 + mac_words) + (S + le) + (1 + nw);
+    let level_bytes = match (d, batched) {
+        (0, _) => 0,
+        // All candidates, an accept byte, the digest of the correction-word shares, an accept byte.
+        (_, true) => 32 * n * d + 1 + DIGEST + 1,
+        // Per level: candidates, an accept byte, the correction-word shares, an accept byte.
+        (_, false) => d * (32 * n + 1 + PREFIX_RECEIPT * n + 1),
+    };
+    let level_rounds = if batched { 4 * d.min(1) } else { 4 * d };
+    let sacrifice_rounds = if check { 2 } else { 0 };
+    let residual = if check { 24 } else { 0 };
+    let rho = if check { n * (16 * r + 8 * (sh.fp_bits() + sh.ole_dims().iter().map(|x| x.0).sum::<usize>())) } else { 0 };
+    // Frame agreement, masked bits, OT choices, OLE openings, the leaf correction shares.
+    let link = 1 + (n * sh.total_bits()).div_ceil(8) + (n * d).div_ceil(8) + 8 * n * ole_words + 8 * n * nw + residual + level_bytes;
+    DkgCost { helper_to_a, helper_to_b, a_to_b: link + rho, b_to_a: link, rounds: 8 + sacrifice_rounds + level_rounds }
+}
+
+/// Traffic of [`run_helper`] and [`run_evaluator`] for `n` gates of shape `sh`.
+pub fn batch_cost(sh: &Shape, n: usize, check: bool) -> DkgCost {
+    cost(sh, n, check, true)
+}
+
+/// Traffic of the level-by-level protocol this module ran before the levels were batched: H repeated both OT
+/// ciphertext pairs per level (`32` bytes per gate and level to each evaluator), and the evaluators exchanged
+/// candidates and correction-word shares once per level. Same keys; kept as the reference [`batch_cost`] is
+/// measured against.
+pub fn level_by_level_cost(sh: &Shape, n: usize, check: bool) -> DkgCost {
+    cost(sh, n, check, false)
+}
 
 /// H completes both sides: B's product shares and OT pad, A's OT pad. Returns the bytes for A and for B.
 fn helper_gate(a: &CorrA, b: &CorrB, sh: &Shape, to_a: &mut Vec<u8>, to_b: &mut Vec<u8>) {
@@ -525,18 +611,27 @@ pub fn run_helper_with(chan: &mut impl Chan3, sh: Shape, base: u64, n: usize, wi
     sh.check();
     let (pka, pkb) = (PairKeys::new(with_a), PairKeys::new(with_b));
     let ggm = AesGgm::new();
+    let depth = sh.depth();
     let per = par_map(n, |g| {
-        let (mut ta, mut tb) = (Vec::with_capacity(16 * sh.depth()), Vec::with_capacity(helper_bytes_b(&sh)));
+        let (mut ta, mut tb) = (Vec::with_capacity((16 + PREFIX_RECEIPT) * depth), Vec::with_capacity(helper_bytes_b(&sh)));
+        let (mut ca, mut cb) = (Vec::with_capacity(32 * depth), Vec::with_capacity(32 * depth));
         let gate = base + g as u64;
         let (a, b) = (corr_a_local(&pka, &sh, gate), corr_b_local(&pkb, &sh, gate));
         helper_gate(&a, &b, &sh, &mut ta, &mut tb);
-        prefix_receipts(&ggm, sh.depth(), [&pka, &pkb].map(|pk| prefix_input(pk, gate, sh.depth())), &a, &b, &mut ta, &mut tb);
-        (ta, tb)
+        prefix_receipts(&ggm, depth, [&pka, &pkb].map(|pk| prefix_input(pk, gate, depth)), &a, &b, &mut ta, &mut tb, &mut ca, &mut cb);
+        (ta, tb, ca, cb)
     });
-    let (mut to_a, mut to_b) = (Vec::with_capacity(16 * sh.depth() * n), Vec::with_capacity(helper_bytes_b(&sh) * n));
-    for (ta, tb) in per {
+    let (mut to_a, mut to_b) = (Vec::with_capacity((16 + PREFIX_RECEIPT) * depth * n + DIGEST), Vec::with_capacity(helper_bytes_b(&sh) * n + DIGEST));
+    let (mut cand_a, mut cand_b) = (Vec::with_capacity(32 * depth * n), Vec::with_capacity(32 * depth * n));
+    for (ta, tb, ca, cb) in per {
         to_a.extend_from_slice(&ta);
         to_b.extend_from_slice(&tb);
+        cand_a.extend_from_slice(&ca);
+        cand_b.extend_from_slice(&cb);
+    }
+    if depth > 0 {
+        to_a.extend_from_slice(&batch_digest(TAG_CAND_TO_A, &sh, base, n, &cand_a));
+        to_b.extend_from_slice(&batch_digest(TAG_CAND_TO_B, &sh, base, n, &cand_b));
     }
     if let Some(f) = tamper {
         f(&mut to_a, &mut to_b);
@@ -808,8 +903,9 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     // Commodity material: local half from the pair seed, the rest from H.
     let from_h = chan.recv(ROLE_H);
     let per_msg = if is_a { (16 + PREFIX_RECEIPT) * depth } else { helper_bytes_b(&sh) };
+    let trailer = if depth > 0 { DIGEST } else { 0 };
     let parsed = (|| {
-        if from_h.len() != n * per_msg { return Err(DkgAbort::InvalidFrame); }
+        if from_h.len() != n * per_msg + trailer { return Err(DkgAbort::InvalidFrame); }
         par_map(n, |gi| {
             let gate = base + gi as u64;
             let mut off = gi * per_msg;
@@ -1071,26 +1167,36 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
         })
         .collect();
 
-    // 5. GGM levels over the full trees.
+    // 5. GGM levels over the full trees. H's message carries the correction word of every level, so each evaluator
+    // expands its whole tree before any level exchange. The OT candidates of all levels then go out in one message
+    // (checked against H's digest), and the shares of the correction words that the OTs produce are compared with
+    // H's words through one digest: an evaluator knows what the other's shares must be, H's word xor its own.
+    let h_cw = |gi: usize, lvl: usize| {
+        let start = (gi + 1) * per_msg - (depth - lvl) * PREFIX_RECEIPT;
+        &from_h[start..start + PREFIX_RECEIPT]
+    };
     let mut seeds_v: Vec<Vec<[u8; 16]>> = roots.iter().map(|&s| vec![s]).collect();
     let mut ts_v: Vec<Vec<bool>> = (0..n).map(|_| vec![!is_a]).collect();
     let mut s_cw: Vec<Vec<[u8; 16]>> = vec![Vec::with_capacity(depth); n];
     let mut t_packed = vec![0u64; n];
+    let mut cand_msg = vec![0u8; 32 * n * depth];
+    let mut t_shares = vec![0u8; 2 * n * depth];
     for lvl in 0..depth {
-        // Children of every node, and this party's XOR aggregates.
-        let (kids, agg): (Vec<_>, Vec<_>) = par_map(n, |gi| expand_level(g, &seeds_v[gi])).into_iter().unzip();
-        let expected = |gi: usize| {
-            let start = (gi + 1) * per_msg - (depth - lvl) * PREFIX_RECEIPT;
-            &from_h[start..start + PREFIX_RECEIPT]
-        };
-        let mut msg = Vec::with_capacity(32 * n);
-        for gi in 0..n {
+        // Children of every node, this party's XOR aggregates, and the next level under H's correction word.
+        let step: Vec<(Aggregate, Vec<[u8; 16]>, Vec<bool>)> = par_map(n, |gi| {
+            let (kids, agg) = expand_level(g, &seeds_v[gi]);
+            let r = h_cw(gi, lvl);
+            let cw: [u8; 16] = r[..16].try_into().unwrap();
+            let (ns, nt) = advance_level(&kids, &ts_v[gi], &cw, r[16] & 1 == 1, r[17] & 1 == 1);
+            (agg, ns, nt)
+        });
+        for (gi, (agg, ns, nt)) in step.into_iter().enumerate() {
             let mb = lvl_bit(gi, lvl);
             let e = their_choices[gi * depth + lvl] as usize;
-            let pair = candidates(agg[gi], mb as usize, &prefix[gi].masks[lvl], &ev.corr[gi].ot_send_r[lvl], e);
+            let at = gi * depth + lvl;
+            let pair = candidates(agg, mb as usize, &prefix[gi].masks[lvl], &ev.corr[gi].ot_send_r[lvl], e);
             #[allow(unused_mut)]
             for (j, mut cand) in pair.into_iter().enumerate() {
-                let _ = j;
                 #[cfg(test)]
                 if is_a {
                     if let Some((b, l, c)) = *OT_CHEAT.lock().unwrap() {
@@ -1099,46 +1205,43 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
                         }
                     }
                 }
-                msg.extend_from_slice(&cand);
+                cand_msg[32 * at + 16 * j..32 * at + 16 * (j + 1)].copy_from_slice(&cand);
             }
-        }
-        let other = ev.swap(chan, msg);
-        let ok = other.len() == 32*n && (0..n).all(|gi| other[32*gi..32*(gi+1)] == expected(gi)[..32]);
-        let peer_ok = ev.swap(chan, vec![ok as u8]);
-        if !ok || peer_ok != [1] { return Err(DkgAbort::CandidateMismatch); }
-        // Receive: M_{my_bit} xor r_delta = peer's aggregate on side not-alpha, under the peer's mask.
-        let mut shares = Vec::with_capacity(18 * n);
-        for gi in 0..n {
-            let mb = lvl_bit(gi, lvl) as usize;
-            let mut o = 32 * gi + 16 * mb;
-            let got = xor16(&read16(&other, &mut o), &ev.corr[gi].ot_recv[lvl].1);
-            let sh_s = xor16(&got, &prefix[gi].masks[lvl]);
-            let (_, _, tl, tr) = agg[gi];
-            let bit = lvl_bit(gi, lvl);
-            shares.extend_from_slice(&sh_s);
-            shares.push((tl ^ bit ^ is_a) as u8);
-            shares.push((tr ^ bit) as u8);
-        }
-        let other = ev.swap(chan, shares.clone());
-        let ok = other.len() == 18*n && (0..n).all(|gi| (0..18).all(|i| {
-            shares[18*gi+i] ^ other[18*gi+i] == expected(gi)[32+i]
-        }));
-        let peer_ok = ev.swap(chan, vec![ok as u8]);
-        if !ok || peer_ok != [1] { return Err(DkgAbort::CandidateMismatch); }
-        let next: Vec<([u8; 16], bool, bool, Vec<[u8; 16]>, Vec<bool>)> = par_map(n, |gi| {
-            let o = 18 * gi;
-            let cws: [u8; 16] = xor16(&shares[o..o + 16].try_into().unwrap(), &other[o..o + 16].try_into().unwrap());
-            let cwl = (shares[o + 16] ^ other[o + 16]) & 1 == 1;
-            let cwr = (shares[o + 17] ^ other[o + 17]) & 1 == 1;
-            let (ns, nt) = advance_level(&kids[gi], &ts_v[gi], &cws, cwl, cwr);
-            (cws, cwl, cwr, ns, nt)
-        });
-        for (gi, (cws, cwl, cwr, ns, nt)) in next.into_iter().enumerate() {
-            t_packed[gi] |= ((cwl as u64) << (2 * lvl)) | ((cwr as u64) << (2 * lvl + 1));
-            s_cw[gi].push(cws);
+            t_shares[2 * at] = (agg.2 ^ mb ^ is_a) as u8;
+            t_shares[2 * at + 1] = (agg.3 ^ mb) as u8;
+            let r = h_cw(gi, lvl);
+            t_packed[gi] |= (((r[16] & 1) as u64) << (2 * lvl)) | (((r[17] & 1) as u64) << (2 * lvl + 1));
+            s_cw[gi].push(r[..16].try_into().unwrap());
             seeds_v[gi] = ns;
             ts_v[gi] = nt;
         }
+    }
+    if depth > 0 {
+        let (cand_tag, my_tag, peer_tag) = if is_a { (TAG_CAND_TO_A, TAG_SHARES_A, TAG_SHARES_B) } else { (TAG_CAND_TO_B, TAG_SHARES_B, TAG_SHARES_A) };
+        let other = ev.swap(chan, cand_msg);
+        let ok = other.len() == 32 * n * depth && batch_digest(cand_tag, &sh, base, n, &other)[..] == from_h[n * per_msg..];
+        let peer_ok = ev.swap(chan, vec![ok as u8]);
+        if !ok || peer_ok != [1] { return Err(DkgAbort::CandidateMismatch); }
+        // Receive: M_{my_bit} xor r_delta = peer's aggregate on side not-alpha, under the peer's mask. My share of
+        // the level's correction word and control bits, and the share the peer must hold if H's word is the true one.
+        let mut shares = Vec::with_capacity(PREFIX_RECEIPT * n * depth);
+        let mut peer_shares = Vec::with_capacity(PREFIX_RECEIPT * n * depth);
+        for gi in 0..n {
+            for lvl in 0..depth {
+                let at = gi * depth + lvl;
+                let mut o = 32 * at + 16 * lvl_bit(gi, lvl) as usize;
+                let got = xor16(&read16(&other, &mut o), &ev.corr[gi].ot_recv[lvl].1);
+                let start = shares.len();
+                shares.extend_from_slice(&xor16(&got, &prefix[gi].masks[lvl]));
+                shares.extend_from_slice(&t_shares[2 * at..2 * at + 2]);
+                let r = h_cw(gi, lvl);
+                peer_shares.extend((0..PREFIX_RECEIPT).map(|i| shares[start + i] ^ r[i]));
+            }
+        }
+        let theirs = ev.swap(chan, batch_digest(my_tag, &sh, base, n, &shares).to_vec());
+        let ok = theirs == batch_digest(peer_tag, &sh, base, n, &peer_shares);
+        let peer_ok = ev.swap(chan, vec![ok as u8]);
+        if !ok || peer_ok != [1] { return Err(DkgAbort::CandidateMismatch); }
     }
 
     // 6. Leaf: aggregates of leaf words and control bits, then cw = sigma * (T0 -+ C).
@@ -1627,7 +1730,69 @@ mod tests {
         assert_eq!(tr[ROLE_H].recv_bytes, 0);
         assert_eq!(tr[ROLE_A].sent_msgs[ROLE_H] + tr[ROLE_B].sent_msgs[ROLE_H], 0);
         assert_eq!(tr[ROLE_H].sent_msgs, [1, 1, 0]);
-        assert_eq!(tr[ROLE_H].sent_bytes[ROLE_B] as usize, 16 * helper_bytes_b(&sh));
+        assert_eq!(tr[ROLE_H].sent_bytes[ROLE_B] as usize, 16 * helper_bytes_b(&sh) + DIGEST);
+    }
+
+    /// The traffic counters of real runs equal [`batch_cost`], for the 3-process tables, the depth-0 table and the
+    /// verified (MAC-carrying, padded) shape, with the sacrifice on and off. Against the level-by-level protocol on
+    /// the same batch: every byte count is strictly smaller and the evaluator link takes `4` level exchanges instead
+    /// of `4 depth` (unchanged at depth 0, where there is no level). The keys are the dealer's
+    /// (`dkg_keys_equal_dealer_keys` runs the same shapes).
+    #[test]
+    fn batched_levels_cost_matches_the_wire_and_undercuts_level_by_level() {
+        let verified = Shape { mac_payload: true, u_hi_bits: 60 - SHAPES[0].ring_bits(), ..SHAPES[0] };
+        for (si, sh) in SHAPES.into_iter().chain([verified]).enumerate() {
+            for check in [true, false] {
+                let n = 48;
+                let (oa, ob, tr) = run_local_with(sh, 7, n, seeds(90 + si as u8), check, None);
+                assert!(oa.is_ok() && ob.is_ok());
+                let got = DkgCost {
+                    helper_to_a: tr[ROLE_H].sent_bytes[ROLE_A] as usize,
+                    helper_to_b: tr[ROLE_H].sent_bytes[ROLE_B] as usize,
+                    a_to_b: tr[ROLE_A].sent_bytes[ROLE_B] as usize,
+                    b_to_a: tr[ROLE_B].sent_bytes[ROLE_A] as usize,
+                    rounds: tr[ROLE_A].sent_msgs[ROLE_B] as usize,
+                };
+                assert_eq!(tr[ROLE_B].sent_msgs[ROLE_A] as usize, got.rounds);
+                let now = batch_cost(&sh, n, check);
+                assert_eq!(got, now, "shape {sh:?} check {check}");
+                let was = level_by_level_cost(&sh, n, check);
+                let d = sh.k_bits - VDPF_LEAF_BITS;
+                if d == 0 {
+                    assert_eq!(now, was);
+                    continue;
+                }
+                assert!(now.helper_to_a < was.helper_to_a && now.helper_to_b < was.helper_to_b && now.a_to_b < was.a_to_b && now.b_to_a < was.b_to_a);
+                assert_eq!(was.helper_to_a - now.helper_to_a, 32 * n * d - DIGEST);
+                assert_eq!(was.a_to_b - now.a_to_b, PREFIX_RECEIPT * n * d + 2 * d - 2 - DIGEST);
+                assert_eq!((was.rounds, now.rounds), (8 + 2 * check as usize + 4 * d, 12 + 2 * check as usize));
+            }
+        }
+    }
+
+    /// `H`'s correction words now drive the tree expansion, so a word that is not the one the two trees define must
+    /// still be rejected: `H` flips one bit of the last level's word of gate 0, identically for both evaluators.
+    /// Every candidate is computed before that word is applied, so the candidate digests pass; the shares the OTs
+    /// produce at that level XOR to the true word, so both share digests disagree. Likewise a wrong candidate digest
+    /// to `A` alone.
+    #[test]
+    fn rejects_helper_correction_word_that_the_trees_do_not_define() {
+        let sh = SHAPES[0];
+        let d = sh.depth();
+        let mut bad_word = |to_a: &mut Vec<u8>, to_b: &mut Vec<u8>| {
+            let (per_b, pads_b) = helper_layout_b(&sh, 0);
+            assert_eq!(per_b - pads_b, (16 + PREFIX_RECEIPT) * d);
+            to_a[16 * d + PREFIX_RECEIPT * (d - 1) + 3] ^= 0x10;
+            to_b[pads_b + 16 * d + PREFIX_RECEIPT * (d - 1) + 3] ^= 0x10;
+        };
+        let (ra, rb, _) = run_local_with(sh, 0, 4, seeds(95), true, Some(&mut bad_word));
+        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort::CandidateMismatch), Some(DkgAbort::CandidateMismatch)));
+        let mut bad_digest = |to_a: &mut Vec<u8>, _: &mut Vec<u8>| {
+            let last = to_a.len() - 1;
+            to_a[last] ^= 1;
+        };
+        let (ra, rb, _) = run_local_with(sh, 0, 4, seeds(95), true, Some(&mut bad_digest));
+        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort::CandidateMismatch), Some(DkgAbort::CandidateMismatch)));
     }
 
     /// Masks are fresh per gate and per run: two runs with different own seeds give different `r` for the same
