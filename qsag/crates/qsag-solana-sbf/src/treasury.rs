@@ -3,7 +3,7 @@ use pinocchio::{
     AccountView, Address, ProgramResult,
     cpi::{Seed, Signer},
     error::ProgramError,
-    sysvars::{Sysvar, rent::Rent},
+    sysvars::{Sysvar, instructions::{INSTRUCTIONS_ID, Instructions}, rent::Rent},
 };
 use pinocchio_system::instructions::CreateAccountAllowPrefund;
 use qsag_core::{
@@ -211,6 +211,70 @@ fn close(stage: &mut AccountView, refund: &mut AccountView) -> ProgramResult {
     stage.close()
 }
 
+/// A pool spend is only the funding half of an atomic deposit. The recipient's owner is the pool
+/// program, and its canonical pool account commits to `pool_id`; the deposit payload commits to
+/// `id_leaf`. Requiring that exact instruction next makes copying the spend alone a no-op.
+fn require_matching_pool_deposit(
+    id: &Address,
+    vault: &AccountView,
+    recipient: &AccountView,
+    instructions_sysvar: &AccountView,
+    binding: &[u8; POOL_BINDING_BYTES],
+) -> ProgramResult {
+    let bad = || ProgramError::Custom(ERR_POOL_DEPOSIT);
+    let instructions = Instructions::try_from(instructions_sysvar).map_err(|_| bad())?;
+    let current_index = instructions.load_current_index();
+    let current = instructions
+        .load_instruction_at(usize::from(current_index))
+        .map_err(|_| bad())?;
+    // CPI wrappers must not redirect the relative-instruction check to another top-level call.
+    if current.get_program_id() != id {
+        return Err(bad());
+    }
+    let next_index = current_index.checked_add(1).ok_or_else(|| bad())?;
+    let next = instructions
+        .load_instruction_at(usize::from(next_index))
+        .map_err(|_| bad())?;
+    let data = next.get_instruction_data();
+    if !recipient.owned_by(next.get_program_id())
+        || next.num_account_metas() != 5
+        || data.len() != 34
+        || data[0] != 18 // dreggference DEPOSIT_ANON_POOL_LEAF
+        || data[1] != 1 // DEPOSIT_MODE_QSAG_ATOMIC_1TX
+        || data[2..] != binding[32..]
+    {
+        return Err(bad());
+    }
+    let (pool, _) = Address::find_program_address(
+        &[b"anonpool", &binding[..32]],
+        next.get_program_id(),
+    );
+    let pool_acc = next.get_instruction_account_at(0).map_err(|_| bad())?;
+    let vault_acc = next.get_instruction_account_at(1).map_err(|_| bad())?;
+    let qsag_vault_acc = next.get_instruction_account_at(2).map_err(|_| bad())?;
+    let qsag_program_acc = next.get_instruction_account_at(3).map_err(|_| bad())?;
+    let sysvar_acc = next.get_instruction_account_at(4).map_err(|_| bad())?;
+    if !pool_acc.is_writable()
+        || pool_acc.is_signer()
+        || &pool_acc.key != &pool
+        || !vault_acc.is_writable()
+        || vault_acc.is_signer()
+        || &vault_acc.key != recipient.address()
+        || qsag_vault_acc.is_writable()
+        || qsag_vault_acc.is_signer()
+        || &qsag_vault_acc.key != vault.address()
+        || qsag_program_acc.is_writable()
+        || qsag_program_acc.is_signer()
+        || &qsag_program_acc.key != id
+        || sysvar_acc.is_writable()
+        || sysvar_acc.is_signer()
+        || &sysvar_acc.key != &INSTRUCTIONS_ID
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
     let (&op, data) = ix.split_first().ok_or(BAD)?;
     match (op, accounts) {
@@ -248,13 +312,16 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         (SPEND_ATOMIC_1TX, [vault, recipient]) => {
             spend_atomic_1tx(id, vault, recipient, data, None)
         }
-        (SPEND_ATOMIC_1TX_POOL, [vault, recipient]) if data.len() > POOL_BINDING_BYTES => {
+        (SPEND_ATOMIC_1TX_POOL, [vault, recipient, instructions_sysvar])
+            if data.len() > POOL_BINDING_BYTES =>
+        {
             let (binding, spend) = data.split_at(POOL_BINDING_BYTES);
             let binding: &[u8; POOL_BINDING_BYTES] = field(binding, 0);
             // A zero pool id or leaf names no deposit.
             if binding[..32] == [0u8; 32] || binding[32..] == [0u8; 32] {
                 return Err(BAD);
             }
+            require_matching_pool_deposit(id, vault, recipient, instructions_sysvar, binding)?;
             spend_atomic_1tx(id, vault, recipient, spend, Some(binding))
         }
         (OPEN_PQ_STAGE, [writer, vault, stage, system])

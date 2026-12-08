@@ -15,6 +15,34 @@ use crate::node::OperatorId;
 
 /// RFC 8032 Ed448 signing context for all `FraudStatement` signatures.
 pub const SIGN_CONTEXT: &[u8] = b"DRGSLSH1";
+/// RFC 8032 Ed448 signing context for deployment-bound fraud statements.
+pub const DEPLOYMENT_SIGN_CONTEXT: &[u8] = b"DRGSLSH2";
+pub const DEPLOYMENT_STATEMENT_MESSAGE_LEN: usize = 64 + FraudStatement::WIRE_LEN;
+
+/// Verifier-pinned settlement program and cluster genesis of a fraud statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatementDeployment {
+    pub program_id: [u8; 32],
+    pub cluster_genesis: [u8; 32],
+}
+
+impl StatementDeployment {
+    pub const fn new(program_id: [u8; 32], cluster_genesis: [u8; 32]) -> Self {
+        Self { program_id, cluster_genesis }
+    }
+}
+
+/// `program_id || cluster_genesis || canonical_DRGSLSH1_statement`, signed under `DRGSLSH2`.
+pub fn fraud_statement_message_in(
+    deployment: &StatementDeployment,
+    stmt: &FraudStatement,
+) -> [u8; DEPLOYMENT_STATEMENT_MESSAGE_LEN] {
+    let mut out = [0u8; DEPLOYMENT_STATEMENT_MESSAGE_LEN];
+    out[..32].copy_from_slice(&deployment.program_id);
+    out[32..64].copy_from_slice(&deployment.cluster_genesis);
+    out[64..].copy_from_slice(&stmt.to_bytes());
+    out
+}
 
 /// Maximum accepted `aux_evidence` byte length in `FraudProofEnvelope::from_bytes` (`16 MiB`).
 #[cfg(feature = "alloc")]
@@ -167,6 +195,19 @@ impl FraudStatement {
             Err(_) => unreachable!(),
         }
     }
+
+    /// Sign under `DRGSLSH2` over the verifier-pinned deployment and canonical statement.
+    pub fn sign_in(
+        &self,
+        deployment: &StatementDeployment,
+        signing_key: &Ed448SigningKey,
+    ) -> Ed448Signature {
+        let message = fraud_statement_message_in(deployment, self);
+        match signing_key.sign_ctx(DEPLOYMENT_SIGN_CONTEXT, &message) {
+            Ok(sig) => sig,
+            Err(_) => unreachable!(),
+        }
+    }
 }
 
 /// Zero-alloc, SBPFv3-callable strict Ed448 verification of a single [`FraudStatement`].
@@ -178,6 +219,18 @@ pub fn verify_signed_statement(
 ) -> Result<(), IdError> {
     let encoded = stmt.to_bytes();
     pk.verify_ctx_strict(SIGN_CONTEXT, &encoded, sig)
+}
+
+/// Strict Ed448 verification of a deployment-bound statement.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn verify_signed_statement_in(
+    pk: &Ed448VerifyingKey,
+    deployment: &StatementDeployment,
+    stmt: &FraudStatement,
+    sig: &Ed448Signature,
+) -> Result<(), IdError> {
+    let message = fraud_statement_message_in(deployment, stmt);
+    pk.verify_ctx_strict(DEPLOYMENT_SIGN_CONTEXT, &message, sig)
 }
 
 /// Structural equivocation check (no signatures): `stmt_a` and `stmt_b` must carry an
@@ -229,6 +282,30 @@ pub fn resume_statement_cursor<'a>(
     Ed448VerifyCursor::resume_bound(st, SIGN_CONTEXT, &encoded)
 }
 
+/// Begin a resumable verification of a deployment-bound statement.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn begin_statement_cursor_in<'a>(
+    st: &'a mut [u8; ED448_VERIFY_CURSOR_LEN],
+    pk: &Ed448VerifyingKey,
+    deployment: &StatementDeployment,
+    stmt: &FraudStatement,
+    sig: &Ed448Signature,
+) -> Result<Ed448VerifyCursor<'a>, IdError> {
+    let message = fraud_statement_message_in(deployment, stmt);
+    Ed448VerifyCursor::begin(st, pk, DEPLOYMENT_SIGN_CONTEXT, &message, sig)
+}
+
+/// Re-attach to a cursor and prove its deployment and statement binding.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn resume_statement_cursor_in<'a>(
+    st: &'a mut [u8; ED448_VERIFY_CURSOR_LEN],
+    deployment: &StatementDeployment,
+    stmt: &FraudStatement,
+) -> Result<Ed448VerifyCursor<'a>, IdError> {
+    let message = fraud_statement_message_in(deployment, stmt);
+    Ed448VerifyCursor::resume_bound(st, DEPLOYMENT_SIGN_CONTEXT, &message)
+}
+
 /// Zero-alloc, SBPFv3-callable strict Ed448 verification of an equivocation pair bound to
 /// `OperatorId::derive(pk, pq_root) == stmt_a.accused_operator`.
 ///
@@ -253,10 +330,39 @@ pub fn verify_equivocation(
     Ok(())
 }
 
+/// Verify two conflicting statements under one verifier-pinned deployment.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn verify_equivocation_in(
+    pk: &Ed448VerifyingKey,
+    pq_root: &[u8; 32],
+    deployment: &StatementDeployment,
+    stmt_a: &FraudStatement,
+    sig_a: &Ed448Signature,
+    stmt_b: &FraudStatement,
+    sig_b: &Ed448Signature,
+) -> Result<(), IdError> {
+    if OperatorId::derive(pk, pq_root) != stmt_a.accused_operator {
+        return Err(IdError::OperatorIdMismatch);
+    }
+    check_equivocation_pair(stmt_a, stmt_b)?;
+    verify_signed_statement_in(pk, deployment, stmt_a, sig_a)?;
+    verify_signed_statement_in(pk, deployment, stmt_b, sig_b)?;
+    Ok(())
+}
+
 /// Post-quantum attestation of a canonical [`FraudStatement`]. Implemented by the wire crate's
 /// `ML-DSA-44` attestation without coupling this identity crate to a particular PQ implementation.
 pub trait FraudStatementPqAttestation {
     fn verify_fraud_statement(&self, stmt: &FraudStatement) -> bool;
+}
+
+/// Post-quantum attestation verified in a particular deployment.
+pub trait DeploymentFraudStatementPqAttestation {
+    fn verify_fraud_statement_in(
+        &self,
+        deployment: &StatementDeployment,
+        stmt: &FraudStatement,
+    ) -> bool;
 }
 
 /// Zero-alloc conjunctive verification of `OperatorId::derive(pk, pq_root)`, the strict Ed448
@@ -275,6 +381,27 @@ pub fn verify_accused_signed_statement(
     }
     verify_signed_statement(pk, stmt, sig)?;
     if pq.verify_fraud_statement(stmt) {
+        Ok(())
+    } else {
+        Err(IdError::InvalidSignature)
+    }
+}
+
+/// Conjunctive Ed448 + post-quantum verification in a verifier-pinned deployment.
+#[cfg_attr(target_os = "solana", inline(never))]
+pub fn verify_accused_signed_statement_in(
+    pk: &Ed448VerifyingKey,
+    pq_root: &[u8; 32],
+    deployment: &StatementDeployment,
+    stmt: &FraudStatement,
+    sig: &Ed448Signature,
+    pq: &impl DeploymentFraudStatementPqAttestation,
+) -> Result<(), IdError> {
+    if OperatorId::derive(pk, pq_root) != stmt.accused_operator {
+        return Err(IdError::OperatorIdMismatch);
+    }
+    verify_signed_statement_in(pk, deployment, stmt, sig)?;
+    if pq.verify_fraud_statement_in(deployment, stmt) {
         Ok(())
     } else {
         Err(IdError::InvalidSignature)
@@ -319,6 +446,31 @@ impl FraudProofEnvelope {
                     return Err(IdError::EquivocationContextMismatch);
                 }
                 verify_signed_statement(&self.accused_pk, &self.stmt_a, &self.sig_a)
+            }
+        }
+    }
+
+    /// Verify this envelope's Ed448 signatures in a verifier-pinned deployment.
+    pub fn verify_in(&self, deployment: &StatementDeployment) -> Result<(), IdError> {
+        let derived = OperatorId::derive(&self.accused_pk, &self.pq_root);
+        if derived != self.stmt_a.accused_operator {
+            return Err(IdError::OperatorIdMismatch);
+        }
+        match &self.equivocation_b {
+            Some((stmt_b, sig_b)) => verify_equivocation_in(
+                &self.accused_pk,
+                &self.pq_root,
+                deployment,
+                &self.stmt_a,
+                &self.sig_a,
+                stmt_b,
+                sig_b,
+            ),
+            None => {
+                if self.stmt_a.kind == FraudKind::Equivocation {
+                    return Err(IdError::EquivocationContextMismatch);
+                }
+                verify_signed_statement_in(&self.accused_pk, deployment, &self.stmt_a, &self.sig_a)
             }
         }
     }
@@ -441,6 +593,32 @@ impl FraudProofEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deployment_signature_refuses_cross_cluster_replay() {
+        let sk = Ed448SigningKey::from_seed([0x41; 57]);
+        let pk = sk.verifying_key();
+        let domain_a = StatementDeployment::new([0xA1; 32], [0xA2; 32]);
+        let domain_b = StatementDeployment::new([0xB1; 32], [0xB2; 32]);
+        let stmt = FraudStatement {
+            kind: FraudKind::CorruptStreamColumn,
+            epoch: 7,
+            session_id: [0x55; 32],
+            round_or_step: 12,
+            accused_operator: OperatorId([0x66; 32]),
+            payload_digest: [0x77; 32],
+        };
+        let sig = stmt.sign_in(&domain_a, &sk);
+        assert_eq!(verify_signed_statement_in(&pk, &domain_a, &stmt, &sig), Ok(()));
+        assert!(verify_signed_statement_in(&pk, &domain_b, &stmt, &sig).is_err());
+        assert!(verify_signed_statement(&pk, &stmt, &sig).is_err());
+
+        let mut cursor_bytes = [0u8; ED448_VERIFY_CURSOR_LEN];
+        let mut cursor = begin_statement_cursor_in(&mut cursor_bytes, &pk, &domain_a, &stmt, &sig)
+            .expect("begin bound cursor");
+        assert_eq!(cursor.step(u32::MAX), crate::ed448::Ed448VerifyStatus::Accepted);
+        assert!(resume_statement_cursor_in(&mut cursor_bytes, &domain_b, &stmt).is_err());
+    }
 
     #[test]
     fn verify_equivocation_rejects_valid_ed448_signer_not_deriving_accused_operator() {

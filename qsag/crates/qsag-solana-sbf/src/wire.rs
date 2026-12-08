@@ -23,7 +23,8 @@ pub const CLOSE_PQ_STAGE: u8 = 5;
 /// `SPEND_ATOMIC_1TX` whose data starts with a `(pool_id, id_leaf)` pair the signature covers
 /// ([`pool_spend_digest_1tx_with`]): `pool_id[32] || id_leaf[32] || amount_le8 || sig`. A program
 /// that takes this spend as the funding of a deposit reads the pair from the instruction, and
-/// nobody can replay the signature next to another pair.
+/// nobody can replay the signature next to another pair. The treasury also requires the matching
+/// deposit as the next top-level instruction, so the spend cannot strand funds without a note.
 pub const SPEND_ATOMIC_1TX_POOL: u8 = 6;
 /// Bytes of the `(pool_id, id_leaf)` pair leading a [`SPEND_ATOMIC_1TX_POOL`] instruction.
 pub const POOL_BINDING_BYTES: usize = 64;
@@ -76,6 +77,8 @@ pub const ERR_NOT_FROZEN: u32 = 2;
 pub const ERR_LEAF: u32 = 3;
 pub const ERR_JORTS: u32 = 4;
 pub const ERR_GUARD: u32 = 5;
+/// `SPEND_ATOMIC_1TX_POOL` is not immediately followed by its exact matching pool deposit.
+pub const ERR_POOL_DEPOSIT: u32 = 6;
 
 /// Public-key byte size (`2 * n`) for a vault profile ID.
 #[inline]

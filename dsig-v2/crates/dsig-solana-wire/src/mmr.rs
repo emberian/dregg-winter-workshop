@@ -79,15 +79,15 @@ pub fn compute_mmr_root<H: Keccak256Oracle>(h: &H, leaf_count: u64, peaks_bytes:
     h.keccak256(&buf[..len])
 }
 
-/// Initialize a zeroed `1,648 B` `StatementMmrAccumulator` account slice. An all-zero
-/// `pinned_vk_digest` leaves the namespace open; a nonzero digest restricts every later append.
+/// Initialize a zeroed `1,648 B` `StatementMmrAccumulator` account slice. Every namespace has a
+/// nonzero VK pin; open namespaces are not canonical and cannot accept appends.
 pub fn mmr_init<H: Keccak256Oracle>(
     h: &H,
     mmr: &mut [u8],
     namespace: &[u8; 32],
     pinned_vk_digest: &Digest,
 ) -> Result<(), u32> {
-    if mmr.len() != MMR_BYTES {
+    if mmr.len() != MMR_BYTES || pinned_vk_digest == &[0u8; 32] {
         return Err(ERR_INVALID_MMR);
     }
     mmr[0..8].copy_from_slice(MMR_MAGIC);
@@ -115,7 +115,10 @@ pub fn mmr_append<H: Keccak256Oracle>(
         return Err(ERR_INVALID_MMR);
     }
     let pinned = &mmr[MMR_PINNED_VK_DIGEST..MMR_LEAF_COUNT];
-    if pinned.iter().any(|&b| b != 0) && pinned != vk_digest {
+    if pinned == [0u8; 32] {
+        return Err(ERR_INVALID_MMR);
+    }
+    if pinned != vk_digest {
         return Err(ERR_VK_MISMATCH);
     }
     let leaf = hash_stmt_leaf(h, vk_digest, statements_root, batch_count, security_tier);
@@ -279,15 +282,14 @@ mod tests {
     fn mmr_append_and_verify_all_historical_and_recent_leaves() {
         let h = HostKeccak256;
         let mut mmr = [0u8; MMR_BYTES];
-        mmr_init(&h, &mut mmr, &[0xAB; 32], &[0u8; 32]).unwrap();
+        let vk = [0x42u8; 32];
+        mmr_init(&h, &mut mmr, &[0xAB; 32], &vk).unwrap();
 
         #[cfg(feature = "std")]
         let mut tracker = host::HostMmr::new();
 
         for n in 0..40u64 {
-            let mut vk = [0u8; 32];
             let mut sr = [0u8; 32];
-            vk[0..8].copy_from_slice(&n.to_le_bytes());
             sr[0..8].copy_from_slice(&(n ^ 0xDEAD_BEEF).to_le_bytes());
             let idx = mmr_append(&h, &mut mmr, &vk, &sr, 4, 1).unwrap();
             assert_eq!(idx, n);
@@ -350,6 +352,11 @@ mod tests {
         let foreign_vk = [0x24; 32];
         let statements_root = [0xA5; 32];
         let mut mmr = [0u8; MMR_BYTES];
+        assert_eq!(
+            mmr_init(&h, &mut mmr, &[0xAB; 32], &[0u8; 32]),
+            Err(ERR_INVALID_MMR)
+        );
+        assert_eq!(mmr, [0u8; MMR_BYTES]);
         mmr_init(&h, &mut mmr, &[0xAB; 32], &pinned_vk).unwrap();
         let before = mmr;
 

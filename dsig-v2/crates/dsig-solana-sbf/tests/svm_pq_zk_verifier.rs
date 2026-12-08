@@ -421,14 +421,13 @@ impl SvmHarness {
     fn init_mmr(
         &mut self,
         namespace: [u8; 32],
-        pinned_vk_digest: Option<Digest>,
+        pinned_vk_digest: Digest,
     ) -> (Address, TransactionResult) {
-        let mmr_pda = Address::find_program_address(&[MMR_SEED, &namespace], &PROGRAM).0;
+        let mmr_pda =
+            Address::find_program_address(&[MMR_SEED, &namespace, &pinned_vk_digest], &PROGRAM).0;
         let mut ix = vec![OP_INIT_MMR];
         ix.extend_from_slice(&namespace);
-        if let Some(pinned) = pinned_vk_digest {
-            ix.extend_from_slice(&pinned);
-        }
+        ix.extend_from_slice(&pinned_vk_digest);
         let res = self.send_with_cu(vec![self.signer(), rw(mmr_pda), ro(SYSTEM)], ix, None).0;
         (mmr_pda, res)
     }
@@ -618,6 +617,85 @@ fn host_conservation_k4_split_run_verdict_cannot_be_forged() {
 }
 
 #[test]
+fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
+    let (vk_payload, vk_digest, witness, pub_words) = build_zklean_word_shout_circuit();
+    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x1A2B_3C4D);
+    let mut h = SvmHarness::new();
+
+    // A one-lamport donation used to make plain CreateAccount fail permanently for each PDA.
+    let vk_salt = [0xA1; 32];
+    let vk_pda = Address::find_program_address(
+        &[VK_SEED, h.writer.pubkey().as_ref(), &vk_salt],
+        &PROGRAM,
+    )
+    .0;
+    h.svm.airdrop(&vk_pda, 1).unwrap();
+    assert_eq!(h.svm.get_balance(&vk_pda), Some(1));
+    let (created_vk, _, _) = h.upload_vk(vk_salt, &vk_payload);
+    assert_eq!(created_vk, vk_pda);
+    assert_eq!(h.svm.get_account(&vk_pda).unwrap().data[VK_PHASE], PHASE_FROZEN);
+
+    let namespace = [0xA2; 32];
+    let mmr_pda =
+        Address::find_program_address(&[MMR_SEED, &namespace, &vk_digest], &PROGRAM).0;
+    let legacy_address = Address::find_program_address(&[MMR_SEED, &namespace], &PROGRAM).0;
+    let other_vk_address =
+        Address::find_program_address(&[MMR_SEED, &namespace, &[0xEE; 32]], &PROGRAM).0;
+    assert_ne!(mmr_pda, legacy_address);
+    assert_ne!(mmr_pda, other_vk_address);
+    h.svm.airdrop(&mmr_pda, 1).unwrap();
+    assert_eq!(h.svm.get_balance(&mmr_pda), Some(1));
+    let (created_mmr, init_mmr) = h.init_mmr(namespace, vk_digest);
+    assert_eq!(created_mmr, mmr_pda);
+    init_mmr.unwrap();
+
+    let (_, zero_pin) = h.init_mmr([0xA3; 32], [0u8; 32]);
+    custom(zero_pin.unwrap_err(), ERR_INVALID_MMR);
+
+    let stage_salt = [0xA4; 32];
+    let stage_pda = Address::find_program_address(
+        &[STAGE_SEED, h.writer.pubkey().as_ref(), &stage_salt],
+        &PROGRAM,
+    )
+    .0;
+    h.svm.airdrop(&stage_pda, 1).unwrap();
+    assert_eq!(h.svm.get_balance(&stage_pda), Some(1));
+    let (created_stage, _, _) = h.upload_stage_raw(
+        vk_pda,
+        stage_salt,
+        proved.statements_root,
+        proved.batch_count,
+        proved.security_tier,
+        &proved.proof_bytes,
+    );
+    assert_eq!(created_stage, stage_pda);
+    h.freeze_stage(vk_pda, stage_pda).unwrap();
+    let mut cranks = 0;
+    while h.svm.get_account(&stage_pda).unwrap().data[STAGE_PHASE] != PHASE_VERIFIED {
+        h.crank(vk_pda, stage_pda, 1, DEFAULT_ROW_CHUNK as u16).unwrap();
+        cranks += 1;
+        assert!(cranks <= 32, "small proof did not reach PHASE_VERIFIED");
+    }
+    let finalized = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+    assert_receipt(
+        &finalized,
+        vk_digest,
+        proved.statements_root,
+        1,
+        TIER_EVERYDAY80,
+        proved.proof_bytes.len(),
+    );
+    assert!(h.svm.get_account(&stage_pda).is_none(), "stage rent must be refunded");
+    let mmr = h.svm.get_account(&mmr_pda).unwrap();
+    assert_eq!(&mmr.data[MMR_NAMESPACE..MMR_PINNED_VK_DIGEST], &namespace);
+    assert_eq!(&mmr.data[MMR_PINNED_VK_DIGEST..MMR_LEAF_COUNT], &vk_digest);
+    assert_eq!(
+        u64::from_le_bytes(mmr.data[MMR_LEAF_COUNT..MMR_ROOT].try_into().unwrap()),
+        1
+    );
+}
+
+#[test]
 fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
     let (vk_payload, vk_digest, witness, pub_words) = build_zklean_word_shout_circuit();
     let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x1111_2222);
@@ -747,14 +825,14 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
     println!("WprgVk upload: {} txs (freeze={} CU)", vk_upload_cus.len() + 1, vk_freeze_cu);
 
     // Initialize fixed-size 1,648 B MMR accumulator ONCE.
-    let (mmr_pda, mmr_init_res) = h.init_mmr([0xAA; 32], None);
+    let (mmr_pda, mmr_init_res) = h.init_mmr([0xAA; 32], vk_digest);
     let mmr_init_cu = mmr_init_res.unwrap().compute_units_consumed;
     let mmr_rent = h.svm.get_balance(&mmr_pda).unwrap();
     assert_eq!(h.svm.get_account(&mmr_pda).unwrap().data.len(), MMR_BYTES);
     println!("OP_INIT_MMR (1,648 B fixed forever): {} CU (one-time rent={} lamports)", mmr_init_cu, mmr_rent);
     let foreign_vk = [0xEE; 32];
     assert_ne!(foreign_vk, vk_digest);
-    let (foreign_pinned_mmr, foreign_init) = h.init_mmr([0xAD; 32], Some(foreign_vk));
+    let (foreign_pinned_mmr, foreign_init) = h.init_mmr([0xAD; 32], foreign_vk);
     foreign_init.unwrap();
 
     // Profile substeps first on stage A.
@@ -966,7 +1044,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
         (3u8, "B1-6"),
     ];
 
-    let (mmr_pda, mmr_init) = h.init_mmr([0xBB; 32], None);
+    let (mmr_pda, mmr_init) = h.init_mmr([0xBB; 32], vk_digest);
     mmr_init.unwrap();
     let mmr_rent = h.svm.get_balance(&mmr_pda).unwrap();
     let mut host_mmr = HostMmr::new();
@@ -1143,7 +1221,7 @@ fn litesvm_sbfv3_benchmark4_batched_b8_zklean_shout_sub_1_tx_per_statement() {
 
 #[test]
 fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
-    let (vk_payload, _, witness, pub_words) = build_zklean_word_shout_circuit();
+    let (vk_payload, vk_digest, witness, pub_words) = build_zklean_word_shout_circuit();
     let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x5555_6666);
     let vk_view = VkView::parse(&vk_payload).unwrap();
     let rv = vk_view.wprg.row_vars();
@@ -1151,7 +1229,7 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
 
     let mut h = SvmHarness::new();
     let (vk_pda, _, _) = h.upload_vk([31u8; 32], &vk_payload);
-    let (mmr_pda, init_mmr) = h.init_mmr([0xCC; 32], None);
+    let (mmr_pda, init_mmr) = h.init_mmr([0xCC; 32], vk_digest);
     init_mmr.unwrap();
 
     // 1. Wrong statements_root rejected at OP_FREEZE_STAGE, premature cranks/finalizes rejected,
@@ -1698,7 +1776,7 @@ fn run_slbc_on_chain(h: &mut SvmHarness, with_mul: bool, salt: u8) {
     assert!(by_step.iter().any(|(l, _, _)| l == "SlirConst") && by_step.iter().any(|(l, _, _)| l == "SlirWeights"));
     assert!(by_step.iter().all(|&(_, _, mx)| mx <= 1_400_000));
 
-    let (mmr_pda, res) = h.init_mmr([salt.wrapping_add(2); 32], Some(proved.vk_digest));
+    let (mmr_pda, res) = h.init_mmr([salt.wrapping_add(2); 32], proved.vk_digest);
     res.unwrap();
     let meta = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
     assert_receipt(&meta, proved.vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, proved.proof_bytes.len());
