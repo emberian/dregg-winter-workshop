@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// 30-bit native uint32 pointwise RNS operations on canonical 32-bit Montgomery residues (`p < 2^30`).
+// `d` is modulo the prime at `pb_d`, `s` modulo the prime at `pb_s` (equal except for CONVERT), and `v` is a
+// vector modulo the prime at `pb_d` read at `g mod vlen` (so one `R` element can be broadcast over channels).
+//   0 ADD        d = d + s                       1 SUB        d = d - s
+//   2 MULADD_C   d = d + s c_d                   3 SCALE_C    d = d c_d
+//   4 MULADD_V   d = d + s v                     5 MUL_V      d = s v
+//   6 CONVERT    d (+)= [centered_{p_s}(s c_s)]_{p_d} c_d   (flags bit 0: accumulate)
+//   7 MD_FIN     d = (d - s) c_d                 8 NEG        d = -d
+//   9 COPY       d = s                           10 ZERO      d = 0
+//   11 MULADD_VC d = d + s v c_d
+//   12 DOT_CH    d (+)= sum_{c < flags} s[c count + g] v[c count + g]   (c_s != 0: accumulate)
+//   13 BCAST     d = s[g mod vlen] v[g / vlen]   (one `R` element times a per-channel constant)
+// Constants `c_s`, `c_d` are 32-bit Montgomery forms; every product is a Montgomery product.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common32.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer D { uint d[]; };
+layout(set = 0, binding = 1) readonly buffer S { uint s[]; };
+layout(set = 0, binding = 2) readonly buffer V { uint v[]; };
+layout(set = 0, binding = 3) readonly buffer Tab { uint tab[]; };
+layout(push_constant) uniform Push {
+    uint count;
+    uint gx;
+    uint mode;
+    uint pb_d;
+    uint pb_s;
+    uint c_s;
+    uint c_d;
+    uint flags;
+    uint vlen;
+} pc;
+
+void main() {
+    uint g = LINEAR_ID32(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint p = tab[pc.pb_d + TAB32_P], mu = tab[pc.pb_d + TAB32_MU];
+    uint m = pc.mode;
+    if (m == 0u) {
+        d[g] = addmod32(d[g], s[g], p);
+    } else if (m == 1u) {
+        d[g] = submod32(d[g], s[g], p);
+    } else if (m == 2u) {
+        d[g] = addmod32(d[g], montmul32(s[g], pc.c_d, p, mu), p);
+    } else if (m == 3u) {
+        d[g] = montmul32(d[g], pc.c_d, p, mu);
+    } else if (m == 4u) {
+        d[g] = addmod32(d[g], montmul32(s[g], v[g % pc.vlen], p, mu), p);
+    } else if (m == 5u) {
+        d[g] = montmul32(s[g], v[g % pc.vlen], p, mu);
+    } else if (m == 6u) {
+        uint ps = tab[pc.pb_s + TAB32_P], mus = tab[pc.pb_s + TAB32_MU];
+        // Plain residue of `s c_s` modulo `p_s` (a Montgomery product by `c_s`, then one more by `1` to leave
+        // the Montgomery domain), centered into `(-p_s / 2, p_s / 2]`.
+        uint r = montmul32(montmul32(s[g], pc.c_s, ps, mus), 1u, ps, mus);
+        bool neg = r > (ps >> 1);
+        uint mag = neg ? ps - r : r;
+        uint red = mag % p;
+        uint plain = (neg && red != 0u) ? p - red : red;
+        // To the Montgomery domain of `p_d` (`x 2^64 2^-32 = x 2^32`), then times `c_d`.
+        uint y = montmul32(montmul32(plain, tab[pc.pb_d + TAB32_R2], p, mu), pc.c_d, p, mu);
+        d[g] = (pc.flags & 1u) != 0u ? addmod32(d[g], y, p) : y;
+    } else if (m == 7u) {
+        d[g] = montmul32(submod32(d[g], s[g], p), pc.c_d, p, mu);
+    } else if (m == 8u) {
+        uint x = d[g];
+        d[g] = x == 0u ? 0u : p - x;
+    } else if (m == 9u) {
+        d[g] = s[g];
+    } else if (m == 10u) {
+        d[g] = 0u;
+    } else if (m == 11u) {
+        d[g] = addmod32(d[g], montmul32(montmul32(s[g], v[g % pc.vlen], p, mu), pc.c_d, p, mu), p);
+    } else if (m == 12u) {
+        uint acc = pc.c_s != 0u ? d[g] : 0u;
+        for (uint c = 0u; c < pc.flags; c++) {
+            uint idx = c * pc.count + g;
+            acc = addmod32(acc, montmul32(s[idx], v[idx], p, mu), p);
+        }
+        d[g] = acc;
+    } else if (m == 13u) {
+        d[g] = montmul32(s[g % pc.vlen], v[g / pc.vlen], p, mu);
+    }
+}

@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// 30-bit native uint32 key-switching inner product with `R`-sized keys on `k` `R` elements under the automorphism
+// `tau = (X -> X^h, W -> sigma^rot(W))` (`C127Ring::ks_acc_rkey`, one digit, one prime): point
+// `g = blk 18 n + l n + x` reads the digit at `src = blk 18 n + ((l + rot) mod 18) n + perm[x]` and the key at
+// `r = l n + x`, then `u0[g] += d[src] kb[r]`, `u1[g] += d[src] ka[r]` (Montgomery products modulo the prime at `pb`).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common32.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Dg { uint dg[]; };
+layout(set = 0, binding = 1) readonly buffer KB { uint kb[]; };
+layout(set = 0, binding = 2) readonly buffer KA { uint ka[]; };
+layout(set = 0, binding = 3) buffer U0 { uint u0[]; };
+layout(set = 0, binding = 4) buffer U1 { uint u1[]; };
+layout(set = 0, binding = 5) readonly buffer Perm { uint perm[]; };
+layout(set = 0, binding = 6) readonly buffer Tab { uint tab[]; };
+layout(push_constant) uniform Push {
+    uint count;
+    uint gx;
+    uint n;
+    uint rot;
+    uint pb;
+} pc;
+
+void main() {
+    uint g = LINEAR_ID32(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint p = tab[pc.pb + TAB32_P], mu = tab[pc.pb + TAB32_MU];
+    uint rl = 18u * pc.n;
+    uint blk = g / rl, r = g - blk * rl;
+    uint l = r / pc.n, x = r - l * pc.n;
+    uint ls = l + pc.rot;
+    ls = ls >= 18u ? ls - 18u : ls;
+    uint dv = dg[blk * rl + ls * pc.n + perm[x]];
+    u0[g] = addmod32(u0[g], montmul32(dv, kb[r], p, mu), p);
+    u1[g] = addmod32(u1[g], montmul32(dv, ka[r], p, mu), p);
+}
