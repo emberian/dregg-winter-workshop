@@ -32,6 +32,9 @@
 //!   the `dsig-catena` crate from the upstream catena-lang compiler) and catgrad hypergraphs:
 //!   lowered dynamically via `dsigc` to one `Optic + Shout` proof, and emitted back as `panLang`
 //!   source.
+//! * [`umem_ports`]: a region kernel bound to `Umem` pages by coeffect-typed ports (`!` ROM cells
+//!   shared freely, RAM cells owned by one reader and one writer, one-shot RAM values graded
+//!   `One`), proved as one `Optic + Shout` step from pre-page images to post-page images.
 //! * [`slotted_egraph`]: Slotted E-Graphs + Cranelift-style Acyclic E-Graphs (`AeGraph`),
 //!   multi-backend cost-model extraction, and RFC 8949 §4.2 `dCBOR` certificates (`EqSatCert`).
 //!
@@ -54,6 +57,7 @@ pub mod seeded_garble_lut;
 pub mod shout_lookup;
 pub mod slotted_egraph;
 pub mod ternary_bonsai;
+pub mod umem_ports;
 pub mod zero_copy_parser;
 
 pub use coeffects::{
