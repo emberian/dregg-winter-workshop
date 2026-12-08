@@ -23,6 +23,7 @@ members = [
     "dsig-v2/crates/dsig-sheetpan",
     "dsig-v2/crates/dsig-catena",
     "dsig-v2/crates/dsig-circle-p256",
+    "dsig-v2/crates/dsig-solana-wire",
 
     # qsag (edition 2024)
     "qsag/crates/qsag-core",
@@ -39,6 +40,7 @@ members = [
     "qsag/crates/qsag-quorum",
 
     # panzk (edition 2024)
+    "panzk/crates/panzk-app-glue",
     "panzk/crates/panzk-passkey-wasm",
     "panzk/crates/panzk-passkey",
     "panzk/crates/panzk-passkey-vectors",
@@ -47,14 +49,10 @@ members = [
     "panzk/crates/panzk-zktls",
     "panzk/crates/panzk-zkvm",
 
-    # aikwua (edition 2024)
-    "aikwua/crates/aikwua-telemetry",
-
     # hfhss (edition 2021)
     "hfhss/crates/bonsai-lora",
     "hfhss/crates/bonsai-model",
     "hfhss/crates/dark-3pc-core",
-    "hfhss/crates/dark-fhe-active",
     "hfhss/crates/dark-nonlin",
     "hfhss/crates/dark-pcg-custody",
     "hfhss/crates/dark-pouw",
@@ -62,7 +60,6 @@ members = [
     "hfhss/crates/hfhss-wire",
     "hfhss/crates/hfhss-wire-wasm",
     "hfhss/crates/share-fountain",
-    "hfhss/crates/witness-enc",
 
     # dreggference (edition 2021)
     "dreggference/crates/dreggference-wire",
@@ -95,6 +92,7 @@ members = [
 # and external differential validation / benchmark / fuzz harnesses.
 exclude = [
     "qsag/crates/qsag-solana-sbf",
+    "dsig-v2/crates/dsig-solana-sbf",
     "qsag/aeneas/qsag-verified",
     "qsag/aeneas/qsag-whir-verified",
     "qsag/fuzz",
@@ -107,6 +105,10 @@ exclude = [
     "hfhss/spikes",
     "hfhss/spikes/fhe_native/xorand_ddlgn",
     "aikwua/probe/we/pir-scan",
+    # Archived research islands (no callers here; build standalone with --manifest-path): docs/ARCHIVED_CRATES.md
+    "aikwua/crates/aikwua-telemetry",
+    "hfhss/crates/dark-fhe-active",
+    "hfhss/crates/witness-enc",
 ]
 
 [workspace.package]
@@ -165,6 +167,7 @@ qsag-cred = { path = "qsag/crates/qsag-cred", default-features = false }
 qsag-policy = { path = "qsag/crates/qsag-policy", default-features = false }
 qsag-quorum = { path = "qsag/crates/qsag-quorum", default-features = false }
 
+panzk-app-glue = { path = "panzk/crates/panzk-app-glue" }
 panzk-passkey-wasm = { path = "panzk/crates/panzk-passkey-wasm" }
 panzk-passkey = { path = "panzk/crates/panzk-passkey" }
 panzk-passkey-vectors = { path = "panzk/crates/panzk-passkey-vectors" }
@@ -173,12 +176,9 @@ panzk-xorand = { path = "panzk/crates/panzk-xorand" }
 panzk-zktls = { path = "panzk/crates/panzk-zktls" }
 panzk-zkvm = { path = "panzk/crates/panzk-zkvm" }
 
-aikwua-telemetry = { path = "aikwua/crates/aikwua-telemetry" }
-
 bonsai-lora = { path = "hfhss/crates/bonsai-lora" }
 bonsai-model = { path = "hfhss/crates/bonsai-model" }
 dark-3pc-core = { path = "hfhss/crates/dark-3pc-core" }
-dark-fhe-active = { path = "hfhss/crates/dark-fhe-active" }
 dark-nonlin = { path = "hfhss/crates/dark-nonlin" }
 dark-pcg-custody = { path = "hfhss/crates/dark-pcg-custody" }
 dark-pouw = { path = "hfhss/crates/dark-pouw" }
@@ -186,7 +186,6 @@ dark-ram = { path = "hfhss/crates/dark-ram" }
 hfhss-wire = { path = "hfhss/crates/hfhss-wire", default-features = false }
 hfhss-wire-wasm = { path = "hfhss/crates/hfhss-wire-wasm" }
 share-fountain = { path = "hfhss/crates/share-fountain" }
-witness-enc = { path = "hfhss/crates/witness-enc" }
 
 dreggference-wire = { path = "dreggference/crates/dreggference-wire", default-features = false }
 dreggference-sdk = { path = "dreggference/crates/dreggference-sdk" }
@@ -260,6 +259,3 @@ panic = "abort"
 
 [profile.test]
 opt-level = 3
-
-[profile.test.package.witness-enc]
-opt-level = 2

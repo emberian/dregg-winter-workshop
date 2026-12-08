@@ -1,14 +1,15 @@
 [package]
 name = "aikwua-telemetry"
 description = "Hiding zero-knowledge cumulative state-chain proofs of anti-kleptographic post-quantum meter telemetry over dsig-v2"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-publish.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
 
 [dependencies]
-# Linked against the unified workshop dsig-v2 crates.
-dsig-field = { workspace = true, features = ["std"] }
-dsig-piop = { workspace = true }
-dsig-realcrypto = { workspace = true }
-dsig-whir = { workspace = true }
+# Resolved by path: this crate is built standalone, not as a member of the workspace that owns
+# the dsig-v2 crates.
+dsig-field = { path = "../../../dsig-v2/crates/dsig-field", features = ["std"] }
+dsig-piop = { path = "../../../dsig-v2/crates/dsig-piop" }
+dsig-realcrypto = { path = "../../../dsig-v2/crates/dsig-realcrypto" }
+dsig-whir = { path = "../../../dsig-v2/crates/dsig-whir" }

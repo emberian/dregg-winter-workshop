@@ -128,16 +128,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aikwua-telemetry"
-version = "0.1.0"
-dependencies = [
- "dsig-field",
- "dsig-piop",
- "dsig-realcrypto",
- "dsig-whir",
-]
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -218,18 +208,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ark-bls12-381"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3df4dcc01ff89867cd86b0da835f23c3f02738353aaee7dde7495af71363b8d5"
-dependencies = [
- "ark-ec 0.5.0",
- "ark-ff 0.5.0",
- "ark-serialize 0.5.0",
- "ark-std 0.5.0",
-]
-
-[[package]]
 name = "ark-bn254"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -286,7 +264,6 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",
- "rayon",
  "zeroize",
 ]
 
@@ -327,7 +304,6 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "paste",
- "rayon",
  "zeroize",
 ]
 
@@ -403,7 +379,6 @@ dependencies = [
  "educe",
  "fnv",
  "hashbrown 0.15.5",
- "rayon",
 ]
 
 [[package]]
@@ -429,7 +404,6 @@ dependencies = [
  "arrayvec",
  "digest 0.10.7",
  "num-bigint",
- "rayon",
 ]
 
 [[package]]
@@ -472,14 +446,7 @@ checksum = "246a225cc6131e9ee4f24619af0f19d67761fff15d7ccc22e42b80846e69449a"
 dependencies = [
  "num-traits",
  "rand 0.8.8",
- "rayon",
 ]
-
-[[package]]
-name = "array-const-fn-init"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
 
 [[package]]
 name = "arrayref"
@@ -597,9 +564,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.19.0"
+version = "1.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+checksum = "b281d307588d634de920874890732659e2e7672f72b5e10e81badc1a8a83621e"
 dependencies = [
  "aws-lc-sys",
  "zeroize",
@@ -607,9 +574,9 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.47.0"
+version = "0.45.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+checksum = "9bff6c3b54fad79a2e60b8102caf565819711497c1f5f092f49508e2f5c31b27"
 dependencies = [
  "cc",
  "cmake",
@@ -759,6 +726,7 @@ dependencies = [
  "dark-pouw",
  "dragons-breath-core",
  "dregg-id",
+ "dsig-field",
  "getrandom 0.2.17",
  "serde",
  "serde_json",
@@ -1141,6 +1109,16 @@ dependencies = [
 
 [[package]]
 name = "core-foundation"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
+name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
@@ -1367,13 +1345,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dark-fhe-active"
-version = "0.1.0"
-dependencies = [
- "dark-pouw",
-]
-
-[[package]]
 name = "dark-nonlin"
 version = "0.1.0"
 dependencies = [
@@ -1401,6 +1372,7 @@ dependencies = [
  "dregg-id",
  "hfhss-benches",
  "hfhss-wire",
+ "qsag-cred",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
@@ -1738,6 +1710,7 @@ dependencies = [
  "dragons-breath-core",
  "dregg-id",
  "dregg-onion",
+ "dregg-tab",
  "dsig-field",
  "dsig-hypergraph",
  "getrandom 0.2.17",
@@ -1754,6 +1727,7 @@ dependencies = [
  "blake3",
  "cpufeatures 0.3.1",
  "dregg-id",
+ "dreggference-wire",
  "getrandom 0.2.17",
  "libm",
  "sha3 0.10.9",
@@ -1775,6 +1749,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
+ "dsig-field",
  "ed448-goldilocks-plus",
  "rand 0.8.8",
  "rand_chacha 0.3.1",
@@ -1791,6 +1766,7 @@ dependencies = [
  "chacha20 0.9.1",
  "chacha20poly1305",
  "dregg-id",
+ "dregg-tab",
  "dsig-binfield",
  "dsig-field",
  "dsig-slab",
@@ -1803,6 +1779,9 @@ dependencies = [
 [[package]]
 name = "dregg-tab"
 version = "0.1.0"
+dependencies = [
+ "dsig-field",
+]
 
 [[package]]
 name = "dreggference-node"
@@ -1816,6 +1795,8 @@ dependencies = [
  "dark-3pc-core",
  "dark-pouw",
  "dregg-id",
+ "dregg-onion",
+ "dreggference-node",
  "dreggference-sdk",
  "dreggference-wire",
  "dsig-field",
@@ -1825,7 +1806,10 @@ dependencies = [
  "litesvm",
  "p256 0.13.2",
  "panzk-passkey",
+ "panzk-zkvm",
+ "qsag-accel",
  "qsag-core",
+ "qsag-cred",
  "rand_core 0.6.4",
  "rayon",
  "serde",
@@ -1863,9 +1847,11 @@ dependencies = [
  "dragons-breath-core",
  "dreggference-node",
  "dreggference-wire",
+ "dsig-solana-wire",
  "ed25519-dalek 2.2.0",
  "litesvm",
  "litesvm-token",
+ "qsag-cred",
  "share-fountain",
  "solana-account",
  "solana-address 2.8.0",
@@ -1893,7 +1879,9 @@ dependencies = [
  "dsig-field",
  "ed25519-dalek 2.2.0",
  "hfhss-wire",
+ "qsag-accel",
  "qsag-core",
+ "qsag-cred",
  "sha2 0.10.9",
 ]
 
@@ -1965,11 +1953,6 @@ name = "dsig-dark-coord"
 version = "0.1.0"
 dependencies = [
  "aes",
- "ark-bls12-381",
- "ark-ec 0.5.0",
- "ark-ff 0.5.0",
- "ark-poly 0.5.0",
- "ark-serialize 0.5.0",
  "blake3",
  "dsig-certs",
  "dsig-field",
@@ -2064,8 +2047,8 @@ dependencies = [
  "dsig-compress",
  "dsig-field",
  "dsig-keccak-gkr",
+ "dsig-realcrypto",
  "dsig-slab",
- "panzk-zkvm",
 ]
 
 [[package]]
@@ -2079,6 +2062,14 @@ dependencies = [
  "dsig-realcrypto",
  "dsig-ring-switch",
  "dsig-twist",
+ "dsig-vulkan",
+]
+
+[[package]]
+name = "dsig-solana-wire"
+version = "0.1.0"
+dependencies = [
+ "pinocchio 0.12.0",
 ]
 
 [[package]]
@@ -2786,9 +2777,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-net"
-version = "0.26.4"
+version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
+checksum = "e2295ed2f9c31e471e1428a8f88a3f0e1f4b27c15049592138d1eebe9c35b183"
 dependencies = [
  "async-trait",
  "cfg-if",
@@ -2810,9 +2801,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-proto"
-version = "0.26.4"
+version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
+checksum = "0bab31817bfb44672a252e97fe81cd0c18d1b2cf892108922f6818820df8c643"
 dependencies = [
  "data-encoding",
  "idna",
@@ -2830,9 +2821,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-resolver"
-version = "0.26.4"
+version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e847eb9a1b4e6bd038c2ff9400aff8ba02b450baa7f691bc56359c9af0418145"
+checksum = "f0d58d28879ceecde6607729660c2667a081ccdc082e082675042793960f178c"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -4010,6 +4001,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "panzk-app-glue"
+version = "0.1.0"
+dependencies = [
+ "dsig-realcrypto",
+ "panzk-voleith",
+ "panzk-xorand",
+]
+
+[[package]]
 name = "panzk-passkey"
 version = "0.1.0"
 dependencies = [
@@ -4022,7 +4022,6 @@ dependencies = [
  "dsig-slab",
  "dsig-whir",
  "flate2",
- "panzk-voleith",
  "panzk-xorand",
  "serde_json",
  "zeroize",
@@ -4087,12 +4086,12 @@ dependencies = [
 name = "panzk-zktls"
 version = "0.1.0"
 dependencies = [
+ "dreggference-wire",
  "dsig-binfield",
  "dsig-field",
+ "dsig-realcrypto",
  "dsig-slab",
- "panzk-voleith",
- "panzk-xorand",
- "panzk-zkvm",
+ "qsag-cred",
 ]
 
 [[package]]
@@ -4101,15 +4100,22 @@ version = "0.1.0"
 dependencies = [
  "dark-pouw",
  "dregg-id",
+ "dregg-tab",
+ "dreggference-wire",
  "dsig-binfield",
  "dsig-compress",
+ "dsig-dark-coord",
  "dsig-field",
+ "dsig-hypergraph",
  "dsig-piop",
  "dsig-realcrypto",
+ "dsig-sheetpan",
  "dsig-slab",
  "dsig-twist",
+ "panzk-app-glue",
  "panzk-voleith",
  "panzk-xorand",
+ "panzk-zktls",
  "qsag-cred",
 ]
 
@@ -4371,10 +4377,22 @@ version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cababcb62a2e739c7078ae16eda02789a6e3edd21bbdded864e85c38a7914d"
 dependencies = [
- "solana-account-view",
+ "solana-account-view 2.1.0",
  "solana-address 2.8.0",
  "solana-define-syscall 5.4.0",
  "solana-instruction-view",
+ "solana-program-error",
+]
+
+[[package]]
+name = "pinocchio"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "402c0799a02d9b979837f50cade9f758898813430873542b87a62aaa3d56022a"
+dependencies = [
+ "solana-account-view 3.0.0",
+ "solana-address 2.8.0",
+ "solana-define-syscall 5.4.0",
  "solana-program-error",
 ]
 
@@ -4470,15 +4488,13 @@ dependencies = [
 
 [[package]]
 name = "prefix-trie"
-version = "0.10.2"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77fe9ec8fb906114b52bc2e9aa142ac11817d0fcd33a32fb2feb94d823ad9a4d"
+checksum = "4cf6e3177f0684016a5c209b00882e15f8bdd3f3bb48f0491df10cd102d0c6e7"
 dependencies = [
- "array-const-fn-init",
  "either",
  "ipnet",
  "num-traits",
- "smallvec",
 ]
 
 [[package]]
@@ -5157,11 +5173,11 @@ dependencies = [
 
 [[package]]
 name = "rustls-platform-verifier"
-version = "0.7.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
+checksum = "26d1e2536ce4f35f4846aa13bff16bd0ff40157cdb14cc056c7b14ba41233ba0"
 dependencies = [
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-foundation-sys",
  "jni",
  "log",
@@ -5178,9 +5194,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-platform-verifier-android"
-version = "0.2.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
+checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
 
 [[package]]
 name = "rustls-webpki"
@@ -5290,7 +5306,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
  "bitflags",
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-foundation-sys",
  "libc",
  "security-framework-sys",
@@ -5523,6 +5539,7 @@ dependencies = [
  "dark-nonlin",
  "dark-pouw",
  "dregg-id",
+ "dreggference-wire",
  "getrandom 0.2.17",
  "serde",
  "sha2 0.10.9",
@@ -5644,6 +5661,16 @@ name = "solana-account-view"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1acd7ff34cf7f09e238921b5aa64d9e517b2e92642c153a5dc15d99c8e25af3d"
+dependencies = [
+ "solana-address 2.8.0",
+ "solana-program-error",
+]
+
+[[package]]
+name = "solana-account-view"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d648359fbdc962a6d4435b8a05b6f4920fa9ea2c12bb92d0284c7eefb81551f"
 dependencies = [
  "solana-address 2.8.0",
  "solana-program-error",
@@ -6163,7 +6190,7 @@ version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ab7a27d0c4214b9f7389c3dd00b68c93093a67f1dcc5b7893aebe299bbcbb47"
 dependencies = [
- "solana-account-view",
+ "solana-account-view 2.1.0",
  "solana-address 2.8.0",
  "solana-define-syscall 5.4.0",
  "solana-program-error",
@@ -7282,7 +7309,7 @@ dependencies = [
  "num-derive 0.5.1",
  "num-traits",
  "num_enum",
- "pinocchio",
+ "pinocchio 0.11.2",
  "solana-account-info",
  "solana-address 2.8.0",
  "solana-instruction 3.5.1",
@@ -7328,9 +7355,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7722274f4c697c3db5d6a3165f0ad5c2fb53ad14f1d1ab6dcfcfbd56e0c151f"
 dependencies = [
  "bytemuck",
- "pinocchio",
+ "pinocchio 0.11.2",
  "solana-account-info",
- "solana-account-view",
+ "solana-account-view 2.1.0",
  "solana-address 2.8.0",
  "solana-curve25519",
  "solana-instruction 3.5.1",
@@ -7543,12 +7570,12 @@ dependencies = [
 
 [[package]]
 name = "system-configuration"
-version = "0.8.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
 dependencies = [
  "bitflags",
- "core-foundation",
+ "core-foundation 0.9.4",
  "system-configuration-sys",
 ]
 
@@ -8154,9 +8181,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-root-certs"
-version = "1.0.12"
+version = "1.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+checksum = "b96554aa2acc8ccdb7e1c9a58a7a68dd5d13bccc69cd124cb09406db612a1c9b"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -8397,28 +8424,6 @@ name = "wit-bindgen"
 version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f17a85883d4e6d00e8a97c586de764dabcc06133f7f1d55dce5cdc070ad7fe59"
-
-[[package]]
-name = "witness-enc"
-version = "0.1.0"
-dependencies = [
- "aes-gcm-siv",
- "anyhow",
- "ark-bn254 0.5.0",
- "ark-ec 0.5.0",
- "ark-ff 0.5.0",
- "ark-poly 0.5.0",
- "ark-serialize 0.5.0",
- "ark-std 0.5.0",
- "num-bigint",
- "num-rational",
- "panzk-xorand",
- "rand 0.8.8",
- "rand_chacha 0.3.1",
- "rayon",
- "sha2 0.10.9",
- "sha3 0.10.9",
-]
 
 [[package]]
 name = "wnaf"

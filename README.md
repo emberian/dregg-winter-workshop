@@ -2,7 +2,7 @@
 
 Unified R&D workshop for post-quantum custody, zero-knowledge spines, and confidential inference.
 
-Each flagship research repository lives in its own top-level directory with full Git commit history preserved (`git subtree`), wired together into a single Cargo workspace (`resolver = "3"`, 60 workspace member crates) with zero cross-repo network git fetches during development, plus deterministic standalone export tooling (`scripts/release_over_wall.py`) for over-the-wall per-repository releases.
+Each flagship research repository lives in its own top-level directory with full Git commit history preserved (`git subtree`), wired together into a single Cargo workspace (`resolver = "3"`, 66 workspace member crates), plus deterministic standalone export tooling (`scripts/release_over_wall.py`) for over-the-wall per-repository releases.
 
 ## Workshop Layout
 
@@ -32,7 +32,7 @@ dsig-v2
 
 ## Building & Checking
 
-Check all 60 workspace member crates at once from the root:
+Check all 66 workspace member crates at once from the root:
 
 ```bash
 cargo check --workspace
@@ -44,6 +44,12 @@ Standalone `#![no_std]` Solana SBF programs and formal extraction crates are kep
 cargo check --manifest-path dreggference/crates/dreggference-program/Cargo.toml
 cargo check --manifest-path dreggference/crates/dreggference-col-dispute/Cargo.toml
 cargo check --manifest-path qsag/crates/qsag-solana-sbf/Cargo.toml
+```
+
+Research crates that no workspace member depends on are archived the same way: listed in `[workspace].exclude`, left in place and buildable on their own. [docs/ARCHIVED_CRATES.md](docs/ARCHIVED_CRATES.md) lists them, why each was archived and what covers the same ground:
+
+```bash
+cargo test --locked --release --manifest-path hfhss/crates/witness-enc/Cargo.toml
 ```
 
 ## Over-the-Wall Standalone Releases
