@@ -11,6 +11,7 @@ import PanZk.Pancake.Codec
 import PanZk.Layerless.WprgEmit
 import PanZk.Layerless.PermutedConservationSlab
 import PanZk.Bushel.CompiledExamples
+import PanZk.Bushel.SaltedLeafSlab
 import PanZk.ZkTls.ChaChaPolyEmit
 
 open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.WordCompile
@@ -46,6 +47,10 @@ open Dsig.Compiler.RegionDescriptor
 * `panzk-zkvm-emit bushel-tab OUT.wprog`:
   write the compiled circuit of the tab escrow (`PanZk.Bushel.Examples.tabProg`, through
   `PanZk.Bushel.Compiler`) as `WPRG` v1 bytes; `tabProgCert` and `tab_prog_fits` cover them.
+* `panzk-zkvm-emit bushel-salted-cell-op OUT.slbc`:
+  write the hidden-value balance operation on one cell of a shared salted object
+  (`PanZk.Bushel.SaltedLeafSlab.cellOpLeg`) as `SLBC` bytes; `cellOpLeg_sound` and
+  `cellOpTurn_sound` cover them.
 * `panzk-zkvm-emit sorted-gap-nft-artifacts OUT_DIR`:
   write the sorted-gap nullifier tree circuits (`PanZk.Zkvm.SortedGapNftSlabEmit`) as `SLBC`:
   `gap_frame.slbc`, `gap_bridge_{leaf,node}.slbc` and `gap_lane_d{1..40}.slbc`;
@@ -204,6 +209,12 @@ def main (args : List String) : IO UInt32 := do
     let wc := PanZk.Bushel.opCircuit src PanZk.Bushel.Examples.tabProgBody
     IO.FS.writeBinFile outPath PanZk.Bushel.Examples.tabWprg
     IO.println s!"BUSHEL-TAB -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputOffset={wc.outputOffset}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, nvars={src.L.nvars}, ncells={src.L.ncells})"
+    return 0
+  | ["bushel-salted-cell-op", outPath] =>
+    let sc := PanZk.Bushel.SaltedLeafSlab.cellOpLeg
+    let bytes := PanZk.Bushel.SaltedLeafSlab.cellOpLegSlbc
+    IO.FS.writeBinFile outPath bytes
+    IO.println s!"BUSHEL-SALTED-CELL-OP -> {outPath} (words={sc.numWords}, pubIo={sc.pubIoWords.length}, andRows={sc.andRows.length}, bytes={bytes.size})"
     return 0
   | ["sorted-gap-nft-artifacts", outDir] =>
     PanZk.Zkvm.SortedGapNftSlabEmit.writeArtifacts outDir

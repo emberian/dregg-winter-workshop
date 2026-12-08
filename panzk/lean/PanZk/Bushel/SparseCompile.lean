@@ -79,7 +79,7 @@ theorem getD_map_at (store : Nat → BitVec 64) (ks : List Nat) (j : Nat) (h : j
 /-! ## Reading and writing the touched cells -/
 
 /-- The words of a store at the listed cells. -/
-def project (store : Nat → BitVec 64) (cellMap : List Nat) : List (BitVec 64) :=
+def project {V : Type} (store : Nat → V) (cellMap : List Nat) : List V :=
   cellMap.map store
 
 /-- Write the listed cells: `vs[j]` to cell `ks[j]`. -/
@@ -119,7 +119,7 @@ theorem scatter_getD (store : Nat → BitVec 64) : ∀ (ks : List Nat) (vs : Lis
 
 /-! ## Batches of writes with distinct keys -/
 
-theorem updAll_skip : ∀ (kvs : List (Nat × BitVec 64)) (w : Nat → BitVec 64) (i : Nat),
+theorem updAll_skip {V : Type} : ∀ (kvs : List (Nat × V)) (w : Nat → V) (i : Nat),
     (∀ e ∈ kvs, e.1 ≠ i) → updAll w kvs i = w i
   | [], _, _, _ => rfl
   | (k, v) :: r, w, i, h => by
@@ -127,8 +127,8 @@ theorem updAll_skip : ∀ (kvs : List (Nat × BitVec 64)) (w : Nat → BitVec 64
     rw [updAll_skip r (upd w k v) i fun e he => h e (List.mem_cons_of_mem _ he)]
     exact ite_neg' (fun e => h (k, v) List.mem_cons_self e.symm) _ _
 
-theorem updAll_last : ∀ (kvs : List (Nat × BitVec 64)) (w : Nat → BitVec 64) (k : Nat)
-    (v : BitVec 64), w k = v → (∀ e ∈ kvs, e.1 = k → e.2 = v) → updAll w kvs k = v
+theorem updAll_last {V : Type} : ∀ (kvs : List (Nat × V)) (w : Nat → V) (k : Nat)
+    (v : V), w k = v → (∀ e ∈ kvs, e.1 = k → e.2 = v) → updAll w kvs k = v
   | [], _, _, _, hw, _ => hw
   | (k', v') :: r, w, k, v, hw, h => by
     show updAll (upd w k' v') r k = v
@@ -140,8 +140,8 @@ theorem updAll_last : ∀ (kvs : List (Nat × BitVec 64)) (w : Nat → BitVec 64
     · rw [ite_neg' e]
       exact hw
 
-theorem updAll_hit : ∀ (kvs : List (Nat × BitVec 64)) (w : Nat → BitVec 64) (k : Nat)
-    (v : BitVec 64), (k, v) ∈ kvs → (∀ e ∈ kvs, e.1 = k → e.2 = v) → updAll w kvs k = v
+theorem updAll_hit {V : Type} : ∀ (kvs : List (Nat × V)) (w : Nat → V) (k : Nat)
+    (v : V), (k, v) ∈ kvs → (∀ e ∈ kvs, e.1 = k → e.2 = v) → updAll w kvs k = v
   | [], _, _, _, hm, _ => by simp at hm
   | (k', v') :: r, w, k, v, hm, h => by
     show updAll (upd w k' v') r k = v
@@ -178,10 +178,10 @@ theorem updAll_writes_eq_scatter (store : Nat → BitVec 64) (ks : List Nat)
 
 section Merkle
 
-variable {D : Type} (leaf : BitVec 64 → D) (node : D → D → D)
+variable {D V : Type} (leaf : V → D) (node : D → D → D)
 
 /-- **An accepted path has one sibling per level.** -/
-theorem mfold_some_length : ∀ (d k : Nat) (v : BitVec 64) (path : List D) (r : D),
+theorem mfold_some_length : ∀ (d k : Nat) (v : V) (path : List D) (r : D),
     mfold leaf node d k v path = some r → path.length = d
   | 0, _, _, [], _, _ => rfl
   | 0, _, _, _ :: _, _, h => by simp [mfold] at h
@@ -196,7 +196,7 @@ theorem mfold_some_length : ∀ (d k : Nat) (v : BitVec 64) (path : List D) (r :
       | none => simp [hm] at h
       | some x => simp [mfold_some_length d (k - 2 ^ d) v rest x hm]
 
-theorem proveUpdates_writes (d : Nat) : ∀ (kvs : List (Nat × BitVec 64)) (w : Nat → BitVec 64),
+theorem proveUpdates_writes (d : Nat) : ∀ (kvs : List (Nat × V)) (w : Nat → V),
     (proveUpdates leaf node d w kvs).map (fun e => (e.1, e.2.2.1)) = kvs
   | [], _ => rfl
   | (k, v) :: r, w => by
@@ -207,7 +207,7 @@ theorem proveUpdates_writes (d : Nat) : ∀ (kvs : List (Nat × BitVec 64)) (w :
 variable [DecidableEq D]
 
 /-- Check one opening per listed cell against `root`. -/
-def verifyOpens (d : Nat) (root : D) : List Nat → List (BitVec 64 × List D) → Bool
+def verifyOpens (d : Nat) (root : D) : List Nat → List (V × List D) → Bool
   | [], [] => true
   | [], _ :: _ => false
   | _ :: _, [] => false
@@ -215,10 +215,10 @@ def verifyOpens (d : Nat) (root : D) : List Nat → List (BitVec 64 × List D) �
     decide (mfold leaf node d k o.1 o.2 = some root) && verifyOpens d root ks os
 
 /-- The honest openings of the listed cells. -/
-def openCells (d : Nat) (store : Nat → BitVec 64) (ks : List Nat) : List (BitVec 64 × List D) :=
+def openCells (d : Nat) (store : Nat → V) (ks : List Nat) : List (V × List D) :=
   ks.map fun k => (store k, mpath leaf node d store k)
 
-theorem verifyOpens_openCells (d : Nat) (store : Nat → BitVec 64) : ∀ (ks : List Nat),
+theorem verifyOpens_openCells (d : Nat) (store : Nat → V) : ∀ (ks : List Nat),
     (∀ k ∈ ks, k < 2 ^ d) →
     verifyOpens leaf node d (mroot leaf node d store) ks (openCells leaf node d store ks) = true
   | [], _ => rfl
@@ -231,13 +231,13 @@ theorem verifyOpens_openCells (d : Nat) (store : Nat → BitVec 64) : ∀ (ks : 
     simp
 
 omit [DecidableEq D] in
-theorem openCells_values (d : Nat) (store : Nat → BitVec 64) (ks : List Nat) :
+theorem openCells_values (d : Nat) (store : Nat → V) (ks : List Nat) :
     (openCells leaf node d store ks).map Prod.fst = project store ks := by
   simp [openCells, project, List.map_map, Function.comp_def]
 
 /-- **Accepted openings are the words of the store**, or the hashes collide. -/
-theorem verifyOpens_sound (d : Nat) (store : Nat → BitVec 64) : ∀ (ks : List Nat)
-    (os : List (BitVec 64 × List D)), (∀ k ∈ ks, k < 2 ^ d) →
+theorem verifyOpens_sound (d : Nat) (store : Nat → V) : ∀ (ks : List Nat)
+    (os : List (V × List D)), (∀ k ∈ ks, k < 2 ^ d) →
     verifyOpens leaf node d (mroot leaf node d store) ks os = true →
     os.map Prod.fst = project store ks ∨ MerkleCollision leaf node
   | [], [], _, _ => .inl rfl
@@ -617,6 +617,219 @@ theorem tooth_sparse_zk_wrong_write_cells_rejected (op : SparseBushelOp) (preRoo
 
 end Verify
 
+/-! ## Shared objects: salted leaves and public sibling paths
+
+On an object shared by several holders, a turn that reveals only its new root strands the
+others: a holder of an untouched cell needs the new digests of the written cells to open its own
+cell against the new root, and the writer is under no obligation to hand them over. So a turn on
+a shared object publishes, for each cell it writes, the index and the new leaf digest
+(`publicLeafDeltas`), and nothing else about the cell.
+
+For that to keep the values private the leaves are salted: the leaf of a cell holding `v` under
+salt `s` is `HL v s` (concretely `TurboSHAKE256("SPARSE_SALT_LEAF_V1" ‖ v ‖ s)`, see
+`PanZk.Bushel.SaltedLeafSlab`), and the object is the tree of `mroot` over those digests with
+the identity as leaf hash. Then
+
+* `saltedSparseVerify` is the verifier of a turn: every entry `(k, oldLeaf, newLeaf, path)` is
+  public, because it consists of digests only;
+* **`publicLeafDeltas_reconstruct_all_paths`**: a peer holding the leaf digests the old root
+  commits computes, from the published `(k, newLeaf)` pairs alone, the leaf digests the new root
+  commits and a verifying path for every cell of the object, or the node hash collides;
+* `peer_turn_after_sync_accepted`: with them it writes its own cells against the new root;
+* `saltedLeaf_hides_value`: under a salt-hiding leaf hash, two stores holding any values give
+  the same distribution of leaf digests, hence of everything published; without the salt the
+  published digest decides every guess of the value (`unsalted_leaf_decides_value`);
+* `saltedCellTurn_sound`: a turn whose old and new leaves open, in zero knowledge, to values
+  related by the operation moves the hidden store by that operation, or a hash collides. -/
+
+section Salted
+
+variable {D S : Type} (node : D → D → D)
+
+/-- A Merkle collision of a tree whose leaves are digests is a collision of the node hash. -/
+theorem merkleCollision_id_node (h : MerkleCollision (id : D → D) node) :
+    ∃ a b a' b', ¬ (a = a' ∧ b = b') ∧ node a b = node a' b' := by
+  rcases h with ⟨a, b, hne, he⟩ | hn
+  · exact absurd he hne
+  · exact hn
+
+/-- The leaf digests of a store under per-cell salts. -/
+def leafDigests (HL : BitVec 64 → S → D) (w : Nat → BitVec 64) (salt : Nat → S) : Nat → D :=
+  fun i => HL (w i) (salt i)
+
+/-- The public delta of a turn on a shared object: each written cell with its new leaf digest. -/
+def publicLeafDeltas (entries : List (Nat × D × D × List D)) : List (Nat × D) :=
+  entries.map fun e => (e.1, e.2.2.1)
+
+/-- What a peer computes from the leaf digests it holds and a public delta. No secret enters. -/
+def syncLeafDigests (L : Nat → D) (ds : List (Nat × D)) : Nat → D :=
+  updAll L ds
+
+/-- Two inputs of the salted leaf hash with different values and the same digest. -/
+def LeafCollision (HL : BitVec 64 → S → D) : Prop :=
+  ∃ v s v' s', v ≠ v' ∧ HL v s = HL v' s'
+
+/-- `f` is a bijection. -/
+def SaltBij {T : Type} (f : T → T) : Prop :=
+  (∀ a b, f a = f b → a = b) ∧ ∀ t, ∃ a, f a = t
+
+/-- A leaf hash hides values under salts when, for any two values, a bijection of the salts
+carries every digest of the first value to a digest of the second. Then a uniform salt gives the
+two values the same distribution of digests. -/
+def SaltHiding (HL : BitVec 64 → S → D) : Prop :=
+  ∀ v v' : BitVec 64, ∃ σ : S → S, SaltBij σ ∧ ∀ s, HL v' (σ s) = HL v s
+
+/-- **Salted leaves hide the values.** Under a salt-hiding leaf hash, for any two stores `w` and
+`w'` there is a bijection of the salt assignments under which the leaf digests of `w'` are those
+of `w`. Every public datum of a shared object (roots, paths, published deltas) is a function of
+the leaf digests, so its distribution under uniform salts is the same for both stores. -/
+theorem saltedLeaf_hides_value (HL : BitVec 64 → S → D) (hh : SaltHiding HL)
+    (w w' : Nat → BitVec 64) :
+    ∃ Φ : (Nat → S) → (Nat → S), SaltBij Φ ∧
+      ∀ salt, leafDigests HL w' (Φ salt) = leafDigests HL w salt := by
+  let σ : Nat → S → S := fun i => Classical.choose (hh (w i) (w' i))
+  have hσ : ∀ i, SaltBij (σ i) ∧ ∀ s, HL (w' i) (σ i s) = HL (w i) s :=
+    fun i => Classical.choose_spec (hh (w i) (w' i))
+  refine ⟨fun salt i => σ i (salt i), ⟨fun a b hab => funext fun i => ?_, fun t => ?_⟩,
+    fun salt => funext fun i => (hσ i).2 (salt i)⟩
+  · exact (hσ i).1.1 _ _ (congrFun hab i)
+  · exact ⟨fun i => Classical.choose ((hσ i).1.2 (t i)),
+      funext fun i => Classical.choose_spec ((hσ i).1.2 (t i))⟩
+
+/-- Every public function of the leaf digests takes the same values on both stores, salt
+assignment by salt assignment through the bijection of `saltedLeaf_hides_value`. -/
+theorem saltedLeaf_public_view_eq {α : Type} (HL : BitVec 64 → S → D) (hh : SaltHiding HL)
+    (w w' : Nat → BitVec 64) (view : (Nat → D) → α) :
+    ∃ Φ : (Nat → S) → (Nat → S), SaltBij Φ ∧
+      ∀ salt, view (leafDigests HL w' (Φ salt)) = view (leafDigests HL w salt) := by
+  obtain ⟨Φ, hΦ, he⟩ := saltedLeaf_hides_value HL hh w w'
+  exact ⟨Φ, hΦ, fun salt => by rw [he salt]⟩
+
+/-- **Without a salt the published digest decides the value.** For an injective unsalted leaf
+hash, anyone holding a published leaf digest learns, of every guess, whether it is the value. -/
+theorem unsalted_leaf_decides_value (leaf : BitVec 64 → D) (hinj : Function.Injective leaf)
+    (v guess : BitVec 64) : leaf guess = leaf v ↔ guess = v :=
+  ⟨fun h => hinj h, fun h => h ▸ rfl⟩
+
+variable [DecidableEq D]
+
+/-- **The verifier of a turn on a shared salted object.** The entries are digests: the written
+cell, its old leaf, its new leaf and its path. Each must name a cell of the tree, open its old
+leaf against the running root, and advance the root by its new leaf (`updateFields`). -/
+def saltedSparseVerify (d : Nat) (preRoot : D) (entries : List (Nat × D × D × List D)) :
+    Option D :=
+  if entries.all (fun e => decide (e.1 < 2 ^ d)) = true then
+    updateFields id node d preRoot entries
+  else none
+
+theorem saltedSparseVerify_keys {d : Nat} {preRoot postRoot : D}
+    {entries : List (Nat × D × D × List D)}
+    (h : saltedSparseVerify node d preRoot entries = some postRoot) :
+    (∀ e ∈ entries, e.1 < 2 ^ d) ∧ updateFields id node d preRoot entries = some postRoot := by
+  unfold saltedSparseVerify at h
+  split at h
+  · rename_i hk
+    exact ⟨fun e he => by simpa using List.all_eq_true.mp hk e he, h⟩
+  · cases h
+
+/-- **Public leaf deltas reconstruct every path.** Let a peer hold leaf digests `L` whose root is
+the root a turn starts from, and let the verifier accept the turn's entries with root
+`postRoot`. Then, or the node hash collides, the digests `syncLeafDigests L (publicLeafDeltas
+entries)`, which the peer computes from `L` and the published `(cell, new leaf)` pairs alone,
+
+* have root `postRoot`;
+* give every cell `j < 2 ^ d` a path that verifies against `postRoot`;
+* agree with `L` on every cell the turn does not write.
+
+The writer's values and salts do not enter: the peer needs no witness from the writer. -/
+theorem publicLeafDeltas_reconstruct_all_paths (d : Nat) (L : Nat → D)
+    (entries : List (Nat × D × D × List D)) (postRoot : D)
+    (hver : saltedSparseVerify node d (mroot id node d L) entries = some postRoot) :
+    MerkleCollision (id : D → D) node ∨
+      (mroot id node d (syncLeafDigests L (publicLeafDeltas entries)) = postRoot ∧
+        (∀ j, j < 2 ^ d →
+          mfold id node d j (syncLeafDigests L (publicLeafDeltas entries) j)
+            (mpath id node d (syncLeafDigests L (publicLeafDeltas entries)) j) =
+              some postRoot) ∧
+        ∀ j, (∀ e ∈ entries, e.1 ≠ j) →
+          syncLeafDigests L (publicLeafDeltas entries) j = L j) := by
+  obtain ⟨hk, hup⟩ := saltedSparseVerify_keys node hver
+  rcases updateFields_sound id node d entries L postRoot hk hup with ⟨_, hroot⟩ | hc
+  · have hr : mroot id node d (syncLeafDigests L (publicLeafDeltas entries)) = postRoot :=
+      hroot.symm
+    refine .inr ⟨hr, fun j hj => ?_, fun j hj => ?_⟩
+    · rw [mfold_mpath id node d (syncLeafDigests L (publicLeafDeltas entries)) j hj, hr]
+    · exact updAll_skip _ L j fun e he hk' => by
+        obtain ⟨e', he', rfl⟩ := List.mem_map.mp he
+        exact hj e' he' hk'
+  · exact .inl hc
+
+/-- **After syncing, a peer's own turn is accepted against the new root.** Any writes the peer
+makes to cells of the tree, entered with the paths of the synced digests, pass
+`saltedSparseVerify` from `postRoot` and end at the root of the synced digests with those writes
+applied, or the node hash collides. -/
+theorem peer_turn_after_sync_accepted (d : Nat) (L : Nat → D)
+    (entries : List (Nat × D × D × List D)) (postRoot : D)
+    (hver : saltedSparseVerify node d (mroot id node d L) entries = some postRoot)
+    (kvs : List (Nat × D)) (hkvs : ∀ e ∈ kvs, e.1 < 2 ^ d) :
+    MerkleCollision (id : D → D) node ∨
+      saltedSparseVerify node d postRoot
+          (proveUpdates id node d (syncLeafDigests L (publicLeafDeltas entries)) kvs) =
+        some (mroot id node d (updAll (syncLeafDigests L (publicLeafDeltas entries)) kvs)) := by
+  rcases publicLeafDeltas_reconstruct_all_paths node d L entries postRoot hver with
+    hc | ⟨hr, _, _⟩
+  · exact .inl hc
+  · refine .inr ?_
+    have hkeys : ∀ e ∈ proveUpdates id node d (syncLeafDigests L (publicLeafDeltas entries)) kvs,
+        e.1 < 2 ^ d := by
+      intro e he
+      have hm : (e.1, e.2.2.1) ∈ kvs := by
+        rw [← proveUpdates_writes id node d kvs (syncLeafDigests L (publicLeafDeltas entries))]
+        exact List.mem_map.mpr ⟨e, he, rfl⟩
+      exact hkvs _ hm
+    unfold saltedSparseVerify
+    rw [ite_pos' (List.all_eq_true.mpr fun e he => by simpa using hkeys e he), ← hr]
+    exact updateFields_proveUpdates id node d kvs _ hkvs
+
+/-- **A salted turn on one cell moves the hidden store by the operation.** Let Alice's private
+store `w` under salts `salt` commit the root a turn starts from, and let the verifier accept one
+entry `(k, old, new, path)` with root `postRoot`. If the turn's proof shows values `vIn`, `vOut`
+and salts with `HL vIn sIn = old`, `HL vOut sOut = new` and `R vIn vOut`, then a hash collides,
+or `R` holds from Alice's actual value at `k` to `vOut` and `postRoot` is the root of the store
+with `vOut` written at `k` under salt `sOut`. Nothing but `old`, `new`, `path` and the roots is
+public. -/
+theorem saltedCellTurn_sound (HL : BitVec 64 → S → D) (R : BitVec 64 → BitVec 64 → Prop)
+    (d : Nat) (w : Nat → BitVec 64) (salt : Nat → S) (k : Nat) (old new : D) (path : List D)
+    (postRoot : D)
+    (hver : saltedSparseVerify node d (mroot id node d (leafDigests HL w salt))
+      [(k, old, new, path)] = some postRoot)
+    (vIn vOut : BitVec 64) (sIn sOut : S) (hIn : HL vIn sIn = old) (hOut : HL vOut sOut = new)
+    (hR : R vIn vOut) :
+    MerkleCollision (id : D → D) node ∨ LeafCollision HL ∨
+      (R (w k) vOut ∧
+        postRoot = mroot id node d (leafDigests HL (upd w k vOut) (upd salt k sOut))) := by
+  obtain ⟨hk, hup⟩ := saltedSparseVerify_keys node hver
+  rcases updateFields_sound id node d _ (leafDigests HL w salt) postRoot hk hup with
+    ⟨he, hroot⟩ | hc
+  · have hold : old = HL (w k) (salt k) := by
+      simp only [List.map_cons, List.map_nil, proveUpdates, List.cons.injEq, Prod.mk.injEq] at he
+      exact he.1.2.1
+    by_cases hv : vIn = w k
+    · refine .inr (.inr ⟨by rw [← hv]; exact hR, ?_⟩)
+      rw [hroot]
+      congr 1
+      funext i
+      show updAll (leafDigests HL w salt) [(k, new)] i = HL (upd w k vOut i) (upd salt k sOut i)
+      show (if i = k then new else HL (w i) (salt i)) =
+        HL (if i = k then vOut else w i) (if i = k then sOut else salt i)
+      by_cases hi : i = k
+      · rw [ite_pos' hi, ite_pos' hi, ite_pos' hi, hOut]
+      · rw [ite_neg' hi, ite_neg' hi, ite_neg' hi]
+    · exact .inr (.inl ⟨vIn, sIn, w k, salt k, hv, hIn.trans hold⟩)
+  · exact .inl hc
+
+end Salted
+
 /-! ## The escrow operation in a large object -/
 
 /-- Ten cells of an object of `2 ^ 16`. -/
@@ -668,5 +881,9 @@ theorem tabSparse20_hashes : sparseVerifyHashes tabSparse20 ≤ 600 :=
 #print axioms sparseBushelOp_wprg_reject_sound
 #print axioms sparseBushelOp_honest_accepted
 #print axioms sparseBushelOp_zk_turn_sound
+#print axioms publicLeafDeltas_reconstruct_all_paths
+#print axioms peer_turn_after_sync_accepted
+#print axioms saltedCellTurn_sound
+#print axioms saltedLeaf_hides_value
 
 end PanZk.Bushel

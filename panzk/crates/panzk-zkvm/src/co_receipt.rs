@@ -23,6 +23,15 @@
 //!    * Exact signed per-asset cancellation `Balanced(delta_a ++ delta_b)` (`i128`, no wraparound)
 //!      coupled with a real hiding `ZkSlab` [`ConservationK4Proof`] burning the era-pinned fee on
 //!      `native_asset` while conserving the traded asset across both legs.
+//! 4. **`k`-party batch clearing (`PanZk.Bushel.BatchCoReceipt`, `2 ≤ k ≤ 8` half-turns):**
+//!    * Each edge of a batch is a payer's [`CoReceipt`] and the payee's [`CounterpartyFill`],
+//!      posted without any other maker's witness; an untrusted matcher checks that every
+//!      membrane was filled with ONE clearing vector and that all `k` half-turns balance, and
+//!      proves one `permuted_conservation_k4.slbc` turn over all their legs at the era-pinned fee
+//!      ([`assemble_batch_co_receipts_with`]).
+//!    * The batch rides in a `Large` envelope padded to eight slots, so `k` is not visible, and is
+//!      accepted all or nothing by [`crate::bushel_host::BushelHost::accept_batch_co_receipt`] and
+//!      [`crate::layerless_spine::LayerlessSpineHost`].
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -44,8 +53,10 @@ use crate::bushel_host::{
     words_bytes,
 };
 use crate::layerless_spine::{
-    ConservationK4Leg, ConservationK4Proof, EnvelopeBucket, SpineError, TurnEnvelope, TurnProof,
-    prove_conservation_k4_proof, verify_conservation_k4_proof,
+    ConservationK4Leg, ConservationK4Proof, EnvelopeBucket, PermutedConservationK4Proof,
+    PermutedRawLeg, SpineError, TurnEnvelope, TurnProof, prove_conservation_k4_proof,
+    prove_permuted_conservation_k4_proof, verify_conservation_k4_proof,
+    verify_permuted_conservation_k4_proof,
 };
 use crate::residual_membrane::{
     CapturedMembrane, MembraneError, MembraneFillProof, MembraneFillStatement, ResidualCircuitVk,
@@ -1254,6 +1265,374 @@ pub fn verify_assembled_co_receipt(
     )
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// `k`-party batch clearing (`PanZk.Bushel.BatchCoReceipt`)
+// ---------------------------------------------------------------------------------------------
+
+/// Most half-turns one batch carries: the eight slots of a `Large` envelope and the eight legs
+/// of `permuted_conservation_k4.slbc`.
+pub const MAX_BATCH_HALF_TURNS: usize = 8;
+
+/// One edge of a batch: a payer's [`CoReceipt`] and the payee's [`CounterpartyFill`]. Each is
+/// one half-turn of `PanZk.Bushel.BatchHalfTurn`; a maker in a ring is the payer of one edge and
+/// the payee of another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchEdge {
+    pub co_receipt: CoReceipt,
+    pub fill: CounterpartyFill,
+}
+
+/// A `k`-party batch (`2 ≤ k ≤ 8` half-turns) cleared by an untrusted matcher with one clearing
+/// vector, the hole arguments of every edge's residual membrane, and one hiding proof of
+/// `permuted_conservation_k4.slbc` over all its legs at the era-pinned fee.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchCoReceipt {
+    pub edges: Vec<BatchEdge>,
+    pub clearing: Vec<u64>,
+    pub conservation: PermutedConservationK4Proof,
+}
+
+/// The canonical digest of a batch's edges, which pads its envelope.
+fn batch_edges_digest(edges: &[BatchEdge]) -> Digest50 {
+    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(edges.len());
+    for e in edges {
+        let hd = e.co_receipt.cap_handoff_digest();
+        let mut v = e.co_receipt.digest().to_vec();
+        v.extend_from_slice(&e.fill.leg_b_statement(hd.as_ref()));
+        parts.push(v);
+    }
+    let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
+    digest50(b"bushel.batch_co_receipt.edges.v1", &refs)
+}
+
+/// `padTo8`: the half-turns' digests, then `pad 0, pad 1, …` up to eight slots. The padding is
+/// derived from the edges, so an observer sees eight slots whatever `k` is
+/// (`batchEnvelope_silhouette`).
+fn pad_to_8(xs: Vec<Digest50>, label: &[u8], edges_digest: &Digest50) -> Vec<Digest50> {
+    let mut out = xs;
+    let mut i = 0u64;
+    while out.len() < MAX_BATCH_HALF_TURNS {
+        out.push(digest50(label, &[edges_digest, &i.to_le_bytes()]));
+        i += 1;
+    }
+    out
+}
+
+/// The input commitments of the half-turns of `edges`, padded to eight slots.
+pub fn batch_nfs(edges: &[BatchEdge]) -> Vec<Digest50> {
+    let d = batch_edges_digest(edges);
+    let xs = edges.iter().flat_map(|e| [e.co_receipt.pre_commit_a, e.fill.pre_commit_b]).collect();
+    pad_to_8(xs, b"bushel.batch_co_receipt.pad.nf", &d)
+}
+
+/// The output commitments of the half-turns of `edges`, padded to eight slots.
+pub fn batch_cms(edges: &[BatchEdge]) -> Vec<Digest50> {
+    let d = batch_edges_digest(edges);
+    let xs = edges.iter().flat_map(|e| [e.co_receipt.post_commit_a, e.fill.post_commit_b]).collect();
+    pad_to_8(xs, b"bushel.batch_co_receipt.pad.cm", &d)
+}
+
+impl BatchCoReceipt {
+    /// `k`, the number of half-turns.
+    pub fn half_turns(&self) -> usize {
+        2 * self.edges.len()
+    }
+
+    /// The input commitments of the half-turns, padded to eight slots.
+    pub fn nfs(&self) -> Vec<Digest50> {
+        batch_nfs(&self.edges)
+    }
+
+    /// The output commitments of the half-turns, padded to eight slots.
+    pub fn cms(&self) -> Vec<Digest50> {
+        batch_cms(&self.edges)
+    }
+
+    /// The expiry era shared by every edge.
+    pub fn expiry_era(&self) -> Option<u64> {
+        self.edges.first().and_then(|e| e.co_receipt.expiry_era)
+    }
+
+    /// Canonical 50-byte digest of the assembled batch.
+    pub fn digest(&self) -> Digest50 {
+        let words: Vec<u8> = PermutedConservationK4Proof::pub_io(self.conservation.target, &self.conservation.unsorted_legs)
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        digest50(
+            b"bushel.batch_co_receipt.v1",
+            &[&batch_edges_digest(&self.edges), &words_bytes(&self.clearing), &self.conservation.anchor_tct_root, &words],
+        )
+    }
+}
+
+/// Verify the edges of a batch against caller-resolved leg circuits (`resolve(bushel_id, vk)`):
+/// `2 ≤ k ≤ 8` half-turns, one expiry era, profile and mode across the edges, every edge's
+/// two-prover `BlindedPortZk` composition, membrane fill and hole predicate, every membrane
+/// filled with the one clearing vector, distinct input commitments, and the deltas of all `k`
+/// half-turns balanced per asset. Returns each edge's traded `(asset, amount)`.
+pub fn verify_batch_edges_with<'c, R>(
+    edges: &[BatchEdge],
+    clearing: &[u64],
+    mut resolve: R,
+) -> Result<Vec<(BushelId, u64)>, CoReceiptError>
+where
+    R: FnMut(BushelId, &Digest50) -> Result<&'c LoadedSlabCircuit, CoReceiptError>,
+{
+    let k = 2 * edges.len();
+    if !(2..=MAX_BATCH_HALF_TURNS).contains(&k) {
+        return Err(CoReceiptError::ConservationMismatch(format!("batch of {k} half-turns outside 2..=8")));
+    }
+    let first = &edges[0].co_receipt;
+    let mut trades = Vec::with_capacity(edges.len());
+    let mut all_deltas = Vec::with_capacity(k);
+    let mut seen = std::collections::BTreeSet::new();
+    for e in edges {
+        let co = &e.co_receipt;
+        if co.expiry_era != first.expiry_era || co.profile != first.profile || co.mode != first.mode {
+            return Err(CoReceiptError::ConservationMismatch("batch edges disagree on expiry, profile or mode".into()));
+        }
+        if co.cap_handoff.is_some() {
+            return Err(CoReceiptError::CapHandoffMismatch("a batch edge carries no capability handoff"));
+        }
+        if e.fill.fill_stmt.counterparty_holes != clearing {
+            return Err(CoReceiptError::HolePredicateRejected("membrane not filled with the batch clearing vector".into()));
+        }
+        if !seen.insert(co.pre_commit_a) || !seen.insert(e.fill.pre_commit_b) {
+            return Err(CoReceiptError::ConservationMismatch("input commitment spent twice in one batch".into()));
+        }
+        let leg_a = resolve(co.bushel_id, &co.leg_a_vk)?;
+        let leg_b = resolve(co.bushel_id, &e.fill.leg_b_vk)?;
+        trades.push(verify_co_receipt_pair_with_circuits(co, &e.fill, leg_a, leg_b)?);
+        all_deltas.extend_from_slice(&co.delta_a);
+        all_deltas.extend_from_slice(&e.fill.delta_b);
+    }
+    if !deltas_balanced(&all_deltas) {
+        return Err(CoReceiptError::UnbalancedDeltas);
+    }
+    Ok(trades)
+}
+
+/// The eight unsorted legs of a batch: for each edge an input and an output of the traded
+/// asset, the first native-asset input carrying the burned `fee` on top, then zero-amount native
+/// legs. A positive fee needs a native-asset edge to burn it from.
+pub fn build_batch_conservation_legs(
+    trades: &[(BushelId, u64)],
+    native_asset: u64,
+    fee: u64,
+) -> Result<[PermutedRawLeg; 8], CoReceiptError> {
+    if 2 * trades.len() > MAX_BATCH_HALF_TURNS {
+        return Err(CoReceiptError::ConservationMismatch("more than eight legs".into()));
+    }
+    let mut legs = [PermutedRawLeg { asset: native_asset, amount: 0, is_output: false }; 8];
+    let mut fee_left = fee;
+    for (i, &(asset, amount)) in trades.iter().enumerate() {
+        let mut input = amount;
+        if asset == native_asset && fee_left > 0 {
+            input = amount
+                .checked_add(fee_left)
+                .ok_or_else(|| CoReceiptError::ConservationMismatch("fee overflow".into()))?;
+            fee_left = 0;
+        }
+        legs[2 * i] = PermutedRawLeg { asset, amount: input, is_output: false };
+        legs[2 * i + 1] = PermutedRawLeg { asset, amount, is_output: true };
+    }
+    if fee_left > 0 {
+        return Err(CoReceiptError::ConservationMismatch("no native-asset edge to burn the fee".into()));
+    }
+    for (j, leg) in legs.iter_mut().enumerate().skip(2 * trades.len()) {
+        leg.is_output = j % 2 == 1;
+    }
+    Ok(legs)
+}
+
+/// **Public matcher (zero private witnesses): assemble a `k`-party batch.** Verifies every edge
+/// under the one clearing vector, proves `permuted_conservation_k4.slbc` over the batch's legs at
+/// the era-pinned fee, and emits a `Large` [`TurnEnvelope`] whose eight slots hide `k`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_batch_co_receipts_with<'c, P, R>(
+    edges: Vec<BatchEdge>,
+    clearing: Vec<u64>,
+    resolve: R,
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    native_asset: u64,
+    fee: u64,
+    seed_conservation: [u8; 32],
+) -> Result<TurnEnvelope<P>, CoReceiptError>
+where
+    R: FnMut(BushelId, &Digest50) -> Result<&'c LoadedSlabCircuit, CoReceiptError>,
+{
+    let trades = verify_batch_edges_with(&edges, &clearing, resolve)?;
+    let legs = build_batch_conservation_legs(&trades, native_asset, fee)?;
+    let (nfs, cms) = (batch_nfs(&edges), batch_cms(&edges));
+    let first = &edges[0].co_receipt;
+    let expiry_era = first.expiry_era;
+    let conservation = prove_permuted_conservation_k4_proof(
+        anchor_tct_root,
+        era_idx,
+        EnvelopeBucket::Large,
+        &nfs,
+        &cms,
+        expiry_era,
+        [native_asset, 0, fee],
+        legs,
+        first.profile,
+        first.mode,
+        seed_conservation,
+    )?;
+    Ok(TurnEnvelope {
+        nfs,
+        cms,
+        era_idx,
+        bucket: EnvelopeBucket::Large,
+        expiry_era,
+        proof: TurnProof::BatchCoReceipt(Box::new(BatchCoReceipt { edges, clearing, conservation })),
+    })
+}
+
+/// [`assemble_batch_co_receipts_with`] over the pinned `BUYER_LEG_SLBC` / `SELLER_LEG_SLBC`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_batch_co_receipts<P>(
+    edges: Vec<BatchEdge>,
+    clearing: Vec<u64>,
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    native_asset: u64,
+    fee: u64,
+    seed_conservation: [u8; 32],
+) -> Result<TurnEnvelope<P>, CoReceiptError> {
+    assemble_batch_co_receipts_with(edges, clearing, pinned_leg_circuit, anchor_tct_root, era_idx, native_asset, fee, seed_conservation)
+}
+
+/// Resolve a leg `vk` to the pinned buyer or seller circuit.
+pub fn pinned_leg_circuit(_bushel_id: BushelId, vk: &Digest50) -> Result<&'static LoadedSlabCircuit, CoReceiptError> {
+    for c in [pinned_buyer_leg_circuit()?, pinned_seller_leg_circuit()?] {
+        if c.digest50() == vk {
+            return Ok(c);
+        }
+    }
+    Err(CoReceiptError::LegCircuitVkMismatch { side: PortSide::Left, expected: *vk, got: [0u8; 50] })
+}
+
+/// Verify an assembled batch end to end (`batchCoReceipt_conserves_and_zero_leakage`): expiry,
+/// the envelope's padded slots, every edge under the one clearing vector, the conservation
+/// target `[native, 0, fee]` at the era-pinned fee, legs that are exactly the batch's trades,
+/// and the hiding `permuted_conservation_k4.slbc` proof bound to the envelope.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_batch_co_receipt_with<'c, R>(
+    batch: &BatchCoReceipt,
+    resolve: R,
+    pinned_tct_root: &Digest50,
+    era_idx: u8,
+    current_era: u64,
+    native_asset: u64,
+    expected_fee: u64,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+) -> Result<Vec<(BushelId, u64)>, CoReceiptError>
+where
+    R: FnMut(BushelId, &Digest50) -> Result<&'c LoadedSlabCircuit, CoReceiptError>,
+{
+    if let Some(exp) = batch.expiry_era() {
+        if current_era > exp {
+            return Err(CoReceiptError::ExpiredCoReceipt { expiry_era: exp, current_era });
+        }
+    }
+    if batch.edges.is_empty() || nfs != batch.nfs() || cms != batch.cms() {
+        return Err(CoReceiptError::ConservationMismatch("envelope slots are not the batch's padded commitments".into()));
+    }
+    let trades = verify_batch_edges_with(&batch.edges, &batch.clearing, resolve)?;
+    let cons = &batch.conservation;
+    if &cons.anchor_tct_root != pinned_tct_root {
+        return Err(CoReceiptError::ConservationMismatch("anchor_tct_root mismatch".into()));
+    }
+    if cons.target != [native_asset, 0, expected_fee] {
+        return Err(CoReceiptError::ConservationMismatch("conservation target is not [native, 0, fee]".into()));
+    }
+    if cons.unsorted_legs != build_batch_conservation_legs(&trades, native_asset, expected_fee)? {
+        return Err(CoReceiptError::ConservationMismatch("conservation legs do not carry the batch's trades".into()));
+    }
+    let first = &batch.edges[0].co_receipt;
+    verify_permuted_conservation_k4_proof(
+        cons,
+        era_idx,
+        EnvelopeBucket::Large,
+        nfs,
+        cms,
+        first.expiry_era,
+        first.profile,
+        first.mode,
+    )?;
+    Ok(trades)
+}
+
+/// Edges of a four-party ring for tests: party `i` pays 100 of asset `0xA55E_0001 + i` to party
+/// `i + 1`, each payee filling its own membrane with the clearing vector `[100, 1, 2]`.
+#[cfg(test)]
+pub(crate) fn four_party_ring_edges(
+    bushel_id: BushelId,
+    expiry_era: Option<u64>,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    commit: impl Fn(u8) -> Digest50,
+) -> (Vec<BatchEdge>, Vec<u64>) {
+    use crate::residual_membrane::{canonical_vault_caveat_spec, capture_membrane};
+    use dsig_slab::blinded_port::sample_port_salt;
+    let parties: [PrincipalId; 4] = [101, 202, 303, 404];
+    let clearing = vec![100u64, 1, 2];
+    let (tables, spec) = canonical_vault_caveat_spec();
+    let mut rng = XofRng::from_seed([0x4C; 32]);
+    let mut edges = Vec::with_capacity(4);
+    for i in 0..4u8 {
+        let asset = 0xA55E_0001 + u64::from(i);
+        let payee = parties[(usize::from(i) + 1) % 4];
+        let cap = capture_membrane(&tables, &spec, &[0, 0x3, 100], &[1_000 + u64::from(i), 2], [u64::from(i) + 1, 7, 8, 9])
+            .expect("payee captures its membrane");
+        let r_port = sample_port_salt(&mut rng);
+        let tag = 4 * i;
+        let co = create_co_receipt(
+            parties[usize::from(i)],
+            bushel_id,
+            10 + u64::from(i),
+            commit(tag),
+            commit(tag + 1),
+            75_000,
+            asset,
+            100,
+            200,
+            &r_port,
+            cap.vk_residual.clone(),
+            Some(cap.c_membrane),
+            HolePredicate::default(),
+            expiry_era,
+            profile,
+            mode,
+            [0x60 + i; 32],
+        )
+        .expect("payer posts its half-turn");
+        let fill = fill_co_receipt(
+            &co,
+            payee,
+            commit(tag + 2),
+            commit(tag + 3),
+            250_000,
+            asset,
+            100,
+            200,
+            &r_port,
+            &cap,
+            &clearing,
+            [0x70 + i; 32],
+            [0x80 + i; 32],
+        )
+        .expect("payee fills with the clearing vector");
+        edges.push(BatchEdge { co_receipt: co, fill });
+    }
+    (edges, clearing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2062,5 +2441,81 @@ mod tests {
             host.accept_co_receipt(unreg_assembled).is_err(),
             "BushelHost must reject leg vk absent from bushel MetaState.method_table"
         );
+    }
+
+    #[test]
+    fn four_party_multi_asset_ring_clears_in_one_batch_and_bushel_host_accepts() {
+        let profile = BinZkProfile::Everyday80;
+        let mode = ZkPcsMode::CosetBaseFold;
+        let native = 0xA55E_0001u64;
+        let fee = 10;
+        let anchor = [0xAB; 50];
+        let (edges, clearing) = four_party_ring_edges(7, None, profile, mode, |t| digest50(b"ring.commit", &[&[t]]));
+
+        // Refused before any proving: a clearing vector some membrane was not filled with, an
+        // input spent twice, more than eight half-turns, a fee with no native edge to burn it.
+        assert!(matches!(
+            verify_batch_edges_with(&edges, &[100, 1, 3], pinned_leg_circuit),
+            Err(CoReceiptError::HolePredicateRejected(_))
+        ));
+        let doubled = vec![edges[0].clone(), edges[0].clone()];
+        assert!(matches!(
+            verify_batch_edges_with(&doubled, &clearing, pinned_leg_circuit),
+            Err(CoReceiptError::ConservationMismatch(_))
+        ));
+        let five: Vec<BatchEdge> = edges.iter().cloned().chain([edges[0].clone()]).collect();
+        assert!(verify_batch_edges_with(&five, &clearing, pinned_leg_circuit).is_err());
+        assert!(build_batch_conservation_legs(&[(0xA55E_0002, 100)], native, fee).is_err());
+
+        // The untrusted matcher holds only the public edges and the clearing vector.
+        let env: TurnEnvelope = assemble_batch_co_receipts(edges.clone(), clearing.clone(), anchor, 1, native, fee, [0x55; 32])
+            .expect("matcher assembles the ring");
+        assert!(env.well_shaped());
+        assert_eq!((env.bucket, env.nfs.len(), env.cms.len()), (EnvelopeBucket::Large, 8, 8));
+        let TurnProof::BatchCoReceipt(batch) = &env.proof else {
+            panic!("expected TurnProof::BatchCoReceipt");
+        };
+        assert_eq!(batch.half_turns(), 8);
+        let trades = verify_batch_co_receipt_with(batch, pinned_leg_circuit, &anchor, 1, 0, native, fee, &env.nfs, &env.cms)
+            .expect("four-party batch verifies end to end");
+        assert_eq!(trades, (0..4).map(|i| (0xA55E_0001 + i, 100)).collect::<Vec<_>>());
+        // The native edge burns the fee: 110 in, 100 out.
+        assert_eq!(batch.conservation.unsorted_legs[0], PermutedRawLeg { asset: native, amount: 110, is_output: false });
+
+        // Another fee, another anchor or a short envelope is refused.
+        assert!(verify_batch_co_receipt_with(batch, pinned_leg_circuit, &anchor, 1, 0, native, fee + 1, &env.nfs, &env.cms).is_err());
+        assert!(verify_batch_co_receipt_with(batch, pinned_leg_circuit, &[0; 50], 1, 0, native, fee, &env.nfs, &env.cms).is_err());
+        assert!(verify_batch_co_receipt_with(batch, pinned_leg_circuit, &anchor, 1, 0, native, fee, &env.nfs[..7], &env.cms).is_err());
+        // Dropping an edge breaks the ring: the conservation proof no longer covers the batch.
+        let mut broken = (**batch).clone();
+        broken.edges.pop();
+        assert!(verify_batch_co_receipt_with(&broken, pinned_leg_circuit, &anchor, 1, 0, native, fee, &broken.nfs(), &broken.cms()).is_err());
+
+        // BushelHost journals every edge of the batch, all or nothing.
+        let meta = MetaState {
+            vk: table_digest(&[]),
+            floor_spec: [0u8; 50],
+            controller: ALICE,
+            anchor_domain: OrderingDomain::LocalPeer,
+            method_table: Vec::new(),
+            layout: [1u8; 50],
+            layout_epoch: 0,
+        };
+        let mut host = BushelHost::new(MacKeyring::new(), AcceptFloor, meta, AnchorView { root_era: 0, now_era: 0 });
+        let before = host.log().len();
+        assert!(host.accept_batch_co_receipt(&broken).is_ok(), "three balanced edges are a batch of their own");
+        assert_eq!(host.log().len(), before + 3);
+        let mut tampered = (**batch).clone();
+        tampered.clearing = vec![100, 1, 3];
+        assert!(host.accept_batch_co_receipt(&tampered).is_err());
+        assert_eq!(host.log().len(), before + 3);
+        host.accept_batch_co_receipt(batch).expect("BushelHost accepts the ring");
+        assert_eq!(host.log().len(), before + 7);
+        assert!(host.verify_log());
+
+        // A one-edge batch has the same silhouette: eight slots of a large envelope.
+        let single: TurnEnvelope = assemble_batch_co_receipts(vec![edges[1].clone()], clearing, anchor, 1, native, 0, [0x56; 32])
+            .expect("a two-half-turn batch assembles");
+        assert_eq!((single.bucket, single.nfs.len(), single.cms.len()), (EnvelopeBucket::Large, 8, 8));
     }
 }
