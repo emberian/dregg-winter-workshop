@@ -20,6 +20,8 @@ use dsig_field::keccak::{DIGEST_BYTES, turboshake256};
 
 use crate::sorted_gap_nft::Digest50;
 
+mod snapshot;
+
 const DOMAIN_MMR: u8 = 0x1D;
 const TAG_NODE: &[u8; 11] = b"MMR_NODE_V1";
 const TAG_BAG: &[u8; 10] = b"MMR_BAG_V1";

@@ -82,8 +82,8 @@ use crate::bundle::{
 };
 use crate::residual_membrane::{MembraneFillProof, MembraneFillStatement, ResidualCircuitVk, verify_membrane_fill};
 use dsig_field::keccak::{digest50_framed, turboshake256};
-use dsig_realcrypto::sha256::sha256;
 use dsig_field::rng::XofRng;
+use dsig_realcrypto::sha256::sha256;
 use dsig_slab::blinded_port::{digest50_pub_words, salt_words, turboshake12_commit_trace};
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 use dsig_slab::zk::ZkPcsMode;
@@ -99,6 +99,7 @@ pub use dregg_tab::{
 mod agent;
 mod op_bond;
 mod pay_vault;
+mod snapshot;
 pub use agent::{agent_open_message, tool_call_tree_message};
 pub use op_bond::{
     BOND_SLASH_BPS, BOND_UNBOND_ERAS, BondLedger, BondOp, BondOutcome, BondRefusal, OperatorBond, ScanSlashClaim,
@@ -255,14 +256,15 @@ pub fn discharge_message(token: &DischargeToken) -> Digest50 {
 
 /// A discharge as a call carries it: the token, tagged by its verifier.
 ///
-/// The discharge of a zkTLS oracle caveat ([`crate::zktls_oracle`]) also carries the record it
-/// is about and the proof of what the record says; its `tag` is then over
-/// [`crate::zktls_oracle::zktls_discharge_message`] instead of [`discharge_message`].
+/// The discharge of a key-committed zkTLS session caveat ([`crate::zktls_oracle`]) also carries
+/// both records and their quorum-attested opening proof; its `tag` is then over
+/// [`crate::zktls_oracle::zktls_session_discharge_message`] instead of [`discharge_message`].
+/// Legacy free-key transcripts can be decoded for wire compatibility but never authorize a host call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedDischarge {
     pub token: DischargeToken,
     pub tag: Vec<u8>,
-    pub zktls: Option<Box<crate::zktls_oracle::ZkTlsTranscript>>,
+    pub zktls: Option<Box<crate::zktls_oracle::ZkTlsDischargeTranscript>>,
 }
 
 /// The public statement of an authority proof (`PanZk.Bushel.AuthGrant`): on the targets of
@@ -327,7 +329,8 @@ impl AuthGrant {
         call_digest: Option<&Digest50>,
         discharges: &[DischargeToken],
     ) -> bool {
-        self.caveats.iter().all(|c| discharges.iter().any(|d| d.discharges(c, holder, target, call_digest)))
+        self.caveats.iter().all(|c| { discharges.iter().any(|d| d.discharges(c, holder, target, call_digest))
+        })
     }
 
     pub(crate) fn bytes(&self) -> Vec<u8> {
@@ -412,6 +415,10 @@ pub fn link_message(parent: &AuthGrant, child: &AuthGrant) -> Digest50 {
 /// The deployment a [`BushelHost`] answers for: the genesis `chain_id` of the spine that owns it.
 pub type HostId = [u8; 32];
 
+/// Deterministic domain of a standalone local host. Unlike [`UNBOUND_HOST_ID`], tags made for this
+/// host are still domain-bound; deployment code should select its own genesis with `with_host_id`.
+pub const DEFAULT_LOCAL_HOST_ID: HostId = *b"bushel-local-host-id-v1.........";
+
 /// The id of a host that names no deployment. Its principals tag the bare messages, so it shares
 /// every tag with every other unbound host: it is for tests and for a host that is not deployed.
 pub const UNBOUND_HOST_ID: HostId = [0u8; 32];
@@ -476,7 +483,8 @@ impl CallAuthenticator for MacKeyring {
     fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool {
         match self.tag(principal, message) {
             // Constant-time comparison of equal-length tags.
-            Some(want) => want.len() == tag.len() && want.iter().zip(tag).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0,
+            Some(want) => { want.len() == tag.len() && want.iter().zip(tag).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+            }
             None => false,
         }
     }
@@ -1264,13 +1272,16 @@ impl HostOp {
             HostOp::Meta(MetaOp::Migrate { to }) => [&[2u8][..], &to.bytes()].concat(),
             HostOp::OpenTab(p) => [&[3u8][..], &words_bytes(&[p.asset, p.budget, p.grace, p.expiry, p.payer, p.payee])].concat(),
             HostOp::Tab(TabOp::Settle { tick }) => [&[4u8][..], &tick.to_le_bytes()].concat(),
-            HostOp::Tab(TabOp::Roll { new_expiry }) => [&[5u8][..], &new_expiry.to_le_bytes()].concat(),
+            HostOp::Tab(TabOp::Roll { new_expiry }) => { [&[5u8][..], &new_expiry.to_le_bytes()].concat()
+            }
             HostOp::Tab(TabOp::Expire) => vec![6u8],
             HostOp::Hold => vec![7u8],
             HostOp::Freeze { to } => [&[8u8][..], &to.bytes()].concat(),
             HostOp::PinPayword(p) => [&[9u8][..], &p.bytes()].concat(),
-            HostOp::SettlePaywordVoucher { voucher_bytes } => [&[10u8][..], &voucher_bytes[..]].concat(),
-            HostOp::PeerExit { cell, value, salt } => [&[11u8][..], &words_bytes(&[*cell, *value]), &salt[..]].concat(),
+            HostOp::SettlePaywordVoucher { voucher_bytes } => { [&[10u8][..], &voucher_bytes[..]].concat()
+            }
+            HostOp::PeerExit { cell, value, salt } => { [&[11u8][..], &words_bytes(&[*cell, *value]), &salt[..]].concat()
+            }
         }
     }
 }
@@ -1550,7 +1561,8 @@ impl TabCircuit {
         if bytes.len() < 36 || &bytes[0..4] != b"WPRG" {
             return Err(HostError::Circuit("not a Lean WPRG v1 program".into()));
         }
-        let u32_at = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
+        let u32_at = |off: usize| { u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize
+        };
         let (inputs, out_off, outputs) = (u32_at(12), u32_at(16), u32_at(20));
         if inputs != outputs || inputs < TAB_NARGS + TAB_NCELLS + 6 {
             return Err(HostError::Circuit(format!("unexpected port counts: {inputs} inputs, {outputs} outputs")));
@@ -1775,8 +1787,8 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     consumed_discharges: BTreeSet<(PrincipalId, u64)>,
     /// `(auction id, slot)` of every dark auction fill an accepted batch settled.
     dark_settled_slots: BTreeSet<(Digest50, u32)>,
-    /// The terms of each zkTLS oracle caveat `(notary, caveat_id)` its notary registered.
-    zktls_caveats: BTreeMap<(PrincipalId, u64), crate::zktls_oracle::ZkTlsOracleCaveat>,
+    /// Key-committed `(t, n)` session zkTLS caveat terms `(notary, caveat_id)` its notary registered.
+    zktls_caveats: BTreeMap<(PrincipalId, u64), crate::zktls_oracle::ZkTlsSessionOracleCaveat>,
     /// The terms and public layer specs of each `zkML` Bonsai caveat `(verifier, caveat_id)`.
     zkml_caveats: BTreeMap<(PrincipalId, u64), crate::zkml_oracle::RegisteredZkMlBonsaiCaveat>,
     /// Optional `dregg-tab` `DVCH0001` PayWord anchors pinned to open tab escrows.
@@ -1811,7 +1823,8 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
 }
 
 impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
-    /// A host whose only class object is `MetaBushel`'s own: instance `0` of bushel `0`.
+    /// A host in the deterministic [`DEFAULT_LOCAL_HOST_ID`] domain whose only class object is
+    /// `MetaBushel`'s own: instance `0` of bushel `0`. Use [`Self::with_host_id`] for a deployment.
     /// Loads [`TabCircuit::default_pinned`] automatically so every `TabEscrowBushel` step is
     /// cross-checked against the real Lean-emitted `tab_escrow.wprog` bytes.
     pub fn new(auth: A, floor: F, meta_genesis: MetaState, anchor: AnchorView) -> Self {
@@ -1847,7 +1860,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             pay_vaults: VaultLedger::new([0u8; 32]),
             op_bonds: BondLedger::default(),
             agents: agent::AgentTable::default(),
-            host_id: UNBOUND_HOST_ID,
+            host_id: DEFAULT_LOCAL_HOST_ID,
             zk_profile: BinZkProfile::Standard128,
             zk_pcs_mode: ZkPcsMode::Ligero,
         }
@@ -1986,14 +1999,15 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         bytes
     }
 
-    /// Register the terms of a zkTLS oracle caveat, tagged by its notary over
-    /// [`crate::zktls_oracle::ZkTlsOracleCaveat::digest`]. From then on a discharge of
-    /// `(notary, caveat_id)` counts only with a transcript whose proof verifies for these terms
-    /// ([`crate::zktls_oracle::verify_zktls_discharge`]). The terms of a caveat never change:
+    /// Register a key-committed `(t, n)` session zkTLS caveat, tagged by its notary over
+    /// [`crate::zktls_oracle::ZkTlsSessionOracleCaveat::digest`]. From then on a discharge of
+    /// `(notary, caveat_id)` counts only with a [`crate::zktls_oracle::ZkTlsSessionTranscript`]
+    /// whose threshold quorum and TLS 1.3 key-committed proofs verify for these terms
+    /// ([`crate::zktls_oracle::verify_zktls_session_discharge`]). The terms never change:
     /// registering the same terms again is accepted, other terms are refused.
-    pub fn register_zktls_oracle_caveat(
+    pub fn register_zktls_session_oracle_caveat(
         &mut self,
-        caveat: crate::zktls_oracle::ZkTlsOracleCaveat,
+        caveat: crate::zktls_oracle::ZkTlsSessionOracleCaveat,
         tag: &[u8],
     ) -> Result<(), AuthFailure> {
         if !self.verify_tag(caveat.notary, &caveat.digest(), tag) {
@@ -2013,8 +2027,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
     }
 
-    /// The registered terms of the zkTLS oracle caveat `(notary, caveat_id)`, if any.
-    pub fn zktls_oracle_caveat(&self, notary: PrincipalId, caveat_id: u64) -> Option<&crate::zktls_oracle::ZkTlsOracleCaveat> {
+    /// The registered key-committed session caveat `(notary, caveat_id)`, if any.
+    pub fn zktls_session_oracle_caveat(&self, notary: PrincipalId, caveat_id: u64) -> Option<&crate::zktls_oracle::ZkTlsSessionOracleCaveat> {
         self.zktls_caveats.get(&(notary, caveat_id))
     }
 
@@ -2285,15 +2299,15 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             } else if zkml_attached.is_some() {
                 return Err(AuthFailure::BadOracleTranscript);
             } else {
-                match (self.zktls_caveats.get(&caveat_key), &d.zktls) {
+                match (self.zktls_caveats.get(&caveat_key),d.zktls.as_deref()) {
                     (None, None) => {
                         if !self.verify_tag(d.token.verifier, &discharge_message(&d.token), &d.tag) {
                             return Err(AuthFailure::BadDischargeTag);
                         }
                     }
-                    (Some(caveat), Some(transcript)) => {
-                        use crate::zktls_oracle::{ZkTlsOracleError, verify_zktls_discharge};
-                        verify_zktls_discharge(caveat, &d.token, &d.tag, transcript, |p, m, t| {
+                    (Some(caveat), Some(crate::zktls_oracle::ZkTlsDischargeTranscript::Session(transcript))) => {
+                        use crate::zktls_oracle::{ZkTlsOracleError, verify_zktls_session_discharge};
+                        verify_zktls_session_discharge(caveat, &d.token, &d.tag, transcript, |p, m, t| {
                             <&Digest50>::try_from(m).is_ok_and(|m| self.verify_tag(p, m, t))
                         })
                         .map_err(|e| match e {
@@ -3084,7 +3098,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if stmt.c_membrane != pinned.c_membrane {
             return Err(HostError::PeerDisagrees { what: "membrane commitment" });
         }
-        verify_membrane_fill(&pinned.vk, stmt, pinned.profile, proof).map_err(|_| HostError::PeerDisagrees { what: "membrane fill proof" })
+        verify_membrane_fill(&pinned.vk, stmt, pinned.profile, proof).map_err(|_| { HostError::PeerDisagrees { what: "membrane fill proof"
+            } })
     }
 
     /// Pin the residual membrane the turns of a held session may fill: its circuit and the
@@ -3344,9 +3359,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 floor_table
             }
             None if turn.under_vk == ms.vk => &ms.method_table,
-            None if turn.under_vk == floor_spec => {
-                self.floor_tables.get(&floor_spec).ok_or(ClassTurnRefusal::TableNotAdmitted)?
-            }
+            None if turn.under_vk == floor_spec =>
+                self.floor_tables.get(&floor_spec).ok_or(ClassTurnRefusal::TableNotAdmitted)?,
             None => return Err(ClassTurnRefusal::TableNotAdmitted),
         };
         let entry = table
@@ -3445,7 +3459,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             .verify_dark_fba()
             .map_err(|_| HostError::PeerDisagrees { what: "dark auction settlement" })?;
         if let Some(settled) = &dark {
-            if settled.slots.iter().any(|slot| self.dark_settled_slots.contains(&(settled.auction_id, *slot))) {
+            if settled.slots.iter().any(|slot| { self.dark_settled_slots.contains(&(settled.auction_id, *slot))
+            }) {
                 return Err(HostError::PeerDisagrees { what: "dark auction fill already settled" });
             }
         }
@@ -3512,7 +3527,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotHeld));
         };
         let message = s.message();
-        let unanimous = [ts.payer, ts.payee].iter().all(|p| cosigs.iter().any(|(q, tag)| q == p && self.verify_tag(*p, &message, tag)));
+        let unanimous = [ts.payer, ts.payee].iter().all(|p| { cosigs.iter().any(|(q, tag)| q == p && self.verify_tag(*p, &message, tag))
+        });
         if !unanimous {
             return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotUnanimous));
         }
@@ -3520,7 +3536,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
             Freshness::Fresh => None,
             Freshness::Stale { lag_eras } => Some(lag_eras),
-            Freshness::Expired => return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired)),
+            Freshness::Expired => { return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired));
+            }
         };
         let f = &s.final_state;
         let installs = commit == s.nullifier;
@@ -3587,7 +3604,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         // brick an honest exit. Grants already expired before `held_at_era` are still refused.
         let freeze_era = session_snapshot
             .contest_initiated_era
-            .map_or(session_snapshot.held_at_era, |c| session_snapshot.held_at_era.min(c))
+            .map_or(session_snapshot.held_at_era, |c| { session_snapshot.held_at_era.min(c)
+            })
             .min(self.anchor.root_era);
         let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
         let (mut ts, mut seq, mut deltas, mut stale) = (ts0, seq0, Vec::new(), None);
@@ -3612,7 +3630,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NeedsAnchor)));
             }
             match self.checked_tab_step_on((b, i), &ctx, &ts, op)? {
-                StepOutcome::Refused(r) => return Ok(self.refused(b, i, commit, caller, Refusal::Tab(r))),
+                StepOutcome::Refused(r) => { return Ok(self.refused(b, i, commit, caller, Refusal::Tab(r)));
+                }
                 StepOutcome::Accepted((s2, ds)) => {
                     ts = s2;
                     seq += 1;
@@ -3657,7 +3676,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let tabs = self
             .tabs
             .range((bushel_id, 0)..=(bushel_id, u64::MAX))
-            .map(|(&(_, instance_id), &(state, seq))| (instance_id, state, seq, self.holds.contains_key(&(bushel_id, instance_id))))
+            .map(|(&(_, instance_id), &(state, seq))| { (instance_id, state, seq, self.holds.contains_key(&(bushel_id, instance_id)))
+            })
             .collect();
         Some(BushelSnapshot { class: class.clone(), class_seq: *class_seq, tabs })
     }
@@ -4824,7 +4844,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
 
     /// `CohortWitness.unanimous`: every member's tag on `message` is among `cosigs`.
     fn cohort_signed(&self, cohort: &[PrincipalId], message: &Digest50, cosigs: &[(PrincipalId, Vec<u8>)]) -> bool {
-        cohort.iter().all(|p| cosigs.iter().any(|(q, tag)| q == p && self.verify_tag(*p, message, tag)))
+        cohort.iter().all(|p| { cosigs.iter().any(|(q, tag)| q == p && self.verify_tag(*p, message, tag))
+        })
     }
 
     /// The checkpoint sequence number and root this anchor holds of a cohort's object, and the
@@ -4872,7 +4893,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
             Freshness::Fresh => None,
             Freshness::Stale { lag_eras } => Some(lag_eras),
-            Freshness::Expired => return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired)),
+            Freshness::Expired => { return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired));
+            }
         };
         let deltas = if params.escrow == 0 { Vec::new() } else { vec![AssetDelta { asset: params.asset, delta: params.escrow }] };
         let hold = PeerCohortHold {
@@ -4932,7 +4954,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
             Freshness::Fresh => None,
             Freshness::Stale { lag_eras } => Some(lag_eras),
-            Freshness::Expired => return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired)),
+            Freshness::Expired => { return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired));
+            }
         };
         let now_era = self.anchor.root_era;
         let Some(hold) = self.peer_cohorts.get_mut(&(b, i)) else {
@@ -5151,9 +5174,8 @@ pub enum CapTurn {
 fn cap_turn_body(turn: &CapTurn) -> Vec<u8> {
     match turn {
         CapTurn::Mint { slot } => [&[0u8][..], &slot.to_le_bytes()].concat(),
-        CapTurn::Delegate { cap_slot, via_slot, child, dst_slot } => {
-            [&[1u8][..], &cap_slot.to_le_bytes(), &via_slot.to_le_bytes(), &dst_slot.to_le_bytes(), &child.bytes()].concat()
-        }
+        CapTurn::Delegate { cap_slot, via_slot, child, dst_slot } =>
+            [&[1u8][..], &cap_slot.to_le_bytes(), &via_slot.to_le_bytes(), &dst_slot.to_le_bytes(), &child.bytes()].concat(),
         CapTurn::Revoke { slot } => [&[2u8][..], &slot.to_le_bytes()].concat(),
         CapTurn::Drop { slot } => [&[3u8][..], &slot.to_le_bytes()].concat(),
     }
@@ -5544,11 +5566,13 @@ mod tests {
 
     impl FloorChecker for ExitFloor {
         fn check(&self, vk: &Digest50, floor: &Digest50, cert: &[u8]) -> bool {
-            exit_cert_parts(cert).is_some_and(|(table, _)| table_digest(&table) == *vk && table.iter().any(|m| exit_floor(&m.circuit) == *floor))
+            exit_cert_parts(cert).is_some_and(|(table, _)| { table_digest(&table) == *vk && table.iter().any(|m| exit_floor(&m.circuit) == *floor)
+            })
         }
 
         fn check_layout(&self, old: &Digest50, new: &Digest50, cert: &[u8]) -> bool {
-            exit_cert_parts(cert).is_some_and(|(_, appended)| !appended.is_empty() && appended_layout(old, appended) == *new)
+            exit_cert_parts(cert).is_some_and(|(_, appended)| { !appended.is_empty() && appended_layout(old, appended) == *new
+            })
         }
     }
 
@@ -5564,6 +5588,14 @@ mod tests {
             k.enroll(p, [p as u8; 32]);
         }
         k
+    }
+
+    fn local_tag(k: &MacKeyring, principal: PrincipalId, message: &Digest50) -> Option<Vec<u8>> {
+        MacKeyring::tag(
+            k,
+            principal,
+            &host_bound_message(&DEFAULT_LOCAL_HOST_ID, message),
+        )
     }
 
     fn class(table: Vec<MethodEntry>) -> MetaState {
@@ -5592,7 +5624,7 @@ mod tests {
         op: HostOp,
     ) -> SignedCall {
         let mut c = SignedCall { caller, root, authority: CallAuthority::Chain(chain), evidence, bushel_id: target.0, instance_id: target.1, seq, op, tag: Vec::new() };
-        c.tag = k.tag(caller, &c.message()).unwrap();
+        c.tag = local_tag(& k,caller, &c.message()).unwrap();
         c
     }
 
@@ -5602,7 +5634,7 @@ mod tests {
 
     /// A link to `grant`, tagged by the holder of `parent`.
     fn link(k: &MacKeyring, parent: &AuthGrant, grant: AuthGrant) -> DelegationLink {
-        let tag = k.tag(parent.holder, &link_message(parent, &grant)).unwrap();
+        let tag = local_tag(& k,parent.holder, &link_message(parent, &grant)).unwrap();
         DelegationLink { grant, tag }
     }
 
@@ -5660,7 +5692,7 @@ mod tests {
         // A link tagged by the payee instead of the payer.
         let parent = AuthGrant::own(PAYER);
         let grant = payee_grant(1, 0, 1000);
-        let tag = k.tag(PAYEE, &link_message(&parent, &grant)).unwrap();
+        let tag = local_tag(& k,PAYEE, &link_message(&parent, &grant)).unwrap();
         let forged = vec![DelegationLink { grant, tag }];
         let c = signed(&k, PAYEE, PAYER, forged, (TAB_BUSHEL, 1), 1, HostOp::Tab(TabOp::Settle { tick: 5 }));
         assert_eq!(h.submit(&c).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::BadLinkTag)));
@@ -5836,7 +5868,8 @@ mod tests {
     #[test]
     fn disjoint_slices_of_an_allowance_never_draw_the_same_unit() {
         let (mut h, k) = host_with_tab(0);
-        let slice = |offset: u64, cap: u64| vec![link(&k, &AuthGrant::own(PAYER), payee_grant(1 << TAB_SETTLE_BIT, offset, cap))];
+        let slice = |offset: u64, cap: u64| { vec![link(&k, &AuthGrant::own(PAYER), payee_grant(1 << TAB_SETTLE_BIT, offset, cap))]
+        };
         let settle = |h: &mut BushelHost<MacKeyring, AnyFloor>, chain: Vec<DelegationLink>, seq: u64, tick: u64| {
             h.submit(&signed(&k, PAYEE, PAYER, chain, (TAB_BUSHEL, 1), seq, HostOp::Tab(TabOp::Settle { tick }))).unwrap()
         };
@@ -5873,10 +5906,11 @@ mod tests {
         let own = AuthGrant::own(PAYER);
         let chain = |mask: u64| vec![link(&k, &own, payee_grant(mask, 0, 0))];
         let amplifier = |tagger: PrincipalId, companion: Vec<DelegationLink>| CallEvidence {
-            amplifier: Some(Amplification { rule, rule_tag: k.tag(tagger, &rule_message(&rule)).unwrap(), companion }),
+            amplifier: Some(Amplification { rule, rule_tag: local_tag(& k,tagger, &rule_message(&rule)).unwrap(), companion }),
             discharges: Vec::new(),
         };
-        let call = |evidence: CallEvidence, seq: u64, op: TabOp| signed_with(&k, PAYEE, PAYER, chain(1 << 3), evidence, (TAB_BUSHEL, 1), seq, HostOp::Tab(op));
+        let call = |evidence: CallEvidence, seq: u64, op: TabOp| { signed_with(&k, PAYEE, PAYER, chain(1 << 3), evidence, (TAB_BUSHEL, 1), seq, HostOp::Tab(op))
+        };
         let roll = TabOp::Roll { new_expiry: 200 };
         let unauthorized = Some(Refusal::Tab(TabRefusal::UnauthorizedCaller));
         // The sealer alone.
@@ -5913,7 +5947,7 @@ mod tests {
                 call_bind: None,
                 expiry_era,
             };
-            SignedDischarge { token, tag: k.tag(tagger, &discharge_message(&token)).unwrap(), zktls: None }
+            SignedDischarge { token, tag: local_tag(& k,tagger, &discharge_message(&token)).unwrap(), zktls: None }
         };
         let settle = |discharges: Vec<SignedDischarge>| {
             let evidence = CallEvidence { amplifier: None, discharges };
@@ -5942,33 +5976,55 @@ mod tests {
     }
 
     #[test]
-    fn a_zktls_oracle_caveat_is_discharged_only_by_a_notarized_framed_record_carrying_its_attested_bytes() {
-        use crate::zktls_oracle::tests::{ATTESTED, FABRICATED, Proxy, attested_with_borrowed_proof, oracle_record, transcript};
-        use crate::zktls_oracle::{ZkTlsOracleCaveat, ZkTlsTranscript, zktls_discharge_message};
-        use panzk_zktls::BinZkProfile;
+    fn a_zktls_session_caveat_executes_only_for_a_key_committed_threshold_post() {
+        use crate::zktls_oracle::tests::session::{BEARER, POST_BODY, discharge};
+        use crate::zktls_oracle::{
+            ZkTlsDischargeTranscript, ZkTlsSessionOracleCaveat, ZkTlsSessionTranscript,
+            zktls_session_discharge_message};
+        use panzk_zktls::{NotaryCommittee, request_commitment};
 
         let (mut h, k) = host_with_tab(5);
-        let (pt, offset) = oracle_record("187.42", "", None, 0x17);
-        // The administrator is the notary of caveat 91. Its terms pin the co-signing proxy's
-        // ML-DSA-44 key, the server name and a freshness window; the host checks the proxy's
-        // attestation, the response's framing and that the record says the attested price.
-        let proxy = Proxy::new(0x11);
-        let caveat = proxy.caveat(ADMIN, 91, offset, ATTESTED);
-        assert_eq!(caveat.profile, BinZkProfile::Standard128);
-        // Terms nobody but the notary can register, and that never change afterwards.
-        let forged = k.tag(PAYEE, &caveat.digest()).unwrap();
-        assert_eq!(h.register_zktls_oracle_caveat(caveat.clone(), &forged), Err(AuthFailure::BadOracleCaveat));
-        let reg = k.tag(ADMIN, &caveat.digest()).unwrap();
-        assert_eq!(h.register_zktls_oracle_caveat(caveat.clone(), &reg), Ok(()));
-        // Neither a shorter slice nor another proxy key can be swapped in later.
-        let laxer = ZkTlsOracleCaveat { attested_slice: b"\"price\"".to_vec(), ..caveat.clone() };
-        let laxer_tag = k.tag(ADMIN, &laxer.digest()).unwrap();
-        assert_eq!(h.register_zktls_oracle_caveat(laxer, &laxer_tag), Err(AuthFailure::BadOracleCaveat));
-        let own_proxy = Proxy::new(0x99);
-        let repinned = own_proxy.caveat(ADMIN, 91, offset, ATTESTED);
-        let repinned_tag = k.tag(ADMIN, &repinned.digest()).unwrap();
-        assert_eq!(h.register_zktls_oracle_caveat(repinned, &repinned_tag), Err(AuthFailure::BadOracleCaveat));
-        assert_eq!(h.zktls_oracle_caveat(ADMIN, 91), Some(&caveat));
+        let (caveat, honest) = discharge(ADMIN, 91, 2, 3);
+        assert_eq!(honest.receipt.attestation.signatures.len(), 2);
+        assert_eq!(
+            honest.receipt.request_body_reveal,
+            Some((0, POST_BODY.to_vec()))
+        );
+        assert!(
+            !honest
+                .receipt
+                .request_header_template
+                .windows(BEARER.len())
+                .any(|w| w == BEARER)
+        );
+        assert!(
+            honest
+                .receipt
+                .response_template
+                .windows(b"187420000".len())
+                .any(|w| w == b"187420000")
+        );
+
+        // Only the notary registers terms, and registered terms are immutable.
+        let forged = local_tag(& k,PAYEE, &caveat.digest()).unwrap();
+        assert_eq!(h.register_zktls_session_oracle_caveat(caveat.clone(), &forged), Err(AuthFailure::BadOracleCaveat));
+        let reg = local_tag(& k,ADMIN, &caveat.digest()).unwrap();
+        assert_eq!(h.register_zktls_session_oracle_caveat(caveat.clone(), &reg), Ok(()));
+        assert_eq!(
+            h.register_zktls_session_oracle_caveat(caveat.clone(), &reg),
+            Ok(())
+        );        let laxer = ZkTlsSessionOracleCaveat {
+            request_body_reveal: None, ..caveat.clone() };
+        let laxer_tag = local_tag(& k,ADMIN, &laxer.digest()).unwrap();
+        assert_eq!(h.register_zktls_session_oracle_caveat(laxer, &laxer_tag), Err(AuthFailure::BadOracleCaveat));
+        let repinned = ZkTlsSessionOracleCaveat {
+            committee: NotaryCommittee::new(1, caveat.committee.member_key_hashes().to_vec())
+                .unwrap(),
+            ..caveat.clone()
+        };
+        let repinned_tag = local_tag(& k,ADMIN, &repinned.digest()).unwrap();
+        assert_eq!(h.register_zktls_session_oracle_caveat(repinned, &repinned_tag), Err(AuthFailure::BadOracleCaveat));
+        assert_eq!(h.zktls_session_oracle_caveat(ADMIN, 91), Some(&caveat));
 
         let grant = AuthGrant { caveats: vec![ThirdPartyCaveat { verifier: ADMIN, caveat_id: 91 }], ..payee_grant(1 << TAB_SETTLE_BIT, 0, 500) };
         let own = AuthGrant::own(PAYER);
@@ -5981,64 +6037,122 @@ mod tests {
             call_bind: None,
             expiry_era: 9,
         };
-        let notarised = |nonce: u64, t: &ZkTlsTranscript| {
-            let message = zktls_discharge_message(&token(nonce), &t.wire_commitment().unwrap());
-            SignedDischarge { token: token(nonce), tag: k.tag(ADMIN, &message).unwrap(), zktls: Some(Box::new(t.clone())) }
+        let notarised = |nonce: u64, t: &ZkTlsSessionTranscript| {
+            let message = zktls_session_discharge_message(&token(nonce), &t.wire_commitment());
+            SignedDischarge { token: token(nonce), tag: local_tag(& k,ADMIN, &message).unwrap(), zktls: Some(Box::new(ZkTlsDischargeTranscript::Session(t.clone()))) }
         };
         let settle = |discharges: Vec<SignedDischarge>| {
             let evidence = CallEvidence { amplifier: None, discharges };
             signed_with(&k, PAYEE, PAYER, vec![link(&k, &own, grant.clone())], evidence, (TAB_BUSHEL, 1), 1, HostOp::Tab(TabOp::Settle { tick: 5 }))
         };
-        let refused = |h: &mut BushelHost<MacKeyring, AnyFloor>, d: SignedDischarge| h.submit(&settle(vec![d])).unwrap().refusal();
+        let refused = |h: &mut BushelHost<MacKeyring, AnyFloor>, d: SignedDischarge| { h.submit(&settle(vec![d])).unwrap().refusal()
+        };
         let bad_transcript = Some(Refusal::Auth(AuthFailure::BadOracleTranscript));
-        let honest = transcript(&proxy, [0x44; 32], &pt, offset);
 
-        // The notary's plain discharge, with no transcript: its word about the content is not asked.
-        let plain = SignedDischarge { token: token(1), tag: k.tag(ADMIN, &discharge_message(&token(1))).unwrap(), zktls: None };
-        assert_eq!(refused(&mut h, plain), bad_transcript);
-        // A transcript the notary did not vouch for: the holder tagging it itself, and the
-        // notary's tag for another record.
-        let self_vouched = SignedDischarge {
-            tag: k.tag(PAYEE, &zktls_discharge_message(&token(2), &honest.wire_commitment().unwrap())).unwrap(),
+        // The notary's bare word, a self-vouched transcript, and a legacy free-key exchange do not suffice.
+        let plain = SignedDischarge { token: token(1), tag: local_tag(& k,ADMIN, &discharge_message(&token(1))).unwrap(), zktls: None };
+        assert_eq!(refused(&mut h, plain), bad_transcript);        let self_vouched = SignedDischarge {
+            tag: local_tag(
+                & k,PAYEE, &zktls_session_discharge_message(&token(2), &honest.wire_commitment())).unwrap(),
             ..notarised(2, &honest)
         };
         assert_eq!(refused(&mut h, self_vouched), Some(Refusal::Auth(AuthFailure::BadDischargeTag)));
-        let mut tampered = honest.clone();
-        tampered.response_ciphertext[offset] ^= 1;
-        let swapped_record = SignedDischarge { zktls: Some(Box::new(tampered.clone())), ..notarised(3, &honest) };
-        assert_eq!(refused(&mut h, swapped_record), Some(Refusal::Auth(AuthFailure::BadDischargeTag)));
-        // A record the proxy never attested, even when the notary tags the token for it: the
-        // attested ciphertext with one byte flipped, and a response the holder wrote, encrypted
-        // under a key of its own, signed for with an ML-DSA key of its own and proved validly.
-        assert_eq!(refused(&mut h, notarised(4, &tampered)), bad_transcript);
-        let (dearer_pt, dearer_at) = oracle_record("987.42", "", None, 0x17);
-        assert_eq!((dearer_pt.len(), dearer_at, FABRICATED.len()), (pt.len(), offset, ATTESTED.len()));
-        let fabricated = transcript(&own_proxy, [0x66; 32], &dearer_pt, dearer_at);
-        assert_eq!(refused(&mut h, notarised(5, &fabricated)), bad_transcript);
-        // Records the server did send and the proxy did attest, but whose framing is refused: a
-        // chunked body, a `Content-Length` short of the record, and a handshake record.
-        let (chunked, _) = oracle_record("187.42", "Transfer-Encoding: chunked\r\n", None, 0x17);
-        assert_eq!(refused(&mut h, notarised(5, &attested_with_borrowed_proof(&proxy, [0x44; 32], &chunked, &honest))), bad_transcript);
-        let (short, _) = oracle_record("187.42", "", Some(20), 0x17);
-        assert_eq!(refused(&mut h, notarised(5, &attested_with_borrowed_proof(&proxy, [0x44; 32], &short, &honest))), bad_transcript);
-        let (handshake, _) = oracle_record("187.42", "", None, 0x16);
-        assert_eq!(refused(&mut h, notarised(5, &attested_with_borrowed_proof(&proxy, [0x44; 32], &handshake, &honest))), bad_transcript);
-        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
-        assert!(!h.discharge_consumed(ADMIN, 4));
-        assert!(!h.discharge_consumed(ADMIN, 5));
 
-        // The notarized record with its Standard128 proof discharges the caveat, once.
-        assert!(h.submit(&settle(vec![notarised(6, &honest)])).unwrap().accepted().is_some());
+        // One signer short of (2,3), and a record other than the two the quorum signed.
+        let mut short = honest.clone();
+        short.receipt.attestation.signatures.pop();
+        assert_eq!(refused(&mut h, notarised(3, &short)), bad_transcript);
+        let mut tampered = honest.clone();
+        tampered.wire.response.ciphertext[0] ^= 1;
+        assert_eq!(refused(&mut h, notarised(4, &tampered)), bad_transcript);
+        let mut another_commitment = honest.clone();
+        another_commitment
+            .receipt
+            .attestation
+            .transcript
+            .response_digest[0] ^= 1;
+        let swapped_record = SignedDischarge { zktls: Some(Box::new(ZkTlsDischargeTranscript::Session(
+                another_commitment))), ..notarised(5, &honest) };
+        assert_eq!(refused(&mut h, swapped_record), Some(Refusal::Auth(AuthFailure::BadDischargeTag)));
+
+        // The same proof cannot answer a caveat pinned to another request commitment.
+        let wrong_request = ZkTlsSessionOracleCaveat {
+            caveat_id: 92,
+            expected_request_commitment: Some(request_commitment(b"POST /echo")),
+            ..caveat.clone()
+        };
+        let wrong_reg = local_tag(&k, ADMIN, &wrong_request.digest()).unwrap();        assert_eq!(
+            h.register_zktls_session_oracle_caveat(wrong_request.clone(), &wrong_reg),
+            Ok(())
+        );
+        let wrong_grant = AuthGrant {
+            caveats: vec![ThirdPartyCaveat {
+                verifier: ADMIN,
+                caveat_id: 92,
+            }],
+            ..grant.clone()
+        };
+        let wrong_token = DischargeToken {
+            caveat_id: 92,
+            ..token(6)
+        };
+        let wrong_discharge = SignedDischarge {
+            tag: local_tag(&k,
+                ADMIN, &zktls_session_discharge_message(&wrong_token, &honest.wire_commitment()),
+            )
+            .unwrap(),
+            token: wrong_token,
+            zktls: Some(Box::new(ZkTlsDischargeTranscript::Session(honest.clone()))),
+        };
+        let wrong_call = signed_with(
+            &k,
+            PAYEE,
+            PAYER,
+            vec![link(&k, &own, wrong_grant)],
+            CallEvidence {
+                amplifier: None,
+                discharges: vec![wrong_discharge],
+            },
+            (TAB_BUSHEL, 1),
+            1,
+            HostOp::Tab(TabOp::Settle { tick: 5 }),
+        );
+        assert_eq!(h.submit(&wrong_call).unwrap().refusal(), bad_transcript);
+
+        // Even a well-formed legacy exchange is not a host authorization path.
+        let proxy = crate::zktls_oracle::tests::Proxy::new(0x71);
+        let (plaintext, at) = crate::zktls_oracle::tests:: oracle_record("187.42", "", None, 0x17);
+        let legacy = crate::zktls_oracle::tests:: transcript(&proxy, [0x44; 32], &plaintext, at);
+        let legacy = SignedDischarge {
+            token: token(7),
+            tag: local_tag(
+                &k,
+                ADMIN,
+                &zktls_session_discharge_message(&token(7), &honest.wire_commitment()))
+            .unwrap(),
+            zktls: Some(Box::new(ZkTlsDischargeTranscript::Legacy(legacy))),
+        };
+        assert_eq!(refused(&mut h, legacy), bad_transcript);
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
+        for nonce in [3, 4, 6, 7] {
+        assert!(!h.discharge_consumed(ADMIN, nonce));
+        }
+
+        // The two-of-three, key-committed POST discharges the caveat and executes the guarded call once.
+        assert!(h.submit(&settle(vec![notarised(8, &honest)])).unwrap().accepted().is_some());
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 5);
-        assert!(h.discharge_consumed(ADMIN, 6));
+        assert!(h.discharge_consumed(ADMIN, 8));
         let again = {
-            let evidence = CallEvidence { amplifier: None, discharges: vec![notarised(6, &honest)] };
+            let evidence = CallEvidence { amplifier: None, discharges: vec![notarised(8, &honest)] };
             signed_with(&k, PAYEE, PAYER, vec![link(&k, &own, grant.clone())], evidence, (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 6 }))
         };
         assert_eq!(h.submit(&again).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::DischargeReplayed)));
-        // A transcript on a caveat that asks for none is refused, not ignored.
-        let stray = DischargeToken { caveat_id: 77, ..token(7) };
-        let stray = SignedDischarge { token: stray, tag: k.tag(ADMIN, &discharge_message(&stray)).unwrap(), zktls: Some(Box::new(honest)) };
+
+        // A transcript attached to a caveat that registered none is refused, not ignored.
+        let stray = DischargeToken { caveat_id: 77, ..token(9) };
+        let stray = SignedDischarge { tag: local_tag(
+                & k,ADMIN, &zktls_session_discharge_message(&stray, &honest.wire_commitment())).unwrap(),
+            token: stray, zktls: Some(Box::new(ZkTlsDischargeTranscript::Session(honest))) };
         let evidence = CallEvidence { amplifier: None, discharges: vec![stray] };
         let c = signed_with(&k, PAYEE, PAYER, vec![link(&k, &own, grant.clone())], evidence, (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 6 }));
         assert_eq!(h.submit(&c).unwrap().refusal(), bad_transcript);
@@ -6076,7 +6190,7 @@ mod tests {
                 call_bind,
                 expiry_era: 20,
             };
-            SignedDischarge { token, tag: k.tag(ADMIN, &discharge_message(&token)).unwrap(), zktls: None }
+            SignedDischarge { token, tag: local_tag(& k,ADMIN, &discharge_message(&token)).unwrap(), zktls: None }
         };
         let settle_on = |inst: InstanceId, seq: u64, tick: u64, discharges: Vec<SignedDischarge>| {
             signed_with(
@@ -6251,7 +6365,8 @@ mod tests {
         let mut seq = 2;
         for tick in [100u64, 250, 300, 420, 500] {
             let call = settle_call(&k, seq, tick);
-            let proof = (tick == 100).then(|| payee_host.offspine_prove_step(&call, BinZkProfile::Everyday80, [0xA5; 32]).unwrap());
+            let proof = (tick == 100).then(|| { payee_host.offspine_prove_step(&call, BinZkProfile::Everyday80, [0xA5; 32]).unwrap()
+            });
             let (made, turn) = payee_host.offspine_propose(&call, None).unwrap();
             assert_eq!(made.accepted().unwrap().domain, OrderingDomain::LocalPeer);
             let mut turn = turn.unwrap();
@@ -6280,7 +6395,7 @@ mod tests {
         assert_eq!(payer_host.fold_settlement(TAB_BUSHEL, 1).as_ref(), Some(&s));
         assert_eq!((s.turns, s.final_state.settled, s.final_state.expiry), (6, 500, 400));
         assert_eq!(s.deltas, paid(500));
-        let cosign = |s: &Settlement, p: PrincipalId| (p, k.tag(p, &s.message()).unwrap());
+        let cosign = |s: &Settlement, p: PrincipalId| (p, local_tag(& k,p, &s.message()).unwrap());
 
         // One party is not the cohort.
         assert_eq!(anchor.settle_offspine(&s, &[cosign(&s, PAYEE)]).refusal(), Some(Refusal::OffSpine(OffSpineRefusal::NotUnanimous)));
@@ -6400,7 +6515,8 @@ mod tests {
         let (mut src, k) = host_on(SPINE);
         let mut dst = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
         dst.set_home(FED);
-        let freeze = |caller: PrincipalId, seq: u64, to: OrderingDomain| signed(&k, caller, caller, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), seq, HostOp::Freeze { to });
+        let freeze = |caller: PrincipalId, seq: u64, to: OrderingDomain| { signed(&k, caller, caller, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), seq, HostOp::Freeze { to })
+        };
 
         // A live source has no finality receipt, and a made-up one activates nothing.
         assert_eq!(src.finality_receipt(TAB_BUSHEL), None);
@@ -6573,7 +6689,8 @@ mod tests {
         let pre_root = obj.root();
         let ctx = payee_ctx(1000);
         let args = TabOp::Settle { tick: 300 }.args(&ctx);
-        let verify = |map: &[u64], root: &Digest50, t: &SparseTurn| apply_sparse_merkle_turn(&circuit, depth, map, root, &args, t).unwrap();
+        let verify = |map: &[u64], root: &Digest50, t: &SparseTurn| { apply_sparse_merkle_turn(&circuit, depth, map, root, &args, t).unwrap()
+        };
 
         let mut holder = obj.clone();
         let turn = holder.execute_turn(&circuit, &cell_map, &args).unwrap().unwrap();
@@ -6908,13 +7025,13 @@ mod tests {
             op: HostOp::Tab(TabOp::Settle { tick }),
             tag: Vec::new(),
         };
-        c.tag = k.tag(caller, &c.message()).unwrap();
+        c.tag = local_tag(& k,caller, &c.message()).unwrap();
         c
     }
 
     fn take(h: &mut BushelHost<MacKeyring, AnyFloor>, k: &MacKeyring, actor: PrincipalId, turn: CapTurn) -> Result<(), CapRefusal> {
         let seq = h.cap_turn_seq(actor);
-        let tag = k.tag(actor, &cap_turn_message(actor, seq, &turn)).unwrap();
+        let tag = local_tag(& k,actor, &cap_turn_message(actor, seq, &turn)).unwrap();
         h.cap_turn(actor, seq, &turn, &tag)
     }
 
@@ -6978,7 +7095,8 @@ mod tests {
         let dave = slot_settle(&h, &k, DAVE, 0, 70);
         assert_eq!(h.submit(&dave).unwrap().refusal(), no_cap);
         // A turn tagged by someone else is not Dave's to take for Alice.
-        let forged_tag = k.tag(DAVE, &cap_turn_message(ALICE, h.cap_turn_seq(ALICE), &introduce)).unwrap();
+        let forged_tag = local_tag(
+            & k,DAVE, &cap_turn_message(ALICE, h.cap_turn_seq(ALICE), &introduce)).unwrap();
         assert_eq!(h.cap_turn(ALICE, h.cap_turn_seq(ALICE), &introduce, &forged_tag), Err(CapRefusal::BadTurnTag));
 
         // Alice revokes. Carol's slot is empty, her old opening is of a node that is gone, and
@@ -6989,7 +7107,7 @@ mod tests {
         assert!(!verify_cap_slot(&h.caps().node_root(CAROL), 0, &cap, &openings));
         let late = slot_settle(&h, &k, CAROL, 0, 80);
         assert_eq!(h.submit(&late).unwrap().refusal(), no_cap);
-        let replay_tag = k.tag(ALICE, &cap_turn_message(ALICE, 0, &introduce)).unwrap();
+        let replay_tag = local_tag(& k,ALICE, &cap_turn_message(ALICE, 0, &introduce)).unwrap();
         assert_eq!(h.cap_turn(ALICE, 0, &introduce, &replay_tag), Err(CapRefusal::WrongSequence));
         assert!(h.caps().slot(CAROL, 0).is_none());
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 60);
@@ -7022,7 +7140,7 @@ mod tests {
         let (mut h, k) = cap_host();
         let take_logged = |h: &mut BushelHost<MacKeyring, AnyFloor>, actor: PrincipalId, turn: CapTurn| {
             let seq = h.cap_turn_seq(actor);
-            let tag = k.tag(actor, &cap_turn_message(actor, seq, &turn)).unwrap();
+            let tag = local_tag(& k,actor, &cap_turn_message(actor, seq, &turn)).unwrap();
             h.cap_turn_logged(actor, seq, &turn, &tag)
         };
 
@@ -7080,7 +7198,7 @@ mod tests {
         let (mut h, k) = host_with_tab(10);
         let payword_id = [0x42u8; 32];
         let allowance_id = [0xA1u8; 32];
-        let chain_id = bushel_tab_chain_id(&UNBOUND_HOST_ID, TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+        let chain_id = bushel_tab_chain_id(&DEFAULT_LOCAL_HOST_ID, TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
         let max_ticks = 200u32;
         let fee_per_tick = 5u64; // 200 * 5 = 1000 == tab.budget
 
@@ -7138,8 +7256,8 @@ mod tests {
         // The worker the anchor records directs each settlement; nobody else can.
         let by = |who: PrincipalId, wire: &[u8; TAB_VOUCHER_WIRE_BYTES]| PaywordPayout {
             binding: PAYWORD_PAYOUT_LEDGER,
-            worker_tag: k
-                .tag(who, &payword_payout_message(TAB_BUSHEL, 1, wire, &PAYWORD_PAYOUT_LEDGER))
+            worker_tag: local_tag(
+                & k,who, &payword_payout_message(TAB_BUSHEL, 1, wire, &PAYWORD_PAYOUT_LEDGER))
                 .unwrap(),
         };
         for thief in [STRANGER, PAYER] {
@@ -7296,7 +7414,7 @@ mod tests {
         };
         let genesis = CohortCheckpoint { bushel_id: TAB_BUSHEL, instance_id: COHORT, seq: 0, root: object.root() };
         let sign = |who: &[PrincipalId], message: &Digest50| -> Vec<(PrincipalId, Vec<u8>)> {
-            who.iter().map(|p| (*p, k.tag(*p, message).unwrap())).collect()
+            who.iter().map(|p| (*p, local_tag(& k,*p, message).unwrap())).collect()
         };
         let all = [alice, bob, carol];
 
@@ -7672,6 +7790,43 @@ mod tests {
         assert_ne!(base, draw(b"ctx", &[1, 2, 3], &[4]));
     }
 
+    #[test]
+    fn default_local_signed_call_is_bound_and_refused_by_a_foreign_host() {
+        let k = keyring();
+        let meta = || class(Vec::new());
+        let anchor = || AnchorView {
+            root_era: 0,
+            now_era: 0,
+        };
+        let mut local = BushelHost::new(k.clone(), AnyFloor, meta(), anchor());
+        let mut foreign =
+            BushelHost::new(k.clone(), AnyFloor, meta(), anchor()).with_host_id([0xB2; 32]);
+        assert_eq!(local.host_id(), &DEFAULT_LOCAL_HOST_ID);
+        assert_ne!(DEFAULT_LOCAL_HOST_ID, UNBOUND_HOST_ID);
+
+        let call = signed(
+            &k,
+            ADMIN,
+            ADMIN,
+            Vec::new(),
+            (META_BUSHEL_ID, TAB_BUSHEL),
+            0,
+            HostOp::Register {
+                genesis: meta(),
+                cert: vec![3u8; 50],
+            },
+        );
+        assert_ne!(
+            host_bound_message(local.host_id(), &call.message()),
+            call.message()
+        );
+        assert_eq!(
+            foreign.register_bushel(&call).unwrap().refusal(),
+            Some(Refusal::Auth(AuthFailure::BadCallTag))
+        );
+        assert!(local.register_bushel(&call).unwrap().accepted().is_some());
+    }
+
     /// Two deployments that enrol the same principals under the same keys: a call tagged for one
     /// is no call on the other, the tab chain of one is foreign to the other, and the worker's
     /// payout tag for one settles nothing on the other.
@@ -7708,7 +7863,9 @@ mod tests {
         // message, which an unbound host would take, is a bad tag on both.
         let register = HostOp::Register { genesis: class(Vec::new()), cert: vec![3u8; 50] };
         let reg_a = call_for(&HOST_A, ADMIN, (META_BUSHEL_ID, TAB_BUSHEL), 0, register.clone());
-        let bare = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, register.clone());
+        let mut bare = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, register.clone()
+        );
+        bare.tag = k.tag(ADMIN, &bare.message()).unwrap();
         assert_eq!(b.register_bushel(&reg_a).unwrap().refusal(), bad_tag);
         assert_eq!(a.register_bushel(&bare).unwrap().refusal(), bad_tag);
         assert_eq!(b.register_bushel(&bare).unwrap().refusal(), bad_tag);
@@ -7725,7 +7882,8 @@ mod tests {
 
         // The PayWord chain of the escrow is the chain of one host.
         let (payword_id, allowance_id) = ([0x42u8; 32], [0xA1u8; 32]);
-        let chain_of = |host: &HostId| bushel_tab_chain_id(host, TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+        let chain_of = |host: &HostId| { bushel_tab_chain_id(host, TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE)
+        };
         let (chain_a, chain_b) = (chain_of(&HOST_A), chain_of(&HOST_B));
         assert_ne!(chain_a, chain_b);
         assert_ne!(chain_a, chain_of(&UNBOUND_HOST_ID));

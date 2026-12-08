@@ -15,10 +15,20 @@
 //! unverified proxy-observed label. The proxy still sees only ciphertext and one trusted proxy is
 //! the provenance assumption; there is no multi-proxy quorum.
 //! The formal statement is `PanZk.Bushel.ZkTlsProvenance`.
+//!
+//! The key-committed caveat ([`ZkTlsSessionOracleCaveat`]) removes both limits above. Its
+//! discharge is a [`SessionHttpExchangeReceipt`]: the request and response records each open under
+//! the key and nonce RFC 8446's key schedule derives, inside the proof, from one hidden handshake
+//! secret bound to the opened `SHTS`, so there is no second key to search for in a
+//! non-key-committing `ChaCha20-Poly1305` opening; and the wire is the word of `t` distinct members
+//! of a pinned `(t, n)` deferred-decryption committee ([`panzk_zktls::threshold_notary`]), so the
+//! client could not hold the server's key while the response was in flight unless `t` members
+//! colluded. Its formal statement is `PanZk.Bushel.ZkTlsProvenance.Threshold`.
 
 use panzk_zktls::{
-    BinZkProfile, NotarizedHttpExchangeReceipt, ProxyProvenancePolicy, ZkTlsError, tls13_record_aad,
-    verify_notarized_http_exchange,
+    BinZkProfile, ExchangeWire, JsonPathSegment, NotarizedHttpExchangeReceipt, NotaryCommittee, ProxyProvenancePolicy,
+    SessionHttpExchangeReceipt, ThresholdSessionPolicy, ZkTlsError, tls13_record_aad, verify_notarized_http_exchange,
+    verify_session_exchange,
 };
 
 use crate::bushel_host::{DischargeToken, Digest50, PrincipalId, digest50, discharge_message};
@@ -187,6 +197,194 @@ pub fn verify_zktls_discharge(
     }
     let commitment = transcript.wire_commitment().map_err(ZkTlsOracleError::Proof)?;
     if !verify_tag(caveat.notary, &zktls_discharge_message(token, &commitment), tag) {
+        return Err(ZkTlsOracleError::BadNotaryTag);
+    }
+    caveat.verify_transcript(transcript)
+}
+
+/// One owned step of a caveat's JSON path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaveatJsonSegment {
+    Key(Vec<u8>),
+    Index(u64),
+}
+
+/// A key-committed zkTLS oracle caveat: the response's JSON value at `json_path` must be exactly
+/// `expected_value`, in an exchange a `(t, n)` committee attested and both of whose records open
+/// under the session's handshake-derived keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkTlsSessionOracleCaveat {
+    pub notary: PrincipalId,
+    pub caveat_id: u64,
+    /// The pinned committee: its threshold and its members' key hashes in share order.
+    pub committee: NotaryCommittee,
+    pub sni_hostname: Vec<u8>,
+    pub min_timestamp: u64,
+    pub max_timestamp: u64,
+    /// [`panzk_zktls::request_commitment`] of the opened request method and target, if pinned.
+    pub expected_request_commitment: Option<[u8; 32]>,
+    pub expected_request_seq: Option<u64>,
+    pub expected_response_seq: Option<u64>,
+    /// The request body range that must be shown, from the body's start, if pinned.
+    pub request_body_reveal: Option<(u64, Vec<u8>)>,
+    pub json_path: Vec<CaveatJsonSegment>,
+    /// The exact bytes of the JSON value at the path: a string's body as written, or a number,
+    /// literal, object or array.
+    pub expected_value: Vec<u8>,
+    pub profile: BinZkProfile,
+}
+
+fn flagged_u64(value: Option<u64>) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    if let Some(v) = value {
+        out[0] = 1;
+        out[1..].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+impl ZkTlsSessionOracleCaveat {
+    pub fn digest(&self) -> Digest50 {
+        let profile: u8 = match self.profile {
+            BinZkProfile::Everyday80 => 0,
+            BinZkProfile::Standard128 => 1,
+        };
+        let mut request = [0u8; 33];
+        if let Some(commitment) = self.expected_request_commitment {
+            request[0] = 1;
+            request[1..].copy_from_slice(&commitment);
+        }
+        let body_offset = flagged_u64(self.request_body_reveal.as_ref().map(|(offset, _)| *offset));
+        let body = self.request_body_reveal.as_ref().map(|(_, bytes)| bytes.as_slice()).unwrap_or_default();
+        let mut path = Vec::new();
+        for segment in &self.json_path {
+            match segment {
+                CaveatJsonSegment::Key(key) => {
+                    path.push(0u8);
+                    path.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                    path.extend_from_slice(key);
+                }
+                CaveatJsonSegment::Index(index) => {
+                    path.push(1u8);
+                    path.extend_from_slice(&index.to_le_bytes());
+                }
+            }
+        }
+        digest50(
+            b"bushel.authmesh.zktls_session_caveat.v1",
+            &[
+                &self.notary.to_le_bytes(),
+                &self.caveat_id.to_le_bytes(),
+                &self.committee.digest(),
+                &self.sni_hostname,
+                &self.min_timestamp.to_le_bytes(),
+                &self.max_timestamp.to_le_bytes(),
+                &request,
+                &flagged_u64(self.expected_request_seq),
+                &flagged_u64(self.expected_response_seq),
+                &body_offset,
+                body,
+                &path,
+                &self.expected_value,
+                &[profile],
+            ],
+        )
+    }
+
+    pub fn session_policy(&self) -> ThresholdSessionPolicy {
+        ThresholdSessionPolicy {
+            committee: self.committee.clone(),
+            sni_hostname: self.sni_hostname.clone(),
+            min_timestamp: self.min_timestamp,
+            max_timestamp: self.max_timestamp,
+            expected_request_commitment: self.expected_request_commitment,
+            expected_request_seq: self.expected_request_seq,
+            expected_response_seq: self.expected_response_seq,
+        }
+    }
+
+    /// Accept iff `transcript` is an exchange under this caveat's terms whose response carries
+    /// exactly [`Self::expected_value`] at [`Self::json_path`] and, when pinned, whose request
+    /// shows exactly the pinned body range. The discharge tag is [`verify_zktls_session_discharge`]'s.
+    pub fn verify_transcript(&self, transcript: &ZkTlsSessionTranscript) -> Result<(), ZkTlsOracleError> {
+        let bad = |why: &str| ZkTlsOracleError::Proof(ZkTlsError::InvalidStatement(why.into()));
+        let mut path = Vec::with_capacity(self.json_path.len());
+        for segment in &self.json_path {
+            path.push(match segment {
+                CaveatJsonSegment::Key(key) => JsonPathSegment::Key(key),
+                CaveatJsonSegment::Index(index) => {
+                    JsonPathSegment::Index(usize::try_from(*index).map_err(|_| bad("a JSON path index exceeds usize"))?)
+                }
+            });
+        }
+        let claim = verify_session_exchange(&self.session_policy(), &transcript.wire, Some(&path), self.profile, &transcript.receipt)
+            .map_err(ZkTlsOracleError::Proof)?;
+        if claim.value.as_ref().map(|(value, _)| value) != Some(&self.expected_value) {
+            return Err(bad("the JSON value at the path is not the caveat's"));
+        }
+        let pinned_body = match &self.request_body_reveal {
+            Some((offset, bytes)) => Some((usize::try_from(*offset).map_err(|_| bad("a request body offset exceeds usize"))?, bytes.clone())),
+            None => None,
+        };
+        if pinned_body.is_some() && claim.request_body_reveal != pinned_body {
+            return Err(bad("the request does not show the caveat's body range"));
+        }
+        Ok(())
+    }
+}
+
+/// Both wire records and the key-committed, quorum-attested exchange proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkTlsSessionTranscript {
+    pub wire: ExchangeWire,
+    pub receipt: SessionHttpExchangeReceipt,
+}
+
+impl ZkTlsSessionTranscript {
+    /// The quorum-signed transcript's digest; it fixes both records' wire digests.
+    pub fn wire_commitment(&self) -> Digest50 {
+        self.receipt.attestation.transcript.digest()
+    }
+}
+
+/// A transcript carried by a [`crate::bushel_host::SignedDischarge`].
+///
+/// `Legacy` remains decodable for wire compatibility and for agent-tool evidence. `BushelHost`
+/// deliberately accepts only `Session`: the legacy free-key exchange cannot discharge a host grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZkTlsDischargeTranscript {
+    Legacy(ZkTlsTranscript),
+    Session(ZkTlsSessionTranscript),
+}
+
+impl From<ZkTlsTranscript> for ZkTlsDischargeTranscript {
+    fn from(transcript: ZkTlsTranscript) -> Self {
+        Self::Legacy(transcript)
+    }
+}
+
+impl From<ZkTlsSessionTranscript> for ZkTlsDischargeTranscript {
+    fn from(transcript: ZkTlsSessionTranscript) -> Self {
+        Self::Session(transcript)
+    }
+}
+
+pub fn zktls_session_discharge_message(token: &DischargeToken, wire_commitment: &Digest50) -> Digest50 {
+    digest50(b"bushel.authmesh.discharge.zktls_session.v1", &[&discharge_message(token), wire_commitment])
+}
+
+/// [`verify_zktls_discharge`] for a key-committed caveat.
+pub fn verify_zktls_session_discharge(
+    caveat: &ZkTlsSessionOracleCaveat,
+    token: &DischargeToken,
+    tag: &[u8],
+    transcript: &ZkTlsSessionTranscript,
+    verify_tag: impl FnOnce(PrincipalId, &[u8], &[u8]) -> bool,
+) -> Result<(), ZkTlsOracleError> {
+    if token.verifier != caveat.notary || token.caveat_id != caveat.caveat_id {
+        return Err(ZkTlsOracleError::CaveatMismatch);
+    }
+    if !verify_tag(caveat.notary, &zktls_session_discharge_message(token, &transcript.wire_commitment()), tag) {
         return Err(ZkTlsOracleError::BadNotaryTag);
     }
     caveat.verify_transcript(transcript)
@@ -522,5 +720,212 @@ pub(crate) mod tests {
             |who, message, tag| who == 9 && message == tag,
         );
         assert!(matches!(result, Err(ZkTlsOracleError::Proof(ZkTlsError::InvalidStatement(_)))));
+    }
+
+    pub(crate) mod session {
+        use super::*;
+        use dsig_realcrypto::sha256::{hmac_sha256, sha256};
+        use panzk_zktls::key_schedule::{
+            application_traffic_secret, hkdf_expand_label, record_nonce, server_handshake_traffic_secret,
+            traffic_key_and_iv,
+        };
+        use panzk_zktls::{
+            NotaryObservation, SessionRequestOpening, SessionResponseOpening, ThresholdNotary,
+            ThresholdSessionAttestation, Tls13Direction, WireRecord, deal_handshake_secret, prove_session_exchange,
+            reconstruct_handshake_secret,
+        };
+
+        const HANDSHAKE_SECRET: [u8; 32] = [0x42; 32];
+        pub(crate) const REQUEST_METHOD_TARGET: &[u8] = b"POST /v1/quote";
+        pub(crate) const POST_BODY: &[u8] = b"{\"mint\":\"SOL\",\"side\":\"bid\"}";
+        pub(crate) const BEARER: &[u8] = b"Bearer sk_live_9c1d";
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 35\r\n\r\n{\"mint\":\"SOL\",\"price_e6\":187420000}";
+
+        fn request() -> Vec<u8> {
+            let mut out = format!(
+                "{} HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n",
+                String::from_utf8_lossy(REQUEST_METHOD_TARGET),
+                String::from_utf8_lossy(SNI),
+                String::from_utf8_lossy(BEARER),
+                POST_BODY.len(),
+            )
+            .into_bytes();
+            out.extend_from_slice(POST_BODY);
+            out
+        }
+
+        fn msg(ty: u8, body: &[u8]) -> Vec<u8> {
+            let mut m = vec![ty, (body.len() >> 16) as u8, (body.len() >> 8) as u8, body.len() as u8];
+            m.extend_from_slice(body);
+            m
+        }
+
+        fn seal(secret: &[u8; 32], seq: u64, inner: &[u8]) -> WireRecord {
+            let (key, iv) = traffic_key_and_iv(secret);
+            let aad = tls13_record_aad(inner.len()).unwrap();
+            let (ciphertext, tag) = chacha20_poly1305_encrypt(&key, &record_nonce(&iv, seq), &aad, inner);
+            WireRecord { ciphertext, tag }
+        }
+
+        fn with_content_type(bytes: &[u8]) -> Vec<u8> {
+            let mut out = bytes.to_vec();
+            out.push(0x17);
+            out
+        }
+
+        /// The wire of one session (`ClientHello`, `ServerHello`, the server flight under `SHTS`,
+        /// one request and one response record) and its `SHTS`.
+        fn session() -> (NotaryObservation, [u8; 32]) {
+            let mut name = vec![0u8, 0, SNI.len() as u8];
+            name.extend_from_slice(SNI);
+            let mut ext = vec![0, 0, 0, (name.len() + 2) as u8, 0, name.len() as u8];
+            ext.extend_from_slice(&name);
+            let mut ch = vec![3, 3];
+            ch.extend_from_slice(&[0x11; 32]);
+            ch.extend_from_slice(&[0, 0, 2, 0x13, 0x03, 1, 0, 0, ext.len() as u8]);
+            ch.extend_from_slice(&ext);
+            let client_hello = msg(1, &ch);
+            let mut sh = vec![3, 3];
+            sh.extend_from_slice(&[0x22; 32]);
+            sh.extend_from_slice(&[0, 0x13, 0x03, 0, 0, 6, 0, 43, 0, 2, 3, 4]);
+            let server_hello = msg(2, &sh);
+            let shts = server_handshake_traffic_secret(&HANDSHAKE_SECRET, &sha256(&[client_hello.clone(), server_hello.clone()].concat()));
+            let mut plain = msg(8, &[0, 0]);
+            plain.extend_from_slice(&msg(11, &[0, 0, 0, 8, 0, 0, 3, 0xAA, 0xBB, 0xCC, 0, 0]));
+            plain.extend_from_slice(&msg(15, &[0x04, 0x03, 0, 2, 0xDE, 0xAD]));
+            let mut transcript = [client_hello.clone(), server_hello.clone()].concat();
+            transcript.extend_from_slice(&plain);
+            let finished_key = hkdf_expand_label(&shts, b"finished", b"", 32);
+            plain.extend_from_slice(&msg(20, &hmac_sha256(&finished_key, &sha256(&transcript))));
+            transcript.extend_from_slice(&plain[plain.len() - 36..]);
+            let handshake_hash = sha256(&transcript);
+            plain.push(0x16);
+            let cats = application_traffic_secret(&HANDSHAKE_SECRET, Tls13Direction::Client, &handshake_hash);
+            let sats = application_traffic_secret(&HANDSHAKE_SECRET, Tls13Direction::Server, &handshake_hash);
+            let request = request();
+            let wire = ExchangeWire {
+                request_seq: 0,
+                request: seal(&cats, 0, &with_content_type(&request)),
+                response_seq: 0,
+                response: seal(&sats, 0, &with_content_type(RESPONSE)),
+            };
+            (NotaryObservation { client_hello, server_hello, flight: vec![seal(&shts, 0, &plain)], wire }, shts)
+        }
+
+        /// A `(t, n)` committee relays one redacted-Authorization POST, `t` members sign and
+        /// release, and the client proves the exchange under the reconstructed handshake secret.
+        pub(crate) fn discharge(
+            notary: PrincipalId,
+            caveat_id: u64,
+            t: usize,
+            n: usize,
+        ) -> (ZkTlsSessionOracleCaveat, ZkTlsSessionTranscript) {
+            let (observation, shts) = session();
+            let keys: Vec<_> = (0..n).map(|i| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x60 + i as u8; 32])).collect();
+            let committee = NotaryCommittee::new(t, keys.iter().map(|(pk, _)| proxy_key_hash(pk)).collect()).unwrap();
+            let dealing = deal_handshake_secret(&HANDSHAKE_SECRET, &committee, &mut XofRng::from_seed([0x5E; 32]));
+            let mut members: Vec<ThresholdNotary> =
+                keys.iter().zip(&dealing.shares).map(|((pk, _), share)| ThresholdNotary::new(pk.clone(), share.clone())).collect();
+            let signatures: Vec<_> = (0..t)
+                .map(|i| {
+                    members[i]
+                        .sign_exchange(&committee, &dealing.commitments, &observation, &shts, NOW, NOW, 30, |e| e.sni_hostname == SNI, |m, c| {
+                            ml_dsa_sign_deterministic(&keys[i].1, m, c)
+                        })
+                        .unwrap()
+                })
+                .collect();
+            let transcript = members[0].signed_transcript().unwrap().clone();
+            let attestation = ThresholdSessionAttestation::assemble(transcript, signatures);
+            let releases: Vec<_> = (0..t)
+                .map(|i| members[i].release_share(&committee, &attestation, |m, c| ml_dsa_sign_deterministic(&keys[i].1, m, c)).unwrap())
+                .collect();
+            let secret = reconstruct_handshake_secret(&committee, &attestation.transcript, &releases).unwrap().handshake_secret;
+            let request_pt = with_content_type(&request());
+            let response_pt = with_content_type(RESPONSE);
+            let bearer_at = request_pt.windows(BEARER.len()).position(|w| w == BEARER).unwrap();
+            let hidden_request = [bearer_at..bearer_at + BEARER.len()];
+            let receipt = prove_session_exchange(
+                &secret,
+                &committee,
+                &observation.wire,
+                &attestation,
+                &SessionRequestOpening {
+                    inner_plaintext: &request_pt,
+                    hidden_header_values: &hidden_request,
+                    body_reveal: Some(0..POST_BODY.len()),
+                },
+                &SessionResponseOpening { inner_plaintext: &response_pt, hidden_header_values: &[], hidden_json_strings: &[] },
+                Some(&[JsonPathSegment::Key(b"price_e6")][..]),
+                BinZkProfile::Standard128,
+                &mut XofRng::from_seed([0x72; 32]),
+            )
+            .unwrap();
+            assert!(!receipt.request_header_template.windows(BEARER.len()).any(|w| w == BEARER));
+            let caveat = ZkTlsSessionOracleCaveat {
+                notary,
+                caveat_id,
+                committee,
+                sni_hostname: SNI.to_vec(),
+                min_timestamp: NOW - 300,
+                max_timestamp: NOW + 300,
+                expected_request_commitment: Some(request_commitment(REQUEST_METHOD_TARGET)),
+                expected_request_seq: Some(0),
+                expected_response_seq: Some(0),
+                request_body_reveal: Some((0, POST_BODY.to_vec())),
+                json_path: vec![CaveatJsonSegment::Key(b"price_e6".to_vec())],
+                expected_value: b"187420000".to_vec(),
+                profile: BinZkProfile::Standard128,
+            };
+            (caveat, ZkTlsSessionTranscript { wire: observation.wire, receipt })
+        }
+
+        #[test]
+        fn a_session_discharge_counts_only_for_a_quorum_attested_key_committed_exchange() {
+            const NOTARY: PrincipalId = 9;
+            let (caveat, transcript) = discharge(NOTARY, 78, 2, 3);
+            let committee = caveat.committee.clone();
+            let token = DischargeToken {
+                verifier: NOTARY,
+                caveat_id: 78,
+                subject: 2,
+                target_scope: GrantScope::Object(5, 1),
+                discharge_nonce: 1,
+                call_bind: None,
+                expiry_era: 9,
+            };
+            let vouched = |who: PrincipalId, message: &[u8], tag: &[u8]| who == NOTARY && message == tag;
+            let tag = zktls_session_discharge_message(&token, &transcript.wire_commitment()).to_vec();
+            let check = |caveat: &ZkTlsSessionOracleCaveat, t: &ZkTlsSessionTranscript| {
+                verify_zktls_session_discharge(caveat, &token, &tag, t, vouched)
+            };
+            assert_eq!(check(&caveat, &transcript), Ok(()));
+
+            // Another value, another request, a stricter committee, another caveat, a bare tag.
+            let dearer = ZkTlsSessionOracleCaveat { expected_value: b"987420000".to_vec(), ..caveat.clone() };
+            assert!(matches!(check(&dearer, &transcript), Err(ZkTlsOracleError::Proof(ZkTlsError::InvalidStatement(_)))));
+            let echo = ZkTlsSessionOracleCaveat { expected_request_commitment: Some(request_commitment(REQUEST_ECHO)), ..caveat.clone() };
+            assert!(matches!(check(&echo, &transcript), Err(ZkTlsOracleError::Proof(ZkTlsError::Provenance(_)))));
+            let strict = ZkTlsSessionOracleCaveat {
+                committee: NotaryCommittee::new(3, committee.member_key_hashes().to_vec()).unwrap(),
+                ..caveat.clone()
+            };
+            assert!(matches!(check(&strict, &transcript), Err(ZkTlsOracleError::Proof(ZkTlsError::Provenance(_)))));
+            assert_ne!(strict.digest(), caveat.digest());
+            let other = ZkTlsSessionOracleCaveat { caveat_id: 79, ..caveat.clone() };
+            assert_eq!(check(&other, &transcript), Err(ZkTlsOracleError::CaveatMismatch));
+            assert_eq!(
+                verify_zktls_session_discharge(&caveat, &token, &discharge_message(&token), &transcript, vouched),
+                Err(ZkTlsOracleError::BadNotaryTag)
+            );
+            // A response record that is not the one the quorum signed.
+            let mut bent = transcript.clone();
+            bent.wire.response.ciphertext[0] ^= 1;
+            assert!(matches!(check(&caveat, &bent), Err(ZkTlsOracleError::Proof(ZkTlsError::Provenance(_)))));
+            // One signature short of the threshold.
+            let mut short = transcript.clone();
+            short.receipt.attestation.signatures.pop();
+            assert!(matches!(check(&caveat, &short), Err(ZkTlsOracleError::Proof(ZkTlsError::Provenance(_)))));
+        }
     }
 }
