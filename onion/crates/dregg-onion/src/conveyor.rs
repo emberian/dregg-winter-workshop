@@ -43,6 +43,7 @@ use crate::hornet::{
     FWD_WIRE_HDR_LEN, HOPS, MLKEM_CT_LEN, SURB_E2E_TAG_LEN, SURB_ENVELOPE_LEN,
     WORKER_E2E_OVERHEAD, WORKER_SEALED_OVERHEAD,
 };
+use crate::relay_pay::{RelayPayError, RelayPayTable};
 use crate::stamps::{EpochPass, RelayStampVerifier, StampError};
 
 /// Protocol identifier for the sticky-cohort conveyor scheduler.
@@ -188,6 +189,8 @@ pub enum ConveyorError {
     TickMismatch { packet_tick: u64, batch_tick: u64 },
     BatchTooLarge { have: usize, max: usize },
     Hornet(HornetError),
+    /// The relay's bandwidth meter refused the cell ([`crate::relay_pay`]).
+    RelayPay(RelayPayError),
     Io(String),
 }
 
@@ -1656,6 +1659,49 @@ impl ConveyorMiddleBatcher {
     /// authenticated until the hop AEAD verifies, so letting it advance the tick would let one
     /// forged header mark every honest frame of the cohort stale.
     pub fn ingest(&mut self, mut pkt: ForwardPacket) -> Result<u32, HornetError> {
+        self.check_ingest_slot(&pkt)?;
+        match self
+            .relay
+            .process_forward_scratch(&mut pkt, &mut self.tick_seen, &mut self.work)
+        {
+            Ok(next_hop) => {
+                self.accepted.push(pkt);
+                Ok(next_hop)
+            }
+            Err(e) => {
+                self.tamper_rejected += 1;
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Self::ingest`] for a relay paid per forwarded cell. After the packet authenticates, its
+    /// circuit's pay session is charged one cell in `pay`
+    /// ([`RelayPayTable::admit_cell`]); a cell beyond the session's unpaid window is dropped like a
+    /// tampered one, so `flush_tick` fills its slot with cover and the batch looks the same.
+    pub fn ingest_paid(&mut self, mut pkt: ForwardPacket, pay: &mut RelayPayTable) -> Result<u32, ConveyorError> {
+        self.check_ingest_slot(&pkt)?;
+        let class = self.cover_pool.class;
+        let (next_hop, session) = match self
+            .relay
+            .process_forward_scratch_paid(&mut pkt, &mut self.tick_seen, &mut self.work)
+        {
+            Ok(out) => out,
+            Err(e) => {
+                self.tamper_rejected += 1;
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = pay.admit_cell(&session, class) {
+            self.tamper_rejected += 1;
+            return Err(ConveyorError::RelayPay(e));
+        }
+        self.accepted.push(pkt);
+        Ok(next_hop)
+    }
+
+    /// The tick and capacity checks every ingested packet passes before any cryptography.
+    fn check_ingest_slot(&mut self, pkt: &ForwardPacket) -> Result<(), HornetError> {
         let cur = self.current_tick_id.unwrap_or(0);
         if self.last_flushed_tick.is_some_and(|fl| pkt.tick_id <= fl)
             || self.current_tick_id != Some(pkt.tick_id)
@@ -1672,19 +1718,7 @@ impl ConveyorMiddleBatcher {
             self.tamper_rejected += 1;
             return Err(HornetError::DuplicateSlotInTick);
         }
-        match self
-            .relay
-            .process_forward_scratch(&mut pkt, &mut self.tick_seen, &mut self.work)
-        {
-            Ok(next_hop) => {
-                self.accepted.push(pkt);
-                Ok(next_hop)
-            }
-            Err(e) => {
-                self.tamper_rejected += 1;
-                Err(e)
-            }
-        }
+        Ok(())
     }
 
     /// Complete and seal the tick: inject valid cover frames for every rejected or idle slot until

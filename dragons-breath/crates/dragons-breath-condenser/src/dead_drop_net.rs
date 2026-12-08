@@ -26,6 +26,13 @@
 //! senders deposit sealed fixed-size rows ([`onion_discovery_deposit`]) and recipients fetch their
 //! epoch bucket from two replicas by DPF PIR ([`onion_discovery_pickup`]); neither replica learns
 //! which bucket was read.
+//!
+//! ## First contact
+//! [`Replica::with_handshake`] adds a second directory of `1,280 B` rows. A sender who knows only
+//! a recipient's published static `ML-KEM-768 + Decaf448` key deposits one sealed capsule
+//! ([`onion_handshake_deposit_replicated`]); the recipient fetches the bucket its key hashes to by
+//! the same two-server DPF PIR ([`onion_handshake_pickup`]) and both ends hold a channel secret
+//! for note discovery, with no rendezvous beforehand.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -48,7 +55,7 @@ use dregg_onion::conveyor::{
 };
 use dregg_onion::hornet::{
     generate_worker_keypair, BackwardPacket, ClientCircuit, HornetError, RelayNode, SurbEnvelope,
-    WorkerPublicKey, HOPS, SURB_ENVELOPE_LEN,
+    WorkerKeypair, WorkerPublicKey, HOPS, SURB_ENVELOPE_LEN,
 };
 use dregg_onion::stamps::{
     BlindStamp, RelayStampVerifier, StampError, StampTier, MAX_BLIND_STAMP_WIRE_BYTES,
@@ -56,8 +63,9 @@ use dregg_onion::stamps::{
 use serde_json::{json, Value};
 
 use crate::dead_drop::discovery::{
-    bucket_rows, discovery_pir_bodies, BushelDiscoveryDrop, DeadDropPirDirectory,
-    DiscoveryDirectoryManager, DiscoveryNote, DISCOVERY_ROW_BYTES,
+    bucket_rows_of, discovery_pir_bodies, handshake_bucket, open_first_contacts, recipient_pk_hash,
+    seal_first_contact, BushelDiscoveryDrop, DeadDropPirDirectory, DiscoveryDirectoryManager,
+    DiscoveryNote, FirstContactOffer, OpenedFirstContact, DISCOVERY_ROW_BYTES, HANDSHAKE_ROW_BYTES,
 };
 use crate::dead_drop::{
     dpf_answer, dpf_answer_batch, dpf_gen, open_slot, stream_pir_seed, xor_answer, xor_query,
@@ -173,6 +181,41 @@ pub struct Replica {
     query_log: Option<Mutex<File>>,
     /// Optional note-discovery directory, rolled over together with the board.
     discovery: Option<Mutex<DiscoveryDirectoryManager>>,
+    /// Optional first-contact directory, rolled over together with the board.
+    handshake: Option<Mutex<DiscoveryDirectoryManager>>,
+}
+
+/// Which bucketed directory of a replica a deposit or a PIR query is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropDirectory {
+    /// `256 B` note rows between parties who share a channel secret.
+    Notes,
+    /// `1,280 B` first-contact capsules to a recipient's published key.
+    Handshake,
+}
+
+impl DropDirectory {
+    /// Bytes of one row of this directory.
+    pub const fn row_bytes(self) -> usize {
+        match self {
+            DropDirectory::Notes => DISCOVERY_ROW_BYTES,
+            DropDirectory::Handshake => HANDSHAKE_ROW_BYTES,
+        }
+    }
+
+    const fn deposit_op(self) -> u8 {
+        match self {
+            DropDirectory::Notes => ONION_OP_DISCOVERY_DEPOSIT,
+            DropDirectory::Handshake => ONION_OP_HANDSHAKE_DEPOSIT,
+        }
+    }
+
+    const fn pir_op(self) -> u8 {
+        match self {
+            DropDirectory::Notes => ONION_OP_DISCOVERY_PIR_DPF,
+            DropDirectory::Handshake => ONION_OP_HANDSHAKE_PIR_DPF,
+        }
+    }
 }
 
 struct Reply {
@@ -210,6 +253,7 @@ impl Replica {
             rlwe_max_precomputed_blocks: usize::MAX,
             query_log: query_log.map(Mutex::new),
             discovery: None,
+            handshake: None,
         }
     }
 
@@ -236,37 +280,52 @@ impl Replica {
         Ok(self)
     }
 
+    /// Attach a first-contact directory of `n_buckets` buckets x `rows_per_bucket` capsule rows
+    /// whose epochs follow the board's.
+    pub fn with_handshake(mut self, n_buckets: usize, rows_per_bucket: usize) -> Result<Self, DeadDropError> {
+        let epoch = lock_board(&self.manager)?.active().epoch();
+        let dir = DeadDropPirDirectory::with_row_bytes(epoch, n_buckets, rows_per_bucket, HANDSHAKE_ROW_BYTES)?;
+        self.handshake = Some(Mutex::new(DiscoveryDirectoryManager::new(
+            dir,
+            EpochBoardManager::DEFAULT_RETAINED_EPOCHS,
+        )));
+        Ok(self)
+    }
+
     /// Atomically freeze active epoch `E` into an immutable [`FrozenEpochBoard`] and open `E + 1`
-    /// (the discovery directory, if any, rolls over with it).
+    /// (the discovery and first-contact directories, if any, roll over with it).
     pub fn rollover_direct(&self) -> Result<Arc<FrozenEpochBoard>, DeadDropError> {
         let mut mgr = lock_board(&self.manager)?;
-        if let Some(d) = &self.discovery {
+        for d in [&self.discovery, &self.handshake].into_iter().flatten() {
             lock_board(d)?.rollover()?;
         }
         mgr.rollover()
     }
 
-    fn discovery(&self) -> Result<&Mutex<DiscoveryDirectoryManager>, DeadDropError> {
-        self.discovery
-            .as_ref()
-            .ok_or(DeadDropError::BadParams("replica has no discovery directory"))
+    fn directory(&self, which: DropDirectory) -> Result<&Mutex<DiscoveryDirectoryManager>, DeadDropError> {
+        let dir = match which {
+            DropDirectory::Notes => self.discovery.as_ref(),
+            DropDirectory::Handshake => self.handshake.as_ref(),
+        };
+        dir.ok_or(DeadDropError::BadParams("replica has no such directory"))
     }
 
-    /// Deposit one sealed discovery row into `bucket` of the open epoch; returns that epoch.
-    pub fn discovery_deposit_direct(&self, bucket: u32, row: &[u8]) -> Result<u64, DeadDropError> {
-        lock_board(self.discovery()?)?.deposit(bucket, row)
+    /// Deposit one sealed row into `bucket` of the open epoch of a directory; returns that epoch.
+    pub fn directory_deposit_direct(&self, which: DropDirectory, bucket: u32, row: &[u8]) -> Result<u64, DeadDropError> {
+        lock_board(self.directory(which)?)?.deposit(bucket, row)
     }
 
-    /// Answer a DPF PIR query against frozen discovery `epoch`: `(board digest, XOR of selected
-    /// bucket slots)`. The scan touches every bucket.
-    pub fn discovery_dpf_answer_direct(
+    /// Answer a DPF PIR query against frozen `epoch` of a directory: `(board digest, XOR of
+    /// selected bucket slots)`. The scan touches every bucket.
+    pub fn directory_dpf_answer_direct(
         &self,
+        which: DropDirectory,
         epoch: u64,
         key: &DpfKey,
     ) -> Result<([u8; 32], Vec<u8>), DeadDropError> {
-        let frozen = lock_board(self.discovery()?)?
+        let frozen = lock_board(self.directory(which)?)?
             .frozen_epoch(epoch)
-            .ok_or(DeadDropError::BadParams("discovery epoch not frozen"))?;
+            .ok_or(DeadDropError::BadParams("directory epoch not frozen"))?;
         Ok((frozen.digest(), frozen.dpf_answer(key)?))
     }
 
@@ -991,6 +1050,8 @@ const ONION_OP_PIR_DPF: u8 = 2;
 const ONION_OP_PIR_RLWE: u8 = 3;
 const ONION_OP_DISCOVERY_DEPOSIT: u8 = 4;
 const ONION_OP_DISCOVERY_PIR_DPF: u8 = 5;
+const ONION_OP_HANDSHAKE_DEPOSIT: u8 = 6;
+const ONION_OP_HANDSHAKE_PIR_DPF: u8 = 7;
 
 const ONION_STATUS_OK: u8 = 0;
 const ONION_STATUS_STAMP_REJECTED: u8 = 1;
@@ -1238,24 +1299,36 @@ impl OnionDeadDropGateway {
                             }
                             _ => vec![ONION_STATUS_MALFORMED],
                         },
-                        ONION_OP_DISCOVERY_DEPOSIT => match read_u32_le(body, 0) {
-                            Some(bucket) if body.len() == 4 + DISCOVERY_ROW_BYTES => {
-                                match rep.discovery_deposit_direct(bucket, &body[4..]) {
-                                    Ok(epoch) => {
-                                        let mut out = vec![ONION_STATUS_OK];
-                                        out.extend_from_slice(&epoch.to_le_bytes());
-                                        out
+                        ONION_OP_DISCOVERY_DEPOSIT | ONION_OP_HANDSHAKE_DEPOSIT => {
+                            let which = if op == ONION_OP_DISCOVERY_DEPOSIT {
+                                DropDirectory::Notes
+                            } else {
+                                DropDirectory::Handshake
+                            };
+                            match read_u32_le(body, 0) {
+                                Some(bucket) if body.len() == 4 + which.row_bytes() => {
+                                    match rep.directory_deposit_direct(which, bucket, &body[4..]) {
+                                        Ok(epoch) => {
+                                            let mut out = vec![ONION_STATUS_OK];
+                                            out.extend_from_slice(&epoch.to_le_bytes());
+                                            out
+                                        }
+                                        Err(_) => vec![ONION_STATUS_BOARD_ERR],
                                     }
-                                    Err(_) => vec![ONION_STATUS_BOARD_ERR],
                                 }
+                                _ => vec![ONION_STATUS_MALFORMED],
                             }
-                            _ => vec![ONION_STATUS_MALFORMED],
-                        },
-                        ONION_OP_DISCOVERY_PIR_DPF => match read_u64_le(body, 0) {
+                        }
+                        ONION_OP_DISCOVERY_PIR_DPF | ONION_OP_HANDSHAKE_PIR_DPF => match read_u64_le(body, 0) {
                             None => vec![ONION_STATUS_MALFORMED],
-                            Some(ep) => match DpfKey::from_bytes(&body[8..])
-                                .and_then(|k| rep.discovery_dpf_answer_direct(ep, &k))
-                            {
+                            Some(ep) => match DpfKey::from_bytes(&body[8..]).and_then(|k| {
+                                let which = if op == ONION_OP_DISCOVERY_PIR_DPF {
+                                    DropDirectory::Notes
+                                } else {
+                                    DropDirectory::Handshake
+                                };
+                                rep.directory_dpf_answer_direct(which, ep, &k)
+                            }) {
                                 Ok((digest, ans)) => {
                                     let mut out = Vec::with_capacity(1 + 32 + ans.len());
                                     out.push(ONION_STATUS_OK);
@@ -1470,6 +1543,100 @@ pub fn onion_pickup_rlwe(
     })
 }
 
+/// Deposit one sealed row into `bucket` of a directory replica through a 3-hop `dregg-onion`
+/// conveyor (sealed end-to-end to the gateway, `DRGSTMP2`-stamped); returns the epoch the replica
+/// accepted it into.
+#[allow(clippy::too_many_arguments)]
+fn onion_directory_deposit(
+    client: &mut TcpConveyorClient,
+    circuit: &ClientCircuit,
+    worker_pk: &WorkerPublicKey,
+    tick_id: u64,
+    class: CellClass,
+    stamp: &BlindStamp,
+    which: DropDirectory,
+    bucket: u32,
+    row: &[u8],
+) -> Result<u64, DropError> {
+    if row.len() != which.row_bytes() {
+        return Err(DropError::Protocol("directory row has the wrong length"));
+    }
+    let mut body = Vec::with_capacity(4 + row.len());
+    body.extend_from_slice(&bucket.to_le_bytes());
+    body.extend_from_slice(row);
+    let raw = onion_roundtrip(client, circuit, worker_pk, tick_id, class, stamp, which.deposit_op(), &body)?;
+    read_u64_le(&raw, 0).ok_or(DropError::Protocol("bad directory deposit reply"))
+}
+
+/// Deposit the identical `row` on both replicas, each of which must accept it into `epoch`.
+#[allow(clippy::too_many_arguments)]
+fn onion_directory_deposit_replicated(
+    clients: [&mut TcpConveyorClient; 2],
+    circuits: [&ClientCircuit; 2],
+    worker_pks: [&WorkerPublicKey; 2],
+    ticks: [u64; 2],
+    class: CellClass,
+    stamps: [&BlindStamp; 2],
+    which: DropDirectory,
+    epoch: u64,
+    bucket: u32,
+    row: &[u8],
+) -> Result<(), DropError> {
+    let [c0, c1] = clients;
+    for (i, client) in [c0, c1].into_iter().enumerate() {
+        let accepted =
+            onion_directory_deposit(client, circuits[i], worker_pks[i], ticks[i], class, stamps[i], which, bucket, row)?;
+        if accepted != epoch {
+            return Err(DropError::Protocol("replica open epoch differs from the sealed epoch"));
+        }
+    }
+    Ok(())
+}
+
+/// Fetch the rows of `bucket` of frozen `epoch` of a directory from two replicas by DPF PIR
+/// through two independent 3-hop `dregg-onion` conveyors. Replica `i` receives only DPF share
+/// `i`, which is independent of the bucket; the replicas' board digests must agree.
+#[allow(clippy::too_many_arguments)]
+fn onion_directory_pickup(
+    clients: [&mut TcpConveyorClient; 2],
+    circuits: [&ClientCircuit; 2],
+    worker_pks: [&WorkerPublicKey; 2],
+    ticks: [u64; 2],
+    class: CellClass,
+    stamps: [&BlindStamp; 2],
+    which: DropDirectory,
+    epoch: u64,
+    n_buckets: usize,
+    rows_per_bucket: usize,
+    bucket: u32,
+    rng: &mut Xof,
+) -> Result<Vec<u8>, DropError> {
+    let bodies = discovery_pir_bodies(epoch, n_buckets, bucket, rng)?;
+    let [c0, c1] = clients;
+    let mut answers = Vec::with_capacity(2);
+    for (i, client) in [c0, c1].into_iter().enumerate() {
+        answers.push(onion_roundtrip(
+            client,
+            circuits[i],
+            worker_pks[i],
+            ticks[i],
+            class,
+            stamps[i],
+            which.pir_op(),
+            &bodies[i],
+        )?);
+    }
+    let (r0, r1) = (&answers[0], &answers[1]);
+    if r0.len() < 32 || r0.len() != r1.len() {
+        return Err(DropError::Protocol("directory PIR reply length mismatch"));
+    }
+    if r0[..32] != r1[..32] {
+        return Err(DropError::ReplicaMismatch);
+    }
+    let raw = xor_reconstruct(&r0[32..], &r1[32..]);
+    Ok(bucket_rows_of(epoch, rows_per_bucket, which.row_bytes(), &raw)?)
+}
+
 /// Deposit `note` for the recipient of `channel` into one directory replica through a 3-hop
 /// `dregg-onion` conveyor (sealed end-to-end to the gateway, `DRGSTMP2`-stamped). The row is sealed
 /// for `epoch`, which must be the replica's open epoch; returns the epoch the replica accepted it
@@ -1485,20 +1652,7 @@ pub fn onion_discovery_deposit(
     bucket: u32,
     row: &[u8; DISCOVERY_ROW_BYTES],
 ) -> Result<u64, DropError> {
-    let mut body = Vec::with_capacity(4 + DISCOVERY_ROW_BYTES);
-    body.extend_from_slice(&bucket.to_le_bytes());
-    body.extend_from_slice(row);
-    let raw = onion_roundtrip(
-        client,
-        circuit,
-        worker_pk,
-        tick_id,
-        class,
-        stamp,
-        ONION_OP_DISCOVERY_DEPOSIT,
-        &body,
-    )?;
-    read_u64_le(&raw, 0).ok_or(DropError::Protocol("bad discovery deposit reply"))
+    onion_directory_deposit(client, circuit, worker_pk, tick_id, class, stamp, DropDirectory::Notes, bucket, row)
 }
 
 /// Seal `note` on `channel` for `epoch` and deposit the identical row on both replicas.
@@ -1517,22 +1671,18 @@ pub fn onion_discovery_deposit_replicated(
     rng: &mut Xof,
 ) -> Result<u32, DropError> {
     let (bucket, row) = channel.seal_row(epoch, n_buckets, note, rng)?;
-    let [c0, c1] = clients;
-    for (i, client) in [c0, c1].into_iter().enumerate() {
-        let accepted = onion_discovery_deposit(
-            client,
-            circuits[i],
-            worker_pks[i],
-            ticks[i],
-            class,
-            stamps[i],
-            bucket,
-            &row,
-        )?;
-        if accepted != epoch {
-            return Err(DropError::Protocol("replica open epoch differs from the sealed epoch"));
-        }
-    }
+    onion_directory_deposit_replicated(
+        clients,
+        circuits,
+        worker_pks,
+        ticks,
+        class,
+        stamps,
+        DropDirectory::Notes,
+        epoch,
+        bucket,
+        &row,
+    )?;
     Ok(bucket)
 }
 
@@ -1554,31 +1704,89 @@ pub fn onion_discovery_pickup(
     rng: &mut Xof,
 ) -> Result<Vec<DiscoveryNote>, DropError> {
     let bucket = channel.bucket(epoch, n_buckets);
-    let bodies = discovery_pir_bodies(epoch, n_buckets, bucket, rng)?;
-    let [c0, c1] = clients;
-    let mut answers = Vec::with_capacity(2);
-    for (i, client) in [c0, c1].into_iter().enumerate() {
-        answers.push(onion_roundtrip(
-            client,
-            circuits[i],
-            worker_pks[i],
-            ticks[i],
-            class,
-            stamps[i],
-            ONION_OP_DISCOVERY_PIR_DPF,
-            &bodies[i],
-        )?);
-    }
-    let (r0, r1) = (&answers[0], &answers[1]);
-    if r0.len() < 32 || r0.len() != r1.len() {
-        return Err(DropError::Protocol("discovery PIR reply length mismatch"));
-    }
-    if r0[..32] != r1[..32] {
-        return Err(DropError::ReplicaMismatch);
-    }
-    let raw = xor_reconstruct(&r0[32..], &r1[32..]);
-    let rows = bucket_rows(epoch, rows_per_bucket, &raw)?;
+    let rows = onion_directory_pickup(
+        clients,
+        circuits,
+        worker_pks,
+        ticks,
+        class,
+        stamps,
+        DropDirectory::Notes,
+        epoch,
+        n_buckets,
+        rows_per_bucket,
+        bucket,
+        rng,
+    )?;
     Ok(channel.open_bucket(epoch, bucket, &rows))
+}
+
+/// First contact with a recipient known only by its published static `ML-KEM-768 + Decaf448`
+/// key: seal `offer` in one capsule row for `epoch` and deposit the identical row on both
+/// first-contact directory replicas. Returns the bucket and the channel secret the recipient
+/// derives when it opens the row.
+#[allow(clippy::too_many_arguments)]
+pub fn onion_handshake_deposit_replicated(
+    clients: [&mut TcpConveyorClient; 2],
+    circuits: [&ClientCircuit; 2],
+    worker_pks: [&WorkerPublicKey; 2],
+    ticks: [u64; 2],
+    class: CellClass,
+    stamps: [&BlindStamp; 2],
+    recipient: &WorkerPublicKey,
+    epoch: u64,
+    n_buckets: usize,
+    offer: &FirstContactOffer,
+) -> Result<(u32, [u8; 32]), DropError> {
+    let (bucket, row, channel_secret) = seal_first_contact(recipient, epoch, n_buckets, offer)?;
+    onion_directory_deposit_replicated(
+        clients,
+        circuits,
+        worker_pks,
+        ticks,
+        class,
+        stamps,
+        DropDirectory::Handshake,
+        epoch,
+        bucket,
+        &row,
+    )?;
+    Ok((bucket, channel_secret))
+}
+
+/// Fetch the first-contact bucket `recipient`'s key hashes to in frozen `epoch` from two
+/// directory replicas by DPF PIR, and open the capsules sealed to it. Neither replica learns
+/// which bucket was read.
+#[allow(clippy::too_many_arguments)]
+pub fn onion_handshake_pickup(
+    clients: [&mut TcpConveyorClient; 2],
+    circuits: [&ClientCircuit; 2],
+    worker_pks: [&WorkerPublicKey; 2],
+    ticks: [u64; 2],
+    class: CellClass,
+    stamps: [&BlindStamp; 2],
+    recipient: &WorkerKeypair,
+    epoch: u64,
+    n_buckets: usize,
+    rows_per_bucket: usize,
+    rng: &mut Xof,
+) -> Result<Vec<OpenedFirstContact>, DropError> {
+    let bucket = handshake_bucket(&recipient_pk_hash(&recipient.public), epoch, n_buckets);
+    let rows = onion_directory_pickup(
+        clients,
+        circuits,
+        worker_pks,
+        ticks,
+        class,
+        stamps,
+        DropDirectory::Handshake,
+        epoch,
+        n_buckets,
+        rows_per_bucket,
+        bucket,
+        rng,
+    )?;
+    Ok(open_first_contacts(recipient, epoch, n_buckets, &rows))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2169,7 +2377,6 @@ mod tests {
     #[test]
     fn onion_discovery_maker_deposits_and_taker_retrieves_bucket_by_pir() {
         use crate::dead_drop::discovery::DIGEST50;
-        use dregg_onion::hornet::{decapsulate_worker_session_key, encapsulate_worker_session_key};
         use std::collections::BTreeSet;
 
         let mint = PqStampMint::keygen_from_seed([0xC3u8; 32]);
@@ -2181,6 +2388,8 @@ mod tests {
             Arc::new(
                 Replica::with_rlwe_params(Board::new(epoch, 16, 4096).unwrap(), None, StreamParams::insecure_test(64))
                     .with_discovery(n_buckets, rows_per_bucket)
+                    .unwrap()
+                    .with_handshake(n_buckets, rows_per_bucket)
                     .unwrap(),
             )
         };
@@ -2225,14 +2434,35 @@ mod tests {
                 .to_compact()
         };
 
-        // The pair's channel secret comes from one post-quantum hybrid KEM encapsulation.
+        // The maker has never met the taker: it knows the taker's published key and nothing else.
+        // Its first-contact capsule goes into the bucket that key hashes to, and the taker reads
+        // that bucket by PIR after the rollover below.
         let taker_kp = generate_worker_keypair();
-        let (capsule, maker_secret) = encapsulate_worker_session_key(&taker_kp.public, 7).unwrap();
-        let taker_secret = decapsulate_worker_session_key(&taker_kp, &capsule, 7).unwrap();
+        let offer = FirstContactOffer {
+            co_receipt: [0x5A; DIGEST50],
+            expiry_era: Some(900),
+            body: b"first contact".to_vec(),
+        };
+        let mut tick = 1u64;
+        let (s0, s1) = (issue(w0), issue(w1));
+        let (hs_bucket, maker_secret) = onion_handshake_deposit_replicated(
+            [&mut m0, &mut m1],
+            [&maker[0], &maker[1]],
+            [&gw0.worker_pk, &gw1.worker_pk],
+            [tick, tick],
+            class,
+            [&s0, &s1],
+            &taker_kp.public,
+            epoch,
+            n_buckets,
+            &offer,
+        )
+        .unwrap();
+        assert_eq!(hs_bucket, handshake_bucket(&recipient_pk_hash(&taker_kp.public), epoch, n_buckets));
+        tick += 1;
         let maker_ch = BushelDiscoveryDrop::new(&maker_secret, b"maker->taker");
-        let taker_ch = BushelDiscoveryDrop::new(&taker_secret, b"maker->taker");
-        let bucket = taker_ch.bucket(epoch, n_buckets);
-        let buckets: BTreeSet<u32> = (epoch..epoch + 8).map(|e| taker_ch.bucket(e, n_buckets)).collect();
+        let bucket = maker_ch.bucket(epoch, n_buckets);
+        let buckets: BTreeSet<u32> = (epoch..epoch + 8).map(|e| maker_ch.bucket(e, n_buckets)).collect();
         assert!(buckets.len() > 1, "the bucket rotates across epochs");
 
         let co_receipt = DiscoveryNote::CoReceipt {
@@ -2245,7 +2475,6 @@ mod tests {
         let leaf = DiscoveryNote::SaltedLeafDelta { index: 4242, new_leaf: [0xA5; DIGEST50], body: opening };
 
         let mut rng = os_rng();
-        let mut tick = 1u64;
         for note in [&co_receipt, &leaf] {
             let (s0, s1) = (issue(w0), issue(w1));
             let b = onion_discovery_deposit_replicated(
@@ -2278,6 +2507,27 @@ mod tests {
 
         rep0.rollover_direct().unwrap();
         rep1.rollover_direct().unwrap();
+
+        // The taker reads its first-contact bucket by PIR and derives the maker's channel secret.
+        let (s0, s1) = (issue(w0), issue(w1));
+        let contacts = onion_handshake_pickup(
+            [&mut t0, &mut t1],
+            [&taker[0], &taker[1]],
+            [&gw0.worker_pk, &gw1.worker_pk],
+            [tick, tick],
+            class,
+            [&s0, &s1],
+            &taker_kp,
+            epoch,
+            n_buckets,
+            rows_per_bucket,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(contacts, vec![OpenedFirstContact { offer, channel_secret: maker_secret }]);
+        let taker_secret = contacts[0].channel_secret;
+        let taker_ch = BushelDiscoveryDrop::new(&taker_secret, b"maker->taker");
+        tick += 1;
 
         let fetch = |ch: &BushelDiscoveryDrop, t0: &mut TcpConveyorClient, t1: &mut TcpConveyorClient, tick: u64, rng: &mut Xof| {
             let (s0, s1) = (issue(w0), issue(w1));

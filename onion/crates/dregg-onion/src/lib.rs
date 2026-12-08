@@ -27,10 +27,22 @@
 //!   depth-16 `TurboSHAKE256` Merkle membership + deterministic nullifier at 128-bit QROM
 //!   `CosetBaseFold`) and tier-distinct NIST FIPS 204 `ML-DSA-44` batch-root signatures, with Mode
 //!   A `EpochPass`es, Mode B stateless per-packet stamps, and an exact 400-bit nullifier table.
+//! - [`relay_pay`] (**`DRGRPAY1`**): per-hop relay bandwidth metering. The client pays each of
+//!   the three relays from an independent `DTIK0001` PayWord chain with no identifier shared
+//!   between hops; a relay forwards at most `max_unpaid_cells` cells ahead of payment
+//!   ([`conveyor::ConveyorMiddleBatcher::ingest_paid`]) and settles a session with one `108 B`
+//!   `DVCH0001` voucher.
+//! - [`blind_stream`] (**`DRGBLND1`**): a two-hop stateful tunnel for long sessions that need
+//!   neither cover traffic nor stateless relays. One fixed-size hello carries nested hybrid
+//!   `ML-KEM-768 + Decaf448` encapsulations: the ingress relay learns the client address and the
+//!   egress relay, the egress relay learns the ingress relay and the worker. Data frames cost
+//!   `28 B` (`ChaCha20-Poly1305`, strict sequence numbers, ratcheted keys).
 
 #![forbid(unsafe_code)]
 
+pub mod blind_stream;
 pub mod coded;
 pub mod conveyor;
 pub mod hornet;
+pub mod relay_pay;
 pub mod stamps;

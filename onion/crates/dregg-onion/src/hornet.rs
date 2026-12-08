@@ -960,8 +960,23 @@ impl RelayNode {
         tick_seen: &mut TickDedupSet,
         work: &mut Vec<u8>,
     ) -> Result<u32, HornetError> {
-        self.process_forward_scratch_inner(pkt, Some(tick_seen), work)
+        self.process_forward_scratch_inner(pkt, Some(tick_seen), work, None)
             .map(|(next_hop, _)| next_hop)
+    }
+
+    /// [`Self::process_forward_scratch`] for a relay that meters what it forwards: also returns
+    /// the circuit's pay-session handle at this hop ([`ClientCircuit::relay_pay_sessions`]),
+    /// derived from the hop key only after the packet authenticated.
+    #[inline]
+    pub fn process_forward_scratch_paid(
+        &self,
+        pkt: &mut ForwardPacket,
+        tick_seen: &mut TickDedupSet,
+        work: &mut Vec<u8>,
+    ) -> Result<(u32, [u8; 32]), HornetError> {
+        let mut session = [0u8; 32];
+        let (next_hop, _) = self.process_forward_scratch_inner(pkt, Some(tick_seen), work, Some(&mut session))?;
+        Ok((next_hop, session))
     }
 
     #[inline]
@@ -970,7 +985,7 @@ impl RelayNode {
         pkt: &mut ForwardPacket,
         work: &mut Vec<u8>,
     ) -> Result<(u32, [u8; 16]), HornetError> {
-        self.process_forward_scratch_inner(pkt, None, work)
+        self.process_forward_scratch_inner(pkt, None, work, None)
     }
 
     #[inline]
@@ -979,6 +994,7 @@ impl RelayNode {
         pkt: &mut ForwardPacket,
         tick_seen: Option<&mut TickDedupSet>,
         work: &mut Vec<u8>,
+        pay_session: Option<&mut [u8; 32]>,
     ) -> Result<(u32, [u8; 16]), HornetError> {
         let _ = self.advance_tick_from_clock();
         let fs = self.open_fs_wire(
@@ -1045,6 +1061,9 @@ impl RelayNode {
         pkt.ahdr[rest_len..].copy_from_slice(&pad);
         pkt.payload.copy_from_slice(&work[rest_len..]);
         pkt.iv = derive_next_iv(&fs.k_i, &pkt.iv);
+        if let Some(out) = pay_session {
+            *out = derive_relay_pay_session(&fs.k_i);
+        }
 
         Ok((fs.next_hop_id, tick_token))
     }
@@ -1598,6 +1617,16 @@ impl Drop for ClientCircuit {
 }
 
 impl ClientCircuit {
+    /// The circuit's pay-session handle at each hop ([`crate::relay_pay`]): a keyed hash of that
+    /// hop's forward key, so relay `h` can compute handle `h` and no other.
+    pub fn relay_pay_sessions(&self) -> [[u8; 32]; HOPS] {
+        [
+            derive_relay_pay_session(&self.keys_fwd[0]),
+            derive_relay_pay_session(&self.keys_fwd[1]),
+            derive_relay_pay_session(&self.keys_fwd[2]),
+        ]
+    }
+
     /// Construct a 1-RTT post-quantum hybrid `ML-KEM-768 + Decaf448` setup request for 3 relays,
     /// optionally embedding one relay-bound Mode A `DRGSTMP2` [`EpochPass`] inside each hop.
     pub fn build_pq_setup(
@@ -2639,6 +2668,12 @@ fn derive_hop_fwd_key(k_setup: &[u8; 32]) -> [u8; 32] {
 fn derive_hop_bwd_key(k_setup: &[u8; 32]) -> [u8; 32] {
     let mut h = blake3::Hasher::new_keyed(k_setup);
     h.update(b"DRGHOR03/HOP_BWD_KEY/v1");
+    *h.finalize().as_bytes()
+}
+
+fn derive_relay_pay_session(k_fwd: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(k_fwd);
+    h.update(b"DRGHOR03/RELAY_PAY_SESSION/v1");
     *h.finalize().as_bytes()
 }
 
