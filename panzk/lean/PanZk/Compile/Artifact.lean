@@ -1151,7 +1151,7 @@ theorem toothState_ofCrep (clock : Nat) (h : clock < 2 ^ 64) :
 
 /-! ## Concrete machine-checked non-vacuity (`emitted_sound_inhabited`)
 
-Proves without `native_decide` or `sorry` that `buildArtifact`, `buildPanArtifact`, and
+Proves that `buildArtifact`, `buildPanArtifact`, and
 `buildPanParamsArtifact` actually succeed (`.ok a`) with decodable canonical CBOR on real concrete
 programs — witnessing non-vacuity of `emitted_sound`, `emitted_pan_sound`, and
 `emitted_pan_params_sound`. -/

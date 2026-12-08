@@ -7,7 +7,7 @@ import PanZk.Tactics.RegionSimp
 # Verified Semantic zkVM Angelic Certificates & Multi-Word Arithmetic (`AngelicCert`)
 
 Builds three end-to-end verified, composable Pancake zkVM primitives over the real `TwistRam`
-and `AppGlue` compilation pipelines (`0 sorry`, `0 native_decide`, `#print axioms` pinned):
+and `AppGlue` compilation pipelines:
 
 1. **Verified Multi-Word `u256` Arithmetic & Structured Twist-RAM Record Views**:
    - Exact 4-limb (`U256`) ripple-carry addition (`u256AddStmt`, `u256AddStmt_sound`), ripple-borrow

@@ -2,9 +2,9 @@ import Dsig.Piop.Core
 
 /-! # `Dsig.Emit.Pass` — Verified Bidirectional Nanopass & Translation-Validation Combinators
 
-Zero-axiom (`does not depend on any axioms` on `Pass.comp` & `Pass.validated`) compiler pass
-abstraction pairing forward statement lowering (`fwd`), witness lowering (`wit`), witness
-extraction/lifting (`back`), and additive `RatProb` round-by-round soundness + query-budget grades.
+Compiler pass abstraction pairing forward statement lowering (`fwd`), witness lowering (`wit`),
+witness extraction/lifting (`back`), and additive `RatProb` round-by-round soundness +
+query-budget grades.
 -/
 namespace Dsig.Emit
 

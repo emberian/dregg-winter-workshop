@@ -6,7 +6,7 @@ Sorted-Gap Nullifier Tree (leaves `(lo, hi)` partitioning `(0, MAX)` with `MAX =
 `Digest50` `TurboShake12`), `m ≥ 2` nullifiers in the same block can land inside the **same**
 pre-state gap `(lo, hi)`.
 
-This module formalizes and proves (with `0 sorry`, `0` custom axioms, `0 native_decide`):
+This module formalizes and proves:
 1. `GapLeaf`, `PartitionsDomain`, `applyRun`, and `applyRunGroupedBatch` (in-place split of
    `(lo, hi)` to `(lo, nf₀)` + monotonic tail appends `(nf₀, nf₁), ..., (nf_{m-1}, hi)`).
 2. `batch_insert_preserves_partition`: applying a valid run-grouped batch preserves

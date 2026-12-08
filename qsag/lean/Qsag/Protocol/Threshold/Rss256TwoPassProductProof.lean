@@ -2,7 +2,7 @@ module
 /-
 # Qsag.Protocol.Threshold.Rss256TwoPassProductProof — 2-Pass Masked Cross-Product & Barrier Soundness
 
-Constructive (`0 Classical.choice`, `0 sorry`) mechanization of `tau`-masked cross-product opening
+Constructive (`0 Classical.choice`) mechanization of `tau`-masked cross-product opening
 (`finalMaskedCrossCheck_complete`, `finalMaskedOpen_privacy_equiv`,
 `finalMaskedCrossCheck_false_bad_coins_le_two`), `b`-variate ternary Frobenius-basis root counting
 (`nextClaim_false_bad_coins_le`), and adaptive 1-pass (`ROUND1`) + 2-pass (`ROUND1` + `ROUND2`)

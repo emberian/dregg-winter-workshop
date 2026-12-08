@@ -22,7 +22,7 @@ From one `ZkvmProgram`, Lean computes BOTH:
 2. `P.wiringSpec : WiringSpec`, the exact port/RAM/coprocessor wiring specification consumed
    directly by `crates/panzk-zkvm::bundle::CompiledZkvmProgram`.
 
-Main theorems (`0 sorry`, `0 native_decide`, standard axioms only):
+Main theorems:
 * `wfB_sound`: the decidable static checker `P.wfB = true` executed by `panzk-zkvm-emit`
   establishes `P.WF`, giving `Step.WF` for all steps, `FStmt.WF` + `BoundsWord` for `P.externalize`,
   and two-ended handler stability (`run_eq_runF`, closing Link 7 for all `ZkvmProgram`s).

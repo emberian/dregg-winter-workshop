@@ -6,7 +6,7 @@ import Dsig.Emit.DcborEmit
 /-! # `Dsig.DarkCoord.ClearingR1csEmit` — Proved Batch-Clearing `R1csTape` Generator & Canonical `.dsig.cbor` Emitter
 
 Replaces unprovable Rust-authored clearing constraints with a parametric, kernel-proved Lean `4.36.0`
-`R1csTape` constraint generator over `Fp61` (`0 sorry`, `0 native_decide`, `0 axiom`):
+`R1csTape` constraint generator over `Fp61`:
 1. **`R1csLin`, `R1csQuadRow`, `R1csMulStep`, `R1csTape` & `evalR1csTape` over `Fp61`**:
    mirrors `crates/dsig-dark-coord/src/proof.rs` (`Lin`, `QuadRow`, `MulStep`, `Tape`) together with
    deterministic witness completion `completeR1csWitness`.

@@ -3,7 +3,7 @@ module
 # Qsag.Protocol.Threshold.ThresholdMpc — Distributed Post-Quantum Threshold Signing (`Depth = 1 + w`, RSS & Shamir)
 
 Self-contained Lean 4.35 formalization of the distributed threshold MPC signing engine (`0` Mathlib,
-`0` sorry, `0` cleartext secret reconstruction during key generation or signing; malicious MACs,
+`0` cleartext secret reconstruction during key generation or signing; malicious MACs,
 DKG, resharing, and Simplex quorum safety live in `Qsag.MaliciousSecurity`):
 1. **`Depth = 1 + w` Public/Secret Cut (`PqHashMpcOracles`, `evalCutBatchSignMpc_eq_evalSingleSign`,
    `transcript_shape_depends_only_on_public_params`)**.

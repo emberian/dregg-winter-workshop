@@ -16,7 +16,7 @@ Emits unified Law-#1 `SlabCircuit` (`SLBC` v1) circuits directly from Lean 4 for
    - Write-once `.witnessSlice` `SelfShout` rule-summary arena packing `(concl, validT, validU)`;
    - $O(N)$ support queries for both `t` and `u`.
 
-Main verified theorems (standard Lean axioms only):
+Main verified theorems:
 * `emitGlSlabCircuit_wf` & `emitWfsSlabCircuit_wf`: `SlabCircuit.WF`;
 * `glSlabCircuit_sat_iff_isGlEquilibrium`: exact `↔` soundness & completeness with `IsGlEquilibrium`;
 * `wfsSlabCircuit_sat_iff_wfStatus`: exact `↔` soundness & completeness with `wfStatusOf (wfPair P)`.

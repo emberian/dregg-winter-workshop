@@ -3,7 +3,7 @@ module
 # Qsag.Protocol.Threshold.MaliciousSecurity — Dishonest-Majority MACs, Anti-DFA Cut Gate, Resharing & Simplex Safety
 
 Lean 4.35 algebraic active-security models and explicit reduction boundaries
-(`0` Mathlib, `0` sorry, `0` custom axioms, `0 Classical.choice`):
+(`0` Mathlib, `0 Classical.choice`):
 
 1. **MAC-Authenticated & Share-Level Frobenius Booleanity (`towerFrobenius_eq_zero_iff_bit`,
    `#tooth` `frobenius_unauthenticated_offset_break`, `dkg_frobenius_booleanity_soundness`,

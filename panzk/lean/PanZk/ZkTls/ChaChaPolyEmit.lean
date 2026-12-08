@@ -19,9 +19,7 @@ canonical 20-byte-header CSR `WPRG` v1 binaries matching `dsig_slab::word_ops::W
    followed by `mod (2^130 - 5)` quotient reduction in `25` rows / `29` words.
 5. `poly1305_finalize.wprog` (`poly1305FinalizeProg`, `poly1305Finalize_sound`):
    Strict canonical final accumulator bound `af < 2^130 - 5` (`af + 5 < 2^130`) and RFC 8439 §2.5
-   tag addition `tag = (af[0..128] + s) mod 2^128` in `10` rows / `13` words.
-
-All theorems use standard Lean axioms only (`0 sorry`, `0 native_decide`). -/
+   tag addition `tag = (af[0..128] + s) mod 2^128` in `10` rows / `13` words. -/
 
 namespace PanZk.ZkTls.ChaChaPolyEmit
 

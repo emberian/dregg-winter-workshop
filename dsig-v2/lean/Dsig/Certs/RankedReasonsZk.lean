@@ -19,8 +19,6 @@ verification for BOTH:
      rule-summary arena (`packWfsRuleSummary`).
    - Refuses self-defeating odd loops (`p :- not p`) in 2-valued GL for EVERY candidate model
      while uniquely certifying `p` as `.undefined` in 3-valued WFS (`self_defeating_odd_loop_refused`).
-
-All proofs are kernel-checked under standard Lean axioms only.
 -/
 
 namespace Dsig.Certs.RankedReasonsZk

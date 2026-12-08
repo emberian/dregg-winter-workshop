@@ -8,7 +8,7 @@ import Dsig.Tactics.FieldAlg
 Unifies all 7 emitted `.dsig.cbor` descriptors (`dfa_routing`, `kripke_box`, `kripke_mu`,
 `detvpa_json`, `umem_rw`, `treeaut_bool`, `keccak_calls`) on the single `0x21`-pinned
 `CanonicalDescriptor` spine and proves kernel-checked `Sat → Spec` soundness theorems
-(`0 sorry`, `0 native_decide`, `0 axiom`) + real descriptor-mutation refutations (`theorem`)
+and real descriptor-mutation refutations (`theorem`)
 across every parametric constraint generator (`FinDfa`, `Kripke` `□/◇`, `μ` rank descent,
 `DetVpa` call-epoch stack, `UMem` read-write consistency, `HedgeTreeAut`, `Keccak`,
 `DcborTreeAut`, and `Policy` Datalog).

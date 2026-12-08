@@ -9,7 +9,7 @@ Previously, `checkPanSemEvaluateExport` checked only the LHS head constructor
 (`HOL4.panLang.<Ctor>`) of each clause in `panSem.ot.art.xz` export `[139]`, and
 `CompilerBridge` assumed `PanEvaluateEquations M R` as an abstract hypothesis.
 
-This module closes that seam completely (`0 sorry`, `0 native_decide`, standard axioms only):
+This module closes that seam:
 
 1. **Exact typed OpenTheory ASTs (`clause0_Skip .. clause19_ExtCall`)**: constructs all 18
    `noShMem` defining equations of `HOL4.panSem.evaluate` as well-typed `TTerm [] bo` values

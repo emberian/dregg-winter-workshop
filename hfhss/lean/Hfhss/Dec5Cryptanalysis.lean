@@ -5,7 +5,7 @@ import Hfhss.DeepSoundness
 /-!
 # December 5 Mechanized Cryptanalysis & Verified Algebraic Fixes (`Hfhss/Dec5Cryptanalysis.lean`)
 
-Standalone mechanization (`0 sorry`, standard Lean kernel axioms only) of four cryptanalytic
+Standalone mechanization of four cryptanalytic
 attacks uncovered during the December 5 adversarial review and their exact algebraic fixes:
 
 1. **Attack & Fix 1 (`Trap 2B` — Degree-`(d + m)` Polynomial-Division Secret Leak vs. Full-Degree Masking)**:

@@ -26,7 +26,7 @@ evaluation and privacy-preserving two-boundary residual membranes:
        the public residual gate graph `vkResidual`, instead bound into a salted 50-byte `Digest50`
        commitment `C_membrane = H("MEMBRANE_V1" || hiddenOwnerState || membraneSalt)`;
      * `counterpartyHoles : List Word64` — dynamic fill arguments supplied at proving time.
-   - **Main verified theorems (standard Lean axioms only)**:
+   - **Main verified theorems**:
      * `futamuraMembrane_eval_eq`: exact semantic agreement between the specialized residual
        circuit and full unspecialized evaluation;
      * `futamuraMembrane_lutSafe_preserved`: exact preservation of guarded `SelfShout` LUT safety

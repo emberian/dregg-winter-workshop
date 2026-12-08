@@ -15,7 +15,7 @@ Lowers a 1st-Futamura-specialized `ResidualMembrane` directly into a unified Law
 The canonical `encodeSlabCircuitSlbc (compileResidualMembraneToSlab rm)` byte string IS the public
 `vk_residual` verifying key.
 
-Main verified theorems (standard Lean axioms only):
+Main verified theorems:
 * `compileResidualMembraneToSlab_wf`: emitted `SlabCircuit` is well-formed (`SlabCircuit.WF`);
 * `futamuraSlabCircuit_sat_iff`: exact `↔` soundness and completeness between `SlabCircuit.Sat`
   and `(hid, salt)` matching `C_membrane`, `evalMembraneOutputs`, and guarded `lutSafe`;

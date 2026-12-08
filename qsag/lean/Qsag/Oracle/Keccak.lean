@@ -2,7 +2,7 @@ module
 /-
 # Qsag.Oracle.Keccak — Injective Framing, Keccak-f[1600], SHAKE256 XOF & SP 800-185 cSHAKE256
 
-Self-contained Lean 4.35 sponge and byte-framing foundation (`Init` only, 0 Mathlib, 0 sorry):
+Self-contained Lean 4.35 sponge and byte-framing foundation (`Init` only, 0 Mathlib):
 1. Big-endian byte codec (`be`, `ofBE`, `be_injective`, `ofBE_be`, `ofBE_lt`).
 2. Self-delimiting unsigned LEB128 and multi-field framing (`leb128_prefix_inj`,
    `encodeMultiFrame_injective`) preventing domain-concatenation collisions before hashing.

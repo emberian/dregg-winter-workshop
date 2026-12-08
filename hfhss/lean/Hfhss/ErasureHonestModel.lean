@@ -21,7 +21,7 @@ tolerates at most one corrupt custodian, matching `replicated_cnf_two_corrupt_re
 1. **Constructive `FinFieldSpec Fp61Ext5` (`fp61Ext5Field`, `|Ext5| = p61^5 > 2^304`)**:
    - Proves `mulFp61Ext5_assoc` and builds an explicit 5-step polynomial Euclidean GCD inverter
      over `Fp61[X]`, discharging irreducibility of `X^5 - X - 5` via `SilentPcg.x5_x_5_irreducible_fp61`
-     to instantiate `FinFieldSpec Fp61Ext5` with `card = p61 ^ 5 > 2 ^ 304` (`0` custom axioms).
+     to instantiate `FinFieldSpec Fp61Ext5` with `card = p61 ^ 5 > 2 ^ 304`.
 2. **Constructive Forgery Falsifier on Unsigned `N`-Custodian Receipts (`unsigned_erasure_receipt_forgeable`)**:
    - Models every check of `ErasureReceipt::verify_algebraic_core_only` (`hfhss-wire/src/erasure.rs`:
      `2 ≤ n`, non-zero pairwise-distinct `commits`, `ext5Sum n (pi · 2) ≠ 0`, unkeyed

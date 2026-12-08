@@ -2333,7 +2333,7 @@ theorem pan_evaluate_port_nonvacuous :
         R.pair (R.encOptRes r1) (R.encState s1) = R.pair (R.encOptRes r2) (R.encState s2) →
         r1 = r2 ∧ s1 = s2) := by
   refine ⟨panPortModel, panPortRep, panPortModel_stdBase, ?_, fun r1 s1 r2 s2 h => ?_⟩
-  · -- Prove all 18 equations hold for `panEvalTotal` with zero sorrys!
+  · -- Prove all 18 equations hold for `panEvalTotal`.
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro s; change panEvalTotalGo .Skip s = _; unfold panEvalTotalGo; rfl
     · intro cat txt s; change panEvalTotalGo (.Annot cat txt) s = _; unfold panEvalTotalGo; rfl

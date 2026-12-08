@@ -11,7 +11,7 @@ Mechanizes `crates/dark-pouw/src/lpn_pouw.rs` and `crates/dark-pouw/shaders/lpn_
 which fuse three-custodian LPN masking over Mersenne `M31 = 2^31 - 1` (`Hfhss.LpnMask`) with
 K-slab `GL_r(GF(M31))` Useful PoUW Mining over native `PTQ1_0` ternary weights in ONE exact plane.
 
-Main results (`0 sorry`, zero custom axioms):
+Main results:
 1. **Slab bijection & marginal tile uniformity over `GF(M31)`**:
    `m31_slab_bijection_left`, `m31_slab_bijection_right`, `m31_marginal_tile_uniform`,
    and concrete `GL_2(GF(M31))` witness `m31_er_concrete_invertible`, paired with

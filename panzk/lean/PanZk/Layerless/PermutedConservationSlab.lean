@@ -29,7 +29,7 @@ conservation scan inside a single Lean-authored `SlabCircuit` (`SLBC` v1).
     `sameNext = 0 → asset_s < asset_{s+1}` strictly), run cancellation against `(sp, mint, burn)`,
     and `¬seen → mint = burn` at the end.
 
-## Main Results (`0 sorry`, `0 native_decide`)
+## Main Results
 * `permutedConservationSlab_wf`: well-formedness (`SlabCircuit.WF`).
 * `permutedConservationSlab_fitsU32` & `permutedConservationSlab_roundtrip`: exact `SLBC` v1
   serialization roundtrip (`decodeSlabCircuitSlbc (encodeSlabCircuitSlbc _) = some _`).

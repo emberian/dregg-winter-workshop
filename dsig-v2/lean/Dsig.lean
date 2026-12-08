@@ -240,7 +240,6 @@ import Dsig.Crypto.LaBinius71Reduction
 import Dsig.DarkCoord.CceSound
 import Dsig.DarkCoord.CollabProverPrivacy
 import Dsig.DarkCoord.DarkFbaSound
-import Dsig.DarkCoord.ShieldedFbaSound
 import Dsig.Tactics
 import Dsig.Crypto.JointP256Opening
 import Dsig.Emit.P256.EcdsaLinkedSound

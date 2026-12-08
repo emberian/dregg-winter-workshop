@@ -8,7 +8,7 @@ checkpoints directly to `PanZk.Layerless.Spine.NecessityState.cumWork` and provi
 difficulty-weighted fork-choice resistance against timestamp-manipulation / private-subblock-count
 attacks over `runDpwtSpine` executions.
 
-## Main Results (kernel-checked, standard axioms only)
+## Main Results
 1. **Constructive Weight-Registry Binding (`weight_merkle_sound_or_collision`,
    `dpwtSpineStep_weight_sound_or_collision`)**:
    Every accepted `DPWT` checkpoint step verifies a Merkle path against
