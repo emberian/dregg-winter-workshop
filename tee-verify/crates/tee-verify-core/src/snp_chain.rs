@@ -16,7 +16,7 @@ use x509_parser::prelude::*;
 
 use crate::x509_chain::{
     check_ca_constraints, check_end_entity_signing_leaf, der_tlv, p384_key, parse_cert,
-    pem_cert_to_der, pem_certs, verify_cert_link, verify_crl_against_chain, CrlError,
+    pem_cert_to_der, pem_certs, verify_cert_link, verify_crls_against_chain, CrlError,
 };
 
 pub use crate::x509_chain::verify_rsa_pss_sha384;
@@ -37,6 +37,15 @@ pub struct TcbVersion {
 }
 
 impl TcbVersion {
+    /// All-zero floor, accepted only through an explicit offline/test policy opt-out.
+    pub const ZERO: TcbVersion = TcbVersion {
+        fmc: 0,
+        bootloader: 0,
+        tee: 0,
+        snp: 0,
+        microcode: 0,
+    };
+
     /// Decode a report's 8-byte little-endian `TCB_VERSION` under `product`'s layout.
     pub fn from_report_bytes(b: [u8; 8], product: SnpProduct) -> TcbVersion {
         match product {
@@ -130,6 +139,8 @@ pub enum SnpChainError {
     CrlNotCurrent(String),
     #[error("{cert} certificate is REVOKED by a configured AMD CRL")]
     Revoked { cert: &'static str },
+    #[error("no AMD CRL covering the {cert} certificate is configured")]
+    MissingCrl { cert: &'static str },
 }
 
 impl From<CrlError> for SnpChainError {
@@ -143,6 +154,7 @@ impl From<CrlError> for SnpChainError {
             CrlError::Signature(s) => SnpChainError::CrlSignature(s),
             CrlError::NotCurrent(s) => SnpChainError::CrlNotCurrent(s),
             CrlError::Revoked { cert } => SnpChainError::Revoked { cert },
+            CrlError::Missing { cert } => SnpChainError::MissingCrl { cert },
         }
     }
 }
@@ -360,6 +372,17 @@ pub fn verify_snp_cert_chain_at(
     trust: &SnpTrust,
     at_unix: i64,
 ) -> Result<VcekEndorsement, SnpChainError> {
+    verify_snp_cert_chain_at_with_crl_requirement(vcek_der, trust, at_unix, false)
+}
+
+/// Verify the SNP chain and either check only the supplied CRLs or require a current, valid CRL
+/// covering both the ASK and VCEK (`require_crl = true`).
+pub fn verify_snp_cert_chain_at_with_crl_requirement(
+    vcek_der: &[u8],
+    trust: &SnpTrust,
+    at_unix: i64,
+    require_crl: bool,
+) -> Result<VcekEndorsement, SnpChainError> {
     if vcek_der.is_empty() {
         return Err(SnpChainError::NoVcek);
     }
@@ -394,9 +417,7 @@ pub fn verify_snp_cert_chain_at(
     link("VCEK<-ASK", verify_cert_link(&vcek, &ask))?;
 
     let chain_refs = [("VCEK", &vcek), ("ASK", &ask), ("ARK", &ark)];
-    for crl in &trust.crls {
-        verify_crl_against_chain(crl, &chain_refs, at)?;
-    }
+    verify_crls_against_chain(&trust.crls, &chain_refs, at, require_crl)?;
 
     let (tcb, hw_id) = vcek_extensions(&vcek, trust.product)?;
     let key = p384_key(&vcek).map_err(SnpChainError::VcekKey)?;

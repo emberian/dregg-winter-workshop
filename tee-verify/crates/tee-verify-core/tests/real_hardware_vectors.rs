@@ -134,7 +134,9 @@ fn real_tdx_v4_full_dcap_collateral_uptodate_and_outdated_enforcement() {
     assert!(rep.fmspc.is_some(), "FMSPC extracted from real PCK leaf");
 
     // Also passes unified `verify_evidence_with_policy` under strict collateral policy!
-    let anchors_ok = TrustAnchors::production().with_tdx_collateral(col_ok.clone());
+    let anchors_ok = TrustAnchors::production()
+        .with_tdx_collateral_json(REAL_TDX_UPTODATE_COLLATERAL)
+        .expect("load signed UpToDate collateral JSON");
     let att_ok = verify_evidence_with_policy(
         &Evidence::Tdx(REAL_TDX_UPTODATE.to_vec()),
         &anchors_ok,
@@ -178,7 +180,9 @@ fn real_tdx_v4_full_dcap_collateral_uptodate_and_outdated_enforcement() {
         "expected TCB/DCAP rejection, got {err_core}"
     );
 
-    let anchors_old = TrustAnchors::production().with_tdx_collateral(col_old);
+    let anchors_old = TrustAnchors::production()
+        .with_tdx_collateral_json(REAL_TDX_OUTDATED_COLLATERAL)
+        .expect("load signed OutOfDate collateral JSON");
     assert!(verify_evidence_with_policy(
         &Evidence::Tdx(REAL_TDX_OUTDATED.to_vec()),
         &anchors_old,

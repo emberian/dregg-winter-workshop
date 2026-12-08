@@ -215,6 +215,12 @@ impl SnpPkiBundle {
     pub fn ask_crl(&self, revoked_serials: &[u64], next_update_year: i32) -> Vec<u8> {
         sign_crl(&self.ask_params, &self.ask_key, revoked_serials, next_update_year)
     }
+
+    /// A CRL carrying the genuine ARK issuer name but signed by a fresh, wrong key.
+    pub fn forged_ark_crl(&self, revoked_serials: &[u64], next_update_year: i32) -> Vec<u8> {
+        let wrong_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        sign_crl(&self.ark_params, &wrong_key, revoked_serials, next_update_year)
+    }
 }
 
 /// Sign a DER X.509 CRL under `issuer_params` / `issuer_key`.

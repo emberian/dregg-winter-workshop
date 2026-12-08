@@ -279,10 +279,13 @@ fn nist_acvp_fips203_mlkem768_kats_and_rejection() {
     let mut bad_ek = *dk.encapsulation_key();
     bad_ek[0] = 0xff;
     bad_ek[1] = 0xff;
-    assert_eq!(mlkem768::validate_ek(&bad_ek), Err(IdError::InvalidMlKemKey));
+    assert_eq!(
+        mlkem768::validate_ek(&bad_ek),
+        Err(mlkem768::MlKem768Error::InvalidKey)
+    );
     assert_eq!(
         mlkem768::encapsulate_deterministic(&bad_ek, &m),
-        Err(IdError::InvalidMlKemKey)
+        Err(mlkem768::MlKem768Error::InvalidKey)
     );
 }
 

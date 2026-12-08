@@ -21,7 +21,8 @@ use thiserror::Error;
 
 pub use crate::snp_chain::{
     amd_kds_cert_chain_url, amd_kds_crl_url, verify_rsa_pss_sha384, verify_snp_cert_chain,
-    verify_snp_cert_chain_at, SnpChainError, SnpProduct, SnpTrust, TcbVersion, VcekEndorsement,
+    verify_snp_cert_chain_at, verify_snp_cert_chain_at_with_crl_requirement, SnpChainError,
+    SnpProduct, SnpTrust, TcbVersion, VcekEndorsement,
     HW_ID_LEN, OID_VCEK_BL_SPL, OID_VCEK_FMC_SPL, OID_VCEK_HW_ID, OID_VCEK_SNP_SPL,
     OID_VCEK_TEE_SPL, OID_VCEK_UCODE_SPL,
 };
@@ -210,6 +211,19 @@ pub fn verify_snp_signature(report: &SnpReport, vcek_vk: &VerifyingKey) -> Resul
         .map_err(|e| format!("SNP report signature verify FAILED: {e}"))
 }
 
+/// Conservative non-zero Milan/Genoa production floor: bootloader 3, TEE 1, SNP firmware 8,
+/// microcode 72. This is the patched baseline used by the hardware-shaped Milan test vector;
+/// callers with a newer AMD KDS baseline can raise every component with
+/// [`crate::VerifyPolicy::with_min_snp_tcb`]. Turin additionally has an FMC rung, which remains
+/// caller-configurable rather than being assigned a fabricated default.
+pub const PRODUCTION_MIN_SNP_TCB: TcbVersion = TcbVersion {
+    fmc: 0,
+    bootloader: 3,
+    tee: 1,
+    snp: 8,
+    microcode: 72,
+};
+
 /// Launch policy, privilege level, guest SVN, and platform TCB floor enforced on SEV-SNP reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnpPolicy {
@@ -221,6 +235,11 @@ pub struct SnpPolicy {
 }
 
 impl SnpPolicy {
+    /// Production launch policy with the non-zero [`PRODUCTION_MIN_SNP_TCB`] floor.
+    pub fn production() -> SnpPolicy {
+        SnpPolicy::new(PRODUCTION_MIN_SNP_TCB, 0)
+    }
+
     /// Strict policy with explicit TCB and guest-SVN floors: DEBUG and MIGRATE_MA refused, VMPL 0
     /// only.
     pub fn new(min_tcb: TcbVersion, min_guest_svn: u32) -> SnpPolicy {
@@ -327,9 +346,12 @@ fn evaluate_snp_core(
     trust: &SnpTrust,
     policy: &SnpPolicy,
     at_unix: i64,
+    require_crl: bool,
 ) -> Result<SnpVerified, SnpError> {
     let report = SnpReport::parse(report_bytes, trust.product).map_err(SnpError::Parse)?;
-    let vcek = verify_snp_cert_chain_at(vcek_der, trust, at_unix)?;
+    let vcek = verify_snp_cert_chain_at_with_crl_requirement(
+        vcek_der, trust, at_unix, require_crl,
+    )?;
     verify_snp_signature(&report, &vcek.key).map_err(SnpError::Signature)?;
 
     if report.key_info >> 5 != 0 {
@@ -414,6 +436,35 @@ pub fn verify_snp_evidence(
     product_override: Option<SnpProduct>,
     at_unix: i64,
 ) -> Result<SnpVerified, SnpError> {
+    verify_snp_evidence_with_crl_requirement(
+        report,
+        vcek,
+        ask,
+        ark,
+        anchors,
+        crls,
+        policy,
+        product_override,
+        at_unix,
+        false,
+    )
+}
+
+/// Verify SNP evidence with explicit revocation policy. When `require_crl` is true, valid current
+/// CRLs must cover both the ASK (issued by the ARK) and VCEK (issued by the ASK).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_snp_evidence_with_crl_requirement(
+    report: &[u8],
+    vcek: &[u8],
+    ask: &[u8],
+    ark: &[u8],
+    anchors: &[Vec<u8>],
+    crls: &[Vec<u8>],
+    policy: &SnpPolicy,
+    product_override: Option<SnpProduct>,
+    at_unix: i64,
+    require_crl: bool,
+) -> Result<SnpVerified, SnpError> {
     if anchors.is_empty() {
         return Err(SnpError::NoPinnedRoots);
     }
@@ -441,7 +492,7 @@ pub fn verify_snp_evidence(
         product,
         crls: crls.to_vec(),
     };
-    evaluate_snp_core(report, vcek, &trust, policy, at_unix)
+    evaluate_snp_core(report, vcek, &trust, policy, at_unix, require_crl)
 }
 
 /// Stateful verifier for AMD SEV-SNP reports formatted as `report(1184) || vcek_der`.
@@ -527,6 +578,7 @@ impl SnpVerifier {
             trust,
             policy,
             at_unix,
+            false,
         )
     }
 
@@ -770,6 +822,15 @@ mod tests {
                 .unwrap_err(),
             SnpError::Chain(SnpChainError::Revoked { cert: "ASK" })
         );
+
+        let forged = b.forged_ark_crl(&[], 2100);
+        assert!(matches!(
+            verifier_for(&b, policy.clone())
+                .with_crl(forged)
+                .verify_at(&proof_for(&b, &f), NOW)
+                .unwrap_err(),
+            SnpError::Chain(SnpChainError::CrlSignature(_))
+        ));
 
         let stale = b.ark_crl(&[], 2021);
         assert!(matches!(

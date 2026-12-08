@@ -150,6 +150,14 @@ impl TrustAnchors {
         self.tdx_collateral = Some(collateral);
         self
     }
+
+    /// Deserialize an Intel PCS/PCCS collateral bundle, including its signed TCB info, signed QE
+    /// identity, issuer chains, and root/PCK CRLs. Signatures and freshness are enforced during
+    /// quote verification; malformed or incomplete bundles are rejected here.
+    pub fn with_tdx_collateral_json(mut self, json: &str) -> Result<Self, String> {
+        self.tdx_collateral = Some(tdx::parse_collateral_json(json)?);
+        Ok(self)
+    }
 }
 
 /// Verification timestamp and freshness window.
@@ -215,6 +223,10 @@ pub struct VerifyPolicy {
     /// provided. `false` is the chain-only mode: the quote's signatures and PCK chain are
     /// checked, its platform TCB, QE identity and PCK revocation status are not.
     pub require_tdx_collateral: bool,
+    /// When `true` (default), SNP requires current ARK- and ASK-issued CRLs covering ASK and VCEK,
+    /// and TDX requires current root- and PCK-CA-issued CRLs covering the PCK CA and PCK leaf.
+    /// Intel's signed DCAP bundle supplies its pair; AMD CRLs are explicit trust-anchor inputs.
+    pub require_crl: bool,
     /// When `true` (default), any `TcbStatus::BelowPolicy` result is turned into
     /// [`VerifyError::TcbBelowPolicy`].
     pub require_tcb_met: bool,
@@ -232,12 +244,13 @@ impl Default for VerifyPolicy {
         let mut tdx_accepted_service_tds = BTreeSet::new();
         tdx_accepted_service_tds.insert(NO_SERVICE_TD);
         Self {
-            snp: SnpPolicy::new(TcbVersion::default(), 0),
+            snp: SnpPolicy::production(),
             snp_product: None,
             tdx_accepted_statuses,
             tdx_accepted_service_tds,
             tdx_allow_debug: false,
             require_tdx_collateral: true,
+            require_crl: true,
             require_tcb_met: true,
             expected_report_data: None,
         }
@@ -251,15 +264,30 @@ impl VerifyPolicy {
         Self::default()
     }
 
-    /// The default policy with the TDX collateral requirement dropped, for verifying offline
-    /// with no Intel PCS collateral at hand. A TDX quote then verifies on its signatures and
-    /// PCK chain alone and reports `TcbStatus::CollateralNotProvided`: an out-of-date platform
-    /// or a revoked PCK is not detected.
+    /// The explicit offline/test policy: drop the TDX collateral requirement, the non-zero SNP TCB
+    /// floor, and mandatory CRL coverage. A TDX quote then verifies on its signatures and PCK chain
+    /// alone and reports `TcbStatus::CollateralNotProvided`; a zero-TCB synthetic SNP report can be
+    /// used only under this visible opt-out or [`VerifyPolicy::with_min_snp_tcb`] with `ZERO`.
     pub fn chain_only_offline() -> Self {
         Self {
+            snp: SnpPolicy::new(TcbVersion::ZERO, 0),
             require_tdx_collateral: false,
+            require_crl: false,
             ..Self::default()
         }
+    }
+
+    /// Override the SNP TCB floor. Passing [`TcbVersion::ZERO`] deliberately disables the floor;
+    /// production callers should normally retain the non-zero default instead.
+    pub fn with_min_snp_tcb(mut self, min_tcb: TcbVersion) -> Self {
+        self.snp.min_tcb = min_tcb;
+        self
+    }
+
+    /// Explicitly enable or disable mandatory SNP/TDX CRL coverage.
+    pub fn with_require_crl(mut self, require: bool) -> Self {
+        self.require_crl = require;
+        self
     }
 
     /// Require the evidence to bind exactly these 64 bytes
@@ -346,6 +374,11 @@ pub enum VerifyError {
     TcbBelowPolicy(String),
     #[error("revocation check failed: {0}")]
     Revoked(String),
+    #[error("missing required CRL covering {cert} for {vendor:?}")]
+    MissingCrl {
+        vendor: TeeVendor,
+        cert: &'static str,
+    },
     #[error("missing required DCAP collateral for TDX verification")]
     MissingCollateral,
     #[error("report data check failed: {0}")]
