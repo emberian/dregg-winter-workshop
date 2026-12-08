@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Vulkan port of the fused K-loop `dpw_mine` miner for PTQ1_0 ternary weights (`shaders/dpw_mine.comp`).
+//! Vulkan port of the fused K-loop `dpw_mine` miner for PTQ1_0 ternary weights (`dark-pouw/dpw_mine.comp`).
 //!
 //! The GPU computes, per prime plane `p` and `128 x 128` output tile `(i, j)`, every slab product
 //! `M_{i,l,j} = [A'_l | P_l] [W_l ; F_{R,j}] mod p` with `P_l = A'_l F_{L,l}`, which equals `A'_l B'_l` for the noised
@@ -20,6 +20,9 @@ use crate::vulkan_ffi::{GpuBuffer, PipeId, VkCompute};
 use crate::xof::{keccak_p12, RATE};
 
 pub use hfhss_wire::col_dispute::{ptq1_0_encode, ptq1_0_trit, PTQ1_BLOCK_BYTES, TILE};
+/// GLSL source of the fused K-loop mining kernel. The C++ worker compiles this same file, so both miners run one
+/// kernel; build its SPIR-V with `-DTM={16,32,64,128}` (and `-DDPW_DOT4` for the int8 dot variant).
+pub const DPW_MINE_COMP_SRC: &str = include_str!("../../../../dark-pouw/dpw_mine.comp");
 pub const TM_VARIANTS: [usize; 4] = [16, 32, 64, 128];
 const BINDINGS: u32 = 8;
 const PUSH_BYTES: usize = 48;
@@ -407,7 +410,7 @@ pub struct VulkanMiner {
 }
 
 impl VulkanMiner {
-    /// Build a single `TM = 128` pipeline from a SPIR-V module compiled from `shaders/dpw_mine.comp`;
+    /// Build a single `TM = 128` pipeline from a SPIR-V module compiled from `dark-pouw/dpw_mine.comp`;
     /// `int_dot` must be set for the `-DDPW_DOT4` build (packed int8 dot products).
     pub fn new(spv: &[u8], int_dot: bool) -> Result<Self, String> {
         Self::new_with_variants(&[(TILE, spv)], int_dot)

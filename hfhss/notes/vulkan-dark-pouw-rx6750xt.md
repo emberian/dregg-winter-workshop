@@ -1,6 +1,6 @@
 # Vulkan `dpw_mine` on an RX 6750 XT
 
-`crates/dark-pouw/shaders/dpw_mine.comp` is the fused K-loop Dark-PoUW miner for PTQ1_0 ternary weights as a
+`../dark-pouw/dpw_mine.comp` is the fused K-loop Dark-PoUW miner for PTQ1_0 ternary weights as a
 Vulkan compute shader. `src/vulkan_ffi.rs` loads `libvulkan.so.1` with `dlopen` (no build-time dependency) and
 `src/vulkan_miner.rs` drives it. `src/bin/vulkan_dark_pouw_bench.rs` runs it on real layer-0 weights and checks every
 plane against the CPU miner.
@@ -82,7 +82,7 @@ Notes on these numbers:
 
 ```sh
 cd crates/dark-pouw
-glslangValidator -V --target-env vulkan1.3 -DDPW_DOT4 shaders/dpw_mine.comp -o dpw_mine_dot4.spv
+glslangValidator -V --target-env vulkan1.3 -DDPW_DOT4 dark-pouw/dpw_mine.comp -o dpw_mine_dot4.spv
 cargo build --release --bin vulkan_dark_pouw_bench
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
   target/release/vulkan_dark_pouw_bench --spv dpw_mine_dot4.spv --dot4 --proj gate --m 512 --planes 5 --reps 5 \

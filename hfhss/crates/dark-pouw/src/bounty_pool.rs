@@ -20,7 +20,7 @@
 //! - **EIP-1559 Burned `base_fee` + Burn-Capped Useful-Work Bonus (`gamma < 1`)**: every block,
 //!   bounty or idle audit, verifies at `required_target` and earns the base `gamma * W`. A settled
 //!   bounty block burns 100% of its job's `base_fee` and adds the bonus
-//!   `min((1 - gamma) * W, base_fee * work_per_burned_unit)` ([`checkpoint_block_work`]), so a
+//!   `min((1 - gamma) * W, base_fee * work_per_burned_unit)` ([`checkpoint_block_work`], rate governed by `BurnGovernor`), so a
 //!   self-posted job raises fork-choice weight only as far as its burned fee pays for.
 
 use crate::bonsai_ternary_pouw::{settle_q5_lift, IntWeight};
@@ -975,11 +975,11 @@ impl BountyPool {
             req_target,
             false,
             base_fee_burned,
-            self.chain.work_per_burned_unit,
+            self.chain.work_per_burned_unit(),
             self.chain.idle_gamma_num,
             self.chain.idle_gamma_den,
         );
-        self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, work);
+        self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, work, base_fee_burned);
         self.epoch_miners = self.active_bonded_miners();
         self.penalized.clear();
         self.settled_count += 1;
@@ -1138,11 +1138,11 @@ impl BountyPool {
             req_target,
             false,
             base_fee_burned,
-            self.chain.work_per_burned_unit,
+            self.chain.work_per_burned_unit(),
             self.chain.idle_gamma_num,
             self.chain.idle_gamma_den,
         );
-        self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, work);
+        self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, work, base_fee_burned);
         self.epoch_miners = self.active_bonded_miners();
         self.penalized.clear();
         self.settled_count += 1;
@@ -1214,7 +1214,7 @@ impl BountyPool {
         let idle_work = self.chain.checkpoint_work(true, 0);
         self.minted_subsidy += self.block_subsidy;
         *self.balances.entry(miner).or_insert(0) += self.block_subsidy;
-        self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, idle_work);
+        self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, idle_work, 0);
         self.epoch_miners = self.active_bonded_miners();
         self.penalized.clear();
         self.idle_blocks_count += 1;
@@ -1241,7 +1241,7 @@ mod tests {
     use crate::bonsai_ternary_pouw::IntWeight;
     use crate::chain::{
         mine_block_lpn_cpu, mine_block_lpn_cpu_one_pass, sign_dpwt_checkpoint, target_work,
-        AsertParams, DpwtProofPayload, DpwtTicketKind,
+        AsertParams, BurnGovernor, DpwtProofPayload, DpwtTicketKind,
     };
     use crate::lpn_mask::{
         reconstruct, share_input, LpnCorrection, LpnCustodian, LpnParams, LpnPublic, LpnSettleKey,
@@ -1581,11 +1581,13 @@ mod tests {
         let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
         let pk = miner_pk(0xA2);
         let id = miner_id(0xA2);
-        let base_chain = ChainState::new(u64::MAX / 2, 0, asert).with_work_per_burned_unit(1 << 20);
+        let base_chain = ChainState::new(u64::MAX / 2, 0, asert).with_burn_governor(BurnGovernor::new(16, 1 << 20, 5_000));
         let mut pool = BountyPool::new(TEST_CHAIN, vec![worker(0xA2)], base_chain, 100, 100, 40)
             .with_fee_config(60, 1, 10_000, 4)
             .with_idle_weight(1, 2);
         let full_work = target_work(pool.chain.required_target());
+        let burn_rate = pool.chain.work_per_burned_unit();
+        assert!(burn_rate > 0 && 60 * burn_rate < full_work - full_work / 2);
 
         let ev_real_zero_tip = pool.expected_miner_ev(MiningStrategy::RealUserJob { tip: 0 });
         let ev_real_tipped = pool.expected_miner_ev(MiningStrategy::RealUserJob { tip: 20 });
@@ -1619,7 +1621,7 @@ mod tests {
         assert_eq!(rec_real.tip_paid, 20);
         assert_eq!(pool.balance(&id) - bal_before_real, 120);
         let useful_work_added = rec_real.cum_work;
-        assert_eq!(useful_work_added, full_work / 2 + 60 * (1 << 20), "the burned base_fee buys the bonus over gamma * W");
+        assert_eq!(useful_work_added, full_work / 2 + 60 * burn_rate, "the burned base_fee buys the bonus over gamma * W");
 
         let req_before_idle = pool.chain.required_target();
         pool.configure_idle_audit(fx.wtree.record.clone(), fx.dims, DigestMode::TurboShake256, lpn_job.root());

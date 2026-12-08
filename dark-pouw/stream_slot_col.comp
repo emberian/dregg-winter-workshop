@@ -61,8 +61,7 @@ void col_spec_q(uint col, uint bc, uint t, out uint64_t fhat[EPC]) {
             uint pos = idx == 0u ? 0u : N - idx;
             int v = (pos < bc) ? wval(col, b * bc + pos) : 0;
             int64_t sv = (idx == 0u) ? int64_t(v) : -int64_t(v);
-            uint64_t vq = sv >= 0l ? uint64_t(sv) : QS - uint64_t(-sv);
-            sh[rev(idx)] = mul_tw_q(vq, TWQ_POW + 2u * idx);
+            sh[rev(idx)] = mul_signed_u26_q(sv, tab[TWQ_PSI + idx]);
         }
         cyc_q(false, t);
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {

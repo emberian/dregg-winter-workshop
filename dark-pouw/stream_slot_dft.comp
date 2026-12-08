@@ -18,9 +18,51 @@ layout(push_constant) uniform Push {
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint r = gl_WorkGroupID.x;
+    uint row = r * N;
+#if LOGN == 11
+    uint oj = twq_w2_off(N >> 2u, false);
+    uint o81 = twq_w2_off(N >> 3u, false);
+    uint o83 = twq_w2_off(3u * (N >> 3u), false);
+    uint64_t wj = tab[oj], wjs = tab[oj + 1u];
+    uint64_t w81 = tab[o81], w81s = tab[o81 + 1u];
+    uint64_t w83 = tab[o83], w83s = tab[o83 + 1u];
+
+    uint64_t a0 = mul_tw_q(S[row + t],           TWQ_POW + 2u * t);
+    uint64_t a1 = mul_tw_q(S[row + t + 4u * WG], TWQ_POW + 2u * (t + 4u * WG));
+    uint64_t a2 = mul_tw_q(S[row + t + 2u * WG], TWQ_POW + 2u * (t + 2u * WG));
+    uint64_t a3 = mul_tw_q(S[row + t + 6u * WG], TWQ_POW + 2u * (t + 6u * WG));
+    uint64_t a4 = mul_tw_q(S[row + t + 1u * WG], TWQ_POW + 2u * (t + 1u * WG));
+    uint64_t a5 = mul_tw_q(S[row + t + 5u * WG], TWQ_POW + 2u * (t + 5u * WG));
+    uint64_t a6 = mul_tw_q(S[row + t + 3u * WG], TWQ_POW + 2u * (t + 3u * WG));
+    uint64_t a7 = mul_tw_q(S[row + t + 7u * WG], TWQ_POW + 2u * (t + 7u * WG));
+    radix8_s0_q_lazy(a0, a1, a2, a3, a4, a5, a6, a7, wj, wjs, w81, w81s, w83, w83s);
+
+    uint base0 = (bitfieldReverse(t) >> 24u) << 3u;
+    uint sb0 = base0 ^ ((base0 >> 7u) & 15u);
+    sh[sb0 ^ 0u] = a0; sh[sb0 ^ 1u] = a1;
+    sh[sb0 ^ 2u] = a2; sh[sb0 ^ 3u] = a3;
+    sh[sb0 ^ 4u] = a4; sh[sb0 ^ 5u] = a5;
+    sh[sb0 ^ 6u] = a6; sh[sb0 ^ 7u] = a7;
+    memoryBarrierShared(); barrier();
+    stage_radix8_q_body(3u, false, t, true, false);
+    memoryBarrierShared(); barrier();
+    stage_radix8_q_body(6u, false, t, true, false);
+    memoryBarrierShared(); barrier();
+    stage_radix4_q_lazy_swiz(9u, false, t, true, true);
+    memoryBarrierShared(); barrier();
+
+    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        uint p = t + WG * q;
+        bool minus = p >= (N >> 1);
+        uint k = minus ? (p - (N >> 1)) : p;
+        uint hk = uint(tab[TW_HK + k]);
+        uint j = (((2u * r + 1u) * hk) & (2u * N - 1u)) >> 1;
+        S[row + p] = sh[minus ? (N - 1u - j) : j];
+    }
+#else
     [[unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint i = t + WG * q;
-        sh[rev(i)] = mul_tw_q(S[r * N + i], TWQ_POW + 2u * i);
+        sh[rev(i)] = mul_tw_q(S[row + i], TWQ_POW + 2u * i);
     }
     cyc_q(false, t);
     [[unroll]] for (uint q = 0u; q < EPC; ++q) {
@@ -29,6 +71,7 @@ void main() {
         uint k = minus ? (p - (N >> 1)) : p;
         uint hk = uint(tab[TW_HK + k]);
         uint j = (((2u * r + 1u) * hk) & (2u * N - 1u)) >> 1;
-        S[r * N + p] = sh[minus ? (N - 1u - j) : j];
+        S[row + p] = sh[minus ? (N - 1u - j) : j];
     }
+#endif
 }

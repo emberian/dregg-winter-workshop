@@ -1,6 +1,7 @@
 // Vulkan host driver for the dpw_mine kernel (dpw_mine.comp, compiled to SPIR-V at build time).
 //
-// The kernel is the one in the dark-pouw reference crate (crates/dark-pouw/shaders/dpw_mine.comp). One workgroup of
+// The kernel source (dpw_mine.comp, next to this file) is the single copy; the Rust reference crate reads the same
+// file. One workgroup of
 // 256 invocations owns a 128 x 128 output tile (i, j) of one plane; bindings 0..7 are A', P, the PTQ1_0 blocks, the
 // int8 group scales, F_R, the header midstate (+ NH key, unused in full-ticket mode), C' and the per-tile bests.
 // Weights stay resident in device memory; per-plane operands go through a host-visible staging buffer and are copied
@@ -214,6 +215,10 @@ constexpr uint32_t PUSH_BYTES_16 = 16;
 constexpr uint32_t PUSH_BYTES_32 = 32;
 constexpr uint32_t F_Q = 4, F_WONLY = 16;
 constexpr int NH_KEY_WORDS = 64 + 4 * 3;
+// lpn_pouw.comp binding 5: 200-byte TurboSHAKE midstate followed by the Toeplitz-NH key (256 message words,
+// 4 rounds). The key is only read under F_NH, which this host never sets; the bound range still covers the block.
+constexpr int LPN_NH_KEY_WORDS = 256 + 4 * 3;
+constexpr size_t LPN_MID_BYTES = 200 + 4 * (size_t) LPN_NH_KEY_WORDS;
 constexpr uint64_t VK_P61 = (1ULL << 61) - (1ULL << 54) + 1ULL;
 constexpr uint64_t VK_M61 = (1ULL << 61) - 1ULL;
 
@@ -1143,9 +1148,9 @@ static bool dispatch_lpn_chunked(
             const int64_t nx = std::min(step_x, wg_nt - gx0);
             const uint32_t push[12] = {
                 (uint32_t) m, (uint32_t) k, (uint32_t) n, (uint32_t) n_out,
-                M31, 0u, flags, (uint32_t) kt,
+                flags, (uint32_t) kt,
                 (uint32_t) target, (uint32_t) (target >> 32),
-                (uint32_t) gx0, (uint32_t) gy0
+                (uint32_t) gx0, (uint32_t) gy0, 0u, 0u // col_tile_base, row_tile_base, pad
             };
             begin_cb(cb);
             vkCmdResetQueryPool(cb, qpool, 0, 2);
@@ -1198,9 +1203,9 @@ static bool record_lpn_chunks(gpu_ctx * c, VkPipeline pipe, VkDescriptorSet dset
             const int64_t nx = std::min(step_x, wg_nt - gx0);
             const uint32_t push[12] = {
                 (uint32_t) m, (uint32_t) k, (uint32_t) n, (uint32_t) n_out,
-                M31, 0u, flags, (uint32_t) kt,
+                flags, (uint32_t) kt,
                 (uint32_t) target, (uint32_t) (target >> 32),
-                (uint32_t) gx0, (uint32_t) gy0
+                (uint32_t) gx0, (uint32_t) gy0, 0u, 0u // col_tile_base, row_tile_base, pad
             };
             VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
             ai.commandPool = c->cpool;
@@ -1277,7 +1282,7 @@ bool gpu_lpn_mine(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t k, int64_t n,
     auto al = [&](size_t x) { return (x + align - 1) / align * align; };
     const size_t b_mk = (size_t) m * (size_t) k * sizeof(uint32_t);
     const size_t b_fr = (size_t) R * (size_t) n * sizeof(uint32_t);
-    const size_t b_mid = 200;
+    const size_t b_mid = LPN_MID_BYTES;
     const size_t b_c = (size_t) n_out * (size_t) n * sizeof(uint32_t);
     const size_t b_best = (size_t) (wg_mt * wg_nt) * 24;
 
@@ -1301,6 +1306,7 @@ bool gpu_lpn_mine(gpu_ctx * c, gpu_weight * gw, int64_t m, int64_t k, int64_t n,
     uint64_t ms[25];
     lpn_midstate(h, ms);
     memcpy(up + o_mid, ms, sizeof(ms));
+    memset(up + o_mid + sizeof(ms), 0, b_mid - sizeof(ms));
 
     const VkBuffer wq_b = gw->has_q ? gw->q.b : c->dummy.b;
     VkDescriptorBufferInfo dbi[N_BIND] = {
@@ -2183,7 +2189,7 @@ bool gpu_lpn_solve_and_denoise_begin(gpu_ctx * c, gpu_weight * gw, int64_t m, in
 
     const size_t b_mk   = (size_t) m * (size_t) k * sizeof(uint32_t);
     const size_t b_fr   = (size_t) R * (size_t) n * sizeof(uint32_t);
-    const size_t b_mid  = 200;
+    const size_t b_mid  = LPN_MID_BYTES;
     const size_t b_d_in = use_rank ? ((size_t) R * (size_t) k * sizeof(uint32_t)) : ((size_t) md * (size_t) k * sizeof(uint32_t));
     const size_t b_el   = use_rank ? ((size_t) rows * R * sizeof(uint32_t)) : 16;
 
@@ -2221,6 +2227,7 @@ bool gpu_lpn_solve_and_denoise_begin(gpu_ctx * c, gpu_weight * gw, int64_t m, in
     uint64_t ms[25];
     lpn_midstate(h, ms);
     memcpy(up + o_mid, ms, sizeof(ms));
+    memset(up + o_mid + sizeof(ms), 0, b_mid - sizeof(ms));
     if (use_rank) {
         memcpy(up + o_din, er, b_d_in);
         memcpy(up + o_el, el, b_el);
