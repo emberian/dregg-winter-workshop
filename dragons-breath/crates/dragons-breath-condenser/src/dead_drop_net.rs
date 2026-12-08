@@ -67,11 +67,11 @@ use dragons_breath_core::field::Xof;
 use dregg_onion::conveyor::{
     pack_reply_data_cell, pack_sealed_e2e_data_cell, unpack_reply_cell, unpack_sealed_e2e_cell,
     CellClass, ConveyorConfig, ConveyorError, ConveyorFaults, CoverPayloadFormat, CoverReturnPool,
-    LiveTcpConveyor, TcpConveyorClient,
+    EpochLockedPacer, LiveTcpConveyor, ManualTickClock, TcpConveyorClient,
 };
 use dregg_onion::hornet::{
     generate_worker_keypair, BackwardPacket, ClientCircuit, HornetError, RelayNode, SurbEnvelope,
-    WorkerKeypair, WorkerPublicKey, HOPS, SURB_ENVELOPE_LEN,
+    SurbState, WorkerKeypair, WorkerPublicKey, HOPS, SURB_ENVELOPE_LEN,
 };
 use dregg_onion::stamps::{
     BlindStamp, RelayStampVerifier, StampError, StampTier, MAX_BLIND_STAMP_WIRE_BYTES,
@@ -2156,30 +2156,24 @@ impl OnionDeadDropGateway {
     }
 }
 
-fn onion_roundtrip(
-    client: &mut TcpConveyorClient,
-    circuit: &ClientCircuit,
-    worker_pk: &WorkerPublicKey,
-    tick_id: u64,
-    class: CellClass,
-    stamp: &BlindStamp,
-    op: u8,
-    body: &[u8],
-) -> Result<Vec<u8>, DropError> {
-    let (surb, state) = circuit.build_surb_envelope(tick_id);
+fn onion_request_payload(stamp: &BlindStamp, op: u8, body: &[u8]) -> Vec<u8> {
     let stamp_bytes = stamp.to_bytes();
-    let mut msg = Vec::with_capacity(SURB_ENVELOPE_LEN + 4 + stamp_bytes.len() + 1 + body.len());
-    msg.extend_from_slice(&surb.to_bytes());
+    let mut msg = Vec::with_capacity(4 + stamp_bytes.len() + 1 + body.len());
     msg.extend_from_slice(&(stamp_bytes.len() as u32).to_le_bytes());
     msg.extend_from_slice(&stamp_bytes);
     msg.push(op);
     msg.extend_from_slice(body);
+    msg
+}
 
-    let cell = pack_sealed_e2e_data_cell(worker_pk, tick_id, circuit.cohort_id, class, &msg)?;
-    let pkt = circuit.build_forward(tick_id, &cell);
-    let bwd_replies = client.send_tick(tick_id, &[pkt])?;
-    for bwd in &bwd_replies {
-        if let Ok(raw_plain) = circuit.open_surb_reply(&state, bwd) {
+fn onion_open_reply(
+    circuit: &ClientCircuit,
+    state: &SurbState,
+    class: CellClass,
+    bwd_replies: &[BackwardPacket],
+) -> Result<Vec<u8>, DropError> {
+    for bwd in bwd_replies {
+        if let Ok(raw_plain) = circuit.open_surb_reply(state, bwd) {
             let plain = match unpack_reply_cell(class, &raw_plain) {
                 Ok(Some(p)) => p,
                 _ => return Err(DropError::Protocol("malformed fixed-size onion dead-drop reply")),
@@ -2196,6 +2190,77 @@ fn onion_roundtrip(
         }
     }
     Err(DropError::Protocol("no authenticated SURB reply received on tick"))
+}
+
+fn onion_roundtrip(
+    client: &mut TcpConveyorClient,
+    circuit: &ClientCircuit,
+    worker_pk: &WorkerPublicKey,
+    tick_id: u64,
+    class: CellClass,
+    stamp: &BlindStamp,
+    op: u8,
+    body: &[u8],
+) -> Result<Vec<u8>, DropError> {
+    let (surb, state) = circuit.build_surb_envelope(tick_id, class.payload_bytes());
+    let payload = onion_request_payload(stamp, op, body);
+    let mut msg = Vec::with_capacity(SURB_ENVELOPE_LEN + payload.len());
+    msg.extend_from_slice(&surb.to_bytes());
+    msg.extend_from_slice(&payload);
+    let cell = pack_sealed_e2e_data_cell(worker_pk, tick_id, circuit.cohort_id, class, &msg)?;
+    let pkt = circuit.build_forward(tick_id, &cell);
+    let bwd_replies = client.send_tick(tick_id, &[pkt])?;
+    onion_open_reply(circuit, &state, class, &bwd_replies)
+}
+
+/// One-cell-per-tick anonymous sealed-PQ client for [`OnionDeadDropGateway`]. The epoch scheduler
+/// calls [`Self::idle_tick`] whenever no request is ready; both methods use `send_paced_tick`.
+pub struct PacedOnionDeadDropClient {
+    client: TcpConveyorClient,
+    pacer: EpochLockedPacer,
+    class: CellClass,
+    clock: ManualTickClock,
+}
+
+impl PacedOnionDeadDropClient {
+    pub fn connect(gateway: &OnionDeadDropGateway, circuit: ClientCircuit) -> Result<Self, DropError> {
+        let client = gateway.conveyor.connect()?;
+        let clock = gateway.conveyor.tick_clock();
+        let pacer = EpochLockedPacer::new_sealed(circuit, gateway.class, gateway.worker_pk.clone());
+        Ok(Self { client, pacer, class: gateway.class, clock })
+    }
+
+    fn send(
+        &mut self,
+        msg: Option<&[u8]>,
+        with_surb: bool,
+    ) -> Result<(u64, Vec<BackwardPacket>, Option<SurbState>), DropError> {
+        let tick = self.pacer.next_tick();
+        self.clock.advance_to(tick);
+        let sent = self.client.send_paced_tick(&mut self.pacer, msg, with_surb)?;
+        Ok(sent)
+    }
+
+    pub fn idle_tick(&mut self) -> Result<u64, DropError> {
+        let (tick, _replies, _) = self.send(None, false)?;
+        Ok(tick)
+    }
+
+    fn roundtrip(&mut self, stamp: &BlindStamp, op: u8, body: &[u8]) -> Result<Vec<u8>, DropError> {
+        let payload = onion_request_payload(stamp, op, body);
+        let (_tick, replies, state) = self.send(Some(&payload), true)?;
+        let state = state.ok_or(DropError::Protocol("paced request omitted its SURB state"))?;
+        onion_open_reply(self.pacer.circuit(), &state, self.class, &replies)
+    }
+
+    pub fn post(&mut self, stamp: &BlindStamp, payload: &[u8]) -> Result<Receipt, DropError> {
+        let raw = self.roundtrip(stamp, ONION_OP_POST, payload)?;
+        Receipt::from_bytes(&raw).ok_or(DropError::Protocol("bad receipt from paced onion post"))
+    }
+
+    pub fn pacer_counts(&self) -> (u64, u64) {
+        self.pacer.counts()
+    }
 }
 
 /// Post a payload to a dead-drop replica anonymously through a 3-hop `DRGHOR03` PQ HORNET Conveyor
@@ -2263,7 +2328,7 @@ fn onion_roundtrip_pair(
 #[allow(clippy::too_many_arguments)]
 pub fn onion_pickup_dpf<S: FnMut(usize) -> [BlindStamp; 2]>(
     clients: [&mut TcpConveyorClient; 2],
-    circuits: [&ClientCircuit; 2],
+    circuits: [&[ClientCircuit]; 2],
     worker_pks: [&WorkerPublicKey; 2],
     start_ticks: [u64; 2],
     class: CellClass,
@@ -2274,6 +2339,12 @@ pub fn onion_pickup_dpf<S: FnMut(usize) -> [BlindStamp; 2]>(
     rng: &mut Xof,
 ) -> Result<Vec<u8>, DropError> {
     let [c0, c1] = clients;
+    let required_circuits = retry.max_attempts.saturating_add(retry.cover_tail_max);
+    if circuits.iter().any(|pool| pool.len() < required_circuits) {
+        return Err(DropError::Protocol(
+            "DPF retry requires one unused circuit per attempt and cover-tail slot",
+        ));
+    }
     let tail = if retry.cover_tail_max == 0 { 0 } else { 1 + rng.below(retry.cover_tail_max as u64) as usize };
     let mut state = (c0, c1, rng, stamps_for_attempt);
     let round = |state: &mut (&mut TcpConveyorClient, &mut TcpConveyorClient, &mut Xof, S), attempt: usize, slot: usize| {
@@ -2281,9 +2352,13 @@ pub fn onion_pickup_dpf<S: FnMut(usize) -> [BlindStamp; 2]>(
         let [s0, s1] = stamps(attempt);
         let bodies = board_dpf_bodies(receipt.epoch, n_slots, slot, rng)?;
         let ticks = start_ticks.map(|t| t + attempt as u64);
+        let (Some(circuit0), Some(circuit1)) = (circuits[0].get(attempt), circuits[1].get(attempt))
+        else {
+            return Err(DropError::Protocol("fresh DPF retry circuit pool exhausted"));
+        };
         onion_roundtrip_pair(
             [&mut **c0, &mut **c1],
-            circuits,
+            [circuit0, circuit1],
             worker_pks,
             ticks,
             class,
@@ -2315,7 +2390,7 @@ pub fn onion_pickup_dpf<S: FnMut(usize) -> [BlindStamp; 2]>(
 #[allow(clippy::too_many_arguments)]
 pub fn onion_pickup_rlwe(
     client: &mut TcpConveyorClient,
-    circuit: &ClientCircuit,
+    circuits: &[ClientCircuit],
     worker_pk: &WorkerPublicKey,
     start_tick: u64,
     class: CellClass,
@@ -2328,10 +2403,18 @@ pub fn onion_pickup_rlwe(
     if hint.epoch != receipt.epoch || receipt.slot >= hint.n_slots {
         return Err(DropError::Protocol("hint does not match receipt epoch or slot range"));
     }
+    if circuits.len() < retry.max_attempts {
+        return Err(DropError::Protocol(
+            "RLWE retry requires one unused circuit per attempt",
+        ));
+    }
     let params = hint.params;
     let n_cols = hint.n_cols();
     let rlwe_client = StreamReinsPirePirClient::new(hint.clone());
     retry.run(|attempt| {
+        let circuit = circuits
+            .get(attempt)
+            .ok_or(DropError::Protocol("fresh RLWE retry circuit pool exhausted"))?;
         let stamp = stamp_for_attempt(attempt);
         let (ksk, query, state) = rlwe_client.query(receipt.slot, rng)?;
         let ksk_bytes = ksk.to_bytes(&params);
@@ -2998,6 +3081,54 @@ mod tests {
     }
 
     #[test]
+    fn paced_dead_drop_client_sends_one_cover_or_data_cell_each_tick() {
+        let mint = PqStampMint::keygen_from_seed([0xACu8; 32]);
+        let stamp_epoch = 55u64;
+        let replica = Arc::new(Replica::new(Board::new(55, 4, 256).unwrap(), None));
+        let relays = [RelayNode::new(301), RelayNode::new(302), RelayNode::new(303)];
+        let class = CellClass::Large64KiB;
+        let circuit = ClientCircuit::setup(&relays, 1000, 1, 0, 100).unwrap();
+        let gateway = OnionDeadDropGateway::start(
+            relays,
+            1,
+            0,
+            100,
+            1000,
+            1,
+            class,
+            ConveyorFaults::default(),
+            replica,
+            RelayStampVerifier::new(
+                1000,
+                stamp_epoch,
+                TierMintKeys::single(
+                    StampTier::StatelessDeadDropPir,
+                    mint.public_key().clone(),
+                ),
+                64,
+                1024,
+            ),
+        )
+        .unwrap();
+        let stamp = mint
+            .issue_blind_stamp(&StampMsg::random(
+                stamp_epoch,
+                1000,
+                StampTier::StatelessDeadDropPir,
+            ))
+            .unwrap()
+            .to_compact();
+        let mut client = PacedOnionDeadDropClient::connect(&gateway, circuit).unwrap();
+        assert_eq!(client.idle_tick().unwrap(), 0);
+        let receipt = client.post(&stamp, b"paced-sealed-post").unwrap();
+        assert_eq!(receipt.epoch, 55);
+        assert_eq!(client.idle_tick().unwrap(), 2);
+        assert_eq!(client.pacer_counts(), (1, 2));
+        drop(client);
+        gateway.shutdown();
+    }
+
+    #[test]
     fn onion_routed_dead_drop_post_dpf_pickup_stamp_rejection_and_fixed_cadence_retry() {
         let mint = PqStampMint::keygen_from_seed([0xABu8; 32]);
         let pk = mint.public_key().clone();
@@ -3020,6 +3151,12 @@ mod tests {
 
         let circuit0 = ClientCircuit::setup(&relays0, 1000, 1, 0, 1000).unwrap();
         let circuit1 = ClientCircuit::setup(&relays1, 2000, 2, 0, 1000).unwrap();
+        let retry_circuits0: Vec<ClientCircuit> = (0..4)
+            .map(|_| ClientCircuit::setup(&relays0, 1000, 1, 0, 1000).unwrap())
+            .collect();
+        let retry_circuits1: Vec<ClientCircuit> = (0..4)
+            .map(|_| ClientCircuit::setup(&relays1, 2000, 2, 0, 1000).unwrap())
+            .collect();
 
         let gw0 = OnionDeadDropGateway::start(
             relays0,
@@ -3087,7 +3224,7 @@ mod tests {
         let retry = FixedCadenceRetryPolicy::new(Duration::from_millis(15), 2);
         let picked = onion_pickup_dpf(
             [&mut cli0, &mut cli1],
-            [&circuit0, &circuit1],
+            [retry_circuits0.as_slice(), retry_circuits1.as_slice()],
             [&gw0.worker_pk, &gw1.worker_pk],
             [10, 10],
             class,
@@ -3104,7 +3241,7 @@ mod tests {
         let hint_55 = StreamRlweHint::from_bytes(&rep0.rlwe_for_epoch(Some(55)).unwrap().hint_bytes).unwrap();
         let picked_rlwe = onion_pickup_rlwe(
             &mut cli0,
-            &circuit0,
+            &retry_circuits0,
             &gw0.worker_pk,
             20,
             class,
@@ -3206,7 +3343,7 @@ mod tests {
                               stamp: &BlindStamp,
                               op: u8,
                               body: &[u8]| {
-            let (surb, state) = circuit.build_surb_envelope(tick_id);
+            let (surb, state) = circuit.build_surb_envelope(tick_id, class.payload_bytes());
             let stamp_bytes = stamp.to_bytes();
             let mut msg =
                 Vec::with_capacity(SURB_ENVELOPE_LEN + 4 + stamp_bytes.len() + 1 + body.len());
@@ -3380,7 +3517,7 @@ mod tests {
     fn dead_drop_gateway_cannot_link_same_client_surbs_across_ticks() {
         use dregg_onion::hornet::{
             generate_worker_keypair, open_worker_payload_anonymous, seal_worker_payload_anonymous,
-            FS_PREAUTH_TAG_LEN, FS_WIRE_LEN, MLKEM_CT_LEN,
+            FS_PREAUTH_TAG_LEN, FS_WIRE_LEN, MLKEM_CT_LEN, SURB_E2E_TAG_LEN,
         };
 
         let relays = [RelayNode::new(501), RelayNode::new(502), RelayNode::new(503)];
@@ -3400,8 +3537,14 @@ mod tests {
 
         // Client builds two anonymous dead-drop envelopes (POST at tick 10, FETCH at tick 11) on
         // the EXACT same ClientCircuit.
-        let (surb_10, state_10) = circuit.build_surb_envelope(10);
-        let (surb_11, state_11) = circuit.build_surb_envelope(11);
+        let (surb_10, state_10) = circuit.build_surb_envelope(
+            10,
+            b"receipt-10".len() + SURB_E2E_TAG_LEN,
+        );
+        let (surb_11, state_11) = circuit.build_surb_envelope(
+            11,
+            b"answer-11".len() + SURB_E2E_TAG_LEN,
+        );
 
         let sa_bytes = stamp_a.to_bytes();
         let mut msg_10 = Vec::new();

@@ -193,15 +193,51 @@ impl TriadPolicy {
         }
     }
 
-    pub fn verify_offer(&self, offer: &EnclaveOffer) -> Result<QuoteEnvelope, TriadError> {
-        let vendor = offer.evidence.vendor();
-        let att = tee_verify_core::verify_evidence_with_policy(
-            &offer.evidence,
+    /// Production policy with a signed Intel PCS/PCCS collateral bundle and any AMD KDS CRLs
+    /// loaded from operator-supplied files. TDX uses the bundle's signed TCB info/QE identity and
+    /// root/PCK CRLs; SNP verification remains fail-closed until both ARK- and ASK-issued CRLs are
+    /// present for the product chain being verified.
+    pub fn production_with_collateral(
+        session_nonce: [u8; 32],
+        allowed_measurements: BTreeMap<Vendor, BTreeSet<[u8; 48]>>,
+        time: VerifyTime,
+        tdx_collateral_json: &str,
+        snp_crl_ders: &[Vec<u8>],
+    ) -> Result<Self, String> {
+        let mut anchors = TrustAnchors::production()
+            .with_tdx_collateral_json(tdx_collateral_json)?;
+        for crl in snp_crl_ders {
+            anchors = anchors.with_amd_crl(crl.clone());
+        }
+        Ok(Self {
+            anchors,
+            verify_policy: VerifyPolicy::default(),
+            time,
+            allowed_measurements,
+            session_nonce,
+        })
+    }
+
+    /// Verify hardware evidence under this policy without applying the triad's per-session
+    /// measurement and report-data gates. Client verifier tools use this to inspect collateral;
+    /// [`TriadPolicy::verify_offer`] additionally enforces both of those admission gates.
+    pub fn verify_attestation(
+        &self,
+        evidence: &Evidence,
+    ) -> Result<tee_verify_core::VerifiedAttestation, TriadError> {
+        let vendor = evidence.vendor();
+        tee_verify_core::verify_evidence_with_policy(
+            evidence,
             &self.anchors,
             self.time,
             &self.verify_policy,
         )
-        .map_err(|e| map_verify_error(vendor, e))?;
+        .map_err(|e| map_verify_error(vendor, e))
+    }
+
+    pub fn verify_offer(&self, offer: &EnclaveOffer) -> Result<QuoteEnvelope, TriadError> {
+        let vendor = offer.evidence.vendor();
+        let att = self.verify_attestation(&offer.evidence)?;
 
         if att.measurement == [0u8; 48] {
             return Err(TriadError::UnpinnedMeasurement(vendor));
@@ -304,6 +340,10 @@ fn map_verify_error(vendor: Vendor, err: VerifyError) -> TriadError {
         VerifyError::Signature(_) => TriadError::BadSignature(vendor),
         VerifyError::TcbBelowPolicy(_) => TriadError::TcbBelowPolicy(vendor),
         VerifyError::Revoked(_) => TriadError::Revoked(vendor),
+        VerifyError::MissingCrl { cert, .. } => TriadError::Policy {
+            vendor,
+            detail: format!("missing required CRL covering {cert}"),
+        },
         VerifyError::Policy(detail) | VerifyError::Freshness(detail) => {
             TriadError::Policy { vendor, detail }
         }
@@ -759,6 +799,76 @@ mod tests {
             .expect("real AWS Nitro document verifies against embedded AWS Nitro Root G1");
         assert_eq!(rep.user_data.as_deref(), Some(&[0xABu8; 32][..]));
         assert_eq!(rep.tcb, TcbStatus::NoPolicyOnPlatform);
+    }
+
+    #[test]
+    fn real_intel_dcap_collateral_loading_rejects_stale_and_mismatched_bundles() {
+        const NOW_OK: i64 = 1_751_328_000; // 2025-07-01, inside the valid bundle's windows
+        const NOW_OLD: i64 = 1_772_323_200; // 2026-03-01, inside the mismatched bundle's windows
+        let quote = include_bytes!(
+            "../../../../tee-verify/crates/tee-verify-core/tests/data/tdx_quote"
+        );
+        let collateral = include_str!(
+            "../../../../tee-verify/crates/tee-verify-core/tests/data/tdx_quote_collateral.json"
+        );
+        let mismatched_collateral = include_str!(
+            "../../../../tee-verify/crates/tee-verify-core/tests/data/tdx_quote_outdated_collateral.json"
+        );
+        let mr_td: [u8; 48] = quote[48 + 136..48 + 136 + 48].try_into().unwrap();
+        let allowed = BTreeMap::from([(Vendor::IntelTdx, BTreeSet::from([mr_td]))]);
+        let policy = TriadPolicy::production_with_collateral(
+            NONCE,
+            allowed.clone(),
+            VerifyTime::at(NOW_OK),
+            collateral,
+            &[],
+        )
+        .expect("signed Intel collateral JSON loads");
+        let att = policy
+            .verify_attestation(&Evidence::Tdx(quote.to_vec()))
+            .expect("real TDX hardware quote verifies with its signed collateral");
+        assert_eq!(att.measurement, mr_td);
+        assert_eq!(att.tcb, TcbStatus::MetPolicy);
+
+        // Attestation succeeds, but an old captured quote cannot bypass the triad's fresh
+        // session nonce/shard-key binding simply because its DCAP collateral is valid.
+        assert_eq!(
+            policy.verify_offer(&EnclaveOffer {
+                evidence: Evidence::Tdx(quote.to_vec()),
+                shard_pubkey: [0xA1; 32],
+            }),
+            Err(TriadError::ReportDataMismatch(Vendor::IntelTdx))
+        );
+
+        let mut stale = policy;
+        stale.time = VerifyTime::at(NOW_OK + 31 * 24 * 60 * 60);
+        assert!(
+            stale.verify_attestation(&Evidence::Tdx(quote.to_vec())).is_err(),
+            "TCB info / QE identity / CRLs past nextUpdate must be refused"
+        );
+
+        let mismatched = TriadPolicy::production_with_collateral(
+            NONCE,
+            allowed,
+            VerifyTime::at(NOW_OLD),
+            mismatched_collateral,
+            &[],
+        )
+        .expect("the other real signed bundle parses");
+        assert!(
+            mismatched
+                .verify_attestation(&Evidence::Tdx(quote.to_vec()))
+                .is_err(),
+            "collateral for a different platform/quote must not be substituted"
+        );
+        assert!(TriadPolicy::production_with_collateral(
+            NONCE,
+            BTreeMap::new(),
+            VerifyTime::at(NOW_OK),
+            "{}",
+            &[],
+        )
+        .is_err());
     }
 
     #[test]

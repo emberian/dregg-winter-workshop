@@ -69,6 +69,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -83,6 +84,11 @@ use rand::RngCore;
 use dregg_id::decaf448::{CompressedDecaf448, DECAF448_LEN};
 use dregg_id::mlkem768;
 use rand::rngs::OsRng;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::descriptor::{RelayDescriptorError, RelayRole, SignedRelayDescriptor};
@@ -1402,6 +1408,272 @@ fn meter_admits(meter: &SharedMeter, wire_bytes: usize) -> bool {
         .is_none_or(|m| wire_bytes == 0 || m.lock().unwrap_or_else(|e| e.into_inner()).admit(wire_bytes))
 }
 
+
+// ============================================================================
+// Evented tokio relay engine
+// ============================================================================
+
+fn blind_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "blind stream deadline elapsed")
+}
+
+async fn read_deadline<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    buf: &mut [u8],
+    deadline: Option<Duration>,
+) -> io::Result<usize> {
+    match deadline {
+        Some(limit) => match timeout(limit, stream.read(buf)).await {
+            Ok(result) => result,
+            Err(_) => Err(blind_timeout()),
+        },
+        None => stream.read(buf).await,
+    }
+}
+
+async fn read_exact_deadline<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    buf: &mut [u8],
+    deadline: Option<Duration>,
+) -> io::Result<()> {
+    match deadline {
+        Some(limit) => match timeout(limit, stream.read_exact(buf)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(blind_timeout()),
+        },
+        None => stream.read_exact(buf).await.map(|_| ()),
+    }
+}
+
+async fn write_all_deadline<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    buf: &[u8],
+    deadline: Option<Duration>,
+) -> io::Result<()> {
+    match deadline {
+        Some(limit) => match timeout(limit, stream.write_all(buf)).await {
+            Ok(result) => result,
+            Err(_) => Err(blind_timeout()),
+        },
+        None => stream.write_all(buf).await,
+    }
+}
+
+async fn shutdown_write_deadline<W: AsyncWrite + Unpin>(stream: &mut W, deadline: Option<Duration>) -> io::Result<()> {
+    match deadline {
+        Some(limit) => match timeout(limit, stream.shutdown()).await {
+            Ok(result) => result,
+            Err(_) => Err(blind_timeout()),
+        },
+        None => stream.shutdown().await,
+    }
+}
+
+/// Async equivalent of [`read_frame_bytes`]: one exact fixed-size inner frame, with the outer
+/// client-link AEAD removed first when `link` is present. `None` is a clean EOF exactly at a frame
+/// boundary; a truncated frame or a bad outer tag is an error and ends the stream.
+async fn read_frame_bytes_async<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    link: Option<&mut LinkKey>,
+    frame_len: usize,
+    deadline: Option<Duration>,
+) -> Result<Option<Vec<u8>>, BlindStreamError> {
+    let mut first = [0u8; 1];
+    if read_deadline(stream, &mut first, deadline).await? == 0 {
+        return Ok(None);
+    }
+    if let Some(link) = link {
+        let mut header = [0u8; BLIND_LINK_HEADER_LEN];
+        header[0] = first[0];
+        read_exact_deadline(stream, &mut header[1..], deadline).await?;
+        if read_u32(&header) as usize != frame_len {
+            return Err(BlindStreamError::FrameAuth);
+        }
+        let mut inner = vec![0u8; frame_len + BLIND_TAG_LEN];
+        read_exact_deadline(stream, &mut inner, deadline).await?;
+        link.open(&header, &mut inner)?;
+        Ok(Some(inner))
+    } else {
+        let mut inner = vec![0u8; frame_len];
+        inner[0] = first[0];
+        read_exact_deadline(stream, &mut inner[1..], deadline).await?;
+        Ok(Some(inner))
+    }
+}
+
+/// Drive two independent directions of one stream on the same task. A clean end in one direction
+/// half-closes only that direction; the first error drops the other future and with it both socket
+/// halves it owns, so tampering or an exhausted meter cuts the whole stream without spawning a
+/// thread or a task per direction.
+async fn drive_bidirectional<U, D>(up: U, down: D) -> Result<(), BlindStreamError>
+where
+    U: Future<Output = Result<(), BlindStreamError>>,
+    D: Future<Output = Result<(), BlindStreamError>>,
+{
+    tokio::pin!(up);
+    tokio::pin!(down);
+    let (mut up_done, mut down_done) = (false, false);
+    loop {
+        if up_done && down_done {
+            return Ok(());
+        }
+        let result = tokio::select! {
+            r = up.as_mut(), if !up_done => {
+                up_done = true;
+                r
+            }
+            r = down.as_mut(), if !down_done => {
+                down_done = true;
+                r
+            }
+        };
+        result?;
+    }
+}
+
+async fn connect_timeout_async(addr: &str, handshake_timeout: Duration) -> io::Result<TokioTcpStream> {
+    let stream = match timeout(handshake_timeout, TokioTcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err(blind_timeout()),
+    };
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+async fn write_stream_frame_async<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    key: &mut FrameKey,
+    flags: u8,
+    payload: &[u8],
+    pad_to: usize,
+    deadline: Option<Duration>,
+) -> Result<(), BlindStreamError> {
+    let mut frame = Vec::new();
+    key.seal(flags, payload, pad_to, &mut frame)?;
+    write_all_deadline(stream, &frame, deadline).await?;
+    Ok(())
+}
+
+/// Client-to-egress direction of an async ingress relay: unlink the outer client-link AEAD, meter
+/// the fixed-size inner frame, and forward it byte-for-byte without ever holding a stream key.
+async fn ingress_client_to_egress_async(
+    mut client_rd: OwnedReadHalf,
+    mut egress_wr: OwnedWriteHalf,
+    meter: SharedMeter,
+    frame_len: usize,
+    mut read_link: LinkKey,
+    idle_timeout: Option<Duration>,
+) -> Result<(), BlindStreamError> {
+    loop {
+        let Some(frame) =
+            read_frame_bytes_async(&mut client_rd, Some(&mut read_link), frame_len, idle_timeout).await?
+        else {
+            shutdown_write_deadline(&mut egress_wr, idle_timeout).await?;
+            return Ok(());
+        };
+        if !meter_admits(&meter, frame.len()) {
+            return Err(BlindStreamError::IngressRefused(BLIND_STATUS_UNPAID));
+        }
+        write_all_deadline(&mut egress_wr, &frame, idle_timeout).await?;
+    }
+}
+
+/// Egress-to-client direction of an async ingress relay: every authenticated fixed-size inner frame
+/// is wrapped in a fresh outer link AEAD frame before it can appear on the client link.
+async fn ingress_egress_to_client_async(
+    mut egress_rd: OwnedReadHalf,
+    mut client_wr: OwnedWriteHalf,
+    meter: SharedMeter,
+    frame_len: usize,
+    mut write_link: LinkKey,
+    idle_timeout: Option<Duration>,
+) -> Result<(), BlindStreamError> {
+    let mut outer = Vec::new();
+    loop {
+        let Some(frame) = read_frame_bytes_async(&mut egress_rd, None, frame_len, idle_timeout).await? else {
+            shutdown_write_deadline(&mut client_wr, idle_timeout).await?;
+            return Ok(());
+        };
+        if !meter_admits(&meter, frame.len()) {
+            return Err(BlindStreamError::IngressRefused(BLIND_STATUS_UNPAID));
+        }
+        outer.clear();
+        write_link.seal(&frame, &mut outer)?;
+        write_all_deadline(&mut client_wr, &outer, idle_timeout).await?;
+    }
+}
+
+/// Client-to-worker direction of an async egress relay. The post-MAC sequence check is exactly the
+/// synchronous `FrameKey::open`: drops, replays, reordering and bit flips are one indistinguishable
+/// `FrameAuth` failure. EOF without an authenticated `FIN` is a cut stream, never a clean end.
+async fn egress_client_to_worker_async(
+    mut ingress_rd: OwnedReadHalf,
+    mut worker_wr: OwnedWriteHalf,
+    mut key: FrameKey,
+    meter: SharedMeter,
+    frame_len: usize,
+    idle_timeout: Option<Duration>,
+) -> Result<(), BlindStreamError> {
+    loop {
+        let Some(mut frame) = read_frame_bytes_async(&mut ingress_rd, None, frame_len, idle_timeout).await? else {
+            return Err(BlindStreamError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "stream ended between frames",
+            )));
+        };
+        let mut header = [0u8; BLIND_FRAME_HEADER_LEN];
+        header.copy_from_slice(&frame[..BLIND_FRAME_HEADER_LEN]);
+        let mut body = frame.split_off(BLIND_FRAME_HEADER_LEN);
+        let flags = key.open(&header, &mut body)?;
+        if !meter_admits(&meter, frame_len) {
+            return Err(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID));
+        }
+        if flags & FLAG_OPEN != 0 {
+            return Err(BlindStreamError::UnexpectedFrame(flags));
+        }
+        if flags & FLAG_FIN != 0 {
+            shutdown_write_deadline(&mut worker_wr, idle_timeout).await?;
+            return Ok(());
+        }
+        if flags & FLAG_COVER == 0 {
+            write_all_deadline(&mut worker_wr, &body, idle_timeout).await?;
+        }
+    }
+}
+
+/// Worker-to-client direction of an async egress relay. Cover-free worker bytes are chopped into
+/// the stream's mandatory fixed-size padded frames; the final authenticated `FIN` is generated by
+/// the egress when the worker half-closes.
+async fn egress_worker_to_client_async(
+    mut worker_rd: OwnedReadHalf,
+    mut ingress_wr: OwnedWriteHalf,
+    mut key: FrameKey,
+    meter: SharedMeter,
+    frame_len: usize,
+    pad_to: usize,
+    idle_timeout: Option<Duration>,
+) -> Result<(), BlindStreamError> {
+    let mut buf = vec![0u8; BLIND_DATA_CHUNK];
+    loop {
+        let n = read_deadline(&mut worker_rd, &mut buf, idle_timeout).await?;
+        if n == 0 {
+            write_stream_frame_async(&mut ingress_wr, &mut key, FLAG_FIN, &[], pad_to, idle_timeout).await?;
+            shutdown_write_deadline(&mut ingress_wr, idle_timeout).await?;
+            return Ok(());
+        }
+        let chunk_len = pad_to - 4;
+        let frames = n.div_ceil(chunk_len);
+        if !meter_admits(&meter, frames * frame_len) {
+            return Err(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID));
+        }
+        for chunk in buf[..n].chunks(chunk_len) {
+            write_stream_frame_async(&mut ingress_wr, &mut key, 0, chunk, pad_to, idle_timeout).await?;
+        }
+    }
+}
+
 /// Forward whole fixed-size inner frames, removing and/or adding the outer client-link AEAD. No
 /// byte from an authenticated inner frame is exposed on the client link without an outer
 /// re-encryption.
@@ -1626,6 +1898,149 @@ impl BlindIngressRelay {
         self.serve_in(client, &mut unbounded_slot())
     }
 
+
+    /// Serve one already accepted tokio client connection. This direct form mirrors [`Self::serve`]
+    /// and is unbounded; use [`Self::serve_async`] for the semaphore-bounded accept loop.
+    pub async fn serve_connection_async(&self, client: TokioTcpStream) -> Result<(), BlindStreamError> {
+        let pending = Arc::new(Semaphore::new(1));
+        let active = Arc::new(Semaphore::new(1));
+        let permit = pending.try_acquire_owned().expect("a single pending permit");
+        self.serve_conn_async(client, permit, active).await
+    }
+
+    /// Accept clients on `listener` as tokio tasks until the listener errors or this future is
+    /// cancelled. Pending handshakes and authenticated streams have separate [`tokio::Semaphore`]
+    /// budgets, exactly like the threaded relay: unauthenticated peers cannot occupy paid stream
+    /// slots. Every connection and both of its directions are evented futures; this spawns no OS
+    /// thread per accepted connection or per stream direction.
+    pub async fn serve_async(self, listener: TokioTcpListener) -> io::Result<()> {
+        let pending = Arc::new(Semaphore::new(self.policy.max_pending_handshakes));
+        let active = Arc::new(Semaphore::new(self.policy.max_connections));
+        let relay = Arc::new(self);
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let Ok(permit) = Arc::clone(&pending).try_acquire_owned() else {
+                continue;
+            };
+            let relay = Arc::clone(&relay);
+            let active = Arc::clone(&active);
+            tokio::spawn(async move {
+                let _ = relay.serve_conn_async(stream, permit, active).await;
+            });
+        }
+    }
+
+    /// Dial the egress relay asynchronously, answer its pinned-ingress hybrid challenge, and pass
+    /// the opaque inner hello on. The caller wraps the whole handshake in `handshake_timeout`.
+    async fn open_egress_async(&self, view: &IngressView) -> Result<TokioTcpStream, u8> {
+        let deadline = Some(self.policy.handshake_timeout);
+        let mut egress = connect_timeout_async(&view.egress_addr, self.policy.handshake_timeout)
+            .await
+            .map_err(|_| BLIND_STATUS_UNREACHABLE)?;
+        let mut request = [0u8; BLIND_EGRESS_AUTH_REQUEST_LEN];
+        request[..8].copy_from_slice(&BLIND_EGRESS_MAGIC);
+        request[8..].copy_from_slice(&self.id);
+        write_all_deadline(&mut egress, &request, deadline).await.map_err(|_| BLIND_STATUS_UNREACHABLE)?;
+        let mut challenge = [0u8; BLIND_EGRESS_CHALLENGE_LEN];
+        read_exact_deadline(&mut egress, &mut challenge, deadline)
+            .await
+            .map_err(|_| BLIND_STATUS_UNREACHABLE)?;
+        let secret =
+            decapsulate(&self.keypair, &challenge, ROLE_INGRESS_AUTH).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
+        let mac = ingress_auth_mac(&secret, &self.id, &challenge, &view.inner_hello);
+        let mut answer = Vec::with_capacity(BLIND_EGRESS_AUTH_MAC_LEN + BLIND_INNER_HELLO_LEN);
+        answer.extend_from_slice(&mac);
+        answer.extend_from_slice(&view.inner_hello);
+        write_all_deadline(&mut egress, &answer, deadline).await.map_err(|_| BLIND_STATUS_UNREACHABLE)?;
+        Ok(egress)
+    }
+
+    async fn serve_conn_async(
+        &self,
+        mut client: TokioTcpStream,
+        pending: OwnedSemaphorePermit,
+        active: Arc<Semaphore>,
+    ) -> Result<(), BlindStreamError> {
+        let handshake = timeout(self.policy.handshake_timeout, async {
+            let mut hello = vec![0u8; BLIND_CLIENT_HELLO_LEN];
+            read_exact_deadline(&mut client, &mut hello, None).await?;
+            let view = open_client_hello(&self.keypair, &hello)?;
+            // A replayed or stale hello is dropped without an answer, before anything behind it moves.
+            self.replay.lock().unwrap_or_else(|e| e.into_inner()).admit(
+                &view.nonce,
+                view.client_unix_s,
+                now_unix_s(),
+                freshness_window(self.policy.handshake_timeout),
+            )?;
+
+            let next = async {
+                let active_permit = match active.try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => return Err(BLIND_STATUS_BUSY),
+                };
+                // The active permit is held before the pending permit is released, mirroring
+                // `SlotGuard::promote`: a full active budget never becomes a pending-slot leak.
+                drop(pending);
+                let meter: SharedMeter = match &self.meter {
+                    None => None,
+                    Some(factory) => {
+                        Some(Arc::new(Mutex::new(factory(&view.pay_session).ok_or(BLIND_STATUS_UNPAID)?)))
+                    }
+                };
+                if !self.policy.allows(&view.egress_addr) {
+                    return Err(BLIND_STATUS_REFUSED);
+                }
+                let egress = self.open_egress_async(&view).await?;
+                Ok::<(TokioTcpStream, SharedMeter, OwnedSemaphorePermit), u8>((egress, meter, active_permit))
+            }
+            .await;
+            let status = match &next {
+                Ok(_) => BLIND_STATUS_OK,
+                Err(status) => *status,
+            };
+            let mut reply = [0u8; BLIND_INGRESS_REPLY_LEN];
+            reply[0] = status;
+            reply[1..].copy_from_slice(&ingress_confirm(&view.secret, status, &hello));
+            write_all_deadline(&mut client, &reply, None).await?;
+            match next {
+                Ok((egress, meter, active_permit)) => Ok::<
+                    (IngressView, TokioTcpStream, SharedMeter, OwnedSemaphorePermit),
+                    BlindStreamError,
+                >((view, egress, meter, active_permit)),
+                Err(status) => Err(BlindStreamError::IngressRefused(status)),
+            }
+        })
+        .await;
+        let (view, egress, meter, _active_permit) = match handshake {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(blind_timeout().into()),
+        };
+
+        let frame_len = frame_wire_len(view.pad_to);
+        let (client_rd, client_wr) = client.into_split();
+        let (egress_rd, egress_wr) = egress.into_split();
+        let up_link = LinkKey::new(subkey(&view.secret, LABEL_LINK_TO_INGRESS), view.rekey_frames);
+        let down_link = LinkKey::new(subkey(&view.secret, LABEL_LINK_TO_CLIENT), view.rekey_frames);
+        let up = ingress_client_to_egress_async(
+            client_rd,
+            egress_wr,
+            meter.clone(),
+            frame_len,
+            up_link,
+            self.policy.idle_timeout,
+        );
+        let down = ingress_egress_to_client_async(
+            egress_rd,
+            client_wr,
+            meter,
+            frame_len,
+            down_link,
+            self.policy.idle_timeout,
+        );
+        drive_bidirectional(up, down).await
+    }
+
     /// Dial the egress relay, answer its challenge for this relay's pinned key, and pass the
     /// inner hello on.
     fn open_egress(&self, view: &IngressView) -> Result<TcpStream, u8> {
@@ -1760,6 +2175,147 @@ impl BlindEgressRelay {
     /// Serve one accepted ingress connection to the end of its stream.
     pub fn serve(&self, ingress: TcpStream) -> Result<(), BlindStreamError> {
         self.serve_in(ingress, &mut unbounded_slot())
+    }
+
+
+    /// Serve one already accepted tokio ingress connection. This direct form mirrors
+    /// [`Self::serve`] and is unbounded; use [`Self::serve_async`] for the semaphore-bounded accept
+    /// loop.
+    pub async fn serve_connection_async(&self, ingress: TokioTcpStream) -> Result<(), BlindStreamError> {
+        let pending = Arc::new(Semaphore::new(1));
+        let active = Arc::new(Semaphore::new(1));
+        let permit = pending.try_acquire_owned().expect("a single pending permit");
+        self.serve_conn_async(ingress, permit, active).await
+    }
+
+    /// Accept pinned ingress relays on `listener` as tokio tasks until the listener errors or this
+    /// future is cancelled. The pending/active semaphore split is the same fail-closed budget as
+    /// the threaded relay, but no OS thread is spawned per connection or per stream direction.
+    pub async fn serve_async(self, listener: TokioTcpListener) -> io::Result<()> {
+        let pending = Arc::new(Semaphore::new(self.policy.max_pending_handshakes));
+        let active = Arc::new(Semaphore::new(self.policy.max_connections));
+        let relay = Arc::new(self);
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let Ok(permit) = Arc::clone(&pending).try_acquire_owned() else {
+                continue;
+            };
+            let relay = Arc::clone(&relay);
+            let active = Arc::clone(&active);
+            tokio::spawn(async move {
+                let _ = relay.serve_conn_async(stream, permit, active).await;
+            });
+        }
+    }
+
+    /// Challenge the connecting peer for a pinned ingress key and return the inner hello it passes.
+    /// The caller wraps the complete exchange in `handshake_timeout`.
+    async fn authenticate_ingress_async(
+        &self,
+        ingress: &mut TokioTcpStream,
+    ) -> Result<([u8; 32], Vec<u8>), BlindStreamError> {
+        let mut request = [0u8; BLIND_EGRESS_AUTH_REQUEST_LEN];
+        read_exact_deadline(ingress, &mut request, None).await?;
+        if request[..8] != BLIND_EGRESS_MAGIC {
+            return Err(BlindStreamError::HandshakeAuth);
+        }
+        let mut ingress_id = [0u8; 32];
+        ingress_id.copy_from_slice(&request[8..]);
+        let ingress_pk = self.pinned_ingress.get(&ingress_id).ok_or(BlindStreamError::IngressUnpinned)?;
+        let (challenge, secret) = encapsulate(ingress_pk, ROLE_INGRESS_AUTH)?;
+        write_all_deadline(ingress, &challenge, None).await?;
+        let mut answer = vec![0u8; BLIND_EGRESS_AUTH_MAC_LEN + BLIND_INNER_HELLO_LEN];
+        read_exact_deadline(ingress, &mut answer, None).await?;
+        let inner_hello = answer.split_off(BLIND_EGRESS_AUTH_MAC_LEN);
+        let mut got = [0u8; 32];
+        got.copy_from_slice(&answer);
+        let want = ingress_auth_mac(&secret, &ingress_id, &challenge, &inner_hello);
+        // `blake3::Hash` compares in constant time.
+        if blake3::Hash::from(want) != blake3::Hash::from(got) {
+            return Err(BlindStreamError::IngressUnpinned);
+        }
+        Ok((ingress_id, inner_hello))
+    }
+
+    async fn serve_conn_async(
+        &self,
+        mut ingress: TokioTcpStream,
+        pending: OwnedSemaphorePermit,
+        active: Arc<Semaphore>,
+    ) -> Result<(), BlindStreamError> {
+        let handshake = timeout(self.policy.handshake_timeout, async {
+            let (ingress_id, inner_hello) = self.authenticate_ingress_async(&mut ingress).await?;
+            let active_permit = match active.try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => return Err(BlindStreamError::EgressRefused(BLIND_STATUS_BUSY)),
+            };
+            drop(pending);
+            let meter: SharedMeter = match &self.meter {
+                None => None,
+                Some(factory) => Some(Arc::new(Mutex::new(
+                    factory(&ingress_id).ok_or(BlindStreamError::EgressRefused(BLIND_STATUS_UNPAID))?,
+                ))),
+            };
+            let view = open_inner_hello(&self.keypair, &inner_hello)?;
+            self.replay.lock().unwrap_or_else(|e| e.into_inner()).admit(
+                &view.nonce,
+                view.client_unix_s,
+                now_unix_s(),
+                freshness_window(self.policy.handshake_timeout),
+            )?;
+
+            let mut down_key = FrameKey::new(subkey(&view.secret, LABEL_TO_CLIENT), view.rekey_frames);
+            let worker = if self.policy.allows(&view.worker_addr) {
+                connect_timeout_async(&view.worker_addr, self.policy.handshake_timeout)
+                    .await
+                    .map_err(|_| BLIND_STATUS_UNREACHABLE)
+            } else {
+                Err(BLIND_STATUS_REFUSED)
+            };
+            let worker = match worker {
+                Ok(worker) => worker,
+                Err(status) => {
+                    write_stream_frame_async(&mut ingress, &mut down_key, FLAG_OPEN, &[status], view.pad_to as usize, None)
+                        .await?;
+                    write_stream_frame_async(&mut ingress, &mut down_key, FLAG_FIN, &[], view.pad_to as usize, None).await?;
+                    return Err(BlindStreamError::EgressRefused(status));
+                }
+            };
+            write_stream_frame_async(&mut ingress, &mut down_key, FLAG_OPEN, &[BLIND_STATUS_OK], view.pad_to as usize, None)
+                .await?;
+            Ok::<(EgressView, TokioTcpStream, SharedMeter, OwnedSemaphorePermit, FrameKey), BlindStreamError>(
+                (view, worker, meter, active_permit, down_key),
+            )
+        })
+        .await;
+        let (view, worker, meter, _active_permit, down_key) = match handshake {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(blind_timeout().into()),
+        };
+
+        let frame_len = frame_wire_len(view.pad_to);
+        let up_key = FrameKey::new(subkey(&view.secret, LABEL_TO_WORKER), view.rekey_frames);
+        let (ingress_rd, ingress_wr) = ingress.into_split();
+        let (worker_rd, worker_wr) = worker.into_split();
+        let up = egress_client_to_worker_async(
+            ingress_rd,
+            worker_wr,
+            up_key,
+            meter.clone(),
+            frame_len,
+            self.policy.idle_timeout,
+        );
+        let down = egress_worker_to_client_async(
+            worker_rd,
+            ingress_wr,
+            down_key,
+            meter,
+            frame_len,
+            view.pad_to as usize,
+            self.policy.idle_timeout,
+        );
+        drive_bidirectional(up, down).await
     }
 
     /// Challenge the connecting peer for a pinned ingress key and return the inner hello it passes.
@@ -1949,6 +2505,128 @@ mod tests {
 
     fn pattern(len: usize, salt: u8) -> Vec<u8> {
         (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(salt)).collect()
+    }
+
+
+    /// Minimal evented `DRGBLND1` client used to prove that the relay path itself never needs a
+    /// blocking client thread. It speaks exactly the production wire format through the same
+    /// `FrameKey`/`LinkKey` implementations.
+    struct AsyncTestClient {
+        rd: OwnedReadHalf,
+        wr: OwnedWriteHalf,
+        send_key: FrameKey,
+        recv_key: FrameKey,
+        send_link: LinkKey,
+        recv_link: LinkKey,
+        pad_to: usize,
+        frame_len: usize,
+        finished: bool,
+    }
+
+    impl AsyncTestClient {
+        async fn connect(route: &BlindRoute<'_>, cfg: &BlindStreamConfig) -> Result<Self, BlindStreamError> {
+            let hello = build_client_hello(route, cfg)?;
+            let mut stream = connect_timeout_async(route.ingress_addr, cfg.handshake_timeout).await?;
+            write_all_deadline(&mut stream, &hello.wire, Some(cfg.handshake_timeout)).await?;
+            let mut reply = [0u8; BLIND_INGRESS_REPLY_LEN];
+            read_exact_deadline(&mut stream, &mut reply, Some(cfg.handshake_timeout)).await?;
+            let want = ingress_confirm(&hello.ingress_secret, reply[0], &hello.wire);
+            let mut got = [0u8; 32];
+            got.copy_from_slice(&reply[1..]);
+            if blake3::Hash::from(want) != blake3::Hash::from(got) {
+                return Err(BlindStreamError::IngressAuth);
+            }
+            if reply[0] != BLIND_STATUS_OK {
+                return Err(BlindStreamError::IngressRefused(reply[0]));
+            }
+            let (rd, wr) = stream.into_split();
+            let frame_len = frame_wire_len(cfg.pad_to);
+            let mut client = Self {
+                rd,
+                wr,
+                send_key: FrameKey::new(subkey(&hello.egress_secret, LABEL_TO_WORKER), cfg.rekey_frames),
+                recv_key: FrameKey::new(subkey(&hello.egress_secret, LABEL_TO_CLIENT), cfg.rekey_frames),
+                send_link: LinkKey::new(subkey(&hello.ingress_secret, LABEL_LINK_TO_INGRESS), cfg.rekey_frames),
+                recv_link: LinkKey::new(subkey(&hello.ingress_secret, LABEL_LINK_TO_CLIENT), cfg.rekey_frames),
+                pad_to: cfg.pad_to as usize,
+                frame_len,
+                finished: false,
+            };
+            let (flags, status) = client.recv_frame().await?;
+            if flags & FLAG_OPEN == 0 || status.len() != 1 {
+                return Err(BlindStreamError::UnexpectedFrame(flags));
+            }
+            if status[0] != BLIND_STATUS_OK {
+                return Err(BlindStreamError::EgressRefused(status[0]));
+            }
+            Ok(client)
+        }
+
+        async fn send_frame(&mut self, flags: u8, payload: &[u8]) -> Result<(), BlindStreamError> {
+            if self.finished {
+                return Err(BlindStreamError::UnexpectedFrame(flags));
+            }
+            let mut inner = Vec::new();
+            self.send_key.seal(flags, payload, self.pad_to, &mut inner)?;
+            let mut outer = Vec::new();
+            self.send_link.seal(&inner, &mut outer)?;
+            write_all_deadline(&mut self.wr, &outer, Some(Duration::from_secs(10))).await?;
+            Ok(())
+        }
+
+        async fn send(&mut self, data: &[u8]) -> Result<(), BlindStreamError> {
+            for chunk in data.chunks(self.pad_to - 4) {
+                self.send_frame(0, chunk).await?;
+            }
+            Ok(())
+        }
+
+        async fn send_cover(&mut self) -> Result<(), BlindStreamError> {
+            self.send_frame(FLAG_COVER, &[]).await
+        }
+
+        async fn finish(&mut self) -> Result<(), BlindStreamError> {
+            if self.finished {
+                return Ok(());
+            }
+            self.send_frame(FLAG_FIN, &[]).await?;
+            self.finished = true;
+            shutdown_write_deadline(&mut self.wr, Some(Duration::from_secs(10))).await?;
+            Ok(())
+        }
+
+        async fn recv_frame(&mut self) -> Result<(u8, Vec<u8>), BlindStreamError> {
+            let mut frame = read_frame_bytes_async(
+                &mut self.rd,
+                Some(&mut self.recv_link),
+                self.frame_len,
+                Some(Duration::from_secs(10)),
+            )
+            .await?
+            .ok_or_else(|| {
+                BlindStreamError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended between frames"))
+            })?;
+            let mut header = [0u8; BLIND_FRAME_HEADER_LEN];
+            header.copy_from_slice(&frame[..BLIND_FRAME_HEADER_LEN]);
+            let mut body = frame.split_off(BLIND_FRAME_HEADER_LEN);
+            let flags = self.recv_key.open(&header, &mut body)?;
+            Ok((flags, body))
+        }
+
+        async fn recv(&mut self) -> Result<Option<Vec<u8>>, BlindStreamError> {
+            loop {
+                let (flags, data) = self.recv_frame().await?;
+                if flags & FLAG_OPEN != 0 {
+                    return Err(BlindStreamError::UnexpectedFrame(flags));
+                }
+                if flags & FLAG_FIN != 0 {
+                    return Ok(None);
+                }
+                if flags & FLAG_COVER == 0 {
+                    return Ok(Some(data));
+                }
+            }
+        }
     }
 
     #[test]
@@ -2472,6 +3150,92 @@ mod tests {
         ));
         assert_eq!(worker_conns.load(Ordering::Acquire), 0);
         assert_eq!(egress.active_connections(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_blind_relays_pump_32_concurrent_streams_on_one_runtime() {
+        const STREAMS: usize = 32;
+        let worker_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_addr = worker_listener.local_addr().unwrap();
+        let worker = tokio::spawn(async move {
+            let mut echo_tasks = Vec::new();
+            for _ in 0..STREAMS {
+                let (mut conn, _) = worker_listener.accept().await.unwrap();
+                echo_tasks.push(tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    loop {
+                        let n = match conn.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        if conn.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            let count = echo_tasks.len();
+            for task in echo_tasks {
+                task.await.unwrap();
+            }
+            count
+        });
+
+        let ingress_keypair = generate_worker_keypair();
+        let ingress_pk = ingress_keypair.public.clone();
+        let egress_relay = BlindEgressRelay::new(generate_worker_keypair(), BlindRelayPolicy::only([worker_addr.to_string()]))
+            .with_ingress(ingress_pk.clone());
+        let egress_pk = egress_relay.public_key().clone();
+        let egress_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let egress_addr = egress_listener.local_addr().unwrap();
+        let egress_task = tokio::spawn(egress_relay.serve_async(egress_listener));
+
+        let ingress_relay = BlindIngressRelay::new(ingress_keypair, BlindRelayPolicy::only([egress_addr.to_string()]));
+        let ingress_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ingress_addr = ingress_listener.local_addr().unwrap();
+        let ingress_task = tokio::spawn(ingress_relay.serve_async(ingress_listener));
+
+        let mut clients = Vec::new();
+        for i in 0..STREAMS {
+            let (ingress_addr, egress_addr, worker_addr) =
+                (ingress_addr.to_string(), egress_addr.to_string(), worker_addr.to_string());
+            let (ingress_pk, egress_pk) = (ingress_pk.clone(), egress_pk.clone());
+            clients.push(tokio::spawn(async move {
+                let route = BlindRoute {
+                    ingress_addr: &ingress_addr,
+                    ingress_pk: &ingress_pk,
+                    egress_addr: &egress_addr,
+                    egress_pk: &egress_pk,
+                    worker_addr: &worker_addr,
+                };
+                let cfg = BlindStreamConfig {
+                    rekey_frames: 3,
+                    pad_to: 1024,
+                    handshake_timeout: Duration::from_secs(10),
+                    pay_session: [0u8; 32],
+                };
+                let mut client = AsyncTestClient::connect(&route, &cfg).await.unwrap();
+                let payload = pattern(4096 + 17 * i, (i as u8).wrapping_add(1));
+                client.send(&payload).await.unwrap();
+                client.send_cover().await.unwrap();
+                client.send(b"tail").await.unwrap();
+                client.finish().await.unwrap();
+                let mut echoed = Vec::new();
+                while let Some(chunk) = client.recv().await.unwrap() {
+                    echoed.extend_from_slice(&chunk);
+                }
+                let mut want = payload;
+                want.extend_from_slice(b"tail");
+                assert_eq!(echoed, want, "stream {i} corrupted");
+                i
+            }));
+        }
+        for client in clients {
+            assert!(client.await.unwrap() < STREAMS);
+        }
+        assert_eq!(worker.await.unwrap(), STREAMS, "every stream reached the worker exactly once");
+        ingress_task.abort();
+        egress_task.abort();
     }
 
     #[test]

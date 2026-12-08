@@ -9,7 +9,11 @@
 //! With `--hello-client-pk` the shard answers only `HELLO`s signed by one of those Ed448 keys; every
 //! `HELLO` is rate-limited before a TEE quote is produced.
 //!
-//! Default production builds refuse synthetic PKI flags and require hardware enclave attestation.
+//! Default production builds refuse synthetic PKI flags. They can verify a captured Intel TDX
+//! quote against operator-supplied signed collateral:
+//! `dragon_condenser_shard --verify-tdx-quote QUOTE --tdx-collateral-json COLLATERAL.json`
+//! or `--verify-snp-report REPORT --snp-vcek VCEK --snp-ask ASK --snp-ark ARK
+//! --snp-crl-der ARK.crl --snp-crl-der ASK.crl`.
 
 use std::process::ExitCode;
 
@@ -116,7 +120,103 @@ fn run() -> Result<(), String> {
 
 #[cfg(not(feature = "insecure-synthetic-pki"))]
 fn run() -> Result<(), String> {
-    Err("dragon_condenser_shard requires hardware enclave attestation in default production builds (rebuild with --features insecure-synthetic-pki for local synthetic PKI testing)".into())
+    use dragons_breath_condenser::tee_triad::{Evidence, TriadPolicy, VerifyTime};
+
+    fn read(path: &str) -> Result<Vec<u8>, String> {
+        std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+    }
+    fn required(path: Option<String>, flag: &str) -> Result<String, String> {
+        path.ok_or_else(|| format!("{flag} PATH is required for SNP evidence verification"))
+    }
+
+    let mut tdx_quote_path = None;
+    let mut collateral_path = None;
+    let mut snp_report_path = None;
+    let mut snp_vcek_path = None;
+    let mut snp_ask_path = None;
+    let mut snp_ark_path = None;
+    let mut snp_crl_paths = Vec::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--verify-tdx-quote" => tdx_quote_path = Some(value),
+            "--tdx-collateral-json" => collateral_path = Some(value),
+            "--verify-snp-report" => snp_report_path = Some(value),
+            "--snp-vcek" => snp_vcek_path = Some(value),
+            "--snp-ask" => snp_ask_path = Some(value),
+            "--snp-ark" => snp_ark_path = Some(value),
+            "--snp-crl-der" => snp_crl_paths.push(value),
+            other => return Err(format!("unknown production flag {other}")),
+        }
+    }
+    let mut snp_crls = Vec::with_capacity(snp_crl_paths.len());
+    for path in snp_crl_paths {
+        snp_crls.push(read(&path)?);
+    }
+    let time = VerifyTime::now()?;
+    let att = match (tdx_quote_path, snp_report_path) {
+        (Some(quote_path), None) => {
+            if snp_vcek_path.is_some()
+                || snp_ask_path.is_some()
+                || snp_ark_path.is_some()
+                || !snp_crls.is_empty()
+            {
+                return Err("SNP evidence/CRL flags require --verify-snp-report".into());
+            }
+            let collateral_path = collateral_path.ok_or(
+                "--tdx-collateral-json PATH is required: production TDX never runs without signed collateral",
+            )?;
+            let collateral_json = std::fs::read_to_string(&collateral_path)
+                .map_err(|e| format!("{collateral_path}: {e}"))?;
+            let policy = TriadPolicy::production_with_collateral(
+                [0u8; 32],
+                std::collections::BTreeMap::new(),
+                time,
+                &collateral_json,
+                &[],
+            )?;
+            policy
+                .verify_attestation(&Evidence::Tdx(read(&quote_path)?))
+                .map_err(|e| e.to_string())?
+        }
+        (None, Some(report_path)) => {
+            if collateral_path.is_some() {
+                return Err("--tdx-collateral-json requires --verify-tdx-quote".into());
+            }
+            let evidence = Evidence::SevSnp {
+                report: read(&report_path)?,
+                vcek: read(&required(snp_vcek_path, "--snp-vcek")?)?,
+                ask: read(&required(snp_ask_path, "--snp-ask")?)?,
+                ark: read(&required(snp_ark_path, "--snp-ark")?)?,
+            };
+            let mut policy = TriadPolicy::production(
+                [0u8; 32],
+                std::collections::BTreeMap::new(),
+                time,
+            );
+            policy.anchors.amd_crls = snp_crls;
+            policy
+                .verify_attestation(&evidence)
+                .map_err(|e| e.to_string())?
+        }
+        _ => {
+            return Err(
+                "use exactly one of --verify-tdx-quote PATH or --verify-snp-report PATH for the production client verifier"
+                    .into(),
+            )
+        }
+    };
+    let measurement = att
+        .measurement
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    println!(
+        "VERIFIED {:?} MEASUREMENT={measurement} TCB={:?}",
+        att.vendor, att.tcb
+    );
+    Ok(())
 }
 
 fn main() -> ExitCode {
