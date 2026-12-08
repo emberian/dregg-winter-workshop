@@ -4,6 +4,9 @@
 validation/target/
 crates/*/Cargo.lock
 !crates/dark-pouw/Cargo.lock
+# Archived crates build standalone: each carries its own lockfile.
+!crates/dark-fhe-active/Cargo.lock
+!crates/witness-enc/Cargo.lock
 
 # Lean 4 / Lake
 /lean/.lake/

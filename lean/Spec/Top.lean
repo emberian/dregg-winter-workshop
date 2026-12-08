@@ -4,6 +4,7 @@ import Spec.DropletSrpm3
 import Spec.Dispute58
 import Spec.CourtNoFramingReduction
 import Spec.ThresholdQuorumPhaseSim
+import Spec.StreamReinsPireGame
 
 /-!
 # Top-Level Formal Specification (`Spec/Top.lean`)
@@ -94,6 +95,15 @@ export Spec.CourtNoFraming (
 export Spec.ThresholdQuorumPhaseSim (
   threshold_quorum_phase_simulation
   threshold_quorum_phase_simulation_q_stream_1_3_1
+)
+
+export Spec.StreamReinsPireGame (
+  stream_reins_pire_ind_cpa_two_hop
+  stream_reins_pire_break_witness
+  stream_reins_pire_ind_cpa_eps
+  uniformShift_fin2
+  tooth_reused_A_e_distinguishes
+  tooth_noiseless_circular_ksk_recovers_key
 )
 
 end Spec.Top
@@ -352,5 +362,29 @@ info: 'Spec.ThresholdQuorumPhaseSim.threshold_quorum_phase_simulation_q_stream_1
 -/
 #guard_msgs in
 #print axioms Spec.Top.threshold_quorum_phase_simulation_q_stream_1_3_1
+
+/-- info: 'Spec.StreamReinsPireGame.stream_reins_pire_ind_cpa_two_hop' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.stream_reins_pire_ind_cpa_two_hop
+
+/-- info: 'Spec.StreamReinsPireGame.stream_reins_pire_break_witness' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.stream_reins_pire_break_witness
+
+/-- info: 'Spec.StreamReinsPireGame.stream_reins_pire_ind_cpa_eps' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.stream_reins_pire_ind_cpa_eps
+
+/-- info: 'Spec.StreamReinsPireGame.uniformShift_fin2' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.uniformShift_fin2
+
+/-- info: 'Spec.StreamReinsPireGame.tooth_reused_A_e_distinguishes' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.tooth_reused_A_e_distinguishes
+
+/-- info: 'Spec.StreamReinsPireGame.tooth_noiseless_circular_ksk_recovers_key' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spec.Top.tooth_noiseless_circular_ksk_recovers_key
 
 end AxiomAudit

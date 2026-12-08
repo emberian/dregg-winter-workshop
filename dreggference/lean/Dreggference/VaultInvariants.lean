@@ -5,7 +5,7 @@ import Dreggference.Tactics
 # `$DREGG` Bond Vaults, Payment/Slash Split Conservation & Sybil-Capped Reputation
 
 Models `crates/dreggference-wire/src/protocol.rs` and `crates/dreggference-program/src/processor.rs`:
-1. Exact wire lengths for `ProtocolConfig` (`178 B`) and `OperatorBond` (`148 B`).
+1. Exact wire lengths for `ProtocolConfig` (`174 B`) and `OperatorBond` (`148 B`).
 2. Universal `u64` conservation for `compute_payment_split`, the split of every `DRGTAB01`
    escrow claim payout (`100%` worker / `0%` treasury in `$DREGG`, `85/15` in SOL/SPL, net of
    model royalty), and `50/50` `compute_slash_split`.
@@ -39,7 +39,6 @@ structure ProtocolConfig where
   challengeWindowSlots : UInt64
   maxBondCap : UInt64
   minOperatorBond : UInt64
-  activeOperatorCount : UInt32
   dreggDecimals : UInt8
   bump : UInt8
   deriving DecidableEq
@@ -50,10 +49,10 @@ def encodeProtocolConfig (disc : Vector UInt8 8) (c : ProtocolConfig) : List UIn
   leBytes c.treasuryBps.toNat 2 ++ leBytes c.slashBps.toNat 2 ++
   leBytes c.unbondSlots.toNat 8 ++ leBytes c.challengeWindowSlots.toNat 8 ++
   leBytes c.maxBondCap.toNat 8 ++ leBytes c.minOperatorBond.toNat 8 ++
-  leBytes c.activeOperatorCount.toNat 4 ++ [c.dreggDecimals, c.bump]
+  [c.dreggDecimals, c.bump]
 
 theorem protocolConfig_encoded_length (disc : Vector UInt8 8) (c : ProtocolConfig) :
-    (encodeProtocolConfig disc c).length = 178 := by
+    (encodeProtocolConfig disc c).length = 174 := by
   simp [encodeProtocolConfig, leBytes_length]
 
 structure OperatorBond where

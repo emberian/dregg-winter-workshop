@@ -5,15 +5,16 @@ import Dreggference.Manifest
 import Dreggference.BondSlash
 import Dreggference.TabEscrow
 import Dreggference.ColDispute
-import Dreggference.EnclaveQuorum
+import Dreggference.ZkPoolSpend
+import Dreggference.AvailabilityAndIcGames
 
 /-!
 # Formal invariants for `dreggference`
 
-Kernel-checked models (zero `sorry`, zero external axioms, deployed constants passed as
-theorem inputs) covering the two deployed zero-alloc SBF programs:
+Kernel-checked models (deployed constants passed as
+theorem inputs) covering the deployed zero-alloc SBF programs:
 - `Dreggference.VaultInvariants`: `$DREGG` bond vaults (`148 B`), universal `u64` payment
-  split and `50/50` slash conservation, advancing-slot unbond non-evasion, and Sybil-capped
+  split and `10/90` slash conservation, advancing-slot unbond non-evasion, and Sybil-capped
   reputation weight monotonicity, and the no-wash law: credit on settled tab volume capped by
   the captured fee makes every self-dealt (`payer == operator`) tab lose its transaction fee,
   while uncapped credit on a `0%`-fee `$DREGG` tab admits a zero-compute wash trade.
@@ -34,8 +35,12 @@ theorem inputs) covering the two deployed zero-alloc SBF programs:
   (`ExplicitHashCollisionExtracted`), 2-round `(Coarse, Fine)` `Dispute58` over `Q_STREAM`
   (`reduce_q58_u128` overflow freedom), `Ed448` equivocation / computational-fault slashing
   soundness vs single-sig self-slashing floor, and `dark-pouw/kron-projection/v1` rank soundness.
-- `Dreggference.EnclaveQuorum`: multi-vendor attested `(t, N, e)` Shamir shard quorum:
-  measurement pinning, `(silicon, operator)` failure-domain diversity caps, `retarget`
-  `t`-collusion privacy, in-band Berlekamp–Welch unique decoding & liar localization, and
-  sharp `reply_mask` pad budget privacy / reuse attack floor.
+- `Dreggference.ZkPoolSpend`: zero-oracle `DRGPVLT4` pool spend gate (`PQVERF02` receipt from
+  pinned `dsig-solana-sbf`), cross-program/claim replay rejection, single-use nullifiers, and
+  lamport liability conservation.
+- `Dreggference.AvailabilityAndIcGames`: bounded-griefer availability (probationary shadow
+  slots add zero critical-path latency, preemptive WFQ bounds the barrier delay, a ghosting
+  worker locks one `PayChannel` reservation) and extensive-form incentive compatibility (the
+  two-sided court's subgame-perfect honesty with the payer-locked finder share, truthful asks at
+  the lowest rejected ask, per-stripe `PayWord` forwarding), each with its tooth.
 -/
