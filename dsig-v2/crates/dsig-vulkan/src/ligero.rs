@@ -17,6 +17,7 @@
 //!
 //! Zero silent fallbacks: returns [`Error::Unsupported`] if `!self.info().has_coopmat_int8`.
 
+use dsig_binfield::merkle::bit_reverse;
 use dsig_binfield::zk_ligero::lch_stage_twiddles;
 use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::par;
@@ -34,15 +35,6 @@ fn check_coopmat(dev: &Device) -> Result<(), Error> {
         ));
     }
     Ok(())
-}
-
-#[inline(always)]
-fn bit_reverse(x: usize, bits: usize) -> usize {
-    if bits == 0 {
-        0
-    } else {
-        x.reverse_bits() >> (usize::BITS as usize - bits)
-    }
 }
 
 /// Constant-time 64x64 bit-matrix transpose (Hacker's Delight SWAR).

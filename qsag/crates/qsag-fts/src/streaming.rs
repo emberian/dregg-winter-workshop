@@ -327,7 +327,7 @@ const fn build_full256_sub_counts() -> ([[u128; 73]; 8], u128) {
     (sub, root_cnt)
 }
 
-#[cfg(any(test, feature = "test-params"))]
+#[cfg(test)]
 const fn build_fast256_sub_counts() -> ([[u64; 9]; 5], u64) {
     let p = FrontierFtsProfile::Fast256Test.params();
     let (h, l) = (p.tree_height, p.frontier_len);
@@ -367,7 +367,7 @@ const fn build_fast256_sub_counts() -> ([[u64; 9]; 5], u64) {
 
 const COMPACT1122_SUB_AND_ROOT: ([[u64; 35]; 8], u64) = build_compact_sub_counts();
 const FULL256_SUB_AND_ROOT: ([[u128; 73]; 8], u128) = build_full256_sub_counts();
-#[cfg(any(test, feature = "test-params"))]
+#[cfg(test)]
 const FAST256_SUB_AND_ROOT: ([[u64; 9]; 5], u64) = build_fast256_sub_counts();
 
 const fn build_profile_cardinalities(
@@ -395,7 +395,7 @@ const FULL256_CARDS: ProfileCardinalities = build_profile_cardinalities(
     FrontierFtsProfile::Full256Bit,
     U384::from_u128(FULL256_SUB_AND_ROOT.1),
 );
-#[cfg(any(test, feature = "test-params"))]
+#[cfg(test)]
 const FAST256_CARDS: ProfileCardinalities = build_profile_cardinalities(
     FrontierFtsProfile::Fast256Test,
     U384::from_u64(FAST256_SUB_AND_ROOT.1),
@@ -407,7 +407,7 @@ pub const fn profile_cardinalities(profile: FrontierFtsProfile) -> ProfileCardin
     match profile {
         FrontierFtsProfile::Compact1122 => COMPACT1122_CARDS,
         FrontierFtsProfile::Full256Bit => FULL256_CARDS,
-        #[cfg(any(test, feature = "test-params"))]
+        #[cfg(test)]
         FrontierFtsProfile::Fast256Test => FAST256_CARDS,
     }
 }
@@ -429,7 +429,7 @@ fn subtree_count_u128(profile: FrontierFtsProfile, t: usize, ell: usize) -> u128
                 0
             }
         }
-        #[cfg(any(test, feature = "test-params"))]
+        #[cfg(test)]
         FrontierFtsProfile::Fast256Test => {
             if t < 5 && ell < 9 {
                 FAST256_SUB_AND_ROOT.0[t][ell] as u128

@@ -27,5 +27,3 @@ qsag-agg = { path = "../qsag-agg", default-features = false, features = ["relati
 std = ["qsag-agg/std", "qsag-asm/std", "qsag-core/std", "qsag-policy/std"]
 # Folded capability attenuation proofs (`cap_fold`) on the std-only `dsig-slab` / `SLBZ` v2 prover.
 cap-fold = ["std", "dep:dsig-binfield", "dep:dsig-compress", "dep:dsig-field", "dep:dsig-slab"]
-# In-memory one-time-slot store for tests; it forgets reservations on drop.
-volatile-slot-store = []

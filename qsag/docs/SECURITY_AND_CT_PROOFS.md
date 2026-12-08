@@ -112,7 +112,7 @@ generic preimage scale of $2^{256}$ classical work or $2^{128}$ Grover work; the
 domain does not raise that 256-bit node limit. The former `Compact514`, `Compact770` and `Compact1314`
 profiles used 16-byte nodes (64 Grover bits) and two of them allowed two uses; they, their
 CLI spellings and their fuzz and test consumers are removed, and the former two-use tests
-now assert single-use behaviour. `Fast256Test` is gated by tests or the explicit `test-params` feature. Node width is not a
+now assert single-use behaviour. `Fast256Test` is available only under `cfg(test)`. Node width is not a
 security reduction: an EUF-CMA proof for the $w=96$ profile is open.
 
 ## Quintic Hem security and QROM accounting

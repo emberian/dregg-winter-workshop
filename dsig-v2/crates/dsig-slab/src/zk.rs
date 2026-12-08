@@ -260,7 +260,13 @@ pub fn segment_blinding_holds(point: &[BinExt], coord: usize, span: &core::ops::
         && zk_bitpcs::eq_spans_gf320(&point[span.clone()])
 }
 
-/// Legacy joint condition for table-blinded claims with full `b = 1` half and lane openings.
+/// Legacy joint condition for table-blinded claims with a full random `b = 1` half and lane openings.
+///
+/// This dense predicate needs the final batch point `rho`, so it was never part of `check_regions`.
+/// The current sparse-prefix slab has no dense table mode: prover opening and verifier finish call
+/// [`sparse_table_blinding_holds`] instead. Dense `zk_bitpcs` users with only the lane opening enforce
+/// [`zk_bitpcs::blinding_spans`] directly; applying this joint predicate to a sparse table would assert
+/// randomness outside the actual prefix and would not establish hiding.
 pub fn table_blinding_holds(points: &[&[BinExt]], rho: &[BinExt]) -> bool {
     let n = rho.len();
     if !zk_bitpcs::blinding_spans(rho) {

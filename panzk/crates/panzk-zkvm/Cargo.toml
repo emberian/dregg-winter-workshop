@@ -31,6 +31,7 @@ dregg-id = { path = "../../../identity/crates/dregg-id" }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
 
 [features]
+default = ["cap-fold"]
 # `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
 cap-fold = ["dep:qsag-cred"]
 # Send large `ZkSlab` sumchecks and `ZK-Ligero` commitments to a Vulkan device when one is present

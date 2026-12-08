@@ -12,7 +12,7 @@
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold, mle_eval_bits};
 use dsig_binfield::zk_bitpcs::eq_spans_gf320;
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::Field;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
@@ -20,6 +20,7 @@ use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel, verify_r
 
 use crate::layout::{Layout, SegId};
 pub use crate::shout::ShoutDigitBase;
+use crate::shout::{blind_elem_weight, read_blind_elem};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use crate::wiring::codec::{Reader, Writer};
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
@@ -674,20 +675,6 @@ pub struct SelfShoutZkCo {
     pub val_bit_vars: usize,
     pub tuple_words: usize,
     pub base: ShoutDigitBase,
-}
-
-fn read_blind_elem(blind_words: &[u64], slot: usize) -> BinExt {
-    let base_word = 5 * slot;
-    BinExt(core::array::from_fn(|k| GF2_64(blind_words[base_word + k])))
-}
-
-fn blind_elem_weight(rho_data: &[BinExt], slot: usize) -> BinExt {
-    let base = BLIND_ELEM_BITS * slot;
-    let mut acc = BinExt::ZERO;
-    for t in 0..BLIND_ELEM_BITS {
-        acc ^= BinExt::basis(t) * eq_at_index(rho_data, base + t);
-    }
-    acc
 }
 
 struct ZkProd2Oracle {

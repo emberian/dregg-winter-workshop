@@ -52,7 +52,7 @@ pub use tab::{
 };
 #[cfg(any(test, feature = "std"))]
 pub use tab::FileSlotStore;
-#[cfg(any(test, feature = "volatile-slot-store"))]
+#[cfg(test)]
 pub use tab::InMemorySlotStore;
 pub use fips204_ntt::{
     MLDSA_D, MLDSA_N, MLDSA_Q, MlDsaLevel, MlDsaParams, MlDsaSigningKey, Poly256,

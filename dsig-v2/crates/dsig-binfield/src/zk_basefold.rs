@@ -51,8 +51,7 @@ use std::sync::OnceLock;
 
 use dsig_field::keccak::pow::{grind_pow, pow_ok};
 use dsig_field::keccak::{
-    DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, DOMAIN_NODE, Digest, Digest32, Sponge, State,
-    hash_nodes32_batch, keccak_p, keccak_p12_batch,
+    DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, Digest, Digest32, Sponge, State, keccak_p12_batch,
 };
 use dsig_field::merkle::{MerkleTree, root_from_opening};
 use dsig_field::par;
@@ -62,6 +61,7 @@ use crate::ext::{
     BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt, coset_fold_ext_slice, dot, dot_gf64, lerp_gf64_ext_slice,
     pair_products_c02, scale_slice,
 };
+use crate::merkle::{MerkleTree32, bit_reverse, root_from_opening32};
 use crate::gf64::{GF2_64, dual_basis, trace_one_elem};
 use crate::pcs::{PhiLut, dual_x_frob_tables, dual_y_frob_tables, proximity_radius};
 use crate::poly::{StreamingEq, eq_at_index, eq_table, fold, mobius_gf64, xor_transform_ext};
@@ -1071,15 +1071,6 @@ impl CosetDomain {
     }
 }
 
-#[inline(always)]
-fn bit_reverse(x: usize, bits: usize) -> usize {
-    if bits == 0 {
-        0
-    } else {
-        x.reverse_bits() >> (usize::BITS as usize - bits)
-    }
-}
-
 /// Evaluate `2^m` LCH novel-basis coefficients over `GF2_64` on `dom` starting at `start_step`
 /// using the SIMD `additive_fft_chunk` kernel with L2-cache-fused tiling on the bottom rounds.
 pub fn coset_additive_fft_gf64_at(
@@ -1332,134 +1323,6 @@ fn hash_inner_leaf(profile: BinZkProfile, fiber: &[BinExt]) -> ZkDigest {
 }
 
 #[inline]
-fn hash_node32_state(left: &Digest32, right: &Digest32) -> State {
-    let mut s = [0u64; 25];
-    for i in 0..4 {
-        s[i] = u64::from_le_bytes(left[8 * i..8 * i + 8].try_into().unwrap());
-    }
-    for i in 0..4 {
-        s[4 + i] = u64::from_le_bytes(right[8 * i..8 * i + 8].try_into().unwrap());
-    }
-    s[8] = DOMAIN_NODE as u64;
-    s[16] = 0x8000_0000_0000_0000;
-    s
-}
-
-#[inline]
-fn hash_node32(left: &Digest32, right: &Digest32) -> Digest32 {
-    let mut s = hash_node32_state(left, right);
-    keccak_p(&mut s, 12);
-    let mut out = [0u8; DIGEST32_BYTES];
-    for i in 0..4 {
-        out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
-    }
-    out
-}
-
-struct MerkleTree32 {
-    nodes: Vec<Digest32>,
-    leaves: usize,
-}
-
-impl MerkleTree32 {
-    fn from_heap_nodes(mut nodes: Vec<Digest32>) -> Self {
-        assert!(nodes.len() >= 2 && nodes.len().is_power_of_two());
-        let count = nodes.len() / 2;
-        let mut width = count;
-        while width > 1 {
-            let half = width / 2;
-            let (upper, lower) = nodes.split_at_mut(width);
-            let children = &lower[..width];
-            let parents = &mut upper[half..width];
-            par::for_each_chunk_mut(parents, 512, |off, chunk| {
-                hash_nodes32_batch(&children[2 * off..2 * (off + chunk.len())], chunk);
-            });
-            width = half;
-        }
-        Self { nodes, leaves: count }
-    }
-
-    fn from_leaves(leaves: Vec<Digest32>) -> Self {
-        let count = leaves.len();
-        assert!(count.is_power_of_two() && count >= 1);
-        let mut nodes = vec![[0u8; DIGEST32_BYTES]; 2 * count];
-        nodes[count..].copy_from_slice(&leaves);
-        Self::from_heap_nodes(nodes)
-    }
-
-    #[inline]
-    fn root(&self) -> Digest32 {
-        self.nodes[1]
-    }
-
-    fn open(&self, indices: &[usize]) -> Vec<u8> {
-        debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
-        if self.leaves == 1 || indices.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut level: Vec<usize> = indices.iter().map(|&i| self.leaves + i).collect();
-        while level[0] > 1 {
-            let mut next = Vec::with_capacity(level.len());
-            let mut k = 0;
-            while k < level.len() {
-                let node = level[k];
-                if k + 1 < level.len() && level[k + 1] == node ^ 1 {
-                    k += 2;
-                } else {
-                    out.extend_from_slice(&self.nodes[node ^ 1]);
-                    k += 1;
-                }
-                next.push(node / 2);
-            }
-            level = next;
-        }
-        out
-    }
-}
-
-fn root_from_opening32(
-    height: usize,
-    leaves: &[(usize, Digest32)],
-    siblings_bytes: &[u8],
-) -> Option<Digest32> {
-    if leaves.is_empty()
-        || leaves.windows(2).any(|w| w[0].0 >= w[1].0)
-        || !siblings_bytes.len().is_multiple_of(DIGEST32_BYTES)
-    {
-        return None;
-    }
-    if height == 0 {
-        return (leaves.len() == 1 && leaves[0].0 == 0 && siblings_bytes.is_empty())
-            .then_some(leaves[0].1);
-    }
-    if height >= usize::BITS as usize || leaves.last()?.0 >> height != 0 {
-        return None;
-    }
-    let mut level: Vec<(usize, Digest32)> =
-        leaves.iter().map(|&(i, d)| ((1usize << height) + i, d)).collect();
-    let mut sib = siblings_bytes.chunks_exact(DIGEST32_BYTES);
-    while level[0].0 > 1 {
-        let mut next = Vec::with_capacity(level.len());
-        let mut k = 0;
-        while k < level.len() {
-            let (node, digest) = level[k];
-            let (left, right) = if k + 1 < level.len() && level[k + 1].0 == node ^ 1 {
-                k += 2;
-                (digest, level[k - 1].1)
-            } else {
-                k += 1;
-                let s: Digest32 = sib.next()?.try_into().ok()?;
-                if node & 1 == 0 { (digest, s) } else { (s, digest) }
-            };
-            next.push((node / 2, hash_node32(&left, &right)));
-        }
-        level = next;
-    }
-    sib.next().is_none().then_some(level[0].1)
-}
-
-#[inline]
 fn hash_stage0_chunk_states(
     code_m: &[GF2_64],
     code_omega: &[BinExt],
@@ -1573,7 +1436,7 @@ impl ZkMerkleTree {
                     ZkDigest::D32(d) => d,
                     ZkDigest::D50(_) => unreachable!(),
                 });
-                Self::M32(MerkleTree32::from_leaves(digests))
+                Self::M32(MerkleTree32::from_digests(digests))
             }
             BinZkProfile::Standard128 => {
                 let digests: Vec<Digest> = par::map_range(count, 256, |i| match leaf(i) {

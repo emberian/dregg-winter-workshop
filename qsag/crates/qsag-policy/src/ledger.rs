@@ -28,17 +28,7 @@ impl SharedWindowSpendLedger {
     /// Set the bounded replay history capacity without discarding any burned identifiers.
     /// Persist a checkpoint after changing this operational limit.
     pub fn set_replay_capacity(&mut self, capacity: usize) -> Result<(), PolicyViolation> {
-        if capacity == 0
-            || capacity > MAX_POLICY_CAPACITY
-            || capacity
-                < self
-                    .burned_intent_nonces
-                    .len()
-                    .max(self.burned_sessions.len())
-        {
-            return Err(PolicyViolation::ReplayWindowExhausted);
-        }
-        self.replay_capacity = capacity;
+        self.replay_capacity = checked_replay_capacity(capacity, &self.burned_intent_nonces, &self.burned_sessions)?;
         Ok(())
     }
 
@@ -89,23 +79,11 @@ impl SharedWindowSpendLedger {
     }
 
     pub fn is_nonce_burned(&self, nonce: &[u8; 32]) -> bool {
-        let mut hit = self
-            .min_nonce_watermark
-            .is_some_and(|floor| *nonce <= floor);
-        for b in &self.burned_intent_nonces {
-            hit |= ct_eq_bytes(b, nonce);
-        }
-        hit
+        burned_identifier(self.min_nonce_watermark, &self.burned_intent_nonces, nonce)
     }
 
     pub fn is_session_burned(&self, session_id: &[u8; 32]) -> bool {
-        let mut hit = self
-            .min_session_watermark
-            .is_some_and(|floor| *session_id <= floor);
-        for b in &self.burned_sessions {
-            hit |= ct_eq_bytes(b, session_id);
-        }
-        hit
+        burned_identifier(self.min_session_watermark, &self.burned_sessions, session_id)
     }
 
     pub fn advance_velocity_window(
@@ -115,23 +93,8 @@ impl SharedWindowSpendLedger {
         if self.failed {
             return Err(PolicyViolation::LedgerPersistenceFailed);
         }
-        let next_window_id = authorization.new_window_epoch;
-        if next_window_id <= self.current_window_id {
-            return Err(PolicyViolation::WindowIdMismatch);
-        }
-        let authority = self
-            .window_authority
-            .as_ref()
-            .ok_or(PolicyViolation::IntentBindingMismatch)?;
-        let expected = WindowAdvanceAuthorization::new(
-            &authority.key,
-            &authority.policy_id,
-            self.current_window_id,
-            next_window_id,
-        );
-        if !ct_eq_bytes(&expected.mac, &authorization.mac) {
-            return Err(PolicyViolation::IntentBindingMismatch);
-        }
+        let next_window_id =
+            authorize_window_advance(self.current_window_id, self.window_authority.as_ref(), authorization)?;
         self.generation = self
             .generation
             .checked_add(1)
@@ -147,12 +110,10 @@ impl SharedWindowSpendLedger {
             self.failed = true;
             return Err(PolicyViolation::LedgerPersistenceFailed);
         }
-        self.current_window_id = next_window_id;
-        self.burned_intent_nonces.clear();
-        self.burned_sessions.clear();
-        self.min_nonce_watermark = None;
-        self.min_session_watermark = None;
-        self.accumulated_window_spend = 0;
+        reset_velocity_window(
+            &mut self.current_window_id, &mut self.accumulated_window_spend, &mut self.burned_intent_nonces,
+            &mut self.burned_sessions, &mut self.min_nonce_watermark, &mut self.min_session_watermark, next_window_id,
+        );
         Ok(())
     }
 

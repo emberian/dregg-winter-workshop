@@ -593,13 +593,13 @@ pub trait WotsSlotStore {
 
 /// Volatile in-memory slot store for unit tests. It forgets every reservation when dropped, so it
 /// must never back a long-lived signing identity.
-#[cfg(any(test, feature = "volatile-slot-store"))]
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct InMemorySlotStore {
     trees: BTreeMap<Digest32, u64>,
 }
 
-#[cfg(any(test, feature = "volatile-slot-store"))]
+#[cfg(test)]
 impl WotsSlotStore for InMemorySlotStore {
     fn reserve_next_slot(&mut self, tree_id: &Digest32) -> Result<u8, TabError> {
         let used = self.trees.entry(*tree_id).or_insert(0);

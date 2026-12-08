@@ -44,14 +44,18 @@ use std::collections::BTreeSet;
 
 use dsig_field::keccak::pow::{grind_pow, pow_ok};
 use dsig_field::keccak::{
-    DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, DOMAIN_NODE, Digest, Digest32, Sponge, State,
-    hash_nodes32_batch, keccak_p, keccak_p12_batch,
+    DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, Digest, Digest32, Sponge, State, keccak_p12_batch,
 };
+#[cfg(test)]
+use dsig_field::keccak::DOMAIN_NODE;
 use dsig_field::merkle::{MerkleTree, hash_field_leaf, root_from_opening};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot_gf64, fold_pair_gf64_slice, fold_pair_slice, mul_add_slice, pair_dot_diff, pair_dot_diff_gf64, scale_slice};
+use crate::merkle::{MerkleTree32, bit_reverse, root_from_opening32};
+#[cfg(test)]
+use crate::merkle::hash_node32;
 use crate::gf64::{GF2_64, dual_basis, trace_one_elem};
 use crate::pcs::PhiLut;
 use crate::poly::{StreamingEq, eq_table};
@@ -190,134 +194,6 @@ fn hash_leaf_gf64_32(values: &[GF2_64]) -> Digest32 {
     let mut out = [0u8; DIGEST32_BYTES];
     sponge.finalize_into(DOMAIN_LEAF, &mut out);
     out
-}
-
-/// Hash two 32-byte child digests into a 32-byte parent digest (`TurboSHAKE256(left || right, DOMAIN_NODE, 32)`).
-#[inline]
-fn hash_node32_state(left: &Digest32, right: &Digest32) -> State {
-    let mut s = [0u64; 25];
-    for i in 0..4 {
-        s[i] = u64::from_le_bytes(left[8 * i..8 * i + 8].try_into().unwrap());
-    }
-    for i in 0..4 {
-        s[4 + i] = u64::from_le_bytes(right[8 * i..8 * i + 8].try_into().unwrap());
-    }
-    // 64 bytes absorbed (lanes 0..8); byte 64 is lane 8 low byte (`DOMAIN_NODE`), byte 135 is `0x80`.
-    s[8] = DOMAIN_NODE as u64;
-    s[16] = 0x8000_0000_0000_0000;
-    s
-}
-
-#[inline]
-fn hash_node32(left: &Digest32, right: &Digest32) -> Digest32 {
-    let mut s = hash_node32_state(left, right);
-    keccak_p(&mut s, 12);
-    let mut out = [0u8; DIGEST32_BYTES];
-    for i in 0..4 {
-        out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
-    }
-    out
-}
-
-struct MerkleTree32 {
-    nodes: Vec<Digest32>,
-    leaves: usize,
-}
-
-impl MerkleTree32 {
-    #[cfg(test)]
-    fn from_leaves(count: usize, leaf: impl Fn(usize) -> Digest32 + Sync) -> Self {
-        assert!(count.is_power_of_two() && count >= 1);
-        let mut nodes = vec![[0u8; DIGEST32_BYTES]; 2 * count];
-        par::for_each_chunk_mut(&mut nodes[count..], 256, |off, chunk| {
-            for (k, d) in chunk.iter_mut().enumerate() {
-                *d = leaf(off + k);
-            }
-        });
-        Self::from_heap_nodes(nodes)
-    }
-
-    fn from_heap_nodes(mut nodes: Vec<Digest32>) -> Self {
-        assert!(nodes.len() >= 2 && nodes.len().is_power_of_two());
-        let count = nodes.len() / 2;
-        let mut width = count;
-        while width > 1 {
-            let half = width / 2;
-            let (upper, lower) = nodes.split_at_mut(width);
-            let children = &lower[..width];
-            let parents = &mut upper[half..width];
-            par::for_each_chunk_mut(parents, 512, |off, chunk| {
-                hash_nodes32_batch(&children[2 * off..2 * (off + chunk.len())], chunk);
-            });
-            width = half;
-        }
-        Self { nodes, leaves: count }
-    }
-
-    #[inline]
-    fn root(&self) -> Digest32 {
-        self.nodes[1]
-    }
-
-    fn open(&self, indices: &[usize]) -> Vec<u8> {
-        debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
-        if self.leaves == 1 || indices.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut level: Vec<usize> = indices.iter().map(|&i| self.leaves + i).collect();
-        while level[0] > 1 {
-            let mut next = Vec::with_capacity(level.len());
-            let mut k = 0;
-            while k < level.len() {
-                let node = level[k];
-                if k + 1 < level.len() && level[k + 1] == node ^ 1 {
-                    k += 2;
-                } else {
-                    out.extend_from_slice(&self.nodes[node ^ 1]);
-                    k += 1;
-                }
-                next.push(node / 2);
-            }
-            level = next;
-        }
-        out
-    }
-}
-
-fn root_from_opening32(height: usize, leaves: &[(usize, Digest32)], siblings_bytes: &[u8]) -> Option<Digest32> {
-    if leaves.is_empty()
-        || leaves.windows(2).any(|w| w[0].0 >= w[1].0)
-        || !siblings_bytes.len().is_multiple_of(DIGEST32_BYTES)
-    {
-        return None;
-    }
-    if height == 0 {
-        return (leaves.len() == 1 && leaves[0].0 == 0 && siblings_bytes.is_empty()).then_some(leaves[0].1);
-    }
-    if height >= usize::BITS as usize || leaves.last()?.0 >> height != 0 {
-        return None;
-    }
-    let mut level: Vec<(usize, Digest32)> = leaves.iter().map(|&(i, d)| ((1 << height) + i, d)).collect();
-    let mut sib = siblings_bytes.chunks_exact(DIGEST32_BYTES);
-    while level[0].0 > 1 {
-        let mut next = Vec::with_capacity(level.len());
-        let mut k = 0;
-        while k < level.len() {
-            let (node, digest) = level[k];
-            let (left, right) = if k + 1 < level.len() && level[k + 1].0 == node ^ 1 {
-                k += 2;
-                (digest, level[k - 1].1)
-            } else {
-                k += 1;
-                let s: Digest32 = sib.next()?.try_into().ok()?;
-                if node & 1 == 0 { (digest, s) } else { (s, digest) }
-            };
-            next.push((node / 2, hash_node32(&left, &right)));
-        }
-        level = next;
-    }
-    sib.next().is_none().then_some(level[0].1)
 }
 
 enum LigeroMerkle {
@@ -530,15 +406,6 @@ pub fn encode_ligero_rows_cpu(rows: &[&[GF2_64]], d: usize) -> Vec<Vec<GF2_64>> 
     assert!(rows.iter().all(|r| r.len() == row_cols));
     let subs = LchSubspaces::new(d, m);
     par::map_range(rows.len(), 1, |idx| additive_fft_gf64_seq(rows[idx], d, &subs))
-}
-
-#[inline(always)]
-fn bit_reverse(x: usize, bits: usize) -> usize {
-    if bits == 0 {
-        0
-    } else {
-        x.reverse_bits() >> (usize::BITS as usize - bits)
-    }
 }
 
 /// Evaluate `2^m` LCH novel-basis coefficients over `GF2_64` on `U^(0)` of size `2^d` (sequential).

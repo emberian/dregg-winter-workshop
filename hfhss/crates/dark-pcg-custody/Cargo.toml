@@ -7,13 +7,13 @@ license = "Apache-2.0 OR MIT"
 description = "TurboSHAKE256 stream expansion / GGM 3-custodian PCG and revocable secret-shared template custody"
 
 [dependencies]
+dsig-field = { workspace = true }
 hfhss-wire = { path = "../hfhss-wire" }
 zeroize = "1"
 # Real Bonsai tokenizer / safetensors reader for the plastic-memory demo only.
 hfhss-benches = { path = "../../benches", optional = true }
 
 [features]
-unsigned-diagnostics = []
 bonsai = ["dep:hfhss-benches"]
 
 [[bin]]
