@@ -47,7 +47,9 @@ pub const STEP_INNER_TREES: u8 = 11;
 pub const STEP_FINAL_CHECK: u8 = 12;
 pub const STEP_DONE: u8 = 13;
 
-/// Default row chunk processed per `STEP_WPRG_WEIGHTS` step (covers all K=4 rows in 1 step).
+/// Default row chunk processed per `STEP_WPRG_WEIGHTS` step when `OP_VERIFY_CRANK` omits one.
+/// Per-row cost is roughly `4.5K CU`, so circuits with more than `~250` rows (the `440`-row `K = 4`
+/// conservation kernel) must pass a smaller chunk to keep each crank under `1.4M CU`.
 pub const DEFAULT_ROW_CHUNK: usize = 512;
 
 /// Transcript domain tags (shared identically between host prover and SBF verifier).

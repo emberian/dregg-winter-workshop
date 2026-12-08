@@ -199,6 +199,15 @@ pub fn hash_nodes_batch(children: &[Digest], parents: &mut [Digest]) {
     debug_assert!(children.len() >= 2 * parents.len());
     let n = parents.len();
     let mut j = 0;
+    #[cfg(target_arch = "x86_64")]
+    if backend() == KeccakBackend::Avx512x8 && n >= 8 {
+        crate::opcount::count(crate::opcount::Op::Permutation12, ((n / 8) * 8) as u64);
+        while j + 8 <= n {
+            // SAFETY: AVX-512F was verified by `backend()`, and slice bounds are in range.
+            unsafe { hash_nodes_x8_avx512(&children[2 * j..2 * (j + 8)], &mut parents[j..j + 8]) };
+            j += 8;
+        }
+    }
     let mut states = [[0u64; 25]; 8];
     let w = width();
     while j + w <= n && w > 1 {
@@ -215,6 +224,56 @@ pub fn hash_nodes_batch(children: &[Digest], parents: &mut [Digest]) {
         let mut s = load_node_state(&children[2 * j], &children[2 * j + 1]);
         keccak_p(&mut s, 12);
         store_digest(&s, &mut parents[j]);
+        j += 1;
+    }
+}
+
+#[inline(always)]
+fn load_node32_state(left: &Digest32, right: &Digest32) -> State {
+    let mut s = [0u64; 25];
+    for i in 0..4 {
+        s[i] = u64::from_le_bytes(left[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    for i in 0..4 {
+        s[4 + i] = u64::from_le_bytes(right[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    s[8] = DOMAIN_NODE as u64;
+    s[16] = 0x8000_0000_0000_0000;
+    s
+}
+
+/// Hash `parents.len()` pairs of adjacent 32-byte `children` (`children.len() >= 2 * parents.len()`)
+/// into 32-byte `parents` (`TurboSHAKE256(left || right, DOMAIN_NODE, 32)`) using multi-way SIMD
+/// `Keccak-p[1600, 12]`.
+pub fn hash_nodes32_batch(children: &[Digest32], parents: &mut [Digest32]) {
+    debug_assert!(children.len() >= 2 * parents.len());
+    let n = parents.len();
+    let mut j = 0;
+    #[cfg(target_arch = "x86_64")]
+    if backend() == KeccakBackend::Avx512x8 && n >= 8 {
+        crate::opcount::count(crate::opcount::Op::Permutation12, ((n / 8) * 8) as u64);
+        while j + 8 <= n {
+            // SAFETY: AVX-512F was verified by `backend()`, and slice bounds are in range.
+            unsafe { hash_nodes32_x8_avx512(&children[2 * j..2 * (j + 8)], &mut parents[j..j + 8]) };
+            j += 8;
+        }
+    }
+    let mut states = [[0u64; 25]; 8];
+    let w = width();
+    while j + w <= n && w > 1 {
+        for k in 0..w {
+            states[k] = load_node32_state(&children[2 * (j + k)], &children[2 * (j + k) + 1]);
+        }
+        keccak_p12_batch(&mut states[..w]);
+        for k in 0..w {
+            store_digest32(&states[k], &mut parents[j + k]);
+        }
+        j += w;
+    }
+    while j < n {
+        let mut s = load_node32_state(&children[2 * j], &children[2 * j + 1]);
+        keccak_p(&mut s, 12);
+        store_digest32(&s, &mut parents[j]);
         j += 1;
     }
 }
@@ -252,6 +311,22 @@ pub fn hash_salted_nodes_batch(tree_salt: &[u8; 32], first_parent_idx: u64, chil
     let salt_lanes: [u64; 4] = core::array::from_fn(|i| u64::from_le_bytes(tree_salt[8 * i..8 * i + 8].try_into().unwrap()));
     let n = parents.len();
     let mut j = 0;
+    #[cfg(target_arch = "x86_64")]
+    if backend() == KeccakBackend::Avx512x8 && n >= 8 {
+        crate::opcount::count(crate::opcount::Op::Permutation12, ((n / 8) * 8) as u64);
+        while j + 8 <= n {
+            // SAFETY: AVX-512F was verified by `backend()`, and slice bounds are in range.
+            unsafe {
+                hash_salted_nodes_x8_avx512(
+                    &salt_lanes,
+                    first_parent_idx + j as u64,
+                    &children[2 * j..2 * (j + 8)],
+                    &mut parents[j..j + 8],
+                );
+            }
+            j += 8;
+        }
+    }
     let mut states = [[0u64; 25]; 8];
     let w = width();
     while j + w <= n && w > 1 {
@@ -278,43 +353,82 @@ pub fn hash_salted_nodes_batch(tree_salt: &[u8; 32], first_parent_idx: u64, chil
 // x86_64 AVX-512F 8-way Keccak-p[1600, 12]
 // ================================================================================================
 
+/// In-register 8x8 `u64` matrix transpose across eight `__m512i` registers.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx512f")]
-unsafe fn keccak_p12_x8_avx512(states: &mut [State]) {
+fn transpose8x8_u64_avx512(r: [core::arch::x86_64::__m512i; 8]) -> [core::arch::x86_64::__m512i; 8] {
     use core::arch::x86_64::*;
-    debug_assert_eq!(states.len(), 8);
+    let t0 = _mm512_unpacklo_epi64(r[0], r[1]);
+    let t1 = _mm512_unpackhi_epi64(r[0], r[1]);
+    let t2 = _mm512_unpacklo_epi64(r[2], r[3]);
+    let t3 = _mm512_unpackhi_epi64(r[2], r[3]);
+    let t4 = _mm512_unpacklo_epi64(r[4], r[5]);
+    let t5 = _mm512_unpackhi_epi64(r[4], r[5]);
+    let t6 = _mm512_unpacklo_epi64(r[6], r[7]);
+    let t7 = _mm512_unpackhi_epi64(r[6], r[7]);
+
+    let s0 = _mm512_shuffle_i64x2::<0x88>(t0, t2);
+    let s1 = _mm512_shuffle_i64x2::<0xDD>(t0, t2);
+    let s2 = _mm512_shuffle_i64x2::<0x88>(t1, t3);
+    let s3 = _mm512_shuffle_i64x2::<0xDD>(t1, t3);
+    let s4 = _mm512_shuffle_i64x2::<0x88>(t4, t6);
+    let s5 = _mm512_shuffle_i64x2::<0xDD>(t4, t6);
+    let s6 = _mm512_shuffle_i64x2::<0x88>(t5, t7);
+    let s7 = _mm512_shuffle_i64x2::<0xDD>(t5, t7);
+
+    [
+        _mm512_shuffle_i64x2::<0x88>(s0, s4),
+        _mm512_shuffle_i64x2::<0x88>(s2, s6),
+        _mm512_shuffle_i64x2::<0x88>(s1, s5),
+        _mm512_shuffle_i64x2::<0x88>(s3, s7),
+        _mm512_shuffle_i64x2::<0xDD>(s0, s4),
+        _mm512_shuffle_i64x2::<0xDD>(s2, s6),
+        _mm512_shuffle_i64x2::<0xDD>(s1, s5),
+        _mm512_shuffle_i64x2::<0xDD>(s3, s7),
+    ]
+}
+
+/// Zero-spill row-interleaved 8-way AVX-512F `Keccak-p[1600, 12]` core:
+/// keeps all 25 state vectors resident in `zmm0..zmm24` and consumes each row's inputs before
+/// materializing the next row's `rho`/`pi`/`chi` temporaries (peak live <= 30 ZMM registers).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn keccak_p12_x8_avx512_core(a: &mut [core::arch::x86_64::__m512i; 25]) {
+    use core::arch::x86_64::*;
 
     #[inline]
     #[target_feature(enable = "avx512f")]
-    fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
-        _mm512_ternarylogic_epi64::<0x96>(a, b, c)
+    fn xor3(x: __m512i, y: __m512i, z: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi64::<0x96>(x, y, z)
     }
     #[inline]
     #[target_feature(enable = "avx512f")]
-    fn chi(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
-        _mm512_ternarylogic_epi64::<0xD2>(a, b, c)
+    fn chi(x: __m512i, y: __m512i, z: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi64::<0xD2>(x, y, z)
     }
 
-    let mut a = [_mm512_setzero_si512(); 25];
-    for lane in 0..25 {
-        a[lane] = _mm512_set_epi64(
-            states[7][lane] as i64,
-            states[6][lane] as i64,
-            states[5][lane] as i64,
-            states[4][lane] as i64,
-            states[3][lane] as i64,
-            states[2][lane] as i64,
-            states[1][lane] as i64,
-            states[0][lane] as i64,
-        );
-    }
+    let (
+        mut a00, mut a01, mut a02, mut a03, mut a04,
+        mut a05, mut a06, mut a07, mut a08, mut a09,
+        mut a10, mut a11, mut a12, mut a13, mut a14,
+        mut a15, mut a16, mut a17, mut a18, mut a19,
+        mut a20, mut a21, mut a22, mut a23, mut a24,
+    ) = (
+        a[0], a[1], a[2], a[3], a[4],
+        a[5], a[6], a[7], a[8], a[9],
+        a[10], a[11], a[12], a[13], a[14],
+        a[15], a[16], a[17], a[18], a[19],
+        a[20], a[21], a[22], a[23], a[24],
+    );
 
     for &rc in &RC[12..] {
-        let c0 = xor3(xor3(a[0], a[5], a[10]), a[15], a[20]);
-        let c1 = xor3(xor3(a[1], a[6], a[11]), a[16], a[21]);
-        let c2 = xor3(xor3(a[2], a[7], a[12]), a[17], a[22]);
-        let c3 = xor3(xor3(a[3], a[8], a[13]), a[18], a[23]);
-        let c4 = xor3(xor3(a[4], a[9], a[14]), a[19], a[24]);
+        let c0 = xor3(xor3(a00, a05, a10), a15, a20);
+        let c1 = xor3(xor3(a01, a06, a11), a16, a21);
+        let c2 = xor3(xor3(a02, a07, a12), a17, a22);
+        let c3 = xor3(xor3(a03, a08, a13), a18, a23);
+        let c4 = xor3(xor3(a04, a09, a14), a19, a24);
 
         let d0 = _mm512_xor_si512(c4, _mm512_rol_epi64::<1>(c1));
         let d1 = _mm512_xor_si512(c0, _mm512_rol_epi64::<1>(c2));
@@ -322,74 +436,337 @@ unsafe fn keccak_p12_x8_avx512(states: &mut [State]) {
         let d3 = _mm512_xor_si512(c2, _mm512_rol_epi64::<1>(c4));
         let d4 = _mm512_xor_si512(c3, _mm512_rol_epi64::<1>(c0));
 
-        // Theta + Rho + Pi (unrolled with immediate rotation constants)
-        let b00 = _mm512_xor_si512(a[0], d0);
-        let b01 = _mm512_rol_epi64::<44>(_mm512_xor_si512(a[6], d1));
-        let b02 = _mm512_rol_epi64::<43>(_mm512_xor_si512(a[12], d2));
-        let b03 = _mm512_rol_epi64::<21>(_mm512_xor_si512(a[18], d3));
-        let b04 = _mm512_rol_epi64::<14>(_mm512_xor_si512(a[24], d4));
+        a00 = _mm512_xor_si512(a00, d0);
+        a05 = _mm512_xor_si512(a05, d0);
+        a10 = _mm512_xor_si512(a10, d0);
+        a15 = _mm512_xor_si512(a15, d0);
+        a20 = _mm512_xor_si512(a20, d0);
 
-        let b05 = _mm512_rol_epi64::<28>(_mm512_xor_si512(a[3], d3));
-        let b06 = _mm512_rol_epi64::<20>(_mm512_xor_si512(a[9], d4));
-        let b07 = _mm512_rol_epi64::<3>(_mm512_xor_si512(a[10], d0));
-        let b08 = _mm512_rol_epi64::<45>(_mm512_xor_si512(a[16], d1));
-        let b09 = _mm512_rol_epi64::<61>(_mm512_xor_si512(a[22], d2));
+        a01 = _mm512_xor_si512(a01, d1);
+        a06 = _mm512_xor_si512(a06, d1);
+        a11 = _mm512_xor_si512(a11, d1);
+        a16 = _mm512_xor_si512(a16, d1);
+        a21 = _mm512_xor_si512(a21, d1);
 
-        let b10 = _mm512_rol_epi64::<1>(_mm512_xor_si512(a[1], d1));
-        let b11 = _mm512_rol_epi64::<6>(_mm512_xor_si512(a[7], d2));
-        let b12 = _mm512_rol_epi64::<25>(_mm512_xor_si512(a[13], d3));
-        let b13 = _mm512_rol_epi64::<8>(_mm512_xor_si512(a[19], d4));
-        let b14 = _mm512_rol_epi64::<18>(_mm512_xor_si512(a[20], d0));
+        a02 = _mm512_xor_si512(a02, d2);
+        a07 = _mm512_xor_si512(a07, d2);
+        a12 = _mm512_xor_si512(a12, d2);
+        a17 = _mm512_xor_si512(a17, d2);
+        a22 = _mm512_xor_si512(a22, d2);
 
-        let b15 = _mm512_rol_epi64::<27>(_mm512_xor_si512(a[4], d4));
-        let b16 = _mm512_rol_epi64::<36>(_mm512_xor_si512(a[5], d0));
-        let b17 = _mm512_rol_epi64::<10>(_mm512_xor_si512(a[11], d1));
-        let b18 = _mm512_rol_epi64::<15>(_mm512_xor_si512(a[17], d2));
-        let b19 = _mm512_rol_epi64::<56>(_mm512_xor_si512(a[23], d3));
+        a03 = _mm512_xor_si512(a03, d3);
+        a08 = _mm512_xor_si512(a08, d3);
+        a13 = _mm512_xor_si512(a13, d3);
+        a18 = _mm512_xor_si512(a18, d3);
+        a23 = _mm512_xor_si512(a23, d3);
 
-        let b20 = _mm512_rol_epi64::<62>(_mm512_xor_si512(a[2], d2));
-        let b21 = _mm512_rol_epi64::<55>(_mm512_xor_si512(a[8], d3));
-        let b22 = _mm512_rol_epi64::<39>(_mm512_xor_si512(a[14], d4));
-        let b23 = _mm512_rol_epi64::<41>(_mm512_xor_si512(a[15], d0));
-        let b24 = _mm512_rol_epi64::<2>(_mm512_xor_si512(a[21], d1));
+        a04 = _mm512_xor_si512(a04, d4);
+        a09 = _mm512_xor_si512(a09, d4);
+        a14 = _mm512_xor_si512(a14, d4);
+        a19 = _mm512_xor_si512(a19, d4);
+        a24 = _mm512_xor_si512(a24, d4);
 
-        // Chi + Iota
-        a[0] = _mm512_xor_si512(chi(b00, b01, b02), _mm512_set1_epi64(rc as i64));
-        a[1] = chi(b01, b02, b03);
-        a[2] = chi(b02, b03, b04);
-        a[3] = chi(b03, b04, b00);
-        a[4] = chi(b04, b00, b01);
+        // Row 0 consumes (a00, a06, a12, a18, a24).
+        let b0 = a00;
+        let b1 = _mm512_rol_epi64::<44>(a06);
+        let b2 = _mm512_rol_epi64::<43>(a12);
+        let b3 = _mm512_rol_epi64::<21>(a18);
+        let b4 = _mm512_rol_epi64::<14>(a24);
+        let n00 = _mm512_xor_si512(chi(b0, b1, b2), _mm512_set1_epi64(rc as i64));
+        let n01 = chi(b1, b2, b3);
+        let n02 = chi(b2, b3, b4);
+        let n03 = chi(b3, b4, b0);
+        let n04 = chi(b4, b0, b1);
 
-        a[5] = chi(b05, b06, b07);
-        a[6] = chi(b06, b07, b08);
-        a[7] = chi(b07, b08, b09);
-        a[8] = chi(b08, b09, b05);
-        a[9] = chi(b09, b05, b06);
+        // Row 1 consumes (a03, a09, a10, a16, a22).
+        let b0 = _mm512_rol_epi64::<28>(a03);
+        let b1 = _mm512_rol_epi64::<20>(a09);
+        let b2 = _mm512_rol_epi64::<3>(a10);
+        let b3 = _mm512_rol_epi64::<45>(a16);
+        let b4 = _mm512_rol_epi64::<61>(a22);
+        let n05 = chi(b0, b1, b2);
+        let n06 = chi(b1, b2, b3);
+        let n07 = chi(b2, b3, b4);
+        let n08 = chi(b3, b4, b0);
+        let n09 = chi(b4, b0, b1);
 
-        a[10] = chi(b10, b11, b12);
-        a[11] = chi(b11, b12, b13);
-        a[12] = chi(b12, b13, b14);
-        a[13] = chi(b13, b14, b10);
-        a[14] = chi(b14, b10, b11);
+        // Row 2 consumes (a01, a07, a13, a19, a20).
+        let b0 = _mm512_rol_epi64::<1>(a01);
+        let b1 = _mm512_rol_epi64::<6>(a07);
+        let b2 = _mm512_rol_epi64::<25>(a13);
+        let b3 = _mm512_rol_epi64::<8>(a19);
+        let b4 = _mm512_rol_epi64::<18>(a20);
+        let n10 = chi(b0, b1, b2);
+        let n11 = chi(b1, b2, b3);
+        let n12 = chi(b2, b3, b4);
+        let n13 = chi(b3, b4, b0);
+        let n14 = chi(b4, b0, b1);
 
-        a[15] = chi(b15, b16, b17);
-        a[16] = chi(b16, b17, b18);
-        a[17] = chi(b17, b18, b19);
-        a[18] = chi(b18, b19, b15);
-        a[19] = chi(b19, b15, b16);
+        // Row 3 consumes (a04, a05, a11, a17, a23).
+        let b0 = _mm512_rol_epi64::<27>(a04);
+        let b1 = _mm512_rol_epi64::<36>(a05);
+        let b2 = _mm512_rol_epi64::<10>(a11);
+        let b3 = _mm512_rol_epi64::<15>(a17);
+        let b4 = _mm512_rol_epi64::<56>(a23);
+        let n15 = chi(b0, b1, b2);
+        let n16 = chi(b1, b2, b3);
+        let n17 = chi(b2, b3, b4);
+        let n18 = chi(b3, b4, b0);
+        let n19 = chi(b4, b0, b1);
 
-        a[20] = chi(b20, b21, b22);
-        a[21] = chi(b21, b22, b23);
-        a[22] = chi(b22, b23, b24);
-        a[23] = chi(b23, b24, b20);
-        a[24] = chi(b24, b20, b21);
+        // Row 4 consumes (a02, a08, a14, a15, a21).
+        let b0 = _mm512_rol_epi64::<62>(a02);
+        let b1 = _mm512_rol_epi64::<55>(a08);
+        let b2 = _mm512_rol_epi64::<39>(a14);
+        let b3 = _mm512_rol_epi64::<41>(a15);
+        let b4 = _mm512_rol_epi64::<2>(a21);
+        let n20 = chi(b0, b1, b2);
+        let n21 = chi(b1, b2, b3);
+        let n22 = chi(b2, b3, b4);
+        let n23 = chi(b3, b4, b0);
+        let n24 = chi(b4, b0, b1);
+
+        (
+            a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12,
+            a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24,
+        ) = (
+            n00, n01, n02, n03, n04, n05, n06, n07, n08, n09, n10, n11, n12,
+            n13, n14, n15, n16, n17, n18, n19, n20, n21, n22, n23, n24,
+        );
     }
 
+    *a = [
+        a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12,
+        a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24,
+    ];
+}
+
+/// Store 8 32-byte digests directly from `(a0, a1, a2, a3)` into `parents[0..8]` via 4 ZMM stores.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn store_digest32_x8_avx512(
+    a0: core::arch::x86_64::__m512i,
+    a1: core::arch::x86_64::__m512i,
+    a2: core::arch::x86_64::__m512i,
+    a3: core::arch::x86_64::__m512i,
+    parents: &mut [Digest32],
+) {
+    use core::arch::x86_64::*;
+    let t0 = _mm512_unpacklo_epi64(a0, a1);
+    let t1 = _mm512_unpackhi_epi64(a0, a1);
+    let t2 = _mm512_unpacklo_epi64(a2, a3);
+    let t3 = _mm512_unpackhi_epi64(a2, a3);
+
+    let q0 = _mm512_shuffle_i64x2::<0x44>(t0, t1);
+    let q1 = _mm512_shuffle_i64x2::<0xEE>(t0, t1);
+    let q2 = _mm512_shuffle_i64x2::<0x44>(t2, t3);
+    let q3 = _mm512_shuffle_i64x2::<0xEE>(t2, t3);
+
+    let idx_ev = _mm512_set_epi64(13, 12, 5, 4, 9, 8, 1, 0);
+    let idx_od = _mm512_set_epi64(15, 14, 7, 6, 11, 10, 3, 2);
+
+    let out01 = _mm512_permutex2var_epi64(q0, idx_ev, q2);
+    let out23 = _mm512_permutex2var_epi64(q0, idx_od, q2);
+    let out45 = _mm512_permutex2var_epi64(q1, idx_ev, q3);
+    let out67 = _mm512_permutex2var_epi64(q1, idx_od, q3);
+
+    let ptr = parents.as_mut_ptr().cast::<u64>();
+    // SAFETY: `parents.len() == 8`, so 32 writable `u64` entries (256 bytes).
+    unsafe {
+        _mm512_storeu_si512(ptr.cast(), out01);
+        _mm512_storeu_si512(ptr.add(8).cast(), out23);
+        _mm512_storeu_si512(ptr.add(16).cast(), out45);
+        _mm512_storeu_si512(ptr.add(24).cast(), out67);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn hash_nodes32_x8_avx512(children: &[Digest32], parents: &mut [Digest32]) {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(children.len(), 16);
+    debug_assert_eq!(parents.len(), 8);
+
+    let ptr = children.as_ptr().cast::<u64>();
+    // Each pair `(left, right)` is 64 contiguous bytes = 1 ZMM load.
+    // SAFETY: `children` holds 16 * 32 = 512 bytes = 8 ZMM vectors.
+    let rows: [__m512i; 8] = unsafe {
+        [
+            _mm512_loadu_si512(ptr.cast()),
+            _mm512_loadu_si512(ptr.add(8).cast()),
+            _mm512_loadu_si512(ptr.add(16).cast()),
+            _mm512_loadu_si512(ptr.add(24).cast()),
+            _mm512_loadu_si512(ptr.add(32).cast()),
+            _mm512_loadu_si512(ptr.add(40).cast()),
+            _mm512_loadu_si512(ptr.add(48).cast()),
+            _mm512_loadu_si512(ptr.add(56).cast()),
+        ]
+    };
+    let cols = transpose8x8_u64_avx512(rows);
+    let zero = _mm512_setzero_si512();
+    let mut a = [zero; 25];
+    a[..8].copy_from_slice(&cols);
+    a[8] = _mm512_set1_epi64(DOMAIN_NODE as i64);
+    a[16] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
+    keccak_p12_x8_avx512_core(&mut a);
+    unsafe { store_digest32_x8_avx512(a[0], a[1], a[2], a[3], parents) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn hash_salted_nodes_x8_avx512(
+    salt_lanes: &[u64; 4],
+    first_idx: u64,
+    children: &[Digest32],
+    parents: &mut [Digest32],
+) {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(children.len(), 16);
+    debug_assert_eq!(parents.len(), 8);
+
+    let ptr = children.as_ptr().cast::<u64>();
+    // SAFETY: `children` holds 16 * 32 = 512 bytes = 8 ZMM vectors.
+    let rows: [__m512i; 8] = unsafe {
+        [
+            _mm512_loadu_si512(ptr.cast()),
+            _mm512_loadu_si512(ptr.add(8).cast()),
+            _mm512_loadu_si512(ptr.add(16).cast()),
+            _mm512_loadu_si512(ptr.add(24).cast()),
+            _mm512_loadu_si512(ptr.add(32).cast()),
+            _mm512_loadu_si512(ptr.add(40).cast()),
+            _mm512_loadu_si512(ptr.add(48).cast()),
+            _mm512_loadu_si512(ptr.add(56).cast()),
+        ]
+    };
+    let cols = transpose8x8_u64_avx512(rows);
+    let zero = _mm512_setzero_si512();
+    let mut a = [zero; 25];
+    a[0] = _mm512_set1_epi64(salt_lanes[0] as i64);
+    a[1] = _mm512_set1_epi64(salt_lanes[1] as i64);
+    a[2] = _mm512_set1_epi64(salt_lanes[2] as i64);
+    a[3] = _mm512_set1_epi64(salt_lanes[3] as i64);
+    a[4] = _mm512_add_epi64(
+        _mm512_set1_epi64(first_idx as i64),
+        _mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0),
+    );
+    a[5..13].copy_from_slice(&cols);
+    a[13] = _mm512_set1_epi64(DOMAIN_SALTED_NODE as i64);
+    a[16] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
+    keccak_p12_x8_avx512_core(&mut a);
+    unsafe { store_digest32_x8_avx512(a[0], a[1], a[2], a[3], parents) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn hash_nodes_x8_avx512(children: &[Digest], parents: &mut [Digest]) {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(children.len(), 16);
+    debug_assert_eq!(parents.len(), 8);
+
+    // Each child pair is 100 bytes = 12 full u64 + 4 bytes + DOMAIN_NODE at byte 100 (13 words).
+    let mut words = [[0u64; 13]; 8];
+    for k in 0..8 {
+        let l = &children[2 * k];
+        let r = &children[2 * k + 1];
+        for i in 0..6 {
+            words[k][i] = u64::from_le_bytes(l[8 * i..8 * i + 8].try_into().unwrap());
+        }
+        // Word 6: bytes 48..50 of `l` (2 bytes) || bytes 0..6 of `r` (6 bytes).
+        words[k][6] = (l[48] as u64)
+            | ((l[49] as u64) << 8)
+            | ((r[0] as u64) << 16)
+            | ((r[1] as u64) << 24)
+            | ((r[2] as u64) << 32)
+            | ((r[3] as u64) << 40)
+            | ((r[4] as u64) << 48)
+            | ((r[5] as u64) << 56);
+        for i in 0..5 {
+            words[k][7 + i] = u64::from_le_bytes(r[6 + 8 * i..14 + 8 * i].try_into().unwrap());
+        }
+        // Word 12: bytes 46..50 of `r` (4 bytes) || DOMAIN_NODE at byte 4.
+        words[k][12] = (r[46] as u64)
+            | ((r[47] as u64) << 8)
+            | ((r[48] as u64) << 16)
+            | ((r[49] as u64) << 24)
+            | ((DOMAIN_NODE as u64) << 32);
+    }
+
+    let zero = _mm512_setzero_si512();
+    let mut a = [zero; 25];
+    // SAFETY: each `words[k]` has 13 `u64`s (loads of 8 words at offset 0 and 5 words at offset 8).
+    let lo_rows: [__m512i; 8] = unsafe { core::array::from_fn(|k| _mm512_loadu_si512(words[k].as_ptr().cast())) };
+    let hi_rows: [__m512i; 8] = unsafe {
+        core::array::from_fn(|k| _mm512_maskz_loadu_epi64(0x1F, words[k].as_ptr().add(8).cast()))
+    };
+    let lo_cols = transpose8x8_u64_avx512(lo_rows);
+    let hi_cols = transpose8x8_u64_avx512(hi_rows);
+    a[..8].copy_from_slice(&lo_cols);
+    a[8..13].copy_from_slice(&hi_cols[..5]);
+    a[16] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
+
+    keccak_p12_x8_avx512_core(&mut a);
+
+    // Transpose only the 7 output words (50 bytes = 6 full u64 + 2 bytes) back to 8 digests.
+    let out_rows = transpose8x8_u64_avx512([a[0], a[1], a[2], a[3], a[4], a[5], a[6], zero]);
     let mut tmp = [0u64; 8];
-    for lane in 0..25 {
-        unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast(), a[lane]) };
+    for k in 0..8 {
+        // SAFETY: `tmp` is 64 writable bytes.
+        unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast(), out_rows[k]) };
+        for i in 0..6 {
+            parents[k][8 * i..8 * i + 8].copy_from_slice(&tmp[i].to_le_bytes());
+        }
+        let tail = tmp[6].to_le_bytes();
+        parents[k][48] = tail[0];
+        parents[k][49] = tail[1];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn keccak_p12_x8_avx512(states: &mut [State]) {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(states.len(), 8);
+
+    // Three 8x8 SIMD transposes cover words 0..24; word 24 loads directly.
+    // SAFETY: each `states[k]` has 25 contiguous `u64` entries.
+    let r0 = unsafe { core::array::from_fn(|k| _mm512_loadu_si512(states[k].as_ptr().cast())) };
+    let r1 = unsafe { core::array::from_fn(|k| _mm512_loadu_si512(states[k].as_ptr().add(8).cast())) };
+    let r2 = unsafe { core::array::from_fn(|k| _mm512_loadu_si512(states[k].as_ptr().add(16).cast())) };
+    let c0 = transpose8x8_u64_avx512(r0);
+    let c1 = transpose8x8_u64_avx512(r1);
+    let c2 = transpose8x8_u64_avx512(r2);
+    let c24 = _mm512_set_epi64(
+        states[7][24] as i64,
+        states[6][24] as i64,
+        states[5][24] as i64,
+        states[4][24] as i64,
+        states[3][24] as i64,
+        states[2][24] as i64,
+        states[1][24] as i64,
+        states[0][24] as i64,
+    );
+
+    let mut a = [
+        c0[0], c0[1], c0[2], c0[3], c0[4], c0[5], c0[6], c0[7],
+        c1[0], c1[1], c1[2], c1[3], c1[4], c1[5], c1[6], c1[7],
+        c2[0], c2[1], c2[2], c2[3], c2[4], c2[5], c2[6], c2[7],
+        c24,
+    ];
+    keccak_p12_x8_avx512_core(&mut a);
+
+    let o0 = transpose8x8_u64_avx512([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+    let o1 = transpose8x8_u64_avx512([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
+    let o2 = transpose8x8_u64_avx512([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]]);
+    let mut last = [0u64; 8];
+    // SAFETY: `last` is 64 writable bytes and each `states[k]` is 25 writable `u64` entries.
+    unsafe {
+        _mm512_storeu_si512(last.as_mut_ptr().cast(), a[24]);
         for k in 0..8 {
-            states[k][lane] = tmp[k];
+            _mm512_storeu_si512(states[k].as_mut_ptr().cast(), o0[k]);
+            _mm512_storeu_si512(states[k].as_mut_ptr().add(8).cast(), o1[k]);
+            _mm512_storeu_si512(states[k].as_mut_ptr().add(16).cast(), o2[k]);
+            states[k][24] = last[k];
         }
     }
 }
@@ -857,6 +1234,61 @@ mod tests {
             for j in 0..pairs {
                 assert_eq!(got[j], hash_node(&children[2 * j], &children[2 * j + 1]), "pair {j}/{pairs}");
             }
+        }
+    }
+
+    #[test]
+    fn simd_hash_nodes32_and_salted_match_scalar() {
+        use crate::keccak::{DIGEST32_BYTES, hash_salted_node, turboshake256};
+        let mut rng = SplitMix64::new(0xCAFE_1234);
+        let salt = [0x3Cu8; 32];
+        for pairs in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 25] {
+            let children: Vec<Digest32> = (0..2 * pairs)
+                .map(|_| {
+                    let mut d = [0u8; DIGEST32_BYTES];
+                    for chunk in d.chunks_exact_mut(8) {
+                        chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+                    }
+                    d
+                })
+                .collect();
+            let mut got32 = vec![[0u8; DIGEST32_BYTES]; pairs];
+            hash_nodes32_batch(&children, &mut got32);
+            for j in 0..pairs {
+                let mut cat = [0u8; 64];
+                cat[..32].copy_from_slice(&children[2 * j]);
+                cat[32..].copy_from_slice(&children[2 * j + 1]);
+                let mut want = [0u8; DIGEST32_BYTES];
+                turboshake256(&cat, DOMAIN_NODE, &mut want);
+                assert_eq!(got32[j], want, "nodes32 pair {j}/{pairs}");
+            }
+
+            let mut got_salted = vec![[0u8; DIGEST32_BYTES]; pairs];
+            hash_salted_nodes_batch(&salt, 1024, &children, &mut got_salted);
+            for j in 0..pairs {
+                assert_eq!(
+                    got_salted[j],
+                    hash_salted_node(&salt, 1024 + j as u64, &children[2 * j], &children[2 * j + 1]),
+                    "salted pair {j}/{pairs}"
+                );
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx2") {
+            let orig: Vec<State> = (0..8).map(|_| [(); 25].map(|_| rng.next_u64())).collect();
+            let mut avx512_s = orig.clone();
+            let mut avx2_s = orig.clone();
+            let mut scalar_s = orig;
+            unsafe {
+                keccak_p12_x8_avx512(&mut avx512_s);
+                keccak_p12_x4_avx2(&mut avx2_s[..4]);
+                keccak_p12_x4_avx2(&mut avx2_s[4..]);
+            }
+            for s in &mut scalar_s {
+                keccak_p(s, 12);
+            }
+            assert_eq!(avx512_s, scalar_s, "avx512x8 vs scalar");
+            assert_eq!(avx2_s, scalar_s, "avx2x4 vs scalar");
         }
     }
 }

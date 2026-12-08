@@ -1,6 +1,9 @@
 //! Flat block-wide linear IVC prover, verifier, wire serialization, and optional
 //! `SlabAkitaProof` (`SPA1`) chain-tip wrapper. The step it recurses over (called `SpineStep`
-//! below) is the synthetic mixer of [`crate::stmt`], not a batch of receipts.
+//! below) absorbs `BATCH_LANES` conservation receipts into a receipt chain
+//! ([`crate::receipt_step`]): each is checked by the Lean-emitted slot circuit and hashed into
+//! the chain root on the step's Keccak coprocessor, and each step re-hashes the blocks behind
+//! `prev_state` and `genesis_state` to carry the last nullifier, balance, asset and anchor era.
 
 use dsig_binfield::BinTranscript;
 use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
@@ -15,7 +18,8 @@ use crate::circuit::{StepError, StepVk, synthesize_step_witness};
 use crate::circuit_layout::{
     CANOPY_DEPTH, CANOPY_LEAVES, ParentProofInput, STEP_PROTOCOL_LABEL,
 };
-use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, SyntheticMixerTx, STEP_STMT_BYTES, StepStmt, execute_synthetic_mixer_batch};
+use crate::receipt_step::{BushelReceipt, ReceiptChainTip, ReceiptStepError, execute_receipt_batch};
+use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_BYTES, StepStmt};
 use crate::unified::{UnifiedStepCo, UnifiedStepProof};
 
 /// Canonical 4-byte wire tag for [`SheetpanStepProof::to_bytes`].
@@ -224,14 +228,23 @@ impl SheetpanAkitaTipProof {
     }
 }
 
+/// The statement of the step that absorbs `receipts` from `prev`, the tip it reaches, and the
+/// parent proof in the form the witness filler takes.
 fn prepare_step_inputs(
     vk: &StepVk,
-    genesis_state: [u8; 32],
-    prev_state: [u8; 32],
-    txs: &[SyntheticMixerTx; BATCH_LANES],
+    genesis: &ReceiptChainTip,
+    prev: &ReceiptChainTip,
+    receipts: &[BushelReceipt; BATCH_LANES],
     parent: Option<&SheetpanStepProof>,
-) -> Result<(StepStmt, Option<ParentProofInput>), StepError> {
-    let (current_state, _) = execute_synthetic_mixer_batch(&prev_state, txs);
+) -> Result<(StepStmt, ReceiptChainTip, Option<ParentProofInput>), StepError> {
+    if !genesis.is_consistent() || !prev.is_consistent() {
+        return Err(StepError::Receipt(ReceiptStepError::BadOpening));
+    }
+    let genesis_state = genesis.state.root_bytes();
+    let prev_state = prev.state.root_bytes();
+    let absorbed = execute_receipt_batch(&genesis.params(), &prev.state, receipts).map_err(StepError::Receipt)?;
+    let tip = absorbed[BATCH_LANES - 1].tip;
+    let current_state = tip.state.root_bytes();
     let (height, total_txs, parent_input) = match parent {
         None => {
             if prev_state != genesis_state {
@@ -268,7 +281,7 @@ fn prepare_step_inputs(
         height,
         total_txs,
     };
-    Ok((stmt, parent_input))
+    Ok((stmt, tip, parent_input))
 }
 
 /// Low-level prover operating directly on a pre-built `words` table and statement (useful both
@@ -332,17 +345,21 @@ pub fn prove_sheetpan_step_from_witness(
 
 /// Prove one flat block-wide linear `SpineStep` (either genesis `parent = None`, or recursive step
 /// `parent = Some(prev_proof)` verifying `prev_proof` in-circuit under the identical [`StepVk`]).
+///
+/// `genesis` is the chain's genesis tip ([`crate::receipt_step::ReceiptChainParams::genesis_tip`])
+/// and `prev` the tip the step starts from (`genesis` itself at height `0`, else the tip
+/// returned with the parent proof). Returns the proof and the tip the step reaches.
 pub fn prove_sheetpan_step(
     vk: &StepVk,
-    genesis_state: [u8; 32],
-    prev_state: [u8; 32],
-    txs: &[SyntheticMixerTx; BATCH_LANES],
+    genesis: &ReceiptChainTip,
+    prev: &ReceiptChainTip,
+    receipts: &[BushelReceipt; BATCH_LANES],
     parent: Option<&SheetpanStepProof>,
     seed: [u8; 32],
-) -> Result<SheetpanStepProof, StepError> {
-    let (stmt, parent_input) = prepare_step_inputs(vk, genesis_state, prev_state, txs, parent)?;
-    let words = synthesize_step_witness(vk, &stmt, &prev_state, txs, parent_input.as_ref())?;
-    prove_sheetpan_step_from_witness(vk, &stmt, words, seed)
+) -> Result<(SheetpanStepProof, ReceiptChainTip), StepError> {
+    let (stmt, tip, parent_input) = prepare_step_inputs(vk, genesis, prev, receipts, parent)?;
+    let words = synthesize_step_witness(vk, &stmt, genesis, prev, receipts, parent_input.as_ref())?;
+    Ok((prove_sheetpan_step_from_witness(vk, &stmt, words, seed)?, tip))
 }
 
 /// Verify a pure-Keccak [`SheetpanStepProof`] against the fixed [`StepVk`].
@@ -391,14 +408,14 @@ pub fn verify_sheetpan_step(vk: &StepVk, proof: &SheetpanStepProof) -> Result<()
 /// while verifying a pure-Keccak parent [`SheetpanStepProof`] (or genesis when `parent = None`).
 pub fn prove_sheetpan_akita_tip(
     vk: &StepVk,
-    genesis_state: [u8; 32],
-    prev_state: [u8; 32],
-    txs: &[SyntheticMixerTx; BATCH_LANES],
+    genesis: &ReceiptChainTip,
+    prev: &ReceiptChainTip,
+    receipts: &[BushelReceipt; BATCH_LANES],
     parent: Option<&SheetpanStepProof>,
     seed: [u8; 32],
-) -> Result<SheetpanAkitaTipProof, StepError> {
-    let (stmt, parent_input) = prepare_step_inputs(vk, genesis_state, prev_state, txs, parent)?;
-    let words = synthesize_step_witness(vk, &stmt, &prev_state, txs, parent_input.as_ref())?;
+) -> Result<(SheetpanAkitaTipProof, ReceiptChainTip), StepError> {
+    let (stmt, tip, parent_input) = prepare_step_inputs(vk, genesis, prev, receipts, parent)?;
+    let words = synthesize_step_witness(vk, &stmt, genesis, prev, receipts, parent_input.as_ref())?;
 
     let akita_params = SlabAkitaParams::for_layout(&vk.layout)
         .ok_or_else(|| StepError::Prover("SlabAkitaParams unsupported for layout".into()))?;
@@ -443,7 +460,7 @@ pub fn prove_sheetpan_akita_tip(
         .open(&mut t)
         .map_err(|e| StepError::Prover(format!("akita open failed: {e:?}")))?;
 
-    Ok(SheetpanAkitaTipProof { stmt, akita, batch, keccak, canopy, unified })
+    Ok((SheetpanAkitaTipProof { stmt, akita, batch, keccak, canopy, unified }, tip))
 }
 
 /// Verify a compressed `Ring71` [`SheetpanAkitaTipProof`] (`SPA1`) against the fixed [`StepVk`].

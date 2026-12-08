@@ -32,7 +32,10 @@ use dsig_field::par;
 
 use crate::ext::{BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt, dot, dot_gf64, pair_products_c02, pair_products_c02_gf64, scale_slice};
 use crate::gf64::GF2_64;
-use crate::merkle::{MerkleTree, hash_leaf_ext, hash_leaf_gf64, hash_leaves, root_from_opening};
+use crate::merkle::{
+    MerkleTree, hash_leaf_ext, hash_leaf_gf64, hash_leaves_ext_batch, hash_leaves_gf64_batch,
+    root_from_opening,
+};
 use crate::poly::{StreamingEq, eq_table, fold, fold_gf64, mobius_gf64};
 use crate::transcript::BinTranscript;
 
@@ -430,8 +433,7 @@ impl BinProverState {
     /// Recompute the `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
     pub fn stage0_canopy(&self, depth: usize) -> Vec<Digest> {
         let f0 = 1usize << self.params.fold_schedule[0];
-        let num_fibers = self.code0.len() / f0;
-        let digests = hash_leaves(num_fibers, |j| hash_leaf_gf64(&self.code0[j * f0..(j + 1) * f0]));
+        let digests = hash_leaves_gf64_batch(&self.code0, f0);
         canopy_from_leaves(&digests, depth)
     }
 }
@@ -637,8 +639,7 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
     let subs = Subspaces::new(d0, params.word_vars);
     let code0 = additive_fft(&coeffs, d0, &subs);
     let f0 = 1usize << params.fold_schedule[0];
-    let num_fibers = code0.len() / f0;
-    let digests = hash_leaves(num_fibers, |j| hash_leaf_gf64(&code0[j * f0..(j + 1) * f0]));
+    let digests = hash_leaves_gf64_batch(&code0, f0);
     let tree0 = MerkleTree::new(digests);
     let commitment = BinCommitment { root: tree0.root() };
     (
@@ -657,31 +658,48 @@ pub fn powers_alpha(alpha: BinExt) -> [BinExt; 320] {
     out
 }
 
-/// Apply the `F_2`-linear map `phi_alpha : E -> E` (`gamma_k -> alpha^k`) via 40 byte LUTs.
-/// Heap-allocated: 400 KiB is too large for the 1 MiB stack a `wasm32` module starts with.
-pub(crate) struct PhiLut(Box<[[BinExt; 256]; 40]>);
+/// Apply an `F_2`-linear map `phi : BinExt -> BinExt` (`gamma_k -> pows[k]`) via five limb
+/// [`crate::poly::WordBitMap`]s (`12.8 KiB` GFNI+VBMI bit-matrix on AVX-512+GFNI CPUs, or
+/// sparse-aware byte LUTs on fallback targets).
+pub(crate) struct PhiLut([crate::poly::WordBitMap; 5]);
 
 impl PhiLut {
     pub(crate) fn new(pows: &[BinExt; 320]) -> Self {
-        let mut lut: Box<[[BinExt; 256]; 40]> =
-            vec![[BinExt::ZERO; 256]; 40].into_boxed_slice().try_into().expect("40 rows");
-        for b in 0..40 {
-            for m in 1usize..256 {
-                let bit = m.trailing_zeros() as usize;
-                lut[b][m] = lut[b][m & (m - 1)] ^ pows[8 * b + bit];
-            }
-        }
-        Self(lut)
+        let maps = core::array::from_fn(|limb| {
+            let slice: &[BinExt; 64] = pows[64 * limb..64 * (limb + 1)].try_into().expect("64 entries");
+            crate::poly::WordBitMap::new(slice)
+        });
+        Self(maps)
     }
 
     #[inline(always)]
     pub(crate) fn apply(&self, x: BinExt) -> BinExt {
-        let bytes = x.to_bytes();
-        let mut acc = BinExt::ZERO;
-        for b in 0..40 {
-            acc ^= self.0[b][bytes[b] as usize];
+        self.0[0].eval(x.0[0].0)
+            ^ self.0[1].eval(x.0[1].0)
+            ^ self.0[2].eval(x.0[2].0)
+            ^ self.0[3].eval(x.0[3].0)
+            ^ self.0[4].eval(x.0[4].0)
+    }
+
+    /// Evaluate `dst[i] ^= self.apply(src[i])` across slices in 8-wide GFNI batches.
+    pub(crate) fn apply_xor_slice(&self, src: &[BinExt], dst: &mut [BinExt]) {
+        debug_assert_eq!(src.len(), dst.len());
+        let n = src.len();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            for limb in 0..5 {
+                let words: [u64; 8] = core::array::from_fn(|k| src[i + k].0[limb].0);
+                let out = self.0[limb].eval8(&words);
+                for k in 0..8 {
+                    dst[i + k] ^= out[k];
+                }
+            }
+            i += 8;
         }
-        acc
+        while i < n {
+            dst[i] ^= self.apply(src[i]);
+            i += 1;
+        }
     }
 }
 
@@ -1293,8 +1311,7 @@ fn open_pre_and_post(
         if stage_idx + 1 < params.fold_schedule.len() {
             let next_fold = params.fold_schedule[stage_idx + 1];
             let f_width = 1usize << next_fold;
-            let n_fib = code_ext.len() / f_width;
-            let leaf_digests = hash_leaves(n_fib, |j| hash_leaf_ext(&code_ext[j * f_width..(j + 1) * f_width]));
+            let leaf_digests = hash_leaves_ext_batch(&code_ext, f_width);
             if let Some(depth) = canopy_depth {
                 canopies.push(canopy_from_leaves(&leaf_digests, depth));
             }
@@ -1926,5 +1943,36 @@ mod tests {
         assert!(q20.qrom_bits >= 128.0);
         // 10 bits / 0.9125 bits per query = ~11 queries saved (NOT 22!).
         assert!(q0.queries - q20.queries <= 12 && q0.queries - q20.queries >= 10);
+    }
+
+    #[test]
+    fn phi_lut_batch_matches_direct_bit_sum() {
+        let mut rng = SplitMix64::new(0x9A1_7070);
+        let alpha = BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+        let pows = powers_alpha(alpha);
+        let lut = PhiLut::new(&pows);
+        let xs: Vec<BinExt> = (0..37)
+            .map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64()))))
+            .collect();
+        let want: Vec<BinExt> = xs
+            .iter()
+            .map(|&x| {
+                let mut acc = BinExt::ZERO;
+                for k in 0..320 {
+                    if x.bit(k) == 1 {
+                        acc ^= pows[k];
+                    }
+                }
+                acc
+            })
+            .collect();
+        for (&x, &w) in xs.iter().zip(&want) {
+            assert_eq!(lut.apply(x), w);
+        }
+        let mut got = vec![BinExt::ONE; xs.len()];
+        lut.apply_xor_slice(&xs, &mut got);
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(*g, BinExt::ONE ^ *w);
+        }
     }
 }

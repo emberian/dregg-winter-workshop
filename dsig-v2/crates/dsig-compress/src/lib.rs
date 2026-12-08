@@ -29,6 +29,7 @@ pub mod batch;
 pub mod bridge;
 pub mod labinius71;
 pub mod leanxmss;
+pub mod slab_circuit_slbz;
 pub mod wrap;
 
 pub use batch::{BatchError, BatchProof, BinClaim, prove_batch, verify_batch};
@@ -49,14 +50,21 @@ pub use labinius71::{
     SlabLaBinius71ZkParams, SlabLaBinius71ZkProof, SlabLaBinius71ZkProver,
     SlabLaBinius71ZkShape, SlabLaBinius71ZkVerifier, Tier0ClientTranscript,
     Tier0FoldedSubmission, ZK_PARITY_ABORT_LOG2, ZkBinaryCoins, ZkBinaryView,
+    ZkSlabLaBinius71Error, ZkSlabLaBinius71Prover, ZkSlabLaBinius71Verifier,
     aggregate_labinius71_into_single_outer_lab, aggregate_valid_subset, bind_slab_labinius71, bind_slab_labinius71_zk,
     bind_tier0_for_aggregation, commit_raw_r243_leaves, commit_raw_r243_leaves_zk,
     commit_slab_labinius71, commit_slab_labinius71_os, commit_slab_labinius71_zk,
     commit_slab_labinius71_zk_os, commit_tier0_for_aggregation,
     gf162_mask_value, prove_slab_labinius71, prove_slab_labinius71_raw_leaves,
     prove_slab_labinius71_zk, prove_slab_labinius71_zk_raw_leaves, root_hermite_delta0_ring243,
-    simulate_zk_binary_view, sis_rank_ring243_for_tier, submit_tier0_folded_opening,
-    verify_aggregated_labinius71, verify_aggregated_labinius71_subset, verify_slab_labinius71, verify_slab_labinius71_zk,
+    simulate_zk_binary_view, sis_rank_ring243_for_tier, slbz_cop_bits_len, slbz_cop_mask_slots,
+    submit_tier0_folded_opening, verify_aggregated_labinius71, verify_aggregated_labinius71_subset,
+    verify_slab_labinius71, verify_slab_labinius71_zk,
+};
+pub use dsig_lattice_pcs::ring71::SecurityTier;
+pub use slab_circuit_slbz::{
+    SLAB_CIRCUIT_SLBZ_MAGIC, SlabCircuitSlbzBytes, SlabCircuitSlbzError, SlabCircuitSlbzProof,
+    prove_slab_circuit_slbz_v2, slab_circuit_slbz_params, verify_slab_circuit_slbz_v2,
 };
 pub use wrap::{
     DEFAULT_SLAB_BRIDGE_L2, SLAB_AKITA_MAGIC, SlabAkitaBytes, SlabAkitaCommitState,

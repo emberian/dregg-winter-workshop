@@ -8,7 +8,8 @@ use dsig_solana_sbf::keccak::{Digest, HostKeccak256};
 use dsig_solana_sbf::mmr::{hash_stmt_leaf, host::HostMmr};
 use dsig_solana_sbf::pcs::TIER_EVERYDAY80;
 use dsig_solana_sbf::prover::{
-    LeanWprgBuilder, encode_vk_payload, prove_solana_slab, prove_solana_slab_batch,
+    LeanWprgBuilder, encode_batched_statements, encode_vk_payload, prove_solana_slab,
+    prove_solana_slab_batch, solve_lean_wprg_trace,
 };
 use dsig_solana_sbf::slab::{
     DEFAULT_ROW_CHUNK, PROOF_HEADER_BYTES, STEP_BF_SUMCHECK, STEP_BF_WFINAL, STEP_DONE,
@@ -17,11 +18,12 @@ use dsig_solana_sbf::slab::{
     STEP_WPRG_WEIGHTS, compute_statements_root, parse_batched_pub_io, verify_crank_step,
 };
 use dsig_solana_sbf::wire::*;
-use dsig_solana_sbf::wprg::{LeanShiftOp, VkView};
+use dsig_solana_sbf::wprg::{LeanShiftOp, VkView, WprgView};
 use litesvm::{
     LiteSVM,
     types::{FailedTransactionMetadata, TransactionMetadata, TransactionResult},
 };
+use sha2::{Digest as _, Sha256};
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::{AccountMeta, Instruction};
@@ -166,234 +168,108 @@ fn build_zklean_word_shout_circuit() -> (Vec<u8>, Digest, Vec<u64>, Vec<(u16, u6
     build_zklean_word_shout_instance(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3211)
 }
 
-/// Build the full `PanZk/Layerless/WprgEmit.lean` `K = 4` multi-asset conservation kernel
-/// plus 4 `ShoutRead` asset-tier lookups (`word_vars = 9`).
-fn build_conservation_k4_with_shout() -> (Vec<u8>, Digest, Vec<u64>, Vec<(u16, u64)>) {
-    let mut tier_table = vec![1u64; 256];
-    tier_table[1] = 2;
-    tier_table[9] = 5;
+/// `WPRG` v1 bytes of `PanZk.Layerless.WprgEmit.conservationKernelWprg`, the `K = 4` multi-asset
+/// conservation kernel compiled by `compileWordRegion` (`panzk-zkvm-emit layerless-conservation`).
+const CONSERVATION_K4_WPROG: &[u8] =
+    include_bytes!("../../../../panzk/crates/panzk-zkvm/artifacts/conservation_k4.wprog");
 
-    let honest_env: [u64; 25] = [
-        0, 0, 0, 0, 0, 0, 0, 1, 2,
-        1, 7, 0, 1,
-        1, 5, 1, 0,
-        9, 40, 0, 1,
-        9, 40, 1, 0,
-    ];
+const CONSERVATION_K4_SHA256: &str =
+    "295bc340fe68b922b39a4df79a48f4fe00994728b1ec18f1e5881ee74c6d2d73";
 
-    struct K4Builder {
-        b: LeanWprgBuilder,
-        env: [usize; 25],
-        vals: Vec<u64>,
-    }
-    impl K4Builder {
-        fn new(init: [u64; 25]) -> Self {
-            Self {
-                b: LeanWprgBuilder::new(25),
-                env: core::array::from_fn(|i| i),
-                vals: init.to_vec(),
-            }
-        }
-        fn alloc(&mut self, v: u64) -> usize {
-            let id = self.b.alloc_word();
-            self.vals.push(v);
-            id
-        }
-        fn add(&mut self, x: usize, y: usize) -> usize {
-            let s = self.alloc(self.vals[x].wrapping_add(self.vals[y]));
-            self.b.push_row(
-                0,
-                vec![(y, LeanShiftOp::Sll(1)), (s, LeanShiftOp::Sll(1))],
-                0,
-                vec![(x, LeanShiftOp::Sll(1)), (s, LeanShiftOp::Sll(1))],
-                0,
-                vec![
-                    (x, LeanShiftOp::Sll(1)),
-                    (y, LeanShiftOp::Sll(1)),
-                    (s, LeanShiftOp::Sll(1)),
-                    (x, LeanShiftOp::Id),
-                    (y, LeanShiftOp::Id),
-                    (s, LeanShiftOp::Id),
-                ],
-            );
-            s
-        }
-        fn ltu(&mut self, x: usize, y: usize) -> usize {
-            let bw = self.alloc(borrow64_word(self.vals[x], self.vals[y]));
-            self.b.push_row(
-                0,
-                vec![(x, LeanShiftOp::Id), (y, LeanShiftOp::Id)],
-                0,
-                vec![(y, LeanShiftOp::Id), (bw, LeanShiftOp::Sll(1))],
-                0,
-                vec![(bw, LeanShiftOp::Sll(1)), (bw, LeanShiftOp::Id)],
-            );
-            let q = self.alloc(u64::from(self.vals[x] < self.vals[y]));
-            self.b.push_row(0, vec![], 0, vec![], 0, vec![(q, LeanShiftOp::Id), (bw, LeanShiftOp::Srl(63))]);
-            q
-        }
-        fn eq_w(&mut self, x: usize, y: usize) -> usize {
-            let z = self.vals[x] ^ self.vals[y];
-            let bw = self.alloc(borrow64_word(0, z));
-            self.b.push_row(
-                0,
-                vec![(x, LeanShiftOp::Id), (y, LeanShiftOp::Id)],
-                0,
-                vec![(x, LeanShiftOp::Id), (y, LeanShiftOp::Id), (bw, LeanShiftOp::Sll(1))],
-                0,
-                vec![(bw, LeanShiftOp::Sll(1)), (bw, LeanShiftOp::Id)],
-            );
-            let q = self.alloc(u64::from(self.vals[x] == self.vals[y]));
-            self.b.push_row(0, vec![], 0, vec![], 1, vec![(q, LeanShiftOp::Id), (bw, LeanShiftOp::Srl(63))]);
-            q
-        }
-        fn eq_zero(&mut self, x: usize) -> usize {
-            let bw = self.alloc(borrow64_word(0, self.vals[x]));
-            self.b.push_row(
-                0,
-                vec![(x, LeanShiftOp::Id)],
-                0,
-                vec![(x, LeanShiftOp::Id), (bw, LeanShiftOp::Sll(1))],
-                0,
-                vec![(bw, LeanShiftOp::Sll(1)), (bw, LeanShiftOp::Id)],
-            );
-            let q = self.alloc(u64::from(self.vals[x] == 0));
-            self.b.push_row(0, vec![], 0, vec![], 1, vec![(q, LeanShiftOp::Id), (bw, LeanShiftOp::Srl(63))]);
-            q
-        }
-        fn bit_and(&mut self, x: usize, y: usize) -> usize {
-            let r = self.alloc(self.vals[x] & self.vals[y]);
-            self.b.push_row(0, vec![(x, LeanShiftOp::Id)], 0, vec![(y, LeanShiftOp::Id)], 0, vec![(r, LeanShiftOp::Id)]);
-            r
-        }
-        fn bit_or(&mut self, x: usize, y: usize) -> usize {
-            let r = self.alloc(self.vals[x] | self.vals[y]);
-            self.b.push_row(
-                u64::MAX,
-                vec![(x, LeanShiftOp::Id)],
-                u64::MAX,
-                vec![(y, LeanShiftOp::Id)],
-                u64::MAX,
-                vec![(r, LeanShiftOp::Id)],
-            );
-            r
-        }
-        fn const_w(&mut self, c: u64) -> usize {
-            let w = self.alloc(c);
-            self.b.push_row(0, vec![], 0, vec![], c, vec![(w, LeanShiftOp::Id)]);
-            w
-        }
-        fn mux_nz(&mut self, cond: usize, t_w: usize, e_w: usize) -> usize {
-            let bw = self.alloc(borrow64_word(0, self.vals[cond]));
-            self.b.push_row(
-                0,
-                vec![(cond, LeanShiftOp::Id)],
-                0,
-                vec![(cond, LeanShiftOp::Id), (bw, LeanShiftOp::Sll(1))],
-                0,
-                vec![(bw, LeanShiftOp::Sll(1)), (bw, LeanShiftOp::Id)],
-            );
-            let out_v = if self.vals[cond] != 0 { self.vals[t_w] } else { self.vals[e_w] };
-            let out = self.alloc(out_v);
-            self.b.push_row(
-                0,
-                vec![(bw, LeanShiftOp::Sar(63))],
-                0,
-                vec![(t_w, LeanShiftOp::Id), (e_w, LeanShiftOp::Id)],
-                0,
-                vec![(out, LeanShiftOp::Id), (e_w, LeanShiftOp::Id)],
-            );
-            out
-        }
-        fn add_to(&mut self, lo_slot: usize, hi_slot: usize, m_slot: usize) -> (usize, usize) {
-            let lo2 = self.add(self.env[lo_slot], self.env[m_slot]);
-            let carry = self.ltu(lo2, self.env[m_slot]);
-            let hi2 = self.add(self.env[hi_slot], carry);
-            (lo2, hi2)
-        }
-        fn add_leg(&mut self, i: usize) {
-            let m_slot = 10 + 4 * i;
-            let is_out = self.env[11 + 4 * i];
-            let (d_lo, d_hi) = self.add_to(2, 3, m_slot);
-            let (c_lo, c_hi) = self.add_to(0, 1, m_slot);
-            let (oc0, oc1, od0, od1) = (self.env[0], self.env[1], self.env[2], self.env[3]);
-            self.env[0] = self.mux_nz(is_out, oc0, c_lo);
-            self.env[1] = self.mux_nz(is_out, oc1, c_hi);
-            self.env[2] = self.mux_nz(is_out, d_lo, od0);
-            self.env[3] = self.mux_nz(is_out, d_hi, od1);
-        }
-        fn close_run(&mut self, a_slot: usize) {
-            let is_nat = self.eq_w(self.env[a_slot], self.env[7]);
-            let (d_lo, d_hi) = self.add_to(2, 3, 8);
-            let one = self.const_w(1);
-            let zero = self.const_w(0);
-            let (od0, od1, os) = (self.env[2], self.env[3], self.env[5]);
-            self.env[2] = self.mux_nz(is_nat, d_lo, od0);
-            self.env[3] = self.mux_nz(is_nat, d_hi, od1);
-            self.env[5] = self.mux_nz(is_nat, one, os);
-            let eq0 = self.eq_w(self.env[0], self.env[2]);
-            let ok1 = self.bit_and(self.env[4], eq0);
-            let eq1 = self.eq_w(self.env[1], self.env[3]);
-            self.env[4] = self.bit_and(ok1, eq1);
-            self.env[0] = zero;
-            self.env[1] = zero;
-            self.env[2] = zero;
-            self.env[3] = zero;
-        }
-    }
+/// `STEP_WPRG_WEIGHTS` row chunk keeping each crank over the 440-row kernel under `1.4M CU`.
+const CONSERVATION_K4_ROW_CHUNK: u16 = 224;
 
-    let mut kb = K4Builder::new(honest_env);
-    let zero = kb.const_w(0);
-    let one = kb.const_w(1);
-    kb.env[0] = zero;
-    kb.env[1] = zero;
-    kb.env[2] = zero;
-    kb.env[3] = zero;
-    kb.env[4] = one;
-    kb.env[5] = zero;
-    for i in 0..3 {
-        kb.add_leg(i);
-        let same = kb.env[12 + 4 * i];
-        let saved = kb.env;
-        let eq_next = kb.eq_w(kb.env[9 + 4 * i], kb.env[13 + 4 * i]);
-        let ok_cont = kb.bit_and(kb.env[4], eq_next);
-        kb.close_run(9 + 4 * i);
-        let lt_next = kb.ltu(kb.env[9 + 4 * i], kb.env[13 + 4 * i]);
-        let ok_close = kb.bit_and(kb.env[4], lt_next);
-        let closed = kb.env;
-        kb.env[0] = kb.mux_nz(same, saved[0], closed[0]);
-        kb.env[1] = kb.mux_nz(same, saved[1], closed[1]);
-        kb.env[2] = kb.mux_nz(same, saved[2], closed[2]);
-        kb.env[3] = kb.mux_nz(same, saved[3], closed[3]);
-        kb.env[4] = kb.mux_nz(same, ok_cont, ok_close);
-        kb.env[5] = kb.mux_nz(same, saved[5], closed[5]);
-    }
-    kb.add_leg(3);
-    kb.close_run(21);
-    let fee_z = kb.eq_zero(kb.env[8]);
-    let seen_or = kb.bit_or(kb.env[5], fee_z);
-    kb.env[4] = kb.bit_and(kb.env[4], seen_or);
+/// Input words `7` (native asset id) and `8` (burned fee) of the kernel's 25-word environment.
+const CONSERVATION_NATIVE_WORD: usize = 7;
+const CONSERVATION_FEE_WORD: usize = 8;
 
-    let mut shout_pairs = Vec::new();
-    for i in 0..4 {
-        let asset_word = 9 + 4 * i;
-        let tier_word = kb.alloc(tier_table[kb.vals[asset_word] as usize]);
-        shout_pairs.push((asset_word as u16, tier_word as u16));
-    }
+/// Lean `honestEnv`: native asset `1`, fee `2`; legs `(1, 7, in)`, `(1, 5, out)`, `(9, 40, in)`,
+/// `(9, 40, out)` declared as runs `{0, 1}` and `{2, 3}` (`tooth_honest_accepted`).
+const CONSERVATION_HONEST_ENV: [u64; 25] = [
+    0, 0, 0, 0, 0, 0, 0, 1, 2,
+    1, 7, 0, 1,
+    1, 5, 1, 0,
+    9, 40, 0, 1,
+    9, 40, 1, 0,
+];
 
-    let verdict_word = kb.env[4];
-    assert_eq!(kb.vals[verdict_word], 1, "honest conservation verdict must be 1");
-    kb.b.output_offset = verdict_word;
-    kb.b.output_words = 1;
+/// Lean `splitEnv`: the same turn with the native asset split into two runs and the boundary
+/// `1 <= 1` (`tooth_split_rejected`).
+const CONSERVATION_SPLIT_ENV: [u64; 25] = [
+    0, 0, 0, 0, 0, 0, 0, 1, 2,
+    1, 7, 0, 0,
+    1, 5, 1, 0,
+    9, 40, 0, 1,
+    9, 40, 1, 0,
+];
 
-    let wprg = kb.b.encode();
-    let (vk_payload, vk_digest) = encode_vk_payload(&wprg, &shout_pairs, &tier_table);
+/// Parse the pinned Lean artifact through the verifier's own `WprgView`.
+fn conservation_k4_wprg() -> WprgView<'static> {
+    let digest = Sha256::digest(CONSERVATION_K4_WPROG);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, CONSERVATION_K4_SHA256, "conservation_k4.wprog must be Lean's conservationKernelWprg");
+    let wprg = WprgView::parse(CONSERVATION_K4_WPROG).expect("Lean WPRG v1 bytes parse");
+    // `PanZk.Layerless.WprgEmit.conservationCircuit_shape`.
+    assert_eq!(
+        (wprg.num_words, wprg.input_words, wprg.output_offset, wprg.output_words, wprg.num_and_rows),
+        (465, 25, 440, 25, 440)
+    );
+    wprg
+}
+
+/// The Lean `K = 4` conservation kernel as a `WprgVk` (no `ShoutRead`: the compiled kernel has
+/// no lookups), the full word trace of `env`, and the public words: native asset, fee, and the
+/// verdict word `output_offset + 4` as computed by the circuit. Leg words stay private.
+fn conservation_k4_instance(env: &[u64; 25]) -> (Vec<u8>, Digest, Vec<u64>, Vec<(u16, u64)>) {
+    let wprg = conservation_k4_wprg();
+    let witness = solve_lean_wprg_trace(&wprg, env).expect("compiled kernel rows are causal");
+    assert!(wprg.eval_check(&witness));
+    let verdict_word = wprg.output_offset + 4;
+    let (vk_payload, vk_digest) = encode_vk_payload(CONSERVATION_K4_WPROG, &[], &[]);
     let pub_words = vec![
-        (7u16, honest_env[7]),
-        (8u16, honest_env[8]),
-        (verdict_word as u16, 1u64),
+        (CONSERVATION_NATIVE_WORD as u16, env[CONSERVATION_NATIVE_WORD]),
+        (CONSERVATION_FEE_WORD as u16, env[CONSERVATION_FEE_WORD]),
+        (verdict_word as u16, witness[verdict_word]),
     ];
-    (vk_payload, vk_digest, kb.vals, pub_words)
+    (vk_payload, vk_digest, witness, pub_words)
+}
+
+fn conservation_k4_honest() -> (Vec<u8>, Digest, Vec<u64>, Vec<(u16, u64)>) {
+    let inst = conservation_k4_instance(&CONSERVATION_HONEST_ENV);
+    assert_eq!(inst.3[2].1, 1, "honestEnv verdict must be 1");
+    inst
+}
+
+/// Run the no-std verifier on the host over a frozen stage built from `proof_bytes`.
+fn host_verify(
+    vk_payload: &[u8],
+    vk_digest: Digest,
+    statements_root: Digest,
+    batch_count: u16,
+    tier: u8,
+    proof_bytes: &[u8],
+) -> Result<usize, u32> {
+    let vk_view = VkView::parse(vk_payload).unwrap();
+    let mut stage = vec![0u8; STAGE_PAYLOAD_OFF + proof_bytes.len()];
+    stage[0..8].copy_from_slice(STAGE_MAGIC);
+    stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&vk_digest);
+    stage[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&statements_root);
+    stage[STAGE_TIER] = tier;
+    stage[STAGE_PHASE] = PHASE_FROZEN;
+    stage[STAGE_PROOF_LEN..STAGE_WRITTEN].copy_from_slice(&(proof_bytes.len() as u32).to_le_bytes());
+    stage[STAGE_BATCH_COUNT..STAGE_RESERVED].copy_from_slice(&batch_count.to_le_bytes());
+    stage[STAGE_PAYLOAD_OFF..].copy_from_slice(proof_bytes);
+
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if verify_crank_step(&HostKeccak256, &vk_view, &mut stage, DEFAULT_ROW_CHUNK)? {
+            break;
+        }
+        assert!(steps <= 24);
+    }
+    assert_eq!(stage[STAGE_PHASE], PHASE_VERIFIED);
+    Ok(steps)
 }
 
 fn assert_receipt(
@@ -585,11 +461,12 @@ impl SvmHarness {
         vk_pda: Address,
         stage_pda: Address,
         schedule: &[(u8, &str)],
+        row_chunk: u16,
         verbose: bool,
     ) -> Vec<u64> {
         let mut cus = Vec::with_capacity(schedule.len());
         for &(max_steps, label) in schedule {
-            let meta = self.crank(vk_pda, stage_pda, max_steps, DEFAULT_ROW_CHUNK as u16)
+            let meta = self.crank(vk_pda, stage_pda, max_steps, row_chunk)
                 .unwrap_or_else(|e| panic!("crank [{label}] failed: {e:?}"));
             assert!(
                 meta.compute_units_consumed <= 1_400_000,
@@ -637,7 +514,7 @@ fn step_name(step: u8, tree: u8) -> String {
 #[test]
 fn host_prover_and_nostd_verifier_roundtrip_single_and_batched() {
     let (vk1, d1, w1, p1) = build_zklean_word_shout_circuit();
-    let (vk2, d2, w2, p2) = build_conservation_k4_with_shout();
+    let (vk2, d2, w2, p2) = conservation_k4_honest();
 
     // Build B = 4 distinct zkLean instances sharing ONE WprgVk!
     let mut b4_w = Vec::new();
@@ -664,29 +541,15 @@ fn host_prover_and_nostd_verifier_roundtrip_single_and_batched() {
     for (name, vk_payload, vk_digest, proved) in cases {
         assert_eq!(proved.vk_digest, vk_digest);
         let vk_view = VkView::parse(vk_payload).unwrap();
-        let mut stage = vec![0u8; STAGE_PAYLOAD_OFF + proved.proof_bytes.len()];
-        stage[0..8].copy_from_slice(STAGE_MAGIC);
-        stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&proved.vk_digest);
-        stage[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&proved.statements_root);
-        stage[STAGE_TIER] = proved.security_tier;
-        stage[STAGE_PHASE] = PHASE_FROZEN;
-        stage[STAGE_PROOF_LEN..STAGE_WRITTEN]
-            .copy_from_slice(&(proved.proof_bytes.len() as u32).to_le_bytes());
-        stage[STAGE_BATCH_COUNT..STAGE_RESERVED]
-            .copy_from_slice(&proved.batch_count.to_le_bytes());
-        stage[STAGE_PAYLOAD_OFF..].copy_from_slice(&proved.proof_bytes);
-
-        let mut steps = 0usize;
-        loop {
-            steps += 1;
-            let done = verify_crank_step(&HostKeccak256, &vk_view, &mut stage, DEFAULT_ROW_CHUNK)
-                .unwrap_or_else(|e| panic!("{name} failed at substep {steps}: err={e}"));
-            if done {
-                break;
-            }
-            assert!(steps <= 24);
-        }
-        assert_eq!(stage[STAGE_PHASE], PHASE_VERIFIED);
+        let steps = host_verify(
+            vk_payload,
+            proved.vk_digest,
+            proved.statements_root,
+            proved.batch_count,
+            proved.security_tier,
+            &proved.proof_bytes,
+        )
+        .unwrap_or_else(|e| panic!("{name} rejected: err={e}"));
         println!(
             "[host] {name}: B={}, words={}, rows={}, shout_reads={}, proof={} B ({:.2} KiB, {:.2} KiB/stmt), substeps={steps}",
             proved.batch_count,
@@ -698,6 +561,39 @@ fn host_prover_and_nostd_verifier_roundtrip_single_and_batched() {
             proved.proof_bytes.len() as f64 / (1024.0 * proved.batch_count as f64),
         );
     }
+}
+
+/// The Lean kernel's split-run rejection carried through the verifier: `splitEnv` drives the
+/// verdict word to `0`, an honest proof of that verdict verifies, and the same proof with the
+/// public verdict forged to `1` (statements root recomputed to match) is rejected.
+#[test]
+fn host_conservation_k4_split_run_verdict_cannot_be_forged() {
+    let (vk, vk_digest, witness, pub_words) = conservation_k4_instance(&CONSERVATION_SPLIT_ENV);
+    let verdict_word = pub_words[2].0 as usize;
+    assert_eq!(witness[verdict_word], 0, "splitEnv verdict must be 0 (tooth_split_rejected)");
+
+    let proved = prove_solana_slab(&vk, &witness, &pub_words, 0xD4E5_F607);
+    host_verify(&vk, vk_digest, proved.statements_root, 1, proved.security_tier, &proved.proof_bytes)
+        .expect("honest verdict-0 statement verifies");
+
+    // Single `pub_io` block: `[count: u16]` then `(word: u16, value: u64)` entries; the verdict is
+    // entry 2, its value's low byte at `2 + 2 * 10 + 2`.
+    let verdict_val_off = PROOF_HEADER_BYTES + 2 + 2 * 10 + 2;
+    let mut forged = proved.proof_bytes.clone();
+    assert_eq!(forged[verdict_val_off], 0);
+    forged[verdict_val_off] = 1;
+    let (log_b, pub_blocks) = parse_batched_pub_io(&forged).unwrap();
+    let forged_root =
+        compute_statements_root(&HostKeccak256, log_b, pub_blocks, witness.len()).unwrap();
+    let (_, honest_accept_root) = encode_batched_statements(&[&[
+        pub_words[0],
+        pub_words[1],
+        (verdict_word as u16, 1),
+    ]]);
+    assert_eq!(forged_root, honest_accept_root, "forged block claims verdict 1");
+    let err = host_verify(&vk, vk_digest, forged_root, 1, proved.security_tier, &forged)
+        .expect_err("forged verdict-1 claim on a split-run turn must be rejected");
+    assert_eq!(err, ERR_OUTER_SUMCHECK);
 }
 
 #[test]
@@ -779,7 +675,7 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
         (2u8, "Crank5:Tree0Merkle+InnerTree1"),
         (3u8, "Crank6:InnerTree2+InnerTree3+FinalPoly"),
     ];
-    crank_cus.extend(h.run_packed_cranks(vk_pda, st_pack, &schedule, true));
+    crank_cus.extend(h.run_packed_cranks(vk_pda, st_pack, &schedule, DEFAULT_ROW_CHUNK as u16, true));
 
     let fin_meta = h.finalize_ephemeral_close(st_pack).unwrap();
     assert_receipt(&fin_meta, vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, proved.proof_bytes.len());
@@ -807,21 +703,20 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
 }
 
 #[test]
-fn litesvm_sbfv3_benchmark2_conservation_k4_with_shout_b1_and_mmr() {
-    let (vk_payload, vk_digest, witness, pub_words) = build_conservation_k4_with_shout();
+fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
+    let (vk_payload, vk_digest, witness, pub_words) = conservation_k4_honest();
     let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x3333_4444);
     let vk_view = VkView::parse(&vk_payload).unwrap();
     println!(
-        "\n=== Benchmark 2: Lean K=4 Conservation Kernel + 4x256 ShoutRead (B=1, m=11, Everyday80) ==="
+        "\n=== Benchmark 2: Lean K=4 Conservation Kernel conservation_k4.wprog (B=1, m=11, Everyday80) ==="
     );
+    assert!(!vk_view.shout.enabled());
     println!(
-        "VK payload: {} B (words={}, rows={}, terms={}, shout={}x{}) | Proof: {} B ({:.2} KiB)",
+        "VK payload: {} B (words={}, rows={}, terms={}) | Proof: {} B ({:.2} KiB)",
         vk_payload.len(),
         vk_view.wprg.num_words,
         vk_view.wprg.num_and_rows,
         vk_view.wprg.total_terms,
-        vk_view.shout.num_reads,
-        vk_view.shout.table_len(),
         proved.proof_bytes.len(),
         proved.proof_bytes.len() as f64 / 1024.0
     );
@@ -855,7 +750,7 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_with_shout_b1_and_mmr() {
             break;
         }
         let lbl = step_name(acc.data[STAGE_CRANK_STEP], acc.data[STAGE_TREE_CURSOR]);
-        let cu = h.crank(vk_pda, st_prof, 1, DEFAULT_ROW_CHUNK as u16).unwrap().compute_units_consumed;
+        let cu = h.crank(vk_pda, st_prof, 1, CONSERVATION_K4_ROW_CHUNK).unwrap().compute_units_consumed;
         prof_total += cu;
         println!("    - {lbl}: {cu} CU");
     }
@@ -875,17 +770,20 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_with_shout_b1_and_mmr() {
     let stage_rent = h.svm.get_balance(&st_pack).unwrap();
     let freeze_cu = h.freeze_stage(vk_pda, st_pack).unwrap().compute_units_consumed;
 
-    // 15 substeps packed into 7 cranks (K=4 has 204 WPRG rows; every crank < 1.32M CU!).
+    // 15 substeps (no ShoutRead; 440 rows in two 224-row WprgWeights chunks; 4 inner trees)
+    // packed into 9 cranks.
     let schedule = [
-        (2u8, "Crank1:Outer+ShoutT"),
-        (2u8, "Crank2:ShoutGKR+PubInner"),
-        (2u8, "Crank3:WprgWeights(204rows)+InnerFinal"),
-        (2u8, "Crank4:RingSwitch(d4)+BfSumcheck+Wf0"),
-        (2u8, "Crank5:BfWf1+PoW+Dom+Tree0Leaves"),
-        (2u8, "Crank6:Tree0Merkle+InnerTree1"),
-        (3u8, "Crank7:InnerTree2+InnerTree3+FinalPoly"),
+        (1u8, "Crank1:Outer"),
+        (1u8, "Crank2:PubInner"),
+        (1u8, "Crank3:WprgWeights(rows 0..224)"),
+        (2u8, "Crank4:WprgWeights(rows 224..440)+InnerFinal"),
+        (2u8, "Crank5:RingSwitch(d4)+BfSumcheck+Wf0"),
+        (2u8, "Crank6:BfWf1+PoW+Dom+Tree0Leaves"),
+        (2u8, "Crank7:Tree0Merkle+InnerTree1"),
+        (2u8, "Crank8:InnerTree2+InnerTree3"),
+        (2u8, "Crank9:InnerTree4+FinalPoly"),
     ];
-    let crank_cus = h.run_packed_cranks(vk_pda, st_pack, &schedule, true);
+    let crank_cus = h.run_packed_cranks(vk_pda, st_pack, &schedule, CONSERVATION_K4_ROW_CHUNK, true);
 
     let fin_meta = h.finalize_append_mmr(st_pack, mmr_pda).unwrap();
     assert_receipt(&fin_meta, vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, proved.proof_bytes.len());
@@ -1004,7 +902,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
         (1u8, "Crank7:InnerTree2"),
         (3u8, "Crank8:InnerTree3+InnerTree4+FinalPoly"),
     ];
-    let crank_cus = h.run_packed_cranks(vk_pda, st_a, &schedule, true);
+    let crank_cus = h.run_packed_cranks(vk_pda, st_a, &schedule, DEFAULT_ROW_CHUNK as u16, true);
     let fin_a = h.finalize_ephemeral_close(st_a).unwrap();
     assert_receipt(&fin_a, vk_digest, proved.statements_root, 4, TIER_EVERYDAY80, proved.proof_bytes.len());
     let total_verify_cu: u64 = crank_cus.iter().sum::<u64>() + fin_a.compute_units_consumed;
@@ -1063,7 +961,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
             &p_cur.proof_bytes,
         );
         h.freeze_stage(vk_pda, st).unwrap();
-        let _ = h.run_packed_cranks(vk_pda, st, sched_cur, false);
+        let _ = h.run_packed_cranks(vk_pda, st, sched_cur, DEFAULT_ROW_CHUNK as u16, false);
         let fin_m = h.finalize_append_mmr(st, mmr_pda).unwrap();
         assert_receipt(
             &fin_m,
@@ -1192,7 +1090,7 @@ fn litesvm_sbfv3_benchmark4_batched_b8_zklean_shout_sub_1_tx_per_statement() {
         (1u8, "Crank9:InnerTree3"),
         (3u8, "Crank10:InnerTree4+InnerTree5+FinalPoly"),
     ];
-    let crank_cus = h.run_packed_cranks(vk_pda, st, &schedule, true);
+    let crank_cus = h.run_packed_cranks(vk_pda, st, &schedule, DEFAULT_ROW_CHUNK as u16, true);
     let fin = h.finalize_ephemeral_close(st).unwrap();
     assert_receipt(&fin, vk_digest, proved.statements_root, 8, TIER_EVERYDAY80, proved.proof_bytes.len());
     let total_verify_cu: u64 = crank_cus.iter().sum::<u64>() + fin.compute_units_consumed;

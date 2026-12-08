@@ -28,9 +28,11 @@ pub mod cpu;
 mod ffi;
 pub mod gkr;
 pub mod keccak;
+pub mod ligero;
 pub mod merkle;
 pub mod radix8;
 pub mod ring;
+pub mod sumcheck;
 pub mod whir;
 
 pub use ffi::DeviceInfo;
@@ -128,24 +130,30 @@ pub(crate) enum Kernel {
     SaltedMerkleNode = 10,
     Radix8AjtaiPacked = 11,
     Radix8AjtaiWmma = 12,
+    SlabSumcheckBitsliced = 13,
+    SlabSumcatsBitsliced = 14,
+    LigeroGf2Wmma = 15,
 }
 
-/// `(SPIR-V, storage-buffer bindings, required subgroup size, requires KHR_coopmat int8)` per
-/// [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool); 13] = [
-    (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false),
-    (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false),
-    (include_bytes!("../shaders/merkle_node.spv"), 1, None, false),
-    (include_bytes!("../shaders/gkr_chi_round.spv"), 3, None, false),
-    (include_bytes!("../shaders/ring_ntt.spv"), 4, None, false),
-    (include_bytes!("../shaders/akita_decompose_ntt.spv"), 4, None, false),
-    (include_bytes!("../shaders/akita_ajtai.spv"), 3, None, false),
-    (include_bytes!("../shaders/whir_lde.spv"), 3, None, false),
-    (include_bytes!("../shaders/whir_fold.spv"), 4, None, false),
-    (include_bytes!("../shaders/salted_merkle_leaf.spv"), 2, None, false),
-    (include_bytes!("../shaders/salted_merkle_node.spv"), 1, None, false),
-    (include_bytes!("../shaders/radix8_ajtai_packed.spv"), 3, None, false),
-    (include_bytes!("../shaders/radix8_ajtai_wmma.spv"), 3, Some(32), true),
+/// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
+/// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 16] = [
+    (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
+    (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
+    (include_bytes!("../shaders/gkr_chi_round.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/ring_ntt.spv"), 4, None, false, false),
+    (include_bytes!("../shaders/akita_decompose_ntt.spv"), 4, None, false, false),
+    (include_bytes!("../shaders/akita_ajtai.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/whir_lde.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/whir_fold.spv"), 4, None, false, false),
+    (include_bytes!("../shaders/salted_merkle_leaf.spv"), 2, None, false, false),
+    (include_bytes!("../shaders/salted_merkle_node.spv"), 1, None, false, false),
+    (include_bytes!("../shaders/radix8_ajtai_packed.spv"), 3, None, false, false),
+    (include_bytes!("../shaders/radix8_ajtai_wmma.spv"), 3, Some(32), true, true),
+    (include_bytes!("../shaders/slab_sumcheck_bitsliced.spv"), 5, Some(32), true, false),
+    (include_bytes!("../shaders/slab_sumcats_bitsliced.spv"), 5, Some(32), true, false),
+    (include_bytes!("../shaders/ligero_gf2_wmma.spv"), 3, Some(32), true, true),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -201,16 +209,17 @@ pub(crate) enum Step<'a> {
 impl Device {
     /// Load the Vulkan loader and open the best hardware GPU with `shaderInt64`.
     pub fn open() -> Result<Self, VulkanError> {
-        let words: Vec<(Vec<u32>, usize, Option<u32>, bool)> = KERNELS
+        let words: Vec<(Vec<u32>, usize, Option<u32>, bool, bool)> = KERNELS
             .iter()
-            .map(|&(b, n, sg, cm)| (spirv_words(b), n, sg, cm))
+            .map(|&(b, n, sg, rsg, cm)| (spirv_words(b), n, sg, rsg, cm))
             .collect();
         let refs: Vec<KernelSpec<'_>> = words
             .iter()
-            .map(|(w, n, sg, cm)| KernelSpec {
+            .map(|(w, n, sg, rsg, cm)| KernelSpec {
                 words: w.as_slice(),
                 bindings: *n,
                 required_subgroup_size: *sg,
+                requires_subgroup_size_32: *rsg,
                 requires_coopmat_int8: *cm,
             })
             .collect();
@@ -292,6 +301,31 @@ impl Device {
         scratch.extend(fps.iter().map(|x| x.value()));
         f(&scratch)
     }
+}
+
+/// Zero-copy view of `u32` words as little-endian bytes on little-endian targets.
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn u32s_as_bytes(words: &[u32]) -> &[u8] {
+    // SAFETY: `u32` has no padding, alignment >= 1, and target is little-endian.
+    unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), core::mem::size_of_val(words)) }
+}
+
+/// Read little-endian bytes into `Vec<u32>`.
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn copy_bytes_to_u32s(bytes: &[u8]) -> Vec<u32> {
+    assert!(bytes.len().is_multiple_of(4));
+    let n = bytes.len() / 4;
+    let mut out: Vec<u32> = Vec::with_capacity(n);
+    if n > 0 {
+        // SAFETY: `bytes` has `4 * n` initialized bytes and `out` has capacity `n`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+            out.set_len(n);
+        }
+    }
+    out
 }
 
 /// Zero-copy view of `u64` words as little-endian bytes on little-endian targets.
@@ -384,10 +418,10 @@ mod tests {
 
     #[test]
     fn embedded_spirv_modules_are_well_formed() {
-        for (bytes, bindings, _, _) in KERNELS {
+        for (bytes, bindings, _, _, _) in KERNELS {
             let w = spirv_words(bytes);
             assert!(w.len() > 100);
-            assert!((1..=4).contains(&bindings));
+            assert!((1..=5).contains(&bindings));
         }
     }
 

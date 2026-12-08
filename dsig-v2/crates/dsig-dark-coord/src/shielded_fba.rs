@@ -15,7 +15,7 @@
 //!    crossing relation (`4,675` R1CS constraints, `2^13 = 8,192` QAP domain — independent of `N`!).
 //!    Unfilled resting limit orders never open on Solana and roll cleanly into `epoch + 1`.
 
-use crate::dark_fba::{K, Order};
+use crate::dark_fba::{K, Order, scan_histogram};
 use ark_bls12_381::{Bls12_381, Fq, Fq12, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_ec::{
     AffineRepr, CurveGroup, PrimeGroup, VariableBaseMSM,
@@ -789,27 +789,13 @@ impl FarkasR1cs {
 
     /// Compute the exact plaintext clearing outcome for a histogram `(bids, asks)`.
     pub fn clear_histogram_plain(bids: &[u32; K], asks: &[u32; K]) -> ShieldedClearingOutcome {
-        let mut demand: u64 = bids.iter().map(|&q| u64::from(q)).sum();
-        let mut supply: u64 = 0;
-        let mut best_vol: u64 = 0;
-        let mut first_cross = EMPTY_TICK;
-        for t in 0..K {
-            supply += u64::from(asks[t]);
-            let vol = supply.min(demand);
-            if vol > best_vol {
-                best_vol = vol;
-            }
-            demand -= u64::from(bids[t]);
-            if first_cross == EMPTY_TICK && supply >= demand {
-                first_cross = t as u8;
-            }
-        }
-        let dual = first_cross;
-        let price = if best_vol == 0 { EMPTY_TICK } else { dual };
+        let scan = scan_histogram(bids, asks);
+        let dual = scan.first_cross;
+        let price = if scan.volume == 0 { EMPTY_TICK } else { dual };
         ShieldedClearingOutcome {
             price,
             dual,
-            volume: u32::try_from(best_vol).expect("volume fits u32 for bounded batches"),
+            volume: u32::try_from(scan.volume).expect("volume fits u32 for bounded batches"),
             b_at_dual: bids[dual as usize],
             a_at_dual: asks[dual as usize],
         }
@@ -1614,40 +1600,6 @@ pub fn submit_shielded_order(
         shares,
         blinding,
     ))
-}
-
-/// Verify an admitted order's `GK-Admit` proof, share-commitment sum, and each custodian's local
-/// share consistency (`0` MPC gates!).
-pub fn verify_admitted_order(
-    ck: &PedersenCommitKey,
-    batch_context: &[u8],
-    admitted: &AdmittedOrder,
-    shares: &[TraderCustodianShare],
-) -> Result<(), ShieldedFbaError> {
-    let mut ctx = Vec::with_capacity(batch_context.len() + 4);
-    ctx.extend_from_slice(batch_context);
-    ctx.extend_from_slice(&(admitted.slot as u32).to_le_bytes());
-
-    if !admitted.admit_proof.verify(ck, &ctx, admitted.commitment) {
-        return Err(ShieldedFbaError::InvalidAdmissionProof);
-    }
-    if admitted.share_commitments.len() != shares.len() {
-        return Err(ShieldedFbaError::ShareCommitmentSumMismatch);
-    }
-    let mut sum_c = G1Projective::zero();
-    for (p, (sh, &c_ip)) in shares.iter().zip(&admitted.share_commitments).enumerate() {
-        let recomputed = (G1Projective::msm_unchecked(&ck.g_buckets, &sh.bucket_shares)
-            + G1Projective::from(ck.h_blind) * sh.blinding_share)
-            .into_affine();
-        if recomputed != c_ip {
-            return Err(ShieldedFbaError::InvalidShareCommitment { party: p });
-        }
-        sum_c += G1Projective::from(c_ip);
-    }
-    if sum_c.into_affine() != admitted.commitment {
-        return Err(ShieldedFbaError::ShareCommitmentSumMismatch);
-    }
-    Ok(())
 }
 
 /// Fast batch verification of `N` `GK-Admit` proofs via a single randomized multi-scalar
@@ -2733,19 +2685,6 @@ mod tests {
             .collect()
     }
 
-    fn histogram_of(orders: &[Order]) -> ([u32; K], [u32; K]) {
-        let mut bids = [0u32; K];
-        let mut asks = [0u32; K];
-        for o in orders {
-            if o.buy {
-                bids[o.tick as usize] += u32::from(o.quantity);
-            } else {
-                asks[o.tick as usize] += u32::from(o.quantity);
-            }
-        }
-        (bids, asks)
-    }
-
     fn run_batch(
         crs: &LegoGroth16Crs,
         params: &ShieldedFbaParams,
@@ -2810,7 +2749,7 @@ mod tests {
 
         let tag = Fr::from(123456789u64);
         for orders in &cases {
-            let (bids, asks) = histogram_of(orders);
+            let (bids, asks) = crate::dark_fba::histogram(orders);
             let (out, z) = r1cs.assign_plain(tag, &bids, &asks);
             r1cs.check_witness(&z).expect("honest witness must satisfy R1CS");
 
@@ -2826,7 +2765,7 @@ mod tests {
         }
 
         // Specifically verify ties-low rejection: buy@50 qty 5, sell@12 qty 5 MUST reject dual=13!
-        let (bids, asks) = histogram_of(&cases[0]);
+        let (bids, asks) = crate::dark_fba::histogram(&cases[0]);
         let (out, z) = r1cs.assign_plain(tag, &bids, &asks);
         assert_eq!((out.price, out.dual, out.volume), (12, 12, 5));
         let mut forged_dual = z;
@@ -2879,7 +2818,7 @@ mod tests {
         let mut rng = XofRng::from_seed([0xA5; 32]);
         let crs = LegoGroth16Crs::setup(&mut rng);
         let orders = sample_orders(64, 42);
-        let (bids, asks) = histogram_of(&orders);
+        let (bids, asks) = crate::dark_fba::histogram(&orders);
         let expected = FarkasR1cs::clear_histogram_plain(&bids, &asks);
 
         // 1. Everyday80 default (`N_c = 7` dishonest-majority SPDZ).

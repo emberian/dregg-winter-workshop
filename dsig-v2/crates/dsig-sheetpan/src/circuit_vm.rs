@@ -124,31 +124,34 @@ pub fn compile_parent_verifier_vm(
     let beta_0_rho = vm.tilde_beta_frob(0, &uni_rho[..SLOT_BIT_VARS]);
 
     // --------------------------------------------------------------------------------------------
-    // 1. Parent Coprocessor 0: `SimdWordAndCo` (`S_BATCH`, 8 rows, 16 words, 64 lanes)
+    // 1. Parent Coprocessor 0: `SimdWordAndCo` (`S_BATCH`, 22 rows, 64 words, 64 lanes)
     // --------------------------------------------------------------------------------------------
-    let batch_r_outer = SumcheckMap::deg3_chals(sc.batch_outer, 15);
-    let batch_rho_step = SumcheckMap::deg2_chals(sc.batch_inner, 10);
+    let batch_r_outer = SumcheckMap::deg3_chals(sc.batch_outer, 17);
+    let batch_rho_step = SumcheckMap::deg2_chals(sc.batch_inner, 12);
     {
         let r_j = &batch_r_outer[0..6];
-        let r_i = &batch_r_outer[6..9];
-        let rho_lane = &batch_r_outer[9..15];
+        let r_i = &batch_r_outer[6..11];
+        let rho_lane = &batch_r_outer[11..17];
 
         vm.assert_zero_if_nz(SumcheckMap::deg2_init(sc.batch_outer));
         let eq_j = vm.eq_eval(&slots.batch_tau_j, r_j);
-        let eq_i = vm.eq_eval(&slots.batch_tau_i, r_i); // `num_rows == 8 == 2^3`
+        let eq_i = if batch_sys.num_rows() == (1usize << slots.batch_tau_i.len()) {
+            vm.eq_eval(&slots.batch_tau_i, r_i)
+        } else {
+            vm.eq_shifted_range(&slots.batch_tau_i, r_i, 0, 0, batch_sys.num_rows())
+        };
         let eq_l = vm.eq_eval(&slots.batch_tau_l, rho_lane);
         let e_ji = vm.mul(eq_j, eq_i);
         let e_all = vm.mul(e_ji, eq_l);
         let [va, vb, vc] = slots.batch_finals;
         let q_fin = vm.fma(va, vb, vc);
         let exp_outer = vm.mul(e_all, q_fin);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.batch_outer, 15), exp_outer);
+        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.batch_outer, 17), exp_outer);
 
         let g = slots.batch_gamma;
         let g2 = vm.square(g);
         let eq_r_j = vm.eq_table(r_j);
         let eq_r_i = vm.eq_table(r_i);
-        // `const_sum` of `batch_sys` (`8` rows): rows `0..4` have C constants `RC0..RC3`; rows `4..8` have B constant `!0`.
         let mut const_terms_a = Vec::new();
         let mut const_terms_b = Vec::new();
         let mut batch_cbs_cache: HashMap<u64, SlotId> = HashMap::new();
@@ -169,7 +172,7 @@ pub fn compile_parent_verifier_vm(
 
         // `eval_step_weight` grouped by `(word_idx, op)`.
         let rho_step_j = &batch_rho_step[..6];
-        let rho_step_w = &batch_rho_step[6..10];
+        let rho_step_w = &batch_rho_step[6..12];
         let eq_rho_w = vm.eq_table(rho_step_w);
         let side_g = [vm.one(), g, g2];
         let mut op_sb_cache: HashMap<u32, SlotId> = HashMap::new();
@@ -200,7 +203,7 @@ pub fn compile_parent_verifier_vm(
         }
         let w_rho = vm.dot(&wa, &wb);
         let exp_inner = vm.mul(w_rho, slots.batch_seg_val);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.batch_inner, 10), exp_inner);
+        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.batch_inner, 12), exp_inner);
     }
 
     // --------------------------------------------------------------------------------------------
@@ -838,11 +841,11 @@ pub fn compile_parent_verifier_vm(
 
         // (i) 5 prior claims weights (`sc_prior[i] * seg_sel * eq_eval(z_local, rho_local)`).
         {
-            // Prior 0: `batch` (`batch_rho_step[10] || batch_r_outer[9..15]`)
-            let mut z0 = Vec::with_capacity(16);
+            // Prior 0: `batch` (`batch_rho_step[12] || batch_r_outer[11..17]`)
+            let mut z0 = Vec::with_capacity(18);
             z0.extend_from_slice(&batch_rho_step);
-            z0.extend_from_slice(&batch_r_outer[9..15]);
-            let eq0 = vm.eq_eval(&z0, &uni_rho[..16]);
+            z0.extend_from_slice(&batch_r_outer[11..17]);
+            let eq0 = vm.eq_eval(&z0, &uni_rho[..18]);
             let sel0 = seg_selector_eq(&mut vm, layout, segs.batch, &uni_rho);
             let s0 = vm.mul(sc_prior[0], sel0);
             w_terms.push(vm.mul(s0, eq0));

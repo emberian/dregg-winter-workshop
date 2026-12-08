@@ -25,7 +25,8 @@ A circuit that is a `SlabCircuit` value is authored here, comes with a Lean theo
 Rust interpreter (`dsig_slab::slab_circuit`). The circuits emitted this way are the `BlindedPort`
 legs, the `SymbolicBisim` upgrade gates, the `RankedReasons` checkers, the `FutamuraWordMembrane`
 residuals, the `ZkHol` proof-DAG checker, the default `ZkLean` checker and the `dsig-sheetpan`
-receipt step.
+receipt circuits (the 16-word block that is the step relation of its recursive proof, and the
+standalone receipt batch).
 
 Not every `ZkSlab` circuit is one of these. The recursive step verifier and gadgets of
 `dsig-sheetpan`, the semantic VM and sorted-gap nullifier tree of `panzk-zkvm`, and `panzk-zktls`

@@ -47,6 +47,51 @@ impl Ext5 {
         Self::from_base(Fp::new(c))
     }
 
+    /// Construct from five canonical `u64` limbs (rejects any limb `>= P`).
+    #[inline(always)]
+    pub const fn from_raw_u64s(arr: [u64; 5]) -> Option<Self> {
+        let mut out = [Fp::ZERO; 5];
+        let mut i = 0;
+        while i < 5 {
+            match Fp::from_canonical(arr[i]) {
+                Some(v) => out[i] = v,
+                None => return None,
+            }
+            i += 1;
+        }
+        Some(Self(out))
+    }
+
+    /// Construct from five arbitrary `u64` limbs, reducing each modulo `P`.
+    #[inline(always)]
+    pub const fn from_u64s(arr: [u64; 5]) -> Self {
+        Self([
+            Fp::new(arr[0]),
+            Fp::new(arr[1]),
+            Fp::new(arr[2]),
+            Fp::new(arr[3]),
+            Fp::new(arr[4]),
+        ])
+    }
+
+    /// Extract the five canonical `u64` limbs.
+    #[inline(always)]
+    pub const fn to_raw_u64s(self) -> [u64; 5] {
+        [
+            self.0[0].value(),
+            self.0[1].value(),
+            self.0[2].value(),
+            self.0[3].value(),
+            self.0[4].value(),
+        ]
+    }
+
+    /// Embed a degree-`<= 2` element `c0 + c1 X + c2 X^2` (`S_3 subset Ext5`).
+    #[inline(always)]
+    pub const fn from_s3(c: [Fp; 3]) -> Self {
+        Self([c[0], c[1], c[2], Fp::ZERO, Fp::ZERO])
+    }
+
     /// The base-field value, if `self` lies in `F_p`.
     pub fn as_base(&self) -> Option<Fp> {
         self.0[1..].iter().all(|c| *c == Fp::ZERO).then_some(self.0[0])
@@ -76,6 +121,18 @@ impl Ext5 {
         ])
     }
 
+    /// Limb-wise negation, usable in `const` contexts (the `Neg` impl delegates here).
+    #[inline(always)]
+    pub const fn neg_raw(self) -> Self {
+        Self([
+            self.0[0].neg_c(),
+            self.0[1].neg_c(),
+            self.0[2].neg_c(),
+            self.0[3].neg_c(),
+            self.0[4].neg_c(),
+        ])
+    }
+
     /// The full product, usable in `const` contexts (the `Mul` impl delegates here).
     #[inline(always)]
     pub const fn mul_raw(self, rhs: Self) -> Self {
@@ -91,6 +148,65 @@ impl Ext5 {
             self.0[3].mul_c(s),
             self.0[4].mul_c(s),
         ])
+    }
+
+    /// Scale by an arbitrary `u64` base-field scalar (`s mod P`).
+    #[inline(always)]
+    pub const fn mul_base_u64(self, s: u64) -> Self {
+        self.mul_base(Fp::new(s))
+    }
+
+    /// 6-product Karatsuba multiplication of two degree-`<= 2` elements (`S_3 x S_3 -> Ext5`, no
+    /// `X^5` fold needed since the product has degree `<= 4`).
+    #[inline]
+    pub const fn mul_s3_s3(a: &[Fp; 3], b: &[Fp; 3]) -> Self {
+        let a = [a[0].value(), a[1].value(), a[2].value()];
+        let b = [b[0].value(), b[1].value(), b[2].value()];
+        let d0 = (a[0] as u128).wrapping_mul(b[0] as u128);
+        let d1 = (a[1] as u128).wrapping_mul(b[1] as u128);
+        let d2 = (a[2] as u128).wrapping_mul(b[2] as u128);
+        let k01 = (a[0].wrapping_add(a[1]) as u128).wrapping_mul(b[0].wrapping_add(b[1]) as u128).wrapping_sub(d0).wrapping_sub(d1);
+        let k02 = (a[0].wrapping_add(a[2]) as u128).wrapping_mul(b[0].wrapping_add(b[2]) as u128).wrapping_sub(d0).wrapping_sub(d2);
+        let k12 = (a[1].wrapping_add(a[2]) as u128).wrapping_mul(b[1].wrapping_add(b[2]) as u128).wrapping_sub(d1).wrapping_sub(d2);
+        Self(from_u128_arr([d0, k01, k02.wrapping_add(d1), k12, d2]))
+    }
+
+    /// Multiply `self` by a degree-`<= 2` element `b0 + b1 X + b2 X^2` with shift-add `X^5 = X + 5` fold.
+    #[inline]
+    pub const fn mul_s3(self, b: &[Fp; 3]) -> Self {
+        let a = [self.0[0].value(), self.0[1].value(), self.0[2].value(), self.0[3].value(), self.0[4].value()];
+        let b = [b[0].value(), b[1].value(), b[2].value()];
+        let c0 = (a[0] as u128).wrapping_mul(b[0] as u128);
+        let c1 = (a[0] as u128).wrapping_mul(b[1] as u128).wrapping_add((a[1] as u128).wrapping_mul(b[0] as u128));
+        let c2 = (a[0] as u128)
+            .wrapping_mul(b[2] as u128)
+            .wrapping_add((a[1] as u128).wrapping_mul(b[1] as u128))
+            .wrapping_add((a[2] as u128).wrapping_mul(b[0] as u128));
+        let c3 = (a[1] as u128)
+            .wrapping_mul(b[2] as u128)
+            .wrapping_add((a[2] as u128).wrapping_mul(b[1] as u128))
+            .wrapping_add((a[3] as u128).wrapping_mul(b[0] as u128));
+        let c4 = (a[2] as u128)
+            .wrapping_mul(b[2] as u128)
+            .wrapping_add((a[3] as u128).wrapping_mul(b[1] as u128))
+            .wrapping_add((a[4] as u128).wrapping_mul(b[0] as u128));
+        let c5 = (a[3] as u128).wrapping_mul(b[2] as u128).wrapping_add((a[4] as u128).wrapping_mul(b[1] as u128));
+        let c6 = (a[4] as u128).wrapping_mul(b[2] as u128);
+        Self(from_u128_arr([
+            c0.wrapping_add(c5 << 2).wrapping_add(c5),
+            c1.wrapping_add(c5).wrapping_add(c6 << 2).wrapping_add(c6),
+            c2.wrapping_add(c6),
+            c3,
+            c4,
+        ]))
+    }
+
+    /// Overwrite `self` with [`Self::ZERO`] using a volatile write and compiler fence.
+    #[inline]
+    pub fn zeroize_in_place(&mut self) {
+        // SAFETY: `self` is a valid, aligned, writable `&mut Self`.
+        unsafe { core::ptr::write_volatile(self, Self::ZERO) };
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 
     #[inline(always)]
@@ -147,21 +263,51 @@ impl Ext5 {
         conj.mul_base(n.inverse())
     }
 
-    pub fn to_bytes(self) -> [u8; EXT_BYTES] {
-        let mut out = [0; EXT_BYTES];
-        for (chunk, c) in out.chunks_exact_mut(8).zip(self.0) {
-            chunk.copy_from_slice(&c.to_bytes());
+    pub const fn to_bytes(self) -> [u8; EXT_BYTES] {
+        let mut out = [0u8; EXT_BYTES];
+        let mut i = 0;
+        while i < 5 {
+            let b = self.0[i].to_bytes();
+            let mut j = 0;
+            while j < 8 {
+                out[8 * i + j] = b[j];
+                j += 1;
+            }
+            i += 1;
         }
         out
     }
 
     /// Strict decoding: every limb must be canonical.
-    pub fn from_bytes(bytes: &[u8; EXT_BYTES]) -> Option<Self> {
+    pub const fn from_bytes(bytes: &[u8; EXT_BYTES]) -> Option<Self> {
         let mut out = [Fp::ZERO; 5];
-        for (o, chunk) in out.iter_mut().zip(bytes.chunks_exact(8)) {
-            *o = Fp::from_bytes(chunk.try_into().ok()?)?;
+        let mut i = 0;
+        while i < 5 {
+            let o = 8 * i;
+            let chunk = [
+                bytes[o],
+                bytes[o + 1],
+                bytes[o + 2],
+                bytes[o + 3],
+                bytes[o + 4],
+                bytes[o + 5],
+                bytes[o + 6],
+                bytes[o + 7],
+            ];
+            match Fp::from_bytes(&chunk) {
+                Some(v) => out[i] = v,
+                None => return None,
+            }
+            i += 1;
         }
         Some(Self(out))
+    }
+
+    /// Strict decoding from an arbitrary slice: must have length [`EXT_BYTES`] and canonical limbs.
+    #[inline]
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Option<Self> {
+        let arr: &[u8; EXT_BYTES] = bytes.try_into().ok()?;
+        Self::from_bytes(arr)
     }
 }
 
@@ -404,7 +550,7 @@ impl Neg for Ext5 {
     type Output = Self;
     #[inline(always)]
     fn neg(self) -> Self {
-        Self(self.0.map(|c| -c))
+        self.neg_raw()
     }
 }
 

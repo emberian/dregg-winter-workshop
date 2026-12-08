@@ -73,6 +73,54 @@ impl Order {
         })
     }
 }
+
+/// Per-tick bid and ask quantity histograms of a book.
+pub fn histogram(orders: &[Order]) -> ([u32; K], [u32; K]) {
+    let mut bids = [0u32; K];
+    let mut asks = [0u32; K];
+    for o in orders {
+        let side = if o.buy { &mut bids } else { &mut asks };
+        side[usize::from(o.tick)] += u32::from(o.quantity);
+    }
+    (bids, asks)
+}
+
+/// The uniform-price scan of a bid/ask histogram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistogramScan {
+    /// Maximum executable volume `max_t min(supply(<= t), demand(>= t))`.
+    pub volume: u64,
+    /// First tick achieving `volume` (`DREGGFERENCE_FBA_EMPTY_TICK` if `volume == 0`).
+    pub first_best: u8,
+    /// First tick whose cumulative supply covers the demand strictly above it: the LP dual
+    /// (`DREGGFERENCE_FBA_EMPTY_TICK` if none).
+    pub first_cross: u8,
+}
+
+/// Scan a bid/ask histogram once, low tick to high.
+pub fn scan_histogram(bids: &[u32; K], asks: &[u32; K]) -> HistogramScan {
+    let mut demand: u64 = bids.iter().map(|&q| u64::from(q)).sum();
+    let mut supply = 0u64;
+    let mut scan = HistogramScan {
+        volume: 0,
+        first_best: DREGGFERENCE_FBA_EMPTY_TICK,
+        first_cross: DREGGFERENCE_FBA_EMPTY_TICK,
+    };
+    for t in 0..K {
+        supply += u64::from(asks[t]);
+        let vol = supply.min(demand);
+        if vol > scan.volume {
+            scan.volume = vol;
+            scan.first_best = t as u8;
+        }
+        demand -= u64::from(bids[t]);
+        if scan.first_cross == DREGGFERENCE_FBA_EMPTY_TICK && supply >= demand {
+            scan.first_cross = t as u8;
+        }
+    }
+    scan
+}
+
 #[derive(Clone)]
 pub struct Manifest {
     pub order: Digest,
@@ -1241,9 +1289,6 @@ impl DarkFbaClearingCert {
             });
         }
 
-        let mut bids = [0u32; K];
-        let mut asks = [0u32; K];
-        let mut demand = 0u32;
         let mut filled = [0u32; 2];
         let mut marginal_closed = [false; 2];
         let mut packed_orders = Vec::with_capacity(3 * n);
@@ -1263,12 +1308,6 @@ impl DarkFbaClearingCert {
                 });
             }
             let side = usize::from(order.buy);
-            if order.buy {
-                bids[usize::from(order.tick)] += u32::from(order.quantity);
-                demand += u32::from(order.quantity);
-            } else {
-                asks[usize::from(order.tick)] += u32::from(order.quantity);
-            }
             filled[side] += u32::from(fill);
 
             // (ii) Individual rationality at uniform clearing price `p*`.
@@ -1307,26 +1346,12 @@ impl DarkFbaClearingCert {
         }
 
         // Clearing tick & volume optimality (ties-low max volume, lowest dual crossing).
-        let mut supply = 0u32;
-        let mut best_volume = 0u32;
-        let mut first_best = DREGGFERENCE_FBA_EMPTY_TICK;
-        let mut first_cross = DREGGFERENCE_FBA_EMPTY_TICK;
-        for t in 0..K {
-            supply += asks[t];
-            let vol = supply.min(demand);
-            if vol > best_volume {
-                best_volume = vol;
-                first_best = t as u8;
-            }
-            demand -= bids[t];
-            if first_cross == DREGGFERENCE_FBA_EMPTY_TICK && supply >= demand {
-                first_cross = t as u8;
-            }
-        }
-        if first_best != self.price
-            || first_cross != self.dual
-            || best_volume != filled[0]
-            || best_volume != self.volume
+        let (bids, asks) = histogram(&self.orders);
+        let scan = scan_histogram(&bids, &asks);
+        if scan.first_best != self.price
+            || scan.first_cross != self.dual
+            || scan.volume != u64::from(filled[0])
+            || scan.volume != u64::from(self.volume)
         {
             return Err(DarkFbaError::NonOptimalClearing {
                 claimed_price: self.price,
@@ -1753,10 +1778,6 @@ impl Ext5Custodian {
 
     pub fn epoch(&self) -> Epoch {
         self.epoch
-    }
-
-    pub fn order_count(&self) -> usize {
-        self.orders.len()
     }
 
     /// Return the per-slot SHA-256 admission packet digest committed by this custodian.
@@ -4276,33 +4297,13 @@ mod ext5_clearing_tests {
     use super::*;
 
     fn reference_clear(orders: &[Order]) -> (u8, u8, u32, Vec<u16>) {
-        let mut bids = [0u32; K];
-        let mut asks = [0u32; K];
-        let mut demand = 0u32;
-        for o in orders {
-            if o.buy {
-                bids[usize::from(o.tick)] += u32::from(o.quantity);
-                demand += u32::from(o.quantity);
-            } else {
-                asks[usize::from(o.tick)] += u32::from(o.quantity);
-            }
-        }
-        let mut supply = 0u32;
-        let mut best_vol = 0u32;
-        let mut first_best = DREGGFERENCE_FBA_EMPTY_TICK;
-        let mut first_cross = DREGGFERENCE_FBA_EMPTY_TICK;
-        for t in 0..K {
-            supply += asks[t];
-            let vol = supply.min(demand);
-            if vol > best_vol {
-                best_vol = vol;
-                first_best = t as u8;
-            }
-            demand -= bids[t];
-            if first_cross == DREGGFERENCE_FBA_EMPTY_TICK && supply >= demand {
-                first_cross = t as u8;
-            }
-        }
+        let (bids, asks) = histogram(orders);
+        let HistogramScan {
+            volume,
+            first_best,
+            first_cross,
+        } = scan_histogram(&bids, &asks);
+        let best_vol = u32::try_from(volume).unwrap();
         let mut fills = vec![0u16; orders.len()];
         let mut rem = [best_vol; 2];
         for (i, o) in orders.iter().enumerate() {

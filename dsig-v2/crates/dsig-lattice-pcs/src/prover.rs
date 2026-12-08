@@ -9,7 +9,7 @@ use dsig_field::par;
 use dsig_field::poly::{eq_table, mle_eval_base};
 use dsig_field::transcript::Transcript;
 
-use crate::commit::{AkitaCommitment, AkitaProverState};
+use crate::commit::{AkitaCommitment, AkitaMaskedProverState, AkitaProverState};
 use crate::fold_rel::{
     AkitaFoldPublic, BridgeMaskClaim, build_eval_duals, build_round0_extra_traces, limb_weights,
 };
@@ -157,12 +157,46 @@ pub fn prove_open_linear(
     tr: &mut Transcript,
 ) -> Result<(Ext5, AkitaProof), ProveError> {
     assert_eq!(params.shape.mask_counts, 0);
-    prove_open_linear_with_mask(params, state, form, None, tr)
+    prove_open_linear_with_mask_ref(params, state, form, None, tr)
 }
 
-/// Open a public linear form together with an optional blinded bridge mask evaluation claim
+/// Open a public linear form together with a blinded bridge mask evaluation claim
 /// (`sum_idx eta_powers[idx] * mask[idx] == mask_eval`, with `mask` committed inside `root`).
+///
+/// Consumes `state` by value so the commitment's one-time parity mask cannot be reused across two
+/// openings.
 pub fn prove_open_linear_with_mask(
+    params: &AkitaParams,
+    state: AkitaMaskedProverState,
+    form: &(impl LinearForm + ?Sized),
+    mask_claim: Option<BridgeMaskClaim<'_>>,
+    tr: &mut Transcript,
+) -> Result<(Ext5, AkitaProof), ProveError> {
+    prove_open_linear_with_mask_ref(params, &state.state, form, mask_claim, tr)
+}
+
+impl AkitaMaskedProverState {
+    /// Atomically consume this commitment state to build the blinded bridge linear form from its
+    /// private one-time `mask_raw` and immediately produce its single `Ring71` opening proof.
+    pub fn open_once<Ctx, F, X, E>(
+        self,
+        params: &AkitaParams,
+        ctx: &mut Ctx,
+        build: impl FnOnce(&[i64], &mut Ctx) -> Result<(F, Vec<Ext5>, Ext5, X), E>,
+        transcript: impl FnOnce(&mut Ctx) -> &mut Transcript,
+    ) -> Result<(AkitaCommitment, Ext5, AkitaProof, X), Result<E, ProveError>>
+    where
+        F: LinearForm,
+    {
+        let (form, eta_powers, mask_eval, extra) = build(&self.state.mask_raw, ctx).map_err(Ok)?;
+        let mc = BridgeMaskClaim { eta_powers: &eta_powers, mask_eval };
+        let (val, proof) = prove_open_linear_with_mask_ref(params, &self.state, &form, Some(mc), transcript(ctx))
+            .map_err(Err)?;
+        Ok((self.state.root, val, proof, extra))
+    }
+}
+
+pub(crate) fn prove_open_linear_with_mask_ref(
     params: &AkitaParams,
     state: &AkitaProverState,
     form: &(impl LinearForm + ?Sized),

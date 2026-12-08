@@ -856,65 +856,26 @@ def turboShakeAbsorb (domain : UInt8) (msg : List UInt8) : Nat → KeccakState
       else prev i
     keccakP12 absorbed
 
-/-- Pack 7 words (6 full 64-bit words + low 16 bits of word 6) into a 400-bit `Digest50`. -/
-def wordsToDigest50 (w0 w1 w2 w3 w4 w5 w6 : Word64) : Digest50 :=
-  BitVec.ofNat 400
-    (w0.toNat + 2 ^ 64 * w1.toNat + 2 ^ 128 * w2.toNat + 2 ^ 192 * w3.toNat +
-     2 ^ 256 * w4.toNat + 2 ^ 320 * w5.toNat + 2 ^ 384 * (w6 &&& 0xFFFF#64).toNat)
-
-/-- Split a 400-bit `Digest50` into 7 `Word64`s (6 full words + low 16-bit word 6). -/
-def digest50ToWords (d : Digest50) : List Word64 :=
-  [ BitVec.ofNat 64 (d.toNat % 2 ^ 64),
-    BitVec.ofNat 64 ((d.toNat / 2 ^ 64) % 2 ^ 64),
-    BitVec.ofNat 64 ((d.toNat / 2 ^ 128) % 2 ^ 64),
-    BitVec.ofNat 64 ((d.toNat / 2 ^ 192) % 2 ^ 64),
-    BitVec.ofNat 64 ((d.toNat / 2 ^ 256) % 2 ^ 64),
-    BitVec.ofNat 64 ((d.toNat / 2 ^ 320) % 2 ^ 64),
-    BitVec.ofNat 64 (d.toNat / 2 ^ 384) ]
-
-theorem digest50ToWords_length (d : Digest50) : (digest50ToWords d).length = 7 := rfl
-
 /-- Exact RFC 9861 `TurboShake12` digest truncated to 50 bytes (`Digest50`). -/
 def turboShake12 (domain : UInt8) (msg : List UInt8) : Digest50 :=
   let st := turboShakeAbsorb domain msg (turboShakeNumBlocks msg.length)
-  wordsToDigest50 (st ⟨0, by decide⟩) (st ⟨1, by decide⟩) (st ⟨2, by decide⟩)
+  Dsig.Digest50.ofWords (st ⟨0, by decide⟩) (st ⟨1, by decide⟩) (st ⟨2, by decide⟩)
     (st ⟨3, by decide⟩) (st ⟨4, by decide⟩) (st ⟨5, by decide⟩) (st ⟨6, by decide⟩)
 
 /-- Canonical `TurboShake12` membrane commitment hash (`domain = 0x29`, 50-byte `Digest50`). -/
 def turboShake12Membrane (msg : List UInt8) : Digest50 :=
   turboShake12 domainMembraneV1 msg
 
-private theorem bv_and_0xffff_toNat_lt (x : Word64) : (x &&& 0xFFFF#64).toNat < 2 ^ 16 := by
-  have hEq : (x &&& 0xFFFF#64).toNat = x.toNat % 2 ^ 16 := by
-    apply Nat.eq_of_testBit_eq
-    intro i
-    rw [BitVec.testBit_toNat, BitVec.getLsbD_and, Nat.testBit_mod_two_pow]
-    by_cases h16 : i < 16
-    · have hM : (0xFFFF#64 : Word64).getLsbD i = true := by
-        rw [BitVec.getLsbD_ofNat]; simp only [show i < 64 by omega, decide_true, Bool.true_and]
-        have : (0xFFFF : Nat) = 2 ^ 16 - 1 := by decide
-        rw [this, Nat.testBit_two_pow_sub_one]; simp [h16]
-      simp [h16, hM, BitVec.testBit_toNat]
-    · have hM : (0xFFFF#64 : Word64).getLsbD i = false := by
-        by_cases h64 : i < 64
-        · rw [BitVec.getLsbD_ofNat]; simp only [h64, decide_true, Bool.true_and]
-          have : (0xFFFF : Nat) = 2 ^ 16 - 1 := by decide
-          rw [this, Nat.testBit_two_pow_sub_one]; simp [h16]
-        · exact getLsbD_ge_64 _ (by omega)
-      simp [h16, hM]
-  rw [hEq]
-  exact Nat.mod_lt _ (by decide)
-
 private theorem wordsToDigest50_eq_iff (a0 a1 a2 a3 a4 a5 a6 d0 d1 d2 d3 d4 d5 d6 : Word64)
     (h6 : a6 &&& 0xFFFF#64 = a6) (hd6 : d6 &&& 0xFFFF#64 = d6) :
-    wordsToDigest50 a0 a1 a2 a3 a4 a5 a6 = wordsToDigest50 d0 d1 d2 d3 d4 d5 d6 ↔
+    Dsig.Digest50.ofWords a0 a1 a2 a3 a4 a5 a6 = Dsig.Digest50.ofWords d0 d1 d2 d3 d4 d5 d6 ↔
       a0 = d0 ∧ a1 = d1 ∧ a2 = d2 ∧ a3 = d3 ∧ a4 = d4 ∧ a5 = d5 ∧ a6 = d6 := by
   constructor
   · intro h
-    have ha6lt : (a6 &&& 0xFFFF#64).toNat < 2 ^ 16 := bv_and_0xffff_toNat_lt a6
-    have hd6lt : (d6 &&& 0xFFFF#64).toNat < 2 ^ 16 := bv_and_0xffff_toNat_lt d6
+    have ha6lt : (a6 &&& 0xFFFF#64).toNat < 2 ^ 16 := Dsig.Digest50.and_0xFFFF_toNat_lt a6
+    have hd6lt : (d6 &&& 0xFFFF#64).toNat < 2 ^ 16 := Dsig.Digest50.and_0xFFFF_toNat_lt d6
     have ht := congrArg BitVec.toNat h
-    simp only [wordsToDigest50, BitVec.toNat_ofNat] at ht
+    simp only [Dsig.Digest50.ofWords, BitVec.toNat_ofNat] at ht
     have hlt1 : a0.toNat + 2 ^ 64 * a1.toNat + 2 ^ 128 * a2.toNat + 2 ^ 192 * a3.toNat +
         2 ^ 256 * a4.toNat + 2 ^ 320 * a5.toNat + 2 ^ 384 * (a6 &&& 0xFFFF#64).toNat < 2 ^ 400 := by
       have := a0.isLt; have := a1.isLt; have := a2.isLt; have := a3.isLt
@@ -935,8 +896,8 @@ private theorem wordsToDigest50_eq_iff (a0 a1 a2 a3 a4 a5 a6 d0 d1 d2 d3 d4 d5 d
   · rintro ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩; rfl
 
 private theorem digest50ToWords_roundtrip (d : Digest50) :
-    let ws := digest50ToWords d
-    wordsToDigest50 (ws.getD 0 0#64) (ws.getD 1 0#64) (ws.getD 2 0#64) (ws.getD 3 0#64)
+    let ws := Dsig.Digest50.toWords d
+    Dsig.Digest50.ofWords (ws.getD 0 0#64) (ws.getD 1 0#64) (ws.getD 2 0#64) (ws.getD 3 0#64)
       (ws.getD 4 0#64) (ws.getD 5 0#64) (ws.getD 6 0#64) = d ∧
     (ws.getD 6 0#64 &&& 0xFFFF#64) = ws.getD 6 0#64 := by
   have hdlt : d.toNat < 2 ^ 400 := d.isLt
@@ -956,9 +917,9 @@ private theorem digest50ToWords_roundtrip (d : Digest50) :
           Nat.div_eq_of_lt (Nat.lt_of_lt_of_le h6lt (Nat.pow_le_pow_right (by decide) (by omega)))
         simp [hdiv]
       simp [hZ]
-  refine ⟨?_, by simpa [digest50ToWords] using h6mask⟩
-  simp only [digest50ToWords, List.getD, List.getElem?_cons_zero, List.getElem?_cons_succ,
-    Option.getD_some, wordsToDigest50, h6mask]
+  refine ⟨?_, by simpa [Dsig.Digest50.toWords] using h6mask⟩
+  simp only [Dsig.Digest50.toWords, List.getD, List.getElem?_cons_zero, List.getElem?_cons_succ,
+    Option.getD_some, Dsig.Digest50.ofWords, h6mask]
   apply BitVec.eq_of_toNat_eq
   simp only [BitVec.toNat_ofNat]
   have hm0 : d.toNat % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by decide)
@@ -977,22 +938,22 @@ private theorem digest50ToWords_roundtrip (d : Digest50) :
   rw [hsum, Nat.mod_eq_of_lt hdlt]
 
 private theorem wordsToDigest50_eq_digest50_iff (a0 a1 a2 a3 a4 a5 a6 : Word64) (d : Digest50) :
-    let ws := digest50ToWords d
+    let ws := Dsig.Digest50.toWords d
     (a0 = ws.getD 0 0#64 ∧ a1 = ws.getD 1 0#64 ∧ a2 = ws.getD 2 0#64 ∧ a3 = ws.getD 3 0#64 ∧
      a4 = ws.getD 4 0#64 ∧ a5 = ws.getD 5 0#64 ∧ (a6 &&& 0xFFFF#64) = ws.getD 6 0#64) ↔
-      wordsToDigest50 a0 a1 a2 a3 a4 a5 a6 = d := by
+      Dsig.Digest50.ofWords a0 a1 a2 a3 a4 a5 a6 = d := by
   dsimp only
   have ⟨hRt, hMask⟩ := digest50ToWords_roundtrip d
   have hSelfMask : (a6 &&& 0xFFFF#64) &&& 0xFFFF#64 = a6 &&& 0xFFFF#64 := by
     rw [BitVec.and_assoc]; simp
-  have hWrap : wordsToDigest50 a0 a1 a2 a3 a4 a5 a6 =
-      wordsToDigest50 a0 a1 a2 a3 a4 a5 (a6 &&& 0xFFFF#64) := by
-    simp [wordsToDigest50, hSelfMask]
+  have hWrap : Dsig.Digest50.ofWords a0 a1 a2 a3 a4 a5 a6 =
+      Dsig.Digest50.ofWords a0 a1 a2 a3 a4 a5 (a6 &&& 0xFFFF#64) := by
+    simp [Dsig.Digest50.ofWords, hSelfMask]
   have hIff := (wordsToDigest50_eq_iff a0 a1 a2 a3 a4 a5 (a6 &&& 0xFFFF#64)
-    ((digest50ToWords d).getD 0 0#64) ((digest50ToWords d).getD 1 0#64)
-    ((digest50ToWords d).getD 2 0#64) ((digest50ToWords d).getD 3 0#64)
-    ((digest50ToWords d).getD 4 0#64) ((digest50ToWords d).getD 5 0#64)
-    ((digest50ToWords d).getD 6 0#64) hSelfMask hMask).symm
+    ((Dsig.Digest50.toWords d).getD 0 0#64) ((Dsig.Digest50.toWords d).getD 1 0#64)
+    ((Dsig.Digest50.toWords d).getD 2 0#64) ((Dsig.Digest50.toWords d).getD 3 0#64)
+    ((Dsig.Digest50.toWords d).getD 4 0#64) ((Dsig.Digest50.toWords d).getD 5 0#64)
+    ((Dsig.Digest50.toWords d).getD 6 0#64) hSelfMask hMask).symm
   rw [hRt, ← hWrap] at hIff
   exact hIff
 
@@ -2714,7 +2675,7 @@ private theorem emitMembraneCommitmentSponge_spec {tables : List ShoutTableDecl}
     (∀ (hid : List Word64) (salt : Vector Word64 4),
       hid.length = hiddenWords.length →
       (∀ w, hiddenWords.map w = hid → saltWords.map w = salt.toList → st'.Sat tables w →
-        commitWords.map w = digest50ToWords (commitMembraneState turboShake12Membrane hid salt)) ∧
+        commitWords.map w = Dsig.Digest50.toWords (commitMembraneState turboShake12Membrane hid salt)) ∧
       (∀ w, hiddenWords.map w = hid → saltWords.map w = salt.toList → st.Sat tables w →
         ∃ w', (∀ m < st.nextWord, w' m = w m) ∧ st'.Sat tables w')) := by
   let srcWords := hiddenWords ++ saltWords
@@ -2766,7 +2727,7 @@ private theorem emitMembraneCommitmentSponge_spec {tables : List ShoutTableDecl}
         let d := commitMembraneState turboShake12Membrane hid salt
         have hMsgLen : (encodeMembranePreimage hid salt).length = 11 + 8 * (hid.length + 4) :=
           encodeMembranePreimage_len hid salt
-        have hDEq : wordsToDigest50 (w (finalState ⟨0, by decide⟩)) (w (finalState ⟨1, by decide⟩))
+        have hDEq : Dsig.Digest50.ofWords (w (finalState ⟨0, by decide⟩)) (w (finalState ⟨1, by decide⟩))
             (w (finalState ⟨2, by decide⟩)) (w (finalState ⟨3, by decide⟩))
             (w (finalState ⟨4, by decide⟩)) (w (finalState ⟨5, by decide⟩))
             (w (finalState ⟨6, by decide⟩)) = d := by
@@ -2777,7 +2738,7 @@ private theorem emitMembraneCommitmentSponge_spec {tables : List ShoutTableDecl}
         rcases hWords with ⟨h0, h1, h2, h3, h4, h5, h6⟩
         simp only [List.map_cons, List.map_nil]
         rw [h0, h1, h2, h3, h4, h5, hW6, h6]
-        unfold digest50ToWords; rfl
+        unfold Dsig.Digest50.toWords; rfl
       · intro w hHMap hSMap hSat0
         have hSrcMap : srcWords.map w = hid ++ salt.toList := by
           simp [srcWords, List.map_append, hHMap, hSMap]
@@ -3891,9 +3852,9 @@ def compileResidualMembraneToSlab (rm : ResidualMembrane) : SlabCircuit :=
 def encodeResidualMembraneSlbc (rm : ResidualMembrane) : ByteArray :=
   encodeSlabCircuitSlbc (compileResidualMembraneToSlab rm)
 
-/-- Public I/O vector for `compileResidualMembraneToSlab`: `holes ++ digest50ToWords cMembrane ++ outs`. -/
+/-- Public I/O vector for `compileResidualMembraneToSlab`: `holes ++ Dsig.Digest50.toWords cMembrane ++ outs`. -/
 def encodeMembranePubIo (holes : List Word64) (cMembrane : Digest50) (outs : List Word64) : List Word64 :=
-  holes ++ digest50ToWords cMembrane ++ outs
+  holes ++ Dsig.Digest50.toWords cMembrane ++ outs
 
 /-- Declarative validity of a counterparty fill against the original unspecialized `Bushel` spec. -/
 def ValidMembraneFill (tables : List (List Word64)) (spec : BushelMembraneSpec)
@@ -4060,19 +4021,19 @@ theorem futamuraSlabCircuit_sat_iff (rm : ResidualMembrane)
         (hShoutBridge w).mpr hs⟩
   have hSplitMap : ∀ w,
       (holeWords ++ commitWords ++ outputWords).map w = encodeMembranePubIo holes cMembrane outs ↔
-      (holeWords.map w = holes ∧ commitWords.map w = digest50ToWords cMembrane ∧ outputWords.map w = outs) := by
+      (holeWords.map w = holes ∧ commitWords.map w = Dsig.Digest50.toWords cMembrane ∧ outputWords.map w = outs) := by
     intro w
     unfold encodeMembranePubIo
     simp only [List.map_append]
     have hL1 : (holeWords.map w).length = holes.length := by simp [holeWords, nHole, hHoles]
-    have hL2 : (commitWords.map w).length = (digest50ToWords cMembrane).length := by
-      simp [hCommitLen, digest50ToWords_length]
+    have hL2 : (commitWords.map w).length = (Dsig.Digest50.toWords cMembrane).length := by
+      simp [hCommitLen, Dsig.Digest50.toWords_length]
     constructor
     · intro hEq
-      have h12 : holeWords.map w ++ commitWords.map w = holes ++ digest50ToWords cMembrane ∧
+      have h12 : holeWords.map w ++ commitWords.map w = holes ++ Dsig.Digest50.toWords cMembrane ∧
           outputWords.map w = outs := by
         have hLen12 : (holeWords.map w ++ commitWords.map w).length =
-            (holes ++ digest50ToWords cMembrane).length := by simp [hL1, hL2]
+            (holes ++ Dsig.Digest50.toWords cMembrane).length := by simp [hL1, hL2]
         exact List.append_inj hEq hLen12
       exact ⟨(List.append_inj h12.1 hL1).1, (List.append_inj h12.1 hL1).2, h12.2⟩
     · rintro ⟨h1, h2, h3⟩; rw [h1, h2, h3]
@@ -4140,7 +4101,7 @@ theorem futamuraSlabCircuit_sat_iff (rm : ResidualMembrane)
       (List.map_congr_left fun k hk => hEq02 k (hSalt0 k hk)).trans hSaltMap0
     have hHoleMap2 : holeWords.map w2 = holes :=
       (List.map_congr_left fun k hk => hEq02 k (hHole0 k hk)).trans hHoleMap0
-    have hCommitMap2 : commitWords.map w2 = digest50ToWords cMembrane := by
+    have hCommitMap2 : commitWords.map w2 = Dsig.Digest50.toWords cMembrane := by
       rw [← hCommitEq]
       exact (hSpSem hid salt (by simp [hiddenWords, nHid, hHidLen])).1 w2 hHidMap2 hSaltMap2 (hSt2.sat hSat2)
     have hOutMap2 : outputWords.map w2 = outs := by

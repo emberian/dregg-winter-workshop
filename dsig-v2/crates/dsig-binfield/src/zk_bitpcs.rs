@@ -224,6 +224,65 @@ pub enum ZkBitError {
     Pcs(BinPcsError),
 }
 
+fn accum_block_portable(words: &[u64], lo_tab: &[BinExt]) -> [[u64; 64]; 5] {
+    let mut blk_acc = [[0u64; 64]; 5];
+    for (&w, &e) in words.iter().zip(lo_tab) {
+        let mut masks = [0u64; 64];
+        for u in 0..64 {
+            masks[u] = 0u64.wrapping_sub((w >> u) & 1);
+        }
+        for limb in 0..5 {
+            let el = e.0[limb].0;
+            let dst = &mut blk_acc[limb];
+            for u in 0..64 {
+                dst[u] ^= el & masks[u];
+            }
+        }
+    }
+    blk_acc
+}
+
+/// Constant-time AVX-512F bit-sliced block accumulation: zero secret-dependent branches or
+/// lookups, keeping 20 ZMM accumulators live per half-word (`32` bit channels x `5` limbs).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn accum_block_avx512(words: &[u64], lo_tab: &[BinExt]) -> [[u64; 64]; 5] {
+    use core::arch::x86_64::*;
+    let mut blk_acc = [[0u64; 64]; 5];
+    let n = words.len();
+    for half in 0..2usize {
+        let shift = half * 32;
+        let mut a = [[_mm512_setzero_si512(); 4]; 5];
+        for k in 0..n {
+            let w = words[k] >> shift;
+            let m0 = w as u8;
+            let m1 = (w >> 8) as u8;
+            let m2 = (w >> 16) as u8;
+            let m3 = (w >> 24) as u8;
+            let e = lo_tab[k];
+            for limb in 0..5 {
+                let ve = _mm512_set1_epi64(e.0[limb].0 as i64);
+                a[limb][0] = _mm512_mask_xor_epi64(a[limb][0], m0, a[limb][0], ve);
+                a[limb][1] = _mm512_mask_xor_epi64(a[limb][1], m1, a[limb][1], ve);
+                a[limb][2] = _mm512_mask_xor_epi64(a[limb][2], m2, a[limb][2], ve);
+                a[limb][3] = _mm512_mask_xor_epi64(a[limb][3], m3, a[limb][3], ve);
+            }
+        }
+        let base_u = half * 32;
+        for limb in 0..5 {
+            let ptr = blk_acc[limb].as_mut_ptr();
+            // SAFETY: `base_u + 32 <= 64`.
+            unsafe {
+                _mm512_storeu_si512(ptr.add(base_u).cast(), a[limb][0]);
+                _mm512_storeu_si512(ptr.add(base_u + 8).cast(), a[limb][1]);
+                _mm512_storeu_si512(ptr.add(base_u + 16).cast(), a[limb][2]);
+                _mm512_storeu_si512(ptr.add(base_u + 24).cast(), a[limb][3]);
+            }
+        }
+    }
+    blk_acc
+}
+
 /// The 64 lanes `s_u = m~(u, z_hi)` of the packed table at `z_hi`, computed in parallel with
 /// streaming factored `eq` (`<= 80 KiB` auxiliary RAM regardless of `z_hi.len()`).
 ///
@@ -237,6 +296,8 @@ pub fn lanes(words: &[u64], z_hi: &[BinExt]) -> [BinExt; 64] {
     let lo_len = eq_hi.lo_len();
     let n_blocks = words.len() / lo_len;
     debug_assert_eq!(n_blocks * lo_len, words.len());
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = crate::clmul::has_avx512f();
     par::fold_range(
         n_blocks,
         1,
@@ -248,32 +309,27 @@ pub fn lanes(words: &[u64], z_hi: &[BinExt]) -> [BinExt; 64] {
                 return acc;
             }
             let base = blk * lo_len;
-            let mut blk_acc = [[0u64; 64]; 5];
-            for k in 0..lo_len {
-                let w = words[base + k];
-                let mut masks = [0u64; 64];
-                for u in 0..64 {
-                    masks[u] = 0u64.wrapping_sub((w >> u) & 1);
-                }
-                let e = lo_tab[k];
-                for limb in 0..5 {
-                    let el = e.0[limb].0;
-                    let dst = &mut blk_acc[limb];
-                    for u in 0..64 {
-                        dst[u] ^= el & masks[u];
-                    }
-                }
-            }
-            for u in 0..64 {
-                let lane_sum = BinExt([
+            let block_words = &words[base..base + lo_len];
+            #[cfg(target_arch = "x86_64")]
+            let blk_acc = if use_avx512 {
+                // SAFETY: `has_avx512f()` verified AVX-512F support.
+                unsafe { accum_block_avx512(block_words, lo_tab) }
+            } else {
+                accum_block_portable(block_words, lo_tab)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let blk_acc = accum_block_portable(block_words, lo_tab);
+
+            let sums: [BinExt; 64] = core::array::from_fn(|u| {
+                BinExt([
                     GF2_64(blk_acc[0][u]),
                     GF2_64(blk_acc[1][u]),
                     GF2_64(blk_acc[2][u]),
                     GF2_64(blk_acc[3][u]),
                     GF2_64(blk_acc[4][u]),
-                ]);
-                acc[u] ^= blk_scale * lane_sum;
-            }
+                ])
+            });
+            crate::ext::mul_add_slice(blk_scale, &sums, &mut acc);
             acc
         },
         |mut a, b| {
@@ -475,6 +531,15 @@ mod tests {
                 }
             }
             assert_eq!(got, want, "lanes mismatch at z_hi_len={z_hi_len}");
+            #[cfg(target_arch = "x86_64")]
+            if crate::clmul::has_avx512f() {
+                let lo_len = words.len().min(64);
+                assert_eq!(
+                    unsafe { accum_block_avx512(&words[..lo_len], &eq[..lo_len]) },
+                    accum_block_portable(&words[..lo_len], &eq[..lo_len]),
+                    "avx512 vs portable block accum mismatch"
+                );
+            }
         }
     }
 }

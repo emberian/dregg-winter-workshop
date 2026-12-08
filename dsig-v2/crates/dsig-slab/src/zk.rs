@@ -28,7 +28,8 @@
 //!   `W_batch(ρ) * p_otp + ρ_batch * mask_batch(ρ) = sc_final + W_batch(ρ) * mu_blind` together
 //!   with all coprocessor mask queries in ONE single `ZkTraceBitPcs` opening.
 
-use dsig_binfield::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold};
+use dsig_binfield::ext::dot2_shared_lhs;
+use dsig_binfield::poly::{StreamingEq, eq_at_index, eq_eval, eq_table};
 use dsig_binfield::zk_basefold::{
     self, ZkBaseFoldCommitment, ZkBaseFoldError, ZkBaseFoldProof, ZkBaseFoldTraceParams,
     ZkBaseFoldTraceState, ZkDigest,
@@ -44,7 +45,6 @@ use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::keccak::{DIGEST_BYTES, DIGEST32_BYTES};
 use dsig_field::Field;
 use dsig_field::par;
-use dsig_field::sumcheck::pair_products;
 use dsig_field::rng::XofRng;
 
 use crate::layout::Layout;
@@ -345,7 +345,9 @@ fn overlap(a: &[(usize, bool)], b: &[(usize, bool)]) -> bool {
     a.iter().all(|&(i, x)| b.iter().all(|&(j, y)| i != j || x == y))
 }
 
-fn check_regions<E>(earlier: &[ZkClaim], claims: &[ZkClaim]) -> Result<(), ZkSlabError<E>> {
+/// Check that segment-blinded claims never overlap another claim's blinding region and that any
+/// shared blinding region has full joint `GF(2)`-rank `320 * t`.
+pub fn check_regions<E>(earlier: &[ZkClaim], claims: &[ZkClaim]) -> Result<(), ZkSlabError<E>> {
     // (region, support, the claims' points restricted to the span)
     type FixedCoords = Vec<(usize, bool)>;
     type RegionGroup = (FixedCoords, FixedCoords, Vec<Vec<BinExt>>);
@@ -383,7 +385,8 @@ pub fn group_blinding_holds(points: &[Vec<BinExt>]) -> bool {
     eq_joint_spans_gf320(&slices)
 }
 
-fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSlabError<E>> {
+/// Check that every claim has length `table_vars` and satisfies its segment blinding condition.
+pub fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSlabError<E>> {
     for c in claims {
         if c.point.len() != table_vars {
             return Err(ZkSlabError::ClaimShape);
@@ -398,174 +401,223 @@ fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSlabEr
 }
 
 /// The masked batching sumcheck's witness: `m · W` over the table (`data_words` in `b = 0`,
-/// `blind_prefix` at the low end of `b = 1`, zero elsewhere in `b = 1`).
-enum BatchM<'a> {
-    SparseBits {
-        data_words: &'a [u64],
-        blind_prefix: &'a [u64],
-        half_data_pairs: usize,
-    },
-    Folded(Vec<BinExt>),
-}
-
-enum BatchW {
-    Streaming { half: usize, streams: Vec<(BinExt, BinExt, StreamingEq)> },
-    Folded(Vec<BinExt>),
-}
-
+/// `blind_prefix` at the low end of `b = 1`, zero elsewhere in `b = 1`), with
+/// `W = sum_i eta^i eq(z_i, ·)`.
+///
+/// The six bit-in-word rounds never build `m` or `W`. With `r` the challenges bound so far and
+/// `coef_i = eta^i prod_{t < k} eq(z_i[t], r_t)`, round `k`'s message is
+/// `g(c) = sum_i coef_i eq(z_i[k], c) S_i(c)`, where
+/// `S_i(c) = sum_{word} eq(z_i[6..], word) sum_{u, y} eq(r, u) eq(z_i[k+1..6], y) m(u + c 2^k + y 2^(k+1))`
+/// is linear in `m`, so `S_i(X) = (1 + X) S_i(0) + X S_i(1)`: two scalars per claim, read from each
+/// nonzero word through byte lookup tables. After the sixth bind `m` and `W` are materialized at
+/// one entry per word (`2^(n - 6)`) and the remaining rounds fold them.
 struct BatchOracle<'a> {
-    m: BatchM<'a>,
-    w: BatchW,
-}
-
-#[inline(always)]
-fn read_sparse_pair(data_words: &[u64], blind_prefix: &[u64], half_data_pairs: usize, j: usize) -> (bool, bool) {
-    if j < half_data_pairs {
-        let w = data_words[j / 32];
-        let sh = 2 * (j % 32);
-        ((w >> sh) & 1 == 1, (w >> (sh + 1)) & 1 == 1)
-    } else {
-        let jb = j - half_data_pairs;
-        let wi = jb / 32;
-        if wi < blind_prefix.len() {
-            let w = blind_prefix[wi];
-            let sh = 2 * (jb % 32);
-            ((w >> sh) & 1 == 1, (w >> (sh + 1)) & 1 == 1)
-        } else {
-            (false, false)
-        }
-    }
+    bits: crate::bit_stream::PackedBits<'a>,
+    /// `(eta^i, z_i)` per claim.
+    claims: Vec<(BinExt, &'a [BinExt])>,
+    rho: Vec<BinExt>,
+    /// `(W, m)` once six variables are bound.
+    dense: Option<crate::bit_stream::DenseOracle>,
 }
 
 impl<'a> BatchOracle<'a> {
-    fn new(data_words: &'a [u64], blind_prefix: &'a [u64], claims: &[ZkClaim], eta: BinExt) -> Self {
+    fn new(data_words: &'a [u64], blind_prefix: &'a [u64], claims: &'a [ZkClaim], eta: BinExt) -> Self {
         let n = claims[0].point.len();
-        assert!(n >= 7);
-        let half = 1usize << (n - 1);
-        let half_data_pairs = 1usize << (n - 2);
+        assert!(n > LANE_VARS);
+        let half_words = 1usize << (n - 1 - LANE_VARS);
+        assert_eq!(data_words.len(), half_words);
+        let bits = crate::bit_stream::PackedBits::with_tail(data_words, half_words, blind_prefix, 2 * half_words);
         let mut pow = BinExt::ONE;
-        let mut streams = Vec::with_capacity(claims.len());
-        for c in claims {
-            streams.push((pow, c.point[0], StreamingEq::new(&c.point[1..])));
-            pow *= eta;
+        let claims = claims
+            .iter()
+            .map(|c| {
+                let out = (pow, c.point.as_slice());
+                pow *= eta;
+                out
+            })
+            .collect();
+        Self { bits, claims, rho: Vec::with_capacity(LANE_VARS), dense: None }
+    }
+
+    /// `coef_i` of the claims for the challenges bound so far.
+    fn coefs(&self) -> Vec<BinExt> {
+        self.claims
+            .iter()
+            .map(|&(pow, z)| self.rho.iter().zip(z).fold(pow, |acc, (&r, &zt)| acc * (BinExt::ONE ^ zt ^ r)))
+            .collect()
+    }
+
+    fn streamed_round(&self) -> Vec<BinExt> {
+        let k = self.rho.len();
+        let half = 1usize << k;
+        let eq_pref = eq_table(&self.rho);
+        // Per claim: the lookup tables of `S_i(0)`, `S_i(1)` within a word, and `eq(z_i[6..], ·)`.
+        let per_claim: Vec<([crate::bit_stream::ByteLut; 2], StreamingEq)> = self
+            .claims
+            .iter()
+            .map(|&(_, z)| {
+                let eq_y = eq_table(&z[k + 1..LANE_VARS]);
+                let mut wt = [[BinExt::ZERO; 64]; 2];
+                for (y, &ey) in eq_y.iter().enumerate() {
+                    for (c, wc) in wt.iter_mut().enumerate() {
+                        for u in 0..half {
+                            wc[u + c * half + (y << (k + 1))] = eq_pref[u] * ey;
+                        }
+                    }
+                }
+                let luts = [crate::bit_stream::ByteLut::new(&wt[0]), crate::bit_stream::ByteLut::new(&wt[1])];
+                (luts, StreamingEq::new(&z[LANE_VARS..]))
+            })
+            .collect();
+        let lo_len = per_claim[0].1.lo_len();
+        let nonzero = self.bits.nonzero_end();
+        let n_blocks = nonzero.div_ceil(lo_len);
+        let bits = self.bits;
+        let s = par::fold_range(
+            n_blocks,
+            1,
+            || vec![[BinExt::ZERO; 2]; per_claim.len()],
+            |mut acc, blk| {
+                const DOT_BATCH: usize = 64;
+                let base = blk * lo_len;
+                let end = (base + lo_len).min(nonzero);
+                let mut nz_offs = [0u16; 1024];
+                let mut nz_words = [0u64; 1024];
+                let mut nz = 0usize;
+                for w in base..end {
+                    let v = bits.word(w);
+                    if v != 0 {
+                        nz_offs[nz] = (w - base) as u16;
+                        nz_words[nz] = v;
+                        nz += 1;
+                    }
+                }
+                if nz == 0 {
+                    return acc;
+                }
+                let mut c_buf = [BinExt::ZERO; DOT_BATCH];
+                let mut v0_buf = [BinExt::ZERO; DOT_BATCH];
+                let mut v1_buf = [BinExt::ZERO; DOT_BATCH];
+                for ((luts, stream), out) in per_claim.iter().zip(acc.iter_mut()) {
+                    let scale = stream.block_scale(blk);
+                    if scale == BinExt::ZERO {
+                        continue;
+                    }
+                    let lo = stream.lo_table();
+                    let mut part = [BinExt::ZERO; 2];
+                    let mut pos = 0usize;
+                    while pos < nz {
+                        let take = DOT_BATCH.min(nz - pos);
+                        let mut k = 0usize;
+                        while k + 8 <= take {
+                            let w8: [u64; 8] = core::array::from_fn(|j| nz_words[pos + k + j]);
+                            let (o0, o1) = crate::bit_stream::ByteLut::eval8_pair(&luts[0], &luts[1], &w8);
+                            for j in 0..8 {
+                                c_buf[k + j] = lo[nz_offs[pos + k + j] as usize];
+                            }
+                            v0_buf[k..k + 8].copy_from_slice(&o0);
+                            v1_buf[k..k + 8].copy_from_slice(&o1);
+                            k += 8;
+                        }
+                        if k < take {
+                            let rem = take - k;
+                            let mut w8 = [0u64; 8];
+                            w8[..rem].copy_from_slice(&nz_words[pos + k..pos + take]);
+                            let (o0, o1) = crate::bit_stream::ByteLut::eval8_pair(&luts[0], &luts[1], &w8);
+                            for j in 0..rem {
+                                c_buf[k + j] = lo[nz_offs[pos + k + j] as usize];
+                            }
+                            v0_buf[k..take].copy_from_slice(&o0[..rem]);
+                            v1_buf[k..take].copy_from_slice(&o1[..rem]);
+                        }
+                        let [p0, p1] = dot2_shared_lhs(&c_buf[..take], &v0_buf[..take], &v1_buf[..take]);
+                        part[0] ^= p0;
+                        part[1] ^= p1;
+                        pos += take;
+                    }
+                    out[0] ^= scale * part[0];
+                    out[1] ^= scale * part[1];
+                }
+                acc
+            },
+            |mut a, b| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    x[0] ^= y[0];
+                    x[1] ^= y[1];
+                }
+                a
+            },
+        );
+        let (mut g0, mut g1, mut gx) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+        for ((&coef, &(_, z)), [s0, s1]) in self.coefs().iter().zip(&self.claims).zip(s) {
+            let zk = z[k];
+            let (e0, e1) = (BinExt::ONE ^ zk, zk);
+            g0 ^= coef * e0 * s0;
+            g1 ^= coef * e1 * s1;
+            let ex = e0 ^ (e0 ^ e1).mul_node(2);
+            let sx = s0 ^ (s0 ^ s1).mul_node(2);
+            gx ^= coef * ex * sx;
         }
-        Self {
-            m: BatchM::SparseBits { data_words, blind_prefix, half_data_pairs },
-            w: BatchW::Streaming { half, streams },
+        vec![g0, g1, gx]
+    }
+
+    fn materialize(&mut self) {
+        let eq6 = eq_table(&self.rho);
+        let lut = crate::bit_stream::ByteLut::new(eq6.as_slice().try_into().expect("six bound variables"));
+        let bits = self.bits;
+        let words = bits.words();
+        let nonzero = bits.nonzero_end();
+        let mut m = vec![BinExt::ZERO; words];
+        par::for_each_chunk_mut(&mut m[..nonzero], 1 << 12, |off, part| {
+            let mut i = 0usize;
+            while i + 8 <= part.len() {
+                let w8: [u64; 8] = core::array::from_fn(|k| bits.word(off + i + k));
+                if (w8[0] | w8[1] | w8[2] | w8[3] | w8[4] | w8[5] | w8[6] | w8[7]) != 0 {
+                    part[i..i + 8].copy_from_slice(&lut.eval8(&w8));
+                }
+                i += 8;
+            }
+            while i < part.len() {
+                let v = bits.word(off + i);
+                if v != 0 {
+                    part[i] = lut.eval(v);
+                }
+                i += 1;
+            }
+        });
+        let mut w = vec![BinExt::ZERO; words];
+        for (coef, &(_, z)) in self.coefs().into_iter().zip(&self.claims) {
+            StreamingEq::new(&z[LANE_VARS..]).accumulate_scaled(&mut w, coef);
         }
+        self.dense = Some(crate::bit_stream::DenseOracle::new(w, m));
+    }
+
+    /// `m~(rho)` once every variable is bound.
+    fn final_m(&self) -> BinExt {
+        self.dense
+            .as_ref()
+            .and_then(crate::bit_stream::DenseOracle::final_m)
+            .expect("the batch sumcheck binds every variable")
     }
 }
 
 impl RoundOracle for BatchOracle<'_> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
         assert_eq!(degree, 2);
-        let (e0, e1, e2) = match (&self.m, &self.w) {
-            (
-                BatchM::SparseBits { data_words, blind_prefix, half_data_pairs },
-                BatchW::Streaming { half, streams },
-            ) => {
-                let lo_len = streams[0].2.lo_len();
-                let n_blocks = *half / lo_len;
-                let nonzero_limit = *half_data_pairs + blind_prefix.len() * 32;
-                par::fold_range(
-                    n_blocks,
-                    1,
-                    || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
-                    |(mut a0, mut a1, mut a2), blk| {
-                        let base = blk * lo_len;
-                        if base >= nonzero_limit {
-                            return (a0, a1, a2);
-                        }
-                        let mut w0 = [BinExt::ZERO; 1024];
-                        let mut w1 = [BinExt::ZERO; 1024];
-                        for (pow, z0, stream) in streams {
-                            let s = *pow * stream.block_scale(blk);
-                            if s == BinExt::ZERO {
-                                continue;
-                            }
-                            let s0 = s * (BinExt::ONE ^ *z0);
-                            let s1 = s * *z0;
-                            let lo_tab = stream.lo_table();
-                            BinExt::mul_add_into(s0, lo_tab, &mut w0[..lo_len]);
-                            BinExt::mul_add_into(s1, lo_tab, &mut w1[..lo_len]);
-                        }
-                        let active = lo_len.min(nonzero_limit - base);
-                        for k in 0..active {
-                            let (b0, b1) = read_sparse_pair(data_words, blind_prefix, *half_data_pairs, base + k);
-                            let (wv0, wv1) = (w0[k], w1[k]);
-                            if b0 {
-                                a0 += wv0;
-                            }
-                            if b1 {
-                                a1 += wv1;
-                            }
-                            // `m(2) w(2)` with `m(2)` one of the nodes `1 + X`, `X`, `1`.
-                            if b0 || b1 {
-                                let w2 = wv0 + (wv1 + wv0).mul_node(2);
-                                a2 += match (b0, b1) {
-                                    (true, false) => w2.mul_node(3),
-                                    (false, true) => w2.mul_node(2),
-                                    _ => w2,
-                                };
-                            }
-                        }
-                        (a0, a1, a2)
-                    },
-                    |(x0, x1, x2), (y0, y1, y2)| (x0 + y0, x1 + y1, x2 + y2),
-                )
-            }
-            (BatchM::Folded(m), BatchW::Folded(w)) => {
-                // `m` is zero past the data and blinding bits; those pairs add nothing.
-                let zero_tail = m.chunks_exact(2).rev().take_while(|p| p[0] == BinExt::ZERO && p[1] == BinExt::ZERO).count();
-                let live = m.len() - 2 * zero_tail;
-                let [c0, c1, c2] = pair_products(&m[..live], &w[..live]);
-                // `sum m(X) w(X) = c0 + X (c0 + c1 + c2) + X^2 c2` (its value at 1 is `c1`).
-                (c0, c1, c0 + (c0 + c1 + c2).mul_node(2) + c2.mul_node(4))
-            }
-            _ => unreachable!("m and w transition from round 0 to folded in lockstep"),
-        };
-        vec![e0, e1, e2]
+        match &mut self.dense {
+            Some(d) => d.round_evals(),
+            None => self.streamed_round(),
+        }
     }
 
     fn bind(&mut self, r: BinExt) {
-        let half = match &self.w {
-            BatchW::Streaming { half, .. } => *half,
-            BatchW::Folded(w) => w.len() / 2,
-        };
-        match &mut self.m {
-            BatchM::SparseBits { data_words, blind_prefix, half_data_pairs } => {
-                let one_plus_r = BinExt::ONE ^ r;
-                let nonzero_limit = *half_data_pairs + blind_prefix.len() * 32;
-                let next = par::map_range(half, 1 << 12, |j| {
-                    if j >= nonzero_limit {
-                        return BinExt::ZERO;
-                    }
-                    let (b0, b1) = read_sparse_pair(data_words, blind_prefix, *half_data_pairs, j);
-                    match (b0, b1) {
-                        (false, false) => BinExt::ZERO,
-                        (true, false) => one_plus_r,
-                        (false, true) => r,
-                        (true, true) => BinExt::ONE,
-                    }
-                });
-                self.m = BatchM::Folded(next);
-            }
-            BatchM::Folded(m) => {
-                *m = fold(m, r);
-            }
+        if let Some(d) = &mut self.dense {
+            d.bind(r);
+            return;
         }
-        match &mut self.w {
-            BatchW::Streaming { half, streams } => {
-                let mut next = vec![BinExt::ZERO; *half];
-                for (pow, z0, stream) in streams.iter() {
-                    let scale = *pow * (BinExt::ONE ^ *z0 ^ r);
-                    stream.accumulate_scaled(&mut next, scale);
-                }
-                self.w = BatchW::Folded(next);
-            }
-            BatchW::Folded(w) => {
-                *w = fold(w, r);
-            }
+        self.rho.push(r);
+        if self.rho.len() == LANE_VARS {
+            self.materialize();
         }
     }
 }
@@ -1069,9 +1121,15 @@ impl ZkSlabProver {
             ZkPcsMode::Ligero => {
                 let params = ZkTraceParams::new(bit_vars, blind_words, bank.values.len(), profile)
                     .map_err(ZkSlabError::Ligero)?;
-                let (commitment, trace_state) =
-                    zk_ligero::commit_trace(&params, data, &blind_prefix, &bank.values, rng)
-                        .map_err(ZkSlabError::Ligero)?;
+                #[cfg(feature = "vulkan")]
+                let committed = crate::gpu::maybe_commit_trace_gpu(&params, data, &blind_prefix, &bank.values, rng);
+                #[cfg(not(feature = "vulkan"))]
+                let committed: Option<Result<(zk_ligero::ZkTraceCommitment, ZkTraceState), ZkLigeroError>> = None;
+                let (commitment, trace_state) = match committed {
+                    Some(res) => res.map_err(ZkSlabError::Ligero)?,
+                    None => zk_ligero::commit_trace(&params, data, &blind_prefix, &bank.values, rng)
+                        .map_err(ZkSlabError::Ligero)?,
+                };
                 (ZkSlabPcsState::Ligero(trace_state), commitment.root_bytes().to_vec())
             }
             ZkPcsMode::CosetBaseFold => {
@@ -1140,10 +1198,8 @@ impl ZkSlabProver {
         let mut oracle = BatchOracle::new(&self.data_words, &self.blind_prefix, &self.claims, eta);
         let (batch, rho, rho_batch, sc_final) =
             prove_batch_sumcheck(h, &mut oracle, &self.batch_mask.0, LABEL_BATCH, t);
-        let BatchM::Folded(m_final) = oracle.m else {
-            unreachable!("batch sumcheck runs at least one round");
-        };
-        let mu = m_final[0];
+        let mu = oracle.final_m();
+        drop(oracle);
         let p_otp = self.pcs_state.p_otp();
         let mu_blind = mu ^ p_otp;
         t.absorb_ext(LABEL_MU, &[mu_blind]);

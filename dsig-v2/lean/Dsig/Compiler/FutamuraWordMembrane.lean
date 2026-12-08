@@ -1,3 +1,4 @@
+import Dsig.Digest50
 import Dsig.Compiler.LcnfToRvsdg
 import Dsig.Compiler.WRegion
 
@@ -1654,20 +1655,12 @@ theorem specializeMembraneExpr_pubPolicy_folds_const (tables : List (List Word64
 
 /-! ## 4. Salted `Digest50` Membrane Commitment, Constructive Collision Witness & `captureBushelMembrane` -/
 
-/-- 400-bit (`50`-byte) `TurboShake12` commitment digest. -/
-abbrev Digest50 := BitVec 400
-
-/-- Constructive hash collision witness for any digest function `H : List UInt8 → Digest50`
-    (no injectivity axioms on `H`). -/
-structure HashCollisionWitness (H : List UInt8 → Digest50) where
-  msg1 : List UInt8
-  msg2 : List UInt8
-  ne : msg1 ≠ msg2
-  hash_eq : H msg1 = H msg2
+/-- 400-bit (`50`-byte) `TurboShake12` commitment digest (re-exporting canonical `Dsig.Digest50`). -/
+abbrev Digest50 := Dsig.Digest50
 
 /-- Existence of a hash collision for `H`. -/
 def HasHashCollision (H : List UInt8 → Digest50) : Prop :=
-  Nonempty (HashCollisionWitness H)
+  Nonempty (Dsig.Digest50.Collision H)
 
 /-- Canonical ASCII domain tag `"MEMBRANE_V1"` (11 bytes). -/
 def membraneTagBytes : List UInt8 :=
@@ -1801,7 +1794,7 @@ def commitMembraneState (H : List UInt8 → Digest50)
 
 /-- **Constructive Commitment Binding (no injectivity assumptions on `H`)**:
     Any two openings matching the same `C_membrane` are either identical OR constructively exhibit
-    an explicit `HashCollisionWitness H`! -/
+    an explicit `Dsig.Digest50.Collision H`! -/
 theorem membraneCommitment_binding (H : List UInt8 → Digest50)
     {h1 h2 : List Word64} {s1 s2 : Vector Word64 4}
     (hEq : commitMembraneState H h1 s1 = commitMembraneState H h2 s2) :
@@ -1918,7 +1911,7 @@ theorem residualTopology_independent_of_hiddenState (H : List UInt8 → Digest50
     if the prover opens `(hidFill, saltFill)` matching `C_membrane` and satisfying `vkResidual`
     with `lutSafe = true`, then **EITHER** the fill enforces the exact original joint law on the
     owner's genuine `(hiddenOwnerState, membraneSalt)` with `lutSafe = true`, **OR** we obtain an
-    explicit `HashCollisionWitness H`! -/
+    explicit `Dsig.Digest50.Collision H`! -/
 theorem membraneFill_verified_sound (H : List UInt8 → Digest50)
     (tables : List (List Word64)) (spec : BushelMembraneSpec)
     (pub hidOwner hidFill holes outs : List Word64)
