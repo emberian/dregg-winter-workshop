@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Zero-alloc instruction processor for `dreggference-program` (opcodes `0..=8`, `14..=34`, `45..=48`,
-//! `64..=71` and `80..=89`, `0 B` heap).
+//! `64..=71` and `80..=90`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolParams, AnonPoolState,
@@ -151,6 +151,9 @@ pub fn process_instruction(
             spine_vault::respond_header_fold(program_id, accounts, body)
         }
         spine_ix::RESPOND_SPINE_NFT_GAP => spine_vault::respond_nft_gap(program_id, accounts, body),
+        spine_ix::RESPOND_SPINE_OUTBOX_APPEND => {
+            spine_vault::respond_outbox_append(program_id, accounts, body)
+        }
         spine_ix::RESPOND_SPINE_OBJECT_ZK => {
             spine_vault::respond_object_zk(program_id, accounts, body)
         }

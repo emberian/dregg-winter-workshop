@@ -5343,13 +5343,12 @@ fn channel_settle_args(
 ) -> SettleChannelArgs {
     let channel = pay_channel_pda(&env.program_id, vault, channel_id).0;
     let opened = PayChannel::unpack(&env.svm.get_account(&channel).expect("channel exists").data).unwrap();
-    let mut verifier = channel_verifier(&env.program_id.to_bytes(), &vault.to_bytes(), &opened).unwrap();
     let frame = payer.issue_tick(tick).unwrap();
-    let mut wire = [0u8; MERKLE_TICK_MAX_WIRE_BYTES];
-    let len = frame.write_wire_bytes(&mut wire);
-    verifier.verify_wire_tick(&wire[..len]).unwrap();
-    let voucher = verifier.cold_voucher().expect("the tick's chain path is held");
-    SettleChannelArgs::new(voucher.tick, voucher.preimage, release, voucher.path()).unwrap()
+    // `PayChannel` does not store the settled preimage, so a fresh account-only verifier cannot
+    // resume a same-chain checkpoint. A full-path cold voucher is valid from every checkpoint.
+    let (chain, _) = merkle_tick_position(opened.log2_len, tick);
+    let (path_len, path) = payer.chain_path(chain).unwrap();
+    SettleChannelArgs::new(tick, frame.frame.preimage, release, &path[..usize::from(path_len)]).unwrap()
 }
 
 /// P0: the accused operator cannot step a challenger's `ML-DSA-44` job between its writes (key

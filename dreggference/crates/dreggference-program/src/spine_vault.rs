@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Zero-alloc keyless `ZkSpineVault` treasury and its optimistic respond-or-slash `SpineTip`
-//! bridge (instructions `80..=89`, `0 B` heap).
+//! bridge (instructions `80..=90`, `0 B` heap).
 //!
 //! The rules, layouts and every fault check live in [`dreggference_wire::spine_vault`]; this
 //! module supplies account checks, custody and the verifier CPI. No instruction here reads an
@@ -18,11 +18,11 @@ use dreggference_wire::protocol::DreggError;
 use dreggference_wire::scan_slash::ScanEvidenceHeader;
 use dreggference_wire::spine_outbox::{decode_spine_claim_body, SpineOutboxClaim};
 use dreggference_wire::spine_vault::{
-    accounts as acc, decode_claim_outbox, object_lane_obligation, spine_slash_split, tip_status,
-    verify_header_fold, verify_nft_gap_step, FaultKind, InitSpineVaultArgs, LaneOpening,
-    OutboxPayoutClaim, SpineChallenge, SpineError, SpinePayoutRecord, SpineTipAssertion,
-    SpineTipFields, ZkSpineVault, SEED_SPINE_CHALLENGE, SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP,
-    SEED_ZK_SPINE_VAULT,
+    accounts as acc, decode_claim_outbox, object_lane_obligation, outbox_rail, spine_slash_split,
+    tip_status, verify_header_fold, verify_nft_gap_step, verify_outbox_append_step, FaultKind,
+    InitSpineVaultArgs, ObjectLaneAnswer, OutboxPayoutClaim, SpineChallenge, SpineError,
+    SpinePayoutRecord, SpineTipAssertion, SpineTipFields, ZkSpineVault, SEED_SPINE_CHALLENGE,
+    SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP, SEED_ZK_SPINE_VAULT,
 };
 use pinocchio::{
     cpi::Seed,
@@ -218,7 +218,7 @@ pub(crate) fn init_vault(program: &Address, accounts: &mut [AccountView], body: 
             Seed::from(&bump_s),
         ],
     )?;
-    store_vault(&mut accounts[1], &ZkSpineVault::genesis(r, bump))?;
+    store_vault(&mut accounts[1], &ZkSpineVault::genesis(r, bump).ok_or(invalid())?)?;
     if args.initial_deposit > 0 {
         Transfer { from: &accounts[0], to: &accounts[1], lamports: args.initial_deposit }.invoke()?;
     }
@@ -230,7 +230,8 @@ pub(crate) fn init_vault(program: &Address, accounts: &mut [AccountView], body: 
 // -------------------------------------------------------------------------------------------------
 
 /// `ASSERT_SPINE_TIP`, body [`SpineTipFields`]: `[asserter (signer, w), vault (w), tip (w),
-/// system]`. Posts the next tip and escrows the asserter bond in it.
+/// system]`. Posts the next tip and escrows in it the asserter bond for its value
+/// ([`dreggference_wire::spine_vault::SpineVaultRules::tip_bond`]: at least `payouts_total`).
 #[inline(never)]
 pub(crate) fn assert_tip(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     if accounts.len() != acc::ASSERT_LEN {
@@ -262,7 +263,7 @@ pub(crate) fn assert_tip(program: &Address, accounts: &mut [AccountView], body: 
             Seed::from(&bump_s),
         ],
     )?;
-    let bond = vault.rules.asserter_bond_lamports;
+    let bond = vault.rules.tip_bond(fields.payouts_total);
     Transfer { from: &accounts[0], to: &accounts[2], lamports: bond }.invoke()?;
     let asserted_slot = now_slot()?;
     let tip = SpineTipAssertion {
@@ -442,22 +443,56 @@ pub(crate) fn respond_nft_gap(program: &Address, accounts: &mut [AccountView], b
     defended(accounts, a)
 }
 
-/// `RESPOND_SPINE_OBJECT_ZK`, body [`LaneOpening`]: answer [`FaultKind::ObjectLaneProof`]. The
-/// lane opens under the tip; a lane with a key needs a verified stage of the pinned verifier,
-/// written by the responder, for exactly its key and statements root, consumed here. A filler
-/// lane answers with its opening alone and the stage is not touched.
+/// `RESPOND_SPINE_OUTBOX_APPEND`: answer [`FaultKind::OutboxAppend`] with the step's lane
+/// openings, and for a paying lane its payout fields and the append witness, staged in an
+/// evidence account ([`verify_outbox_append_step`]).
+#[inline(never)]
+pub(crate) fn respond_outbox_append(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    if accounts.len() != acc::RESPOND_EVIDENCE_LEN || !body.is_empty() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let a = begin_answer(program, accounts)?;
+    let FaultKind::OutboxAppend { step_idx } = a.fault else {
+        return Err(serr(SpineError::InvalidFault));
+    };
+    {
+        let payload = evidence_payload(&accounts[acc::EVIDENCE], program)?;
+        verify_outbox_append_step(
+            accounts[acc::VAULT].address().as_array(),
+            &a.vault.rules,
+            &a.tip.fields,
+            &a.vault.finalized_outbox_state(),
+            step_idx,
+            &payload,
+        )
+        .map_err(serr)?;
+    }
+    defended(accounts, a)
+}
+
+/// `RESPOND_SPINE_OBJECT_ZK`, body [`ObjectLaneAnswer`]: answer [`FaultKind::ObjectLaneProof`].
+/// The lane opens under the tip; a lane with a key needs that key in the vault's admitted-key
+/// tree and a verified stage of the pinned verifier, written by the responder, for exactly that
+/// key and the lane's own statement, consumed here. A filler lane answers with its opening alone
+/// and the stage is not touched.
 #[inline(never)]
 pub(crate) fn respond_object_zk(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     if accounts.len() != acc::RESPOND_OBJECT_LEN {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let opening = LaneOpening::from_bytes(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let answer = ObjectLaneAnswer::from_bytes(body).ok_or(err(DreggError::InvalidInstruction))?;
     let a = begin_answer(program, accounts)?;
     let FaultKind::ObjectLaneProof { lane_idx } = a.fault else {
         return Err(serr(SpineError::InvalidFault));
     };
-    if let Some((vk, statements_root)) =
-        object_lane_obligation(&a.tip.fields, lane_idx, &opening).map_err(serr)?
+    if let Some((vk, statements_root)) = object_lane_obligation(
+        accounts[acc::VAULT].address().as_array(),
+        &a.vault.rules,
+        &a.tip.fields,
+        lane_idx,
+        &answer,
+    )
+    .map_err(serr)?
     {
         distinct(accounts, &[acc::VAULT, acc::TIP, acc::CHALLENGE, acc::ZK_STAGE, acc::RESPONDER])?;
         consume_verified_stage(
@@ -605,11 +640,16 @@ pub(crate) fn claim_outbox(program: &Address, accounts: &mut [AccountView], body
     if accounts.len() != acc::CLAIM_LEN {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    // The longer body is the prefix-spine rail: it also carries the `50 B` tree root the
-    // `32 B` outbox root names (`dreggference_wire::spine_outbox`).
-    let (outbox_root, amount, payout_nonce, spine_root) = match decode_spine_claim_body(body) {
-        Some((root32, amount, nonce, root50)) => (root32, amount, nonce, Some(root50)),
-        None => {
+    let mut vault = load_vault(&accounts[acc::CLAIM_VAULT], program)?;
+    // The vault's rail fixes the body: the prefix-spine rail's also carries the `50 B` tree root
+    // the `32 B` outbox root names (`dreggference_wire::spine_outbox`).
+    let (outbox_root, amount, payout_nonce, spine_root) = match vault.rules.outbox_rail {
+        outbox_rail::PREFIX_SPINE_SLBC => {
+            let (root32, amount, nonce, root50) =
+                decode_spine_claim_body(body).ok_or(err(DreggError::InvalidInstruction))?;
+            (root32, amount, nonce, Some(root50))
+        }
+        _ => {
             let (root, amount, nonce) = decode_claim_outbox(body).ok_or(err(DreggError::InvalidInstruction))?;
             (root, amount, nonce, None)
         }
@@ -620,7 +660,6 @@ pub(crate) fn claim_outbox(program: &Address, accounts: &mut [AccountView], body
     if amount == 0 {
         return Err(err(DreggError::InvalidInstruction));
     }
-    let mut vault = load_vault(&accounts[acc::CLAIM_VAULT], program)?;
     if !vault.knows_outbox_root(&outbox_root) {
         return Err(serr(SpineError::UnprovenPayout));
     }
@@ -642,8 +681,7 @@ pub(crate) fn claim_outbox(program: &Address, accounts: &mut [AccountView], body
         amount_lamports: amount,
         payout_nonce,
     };
-    // Each rail's statement names its own circuit's public words, so a proof under the vault's
-    // pinned key verifies for at most one of the two.
+    // Each rail's statement names its own circuit's public words.
     let statements_root = match spine_root {
         Some(root50) => SpineOutboxClaim {
             vault: claim.vault,

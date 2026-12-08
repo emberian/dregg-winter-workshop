@@ -33,6 +33,15 @@ use crate::anon_pool::keccak256_hash;
 pub const SPINE_OUTBOX_DEPTH: usize = 4;
 /// Payouts one outbox root holds.
 pub const SPINE_OUTBOX_LEAVES: usize = 1 << SPINE_OUTBOX_DEPTH;
+/// The verifier's frozen verifying-key digest of `prefixSpineSlabCircuit 4`
+/// (`dsig_solana_wire::prover::encode_slbc_vk_payload` of
+/// `panzk/crates/panzk-zkvm/descriptors/prefix_spine_d4.slbc`, a `1,487,244 B` payload): what a
+/// vault on this rail pins as `SpineVaultRules::outbox_vk_digest`. A test in `dreggference-sdk`
+/// recomputes it from the Lean bytes.
+pub const SPINE_OUTBOX_SLBC_VK_DIGEST: [u8; 32] = [
+    107, 151, 89, 123, 105, 113, 238, 165, 2, 81, 50, 34, 35, 73, 198, 237, 220, 150, 252, 242, 156, 102, 235, 35,
+    248, 245, 246, 37, 100, 36, 147, 125,
+];
 /// Public words of the circuit: two roots and the binding, seven words each.
 pub const SPINE_OUTBOX_PUB_WORDS: usize = 21;
 /// Bytes of the verifier's public-I/O block for [`SPINE_OUTBOX_PUB_WORDS`] words.
@@ -49,7 +58,6 @@ const ROOT32_DOMAIN: &[u8] = b"dregg.spine.outbox.slbc.root.v1";
 
 // Word layout of `prefixSpineSlabCircuit 4` (Lean `leafW`, `saltW`, `sC`, `bC`, `lvBase`, `lvlW`).
 const COMMIT_WORDS: usize = 25 * 13 + 1;
-const SALT_W: usize = 14;
 const S_C: usize = 18;
 const B_C: usize = S_C + COMMIT_WORDS;
 const LV_BASE: usize = B_C + COMMIT_WORDS;
@@ -254,6 +262,8 @@ mod host {
     use dsig_field::keccak::{round, RATE, RC};
 
     use super::*;
+
+    const SALT_W: usize = 14;
 
     /// Host mirror of one outbox tree: [`SPINE_OUTBOX_LEAVES`] slots, empty ones [`EMPTY_LEAF`].
     #[derive(Clone, Debug, PartialEq, Eq)]
