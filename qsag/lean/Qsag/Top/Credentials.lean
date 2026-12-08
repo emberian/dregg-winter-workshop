@@ -20,6 +20,7 @@ public import Qsag.Protocol.Credentials.RepetitionCutAndChoose
 public import Qsag.Protocol.Credentials.AdvancedMpcAndCreds
 public import Qsag.Protocol.Credentials.BlindVcQromSecurity
 public import Qsag.Protocol.Credentials.ToprfSpdzArithmeticRefinement
+public import Qsag.Cred.BoundedCounterSplit
 public import Qsag.Cred.TabAllowance
 import Qsag.Tactic.AssuranceKit
 

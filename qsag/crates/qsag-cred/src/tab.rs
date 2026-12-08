@@ -34,16 +34,23 @@
 //!    re-deriving that certificate is the identical deterministic signature. Subtree slots are
 //!    reserved through a durable [`WotsSlotStore`] **before** any chain node is released.
 //! 2. **Stateless NIST FIPS 204 `ML-DSA-44` ([`MlDsaAuthorityKey`])** via [`crate::fips204_ntt`].
-//! 3. **`TurboSHAKE256` (`Keccak-p[1600, 12]`) PayWord micro-stream:** tick `k` reveals
+//! 3. **`Keccak-256` PayWord micro-stream (the shared [`dregg_tab`] core):** tick `k` reveals
 //!    `H^{max_ticks - k}(pay_seed)` domain-bound to `(tab_id, payword_domain)`; payee-side
-//!    verification is capped at [`TickVerifyLimits::max_step_ticks`] hashes per message.
+//!    verification is capped at [`TickVerifyLimits::max_step_ticks`] hashes per message. Ticks
+//!    ([`TabTickFrame`], `DTIK0001`) and vouchers ([`TabTickVoucher`], `DVCH0001`) are the same
+//!    bytes the inference node, the GPU worker, and the on-chain `sol_keccak256` claim consume.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::fmt;
 
-use qsag_accel::keccak::{Shake256, cshake256_framed_32, keccak_p1600_12};
+use dregg_tab::{CheckpointedTabPayer, TabTickVerifier, TabVoucherError};
+pub use dregg_tab::{
+    AllowanceId, DEFAULT_MAX_STEP_TICKS, Digest32, MAX_ALLOWANCE_TICKS, TAB_TICK_WIRE_MAGIC,
+    TAB_VOUCHER_WIRE_MAGIC, TabId, TabTickFrame, TabTickVoucher, payword_iterate, payword_step,
+};
+use qsag_accel::keccak::{Shake256, cshake256_framed_32};
 use qsag_asm::{KeccakState4x, keccak_f1600_x4, volatile_fill};
 use qsag_core::wipe::{SecretBytes, ct_eq_bytes, ct_eq_bytes32, wipe_bytes, wipe_u64s};
 
@@ -60,12 +67,6 @@ pub const TAB_WIRE_MAGIC: [u8; 8] = *b"DTAB0002";
 
 /// Canonical 8-byte wire magic for serialized [`SignedAllowance`] grants.
 pub const ALLOWANCE_WIRE_MAGIC: [u8; 8] = *b"DALW0002";
-
-/// Canonical 8-byte wire magic for serialized [`AllowanceTick`] messages.
-pub const TICK_WIRE_MAGIC: [u8; 8] = *b"DTIK0001";
-
-/// Canonical 8-byte wire magic for serialized [`PayeeVoucher`] claims.
-pub const VOUCHER_WIRE_MAGIC: [u8; 8] = *b"DVCH0001";
 
 /// Canonical 8-byte wire magic for serialized [`EarlyCloseReceipt`]s.
 pub const EARLY_CLOSE_WIRE_MAGIC: [u8; 8] = *b"DECR0002";
@@ -115,17 +116,7 @@ pub const MAX_SUBTAB_DEPTH: u8 = 8;
 /// Minimum post-`era_ttl` claim grace and minimum challenge window after a reclaim initiation.
 pub const MIN_CLAIM_GRACE_ERAS: u64 = 1;
 
-/// Default cap on PayWord hashes a payee spends verifying one unauthenticated tick message.
-pub const DEFAULT_MAX_STEP_TICKS: u32 = 4_096;
-
-/// Upper bound on `max_ticks` of one allowance (bounds escrow-side voucher verification work).
-pub const MAX_ALLOWANCE_TICKS: u32 = 1 << 20;
-
-/// Checkpoint stride inside [`AllowancePayer`] for amortized $O(1)$ tick emission.
-const PAYER_CHECKPOINT_STRIDE: u32 = 64;
-
-/// Fixed 8-byte single-block domain tags (`TurboSHAKE256` PayWord & `SHAKE256` `WOTS+C`).
-const TAG_PAYWORD_STEP: [u8; 8] = *b"DTABPW01";
+/// Fixed 8-byte single-block `SHAKE256` `WOTS+C` domain tags.
 const TAG_WOTS_PRF: [u8; 8] = *b"DTABWPRF";
 const TAG_WOTS_CHAIN: [u8; 8] = *b"DTABWCHN";
 const TAG_WOTS_GRIND: [u8; 8] = *b"DTABWGRD";
@@ -154,12 +145,6 @@ const DOM_PROGRESS_MILESTONE: &[u8] = b"QSAG.TAB.LEASE.PROGRESS/v1";
 const DOM_REVOCATION: &[u8] = b"QSAG.TAB.ESCROW.REVOKE/v1";
 const DOM_SUBTAB_RELEASE: &[u8] = b"QSAG.TAB.ESCROW.SUBTAB.RELEASE/v1";
 
-/// 32-byte canonical digest.
-pub type Digest32 = [u8; 32];
-/// 32-byte unique [`Tab`] / [`TabEscrowState`] identifier.
-pub type TabId = [u8; 32];
-/// 32-byte unique [`Allowance`] identifier.
-pub type AllowanceId = [u8; 32];
 /// 32-byte canonical PQ principal, payee, or worker identifier.
 pub type PartyId = [u8; 32];
 
@@ -272,6 +257,23 @@ pub enum TabError {
     SettlementExceedsCap,
 }
 
+impl From<TabVoucherError> for TabError {
+    fn from(e: TabVoucherError) -> Self {
+        match e {
+            TabVoucherError::InvalidConfig => Self::InvalidScope,
+            TabVoucherError::BudgetOverflow => Self::BudgetOverflow,
+            TabVoucherError::MalformedWire => Self::MalformedWire,
+            TabVoucherError::TabIdMismatch => Self::TabIdMismatch,
+            TabVoucherError::AllowanceIdMismatch => Self::AllowanceIdMismatch,
+            TabVoucherError::TickExceedsMax => Self::TickExceedsMax,
+            TabVoucherError::StaleOrReplayTick => Self::StaleOrReplayTick,
+            TabVoucherError::TickStepTooLarge => Self::TickStepTooLarge,
+            TabVoucherError::InvalidPaywordPreimage => Self::InvalidPaywordPreimage,
+            TabVoucherError::AlreadyClosed => Self::AllowanceAlreadyClosed,
+        }
+    }
+}
+
 impl fmt::Display for TabError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
@@ -279,7 +281,7 @@ impl fmt::Display for TabError {
 }
 
 // ============================================================================
-// Low-Level Single-Block TurboSHAKE256 & 4-Way SIMD SHAKE256 Helpers
+// Low-Level 4-Way SIMD SHAKE256 Helpers
 // ============================================================================
 
 #[inline]
@@ -297,49 +299,6 @@ fn u64x4_to_bytes32(words: &[u64; 4]) -> [u8; 32] {
     for (i, w) in words.iter().enumerate() {
         out[8 * i..8 * i + 8].copy_from_slice(&w.to_le_bytes());
     }
-    out
-}
-
-/// One single-block `TurboSHAKE256` (`Keccak-p[1600, 12]`, `rate = 136`, domain sep `0x1F`)
-/// PayWord hash step domain-bound to `(tab_id, chain_id)`:
-/// `H(x) = TurboSHAKE256("DTABPW01" || tab_id || chain_id || x)[0..32]`, where `chain_id` is the
-/// allowance's [`Allowance::payword_domain`].
-#[inline]
-pub fn payword_step(tab_id: &TabId, chain_id: &Digest32, value: &Digest32) -> Digest32 {
-    payword_iterate(tab_id, chain_id, *value, 1)
-}
-
-/// Evaluate `H^{steps}(start)` for the `(tab_id, chain_id)`-bound `TurboSHAKE256` PayWord chain.
-pub fn payword_iterate(tab_id: &TabId, chain_id: &Digest32, start: Digest32, steps: u32) -> Digest32 {
-    if steps == 0 {
-        return start;
-    }
-    let tag_w = u64::from_le_bytes(TAG_PAYWORD_STEP);
-    let tab_w = bytes32_to_u64x4(tab_id);
-    let chain_w = bytes32_to_u64x4(chain_id);
-    let mut cur = bytes32_to_u64x4(&start);
-    let mut st = [0u64; 25];
-
-    for _ in 0..steps {
-        st[0] = tag_w;
-        st[1..5].copy_from_slice(&tab_w);
-        st[5..9].copy_from_slice(&chain_w);
-        st[9..13].copy_from_slice(&cur);
-        // Byte 104: TurboSHAKE256 default domain separator 0x1F; Byte 135: 0x80 rate pad.
-        st[13] = 0x1Fu64;
-        st[14] = 0;
-        st[15] = 0;
-        st[16] = 1u64 << 63;
-        for lane in &mut st[17..25] {
-            *lane = 0;
-        }
-        keccak_p1600_12(&mut st);
-        cur = [st[0], st[1], st[2], st[3]];
-    }
-
-    let out = u64x4_to_bytes32(&cur);
-    wipe_u64s(&mut st);
-    wipe_u64s(&mut cur);
     out
 }
 
@@ -1914,84 +1873,8 @@ pub fn verify_delegation_chain(
 }
 
 // ============================================================================
-// PayWord Micro-Stream: Ticks, Vouchers, Receipts, Payer & Payee Verifier
+// PayWord Micro-Stream: Receipts, Payer & Payee Verifier over the shared `dregg_tab` core
 // ============================================================================
-
-/// One micropayment tick streamed from a worker to a payee (`0` PQ signatures per call).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AllowanceTick {
-    pub tab_id: TabId,
-    pub allowance_id: AllowanceId,
-    /// Monotone tick number (`1..=max_ticks`).
-    pub tick: u32,
-    /// 32-byte PayWord preimage `H^{max_ticks - tick}(pay_seed)`.
-    pub preimage: Digest32,
-}
-
-/// Alias for [`AllowanceTick`].
-pub type PayTick = AllowanceTick;
-
-fn encode_tick_like(magic: &[u8; 8], tab_id: &TabId, aid: &AllowanceId, tick: u32, pre: &Digest32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + 32 + 32 + 4 + 32);
-    out.extend_from_slice(magic);
-    out.extend_from_slice(tab_id);
-    out.extend_from_slice(aid);
-    out.extend_from_slice(&tick.to_le_bytes());
-    out.extend_from_slice(pre);
-    out
-}
-
-fn decode_tick_like(magic: &[u8; 8], bytes: &[u8]) -> Result<(TabId, AllowanceId, u32, Digest32), TabError> {
-    let mut r = WireReader::new(bytes);
-    r.expect_magic(magic)?;
-    let tab_id = r.read_array32()?;
-    let allowance_id = r.read_array32()?;
-    let tick = r.read_u32()?;
-    let preimage = r.read_array32()?;
-    r.finish()?;
-    Ok((tab_id, allowance_id, tick, preimage))
-}
-
-impl AllowanceTick {
-    pub fn to_wire(&self) -> Vec<u8> {
-        encode_tick_like(&TICK_WIRE_MAGIC, &self.tab_id, &self.allowance_id, self.tick, &self.preimage)
-    }
-
-    pub fn from_wire(bytes: &[u8]) -> Result<Self, TabError> {
-        let (tab_id, allowance_id, tick, preimage) = decode_tick_like(&TICK_WIRE_MAGIC, bytes)?;
-        Ok(Self {
-            tab_id,
-            allowance_id,
-            tick,
-            preimage,
-        })
-    }
-}
-
-/// Payee-submitted voucher carrying its highest verified PayWord tick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PayeeVoucher {
-    pub tab_id: TabId,
-    pub allowance_id: AllowanceId,
-    pub tick: u32,
-    pub preimage: Digest32,
-}
-
-impl PayeeVoucher {
-    pub fn to_wire(&self) -> Vec<u8> {
-        encode_tick_like(&VOUCHER_WIRE_MAGIC, &self.tab_id, &self.allowance_id, self.tick, &self.preimage)
-    }
-
-    pub fn from_wire(bytes: &[u8]) -> Result<Self, TabError> {
-        let (tab_id, allowance_id, tick, preimage) = decode_tick_like(&VOUCHER_WIRE_MAGIC, bytes)?;
-        Ok(Self {
-            tab_id,
-            allowance_id,
-            tick,
-            preimage,
-        })
-    }
-}
 
 /// Cooperative-close receipt carrying **the bound payee's mandatory PQ signature** over
 /// `(tab_id, allowance_id, final_tick, final_preimage)` (plus optional worker ack).
@@ -2091,36 +1974,12 @@ impl EarlyCloseReceipt {
     }
 }
 
-/// Worker-side PayWord chain emitter (non-`Clone`, volatile-zeroized on `Drop`).
+/// Worker-side PayWord chain emitter: the shared [`CheckpointedTabPayer`] (non-`Clone`,
+/// volatile-zeroized on `Drop`), which refuses to emit until bound to the granted [`Allowance`].
+#[derive(Debug)]
 pub struct AllowancePayer {
-    tab_id: TabId,
-    chain_id: Digest32,
-    allowance_id: Option<AllowanceId>,
-    max_ticks: u32,
-    pay_root: Digest32,
-    /// `checkpoints[j] = H^{j * PAYER_CHECKPOINT_STRIDE}(pay_seed)`.
-    checkpoints: Vec<[u8; 32]>,
-    next_tick: u32,
-}
-
-impl Drop for AllowancePayer {
-    fn drop(&mut self) {
-        for cp in &mut self.checkpoints {
-            wipe_bytes(cp);
-        }
-    }
-}
-
-impl fmt::Debug for AllowancePayer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AllowancePayer")
-            .field("tab_id", &self.tab_id)
-            .field("allowance_id", &self.allowance_id)
-            .field("max_ticks", &self.max_ticks)
-            .field("next_tick", &self.next_tick)
-            .field("checkpoints", &"[REDACTED]")
-            .finish()
-    }
+    chain: CheckpointedTabPayer,
+    bound: bool,
 }
 
 impl AllowancePayer {
@@ -2132,90 +1991,56 @@ impl AllowancePayer {
         max_ticks: u32,
         pay_seed: [u8; 32],
     ) -> Result<(Self, Digest32), TabError> {
-        if max_ticks == 0 || max_ticks > MAX_ALLOWANCE_TICKS {
-            return Err(TabError::InvalidScope);
-        }
         let mut seed_buf = SecretBytes::new(pay_seed);
-        let full_strides = max_ticks / PAYER_CHECKPOINT_STRIDE;
-        let rem = max_ticks % PAYER_CHECKPOINT_STRIDE;
-        let mut checkpoints = Vec::with_capacity(full_strides as usize + 1);
-        let mut cur = seed_buf.0;
-        checkpoints.push(cur);
-        for _ in 0..full_strides {
-            cur = payword_iterate(&tab_id, &chain_id, cur, PAYER_CHECKPOINT_STRIDE);
-            checkpoints.push(cur);
-        }
-        let pay_root = payword_iterate(&tab_id, &chain_id, cur, rem);
+        let built = CheckpointedTabPayer::new(tab_id, [0u8; 32], chain_id, max_ticks, seed_buf.0);
         wipe_bytes(&mut seed_buf.0);
-        wipe_bytes(&mut cur);
-        Ok((
-            Self {
-                tab_id,
-                chain_id,
-                allowance_id: None,
-                max_ticks,
-                pay_root,
-                checkpoints,
-                next_tick: 1,
-            },
-            pay_root,
-        ))
+        let (chain, pay_root) = built?;
+        Ok((Self { chain, bound: false }, pay_root))
     }
 
     /// Bind to the granted allowance once its identifier exists.
     pub fn bind_allowance(&mut self, allowance: &Allowance) -> Result<(), TabError> {
-        if !ct_eq_bytes32(&allowance.tab_id, &self.tab_id)
-            || !ct_eq_bytes32(&allowance.payword_domain(), &self.chain_id)
-            || !ct_eq_bytes32(&allowance.pay_root, &self.pay_root)
-            || allowance.scope.max_ticks != self.max_ticks
+        if !ct_eq_bytes32(&allowance.tab_id, &self.chain.tab_id())
+            || !ct_eq_bytes32(&allowance.payword_domain(), &self.chain.chain_id())
+            || !ct_eq_bytes32(&allowance.pay_root, &self.chain.pay_root())
+            || allowance.scope.max_ticks != self.chain.max_ticks()
         {
             return Err(TabError::AllowanceIdMismatch);
         }
-        self.allowance_id = Some(allowance.allowance_id);
+        self.chain.rebind_allowance(allowance.allowance_id);
+        self.bound = true;
         Ok(())
     }
 
     #[inline]
     pub fn pay_root(&self) -> Digest32 {
-        self.pay_root
+        self.chain.pay_root()
     }
 
     #[inline]
     pub fn ticks_emitted(&self) -> u32 {
-        self.next_tick.saturating_sub(1)
+        self.chain.ticks_emitted()
     }
 
     #[inline]
     pub fn remaining_ticks(&self) -> u32 {
-        self.max_ticks.saturating_sub(self.ticks_emitted())
+        self.chain.remaining_ticks()
     }
 
     /// Emit the next sequential tick.
-    pub fn next_tick(&mut self) -> Result<AllowanceTick, TabError> {
-        let tick = self.next_tick;
-        self.issue_tick(tick)
+    pub fn next_tick(&mut self) -> Result<TabTickFrame, TabError> {
+        if !self.bound {
+            return Err(TabError::UnknownAllowance);
+        }
+        Ok(self.chain.next_tick()?)
     }
 
-    /// Emit tick `tick` (`self.next_tick <= tick <= self.max_ticks`).
-    pub fn issue_tick(&mut self, tick: u32) -> Result<AllowanceTick, TabError> {
-        let allowance_id = self.allowance_id.ok_or(TabError::UnknownAllowance)?;
-        if tick == 0 || tick > self.max_ticks {
-            return Err(TabError::TickExceedsMax);
+    /// Emit tick `tick` (`next unissued tick <= tick <= max_ticks`).
+    pub fn issue_tick(&mut self, tick: u32) -> Result<TabTickFrame, TabError> {
+        if !self.bound {
+            return Err(TabError::UnknownAllowance);
         }
-        if tick < self.next_tick {
-            return Err(TabError::StaleOrReplayTick);
-        }
-        let depth_from_seed = self.max_ticks - tick;
-        let cp_idx = (depth_from_seed / PAYER_CHECKPOINT_STRIDE) as usize;
-        let rem = depth_from_seed % PAYER_CHECKPOINT_STRIDE;
-        let preimage = payword_iterate(&self.tab_id, &self.chain_id, self.checkpoints[cp_idx], rem);
-        self.next_tick = tick.saturating_add(1);
-        Ok(AllowanceTick {
-            tab_id: self.tab_id,
-            allowance_id,
-            tick,
-            preimage,
-        })
+        Ok(self.chain.issue_tick(tick)?)
     }
 }
 
@@ -2234,16 +2059,13 @@ impl Default for TickVerifyLimits {
     }
 }
 
-/// Payee-side streaming PayWord verifier.
+/// Payee-side streaming PayWord verifier: the allowance's scope caveats in front of the shared
+/// [`TabTickVerifier`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllowancePayeeVerifier {
     allowance: Allowance,
     expected_payee_id: PartyId,
-    payword_domain: Digest32,
-    limits: TickVerifyLimits,
-    highest_tick: u32,
-    highest_preimage: Digest32,
-    closed: bool,
+    stream: TabTickVerifier,
 }
 
 impl AllowancePayeeVerifier {
@@ -2273,14 +2095,20 @@ impl AllowancePayeeVerifier {
         if escrow.consensus_era() > signed.allowance.scope.era_ttl {
             return Err(TabError::AllowanceExpired);
         }
+        let a = &signed.allowance;
+        let stream = TabTickVerifier::new(
+            a.tab_id,
+            a.allowance_id,
+            a.payword_domain(),
+            a.pay_root,
+            a.scope.max_ticks,
+            a.scope.unit_price,
+            limits.max_step_ticks,
+        )?;
         Ok(Self {
-            highest_preimage: signed.allowance.pay_root,
-            payword_domain: signed.allowance.payword_domain(),
-            allowance: signed.allowance.clone(),
+            allowance: a.clone(),
             expected_payee_id: *expected_payee_id,
-            limits,
-            highest_tick: 0,
-            closed: false,
+            stream,
         })
     }
 
@@ -2291,35 +2119,34 @@ impl AllowancePayeeVerifier {
 
     #[inline]
     pub fn highest_tick(&self) -> u32 {
-        self.highest_tick
+        self.stream.highest_tick()
     }
 
     #[inline]
     pub fn highest_preimage(&self) -> Digest32 {
-        self.highest_preimage
+        self.stream.highest_preimage()
     }
 
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.closed
+        self.stream.is_closed()
     }
 
     /// Total amount owed to this payee so far (`highest_tick * unit_price`).
     pub fn accrued_payout(&self) -> Result<u64, TabError> {
-        u64::from(self.highest_tick)
-            .checked_mul(self.allowance.scope.unit_price)
-            .ok_or(TabError::BudgetOverflow)
+        Ok(self.stream.accrued_payout()?)
     }
 
-    /// Verify a streamed tick for the call `request` at `era_now`. All caveats and the
-    /// `max_step_ticks` work cap are checked before any hashing. Returns newly paid ticks.
+    /// Verify a streamed tick for the call `request` at `era_now`. The frame's identifiers, all
+    /// caveats, and the `max_step_ticks` work cap are checked before any hashing. Returns newly
+    /// paid ticks.
     pub fn verify_tick(
         &mut self,
-        tick: &AllowanceTick,
+        tick: &TabTickFrame,
         request: &RequestContext<'_>,
         era_now: u64,
     ) -> Result<u32, TabError> {
-        if self.closed {
+        if self.stream.is_closed() {
             return Err(TabError::AllowanceAlreadyClosed);
         }
         if !ct_eq_bytes32(&tick.tab_id, &self.allowance.tab_id) {
@@ -2331,57 +2158,38 @@ impl AllowancePayeeVerifier {
         self.allowance
             .scope
             .allows_request(&self.expected_payee_id, request, era_now)?;
-        if tick.tick == 0 || tick.tick > self.allowance.scope.max_ticks {
-            return Err(TabError::TickExceedsMax);
-        }
-        if tick.tick <= self.highest_tick {
-            return Err(TabError::StaleOrReplayTick);
-        }
-        let delta = tick.tick - self.highest_tick;
-        if delta > self.limits.max_step_ticks {
-            return Err(TabError::TickStepTooLarge);
-        }
-        let reached = payword_iterate(&self.allowance.tab_id, &self.payword_domain, tick.preimage, delta);
-        if !ct_eq_bytes32(&reached, &self.highest_preimage) {
-            return Err(TabError::InvalidPaywordPreimage);
-        }
-        self.highest_tick = tick.tick;
-        self.highest_preimage = tick.preimage;
-        Ok(delta)
+        Ok(self.stream.verify_tick(tick)?)
     }
 
     /// Snapshot the highest verified voucher for [`TabEscrowState::settle_payee_voucher`].
-    pub fn current_voucher(&self) -> PayeeVoucher {
-        PayeeVoucher {
-            tab_id: self.allowance.tab_id,
-            allowance_id: self.allowance.allowance_id,
-            tick: self.highest_tick,
-            preimage: self.highest_preimage,
-        }
+    pub fn current_voucher(&self) -> TabTickVoucher {
+        self.stream.current_voucher()
     }
 
-    /// Sign a cooperative-close receipt at `self.highest_tick` and stop accepting ticks.
+    /// Sign a cooperative-close receipt at the highest verified tick and stop accepting ticks.
     pub fn sign_early_close(&mut self, payee_signer: &mut TabSigner) -> Result<EarlyCloseReceipt, TabError> {
-        if self.closed {
+        if self.stream.is_closed() {
             return Err(TabError::AllowanceAlreadyClosed);
         }
         let payee_vk = payee_signer.verifier_key();
         if !ct_eq_bytes32(&payee_vk.party_id(), &self.expected_payee_id) {
             return Err(TabError::PayeeKeyMismatch);
         }
+        let final_tick = self.stream.highest_tick();
+        let final_preimage = self.stream.highest_preimage();
         let digest = EarlyCloseReceipt::signing_digest(
             &self.allowance.tab_id,
             &self.allowance.allowance_id,
-            self.highest_tick,
-            &self.highest_preimage,
+            final_tick,
+            &final_preimage,
         );
         let payee_sig = payee_signer.sign(DOM_EARLY_CLOSE_PAYEE, &digest)?;
-        self.closed = true;
+        self.stream.close();
         Ok(EarlyCloseReceipt {
             tab_id: self.allowance.tab_id,
             allowance_id: self.allowance.allowance_id,
-            final_tick: self.highest_tick,
-            final_preimage: self.highest_preimage,
+            final_tick,
+            final_preimage,
             payee_vk,
             payee_sig,
             worker_ack: None,
@@ -3396,7 +3204,7 @@ impl TabEscrowState {
     /// Record a payee voucher. Accepted for as long as the allowance is open, including during a
     /// pending expiry reclaim's challenge window. Max-tick-wins and idempotent; lower vouchers are
     /// still verified against `pay_root`.
-    pub fn settle_payee_voucher(&mut self, voucher: &PayeeVoucher) -> Result<u32, TabError> {
+    pub fn settle_payee_voucher(&mut self, voucher: &TabTickVoucher) -> Result<u32, TabError> {
         let escrow_id = self.escrow_id;
         let rec = self.open_record_mut(&voucher.tab_id, &voucher.allowance_id)?;
         if voucher.tick > rec.allowance.scope.max_ticks {
@@ -4836,7 +4644,7 @@ mod tests {
         let t65 = payer.issue_tick(65).unwrap();
         assert_eq!(v.verify_tick(&t65, &req(RES), 50), Ok(63));
         // Garbage 65-step jump is refused before any hashing.
-        let garbage = AllowanceTick {
+        let garbage = TabTickFrame {
             tick: 130,
             preimage: [0xEE; 32],
             ..t65
@@ -4853,7 +4661,7 @@ mod tests {
         let big = make_scope(payee.party_id(), 1, MAX_ALLOWANCE_TICKS, 80);
         let (_p, big_signed) = grant_registered(&mut tab, &mut escrow, &mut coord, [0x79; 32], big, 20, 0x9B);
         let mut vb = verifier(&big_signed, &payee.party_id(), &escrow);
-        let mut dos = AllowanceTick {
+        let mut dos = TabTickFrame {
             tab_id: tab.tab_id(),
             allowance_id: big_signed.allowance.allowance_id,
             tick: u32::MAX,
@@ -4949,7 +4757,7 @@ mod tests {
             worker_ack: None,
         };
         assert_eq!(escrow.settle_cooperative_close(&overclaim), Err(TabError::InvalidPaywordPreimage));
-        let voucher = PayeeVoucher {
+        let voucher = TabTickVoucher {
             tab_id: tab.tab_id(),
             allowance_id: aid,
             tick: 10,
@@ -5396,10 +5204,10 @@ mod tests {
 
             let mut v1 = verifier(&s1, &payee.party_id(), &escrow);
             let tick = p1.issue_tick(15).unwrap();
-            assert_eq!(AllowanceTick::from_wire(&tick.to_wire()).unwrap(), tick);
+            assert_eq!(TabTickFrame::from_wire_bytes(&tick.to_wire_bytes()).unwrap(), tick);
             v1.verify_tick(&tick, &req(RES), 2).unwrap();
             let voucher = v1.current_voucher();
-            assert_eq!(PayeeVoucher::from_wire(&voucher.to_wire()).unwrap(), voucher);
+            assert_eq!(TabTickVoucher::from_wire_bytes(&voucher.to_wire_bytes()).unwrap(), voucher);
             let receipt = v1.sign_early_close(&mut payee).unwrap();
             assert_eq!(EarlyCloseReceipt::from_wire(&receipt.to_wire()).unwrap(), receipt);
             escrow.settle_cooperative_close(&receipt).unwrap();
