@@ -12,7 +12,7 @@
 //! Usage: `vulkan_dark_pouw_bench --spv PATH [--proj gate|up|down|qkv|z|out] [--m 128] [--lq 12] [--planes 5]
 //!         [--modes full,nh] [--tm product|runsum] [--reps 3] [--no-check] [--probe-gemm] [--dot4] [--json PATH] [--synthetic K,N]`
 //! Model directory: `$BONSAI27B_DIR`, else `$HOME/models/Ternary-Bonsai-2.5-27B`.
-//! Compile the shader with `glslangValidator -V --target-env vulkan1.2 shaders/dpw_mine.comp -o dpw_mine.spv`, or the
+//! Compile the shader with `glslangValidator -V --target-env vulkan1.2 dark-pouw/dpw_mine.comp -o dpw_mine.spv`, or the
 //! packed int8 dot-product build with `glslangValidator -V --target-env vulkan1.3 -DDPW_DOT4 ... -o dpw_mine_dot4.spv`
 //! (pass `--dot4`).
 
@@ -99,7 +99,7 @@ fn main() -> Result<(), String> {
         }
         return Ok(());
     }
-    let spv_path = arg(&args, "--spv").ok_or("--spv PATH is required (glslangValidator -V --target-env vulkan1.2 shaders/dpw_mine.comp)")?;
+    let spv_path = arg(&args, "--spv").ok_or("--spv PATH is required (glslangValidator -V --target-env vulkan1.2 dark-pouw/dpw_mine.comp)")?;
     let spv = std::fs::read(spv_path).map_err(|e| format!("{spv_path}: {e}"))?;
     let proj = arg(&args, "--proj").unwrap_or("gate");
     let m: usize = parse(&args, "--m", 128)?;

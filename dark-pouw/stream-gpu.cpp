@@ -180,7 +180,7 @@ stream_gpu::tables * stream_gpu::ring_tables(int n, std::string & err) {
     const auto ntt = zc_ntt::for_degree(n);
     const uint64_t psi = ntt->root();
     std::vector<uint64_t> pows(2 * (size_t) n), tab;
-    tab.reserve(12 * (size_t) n + (size_t) n / 2 + 1);
+    tab.reserve(15 * (size_t) n + (size_t) n / 2 + 1);
     pows[0] = 1;
     for (int i = 1; i < 2 * n; ++i) pows[i] = mulm(pows[i - 1], psi, P);
     auto pair_p = [&](uint64_t w) {
@@ -212,6 +212,9 @@ stream_gpu::tables * stream_gpu::ring_tables(int n, std::string & err) {
     };
     for (int i = 0; i < 2 * n; ++i) pair_q(pows_q[i]);
     for (int i = 0; i < n; ++i) pair_q(mulm(n_inv_q, pows_q[(2 * n - i) % (2 * n)], STREAM_Q));
+    // Compact L0-resident STREAM_Q tables: TWQ_W2 = (w, ws) for psi_Q^(2k) (k < N, 32 KB at N=2048), TWQ_PSI = psi_Q^i (i < N).
+    for (int k = 0; k < n; ++k) pair_q(pows_q[2 * k]);
+    for (int i = 0; i < n; ++i) tab.push_back(pows_q[i]);
 
     t->tab.reset(stream_buf_new(dev, 8 * tab.size(), err));
     if (!t->tab || !stream_buf_write(t->tab.get(), tab.data(), 8 * tab.size(), err)) return nullptr;
@@ -309,6 +312,7 @@ bool stream_gpu::chain_inputs_packed(int n, const std::vector<uint64_t> & a_spec
         err = "packed a_specs length mismatch";
         return false;
     }
+    if (preempt_point) preempt_point();
     tables * t = ring_tables(n, err);
     if (!t || !upload_aspecs(t, a_specs, err)) return false;
     const size_t words = (size_t) n * n;
@@ -490,6 +494,33 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
             return false;
         }
     }
+    if (preempt_point) {
+        const size_t slice = preempt_slice_blocks;
+        if (slice > 0 && jbs.size() > slice) {
+            const size_t per = (size_t) n;
+            out_blocks.resize(jbs.size() * per);
+            if (want_masks) {
+                a1_blocks->resize(jbs.size() * per);
+                a2_blocks->resize(jbs.size() * per);
+            }
+            std::vector<uint64_t> part, part_a1, part_a2;
+            for (size_t b0 = 0; b0 < jbs.size(); b0 += slice) {
+                const size_t cnt = std::min(slice, jbs.size() - b0);
+                const std::vector<int> sub(jbs.begin() + (ptrdiff_t) b0, jbs.begin() + (ptrdiff_t) (b0 + cnt));
+                if (!pack_blocks_gpu(n, z_bits, ell, a_specs, w, packed_rows, block_cols, ksk_a_hat, key_slots, sub, want_masks,
+                                     part, want_masks ? &part_a1 : nullptr, want_masks ? &part_a2 : nullptr, err)) {
+                    return false;
+                }
+                std::copy(part.begin(), part.end(), out_blocks.begin() + (ptrdiff_t) (b0 * per));
+                if (want_masks) {
+                    std::copy(part_a1.begin(), part_a1.end(), a1_blocks->begin() + (ptrdiff_t) (b0 * per));
+                    std::copy(part_a2.begin(), part_a2.end(), a2_blocks->begin() + (ptrdiff_t) (b0 * per));
+                }
+            }
+            return true;
+        }
+        preempt_point();
+    }
     tables * t = ring_tables(n, err);
     if (!t) return false;
     if (!t->aspec_q || t->aspec_q_src != a_specs) {
@@ -503,14 +534,20 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
         t->aspec_q_hash = hash_aspecs(a_specs);
     }
 
-    const size_t ksk_words = 2 * (size_t) ell * (size_t) n;
-    const bool ksk_same = t->ksk_buf && t->ksk_src.size() == ksk_words &&
-                          memcmp(t->ksk_src.data(), ksk_a_hat, (size_t) ell * (size_t) n * sizeof(uint64_t)) == 0 &&
-                          memcmp(t->ksk_src.data() + (size_t) ell * (size_t) n, key_slots, (size_t) ell * (size_t) n * sizeof(uint64_t)) == 0;
+    const size_t ksk_pairs = (size_t) ell * (size_t) n;
+    const size_t ksk_words = 2 * ksk_pairs;
+    bool ksk_same = t->ksk_buf && t->ksk_src.size() == ksk_words;
+    for (size_t i = 0; ksk_same && i < ksk_pairs; ++i) {
+        if (t->ksk_src[2 * i] != ksk_a_hat[i] || t->ksk_src[2 * i + 1] != key_slots[i]) {
+            ksk_same = false;
+        }
+    }
     if (!ksk_same) {
         t->ksk_src.resize(ksk_words);
-        memcpy(t->ksk_src.data(), ksk_a_hat, (size_t) ell * (size_t) n * sizeof(uint64_t));
-        memcpy(t->ksk_src.data() + (size_t) ell * (size_t) n, key_slots, (size_t) ell * (size_t) n * sizeof(uint64_t));
+        for (size_t i = 0; i < ksk_pairs; ++i) {
+            t->ksk_src[2 * i]     = ksk_a_hat[i];
+            t->ksk_src[2 * i + 1] = key_slots[i];
+        }
         if (!ensure(dev, t->ksk_buf, t->ksk_bytes, 8 * ksk_words, err) ||
             !stream_buf_write(t->ksk_buf.get(), t->ksk_src.data(), 8 * ksk_words, err)) {
             t->ksk_src.clear();

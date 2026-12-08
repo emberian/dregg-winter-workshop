@@ -8,10 +8,15 @@
 //   [6N + N/2]                     n^{-1} mod STREAM_Q
 //   [6N + N/2 + 1, 10N + N/2 + 1)  (w, floor(w 2^64 / QS)) for w = psi_Q^idx, idx < 2N
 //   [10N + N/2 + 1, 12N + N/2 + 1) the same pair for n^{-1} psi_Q^{-i} mod QS, i < N
+//   [12N + N/2 + 1, 14N + N/2 + 1) compact (w, floor(w 2^64 / QS)) for psi_Q^(2k), k < N     (TWQ_W2)
+//   [14N + N/2 + 1, 15N + N/2 + 1) compact psi_Q^i mod QS, i < N                             (TWQ_PSI)
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 
 const uint64_t QS = 288230373735792641ul;
+const uint64_t Q2 = 2ul * QS;
+const uint64_t Q3 = 3ul * QS;
+const uint64_t Q4 = 4ul * QS;
 const uint64_t QC = 2415919103ul;
 const uint64_t M58 = (1ul << 58) - 1ul;
 const uint64_t M29 = (1ul << 29) - 1ul;
@@ -40,26 +45,46 @@ void mul128(uint64_t a, uint64_t b, out uint64_t hi, out uint64_t lo) {
 }
 
 void mul128_u32(uint64_t a, uint b, out uint64_t hi, out uint64_t lo) {
-    uint a0 = uint(a), a1 = uint(a >> 32);
-    uint l0, h0, l1, h1;
-    umulExtended(a0, b, h0, l0);
-    umulExtended(a1, b, h1, l1);
-    uint64_t cross = uint64_t(h0) + uint64_t(l1);
-    lo = (cross << 32) | uint64_t(l0);
-    hi = uint64_t(h1) + (cross >> 32);
+    uvec2 av = unpackUint2x32(a);
+    uint l0, h0, l1, h1, c0;
+    umulExtended(av.x, b, h0, l0);
+    umulExtended(av.y, b, h1, l1);
+    uint pl1 = uaddCarry(h0, l1, c0);
+    lo = packUint2x32(uvec2(l0, pl1));
+    hi = uint64_t(h1 + c0);
 }
 
+// Pure 32-bit 128-bit MAC using uaddCarry (zero 64-bit shifts or 64-bit carry compares, low VGPR footprint).
 void u128_mac(inout uint64_t hi, inout uint64_t lo, uint64_t a, uint64_t b) {
-    uint64_t ph, pl;
-    mul128(a, b, ph, pl);
-    uint64_t nlo = lo + pl;
-    uint64_t carry = nlo < lo ? 1ul : 0ul;
-    lo = nlo;
-    hi = hi + ph + carry;
+    uvec2 av = unpackUint2x32(a);
+    uvec2 bv = unpackUint2x32(b);
+    uint h00, l00, h01, l01, h10, l10, h11, l11;
+    umulExtended(av.x, bv.x, h00, l00);
+    umulExtended(av.x, bv.y, h01, l01);
+    umulExtended(av.y, bv.x, h10, l10);
+    umulExtended(av.y, bv.y, h11, l11);
+    uint c0, c1, c2, c3, c4, c5, c6, c7;
+    uint pl1 = uaddCarry(h00, l01, c0);
+    pl1 = uaddCarry(pl1, l10, c1);
+    uint ph0 = uaddCarry(l11, h01, c2);
+    ph0 = uaddCarry(ph0, h10, c3);
+    ph0 = uaddCarry(ph0, c0 + c1, c4);
+    uint ph1 = h11 + c2 + c3 + c4;
+    uvec2 lv = unpackUint2x32(lo);
+    uvec2 hv = unpackUint2x32(hi);
+    lv.x = uaddCarry(lv.x, l00, c5);
+    lv.y = uaddCarry(lv.y, pl1, c6);
+    lv.y = uaddCarry(lv.y, c5,  c7);
+    uint clo = c6 + c7;
+    hv.x = uaddCarry(hv.x, ph0, c5);
+    hv.x = uaddCarry(hv.x, clo, c6);
+    hv.y = hv.y + ph1 + c5 + c6;
+    lo = packUint2x32(lv);
+    hi = packUint2x32(hv);
 }
 
 uint64_t addq(uint64_t a, uint64_t b) { uint64_t s = a + b; return s >= QS ? s - QS : s; }
-uint64_t subq(uint64_t a, uint64_t b) { return a >= b ? a - b : a + QS - b; }
+uint64_t subq(uint64_t a, uint64_t b) { uint64_t d = a - b; return a >= b ? d : d + QS; }
 uint64_t negq(uint64_t a) { return a == 0ul ? 0ul : QS - a; }
 int64_t center_q(uint64_t a) { return a > (QS >> 1) ? int64_t(a) - int64_t(QS) : int64_t(a); }
 
@@ -78,9 +103,15 @@ uint64_t mod_q_128(uint64_t hi, uint64_t lo) {
     return t2 >= QS ? t2 - QS : t2;
 }
 
-// m mod Q for m < 2^64. Since m >> 58 <= 63, (m >> 58) * QC + M58 < QS + 64 * QC < 2 * QS.
+// Zero-multiply canonical reduction m mod QS for any m < 2^64 (pure 32-bit shift/pack, zero 64-bit shifts).
+// Since x1 = m >> 58 <= 63, x1 * QC = ((x1 * 9) << 28) - x1 and (m & M58) + x1 * QC < QS + 64 * QC < 2 * QS.
 uint64_t fold64(uint64_t m) {
-    uint64_t t = (m >> 58) * QC + (m & M58);
+    uvec2 mv = unpackUint2x32(m);
+    uint x1 = mv.y >> 26u;
+    uint x9 = x1 + (x1 << 3u);
+    uint64_t lo58 = packUint2x32(uvec2(mv.x, mv.y & 0x03FFFFFFu));
+    uint64_t x1_qc = packUint2x32(uvec2(x9 << 28u, x9 >> 4u)) - uint64_t(x1);
+    uint64_t t = lo58 + x1_qc;
     return t >= QS ? t - QS : t;
 }
 
@@ -93,8 +124,7 @@ uint64_t signed_to_q(int64_t v) {
 // Exact h * 2^29 mod QS for h < QS.
 uint64_t mulq29(uint64_t h) {
     uint64_t t = (h >> 29) * QC + ((h & M29) << 29); // < 2^61
-    uint64_t t2 = (t >> 58) * QC + (t & M58);        // < 2 * QS
-    return (t2 >= QS) ? (t2 - QS) : t2;
+    return fold64(t);
 }
 
 // Exact product a * b mod QS for a, b < QS (< 2^58 => prod < 2^116).
@@ -107,8 +137,76 @@ uint64_t mulq(uint64_t a, uint64_t b) {
     mul128_u32(x1, uint(QC), yh, yl);
     uint64_t y_hi = (yh << 6) | (yl >> 58);
     uint64_t t = y_hi * QC + (yl & M58) + x0; // max 6.41e18 < 2^63 (zero u64 overflow)
-    uint64_t t2 = (t >> 58) * QC + (t & M58); // < 2 * QS
-    return (t2 >= QS) ? (t2 - QS) : t2;
+    return fold64(t);
+}
+
+// Ultra-fast exact (ad * tw) mod QS for 0 <= ad <= 512 and 0 <= tw < QS: 3 full-rate u24 ops + 0-mul Proth fold.
+uint64_t mul_u9_q_u24(uint ad, uint64_t tw) {
+    uvec2 tv = unpackUint2x32(tw);
+    uint t0 = tv.x & 0xFFFFFu;
+    uint t1 = ((tv.x >> 20u) | (tv.y << 12u)) & 0xFFFFFu;
+    uint t2 = (tv.y >> 8u) & 0x3FFFFu;
+    uint ad9 = ad & 0x3FFu;
+    uint p0 = ad9 * t0;
+    uint p1 = ad9 * t1 + (p0 >> 20u);
+    uint p2 = ad9 * t2 + (p1 >> 20u);
+    uint lo32 = (p0 & 0xFFFFFu) | ((p1 & 0xFFFu) << 20u);
+    uint hi32 = ((p1 & 0xFFFFFu) >> 12u) | ((p2 & 0x3FFFFu) << 8u);
+    uint x1 = p2 >> 18u;
+    uint x9 = x1 + (x1 << 3u);
+    uint64_t x1_qc = packUint2x32(uvec2(x9 << 28u, x9 >> 4u)) - uint64_t(x1);
+    uint64_t r = packUint2x32(uvec2(lo32, hi32)) + x1_qc;
+    return r >= QS ? r - QS : r;
+}
+
+uint64_t mul_signed_u9_q(int64_t d, uint64_t tw) {
+    bool neg = d < 0l;
+    uint ad = uint(neg ? -d : d);
+    uint64_t r = mul_u9_q_u24(ad, tw);
+    return (neg && r != 0ul) ? QS - r : r;
+}
+
+// Fast exact product (ad * tw) mod QS for 0 <= ad < 2^26 and 0 <= tw < QS (2 umulExtended + zero-mul Proth fold).
+uint64_t mul_u26_q(uint ad, uint64_t tw) {
+    uvec2 tv = unpackUint2x32(tw);
+    uint h0, l0, h1, l1;
+    umulExtended(tv.x, ad, h0, l0);
+    umulExtended(tv.y, ad, h1, l1);
+    uint c0;
+    uint pl1 = uaddCarry(h0, l1, c0);
+    uint64_t pl = packUint2x32(uvec2(l0, pl1));
+    uint64_t ph = uint64_t(h1 + c0);
+    uint x1 = uint((ph << 6) | (pl >> 58));
+    uint64_t r = (pl & M58) + uint64_t(x1) * QC;
+    return r >= QS ? r - QS : r;
+}
+
+uint64_t mul_signed_u26_q(int64_t d, uint64_t tw) {
+    bool neg = d < 0l;
+    uint ad = uint(neg ? -d : d);
+    uint64_t r = mul_u26_q(ad, tw);
+    return (neg && r != 0ul) ? QS - r : r;
+}
+
+// Fast signed gadget-digit pre-twist: 0 multiplies for |d| <= 2 on final digit (z_bits * (ell - 1) >= 56),
+// 2 umulExtended for |d| < 2^26 (all l < ell - 1 since z_bits <= 16), exact mulq fallback otherwise.
+uint64_t mul_digit_tw_q(int64_t d, uint64_t tw, bool last_l, bool tiny_last) {
+    bool neg = d < 0l;
+    uint64_t mag = neg ? uint64_t(-d) : uint64_t(d);
+    uint64_t r;
+    if (last_l) {
+        if (tiny_last) {
+            uint ad = uint(mag);
+            r = (ad == 0u) ? 0ul : ((ad == 1u) ? tw : addq(tw, tw));
+        } else if (mag < (1ul << 26)) {
+            r = mul_u26_q(uint(mag), tw);
+        } else {
+            r = mulq(mag, tw);
+        }
+    } else {
+        r = mul_u26_q(uint(mag), tw);
+    }
+    return (neg && r != 0ul) ? QS - r : r;
 }
 
 #ifdef N
@@ -126,12 +224,21 @@ const uint TW_HK = 6u * N;
 const uint TW_NINVQ = 6u * N + N / 2u;
 const uint TWQ_POW = 6u * N + N / 2u + 1u;
 const uint TWQ_POST = 10u * N + N / 2u + 1u;
+const uint TWQ_W2 = 12u * N + N / 2u + 1u;
+const uint TWQ_PSI = 14u * N + N / 2u + 1u;
 
 layout(set = 0, binding = 0) readonly buffer Tab { uint64_t tab[]; };
 
 shared uint64_t sh[N];
 
 uint rev(uint i) { return bitfieldReverse(i) >> (32u - LOGN); }
+// Cheap 1-shift involution swizzle on [0, N) for N >= 2048: eliminates the 64-way bank collision on bit-reversed
+// stage-0 writes in 2 full-rate VALU ops while keeping s6/s9 ideal.
+uint swiz(uint i) { return i ^ ((i >> 7u) & 15u); }
+uint twq_w2_off(uint k, bool inv) {
+    if (inv) k = (N - k) & (N - 1u);
+    return TWQ_W2 + 2u * k;
+}
 
 uint64_t addp(uint64_t a, uint64_t b) { uint64_t s = a + b; return s >= P ? s - P : s; }
 uint64_t subp(uint64_t a, uint64_t b) { return a >= b ? a - b : a + P - b; }
@@ -155,12 +262,55 @@ uint64_t mul_tw(uint64_t x, uint w2) {
     return mul_shoup_p(x, tab[w2], tab[w2 + 1u]);
 }
 
-uint64_t mul_shoup_q(uint64_t x, uint64_t w, uint64_t ws) {
-    uint64_t r = x * w - mulhi64(x, ws) * QS;
-    return r >= QS ? r - QS : r;
+// Fast 10-mul32 Harvey-lazy Shoup multiply mod QS (pure 32-bit, zero 64-bit shifts, zero multiplies for q * QS).
+// Uses mulhi64_approx (omitting a0 * b0, error <= 1) and Proth identity q * QS = q + (q << 58) - ((q * 9) << 28).
+// Proven exact in [0, 3 * QS) for ALL x < 36 * QS and w < QS (ws = floor(w 2^64 / QS)), eliminating all mid-NTT
+// conditional reductions across all 11-stage (N=2048, max < 32 * QS) and 12-stage (N=4096, max < 35 * QS) NTTs!
+uint64_t mul_shoup_q_lazy(uint64_t x, uint64_t w, uint64_t ws) {
+    uvec2 xv = unpackUint2x32(x);
+    uvec2 wv = unpackUint2x32(w);
+    uvec2 sv = unpackUint2x32(ws);
+
+    // mulhi64_approx(x, ws): 3 umulExtended = 6 mul32.
+    uint h01, l01, h10, l10, h11, l11;
+    umulExtended(xv.x, sv.y, h01, l01);
+    umulExtended(xv.y, sv.x, h10, l10);
+    umulExtended(xv.y, sv.y, h11, l11);
+    uint c0, c1, c2, c3;
+    uaddCarry(l01, l10, c0);
+    uint ql = uaddCarry(l11, h01, c1);
+    ql = uaddCarry(ql, h10, c2);
+    ql = uaddCarry(ql, c0,  c3);
+    uint qh = h11 + c1 + c2 + c3;
+
+    // Low 64 bits of x * w: 4 mul32.
+    uint xh00, xwl;
+    umulExtended(xv.x, wv.x, xh00, xwl);
+    uint xwh = xh00 + xv.x * wv.y + xv.y * wv.x;
+
+    // Low 64 bits of q * QS = q + (q << 58) - ((q * 9) << 28) mod 2^64: 0 mul32.
+    uint c9, bor1, bor2;
+    uint q9_lo = uaddCarry(ql, ql << 3u, c9);
+    uint q9_hi = (ql >> 29u) + (qh << 3u) + qh + c9;
+    uint sub_lo = q9_lo << 28u;
+    uint sub_hi = (q9_lo >> 4u) | (q9_hi << 28u);
+    uint qs_lo = usubBorrow(ql, sub_lo, bor1);
+    uint qs_hi = qh + (ql << 26u) - sub_hi - bor1;
+
+    uint r_lo = usubBorrow(xwl, qs_lo, bor2);
+    uint r_hi = xwh - qs_hi - bor2;
+    return packUint2x32(uvec2(r_lo, r_hi));
 }
 
-// x times the QS-table entry at word index w2 (value, Shoup quotient), canonical.
+uint64_t mul_shoup_q(uint64_t x, uint64_t w, uint64_t ws) {
+    return fold64(mul_shoup_q_lazy(x, w, ws));
+}
+
+// x times the QS-table entry at word index w2 (value, Shoup quotient), lazy [0, 2 * QS) or canonical [0, QS).
+uint64_t mul_tw_q_lazy(uint64_t x, uint w2) {
+    return mul_shoup_q_lazy(x, tab[w2], tab[w2 + 1u]);
+}
+
 uint64_t mul_tw_q(uint64_t x, uint w2) {
     return mul_shoup_q(x, tab[w2], tab[w2 + 1u]);
 }
@@ -354,8 +504,34 @@ void cyc(bool inv, uint t) {
 #endif
 }
 
-// Fused 2-stage radix-4 DIT butterfly pass over `sh` mod QS (stages s and s+1).
-void stage_radix4_q(uint s, bool inv, uint t) {
+// Pure-register zero-reduction 3-stage radix-8 DIT butterfly for s = 0 (inputs in [0, QS), outputs in [0, 8 * QS)).
+void radix8_s0_q_lazy(inout uint64_t a0, inout uint64_t a1, inout uint64_t a2, inout uint64_t a3,
+                      inout uint64_t a4, inout uint64_t a5, inout uint64_t a6, inout uint64_t a7,
+                      uint64_t wj, uint64_t wjs, uint64_t w81, uint64_t w81s, uint64_t w83, uint64_t w83s) {
+    uint64_t b0 = a0 + a1;      uint64_t b1 = a0 + QS - a1;
+    uint64_t b2 = a2 + a3;      uint64_t b3 = a2 + QS - a3;
+    uint64_t b4 = a4 + a5;      uint64_t b5 = a4 + QS - a5;
+    uint64_t b6 = a6 + a7;      uint64_t b7 = a6 + QS - a7;
+
+    uint64_t c0 = b0 + b2;      uint64_t c2 = b0 + Q2 - b2;
+    uint64_t c4 = b4 + b6;      uint64_t c6 = b4 + Q2 - b6;
+    uint64_t u3 = mul_shoup_q_lazy(b3, wj, wjs);
+    uint64_t u7 = mul_shoup_q_lazy(b7, wj, wjs);
+    uint64_t c1 = b1 + u3;      uint64_t c3 = b1 + Q3 - u3;
+    uint64_t c5 = b5 + u7;      uint64_t c7 = b5 + Q3 - u7;
+
+    uint64_t v5 = mul_shoup_q_lazy(c5, w81, w81s);
+    uint64_t v6 = mul_shoup_q_lazy(c6, wj, wjs);
+    uint64_t v7 = mul_shoup_q_lazy(c7, w83, w83s);
+    a0 = c0 + c4; a4 = c0 + Q4 - c4;
+    a1 = c1 + v5; a5 = c1 + Q3 - v5;
+    a2 = c2 + v6; a6 = c2 + Q3 - v6;
+    a3 = c3 + v7; a7 = c3 + Q3 - v7;
+}
+
+// Fused zero-reduction 2-stage radix-4 DIT butterfly pass over `sh` mod QS (stages s and s+1).
+// Adds at most +6 * QS per pass; folds to canonical [0, QS) (and writes unswizzled) when canonical_out is true.
+void stage_radix4_q_lazy_swiz(uint s, bool inv, uint t, bool swiz_in, bool canonical_out) {
     uint L = 1u << s;
     uint mask = L - 1u;
     [[unroll]] for (uint q = 0u; q < BF4PT; ++q) {
@@ -363,43 +539,54 @@ void stage_radix4_q(uint s, bool inv, uint t) {
         if (bf < N / 4u) {
             uint j = bf & mask;
             uint base = ((bf >> s) << (s + 2u)) + j;
-            uint64_t a0 = sh[base];
-            uint64_t a1 = sh[base + L];
-            uint64_t a2 = sh[base + 2u * L];
-            uint64_t a3 = sh[base + 3u * L];
+            uint64_t a0 = sh[swiz_in ? swiz(base)          : base];
+            uint64_t a1 = sh[swiz_in ? swiz(base + L)      : base + L];
+            uint64_t a2 = sh[swiz_in ? swiz(base + 2u * L) : base + 2u * L];
+            uint64_t a3 = sh[swiz_in ? swiz(base + 3u * L) : base + 3u * L];
 
             uint64_t b0, b1, b2, b3;
             if (s == 0u) {
-                b0 = addq(a0, a1); b1 = subq(a0, a1);
-                b2 = addq(a2, a3); b3 = subq(a2, a3);
+                b0 = a0 + a1;      b1 = a0 + QS - a1;
+                b2 = a2 + a3;      b3 = a2 + QS - a3;
             } else {
-                uint e0 = j * (N >> s);
-                if (inv) e0 = (2u * N - e0) & (2u * N - 1u);
-                uint64_t w0 = tab[TWQ_POW + 2u * e0], w0s = tab[TWQ_POW + 2u * e0 + 1u];
-                uint64_t t1 = mul_shoup_q(a1, w0, w0s);
-                uint64_t t3 = mul_shoup_q(a3, w0, w0s);
-                b0 = addq(a0, t1); b1 = subq(a0, t1);
-                b2 = addq(a2, t3); b3 = subq(a2, t3);
+                uint o0 = twq_w2_off(j * (N >> (s + 1u)), inv);
+                uint64_t w0 = tab[o0], w0s = tab[o0 + 1u];
+                uint64_t t1 = mul_shoup_q_lazy(a1, w0, w0s);
+                uint64_t t3 = mul_shoup_q_lazy(a3, w0, w0s);
+                b0 = a0 + t1; b1 = a0 + Q3 - t1;
+                b2 = a2 + t3; b3 = a2 + Q3 - t3;
             }
 
-            uint e1_0 = j * (N >> (s + 1u));
-            uint e1_1 = e1_0 + (N >> 1u);
-            if (inv) {
-                e1_0 = (2u * N - e1_0) & (2u * N - 1u);
-                e1_1 = (2u * N - e1_1) & (2u * N - 1u);
+            uint k1_0 = j * (N >> (s + 2u));
+            uint k1_1 = k1_0 + (N >> 2u);
+            uint64_t u2 = (s == 0u) ? b2 : mul_tw_q_lazy(b2, twq_w2_off(k1_0, inv));
+            uint64_t u3 = mul_tw_q_lazy(b3, twq_w2_off(k1_1, inv));
+            uint64_t r0 = b0 + u2;
+            uint64_t r2 = b0 + Q3 - u2;
+            uint64_t r1 = b1 + u3;
+            uint64_t r3 = b1 + Q3 - u3;
+            if (canonical_out) {
+                sh[base]          = fold64(r0);
+                sh[base + 2u * L] = fold64(r2);
+                sh[base + L]      = fold64(r1);
+                sh[base + 3u * L] = fold64(r3);
+            } else {
+                sh[swiz_in ? swiz(base)          : base]          = r0;
+                sh[swiz_in ? swiz(base + 2u * L) : base + 2u * L] = r2;
+                sh[swiz_in ? swiz(base + L)      : base + L]      = r1;
+                sh[swiz_in ? swiz(base + 3u * L) : base + 3u * L] = r3;
             }
-            uint64_t u2 = (s == 0u) ? b2 : mul_tw_q(b2, TWQ_POW + 2u * e1_0);
-            uint64_t u3 = mul_tw_q(b3, TWQ_POW + 2u * e1_1);
-            sh[base]          = addq(b0, u2);
-            sh[base + 2u * L] = subq(b0, u2);
-            sh[base + L]      = addq(b1, u3);
-            sh[base + 3u * L] = subq(b1, u3);
         }
     }
 }
 
-// Fused 3-stage radix-8 DIT butterfly pass over `sh` mod QS (stages s, s+1, s+2).
-void stage_radix8_q(uint s, bool inv, uint t) {
+void stage_radix4_q_lazy(uint s, bool inv, uint t, bool canonical_out) {
+    stage_radix4_q_lazy_swiz(s, inv, t, false, canonical_out);
+}
+
+// Fused zero-reduction 3-stage radix-8 DIT butterfly pass over `sh` (unswizzled or 1-shift XOR-swizzled).
+// Adds at most +9 * QS per pass (total across all 12 stages < 35 * QS < 2^64, zero mid-NTT reductions!).
+void stage_radix8_q_body(uint s, bool inv, uint t, bool use_swiz, bool canonical_out) {
     uint L = 1u << s;
     uint mask = L - 1u;
     [[unroll]] for (uint q = 0u; q < BF8PT; ++q) {
@@ -407,83 +594,95 @@ void stage_radix8_q(uint s, bool inv, uint t) {
         if (bf < N / 8u) {
             uint j = bf & mask;
             uint base = ((bf >> s) << (s + 3u)) + j;
-            uint64_t a0 = sh[base];
-            uint64_t a1 = sh[base + L];
-            uint64_t a2 = sh[base + 2u * L];
-            uint64_t a3 = sh[base + 3u * L];
-            uint64_t a4 = sh[base + 4u * L];
-            uint64_t a5 = sh[base + 5u * L];
-            uint64_t a6 = sh[base + 6u * L];
-            uint64_t a7 = sh[base + 7u * L];
+            uint64_t a0 = sh[use_swiz ? swiz(base)          : base];
+            uint64_t a1 = sh[use_swiz ? swiz(base + L)      : base + L];
+            uint64_t a2 = sh[use_swiz ? swiz(base + 2u * L) : base + 2u * L];
+            uint64_t a3 = sh[use_swiz ? swiz(base + 3u * L) : base + 3u * L];
+            uint64_t a4 = sh[use_swiz ? swiz(base + 4u * L) : base + 4u * L];
+            uint64_t a5 = sh[use_swiz ? swiz(base + 5u * L) : base + 5u * L];
+            uint64_t a6 = sh[use_swiz ? swiz(base + 6u * L) : base + 6u * L];
+            uint64_t a7 = sh[use_swiz ? swiz(base + 7u * L) : base + 7u * L];
 
-            uint64_t b0, b1, b2, b3, b4, b5, b6, b7;
-            if (s == 0u) {
-                b0 = addq(a0, a1); b1 = subq(a0, a1);
-                b2 = addq(a2, a3); b3 = subq(a2, a3);
-                b4 = addq(a4, a5); b5 = subq(a4, a5);
-                b6 = addq(a6, a7); b7 = subq(a6, a7);
-            } else {
-                uint e0 = j * (N >> s);
-                if (inv) e0 = (2u * N - e0) & (2u * N - 1u);
-                uint64_t w0 = tab[TWQ_POW + 2u * e0], w0s = tab[TWQ_POW + 2u * e0 + 1u];
-                uint64_t t1 = mul_shoup_q(a1, w0, w0s);
-                uint64_t t3 = mul_shoup_q(a3, w0, w0s);
-                uint64_t t5 = mul_shoup_q(a5, w0, w0s);
-                uint64_t t7 = mul_shoup_q(a7, w0, w0s);
-                b0 = addq(a0, t1); b1 = subq(a0, t1);
-                b2 = addq(a2, t3); b3 = subq(a2, t3);
-                b4 = addq(a4, t5); b5 = subq(a4, t5);
-                b6 = addq(a6, t7); b7 = subq(a6, t7);
-            }
+            uint o0 = twq_w2_off(j * (N >> (s + 1u)), inv);
+            uint64_t w0 = tab[o0], w0s = tab[o0 + 1u];
+            uint64_t t1 = mul_shoup_q_lazy(a1, w0, w0s);
+            uint64_t t3 = mul_shoup_q_lazy(a3, w0, w0s);
+            uint64_t t5 = mul_shoup_q_lazy(a5, w0, w0s);
+            uint64_t t7 = mul_shoup_q_lazy(a7, w0, w0s);
+            uint64_t b0 = a0 + t1; uint64_t b1 = a0 + Q3 - t1;
+            uint64_t b2 = a2 + t3; uint64_t b3 = a2 + Q3 - t3;
+            uint64_t b4 = a4 + t5; uint64_t b5 = a4 + Q3 - t5;
+            uint64_t b6 = a6 + t7; uint64_t b7 = a6 + Q3 - t7;
 
-            uint e1_0 = j * (N >> (s + 1u));
-            uint e1_1 = e1_0 + (N >> 1u);
-            if (inv) {
-                e1_0 = (2u * N - e1_0) & (2u * N - 1u);
-                e1_1 = (2u * N - e1_1) & (2u * N - 1u);
-            }
-            uint64_t c0, c1, c2, c3, c4, c5, c6, c7;
-            if (s == 0u) {
-                c0 = addq(b0, b2); c2 = subq(b0, b2);
-                c4 = addq(b4, b6); c6 = subq(b4, b6);
-            } else {
-                uint64_t w10 = tab[TWQ_POW + 2u * e1_0], w10s = tab[TWQ_POW + 2u * e1_0 + 1u];
-                uint64_t u2 = mul_shoup_q(b2, w10, w10s);
-                uint64_t u6 = mul_shoup_q(b6, w10, w10s);
-                c0 = addq(b0, u2); c2 = subq(b0, u2);
-                c4 = addq(b4, u6); c6 = subq(b4, u6);
+            uint k1_0 = j * (N >> (s + 2u));
+            uint o10 = twq_w2_off(k1_0, inv);
+            uint64_t w10 = tab[o10], w10s = tab[o10 + 1u];
+            uint64_t u2 = mul_shoup_q_lazy(b2, w10, w10s);
+            uint64_t u6 = mul_shoup_q_lazy(b6, w10, w10s);
+            uint64_t c0 = b0 + u2; uint64_t c2 = b0 + Q3 - u2;
+            uint64_t c4 = b4 + u6; uint64_t c6 = b4 + Q3 - u6;
+
+            uint o11 = twq_w2_off(k1_0 + (N >> 2u), inv);
+            uint64_t w11 = tab[o11], w11s = tab[o11 + 1u];
+            uint64_t u3 = mul_shoup_q_lazy(b3, w11, w11s);
+            uint64_t u7 = mul_shoup_q_lazy(b7, w11, w11s);
+            uint64_t c1 = b1 + u3; uint64_t c3 = b1 + Q3 - u3;
+            uint64_t c5 = b5 + u7; uint64_t c7 = b5 + Q3 - u7;
+
+            uint k2_0 = j * (N >> (s + 3u));
+            {
+                uint64_t v = mul_tw_q_lazy(c4, twq_w2_off(k2_0, inv));
+                uint64_t r0 = c0 + v, r4 = c0 + Q3 - v;
+                if (canonical_out) { r0 = fold64(r0); r4 = fold64(r4); }
+                sh[use_swiz ? swiz(base)          : base]          = r0;
+                sh[use_swiz ? swiz(base + 4u * L) : base + 4u * L] = r4;
             }
             {
-                uint64_t w11 = tab[TWQ_POW + 2u * e1_1], w11s = tab[TWQ_POW + 2u * e1_1 + 1u];
-                uint64_t u3 = mul_shoup_q(b3, w11, w11s);
-                uint64_t u7 = mul_shoup_q(b7, w11, w11s);
-                c1 = addq(b1, u3); c3 = subq(b1, u3);
-                c5 = addq(b5, u7); c7 = subq(b5, u7);
+                uint64_t v = mul_tw_q_lazy(c5, twq_w2_off(k2_0 + (N >> 3u), inv));
+                uint64_t r1 = c1 + v, r5 = c1 + Q3 - v;
+                if (canonical_out) { r1 = fold64(r1); r5 = fold64(r5); }
+                sh[use_swiz ? swiz(base + L)      : base + L]      = r1;
+                sh[use_swiz ? swiz(base + 5u * L) : base + 5u * L] = r5;
             }
-
-            uint e2_0 = j * (N >> (s + 2u));
-            uint e2_1 = e2_0 + (N >> 2u);
-            uint e2_2 = e2_0 + (N >> 1u);
-            uint e2_3 = e2_0 + 3u * (N >> 2u);
-            if (inv) {
-                e2_0 = (2u * N - e2_0) & (2u * N - 1u);
-                e2_1 = (2u * N - e2_1) & (2u * N - 1u);
-                e2_2 = (2u * N - e2_2) & (2u * N - 1u);
-                e2_3 = (2u * N - e2_3) & (2u * N - 1u);
+            {
+                uint64_t v = mul_tw_q_lazy(c6, twq_w2_off(k2_0 + (N >> 2u), inv));
+                uint64_t r2 = c2 + v, r6 = c2 + Q3 - v;
+                if (canonical_out) { r2 = fold64(r2); r6 = fold64(r6); }
+                sh[use_swiz ? swiz(base + 2u * L) : base + 2u * L] = r2;
+                sh[use_swiz ? swiz(base + 6u * L) : base + 6u * L] = r6;
             }
-            uint64_t v4 = (s == 0u) ? c4 : mul_tw_q(c4, TWQ_POW + 2u * e2_0);
-            uint64_t v5 = mul_tw_q(c5, TWQ_POW + 2u * e2_1);
-            uint64_t v6 = mul_tw_q(c6, TWQ_POW + 2u * e2_2);
-            uint64_t v7 = mul_tw_q(c7, TWQ_POW + 2u * e2_3);
-            sh[base]          = addq(c0, v4); sh[base + 4u * L] = subq(c0, v4);
-            sh[base + L]      = addq(c1, v5); sh[base + 5u * L] = subq(c1, v5);
-            sh[base + 2u * L] = addq(c2, v6); sh[base + 6u * L] = subq(c2, v6);
-            sh[base + 3u * L] = addq(c3, v7); sh[base + 7u * L] = subq(c3, v7);
+            {
+                uint64_t v = mul_tw_q_lazy(c7, twq_w2_off(k2_0 + 3u * (N >> 3u), inv));
+                uint64_t r3 = c3 + v, r7 = c3 + Q3 - v;
+                if (canonical_out) { r3 = fold64(r3); r7 = fold64(r7); }
+                sh[use_swiz ? swiz(base + 3u * L) : base + 3u * L] = r3;
+                sh[use_swiz ? swiz(base + 7u * L) : base + 7u * L] = r7;
+            }
         }
     }
 }
 
-// Single radix-2 DIT butterfly pass over `sh` mod QS (used as the final odd stage when LOGN is odd).
+void stage_radix8_s0_q_lazy(bool inv, uint t) {
+    uint oj = twq_w2_off(N >> 2u, inv);
+    uint o81 = twq_w2_off(N >> 3u, inv);
+    uint o83 = twq_w2_off(3u * (N >> 3u), inv);
+    uint64_t wj = tab[oj], wjs = tab[oj + 1u];
+    uint64_t w81 = tab[o81], w81s = tab[o81 + 1u];
+    uint64_t w83 = tab[o83], w83s = tab[o83 + 1u];
+    [[unroll]] for (uint q = 0u; q < BF8PT; ++q) {
+        uint bf = t + WG * q;
+        if (bf < N / 8u) {
+            uint base = bf << 3u;
+            uint64_t a0 = sh[base],      a1 = sh[base + 1u], a2 = sh[base + 2u], a3 = sh[base + 3u];
+            uint64_t a4 = sh[base + 4u], a5 = sh[base + 5u], a6 = sh[base + 6u], a7 = sh[base + 7u];
+            radix8_s0_q_lazy(a0, a1, a2, a3, a4, a5, a6, a7, wj, wjs, w81, w81s, w83, w83s);
+            sh[base]      = a0; sh[base + 1u] = a1; sh[base + 2u] = a2; sh[base + 3u] = a3;
+            sh[base + 4u] = a4; sh[base + 5u] = a5; sh[base + 6u] = a6; sh[base + 7u] = a7;
+        }
+    }
+}
+
+// Single radix-2 DIT butterfly pass over `sh` mod QS (fallback for general LOGN).
 void stage_radix2_q(uint s, bool inv, uint t) {
     uint half_len = 1u << s;
     [[unroll]] for (uint q = 0u; q < BFPT; ++q) {
@@ -491,59 +690,52 @@ void stage_radix2_q(uint s, bool inv, uint t) {
         if (bf < N / 2u) {
             uint j = bf & (half_len - 1u);
             uint x = ((bf >> s) << (s + 1u)) + j;
-            uint idx = j * (N >> s);
-            if (inv) {
-                idx = (2u * N - idx) & (2u * N - 1u);
-            }
+            uint k = j * (N >> (s + 1u));
             uint64_t u = sh[x];
-            uint64_t v = mul_tw_q(sh[x + half_len], TWQ_POW + 2u * idx);
+            uint64_t v = mul_tw_q(sh[x + half_len], twq_w2_off(k, inv));
             sh[x] = addq(u, v);
             sh[x + half_len] = subq(u, v);
         }
     }
 }
 
-// Cyclic transform over Z_{QS} of the data placed in `sh` in bit-reversed order.
-// Uses low-VGPR register-tiled radix-4 passes (6 barriers for N=2048/4096, 4 for N=256) so SK_CHAIN_PACK stays
-// below the 128-VGPR occupancy boundary with 80 live Horner accumulator registers.
+// Compact code-size cyclic NTT mod QS (used on 1-shot cold paths like mode=1 and k=m-1 to keep L0 I-cache hot).
+void cyc_q_compact(bool inv, uint t) {
+    memoryBarrierShared();
+    barrier();
+    [[dont_unroll]] for (uint s = 0u; s < LOGN; ++s) {
+        stage_radix2_q(s, inv, t);
+        memoryBarrierShared();
+        barrier();
+    }
+}
+
+// Cyclic transform over Z_{QS} of the data placed in `sh` in bit-reversed order (canonical [0, QS) in and out).
+// Uses compact looped Harvey-lazy radix-8 / radix-4 Shoup passes (4 stage barriers, fits in L0 I-cache).
 void cyc_q(bool inv, uint t) {
     memoryBarrierShared();
     barrier();
 #if LOGN == 11
-    stage_radix4_q(0u, inv, t);
+    stage_radix8_s0_q_lazy(inv, t);
     memoryBarrierShared(); barrier();
-    stage_radix4_q(2u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix4_q(4u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix4_q(6u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix4_q(8u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix2_q(10u, inv, t);
+    [[dont_unroll]] for (uint s = 3u; s <= 6u; s += 3u) {
+        stage_radix8_q_body(s, inv, t, false, false);
+        memoryBarrierShared(); barrier();
+    }
+    stage_radix4_q_lazy(9u, inv, t, true);
     memoryBarrierShared(); barrier();
 #elif LOGN == 12
-    stage_radix4_q(0u, inv, t);
+    stage_radix8_s0_q_lazy(inv, t);
     memoryBarrierShared(); barrier();
-    stage_radix4_q(2u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix4_q(4u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix4_q(6u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix4_q(8u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix4_q(10u, inv, t);
-    memoryBarrierShared(); barrier();
+    [[dont_unroll]] for (uint s = 3u; s <= 9u; s += 3u) {
+        stage_radix8_q_body(s, inv, t, false, s == 9u);
+        memoryBarrierShared(); barrier();
+    }
 #elif LOGN == 8
-    stage_radix4_q(0u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix4_q(2u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix4_q(4u, inv, t);
-    memoryBarrierShared(); barrier();
-    stage_radix4_q(6u, inv, t);
-    memoryBarrierShared(); barrier();
+    [[dont_unroll]] for (uint s = 0u; s <= 6u; s += 2u) {
+        stage_radix4_q_lazy(s, inv, t, s == 6u);
+        memoryBarrierShared(); barrier();
+    }
 #else
     [[dont_unroll]] for (uint s = 0u; s < LOGN; ++s) {
         stage_radix2_q(s, inv, t);

@@ -4,8 +4,8 @@
 
 This note documents two coupled upgrades to `crates/dark-pouw`:
 
-1. **Single-Plane Exact `LPN-PoUW`** (`src/lpn_pouw.rs`, `shaders/lpn_pouw.comp`, `lean/Hfhss/LpnPouw.lean`): fuses three-custodian sparse-LPN masking over the Mersenne prime `M31 = 2^31 - 1` (`src/lpn_mask.rs`) with K-slab `GL_128(GF(M31))` Useful PoUW Mining over plane-independent `PTQ1_0` ternary weight commitments (`src/weight_binding.rs`). Computing in **one exact `M31` plane** eliminates the `5×–7×` Ozaki-II residue-plane multiplier, Garner CRT reconstruction, `B_hi * W` quotient lift, 3-party joint rounding (`0` decryption failure budget, full `[-128, 127]` `i8` activation headroom), and the LWE per-key sample cap.
-2. **Multi-`TM` GPU Block-Chain, Exact Integer ASERT & `BountyPool` Escrow** (`shaders/dpw_mine.comp`, `src/vulkan_miner.rs`, `src/chain.rs`, `src/bounty_pool.rs`, `src/cheater.rs`, `src/bin/dark_pouw_chain_bench.rs`): upgrades `VulkanMiner` with batch-aware `TM ∈ {16, 32, 64, 128}` row-tile pipelines and `F_WONLY` GPU denoising, wires both `VulkanMiner` and `LpnVulkanMiner` into live block mining (`mine_block_gpu`, `mine_block_lpn_gpu`) with deterministic fixed-point ASERT difficulty retargeting, and couples consensus verification (`PTQ1_0` root + full/off-diagonal/Kronecker rank admissibility) with pre-decrypt settlement (`Settled` / `SettledLpn`) in an escrow/slashing `BountyPool`.
+1. **Single-Plane Exact `LPN-PoUW`** (`src/lpn_pouw.rs`, `dark-pouw/lpn_pouw.comp`, `lean/Hfhss/LpnPouw.lean`): fuses three-custodian sparse-LPN masking over the Mersenne prime `M31 = 2^31 - 1` (`src/lpn_mask.rs`) with K-slab `GL_128(GF(M31))` Useful PoUW Mining over plane-independent `PTQ1_0` ternary weight commitments (`src/weight_binding.rs`). Computing in **one exact `M31` plane** eliminates the `5×–7×` Ozaki-II residue-plane multiplier, Garner CRT reconstruction, `B_hi * W` quotient lift, 3-party joint rounding (`0` decryption failure budget, full `[-128, 127]` `i8` activation headroom), and the LWE per-key sample cap.
+2. **Multi-`TM` GPU Block-Chain, Exact Integer ASERT & `BountyPool` Escrow** (`dark-pouw/dpw_mine.comp`, `src/vulkan_miner.rs`, `src/chain.rs`, `src/bounty_pool.rs`, `src/cheater.rs`, `src/bin/dark_pouw_chain_bench.rs`): upgrades `VulkanMiner` with batch-aware `TM ∈ {16, 32, 64, 128}` row-tile pipelines and `F_WONLY` GPU denoising, wires both `VulkanMiner` and `LpnVulkanMiner` into live block mining (`mine_block_gpu`, `mine_block_lpn_gpu`) with deterministic fixed-point ASERT difficulty retargeting, and couples consensus verification (`PTQ1_0` root + full/off-diagonal/Kronecker rank admissibility) with pre-decrypt settlement (`Settled` / `SettledLpn`) in an escrow/slashing `BountyPool`.
 
 All GPU results below were measured on an **AMD Radeon RX 6750 XT** (Mesa RADV, Vulkan 1.3.289, `shaderIntegerDotProduct`) hosted on an **Intel Core i9-12900** (24 threads) using real **Ternary-Bonsai-2.5-27B** layer-0 weights (`mlp.[gate|up]_proj` `5120 × 34816` and `mlp.down_proj` `17408 × 5120`, `lq = 12`). CPU comparisons were measured on a **32-core AMD EPYC-Milan** server (`RUSTFLAGS="-C target-cpu=native"`). Raw data is archived in `validation/results/dark_pouw_gpu_chain_and_lpn.json`.
 
@@ -21,7 +21,7 @@ All GPU results below were measured on an **AMD Radeon RX 6750 XT** (Mesa RADV, 
 - **Monotone call & batch counters**: every input sharing carries a distinct `call` digest; `LpnOfflineShare::mask` consumes masks linearly, and `LpnSettleKey` retires permanently on its first rejection.
 - **Plane-independent `PTQ1_0` binding**: `LpnJob` commits only the `16 × 128` `M31` `A`-strips of `X'_pad` (`a_root`) and binds `Header::root = TurboSHAKE256(a_root || w_root || dims)` against `RegisteredPtq1Weight` (`Ptq1WeightTree`) before deriving `GL_128(GF(M31))` low-rank masks `(E_L, E_R, F_L, F_R)`.
 
-### 2.2 Vulkan `M31` Limb Decomposition (`shaders/lpn_pouw.comp`)
+### 2.2 Vulkan `M31` Limb Decomposition (`dark-pouw/lpn_pouw.comp`)
 
 For each K-slab `l`, one workgroup computes `M_{i,l,j} = A'_{i,l} W_{l,j} + P_{i,l} F_{R,j} mod M31` (`A' = X'_pad + E_L E_R`, `P_l = A'_l F_{L,l}`) across `TM ∈ {16, 32, 64, 128}` (`NT = 256` for `TM <= 64`, `NT = 512` with two 64-row hash passes for `TM = 128`, keeping LDS `<= 50.8 KiB < 64 KiB`):
 - **Half 1 (`A'_l W_l`)**: each `31`-bit residue `a ∈ [0, M31)` is split into **5 unsigned `u7` limbs** (`a_0..a_3 ∈ [0, 127]`, `a_4 ∈ [0, 7]`), each fitting directly in signed `int8`, multiplied against decoded `PTQ1_0` trits `{-1, 0, 1}` via **5 signed `dotPacked4x8AccSatEXT(int, int, int)`** calls per 4 depths. Across all 128 depths, `|w_lo| = |s_0 + 2^7 s_1 + 2^14 s_2| <= 268,435,200 < 2^29` and `|w_hi| = |s_3 + 2^7 s_4| <= 130,944 < 2^17` (exact in `int32`), scaled once by group scale `q` (`|(w_lo + (w_hi << 21)) q| < 2^45`) and folded via exact Mersenne `red31_i64` into `p_acc`.
@@ -124,10 +124,10 @@ Using `down` (`17408 × 5120`, `T = 16`, `TM = 16`, NH fast mode) alternating 1-
 ```bash
 # 1. Compile SPIR-V variants (dpw_mine TM in {16, 32, 64, 128}; lpn_pouw TM in {16, 32, 64}, Vulkan 1.3 dot4)
 for tm in 16 32 64 128; do
-  glslangValidator -V --target-env vulkan1.3 -DDPW_DOT4 -DTM=$tm crates/dark-pouw/shaders/dpw_mine.comp -o /tmp/spv/dpw_mine_tm${tm}_dot4.spv
+  glslangValidator -V --target-env vulkan1.3 -DDPW_DOT4 -DTM=$tm ../dark-pouw/dpw_mine.comp -o /tmp/spv/dpw_mine_tm${tm}_dot4.spv
 done
 for tm in 16 32 64; do
-  glslangValidator -V --target-env vulkan1.3 -DDPW_DOT4 -DTM=$tm crates/dark-pouw/shaders/lpn_pouw.comp -o /tmp/spv/lpn_pouw_tm${tm}_dot4.spv
+  glslangValidator -V --target-env vulkan1.3 -DDPW_DOT4 -DTM=$tm ../dark-pouw/lpn_pouw.comp -o /tmp/spv/lpn_pouw_tm${tm}_dot4.spv
 done
 
 # 2. Run unit tests + Lean proof verification
