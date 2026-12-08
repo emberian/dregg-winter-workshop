@@ -101,16 +101,22 @@ pub(crate) fn write(program: &Address, accounts: &mut [AccountView], body: &[u8]
     Ok(())
 }
 
-/// `STEP_MLDSA_RECEIPT_JOB` (`32`), body `rows (1..=4)`; anyone may crank.
+/// `STEP_MLDSA_RECEIPT_JOB` (`32`), body `rows (1..=4)`.
 ///
-/// Accounts (`2`): `0: job_pda(w) | 1: operator_node_id(ro)`.
+/// Accounts: `0: job_pda(w) | 1: operator_node_id(ro) | 2: owner(signer)`. The owner's
+/// signature is required for the first step, which ends the job's `WRITING` state; once the job
+/// is `RUNNING` anyone may crank it, with or without account `2`.
 ///
 /// The first step checks `SHA-256(pk)` against the operator's pin (a mismatch fails the
 /// transaction and leaves the job writable) and decodes the signature; a malformed signature
 /// rejects the job. Every step then runs up to `rows` rows of the verification, and the step that
 /// finishes the last row sets `ACCEPTED` or `REJECTED`.
+///
+/// Only the owner knows when its upload is complete: `pk || signature` arrives over several
+/// `WRITE`s, and a stranger (the accused operator above all) stepping the job between them, once
+/// the key is in place but the signature is not, would reject it and end every dispute it gates.
 pub(crate) fn step(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
-    if accounts.len() != 2 {
+    if accounts.len() != 2 && accounts.len() != 3 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
     let rows = match body {
@@ -120,6 +126,13 @@ pub(crate) fn step(program: &Address, accounts: &mut [AccountView], body: &[u8])
     let h = load_job(&accounts[0], program)?;
     match h.state {
         job_state::WRITING => {
+            let owner = accounts.get(2).ok_or(ProgramError::MissingRequiredSignature)?;
+            if !owner.is_signer() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            if owner.address().as_array() != &h.owner {
+                return Err(err(DreggError::MldsaJobInvalid));
+            }
             let id = load_node_id(&accounts[1], program)?;
             if id.operator != h.operator {
                 return Err(err(DreggError::MldsaJobInvalid));

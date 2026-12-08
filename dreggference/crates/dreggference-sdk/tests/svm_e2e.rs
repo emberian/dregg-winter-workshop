@@ -21,8 +21,8 @@ use dreggference_wire::pool_spend::{
 };
 use dreggference_sdk::pq_receipt::{
     fraud_stmt_job_digest, ix_close_mldsa_receipt_job, ix_open_mldsa_fraud_stmt_job,
-    ix_open_mldsa_receipt_job, ix_step_mldsa_receipt_job, ixs_write_mldsa_receipt_job,
-    mldsa_job_pda, DEFAULT_STEP_ROWS,
+    ix_crank_mldsa_receipt_job, ix_open_mldsa_receipt_job, ix_step_mldsa_receipt_job,
+    ixs_write_mldsa_receipt_job, mldsa_job_pda, DEFAULT_STEP_ROWS, FALLBACK_STEP_ROWS,
 };
 use dreggference_sdk::pq_tab::{
     compounding_worker_payee, ix_claim_pq_tab_ticks, ix_finalize_tab_expiry,
@@ -37,7 +37,8 @@ use dreggference_sdk::{
     ix_d58_open_statement_sig, ix_d58_resolve_case_b_step, ix_d58_select_case_b,
     ix_d58_worker_open_y, ix_d58_worker_post_coarse, ix_d58_worker_post_fine,
     ix_deposit_anon_pool_leaf, ix_dispute_winning_tile, ix_init_config, ix_register_model,
-    ix_register_stream_model, ix_request_unbond, ix_withdraw_unbond,
+    ix_register_stream_model, ix_request_unbond, ix_update_config, ix_update_model_record,
+    ix_withdraw_unbond,
     ix_init_anon_pool, loader_program_address, model_pda, operator_bond_pda, operator_vault_pda,
     pool_nullifier_pda, program_data_address, token_2022_program_address,
     token_program_address, D58OpenDisputeArgs,
@@ -60,8 +61,8 @@ use dreggference_wire::col_dispute::{ptq1_0_encode, ptq1_block_leaf_hash, PTQ1_B
 use dreggference_wire::pouw::{TileDisputeBundle, TileOpeningKind};
 use dreggference_wire::protocol::{
     compute_reputation_weight, DisputeWinningTileArgs, DreggError, InitConfigArgs, ModelRecord,
-    OperatorBond, ProtocolConfig, RegisterModelArgs, RegisterStreamModelArgs,
-    COURT_WINDOW_SLOTS, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, ED448_FRAUD_FINDER_BPS,
+    OperatorBond, ProtocolConfig, RegisterModelArgs, RegisterStreamModelArgs, UpdateConfigArgs,
+    UpdateModelRecordArgs, COURT_WINDOW_SLOTS, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, ED448_FRAUD_FINDER_BPS,
     NATIVE_SOL_MINT,
 };
 use dreggference_wire::receipt::{
@@ -70,7 +71,7 @@ use dreggference_wire::receipt::{
 };
 use dreggference_wire::tab_escrow::{
     ClaimPqTabArgs, OpenPqTabArgs, PoolTabTerms, TabEscrow, TabEscrowStatus, MAX_CLAIM_STEP_TICKS,
-    MIN_CLAIM_GRACE_SLOTS,
+    MIN_CLAIM_GRACE_SLOTS, MIN_TAB_TERM_SLOTS,
 };
 use dreggference_wire::mldsa44::{derive_mldsa44_seed, WORKER_MLDSA44_SEED_DOMAIN};
 use dreggference_wire::pq_receipt::{
@@ -455,6 +456,12 @@ fn pq_attestation_kind(ed448_seed: &[u8; 57], kind: MldsaJobKind, digest: &[u8; 
         pk: pk.try_into().unwrap(),
         signature: sig.try_into().unwrap(),
     }
+}
+
+/// `failed` failed with the built-in `ProgramError` named `name` (e.g. `MissingRequiredSignature`).
+fn expect_program_error(failed: &litesvm::types::FailedTransactionMetadata, name: &str) {
+    let shown = format!("{:?}", failed.err);
+    assert!(shown.contains(name), "expected {name}, got {shown}\n{}", failed.meta.logs.join("\n"));
 }
 
 /// `ML-DSA-44` rows per `STEP_MLDSA_RECEIPT_JOB` transaction (all `4` rows in 1 tx).
@@ -1003,6 +1010,60 @@ fn open_tab(
     )
 }
 
+#[test]
+fn pq_tab_open_enforces_minimum_term_onchain() {
+    let mut env = setup_env();
+    warp_slot(&mut env.svm, 100);
+    register_model(&mut env, 1, 5120, 128, [0x11; 32]);
+    let worker_kp = env.operators[0].0.insecure_clone();
+    let worker = worker_kp.pubkey();
+    let worker_ed448_id = verified_node_id(&mut env, &worker_kp, 0x4F);
+    let owner = Keypair::new();
+    env.svm.airdrop(&owner.pubkey(), 10_000_000_000).unwrap();
+
+    for (tag, expiry_in) in [
+        (0xD0, 0),
+        (0xD1, 1),
+        (0xD2, MIN_TAB_TERM_SLOTS - 1),
+    ] {
+        let session = TabSession::new(
+            &env,
+            &owner.pubkey(),
+            &worker,
+            worker_ed448_id,
+            tag,
+            1,
+            100,
+            10_000,
+            9,
+            expiry_in,
+        );
+        let err = send_tx_err(
+            &mut env.svm,
+            &[ix_open_pq_tab(&env.program_id, &owner.pubkey(), &worker, &session.args, None)],
+            &owner,
+            &[&owner],
+        );
+        expect_custom(&err, DreggError::PqTabInvalid);
+        assert!(env.svm.get_account(&session.tab).is_none_or(|a| a.data.is_empty()));
+    }
+
+    let boundary = TabSession::new(
+        &env,
+        &owner.pubkey(),
+        &worker,
+        worker_ed448_id,
+        0xD3,
+        1,
+        100,
+        10_000,
+        9,
+        MIN_TAB_TERM_SLOTS,
+    );
+    open_tab(&mut env, &owner, &worker, &boundary, None);
+    assert_eq!(tab_escrow(&env.svm, &boundary.tab).expiry_slot, boundary.args.expiry_slot);
+}
+
 /// One `CLAIM_PQ_TAB_TICKS` checkpoint, submitted by the config authority (claims are
 /// permissionless), under the full compute budget.
 fn claim_ix(
@@ -1352,7 +1413,13 @@ fn vault_channel_lifecycle(env: &mut TestEnv, label: &str, token: Option<TabToke
         assert_eq!(verifier.highest_tick(), tick);
         verifier.cold_voucher().expect("the tick's chain path is held")
     };
-    let payees = ChannelPayees { owner: owner.pubkey(), payee: payee_at, treasury: treasury_at, split: None };
+    let payees = ChannelPayees {
+        owner: owner.pubkey(),
+        payee: payee_at,
+        treasury: treasury_at,
+        split: None,
+        payee_authority: payee.pubkey(),
+    };
 
     // The last tick of a chain: all 64 chain steps, then all 14 tree levels.
     let first_tick = 9_001 * 64;
@@ -1390,7 +1457,12 @@ fn vault_channel_lifecycle(env: &mut TestEnv, label: &str, token: Option<TabToke
         let last = SettleChannelArgs::new(voucher.tick, voucher.preimage, Some(release), voucher.path()).unwrap();
         owner_lamports = lamports(&env.svm, &owner.pubkey());
         let settle = ix_settle_pay_channel(&program, &vault, &channel_id, &payees, &last, token);
-        let cu = send_tx(&mut env.svm, &[settle], &cranker, &[&cranker]);
+        // The release is the payee's to spend: a cranker cannot carry it without the payee.
+        let mut unsigned = settle.clone();
+        unsigned.accounts.last_mut().unwrap().is_signer = false;
+        let failed = send_tx_err(&mut env.svm, &[unsigned], &cranker, &[&cranker]);
+        expect_program_error(&failed, "MissingRequiredSignature");
+        let cu = send_tx(&mut env.svm, &[settle], &cranker, &[&cranker, &payee]);
         println!("CU[settle_pay_channel {label}, 1 tx, with the release that closes the channel]: {cu}");
     } else {
         let request = ix_request_channel_close(&program, &owner.pubkey(), &vault, &channel_id);
@@ -2923,6 +2995,31 @@ fn anon_pool_e2e_gate_is_pinned_at_init_and_opens_fail_closed_without_a_spend_re
             args,
         )
     };
+
+    // A self-consistent pool escrow (including its term-committing PDA) still cannot be opened for
+    // less than the shared minimum term. It fails before the missing proof receipt is consulted.
+    let short = pool_tab_open(
+        &env.program_id,
+        &pool_id,
+        &nullifier,
+        denom,
+        &refund,
+        &worker_kp.pubkey(),
+        &worker_ed448_id,
+        env.svm.get_sysvar::<Clock>().slot + MIN_TAB_TERM_SLOTS - 1,
+    );
+    let short_args = OpenAnonPoolTabArgs {
+        claim: PoolOpenClaim { channel_pda: short.tab.to_bytes(), ..claim },
+        terms: short.terms,
+        refund_owner: refund.to_bytes(),
+    };
+    let short_err = send_tx_err(
+        &mut env.svm,
+        &[open_ix(&pinned_verifier, &short_args)],
+        &relayer,
+        &[&relayer],
+    );
+    expect_custom(&short_err, DreggError::PqTabInvalid);
 
     // Terms the claimed escrow address does not commit to are refused before the gate.
     for swapped in [
@@ -4972,4 +5069,355 @@ mod ed448_slash_e2e {
         log_sf.report();
         assert!(bond(&env, &liar_op.pubkey()).bonded_amount < liar_before_3.bonded_amount);
     }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Money-path and court critique refutations
+// -----------------------------------------------------------------------------------------------
+
+/// A SOL `UserVault` of a fresh owner with one open channel to `payee`. Returns the vault, the
+/// channel id, the release secret and the payer that holds every tick's preimage.
+fn open_sol_channel(
+    env: &mut TestEnv,
+    owner: &Keypair,
+    payee: &Address,
+    split_recipient: [u8; 32],
+    split_bps: u16,
+    nonce: u8,
+) -> (Address, [u8; 32], [u8; 32], dreggference_wire::tab_voucher::merkle::MerklePaywordPayer) {
+    let program = env.program_id;
+    let args = OpenVaultArgs { nonce: [nonce; 32], deposit: 8_000_000, decimals: 9 };
+    let vault = user_vault_pda(&program, &owner.pubkey(), &args.nonce).0;
+    send_tx(&mut env.svm, &[ix_open_vault(&program, &owner.pubkey(), &args, None)], owner, &[owner]);
+    let cap_ticks = merkle_capacity(CHANNEL_LOG2_LEN, CHANNEL_LOG2_CHAINS).unwrap();
+    let (channel_id, release) = ([nonce ^ 0xC4; 32], [nonce ^ 0x5E; 32]);
+    let (dom, vault_id) = (program.to_bytes(), vault.to_bytes());
+    let (payer, seg_root) =
+        channel_payer(&dom, &vault_id, &channel_id, CHANNEL_LOG2_LEN, CHANNEL_LOG2_CHAINS, cap_ticks, [nonce; 32])
+            .unwrap();
+    let terms = ChannelTerms {
+        channel_id,
+        payee: payee.to_bytes(),
+        seg_root,
+        release_commit: release_commitment(&vault_id, &channel_id, &release, keccak256_block104),
+        split_recipient,
+        unit_price: 3,
+        cap_ticks,
+        split_bps,
+        log2_len: CHANNEL_LOG2_LEN,
+        log2_chains: CHANNEL_LOG2_CHAINS,
+    };
+    send_tx(&mut env.svm, &[ix_open_pay_channel(&program, &owner.pubkey(), &vault, &terms)], owner, &[owner]);
+    (vault, channel_id, release, payer)
+}
+
+/// The settlement arguments for `tick`, as anyone holding the chain's preimages derives them.
+fn channel_settle_args(
+    env: &TestEnv,
+    vault: &Address,
+    channel_id: &[u8; 32],
+    payer: &mut dreggference_wire::tab_voucher::merkle::MerklePaywordPayer,
+    tick: u32,
+    release: Option<[u8; 32]>,
+) -> SettleChannelArgs {
+    let channel = pay_channel_pda(&env.program_id, vault, channel_id).0;
+    let opened = PayChannel::unpack(&env.svm.get_account(&channel).expect("channel exists").data).unwrap();
+    let mut verifier = channel_verifier(&env.program_id.to_bytes(), &vault.to_bytes(), &opened).unwrap();
+    let frame = payer.issue_tick(tick).unwrap();
+    let mut wire = [0u8; MERKLE_TICK_MAX_WIRE_BYTES];
+    let len = frame.write_wire_bytes(&mut wire);
+    verifier.verify_wire_tick(&wire[..len]).unwrap();
+    let voucher = verifier.cold_voucher().expect("the tick's chain path is held");
+    SettleChannelArgs::new(voucher.tick, voucher.preimage, release, voucher.path()).unwrap()
+}
+
+/// P0: the accused operator cannot step a challenger's `ML-DSA-44` job between its writes (key
+/// complete, signature half zero) to reject it; the challenger finishes the upload and the job
+/// is `ACCEPTED`. Once the owner's first step makes it `RUNNING`, anyone may crank it.
+#[test]
+fn mldsa_job_half_written_cannot_be_stepped_by_the_accused_and_still_accepts() {
+    let mut env = setup_env();
+    let program = env.program_id;
+    let worker = env.operators[0].0.insecure_clone();
+    verified_node_id(&mut env, &worker, 0x71);
+    let challenger = Keypair::new();
+    env.svm.airdrop(&challenger.pubkey(), 2_000_000_000).unwrap();
+    let digest = [0xD1; 32];
+    let att = pq_attestation(&[0x71; 57], &digest);
+    let job = mldsa_job_pda(&program, &digest, &challenger.pubkey());
+
+    // The builder uploads the signature before the key.
+    let writes = ixs_write_mldsa_receipt_job(&program, &challenger.pubkey(), &digest, &att);
+    let offsets: Vec<u16> = writes.iter().map(|ix| u16::from_le_bytes([ix.data[1], ix.data[2]])).collect();
+    assert_eq!(offsets.last(), Some(&0), "the chunk holding the key's head goes last: {offsets:?}");
+    assert!(offsets.windows(2).all(|w| w[0] > w[1]), "{offsets:?}");
+
+    // Upload in the key-first order an older client used, and stop once the key is complete.
+    send_tx(
+        &mut env.svm,
+        &[ix_open_mldsa_receipt_job(&program, &challenger.pubkey(), &worker.pubkey(), &digest)],
+        &challenger,
+        &[&challenger],
+    );
+    let forward: Vec<Instruction> = writes.into_iter().rev().collect();
+    for ix in &forward[..2] {
+        send_tx(&mut env.svm, &[ix.clone()], &challenger, &[&challenger]);
+    }
+    let state = |svm: &LiteSVM| svm.get_account(&job).unwrap().data[mldsa_job::STATE];
+    assert_eq!(state(&env.svm), mldsa_job_state::WRITING);
+
+    // The accused operator's permissionless step, and one naming itself as the owner, both fail.
+    let crank = ix_crank_mldsa_receipt_job(&program, &challenger.pubkey(), &worker.pubkey(), &digest, DEFAULT_STEP_ROWS);
+    let failed = send_tx_err(&mut env.svm, &[ix_compute_unit_limit(1_400_000), crank], &worker, &[&worker]);
+    expect_program_error(&failed, "MissingRequiredSignature");
+    let mut impostor = ix_step_mldsa_receipt_job(&program, &challenger.pubkey(), &worker.pubkey(), &digest, DEFAULT_STEP_ROWS);
+    impostor.accounts[2].pubkey = worker.pubkey();
+    let failed = send_tx_err(&mut env.svm, &[ix_compute_unit_limit(1_400_000), impostor], &worker, &[&worker]);
+    expect_custom(&failed, DreggError::MldsaJobInvalid);
+    assert_eq!(state(&env.svm), mldsa_job_state::WRITING, "the job stays writable");
+
+    // The challenger completes the upload; its own step starts the job and a stranger finishes it.
+    for ix in &forward[2..] {
+        send_tx(&mut env.svm, &[ix.clone()], &challenger, &[&challenger]);
+    }
+    let step = ix_step_mldsa_receipt_job(&program, &challenger.pubkey(), &worker.pubkey(), &digest, FALLBACK_STEP_ROWS);
+    send_tx(&mut env.svm, &[ix_compute_unit_limit(1_400_000), step], &challenger, &[&challenger]);
+    assert_eq!(state(&env.svm), mldsa_job_state::RUNNING);
+    let crank = ix_crank_mldsa_receipt_job(&program, &challenger.pubkey(), &worker.pubkey(), &digest, FALLBACK_STEP_ROWS);
+    send_tx(&mut env.svm, &[ix_compute_unit_limit(1_400_000), crank], &worker, &[&worker]);
+    assert_eq!(state(&env.svm), mldsa_job_state::ACCEPTED, "the honest attestation still convicts");
+}
+
+/// The owner holds every tick's preimage; seeing the payee's release in flight, it cannot pair
+/// it with `settled + 1` to close the channel and keep `settled + 2 ..= T`.
+#[test]
+fn pay_channel_owner_cannot_front_run_the_payee_release_at_settled_plus_one() {
+    let mut env = setup_env();
+    let program = env.program_id;
+    let (owner, payee) = (Keypair::new(), Keypair::new());
+    env.svm.airdrop(&owner.pubkey(), 5_000_000_000).unwrap();
+    env.svm.airdrop(&payee.pubkey(), 1_000_000_000).unwrap();
+    let (vault, channel_id, release, mut payer) =
+        open_sol_channel(&mut env, &owner, &payee.pubkey(), [0u8; 32], 0, 0x21);
+    let channel = pay_channel_pda(&program, &vault, &channel_id).0;
+    let payees = |authority: Address| ChannelPayees {
+        owner: owner.pubkey(),
+        payee: payee.pubkey(),
+        treasury: env.treasury_pk,
+        split: None,
+        payee_authority: authority,
+    };
+
+    // The payee settles tick 100 without its release.
+    let first = channel_settle_args(&env, &vault, &channel_id, &mut payer, 100, None);
+    send_tx(&mut env.svm, &[ix_settle_pay_channel(&program, &vault, &channel_id, &payees(payee.pubkey()), &first, None)], &owner, &[&owner]);
+
+    // The owner's front-run at tick 101 with the payee's release: under its own key ...
+    let forged = channel_settle_args(&env, &vault, &channel_id, &mut payer, 101, Some(release));
+    let as_owner = ix_settle_pay_channel(&program, &vault, &channel_id, &payees(owner.pubkey()), &forged, None);
+    let failed = send_tx_err(&mut env.svm, &[as_owner], &owner, &[&owner]);
+    expect_custom(&failed, DreggError::Unauthorized);
+    // ... naming the payee without its signature ...
+    let mut unsigned = ix_settle_pay_channel(&program, &vault, &channel_id, &payees(payee.pubkey()), &forged, None);
+    unsigned.accounts.last_mut().unwrap().is_signer = false;
+    let failed = send_tx_err(&mut env.svm, &[unsigned.clone()], &owner, &[&owner]);
+    expect_program_error(&failed, "MissingRequiredSignature");
+    // ... or in the release-less account layout.
+    unsigned.accounts.pop();
+    let failed = send_tx_err(&mut env.svm, &[unsigned], &owner, &[&owner]);
+    expect_program_error(&failed, "NotEnoughAccountKeys");
+    assert!(!is_closed(&env.svm, &channel));
+
+    // The payee's own release settles everything it streamed and closes the channel.
+    let payee_before = lamports(&env.svm, &payee.pubkey());
+    let last = channel_settle_args(&env, &vault, &channel_id, &mut payer, 5_000, Some(release));
+    let settle = ix_settle_pay_channel(&program, &vault, &channel_id, &payees(payee.pubkey()), &last, None);
+    send_tx(&mut env.svm, &[settle], &owner, &[&owner, &payee]);
+    assert!(is_closed(&env.svm, &channel));
+    let split = split_payout((5_000 - 100) * 3, 0, DEFAULT_TREASURY_BPS).unwrap();
+    assert_eq!(lamports(&env.svm, &payee.pubkey()), payee_before + split.payee);
+}
+
+/// A channel cannot name its own vault or itself as the split recipient, and a split share too
+/// small to make an empty wallet rent-exempt goes to the payee rather than reverting the payee's
+/// settlement.
+#[test]
+fn pay_channel_split_to_vault_is_refused_and_sub_rent_split_folds_into_the_payee() {
+    let mut env = setup_env();
+    let program = env.program_id;
+    let (owner, payee) = (Keypair::new(), Keypair::new());
+    env.svm.airdrop(&owner.pubkey(), 5_000_000_000).unwrap();
+    env.svm.airdrop(&payee.pubkey(), 1_000_000_000).unwrap();
+
+    // Self-referential split recipients.
+    let nonce = [0x31; 32];
+    let vault = user_vault_pda(&program, &owner.pubkey(), &nonce).0;
+    let args = OpenVaultArgs { nonce, deposit: 8_000_000, decimals: 9 };
+    send_tx(&mut env.svm, &[ix_open_vault(&program, &owner.pubkey(), &args, None)], &owner, &[&owner]);
+    let cap_ticks = merkle_capacity(CHANNEL_LOG2_LEN, CHANNEL_LOG2_CHAINS).unwrap();
+    let channel_id = [0x32; 32];
+    let channel = pay_channel_pda(&program, &vault, &channel_id).0;
+    for split_recipient in [vault.to_bytes(), channel.to_bytes()] {
+        let terms = ChannelTerms {
+            channel_id,
+            payee: payee.pubkey().to_bytes(),
+            seg_root: [0x33; 32],
+            release_commit: [0x34; 32],
+            split_recipient,
+            unit_price: 3,
+            cap_ticks,
+            split_bps: 1_000,
+            log2_len: CHANNEL_LOG2_LEN,
+            log2_chains: CHANNEL_LOG2_CHAINS,
+        };
+        let failed = send_tx_err(&mut env.svm, &[ix_open_pay_channel(&program, &owner.pubkey(), &vault, &terms)], &owner, &[&owner]);
+        expect_custom(&failed, DreggError::VaultInvalid);
+    }
+
+    // A split recipient that has never held lamports, owed 10% of 3,000 lamports.
+    let split_wallet = Address::new_unique();
+    let (vault, channel_id, _, mut payer) =
+        open_sol_channel(&mut env, &owner, &payee.pubkey(), split_wallet.to_bytes(), 1_000, 0x35);
+    let payees = ChannelPayees {
+        owner: owner.pubkey(),
+        payee: payee.pubkey(),
+        treasury: env.treasury_pk,
+        split: Some(split_wallet),
+        payee_authority: payee.pubkey(),
+    };
+    let (payee_before, treasury_before) = (lamports(&env.svm, &payee.pubkey()), lamports(&env.svm, &env.treasury_pk));
+    let settle_args = channel_settle_args(&env, &vault, &channel_id, &mut payer, 1_000, None);
+    let cranker = env.authority.insecure_clone();
+    send_tx(&mut env.svm, &[ix_settle_pay_channel(&program, &vault, &channel_id, &payees, &settle_args, None)], &cranker, &[&cranker]);
+    let split = split_payout(3_000, 1_000, DEFAULT_TREASURY_BPS).unwrap();
+    assert!(split.split > 0 && split.split < 890_880, "the split share is below rent exemption");
+    assert_eq!(lamports(&env.svm, &split_wallet), 0, "the empty wallet stays empty");
+    assert_eq!(lamports(&env.svm, &payee.pubkey()), payee_before + split.payee + split.split);
+    assert_eq!(lamports(&env.svm, &env.treasury_pk), treasury_before + split.fee);
+    assert_eq!(user_vault(&env.svm, &vault).reserved_balance, u64::from(cap_ticks) * 3 - 3_000);
+}
+
+/// Tokens sent straight to a vault's token account cannot keep the owner from closing it.
+#[test]
+fn close_vault_sweeps_unsolicited_spl_dust_and_reclaims_the_token_account() {
+    let mut env = setup_env();
+    let program = env.program_id;
+    let owner = Keypair::new();
+    env.svm.airdrop(&owner.pubkey(), 5_000_000_000).unwrap();
+    for (nonce, token_program) in [(0x41u8, token_program_address()), (0x42, token_2022_program_address())] {
+        let mint = Address::new_unique();
+        set_token_mint_in(&mut env.svm, token_program, mint, 6, COption::None);
+        let token = TabToken { mint, token_program };
+        let deposit = 1_000_000;
+        let owner_at = create_token_account_in(&mut env.svm, token_program, mint, owner.pubkey(), deposit);
+        let args = OpenVaultArgs { nonce: [nonce; 32], deposit, decimals: 6 };
+        let vault = user_vault_pda(&program, &owner.pubkey(), &args.nonce).0;
+        let vault_token = vault_token_pda(&program, &vault).0;
+        send_tx(&mut env.svm, &[ix_open_vault(&program, &owner.pubkey(), &args, Some((token, owner_at)))], &owner, &[&owner]);
+
+        // Unsolicited dust lands in the vault's token account, outside the vault's books.
+        let dust = 777;
+        let mut account = env.svm.get_account(&vault_token).unwrap();
+        let mut state = TokenAccountState::unpack(&account.data[..TokenAccountState::LEN]).unwrap();
+        state.amount += dust;
+        TokenAccountState::pack(state, &mut account.data[..TokenAccountState::LEN]).unwrap();
+        env.svm.set_account(vault_token, account).unwrap();
+        assert_eq!(user_vault(&env.svm, &vault).free_balance, deposit);
+
+        let lamports_before = lamports(&env.svm, &owner.pubkey());
+        send_tx(&mut env.svm, &[ix_close_vault(&program, &owner.pubkey(), &vault, Some((token, owner_at)))], &owner, &[&owner]);
+        assert!(is_closed(&env.svm, &vault) && is_closed(&env.svm, &vault_token));
+        assert_eq!(token_balance(&env.svm, &owner_at), deposit + dust, "the deposit and the dust return");
+        assert!(lamports(&env.svm, &owner.pubkey()) > lamports_before, "both accounts' rent returns");
+    }
+}
+
+/// `UPDATE_CONFIG` and `UPDATE_MODEL_RECORD` answer only to their authorities and hold the same
+/// bounds `INIT_CONFIG` and `REGISTER_MODEL` do.
+#[test]
+fn update_config_and_model_record_are_authority_gated_and_bounded() {
+    let mut env = setup_env();
+    let program = env.program_id;
+    let authority = env.authority.insecure_clone();
+    let stranger = Keypair::new();
+    env.svm.airdrop(&stranger.pubkey(), 1_000_000_000).unwrap();
+    let cfg_addr = dreggference_sdk::config_pda(&program).0;
+    let cfg = |svm: &LiteSVM| ProtocolConfig::unpack(&svm.get_account(&cfg_addr).unwrap().data).unwrap();
+    let before = cfg(&env.svm);
+    let window = 2_000;
+    let next_authority = Keypair::new();
+    let good = UpdateConfigArgs {
+        new_authority: next_authority.pubkey().to_bytes(),
+        builder_treasury: [0x77; 32],
+        treasury_bps: 300,
+        slash_bps: 5_000,
+        unbond_slots: ProtocolConfig::min_required_unbond_slots(window).unwrap(),
+        challenge_window_slots: window,
+        max_bond_cap: before.max_bond_cap,
+        min_operator_bond: before.min_operator_bond * 2,
+    };
+
+    let failed = send_tx_err(&mut env.svm, &[ix_update_config(&program, &stranger.pubkey(), &good)], &stranger, &[&stranger]);
+    expect_custom(&failed, DreggError::Unauthorized);
+    for bad in [
+        UpdateConfigArgs { unbond_slots: good.unbond_slots - 1, ..good },
+        UpdateConfigArgs { builder_treasury: [0; 32], ..good },
+        UpdateConfigArgs { new_authority: [0; 32], ..good },
+        UpdateConfigArgs { slash_bps: 0, ..good },
+        UpdateConfigArgs { min_operator_bond: good.max_bond_cap + 1, ..good },
+    ] {
+        let failed = send_tx_err(&mut env.svm, &[ix_update_config(&program, &authority.pubkey(), &bad)], &authority, &[&authority]);
+        expect_custom(&failed, DreggError::InvalidBpsConfig);
+    }
+    send_tx(&mut env.svm, &[ix_update_config(&program, &authority.pubkey(), &good)], &authority, &[&authority]);
+    let after = cfg(&env.svm);
+    assert_eq!(
+        (after.authority, after.builder_treasury, after.challenge_window_slots, after.min_operator_bond),
+        (good.new_authority, good.builder_treasury, window, good.min_operator_bond)
+    );
+    assert_eq!(
+        (after.dregg_mint, after.col_dispute_program_id, after.dregg_decimals, after.bump),
+        (before.dregg_mint, before.col_dispute_program_id, before.dregg_decimals, before.bump),
+        "the mint and the court never change"
+    );
+    // The old authority is retired.
+    let failed = send_tx_err(&mut env.svm, &[ix_update_config(&program, &authority.pubkey(), &good)], &authority, &[&authority]);
+    expect_custom(&failed, DreggError::Unauthorized);
+
+    // Model royalty terms: the authority sets them, the creator only moves and lowers its own.
+    env.authority = next_authority.insecure_clone();
+    env.svm.airdrop(&next_authority.pubkey(), 10_000_000_000).unwrap();
+    register_model(&mut env, 0x5150, 5120, 128, [0x5A; 32]);
+    let model_addr = model_pda(&program, 0x5150).0;
+    let model = |svm: &LiteSVM| ModelRecord::unpack(&svm.get_account(&model_addr).unwrap().data).unwrap();
+    let creator = Keypair::new();
+    env.svm.airdrop(&creator.pubkey(), 1_000_000_000).unwrap();
+    let terms = UpdateModelRecordArgs { creator_royalty_pubkey: creator.pubkey().to_bytes(), royalty_bps: 500 };
+    let failed = send_tx_err(&mut env.svm, &[ix_update_model_record(&program, &stranger.pubkey(), 0x5150, &terms)], &stranger, &[&stranger]);
+    expect_custom(&failed, DreggError::Unauthorized);
+    send_tx(&mut env.svm, &[ix_update_model_record(&program, &next_authority.pubkey(), 0x5150, &terms)], &next_authority, &[&next_authority]);
+    assert_eq!((model(&env.svm).creator_royalty_pubkey, model(&env.svm).royalty_bps), (terms.creator_royalty_pubkey, 500));
+    let raise = UpdateModelRecordArgs { royalty_bps: 501, ..terms };
+    let failed = send_tx_err(&mut env.svm, &[ix_update_model_record(&program, &creator.pubkey(), 0x5150, &raise)], &creator, &[&creator]);
+    expect_custom(&failed, DreggError::InvalidBpsConfig);
+    let moved = UpdateModelRecordArgs { creator_royalty_pubkey: [0x66; 32], royalty_bps: 400 };
+    send_tx(&mut env.svm, &[ix_update_model_record(&program, &creator.pubkey(), 0x5150, &moved)], &creator, &[&creator]);
+    let rec = model(&env.svm);
+    assert_eq!((rec.creator_royalty_pubkey, rec.royalty_bps, rec.ptq1_merkle_root), ([0x66; 32], 400, [0x5A; 32]));
+}
+
+/// An operator cannot register an `OperatorNodeIdentity` without an `ML-DSA-44` pin: every slash
+/// path verifies its attestation under that pin, so an unpinned identity would serve unslashable.
+#[test]
+fn register_node_id_refuses_an_all_zero_mldsa44_pin() {
+    use dreggference_sdk::ed448_slash::{ix_register_operator_node_id, node_id_pda, register_node_id_args};
+    use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
+    let mut env = setup_env();
+    let program = env.program_id;
+    let op = env.operators[1].0.insecure_clone();
+    let sk = Ed448SigningKey::from_seed([0x73; 57]);
+    let args = register_node_id_args(&op.pubkey(), &sk, [0x44; 56], [0x73; 32], [0u8; 32]);
+    let failed = send_tx_err(&mut env.svm, &[ix_register_operator_node_id(&program, &op.pubkey(), &args)], &op, &[&op]);
+    expect_custom(&failed, DreggError::InvalidInstruction);
+    assert!(env.svm.get_account(&node_id_pda(&program, &op.pubkey()).0).map_or(true, |a| a.data.is_empty()));
 }

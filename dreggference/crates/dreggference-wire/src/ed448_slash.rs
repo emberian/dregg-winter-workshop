@@ -218,7 +218,7 @@ impl OperatorNodeIdentity {
 /// Temporary per-owner resumable verification job (`[SEED_ED448_JOB, digest, owner]`, disc `DRGEDJB1`).
 ///
 /// Byte layout: `disc(8) | purpose(1) | state(1) | sig_index(1) | bump(1) | owner(32) |`
-/// `operator(32) | digest(32) | challenger_bond(8) | stmt_b(121) | sig_b(114) | cursor(ED448_VERIFY_CURSOR_LEN)`.
+/// `operator(32) | digest(32) | challenger_bond(8) | cluster_genesis(32) | stmt_b(121) | sig_b(114) | cursor(ED448_VERIFY_CURSOR_LEN)`.
 /// The cursor is stepped in place inside the account data (no copy of the cursor state).
 pub mod job {
     use super::*;
@@ -231,7 +231,8 @@ pub mod job {
     pub const OPERATOR: usize = 44;
     pub const DIGEST: usize = 76;
     pub const CHALLENGER_BOND: usize = 108;
-    pub const STMT_B: usize = 116;
+    pub const CLUSTER_GENESIS: usize = 116;
+    pub const STMT_B: usize = 148;
     pub const SIG_B: usize = STMT_B + FraudStatement::WIRE_LEN;
     pub const CURSOR: usize = SIG_B + SIGNATURE_LEN;
     pub const LEN: usize = CURSOR + ED448_VERIFY_CURSOR_LEN;
@@ -254,6 +255,8 @@ pub struct Ed448Job {
     pub digest: [u8; 32],
     /// Anti-grief challenger bond (lamports) held in this PDA (`0` for PoP jobs).
     pub challenger_bond: u64,
+    /// Nonzero for deployment-bound fraud jobs; zero for registration PoP jobs.
+    pub cluster_genesis: [u8; 32],
 }
 
 impl Ed448Job {
@@ -274,6 +277,9 @@ impl Ed448Job {
                     .try_into()
                     .ok()?,
             ),
+            cluster_genesis: src[job::CLUSTER_GENESIS..job::CLUSTER_GENESIS + 32]
+                .try_into()
+                .ok()?,
         };
         if !matches!(
             h.purpose,
@@ -302,6 +308,8 @@ impl Ed448Job {
         dst[job::DIGEST..job::DIGEST + 32].copy_from_slice(&self.digest);
         dst[job::CHALLENGER_BOND..job::CHALLENGER_BOND + 8]
             .copy_from_slice(&self.challenger_bond.to_le_bytes());
+        dst[job::CLUSTER_GENESIS..job::CLUSTER_GENESIS + 32]
+            .copy_from_slice(&self.cluster_genesis);
         Some(())
     }
 }
@@ -347,6 +355,11 @@ impl RegisterNodeIdArgs {
         a.pq_root.copy_from_slice(&body[113..145]);
         a.mldsa44_pk_hash.copy_from_slice(&body[145..177]);
         a.pop_sig.copy_from_slice(&body[177..]);
+        // An identity with no `ML-DSA-44` pin could never be convicted: every slash path
+        // verifies the operator's attestation under that pin.
+        if a.mldsa44_pk_hash == [0u8; 32] {
+            return None;
+        }
         Some(a)
     }
 }
@@ -376,6 +389,20 @@ impl OpenEd448FraudArgs {
         out[o..o + w].copy_from_slice(&self.stmt_b);
         out[o + w..].copy_from_slice(&self.sig_b);
         out
+    }
+
+    /// `opcode || cluster_genesis || stmt_a || sig_a || stmt_b || sig_b` for deployment-bound courts.
+    #[cfg(feature = "alloc")]
+    pub fn encode_in(&self, cluster_genesis: &[u8; 32]) -> Option<alloc::vec::Vec<u8>> {
+        if cluster_genesis == &[0u8; 32] {
+            return None;
+        }
+        let legacy = self.encode_bytes();
+        let mut out = alloc::vec::Vec::with_capacity(1 + 32 + Self::BODY_LEN);
+        out.push(ix::OPEN_ED448_FRAUD_SLASH);
+        out.extend_from_slice(cluster_genesis);
+        out.extend_from_slice(&legacy[1..]);
+        Some(out)
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
@@ -486,6 +513,19 @@ impl OpenEd448CompFaultArgs {
         out.extend_from_slice(&self.stmt);
         out.extend_from_slice(&self.sig);
         out.extend_from_slice(&self.witness);
+        Some(out)
+    }
+
+    /// Bound form: `opcode || cluster_genesis || stmt || sig || witness`.
+    pub fn encode_in(&self, cluster_genesis: &[u8; 32]) -> Option<alloc::vec::Vec<u8>> {
+        if cluster_genesis == &[0u8; 32] {
+            return None;
+        }
+        let legacy = self.encode_bytes()?;
+        let mut out = alloc::vec::Vec::with_capacity(1 + 32 + legacy.len() - 1);
+        out.push(ix::OPEN_ED448_FRAUD_SLASH);
+        out.extend_from_slice(cluster_genesis);
+        out.extend_from_slice(&legacy[1..]);
         Some(out)
     }
 }
@@ -1515,6 +1555,20 @@ mod tests {
     use dregg_id::node::OperatorId;
 
     #[test]
+    fn register_args_with_an_all_zero_mldsa44_pin_do_not_decode() {
+        let mut args = RegisterNodeIdArgs {
+            ed448_pk: [1; PUBLIC_KEY_LEN],
+            x448_pk: [2; X448_LEN],
+            pq_root: [3; 32],
+            mldsa44_pk_hash: [4; 32],
+            pop_sig: [5; SIGNATURE_LEN],
+        };
+        assert!(RegisterNodeIdArgs::decode(&args.encode_bytes()[1..]).is_some());
+        args.mldsa44_pk_hash = [0; 32];
+        assert!(RegisterNodeIdArgs::decode(&args.encode_bytes()[1..]).is_none());
+    }
+
+    #[test]
     fn blake3_1chunk_and_shake256_match_reference_vectors() {
         for len in 0..=1024usize {
             let data: alloc::vec::Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8).collect();
@@ -1636,6 +1690,7 @@ mod tests {
             operator: [9; 32],
             digest: [10; 32],
             challenger_bond: MIN_CHALLENGER_SLASH_BOND,
+            cluster_genesis: [11; 32],
         };
         let mut jb = [0u8; ED448_JOB_LEN];
         h.write_header(&mut jb).unwrap();

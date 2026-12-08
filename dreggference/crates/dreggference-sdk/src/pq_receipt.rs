@@ -73,7 +73,9 @@ pub fn ix_open_mldsa_fraud_stmt_job(
     ix_open_mldsa_job(ix::OPEN_MLDSA_FRAUD_STMT_JOB, program, owner, operator, stmt_digest)
 }
 
-/// The `WRITE_MLDSA_RECEIPT_JOB` instructions staging `att` (`pk || signature`), one per transaction.
+/// The `WRITE_MLDSA_RECEIPT_JOB` instructions staging `att` (`pk || signature`), one per
+/// transaction, last chunk first: the key is complete only once every signature byte is in
+/// place, so no prefix of the upload pairs the pinned key with a partial signature.
 pub fn ixs_write_mldsa_receipt_job(
     program: &Address,
     owner: &Address,
@@ -86,6 +88,7 @@ pub fn ixs_write_mldsa_receipt_job(
     payload
         .chunks(MAX_WRITE_CHUNK)
         .enumerate()
+        .rev()
         .map(|(i, chunk)| {
             let mut data = vec![ix::WRITE_MLDSA_RECEIPT_JOB];
             data.extend_from_slice(&((i * MAX_WRITE_CHUNK) as u16).to_le_bytes());
@@ -99,12 +102,34 @@ pub fn ixs_write_mldsa_receipt_job(
         .collect()
 }
 
-/// One `STEP_MLDSA_RECEIPT_JOB` running up to `rows` rows (`1..=4`). Permissionless.
+/// One `STEP_MLDSA_RECEIPT_JOB` running up to `rows` rows (`1..=4`), signed by the job's
+/// `owner`: the first step, which ends the upload, needs its signature. Use
+/// [`ix_crank_mldsa_receipt_job`] to crank a `RUNNING` job without it.
 ///
 /// With the signed-Montgomery NTT verifier, all `4` rows ([`DEFAULT_STEP_ROWS`]) complete inside
 /// one transaction under Solana's `1.4M` CU ceiling; smaller `rows` (`1..=3`, e.g. `2 + 2` via
 /// [`FALLBACK_STEP_ROWS`]) remain supported for backwards compatibility.
 pub fn ix_step_mldsa_receipt_job(
+    program: &Address,
+    owner: &Address,
+    operator: &Address,
+    receipt_digest: &[u8; 32],
+    rows: u8,
+) -> Instruction {
+    Instruction {
+        program_id: *program,
+        accounts: vec![
+            AccountMeta::new(mldsa_job_pda(program, receipt_digest, owner), false),
+            AccountMeta::new_readonly(node_id_pda(program, operator).0, false),
+            AccountMeta::new_readonly(*owner, true),
+        ],
+        data: vec![ix::STEP_MLDSA_RECEIPT_JOB, rows],
+    }
+}
+
+/// A permissionless `STEP_MLDSA_RECEIPT_JOB` of `owner`'s job, without its signature. The
+/// program accepts it only once the owner's first step has made the job `RUNNING`.
+pub fn ix_crank_mldsa_receipt_job(
     program: &Address,
     owner: &Address,
     operator: &Address,

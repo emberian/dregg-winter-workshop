@@ -71,6 +71,8 @@ pub const MAX_CLAIM_STEP_TICKS: u32 = DEFAULT_MAX_STEP_TICKS;
 /// Minimum `claim_grace_slots` at open, and the minimum public window between
 /// `INITIATE_TAB_EXPIRY` and `FINALIZE_TAB_EXPIRY`.
 pub const MIN_CLAIM_GRACE_SLOTS: u64 = 150;
+/// Minimum open-term lifetime at the current chain slot, for direct and pool-funded escrows.
+pub const MIN_TAB_TERM_SLOTS: u64 = 8;
 
 /// Instruction opcodes (first byte of instruction data).
 pub mod ix {
@@ -150,9 +152,9 @@ pub enum TabEscrowStatus {
 /// Rejections of the pure escrow state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabEscrowError {
-    /// Malformed open terms (zero ids/roots, `max_ticks` out of range, zero price, deposit overflow,
-    /// `claim_grace_slots < MIN_CLAIM_GRACE_SLOTS`, an expiry not in the future, or decimals that
-    /// do not fit the mint kind).
+    /// malformed open terms (zero ids/roots, `max_ticks` out of range, zero price, deposit overflow,
+    /// `claim_grace_slots < MIN_CLAIM_GRACE_SLOTS`, an expiry less than `MIN_TAB_TERM_SLOTS` in the
+    /// future, or decimals that do not fit the mint kind).
     InvalidTerms,
     /// Claimed tick `<= settled_tick` or `> max_ticks`.
     StaleOrOutOfRange,
@@ -338,7 +340,7 @@ impl OpenPqTabArgs {
             || self.max_ticks > MAX_ALLOWANCE_TICKS
             || self.unit_price == 0
             || self.claim_grace_slots < MIN_CLAIM_GRACE_SLOTS
-            || self.expiry_slot <= now_slot
+            || self.expiry_slot < now_slot.saturating_add(MIN_TAB_TERM_SLOTS)
         {
             return Err(TabEscrowError::InvalidTerms);
         }
@@ -804,6 +806,17 @@ mod tests {
         assert_eq!(
             ok.validate(ok.expiry_slot, &NATIVE_SOL_MINT),
             Err(TabEscrowError::InvalidTerms)
+        );
+        let now = 4_000;
+        assert_eq!(
+            OpenPqTabArgs { expiry_slot: now + MIN_TAB_TERM_SLOTS - 1, ..ok }
+                .validate(now, &NATIVE_SOL_MINT),
+            Err(TabEscrowError::InvalidTerms)
+        );
+        assert!(
+            OpenPqTabArgs { expiry_slot: now + MIN_TAB_TERM_SLOTS, ..ok }
+                .validate(now, &NATIVE_SOL_MINT)
+                .is_ok()
         );
         // Lamports always have nine decimals; a token mint carries its own.
         let six = OpenPqTabArgs { payment_decimals: 6, ..ok };

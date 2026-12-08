@@ -19,9 +19,9 @@ use pinocchio::{
 use pinocchio_system::instructions::Transfer;
 
 use crate::cpi::{
-    close_pda_account, create_pda_account, err, is_valid_token_program, token_close_account,
-    token_initialize_account3, token_transfer_checked, transfer_pda_lamports_indexed, verify_pda,
-    writable_data, SPL_TOKEN_ACCOUNT_LEN,
+    close_pda_account, create_pda_account, credit_leaves_rent_paying, err, is_valid_token_program,
+    token_account_amount, token_close_account, token_initialize_account3, token_transfer_checked,
+    transfer_pda_lamports_indexed, verify_pda, writable_data, SPL_TOKEN_ACCOUNT_LEN,
 };
 use crate::pq_tab::{layout, payword_keccak};
 use crate::processor::{check_bump, load_config, require_program_owned, verify_token_account};
@@ -252,7 +252,9 @@ pub(crate) fn top_up(program: &Address, accounts: &mut [AccountView], body: &[u8
 /// `[mint, owner_token (w), vault_token (w), token_program]`.
 ///
 /// A withdrawal takes any part of the free balance at any time. Closing needs every channel
-/// closed; it pays out the free balance and returns the rent of the vault and its token account.
+/// closed; it pays out the token account's whole balance (the free balance plus anything sent to
+/// it directly, which would otherwise keep `CloseAccount` from ever succeeding) and returns the
+/// rent of the vault and its token account.
 #[inline(never)]
 pub(crate) fn owner_exit(
     program: &Address,
@@ -289,6 +291,18 @@ pub(crate) fn owner_exit(
             Seed::from(&bump),
         ];
         let signers = [Signer::from(&seeds)];
+        let amount = if closing {
+            let held = token_account_amount(
+                &accounts[TOKEN + acc::TOKEN_VAULT],
+                accounts[TOKEN + acc::TOKEN_PROGRAM].address(),
+            )?;
+            if held < amount {
+                return Err(err(DreggError::VaultInvalid));
+            }
+            held
+        } else {
+            amount
+        };
         token_transfer_checked(
             &accounts[TOKEN + acc::TOKEN_PROGRAM],
             &accounts[TOKEN + acc::TOKEN_VAULT],
@@ -351,6 +365,13 @@ pub(crate) fn open_channel(program: &Address, accounts: &mut [AccountView], body
         &[SEED_PAY_CHANNEL, vault_key.as_ref(), &terms.channel_id],
         program,
     )?;
+    // A split paid to the vault or the channel itself would move lamports between accounts the
+    // settlement also debits or closes; no settlement of such a channel could ever succeed.
+    if terms.split_recipient == *vault_key.as_array()
+        || terms.split_recipient == *accounts[2].address().as_array()
+    {
+        return Err(err(DreggError::VaultInvalid));
+    }
     let channel = vault.open_channel(&terms, bump).map_err(vault_err)?;
     let bump_s = [bump];
     create_pda_account(
@@ -371,9 +392,38 @@ pub(crate) fn open_channel(program: &Address, accounts: &mut [AccountView], body
     store_vault(&mut accounts[1], &vault)
 }
 
-/// `SETTLE_PAY_CHANNEL`, body [`SettleChannelArgs`]. Permissionless.
+/// Pay each nonzero `(index, amount, recipient)` share in lamports out of `from`, checking each
+/// account is its recipient. A share that would leave its recipient below rent exemption is not
+/// paid and is folded into `primary` instead. Returns what the primary payee is owed.
+pub(crate) fn pay_lamports_or_fold(
+    accounts: &mut [AccountView],
+    from: usize,
+    primary: u64,
+    shares: &[(usize, u64, &[u8; 32])],
+) -> Result<u64, ProgramError> {
+    let mut primary = primary;
+    for &(index, amount, recipient) in shares {
+        if amount == 0 {
+            continue;
+        }
+        if accounts[index].address().as_array() != recipient {
+            return Err(err(DreggError::Unauthorized));
+        }
+        if credit_leaves_rent_paying(&accounts[index], amount)? {
+            primary = primary
+                .checked_add(amount)
+                .ok_or(err(DreggError::ArithmeticOverflow))?;
+            continue;
+        }
+        transfer_pda_lamports_indexed(accounts, from, index, amount)?;
+    }
+    Ok(primary)
+}
+
+/// `SETTLE_PAY_CHANNEL`, body [`SettleChannelArgs`]. Permissionless without a release.
 /// `[vault (w), channel (w), config, owner (w), payee (w), treasury (w), split (w)]`, then for a
-/// token vault `[mint, vault_token (w), token_program]`, the three payees being token accounts.
+/// token vault `[mint, vault_token (w), token_program]`, the three payees being token accounts,
+/// then with a release `[payee_authority (signer)]`, the channel's payee wallet.
 ///
 /// Verifies the tick against the channel's segment root (`<= 2^log2_len + log2_chains + 1`
 /// `sol_keccak256` calls, `+ 1` with a release) and pays `(tick - settled_tick) * unit_price`
@@ -381,15 +431,33 @@ pub(crate) fn open_channel(program: &Address, accounts: &mut [AccountView], body
 /// on the rest to the treasury (none on a `$DREGG` vault), the remainder to the payee. A
 /// settlement that closes the channel returns the rest of the reservation to the vault's free
 /// balance and the channel's rent to the owner.
+///
+/// In SOL, a treasury or split share that would leave its (empty) recipient below rent exemption
+/// goes to the payee instead, so a dust share can never revert the payee's settlement.
 #[inline(never)]
 pub(crate) fn settle(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
-    let spl = layout(accounts.len(), acc::SETTLE_SOL_LEN, acc::SETTLE_SPL_LEN)
-        .ok_or(ProgramError::NotEnoughAccountKeys)?;
     let args = SettleChannelArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let (sol_len, spl_len) = if args.release.is_some() {
+        (acc::SETTLE_RELEASE_SOL_LEN, acc::SETTLE_RELEASE_SPL_LEN)
+    } else {
+        (acc::SETTLE_SOL_LEN, acc::SETTLE_SPL_LEN)
+    };
+    let spl = layout(accounts.len(), sol_len, spl_len).ok_or(ProgramError::NotEnoughAccountKeys)?;
     let mut vault = load_vault(&accounts[acc::SETTLE_VAULT], program)?;
     custody(&vault, spl)?;
     let mut channel =
         load_channel(&accounts[acc::SETTLE_CHANNEL], &accounts[acc::SETTLE_VAULT], program)?;
+    if args.release.is_some() {
+        // Only the payee spends its release: the owner holds every tick's preimage and could
+        // otherwise pair a release it saw in flight with `settled + 1` and close the channel.
+        let payee_authority = &accounts[accounts.len() - 1];
+        if !payee_authority.is_signer() {
+            return Err(ProgramError::MissingRequiredSignature);
+        }
+        if payee_authority.address().as_array() != &channel.payee {
+            return Err(err(DreggError::Unauthorized));
+        }
+    }
     if accounts[acc::SETTLE_OWNER].address().as_array() != &vault.owner {
         return Err(err(DreggError::Unauthorized));
     }
@@ -410,12 +478,12 @@ pub(crate) fn settle(program: &Address, accounts: &mut [AccountView], body: &[u8
         .map_err(vault_err)?;
     store_vault(&mut accounts[acc::SETTLE_VAULT], &vault)?;
 
-    let payouts = [
-        (acc::SETTLE_PAYEE, settled.split.payee, &channel.payee),
-        (acc::SETTLE_TREASURY, settled.split.fee, &cfg.builder_treasury),
-        (acc::SETTLE_SPLIT, settled.split.split, &channel.split_recipient),
-    ];
     if spl {
+        let payouts = [
+            (acc::SETTLE_PAYEE, settled.split.payee, &channel.payee),
+            (acc::SETTLE_TREASURY, settled.split.fee, &cfg.builder_treasury),
+            (acc::SETTLE_SPLIT, settled.split.split, &channel.split_recipient),
+        ];
         check_token_side(
             program,
             &accounts[acc::SETTLE_VAULT],
@@ -450,14 +518,21 @@ pub(crate) fn settle(program: &Address, accounts: &mut [AccountView], body: &[u8
             )?;
         }
     } else {
-        for (index, amount, recipient) in payouts {
-            if amount == 0 {
-                continue;
-            }
-            if accounts[index].address().as_array() != recipient {
+        let secondary = [
+            (acc::SETTLE_TREASURY, settled.split.fee, &cfg.builder_treasury),
+            (acc::SETTLE_SPLIT, settled.split.split, &channel.split_recipient),
+        ];
+        let to_payee = pay_lamports_or_fold(
+            accounts,
+            acc::SETTLE_VAULT,
+            settled.split.payee,
+            &secondary,
+        )?;
+        if to_payee > 0 {
+            if accounts[acc::SETTLE_PAYEE].address().as_array() != &channel.payee {
                 return Err(err(DreggError::Unauthorized));
             }
-            transfer_pda_lamports_indexed(accounts, acc::SETTLE_VAULT, index, amount)?;
+            transfer_pda_lamports_indexed(accounts, acc::SETTLE_VAULT, acc::SETTLE_PAYEE, to_payee)?;
         }
     }
 

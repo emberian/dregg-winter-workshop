@@ -110,6 +110,7 @@ pub(crate) fn register_node_id(
     if accounts.len() != 5 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
+    // `decode` refuses an all-zero `mldsa44_pk_hash`: an unpinned identity could never be slashed.
     let args = RegisterNodeIdArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
     if !accounts[0].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);

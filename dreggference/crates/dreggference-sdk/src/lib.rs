@@ -13,7 +13,9 @@ pub mod pay_channel;
 pub mod pool_tab;
 pub mod pq_receipt;
 pub mod pq_tab;
+pub mod preflight;
 pub mod scan_slash;
+pub mod spine_vault;
 pub use pool_tab::ix_open_anon_pool_tab;
 
 use dreggference_wire::anon_pool::{
@@ -31,7 +33,8 @@ use dreggference_wire::col_dispute::dispute58::{
 use dreggference_wire::col_dispute::PTQ1_BLOCK_BYTES;
 use dreggference_wire::protocol::{
     ix, seeds, BondOperatorArgs, DisputeWinningTileArgs, InitConfigArgs, RegisterModelArgs,
-    RegisterStreamModelArgs, DREGG_MINT, ED25519_PROGRAM_ID, INSTRUCTIONS_SYSVAR_ID, LOADER_ID,
+    RegisterStreamModelArgs, UpdateConfigArgs, UpdateModelRecordArgs, DREGG_MINT,
+    ED25519_PROGRAM_ID, INSTRUCTIONS_SYSVAR_ID, LOADER_ID,
     TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
 };
 use solana_address::Address;
@@ -149,6 +152,38 @@ pub fn ix_register_model(
             AccountMeta::new_readonly(cfg, false),
             AccountMeta::new(model, false),
             AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data: args.encode_bytes().to_vec(),
+    }
+}
+
+/// `UPDATE_CONFIG`: the config authority replaces the operational parameters (and may rotate
+/// itself to `args.new_authority`).
+pub fn ix_update_config(program_id: &Address, authority: &Address, args: &UpdateConfigArgs) -> Instruction {
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*authority, true),
+            AccountMeta::new(config_pda(program_id).0, false),
+        ],
+        data: args.encode_bytes().to_vec(),
+    }
+}
+
+/// `UPDATE_MODEL_RECORD`: `signer` (the config authority, or the model's current royalty key)
+/// sets `model_id`'s royalty terms.
+pub fn ix_update_model_record(
+    program_id: &Address,
+    signer: &Address,
+    model_id: u64,
+    args: &UpdateModelRecordArgs,
+) -> Instruction {
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*signer, true),
+            AccountMeta::new_readonly(config_pda(program_id).0, false),
+            AccountMeta::new(model_pda(program_id, model_id).0, false),
         ],
         data: args.encode_bytes().to_vec(),
     }
@@ -393,6 +428,7 @@ pub fn ix_qsag_spend_atomic_1tx(
         accounts: vec![
             AccountMeta::new(*qsag_vault, false),
             AccountMeta::new(*recipient, false),
+            AccountMeta::new_readonly(instructions_sysvar_address(), false),
         ],
         data: buf[..n].to_vec(),
     })
@@ -1080,6 +1116,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ix_spend_ev80.data.len(), 941);
+        assert_eq!(ix_spend_ev80.accounts.len(), 3);
+        assert_eq!(
+            ix_spend_ev80.accounts[2],
+            AccountMeta::new_readonly(instructions_sysvar_address(), false)
+        );
         let funding = decode_qsag_spend_atomic_1tx(&ix_spend_ev80.data, QSAG_PROFILE_EV80_1TX).unwrap();
         assert_eq!((funding.pool_id, funding.id_leaf, funding.amount), (pool_id, leaf, denom));
         let mut cat1_sig = [0x3Bu8; QSAG_CAT1_SIG_BYTES];
@@ -1096,6 +1137,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ix_spend_cat1.data.len(), 769);
+        assert_eq!(ix_spend_cat1.accounts, ix_spend_ev80.accounts);
 
         // 4. OPEN_ANON_POOL_TAB builder.
         let refund_owner = Address::new_from_array([0xC2; 32]);

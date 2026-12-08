@@ -24,7 +24,7 @@
 //! | `66`   | `WITHDRAW_VAULT_FREE`   | owner signs; any time             |
 //! | `67`   | `CLOSE_VAULT`           | owner signs; no open channel      |
 //! | `68`   | `OPEN_PAY_CHANNEL`      | owner signs                       |
-//! | `69`   | `SETTLE_PAY_CHANNEL`    | none: pays the recorded payee     |
+//! | `69`   | `SETTLE_PAY_CHANNEL`    | none; payee signs with a release  |
 //! | `70`   | `REQUEST_CHANNEL_CLOSE` | owner signs                       |
 //! | `71`   | `CLOSE_PAY_CHANNEL`     | none: after the grace             |
 //!
@@ -40,8 +40,10 @@ pub const SEED_USER_VAULT: &[u8] = b"uvault";
 pub const SEED_VAULT_TOKEN: &[u8] = b"uvault_tok";
 pub const SEED_PAY_CHANNEL: &[u8] = b"pchan";
 
-/// Slots a payee has to settle after the owner requests a channel's close.
-pub const CHANNEL_CLOSE_GRACE_SLOTS: u64 = 150;
+/// Slots a payee has to settle after the owner requests a channel's close (`~29 min` at
+/// `400 ms/slot`): long enough to outlast a restart, an RPC outage, or a leader withholding the
+/// payee's settlement, the same span the `Dispute58` court gives each turn.
+pub const CHANNEL_CLOSE_GRACE_SLOTS: u64 = 4_320;
 
 pub mod ix {
     pub const OPEN_VAULT: u8 = 64;
@@ -88,8 +90,15 @@ pub mod accounts {
     /// `[mint, vault_token (w), token_program]`. For a token vault `payee`, `treasury` and
     /// `split` are token accounts. `split` is the channel's `split_recipient`, or any writable
     /// account when the channel has none.
+    ///
+    /// A settlement carrying the release secret appends `payee_authority (signer)`, the channel's
+    /// payee wallet. The owner generated the `PayWord` chain and holds every tick's preimage, so
+    /// a release it saw in flight would otherwise let it settle-and-close at `settled + 1`
+    /// ahead of the payee's own settlement.
     pub const SETTLE_SOL_LEN: usize = 7;
     pub const SETTLE_SPL_LEN: usize = 10;
+    pub const SETTLE_RELEASE_SOL_LEN: usize = SETTLE_SOL_LEN + 1;
+    pub const SETTLE_RELEASE_SPL_LEN: usize = SETTLE_SPL_LEN + 1;
     pub const SETTLE_VAULT: usize = 0;
     pub const SETTLE_CHANNEL: usize = 1;
     pub const SETTLE_CONFIG: usize = 2;

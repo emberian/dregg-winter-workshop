@@ -161,10 +161,14 @@ pub struct ChannelPayees {
     pub treasury: Address,
     /// The channel's split recipient (or its token account); `None` for a channel without one.
     pub split: Option<Address>,
+    /// The channel's payee wallet (`PayChannel::payee`). It signs a settlement that carries the
+    /// release secret; for a SOL vault it is `payee`.
+    pub payee_authority: Address,
 }
 
 /// `SETTLE_PAY_CHANNEL`: settle `args.tick` of the channel in one instruction; anyone may
-/// submit it. `token` is the vault's mint and program for a token vault.
+/// submit it, except that a settlement carrying `args.release` must be signed by
+/// `payees.payee_authority`. `token` is the vault's mint and program for a token vault.
 pub fn ix_settle_pay_channel(
     program: &Address,
     vault: &Address,
@@ -189,6 +193,9 @@ pub fn ix_settle_pay_channel(
             AccountMeta::new(vault_token_pda(program, vault).0, false),
             AccountMeta::new_readonly(token.token_program, false),
         ]);
+    }
+    if args.release.is_some() {
+        accounts.push(AccountMeta::new_readonly(payees.payee_authority, true));
     }
     instruction(program, ix::SETTLE_PAY_CHANNEL, &body[..len], accounts)
 }
@@ -267,18 +274,24 @@ mod tests {
             payee: Address::new_from_array([5; 32]),
             treasury: Address::new_from_array([6; 32]),
             split: None,
+            payee_authority: Address::new_from_array([5; 32]),
         };
+        let plain_args = SettleChannelArgs::new(3, [8; 32], None, &[[1; 32]; 14]).unwrap();
+        let plain = ix_settle_pay_channel(&program, &vault, &channel_id, &payees, &plain_args, None);
+        assert_eq!(plain.accounts.len(), acc::SETTLE_SOL_LEN);
+        assert!(plain.accounts.iter().all(|a| !a.is_signer), "a plain settlement is permissionless");
         let settle_args = SettleChannelArgs::new(3, [8; 32], Some([9; 32]), &[[1; 32]; 14]).unwrap();
         let settle = ix_settle_pay_channel(&program, &vault, &channel_id, &payees, &settle_args, None);
-        assert_eq!(settle.accounts.len(), acc::SETTLE_SOL_LEN);
+        assert_eq!(settle.accounts.len(), acc::SETTLE_RELEASE_SOL_LEN);
         assert_eq!(settle.accounts[acc::SETTLE_CHANNEL].pubkey, pay_channel_pda(&program, &vault, &channel_id).0);
         assert_eq!(settle.accounts[acc::SETTLE_OWNER].pubkey, owner);
         assert_eq!(settle.accounts[acc::SETTLE_PAYEE].pubkey, payees.payee);
         assert!(!settle.accounts[acc::SETTLE_CONFIG].is_writable);
-        assert!(settle.accounts.iter().all(|a| !a.is_signer));
+        let signers: Vec<_> = settle.accounts.iter().filter(|a| a.is_signer).map(|a| a.pubkey).collect();
+        assert_eq!(signers, [payees.payee_authority], "only the payee signs a release");
         assert_eq!(settle.data.len(), 1 + 37 + 32 + 14 * 32);
         let settle = ix_settle_pay_channel(&program, &vault, &channel_id, &payees, &settle_args, Some(token));
-        assert_eq!(settle.accounts.len(), acc::SETTLE_SPL_LEN);
+        assert_eq!(settle.accounts.len(), acc::SETTLE_RELEASE_SPL_LEN);
         assert_eq!(settle.accounts[acc::SETTLE_VAULT_TOKEN].pubkey, vault_token_pda(&program, &vault).0);
 
         assert_eq!(

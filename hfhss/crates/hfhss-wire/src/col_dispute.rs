@@ -551,9 +551,11 @@ pub mod dispute58 {
     /// Maximum batch rows for 1-TX Case A `SELECT_CASE` at `N <= 248,320` (`d_n <= 18, d_m <= 8`).
     pub const MAX_STREAM_ROWS: usize = 256;
 
-    /// Challenger turn deadline (`~60 s` at `400 ms/slot`). A challenger that misses it forfeits
-    /// its bond and the worker is exonerated.
-    pub const ROUND_TIMEOUT_SLOTS: u64 = 150;
+    /// Challenger turn deadline (`~29 min` at `400 ms/slot`), the same as the worker's. A
+    /// challenger that misses it forfeits its bond and the worker is exonerated, so a worker able
+    /// to congest or outbid the challenger's transactions for a shorter span cannot buy its own
+    /// exoneration.
+    pub const ROUND_TIMEOUT_SLOTS: u64 = WORKER_ROUND_TIMEOUT_SLOTS;
     /// Worker turn deadline (`~29 min` at `400 ms/slot`). A worker that misses it is slashed, so
     /// the deadline outlasts a restart, an RPC outage, or a leader withholding its transactions.
     pub const WORKER_ROUND_TIMEOUT_SLOTS: u64 = 4_320;
@@ -1199,6 +1201,32 @@ pub mod dispute58 {
                 f16_to_scaled_int(raw_u16, scale_shift_s, u16::MAX).map(i128::from)
             }
         }
+    }
+
+    /// Check that every block of a model commitment decodes to a scale under `scale_mode`. A
+    /// block that does not (an `F16Scaled` scale that is negative, `NaN`, infinite, or past
+    /// `u16::MAX` after the shift) makes `RESOLVE_CASE_B_STEP` fail with `InvalidScale` for every
+    /// step over its column, so a worker lying about that column could never be convicted.
+    /// Registrars run this before committing a model's `w_mat_root`.
+    pub fn validate_block_scales<'a>(
+        blocks: impl IntoIterator<Item = &'a [u8; PTQ1_BLOCK_BYTES]>,
+        scale_mode: ScaleMode,
+        scale_shift_s: i8,
+    ) -> Result<(), Dispute58Error> {
+        for block in blocks {
+            if decode_block_scale(block, scale_mode, scale_shift_s).is_none() {
+                return Err(Dispute58Error::InvalidScale);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`validate_block_scales`] under [`ScaleMode::F16Scaled`].
+    pub fn validate_f16_block_scales<'a>(
+        blocks: impl IntoIterator<Item = &'a [u8; PTQ1_BLOCK_BYTES]>,
+        scale_shift_s: i8,
+    ) -> Result<(), Dispute58Error> {
+        validate_block_scales(blocks, ScaleMode::F16Scaled, scale_shift_s)
     }
 
     /// Exact Case B 16-element ternary sub-chunk dot product mod `Q_STREAM`.
@@ -2867,6 +2895,29 @@ pub mod dispute58 {
                 exact,
                 (acc16 as i128 * 255).rem_euclid(Q_STREAM as i128) as u64
             );
+        }
+
+        #[test]
+        fn f16_block_scale_validation_refuses_every_unjudgeable_scale() {
+            let block = |scale: u16| {
+                let mut b = [0u8; PTQ1_BLOCK_BYTES];
+                b[26..28].copy_from_slice(&scale.to_le_bytes());
+                b
+            };
+            let good = [block(f16_of_small_int(1)), block(f16_of_small_int(2047)), block(0x8000)];
+            assert_eq!(validate_f16_block_scales(good.iter(), 0), Ok(()));
+            // -1.0, +Inf, NaN, and 65504.0 * 2^4 (past u16::MAX).
+            for bad in [0xBC00u16, 0x7C00, 0x7E00, 0x7BFF] {
+                let blocks = [block(f16_of_small_int(3)), block(bad)];
+                let shift = if bad == 0x7BFF { 4 } else { 0 };
+                assert_eq!(
+                    validate_f16_block_scales(blocks.iter(), shift),
+                    Err(Dispute58Error::InvalidScale),
+                    "scale {bad:#06x} must be refused"
+                );
+            }
+            // Integer scale modes accept any stored value.
+            assert_eq!(validate_block_scales([&block(0xFFFF)], ScaleMode::ColMaxNorm7Int, 0), Ok(()));
         }
 
         #[test]
