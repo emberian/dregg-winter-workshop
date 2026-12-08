@@ -36,6 +36,9 @@ keygate channel sign-policy ... --settle-dom "$SETTLE" --expiry-epoch "$LAST_DAY
 keygate channel set-policy --policy-file policy.hex    # operator; the owner's key must be in [broker] channel_owner_pubkeys
 # Or authorize with a WebAuthn passkey AND a post-quantum Baggy key instead of an Ed25519 owner seed
 # (SPEC 1.7). The passkey alone never authorizes an enrollment:
+# The root's id must be in [broker] channel_passkey_roots before it can be pinned (offline):
+keygate channel passkey-root-id --credential-pubkey "$P256_HEX" \
+  --pq-pk-seed "$BAGGY_PK_SEED" --pq-pk-root "$BAGGY_PK_ROOT"
 keygate channel passkey-pin --credential-pubkey "$P256_HEX" --rp-id-hash "$RP_HASH" --origin "$ORIGIN" \
   --pq-pk-seed "$BAGGY_PK_SEED" --pq-pk-root "$BAGGY_PK_ROOT" \
   --deposit-cap 1000000 --max-fee-per-prompt 100 --max-window-secs 3600 --window-fee-cap 500   # operator, once

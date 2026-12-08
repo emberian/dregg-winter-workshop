@@ -135,7 +135,7 @@ The other seven points of that review concern a different project and have no di
 - With any `allow` entry on a provider row, reservations for requests using that feature are not upper bounds.
 - Reservations assume the row's configured prices are the highest that apply, and at most 4096 tokens of provider-added prompt.
 - Completed requests are deduplicated for `retention_s` only. After it, an identical request with the same `Idempotency-Key` is sent again; only requests of unknown outcome are remembered for the life of their token.
-- A token with no expiry on a seat that is never revoked accumulates `Uncertain` records until `max_uncertain_tickets`, at which point the broker refuses new requests until a seat is revoked. Mint tokens with an expiry.
+- A token with no expiry on a seat that is never revoked accumulates `Uncertain` records until `max_uncertain_tickets_per_seat`, at which point the broker refuses new requests from that seat until it is revoked; other seats are refused only at the global `max_uncertain_tickets`, which takes several such seats to reach. Mint tokens with an expiry.
 - Custody checks happen at startup, by path. An administrator who later loosens an ancestor's permissions is not detected until restart.
 - Directory-entry `fsync` ordering is covered by boundary instrumentation and fault injection, not by physical power-loss testing.
 - The gateway has no peer credentials; any local process holding a valid token can use it there.

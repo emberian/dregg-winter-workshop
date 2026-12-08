@@ -8,7 +8,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use p256::ecdsa::{Signature as P256Sig, SigningKey as P256SigningKey, signature::hazmat::PrehashSigner};
 use panzk_passkey::delegation::{ChannelDelegationScope, DelegationBundle};
 use panzk_passkey_wasm::chan::{
-    KvPrefixEntry, Session, SessionSnapshot, SnapshotLatchAnchor, SteeringVector,
+    KvPrefixEntry, SNAPSHOT_AAD_DOMAIN, Session, SessionSnapshot, SnapshotLatchAnchor, SteeringVector,
     TAB_TICK_WIRE_BYTES, TAB_TICK_WIRE_MAGIC, TAB_VOUCHER_BINDING_LEN, TabTickFrame,
     TabTickVerifier, delegation_challenge, drgtab_chain_id, hkdf32, verify_tab_voucher,
 };
@@ -76,7 +76,7 @@ fn hkdf_matches_rfc5869_case_1() {
 
 #[test]
 fn drgtab01_payword_ticks_verify_against_dregg_tab_and_reject_tampering() {
-    let mut s = Session::new(1, [0x44; 32]);
+    let mut s = Session::new(1, [0x44; 32]).unwrap();
     assert_eq!(s.public().to_vec(), unhex("d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48"));
     let tab_id = [0xC4; 32];
     let allowance_id = [0xAA; 32];
@@ -165,11 +165,80 @@ fn delegation_challenge_is_the_documented_scoped_hash() {
     );
 }
 
+/// The all-zero seed has a channel key anyone can compute; a session is not built on it.
+#[test]
+fn an_all_zero_channel_seed_is_refused() {
+    assert!(Session::new(1, [0u8; 32]).is_err());
+    let _guard = WASM_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (rc, why) = call_wasm(chan_new, &pack(&[&1u64.to_le_bytes(), &[0u8; 32]]));
+    assert!(rc < 0, "{rc}");
+    assert!(String::from_utf8_lossy(&why).contains("all zero"));
+    let mut one_bit = [0u8; 32];
+    one_bit[31] = 1;
+    assert!(Session::new(1, one_bit).is_ok());
+}
+
+/// `vault_seal` used to run under the key that seals `DRGSNAP1` snapshots, with a caller-chosen
+/// AAD, so it would mint a blob `snapshot_open` accepted as the next revision. It now refuses
+/// the snapshot AAD domain, and its key is not the snapshot key even for an AAD that slips by.
+#[test]
+fn vault_seal_cannot_forge_a_drgsnap1_snapshot() {
+    let prf = [0x5A; 32];
+    let mut s = Session::new(3, [0x11; 32]).unwrap();
+    s.open(&prf, [7; 12]);
+    let genuine = s.snapshot_seal([8; 12], None, vec![], "rev 1".into()).unwrap();
+
+    let mut snapshot_aad = SNAPSHOT_AAD_DOMAIN.to_vec();
+    snapshot_aad.extend_from_slice(&3u64.to_le_bytes());
+    snapshot_aad.extend_from_slice(&s.public());
+    assert!(s.vault_seal([9; 12], &snapshot_aad, b"forged snapshot").is_err());
+    assert!(s.vault_seal([9; 12], SNAPSHOT_AAD_DOMAIN, b"forged snapshot").is_err());
+    // Nor does the generic vault open a genuine snapshot under the snapshot AAD.
+    assert!(s.vault_open(&snapshot_aad, &genuine).is_none());
+
+    // A generic blob, whatever its AAD, is not a snapshot: it is sealed under another key.
+    let generic = s.vault_seal([9; 12], b"episode:1", b"forged snapshot").unwrap();
+    assert!(s.snapshot_open(&generic).is_err());
+    assert_eq!(s.revision(), 1);
+    assert!(s.snapshot_open(&genuine).is_ok());
+}
+
+/// A host that repeats its nonce no longer repeats the AES-GCM nonce: the nonce in the blob
+/// depends on the plaintext and the AAD too.
+#[test]
+fn a_repeated_host_nonce_does_not_repeat_the_gcm_nonce() {
+    let prf = [0x5A; 32];
+    let mut s = Session::new(3, [0x11; 32]).unwrap();
+    s.open(&prf, [7; 12]);
+    let host_nonce = [1u8; 12];
+    let a = s.vault_seal(host_nonce, b"episode", b"first secret plaintext").unwrap();
+    let b = s.vault_seal(host_nonce, b"episode", b"other secret plaintext").unwrap();
+    let c = s.vault_seal(host_nonce, b"episodf", b"first secret plaintext").unwrap();
+    assert_ne!(a[..12], b[..12]);
+    assert_ne!(a[..12], c[..12]);
+    assert_ne!(a[..12], host_nonce);
+    // Same nonce, AAD and plaintext is the same blob (the SNAP2 retry depends on this).
+    assert_eq!(a, s.vault_seal(host_nonce, b"episode", b"first secret plaintext").unwrap());
+    assert_eq!(s.vault_open(b"episode", &b).unwrap(), b"other secret plaintext");
+
+    // Snapshots: two revisions sealed with one host nonce carry different GCM nonces.
+    let snap_1 = s.snapshot_seal(host_nonce, None, vec![], "rev 1".into()).unwrap();
+    let snap_2 = s.snapshot_seal(host_nonce, None, vec![], "rev 2".into()).unwrap();
+    assert_ne!(snap_1[..12], snap_2[..12]);
+
+    // The wrapped channel key: two sessions under one prf and one host nonce.
+    let mut t = Session::new(3, [0x12; 32]).unwrap();
+    let wrapped_s = s.open(&prf, [7; 12]);
+    let wrapped_t = t.open(&prf, [7; 12]);
+    assert_ne!(wrapped_s[..12], wrapped_t[..12]);
+    assert!(Session::restore_genesis(&prf, 3, &t.public(), &wrapped_t).is_some());
+}
+
 #[test]
 fn one_prf_opens_the_vault_and_recovers_the_channel_key() {
     let prf = [0x5A; 32];
-    let mut s = Session::new(3, [0x11; 32]);
-    assert!(s.vault_seal([0; 12], b"", b"x").is_none(), "locked before the tap");
+    let mut s = Session::new(3, [0x11; 32]).unwrap();
+    assert!(s.vault_seal([0; 12], b"", b"x").is_err(), "locked before the tap");
     let wrapped = s.open(&prf, [7; 12]);
     assert_eq!(wrapped.len(), 12 + 32 + 16);
 
@@ -200,7 +269,7 @@ fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
     let chain_b = drgtab_chain_id(&tab_b, &allow_b, &[0x11; 32], &[0x22; 32], &[0x33; 32]);
 
     // Device 1: open session, init tabs, emit 2 ticks -> seal rev 1 -> advance to tick 3 -> seal rev 2.
-    let mut dev1 = Session::new(epoch, [0x22; 32]);
+    let mut dev1 = Session::new(epoch, [0x22; 32]).unwrap();
     let pk_chan = dev1.public();
     let wrapped = dev1.open(&prf, [3; 12]);
 
@@ -226,7 +295,7 @@ fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
 
     let pfx_bytes = b"system: dark-pouw concise reasoning\nuser: derive circle-fft";
     let pfx_hmac = dev1.kv_prefix_tag(pfx_bytes).unwrap();
-    let mut other_prf_sess = Session::new(epoch, [0x22; 32]);
+    let mut other_prf_sess = Session::new(epoch, [0x22; 32]).unwrap();
     other_prf_sess.open(&[0x6C; 32], [3; 12]);
     assert_ne!(pfx_hmac, other_prf_sess.kv_prefix_tag(pfx_bytes).unwrap());
 
@@ -454,7 +523,7 @@ fn multi_channel_checkpoints_survive_seal_and_restore_and_block_non_active_rollb
     let chain_b = drgtab_chain_id(&tab_b, &[0x12; 32], &[0x22; 32], &[0x32; 32], &[0x42; 32]);
     let chain_c = drgtab_chain_id(&tab_c, &[0x13; 32], &[0x23; 32], &[0x33; 32], &[0x43; 32]);
 
-    let mut s1 = Session::new(epoch, [0x61u8; 32]);
+    let mut s1 = Session::new(epoch, [0x61u8; 32]).unwrap();
     let pk = s1.public();
     let wrapped = s1.open(&prf, [4u8; 12]);
 
@@ -536,7 +605,7 @@ fn fresh_wasm_reload_rejects_unanchored_restore_of_stale_revision_2_over_revisio
     let chain_p = drgtab_chain_id(&tab_primary, &[0x11; 32], &[0x21; 32], &[0x31; 32], &[0x41; 32]);
     let chain_s = drgtab_chain_id(&tab_secondary, &[0x12; 32], &[0x22; 32], &[0x32; 32], &[0x42; 32]);
 
-    let mut pre_reload = Session::new(epoch, [0x77u8; 32]);
+    let mut pre_reload = Session::new(epoch, [0x77u8; 32]).unwrap();
     let pk = pre_reload.public();
     let wrapped = pre_reload.open(&prf, [6u8; 12]);
     pre_reload.init_tab(tab_primary, [0x11; 32], chain_p, 100, 700).unwrap();
@@ -633,8 +702,8 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
     let rp_id = "localhost";
     let origin = "http://localhost:8080";
 
-    let build_bundle = |seed: [u8; 32], epoch: u64, scope: ChannelDelegationScope, attach_voucher: bool| {
-        let mut sess = Session::new(epoch, seed);
+    let build_bundle = |seed: [u8; 32], epoch: u64, scope: ChannelDelegationScope, attach_voucher: bool, uv: bool| {
+        let mut sess = Session::new(epoch, seed).unwrap();
         sess.open(&[0x77; 32], [5; 12]);
         let pk_chan = sess.public();
         let challenge = sess.challenge(&scope);
@@ -659,7 +728,7 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
         )
         .into_bytes();
         let mut auth_data = Sha256::digest(rp_id).to_vec();
-        auth_data.extend_from_slice(&[0x05, 0, 0, 0, 1]);
+        auth_data.extend_from_slice(&[if uv { 0x05 } else { 0x01 }, 0, 0, 0, 1]);
         let digest = Sha256::digest([auth_data.as_slice(), &Sha256::digest(&cdj)].concat());
         let der_sig: P256Sig = p256_sk.sign_prehash(&digest).unwrap();
 
@@ -674,7 +743,7 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
             der_sig.to_der().as_bytes(),
             &[seed[0]; 32],
             &commitment_blind,
-            &[1],
+            &[u8::from(uv)],
             &0u32.to_le_bytes(),
         ]))
         .expect("prove delegation");
@@ -697,7 +766,7 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
             rp_id.as_bytes(),
             origin.as_bytes(),
             &commitment,
-            &[1],
+            &[u8::from(uv)],
             &0u32.to_le_bytes(),
             &(cdj.len() as u32).to_le_bytes(),
             &pk_chan,
@@ -724,14 +793,37 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
     };
 
     let (bundle_a, blind_a, commit_a, pk_a, cdj_len_a, proof_a, vb_a) =
-        build_bundle([0x33; 32], 42, scope_a, true);
+        build_bundle([0x33; 32], 42, scope_a, true, true);
     let (bundle_b, blind_b, commit_b, pk_b, _, _, _) =
-        build_bundle([0x34; 32], 42, scope_b, false);
+        build_bundle([0x34; 32], 42, scope_b, false, true);
 
     assert_eq!(&bundle_a[..8], b"DRGDEL02");
     assert_eq!(&bundle_b[..8], b"DRGDEL02");
     assert!(verify_delegation_bundle(&pack(&[&bundle_a])).unwrap().is_ok());
     assert!(verify_delegation_bundle(&pack(&[&bundle_b])).unwrap().is_ok());
+
+    // A tap without user verification proves a valid statement with `require_uv = false`: the
+    // proof itself verifies, and the delegation verifier still refuses it, as the broker does.
+    let scope_no_uv = ChannelDelegationScope {
+        channel_id: [0xCD; 32],
+        spend_cap: 30_000,
+        expiry_epoch: 50,
+    };
+    let (bundle_no_uv, ..) = build_bundle([0x35; 32], 42, scope_no_uv, false, false);
+    let parsed_no_uv = DelegationBundle::from_bytes(&bundle_no_uv).unwrap();
+    assert!(!parsed_no_uv.require_uv);
+    assert!(parsed_no_uv.verify().is_ok(), "the no-UV statement is honestly proven");
+    assert_eq!(
+        verify_delegation_bundle(&pack(&[&bundle_no_uv])).unwrap(),
+        Err("bundle does not require user verification".to_string())
+    );
+    // A non-canonical stored counter is refused before the proof is looked at.
+    let mut parsed = DelegationBundle::from_bytes(&bundle_a).unwrap();
+    parsed.stored_sign_count = 1;
+    assert_eq!(
+        verify_delegation_bundle(&pack(&[&parsed.to_bytes()])).unwrap(),
+        Err("bundle stored_sign_count is not the canonical 0".to_string())
+    );
 
     // Unlinkability: two tabs from the SAME TouchID passkey carry completely independent
     // key_commitments and share zero secret bytes on the wire!
@@ -818,7 +910,7 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
     let channel_pda = [0xC1u8; 32];
     let channel_pda_2 = [0xC2u8; 32];
 
-    let mut sess = Session::new(1, [0x41; 32]);
+    let mut sess = Session::new(1, [0x41; 32]).unwrap();
     let pk_chan = sess.public();
     let wrapped = sess.open(&prf, [7; 12]);
 
@@ -1376,7 +1468,7 @@ fn wasm_pool_delegation_bundle_verify_enforces_pinned_depth_pool_id_and_base() {
     let wrong_pool_id = [0x62u8; 32];
     let depth = 2usize;
 
-    let mut sess = Session::new(1, [0x44; 32]);
+    let mut sess = Session::new(1, [0x44; 32]).unwrap();
     let prf = [0x55u8; 32];
     sess.open(&prf, [3; 12]);
     let pk_chan = sess.public();
@@ -1484,6 +1576,20 @@ fn wasm_pool_delegation_bundle_verify_enforces_pinned_depth_pool_id_and_base() {
         )
         .0,
         1
+    );
+    // A pool bundle whose statement drops user verification or carries a stored counter is
+    // refused by policy, before the proof is looked at.
+    let mut no_uv = bundle.clone();
+    no_uv.require_uv = false;
+    assert_eq!(
+        verify_pool_delegation_bundle(&pack(&[&[depth as u8], &pool_id, &no_uv.to_bytes()])).unwrap(),
+        Err("bundle does not require user verification".to_string())
+    );
+    let mut counted = bundle.clone();
+    counted.stored_sign_count = 9;
+    assert_eq!(
+        verify_pool_delegation_bundle(&pack(&[&[depth as u8], &pool_id, &counted.to_bytes()])).unwrap(),
+        Err("bundle stored_sign_count is not the canonical 0".to_string())
     );
     // Non-pinned `base` MUST be rejected (B-P2-6)!
     let mut bad_base = bundle.clone();

@@ -8,7 +8,7 @@
 //! it never enters the jail.
 use clap::Parser;
 use keygate_broker::{
-    client::Client,
+    client::{Client, ExpectedBroker},
     harden::{check_trusted_dirs, effective_uid},
     wire::{read_frame_limited, write_frame},
 };
@@ -51,6 +51,12 @@ const STARTUP: Duration = Duration::from_secs(5);
 struct Options {
     #[arg(long, required_unless_present = "check_toolchain_only")]
     socket: Option<PathBuf>,
+    /// The uid the broker must be running as: the way to reach a broker that
+    /// runs under its own uid. Without it, the listener is trusted only if it
+    /// is root or this user and owns the socket file in a directory nobody
+    /// else can write.
+    #[arg(long, env = "KEYGATE_BROKER_UID")]
+    broker_uid: Option<u32>,
     #[arg(long, required_unless_present = "check_toolchain_only")]
     token_file: Option<PathBuf>,
     #[arg(long, required_unless_present = "check_toolchain_only")]
@@ -1152,6 +1158,7 @@ struct Reconcile {
 
 struct Bridge {
     socket: Arc<PathBuf>,
+    expected: ExpectedBroker,
     grant: Arc<Grant>,
     token: Arc<Zeroizing<String>>,
     client: Option<Client>,
@@ -1159,7 +1166,7 @@ struct Bridge {
 impl Bridge {
     async fn call(&mut self, request: &Request) -> io::Result<Response> {
         if self.client.is_none() {
-            self.client = Some(Client::connect(&self.socket).await?)
+            self.client = Some(Client::connect_expecting(&self.socket, self.expected).await?)
         }
         self.client.as_mut().expect("connected").call(request).await
     }
@@ -1235,6 +1242,7 @@ impl Bridge {
 /// A pool's checked options.
 struct Pool {
     socket: PathBuf,
+    expected: ExpectedBroker,
     token: Zeroizing<String>,
     grant: Grant,
     workers: u8,
@@ -1291,6 +1299,9 @@ impl Pool {
         let token = attenuate(&raw, &seat, &grant, max_spend_micro_usd)?;
         Ok(Pool {
             socket,
+            expected: options
+                .broker_uid
+                .map_or(ExpectedBroker::SocketOwner, ExpectedBroker::Uid),
             token,
             grant,
             workers: options.workers,
@@ -1334,6 +1345,7 @@ async fn serve(pool: Pool, toolchain: Arc<VerifiedToolchain>) -> Result<(), Box<
             })?;
         let mut bridge = Bridge {
             socket: socket.clone(),
+            expected: pool.expected,
             grant: grant.clone(),
             token: token.clone(),
             client: None,
@@ -1752,6 +1764,7 @@ buffered_paths = ["/"]
                 .ticket;
             let mut bridge = Bridge {
                 socket: socket.clone(),
+                expected: ExpectedBroker::SocketOwner,
                 grant: Arc::new(grant),
                 token: Arc::new(Zeroizing::new(credential.clone())),
                 client: None,
@@ -1820,6 +1833,56 @@ buffered_paths = ["/"]
         }
         serving.abort();
         http.abort();
+    }
+
+    /// `--broker-uid` is what the bridge holds the listener to: the broker's
+    /// own uid connects, any other uid is refused before a token is sent.
+    #[tokio::test]
+    async fn the_bridge_talks_only_to_the_broker_uid_it_was_given() {
+        use keygate_broker::Listeners;
+
+        let options = Options::try_parse_from([
+            "keygate-worker",
+            "--check-toolchain-only",
+            "--broker-uid",
+            "990",
+        ])
+        .unwrap();
+        assert_eq!(options.broker_uid, Some(990));
+
+        let state = private_dir();
+        Broker::init_state(state.path()).unwrap();
+        let config = Config::parse(
+            "[broker]\ndeployment = \"development\"\n[services.pods]\n\
+             origin = \"http://127.0.0.1:9\"\nmethods = [\"POST\"]\nbuffered_paths = [\"/\"]\n",
+        )
+        .unwrap();
+        let broker = Broker::open(state.path(), config, BrokerOptions::default()).unwrap();
+        let listeners = Listeners::bind(&broker).await.unwrap();
+        let socket = Arc::new(listeners.socket_path.clone());
+        let serving = tokio::spawn(listeners.run(broker.clone()));
+        let me = effective_uid();
+        let bridge = |expected| Bridge {
+            socket: socket.clone(),
+            expected,
+            grant: Arc::new(grant(&[Claim])),
+            token: Arc::new(Zeroizing::new(String::new())),
+            client: None,
+        };
+        assert!(bridge(ExpectedBroker::Uid(me))
+            .call(&Request::Hello)
+            .await
+            .is_ok());
+        let refused = bridge(ExpectedBroker::Uid(me.wrapping_add(1)))
+            .call(&Request::Hello)
+            .await
+            .err()
+            .expect("a listener under another uid is refused");
+        assert!(
+            refused.to_string().contains("not the expected uid"),
+            "{refused}"
+        );
+        serving.abort();
     }
 
     /// A fresh temporary directory carries the umask's group bits; where
