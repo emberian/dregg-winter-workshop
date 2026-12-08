@@ -24,7 +24,8 @@ pub mod qwen35_bridge;
 pub mod row_ledger;
 
 pub use hfhss_wire::fp61::{
-    add_p61, mul_p61, reduce_p61_lt_2p61sq, reduce_p61_u128, sub_p61, P61, TWO_P61,
+    add_p61, mul_p61, reduce_p61_lt_2p61sq, reduce_p61_u128, sub_p61, Ext5 as B61Ext5, Fp, P61,
+    TWO_P61,
 };
 const MASK61: u64 = (1u64 << 61) - 1;
 
@@ -247,104 +248,6 @@ impl Mont64Ctx {
     #[inline(always)]
     pub fn from_mont(&self, x: u64) -> u64 {
         self.redc(x as u128)
-    }
-}
-
-/// Quintic extension `B61Ext5 = GF(p61)[X] / (X^5 - X - 5)` (~305-bit soundness field).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct B61Ext5(pub [u64; 5]);
-
-#[allow(clippy::should_implement_trait)]
-impl B61Ext5 {
-    pub const ZERO: Self = Self([0; 5]);
-    pub const ONE: Self = Self([1, 0, 0, 0, 0]);
-
-    #[inline(always)]
-    pub fn from_base(c0: u64) -> Self {
-        Self([c0 % P61, 0, 0, 0, 0])
-    }
-
-    #[inline(always)]
-    pub fn add(self, rhs: Self) -> Self {
-        Self([
-            add_p61(self.0[0], rhs.0[0]),
-            add_p61(self.0[1], rhs.0[1]),
-            add_p61(self.0[2], rhs.0[2]),
-            add_p61(self.0[3], rhs.0[3]),
-            add_p61(self.0[4], rhs.0[4]),
-        ])
-    }
-
-    #[inline(always)]
-    pub fn sub(self, rhs: Self) -> Self {
-        Self([
-            sub_p61(self.0[0], rhs.0[0]),
-            sub_p61(self.0[1], rhs.0[1]),
-            sub_p61(self.0[2], rhs.0[2]),
-            sub_p61(self.0[3], rhs.0[3]),
-            sub_p61(self.0[4], rhs.0[4]),
-        ])
-    }
-
-    #[inline(always)]
-    pub fn scale_base(self, s: u64) -> Self {
-        Self([
-            mul_p61(self.0[0], s),
-            mul_p61(self.0[1], s),
-            mul_p61(self.0[2], s),
-            mul_p61(self.0[3], s),
-            mul_p61(self.0[4], s),
-        ])
-    }
-
-    /// 15-mul pairwise Karatsuba + 0-mul shift-add folding via `X^5 = X + 5` (`5*z = (z<<2) + z`)
-    /// + 5 lazy `u128` reductions (`f_i <= 21 * p61^2 < 2^126.4 < 2^128`).
-    #[inline(always)]
-    pub fn mul(self, rhs: Self) -> Self {
-        let a = self.0;
-        let b = rhs.0;
-
-        let d0 = (a[0] as u128) * (b[0] as u128);
-        let d1 = (a[1] as u128) * (b[1] as u128);
-        let d2 = (a[2] as u128) * (b[2] as u128);
-        let d3 = (a[3] as u128) * (b[3] as u128);
-        let d4 = (a[4] as u128) * (b[4] as u128);
-
-        let p01 = ((a[0] + a[1]) as u128) * ((b[0] + b[1]) as u128) - d0 - d1;
-        let p02 = ((a[0] + a[2]) as u128) * ((b[0] + b[2]) as u128) - d0 - d2;
-        let p03 = ((a[0] + a[3]) as u128) * ((b[0] + b[3]) as u128) - d0 - d3;
-        let p04 = ((a[0] + a[4]) as u128) * ((b[0] + b[4]) as u128) - d0 - d4;
-        let p12 = ((a[1] + a[2]) as u128) * ((b[1] + b[2]) as u128) - d1 - d2;
-        let p13 = ((a[1] + a[3]) as u128) * ((b[1] + b[3]) as u128) - d1 - d3;
-        let p14 = ((a[1] + a[4]) as u128) * ((b[1] + b[4]) as u128) - d1 - d4;
-        let p23 = ((a[2] + a[3]) as u128) * ((b[2] + b[3]) as u128) - d2 - d3;
-        let p24 = ((a[2] + a[4]) as u128) * ((b[2] + b[4]) as u128) - d2 - d4;
-        let p34 = ((a[3] + a[4]) as u128) * ((b[3] + b[4]) as u128) - d3 - d4;
-
-        let c0 = d0;
-        let c1 = p01;
-        let c2 = p02 + d1;
-        let c3 = p03 + p12;
-        let c4 = p04 + p13 + d2;
-        let c5 = p14 + p23;
-        let c6 = p24 + d3;
-        let c7 = p34;
-        let c8 = d4;
-
-        // X^5 = X + 5, X^6 = X^2 + 5X, X^7 = X^3 + 5X^2, X^8 = X^4 + 5X^3
-        let f0 = c0 + (c5 << 2) + c5;
-        let f1 = c1 + c5 + (c6 << 2) + c6;
-        let f2 = c2 + c6 + (c7 << 2) + c7;
-        let f3 = c3 + c7 + (c8 << 2) + c8;
-        let f4 = c4 + c8;
-
-        Self([
-            reduce_p61_u128(f0),
-            reduce_p61_u128(f1),
-            reduce_p61_u128(f2),
-            reduce_p61_u128(f3),
-            reduce_p61_u128(f4),
-        ])
     }
 }
 
@@ -2675,25 +2578,25 @@ pub fn verify_head_epoch_reverse_adjoint(
     for (i, &vr_i) in v_r.iter().enumerate() {
         let row = &tr.s_init[i * GDN_DIM..(i + 1) * GDN_DIM];
         for (zj, &s_ij) in z.iter_mut().zip(row) {
-            *zj = zj.add(vr_i.scale_base(s_ij));
+            *zj += vr_i.mul_base_u64(s_ij);
         }
     }
     for t in 0..GDN_EPOCH_STEPS {
         let base = t * GDN_DIM;
         let mut kr = B61Ext5::ZERO;
         for (i, &vr_i) in v_r.iter().enumerate() {
-            kr = kr.add(vr_i.scale_base(tr.k_vecs[base + i]));
+            kr += vr_i.mul_base_u64(tr.k_vecs[base + i]);
         }
-        let b_kr = kr.scale_base(tr.betas[t]);
+        let b_kr = kr.mul_base_u64(tr.betas[t]);
         for (j, zj) in z.iter_mut().enumerate() {
-            *zj = zj.scale_base(tr.alphas[t]).add(b_kr.scale_base(tr.u_vecs[base + j]));
+            *zj = zj.mul_base_u64(tr.alphas[t]) + b_kr.mul_base_u64(tr.u_vecs[base + j]);
         }
     }
     let mut s_fin_vr = [B61Ext5::ZERO; GDN_DIM];
     for (i, &vr_i) in v_r.iter().enumerate() {
         let row = &tr.s_final[i * GDN_DIM..(i + 1) * GDN_DIM];
         for (dst, &s_ij) in s_fin_vr.iter_mut().zip(row) {
-            *dst = dst.add(vr_i.scale_base(s_ij));
+            *dst += vr_i.mul_base_u64(s_ij);
         }
     }
     if z != s_fin_vr {
@@ -2707,16 +2610,16 @@ pub fn verify_head_epoch_reverse_adjoint(
         let mut yw = B61Ext5::ZERO;
         let mut pw = B61Ext5::ZERO;
         for (j, &w_j) in w.iter().enumerate() {
-            yw = yw.add(w_j.scale_base(tr.y_vecs[base + j]));
-            pw = pw.add(w_j.scale_base(tr.p_vecs[base + j]));
+            yw += w_j.mul_base_u64(tr.y_vecs[base + j]);
+            pw += w_j.mul_base_u64(tr.p_vecs[base + j]);
         }
-        lhs = lhs.add(gammas[t].mul(yw)).add(mus[t].mul(pw));
+        lhs += gammas[t] * yw + mus[t] * pw;
     }
 
     let mut a_vec = [B61Ext5::ZERO; GDN_DIM];
     let last_base = (GDN_EPOCH_STEPS - 1) * GDN_DIM;
     for (i, dst_a) in a_vec.iter_mut().enumerate() {
-        *dst_a = gammas[GDN_EPOCH_STEPS - 1].scale_base(tr.q_vecs[last_base + i]);
+        *dst_a = gammas[GDN_EPOCH_STEPS - 1].mul_base_u64(tr.q_vecs[last_base + i]);
     }
 
     let mut f_factors = vec![B61Ext5::ZERO; GDN_EPOCH_STEPS];
@@ -2728,21 +2631,21 @@ pub fn verify_head_epoch_reverse_adjoint(
         let mut ka = B61Ext5::ZERO;
         let mut uw = B61Ext5::ZERO;
         for i in 0..GDN_DIM {
-            ka = ka.add(a_vec[i].scale_base(tr.k_vecs[base + i]));
-            uw = uw.add(w[i].scale_base(tr.u_vecs[base + i]));
+            ka += a_vec[i].mul_base_u64(tr.k_vecs[base + i]);
+            uw += w[i].mul_base_u64(tr.u_vecs[base + i]);
         }
-        let ft = ka.scale_base(tr.betas[t]);
+        let ft = ka.mul_base_u64(tr.betas[t]);
         f_factors[t] = ft;
         g_factors[t] = uw;
-        rhs_rank1 = rhs_rank1.add(ft.mul(uw));
+        rhs_rank1 += ft * uw;
 
         let mut a_prev = [B61Ext5::ZERO; GDN_DIM];
         for (i, dst_prev) in a_prev.iter_mut().enumerate() {
-            let mut m_prev = mus[t].scale_base(tr.k_vecs[base + i]);
+            let mut m_prev = mus[t].mul_base_u64(tr.k_vecs[base + i]);
             if t > 0 {
-                m_prev = m_prev.add(gammas[t - 1].scale_base(tr.q_vecs[(t - 1) * GDN_DIM + i]));
+                m_prev += gammas[t - 1].mul_base_u64(tr.q_vecs[(t - 1) * GDN_DIM + i]);
             }
-            *dst_prev = m_prev.add(a_vec[i].scale_base(tr.alphas[t]));
+            *dst_prev = m_prev + a_vec[i].mul_base_u64(tr.alphas[t]);
         }
         a_vec = a_prev;
     }
@@ -2752,12 +2655,12 @@ pub fn verify_head_epoch_reverse_adjoint(
         let mut s0_w_i = B61Ext5::ZERO;
         let row = &tr.s_init[i * GDN_DIM..(i + 1) * GDN_DIM];
         for (&w_j, &r_j) in w.iter().zip(row) {
-            s0_w_i = s0_w_i.add(w_j.scale_base(r_j));
+            s0_w_i += w_j.mul_base_u64(r_j);
         }
-        s0_term = s0_term.add(a_i.mul(s0_w_i));
+        s0_term += a_i * s0_w_i;
     }
 
-    let expected_rank1 = lhs.sub(s0_term);
+    let expected_rank1 = lhs - s0_term;
     if expected_rank1 != rhs_rank1 {
         return None;
     }
@@ -2800,22 +2703,22 @@ pub fn prove_sumcheck_ext5(
             let g0 = g_ext[2 * i];
             let g1 = g_ext[2 * i + 1];
 
-            p0 = p0.add(f0.mul(g0));
-            p1 = p1.add(f1.mul(g1));
-            let df = f1.sub(f0);
-            let dg = g1.sub(g0);
-            let f2 = f1.add(df);
-            let g2 = g1.add(dg);
-            p2 = p2.add(f2.mul(g2));
+            p0 += f0 * g0;
+            p1 += f1 * g1;
+            let df = f1 - f0;
+            let dg = g1 - g0;
+            let f2 = f1 + df;
+            let g2 = g1 + dg;
+            p2 += f2 * g2;
 
-            f_ext[i] = f0.add(df.mul(ch));
-            g_ext[i] = g0.add(dg.mul(ch));
+            f_ext[i] = f0 + df * ch;
+            g_ext[i] = g0 + dg * ch;
         }
         round_evals.push([p0, p1, p2]);
         cur_len = half;
     }
 
-    let claimed_sum = round_evals[0][0].add(round_evals[0][1]);
+    let claimed_sum = round_evals[0][0] + round_evals[0][1];
     SumcheckProofExt5 {
         claimed_sum,
         round_evals,
@@ -2827,15 +2730,14 @@ pub fn prove_sumcheck_ext5(
 /// Evaluates unique degree-2 polynomial given `(p(0), p(1), p(2))` at `r` in `B61Ext5`.
 #[inline]
 pub fn eval_quad_ext5(evals: &[B61Ext5; 3], r: B61Ext5) -> B61Ext5 {
-    const INV2_P61: u64 = P61.div_ceil(2);
     let p0 = evals[0];
     let p1 = evals[1];
     let p2 = evals[2];
-    let c1 = p1.sub(p0);
-    let two_p1 = p1.add(p1);
-    let c2 = p2.sub(two_p1).add(p0).scale_base(INV2_P61);
-    let r_minus_1 = r.sub(B61Ext5::ONE);
-    p0.add(c1.mul(r)).add(c2.mul(r).mul(r_minus_1))
+    let c1 = p1 - p0;
+    let two_p1 = p1 + p1;
+    let c2 = ((p2 - two_p1) + p0).mul_base(Fp::INV_2);
+    let r_minus_1 = r - B61Ext5::ONE;
+    p0 + c1 * r + c2 * r * r_minus_1
 }
 
 /// Verifies round consistency AND checks terminal `final_f, final_g` against multilinear evaluation
@@ -2851,7 +2753,7 @@ pub fn verify_sumcheck_ext5(
     }
     let mut expected = proof.claimed_sum;
     for (evals, &r) in proof.round_evals.iter().zip(challenges.iter()) {
-        if evals[0].add(evals[1]) != expected {
+        if evals[0] + evals[1] != expected {
             return false;
         }
         expected = eval_quad_ext5(evals, r);
@@ -2861,7 +2763,7 @@ pub fn verify_sumcheck_ext5(
             return false;
         }
     }
-    expected == proof.final_f.mul(proof.final_g)
+    expected == proof.final_f * proof.final_g
 }
 
 /// Multilinear extension evaluation at `challenges` for PCS/oracle opening check.
@@ -2870,8 +2772,8 @@ pub fn eval_mle_ext5(table: &[B61Ext5], challenges: &[B61Ext5]) -> B61Ext5 {
     for &ch in challenges {
         let half = cur.len() / 2;
         for i in 0..half {
-            let diff = cur[2 * i + 1].sub(cur[2 * i]);
-            cur[i] = cur[2 * i].add(diff.mul(ch));
+            let diff = cur[2 * i + 1] - cur[2 * i];
+            cur[i] = cur[2 * i] + diff * ch;
         }
         cur.truncate(half);
     }

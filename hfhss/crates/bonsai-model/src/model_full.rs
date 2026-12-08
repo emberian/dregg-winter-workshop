@@ -192,7 +192,7 @@ fn mlp_chunk<P: Proj>(ln_post: &[f32], gate_p: &P, up_p: &P, down_p: &P, h1: &[f
 /// [`gated_delta`]'s, operation for operation.
 fn gated_delta_from(q: &[f32], k: &[f32], v: &[f32], beta: &[f32], g: &[f32], t: usize, s: &mut [f64]) -> Vec<f32> {
     let per = par_map(NV, |h| {
-        let kh = h / (NV / NK);
+        let kh = h % NK;
         let mut st = s[h * HD * HD..(h + 1) * HD * HD].to_vec();
         let mut out = vec![0f32; t * HD];
         for r in 0..t {
@@ -330,7 +330,8 @@ fn gdn_chunk<P: Proj>(m: &Layer0<P>, tail: &mut Vec<f32>, s: &mut [f64], x0: &[f
     note(rec, "gnorm", gn);
     note(rec, "silu_z", sz);
     note(rec, "gated", f64s(&gated));
-    let attn = m.out.apply_rotated(&gated, t);
+    let gated_out = reorder_gdn_v_for_ssm_out(&gated, t, NK, NV, HD, m.gdn_v_grouped);
+    let attn = m.out.apply_rotated(&gated_out, t);
     note(rec, "attn", f64s(&attn));
     let h1: Vec<f32> = x0.iter().zip(&attn).map(|(&a, &b)| a + b).collect();
     mlp_chunk(&m.ln_post, &m.gate, &m.up, &m.down, &h1, t, rec)

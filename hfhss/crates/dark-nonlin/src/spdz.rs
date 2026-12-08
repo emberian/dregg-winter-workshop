@@ -44,11 +44,11 @@ impl SpdzLayerContext {
     fn from_prg(prg: DealerPrg) -> Self {
         let r = prg.reserve(1);
         let alpha_shares = [
-            B61Ext5(r.fp61::<5>(b"dark-nonlin/spdz-alpha-0", 0)),
-            B61Ext5(r.fp61::<5>(b"dark-nonlin/spdz-alpha-1", 0)),
-            B61Ext5(r.fp61::<5>(b"dark-nonlin/spdz-alpha-2", 0)),
+            B61Ext5::from_raw_u64s(r.fp61::<5>(b"dark-nonlin/spdz-alpha-0", 0)).expect("canonical fp61"),
+            B61Ext5::from_raw_u64s(r.fp61::<5>(b"dark-nonlin/spdz-alpha-1", 0)).expect("canonical fp61"),
+            B61Ext5::from_raw_u64s(r.fp61::<5>(b"dark-nonlin/spdz-alpha-2", 0)).expect("canonical fp61"),
         ];
-        let mac_key = alpha_shares[0].add(alpha_shares[1]).add(alpha_shares[2]);
+        let mac_key = alpha_shares[0] + alpha_shares[1] + alpha_shares[2];
         let commit_salts = [
             r.bytes::<32>(b"dark-nonlin/spdz/mac-salt-0", 0),
             r.bytes::<32>(b"dark-nonlin/spdz/mac-salt-1", 0),
@@ -72,9 +72,9 @@ impl SpdzLayerContext {
         let st = rng.fp61::<12>(label, k);
         let (r0, r1) = (st[0], st[1]);
         let r2 = crate::field61::fp61_sub(v, crate::field61::fp61_add(r0, r1));
-        let m0 = B61Ext5([st[2], st[3], st[4], st[5], st[6]]);
-        let m1 = B61Ext5([st[7], st[8], st[9], st[10], st[11]]);
-        let m2 = self.mac_key.scale_base(v).sub(m0).sub(m1);
+        let m0 = B61Ext5::from_raw_u64s([st[2], st[3], st[4], st[5], st[6]]).expect("canonical fp61");
+        let m1 = B61Ext5::from_raw_u64s([st[7], st[8], st[9], st[10], st[11]]).expect("canonical fp61");
+        let m2 = self.mac_key.mul_base_u64(v) - m0 - m1;
         AuthShare3 { val: [r0, r1, r2], mac: [m0, m1, m2] }
     }
 
@@ -85,9 +85,9 @@ impl SpdzLayerContext {
         let rho = st[12];
         let (r0, r1) = (st[0], st[1]);
         let r2 = crate::field61::fp61_sub(rho, crate::field61::fp61_add(r0, r1));
-        let m0 = B61Ext5([st[2], st[3], st[4], st[5], st[6]]);
-        let m1 = B61Ext5([st[7], st[8], st[9], st[10], st[11]]);
-        let m2 = self.mac_key.scale_base(rho).sub(m0).sub(m1);
+        let m0 = B61Ext5::from_raw_u64s([st[2], st[3], st[4], st[5], st[6]]).expect("canonical fp61");
+        let m1 = B61Ext5::from_raw_u64s([st[7], st[8], st[9], st[10], st[11]]).expect("canonical fp61");
+        let m2 = self.mac_key.mul_base_u64(rho) - m0 - m1;
         (AuthShare3 { val: [r0, r1, r2], mac: [m0, m1, m2] }, rho)
     }
 
@@ -97,9 +97,9 @@ impl SpdzLayerContext {
         let v = crate::field61::fp61_reduce_u64(dealer_value);
         let st = rng.fp61_at::<12>(label, k, j);
         let r2 = crate::field61::fp61_sub(v, crate::field61::fp61_add(st[0], st[1]));
-        let m0 = B61Ext5([st[2], st[3], st[4], st[5], st[6]]);
-        let m1 = B61Ext5([st[7], st[8], st[9], st[10], st[11]]);
-        let m2 = self.mac_key.scale_base(v).sub(m0).sub(m1);
+        let m0 = B61Ext5::from_raw_u64s([st[2], st[3], st[4], st[5], st[6]]).expect("canonical fp61");
+        let m1 = B61Ext5::from_raw_u64s([st[7], st[8], st[9], st[10], st[11]]).expect("canonical fp61");
+        let m2 = self.mac_key.mul_base_u64(v) - m0 - m1;
         AuthShare3 { val: [st[0], st[1], r2], mac: [m0, m1, m2] }
     }
 
@@ -109,9 +109,9 @@ impl SpdzLayerContext {
         let st = rng.fp61_at::<13>(label, k, j);
         let rho = st[12];
         let r2 = crate::field61::fp61_sub(rho, crate::field61::fp61_add(st[0], st[1]));
-        let m0 = B61Ext5([st[2], st[3], st[4], st[5], st[6]]);
-        let m1 = B61Ext5([st[7], st[8], st[9], st[10], st[11]]);
-        let m2 = self.mac_key.scale_base(rho).sub(m0).sub(m1);
+        let m0 = B61Ext5::from_raw_u64s([st[2], st[3], st[4], st[5], st[6]]).expect("canonical fp61");
+        let m1 = B61Ext5::from_raw_u64s([st[7], st[8], st[9], st[10], st[11]]).expect("canonical fp61");
+        let m2 = self.mac_key.mul_base_u64(rho) - m0 - m1;
         (AuthShare3 { val: [st[0], st[1], r2], mac: [m0, m1, m2] }, rho)
     }
 
@@ -132,8 +132,8 @@ impl SpdzLayerContext {
             let mut buf = Vec::with_capacity(8 * 5 * chunk.len() + 16);
             buf.extend_from_slice(b"dark-nonlin/spdz/mac-commit-leaf");
             for z in chunk {
-                for &w in &z.mac[party].0 {
-                    buf.extend_from_slice(&w.to_le_bytes());
+                for w in &z.mac[party].0 {
+                    buf.extend_from_slice(&w.to_bytes());
                 }
             }
             digest(&buf)
@@ -183,7 +183,8 @@ impl SpdzLayerContext {
             let raw15 = ts256_fp61_vec::<15>(root, b"dark-nonlin/spdz/chi3", b3 as u64);
             for sub in 0..3 {
                 if chi.len() < n {
-                    chi.push(B61Ext5(raw15[5 * sub..5 * (sub + 1)].try_into().unwrap()));
+                    let limbs: [u64; 5] = raw15[5 * sub..5 * (sub + 1)].try_into().unwrap();
+                    chi.push(B61Ext5::from_raw_u64s(limbs).expect("canonical fp61"));
                 }
             }
         }
@@ -208,23 +209,23 @@ impl SpdzLayerContext {
             for (off, z) in chunk.iter().enumerate() {
                 let c = chi[base + off];
                 let y = crate::field61::fp61_add(crate::field61::fp61_add(z.val[0], z.val[1]), z.val[2]);
-                os = os.add(c.scale_base(y));
+                os += c.mul_base_u64(y);
                 for (acc, &zm) in ma.iter_mut().zip(z.mac.iter()) {
-                    *acc = acc.add(c.mul(zm));
+                    *acc += c * zm;
                 }
             }
             (os, ma)
         });
         let (mut opened_sum, mut mac_acc) = (B61Ext5::ZERO, [B61Ext5::ZERO; 3]);
         for (o, m) in partial {
-            opened_sum = opened_sum.add(o);
+            opened_sum += o;
             for k in 0..3 {
-                mac_acc[k] = mac_acc[k].add(m[k]);
+                mac_acc[k] += m[k];
             }
         }
 
-        let sigma: [B61Ext5; 3] = std::array::from_fn(|p| mac_acc[p].sub(self.alpha_shares[p].mul(opened_sum)));
-        let residual = sigma[0].add(sigma[1]).add(sigma[2]);
+        let sigma: [B61Ext5; 3] = std::array::from_fn(|p| mac_acc[p] - self.alpha_shares[p] * opened_sum);
+        let residual = sigma[0] + sigma[1] + sigma[2];
         if opened_sum != B61Ext5::ZERO || residual != B61Ext5::ZERO {
             return Err(SplineError::SpdzMacCheckFailed { residual, opened_sum });
         }

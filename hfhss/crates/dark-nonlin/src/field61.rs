@@ -1,13 +1,12 @@
 //! Riesel-61 prime field `Fp61` (`p61 = 2^61 - 2^54 + 1 = 2287828610704211969`),
-//! multiplier-free quintic extension `B61Ext5 = Fp61[X]/(X^5 - X - 5)`, and
-//! batched 3-custodian SPDZ linear MAC verifier (`1 / p61^5 < 2^-304` soundness).
-
-use crate::turboshake::turboshake128;
+//! multiplier-free quintic extension `B61Ext5 = Fp61[X]/(X^5 - X - 5)` re-exported directly from
+//! `hfhss-wire::fp61` (`dsig-field`), and batched 3-custodian SPDZ linear MAC verifier
+//! (`1 / p61^5 < 2^-304` soundness).
 
 pub use hfhss_wire::fp61::{
     add_p61 as fp61_add, from_i64_p61 as fp61_from_i64, mul_p61 as fp61_mul,
     neg_p61 as fp61_neg, reduce_p61_lt_2p61sq, reduce_p61_u128 as fp61_reduce128,
-    sub_p61 as fp61_sub, P61,
+    sub_p61 as fp61_sub, Ext5 as B61Ext5, Fp, P61,
 };
 
 /// `x mod p61` for a `u64`.
@@ -45,90 +44,18 @@ pub fn fp61_dot_rot(v: &[u64], tab: &[u64], rot: usize) -> u64 {
 }
 
 #[inline]
-pub fn fp61_pow(mut b: u64, mut e: u64) -> u64 {
-    let mut acc = 1u64;
-    while e > 0 {
-        if e & 1 == 1 {
-            acc = fp61_mul(acc, b);
-        }
-        b = fp61_mul(b, b);
-        e >>= 1;
-    }
-    acc
+pub fn fp61_pow(b: u64, e: u64) -> u64 {
+    Fp::new(b).pow(e).value()
 }
 
 /// `3^((p61 - 1) / 4096)`, a primitive `4096`-th root of unity (`3` generates `Fp61^*`, and
 /// `p61 - 1 = 127 * 2^54`). `omega4096` in `lean/Hfhss/MaskBinding.lean`.
-pub const OMEGA_4096: u64 = 549_255_990_970_919_638;
+pub const OMEGA_4096: u64 = Fp::two_adic_generator(12).value();
 
 /// Primitive `2^k_bits`-th root of unity `OMEGA_4096^(2^(12 - k_bits))`, `k_bits <= 12`.
 pub fn fp61_root_of_unity(k_bits: usize) -> u64 {
     assert!(k_bits <= 12, "Fp61 roots of unity are tabulated up to order 2^12");
-    fp61_pow(OMEGA_4096, 1u64 << (12 - k_bits))
-}
-
-/// Element of `B61Ext5 = Fp61[X] / (X^5 - X - 5)` (`|B61Ext5| = p61^5 > 2^304`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct B61Ext5(pub [u64; 5]);
-
-#[allow(clippy::should_implement_trait)]
-impl B61Ext5 {
-    pub const ZERO: Self = Self([0; 5]);
-    pub const ONE: Self = Self([1, 0, 0, 0, 0]);
-
-    #[inline]
-    pub fn from_base(c0: u64) -> Self { Self([fp61_reduce_u64(c0), 0, 0, 0, 0]) }
-
-    #[inline]
-    pub fn add(self, rhs: Self) -> Self {
-        Self(std::array::from_fn(|i| fp61_add(self.0[i], rhs.0[i])))
-    }
-
-    #[inline]
-    pub fn sub(self, rhs: Self) -> Self {
-        Self(std::array::from_fn(|i| fp61_sub(self.0[i], rhs.0[i])))
-    }
-
-    #[inline]
-    pub fn scale_base(self, s: u64) -> Self {
-        let s = fp61_reduce_u64(s);
-        Self(std::array::from_fn(|i| fp61_mul(self.0[i], s)))
-    }
-
-    /// Multiplier-free degree-8 -> degree-4 reduction modulo `X^5 - X - 5`.
-    #[inline]
-    pub fn mul(self, rhs: Self) -> Self {
-        let mut c = [0u128; 9];
-        for i in 0..5 {
-            for j in 0..5 {
-                c[i + j] += (self.0[i] as u128) * (rhs.0[j] as u128);
-            }
-        }
-        let mut r = [0u64; 9];
-        for k in 0..9 { r[k] = fp61_reduce128(c[k]); }
-        let mul5 = |v: u64| fp61_reduce128((v as u128) * 5);
-        Self([
-            fp61_add(r[0], mul5(r[5])),
-            fp61_add(fp61_add(r[1], r[5]), mul5(r[6])),
-            fp61_add(fp61_add(r[2], r[6]), mul5(r[7])),
-            fp61_add(fp61_add(r[3], r[7]), mul5(r[8])),
-            fp61_add(r[4], r[8]),
-        ])
-    }
-
-    pub fn from_seed(seed: &[u8], tag: u64) -> Self {
-        let mut inp = Vec::with_capacity(seed.len() + 8);
-        inp.extend_from_slice(seed);
-        inp.extend_from_slice(&tag.to_le_bytes());
-        let mut raw = [0u8; 80];
-        turboshake128(&inp, 0x1F, &mut raw);
-        let mut o = [0u64; 5];
-        for i in 0..5 {
-            let w = u128::from_le_bytes(raw[16 * i..16 * i + 16].try_into().unwrap());
-            o[i] = fp61_reduce128(w);
-        }
-        Self(o)
-    }
+    Fp::two_adic_generator(k_bits).value()
 }
 
 /// 3-custodian authenticated share `[v]` over `Fp61` with `B61Ext5` SPDZ MAC (`sum mac_i = alpha * sum val_i`).
@@ -144,7 +71,7 @@ impl AuthShare3 {
     pub fn add(self, rhs: Self) -> Self {
         Self {
             val: [fp61_add(self.val[0], rhs.val[0]), fp61_add(self.val[1], rhs.val[1]), fp61_add(self.val[2], rhs.val[2])],
-            mac: [self.mac[0].add(rhs.mac[0]), self.mac[1].add(rhs.mac[1]), self.mac[2].add(rhs.mac[2])],
+            mac: [self.mac[0] + rhs.mac[0], self.mac[1] + rhs.mac[1], self.mac[2] + rhs.mac[2]],
         }
     }
 
@@ -152,7 +79,7 @@ impl AuthShare3 {
     pub fn sub(self, rhs: Self) -> Self {
         Self {
             val: [fp61_sub(self.val[0], rhs.val[0]), fp61_sub(self.val[1], rhs.val[1]), fp61_sub(self.val[2], rhs.val[2])],
-            mac: [self.mac[0].sub(rhs.mac[0]), self.mac[1].sub(rhs.mac[1]), self.mac[2].sub(rhs.mac[2])],
+            mac: [self.mac[0] - rhs.mac[0], self.mac[1] - rhs.mac[1], self.mac[2] - rhs.mac[2]],
         }
     }
 
@@ -161,7 +88,11 @@ impl AuthShare3 {
         let c = fp61_reduce_u64(pub_c);
         Self {
             val: [fp61_add(self.val[0], c), self.val[1], self.val[2]],
-            mac: [self.mac[0].add(alpha_shares[0].scale_base(c)), self.mac[1].add(alpha_shares[1].scale_base(c)), self.mac[2].add(alpha_shares[2].scale_base(c))],
+            mac: [
+                self.mac[0] + alpha_shares[0].mul_base_u64(c),
+                self.mac[1] + alpha_shares[1].mul_base_u64(c),
+                self.mac[2] + alpha_shares[2].mul_base_u64(c),
+            ],
         }
     }
 
@@ -169,7 +100,11 @@ impl AuthShare3 {
     pub fn scale(self, s: u64) -> Self {
         Self {
             val: [fp61_mul(self.val[0], s), fp61_mul(self.val[1], s), fp61_mul(self.val[2], s)],
-            mac: [self.mac[0].scale_base(s), self.mac[1].scale_base(s), self.mac[2].scale_base(s)],
+            mac: [
+                self.mac[0].mul_base_u64(s),
+                self.mac[1].mul_base_u64(s),
+                self.mac[2].mul_base_u64(s),
+            ],
         }
     }
 }

@@ -354,6 +354,9 @@ pub struct Layer0<P = TernaryProj> {
     pub gate: P,
     pub up: P,
     pub down: P,
+    /// Whether `out` (`ssm_out.weight`) stores value heads in grouped order (`kh * ratio + r`)
+    /// rather than tiled order (`r * nk + kh`), matching `prism.hadamard.gdn_v_grouped`.
+    pub gdn_v_grouped: bool,
 }
 
 fn read_f32(sh: &SafetensorsShard, name: &str, n: usize) -> Result<Vec<f32>, String> {
@@ -399,6 +402,7 @@ impl<P: Proj> Layer0<P> {
             gate: pr("mlp.gate_proj", I, D)?,
             up: pr("mlp.up_proj", I, D)?,
             down: pr("mlp.down_proj", D, I)?,
+            gdn_v_grouped: false,
         };
         if m.gate.signs() != m.up.signs() {
             return Err(format!("layer {i}: gate/up rotations differ"));
@@ -439,6 +443,7 @@ impl Layer0 {
             gate: absent(I, D),
             up: absent(I, D),
             down: absent(D, I),
+            gdn_v_grouped: false,
         })
     }
 }
@@ -604,11 +609,41 @@ pub fn conv_silu(m: &Layer0, qkv: &[f32], t: usize) -> Vec<f32> {
     out
 }
 
-/// Gated delta rule, recurrent form from `S_0 = 0`; value head `h` reads key head `h / 3`.
+/// Reorder a gated GDN readout from tiled value-head order (`r * nk + kh`) to grouped order
+/// (`kh * ratio + r`) when `gdn_v_grouped && nv > nk` (matching `prism.hadamard.gdn_v_grouped`);
+/// returns `gated` unchanged when `!gdn_v_grouped` or `nv == nk` (2B).
+pub fn reorder_gdn_v_for_ssm_out(
+    gated: &[f32],
+    t: usize,
+    nk: usize,
+    nv: usize,
+    hd: usize,
+    gdn_v_grouped: bool,
+) -> Vec<f32> {
+    let ratio = nv / nk.max(1);
+    if !gdn_v_grouped || ratio <= 1 {
+        return gated.to_vec();
+    }
+    let val_dim = nv * hd;
+    assert_eq!(gated.len(), t * val_dim);
+    let mut grouped = vec![0f32; gated.len()];
+    for (src_row, dst_row) in gated.chunks_exact(val_dim).zip(grouped.chunks_exact_mut(val_dim)) {
+        for kh in 0..nk {
+            for r in 0..ratio {
+                let src = (r * nk + kh) * hd;
+                let dst = (kh * ratio + r) * hd;
+                dst_row[dst..dst + hd].copy_from_slice(&src_row[src..src + hd]);
+            }
+        }
+    }
+    grouped
+}
+
+/// Gated delta rule, recurrent form from `S_0 = 0`; tiled value head `h` reads key head `h % NK`.
 pub fn gated_delta(q: &[f32], k: &[f32], v: &[f32], beta: &[f32], g: &[f32], t: usize) -> Vec<f32> {
     let mut core = vec![0f32; t * VAL_DIM];
     for h in 0..NV {
-        let kh = h / (NV / NK);
+        let kh = h % NK;
         let mut st = vec![0f64; HD * HD]; // st[i * HD + j], i over key dim, j over value dim
         for r in 0..t {
             let qt = &q[r * KEY_DIM + kh * HD..r * KEY_DIM + (kh + 1) * HD];
@@ -676,7 +711,8 @@ pub fn reference_forward(m: &Layer0, x0: &[f32], t: usize) -> RefOut {
             *c = (*c as f64 * inv * w as f64 * silu(zg as f64)) as f32;
         }
     }
-    let attn = m.out.apply_rotated(&gated, t);
+    let gated_out = reorder_gdn_v_for_ssm_out(&gated, t, NK, NV, HD, m.gdn_v_grouped);
+    let attn = m.out.apply_rotated(&gated_out, t);
     let h1: Vec<f32> = x0.iter().zip(&attn).map(|(&a, &b)| a + b).collect();
     let xn2 = rmsnorm(&h1, &m.ln_post, D);
     let gate = m.gate.apply_rotated(&xn2, t);
@@ -751,7 +787,8 @@ pub fn reference_forward_tree(m: &Layer0, x0: &[f32], parents: &[u32]) -> RefOut
             *c = (*c as f64 * inv * w as f64 * silu(zg as f64)) as f32;
         }
     }
-    let attn = m.out.apply_rotated(&gated, t);
+    let gated_out = reorder_gdn_v_for_ssm_out(&gated, t, NK, NV, HD, m.gdn_v_grouped);
+    let attn = m.out.apply_rotated(&gated_out, t);
     let h1: Vec<f32> = x0.iter().zip(&attn).map(|(&a, &b)| a + b).collect();
     let xn2 = rmsnorm(&h1, &m.ln_post, D);
     let gate = m.gate.apply_rotated(&xn2, t);

@@ -26,7 +26,7 @@ use crate::bonsai_ternary_pouw::{settle_q5_lift, IntWeight};
 pub use crate::chain::derive_job_miner_sigma;
 use crate::chain::{
     checkpoint_block_work, lpn_block_hash, miner_pk_digest, ptq1_block_hash, target_work,
-    validate_miner_pk, verify_dpwt_checkpoint_block, verify_lpn_block, verify_miner_signature,
+    validate_miner_pk, validate_mldsa44_pk, verify_dpwt_checkpoint_block, verify_lpn_block, verify_miner_signature,
     verify_ptq1_block, BlockTemplate, BondedWorkerSet, ChainState, DpwtCheckpointBlock,
     DpwtReject, LpnBlock, Ptq1Block, VerifiedDpwtCheckpoint, WeightRegistry,
 };
@@ -327,11 +327,11 @@ pub struct BountyPool {
 }
 
 impl BountyPool {
-    /// Construct a `BountyPool` whose genesis bonded workers (`genesis_miner_pks`) are registered at
-    /// `active_since_era = 0` (`0 + 1 <= 1 = genesis_era`).
+    /// Construct a `BountyPool` whose genesis bonded workers (`genesis_workers`: Ed448 key and
+    /// `ML-DSA-44` key) are registered at `active_since_era = 0` (`0 + 1 <= 1 = genesis_era`).
     pub fn new(
         chain_id: Digest,
-        genesis_miner_pks: Vec<[u8; PUBLIC_KEY_LEN]>,
+        genesis_workers: Vec<([u8; PUBLIC_KEY_LEN], Vec<u8>)>,
         chain: ChainState,
         block_subsidy: u64,
         min_miner_bond: u64,
@@ -339,9 +339,11 @@ impl BountyPool {
     ) -> Self {
         assert!(slash_amount <= min_miner_bond, "slash_amount must not exceed min_miner_bond");
         let mut workers = BondedWorkerSet::new(DEFAULT_ERA_LENGTH_BLOCKS, min_miner_bond);
-        let mut epoch_miners = Vec::with_capacity(genesis_miner_pks.len());
-        for pk in genesis_miner_pks {
-            let id = workers.register_genesis_worker(pk, 0).expect("valid genesis Ed448 verifying key");
+        let mut epoch_miners = Vec::with_capacity(genesis_workers.len());
+        for (pk, mldsa44_pk) in genesis_workers {
+            let id = workers
+                .register_genesis_worker(pk, &mldsa44_pk, 0)
+                .expect("valid genesis Ed448 and ML-DSA-44 verifying keys");
             epoch_miners.push(id);
         }
         epoch_miners.sort_unstable();
@@ -451,10 +453,17 @@ impl BountyPool {
         self.initial_supply += amount;
     }
 
-    /// Register a genesis Ed448 worker (`active_since_era = 0`) before bonding.
-    pub fn register_genesis_worker(&mut self, miner_pk: [u8; PUBLIC_KEY_LEN]) -> Result<Digest, PoolError> {
+    /// Register a genesis worker (Ed448 + `ML-DSA-44` keys, `active_since_era = 0`) before bonding.
+    pub fn register_genesis_worker(
+        &mut self,
+        miner_pk: [u8; PUBLIC_KEY_LEN],
+        mldsa44_pk: &[u8],
+    ) -> Result<Digest, PoolError> {
         let _ = validate_miner_pk(&miner_pk).map_err(|_| PoolError::InvalidPublicKey)?;
-        let id = self.workers.register_genesis_worker(miner_pk, 0).map_err(|_| PoolError::InvalidPublicKey)?;
+        let id = self
+            .workers
+            .register_genesis_worker(miner_pk, mldsa44_pk, 0)
+            .map_err(|_| PoolError::InvalidPublicKey)?;
         if !self.epoch_miners.contains(&id) {
             self.epoch_miners.push(id);
             self.epoch_miners.sort_unstable();
@@ -465,10 +474,20 @@ impl BountyPool {
     /// Lock `amount` from `miner_pk`'s spendable balance into their slashable bond.
     /// If `miner_pk` was not previously registered (e.g. not a genesis worker), registers them at
     /// `active_since_era = self.current_era()`, requiring `active_since_era + 1 <= current_era`
-    /// before they may submit 1-pass (`eta == 0`) tickets!
-    pub fn deposit_bond(&mut self, miner_pk: [u8; PUBLIC_KEY_LEN], amount: u64) -> Result<Digest, PoolError> {
+    /// before they may submit 1-pass (`eta == 0`) tickets! `mldsa44_pk` is the worker's
+    /// `ML-DSA-44` key: pinned at first registration, and required to match on every top-up.
+    pub fn deposit_bond(
+        &mut self,
+        miner_pk: [u8; PUBLIC_KEY_LEN],
+        mldsa44_pk: &[u8],
+        amount: u64,
+    ) -> Result<Digest, PoolError> {
         let _ = validate_miner_pk(&miner_pk).map_err(|_| PoolError::InvalidPublicKey)?;
+        let mldsa44_pk_hash = validate_mldsa44_pk(mldsa44_pk).map_err(|_| PoolError::InvalidPublicKey)?;
         let miner = miner_pk_digest(&miner_pk);
+        if self.workers.entry(&miner).is_some_and(|e| e.mldsa44_pk_hash != mldsa44_pk_hash) {
+            return Err(PoolError::InvalidPublicKey);
+        }
         let bal = self.balances.get(&miner).copied().unwrap_or(0);
         if bal < amount {
             return Err(PoolError::InsufficientBalance { account: miner, need: amount, have: bal });
@@ -484,7 +503,7 @@ impl BountyPool {
             self.workers.set_bond(&miner, new_bond);
         } else {
             self.workers
-                .register_worker(miner_pk, new_bond, cur_era)
+                .register_worker(miner_pk, mldsa44_pk, new_bond, cur_era)
                 .map_err(|_| PoolError::InvalidPublicKey)?;
         }
         Ok(miner)
@@ -1216,7 +1235,7 @@ mod tests {
     use super::*;
     use crate::bonsai_ternary_pouw::IntWeight;
     use crate::chain::{
-        dpwt_checkpoint_signing_digest, mine_block_lpn_cpu, mine_block_lpn_cpu_one_pass,
+        mine_block_lpn_cpu, mine_block_lpn_cpu_one_pass, sign_dpwt_checkpoint,
         AsertParams, DpwtProofPayload, DpwtTicketKind,
     };
     use crate::lpn_mask::{
@@ -1247,6 +1266,18 @@ mod tests {
 
     fn sign_for(seed: u8, message: Digest) -> [u8; SIGNATURE_LEN] {
         test_key(seed).sign(&message).to_bytes()
+    }
+
+    fn test_pq_key(seed: u8) -> (Vec<u8>, qsag_cred::MlDsaSigningKey) {
+        qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[seed; 32])
+    }
+
+    fn pq_pk(seed: u8) -> Vec<u8> {
+        test_pq_key(seed).0
+    }
+
+    fn worker(seed: u8) -> ([u8; PUBLIC_KEY_LEN], Vec<u8>) {
+        (miner_pk(seed), pq_pk(seed))
     }
 
     fn test_weight(k: usize, n: usize, seed: u64) -> (Arc<IntWeight>, Ptq1Weight, Ptq1WeightTree) {
@@ -1328,9 +1359,9 @@ mod tests {
         let chain = ChainState::new(u64::MAX, 0, AsertParams::new(100, 1000, 1, u64::MAX));
         let pk = miner_pk(2);
         let id = miner_id(2);
-        let mut pool = BountyPool::new(TEST_CHAIN, vec![pk], chain, 20, 10, 1);
+        let mut pool = BountyPool::new(TEST_CHAIN, vec![worker(2)], chain, 20, 10, 1);
         pool.credit(id, 40);
-        pool.deposit_bond(pk, 40).unwrap();
+        pool.deposit_bond(pk, &pq_pk(2), 40).unwrap();
         let mode = DigestMode::TurboShake256;
         pool.configure_idle_audit(fx.wtree.record.clone(), fx.dims, mode, job.root());
         let template = pool.template_for_idle_audit(id).unwrap();
@@ -1361,11 +1392,11 @@ mod tests {
         let chain = ChainState::new(u64::MAX, 0, AsertParams::new(100, 1000, 1, u64::MAX));
         let pk = miner_pk(2);
         let id = miner_id(2);
-        let mut pool = BountyPool::new(TEST_CHAIN, vec![pk], chain, 20, 10, 1).with_primary_window(0);
+        let mut pool = BountyPool::new(TEST_CHAIN, vec![worker(2)], chain, 20, 10, 1).with_primary_window(0);
         let client = [1; 32];
         pool.credit(client, 100);
         pool.credit(id, 100);
-        pool.deposit_bond(pk, 50).unwrap();
+        pool.deposit_bond(pk, &pq_pk(2), 50).unwrap();
         let kind = BountyKind::Mlwe5Ptq1 { weight: tree.record.clone(), dims, primes, t_tok: 1, dm: DigestMode::TurboShake256 };
         let jid = pool.post_job(client, kind, 60, 10, job.root()).unwrap();
         let template = pool.template_for_job(jid, id).unwrap();
@@ -1394,14 +1425,14 @@ mod tests {
         let id_hon = miner_id(0xA1);
         let pk_bad = miner_pk(0xBA);
         let id_bad = miner_id(0xBA);
-        let mut pool = BountyPool::new(TEST_CHAIN, vec![pk_hon, pk_bad], chain, 50, 100, 40).with_primary_window(0);
+        let mut pool = BountyPool::new(TEST_CHAIN, vec![worker(0xA1), worker(0xBA)], chain, 50, 100, 40).with_primary_window(0);
 
         let client = [0xC1; 32];
         pool.credit(client, 1_000);
         pool.credit(id_hon, 200);
         pool.credit(id_bad, 200);
-        pool.deposit_bond(pk_hon, 150).unwrap();
-        pool.deposit_bond(pk_bad, 150).unwrap();
+        pool.deposit_bond(pk_hon, &pq_pk(0xA1), 150).unwrap();
+        pool.deposit_bond(pk_bad, &pq_pk(0xBA), 150).unwrap();
         assert!(pool.conservation_holds());
 
         let (x, msgs, corrs, p_dig, lpn_job) = fx.make_job(&seeds, 0);
@@ -1492,7 +1523,7 @@ mod tests {
         let pk_eph = miner_pk(0xE1);
         let id_eph = miner_id(0xE1);
 
-        let mut pool = BountyPool::new(TEST_CHAIN, vec![pk_gen], chain, 50, 100, 40)
+        let mut pool = BountyPool::new(TEST_CHAIN, vec![worker(0x11)], chain, 50, 100, 40)
             .with_era_length(2)
             .with_primary_window(0)
             .with_weight_registry(&registry, &[fx.wtree.record.clone()]);
@@ -1501,9 +1532,9 @@ mod tests {
         pool.credit(client, 1_000);
         pool.credit(id_gen, 500);
         pool.credit(id_eph, 500);
-        pool.deposit_bond(pk_gen, 150).unwrap();
+        pool.deposit_bond(pk_gen, &pq_pk(0x11), 150).unwrap();
         // Attacker mints and bonds ephemeral pk_eph IN current era (era 1): active_since_era = 1!
-        pool.deposit_bond(pk_eph, 150).unwrap();
+        pool.deposit_bond(pk_eph, &pq_pk(0xE1), 150).unwrap();
 
         let (_, msgs, _, p_dig, lpn_job) = fx.make_job(&seeds, 5);
         let jid = pool.post_job(client, fx.kind(), 125, 10, p_dig).unwrap();
@@ -1530,8 +1561,8 @@ mod tests {
         .unwrap();
         let kind = DpwtTicketKind::UsefulBounty { job_id: jid, payload_digest: p_dig, miner_pk: pk_gen };
         let payload = DpwtProofPayload::LpnM31 { block: gen_mined.block, dims: fx.dims, dm: DigestMode::TurboShake256 };
-        let sig = sign_for(0x11, dpwt_checkpoint_signing_digest(&TEST_CHAIN, &kind, &payload, &fx.wtree.record));
-        let cp = DpwtCheckpointBlock { kind, payload, weight: fx.wtree.record.clone(), weight_proof: w_proof, signature: sig };
+        let (pq_gen_pk, pq_gen_sk) = test_pq_key(0x11);
+        let cp = sign_dpwt_checkpoint(&TEST_CHAIN, kind, payload, fx.wtree.record.clone(), w_proof, &test_key(0x11), &pq_gen_sk, &pq_gen_pk).unwrap();
         let verified = pool.accept_public_checkpoint(&registry.root(), 2_000, &cp).unwrap();
         assert_eq!(pool.chain.tip_height, Some(0));
         assert_eq!(pool.chain.cum_work, verified.work_delta);
@@ -1546,7 +1577,7 @@ mod tests {
         let pk = miner_pk(0xA2);
         let id = miner_id(0xA2);
         let base_chain = ChainState::new(u64::MAX / 2, 0, asert);
-        let mut pool = BountyPool::new(TEST_CHAIN, vec![pk], base_chain, 100, 100, 40)
+        let mut pool = BountyPool::new(TEST_CHAIN, vec![worker(0xA2)], base_chain, 100, 100, 40)
             .with_fee_config(60, 1, 10_000, 4)
             .with_idle_weight(1, 2);
 
@@ -1562,7 +1593,7 @@ mod tests {
         let client = [0xC2; 32];
         pool.credit(client, 1_000);
         pool.credit(id, 500);
-        pool.deposit_bond(pk, 200).unwrap();
+        pool.deposit_bond(pk, &pq_pk(0xA2), 200).unwrap();
         let bal_before_real = pool.balance(&id);
 
         let (_, msgs, _, p_dig, lpn_job) = fx.make_job(&seeds, 1);
@@ -1613,7 +1644,8 @@ mod tests {
         let pks: Vec<[u8; PUBLIC_KEY_LEN]> = seeds_m.iter().map(|&s| miner_pk(s)).collect();
         let mut ids: Vec<Digest> = seeds_m.iter().map(|&s| miner_id(s)).collect();
         ids.sort();
-        let mut pool = BountyPool::new(TEST_CHAIN, pks.clone(), chain, 50, 100, 40)
+        let genesis: Vec<([u8; PUBLIC_KEY_LEN], Vec<u8>)> = seeds_m.iter().map(|&s| worker(s)).collect();
+        let mut pool = BountyPool::new(TEST_CHAIN, genesis.clone(), chain, 50, 100, 40)
             .with_primary_window(3)
             .with_fee_config(10, 1, 10_000, 4);
 
@@ -1621,7 +1653,7 @@ mod tests {
         pool.credit(client, 100_000);
         for (&s, &pk) in seeds_m.iter().zip(&pks) {
             pool.credit(miner_id(s), 500);
-            pool.deposit_bond(pk, 150).unwrap();
+            pool.deposit_bond(pk, &pq_pk(s), 150).unwrap();
         }
         assert_eq!(pool.active_bonded_miners(), ids);
 
@@ -1635,13 +1667,13 @@ mod tests {
         assert_eq!(selected.len(), 4);
 
         // Failover check on isolated pool
-        let mut pool2 = BountyPool::new(TEST_CHAIN, pks.clone(), ChainState::new(u64::MAX / 2, 0, asert), 50, 100, 40)
+        let mut pool2 = BountyPool::new(TEST_CHAIN, genesis, ChainState::new(u64::MAX / 2, 0, asert), 50, 100, 40)
             .with_primary_window(2)
             .with_fee_config(10, 1, 10_000, 4);
         pool2.credit(client, 10_000);
         for (&s, &pk) in seeds_m.iter().zip(&pks) {
             pool2.credit(miner_id(s), 500);
-            pool2.deposit_bond(pk, 150).unwrap();
+            pool2.deposit_bond(pk, &pq_pk(s), 150).unwrap();
         }
         let (_, msgs, _, p_dig, lpn_job) = fx.make_job(&seeds, 3);
         let jid = pool2.post_job_with_fee(client, fx.kind(), 10, 200, 20, p_dig).unwrap();

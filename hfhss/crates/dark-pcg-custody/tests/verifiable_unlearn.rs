@@ -319,7 +319,7 @@ fn rejects_erasure_receipt_zeros_and_every_byte_flip() {
         (2, 3, ErasureReject::StateMacCheck),
     ] {
         let mut bad = rc.clone();
-        bad.pi[i][k] = bad.pi[i][k].add(Ext5::ONE);
+        bad.pi[i][k] += Ext5::ONE;
         for c in 0..3 {
             bad.transcript_tags[c] = erasure_transcript_tag(c, bad.realm, bad.target, &bad.prev_commits, &bad.commits, &bad.pi);
         }
@@ -405,22 +405,22 @@ fn rejects_offline_forged_zero_sum_erasure_receipt() {
     // for k in {0, 1, 3}, non-zero pi[*][2], arbitrary distinct commits, and recomputes all tags.
     let fake_commits = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
     let p0 = [
-        Ext5([11, 22, 33, 44, 55]),
-        Ext5([7, 8, 9, 10, 11]),
-        Ext5([1, 2, 3, 4, 5]),
-        Ext5([99, 98, 97, 96, 95]),
+        Ext5::from_u64s([11, 22, 33, 44, 55]),
+        Ext5::from_u64s([7, 8, 9, 10, 11]),
+        Ext5::from_u64s([1, 2, 3, 4, 5]),
+        Ext5::from_u64s([99, 98, 97, 96, 95]),
     ];
     let p1 = [
-        Ext5([101, 202, 303, 404, 505]),
-        Ext5([17, 18, 19, 20, 21]),
-        Ext5([6, 7, 8, 9, 10]),
-        Ext5([19, 29, 39, 49, 59]),
+        Ext5::from_u64s([101, 202, 303, 404, 505]),
+        Ext5::from_u64s([17, 18, 19, 20, 21]),
+        Ext5::from_u64s([6, 7, 8, 9, 10]),
+        Ext5::from_u64s([19, 29, 39, 49, 59]),
     ];
     let p2 = [
-        Ext5::ZERO.sub(p0[0].add(p1[0])),
-        Ext5::ZERO.sub(p0[1].add(p1[1])),
+        -(p0[0] + p1[0]),
+        -(p0[1] + p1[1]),
         Ext5::ONE,
-        Ext5::ZERO.sub(p0[3].add(p1[3])),
+        -(p0[3] + p1[3]),
     ];
     let fake_pi = [p0, p1, p2];
     let fake_tags: [[u8; 32]; 3] =
@@ -474,7 +474,7 @@ fn faulty_revocation(f: Fault) {
     let rv = o.revoke_episode(30, 3, &SCOPE).unwrap();
     // Both the aggregate/table relation and the independent live-state MAC check fail.
     assert_eq!(rv.receipt.verify(&SCOPE, &custodians, &prev_commits), Err(ErasureReject::ValueRelation), "{f:?}");
-    assert_ne!(rv.receipt.pi[0][3].add(rv.receipt.pi[1][3]).add(rv.receipt.pi[2][3]), Ext5::ZERO);
+    assert_ne!(rv.receipt.pi[0][3] + rv.receipt.pi[1][3] + rv.receipt.pi[2][3], Ext5::ZERO);
     assert_eq!(rv.receipt.signatures[0], [0u8; SIGNATURE_LEN]);
     assert_eq!(rv.receipt.signatures[2], [0u8; SIGNATURE_LEN]);
     assert_eq!(rv.custodian_ok, [false; 3]);
@@ -789,7 +789,7 @@ fn two_corrupt_lazy_or_stale_custodians_still_caught_by_independent_alpha() {
         // Even with two colluding faulty custodians, the lone honest custodian's independent alpha_h
         // causes the live-state SPDZ MAC check (pi[*][3]) to reject deterministically.
         assert_ne!(
-            rv.receipt.pi[0][3].add(rv.receipt.pi[1][3]).add(rv.receipt.pi[2][3]),
+            rv.receipt.pi[0][3] + rv.receipt.pi[1][3] + rv.receipt.pi[2][3],
             Ext5::ZERO,
             "2-corrupt {faults:?} must fail live-state SPDZ MAC check"
         );
@@ -1203,7 +1203,7 @@ fn n_custodian_5_and_7_reject_lazy_and_stale_custodians_up_to_n_minus_1_corrupt(
 
         let rv = o.revoke_episode(realm, 2, &SCOPE).unwrap();
         assert_eq!(rv.receipt.verify(&SCOPE, &custodians, &prev_commits), Err(ErasureReject::ValueRelation));
-        let mac_sum = rv.receipt.pi.iter().fold(Ext5::ZERO, |acc, row| acc.add(row[3]));
+        let mac_sum = rv.receipt.pi.iter().fold(Ext5::ZERO, |acc, row| acc + row[3]);
         assert_ne!(mac_sum, Ext5::ZERO, "N={n}: honest alpha must fail live-state MAC check");
         assert_eq!(rv.receipt.signatures[honest_id], [0u8; SIGNATURE_LEN]);
         assert_eq!(rv.custodian_ok, vec![false; n]);

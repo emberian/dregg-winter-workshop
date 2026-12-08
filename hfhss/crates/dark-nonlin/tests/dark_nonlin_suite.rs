@@ -338,17 +338,17 @@ fn fixed_chi_mac_check(ctx: &SpdzLayerContext, chi: &[B61Ext5]) -> bool {
     let mut opened = B61Ext5::ZERO;
     let mut macs = [B61Ext5::ZERO; 3];
     for (z, &c) in zs.iter().zip(chi) {
-        opened = opened.add(c.scale_base(fp61_add(fp61_add(z.val[0], z.val[1]), z.val[2])));
-        for (acc, &m) in macs.iter_mut().zip(&z.mac) { *acc = acc.add(c.mul(m)); }
+        opened += c.mul_base_u64(fp61_add(fp61_add(z.val[0], z.val[1]), z.val[2]));
+        for (acc, &m) in macs.iter_mut().zip(&z.mac) { *acc += c * m; }
     }
     let alpha = ctx.alpha_shares();
-    let residual = (0..3).fold(B61Ext5::ZERO, |r, p| r.add(macs[p].sub(alpha[p].mul(opened))));
+    let residual = (0..3).fold(B61Ext5::ZERO, |r, p| r + (macs[p] - alpha[p] * opened));
     opened == B61Ext5::ZERO && residual == B61Ext5::ZERO
 }
 
 /// Nonzero `delta in Fp61^6` with `sum_i delta_i chi_i = 0` (6 vectors in `Fp61^5` are dependent).
 fn kernel_6_in_ext5(chi: &[B61Ext5; 6]) -> [u64; 6] {
-    let mut m: Vec<[u64; 6]> = (0..5).map(|t| std::array::from_fn(|i| chi[i].0[t])).collect();
+    let mut m: Vec<[u64; 6]> = (0..5).map(|t| std::array::from_fn(|i| chi[i].0[t].value())).collect();
     let mut pivots = Vec::new();
     let mut row = 0;
     for col in 0..6 {
@@ -389,7 +389,7 @@ fn n4_six_gate_forgery_passes_fixed_chi_and_fails_fiat_shamir() {
     let targets = [0usize, 4, 7, 11, 15, 20];
     let delta = kernel_6_in_ext5(&std::array::from_fn(|k| chi_pre[targets[k]]));
     assert!(delta.iter().all(|&d| d != 0));
-    let combo = targets.iter().zip(&delta).fold(B61Ext5::ZERO, |s, (&i, &d)| s.add(chi_pre[i].scale_base(d)));
+    let combo = targets.iter().zip(&delta).fold(B61Ext5::ZERO, |s, (&i, &d)| s + chi_pre[i].mul_base_u64(d));
     assert_eq!(combo, B61Ext5::ZERO);
 
     for (&i, &d) in targets.iter().zip(&delta) {
@@ -409,7 +409,8 @@ fn n4_challenge_binds_mac_shares_and_domain_label() {
     eval_spline_layer_3pc(&tab, &xs, &mut ctx, &FaultInjection::default()).unwrap();
     let chi = ctx.batch_challenge(b"a");
     assert_ne!(chi, ctx.batch_challenge(b"b"));
-    ctx.zero_checks_mut()[2].mac[1].0[3] ^= 1;
+    let slot = &mut ctx.zero_checks_mut()[2].mac[1].0[3];
+    *slot = dark_nonlin::field61::Fp::new(slot.value() ^ 1);
     assert_ne!(chi, ctx.batch_challenge(b"a"));
     assert!(ctx.verify_layer_batch(b"a").is_err());
 }

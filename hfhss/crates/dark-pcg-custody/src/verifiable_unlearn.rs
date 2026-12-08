@@ -65,8 +65,8 @@ pub const NBITS: usize = 2 * BITS * DK;
 pub use hfhss_wire::ed448_strict::{Ed448SigningKey, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SIGNATURE_LEN};
 pub use hfhss_wire::erasure::{
     erasure_attestation_digest, erasure_receipt_bytes, erasure_receipt_core_bytes, erasure_sign,
-    erasure_verify, ErasureReject, ErasureScope, ERASURE_ATTEST_DOMAIN, ERASURE_SIGN_CONTEXT,
-    MAX_CUSTODIANS, MIN_CUSTODIANS,
+    erasure_transcript_tag, erasure_verify, ErasureReject, ErasureScope, ERASURE_ATTEST_DOMAIN,
+    ERASURE_SIGN_CONTEXT, MAX_CUSTODIANS, MIN_CUSTODIANS,
 };
 use hfhss_wire::ed448_strict::verify_ed448_strict;
 
@@ -125,11 +125,11 @@ use crate::field::decode_fps as fp_from;
 
 /// `<a, b>` in `F_p61` (16 products per `u128` reduction).
 fn canonical_ext(bytes: &[u8]) -> io::Result<Ext5> {
-    Ok(Ext5::from_bytes(bytes)?)
+    Ok(field::decode_ext5(bytes)?)
 }
 
 fn sum_canonical_ext(parts: &[Vec<u8>]) -> io::Result<Ext5> {
-    parts.iter().try_fold(Ext5::ZERO, |sum, part| Ok(sum.add(canonical_ext(part)?)))
+    parts.iter().try_fold(Ext5::ZERO, |sum, part| Ok(sum + canonical_ext(part)?))
 }
 
 fn distinct_heads<const K: usize>(heads: &[[u8; K]]) -> bool {
@@ -182,7 +182,7 @@ pub fn dot(a: &[u64], b: &[u64]) -> u64 {
 }
 
 fn ext_lincomb(c: &[u64], m: &[Ext5]) -> Ext5 {
-    c.iter().zip(m).fold(Ext5::ZERO, |acc, (ci, mi)| acc.add(mi.scale(*ci)))
+    c.iter().zip(m).fold(Ext5::ZERO, |acc, (ci, mi)| acc + mi.mul_base_u64(*ci))
 }
 
 fn sum_shares(parts: &[Vec<u64>], expected_parties: usize, len: usize) -> io::Result<Vec<u64>> {
@@ -202,7 +202,7 @@ pub struct AVec {
 impl Zeroize for AVec {
     fn zeroize(&mut self) {
         self.v.zeroize();
-        for tag in &mut self.m { tag.0.zeroize(); }
+        for tag in &mut self.m { tag.zeroize_in_place(); }
         self.m.clear();
     }
 }
@@ -228,14 +228,14 @@ impl AVec {
     fn add_assign(&mut self, o: &AVec) {
         for k in 0..self.v.len() {
             self.v[k] = field::add(self.v[k], o.v[k]);
-            self.m[k] = self.m[k].add(o.m[k]);
+            self.m[k] += o.m[k];
         }
     }
 
     fn sub_assign(&mut self, o: &AVec) {
         for k in 0..self.v.len() {
             self.v[k] = field::sub(self.v[k], o.v[k]);
-            self.m[k] = self.m[k].sub(o.m[k]);
+            self.m[k] -= o.m[k];
         }
     }
 
@@ -263,14 +263,14 @@ fn decode_planes(id: usize, alpha: Ext5, beta: &AVec) -> (AVec, AVec) {
             for k in 0..DK {
                 let i = base + j * DK + k;
                 out.v[k] = field::add(out.v[k], field::mul(w, beta.v[i]));
-                out.m[k] = out.m[k].add(beta.m[i].scale(w));
+                out.m[k] += beta.m[i].mul_base_u64(w);
             }
         }
         for k in 0..DK {
             if id == 0 {
                 out.v[k] = field::add(out.v[k], neg_off);
             }
-            out.m[k] = out.m[k].add(alpha.scale(neg_off));
+            out.m[k] += alpha.mul_base_u64(neg_off);
         }
         out
     };
@@ -331,7 +331,7 @@ struct Realm {
 impl Zeroize for Realm {
     fn zeroize(&mut self) {
         self.head_salt.zeroize();
-        self.alpha.0.zeroize();
+        self.alpha.zeroize_in_place();
         self.ole.zeroize();
         self.agg_u.zeroize();
         self.agg_v.zeroize();
@@ -738,7 +738,7 @@ fn map(entries: Vec<(&str, Cbor)>) -> Cbor {
 }
 
 fn ext_cbor(e: Ext5) -> Cbor {
-    Cbor::Array(e.0.iter().map(|c| Cbor::Uint(*c)).collect())
+    Cbor::Array(e.0.iter().map(|c| Cbor::Uint(c.value())).collect())
 }
 
 fn get<'a>(m: &'a Cbor, key: &str) -> Option<&'a Cbor> {
@@ -776,7 +776,7 @@ fn get_ext(m: &Cbor, key: &str) -> Option<Ext5> {
                     _ => return None,
                 }
             }
-            Some(Ext5(e))
+            Ext5::from_raw_u64s(e)
         }
         _ => None,
     }
@@ -794,7 +794,7 @@ pub const ERASURE_SCHEMA: &str = "hfhss/plastic-memory/erasure/v4";
 
 impl EpisodeUpdateReceipt {
     fn totals(&self) -> (Ext5, u64, u64, u64, u64) {
-        let sigma = self.parts.iter().fold(Ext5::ZERO, |acc, p| acc.add(p.sigma));
+        let sigma = self.parts.iter().fold(Ext5::ZERO, |acc, p| acc + p.sigma);
         let s = |f: fn(&UpdatePart) -> u64| self.parts.iter().fold(0u64, |acc, p| field::add(acc, f(p)));
         (sigma, s(|x| x.zero), s(|x| x.freivalds), s(|x| x.n_x), s(|x| x.n_u))
     }
@@ -804,7 +804,7 @@ impl EpisodeUpdateReceipt {
             return Err(IngestReject::Inconsistent);
         }
         if self.parts.iter().any(|p| [p.zero, p.n_x, p.n_u, p.freivalds].iter().any(|&v| v >= P61) ||
-            p.sigma.0.iter().any(|&v| v >= P61)) { return Err(IngestReject::Inconsistent); }
+            p.sigma.0.iter().any(|c| c.value() >= P61)) { return Err(IngestReject::Inconsistent); }
         let (sigma, zero, fr, n_x, n_u) = self.totals();
         let verdict = ingest_verdict(sigma, zero, fr, n_x);
         if self.parts.iter().any(|p| p.reject != verdict) {
@@ -899,7 +899,7 @@ impl EpisodeUpdateReceipt {
 fn fingerprint(chi: &mut TurboShake256, v: &[u64]) -> Ext5 {
     let mut acc = Ext5::ZERO;
     for &x in v {
-        acc = acc.add(Ext5::sample(chi).scale(x));
+        acc += field::sample_ext5(chi).mul_base_u64(x);
     }
     acc
 }
@@ -907,21 +907,9 @@ fn fingerprint(chi: &mut TurboShake256, v: &[u64]) -> Ext5 {
 fn fingerprint_ext(chi: &mut TurboShake256, v: &[Ext5]) -> Ext5 {
     let mut acc = Ext5::ZERO;
     for x in v {
-        acc = acc.add(Ext5::sample(chi).mul(*x));
+        acc += field::sample_ext5(chi) * *x;
     }
     acc
-}
-
-/// Transcript binding tag for custodian `id` over EVERY field of an `N`-custodian [`ErasureReceipt`]
-/// (delegated to `hfhss-wire`).
-pub fn erasure_transcript_tag(id: usize, realm: u64, target: u64, prev_commits: &[[u8; 32]], commits: &[[u8; 32]], pi: &[[Ext5; 4]]) -> [u8; 32] {
-    let wire_pi: Vec<[hfhss_wire::fp61::Ext5; 4]> = pi
-        .iter()
-        .map(|row| {
-            row.map(|x| hfhss_wire::fp61::ext5_from_raw_u64s(x.0).unwrap_or(hfhss_wire::fp61::Ext5::ZERO))
-        })
-        .collect();
-    hfhss_wire::erasure::erasure_transcript_tag(id, realm, target, prev_commits, commits, &wire_pi)
 }
 
 /// Algebraic core bytes `realm || target || N || N x (commit || pi || tag)` (`17 + 224 N`).
@@ -968,28 +956,17 @@ pub struct ErasureReceipt {
 }
 
 impl ErasureReceipt {
-    fn to_wire(&self) -> Result<hfhss_wire::erasure::ErasureReceipt, ErasureReject> {
-        let pi = self
-            .pi
-            .iter()
-            .map(|row| {
-                let mut out = [hfhss_wire::fp61::Ext5::ZERO; 4];
-                for (o, x) in out.iter_mut().zip(row) {
-                    *o = x.to_wire().ok_or(ErasureReject::TranscriptBinding)?;
-                }
-                Ok(out)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(hfhss_wire::erasure::ErasureReceipt {
+    fn to_wire(&self) -> hfhss_wire::erasure::ErasureReceipt {
+        hfhss_wire::erasure::ErasureReceipt {
             realm: self.realm,
             target: self.target,
             prev_commits: self.prev_commits.clone(),
             commits: self.commits.clone(),
-            pi,
+            pi: self.pi.clone(),
             transcript_tags: self.transcript_tags.clone(),
             custodian_pks: self.custodian_pks.clone(),
             signatures: self.signatures.clone(),
-        })
+        }
     }
 
     fn from_wire(w: hfhss_wire::erasure::ErasureReceipt) -> Self {
@@ -998,7 +975,7 @@ impl ErasureReceipt {
             target: w.target,
             prev_commits: w.prev_commits,
             commits: w.commits,
-            pi: w.pi.iter().map(|row| row.map(Ext5::from_wire)).collect(),
+            pi: w.pi,
             transcript_tags: w.transcript_tags,
             custodian_pks: w.custodian_pks,
             signatures: w.signatures,
@@ -1011,11 +988,11 @@ impl ErasureReceipt {
     }
 
     fn sum(&self, k: usize) -> Ext5 {
-        self.pi.iter().fold(Ext5::ZERO, |acc, row| acc.add(row[k]))
+        self.pi.iter().fold(Ext5::ZERO, |acc, row| acc + row[k])
     }
 
     pub fn verify_algebraic_core_only(&self) -> Result<(), ErasureReject> {
-        self.to_wire()?.verify_algebraic_core_only()
+        self.to_wire().verify_algebraic_core_only()
     }
 
     pub fn verify(
@@ -1024,7 +1001,7 @@ impl ErasureReceipt {
         expected_custodians: &[CustodianPk],
         expected_prev_commits: &[[u8; 32]],
     ) -> Result<(), ErasureReject> {
-        self.to_wire()?
+        self.to_wire()
             .verify(scope, expected_custodians, expected_prev_commits)
     }
 
@@ -1034,7 +1011,7 @@ impl ErasureReceipt {
         expected_custodians: &[CustodianPk],
         expected_prev_commits: &[[u8; 32]],
     ) -> Result<(), ErasureReject> {
-        self.to_wire()?
+        self.to_wire()
             .verify_settlement(scope, expected_custodians, expected_prev_commits)
     }
 
@@ -1147,8 +1124,8 @@ impl ErasureReceipt {
 }
 
 fn x_pow(j: usize) -> Ext5 {
-    let mut e = [0u64; 5];
-    e[j] = 1;
+    let mut e = [field::Fp::ZERO; 5];
+    e[j] = field::Fp::ONE;
     Ext5(e)
 }
 
@@ -1553,13 +1530,13 @@ impl PlasticCustodian {
 
         let w = AVec {
             v: (0..NBITS).map(|k| field::mul(chi[k], beta.v[k])).collect(),
-            m: (0..NBITS).map(|k| beta.m[k].scale(chi[k])).collect(),
+            m: (0..NBITS).map(|k| beta.m[k].mul_base_u64(chi[k])).collect(),
         };
         // Gradient factor linear check: rho . (u_claim - u_der) + gamma . (v_claim - v_der) == 0.
         let du = u_claim.sub(&u_der);
         let dv = v_claim.sub(&v_der);
         let grad_chk_v = field::add(dot(&rho, &du.v), dot(&gamma, &dv.v));
-        let grad_chk_m = ext_lincomb(&rho, &du.m).add(ext_lincomb(&gamma, &dv.m));
+        let grad_chk_m = ext_lincomb(&rho, &du.m) + ext_lincomb(&gamma, &dv.m);
 
         let ops: [(&AVec, &AVec); 6] = [
             (&beta, &bx),
@@ -1592,15 +1569,13 @@ impl PlasticCustodian {
         let mut chi_mac = challenge(&mtr);
         let mut sigma = Ext5::ZERO;
         for (o, val) in opens.iter().zip(&opened) {
-            sigma = sigma.add(mac_check_term(&mut chi_mac, alpha, val, &o.m));
+            sigma += mac_check_term(&mut chi_mac, alpha, val, &o.m);
         }
         let lin = dot(&chi, &beta.v);
         let eval_dot = |(z, mac): (u64, Ext5), xm: &AVec, ym: &AVec, eps: &[u64], del: &[u64]| {
             (
                 beaver_share(id, &xm.v, &ym.v, z, eps, del),
-                mac.add(ext_lincomb(del, &xm.m))
-                    .add(ext_lincomb(eps, &ym.m))
-                    .add(alpha.scale(dot(eps, del))),
+                mac + ext_lincomb(del, &xm.m) + ext_lincomb(eps, &ym.m) + alpha.mul_base_u64(dot(eps, del)),
             )
         };
         let (sq, sq_mac) = eval_dot(prod_b, &bx, &by, &opened[0], &opened[1]);
@@ -1610,7 +1585,7 @@ impl PlasticCustodian {
         let freivalds = grad_chk_v;
 
         let values = [zero, n_x, n_u, freivalds];
-        let tags = [ext_lincomb(&chi, &beta.m).sub(sq_mac), nx_mac, nu_mac, grad_chk_m];
+        let tags = [ext_lincomb(&chi, &beta.m) - sq_mac, nx_mac, nu_mac, grad_chk_m];
         let all = self.mesh.commit_reveal(&mut self.rng, b"pm/ingest-scalars", &fp_bytes(&values), false)?;
         let mut totals = [0u64; 4];
         for bytes in all {
@@ -1621,11 +1596,11 @@ impl PlasticCustodian {
         }
         let mut challenge = challenge(&mtr);
         for (value, mac) in totals.into_iter().zip(tags) {
-            sigma = sigma.add(Ext5::sample(&mut challenge).mul(mac.sub(alpha.scale(value))));
+            sigma += field::sample_ext5(&mut challenge) * (mac - alpha.mul_base_u64(value));
         }
         let all = self.mesh.commit_reveal(&mut self.rng, b"pm/ingest-verdict", &sigma.to_bytes(), false)?;
         let mut s_t = Ext5::ZERO;
-        for bytes in &all { s_t = s_t.add(canonical_ext(bytes)?); }
+        for bytes in &all { s_t += canonical_ext(bytes)?; }
         let mut reject = ingest_verdict(s_t, totals[0], totals[3], totals[1]);
         if reject.is_none() && totals[2] > DK as u64 * 255 * 255 { reject = Some(IngestReject::Inconsistent); }
         let prev_head = rm.chain_heads[id];
@@ -1705,7 +1680,7 @@ impl PlasticCustodian {
         let r_chal = field::sample_nonzero(&mut challenge(&tr));
         let d_len = x.v.len();
         let d_sh: Vec<u64> = (0..d_len).map(|k| field::sub(field::mul(r_chal, x.v[k]), x2.v[k])).collect();
-        let d_mac: Vec<Ext5> = (0..d_len).map(|k| x.m[k].scale(r_chal).sub(x2.m[k])).collect();
+        let d_mac: Vec<Ext5> = (0..d_len).map(|k| x.m[k].mul_base_u64(r_chal) - x2.m[k]).collect();
         let d_all_b = mesh.commit_reveal(rng, b"pm/dot-d", &fp_bytes(&d_sh), false)?;
         let mut d_open = vec![0u64; d_len];
         for db in &d_all_b {
@@ -1729,9 +1704,9 @@ impl PlasticCustodian {
             let dy_v = dot(&d_open, &ys[j].v);
             let dy_m = ext_lincomb(&d_open, &ys[j].m);
             let rv = field::sub(field::sub(field::mul(r_chal, z_val[j]), z_val[n + j]), dy_v);
-            let rm = z_mac[j].scale(r_chal).sub(z_mac[n + j]).sub(dy_m);
+            let rm = z_mac[j].mul_base_u64(r_chal) - z_mac[n + j] - dy_m;
             c_val = field::add(c_val, field::mul(w, rv));
-            c_mac = c_mac.add(rm.scale(w));
+            c_mac += rm.mul_base_u64(w);
         }
         let c_all_b = mesh.commit_reveal(rng, b"pm/dot-c", &c_val.to_le_bytes(), false)?;
         let mut c_open = 0u64;
@@ -1744,9 +1719,9 @@ impl PlasticCustodian {
         if c_open != 0 {
             return Ok(None);
         }
-        sigma = sigma.add(c_mac.sub(alpha.scale(c_open)));
+        sigma += c_mac - alpha.mul_base_u64(c_open);
         let sig_all = mesh.commit_reveal(rng, b"pm/dot-sig", &sigma.to_bytes(), false)?;
-        if sig_all.iter().try_fold(Ext5::ZERO, |acc, v| canonical_ext(v).map(|s| acc.add(s)))? != Ext5::ZERO {
+        if sig_all.iter().try_fold(Ext5::ZERO, |acc, v| canonical_ext(v).map(|s| acc + s))? != Ext5::ZERO {
             return Ok(None);
         }
         z_val.truncate(n);
@@ -1785,7 +1760,7 @@ impl PlasticCustodian {
         }
         let r_chal = field::sample_nonzero(&mut challenge(&tr));
         let d_sh: Vec<u64> = (0..len).map(|k| field::sub(field::mul(r_chal, a1.v[k]), a2.v[k])).collect();
-        let d_mac: Vec<Ext5> = (0..len).map(|k| a1.m[k].scale(r_chal).sub(a2.m[k])).collect();
+        let d_mac: Vec<Ext5> = (0..len).map(|k| a1.m[k].mul_base_u64(r_chal) - a2.m[k]).collect();
         let d_all_b = self.mesh.commit_reveal(&mut self.rng, b"pm/mul-d", &fp_bytes(&d_sh), false)?;
         let mut d_open = vec![0u64; len];
         for db in &d_all_b {
@@ -1807,9 +1782,9 @@ impl PlasticCustodian {
         for k in 0..len {
             let w = field::sample(&mut chi_res);
             let rv = field::sub(field::sub(field::mul(r_chal, c_val[k]), c_val[len + k]), field::mul(d_open[k], bv.v[k]));
-            let rm = c_mac[k].scale(r_chal).sub(c_mac[len + k]).sub(bv.m[k].scale(d_open[k]));
+            let rm = c_mac[k].mul_base_u64(r_chal) - c_mac[len + k] - bv.m[k].mul_base_u64(d_open[k]);
             chk_v = field::add(chk_v, field::mul(w, rv));
-            chk_m = chk_m.add(rm.scale(w));
+            chk_m += rm.mul_base_u64(w);
         }
         let c_all_b = self.mesh.commit_reveal(&mut self.rng, b"pm/mul-c", &chk_v.to_le_bytes(), false)?;
         let mut c_open = 0u64;
@@ -1823,7 +1798,7 @@ impl PlasticCustodian {
         if c_open != 0 {
             return Ok(None);
         }
-        sigma = sigma.add(chk_m.sub(alpha.scale(c_open)));
+        sigma += chk_m - alpha.mul_base_u64(c_open);
         let sig_all = self.mesh.commit_reveal(&mut self.rng, b"pm/mul-sig", &sigma.to_bytes(), false)?;
         if sum_canonical_ext(&sig_all)? != Ext5::ZERO {
             return Ok(None);
@@ -1905,7 +1880,7 @@ impl PlasticCustodian {
         let mut open_sh = Vec::with_capacity((1 + num_e) * DK);
         let mut open_macs = Vec::with_capacity(1 + num_e);
         open_sh.extend((0..DK).map(|k| field::sub(xq.v[k], tx.v[k])));
-        open_macs.push((0..DK).map(|k| xq.m[k].sub(tx.m[k])).collect::<Vec<_>>());
+        open_macs.push((0..DK).map(|k| xq.m[k] - tx.m[k]).collect::<Vec<_>>());
 
         // Also compute local [a_{e,j}] = <c_j, [U_e]>.
         let mut a_val = Vec::with_capacity(num_e * n_cands);
@@ -1914,7 +1889,7 @@ impl PlasticCustodian {
             let ep = &rm.table[&eid];
             let ty = Self::slice_avec(&dot_rand, &dot_macs, (2 + ei) * DK, DK);
             open_sh.extend((0..DK).map(|k| field::sub(ep.v.v[k], ty.v[k])));
-            open_macs.push((0..DK).map(|k| ep.v.m[k].sub(ty.m[k])).collect::<Vec<_>>());
+            open_macs.push((0..DK).map(|k| ep.v.m[k] - ty.m[k]).collect::<Vec<_>>());
             tys.push(ty);
             for c in cands {
                 a_val.push(dot(c, &ep.u.v));
@@ -1951,7 +1926,7 @@ impl PlasticCustodian {
         let mut chi = challenge(&tr);
         let mut sigma = mac_check_term(&mut chi, alpha, eps, &open_macs[0]);
         for ei in 0..num_e {
-            sigma = sigma.add(mac_check_term(&mut chi, alpha, &delta[ei * DK..(ei + 1) * DK], &open_macs[1 + ei]));
+            sigma += mac_check_term(&mut chi, alpha, &delta[ei * DK..(ei + 1) * DK], &open_macs[1 + ei]);
         }
 
         // Assemble authenticated [b_e] = <[V_e], [xq]>.
@@ -1962,9 +1937,9 @@ impl PlasticCustodian {
             let ed = dot(eps, de);
             let bv = beaver_share(id, &tx.v, &tys[ei].v, z_val[ei], eps, de);
             let bm = z_mac[ei]
-                .add(ext_lincomb(de, &tx.m))
-                .add(ext_lincomb(eps, &tys[ei].m))
-                .add(alpha.scale(ed));
+                + ext_lincomb(de, &tx.m)
+                + ext_lincomb(eps, &tys[ei].m)
+                + alpha.mul_base_u64(ed);
             b_val.push(bv);
             b_mac.push(bm);
         }
@@ -1977,14 +1952,14 @@ impl PlasticCustodian {
             for j in 0..n_cands {
                 let idx = ei * n_cands + j;
                 op_ab.push(field::sub(a_val[idx], ta.v[idx]));
-                op_ab_m.push(a_mac[idx].sub(ta.m[idx]));
+                op_ab_m.push(a_mac[idx] - ta.m[idx]);
             }
         }
         for ei in 0..num_e {
             for j in 0..n_cands {
                 let idx = ei * n_cands + j;
                 op_ab.push(field::sub(b_val[ei], tb.v[idx]));
-                op_ab_m.push(b_mac[ei].sub(tb.m[idx]));
+                op_ab_m.push(b_mac[ei] - tb.m[idx]);
             }
         }
         let ab_all = self.mesh.commit_reveal(&mut self.rng, b"pm/q-ab", &fp_bytes(&op_ab), false)?;
@@ -2001,7 +1976,7 @@ impl PlasticCustodian {
         tr.extend_from_slice(&commit(&fp_bytes(&ab_open)));
         let mut chi_ab = challenge(&tr);
         chi_ab.absorb_u64(0xAB);
-        sigma = sigma.add(mac_check_term(&mut chi_ab, alpha, &ab_open, &op_ab_m));
+        sigma += mac_check_term(&mut chi_ab, alpha, &ab_open, &op_ab_m);
 
         let mut sc_val = vec![0u64; n_cands];
         let mut sc_mac = vec![Ext5::ZERO; n_cands];
@@ -2016,17 +1991,17 @@ impl PlasticCustodian {
                     pv = field::add(pv, eab);
                 }
                 let pm = tc_mac[idx]
-                    .add(tb.m[idx].scale(ea))
-                    .add(ta.m[idx].scale(eb))
-                    .add(alpha.scale(eab));
+                    + tb.m[idx].mul_base_u64(ea)
+                    + ta.m[idx].mul_base_u64(eb)
+                    + alpha.mul_base_u64(eab);
                 sc_val[j] = field::add(sc_val[j], pv);
-                sc_mac[j] = sc_mac[j].add(pm);
+                sc_mac[j] += pm;
             }
         }
 
         // Step 3: Masked opening [u_j] = [score_j] + [out_mask_j] and custodian SPDZ MAC check.
         let u_sh: Vec<u64> = (0..n_cands).map(|j| field::add(sc_val[j], out_mask.v[j])).collect();
-        let u_mac: Vec<Ext5> = (0..n_cands).map(|j| sc_mac[j].add(out_mask.m[j])).collect();
+        let u_mac: Vec<Ext5> = (0..n_cands).map(|j| sc_mac[j] + out_mask.m[j]).collect();
         let u_all = self.mesh.commit_reveal(&mut self.rng, b"pm/q-u", &fp_bytes(&u_sh), false)?;
         let mut u_open = vec![0u64; n_cands];
         for ub in &u_all {
@@ -2041,7 +2016,7 @@ impl PlasticCustodian {
         tr.extend_from_slice(&commit(&fp_bytes(&u_open)));
         let mut chi_u = challenge(&tr);
         chi_u.absorb_u64(0x0001_0002);
-        sigma = sigma.add(mac_check_term(&mut chi_u, alpha, &u_open, &u_mac));
+        sigma += mac_check_term(&mut chi_u, alpha, &u_open, &u_mac);
         let rev = self.mesh.commit_reveal(&mut self.rng, b"pm/q-sig", &sigma.to_bytes(), self.fault == Fault::RushingForgery)?;
         if sum_canonical_ext(&rev)? != Ext5::ZERO {
             return Ok(rejected());
@@ -2109,18 +2084,18 @@ impl PlasticCustodian {
                 let mut m = Vec::with_capacity(v.capacity());
                 for k in 0..DK {
                     v.push(field::add(field::sub(rm.agg_u.v[k], agg_u_old.v[k]), tgt.u.v[k]));
-                    m.push(rm.agg_u.m[k].sub(agg_u_old.m[k]).add(tgt.u.m[k]));
+                    m.push((rm.agg_u.m[k] - agg_u_old.m[k]) + tgt.u.m[k]);
                 }
                 for k in 0..DK {
                     v.push(field::add(field::sub(rm.agg_v.v[k], agg_v_old.v[k]), tgt.v.v[k]));
-                    m.push(rm.agg_v.m[k].sub(agg_v_old.m[k]).add(tgt.v.m[k]));
+                    m.push((rm.agg_v.m[k] - agg_v_old.m[k]) + tgt.v.m[k]);
                 }
                 for (e, cur) in &rm.table {
                     let old = &table_old[e];
                     v.extend((0..DK).map(|k| field::sub(cur.u.v[k], old.u.v[k])));
-                    m.extend((0..DK).map(|k| cur.u.m[k].sub(old.u.m[k])));
+                    m.extend((0..DK).map(|k| cur.u.m[k] - old.u.m[k]));
                     v.extend((0..DK).map(|k| field::sub(cur.v.v[k], old.v.v[k])));
-                    m.extend((0..DK).map(|k| cur.v.m[k].sub(old.v.m[k])));
+                    m.extend((0..DK).map(|k| cur.v.m[k] - old.v.m[k]));
                 }
                 (v, m)
             } else {
@@ -2168,13 +2143,14 @@ impl PlasticCustodian {
             let mask_m = rm.ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &mask_v)?;
             let mut ch = challenge(&ptr);
             ch.absorb_u64(0x5747);
-            let mut y = Ext5([mask_v[0], mask_v[1], mask_v[2], mask_v[3], mask_v[4]]);
-            let mut mac = (0..5).fold(Ext5::ZERO, |a, j| a.add(x_pow(j).mul(mask_m[j])));
+            let mut y = Ext5::from_raw_u64s([mask_v[0], mask_v[1], mask_v[2], mask_v[3], mask_v[4]])
+                .expect("canonical sample_fps_os");
+            let mut mac = (0..5).fold(Ext5::ZERO, |a, j| a + x_pow(j) * mask_m[j]);
             for vec in [&rm.agg_u, &rm.agg_v].into_iter().chain(rm.table.values().flat_map(|ep| [&ep.u, &ep.v])) {
                 for k in 0..vec.v.len() {
-                    let c = Ext5::sample(&mut ch);
-                    y = y.add(c.scale(vec.v[k]));
-                    mac = mac.add(c.mul(vec.m[k]));
+                    let c = field::sample_ext5(&mut ch);
+                    y += c.mul_base_u64(vec.v[k]);
+                    mac += c * vec.m[k];
                 }
             }
             let mut trip = Vec::with_capacity(120);
@@ -2191,9 +2167,9 @@ impl PlasticCustodian {
                 pi[j][0] = canonical_ext(&trip_all[j][0..40])?;
                 pi[j][1] = canonical_ext(&trip_all[j][40..80])?;
                 pi[j][2] = canonical_ext(&trip_all[j][80..120])?;
-                y_all = y_all.add(pi[j][2]);
+                y_all += pi[j][2];
             }
-            let sigma = mac.sub(alpha.mul(y_all));
+            let sigma = mac - alpha * y_all;
             let rev = self.mesh.commit_reveal(&mut self.rng, b"pm/revoke-sig", &sigma.to_bytes(), self.fault == Fault::RushingForgery)?;
             for j in 0..n_parties {
                 if rev[j].len() != 40 {
@@ -2201,7 +2177,7 @@ impl PlasticCustodian {
                 }
                 pi[j][3] = canonical_ext(&rev[j])?;
             }
-            let sum_pi = |k: usize| pi.iter().fold(Ext5::ZERO, |acc, row| acc.add(row[k]));
+            let sum_pi = |k: usize| pi.iter().fold(Ext5::ZERO, |acc, row| acc + row[k]);
             let ok = distinct_heads(&prev_commits) && distinct_heads(&commits)
                 && (0..n_parties).all(|i| prev_commits[i] != commits[i]) && y_all != Ext5::ZERO
                 && sum_pi(3) == Ext5::ZERO
@@ -2633,7 +2609,7 @@ impl PlasticOwner {
             commits[i] = revoke_field(&mut fields)?;
             for element in &mut pi[i] {
                 let raw: [u8; 40] = revoke_field(&mut fields)?;
-                *element = Ext5::from_bytes(&raw)?;
+                *element = field::decode_ext5(&raw)?;
             }
             transcript_tags[i] = revoke_field(&mut fields)?;
             custodian_pks[i] = revoke_field(&mut fields)?;

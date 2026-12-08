@@ -35,7 +35,7 @@ use bonsai_model::hadamard::signed_fwht_f64;
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
     expand_a_block, expand_ksk_a, ntt_q_simd, tau, DirectStreamSketch, StreamMaskPublic, StreamParams, StreamQuery,
-    StreamServerLayer, Q_STREAM, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS, STREAM_Q_FOLD,
+    StreamServerLayer, Q_STREAM, STREAM_PROTH_MAX_DELTA_BITS, STREAM_Q_BITS, STREAM_Q_FOLD, STREAM_SECRET_CBD_ETA,
 };
 use dark_pouw::xof::{Digest, SeedSource};
 use dragons_breath_core::field::{centered as center31, lift as lift31, P as M31};
@@ -1903,8 +1903,10 @@ impl SingleKskMultiAStreamTrainBackend {
         let mut crs = [0u8; 32];
         keygen_rng.fill_bytes(&mut crs);
 
-        // Single ternary RLWE secret s, degree-t Shamir-shared over F_{Q_STREAM} to every holder.
-        let secret_q: Vec<u64> = (0..n).map(|_| res_q(keygen_rng.below(3) as i128 - 1)).collect();
+        // Single RLWE secret s from the StreamReinsPIRe session distribution `CBD(STREAM_SECRET_CBD_ETA)`,
+        // degree-t Shamir-shared over F_{Q_STREAM} to every holder.
+        let secret_q: Vec<u64> =
+            (0..n).map(|_| res_q(Self::sample_cbd_eta(&mut keygen_rng, STREAM_SECRET_CBD_ETA) as i128)).collect();
         let mut s_shares = vec![vec![0u64; n]; holders];
         for c in 0..n {
             let sh = shamir_share_q(&mut keygen_rng, secret_q[c], t, holders);

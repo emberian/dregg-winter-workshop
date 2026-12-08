@@ -138,6 +138,11 @@ pub struct BonsaiConfig {
     pub linear_num_value_heads: usize,
     pub linear_head_dim: usize,
     pub linear_conv_kernel_dim: usize,
+    /// `blk.<l>.ssm_out.weight` keeps its value heads grouped by key head (`kh * ratio + r`)
+    /// instead of in the tiled order (`r * nk + kh`) used by the rest of the GDN mixer
+    /// (`prism.hadamard.gdn_v_grouped` in real 27B GGUFs; no-op when `ratio == 1`).
+    #[serde(default)]
+    pub gdn_v_grouped: bool,
 
     // Full GQA attention geometry
     pub num_attention_heads: usize,
@@ -168,6 +173,7 @@ impl BonsaiConfig {
             linear_num_value_heads: 48,
             linear_head_dim: 128,
             linear_conv_kernel_dim: 4,
+            gdn_v_grouped: true,
             num_attention_heads: 24,
             num_key_value_heads: 4,
             head_dim: 256,
@@ -194,6 +200,7 @@ impl BonsaiConfig {
             linear_num_value_heads: 16,
             linear_head_dim: 128,
             linear_conv_kernel_dim: 4,
+            gdn_v_grouped: false,
             num_attention_heads: 8,
             num_key_value_heads: 2,
             head_dim: 256,
@@ -220,6 +227,7 @@ impl BonsaiConfig {
             linear_num_value_heads: 2,
             linear_head_dim: 128,
             linear_conv_kernel_dim: 4,
+            gdn_v_grouped: false,
             num_attention_heads: 4,
             num_key_value_heads: 2,
             head_dim: 64,
@@ -302,6 +310,11 @@ impl BonsaiConfig {
             linear_num_value_heads: get_usize("linear_num_value_heads", if hidden_size <= 2048 { 16 } else { 48 }),
             linear_head_dim: get_usize("linear_key_head_dim", 128),
             linear_conv_kernel_dim: get_usize("linear_conv_kernel_dim", 4),
+            gdn_v_grouped: tc
+                .get("gdn_v_grouped")
+                .or_else(|| root.get("gdn_v_grouped"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             num_attention_heads: get_usize("num_attention_heads", if hidden_size <= 2048 { 8 } else { 24 }),
             num_key_value_heads: get_usize("num_key_value_heads", if hidden_size <= 2048 { 2 } else { 4 }),
             head_dim,
@@ -348,6 +361,29 @@ impl BonsaiConfig {
     #[inline]
     pub fn gdn_gqa_ratio(&self) -> usize {
         self.linear_num_value_heads / self.linear_num_key_heads
+    }
+
+    /// Key head index paired with GDN value head `value_head` (`0 <= value_head < linear_num_value_heads`).
+    ///
+    /// GGUF GDN tensors store value heads in tiled order (`r * nk + kh`), so value head `h` pairs
+    /// with key head `h % nk` (coinciding with `h` when `ratio == 1`, as on 2B).
+    #[inline]
+    pub fn gdn_key_head(&self, value_head: usize) -> usize {
+        value_head % self.linear_num_key_heads
+    }
+
+    /// Source tiled value-head index feeding grouped `ssm_out` input head `dst_head = kh * ratio + r`
+    /// when `gdn_v_grouped == true` (`r * nk + kh`); identity when `!gdn_v_grouped` or `ratio == 1`.
+    #[inline]
+    pub fn gdn_ssm_out_src_head(&self, dst_head: usize) -> usize {
+        let ratio = self.gdn_gqa_ratio();
+        if !self.gdn_v_grouped || ratio <= 1 {
+            dst_head
+        } else {
+            let kh = dst_head / ratio;
+            let r = dst_head % ratio;
+            r * self.linear_num_key_heads + kh
+        }
     }
 
     #[inline]

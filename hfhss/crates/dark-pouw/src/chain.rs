@@ -21,7 +21,8 @@ use crate::weight_binding::{
     RegisteredPtq1Weight, RegisteredWeight, WeightOpening,
 };
 use crate::xof::{ds, merkle_verify, Digest, Merkle, Ts};
-use dregg_id::ed448::{Ed448Signature, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
+use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
+use qsag_cred::{ml_dsa_sign_deterministic, ml_dsa_verify, pk_decode, MlDsaLevel, MlDsaSigningKey};
 use std::collections::HashMap;
 
 /// Everything a block commits to before mining starts.
@@ -64,6 +65,27 @@ pub fn miner_pk_digest(miner_pk: &[u8; PUBLIC_KEY_LEN]) -> Digest {
     let mut h = Ts::new(ds::LEAF);
     h.absorb(b"dark-pouw/ed448-miner-pk/v1").absorb(miner_pk);
     h.digest()
+}
+
+/// FIPS 204 `ML-DSA-44` public key and signature sizes.
+pub const MLDSA44_PK_LEN: usize = 1312;
+pub const MLDSA44_SIG_LEN: usize = 2420;
+/// FIPS 204 context string of the `ML-DSA-44` signature on a `DPWT` checkpoint.
+pub const DPWT_MLDSA44_CTX: &[u8] = b"dark-pouw/dpwt-checkpoint";
+
+/// Commitment a bonded worker pins to its `ML-DSA-44` key.
+pub fn mldsa44_pk_digest(mldsa44_pk: &[u8]) -> Digest {
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/mldsa44-pk/v1").absorb(mldsa44_pk);
+    h.digest()
+}
+
+/// Validate a `1312 B` `ML-DSA-44` public key encoding.
+pub fn validate_mldsa44_pk(mldsa44_pk: &[u8]) -> Result<Digest, &'static str> {
+    if mldsa44_pk.len() != MLDSA44_PK_LEN || pk_decode(&MlDsaLevel::MlDsa44.params(), mldsa44_pk).is_none() {
+        return Err("invalid ML-DSA-44 public key");
+    }
+    Ok(mldsa44_pk_digest(mldsa44_pk))
 }
 
 /// Strictly validate a 57-byte Ed448 verifying key (rejecting non-canonical encodings and 4-torsion).
@@ -175,11 +197,15 @@ pub fn verify_weight_registry_membership(
     merkle_verify(weight_registry_root, leaf, proof.leaf_index, &proof.path, proof.total_weights)
 }
 
-/// Active bonded worker record gating Sybil-proof 1-pass (`eta == 0`) mining.
+/// Active bonded worker record gating Sybil-proof 1-pass (`eta == 0`) mining. A worker is bonded
+/// under both an Ed448 key and an `ML-DSA-44` key, and its `DPWT` checkpoints carry a signature
+/// under each, so forging one needs both a classical and a post-quantum break.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BondedWorkerEntry {
     pub miner_pk: [u8; PUBLIC_KEY_LEN],
     pub miner_id: Digest,
+    /// [`mldsa44_pk_digest`] of the worker's `ML-DSA-44` key, fixed at first registration.
+    pub mldsa44_pk_hash: Digest,
     /// Era in which the worker's bond was registered; eligible for 1-pass tickets ONLY once
     /// `active_since_era + 1 <= current_era`.
     pub active_since_era: u64,
@@ -209,20 +235,26 @@ impl BondedWorkerSet {
         self.genesis_era.saturating_add(height / self.era_length_blocks)
     }
 
-    /// Register a bonded worker at `active_since_era` (rejecting non-canonical / 4-torsion Ed448 keys).
+    /// Register a bonded worker at `active_since_era` under its Ed448 key (rejecting non-canonical /
+    /// 4-torsion keys) and its `ML-DSA-44` key. A top-up must name the `ML-DSA-44` key already pinned.
     pub fn register_worker(
         &mut self,
         miner_pk: [u8; PUBLIC_KEY_LEN],
+        mldsa44_pk: &[u8],
         bond: u64,
         active_since_era: u64,
     ) -> Result<Digest, &'static str> {
         let _ = validate_miner_pk(&miner_pk)?;
+        let mldsa44_pk_hash = validate_mldsa44_pk(mldsa44_pk)?;
         let miner_id = miner_pk_digest(&miner_pk);
         if let Some(existing) = self.workers.get_mut(&miner_id) {
+            if existing.mldsa44_pk_hash != mldsa44_pk_hash {
+                return Err("ML-DSA-44 key differs from the one bonded with this Ed448 key");
+            }
             existing.bond = existing.bond.saturating_add(bond);
             return Ok(miner_id);
         }
-        self.workers.insert(miner_id, BondedWorkerEntry { miner_pk, miner_id, active_since_era, bond });
+        self.workers.insert(miner_id, BondedWorkerEntry { miner_pk, miner_id, mldsa44_pk_hash, active_since_era, bond });
         Ok(miner_id)
     }
 
@@ -230,9 +262,10 @@ impl BondedWorkerSet {
     pub fn register_genesis_worker(
         &mut self,
         miner_pk: [u8; PUBLIC_KEY_LEN],
+        mldsa44_pk: &[u8],
         bond: u64,
     ) -> Result<Digest, &'static str> {
-        self.register_worker(miner_pk, bond, 0)
+        self.register_worker(miner_pk, mldsa44_pk, bond, 0)
     }
 
     pub fn set_bond(&mut self, miner_id: &Digest, bond: u64) {
@@ -275,11 +308,11 @@ impl BondedWorkerSet {
             .collect();
         entries.sort_unstable_by_key(|e| e.miner_id);
         let mut h = Ts::new(ds::NODE);
-        h.absorb(b"dark-pouw/bonded-worker-set/v1")
+        h.absorb(b"dark-pouw/bonded-worker-set/v2")
             .absorb_u64(current_era)
             .absorb_u64(entries.len() as u64);
         for e in entries {
-            h.absorb(&e.miner_pk).absorb_u64(e.active_since_era).absorb_u64(e.bond);
+            h.absorb(&e.miner_pk).absorb(&e.mldsa44_pk_hash).absorb_u64(e.active_since_era).absorb_u64(e.bond);
         }
         h.digest()
     }
@@ -1153,7 +1186,9 @@ impl DpwtProofPayload {
     }
 }
 
-/// Self-contained public `DPWT` checkpoint block verified with ZERO custodian secret keys.
+/// Self-contained public `DPWT` checkpoint block verified with ZERO custodian secret keys. It is
+/// signed twice over [`dpwt_checkpoint_signing_digest`]: Ed448 under the miner key, and
+/// `ML-DSA-44` (context [`DPWT_MLDSA44_CTX`]) under the key the worker bonded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DpwtCheckpointBlock {
     pub kind: DpwtTicketKind,
@@ -1161,6 +1196,10 @@ pub struct DpwtCheckpointBlock {
     pub weight: RegisteredPtq1Weight,
     pub weight_proof: WeightRegistryProof,
     pub signature: [u8; SIGNATURE_LEN],
+    /// `1312 B` `ML-DSA-44` public key; its [`mldsa44_pk_digest`] must be the bonded one.
+    pub mldsa44_pk: Vec<u8>,
+    /// `2420 B` `ML-DSA-44` signature.
+    pub mldsa44_signature: Vec<u8>,
 }
 
 /// Result of committee-free public `DPWT` checkpoint verification.
@@ -1179,6 +1218,10 @@ pub struct VerifiedDpwtCheckpoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DpwtReject {
     InvalidSignature,
+    /// Missing or invalid `ML-DSA-44` signature.
+    InvalidPqSignature,
+    /// The `ML-DSA-44` key is not the one the worker bonded.
+    PqKeyNotBonded,
     CoinbaseMismatch,
     UnregisteredWeight,
     WorkerNotActiveForEra { active_since_era: Option<u64>, current_era: u64 },
@@ -1189,16 +1232,20 @@ pub enum DpwtReject {
     InvalidProof,
 }
 
-/// Canonical Ed448 signing digest binding chain ID, ticket kind, checkpoint block hash, and weight root.
+/// Canonical digest both checkpoint signatures cover: chain ID, ticket kind, checkpoint block hash,
+/// weight root, and the signer's `ML-DSA-44` key commitment (so the Ed448 signature also names
+/// the post-quantum key).
 pub fn dpwt_checkpoint_signing_digest(
     chain_id: &Digest,
     kind: &DpwtTicketKind,
     payload: &DpwtProofPayload,
     weight: &RegisteredPtq1Weight,
+    mldsa44_pk_hash: &Digest,
 ) -> Digest {
     let mut h = Ts::new(ds::LEAF);
-    h.absorb(b"dark-pouw/dpwt-checkpoint-sig/v1")
+    h.absorb(b"dark-pouw/dpwt-checkpoint-sig/v2")
         .absorb(chain_id)
+        .absorb(mldsa44_pk_hash)
         .absorb(&payload.block_hash())
         .absorb(&weight.root)
         .absorb_u64(weight.k as u64)
@@ -1212,6 +1259,33 @@ pub fn dpwt_checkpoint_signing_digest(
         }
     }
     h.digest()
+}
+
+/// Miner side: sign a `DPWT` checkpoint under both bonded keys (`mldsa44_pk` is `mldsa44_sk`'s key).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_dpwt_checkpoint(
+    chain_id: &Digest,
+    kind: DpwtTicketKind,
+    payload: DpwtProofPayload,
+    weight: RegisteredPtq1Weight,
+    weight_proof: WeightRegistryProof,
+    ed448_sk: &Ed448SigningKey,
+    mldsa44_sk: &MlDsaSigningKey,
+    mldsa44_pk: &[u8],
+) -> Result<DpwtCheckpointBlock, &'static str> {
+    let digest = dpwt_checkpoint_signing_digest(chain_id, &kind, &payload, &weight, &mldsa44_pk_digest(mldsa44_pk));
+    let signature = ed448_sk.sign(&digest).to_bytes();
+    let mldsa44_signature =
+        ml_dsa_sign_deterministic(mldsa44_sk, &digest, DPWT_MLDSA44_CTX).ok_or("ML-DSA-44 signing failed")?;
+    Ok(DpwtCheckpointBlock {
+        kind,
+        payload,
+        weight,
+        weight_proof,
+        signature,
+        mldsa44_pk: mldsa44_pk.to_vec(),
+        mldsa44_signature,
+    })
 }
 
 /// **100% Public, Stateless, Committee-Free `DPWT` Checkpoint Verifier.**
@@ -1233,9 +1307,28 @@ pub fn verify_dpwt_checkpoint_block(
     if tmpl.coinbase != miner_id {
         return Err(DpwtReject::CoinbaseMismatch);
     }
-    let sig_digest = dpwt_checkpoint_signing_digest(chain_id, &checkpoint.kind, &checkpoint.payload, &checkpoint.weight);
+    let mldsa44_pk_hash = mldsa44_pk_digest(&checkpoint.mldsa44_pk);
+    let sig_digest = dpwt_checkpoint_signing_digest(
+        chain_id,
+        &checkpoint.kind,
+        &checkpoint.payload,
+        &checkpoint.weight,
+        &mldsa44_pk_hash,
+    );
     if !verify_miner_signature(miner_pk, &sig_digest, &checkpoint.signature) {
         return Err(DpwtReject::InvalidSignature);
+    }
+    if checkpoint.mldsa44_pk.len() != MLDSA44_PK_LEN
+        || checkpoint.mldsa44_signature.len() != MLDSA44_SIG_LEN
+        || !ml_dsa_verify(
+            MlDsaLevel::MlDsa44,
+            &checkpoint.mldsa44_pk,
+            &sig_digest,
+            DPWT_MLDSA44_CTX,
+            &checkpoint.mldsa44_signature,
+        )
+    {
+        return Err(DpwtReject::InvalidPqSignature);
     }
     if !verify_weight_registry_membership(weight_registry_root, &checkpoint.weight, &checkpoint.weight_proof) {
         return Err(DpwtReject::UnregisteredWeight);
@@ -1245,6 +1338,9 @@ pub fn verify_dpwt_checkpoint_block(
     if !workers.is_active_at_era(&miner_id, current_era) {
         let active_since_era = workers.entry(&miner_id).map(|e| e.active_since_era);
         return Err(DpwtReject::WorkerNotActiveForEra { active_since_era, current_era });
+    }
+    if workers.entry(&miner_id).map(|e| e.mldsa44_pk_hash) != Some(mldsa44_pk_hash) {
+        return Err(DpwtReject::PqKeyNotBonded);
     }
     let ts = checkpoint.payload.timestamp_ms();
     if !state.timestamp_valid_at(ts, now_ms) {
@@ -1475,6 +1571,10 @@ mod dpwt_consensus_tests {
         (sk, pk, id)
     }
 
+    fn test_mldsa44_key(tag: u8) -> (Vec<u8>, MlDsaSigningKey) {
+        qsag_cred::ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[tag; 32])
+    }
+
     fn test_ptq1_fixture(seed: u64) -> (IntWeight, Ptq1Weight, Ptq1WeightTree, LpnJob, Dims) {
         let (k, n) = (256usize, 128usize);
         let mut s = seed;
@@ -1506,11 +1606,16 @@ mod dpwt_consensus_tests {
 
         let (sk_gen, pk_gen, id_gen) = test_ed448_key(0x11);
         let (sk_eph, pk_eph, id_eph) = test_ed448_key(0x22);
+        let pq_gen = test_mldsa44_key(0x11);
+        let pq_eph = test_mldsa44_key(0x22);
 
         let mut workers = BondedWorkerSet::new(2, 100);
-        workers.register_genesis_worker(pk_gen, 200).unwrap();
+        workers.register_genesis_worker(pk_gen, &pq_gen.0, 200).unwrap();
+        // A top-up cannot swap the ML-DSA-44 key bonded with this Ed448 key, nor bond a malformed one.
+        assert!(workers.register_genesis_worker(pk_gen, &pq_eph.0, 1).is_err());
+        assert!(workers.register_worker(pk_eph, &pq_eph.0[..MLDSA44_PK_LEN - 1], 1, 0).is_err());
         // Register ephemeral attacker key IN era 1 (current era at height 0 is 1 -> 1 + 1 <= 1 is FALSE!).
-        workers.register_worker(pk_eph, 200, workers.era_for_height(0)).unwrap();
+        workers.register_worker(pk_eph, &pq_eph.0, 200, workers.era_for_height(0)).unwrap();
 
         let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
         let mut chain = ChainState::new(u64::MAX / 2, 1_000, asert).with_idle_gamma(1, 2);
@@ -1522,8 +1627,7 @@ mod dpwt_consensus_tests {
         let eph_mined = mine_block_lpn_cpu_one_pass(&eph_tmpl, 1_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256).unwrap();
         let eph_kind = DpwtTicketKind::UsefulBounty { job_id, payload_digest: job.a_root(), miner_pk: pk_eph };
         let eph_payload = DpwtProofPayload::LpnM31 { block: eph_mined.block, dims, dm: DigestMode::TurboShake256 };
-        let eph_sig = sk_eph.sign(&dpwt_checkpoint_signing_digest(&chain_id, &eph_kind, &eph_payload, &wtree.record)).to_bytes();
-        let eph_cp = DpwtCheckpointBlock { kind: eph_kind, payload: eph_payload, weight: wtree.record.clone(), weight_proof: w_proof.clone(), signature: eph_sig };
+        let eph_cp = sign_dpwt_checkpoint(&chain_id, eph_kind, eph_payload, wtree.record.clone(), w_proof.clone(), &sk_eph, &pq_eph.1, &pq_eph.0).unwrap();
         assert_eq!(
             verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &eph_cp),
             Err(DpwtReject::WorkerNotActiveForEra { active_since_era: Some(1), current_era: 1 })
@@ -1535,16 +1639,38 @@ mod dpwt_consensus_tests {
         let gen_mined = mine_block_lpn_cpu_one_pass(&gen_tmpl, 1_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256).unwrap();
         let gen_kind = DpwtTicketKind::UsefulBounty { job_id, payload_digest: job.a_root(), miner_pk: pk_gen };
         let gen_payload = DpwtProofPayload::LpnM31 { block: gen_mined.block.clone(), dims, dm: DigestMode::TurboShake256 };
-        let gen_sig = sk_gen.sign(&dpwt_checkpoint_signing_digest(&chain_id, &gen_kind, &gen_payload, &wtree.record)).to_bytes();
-        let gen_cp = DpwtCheckpointBlock { kind: gen_kind.clone(), payload: gen_payload.clone(), weight: wtree.record.clone(), weight_proof: w_proof.clone(), signature: gen_sig };
+        let gen_cp = sign_dpwt_checkpoint(&chain_id, gen_kind.clone(), gen_payload.clone(), wtree.record.clone(), w_proof.clone(), &sk_gen, &pq_gen.1, &pq_gen.0).unwrap();
 
         // Unregistered weight root is rejected outright.
-        let rogue_sig = sk_gen.sign(&dpwt_checkpoint_signing_digest(&chain_id, &gen_kind, &gen_payload, &rogue_wtree.record)).to_bytes();
-        let rogue_cp = DpwtCheckpointBlock { kind: gen_kind, payload: gen_payload, weight: rogue_wtree.record.clone(), weight_proof: w_proof.clone(), signature: rogue_sig };
+        let rogue_cp = sign_dpwt_checkpoint(&chain_id, gen_kind, gen_payload, rogue_wtree.record.clone(), w_proof.clone(), &sk_gen, &pq_gen.1, &pq_gen.0).unwrap();
         assert_eq!(
             verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &rogue_cp),
             Err(DpwtReject::UnregisteredWeight)
         );
+
+        // Conjunctive Ed448 + ML-DSA-44: a valid Ed448 signature alone carries no checkpoint.
+        let verify = |cp: &DpwtCheckpointBlock| verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, cp);
+        let mut ed448_only = gen_cp.clone();
+        ed448_only.mldsa44_signature = vec![0u8; MLDSA44_SIG_LEN];
+        assert_eq!(verify(&ed448_only), Err(DpwtReject::InvalidPqSignature));
+        ed448_only.mldsa44_signature.clear();
+        assert_eq!(verify(&ed448_only), Err(DpwtReject::InvalidPqSignature));
+        let mut pq_flipped = gen_cp.clone();
+        pq_flipped.mldsa44_signature[100] ^= 1;
+        assert_eq!(verify(&pq_flipped), Err(DpwtReject::InvalidPqSignature));
+        // A valid ML-DSA-44 signature does not rescue a forged Ed448 one.
+        let mut ed_forged = gen_cp.clone();
+        ed_forged.signature[5] ^= 1;
+        assert_eq!(verify(&ed_forged), Err(DpwtReject::InvalidSignature));
+        // Both signatures valid, but under an ML-DSA-44 key the worker never bonded.
+        let pq_rogue = test_mldsa44_key(0x33);
+        let swapped = sign_dpwt_checkpoint(&chain_id, gen_cp.kind.clone(), gen_cp.payload.clone(), gen_cp.weight.clone(), gen_cp.weight_proof.clone(), &sk_gen, &pq_rogue.1, &pq_rogue.0).unwrap();
+        assert_eq!(verify(&swapped), Err(DpwtReject::PqKeyNotBonded));
+        // The Ed448 signature names the ML-DSA-44 key, so grafting another key's valid PQ signature breaks it.
+        let mut grafted = gen_cp.clone();
+        grafted.mldsa44_pk = swapped.mldsa44_pk.clone();
+        grafted.mldsa44_signature = swapped.mldsa44_signature.clone();
+        assert_eq!(verify(&grafted), Err(DpwtReject::InvalidSignature));
 
         // Compare useful vs discounted idle work at the same parent state!
         let verified_useful = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &gen_cp).unwrap();
@@ -1554,8 +1680,7 @@ mod dpwt_consensus_tests {
         let idle_mined = mine_block_lpn_cpu(&idle_tmpl, 1_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256);
         let idle_kind = DpwtTicketKind::IdleAudit { miner_pk: pk_gen };
         let idle_payload = DpwtProofPayload::LpnM31 { block: idle_mined.block, dims, dm: DigestMode::TurboShake256 };
-        let idle_sig = sk_gen.sign(&dpwt_checkpoint_signing_digest(&chain_id, &idle_kind, &idle_payload, &wtree.record)).to_bytes();
-        let idle_cp = DpwtCheckpointBlock { kind: idle_kind, payload: idle_payload, weight: wtree.record.clone(), weight_proof: w_proof.clone(), signature: idle_sig };
+        let idle_cp = sign_dpwt_checkpoint(&chain_id, idle_kind, idle_payload, wtree.record.clone(), w_proof.clone(), &sk_gen, &pq_gen.1, &pq_gen.0).unwrap();
         let verified_idle = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &idle_cp).unwrap();
         assert!(verified_idle.is_idle);
         assert!(verified_idle.work_delta < verified_useful.work_delta, "idle audit work must be strictly discounted (gamma < 1)");
@@ -1569,8 +1694,7 @@ mod dpwt_consensus_tests {
         let h1_mined = mine_block_lpn_cpu_one_pass(&h1_tmpl, 2_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256).unwrap();
         let h1_kind = DpwtTicketKind::UsefulBounty { job_id: 8, payload_digest: job.a_root(), miner_pk: pk_gen };
         let h1_payload = DpwtProofPayload::LpnM31 { block: h1_mined.block, dims, dm: DigestMode::TurboShake256 };
-        let h1_sig = sk_gen.sign(&dpwt_checkpoint_signing_digest(&chain_id, &h1_kind, &h1_payload, &wtree.record)).to_bytes();
-        let h1_cp = DpwtCheckpointBlock { kind: h1_kind, payload: h1_payload, weight: wtree.record.clone(), weight_proof: w_proof.clone(), signature: h1_sig };
+        let h1_cp = sign_dpwt_checkpoint(&chain_id, h1_kind, h1_payload, wtree.record.clone(), w_proof.clone(), &sk_gen, &pq_gen.1, &pq_gen.0).unwrap();
         let v1 = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 3_000, &h1_cp).unwrap();
         chain.apply_dpwt_checkpoint(&v1);
 
@@ -1581,8 +1705,7 @@ mod dpwt_consensus_tests {
         let h2_mined = mine_block_lpn_cpu_one_pass(&h2_tmpl, 3_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256).unwrap();
         let h2_kind = DpwtTicketKind::UsefulBounty { job_id: 9, payload_digest: job.a_root(), miner_pk: pk_eph };
         let h2_payload = DpwtProofPayload::LpnM31 { block: h2_mined.block, dims, dm: DigestMode::TurboShake256 };
-        let h2_sig = sk_eph.sign(&dpwt_checkpoint_signing_digest(&chain_id, &h2_kind, &h2_payload, &wtree.record)).to_bytes();
-        let h2_cp = DpwtCheckpointBlock { kind: h2_kind, payload: h2_payload, weight: wtree.record.clone(), weight_proof: w_proof, signature: h2_sig };
+        let h2_cp = sign_dpwt_checkpoint(&chain_id, h2_kind, h2_payload, wtree.record.clone(), w_proof, &sk_eph, &pq_eph.1, &pq_eph.0).unwrap();
         let v2 = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 4_000, &h2_cp).unwrap();
         chain.apply_dpwt_checkpoint(&v2);
         assert_eq!(chain.tip_height, Some(2));

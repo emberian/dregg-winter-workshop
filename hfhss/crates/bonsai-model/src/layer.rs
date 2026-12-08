@@ -396,6 +396,9 @@ pub struct Plan {
     pub fold_norm: bool,
     /// `--norm-defer-in`: the input RMSNorm's scalar is applied after the projections ([`NormDefer`]).
     pub norm_defer_in: Option<NormDefer>,
+    /// Whether `out` (`ssm_out.weight`) stores value heads in grouped order (`kh * ratio + r`)
+    /// rather than tiled order (`r * NK + kh`), matching `prism.hadamard.gdn_v_grouped`.
+    pub gdn_v_grouped: bool,
 }
 
 /// Deferred-scalar input RMSNorm (mode a): the projections read `x~ = x g sqrt(D)` (public `g`, a local scale and one
@@ -471,6 +474,7 @@ impl Plan {
             secret: None,
             fold_norm: false,
             norm_defer_in: None,
+            gdn_v_grouped: m.gdn_v_grouped,
         }
     }
 }
@@ -789,7 +793,7 @@ pub fn run_block_tree(p: &mut Party, plan: &Plan, x0: &Au, anc: &Ancestry, trace
     let npairs = gam.len();
     let mut gidx = Vec::with_capacity(npairs);
     for h in 0..NV {
-        let kh_ = h / (NV / NK);
+        let kh_ = h % NK;
         for &(ti, si) in &anc.pairs {
             gidx.push(kh_ * t * t + ti * t + si);
         }
@@ -822,7 +826,7 @@ pub fn run_block_tree(p: &mut Party, plan: &Plan, x0: &Au, anc: &Ancestry, trace
     // L and P off the token's root path stay an authenticated 0: the forward substitution for token ti then reads only
     // its ancestors' rows, which read only theirs, i.e. the chain over its path.
     for h in 0..NV {
-        let kh_ = h / (NV / NK);
+        let kh_ = h % NK;
         for &(ti, si) in &anc.pairs {
             let pi = pair_idx(h, ti, si);
             (lmat[h].v[ti * t + si], lmat[h].m[ti * t + si]) = (lb.v[pi], lb.m[pi]);
@@ -872,17 +876,33 @@ pub fn run_block_tree(p: &mut Party, plan: &Plan, x0: &Au, anc: &Ancestry, trace
 
     // ---- out_proj + residual ----
     p.stage("out_proj");
+    let gated_out = if plan.gdn_v_grouped && NV > NK {
+        let ratio = NV / NK;
+        let mut perm = Vec::with_capacity(t * VAL_DIM);
+        for r in 0..t {
+            let row_base = r * VAL_DIM;
+            for kh in 0..NK {
+                for rr in 0..ratio {
+                    let src_base = row_base + (rr * NK + kh) * HD;
+                    perm.extend(src_base..src_base + HD);
+                }
+            }
+        }
+        gated.gather(&perm)
+    } else {
+        gated
+    };
     let attn24 = if let Some(hook) = out_hook.as_mut() {
         assert!(plan.secret.is_none(), "Mode B outsources a public out_proj");
-        let gr = gated.lin(|v| rotate(v, t, &plan.out.signs)); // 2^25
+        let gr = gated_out.lin(|v| rotate(v, t, &plan.out.signs)); // 2^25
         hook(p, &gr, t)
     } else if let Some(sw) = &plan.secret {
         let mut batch = RssBatch::new(p);
-        let attn = batch.matmul(p, &gated, &sw.out, t); // 2^41
+        let attn = batch.matmul(p, &gated_out, &sw.out, t); // 2^41
         batch.verify(p);
         tv(p, &attn, 47, 17)
     } else {
-        let gr = gated.lin(|v| rotate(v, t, &plan.out.signs)); // 2^25
+        let gr = gated_out.lin(|v| rotate(v, t, &plan.out.signs)); // 2^25
         let attn = gr.lin(|v| plan.out.gemm(v, t)); // 2^41
         tv(p, &attn, 47, 17)
     };

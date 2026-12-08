@@ -19,209 +19,130 @@ open Hfhss.ConcreteSecurity
 
 
 def streamEv80_58b_eta512.quantum.blocks0 : List Block :=
-  [mkBlock streamEv80_58b_eta512.weights 0 2048 294 [],
-   mkBlock streamEv80_58b_eta512.weights 1 2047 294 [],
-   mkBlock streamEv80_58b_eta512.weights 2 2046 294 [],
-   mkBlock streamEv80_58b_eta512.weights 3 2045 294 [],
-   mkBlock streamEv80_58b_eta512.weights 4 2044 294 [],
-   mkBlock streamEv80_58b_eta512.weights 5 2043 294 [],
-   mkBlock streamEv80_58b_eta512.weights 6 2042 294 [],
-   mkBlock streamEv80_58b_eta512.weights 7 2041 294 [],
-   mkBlock streamEv80_58b_eta512.weights 8 2040 294 [],
-   mkBlock streamEv80_58b_eta512.weights 9 2039 294 [],
-   mkBlock streamEv80_58b_eta512.weights 10 2038 294 [],
-   mkBlock streamEv80_58b_eta512.weights 11 2037 294 [],
-   mkBlock streamEv80_58b_eta512.weights 12 2036 294 [],
-   mkBlock streamEv80_58b_eta512.weights 13 2035 294 [],
-   mkBlock streamEv80_58b_eta512.weights 14 2034 294 [],
-   mkBlock streamEv80_58b_eta512.weights 15 2033 294 [],
-   mkBlock streamEv80_58b_eta512.weights 16 2032 294 [],
-   mkBlock streamEv80_58b_eta512.weights 17 2031 294 [],
-   mkBlock streamEv80_58b_eta512.weights 18 2030 294 [],
-   mkBlock streamEv80_58b_eta512.weights 19 2029 294 []]
+  [mkBlock streamEv80_58b_eta512.weights 0 2048 316 [],
+   mkBlock streamEv80_58b_eta512.weights 1 2047 316 [],
+   mkBlock streamEv80_58b_eta512.weights 2 2046 316 [],
+   mkBlock streamEv80_58b_eta512.weights 3 2045 316 [],
+   mkBlock streamEv80_58b_eta512.weights 4 2044 316 [],
+   mkBlock streamEv80_58b_eta512.weights 5 2043 316 [],
+   mkBlock streamEv80_58b_eta512.weights 6 2042 316 [],
+   mkBlock streamEv80_58b_eta512.weights 7 2041 316 [],
+   mkBlock streamEv80_58b_eta512.weights 8 2040 316 [],
+   mkBlock streamEv80_58b_eta512.weights 9 2039 316 [],
+   mkBlock streamEv80_58b_eta512.weights 10 2038 316 [],
+   mkBlock streamEv80_58b_eta512.weights 11 2037 316 [],
+   mkBlock streamEv80_58b_eta512.weights 12 2036 316 [],
+   mkBlock streamEv80_58b_eta512.weights 13 2035 316 [],
+   mkBlock streamEv80_58b_eta512.weights 14 2034 316 [],
+   mkBlock streamEv80_58b_eta512.weights 15 2033 316 [],
+   mkBlock streamEv80_58b_eta512.weights 16 2032 316 [],
+   mkBlock streamEv80_58b_eta512.weights 17 2031 316 [],
+   mkBlock streamEv80_58b_eta512.weights 18 2030 316 [],
+   mkBlock streamEv80_58b_eta512.weights 19 2029 316 [],
+   mkBlock streamEv80_58b_eta512.weights 20 2028 316 [],
+   mkBlock streamEv80_58b_eta512.weights 21 2027 316 [],
+   mkBlock streamEv80_58b_eta512.weights 22 2026 316 [],
+   mkBlock streamEv80_58b_eta512.weights 23 2025 316 [],
+   mkBlock streamEv80_58b_eta512.weights 24 2024 316 [65],
+   mkBlock streamEv80_58b_eta512.weights 25 2023 316 [68],
+   mkBlock streamEv80_58b_eta512.weights 26 2022 316 [71],
+   mkBlock streamEv80_58b_eta512.weights 27 2021 316 [74],
+   mkBlock streamEv80_58b_eta512.weights 28 2020 316 [77]]
 
 def streamEv80_58b_eta512.quantum.blocks1 : List Block :=
-  [mkBlock streamEv80_58b_eta512.weights 20 2028 294 [],
-   mkBlock streamEv80_58b_eta512.weights 21 2027 294 [],
-   mkBlock streamEv80_58b_eta512.weights 22 2026 294 [],
-   mkBlock streamEv80_58b_eta512.weights 23 2025 294 [],
-   mkBlock streamEv80_58b_eta512.weights 24 2024 294 [],
-   mkBlock streamEv80_58b_eta512.weights 25 2023 294 [],
-   mkBlock streamEv80_58b_eta512.weights 26 2022 294 [],
-   mkBlock streamEv80_58b_eta512.weights 27 2021 294 [],
-   mkBlock streamEv80_58b_eta512.weights 28 2020 294 [],
-   mkBlock streamEv80_58b_eta512.weights 29 2019 294 [],
-   mkBlock streamEv80_58b_eta512.weights 30 2018 294 [],
-   mkBlock streamEv80_58b_eta512.weights 31 2017 294 [],
-   mkBlock streamEv80_58b_eta512.weights 32 2016 294 [],
-   mkBlock streamEv80_58b_eta512.weights 33 2015 294 [],
-   mkBlock streamEv80_58b_eta512.weights 34 2014 294 [],
-   mkBlock streamEv80_58b_eta512.weights 35 2013 294 [],
-   mkBlock streamEv80_58b_eta512.weights 36 2012 294 [],
-   mkBlock streamEv80_58b_eta512.weights 37 2011 294 [],
-   mkBlock streamEv80_58b_eta512.weights 38 2010 294 [],
-   mkBlock streamEv80_58b_eta512.weights 39 2009 294 []]
+  [mkBlock streamEv80_58b_eta512.weights 29 2019 316 [79],
+   mkBlock streamEv80_58b_eta512.weights 30 2018 316 [82],
+   mkBlock streamEv80_58b_eta512.weights 31 2017 316 [85],
+   mkBlock streamEv80_58b_eta512.weights 32 2016 316 [87],
+   mkBlock streamEv80_58b_eta512.weights 33 2015 316 [90],
+   mkBlock streamEv80_58b_eta512.weights 34 2014 316 [93],
+   mkBlock streamEv80_58b_eta512.weights 35 2013 316 [95],
+   mkBlock streamEv80_58b_eta512.weights 36 2012 316 [98],
+   mkBlock streamEv80_58b_eta512.weights 37 2011 316 [101],
+   mkBlock streamEv80_58b_eta512.weights 38 2010 316 [103],
+   mkBlock streamEv80_58b_eta512.weights 39 2009 316 [106],
+   mkBlock streamEv80_58b_eta512.weights 40 2008 316 [109],
+   mkBlock streamEv80_58b_eta512.weights 41 2007 316 [112],
+   mkBlock streamEv80_58b_eta512.weights 42 2006 316 [114],
+   mkBlock streamEv80_58b_eta512.weights 43 2005 316 [117],
+   mkBlock streamEv80_58b_eta512.weights 44 2004 316 [120],
+   mkBlock streamEv80_58b_eta512.weights 45 2003 316 [123],
+   mkBlock streamEv80_58b_eta512.weights 46 2002 316 [125],
+   mkBlock streamEv80_58b_eta512.weights 47 2001 316 [128],
+   mkBlock streamEv80_58b_eta512.weights 48 2000 316 [131],
+   mkBlock streamEv80_58b_eta512.weights 49 1999 316 [134],
+   mkBlock streamEv80_58b_eta512.weights 50 1998 316 [136],
+   mkBlock streamEv80_58b_eta512.weights 51 1997 316 [139],
+   mkBlock streamEv80_58b_eta512.weights 52 1996 316 [142],
+   mkBlock streamEv80_58b_eta512.weights 53 1995 316 [144],
+   mkBlock streamEv80_58b_eta512.weights 54 1994 316 [147],
+   mkBlock streamEv80_58b_eta512.weights 55 1993 316 [150],
+   mkBlock streamEv80_58b_eta512.weights 56 1992 316 [152]]
 
 def streamEv80_58b_eta512.quantum.blocks2 : List Block :=
-  [mkBlock streamEv80_58b_eta512.weights 40 2008 294 [],
-   mkBlock streamEv80_58b_eta512.weights 41 2007 294 [],
-   mkBlock streamEv80_58b_eta512.weights 42 2006 294 [],
-   mkBlock streamEv80_58b_eta512.weights 43 2005 294 [],
-   mkBlock streamEv80_58b_eta512.weights 44 2004 294 [],
-   mkBlock streamEv80_58b_eta512.weights 45 2003 294 [],
-   mkBlock streamEv80_58b_eta512.weights 46 2002 294 [],
-   mkBlock streamEv80_58b_eta512.weights 47 2001 294 [72],
-   mkBlock streamEv80_58b_eta512.weights 48 2000 294 [73],
-   mkBlock streamEv80_58b_eta512.weights 49 1999 294 [75],
-   mkBlock streamEv80_58b_eta512.weights 50 1998 294 [76],
-   mkBlock streamEv80_58b_eta512.weights 51 1997 294 [77],
-   mkBlock streamEv80_58b_eta512.weights 52 1996 294 [79],
-   mkBlock streamEv80_58b_eta512.weights 53 1995 294 [80],
-   mkBlock streamEv80_58b_eta512.weights 54 1994 294 [82],
-   mkBlock streamEv80_58b_eta512.weights 55 1993 294 [84],
-   mkBlock streamEv80_58b_eta512.weights 56 1992 294 [85],
-   mkBlock streamEv80_58b_eta512.weights 57 1991 294 [86],
-   mkBlock streamEv80_58b_eta512.weights 58 1990 294 [88]]
+  [mkBlock streamEv80_58b_eta512.weights 57 1991 316 [155],
+   mkBlock streamEv80_58b_eta512.weights 58 1990 316 [158],
+   mkBlock streamEv80_58b_eta512.weights 59 1989 316 [160],
+   mkBlock streamEv80_58b_eta512.weights 60 1988 316 [163],
+   mkBlock streamEv80_58b_eta512.weights 61 1987 316 [166],
+   mkBlock streamEv80_58b_eta512.weights 62 1986 316 [169],
+   mkBlock streamEv80_58b_eta512.weights 63 1985 316 [171],
+   mkBlock streamEv80_58b_eta512.weights 64 1984 316 [174],
+   mkBlock streamEv80_58b_eta512.weights 65 1983 316 [177],
+   mkBlock streamEv80_58b_eta512.weights 66 1982 316 [180],
+   mkBlock streamEv80_58b_eta512.weights 67 1981 316 [183],
+   mkBlock streamEv80_58b_eta512.weights 68 1980 316 [185],
+   mkBlock streamEv80_58b_eta512.weights 69 1979 316 [188],
+   mkBlock streamEv80_58b_eta512.weights 70 1978 316 [191]]
 
-def streamEv80_58b_eta512.quantum.blocks3 : List Block :=
-  [mkBlock streamEv80_58b_eta512.weights 59 1989 294 [90],
-   mkBlock streamEv80_58b_eta512.weights 60 1988 294 [91],
-   mkBlock streamEv80_58b_eta512.weights 61 1987 294 [92],
-   mkBlock streamEv80_58b_eta512.weights 62 1986 294 [94],
-   mkBlock streamEv80_58b_eta512.weights 63 1985 294 [95],
-   mkBlock streamEv80_58b_eta512.weights 64 1984 294 [97],
-   mkBlock streamEv80_58b_eta512.weights 65 1983 294 [98],
-   mkBlock streamEv80_58b_eta512.weights 66 1982 294 [100],
-   mkBlock streamEv80_58b_eta512.weights 67 1981 294 [101],
-   mkBlock streamEv80_58b_eta512.weights 68 1980 294 [103],
-   mkBlock streamEv80_58b_eta512.weights 69 1979 294 [104],
-   mkBlock streamEv80_58b_eta512.weights 70 1978 294 [106],
-   mkBlock streamEv80_58b_eta512.weights 71 1977 294 [107],
-   mkBlock streamEv80_58b_eta512.weights 72 1976 294 [109],
-   mkBlock streamEv80_58b_eta512.weights 73 1975 294 [110],
-   mkBlock streamEv80_58b_eta512.weights 74 1974 294 [111],
-   mkBlock streamEv80_58b_eta512.weights 75 1973 294 [113],
-   mkBlock streamEv80_58b_eta512.weights 76 1972 294 [115],
-   mkBlock streamEv80_58b_eta512.weights 77 1971 294 [116]]
+def streamEv80_58b_eta512.quantum.blocks3.b : Block :=
+  mkBlock streamEv80_58b_eta512.weights 71 0 50 [56, 61, 68, 73, 80, 85, 92, 97, 104, 109, 116, 121, 128, 133, 140, 145, 152, 157, 164, 169, 176, 181, 188, 193]
 
-def streamEv80_58b_eta512.quantum.blocks4 : List Block :=
-  [mkBlock streamEv80_58b_eta512.weights 78 1970 294 [117],
-   mkBlock streamEv80_58b_eta512.weights 79 1969 294 [119],
-   mkBlock streamEv80_58b_eta512.weights 80 1968 294 [120],
-   mkBlock streamEv80_58b_eta512.weights 81 1967 294 [122],
-   mkBlock streamEv80_58b_eta512.weights 82 1966 294 [124],
-   mkBlock streamEv80_58b_eta512.weights 83 1965 294 [125],
-   mkBlock streamEv80_58b_eta512.weights 84 1964 294 [126],
-   mkBlock streamEv80_58b_eta512.weights 85 1963 294 [128],
-   mkBlock streamEv80_58b_eta512.weights 86 1962 294 [129],
-   mkBlock streamEv80_58b_eta512.weights 87 1961 294 [130],
-   mkBlock streamEv80_58b_eta512.weights 88 1960 294 [132],
-   mkBlock streamEv80_58b_eta512.weights 89 1959 294 [134],
-   mkBlock streamEv80_58b_eta512.weights 90 1958 294 [135],
-   mkBlock streamEv80_58b_eta512.weights 91 1957 294 [137],
-   mkBlock streamEv80_58b_eta512.weights 92 1956 294 [138],
-   mkBlock streamEv80_58b_eta512.weights 93 1955 294 [139],
-   mkBlock streamEv80_58b_eta512.weights 94 1954 294 [141],
-   mkBlock streamEv80_58b_eta512.weights 95 1953 294 [143],
-   mkBlock streamEv80_58b_eta512.weights 96 1952 294 [144]]
-
-def streamEv80_58b_eta512.quantum.blocks5 : List Block :=
-  [mkBlock streamEv80_58b_eta512.weights 97 1951 294 [145],
-   mkBlock streamEv80_58b_eta512.weights 98 1950 294 [147],
-   mkBlock streamEv80_58b_eta512.weights 99 1949 294 [148],
-   mkBlock streamEv80_58b_eta512.weights 100 1948 294 [150],
-   mkBlock streamEv80_58b_eta512.weights 101 1947 294 [151],
-   mkBlock streamEv80_58b_eta512.weights 102 1946 294 [153],
-   mkBlock streamEv80_58b_eta512.weights 103 1945 294 [154],
-   mkBlock streamEv80_58b_eta512.weights 104 1944 294 [156],
-   mkBlock streamEv80_58b_eta512.weights 105 1943 294 [157],
-   mkBlock streamEv80_58b_eta512.weights 106 1942 294 [158],
-   mkBlock streamEv80_58b_eta512.weights 107 1941 294 [160],
-   mkBlock streamEv80_58b_eta512.weights 108 1940 294 [162],
-   mkBlock streamEv80_58b_eta512.weights 109 1939 294 [163],
-   mkBlock streamEv80_58b_eta512.weights 110 1938 294 [164],
-   mkBlock streamEv80_58b_eta512.weights 111 1937 294 [166],
-   mkBlock streamEv80_58b_eta512.weights 112 1936 294 [167],
-   mkBlock streamEv80_58b_eta512.weights 113 1935 294 [169],
-   mkBlock streamEv80_58b_eta512.weights 114 1934 294 [170],
-   mkBlock streamEv80_58b_eta512.weights 115 1933 294 [172]]
-
-def streamEv80_58b_eta512.quantum.blocks6 : List Block :=
-  [mkBlock streamEv80_58b_eta512.weights 116 1932 294 [173],
-   mkBlock streamEv80_58b_eta512.weights 117 1931 294 [175],
-   mkBlock streamEv80_58b_eta512.weights 118 1930 294 [176],
-   mkBlock streamEv80_58b_eta512.weights 119 1929 294 [178],
-   mkBlock streamEv80_58b_eta512.weights 120 1928 294 [179],
-   mkBlock streamEv80_58b_eta512.weights 121 1927 294 [181]]
-
-def streamEv80_58b_eta512.quantum.blocks7.b : Block :=
-  mkBlock streamEv80_58b_eta512.weights 122 0 50 [56, 63, 67, 74, 77, 83, 87, 94, 97, 103, 107, 114, 117, 123, 127, 134, 137, 143, 147, 154, 157, 163, 167, 174, 177, 184, 185]
-
-def streamEv80_58b_eta512.quantum.blocks7 : List Block := [streamEv80_58b_eta512.quantum.blocks7.b]
+def streamEv80_58b_eta512.quantum.blocks3 : List Block := [streamEv80_58b_eta512.quantum.blocks3.b]
 
 def streamEv80_58b_eta512.quantum.blocks : List Block :=
-  streamEv80_58b_eta512.quantum.blocks0 ++ (streamEv80_58b_eta512.quantum.blocks1 ++ (streamEv80_58b_eta512.quantum.blocks2 ++ (streamEv80_58b_eta512.quantum.blocks3 ++ (streamEv80_58b_eta512.quantum.blocks4 ++ (streamEv80_58b_eta512.quantum.blocks5 ++ (streamEv80_58b_eta512.quantum.blocks6 ++ (streamEv80_58b_eta512.quantum.blocks7)))))))
+  streamEv80_58b_eta512.quantum.blocks0 ++ (streamEv80_58b_eta512.quantum.blocks1 ++ (streamEv80_58b_eta512.quantum.blocks2 ++ (streamEv80_58b_eta512.quantum.blocks3)))
 
 theorem streamEv80_58b_eta512.quantum.hyb0 :
-    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 801 10 streamEv80_58b_eta512.weights 312 1927 294 streamEv80_58b_eta512.quantum.blocks0 = true :=
-  hybridChunkOK_of_from (s := 294) (by decide +kernel)
+    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 421 5 streamEv80_58b_eta512.weights 328 1978 316 streamEv80_58b_eta512.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 316) (by decide +kernel)
 
 theorem streamEv80_58b_eta512.quantum.hyb1 :
-    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 801 10 streamEv80_58b_eta512.weights 312 1927 294 streamEv80_58b_eta512.quantum.blocks1 = true :=
-  hybridChunkOK_of_from (s := 294) (by decide +kernel)
+    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 421 5 streamEv80_58b_eta512.weights 328 1978 316 streamEv80_58b_eta512.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 316) (by decide +kernel)
 
 theorem streamEv80_58b_eta512.quantum.hyb2 :
-    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 801 10 streamEv80_58b_eta512.weights 312 1927 294 streamEv80_58b_eta512.quantum.blocks2 = true :=
-  hybridChunkOK_of_from (s := 294) (by decide +kernel)
+    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 421 5 streamEv80_58b_eta512.weights 328 1978 316 streamEv80_58b_eta512.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 316) (by decide +kernel)
+
+theorem streamEv80_58b_eta512.quantum.hyb3.s0 :
+    blockSliceOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 421 5 streamEv80_58b_eta512.weights streamEv80_58b_eta512.quantum.blocks3.b 50 139 = true := by decide +kernel
+
+theorem streamEv80_58b_eta512.quantum.hyb3.s1 :
+    blockSliceOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 421 5 streamEv80_58b_eta512.weights streamEv80_58b_eta512.quantum.blocks3.b 189 139 = true := by decide +kernel
 
 theorem streamEv80_58b_eta512.quantum.hyb3 :
-    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 801 10 streamEv80_58b_eta512.weights 312 1927 294 streamEv80_58b_eta512.quantum.blocks3 = true :=
-  hybridChunkOK_of_from (s := 294) (by decide +kernel)
-
-theorem streamEv80_58b_eta512.quantum.hyb4 :
-    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 801 10 streamEv80_58b_eta512.weights 312 1927 294 streamEv80_58b_eta512.quantum.blocks4 = true :=
-  hybridChunkOK_of_from (s := 294) (by decide +kernel)
-
-theorem streamEv80_58b_eta512.quantum.hyb5 :
-    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 801 10 streamEv80_58b_eta512.weights 312 1927 294 streamEv80_58b_eta512.quantum.blocks5 = true :=
-  hybridChunkOK_of_from (s := 294) (by decide +kernel)
-
-theorem streamEv80_58b_eta512.quantum.hyb6 :
-    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 801 10 streamEv80_58b_eta512.weights 312 1927 294 streamEv80_58b_eta512.quantum.blocks6 = true :=
-  hybridChunkOK_of_from (s := 294) (by decide +kernel)
-
-theorem streamEv80_58b_eta512.quantum.hyb7.s0 :
-    blockSliceOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 801 10 streamEv80_58b_eta512.weights streamEv80_58b_eta512.quantum.blocks7.b 50 131 = true := by decide +kernel
-
-theorem streamEv80_58b_eta512.quantum.hyb7.s1 :
-    blockSliceOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 801 10 streamEv80_58b_eta512.weights streamEv80_58b_eta512.quantum.blocks7.b 181 131 = true := by decide +kernel
-
-theorem streamEv80_58b_eta512.quantum.hyb7 :
-    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 801 10 streamEv80_58b_eta512.weights 312 1927 294 streamEv80_58b_eta512.quantum.blocks7 = true :=
+    hybridChunkOK streamEv80_58b_eta512.params validationQuantum (log2Hi 4096) 421 5 streamEv80_58b_eta512.weights 328 1978 316 streamEv80_58b_eta512.quantum.blocks3 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
-    (blockSliceOK_join (s' := 181) (k₂ := 131) (k := 262)
-      streamEv80_58b_eta512.quantum.hyb7.s0 streamEv80_58b_eta512.quantum.hyb7.s1 rfl rfl))
+    (blockSliceOK_join (s' := 189) (k₂ := 139) (k := 278)
+      streamEv80_58b_eta512.quantum.hyb3.s0 streamEv80_58b_eta512.quantum.hyb3.s1 rfl rfl))
 
 theorem streamEv80_58b_eta512.quantum.hybPre :
-    hybridPreOK streamEv80_58b_eta512.params validationQuantum 801 10 streamEv80_58b_eta512.weights 312 1927 294 streamEv80_58b_eta512.quantum.blocks = true := by decide +kernel
+    hybridPreOK streamEv80_58b_eta512.params validationQuantum 421 5 streamEv80_58b_eta512.weights 328 1978 316 streamEv80_58b_eta512.quantum.blocks = true := by decide +kernel
 
-/-- `streamEv80_58b_eta512`, quantum: primal `β ≥ 322` (82.8 bits), dual `≥ 82.7`, hybrid `≥ 80.1` bits. -/
+/-- `streamEv80_58b_eta512`, quantum: primal `β ≥ 333` (85.6 bits), dual `≥ 85.5`, hybrid `≥ 84.2` bits. -/
 theorem streamEv80_58b_eta512.quantum :
-    RowBoundAut streamEv80_58b_eta512.params validationQuantum 4096 streamEv80_58b_eta512.weights 322 (827, 10) (801, 10) :=
-  @rowBoundAut_of_fast_parts streamEv80_58b_eta512.params validationQuantum 4096 streamEv80_58b_eta512.weights 322 (827, 10) (801, 10) 322 312 1927 294 streamEv80_58b_eta512.quantum.blocks
+    RowBoundAut streamEv80_58b_eta512.params validationQuantum 4096 streamEv80_58b_eta512.weights 333 (171, 2) (421, 5) :=
+  @rowBoundAut_of_fast_parts streamEv80_58b_eta512.params validationQuantum 4096 streamEv80_58b_eta512.weights 333 (171, 2) (421, 5) 333 328 1978 316 streamEv80_58b_eta512.quantum.blocks
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
     (by decide +kernel) streamEv80_58b_eta512.quantum.hybPre
-    ((hybridChunkOK_append (a := streamEv80_58b_eta512.quantum.blocks0) (b := streamEv80_58b_eta512.quantum.blocks1 ++ (streamEv80_58b_eta512.quantum.blocks2 ++ (streamEv80_58b_eta512.quantum.blocks3 ++ (streamEv80_58b_eta512.quantum.blocks4 ++ (streamEv80_58b_eta512.quantum.blocks5 ++ (streamEv80_58b_eta512.quantum.blocks6 ++ (streamEv80_58b_eta512.quantum.blocks7)))))))
-      streamEv80_58b_eta512.quantum.hyb0 (hybridChunkOK_append (a := streamEv80_58b_eta512.quantum.blocks1) (b := streamEv80_58b_eta512.quantum.blocks2 ++ (streamEv80_58b_eta512.quantum.blocks3 ++ (streamEv80_58b_eta512.quantum.blocks4 ++ (streamEv80_58b_eta512.quantum.blocks5 ++ (streamEv80_58b_eta512.quantum.blocks6 ++ (streamEv80_58b_eta512.quantum.blocks7))))))
-      streamEv80_58b_eta512.quantum.hyb1 (hybridChunkOK_append (a := streamEv80_58b_eta512.quantum.blocks2) (b := streamEv80_58b_eta512.quantum.blocks3 ++ (streamEv80_58b_eta512.quantum.blocks4 ++ (streamEv80_58b_eta512.quantum.blocks5 ++ (streamEv80_58b_eta512.quantum.blocks6 ++ (streamEv80_58b_eta512.quantum.blocks7)))))
-      streamEv80_58b_eta512.quantum.hyb2 (hybridChunkOK_append (a := streamEv80_58b_eta512.quantum.blocks3) (b := streamEv80_58b_eta512.quantum.blocks4 ++ (streamEv80_58b_eta512.quantum.blocks5 ++ (streamEv80_58b_eta512.quantum.blocks6 ++ (streamEv80_58b_eta512.quantum.blocks7))))
-      streamEv80_58b_eta512.quantum.hyb3 (hybridChunkOK_append (a := streamEv80_58b_eta512.quantum.blocks4) (b := streamEv80_58b_eta512.quantum.blocks5 ++ (streamEv80_58b_eta512.quantum.blocks6 ++ (streamEv80_58b_eta512.quantum.blocks7)))
-      streamEv80_58b_eta512.quantum.hyb4 (hybridChunkOK_append (a := streamEv80_58b_eta512.quantum.blocks5) (b := streamEv80_58b_eta512.quantum.blocks6 ++ (streamEv80_58b_eta512.quantum.blocks7))
-      streamEv80_58b_eta512.quantum.hyb5 (hybridChunkOK_append (a := streamEv80_58b_eta512.quantum.blocks6) (b := streamEv80_58b_eta512.quantum.blocks7)
-      streamEv80_58b_eta512.quantum.hyb6 streamEv80_58b_eta512.quantum.hyb7))))))))
+    ((hybridChunkOK_append (a := streamEv80_58b_eta512.quantum.blocks0) (b := streamEv80_58b_eta512.quantum.blocks1 ++ (streamEv80_58b_eta512.quantum.blocks2 ++ (streamEv80_58b_eta512.quantum.blocks3)))
+      streamEv80_58b_eta512.quantum.hyb0 (hybridChunkOK_append (a := streamEv80_58b_eta512.quantum.blocks1) (b := streamEv80_58b_eta512.quantum.blocks2 ++ (streamEv80_58b_eta512.quantum.blocks3))
+      streamEv80_58b_eta512.quantum.hyb1 (hybridChunkOK_append (a := streamEv80_58b_eta512.quantum.blocks2) (b := streamEv80_58b_eta512.quantum.blocks3)
+      streamEv80_58b_eta512.quantum.hyb2 streamEv80_58b_eta512.quantum.hyb3))))
 
-/-- `streamEv80_58b_eta512`, quantum: the primal, dual and hybrid thresholds are each at least `80` bits. -/
-theorem streamEv80_58b_eta512.quantum.atLeast80 : RowBoundAutAtLeast streamEv80_58b_eta512.params validationQuantum 4096 streamEv80_58b_eta512.weights 80 :=
+/-- `streamEv80_58b_eta512`, quantum: the primal, dual and hybrid thresholds are each at least `84` bits. -/
+theorem streamEv80_58b_eta512.quantum.atLeast84 : RowBoundAutAtLeast streamEv80_58b_eta512.params validationQuantum 4096 streamEv80_58b_eta512.weights 84 :=
   ⟨_, _, _, streamEv80_58b_eta512.quantum, by decide⟩
 
 end Hfhss.ConcreteSecurity.Shipped

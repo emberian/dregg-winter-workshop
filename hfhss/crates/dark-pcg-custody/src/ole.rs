@@ -40,107 +40,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::entropy::OsEntropy;
 use crate::field::{self, Ext5, P61};
-use crate::turboshake::{ds, TurboShake256};
+use crate::turboshake::{ds, keccak_p1600_12, TurboShake256};
 use crate::verifiable_unlearn::{AVec, Mesh};
 use crate::wire::{R, W};
-
-const KECCAK_RC12: [u64; 12] = [
-    0x0000_0000_8000_808B, 0x8000_0000_0000_008B, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
-    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800A, 0x8000_0000_8000_000A,
-    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
-];
-
-/// Register-resident Keccak-p[1600, 12] with constant lane indices (bit-identical to `turboshake::keccak_p1600_12`).
-#[inline(always)]
-fn keccak_p1600_12_fast(a: &mut [u64; 25]) {
-    let (mut a00, mut a01, mut a02, mut a03, mut a04) = (a[0], a[1], a[2], a[3], a[4]);
-    let (mut a05, mut a06, mut a07, mut a08, mut a09) = (a[5], a[6], a[7], a[8], a[9]);
-    let (mut a10, mut a11, mut a12, mut a13, mut a14) = (a[10], a[11], a[12], a[13], a[14]);
-    let (mut a15, mut a16, mut a17, mut a18, mut a19) = (a[15], a[16], a[17], a[18], a[19]);
-    let (mut a20, mut a21, mut a22, mut a23, mut a24) = (a[20], a[21], a[22], a[23], a[24]);
-
-    for &rc in &KECCAK_RC12 {
-        let c0 = a00 ^ a05 ^ a10 ^ a15 ^ a20;
-        let c1 = a01 ^ a06 ^ a11 ^ a16 ^ a21;
-        let c2 = a02 ^ a07 ^ a12 ^ a17 ^ a22;
-        let c3 = a03 ^ a08 ^ a13 ^ a18 ^ a23;
-        let c4 = a04 ^ a09 ^ a14 ^ a19 ^ a24;
-
-        let d0 = c4 ^ c1.rotate_left(1);
-        let d1 = c0 ^ c2.rotate_left(1);
-        let d2 = c1 ^ c3.rotate_left(1);
-        let d3 = c2 ^ c4.rotate_left(1);
-        let d4 = c3 ^ c0.rotate_left(1);
-
-        a00 ^= d0; a05 ^= d0; a10 ^= d0; a15 ^= d0; a20 ^= d0;
-        a01 ^= d1; a06 ^= d1; a11 ^= d1; a16 ^= d1; a21 ^= d1;
-        a02 ^= d2; a07 ^= d2; a12 ^= d2; a17 ^= d2; a22 ^= d2;
-        a03 ^= d3; a08 ^= d3; a13 ^= d3; a18 ^= d3; a23 ^= d3;
-        a04 ^= d4; a09 ^= d4; a14 ^= d4; a19 ^= d4; a24 ^= d4;
-
-        let b00 = a00;
-        let b10 = a01.rotate_left(1);
-        let b07 = a10.rotate_left(3);
-        let b11 = a07.rotate_left(6);
-        let b17 = a11.rotate_left(10);
-        let b18 = a17.rotate_left(15);
-        let b03 = a18.rotate_left(21);
-        let b05 = a03.rotate_left(28);
-        let b16 = a05.rotate_left(36);
-        let b08 = a16.rotate_left(45);
-        let b21 = a08.rotate_left(55);
-        let b24 = a21.rotate_left(2);
-        let b04 = a24.rotate_left(14);
-        let b15 = a04.rotate_left(27);
-        let b23 = a15.rotate_left(41);
-        let b19 = a23.rotate_left(56);
-        let b13 = a19.rotate_left(8);
-        let b12 = a13.rotate_left(25);
-        let b02 = a12.rotate_left(43);
-        let b20 = a02.rotate_left(62);
-        let b14 = a20.rotate_left(18);
-        let b22 = a14.rotate_left(39);
-        let b09 = a22.rotate_left(61);
-        let b06 = a09.rotate_left(20);
-        let b01 = a06.rotate_left(44);
-
-        a00 = (b00 ^ (!b01 & b02)) ^ rc;
-        a01 = b01 ^ (!b02 & b03);
-        a02 = b02 ^ (!b03 & b04);
-        a03 = b03 ^ (!b04 & b00);
-        a04 = b04 ^ (!b00 & b01);
-
-        a05 = b05 ^ (!b06 & b07);
-        a06 = b06 ^ (!b07 & b08);
-        a07 = b07 ^ (!b08 & b09);
-        a08 = b08 ^ (!b09 & b05);
-        a09 = b09 ^ (!b05 & b06);
-
-        a10 = b10 ^ (!b11 & b12);
-        a11 = b11 ^ (!b12 & b13);
-        a12 = b12 ^ (!b13 & b14);
-        a13 = b13 ^ (!b14 & b10);
-        a14 = b14 ^ (!b10 & b11);
-
-        a15 = b15 ^ (!b16 & b17);
-        a16 = b16 ^ (!b17 & b18);
-        a17 = b17 ^ (!b18 & b19);
-        a18 = b18 ^ (!b19 & b15);
-        a19 = b19 ^ (!b15 & b16);
-
-        a20 = b20 ^ (!b21 & b22);
-        a21 = b21 ^ (!b22 & b23);
-        a22 = b22 ^ (!b23 & b24);
-        a23 = b23 ^ (!b24 & b20);
-        a24 = b24 ^ (!b20 & b21);
-    }
-
-    a[0] = a00; a[1] = a01; a[2] = a02; a[3] = a03; a[4] = a04;
-    a[5] = a05; a[6] = a06; a[7] = a07; a[8] = a08; a[9] = a09;
-    a[10] = a10; a[11] = a11; a[12] = a12; a[13] = a13; a[14] = a14;
-    a[15] = a15; a[16] = a16; a[17] = a17; a[18] = a18; a[19] = a19;
-    a[20] = a20; a[21] = a21; a[22] = a22; a[23] = a23; a[24] = a24;
-}
 
 /// Degree of `R_q = Z_{P61}[X] / (X^RLWE_N + 1)`.
 pub const RLWE_N: usize = 2048;
@@ -292,7 +194,7 @@ pub fn sample_fps_os(rng: &mut OsEntropy, len: usize) -> Vec<u64> {
 /// Sample a uniform `B61Ext5` element directly from OS entropy (`p61^5 > 2^304`).
 pub fn sample_ext5_os(rng: &mut OsEntropy) -> Ext5 {
     let v = Zeroizing::new(sample_fps_os(rng, 5));
-    Ext5([v[0], v[1], v[2], v[3], v[4]])
+    Ext5::from_raw_u64s([v[0], v[1], v[2], v[3], v[4]]).expect("canonical sample_fps_os")
 }
 
 struct NttTables {
@@ -686,7 +588,7 @@ fn ratchet_seed(seed: &mut [u8; 32], meta: u64, col: usize, branch: u8) {
     st[7] = 0x1F;
     st[16] = 0x8000_0000_0000_0000;
     seed.zeroize();
-    keccak_p1600_12_fast(&mut st);
+    keccak_p1600_12(&mut st);
     for i in 0..4 {
         seed[8 * i..8 * i + 8].copy_from_slice(&st[i].to_le_bytes());
     }
@@ -704,7 +606,7 @@ fn cr_hash_fps<const K: usize>(tag: u64, meta: u64, idx: u64, block: u128) -> [u
     st[4] = (block >> 64) as u64;
     st[5] = 0x1F;
     st[16] = 0x8000_0000_0000_0000;
-    keccak_p1600_12_fast(&mut st);
+    keccak_p1600_12(&mut st);
     let mut out = [0u64; K];
     let mut found = 0;
     let mut pos = 0;
@@ -720,7 +622,7 @@ fn cr_hash_fps<const K: usize>(tag: u64, meta: u64, idx: u64, block: u128) -> [u
         if found == K {
             return out;
         }
-        keccak_p1600_12_fast(&mut st);
+        keccak_p1600_12(&mut st);
         pos = 0;
     }
 }
@@ -812,7 +714,7 @@ impl IknpSender {
         let delta = self.delta;
         let mut alpha_pows = [Ext5::ZERO; FP_BITS];
         for r in 0..FP_BITS {
-            alpha_pows[r] = alpha_i.scale(1u64 << r);
+            alpha_pows[r] = alpha_i.mul_base_u64(1u64 << r);
         }
 
         let mut s_shares = vec![Ext5::ZERO; n_elems];
@@ -822,10 +724,12 @@ impl IknpSender {
             for r in 0..FP_BITS {
                 let idx = l * FP_BITS + r;
                 let q_row = q_rows[idx];
-                let q0 = Ext5(cr_hash_fps::<5>(TAG_COPEE_EXT5, meta, idx as u64, q_row));
-                let q1 = Ext5(cr_hash_fps::<5>(TAG_COPEE_EXT5, meta, idx as u64, q_row ^ delta));
-                s_acc = s_acc.sub(q0);
-                let tau = q0.sub(q1).add(alpha_pows[r]);
+                let q0 = Ext5::from_raw_u64s(cr_hash_fps::<5>(TAG_COPEE_EXT5, meta, idx as u64, q_row))
+                    .expect("canonical cr_hash_fps");
+                let q1 = Ext5::from_raw_u64s(cr_hash_fps::<5>(TAG_COPEE_EXT5, meta, idx as u64, q_row ^ delta))
+                    .expect("canonical cr_hash_fps");
+                s_acc -= q0;
+                let tau = (q0 - q1) + alpha_pows[r];
                 tau_msg.extend_from_slice(&tau.to_bytes());
             }
             s_shares[l] = s_acc;
@@ -1020,10 +924,11 @@ impl IknpReceiver {
             let mut acc = Ext5::ZERO;
             for r in 0..FP_BITS {
                 let idx = l * FP_BITS + r;
-                let tau = Ext5::from_bytes(&tau_msg[idx * 40..(idx + 1) * 40])?;
-                let tb = Ext5(cr_hash_fps::<5>(TAG_COPEE_EXT5, meta, idx as u64, self.pending_rows[idx]));
-                let u = if self.pending_bits[idx] == 0 { tb } else { tb.add(tau) };
-                acc = acc.add(u);
+                let tau = field::decode_ext5(&tau_msg[idx * 40..(idx + 1) * 40])?;
+                let tb = Ext5::from_raw_u64s(cr_hash_fps::<5>(TAG_COPEE_EXT5, meta, idx as u64, self.pending_rows[idx]))
+                    .expect("canonical cr_hash_fps");
+                let u = if self.pending_bits[idx] == 0 { tb } else { tb + tau };
+                acc += u;
             }
             out[l] = acc;
         }
@@ -1226,9 +1131,9 @@ impl PeerOleMesh {
             }
 
             for l in 0..n {
-                let mut m = alpha_i.scale(chunk[l]);
+                let mut m = alpha_i.mul_base_u64(chunk[l]);
                 for p in 0..n_peers {
-                    m = m.add(s_all[p][l]).add(r_all[p][l]);
+                    m = m + s_all[p][l] + r_all[p][l];
                 }
                 macs.push(m);
             }
@@ -1392,7 +1297,7 @@ pub(crate) fn decode_avec_bytes(bytes: &[u8], expected_len: usize) -> io::Result
     for i in 0..len {
         let off = 8 + i * 48;
         out.v.push(field::decode_fp(&bytes[off..off + 8])?);
-        out.m.push(Ext5::from_bytes(&bytes[off + 8..off + 48])?);
+        out.m.push(field::decode_ext5(&bytes[off + 8..off + 48])?);
     }
     Ok(out)
 }
@@ -1403,23 +1308,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::os::unix::net::UnixStream;
     use crate::wire::Link;
-
-    #[test]
-    fn register_keccak_matches_reference_turboshake_permutation() {
-        let mut rng = OsEntropy::open().unwrap();
-        let mut raw = [0u8; 200];
-        for _ in 0..500 {
-            rng.fill(&mut raw);
-            let mut a = [0u64; 25];
-            for i in 0..25 {
-                a[i] = u64::from_le_bytes(raw[8 * i..8 * i + 8].try_into().unwrap());
-            }
-            let mut b = a;
-            crate::turboshake::keccak_p1600_12(&mut a);
-            keccak_p1600_12_fast(&mut b);
-            assert_eq!(a, b);
-        }
-    }
 
     #[test]
     fn negacyclic_ntt_matches_schoolbook_polynomial_product() {
@@ -1579,7 +1467,7 @@ mod tests {
         tamper(&mut u_msg);
         let (s, tau) = sender.copee_send(alpha, vals.len(), &u_msg)?;
         let r = receiver.copee_recv(meta, vals.len(), &tau)?;
-        Ok((0..vals.len()).all(|l| s[l].add(r[l]) == alpha.scale(vals[l])))
+        Ok((0..vals.len()).all(|l| s[l] + r[l] == alpha.mul_base_u64(vals[l])))
     }
 
     #[test]
@@ -1695,8 +1583,8 @@ mod tests {
         let (s, tau) = snd.copee_send(alpha, vals.len(), &u_msg).unwrap();
         rcv.pending_bits[0] ^= 1;
         let r = rcv.copee_recv(meta, vals.len(), &tau).unwrap();
-        assert_eq!(s[0].add(r[0]), alpha.scale(vals[0] ^ 1));
-        assert_eq!(s[1].add(r[1]), alpha.scale(vals[1]));
+        assert_eq!(s[0] + r[0], alpha.mul_base_u64(vals[0] ^ 1));
+        assert_eq!(s[1] + r[1], alpha.mul_base_u64(vals[1]));
     }
 
     #[test]
@@ -1781,15 +1669,15 @@ mod tests {
                 .collect()
         });
 
-        let alpha = out.iter().fold(Ext5::ZERO, |acc, r| acc.add(r.0));
+        let alpha = out.iter().fold(Ext5::ZERO, |acc, r| acc + r.0);
         let mut want_dot1 = 0u64;
         let mut want_dot2 = 0u64;
         for k in 0..len {
             let x = out.iter().fold(0u64, |acc, r| field::add(acc, r.1[k]));
             let x2 = out.iter().fold(0u64, |acc, r| field::add(acc, r.2[k]));
             let y = out.iter().fold(0u64, |acc, r| field::add(acc, r.3[k]));
-            let mac = out.iter().fold(Ext5::ZERO, |acc, r| acc.add(r.4[k]));
-            assert_eq!(mac, alpha.scale(x));
+            let mac = out.iter().fold(Ext5::ZERO, |acc, r| acc + r.4[k]);
+            assert_eq!(mac, alpha.mul_base_u64(x));
             let z1 = out.iter().fold(0u64, |acc, r| field::add(acc, r.5[k]));
             let z2 = out.iter().fold(0u64, |acc, r| field::add(acc, r.6[k]));
             assert_eq!(z1, field::mul(x, y));

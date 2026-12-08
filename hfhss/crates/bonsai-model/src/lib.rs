@@ -513,6 +513,7 @@ mod tests {
             secret: None,
             fold_norm: false,
             norm_defer_in: None,
+            gdn_v_grouped: cfg.gdn_v_grouped,
         };
         let sites = Sites {
             conv_vb: fproj + FCW + 6,
@@ -926,7 +927,6 @@ mod tests {
     fn chunkbuf_rns_3pc_27b_geometry_parity_and_cost() {
         let (nk, nv, hd, w) = (16usize, 48usize, 128usize, 8usize);
         let steps = w + 2;
-        let gqa = nv / nk;
         let mut rng = Lcg64(0x27B_C0DE);
         let q: Vec<Vec<Vec<f64>>> = (0..nk).map(|_| (0..steps).map(|_| rng.unit_vec(hd)).collect()).collect();
         let k: Vec<Vec<Vec<f64>>> = (0..nk).map(|_| (0..steps).map(|_| rng.unit_vec(hd)).collect()).collect();
@@ -934,7 +934,7 @@ mod tests {
         let alpha: Vec<Vec<f64>> = (0..nv).map(|h| (0..steps).map(|t| if (t + h) % 7 == 3 { 0.003 } else { 0.998 }).collect()).collect();
         let beta: Vec<Vec<f64>> = (0..nv).map(|h| (0..steps).map(|t| 0.1 + 0.85 * (((t + 3 * h) * 19 % 100) as f64 / 100.0)).collect()).collect();
         let refs: Vec<Vec<Vec<f64>>> =
-            (0..nv).map(|h| exact_gdn_head_f64(&q[h / gqa], &k[h / gqa], &v[h], &alpha[h], &beta[h], hd).0).collect();
+            (0..nv).map(|h| exact_gdn_head_f64(&q[h % nk], &k[h % nk], &v[h], &alpha[h], &beta[h], hd).0).collect();
 
         let (sk, sd, sa) = ((1u64 << CHUNKBUF_F_K) as f64, (1u64 << CHUNKBUF_F_D) as f64, (1u64 << CHUNKBUF_F_A) as f64);
         let fx = |x: f64, s: f64| (x * s).round() as i128;
@@ -1517,5 +1517,155 @@ mod tests {
         assert!(spec.state_bit_eq(&seq), "multi-round speculative final state drifted from sequential!");
         assert_eq!(spec.flushes, 4);
         assert_eq!(spec.wraps, 0);
+    }
+
+    /// Verifies tiled GDN value-head pairing (`kh = h % nk`, NOT grouped `h / gqa`) across
+    /// `ChunkBufClear`, `model::gated_delta`, and 3PC `gdn_mixer_chunkbuf_r` vs `gdn_mixer_r`,
+    /// AND verifies `gdn_v_grouped = true` `ssm_out` head reordering on `ratio = 3` (27B) vs
+    /// exact no-op on `ratio = 1` (2B).
+    #[test]
+    fn gdn_tiled_head_pairing_and_v_grouped_ssm_out_reorder() {
+        // 1. Direct tiled pairing check on real 27B head counts (nk = 16, nv = 48, hd = 128).
+        let (nk, nv, hd, t) = (model::NK, model::NV, model::HD, 3usize);
+        let gqa = nv / nk;
+        assert_eq!(gqa, 3);
+        let mut rng = Lcg64(0x711E_D27B);
+        let q: Vec<Vec<Vec<f64>>> = (0..nk).map(|_| (0..t).map(|_| rng.unit_vec(hd)).collect()).collect();
+        let k: Vec<Vec<Vec<f64>>> = (0..nk).map(|_| (0..t).map(|_| rng.unit_vec(hd)).collect()).collect();
+        let v: Vec<Vec<Vec<f64>>> = (0..nv).map(|_| (0..t).map(|_| (0..hd).map(|_| rng.next_sym() * 0.4).collect()).collect()).collect();
+        let alpha: Vec<Vec<f64>> = (0..nv).map(|h| (0..t).map(|r| 0.8 + 0.15 * (((h + r) % 5) as f64 / 4.0)).collect()).collect();
+        let beta: Vec<Vec<f64>> = (0..nv).map(|h| (0..t).map(|r| 0.2 + 0.6 * (((h * 3 + r) % 7) as f64 / 6.0)).collect()).collect();
+
+        let mut cb = ChunkBufClear::new(nk, nv, hd, ChunkBufConfig::with_chunk_size(8));
+        let mut q_flat = vec![0f32; t * nk * hd];
+        let mut k_flat = vec![0f32; t * nk * hd];
+        let mut v_flat = vec![0f32; t * nv * hd];
+        let mut b_flat = vec![0f32; t * nv];
+        let mut g_flat = vec![0f32; t * nv];
+        let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
+        let mut cb_outs = Vec::with_capacity(t);
+        for r in 0..t {
+            let mut qr = Vec::with_capacity(nk * hd);
+            let mut kr = Vec::with_capacity(nk * hd);
+            let mut vr = Vec::with_capacity(nv * hd);
+            let mut ar = Vec::with_capacity(nv);
+            let mut br = Vec::with_capacity(nv);
+            for kh in 0..nk {
+                for i in 0..hd {
+                    qr.push(q[kh][r][i]);
+                    kr.push(k[kh][r][i]);
+                    q_flat[r * nk * hd + kh * hd + i] = (q[kh][r][i] * inv_sqrt_hd) as f32;
+                    k_flat[r * nk * hd + kh * hd + i] = k[kh][r][i] as f32;
+                }
+            }
+            for h in 0..nv {
+                for i in 0..hd {
+                    vr.push(v[h][r][i]);
+                    v_flat[r * nv * hd + h * hd + i] = v[h][r][i] as f32;
+                }
+                ar.push(alpha[h][r]);
+                br.push(beta[h][r]);
+                b_flat[r * nv + h] = beta[h][r] as f32;
+                g_flat[r * nv + h] = alpha[h][r].ln() as f32;
+            }
+            cb_outs.push(cb.step_layer_f64(&qr, &kr, &vr, &ar, &br));
+        }
+
+        let gd = model::gated_delta(&q_flat, &k_flat, &v_flat, &b_flat, &g_flat, t);
+        let mut wrong_cos_min = 1.0f64;
+        let mut wrong_rel_l2_min = f64::INFINITY;
+        for h in 0..nv {
+            let (tiled_ref, _) = exact_gdn_head_f64(&q[h % nk], &k[h % nk], &v[h], &alpha[h], &beta[h], hd);
+            let (grouped_wrong, _) = exact_gdn_head_f64(&q[h / gqa], &k[h / gqa], &v[h], &alpha[h], &beta[h], hd);
+            let cb_last = &cb_outs[t - 1][h * hd..(h + 1) * hd];
+            let gd_last: Vec<f64> = gd[(t - 1) * nv * hd + h * hd..(t - 1) * nv * hd + (h + 1) * hd]
+                .iter()
+                .map(|&x| x as f64 * (hd as f64).sqrt())
+                .collect();
+            assert!(cos_f64(cb_last, &tiled_ref[t - 1]) > 0.9999, "ChunkBufClear head {h} must match tiled h%nk");
+            assert!(cos_f64(&gd_last, &tiled_ref[t - 1]) > 0.9999, "model::gated_delta head {h} must match tiled h%nk");
+            if h % nk != h / gqa {
+                wrong_cos_min = wrong_cos_min.min(cos_f64(cb_last, &grouped_wrong[t - 1]));
+                wrong_rel_l2_min = wrong_rel_l2_min.min(rel_l2_f64(cb_last, &grouped_wrong[t - 1]));
+            }
+        }
+        assert!(
+            wrong_cos_min < 0.0 && wrong_rel_l2_min > 0.05,
+            "tiled h%nk and grouped h/gqa must clearly diverge: wrong_cos_min={wrong_cos_min:.4} wrong_rel_l2_min={wrong_rel_l2_min:.4}"
+        );
+
+        // 2. Verify `reorder_gdn_v_for_ssm_out` and `BonsaiConfig::gdn_ssm_out_src_head` on 27B vs 2B.
+        let c27 = BonsaiConfig::bonsai_27b();
+        assert!(c27.gdn_v_grouped);
+        assert_eq!(c27.gdn_key_head(17), 1);
+        assert_eq!(c27.gdn_ssm_out_src_head(0), 0);
+        assert_eq!(c27.gdn_ssm_out_src_head(1), 16);
+        assert_eq!(c27.gdn_ssm_out_src_head(2), 32);
+        assert_eq!(c27.gdn_ssm_out_src_head(3), 1);
+        assert_eq!(c27.gdn_ssm_out_src_head(4), 17);
+        assert_eq!(c27.gdn_ssm_out_src_head(5), 33);
+
+        let c2b = BonsaiConfig::bonsai_2b();
+        assert!(!c2b.gdn_v_grouped);
+        for h in 0..c2b.linear_num_value_heads {
+            assert_eq!(c2b.gdn_key_head(h), h);
+            assert_eq!(c2b.gdn_ssm_out_src_head(h), h);
+        }
+        let sample_2b: Vec<f32> = (0..16 * 128).map(|i| i as f32).collect();
+        assert_eq!(
+            model::reorder_gdn_v_for_ssm_out(&sample_2b, 1, 16, 16, 128, true),
+            sample_2b,
+            "ratio == 1 (2B) must be an exact no-op even if gdn_v_grouped is true"
+        );
+
+        // 3. Full 3PC GDN mixer (`gdn_mixer_chunkbuf_r` vs `gdn_mixer_r`) with ratio = 3 & gdn_v_grouped = true vs false.
+        let mut cfg_grouped = BonsaiConfig::tiny_test();
+        cfg_grouped.linear_num_key_heads = 2;
+        cfg_grouped.linear_num_value_heads = 6; // 3:1 GDN ratio like 27B
+        cfg_grouped.linear_head_dim = 128;
+        cfg_grouped.gdn_v_grouped = true;
+        let mut cfg_tiled = cfg_grouped.clone();
+        cfg_tiled.gdn_v_grouped = false;
+
+        let d = cfg_grouped.hidden_size;
+        let seq_t = 3usize;
+        let mut st = Stream::new(&[0x55u8; 32], "gdn/vgrouped/x", 0);
+        let x_i128: Vec<i128> = (0..seq_t * d)
+            .map(|_| (st.below(1 << 22) as i128) - (1 << 21))
+            .collect();
+
+        let run_pair = |cfg: BonsaiConfig, x_vals: Vec<i128>| {
+            run_three(move |mut p| {
+                let (plan, pr) = synth_gdn_plan_and_planr(&cfg, 0);
+                let x_aw = Aw::<ZmExt2>::from(&p.pair_value_ext2(0, 1, &x_vals));
+                let mut cb = ChunkBufRns::<ZmExt2>::for_config_with(&cfg, ChunkBufConfig::with_chunk_size(8));
+                let mut past = GdnPast::<ZmExt2>::for_config(&cfg);
+                let y_cb = gdn_mixer_chunkbuf_r(&mut p, &plan, &pr, &x_aw, &mut cb, false);
+                let y_past = gdn_mixer_r(&mut p, &plan, &pr, &x_aw, &mut past, false);
+                p.flush();
+                (open_zm(&mut p, &y_cb), open_zm(&mut p, &y_past))
+            })
+        };
+        let res_g = run_pair(cfg_grouped, x_i128.clone());
+        let res_t = run_pair(cfg_tiled, x_i128.clone());
+        let g_cb: Vec<f64> = res_g[0].0.as_ref().unwrap().iter().map(|&v| v as f64).collect();
+        let g_past: Vec<f64> = res_g[0].1.as_ref().unwrap().iter().map(|&v| v as f64).collect();
+        let t_cb: Vec<f64> = res_t[0].0.as_ref().unwrap().iter().map(|&v| v as f64).collect();
+        let attn_g: Vec<f64> = g_cb.iter().zip(&x_i128).map(|(&y, &x)| y - x as f64).collect();
+        let attn_t: Vec<f64> = t_cb.iter().zip(&x_i128).map(|(&y, &x)| y - x as f64).collect();
+        assert!(
+            cos_f64(&g_cb, &g_past) > 0.999,
+            "3PC ChunkBuf and GdnPast must agree with gdn_v_grouped=true & ratio=3: cos={}",
+            cos_f64(&g_cb, &g_past)
+        );
+        assert_ne!(
+            res_g[0].0, res_t[0].0,
+            "gdn_v_grouped=true must reorder ssm_out inputs when ratio=3"
+        );
+        assert!(
+            cos_f64(&attn_g, &attn_t) < 0.99,
+            "gdn_v_grouped=true vs false must produce distinct ssm_out outputs: cos={}",
+            cos_f64(&attn_g, &attn_t)
+        );
     }
 }

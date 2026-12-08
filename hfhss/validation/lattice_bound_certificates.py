@@ -317,6 +317,11 @@ def share_sum(share, k):
     return out
 
 
+def cbd_weights(eta):
+    """Weights of `CBD(eta)` on `[-eta, eta]` (`Views.cbdPmf (2 eta)` in Lean, total `4^eta`)."""
+    return [math.comb(2 * eta, k) for k in range(2 * eta + 1)]
+
+
 def variance(w):
     c = (len(w) - 1) // 2
     return Fr(sum(x * (i - c) ** 2 for i, x in enumerate(w)), sum(w))
@@ -352,6 +357,10 @@ EVERYDAY80_MUST_MEET = ("ev80Planes5",)
 VIEW = {"joint": 3, "oneCorrupt": 2, "twoCorrupt": 1}
 TARGET_BITS = 128
 EVERYDAY80_TARGET_BITS = 80
+# `StreamReinsPIRe` `Everyday80`: 83 bits after the ~1-bit ring-isometry hybrid shave (ePrint 2026/279, 2026/366).
+STREAM_EV80_TARGET_BITS = 84
+# `STREAM_SECRET_CBD_ETA` of `crates/dark-pouw/src/stream_reinspire.rs`: the session secret is `CBD(8)`.
+STREAM_SECRET_CBD_ETA = 8
 
 
 def witness_ok(P, kannan, m, b):
@@ -757,18 +766,20 @@ def ring_groups():
          "`private_finetune::fhe30_lora_params(Everyday80)` (`ring_n = 256`, `Chain::rns30(256, 3, 1)`, `N = 4608`)",
          None),
     ]
+    secret_w = cbd_weights(STREAM_SECRET_CBD_ETA)
+    secret_var = Fr(STREAM_SECRET_CBD_ETA, 2)
     stream_reinspire58 = [
         ("streamEv80_58b", Q_STREAM58, 2048, Fr(2, 3), Fr(128, 1), [1, 1, 1], "(Views.cbdPmf 256)", 4096,
-         "`StreamReinsPIRe` `Everyday80` 58-bit shipped profile (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, `CBD(256)`, `|Aut| = 4096`)",
+         "`StreamReinsPIRe` `Everyday80` 58-bit historical baseline (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, uniform ternary secret, `CBD(256)` error, `|Aut| = 4096`; superseded by `CBD(512)` error and `CBD(8)` secret)",
          None, STREAM_MODELS, EVERYDAY80_TARGET_BITS),
-        ("streamEv80_58b_eta512", Q_STREAM58, 2048, Fr(2, 3), Fr(256, 1), [1, 1, 1], "(Views.cbdPmf 512)", 4096,
-         "`StreamReinsPIRe` `Everyday80` 58-bit flooded-noise variant (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, `CBD(512)`, `|Aut| = 4096`; >= 80b even under Lean conservative hybrid floor)",
-         None, STREAM_MODELS, EVERYDAY80_TARGET_BITS),
+        ("streamEv80_58b_eta512", Q_STREAM58, 2048, secret_var, Fr(256, 1), secret_w, "(Views.cbdPmf 512)", 4096,
+         "`StreamReinsPIRe` `Everyday80` 58-bit shipped profile (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, `CBD(8)` secret, `CBD(512)` error, `|Aut| = 4096`; >= 84b, i.e. >= 83b after the ring-isometry hybrid shave)",
+         None, STREAM_MODELS, STREAM_EV80_TARGET_BITS),
         ("streamEv80_58b_eta20", Q_STREAM58, 2048, Fr(2, 3), Fr(10, 1), [1, 1, 1], "(Views.cbdPmf 20)", 4096,
-         "`StreamReinsPIRe` `Everyday80` 58-bit historical baseline (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, `CBD(20)`, `|Aut| = 4096`; below 80b under `0.257 beta`, superseded by `CBD(256)`)",
+         "`StreamReinsPIRe` `Everyday80` 58-bit historical baseline (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, uniform ternary secret, `CBD(20)` error, `|Aut| = 4096`; below 80b under `0.257 beta`, superseded by `CBD(256)`)",
          None, STREAM_MODELS, EVERYDAY80_TARGET_BITS),
-        ("streamStd128_58b", Q_STREAM58, 4096, Fr(2, 3), Fr(128, 1), [1, 1, 1], "(Views.cbdPmf 256)", 8192,
-         "`StreamReinsPIRe` `Standard128` 58-bit shipped profile (`n = 4096`, `q = 2^58 - 9*2^28 + 1`, `CBD(256)`, `|Aut| = 8192`)",
+        ("streamStd128_58b", Q_STREAM58, 4096, secret_var, Fr(128, 1), secret_w, "(Views.cbdPmf 256)", 8192,
+         "`StreamReinsPIRe` `Standard128` 58-bit shipped profile (`n = 4096`, `q = 2^58 - 9*2^28 + 1`, `CBD(8)` secret, `CBD(256)` error, `|Aut| = 8192`)",
          None, STREAM_MODELS, TARGET_BITS),
         ("streamStd128_58b_splitOneHonest", Q_STREAM58, 4096, Fr(2, 3), Fr(1, 2), [1, 1, 1], "(Views.cbdPmf 1)", 8192,
          "`StreamReinsPIRe` `Standard128` 58-bit `(N - 1)`-corrupt split-key view (`1` honest ternary secret share + `CBD(1)` honest noise share remaining, `|Aut| = 8192`)",
@@ -787,11 +798,12 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, *rest):
     out.append(f"\n/-! ## `{name}`: {note}\n\n`q = {q}`, `n = {n}`, `|Aut| = {aut}`. -/\n")
     out.append(f"def {name}.params : LweParams := {lean_params(P)}")
     out.append(f"def {name}.weights : List Nat := {lean_list(w)}")
-    if w == [1, 1, 1] and noise.startswith("(Views.cbdPmf "):
+    if noise.startswith("(Views.cbdPmf "):
+        secret_proof = "Views.variance_uniformTernary" if w == [1, 1, 1] else "by decide +kernel"
         if se.denominator == 1:
-            dist_proof = f"⟨Views.variance_uniformTernary, Views.variance_cbdPmf_even {se.numerator}⟩"
+            dist_proof = f"⟨{secret_proof}, Views.variance_cbdPmf_even {se.numerator}⟩"
         else:
-            dist_proof = f"⟨Views.variance_uniformTernary, Views.variance_cbdPmf {se.numerator}⟩"
+            dist_proof = f"⟨{secret_proof}, Views.variance_cbdPmf {se.numerator}⟩"
     else:
         dist_proof = "by decide +kernel"
     out.append(f"\ntheorem {name}.dist : Views.VarOK {name}.params {name}.weights {noise} :=\n  {dist_proof}")

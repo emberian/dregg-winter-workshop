@@ -62,6 +62,7 @@ CMLWE_SAMPLE_CAP = 1 << 16
 PT6_SINGLE_KEY_ROW_CAP = 1 << 24  # crates/dark-pouw/src/subring_ct_pt.rs: entries SeededPt6ActCt::encrypt may produce per key
 PT6_JOINT_KEY_ROW_CAP = 1 << 24  # same file: entries the 3-custodian encryption may produce per joint key
 TM_SECRET_ROW_CAP = 1 << 24  # validation/src/custody.rs: rows one connector secret may encrypt
+STREAM_SECRET_CBD_ETA = 8  # crates/dark-pouw/src/stream_reinspire.rs: StreamReinsPIRe session secret CBD(8)
 
 # Per-custodian share distributions (exact pmfs) and what each view leaves the attacker.
 UNIFORM_TERNARY_PMF = {-1: 1.0 / 3.0, 0: 1.0 / 3.0, 1: 1.0 / 3.0}
@@ -172,6 +173,11 @@ def cn11_simulate(logr: list[float], beta: int, tours: int = 1500) -> list[float
 
 def ternary_hw_var(p_nonzero: float) -> float:
     return p_nonzero  # values in {-1, 0, 1} with P(+-1) = p_nonzero / 2 each
+
+
+def cbd_pmf(eta: int) -> dict:
+    """Exact pmf of the centred binomial `CBD(eta)` on `[-eta, eta]`."""
+    return {k - eta: math.comb(2 * eta, k) / 4.0 ** eta for k in range(2 * eta + 1)}
 
 
 def share_sum_pmf(share: dict, honest: int) -> dict:
@@ -323,29 +329,36 @@ def param_sets() -> list[dict]:
             note="Everyday80 one-corrupt threat model (>= 80b opt-in)",
         ))
     # StreamReinsPIRe-PTQ1 over Z[X]/(X^n + 1) (`|Aut| = 2n` via Z_{2n}^* Galois group):
-    # 58-bit canonical prime Q_STREAM58 = 2^58 - 9*2^28 + 1 (`Ev80` n=2048 & `Std128` n=4096) with
-    # shipped `STREAM_CBD_ETA = 256` (`Var = 128`, `sigma = sqrt(128) ~ 11.31`), flooded `eta = 512`
-    # variant, historical `eta = 20` baseline, `Std128L127` (`q = P_AUX`), and `(N - 1)`-corrupt
-    # split-key view (`1` honest ternary share + `CBD(1)` remaining).
-    for label, n, q_val, eta, delta_bits, thresh, note in (
-        ("stream_reinspire_ev80_58b", 2048, Q_STREAM58, 256, 27, False,
-         "StreamReinsPIRe Everyday80 58b shipped (n = 2048, q = 2^58 - 9*2^28 + 1, CBD(256), |Aut| = 4096; >= 80.2b quantum hybrid)"),
-        ("stream_reinspire_ev80_58b_eta512", 2048, Q_STREAM58, 512, 28, False,
-         "StreamReinsPIRe Everyday80 58b flooded-noise variant (CBD(512), >= 80.1b even under Lean conservative hybrid bound)"),
-        ("stream_reinspire_ev80_58b_eta20", 2048, Q_STREAM58, 20, 25, False,
-         "StreamReinsPIRe Everyday80 58b historical baseline (CBD(20); 76.6b quantum hybrid < 80b, superseded by CBD(256))"),
-        ("stream_reinspire_std128_58b", 4096, Q_STREAM58, 256, 28, False,
-         "StreamReinsPIRe Standard128 58b shipped (n = 4096, q = 2^58 - 9*2^28 + 1, CBD(256), |Aut| = 8192)"),
-        ("stream_reinspire_std128_l127", 4096, P_AUX_STREAM, 256, 28, False,
-         "StreamReinsPIRe Std128L127 sizing row (n = 4096, q = P_AUX ~ 2^60.87, CBD(256), |Aut| = 8192)"),
-        ("stream_reinspire_std128_58b_split_one_honest", 4096, Q_STREAM58, 1, 24, True,
+    # 58-bit canonical prime Q_STREAM58 = 2^58 - 9*2^28 + 1 (`Ev80` n=2048 & `Std128` n=4096). Shipped:
+    # session secret `CBD(STREAM_SECRET_CBD_ETA = 8)` (`Var = 4`), error `CBD(512)` on `Everyday80` and
+    # `CBD(256)` on `Standard128` / `Std128L127` (`q = P_AUX`). Historical uniform-ternary-secret baselines
+    # (`CBD(256)`, `CBD(20)` error at n = 2048) and the `(N - 1)`-corrupt split-key view (`1` honest ternary
+    # share + `CBD(1)` remaining) keep the ternary secret they describe.
+    stream_secret = cbd_pmf(STREAM_SECRET_CBD_ETA)
+    for label, n, q_val, sec, eta, delta_bits, thresh, note in (
+        ("stream_reinspire_ev80_58b", 2048, Q_STREAM58, None, 256, 27, False,
+         "StreamReinsPIRe Everyday80 58b historical baseline (n = 2048, q = 2^58 - 9*2^28 + 1, uniform ternary secret, CBD(256), |Aut| = 4096)"),
+        ("stream_reinspire_ev80_58b_eta512", 2048, Q_STREAM58, stream_secret, 512, 28, False,
+         "StreamReinsPIRe Everyday80 58b shipped (CBD(8) secret, CBD(512) error; >= 83b quantum after the ring-isometry shave)"),
+        ("stream_reinspire_ev80_58b_eta20", 2048, Q_STREAM58, None, 20, 25, False,
+         "StreamReinsPIRe Everyday80 58b historical baseline (uniform ternary secret, CBD(20); 76.6b quantum hybrid < 80b)"),
+        ("stream_reinspire_std128_58b", 4096, Q_STREAM58, stream_secret, 256, 28, False,
+         "StreamReinsPIRe Standard128 58b shipped (n = 4096, q = 2^58 - 9*2^28 + 1, CBD(8) secret, CBD(256), |Aut| = 8192)"),
+        ("stream_reinspire_std128_l127", 4096, P_AUX_STREAM, stream_secret, 256, 28, False,
+         "StreamReinsPIRe Std128L127 sizing row (n = 4096, q = P_AUX ~ 2^60.87, CBD(8) secret, CBD(256), |Aut| = 8192)"),
+        ("stream_reinspire_std128_58b_split_one_honest", 4096, Q_STREAM58, None, 1, 24, True,
          "StreamReinsPIRe Standard128 58b (N - 1)-corrupt split-key view (1 honest ternary share + CBD(1) remaining)"),
     ):
+        if sec is None:
+            secret = dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0, pmf=UNIFORM_TERNARY_PMF)
+        else:
+            secret = dict(kind=f"cbd{STREAM_SECRET_CBD_ETA}", var=STREAM_SECRET_CBD_ETA / 2.0, p_nonzero=1 - sec[0], pmf=sec)
         sets.append(dict(
             name=f"darkpouw_{label}",
-            source="crates/dark-pouw/src/stream_reinspire.rs (StreamParams, Q_STREAM = 2^58 - 9*2^28 + 1, STREAM_CBD_ETA = 256)",
+            source="crates/dark-pouw/src/stream_reinspire.rs (StreamParams, Q_STREAM = 2^58 - 9*2^28 + 1, "
+                   "STREAM_SECRET_CBD_ETA = 8, STREAM_CBD_ETA = 512, STREAM_CBD_ETA_STD128 = 256)",
             ring=f"Z[X]/(X^{n}+1)", ny=None, aut_order=2 * n, n=n, q=q_val, sample_cap=1 << 24,
-            secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0, pmf=UNIFORM_TERNARY_PMF),
+            secret=secret,
             error=dict(kind=f"cbd{eta}", var=eta / 2.0, support=2 * eta + 1),
             plaintext=dict(t=None, delta=1 << delta_bits), threshold_decryption=thresh,
             note=note,

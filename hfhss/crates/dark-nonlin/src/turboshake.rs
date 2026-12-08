@@ -1,8 +1,10 @@
 //! RFC 9861 `TurboSHAKE128` (12-round Keccak-p[1600, 12], rate 168 bytes),
 //! 4-way SIMD-vectorizable `keccak_p1600_12_x4`, and zero-alloc GGM PRG expanders.
 
-pub use hfhss_wire::keccak::keccak_p12 as keccak_p1600_12;
-use hfhss_wire::keccak::RC12;
+pub use hfhss_wire::keccak::{
+    keccak_p12 as keccak_p1600_12, turboshake128, turboshake256, RC12,
+};
+use hfhss_wire::fp61::P61;
 const RHO: [u32; 24] = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
 const PI: [usize; 24] = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
 
@@ -135,34 +137,6 @@ pub fn keccak_p1600_12_x4_portable(st: &mut [[u64; 4]; 25]) {
     }
 }
 
-pub fn turboshake128(input: &[u8], domain: u8, out: &mut [u8]) {
-    const RATE: usize = 168;
-    let mut st = [0u64; 25];
-    let mut off = 0usize;
-    while off + RATE <= input.len() {
-        for (i, lane) in st.iter_mut().enumerate().take(21) {
-            *lane ^= u64::from_le_bytes(input[off + 8 * i..off + 8 * i + 8].try_into().unwrap());
-        }
-        keccak_p1600_12(&mut st);
-        off += RATE;
-    }
-    let mut pad = [0u8; RATE];
-    let rem = input.len() - off;
-    pad[..rem].copy_from_slice(&input[off..]);
-    pad[rem] ^= domain;
-    pad[RATE - 1] ^= 0x80;
-    for (i, lane) in st.iter_mut().enumerate().take(21) {
-        *lane ^= u64::from_le_bytes(pad[8 * i..8 * i + 8].try_into().unwrap());
-    }
-    let mut written = 0usize;
-    while written < out.len() {
-        keccak_p1600_12(&mut st);
-        let take = (out.len() - written).min(RATE);
-        for i in 0..take { out[written + i] = (st[i / 8] >> (8 * (i % 8))) as u8; }
-        written += take;
-    }
-}
-
 #[inline]
 pub fn prg_ggm_children(seed: &[u8; 16], domain_tag: u8) -> ([u8; 16], bool, [u8; 16], bool, u64, u64) {
     let mut st = [0u64; 25];
@@ -239,37 +213,6 @@ pub fn prg_block25(seed: &[u8; 16], tag1: u64, tag2: u64) -> [u64; 25] {
     st
 }
 
-/// RFC 9861 `TurboSHAKE256` (`Keccak-p[1600, 12]`, rate `136` bytes = `17` lanes, 256-bit security).
-pub fn turboshake256(input: &[u8], domain: u8, out: &mut [u8]) {
-    const RATE: usize = 136;
-    let mut st = [0u64; 25];
-    let mut off = 0usize;
-    while off + RATE <= input.len() {
-        for (i, lane) in st.iter_mut().enumerate().take(17) {
-            *lane ^= u64::from_le_bytes(input[off + 8 * i..off + 8 * i + 8].try_into().unwrap());
-        }
-        keccak_p1600_12(&mut st);
-        off += RATE;
-    }
-    let mut pad = [0u8; RATE];
-    let rem = input.len() - off;
-    pad[..rem].copy_from_slice(&input[off..]);
-    pad[rem] ^= domain;
-    pad[RATE - 1] ^= 0x80;
-    for (i, lane) in st.iter_mut().enumerate().take(17) {
-        *lane ^= u64::from_le_bytes(pad[8 * i..8 * i + 8].try_into().unwrap());
-    }
-    let mut written = 0usize;
-    while written < out.len() {
-        keccak_p1600_12(&mut st);
-        let take = (out.len() - written).min(RATE);
-        for i in 0..take {
-            out[written + i] = (st[i / 8] >> (8 * (i % 8))) as u8;
-        }
-        written += take;
-    }
-}
-
 /// Domain-separated `TurboSHAKE256` byte expander with injective length-prefixed `(seed, label, counter)` framing.
 pub fn ts256_domain_bytes<const N: usize>(seed: &[u8], label: &[u8], counter: u64) -> [u8; N] {
     let mut inp = [0u8; 136];
@@ -315,7 +258,6 @@ pub fn ts256_domain_words<const N: usize>(seed: &[u8], label: &[u8], counter: u6
 /// Domain-separated zero-alloc `TurboSHAKE256` rejection-sampled exact uniform `Fp61` expander (`0` bias, `0` heap alloc).
 #[inline]
 pub fn ts256_fp61_vec<const N: usize>(seed: &[u8], label: &[u8], counter: u64) -> [u64; N] {
-    const P61: u64 = (1u64 << 61) - (1u64 << 54) + 1;
     const MASK61: u64 = (1u64 << 61) - 1;
     let mut pad = [0u8; 136];
     assert!(seed.len() + label.len() + 16 < 136, "seed + label exceeds single-block TurboSHAKE256 rate");

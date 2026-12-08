@@ -18,7 +18,7 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `streamEv80_58b`: `StreamReinsPIRe` `Everyday80` 58-bit shipped profile (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, `CBD(256)`, `|Aut| = 4096`)
+/-! ## `streamEv80_58b`: `StreamReinsPIRe` `Everyday80` 58-bit historical baseline (`n = 2048`, `q = 2^58 - 9*2^28 + 1`, uniform ternary secret, `CBD(256)` error, `|Aut| = 4096`; superseded by `CBD(512)` error and `CBD(8)` secret)
 
 `q = 288230373735792641`, `n = 2048`, `|Aut| = 4096`. -/
 
