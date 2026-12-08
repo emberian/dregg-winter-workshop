@@ -12,8 +12,9 @@
 //!    matching `PanZk/Layerless/SpineTransition.lean §4`.
 //! 3. **Orchard reorg-invariant nullifier derivation** (`rho_j = TurboShake12("RHO" || nf_in_0 || j)`,
 //!    `nf = TurboShake12("NF" || nk || rho)`) batch-inserted into [`SortedGapTree`] (`(nft_root,
-//!    nft_next_free)`) plus a sparse 4-ary `TurboShake12` Tiered Commitment Tree ([`Tct4`]) for
-//!    `tct_root`.
+//!    nft_next_free)`) plus a Merkle Mountain Range ([`MmrPeaks`], `PanZk/Layerless/Mmr.lean`) for
+//!    `tct_root`: the node keeps only the peaks, and note owners roll their own [`MmrWitness`]es
+//!    forward from published block commitments.
 //! 4. **Public committee-free `DPWT` useful-inference checkpoints** via `dark-pouw`:
 //!    era-gated [`BondedWorkerSet`] (`active_since_era + 1 <= current_era`, `eta == 0` 1-pass),
 //!    canonical [`WeightRegistry`] Merkle membership against `weight_registry_root`, strict Ed448
@@ -22,7 +23,7 @@
 //!    count).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 use dark_pouw::chain::{
@@ -81,7 +82,6 @@ pub const PERMUTED_CONSERVATION_K4_SLBC_SHA256: &str =
 const PROTOCOL_CONSERVATION_K4: &[u8] = b"panzk-zkvm/layerless-conservation-k4/v1";
 const CONTEXT_PERMUTED_CONSERVATION: &[u8] = b"panzk-zkvm/layerless-permuted-conservation-k4/v1";
 const DOMAIN_SPINE_HASH: u8 = 0x1F;
-const DOMAIN_TCT_NODE: u8 = 0x1D;
 const TAG_RHO: &[u8] = b"RHO";
 const TAG_NF: &[u8] = b"NF";
 /// Canonical 11-byte ASCII tag for authenticated intra-batch ephemeral note commitments
@@ -95,8 +95,8 @@ pub const DEFAULT_MORTAL_WINDOW_ERAS: u64 = 64;
 /// `(64, 16)`), protecting anonymity-set thickness and shrinking `MortalRingCommit` state `16x`.
 pub const DEFAULT_MORTAL_BUCKET_STRIDE: u64 = 16;
 
-/// Maximum depth supported by the 4-ary Tiered Commitment Tree (`4^16 = 2^32` commitments).
-pub const MAX_TCT4_DEPTH: usize = 16;
+/// Largest supported `log2` of the commitment accumulator's capacity.
+pub const MAX_TCT_LOG2_CAPACITY: u32 = 48;
 
 static PINNED_CONSERVATION_K4: OnceLock<WordCircuitBundle> = OnceLock::new();
 static PINNED_PERMUTED_CONSERVATION_K4: OnceLock<LoadedSlabCircuit> = OnceLock::new();
@@ -210,6 +210,8 @@ pub enum SpineError {
     NftBatchRejected(String),
     NftError(GapNftError),
     FeeExcessOverflow,
+    /// The block's turns burn more than `u64::MAX` in fees.
+    BurnedFeeOverflow,
     HeightOverflow,
     CumWorkOverflow,
     DpwtRejected(DpwtReject),
@@ -541,7 +543,8 @@ pub struct SpineParams {
     pub mortal_window_eras: u64,
     pub mortal_bucket_stride: u64,
     pub nft_depth: usize,
-    pub tct_depth: usize,
+    /// The commitment accumulator holds at most `2^tct_log2_capacity` commitments.
+    pub tct_log2_capacity: u32,
     pub zk_profile: BinZkProfile,
     pub zk_pcs_mode: ZkPcsMode,
 }
@@ -560,8 +563,8 @@ impl SpineParams {
         if self.mortal_bucket_stride == 0 {
             return Err(SpineError::InvalidParams("mortal_bucket_stride must be positive"));
         }
-        if self.tct_depth == 0 || self.tct_depth > MAX_TCT4_DEPTH {
-            return Err(SpineError::InvalidParams("tct_depth out of range 1..=16"));
+        if self.tct_log2_capacity == 0 || self.tct_log2_capacity > MAX_TCT_LOG2_CAPACITY {
+            return Err(SpineError::InvalidParams("tct_log2_capacity out of range 1..=48"));
         }
         Ok(())
     }
@@ -928,163 +931,10 @@ pub fn next_era_ring(
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4. Sparse 4-ary `TurboShake12` Tiered Commitment Tree (`Tct4`)
+// 4. Merkle Mountain Range commitment accumulator (`PanZk/Layerless/Mmr.lean`)
 // ---------------------------------------------------------------------------------------------
 
-const TCT4_EMPTY_LEAF: Digest50 = [0u8; DIGEST_BYTES];
-
-/// Domain-separated 4-ary internal node hash `TurboShake12("TCT4_NODE_V1" || c0 || c1 || c2 || c3)`.
-pub fn hash_tct4_node(children: &[Digest50; 4]) -> Digest50 {
-    let mut pre = [0u8; 12 + 4 * DIGEST_BYTES];
-    pre[..12].copy_from_slice(b"TCT4_NODE_V1");
-    for (k, child) in children.iter().enumerate() {
-        pre[12 + k * DIGEST_BYTES..12 + (k + 1) * DIGEST_BYTES].copy_from_slice(child);
-    }
-    let mut out = [0u8; DIGEST_BYTES];
-    turboshake256(&pre, DOMAIN_TCT_NODE, &mut out);
-    out
-}
-
-/// 4-ary Merkle inclusion opening for one note commitment in [`Tct4`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Tct4Opening {
-    pub position: u64,
-    /// Per level from leaf (`0`) up to `depth - 1`: the 3 sibling digests in ascending child order.
-    pub siblings: Vec<[Digest50; 3]>,
-}
-
-/// Sparse append-only 4-ary `TurboShake12` Tiered Commitment Tree for `NecessityState.tct_root`.
-#[derive(Clone, Debug)]
-pub struct Tct4 {
-    depth: usize,
-    next_pos: u64,
-    zero_hashes: Vec<Digest50>,
-    nodes: HashMap<(usize, u64), Digest50>,
-}
-
-impl Tct4 {
-    pub fn new(depth: usize) -> Result<Self, SpineError> {
-        if depth == 0 || depth > MAX_TCT4_DEPTH {
-            return Err(SpineError::InvalidParams("tct_depth out of range 1..=16"));
-        }
-        let mut zero_hashes = Vec::with_capacity(depth + 1);
-        zero_hashes.push(TCT4_EMPTY_LEAF);
-        for _ in 0..depth {
-            let z = *zero_hashes.last().unwrap();
-            zero_hashes.push(hash_tct4_node(&[z, z, z, z]));
-        }
-        Ok(Self { depth, next_pos: 0, zero_hashes, nodes: HashMap::new() })
-    }
-
-    pub fn depth(&self) -> usize {
-        self.depth
-    }
-
-    pub fn capacity(&self) -> u64 {
-        1u64 << (2 * self.depth)
-    }
-
-    pub fn len(&self) -> u64 {
-        self.next_pos
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.next_pos == 0
-    }
-
-    pub fn root(&self) -> Digest50 {
-        self.node_hash(self.depth, 0)
-    }
-
-    fn node_hash(&self, level: usize, idx: u64) -> Digest50 {
-        self.nodes.get(&(level, idx)).copied().unwrap_or(self.zero_hashes[level])
-    }
-
-    /// Append one note commitment and update the root path.
-    pub fn append(&mut self, cm: Digest50) -> Result<u64, SpineError> {
-        if self.next_pos >= self.capacity() {
-            return Err(SpineError::TctFull);
-        }
-        let pos = self.next_pos;
-        self.next_pos += 1;
-        let mut idx = pos;
-        let mut cur = cm;
-        self.nodes.insert((0, idx), cur);
-        for level in 0..self.depth {
-            let parent = idx >> 2;
-            let base = parent << 2;
-            let slot = (idx & 3) as usize;
-            let mut children = [
-                self.node_hash(level, base),
-                self.node_hash(level, base + 1),
-                self.node_hash(level, base + 2),
-                self.node_hash(level, base + 3),
-            ];
-            children[slot] = cur;
-            cur = hash_tct4_node(&children);
-            self.nodes.insert((level + 1, parent), cur);
-            idx = parent;
-        }
-        Ok(pos)
-    }
-
-    /// Append a batch of commitments (`tctAppend`) and return the post-state root.
-    pub fn append_batch(&mut self, cms: &[Digest50]) -> Result<Digest50, SpineError> {
-        if self.next_pos.saturating_add(cms.len() as u64) > self.capacity() {
-            return Err(SpineError::TctFull);
-        }
-        for &cm in cms {
-            self.append(cm)?;
-        }
-        Ok(self.root())
-    }
-
-    /// Compute a 4-ary Merkle inclusion opening for a previously appended commitment at `pos`.
-    pub fn opening(&self, pos: u64) -> Option<Tct4Opening> {
-        if pos >= self.next_pos {
-            return None;
-        }
-        let mut siblings = Vec::with_capacity(self.depth);
-        let mut idx = pos;
-        for level in 0..self.depth {
-            let base = (idx >> 2) << 2;
-            let slot = (idx & 3) as usize;
-            let mut sibs = [TCT4_EMPTY_LEAF; 3];
-            let mut out_k = 0;
-            for c in 0..4 {
-                if c != slot {
-                    sibs[out_k] = self.node_hash(level, base + c as u64);
-                    out_k += 1;
-                }
-            }
-            siblings.push(sibs);
-            idx >>= 2;
-        }
-        Some(Tct4Opening { position: pos, siblings })
-    }
-
-    /// Verify a 4-ary Merkle inclusion opening against an era-pinned `root`.
-    pub fn verify_opening(root: &Digest50, cm: &Digest50, opening: &Tct4Opening) -> bool {
-        let mut cur = *cm;
-        let mut idx = opening.position;
-        for sibs in &opening.siblings {
-            let slot = (idx & 3) as usize;
-            let mut children = [TCT4_EMPTY_LEAF; 4];
-            let mut in_k = 0;
-            for c in 0..4 {
-                if c == slot {
-                    children[c] = cur;
-                } else {
-                    children[c] = sibs[in_k];
-                    in_k += 1;
-                }
-            }
-            cur = hash_tct4_node(&children);
-            idx >>= 2;
-        }
-        &cur == root
-    }
-}
+pub use crate::mmr::{MmrPeaks, MmrWitness};
 
 // ---------------------------------------------------------------------------------------------
 // 5. Turn Proofs Over Real Lean-Emitted Circuits (`conservation_k4`, `permuted_conservation_k4`, `tab_escrow`)
@@ -1983,7 +1833,7 @@ pub struct LayerlessSpineHost<A: CallAuthenticator + Clone, F: FloorChecker + Cl
     chain_id: Digest32,
     params: SpineParams,
     state: NecessityState,
-    tct: Tct4,
+    tct: MmrPeaks,
     nft_tree: SortedGapTree,
     mortal_ring: MortalNullifierRing,
     dpwt_chain: ChainState,
@@ -2018,7 +1868,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         }
         bushel_host.set_anchor(AnchorView { root_era: 1, now_era: 1 });
 
-        let tct = Tct4::new(params.tct_depth)?;
+        let tct = MmrPeaks::new();
         let nft_tree = SortedGapTree::new(params.nft_depth)?;
         let mortal_ring = MortalNullifierRing::new(
             1,
@@ -2079,7 +1929,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         self.tip_hash
     }
 
-    pub fn tct(&self) -> &Tct4 {
+    pub fn tct(&self) -> &MmrPeaks {
         &self.tct
     }
 
@@ -2224,13 +2074,21 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         }
 
         // 1. Public committee-free DPWT checkpoint verification (era-gated BondedWorkerSet,
-        //    eta == 0 1-pass sigma binding, WeightRegistry Merkle root, Ed448, ASERT work).
+        //    eta == 0 1-pass sigma binding, WeightRegistry Merkle root, Ed448, ASERT work). The
+        //    useful-work bonus is bought by the era-pinned fees this block's turns burn
+        //    (`DpwtForkChoice.blockBurnedFee`); each turn's fee is checked in step 3.
+        let fee_burned = block
+            .turns
+            .iter()
+            .try_fold(0u64, |acc, turn| acc.checked_add(self.current_fee(turn.bucket)))
+            .ok_or(SpineError::BurnedFeeOverflow)?;
         let verified_dpwt = verify_dpwt_checkpoint_block(
             &self.chain_id,
             &self.dpwt_chain,
             &self.workers,
             &weight_registry_root_32,
             block.now_ms,
+            fee_burned,
             &block.dpwt,
         )
         .map_err(SpineError::DpwtRejected)?;
@@ -2807,9 +2665,12 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             }
         }
 
-        // 5. Stage 4-ary TCT output commitment appends.
+        // 5. Stage the MMR output commitment appends.
+        if self.tct.len().saturating_add(block_cms.len() as u64) > 1u64 << self.params.tct_log2_capacity {
+            return Err(SpineError::TctFull);
+        }
         let mut staged_tct = self.tct.clone();
-        let post_tct_root = staged_tct.append_batch(&block_cms)?;
+        let post_tct_root = staged_tct.append_batch(&block_cms);
 
         // 6. Compute post era ring, evict expired mortal buckets down to 0 bytes on era rollover,
         //    and build post NecessityState.
@@ -3095,7 +2956,7 @@ mod tests {
             mortal_window_eras: DEFAULT_MORTAL_WINDOW_ERAS,
             mortal_bucket_stride: DEFAULT_MORTAL_BUCKET_STRIDE,
             nft_depth: 6,
-            tct_depth: 4,
+            tct_log2_capacity: 8,
             zk_profile: BinZkProfile::Everyday80,
             zk_pcs_mode: ZkPcsMode::CosetBaseFold,
         }
@@ -3126,21 +2987,6 @@ mod tests {
         let nf_b = output_nf(&nk, &nf0, 1);
         assert_ne!(nf_a, nf_b);
         assert_eq!(nf_a, nf_of(&nk, &rho_of(&nf0, 0)));
-    }
-
-    #[test]
-    fn tct4_append_and_opening_verify_and_reject_tamper() {
-        let mut tct = Tct4::new(4).unwrap();
-        let cms: Vec<Digest50> = (1u8..=9).map(|i| digest50_tagged(b"cm", &[&[i]])).collect();
-        let root = tct.append_batch(&cms).unwrap();
-        assert_eq!(tct.len(), 9);
-        for (pos, cm) in cms.iter().enumerate() {
-            let op = tct.opening(pos as u64).unwrap();
-            assert!(Tct4::verify_opening(&root, cm, &op));
-            let mut bad_cm = *cm;
-            bad_cm[0] ^= 1;
-            assert!(!Tct4::verify_opening(&root, &bad_cm, &op));
-        }
     }
 
     #[test]
@@ -3480,6 +3326,7 @@ mod tests {
             dpwt: gen_dpwt0,
             now_ms: 2_000,
         };
+        let pre_tct0 = host.tct().clone();
         let app0 = host.apply_checkpoint_block(&blk0).expect("Block 0 must apply cleanly");
         assert_eq!(app0.height, 1);
         assert_eq!(app0.era, 1);
@@ -3494,9 +3341,16 @@ mod tests {
         for nf in nfs0.iter().chain(&nfs1).chain(&nfs2) {
             assert!(host.nft_tree().contains_nullifier(nf));
         }
-        // Verify 4-ary TCT opening for the committed note at position 0.
-        let op0 = host.tct().opening(0).unwrap();
-        assert!(Tct4::verify_opening(&host.state().tct_root, &cms0[0], &op0));
+        // Every output's owner derives its MMR witness from the pre-block peaks and the block's
+        // published commitments, and it verifies against the post-block root.
+        let block0_cms = [cms0.clone(), cms1.clone(), cms2.clone()].concat();
+        assert_eq!(host.tct().len(), pre_tct0.len() + block0_cms.len() as u64);
+        for (k, cm) in block0_cms.iter().enumerate() {
+            let w = MmrWitness::for_block_output(&pre_tct0, &block0_cms, k).unwrap();
+            assert!(w.verify(&host.state().tct_root, cm));
+            assert_eq!(&w.peaks, host.tct());
+        }
+        let mut note_w0 = MmrWitness::for_block_output(&pre_tct0, &block0_cms, 0).unwrap();
 
         // Double-spending `nfs0[0]` in Block 1 MUST be rejected by SortedGapNft!
         let dup_nfs = vec![nfs0[0], fresh_nf(40)];
@@ -3580,6 +3434,9 @@ mod tests {
         let app2 = host.apply_checkpoint_block(&blk2).expect("Block 2 by era-2 eligible worker");
         assert_eq!(app2.height, 3);
         assert!(app2.cum_work > app1.cum_work);
+        // Blocks 1 and 2 published no commitments: the note witness carries over unchanged.
+        note_w0.extend_with_appends(&[]);
+        assert!(note_w0.verify(&host.state().tct_root, &cms0[0]));
 
         // ------------------------------------------------------------------
         // Fork-choice test (`prefers_fork`): higher `cum_work` strictly beats higher `height`!

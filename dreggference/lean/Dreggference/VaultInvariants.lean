@@ -13,6 +13,9 @@ Models `crates/dreggference-wire/src/protocol.rs` and `crates/dreggference-progr
    arbitrary multi-step traces.
 4. Sybil-capped reputation weight monotonicity (`min(bond, cap) * isqrt(min(epochs, maxClean) + 1)`)
    and `4x` cap, plus re-bond clean-epoch reset.
+5. The no-wash law: credit attached to settled tab volume, capped by the fee the protocol
+   captured, makes every self-dealt (`payer == operator`) tab lose at least its transaction fee;
+   uncapped credit on a `0%`-fee `$DREGG` tab admits a profitable zero-compute wash trade.
 
 All deployed constants are theorem parameters instantiated at the end.
 -/
@@ -410,5 +413,90 @@ theorem deployed_reputation_capped_4x (bond epochs : Nat) :
   have hSqrt : isqrt (deployedMaxCleanEpochs + 1) = 4 := by decide
   rw [hSqrt] at h
   omega
+
+/-! ## 6. No-Wash Law for `0%`-Fee `$DREGG` Tabs
+
+`CLAIM_PQ_TAB_TICKS` proves the payer consented to pay, which is fee-for-service payment and
+nothing more: when payer and operator are one entity (a sockpuppet), the preimages are revealed
+to itself and no inference need run. `DRGTAB01` mints nothing on a claim, so such a loop only
+moves the entity's own money. Any reward later attached to settled tab volume (emission,
+routing or reputation credit) must therefore be capped by what the protocol irreversibly took
+from the tab (`RewardCapped`): then every self-dealt loop loses at least the claim transaction
+fee (`zero_fee_tab_self_deal_nonpositive_roi`), and on a `$DREGG` tab, where the treasury cut is
+`0`, the capped reward is `0` (`dregg_tab_capped_reward_zero`). Without the cap, any reward above
+the transaction fee on a `0%`-fee, `0%`-royalty tab is a profitable wash trade with zero compute
+(`uncapped_zero_fee_reward_admits_wash_trade`). -/
+
+/-- Net result of one self-dealt tab for an entity that is both payer and operator: it pays
+`amount`, receives the worker payout, receives the royalty when it also owns the model, receives
+`reward` of credit, and pays the claim transaction fee and whatever compute it runs. -/
+def selfDealProfit (split : PaymentSplit) (amount : Nat) (ownsModel : Bool)
+    (reward txFee compute : Nat) : Int :=
+  (split.workerPayout : Int) + (if ownsModel then (split.creatorRoyalty : Int) else 0) +
+    (reward : Int) - (amount : Int) - (txFee : Int) - (compute : Int)
+
+/-- The fee-burn cap: credit attached to a settled tab never exceeds what the protocol captured. -/
+def RewardCapped (split : PaymentSplit) (reward : Nat) : Prop := reward ≤ split.treasuryPayout
+
+/-- **No-wash law.** Under the fee-burn cap, a self-dealt tab of any amount, in any currency,
+with any royalty, whether or not the entity owns the model and whatever compute it runs (none
+at all included), loses at least the claim transaction fee. -/
+theorem zero_fee_tab_self_deal_nonpositive_roi
+    {bpsDenom amount treasuryBps royaltyBps : Nat} (isDregg ownsModel : Bool)
+    (reward txFee compute : Nat)
+    (hDenom : 0 < bpsDenom) (hRoy : royaltyBps ≤ bpsDenom) (hTreas : treasuryBps ≤ bpsDenom)
+    (hcap : RewardCapped (computePaymentSplit bpsDenom amount isDregg treasuryBps royaltyBps)
+      reward) :
+    selfDealProfit (computePaymentSplit bpsDenom amount isDregg treasuryBps royaltyBps) amount
+      ownsModel reward txFee compute ≤ -(txFee : Int) := by
+  have hsum := payment_split_conserves_total (totalAmount := amount) isDregg hDenom hRoy hTreas
+  unfold PaymentSplit.totalSum at hsum
+  unfold RewardCapped at hcap
+  unfold selfDealProfit
+  generalize computePaymentSplit bpsDenom amount isDregg treasuryBps royaltyBps = s at hsum hcap ⊢
+  cases ownsModel <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> omega
+
+/-- With a positive transaction fee the loss is strict. -/
+theorem zero_fee_tab_self_deal_strictly_negative
+    {bpsDenom amount treasuryBps royaltyBps : Nat} (isDregg ownsModel : Bool)
+    (reward txFee compute : Nat)
+    (hDenom : 0 < bpsDenom) (hRoy : royaltyBps ≤ bpsDenom) (hTreas : treasuryBps ≤ bpsDenom)
+    (hcap : RewardCapped (computePaymentSplit bpsDenom amount isDregg treasuryBps royaltyBps)
+      reward) (hfee : 0 < txFee) :
+    selfDealProfit (computePaymentSplit bpsDenom amount isDregg treasuryBps royaltyBps) amount
+      ownsModel reward txFee compute < 0 := by
+  have := zero_fee_tab_self_deal_nonpositive_roi isDregg ownsModel reward txFee compute
+    hDenom hRoy hTreas hcap
+  omega
+
+/-- On a `$DREGG` tab the treasury takes nothing, so the capped reward is `0`. -/
+theorem dregg_tab_capped_reward_zero {bpsDenom amount treasuryBps royaltyBps reward : Nat}
+    (hcap : RewardCapped (computePaymentSplit bpsDenom amount true treasuryBps royaltyBps)
+      reward) : reward = 0 := by
+  unfold RewardCapped computePaymentSplit at hcap
+  simp only [ite_true] at hcap
+  omega
+
+/-- **Without the cap the `0%`-fee tab is a wash-trading machine.** On a `$DREGG` tab with `0%`
+royalty, any reward above the transaction fee makes a self-dealt loop of any amount profitable
+with zero compute, and that reward is not capped. -/
+theorem uncapped_zero_fee_reward_admits_wash_trade (bpsDenom amount treasuryBps : Nat)
+    (reward txFee : Nat) (h : txFee < reward) :
+    0 < selfDealProfit (computePaymentSplit bpsDenom amount true treasuryBps 0) amount false
+        reward txFee 0 ∧
+      ¬ RewardCapped (computePaymentSplit bpsDenom amount true treasuryBps 0) reward := by
+  unfold selfDealProfit RewardCapped computePaymentSplit
+  simp only [Nat.mul_zero, Nat.zero_div, Nat.sub_zero, Bool.false_eq_true, ↓reduceIte]
+  omega
+
+/-- The deployed split: a self-dealt tab under the cap loses at least the transaction fee. -/
+theorem deployed_self_deal_nonpositive_roi (amount royalty reward txFee compute : Nat)
+    (isDregg ownsModel : Bool) (hRoy : royalty ≤ deployedMaxRoyaltyBps)
+    (hcap : RewardCapped
+      (computePaymentSplit deployedBpsDenom amount isDregg deployedTreasuryBps royalty) reward) :
+    selfDealProfit (computePaymentSplit deployedBpsDenom amount isDregg deployedTreasuryBps royalty)
+      amount ownsModel reward txFee compute ≤ -(txFee : Int) :=
+  zero_fee_tab_self_deal_nonpositive_roi isDregg ownsModel reward txFee compute (by decide)
+    (by unfold deployedMaxRoyaltyBps deployedBpsDenom at *; omega) (by decide) hcap
 
 end Dreggference.VaultInvariants

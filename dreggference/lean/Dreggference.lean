@@ -14,7 +14,9 @@ Kernel-checked models (zero `sorry`, zero external axioms, deployed constants pa
 theorem inputs) covering the two deployed zero-alloc SBF programs:
 - `Dreggference.VaultInvariants`: `$DREGG` bond vaults (`148 B`), universal `u64` payment
   split and `50/50` slash conservation, advancing-slot unbond non-evasion, and Sybil-capped
-  reputation weight monotonicity.
+  reputation weight monotonicity, and the no-wash law: credit on settled tab volume capped by
+  the captured fee makes every self-dealt (`payer == operator`) tab lose its transaction fee,
+  while uncapped credit on a `0%`-fee `$DREGG` tab admits a zero-compute wash trade.
 - `Dreggference.TabEscrow`: the `DRGTAB01` PayWord escrow state machine over an arbitrary step
   function: every accepted preimage lies on the committed chain, claims never exceed the
   deposit, claims plus refund equal the deposit in every interleaving with the two-phase
@@ -24,7 +26,9 @@ theorem inputs) covering the two deployed zero-alloc SBF programs:
 - `Dreggference.Manifest`: single-PDA `ModelManifest` binding with a constructive collision
   extractor, security profiles, and the `i64` accumulator bound for every admitted court width.
 - `Dreggference.BondSlash`: bond-direct slashing happens at most once per
-  `(worker, receipt_digest)` marker.
+  `(worker, receipt_digest)` marker; in the repeated audit game, proportional slashing of a
+  shrinking bond stops deterring after finitely many detections, while the `min_operator_bond`
+  freeze-until-top-up floor keeps honest play a best response in every subgame.
 - `Dreggference.ColDispute`: multi-width (`K ∈ {5120, 6144, 10240, 17408}`) `PTJ1`/`PTC1`
   exact `i64` inner-product soundness, collision-extracting honest-worker framing immunity
   (`ExplicitHashCollisionExtracted`), 2-round `(Coarse, Fine)` `Dispute58` over `Q_STREAM`

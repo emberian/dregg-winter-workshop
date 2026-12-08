@@ -17,9 +17,10 @@ attacks over `runDpwtSpine` executions.
    useful tickets) OR an explicit `WeightHashCollision` witness.
 2. **Strict Positive `NecessityState.cumWork` Progression (`dpwtSpineStep_cumWork`,
    `dpwtSpineStep_cumWork_strict_mono`, `runDpwtSpine_cumWork`)**:
-   Each accepted checkpoint adds the exact integer ASERT work (`blockWork` for useful bounty
-   tickets, strictly discounted `idleBlockWork` with `0 < γNum < γDen` for idle audit tickets) to
-   `NecessityState.cumWork` with zero dependence on off-spine custodian secret state
+   Each accepted checkpoint adds the exact integer ASERT `checkpointWork`: the idle base
+   `idleBlockWork` (`γ·W`, `0 < γNum < γDen`) for every ticket, plus, for a useful ticket, the bonus
+   `min((1 - γ)·W, feeBurned · workPerBurn)` bought by the era-pinned fees its block's turns burn
+   (`blockBurnedFee`), with zero dependence on off-spine custodian secret state
    (`dpwtSpineStep_committee_free`).
 3. **Ephemeral `miner_pk` Rejection (`ephemeral_miner_rejected_by_dpwtSpineStep`)**:
    A worker registered in the current era (`s.eraRing.era.toNat ≤ activeSinceEra`) cannot pass a
@@ -29,10 +30,17 @@ attacks over `runDpwtSpine` executions.
    `dpwt_fork_choice_dominates_idle_chain`)**:
    Over arbitrary `runDpwtSpine` executions from a common ancestor `NecessityState`, if an attacker
    accelerates timestamps by `k` ASERT halflives (`target ≥ baseTarget * 2^k`) and mines `m`
-   low-difficulty blocks against `h` honest useful blocks at `target ≤ baseTarget` with
+   low-difficulty blocks against `h` honest fully paid useful blocks at `target ≤ baseTarget` with
    `m < h * 2^k`, then `prefersChain` strictly prefers the honest chain even when `m > h`
    (`attTip.state.height > honTip.state.height`).
-5. **Executable Negative-Control Tooth (`tooth_height_fooled_but_cumWork_rejects_timestamp_fork`)**:
+5. **Burn-Capped Useful Work (`checkpointWork_unpaid_eq_idle`,
+   `checkpointWork_useful_le_idle_add_burn`, `self_dealing_inference_no_cheaper_than_idle_pow`,
+   `uncapped_bonus_lets_self_dealing_undercut_idle`)**:
+   A useful ticket with nothing burned earns exactly idle work, and its bonus never exceeds what its
+   burn buys. When one burned fee unit buys no more work than one unit of electricity spent on idle
+   mining, a miner paying itself through a sockpuppet job pays at least the idle cost per unit of
+   cumulative work; under the former uncapped rule it paid strictly less.
+6. **Executable Negative-Control Tooth (`tooth_height_fooled_but_cumWork_rejects_timestamp_fork`)**:
    Concrete `runDpwtSpine` execution from a genesis `NecessityState` where 7 timestamp-accelerated
    blocks (`+3` halflives) defeat 1 honest block under raw block-count fork choice
    (`prefersByHeight`), yet lose strictly under `prefersChain` on `NecessityState.cumWork`.
@@ -147,25 +155,33 @@ structure DpwtWorkParams where
   idleGammaNum : Nat
   idleGammaDen : Nat
   minBond : Nat
+  /-- Work one irreversibly burned fee unit buys for a useful ticket's bonus
+  (`ChainState::work_per_burned_unit`). -/
+  workPerBurn : Nat
   hGammaPos : 0 < idleGammaNum
   hGammaLt : idleGammaNum < idleGammaDen
 
 /-- Exact integer ASERT block work `floor(W / target)` matching `dark-pouw::chain::target_work`. -/
 def blockWork (W target : Nat) : Nat := W / target
 
-/-- Discounted idle ticket target `floor(target * γNum / γDen)`. -/
-def idleTarget (target γNum γDen : Nat) : Nat := (target * γNum) / γDen
-
 /-- Discounted idle block work `floor(blockWork W target * γNum / γDen)`. -/
 def idleBlockWork (W target γNum γDen : Nat) : Nat := (blockWork W target * γNum) / γDen
 
-/-- Work credited to a verified `DPWT` checkpoint block (`isIdle = false` earns full ASERT work;
-`isIdle = true` earns strictly discounted work). -/
-def checkpointWork (wp : DpwtWorkParams) (requiredTarget : Nat) (isIdle : Bool) : Nat :=
-  if isIdle then
-    idleBlockWork wp.workNum requiredTarget wp.idleGammaNum wp.idleGammaDen
-  else
-    blockWork wp.workNum requiredTarget
+/-- Useful-work bonus `min((1 - γ)·W, feeBurned · workPerBurn)`: the gap between full and idle work,
+bought only by irreversibly burned fees. -/
+def usefulBonus (wp : DpwtWorkParams) (requiredTarget feeBurned : Nat) : Nat :=
+  min (blockWork wp.workNum requiredTarget -
+      idleBlockWork wp.workNum requiredTarget wp.idleGammaNum wp.idleGammaDen)
+    (feeBurned * wp.workPerBurn)
+
+/-- Work credited to a verified `DPWT` checkpoint (`dark-pouw::chain::checkpoint_block_work`): every
+ticket, useful or idle, verifies at `requiredTarget` and earns the idle base `γ·W`; a useful ticket
+adds `usefulBonus`, so it earns full work only when enough fee was burned for it, and with
+`feeBurned = 0` it earns exactly the idle work. -/
+def checkpointWork (wp : DpwtWorkParams) (requiredTarget : Nat) (isIdle : Bool) (feeBurned : Nat) :
+    Nat :=
+  idleBlockWork wp.workNum requiredTarget wp.idleGammaNum wp.idleGammaDen +
+    if isIdle then 0 else usefulBonus wp requiredTarget feeBurned
 
 theorem blockWork_pos (W target : Nat) (ht : 0 < target) (hle : target ≤ W) :
     0 < blockWork W target := by
@@ -205,22 +221,87 @@ theorem idleBlockWork_le_blockWork (W target γNum γDen : Nat) (hγLe : γNum �
       rw [Nat.mul_comm γDen]
       exact Nat.mul_le_mul_left _ hγLe)
 
-theorem checkpointWork_le_blockWork (wp : DpwtWorkParams) (target : Nat) (isIdle : Bool) :
-    checkpointWork wp target isIdle ≤ blockWork wp.workNum target := by
+theorem checkpointWork_le_blockWork (wp : DpwtWorkParams) (target : Nat) (isIdle : Bool)
+    (feeBurned : Nat) :
+    checkpointWork wp target isIdle feeBurned ≤ blockWork wp.workNum target := by
+  have hle := idleBlockWork_le_blockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen
+    (Nat.le_of_lt wp.hGammaLt)
+  have hb : usefulBonus wp target feeBurned ≤
+      blockWork wp.workNum target - idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen :=
+    Nat.min_le_left _ _
   cases isIdle
-  · exact Nat.le_refl _
-  · exact idleBlockWork_le_blockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen
-      (Nat.le_of_lt wp.hGammaLt)
+  · simp only [checkpointWork, Bool.false_eq_true, ↓reduceIte]
+    omega
+  · simp only [checkpointWork, ↓reduceIte, Nat.add_zero]
+    exact hle
 
-theorem checkpointWork_pos (wp : DpwtWorkParams) (target : Nat) (isIdle : Bool)
-    (ht : 0 < target)
-    (hUseful : isIdle = false → target ≤ wp.workNum)
-    (hIdle : isIdle = true → wp.idleGammaDen ≤ blockWork wp.workNum target) :
-    0 < checkpointWork wp target isIdle := by
-  cases isIdle
-  · exact blockWork_pos wp.workNum target ht (hUseful rfl)
-  · exact idleBlockWork_pos wp.workNum target wp.idleGammaNum wp.idleGammaDen
-      wp.hGammaPos (Nat.lt_trans wp.hGammaPos wp.hGammaLt) (hIdle rfl)
+theorem checkpointWork_pos (wp : DpwtWorkParams) (target : Nat) (isIdle : Bool) (feeBurned : Nat)
+    (hWork : wp.idleGammaDen ≤ blockWork wp.workNum target) :
+    0 < checkpointWork wp target isIdle feeBurned := by
+  have hpos := idleBlockWork_pos wp.workNum target wp.idleGammaNum wp.idleGammaDen
+    wp.hGammaPos (Nat.lt_trans wp.hGammaPos wp.hGammaLt) hWork
+  unfold checkpointWork
+  exact Nat.lt_of_lt_of_le hpos (Nat.le_add_right _ _)
+
+/-- **Unpaid useful work is idle work (`checkpointWork_unpaid_eq_idle`)**: a useful ticket for which
+nothing was burned earns exactly what an idle ticket earns. -/
+theorem checkpointWork_unpaid_eq_idle (wp : DpwtWorkParams) (target feeBurned : Nat) :
+    checkpointWork wp target false 0 = checkpointWork wp target true feeBurned := by
+  simp [checkpointWork, usefulBonus]
+
+/-- **The bonus never exceeds what the burn buys (`checkpointWork_useful_le_idle_add_burn`)**. -/
+theorem checkpointWork_useful_le_idle_add_burn (wp : DpwtWorkParams) (target feeBurned : Nat) :
+    checkpointWork wp target false feeBurned ≤
+      idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen +
+        feeBurned * wp.workPerBurn := by
+  simp only [checkpointWork, usefulBonus, Bool.false_eq_true, ↓reduceIte]
+  exact Nat.add_le_add_left (Nat.min_le_right _ _) _
+
+/-- **A fully paid useful ticket earns full work (`checkpointWork_paid_eq_blockWork`)**. -/
+theorem checkpointWork_paid_eq_blockWork (wp : DpwtWorkParams) (target feeBurned : Nat)
+    (hPaid : blockWork wp.workNum target -
+        idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen ≤
+      feeBurned * wp.workPerBurn) :
+    checkpointWork wp target false feeBurned = blockWork wp.workNum target := by
+  have hle := idleBlockWork_le_blockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen
+    (Nat.le_of_lt wp.hGammaLt)
+  simp only [checkpointWork, usefulBonus, Bool.false_eq_true, ↓reduceIte, Nat.min_eq_left hPaid]
+  omega
+
+/-- **Self-dealing inference is no cheaper than idle PoW
+(`self_dealing_inference_no_cheaper_than_idle_pow`)**:
+A useful and an idle ticket both verify at `target`, so both cost the same raw mining work `R`. Let
+`c` be the electricity per raw work unit, and calibrate `workPerBurn` so that one burned fee unit buys
+no more work than one unit of electricity spent on idle mining: `c · R · workPerBurn ≤ idleWork`.
+Then a miner that pays itself through a sockpuppet job, spending `c · R` on mining and burning `f`,
+pays at least the idle cost per unit of cumulative work:
+`useful cost / useful work ≥ idle cost / idle work`, stated without division as
+`c·R · usefulWork ≤ (c·R + f) · idleWork`. -/
+theorem self_dealing_inference_no_cheaper_than_idle_pow (wp : DpwtWorkParams) (target c R f : Nat)
+    (hCal : c * R * wp.workPerBurn ≤
+      idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen) :
+    c * R * checkpointWork wp target false f ≤ (c * R + f) * checkpointWork wp target true 0 := by
+  have hU := checkpointWork_useful_le_idle_add_burn wp target f
+  have hI : checkpointWork wp target true 0 =
+      idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen := by
+    simp [checkpointWork]
+  rw [hI]
+  generalize idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen = I at hU hCal ⊢
+  have h1 : c * R * (I + f * wp.workPerBurn) = c * R * I + f * (c * R * wp.workPerBurn) := by
+    rw [Nat.mul_add, Nat.mul_left_comm (c * R) f wp.workPerBurn]
+  calc c * R * checkpointWork wp target false f
+      ≤ c * R * (I + f * wp.workPerBurn) := Nat.mul_le_mul_left _ hU
+    _ = c * R * I + f * (c * R * wp.workPerBurn) := h1
+    _ ≤ c * R * I + f * I := Nat.add_le_add_left (Nat.mul_le_mul_left f hCal) _
+    _ = (c * R + f) * I := (Nat.add_mul _ _ _).symm
+
+/-- **Why the cap (`uncapped_bonus_lets_self_dealing_undercut_idle`)**: under the old rule a useful
+ticket earned full `blockWork` whatever it burned. With `W / target = 1000`, `γ = 1/2`, mining
+electricity `c·R = 1000` and a burn of `f = 1`, a sockpuppet job then cost `1001` for `1000` work
+while idle mining cost `1000` for `500` work: strictly cheaper per unit of cumulative work. -/
+theorem uncapped_bonus_lets_self_dealing_undercut_idle :
+    (1000 + 1) * idleBlockWork 1000 1 1 2 < 1000 * blockWork 1000 1 := by
+  decide
 
 /-- **ASERT Halflife Work Scaling (`asert_halflife_work_bound`)**:
 Accelerating timestamps by `k` halflives (`target' = target * 2^k`) scales credited work down by at
@@ -245,6 +326,9 @@ structure DpwtCheckpoint (Pk : Type) (regDepth : Nat) where
   payloadDigest : Digest50
   minerPk : Pk
   isIdle : Bool
+  /-- Fees irreversibly burned for this checkpoint: the era-pinned fees of its block's turns
+  (`blockBurnedFee`). Sizes the useful-work bonus only. -/
+  feeBurned : Nat
   weight : WeightRec
   weightPath : WeightPath regDepth
   ticketVal : Nat
@@ -278,13 +362,13 @@ def verifyDpwtCheckpoint {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
       acceptOnePass ctx.bondedWorkers ctx.wp.minBond curEra cp.minerPk cp.eta &&
         decide (cp.txRoot =
           ctx.HSigma tip nextH cp.requiredTarget cp.jobId cp.payloadDigest cp.minerPk)
-  let reqT :=
-    if cp.isIdle then
-      idleTarget cp.requiredTarget ctx.wp.idleGammaNum ctx.wp.idleGammaDen
-    else
-      cp.requiredTarget
-  let targetOk := decide (cp.claimedTarget = reqT ∧ cp.ticketVal < reqT)
+  let targetOk := decide (cp.claimedTarget = cp.requiredTarget ∧ cp.ticketVal < cp.requiredTarget)
   linkOk && weightRegOk && workerOk && targetOk && cp.tileProofOk && cp.weightAdmissible
+
+/-- Fees a spine block irreversibly burns: one era-pinned fee per turn
+(`panzk_zkvm::layerless_spine` sums `envelope_fee` over the block's turns). -/
+def blockBurnedFee (P : SpineParams) (s : NecessityState) (blk : SpineBlock) : Nat :=
+  (blk.turns.map (envelopeFee P s)).sum
 
 /-- A spine block coupled with its public `DPWT` useful-inference checkpoint. -/
 structure DpwtSpineBlock (Pk : Type) (regDepth : Nat) where
@@ -298,13 +382,16 @@ structure ChainTip where
 
 /-- **The coupled `DPWT` + `SpineTransition` step (`dpwtSpineStep`)**:
 Verifies the public `DPWT` checkpoint against `tip.state.weightRegistryRoot` and
-`tip.state.eraRing.era`, enforces that `blk.spine.work` equals the ASERT `checkpointWork`, and
-applies `PanZk.Layerless.Spine.spineStep`. -/
+`tip.state.eraRing.era`, pins the checkpoint's burned fee to the fees the block's turns burn,
+enforces that `blk.spine.work` equals the ASERT `checkpointWork`, and applies
+`PanZk.Layerless.Spine.spineStep`. -/
 def dpwtSpineStep {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
     (P : SpineParams) (ctx : DpwtContext Pk regDepth)
     (tip : ChainTip) (blk : DpwtSpineBlock Pk regDepth) : Option ChainTip :=
   if verifyDpwtCheckpoint ctx tip.state tip.tipHash blk.cp &&
-      decide (blk.spine.work = checkpointWork ctx.wp blk.cp.requiredTarget blk.cp.isIdle) then
+      decide (blk.cp.feeBurned = blockBurnedFee P tip.state blk.spine) &&
+      decide (blk.spine.work =
+        checkpointWork ctx.wp blk.cp.requiredTarget blk.cp.isIdle blk.cp.feeBurned) then
     match spineStep P tip.state blk.spine with
     | some s' => some ⟨s', blk.cp.blockTip⟩
     | none => none
@@ -316,7 +403,9 @@ theorem dpwtSpineStep_parts {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
     {t t' : ChainTip} {blk : DpwtSpineBlock Pk regDepth}
     (h : dpwtSpineStep P ctx t blk = some t') :
     verifyDpwtCheckpoint ctx t.state t.tipHash blk.cp = true ∧
-      blk.spine.work = checkpointWork ctx.wp blk.cp.requiredTarget blk.cp.isIdle ∧
+      blk.cp.feeBurned = blockBurnedFee P t.state blk.spine ∧
+      blk.spine.work =
+        checkpointWork ctx.wp blk.cp.requiredTarget blk.cp.isIdle blk.cp.feeBurned ∧
       spineStep P t.state blk.spine = some t'.state ∧
       t'.tipHash = blk.cp.blockTip := by
   unfold dpwtSpineStep at h
@@ -328,7 +417,7 @@ theorem dpwtSpineStep_parts {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
     | some s' =>
       rw [hstep] at h
       cases h
-      exact ⟨hcond.1, hcond.2, rfl, rfl⟩
+      exact ⟨hcond.1.1, hcond.1.2, hcond.2, rfl, rfl⟩
   · cases h
 
 /-- **Height advances by 1 (`dpwtSpineStep_height`)**. -/
@@ -337,7 +426,7 @@ theorem dpwtSpineStep_height {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
     {t t' : ChainTip} {blk : DpwtSpineBlock Pk regDepth}
     (h : dpwtSpineStep P ctx t blk = some t') :
     t'.state.height.toNat = t.state.height.toNat + 1 :=
-  spineStep_height (dpwtSpineStep_parts h).2.2.1
+  spineStep_height (dpwtSpineStep_parts h).2.2.2.1
 
 /-- **Cumulative work advances by exact ASERT `checkpointWork` (`dpwtSpineStep_cumWork`)**. -/
 theorem dpwtSpineStep_cumWork {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
@@ -345,8 +434,9 @@ theorem dpwtSpineStep_cumWork {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
     {t t' : ChainTip} {blk : DpwtSpineBlock Pk regDepth}
     (h : dpwtSpineStep P ctx t blk = some t') :
     t'.state.cumWork.toNat =
-      t.state.cumWork.toNat + checkpointWork ctx.wp blk.cp.requiredTarget blk.cp.isIdle := by
-  obtain ⟨_, hwork, hstep, _⟩ := dpwtSpineStep_parts h
+      t.state.cumWork.toNat +
+        checkpointWork ctx.wp blk.cp.requiredTarget blk.cp.isIdle blk.cp.feeBurned := by
+  obtain ⟨_, _, hwork, hstep, _⟩ := dpwtSpineStep_parts h
   rw [spineStep_cumWork hstep, hwork]
 
 /-- **Strict monotone cumulative-work progression (`dpwtSpineStep_cumWork_strict_mono`)**:
@@ -355,13 +445,10 @@ theorem dpwtSpineStep_cumWork_strict_mono {Pk : Type} [DecidableEq Pk] {regDepth
     {P : SpineParams} {ctx : DpwtContext Pk regDepth}
     {t t' : ChainTip} {blk : DpwtSpineBlock Pk regDepth}
     (h : dpwtSpineStep P ctx t blk = some t')
-    (ht : 0 < blk.cp.requiredTarget)
-    (hUseful : blk.cp.isIdle = false → blk.cp.requiredTarget ≤ ctx.wp.workNum)
-    (hIdle : blk.cp.isIdle = true →
-      ctx.wp.idleGammaDen ≤ blockWork ctx.wp.workNum blk.cp.requiredTarget) :
+    (hWork : ctx.wp.idleGammaDen ≤ blockWork ctx.wp.workNum blk.cp.requiredTarget) :
     t.state.cumWork.toNat < t'.state.cumWork.toNat := by
   rw [dpwtSpineStep_cumWork h]
-  have hpos := checkpointWork_pos ctx.wp blk.cp.requiredTarget blk.cp.isIdle ht hUseful hIdle
+  have hpos := checkpointWork_pos ctx.wp blk.cp.requiredTarget blk.cp.isIdle blk.cp.feeBurned hWork
   omega
 
 /-- **`weightRegistryRoot` is preserved across `dpwtSpineStep`**. -/
@@ -370,7 +457,7 @@ theorem dpwtSpineStep_weightRegistry_preserved {Pk : Type} [DecidableEq Pk] {reg
     {t t' : ChainTip} {blk : DpwtSpineBlock Pk regDepth}
     (h : dpwtSpineStep P ctx t blk = some t') :
     t'.state.weightRegistryRoot = t.state.weightRegistryRoot := by
-  obtain ⟨_, _, hstep, _⟩ := dpwtSpineStep_parts h
+  obtain ⟨_, _, _, hstep, _⟩ := dpwtSpineStep_parts h
   obtain ⟨_, hpost⟩ := spineStep_some hstep
   rw [hpost]; rfl
 
@@ -427,7 +514,7 @@ theorem dpwtSpineStep_weight_sound_or_collision {Pk : Type} [DecidableEq Pk] {re
           w.activeSinceEra + 1 ≤ t.state.eraRing.era.toNat ∧
           ctx.wp.minBond ≤ w.bond))
     ∨ WeightHashCollision ctx.HWeightLeaf ctx.HWeightNode := by
-  obtain ⟨hver, _, _, _⟩ := dpwtSpineStep_parts h
+  obtain ⟨hver, _, _, _, _⟩ := dpwtSpineStep_parts h
   unfold verifyDpwtCheckpoint at hver
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hver
   obtain ⟨⟨⟨⟨⟨⟨hprev, hheight⟩, hpath⟩, hworker⟩, ⟨_, htick⟩⟩, htile⟩, hadm⟩ := hver
@@ -436,7 +523,7 @@ theorem dpwtSpineStep_weight_sound_or_collision {Pk : Type} [DecidableEq Pk] {re
       blk.cp.weight blk.cp.weightPath hpath with hmem | hcoll
   · refine Or.inl ⟨hmem, hprev, hheight, htile, hadm, ?_⟩
     intro hnotIdle
-    simp only [hnotIdle, Bool.false_eq_true, ↓reduceIte] at hworker htick
+    simp only [hnotIdle, Bool.false_eq_true, ↓reduceIte] at hworker
     simp only [Bool.and_eq_true, acceptOnePass, workerEligible, decide_eq_true_eq,
       List.any_eq_true] at hworker
     obtain ⟨⟨heta, ⟨w, hw, hpk, hera, hbond⟩⟩, hsig⟩ := hworker
@@ -489,7 +576,8 @@ def runDpwtSpine {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
 def totalCheckpointWork {Pk : Type} {regDepth : Nat} (wp : DpwtWorkParams) :
     List (DpwtSpineBlock Pk regDepth) → Nat
   | [] => 0
-  | b :: bs => checkpointWork wp b.cp.requiredTarget b.cp.isIdle + totalCheckpointWork wp bs
+  | b :: bs =>
+    checkpointWork wp b.cp.requiredTarget b.cp.isIdle b.cp.feeBurned + totalCheckpointWork wp bs
 
 /-- **Height over a multi-block `DPWT` spine (`runDpwtSpine_height`)**. -/
 theorem runDpwtSpine_height {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
@@ -585,40 +673,51 @@ theorem totalCheckpointWork_timestamp_jump_bound {Pk : Type} {regDepth : Nat}
     have hrest := totalCheckpointWork_timestamp_jump_bound wp baseTarget k hb rest
       (fun x hx => hall x (List.mem_cons_of_mem b hx))
     have hpos : 0 < baseTarget * 2 ^ k := Nat.mul_pos hb (Nat.two_pow_pos k)
-    have hle1 : checkpointWork wp b.cp.requiredTarget b.cp.isIdle ≤
+    have hle1 : checkpointWork wp b.cp.requiredTarget b.cp.isIdle b.cp.feeBurned ≤
         blockWork wp.workNum b.cp.requiredTarget :=
-      checkpointWork_le_blockWork wp b.cp.requiredTarget b.cp.isIdle
+      checkpointWork_le_blockWork wp b.cp.requiredTarget b.cp.isIdle b.cp.feeBurned
     have hle2 : blockWork wp.workNum b.cp.requiredTarget ≤
         blockWork wp.workNum (baseTarget * 2 ^ k) :=
       blockWork_antitone wp.workNum (baseTarget * 2 ^ k) b.cp.requiredTarget hpos hbTarget
-    have hhead : 2 ^ k * checkpointWork wp b.cp.requiredTarget b.cp.isIdle ≤
+    have hhead : 2 ^ k * checkpointWork wp b.cp.requiredTarget b.cp.isIdle b.cp.feeBurned ≤
         blockWork wp.workNum baseTarget :=
       Nat.le_trans (Nat.mul_le_mul_left (2 ^ k) (Nat.le_trans hle1 hle2))
         (asert_halflife_work_bound wp.workNum baseTarget k)
     simp only [totalCheckpointWork, List.length_cons, Nat.mul_add, Nat.succ_mul]
     omega
 
-/-- Lower bound on total ASERT work for an honest useful-work chain whose blocks all run at
-targets `0 < requiredTarget ≤ baseTarget`. -/
+/-- An honest useful checkpoint: useful, at a target in `(0, baseTarget]`, and fully paid (its block
+burned enough fee for the bonus to reach full work). -/
+def HonestPaid {Pk : Type} {regDepth : Nat} (wp : DpwtWorkParams) (baseTarget : Nat)
+    (b : DpwtSpineBlock Pk regDepth) : Prop :=
+  b.cp.isIdle = false ∧ 0 < b.cp.requiredTarget ∧ b.cp.requiredTarget ≤ baseTarget ∧
+    blockWork wp.workNum b.cp.requiredTarget -
+        idleBlockWork wp.workNum b.cp.requiredTarget wp.idleGammaNum wp.idleGammaDen ≤
+      b.cp.feeBurned * wp.workPerBurn
+
+/-- Lower bound on total ASERT work for an honest, fully paid useful-work chain whose blocks all
+run at targets `0 < requiredTarget ≤ baseTarget`. -/
 theorem totalCheckpointWork_honest_lower_bound {Pk : Type} {regDepth : Nat}
     (wp : DpwtWorkParams) (baseTarget : Nat) :
     ∀ (hs : List (DpwtSpineBlock Pk regDepth)),
-      (∀ b ∈ hs, b.cp.isIdle = false ∧ 0 < b.cp.requiredTarget ∧ b.cp.requiredTarget ≤ baseTarget) →
+      (∀ b ∈ hs, HonestPaid wp baseTarget b) →
       hs.length * blockWork wp.workNum baseTarget ≤ totalCheckpointWork wp hs
   | [], _ => by simp [totalCheckpointWork]
   | b :: rest, hall => by
-    obtain ⟨hNotIdle, hPos, hLe⟩ := hall b List.mem_cons_self
+    obtain ⟨hNotIdle, hPos, hLe, hPaid⟩ := hall b List.mem_cons_self
     have hrest := totalCheckpointWork_honest_lower_bound wp baseTarget rest
       (fun x hx => hall x (List.mem_cons_of_mem b hx))
-    have hhead : blockWork wp.workNum baseTarget ≤ checkpointWork wp b.cp.requiredTarget b.cp.isIdle := by
-      simp only [checkpointWork, hNotIdle, Bool.false_eq_true, ↓reduceIte]
+    have hhead : blockWork wp.workNum baseTarget ≤
+        checkpointWork wp b.cp.requiredTarget b.cp.isIdle b.cp.feeBurned := by
+      rw [hNotIdle, checkpointWork_paid_eq_blockWork wp b.cp.requiredTarget b.cp.feeBurned hPaid]
       exact blockWork_antitone wp.workNum b.cp.requiredTarget baseTarget hPos hLe
     simp only [totalCheckpointWork, List.length_cons, Nat.succ_mul]
     omega
 
 /-- **Main Fork-Choice Theorem (`dpwt_fork_choice_rejects_timestamp_accelerated_fork`)**:
-From any common ancestor `anc : ChainTip`, if an honest chain mines `h` useful blocks at targets
-`≤ baseTarget` (`honTip`) and an attacker mines `m` blocks (useful or idle) at timestamp-accelerated
+From any common ancestor `anc : ChainTip`, if an honest chain mines `h` fully paid useful blocks at
+targets `≤ baseTarget` (`honTip`) and an attacker mines `m` blocks (useful or idle, paid or not) at
+timestamp-accelerated
 targets `≥ baseTarget * 2^k` (`attTip`), then whenever `m < h * 2^k` and
 `0 < blockWork ctx.wp.workNum baseTarget`, `prefersChain` STRICTLY prefers `honTip` over `attTip`
 (and rejects `attTip`), even when `m > h` (`attTip.state.height > honTip.state.height`). -/
@@ -632,8 +731,7 @@ theorem dpwt_fork_choice_rejects_timestamp_accelerated_fork {Pk : Type} [Decidab
     (hWorkPos : 0 < blockWork ctx.wp.workNum baseTarget)
     (hHonRun : runDpwtSpine P ctx anc honBlks = some honTip)
     (hAttRun : runDpwtSpine P ctx anc attBlks = some attTip)
-    (hHonSpec : ∀ b ∈ honBlks,
-      b.cp.isIdle = false ∧ 0 < b.cp.requiredTarget ∧ b.cp.requiredTarget ≤ baseTarget)
+    (hHonSpec : ∀ b ∈ honBlks, HonestPaid ctx.wp baseTarget b)
     (hAttSpec : ∀ b ∈ attBlks, baseTarget * 2 ^ k ≤ b.cp.requiredTarget)
     (hCount : attBlks.length < honBlks.length * 2 ^ k) :
     attTip.state.cumWork.toNat < honTip.state.cumWork.toNat ∧
@@ -677,16 +775,16 @@ theorem totalCheckpointWork_idle_upper_bound {Pk : Type} {regDepth : Nat}
       (fun x hx => hall x (List.mem_cons_of_mem b hx))
     have hanti : blockWork wp.workNum b.cp.requiredTarget ≤ blockWork wp.workNum baseTarget :=
       blockWork_antitone wp.workNum baseTarget b.cp.requiredTarget hb hGe
-    have hhead : checkpointWork wp b.cp.requiredTarget b.cp.isIdle ≤
+    have hhead : checkpointWork wp b.cp.requiredTarget b.cp.isIdle b.cp.feeBurned ≤
         idleBlockWork wp.workNum baseTarget wp.idleGammaNum wp.idleGammaDen := by
-      simp only [checkpointWork, hIdle, ↓reduceIte, idleBlockWork]
+      simp only [checkpointWork, hIdle, ↓reduceIte, Nat.add_zero, idleBlockWork]
       exact Nat.div_le_div_right (Nat.mul_le_mul_right wp.idleGammaNum hanti)
     simp only [totalCheckpointWork, List.length_cons, Nat.succ_mul]
     omega
 
 /-- **Idle-Only Fork Strictly Dominated (`dpwt_fork_choice_dominates_idle_chain`)**:
-From any common ancestor, an honest useful-work chain of length `L ≥ 1` strictly beats an idle-only
-audit fork of equal length `L` at target `≥ baseTarget`. -/
+From any common ancestor, an honest, fully paid useful-work chain of length `L ≥ 1` strictly beats an
+idle-only audit fork of equal length `L` at target `≥ baseTarget`. -/
 theorem dpwt_fork_choice_dominates_idle_chain {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
     (P : SpineParams) (ctx : DpwtContext Pk regDepth)
     (anc honTip idleTip : ChainTip)
@@ -698,8 +796,7 @@ theorem dpwt_fork_choice_dominates_idle_chain {Pk : Type} [DecidableEq Pk] {regD
     (hLenEq : idleBlks.length = honBlks.length)
     (hHonRun : runDpwtSpine P ctx anc honBlks = some honTip)
     (hIdleRun : runDpwtSpine P ctx anc idleBlks = some idleTip)
-    (hHonSpec : ∀ b ∈ honBlks,
-      b.cp.isIdle = false ∧ 0 < b.cp.requiredTarget ∧ b.cp.requiredTarget ≤ baseTarget)
+    (hHonSpec : ∀ b ∈ honBlks, HonestPaid ctx.wp baseTarget b)
     (hIdleSpec : ∀ b ∈ idleBlks, b.cp.isIdle = true ∧ baseTarget ≤ b.cp.requiredTarget) :
     idleTip.state.cumWork.toNat < honTip.state.cumWork.toNat ∧
       prefersChain honTip idleTip = true ∧
@@ -731,6 +828,7 @@ private def toyWorkParams : DpwtWorkParams where
   idleGammaNum := 1
   idleGammaDen := 2
   minBond := 100
+  workPerBurn := 1
   hGammaPos := by decide
   hGammaLt := by decide
 
@@ -774,7 +872,7 @@ private def mkToyBlock (prev next : Digest50) (h target : Nat) : DpwtSpineBlock 
     { turns := []
       nftRuns := []
       postNftRoot := tagDigest 0
-      work := blockWork workNumerator target }
+      work := idleBlockWork workNumerator target 1 2 }
   cp :=
     { prevTip := prev
       height := h
@@ -786,6 +884,7 @@ private def mkToyBlock (prev next : Digest50) (h target : Nat) : DpwtSpineBlock 
       payloadDigest := tagDigest 3
       minerPk := 1
       isIdle := false
+      feeBurned := 0
       weight := toyWeight
       weightPath := Fin.elim0
       ticketVal := 0
@@ -806,8 +905,14 @@ private def toyAttackBlocks : List (DpwtSpineBlock Nat 0) :=
     mkToyBlock (tagDigest 25) (tagDigest 26) 6 tAtt,
     mkToyBlock (tagDigest 26) (tagDigest 27) 7 tAtt ]
 
+/-- Fork-choice verdict between two run results: the first strictly preferred. -/
+private def forkVerdict : Option ChainTip → Option ChainTip → Bool
+  | some h, some a => decide (prefersChain h a = true ∧ prefersChain a h = false)
+  | _, _ => false
+
 /-- **Negative-Control Tooth (`tooth_height_fooled_but_cumWork_rejects_timestamp_fork`)**:
-Running `runDpwtSpine` from `toyGenesis`:
+Running `runDpwtSpine` from `toyGenesis` (blocks without turns, so they burn no fee and every
+useful ticket earns the idle work `γ·W`):
 - 1 honest useful block at `target = 2^52` yields `honTip` with `height = 1`;
 - 7 timestamp-accelerated blocks (`+3` ASERT halflives, `8×` easier target `2^55`) yield `attTip`
   with `height = 7`;
@@ -843,20 +948,12 @@ theorem tooth_height_fooled_but_cumWork_rejects_timestamp_fork :
         unfold prefersByHeight
         rw [hH1, hA7]
         decide
-      have hFc := dpwt_fork_choice_rejects_timestamp_accelerated_fork
-        toySpineParams toyCtx toyGenesis honTip attTip toyHonestBlocks toyAttackBlocks
-        (2 ^ 52) 3 (by decide) (by decide +kernel) hH hA
-        (by
-          intro b hb
-          simp only [toyHonestBlocks, List.mem_singleton] at hb
-          subst hb
-          exact ⟨rfl, by decide, Nat.le_refl _⟩)
-        (by
-          intro b hb
-          simp only [toyAttackBlocks, List.mem_cons, List.not_mem_nil, or_false] at hb
-          rcases hb with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> exact Nat.le_refl _)
-        (by decide)
-      exact ⟨honTip, attTip, rfl, rfl, hH1, hA7, hByH, hFc.2.1, hFc.2.2⟩
+      have hv : forkVerdict (runDpwtSpine toySpineParams toyCtx toyGenesis toyHonestBlocks)
+          (runDpwtSpine toySpineParams toyCtx toyGenesis toyAttackBlocks) = true := by
+        decide +kernel
+      rw [hH, hA] at hv
+      have hpref := of_decide_eq_true hv
+      exact ⟨honTip, attTip, rfl, rfl, hH1, hA7, hByH, hpref.1, hpref.2⟩
 
 /-! ## 7. Axiom Audit -/
 
@@ -911,6 +1008,18 @@ info: 'PanZk.Layerless.DpwtForkChoice.dpwt_fork_choice_dominates_idle_chain' dep
 -/
 #guard_msgs in
 #print axioms dpwt_fork_choice_dominates_idle_chain
+
+/--
+info: 'PanZk.Layerless.DpwtForkChoice.self_dealing_inference_no_cheaper_than_idle_pow' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms self_dealing_inference_no_cheaper_than_idle_pow
+
+/--
+info: 'PanZk.Layerless.DpwtForkChoice.uncapped_bonus_lets_self_dealing_undercut_idle' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms uncapped_bonus_lets_self_dealing_undercut_idle
 
 /--
 info: 'PanZk.Layerless.DpwtForkChoice.tooth_height_fooled_but_cumWork_rejects_timestamp_fork' depends on axioms: [propext,
