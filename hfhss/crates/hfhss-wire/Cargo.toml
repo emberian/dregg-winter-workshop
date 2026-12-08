@@ -13,9 +13,9 @@ crate-type = ["rlib"]
 default = ["std"]
 # Zero-alloc core (default-features = false): barrett, keccak, fp61, col_dispute.
 # Adds alloc-based verifiers: ed448_strict, erasure, pouw, cbor, zc.
-alloc = ["dep:sha2", "dep:dregg-id", "dregg-id/alloc"]
+alloc = ["dep:sha2", "dep:dregg-id", "dregg-id/alloc", "dsig-field/alloc"]
 # Full host standard library support (std::error::Error, std::io::Error conversions).
-std = ["alloc"]
+std = ["alloc", "dsig-field/std"]
 # WebAssembly C-ABI exports for browser verifiers (hfhss/docs and dreggference/docs).
 wasm = ["alloc", "count-perms"]
 # Track Keccak-p[1600,12] permutation count via `dsig-field/opcount` (zero-cost when disabled).

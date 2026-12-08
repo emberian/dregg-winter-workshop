@@ -777,9 +777,8 @@ unsafe fn keccak_p12_x8_avx512(states: &mut [State]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn keccak_p12_x4_avx2(states: &mut [State]) {
+fn keccak_p12_x4_avx2_core(a: &mut [core::arch::x86_64::__m256i; 25]) {
     use core::arch::x86_64::*;
-    debug_assert_eq!(states.len(), 4);
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -790,16 +789,6 @@ unsafe fn keccak_p12_x4_avx2(states: &mut [State]) {
     #[target_feature(enable = "avx2")]
     fn chi(a: __m256i, b: __m256i, c: __m256i) -> __m256i {
         _mm256_xor_si256(a, _mm256_andnot_si256(b, c))
-    }
-
-    let mut a = [_mm256_setzero_si256(); 25];
-    for lane in 0..25 {
-        a[lane] = _mm256_set_epi64x(
-            states[3][lane] as i64,
-            states[2][lane] as i64,
-            states[1][lane] as i64,
-            states[0][lane] as i64,
-        );
     }
 
     for &rc in &RC[12..] {
@@ -875,12 +864,80 @@ unsafe fn keccak_p12_x4_avx2(states: &mut [State]) {
         a[23] = chi(b23, b24, b20);
         a[24] = chi(b24, b20, b21);
     }
+}
+
+/// 4-way AVX2 `Keccak-p[1600, 12]` directly over a lane-transposed `[[u64; 4]; 25]` state.
+///
+/// # Safety
+/// The CPU must support `avx2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn keccak_p12_x4_avx2_transposed(st: &mut [[u64; 4]; 25]) {
+    use core::arch::x86_64::*;
+    let mut a = [_mm256_setzero_si256(); 25];
+    for lane in 0..25 {
+        a[lane] = unsafe { _mm256_loadu_si256(st[lane].as_ptr().cast()) };
+    }
+    keccak_p12_x4_avx2_core(&mut a);
+    for (dst, v) in st.iter_mut().zip(a) {
+        unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), v) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn keccak_p12_x4_avx2(states: &mut [State]) {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(states.len(), 4);
+
+    let mut a = [_mm256_setzero_si256(); 25];
+    for lane in 0..25 {
+        a[lane] = _mm256_set_epi64x(
+            states[3][lane] as i64,
+            states[2][lane] as i64,
+            states[1][lane] as i64,
+            states[0][lane] as i64,
+        );
+    }
+
+    keccak_p12_x4_avx2_core(&mut a);
 
     let mut tmp = [0u64; 4];
     for lane in 0..25 {
         unsafe { _mm256_storeu_si256(tmp.as_mut_ptr().cast(), a[lane]) };
         for k in 0..4 {
             states[k][lane] = tmp[k];
+        }
+    }
+}
+
+/// Portable scalar reference for 4-way lane-transposed `Keccak-p[1600, 12]`.
+#[inline]
+pub fn keccak_p12_x4_portable(st: &mut [[u64; 4]; 25]) {
+    for k in 0..4 {
+        let mut s: State = core::array::from_fn(|lane| st[lane][k]);
+        keccak_p(&mut s, 12);
+        for lane in 0..25 {
+            st[lane][k] = s[lane];
+        }
+    }
+}
+
+/// Runtime-dispatched 4-way `Keccak-p[1600, 12]` over a lane-transposed `[[u64; 4]; 25]` state
+/// (in-place AVX2 on `x86_64`, ARMv8.2-SHA3/NEON/WASM SIMD via [`keccak_p12_batch`] elsewhere).
+#[inline]
+pub fn keccak_p12_x4_transposed(st: &mut [[u64; 4]; 25]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: `avx2` was verified by `has_avx2()`.
+        unsafe { keccak_p12_x4_avx2_transposed(st) };
+        return;
+    }
+    let mut states: [State; 4] = core::array::from_fn(|k| core::array::from_fn(|lane| st[lane][k]));
+    keccak_p12_batch(&mut states);
+    for lane in 0..25 {
+        for k in 0..4 {
+            st[lane][k] = states[k][lane];
         }
     }
 }

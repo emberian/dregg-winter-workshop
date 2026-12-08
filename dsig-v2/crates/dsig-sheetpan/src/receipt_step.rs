@@ -114,26 +114,7 @@ const BLOCK_WORDS: usize = BLOCK_COMMIT_OFF + SPONGE_3BLOCK_WORDS;
 /// Offset of the four output root limbs inside the 975-word 3-block trace (`650 + 300 = 950`).
 const COMMIT_ROOT_OFF: usize = 950;
 
-/// Little-endian 400-bit unsigned comparison of two 50-byte digests (matches Lean `Digest50.toNat`
-/// and `panzk_zkvm::sorted_gap_nft::cmp_digest50`).
-#[inline]
-pub fn cmp_digest50(a: &Digest, b: &Digest) -> Ordering {
-    for i in (0..DIGEST_BYTES).rev() {
-        match a[i].cmp(&b[i]) {
-            Ordering::Equal => continue,
-            ord => return ord,
-        }
-    }
-    Ordering::Equal
-}
-
-/// Embed a `u64` into the low 8 little-endian bytes of a 50-byte [`Digest`].
-#[inline]
-pub fn digest50_from_u64(v: u64) -> Digest {
-    let mut out = [0u8; DIGEST_BYTES];
-    out[..8].copy_from_slice(&v.to_le_bytes());
-    out
-}
+pub use dsig_field::keccak::{cmp_digest50, digest50_from_u64};
 
 /// Compute the 7-limb gap and 6 intermediate ripple-carry bits for `next + !prev = gap + 2^448`.
 /// When `prev < next` as 400-bit little-endian unsigned integers, the top carry-out is `1`.

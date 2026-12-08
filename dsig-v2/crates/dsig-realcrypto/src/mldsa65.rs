@@ -8,7 +8,8 @@
 //!
 //! Arithmetic is plain reduction modulo `q` on `i64`.
 
-use dsig_field::keccak::{State, keccak_f};
+use dsig_field::keccak::{Fips202Sponge, RATE as SHAKE256_RATE, RATE_128 as SHAKE128_RATE, State, keccak_f};
+pub use dsig_field::keccak::{shake128, shake256};
 
 /// The modulus `q = 2^23 - 2^13 + 1`.
 pub const Q: i64 = 8_380_417;
@@ -49,11 +50,8 @@ const _: () = assert!(PK_BYTES == 1952 && SIG_BYTES == 3309);
 /// A polynomial in `R_q` with coefficients in `[0, q)`.
 type Poly = [i64; N];
 
-const SHAKE128_RATE: usize = 168;
-const SHAKE256_RATE: usize = 136;
-
 // ---------------------------------------------------------------------------------------------
-// SHAKE (FIPS 202) over Keccak-f[1600], with an optional log of permutation inputs.
+// SHAKE (FIPS 202) over `dsig_field::keccak::Fips202Sponge`, logging every permutation input.
 // ---------------------------------------------------------------------------------------------
 
 /// Which hash invocation of Algorithm 8 a Keccak-f call belongs to.
@@ -77,64 +75,35 @@ struct KeccakLog {
     sites: Vec<KeccakSite>,
 }
 
-struct Shake<'a> {
-    st: State,
-    rate: usize,
-    pos: usize,
-    squeezing: bool,
+struct Shake<'a, const RATE_BYTES: usize> {
+    inner: Fips202Sponge<RATE_BYTES>,
     site: KeccakSite,
-    log: Option<&'a mut KeccakLog>,
+    log: &'a mut KeccakLog,
 }
 
-impl<'a> Shake<'a> {
-    fn new(rate: usize, site: KeccakSite, log: Option<&'a mut KeccakLog>) -> Self {
-        Self { st: [0; 25], rate, pos: 0, squeezing: false, site, log }
-    }
-
-    fn permute(&mut self) {
-        if let Some(log) = self.log.as_deref_mut() {
-            log.inputs.push(self.st);
-            log.sites.push(self.site);
-        }
-        keccak_f(&mut self.st);
-    }
-
-    fn xor_byte(&mut self, i: usize, b: u8) {
-        self.st[i / 8] ^= (b as u64) << (8 * (i % 8));
+impl<'a, const RATE_BYTES: usize> Shake<'a, RATE_BYTES> {
+    fn new(site: KeccakSite, log: &'a mut KeccakLog) -> Self {
+        Self { inner: Fips202Sponge::new(), site, log }
     }
 
     fn absorb(&mut self, data: &[u8]) {
-        debug_assert!(!self.squeezing);
-        for &b in data {
-            self.xor_byte(self.pos, b);
-            self.pos += 1;
-            if self.pos == self.rate {
-                self.permute();
-                self.pos = 0;
-            }
-        }
-    }
-
-    fn finish(&mut self) {
-        self.xor_byte(self.pos, 0x1F);
-        self.xor_byte(self.rate - 1, 0x80);
-        self.permute();
-        self.pos = 0;
-        self.squeezing = true;
+        let site = self.site;
+        let log = &mut *self.log;
+        self.inner.absorb_with(data, |st| {
+            log.inputs.push(*st);
+            log.sites.push(site);
+            keccak_f(st);
+        });
     }
 
     fn squeeze(&mut self, out: &mut [u8]) {
-        if !self.squeezing {
-            self.finish();
-        }
-        for o in out {
-            if self.pos == self.rate {
-                self.permute();
-                self.pos = 0;
-            }
-            *o = (self.st[self.pos / 8] >> (8 * (self.pos % 8))) as u8;
-            self.pos += 1;
-        }
+        let site = self.site;
+        let log = &mut *self.log;
+        self.inner.squeeze_with(0x1F, out, |st| {
+            log.inputs.push(*st);
+            log.sites.push(site);
+            keccak_f(st);
+        });
     }
 
     fn squeeze_byte(&mut self) -> u8 {
@@ -144,23 +113,9 @@ impl<'a> Shake<'a> {
     }
 }
 
-/// SHAKE128 (FIPS 202) of `input`, filling `out`.
-pub fn shake128(input: &[u8], out: &mut [u8]) {
-    let mut s = Shake::new(SHAKE128_RATE, KeccakSite::Tr, None);
-    s.absorb(input);
-    s.squeeze(out);
-}
-
-/// SHAKE256 (FIPS 202) of `input`, filling `out`. This is `H` of FIPS 204 Section 3.7.
-pub fn shake256(input: &[u8], out: &mut [u8]) {
-    let mut s = Shake::new(SHAKE256_RATE, KeccakSite::Tr, None);
-    s.absorb(input);
-    s.squeeze(out);
-}
-
 /// `H(parts[0] || parts[1] || ..., OUT)`, logged under `site`.
 fn h_logged<const OUT: usize>(parts: &[&[u8]], site: KeccakSite, log: &mut KeccakLog) -> [u8; OUT] {
-    let mut s = Shake::new(SHAKE256_RATE, site, Some(log));
+    let mut s = Shake::<SHAKE256_RATE>::new(site, log);
     for p in parts {
         s.absorb(p);
     }
@@ -252,7 +207,7 @@ fn ntt_inv(w: &mut Poly) {
 /// Algorithm 30 `RejNTTPoly(rho')` with `rho' = rho || s || r`, using Algorithm 14
 /// `CoeffFromThreeBytes`.
 fn rej_ntt_poly(rho: &[u8; 32], r: u8, s: u8, log: &mut KeccakLog) -> Poly {
-    let mut g = Shake::new(SHAKE128_RATE, KeccakSite::ExpandA { r, s }, Some(log));
+    let mut g = Shake::<SHAKE128_RATE>::new(KeccakSite::ExpandA { r, s }, log);
     g.absorb(rho);
     g.absorb(&[s, r]);
     let mut a = [0i64; N];
@@ -351,7 +306,7 @@ pub fn residue_product(a_row: &[[i64; N]; L], t1_r: &[u16; N], c: &[i32; N], z: 
 /// `{-1, 0, 1}`.
 fn sample_in_ball(c_tilde: &[u8; CTILDE_BYTES], log: &mut KeccakLog) -> [i32; N] {
     let mut c = [0i32; N];
-    let mut hs = Shake::new(SHAKE256_RATE, KeccakSite::SampleInBall, Some(log));
+    let mut hs = Shake::<SHAKE256_RATE>::new(KeccakSite::SampleInBall, log);
     hs.absorb(c_tilde);
     let mut s = [0u8; 8];
     hs.squeeze(&mut s);

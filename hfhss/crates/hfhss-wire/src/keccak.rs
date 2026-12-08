@@ -4,9 +4,12 @@
 //! re-exported directly from the single authoritative `dsig-field` (`dsig-v2`).
 
 pub use dsig_field::keccak::{
-    keccak_p12, turboshake128, turboshake256, FieldStream, Sponge, State, TurboShake256,
-    DOMAIN_RNG, DOMAIN_TRANSCRIPT, RATE, RATE_128, RC12,
+    keccak_p12, keccak_p12_x4_portable, keccak_p12_x4_transposed, turboshake128, turboshake256,
+    FieldStream, Sponge, State, TurboShake256, DOMAIN_RNG, DOMAIN_TRANSCRIPT, RATE, RATE_128,
+    RC12,
 };
+#[cfg(target_arch = "x86_64")]
+pub use dsig_field::keccak::keccak_p12_x4_avx2_transposed;
 pub use dsig_field::rng::XofRng;
 pub use dsig_field::Transcript;
 

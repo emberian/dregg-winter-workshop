@@ -7,8 +7,7 @@ use std::io::{Read, Write};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use rand::RngCore;
-use sha3::digest::{ExtendableOutput, Update, XofReader};
-use sha3::Shake256;
+use dsig_field::keccak::Shake256;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
@@ -250,7 +249,7 @@ fn client_auth_digest(
     client_nonce: &[u8; NONCE_LEN],
     client_desc_bytes: &[u8; NodeDescriptor::WIRE_LEN],
 ) -> [u8; 64] {
-    let mut xof = Shake256::default();
+    let mut xof = Shake256::new();
     xof.update(b"DRGNET01/CLI");
     xof.update(&PROTOCOL_MAGIC);
     xof.update(eph_x448_pk);
@@ -258,17 +257,17 @@ fn client_auth_digest(
     xof.update(client_nonce);
     xof.update(client_desc_bytes);
     let mut out = [0u8; 64];
-    XofReader::read(&mut xof.finalize_xof(), &mut out);
+    xof.finalize_into(&mut out);
     out
 }
 
 fn server_handshake_digest(client_hello: &[u8], server_hello_body: &[u8]) -> [u8; 64] {
-    let mut xof = Shake256::default();
+    let mut xof = Shake256::new();
     xof.update(b"DRGNET01/HS");
     xof.update(client_hello);
     xof.update(server_hello_body);
     let mut out = [0u8; 64];
-    XofReader::read(&mut xof.finalize_xof(), &mut out);
+    xof.finalize_into(&mut out);
     out
 }
 
@@ -286,14 +285,14 @@ fn derive_session_schedule(
     client_hello: &[u8],
     server_hello_full: &[u8],
 ) -> DerivedSchedule {
-    let mut xof = Shake256::default();
+    let mut xof = Shake256::new();
     xof.update(b"DRGNET01/KEYS");
     xof.update(ss_x448);
     xof.update(ss_pq);
     xof.update(client_hello);
     xof.update(server_hello_full);
     let mut material = [0u8; 32 + 32 + 12 + 12 + CONFIRM_TAG_LEN];
-    XofReader::read(&mut xof.finalize_xof(), &mut material);
+    xof.finalize_into(&mut material);
 
     let mut c2s_key = [0u8; 32];
     let mut s2c_key = [0u8; 32];
