@@ -156,7 +156,8 @@ impl ScanSlashClaim {
     /// The digest the operator signed: the receipt's own, or its `v2` body's.
     pub fn receipt_digest(&self) -> [u8; 32] {
         match self.binding {
-            Some(binding) => WorkerStreamReceiptBody::from_dispute_receipt(&self.receipt, binding).digest(sha256),
+            Some(binding) => { WorkerStreamReceiptBody::from_dispute_receipt(&self.receipt, binding).digest(sha256)
+            }
             None => self.receipt.digest(sha256),
         }
     }
@@ -522,7 +523,9 @@ impl BondLedger {
                     return Err(BondRefusal::InvalidTerms);
                 }
                 let mut bond = match self.bonds.get(&actor) {
-                    Some(bond) if &bond.mldsa44_pk_hash == mldsa44_pk_hash && &bond.model == model => *bond,
+                    Some(bond) if &bond.mldsa44_pk_hash == mldsa44_pk_hash && &bond.model == model =>
+                    { *bond
+                    }
                     Some(_) => return Err(BondRefusal::PinMismatch),
                     None => OperatorBond {
                         bonded: 0,
@@ -579,6 +582,57 @@ impl BondLedger {
                 Ok(BondOutcome::Slashed(verdict))
             }
         }
+    }
+}
+
+impl BondLedger {
+    /// Canonical public bond state for the daemon's `DRGSPNS1` snapshot.
+    pub(crate) fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.burned.to_le_bytes());
+        out.extend_from_slice(&(self.bonds.len() as u64).to_le_bytes());
+        for (account, bond) in &self.bonds {
+            out.extend_from_slice(account);
+            out.extend_from_slice(&bond.bytes());
+        }
+        out.extend_from_slice(&(self.slashed.len() as u64).to_le_bytes());
+        for receipt in &self.slashed {
+            out.extend_from_slice(receipt);
+        }
+        out
+    }
+
+    /// Strict inverse of [`Self::snapshot_bytes`].
+    pub(crate) fn from_snapshot_bytes(bytes: &[u8]) -> Option<Self> {
+        fn count(r: &mut Reader<'_>, width: usize) -> Option<usize> {
+            let n = usize::try_from(r.u64()?).ok()?;
+            (n <= r.0.len() / width).then_some(n)
+        }
+        let mut r = Reader(bytes);
+        let burned = u128::from_le_bytes(r.take(16)?.try_into().ok()?);
+        let mut bonds = BTreeMap::new();
+        for _ in 0..count(&mut r, 32 + OperatorBond::LEN)? {
+            let account = r.arr32()?;
+            let bond = OperatorBond::from_bytes(r.take(OperatorBond::LEN)?)?;
+            if bond.mldsa44_pk_hash == [0; 32]
+                || !bond.model.pinnable()
+                || bonds.insert(account, bond).is_some()
+            {
+                return None;
+            }
+        }
+        let mut slashed = BTreeSet::new();
+        for _ in 0..count(&mut r, 32)? {
+            if !slashed.insert(r.arr32()?) {
+                return None;
+            }
+        }
+        r.end()?;
+        Some(Self {
+            bonds,
+            slashed,
+            burned,
+        })
     }
 }
 
@@ -655,14 +709,15 @@ mod tests {
         assert!(h.bind_pay_vaults([0x5D; 32]));
         let credit = VaultOp::Credit { account: principal_account(OPERATOR), amount: BOND + 500 };
         let seq = h.pay_vaults().nonce(ADMIN);
-        let tag = keys.tag(ADMIN, &SignedVaultOp::message_of(ADMIN, seq, &credit)).unwrap();
+        let message = h.signing_message( &SignedVaultOp::message_of(ADMIN, seq, &credit));
+        let tag = keys.tag(ADMIN, &message).unwrap();
         h.apply_vault_op(&SignedVaultOp { principal: ADMIN, seq, op: credit, tag }).unwrap();
         (h, keys)
     }
 
     fn by(h: &Host, keys: &MacKeyring, principal: PrincipalId, op: BondOp) -> SignedBondOp {
         let seq = h.pay_vaults().nonce(principal);
-        let message = SignedBondOp::message_of(principal, seq, &op.bytes().unwrap());
+        let message = h.signing_message(& SignedBondOp::message_of(principal, seq, &op.bytes().unwrap()));
         SignedBondOp { principal, seq, tag: keys.tag(principal, &message).unwrap(), op }
     }
 
@@ -857,7 +912,8 @@ mod tests {
         let inst = instance(3, 256, 128);
         let signer = Signer::new(9);
         let (operator, challenger) = (principal_account(OPERATOR), principal_account(CHALLENGER));
-        let total = |h: &Host| h.pay_vaults().total_units() + h.op_bonds().total_bonded() + h.op_bonds().burned();
+        let total = |h: &Host| { h.pay_vaults().total_units() + h.op_bonds().total_bonded() + h.op_bonds().burned()
+        };
         let minted = total(&h);
 
         let bond = BondOp::Bond { amount: BOND, mldsa44_pk_hash: signer.pk_hash(), model: inst.model() };

@@ -331,7 +331,7 @@ fn zklean_floor_checker_refuses_a_certificate_of_another_profile() {
     assert!(standard.check(&vk, &digest, &strong.to_bytes()));
     assert!(!standard.check(&vk, &digest, &weak.to_bytes()), "an Everyday80 certificate at a Standard128 checker");
 
-    let mut everyday = ZkLeanFloorChecker::with_profile(BinZkProfile::Everyday80);
+    let mut everyday = ZkLeanFloorChecker::with_profile_for_testing(BinZkProfile::Everyday80);
     everyday.add(floor());
     assert!(everyday.check(&vk, &digest, &weak.to_bytes()));
     assert!(!everyday.check(&vk, &digest, &strong.to_bytes()), "a Standard128 certificate at an Everyday80 checker");

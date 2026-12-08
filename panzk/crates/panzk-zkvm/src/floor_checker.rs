@@ -341,8 +341,9 @@ impl ZkLeanFloor {
         self.certify_with_profile(FLOOR_PROFILE, tab, methods, seed)
     }
 
-    /// [`Self::certify`] at `profile`. Only a checker built at the same profile
-    /// ([`ZkLeanFloorChecker::with_profile`]) takes the certificate.
+    /// [`Self::certify`] at `profile`. Only a checker at the same profile takes the certificate;
+    /// reduced-profile checkers are available explicitly through
+    /// [`ZkLeanFloorChecker::with_profile_for_testing`].
     pub fn certify_with_profile(
         &self,
         profile: BinZkProfile,
@@ -368,13 +369,11 @@ impl ZkLeanFloor {
     }
 }
 
-/// The security profile floor certificates are proved and checked at unless a checker is built
-/// with another one.
+/// The security profile production floor certificates are proved and checked at.
 pub const FLOOR_PROFILE: BinZkProfile = BinZkProfile::Standard128;
 
-/// A [`FloorChecker`] over ZkLean floors. It verifies every certificate at its own profile,
-/// [`FLOOR_PROFILE`] unless built by [`Self::with_profile`]; a certificate proved at another
-/// profile is refused.
+/// A [`FloorChecker`] over ZkLean floors. Production checkers verify every certificate at
+/// [`FLOOR_PROFILE`]; a certificate proved at another profile is refused.
 pub struct ZkLeanFloorChecker {
     floors: Vec<ZkLeanFloor>,
     profile: BinZkProfile,
@@ -382,7 +381,7 @@ pub struct ZkLeanFloorChecker {
 
 impl Default for ZkLeanFloorChecker {
     fn default() -> Self {
-        Self::with_profile(FLOOR_PROFILE)
+        Self { floors: Vec::new(), profile: FLOOR_PROFILE }
     }
 }
 
@@ -391,8 +390,14 @@ impl ZkLeanFloorChecker {
         Self::default()
     }
 
-    /// A checker at `profile`. `Everyday80` is for tests that need small, fast proofs.
-    pub fn with_profile(profile: BinZkProfile) -> Self {
+    /// An explicitly reduced-profile checker for tests that need small, fast proofs.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `profile` is `Everyday80`; production construction uses [`Self::new`].
+    #[doc(hidden)]
+    pub fn with_profile_for_testing(profile: BinZkProfile) -> Self {
+        assert_eq!(profile, BinZkProfile::Everyday80, "the testing checker is deliberately reduced-profile");
         ZkLeanFloorChecker { floors: Vec::new(), profile }
     }
 
@@ -460,8 +465,8 @@ impl ZkHolFloor {
         self.certify_with_profile(FLOOR_PROFILE, d, target, methods, seed)
     }
 
-    /// [`Self::certify`] at `profile`. Only a checker built at the same profile
-    /// ([`ZkHolFloorChecker::with_profile`]) takes the certificate.
+    /// [`Self::certify`] at `profile`. Production checkers use [`FLOOR_PROFILE`]; tests can build
+    /// a deliberately reduced checker with [`ZkHolFloorChecker::with_profile_for_testing`].
     pub fn certify_with_profile(
         &self,
         profile: BinZkProfile,
@@ -489,7 +494,7 @@ pub struct ZkHolFloorChecker {
 
 impl Default for ZkHolFloorChecker {
     fn default() -> Self {
-        Self::with_profile(FLOOR_PROFILE)
+        Self { floors: Vec::new(), profile: FLOOR_PROFILE }
     }
 }
 
@@ -498,8 +503,14 @@ impl ZkHolFloorChecker {
         Self::default()
     }
 
-    /// A checker at `profile`. `Everyday80` is for tests that need small, fast proofs.
-    pub fn with_profile(profile: BinZkProfile) -> Self {
+    /// An explicitly reduced-profile checker for tests that need small, fast proofs.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `profile` is `Everyday80`; production construction uses [`Self::new`].
+    #[doc(hidden)]
+    pub fn with_profile_for_testing(profile: BinZkProfile) -> Self {
+        assert_eq!(profile, BinZkProfile::Everyday80, "the testing checker is deliberately reduced-profile");
         ZkHolFloorChecker { floors: Vec::new(), profile }
     }
 

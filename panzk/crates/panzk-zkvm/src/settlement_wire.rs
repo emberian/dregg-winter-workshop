@@ -45,7 +45,7 @@ use crate::sorted_gap_nft::{
     SlotUpdateWitness,
 };
 use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
-use crate::zktls_oracle::ZkTlsTranscript;
+use crate::zktls_oracle::{ZkTlsDischargeTranscript, ZkTlsSessionTranscript, ZkTlsTranscript};
 
 const MAX_WORDS: usize = MAX_WIRE_BYTES / 8;
 const MAX_DIGESTS: usize = 131_072;
@@ -707,6 +707,172 @@ impl ZkTlsTranscript {
             return invalid("non-canonical zkTLS exchange transcript");
         }
         Ok(decoded)
+    }
+}
+
+fn put_zktls_ranges(out: &mut WireWriter, ranges: &[core::ops::Range<usize>]) {
+    out.u32(u32::try_from(ranges.len()).expect("zkTLS redaction vector fits u32"));
+    for range in ranges {
+        out.usize(range.start);
+        out.usize(range.end);
+    }
+}
+
+fn get_zktls_ranges(r: &mut WireReader<'_>) -> Result<Vec<core::ops::Range<usize>>, WireError> {
+    let n = r.count(16, 65_536)?;
+    let mut ranges = Vec::with_capacity(n);
+    for _ in 0..n {
+        let start = r.usize()?;
+        let end = r.usize()?;
+        if start >= end {
+            return invalid("empty or reversed zkTLS redaction range");
+        }
+        ranges.push(start..end);
+    }
+    Ok(ranges)
+}
+
+impl ZkTlsSessionTranscript {
+    /// Canonical `ZTS1` encoding of both wire records and the key-committed threshold receipt.
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = WireWriter::new();
+        out.raw(b"ZTS1");
+        out.u64(self.wire.request_seq);
+        out.blob(&self.wire.request.ciphertext);
+        out.raw(&self.wire.request.tag);
+        out.u64(self.wire.response_seq);
+        out.blob(&self.wire.response.ciphertext);
+        out.raw(&self.wire.response.tag);
+
+        let attestation = &self.receipt.attestation;
+        let transcript = &attestation.transcript;
+        out.usize(transcript.threshold);
+        out.usize(transcript.committee_size);
+        out.raw(&transcript.committee_digest);
+        put_digests(&mut out, &transcript.share_commitments);
+        out.blob(&transcript.sni_hostname);
+        out.u64(transcript.timestamp_unix_s);
+        out.raw(&transcript.hello_hash);
+        out.raw(&transcript.handshake_hash);
+        out.raw(&transcript.server_handshake_traffic_secret);
+        out.u64(transcript.request_seq);
+        out.raw(&transcript.request_digest);
+        out.u64(transcript.response_seq);
+        out.raw(&transcript.response_digest);
+        out.u32(u32::try_from(attestation.signatures.len()).expect("notary signature vector fits u32"));
+        for signature in &attestation.signatures {
+            out.usize(signature.member);
+            out.blob(&signature.public_key);
+            out.blob(&signature.signature);
+        }
+
+        out.blob(&self.receipt.request_header_template);
+        put_zktls_ranges(&mut out, &self.receipt.request_hidden_values);
+        out.flag(self.receipt.request_body_reveal.is_some());
+        if let Some((offset, bytes)) = &self.receipt.request_body_reveal {
+            out.usize(*offset);
+            out.blob(bytes);
+        }
+        out.blob(&self.receipt.response_template);
+        put_zktls_ranges(&mut out, &self.receipt.response_hidden_header_values);
+        put_zktls_ranges(&mut out, &self.receipt.response_hidden_json_strings);
+        out.blob(&self.receipt.request_receipt.to_bytes());
+        out.blob(&self.receipt.response_receipt.to_bytes());
+        out.finish()
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = WireReader::new(bytes)?;
+        if r.take(4)? != b"ZTS1" {
+            return invalid("key-committed zkTLS transcript magic");
+        }
+        let request_seq = r.u64()?;
+        let request = panzk_zktls::WireRecord {
+            ciphertext: r.blob(MAX_WIRE_BYTES)?.to_vec(),
+            tag: r.arr()?,
+        };
+        let response_seq = r.u64()?;
+        let response = panzk_zktls::WireRecord {
+            ciphertext: r.blob(MAX_WIRE_BYTES)?.to_vec(),
+            tag: r.arr()?,
+        };
+        let wire = panzk_zktls::ExchangeWire { request_seq, request, response_seq, response };
+
+        let transcript = panzk_zktls::SessionExchangeTranscript {
+            threshold: r.usize()?,
+            committee_size: r.usize()?,
+            committee_digest: r.arr()?,
+            share_commitments: get_digests(&mut r, 255)?,
+            sni_hostname: r.blob(panzk_zktls::provenance::MAX_SNI_LEN)?.to_vec(),
+            timestamp_unix_s: r.u64()?,
+            hello_hash: r.arr()?,
+            handshake_hash: r.arr()?,
+            server_handshake_traffic_secret: r.arr()?,
+            request_seq: r.u64()?,
+            request_digest: r.arr()?,
+            response_seq: r.u64()?,
+            response_digest: r.arr()?,
+        };
+        let n_signatures = r.count(1, 255)?;
+        let mut signatures = Vec::with_capacity(n_signatures);
+        for _ in 0..n_signatures {
+            signatures.push(panzk_zktls::NotarySignature {
+                member: r.usize()?,
+                public_key: r.blob(MLDSA44_PK_LEN)?.to_vec(),
+                signature: r.blob(MLDSA44_SIG_LEN)?.to_vec(),
+            });
+        }
+        let attestation = panzk_zktls::ThresholdSessionAttestation { transcript, signatures };
+        let request_header_template = r.blob(MAX_WIRE_BYTES)?.to_vec();
+        let request_hidden_values = get_zktls_ranges(&mut r)?;
+        let request_body_reveal = if r.flag()? {
+            Some((r.usize()?, r.blob(MAX_WIRE_BYTES)?.to_vec()))
+        } else {
+            None
+        };
+        let response_template = r.blob(MAX_WIRE_BYTES)?.to_vec();
+        let response_hidden_header_values = get_zktls_ranges(&mut r)?;
+        let response_hidden_json_strings = get_zktls_ranges(&mut r)?;
+        let request_receipt = panzk_zktls::WordChaChaPolyReceipt::from_bytes(r.blob(MAX_WIRE_BYTES)?)
+            .map_err(WireError::nested)?;
+        let response_receipt = panzk_zktls::WordChaChaPolyReceipt::from_bytes(r.blob(MAX_WIRE_BYTES)?)
+            .map_err(WireError::nested)?;
+        r.end()?;
+        let receipt = panzk_zktls::SessionHttpExchangeReceipt {
+            attestation,
+            request_header_template,
+            request_hidden_values,
+            request_body_reveal,
+            response_template,
+            response_hidden_header_values,
+            response_hidden_json_strings,
+            request_receipt,
+            response_receipt,
+        };
+        let decoded = Self { wire, receipt };
+        if decoded.to_wire_bytes() != bytes {
+            return invalid("non-canonical key-committed zkTLS transcript");
+        }
+        Ok(decoded)
+    }
+}
+
+impl ZkTlsDischargeTranscript {
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Legacy(transcript) => transcript.to_wire_bytes(),
+            Self::Session(transcript) => transcript.to_wire_bytes(),
+        }
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.starts_with(b"ZTL3") {
+            ZkTlsTranscript::from_wire_bytes(bytes).map(Self::Legacy)
+        } else if bytes.starts_with(b"ZTS1") {
+            ZkTlsSessionTranscript::from_wire_bytes(bytes).map(Self::Session)
+        } else {
+            invalid("zkTLS discharge transcript magic")
+        }
     }
 }
 

@@ -24,9 +24,11 @@ panzk-spined init --state-file PATH --chain-id HEX64 --controller ID
     digits or a file containing raw bytes or hex; --zklean-face adds the floor of a ZLFACE
     interface that class registrations are checked against.
 
-panzk-spined --listen ADDR --state-file PATH
-    Replay PATH and serve the spine wire on ADDR (length-prefixed binary frames over TCP).
-    Every state-changing request is appended to PATH and synced before it is applied.";
+panzk-spined --listen ADDR --state-file PATH [--snapshot-every N] [--gpu-policy auto|off]
+    Load PATH's verified snapshot when present, replay only its journal tail, and serve the spine
+    wire on ADDR (length-prefixed binary frames over TCP). Snapshot every N mutations (256 by
+    default; 0 disables snapshots). Every state-changing request is appended to PATH and synced
+    before its staged host state is committed. --gpu-policy requires the vulkan feature.";
 
 fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     args.next().ok_or_else(|| format!("missing value for {flag}"))
@@ -103,19 +105,50 @@ fn init(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "vulkan")]
+fn configure_gpu(policy: Option<&str>) -> Result<(), String> {
+    use dsig_slab::gpu::{GpuPolicy, set_gpu_policy};
+    match policy {
+        None => Ok(()),
+        Some("auto") => {
+            set_gpu_policy(GpuPolicy::Auto);
+            Ok(())
+        }
+        Some("off") => {
+            set_gpu_policy(GpuPolicy::Off);
+            Ok(())
+        }
+        Some(other) => Err(format!("--gpu-policy wants auto or off, not {other}")),
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn configure_gpu(policy: Option<&str>) -> Result<(), String> {
+    match policy {
+        None => Ok(()),
+        Some(_) => Err("--gpu-policy requires a build with --features vulkan".to_string()),
+    }
+}
+
 fn serve(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut listen: Option<String> = None;
     let mut state_file: Option<PathBuf> = None;
+    let mut snapshot_every = panzk_zkvm::spined::DEFAULT_SNAPSHOT_EVERY;
+    let mut gpu_policy: Option<String> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--listen" => listen = Some(value(&mut args, &flag)?),
             "--state-file" => state_file = Some(PathBuf::from(value(&mut args, &flag)?)),
+            "--snapshot-every" => snapshot_every = number(&mut args, &flag)?,
+            "--gpu-policy" => gpu_policy = Some(value(&mut args, &flag)?),
             other => return Err(format!("unknown flag: {other}")),
         }
     }
+    configure_gpu(gpu_policy.as_deref())?;
     let listen = listen.ok_or("missing --listen ADDR")?;
     let state_file = state_file.ok_or("missing --state-file PATH")?;
-    let spined = Spined::open(&state_file).map_err(|e| format!("{}: {e}", state_file.display()))?;
+    let spined = Spined::open_with_snapshot_every(&state_file, snapshot_every)
+        .map_err(|e| format!("{}: {e}", state_file.display()))?;
     let listener = TcpListener::bind(&listen).map_err(|e| format!("{listen}: {e}"))?;
     let host = spined.host();
     let state = host.state();

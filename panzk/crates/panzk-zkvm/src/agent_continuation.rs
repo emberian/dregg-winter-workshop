@@ -3,10 +3,12 @@
 //! An agent's turn that calls a tool ends as an [`AgentPendingForm`]: a co-receipt whose hole is
 //! the tool's result. The form pins, before the tool answers,
 //!
-//! * the agent's state, as the [`UmemBoundary`] its turn stopped at (the form's `cMembrane`);
+//! * the agent's state, as the [`UmemBoundary`] its turn stopped at (the form's `cMembrane`): a
+//!   [`PrefixRadixUmem`] view in which only the regions the call touches are opened and every
+//!   other region is a `BlindSibling` of its digest, plus the agent's cumulative debit;
 //! * the call, as a typed [`ToolCallSpec`] under the id the provider issued for it (the form's
 //!   port commitment, [`AgentPendingForm::port_commit`]);
-//! * where the result goes: one [`UmemCell`];
+//! * where the result goes: one [`UmemCell`], a region of that tree;
 //! * what the resumed turn may do with it: [`ActionBounds`] naming one slot of the agent's
 //!   capability table, one target, one operation, one asset and a spending limit, and the
 //!   residual membrane circuit that decides a spend against the agent's hidden budget.
@@ -22,8 +24,12 @@
 //!    the debit and has not expired.
 //!
 //! The outcome is a function of the form and the verified result alone: the next boundary is the
-//! pinned boundary with the result's digest written to the pinned cell, and the only asset moved
-//! is the pinned one, by the debit the membrane computed. A tool result (or whatever a model
+//! pinned boundary with the result's digest written to the pinned cell and the debit added to its
+//! running total, and the only asset moved is the pinned one, by the debit the membrane computed.
+//! The total is checked against the capability on every resume, so a chain of calls cannot spend
+//! a slice more than once. Every region the form did not open keeps its digest: a suspended call
+//! cannot move the agent's RAM, ROM or inboxes, and the next form may open other regions of the
+//! same root. A tool result (or whatever a model
 //! made of it) selects none of the target, the operation, the asset or the cell, so text
 //! injected into a result is confined to the value of one cell and to an action the agent
 //! could already take.
@@ -52,18 +58,22 @@ use dreggference_wire::pq_receipt::PqAttestation;
 use dreggference_wire::receipt::{WorkerStreamReceiptBody, sha256};
 use dsig_binfield::zk_ligero::BinZkProfile;
 use dsig_hypergraph::kernel_receipt::{
-    ChainKernel, ChainedLearningReceipt, HypergraphComputeReceipt, KernelDigest, RegionKernel, examples_digest,
-    verify_chained_learning, verify_compute,
+    ChainKernel, ChainedLearningReceipt, HypergraphComputeReceipt, KernelDigest, RegionKernel,
+    examples_digest, verify_chained_learning, verify_compute,
 };
 use dsig_hypergraph::pancake_catena_weld::Val;
 use dsig_slab::zk::ZkPcsMode;
 
 use crate::bushel_host::{
-    AssetDelta, BushelId, CapRefusal, CapTable, Digest50, InstanceId, PrincipalId, Target, digest50, words_bytes,
+    AssetDelta, BushelId, CapRefusal, CapTable, Digest50, InstanceId, PrincipalId, Target,
+    digest50, words_bytes,
 };
 use crate::co_receipt::{CapHandoff, HolePredicate, MAX_BATCH_HALF_TURNS};
 use crate::residual_membrane::{
     MembraneFillProof, MembraneFillStatement, ResidualCircuitVk, verify_membrane_fill_with_mode,
+};
+use crate::prefix_umem::{
+    BitPrefix, CertRegime, PrefixRadixUmem, PrefixUmemError, SealCarrier, SealFunctor, UmemRegionSlot,
 };
 use crate::zktls_oracle::{ZkTlsOracleCaveat, ZkTlsTranscript};
 
@@ -89,6 +99,8 @@ pub enum ContinuationError {
     Expired,
     /// The hops are not one chain of boundaries on one agent, or a parent is not an earlier hop.
     Tree(&'static str),
+    /// The result cell cannot take the result in the form's view of the agent's umem.
+    Store(PrefixUmemError),
 }
 
 impl core::fmt::Display for ContinuationError {
@@ -103,6 +115,7 @@ impl core::fmt::Display for ContinuationError {
             Self::CapabilityBound(what) => write!(f, "capability: {what}"),
             Self::Expired => write!(f, "the pending form has expired"),
             Self::Tree(what) => write!(f, "call tree: {what}"),
+            Self::Store(e) => write!(f, "umem: {e}"),
         }
     }
 }
@@ -113,54 +126,171 @@ impl std::error::Error for ContinuationError {}
 // The umem boundary
 // ---------------------------------------------------------------------------------------------
 
-/// One address of an agent's umem: a domain and a key in it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UmemCell {
-    pub domain: u64,
-    pub key: u64,
+/// Where a tool's result goes: a region of the agent's [`PrefixRadixUmem`]. A result is written
+/// only into an empty region or over an earlier result ([`result_leaf`]), never over a Twist page,
+/// a ROM page, a confluent region or an unopened sibling.
+pub type UmemCell = BitPrefix;
+
+/// Prefix bits of the result regions of a [`UmemBoundary::genesis`] store.
+pub const GENESIS_CELL_BITS: usize = 3;
+
+/// The leaf a resume writes: the proved output, sealed opaque and certified by the verification
+/// [`verify_resume`] ran before the write (it is not challengeable afterwards, hence
+/// [`CertRegime::ZkProof`]), with the digest of the call that produced it.
+pub fn result_leaf(spec: &ToolCallSpec, output: &Digest50) -> UmemRegionSlot {
+    UmemRegionSlot::SealedRegion(SealCarrier {
+        functor: SealFunctor::OpaqueFrame,
+        regime: CertRegime::ZkProof,
+        payload_commit: *output,
+        aux_witness_digest: Some(spec.digest()),
+    })
+}
+
+fn is_result_region(node: &PrefixRadixUmem) -> bool {
+    matches!(
+        node,
+        PrefixRadixUmem::Empty
+            | PrefixRadixUmem::Leaf(UmemRegionSlot::SealedRegion(SealCarrier {
+                functor: SealFunctor::OpaqueFrame,
+                regime: CertRegime::ZkProof,
+                aux_witness_digest: Some(_),
+                ..
+            }))
+    )
+}
+
+/// A complete tree of `2^bits` empty regions.
+fn empty_cells(bits: usize) -> PrefixRadixUmem {
+    match bits {
+        0 => PrefixRadixUmem::Empty,
+        n => PrefixRadixUmem::branch(empty_cells(n - 1), empty_cells(n - 1)),
+    }
 }
 
 /// The committed boundary of an agent's umem between turns.
 ///
-/// `c_membrane` commits the hidden state the agent's membrane circuit reads
-/// ([`crate::residual_membrane::commit_membrane_state`]): its budget and policy cells. `heap`
-/// is the running digest of every write a resumed turn made to the rest of the store, in order.
-/// A resume changes `heap` only, by [`Self::write`].
+/// * `c_membrane` commits the hidden state the agent's membrane circuit reads
+///   ([`crate::residual_membrane::commit_membrane_state`]): its budget and policy cells.
+/// * `store` is the agent's [`PrefixRadixUmem`], or a view of it: any subtree a turn does not
+///   touch may be a `BlindSibling` of its root ([`Self::framed`]). Two views of one state have
+///   one [`Self::root`], so a form may open a different region than the form before it opened,
+///   and a call that suspends carries only the regions it reads and writes while every other
+///   region (`RwTwistPage` RAM, `RoShoutPage` ROM, `ConfluentJoin` inboxes) is pinned by its
+///   digest and cannot change across the suspension.
+/// * `spent` is what the agent's resumed actions have debited so far, over all its
+///   capabilities; a debit is accepted only while `spent` plus it stays within the slice of the
+///   capability it is drawn on. Summing across capabilities never undercounts any one slice.
 ///
-/// This is one state of the store. `dsig_twist::UmemBoundary` is the pair of committed roots one
-/// proved Twist turn runs between; [`Self::over_twist_root`] starts a boundary at such a root.
-/// The write a resume makes extends the digest of the trace; it is not itself a proved Twist
-/// write into that memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A resume writes the proved result into its cell ([`Self::write`]) and adds its debit
+/// ([`Self::debited`]); a proved Twist turn moves one `RwTwistPage` ([`Self::step_twist`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UmemBoundary {
     pub c_membrane: Digest50,
-    pub heap: Digest50,
+    pub store: PrefixRadixUmem,
+    pub spent: u64,
 }
 
 impl UmemBoundary {
-    /// The boundary of a store with no writes over the hidden state `c_membrane`.
-    pub fn genesis(c_membrane: Digest50) -> Self {
-        Self { c_membrane, heap: digest50(b"bushel.agent.umem.heap.genesis.v1", &[]) }
+    pub fn new(c_membrane: Digest50, store: PrefixRadixUmem) -> Self {
+        Self { c_membrane, store, spent: 0 }
     }
 
-    /// The boundary of an agent whose store starts at the committed root `root` of a umem Twist
-    /// memory (the `final_root` of the `dsig_twist::UmemBoundary` its last proved turn ended at),
-    /// over the hidden state `c_membrane`.
-    pub fn over_twist_root(c_membrane: Digest50, root: &dsig_twist::UmemRoot) -> Self {
-        Self { c_membrane, heap: digest50(b"bushel.agent.umem.heap.twist.v1", &[&[root.tag()], root.as_bytes()]) }
+    /// The boundary of a store of `2^GENESIS_CELL_BITS` empty result regions over the hidden
+    /// state `c_membrane`.
+    pub fn genesis(c_membrane: Digest50) -> Self {
+        Self::new(c_membrane, empty_cells(GENESIS_CELL_BITS))
+    }
+
+    /// The boundary of an agent whose working memory is the `RwTwistPage` at `[false]`, at the
+    /// committed root `root` of a umem Twist memory of `2^log_words` words (the `final_root` of
+    /// the `dsig_twist::UmemBoundary` its last proved turn ended at), beside
+    /// `2^(GENESIS_CELL_BITS - 1)` empty result regions under `[true]`.
+    pub fn over_twist_root(c_membrane: Digest50, log_words: u8, root: dsig_twist::UmemRoot) -> Self {
+        let page = PrefixRadixUmem::Leaf(UmemRegionSlot::from_twist_root(log_words, root));
+        Self::new(c_membrane, PrefixRadixUmem::branch(page, empty_cells(GENESIS_CELL_BITS - 1)))
     }
 
     /// The boundary's root: what a pending form pins and a journal entry publishes.
     pub fn root(&self) -> Digest50 {
-        digest50(b"bushel.agent.umem.boundary.v1", &[&self.c_membrane, &self.heap])
+        digest50(
+            b"bushel.agent.umem.boundary.v2",
+            &[&self.c_membrane, &self.store.root(), &self.spent.to_le_bytes()],
+        )
     }
 
-    /// The boundary after writing `value` to `cell`.
-    pub fn write(&self, cell: UmemCell, value: &Digest50) -> Self {
-        Self {
-            c_membrane: self.c_membrane,
-            heap: digest50(b"bushel.agent.umem.heap.write.v1", &[&self.heap, &words_bytes(&[cell.domain, cell.key]), value]),
+    /// The same state with only the regions at `open` opened: every subtree off their paths is
+    /// a `BlindSibling` of its root. Same [`Self::root`].
+    pub fn framed(&self, open: &[BitPrefix]) -> Result<Self, ContinuationError> {
+        if open.iter().any(|p| self.store.get_at(p).is_none()) {
+            return Err(ContinuationError::Store(PrefixUmemError::PrefixNotResolvable));
         }
+        let store = frame_to(&self.store, open, &mut Vec::new());
+        Ok(Self { c_membrane: self.c_membrane, store, spent: self.spent })
+    }
+
+    /// The boundary after writing `value`, the output of `spec`, to `cell`.
+    pub fn write(&self, cell: &UmemCell, spec: &ToolCallSpec, value: &Digest50) -> Result<Self, ContinuationError> {
+        match self.store.get_at(cell) {
+            Some(node) if is_result_region(node) => {}
+            Some(PrefixRadixUmem::BlindSibling(_)) => {
+                return Err(ContinuationError::Store(PrefixUmemError::UnexpectedSlotKind(
+                    "the result cell is not opened in the form's view",
+                )));
+            }
+            Some(_) => {
+                return Err(ContinuationError::Store(PrefixUmemError::UnexpectedSlotKind(
+                    "a result is written only into an empty region or over an earlier result",
+                )));
+            }
+            None => return Err(ContinuationError::Store(PrefixUmemError::PrefixNotResolvable)),
+        }
+        let store = self
+            .store
+            .set_at(cell, PrefixRadixUmem::Leaf(result_leaf(spec, value)))
+            .map_err(ContinuationError::Store)?;
+        Ok(Self { c_membrane: self.c_membrane, store, spent: self.spent })
+    }
+
+    /// The boundary after a debit of `amount`.
+    pub fn debited(&self, amount: u64) -> Result<Self, ContinuationError> {
+        let spent = self
+            .spent
+            .checked_add(amount)
+            .ok_or(ContinuationError::CapabilityBound("the agent's cumulative debit overflows"))?;
+        Ok(Self { c_membrane: self.c_membrane, store: self.store.clone(), spent })
+    }
+
+    /// The boundary after the proved Twist turn `turn` on the `RwTwistPage` at `page`.
+    pub fn step_twist(
+        &self,
+        page: &BitPrefix,
+        log_words: u8,
+        turn: &dsig_twist::UmemBoundary,
+    ) -> Result<Self, ContinuationError> {
+        let store = self.store.apply_rw_twist_step(page, log_words, turn).map_err(ContinuationError::Store)?;
+        Ok(Self { c_membrane: self.c_membrane, store, spent: self.spent })
+    }
+}
+
+/// `tree` (at `here`) with every subtree that no prefix in `open` passes through or lies under
+/// blinded to its root.
+fn frame_to(tree: &PrefixRadixUmem, open: &[BitPrefix], here: &mut Vec<bool>) -> PrefixRadixUmem {
+    let on_path = open.iter().any(|p| {
+        let n = here.len().min(p.len());
+        p.bits()[..n] == here[..n]
+    });
+    match tree {
+        _ if !on_path => PrefixRadixUmem::BlindSibling(tree.root()),
+        PrefixRadixUmem::Branch { left, right } => {
+            here.push(false);
+            let l = frame_to(left, open, here);
+            here.pop();
+            here.push(true);
+            let r = frame_to(right, open, here);
+            here.pop();
+            PrefixRadixUmem::branch(l, r)
+        }
+        _ => tree.clone(),
     }
 }
 
@@ -207,7 +337,9 @@ impl HttpsToolSpec {
     }
 
     fn bytes(&self) -> Vec<u8> {
-        let seq = self.record_seq.map_or(vec![0u8], |s| [&[1u8][..], &s.to_le_bytes()].concat());
+        let seq = self
+            .record_seq
+            .map_or(vec![0u8], |s| [&[1u8][..], &s.to_le_bytes()].concat());
         [
             &self.proxy_key_hash[..],
             &(self.sni_hostname.len() as u64).to_le_bytes(),
@@ -230,30 +362,68 @@ impl HttpsToolSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolCallSpec {
     /// `outputs = kernel(args)` for a registered region kernel on public word arguments.
-    Kernel { kernel: KernelDigest, args: Vec<u64> },
+    Kernel {
+        kernel: KernelDigest,
+        args: Vec<u64>,
+    },
     /// `steps` SGD steps of a registered chain kernel on the examples with digest `examples`,
     /// from the weights with digest `initial_weights` when given (the receipt then reveals its
     /// first weights) and from weights of the prover's choice otherwise.
-    ChainedLearning { kernel: KernelDigest, examples: [u8; 32], steps: u64, initial_weights: Option<[u8; 32]> },
+    ChainedLearning {
+        kernel: KernelDigest,
+        examples: [u8; 32],
+        steps: u64,
+        initial_weights: Option<[u8; 32]>,
+    },
     /// A slice of the response to one notarized HTTPS request.
     NotarizedHttps(HttpsToolSpec),
     /// The stream receipt numbered `seq` on `channel` for model `model_id` and the query with
     /// root `query_root`, signed by the `ML-DSA-44` key with hash `mldsa44_pk_hash`.
-    ModelReceipt { channel: [u8; 32], model_id: u64, seq: u64, query_root: [u8; 32], mldsa44_pk_hash: [u8; 32] },
+    ModelReceipt {
+        channel: [u8; 32],
+        model_id: u64,
+        seq: u64,
+        query_root: [u8; 32],
+        mldsa44_pk_hash: [u8; 32],
+    },
 }
 
 impl ToolCallSpec {
     pub fn digest(&self) -> Digest50 {
         match self {
-            Self::Kernel { kernel, args } => digest50(b"bushel.agent.tool.spec.kernel.v1", &[kernel, &words_bytes(args)]),
-            Self::ChainedLearning { kernel, examples, steps, initial_weights } => {
+            Self::Kernel { kernel, args } => digest50(
+                b"bushel.agent.tool.spec.kernel.v1",
+                &[kernel, &words_bytes(args)],
+            ),
+            Self::ChainedLearning {
+                kernel,
+                examples,
+                steps,
+                initial_weights,
+            } => {
                 let init = initial_weights.map_or(vec![0u8], |d| [&[1u8][..], &d[..]].concat());
-                digest50(b"bushel.agent.tool.spec.chain.v1", &[kernel, examples, &steps.to_le_bytes(), &init])
+                digest50(
+                    b"bushel.agent.tool.spec.chain.v1",
+                    &[kernel, examples, &steps.to_le_bytes(), &init],
+                )
             }
-            Self::NotarizedHttps(spec) => digest50(b"bushel.agent.tool.spec.https.v1", &[&spec.bytes()]),
-            Self::ModelReceipt { channel, model_id, seq, query_root, mldsa44_pk_hash } => digest50(
+            Self::NotarizedHttps(spec) => {
+                digest50(b"bushel.agent.tool.spec.https.v1", &[&spec.bytes()])
+            }
+            Self::ModelReceipt {
+                channel,
+                model_id,
+                seq,
+                query_root,
+                mldsa44_pk_hash,
+            } => digest50(
                 b"bushel.agent.tool.spec.model.v1",
-                &[channel, &words_bytes(&[*model_id, *seq]), query_root, mldsa44_pk_hash],
+                &[
+                    channel,
+                    &words_bytes(&[*model_id, *seq]),
+                    query_root,
+                    mldsa44_pk_hash,
+                ],
             ),
         }
     }
@@ -264,8 +434,14 @@ impl ToolCallSpec {
 pub enum ToolEvidence {
     Kernel(Box<HypergraphComputeReceipt>),
     ChainedLearning(Box<ChainedLearningReceipt>),
-    NotarizedHttps { transcript: Box<ZkTlsTranscript>, attested_slice: Vec<u8> },
-    ModelReceipt { body: Box<WorkerStreamReceiptBody>, attestation: Box<PqAttestation> },
+    NotarizedHttps {
+        transcript: Box<ZkTlsTranscript>,
+        attested_slice: Vec<u8>,
+    },
+    ModelReceipt {
+        body: Box<WorkerStreamReceiptBody>,
+        attestation: Box<PqAttestation>,
+    },
 }
 
 /// The digest of weights a [`ToolCallSpec::ChainedLearning`] pins as `initial_weights`.
@@ -291,17 +467,26 @@ impl ToolEvidence {
                         Val::F(f) => f.value(),
                     })
                     .collect();
-                digest50(b"bushel.agent.tool.out.kernel.v1", &[&r.kernel, &words_bytes(&words)])
+                digest50(
+                    b"bushel.agent.tool.out.kernel.v1",
+                    &[&r.kernel, &words_bytes(&words)],
+                )
             }
             Self::ChainedLearning(r) => {
                 let after = r.weights_after().map(|c| c.to_bytes()).unwrap_or_default();
                 let losses: Vec<u8> = r.losses().iter().flat_map(|l| l.to_bytes()).collect();
-                digest50(b"bushel.agent.tool.out.chain.v1", &[&r.kernel, &after, &losses])
+                digest50(
+                    b"bushel.agent.tool.out.chain.v1",
+                    &[&r.kernel, &after, &losses],
+                )
             }
-            Self::NotarizedHttps { attested_slice, .. } => digest50(b"bushel.agent.tool.out.https.v1", &[attested_slice]),
-            Self::ModelReceipt { body, .. } => {
-                digest50(b"bushel.agent.tool.out.model.v1", &[&body.y_root, &body.b_star_root, &body.fee.to_le_bytes()])
+            Self::NotarizedHttps { attested_slice, .. } => {
+                digest50(b"bushel.agent.tool.out.https.v1", &[attested_slice])
             }
+            Self::ModelReceipt { body, .. } => digest50(
+                b"bushel.agent.tool.out.model.v1",
+                &[&body.y_root, &body.b_star_root, &body.fee.to_le_bytes()],
+            ),
         }
     }
 }
@@ -316,6 +501,10 @@ pub struct ToolKernels {
 impl ToolKernels {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.regions.is_empty() && self.chains.is_empty()
     }
 
     pub fn register_region(&mut self, kernel: RegionKernel) -> KernelDigest {
@@ -349,21 +538,42 @@ pub fn verify_tool_evidence(
 ) -> Result<Digest50, ContinuationError> {
     match (spec, evidence) {
         (ToolCallSpec::Kernel { kernel, args }, ToolEvidence::Kernel(receipt)) => {
-            let k = kernels.region(kernel).ok_or(ContinuationError::UnknownKernel)?;
+            let k = kernels
+                .region(kernel)
+                .ok_or(ContinuationError::UnknownKernel)?;
             if receipt.kernel != *kernel {
                 return Err(ContinuationError::SpecMismatch("kernel digest"));
             }
-            if receipt.inputs.len() != args.len() || receipt.inputs.iter().zip(args).any(|(v, a)| *v != Val::W(*a)) {
+            if receipt.inputs.len() != args.len()
+                || receipt
+                    .inputs
+                    .iter()
+                    .zip(args)
+                    .any(|(v, a)| *v != Val::W(*a))
+            {
                 return Err(ContinuationError::SpecMismatch("kernel arguments"));
             }
-            verify_compute(k, receipt, context).map_err(|e| ContinuationError::ToolProof(e.to_string()))?;
+            verify_compute(k, receipt, context)
+                .map_err(|e| ContinuationError::ToolProof(e.to_string()))?;
         }
-        (ToolCallSpec::ChainedLearning { kernel, examples, steps, initial_weights }, ToolEvidence::ChainedLearning(receipt)) => {
-            let k = kernels.chain(kernel).ok_or(ContinuationError::UnknownKernel)?;
+        (
+            ToolCallSpec::ChainedLearning {
+                kernel,
+                examples,
+                steps,
+                initial_weights,
+            },
+            ToolEvidence::ChainedLearning(receipt),
+        ) => {
+            let k = kernels
+                .chain(kernel)
+                .ok_or(ContinuationError::UnknownKernel)?;
             if receipt.kernel != *kernel {
                 return Err(ContinuationError::SpecMismatch("kernel digest"));
             }
-            if receipt.examples.len() as u64 != *steps || examples_digest(&receipt.examples) != *examples {
+            if receipt.examples.len() as u64 != *steps
+                || examples_digest(&receipt.examples) != *examples
+            {
                 return Err(ContinuationError::SpecMismatch("examples"));
             }
             if let Some(want) = initial_weights {
@@ -372,9 +582,16 @@ pub fn verify_tool_evidence(
                     _ => return Err(ContinuationError::SpecMismatch("initial weights")),
                 }
             }
-            verify_chained_learning(k, receipt, context).map_err(|e| ContinuationError::ToolProof(e.to_string()))?;
+            verify_chained_learning(k, receipt, context)
+                .map_err(|e| ContinuationError::ToolProof(e.to_string()))?;
         }
-        (ToolCallSpec::NotarizedHttps(https), ToolEvidence::NotarizedHttps { transcript, attested_slice }) => {
+        (
+            ToolCallSpec::NotarizedHttps(https),
+            ToolEvidence::NotarizedHttps {
+                transcript,
+                attested_slice,
+            },
+        ) => {
             if attested_slice.is_empty() || attested_slice.len() > https.max_result_len as usize {
                 return Err(ContinuationError::SpecMismatch("result length"));
             }
@@ -384,17 +601,33 @@ pub fn verify_tool_evidence(
                 .map_err(|e| ContinuationError::ToolProof(format!("{e:?}")))?;
         }
         (
-            ToolCallSpec::ModelReceipt { channel, model_id, seq, query_root, mldsa44_pk_hash },
+            ToolCallSpec::ModelReceipt {
+                channel,
+                model_id,
+                seq,
+                query_root,
+                mldsa44_pk_hash,
+            },
             ToolEvidence::ModelReceipt { body, attestation },
         ) => {
-            if body.channel != *channel || body.model_id != *model_id || body.seq != *seq || body.query_root != *query_root {
-                return Err(ContinuationError::SpecMismatch("channel, model, sequence number or query"));
+            if body.channel != *channel
+                || body.model_id != *model_id
+                || body.seq != *seq
+                || body.query_root != *query_root
+            {
+                return Err(ContinuationError::SpecMismatch(
+                    "channel, model, sequence number or query",
+                ));
             }
-            if body.mldsa44_pk_hash != *mldsa44_pk_hash || attestation.pk_hash(sha256) != *mldsa44_pk_hash {
+            if body.mldsa44_pk_hash != *mldsa44_pk_hash
+                || attestation.pk_hash(sha256) != *mldsa44_pk_hash
+            {
                 return Err(ContinuationError::SpecMismatch("worker key"));
             }
             if !attestation.verify(&body.digest(sha256)) {
-                return Err(ContinuationError::ToolProof("the worker's ML-DSA-44 signature".into()));
+                return Err(ContinuationError::ToolProof(
+                    "the worker's ML-DSA-44 signature".into(),
+                ));
             }
         }
         _ => return Err(ContinuationError::SpecMismatch("evidence kind")),
@@ -463,15 +696,22 @@ impl AgentPendingForm {
 
     /// The commitment of the call: its id and its spec.
     pub fn port_commit(&self) -> Digest50 {
-        digest50(b"bushel.agent.tool.port.v1", &[&self.tool_use_id, &self.spec.digest()])
+        digest50(
+            b"bushel.agent.tool.port.v1",
+            &[&self.tool_use_id, &self.spec.digest()],
+        )
     }
 
     /// The commitment of the whole form. It is the message its owner tags to suspend, and the
     /// context of every proof that fills it.
     pub fn digest(&self) -> Digest50 {
         let opt = |d: Option<Digest50>| d.map_or(vec![0u8], |d| [&[1u8][..], &d[..]].concat());
-        let expiry = self.expiry_era.map_or(vec![0u8], |e| [&[1u8][..], &e.to_le_bytes()].concat());
-        let bounds = self.bounds.map_or(vec![0u8], |b| [&[1u8][..], &b.bytes()].concat());
+        let expiry = self
+            .expiry_era
+            .map_or(vec![0u8], |e| [&[1u8][..], &e.to_le_bytes()].concat());
+        let bounds = self
+            .bounds
+            .map_or(vec![0u8], |b| [&[1u8][..], &b.bytes()].concat());
         let proof_kind = [
             match self.profile {
                 BinZkProfile::Everyday80 => 0u8,
@@ -488,7 +728,7 @@ impl AgentPendingForm {
                 &words_bytes(&[self.owner, self.bushel_id, self.instance_id]),
                 &self.pre_boundary.root(),
                 &self.port_commit(),
-                &words_bytes(&[self.result_cell.domain, self.result_cell.key]),
+                &self.result_cell.canonical_bytes(),
                 &opt(self.membrane_vk.as_ref().map(|vk| vk.vk_digest)),
                 &self.hole_predicate.to_bytes(),
                 &bounds,
@@ -519,12 +759,21 @@ pub struct ToolFill {
 }
 
 /// The message an agent tags to resume `form` with `evidence` and `action`.
-pub fn resume_message(form: &AgentPendingForm, evidence: &ToolEvidence, action: Option<&ResumeAction>) -> Digest50 {
+pub fn resume_message(
+    form: &AgentPendingForm,
+    evidence: &ToolEvidence,
+    action: Option<&ResumeAction>,
+) -> Digest50 {
     let act = action.map_or(vec![0u8], |a| {
-        let handoff = a.cap_handoff.as_ref().map_or(vec![0u8], |h| [&[1u8][..], &h.digest(form.owner)[..]].concat());
+        let handoff = a.cap_handoff.as_ref().map_or(vec![0u8], |h| {
+            [&[1u8][..], &h.digest(form.owner)[..]].concat()
+        });
         [&[1u8][..], &a.fill_stmt.to_bytes(), &handoff].concat()
     });
-    digest50(b"bushel.agent.resume.v1", &[&form.digest(), &evidence.output_digest(), &act])
+    digest50(
+        b"bushel.agent.resume.v1",
+        &[&form.digest(), &evidence.output_digest(), &act],
+    )
 }
 
 /// What an accepted resume does.
@@ -555,46 +804,92 @@ pub fn verify_resume(
     }
     let context = form.digest();
     let output = verify_tool_evidence(&form.spec, &fill.evidence, &context, kernels)?;
-    let post_boundary = form.pre_boundary.write(form.result_cell, &output);
+    let post_boundary = form.pre_boundary.write(&form.result_cell, &form.spec, &output)?;
     let Some(action) = &fill.action else {
-        return Ok(ResumeOutcome { output, post_boundary, debit: 0, deltas: Vec::new() });
+        return Ok(ResumeOutcome {
+            output,
+            post_boundary,
+            debit: 0,
+            deltas: Vec::new(),
+        });
     };
     let (Some(vk), Some(bounds)) = (&form.membrane_vk, &form.bounds) else {
         return Err(ContinuationError::Membrane("the form allows no action"));
     };
     let stmt = &action.fill_stmt;
     if stmt.vk_digest != vk.vk_digest {
-        return Err(ContinuationError::Membrane("the fill is of another circuit"));
+        return Err(ContinuationError::Membrane(
+            "the fill is of another circuit",
+        ));
     }
     if stmt.c_membrane != form.pre_boundary.c_membrane {
-        return Err(ContinuationError::Membrane("the fill is at another hidden state"));
+        return Err(ContinuationError::Membrane(
+            "the fill is at another hidden state",
+        ));
     }
     verify_membrane_fill_with_mode(vk, stmt, form.profile, form.mode, &action.fill_proof)
         .map_err(|_| ContinuationError::Membrane("the fill proof does not verify"))?;
-    form.hole_predicate.check(stmt, None).map_err(|e| ContinuationError::HoleRejected(format!("{e:?}")))?;
+    form.hole_predicate
+        .check(stmt, None)
+        .map_err(|e| ContinuationError::HoleRejected(format!("{e:?}")))?;
     let Some(&debit) = stmt.outputs.get(1) else {
-        return Err(ContinuationError::Membrane("the membrane computes no debit"));
+        return Err(ContinuationError::Membrane(
+            "the membrane computes no debit",
+        ));
     };
     if debit > bounds.max_spend {
-        return Err(ContinuationError::HoleRejected(format!("debit {debit} exceeds the form's limit {}", bounds.max_spend)));
+        return Err(ContinuationError::HoleRejected(format!(
+            "debit {debit} exceeds the form's limit {}",
+            bounds.max_spend
+        )));
     }
     let grant = caps
         .invoke_via_slot(form.owner, bounds.cap_slot, bounds.target, bounds.op_bit)
         .map_err(ContinuationError::Capability)?;
     if debit > grant.cap {
-        return Err(ContinuationError::CapabilityBound("the debit exceeds the capability's slice"));
+        return Err(ContinuationError::CapabilityBound(
+            "the debit exceeds the capability's slice",
+        ));
+    }
+    let post_boundary = post_boundary.debited(debit)?;
+    if post_boundary.spent > grant.cap {
+        return Err(ContinuationError::CapabilityBound(
+            "the agent's cumulative debit exceeds the capability's slice",
+        ));
     }
     if now_era > grant.expiry_era {
-        return Err(ContinuationError::CapabilityBound("the capability has expired"));
+        return Err(ContinuationError::CapabilityBound(
+            "the capability has expired",
+        ));
     }
     if !grant.caveats.is_empty() {
-        return Err(ContinuationError::CapabilityBound("the capability waits on a caveat"));
+        return Err(ContinuationError::CapabilityBound(
+            "the capability waits on a caveat",
+        ));
     }
-    if action.cap_handoff.as_ref().is_some_and(|h| h.cap_slot != bounds.cap_slot) {
-        return Err(ContinuationError::CapabilityBound("the delegation is of another slot than the form's"));
+    if action
+        .cap_handoff
+        .as_ref()
+        .is_some_and(|h| h.cap_slot != bounds.cap_slot)
+    {
+        return Err(ContinuationError::CapabilityBound(
+            "the delegation is of another slot than the form's",
+        ));
     }
-    let deltas = if debit == 0 { Vec::new() } else { vec![AssetDelta { asset: bounds.asset, delta: 0u64.wrapping_sub(debit) }] };
-    Ok(ResumeOutcome { output, post_boundary, debit, deltas })
+    let deltas = if debit == 0 {
+        Vec::new()
+    } else {
+        vec![AssetDelta {
+            asset: bounds.asset,
+            delta: 0u64.wrapping_sub(debit),
+        }]
+    };
+    Ok(ResumeOutcome {
+        output,
+        post_boundary,
+        debit,
+        deltas,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -609,15 +904,19 @@ pub struct ToolCallHop {
 }
 
 impl ToolCallHop {
-    /// The boundary this hop's resume produces, as its evidence claims it.
-    pub fn post_boundary(&self) -> UmemBoundary {
-        self.form.pre_boundary.write(self.form.result_cell, &self.fill.evidence.output_digest())
+    /// The boundary this hop's resume produces, as its evidence and its action claim it.
+    pub fn post_boundary(&self) -> Result<UmemBoundary, ContinuationError> {
+        let written =
+            self.form.pre_boundary.write(&self.form.result_cell, &self.form.spec, &self.fill.evidence.output_digest())?;
+        let debit = self.fill.action.as_ref().and_then(|a| a.fill_stmt.outputs.get(1).copied()).unwrap_or(0);
+        written.debited(debit)
     }
 
     pub fn digest(&self) -> Digest50 {
+        let post = self.post_boundary().map_or(vec![0u8], |b| [&[1u8][..], &b.root()[..]].concat());
         digest50(
-            b"bushel.agent.tool.hop.v1",
-            &[&resume_message(&self.form, &self.fill.evidence, self.fill.action.as_ref()), &self.post_boundary().root()],
+            b"bushel.agent.tool.hop.v2",
+            &[&resume_message(&self.form, &self.fill.evidence, self.fill.action.as_ref()), &post],
         )
     }
 }
@@ -647,19 +946,23 @@ fn check_tree_shape(hops: &[ToolCallHop]) -> Result<(), ContinuationError> {
         return Err(ContinuationError::Tree("no hops"));
     };
     if hops.len() > MAX_BATCH_HALF_TURNS {
-        return Err(ContinuationError::Tree("more hops than a batch envelope holds"));
+        return Err(ContinuationError::Tree(
+            "more hops than a batch envelope holds",
+        ));
     }
     if first.form.parent.is_some() {
         return Err(ContinuationError::Tree("the first hop has a parent"));
     }
     let mut seen: Vec<Digest50> = Vec::with_capacity(hops.len());
-    let mut boundary = first.form.pre_boundary;
+    let mut boundary = first.form.pre_boundary.root();
     for hop in hops {
         if hop.form.owner != first.form.owner || hop.form.target() != first.form.target() {
             return Err(ContinuationError::Tree("hops of more than one agent"));
         }
-        if hop.form.pre_boundary != boundary {
-            return Err(ContinuationError::Tree("a hop does not start at the boundary the hop before it produced"));
+        if hop.form.pre_boundary.root() != boundary {
+            return Err(ContinuationError::Tree(
+                "a hop does not start at the boundary the hop before it produced",
+            ));
         }
         if hop.form.parent.is_some_and(|p| !seen.contains(&p)) {
             return Err(ContinuationError::Tree("a parent is not an earlier hop"));
@@ -669,13 +972,13 @@ fn check_tree_shape(hops: &[ToolCallHop]) -> Result<(), ContinuationError> {
             return Err(ContinuationError::Tree("a hop appears twice"));
         }
         seen.push(d);
-        boundary = hop.post_boundary();
+        boundary = hop.post_boundary()?.root();
     }
     Ok(())
 }
 
-/// The tree of `hops`: one agent's calls, each starting at the boundary the one before it
-/// produced and naming no parent but an earlier hop.
+/// The tree of `hops`: one agent's calls, each starting at the root of the boundary the one
+/// before it produced (in any view of it) and naming no parent but an earlier hop.
 pub fn assemble_tool_call_tree(hops: Vec<ToolCallHop>) -> Result<ToolCallTree, ContinuationError> {
     check_tree_shape(&hops)?;
     let root = tool_call_tree_root(&hops);
@@ -707,12 +1010,15 @@ pub struct TreeOutcome {
 impl ToolCallTree {
     /// The boundary root each hop consumes.
     pub fn nfs(&self) -> Vec<Digest50> {
-        self.hops.iter().map(|h| h.form.pre_boundary.root()).collect()
+        self.hops
+            .iter()
+            .map(|h| h.form.pre_boundary.root())
+            .collect()
     }
 
-    /// The boundary root each hop produces.
-    pub fn cms(&self) -> Vec<Digest50> {
-        self.hops.iter().map(|h| h.post_boundary().root()).collect()
+    /// The boundary root each hop produces (`None` for a hop whose result cell cannot take it).
+    pub fn cms(&self) -> Vec<Option<Digest50>> {
+        self.hops.iter().map(|h| h.post_boundary().ok().map(|b| b.root())).collect()
     }
 }
 
@@ -728,17 +1034,22 @@ pub fn verify_tool_call_tree(
 ) -> Result<TreeOutcome, ContinuationError> {
     check_tree_shape(&tree.hops)?;
     if tool_call_tree_root(&tree.hops) != tree.root {
-        return Err(ContinuationError::Tree("the root does not commit these hops"));
+        return Err(ContinuationError::Tree(
+            "the root does not commit these hops",
+        ));
     }
     let mut deltas = Vec::new();
     let mut links = Vec::with_capacity(tree.hops.len().saturating_sub(1));
-    let mut boundary = tree.hops[0].form.pre_boundary;
+    let mut boundary = tree.hops[0].form.pre_boundary.clone();
     for (i, hop) in tree.hops.iter().enumerate() {
         let out = verify_resume(&hop.form, &hop.fill, kernels, caps, now_era)?;
         boundary = out.post_boundary;
         deltas.extend(out.deltas);
         if i + 1 < tree.hops.len() {
-            links.push(BoundaryLink { producer: i, commitment: boundary.root() });
+            links.push(BoundaryLink {
+                producer: i,
+                commitment: boundary.root(),
+            });
         }
     }
     Ok(TreeOutcome {
@@ -754,11 +1065,14 @@ pub fn verify_tool_call_tree(
 mod tests {
     use super::*;
     use crate::bushel_host::{
-        AnchorView, AuthGrant, BushelHost, CallAuthority, CallEvidence, FloorChecker, GrantScope, HostError, HostOp,
-        META_BUSHEL_ID, MacKeyring, MetaState, OrderingDomain, SignedCall, agent_open_message, table_digest,
-        tool_call_tree_message,
+        AnchorView, AuthGrant, BushelHost, CallAuthority, CallEvidence, FloorChecker, GrantScope,
+        HostError, HostOp, META_BUSHEL_ID, MacKeyring, MetaState, OrderingDomain, SignedCall,
+        agent_open_message, table_digest, tool_call_tree_message,
     };
-    use crate::residual_membrane::{CapturedMembrane, canonical_vault_caveat_spec, capture_membrane, prove_membrane_fill_with_mode};
+    use crate::residual_membrane::{
+        CapturedMembrane, canonical_vault_caveat_spec, capture_membrane,
+        prove_membrane_fill_with_mode,
+    };
     use dreggference_wire::pq_receipt::MldsaJobKind;
     use dsig_field::Fp;
     use dsig_field::rng::XofRng;
@@ -785,9 +1099,14 @@ mod tests {
     const GRANT_CAP: u64 = 500;
     const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
     const MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
-    const RESULT_CELL: UmemCell = UmemCell { domain: 4, key: 17 };
+    /// The result cell of every form here: region `[1, 0, 1]` of the genesis store.
+    fn result_cell() -> UmemCell {
+        BitPrefix::from_bits([true, false, true])
+    }
     /// In-regime inputs of the pinned Catena kernel and its outputs on them.
-    const KERNEL_ARGS: [u64; 18] = [7, 3, 5, 77, 210, 220, 17, 29, 31, 41, 2, 3, 11, 13, 19, 23, 128, 64];
+    const KERNEL_ARGS: [u64; 18] = [
+        7, 3, 5, 77, 210, 220, 17, 29, 31, 41, 2, 3, 11, 13, 19, 23, 128, 64,
+    ];
     const KERNEL_OUT: [u64; 4] = [1, 1, 0, 15];
 
     /// The agent's membrane: a hidden budget of 1000 at tier 2. A request of `amount` debits
@@ -839,8 +1158,16 @@ mod tests {
             layout: [1u8; 50],
             layout_epoch: 0,
         };
-        let mut host = BushelHost::new(k.clone(), AcceptFloor, meta.clone(), AnchorView { root_era: 1, now_era: 1 })
-            .with_zk_profile(PROFILE);
+        let mut host = BushelHost::new(
+            k.clone(),
+            AcceptFloor,
+            meta.clone(),
+            AnchorView {
+                root_era: 1,
+                now_era: 1,
+            },
+        )
+        .with_zk_profile(PROFILE);
         let mut reg = SignedCall {
             caller: ADMIN,
             root: ADMIN,
@@ -849,17 +1176,26 @@ mod tests {
             bushel_id: META_BUSHEL_ID,
             instance_id: AGENT_BUSHEL,
             seq: 0,
-            op: HostOp::Register { genesis: meta, cert: vec![3u8; 50] },
+            op: HostOp::Register {
+                genesis: meta,
+                cert: vec![3u8; 50],
+            },
             tag: Vec::new(),
         };
-        reg.tag = k.tag(ADMIN, &reg.message()).unwrap();
+        reg.tag = k.tag(ADMIN, &host.signing_message(&reg.message())).unwrap();
         assert!(host.register_bushel(&reg).unwrap().accepted().is_some());
         assert!(host.install_cap_genesis(caps()));
         host.register_region_kernel(pinned::catena_group_delta().unwrap());
         host.register_chain_kernel(pinned::lora_memory().unwrap());
         let genesis = UmemBoundary::genesis(cap.c_membrane);
-        let open = tag(&k, &host, AGENT, &agent_open_message(AGENT, AGENT_BUSHEL, 1, &genesis));
-        host.open_agent_instance(AGENT, AGENT_BUSHEL, 1, genesis, &open).unwrap();
+        let open = tag(
+            &k,
+            &host,
+            AGENT,
+            &agent_open_message(AGENT, AGENT_BUSHEL, 1, &genesis),
+        );
+        host.open_agent_instance(AGENT, AGENT_BUSHEL, 1, genesis.clone(), &open)
+            .unwrap();
         (host, k, genesis)
     }
 
@@ -871,11 +1207,22 @@ mod tests {
     }
 
     fn bounds(max_spend: u64) -> ActionBounds {
-        ActionBounds { cap_slot: 0, target: PAY_TARGET, op_bit: SPEND_BIT, asset: ASSET, max_spend }
+        ActionBounds {
+            cap_slot: 0,
+            target: PAY_TARGET,
+            op_bit: SPEND_BIT,
+            asset: ASSET,
+            max_spend,
+        }
     }
 
     /// A form of the agent at `pre` for `spec`, allowing an action within `bounds` when given.
-    fn form(pre: UmemBoundary, spec: ToolCallSpec, id: &[u8], action: Option<(&CapturedMembrane, ActionBounds)>) -> AgentPendingForm {
+    fn form(
+        pre: UmemBoundary,
+        spec: ToolCallSpec,
+        id: &[u8],
+        action: Option<(&CapturedMembrane, ActionBounds)>,
+    ) -> AgentPendingForm {
         AgentPendingForm {
             owner: AGENT,
             bushel_id: AGENT_BUSHEL,
@@ -883,9 +1230,13 @@ mod tests {
             pre_boundary: pre,
             tool_use_id: id.to_vec(),
             spec,
-            result_cell: RESULT_CELL,
+            result_cell: result_cell(),
             membrane_vk: action.map(|(cap, _)| cap.vk_residual.clone()),
-            hole_predicate: HolePredicate { require_accept_word: 1, max_secondary_output: None, port_amount_hole_idx: None },
+            hole_predicate: HolePredicate {
+                require_accept_word: 1,
+                max_secondary_output: None,
+                port_amount_hole_idx: None,
+            },
             bounds: action.map(|(_, b)| b),
             expiry_era: Some(5),
             parent: None,
@@ -895,32 +1246,65 @@ mod tests {
     }
 
     fn kernel_spec() -> ToolCallSpec {
-        ToolCallSpec::Kernel { kernel: pinned::catena_group_delta().unwrap().digest(), args: KERNEL_ARGS.to_vec() }
+        ToolCallSpec::Kernel {
+            kernel: pinned::catena_group_delta().unwrap().digest(),
+            args: KERNEL_ARGS.to_vec(),
+        }
     }
 
     /// The Catena kernel run on [`KERNEL_ARGS`] and proved for `form`.
     fn kernel_evidence(form: &AgentPendingForm, seed: u8) -> ToolEvidence {
         let kernel = pinned::catena_group_delta().unwrap();
         let ins: Vec<Val> = KERNEL_ARGS.iter().map(|w| Val::W(*w)).collect();
-        let receipt = prove_compute(&kernel, &ins, &form.digest(), &mut XofRng::from_seed([seed; 32])).unwrap();
+        let receipt = prove_compute(
+            &kernel,
+            &ins,
+            &form.digest(),
+            &mut XofRng::from_seed([seed; 32]),
+        )
+        .unwrap();
         assert_eq!(receipt.outputs, KERNEL_OUT.map(Val::W).to_vec());
         ToolEvidence::Kernel(Box::new(receipt))
     }
 
     /// A fill of `cap`'s membrane asking for `amount`.
     fn action(cap: &CapturedMembrane, amount: u64, seed: u8) -> ResumeAction {
-        let (fill_stmt, fill_proof) = prove_membrane_fill_with_mode(cap, &[amount, 0, 0], PROFILE, MODE, [seed; 32]).unwrap();
-        ResumeAction { fill_stmt, fill_proof, cap_handoff: None }
+        let (fill_stmt, fill_proof) =
+            prove_membrane_fill_with_mode(cap, &[amount, 0, 0], PROFILE, MODE, [seed; 32]).unwrap();
+        ResumeAction {
+            fill_stmt,
+            fill_proof,
+            cap_handoff: None,
+        }
     }
 
     /// `fill` with no owner tag: what [`verify_resume`] reads.
     fn untagged(evidence: ToolEvidence, action: Option<ResumeAction>) -> ToolFill {
-        ToolFill { evidence, action, resume_tag: Vec::new() }
+        ToolFill {
+            evidence,
+            action,
+            resume_tag: Vec::new(),
+        }
     }
 
-    fn tagged(k: &MacKeyring, host: &Host, form: &AgentPendingForm, evidence: ToolEvidence, action: Option<ResumeAction>) -> ToolFill {
-        let resume_tag = tag(k, host, AGENT, &resume_message(form, &evidence, action.as_ref()));
-        ToolFill { evidence, action, resume_tag }
+    fn tagged(
+        k: &MacKeyring,
+        host: &Host,
+        form: &AgentPendingForm,
+        evidence: ToolEvidence,
+        action: Option<ResumeAction>,
+    ) -> ToolFill {
+        let resume_tag = tag(
+            k,
+            host,
+            AGENT,
+            &resume_message(form, &evidence, action.as_ref()),
+        );
+        ToolFill {
+            evidence,
+            action,
+            resume_tag,
+        }
     }
 
     fn what(r: Result<impl core::fmt::Debug, HostError>) -> &'static str {
@@ -934,33 +1318,54 @@ mod tests {
     fn a_proved_catena_kernel_resumes_the_suspended_turn_within_the_membrane_and_the_capability() {
         let cap = membrane(1000);
         let (mut host, k, genesis) = world(&cap);
-        let f = form(genesis, kernel_spec(), b"toolu_01A9", Some((&cap, bounds(200))));
-        let digest = host.suspend_agent_turn(&f, &tag(&k, &host, AGENT, &f.digest())).unwrap();
+        let f = form(
+            genesis.clone(),
+            kernel_spec(),
+            b"toolu_01A9",
+            Some((&cap, bounds(200))),
+        );
+        let digest = host
+            .suspend_agent_turn(&f, &tag(&k, &host, AGENT, &f.digest()))
+            .unwrap();
         assert_eq!(digest, f.digest());
         assert_eq!(host.agent_pending(AGENT_BUSHEL, 1), Some(&f));
         let log_len = host.log().len();
         let evidence = kernel_evidence(&f, 1);
 
         // A second turn cannot start while the first is suspended.
-        let other = form(genesis, kernel_spec(), b"toolu_other", None);
-        assert_eq!(what(host.suspend_agent_turn(&other, &tag(&k, &host, AGENT, &other.digest()))), "agent is already suspended");
+        let other = form(genesis.clone(), kernel_spec(), b"toolu_other", None);
+        assert_eq!(
+            what(host.suspend_agent_turn(&other, &tag(&k, &host, AGENT, &other.digest()))),
+            "agent is already suspended"
+        );
 
         // A result that is not the kernel's output does not resume the turn.
-        let ToolEvidence::Kernel(honest) = &evidence else { unreachable!() };
+        let ToolEvidence::Kernel(honest) = &evidence else {
+            unreachable!()
+        };
         let mut forged = honest.clone();
         forged.outputs[2] = Val::W(1);
         let forged = tagged(&k, &host, &f, ToolEvidence::Kernel(forged), None);
-        assert_eq!(what(host.resume_agent_turn(AGENT_BUSHEL, 1, &forged)), "tool proof");
+        assert_eq!(
+            what(host.resume_agent_turn(AGENT_BUSHEL, 1, &forged)),
+            "tool proof"
+        );
 
         // A request the hidden budget does not cover: the membrane's accept word is 0.
         let over = action(&cap, 400, 2);
         assert_eq!(over.fill_stmt.outputs, vec![0, 1200]);
         let over = tagged(&k, &host, &f, evidence.clone(), Some(over));
-        assert_eq!(what(host.resume_agent_turn(AGENT_BUSHEL, 1, &over)), "membrane refused the resume action");
+        assert_eq!(
+            what(host.resume_agent_turn(AGENT_BUSHEL, 1, &over)),
+            "membrane refused the resume action"
+        );
 
         // A fill nobody tagged for the agent.
         let untagged_fill = untagged(evidence.clone(), Some(action(&cap, 40, 3)));
-        assert_eq!(what(host.resume_agent_turn(AGENT_BUSHEL, 1, &untagged_fill)), "resume tag");
+        assert_eq!(
+            what(host.resume_agent_turn(AGENT_BUSHEL, 1, &untagged_fill)),
+            "resume tag"
+        );
 
         // Every refusal left the agent suspended at its boundary and the journal as it was.
         assert_eq!(host.agent_boundary(AGENT_BUSHEL, 1), Some(&genesis));
@@ -971,16 +1376,29 @@ mod tests {
         let fill = tagged(&k, &host, &f, evidence.clone(), Some(action(&cap, 40, 3)));
         let submitted = host.resume_agent_turn(AGENT_BUSHEL, 1, &fill).unwrap();
         let receipt = submitted.accepted().unwrap();
-        let post = genesis.write(RESULT_CELL, &evidence.output_digest());
+        let post = genesis
+            .write(&result_cell(), &f.spec, &evidence.output_digest())
+            .and_then(|b| b.debited(120))
+            .unwrap();
+        assert_eq!(post.spent, 120);
         assert_eq!(receipt.nullifier, genesis.root());
         assert_eq!(receipt.next_commit, post.root());
-        assert_eq!(receipt.deltas, vec![AssetDelta { asset: ASSET, delta: 0u64.wrapping_sub(120) }]);
+        assert_eq!(
+            receipt.deltas,
+            vec![AssetDelta {
+                asset: ASSET,
+                delta: 0u64.wrapping_sub(120)
+            }]
+        );
         assert_eq!(host.agent_boundary(AGENT_BUSHEL, 1), Some(&post));
         assert_eq!(host.agent_pending(AGENT_BUSHEL, 1), None);
         assert!(host.verify_log());
 
         // The form is spent: its fill does not resume anything again.
-        assert_eq!(what(host.resume_agent_turn(AGENT_BUSHEL, 1, &fill)), "agent is not suspended");
+        assert_eq!(
+            what(host.resume_agent_turn(AGENT_BUSHEL, 1, &fill)),
+            "agent is not suspended"
+        );
         // A form that stops at the old boundary is not this agent's next turn.
         assert_eq!(
             what(host.suspend_agent_turn(&other, &tag(&k, &host, AGENT, &other.digest()))),
@@ -993,15 +1411,18 @@ mod tests {
         let cap = membrane(1000);
         let genesis = UmemBoundary::genesis(cap.c_membrane);
         let (ks, table) = (kernels(), caps());
-        let f = form(genesis, kernel_spec(), b"toolu_01A9", None);
+        let f = form(genesis.clone(), kernel_spec(), b"toolu_01A9", None);
         let evidence = kernel_evidence(&f, 1);
         let out = verify_resume(&f, &untagged(evidence.clone(), None), &ks, &table, 1).unwrap();
         assert_eq!(out.output, evidence.output_digest());
-        assert_eq!(out.post_boundary, genesis.write(RESULT_CELL, &evidence.output_digest()));
+        assert_eq!(
+            out.post_boundary,
+            genesis.write(&result_cell(), &f.spec, &evidence.output_digest()).unwrap()
+        );
         assert!(out.deltas.is_empty() && out.debit == 0);
 
         // The same proof offered for another call of the same kernel on the same arguments.
-        let replayed = form(genesis, kernel_spec(), b"toolu_02B7", None);
+        let replayed = form(genesis.clone(), kernel_spec(), b"toolu_02B7", None);
         assert!(matches!(
             verify_resume(&replayed, &untagged(evidence.clone(), None), &ks, &table, 1),
             Err(ContinuationError::ToolProof(_))
@@ -1015,45 +1436,88 @@ mod tests {
         let mut both = ks.clone();
         let narrow_digest = both.register_region(narrow);
         let pinned_narrow = form(
-            genesis,
-            ToolCallSpec::Kernel { kernel: narrow_digest, args: KERNEL_ARGS.to_vec() },
+            genesis.clone(),
+            ToolCallSpec::Kernel {
+                kernel: narrow_digest,
+                args: KERNEL_ARGS.to_vec(),
+            },
             b"toolu_01A9",
             None,
         );
         // A receipt of the first kernel, proved for this very form, names the wrong kernel.
         let for_narrow = kernel_evidence(&pinned_narrow, 4);
         assert_eq!(
-            verify_resume(&pinned_narrow, &untagged(for_narrow.clone(), None), &both, &table, 1),
+            verify_resume(
+                &pinned_narrow,
+                &untagged(for_narrow.clone(), None),
+                &both,
+                &table,
+                1
+            ),
             Err(ContinuationError::SpecMismatch("kernel digest"))
         );
         // Relabelled as the pinned kernel, its proof does not verify under that kernel.
-        let ToolEvidence::Kernel(mut relabelled) = for_narrow else { unreachable!() };
+        let ToolEvidence::Kernel(mut relabelled) = for_narrow else {
+            unreachable!()
+        };
         relabelled.kernel = narrow_digest;
         assert!(matches!(
-            verify_resume(&pinned_narrow, &untagged(ToolEvidence::Kernel(relabelled), None), &both, &table, 1),
+            verify_resume(
+                &pinned_narrow,
+                &untagged(ToolEvidence::Kernel(relabelled), None),
+                &both,
+                &table,
+                1
+            ),
             Err(ContinuationError::ToolProof(_))
         ));
         // A verifier that never registered the kernel refuses the call outright.
         assert_eq!(
-            verify_resume(&pinned_narrow, &untagged(evidence.clone(), None), &ks, &table, 1),
+            verify_resume(
+                &pinned_narrow,
+                &untagged(evidence.clone(), None),
+                &ks,
+                &table,
+                1
+            ),
             Err(ContinuationError::UnknownKernel)
         );
 
         // Other arguments than the form pinned.
         let mut other_args = KERNEL_ARGS;
         other_args[3] = 78;
-        let pinned_other = form(genesis, ToolCallSpec::Kernel { kernel: honest_kernel.digest(), args: other_args.to_vec() }, b"toolu_01A9", None);
+        let pinned_other = form(
+            genesis.clone(),
+            ToolCallSpec::Kernel {
+                kernel: honest_kernel.digest(),
+                args: other_args.to_vec(),
+            },
+            b"toolu_01A9",
+            None,
+        );
         assert_eq!(
-            verify_resume(&pinned_other, &untagged(kernel_evidence(&pinned_other, 5), None), &ks, &table, 1),
+            verify_resume(
+                &pinned_other,
+                &untagged(kernel_evidence(&pinned_other, 5), None),
+                &ks,
+                &table,
+                1
+            ),
             Err(ContinuationError::SpecMismatch("kernel arguments"))
         );
         // Evidence of another kind of tool, and a form past its expiry.
-        let https_like = ToolEvidence::ModelReceipt { body: Box::new(model_body([9; 32])), attestation: Box::new(PqAttestation::UNSIGNED) };
+        let https_like = ToolEvidence::ModelReceipt {
+            body: Box::new(model_body([9; 32])),
+            attestation: Box::new(PqAttestation::UNSIGNED),
+        };
         assert_eq!(
             verify_resume(&f, &untagged(https_like, None), &ks, &table, 1),
             Err(ContinuationError::SpecMismatch("evidence kind"))
         );
-        assert_eq!(verify_resume(&f, &untagged(evidence, None), &ks, &table, 6), Err(ContinuationError::Expired));
+        assert_eq!(
+            verify_resume(&f, &untagged(evidence, None), &ks, &table, 6),
+            Err(ContinuationError::Expired)
+        );
     }
 
     #[test]
@@ -1066,58 +1530,123 @@ mod tests {
         };
 
         // Within everything: a request of 40 debits 120 of the pinned asset.
-        let f = form(genesis, kernel_spec(), b"t", Some((&cap, bounds(200))));
+        let f = form(genesis.clone(), kernel_spec(), b"t", Some((&cap, bounds(200))));
         let ok = resume(&f, action(&cap, 40, 2), &table).unwrap();
-        assert_eq!((ok.debit, ok.deltas), (120, vec![AssetDelta { asset: ASSET, delta: 0u64.wrapping_sub(120) }]));
+        assert_eq!(
+            (ok.debit, ok.deltas),
+            (
+                120,
+                vec![AssetDelta {
+                    asset: ASSET,
+                    delta: 0u64.wrapping_sub(120)
+                }]
+            )
+        );
 
         // Beyond the form's own limit (debit 300 > 200), though the budget and the capability cover it.
-        assert!(matches!(resume(&f, action(&cap, 100, 2), &table), Err(ContinuationError::HoleRejected(_))));
+        assert!(matches!(
+            resume(&f, action(&cap, 100, 2), &table),
+            Err(ContinuationError::HoleRejected(_))
+        ));
 
         // Beyond the capability's slice (debit 600 > 500), though the form and the budget allow it.
-        let wide = form(genesis, kernel_spec(), b"t", Some((&cap, bounds(900))));
+        let wide = form(genesis.clone(), kernel_spec(), b"t", Some((&cap, bounds(900))));
         assert_eq!(
             resume(&wide, action(&cap, 200, 2), &table),
-            Err(ContinuationError::CapabilityBound("the debit exceeds the capability's slice"))
+            Err(ContinuationError::CapabilityBound(
+                "the debit exceeds the capability's slice"
+            ))
         );
         // Beyond the hidden budget (debit 1200 >= 950): the membrane does not accept.
-        assert!(matches!(resume(&wide, action(&cap, 400, 2), &table), Err(ContinuationError::HoleRejected(_))));
+        assert!(matches!(
+            resume(&wide, action(&cap, 400, 2), &table),
+            Err(ContinuationError::HoleRejected(_))
+        ));
 
         // A fill of the same circuit at a richer hidden state than the form's boundary commits.
         let rich = membrane(1_000_000);
         assert_eq!(
             resume(&wide, action(&rich, 200, 2), &table),
-            Err(ContinuationError::Membrane("the fill is at another hidden state"))
+            Err(ContinuationError::Membrane(
+                "the fill is at another hidden state"
+            ))
         );
         // A fill whose statement was edited after proving.
         let mut edited = action(&cap, 40, 2);
         edited.fill_stmt.outputs[1] = 1;
-        assert_eq!(resume(&f, edited, &table), Err(ContinuationError::Membrane("the fill proof does not verify")));
+        assert_eq!(
+            resume(&f, edited, &table),
+            Err(ContinuationError::Membrane(
+                "the fill proof does not verify"
+            ))
+        );
 
         // The form names a slot the agent holds nothing in, an operation its capability does not
         // permit, and a target outside its scope.
-        let at = |b: ActionBounds| form(genesis, kernel_spec(), b"t", Some((&cap, b)));
-        let empty_slot = at(ActionBounds { cap_slot: 5, ..bounds(200) });
-        assert_eq!(resume(&empty_slot, action(&cap, 40, 2), &table), Err(ContinuationError::Capability(CapRefusal::SlotEmpty)));
-        let other_op = at(ActionBounds { op_bit: 3, ..bounds(200) });
-        assert_eq!(resume(&other_op, action(&cap, 40, 2), &table), Err(ContinuationError::Capability(CapRefusal::NotPermitted)));
-        let other_target = at(ActionBounds { target: (7, 2), ..bounds(200) });
-        assert_eq!(resume(&other_target, action(&cap, 40, 2), &table), Err(ContinuationError::Capability(CapRefusal::OutOfScope)));
+        let at = |b: ActionBounds| form(genesis.clone(), kernel_spec(), b"t", Some((&cap, b)));
+        let empty_slot = at(ActionBounds {
+            cap_slot: 5,
+            ..bounds(200)
+        });
+        assert_eq!(
+            resume(&empty_slot, action(&cap, 40, 2), &table),
+            Err(ContinuationError::Capability(CapRefusal::SlotEmpty))
+        );
+        let other_op = at(ActionBounds {
+            op_bit: 3,
+            ..bounds(200)
+        });
+        assert_eq!(
+            resume(&other_op, action(&cap, 40, 2), &table),
+            Err(ContinuationError::Capability(CapRefusal::NotPermitted))
+        );
+        let other_target = at(ActionBounds {
+            target: (7, 2),
+            ..bounds(200)
+        });
+        assert_eq!(
+            resume(&other_target, action(&cap, 40, 2), &table),
+            Err(ContinuationError::Capability(CapRefusal::OutOfScope))
+        );
 
         // A capability that expired, and one that waits on a caveat nobody discharged.
-        let expired = CapTable::genesis(&[(AGENT, 0, AuthGrant { expiry_era: 0, ..agent_grant() })]).unwrap();
+        let expired = CapTable::genesis(&[(
+            AGENT,
+            0,
+            AuthGrant {
+                expiry_era: 0,
+                ..agent_grant()
+            },
+        )])
+        .unwrap();
         assert_eq!(
             resume(&f, action(&cap, 40, 2), &expired),
-            Err(ContinuationError::CapabilityBound("the capability has expired"))
+            Err(ContinuationError::CapabilityBound(
+                "the capability has expired"
+            ))
         );
-        let caveat = crate::bushel_host::ThirdPartyCaveat { verifier: TREASURY, caveat_id: 1 };
-        let caveated = CapTable::genesis(&[(AGENT, 0, AuthGrant { caveats: vec![caveat], ..agent_grant() })]).unwrap();
+        let caveat = crate::bushel_host::ThirdPartyCaveat {
+            verifier: TREASURY,
+            caveat_id: 1,
+        };
+        let caveated = CapTable::genesis(&[(
+            AGENT,
+            0,
+            AuthGrant {
+                caveats: vec![caveat],
+                ..agent_grant()
+            },
+        )])
+        .unwrap();
         assert_eq!(
             resume(&f, action(&cap, 40, 2), &caveated),
-            Err(ContinuationError::CapabilityBound("the capability waits on a caveat"))
+            Err(ContinuationError::CapabilityBound(
+                "the capability waits on a caveat"
+            ))
         );
 
         // A form that allows no action takes none, whatever the fill carries.
-        let inert = form(genesis, kernel_spec(), b"t", None);
+        let inert = form(genesis.clone(), kernel_spec(), b"t", None);
         assert_eq!(
             resume(&inert, action(&cap, 40, 2), &table),
             Err(ContinuationError::Membrane("the form allows no action"))
@@ -1126,7 +1655,11 @@ mod tests {
 
     fn lora_examples() -> (Vec<Fp>, Vec<Example>) {
         let chain = pinned::lora_memory().unwrap();
-        let (p, d, o) = (chain.step.step.n_params, chain.step.step.n_data, chain.step.step.n_out);
+        let (p, d, o) = (
+            chain.step.step.n_params,
+            chain.step.step.n_data,
+            chain.step.step.n_out,
+        );
         let w0 = (0..p as u64).map(|i| Fp::new(1 + i % 5)).collect();
         let examples = (0..2u64)
             .map(|k| Example {
@@ -1146,11 +1679,26 @@ mod tests {
         }
     }
 
-    fn learning_evidence(form: &AgentPendingForm, w0: &[Fp], examples: &[Example], seed: u8) -> (Vec<Vec<Fp>>, ToolEvidence) {
+    fn learning_evidence(
+        form: &AgentPendingForm,
+        w0: &[Fp],
+        examples: &[Example],
+        seed: u8,
+    ) -> (Vec<Vec<Fp>>, ToolEvidence) {
         let chain = pinned::lora_memory().unwrap();
-        let reveal = Reveal { initial: true, last: false };
-        let (weights, receipt) =
-            prove_chained_learning(&chain, w0, examples, reveal, &form.digest(), &mut XofRng::from_seed([seed; 32])).unwrap();
+        let reveal = Reveal {
+            initial: true,
+            last: false,
+        };
+        let (weights, receipt) = prove_chained_learning(
+            &chain,
+            w0,
+            examples,
+            reveal,
+            &form.digest(),
+            &mut XofRng::from_seed([seed; 32]),
+        )
+        .unwrap();
         (weights, ToolEvidence::ChainedLearning(Box::new(receipt)))
     }
 
@@ -1159,10 +1707,18 @@ mod tests {
         let cap = membrane(1000);
         let (mut host, k, genesis) = world(&cap);
         let (w0, examples) = lora_examples();
-        let f = form(genesis, learning_spec(&w0, &examples), b"consolidate/1", None);
-        host.suspend_agent_turn(&f, &tag(&k, &host, AGENT, &f.digest())).unwrap();
+        let f = form(
+            genesis.clone(),
+            learning_spec(&w0, &examples),
+            b"consolidate/1",
+            None,
+        );
+        host.suspend_agent_turn(&f, &tag(&k, &host, AGENT, &f.digest()))
+            .unwrap();
         let (weights, evidence) = learning_evidence(&f, &w0, &examples, 1);
-        let ToolEvidence::ChainedLearning(receipt) = &evidence else { unreachable!() };
+        let ToolEvidence::ChainedLearning(receipt) = &evidence else {
+            unreachable!()
+        };
         // Two SGD steps moved the fast weights, and only their first value is in the receipt.
         assert_eq!(weights.len(), 3);
         assert_ne!(weights[2], weights[0]);
@@ -1172,36 +1728,61 @@ mod tests {
 
         let ks = host.tool_kernels().clone();
         let table = caps();
-        let check = |f: &AgentPendingForm, e: ToolEvidence| verify_resume(f, &untagged(e, None), &ks, &table, 1);
+        let check = |f: &AgentPendingForm, e: ToolEvidence| {
+            verify_resume(f, &untagged(e, None), &ks, &table, 1)
+        };
 
         // A loss the chain did not have.
         let mut wrong_loss = receipt.clone();
         wrong_loss.proof.losses[1] += Fp::ONE;
-        assert!(matches!(check(&f, ToolEvidence::ChainedLearning(wrong_loss)), Err(ContinuationError::ToolProof(_))));
+        assert!(matches!(
+            check(&f, ToolEvidence::ChainedLearning(wrong_loss)),
+            Err(ContinuationError::ToolProof(_))
+        ));
         // The last weight commitment swapped for the middle one.
         let mut wrong_end = receipt.clone();
         wrong_end.proof.commitments[2] = wrong_end.proof.commitments[1];
-        assert!(matches!(check(&f, ToolEvidence::ChainedLearning(wrong_end)), Err(ContinuationError::ToolProof(_))));
+        assert!(matches!(
+            check(&f, ToolEvidence::ChainedLearning(wrong_end)),
+            Err(ContinuationError::ToolProof(_))
+        ));
         // Training on other examples than the form pinned, or from other weights.
         let mut other_examples = examples.clone();
         other_examples[0].target[0] += Fp::ONE;
         let (_, on_other) = learning_evidence(&f, &w0, &other_examples, 2);
-        assert_eq!(check(&f, on_other), Err(ContinuationError::SpecMismatch("examples")));
+        assert_eq!(
+            check(&f, on_other),
+            Err(ContinuationError::SpecMismatch("examples"))
+        );
         let mut other_w0 = w0.clone();
         other_w0[0] += Fp::ONE;
         let (_, from_other) = learning_evidence(&f, &other_w0, &examples, 3);
-        assert_eq!(check(&f, from_other), Err(ContinuationError::SpecMismatch("initial weights")));
+        assert_eq!(
+            check(&f, from_other),
+            Err(ContinuationError::SpecMismatch("initial weights"))
+        );
         // A chain proved for another consolidation call.
-        let later = form(genesis, learning_spec(&w0, &examples), b"consolidate/2", None);
-        assert!(matches!(check(&later, evidence.clone()), Err(ContinuationError::ToolProof(_))));
+        let later = form(
+            genesis.clone(),
+            learning_spec(&w0, &examples),
+            b"consolidate/2",
+            None,
+        );
+        assert!(matches!(
+            check(&later, evidence.clone()),
+            Err(ContinuationError::ToolProof(_))
+        ));
 
         // The honest chain resumes the turn: the boundary's cell now holds the digest of the
         // commitment to the updated weights and the losses.
         let fill = tagged(&k, &host, &f, evidence.clone(), None);
         let submitted = host.resume_agent_turn(AGENT_BUSHEL, 1, &fill).unwrap();
         let receipt_entry = submitted.accepted().unwrap();
-        let post = genesis.write(RESULT_CELL, &evidence.output_digest());
-        assert_eq!((receipt_entry.nullifier, receipt_entry.next_commit), (genesis.root(), post.root()));
+        let post = genesis.write(&result_cell(), &f.spec, &evidence.output_digest()).unwrap();
+        assert_eq!(
+            (receipt_entry.nullifier, receipt_entry.next_commit),
+            (genesis.root(), post.root())
+        );
         assert!(receipt_entry.deltas.is_empty());
         assert_eq!(host.agent_boundary(AGENT_BUSHEL, 1), Some(&post));
         assert_eq!(post.c_membrane, genesis.c_membrane);
@@ -1227,12 +1808,21 @@ mod tests {
 
     #[test]
     fn a_worker_stream_receipt_fills_a_model_call_only_under_the_pinned_key_and_query() {
-        let (pk, sk) = qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[0x21; 32]);
+        let (pk, sk) =
+            qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[0x21; 32]);
         let pk_hash = sha256(&[&pk]);
         let attest = |body: &WorkerStreamReceiptBody| {
             let kind = MldsaJobKind::StreamReceipt;
-            let sig = qsag_cred::ml_dsa_sign_deterministic(&sk, &kind.attest_message(&body.digest(sha256)), kind.ctx()).unwrap();
-            Box::new(PqAttestation { pk: pk.clone().try_into().unwrap(), signature: sig.try_into().unwrap() })
+            let sig = qsag_cred::ml_dsa_sign_deterministic(
+                &sk,
+                &kind.attest_message(&body.digest(sha256)),
+                kind.ctx(),
+            )
+            .unwrap();
+            Box::new(PqAttestation {
+                pk: pk.clone().try_into().unwrap(),
+                signature: sig.try_into().unwrap(),
+            })
         };
         let body = model_body(pk_hash);
         let spec = ToolCallSpec::ModelReceipt {
@@ -1243,32 +1833,77 @@ mod tests {
             mldsa44_pk_hash: pk_hash,
         };
         let genesis = UmemBoundary::genesis(membrane(1000).c_membrane);
-        let f = form(genesis, spec, b"infer/12", None);
+        let f = form(genesis.clone(), spec, b"infer/12", None);
         let (ks, table) = (ToolKernels::new(), caps());
         let check = |body: WorkerStreamReceiptBody, attestation: Box<PqAttestation>| {
-            verify_resume(&f, &untagged(ToolEvidence::ModelReceipt { body: Box::new(body), attestation }, None), &ks, &table, 1)
+            verify_resume(
+                &f,
+                &untagged(
+                    ToolEvidence::ModelReceipt {
+                        body: Box::new(body),
+                        attestation,
+                    },
+                    None,
+                ),
+                &ks,
+                &table,
+                1,
+            )
         };
         let out = check(body, attest(&body)).unwrap();
-        assert_eq!(out.post_boundary, genesis.write(RESULT_CELL, &out.output));
+        assert_eq!(out.post_boundary, genesis.write(&result_cell(), &f.spec, &out.output).unwrap());
 
         // The signed output root swapped after signing.
-        let forged = WorkerStreamReceiptBody { y_root: [0x99; 32], ..body };
-        assert!(matches!(check(forged, attest(&body)), Err(ContinuationError::ToolProof(_))));
+        let forged = WorkerStreamReceiptBody {
+            y_root: [0x99; 32],
+            ..body
+        };
+        assert!(matches!(
+            check(forged, attest(&body)),
+            Err(ContinuationError::ToolProof(_))
+        ));
         // A receipt the worker did sign, for another query or another position of the stream.
-        let other_query = WorkerStreamReceiptBody { query_root: [0x77; 32], ..body };
-        assert!(matches!(check(other_query, attest(&other_query)), Err(ContinuationError::SpecMismatch(_))));
+        let other_query = WorkerStreamReceiptBody {
+            query_root: [0x77; 32],
+            ..body
+        };
+        assert!(matches!(
+            check(other_query, attest(&other_query)),
+            Err(ContinuationError::SpecMismatch(_))
+        ));
         let other_seq = WorkerStreamReceiptBody { seq: 13, ..body };
-        assert!(matches!(check(other_seq, attest(&other_seq)), Err(ContinuationError::SpecMismatch(_))));
+        assert!(matches!(
+            check(other_seq, attest(&other_seq)),
+            Err(ContinuationError::SpecMismatch(_))
+        ));
         // A receipt signed by a key the form did not pin, whichever hash the body claims.
-        let (pk2, sk2) = qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[0x22; 32]);
+        let (pk2, sk2) =
+            qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[0x22; 32]);
         let by_other = |body: &WorkerStreamReceiptBody| {
             let kind = MldsaJobKind::StreamReceipt;
-            let sig = qsag_cred::ml_dsa_sign_deterministic(&sk2, &kind.attest_message(&body.digest(sha256)), kind.ctx()).unwrap();
-            Box::new(PqAttestation { pk: pk2.clone().try_into().unwrap(), signature: sig.try_into().unwrap() })
+            let sig = qsag_cred::ml_dsa_sign_deterministic(
+                &sk2,
+                &kind.attest_message(&body.digest(sha256)),
+                kind.ctx(),
+            )
+            .unwrap();
+            Box::new(PqAttestation {
+                pk: pk2.clone().try_into().unwrap(),
+                signature: sig.try_into().unwrap(),
+            })
         };
-        assert_eq!(check(body, by_other(&body)), Err(ContinuationError::SpecMismatch("worker key")));
-        let claims_other = WorkerStreamReceiptBody { mldsa44_pk_hash: sha256(&[&pk2]), ..body };
-        assert_eq!(check(claims_other, by_other(&claims_other)), Err(ContinuationError::SpecMismatch("worker key")));
+        assert_eq!(
+            check(body, by_other(&body)),
+            Err(ContinuationError::SpecMismatch("worker key"))
+        );
+        let claims_other = WorkerStreamReceiptBody {
+            mldsa44_pk_hash: sha256(&[&pk2]),
+            ..body
+        };
+        assert_eq!(
+            check(claims_other, by_other(&claims_other)),
+            Err(ContinuationError::SpecMismatch("worker key"))
+        );
     }
 
     #[test]
@@ -1289,33 +1924,80 @@ mod tests {
             profile: terms.profile,
         };
         let genesis = UmemBoundary::genesis(membrane(1000).c_membrane);
-        let f = form(genesis, ToolCallSpec::NotarizedHttps(https.clone()), b"toolu_price", None);
+        let f = form(
+            genesis.clone(),
+            ToolCallSpec::NotarizedHttps(https.clone()),
+            b"toolu_price",
+            None,
+        );
         let (ks, table) = (ToolKernels::new(), caps());
         let t = Box::new(transcript(&proxy, [0x44; 32], &pt, at));
         let check = |f: &AgentPendingForm, slice: &[u8]| {
-            let evidence = ToolEvidence::NotarizedHttps { transcript: t.clone(), attested_slice: slice.to_vec() };
+            let evidence = ToolEvidence::NotarizedHttps {
+                transcript: t.clone(),
+                attested_slice: slice.to_vec(),
+            };
             verify_resume(f, &untagged(evidence, None), &ks, &table, 1)
         };
         let out = check(&f, ATTESTED).unwrap();
-        assert_eq!(out.output, digest50(b"bushel.agent.tool.out.https.v1", &[ATTESTED]));
+        assert_eq!(
+            out.output,
+            digest50(b"bushel.agent.tool.out.https.v1", &[ATTESTED])
+        );
 
         // Bytes the server did not send at that offset.
-        assert!(matches!(check(&f, FABRICATED), Err(ContinuationError::ToolProof(_))));
-        // The same exchange offered for a call that pinned another request or another notary.
-        let other_request = HttpsToolSpec { request_commitment: [7; 32], ..https.clone() };
         assert!(matches!(
-            check(&form(genesis, ToolCallSpec::NotarizedHttps(other_request), b"toolu_price", None), ATTESTED),
+            check(&f, FABRICATED),
             Err(ContinuationError::ToolProof(_))
         ));
-        let other_notary = HttpsToolSpec { proxy_key_hash: [7; 50], ..https.clone() };
+        // The same exchange offered for a call that pinned another request or another notary.
+        let other_request = HttpsToolSpec {
+            request_commitment: [7; 32],
+            ..https.clone()
+        };
         assert!(matches!(
-            check(&form(genesis, ToolCallSpec::NotarizedHttps(other_notary), b"toolu_price", None), ATTESTED),
+            check(
+                &form(
+                    genesis.clone(),
+                    ToolCallSpec::NotarizedHttps(other_request),
+                    b"toolu_price",
+                    None
+                ),
+                ATTESTED
+            ),
+            Err(ContinuationError::ToolProof(_))
+        ));
+        let other_notary = HttpsToolSpec {
+            proxy_key_hash: [7; 50],
+            ..https.clone()
+        };
+        assert!(matches!(
+            check(
+                &form(
+                    genesis.clone(),
+                    ToolCallSpec::NotarizedHttps(other_notary),
+                    b"toolu_price",
+                    None
+                ),
+                ATTESTED
+            ),
             Err(ContinuationError::ToolProof(_))
         ));
         // A result longer than the agent takes.
-        let short = HttpsToolSpec { max_result_len: 4, ..https };
+        let short = HttpsToolSpec {
+            max_result_len: 4,
+            ..https
+        };
         assert_eq!(
-            check(&form(genesis, ToolCallSpec::NotarizedHttps(short), b"toolu_price", None), ATTESTED),
+            check(
+                &form(
+                    genesis.clone(),
+                    ToolCallSpec::NotarizedHttps(short),
+                    b"toolu_price",
+                    None
+                ),
+                ATTESTED
+            ),
             Err(ContinuationError::SpecMismatch("result length"))
         );
     }
@@ -1328,60 +2010,121 @@ mod tests {
 
         // Hop 0: the Catena kernel. Hop 1, asked for by hop 0's result: consolidate two examples
         // into the fast weights and spend 30 on it.
-        let f0 = form(genesis, kernel_spec(), b"toolu_01A9", None);
+        let f0 = form(genesis.clone(), kernel_spec(), b"toolu_01A9", None);
         let e0 = kernel_evidence(&f0, 1);
-        let hop0 = ToolCallHop { form: f0.clone(), fill: tagged(&k, &host, &f0, e0, None) };
-        let b1 = hop0.post_boundary();
-        let mut f1 = form(b1, learning_spec(&w0, &examples), b"consolidate/1", Some((&cap, bounds(200))));
+        let hop0 = ToolCallHop {
+            form: f0.clone(),
+            fill: tagged(&k, &host, &f0, e0, None),
+        };
+        let b1 = hop0.post_boundary().unwrap();
+        let mut f1 = form(
+            b1.clone(),
+            learning_spec(&w0, &examples),
+            b"consolidate/1",
+            Some((&cap, bounds(200))),
+        );
         f1.parent = Some(f0.digest());
         let (_, e1) = learning_evidence(&f1, &w0, &examples, 2);
-        let hop1 = ToolCallHop { form: f1.clone(), fill: tagged(&k, &host, &f1, e1.clone(), Some(action(&cap, 10, 3))) };
-        let b2 = hop1.post_boundary();
+        let hop1 = ToolCallHop {
+            form: f1.clone(),
+            fill: tagged(&k, &host, &f1, e1.clone(), Some(action(&cap, 10, 3))),
+        };
+        let b2 = hop1.post_boundary().unwrap();
 
         let tree = assemble_tool_call_tree(vec![hop0.clone(), hop1.clone()]).unwrap();
         // Each hop consumes the root the hop before it produced: the middle boundary is a cut.
-        assert_eq!(tree.cms()[0], tree.nfs()[1]);
+        assert_eq!(tree.cms()[0], Some(tree.nfs()[1]));
+        assert_eq!(b2.spent, 30);
         let outcome = verify_tool_call_tree(&tree, host.tool_kernels(), host.caps(), 1).unwrap();
-        assert_eq!((outcome.nullifier, outcome.commitment), (genesis.root(), b2.root()));
-        assert_eq!(outcome.links, vec![BoundaryLink { producer: 0, commitment: b1.root() }]);
-        assert_eq!(outcome.deltas, vec![AssetDelta { asset: ASSET, delta: 0u64.wrapping_sub(30) }]);
+        assert_eq!(
+            (outcome.nullifier, outcome.commitment),
+            (genesis.root(), b2.root())
+        );
+        assert_eq!(
+            outcome.links,
+            vec![BoundaryLink {
+                producer: 0,
+                commitment: b1.root()
+            }]
+        );
+        assert_eq!(
+            outcome.deltas,
+            vec![AssetDelta {
+                asset: ASSET,
+                delta: 0u64.wrapping_sub(30)
+            }]
+        );
 
         // Hops out of order, a parent that is no earlier hop, and a tree that starts mid-chain.
-        assert!(matches!(assemble_tool_call_tree(vec![hop1.clone(), hop0.clone()]), Err(ContinuationError::Tree(_))));
+        assert!(matches!(
+            assemble_tool_call_tree(vec![hop1.clone(), hop0.clone()]),
+            Err(ContinuationError::Tree(_))
+        ));
         let mut orphan = hop1.clone();
         orphan.form.parent = Some([9; 50]);
-        assert!(matches!(assemble_tool_call_tree(vec![hop0.clone(), orphan]), Err(ContinuationError::Tree(_))));
-        assert!(matches!(assemble_tool_call_tree(vec![hop1.clone()]), Err(ContinuationError::Tree(_))));
+        assert!(matches!(
+            assemble_tool_call_tree(vec![hop0.clone(), orphan]),
+            Err(ContinuationError::Tree(_))
+        ));
+        assert!(matches!(
+            assemble_tool_call_tree(vec![hop1.clone()]),
+            Err(ContinuationError::Tree(_))
+        ));
         // A root that commits two hops does not stand for one of them.
-        let omitted = ToolCallTree { hops: vec![hop0.clone()], root: tree.root };
+        let omitted = ToolCallTree {
+            hops: vec![hop0.clone()],
+            root: tree.root,
+        };
         assert_eq!(
             verify_tool_call_tree(&omitted, host.tool_kernels(), host.caps(), 1),
-            Err(ContinuationError::Tree("the root does not commit these hops"))
+            Err(ContinuationError::Tree(
+                "the root does not commit these hops"
+            ))
         );
 
         // A tree whose second hop claims a loss its chain did not have is refused, and the first
         // hop it would have applied leaves no trace.
-        let ToolEvidence::ChainedLearning(honest) = &e1 else { unreachable!() };
+        let ToolEvidence::ChainedLearning(honest) = &e1 else {
+            unreachable!()
+        };
         let mut wrong = honest.clone();
         wrong.proof.losses[0] += Fp::ONE;
         let wrong = ToolEvidence::ChainedLearning(wrong);
-        let bad_hop1 = ToolCallHop { form: f1.clone(), fill: tagged(&k, &host, &f1, wrong, Some(action(&cap, 10, 3))) };
+        let bad_hop1 = ToolCallHop {
+            form: f1.clone(),
+            fill: tagged(&k, &host, &f1, wrong, Some(action(&cap, 10, 3))),
+        };
         let bad = assemble_tool_call_tree(vec![hop0.clone(), bad_hop1]).unwrap();
         let log_len = host.log().len();
         let bad_tag = tag(&k, &host, AGENT, &tool_call_tree_message(&bad.root));
-        assert_eq!(what(host.accept_tool_call_tree(&bad, &bad_tag)), "tool proof");
+        assert_eq!(
+            what(host.accept_tool_call_tree(&bad, &bad_tag)),
+            "tool proof"
+        );
         assert_eq!(host.agent_boundary(AGENT_BUSHEL, 1), Some(&genesis));
         assert_eq!(host.agent_pending(AGENT_BUSHEL, 1), None);
         assert_eq!(host.log().len(), log_len);
         // The honest tree under a tag for another root.
-        assert_eq!(what(host.accept_tool_call_tree(&tree, &bad_tag)), "tool call tree tag");
+        assert_eq!(
+            what(host.accept_tool_call_tree(&tree, &bad_tag)),
+            "tool call tree tag"
+        );
 
         // The honest tree: one journal entry from the first boundary to the last.
         let tree_tag = tag(&k, &host, AGENT, &tool_call_tree_message(&tree.root));
         let submitted = host.accept_tool_call_tree(&tree, &tree_tag).unwrap();
         let receipt = submitted.accepted().unwrap();
-        assert_eq!((receipt.nullifier, receipt.next_commit), (genesis.root(), b2.root()));
-        assert_eq!(receipt.deltas, vec![AssetDelta { asset: ASSET, delta: 0u64.wrapping_sub(30) }]);
+        assert_eq!(
+            (receipt.nullifier, receipt.next_commit),
+            (genesis.root(), b2.root())
+        );
+        assert_eq!(
+            receipt.deltas,
+            vec![AssetDelta {
+                asset: ASSET,
+                delta: 0u64.wrapping_sub(30)
+            }]
+        );
         assert_eq!(host.log().len(), log_len + 1);
         assert_eq!(host.agent_boundary(AGENT_BUSHEL, 1), Some(&b2));
         assert!(host.verify_log());
@@ -1389,6 +2132,133 @@ mod tests {
         assert_eq!(
             what(host.accept_tool_call_tree(&tree, &tree_tag)),
             "pending form does not stop at the agent's boundary"
+        );
+    }
+
+    /// The agent's store for the multi-turn test: RAM at `[0]`, ROM at `[1, 0]`, an inbox at
+    /// `[1, 1, 0]` and an empty result region at `[1, 1, 1]`.
+    fn agent_store() -> PrefixRadixUmem {
+        PrefixRadixUmem::branch(
+            PrefixRadixUmem::Leaf(UmemRegionSlot::from_twist_root(6, dsig_twist::UmemRoot::D32([0x10; 32]))),
+            PrefixRadixUmem::branch(
+                PrefixRadixUmem::Leaf(UmemRegionSlot::RoShoutPage { log_words: 4, table_commit: [0x20; 50] }),
+                PrefixRadixUmem::branch(
+                    PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin { carrier_digest: [0x30; 50] }),
+                    PrefixRadixUmem::Empty,
+                ),
+            ),
+        )
+    }
+
+    #[test]
+    fn a_multi_turn_continuation_carries_a_blind_framed_prefix_umem_and_a_cumulative_budget() {
+        let cap = membrane(1000);
+        let (ks, table) = (kernels(), caps());
+        let cell = BitPrefix::from_bits([true, true, true]);
+        let inbox = BitPrefix::from_bits([true, true, false]);
+        let frame_regions = [BitPrefix::from_bits([false]), BitPrefix::from_bits([true, false]), inbox.clone()];
+        let full0 = UmemBoundary::new(cap.c_membrane, agent_store());
+
+        // Turn 0 suspends with only its result cell opened: RAM, ROM and inbox are 50-byte
+        // blind siblings of the same root.
+        let view0 = full0.framed(core::slice::from_ref(&cell)).unwrap();
+        assert_eq!(view0.root(), full0.root());
+        assert!(matches!(view0.store.get_at(&BitPrefix::from_bits([false])), Some(PrefixRadixUmem::BlindSibling(_))));
+        assert!(matches!(view0.store.get_at(&BitPrefix::from_bits([true, true])), Some(PrefixRadixUmem::Branch { .. })));
+        let mut f0 = form(view0.clone(), kernel_spec(), b"turn/0", Some((&cap, bounds(200))));
+        f0.result_cell = cell.clone();
+        let e0 = kernel_evidence(&f0, 7);
+        let fill0 = untagged(e0.clone(), Some(action(&cap, 40, 8)));
+        let out0 = verify_resume(&f0, &fill0, &ks, &table, 1).unwrap();
+        assert_eq!((out0.debit, out0.post_boundary.spent), (120, 120));
+        // Every region the suspended call did not open kept its digest.
+        for p in &frame_regions {
+            assert_eq!(out0.post_boundary.store.get_at(p).unwrap().root(), full0.store.get_at(p).unwrap().root());
+        }
+        // The agent's own full tree, written the same way, has the root the host now holds.
+        let full1 = full0.write(&cell, &f0.spec, &e0.output_digest()).and_then(|b| b.debited(120)).unwrap();
+        assert_eq!(full1.root(), out0.post_boundary.root());
+
+        // Turn 1 opens another view of that root: the cell and the inbox.
+        let view1 = full1.framed(&[cell.clone(), inbox.clone()]).unwrap();
+        assert_eq!(view1.root(), out0.post_boundary.root());
+        assert_ne!(view1, out0.post_boundary);
+        assert!(matches!(
+            view1.store.get_at(&inbox),
+            Some(PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin { .. }))
+        ));
+        let mut f1 = form(view1.clone(), kernel_spec(), b"turn/1", Some((&cap, bounds(200))));
+        f1.result_cell = cell.clone();
+        f1.parent = Some(f0.digest());
+        let e1 = kernel_evidence(&f1, 9);
+        let fill1 = untagged(e1, Some(action(&cap, 40, 10)));
+        let out1 = verify_resume(&f1, &fill1, &ks, &table, 1).unwrap();
+        assert_eq!(out1.post_boundary.spent, 240);
+        for p in &frame_regions {
+            assert_eq!(out1.post_boundary.store.get_at(p).unwrap().root(), full0.store.get_at(p).unwrap().root());
+        }
+
+        // The two turns as one tree: one chain of roots across two different views.
+        let hops = vec![ToolCallHop { form: f0.clone(), fill: fill0 }, ToolCallHop { form: f1.clone(), fill: fill1 }];
+        let tree = assemble_tool_call_tree(hops.clone()).unwrap();
+        let outcome = verify_tool_call_tree(&tree, &ks, &table, 1).unwrap();
+        assert_eq!((outcome.nullifier, outcome.commitment), (full0.root(), out1.post_boundary.root()));
+        assert_eq!(outcome.links, vec![BoundaryLink { producer: 0, commitment: full1.root() }]);
+        assert_eq!(outcome.final_boundary.spent, 240);
+
+        // Turn 2 asks for 100 (a debit of 300): within the form, the membrane and the slice on its
+        // own, but 240 + 300 exceeds the 500 the capability grants in total.
+        let full2 = full1.write(&cell, &f1.spec, &out1.output).and_then(|b| b.debited(120)).unwrap();
+        assert_eq!(full2.root(), out1.post_boundary.root());
+        let mut f2 = form(full2.framed(core::slice::from_ref(&cell)).unwrap(), kernel_spec(), b"turn/2", Some((&cap, bounds(400))));
+        f2.result_cell = cell.clone();
+        let e2 = kernel_evidence(&f2, 11);
+        assert_eq!(
+            verify_resume(&f2, &untagged(e2.clone(), Some(action(&cap, 100, 12))), &ks, &table, 1),
+            Err(ContinuationError::CapabilityBound("the agent's cumulative debit exceeds the capability's slice"))
+        );
+        // At a fresh total the same request is accepted.
+        let mut fresh = form(full0.framed(core::slice::from_ref(&cell)).unwrap(), kernel_spec(), b"turn/2", Some((&cap, bounds(400))));
+        fresh.result_cell = cell.clone();
+        let e_fresh = kernel_evidence(&fresh, 11);
+        assert_eq!(
+            verify_resume(&fresh, &untagged(e_fresh, Some(action(&cap, 100, 12))), &ks, &table, 1).unwrap().debit,
+            300
+        );
+
+        // A result goes only into a result region of the form's view.
+        let d = e0.output_digest();
+        for (target, why) in [
+            (BitPrefix::from_bits([false]), "a result is written only into an empty region or over an earlier result"),
+            (BitPrefix::from_bits([true, false]), "a result is written only into an empty region or over an earlier result"),
+            (inbox.clone(), "a result is written only into an empty region or over an earlier result"),
+        ] {
+            assert_eq!(
+                full0.write(&target, &f0.spec, &d),
+                Err(ContinuationError::Store(PrefixUmemError::UnexpectedSlotKind(why)))
+            );
+        }
+        assert_eq!(
+            view0.write(&inbox, &f0.spec, &d),
+            Err(ContinuationError::Store(PrefixUmemError::UnexpectedSlotKind(
+                "the result cell is not opened in the form's view"
+            )))
+        );
+
+        // A view that swapped the ROM page is another state: the tree no longer chains.
+        let mut forged = hops;
+        let mut swapped = forged[1].form.pre_boundary.clone();
+        swapped.store = swapped
+            .store
+            .set_at(
+                &BitPrefix::from_bits([true, false]),
+                PrefixRadixUmem::Leaf(UmemRegionSlot::RoShoutPage { log_words: 4, table_commit: [0x21; 50] }),
+            )
+            .unwrap();
+        forged[1].form.pre_boundary = swapped;
+        assert_eq!(
+            assemble_tool_call_tree(forged),
+            Err(ContinuationError::Tree("a hop does not start at the boundary the hop before it produced"))
         );
     }
 }

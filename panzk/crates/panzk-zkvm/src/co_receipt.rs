@@ -2220,7 +2220,7 @@ mod tests {
         use crate::bushel_host::{
             AuthFailure, CallAuthority, CallEvidence, CapTable, CapTurn, GrantScope, HostOp,
             LogEntry, META_BUSHEL_ID, Refusal, SignedCall, TAB_SETTLE_BIT, TabOp, TabParams,
-            cap_turn_message,
+            cap_turn_message, host_bound_message, DEFAULT_LOCAL_HOST_ID,
         };
 
         const ADMIN: PrincipalId = 10;
@@ -2253,7 +2253,7 @@ mod tests {
                 op,
                 tag: Vec::new(),
             };
-            c.tag = k.tag(caller, &c.message()).unwrap();
+            c.tag = k.tag(caller, &host_bound_message(&DEFAULT_LOCAL_HOST_ID, &c.message())).unwrap();
             c
         };
 
@@ -2331,7 +2331,7 @@ mod tests {
             child,
             dst_slot: 0,
             cap_turn_seq: cap_seq,
-            cap_turn_tag: k.tag(ALICE, &cap_turn_message(ALICE, cap_seq, &handoff_turn)).unwrap(),
+            cap_turn_tag: k.tag(ALICE, &host_bound_message(&DEFAULT_LOCAL_HOST_ID, &cap_turn_message(ALICE, cap_seq, &handoff_turn))).unwrap(),
         };
 
         let profile = BinZkProfile::Everyday80;
@@ -2431,7 +2431,7 @@ mod tests {
         let mut busy_host = host.clone();
         let mint_seq = busy_host.cap_turn_seq(CAROL);
         let mint_turn = CapTurn::Mint { slot: 0 };
-        let mint_tag = k.tag(CAROL, &cap_turn_message(CAROL, mint_seq, &mint_turn)).unwrap();
+        let mint_tag = k.tag(CAROL, &host_bound_message(&DEFAULT_LOCAL_HOST_ID, &cap_turn_message(CAROL, mint_seq, &mint_turn))).unwrap();
         busy_host.cap_turn(CAROL, mint_seq, &mint_turn, &mint_tag).unwrap();
         let log_len_before = busy_host.log().len();
         assert!(busy_host.accept_co_receipt(assembled).is_err());
@@ -2467,7 +2467,7 @@ mod tests {
                 op: HostOp::Tab(TabOp::Settle { tick }),
                 tag: Vec::new(),
             };
-            c.tag = k.tag(CAROL, &c.message()).unwrap();
+            c.tag = k.tag(CAROL, &host_bound_message(&DEFAULT_LOCAL_HOST_ID, &c.message())).unwrap();
             c
         };
         assert!(host.submit(&slot_call(&host, 60)).unwrap().accepted().is_some());
@@ -2480,7 +2480,7 @@ mod tests {
         // ALICE revokes slot 0 -> CAROL's introduced slot is emptied and logged in the audit chain!
         let rev_seq = host.cap_turn_seq(ALICE);
         let rev_turn = CapTurn::Revoke { slot: 0 };
-        let rev_tag = k.tag(ALICE, &cap_turn_message(ALICE, rev_seq, &rev_turn)).unwrap();
+        let rev_tag = k.tag(ALICE, &host_bound_message(&DEFAULT_LOCAL_HOST_ID, &cap_turn_message(ALICE, rev_seq, &rev_turn))).unwrap();
         let rev_sub = host.cap_turn_logged(ALICE, rev_seq, &rev_turn, &rev_tag).unwrap();
         assert_eq!(rev_sub.cap_turn().unwrap().revoked_count, 1);
         assert_eq!(
@@ -2494,6 +2494,7 @@ mod tests {
     fn parametric_meta_bushel_vk_co_receipt_legs_accept_registered_and_reject_unregistered_vk() {
         use crate::bushel_host::{
             CallAuthority, CallEvidence, HostOp, META_BUSHEL_ID, MethodEntry, SignedCall,
+            host_bound_message, DEFAULT_LOCAL_HOST_ID,
         };
 
         const ADMIN: PrincipalId = 10;
@@ -2550,7 +2551,7 @@ mod tests {
             op: HostOp::Register { genesis: custom_meta, cert: vec![5u8; 50] },
             tag: Vec::new(),
         };
-        reg.tag = k.tag(ADMIN, &reg.message()).unwrap();
+        reg.tag = k.tag(ADMIN, &host_bound_message(&DEFAULT_LOCAL_HOST_ID, &reg.message())).unwrap();
         assert!(host.register_bushel(&reg).unwrap().accepted().is_some());
         assert_eq!(host.register_method_circuit(custom_leg.clone()), custom_vk);
 

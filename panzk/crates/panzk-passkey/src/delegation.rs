@@ -55,6 +55,21 @@ use crate::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
 
 /// Domain tag for channel-scoped passkey-to-channel delegation challenges (`26` bytes).
 pub const DELEGATE_DOMAIN: &[u8] = b"DRGCHN/PASSKEY-DELEGATE/v2";
+/// Domain tag for deployment-bound challenges (`26` bytes).
+pub const DELEGATE_DEPLOYMENT_DOMAIN: &[u8] = b"DRGCHN/PASSKEY-DELEGATE/v3";
+
+/// The settlement program and cluster whose statements a relying party accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DelegationDeployment {
+    pub program_id: [u8; 32],
+    pub cluster_genesis: [u8; 32],
+}
+
+impl DelegationDeployment {
+    pub const fn new(program_id: [u8; 32], cluster_genesis: [u8; 32]) -> Self {
+        Self { program_id, cluster_genesis }
+    }
+}
 
 /// Domain tag for deriving per-tab unlinkable 32-byte commitment blinds (`17` bytes).
 pub const KEY_COMMIT_DOMAIN: &[u8] = b"DRGDEL/KEY-COMMIT";
@@ -222,6 +237,27 @@ pub fn delegation_challenge(
 ) -> [u8; 32] {
     let mut pre = Vec::with_capacity(DELEGATE_DOMAIN.len() + 32 + 8 + 32 + 8 + 8);
     pre.extend_from_slice(DELEGATE_DOMAIN);
+    pre.extend_from_slice(pk_chan);
+    pre.extend_from_slice(&epoch.to_le_bytes());
+    pre.extend_from_slice(&scope.channel_id);
+    pre.extend_from_slice(&scope.spend_cap.to_le_bytes());
+    pre.extend_from_slice(&scope.expiry_epoch.to_le_bytes());
+    sha256(&pre)
+}
+
+/// Compute the deployment-bound `178`-byte preimage digest:
+/// `SHA-256("DRGCHN/PASSKEY-DELEGATE/v3" || program_id || cluster_genesis || pk_chan || epoch_le8 || channel_id || spend_cap_le8 || expiry_epoch_le8)`.
+/// The deployment is verifier-supplied, not asserted by the untrusted bundle.
+pub fn delegation_challenge_in(
+    deployment: &DelegationDeployment,
+    pk_chan: &[u8; 32],
+    epoch: u64,
+    scope: &ChannelDelegationScope,
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(DELEGATE_DEPLOYMENT_DOMAIN.len() + 32 * 3 + 8 + 32 + 8 + 8);
+    pre.extend_from_slice(DELEGATE_DEPLOYMENT_DOMAIN);
+    pre.extend_from_slice(&deployment.program_id);
+    pre.extend_from_slice(&deployment.cluster_genesis);
     pre.extend_from_slice(pk_chan);
     pre.extend_from_slice(&epoch.to_le_bytes());
     pre.extend_from_slice(&scope.channel_id);
@@ -428,6 +464,14 @@ impl DelegationBundle {
         }
     }
 
+    /// Derive the statement for a verifier-pinned settlement program and cluster.
+    pub fn statement_in(&self, deployment: &DelegationDeployment) -> Statement {
+        let mut statement = self.statement();
+        statement.challenge =
+            delegation_challenge_in(deployment, &self.pk_chan, self.epoch, &self.scope).to_vec();
+        statement
+    }
+
     /// Encode this bundle into canonical `DRGDEL02` wire bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let proof_bytes = self.proof.to_bytes();
@@ -539,6 +583,19 @@ impl DelegationBundle {
     /// `184`-byte `DVCH0001` [`TabVoucherBinding`] sits inside `scope` and satisfies
     /// `H^{tick}(preimage) == pay_root` under `dregg-tab`.
     pub fn verify(&self) -> Result<Option<TabVoucherBinding>, PasskeyError> {
+        self.verify_statement(self.statement())
+    }
+
+    /// Verify against a deployment supplied by the relying party. The same bundle fails under any
+    /// other `(program_id, cluster_genesis)` because the proof's public challenge changes.
+    pub fn verify_in(
+        &self,
+        deployment: &DelegationDeployment,
+    ) -> Result<Option<TabVoucherBinding>, PasskeyError> {
+        self.verify_statement(self.statement_in(deployment))
+    }
+
+    fn verify_statement(&self, stmt: Statement) -> Result<Option<TabVoucherBinding>, PasskeyError> {
         self.scope.validate(self.epoch)?;
         if self.proof.profile != self.profile {
             return Err(PasskeyError::Rejected {
@@ -546,7 +603,6 @@ impl DelegationBundle {
                 reason: "bundle profile mismatches proof profile".into(),
             });
         }
-        let stmt = self.statement();
         let sys = ZkPasskeySystem::new(&stmt)?;
         sys.verify_spine_with_profile(&stmt, self.profile, &self.proof)?;
         match &self.voucher {
@@ -605,10 +661,74 @@ impl PoolDelegationBundle {
         }
     }
 
-    /// Prove a fresh anonymous-pool `DRGDEL02` bundle end-to-end from a live WebAuthn assertion
-    /// and private [`PoolWitness`].
+    /// Derive the anonymous-pool statement for a verifier-pinned deployment.
+    pub fn statement_in(&self, deployment: &DelegationDeployment) -> Statement {
+        let mut statement = self.statement();
+        statement.challenge =
+            delegation_challenge_in(deployment, &self.pk_chan, self.epoch, &self.scope).to_vec();
+        statement
+    }
+
+    /// Prove a fresh legacy anonymous-pool bundle. Deployment-facing callers use [`Self::prove_in`].
     #[allow(clippy::too_many_arguments)]
     pub fn prove(
+        profile: PasskeyProfile,
+        base: u64,
+        rp_id: Vec<u8>,
+        origin: String,
+        require_uv: bool,
+        stored_sign_count: u32,
+        pk_chan: [u8; 32],
+        epoch: u64,
+        scope: ChannelDelegationScope,
+        pool_id: [u8; 32],
+        pool_root: [u8; 32],
+        ticket_nonce: [u8; 32],
+        pq_key_id: [u8; 32],
+        assertion: &Assertion,
+        pool_witness: &PoolWitness,
+        seed: [u8; 32],
+        voucher: Option<TabVoucherBinding>,
+    ) -> Result<Self, PasskeyError> {
+        Self::prove_inner(
+            None, profile, base, rp_id, origin, require_uv, stored_sign_count, pk_chan, epoch,
+            scope, pool_id, pool_root, ticket_nonce, pq_key_id, assertion, pool_witness, seed,
+            voucher,
+        )
+    }
+
+    /// Prove a fresh anonymous-pool bundle whose WebAuthn challenge binds `deployment`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_in(
+        deployment: &DelegationDeployment,
+        profile: PasskeyProfile,
+        base: u64,
+        rp_id: Vec<u8>,
+        origin: String,
+        require_uv: bool,
+        stored_sign_count: u32,
+        pk_chan: [u8; 32],
+        epoch: u64,
+        scope: ChannelDelegationScope,
+        pool_id: [u8; 32],
+        pool_root: [u8; 32],
+        ticket_nonce: [u8; 32],
+        pq_key_id: [u8; 32],
+        assertion: &Assertion,
+        pool_witness: &PoolWitness,
+        seed: [u8; 32],
+        voucher: Option<TabVoucherBinding>,
+    ) -> Result<Self, PasskeyError> {
+        Self::prove_inner(
+            Some(deployment), profile, base, rp_id, origin, require_uv, stored_sign_count, pk_chan,
+            epoch, scope, pool_id, pool_root, ticket_nonce, pq_key_id, assertion, pool_witness,
+            seed, voucher,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prove_inner(
+        deployment: Option<&DelegationDeployment>,
         profile: PasskeyProfile,
         base: u64,
         rp_id: Vec<u8>,
@@ -657,10 +777,14 @@ impl PoolDelegationBundle {
             nullifier: pool_nullifier(&pool_witness.nk, &ticket_nonce),
             pq_key_id,
         };
+        let challenge = match deployment {
+            Some(domain) => delegation_challenge_in(domain, &pk_chan, epoch, &scope),
+            None => delegation_challenge(&pk_chan, epoch, &scope),
+        };
         let stmt = Statement {
             base,
             rp_id: rp_id.clone(),
-            challenge: delegation_challenge(&pk_chan, epoch, &scope).to_vec(),
+            challenge: challenge.to_vec(),
             origin: origin.clone(),
             stored_sign_count,
             require_uv,
@@ -846,6 +970,25 @@ impl PoolDelegationBundle {
         expected_depth: usize,
         expected_pool_id: &[u8; 32],
     ) -> Result<Option<TabVoucherBinding>, PasskeyError> {
+        self.verify_statement(expected_depth, expected_pool_id, self.statement())
+    }
+
+    /// Verify the pool statement and proof in a verifier-pinned deployment.
+    pub fn verify_in(
+        &self,
+        expected_depth: usize,
+        expected_pool_id: &[u8; 32],
+        deployment: &DelegationDeployment,
+    ) -> Result<Option<TabVoucherBinding>, PasskeyError> {
+        self.verify_statement(expected_depth, expected_pool_id, self.statement_in(deployment))
+    }
+
+    fn verify_statement(
+        &self,
+        expected_depth: usize,
+        expected_pool_id: &[u8; 32],
+        stmt: Statement,
+    ) -> Result<Option<TabVoucherBinding>, PasskeyError> {
         self.scope.validate(self.epoch)?;
         if expected_depth == 0 || expected_depth > MAX_POOL_DEPTH {
             return Err(PasskeyError::Rejected {
@@ -901,7 +1044,6 @@ impl PoolDelegationBundle {
                 reason: "bundle profile mismatches proof profile".into(),
             });
         }
-        let stmt = self.statement();
         let sys = ZkPasskeySystem::new_pool(&stmt, expected_depth)?;
         sys.verify_pool_spine_with_profile(&stmt, &self.pool, self.profile, &self.proof)?;
         match &self.voucher {
@@ -962,6 +1104,26 @@ impl UnifiedDelegationBundle {
                     });
                 };
                 b.verify(depth, pool_id)
+            }
+        }
+    }
+
+    /// Verify either bundle form in a verifier-pinned deployment.
+    pub fn verify_in(
+        &self,
+        expected_pool: Option<(usize, &[u8; 32])>,
+        deployment: &DelegationDeployment,
+    ) -> Result<Option<TabVoucherBinding>, PasskeyError> {
+        match self {
+            Self::Pinned(b) => b.verify_in(deployment),
+            Self::AnonPool(b) => {
+                let Some((depth, pool_id)) = expected_pool else {
+                    return Err(PasskeyError::Rejected {
+                        coprocessor: "pool-statement",
+                        reason: "anonymous-pool bundle requires pinned (expected_depth, expected_pool_id)".into(),
+                    });
+                };
+                b.verify_in(depth, pool_id, deployment)
             }
         }
     }
@@ -1067,6 +1229,37 @@ mod tests {
         assert_ne!(
             base,
             delegation_challenge(&pk, 7, &ChannelDelegationScope { expiry_epoch: 13, ..scope })
+        );
+    }
+
+    #[test]
+    fn deployment_challenge_binds_program_genesis_and_all_scope_fields() {
+        let pk = [0x11; 32];
+        let scope = sample_scope();
+        let deployment = DelegationDeployment::new([0xA1; 32], [0xB2; 32]);
+        let base = delegation_challenge_in(&deployment, &pk, 7, &scope);
+        assert_ne!(base, delegation_challenge(&pk, 7, &scope));
+        assert_ne!(
+            base,
+            delegation_challenge_in(&DelegationDeployment::new([0xA2; 32], [0xB2; 32]), &pk, 7, &scope)
+        );
+        assert_ne!(
+            base,
+            delegation_challenge_in(&DelegationDeployment::new([0xA1; 32], [0xB3; 32]), &pk, 7, &scope)
+        );
+        assert_ne!(base, delegation_challenge_in(&deployment, &[0x12; 32], 7, &scope));
+        assert_ne!(base, delegation_challenge_in(&deployment, &pk, 8, &scope));
+        assert_ne!(
+            base,
+            delegation_challenge_in(&deployment, &pk, 7, &ChannelDelegationScope { channel_id: [0xC5; 32], ..scope })
+        );
+        assert_ne!(
+            base,
+            delegation_challenge_in(&deployment, &pk, 7, &ChannelDelegationScope { spend_cap: 100_001, ..scope })
+        );
+        assert_ne!(
+            base,
+            delegation_challenge_in(&deployment, &pk, 7, &ChannelDelegationScope { expiry_epoch: 13, ..scope })
         );
     }
 

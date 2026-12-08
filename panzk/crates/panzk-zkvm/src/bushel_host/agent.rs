@@ -35,7 +35,13 @@ struct AgentSlot {
 #[derive(Clone, Debug, Default)]
 pub(super) struct AgentTable {
     kernels: ToolKernels,
-    slots: BTreeMap<Target, AgentSlot>,
+    slots: BTreeMap<Target, AgentSlot>
+}
+
+impl AgentTable {
+    pub(super) fn snapshot_is_empty(&self) -> bool {
+        self.slots.is_empty() && self.kernels.is_empty()
+    }
 }
 
 /// The message an owner tags to open its agent instance at `genesis`.
@@ -64,6 +70,7 @@ fn refused(e: &ContinuationError) -> HostError {
             ContinuationError::CapabilityBound(_) => "resume action exceeds the capability",
             ContinuationError::Expired => "pending form expired",
             ContinuationError::Tree(_) => "tool call tree",
+            ContinuationError::Store(_) => "tool result cell cannot take the result"
         },
     }
 }
@@ -134,7 +141,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if slot.pending.is_some() {
             return no("agent is already suspended");
         }
-        if form.pre_boundary != slot.boundary {
+        if form.pre_boundary.root() != slot.boundary.root() {
             return no("pending form does not stop at the agent's boundary");
         }
         if form.expiry_era.is_some_and(|exp| self.anchor.root_era > exp) {
@@ -151,7 +158,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
         let known = match &form.spec {
             ToolCallSpec::Kernel { kernel, .. } => self.agents.kernels.region(kernel).is_some(),
-            ToolCallSpec::ChainedLearning { kernel, .. } => self.agents.kernels.chain(kernel).is_some(),
+            ToolCallSpec::ChainedLearning { kernel, .. } => { self.agents.kernels.chain(kernel).is_some()
+            }
             ToolCallSpec::NotarizedHttps(_) | ToolCallSpec::ModelReceipt { .. } => true,
         };
         if !known {
@@ -161,7 +169,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     }
 
     /// Suspend an agent's turn on `form`, on its owner's tag over [`AgentPendingForm::digest`].
-    /// The form must stop at the agent's current boundary, and the agent must not be suspended.
+    /// The form must stop at the root of the agent's current boundary (in any view of it: the
+    /// form opens only the regions its call touches), and the agent must not be suspended.
     /// Returns the form's digest.
     pub fn suspend_agent_turn(&mut self, form: &AgentPendingForm, tag: &[u8]) -> Result<Digest50, HostError> {
         self.check_suspend(form)?;
@@ -214,7 +223,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let digest = form.digest();
         let slot = self.agents.slots.get_mut(&target).expect("the pending form's slot");
         slot.pending = None;
-        slot.boundary = outcome.post_boundary;
+        slot.boundary = outcome.post_boundary.clone();
         slot.resumed.insert(digest);
         Ok((digest, outcome))
     }

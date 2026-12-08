@@ -187,7 +187,8 @@ mod tests {
             op,
             tag: Vec::new(),
         };
-        c.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&caller).unwrap(), &c.message()).unwrap();
+        let message = w.host.signing_message(&c.message());
+        c.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&caller).unwrap(), &message).unwrap();
         c
     }
 
@@ -204,7 +205,7 @@ mod tests {
             op: HostOp::Tab(TabOp::Settle { tick }),
             tag: Vec::new(),
         };
-        let message = draft.message();
+        let message = w.host.signing_message(&draft.message());
         let chain = CapChain { root: w.root, hops: w.chain[..hops].to_vec() };
         let holder = w.signers.get_mut(&PAYEE).unwrap();
         let p = w.circuit.present(&chain, &w.registry, holder, &message, [seq as u8; 32]).unwrap();
@@ -261,12 +262,14 @@ mod tests {
         assert!(w.host.submit(&c1).unwrap().accepted().is_some());
         let mut replay = c1.clone();
         replay.seq = 2;
-        replay.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&PAYEE).unwrap(), &replay.message()).unwrap();
+        let replay_message = w.host.signing_message(&replay.message());
+        replay.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&PAYEE).unwrap(), &replay_message).unwrap();
         assert_eq!(w.host.submit(&replay).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::BadAuthorityProof)));
         // The intermediate holder's leaf is not the caller's.
         let mut not_leaf = folded_call(&mut w, 2, 2, 350);
         not_leaf.caller = MID;
-        not_leaf.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&MID).unwrap(), &not_leaf.message()).unwrap();
+        let not_leaf_message = w.host.signing_message(&not_leaf.message());
+        not_leaf.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&MID).unwrap(), &not_leaf_message).unwrap();
         assert_eq!(w.host.submit(&not_leaf).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::BadAuthorityProof)));
         // Revoking the payee's grant moves the registry root; a presentation against the old
         // root is refused, and no new one can be made.

@@ -40,16 +40,23 @@
 //! and each later one a state-changing request in the order it was taken. The 50-byte tag of a
 //! frame is a digest of the previous frame's tag and the body, so the last tag
 //! ([`Spined::journal_head`]) commits to the whole history and a damaged frame anywhere before
-//! the last fails to open. A request is appended and synced before it is applied, so an
-//! acknowledged turn survives a crash; a torn last frame (short, or with a tag that does not
-//! match) is never acknowledged and is cut off on open. An append that fails is truncated back
-//! out of the file and stops the daemon: nothing is appended after a partial frame. A request
-//! that panics while applied is truncated out the same way, so a restart does not replay it; a
-//! state file that holds one anyway fails to open. `DRGSPNJ1` files (untagged frames) still open
-//! and keep their format.
+//! the last fails to open. A mutation is verified on a staged host outside the state lock, then
+//! appended and synced before the staged host replaces the live one, so an acknowledged turn
+//! survives a crash. A torn last frame (short, or with a tag that does not match) is never
+//! acknowledged and is cut off on open. An append that fails is truncated back out of the file
+//! and stops the daemon: nothing is appended after a partial frame. A request that panics while
+//! staged is never journaled; a state file that holds a panicking request anyway fails to open.
+//! `DRGSPNJ1` files (untagged frames) still open and keep their format.
 //!
-//! Up to [`MAX_CONCURRENT_CLIENTS`] connections are served independently. The host and journal
-//! lock is held only while handling one decoded frame, never while reading or writing a socket.
+//! **Snapshots.** Every [`DEFAULT_SNAPSHOT_EVERY`] mutations (configurable, or on an explicit
+//! [`Spined::checkpoint`]), the daemon atomically writes `DRGSPNS1` to `<journal>.snap`: the host
+//! state, its absolute frame index and the journal chain head at that frame, with a checksum.
+//! Opening hash-checks the journal, validates a snapshot against the corresponding head, and
+//! replays only later frames. A missing or invalid snapshot falls back to complete replay.
+//!
+//! Up to [`MAX_CONCURRENT_CLIENTS`] connections are served independently. Heavy proof
+//! verification runs outside the host/journal mutex; the lock serializes only snapshots of the
+//! host, sequence checks, and durable commits, never socket reads or writes.
 //! An idle connection is closed after [`CONNECTION_IDLE`].
 
 use std::collections::BTreeMap;
@@ -58,7 +65,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
@@ -93,12 +100,18 @@ use crate::spine_sheetpan::{
     SHEETPAN_CURSOR_BYTES, SheetpanCursor, SpineSheetpanCheckpoint, verify_spine_sheetpan_checkpoint,
 };
 
+mod snapshot;
+
 /// First eight bytes of a state file this daemon creates.
 pub const JOURNAL_MAGIC: &[u8; 8] = b"DRGSPNJ2";
 /// First eight bytes of an untagged state file of the first format.
 pub const JOURNAL_MAGIC_V1: &[u8; 8] = b"DRGSPNJ1";
 /// Byte length of the tag closing every `DRGSPNJ2` frame.
 pub const JOURNAL_TAG_BYTES: usize = 50;
+/// First eight bytes of a companion snapshot file.
+pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DRGSPNS1";
+/// Default number of journaled mutations between automatic snapshots. Zero disables automation.
+pub const DEFAULT_SNAPSHOT_EVERY: u64 = 256;
 /// The `BinTarget` every sheetpan checkpoint the daemon keeps is verified at.
 pub const SHEETPAN_TIP_TARGET: BinTarget = BinTarget::Qrom128;
 /// Largest frame body either side sends or accepts.
@@ -168,11 +181,11 @@ impl From<io::Error> for SpinedError {
 // Byte codec
 // ---------------------------------------------------------------------------------------------
 
-fn put_u32(out: &mut Vec<u8>, v: u32) {
+pub(crate) fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn put_u64(out: &mut Vec<u8>, v: u64) {
+pub(crate) fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
@@ -181,10 +194,10 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
-struct Dec<'a>(&'a [u8]);
+pub(crate) struct Dec<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Dec<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], SpinedError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], SpinedError> {
         if self.0.len() < n {
             return Err(SpinedError::Malformed("truncated"));
         }
@@ -193,15 +206,15 @@ impl<'a> Dec<'a> {
         Ok(head)
     }
 
-    fn arr<const N: usize>(&mut self) -> Result<[u8; N], SpinedError> {
+    pub(crate) fn arr<const N: usize>(&mut self) -> Result<[u8; N], SpinedError> {
         Ok(self.take(N)?.try_into().expect("N bytes"))
     }
 
-    fn u8(&mut self) -> Result<u8, SpinedError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, SpinedError> {
         Ok(self.take(1)?[0])
     }
 
-    fn flag(&mut self) -> Result<bool, SpinedError> {
+    pub(crate) fn flag(&mut self) -> Result<bool, SpinedError> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -209,21 +222,25 @@ impl<'a> Dec<'a> {
         }
     }
 
-    fn u32(&mut self) -> Result<u32, SpinedError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, SpinedError> {
         Ok(u32::from_le_bytes(self.arr()?))
     }
 
-    fn u64(&mut self) -> Result<u64, SpinedError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, SpinedError> {
         Ok(u64::from_le_bytes(self.arr()?))
     }
 
-    fn bytes(&mut self) -> Result<Vec<u8>, SpinedError> {
+    pub(crate) fn bytes(&mut self) -> Result<Vec<u8>, SpinedError> {
         let n = self.u32()? as usize;
         Ok(self.take(n)?.to_vec())
     }
 
+    pub(crate) fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
     /// A count of items of at least `min_item` bytes each; refuses one the input cannot hold.
-    fn count(&mut self, min_item: usize) -> Result<usize, SpinedError> {
+    pub(crate) fn count(&mut self, min_item: usize) -> Result<usize, SpinedError> {
         let n = self.u32()? as usize;
         if n > 65_536 || n.saturating_mul(min_item) > self.0.len() {
             return Err(SpinedError::Malformed("count exceeds wire limit or input"));
@@ -231,7 +248,7 @@ impl<'a> Dec<'a> {
         Ok(n)
     }
 
-    fn end(&self) -> Result<(), SpinedError> {
+    pub(crate) fn end(&self) -> Result<(), SpinedError> {
         if self.0.is_empty() { Ok(()) } else { Err(SpinedError::Malformed("trailing bytes")) }
     }
 }
@@ -260,7 +277,7 @@ fn get_scope(d: &mut Dec<'_>) -> Result<GrantScope, SpinedError> {
     }
 }
 
-fn put_domain(out: &mut Vec<u8>, dom: &OrderingDomain) {
+pub(crate) fn put_domain(out: &mut Vec<u8>, dom: &OrderingDomain) {
     match dom {
         OrderingDomain::LocalPeer => out.push(0),
         OrderingDomain::Federation { root_id, stale_grace_eras } => {
@@ -275,7 +292,7 @@ fn put_domain(out: &mut Vec<u8>, dom: &OrderingDomain) {
     }
 }
 
-fn get_domain(d: &mut Dec<'_>) -> Result<OrderingDomain, SpinedError> {
+pub(crate) fn get_domain(d: &mut Dec<'_>) -> Result<OrderingDomain, SpinedError> {
     match d.u8()? {
         0 => Ok(OrderingDomain::LocalPeer),
         1 => Ok(OrderingDomain::Federation { root_id: d.arr()?, stale_grace_eras: d.u64()? }),
@@ -284,7 +301,7 @@ fn get_domain(d: &mut Dec<'_>) -> Result<OrderingDomain, SpinedError> {
     }
 }
 
-fn put_grant(out: &mut Vec<u8>, g: &AuthGrant) {
+pub(crate) fn put_grant(out: &mut Vec<u8>, g: &AuthGrant) {
     put_u64(out, g.root);
     put_u64(out, g.holder);
     put_scope(out, &g.scope);
@@ -299,7 +316,7 @@ fn put_grant(out: &mut Vec<u8>, g: &AuthGrant) {
     }
 }
 
-fn get_grant(d: &mut Dec<'_>) -> Result<AuthGrant, SpinedError> {
+pub(crate) fn get_grant(d: &mut Dec<'_>) -> Result<AuthGrant, SpinedError> {
     let root = d.u64()?;
     let holder = d.u64()?;
     let scope = get_scope(d)?;
@@ -393,7 +410,7 @@ fn get_evidence(d: &mut Dec<'_>) -> Result<CallEvidence, SpinedError> {
         let zktls = if d.flag()? {
             let encoded = d.bytes()?;
             Some(Box::new(
-                crate::zktls_oracle::ZkTlsTranscript::from_wire_bytes(&encoded)
+                crate::zktls_oracle::ZkTlsDischargeTranscript::from_wire_bytes(&encoded)
                     .map_err(|_| SpinedError::Malformed("zkTLS transcript"))?,
             ))
         } else {
@@ -404,7 +421,7 @@ fn get_evidence(d: &mut Dec<'_>) -> Result<CallEvidence, SpinedError> {
     Ok(CallEvidence { amplifier, discharges })
 }
 
-fn put_table(out: &mut Vec<u8>, table: &[MethodEntry]) {
+pub(crate) fn put_table(out: &mut Vec<u8>, table: &[MethodEntry]) {
     put_u32(out, table.len() as u32);
     for m in table {
         put_u64(out, m.selector);
@@ -414,7 +431,7 @@ fn put_table(out: &mut Vec<u8>, table: &[MethodEntry]) {
     }
 }
 
-fn get_table(d: &mut Dec<'_>) -> Result<Vec<MethodEntry>, SpinedError> {
+pub(crate) fn get_table(d: &mut Dec<'_>) -> Result<Vec<MethodEntry>, SpinedError> {
     let n = d.count(60)?;
     let mut table = Vec::with_capacity(n);
     for _ in 0..n {
@@ -428,7 +445,7 @@ fn get_table(d: &mut Dec<'_>) -> Result<Vec<MethodEntry>, SpinedError> {
     Ok(table)
 }
 
-fn put_meta_state(out: &mut Vec<u8>, m: &MetaState) {
+pub(crate) fn put_meta_state(out: &mut Vec<u8>, m: &MetaState) {
     out.extend_from_slice(&m.vk);
     out.extend_from_slice(&m.floor_spec);
     put_u64(out, m.controller);
@@ -438,7 +455,7 @@ fn put_meta_state(out: &mut Vec<u8>, m: &MetaState) {
     put_u64(out, m.layout_epoch);
 }
 
-fn get_meta_state(d: &mut Dec<'_>) -> Result<MetaState, SpinedError> {
+pub(crate) fn get_meta_state(d: &mut Dec<'_>) -> Result<MetaState, SpinedError> {
     Ok(MetaState {
         vk: d.arr()?,
         floor_spec: d.arr()?,
@@ -1321,12 +1338,14 @@ struct ProvenSheetpanTip {
 struct SpinedState {
     host: SpinedHost,
     journal: File,
+    path: PathBuf,
     format: JournalFormat,
     /// Tag of the last frame and number of frames, the genesis included.
     head: Digest50,
     frames: u64,
-    /// Set when an append failed or a request panicked: the host or the file may not be what
-    /// the other says, so no further request is journaled.
+    snapshot_every: u64,
+    mutations_since_snapshot: u64,
+    /// Set when an append/snapshot failed or a request panicked. Later mutations fail closed.
     poisoned: bool,
     sheetpan_tip: Option<ProvenSheetpanTip>,
 }
@@ -1368,53 +1387,27 @@ impl SpinedState {
         let _ = self.journal.sync_data();
     }
 
-    /// Answer one request body. A state-changing request is appended to the state file and
-    /// synced before it is applied; the error of a failed append is returned and nothing is
-    /// applied. A request that panics while applied is cut back out of the file and its error
-    /// returned: the host may be half-changed, so the state is poisoned.
-    fn handle(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
-        match request.first() {
-            Some(
-                &OP_SUBMIT_TURN
-                | &OP_SETTLE_PAYWORD_VOUCHER
-                | &OP_ACCEPT_CO_RECEIPT
-                | &OP_ACCEPT_BATCH_CO_RECEIPT
-                | &OP_APPLY_CHECKPOINT_BLOCK
-                | &OP_VAULT_OP
-                | &OP_BOND_OPERATOR
-                | &OP_SUBMIT_SCAN_SLASH,
-            ) => {
-                // Only a request that parses reaches the journal.
-                if let Err(e) = parse_mutation(request) {
-                    return Ok(err_response(&e.to_string()));
-                }
-                let (pre_len, prev_head) = self.append(request)?;
-                let host = &mut self.host;
-                let applied = match catch_unwind(AssertUnwindSafe(|| apply(host, request))) {
-                    Ok(applied) => applied,
-                    Err(_) => {
-                        self.rollback(pre_len, prev_head);
-                        return Err(io::Error::other(
-                            "a request panicked while applied: it was cut from the state file and the daemon stops",
-                        ));
-                    }
-                };
-                Ok(match applied {
-                    Ok(MutationOutcome::Turn(outcome)) => {
-                        let mut payload = Vec::new();
-                        outcome.put(&mut payload);
-                        ok_response(payload)
-                    }
-                    Ok(MutationOutcome::Checkpoint(applied)) => {
-                        let mut payload = Vec::new();
-                        put_applied_checkpoint(&mut payload, &applied);
-                        ok_response(payload)
-                    }
-                    Ok(MutationOutcome::Vault(outcome)) => ok_response(outcome.bytes()),
-                    Ok(MutationOutcome::Bond(outcome)) => ok_response(outcome.bytes()),
-                    Err(e) => err_response(&e.to_string()),
-                })
+    /// Write a verified host-state checkpoint bound to the current journal frame and head.
+    fn checkpoint(&mut self) -> Result<(), SpinedError> {
+        let frame_idx = self.frames.checked_sub(1).ok_or(SpinedError::Malformed("journal has no genesis"))?;
+        snapshot::write(&self.path, frame_idx, &self.head, &self.host)?;
+        self.mutations_since_snapshot = 0;
+        Ok(())
+    }
+
+    fn maybe_checkpoint(&mut self) -> io::Result<()> {
+        if self.snapshot_every != 0 && self.mutations_since_snapshot >= self.snapshot_every {
+            if let Err(error) = self.checkpoint() {
+                self.poisoned = true;
+                return Err(io::Error::other(error));
             }
+        }
+        Ok(())
+    }
+
+    /// Queries and tip exports take the lock, but all mutation verification is staged outside it.
+    fn handle_query(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
+        match request.first() {
             Some(&OP_EXPORT_SHEETPAN_TIP) => Ok(match Dec(&request[1..]).end() {
                 Ok(()) => {
                     let mut payload = Vec::new();
@@ -1523,10 +1516,39 @@ impl std::ops::Deref for SpinedHostGuard<'_> {
     }
 }
 
+#[cfg(test)]
+struct ApplyTestGate {
+    entered: mpsc::Sender<()>,
+    open: Mutex<bool>,
+    condvar: Condvar,
+}
+
+#[cfg(test)]
+impl ApplyTestGate {
+    fn enter(&self) {
+        let _ = self.entered.send(());
+        let mut open = lock(&self.open);
+        while !*open {
+            open = self.condvar.wait(open).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        *lock(&self.open) = true;
+        self.condvar.notify_all();
+    }
+}
+
 /// A spine host and the state file it is a replay of, shared by independent connection workers.
 #[derive(Clone)]
 pub struct Spined {
     state: Arc<Mutex<SpinedState>>,
+    #[cfg(test)]
+    test_apply_gate: Option<Arc<ApplyTestGate>>,
+    #[cfg(test)]
+    test_panic_apply: Arc<AtomicBool>,
+    #[cfg(test)]
+    replayed_frames: usize,
 }
 
 impl Spined {
@@ -1542,9 +1564,15 @@ impl Spined {
         Ok(())
     }
 
-    /// Open a state file and replay it. A torn last frame is cut off; a damaged earlier frame,
-    /// or a request that panics when replayed, fails the open.
+    /// Open with the default periodic snapshot interval.
     pub fn open(path: &Path) -> Result<Self, SpinedError> {
+        Self::open_with_snapshot_every(path, DEFAULT_SNAPSHOT_EVERY)
+    }
+
+    /// Open a state file, load its verified snapshot when possible, and replay only the tail.
+    /// A torn last frame is cut off; a damaged earlier frame, or a request that panics when
+    /// replayed, fails the open. `snapshot_every = 0` disables automatic checkpoints.
+    pub fn open_with_snapshot_every(path: &Path, snapshot_every: u64) -> Result<Self, SpinedError> {
         let bytes = std::fs::read(path)?;
         let format = match bytes.get(..JOURNAL_MAGIC.len()) {
             Some(m) if m == JOURNAL_MAGIC => JournalFormat::Tagged,
@@ -1555,6 +1583,7 @@ impl Spined {
         let mut at = JOURNAL_MAGIC.len();
         let mut head = [0u8; JOURNAL_TAG_BYTES];
         let mut frames: Vec<&[u8]> = Vec::new();
+        let mut heads: Vec<Digest50> = Vec::new();
         while bytes.len() - at >= 4 {
             let n = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")) as usize;
             if n > MAX_FRAME_BYTES {
@@ -1575,11 +1604,25 @@ impl Spined {
             }
             head = tag;
             frames.push(body);
+            heads.push(head);
             at = end;
         }
-        let (genesis, turns) = frames.split_first().ok_or(SpinedError::Malformed("state file has no genesis"))?;
-        let mut host = SpinedGenesis::from_bytes(genesis)?.build_host()?;
-        for turn in turns {
+        let (genesis, _) = frames.split_first().ok_or(SpinedError::Malformed("state file has no genesis"))?;
+        let base = SpinedGenesis::from_bytes(genesis)?.build_host()?;
+        let loaded = match snapshot::read(path, &base, &heads) {
+            Ok(loaded) => loaded,
+            Err(SpinedError::Malformed(_) | SpinedError::Unencodable(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let (mut host, replay_from) = match loaded {
+            Some(loaded) => {
+                let index = usize::try_from(loaded.frame_idx).map_err(|_| SpinedError::Malformed("snapshot frame index"))?;
+                (loaded.host, index + 1)
+            }
+            None => (base, 1),
+        };
+        let replayed_frames = frames.len() - replay_from;
+        for turn in &frames[replay_from..] {
             // A journaled request that the host could not carry out changed nothing then and
             // changes nothing now.
             if catch_unwind(AssertUnwindSafe(|| apply(&mut host, turn))).is_err() {
@@ -1592,17 +1635,55 @@ impl Spined {
         let state = SpinedState {
             host,
             journal,
+            path: path.to_path_buf(),
             format,
             head,
             frames: frames.len() as u64,
+            snapshot_every,
+            mutations_since_snapshot: replayed_frames as u64,
             poisoned: false,
             sheetpan_tip: None,
         };
-        Ok(Self { state: Arc::new(Mutex::new(state)) })
+        let spined = Self {
+            state: Arc::new(Mutex::new(state)),
+            #[cfg(test)]
+            test_apply_gate: None,
+            #[cfg(test)]
+            test_panic_apply: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            replayed_frames,
+        };
+        if snapshot_every != 0 && replayed_frames as u64 >= snapshot_every {
+            spined.checkpoint()?;
+        }
+        Ok(spined)
     }
 
     pub fn host(&self) -> SpinedHostGuard<'_> {
         SpinedHostGuard { state: lock(&self.state) }
+    }
+
+    /// Write `<journal>.snap` at the current frame, regardless of the automatic interval.
+    pub fn checkpoint(&self) -> Result<(), SpinedError> {
+        self.state
+            .lock()
+            .map_err(|_| SpinedError::Io(io::Error::other("spine host/journal lock poisoned")))?
+            .checkpoint()
+    }
+
+    #[cfg(test)]
+    fn install_apply_gate(&mut self, gate: Arc<ApplyTestGate>) {
+        self.test_apply_gate = Some(gate);
+    }
+
+    #[cfg(test)]
+    fn panic_next_apply(&self) {
+        self.test_panic_apply.store(true, AtomicOrdering::Release);
+    }
+
+    #[cfg(test)]
+    fn replayed_frames(&self) -> usize {
+        self.replayed_frames
     }
 
     /// The state file's format, frame count (the genesis included) and last frame tag. For a
@@ -1613,17 +1694,90 @@ impl Spined {
         (state.format, state.frames, state.head)
     }
 
-    /// Handle exactly one decoded request. Everything but a sheetpan checkpoint is handled under
-    /// the shared host/journal lock; a checkpoint is verified outside it.
+    /// Stage one mutation against a host clone without holding the global state lock. The commit
+    /// is optimistic: a concurrent frame invalidates the clone and causes a retry from the new
+    /// head. Only the short clone/check/append/snapshot sections are serialized.
+    fn handle_mutation(&self, request: &[u8]) -> io::Result<Vec<u8>> {
+        if let Err(error) = parse_mutation(request) {
+            return Ok(err_response(&error.to_string()));
+        }
+        #[cfg(test)]
+        let mut first_attempt = true;
+        loop {
+            let (version, mut staged_host) = {
+                let state = self.state.lock().map_err(|_| io::Error::other("spine host/journal lock poisoned"))?;
+                if state.poisoned {
+                    return Err(io::Error::other("state file poisoned by a failed append, snapshot, or panicking request"));
+                }
+                (state.frames, state.host.clone())
+            };
+            #[cfg(test)]
+            if first_attempt {
+                if let Some(gate) = &self.test_apply_gate {
+                    gate.enter();
+                }
+            }
+            let applied = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                if self.test_panic_apply.swap(false, AtomicOrdering::AcqRel) {
+                    panic!("injected spined apply panic");
+                }
+                apply(&mut staged_host, request)
+            }));
+            let mut state = self.state.lock().map_err(|_| io::Error::other("spine host/journal lock poisoned"))?;
+            let applied = match applied {
+                Ok(applied) => applied,
+                Err(_) => {
+                    state.poisoned = true;
+                    return Err(io::Error::other(
+                        "a request panicked while staged: it was not journaled and the daemon stops",
+                    ));
+                }
+            };
+            if state.frames != version {
+                #[cfg(test)]
+                {
+                    first_attempt = false;
+                }
+                continue;
+            }
+            let response = mutation_response(&applied);
+            state.append(request)?;
+            state.mutations_since_snapshot = state.mutations_since_snapshot.saturating_add(1);
+            if applied.is_ok() {
+                state.host = staged_host;
+            }
+            state.maybe_checkpoint()?;
+            return Ok(response);
+        }
+    }
+
+    /// Handle exactly one decoded request. Mutations and sheetpan proofs are verified outside
+    /// the shared host/journal lock; queries take it only for their read.
     pub fn handle(&self, request: &[u8]) -> io::Result<Vec<u8>> {
         if request.first() == Some(&OP_SUBMIT_SHEETPAN_CHECKPOINT) {
             return Ok(self.submit_sheetpan_checkpoint(&request[1..]));
+        }
+        if matches!(
+            request.first(),
+            Some(
+                &OP_SUBMIT_TURN
+                    | &OP_SETTLE_PAYWORD_VOUCHER
+                    | &OP_ACCEPT_CO_RECEIPT
+                    | &OP_ACCEPT_BATCH_CO_RECEIPT
+                    | &OP_APPLY_CHECKPOINT_BLOCK
+                    | &OP_VAULT_OP
+                    | &OP_BOND_OPERATOR
+                    | &OP_SUBMIT_SCAN_SLASH
+            )
+        ) {
+            return self.handle_mutation(request);
         }
         let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("spine host/journal lock poisoned"))?;
-        state.handle(request)
+        state.handle_query(request)
     }
 
     /// Verify `bytes` as the `SSC1` proof of the last block's sheetpan step and keep it. The
@@ -1826,6 +1980,24 @@ enum MutationOutcome {
     Checkpoint(AppliedCheckpoint),
     Vault(VaultOutcome),
     Bond(BondOutcome),
+}
+
+fn mutation_response(applied: &Result<MutationOutcome, SpinedError>) -> Vec<u8> {
+    match applied {
+        Ok(MutationOutcome::Turn(outcome)) => {
+            let mut payload = Vec::new();
+            outcome.put(&mut payload);
+            ok_response(payload)
+        }
+        Ok(MutationOutcome::Checkpoint(applied)) => {
+            let mut payload = Vec::new();
+            put_applied_checkpoint(&mut payload, applied);
+            ok_response(payload)
+        }
+        Ok(MutationOutcome::Vault(outcome)) => ok_response(outcome.bytes()),
+        Ok(MutationOutcome::Bond(outcome)) => ok_response(outcome.bytes()),
+        Err(error) => err_response(&error.to_string()),
+    }
 }
 
 fn malformed_settlement(error: crate::wire::WireError) -> SpinedError {
@@ -2305,6 +2477,21 @@ mod tests {
         .expect("ML-DSA-44 signature")
     }
 
+    fn vault_credit_request(
+        signing_key: &MlDsaSigningKey,
+        chain_id: &[u8; 32],
+        principal: PrincipalId,
+        seq: u64,
+        amount: u64,
+    ) -> Vec<u8> {
+        let op = VaultOp::Credit { account: principal_account(principal), amount };
+        let message = SignedVaultOp::message_of(principal, seq, &op);
+        let signed = SignedVaultOp { principal, seq, op, tag: pq_sign(signing_key, chain_id, &message) };
+        let mut request = vec![OP_VAULT_OP];
+        request.extend_from_slice(&signed.to_bytes().expect("vault operation wire"));
+        request
+    }
+
     fn open_call(caller: PrincipalId) -> SignedCall {
         SignedCall {
             caller,
@@ -2414,20 +2601,20 @@ mod tests {
     }
 
     #[test]
-    fn signed_call_codec_carries_a_zktls_discharge() {
+    fn signed_call_codec_carries_legacy_and_key_committed_zktls_discharges() {
         let proxy = crate::zktls_oracle::tests::Proxy::new(0x71);
         let (plaintext, at) = crate::zktls_oracle::tests::oracle_record("187.42", "", None, 0x17);
         let transcript = crate::zktls_oracle::tests::transcript(&proxy, [0x44; 32], &plaintext, at);
         let mut call = sample_call();
-        call.evidence.discharges[0].zktls = Some(Box::new(transcript));
+        call.evidence.discharges[0].zktls = Some(Box::new(transcript.into()));
         let bytes = encode_signed_call(&call).unwrap();
         let decoded = decode_signed_call(&bytes).unwrap();
-        let request_header = &decoded.evidence.discharges[0]
-            .zktls
-            .as_ref()
-            .unwrap()
-            .notarized
-            .request_header_window;
+        let request_header = match decoded.evidence.discharges[0].zktls.as_deref() {
+            Some(crate::zktls_oracle::ZkTlsDischargeTranscript::Legacy(transcript)) => {
+                &transcript.notarized.request_header_window
+            }
+            _ => panic!("legacy transcript changed kind"),
+        };
         let expected_prefix = format!(
             "{} HTTP/1.1\r\n",
             String::from_utf8_lossy(crate::zktls_oracle::tests::REQUEST_PRICE)
@@ -2438,6 +2625,25 @@ mod tests {
         let mut trailing = bytes;
         trailing.push(0);
         assert!(decode_signed_call(&trailing).is_err());
+
+        let (_caveat, session) = crate::zktls_oracle::tests::session::discharge(9, 78, 2, 3);
+        let mut call = sample_call();
+        call.evidence.discharges[0].zktls = Some(Box::new(session.into()));
+        let bytes = encode_signed_call(&call).unwrap();
+        let decoded = decode_signed_call(&bytes).unwrap();
+        match decoded.evidence.discharges[0].zktls.as_deref() {
+            Some(crate::zktls_oracle::ZkTlsDischargeTranscript::Session(transcript)) => {
+                assert_eq!(
+                    transcript.receipt.request_body_reveal,
+                    Some((0, crate::zktls_oracle::tests::session::POST_BODY.to_vec()))
+                );
+                let bearer = crate::zktls_oracle::tests::session::BEARER;
+                assert!(!transcript.receipt.request_header_template.windows(bearer.len()).any(|w| w == bearer));
+            }
+            _ => panic!("session transcript changed kind"),
+        }
+        assert_eq!(decoded, call);
+        assert!(decode_signed_call(&bytes[..bytes.len() - 1]).is_err());
     }
 
     #[test]
@@ -2649,6 +2855,141 @@ mod tests {
         drop(idle);
         stop.store(true, AtomicOrdering::Release);
         server.join().unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staged_mutations_verify_concurrently_outside_the_state_lock() {
+        let dir = std::env::temp_dir().join(format!("panzk-spined-staged-concurrent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.drgspn");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(snapshot::path_for(&path));
+        let (payer_pk, payer_sk) = pq_principal(1);
+        let mut genesis = SpinedGenesis::new([0x60; 32], 1);
+        genesis.principals = vec![(1, payer_pk)];
+        genesis.nft_depth = 6;
+        genesis.tct_log2_capacity = 8;
+        Spined::create(&path, &genesis).unwrap();
+        let mut spined = Spined::open_with_snapshot_every(&path, 0).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let gate = Arc::new(ApplyTestGate {
+            entered: entered_tx,
+            open: Mutex::new(false),
+            condvar: Condvar::new(),
+        });
+        spined.install_apply_gate(gate.clone());
+        let mut call = open_call(1);
+        call.tag = pq_sign(&payer_sk, &genesis.chain_id, &call.message());
+        let mut request = vec![OP_SUBMIT_TURN];
+        request.extend_from_slice(&encode_signed_call(&call).unwrap());
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let daemon = spined.clone();
+            let request = request.clone();
+            workers.push(std::thread::spawn(move || daemon.handle(&request)));
+        }
+        // Both workers must reach the proof/application section before either is released. If
+        // the old global-lock verify path remains, the second receive times out.
+        let entered: Result<Vec<_>, _> = (0..2).map(|_| entered_rx.recv_timeout(Duration::from_secs(2))).collect();
+        gate.release();
+        for worker in workers {
+            let response = worker.join().unwrap().unwrap();
+            assert_eq!(response[0], STATUS_OK);
+        }
+        entered.unwrap();
+        assert_eq!(spined.journal_head().1, 3);
+        assert_eq!(state_view(&spined.host()).bushel_log_len, 2);
+        drop(spined);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn injected_apply_panic_is_not_journaled_and_restarts_cleanly() {
+        let dir = std::env::temp_dir().join(format!("panzk-spined-panic-quarantine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.drgspn");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(snapshot::path_for(&path));
+        let (controller_pk, controller_sk) = pq_principal(1);
+        let mut genesis = SpinedGenesis::new([0x61; 32], 1);
+        genesis.principals = vec![(1, controller_pk)];
+        genesis.nft_depth = 6;
+        genesis.tct_log2_capacity = 8;
+        Spined::create(&path, &genesis).unwrap();
+        let spined = Spined::open_with_snapshot_every(&path, 0).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let head = spined.journal_head();
+        let request = vault_credit_request(&controller_sk, &genesis.chain_id, 1, 0, 7);
+
+        spined.panic_next_apply();
+        assert!(spined.handle(&request).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(spined.journal_head(), head);
+        assert!(spined.handle(&request).is_err(), "the poisoned daemon fails closed");
+        drop(spined);
+
+        let reopened = Spined::open_with_snapshot_every(&path, 0).unwrap();
+        assert_eq!(reopened.replayed_frames(), 0);
+        assert_eq!(reopened.journal_head(), head);
+        assert_eq!(reopened.host().bushel_host().pay_vaults().balance(&principal_account(1)), 0);
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_replays_only_tail_and_recovers_a_torn_tail() {
+        let dir = std::env::temp_dir().join(format!("panzk-spined-snapshot-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.drgspn");
+        let snapshot_path = snapshot::path_for(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&snapshot_path);
+        let (controller_pk, controller_sk) = pq_principal(1);
+        let mut genesis = SpinedGenesis::new([0x62; 32], 1);
+        genesis.principals = vec![(1, controller_pk)];
+        genesis.nft_depth = 6;
+        genesis.tct_log2_capacity = 8;
+        Spined::create(&path, &genesis).unwrap();
+        let spined = Spined::open_with_snapshot_every(&path, 2).unwrap();
+        for (seq, amount) in [(0, 5), (1, 7)] {
+            let request = vault_credit_request(&controller_sk, &genesis.chain_id, 1, seq, amount);
+            assert_eq!(spined.handle(&request).unwrap()[0], STATUS_OK);
+        }
+        assert_eq!(&std::fs::read(&snapshot_path).unwrap()[..8], SNAPSHOT_MAGIC);
+        let request = vault_credit_request(&controller_sk, &genesis.chain_id, 1, 2, 11);
+        assert_eq!(spined.handle(&request).unwrap()[0], STATUS_OK);
+        let expected_view = state_view(&spined.host());
+        let expected_head = spined.journal_head();
+        drop(spined);
+
+        // The snapshot is at frame 2, frame 3 is the valid tail, and this partial frame is torn.
+        let mut torn = OpenOptions::new().append(true).open(&path).unwrap();
+        torn.write_all(&[9, 0, 0, 0, OP_VAULT_OP]).unwrap();
+        drop(torn);
+        let reopened = Spined::open_with_snapshot_every(&path, 2).unwrap();
+        assert_eq!(reopened.replayed_frames(), 1);
+        assert_eq!(state_view(&reopened.host()), expected_view);
+        assert_eq!(reopened.journal_head(), expected_head);
+        assert_eq!(reopened.host().bushel_host().pay_vaults().balance(&principal_account(1)), 23);
+        reopened.checkpoint().unwrap();
+        drop(reopened);
+
+        let at_snapshot = Spined::open_with_snapshot_every(&path, 2).unwrap();
+        assert_eq!(at_snapshot.replayed_frames(), 0);
+        assert_eq!(state_view(&at_snapshot.host()), expected_view);
+        drop(at_snapshot);
+
+        // A corrupt companion is never trusted: the authoritative journal replays from genesis.
+        let mut corrupt = std::fs::read(&snapshot_path).unwrap();
+        *corrupt.last_mut().unwrap() ^= 1;
+        std::fs::write(&snapshot_path, &corrupt).unwrap();
+        let full = Spined::open_with_snapshot_every(&path, 2).unwrap();
+        assert_eq!(full.replayed_frames(), 3);
+        assert_eq!(state_view(&full.host()), expected_view);
+        assert_eq!(full.journal_head(), expected_head);
+        drop(full);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

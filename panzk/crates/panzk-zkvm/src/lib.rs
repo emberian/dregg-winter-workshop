@@ -72,12 +72,16 @@ pub mod bundle;
 #[cfg(feature = "cap-fold")]
 pub mod bushel_cap_fold;
 pub mod bushel_host;
+pub mod catena_umem;
 pub mod co_receipt;
+pub mod commons_mind;
 pub mod dark_batch;
 pub mod floor_checker;
 pub mod floor_hol;
 pub mod layerless_spine;
 pub mod mmr;
+pub mod prefix_umem;
+pub mod prefix_umem_circuit;
 pub mod program;
 pub mod residual_membrane;
 pub mod sem_vm;
