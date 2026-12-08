@@ -80,6 +80,11 @@ pub struct BrokerCfg {
     /// install: a policy names its own signer, so the socket alone must not decide who an
     /// owner is. Tabs enrolled under a pinned custody root do not use this list.
     pub channel_owner_pubkeys: Vec<String>,
+    /// Custody root ids (64 hex digits each: the id `channel passkey-pin` prints, a hash of
+    /// the passkey credential key and the post-quantum key) an operator may pin and enroll
+    /// tabs under. Empty refuses every pin: a pin names its own keys, so the socket alone
+    /// must not decide who an owner is.
+    pub channel_passkey_roots: Vec<String>,
     /// Maximum accepted connections per transport.
     pub max_connections: usize,
     /// How long unused reservations remain Live.
@@ -92,6 +97,10 @@ pub struct BrokerCfg {
     /// re-sent. Each is kept until the token that made it expires or its
     /// seat is revoked. At the ceiling, new requests are refused.
     pub max_uncertain_tickets: usize,
+    /// The share of that ceiling one seat may hold: at it, new requests from
+    /// that seat alone are refused. At most `max_uncertain_tickets`; keep it
+    /// below, or one seat that abandons its requests stops every other seat.
+    pub max_uncertain_tickets_per_seat: usize,
     /// Largest buffered upstream reply keygate will hold and journal.
     pub max_response_bytes: usize,
     pub connect_timeout_ms: u64,
@@ -111,24 +120,29 @@ pub struct BrokerCfg {
 impl BrokerCfg {
     /// `channel_owner_pubkeys`, decoded.
     pub fn channel_owners(&self) -> Result<Vec<[u8; 32]>, ConfigError> {
-        self.channel_owner_pubkeys
-            .iter()
-            .map(|text| {
-                let mut key = [0u8; 32];
-                hex::decode_to_slice(text, &mut key).map_err(|_| {
-                    ConfigError::Broker(format!(
-                        "channel_owner_pubkeys entry {text:?} is not 64 hex digits"
-                    ))
-                })?;
-                if key == [0u8; 32] {
-                    return Err(ConfigError::Broker(
-                        "channel_owner_pubkeys lists the all-zero key".to_owned(),
-                    ));
-                }
-                Ok(key)
-            })
-            .collect()
+        decode_ids("channel_owner_pubkeys", &self.channel_owner_pubkeys)
     }
+
+    /// `channel_passkey_roots`, decoded.
+    pub fn channel_passkey_root_ids(&self) -> Result<Vec<[u8; 32]>, ConfigError> {
+        decode_ids("channel_passkey_roots", &self.channel_passkey_roots)
+    }
+}
+
+fn decode_ids(field: &str, entries: &[String]) -> Result<Vec<[u8; 32]>, ConfigError> {
+    entries
+        .iter()
+        .map(|text| {
+            let mut id = [0u8; 32];
+            hex::decode_to_slice(text, &mut id).map_err(|_| {
+                ConfigError::Broker(format!("{field} entry {text:?} is not 64 hex digits"))
+            })?;
+            if id == [0u8; 32] {
+                return Err(ConfigError::Broker(format!("{field} lists the all-zero value")));
+            }
+            Ok(id)
+        })
+        .collect()
 }
 
 impl Default for BrokerCfg {
@@ -144,11 +158,13 @@ impl Default for BrokerCfg {
             http_listen: None,
             operator_uids: Vec::new(),
             channel_owner_pubkeys: Vec::new(),
+            channel_passkey_roots: Vec::new(),
             max_connections: 256,
             live_ttl_s: 120,
             retention_s: 900,
             compact_every: 1024,
             max_uncertain_tickets: crate::journal::DEFAULT_MAX_UNCERTAIN,
+            max_uncertain_tickets_per_seat: crate::journal::DEFAULT_MAX_UNCERTAIN_PER_SEAT,
             max_response_bytes: 16 << 20,
             connect_timeout_ms: 10_000,
             buffered_timeout_ms: 600_000,
@@ -591,6 +607,14 @@ impl Config {
             ));
         }
         broker.channel_owners()?;
+        broker.channel_passkey_root_ids()?;
+        if broker.max_uncertain_tickets_per_seat == 0
+            || broker.max_uncertain_tickets_per_seat > broker.max_uncertain_tickets
+        {
+            return Err(ConfigError::Broker(
+                "max_uncertain_tickets_per_seat must be 1..=max_uncertain_tickets".to_owned(),
+            ));
+        }
         if broker.retention_s == 0
             || broker.live_ttl_s == 0
             || broker.compact_every == 0
@@ -694,7 +718,9 @@ deployment = "separated"
 # Who may mint, set, revoke and forget. The broker's own uid may be listed;
 # a peer with the broker's uid is never served as a caller.
 operator_uids = [{operator_uid}]
-# Callers under other uids need a socket they can reach, for example:
+# Callers under other uids need a socket they can reach. Its directory, and
+# every directory above it, must belong to the broker's uid or root and not
+# be writable by anyone else (sticky excepted). For example:
 # socket = "/run/keygate/keygate.sock"
 # socket_mode = 0o660
 socket = "keygate.sock"

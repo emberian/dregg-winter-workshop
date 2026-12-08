@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -849,8 +849,7 @@ impl SolanaVaultSigner {
     ) -> Result<Self, SolanaVaultError> {
         Self::validate_key_and_policy(&broker_seed, &signed_policy)?;
         let p = path.as_ref().to_path_buf();
-        let bytes = std::fs::read(&p)
-            .map_err(|e| SolanaVaultError::PersistenceFailed(e.to_string()))?;
+        let bytes = read_state_nofollow(&p)?;
         let mut auth_key = Self::state_auth_key(&broker_seed);
         let seal_res = AppendOnlyFileSeal::open(sidecar_seal_path(&p), &auth_key);
         auth_key.zeroize();
@@ -880,8 +879,7 @@ impl SolanaVaultSigner {
         seal: Arc<dyn MonotonicSeal>,
     ) -> Result<Self, SolanaVaultError> {
         let p = path.as_ref().to_path_buf();
-        let bytes = std::fs::read(&p)
-            .map_err(|e| SolanaVaultError::PersistenceFailed(e.to_string()))?;
+        let bytes = read_state_nofollow(&p)?;
         let mut signer = Self::from_persisted_state_with_seal(
             broker_seed,
             signed_policy,
@@ -1214,6 +1212,46 @@ impl SolanaVaultSigner {
             signature: sig_bytes,
         })
     }
+}
+
+/// Largest persisted vault state read back.
+const MAX_STATE_BYTES: u64 = 16 << 20;
+
+/// Read a persisted state file the way every other custody file is read: never through a
+/// symlink, never blocking on a FIFO planted at the path, and only a regular file this uid
+/// owns that nobody else can read or write.
+fn read_state_nofollow(path: &Path) -> Result<Vec<u8>, SolanaVaultError> {
+    let refuse = |why: String| {
+        SolanaVaultError::PersistenceFailed(format!("{}: {why}", path.display()))
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| refuse(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| refuse(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(refuse("state file is not a regular file".into()));
+    }
+    let me = crate::harden::effective_uid();
+    if meta.uid() != me {
+        return Err(refuse(format!(
+            "state file belongs to uid {}, expected uid {me}",
+            meta.uid()
+        )));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(refuse(format!("state file has mode {mode:o}; expected 0600")));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| refuse(e.to_string()))?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(refuse(format!("state file exceeds {MAX_STATE_BYTES} bytes")));
+    }
+    Ok(bytes)
 }
 
 fn write_atomic_state(path: &Path, bytes: &[u8]) -> Result<(), SolanaVaultError> {

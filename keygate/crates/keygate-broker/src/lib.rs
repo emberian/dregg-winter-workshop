@@ -69,7 +69,7 @@ impl Listeners {
     /// Bind the Unix socket and, if configured, the loopback HTTP gateway.
     pub async fn bind(broker: &Broker) -> std::io::Result<Self> {
         let cfg = broker.config();
-        let socket_path = broker.state_dir().join(&cfg.socket);
+        let socket_path = trusted_socket_path(&broker.state_dir().join(&cfg.socket))?;
         let unix = unix::bind(&socket_path, cfg.socket_mode)?;
         let http = match cfg.http_listen {
             Some(addr) => match gateway::bind(addr).await {
@@ -100,6 +100,26 @@ impl Listeners {
             None => unix::serve(broker, self.unix).await,
         }
     }
+}
+
+/// The socket path with its directory resolved, after checking that directory the way the
+/// state directory is checked: whoever can write it, or any directory above it, can rename
+/// the bound socket away and listen at the path themselves.
+fn trusted_socket_path(configured: &std::path::Path) -> std::io::Result<PathBuf> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("socket path {} names no file", configured.display()),
+        )
+    };
+    let name = configured.file_name().ok_or_else(invalid)?;
+    let parent = configured
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(invalid)?;
+    let dir = std::fs::canonicalize(parent)?;
+    harden::check_trusted_dirs(&dir, harden::effective_uid())?;
+    Ok(dir.join(name))
 }
 
 pub mod git_target;

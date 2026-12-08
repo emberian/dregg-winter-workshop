@@ -45,6 +45,7 @@ pub mod chan;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dsig_realcrypto::sha256::sha256;
 use panzk_passkey::delegation::{
@@ -355,6 +356,25 @@ pub unsafe extern "C" fn prove_webauthn_assertion(ptr: *const u8, len: usize) ->
     run(|| prove(req).map(|out| (0, out)))
 }
 
+/// Proofs this module instance has started.
+static PROVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const PROVER_SEED_DOMAIN: &[u8] = b"DRGZK/PROVER-SEED/v1";
+
+/// The seed the prover's masks are drawn from: a hash of the whole request (statement, witness
+/// and the host's `rng_seed`) and of how many proofs this instance has started. The host's
+/// `rng_seed` alone used to decide every mask, so a host that repeated it across two assertions
+/// published the difference of the two witnesses. Now equal masks need an equal request.
+fn prover_seed(req: &[u8], counter: u64) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(PROVER_SEED_DOMAIN.len() + 8 + req.len());
+    msg.extend_from_slice(PROVER_SEED_DOMAIN);
+    msg.extend_from_slice(&counter.to_le_bytes());
+    msg.extend_from_slice(req);
+    let seed = sha256(&msg);
+    msg.fill(0);
+    seed
+}
+
 /// The body of [`prove_webauthn_assertion`].
 pub fn prove(req: &[u8]) -> Result<Vec<u8>, String> {
     let mut f = Fields(req);
@@ -369,6 +389,10 @@ pub fn prove(req: &[u8]) -> Result<Vec<u8>, String> {
     let require_uv = policy(f.next()?)?;
     let stored = le32(f.next()?, "stored_sign_count")?;
     f.finish()?;
+    if seed == [0u8; 32] {
+        return Err("rng_seed is all zero: fill it from crypto.getRandomValues".into());
+    }
+    let seed = prover_seed(req, PROVE_COUNTER.fetch_add(1, Ordering::Relaxed));
     let cose = cose_key(xy[..32].try_into().unwrap(), xy[32..].try_into().unwrap());
     let stmt = statement(rp_id, origin, challenge, commitment(&cose, &blind), stored, require_uv, cdj.len())?;
     let assertion = Assertion { auth_data, client_data_json: cdj, cose_key: cose, blind, sig_r, sig_s };
@@ -481,7 +505,7 @@ pub unsafe extern "C" fn chan_new(ptr: *const u8, len: usize) -> i32 {
         let epoch = le64(f.next()?, "epoch")?;
         let seed = f.array::<32>("seed")?;
         f.finish()?;
-        let s = chan::Session::new(epoch, seed);
+        let s = chan::Session::new(epoch, seed)?;
         let pk = s.public().to_vec();
         *SESSION.lock().expect("session") = Some(s);
         Ok((0, pk))
@@ -897,7 +921,9 @@ pub unsafe extern "C" fn snapshot_open(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
-/// `nonce (12)`, `aad`, `plaintext`: answers `nonce || ciphertext || tag`.
+/// `nonce (12)`, `aad`, `plaintext`: answers `nonce || ciphertext || tag` under the generic
+/// vault key. The answered nonce is synthetic (derived from the supplied one, the AAD and the
+/// plaintext). An `aad` beginning with the `DRGSNAP1` snapshot AAD domain is refused.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -911,11 +937,7 @@ pub unsafe extern "C" fn vault_seal(ptr: *const u8, len: usize) -> i32 {
         let aad = f.next()?;
         let pt = f.next()?;
         f.finish()?;
-        session::<()>(|s| {
-            s.vault_seal(nonce, aad, pt)
-                .map(|b| (0, b))
-                .ok_or_else(|| "vault is locked: call session_open".into())
-        })
+        session::<()>(|s| s.vault_seal(nonce, aad, pt).map(|b| (0, b)))
     })
 }
 
@@ -1047,6 +1069,20 @@ pub unsafe extern "C" fn delegation_bundle_verify(ptr: *const u8, len: usize) ->
     })
 }
 
+/// The two statement inputs a delegation's prover chooses and its verifier must pin, as the
+/// broker does: a delegation is a root custody action, so the tap must have verified the user,
+/// and no verifier here holds a signature counter, so the only meaningful stored count is zero.
+/// The summaries carry neither field; an accepted bundle always has these values.
+fn delegation_statement_policy(require_uv: bool, stored_sign_count: u32) -> Result<(), &'static str> {
+    if !require_uv {
+        return Err("bundle does not require user verification");
+    }
+    if stored_sign_count != 0 {
+        return Err("bundle stored_sign_count is not the canonical 0");
+    }
+    Ok(())
+}
+
 /// Rust twin of [`delegation_bundle_verify`]: `Ok(Err(reason))` when verification fails.
 pub fn verify_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, String>, String> {
     let mut f = Fields(req);
@@ -1061,6 +1097,9 @@ pub fn verify_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, String>, S
     }
     if bundle.cdj_len == 0 || bundle.cdj_len > panzk_passkey::glue_gen::MAX_CDJ_LEN {
         return Ok(Err("bundle cdj_len out of supported bounds".into()));
+    }
+    if let Err(reason) = delegation_statement_policy(bundle.require_uv, bundle.stored_sign_count) {
+        return Ok(Err(reason.into()));
     }
     match bundle.verify() {
         Ok(voucher_opt) => {
@@ -1476,6 +1515,9 @@ pub fn verify_pool_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, Strin
     if bundle.cdj_len == 0 || bundle.cdj_len > panzk_passkey::glue_gen::MAX_CDJ_LEN {
         return Ok(Err("pool bundle cdj_len out of supported bounds".into()));
     }
+    if let Err(reason) = delegation_statement_policy(bundle.require_uv, bundle.stored_sign_count) {
+        return Ok(Err(reason.into()));
+    }
     match bundle.verify(expected_depth, &expected_pool_id) {
         Ok(voucher_opt) => {
             let ptag = [bundle.profile.tag()];
@@ -1504,5 +1546,35 @@ pub fn verify_pool_delegation_bundle(req: &[u8]) -> Result<Result<Vec<u8>, Strin
             ])))
         }
         Err(e) => Ok(Err(format!("{e:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One host `rng_seed` reused for two different requests, or for the same request twice in
+    /// one instance, never yields the same prover seed.
+    #[test]
+    fn the_prover_seed_depends_on_the_whole_request_and_the_proof_counter() {
+        let rng_seed = [3u8; 32];
+        let request = |signature: &[u8]| -> Vec<u8> {
+            let mut req = b"statement".to_vec();
+            req.extend_from_slice(signature);
+            req.extend_from_slice(&rng_seed);
+            req
+        };
+        let first = prover_seed(&request(b"assertion one"), 0);
+        assert_eq!(first, prover_seed(&request(b"assertion one"), 0));
+        assert_ne!(first, prover_seed(&request(b"assertion two"), 0));
+        assert_ne!(first, prover_seed(&request(b"assertion one"), 1));
+        assert_ne!(first, rng_seed);
+    }
+
+    #[test]
+    fn a_delegation_statement_must_require_uv_and_a_zero_stored_count() {
+        assert_eq!(delegation_statement_policy(true, 0), Ok(()));
+        assert!(delegation_statement_policy(false, 0).is_err());
+        assert!(delegation_statement_policy(true, 1).is_err());
     }
 }

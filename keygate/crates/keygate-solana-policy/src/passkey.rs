@@ -75,6 +75,13 @@ const MAX_SIGNATURE_DER: usize = 128;
 pub const MAX_ZK_BUNDLE_BYTES: usize = 768 << 10;
 const FLAG_USER_PRESENT: u8 = 0x01;
 const FLAG_USER_VERIFIED: u8 = 0x04;
+const FLAG_BACKUP_ELIGIBLE: u8 = 0x08;
+const FLAG_BACKUP_STATE: u8 = 0x10;
+const FLAG_ATTESTED_CREDENTIAL_DATA: u8 = 0x40;
+const FLAG_EXTENSION_DATA: u8 = 0x80;
+/// `rpIdHash(32) || flags(1) || signCount(4)`: an assertion with neither attested credential
+/// data nor extensions is exactly this long.
+const ASSERTION_AUTH_DATA_LEN: usize = 37;
 
 /// Parameter set of the conjunctive post-quantum root leg (`h = 32`, `d = 16`, at most
 /// 71,654-byte signatures). Fixed: a pin cannot name weaker parameters.
@@ -95,6 +102,13 @@ pub struct RequireConjunctivePqSignature {
 }
 
 impl RequireConjunctivePqSignature {
+    /// The policy for the `Baggy` verifying key `(pk_seed, pk_root)`.
+    pub fn from_key_parts(pk_seed: [u8; 32], pk_root: [u8; 32]) -> Self {
+        RequireConjunctivePqSignature {
+            pq_key: BaggyPublicKey { pk_seed, pk_root },
+        }
+    }
+
     /// [`BaggyKeyBinding::identity`] of `pq_key` under [`ROOT_PQ_PARAMS`].
     pub fn key_identity(&self) -> [u8; 32] {
         BaggyKeyBinding::new(&ROOT_PQ_PARAMS, &self.pq_key).identity()
@@ -402,7 +416,7 @@ pub enum PasskeyError {
     InvalidStatementBase,
     #[error("bundle clientDataJSON length is outside supported ZK bounds")]
     InvalidClientDataLen,
-    #[error("anonymous pool bundle must use canonical stored_sign_count == 0")]
+    #[error("delegation bundle must use canonical stored_sign_count == 0")]
     InvalidStoredSignCount,
     #[error("anonymous pool_id does not match pinned policy")]
     PoolIdMismatch,
@@ -416,8 +430,12 @@ pub enum PasskeyError {
     ZeroPoolIdentifier(&'static str),
     #[error("zero-knowledge passkey delegation proof rejected: {0}")]
     ZkProofRejected(String),
-    #[error("authenticatorData is shorter than 37 bytes")]
+    #[error("authenticatorData is not exactly 37 bytes")]
     MalformedAuthenticatorData,
+    #[error("authenticatorData carries attested credential data or extensions")]
+    UnexpectedAuthenticatorDataContent,
+    #[error("authenticatorData sets the backup-state flag without backup eligibility")]
+    InconsistentBackupFlags,
     #[error("rpIdHash is not the pinned relying party's")]
     RpIdMismatch,
     #[error("the user-present flag is not set")]
@@ -486,8 +504,10 @@ fn verify_passkey_delegation(
     {
         return Err(PasskeyError::PayloadTooLarge);
     }
+    // The same authenticatorData rules the `panzk-passkey` circuit enforces on the
+    // zero-knowledge path: 37 bytes, UP, UV, AT = 0, ED = 0, BS => BE.
     let auth = &a.authenticator_data;
-    if auth.len() < 37 {
+    if auth.len() != ASSERTION_AUTH_DATA_LEN {
         return Err(PasskeyError::MalformedAuthenticatorData);
     }
     if auth[..32] != pin.rp_id_hash {
@@ -498,6 +518,12 @@ fn verify_passkey_delegation(
     }
     if auth[32] & FLAG_USER_VERIFIED == 0 {
         return Err(PasskeyError::UserVerificationMissing);
+    }
+    if auth[32] & (FLAG_ATTESTED_CREDENTIAL_DATA | FLAG_EXTENSION_DATA) != 0 {
+        return Err(PasskeyError::UnexpectedAuthenticatorDataContent);
+    }
+    if auth[32] & FLAG_BACKUP_STATE != 0 && auth[32] & FLAG_BACKUP_ELIGIBLE == 0 {
+        return Err(PasskeyError::InconsistentBackupFlags);
     }
     let cd: ClientData<'_> =
         serde_json::from_slice(&a.client_data_json).map_err(|_| PasskeyError::MalformedClientData)?;
@@ -556,6 +582,11 @@ fn verify_passkey_zk_bundle(
     }
     if bundle.cdj_len == 0 || bundle.cdj_len > MAX_ZK_CDJ_LEN {
         return Err(PasskeyError::InvalidClientDataLen);
+    }
+    // The broker keeps no signature counter, so the only statement it accepts is the canonical
+    // one; any other value would be a prover-chosen public input.
+    if bundle.stored_sign_count != 0 {
+        return Err(PasskeyError::InvalidStoredSignCount);
     }
     if bundle.key_commitment != expected_commitment {
         return Err(PasskeyError::KeyCommitmentMismatch);
@@ -992,11 +1023,20 @@ pub mod testing {
                 .to_vec();
             auth.push(flags);
             auth.extend_from_slice(&1u32.to_be_bytes());
-            let mut signed = auth.clone();
+            self.assert_auth(&auth, client_data_json)
+        }
+
+        /// Sign arbitrary `authenticator_data` bytes with the credential key.
+        pub fn assert_auth(
+            &self,
+            authenticator_data: &[u8],
+            client_data_json: Vec<u8>,
+        ) -> PasskeyAssertion {
+            let mut signed = authenticator_data.to_vec();
             signed.extend_from_slice(digest::digest(&digest::SHA256, &client_data_json).as_ref());
             let sig = self.key.sign(&SystemRandom::new(), &signed).unwrap();
             PasskeyAssertion {
-                authenticator_data: auth,
+                authenticator_data: authenticator_data.to_vec(),
                 client_data_json,
                 signature: sig.as_ref().to_vec(),
             }
@@ -1328,6 +1368,43 @@ mod tests {
             verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &short),
             Err(PasskeyError::MalformedAuthenticatorData)
         );
+        // Correctly signed by the pinned key, and still refused: trailing bytes, attested
+        // credential data, extensions, and a backup state without eligibility.
+        let long = pk.assert_auth(
+            &[ok.authenticator_data.as_slice(), &[0u8]].concat(),
+            cd("webauthn.get", ORIGIN),
+        );
+        assert_eq!(
+            verify_passkey_delegation(&pin, &chan, 3, &SCOPE, &long),
+            Err(PasskeyError::MalformedAuthenticatorData)
+        );
+        for (flags, want) in [
+            (up_uv | 0x40, PasskeyError::UnexpectedAuthenticatorDataContent),
+            (up_uv | 0x80, PasskeyError::UnexpectedAuthenticatorDataContent),
+            (up_uv | 0x10, PasskeyError::InconsistentBackupFlags),
+        ] {
+            assert_eq!(
+                verify_passkey_delegation(
+                    &pin,
+                    &chan,
+                    3,
+                    &SCOPE,
+                    &pk.assert_raw(RP_ID, flags, cd("webauthn.get", ORIGIN)),
+                ),
+                Err(want)
+            );
+        }
+        // Backup-eligible, with or without backup state, is an ordinary synced passkey.
+        for flags in [up_uv | 0x08, up_uv | 0x18] {
+            verify_passkey_delegation(
+                &pin,
+                &chan,
+                3,
+                &SCOPE,
+                &pk.assert_raw(RP_ID, flags, cd("webauthn.get", ORIGIN)),
+            )
+            .unwrap();
+        }
         let big_sig = PasskeyAssertion {
             signature: vec![0x30; MAX_SIGNATURE_DER + 1],
             ..ok.clone()
@@ -1420,6 +1497,14 @@ mod tests {
                 &blind_a,
             ),
             Err(PasskeyError::ScopeMismatch("expiry_epoch"))
+        );
+
+        // A non-canonical stored counter is refused before the proof is looked at.
+        let mut bad_ctr = bundle_a.clone();
+        bad_ctr.stored_sign_count = 7;
+        assert_eq!(
+            verify_passkey_zk_bundle(&pin, &pk_chan, 3, &SCOPE, &bad_ctr.to_bytes(), &blind_a),
+            Err(PasskeyError::InvalidStoredSignCount)
         );
 
         // Different passkey's ZK bundle cannot verify under `pin`!

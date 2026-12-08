@@ -1183,6 +1183,33 @@ fn f9_rejects_snapshot_rollback_on_persisted_file_and_in_memory_seal() {
     // 4. Shut down broker, overwrite `state_file` with the saved nonce-1 snapshot (rollback attack),
     //    and attempt reload -> MUST fail with SnapshotRollbackDetected!
     drop(broker);
+
+    // The state file is read like every other custody file: not through a symlink, and not
+    // when anyone but its owner can read or write it.
+    let reopen = |path: &std::path::Path| {
+        SolanaVaultSigner::open_persisted_file(
+            SecretBytes::new(vec![0x42u8; 32]),
+            signed_policy.clone(),
+            path,
+            slot_src.clone(),
+            Arc::new(StaticOraclePriceSource::new(prices)),
+            balance_oracle.clone(),
+        )
+        .map(drop)
+    };
+    let link = dir.path().join("vault_rollback_state.link");
+    std::os::unix::fs::symlink(&state_file, &link).unwrap();
+    assert!(matches!(reopen(&link), Err(SolanaVaultError::PersistenceFailed(_))));
+    assert!(!link.with_extension("link.seal").exists());
+    for loose in [0o640, 0o604, 0o620] {
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(loose)).unwrap();
+        assert!(
+            matches!(reopen(&state_file), Err(SolanaVaultError::PersistenceFailed(_))),
+            "{loose:o}"
+        );
+    }
+    std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
     std::fs::write(&state_file, &snapshot_nonce1).unwrap();
     assert!(matches!(
         SolanaVaultSigner::open_persisted_file(

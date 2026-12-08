@@ -1842,7 +1842,7 @@ async fn tooth_uncertain_requests_are_never_resent_however_late_the_retry() {
     let cfg = config(&up.origin)
         .replace(
             "retention_s = 600",
-            "retention_s = 1\nmax_uncertain_tickets = 2",
+            "retention_s = 1\nmax_uncertain_tickets = 2\nmax_uncertain_tickets_per_seat = 2",
         )
         .replace("[broker]", "[broker]\nhttp_listen = \"127.0.0.1:0\"");
     let rig = Rig::new(&cfg);

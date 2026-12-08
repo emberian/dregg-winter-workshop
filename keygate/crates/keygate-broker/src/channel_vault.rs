@@ -103,7 +103,10 @@ pub enum ChannelVaultError {
     BrokerPubkeyMismatch,
     #[error("policy pay_root does not match the broker's derived DRGTAB01 PayWord root")]
     PayRootMismatch,
-    #[error("policy owner key is not one of the broker's configured channel owners")]
+    #[error(
+        "owner is not configured: a policy's owner key must be listed in [broker] \
+         channel_owner_pubkeys, a custody root's id in [broker] channel_passkey_roots"
+    )]
     OwnerNotPinned,
     #[error("the broker already holds {MAX_CHANNELS} channels")]
     TooManyChannels,
@@ -666,7 +669,9 @@ fn decode_passkey_record(bytes: &[u8]) -> Result<PasskeyRecord, String> {
 
 fn validate_pin(pin: &PasskeyOwnerPin) -> Result<(), ChannelVaultError> {
     let bad = ChannelVaultError::InvalidPasskeyPin;
-    if pin.credential_pubkey[0] != 0x04 {
+    if pin.credential_pubkey[0] != 0x04
+        || p256::ecdsa::VerifyingKey::from_sec1_bytes(&pin.credential_pubkey).is_err()
+    {
         return Err(bad("credential_pubkey is not an uncompressed P-256 point"));
     }
     if pin.origin.is_empty() || pin.origin.len() > 256 {
@@ -870,6 +875,8 @@ pub(crate) struct ChannelVault {
     admin: Mutex<()>,
     /// Owner keys whose signed policies the operator surface installs (broker configuration).
     owner_pins: Vec<[u8; 32]>,
+    /// Custody root ids the operator surface may pin and enroll under (broker configuration).
+    passkey_root_pins: Vec<[u8; 32]>,
 }
 
 impl ChannelVault {
@@ -883,6 +890,7 @@ impl ChannelVault {
         belt_floors: &BTreeMap<[u8; 32], LedgerCheckpoint>,
         external_nullifier_floor: Option<NullifierLogFloor>,
         owner_pins: Vec<[u8; 32]>,
+        passkey_root_pins: Vec<[u8; 32]>,
     ) -> io::Result<Self> {
         let vault = ChannelVault {
             dir: state_dir.join(CHANNELS_DIR),
@@ -895,6 +903,7 @@ impl ChannelVault {
             channels: Mutex::default(),
             admin: Mutex::default(),
             owner_pins,
+            passkey_root_pins,
         };
         create_dir_all_0700_synced(&vault.dir)?;
         let mut channels = BTreeMap::new();
@@ -1393,10 +1402,23 @@ impl ChannelVault {
         key
     }
 
+    fn require_configured_root(&self, root_id: &[u8; 32]) -> Result<(), ChannelVaultError> {
+        if self
+            .passkey_root_pins
+            .iter()
+            .any(|pin| ct_eq_slice(pin, root_id))
+        {
+            Ok(())
+        } else {
+            Err(ChannelVaultError::OwnerNotPinned)
+        }
+    }
+
     /// Pin an owner custody root: the passkey credential, the post-quantum key every root
     /// action must also be signed with, and the ceilings channels enrolled under it stay inside.
     /// The root id commits to both keys, and pins are immutable: pinning the same root with
-    /// different terms is refused.
+    /// different terms is refused. Operator surface: the root id must be one of the configured
+    /// `channel_passkey_roots`, so a caller of the socket cannot make itself an owner.
     pub(crate) fn pin_passkey(
         &self,
         pin: PasskeyOwnerPin,
@@ -1405,6 +1427,7 @@ impl ChannelVault {
     ) -> Result<[u8; 32], ChannelVaultError> {
         validate_pin(&pin)?;
         let id = pin.id();
+        self.require_configured_root(&id)?;
         let _admin = self.admin.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = self.pin_map().get(&id) {
             return if existing.pin == pin {
@@ -1453,6 +1476,9 @@ impl ChannelVault {
         audit: &AuditLog,
         uid: Option<u32>,
     ) -> Result<(), ChannelVaultError> {
+        // A root dropped from the configuration enrolls nothing further, and neither does one
+        // a state directory carries from before the list existed.
+        self.require_configured_root(&e.passkey_id)?;
         let pin = self
             .pin_map()
             .get(&e.passkey_id)
@@ -2370,7 +2396,7 @@ mod tests {
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         let master = MasterKey::from_bytes([0x42; 32]);
         let uid = crate::harden::effective_uid();
-        let vault = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new()).unwrap();
+        let vault = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new(), Vec::new()).unwrap();
 
         // Append 1,200 hash-chained 120-byte records (`8 + 1200 * 120 = 144,008 B > 64 KiB`) across 2 pools!
         let pool_a = [0xAA; 32];
@@ -2399,7 +2425,7 @@ mod tests {
 
         // 1. Reopen loads all 1,200 chained records and verifies external floor.
         let reopened =
-            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200), Vec::new()).unwrap();
+            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200), Vec::new(), Vec::new()).unwrap();
         assert_eq!(reopened.nullifier_state().spent.len(), 1_200);
         let mut sample = [0u8; 32];
         sample[..4].copy_from_slice(&1_199u32.to_le_bytes());
@@ -2414,14 +2440,14 @@ mod tests {
         torn.extend_from_slice(&[0xEE; 37]);
         std::fs::write(&nf_path, &torn).unwrap();
         let recovered =
-            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200), Vec::new()).unwrap();
+            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200), Vec::new(), Vec::new()).unwrap();
         assert_eq!(recovered.nullifier_log_floor(), floor_1200);
         assert_eq!(std::fs::metadata(&nf_path).unwrap().len(), good_bytes.len() as u64);
         drop(recovered);
 
         // 3. Whole-record tail truncation (removing 1 complete 120 B record) MUST fail closed (A-P1-1 / B-P1-3)!
         std::fs::write(&nf_path, &good_bytes[..good_bytes.len() - POOL_NULLIFIER_RECORD_LEN]).unwrap();
-        let err_trunc = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new())
+        let err_trunc = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new(), Vec::new())
             .err()
             .expect("whole-record truncation below anchor must fail closed");
         assert!(err_trunc.to_string().contains("truncated or rolled back"), "{err_trunc}");
@@ -2429,7 +2455,7 @@ mod tests {
 
         // 4. Deleting `anon_pool_nullifiers.bin` while anchor exists MUST fail closed!
         std::fs::remove_file(&nf_path).unwrap();
-        let err_del = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new())
+        let err_del = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new(), Vec::new())
             .err()
             .expect("deleting nullifier log below anchor must fail closed");
         assert!(err_del.to_string().contains("nullifier log missing"), "{err_del}");
@@ -2438,7 +2464,7 @@ mod tests {
         let good_anchor = std::fs::read(&anchor_path).unwrap();
         std::fs::remove_file(&anchor_path).unwrap();
         let err_del_both =
-            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200), Vec::new())
+            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200), Vec::new(), Vec::new())
                 .err()
                 .expect("deleting log + anchor below external floor must fail closed");
         assert!(err_del_both.to_string().contains("external floor"), "{err_del_both}");
@@ -2449,7 +2475,7 @@ mod tests {
         let last = corrupted.len() - 1;
         corrupted[last] ^= 1;
         write_atomic(&nf_path, &corrupted).unwrap();
-        let err = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new())
+        let err = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new(), Vec::new())
             .err()
             .expect("corrupted nullifier MAC must fail closed");
         assert!(err.to_string().contains("corrupted MAC tag"), "{err}");

@@ -227,6 +227,11 @@ pub struct Ticket {
 /// Default ceiling on `Uncertain` tickets held at once.
 pub const DEFAULT_MAX_UNCERTAIN: usize = 10_000;
 
+/// Default ceiling on `Uncertain` tickets one seat may hold at once. Below
+/// [`DEFAULT_MAX_UNCERTAIN`], so one seat's abandoned requests cannot fill the
+/// ledger every other seat shares.
+pub const DEFAULT_MAX_UNCERTAIN_PER_SEAT: usize = 1_000;
+
 /// A ledger key to charge, with the ceiling it must stay under (if any).
 #[derive(Clone, Debug)]
 pub struct Charge {
@@ -271,6 +276,16 @@ pub enum JournalError {
          revoked; until then no new request is accepted"
     )]
     UncertainFull { held: usize, cap: usize },
+    #[error(
+        "seat {seat:?} has {held} requests of unknown outcome being remembered so they are \
+         never re-sent (limit {cap} per seat). They clear when the tokens that made them \
+         expire or the seat is revoked; until then no new request from this seat is accepted"
+    )]
+    SeatUncertainFull {
+        seat: SeatId,
+        held: usize,
+        cap: usize,
+    },
 }
 
 /// Fault injection for the journal's storage calls. Production brokers
@@ -356,6 +371,34 @@ struct State {
     seat_floors: HashMap<SeatId, u64>,
     /// How many tickets are `Uncertain`.
     uncertain: usize,
+    /// The same count per seat; a seat holding none has no entry.
+    uncertain_by_seat: HashMap<SeatId, usize>,
+}
+
+/// Move one ticket of `seat` into or out of the `Uncertain` count.
+fn count_uncertain(
+    total: &mut usize,
+    by_seat: &mut HashMap<SeatId, usize>,
+    seat: &str,
+    was: bool,
+    is: bool,
+) {
+    match (was, is) {
+        (false, true) => {
+            *total += 1;
+            *by_seat.entry(seat.to_owned()).or_default() += 1;
+        }
+        (true, false) => {
+            *total -= 1;
+            if let Some(held) = by_seat.get_mut(seat) {
+                *held -= 1;
+                if *held == 0 {
+                    by_seat.remove(seat);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 impl State {
@@ -379,8 +422,13 @@ impl State {
                     if state == TicketState::Live {
                         self.live_expiries.insert((expires_unix_s, id));
                     }
-                    self.uncertain -= usize::from(ticket.state == TicketState::Uncertain);
-                    self.uncertain += usize::from(state == TicketState::Uncertain);
+                    count_uncertain(
+                        &mut self.uncertain,
+                        &mut self.uncertain_by_seat,
+                        &ticket.seat,
+                        ticket.state == TicketState::Uncertain,
+                        state == TicketState::Uncertain,
+                    );
                     ticket.revision += 1;
                     ticket.state = state;
                     ticket.expires_unix_s = expires_unix_s;
@@ -403,7 +451,13 @@ impl State {
             Rec::Expire { id } => {
                 if let Some(ticket) = self.tickets.remove(&id) {
                     self.live_expiries.remove(&(ticket.expires_unix_s, id));
-                    self.uncertain -= usize::from(ticket.state == TicketState::Uncertain);
+                    count_uncertain(
+                        &mut self.uncertain,
+                        &mut self.uncertain_by_seat,
+                        &ticket.seat,
+                        ticket.state == TicketState::Uncertain,
+                        false,
+                    );
                     let slot = (ticket.seat, ticket.digest);
                     if self.index.get(&slot) == Some(&id) {
                         self.index.remove(&slot);
@@ -449,8 +503,18 @@ impl State {
         }
     }
 
+    fn uncertain_for(&self, seat: &str) -> usize {
+        self.uncertain_by_seat.get(seat).copied().unwrap_or(0)
+    }
+
     fn insert(&mut self, ticket: Ticket) {
-        self.uncertain += usize::from(ticket.state == TicketState::Uncertain);
+        count_uncertain(
+            &mut self.uncertain,
+            &mut self.uncertain_by_seat,
+            &ticket.seat,
+            false,
+            ticket.state == TicketState::Uncertain,
+        );
         if ticket.state == TicketState::Live {
             self.live_expiries
                 .insert((ticket.expires_unix_s, ticket.id));
@@ -486,6 +550,7 @@ struct Inner {
     appended: u64,
     compact_every: u64,
     max_uncertain: usize,
+    max_uncertain_per_seat: usize,
 }
 
 pub struct Journal {
@@ -601,6 +666,7 @@ impl Journal {
             appended,
             compact_every: compact_every.max(1),
             max_uncertain: DEFAULT_MAX_UNCERTAIN,
+            max_uncertain_per_seat: DEFAULT_MAX_UNCERTAIN_PER_SEAT,
         };
 
         let stranded: Vec<TicketId> = inner
@@ -660,20 +726,23 @@ impl Journal {
         }
         // A new ticket is a possible new send, and a send can end
         // Uncertain. With the no-resend ledger full, first drop the records
-        // nobody can retry any more; if it is still full, refuse.
-        if inner.state.uncertain >= inner.max_uncertain {
-            let stale: Vec<TicketId> = inner
-                .state
-                .tickets
-                .values()
-                .filter(|t| {
-                    t.state == TicketState::Uncertain && inner.state.forgettable(t, new.now_unix_s)
-                })
-                .map(|t| t.id)
-                .collect();
-            for id in stale {
-                inner.commit(Rec::Expire { id })?;
+        // nobody can retry any more; if it is still full, refuse. The seat's
+        // own share is judged first: a seat that abandons its requests
+        // fills that share, and the ledger the other seats use stays open.
+        let seat = slot.0.as_str();
+        if inner.state.uncertain_for(seat) >= inner.max_uncertain_per_seat {
+            inner.drop_stale_uncertain(new.now_unix_s, Some(seat))?;
+            let held = inner.state.uncertain_for(seat);
+            if held >= inner.max_uncertain_per_seat {
+                return Err(JournalError::SeatUncertainFull {
+                    seat: seat.to_owned(),
+                    held,
+                    cap: inner.max_uncertain_per_seat,
+                });
             }
+        }
+        if inner.state.uncertain >= inner.max_uncertain {
+            inner.drop_stale_uncertain(new.now_unix_s, None)?;
             if inner.state.uncertain >= inner.max_uncertain {
                 return Err(JournalError::UncertainFull {
                     held: inner.state.uncertain,
@@ -811,6 +880,11 @@ impl Journal {
         self.lock().max_uncertain = cap.max(1);
     }
 
+    /// Set the ceiling on `Uncertain` tickets one seat may hold (at least 1).
+    pub fn set_max_uncertain_per_seat(&self, cap: usize) {
+        self.lock().max_uncertain_per_seat = cap.max(1);
+    }
+
     /// Durably record that every token of `seat` minted under an epoch
     /// below `epoch` is revoked. `Uncertain` tickets those tokens opened
     /// become forgettable once past their retention deadline.
@@ -893,6 +967,26 @@ impl Inner {
             return Err(injected("ftruncate"));
         }
         self.file.set_len(self.good_len)
+    }
+
+    /// Forget the `Uncertain` tickets (of `seat`, or of every seat) that
+    /// nobody can retry any more.
+    fn drop_stale_uncertain(&mut self, now_unix_s: u64, seat: Option<&str>) -> io::Result<()> {
+        let stale: Vec<TicketId> = self
+            .state
+            .tickets
+            .values()
+            .filter(|t| {
+                t.state == TicketState::Uncertain
+                    && seat.is_none_or(|seat| t.seat == seat)
+                    && self.state.forgettable(t, now_unix_s)
+            })
+            .map(|t| t.id)
+            .collect();
+        for id in stale {
+            self.commit(Rec::Expire { id })?;
+        }
+        Ok(())
     }
 
     /// Durably append, then apply. Nothing changes in memory if the write
@@ -1636,7 +1730,17 @@ mod tests {
 
     /// Open a ticket and leave it `Uncertain`, retained until `NOW + 60`.
     fn uncertain(j: &Journal, digest: u8, owner_expires: Option<u64>, root_epoch: u64) -> TicketId {
-        let mut n = new("seat", digest, 0, vec![]);
+        uncertain_as(j, "seat", digest, owner_expires, root_epoch)
+    }
+
+    fn uncertain_as(
+        j: &Journal,
+        seat: &str,
+        digest: u8,
+        owner_expires: Option<u64>,
+        root_epoch: u64,
+    ) -> TicketId {
+        let mut n = new(seat, digest, 0, vec![]);
         n.owner_expires_unix_s = owner_expires;
         n.root_epoch = root_epoch;
         let id = j.authorize(n).unwrap().0.id;
@@ -1755,6 +1859,58 @@ mod tests {
         assert!(!existing);
         assert!(j.get(second).is_none() && j.get(first).is_some());
         assert_eq!(j.get(fresh.id).unwrap().state, TicketState::Live);
+        assert_eq!(j.stats().uncertain, 1);
+    }
+
+    /// One seat that abandons request after request fills its own share of
+    /// the no-resend ledger and nothing more: it is refused at the per-seat
+    /// ceiling, every other seat still opens tickets, and the count survives
+    /// a replay of the journal.
+    #[test]
+    fn tooth_one_seat_cannot_fill_the_no_resend_ledger_for_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(dir.path());
+        j.set_max_uncertain(8);
+        j.set_max_uncertain_per_seat(3);
+        for digest in 1..=3 {
+            uncertain_as(&j, "noisy", digest, None, 0);
+        }
+        for attempt in 4..=40 {
+            let err = j.authorize(new("noisy", attempt, 0, vec![])).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    JournalError::SeatUncertainFull { seat, held: 3, cap: 3 } if seat == "noisy"
+                ),
+                "{err}"
+            );
+        }
+        assert_eq!(j.stats().uncertain, 3);
+        // The seat's exact retries are still answered, and other seats are untouched.
+        assert!(j.authorize(new("noisy", 1, 0, vec![])).unwrap().1);
+        let other = j.authorize(new("quiet", 1, 0, vec![])).unwrap();
+        assert!(!other.1);
+        assert_eq!(other.0.state, TicketState::Live);
+        uncertain_as(&j, "quiet", 2, None, 0);
+        assert_eq!(j.stats().uncertain, 4);
+
+        // Replay rebuilds the per-seat count from the tickets.
+        drop(j);
+        let j = journal(dir.path());
+        j.set_max_uncertain(8);
+        j.set_max_uncertain_per_seat(3);
+        assert!(matches!(
+            j.authorize(new("noisy", 50, 0, vec![])),
+            Err(JournalError::SeatUncertainFull { held: 3, cap: 3, .. })
+        ));
+        assert!(!j.authorize(new("quiet", 3, 0, vec![])).unwrap().1);
+
+        // Revoking the seat is what frees its share.
+        j.revoke_seat("noisy", 1).unwrap();
+        let mut late = new("noisy", 51, 0, vec![]);
+        late.now_unix_s = NOW + 61;
+        late.root_epoch = 1;
+        assert!(!j.authorize(late).unwrap().1);
         assert_eq!(j.stats().uncertain, 1);
     }
 }

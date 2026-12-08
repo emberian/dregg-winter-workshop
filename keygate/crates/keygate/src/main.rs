@@ -9,7 +9,8 @@ use keygate_broker::client::{Client, ExpectedBroker};
 use keygate_broker::engine::CONFIG_FILE;
 use keygate_broker::harden;
 use keygate_broker::solana_policy::{
-    settle_dom, ChannelPolicy, SignedChannelPolicy, TabTickRelease,
+    custody_root_id, settle_dom, ChannelPolicy, RequireConjunctivePqSignature,
+    SignedChannelPolicy, TabTickRelease,
 };
 use keygate_broker::{Broker, BrokerOptions, Listeners};
 use keygate_core::config::{self, Config, Deployment};
@@ -177,9 +178,21 @@ enum ChannelCommand {
         #[arg(long)]
         policy_file: PathBuf,
     },
+    /// Offline: print the custody root id of a passkey credential and its post-quantum `Baggy`
+    /// key, the value to list in `[broker] channel_passkey_roots` before pinning.
+    PasskeyRootId {
+        /// Uncompressed SEC1 point, `04 || x || y`, as 130 hex digits.
+        #[arg(long, value_name = "HEX130")]
+        credential_pubkey: String,
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        pq_pk_seed: [u8; 32],
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        pq_pk_root: [u8; 32],
+    },
     /// Operator: pin an owner custody root (WebAuthn P-256 passkey credential plus the
     /// post-quantum `Baggy` key every root action must also be signed with) and the ceilings
-    /// channels enrolled under it stay inside. Prints the root id.
+    /// channels enrolled under it stay inside. The root id must already be listed in
+    /// `[broker] channel_passkey_roots`. Prints the root id.
     PasskeyPin {
         /// Uncompressed SEC1 point, `04 || x || y`, as 130 hex digits.
         #[arg(long, value_name = "HEX130")]
@@ -390,6 +403,18 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
         ChannelCommand::SetPolicy { policy_file } => Request::ChannelSetPolicy {
             signed_policy: hex::decode(read_source(&policy_file)?.trim_ascii())?,
         },
+        ChannelCommand::PasskeyRootId {
+            credential_pubkey,
+            pq_pk_seed,
+            pq_pk_root,
+        } => {
+            let credential_pubkey: [u8; 65] = hex::decode(credential_pubkey.trim())?
+                .try_into()
+                .map_err(|_| "credential_pubkey must be 65 bytes")?;
+            let custody = RequireConjunctivePqSignature::from_key_parts(pq_pk_seed, pq_pk_root);
+            println!("{}", hex::encode(custody_root_id(&credential_pubkey, &custody)));
+            return Ok(());
+        }
         ChannelCommand::PasskeyPin {
             credential_pubkey,
             rp_id_hash,

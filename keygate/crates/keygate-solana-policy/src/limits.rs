@@ -72,6 +72,15 @@ pub enum LimitError {
     InvalidAssetCount(u8),
     #[error("too many position limits {0} (max {MAX_POSITION_LIMITS})")]
     TooManyLimits(usize),
+    #[error(
+        "position limit {row} has a non-zero coefficient for asset {asset}, \
+         which is outside the {num_assets} tracked assets"
+    )]
+    CoefficientOutsideTrackedAssets {
+        row: usize,
+        asset: usize,
+        num_assets: u8,
+    },
     #[error("position limit {row} breached: lhs = {lhs} > max_value = {max_value}")]
     LimitBreached {
         row: usize,
@@ -97,6 +106,18 @@ impl PositionLimits {
         }
         if self.limits.len() > MAX_POSITION_LIMITS {
             return Err(LimitError::TooManyLimits(self.limits.len()));
+        }
+        // Evaluation reads only the first `num_assets` coefficients, so a term past them
+        // would be a limit the signer wrote and the engine never enforced.
+        for (row, limit) in self.limits.iter().enumerate() {
+            let untracked = &limit.coeffs[self.num_assets as usize..];
+            if let Some(offset) = untracked.iter().position(|c| *c != 0) {
+                return Err(LimitError::CoefficientOutsideTrackedAssets {
+                    row,
+                    asset: self.num_assets as usize + offset,
+                    num_assets: self.num_assets,
+                });
+            }
         }
         Ok(())
     }
@@ -256,4 +277,46 @@ pub fn compute_nav_usd(
 pub fn min_allowed_nav(high_water_mark_usd: u64, max_drawdown_bps: u16) -> Option<u64> {
     let floor = ceil_bps_floor(high_water_mark_usd as u128, max_drawdown_bps)?;
     u64::try_from(floor).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `3*x_sol - x_usdc - x_btc <= 0` signed with `num_assets = 2` would be enforced as
+    /// `3*x_sol - x_usdc <= 0`; the shape check refuses it instead of dropping the BTC term.
+    #[test]
+    fn a_coefficient_past_num_assets_is_refused_not_ignored() {
+        let concentration = PositionLimit::new([3, -1, -1, 0, 0, 0, 0, 0], 0);
+        let two = PositionLimits {
+            num_assets: 2,
+            limits: vec![PositionLimit::new([1, 0, 0, 0, 0, 0, 0, 0], 10), concentration],
+        };
+        assert_eq!(
+            two.validate_shape(),
+            Err(LimitError::CoefficientOutsideTrackedAssets {
+                row: 1,
+                asset: 2,
+                num_assets: 2,
+            })
+        );
+        let last = PositionLimits {
+            num_assets: (MAX_ASSETS - 1) as u8,
+            limits: vec![PositionLimit::new([0, 0, 0, 0, 0, 0, 0, i64::MIN], 0)],
+        };
+        assert!(matches!(
+            last.validate_shape(),
+            Err(LimitError::CoefficientOutsideTrackedAssets { row: 0, asset: 7, .. })
+        ));
+        let three = PositionLimits {
+            num_assets: 3,
+            limits: vec![concentration],
+        };
+        assert_eq!(three.validate_shape(), Ok(()));
+        let full = PositionLimits {
+            num_assets: MAX_ASSETS as u8,
+            limits: vec![PositionLimit::new([1; MAX_ASSETS], 0)],
+        };
+        assert_eq!(full.validate_shape(), Ok(()));
+    }
 }
