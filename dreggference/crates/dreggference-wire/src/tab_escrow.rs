@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `DRGTAB01` on-chain post-quantum `Tab` escrow: the settlement side of the
-//! [`crate::tab_voucher`] `PayWord` stream.
+//! [`crate::tab_voucher`] `PayWord` stream, and the only payment account of the protocol.
 //!
-//! A payer funds one escrow PDA `[SEED_PQ_TAB, payer, nonce]` with `max_ticks * unit_price`
-//! lamports and commits `(allowance_id, pay_root, max_ticks, unit_price, expiry_slot,
-//! claim_grace_slots, payer_pq_root, worker, worker_ed448_id)`. The escrow address is the `tab_id`
-//! and the `PayWord` domain is
+//! A payer funds one escrow PDA `[SEED_PQ_TAB, payer, nonce]` with `max_ticks * unit_price` atomic
+//! units of `payment_mint` (SOL lamports held by the escrow account itself, or Token-2022 `$DREGG`
+//! / any SPL mint held by the escrow-owned token vault `[SEED_PQ_TAB_VAULT, tab]`) and commits
+//! `(allowance_id, pay_root, max_ticks, unit_price, expiry_slot, claim_grace_slots, payer_pq_root,
+//! worker, worker_ed448_id, model_id)`. The `PayWord` `tab_id` is the escrow's `payword_id`: its
+//! own address, except for an escrow funded from an anonymous pool (below). The `PayWord` domain
+//! is
 //!
 //! ```text
-//! chain_id = SHA256("DRGTAB/CHAIN/v1" || tab_id || allowance_id || payer_pq_root || worker || worker_ed448_id)
+//! chain_id = SHA256("DRGTAB/CHAIN/v1" || payword_id || allowance_id || payer_pq_root || worker || worker_ed448_id)
 //! ```
 //!
 //! so a chain generated for one escrow, worker, or payer authority cannot be replayed against
@@ -16,12 +19,23 @@
 //!
 //! Lifecycle (no Ed25519 voucher signatures anywhere):
 //! - `OPEN_PQ_TAB` — payer signs and funds; the worker must hold an active `OperatorBond` and a
-//!   proof-of-possession-verified `OperatorNodeIdentity` whose `operator_id` is `worker_ed448_id`.
-//! - `CLAIM_PQ_TAB_TICKS` — permissionless: anyone holding a tick preimage may submit it, and the
-//!   payout always goes to the committed `worker`. The program checks
-//!   `H^{delta}(preimage) == last_preimage` with `delta = tick - settled_tick <= MAX_CLAIM_STEP_TICKS`
-//!   (one `sol_keccak256` per step), so each checkpoint costs `O(delta)` and never re-walks from
-//!   `pay_root`. Claims are accepted until the escrow is finalized, including while expiring.
+//!   proof-of-possession-verified `OperatorNodeIdentity` whose `operator_id` is `worker_ed448_id`,
+//!   and `model_id` must name a registered, court-admissible model.
+//! - `OPEN_ANON_POOL_TAB` — the same escrow funded from a `DRGPOOL2` anonymous pool vault. Nobody
+//!   signs for the payer there, so the escrow `nonce` is [`pool_tab_nonce`] of the terms
+//!   ([`PoolTabTerms::expand`]): the pool's zero-knowledge open claim binds the escrow address,
+//!   the address binds the nonce, and the nonce binds every term and the worker, so a relayer
+//!   cannot substitute its own `pay_root` or route the escrow to another worker. Because that
+//!   address commits to `pay_root`, the chain cannot be bound to the address: its `payword_id`
+//!   is [`pool_payword_id`] of the pool and the spend nullifier, which the payer knows before
+//!   the address exists and which no second escrow can share.
+//! - `CLAIM_PQ_TAB_TICKS` — permissionless: anyone holding a tick preimage may submit it. The
+//!   program checks `H^{delta}(preimage) == last_preimage` with
+//!   `delta = tick - settled_tick <= MAX_CLAIM_STEP_TICKS` (one `sol_keccak256` per step), so each
+//!   checkpoint costs `O(delta)` and never re-walks from `pay_root`, then splits the payout with
+//!   [`crate::protocol::compute_payment_split`]: the model creator's royalty, the protocol
+//!   treasury fee (`0%` when `payment_mint` is `$DREGG`), and the rest to the committed `worker`.
+//!   Claims are accepted until the escrow is finalized, including while expiring.
 //! - `INITIATE_TAB_EXPIRY` — permissionless, only once `slot > expiry_slot + claim_grace_slots`;
 //!   records the initiation slot publicly.
 //! - `FINALIZE_TAB_EXPIRY` — permissionless, only once `slot >= initiated + MIN_CLAIM_GRACE_SLOTS`;
@@ -29,9 +43,11 @@
 //!
 //! The payer has no instruction that moves funds before both windows elapse, so an unpaid worker
 //! holding a valid tick always has `claim_grace_slots + MIN_CLAIM_GRACE_SLOTS` slots after
-//! `expiry_slot` to land it.
+//! `expiry_slot` to land it. A worker that answers falsely is slashed from its bond through
+//! [`crate::receipt`] (`Dispute58`) or [`crate::ed448_slash`], independently of the escrow.
 
-use crate::channel::Hashv;
+use crate::protocol::NATIVE_SOL_MINT;
+use crate::receipt::Hashv;
 use crate::tab_voucher::{
     ct_eq_32, payword_input, Digest32, DEFAULT_MAX_STEP_TICKS, MAX_ALLOWANCE_TICKS,
     PAYWORD_INPUT_BYTES,
@@ -39,10 +55,17 @@ use crate::tab_voucher::{
 
 /// PDA seed prefix: `[SEED_PQ_TAB, payer, nonce]`.
 pub const SEED_PQ_TAB: &[u8] = b"pqtab";
+/// PDA seed prefix of the escrow-owned token vault of an SPL / Token-2022 escrow:
+/// `[SEED_PQ_TAB_VAULT, tab]`.
+pub const SEED_PQ_TAB_VAULT: &[u8] = b"pqtab_vault";
 /// Account discriminator.
 pub const PQ_TAB_DISC: [u8; 8] = *b"DRGTAB01";
 /// Domain of the on-chain-derived `PayWord` `chain_id`.
 pub const CHAIN_ID_DOMAIN: &[u8] = b"DRGTAB/CHAIN/v1";
+/// Domain of the term-committing `nonce` of an escrow opened from an anonymous pool.
+pub const POOL_NONCE_DOMAIN: &[u8] = b"DRGTAB/POOLNONCE/v1";
+/// Domain of the `payword_id` of an escrow opened from an anonymous pool.
+pub const POOL_PAYWORD_ID_DOMAIN: &[u8] = b"DRGTAB/POOLID/v1";
 /// Most `PayWord` steps one claim may verify (`~137 CU` each with `sol_keccak256`).
 pub const MAX_CLAIM_STEP_TICKS: u32 = DEFAULT_MAX_STEP_TICKS;
 /// Minimum `claim_grace_slots` at open, and the minimum public window between
@@ -57,17 +80,62 @@ pub mod ix {
     pub const FINALIZE_TAB_EXPIRY: u8 = 29;
 }
 
-/// Account indices for each instruction.
+/// Account layouts. Every instruction has a SOL form and a longer SPL / Token-2022 form, told
+/// apart by the account count.
 pub mod accounts {
-    /// `OPEN_PQ_TAB`: `[payer (signer, w), tab (w), config, worker_bond, worker_node_id, system]`.
-    pub const OPEN_LEN: usize = 6;
-    pub const OPEN_SYSTEM: usize = 5;
-    /// `CLAIM_PQ_TAB_TICKS`: `[tab (w), worker (w)]`.
-    pub const CLAIM_LEN: usize = 2;
+    /// `OPEN_PQ_TAB` (SOL):
+    /// `[payer (signer, w), tab (w), config, model, worker_bond, worker_node_id, system]`.
+    pub const OPEN_SOL_LEN: usize = 7;
+    /// `OPEN_PQ_TAB` (SPL) appends `[mint, payer_token (w), vault (w), token_program]`.
+    pub const OPEN_SPL_LEN: usize = 11;
+    pub const OPEN_PAYER: usize = 0;
+    pub const OPEN_TAB: usize = 1;
+    pub const OPEN_CONFIG: usize = 2;
+    pub const OPEN_MODEL: usize = 3;
+    pub const OPEN_WORKER_BOND: usize = 4;
+    pub const OPEN_WORKER_NODE_ID: usize = 5;
+    pub const OPEN_SYSTEM: usize = 6;
+    pub const OPEN_MINT: usize = 7;
+    pub const OPEN_PAYER_TOKEN: usize = 8;
+    pub const OPEN_VAULT: usize = 9;
+    pub const OPEN_TOKEN_PROGRAM: usize = 10;
+
+    /// `CLAIM_PQ_TAB_TICKS` (SOL): `[tab (w), config, model, worker (w), treasury (w), royalty (w)]`.
+    pub const CLAIM_SOL_LEN: usize = 6;
+    /// `CLAIM_PQ_TAB_TICKS` (SPL): the three payees are token accounts (the worker payee is the
+    /// operator's bond vault when a `$DREGG` payout auto-compounds), followed by
+    /// `[worker_bond (w), registry (w), vault (w), mint, token_program]`.
+    pub const CLAIM_SPL_LEN: usize = 11;
+    pub const CLAIM_TAB: usize = 0;
+    pub const CLAIM_CONFIG: usize = 1;
+    pub const CLAIM_MODEL: usize = 2;
+    pub const CLAIM_WORKER_PAY: usize = 3;
+    pub const CLAIM_TREASURY_PAY: usize = 4;
+    pub const CLAIM_ROYALTY_PAY: usize = 5;
+    pub const CLAIM_WORKER_BOND: usize = 6;
+    pub const CLAIM_REGISTRY: usize = 7;
+    pub const CLAIM_VAULT: usize = 8;
+    pub const CLAIM_MINT: usize = 9;
+    pub const CLAIM_TOKEN_PROGRAM: usize = 10;
+
     /// `INITIATE_TAB_EXPIRY`: `[tab (w)]`.
     pub const INITIATE_LEN: usize = 1;
-    /// `FINALIZE_TAB_EXPIRY`: `[tab (w), payer (w)]`.
-    pub const FINALIZE_LEN: usize = 2;
+
+    /// `FINALIZE_TAB_EXPIRY` (SOL): `[tab (w), payer (w)]`.
+    pub const FINALIZE_SOL_LEN: usize = 2;
+    /// `FINALIZE_TAB_EXPIRY` (SPL) appends `[vault (w), mint, payer_token (w), token_program]`.
+    pub const FINALIZE_SPL_LEN: usize = 6;
+    pub const FINALIZE_TAB: usize = 0;
+    pub const FINALIZE_PAYER: usize = 1;
+    pub const FINALIZE_VAULT: usize = 2;
+    pub const FINALIZE_MINT: usize = 3;
+    pub const FINALIZE_PAYER_TOKEN: usize = 4;
+    pub const FINALIZE_TOKEN_PROGRAM: usize = 5;
+
+    /// `OPEN_ANON_POOL_TAB` (SOL only):
+    /// `[fee_payer (signer, w), instructions_sysvar, anon_pool, pool_vault (w), pool_nullifier (w),
+    ///   tab (w), config, model, worker_bond, worker_node_id, system]`.
+    pub const POOL_OPEN_LEN: usize = 11;
 }
 
 /// Escrow lifecycle status.
@@ -82,7 +150,8 @@ pub enum TabEscrowStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabEscrowError {
     /// Malformed open terms (zero ids/roots, `max_ticks` out of range, zero price, deposit overflow,
-    /// `claim_grace_slots < MIN_CLAIM_GRACE_SLOTS`, or an expiry not in the future).
+    /// `claim_grace_slots < MIN_CLAIM_GRACE_SLOTS`, an expiry not in the future, or decimals that
+    /// do not fit the mint kind).
     InvalidTerms,
     /// Claimed tick `<= settled_tick` or `> max_ticks`.
     StaleOrOutOfRange,
@@ -97,7 +166,14 @@ pub enum TabEscrowError {
     Overflow,
 }
 
-/// `chain_id` binding the `PayWord` chain to this escrow, allowance, payer authority, and worker.
+/// The `PayWord` `tab_id` of an escrow funded from pool `pool_id` by the spend with `nullifier`.
+/// A nullifier is spent once per pool, so no two escrows share it.
+pub fn pool_payword_id(h: Hashv, pool_id: &[u8; 32], nullifier: &Digest32) -> Digest32 {
+    h(&[POOL_PAYWORD_ID_DOMAIN, pool_id, nullifier])
+}
+
+/// `chain_id` binding the `PayWord` chain to this escrow (by its `payword_id`), allowance, payer
+/// authority, and worker.
 pub fn tab_chain_id(
     h: Hashv,
     tab_id: &Digest32,
@@ -109,7 +185,89 @@ pub fn tab_chain_id(
     h(&[CHAIN_ID_DOMAIN, tab_id, allowance_id, payer_pq_root, worker, worker_ed448_id])
 }
 
-/// `OPEN_PQ_TAB` body (`188 B`).
+/// The `nonce` an anonymous-pool-funded escrow must carry: a commitment to every other term and to
+/// the refund recipient, so the escrow address (which the pool's open claim binds) fixes them all.
+pub fn pool_tab_nonce(h: Hashv, args: &OpenPqTabArgs, refund_owner: &[u8; 32]) -> [u8; 32] {
+    h(&[POOL_NONCE_DOMAIN, &args.encode()[32..], refund_owner])
+}
+
+/// The `92 B` terms an `OPEN_ANON_POOL_TAB` instruction carries. Everything else is implied, which
+/// keeps the attested open inside one packet at the largest attester quorum: the deposit is the
+/// pool denomination (so `unit_price = amount / max_ticks`, exactly), the allowance is named by
+/// the claim's spend `nullifier` (unlike its `chan_nym`, the nullifier does not depend on the
+/// escrow address, which itself commits to the allowance), the worker identity is read from its on-chain `OperatorNodeIdentity`,
+/// lamports have nine decimals, and the nonce is [`pool_tab_nonce`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolTabTerms {
+    pub pay_root: Digest32,
+    pub payer_pq_root: Digest32,
+    pub max_ticks: u32,
+    pub expiry_slot: u64,
+    pub claim_grace_slots: u64,
+    pub model_id: u64,
+}
+
+impl PoolTabTerms {
+    pub const LEN: usize = 32 + 32 + 4 + 8 + 8 + 8;
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..32].copy_from_slice(&self.pay_root);
+        out[32..64].copy_from_slice(&self.payer_pq_root);
+        out[64..68].copy_from_slice(&self.max_ticks.to_le_bytes());
+        out[68..76].copy_from_slice(&self.expiry_slot.to_le_bytes());
+        out[76..84].copy_from_slice(&self.claim_grace_slots.to_le_bytes());
+        out[84..92].copy_from_slice(&self.model_id.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() != Self::LEN {
+            return None;
+        }
+        Some(Self {
+            pay_root: array(src, 0),
+            payer_pq_root: array(src, 32),
+            max_ticks: half(src, 64),
+            expiry_slot: word(src, 68),
+            claim_grace_slots: word(src, 76),
+            model_id: word(src, 84),
+        })
+    }
+
+    /// The full escrow terms of a pool open spending `amount` lamports with spend nullifier
+    /// `nullifier` to the worker identified by `worker_ed448_id`, refundable to `refund_owner`.
+    /// `None` unless `max_ticks` divides `amount` into a positive `unit_price`.
+    pub fn expand(
+        &self,
+        h: Hashv,
+        amount: u64,
+        nullifier: &Digest32,
+        worker_ed448_id: &Digest32,
+        refund_owner: &[u8; 32],
+    ) -> Option<OpenPqTabArgs> {
+        if self.max_ticks == 0 || amount % u64::from(self.max_ticks) != 0 {
+            return None;
+        }
+        let mut args = OpenPqTabArgs {
+            nonce: [0; 32],
+            allowance_id: *nullifier,
+            pay_root: self.pay_root,
+            max_ticks: self.max_ticks,
+            unit_price: amount / u64::from(self.max_ticks),
+            expiry_slot: self.expiry_slot,
+            claim_grace_slots: self.claim_grace_slots,
+            payer_pq_root: self.payer_pq_root,
+            worker_ed448_id: *worker_ed448_id,
+            model_id: self.model_id,
+            payment_decimals: 9,
+        };
+        args.nonce = pool_tab_nonce(h, &args, refund_owner);
+        Some(args)
+    }
+}
+
+/// `OPEN_PQ_TAB` body (`197 B`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenPqTabArgs {
     pub nonce: [u8; 32],
@@ -121,10 +279,14 @@ pub struct OpenPqTabArgs {
     pub claim_grace_slots: u64,
     pub payer_pq_root: Digest32,
     pub worker_ed448_id: Digest32,
+    /// Registered model the escrow pays for; its creator royalty is taken from every claim.
+    pub model_id: u64,
+    /// Decimals of the payment mint (`9` for SOL), checked by the token program on every transfer.
+    pub payment_decimals: u8,
 }
 
 impl OpenPqTabArgs {
-    pub const LEN: usize = 32 + 32 + 32 + 4 + 8 + 8 + 8 + 32 + 32;
+    pub const LEN: usize = 32 + 32 + 32 + 4 + 8 + 8 + 8 + 32 + 32 + 8 + 1;
 
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut out = [0u8; Self::LEN];
@@ -137,6 +299,8 @@ impl OpenPqTabArgs {
         out[116..124].copy_from_slice(&self.claim_grace_slots.to_le_bytes());
         out[124..156].copy_from_slice(&self.payer_pq_root);
         out[156..188].copy_from_slice(&self.worker_ed448_id);
+        out[188..196].copy_from_slice(&self.model_id.to_le_bytes());
+        out[196] = self.payment_decimals;
         out
     }
 
@@ -154,11 +318,17 @@ impl OpenPqTabArgs {
             claim_grace_slots: word(src, 116),
             payer_pq_root: array(src, 124),
             worker_ed448_id: array(src, 156),
+            model_id: word(src, 188),
+            payment_decimals: src[196],
         })
     }
 
-    /// Validate the terms at `now_slot`; returns the lamport deposit `max_ticks * unit_price`.
-    pub fn validate(&self, now_slot: u64) -> Result<u64, TabEscrowError> {
+    /// Validate the terms at `now_slot` for an escrow funded in `payment_mint`; returns the
+    /// deposit `max_ticks * unit_price` in atomic units of that mint.
+    pub fn validate(&self, now_slot: u64, payment_mint: &[u8; 32]) -> Result<u64, TabEscrowError> {
+        if payment_mint == &NATIVE_SOL_MINT && self.payment_decimals != 9 {
+            return Err(TabEscrowError::InvalidTerms);
+        }
         if self.allowance_id == [0; 32]
             || self.pay_root == [0; 32]
             || self.payer_pq_root == [0; 32]
@@ -209,7 +379,7 @@ impl ClaimPqTabArgs {
     }
 }
 
-/// The `DRGTAB01` account (`344 B`).
+/// The `DRGTAB01` account (`416 B`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabEscrow {
     pub payer: [u8; 32],
@@ -231,21 +401,33 @@ pub struct TabEscrow {
     pub claim_grace_slots: u64,
     /// Slot of `INITIATE_TAB_EXPIRY` (`0` while open).
     pub expiry_initiated_slot: u64,
+    /// `NATIVE_SOL_MINT` for a lamport escrow, otherwise the SPL / Token-2022 mint of the vault.
+    pub payment_mint: [u8; 32],
+    pub model_id: u64,
     pub status: u8,
     pub bump: u8,
+    pub payment_decimals: u8,
+    /// Bump of the token vault `[SEED_PQ_TAB_VAULT, tab]` (`0` for a lamport escrow).
+    pub vault_bump: u8,
+    /// The `tab_id` every `PayWord` hash and tick frame of this escrow carries: the escrow's own
+    /// address, or [`pool_payword_id`] for an escrow funded from an anonymous pool.
+    pub payword_id: Digest32,
 }
 
 impl TabEscrow {
-    pub const LEN: usize = 344;
+    pub const LEN: usize = 416;
 
-    /// A freshly opened escrow for validated `args`.
+    /// A freshly opened escrow for validated `args` whose `PayWord` chain is bound to
+    /// `payword_id`.
     pub fn opened(
         h: Hashv,
-        tab_id: &Digest32,
+        payword_id: &Digest32,
         payer: [u8; 32],
         worker: [u8; 32],
         args: &OpenPqTabArgs,
+        payment_mint: [u8; 32],
         bump: u8,
+        vault_bump: u8,
     ) -> Self {
         Self {
             payer,
@@ -256,7 +438,7 @@ impl TabEscrow {
             allowance_id: args.allowance_id,
             chain_id: tab_chain_id(
                 h,
-                tab_id,
+                payword_id,
                 &args.allowance_id,
                 &args.payer_pq_root,
                 &worker,
@@ -270,8 +452,13 @@ impl TabEscrow {
             expiry_slot: args.expiry_slot,
             claim_grace_slots: args.claim_grace_slots,
             expiry_initiated_slot: 0,
+            payment_mint,
+            model_id: args.model_id,
             status: TabEscrowStatus::Open as u8,
             bump,
+            payment_decimals: args.payment_decimals,
+            vault_bump,
+            payword_id: *payword_id,
         }
     }
 
@@ -295,14 +482,19 @@ impl TabEscrow {
         dst[312..320].copy_from_slice(&self.expiry_slot.to_le_bytes());
         dst[320..328].copy_from_slice(&self.claim_grace_slots.to_le_bytes());
         dst[328..336].copy_from_slice(&self.expiry_initiated_slot.to_le_bytes());
-        dst[336] = self.status;
-        dst[337] = self.bump;
-        dst[338..344].fill(0);
+        dst[336..368].copy_from_slice(&self.payment_mint);
+        dst[368..376].copy_from_slice(&self.model_id.to_le_bytes());
+        dst[376] = self.status;
+        dst[377] = self.bump;
+        dst[378] = self.payment_decimals;
+        dst[379] = self.vault_bump;
+        dst[380..384].fill(0);
+        dst[384..416].copy_from_slice(&self.payword_id);
         Some(())
     }
 
     pub fn unpack(src: &[u8]) -> Option<Self> {
-        if src.len() != Self::LEN || src[0..8] != PQ_TAB_DISC || src[336] > 1 {
+        if src.len() != Self::LEN || src[0..8] != PQ_TAB_DISC || src[376] > 1 {
             return None;
         }
         Some(Self {
@@ -321,25 +513,35 @@ impl TabEscrow {
             expiry_slot: word(src, 312),
             claim_grace_slots: word(src, 320),
             expiry_initiated_slot: word(src, 328),
-            status: src[336],
-            bump: src[337],
+            payment_mint: array(src, 336),
+            model_id: word(src, 368),
+            status: src[376],
+            bump: src[377],
+            payment_decimals: src[378],
+            vault_bump: src[379],
+            payword_id: array(src, 384),
         })
     }
 
-    /// Lamports still escrowed for unclaimed ticks.
+    /// Whether the deposit is lamports held by the escrow account (no token vault).
+    #[inline]
+    pub fn is_native_sol(&self) -> bool {
+        self.payment_mint == NATIVE_SOL_MINT
+    }
+
+    /// Atomic units of `payment_mint` still escrowed for unclaimed ticks.
     pub fn remaining_deposit(&self) -> Result<u64, TabEscrowError> {
         u64::from(self.max_ticks.saturating_sub(self.settled_tick))
             .checked_mul(self.unit_price)
             .ok_or(TabEscrowError::Overflow)
     }
 
-    /// Verify a claim of `args.tick` against the escrow at address `tab_id` and advance the
-    /// checkpoint. `keccak` hashes one contiguous
+    /// Verify a claim of `args.tick` and advance the checkpoint. `keccak` hashes one contiguous
     /// `104 B` [`payword_input`] (the SBF program passes `sol_keccak256`, host code passes
-    /// [`crate::tab_voucher::keccak256_single_block`]). Returns the payout in lamports.
+    /// [`crate::tab_voucher::keccak256_single_block`]). Returns the gross payout in atomic units of
+    /// `payment_mint`, before the royalty / treasury split.
     pub fn claim(
         &mut self,
-        tab_id: &Digest32,
         args: &ClaimPqTabArgs,
         mut keccak: impl FnMut(&[u8; PAYWORD_INPUT_BYTES]) -> Digest32,
     ) -> Result<u64, TabEscrowError> {
@@ -353,7 +555,7 @@ impl TabEscrow {
         let mut cur = args.preimage;
         let mut step = 0u32;
         while step < delta {
-            cur = keccak(&payword_input(tab_id, &self.chain_id, &cur));
+            cur = keccak(&payword_input(&self.payword_id, &self.chain_id, &cur));
             step += 1;
         }
         if !ct_eq_32(&cur, &self.last_preimage) {
@@ -416,7 +618,7 @@ fn half(src: &[u8], at: usize) -> u32 {
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
-    use crate::channel::sha256;
+    use crate::receipt::sha256;
     use crate::tab_voucher::{
         keccak256_single_block, CheckpointedTabPayer, StackTabPayer, TabTickVerifier,
     };
@@ -436,6 +638,8 @@ mod tests {
             claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
             payer_pq_root: [0xB2; 32],
             worker_ed448_id,
+            model_id: 7,
+            payment_decimals: 9,
         }
     }
 
@@ -457,10 +661,12 @@ mod tests {
             CheckpointedTabPayer::new(tab_id, args.allowance_id, chain_id, args.max_ticks, [0x99; 32])
                 .unwrap();
         args.pay_root = pay_root;
-        assert_eq!(args.validate(100), Ok(10_000 * 1_000));
+        assert_eq!(args.validate(100, &NATIVE_SOL_MINT), Ok(10_000 * 1_000));
         assert_eq!(OpenPqTabArgs::decode(&args.encode()), Some(args));
 
-        let mut escrow = TabEscrow::opened(sha256, &tab_id, payer, worker, &args, 254);
+        let mut escrow = TabEscrow::opened(sha256, &tab_id, payer, worker, &args, NATIVE_SOL_MINT, 254, 0);
+        assert!(escrow.is_native_sol());
+        assert_eq!(escrow.model_id, 7);
         assert_eq!(escrow.chain_id, chain_id);
         let mut packed = [0u8; TabEscrow::LEN];
         escrow.pack(&mut packed).unwrap();
@@ -484,7 +690,7 @@ mod tests {
 
         // A single jump past the step cap is refused before any hashing.
         let jump = ClaimPqTabArgs { tick: voucher.tick, preimage: voucher.preimage };
-        assert_eq!(escrow.claim(&tab_id, &jump, host_keccak), Err(TabEscrowError::StepTooLarge));
+        assert_eq!(escrow.claim(&jump, host_keccak), Err(TabEscrowError::StepTooLarge));
 
         // The worker derives the earlier checkpoint preimage forward from its highest tick.
         let back = voucher.tick - MAX_CLAIM_STEP_TICKS;
@@ -493,10 +699,10 @@ mod tests {
             cp = host_keccak(&payword_input(&tab_id, &chain_id, &cp));
         }
         let first = ClaimPqTabArgs { tick: back, preimage: cp };
-        assert_eq!(escrow.claim(&tab_id, &first, host_keccak), Ok(u64::from(back) * 1_000));
-        assert_eq!(escrow.claim(&tab_id, &first, host_keccak), Err(TabEscrowError::StaleOrOutOfRange));
+        assert_eq!(escrow.claim(&first, host_keccak), Ok(u64::from(back) * 1_000));
+        assert_eq!(escrow.claim(&first, host_keccak), Err(TabEscrowError::StaleOrOutOfRange));
         assert_eq!(
-            escrow.claim(&tab_id, &jump, host_keccak),
+            escrow.claim(&jump, host_keccak),
             Ok(u64::from(MAX_CLAIM_STEP_TICKS) * 1_000)
         );
         assert_eq!(escrow.settled_tick, 5_000);
@@ -506,13 +712,11 @@ mod tests {
         let next = payer_stream.next_tick().unwrap();
         let mut forged = ClaimPqTabArgs { tick: next.tick, preimage: next.preimage };
         forged.preimage[3] ^= 1;
-        assert_eq!(escrow.claim(&tab_id, &forged, host_keccak), Err(TabEscrowError::InvalidPreimage));
+        assert_eq!(escrow.claim(&forged, host_keccak), Err(TabEscrowError::InvalidPreimage));
         let honest = ClaimPqTabArgs { tick: next.tick, preimage: next.preimage };
-        assert_eq!(
-            escrow.claim(&[0x56; 32], &honest, host_keccak),
-            Err(TabEscrowError::InvalidPreimage)
-        );
-        assert_eq!(escrow.claim(&tab_id, &honest, host_keccak), Ok(1_000));
+        let mut other = TabEscrow { payword_id: [0x56; 32], ..escrow };
+        assert_eq!(other.claim(&honest, host_keccak), Err(TabEscrowError::InvalidPreimage));
+        assert_eq!(escrow.claim(&honest, host_keccak), Ok(1_000));
     }
 
     #[test]
@@ -531,7 +735,7 @@ mod tests {
         let (mut stream, pay_root) =
             StackTabPayer::new(tab_id, args.allowance_id, chain_id, args.max_ticks, [3; 32]).unwrap();
         args.pay_root = pay_root;
-        let mut escrow = TabEscrow::opened(sha256, &tab_id, [1; 32], worker, &args, 1);
+        let mut escrow = TabEscrow::opened(sha256, &tab_id, [1; 32], worker, &args, NATIVE_SOL_MINT, 1, 0);
 
         let deadline = args.expiry_slot + args.claim_grace_slots;
         assert_eq!(escrow.initiate_expiry(args.expiry_slot), Err(TabEscrowError::ExpiryWindow));
@@ -547,7 +751,7 @@ mod tests {
         // While expiring, the worker still lands its voucher.
         let t = stream.issue_tick(40).unwrap();
         let claim = ClaimPqTabArgs { tick: t.tick, preimage: t.preimage };
-        assert_eq!(escrow.claim(&tab_id, &claim, host_keccak), Ok(40 * 1_000));
+        assert_eq!(escrow.claim(&claim, host_keccak), Ok(40 * 1_000));
         assert_eq!(
             escrow.finalize_expiry(deadline + 1 + MIN_CLAIM_GRACE_SLOTS),
             Ok((10_000 - 40) * 1_000)
@@ -557,7 +761,7 @@ mod tests {
     #[test]
     fn open_terms_reject_degenerate_allowances() {
         let ok = OpenPqTabArgs { pay_root: [9; 32], ..terms([1; 32]) };
-        assert!(ok.validate(0).is_ok());
+        assert!(ok.validate(0, &NATIVE_SOL_MINT).is_ok());
         for bad in [
             OpenPqTabArgs { pay_root: [0; 32], ..ok },
             OpenPqTabArgs { worker_ed448_id: [0; 32], ..ok },
@@ -568,8 +772,98 @@ mod tests {
             OpenPqTabArgs { claim_grace_slots: MIN_CLAIM_GRACE_SLOTS - 1, ..ok },
             OpenPqTabArgs { expiry_slot: u64::MAX, ..ok },
         ] {
-            assert_eq!(bad.validate(0), Err(TabEscrowError::InvalidTerms));
+            assert_eq!(bad.validate(0, &NATIVE_SOL_MINT), Err(TabEscrowError::InvalidTerms));
         }
-        assert_eq!(ok.validate(ok.expiry_slot), Err(TabEscrowError::InvalidTerms));
+        assert_eq!(
+            ok.validate(ok.expiry_slot, &NATIVE_SOL_MINT),
+            Err(TabEscrowError::InvalidTerms)
+        );
+        // Lamports always have nine decimals; a token mint carries its own.
+        let six = OpenPqTabArgs { payment_decimals: 6, ..ok };
+        assert_eq!(six.validate(0, &NATIVE_SOL_MINT), Err(TabEscrowError::InvalidTerms));
+        assert_eq!(six.validate(0, &[0xD0; 32]), Ok(10_000 * 1_000));
+    }
+
+    #[test]
+    fn token_escrow_roundtrips_mint_model_and_vault() {
+        let mint = [0xD0; 32];
+        let args = OpenPqTabArgs { pay_root: [9; 32], payment_decimals: 6, model_id: 42, ..terms([1; 32]) };
+        assert_eq!(OpenPqTabArgs::decode(&args.encode()), Some(args));
+        assert_eq!(args.encode().len(), 197);
+        let escrow = TabEscrow::opened(sha256, &[0x33; 32], [1; 32], [2; 32], &args, mint, 250, 249);
+        assert!(!escrow.is_native_sol());
+        let mut packed = [0u8; TabEscrow::LEN];
+        escrow.pack(&mut packed).unwrap();
+        let back = TabEscrow::unpack(&packed).unwrap();
+        assert_eq!(back, escrow);
+        assert_eq!(
+            (back.payment_mint, back.model_id, back.payment_decimals, back.vault_bump),
+            (mint, 42, 6, 249)
+        );
+        assert_eq!(back.payword_id, [0x33; 32]);
+        // A pool-funded escrow is bound to its pool and nullifier instead of its address.
+        let pool_id = pool_payword_id(sha256, &[0x10; 32], &[0x20; 32]);
+        assert_ne!(pool_id, pool_payword_id(sha256, &[0x10; 32], &[0x21; 32]));
+        assert_ne!(pool_id, pool_payword_id(sha256, &[0x11; 32], &[0x20; 32]));
+        let pooled = TabEscrow::opened(sha256, &pool_id, [1; 32], [2; 32], &args, NATIVE_SOL_MINT, 250, 0);
+        assert_eq!(
+            pooled.chain_id,
+            tab_chain_id(sha256, &pool_id, &args.allowance_id, &args.payer_pq_root, &[2; 32], &args.worker_ed448_id)
+        );
+        assert_ne!(pooled.chain_id, escrow.chain_id);
+        // The mint is not part of the PayWord domain: the escrow address already is.
+        assert_eq!(
+            escrow.chain_id,
+            TabEscrow::opened(sha256, &[0x33; 32], [1; 32], [2; 32], &args, NATIVE_SOL_MINT, 250, 0)
+                .chain_id
+        );
+    }
+
+    #[test]
+    fn pool_nonce_commits_to_every_term_and_the_refund_owner() {
+        let base = OpenPqTabArgs { pay_root: [9; 32], ..terms([1; 32]) };
+        let owner = [0x77; 32];
+        let nonce = pool_tab_nonce(sha256, &base, &owner);
+        // The nonce field itself is not an input.
+        assert_eq!(pool_tab_nonce(sha256, &OpenPqTabArgs { nonce: [0xEE; 32], ..base }, &owner), nonce);
+        for other in [
+            OpenPqTabArgs { allowance_id: [0xA2; 32], ..base },
+            OpenPqTabArgs { pay_root: [8; 32], ..base },
+            OpenPqTabArgs { max_ticks: base.max_ticks - 1, ..base },
+            OpenPqTabArgs { unit_price: base.unit_price + 1, ..base },
+            OpenPqTabArgs { expiry_slot: base.expiry_slot + 1, ..base },
+            OpenPqTabArgs { claim_grace_slots: base.claim_grace_slots + 1, ..base },
+            OpenPqTabArgs { payer_pq_root: [0xB3; 32], ..base },
+            OpenPqTabArgs { worker_ed448_id: [2; 32], ..base },
+            OpenPqTabArgs { model_id: base.model_id + 1, ..base },
+            OpenPqTabArgs { payment_decimals: 6, ..base },
+        ] {
+            assert_ne!(pool_tab_nonce(sha256, &other, &owner), nonce);
+        }
+        assert_ne!(pool_tab_nonce(sha256, &base, &[0x78; 32]), nonce);
+
+        // The compact pool terms expand to exactly such a commitment.
+        let compact = PoolTabTerms {
+            pay_root: base.pay_root,
+            payer_pq_root: base.payer_pq_root,
+            max_ticks: base.max_ticks,
+            expiry_slot: base.expiry_slot,
+            claim_grace_slots: base.claim_grace_slots,
+            model_id: base.model_id,
+        };
+        assert_eq!(PoolTabTerms::decode(&compact.encode()), Some(compact));
+        assert_eq!(compact.encode().len(), 92);
+        let amount = u64::from(base.max_ticks) * base.unit_price;
+        let full = compact
+            .expand(sha256, amount, &base.allowance_id, &base.worker_ed448_id, &owner)
+            .unwrap();
+        assert_eq!(full, OpenPqTabArgs { nonce, ..base });
+        assert_eq!(full.validate(0, &NATIVE_SOL_MINT), Ok(amount));
+        // A denomination the tick count does not divide has no exact unit price.
+        assert_eq!(compact.expand(sha256, amount + 1, &[1; 32], &[2; 32], &owner), None);
+        assert_eq!(
+            PoolTabTerms { max_ticks: 0, ..compact }.expand(sha256, amount, &[1; 32], &[2; 32], &owner),
+            None
+        );
     }
 }

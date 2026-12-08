@@ -1,59 +1,87 @@
 # Security Model
 
-## Post-Quantum Confidentiality (Zero Custodians, Zero Trusted Setup)
+## Confidentiality of the Query
 
-All user activations are masked locally over `Z_{Q5}` (`Q5 = 251 * 241 * 239 * 233 * 229 = 771,400,770,593`) before leaving the client. No custodian committee, threshold key ceremony, or pairing trusted setup is required.
+A client masks its activations under an ephemeral `StreamReinsPIRe` key over the 58-bit Proth prime `Q_STREAM = 288,230,373,735,792,641` before they leave the device. The worker holds only the public `PTQ1_0` weights and computes on masked rows. No custodian committee, threshold key ceremony, or pairing trusted setup is involved.
 
-| Mode | Default (`Everyday80`, `--security 80`) | Opt-in (`Standard128`, `--security 128`) |
-|---|---|---|
-| **StreamReinsPIRe-PTQ1** (`--mode stream`, default) | `n = 2048`, `q ~ 2^54`, `z = 2^14`, `ell = 4` (`54.0 KiB` 54-bit packed KSK upload, `85.6`-bit quantum Core-SVP) | `n = 4096`, `q ~ 2^54`, `z = 2^14`, `ell = 4` (`108.0 KiB` 54-bit packed KSK upload, `>= 128`-bit quantum Core-SVP) |
-| **Thin-Client Hint `TCH1`** (`--mode tch1`) | `D = 1536` (`Q5`) / `D = 1216` (`Q4`); dimensions `< 1216` rejected unless `--allow-insecure-test-dim` | `D = 2560` (`Q5` / `Q4`) |
+| Profile | Parameters (`StreamReinsPireProfile::params`) | Core-SVP estimate (`StreamReinsPireProfile::security`) | Key-switch upload per row |
+|---|---|---|---|
+| `Everyday80` (`--security 80`, default) | `n = 2048`, `q_bits = 58`, `z_bits = 8`, `ell = 8` | `96.3`-bit classical, `84.2`-bit quantum (`CBD(8)` secret; `>= 83` after the ring-isometry hybrid shave) | `118,784 B` (`116.0 KiB`) |
+| `Standard128` (`--security 128`) | `n = 4096`, `q_bits = 58`, `z_bits = 8`, `ell = 8` | `242.3`-bit classical, `212.7`-bit quantum | `237,568 B` (`232.0 KiB`) |
 
-Every inference request uses a fresh ephemeral secret `S` / one-time mask pad, so masked wire rows `B` are indistinguishable from uniform under LWE/RLWE assumptions.
+The security figures are Core-SVP estimates computed in `hfhss/crates/dark-pouw/src/stream_reinspire.rs`; they are estimates under the RLWE assumption, not proofs.
 
-## Verify-Before-Decrypt (`ePrint 2026/3039` Immunity) on `b*`-Only Compact Downlink
+## Verify Before Decrypt, Verify Before Pay
 
-Selective-failure attacks on RLWE-based private inference exploit clients that decrypt untrusted server outputs before checking algebraic correctness, turning acceptance/rejection into a secret-key oracle.
+A client that decrypts an unverified response and then reacts to the plaintext gives the server a decryption oracle. The stream client checks every response before it reads its secret key and before it reveals a payment tick:
 
-`dreggference-node` enforces strict **verify-before-decrypt** and **verify-before-sign** even on the **`b*` stream happy path (`0 B` of `Y` on the wire)**:
+1. The client uploads its session key-switch material and its masked rows `B_in`.
+2. The worker scans `Y = B_in * W mod Q_STREAM` and returns the packed `b*` of the live columns, the Merkle root `y_root` of `Y`, and a signed receipt. `Y` itself is not sent.
+3. The client checks the mask digest and the relation `b* = B_in W + H' ksk_b` through its private `DirectStreamSketch` (`StreamReinsPireClient::verify_and_decrypt`). The pending query state is consumed by this call, so one query decrypts at most once, and the first failed relation retires the sketch.
+4. Only after the check passes does the client read its secret key to recover `X * W`, and only then does it reveal the next `DTIK0001` PayWord tick for the answer.
+5. On a failed check the client reads no secret key and reveals no tick. The worker's highest voucher does not advance, so the response earns nothing from the escrow.
 
-1. Ahead of layer execution, the client pre-stages its `54.0 KiB` (`Everyday80`) / `108.0 KiB` (`Standard128`) session `ksk` over persistent `DRGBIN01`; the worker runs `prestage_mask` (`H' * vec(ksk)`) off the critical path.
-2. On the happy path, the worker scans `Y = B_in * W mod q` and returns only `b*` (54-bit packed), the Merkle `y_root` of `Y`, and `WorkerAttest`; `response_root` of the signed receipt is that `y_root`.
-3. Before touching `sk` or signing payment, the client verifies `WorkerAttest`, `prompt_root`, `y_root`, `mask_digest`, and **`DirectStreamSketch::verify_row`**: `tau` secret field probes `rho_t` check `<rho_t, b*> = <u_t, B_in> + <c_t, ksk_b>` over `Z_{Q_STREAM}` (a wrong `b*` passes a probe with probability `1/q`). The sketch retires on its first failure, so a miner gets one blind shot and no oracle. The pending query is move-consumed, so it decrypts at most once.
-4. Only after every public check passes does the client read `sk` to recover `X * W` and sign the updated 127-byte `DRGCHN/STATE/v1` acknowledgement (locally or via `keygate`).
-5. On any failure, `sk_reads` stays strictly `0`, zero payment is signed, and the sketch retires. The worker-signed receipt commits to `y_root`, so an auditor holding the weights can recompute it (`StreamSession::audit_y_root`). A stream query carries no `Y_q5`, so it produces no on-chain `PTJ1` evidence; flat `PTJ1` queries (`--mode tch1`) keep the `/evidence/row` challenge and Bounty Watcher slashing.
+## Thin-Client Tiers and `DRGSKT03` Sketch Bundles
 
-## 3-Tier Thin-Client Trust Model & Signed `DRGSKT02` Sketch Bundles
+- `--client-tier laptop`: maps `--weights` read-only and derives its verification sketch locally.
+- `--client-tier mobile`: holds no trunk weights; loads a signed `DRGSKT03` bundle produced by `export-sketch` and may run the local `EdgeSovereignHead` and `SpecBatcher`.
+- `--client-tier browser`: holds no weights; loads a `DRGSKT03` bundle and runs the same pre-decrypt check.
 
-- **Tier L (`--client-tier laptop`):** Maps `--weights` read-only via POSIX `mmap` (zero heap copy) and derives verification sketches locally.
-- **Tier M (`--client-tier mobile`):** Holds `0 B` of raw trunk weights; loads a signed `DRGSKT02` bundle (`export-sketch`, verified against Ed25519 publisher key, `manifest_root`, and `mask_digest`), optionally runs open-weight `EdgeSovereignHead` + constant-shape `SpecBatcher` (`T = 8`) locally.
-- **Tier P (`--client-tier browser`):** Holds `0 B` of raw weights (`DRGSKT02` bundle only); runs direct-sketch pre-decrypt verification. A bundle sketch is private to its client and retires on its first failed check.
+A bundle's sketch is private to its client and retires on its first failed check.
 
-## Zero-Leakage Slashing & Single-PDA `ModelManifest` Binding via `PTJ1`
+## Payment (`DRGTAB01`)
 
-An independent watcher (`dreggference-node watcher`) receives only the masked row `B[t]`, masked output `Y[t]`, `WorkerAttest`, and (for multi-matrix LLMs) `ManifestProof` — never `X` or `sk`. Holding the public `PTQ1_0` model weights, the watcher recomputes `B[t] * W mod Q5`, locates the exact forged column `j*`, opens `DISPUTE_CHANNEL_PROJECTION` on Solana against the single `ModelRecord` PDA, streams the `K / 128` column tiles into `PTC1`, resolves cell `(t, j*)` in `dreggference-col-dispute` (`132.1k CU` at `K = 5120`, `443.3k CU` at `K = 17408`), and claims `50%` of the `50%` bond slash (`25%` of the worker's total bonded + unbonding `$DREGG`).
+Payment is specified in [CHANNELS.md](CHANNELS.md). The security-relevant properties, each enforced in `crates/dreggference-wire/src/tab_escrow.rs` and `crates/dreggference-program/src/pq_tab.rs`:
 
-- **Cross-matrix substitution prevention:** For `ModelManifest` PDAs (`num_layers > 1`), `DISPUTE_CHANNEL_PROJECTION` enforces `aux_tag == SHA256("DRGMAN/AUX/v1" || matrix_idx)` on `Flat` receipts and `layer_index == matrix_idx` on `Layered` receipts, preventing challengers from disputing an honest matrix `i` receipt against a different matrix `j != i`.
-- **Unbond non-evasion:** Opening a dispute increments `bond.active_challenges` and advances `withdraw_locked_until_slot`. `WITHDRAW_UNBOND` refuses withdrawal while `active_challenges > 0`, and `SLASH_FROM_CHANNEL_DISPUTE` draws from `bonded_amount + unbonding_amount`.
-- **Single slash per statement:** `DRGCSL01` PDA `["chslash", channel, statement]` guarantees a worker is slashed at most once per `(channel, target_root, N, M, prompt_root, response_root, target_k)`.
+- **No per-payment signature.** A tick is a `108 B` frame carrying a hash preimage. One PayWord step is one Keccak-256 block (24 rounds, pad `0x01`), the same function as Solana's `sol_keccak256` syscall, so the worker, the C++ GPU worker, and the on-chain program compute identical chains. Forging tick `k + 1` from tick `k` requires inverting that hash.
+- **Domain separation.** `chain_id = SHA256("DRGTAB/CHAIN/v1" || tab_id || allowance_id || payer_pq_root || worker || worker_ed448_id)` is derived on chain. A chain made for one escrow, worker, or payer authority fails verification against any other.
+- **The payer cannot overdraw.** The deposit `max_ticks * unit_price` is escrowed at open, and a claim is rejected for any `tick > max_ticks`.
+- **The worker cannot be paid twice for a tick.** A claim requires `tick > settled_tick` and pays only `(tick - settled_tick) * unit_price`.
+- **A claim always pays the committed parties.** `CLAIM_PQ_TAB_TICKS` needs no signature, and its payee accounts are fixed by the escrow (`worker`), the config (`builder_treasury`), and the model (`creator_royalty_pubkey`). A third party that learns a preimage can only cause the worker to be paid.
+- **The payer cannot cut the claim window.** The refund requires `INITIATE_TAB_EXPIRY` strictly after `expiry_slot + claim_grace_slots` and `FINALIZE_TAB_EXPIRY` at least `150` slots after that initiation, with `claim_grace_slots >= 150` enforced at open. Claims land in both states.
+- **Bounded on-chain work.** One claim verifies at most `4,096` steps and rejects a larger step before hashing.
+- **A worker must be accountable before it can be paid.** `OPEN_PQ_TAB` requires an active `OperatorBond` at or above the slash penalty floor with no unbonding in progress, and a proof-of-possession-verified `OperatorNodeIdentity` whose `operator_id` is the committed `worker_ed448_id`.
+- **Pool-funded opens bind their terms.** For `OPEN_ANON_POOL_TAB` the escrow nonce is `SHA256("DRGTAB/POOLNONCE/v1" || terms || refund_owner)`. The attested pool claim names the escrow address, which is a PDA of `(refund_owner, nonce)`, so a relayer cannot change `pay_root`, the worker, or any other term.
 
-## Model Admissibility (`DISPUTE_WINNING_TILE`)
+What the escrow does not provide: a client that receives a correct answer and then withholds the tick has taken one answer without paying for it. The worker's exposure is bounded by how many answers it serves ahead of the ticks it has verified.
 
-To prevent malicious model registrars from committing structured low-rank tiles (such as stacked Walsh-Hadamard `H_128`), `dreggference-program` exposes permissionless `DISPUTE_WINNING_TILE` (`op 6`) for both single-matrix models and multi-matrix `ModelManifest` PDAs (`1..=512` matrices). Any caller can stage a `128 x 128` `PTQ1_0` block, its tile Merkle path (plus `<= 9`-sibling manifest path when `num_layers > 1`), and prove either:
-- an off-diagonal `32 x 32` minor has rank `< 24` over `GF(p)` (`p in PRIMES18`), or
-- the exact `16 x 1024` (or even/odd `16 x 512`) Kronecker unfolding has rank `< 12` over `GF(p)`.
+## Slashing a False Answer
 
-If verified, `model.block_admissible_flag` is set to `0`, blocking all subsequent `OPEN_CHANNEL` instructions on that model or manifest PDA.
+Slashing takes the worker's `$DREGG` bond and involves no payment account.
 
-## Token-2022 Custody Safety
+### `Dispute58` bond-direct dispute (opcodes `14..=16`)
 
-`INIT_CONFIG` validates the `$DREGG` mint account directly from Token-2022 state:
-- rejects `freeze_authority != None`,
-- verifies `decimals` matches `InitConfigArgs.dregg_decimals`, and
-- rejects Token-2022 mint extensions that could interfere with bond custody (`PermanentDelegate`, `NonTransferable`, `TransferHook`, `DefaultAccountState`, `TransferFeeConfig`, `Pausable`, etc.).
+Each answer comes with a `StreamReceipt` signed by the worker's `OperatorBond` owner key. It binds `(tab, worker, model_id, matrix_idx, m_rows, seq, issued_slot, query_root, ksk_root, y_root, b_star_root, fee)`. The client's query authorization (`qauth_message`, `135 B`) binds `(tab, seq, query_root, ksk_root, min_slot, fee)` under the client's key before the worker executes.
+
+- `OPEN_BOND_DISPUTE` requires the preceding `Ed25519SigVerify` instruction to cover both the worker's signature over the receipt digest and the client's signature over the query authorization. It rejects a receipt whose `issued_slot` is below the client's `min_slot`, more than `10` slots in the future, or older than `challenge_window_slots`. The challenger may not be the worker, and the client key may not be the worker's key.
+- For a model with one matrix the court is given the model's `w_mat_root` and dimensions. For a `ModelManifest` (`2..=512` matrices) the challenger supplies a manifest Merkle path for the receipt's `matrix_idx`, and the program checks it against the model's committed root, so a receipt for one matrix cannot be judged against another.
+- The instruction creates a `DRGBDC01` record at `["bondcase", dispute58_pda]`, opens the case in the `dreggference-col-dispute` program by CPI, increments `bond.active_disputes`, and extends `withdraw_locked_until_slot` to the court deadline. `WITHDRAW_UNBOND` is refused while `active_disputes > 0`.
+- The court adjudicates Case B (`Y = B_in * W mod Q_STREAM`) and Case A (`b* - Y = <h_j, ksk_b> mod Q_STREAM`) by a two-round `(Coarse, Fine)` bisection.
+- `SETTLE_BOND_SLASH` is accepted only when the court account shows a conviction for this record, worker, and receipt digest. It creates the permanent marker `["opslash", worker, receipt_digest]`, so one receipt is slashed at most once, and splits the slashed amount evenly between the challenger and the treasury (`compute_slash_split`; `DEFAULT_SLASH_BPS = 5,000`).
+- `RELEASE_BOND_DISPUTE` closes the record and decrements `active_disputes` when the court exonerates the worker, or after the record deadline when the court state does not block release. It is refused while the worker is convicted or while it is the worker's turn in the court, so a worker cannot escape by stalling.
+
+### `Ed448` identity and fraud slashing (opcodes `22..=25`)
+
+`REGISTER_OPERATOR_NODE_ID` creates the worker's `OperatorNodeIdentity` with `verified = 0` and a proof-of-possession job. An `Ed448` verification does not fit in one transaction's compute budget, so it runs as a resumable cursor advanced by permissionless `STEP_ED448_FRAUD_SLASH` transactions; `FINALIZE_ED448_FRAUD_SLASH` sets `verified = 1` for a completed proof of possession.
+
+`OPEN_ED448_FRAUD_SLASH` starts a fraud job against a bonded operator for one of two purposes:
+
+- **Computational fault:** one statement signed by the accused, with a self-verifying fault witness bound to the statement's payload digest.
+- **Equivocation:** two statements signed by the accused for the same `(kind, epoch, session_id, round_or_step, accused_operator)` slot with different payload digests.
+
+When every required signature verifies, `FINALIZE` records the `opslash` marker and slashes the bond, `10%` to the finder and `90%` to the treasury (`ED448_FRAUD_FINDER_BPS = 1,000`).
+
+## Model Admissibility (`DISPUTE_WINNING_TILE`, opcode `6`)
+
+A model registrar could commit structured low-rank tiles. Anyone may stage a `128 x 128` `PTQ1_0` block with its tile Merkle path (plus the manifest path for a multi-matrix model) and prove either that an off-diagonal `32 x 32` minor has rank below `24`, or that a Kronecker unfolding (`16 x 1024`, or the even/odd `16 x 512`) has rank below `12`. A successful proof sets `model.block_admissible_flag = 0`. `OPEN_PQ_TAB` and `OPEN_ANON_POOL_TAB` refuse a model whose flag is not `1`.
+
+## Token-2022 Custody
+
+`INIT_CONFIG` reads the `$DREGG` mint account directly. It rejects a mint with a freeze authority, a mint whose decimals differ from `InitConfigArgs.dregg_decimals`, and Token-2022 mint extensions that could interfere with bond custody (the list is in `crates/dreggference-program/src/cpi.rs`).
 
 ## Scope Boundaries
 
-- **Side-channel / traffic metadata:** Request timing and batch dimensions are visible to network observers unless fronted by padding or an anonymizing transport.
-- **Weight secrecy:** Model weights committed under `ptq1_merkle_root` are public to workers and watchers; confidentiality protects user prompts and activations, not hidden weights.
-- **Mainnet safety:** `RpcChainClient`, `scripts/localnet_validator_smoke.sh`, and `docs/app.js` refuse Solana Mainnet-Beta URLs and genesis hash `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`.
+- **Traffic metadata.** Request timing and batch dimensions are visible to network observers unless the transport pads or anonymizes them.
+- **Weights are public.** Confidentiality covers the client's prompts and activations. The weights committed under the model root are known to every worker and challenger.
+- **Classical components.** The PayWord payment path uses only hashes. The receipt and query-authorization signatures checked by `OPEN_BOND_DISPUTE` are Ed25519, and the `OPEN_ANON_POOL_TAB` attestation quorum is Ed25519.
+- **Mainnet.** `RpcChainClient`, `scripts/localnet_validator_smoke.sh`, `scripts/devnet_smoke.sh` and `docs/app.js` refuse Solana Mainnet-Beta URLs and the genesis hash `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`.

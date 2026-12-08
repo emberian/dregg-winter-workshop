@@ -1,22 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// Measured binaries, CU benchmarks, security profiles, and Lean 4 theorem inventory for dreggference.
+// Static data for the dreggference explorer: Devnet addresses, compute-unit figures with their
+// sources, the PayWord known-answer chain, stream profiles, and the Lean module inventory.
+// A `null` compute-unit figure renders as "not yet measured".
 window.DREGG_FIXTURES = {
   devnet: {
     rpcUrl: "https://api.devnet.solana.com",
     coreProgramId: "Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En",
     courtProgramId: "CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4",
-    dreggMint: "79fnZC4ktPh4vw3dEd1DnndkwiwFPr8v4bGa3UQxb2RD",
     txs: [
       { label: "INIT_CONFIG", sig: "V28ikbsMgR3DXr2UeSq9vqnFB3YEtFukonQHUPYznTbJLU6hF4rmK5uL3uqkvfmdFkv3HB3wpoJgx47v2MDJLHD", cu: 11069, note: "ProtocolConfig + OperatorRegistry" },
-      { label: "REGISTER_MODEL (2-layer Manifest)", sig: "4ySFtULDSaKW2ZypmjzMzmWoNMUV182QPmir68DvcgRMAcPTgLabB2w4pAGZzen7qxskTXUm5rMBrSada3BCUWyU", cu: 11083, note: "136 B DRGMODL2 (2 matrices)" },
-      { label: "OPEN_CHANNEL ($DREGG tx 1/2)", sig: "2P2pprxYRaevsZw9t4WtFVrwobTx1rdsF4QEcjmmMgb3CcTyUAJEk8Pfpkqw6hGEKsqZRGAYnaSocXhiDZC6GsBy", cu: 28284, note: "DRGCHN01 + Token-2022 escrow" },
-      { label: "CHECKPOINT_OR_CLOSE (tx 2/2)", sig: "4zvLeyp8tBNQCyGfmG9JkHN8m4vs5vzYJUBkqPxtjXwH1uxX6QSerY7E99fWNCBMR2p4pXPaTw1fWkwGydSfqGwu", cu: 42264, note: "3 DRGBIN01 prompts · 0% cut · rent refunded" },
-      { label: "DISPUTE_CHANNEL_PROJECTION", sig: "2bKMsdkoeAE4AEEzwcss8ezuCGCpWT7bAYn3ptWvHJPck4JtKLS7LvfsfR2HX1RGmsfTGShDcDDsZN1yT94BV6if", cu: 28789, note: "2-layer manifest proof + PTJ1 CPI" },
-      { label: "PTJ1 RESOLVE_CELL (K=5120)", sig: "3q8asgwvxPxsTRLQvbkkJLbBXZX1sdveDnHiMPfFez8A5KCprhzfsqNQTUn5eNMdCFNyzrcRAUJvUmfMnWUrcWDH", cu: 132110, note: "1-trit cheat convicted (col 17)" },
-      { label: "SLASH_FROM_CHANNEL_DISPUTE", sig: "5dsMRtDNh9C7jvihCdpBY85tr9x9H262iWpqmDYRRgKhWWfYYccct7wqM6as3SZfpoDMmG5YQzJ6YYvAzwYQUY3u", cu: 32145, note: "50/50 12.5k/12.5k $DREGG slash" },
-      { label: "CLOSE (PTC1 + PTJ1)", sig: "5PRSd7pC29VLECsuhjGPucU7bwJXVzTjY6PaYK2QMz8cLiuF9p9yitNu9QLHdoMU3bUyENXtbG1KkngqFWXDpWq4", cu: null, note: "100% court rent reclaimed" },
+      { label: "REGISTER_MODEL", sig: "4ySFtULDSaKW2ZypmjzMzmWoNMUV182QPmir68DvcgRMAcPTgLabB2w4pAGZzen7qxskTXUm5rMBrSada3BCUWyU", cu: 11083, note: "ModelManifest with num_layers = 2" },
+      { label: "BOND_OPERATOR", sig: "3F2F8w2VEwcSJFyxLgq4ZniLuiuiBswdkVJw72Xe8RMhH2hMmtwwhDBjJkQYU3SDcUrQreG8T57SRhFb83UWyFoo", cu: 18837, note: "Token-2022 $DREGG operator bond" },
     ],
   },
+  // The binaries deployed at these Devnet addresses; they are not builds of this tree.
   programs: [
     {
       name: "dreggference-program",
@@ -24,9 +21,7 @@ window.DREGG_FIXTURES = {
       artifact: "dreggference_program.so",
       bytes: 149624,
       sha256: "86a91a428b3a16a0b6d26ccbf56251279b8a05ac408c74989facbcadcb67c7d7",
-      heap: "0 B (no_std, pinocchio::no_allocator!, SBPFv3)",
       rentSol: "0.385727275 SOL (Devnet)",
-      opcodes: "14 (0..=6 core + single-PDA ModelManifest, 7..=13 DRGCHN01 channels)",
     },
     {
       name: "dreggference-col-dispute",
@@ -34,50 +29,66 @@ window.DREGG_FIXTURES = {
       artifact: "dreggference_col_dispute.so",
       bytes: 41824,
       sha256: "5b8370758573ece67b3563d373b01ea3acbd53d5677027e0d1f245c3e51af067",
-      heap: "0 B (no_std, pinocchio::no_allocator!, SBPFv3)",
       rentSol: "0.108142275 SOL (Devnet)",
-      opcodes: "7 (PTJ1 / PTC1 multi-width K in {5120, 6144, 10240, 17408})",
     },
   ],
+  // Same rows and sources as docs/CU_BENCHMARKS.md.
   cu: [
-    { op: "INIT_CONFIG (op 0)", litesvm: 9569, devnet: 11069, note: "Rejects freeze_authority != None on $DREGG mint" },
-    { op: "REGISTER_MODEL 2-layer / 401-mat Manifest (op 1)", litesvm: 6572, devnet: 11083, note: "136 B DRGMODL2 commits 1..=512 matrices under 1 PDA" },
-    { op: "BOND_OPERATOR (op 2)", litesvm: 18760, devnet: 18837, note: "Token-2022 vault + Sybil-capped reputation weight" },
-    { op: "OPEN_CHANNEL $DREGG (op 7)", litesvm: 23719, devnet: 28284, note: "Tx #1 of 2; requires block_admissible_flag == 1" },
-    { op: "CHECKPOINT_OR_CLOSE (op 8)", litesvm: 43085, devnet: 42264, note: "Tx #2 of 2; 2-of-2 Ed25519 over 127 B state; 0% cut in $DREGG" },
-    { op: "FORCE_CLOSE_FINALIZE (op 10)", litesvm: 2382, devnet: 12882, note: "Reclaims 100% rent after challenge + open window" },
-    { op: "DISPUTE_CHANNEL Manifest K=5120 (op 11)", litesvm: 26438, devnet: 28789, note: "SHA-256 manifest proof + WorkerAttest + PTJ1 CPI" },
-    { op: "DISPUTE_CHANNEL 401-mat Layered K=17408 (op 11)", litesvm: 26599, devnet: null, note: "9-sib layer_root + 9-sib manifest proof + wide 202 B PTJ1 CPI" },
-    { op: "PTJ1 resolve_cell K=5120 (col-dispute op 4)", litesvm: 132089, devnet: 132110, note: "Exact single-column ternary dot product mod Q5 (40 tiles)" },
-    { op: "PTJ1 resolve_cell K=17408 (col-dispute op 4)", litesvm: 443275, devnet: null, note: "Exact single-column ternary dot product mod Q5 (136 tiles)" },
-    { op: "SLASH_FROM_CHANNEL_DISPUTE (op 12)", litesvm: 34905, devnet: 32145, note: "50/50 bounty/treasury bond slash + DRGCSL01 single-slash PDA" },
-    { op: "DISPUTE_WINNING_TILE H_128 1-mat / 401-mat (op 6)", litesvm: 673868, devnet: null, note: "Zero-alloc exact Kronecker unfolding rank (< 12) on manifest PDA" },
-    { op: "DISPUTE_WINNING_TILE honest reject (full Kron)", litesvm: 256442, devnet: null, note: "Early exit at column 12; zero Keccak calls" },
+    { op: "INIT_CONFIG (op 0)", litesvm: "9,569", devnet: "11,069", note: "svm_e2e CU[init_config]; linked Devnet tx" },
+    { op: "REGISTER_MODEL (op 1)", litesvm: "6,572", devnet: "11,083", note: "svm_e2e CU[register_model]; linked Devnet tx" },
+    { op: "BOND_OPERATOR (op 2)", litesvm: "18,760", devnet: "18,837", note: "svm_e2e CU[bond_operator]; linked Devnet tx" },
+    { op: "DISPUTE_WINNING_TILE (op 6), inadmissible H_128, 1 matrix / 401-matrix manifest", litesvm: "671,950 / 673,868", devnet: null, note: "svm_e2e CU[dispute_winning_tile ...]" },
+    { op: "DISPUTE_WINNING_TILE (op 6), honest tile rejected, selector 0 / 14", litesvm: "534,645 / 256,442", devnet: null, note: "svm_e2e CU[dispute_winning_tile honest reject sel=..]" },
+    { op: "OPEN_BOND_DISPUTE (op 14)", litesvm: null, devnet: null, note: "printed by svm_e2e" },
+    { op: "SETTLE_BOND_SLASH (op 15)", litesvm: null, devnet: null, note: "printed by svm_e2e" },
+    { op: "RELEASE_BOND_DISPUTE (op 16)", litesvm: null, devnet: null, note: "" },
+    { op: "OPEN_ANON_POOL_TAB (op 19)", litesvm: null, devnet: null, note: "" },
+    { op: "Ed448 identity and fraud slashing (ops 22..=25)", litesvm: "<= 1,350,000 per tx", devnet: null, note: "bound asserted by svm_e2e (TX_CU_BUDGET)" },
+    { op: "OPEN_PQ_TAB (op 26), SOL", litesvm: null, devnet: null, note: "" },
+    { op: "OPEN_PQ_TAB (op 26), Token-2022 / SPL", litesvm: null, devnet: null, note: "" },
+    { op: "CLAIM_PQ_TAB_TICKS (op 27), SOL", litesvm: null, devnet: null, note: "hashing alone: 137 CU per step (derived)" },
+    { op: "CLAIM_PQ_TAB_TICKS (op 27), Token-2022 / SPL", litesvm: null, devnet: null, note: "hashing alone: 137 CU per step (derived)" },
+    { op: "INITIATE_TAB_EXPIRY (op 28)", litesvm: null, devnet: null, note: "" },
+    { op: "FINALIZE_TAB_EXPIRY (op 29)", litesvm: null, devnet: null, note: "" },
+    { op: "Dispute58 court, every round", litesvm: "< 50,000", devnet: null, note: "bound asserted by svm_dispute58 (ROUND_CU_CEILING)" },
   ],
-  courtWidths: [
-    { k: 5120, tiles: 40, caseBytes: 198, cacheBytes: 1216, maxAbsAcc: "2.81e14", ratioOfI64: "0.003%" },
-    { k: 6144, tiles: 48, caseBytes: 202, cacheBytes: 1440, maxAbsAcc: "3.38e14", ratioOfI64: "0.004%" },
-    { k: 10240, tiles: 80, caseBytes: 202, cacheBytes: 2336, maxAbsAcc: "5.63e14", ratioOfI64: "0.006%" },
-    { k: 17408, tiles: 136, caseBytes: 202, cacheBytes: 3904, maxAbsAcc: "9.57e14", ratioOfI64: "0.010%" },
-  ],
+  // Known answers of `dregg-tab` (`payword_step_is_sol_keccak256_single_block`):
+  // H(x) = Keccak256("DTABPW01" || tab_id || chain_id || x), chain = [H^1(seed), H^2(seed), H^3(seed)].
+  paywordKat: {
+    tabId: "1111111111111111111111111111111111111111111111111111111111111111",
+    chainId: "2222222222222222222222222222222222222222222222222222222222222222",
+    seed: "3333333333333333333333333333333333333333333333333333333333333333",
+    chain: [
+      "f1fa36341892a076343dc72bc718bfc0ff295439be1ae69ae1e6a7d98fbd7c15",
+      "829270354d8d822ff30ee240d487307f67197ec9f2d144daf73f39b6ed37ae9d",
+      "b8a3c53a127a0aaa0a6cceeac4797ee09cb84ebea29c242a2cbab7b365fb5230",
+    ],
+    keccakEmpty: "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+  },
+  // `StreamReinsPireProfile::{params, security}` and `StreamParams::upload_bytes_per_row`.
   securityProfiles: [
     {
       tier: "Everyday80 (default)",
       flag: "--security 80",
-      stream: "n=2048, q~2^54, z=2^14, ell=4 (54.0 KiB packed KSK, DRGBIN01 b*-only 14 KiB downlink, 85.6b Q-Core-SVP)",
-      tch1: "D=1536 (Q5) / D=1216 (Q4) (rejects D < 1216 without --allow-insecure-test-dim)",
+      params: "n = 2048, q_bits = 58, z_bits = 8, ell = 8",
+      security: "92.2-bit classical, 80.1-bit quantum",
+      upload: "118,784 B (116.0 KiB)",
     },
     {
-      tier: "Standard128 (opt-in)",
+      tier: "Standard128",
       flag: "--security 128",
-      stream: "n=4096, q~2^54, z=2^14, ell=4 (108.0 KiB packed KSK, >=128b Q-Core-SVP)",
-      tch1: "D=2560 (Q5 / Q4)",
+      params: "n = 4096, q_bits = 58, z_bits = 8, ell = 8",
+      security: "234.2-bit classical, 202.2-bit quantum",
+      upload: "237,568 B (232.0 KiB)",
     },
   ],
+  // The modules imported by lean/Dreggference.lean.
   leanModules: [
-    { file: "lean/Dreggference/Tactics.lean", proves: "Reusable arithmetic, LE byte-codec injectivity, and binary Merkle fold uniqueness helpers" },
-    { file: "lean/Dreggference/VaultInvariants.lean", proves: "Exact wire lengths (178 B config, 148 B bond, 136 B ModelRecord), channel & slash conservation, 0% $DREGG treasury cut, advancing-slot unbond non-evasion, isqrt reputation 4x ceiling" },
-    { file: "lean/Dreggference/Channel.lean", proves: "DRGCHN01 monotonic seq, cum_fee <= deposit_cap, refund conservation, deleted-nonce non-reopenability, single-slash-per-statement, single-PDA ModelManifest binding via explicit constructive collision extractors (Everyday80 & Standard128, 401 matrices in 9 siblings = 288 B)" },
-    { file: "lean/Dreggference/ColDispute.lean", proves: "PTJ1 / PTC1 layout sizes (198 B / 202 B), exact ternary dot-product mod Q5 across all 4 Bonsai widths K in {5120, 6144, 10240, 17408} with zero i64 overflow" },
+    { file: "lean/Dreggference/Tactics.lean", proves: "Shared arithmetic, fixed-width little-endian codec, and Merkle fold helpers" },
+    { file: "lean/Dreggference/VaultInvariants.lean", proves: "Operator bond vault: fee and slash split conservation, dispute locks on withdrawal, reputation weight bounds" },
+    { file: "lean/Dreggference/TabEscrow.lean", proves: "DRGTAB01 escrow state machine" },
+    { file: "lean/Dreggference/Manifest.lean", proves: "ModelManifest Merkle binding" },
+    { file: "lean/Dreggference/ColDispute.lean", proves: "Dispute58 column court arithmetic and Ed448 slashing bounds" },
+    { file: "lean/Dreggference/EnclaveQuorum.lean", proves: "Attested shard quorum: measurement pinning, failure-domain caps, unique decoding" },
   ],
 };

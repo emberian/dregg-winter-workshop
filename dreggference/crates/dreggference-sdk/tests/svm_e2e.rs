@@ -4,14 +4,19 @@
 
 use std::path::PathBuf;
 
-use dreggference_sdk::channel::{
-    anon_pool_open_lookup_addresses, bond_dispute_record_pda, build_open_anon_pool_v0_tx,
-    dispute_record_pda, encode_address_lookup_table_account, ix_channel_signatures,
-    ix_checkpoint_channel, ix_dispute_channel, ix_ed25519, ix_force_close_finalize,
-    ix_force_close_init, ix_open_anon_pool_channel, ix_open_bond_dispute, ix_open_channel,
-    ix_release_bond_dispute, ix_slash_channel_dispute, ix_settle_bond_slash, ix_stream_receipt_sig,
-    ix_verified_open_attestation, opslash_pda, slashed_pda, ChannelKeys, ChannelToken, Payees,
-    ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+use dreggference_sdk::bond_dispute::{
+    bond_dispute_record_pda, ix_open_bond_dispute, ix_release_bond_dispute, ix_settle_bond_slash,
+    ix_stream_receipt_sig, opslash_pda,
+};
+use dreggference_sdk::pool_tab::{
+    anon_pool_open_lookup_addresses, build_open_anon_pool_v0_tx,
+    encode_address_lookup_table_account, ix_open_anon_pool_tab, ix_verified_open_attestation,
+    pool_payword_chain, pool_tab_address, ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+};
+use dreggference_sdk::pq_tab::{
+    compounding_worker_payee, ix_claim_pq_tab_ticks, ix_finalize_tab_expiry,
+    ix_initiate_tab_expiry, ix_open_pq_tab, pq_tab_chain_id, pq_tab_claim_checkpoints, pq_tab_pda,
+    pq_tab_vault_pda, tab_token, TabPayees, TabToken,
 };
 use dreggference_sdk::{
     anon_pool_pda, anon_pool_vault_pda, config_pda, d58_open_statement_message,
@@ -24,10 +29,10 @@ use dreggference_sdk::{
     ix_register_stream_model, ix_request_unbond, ix_rotate_pool_attester, ix_withdraw_unbond,
     ixs_init_anon_pool, loader_program_address, model_pda, operator_bond_pda, operator_vault_pda,
     pool_nullifier_pda, program_data_address, registry_pda, token_2022_program_address,
-    D58OpenDisputeArgs,
+    token_program_address, D58OpenDisputeArgs,
 };
 use dreggference_wire::anon_pool::{
-    spend_ticket_nonce, AnonPoolState, InitAnonPoolArgs, OpenAnonPoolChannelArgs, PoolAttester,
+    spend_ticket_nonce, AnonPoolState, InitAnonPoolArgs, OpenAnonPoolTabArgs, PoolAttester,
     PoolOpenClaim, PoolQuorumPolicy, RotatePoolAttesterArgs, ANON_POOL_DEPTH,
 };
 const POOL_VENDOR_INTEL_TDX: u8 = 1;
@@ -41,11 +46,6 @@ fn pack_attesters(entries: &[PoolAttester]) -> Vec<u8> {
     }
     out
 }
-use dreggference_wire::channel::{
-    manifest_tree, qauth_message, sha256, stream_attest_message, ChannelState, DisputeArgs,
-    DisputedReceipt, ManifestEntry, ManifestProof, OpenBondDisputeArgs, Projection, ReceiptMmr,
-    ReceiptSource, StreamReceipt, OPEN_WINDOW_SLOTS,
-};
 use dreggference_wire::col_dispute::dispute58::host::{
     build_b58_tree, build_prefix_coarse_q58, build_q58_tree, build_w_mat_tree, build_y58_tree,
     extract_fine_slice_q58, find_first_bad_fine_step, read_onchain_fine_sums, MerkleTree58,
@@ -64,6 +64,15 @@ use dreggference_wire::protocol::{
     COLUMN_REVIEW_SLOTS, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, ED448_FRAUD_FINDER_BPS,
     NATIVE_SOL_MINT,
 };
+use dreggference_wire::receipt::{
+    manifest_tree, qauth_message, sha256, stream_attest_message, ManifestEntry, ManifestProof,
+    OpenBondDisputeArgs, StreamReceipt,
+};
+use dreggference_wire::tab_escrow::{
+    ClaimPqTabArgs, OpenPqTabArgs, PoolTabTerms, TabEscrow, TabEscrowStatus, MAX_CLAIM_STEP_TICKS,
+    MIN_CLAIM_GRACE_SLOTS,
+};
+use dreggference_wire::tab_voucher::{payword_iterate, CheckpointedTabPayer, TabTickVerifier};
 use ed25519_dalek::{Signer as EdSigner, SigningKey};
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -168,6 +177,17 @@ fn set_token_mint(
     decimals: u8,
     freeze_authority: COption<Address>,
 ) {
+    set_token_mint_in(svm, token_2022_program_address(), mint, decimals, freeze_authority);
+}
+
+/// Install `mint` as an initialized mint of `token_program` (SPL Token or Token-2022).
+fn set_token_mint_in(
+    svm: &mut LiteSVM,
+    token_program: Address,
+    mint: Address,
+    decimals: u8,
+    freeze_authority: COption<Address>,
+) {
     let state = TokenMintState {
         mint_authority: COption::Some(Address::new_unique()),
         supply: 1_000_000_000_000_000,
@@ -182,7 +202,7 @@ fn set_token_mint(
         Account {
             lamports: 10_000_000,
             data,
-            owner: token_2022_program_address(),
+            owner: token_program,
             executable: false,
             rent_epoch: 0,
         },
@@ -191,6 +211,17 @@ fn set_token_mint(
 }
 
 fn create_token_account(svm: &mut LiteSVM, mint: Address, owner: Address, amount: u64) -> Address {
+    create_token_account_in(svm, token_2022_program_address(), mint, owner, amount)
+}
+
+/// Install a token account of `token_program` (SPL Token or Token-2022) holding `amount`.
+fn create_token_account_in(
+    svm: &mut LiteSVM,
+    token_program: Address,
+    mint: Address,
+    owner: Address,
+    amount: u64,
+) -> Address {
     let addr = Address::new_unique();
     let state = TokenAccountState {
         mint,
@@ -209,7 +240,7 @@ fn create_token_account(svm: &mut LiteSVM, mint: Address, owner: Address, amount
         Account {
             lamports: 10_000_000,
             data,
-            owner: token_2022_program_address(),
+            owner: token_program,
             executable: false,
             rent_epoch: 0,
         },
@@ -376,6 +407,130 @@ fn install_witness_account(svm: &mut LiteSVM, payload: &[u8]) -> Address {
     addr
 }
 
+/// Register `op`'s `OperatorNodeIdentity` and verify its proof of possession on chain. Returns
+/// the `OperatorId` an escrow paying `op` names as `worker_ed448_id`.
+fn verified_node_id(env: &mut TestEnv, op: &Keypair, seed: u8) -> [u8; 32] {
+    use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
+    use dreggference_wire::dregg_id::node::OperatorId;
+    use dreggference_wire::ed448_slash::job_state;
+    let sk = Ed448SigningKey::from_seed([seed; 57]);
+    let pq_root = [seed; 32];
+    let mut log = ed448_slash_e2e::CuLog::new("register_node_id");
+    assert_eq!(
+        ed448_slash_e2e::register(env, op, &sk, &sk, pq_root, &mut log),
+        job_state::ACCEPTED
+    );
+    OperatorId::derive(&sk.verifying_key(), &pq_root).0
+}
+
+/// One `DRGTAB01` escrow's off-chain parties: the payer's `PayWord` chain and the worker's
+/// verifier pinned to the same `(tab, chain_id, pay_root)`.
+struct TabSession {
+    tab: Address,
+    args: OpenPqTabArgs,
+    chain_id: [u8; 32],
+    payer: CheckpointedTabPayer,
+    worker: TabTickVerifier,
+}
+
+impl TabSession {
+    /// Terms and chain of an escrow from `payer` to `worker`, expiring `expiry_in` slots from
+    /// now. `tag` separates the nonce, allowance, and seed of escrows opened by one payer.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        env: &TestEnv,
+        payer: &Address,
+        worker: &Address,
+        worker_ed448_id: [u8; 32],
+        tag: u8,
+        model_id: u64,
+        max_ticks: u32,
+        unit_price: u64,
+        payment_decimals: u8,
+        expiry_in: u64,
+    ) -> Self {
+        let mut args = OpenPqTabArgs {
+            nonce: sha256(&[b"tab-nonce", &[tag]]),
+            allowance_id: sha256(&[b"tab-allowance", &[tag]]),
+            pay_root: [0; 32],
+            max_ticks,
+            unit_price,
+            expiry_slot: env.svm.get_sysvar::<Clock>().slot + expiry_in,
+            claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+            payer_pq_root: sha256(&[b"tab-payer-pq-root", &[tag]]),
+            worker_ed448_id,
+            model_id,
+            payment_decimals,
+        };
+        let tab = pq_tab_pda(&env.program_id, payer, &args.nonce).0;
+        let chain_id = pq_tab_chain_id(
+            &tab,
+            &args.allowance_id,
+            &args.payer_pq_root,
+            worker,
+            &args.worker_ed448_id,
+        );
+        let (payer, pay_root) = CheckpointedTabPayer::new(
+            tab.to_bytes(),
+            args.allowance_id,
+            chain_id,
+            max_ticks,
+            sha256(&[b"tab-pay-seed", &[tag]]),
+        )
+        .unwrap();
+        args.pay_root = pay_root;
+        let worker = TabTickVerifier::new(
+            tab.to_bytes(),
+            args.allowance_id,
+            chain_id,
+            pay_root,
+            max_ticks,
+            unit_price,
+            MAX_CLAIM_STEP_TICKS,
+        )
+        .unwrap();
+        Self {
+            tab,
+            args,
+            chain_id,
+            payer,
+            worker,
+        }
+    }
+
+    /// The payer releases `n` more ticks as `108 B` wire frames; the worker verifies each.
+    fn stream(&mut self, n: u32) {
+        for _ in 0..n {
+            let tick = self.payer.next_tick().unwrap();
+            assert_eq!(self.worker.verify_wire_tick(&tick.to_wire_bytes()), Ok(1));
+        }
+    }
+
+    /// The claims landing the worker's highest voucher on an escrow settled up to `settled_tick`.
+    fn checkpoints(&self, settled_tick: u32) -> Vec<ClaimPqTabArgs> {
+        pq_tab_claim_checkpoints(&self.chain_id, settled_tick, &self.worker.current_voucher())
+    }
+
+    /// The genuine preimage of `tick`, at or below the worker's highest verified tick.
+    fn preimage_at(&self, tick: u32) -> [u8; 32] {
+        let top = self.worker.current_voucher();
+        payword_iterate(&top.tab_id, &self.chain_id, top.preimage, top.tick - tick)
+    }
+}
+
+fn tab_escrow(svm: &LiteSVM, tab: &Address) -> TabEscrow {
+    TabEscrow::unpack(&svm.get_account(tab).expect("escrow exists").data).unwrap()
+}
+
+fn lamports(svm: &LiteSVM, addr: &Address) -> u64 {
+    svm.get_account(addr).map_or(0, |a| a.lamports)
+}
+
+fn is_closed(svm: &LiteSVM, addr: &Address) -> bool {
+    svm.get_account(addr)
+        .map_or(true, |a| a.lamports == 0 && a.data.is_empty())
+}
+
 #[test]
 fn init_config_rejects_freeze_authority_and_enforces_bond_unbond_reputation() {
     // 1. Mint with freeze_authority != None MUST be rejected at INIT_CONFIG.
@@ -503,7 +658,7 @@ fn init_config_rejects_freeze_authority_and_enforces_bond_unbond_reputation() {
 }
 
 #[test]
-fn zero_alloc_dispute_winning_tile_deactivates_h128_and_blocks_channel_open() {
+fn zero_alloc_dispute_winning_tile_deactivates_h128_and_blocks_open_pq_tab() {
     let mut env = setup_env();
     // 1. Register a model whose PTQ1_0 Merkle root commits an inadmissible Walsh-Hadamard H_128 tile
     //    (padded to K=5120, N=128 with the H_128 fixture tile at (0, 0) and a sibling chain).
@@ -577,24 +732,37 @@ fn zero_alloc_dispute_winning_tile_deactivates_h128_and_blocks_channel_open() {
     .unwrap();
     assert_eq!(model.block_admissible_flag, 0);
 
-    // Opening a channel on a deactivated model MUST be rejected.
+    // `OPEN_PQ_TAB` on a deactivated model MUST be rejected by the model admission check.
     let owner = Keypair::new();
     env.svm.airdrop(&owner.pubkey(), 2_000_000_000).unwrap();
-    let keys = ChannelKeys::new(
-        env.program_id,
-        Address::new_unique(),
-        env.operators[0].0.pubkey(),
-        owner.pubkey(),
+    let worker_kp = env.operators[0].0.insecure_clone();
+    let worker_ed448_id = verified_node_id(&mut env, &worker_kp, 0x31);
+    let blocked = TabSession::new(
+        &env,
+        &owner.pubkey(),
+        &worker_kp.pubkey(),
+        worker_ed448_id,
+        1,
         77,
-        env.svm.get_sysvar::<Clock>().slot,
+        1_000,
+        1_000,
+        9,
+        500,
     );
     let err = send_tx_err(
         &mut env.svm,
-        &[ix_open_channel(&keys, 1_000_000, None)],
+        &[ix_open_pq_tab(
+            &env.program_id,
+            &owner.pubkey(),
+            &worker_kp.pubkey(),
+            &blocked.args,
+            None,
+        )],
         &owner,
         &[&owner],
     );
-    expect_custom(&err, DreggError::ChannelDisputeInvalid);
+    expect_custom(&err, DreggError::PqTabInvalid);
+    assert!(is_closed(&env.svm, &blocked.tab));
 
     // 2. Honest admissible PTQ1_0 tile MUST be rejected by DISPUTE_WINNING_TILE.
     let honest_bundle = TileDisputeBundle::from_bytes(&FIXTURE_HONEST_PTQ1[32..]).unwrap();
@@ -616,6 +784,24 @@ fn zero_alloc_dispute_winning_tile_deactivates_h128_and_blocks_channel_open() {
         hidx >>= 1;
     }
     register_model(&mut env, 78, 5120, 128, hlevel[0]);
+    // The same terms on the admissible model open: the rejection above was the model's.
+    let admitted = OpenPqTabArgs {
+        model_id: 78,
+        ..blocked.args
+    };
+    send_tx(
+        &mut env.svm,
+        &[ix_open_pq_tab(
+            &env.program_id,
+            &owner.pubkey(),
+            &worker_kp.pubkey(),
+            &admitted,
+            None,
+        )],
+        &owner,
+        &[&owner],
+    );
+    assert_eq!(tab_escrow(&env.svm, &blocked.tab).model_id, 78);
     let mut hw = Vec::new();
     hw.extend_from_slice(&po.blocks);
     for &qv in &po.q {
@@ -655,179 +841,269 @@ fn zero_alloc_dispute_winning_tile_deactivates_h128_and_blocks_channel_open() {
     }
 }
 
+/// `OPEN_PQ_TAB` for `session`, funded from `owner` in lamports or in `token`.
+fn open_tab(
+    env: &mut TestEnv,
+    owner: &Keypair,
+    worker: &Address,
+    session: &TabSession,
+    token: Option<(TabToken, Address)>,
+) -> u64 {
+    send_tx(
+        &mut env.svm,
+        &[ix_open_pq_tab(&env.program_id, &owner.pubkey(), worker, &session.args, token)],
+        owner,
+        &[owner],
+    )
+}
+
+/// One `CLAIM_PQ_TAB_TICKS` checkpoint, submitted by the config authority (claims are
+/// permissionless), under the full compute budget.
+fn claim_ix(
+    env: &TestEnv,
+    session: &TabSession,
+    worker: &Address,
+    payees: &TabPayees,
+    token: Option<TabToken>,
+    args: &ClaimPqTabArgs,
+) -> [Instruction; 2] {
+    [
+        ix_compute_unit_limit(1_400_000),
+        ix_claim_pq_tab_ticks(
+            &env.program_id,
+            &session.tab,
+            worker,
+            session.args.model_id,
+            payees,
+            token,
+            args,
+        ),
+    ]
+}
+
+/// Land every checkpoint of the worker's highest voucher. Returns the largest claim's CU.
+fn claim_voucher(
+    env: &mut TestEnv,
+    session: &TabSession,
+    worker: &Address,
+    payees: &TabPayees,
+    token: Option<TabToken>,
+) -> u64 {
+    let settled = tab_escrow(&env.svm, &session.tab).settled_tick;
+    let authority = env.authority.insecure_clone();
+    let mut max_cu = 0;
+    for c in session.checkpoints(settled) {
+        let ixs = claim_ix(env, session, worker, payees, token, &c);
+        let cu = send_tx(&mut env.svm, &ixs, &authority, &[&authority]);
+        assert!(cu < 1_400_000, "a 4096-step sol_keccak256 checkpoint must fit one transaction");
+        max_cu = max_cu.max(cu);
+    }
+    max_cu
+}
+
+/// The claim rejections every funding kind shares, on an escrow settled below the worker's
+/// voucher: replay, forged preimage, a jump over the step cap, the other mint kind's account
+/// layout, and a payee the escrow does not commit to.
+fn assert_claim_rejections(
+    env: &mut TestEnv,
+    session: &mut TabSession,
+    worker: &Address,
+    payees: &TabPayees,
+    token: Option<TabToken>,
+    other_layout: Option<TabToken>,
+    wrong_worker_payee: Address,
+) {
+    let authority = env.authority.insecure_clone();
+    let settled = tab_escrow(&env.svm, &session.tab).settled_tick;
+    assert!(settled > 0);
+    let reject = |env: &mut TestEnv, ixs: [Instruction; 2], want: DreggError| {
+        let failed = send_tx_err(&mut env.svm, &ixs, &authority, &[&authority]);
+        expect_custom(&failed, want);
+    };
+
+    // A settled tick again, with its genuine preimage.
+    let replay = ClaimPqTabArgs { tick: settled, preimage: session.preimage_at(settled) };
+    let ixs = claim_ix(env, session, worker, payees, token, &replay);
+    reject(env, ixs, DreggError::PqTabClaimInvalid);
+
+    // One fresh tick with a forged preimage.
+    session.stream(1);
+    let honest = session.checkpoints(settled).pop().unwrap();
+    let mut forged = honest;
+    forged.preimage[7] ^= 1;
+    let ixs = claim_ix(env, session, worker, payees, token, &forged);
+    reject(env, ixs, DreggError::PqTabClaimInvalid);
+
+    // The honest tick with the account layout of the other mint kind, and to a foreign payee.
+    let ixs = claim_ix(env, session, worker, payees, other_layout, &honest);
+    reject(env, ixs, DreggError::MintMismatch);
+    let foreign = TabPayees { worker: wrong_worker_payee, ..*payees };
+    let ixs = claim_ix(env, session, worker, &foreign, token, &honest);
+    reject(env, ixs, DreggError::Unauthorized);
+
+    // A genuine preimage more than `MAX_CLAIM_STEP_TICKS` above the checkpoint.
+    session.stream(MAX_CLAIM_STEP_TICKS);
+    let top = session.worker.current_voucher();
+    let jump = ClaimPqTabArgs { tick: top.tick, preimage: top.preimage };
+    let ixs = claim_ix(env, session, worker, payees, token, &jump);
+    reject(env, ixs, DreggError::PqTabClaimInvalid);
+    assert_eq!(tab_escrow(&env.svm, &session.tab).settled_tick, settled);
+}
+
+/// Run the two-phase expiry of `session`'s escrow: neither phase can be entered early, the
+/// worker's outstanding voucher still lands while the escrow is expiring, and finalize closes
+/// the escrow. Returns the CU of `(initiate, finalize)`.
+fn expire_tab(
+    env: &mut TestEnv,
+    session: &TabSession,
+    worker: &Address,
+    payees: &TabPayees,
+    token: Option<TabToken>,
+    payer: &Address,
+    payer_token: Option<Address>,
+) -> (u64, u64) {
+    let authority = env.authority.insecure_clone();
+    let initiate = ix_initiate_tab_expiry(&env.program_id, &session.tab);
+    let finalize = ix_finalize_tab_expiry(
+        &env.program_id,
+        &session.tab,
+        payer,
+        token.zip(payer_token),
+    );
+    let early = send_tx_err(&mut env.svm, &[initiate.clone()], &authority, &[&authority]);
+    expect_custom(&early, DreggError::PqTabExpiryWindow);
+
+    warp_slot(&mut env.svm, session.args.expiry_slot + session.args.claim_grace_slots + 1);
+    let initiate_cu = send_tx(&mut env.svm, &[initiate.clone()], &authority, &[&authority]);
+    let twice = send_tx_err(&mut env.svm, &[initiate], &authority, &[&authority]);
+    expect_custom(&twice, DreggError::PqTabExpiryWindow);
+    let escrow = tab_escrow(&env.svm, &session.tab);
+    assert_eq!(escrow.status, TabEscrowStatus::Expiring as u8);
+
+    // The payer cannot cut the claim window: finalize is refused, the voucher still lands.
+    let early = send_tx_err(&mut env.svm, &[finalize.clone()], &authority, &[&authority]);
+    expect_custom(&early, DreggError::PqTabExpiryWindow);
+    claim_voucher(env, session, worker, payees, token);
+    assert_eq!(
+        tab_escrow(&env.svm, &session.tab).settled_tick,
+        session.worker.highest_tick()
+    );
+
+    warp_slot(&mut env.svm, escrow.expiry_initiated_slot + MIN_CLAIM_GRACE_SLOTS);
+    let finalize_cu = send_tx(&mut env.svm, &[finalize], &authority, &[&authority]);
+    assert!(is_closed(&env.svm, &session.tab), "escrow closed");
+    (initiate_cu, finalize_cu)
+}
+
 #[test]
-fn channel_10000_prompts_settle_in_2_txs_dregg_100pct_and_sol_85_15() {
+fn tab_10000_ticks_claim_in_3_checkpoints_dregg_100pct_compounded_sol_and_spl_85_15_with_refund() {
     let mut env = setup_env();
     let reg_cu = register_model(&mut env, 1, 5120, 128, bonsai_column::ROOT);
     println!("CU[register_model]: {reg_cu}");
-
-    // Part A: 10,000 prompts settled in 2 txs in $DREGG (100% worker, 0% treasury, auto-compound).
     let owner = Keypair::new();
     env.svm.airdrop(&owner.pubkey(), 5_000_000_000).unwrap();
+    let worker_kp = env.operators[0].0.insecure_clone(); // auto_compound == 1
+    let worker = worker_kp.pubkey();
+    let worker_ed448_id = verified_node_id(&mut env, &worker_kp, 0x41);
+    let bond_of = |env: &TestEnv| {
+        let data = env.svm.get_account(&operator_bond_pda(&env.program_id, &worker).0).unwrap().data;
+        OperatorBond::unpack(&data).unwrap()
+    };
+
+    // Part A: Token-2022 $DREGG. 10,000 ticks land in 3 checkpoints, 100% to the worker,
+    // auto-compounded into its bond vault, 0% treasury.
     let dregg_mint = dregg_mint_address();
+    let dregg = TabToken { mint: dregg_mint, token_program: token_2022_program_address() };
     let deposit = 20_000_000u64;
     let owner_dregg = create_token_account(&mut env.svm, dregg_mint, owner.pubkey(), deposit);
-    let user_sk = SigningKey::from_bytes(&[0x11; 32]);
-    let worker_kp = env.operators[0].0.insecure_clone(); // auto_compound == 1
-    let worker_sk = kp_signing_key(&worker_kp);
-    let keys = ChannelKeys::new(
-        env.program_id,
-        Address::new_from_array(user_sk.verifying_key().to_bytes()),
-        worker_kp.pubkey(),
-        owner.pubkey(),
-        1,
-        env.svm.get_sysvar::<Clock>().slot,
-    );
-    let tok = ChannelToken {
-        mint: dregg_mint,
-        token_program: token_2022_program_address(),
-    };
-    let open_cu = send_tx(
-        &mut env.svm,
-        &[ix_open_channel(&keys, deposit, Some((tok, owner_dregg, 6)))],
-        &owner,
-        &[&owner],
-    );
-    println!("CU[open_channel $DREGG]: {open_cu}");
+    let mut a = TabSession::new(&env, &owner.pubkey(), &worker, worker_ed448_id, 1, 1, 20_000, 1_000, 6, 2_000);
+    let open_cu = open_tab(&mut env, &owner, &worker, &a, Some((dregg, owner_dregg)));
+    println!("CU[open_pq_tab $DREGG]: {open_cu}");
+    let a_vault = pq_tab_vault_pda(&env.program_id, &a.tab).0;
+    assert_eq!((token_balance(&env.svm, &owner_dregg), token_balance(&env.svm, &a_vault)), (0, deposit));
+    let opened = tab_escrow(&env.svm, &a.tab);
+    assert_eq!(opened.payment_mint, dregg_mint.to_bytes());
+    assert_eq!(opened.payword_id, a.tab.to_bytes());
+    assert_eq!(tab_token(&opened, &dregg.token_program), Some(dregg));
 
-    // Simulate 10,000 off-chain prompt receipts accumulated in ReceiptMmr (0 on-chain txs).
-    let mut mmr = ReceiptMmr::default();
-    let mut last_leaf = [0u8; 32];
-    for seq in 1..=10_000u64 {
-        last_leaf = sha256(&[b"prompt-leaf", &seq.to_le_bytes()]);
-        mmr.push(sha256, &last_leaf);
-    }
-    let final_fee = 10_000 * 1_000; // 10,000,000 atomic $DREGG (10.0 $DREGG)
-    let state = ChannelState {
-        seq: 10_000,
-        cum_fee: final_fee,
-        settled_mmr_root: mmr.root(sha256),
-        receipt_leaf: last_leaf,
-    };
-    let msg = state.message(keys.address().as_array());
-    let u_sig = user_sk.sign(&msg).to_bytes();
-    let w_sig = worker_sk.sign(&msg).to_bytes();
+    a.stream(10_000);
+    assert_eq!(a.checkpoints(0).len(), 3);
+    let bond_vault = operator_vault_pda(&env.program_id, &worker).0;
+    assert_eq!(compounding_worker_payee(&env.program_id, &worker), bond_vault);
+    let a_payees = TabPayees { worker: bond_vault, treasury: env.treasury_dregg, royalty: env.treasury_dregg };
+    let (vault_before, treas_before, bond_before) =
+        (token_balance(&env.svm, &bond_vault), token_balance(&env.svm, &env.treasury_dregg), bond_of(&env));
+    let claim_cu = claim_voucher(&mut env, &a, &worker, &a_payees, Some(dregg));
+    println!("CU[claim_pq_tab_ticks $DREGG, 4096-step checkpoint]: {claim_cu}");
+    let paid = 10_000 * 1_000;
+    assert_eq!(tab_escrow(&env.svm, &a.tab).settled_tick, 10_000);
+    assert_eq!(token_balance(&env.svm, &bond_vault), vault_before + paid);
+    assert_eq!(token_balance(&env.svm, &env.treasury_dregg), treas_before, "0% protocol cut in $DREGG");
+    assert_eq!(token_balance(&env.svm, &a_vault), deposit - paid);
+    let bond_after = bond_of(&env);
+    assert_eq!(bond_after.bonded_amount, bond_before.bonded_amount + paid);
+    assert!(bond_after.reputation_weight >= bond_before.reputation_weight);
 
-    // Advance past OPEN_WINDOW_SLOTS so close is permitted (replay protection).
-    let slot = env.svm.get_sysvar::<Clock>().slot;
-    warp_slot(&mut env.svm, slot + OPEN_WINDOW_SLOTS + 1);
+    assert_claim_rejections(&mut env, &mut a, &worker, &a_payees, Some(dregg), None, owner_dregg);
+    let (init_cu, fin_cu) =
+        expire_tab(&mut env, &a, &worker, &a_payees, Some(dregg), &owner.pubkey(), Some(owner_dregg));
+    println!("CU[initiate_tab_expiry $DREGG]: {init_cu}");
+    println!("CU[finalize_tab_expiry $DREGG]: {fin_cu}");
+    // Every tick the worker verified was paid; the rest of the deposit is back with the payer.
+    let earned = u64::from(a.worker.highest_tick()) * 1_000;
+    assert_eq!(token_balance(&env.svm, &bond_vault), vault_before + earned);
+    assert_eq!(token_balance(&env.svm, &owner_dregg), deposit - earned);
+    assert!(is_closed(&env.svm, &a_vault), "token vault closed");
 
-    let vault = operator_vault_pda(&env.program_id, &worker_kp.pubkey()).0;
-    let vault_before = token_balance(&env.svm, &vault);
-    let treas_before = token_balance(&env.svm, &env.treasury_dregg);
-    let owner_lamports_before = env.svm.get_account(&owner.pubkey()).unwrap().lamports;
-
-    let payees = Payees {
-        worker: vault,
-        treasury: env.treasury_dregg,
-        royalty: env.treasury_dregg,
-        token: Some(tok),
-    };
-    let close_cu = send_tx(
-        &mut env.svm,
-        &[
-            ix_channel_signatures(&keys, &state, &u_sig, &w_sig),
-            ix_checkpoint_channel(&keys, &state, &payees, true, Some(owner_dregg)),
-        ],
-        &worker_kp,
-        &[&worker_kp],
-    );
-    println!("CU[settle_and_close 10000 prompts $DREGG]: {close_cu}");
-
-    assert_eq!(token_balance(&env.svm, &vault), vault_before + final_fee);
-    assert_eq!(
-        token_balance(&env.svm, &env.treasury_dregg),
-        treas_before,
-        "0% protocol cut in $DREGG"
-    );
-    assert_eq!(token_balance(&env.svm, &owner_dregg), deposit - final_fee);
-    assert!(env.svm.get_account(&keys.address()).is_none(), "channel closed");
+    // Part B: SOL lamports split 85% worker / 15% treasury (royalty 0).
+    let mut b = TabSession::new(&env, &owner.pubkey(), &worker, worker_ed448_id, 2, 1, 10_000, 100, 9, 2_000);
+    let open_cu = open_tab(&mut env, &owner, &worker, &b, None);
+    println!("CU[open_pq_tab SOL]: {open_cu}");
+    assert!(tab_escrow(&env.svm, &b.tab).is_native_sol());
+    b.stream(4_000);
+    let b_payees = TabPayees { worker, treasury: env.treasury_pk, royalty: env.treasury_pk };
+    let (w_before, t_before, tab_before) =
+        (lamports(&env.svm, &worker), lamports(&env.svm, &env.treasury_pk), lamports(&env.svm, &b.tab));
+    let claim_cu = claim_voucher(&mut env, &b, &worker, &b_payees, None);
+    println!("CU[claim_pq_tab_ticks SOL, 4000-step checkpoint]: {claim_cu}");
+    assert_eq!(lamports(&env.svm, &worker), w_before + 340_000);
+    assert_eq!(lamports(&env.svm, &env.treasury_pk), t_before + 60_000);
+    assert_eq!(lamports(&env.svm, &b.tab), tab_before - 400_000, "exact lamport conservation");
+    assert_claim_rejections(&mut env, &mut b, &worker, &b_payees, None, Some(dregg), owner.pubkey());
+    let owner_before = lamports(&env.svm, &owner.pubkey());
+    let (init_cu, fin_cu) = expire_tab(&mut env, &b, &worker, &b_payees, None, &owner.pubkey(), None);
+    println!("CU[initiate_tab_expiry SOL]: {init_cu}");
+    println!("CU[finalize_tab_expiry SOL]: {fin_cu}");
+    let unclaimed = u64::from(10_000 - b.worker.highest_tick()) * 100;
     assert!(
-        env.svm.get_account(&owner.pubkey()).unwrap().lamports > owner_lamports_before,
-        "100% rent reclaimed to owner"
+        lamports(&env.svm, &owner.pubkey()) > owner_before + unclaimed,
+        "unclaimed deposit and rent refunded to the payer"
     );
 
-    // Reopening the deleted channel's nonce MUST fail (prevents signature replay).
-    let reopen_err = send_tx_err(
-        &mut env.svm,
-        &[ix_open_channel(&keys, 1_000_000, None)],
-        &owner,
-        &[&owner],
-    );
-    expect_custom(&reopen_err, DreggError::ChannelWindow);
-
-    // Part B: SOL channel verifies 85% worker / 15% treasury + force-close lifecycle.
-    let sol_keys = ChannelKeys::new(
-        env.program_id,
-        Address::new_from_array(user_sk.verifying_key().to_bytes()),
-        worker_kp.pubkey(),
-        owner.pubkey(),
-        1,
-        env.svm.get_sysvar::<Clock>().slot,
-    );
-    send_tx(
-        &mut env.svm,
-        &[ix_open_channel(&sol_keys, 1_000_000, None)],
-        &owner,
-        &[&owner],
-    );
-    let sol_state = ChannelState {
-        seq: 1,
-        cum_fee: 400_000,
-        settled_mmr_root: [0x22; 32],
-        receipt_leaf: [0x33; 32],
-    };
-    let smsg = sol_state.message(sol_keys.address().as_array());
-    let su = user_sk.sign(&smsg).to_bytes();
-    let sw = worker_sk.sign(&smsg).to_bytes();
-    let w_sol_before = env.svm.get_account(&worker_kp.pubkey()).unwrap().lamports;
-    let t_sol_before = env.svm.get_account(&env.treasury_pk).unwrap().lamports;
-    let sol_payees = Payees {
-        worker: worker_kp.pubkey(),
-        treasury: env.treasury_pk,
-        royalty: env.treasury_pk,
-        token: None,
-    };
-    send_tx(
-        &mut env.svm,
-        &[
-            ix_channel_signatures(&sol_keys, &sol_state, &su, &sw),
-            ix_force_close_init(&sol_keys, &owner.pubkey(), Some((&sol_state, &sol_payees))),
-        ],
-        &owner,
-        &[&owner],
-    );
-    assert_eq!(
-        env.svm.get_account(&worker_kp.pubkey()).unwrap().lamports,
-        w_sol_before + 340_000
-    );
-    assert_eq!(
-        env.svm.get_account(&env.treasury_pk).unwrap().lamports,
-        t_sol_before + 60_000
-    );
-    // Stale seq must be rejected.
-    let stale_err = send_tx_err(
-        &mut env.svm,
-        &[
-            ix_channel_signatures(&sol_keys, &sol_state, &su, &sw),
-            ix_checkpoint_channel(&sol_keys, &sol_state, &sol_payees, false, None),
-        ],
-        &owner,
-        &[&owner],
-    );
-    expect_custom(&stale_err, DreggError::ChannelStateInvalid);
-
-    // Finalize force-close after challenge + open window.
-    let cur = env.svm.get_sysvar::<Clock>().slot;
-    warp_slot(&mut env.svm, cur + OPEN_WINDOW_SLOTS + 20);
-    let fc_cu = send_tx(
-        &mut env.svm,
-        &[ix_force_close_finalize(&sol_keys, None)],
-        &owner,
-        &[&owner],
-    );
-    println!("CU[force_close_finalize]: {fc_cu}");
-    assert!(env.svm.get_account(&sol_keys.address()).is_none());
+    // Part C: a plain SPL Token mint splits 85/15 through token accounts and never compounds.
+    let spl_program = token_program_address();
+    let spl_mint = Address::new_unique();
+    set_token_mint_in(&mut env.svm, spl_program, spl_mint, 6, COption::None);
+    let spl = TabToken { mint: spl_mint, token_program: spl_program };
+    let owner_spl = create_token_account_in(&mut env.svm, spl_program, spl_mint, owner.pubkey(), 1_000_000);
+    let worker_spl = create_token_account_in(&mut env.svm, spl_program, spl_mint, worker, 0);
+    let treasury_spl = create_token_account_in(&mut env.svm, spl_program, spl_mint, env.treasury_pk, 0);
+    let mut c = TabSession::new(&env, &owner.pubkey(), &worker, worker_ed448_id, 3, 1, 10_000, 100, 6, 2_000);
+    let open_cu = open_tab(&mut env, &owner, &worker, &c, Some((spl, owner_spl)));
+    println!("CU[open_pq_tab SPL]: {open_cu}");
+    c.stream(4_000);
+    let c_payees = TabPayees { worker: worker_spl, treasury: treasury_spl, royalty: treasury_spl };
+    let bond_before = bond_of(&env).bonded_amount;
+    let claim_cu = claim_voucher(&mut env, &c, &worker, &c_payees, Some(spl));
+    println!("CU[claim_pq_tab_ticks SPL, 4000-step checkpoint]: {claim_cu}");
+    assert_eq!(token_balance(&env.svm, &worker_spl), 340_000);
+    assert_eq!(token_balance(&env.svm, &treasury_spl), 60_000);
+    assert_eq!(bond_of(&env).bonded_amount, bond_before, "only $DREGG compounds");
+    assert_claim_rejections(&mut env, &mut c, &worker, &c_payees, Some(spl), None, owner_spl);
+    expire_tab(&mut env, &c, &worker, &c_payees, Some(spl), &owner.pubkey(), Some(owner_spl));
+    let earned = u64::from(c.worker.highest_tick()) * 100;
+    assert_eq!(token_balance(&env.svm, &worker_spl) + token_balance(&env.svm, &treasury_spl), earned);
+    assert_eq!(token_balance(&env.svm, &owner_spl), 1_000_000 - earned);
 }
 
 /// Deterministic synthetic Case B `Dispute58` matrix + witness bundle (`K = 512`, `N = 128`, `m = 2`).
@@ -1045,7 +1321,7 @@ impl SyntheticDispute58Fixture {
 }
 
 #[test]
-fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
+fn bond_dispute58_cpi_slash_release_and_honest_worker_isolation() {
     let mut env = setup_env();
     warp_slot(&mut env.svm, 200);
 
@@ -1090,7 +1366,7 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
     let client_pk = client_sk.verifying_key().to_bytes();
 
     let receipt = StreamReceipt {
-        channel: [0u8; 32],
+        tab: [0u8; 32],
         worker: worker_kp.pubkey().to_bytes(),
         model_id: 77,
         matrix_idx: 0,
@@ -1106,7 +1382,7 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
     let digest = receipt.digest(sha256);
     let worker_sig = worker_sk.sign(&stream_attest_message(&digest)).to_bytes();
     let qauth_msg = qauth_message(
-        &receipt.channel,
+        &receipt.tab,
         receipt.seq,
         &receipt.query_root,
         &receipt.ksk_root,
@@ -1299,7 +1575,7 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
     let s_digest = stall_receipt.digest(sha256);
     let s_wsig = worker_sk.sign(&stream_attest_message(&s_digest)).to_bytes();
     let s_qauth = qauth_message(
-        &stall_receipt.channel,
+        &stall_receipt.tab,
         stall_receipt.seq,
         &stall_receipt.query_root,
         &stall_receipt.ksk_root,
@@ -1423,7 +1699,7 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
         &[&env.authority],
     );
     let honest_receipt = StreamReceipt {
-        channel: [0u8; 32],
+        tab: [0u8; 32],
         worker: honest_worker_kp.pubkey().to_bytes(),
         model_id: 78,
         matrix_idx: 0,
@@ -1441,7 +1717,7 @@ fn channel_dispute58_and_bond_dispute_cpi_slash_release_isolation() {
         .sign(&stream_attest_message(&h_digest))
         .to_bytes();
     let h_qauth = qauth_message(
-        &honest_receipt.channel,
+        &honest_receipt.tab,
         honest_receipt.seq,
         &honest_receipt.query_root,
         &honest_receipt.ksk_root,
@@ -1677,64 +1953,36 @@ fn single_pda_model_manifest_401_matrices_dispute58_and_winning_tile_negative_ch
         &[&env.authority],
     );
 
-    // Open a channel for model 42 and submit a `StreamReceipt` dispute via `DISPUTE_CHANNEL_PROJECTION`.
-    let owner = Keypair::new();
-    env.svm.airdrop(&owner.pubkey(), 10_000_000_000).unwrap();
+    // A worker-signed `StreamReceipt` on matrix #0 of model 42, disputed bond-direct through
+    // `OPEN_BOND_DISPUTE` with the manifest opening of the disputed matrix.
     let opener = Keypair::new();
     env.svm.airdrop(&opener.pubkey(), 10_000_000_000).unwrap();
     let opener_dregg =
         create_token_account(&mut env.svm, dregg_mint_address(), opener.pubkey(), 0);
-    let user_sk = SigningKey::from_bytes(&[0x77; 32]);
+    let client_sk = SigningKey::from_bytes(&[0x77; 32]);
+    let client_pk = client_sk.verifying_key().to_bytes();
     let worker_kp = env.operators[0].0.insecure_clone();
     let worker_sk = kp_signing_key(&worker_kp);
-    let keys = ChannelKeys::new(
-        env.program_id,
-        Address::new_from_array(user_sk.verifying_key().to_bytes()),
-        worker_kp.pubkey(),
-        owner.pubkey(),
-        42,
-        env.svm.get_sysvar::<Clock>().slot,
-    );
-    send_tx(
-        &mut env.svm,
-        &[ix_open_channel(&keys, 1_000_000, None)],
-        &owner,
-        &[&owner],
-    );
+    let issued_slot = env.svm.get_sysvar::<Clock>().slot;
 
     let sr = StreamReceipt {
-        channel: keys.address().to_bytes(),
+        tab: [0u8; 32],
         worker: worker_kp.pubkey().to_bytes(),
         model_id: 42,
         matrix_idx: 0,
         m_rows: fix0.m_rows as u32,
         seq: 1,
-        issued_slot: 100,
+        issued_slot,
         query_root: fix0.q_tree.root(),
         ksk_root: [0u8; 32],
         y_root: fix0.y_tree.root(),
         b_star_root: fix0.b_tree.root(),
         fee: 1_000,
     };
-    let proj = Projection {
-        model_id: 42,
-        m: fix0.m_rows as u32,
-        n: fix0.dim_n as u32,
-        prompt_root: sr.query_root,
-        response_root: sr.b_star_root,
-    };
-    let stream_disp = DisputedReceipt::Stream {
-        receipt: sr,
-        projection: proj,
-    };
-    let receipt_leaf = stream_disp.leaf(sha256).unwrap();
-    let attest_msg = dreggference_wire::channel::attest_message(
-        keys.address().as_array(),
-        sr.seq,
-        &receipt_leaf,
-    );
-    let attest_sig = worker_sk.sign(&attest_msg).to_bytes();
     let digest = sr.digest(sha256);
+    let worker_sig = worker_sk.sign(&stream_attest_message(&digest)).to_bytes();
+    let qauth_msg = qauth_message(&sr.tab, sr.seq, &sr.query_root, &sr.ksk_root, issued_slot, sr.fee);
+    let client_sig = client_sk.sign(&qauth_msg).to_bytes();
     let (cpi_case, _) = dispute58_program_pda(
         &env.court_id,
         &env.program_id,
@@ -1742,129 +1990,72 @@ fn single_pda_model_manifest_401_matrices_dispute58_and_winning_tile_negative_ch
         &digest,
         &opener.pubkey(),
     );
-
-    // Negative check 1: cross-matrix substitution (matrix 0 receipt + matrix 337 manifest proof) MUST fail!
-    let bad_args = DisputeArgs {
-        source: ReceiptSource::Attested { seq: 1 },
-        receipt: stream_disp.clone(),
-        manifest: Some(ManifestProof {
-            entry: entries[337],
-            path: path_337.clone(),
-        }),
+    let bond_args = |manifest: Option<ManifestProof>| OpenBondDisputeArgs {
+        receipt: sr,
+        client_pubkey: client_pk,
+        min_slot: issued_slot,
+        manifest,
         h_manifest: None,
-    };
-    let bad_err = send_tx_err(
-        &mut env.svm,
-        &[
-            ix_ed25519(&[(worker_kp.pubkey().as_array(), &attest_sig, &attest_msg)]),
-            ix_dispute_channel(
-                &env.program_id,
-                &opener.pubkey(),
-                &keys.address(),
-                &worker_kp.pubkey(),
-                &env.court_id,
-                &cpi_case,
-                &bad_args,
-            ),
-        ],
-        &opener,
-        &[&opener],
-    );
-    expect_custom(&bad_err, DreggError::ChannelDisputeInvalid);
-
-    // Negative check 2: missing manifest proof on `num_layers > 1` MUST fail!
-    let missing_args = DisputeArgs {
-        source: ReceiptSource::Attested { seq: 1 },
-        receipt: stream_disp.clone(),
-        manifest: None,
-        h_manifest: None,
-    };
-    let miss_err = send_tx_err(
-        &mut env.svm,
-        &[
-            ix_ed25519(&[(worker_kp.pubkey().as_array(), &attest_sig, &attest_msg)]),
-            ix_dispute_channel(
-                &env.program_id,
-                &opener.pubkey(),
-                &keys.address(),
-                &worker_kp.pubkey(),
-                &env.court_id,
-                &cpi_case,
-                &missing_args,
-            ),
-        ],
-        &opener,
-        &[&opener],
-    );
-    expect_custom(&miss_err, DreggError::ChannelDisputeInvalid);
-
-    // Honest dispute on matrix #0 of the 401-matrix manifest -> CPI Dispute58 -> slash 50/50!
-    let good_args = DisputeArgs {
-        source: ReceiptSource::Attested { seq: 1 },
-        receipt: stream_disp.clone(),
-        manifest: Some(ManifestProof {
-            entry: entries[0],
-            path: path_0,
-        }),
-        h_manifest: None,
-    };
-    let disp_cu = send_tx(
-        &mut env.svm,
-        &[
-            ix_ed25519(&[(worker_kp.pubkey().as_array(), &attest_sig, &attest_msg)]),
-            ix_dispute_channel(
-                &env.program_id,
-                &opener.pubkey(),
-                &keys.address(),
-                &worker_kp.pubkey(),
-                &env.court_id,
-                &cpi_case,
-                &good_args,
-            ),
-        ],
-        &opener,
-        &[&opener],
-    );
-    println!("CU[dispute_channel_projection ModelManifest 401-mat Dispute58]: {disp_cu}");
-    // Post b* opening on court, then drive Case B to SlashWorker!
-    send_tx(
-        &mut env.svm,
-        &[dreggference_sdk::ix_d58_open_bstar(
-            &env.court_id,
-            &cpi_case,
-            &opener.pubkey(),
+        b_star_opening: Some((
             fix0.row_t as u32,
             fix0.col_j as u32,
             fix0.b_star[fix0.cell()],
-            &fix0.b_tree.prove_bytes(fix0.cell()),
-        )],
-        &opener,
-        &[&opener],
-    );
+            fix0.b_tree.prove_bytes(fix0.cell()),
+        )),
+    };
+    let open_ixs = |args: &OpenBondDisputeArgs| {
+        [
+            ix_stream_receipt_sig(&sr, &worker_sig, &client_pk, issued_slot, &client_sig),
+            ix_open_bond_dispute(&env.program_id, &env.court_id, &opener.pubkey(), args),
+        ]
+    };
+
+    // Negative check 1: cross-matrix substitution (matrix 0 receipt + matrix 337 manifest proof) MUST fail!
+    let bad_args = bond_args(Some(ManifestProof {
+        entry: entries[337],
+        path: path_337.clone(),
+    }));
+    let bad_ixs = open_ixs(&bad_args);
+    let bad_err = send_tx_err(&mut env.svm, &bad_ixs, &opener, &[&opener]);
+    expect_custom(&bad_err, DreggError::StreamDisputeInvalid);
+
+    // Negative check 2: missing manifest proof on `num_layers > 1` MUST fail!
+    let missing_ixs = open_ixs(&bond_args(None));
+    let miss_err = send_tx_err(&mut env.svm, &missing_ixs, &opener, &[&opener]);
+    expect_custom(&miss_err, DreggError::StreamDisputeInvalid);
+
+    // Honest dispute on matrix #0 of the 401-matrix manifest -> CPI Dispute58 -> slash 50/50!
+    let good_ixs = open_ixs(&bond_args(Some(ManifestProof {
+        entry: entries[0],
+        path: path_0,
+    })));
+    let disp_cu = send_tx(&mut env.svm, &good_ixs, &opener, &[&opener]);
+    println!("CU[open_bond_dispute ModelManifest 401-mat Dispute58]: {disp_cu}");
     fix0.drive_case_b_on_svm(&mut env.svm, &env.court_id, &cpi_case, &worker_kp, &opener);
     send_tx(
         &mut env.svm,
-        &[ix_slash_channel_dispute(
+        &[ix_settle_bond_slash(
             &env.program_id,
             &opener.pubkey(),
-            &keys.address(),
+            &opener.pubkey(),
             &worker_kp.pubkey(),
             &cpi_case,
             &digest,
-            &opener.pubkey(),
             &opener_dregg,
             &env.treasury_dregg,
+            &dregg_mint_address(),
         )],
         &opener,
         &[&opener],
     );
     assert_eq!(token_balance(&env.svm, &opener_dregg), 12_500_000_000);
+    // The receipt is marked slashed once and its dispute record is closed.
     assert!(env
         .svm
-        .get_account(&slashed_pda(&env.program_id, &keys.address(), &digest))
+        .get_account(&opslash_pda(&env.program_id, &worker_kp.pubkey(), &digest))
         .is_some());
-    let rec_pda = dispute_record_pda(&env.program_id, &cpi_case);
-    assert!(env.svm.get_account(&rec_pda).is_none());
+    let rec_pda = bond_dispute_record_pda(&env.program_id, &cpi_case);
+    assert!(is_closed(&env.svm, &rec_pda));
 
     // --- Part C: DISPUTE_WINNING_TILE deactivates a multi-matrix ModelManifest PDA ---
     {
@@ -1970,6 +2161,83 @@ fn single_pda_model_manifest_401_matrices_dispute58_and_winning_tile_negative_ch
     }
 }
 
+/// Register and verify `op`'s `OperatorNodeIdentity` on a bare `svm`. Returns its `OperatorId`.
+fn verified_node_id_on(svm: &mut LiteSVM, program_id: &Address, op: &Keypair, seed: u8) -> [u8; 32] {
+    use dreggference_sdk::ed448_slash::{
+        ix_finalize_node_id, ix_register_operator_node_id, ix_step_ed448, pop_job_pda,
+        register_node_id_args,
+    };
+    use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
+    use dreggference_wire::dregg_id::node::OperatorId;
+    use dreggference_wire::ed448_slash::{job_state, Ed448Job};
+    let sk = Ed448SigningKey::from_seed([seed; 57]);
+    let pq_root = [seed; 32];
+    let args = register_node_id_args(&op.pubkey(), &sk, [0x44; 56], pq_root);
+    // Every transaction of an Ed448 job asks for the full per-transaction compute budget.
+    let mut send = |svm: &mut LiteSVM, ix: Instruction| {
+        send_tx(svm, &[ix_compute_unit_limit(ed448_slash_e2e::TX_CU_LIMIT), ix], op, &[op])
+    };
+    send(svm, ix_register_operator_node_id(program_id, &op.pubkey(), &args));
+    let job = pop_job_pda(program_id, &op.pubkey());
+    let state = |svm: &LiteSVM| Ed448Job::read_header(&svm.get_account(&job).unwrap().data).unwrap().state;
+    for _ in 0..64 {
+        if state(svm) != job_state::RUNNING {
+            break;
+        }
+        send(svm, ix_step_ed448(program_id, &op.pubkey(), &job, None));
+    }
+    assert_eq!(state(svm), job_state::ACCEPTED);
+    send(svm, ix_finalize_node_id(program_id, &op.pubkey(), &op.pubkey()));
+    OperatorId::derive(&sk.verifying_key(), &pq_root).0
+}
+
+/// The payer side of one `OPEN_ANON_POOL_TAB`: the compact terms to submit, the escrow address
+/// the claim must name, and the `PayWord` chain bound to the pool-derived `payword_id`.
+struct PoolTabOpen {
+    tab: Address,
+    terms: PoolTabTerms,
+    chain_id: [u8; 32],
+    payer: CheckpointedTabPayer,
+}
+
+/// A 1,000-tick escrow for the spend of `denom` lamports with `nullifier` from `pool_id`,
+/// refundable to `refund`, paying `worker`, expiring at `expiry_slot`.
+#[allow(clippy::too_many_arguments)]
+fn pool_tab_open(
+    program_id: &Address,
+    pool_id: &[u8; 32],
+    nullifier: &[u8; 32],
+    denom: u64,
+    refund: &Address,
+    worker: &Address,
+    worker_ed448_id: &[u8; 32],
+    expiry_slot: u64,
+) -> PoolTabOpen {
+    let payer_pq_root = sha256(&[b"pool-payer-pq-root", nullifier]);
+    let (payword_id, chain_id) =
+        pool_payword_chain(pool_id, nullifier, &payer_pq_root, worker, worker_ed448_id);
+    let (payer, pay_root) = CheckpointedTabPayer::new(
+        payword_id,
+        *nullifier,
+        chain_id,
+        1_000,
+        sha256(&[b"pool-pay-seed", nullifier]),
+    )
+    .unwrap();
+    let terms = PoolTabTerms {
+        pay_root,
+        payer_pq_root,
+        max_ticks: 1_000,
+        expiry_slot,
+        claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+        model_id: 1,
+    };
+    let (full, tab) =
+        pool_tab_address(program_id, &terms, denom, nullifier, worker_ed448_id, refund).unwrap();
+    assert_eq!((full.pay_root, full.allowance_id), (pay_root, *nullifier));
+    PoolTabOpen { tab, terms, chain_id, payer }
+}
+
 fn sign_open_claim(
     claim: &PoolOpenClaim,
     signers: &[&SigningKey],
@@ -1987,6 +2255,7 @@ fn anon_pool_e2e_v0_alt_k5_rotation_and_cu_bench() {
     warp_slot(&mut env.svm, 100);
     register_model(&mut env, 1, 5120, 128, [0x11; 32]);
     let worker_kp = env.operators[0].0.insecure_clone();
+    let worker_ed448_id = verified_node_id(&mut env, &worker_kp, 0x51);
     let depositor = Keypair::new();
     env.svm.airdrop(&depositor.pubkey(), 20_000_000_000).unwrap();
     let relayer = Keypair::new();
@@ -2117,16 +2386,18 @@ fn anon_pool_e2e_v0_alt_k5_rotation_and_cu_bench() {
     println!("CU[rotate_pool_attester]: {rot_cu}");
 
     // Open signed by rotated-OUT att_sks[1] MUST FAIL!
+    let expiry_slot = env.svm.get_sysvar::<Clock>().slot + 500;
     let make_open = |nullifier: [u8; 32], tag: u8, signers: &[&SigningKey]| {
-        let pk_chan = Address::new_from_array(SigningKey::from_bytes(&[0x50 + tag; 32]).verifying_key().to_bytes());
         let refund = Keypair::new().pubkey();
-        let keys = ChannelKeys::new(
-            env.program_id,
-            pk_chan,
-            worker_kp.pubkey(),
-            refund,
-            1,
-            100,
+        let open = pool_tab_open(
+            &env.program_id,
+            &pool_id,
+            &nullifier,
+            denom,
+            &refund,
+            &worker_kp.pubkey(),
+            &worker_ed448_id,
+            expiry_slot,
         );
         let claim = PoolOpenClaim {
             pool_id,
@@ -2134,35 +2405,88 @@ fn anon_pool_e2e_v0_alt_k5_rotation_and_cu_bench() {
             pool_root,
             ticket_nonce: spend_ticket_nonce(&pool_id),
             nullifier,
-            chan_nym: pk_chan.to_bytes(),
-            channel_pda: keys.address().to_bytes(),
+            chan_nym: [0x50 + tag; 32],
+            channel_pda: open.tab.to_bytes(),
             amount: denom,
         };
-        let args = OpenAnonPoolChannelArgs::from_claim_and_channel(
-            &claim,
-            keys.nonce,
-            pk_chan.to_bytes(),
-            refund.to_bytes(),
-        );
+        let args = OpenAnonPoolTabArgs { claim, terms: open.terms, refund_owner: refund.to_bytes() };
         let sigs = sign_open_claim(&claim, signers);
         let att_ix = ix_verified_open_attestation(&sigs, 1).unwrap();
-        let open_ix = ix_open_anon_pool_channel(&env.program_id, &relayer.pubkey(), &keys, &args);
-        (att_ix, open_ix, keys)
+        (att_ix, args, open, refund)
     };
-    let (bad_att, bad_open, _) = make_open([0x91; 32], 1, &[&att_sks[0], &att_sks[1]]);
+    let open_ix = |args: &OpenAnonPoolTabArgs| {
+        ix_open_anon_pool_tab(&env.program_id, &relayer.pubkey(), &worker_kp.pubkey(), args)
+    };
+    let (bad_att, bad_args, _, _) = make_open([0x91; 32], 1, &[&att_sks[0], &att_sks[1]]);
+    let bad_open = open_ix(&bad_args);
     let old_key_err = send_tx_err(&mut env.svm, &[bad_att, bad_open], &relayer, &[&relayer]);
     expect_custom(&old_key_err, DreggError::AnonPoolUnattestedOpen);
 
-    // Open signed by rotated-IN att_sks[7] + att_sks[0] SUCCEEDS!
-    let (good_att, good_open, good_keys) =
+    // Under an honestly attested claim, a relayer that swaps the PayWord root, the tick count,
+    // or the refund recipient names terms the claimed escrow address does not commit to.
+    let (good_att, good_args, mut good, refund) =
         make_open([0x92; 32], 2, &[&att_sks[0], &att_sks[7]]);
-    let open_k2_cu = send_tx(&mut env.svm, &[good_att, good_open], &relayer, &[&relayer]);
-    println!("CU[open_anon_pool_channel k=2 after rotation]: {open_k2_cu}");
-    assert!(env.svm.get_account(&good_keys.address()).is_some());
+    for swapped in [
+        OpenAnonPoolTabArgs {
+            terms: PoolTabTerms { pay_root: [0xEE; 32], ..good_args.terms },
+            ..good_args
+        },
+        OpenAnonPoolTabArgs {
+            terms: PoolTabTerms { max_ticks: 500, ..good_args.terms },
+            ..good_args
+        },
+        OpenAnonPoolTabArgs { refund_owner: relayer.pubkey().to_bytes(), ..good_args },
+    ] {
+        let ixs = [good_att.clone(), open_ix(&swapped)];
+        let err = send_tx_err(&mut env.svm, &ixs, &relayer, &[&relayer]);
+        expect_custom(&err, DreggError::InvalidPda);
+    }
+
+    // Open signed by rotated-IN att_sks[7] + att_sks[0] SUCCEEDS!
+    let good_ixs = [good_att, open_ix(&good_args)];
+    let open_k2_cu = send_tx(&mut env.svm, &good_ixs, &relayer, &[&relayer]);
+    println!("CU[open_anon_pool_tab k=2 after rotation]: {open_k2_cu}");
     assert!(env
         .svm
         .get_account(&pool_nullifier_pda(&env.program_id, &pool_id, &[0x92; 32]).0)
         .is_some());
+    let escrow = tab_escrow(&env.svm, &good.tab);
+    assert_eq!(escrow.payer, refund.to_bytes());
+    assert_eq!(escrow.remaining_deposit(), Ok(denom));
+    assert_ne!(escrow.payword_id, good.tab.to_bytes(), "bound to the pool spend, not the address");
+    assert_eq!(escrow.chain_id, good.chain_id);
+
+    // The payer's chain, built before the escrow address existed, pays the worker from it.
+    let unit_price = denom / 1_000;
+    let mut verifier = TabTickVerifier::new(
+        escrow.payword_id,
+        escrow.allowance_id,
+        escrow.chain_id,
+        escrow.pay_root,
+        1_000,
+        unit_price,
+        MAX_CLAIM_STEP_TICKS,
+    )
+    .unwrap();
+    for _ in 0..40 {
+        verifier.verify_tick(&good.payer.next_tick().unwrap()).unwrap();
+    }
+    let payees = TabPayees {
+        worker: worker_kp.pubkey(),
+        treasury: env.treasury_pk,
+        royalty: env.treasury_pk,
+    };
+    let worker_before = lamports(&env.svm, &worker_kp.pubkey());
+    for c in pq_tab_claim_checkpoints(&escrow.chain_id, 0, &verifier.current_voucher()) {
+        let ix = ix_claim_pq_tab_ticks(&env.program_id, &good.tab, &worker_kp.pubkey(), 1, &payees, None, &c);
+        send_tx(&mut env.svm, &[ix_compute_unit_limit(1_400_000), ix], &relayer, &[&relayer]);
+    }
+    assert_eq!(tab_escrow(&env.svm, &good.tab).settled_tick, 40);
+    assert_eq!(
+        lamports(&env.svm, &worker_kp.pubkey()),
+        worker_before + 40 * unit_price * 85 / 100,
+        "85% of the gross payout in lamports"
+    );
 
     // 2. Live `v0` Address Lookup Table `k = 5, M = 7` execution on compiled `dreggference_program.so`!
     let pool_k5 = [0x55; 32];
@@ -2236,15 +2560,16 @@ fn anon_pool_e2e_v0_alt_k5_rotation_and_cu_bench() {
         )
         .unwrap();
 
-    let pk_chan_k5 = Address::new_from_array(SigningKey::from_bytes(&[0x59; 32]).verifying_key().to_bytes());
     let refund_k5 = Keypair::new().pubkey();
-    let keys_k5 = ChannelKeys::new(
-        env.program_id,
-        pk_chan_k5,
-        worker_kp.pubkey(),
-        refund_k5,
-        1,
-        100,
+    let open_k5 = pool_tab_open(
+        &env.program_id,
+        &pool_k5,
+        &[0x95; 32],
+        denom,
+        &refund_k5,
+        &worker_kp.pubkey(),
+        &worker_ed448_id,
+        expiry_slot,
     );
     let claim_k5 = PoolOpenClaim {
         pool_id: pool_k5,
@@ -2252,16 +2577,15 @@ fn anon_pool_e2e_v0_alt_k5_rotation_and_cu_bench() {
         pool_root: root_k5,
         ticket_nonce: spend_ticket_nonce(&pool_k5),
         nullifier: [0x95; 32],
-        chan_nym: pk_chan_k5.to_bytes(),
-        channel_pda: keys_k5.address().to_bytes(),
+        chan_nym: [0x59; 32],
+        channel_pda: open_k5.tab.to_bytes(),
         amount: denom,
     };
-    let args_k5 = OpenAnonPoolChannelArgs::from_claim_and_channel(
-        &claim_k5,
-        keys_k5.nonce,
-        pk_chan_k5.to_bytes(),
-        refund_k5.to_bytes(),
-    );
+    let args_k5 = OpenAnonPoolTabArgs {
+        claim: claim_k5,
+        terms: open_k5.terms,
+        refund_owner: refund_k5.to_bytes(),
+    };
     // 5 vendor-diverse signers (2 TDX, 2 SNP, 1 Nitro -> satisfies k=5, max_per_vendor=2)
     let sigs_k5 = sign_open_claim(
         &claim_k5,
@@ -2269,7 +2593,7 @@ fn anon_pool_e2e_v0_alt_k5_rotation_and_cu_bench() {
     );
     let att_ix_k5 = ix_verified_open_attestation(&sigs_k5, 1).unwrap();
     let open_ix_k5 =
-        ix_open_anon_pool_channel(&env.program_id, &relayer.pubkey(), &keys_k5, &args_k5);
+        ix_open_anon_pool_tab(&env.program_id, &relayer.pubkey(), &worker_kp.pubkey(), &args_k5);
     env.svm.expire_blockhash();
     let bh = env.svm.latest_blockhash();
     let (v0_tx, wire_k5) = build_open_anon_pool_v0_tx(
@@ -2289,11 +2613,11 @@ fn anon_pool_e2e_v0_alt_k5_rotation_and_cu_bench() {
         .send_transaction(v0_tx)
         .unwrap_or_else(|e| panic!("v0 k=5 tx failed: {:?}\n{}", e.err, e.meta.logs.join("\n")));
     println!(
-        "CU[open_anon_pool_channel v0_ALT k=5 M=7]: {} CU ({} B wire <= 1232 B MTU)",
+        "CU[open_anon_pool_tab v0_ALT k=5 M=7]: {} CU ({} B wire <= 1232 B MTU)",
         meta_k5.compute_units_consumed,
         wire_k5.len()
     );
-    assert!(env.svm.get_account(&keys_k5.address()).is_some());
+    assert_eq!(tab_escrow(&env.svm, &open_k5.tab).payer, refund_k5.to_bytes());
     let vault_acct = env
         .svm
         .get_account(&anon_pool_vault_pda(&env.program_id, &pool_k5).0)
@@ -2511,33 +2835,35 @@ fn bench_anon_pool_open_cus_for_baseline_comparison() {
         println!("BENCH_CU[deposit_first_3]: {:?}", dep_cus);
     }
 
+    let worker_ed448_id = verified_node_id_on(&mut svm, &program_id, &worker_kp, 0x52);
+    let expiry_slot = svm.get_sysvar::<Clock>().slot + 500;
     let mut run_open = |label: &str, root: [u8; 32], tag: u8| {
-        let pk_chan = Address::new_from_array(
-            SigningKey::from_bytes(&[0x60 + tag; 32])
-                .verifying_key()
-                .to_bytes(),
-        );
         let refund = Address::new_from_array([0x70 + tag; 32]);
-        let keys = ChannelKeys::new(program_id, pk_chan, worker_kp.pubkey(), refund, 1, 100);
+        let nullifier = [0xC0 + tag; 32];
+        let open = pool_tab_open(
+            &program_id,
+            &pool_id,
+            &nullifier,
+            denom,
+            &refund,
+            &worker_kp.pubkey(),
+            &worker_ed448_id,
+            expiry_slot,
+        );
         let claim = PoolOpenClaim {
             pool_id,
             depth: ANON_POOL_DEPTH as u8,
             pool_root: root,
             ticket_nonce: spend_ticket_nonce(&pool_id),
-            nullifier: [0xC0 + tag; 32],
-            chan_nym: pk_chan.to_bytes(),
-            channel_pda: keys.address().to_bytes(),
+            nullifier,
+            chan_nym: [0x60 + tag; 32],
+            channel_pda: open.tab.to_bytes(),
             amount: denom,
         };
-        let args = OpenAnonPoolChannelArgs::from_claim_and_channel(
-            &claim,
-            keys.nonce,
-            pk_chan.to_bytes(),
-            refund.to_bytes(),
-        );
+        let args = OpenAnonPoolTabArgs { claim, terms: open.terms, refund_owner: refund.to_bytes() };
         let sigs = sign_open_claim(&claim, &[&att_sks[0], &att_sks[1]]);
         let att_ix = ix_verified_open_attestation(&sigs, 1).unwrap();
-        let open_ix = ix_open_anon_pool_channel(&program_id, &relayer.pubkey(), &keys, &args);
+        let open_ix = ix_open_anon_pool_tab(&program_id, &relayer.pubkey(), &worker_kp.pubkey(), &args);
         let cu = send_tx(&mut svm, &[att_ix, open_ix], &relayer, &[&relayer]);
         println!("BENCH_CU[{label}]: {cu}");
         cu
@@ -2574,17 +2900,17 @@ mod ed448_slash_e2e {
     };
 
     /// Mainnet per-transaction compute ceiling; every transaction below requests exactly this.
-    const TX_CU_LIMIT: u32 = 1_400_000;
+    pub(super) const TX_CU_LIMIT: u32 = 1_400_000;
     /// Safety margin every measured transaction must stay under.
     const TX_CU_BUDGET: u64 = 1_350_000;
 
-    struct CuLog {
+    pub(super) struct CuLog {
         label: &'static str,
         txs: Vec<u64>,
     }
 
     impl CuLog {
-        fn new(label: &'static str) -> Self {
+        pub(super) fn new(label: &'static str) -> Self {
             Self { label, txs: Vec::new() }
         }
         fn push(&mut self, cu: u64) {
@@ -2668,7 +2994,7 @@ mod ed448_slash_e2e {
             .and_then(|a| OperatorNodeIdentity::unpack(&a.data))
     }
 
-    fn register(
+    pub(super) fn register(
         env: &mut TestEnv,
         op: &Keypair,
         signer: &Ed448SigningKey,

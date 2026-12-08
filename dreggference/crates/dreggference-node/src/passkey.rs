@@ -4,14 +4,13 @@
 //!
 //! The bundle is a zero-knowledge proof of an ES256 assertion over
 //! `SHA-256("DRGCHN/PASSKEY-DELEGATE/v2" || pk_chan || epoch || channel_id || spend_cap || expiry_epoch)`;
-//! the vouchers it authorizes are the ordinary `127`-byte `DRGCHN/STATE/v1` signatures under
-//! `pk_chan`. Each worker/channel may pin an unlinkable channel-salted `key_commitment` so two
-//! workers cannot correlate the same hardware passkey.
+//! any attached tab voucher is a post-quantum `184`-byte `DRGTAB01` (`DVCH0001` PayWord)
+//! [`panzk_passkey::delegation::TabVoucherBinding`]. Each worker/channel may pin an unlinkable
+//! channel-salted `key_commitment` so two workers cannot correlate the same hardware passkey.
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use ed25519_dalek::{Signature, VerifyingKey};
 use panzk_passkey::delegation::DelegationBundle;
 use panzk_passkey::zk_passkey::PasskeyProfile;
 
@@ -72,10 +71,7 @@ pub fn verify_delegation(pin: &PasskeyPin, raw: &[u8]) -> Result<DelegationBundl
         .validate(bundle.epoch)
         .map_err(|e| format!("delegation scope rejected: {e:?}"))?;
     bundle
-        .verify_with(|pk, msg, sig| {
-            VerifyingKey::from_bytes(pk)
-                .is_ok_and(|k| k.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
-        })
+        .verify()
         .map_err(|e| format!("delegation proof rejected: {e:?}"))?;
     Ok(bundle)
 }

@@ -5,7 +5,7 @@
 //!   multiplexed `DRGBIN01` TCP framing, wavefront background `ksk` pre-staging (`H' * vec(ksk)` off the
 //!   critical path), `b*`-only compact downlink (`0 B` of `Y`), multi-row packed `StreamReinsPIRe` with
 //!   `Ed448` receipts and `Dispute58` open signatures, post-quantum `PayWord` tick verification, multi-matrix
-//!   `ModelManifest` serving, and Solana channel settlement.
+//!   `ModelManifest` serving, per-escrow credit accounting, and `CLAIM_PQ_TAB_TICKS` settlement.
 //! - [`HttpWorkerClient`]: pooled `TCP_NODELAY` `DRGBIN01` + HTTP/1.1 Keep-Alive driver.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -28,24 +28,24 @@ use dark_pouw::stream_reinspire::{
 use dregg_id::ed448::{
     Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, SIGNATURE_LEN as ED448_SIGNATURE_LEN,
 };
-use dreggference_sdk::channel::{
-    build_open_anon_pool_v0_tx, decode_address_lookup_table_addresses, ix_channel_signatures,
-    ix_checkpoint_channel, ix_verified_open_attestation, ChannelKeys, ChannelToken, Payees,
+use dreggference_sdk::pool_tab::{
+    build_open_anon_pool_v0_tx, decode_address_lookup_table_addresses,
+    ix_verified_open_attestation, pool_payword_chain,
+};
+use dreggference_sdk::pq_tab::{
+    ix_claim_pq_tab_ticks, pq_tab_claim_checkpoints, TabPayees, TabToken,
 };
 use dreggference_sdk::{anon_pool_pda, anon_pool_vault_pda, pool_nullifier_pda};
 use dreggference_wire::anon_pool::{
     spend_ticket_nonce, AnonPoolState, OpenQuorumBuilder, PoolNullifierRecord, PoolOpenClaim,
     PoolVaultState, QuorumReject, POOL_ATTEST_K_MAX_LEGACY_TX,
 };
-use dreggference_wire::channel::{
-    manifest_aux_tag, manifest_root, nonce_open_slot, sha256, ChannelState, ManifestEntry,
-    Projection, OPEN_WINDOW_SLOTS,
-};
+use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
+use dreggference_wire::tab_escrow::{OpenPqTabArgs, PoolTabTerms, MAX_CLAIM_STEP_TICKS};
 use dreggference_wire::col_dispute::dispute58::host::{
     build_w_mat_tree_from_ptq1_tiles, build_y58_tree,
 };
 use dreggference_wire::col_dispute::dispute58::ScaleMode;
-use dreggference_wire::protocol::NATIVE_SOL_MINT;
 use dreggference_wire::tab_voucher::{
     AllowanceId, TabId, TabTickFrame, TabTickVerifier, TabTickVoucher,
 };
@@ -54,49 +54,57 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use solana_address::Address;
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_hash::Hash;
 use solana_keypair::Keypair;
 use solana_message::AddressLookupTableAccount;
 use solana_signer::Signer;
 
 use crate::binwire::{
-    decode_ack_bin_req, decode_cosigned_bin, decode_pay_tab_tick_req, encode_ack_bin_req,
-    encode_cosigned_bin, encode_pay_tab_tick_req, DrgBinFrame, PackedEd448ReceiptBundle,
+    decode_pay_tab_tick_req, encode_pay_tab_tick_req, DrgBinFrame, PackedEd448ReceiptBundle,
     PayTabTickBinResp, QueryBinReq, QueryCompactBinResp, QueryPackedCompactBinReq,
     QueryPackedCompactBinResp, StageKskBin, StagePackedKskBin, DRGBIN_MAGIC,
     FLAG_COMPACT_BSTAR_ONLY, FLAG_HAS_D58_OPEN_SIGS, FLAG_HAS_ED448_RECEIPT, FLAG_MANIFEST_MATRIX,
-    FLAG_PACKED_MULTI_ROW, OP_ACK, OP_ERROR, OP_INFO, OP_PAY_TAB_TICK, OP_QUERY_COMPACT,
-    OP_QUERY_PACKED_COMPACT, OP_RESP_BIT, OP_SETTLE, OP_STAGE_KSK, OP_STAGE_PACKED_KSK,
-    OP_STREAM_PARAMS,
+    FLAG_PACKED_MULTI_ROW, OP_CLAIM_TAB, OP_ERROR, OP_INFO, OP_PAY_TAB_TICK, OP_QUERY_COMPACT,
+    OP_QUERY_PACKED_COMPACT, OP_RESP_BIT, OP_STAGE_KSK, OP_STAGE_PACKED_KSK, OP_STREAM_PARAMS,
 };
 use crate::chain::{derive_ata, ChainClient, RpcChainClient};
 use crate::channel::{
-    hex_decode_fixed, hex_encode, Acknowledgement, AnonPoolLedger, AnonPoolPolicyConfig,
-    AttestedResponse, CoSigned, WorkerChannel, MAX_POOL_BUNDLE_BYTES,
+    absolute_voucher, decode_baggy_pk, hex_decode_fixed, hex_encode, local_tick, AnonPoolLedger,
+    AnonPoolPolicyConfig, PqTabWorker, MAX_POOL_BUNDLE_BYTES, MAX_POOL_PQ_SIG_BYTES,
 };
 use crate::connections::Permit;
 use crate::inference::{
     stream_query_from_bytes, Ptq1MatrixWorker, SecurityTier, StreamReinsPireServer,
 };
-use crate::stream_dispute::{produce_packed_row_d58_sigs_and_defenses, StreamWorkerDefense};
+use crate::stream_dispute::{
+    produce_packed_row_d58_sigs_and_defenses, produce_signed_stream_receipt_from_scan,
+    SignedStreamReceipt, StreamWorkerDefense, SIGNED_STREAM_RECEIPT_WIRE_BYTES,
+};
 use crate::worker_ed448::{WorkerEd448Signer, WorkerSignerError, WorkerStreamReceipt};
 use crate::NodeError;
 
 const MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
 const WORKER_POOL_THREADS: usize = 16;
-/// Packed `Dispute58` defenses retained per channel (times `8` channels) before eviction.
-const MAX_DEFENSE_CACHE_PER_CHANNEL: usize = 32;
+/// `Dispute58` defenses retained per escrow (times `8` escrows) before eviction.
+const MAX_DEFENSE_CACHE_PER_TAB: usize = 32;
 /// Maximum base64 length of a `DRGDEL02` anonymous-pool bundle (`768 KiB` decoded).
 const MAX_POOL_BUNDLE_B64_LEN: usize = MAX_POOL_BUNDLE_BYTES.div_ceil(3) * 4 + 4;
+const MAX_POOL_PQ_SIG_B64_LEN: usize = MAX_POOL_PQ_SIG_BYTES.div_ceil(3) * 4 + 4;
 /// Maximum JSON response body accepted from an attestation peer (`4 KiB`).
 const MAX_ATTEST_RESPONSE_BYTES: usize = 4096;
 /// Global cap on concurrent outbound peer-attestation threads (prevents thread-exhaustion DoS).
 const MAX_GLOBAL_PEER_THREADS: usize = 64;
 /// Maximum concurrent background wavefront prestage threads per worker process.
 const MAX_PRESTAGE_THREADS: usize = 8;
-/// Maximum cached sessions / channels per worker before refusing new entries (memory cap).
+/// Maximum cached sessions / escrows per worker before refusing new entries (memory cap).
 const MAX_SESSIONS: usize = 4096;
-const MAX_CHANNELS: usize = 4096;
+const MAX_TABS: usize = 4096;
+/// Unpaid queries a worker extends to one escrow. A billed query of fee `f` is served only while
+/// `answered_fee + f <= accrued_payout + TAB_CREDIT_QUERIES * f`: with the bound at one, every
+/// earlier answer on the escrow must already be covered by verified ticks, so the worker's
+/// exposure never exceeds the fee of the single answer it is waiting to be paid for.
+pub const TAB_CREDIT_QUERIES: u64 = 1;
 /// Timeout waiting for background wavefront prestage so a stalled/failed prestage never deadlocks.
 const PRESTAGE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STREAM_CRS: [u8; 32] = *b"dreggference/stream-reinspire/v1";
@@ -334,13 +342,14 @@ pub struct KskUploadRequest {
     pub matrix_idx: u32,
 }
 
+/// Request payload for `POST /query`: one stream query billed to the `DRGTAB01` escrow `tab_hex`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueryRequest {
-    pub channel_hex: String,
-    pub user_hex: String,
-    pub deposit_cap: u64,
+    pub tab_hex: String,
     pub seq: u64,
     pub fee: u64,
+    /// Slot floor the worker's receipt must not be dated below.
+    pub min_slot: u64,
     pub m_rows: u32,
     /// The `STREAM_Q_BITS`-packed stream query of session `session_id`.
     pub query_b64: String,
@@ -349,84 +358,70 @@ pub struct QueryRequest {
     pub matrix_idx: u32,
 }
 
+/// Response payload for `POST /query`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueryResponse {
-    pub seq: u64,
-    pub model_id: u64,
-    pub m: u32,
-    pub n: u32,
-    pub prompt_root_hex: String,
-    pub response_root_hex: String,
-    pub fee: u64,
-    pub aux_tag_hex: String,
-    pub attestation_hex: String,
+    /// The worker's `296 B` signed `StreamReceipt`.
+    pub receipt_hex: String,
     /// The `StreamResponse` (`b*` at `STREAM_Q_BITS` bits and the `y_root`).
     pub stream_b64: String,
 }
 
 impl QueryResponse {
-    pub fn to_attested(&self) -> Result<(AttestedResponse, StreamResponse), NodeError> {
-        let resp = AttestedResponse {
-            seq: self.seq,
-            projection: Projection {
-                model_id: self.model_id,
-                m: self.m,
-                n: self.n,
-                prompt_root: hex_decode_fixed::<32>(&self.prompt_root_hex)
-                    .map_err(NodeError::Serialization)?,
-                response_root: hex_decode_fixed::<32>(&self.response_root_hex)
-                    .map_err(NodeError::Serialization)?,
-            },
-            fee: self.fee,
-            aux_tag: hex_decode_fixed::<32>(&self.aux_tag_hex)
-                .map_err(NodeError::Serialization)?,
-            attestation: hex_decode_fixed::<64>(&self.attestation_hex)
-                .map_err(NodeError::Serialization)?,
-        };
+    pub fn to_signed(&self) -> Result<(SignedStreamReceipt, StreamResponse), NodeError> {
+        let receipt = hex_decode_fixed::<SIGNED_STREAM_RECEIPT_WIRE_BYTES>(&self.receipt_hex)
+            .ok()
+            .and_then(|b| SignedStreamReceipt::from_bytes(&b))
+            .ok_or_else(|| NodeError::Serialization("malformed SignedStreamReceipt".into()))?;
         let stream = BASE64
             .decode(&self.stream_b64)
             .ok()
             .and_then(|b| StreamResponse::from_bytes(&b))
             .ok_or_else(|| NodeError::Serialization("malformed StreamResponse".into()))?;
-        Ok((resp, stream))
+        Ok((receipt, stream))
     }
 }
 
+/// Request payload for `POST /v1/tab/register`: ask the worker to read the `DRGTAB01` escrow at
+/// `tab_hex` from the chain and start verifying its ticks.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AckRequest {
-    pub channel_hex: String,
-    pub seq: u64,
-    pub cum_fee: u64,
-    pub settled_mmr_root_hex: String,
-    pub receipt_leaf_hex: String,
-    pub user_signature_hex: String,
+pub struct TabRegisterRequest {
+    pub tab_hex: String,
 }
 
+/// Request payload for `POST /v1/tab/tick`: one `108 B` `DTIK0001` frame.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AckResponse {
-    pub seq: u64,
-    pub cum_fee: u64,
-    pub settled_mmr_root_hex: String,
-    pub receipt_leaf_hex: String,
-    pub user_signature_hex: String,
-    pub worker_signature_hex: String,
+pub struct TabTickRequest {
+    pub tick_hex: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SettleChannelRequest {
-    pub channel_hex: String,
-    pub user_hex: String,
-    pub owner_hex: String,
-    pub nonce_hex: String,
-    pub close: bool,
+/// Response payload for `POST /v1/tab/register` and `POST /v1/tab/tick`: the escrow's highest
+/// verified tick and what it pays, both as the escrow numbers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabTickResponse {
+    pub delta_ticks: u32,
+    pub highest_tick: u32,
+    pub accrued_payout: u64,
 }
 
+/// Request payload for `POST /v1/tab/claim`: land the worker's highest verified voucher of
+/// `tab_hex` on chain.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SettleChannelResponse {
-    pub settled_seq: u64,
-    pub settled_cum_fee: u64,
-    pub closed: bool,
-    pub signature: String,
+pub struct TabClaimRequest {
+    pub tab_hex: String,
+}
+
+/// Response payload for `POST /v1/tab/claim`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TabClaimResponse {
+    /// The escrow's `settled_tick` after the claim.
+    pub settled_tick: u32,
+    /// Ticks this claim settled (`0` if the voucher was already settled).
+    pub claimed_ticks: u32,
+    /// Gross atomic units those ticks pay, before the royalty / treasury split.
+    pub payout: u64,
+    /// One `CLAIM_PQ_TAB_TICKS` checkpoint transaction per signature, in order.
+    pub signatures: Vec<String>,
     pub compute_units: u64,
 }
 
@@ -494,39 +489,90 @@ pub struct PoolMerkleProofResponse {
     pub current_root_hex: Option<String>,
 }
 
-/// Request payload for `POST /v1/pool/open-channel`.
+/// The `92 B` `PoolTabTerms` of an anonymous-pool open, as JSON.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PoolOpenChannelRequest {
+pub struct PoolTabTermsWire {
+    pub pay_root_hex: String,
+    pub payer_pq_root_hex: String,
+    pub max_ticks: u32,
+    pub expiry_slot: u64,
+    pub claim_grace_slots: u64,
+    pub model_id: u64,
+}
+
+impl PoolTabTermsWire {
+    pub fn from_terms(terms: &PoolTabTerms) -> Self {
+        Self {
+            pay_root_hex: hex_encode(&terms.pay_root),
+            payer_pq_root_hex: hex_encode(&terms.payer_pq_root),
+            max_ticks: terms.max_ticks,
+            expiry_slot: terms.expiry_slot,
+            claim_grace_slots: terms.claim_grace_slots,
+            model_id: terms.model_id,
+        }
+    }
+
+    pub fn to_terms(&self) -> Result<PoolTabTerms, String> {
+        Ok(PoolTabTerms {
+            pay_root: hex_decode_fixed::<32>(&self.pay_root_hex)?,
+            payer_pq_root: hex_decode_fixed::<32>(&self.payer_pq_root_hex)?,
+            max_ticks: self.max_ticks,
+            expiry_slot: self.expiry_slot,
+            claim_grace_slots: self.claim_grace_slots,
+            model_id: self.model_id,
+        })
+    }
+}
+
+/// Request payload for `POST /v1/pool/open-tab`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolOpenTabRequest {
     pub pool_id_hex: String,
-    /// Base64-encoded canonical `DRGDEL02` v3 `PoolDelegationBundle`.
+    /// Base64-encoded canonical `DRGDEL02` v4 `PoolDelegationBundle`, whose statement commits the
+    /// escrow address of `terms` and binds per-deposit `Baggy` `pq_key_id` inside `id_leaf`.
     pub bundle_b64: String,
-    /// Opening slot committed into `channel_nonce = channel_nonce(sha256, open_slot, refund_owner)`.
-    pub open_slot: u64,
+    /// Hex-encoded 64-byte per-deposit `Baggy` (`SHA3_128F`) public key (`pk_seed || pk_root`).
+    /// Omitting it is refused fail-closed with `403 PqLegMissing`.
+    #[serde(default)]
+    pub pq_key_hex: Option<String>,
+    /// Base64-encoded conjunctive `Baggy` (`SHA3_128F`) signature over
+    /// `"DRGPOOL/ANON-PQ-LEG/v1" || pool_id || pq_key_id || nullifier || challenge`.
+    /// Omitting it is refused fail-closed with `403 PqLegMissing`.
+    #[serde(default)]
+    pub pq_signature_b64: Option<String>,
+    /// Escrow terms; the deposit is the pool denomination and `payer_pq_root` must equal `pq_key_id`.
+    pub terms: PoolTabTermsWire,
     /// Fresh unlinkable refund owner pubkey (32-byte hex; defaults to `pk_chan` if omitted).
     #[serde(default)]
     pub refund_owner_hex: Option<String>,
-    /// Optional current slot timestamp for off-chain `PoolNullifierRecord` (defaults to `open_slot`).
-    #[serde(default)]
-    pub current_slot: Option<u64>,
+    /// Slot the open is made at: the escrow must expire after it, and the off-chain
+    /// `PoolNullifierRecord` is stamped with it.
+    pub current_slot: u64,
     /// Collect the pool's `k`-of-`M` attestation quorum (this node's own signature, if it is
     /// pinned, plus the pool's `attest_peers` asked in parallel) and, if this node has an RPC URL
-    /// configured, submit `[Ed25519SigVerify attestation, OPEN_ANON_POOL_CHANNEL]` on Solana.
+    /// configured, submit `[Ed25519SigVerify attestation, OPEN_ANON_POOL_TAB]` on Solana.
     #[serde(default)]
     pub submit_onchain: bool,
 }
 
-/// Request payload for `POST /v1/pool/attest-open`: the bundle of an open that the node `worker`
-/// serves on `model_id`, which an attester verifies and, if it holds, signs.
+/// Request payload for `POST /v1/pool/attest-open`: the bundle + conjunctive `Baggy` PQ leg of an
+/// open whose escrow pays the node `worker` under `terms`, which an attester verifies and signs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PoolAttestOpenRequest {
     pub pool_id_hex: String,
     pub bundle_b64: String,
-    pub open_slot: u64,
+    #[serde(default)]
+    pub pq_key_hex: Option<String>,
+    #[serde(default)]
+    pub pq_signature_b64: Option<String>,
+    pub terms: PoolTabTermsWire,
     #[serde(default)]
     pub refund_owner_hex: Option<String>,
-    /// The serving worker's pubkey (32-byte hex): the channel PDA, and so the claim, binds it.
+    pub current_slot: u64,
+    /// The serving worker's pubkey (32-byte hex): the escrow address, and so the claim, binds it.
     pub worker_hex: String,
-    pub model_id: u64,
+    /// The serving worker's `OperatorNodeIdentity::operator_id` (32-byte hex), likewise bound.
+    pub worker_ed448_id_hex: String,
 }
 
 /// Response payload for `POST /v1/pool/attest-open`.
@@ -539,24 +585,25 @@ pub struct PoolAttestOpenResponse {
     pub signature_hex: String,
 }
 
-/// Response payload for `POST /v1/pool/open-channel`.
+/// Response payload for `POST /v1/pool/open-tab`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PoolOpenChannelResponse {
+pub struct PoolOpenTabResponse {
     pub pool_id_hex: String,
     pub pool_pda: String,
     pub pool_vault_pda: String,
     pub nullifier_pda: String,
-    pub channel_pda: String,
-    pub channel_hex: String,
-    pub channel_nonce_hex: String,
-    pub pk_chan_hex: String,
+    /// The opened `DRGTAB01` escrow (base58) and the same address as hex.
+    pub tab: String,
+    pub tab_hex: String,
+    /// The full `197 B` `OPEN_PQ_TAB` terms the escrow was opened with.
+    pub open_args_hex: String,
     pub refund_owner_hex: String,
     pub chan_nym_hex: String,
     pub nullifier_hex: String,
     pub pool_root_hex: String,
     pub denomination: u64,
     pub spent_slot: u64,
-    pub open_channel_ix_data_b64: String,
+    pub open_tab_ix_data_b64: String,
     /// The `VERIFIED_OPEN` message (`226 B`) pinned attesters sign for this open.
     pub attestation_message_b64: String,
     /// This node's `pubkey || signature` (96-byte hex) over the message, if it is a pinned attester.
@@ -837,6 +884,63 @@ struct StagedPackedSession {
     started: Mutex<BTreeSet<usize>>,
 }
 
+/// One registered `DRGTAB01` escrow: its tick verifier and what the worker has billed to it.
+struct TabAccount {
+    /// Verifies the chain above the on-chain checkpoint the escrow had at registration: its tick
+    /// `k` is the escrow's tick `settled_tick + k`.
+    verifier: TabTickVerifier,
+    settled_tick: u32,
+    /// The escrow account claims land on. The table is keyed by the escrow's `payword_id`, which
+    /// is this address unless the escrow is pool-funded.
+    address: Address,
+    /// Fees of every query answered on this escrow since registration.
+    answered_fee: u64,
+    /// Sequence number of the latest query answered (`0` before the first).
+    last_seq: u64,
+}
+
+impl TabAccount {
+    fn highest_tick(&self) -> u32 {
+        self.settled_tick + self.verifier.highest_tick()
+    }
+
+    /// What the escrow's highest verified tick pays in total, as the escrow numbers it.
+    fn total_payout(&self) -> u64 {
+        u64::from(self.highest_tick()).saturating_mul(self.verifier.unit_price())
+    }
+}
+
+/// A query fee charged to an escrow before the query runs. Dropped without [`Self::keep`] (the
+/// query failed), the charge and its sequence number are returned.
+struct TabCharge<'a> {
+    state: &'a WorkerState,
+    key: (TabId, AllowanceId),
+    fee: u64,
+    seq: u64,
+    prev_seq: u64,
+    kept: bool,
+}
+
+impl TabCharge<'_> {
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for TabCharge<'_> {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        if let Some(acct) = self.state.tab_verifiers.lock().unwrap().get_mut(&self.key) {
+            acct.answered_fee = acct.answered_fee.saturating_sub(self.fee);
+            if acct.last_seq == self.seq {
+                acct.last_seq = self.prev_seq;
+            }
+        }
+    }
+}
+
 struct WorkerState {
     program_id: Address,
     model_id: u64,
@@ -852,9 +956,9 @@ struct WorkerState {
     packed_cheat: Mutex<PackedCheatMode>,
     sessions: Mutex<BTreeMap<String, Arc<StagedSession>>>,
     packed_sessions: Mutex<BTreeMap<String, Arc<StagedPackedSession>>>,
-    channels: Mutex<BTreeMap<[u8; 32], WorkerChannel>>,
+    /// `Dispute58` defenses of answered queries, by `(tab, seq)`.
     packed_defense_cache: Mutex<BTreeMap<([u8; 32], u64), Vec<StreamWorkerDefense>>>,
-    tab_verifiers: Mutex<BTreeMap<(TabId, AllowanceId), TabTickVerifier>>,
+    tab_verifiers: Mutex<BTreeMap<(TabId, AllowanceId), TabAccount>>,
     anon_pools: Mutex<BTreeMap<[u8; 32], Arc<Mutex<AnonPoolLedger>>>>,
     prestaged_hits: AtomicU64,
     packed_queries_served: AtomicU64,
@@ -963,37 +1067,172 @@ impl WorkerState {
         }
     }
 
+    /// Start verifying the ticks of one escrow. Refuses a second registration of the same escrow
+    /// (it would forget the ticks and the bill of the first) and a full table.
+    fn register_tab(
+        &self,
+        verifier: TabTickVerifier,
+        settled_tick: u32,
+        address: Address,
+    ) -> Result<(), String> {
+        let tab = verifier.tab_id();
+        let mut map = self.tab_verifiers.lock().unwrap();
+        if map.range((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next().is_some() {
+            return Err("escrow is already registered on this worker".into());
+        }
+        if map.len() >= MAX_TABS {
+            return Err("tab_verifiers capacity exceeded".into());
+        }
+        map.insert(
+            (tab, verifier.allowance_id()),
+            TabAccount {
+                verifier,
+                settled_tick,
+                address,
+                answered_fee: 0,
+                last_seq: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Whether this worker holds a verifier for escrow `tab`.
+    fn tab_registered(&self, tab: &TabId) -> bool {
+        self.tab_verifiers
+            .lock()
+            .unwrap()
+            .range((*tab, [0u8; 32])..=(*tab, [0xFFu8; 32]))
+            .next()
+            .is_some()
+    }
+
+    /// Read the escrow at `tab` from the chain and register a verifier pinned to it.
+    fn register_tab_from_chain(&self, tab: &TabId) -> Result<(), (&'static str, String)> {
+        let Some(ref rpc_url) = self.rpc_url else {
+            return Err(("400 Bad Request", "worker has no Solana RPC configured".into()));
+        };
+        let rpc = RpcChainClient::new(rpc_url)
+            .map_err(|e| ("500 Internal Server Error", e.to_string()))?;
+        let address = Address::new_from_array(*tab);
+        let data = rpc
+            .get_account_data(&address)
+            .map_err(|e| ("502 Bad Gateway", e.to_string()))?
+            .ok_or_else(|| ("404 Not Found", format!("no account at {address}")))?;
+        self.register_tab_escrow(address, &data)
+            .map_err(|e| ("400 Bad Request", e))
+    }
+
+    /// Register a verifier pinned to the `DRGTAB01` account bytes `data` at `tab`: the escrow
+    /// must pay this worker for the model it serves.
+    fn register_tab_escrow(&self, tab: Address, data: &[u8]) -> Result<(), String> {
+        let session = PqTabWorker::from_escrow(self.program_id, tab, self.worker_kp.pubkey(), data)
+            .map_err(|e| e.to_string())?;
+        if session.escrow().model_id != self.model_id {
+            return Err(format!(
+                "escrow pays for model {} but this worker serves model {}",
+                session.escrow().model_id,
+                self.model_id
+            ));
+        }
+        self.register_tab(*session.verifier(), session.escrow().settled_tick, tab)
+    }
+
+    /// Charge `fee` for query `seq` to escrow `tab` before running it. The worker serves an
+    /// escrow only if it holds its verifier, only in increasing `seq`, only inside the deposit,
+    /// and only inside the credit bound [`TAB_CREDIT_QUERIES`]. An all-zero `tab` is an unbilled
+    /// query, which only a worker charging nothing serves.
+    fn charge_tab(
+        &self,
+        tab: &TabId,
+        seq: u64,
+        fee: u64,
+    ) -> Result<Option<TabCharge<'_>>, (&'static str, String)> {
+        if *tab == [0u8; 32] {
+            return if self.fee_per_prompt == 0 {
+                Ok(None)
+            } else {
+                Err((
+                    "402 Payment Required",
+                    "this worker bills every query to a DRGTAB01 escrow".into(),
+                ))
+            };
+        }
+        let mut map = self.tab_verifiers.lock().unwrap();
+        let Some((key, acct)) = map
+            .range_mut((*tab, [0u8; 32])..=(*tab, [0xFFu8; 32]))
+            .next()
+        else {
+            return Err((
+                "404 Not Found",
+                "no tick verifier is registered for this escrow".into(),
+            ));
+        };
+        if seq <= acct.last_seq {
+            return Err((
+                "409 Conflict",
+                format!("seq {seq} is not above the last answered seq {}", acct.last_seq),
+            ));
+        }
+        let accrued = acct
+            .verifier
+            .accrued_payout()
+            .map_err(|e| ("500 Internal Server Error", e.to_string()))?;
+        let deposit = u64::from(acct.verifier.max_ticks()).saturating_mul(acct.verifier.unit_price());
+        let billed = acct.answered_fee.saturating_add(fee);
+        if billed > deposit {
+            return Err((
+                "402 Payment Required",
+                format!("escrow deposit {deposit} cannot cover {billed} billed"),
+            ));
+        }
+        if billed > accrued.saturating_add(TAB_CREDIT_QUERIES.saturating_mul(fee)) {
+            return Err((
+                "402 Payment Required",
+                format!(
+                    "answered_fee {} exceeds accrued_payout {accrued}: pay the outstanding answer first",
+                    acct.answered_fee
+                ),
+            ));
+        }
+        let charge = TabCharge {
+            state: self,
+            key: *key,
+            fee,
+            seq,
+            prev_seq: acct.last_seq,
+            kept: false,
+        };
+        acct.answered_fee = billed;
+        acct.last_seq = seq;
+        Ok(Some(charge))
+    }
+
+    fn cache_defenses(&self, tab: [u8; 32], seq: u64, defenses: Vec<StreamWorkerDefense>) {
+        let mut cache = self.packed_defense_cache.lock().unwrap();
+        if cache.len() >= MAX_DEFENSE_CACHE_PER_TAB * 8 {
+            if let Some(first_key) = cache.keys().next().copied() {
+                cache.remove(&first_key);
+            }
+        }
+        cache.insert((tab, seq), defenses);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_query(
         &self,
         matrix_idx: usize,
-        channel: [u8; 32],
-        user: [u8; 32],
-        deposit_cap: u64,
+        tab: [u8; 32],
         seq: u64,
         req_fee: u64,
+        min_slot: u64,
         m_rows: u32,
         query: &[u8],
         session_id: &str,
-    ) -> Result<(AttestedResponse, StreamResponse), (&'static str, String)> {
+    ) -> Result<(SignedStreamReceipt, StreamResponse), (&'static str, String)> {
         let slot = self
             .matrix(matrix_idx)
             .map_err(|e| ("400 Bad Request", e))?;
         let fee = req_fee.max(self.fee_per_prompt);
-        let aux_tag = if self.matrices.len() > 1 {
-            manifest_aux_tag(sha256, matrix_idx as u32)
-        } else {
-            [0u8; 32]
-        };
-        self.channels.lock().unwrap().entry(channel).or_insert_with(|| {
-            WorkerChannel::new(
-                channel,
-                user,
-                self.model_id,
-                deposit_cap,
-                self.worker_sk.clone(),
-            )
-        });
-
         let Some(ref srv) = slot.stream else {
             return Err(("400 Bad Request", "StreamReinsPIRe disabled".into()));
         };
@@ -1004,31 +1243,45 @@ impl WorkerState {
             .get(session_id)
             .cloned()
             .ok_or_else(|| ("404 Not Found", "unknown session_id".into()))?;
-        let prestaged = self
-            .wait_prestaged(&staged, matrix_idx)
-            .map_err(|e| ("400 Bad Request", e))?;
-        self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
         let lp = &srv.layer.public;
         let stream_query = stream_query_from_bytes(lp.layer, m_rows as usize, lp.k, query).ok_or((
             "400 Bad Request",
             "malformed stream query".to_string(),
         ))?;
+        let charge = self.charge_tab(&tab, seq, fee)?;
+        let prestaged = self
+            .wait_prestaged(&staged, matrix_idx)
+            .map_err(|e| ("400 Bad Request", e))?;
+        self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
         // `Y` stays unopened: the signed receipt commits the worker to its `y_root`.
-        let (mut resp, _scan) = srv
+        let (mut resp, scan) = srv
             .respond(&stream_query, &prestaged)
             .map_err(|e| ("400 Bad Request", e.to_string()))?;
         if let Some((row, col)) = self.cheat_cell {
             let idx = row * resp.n_cols + col;
             if idx < resp.b_star.len() {
-                resp.b_star[idx] = (resp.b_star[idx] + 1) % dark_pouw::stream_reinspire::Q_STREAM;
+                resp.b_star[idx] = (resp.b_star[idx] + 1) % Q_STREAM;
             }
         }
-        let mut chans = self.channels.lock().unwrap();
-        let ch = chans.get_mut(&channel).expect("channel inserted above");
-        let attested = ch
-            .attest_stream(seq, query, &resp, fee, aux_tag)
-            .map_err(|e| ("409 Conflict", e.to_string()))?;
-        Ok((attested, resp))
+        let (receipt, defense) = produce_signed_stream_receipt_from_scan(
+            tab,
+            self.model_id,
+            matrix_idx as u32,
+            seq,
+            min_slot,
+            fee,
+            &stream_query,
+            &staged.uploads,
+            &resp,
+            &scan,
+            &self.worker_sk,
+        )
+        .map_err(|e| ("400 Bad Request", e))?;
+        self.cache_defenses(tab, seq, vec![defense]);
+        if let Some(charge) = charge {
+            charge.keep();
+        }
+        Ok((receipt, resp))
     }
 
     fn resolve_packed_block_cols(
@@ -1280,7 +1533,7 @@ impl WorkerState {
             if !auth.verify() {
                 return Err("invalid Ed448 WorkerQueryAuth signature".into());
             }
-            if auth.channel != req.channel
+            if auth.channel != req.tab
                 || auth.seq != req.seq
                 || auth.query_root != query_root
                 || auth.ksk_root != ksk_root
@@ -1291,6 +1544,9 @@ impl WorkerState {
             }
         }
 
+        let charge = self
+            .charge_tab(&req.tab, req.seq, req.fee)
+            .map_err(|(_, msg)| msg)?;
         let (mut resp, scan) = psrv
             .layer
             .apply_prestaged_scan(&iw, &req.query, &pre)
@@ -1352,7 +1608,7 @@ impl WorkerState {
             Some(signer_mtx) => {
                 let mut signer = signer_mtx.lock().unwrap();
                 let rc_unsigned = WorkerStreamReceipt {
-                    channel: req.channel,
+                    channel: req.tab,
                     worker: signer.verifying_key(),
                     model_id: self.model_id,
                     matrix_idx: matrix_idx as u32,
@@ -1381,7 +1637,7 @@ impl WorkerState {
             None => {
                 let dig = sha256(&[
                     b"DRGPACK/RCPT/v1",
-                    &req.channel,
+                    &req.tab,
                     &req.seq.to_le_bytes(),
                     &y_batch_root,
                     &b_batch_root,
@@ -1406,18 +1662,15 @@ impl WorkerState {
                 &y_row_major,
                 &self.worker_sk,
             )?;
-            let mut cache = self.packed_defense_cache.lock().unwrap();
-            if cache.len() >= MAX_DEFENSE_CACHE_PER_CHANNEL * 8 {
-                if let Some(first_key) = cache.keys().next().copied() {
-                    cache.remove(&first_key);
-                }
-            }
-            cache.insert((req.channel, req.seq), defenses);
+            self.cache_defenses(req.tab, req.seq, defenses);
             (y_roots, open_sigs)
         } else {
             (Vec::new(), Vec::new())
         };
 
+        if let Some(charge) = charge {
+            charge.keep();
+        }
         self.packed_queries_served.fetch_add(1, Ordering::Relaxed);
         Ok(QueryPackedCompactBinResp {
             resp,
@@ -1427,27 +1680,29 @@ impl WorkerState {
         })
     }
 
+    /// Verify one `DTIK0001` frame against the verifier of its escrow. The reply reports the
+    /// escrow's highest verified tick and total payout as the escrow numbers them.
     fn verify_tab_tick_wire(&self, wire: &[u8]) -> Result<PayTabTickBinResp, String> {
         let tick = decode_pay_tab_tick_req(wire).map_err(|e| e.to_string())?;
         let mut map = self.tab_verifiers.lock().unwrap();
-        let verifier = map
+        let acct = map
             .get_mut(&(tick.tab_id, tick.allowance_id))
             .ok_or_else(|| "unknown (tab_id, allowance_id) PayWord verifier".to_string())?;
-        let delta = verifier
-            .verify_wire_tick(wire)
+        let local = local_tick(&tick, acct.settled_tick)
             .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
-        let accrued_payout = verifier
-            .accrued_payout()
-            .map_err(|e| format!("TabTickVerifier payout overflow: {e}"))?;
-        let highest_tick = verifier.highest_tick();
+        let delta = acct
+            .verifier
+            .verify_tick(&local)
+            .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
+        let reply = PayTabTickBinResp {
+            delta_ticks: delta,
+            highest_tick: acct.highest_tick(),
+            accrued_payout: acct.total_payout(),
+        };
         drop(map);
         self.total_tab_ticks_verified
             .fetch_add(u64::from(delta), Ordering::Relaxed);
-        Ok(PayTabTickBinResp {
-            delta_ticks: delta,
-            highest_tick,
-            accrued_payout,
-        })
+        Ok(reply)
     }
 }
 
@@ -1536,7 +1791,6 @@ impl WorkerHttpServer {
             packed_cheat: Mutex::new(PackedCheatMode::None),
             sessions: Mutex::new(BTreeMap::new()),
             packed_sessions: Mutex::new(BTreeMap::new()),
-            channels: Mutex::new(BTreeMap::new()),
             packed_defense_cache: Mutex::new(BTreeMap::new()),
             tab_verifiers: Mutex::new(BTreeMap::new()),
             anon_pools: Mutex::new(BTreeMap::new()),
@@ -1628,18 +1882,24 @@ impl WorkerHttpServer {
         res.map(|_| ()).map_err(NodeError::Serialization)
     }
 
-    /// Register a post-quantum `Tab` / `PayWord` [`TabTickVerifier`] on this worker server so
-    /// incoming `OP_PAY_TAB_TICK` (`108 B` `DTIK0001`) frames are verified in `~114 ns`.
+    /// Register a post-quantum `PayWord` [`TabTickVerifier`] on this worker server so incoming
+    /// `OP_PAY_TAB_TICK` (`108 B` `DTIK0001`) frames are verified in `~114 ns` and queries billed
+    /// to its escrow are served. The verifier's chain starts at the escrow's `pay_root`, and the
+    /// escrow account is taken to be at the verifier's `tab_id`.
     pub fn register_tab_verifier(&self, verifier: TabTickVerifier) -> Result<(), NodeError> {
-        let mut map = self.state.tab_verifiers.lock().unwrap();
-        if map.len() >= MAX_CHANNELS && !map.contains_key(&(verifier.tab_id(), verifier.allowance_id())) {
-            return Err(NodeError::Http("tab_verifiers capacity exceeded".into()));
-        }
-        map.insert((verifier.tab_id(), verifier.allowance_id()), verifier);
-        Ok(())
+        let address = Address::new_from_array(verifier.tab_id());
+        self.state.register_tab(verifier, 0, address).map_err(NodeError::Http)
     }
 
-    /// Snapshot the highest verified [`TabTickVoucher`] for `(tab_id, allowance_id)`.
+    /// Register a verifier pinned to the `DRGTAB01` escrow account bytes `account_data` at `tab`.
+    pub fn register_tab_escrow(&self, tab: Address, account_data: &[u8]) -> Result<(), NodeError> {
+        self.state
+            .register_tab_escrow(tab, account_data)
+            .map_err(NodeError::Http)
+    }
+
+    /// Snapshot the highest verified [`TabTickVoucher`] for `(tab_id, allowance_id)`, numbered as
+    /// the escrow numbers its ticks.
     pub fn tab_verifier_voucher(
         &self,
         tab_id: &TabId,
@@ -1650,7 +1910,7 @@ impl WorkerHttpServer {
             .lock()
             .unwrap()
             .get(&(*tab_id, *allowance_id))
-            .map(TabTickVerifier::current_voucher)
+            .map(|a| absolute_voucher(&a.verifier, a.settled_tick))
     }
 
     /// Current `(highest_tick, accrued_payout)` for `(tab_id, allowance_id)`.
@@ -1660,8 +1920,15 @@ impl WorkerHttpServer {
         allowance_id: &AllowanceId,
     ) -> Option<(u32, u64)> {
         let map = self.state.tab_verifiers.lock().unwrap();
-        let v = map.get(&(*tab_id, *allowance_id))?;
-        Some((v.highest_tick(), v.accrued_payout().ok()?))
+        let a = map.get(&(*tab_id, *allowance_id))?;
+        Some((a.highest_tick(), a.total_payout()))
+    }
+
+    /// Fees of every query this worker answered on `(tab_id, allowance_id)` since it registered
+    /// the escrow.
+    pub fn tab_answered_fee(&self, tab_id: &TabId, allowance_id: &AllowanceId) -> Option<u64> {
+        let map = self.state.tab_verifiers.lock().unwrap();
+        map.get(&(*tab_id, *allowance_id)).map(|a| a.answered_fee)
     }
 
     /// Configure adversarial fault injection for packed multi-row `OP_QUERY_PACKED_COMPACT` calls.
@@ -1669,24 +1936,15 @@ impl WorkerHttpServer {
         *self.state.packed_cheat.lock().unwrap() = mode;
     }
 
-    /// Retrieve cached per-row [`StreamWorkerDefense`] bundles retained for `(channel, seq)` so
+    /// Retrieve cached per-row [`StreamWorkerDefense`] bundles retained for `(tab, seq)` so
     /// an interactive `Dispute58` court test can exercise worker defense & single-step conviction.
-    pub fn packed_defenses(&self, channel: &[u8; 32], seq: u64) -> Option<Vec<StreamWorkerDefense>> {
+    pub fn packed_defenses(&self, tab: &[u8; 32], seq: u64) -> Option<Vec<StreamWorkerDefense>> {
         self.state
             .packed_defense_cache
             .lock()
             .unwrap()
-            .get(&(*channel, seq))
+            .get(&(*tab, seq))
             .cloned()
-    }
-
-    pub fn latest_cosigned(&self, channel: &[u8; 32]) -> Option<CoSigned> {
-        self.state
-            .channels
-            .lock()
-            .unwrap()
-            .get(channel)
-            .and_then(|c| c.latest().copied())
     }
 
     pub fn stream_server(&self) -> Option<&StreamReinsPireServer> {
@@ -1726,7 +1984,7 @@ impl WorkerHttpServer {
         Ok(srv)
     }
 
-    /// Register a `DRGPOOL2` anonymous Merkle pool hosted on `/v1/pool/{deposit,merkle-proof,open-channel}`.
+    /// Register a `DRGPOOL2` anonymous Merkle pool hosted on `/v1/pool/{deposit,merkle-proof,open-tab}`.
     pub fn register_anon_pool(&self, policy: AnonPoolPolicyConfig) -> Result<Address, NodeError> {
         let pool_id = policy.pool_id;
         let ledger = AnonPoolLedger::new(
@@ -1862,17 +2120,16 @@ fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgB
             };
             match state.execute_query(
                 m_idx,
-                req.channel,
-                req.user,
-                req.deposit_cap,
+                req.tab,
                 req.seq,
                 req.fee,
+                req.min_slot,
                 req.m_rows,
                 &req.query,
                 session_id,
             ) {
-                Ok((attested, resp)) => {
-                    let payload = QueryCompactBinResp::encode(&attested, &resp);
+                Ok((receipt, resp)) => {
+                    let payload = QueryCompactBinResp::encode(&receipt, &resp);
                     let mut flags = FLAG_COMPACT_BSTAR_ONLY;
                     if state.matrices.len() > 1 {
                         flags |= FLAG_MANIFEST_MATRIX;
@@ -1882,29 +2139,15 @@ fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgB
                 Err((_, msg)) => DrgBinFrame::error(sid, msg),
             }
         }
-        OP_ACK => {
-            let (channel, ack) = match decode_ack_bin_req(&frame.payload) {
-                Ok(v) => v,
-                Err(e) => return DrgBinFrame::error(sid, e.to_string()),
-            };
-            let mut chans = state.channels.lock().unwrap();
-            let Some(ch) = chans.get_mut(&channel) else {
-                return DrgBinFrame::error(sid, "unknown channel");
-            };
-            match ch.countersign(&ack) {
-                Ok(cs) => DrgBinFrame::response(sid, OP_ACK, 0, frame.matrix_idx, encode_cosigned_bin(&cs)),
-                Err(e) => DrgBinFrame::error(sid, e.to_string()),
-            }
-        }
-        OP_SETTLE => {
-            let req: SettleChannelRequest = match serde_json::from_slice(&frame.payload) {
+        OP_CLAIM_TAB => {
+            let req: TabClaimRequest = match serde_json::from_slice(&frame.payload) {
                 Ok(r) => r,
                 Err(e) => return DrgBinFrame::error(sid, e.to_string()),
             };
-            match handle_settle(state, req) {
+            match handle_tab_claim(state, req) {
                 Ok(rep) => DrgBinFrame::response(
                     sid,
-                    OP_SETTLE,
+                    OP_CLAIM_TAB,
                     0,
                     frame.matrix_idx,
                     serde_json::to_vec(&rep).unwrap(),
@@ -1999,40 +2242,65 @@ fn build_worker_info(state: &WorkerState) -> WorkerInfoResponse {
     }
 }
 
-fn handle_settle(
+/// Land the worker's highest verified voucher of one escrow on chain.
+fn handle_tab_claim(
     state: &WorkerState,
-    req: SettleChannelRequest,
-) -> Result<SettleChannelResponse, (&'static str, String)> {
+    req: TabClaimRequest,
+) -> Result<TabClaimResponse, (&'static str, String)> {
     let Some(ref rpc_url) = state.rpc_url else {
         return Err(("400 Bad Request", "worker has no Solana RPC configured".into()));
     };
-    let channel = hex_decode_fixed::<32>(&req.channel_hex).map_err(|e| ("400 Bad Request", e))?;
-    let user = hex_decode_fixed::<32>(&req.user_hex).map_err(|e| ("400 Bad Request", e))?;
-    let owner = hex_decode_fixed::<32>(&req.owner_hex).map_err(|e| ("400 Bad Request", e))?;
-    let nonce = hex_decode_fixed::<32>(&req.nonce_hex).map_err(|e| ("400 Bad Request", e))?;
-    let latest = state
-        .channels
+    let tab = hex_decode_fixed::<32>(&req.tab_hex).map_err(|e| ("400 Bad Request", e))?;
+    let (address, voucher) = state
+        .tab_verifiers
         .lock()
         .unwrap()
-        .get(&channel)
-        .and_then(|c| c.latest().copied())
-        .ok_or_else(|| ("404 Not Found", "no co-signed state for channel".into()))?;
+        .range((tab, [0u8; 32])..=(tab, [0xFFu8; 32]))
+        .next()
+        .map(|(_, a)| (a.address, absolute_voucher(&a.verifier, a.settled_tick)))
+        .ok_or_else(|| ("404 Not Found", "no tick verifier is registered for this escrow".into()))?;
     let mut rpc = RpcChainClient::new(rpc_url).map_err(|e| ("500 Internal Server Error", e.to_string()))?;
-    submit_worker_checkpoint_or_close(
+    submit_tab_claim(
         &mut rpc,
         &state.program_id,
         &state.worker_kp,
-        state.model_id,
-        &Address::new_from_array(user),
-        &Address::new_from_array(owner),
-        nonce,
-        &latest,
-        req.close,
+        &address,
+        &voucher,
     )
     .map_err(|e| {
-        eprintln!("[worker] /settle error: {e}");
+        eprintln!("[worker] /v1/tab/claim error: {e}");
         ("500 Internal Server Error", e.to_string())
     })
+}
+
+/// Register the escrow named by a `POST /v1/tab/register` body, reading it from the chain.
+fn handle_tab_register(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: TabRegisterRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let tab = match hex_decode_fixed::<32>(&req.tab_hex) {
+        Ok(t) => t,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    if !state.tab_registered(&tab) {
+        if let Err((status, msg)) = state.register_tab_from_chain(&tab) {
+            return (status, err_json(msg));
+        }
+    }
+    let map = state.tab_verifiers.lock().unwrap();
+    match map.range((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next() {
+        Some((_, a)) => (
+            "200 OK",
+            serde_json::to_vec(&TabTickResponse {
+                delta_ticks: 0,
+                highest_tick: a.highest_tick(),
+                accrued_payout: a.total_payout(),
+            })
+            .unwrap(),
+        ),
+        None => ("404 Not Found", err_json("escrow is not registered")),
+    }
 }
 
 fn ureq_err_msg(e: ureq::Error) -> String {
@@ -2140,25 +2408,20 @@ fn handle_worker_json_req(
                 Ok(r) => r,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
-            let channel = match hex_decode_fixed::<32>(&req.channel_hex) {
+            let tab = match hex_decode_fixed::<32>(&req.tab_hex) {
                 Ok(c) => c,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let user = match hex_decode_fixed::<32>(&req.user_hex) {
-                Ok(u) => u,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
             let query = match BASE64.decode(&req.query_b64) {
                 Ok(b) => b,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
-            let (attested, stream) = match state.execute_query(
+            let (receipt, stream) = match state.execute_query(
                 req.matrix_idx as usize,
-                channel,
-                user,
-                req.deposit_cap,
+                tab,
                 req.seq,
                 req.fee,
+                req.min_slot,
                 req.m_rows,
                 &query,
                 &req.session_id,
@@ -2167,71 +2430,42 @@ fn handle_worker_json_req(
                 Err((status, msg)) => return (status, err_json(msg)),
             };
             let resp = QueryResponse {
-                seq: attested.seq,
-                model_id: attested.projection.model_id,
-                m: attested.projection.m,
-                n: attested.projection.n,
-                prompt_root_hex: hex_encode(&attested.projection.prompt_root),
-                response_root_hex: hex_encode(&attested.projection.response_root),
-                fee: attested.fee,
-                aux_tag_hex: hex_encode(&attested.aux_tag),
-                attestation_hex: hex_encode(&attested.attestation),
+                receipt_hex: hex_encode(&receipt.to_bytes()),
                 stream_b64: BASE64.encode(stream.to_bytes()),
             };
             ("200 OK", serde_json::to_vec(&resp).unwrap())
         }
-        ("POST", "/ack") => {
-            let req: AckRequest = match serde_json::from_slice(body) {
+        ("POST", "/v1/tab/register") => handle_tab_register(state, body),
+        ("POST", "/v1/tab/tick") => {
+            let req: TabTickRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
-            let channel = match hex_decode_fixed::<32>(&req.channel_hex) {
-                Ok(c) => c,
+            let wire = match hex_decode_fixed::<{ dreggference_wire::tab_voucher::TAB_TICK_WIRE_BYTES }>(
+                &req.tick_hex,
+            ) {
+                Ok(w) => w,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
-            let ack = Acknowledgement {
-                state: ChannelState {
-                    seq: req.seq,
-                    cum_fee: req.cum_fee,
-                    settled_mmr_root: match hex_decode_fixed::<32>(&req.settled_mmr_root_hex) {
-                        Ok(r) => r,
-                        Err(e) => return ("400 Bad Request", err_json(e)),
-                    },
-                    receipt_leaf: match hex_decode_fixed::<32>(&req.receipt_leaf_hex) {
-                        Ok(r) => r,
-                        Err(e) => return ("400 Bad Request", err_json(e)),
-                    },
-                },
-                user_signature: match hex_decode_fixed::<64>(&req.user_signature_hex) {
-                    Ok(s) => s,
-                    Err(e) => return ("400 Bad Request", err_json(e)),
-                },
-            };
-            let mut chans = state.channels.lock().unwrap();
-            let Some(ch) = chans.get_mut(&channel) else {
-                return ("404 Not Found", err_json("unknown channel"));
-            };
-            match ch.countersign(&ack) {
-                Ok(cs) => {
-                    let out = AckResponse {
-                        seq: cs.state.seq,
-                        cum_fee: cs.state.cum_fee,
-                        settled_mmr_root_hex: hex_encode(&cs.state.settled_mmr_root),
-                        receipt_leaf_hex: hex_encode(&cs.state.receipt_leaf),
-                        user_signature_hex: hex_encode(&cs.user_signature),
-                        worker_signature_hex: hex_encode(&cs.worker_signature),
-                    };
-                    ("200 OK", serde_json::to_vec(&out).unwrap())
-                }
+            match state.verify_tab_tick_wire(&wire) {
+                Ok(ack) => (
+                    "200 OK",
+                    serde_json::to_vec(&TabTickResponse {
+                        delta_ticks: ack.delta_ticks,
+                        highest_tick: ack.highest_tick,
+                        accrued_payout: ack.accrued_payout,
+                    })
+                    .unwrap(),
+                ),
                 Err(e) => ("403 Forbidden", err_json(e)),
             }
         }
-        ("POST", "/settle") => {
-            let req: SettleChannelRequest = match serde_json::from_slice(body) {
+        ("POST", "/v1/tab/claim") => {
+            let req: TabClaimRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
-            match handle_settle(state, req) {
+            match handle_tab_claim(state, req) {
                 Ok(rep) => ("200 OK", serde_json::to_vec(&rep).unwrap()),
                 Err((status, msg)) => (status, err_json(msg)),
             }
@@ -2239,7 +2473,7 @@ fn handle_worker_json_req(
         ("POST", "/v1/pool/deposit") => handle_pool_deposit(state, body),
         ("GET", "/v1/pool/merkle-proof") => handle_pool_merkle_proof_query(state, query_str),
         ("POST", "/v1/pool/merkle-proof") => handle_pool_merkle_proof_post(state, body),
-        ("POST", "/v1/pool/open-channel") => handle_pool_open_channel(state, body),
+        ("POST", "/v1/pool/open-tab") => handle_pool_open_tab(state, body),
         ("POST", "/v1/pool/attest-open") => handle_pool_attest_open(state, body),
         _ => ("404 Not Found", err_json("not found")),
     }
@@ -2516,8 +2750,8 @@ fn submit_v0_open_anon_pool_rpc(
     Err(format!("v0 open tx confirmation timeout for {sig}"))
 }
 
-fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
-    let req: PoolOpenChannelRequest = match serde_json::from_slice(body) {
+fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: PoolOpenTabRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return ("400 Bad Request", err_json(e)),
     };
@@ -2541,6 +2775,28 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
             err_json("decoded bundle exceeds 768 KiB limit"),
         );
     }
+    let pq_key = match &req.pq_key_hex {
+        Some(h) => match hex_decode_fixed::<64>(h) {
+            Ok(raw) => Some(decode_baggy_pk(&raw)),
+            Err(e) => return ("400 Bad Request", err_json(e)),
+        },
+        None => None,
+    };
+    let pq_signature = match &req.pq_signature_b64 {
+        Some(b64) => {
+            if b64.len() > MAX_POOL_PQ_SIG_B64_LEN {
+                return (
+                    "413 Payload Too Large",
+                    err_json("pq_signature_b64 exceeds maximum Baggy signature size"),
+                );
+            }
+            match BASE64.decode(b64) {
+                Ok(b) => Some(b),
+                Err(e) => return ("400 Bad Request", err_json(e)),
+            }
+        }
+        None => None,
+    };
     let refund_owner = match &req.refund_owner_hex {
         Some(h) => match hex_decode_fixed::<32>(h) {
             Ok(pk) => Some(pk),
@@ -2548,18 +2804,31 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
         },
         None => None,
     };
-    let current_slot = req.current_slot.unwrap_or(req.open_slot);
+    let terms = match req.terms.to_terms() {
+        Ok(t) => t,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let current_slot = req.current_slot;
     let ledger = match get_pool_ledger(state, &pool_id) {
         Ok(l) => l,
         Err(e) => return e,
     };
+    // The worker must be able to verify the ticks of the escrow it is about to open.
+    if state.tab_verifiers.lock().unwrap().len() >= MAX_TABS {
+        return (
+            "503 Service Unavailable",
+            err_json("tab_verifiers capacity exceeded"),
+        );
+    }
 
-    // Phase 1 (under lock, microseconds): policy/root/nullifier precheck + atomic in-flight reservation.
-    let (pending, vault, peers, peer_keys, deadline, lookup_table) = {
+    // Phase 1 (under lock, microseconds): policy/PQ-leg/root/nullifier precheck + atomic reservation.
+    let (pending, vault, peers, peer_keys, deadline, lookup_table, worker_ed448_id) = {
         let mut guard = ledger.lock().unwrap();
-        let pending = match guard.precheck_and_reserve_open_channel(
+        let pending = match guard.precheck_and_reserve_open_tab(
             &bundle_bytes,
-            req.open_slot,
+            pq_key.as_ref(),
+            pq_signature.as_deref(),
+            &terms,
             refund_owner,
             current_slot,
         ) {
@@ -2571,7 +2840,8 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
         let peer_keys = guard.policy().attest_peer_keys.clone();
         let deadline = guard.policy().attest_deadline;
         let lookup_table = guard.policy().lookup_table;
-        (pending, vault, peers, peer_keys, deadline, lookup_table)
+        let worker_ed448_id = guard.policy().worker_ed448_id;
+        (pending, vault, peers, peer_keys, deadline, lookup_table, worker_ed448_id)
     };
     let mut in_flight = InFlightNullifierGuard {
         ledger: Arc::clone(&ledger),
@@ -2598,10 +2868,13 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
         let peer_req = PoolAttestOpenRequest {
             pool_id_hex: hex_encode(&pool_id),
             bundle_b64: req.bundle_b64.clone(),
-            open_slot: req.open_slot,
+            pq_key_hex: req.pq_key_hex.clone(),
+            pq_signature_b64: req.pq_signature_b64.clone(),
+            terms: req.terms.clone(),
             refund_owner_hex: Some(hex_encode(&prepared.binding.refund_owner)),
+            current_slot,
             worker_hex: hex_encode(&node_pk),
-            model_id: state.model_id,
+            worker_ed448_id_hex: hex_encode(&worker_ed448_id),
         };
         quorum = match collect_quorum_attestations_pinned(
             &vault,
@@ -2663,53 +2936,60 @@ fn handle_pool_open_channel(state: &WorkerState, body: &[u8]) -> (&'static str, 
         }
     }
 
+    // The verifier of the escrow this open creates, built from the terms the claim commits.
+    let open: &OpenPqTabArgs = &prepared.binding.open;
+    let tab_address = Address::new_from_array(prepared.binding.tab);
+    let (payword_id, chain_id) = pool_payword_chain(
+        &pool_id,
+        &prepared.binding.nullifier,
+        &open.payer_pq_root,
+        &state.worker_kp.pubkey(),
+        &open.worker_ed448_id,
+    );
+    let verifier = match TabTickVerifier::new(
+        payword_id,
+        open.allowance_id,
+        chain_id,
+        open.pay_root,
+        open.max_ticks,
+        open.unit_price,
+        MAX_CLAIM_STEP_TICKS,
+    ) {
+        Ok(v) => v,
+        Err(e) => return ("400 Bad Request", err_json(format!("escrow terms: {e}"))),
+    };
+
     let mut guard = ledger.lock().unwrap();
-    if let Err(e) = guard.commit_open_channel(&prepared) {
+    if let Err(e) = guard.commit_open_tab(&prepared) {
         return (e.http_status(), err_json(e));
     }
     in_flight.committed = true;
     drop(guard);
 
-    // Enroll the newly opened unlinkable inference channel on the worker immediately (bounded map).
-    {
-        let mut channels = state.channels.lock().unwrap();
-        if channels.len() >= MAX_CHANNELS && !channels.contains_key(&prepared.binding.channel_pda) {
-            if let Some(oldest) = channels.keys().next().copied() {
-                channels.remove(&oldest);
-            }
-        }
-        channels.insert(
-            prepared.binding.channel_pda,
-            WorkerChannel::new(
-                prepared.binding.channel_pda,
-                prepared.binding.pk_chan,
-                state.model_id,
-                prepared.binding.denomination,
-                state.worker_sk.clone(),
-            ),
-        );
+    // The worker serves the new escrow from now on.
+    if let Err(e) = state.register_tab(verifier, 0, tab_address) {
+        return ("503 Service Unavailable", err_json(e));
     }
 
     let (pool_pda, _) = anon_pool_pda(&state.program_id, &pool_id);
     let (pool_vault_pda, _) = anon_pool_vault_pda(&state.program_id, &pool_id);
     let (nullifier_pda, _) =
         pool_nullifier_pda(&state.program_id, &pool_id, &prepared.binding.nullifier);
-    let resp = PoolOpenChannelResponse {
+    let resp = PoolOpenTabResponse {
         pool_id_hex: hex_encode(&pool_id),
         pool_pda: pool_pda.to_string(),
         pool_vault_pda: pool_vault_pda.to_string(),
         nullifier_pda: nullifier_pda.to_string(),
-        channel_pda: Address::new_from_array(prepared.binding.channel_pda).to_string(),
-        channel_hex: hex_encode(&prepared.binding.channel_pda),
-        channel_nonce_hex: hex_encode(&prepared.binding.channel_nonce),
-        pk_chan_hex: hex_encode(&prepared.binding.pk_chan),
+        tab: tab_address.to_string(),
+        tab_hex: hex_encode(&prepared.binding.tab),
+        open_args_hex: hex_encode(&prepared.binding.open.encode()),
         refund_owner_hex: hex_encode(&prepared.binding.refund_owner),
         chan_nym_hex: hex_encode(&prepared.binding.chan_nym),
         nullifier_hex: hex_encode(&prepared.binding.nullifier),
         pool_root_hex: hex_encode(&prepared.claim.pool_root),
         denomination: prepared.binding.denomination,
         spent_slot: prepared.binding.spent_slot,
-        open_channel_ix_data_b64: BASE64.encode(&prepared.open_ix.data),
+        open_tab_ix_data_b64: BASE64.encode(&prepared.open_ix.data),
         attestation_message_b64: BASE64.encode(message),
         node_attestation_hex: node_attestation
             .map(|(pk, sig)| hex_encode(&[&pk[..], &sig[..]].concat())),
@@ -2742,6 +3022,8 @@ fn handle_pool_attest_open(state: &WorkerState, body: &[u8]) -> (&'static str, V
     let parsed = (|| {
         let pool_id = hex_decode_fixed::<32>(&req.pool_id_hex)?;
         let worker = hex_decode_fixed::<32>(&req.worker_hex)?;
+        let worker_ed448_id = hex_decode_fixed::<32>(&req.worker_ed448_id_hex)?;
+        let terms = req.terms.to_terms()?;
         let refund_owner = req
             .refund_owner_hex
             .as_deref()
@@ -2751,9 +3033,24 @@ fn handle_pool_attest_open(state: &WorkerState, body: &[u8]) -> (&'static str, V
         if bundle.len() > MAX_POOL_BUNDLE_BYTES {
             return Err("decoded bundle exceeds 768 KiB limit".into());
         }
-        Ok::<_, String>((pool_id, worker, refund_owner, bundle))
+        let pq_key = req
+            .pq_key_hex
+            .as_deref()
+            .map(hex_decode_fixed::<64>)
+            .transpose()?
+            .map(|raw| decode_baggy_pk(&raw));
+        let pq_signature = match &req.pq_signature_b64 {
+            Some(b64) => {
+                if b64.len() > MAX_POOL_PQ_SIG_B64_LEN {
+                    return Err("pq_signature_b64 exceeds maximum Baggy signature size".into());
+                }
+                Some(BASE64.decode(b64).map_err(|e| e.to_string())?)
+            }
+            None => None,
+        };
+        Ok::<_, String>((pool_id, worker, worker_ed448_id, terms, refund_owner, bundle, pq_key, pq_signature))
     })();
-    let (pool_id, worker, refund_owner, bundle) = match parsed {
+    let (pool_id, worker, worker_ed448_id, terms, refund_owner, bundle, pq_key, pq_signature) = match parsed {
         Ok(p) => p,
         Err(e) => return ("400 Bad Request", err_json(e)),
     };
@@ -2772,10 +3069,13 @@ fn handle_pool_attest_open(state: &WorkerState, body: &[u8]) -> (&'static str, V
         }
         match guard.precheck_attest_open(
             &bundle,
-            req.open_slot,
+            pq_key.as_ref(),
+            pq_signature.as_deref(),
+            &terms,
             refund_owner,
+            req.current_slot,
             Address::new_from_array(worker),
-            req.model_id,
+            &worker_ed448_id,
         ) {
             Ok(p) => p,
             Err(e) => return (e.http_status(), err_json(e)),
@@ -3007,99 +3307,99 @@ pub fn collect_quorum_attestations_pinned<D: AsRef<[u8]>>(
     Ok(out)
 }
 
-/// Submit `CHECKPOINT_OR_CLOSE_CHANNEL` (`[Ed25519SigVerify, op 8]`) on any [`ChainClient`].
-#[allow(clippy::too_many_arguments)]
-pub fn submit_worker_checkpoint_or_close<C: ChainClient>(
+/// Compute units one `CLAIM_PQ_TAB_TICKS` checkpoint may need: a fixed part for the accounts and
+/// transfers, and one `sol_keccak256` per `PayWord` step.
+fn tab_claim_compute_units(steps: u32) -> u32 {
+    (200_000 + 160 * steps).min(1_400_000)
+}
+
+/// Land `voucher` on the `DRGTAB01` escrow `tab` as `CLAIM_PQ_TAB_TICKS` checkpoints, one
+/// transaction each, on any [`ChainClient`]. The claim is permissionless: `fee_payer` only pays
+/// the transaction fees, and the payout goes to the payees the escrow, the protocol config and
+/// the model record commit (the worker's bond vault when a `$DREGG` payout auto-compounds).
+pub fn submit_tab_claim<C: ChainClient>(
     chain: &mut C,
     program_id: &Address,
-    worker_kp: &Keypair,
-    model_id: u64,
-    user: &Address,
-    owner: &Address,
-    nonce: [u8; 32],
-    cosigned: &CoSigned,
-    close: bool,
-) -> Result<SettleChannelResponse, NodeError> {
-    let keys = ChannelKeys {
-        program: *program_id,
-        user: *user,
-        worker: worker_kp.pubkey(),
-        owner: *owner,
-        model_id,
-        nonce,
-    };
-    let onchain = chain
-        .fetch_channel(&keys.address())?
-        .ok_or_else(|| NodeError::Dispute(format!("channel {} missing on chain", keys.address())))?;
-    let cfg = chain.fetch_config(program_id)?;
-    let model = chain.fetch_model(program_id, model_id)?;
-    if close {
-        // Add small slot safety margin so preflight simulation clock is strictly past OPEN_WINDOW_SLOTS.
-        let min_close_slot = nonce_open_slot(&nonce).saturating_add(OPEN_WINDOW_SLOTS + 5);
-        if chain.get_slot()? < min_close_slot {
-            chain.wait_for_slot(min_close_slot)?;
-        }
+    fee_payer: &Keypair,
+    tab: &Address,
+    voucher: &TabTickVoucher,
+) -> Result<TabClaimResponse, NodeError> {
+    let escrow = chain
+        .fetch_tab(tab)?
+        .ok_or_else(|| NodeError::Dispute(format!("tab {tab} missing on chain")))?;
+    if voucher.tab_id != escrow.payword_id || voucher.allowance_id != escrow.allowance_id {
+        return Err(NodeError::Dispute(format!(
+            "voucher does not name tab {tab} and its allowance"
+        )));
     }
-    let (payees, owner_ta) = if onchain.payment_mint == NATIVE_SOL_MINT {
+    let worker = Address::new_from_array(escrow.worker);
+    let cfg = chain.fetch_config(program_id)?;
+    let model = chain.fetch_model(program_id, escrow.model_id)?;
+    let treasury = Address::new_from_array(cfg.builder_treasury);
+    let royalty = Address::new_from_array(model.creator_royalty_pubkey);
+    let (payees, token) = if escrow.is_native_sol() {
         (
-            Payees {
-                worker: worker_kp.pubkey(),
-                treasury: Address::new_from_array(cfg.builder_treasury),
-                royalty: Address::new_from_array(model.creator_royalty_pubkey),
-                token: None,
+            TabPayees {
+                worker,
+                treasury,
+                royalty,
             },
             None,
         )
     } else {
-        let mint = Address::new_from_array(onchain.payment_mint);
+        let mint = Address::new_from_array(escrow.payment_mint);
         let token_program = chain
             .get_account_owner(&mint)?
             .ok_or_else(|| NodeError::Dispute(format!("mint {mint} missing")))?;
-        let bond = chain.fetch_operator_bond(program_id, &worker_kp.pubkey())?;
-        let is_dregg = onchain.payment_mint == cfg.dregg_mint;
-        let worker_dst = if is_dregg && bond.can_compound() {
+        let bond = chain.fetch_operator_bond(program_id, &worker)?;
+        let worker_dst = if escrow.payment_mint == cfg.dregg_mint && bond.can_compound() {
             Address::new_from_array(bond.vault)
         } else {
-            derive_ata(&worker_kp.pubkey(), &mint, &token_program)
+            derive_ata(&worker, &mint, &token_program)
         };
         (
-            Payees {
+            TabPayees {
                 worker: worker_dst,
-                treasury: derive_ata(
-                    &Address::new_from_array(cfg.builder_treasury),
-                    &mint,
-                    &token_program,
-                ),
-                royalty: derive_ata(
-                    &Address::new_from_array(model.creator_royalty_pubkey),
-                    &mint,
-                    &token_program,
-                ),
-                token: Some(ChannelToken {
-                    mint,
-                    token_program,
-                }),
+                treasury: derive_ata(&treasury, &mint, &token_program),
+                royalty: derive_ata(&royalty, &mint, &token_program),
             },
-            Some(derive_ata(owner, &mint, &token_program)),
+            Some(TabToken {
+                mint,
+                token_program,
+            }),
         )
     };
 
-    let ixs = [
-        ix_channel_signatures(
-            &keys,
-            &cosigned.state,
-            &cosigned.user_signature,
-            &cosigned.worker_signature,
-        ),
-        ix_checkpoint_channel(&keys, &cosigned.state, &payees, close, owner_ta),
-    ];
-    let tx = chain.send_and_confirm(&ixs, worker_kp, &[worker_kp])?;
-    Ok(SettleChannelResponse {
-        settled_seq: cosigned.state.seq,
-        settled_cum_fee: cosigned.state.cum_fee,
-        closed: close,
-        signature: tx.signature,
-        compute_units: tx.compute_units,
+    let mut signatures = Vec::new();
+    let mut compute_units = 0u64;
+    let mut settled = escrow.settled_tick;
+    for claim in pq_tab_claim_checkpoints(&escrow.chain_id, escrow.settled_tick, voucher) {
+        let ixs = [
+            ComputeBudgetInstruction::set_compute_unit_limit(tab_claim_compute_units(
+                claim.tick - settled,
+            )),
+            ix_claim_pq_tab_ticks(
+                program_id,
+                tab,
+                &worker,
+                escrow.model_id,
+                &payees,
+                token,
+                &claim,
+            ),
+        ];
+        let tx = chain.send_and_confirm(&ixs, fee_payer, &[fee_payer])?;
+        settled = claim.tick;
+        compute_units += tx.compute_units;
+        signatures.push(tx.signature);
+    }
+    let claimed_ticks = settled - escrow.settled_tick;
+    Ok(TabClaimResponse {
+        settled_tick: settled,
+        claimed_ticks,
+        payout: u64::from(claimed_ticks) * escrow.unit_price,
+        signatures,
+        compute_units,
     })
 }
 
@@ -3287,7 +3587,7 @@ impl HttpWorkerClient {
         &self,
         matrix_idx: u16,
         req: &QueryBinReq,
-    ) -> Result<(AttestedResponse, StreamResponse, usize), NodeError> {
+    ) -> Result<(SignedStreamReceipt, StreamResponse, usize), NodeError> {
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let frame = DrgBinFrame {
             stream_id: sid,
@@ -3298,21 +3598,19 @@ impl HttpWorkerClient {
         };
         let (resp, wire_bytes) = self.send_bin_frame(&frame)?;
         let decoded = QueryCompactBinResp::decode(&resp.payload)?;
-        Ok((decoded.attested, decoded.resp, wire_bytes))
+        Ok((decoded.receipt, decoded.resp, wire_bytes))
     }
 
-    /// Send signed channel `Acknowledgement` over persistent `DRGBIN01`.
-    pub fn ack_bin(&self, channel: &[u8; 32], ack: &Acknowledgement) -> Result<CoSigned, NodeError> {
-        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let frame = DrgBinFrame {
-            stream_id: sid,
-            op: OP_ACK,
-            flags: 0,
-            matrix_idx: 0,
-            payload: encode_ack_bin_req(channel, ack),
+    /// Ask the worker over `DRGBIN01` (`OP_CLAIM_TAB`) to land its highest voucher of `tab`.
+    pub fn claim_tab_bin(&self, tab: &[u8; 32]) -> Result<TabClaimResponse, NodeError> {
+        let req = TabClaimRequest {
+            tab_hex: hex_encode(tab),
         };
-        let (resp, _) = self.send_bin_frame(&frame)?;
-        decode_cosigned_bin(&resp.payload)
+        let raw = self.call_bin(
+            OP_CLAIM_TAB,
+            &serde_json::to_vec(&req).map_err(|e| NodeError::Serialization(e.to_string()))?,
+        )?;
+        serde_json::from_slice(&raw).map_err(|e| NodeError::Serialization(e.to_string()))
     }
 
     /// One request over the persistent `DRGBIN01` socket; returns the response payload.
@@ -3435,46 +3733,42 @@ impl HttpWorkerClient {
         self.agent
             .post(&format!("{}/query", self.base_url))
             .send_json(req)
-            .map_err(|e| NodeError::Http(e.to_string()))?
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
 
-    pub fn ack(&self, channel: &[u8; 32], ack: &Acknowledgement) -> Result<CoSigned, NodeError> {
-        let req = AckRequest {
-            channel_hex: hex_encode(channel),
-            seq: ack.state.seq,
-            cum_fee: ack.state.cum_fee,
-            settled_mmr_root_hex: hex_encode(&ack.state.settled_mmr_root),
-            receipt_leaf_hex: hex_encode(&ack.state.receipt_leaf),
-            user_signature_hex: hex_encode(&ack.user_signature),
+    /// Ask the worker (`POST /v1/tab/register`) to read the escrow at `tab` from the chain and
+    /// verify its ticks from now on. Registering an escrow twice returns its current state.
+    pub fn register_tab(&self, tab: &[u8; 32]) -> Result<TabTickResponse, NodeError> {
+        let req = TabRegisterRequest {
+            tab_hex: hex_encode(tab),
         };
-        let resp: AckResponse = self
-            .agent
-            .post(&format!("{}/ack", self.base_url))
+        self.agent
+            .post(&format!("{}/v1/tab/register", self.base_url))
             .send_json(req)
-            .map_err(|e| NodeError::Http(e.to_string()))?
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
             .into_json()
-            .map_err(|e| NodeError::Serialization(e.to_string()))?;
-        Ok(CoSigned {
-            state: ChannelState {
-                seq: resp.seq,
-                cum_fee: resp.cum_fee,
-                settled_mmr_root: hex_decode_fixed::<32>(&resp.settled_mmr_root_hex)
-                    .map_err(NodeError::Serialization)?,
-                receipt_leaf: hex_decode_fixed::<32>(&resp.receipt_leaf_hex)
-                    .map_err(NodeError::Serialization)?,
-            },
-            user_signature: hex_decode_fixed::<64>(&resp.user_signature_hex)
-                .map_err(NodeError::Serialization)?,
-            worker_signature: hex_decode_fixed::<64>(&resp.worker_signature_hex)
-                .map_err(NodeError::Serialization)?,
-        })
+            .map_err(|e| NodeError::Serialization(e.to_string()))
     }
 
-    pub fn settle(&self, req: &SettleChannelRequest) -> Result<SettleChannelResponse, NodeError> {
+    /// Pay one `DTIK0001` frame over JSON (`POST /v1/tab/tick`).
+    pub fn pay_tab_tick(&self, tick: &TabTickFrame) -> Result<TabTickResponse, NodeError> {
+        let req = TabTickRequest {
+            tick_hex: hex_encode(&tick.to_wire_bytes()),
+        };
         self.agent
-            .post(&format!("{}/settle", self.base_url))
+            .post(&format!("{}/v1/tab/tick", self.base_url))
+            .send_json(req)
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    /// Ask the worker (`POST /v1/tab/claim`) to land its highest voucher of `tab` on chain.
+    pub fn claim_tab(&self, req: &TabClaimRequest) -> Result<TabClaimResponse, NodeError> {
+        self.agent
+            .post(&format!("{}/v1/tab/claim", self.base_url))
             .send_json(req)
             .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
             .into_json()
@@ -3508,12 +3802,12 @@ impl HttpWorkerClient {
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
 
-    pub fn pool_open_channel(
+    pub fn pool_open_tab(
         &self,
-        req: &PoolOpenChannelRequest,
-    ) -> Result<PoolOpenChannelResponse, NodeError> {
+        req: &PoolOpenTabRequest,
+    ) -> Result<PoolOpenTabResponse, NodeError> {
         self.agent
-            .post(&format!("{}/v1/pool/open-channel", self.base_url))
+            .post(&format!("{}/v1/pool/open-tab", self.base_url))
             .send_json(req)
             .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
             .into_json()
@@ -3536,7 +3830,7 @@ impl HttpWorkerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channel::{LocalSigner, UserChannel};
+    use crate::channel::{PqTabPayer, StreamAnswer};
     use crate::inference::StreamReinsPireClient;
     use dark_pouw::stream_reinspire::DirectStreamSketch;
     use dark_pouw::xof::SeedSource;
@@ -3544,7 +3838,7 @@ mod tests {
     use dreggference_wire::anon_pool::{
         blake3_compress_pair, check_verified_open_attestation, encode_qsag_spend_atomic_1tx,
         encode_verified_open_attestation, redelegation_ticket_nonce, verify_merkle_inclusion_with,
-        OpenAnonPoolChannelArgs, OpenAttestation, PoolAttester, PoolQuorumPolicy, ANON_POOL_DEPTH,
+        OpenAnonPoolTabArgs, OpenAttestation, PoolAttester, PoolQuorumPolicy, ANON_POOL_DEPTH,
         ANON_POOL_FAST_DEPTH, QSAG_EV80_SIG_BYTES, QSAG_EV80_SPEND_IX_BYTES,
         QSAG_PROFILE_EV80_1TX,
     };
@@ -3557,7 +3851,78 @@ mod tests {
     };
     use panzk_passkey::statement::Assertion;
     use panzk_passkey::zk_passkey::PasskeyProfile;
+    use qsag_core::baggy::{
+        baggy_reference_keygen, baggy_reference_sign, BaggyKeyBinding, BaggyPublicKey,
+    };
+    use qsag_core::tsw_baggy::PqSecretKey;
     use sha2::{Digest, Sha256};
+
+    use crate::channel::{
+        anon_pool_pq_leg_message, encode_baggy_pk, ANON_POOL_PQ_PARAMS,
+    };
+    use dreggference_wire::tab_escrow::MIN_CLAIM_GRACE_SLOTS;
+
+    /// The `OperatorId` every pool-serving worker of these tests is configured with.
+    const TEST_WORKER_ED448_ID: [u8; 32] = [0x72; 32];
+
+    /// The payer session of the escrow `passkey`'s spend of `pool_id` opens for `refund_owner`
+    /// to `worker`: 100 ticks, expiring 10,000 slots after `slot`, with `payer_pq_root` bound
+    /// directly to `passkey`'s per-deposit `Baggy` verifying-key identity (`pq_key_id`).
+    fn pool_session(
+        program: Address,
+        pool_id: [u8; 32],
+        passkey: &TestPasskey,
+        denomination: u64,
+        refund_owner: [u8; 32],
+        worker: Address,
+        slot: u64,
+    ) -> PqTabPayer {
+        let nullifier = pool_nullifier(&passkey.nk(&pool_id), &spend_ticket_nonce(&pool_id));
+        PqTabPayer::for_pool(
+            program,
+            pool_id,
+            nullifier,
+            denomination,
+            &Address::new_from_array(refund_owner),
+            worker,
+            TEST_WORKER_ED448_ID,
+            PoolTabTerms {
+                pay_root: [0; 32],
+                payer_pq_root: passkey.pq_key_id(),
+                max_ticks: 100,
+                expiry_slot: slot + 10_000,
+                claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+                model_id: 1,
+            },
+            [0x5E; 32],
+        )
+        .unwrap()
+    }
+
+    /// The open request for `session`'s escrow, carrying both the `DRGDEL02` v4 bundle and its
+    /// conjunctive `Baggy` (`SHA3_128F`) post-quantum key + signature.
+    #[allow(clippy::too_many_arguments)]
+    fn open_tab_request(
+        pool_id: &[u8; 32],
+        bundle_b64: String,
+        pq_key: &BaggyPublicKey,
+        pq_sig: &[u8],
+        session: &PqTabPayer,
+        refund_owner_hex: Option<String>,
+        current_slot: u64,
+        submit_onchain: bool,
+    ) -> PoolOpenTabRequest {
+        PoolOpenTabRequest {
+            pool_id_hex: hex_encode(pool_id),
+            bundle_b64,
+            pq_key_hex: Some(hex_encode(&encode_baggy_pk(pq_key))),
+            pq_signature_b64: Some(BASE64.encode(pq_sig)),
+            terms: PoolTabTermsWire::from_terms(&session.pool_terms().unwrap()),
+            refund_owner_hex,
+            current_slot,
+            submit_onchain,
+        }
+    }
 
     const TEST_RP_ID: &str = "dregg.example";
     const TEST_ORIGIN: &str = "https://dregg.example";
@@ -3568,6 +3933,8 @@ mod tests {
         qy: [u8; 32],
         cose: Vec<u8>,
         prf: [u8; 32],
+        pq_sk: PqSecretKey,
+        pq_pk: BaggyPublicKey,
     }
 
     impl TestPasskey {
@@ -3578,13 +3945,29 @@ mod tests {
             let qx: [u8; 32] = xy[..32].try_into().unwrap();
             let qy: [u8; 32] = xy[32..].try_into().unwrap();
             let cose = es256_cose_key(&qx, &qy).to_vec();
+            let part = |tag: u8| -> [u8; 32] {
+                Sha256::digest([b"dreggference test pool pq key".as_slice(), &[tag, seed]].concat())
+                    .into()
+            };
+            let pq_sk = PqSecretKey {
+                sk_seed: part(0),
+                sk_prf: part(1),
+                pk_seed: part(2),
+            };
+            let pq_pk = baggy_reference_keygen(&ANON_POOL_PQ_PARAMS, &pq_sk).unwrap();
             Self {
                 sk,
                 qx,
                 qy,
                 cose,
                 prf: [seed ^ 0x5A; 32],
+                pq_sk,
+                pq_pk,
             }
+        }
+
+        fn pq_key_id(&self) -> [u8; 32] {
+            BaggyKeyBinding::new(&ANON_POOL_PQ_PARAMS, &self.pq_pk).identity()
         }
 
         fn nk(&self, pool_id: &[u8; 32]) -> [u8; 32] {
@@ -3592,7 +3975,20 @@ mod tests {
         }
 
         fn id_leaf(&self, pool_id: &[u8; 32]) -> [u8; 32] {
-            pool_id_leaf(&self.qx, &self.qy, &self.nk(pool_id))
+            pool_id_leaf(&self.qx, &self.qy, &self.pq_key_id(), &self.nk(pool_id))
+        }
+
+        fn sign_pq_leg(
+            &self,
+            pool_id: &[u8; 32],
+            nullifier: &[u8; 32],
+            action_digest: &[u8; 32],
+        ) -> Vec<u8> {
+            let pq_id = self.pq_key_id();
+            let msg = anon_pool_pq_leg_message(pool_id, &pq_id, nullifier, action_digest);
+            baggy_reference_sign(&ANON_POOL_PQ_PARAMS, &self.pq_sk, &self.pq_pk, &msg)
+                .unwrap()
+                .to_wire_bytes()
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -3607,7 +4003,7 @@ mod tests {
             merkle_sibs: Vec<[u8; 32]>,
             merkle_dirs: Vec<bool>,
             seed: [u8; 32],
-        ) -> PoolDelegationBundle {
+        ) -> (PoolDelegationBundle, Vec<u8>) {
             let challenge = delegation_challenge(&pk_chan, epoch, &scope);
             let cdj = format!(
                 "{{\"type\":\"webauthn.get\",\"challenge\":\"{}\",\"origin\":\"{TEST_ORIGIN}\",\"crossOrigin\":false}}",
@@ -3632,7 +4028,7 @@ mod tests {
                 merkle_sibs,
                 merkle_dirs,
             };
-            PoolDelegationBundle::prove(
+            let bundle = PoolDelegationBundle::prove(
                 PasskeyProfile::Everyday80,
                 DEFAULT_STATEMENT_BASE,
                 TEST_RP_ID.as_bytes().to_vec(),
@@ -3645,12 +4041,15 @@ mod tests {
                 pool_id,
                 pool_root,
                 ticket_nonce,
+                self.pq_key_id(),
                 &assertion,
                 &witness,
                 seed,
                 None,
             )
-            .expect("prove PoolDelegationBundle")
+            .expect("prove PoolDelegationBundle");
+            let pq_sig = self.sign_pq_leg(&pool_id, &bundle.pool.nullifier, &challenge);
+            (bundle, pq_sig)
         }
     }
 
@@ -3789,6 +4188,7 @@ mod tests {
                     rp_id: TEST_RP_ID.as_bytes().to_vec(),
                     origin: TEST_ORIGIN.into(),
                     require_uv: true,
+                    worker_ed448_id: TEST_WORKER_ED448_ID,
                     min_epoch: 1,
                     quorum,
                     attesters: attesters.clone(),
@@ -3861,16 +4261,17 @@ mod tests {
             .to_bytes();
         let refund_owner = [0x66u8; 32];
         let open_slot = 2_222u64;
-        let keys = ChannelKeys::new(
+        let keys = pool_session(
             program_id,
-            Address::new_from_array(pk_chan),
+            pool_id,
+            &passkey,
+            denomination,
+            refund_owner,
             kp_a.pubkey(),
-            Address::new_from_array(refund_owner),
-            1,
             open_slot,
         );
-        let channel_pda = keys.address().to_bytes();
-        let bundle = passkey.prove_pool_bundle(
+        let channel_pda = keys.tab().to_bytes();
+        let (bundle, pq_sig) = passkey.prove_pool_bundle(
             pk_chan,
             1,
             ChannelDelegationScope {
@@ -3889,21 +4290,23 @@ mod tests {
 
         let t0 = Instant::now();
         let open = client
-            .pool_open_channel(&PoolOpenChannelRequest {
-                pool_id_hex: hex_encode(&pool_id),
-                bundle_b64: bundle_b64.clone(),
-                open_slot,
-                refund_owner_hex: Some(hex_encode(&refund_owner)),
-                current_slot: Some(open_slot + 1),
-                submit_onchain: true,
-            })
+            .pool_open_tab(&open_tab_request(
+                &pool_id,
+                bundle_b64.clone(),
+                &passkey.pq_pk,
+                &pq_sig,
+                &keys,
+                Some(hex_encode(&refund_owner)),
+                open_slot + 1,
+                true,
+            ))
             .unwrap();
         let took = t0.elapsed();
         assert!(
             took < Duration::from_secs(60),
             "open stalled {took:?} on the hung peer"
         );
-        assert_eq!(open.channel_hex, hex_encode(&channel_pda));
+        assert_eq!(open.tab_hex, hex_encode(&channel_pda));
         let signers: Vec<([u8; 32], [u8; 64])> = open
             .quorum_attestations_hex
             .iter()
@@ -3930,10 +4333,8 @@ mod tests {
         }
 
         // The quorum is exactly what the open's on-chain check and the precompile accept.
-        let open_ix = BASE64.decode(&open.open_channel_ix_data_b64).unwrap();
-        let claim = OpenAnonPoolChannelArgs::decode(&open_ix[1..])
-            .unwrap()
-            .to_open_claim();
+        let open_ix = BASE64.decode(&open.open_tab_ix_data_b64).unwrap();
+        let claim = OpenAnonPoolTabArgs::decode(&open_ix[1..]).unwrap().claim;
         let vault = PoolVaultState::new_boxed(
             &pool_id,
             0,
@@ -3971,10 +4372,13 @@ mod tests {
         let peer_req = PoolAttestOpenRequest {
             pool_id_hex: hex_encode(&pool_id),
             bundle_b64,
-            open_slot,
+            pq_key_hex: Some(hex_encode(&encode_baggy_pk(&passkey.pq_pk))),
+            pq_signature_b64: Some(BASE64.encode(&pq_sig)),
+            terms: PoolTabTermsWire::from_terms(&keys.pool_terms().unwrap()),
             refund_owner_hex: Some(hex_encode(&refund_owner)),
+            current_slot: open_slot + 1,
             worker_hex: hex_encode(&kp_a.pubkey().to_bytes()),
-            model_id: 1,
+            worker_ed448_id_hex: hex_encode(&TEST_WORKER_ED448_ID),
         };
         let byzantine = [
             liar_1_url.clone(),
@@ -4074,6 +4478,7 @@ mod tests {
                 rp_id: TEST_RP_ID.as_bytes().to_vec(),
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
+                worker_ed448_id: TEST_WORKER_ED448_ID,
                 min_epoch: 1,
                 quorum: TEST_QUORUM_2_OF_3,
                 attesters: test_attesters(&worker_kp),
@@ -4153,21 +4558,22 @@ mod tests {
         let pk_chan = chan_sk.verifying_key().to_bytes();
         let refund_owner = [0x62u8; 32];
         let open_slot = 1_234u64;
-        let keys = ChannelKeys::new(
+        let mut keys = pool_session(
             program_id,
-            Address::new_from_array(pk_chan),
+            pool_id,
+            &passkey_1,
+            denomination,
+            refund_owner,
             worker_kp.pubkey(),
-            Address::new_from_array(refund_owner),
-            1,
             open_slot,
         );
-        let channel_pda = keys.address().to_bytes();
+        let channel_pda = keys.tab().to_bytes();
         let scope = ChannelDelegationScope {
             channel_id: channel_pda,
             spend_cap: denomination,
             expiry_epoch: 10,
         };
-        let bundle = passkey_1.prove_pool_bundle(
+        let (bundle, pq_sig_1) = passkey_1.prove_pool_bundle(
             pk_chan,
             1,
             scope,
@@ -4190,18 +4596,59 @@ mod tests {
             assert!(!bundle_bytes.windows(secret.len()).any(|w| w == secret));
         }
 
-        // 5. Open the unlinkable inference channel over HTTP (`POST /v1/pool/open-channel`).
-        let open_resp = client
-            .pool_open_channel(&PoolOpenChannelRequest {
-                pool_id_hex: hex_encode(&pool_id),
-                bundle_b64: BASE64.encode(&bundle_bytes),
-                open_slot,
-                refund_owner_hex: Some(hex_encode(&refund_owner)),
-                current_slot: Some(open_slot + 3),
-                submit_onchain: false,
+        // 4b. Conjunctive PQ custody guard on HTTP `/v1/pool/open-tab`:
+        //     - P-256-only request (no pq_signature_b64) -> 403 PqLegMissing (nullifier unspent!)
+        //     - Wrong Baggy key (`passkey_2`) -> 403 PqLegBadSignature
+        //     - Mismatched `terms.payer_pq_root != bundle.pool.pq_key_id` -> 403 PolicyRejected
+        let valid_req = open_tab_request(
+            &pool_id,
+            BASE64.encode(&bundle_bytes),
+            &passkey_1.pq_pk,
+            &pq_sig_1,
+            &keys,
+            Some(hex_encode(&refund_owner)),
+            open_slot + 3,
+            false,
+        );
+        let missing_pq_err = client
+            .pool_open_tab(&PoolOpenTabRequest {
+                pq_signature_b64: None,
+                ..valid_req.clone()
             })
-            .unwrap();
-        assert_eq!(open_resp.channel_hex, hex_encode(&channel_pda));
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_pq_err.contains("403") && missing_pq_err.contains("PqLegMissing"),
+            "expected 403 PqLegMissing for P-256-only open, got: {missing_pq_err}"
+        );
+        let wrong_pq_err = client
+            .pool_open_tab(&PoolOpenTabRequest {
+                pq_key_hex: Some(hex_encode(&encode_baggy_pk(&passkey_2.pq_pk))),
+                ..valid_req.clone()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            wrong_pq_err.contains("403") && wrong_pq_err.contains("PqLegBadSignature"),
+            "expected 403 PqLegBadSignature for wrong Baggy key, got: {wrong_pq_err}"
+        );
+        let mut wrong_root_terms = valid_req.terms.clone();
+        wrong_root_terms.payer_pq_root_hex = hex_encode(&passkey_2.pq_key_id());
+        let wrong_root_err = client
+            .pool_open_tab(&PoolOpenTabRequest {
+                terms: wrong_root_terms,
+                ..valid_req.clone()
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            wrong_root_err.contains("403") && wrong_root_err.contains("payer_pq_root"),
+            "expected 403 payer_pq_root mismatch, got: {wrong_root_err}"
+        );
+
+        // 5. Open the unlinkable inference channel over HTTP (`POST /v1/pool/open-tab`).
+        let open_resp = client.pool_open_tab(&valid_req).unwrap();
+        assert_eq!(open_resp.tab_hex, hex_encode(&channel_pda));
         assert_eq!(
             open_resp.chan_nym_hex,
             hex_encode(&pool_chan_nym(&passkey_1.nk(&pool_id), &channel_pda))
@@ -4210,13 +4657,16 @@ mod tests {
         assert_eq!(open_resp.nullifier_hex, hex_encode(&want_nullifier));
         assert_eq!(open_resp.denomination, denomination);
 
-        let ix_raw = BASE64.decode(&open_resp.open_channel_ix_data_b64).unwrap();
-        assert_eq!(ix_raw[0], proto_ix::OPEN_ANON_POOL_CHANNEL);
-        let dec_open = OpenAnonPoolChannelArgs::decode(&ix_raw[1..]).unwrap();
+        let ix_raw = BASE64.decode(&open_resp.open_tab_ix_data_b64).unwrap();
+        assert_eq!(ix_raw[0], proto_ix::OPEN_ANON_POOL_TAB);
+        let dec_open = OpenAnonPoolTabArgs::decode(&ix_raw[1..]).unwrap();
+        // The open carries exactly the compact terms of the payer's session.
+        assert_eq!(Some(dec_open.terms), keys.pool_terms());
+        assert_eq!(dec_open.refund_owner, refund_owner);
         // The node vouches for the bundle it verified: its signature covers the claim the open
         // instruction carries in place, which the attestation precompile reads.
         let message = BASE64.decode(&open_resp.attestation_message_b64).unwrap();
-        assert_eq!(message, dec_open.to_open_claim().verified_open_message());
+        assert_eq!(message, dec_open.claim.verified_open_message());
         assert_eq!(&ix_raw[1..1 + message.len()], &message[..]);
         let node_att =
             hex_decode_fixed::<96>(open_resp.node_attestation_hex.as_deref().unwrap()).unwrap();
@@ -4229,9 +4679,8 @@ mod tests {
                 &ed25519_dalek::Signature::from_bytes(node_att[32..].try_into().unwrap()),
             )
             .unwrap();
-        assert_eq!(dec_open.channel_pda, channel_pda);
-        assert_eq!(dec_open.nullifier, want_nullifier);
-        assert_eq!(dec_open.pk_chan, pk_chan);
+        assert_eq!(dec_open.claim.channel_pda, channel_pda);
+        assert_eq!(dec_open.claim.nullifier, want_nullifier);
 
         let null_rec = srv
             .anon_pool_nullifier(&pool_id, &want_nullifier)
@@ -4239,8 +4688,10 @@ mod tests {
         assert_eq!(null_rec.channel_pda, channel_pda);
         assert_eq!(null_rec.spent_slot, open_slot + 3);
 
-        // 6. Execute a real `StreamReinsPIRe` `/query` + `/ack` over HTTP on the newly opened
-        //    unlinkable channel.
+        // 6. Execute a real `StreamReinsPIRe` `/query` over HTTP billed to the newly opened
+        //    unlinkable escrow, and pay for the verified answer in ticks. The escrow's ticks and
+        //    receipts carry its pool-derived `payword_id`, not its address.
+        assert_ne!(keys.payword_id(), channel_pda);
         let (lp, mask) = client
             .stream_params_for_matrix(0)
             .unwrap()
@@ -4248,64 +4699,62 @@ mod tests {
             .unwrap();
         let int_w = weights.to_int_weight("stream-layer").unwrap();
         let sketch = DirectStreamSketch::build(&lp, &int_w, &SeedSource::OsEntropy).unwrap();
-        let mut u_ch = UserChannel::new(
-            channel_pda,
-            worker_kp.pubkey().to_bytes(),
-            1,
-            10_000,
-            LocalSigner(chan_sk),
-        );
         let s_client = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
-        let session_id = "pool-channel-1".to_string();
+        let session_id = "pool-tab-1".to_string();
         client.upload_ksk(&session_id, s_client.upload()).unwrap();
         let amp = lp.x_abs_max().clamp(1, 127) as i8;
         let x: Vec<i8> = (0..weights.k_cols as usize)
-            .map(|i| ((((i % 7) as i8) - 3).clamp(-amp, amp)))
+            .map(|i| (((i % 7) as i8) - 3).clamp(-amp, amp))
             .collect();
-        let (q_bytes, _q, pending) = s_client.encrypt(&lp, &x).unwrap();
+        let (q_bytes, stream_query, pending) = s_client.encrypt(&lp, &x).unwrap();
+        let min_slot = open_slot + 3;
         let qresp = client
             .query(&QueryRequest {
-                channel_hex: open_resp.channel_hex.clone(),
-                user_hex: hex_encode(&pk_chan),
-                deposit_cap: denomination,
-                seq: 1,
+                tab_hex: hex_encode(&keys.payword_id()),
+                seq: keys.next_seq(),
                 fee: 1_000,
+                min_slot,
                 m_rows: 1,
                 query_b64: BASE64.encode(&q_bytes),
                 session_id,
                 matrix_idx: 0,
             })
             .unwrap();
-        let (attested, stream_resp) = qresp.to_attested().unwrap();
-        let ack = u_ch
-            .accept_stream(
-                &pending,
-                &q_bytes,
-                &lp,
-                &mask,
-                &sketch,
-                s_client.upload(),
-                &attested,
-                &stream_resp,
-            )
+        let (receipt, stream_resp) = qresp.to_signed().unwrap();
+        let ticks = keys
+            .accept_stream(&StreamAnswer {
+                pending: &pending,
+                query: &stream_query,
+                lp: &lp,
+                mask: &mask,
+                sketch: &sketch,
+                ksk: s_client.upload(),
+                min_slot,
+                max_fee: 10_000,
+                receipt: &receipt,
+                resp: &stream_resp,
+            })
             .unwrap();
-        let cosigned = client.ack(&channel_pda, &ack).unwrap();
-        assert_eq!(cosigned.state.seq, 1);
-        assert_eq!(cosigned.state.cum_fee, 1_000);
+        // 1,000 lamports owed rounds up to one tick of the 100-tick escrow.
+        assert_eq!(ticks.len(), 1);
+        let paid = client.pay_tab_tick(&ticks[0]).unwrap();
+        assert_eq!((paid.highest_tick, paid.accrued_payout), (1, denomination / 100));
 
         // 7. Double-spend nullifier rejection (HTTP 409 Conflict + NullifierAlreadySpent):
         //    (a) Exact bundle replay rejected, AND
-        //    (b) Freshly proved bundle from the SAME passkey targeting a DIFFERENT channel_pda_B
+        //    (b) Freshly proved bundle from the SAME passkey targeting a DIFFERENT escrow
         //        yields the exact same pool-scoped spend nullifier and is ALSO rejected!
         let replay_err = client
-            .pool_open_channel(&PoolOpenChannelRequest {
-                pool_id_hex: hex_encode(&pool_id),
-                bundle_b64: BASE64.encode(&bundle_bytes),
-                open_slot,
-                refund_owner_hex: Some(hex_encode(&refund_owner)),
-                current_slot: Some(open_slot + 4),
-                submit_onchain: false,
-            })
+            .pool_open_tab(&open_tab_request(
+                &pool_id,
+                BASE64.encode(&bundle_bytes),
+                &passkey_1.pq_pk,
+                &pq_sig_1,
+                &keys,
+                Some(hex_encode(&refund_owner)),
+                open_slot + 4,
+                false,
+            ))
             .unwrap_err()
             .to_string();
         assert!(
@@ -4315,20 +4764,21 @@ mod tests {
 
         let chan_sk_1b = SigningKey::from_bytes(&[0x65; 32]);
         let pk_chan_1b = chan_sk_1b.verifying_key().to_bytes();
-        let keys_1b = ChannelKeys::new(
+        let keys_1b = pool_session(
             program_id,
-            Address::new_from_array(pk_chan_1b),
+            pool_id,
+            &passkey_1,
+            denomination,
+            pk_chan_1b,
             worker_kp.pubkey(),
-            Address::new_from_array(pk_chan_1b),
-            1,
             open_slot + 4,
         );
         let scope_1b = ChannelDelegationScope {
-            channel_id: keys_1b.address().to_bytes(),
+            channel_id: keys_1b.tab().to_bytes(),
             spend_cap: denomination,
             expiry_epoch: 10,
         };
-        let double_spend_bundle = passkey_1.prove_pool_bundle(
+        let (double_spend_bundle, double_spend_pq_sig) = passkey_1.prove_pool_bundle(
             pk_chan_1b,
             1,
             scope_1b,
@@ -4342,14 +4792,16 @@ mod tests {
         assert_eq!(double_spend_bundle.pool.nullifier, want_nullifier);
         assert_ne!(double_spend_bundle.pool.chan_nym, bundle.pool.chan_nym);
         let ds_err = client
-            .pool_open_channel(&PoolOpenChannelRequest {
-                pool_id_hex: hex_encode(&pool_id),
-                bundle_b64: BASE64.encode(double_spend_bundle.to_bytes()),
-                open_slot: open_slot + 4,
-                refund_owner_hex: None,
-                current_slot: Some(open_slot + 5),
-                submit_onchain: false,
-            })
+            .pool_open_tab(&open_tab_request(
+                &pool_id,
+                BASE64.encode(double_spend_bundle.to_bytes()),
+                &passkey_1.pq_pk,
+                &double_spend_pq_sig,
+                &keys_1b,
+                None,
+                open_slot + 5,
+                false,
+            ))
             .unwrap_err()
             .to_string();
         assert!(
@@ -4364,20 +4816,21 @@ mod tests {
         let d_minus_1_root = pool_merkle_root(&leaf_1, &d_minus_1_sibs, &d_minus_1_dirs);
         let chan_sk_2 = SigningKey::from_bytes(&[0x71; 32]);
         let pk_chan_2 = chan_sk_2.verifying_key().to_bytes();
-        let keys_2 = ChannelKeys::new(
+        let keys_2 = pool_session(
             program_id,
-            Address::new_from_array(pk_chan_2),
+            pool_id,
+            &passkey_2,
+            denomination,
+            pk_chan_2,
             worker_kp.pubkey(),
-            Address::new_from_array(pk_chan_2),
-            1,
             open_slot + 5,
         );
         let scope_2 = ChannelDelegationScope {
-            channel_id: keys_2.address().to_bytes(),
+            channel_id: keys_2.tab().to_bytes(),
             spend_cap: denomination,
             expiry_epoch: 10,
         };
-        let bad_depth_bundle = passkey_2.prove_pool_bundle(
+        let (bad_depth_bundle, bad_depth_pq_sig) = passkey_2.prove_pool_bundle(
             pk_chan_2,
             1,
             scope_2,
@@ -4390,14 +4843,16 @@ mod tests {
         );
         let _ = d_minus_1_root;
         let depth_err = client
-            .pool_open_channel(&PoolOpenChannelRequest {
-                pool_id_hex: hex_encode(&pool_id),
-                bundle_b64: BASE64.encode(bad_depth_bundle.to_bytes()),
-                open_slot: open_slot + 5,
-                refund_owner_hex: None,
-                current_slot: Some(open_slot + 6),
-                submit_onchain: false,
-            })
+            .pool_open_tab(&open_tab_request(
+                &pool_id,
+                BASE64.encode(bad_depth_bundle.to_bytes()),
+                &passkey_2.pq_pk,
+                &bad_depth_pq_sig,
+                &keys_2,
+                None,
+                open_slot + 6,
+                false,
+            ))
             .unwrap_err()
             .to_string();
         assert!(
@@ -4410,7 +4865,7 @@ mod tests {
         fake_sibs[0][0] ^= 0xFF;
         let unknown_root =
             pool_merkle_root(&passkey_2.id_leaf(&pool_id), &fake_sibs, &proof_resp.merkle_dirs);
-        let bad_root_bundle = passkey_2.prove_pool_bundle(
+        let (bad_root_bundle, bad_root_pq_sig) = passkey_2.prove_pool_bundle(
             pk_chan_2,
             1,
             scope_2,
@@ -4422,14 +4877,16 @@ mod tests {
             [0x33; 32],
         );
         let root_err = client
-            .pool_open_channel(&PoolOpenChannelRequest {
-                pool_id_hex: hex_encode(&pool_id),
-                bundle_b64: BASE64.encode(bad_root_bundle.to_bytes()),
-                open_slot: open_slot + 5,
-                refund_owner_hex: None,
-                current_slot: Some(open_slot + 6),
-                submit_onchain: false,
-            })
+            .pool_open_tab(&open_tab_request(
+                &pool_id,
+                BASE64.encode(bad_root_bundle.to_bytes()),
+                &passkey_2.pq_pk,
+                &bad_root_pq_sig,
+                &keys_2,
+                None,
+                open_slot + 6,
+                false,
+            ))
             .unwrap_err()
             .to_string();
         assert!(
@@ -4445,7 +4902,7 @@ mod tests {
             .map(|h| hex_decode_fixed::<32>(h).unwrap())
             .collect();
         let redel_nonce = redelegation_ticket_nonce(&pool_id, &scope_2.channel_id, 1);
-        let redel_bundle = passkey_2.prove_pool_bundle(
+        let (redel_bundle, redel_pq_sig) = passkey_2.prove_pool_bundle(
             pk_chan_2,
             1,
             scope_2,
@@ -4457,14 +4914,16 @@ mod tests {
             [0x34; 32],
         );
         let redel_err = client
-            .pool_open_channel(&PoolOpenChannelRequest {
-                pool_id_hex: hex_encode(&pool_id),
-                bundle_b64: BASE64.encode(redel_bundle.to_bytes()),
-                open_slot: open_slot + 5,
-                refund_owner_hex: None,
-                current_slot: Some(open_slot + 6),
-                submit_onchain: false,
-            })
+            .pool_open_tab(&open_tab_request(
+                &pool_id,
+                BASE64.encode(redel_bundle.to_bytes()),
+                &passkey_2.pq_pk,
+                &redel_pq_sig,
+                &keys_2,
+                None,
+                open_slot + 6,
+                false,
+            ))
             .unwrap_err()
             .to_string();
         assert!(
@@ -4505,6 +4964,7 @@ mod tests {
                 rp_id: TEST_RP_ID.as_bytes().to_vec(),
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
+                worker_ed448_id: TEST_WORKER_ED448_ID,
                 min_epoch: 1,
                 quorum: TEST_QUORUM_2_OF_3,
                 attesters: test_attesters(&worker_kp),
@@ -4546,20 +5006,21 @@ mod tests {
         let chan_sk = SigningKey::from_bytes(&[0x88; 32]);
         let pk_chan = chan_sk.verifying_key().to_bytes();
         let open_slot = 9_000u64;
-        let keys = ChannelKeys::new(
+        let keys = pool_session(
             program_id,
-            Address::new_from_array(pk_chan),
+            pool_id,
+            &passkey,
+            denomination,
+            pk_chan,
             worker_kp.pubkey(),
-            Address::new_from_array(pk_chan),
-            1,
             open_slot,
         );
         let scope = ChannelDelegationScope {
-            channel_id: keys.address().to_bytes(),
+            channel_id: keys.tab().to_bytes(),
             spend_cap: denomination,
             expiry_epoch: 5,
         };
-        let bundle = passkey.prove_pool_bundle(
+        let (bundle, pq_sig) = passkey.prove_pool_bundle(
             pk_chan,
             1,
             scope,
@@ -4572,29 +5033,33 @@ mod tests {
         );
         let raw = bundle.to_bytes();
         let open = client
-            .pool_open_channel(&PoolOpenChannelRequest {
-                pool_id_hex: hex_encode(&pool_id),
-                bundle_b64: BASE64.encode(&raw),
-                open_slot,
-                refund_owner_hex: None,
-                current_slot: Some(open_slot + 1),
-                submit_onchain: false,
-            })
+            .pool_open_tab(&open_tab_request(
+                &pool_id,
+                BASE64.encode(&raw),
+                &passkey.pq_pk,
+                &pq_sig,
+                &keys,
+                None,
+                open_slot + 1,
+                false,
+            ))
             .unwrap();
-        assert_eq!(open.channel_hex, hex_encode(keys.address().as_array()));
+        assert_eq!(open.tab_hex, hex_encode(keys.tab().as_array()));
         assert_eq!(open.denomination, denomination);
         assert!(open.node_attestation_hex.is_some());
 
         // Replay must fail closed with 409 NullifierAlreadySpent.
         let err = client
-            .pool_open_channel(&PoolOpenChannelRequest {
-                pool_id_hex: hex_encode(&pool_id),
-                bundle_b64: BASE64.encode(&raw),
-                open_slot,
-                refund_owner_hex: None,
-                current_slot: Some(open_slot + 2),
-                submit_onchain: false,
-            })
+            .pool_open_tab(&open_tab_request(
+                &pool_id,
+                BASE64.encode(&raw),
+                &passkey.pq_pk,
+                &pq_sig,
+                &keys,
+                None,
+                open_slot + 2,
+                false,
+            ))
             .unwrap_err()
             .to_string();
         assert!(err.contains("409") && err.contains("NullifierAlreadySpent"));
@@ -4634,6 +5099,7 @@ mod tests {
                 rp_id: TEST_RP_ID.as_bytes().to_vec(),
                 origin: TEST_ORIGIN.into(),
                 require_uv: true,
+                worker_ed448_id: TEST_WORKER_ED448_ID,
                 min_epoch: 1,
                 quorum: TEST_QUORUM_2_OF_3,
                 attesters: test_attesters(&worker_kp),
@@ -4733,21 +5199,22 @@ mod tests {
         let chan_sk = SigningKey::from_bytes(&[0x73; 32]);
         let pk_chan = chan_sk.verifying_key().to_bytes();
         let open_slot = 5_000u64;
-        let keys = ChannelKeys::new(
+        let keys = pool_session(
             program_id,
-            Address::new_from_array(pk_chan),
+            pool_id,
+            &passkey_ckpt,
+            denomination,
+            pk_chan,
             worker_kp.pubkey(),
-            Address::new_from_array(pk_chan),
-            1,
             open_slot,
         );
         let scope = ChannelDelegationScope {
-            channel_id: keys.address().to_bytes(),
+            channel_id: keys.tab().to_bytes(),
             spend_cap: denomination,
             expiry_epoch: 10,
         };
         let spend_nonce = hex_decode_fixed::<32>(&proof_5.spend_ticket_nonce_hex).unwrap();
-        let bundle = passkey_ckpt.prove_pool_bundle(
+        let (bundle, pq_sig) = passkey_ckpt.prove_pool_bundle(
             pk_chan,
             1,
             scope,
@@ -4759,14 +5226,16 @@ mod tests {
             [0x74; 32],
         );
         let open = client
-            .pool_open_channel(&PoolOpenChannelRequest {
-                pool_id_hex: hex_encode(&pool_id),
-                bundle_b64: BASE64.encode(bundle.to_bytes()),
-                open_slot,
-                refund_owner_hex: None,
-                current_slot: Some(open_slot + 1),
-                submit_onchain: false,
-            })
+            .pool_open_tab(&open_tab_request(
+                &pool_id,
+                BASE64.encode(bundle.to_bytes()),
+                &passkey_ckpt.pq_pk,
+                &pq_sig,
+                &keys,
+                None,
+                open_slot + 1,
+                false,
+            ))
             .unwrap();
         assert_eq!(open.pool_root_hex, hex_encode(&root_5));
         assert!(open.node_attestation_hex.is_some());
@@ -4889,10 +5358,20 @@ mod tests {
         let peer_req = PoolAttestOpenRequest {
             pool_id_hex: hex_encode(&pool_id),
             bundle_b64: String::new(),
-            open_slot: 1,
+            pq_key_hex: None,
+            pq_signature_b64: None,
+            terms: PoolTabTermsWire::from_terms(&PoolTabTerms {
+                pay_root: [0xB8; 32],
+                payer_pq_root: [0xC9; 32],
+                max_ticks: 100,
+                expiry_slot: 10_001,
+                claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+                model_id: 1,
+            }),
             refund_owner_hex: None,
+            current_slot: 1,
             worker_hex: hex_encode(&pk_a),
-            model_id: 1,
+            worker_ed448_id_hex: hex_encode(&TEST_WORKER_ED448_ID),
         };
 
         // Case 1 (unpinned): echoer races ahead with B's valid sig; honest B arriving second is
@@ -4931,11 +5410,10 @@ mod tests {
 
     #[test]
     fn v0_alt_k5_open_anon_pool_fits_mtu_and_submits_via_rpc() {
-        use dreggference_sdk::channel::{
+        use dreggference_sdk::pool_tab::{
             anon_pool_open_lookup_addresses, encode_address_lookup_table_account,
-            ix_open_anon_pool_channel, SOLANA_PACKET_MTU,
+            ix_open_anon_pool_tab, SOLANA_PACKET_MTU,
         };
-        use dreggference_wire::anon_pool::OpenAnonPoolChannelArgs;
         use solana_transaction::versioned::VersionedTransaction;
 
         let program_id = Address::new_unique();
@@ -4949,27 +5427,42 @@ mod tests {
 
         let user_sk = SigningKey::from_bytes(&[0x44; 32]);
         let user_pk = user_sk.verifying_key().to_bytes();
-        let keys = ChannelKeys::new(
+        let nullifier = [0xB2u8; 32];
+        let session = PqTabPayer::for_pool(
             program_id,
-            Address::new_from_array(user_pk),
+            pool_id,
+            nullifier,
+            100_000_000,
+            &Address::new_from_array(user_pk),
             worker_kp.pubkey(),
-            Address::new_from_array(user_pk),
-            model_id,
-            100,
-        );
+            TEST_WORKER_ED448_ID,
+            PoolTabTerms {
+                pay_root: [0; 32],
+                payer_pq_root: [0xC9; 32],
+                max_ticks: 100,
+                expiry_slot: 10_100,
+                claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+                model_id,
+            },
+            [0x5E; 32],
+        )
+        .unwrap();
         let claim = PoolOpenClaim {
             pool_id,
             depth: 20,
             pool_root: [0xA1; 32],
             ticket_nonce: spend_ticket_nonce(&pool_id),
-            nullifier: [0xB2; 32],
+            nullifier,
             chan_nym: [0xC3; 32],
-            channel_pda: keys.address().to_bytes(),
+            channel_pda: session.tab().to_bytes(),
             amount: 100_000_000,
         };
-        let open_args =
-            OpenAnonPoolChannelArgs::from_claim_and_channel(&claim, keys.nonce, user_pk, user_pk);
-        let open_ix = ix_open_anon_pool_channel(&program_id, &worker_kp.pubkey(), &keys, &open_args);
+        let open_args = OpenAnonPoolTabArgs {
+            claim,
+            terms: session.pool_terms().unwrap(),
+            refund_owner: user_pk,
+        };
+        let open_ix = ix_open_anon_pool_tab(&program_id, &worker_kp.pubkey(), &worker_kp.pubkey(), &open_args);
 
         // Build k = 5 distinct attester signatures (exceeds legacy 1,232 B MTU!).
         let msg = claim.verified_open_message();

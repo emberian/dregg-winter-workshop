@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Zero-alloc `#![no_std]` Solana SBF program for `dreggference` (`0 B` heap, `pinocchio 0.12.0`):
-//! `$DREGG` operator bonds, `PTQ1_0` model registry, `DRGCHN01` payment channels, `Dispute58`
+//! `$DREGG` operator bonds, `PTQ1_0` model registry, `DRGTAB01` post-quantum `Tab` escrows (SOL,
+//! Token-2022 `$DREGG`, or SPL) settled by `sol_keccak256` `PayWord` preimage chains, `Dispute58`
 //! bond-direct slashing, `DRGPOOL2`/`DRGPNUL1` unlinkable anonymous Merkle pools, and on-chain
-//! `Ed448` operator identity with multi-transaction `Ed448` fraud slashing, and `DRGTAB01`
-//! post-quantum `Tab` escrows settled by `sol_keccak256` `PayWord` preimage chains.
+//! `Ed448` operator identity with multi-transaction `Ed448` fraud slashing.
 
 #![cfg_attr(target_os = "solana", no_std)]
 #![allow(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
 
-pub mod channel;
+pub mod bond_dispute;
 pub mod cpi;
 pub mod ed448_slash;
 pub mod pq_tab;

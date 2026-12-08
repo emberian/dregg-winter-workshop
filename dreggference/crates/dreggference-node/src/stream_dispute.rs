@@ -18,7 +18,7 @@ use dregg_id::ed448::{
 };
 use dregg_id::node::OperatorId;
 use dregg_id::slash::begin_statement_cursor;
-use dreggference_sdk::channel::{bond_dispute_record_pda, ix_open_bond_dispute, ix_stream_receipt_sig};
+use dreggference_sdk::bond_dispute::{bond_dispute_record_pda, ix_open_bond_dispute, ix_stream_receipt_sig};
 use dreggference_sdk::{
     d58_open_statement_message, d58_standalone_pda, dispute58_pda, dispute58_program_pda,
     ed25519_program_address, instructions_sysvar_address, ix_d58_challenger_pick_chunk,
@@ -27,7 +27,7 @@ use dreggference_sdk::{
     ix_d58_select_case_b, ix_d58_worker_open_y, ix_d58_worker_post_coarse,
     ix_d58_worker_post_fine, D58OpenDisputeArgs,
 };
-use dreggference_wire::channel::{
+use dreggference_wire::receipt::{
     ed25519_ix_covers, qauth_message, sha256, stream_attest_message, ManifestProof,
     OpenBondDisputeArgs, OpenBondDisputeArgsRef, StreamReceipt,
 };
@@ -121,7 +121,7 @@ impl SignedStreamQueryAuth {
         })
     }
 
-    pub fn message(&self) -> [u8; dreggference_wire::channel::QAUTH_MESSAGE_LEN] {
+    pub fn message(&self) -> [u8; dreggference_wire::receipt::QAUTH_MESSAGE_LEN] {
         qauth_message(
             &self.channel,
             self.seq,
@@ -216,7 +216,7 @@ impl SignedStreamReceipt {
         if !auth.verify() {
             return Err("invalid client QAUTH signature");
         }
-        if self.receipt.channel != auth.channel
+        if self.receipt.tab != auth.channel
             || self.receipt.seq != auth.seq
             || self.receipt.fee != auth.fee
         {
@@ -355,7 +355,7 @@ pub fn produce_signed_stream_receipt(
     let b_star_tree = build_b58_tree(&resp.b_star)
         .ok_or_else(|| "non-canonical b* residues".to_string())?;
     let receipt = StreamReceipt {
-        channel,
+        tab: channel,
         worker: worker_sk.verifying_key().to_bytes(),
         model_id,
         matrix_idx,
@@ -1965,7 +1965,7 @@ impl PendingDispute58Evidence {
             dim_n: self.response.n_cols as u32,
             sk_reads_at_capture: self.sk_reads_at_capture,
             rejected: self.reject_reason.is_some(),
-            channel_hex: hex_bytes(&r.channel),
+            channel_hex: hex_bytes(&r.tab),
             worker_hex: hex_bytes(&r.worker),
             client_pubkey_hex: hex_bytes(&self.auth.client_pubkey),
             seq: r.seq,

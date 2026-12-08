@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Zero-alloc bond-direct `Dispute58` slashing (instructions `14..=16`, `0 B` heap).
+//!
+//! A challenger presents a worker-signed `StreamReceipt` together with the client's signed query
+//! authorization. `OPEN_BOND_DISPUTE` verifies both signatures, pins the disputed matrix through
+//! the model's manifest, and opens a case in the `Dispute58` column court; `SETTLE_BOND_SLASH`
+//! slashes the worker's `$DREGG` bond once the court convicts, and `RELEASE_BOND_DISPUTE` frees
+//! the bond when the court exonerates or the challenger abandons the case. No payment account is
+//! read or written: the receipt binds the worker's `OperatorBond` owner key directly.
+
+use dreggference_wire::col_dispute::dispute58::{
+    off as d58_off, op as d58_op, Dispute58Status, DISPUTE58_MAGIC, DISPUTE58_STATE_LEN,
+    MAX_STREAM_ROWS,
+};
+use dreggference_wire::col_dispute::{COL_DISPUTE_MAX_N, TILE};
+use dreggference_wire::protocol::{
+    DreggError, COURT_WINDOW_SLOTS, ED25519_PROGRAM_ID, MAX_RECEIPT_FUTURE_SKEW_SLOTS,
+};
+use dreggference_wire::receipt::{
+    dispute58_width, ed25519_ix_covers_with, manifest_root_from_path_bytes,
+    stream_attest_message, BondDisputeRecord, OpenBondDisputeArgsRef, StreamReceipt,
+    MAX_MANIFEST_MATRICES, OPSLASH_DISC, SEED_BONDCASE, SEED_OPSLASH,
+};
+use pinocchio::{
+    cpi::{Seed, Signer},
+    error::ProgramError,
+    instruction::{InstructionAccount, InstructionView},
+    sysvars::{clock::Clock, instructions::Instructions, Sysvar},
+    AccountView, Address, ProgramResult,
+};
+use solana_sha256_hasher::hashv;
+
+use crate::cpi::{
+    close_pda_account, create_pda_account, err, is_token_2022_program, strict_ed25519_point,
+    verify_pda, writable_data,
+};
+use crate::processor::{
+    load_config, load_model, release_bond_dispute_count, require_program_owned,
+    slash_operator_bond_indexed, store_bond,
+};
+
+fn sha(parts: &[&[u8]]) -> [u8; 32] {
+    hashv(parts).to_bytes()
+}
+
+/// The instruction immediately before this one must be an `Ed25519SigVerify` precompile
+/// proving exactly `expected`.
+fn require_signed(
+    program: &Address,
+    sysvar: &AccountView,
+    expected: &[(&[u8; 32], &[u8])],
+) -> ProgramResult {
+    let instructions = Instructions::try_from(sysvar)?;
+    let current = instructions.load_current_index();
+    let cur_ix = instructions.load_instruction_at(usize::from(current))?;
+    if cur_ix.get_program_id() != program {
+        return Err(err(DreggError::Unauthorized));
+    }
+    let previous = current
+        .checked_sub(1)
+        .ok_or(err(DreggError::Unauthorized))?;
+    let precompile = instructions.load_instruction_at(usize::from(previous))?;
+    if precompile.get_program_id().as_array() != &ED25519_PROGRAM_ID
+        || !ed25519_ix_covers_with(
+            precompile.get_instruction_data(),
+            expected,
+            strict_ed25519_point,
+        )
+    {
+        return Err(err(DreggError::Unauthorized));
+    }
+    Ok(())
+}
+
+/// `d58_op::OPEN_FROM_PROGRAM` CPI payload with distinct real `(query_root, ksk_root, y_root, b_star_root)`.
+struct Dispute58OpenCpi<'a> {
+    scale_mode: u8,
+    scale_shift_s: i8,
+    receipt_digest: &'a [u8; 32],
+    worker: &'a [u8; 32],
+    w_mat_root: &'a [u8; 32],
+    h_mat_root: &'a [u8; 32],
+    receipt: &'a StreamReceipt,
+    dim_k: u32,
+    dim_n: u32,
+    case_a_len: u32,
+    b_star_opening: Option<(u32, u32, u64, &'a [u8])>,
+}
+
+impl Dispute58OpenCpi<'_> {
+    /// Largest payload: `292 B` header + `28`-level `b_star` path.
+    const MAX_LEN: usize = 1188;
+
+    fn pack(&self, cpi_buf: &mut [u8]) -> Option<usize> {
+        if cpi_buf.len() < 276 {
+            return None;
+        }
+        cpi_buf[0] = d58_op::OPEN_FROM_PROGRAM;
+        cpi_buf[2] = self.scale_mode;
+        cpi_buf[3] = self.scale_shift_s as u8;
+        cpi_buf[4..36].copy_from_slice(self.receipt_digest);
+        cpi_buf[36..68].copy_from_slice(self.worker);
+        cpi_buf[68..100].copy_from_slice(self.w_mat_root);
+        cpi_buf[100..132].copy_from_slice(self.h_mat_root);
+        cpi_buf[132..164].copy_from_slice(&self.receipt.query_root);
+        cpi_buf[164..196].copy_from_slice(&self.receipt.ksk_root);
+        cpi_buf[196..228].copy_from_slice(&self.receipt.y_root);
+        cpi_buf[228..260].copy_from_slice(&self.receipt.b_star_root);
+        cpi_buf[260..264].copy_from_slice(&self.receipt.m_rows.to_le_bytes());
+        cpi_buf[264..268].copy_from_slice(&self.dim_k.to_le_bytes());
+        cpi_buf[268..272].copy_from_slice(&self.dim_n.to_le_bytes());
+        cpi_buf[272..276].copy_from_slice(&self.case_a_len.to_le_bytes());
+        if let Some((row_t, col_j, b_star_val, path_bytes)) = self.b_star_opening {
+            let need = 292 + path_bytes.len();
+            if need > cpi_buf.len() {
+                return None;
+            }
+            cpi_buf[1] = 1;
+            cpi_buf[276..280].copy_from_slice(&row_t.to_le_bytes());
+            cpi_buf[280..284].copy_from_slice(&col_j.to_le_bytes());
+            cpi_buf[284..292].copy_from_slice(&b_star_val.to_le_bytes());
+            cpi_buf[292..need].copy_from_slice(path_bytes);
+            Some(need)
+        } else {
+            cpi_buf[1] = 0;
+            Some(276)
+        }
+    }
+
+    /// Pack and invoke `OPEN_FROM_PROGRAM` on the court, signed by the opening record PDA.
+    ///
+    /// Kept out of line so the `1,188 B` payload buffer lives in its own `4 KiB` SBF frame
+    /// instead of on top of the caller's decoded accounts and receipt.
+    #[inline(never)]
+    fn invoke(
+        &self,
+        court: &AccountView,
+        [opener, d58_pda, record, system]: [&AccountView; 4],
+        record_signer: Signer,
+    ) -> ProgramResult {
+        let mut cpi_buf = [0u8; Self::MAX_LEN];
+        let cpi_len = self
+            .pack(&mut cpi_buf)
+            .ok_or(err(DreggError::InvalidInstruction))?;
+        let metas = [
+            InstructionAccount::writable_signer(opener.address()),
+            InstructionAccount::writable(d58_pda.address()),
+            InstructionAccount::readonly_signer(record.address()),
+            InstructionAccount::readonly(system.address()),
+        ];
+        pinocchio::cpi::invoke_signed(
+            &InstructionView {
+                program_id: court.address(),
+                accounts: &metas,
+                data: &cpi_buf[..cpi_len],
+            },
+            &[opener, d58_pda, record, system],
+            &[record_signer],
+        )
+    }
+}
+
+fn proven(case: &AccountView, court: &[u8; 32]) -> Result<bool, ProgramError> {
+    if !case.owned_by(&Address::new_from_array(*court)) {
+        return Ok(false);
+    }
+    let v = case.try_borrow()?;
+    Ok(v.len() == DISPUTE58_STATE_LEN
+        && v[..8] == DISPUTE58_MAGIC
+        && v[d58_off::STATUS] == Dispute58Status::SlashWorker as u8)
+}
+
+fn load_bond_record(
+    account: &AccountView,
+    program: &Address,
+) -> Result<BondDisputeRecord, ProgramError> {
+    require_program_owned(account, program)?;
+    let rec =
+        BondDisputeRecord::unpack(&account.try_borrow()?).ok_or(err(DreggError::InvalidAccountData))?;
+    let bump = verify_pda(
+        account.address(),
+        &[SEED_BONDCASE, &rec.dispute58_pda],
+        program,
+    )?;
+    if bump != rec.bump {
+        return Err(err(DreggError::InvalidPda));
+    }
+    Ok(rec)
+}
+
+fn exonerated(case: &AccountView, court: &[u8; 32]) -> Result<bool, ProgramError> {
+    if !case.owned_by(&Address::new_from_array(*court)) {
+        return Ok(false);
+    }
+    let v = case.try_borrow()?;
+    Ok(v.len() == DISPUTE58_STATE_LEN
+        && v[..8] == DISPUTE58_MAGIC
+        && v[d58_off::STATUS] == Dispute58Status::ExonerateWorker as u8)
+}
+
+/// Returns `true` if the `Dispute58` court state MUST block `release_bond_dispute`
+/// even when `now >= record.deadline_slot`:
+/// - `SlashWorker`: worker is already convicted and must be slashed, never released.
+/// - Any worker turn (`WaitingWorkerY | WaitingWorkerCoarse | WaitingWorkerFine`): a guilty
+///   worker must never evade slashing by stalling past `record.deadline_slot` on their own turn.
+/// - Any challenger turn while `now <= dispute58.deadline_slot`: challenger is still within
+///   their legal interactive court turn (cannot be cut off mid-dispute).
+fn dispute58_blocks_release(
+    case: &AccountView,
+    court: &[u8; 32],
+    now_slot: u64,
+) -> Result<bool, ProgramError> {
+    if !case.owned_by(&Address::new_from_array(*court)) {
+        return Ok(false);
+    }
+    let v = case.try_borrow()?;
+    if v.len() != DISPUTE58_STATE_LEN || v[..8] != DISPUTE58_MAGIC {
+        return Ok(false);
+    }
+    let status = v[d58_off::STATUS];
+    if status == Dispute58Status::ExonerateWorker as u8 {
+        return Ok(false);
+    }
+    if status == Dispute58Status::SlashWorker as u8
+        || status == Dispute58Status::WaitingWorkerY as u8
+        || status == Dispute58Status::WaitingWorkerCoarse as u8
+        || status == Dispute58Status::WaitingWorkerFine as u8
+    {
+        return Ok(true);
+    }
+    let turn_deadline = u64::from_le_bytes(
+        v[d58_off::DEADLINE_SLOT..d58_off::DEADLINE_SLOT + 8]
+            .try_into()
+            .unwrap(),
+    );
+    Ok(now_slot <= turn_deadline)
+}
+
+/// Accounts (`9`):
+/// `0: challenger(signer, w) | 1: config(ro) | 2: operator_bond(w) | 3: model_record(ro) |`
+/// `4: bondcase_pda(w) | 5: dispute58_pda(w) | 6: system_program(ro) | 7: court_program(ro) | 8: instructions_sysvar(ro)`.
+#[inline(never)]
+pub(crate) fn open_bond_dispute(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 9 || !accounts[0].is_signer() {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let cfg = load_config(&accounts[1], program)?;
+    let mut bond = crate::processor::load_bond(&accounts[2], program)?;
+    let model = load_model(&accounts[3], program)?;
+    if cfg.col_dispute_program_id != *accounts[7].address().as_array() || !accounts[7].executable()
+    {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+
+    let args = OpenBondDisputeArgsRef::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if accounts[0].address().as_array() == &bond.operator
+        || args.client_pubkey == [0u8; 32]
+        || args.client_pubkey == bond.operator
+    {
+        return Err(err(DreggError::Unauthorized));
+    }
+    if args.m_rows == 0
+        || (args.m_rows as usize) > MAX_STREAM_ROWS
+        || args.query_root == [0u8; 32]
+        || args.y_root == [0u8; 32]
+        || args.b_star_root == [0u8; 32]
+        || args.y_root == args.b_star_root
+        || model.w_mat_root == [0u8; 32]
+        || model.dim_r != 128
+        || model.num_layers == 0
+        || model.num_layers > MAX_MANIFEST_MATRICES
+    {
+        return Err(err(DreggError::StreamDisputeInvalid));
+    }
+
+    // Verify BOTH worker `StreamReceipt` signature AND client `QAUTH` signature (`query_root`, `ksk_root`, `min_slot`).
+    let receipt = args.into_receipt(bond.operator, model.model_id);
+    let receipt_digest = receipt.digest(sha);
+    let attest_msg = stream_attest_message(&receipt_digest);
+    let qauth_msg = args.qauth_message();
+    require_signed(
+        program,
+        &accounts[8],
+        &[
+            (&bond.operator, &attest_msg),
+            (&args.client_pubkey, &qauth_msg),
+        ],
+    )?;
+
+    let now = Clock::get()?.slot;
+    if receipt.issued_slot < args.min_slot
+        || receipt.issued_slot > now.saturating_add(MAX_RECEIPT_FUTURE_SKEW_SLOTS)
+        || now > receipt.issued_slot.saturating_add(cfg.challenge_window_slots)
+    {
+        return Err(err(DreggError::ReceiptExpiredOrSkewed));
+    }
+
+    let (w_matrix_root, h_matrix_root, dim_k, dim_n, cpi_case_a_len) = if model.num_layers == 1 {
+        if args.matrix_idx != 0
+            || args.manifest.is_some()
+            || args.h_manifest.is_some()
+            || !dispute58_width(model.dim_k)
+            || model.dim_n == 0
+            || model.dim_n % (TILE as u32) != 0
+            || (model.dim_n as usize) > COL_DISPUTE_MAX_N
+        {
+            return Err(err(DreggError::StreamDisputeInvalid));
+        }
+        if model.h_mat_root != [0u8; 32] && receipt.ksk_root == [0u8; 32] {
+            return Err(err(DreggError::StreamDisputeInvalid));
+        }
+        (
+            model.w_mat_root,
+            model.h_mat_root,
+            model.dim_k,
+            model.dim_n,
+            model.case_a_len,
+        )
+    } else {
+        let Some(mp) = args.manifest else {
+            return Err(err(DreggError::StreamDisputeInvalid));
+        };
+        if mp.entry.matrix_idx != args.matrix_idx
+            || !dispute58_width(mp.entry.dim_k)
+            || mp.entry.dim_n == 0
+            || mp.entry.dim_n % (TILE as u32) != 0
+            || (mp.entry.dim_n as usize) > COL_DISPUTE_MAX_N
+            || mp.entry.matrix_ptq1_root == [0; 32]
+            || manifest_root_from_path_bytes(sha, model.num_layers, &mp.entry, mp.path_bytes)
+                != Some(model.w_mat_root)
+        {
+            return Err(err(DreggError::StreamDisputeInvalid));
+        }
+        let (h_root, ca_len) = if let Some(hmp) = args.h_manifest {
+            if model.h_mat_root == [0; 32]
+                || receipt.ksk_root == [0; 32]
+                || hmp.entry.matrix_idx != args.matrix_idx
+                || hmp.entry.dim_k != mp.entry.dim_k
+                || hmp.entry.dim_n != mp.entry.dim_n
+                || hmp.entry.matrix_ptq1_root == [0; 32]
+                || manifest_root_from_path_bytes(sha, model.num_layers, &hmp.entry, hmp.path_bytes)
+                    != Some(model.h_mat_root)
+            {
+                return Err(err(DreggError::StreamDisputeInvalid));
+            }
+            (hmp.entry.matrix_ptq1_root, model.case_a_len)
+        } else {
+            ([0u8; 32], 0u32)
+        };
+        (
+            mp.entry.matrix_ptq1_root,
+            h_root,
+            mp.entry.dim_k,
+            mp.entry.dim_n,
+            ca_len,
+        )
+    };
+
+    let d58_key = *accounts[5].address().as_array();
+    let bump = verify_pda(accounts[4].address(), &[SEED_BONDCASE, &d58_key], program)?;
+    let bump_s = [bump];
+    let record_seeds = [
+        Seed::from(SEED_BONDCASE),
+        Seed::from(&d58_key[..]),
+        Seed::from(&bump_s),
+    ];
+    create_pda_account(
+        &accounts[0],
+        &accounts[4],
+        BondDisputeRecord::LEN,
+        program,
+        &record_seeds,
+    )?;
+
+    let deadline_slot = now.saturating_add(COURT_WINDOW_SLOTS);
+    let rec = BondDisputeRecord {
+        worker: bond.operator,
+        challenger: *accounts[0].address().as_array(),
+        dispute58_pda: d58_key,
+        receipt_digest,
+        issued_slot: receipt.issued_slot,
+        deadline_slot,
+        bump,
+    };
+    {
+        // Pack `DRGBDC01` BEFORE invoking `OPEN_FROM_PROGRAM` so the court's PDA gate verifies it!
+        rec.pack(&mut writable_data(&mut accounts[4])?)
+            .ok_or(err(DreggError::InvalidAccountData))?;
+    }
+
+    Dispute58OpenCpi {
+        scale_mode: model.scale_mode,
+        scale_shift_s: model.scale_shift_s,
+        receipt_digest: &receipt_digest,
+        worker: &bond.operator,
+        w_mat_root: &w_matrix_root,
+        h_mat_root: &h_matrix_root,
+        receipt: &receipt,
+        dim_k,
+        dim_n,
+        case_a_len: cpi_case_a_len,
+        b_star_opening: args.b_star_opening,
+    }
+    .invoke(
+        &accounts[7],
+        [&accounts[0], &accounts[5], &accounts[4], &accounts[6]],
+        Signer::from(&record_seeds),
+    )?;
+
+    bond.active_disputes = bond
+        .active_disputes
+        .checked_add(1)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    bond.withdraw_locked_until_slot = bond.withdraw_locked_until_slot.max(deadline_slot);
+    if bond.unbonding_amount > 0 && receipt.issued_slot > bond.unbond_requested_slot {
+        let extended = receipt
+            .issued_slot
+            .checked_add(cfg.unbond_slots)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        if extended > bond.unbond_ready_slot {
+            bond.unbond_ready_slot = extended;
+        }
+    }
+    store_bond(&mut accounts[2], &bond)
+}
+
+/// Accounts (`14`):
+/// `0: payer(signer, w) | 1: config(w) | 2: registry(w) | 3: bondcase_pda(w) |`
+/// `4: operator_bond(w) | 5: operator_vault(w) | 6: challenger_dregg(w) | 7: treasury_dregg(w) |`
+/// `8: dregg_mint(ro) | 9: token_2022_program(ro) | 10: dispute58_pda(ro) | 11: opslash_pda(w) |`
+/// `12: system_program(ro) | 13: challenger_wallet(w)`.
+#[inline(never)]
+pub(crate) fn settle_bond_slash(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if !body.is_empty() || accounts.len() != 14 || !accounts[0].is_signer() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let cfg = load_config(&accounts[1], program)?;
+    if !is_token_2022_program(accounts[9].address()) {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    let record = load_bond_record(&accounts[3], program)?;
+    if record.dispute58_pda != *accounts[10].address().as_array()
+        || record.challenger != *accounts[13].address().as_array()
+        || !proven(&accounts[10], &cfg.col_dispute_program_id)?
+    {
+        return Err(err(DreggError::TileDisputeFailed));
+    }
+    {
+        let v = accounts[10].try_borrow()?;
+        if v[d58_off::SOURCE_RECORD..d58_off::SOURCE_RECORD + 32]
+            != *accounts[3].address().as_array()
+            || v[d58_off::WORKER..d58_off::WORKER + 32] != record.worker
+            || v[d58_off::RECEIPT_DIGEST..d58_off::RECEIPT_DIGEST + 32] != record.receipt_digest
+        {
+            return Err(err(DreggError::TileDisputeFailed));
+        }
+    }
+
+    let opslash_bump = verify_pda(
+        accounts[11].address(),
+        &[SEED_OPSLASH, &record.worker, &record.receipt_digest],
+        program,
+    )?;
+    if accounts[11].data_len() != 0 || !accounts[11].owned_by(&pinocchio_system::ID) {
+        return Err(err(DreggError::ReceiptAlreadySlashed));
+    }
+    let opslash_bump_s = [opslash_bump];
+    create_pda_account(
+        &accounts[0],
+        &accounts[11],
+        16,
+        program,
+        &[
+            Seed::from(SEED_OPSLASH),
+            Seed::from(&record.worker[..]),
+            Seed::from(&record.receipt_digest[..]),
+            Seed::from(&opslash_bump_s),
+        ],
+    )?;
+    {
+        let mut marker = writable_data(&mut accounts[11])?;
+        marker[..8].copy_from_slice(&OPSLASH_DISC);
+        marker[8] = 1;
+        marker[9..16].fill(0);
+    }
+
+    release_bond_dispute_count(&mut accounts[4], program, &record.worker)?;
+    slash_operator_bond_indexed(
+        program,
+        accounts,
+        13,
+        1,
+        2,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        &record.worker,
+    )?;
+    let (head, tail) = accounts.split_at_mut(13);
+    close_pda_account(&mut head[3], &mut tail[0])
+}
+
+/// Accounts (`6`):
+/// `0: config(ro) | 1: bondcase_pda(w) | 2: dispute58_pda(ro) | 3: operator_bond(w) |`
+/// `4: challenger_wallet(w) | 5: opslash_pda(ro)`.
+#[inline(never)]
+pub(crate) fn release_bond_dispute(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if !body.is_empty() || accounts.len() != 6 {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let cfg = load_config(&accounts[0], program)?;
+    let record = load_bond_record(&accounts[1], program)?;
+    if record.dispute58_pda != *accounts[2].address().as_array()
+        || record.challenger != *accounts[4].address().as_array()
+    {
+        return Err(err(DreggError::Unauthorized));
+    }
+    verify_pda(
+        accounts[5].address(),
+        &[SEED_OPSLASH, &record.worker, &record.receipt_digest],
+        program,
+    )?;
+    let already_slashed = accounts[5].owned_by(program);
+    if !already_slashed {
+        let is_exon = exonerated(&accounts[2], &cfg.col_dispute_program_id)?;
+        let now = Clock::get()?.slot;
+        if !is_exon
+            && (now < record.deadline_slot
+                || dispute58_blocks_release(&accounts[2], &cfg.col_dispute_program_id, now)?)
+        {
+            return Err(err(DreggError::ChallengeWindowActive));
+        }
+    }
+    release_bond_dispute_count(&mut accounts[3], program, &record.worker)?;
+    let (head, tail) = accounts.split_at_mut(4);
+    close_pda_account(&mut head[1], &mut tail[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpi_payload_carries_distinct_query_ksk_y_and_b_star_roots() {
+        let receipt = StreamReceipt {
+            tab: [0xC1; 32],
+            worker: [0x11; 32],
+            model_id: 7,
+            matrix_idx: 2,
+            m_rows: 4,
+            seq: 11,
+            issued_slot: 500,
+            query_root: [0x21; 32],
+            ksk_root: [0x31; 32],
+            y_root: [0x41; 32],
+            b_star_root: [0x51; 32],
+            fee: 1_000,
+        };
+        let digest = [0x99; 32];
+        let w_root = [0xAA; 32];
+        let h_root = [0xBB; 32];
+        let mut buf = [0u8; 400];
+        let path = [0xCC; 64];
+        let len = Dispute58OpenCpi {
+            scale_mode: 0,
+            scale_shift_s: 0,
+            receipt_digest: &digest,
+            worker: &receipt.worker,
+            w_mat_root: &w_root,
+            h_mat_root: &h_root,
+            receipt: &receipt,
+            dim_k: 5120,
+            dim_n: 128,
+            case_a_len: 16_384,
+            b_star_opening: Some((3, 17, 42_000, &path)),
+        }
+        .pack(&mut buf)
+        .unwrap();
+        assert_eq!(len, 292 + 64);
+        assert_eq!(buf[0], d58_op::OPEN_FROM_PROGRAM);
+        assert_eq!(buf[1], 1);
+        assert_eq!(&buf[4..36], &digest);
+        assert_eq!(&buf[36..68], &receipt.worker);
+        assert_eq!(&buf[68..100], &w_root);
+        assert_eq!(&buf[100..132], &h_root);
+        assert_eq!(&buf[132..164], &receipt.query_root);
+        assert_eq!(&buf[164..196], &receipt.ksk_root);
+        assert_eq!(&buf[196..228], &receipt.y_root);
+        assert_eq!(&buf[228..260], &receipt.b_star_root);
+        assert_ne!(&buf[196..228], &buf[228..260]);
+        assert_ne!(&buf[164..196], &[0u8; 32]);
+        assert_eq!(u32::from_le_bytes(buf[276..280].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(buf[280..284].try_into().unwrap()), 17);
+        assert_eq!(u64::from_le_bytes(buf[284..292].try_into().unwrap()), 42_000);
+        assert_eq!(&buf[292..356], &[0xCC; 64]);
+        // The deepest `b_star` path the court accepts (`d_b = 28`) fills the buffer exactly.
+        let deep = [0xDD; 28 * 32];
+        let mut max_buf = [0u8; Dispute58OpenCpi::MAX_LEN];
+        let deep_cpi = Dispute58OpenCpi {
+            scale_mode: 0,
+            scale_shift_s: 0,
+            receipt_digest: &digest,
+            worker: &receipt.worker,
+            w_mat_root: &w_root,
+            h_mat_root: &h_root,
+            receipt: &receipt,
+            dim_k: 5120,
+            dim_n: 128,
+            case_a_len: 0,
+            b_star_opening: Some((0, 0, 1, &deep)),
+        };
+        assert_eq!(deep_cpi.pack(&mut max_buf), Some(Dispute58OpenCpi::MAX_LEN));
+    }
+}

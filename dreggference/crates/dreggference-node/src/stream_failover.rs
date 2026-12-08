@@ -62,7 +62,7 @@ use dark_pouw::stream_reinspire::{
 };
 use dark_pouw::xof::{Digest, SeedSource};
 use dregg_id::ed448::Ed448SigningKey;
-use dreggference_wire::channel::OpenBondDisputeArgs;
+use dreggference_wire::receipt::OpenBondDisputeArgs;
 use dreggference_wire::col_dispute::dispute58::addq58;
 use ed25519_dalek::SigningKey;
 use rayon::prelude::*;

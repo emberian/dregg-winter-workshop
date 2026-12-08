@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! `dreggference-node`: Real HTTP/TCP confidential Ternary Bonsai 2.5 (`PTQ1_0` GGUF) inference
-//! node, `Everyday80` 58-bit `StreamReinsPIRe` client, post-quantum `DRGTAB01` `PayWord` tab sessions,
-//! `Dispute58` / `Ed448` slashing evidence, and Solana RPC / LiteSVM drivers.
+//! node, `Everyday80` 58-bit `StreamReinsPIRe` client, post-quantum `DRGTAB01` `PayWord` escrow
+//! sessions (the only payment path: every answer is paid in `DTIK0001` ticks released after it
+//! verified, and settled by `CLAIM_PQ_TAB_TICKS`), `Dispute58` / `Ed448` slashing evidence, and
+//! Solana RPC / LiteSVM drivers.
 
 pub mod admissibility;
 pub mod binwire;
@@ -29,8 +31,8 @@ pub enum NodeError {
     Chain(#[from] chain::ChainError),
     #[error("inference error: {0}")]
     Inference(#[from] inference::InferenceError),
-    #[error("channel error: {0}")]
-    Channel(#[from] channel::ChannelSessionError),
+    #[error("tab error: {0}")]
+    Tab(#[from] channel::PqTabSessionError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("HTTP error: {0}")]

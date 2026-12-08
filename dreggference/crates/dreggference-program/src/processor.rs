@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc instruction processor for `dreggference-program` (`30` opcodes: `0..=29`, `0 B` heap).
+//! Zero-alloc instruction processor for `dreggference-program` (opcodes `0..=6` and `14..=29`,
+//! `0 B` heap).
 
 use dreggference_wire::anon_pool::{
     decode_qsag_spend_atomic_1tx, AnonPoolHeader, AnonPoolParams, AnonPoolState,
@@ -9,8 +10,8 @@ use dreggference_wire::anon_pool::{
     POOL_VAULT_STATE_LEN, QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX, QSAG_VAULT_BYTES,
     QSAG_VAULT_MAGIC, QSAG_VAULT_PROFILE_OFFSET, SEED_ANON_POOL, SEED_ANON_POOL_VAULT,
 };
-use dreggference_wire::channel::{
-    dispute58_width, expected_manifest_depth, ix as chan, manifest_root_from_path_bytes,
+use dreggference_wire::receipt::{
+    dispute58_width, expected_manifest_depth, ix as dispute_ix, manifest_root_from_path_bytes,
     ManifestEntry,
 };
 use dreggference_wire::col_dispute::{
@@ -33,7 +34,7 @@ use pinocchio::{
 use pinocchio_system::instructions::Transfer;
 use solana_sha256_hasher::hashv;
 
-use crate::channel;
+use crate::bond_dispute;
 use crate::ed448_slash;
 use crate::pq_tab;
 use dreggference_wire::ed448_slash::ix as ed448_ix;
@@ -56,13 +57,10 @@ pub fn process_instruction(
     let system_index = match op {
         ix::INIT_CONFIG | ix::REGISTER_MODEL => Some(3),
         ix::BOND_OPERATOR => Some(8),
-        chan::OPEN_CHANNEL => Some(5),
-        chan::DISPUTE_CHANNEL_PROJECTION => Some(8),
-        chan::SLASH_FROM_CHANNEL_DISPUTE => Some(13),
-        chan::OPEN_BOND_DISPUTE => Some(6),
-        chan::SETTLE_BOND_SLASH => Some(12),
+        dispute_ix::OPEN_BOND_DISPUTE => Some(6),
+        dispute_ix::SETTLE_BOND_SLASH => Some(12),
         ix::INIT_ANON_POOL => Some(4),
-        ix::OPEN_ANON_POOL_CHANNEL => Some(9),
+        ix::OPEN_ANON_POOL_TAB => Some(tab_accounts::POOL_OPEN_LEN - 1),
         ed448_ix::REGISTER_OPERATOR_NODE_ID => Some(4),
         ed448_ix::OPEN_ED448_FRAUD_SLASH => Some(5),
         tab_ix::OPEN_PQ_TAB => Some(tab_accounts::OPEN_SYSTEM),
@@ -85,21 +83,18 @@ pub fn process_instruction(
         ix::WITHDRAW_UNBOND => handle_withdraw_unbond(program_id, accounts, body),
         ix::ADVANCE_OPERATOR_EPOCH => handle_advance_operator_epoch(program_id, accounts, body),
         ix::DISPUTE_WINNING_TILE => handle_dispute_winning_tile(program_id, accounts, body),
-        chan::OPEN_CHANNEL => channel::open(program_id, accounts, body),
-        chan::CHECKPOINT_OR_CLOSE_CHANNEL => {
-            channel::checkpoint_or_close(program_id, accounts, body)
+        dispute_ix::OPEN_BOND_DISPUTE => {
+            bond_dispute::open_bond_dispute(program_id, accounts, body)
         }
-        chan::FORCE_CLOSE_INIT => channel::force_close_init(program_id, accounts, body),
-        chan::FORCE_CLOSE_FINALIZE => channel::force_close_finalize(program_id, accounts, body),
-        chan::DISPUTE_CHANNEL_PROJECTION => channel::dispute(program_id, accounts, body),
-        chan::SLASH_FROM_CHANNEL_DISPUTE => channel::slash(program_id, accounts, body),
-        chan::RELEASE_CHANNEL_DISPUTE => channel::release(program_id, accounts, body),
-        chan::OPEN_BOND_DISPUTE => channel::open_bond_dispute(program_id, accounts, body),
-        chan::SETTLE_BOND_SLASH => channel::settle_bond_slash(program_id, accounts, body),
-        chan::RELEASE_BOND_DISPUTE => channel::release_bond_dispute(program_id, accounts, body),
+        dispute_ix::SETTLE_BOND_SLASH => {
+            bond_dispute::settle_bond_slash(program_id, accounts, body)
+        }
+        dispute_ix::RELEASE_BOND_DISPUTE => {
+            bond_dispute::release_bond_dispute(program_id, accounts, body)
+        }
         ix::INIT_ANON_POOL => handle_init_anon_pool(program_id, accounts, body),
         ix::DEPOSIT_ANON_POOL_LEAF => handle_deposit_anon_pool_leaf(program_id, accounts, body),
-        ix::OPEN_ANON_POOL_CHANNEL => channel::open_anon_pool_channel(program_id, accounts, body),
+        ix::OPEN_ANON_POOL_TAB => pq_tab::open_anon_pool_tab(program_id, accounts, body),
         ix::APPEND_POOL_ATTESTERS => handle_append_pool_attesters(program_id, accounts, body),
         ix::ROTATE_POOL_ATTESTER => handle_rotate_pool_attester(program_id, accounts, body),
         ed448_ix::REGISTER_OPERATOR_NODE_ID => {
@@ -219,19 +214,6 @@ pub(crate) fn update_registry_weight(
         registry::insert(&mut dst, &bond.operator, bond.reputation_weight).map_err(err)?;
     }
     Ok(())
-}
-
-pub(crate) fn release_challenge(
-    account: &mut AccountView,
-    program: &Address,
-    member: &[u8; 32],
-) -> ProgramResult {
-    let mut bond = operator_bond_for(account, program, member)?;
-    bond.active_challenges = bond
-        .active_challenges
-        .checked_sub(1)
-        .ok_or(ProgramError::InvalidAccountData)?;
-    store_bond(account, &bond)
 }
 
 pub(crate) fn release_bond_dispute_count(
@@ -485,7 +467,7 @@ fn handle_register_model(
 /// Permissionless zero-alloc admissibility dispute against a registered `ModelRecord`:
 /// proves that a `128 x 128` `PTQ1_0` weight block committed under `model.ptq1_merkle_root`
 /// fails the Kronecker / off-diagonal rank admissibility predicate, setting
-/// `model.block_admissible_flag = 0` so no new channels can open on the defective model.
+/// `model.block_admissible_flag = 0` so no new `DRGTAB01` escrow can open on the defective model.
 ///
 /// Accounts: `model` (writable), `witness` (readonly, caller-staged buffer containing
 /// `blocks(3584 B) || q(128 B) || merkle_path(path_len * 32 B)` at `args.witness_offset`).
@@ -897,7 +879,7 @@ fn handle_advance_operator_epoch(
     store_bond(&mut accounts[2], &bond)
 }
 
-/// Shared `50/50` bond slashing routine operating directly on indexed accounts slice (channels).
+/// Shared `50/50` bond slashing routine operating directly on an indexed accounts slice.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn slash_operator_bond_indexed(
