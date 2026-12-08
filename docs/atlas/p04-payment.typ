@@ -11,7 +11,7 @@
 }
 
 #let p04 = [
-  #header(4, "Payment state machines", "Left: the DRGTAB01 tab, the only payment path the worker serves. Right: UserVault + PayChannel, on-chain and in the SDK, used only by operator CLI commands.")
+  #header(4, "Payment state machines", "Left: the DRGTAB01 tab escrow. Right: UserVault + PayChannel, whose cold Merkle vouchers the worker now serves, journals, and settles automatically.")
   #place(top + left, dx: 0pt, dy: 92pt, box(width: 745pt, height: 820pt, stroke: 1pt + faint, radius: 6pt, inset: 12pt, fill: white)[
     #text(size: 19pt, weight: "bold", fill: c-dreg)[`DRGTAB01` tab escrow] #h(8pt) #text(size: 13pt, fill: muted)[PDA `["pqtab", payer, nonce32]`, 416 B]
     #v(6pt)
@@ -36,8 +36,8 @@
         Tick k reveals H^(max − k)(seed) in a 108 B `DTIK0001` frame. A claim checks H^Δ(preimage) = last preimage with `sol_keccak256`; payout Δ · unit\_price, split royalty / treasury (0 % on \$DREGG) / worker.]
     ])
   ])
-  #place(top + left, dx: 770pt, dy: 92pt, box(width: 742pt, height: 820pt, stroke: (paint: muted, thickness: 1.4pt, dash: "dashed"), radius: 6pt, inset: 12pt, fill: white)[
-    #text(size: 19pt, weight: "bold", fill: c-id)[UserVault + PayChannel] #h(8pt) #text(size: 13pt, fill: c-bad, weight: "bold")[not wired into the serving path]
+  #place(top + left, dx: 770pt, dy: 92pt, box(width: 742pt, height: 820pt, stroke: (paint: c-id, thickness: 1.6pt), radius: 6pt, inset: 12pt, fill: white)[
+    #text(size: 19pt, weight: "bold", fill: c-id)[UserVault + PayChannel] #h(8pt) #text(size: 13pt, fill: c-ok, weight: "bold")[wired into the worker serving path]
     #v(6pt)
     #diagram(spacing: 0pt, edge-stroke: 1.6pt, mark-scale: 75%, label-size: 13pt,
       start(P(40, 110), <v0>),
@@ -50,19 +50,19 @@
       edge(<vault>, P(220, 45), P(300, 45), <vault>, "-|>", label: L[`TOP_UP_VAULT` (65) anyone · `WITHDRAW_VAULT_FREE` (66) owner], label-side: left),
       edge(<vault>, <vc>, "-|>", label: L[`CLOSE_VAULT` (67)\ 0 channels,\ 0 reserved], label-side: right),
       edge(<vault>, <ch>, "-|>", label: L[`OPEN_PAY_CHANNEL` (68)\ owner; id > last\_channel\_id], label-side: right),
-      edge(<ch>, P(100, 315), P(100, 345), <ch>, "-|>", label: L[`SETTLE_PAY_CHANNEL` (69)\ anyone: Merkle\ PayWord step], label-side: right),
+      edge(<ch>, P(100, 315), P(100, 345), <ch>, "-|>", label: L[`SETTLE` (69)\ anyone: Merkle step], label-side: right, label-pos: 0.62, label-fill: white),
       edge(<ch>, <req>, "-|>", label: L[`REQUEST_CHANNEL_CLOSE` (70)\ owner], label-side: right),
       edge(<ch>, <cc>, "-|>", label: L[`SETTLE` with release (payee signs)\ or tick = cap], label-side: left, label-pos: 0.55),
       edge(<req>, <cc>, "-|>", label: L[(71)], label-side: left, label-pos: 0.5),
     )
     #place(top + left, dx: 0pt, dy: 610pt, box(width: 716pt, stroke: 1.5pt + c-warn, radius: 4pt, inset: 10pt, fill: white)[
       #kv(
-        text(weight: "bold")[`CHANNEL_CLOSE_GRACE_SLOTS`], [*4,320* slots in the working tree; *150* at HEAD and in `CHANNELS.md:176`],
-        text(weight: "bold")[release secret], [`release_commit = Keccak("DRGPCREL" ‖ vault ‖ channel ‖ release)`: not bound to a tick],
-        text(weight: "bold")[`MAX_SPLIT_BPS`], [2,500 to the channel's split recipient; SOL shares that would leave a recipient below rent fold into the payee (working tree)],
-        text(weight: "bold")[who uses it], [`dreggference-node` CLI `open-vault` / `open-channel` / `settle-channel`, the SDK and its tests. `http_node.rs` never touches it; no watcher settles before the grace runs out.],
+        text(weight: "bold")[serving rail], [`POST /v1/channel/register` reads both program-owned PDAs; `POST /v1/channel/voucher` admits a cold `DVCH0002` Merkle PayWord voucher. `DRGBIN01` opcode *13* carries the same voucher on the persistent binary socket.],
+        text(weight: "bold")[crash journal], [`paychannel.rs` persists the highest verified voucher before acknowledging it, through the private atomic `.channels` snapshot derived from the Ed448 journal path (mode `0600`).],
+        text(weight: "bold")[close watcher], [with an RPC configured, a 10 s watcher scans every registered channel and submits `SETTLE_PAY_CHANNEL` once the owner starts the close clock (or backlog reaches 1,000,000 lamports), far inside the 4,320-slot grace.],
+        text(weight: "bold")[chain rules], [`CHANNEL_CLOSE_GRACE_SLOTS` = *4,320*. A release preimage closes early and must be payee-signed; `MAX_SPLIT_BPS` = 2,500, with sub-rent SOL shares folded into the payee.],
       )
     ])
   ])
-  #footer("dreggference-wire tab_escrow.rs (MAX_CLAIM_STEP_TICKS, MIN_CLAIM_GRACE_SLOTS = 150), pay_channel.rs (ix 64-71); dreggference-program pq_tab.rs, pay_channel.rs; identity/crates/dregg-tab lib.rs (MAX_ALLOWANCE_TICKS = 2^20), vault.rs; node channel.rs:2.")
+  #footer("dreggference-wire tab_escrow.rs (MAX_CLAIM_STEP_TICKS, MIN_CLAIM_GRACE_SLOTS = 150), pay_channel.rs (ix 64-71); dreggference-program pq_tab.rs, pay_channel.rs; identity/crates/dregg-tab lib.rs, vault.rs; node paychannel.rs, http_node.rs (channel routes, opcode 13, CHANNEL_WATCH_POLL), binwire.rs:35-53.")
 ]

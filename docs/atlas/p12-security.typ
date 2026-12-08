@@ -39,10 +39,10 @@
 }
 
 #let errs = (
-  ("ErasureReceipt (B61Ext5)", 304), ("qsag SoftSpokenOT", 241), ("C127 GEMM Freivalds, 4 probes", 112), ("VOLE-itH E80, per round", 169), ("WHIR E80, ε_RBR", 168),
+  ("ErasureReceipt (B61Ext5)", 304), ("qsag SoftSpokenOT", 241), ("VOLE-itH E80, per round", 169), ("WHIR E80, ε_RBR", 168),
   ("Ring71 S128, per round", 131.69), ("VOLE-itH Classical, per round", 127), ("LPN-PoUW false accept", 123),
   ("3PC Ext2 MAC / Beaver", 121.97), ("vDPF splines", 120.9), ("StreamReinsPIRe sketch, τ = 2", 116),
-  ("dragons-breath engine", 116), ("rns_trunc privacy (stat.)", 70), ("Shamir truncation open", 67),
+  ("dragons-breath engine", 116), ("C127 GEMM Freivalds, 4 probes", 112), ("rns_trunc privacy (stat.)", 70), ("Shamir truncation open", 67),
   ("dark-nonlin masks (stat.)", 40), ("qsag triple combine (stat.)", 40),
 )
 #let E = 0.55pt
@@ -67,8 +67,7 @@
         place(top + left, dx: LW + b * S - 12pt, dy: 37pt * rows.len() + 28pt, text(size: 12pt, fill: muted, str(b)))
       }
       stack(spacing: 0pt, ..rows.map(bar-row))
-      v(26pt)
-      align(center, text(size: 12.5pt, fill: muted)[bits. Dashed bars are derived from the standard, not stated in the code.])
+      v(18pt)
     }),
     box(width: 100%, stroke: 1pt + faint, radius: 5pt, inset: 10pt, fill: white, stack(spacing: 4pt,
       text(size: 16pt, weight: "bold")[Soundness and statistical errors],
@@ -77,6 +76,6 @@
       ..errs.map(err-row))),
   )
   #place(bottom + left, dy: -26pt, box(width: 1040pt, stroke: 1.5pt + c-warn, radius: 4pt, inset: 8pt, fill: white, text(size: 12.5pt)[
-    #text(weight: "bold", fill: c-warn)[Defaults.] The serving path's StreamReinsPIRe profile defaults to *Everyday80* in code (`stream_reinspire.rs:583`, node `main.rs:436`); `hfhss/docs/SECURITY_MODEL.md:65` says the default is Standard128 via `DPW_SECURITY`, a variable no Rust file reads. ML-DSA-44 (NIST category 2) and ML-KEM-768 (category 3) carry no bit constant in the code.]))
+    #text(weight: "bold", fill: c-warn)[Defaults.] The serving path's StreamReinsPIRe profile defaults to *Everyday80* in code (`stream_reinspire.rs:583`, node `main.rs:436`); `hfhss/docs/SECURITY_MODEL.md:65` says the default is Standard128 via `DPW_SECURITY`, a variable no Rust file reads. ML-DSA-44 (NIST category 2) and ML-KEM-768 (category 3) carry no bit constant in the code; the 3PC `TcpMesh` uses hybrid ML-KEM-768 + X25519 confidentiality, so its transport floor is not represented by a single bar. Bars are in bits; dashed bars are derived rather than stated in code.]))
   #footer("stream_reinspire.rs:102-131; dsig-whir params.rs:7-46; dsig-lattice-pcs ring71.rs:1104-1111; dsig-binfield zk_ligero.rs:11-15; dsig-solana-wire pcs.rs:5-22; panzk-voleith lib.rs:121-133; dregg-onion stamps.rs:105; lpn_mask.rs:86-90; hfhss SECURITY_MODEL.md, SINGLE_SERVER_FHE.md, single_server_fhe.rs PqSecurityClass; qsag-core preprocessing; aikwua README.")
 ]

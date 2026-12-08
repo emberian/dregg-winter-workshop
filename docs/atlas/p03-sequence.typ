@@ -32,8 +32,8 @@
     msg(78pt, "c", "s", [`OPEN_PQ_TAB` (op 26): escrow max\_ticks × unit\_price, max\_ticks ≤ 2²⁰, pay\_root = H^max(seed)], size: [creates the 416 B `DRGTAB01` TabEscrow PDA])
     num(132pt, 2)
     msg(132pt, "c", "w", [`GET /stream/params` (OP 1)])
-    msg(162pt, "w", "c", [`StreamParamsWire`: n, q, z, ell, CRS seed, weight + mask digests, A₁, A₂], size: [A₁, A₂ = 2 × response\_row\_bytes; client re-derives from its weights or checks against its dsketch])
-    act(205pt, "c", [*3  Fresh session*: s ← CBD(8), e ← CBD(512). A is expanded from the *global* seed `dreggference/stream-reinspire/v1`: the same A for every session], w: 400pt)
+    msg(162pt, "w", "c", [`StreamParamsWire`: n, q, z, ell, cluster genesis, CRS epoch, weight + mask digests, A₁, A₂], size: [A₁, A₂ = 2 × response\_row\_bytes; client re-derives at the same epoch or checks against its dsketch])
+    act(205pt, "c", [*3  Fresh session*: s ← CBD(8), e ← CBD(512). A is expanded from `derive_epoch_stream_crs(base, cluster_genesis, crs_epoch)`: epoch 0 with zero genesis is the legacy shared CRS; any other epoch is cluster-bound], w: 400pt)
     num(290pt, 4)
     msg(290pt, "c", "w", text(fill: c-warn)[`OP_PAY_TAB_TICK` (12): *prepaid* tick], size: [108 B `DTIK0001` → 16 B ack], c: c-warn)
     num(345pt, 5)
@@ -55,5 +55,5 @@
     place(top + left, dx: 1080pt, dy: 400pt, box(width: 420pt, stroke: 1.2pt + faint, radius: 4pt, inset: 9pt, fill: white, text(size: 13pt)[
       *Sizes the comments get wrong.* `binwire.rs` says the KSK is 58 / 116 KiB; the formula gives 116 / 232 KiB. `stream_failover.rs` says a 296 B receipt; the constant is 4,028 B with the ML-DSA attestation.]))
   })
-  #footer("hfhss/crates/dark-pouw/src/stream_reinspire.rs (StreamParams:753-776, STREAM_SKETCH_TAU, expand_a_block); dreggference-node binwire.rs, http_node.rs (STREAM_CRS), main.rs direct path, stream_dispute.rs:86; identity/crates/dregg-tab TAB_TICK_WIRE_BYTES.")
+  #footer("hfhss/crates/dark-pouw/src/stream_reinspire.rs (StreamParams:753-776, STREAM_SKETCH_TAU, expand_a_block); dreggference-node binwire.rs, http_node.rs (STREAM_CRS, cluster_genesis, crs_epoch), main.rs direct path, stream_dispute.rs:86; identity/crates/dregg-tab TAB_TICK_WIRE_BYTES.")
 ]

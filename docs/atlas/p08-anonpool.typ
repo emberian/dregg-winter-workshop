@@ -17,7 +17,7 @@
     lane(630pt, 200pt, "dreggference-program", c-dreg)
     place(top + left, dx: 0pt, dy: 0pt, diagram(spacing: 0pt, edge-stroke: 1.6pt, mark-scale: 75%, label-size: 12.5pt, edge-corner-radius: 6pt,
       node(P(0, 0), [], stroke: none),
-      step((300, 95), <dep>, [`DEPOSIT_ANON_POOL_LEAF` (18)], [exactly the pool denomination. Mode 0: depositor signs a System transfer. Mode 1: the instruction before it must be qsag `SPEND_ATOMIC_1TX_POOL` (6), checked by instruction introspection], c-qs, w: 420pt),
+      step((300, 95), <dep>, [`DEPOSIT_ANON_POOL_LEAF` (18)], [exactly the pool denomination. Mode 0: depositor signs a System transfer. Mode 1: the instruction before it must be qsag `SPEND_ATOMIC_1TX_POOL` (6); qsag reciprocally requires this exact deposit next, both checked through the `Instructions` sysvar], c-qs, w: 420pt),
       step((850, 95), <tree>, [Pool tree], [4-ary, depth `POOL_QUAD_DEPTH` = 10 → 4¹⁰ = 1,048,576 leaves (`ANON_POOL_DEPTH` = 20 binary is legacy, refused at init)], c-pz, w: 400pt),
       step((300, 260), <note>, [Note], [secret + nullifier kept by the user; Merkle path from the node's `/v1/pool/merkle-proof`], c-misc, w: 420pt),
       step((850, 260), <prove>, [Spend proof], [host prover in `dsig-solana-wire` (`std`): a Lean WPRG / SLBC circuit pinned by `spend_vk_digest` in the pool's `PoolSpendGate`], c-misc, w: 400pt),
@@ -50,5 +50,5 @@
       #text(size: 11.5pt, fill: muted)[extra steps for circuits with a scratch tail: `OUTER_EQ`, `OUTER_CONST`, `INNER_EQ`, `WEIGHT_FOLD`; for SLBC circuits: `SLIR_CONST`, `SLIR_WEIGHTS`]
     ])
   })
-  #footer("dreggference-program processor.rs:1215-1480, pq_tab.rs:612-900; dreggference-wire anon_pool.rs, pool_spend.rs:33, tab_escrow.rs:172; dsig-solana-wire wire.rs:8-38, wprg.rs:12-15, slab.rs:35-66, pcs.rs:5-32; dsig-solana-sbf program.rs:145,518,558.")
+  #footer("dreggference-program processor.rs:1215-1480, pq_tab.rs:612-900; dreggference-wire anon_pool.rs, pool_spend.rs:33, tab_escrow.rs:172; dsig-solana-wire wire.rs:8-38, wprg.rs:12-15, slab.rs:35-66, pcs.rs:5-32; dsig-solana-sbf program.rs (CreateAccountAllowPrefund, OP_CLOSE_VK/OP_CLOSE_MMR); qsag-solana-sbf treasury.rs (reciprocal next-instruction check).")
 ]
