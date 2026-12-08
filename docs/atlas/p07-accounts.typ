@@ -61,12 +61,12 @@
     ),
   )
   #v(8pt)
-  #panel("dreggference-program · spine vault", "ops 80-89: optimistic respond-or-slash bridge for sheetpan receipt chains", c-misc, grid(columns: (1fr, 1fr, 1fr, 1fr), column-gutter: 10pt,
-    acct("ZkSpineVault", "DRGSPV01", "[\"zk_spine_vault\", spine_id, bushel, instance, digest]", "", [(80)], "never", c: c-misc),
-    acct("SpineTip", "DRGSPT02", "[\"spine_tip\", vault, seq]", "", [(81)], [`close_indexed`], c: c-misc),
-    acct("SpineChallenge", "DRGSPC01", "[\"spine_challenge\", tip, fault]", "", [(82)], [`close_indexed`], c: c-misc),
-    acct("SpinePayout", "DRGSPN01", "[\"spine_payout_nf\", vault, nonce]", "", [(88)], "never", c: c-misc)))
+  #panel("dreggference-program · spine vault", "ops 80-90: hardened optimistic respond-or-slash bridge for sheetpan receipt chains", c-misc, grid(columns: (1fr, 1fr, 1fr, 1fr), column-gutter: 10pt,
+    acct("ZkSpineVault", "DRGSPV02 · 682 B", "[\"zk_spine_vault\", spine_id, bushel, instance, digest]", "", [(80)], "never", c: c-misc),
+    acct("SpineTip", "DRGSPT03 · 398 B", "[\"spine_tip\", vault, seq]", "", [(81)], [`close_indexed`], c: c-misc),
+    acct("SpineChallenge", "DRGSPC01 · 99 B", "[\"spine_challenge\", tip, fault]", "", [(82)], [`close_indexed`], c: c-misc),
+    acct("SpinePayout", "DRGSPN01 · 121 B", "[\"spine_payout_nf\", vault, nonce]", "", [(88)], "never", c: c-misc)))
   #v(8pt)
-  #text(size: 14pt)[*Cross-program edges.* op 14 → court `OPEN_FROM_PROGRAM` (CPI); the court never calls back, op 15/16 read its status byte. Op 19 and the spine vault → verifier op 7 (CPI) and read the 80 B `PQVERF02` return data. Op 18 inspects the preceding qsag `SPEND_ATOMIC_1TX_POOL` (6) instruction: introspection, no CPI.]
-  #footer("dreggference-wire protocol.rs, receipt.rs, ed448_slash.rs, pq_receipt.rs, tab_escrow.rs, pay_channel.rs, anon_pool.rs, spine_vault.rs, scan_slash.rs; dreggference-col-dispute lib.rs:127,145; dsig-solana-wire wire.rs:8-38; qsag-solana-sbf wire.rs, treasury.rs. VK and MMR closes: no instruction found.")
+  #text(size: 14pt)[*Cross-program edges.* op 14 → court `OPEN_FROM_PROGRAM` (CPI); the court never calls back, op 15/16 read its status byte. Op 19 and the spine vault → verifier op 7 (CPI) and read the 80 B `PQVERF02` return data. Op 18 and qsag use the forward `Instructions` sysvar in both directions: the spend must immediately precede the exact deposit, and the deposit must immediately follow that spend. PDA creation uses `CreateAccountAllowPrefund`, so prefunded rent is topped up rather than overcharged. The hardened spine vault pins `admitted_lane_vk_root`, chains `prev_agent_state_root` → `agent_state_root` and append-only outbox roots/counts, and escrows `max(base_bond, payouts_total)` per tip.]
+  #footer("dreggference-wire protocol.rs, receipt.rs, ed448_slash.rs, pq_receipt.rs, tab_escrow.rs, pay_channel.rs, anon_pool.rs, spine_vault.rs, scan_slash.rs; dreggference-col-dispute lib.rs:127,145; dsig-solana-wire wire.rs:8-38; qsag-solana-sbf wire.rs, treasury.rs. VK rent reclaim is OP_CLOSE_VK (12); MMR rent reclaim is OP_CLOSE_MMR (13). MMR seeds include the nonzero pinned VK digest.")
 ]

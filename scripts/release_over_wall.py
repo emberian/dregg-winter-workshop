@@ -697,7 +697,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--list", action="store_true", help="List subrepos in topological release order")
-    mode.add_argument("--check", metavar="SUBREPO", help="Verify standalone export readiness for SUBREPO")
+    mode.add_argument(
+        "--check",
+        nargs="?",
+        const="",
+        metavar="SUBREPO",
+        help="Verify standalone export readiness for SUBREPO (all subrepos if omitted)",
+    )
     mode.add_argument("--export", metavar="SUBREPO", help="Export SUBREPO as a standalone repository")
 
     p.add_argument(
@@ -737,8 +743,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list:
         return cmd_list(root)
-    if args.check:
-        return cmd_check(root, args.check, cli_pins)
+    if args.check is not None:
+        if args.check:
+            return cmd_check(root, args.check, cli_pins)
+        result = 0
+        for spec in SUBREPOS:
+            result |= cmd_check(root, spec.name, cli_pins)
+        return result
     if args.export:
         if not args.out_dir:
             print("error: --export requires --out-dir <dir>", file=sys.stderr)

@@ -43,7 +43,7 @@
       extra: text(size: 11.5pt, fill: muted)[`dreggference-program`, `dreggference-col-dispute`, `dsig-solana-sbf`, `qsag-solana-sbf`]),
     actor((1360, 735), <reg>, "Model registrar / config authority", c-kg,
       [model manifest, `w_mat_root`],
-      [registering models; the authority can change config (`UPDATE_CONFIG`, working tree only)],
+      [registering models; the authority can replace operational config with `UPDATE_CONFIG` (7)],
       w: 330pt,
       extra: text(size: 11.5pt, fill: muted)[Distrusted on admissibility: anyone may run `DISPUTE_WINNING_TILE` (op 6) to clear a model's admissible flag.]),
     actor((190, 755), <cu>, "Custodians (3)", c-hf,

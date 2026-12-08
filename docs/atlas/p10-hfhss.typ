@@ -28,14 +28,14 @@
     cell(hl: c-ok)[RLWE only. No custodians, no committee.],
     cell[≤ 1 of 3 custodians corrupt; security with abort; no UC proof; custom unreviewed handshake],
     cell[honest majority: ≤ 1 of 3 corrupt],
-    cell[one server; GEMM and tensor stages Freivalds-checked before decrypt, key switching unchecked],
+    cell[one server, 0 custodians and 0 online RTT after keys; GEMM/tensor stages get a 4-probe ring-Freivalds pre-check (miss ≤ 2⁻¹¹²) before decrypt, key switching unchecked],
     cell[custodian pair keys; the reference verifier host sees Y and the probes],
 
     rowh("params"),
-    cell[q = 2⁵⁸ − 9·2²⁸ + 1, n = 2,048 (E80) / 4,096 (S128); error CBD η = 512 / 256; secret CBD 8; one shared A for all sessions],
+    cell[q = 2⁵⁸ − 9·2²⁸ + 1, n = 2,048 (E80) / 4,096 (S128); error CBD η = 512 / 256; secret CBD 8; epoch-rotated CRS from `--cluster-genesis` + `--crs-epoch` (epoch 0 is the legacy shared A)],
     cell[Q5 = 251·241·239·233·229 ≈ 2³⁹·⁴⁹, d\_LWE = 2,560; 64 MiB frame cap],
-    cell[P61 = 2⁶¹ − 2⁵⁴ + 1; Ext2 MACs; ChaCha20-Poly1305 mesh with Ed25519 + ML-DSA-44 seats],
-    cell[N = 18n; ≤ 11 30-bit primes at n = 1,024, ≤ 21 at n = 2,048; wrap strip P₁₂ (K = 12)],
+    cell[P61 = 2⁶¹ − 2⁵⁴ + 1; Ext2 MACs; `TcpMesh`: mutually authenticated hybrid ML-KEM-768 + X25519 key establishment, ChaCha20-Poly1305 traffic, pinned Ed25519 + ML-DSA-44 seats],
+    cell[`C_127^(7)` RNS-CKKS; N = 18n; ≤ 11 30-bit primes at n = 1,024 (`Standard128Compact`), ≤ 21 at n = 2,048 (`Standard128Deep`); 4-layer `partial_uplift`; wrap strip P₁₂ (K = 12)],
     cell[M31 = 2³¹ − 1; 4 probes; `X_ABS_MAX` = 128; profiles n₁ = 256 / 512],
 
     rowh("security"),
@@ -49,23 +49,19 @@
     cell[0 B server hints; online 6.5 / 8.5 ms; verify 0.05 ms / row; Galois key 116 / 232 KiB per row],
     cell[21.6 s for 8 rows of 5,120 × 17,408 on loopback],
     cell[109-179 rounds / layer; 3.19 GB online and 64.8 s for 27B layer 0],
-    cell[0.69-1.51 ms / token over 9,216 tokens (historical runs)],
+    cell[0.69-1.51 ms / token over 9,216 tokens (historical runs); constant-time B-spline joint flooding before output],
     cell[(README) 99.8 ms, 9.92×; hints 3.72 / 7.44 / 14.88 GiB],
   )
   #v(14pt)
-  #grid(columns: (1fr, 1fr, 1fr), column-gutter: 12pt,
+  #grid(columns: (1fr, 1fr), column-gutter: 12pt,
     box(width: 100%, stroke: 2pt + c-hf, radius: 5pt, inset: 10pt, fill: white)[
-      #text(size: 16pt, weight: "bold", fill: c-hf)[PoUW chain] #h(6pt) #status("wired via panzk-spined", c-ok)
+      #text(size: 16pt, weight: "bold", fill: c-hf)[DPWT PoUW checkpoint spine] #h(6pt) #status("wired via panzk-spined", c-ok)
       #v(4pt)
-      #text(size: 12.5pt)[`dark-pouw/src/chain.rs`: TurboSHAKE256 block templates, ASERT cumulative-work fork choice, `BondedWorkerSet`, `BurnGovernor`, DPWT checkpoints signed Ed448 + ML-DSA-44. Verified by `panzk-zkvm` `layerless_spine.rs` (`verify_dpwt_checkpoint_block`), daemon `panzk-spined`.]],
-    box(width: 100%, stroke: (paint: c-ok, thickness: 2pt, dash: "dashed"), radius: 5pt, inset: 10pt, fill: white)[
-      #text(size: 16pt, weight: "bold", fill: c-ok)[Bounty pool] #h(6pt) #status("removed 12-08", c-ok)
-      #v(4pt)
-      #text(size: 12.5pt)[`bounty_pool.rs` (job escrow, EIP-1559 burned base fee + tip) had no caller outside `dark-pouw` and was deleted. The checkpoint verifier in `chain.rs` is unchanged.]],
+      #text(size: 12.5pt)[`dark-pouw/src/chain.rs`: TurboSHAKE256 block templates, ASERT cumulative-work fork choice, `BondedWorkerSet`, `BurnGovernor`, and DPWT checkpoints signed Ed448 + ML-DSA-44. `panzk-zkvm` `layerless_spine.rs` verifies checkpoint blocks; `panzk-spined` applies them. The deleted `bounty_pool.rs` escrow/EIP-1559 experiment is gone rather than documented as a live rail.]],
     box(width: 100%, stroke: (paint: c-warn, thickness: 2pt, dash: "dashed"), radius: 5pt, inset: 10pt, fill: white)[
-      #text(size: 16pt, weight: "bold", fill: c-warn)[Node → chain link] #h(6pt) #status("library only", c-warn)
+      #text(size: 16pt, weight: "bold", fill: c-warn)[Node → spine settlement] #h(6pt) #status("library seam", c-warn)
       #v(4pt)
-      #text(size: 12.5pt)[`dreggference-node/src/settlement.rs` defines `SpinedSettlementBackend`, an RPC client to `panzk-spined`, but nothing in the node imports the module. LPN mining outside `dark-pouw` appears only under `#[cfg(test)]`.]],
+      #text(size: 12.5pt)[`dreggference-node/src/settlement.rs` defines `SpinedSettlementBackend`, an RPC client to `panzk-spined`. It remains an optional library seam unless a serving configuration selects it; LPN mining outside `dark-pouw` appears only under `#[cfg(test)]`.]],
   )
   #footer("hfhss/crates/dark-pouw/src (stream_reinspire.rs:88-142, threshold_decrypt.rs, compact_mlwe.rs, lpn_mask.rs, chain.rs, single_server_fhe.rs, partial_uplift.rs, c127_bootstrap.rs); dark-3pc-core mpc/ring.rs; hfhss/README.md, docs/SECURITY_MODEL.md, SINGLE_SERVER_FHE.md. Single-server FHE modules restored from 1399fed7^ on 12-08.")
 ]
