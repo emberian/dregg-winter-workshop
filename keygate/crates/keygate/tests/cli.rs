@@ -854,9 +854,16 @@ fn cli_channel_agent_releases_ticks_without_pay_seed_and_cannot_replay() {
     let dir = private_tempdir();
     let state = dir.path().join("state");
     ok(keygate(&state).arg("init"), "");
+    let owner_seed = "31".repeat(32);
+    let owner_pubkey = hex::encode(
+        ring::signature::KeyPair::public_key(
+            &ring::signature::Ed25519KeyPair::from_seed_unchecked(&[0x31; 32]).unwrap(),
+        )
+        .as_ref(),
+    );
     std::fs::write(
         state.join("keygate.toml"),
-        format!("[broker]\ndeployment = \"development\"\n[services.gh]\norigin = \"{origin}\"\nbuffered_paths = [\"/repos\"]\n"),
+        format!("[broker]\ndeployment = \"development\"\nchannel_owner_pubkeys = [\"{owner_pubkey}\"]\n[services.gh]\norigin = \"{origin}\"\nbuffered_paths = [\"/repos\"]\n"),
     )
     .unwrap();
     let _daemon = Daemon::new(
@@ -882,6 +889,20 @@ fn cli_channel_agent_releases_ticks_without_pay_seed_and_cannot_replay() {
     let allowance = "a4".repeat(32);
     let chain_id = "b4".repeat(32);
     let key_id = "1d".repeat(32);
+    let settle_dom = ok(
+        keygate(&state).args([
+            "channel",
+            "settle-dom",
+            "--program-id",
+            &"70".repeat(32),
+            "--genesis-hash",
+            &"9e".repeat(32),
+        ]),
+        "",
+    )
+    .trim()
+    .to_owned();
+    assert_eq!(settle_dom.len(), 64);
     let json = |text: String| -> serde_json::Value { serde_json::from_str(&text).unwrap() };
 
     let key = json(ok(
@@ -899,6 +920,8 @@ fn cli_channel_agent_releases_ticks_without_pay_seed_and_cannot_replay() {
             &channel,
             "--chain-id",
             &chain_id,
+            "--settle-dom",
+            &settle_dom,
             "--max-ticks",
             "1000",
         ]),
@@ -915,6 +938,8 @@ fn cli_channel_agent_releases_ticks_without_pay_seed_and_cannot_replay() {
             &allowance,
             "--chain-id",
             &chain_id,
+            "--settle-dom",
+            &settle_dom,
             "--pay-root",
             &pay_root,
             "--key-id",
@@ -923,6 +948,8 @@ fn cli_channel_agent_releases_ticks_without_pay_seed_and_cannot_replay() {
             &pubkey,
             "--policy-version",
             "1",
+            "--expiry-epoch",
+            "18446744073709551615",
             "--max-ticks",
             "1000",
             "--unit-price",
@@ -938,7 +965,7 @@ fn cli_channel_agent_releases_ticks_without_pay_seed_and_cannot_replay() {
             "--agent-uid",
             &uid,
         ]),
-        &"31".repeat(32),
+        &owner_seed,
     );
     assert_eq!(
         json(ok(
@@ -980,4 +1007,6 @@ fn cli_channel_agent_releases_ticks_without_pay_seed_and_cannot_replay() {
     ));
     assert_eq!(status["last_tick"], 7);
     assert_eq!(status["last_cum_fee"], 7);
+    assert_eq!(status["settle_dom"], settle_dom.as_str());
+    assert_eq!(status["expiry_epoch"], u64::MAX);
 }

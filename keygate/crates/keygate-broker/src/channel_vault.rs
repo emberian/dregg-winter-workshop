@@ -55,7 +55,7 @@ pub const CHANNELS_DIR: &str = "channels";
 pub const PASSKEYS_DIR: &str = "passkeys";
 const PASSKEY_OWNER_CONTEXT: &[u8] = b"keygate 2026-12 passkey channel owner v1";
 const ANON_POOL_OWNER_CONTEXT: &[u8] = b"keygate 2026-12 anon pool chan_nym owner v1";
-const TAB_PAY_SEED_CONTEXT: &[u8] = b"keygate 2026-12 drgtab01 payword seed v1";
+const TAB_PAY_SEED_CONTEXT: &[u8] = b"keygate 2026-12 drgtab01 payword seed v2";
 const TAB_RELEASE_DIGEST_CONTEXT: &[u8] = b"keygate 2026-12 drgtab01 release digest v1";
 const BELT_WAL_KEY_CONTEXT: &[u8] = b"keygate 2026-12 channel belt wal v1";
 const BELT_NONCE_CONTEXT: &[u8] = b"keygate 2026-12 belt retry aead nonce v2";
@@ -103,6 +103,8 @@ pub enum ChannelVaultError {
     BrokerPubkeyMismatch,
     #[error("policy pay_root does not match the broker's derived DRGTAB01 PayWord root")]
     PayRootMismatch,
+    #[error("policy owner key is not one of the broker's configured channel owners")]
+    OwnerNotPinned,
     #[error("the broker already holds {MAX_CHANNELS} channels")]
     TooManyChannels,
     #[error("no such pinned owner passkey")]
@@ -179,7 +181,8 @@ impl From<ChannelVaultError> for Refusal {
             | ChannelVaultError::NotYourChannel
             | ChannelVaultError::CallerDenied(_)
             | ChannelVaultError::BrokerPubkeyMismatch
-            | ChannelVaultError::PayRootMismatch => Code::Denied,
+            | ChannelVaultError::PayRootMismatch
+            | ChannelVaultError::OwnerNotPinned => Code::Denied,
             ChannelVaultError::TooManyChannels
             | ChannelVaultError::TooManyPasskeys
             | ChannelVaultError::TooManyAnonPools => Code::TooLarge,
@@ -284,6 +287,8 @@ pub struct AnonPoolEnrollment {
     pub pool_id: [u8; 32],
     pub channel_id: [u8; 32],
     pub chain_id: [u8; 32],
+    /// Settlement domain (program and cluster) of the tab's escrow.
+    pub settle_dom: [u8; 32],
     pub key_id: [u8; 32],
     pub agent_uid: u32,
     pub epoch: u64,
@@ -768,11 +773,14 @@ pub struct PasskeyEnrollment {
     pub channel_id: [u8; 32],
     pub allowance_id: [u8; 32],
     pub chain_id: [u8; 32],
+    /// Settlement domain (program and cluster) of the tab's escrow.
+    pub settle_dom: [u8; 32],
     pub key_id: [u8; 32],
     pub agent_uid: u32,
     /// The epoch the assertion/bundle commits to; becomes the tab's `policy_version`.
     pub epoch: u64,
-    /// Inclusive final epoch authorized by this delegation (`expiry_epoch >= epoch`).
+    /// Last custody epoch (broker clock) this delegation spends in; becomes the tab policy's
+    /// `expiry_epoch`.
     pub expiry_epoch: u64,
     /// `DRGTAB01` PayWord chain length (`1..=MAX_ALLOWANCE_TICKS`).
     pub max_ticks: u32,
@@ -860,6 +868,8 @@ pub(crate) struct ChannelVault {
     spent_nullifiers: Mutex<NullifierLogState>,
     /// Serializes policy changes.
     admin: Mutex<()>,
+    /// Owner keys whose signed policies the operator surface installs (broker configuration).
+    owner_pins: Vec<[u8; 32]>,
 }
 
 impl ChannelVault {
@@ -872,6 +882,7 @@ impl ChannelVault {
         broker_uid: u32,
         belt_floors: &BTreeMap<[u8; 32], LedgerCheckpoint>,
         external_nullifier_floor: Option<NullifierLogFloor>,
+        owner_pins: Vec<[u8; 32]>,
     ) -> io::Result<Self> {
         let vault = ChannelVault {
             dir: state_dir.join(CHANNELS_DIR),
@@ -883,6 +894,7 @@ impl ChannelVault {
             spent_nullifiers: Mutex::default(),
             channels: Mutex::default(),
             admin: Mutex::default(),
+            owner_pins,
         };
         create_dir_all_0700_synced(&vault.dir)?;
         let mut channels = BTreeMap::new();
@@ -925,6 +937,7 @@ impl ChannelVault {
                     &policy.key_id,
                     &policy.channel_id,
                     &policy.chain_id,
+                    &policy.settle_dom,
                     policy.max_ticks,
                 )
                 .map_err(|e| bad(e.to_string()))?;
@@ -1295,8 +1308,9 @@ impl ChannelVault {
         &self,
         _admin: &MutexGuard<'_, ()>,
         signed: &SignedChannelPolicy,
+        now_unix_s: u64,
     ) -> Result<(), ChannelVaultError> {
-        signed.verify()?;
+        signed.verify_for_install(now_unix_s)?;
         let policy = signed.policy;
         let (_, pubkey) = self.derive_key(&policy.key_id)?;
         if policy.broker_pubkey != pubkey {
@@ -1306,6 +1320,7 @@ impl ChannelVault {
             &policy.key_id,
             &policy.channel_id,
             &policy.chain_id,
+            &policy.settle_dom,
             policy.max_ticks,
         )?;
         if policy.pay_root != derived_pay_root {
@@ -1434,6 +1449,7 @@ impl ChannelVault {
     pub(crate) fn enroll_passkey_channel(
         &self,
         e: PasskeyEnrollment,
+        now_unix_s: u64,
         audit: &AuditLog,
         uid: Option<u32>,
     ) -> Result<(), ChannelVaultError> {
@@ -1466,11 +1482,18 @@ impl ChannelVault {
             return Err(ChannelVaultError::AboveCeiling("window_fee_cap"));
         }
         let owner = self.passkey_owner_key(&e.passkey_id)?;
-        let pay_root = self.tab_pay_root(&e.key_id, &e.channel_id, &e.chain_id, e.max_ticks)?;
+        let pay_root = self.tab_pay_root(
+            &e.key_id,
+            &e.channel_id,
+            &e.chain_id,
+            &e.settle_dom,
+            e.max_ticks,
+        )?;
         let policy = ChannelPolicy {
             channel_id: e.channel_id,
             allowance_id: e.allowance_id,
             chain_id: e.chain_id,
+            settle_dom: e.settle_dom,
             pay_root,
             key_id: e.key_id,
             owner_pubkey: owner
@@ -1480,6 +1503,7 @@ impl ChannelVault {
                 .map_err(|_| ChannelVaultError::Crypto)?,
             broker_pubkey: pk_chan,
             policy_version: e.epoch,
+            expiry_epoch: e.expiry_epoch,
             max_ticks: e.max_ticks,
             unit_price: e.unit_price,
             deposit_cap: e.deposit_cap,
@@ -1501,7 +1525,7 @@ impl ChannelVault {
                 return Err(ChannelVaultError::ReusedKeyCommitment);
             }
         }
-        self.precheck_policy_locked(&admin, &signed)?;
+        self.precheck_policy_locked(&admin, &signed, now_unix_s)?;
         let proof_mode = match &e.proof {
             PasskeyProof::ZkBundle { .. } => "zk_drgdel02+baggy",
             PasskeyProof::DirectAssertion(_) => "direct_p256+baggy",
@@ -1539,7 +1563,7 @@ impl ChannelVault {
             .map_err(|err| ChannelVaultError::PersistFailed(err.to_string()))?;
             self.pin_map().insert(e.passkey_id, next_rec);
         }
-        self.set_policy_locked(&admin, signed, audit, uid)?;
+        self.set_policy_locked(&admin, signed, now_unix_s, audit, uid)?;
         Ok(())
     }
 
@@ -1630,6 +1654,7 @@ impl ChannelVault {
     pub(crate) fn enroll_anon_pool_channel(
         &self,
         e: AnonPoolEnrollment,
+        now_unix_s: u64,
         audit: &AuditLog,
         uid: Option<u32>,
     ) -> Result<VerifiedPoolDelegation, ChannelVaultError> {
@@ -1670,11 +1695,18 @@ impl ChannelVault {
             return Err(ChannelVaultError::AboveCeiling("window_fee_cap"));
         }
         let owner = self.anon_pool_owner_key(&verified.chan_nym)?;
-        let pay_root = self.tab_pay_root(&e.key_id, &e.channel_id, &e.chain_id, e.max_ticks)?;
+        let pay_root = self.tab_pay_root(
+            &e.key_id,
+            &e.channel_id,
+            &e.chain_id,
+            &e.settle_dom,
+            e.max_ticks,
+        )?;
         let chan_policy = ChannelPolicy {
             channel_id: e.channel_id,
             allowance_id: verified.chan_nym,
             chain_id: e.chain_id,
+            settle_dom: e.settle_dom,
             pay_root,
             key_id: e.key_id,
             owner_pubkey: owner
@@ -1684,6 +1716,7 @@ impl ChannelVault {
                 .map_err(|_| ChannelVaultError::Crypto)?,
             broker_pubkey: pk_chan,
             policy_version: e.epoch,
+            expiry_epoch: e.expiry_epoch,
             max_ticks: e.max_ticks,
             unit_price: e.unit_price,
             deposit_cap: e.deposit_cap,
@@ -1715,7 +1748,7 @@ impl ChannelVault {
                 true
             }
         };
-        self.precheck_policy_locked(&admin, &signed)?;
+        self.precheck_policy_locked(&admin, &signed, now_unix_s)?;
         audit
             .append(&AuditEvent::Admin {
                 action: "channel_anon_pool_enroll",
@@ -1737,7 +1770,7 @@ impl ChannelVault {
             // Persist and fsync the hash-chained nullifier + authenticated anchor FIRST.
             self.append_spent_nullifier_locked(&admin, e.pool_id, verified.nullifier, e.channel_id)?;
         }
-        self.set_policy_locked(&admin, signed, audit, uid)?;
+        self.set_policy_locked(&admin, signed, now_unix_s, audit, uid)?;
         Ok(verified)
     }
 
@@ -1768,17 +1801,19 @@ impl ChannelVault {
         key_id: &[u8; 32],
         tab_id: &[u8; 32],
         chain_id: &[u8; 32],
+        settle_dom: &[u8; 32],
     ) -> Result<SecretBytes, ChannelVaultError> {
         let root: &[u8; 32] = self
             .key_root
             .expose()
             .try_into()
             .map_err(|_| ChannelVaultError::Crypto)?;
-        let mut msg = Vec::with_capacity(TAB_PAY_SEED_CONTEXT.len() + 96);
+        let mut msg = Vec::with_capacity(TAB_PAY_SEED_CONTEXT.len() + 128);
         msg.extend_from_slice(TAB_PAY_SEED_CONTEXT);
         msg.extend_from_slice(key_id);
         msg.extend_from_slice(tab_id);
         msg.extend_from_slice(chain_id);
+        msg.extend_from_slice(settle_dom);
         let mut out = *blake3::keyed_hash(root, &msg).as_bytes();
         let seed = SecretBytes::new(out.to_vec());
         out.zeroize();
@@ -1790,15 +1825,19 @@ impl ChannelVault {
         key_id: &[u8; 32],
         tab_id: &[u8; 32],
         chain_id: &[u8; 32],
+        settle_dom: &[u8; 32],
         max_ticks: u32,
     ) -> Result<(SecretBytes, [u8; 32]), ChannelVaultError> {
         if *tab_id == [0u8; 32] || *chain_id == [0u8; 32] {
             return Err(ChannelError::InvalidPolicy("zero tab_id or chain_id").into());
         }
+        if *settle_dom == [0u8; 32] {
+            return Err(ChannelError::InvalidPolicy("zero settle_dom").into());
+        }
         if max_ticks == 0 || max_ticks > MAX_ALLOWANCE_TICKS {
             return Err(ChannelError::InvalidPolicy("max_ticks out of range").into());
         }
-        let pay_seed = self.derive_pay_seed(key_id, tab_id, chain_id)?;
+        let pay_seed = self.derive_pay_seed(key_id, tab_id, chain_id, settle_dom)?;
         let mut seed_arr = [0u8; 32];
         seed_arr.copy_from_slice(pay_seed.expose());
         let pay_root = dregg_tab::payword_iterate(tab_id, chain_id, seed_arr, max_ticks);
@@ -1807,15 +1846,18 @@ impl ChannelVault {
     }
 
     /// Derive the deterministic `DRGTAB01` PayWord `pay_root = H^{max_ticks}(pay_seed)` for
-    /// `(key_id, tab_id, chain_id, max_ticks)` without exporting `pay_seed`.
+    /// `(key_id, tab_id, chain_id, settle_dom, max_ticks)` without exporting `pay_seed`. The seed
+    /// is separated by `settle_dom`, so the same tab terms on two deployments get unrelated
+    /// chains.
     pub(crate) fn tab_pay_root(
         &self,
         key_id: &[u8; 32],
         tab_id: &[u8; 32],
         chain_id: &[u8; 32],
+        settle_dom: &[u8; 32],
         max_ticks: u32,
     ) -> Result<[u8; 32], ChannelVaultError> {
-        self.derive_pay_root_and_seed(key_id, tab_id, chain_id, max_ticks)
+        self.derive_pay_root_and_seed(key_id, tab_id, chain_id, settle_dom, max_ticks)
             .map(|(_, pay_root)| pay_root)
     }
 
@@ -1839,24 +1881,39 @@ impl ChannelVault {
 
     /// Install a channel, or replace its policy with a higher version. The
     /// ledger of an existing channel is kept.
+    ///
+    /// This is the operator surface, where the only thing that speaks for the owner is the
+    /// policy's Ed25519 signature under a key the policy itself names. It is accepted only when
+    /// that key is one of the configured channel owners. The owner keys of tabs enrolled under a
+    /// custody root are derived inside the broker and are not configured owners, so those tabs
+    /// are installed and replaced only through their enrollment, with both custody legs.
     pub(crate) fn set_policy(
         &self,
         signed: SignedChannelPolicy,
+        now_unix_s: u64,
         audit: &AuditLog,
         uid: Option<u32>,
     ) -> Result<(), ChannelVaultError> {
+        if !self
+            .owner_pins
+            .iter()
+            .any(|pin| ct_eq_slice(pin, &signed.policy.owner_pubkey))
+        {
+            return Err(ChannelVaultError::OwnerNotPinned);
+        }
         let admin = self.admin.lock().unwrap_or_else(|p| p.into_inner());
-        self.set_policy_locked(&admin, signed, audit, uid)
+        self.set_policy_locked(&admin, signed, now_unix_s, audit, uid)
     }
 
     fn set_policy_locked(
         &self,
         _admin: &MutexGuard<'_, ()>,
         signed: SignedChannelPolicy,
+        now_unix_s: u64,
         audit: &AuditLog,
         uid: Option<u32>,
     ) -> Result<(), ChannelVaultError> {
-        signed.verify()?;
+        signed.verify_for_install(now_unix_s)?;
         let policy = signed.policy;
         let (_, pubkey) = self.derive_key(&policy.key_id)?;
         if policy.broker_pubkey != pubkey {
@@ -1866,6 +1923,7 @@ impl ChannelVault {
             &policy.key_id,
             &policy.channel_id,
             &policy.chain_id,
+            &policy.settle_dom,
             policy.max_ticks,
         )?;
         if policy.pay_root != derived_pay_root {
@@ -2312,7 +2370,7 @@ mod tests {
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         let master = MasterKey::from_bytes([0x42; 32]);
         let uid = crate::harden::effective_uid();
-        let vault = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None).unwrap();
+        let vault = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new()).unwrap();
 
         // Append 1,200 hash-chained 120-byte records (`8 + 1200 * 120 = 144,008 B > 64 KiB`) across 2 pools!
         let pool_a = [0xAA; 32];
@@ -2341,7 +2399,7 @@ mod tests {
 
         // 1. Reopen loads all 1,200 chained records and verifies external floor.
         let reopened =
-            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200)).unwrap();
+            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200), Vec::new()).unwrap();
         assert_eq!(reopened.nullifier_state().spent.len(), 1_200);
         let mut sample = [0u8; 32];
         sample[..4].copy_from_slice(&1_199u32.to_le_bytes());
@@ -2356,14 +2414,14 @@ mod tests {
         torn.extend_from_slice(&[0xEE; 37]);
         std::fs::write(&nf_path, &torn).unwrap();
         let recovered =
-            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200)).unwrap();
+            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200), Vec::new()).unwrap();
         assert_eq!(recovered.nullifier_log_floor(), floor_1200);
         assert_eq!(std::fs::metadata(&nf_path).unwrap().len(), good_bytes.len() as u64);
         drop(recovered);
 
         // 3. Whole-record tail truncation (removing 1 complete 120 B record) MUST fail closed (A-P1-1 / B-P1-3)!
         std::fs::write(&nf_path, &good_bytes[..good_bytes.len() - POOL_NULLIFIER_RECORD_LEN]).unwrap();
-        let err_trunc = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None)
+        let err_trunc = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new())
             .err()
             .expect("whole-record truncation below anchor must fail closed");
         assert!(err_trunc.to_string().contains("truncated or rolled back"), "{err_trunc}");
@@ -2371,7 +2429,7 @@ mod tests {
 
         // 4. Deleting `anon_pool_nullifiers.bin` while anchor exists MUST fail closed!
         std::fs::remove_file(&nf_path).unwrap();
-        let err_del = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None)
+        let err_del = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new())
             .err()
             .expect("deleting nullifier log below anchor must fail closed");
         assert!(err_del.to_string().contains("nullifier log missing"), "{err_del}");
@@ -2380,7 +2438,7 @@ mod tests {
         let good_anchor = std::fs::read(&anchor_path).unwrap();
         std::fs::remove_file(&anchor_path).unwrap();
         let err_del_both =
-            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200))
+            ChannelVault::open(&state, &master, uid, &BTreeMap::new(), Some(floor_1200), Vec::new())
                 .err()
                 .expect("deleting log + anchor below external floor must fail closed");
         assert!(err_del_both.to_string().contains("external floor"), "{err_del_both}");
@@ -2391,7 +2449,7 @@ mod tests {
         let last = corrupted.len() - 1;
         corrupted[last] ^= 1;
         write_atomic(&nf_path, &corrupted).unwrap();
-        let err = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None)
+        let err = ChannelVault::open(&state, &master, uid, &BTreeMap::new(), None, Vec::new())
             .err()
             .expect("corrupted nullifier MAC must fail closed");
         assert!(err.to_string().contains("corrupted MAC tag"), "{err}");

@@ -8,7 +8,9 @@ use clap::{Args, Parser, Subcommand};
 use keygate_broker::client::{Client, ExpectedBroker};
 use keygate_broker::engine::CONFIG_FILE;
 use keygate_broker::harden;
-use keygate_broker::solana_policy::{ChannelPolicy, SignedChannelPolicy, TabTickRelease};
+use keygate_broker::solana_policy::{
+    settle_dom, ChannelPolicy, SignedChannelPolicy, TabTickRelease,
+};
 use keygate_broker::{Broker, BrokerOptions, Listeners};
 use keygate_core::config::{self, Config, Deployment};
 use keygate_core::macaroon::{Caveat, GuardrailPolicy, MacaroonV1};
@@ -144,7 +146,16 @@ enum ChannelCommand {
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         key_id: [u8; 32],
     },
-    /// Operator: derive the deterministic `DRGTAB01` PayWord `pay_root` for `(key_id, tab_id, chain_id, max_ticks)`.
+    /// Offline: print the settlement domain of one deployment of the tab program, from its
+    /// program id and the cluster's genesis hash (both as 64 hex digits).
+    SettleDom {
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        program_id: [u8; 32],
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        genesis_hash: [u8; 32],
+    },
+    /// Operator: derive the deterministic `DRGTAB01` PayWord `pay_root` for
+    /// `(key_id, tab_id, chain_id, settle_dom, max_ticks)`.
     PayRoot {
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         key_id: [u8; 32],
@@ -152,6 +163,9 @@ enum ChannelCommand {
         tab_id: [u8; 32],
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         chain_id: [u8; 32],
+        /// From `channel settle-dom`.
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        settle_dom: [u8; 32],
         #[arg(long)]
         max_ticks: u32,
     },
@@ -202,6 +216,9 @@ enum ChannelCommand {
         allowance_id: [u8; 32],
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         chain_id: [u8; 32],
+        /// From `channel settle-dom`.
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        settle_dom: [u8; 32],
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         key_id: [u8; 32],
         #[arg(long)]
@@ -275,6 +292,9 @@ struct PolicyArgs {
     allowance_id: [u8; 32],
     #[arg(long, value_name = "HEX64", value_parser = hex32)]
     chain_id: [u8; 32],
+    /// The deployment (program and cluster) this policy spends on, from `channel settle-dom`.
+    #[arg(long, value_name = "HEX64", value_parser = hex32)]
+    settle_dom: [u8; 32],
     /// The broker's derived `DRGTAB01` `pay_root` from `channel pay-root`.
     #[arg(long, value_name = "HEX64", value_parser = hex32)]
     pay_root: [u8; 32],
@@ -285,6 +305,10 @@ struct PolicyArgs {
     broker_pubkey: [u8; 32],
     #[arg(long)]
     policy_version: u64,
+    /// Last custody epoch (days since the Unix epoch, on the broker's clock) in which the policy
+    /// opens a tab or releases a tick. `18446744073709551615` signs a policy with no expiry.
+    #[arg(long)]
+    expiry_epoch: u64,
     #[arg(long)]
     max_ticks: u32,
     #[arg(long)]
@@ -317,11 +341,13 @@ impl PolicyArgs {
             channel_id: self.channel_id,
             allowance_id: self.allowance_id,
             chain_id: self.chain_id,
+            settle_dom: self.settle_dom,
             pay_root: self.pay_root,
             key_id: self.key_id,
             owner_pubkey: owner.public_key().as_ref().try_into()?,
             broker_pubkey: self.broker_pubkey,
             policy_version: self.policy_version,
+            expiry_epoch: self.expiry_epoch,
             max_ticks: self.max_ticks,
             unit_price: self.unit_price,
             deposit_cap: self.deposit_cap,
@@ -341,15 +367,24 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
             return Ok(());
         }
         ChannelCommand::Key { key_id } => Request::ChannelKey { key_id },
+        ChannelCommand::SettleDom {
+            program_id,
+            genesis_hash,
+        } => {
+            println!("{}", hex::encode(settle_dom(&program_id, &genesis_hash)));
+            return Ok(());
+        }
         ChannelCommand::PayRoot {
             key_id,
             tab_id,
             chain_id,
+            settle_dom,
             max_ticks,
         } => Request::TabPayRoot {
             key_id,
             tab_id,
             chain_id,
+            settle_dom,
             max_ticks,
         },
         ChannelCommand::SetPolicy { policy_file } => Request::ChannelSetPolicy {
@@ -381,6 +416,7 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
             channel_id,
             allowance_id,
             chain_id,
+            settle_dom,
             key_id,
             agent_uid,
             epoch,
@@ -426,6 +462,7 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
                 channel_id,
                 allowance_id,
                 chain_id,
+                settle_dom,
                 key_id,
                 agent_uid,
                 epoch,

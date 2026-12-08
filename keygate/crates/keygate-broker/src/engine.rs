@@ -480,6 +480,10 @@ impl Broker {
             broker_uid,
             &options.channel_belt_floors,
             options.nullifier_log_floor,
+            config
+                .broker
+                .channel_owners()
+                .map_err(|e| BootError::Config(e.to_string()))?,
         )?;
         let operator_uids = if config.broker.operator_uids.is_empty() {
             vec![std::fs::metadata(state_dir)?.uid()]
@@ -668,29 +672,33 @@ impl Broker {
     }
 
     /// Derive the deterministic `DRGTAB01` PayWord `pay_root = H^{max_ticks}(pay_seed)` for
-    /// `(key_id, tab_id, chain_id, max_ticks)` without ever exporting `pay_seed`.
+    /// `(key_id, tab_id, chain_id, settle_dom, max_ticks)` without ever exporting `pay_seed`.
     pub fn tab_pay_root(
         &self,
         key_id: &[u8; 32],
         tab_id: &[u8; 32],
         chain_id: &[u8; 32],
+        settle_dom: &[u8; 32],
         max_ticks: u32,
     ) -> Result<[u8; 32], crate::channel_vault::ChannelVaultError> {
         self.inner
             .channels
-            .tab_pay_root(key_id, tab_id, chain_id, max_ticks)
+            .tab_pay_root(key_id, tab_id, chain_id, settle_dom, max_ticks)
     }
 
     /// Install an owner-signed channel policy, or replace one with a higher
-    /// version (audited first; fails closed). Operator surface.
+    /// version (audited first; fails closed). Operator surface: the policy's owner key must be
+    /// one of the configured `channel_owner_pubkeys`, and the policy must not be expired on the
+    /// broker's clock.
     pub fn set_channel_policy(
         &self,
         signed: keygate_solana_policy::SignedChannelPolicy,
         by: Caller,
     ) -> Result<(), crate::channel_vault::ChannelVaultError> {
+        let now = channel_clock()?;
         self.inner
             .channels
-            .set_policy(signed, &self.inner.audit, by.uid)
+            .set_policy(signed, now, &self.inner.audit, by.uid)
     }
 
     /// Pin an owner passkey and the ceilings its channels stay inside. Operator surface.
@@ -710,9 +718,10 @@ impl Broker {
         enrollment: crate::channel_vault::PasskeyEnrollment,
         by: Caller,
     ) -> Result<(), crate::channel_vault::ChannelVaultError> {
+        let now = channel_clock()?;
         self.inner
             .channels
-            .enroll_passkey_channel(enrollment, &self.inner.audit, by.uid)
+            .enroll_passkey_channel(enrollment, now, &self.inner.audit, by.uid)
     }
 
     /// Durably pin an anonymous Merkle-pool policy (`pool_id`, `expected_depth`, `rp_id_hash`,
@@ -753,9 +762,10 @@ impl Broker {
         by: Caller,
     ) -> Result<keygate_solana_policy::VerifiedPoolDelegation, crate::channel_vault::ChannelVaultError>
     {
+        let now = channel_clock()?;
         self.inner
             .channels
-            .enroll_anon_pool_channel(enrollment, &self.inner.audit, by.uid)
+            .enroll_anon_pool_channel(enrollment, now, &self.inner.audit, by.uid)
     }
 
     pub fn channel_status(
@@ -797,9 +807,8 @@ impl Broker {
         external_tick_floor: Option<u64>,
     ) -> Result<crate::channel_vault::LatchedTabReleaseAttempt, crate::channel_vault::ChannelVaultError>
     {
-        use crate::channel_vault::ChannelVaultError;
         let (release, uid) = self.admit_channel_caller(caller, raw_dcbor)?;
-        let now = unix_time().map_err(|e| ChannelVaultError::Clock(e.to_string()))?;
+        let now = channel_clock()?;
         self.inner.channels.begin_release_latched(
             release,
             now,
@@ -873,9 +882,8 @@ impl Broker {
         raw_dcbor: &[u8],
     ) -> Result<crate::channel_vault::ReleasedTabTick, crate::channel_vault::ChannelVaultError>
     {
-        use crate::channel_vault::ChannelVaultError;
         let (release, uid) = self.admit_channel_caller(caller, raw_dcbor)?;
-        let now = unix_time().map_err(|e| ChannelVaultError::Clock(e.to_string()))?;
+        let now = channel_clock()?;
         self.inner
             .channels
             .release_tick(release, now, &self.inner.audit, uid)
@@ -2353,6 +2361,11 @@ impl Cut {
             Cut::Shutdown => "the broker shut down mid-flight",
         }
     }
+}
+
+/// The broker's clock for tab custody: expiry and the velocity window are judged against it.
+fn channel_clock() -> Result<u64, crate::channel_vault::ChannelVaultError> {
+    unix_time().map_err(|e| crate::channel_vault::ChannelVaultError::Clock(e.to_string()))
 }
 
 fn deployment_name(deployment: Deployment) -> &'static str {
