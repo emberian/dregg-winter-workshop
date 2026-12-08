@@ -3496,7 +3496,9 @@ mod tests {
         assert_eq!(opened, (Order { buy: true, tick: 10, quantity: 2 }, 1));
         assert_eq!(open_admitted_order([7, 9], 1, &m[0], cand.public.notes[0], &keys[0].opening()), Err(Error::Admission));
         assert_eq!(open_admitted_order([7, 9], 0, &m[0], cand.public.notes[0], &keys[1].opening()), Err(Error::Admission));
-        assert_eq!(open_admitted_order([7, 9], 0, &m[0], cand.public.notes[0] ^ 2, &keys[0].opening()).unwrap().1, 3);
+        // The opening does not authenticate the note: that is the batch proof's job.
+        assert_eq!(open_admitted_order([7, 9], 0, &m[0], cand.public.notes[0] ^ 3, &keys[0].opening()).unwrap().1, 2);
+        assert_eq!(open_admitted_order([7, 9], 0, &m[0], cand.public.notes[0] ^ 2, &keys[0].opening()), Err(Error::Certificate));
         assert_eq!(open_admitted_order([7, 9], 0, &m[0], cand.public.notes[0] ^ (1 << 20), &keys[0].opening()), Err(Error::Certificate));
         let mut proof = prove(&m, &cand, &mut rng).unwrap();
         verify([7, 9], &m, &cand.public, &proof).unwrap();
