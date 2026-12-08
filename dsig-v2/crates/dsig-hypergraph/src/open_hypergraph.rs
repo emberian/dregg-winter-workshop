@@ -1019,6 +1019,252 @@ pub fn schwartz_zippel_equivalent(
     Ok(Some(true))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Veil lowering: a lookup-free statement over hidden cells
+// ---------------------------------------------------------------------------------------------
+
+/// A value a [`VeilSpec`] speaks about: input `i` or output `k` of the source hypergraph, or
+/// external cell `x` (a cell of a table the caller commits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VeilRef {
+    Input(usize),
+    Output(usize),
+    Ext(usize),
+}
+
+/// What [`OpenHypergraph::lower_for_veil`] adds around a hypergraph.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VeilSpec {
+    /// External cells: the first inputs of the lowered hypergraph.
+    pub ext: usize,
+    /// Linear constraints `sum_j coeff_j value_j = 0`.
+    pub linear: Vec<Vec<(VeilRef, Fp)>>,
+    /// `(input, bits)`: input `input` of the source is an integer below `2^bits` (`bits < 61`).
+    pub ranges: Vec<(usize, u32)>,
+    /// Outputs of the source that stay outputs, in this order.
+    pub public_outputs: Vec<usize>,
+    /// Values that become outputs as they are, after the public outputs.
+    pub exposed: Vec<VeilRef>,
+}
+
+/// How one `Lookup` edge was lowered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VeilLookup {
+    /// Address and value wires of the source hypergraph.
+    src: WireId,
+    tgt: WireId,
+    len: usize,
+    /// `Some(b)`: two one-hot digit vectors of `b` cells (`len = b^2`); `None`: one of `len`.
+    digit: Option<usize>,
+}
+
+/// A hypergraph without `Lookup` edges that states the same relation as its source, with every
+/// lookup, range and binding as a polynomial constraint on input cells
+/// ([`OpenHypergraph::lower_for_veil`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VeilLowered {
+    pub hg: OpenHypergraph,
+    /// The values the outputs after the public and exposed ones must take (`0` or `1`).
+    pub expected_tail: Vec<Fp>,
+    ext: usize,
+    lookups: Vec<VeilLookup>,
+    ranges: Vec<(usize, u32)>,
+}
+
+impl VeilLowered {
+    /// Inputs of the lowered hypergraph that are not external cells: the source's inputs, its
+    /// lookup values, the selector cells and the range bits.
+    pub fn witness_len(&self) -> usize {
+        self.hg.inputs.len() - self.ext
+    }
+
+    /// The lowered inputs for external cells `ext` and the wire values `wires` of `src` (the
+    /// hypergraph this was lowered from). Refused when a lookup address is outside its table or
+    /// a ranged input outside its range: such a trace has no witness.
+    pub fn inputs(&self, src: &OpenHypergraph, ext: &[Fp], wires: &[Fp]) -> Result<Vec<Fp>, HgError> {
+        if ext.len() != self.ext || wires.len() != src.wires.len() {
+            return Err(HgError::InputLen);
+        }
+        let mut out = ext.to_vec();
+        out.extend(src.inputs.iter().map(|w| wires[*w as usize]));
+        out.extend(self.lookups.iter().map(|l| wires[l.tgt as usize]));
+        let one_hot = |out: &mut Vec<Fp>, n: usize, at: usize| out.extend((0..n).map(|i| Fp::from(i == at)));
+        for (m, l) in self.lookups.iter().enumerate() {
+            let a = wires[l.src as usize].value();
+            if a >= l.len as u64 {
+                return Err(HgError::Index { edge: m });
+            }
+            match l.digit {
+                Some(b) => {
+                    one_hot(&mut out, b, a as usize % b);
+                    one_hot(&mut out, b, a as usize / b);
+                }
+                None => one_hot(&mut out, l.len, a as usize),
+            }
+        }
+        for &(i, bits) in &self.ranges {
+            let v = wires[src.inputs[i] as usize].value();
+            if bits < 64 && v >> bits != 0 {
+                return Err(HgError::InputLen);
+            }
+            out.extend((0..bits).map(|k| Fp::new((v >> k) & 1)));
+        }
+        debug_assert_eq!(out.len(), self.hg.inputs.len());
+        Ok(out)
+    }
+}
+
+impl OpenHypergraph {
+    /// The veil lowering of `self` under `spec`: a hypergraph with no `Lookup` edge whose inputs
+    /// are `spec.ext` external cells, then the inputs of `self`, then one value cell per lookup,
+    /// then selector cells and range bits; and whose outputs are `spec.public_outputs`, then
+    /// `spec.exposed`, then one constraint output per check, with the value
+    /// [`VeilLowered::expected_tail`] gives it.
+    ///
+    /// Each `Lookup` edge `v = T[a]` (table of `L` entries) is replaced by a one-hot selector
+    /// `s` and the constraints `s_i^2 = s_i`, `sum_i s_i = 1`, `sum_i i s_i = a`,
+    /// `sum_i T_i s_i = v`. When `L = B^2 >= 16` the selector is the outer product of two
+    /// one-hot digit vectors of `B` cells (low digit first), so `2B` cells are committed
+    /// instead of `L`. A boolean vector that sums to one over `F_p` (`L < p`) has exactly one
+    /// `1`, at some `i < L`, hence `a = i` and `v = T_i`: the constraints hold iff the lookup
+    /// does. A range `(input, bits)` adds `bits` boolean cells `b_k` with
+    /// `sum_k 2^k b_k = input`. `GateIndex` becomes `Mul` (the same monomial) and every wire has
+    /// sort `Field`.
+    ///
+    /// The lowered outputs take their expected values iff there are values of the lookup, selector
+    /// and bit cells for which every source edge holds, every linear constraint holds and every
+    /// ranged input is in range.
+    pub fn lower_for_veil(&self, spec: &VeilSpec) -> Result<VeilLowered, HgError> {
+        self.validate()?;
+        let (n_in, n_out) = (self.inputs.len(), self.outputs.len());
+        let in_range = |r: &VeilRef| match *r {
+            VeilRef::Input(i) => i < n_in,
+            VeilRef::Output(k) => k < n_out,
+            VeilRef::Ext(x) => x < spec.ext,
+        };
+        if spec.linear.iter().flatten().any(|(r, _)| !in_range(r))
+            || spec.linear.iter().any(Vec::is_empty)
+            || !spec.exposed.iter().all(in_range)
+            || spec.public_outputs.iter().any(|k| *k >= n_out)
+            || spec.ranges.iter().any(|(i, bits)| *i >= n_in || *bits > 60)
+        {
+            return Err(HgError::Boundary);
+        }
+        let mut b = Builder::new();
+        let ext: Vec<WireId> = (0..spec.ext).map(|_| b.input(Sort::Field)).collect();
+        let base = b.g.wires.len() as WireId;
+        for _ in &self.wires {
+            b.wire(Sort::Field);
+        }
+        b.g.inputs.extend(self.inputs.iter().map(|w| base + w));
+        let at = |r: VeilRef| match r {
+            VeilRef::Input(i) => base + self.inputs[i],
+            VeilRef::Output(k) => base + self.outputs[k],
+            VeilRef::Ext(x) => ext[x],
+        };
+        let mut lookups = Vec::new();
+        for (e, op) in self.ops.iter().enumerate() {
+            let ins: Vec<WireId> = self.sources(e).iter().map(|w| base + w).collect();
+            let outs: Vec<WireId> = self.targets(e).iter().map(|w| base + w).collect();
+            match *op {
+                Op::Lookup { len, .. } => {
+                    let len = len as usize;
+                    if len == 0 || len as u64 >= dsig_field::fp::P {
+                        return Err(HgError::Unsupported { edge: e });
+                    }
+                    let log = len.trailing_zeros() as usize;
+                    let digit = (len.is_power_of_two() && log >= 4 && log.is_multiple_of(2)).then(|| 1usize << (log / 2));
+                    lookups.push((VeilLookup { src: self.sources(e)[0], tgt: self.targets(e)[0], len, digit }, e));
+                }
+                Op::GateIndex => b.edge_into(Op::Mul, &[], &ins, &outs),
+                op => b.edge_into(op, self.payload(e), &ins, &outs),
+            }
+        }
+        // The value of every lookup is an input now: nothing produces it.
+        b.g.inputs.extend(lookups.iter().map(|(l, _)| base + l.tgt));
+
+        let mut tail: Vec<WireId> = Vec::new();
+        let mut expected: Vec<Fp> = Vec::new();
+        let minus_one = -Fp::ONE;
+        for row in &spec.linear {
+            let ins: Vec<WireId> = row.iter().map(|(r, _)| at(*r)).collect();
+            let coeffs: Vec<Fp> = row.iter().map(|(_, c)| *c).collect();
+            tail.extend(b.edge(Op::MatVec { rows: 1, cols: ins.len() as u32, at: 0 }, &coeffs, &ins));
+            expected.push(Fp::ZERO);
+        }
+        // `x^2 - x = 0`.
+        fn boolean(b: &mut Builder, x: WireId, tail: &mut Vec<WireId>, expected: &mut Vec<Fp>) {
+            let q = b.edge(Op::Mul, &[], &[x, x])[0];
+            tail.extend(b.edge(Op::MatVec { rows: 1, cols: 2, at: 0 }, &[Fp::ONE, -Fp::ONE], &[q, x]));
+            expected.push(Fp::ZERO);
+        }
+        for (l, e) in &lookups {
+            let table = self.payload(*e);
+            let (a, v) = (base + l.src, base + l.tgt);
+            let cells: Vec<WireId>;
+            let selector: Vec<WireId>;
+            match l.digit {
+                Some(d) => {
+                    let lo: Vec<WireId> = (0..d).map(|_| b.input(Sort::Field)).collect();
+                    let hi: Vec<WireId> = (0..d).map(|_| b.input(Sort::Field)).collect();
+                    // `outer[i d + j] = hi_i lo_j`: the selector of address `i d + j`.
+                    selector = b.edge(Op::Outer { rows: d as u32, cols: d as u32 }, &[], &[&hi[..], &lo].concat());
+                    cells = [&lo[..], &hi].concat();
+                    let mut sums = vec![Fp::ZERO; 4 * d];
+                    sums[..d].fill(Fp::ONE);
+                    sums[3 * d..].fill(Fp::ONE);
+                    tail.extend(b.edge(Op::MatVec { rows: 2, cols: 2 * d as u32, at: 0 }, &sums, &cells));
+                    expected.extend([Fp::ONE, Fp::ONE]);
+                }
+                None => {
+                    selector = (0..l.len).map(|_| b.input(Sort::Field)).collect();
+                    cells = selector.clone();
+                    tail.extend(b.edge(Op::MatVec { rows: 1, cols: l.len as u32, at: 0 }, &vec![Fp::ONE; l.len], &cells));
+                    expected.push(Fp::ONE);
+                }
+            }
+            // `sum_i i s_i - a = 0` and `sum_i T_i s_i - v = 0`.
+            let cols = l.len + 2;
+            let mut m = vec![Fp::ZERO; 2 * cols];
+            for i in 0..l.len {
+                m[i] = Fp::new(i as u64);
+                m[cols + i] = table[i];
+            }
+            m[l.len] = minus_one;
+            m[cols + l.len + 1] = minus_one;
+            let ins = [&selector[..], &[a, v]].concat();
+            tail.extend(b.edge(Op::MatVec { rows: 2, cols: cols as u32, at: 0 }, &m, &ins));
+            expected.extend([Fp::ZERO, Fp::ZERO]);
+            for x in cells {
+                boolean(&mut b, x, &mut tail, &mut expected);
+            }
+        }
+        for &(i, bits) in &spec.ranges {
+            let cells: Vec<WireId> = (0..bits).map(|_| b.input(Sort::Field)).collect();
+            let mut m: Vec<Fp> = (0..bits).map(|k| Fp::new(1u64 << k)).collect();
+            m.push(minus_one);
+            let ins = [&cells[..], &[at(VeilRef::Input(i))]].concat();
+            tail.extend(b.edge(Op::MatVec { rows: 1, cols: bits + 1, at: 0 }, &m, &ins));
+            expected.push(Fp::ZERO);
+            for x in cells {
+                boolean(&mut b, x, &mut tail, &mut expected);
+            }
+        }
+        b.g.outputs.extend(spec.public_outputs.iter().map(|k| base + self.outputs[*k]));
+        b.g.outputs.extend(spec.exposed.iter().map(|r| at(*r)));
+        b.g.outputs.extend(tail);
+        let hg = b.finish();
+        hg.validate()?;
+        Ok(VeilLowered {
+            hg,
+            expected_tail: expected,
+            ext: spec.ext,
+            lookups: lookups.into_iter().map(|(l, _)| l).collect(),
+            ranges: spec.ranges.clone(),
+        })
+    }
+}
+
 /// Incremental construction, for this module's own operations (`singleton`, `restrict`,
 /// `specialize_and_cse`) only: outside it a hypergraph is made by the loader.
 pub(in crate::open_hypergraph) struct Builder {
