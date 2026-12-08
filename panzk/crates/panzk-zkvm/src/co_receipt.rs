@@ -32,6 +32,14 @@
 //!    * The batch rides in a `Large` envelope padded to eight slots, so `k` is not visible, and is
 //!      accepted all or nothing by [`crate::bushel_host::BushelHost::accept_batch_co_receipt`] and
 //!      [`crate::layerless_spine::LayerlessSpineHost`].
+//!    * A batch may carry a [`crate::dark_batch::DarkFbaSettlement`]: its clearing vector is then
+//!      the verified outcome of a sealed uniform-price auction, and its edges move exactly the
+//!      opened fills at that price ([`assemble_dark_fba_batch_co_receipts_with`]).
+//!    * A batch may pay its matcher ([`MatcherFeeClaim`],
+//!      [`assemble_batch_co_receipts_with_matcher_fee`]): one edge is a maker's own co-receipt
+//!      whose payee is the matcher, so the fee is exactly what that maker's signed delta, port
+//!      commitment and membrane release under the batch's clearing vector, and the matcher takes
+//!      part in no other half-turn.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -52,6 +60,7 @@ use crate::bushel_host::{
     AssetDelta, AuthGrant, BushelId, CapTurn, Digest50, InstanceId, PrincipalId, digest50,
     words_bytes,
 };
+use crate::dark_batch::{DarkBatchError, DarkFbaSettlement, DarkSettled, edge_flows, verify_dark_fba_settlement};
 use crate::layerless_spine::{
     ConservationK4Leg, ConservationK4Proof, EnvelopeBucket, PermutedConservationK4Proof,
     PermutedRawLeg, SpineError, TurnEnvelope, TurnProof, prove_conservation_k4_proof,
@@ -95,6 +104,16 @@ pub enum CoReceiptError {
     ConservationMismatch(String),
     CapHandoffMismatch(&'static str),
     Spine(SpineError),
+    /// The batch's dark auction settlement was refused.
+    DarkFba(DarkBatchError),
+    /// The batch's matcher fee claim is not the fee its makers authorized.
+    MatcherFee(&'static str),
+}
+
+impl From<DarkBatchError> for CoReceiptError {
+    fn from(e: DarkBatchError) -> Self {
+        Self::DarkFba(e)
+    }
 }
 
 impl From<BlindedPortError> for CoReceiptError {
@@ -193,7 +212,7 @@ impl Default for HolePredicate {
 }
 
 impl HolePredicate {
-    fn to_bytes(self) -> Vec<u8> {
+    pub(crate) fn to_bytes(self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32);
         out.extend_from_slice(&self.require_accept_word.to_le_bytes());
         match self.max_secondary_output {
@@ -1291,6 +1310,101 @@ pub struct BatchCoReceipt {
     pub edges: Vec<BatchEdge>,
     pub clearing: Vec<u64>,
     pub conservation: PermutedConservationK4Proof,
+    /// The sealed auction this batch settles, if its clearing vector is an auction's verified
+    /// outcome. `None`: the clearing vector is whatever every maker's membrane accepted.
+    pub dark_fba: Option<Box<DarkFbaSettlement>>,
+    /// The fee this batch pays its matcher, if any ([`verify_matcher_fee_claim`]).
+    pub matcher_fee: Option<MatcherFeeClaim>,
+}
+
+/// The fee a batch pays its matcher: `amount` of `asset` into the matcher's output commitment
+/// `recipient_cm`.
+///
+/// The fee is not a new kind of leg. It is one edge of the batch (the fee edge) whose payer is a
+/// maker and whose payee is the matcher, so it rides in `permuted_conservation_k4.slbc` as that
+/// edge's input and output and `recipient_cm` is that edge's `post_commit_b` among the envelope's
+/// output commitments. What the claim adds is the statement, checked by every verifier, that this
+/// edge is the matcher's whole part in the batch:
+/// `sum(maker debits) - sum(maker credits) == amount` on `asset` and `0` on every other asset,
+/// with the era-pinned spine fee burned on top as for any batch. The payer authorized the fee
+/// edge the way it authorizes any payment, so the matcher cannot take a unit the makers did not
+/// sign for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatcherFeeClaim {
+    pub asset: BushelId,
+    pub amount: u64,
+    pub recipient_cm: Digest50,
+}
+
+impl MatcherFeeClaim {
+    /// The claim a fee edge supports: its traded asset and amount into the payee's output
+    /// commitment.
+    pub fn from_edge(edge: &BatchEdge) -> Result<Self, CoReceiptError> {
+        let (asset, amount) = single_debit(&edge.co_receipt.delta_a)
+            .ok_or(CoReceiptError::MatcherFee("fee edge payer has no single debit"))?;
+        Ok(Self { asset, amount, recipient_cm: edge.fill.post_commit_b })
+    }
+
+    fn to_bytes(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(66);
+        out.extend_from_slice(&self.asset.to_le_bytes());
+        out.extend_from_slice(&self.amount.to_le_bytes());
+        out.extend_from_slice(&self.recipient_cm);
+        out
+    }
+}
+
+/// Check `claim` against the verified edges of a batch and their `trades`
+/// ([`verify_batch_edges_with`]). Returns the index of the fee edge.
+///
+/// 1. `claim.amount` is positive and a valid signed delta.
+/// 2. Exactly one edge pays into `claim.recipient_cm`, and that commitment is no other
+///    half-turn's output.
+/// 3. That edge trades exactly `(claim.asset, claim.amount)`.
+/// 4. Its payee, the matcher, is the principal of no other half-turn.
+/// 5. Every other half-turn's deltas plus the fee edge payer's, together with a credit of
+///    `claim.amount` of `claim.asset`, balance per asset: the makers' net debit is the fee and
+///    nothing else.
+pub fn verify_matcher_fee_claim(
+    edges: &[BatchEdge],
+    trades: &[(BushelId, u64)],
+    claim: &MatcherFeeClaim,
+) -> Result<usize, CoReceiptError> {
+    if claim.amount == 0 || claim.amount > i64::MAX as u64 {
+        return Err(CoReceiptError::MatcherFee("fee amount is zero or not a signed delta"));
+    }
+    if edges.len() != trades.len() {
+        return Err(CoReceiptError::MatcherFee("trades do not match the batch's edges"));
+    }
+    let mut fee_edges = edges.iter().enumerate().filter(|(_, e)| e.fill.post_commit_b == claim.recipient_cm);
+    let Some((idx, fee_edge)) = fee_edges.next() else {
+        return Err(CoReceiptError::MatcherFee("no edge pays into the recipient commitment"));
+    };
+    if fee_edges.next().is_some() || edges.iter().any(|e| e.co_receipt.post_commit_a == claim.recipient_cm) {
+        return Err(CoReceiptError::MatcherFee("recipient commitment is the output of several half-turns"));
+    }
+    if trades[idx] != (claim.asset, claim.amount) {
+        return Err(CoReceiptError::MatcherFee("fee edge does not trade the claimed asset and amount"));
+    }
+    let matcher = fee_edge.fill.owner_b;
+    let elsewhere = edges
+        .iter()
+        .enumerate()
+        .any(|(i, e)| e.co_receipt.owner_a == matcher || (i != idx && e.fill.owner_b == matcher));
+    if elsewhere {
+        return Err(CoReceiptError::MatcherFee("the matcher takes part in another half-turn"));
+    }
+    let mut maker_deltas = vec![AssetDelta { asset: claim.asset, delta: claim.amount }];
+    for (i, e) in edges.iter().enumerate() {
+        maker_deltas.extend_from_slice(&e.co_receipt.delta_a);
+        if i != idx {
+            maker_deltas.extend_from_slice(&e.fill.delta_b);
+        }
+    }
+    if !deltas_balanced(&maker_deltas) {
+        return Err(CoReceiptError::MatcherFee("the makers' net debit is not the claimed fee"));
+    }
+    Ok(idx)
 }
 
 /// The canonical digest of a batch's edges, which pads its envelope.
@@ -1360,10 +1474,49 @@ impl BatchCoReceipt {
             .into_iter()
             .flat_map(u64::to_le_bytes)
             .collect();
-        digest50(
-            b"bushel.batch_co_receipt.v1",
-            &[&batch_edges_digest(&self.edges), &words_bytes(&self.clearing), &self.conservation.anchor_tct_root, &words],
-        )
+        let edges = batch_edges_digest(&self.edges);
+        let clearing = words_bytes(&self.clearing);
+        let core = match &self.dark_fba {
+            None => digest50(
+                b"bushel.batch_co_receipt.v1",
+                &[&edges, &clearing, &self.conservation.anchor_tct_root, &words],
+            ),
+            Some(s) => digest50(
+                b"bushel.batch_co_receipt.dark_fba.v1",
+                &[&edges, &clearing, &self.conservation.anchor_tct_root, &words, &s.digest()],
+            ),
+        };
+        match self.matcher_fee {
+            None => core,
+            Some(claim) => digest50(b"bushel.batch_co_receipt.matcher_fee.v1", &[&core, &claim.to_bytes()]),
+        }
+    }
+
+    /// Check the matcher fee claim this batch carries, if any, against its verified `trades`
+    /// ([`verify_matcher_fee_claim`]).
+    pub fn verify_matcher_fee(&self, trades: &[(BushelId, u64)]) -> Result<(), CoReceiptError> {
+        match &self.matcher_fee {
+            None => Ok(()),
+            Some(claim) => verify_matcher_fee_claim(&self.edges, trades, claim).map(|_| ()),
+        }
+    }
+
+    /// Verify the dark auction settlement this batch carries, if any, against its own edges and
+    /// clearing vector ([`verify_dark_fba_settlement`]).
+    pub fn verify_dark_fba(&self) -> Result<Option<DarkSettled>, CoReceiptError> {
+        verify_batch_dark_fba(&self.edges, &self.clearing, self.dark_fba.as_deref())
+    }
+}
+
+/// [`BatchCoReceipt::verify_dark_fba`] over the parts of a batch.
+pub fn verify_batch_dark_fba(
+    edges: &[BatchEdge],
+    clearing: &[u64],
+    dark_fba: Option<&DarkFbaSettlement>,
+) -> Result<Option<DarkSettled>, CoReceiptError> {
+    match dark_fba {
+        None => Ok(None),
+        Some(s) => Ok(Some(verify_dark_fba_settlement(s, &edge_flows(edges), clearing)?)),
     }
 }
 
@@ -1464,7 +1617,98 @@ pub fn assemble_batch_co_receipts_with<'c, P, R>(
 where
     R: FnMut(BushelId, &Digest50) -> Result<&'c LoadedSlabCircuit, CoReceiptError>,
 {
+    assemble_batch(edges, clearing, None, None, resolve, anchor_tct_root, era_idx, native_asset, fee, seed_conservation)
+}
+
+/// **Public matcher paid by its makers.** [`assemble_batch_co_receipts_with`] for a batch one of
+/// whose edges pays the matcher: `matcher_fee` must be the claim of that fee edge
+/// ([`MatcherFeeClaim::from_edge`], [`verify_matcher_fee_claim`]). The matcher earns exactly the
+/// spread its makers posted; `fee` is still the era-pinned spine fee, burned.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_batch_co_receipts_with_matcher_fee<'c, P, R>(
+    edges: Vec<BatchEdge>,
+    clearing: Vec<u64>,
+    matcher_fee: MatcherFeeClaim,
+    resolve: R,
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    native_asset: u64,
+    fee: u64,
+    seed_conservation: [u8; 32],
+) -> Result<TurnEnvelope<P>, CoReceiptError>
+where
+    R: FnMut(BushelId, &Digest50) -> Result<&'c LoadedSlabCircuit, CoReceiptError>,
+{
+    assemble_batch(
+        edges,
+        clearing,
+        None,
+        Some(matcher_fee),
+        resolve,
+        anchor_tct_root,
+        era_idx,
+        native_asset,
+        fee,
+        seed_conservation,
+    )
+}
+
+/// **Public matcher of a dark batch.** [`assemble_batch_co_receipts_with`] for the edges that
+/// settle fills of the sealed auction `settlement`: the clearing vector is not an input but the
+/// auction's verified outcome ([`crate::dark_batch::dark_clearing_vector`]), and the edges must
+/// move exactly the opened fills at the one clearing price.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_dark_fba_batch_co_receipts_with<'c, P, R>(
+    edges: Vec<BatchEdge>,
+    settlement: DarkFbaSettlement,
+    resolve: R,
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    native_asset: u64,
+    fee: u64,
+    seed_conservation: [u8; 32],
+) -> Result<TurnEnvelope<P>, CoReceiptError>
+where
+    R: FnMut(BushelId, &Digest50) -> Result<&'c LoadedSlabCircuit, CoReceiptError>,
+{
+    let outcome = settlement.public.outcome;
+    let price = settlement.auction.terms.price(outcome.tick).ok_or(DarkBatchError::PriceOverflow)?;
+    let clearing = crate::dark_batch::dark_clearing_vector(&settlement.auction.id(), price, outcome);
+    assemble_batch(
+        edges,
+        clearing,
+        Some(Box::new(settlement)),
+        None,
+        resolve,
+        anchor_tct_root,
+        era_idx,
+        native_asset,
+        fee,
+        seed_conservation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_batch<'c, P, R>(
+    edges: Vec<BatchEdge>,
+    clearing: Vec<u64>,
+    dark_fba: Option<Box<DarkFbaSettlement>>,
+    matcher_fee: Option<MatcherFeeClaim>,
+    resolve: R,
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    native_asset: u64,
+    fee: u64,
+    seed_conservation: [u8; 32],
+) -> Result<TurnEnvelope<P>, CoReceiptError>
+where
+    R: FnMut(BushelId, &Digest50) -> Result<&'c LoadedSlabCircuit, CoReceiptError>,
+{
+    verify_batch_dark_fba(&edges, &clearing, dark_fba.as_deref())?;
     let trades = verify_batch_edges_with(&edges, &clearing, resolve)?;
+    if let Some(claim) = &matcher_fee {
+        verify_matcher_fee_claim(&edges, &trades, claim)?;
+    }
     let legs = build_batch_conservation_legs(&trades, native_asset, fee)?;
     let (nfs, cms) = (batch_nfs(&edges), batch_cms(&edges));
     let first = &edges[0].co_receipt;
@@ -1488,7 +1732,7 @@ where
         era_idx,
         bucket: EnvelopeBucket::Large,
         expiry_era,
-        proof: TurnProof::BatchCoReceipt(Box::new(BatchCoReceipt { edges, clearing, conservation })),
+        proof: TurnProof::BatchCoReceipt(Box::new(BatchCoReceipt { edges, clearing, conservation, dark_fba, matcher_fee })),
     })
 }
 
@@ -1517,7 +1761,8 @@ pub fn pinned_leg_circuit(_bushel_id: BushelId, vk: &Digest50) -> Result<&'stati
 }
 
 /// Verify an assembled batch end to end (`batchCoReceipt_conserves_and_zero_leakage`): expiry,
-/// the envelope's padded slots, every edge under the one clearing vector, the conservation
+/// the envelope's padded slots, the dark auction settlement if the batch carries one, every
+/// edge under the one clearing vector, the matcher fee claim if the batch carries one, the conservation
 /// target `[native, 0, fee]` at the era-pinned fee, legs that are exactly the batch's trades,
 /// and the hiding `permuted_conservation_k4.slbc` proof bound to the envelope.
 #[allow(clippy::too_many_arguments)]
@@ -1543,7 +1788,9 @@ where
     if batch.edges.is_empty() || nfs != batch.nfs() || cms != batch.cms() {
         return Err(CoReceiptError::ConservationMismatch("envelope slots are not the batch's padded commitments".into()));
     }
+    batch.verify_dark_fba()?;
     let trades = verify_batch_edges_with(&batch.edges, &batch.clearing, resolve)?;
+    batch.verify_matcher_fee(&trades)?;
     let cons = &batch.conservation;
     if &cons.anchor_tct_root != pinned_tct_root {
         return Err(CoReceiptError::ConservationMismatch("anchor_tct_root mismatch".into()));
@@ -1772,6 +2019,10 @@ mod tests {
             meta,
             AnchorView { root_era: 1, now_era: 1 },
         );
+        // A host verifies at its own profile, `Standard128` unless built otherwise.
+        assert!(host.accept_co_receipt(assembled).is_err(), "an Everyday80 co-receipt at a Standard128 host");
+        assert!(host.log().is_empty());
+        let mut host = host.with_zk_profile(profile);
         let sub = host
             .accept_co_receipt(assembled)
             .expect("BushelHost accepts verified 2-party CoReceipt");
@@ -2011,7 +2262,8 @@ mod tests {
             AcceptFloor,
             meta.clone(),
             AnchorView { root_era: 1, now_era: 1 },
-        );
+        )
+        .with_zk_profile(BinZkProfile::Everyday80);
         let reg = sign(
             ADMIN,
             (META_BUSHEL_ID, TAB_BUSHEL),
@@ -2285,7 +2537,8 @@ mod tests {
             AcceptFloor,
             root_meta,
             AnchorView { root_era: 1, now_era: 1 },
-        );
+        )
+        .with_zk_profile(profile);
         let mut reg = SignedCall {
             caller: ADMIN,
             root: ADMIN,
@@ -2503,6 +2756,9 @@ mod tests {
         };
         let mut host = BushelHost::new(MacKeyring::new(), AcceptFloor, meta, AnchorView { root_era: 0, now_era: 0 });
         let before = host.log().len();
+        assert!(host.accept_batch_co_receipt(batch).is_err(), "an Everyday80 batch at a Standard128 host");
+        assert_eq!(host.log().len(), before);
+        let mut host = host.with_zk_profile(profile);
         assert!(host.accept_batch_co_receipt(&broken).is_ok(), "three balanced edges are a batch of their own");
         assert_eq!(host.log().len(), before + 3);
         let mut tampered = (**batch).clone();
@@ -2517,5 +2773,72 @@ mod tests {
         let single: TurnEnvelope = assemble_batch_co_receipts(vec![edges[1].clone()], clearing, anchor, 1, native, 0, [0x56; 32])
             .expect("a two-half-turn batch assembles");
         assert_eq!((single.bucket, single.nfs.len(), single.cms.len()), (EnvelopeBucket::Large, 8, 8));
+    }
+
+    #[test]
+    fn matcher_fee_edge_pays_exactly_what_its_maker_posted() {
+        let profile = BinZkProfile::Everyday80;
+        let mode = ZkPcsMode::CosetBaseFold;
+        let native = 0xA55E_0001u64;
+        let anchor = [0xAB; 50];
+        let (ring, clearing) = four_party_ring_edges(7, None, profile, mode, |t| digest50(b"fee.commit", &[&[t]]));
+        // Edge 0: 101 pays 202. Edge 1: 202 pays 303. Party 303 takes part in nothing else, so
+        // edge 1 is a fee edge with 303 as the matcher.
+        let edges = vec![ring[0].clone(), ring[1].clone()];
+        let trades = verify_batch_edges_with(&edges, &clearing, pinned_leg_circuit).expect("the two edges verify");
+        let claim = MatcherFeeClaim::from_edge(&edges[1]).expect("edge 1 has a single debit");
+        assert_eq!((claim.asset, claim.amount), (0xA55E_0002, 100));
+        assert_eq!(claim.recipient_cm, edges[1].fill.post_commit_b);
+        assert_eq!(verify_matcher_fee_claim(&edges, &trades, &claim), Ok(1));
+
+        // One unit more than the maker posted, another asset, a commitment outside the batch, no fee.
+        for bad in [
+            MatcherFeeClaim { amount: 101, ..claim },
+            MatcherFeeClaim { asset: native, ..claim },
+            MatcherFeeClaim { recipient_cm: [0x5A; 50], ..claim },
+            MatcherFeeClaim { amount: 0, ..claim },
+        ] {
+            assert!(matches!(
+                verify_matcher_fee_claim(&edges, &trades, &bad),
+                Err(CoReceiptError::MatcherFee(_))
+            ));
+        }
+        // In the full ring the payee of edge 1 also pays on edge 2: a maker, not a matcher.
+        let ring_trades = verify_batch_edges_with(&ring, &clearing, pinned_leg_circuit).expect("the ring verifies");
+        assert_eq!(
+            verify_matcher_fee_claim(&ring, &ring_trades, &claim),
+            Err(CoReceiptError::MatcherFee("the matcher takes part in another half-turn"))
+        );
+
+        let env: TurnEnvelope = assemble_batch_co_receipts_with_matcher_fee(
+            edges.clone(),
+            clearing.clone(),
+            claim,
+            pinned_leg_circuit,
+            anchor,
+            1,
+            native,
+            10,
+            [0x57; 32],
+        )
+        .expect("a batch paying its matcher assembles");
+        assert!(env.cms.contains(&claim.recipient_cm));
+        let TurnProof::BatchCoReceipt(batch) = &env.proof else {
+            panic!("a batch envelope carries a batch proof");
+        };
+        assert_eq!(batch.matcher_fee, Some(claim));
+        verify_batch_co_receipt_with(batch, pinned_leg_circuit, &anchor, 1, 0, native, 10, &env.nfs, &env.cms)
+            .expect("the assembled batch verifies");
+
+        // The claim is part of what verifiers check and of the batch digest.
+        let mut forged = (**batch).clone();
+        forged.matcher_fee = Some(MatcherFeeClaim { amount: 101, ..claim });
+        assert!(matches!(
+            verify_batch_co_receipt_with(&forged, pinned_leg_circuit, &anchor, 1, 0, native, 10, &env.nfs, &env.cms),
+            Err(CoReceiptError::MatcherFee(_))
+        ));
+        let mut stripped = (**batch).clone();
+        stripped.matcher_fee = None;
+        assert_ne!(stripped.digest(), batch.digest());
     }
 }
