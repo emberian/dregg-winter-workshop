@@ -35,6 +35,9 @@
 //! * [`umem_ports`]: a region kernel bound to `Umem` pages by coeffect-typed ports (`!` ROM cells
 //!   shared freely, RAM cells owned by one reader and one writer, one-shot RAM values graded
 //!   `One`), proved as one `Optic + Shout` step from pre-page images to post-page images.
+//! * [`veiled_region`]: the same region kernels and `Umem` steps over hidden port cells: lookups
+//!   lowered to committed one-hot selectors, proved by the masked reverse-adjoint sumcheck, pages
+//!   held as carried zero-knowledge WHIR commitments, no ported word shown to the verifier.
 //! * [`slotted_egraph`]: Slotted E-Graphs + Cranelift-style Acyclic E-Graphs (`AeGraph`),
 //!   multi-backend cost-model extraction, and RFC 8949 §4.2 `dCBOR` certificates (`EqSatCert`).
 //!
@@ -58,6 +61,7 @@ pub mod shout_lookup;
 pub mod slotted_egraph;
 pub mod ternary_bonsai;
 pub mod umem_ports;
+pub mod veiled_region;
 pub mod zero_copy_parser;
 
 pub use coeffects::{
