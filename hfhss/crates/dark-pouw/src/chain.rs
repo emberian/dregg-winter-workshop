@@ -15,7 +15,7 @@ use crate::lpn_pouw::{
 };
 use crate::pouw::{DigestMode, Dims, Header, Job, TranscriptMode};
 use crate::proof_freivalds::{prove_winning_tile, WinningTileProof};
-use crate::vulkan_miner::{prepare_plane, Ptq1Weight, VulkanMiner};
+use crate::vulkan_miner::{prepare_plane, Ptq1Weight, VulkanMiner, TILE};
 use crate::weight_binding::{
     verify_winning_tile_ptq1, verify_winning_tile_registered, Ptq1WeightOpening, Ptq1WeightTree,
     RegisteredPtq1Weight, RegisteredWeight, WeightOpening,
@@ -24,6 +24,8 @@ use crate::xof::{ds, merkle_verify, Digest, Merkle, Ts};
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use qsag_cred::{ml_dsa_sign_deterministic, ml_dsa_verify, pk_decode, MlDsaLevel, MlDsaSigningKey};
 use std::collections::HashMap;
+
+mod snapshot;
 
 /// Everything a block commits to before mining starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,6 +474,9 @@ pub fn verify_block(
     parent_hash: &Digest, parent_height: Option<u64>, required_target: u64, block: &Block, d: &Dims, primes: &[Prime],
     dm: DigestMode, weight: &RegisteredWeight,
 ) -> bool {
+    if dm != DigestMode::TurboShake256 {
+        return false;
+    }
     let t = &block.template;
     if t.target != required_target {
         return false;
@@ -723,14 +728,10 @@ impl ChainState {
         timestamp > recent[self.time_count / 2]
     }
 
-    pub fn timestamp_valid(&self, timestamp: u64) -> bool {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .is_ok_and(|t| self.timestamp_valid_at(timestamp, t.as_millis() as u64))
-    }
-
-    /// Advance the tip after a block has been verified and settled.
-    pub fn advance(&mut self, hash: Digest, height: u64, timestamp_ms: u64) -> Result<(), &'static str> {
-        if height != self.next_height() || !self.timestamp_valid(timestamp_ms) {
+    /// Advance the tip after a block has been verified and settled, using the verifier's explicit
+    /// clock (`now_ms`). Consensus validation must never import a producer-claimed clock implicitly.
+    pub fn advance_at(&mut self, hash: Digest, height: u64, timestamp_ms: u64, now_ms: u64) -> Result<(), &'static str> {
+        if height != self.next_height() || !self.timestamp_valid_at(timestamp_ms, now_ms) {
             return Err("invalid next height or timestamp");
         }
         self.apply_verified_tip(hash, height, timestamp_ms);
@@ -1322,6 +1323,47 @@ impl DpwtProofPayload {
     }
 }
 
+/// Canonical consensus proof shape for a registered `PTQ1_0` weight: one 16-row token batch,
+/// the registered matrix dimensions, 128×128 tiles, exact 5-plane `Q5` for MLWE payloads, and
+/// TurboSHAKE-256 ticket/leaf hashing. A prover may not substitute a weaker transcript hash,
+/// a different prime tower, or looser dimensions.
+pub fn canonical_dpwt_dims(weight: &RegisteredPtq1Weight) -> Dims {
+    Dims { m: 16, k: weight.k, n: weight.n, r: TILE }
+}
+
+pub fn dpwt_payload_matches_consensus(payload: &DpwtProofPayload, weight: &RegisteredPtq1Weight) -> bool {
+    let canonical = canonical_dpwt_dims(weight);
+    match payload {
+        DpwtProofPayload::LpnM31 { dims, dm, .. } => {
+            *dims == canonical && *dm == DigestMode::TurboShake256
+        }
+        DpwtProofPayload::MlwePtq1 { dims, primes, dm, .. } => {
+            *dims == canonical
+                && *dm == DigestMode::TurboShake256
+                && *primes == crate::bonsai_ternary_pouw::primes5()
+        }
+    }
+}
+
+/// Commit the exact consensus parameters into the ticket transcript, so a signed ticket cannot be
+/// re-attached to the same block hash with different dimensions, primes, or digest mode metadata.
+pub fn absorb_dpwt_payload_params(h: &mut Ts, payload: &DpwtProofPayload) {
+    match payload {
+        DpwtProofPayload::LpnM31 { dims, dm, .. } => {
+            h.absorb(&[1u8, *dm as u8]);
+            h.absorb_u64(dims.m as u64).absorb_u64(dims.k as u64).absorb_u64(dims.n as u64).absorb_u64(dims.r as u64);
+        }
+        DpwtProofPayload::MlwePtq1 { dims, primes, dm, .. } => {
+            h.absorb(&[2u8, *dm as u8]);
+            h.absorb_u64(dims.m as u64).absorb_u64(dims.k as u64).absorb_u64(dims.n as u64).absorb_u64(dims.r as u64);
+            h.absorb_u64(primes.len() as u64);
+            for prime in primes {
+                h.absorb_u64(prime.p as u64);
+            }
+        }
+    }
+}
+
 /// Self-contained public `DPWT` checkpoint block verified with ZERO custodian secret keys. It is
 /// signed twice over [`dpwt_checkpoint_signing_digest`]: Ed448 under the miner key, and
 /// `ML-DSA-44` (context [`DPWT_MLDSA44_CTX`]) under the key the worker bonded.
@@ -1368,6 +1410,8 @@ pub enum DpwtReject {
     PayloadBindingMismatch,
     InvalidTimestamp,
     InvalidProof,
+    /// Prover-supplied dimensions/primes/digest mode are not the chain consensus parameters.
+    ConsensusParamsMismatch,
 }
 
 /// Canonical digest both checkpoint signatures cover: chain ID, ticket kind, checkpoint block hash,
@@ -1381,11 +1425,12 @@ pub fn dpwt_checkpoint_signing_digest(
     mldsa44_pk_hash: &Digest,
 ) -> Digest {
     let mut h = Ts::new(ds::LEAF);
-    h.absorb(b"dark-pouw/dpwt-checkpoint-sig/v2")
+    h.absorb(b"dark-pouw/dpwt-checkpoint-sig/v3")
         .absorb(chain_id)
         .absorb(mldsa44_pk_hash)
-        .absorb(&payload.block_hash())
-        .absorb(&weight.root)
+        .absorb(&payload.block_hash());
+    absorb_dpwt_payload_params(&mut h, payload);
+    h.absorb(&weight.root)
         .absorb_u64(weight.k as u64)
         .absorb_u64(weight.n as u64);
     match kind {
@@ -1473,6 +1518,9 @@ pub fn verify_dpwt_checkpoint_block(
         )
     {
         return Err(DpwtReject::InvalidPqSignature);
+    }
+    if !dpwt_payload_matches_consensus(&checkpoint.payload, &checkpoint.weight) {
+        return Err(DpwtReject::ConsensusParamsMismatch);
     }
     if !verify_weight_registry_membership(weight_registry_root, &checkpoint.weight, &checkpoint.weight_proof) {
         return Err(DpwtReject::UnregisteredWeight);
@@ -1660,12 +1708,12 @@ mod tests {
         let mut st = ChainState::new(base * 4, 0, p);
         // Suppose equilibrium target for 1,000 ms spacing is `base`: actual block time = 1000 * (base / target).
         let mut t = 0u64;
-        st.advance([1u8; 32], 0, t).unwrap();
+        st.advance_at([1u8; 32], 0, t, t + 1).unwrap();
         for h in 1..=25u64 {
             let tg = st.required_target();
             let dt = ((1_000.0 * (base as f64 / tg as f64)).round() as u64).max(1);
             t += dt;
-            st.advance([h as u8; 32], h, t).unwrap();
+            st.advance_at([h as u8; 32], h, t, t + 1).unwrap();
         }
         let final_tg = st.required_target();
         let err = (final_tg as f64 - base as f64).abs() / base as f64;
@@ -1694,8 +1742,8 @@ mod tests {
 fn checks_median_and_future_before_acceptance() {
     let mut chain = ChainState::new(1, 1000, AsertParams::new(100, 1000, 1, 100));
     assert!(!chain.timestamp_valid_at(1601, 1000));
-    chain.advance([1; 32], 0, 1020).unwrap();
-    assert!(chain.advance([2; 32], 1, 1020).is_err());
+    chain.advance_at([1; 32], 0, 1020, 1021).unwrap();
+    assert!(chain.advance_at([2; 32], 1, 1020, 1021).is_err());
     assert_eq!(chain.tip_hash, [1; 32]);
     assert!(!chain.timestamp_valid_at(1020, 1020));
     assert!(chain.timestamp_valid_at(1021, 1020));

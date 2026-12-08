@@ -86,6 +86,8 @@ use crate::stream_dispute::{
     SignedStreamQueryAuth, SignedStreamReceipt, StreamDisputeChallenger, StreamModelCommitments,
     StreamWorkerDefense, WorkerCourtStrategy,
 };
+use crate::row_bucket::{pad_rows_repeat_last, pad_speculative_rows_to_bucket, RowBucket};
+use crate::slot_clock::SlotClock;
 use crate::stream_failover::{
     AttemptOutcome, ClientSigningKey, FailoverConfig, FailoverStats, GrieflessStreamWorkerPool,
     JudgementRecord, L1Ed25519Auth, PendingSlashOutbox, QuarantineReason, SketchSupply,
@@ -870,6 +872,16 @@ impl BonsaiGgufModel {
             }
             out.push(&lw.ffn_gate_up.weight);
             out.push(&lw.ffn_down);
+        }
+        out
+    }
+
+    /// Matrices a worker must own for this inference configuration. The vocabulary projection is
+    /// deliberately separate from the trunk lists because client-local decoding must not upload it.
+    pub fn worker_weights(&self, include_mtp: bool, stream_lm_head: bool) -> Vec<&BonsaiPtq1Weight> {
+        let mut out = if include_mtp { self.trunk_weights() } else { self.trunk_only_weights() };
+        if stream_lm_head {
+            out.push(&self.lm_head);
         }
         out
     }
@@ -4447,6 +4459,20 @@ struct DrgBinTransportState {
     next_packed_sid: u64,
     pending_packed_disputes: Vec<PendingPackedDispute58Evidence>,
     honest_packed_evidence: Vec<PendingPackedDispute58Evidence>,
+    slot_clock: Option<SlotClock>,
+}
+
+impl DrgBinTransportState {
+    /// The slot to sign `QAUTH.min_slot` at and to judge receipt freshness by.
+    fn live_slot(&self) -> u64 {
+        match &self.slot_clock {
+            Some(c) => {
+                c.observe(self.packed_cfg.current_slot);
+                c.now()
+            }
+            None => self.packed_cfg.current_slot,
+        }
+    }
 }
 
 enum TcpWorkerTransport {
@@ -4637,6 +4663,7 @@ impl TcpDarkPouwWorkerBackend {
             next_packed_sid: 1,
             pending_packed_disputes: Vec::new(),
             honest_packed_evidence: Vec::new(),
+            slot_clock: None,
         };
         Ok(Self {
             cfg,
@@ -4672,6 +4699,33 @@ impl TcpDarkPouwWorkerBackend {
             TcpWorkerTransport::Dpw1(_) => Err(engine_err(
                 "enable_drgbin_tab_payer requires a DRGBIN01 connection (connect_drgbin)",
             )),
+        }
+    }
+
+    /// Sign and check `DRGBIN01` packed receipts against the live slot of `clock` instead of the
+    /// fixed `DrgBinPackedConfig::current_slot`. A `DPW1` connection has no packed QAUTH to drive.
+    pub fn set_slot_clock(&mut self, clock: SlotClock) -> Result<(), InferenceError> {
+        match &mut self.transport {
+            TcpWorkerTransport::DrgBin(st) => {
+                st.slot_clock = Some(clock);
+                Ok(())
+            }
+            TcpWorkerTransport::Dpw1(_) => Err(engine_err("set_slot_clock requires a DRGBIN01 connection")),
+        }
+    }
+
+    /// Continue the `DRGBIN01` channel's `QAUTH` sequence from a persisted value (never backward).
+    pub fn resume_drgbin_seq(&mut self, seq: u64) {
+        if let TcpWorkerTransport::DrgBin(st) = &mut self.transport {
+            st.next_seq = st.next_seq.max(seq);
+        }
+    }
+
+    /// The `DRGBIN01` channel's next `QAUTH` sequence number (persist it with the channel).
+    pub fn drgbin_next_seq(&self) -> Option<u64> {
+        match &self.transport {
+            TcpWorkerTransport::DrgBin(st) => Some(st.next_seq),
+            TcpWorkerTransport::Dpw1(_) => None,
         }
     }
 
@@ -5108,6 +5162,7 @@ impl TcpDarkPouwWorkerBackend {
                 self.stats.query_bytes += query.wire_bytes();
                 let seq = st.next_seq;
                 st.next_seq = seq.saturating_add(1);
+                let min_slot = st.live_slot();
                 let q_batch_root = query
                     .dispute58_query_root()
                     .ok_or_else(|| engine_err("non-canonical packed query residues"))?;
@@ -5118,7 +5173,7 @@ impl TcpDarkPouwWorkerBackend {
                     seq,
                     q_batch_root,
                     ksk_root,
-                    st.packed_cfg.current_slot,
+                    min_slot,
                     st.packed_cfg.fee_per_query,
                     &st.packed_cfg.client_ed448_sk,
                 );
@@ -5127,7 +5182,7 @@ impl TcpDarkPouwWorkerBackend {
                     seq,
                     fee: st.packed_cfg.fee_per_query,
                     court_id: st.packed_cfg.court_id.to_bytes(),
-                    min_slot: st.packed_cfg.current_slot,
+                    min_slot,
                     session_id,
                     qauth: Some(qauth),
                     query: query.clone(),
@@ -5168,17 +5223,30 @@ impl TcpDarkPouwWorkerBackend {
                     || ed448_bundle.receipt.matrix_idx != u32::from(matrix_idx)
                     || ed448_bundle.receipt.m_rows != packed_rows as u32
                     || ed448_bundle.receipt.y_root != reply.resp.y_root
-                    || ed448_bundle
-                        .receipt
-                        .verify_against_client_auth(
-                            &qauth,
-                            &b_batch_root,
-                            st.packed_cfg.current_slot,
-                            st.packed_cfg.max_slot_skew,
-                        )
-                        .is_err()
                 {
                     return Err(reject_receipt(st, &mut self.stats, use_wavefront));
+                }
+                let observed = st.live_slot();
+                let max_skew = st.packed_cfg.max_slot_skew;
+                let rc = &ed448_bundle.receipt;
+                if rc.verify_against_client_auth(&qauth, &b_batch_root, observed, max_skew).is_err() {
+                    if rc
+                        .verify_against_client_auth(&qauth, &b_batch_root, observed, crate::stream_failover::SLOT_WINDOW_PROBE_SKEW)
+                        .is_err()
+                    {
+                        return Err(reject_receipt(st, &mut self.stats, use_wavefront));
+                    }
+                    // Only the slot window failed: refresh our slot; still outside is clock skew, not tamper.
+                    let refreshed = st.slot_clock.as_ref().map_or(observed, |c| c.refresh().max(observed));
+                    if rc.verify_against_client_auth(&qauth, &b_batch_root, refreshed, max_skew).is_err() {
+                        if use_wavefront {
+                            st.active_packed_step = None;
+                        }
+                        return Err(engine_err(format!(
+                            "SlotSkew: receipt issued_slot {} outside {max_skew} of client slot {refreshed}",
+                            rc.issued_slot
+                        )));
+                    }
                 }
                 let commit_env = ed448_bundle.receipt.to_fraud_envelope(
                     ed448_bundle.epoch,
@@ -6889,6 +6957,7 @@ pub struct GrieflessBonsaiBackend<
     active_step: Option<(usize, usize)>,
     current_slot: u64,
     stats: BonsaiProjStats,
+    row_bucket: RowBucket,
 }
 
 impl<W: BonsaiStreamWorker<S> + ?Sized + 'static, S: StreamAuthScheme> GrieflessBonsaiBackend<W, S> {
@@ -6950,6 +7019,7 @@ impl<W: BonsaiStreamWorker<S> + ?Sized + 'static, S: StreamAuthScheme> Griefless
             active_step: None,
             current_slot,
             stats: BonsaiProjStats::default(),
+            row_bucket: RowBucket::default(),
         })
     }
 
@@ -7141,8 +7211,33 @@ impl<W: BonsaiStreamWorker<S> + ?Sized + 'static, S: StreamAuthScheme> Griefless
         Ok(arc)
     }
 
+    /// Raise the slot every projection observes (an attached [`SlotClock`] keeps moving on its own).
     pub fn set_current_slot(&mut self, slot: u64) {
-        self.current_slot = slot;
+        self.current_slot = self.current_slot.max(slot);
+    }
+
+    /// Read the live slot from `clock` on every attempt (see [`GrieflessStreamWorkerPool::set_slot_clock`]).
+    pub fn set_slot_clock(&mut self, clock: SlotClock) {
+        self.pool.set_slot_clock(clock);
+    }
+
+    /// Pad every projection's row count to `bucket` before encryption.
+    pub fn set_row_bucket(&mut self, bucket: RowBucket) {
+        self.row_bucket = bucket;
+    }
+
+    /// Continue the channel's `QAUTH` sequence from a persisted value (never backward).
+    pub fn resume_seq(&mut self, seq: u64) {
+        self.pool.resume_seq(seq);
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.pool.next_seq()
+    }
+
+    /// Rows to send for `rows` real rows: the bucket, unless that exceeds the session budget.
+    fn bucket_rows(&self, rows: usize) -> usize {
+        pad_speculative_rows_to_bucket(rows, self.row_bucket, self.cfg.max_session_rows)
     }
 
     pub fn pool(&self) -> &GrieflessStreamWorkerPool<S> {
@@ -7245,6 +7340,7 @@ impl<W: BonsaiStreamWorker<S> + ?Sized + 'static, S: StreamAuthScheme> BonsaiPro
 
     fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
         self.cfg.validate()?;
+        let rows = self.bucket_rows(rows);
         if self.pool.pending_judgements() > 0 {
             if let Err(e) = self.judge() {
                 // A failed honest recomputation keeps its worker suspended; it must not prevent
@@ -7285,6 +7381,15 @@ impl<W: BonsaiStreamWorker<S> + ?Sized + 'static, S: StreamAuthScheme> BonsaiPro
         x_rot: &[f32],
         rows: usize,
     ) -> Result<Vec<f32>, InferenceError> {
+        // Send a bucketed row count (padding repeats the last row; its outputs are dropped), so
+        // workers do not see how many speculative drafts each round accepted.
+        let padded = self.bucket_rows(rows);
+        if padded != rows && x_rot.len() == rows * weight.k {
+            let x_pad = pad_rows_repeat_last(x_rot, rows, weight.k, padded);
+            let mut out = self.project_rotated(weight, &x_pad, padded)?;
+            out.truncate(rows * weight.n);
+            return Ok(out);
+        }
         self.prepare_weight(weight)?;
         let t0 = Instant::now();
         let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.cfg.act_bits)?;
@@ -9536,6 +9641,10 @@ pub(crate) mod tests {
         let model = synth_bonsai_model(true, &mut seed);
         let layers = model.config.num_layers;
         assert_eq!(model.trunk_weights().len(), 4 * (layers + 1) + 1);
+        assert_eq!(model.worker_weights(false, false).len(), 4 * layers);
+        let with_head = model.worker_weights(false, true);
+        assert_eq!(with_head.len(), 4 * layers + 1);
+        assert!(core::ptr::eq(with_head.last().unwrap(), &model.lm_head));
         let run_cfg = BonsaiRunConfig {
             stream_params_override: Some(StreamParams::insecure_test(128)),
             act_bits: 10,
@@ -12336,6 +12445,8 @@ pub(crate) mod tests {
                 extra_matrices: workers,
                 security: SecurityTier::Everyday80,
                 stream_params_override: Some(stream_params),
+                cluster_genesis: [0u8; 32],
+                crs_epoch: 0,
                 fee_per_prompt: 100,
                 rpc_url: None,
                 defense_cache_capacity: 4096,
@@ -12361,6 +12472,8 @@ pub(crate) mod tests {
             let run_cfg = BonsaiRunConfig {
                 security: SecurityTier::Everyday80,
                 stream_params_override: Some(stream_params),
+                cluster_genesis: [0u8; 32],
+                crs_epoch: 0,
                 chunk_w: 8,
                 decayed_ef: true,
                 act_bits: 10,
@@ -12567,6 +12680,8 @@ pub(crate) mod tests {
                 extra_matrices: workers,
                 security: SecurityTier::Everyday80,
                 stream_params_override: Some(stream_params),
+                cluster_genesis: [0u8; 32],
+                crs_epoch: 0,
                 fee_per_prompt: 250,
                 rpc_url: None,
                 defense_cache_capacity: 4096,
@@ -12583,7 +12698,7 @@ pub(crate) mod tests {
         server.set_cheat_cell(Some((3, 139)));
         server.prepare_packed_layers(packed_rows).unwrap();
 
-        let (tab_payer, tab_verifier) = DrgBinTabPayer::ephemeral_os_seeded(256, 500).unwrap();
+        let (tab_payer, tab_verifier) = DrgBinTabPayer::ephemeral_os_seeded(256, 1_000).unwrap();
         let tab_id = tab_payer.tab_id();
         let allowance_id = tab_payer.allowance_id();
         let chain_id = tab_payer.chain_id();
@@ -12614,7 +12729,7 @@ pub(crate) mod tests {
                 channel: [0xC9; 32],
                 user_pk: [0xD1; 32],
                 deposit_cap: 1_000_000,
-                fee_per_query: 250,
+                fee_per_query: 1_000,
                 court_id,
                 client_ed448_sk,
                 current_slot: 70_000,
@@ -12917,5 +13032,283 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(enc_mtp.generated_tokens, enc_seq.generated_tokens);
         assert!(enc_mtp.conveyor_stats.rounds >= 1);
+    }
+
+    /// O-1: a case opened against an honest worker is answered by the court watcher from the
+    /// defenses its journal persisted across a restart, and the challenger who then goes silent
+    /// loses the case. The control shows the same case against a worker with no retained defense
+    /// ends in `WorkerTimeoutY`.
+    #[test]
+    fn court_watcher_defends_dispute58_from_restarted_defense_journal() {
+        use crate::court_watcher::{defend_case, CaseDefenseSource, WorkerCase};
+        use crate::http_node::{WorkerEd448PersistentConfig, WorkerHttpServer, WorkerServerConfig};
+        use crate::stream_dispute::{
+            Dispute58CourtProcessor, DisputeTxError, DisputeTxExecutor, StreamModelCommitments,
+            StreamWorkerDefense, Verdict,
+        };
+        use dreggference_sdk::ix_d58_claim_timeout;
+        use dreggference_wire::col_dispute::dispute58::{
+            Dispute58Status, FaultKind, DISPUTE58_CLOSED_MAGIC, WORKER_ROUND_TIMEOUT_SLOTS,
+        };
+        use solana_instruction::Instruction;
+        use solana_keypair::Keypair;
+        use solana_signer::Signer as SolSigner;
+
+        /// The court program as an in-process state machine: one case, a slot clock that moves
+        /// only when a party waits.
+        struct CourtVm {
+            proc: Dispute58CourtProcessor,
+            pda: Address,
+            slot: u64,
+        }
+        impl DisputeTxExecutor for CourtVm {
+            fn submit(&mut self, ixs: &[Instruction], signer: &Keypair) -> Result<(), DisputeTxError> {
+                for ix in ixs {
+                    self.proc
+                        .execute(ix, &signer.pubkey())
+                        .map_err(|e| DisputeTxError::Rejected(format!("{e:?}")))?;
+                }
+                Ok(())
+            }
+            fn account_data(&self, a: &Address) -> Result<Option<Vec<u8>>, String> {
+                if *a != self.pda {
+                    return Ok(None);
+                }
+                Ok(Some(match self.proc.closed_tombstone() {
+                    Some(t) => t.to_vec(),
+                    None => self.proc.state().to_vec(),
+                }))
+            }
+            fn current_slot(&self) -> Result<u64, String> {
+                Ok(self.slot)
+            }
+            fn wait_until_slot(&mut self, slot: u64) -> Result<(), String> {
+                if slot > self.slot {
+                    self.proc.advance_slot(slot - self.slot);
+                    self.slot = slot;
+                }
+                Ok(())
+            }
+        }
+        struct NoDefense;
+        impl CaseDefenseSource for NoDefense {
+            fn defense_for_case(
+                &self,
+                _: &[u8],
+            ) -> Result<Option<(StreamWorkerDefense, StreamModelCommitments)>, String> {
+                Ok(None)
+            }
+        }
+
+        let mut seed = 0xD3F3_7A11;
+        let model = synth_bonsai_model(false, &mut seed);
+        let trunk = model.trunk_weights();
+        let (w0, w1) = (trunk[0], trunk[1]);
+        let program_id = Address::new_unique();
+        let court_id = Address::new_unique();
+        let challenger = Address::new_from_array([0xDD; 32]);
+        let worker_kp = Keypair::new();
+        let worker_ed25519_pk = worker_kp.pubkey().to_bytes();
+        let worker_ed448_seed = [0x91; 57];
+        let worker_ed448_pk = Ed448SigningKey::from_seed(worker_ed448_seed).verifying_key().0;
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("watcher_ed448.log");
+        let stream_params = StreamParams::insecure_test(128);
+        let packed_rows = 4usize;
+        let start_worker = |kp: &Keypair| {
+            let mut workers = ptq1_workers_from_bonsai_weights(&[w0, w1]).unwrap();
+            let m0 = workers.remove(0);
+            WorkerHttpServer::start(
+                "127.0.0.1:0",
+                WorkerServerConfig {
+                    program_id,
+                    model_id: 99,
+                    worker_keypair: kp.insecure_clone(),
+                    weights: m0,
+                    extra_matrices: workers,
+                    security: SecurityTier::Everyday80,
+                    stream_params_override: Some(stream_params),
+                cluster_genesis: [0u8; 32],
+                crs_epoch: 0,
+                    fee_per_prompt: 250,
+                    rpc_url: None,
+                    defense_cache_capacity: 4096,
+                    ed448_signer: Some(WorkerEd448PersistentConfig {
+                        signing_key: Ed448SigningKey::from_seed(worker_ed448_seed),
+                        epoch: 11,
+                        pq_root: [0xAB; 32],
+                        journal_path: journal_path.clone(),
+                        max_entries: 256,
+                    }),
+                },
+            )
+        };
+
+        let server = start_worker(&worker_kp).unwrap();
+        server.prepare_packed_layers(packed_rows).unwrap();
+        let (tab_payer, tab_verifier) = DrgBinTabPayer::ephemeral_os_seeded(256, 1_000).unwrap();
+        server
+            .register_tab_verifier(tab_verifier, tab_payer.session_payer())
+            .unwrap();
+        let run_cfg = BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(stream_params),
+            chunk_w: 8,
+            decayed_ef: true,
+            act_bits: 10,
+            stream_lm_head: false,
+            crs_seed: STREAM_CRS,
+            max_session_rows: 64,
+            packed_batch_rows: packed_rows,
+        };
+        let mut client = TcpDarkPouwWorkerBackend::connect_drgbin(
+            &server.base_url(),
+            run_cfg,
+            worker_ed448_pk,
+            worker_ed25519_pk,
+            Some(server.manifest_root()),
+            DrgBinPackedConfig {
+                channel: [0xCA; 32],
+                user_pk: [0xD2; 32],
+                deposit_cap: 1_000_000,
+                fee_per_query: 1_000,
+                court_id,
+                client_ed448_sk: Ed448SigningKey::from_seed([0x92; 57]),
+                current_slot: 70_000,
+                max_slot_skew: 32,
+                retain_honest_evidence: true,
+            },
+        )
+        .unwrap();
+        client.enable_drgbin_tab_payer(tab_payer).unwrap();
+        client.register_drgbin_weights(&[w0, w1]).unwrap();
+        client.prepare_all_parallel(&[w0, w1]).unwrap();
+        client.begin_step(packed_rows).unwrap();
+        let x0 = synth_f32_vec(packed_rows * w0.k, -1.2, 1.2, &mut seed);
+        client.project_rotated(w0, &x0, packed_rows).unwrap();
+        let ev = client.honest_packed_evidence()[0].clone();
+        let commits = client.packed_commitments_for(w0, packed_rows).unwrap();
+        let chal = ev.challenger(&commits).unwrap();
+        assert_eq!(chal.locate_bad_cell(), None, "the worker answered honestly");
+        let open_case = |start_slot: u64| {
+            let proof = chal
+                .build_standalone_dispute58_proof(&ev, challenger, start_slot, Some((2, 13)))
+                .unwrap();
+            let mut proc = Dispute58CourtProcessor::new(court_id, start_slot);
+            proc.execute_standalone_open(&proof.ed25519_ix, &proof.open_ix, &challenger)
+                .unwrap();
+            CourtVm { proc, pda: proof.pda, slot: start_slot }
+        };
+
+        // Restart: the new process holds only what the defense journal persisted. The old one
+        // releases its journal lock once its connection threads drain.
+        drop(client);
+        drop(server);
+        let server = (0..200)
+            .find_map(|_| {
+                start_worker(&worker_kp)
+                    .map_err(|_| std::thread::sleep(Duration::from_millis(50)))
+                    .ok()
+            })
+            .expect("worker restarts on its journal");
+
+        // Control: no defense, so OPEN_Y is never sent and the challenger claims the timeout.
+        let mut vm = open_case(70_010);
+        let case = WorkerCase::from_account(vm.pda, vm.proc.state()).unwrap();
+        assert_eq!(case.status, Dispute58Status::WaitingWorkerY);
+        let err = defend_case(&mut vm, &program_id, &court_id, &case, &worker_kp, &NoDefense)
+            .unwrap_err();
+        assert!(err.contains("no retained defense"), "{err}");
+        let late = vm.slot + WORKER_ROUND_TIMEOUT_SLOTS + 1;
+        vm.wait_until_slot(late).unwrap();
+        vm.proc
+            .execute(&ix_d58_claim_timeout(&court_id, &vm.pda, &challenger), &challenger)
+            .unwrap();
+        assert_eq!(vm.proc.status(), Some(Dispute58Status::SlashWorker));
+        assert_eq!(vm.proc.fault_kind(), Some(FaultKind::WorkerTimeoutY));
+
+        // Watcher: the restarted worker answers from its journal; the silent challenger's round
+        // expires, the worker claims it, and the exonerated case is closed to the worker.
+        let mut vm = open_case(70_020);
+        let case = WorkerCase::from_account(vm.pda, vm.proc.state()).unwrap();
+        let source = server.case_defense_source();
+        assert!(source.defense_for_case(vm.proc.state()).unwrap().is_some());
+        let verdict =
+            defend_case(&mut vm, &program_id, &court_id, &case, &worker_kp, source.as_ref()).unwrap();
+        assert_eq!(verdict, Verdict::ExonerateWorker);
+        let tomb = vm.proc.closed_tombstone().expect("the exonerated case is collected");
+        assert_eq!(&tomb[..8], &DISPUTE58_CLOSED_MAGIC);
+        assert_eq!(tomb[8], Dispute58Status::ExonerateWorker as u8);
+        assert!(
+            vm.slot < 70_020 + WORKER_ROUND_TIMEOUT_SLOTS,
+            "the worker moved inside its own round"
+        );
+
+        // Fable #2: the batch receipt itself (`m_rows = packed_rows`, `Y` root over every packed
+        // row) is what a bond-direct case names. The restarted worker answers it from the batch
+        // defense its journal retained; per-row defenses alone left it "no retained defense".
+        let rc = ev.worker_receipt;
+        assert_eq!(rc.m_rows as usize, packed_rows);
+        let row_model = commits.row_model_commitments(0).unwrap();
+        let b_tree = ev.response.dispute58_b_star_tree().unwrap();
+        assert_eq!(b_tree.root(), rc.b_star_root);
+        let (row_t, col_j) = (packed_rows - 1, 13usize);
+        let cell = row_t * ev.response.n_cols + col_j;
+        let worker_addr = worker_kp.pubkey();
+        let (pda, _) = dreggference_sdk::dispute58_program_pda(
+            &court_id,
+            &program_id,
+            &worker_addr,
+            &rc.digest(),
+            &challenger,
+        );
+        let source_rec = dreggference_sdk::bond_dispute::bond_dispute_record_pda(&program_id, &pda);
+        let mut data = vec![dreggference_wire::col_dispute::dispute58::op::OPEN_FROM_PROGRAM, 1];
+        data.push(row_model.scale_mode as u8);
+        data.push(row_model.scale_shift_s as u8);
+        data.extend_from_slice(&rc.digest());
+        data.extend_from_slice(worker_addr.as_ref());
+        data.extend_from_slice(&row_model.w_mat_root());
+        data.extend_from_slice(&row_model.h_mat_root());
+        for root in [rc.query_root, rc.ksk_root, rc.y_root, rc.b_star_root] {
+            data.extend_from_slice(&root);
+        }
+        for word in [
+            rc.m_rows,
+            row_model.dim_k as u32,
+            row_model.dim_n as u32,
+            row_model.case_a_len as u32,
+            row_t as u32,
+            col_j as u32,
+        ] {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        data.extend_from_slice(&ev.response.b_star[cell].to_le_bytes());
+        data.extend_from_slice(&b_tree.prove_bytes(cell));
+        let open_ix = Instruction {
+            program_id: court_id,
+            accounts: vec![
+                solana_instruction::AccountMeta::new(challenger, true),
+                solana_instruction::AccountMeta::new(pda, false),
+                solana_instruction::AccountMeta::new_readonly(source_rec, true),
+                solana_instruction::AccountMeta::new_readonly(
+                    solana_system_interface::program::ID,
+                    false,
+                ),
+            ],
+            data,
+        };
+        let start = 70_030;
+        let mut proc = Dispute58CourtProcessor::new(court_id, start);
+        proc.execute_open_from_program(&program_id, &open_ix, &challenger)
+            .unwrap();
+        let mut vm = CourtVm { proc, pda, slot: start };
+        let case = WorkerCase::from_account(vm.pda, vm.proc.state()).unwrap();
+        assert_eq!(case.status, Dispute58Status::WaitingWorkerY);
+        let (defense, _) = source.defense_for_case(vm.proc.state()).unwrap().expect("batch defense");
+        assert_eq!((defense.m_rows, defense.y_tree.root()), (packed_rows, rc.y_root));
+        let verdict =
+            defend_case(&mut vm, &program_id, &court_id, &case, &worker_kp, source.as_ref()).unwrap();
+        assert_eq!(verdict, Verdict::ExonerateWorker);
     }
 }

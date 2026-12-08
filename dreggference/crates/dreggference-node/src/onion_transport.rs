@@ -24,6 +24,7 @@ use dregg_onion::coded::stream::{stream_reply_ticks, CodedStreamAssembler, Strea
 use dregg_onion::coded::{derive_stripe_key, CodeParams, CodedMultiCircuitConveyor};
 use dregg_onion::conveyor::{pack_e2e_cover_cell, CellClass, TcpConveyorClient};
 use dregg_onion::hornet::{BackwardPacket, ForwardPacket};
+use dreggference_wire::mldsa44::MLDSA44_SIG_LEN;
 
 use crate::binwire::{DrgBinFrame, DRGBIN_MAGIC, FRAME_HEADER_LEN, OP_ERROR};
 use crate::worker_ed448::WORKER_STREAM_RECEIPT_WIRE_BYTES;
@@ -45,8 +46,10 @@ fn onion_err(what: &str, e: impl std::fmt::Debug) -> NodeError {
 }
 
 /// Exact length of the reply to one `OP_QUERY_PACKED_COMPACT` for `rows x n_cols` outputs that
-/// carries the worker's Ed448 receipt and no `Dispute58` open signatures. Returns `usize::MAX`
-/// when the geometry's length is not representable, which the sender's stream limits reject.
+/// carries the worker's receipt bundle (Ed448 receipt with its `ML-DSA-44` key, the Ed448 and
+/// `ML-DSA-44` commitment signatures, epoch, `pq_root`) and no `Dispute58` open signatures.
+/// Returns `usize::MAX` when the geometry's length is not representable, which the sender's
+/// stream limits reject.
 pub fn packed_query_reply_len(rows: usize, n_cols: usize) -> usize {
     let response_len = rows
         .checked_mul(n_cols)
@@ -58,6 +61,7 @@ pub fn packed_query_reply_len(rows: usize, n_cols: usize) -> usize {
         + 1
         + WORKER_STREAM_RECEIPT_WIRE_BYTES
         + ED448_SIGNATURE_LEN
+        + MLDSA44_SIG_LEN
         + 8
         + 32
         + 2)
@@ -435,23 +439,53 @@ mod tests {
 
     #[test]
     fn packed_reply_len_matches_wire_encoding_and_saturates_overflow() {
-        let (rows, n_cols) = (3usize, 5usize);
-        let response = dark_pouw::stream_reinspire::PackedStreamResponse {
-            packed_rows: rows,
-            n_cols,
-            b_star: vec![0; rows * n_cols],
-            y_root: [0; 32],
+        use crate::binwire::{
+            PackedEd448ReceiptBundle, QueryPackedCompactBinResp, OP_QUERY_PACKED_COMPACT,
         };
-        let expected = FRAME_HEADER_LEN
-            + 4
-            + response.wire_bytes()
-            + 1
-            + WORKER_STREAM_RECEIPT_WIRE_BYTES
-            + ED448_SIGNATURE_LEN
-            + 8
-            + 32
-            + 2;
-        assert_eq!(packed_query_reply_len(rows, n_cols), expected);
+        use crate::worker_ed448::WorkerStreamReceipt;
+        use dregg_id::ed448::{Ed448Signature, Ed448SigningKey};
+        use dreggference_wire::pq_receipt::PqAttestation;
+
+        let worker = Ed448SigningKey::from_seed([0x42; 57]);
+        for (rows, n_cols) in [(1usize, 1usize), (3, 5), (8, 4096), (5, 7)] {
+            let reply = QueryPackedCompactBinResp {
+                resp: dark_pouw::stream_reinspire::PackedStreamResponse {
+                    packed_rows: rows,
+                    n_cols,
+                    b_star: vec![0; rows * n_cols],
+                    y_root: [0x33; 32],
+                },
+                ed448_bundle: Some(PackedEd448ReceiptBundle {
+                    receipt: WorkerStreamReceipt {
+                        channel: [0xAA; 32],
+                        worker: worker.verifying_key(),
+                        model_id: 9,
+                        matrix_idx: 3,
+                        m_rows: rows as u32,
+                        seq: 7,
+                        issued_slot: 101,
+                        query_root: [0x11; 32],
+                        ksk_root: [0x22; 32],
+                        y_root: [0x33; 32],
+                        b_star_root: [0x44; 32],
+                        fee: 50,
+                        signature: Ed448Signature([0; ED448_SIGNATURE_LEN]),
+                        pq: PqAttestation::UNSIGNED,
+                    },
+                    commitment_sig: [0x55; ED448_SIGNATURE_LEN],
+                    commitment_pq_sig: [0x66; MLDSA44_SIG_LEN],
+                    epoch: 5,
+                    pq_root: [0x77; 32],
+                }),
+                per_row_y_roots: Vec::new(),
+                per_row_d58_open_sigs: Vec::new(),
+            };
+            let frame = DrgBinFrame::response(2, OP_QUERY_PACKED_COMPACT, 0, 3, reply.encode().unwrap());
+            let mut wire = Vec::new();
+            let written = frame.write_to(&mut wire).unwrap();
+            assert_eq!(written, wire.len());
+            assert_eq!(packed_query_reply_len(rows, n_cols), wire.len(), "rows={rows} n_cols={n_cols}");
+        }
         assert_eq!(packed_query_reply_len(usize::MAX, 2), usize::MAX);
     }
 }

@@ -174,6 +174,79 @@ fn copy_frame(from: &mut TcpStream, aead: bool) -> Option<Vec<u8>> {
     Some(f)
 }
 
+#[test]
+fn hybrid_mlkem768_x25519_derivation_and_malformed_key_rejection() {
+    assert_eq!((MLKEM768_EK_BYTES, MLKEM768_CT_BYTES), (1184, 1088));
+    let dk = MlKem768DecapsKey::keygen_from_seed(&[0x41; 32], &[0x42; 32]);
+    for tamper_ct in [false, true] {
+        let a = Ephemeral::new();
+        let b = Ephemeral::new();
+        let (e_a, e_b) = (a.pk, b.pk);
+        let (mut ct, ss_b) = mlkem768::encapsulate_deterministic(dk.encapsulation_key(), &[0x43; 32]).unwrap();
+        let mut m1 = Vec::with_capacity(M1_BYTES);
+        m1.extend_from_slice(b"H1");
+        m1.extend_from_slice(&e_a);
+        m1.extend_from_slice(&a.nonce);
+        m1.extend_from_slice(dk.encapsulation_key());
+        let th = transcript(&m1, &e_b, &b.nonce, &ct);
+        if tamper_ct {
+            ct[0] ^= 1;
+        }
+        let ss_a = dk.decapsulate(&ct).unwrap();
+        if tamper_ct {
+            assert_ne!(ss_a, ss_b, "FIPS 203 implicit rejection must yield another secret");
+        } else {
+            assert_eq!(ss_a, ss_b);
+        }
+        let (a_ab, a_ba) = a.keys(&e_b, ss_a, &th).unwrap();
+        let (b_ab, b_ba) = b.keys(&e_a, ss_b, &th).unwrap();
+        if tamper_ct {
+            assert_ne!((a_ab, a_ba), (b_ab, b_ba));
+        } else {
+            assert_eq!((a_ab, a_ba), (b_ab, b_ba));
+        }
+    }
+
+    let mut bad_ek = *dk.encapsulation_key();
+    bad_ek[..2].fill(0xff); // the first 12-bit coefficient is 4095, not canonical modulo 3329
+    assert!(mlkem768::validate_ek(&bad_ek).is_err());
+    assert!(mlkem768::encapsulate_deterministic(&bad_ek, &[0x43; 32]).is_err());
+}
+
+fn flip_m2_kem_ciphertext(from_init: TcpStream, to_resp: TcpStream) {
+    let mut read_m1 = from_init.try_clone().unwrap();
+    let mut write_m1 = to_resp.try_clone().unwrap();
+    let m1 = copy_frame(&mut read_m1, false).unwrap();
+    assert_eq!(m1.len(), 8 + M1_BYTES);
+    write_m1.write_all(&m1).unwrap();
+    let mut read_m2 = to_resp;
+    let mut write_m2 = from_init;
+    let mut m2 = copy_frame(&mut read_m2, false).unwrap();
+    assert_eq!(m2.len(), 8 + M2_BYTES);
+    m2[8 + 64] ^= 1;
+    write_m2.write_all(&m2).unwrap();
+}
+
+fn make_m1_kem_key_noncanonical(from_init: TcpStream, to_resp: TcpStream) {
+    let mut read_m1 = from_init;
+    let mut write_m1 = to_resp;
+    let mut m1 = copy_frame(&mut read_m1, false).unwrap();
+    assert_eq!(m1.len(), 8 + M1_BYTES);
+    m1[8 + M1_FIXED_BYTES..8 + M1_FIXED_BYTES + 2].fill(0xff);
+    write_m1.write_all(&m1).unwrap();
+}
+
+#[test]
+fn handshake_refuses_tampered_kem_ciphertext_and_noncanonical_key() {
+    let (init, resp) = link_pair(Some(Box::new(flip_m2_kem_ciphertext)), None, 7);
+    assert_eq!(init.err().unwrap().kind(), ErrorKind::PermissionDenied, "ct_kem is signed in th");
+    assert!(resp.is_err());
+
+    let (init, resp) = link_pair(Some(Box::new(make_m1_kem_key_noncanonical)), None, 7);
+    assert!(init.is_err());
+    assert_eq!(resp.err().unwrap().kind(), ErrorKind::InvalidData);
+}
+
 /// Forward responder -> initiator untouched; initiator -> responder: the two handshake frames, then `edit` the first
 /// two AEAD frames, then the rest; the initiator's close reaches the responder as EOF.
 fn mitm(from_init: TcpStream, to_resp: TcpStream, edit: fn(Vec<Vec<u8>>) -> Vec<Vec<u8>>) {

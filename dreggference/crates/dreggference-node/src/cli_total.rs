@@ -26,7 +26,8 @@ use crate::bonsai_engine::{
 use crate::chain::load_keypair_file;
 use crate::channel::{hex_decode_fixed, hex_encode, PqTabPayer, MAX_TAB_SYNC_LEASE_TICKS};
 use crate::dpw_packed_gpu::{
-    DpwPackedGpuClient, DpwPackedGpuConfig, DpwPackedTabPayer, DEFAULT_TAB_SYNC_LEASE_TICKS,
+    DpwPackedGpuClient, DpwPackedGpuConfig, DpwPackedQAuthConfig, DpwPackedTabPayer,
+    DEFAULT_TAB_SYNC_LEASE_TICKS,
 };
 use crate::dsketch::{
     build_dsketch_from_gguf, validate_dsketch_from_gguf, DsketchBuildSpec,
@@ -37,6 +38,8 @@ use crate::mtp_conveyor::{
     generate_speculative_blk64, MtpConveyorConfig, MtpConveyorStats, VerifyMode,
     MAX_SPECULATIVE_TOKENS,
 };
+use crate::row_bucket::RowBucket;
+use crate::slot_clock::SlotClock;
 use crate::stream_failover::FailoverConfig;
 
 pub const USAGE: &str = r#"
@@ -52,7 +55,7 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                           [--worker-operator PUBKEY | --mldsa44-pin HEX64]
                           [--tab-session FILE [--tab-fee N] [--tab-sync-lease T]
                           [--tab-voucher-out FILE]]]
-                         [--stream-lm-head] [--verify-fp32]
+                         [--stream-lm-head | --local-cpu-lm-head] [--verify-fp32]
                          [--dispute-keypair KP [--channel HEX] [--model-id N] [--min-slot N]
                           [--fee N] [--dispute-evidence-out FILE]
                           [--drive-dispute-court PUBKEY --challenger-keypair KP]]
@@ -255,8 +258,8 @@ enum MldsaPinSource {
     Given([u8; 32]),
 }
 
-/// The `ML-DSA-44` pin of `operator`'s verified `OperatorNodeIdentity` (all zero if it has none,
-/// which the packed client refuses).
+/// The `ML-DSA-44` pin of `operator`'s verified `OperatorNodeIdentity`; an operator without one
+/// is refused.
 fn onchain_mldsa44_pin(rpc_url: &str, program_id: Option<&str>, operator: &str) -> Result<[u8; 32], String> {
     use crate::chain::{ChainClient, RpcChainClient};
     use dreggference_sdk::ed448_slash::node_id_pda;
@@ -278,7 +281,21 @@ fn onchain_mldsa44_pin(rpc_url: &str, program_id: Option<&str>, operator: &str) 
     if id.verified != 1 {
         return Err(format!("operator {operator} has not proven possession of its Ed448 identity"));
     }
+    if id.mldsa44_pk_hash == [0u8; 32] {
+        return Err(format!("operator {operator} has no ML-DSA-44 pin and could never be slashed"));
+    }
     Ok(id.mldsa44_pk_hash)
+}
+
+/// The client's live slot for a run: starts at `start` (or the RPC's slot, if later), advances by
+/// wall clock, and re-anchors on `rpc_url`'s `getSlot` every 10 s and on every slot-skew refresh,
+/// so receipts signed at the live chain slot stay inside `max_slot_skew` for the whole run.
+fn live_slot_clock(rpc_url: &str, start: u64) -> SlotClock {
+    use crate::chain::{ChainClient, RpcChainClient};
+    let read = |url: &str| RpcChainClient::new(url).ok()?.get_slot().ok();
+    let first = read(rpc_url).unwrap_or(0);
+    let url = rpc_url.to_string();
+    SlotClock::wall_with_source(start.max(first), Duration::from_secs(10), move || read(&url))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,6 +324,7 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut tokens_opt: Option<Vec<u32>> = None;
     let mut max_new = 8usize;
     let mut run_cfg = BonsaiRunConfig::default();
+    let mut stream_lm_head = None;
     let mut worker_addr: Option<String> = None;
     let mut worker_pk: Option<[u8; 57]> = None;
     let mut standby_addrs: Vec<String> = Vec::new();
@@ -364,7 +382,8 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             "--tab-voucher-out" => tab_voucher_out = Some(PathBuf::from(args.value(&f)?)),
             "--mtp" => mtp_tokens = Some(args.parsed(&f)?),
             "--no-decayed-ef" => run_cfg.decayed_ef = false,
-            "--stream-lm-head" => run_cfg.stream_lm_head = true,
+            "--stream-lm-head" => stream_lm_head = Some(true),
+            "--local-cpu-lm-head" | "--no-stream-lm-head" => stream_lm_head = Some(false),
             "--worker" | "--worker-tcp" => worker_addr = Some(args.value(&f)?),
             "--worker-pubkey" | "--pin-worker-pubkey" => {
                 worker_pk = Some(parse_dpw_worker_pubkey_hex(&args.value(&f)?).map_err(|e| e.to_string())?);
@@ -398,6 +417,9 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     }
 
     let gguf = need(gguf, "--gguf")?;
+    // Remote workers already own the large projection; only explicit in-process development keeps
+    // the historical client-CPU default. Tiny synthetic workers can opt out with either negation.
+    run_cfg.stream_lm_head = stream_lm_head.unwrap_or(worker_addr.is_some() || packed_gpu_rows.is_some());
     run_cfg.validate().map_err(|e| e.to_string())?;
 
     if standby_addrs.len() != standby_pks.len() {
@@ -485,9 +507,14 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             if !matches!(r, 1 | 2 | 4 | 8) {
                 return Err("--packed-gpu takes a packing factor R in {1, 2, 4, 8}".into());
             }
-            if !standbys.is_empty() || dispute_kp_given {
+            if !standbys.is_empty() {
                 return Err(
-                    "--packed-gpu drives one pinned worker; it cannot be combined with --standby-worker or --dispute-keypair".into(),
+                    "--packed-gpu has no standby failover: --standby-worker would be ignored, so it is refused".into(),
+                );
+            }
+            if dispute.as_ref().is_some_and(|d| d.evidence_out.is_some()) {
+                return Err(
+                    "--packed-gpu does not record rejected-query evidence, so --dispute-evidence-out is refused; --dispute-keypair alone binds every packed answer to a signed QAUTH and a verified WorkerStreamReceipt".into(),
                 );
             }
         }
@@ -522,6 +549,18 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             }
             if tab_fee == Some(0) {
                 return Err("--tab-fee must be > 0".into());
+            }
+            // Paying needs recourse: every paid answer must carry a QAUTH-bound ML-DSA-44 stream
+            // receipt from a worker whose operator's on-chain key can be slashed.
+            if !dispute_kp_given {
+                return Err(
+                    "--tab-session pays a worker: pass --dispute-keypair so every paid answer carries a disputable ML-DSA-44 stream receipt".into(),
+                );
+            }
+            if mldsa44_pin.is_none() {
+                return Err(
+                    "--tab-session pays a worker: pin its operator's on-chain ML-DSA-44 key with --worker-operator or --mldsa44-pin".into(),
+                );
             }
             Some(BonsaiTabCliOpts {
                 session,
@@ -858,6 +897,14 @@ fn prepare_packed_dsketch(
 
 fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<(), String> {
     let opts = parse_bonsai_infer_args(args)?;
+    // With a chain configured, a remote worker must answer to an on-chain pin: a client that
+    // skipped the check would pay an operator it could never get slashed.
+    if opts.mldsa44_pin.is_none() && program_id.is_some() && matches!(opts.mode, BonsaiInferMode::RemoteWorker { .. }) {
+        return Err(
+            "--program-id is set: pass --worker-operator PUBKEY (or --mldsa44-pin HEX64) so the worker's ML-DSA-44 key is checked against its on-chain pin"
+                .into(),
+        );
+    }
     let expected_mldsa44_pk_hash = match &opts.mldsa44_pin {
         None => None,
         Some(MldsaPinSource::Given(pin)) => Some(*pin),
@@ -885,6 +932,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
             manifest_root,
             packed_gpu_rows,
         } => {
+            let slot_clock = live_slot_clock(rpc_url, opts.dispute.as_ref().map_or(0, |d| d.min_slot));
             let worker_auth_cfg = match &opts.dispute {
                 Some(d) => {
                     let client_sk = ed448_signing_key(&d.keypair_path)?;
@@ -905,11 +953,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
             };
             if let Some(packed_rows) = packed_gpu_rows {
                 let t_setup = std::time::Instant::now();
-                let weights = if opts.mtp_tokens.is_some() {
-                    model.trunk_weights()
-                } else {
-                    model.trunk_only_weights()
-                };
+                let weights = model.worker_weights(opts.mtp_tokens.is_some(), opts.run_cfg.stream_lm_head);
                 let dsketch_path = prepare_packed_dsketch(
                     &opts.gguf,
                     &opts.run_cfg,
@@ -920,6 +964,32 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 )?;
                 let prestage_next_session =
                     opts.mtp_tokens.is_some() || prompt.len() + opts.max_new > packed_rows;
+                // The tab session is read first: a QAUTH must bind the fee the tab pays, or the
+                // worker refuses the query.
+                let tab_session = match &opts.tab {
+                    Some(tab) => Some(PqTabPayer::resume(&tab.session).map_err(|e| e.to_string())?),
+                    None => None,
+                };
+                let tab_fee = opts.tab.as_ref().zip(tab_session.as_ref()).map(|(tab, session)| {
+                    tab.fee_per_query.unwrap_or(session.open_args().unit_price)
+                });
+                let qauth = match (worker_auth_cfg, tab_fee) {
+                    (Some((w, _)), Some(fee)) if w.fee_per_query != 0 && w.fee_per_query != fee => {
+                        return Err(format!(
+                            "--fee {} differs from the {fee} per query the tab pays; a QAUTH must bind the fee the worker is paid",
+                            w.fee_per_query
+                        ));
+                    }
+                    (Some((w, _)), fee) => Some(DpwPackedQAuthConfig {
+                        channel: w.channel,
+                        model_id: w.model_id,
+                        fee_per_query: fee.unwrap_or(w.fee_per_query),
+                        client_ed448_sk: w.client_sk,
+                        current_slot: w.current_slot,
+                        max_slot_skew: w.max_slot_skew,
+                    }),
+                    (None, _) => None,
+                };
                 let packed_cfg = DpwPackedGpuConfig {
                     params: opts.run_cfg.stream_params(),
                     crs_seed: opts.run_cfg.crs_seed,
@@ -929,6 +999,11 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     prestage_next_session,
                     expected_mldsa44_pk_hash,
                     barrier_multi: opts.barrier_multi,
+                    qauth,
+                    // A speculative round pads to `spec_tokens` rows, so the worker never sees how
+                    // many drafts were accepted; plain decode/prefill pads to a power of two.
+                    row_bucket: opts.mtp_tokens.map_or(RowBucket::PowerOfTwo, RowBucket::Fixed),
+                    slot_clock: Some(slot_clock.clone()),
                     ..DpwPackedGpuConfig::default()
                 };
                 let mut backend = match &blind_tunnel {
@@ -949,10 +1024,8 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     backend.load_dsketch(&path).map_err(|e| e.to_string())?;
                 }
                 let mut ticks_at_start = 0u32;
-                if let Some(tab) = &opts.tab {
-                    let session = PqTabPayer::resume(&tab.session).map_err(|e| e.to_string())?;
+                if let (Some(tab), Some(session), Some(fee)) = (&opts.tab, tab_session, tab_fee) {
                     ticks_at_start = session.released_ticks();
-                    let fee = tab.fee_per_query.unwrap_or(session.open_args().unit_price);
                     let payer = DpwPackedTabPayer::new(session, fee)
                         .map_err(|e| e.to_string())?
                         .with_release_lease(tab.sync_lease_ticks);
@@ -1025,7 +1098,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 } else {
                     None
                 };
-                let trunk = model.trunk_only_weights();
+                let trunk = model.worker_weights(false, opts.run_cfg.stream_lm_head);
                 if let Some(rec) = backend.worker_auth_recorder_mut() {
                     rec.register_model_weights(&trunk);
                 }
@@ -1104,7 +1177,9 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     slot,
                 )
                 .map_err(|e| e.to_string())?;
-                let trunk = model.trunk_only_weights();
+                backend.set_slot_clock(slot_clock.clone());
+                backend.set_row_bucket(RowBucket::PowerOfTwo);
+                let trunk = model.worker_weights(false, opts.run_cfg.stream_lm_head);
                 backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
                 let gen_res = generate_greedy(
                     &model,
@@ -1163,7 +1238,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
             } else {
                 None
             };
-            let trunk = model.trunk_weights();
+            let trunk = model.worker_weights(true, opts.run_cfg.stream_lm_head);
             if let Some(rec) = backend.dispute_recorder_mut() {
                 rec.register_model_weights(&trunk);
             }
@@ -1374,6 +1449,7 @@ mod tests {
             &pk_hex,
         ]))
         .expect("remote worker with pinned Ed448 pubkey");
+        assert!(remote.run_cfg.stream_lm_head, "remote workers stream the vocabulary projection by default");
         assert_eq!(
             remote.mode,
             BonsaiInferMode::RemoteWorker {
@@ -1488,6 +1564,7 @@ mod tests {
         let dev = parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--in-process-dev"]))
             .expect("explicit --in-process-dev");
         assert_eq!(dev.mode, BonsaiInferMode::InProcessDev);
+        assert!(!dev.run_cfg.stream_lm_head, "in-process synthetic runs keep the client-local default");
         assert!(dev.dispute.is_none());
 
         // --dispute-evidence-out without --dispute-keypair MUST fail closed.
@@ -1507,11 +1584,30 @@ mod tests {
             v.extend_from_slice(extra);
             parse_bonsai_infer_args(flags(&v))
         };
+        let pin_hex = "ab".repeat(32);
         let paid = packed(&[
             "--packed-gpu", "8", "--mtp", "8", "--tab-session", "tab.session", "--tab-fee", "25",
-            "--tab-voucher-out", "v.hex",
+            "--tab-voucher-out", "v.hex", "--dispute-keypair", "client.ed448", "--mldsa44-pin", &pin_hex,
         ])
         .expect("paid packed GPU run");
+        // Fable #4: paying without recourse is refused (no QAUTH, or no operator ML-DSA-44 pin).
+        let no_qauth = packed(&["--packed-gpu", "8", "--tab-session", "tab.session", "--mldsa44-pin", &pin_hex]);
+        assert!(no_qauth.unwrap_err().contains("--dispute-keypair"));
+        let no_pin = packed(&["--packed-gpu", "8", "--tab-session", "tab.session", "--dispute-keypair", "client.ed448"]);
+        assert!(no_pin.unwrap_err().contains("ML-DSA-44"));
+        assert!(paid.run_cfg.stream_lm_head);
+        for opt_out in ["--local-cpu-lm-head", "--no-stream-lm-head"] {
+            let local = packed(&[opt_out]).expect("explicit client-local lm_head");
+            assert!(!local.run_cfg.stream_lm_head, "{opt_out} must override the remote default");
+        }
+        let streamed_dev = parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--in-process-dev",
+            "--stream-lm-head",
+        ]))
+        .expect("explicit in-process streamed lm_head");
+        assert!(streamed_dev.run_cfg.stream_lm_head);
         assert_eq!(
             paid.tab,
             Some(BonsaiTabCliOpts {
@@ -1524,7 +1620,7 @@ mod tests {
         assert_eq!(paid.mtp_tokens, Some(8));
         assert!(packed(&["--tab-session", "tab.session"]).is_err());
         assert!(packed(&["--packed-gpu", "8", "--tab-fee", "25"]).is_err());
-        assert!(packed(&["--packed-gpu", "8", "--tab-session", "t", "--tab-fee", "0"]).is_err());
+        assert!(packed(&["--packed-gpu", "8", "--tab-session", "t", "--tab-fee", "0", "--dispute-keypair", "k", "--mldsa44-pin", &pin_hex]).is_err());
         assert!(packed(&["--mtp", "4"]).is_err());
         assert!(packed(&["--packed-gpu", "4", "--mtp", "8"]).is_err());
         assert!(packed(&["--packed-gpu", "8", "--mtp", "1"]).is_err());

@@ -12,7 +12,11 @@
 //! Only verified shards are paid. A shard whose receipt verifies but whose `b*` fails a sketch is
 //! suspended; [`ColShardPool::judge`] recomputes the shard's `b*` from its public weights between
 //! tokens. A differing cell quarantines the worker and queues [`ColShardEvidence`] against that
-//! shard alone; a match means the sketch was at fault and the worker is live again.
+//! shard alone; a match means the sketch was at fault and the worker is live again, unless it was
+//! quarantined meanwhile. A suspect shard's cooldown doubles per consecutive strike and
+//! [`super::MAX_SUSPECT_STRIKES`] strikes without a verified reply quarantine it. A receipt that
+//! fails only the slot window refreshes the attached [`SlotClock`] and, if still outside, makes the
+//! shard suspect for [`ShardOutcome::SlotSkew`].
 
 use std::collections::VecDeque;
 use std::sync::mpsc;
@@ -28,6 +32,9 @@ use dark_pouw::stream_reinspire::{
     StreamSession,
 };
 use dregg_id::ed448::{Ed448SigningKey, Ed448VerifyingKey};
+
+use super::{suspect_cooldown, MAX_SUSPECT_STRIKES, SLOT_WINDOW_PROBE_SKEW};
+use crate::slot_clock::SlotClock;
 use thiserror::Error;
 
 use crate::worker_ed448::{WorkerQueryAuth, WorkerStreamReceipt};
@@ -117,6 +124,9 @@ pub enum ShardOutcome {
     WorkerError(String),
     /// The receipt does not bind this worker, layer, the client's `QAUTH` or the `b*`.
     ReceiptRejected(&'static str),
+    /// The receipt is valid but its `issued_slot` is outside `max_skew` of the client's slot even
+    /// after a slot refresh: transient, the shard becomes suspect.
+    SlotSkew,
     /// Shape or mask-digest failure.
     Malformed(StreamReject),
     /// Signed `b*` failed a sketch: suspended until [`ColShardPool::judge`].
@@ -202,6 +212,7 @@ fn check_receipts(
     replies: &[ShardLimbReply],
     send_rows: usize,
     slot: u64,
+    max_skew: u64,
 ) -> Result<(), &'static str> {
     if replies.len() != layer.layer.limbs(shard) {
         return Err("limb count");
@@ -218,7 +229,7 @@ fn check_receipts(
         {
             return Err("receipt does not bind this layer");
         }
-        if r.receipt.verify_against_client_auth(auth, &b_root, slot, cfg.max_skew).is_err() {
+        if r.receipt.verify_against_client_auth(auth, &b_root, slot, max_skew).is_err() {
             return Err("receipt does not bind the client's QAUTH");
         }
     }
@@ -261,13 +272,33 @@ pub struct ColShardPool {
     seq: u64,
     suspects: VecDeque<Suspect>,
     outbox: Vec<ColShardEvidence>,
+    slot_clock: Option<SlotClock>,
 }
 
 impl ColShardPool {
     /// `workers[s]` serves shard `s`.
     pub fn new(workers: Vec<Arc<dyn ColShardWorker>>, client_sk: Ed448SigningKey, cfg: ColShardConfig) -> Self {
         let state = vec![SlotState::Live; workers.len()];
-        Self { workers, state, client_sk, cfg, seq: 0, suspects: VecDeque::new(), outbox: Vec::new() }
+        Self { workers, state, client_sk, cfg, seq: 0, suspects: VecDeque::new(), outbox: Vec::new(), slot_clock: None }
+    }
+
+    /// Read the observed slot from `clock` (raised to each call's `slot` argument).
+    pub fn set_slot_clock(&mut self, clock: SlotClock) {
+        self.slot_clock = Some(clock);
+    }
+
+    /// The next `QAUTH` sequence number; persist it with the channel.
+    pub fn next_seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Continue the channel's sequence from a persisted [`Self::next_seq`]; never moves backward.
+    pub fn resume_seq(&mut self, seq: u64) {
+        self.seq = self.seq.max(seq);
+    }
+
+    pub fn is_quarantined(&self, shard: usize) -> bool {
+        self.state.get(shard) == Some(&SlotState::Quarantined)
     }
 
     pub fn outbox(&self) -> &[ColShardEvidence] {
@@ -282,17 +313,27 @@ impl ColShardPool {
         matches!(self.state.get(shard), Some(SlotState::Suspect { .. }))
     }
 
+    /// A strike: strikes accumulate until a verified reply makes the shard live, and the
+    /// [`MAX_SUSPECT_STRIKES`]-th quarantines it. Quarantine is never downgraded.
     fn mark_suspect(&mut self, shard: usize) {
         let strikes = match self.state[shard] {
+            SlotState::Quarantined => return,
             SlotState::Suspect { strikes, .. } => strikes.saturating_add(1),
             _ => 1,
         };
-        self.state[shard] = SlotState::Suspect { since: Instant::now(), strikes };
+        self.state[shard] = if strikes >= MAX_SUSPECT_STRIKES {
+            SlotState::Quarantined
+        } else {
+            SlotState::Suspect { since: Instant::now(), strikes }
+        };
     }
 
     fn apply_failure(&mut self, shard: usize, state: FailureState) {
         match state {
-            FailureState::Suspended => self.state[shard] = SlotState::Suspended,
+            FailureState::Suspended if self.state[shard] != SlotState::Quarantined => {
+                self.state[shard] = SlotState::Suspended
+            }
+            FailureState::Suspended => {}
             FailureState::Suspect => self.mark_suspect(shard),
             FailureState::Quarantined => self.state[shard] = SlotState::Quarantined,
         }
@@ -308,6 +349,13 @@ impl ColShardPool {
         slot: u64,
     ) -> Result<ColShardProjection, ColShardPoolError> {
         let t0 = Instant::now();
+        let slot = match &self.slot_clock {
+            Some(c) => {
+                c.observe(slot);
+                c.now()
+            }
+            None => slot,
+        };
         let n = layer.layer.n();
         let k = layer.layer.code.k();
         let reads0 = session.sk_reads();
@@ -337,8 +385,8 @@ impl ColShardPool {
             auths.push(auth);
             let eligible = match self.state[s] {
                 SlotState::Live => true,
-                SlotState::Suspect { since, .. } => {
-                    t0.saturating_duration_since(since) >= self.cfg.suspect_cooldown
+                SlotState::Suspect { since, strikes } => {
+                    t0.saturating_duration_since(since) >= suspect_cooldown(self.cfg.suspect_cooldown, strikes)
                 }
                 SlotState::Suspended | SlotState::Quarantined => false,
             };
@@ -357,13 +405,22 @@ impl ColShardPool {
         let deadline = t0 + self.cfg.deadline;
         let keys: Vec<Ed448VerifyingKey> = self.workers.iter().map(|w| w.worker_key()).collect();
         let cfg = self.cfg.clone();
+        let clock = self.slot_clock.clone();
         let arrive = |s: usize, res: Result<Vec<ShardLimbReply>, String>| {
             let replies = match res {
                 Ok(r) => r,
                 Err(e) => return Arrival::Failed(ShardOutcome::WorkerError(e), FailureState::Suspect, None),
             };
-            if let Err(why) = check_receipts(&cfg, &keys[s], layer, s, &auths[s], &replies, send_rows, slot) {
-                return Arrival::Failed(ShardOutcome::ReceiptRejected(why), FailureState::Quarantined, None);
+            let check = |at: u64, skew: u64| check_receipts(&cfg, &keys[s], layer, s, &auths[s], &replies, send_rows, at, skew);
+            if let Err(why) = check(slot, cfg.max_skew) {
+                // Only the observed-slot window failed: refresh our slot and check again.
+                if check(slot, SLOT_WINDOW_PROBE_SKEW).is_err() {
+                    return Arrival::Failed(ShardOutcome::ReceiptRejected(why), FailureState::Quarantined, None);
+                }
+                let refreshed = clock.as_ref().map_or(slot, |c| c.refresh().max(slot));
+                if check(refreshed, cfg.max_skew).is_err() {
+                    return Arrival::Failed(ShardOutcome::SlotSkew, FailureState::Suspect, None);
+                }
             }
             let resps: Vec<PackedStreamResponse> = replies.iter().map(|r| r.resp.clone()).collect();
             match session.verify_colshard_reply(&pending, &layer.layer, s, resps, &layer.masks[s], &layer.sketches[s]) {
@@ -426,7 +483,7 @@ impl ColShardPool {
         }
         verified.sort_by_key(VerifiedShard::shard);
         let decoded_from: Vec<usize> = verified.iter().take(k).map(VerifiedShard::shard).collect();
-        let output = session.decrypt_colshard(pending, &layer.layer, &verified).map_err(ColShardPoolError::Decode)?;
+        let output = session.decrypt_colshard(&pending, &layer.layer, &verified).map_err(ColShardPoolError::Decode)?;
         for &s in &decoded_from {
             outcomes[s] = ShardOutcome::Decoded;
         }
@@ -484,12 +541,17 @@ impl ColShardPool {
                     out.push(ColShardVerdict::Convicted { shard: sus.shard, limb, row, col });
                 }
                 None if unavailable => {
-                    self.state[sus.shard] = SlotState::Suspended;
+                    if self.state[sus.shard] != SlotState::Quarantined {
+                        self.state[sus.shard] = SlotState::Suspended;
+                    }
                     out.push(ColShardVerdict::Unjudged { shard: sus.shard });
                     unjudged.push_back(sus);
                 }
                 None => {
-                    self.state[sus.shard] = SlotState::Live;
+                    // Exonerates this reply only: a shard quarantined since stays quarantined.
+                    if self.state[sus.shard] == SlotState::Suspended {
+                        self.state[sus.shard] = SlotState::Live;
+                    }
                     out.push(ColShardVerdict::SketchFault { shard: sus.shard });
                 }
             }
@@ -668,6 +730,32 @@ mod tests {
         let ev = &pool.outbox()[0];
         assert_eq!((ev.shard, ev.worker), (3, Ed448SigningKey::from_seed([0x43; 57]).verifying_key()));
         ev.verify_admissibility(1_000, 4).unwrap();
+    }
+
+    #[test]
+    fn colshard_strikes_cap_at_quarantine_and_quarantine_is_sticky() {
+        let cfg = ColShardConfig {
+            channel: [0xC7; 32],
+            model_id: 9,
+            fee: 10,
+            max_skew: 4,
+            deadline: Duration::from_millis(250),
+            suspect_cooldown: Duration::from_millis(500),
+        };
+        let mut pool = ColShardPool::new(Vec::new(), Ed448SigningKey::from_seed([0x13; 57]), cfg);
+        pool.state = vec![SlotState::Live];
+        for strike in 1..MAX_SUSPECT_STRIKES {
+            pool.apply_failure(0, FailureState::Suspect);
+            assert!(matches!(pool.state[0], SlotState::Suspect { strikes, .. } if strikes == strike));
+        }
+        pool.apply_failure(0, FailureState::Suspect);
+        assert!(pool.is_quarantined(0), "a flapping shard is quarantined");
+        pool.apply_failure(0, FailureState::Suspended);
+        pool.apply_failure(0, FailureState::Suspect);
+        assert!(pool.is_quarantined(0), "no later failure downgrades quarantine");
+        pool.resume_seq(41);
+        pool.resume_seq(7);
+        assert_eq!(pool.next_seq(), 41);
     }
 
     #[test]

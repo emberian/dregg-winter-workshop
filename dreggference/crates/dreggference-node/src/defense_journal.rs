@@ -12,6 +12,9 @@
 //! There is deliberately no on-disk compaction: disk use grows by one frame per append, including
 //! replacement values for an existing key. Reload collapses duplicates and evicts older entries
 //! before returning, so the caller's defense cache does not inherit an unbounded replay allocation.
+//! Every record stays reachable through [`DefenseJournal::find_by_y_root`]: the journal indexes the
+//! `Y` root of each defense to the offset of its latest frame, so a defense the in-memory cache has
+//! evicted is read back (one seek, one frame) when a case names it.
 //! `y_tree` is derived data and is not serialized. It is rebuilt from canonical Y residues while
 //! decoding, so a reload cannot persist a tree that disagrees with `y_row_major`.
 
@@ -162,6 +165,8 @@ fn defenses_bytes(defenses: &[StreamWorkerDefense]) -> Result<usize, String> {
 
 pub(crate) struct DefenseJournal {
     file: File,
+    /// `Y` root of every journaled defense -> byte offset of the latest frame holding it.
+    by_y_root: BTreeMap<[u8; 32], u64>,
 }
 
 fn journal_header() -> [u8; HEADER_BYTES] {
@@ -245,6 +250,7 @@ impl DefenseJournal {
         }
 
         let mut replay = ReplayCache::new(max_entries, max_bytes);
+        let mut by_y_root = BTreeMap::new();
         let mut offset = HEADER_BYTES as u64;
         while offset < file_len {
             let remaining = file_len - offset;
@@ -308,6 +314,9 @@ impl DefenseJournal {
                     ));
                 }
             };
+            for defense in &defenses {
+                by_y_root.insert(defense.y_tree.root(), offset);
+            }
             replay
                 .insert(key, defenses)
                 .map_err(|e| format!("retain defense journal record at byte {offset}: {e}"))?;
@@ -315,7 +324,50 @@ impl DefenseJournal {
         }
 
         let records = replay.into_records()?;
-        Ok((Self { file }, records))
+        Ok((Self { file, by_y_root }, records))
+    }
+
+    /// The record holding a defense whose `Y` root is `y_root`, read back from disk. The frame is
+    /// re-verified (length bound, tag, canonical decode) before it is trusted.
+    pub(crate) fn find_by_y_root(
+        &mut self,
+        y_root: &[u8; 32],
+    ) -> Result<Option<(([u8; 32], u64), Vec<StreamWorkerDefense>)>, String> {
+        let Some(&offset) = self.by_y_root.get(y_root) else {
+            return Ok(None);
+        };
+        let record = self.read_frame_at(offset)?;
+        if !record.1.iter().any(|d| d.y_tree.root() == *y_root) {
+            return Err(format!("defense journal index names byte {offset}, which holds no such Y root"));
+        }
+        Ok(Some(record))
+    }
+
+    fn read_frame_at(&mut self, offset: u64) -> Result<(([u8; 32], u64), Vec<StreamWorkerDefense>), String> {
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek defense journal record at {offset}: {e}"))?;
+        let mut length = [0u8; LENGTH_BYTES];
+        self.file
+            .read_exact(&mut length)
+            .map_err(|e| format!("read defense journal record length at {offset}: {e}"))?;
+        let payload_len = u32::from_le_bytes(length) as usize;
+        if !(MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&payload_len) {
+            return Err(format!("invalid defense journal record length {payload_len} at byte {offset}"));
+        }
+        let mut payload = try_vec_with_capacity(payload_len, "record bytes")?;
+        payload.resize(payload_len, 0);
+        self.file
+            .read_exact(&mut payload)
+            .map_err(|e| format!("read defense journal payload at {offset}: {e}"))?;
+        let mut tag = [0u8; TAG_BYTES];
+        self.file
+            .read_exact(&mut tag)
+            .map_err(|e| format!("read defense journal tag at {offset}: {e}"))?;
+        if tag != record_tag(&length, &payload) {
+            return Err(format!("defense journal record checksum mismatch at byte {offset}"));
+        }
+        decode_record(&payload)
     }
 
     /// Append and durably sync one complete record. Any write or sync failure triggers a rollback
@@ -353,6 +405,9 @@ impl DefenseJournal {
                 message.push_str(&format!("; rollback sync failed: {e}"));
             }
             return Err(message);
+        }
+        for defense in defenses {
+            self.by_y_root.insert(defense.y_tree.root(), len_before);
         }
         Ok(())
     }
@@ -718,6 +773,39 @@ mod tests {
         assert_eq!(recovered[1].1.len(), 2);
         assert_same_defense(&defenses_b[0], &recovered[1].1[0]);
         assert_same_defense(&defenses_b[1], &recovered[1].1[1]);
+    }
+
+    /// A defense that replay evicted (here: a 2-entry budget, 5 records) is still found by its
+    /// `Y` root, both on the journal that appended it and on one reopened from disk.
+    #[test]
+    fn evicted_defense_is_found_on_disk_by_y_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let records: Vec<_> = (0..5u8)
+            .map(|i| (test_key(i, u64::from(i)), vec![test_defense(11 + u64::from(i), 1), test_defense(40 + u64::from(i), 2)]))
+            .collect();
+        let (mut journal, _) = DefenseJournal::open_with_budget(&path, 2, usize::MAX).unwrap();
+        for (key, defenses) in &records {
+            journal.append(*key, defenses).unwrap();
+        }
+        let oldest_batch = records[0].1[1].y_tree.root();
+        let (key, found) = journal.find_by_y_root(&oldest_batch).unwrap().unwrap();
+        assert_eq!(key, records[0].0);
+        assert_same_defense(&records[0].1[1], &found[1]);
+        drop(journal);
+
+        let (mut journal, recovered) = DefenseJournal::open_with_budget(&path, 2, usize::MAX).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered.iter().all(|(k, _)| *k != records[0].0));
+        let (key, found) = journal.find_by_y_root(&oldest_batch).unwrap().unwrap();
+        assert_eq!(key, records[0].0);
+        assert_same_defense(&records[0].1[0], &found[0]);
+        assert!(journal.find_by_y_root(&[0xEE; 32]).unwrap().is_none());
+        // Appending after a lookup still lands at the end of the file.
+        journal.append(test_key(9, 9), &[test_defense(99, 1)]).unwrap();
+        drop(journal);
+        let (_journal, recovered) = DefenseJournal::open(&path).unwrap();
+        assert_eq!(recovered.len(), 6);
     }
 
     #[test]
