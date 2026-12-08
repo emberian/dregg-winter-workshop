@@ -200,6 +200,7 @@ import all Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.CheckedSigning
 import all Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.DkgAndSigning
 import all Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.Ext6RabinField
 import all Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.ShamirAndSeedExpansion
+import all Qsag.Cred.BoundedCounterSplit
 import all Qsag.Cred.TabAllowance
 import all Qsag.Custody.CommitteeHandoffAndDealerlessDkg
 import all Qsag.Custody.CustodySuiteFull
@@ -621,6 +622,7 @@ run_cmd do
     `Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.DkgAndSigning,
     `Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.Ext6RabinField,
     `Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.ShamirAndSeedExpansion,
+    `Qsag.Cred.BoundedCounterSplit,
     `Qsag.Cred.TabAllowance,
     `Qsag.Custody.CommitteeHandoffAndDealerlessDkg,
     `Qsag.Custody.CustodySuiteFull,
@@ -961,3 +963,14 @@ run_cmd do
 #print axioms Qsag.Cred.TabAllowance.unilateral_worker_stitch_underpays_payee
 #print axioms Qsag.Cred.TabAllowance.payer_clock_single_phase_reclaim_steals_voucher
 #print axioms Qsag.Cred.TabAllowance.overlapping_sibling_grants_overcommit
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.reachable_inv
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.byzantine_payout_le_budget
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.totalSpent_le_budget
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.spend_comm
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.spend_frame
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.spend_decided_locally
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.reclaim_returns_exact
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.other_silo_step_preserves_slice
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.splitMany_inv
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.unchecked_reclaim_overdraws
+#print axioms Qsag.Cred.BoundedCounterSplit.Book.checked_reclaim_refuses
