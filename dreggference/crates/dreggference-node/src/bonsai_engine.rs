@@ -82,9 +82,10 @@ use crate::http_node::{HttpWorkerClient, STREAM_CRS};
 use crate::inference::{InferenceError, Ptq1MatrixWorker, SecurityTier};
 use crate::stream_dispute::{
     packed_row_open_statement, produce_signed_stream_receipt, Dispute58CourtOutcome,
-    PackedModelCommitments, PendingDispute58Evidence, PendingPackedDispute58Evidence,
-    SignedStreamQueryAuth, SignedStreamReceipt, StreamDisputeChallenger, StreamModelCommitments,
-    StreamWorkerDefense, WorkerCourtStrategy,
+    Ed448StreamReceiptExpectation, PackedModelCommitments, PendingDispute58Evidence,
+    PendingPackedDispute58Evidence, SignedStreamQueryAuth, SignedStreamReceipt,
+    StreamDisputeChallenger, StreamModelCommitments, StreamReceiptExpectation, StreamWorkerDefense,
+    WorkerCourtStrategy,
 };
 use crate::row_bucket::{pad_rows_repeat_last, pad_speculative_rows_to_bucket, RowBucket};
 use crate::slot_clock::SlotClock;
@@ -2406,10 +2407,15 @@ impl StreamDisputeRecorder {
         auth: &SignedStreamQueryAuth,
         receipt: &SignedStreamReceipt,
         resp: &StreamResponse,
+        expected: &StreamReceiptExpectation,
     ) -> Result<(), InferenceError> {
+        let r = &receipt.receipt;
         if resp.rows == 0
             || resp.b_star.len() != resp.rows.saturating_mul(resp.n_cols)
-            || u64::from(receipt.receipt.m_rows) != resp.rows as u64
+            || expected.m_rows as usize != resp.rows
+            || expected.model_id != self.cfg.model_id
+            || (r.worker, r.model_id, r.matrix_idx, r.m_rows)
+                != (expected.worker, expected.model_id, expected.matrix_idx, expected.m_rows)
         {
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
@@ -2694,10 +2700,14 @@ impl WorkerEd448ReceiptRecorder {
         auth: &WorkerQueryAuth,
         receipt: &WorkerStreamReceipt,
         resp: &StreamResponse,
+        expected: &Ed448StreamReceiptExpectation,
     ) -> Result<(), InferenceError> {
         if resp.rows == 0
             || resp.b_star.len() != resp.rows.saturating_mul(resp.n_cols)
-            || u64::from(receipt.m_rows) != resp.rows as u64
+            || expected.m_rows as usize != resp.rows
+            || expected.model_id != self.cfg.model_id
+            || (receipt.worker, receipt.model_id, receipt.matrix_idx, receipt.m_rows)
+                != (expected.worker, expected.model_id, expected.matrix_idx, expected.m_rows)
         {
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
@@ -2882,6 +2892,21 @@ impl InProcessStreamReinsPireBackend {
 
     pub fn dispute_recorder_mut(&mut self) -> Option<&mut StreamDisputeRecorder> {
         self.dispute.as_mut().map(|h| &mut h.recorder)
+    }
+
+    /// The worker key comes from the pinned in-process worker, not from the receipt under review.
+    /// Model/matrix/row metadata are the client's independently captured request coordinates.
+    pub fn expected_receipt_for(
+        &self,
+        evidence: &PendingDispute58Evidence,
+    ) -> Option<StreamReceiptExpectation> {
+        let hook = self.dispute.as_ref()?;
+        Some(StreamReceiptExpectation {
+            worker: hook.worker_sk.verifying_key().to_bytes(),
+            model_id: hook.recorder.cfg.model_id,
+            matrix_idx: evidence.matrix_idx,
+            m_rows: u32::try_from(evidence.query.rows).ok()?,
+        })
     }
 
     /// Build (and cache) canonical 2-level `Dispute58` `(W, H'_W)` commitments for `weight`,
@@ -3558,7 +3583,16 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                         &hook.receipt_pq,
                     )
                     .map_err(engine_err)?;
-                    if let Err(err) = hook.recorder.verify_receipt_pre_decrypt(&auth, &signed, &resp) {
+                    let expected = StreamReceiptExpectation {
+                        worker: hook.worker_sk.verifying_key().to_bytes(),
+                        model_id: hook.recorder.cfg.model_id,
+                        matrix_idx,
+                        m_rows: resp.rows as u32,
+                    };
+                    if let Err(err) = hook
+                        .recorder
+                        .verify_receipt_pre_decrypt(&auth, &signed, &resp, &expected)
+                    {
                         self.stats.rejected_queries += 1;
                         self.stats.rejected_sk_reads += st.session.sk_reads() - before_reads;
                         if let Some(ref mut tab) = self.tab_session {
@@ -3719,7 +3753,16 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                         &hook.receipt_pq,
                     )
                     .map_err(engine_err)?;
-                    if let Err(err) = hook.recorder.verify_receipt_pre_decrypt(&auth, &signed, &resp) {
+                    let expected = StreamReceiptExpectation {
+                        worker: hook.worker_sk.verifying_key().to_bytes(),
+                        model_id: hook.recorder.cfg.model_id,
+                        matrix_idx,
+                        m_rows: resp.rows as u32,
+                    };
+                    if let Err(err) = hook
+                        .recorder
+                        .verify_receipt_pre_decrypt(&auth, &signed, &resp, &expected)
+                    {
                         self.stats.rejected_queries += 1;
                         self.stats.rejected_sk_reads += sess.sk_reads() - before_reads;
                         if let Some(ref mut tab) = self.tab_session {
@@ -3936,6 +3979,12 @@ impl DisputeBackedStreamBackend {
         self.recorder().honest_evidence()
     }
 
+    pub fn expected_receipt_for(&self, evidence: &PendingDispute58Evidence) -> StreamReceiptExpectation {
+        self.inner
+            .expected_receipt_for(evidence)
+            .expect("DisputeBackedStreamBackend always has a pinned dispute worker")
+    }
+
     /// Drive a captured [`PendingDispute58Evidence`] bundle for `weight` all the way through
     /// `StreamDisputeChallenger` and the 2-round `(Coarse, Fine)` `Dispute58` court processor.
     #[allow(clippy::too_many_arguments)]
@@ -3951,12 +4000,14 @@ impl DisputeBackedStreamBackend {
         explicit_cell: Option<(usize, usize)>,
         force_case: Option<CaseKind>,
     ) -> Result<Dispute58CourtOutcome, InferenceError> {
+        let expected = self.expected_receipt_for(evidence);
         let commits = self.commitments_for(weight)?;
         let chal = evidence.challenger(&commits).map_err(engine_err)?;
         let observed_slot = self.recorder().cfg.current_slot;
         let max_skew = self.recorder().cfg.max_slot_skew;
         chal.drive_dispute58_court(
             evidence,
+            &expected,
             court_id,
             program_id,
             challenger,
@@ -4255,13 +4306,16 @@ fn packed_session_bind(
     tab: [u8; 32],
     session_id: &str,
     upload: &KskUpload,
+    min_slot: u64,
 ) -> Result<Option<SessionBind>, InferenceError> {
     let Some(key) = payer.and_then(|p| p.session_key.as_ref()) else {
         return Ok(None);
     };
     let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(upload))
         .ok_or_else(|| engine_err("non-canonical packed KSK residues"))?;
-    Ok(Some(SessionBind::sign_payer(tab, session_id, &ksk_root, key)))
+    Ok(Some(SessionBind::sign_payer_at(
+        tab, session_id, &ksk_root, min_slot, key,
+    )))
 }
 
 impl DrgBinTabPayer {
@@ -5026,11 +5080,13 @@ impl TcpDarkPouwWorkerBackend {
         let sid_num = st.next_packed_sid;
         st.next_packed_sid = sid_num.saturating_add(1);
         let session_id = format!("drgbin-packed-{sid_num}");
+        let min_slot = st.live_slot();
         let bind = packed_session_bind(
             st.tab_payer.as_ref(),
             st.packed_cfg.channel,
             &session_id,
             &session.upload()[0],
+            min_slot,
         )?;
         st.client
             .stage_packed_ksk_bin(
@@ -5140,6 +5196,7 @@ impl TcpDarkPouwWorkerBackend {
                             st.packed_cfg.channel,
                             &sid_str,
                             &upload_ksk,
+                            st.live_slot(),
                         )?;
                         st.client
                             .stage_packed_ksk_bin(
@@ -5999,18 +6056,16 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
                         return Err(engine_err("DPW1 malformed trailing WorkerStreamReceipt"));
                     }
                 };
-                if signed_stream.worker.0 != self.worker_info.worker_pubkey
-                    || signed_stream.model_id != rec.cfg.model_id
-                    || signed_stream.matrix_idx != matrix_idx
-                    || signed_stream.m_rows != sess_rows as u32
+                let expected = Ed448StreamReceiptExpectation {
+                    worker: Ed448VerifyingKey::from_bytes(self.worker_info.worker_pubkey)
+                        .map_err(|e| engine_err(format!("invalid pinned worker Ed448 key: {e}")))?,
+                    model_id: rec.cfg.model_id,
+                    matrix_idx,
+                    m_rows: sess_rows as u32,
+                };
+                if let Err(err) =
+                    rec.verify_receipt_pre_decrypt(&auth, &signed_stream, &resp, &expected)
                 {
-                    if use_wavefront {
-                        self.active_step = None;
-                    }
-                    self.stats.rejected_queries += 1;
-                    return Err(InferenceError::StreamRejected(StreamReject::Direct));
-                }
-                if let Err(err) = rec.verify_receipt_pre_decrypt(&auth, &signed_stream, &resp) {
                     if use_wavefront {
                         self.active_step = None;
                     }
@@ -10258,7 +10313,8 @@ pub(crate) mod tests {
             assert!(ev.receipt.verify_worker_sig());
             assert_eq!(ev.receipt.receipt.worker, worker_sk.verifying_key().to_bytes());
             assert!(ev.query.rows >= 3, "multi-token query must have >= 3 rows");
-            ev.verify_admissibility(50_002, 16).unwrap();
+            let expected = backend.expected_receipt_for(&ev);
+            ev.verify_admissibility(&expected, 50_002, 16).unwrap();
             assert!(!ev.to_summary().receipt_digest_hex.is_empty());
 
             // Verify `(w_mat_root, h_mat_root)` commitment parity against `dark_pouw::h_matrix_root_ntt`!
@@ -10306,6 +10362,7 @@ pub(crate) mod tests {
                 let sbf_out = chal
                     .drive_dispute58_on_litesvm(
                         &ev,
+                        &expected,
                         &mut svm,
                         court_id,
                         &challenger_kp,
@@ -10376,7 +10433,8 @@ pub(crate) mod tests {
             let ev = backend.pending_disputes()[0].clone();
             assert_eq!(ev.weight_name, "blk.2.ffn_gate.weight+blk.2.ffn_up.weight");
             assert_eq!(ev.sk_reads_at_capture, 0);
-            ev.verify_admissibility(50_002, 16).unwrap();
+            let expected = backend.expected_receipt_for(&ev);
+            ev.verify_admissibility(&expected, 50_002, 16).unwrap();
 
             // Case A has case_a_len = ell * n = 8 * 128 = 1024 -> 64 steps = 2 coarse chunks!
             // Hiding the +7 delta at global step 43 places it in chunk 1, local step 11.
@@ -10412,6 +10470,7 @@ pub(crate) mod tests {
                 let sbf_out = chal
                     .drive_dispute58_on_litesvm(
                         &ev,
+                        &expected,
                         &mut svm,
                         court_id,
                         &challenger_kp,
@@ -10587,6 +10646,7 @@ pub(crate) mod tests {
                     let sbf_out = chal
                         .drive_dispute58_on_litesvm(
                             &honest_ev,
+                            &backend.expected_receipt_for(&honest_ev),
                             &mut svm,
                             court_id,
                             &challenger_kp,
@@ -11498,7 +11558,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn dispute_recorder_rejects_forged_m_rows_and_forward_mtp_rejects_zero_rows() {
+    fn receipt_recorders_reject_wrong_identities_and_forward_mtp_rejects_zero_rows() {
         let mut seed = 0xD15A_9901u64;
         let w = synth_ptq1_weight("blk.0.attn_output.weight", 256, 128, 0.05, false, &mut seed);
         let run_cfg = BonsaiRunConfig {
@@ -11530,7 +11590,7 @@ pub(crate) mod tests {
             retain_honest_evidence: false,
         });
         let auth = recorder.sign_query_auth(&query, sess.upload()).unwrap();
-        let (mut signed, _) = produce_signed_stream_receipt(
+        let (signed, _) = produce_signed_stream_receipt(
             [0x99; 32],
             7,
             0,
@@ -11545,19 +11605,35 @@ pub(crate) mod tests {
             &crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk),
         )
         .unwrap();
-        // Honest receipt passes.
+        let expected = StreamReceiptExpectation {
+            worker: worker_sk.verifying_key().to_bytes(),
+            model_id: 7,
+            matrix_idx: 0,
+            m_rows: 4,
+        };
         recorder
-            .verify_receipt_pre_decrypt(&auth, &signed, &resp)
+            .verify_receipt_pre_decrypt(&auth, &signed, &resp, &expected)
             .expect("honest receipt");
 
-        // Re-sign with forged m_rows = 1 (resp has rows = 4): must be rejected pre-decrypt!
-        signed.receipt.m_rows = 1;
-        let signed = SignedStreamReceipt::sign(signed.receipt, &worker_sk);
-        let err = recorder
-            .verify_receipt_pre_decrypt(&auth, &signed, &resp)
-            .expect_err("forged m_rows must be rejected");
-        assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
-        assert_eq!(sess.sk_reads(), 0, "forged m_rows rejected with sk_reads == 0");
+        let stranger = SigningKey::from_bytes(&[0x43; 32]);
+        for field in 0..4 {
+            let mut wrong = signed;
+            match field {
+                0 => wrong.receipt.model_id += 1,
+                1 => wrong.receipt.matrix_idx += 1,
+                2 => wrong.receipt.m_rows = 1,
+                _ => {}
+            }
+            wrong = SignedStreamReceipt::sign(
+                wrong.receipt,
+                if field == 3 { &stranger } else { &worker_sk },
+            );
+            let err = recorder
+                .verify_receipt_pre_decrypt(&auth, &wrong, &resp, &expected)
+                .expect_err("wrong worker/model/matrix/rows must be rejected pre-decrypt");
+            assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
+        }
+        assert_eq!(sess.sk_reads(), 0, "wrong receipt identities rejected with sk_reads == 0");
 
         // forward_mtp with rows == 0 must return Err rather than underflowing `rows - 1`.
         let model = synth_bonsai_model(true, &mut seed);
@@ -12472,8 +12548,6 @@ pub(crate) mod tests {
             let run_cfg = BonsaiRunConfig {
                 security: SecurityTier::Everyday80,
                 stream_params_override: Some(stream_params),
-                cluster_genesis: [0u8; 32],
-                crs_epoch: 0,
                 chunk_w: 8,
                 decayed_ef: true,
                 act_bits: 10,
@@ -12611,9 +12685,17 @@ pub(crate) mod tests {
                 let commits = tcp_be.packed_commitments_for(trunk[0], packed_rows).unwrap();
                 let chal = honest_ev.challenger(&commits).unwrap();
                 assert_eq!(chal.locate_bad_cell(), None);
+                let expected = Ed448StreamReceiptExpectation {
+                    worker: Ed448VerifyingKey::from_bytes(worker_ed448_pk).unwrap(),
+                    model_id: honest_ev.model_id,
+                    matrix_idx: honest_ev.matrix_idx,
+                    m_rows: packed_rows as u32,
+                };
                 let out = chal
                     .drive_standalone_dispute58(
                         &honest_ev,
+                        &expected,
+                        &worker_ed25519_pk,
                         Address::new_from_array([0xEE; 32]),
                         50_020,
                         50_005,
@@ -12769,11 +12851,19 @@ pub(crate) mod tests {
         let commits0 = client.packed_commitments_for(w0, packed_rows).unwrap();
         let chal_a = ev_a.challenger(&commits0).unwrap();
         assert_eq!(chal_a.locate_bad_cell(), Some((3, 139)));
+        let expected_a = Ed448StreamReceiptExpectation {
+            worker: Ed448VerifyingKey::from_bytes(worker_ed448_pk).unwrap(),
+            model_id: ev_a.model_id,
+            matrix_idx: ev_a.matrix_idx,
+            m_rows: packed_rows as u32,
+        };
 
         // Uncooperative remote TCP worker (WithholdY -> WorkerTimeoutY -> SlashWorker)
         let out_timeout = chal_a
             .drive_standalone_dispute58(
                 &ev_a,
+                &expected_a,
+                &worker_ed25519_pk,
                 challenger,
                 70_010,
                 70_002,
@@ -12795,6 +12885,8 @@ pub(crate) mod tests {
         let out_a = chal_a
             .drive_standalone_dispute58(
                 &ev_a,
+                &expected_a,
+                &worker_ed25519_pk,
                 challenger,
                 70_020,
                 70_002,
@@ -12856,9 +12948,17 @@ pub(crate) mod tests {
         let commits1 = client.packed_commitments_for(w1, packed_rows).unwrap();
         let chal_b = ev_b.challenger(&commits1).unwrap();
         assert_eq!(chal_b.locate_bad_cell(), Some((5, 77)));
+        let expected_b = Ed448StreamReceiptExpectation {
+            worker: Ed448VerifyingKey::from_bytes(worker_ed448_pk).unwrap(),
+            model_id: ev_b.model_id,
+            matrix_idx: ev_b.matrix_idx,
+            m_rows: packed_rows as u32,
+        };
         let out_b = chal_b
             .drive_standalone_dispute58(
                 &ev_b,
+                &expected_b,
+                &worker_ed25519_pk,
                 challenger,
                 70_040,
                 70_002,

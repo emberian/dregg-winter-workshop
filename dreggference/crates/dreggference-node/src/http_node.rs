@@ -64,8 +64,8 @@ use crate::binwire::{
     QueryPackedCompactBinResp, SessionBind, SessionProof, StageKskBin, StagePackedKskBin,
     session_bind_message, DRGBIN_MAGIC,
     FLAG_COMPACT_BSTAR_ONLY, FLAG_HAS_D58_OPEN_SIGS, FLAG_HAS_ED448_RECEIPT, FLAG_MANIFEST_MATRIX,
-    FLAG_PACKED_MULTI_ROW, OP_CLAIM_TAB, OP_ERROR, OP_INFO, OP_PAY_TAB_TICK, OP_QUERY_COMPACT,
-    OP_QUERY_PACKED_COMPACT, OP_RESP_BIT, OP_STAGE_KSK, OP_STAGE_PACKED_KSK, OP_STREAM_PARAMS,
+    FLAG_PACKED_MULTI_ROW, OP_CLAIM_TAB, OP_ERROR, OP_INFO, OP_PAY_CHANNEL_VOUCHER, OP_PAY_TAB_TICK,
+    OP_QUERY_COMPACT, OP_QUERY_PACKED_COMPACT, OP_RESP_BIT, OP_STAGE_KSK, OP_STAGE_PACKED_KSK, OP_STREAM_PARAMS,
 };
 use crate::chain::{derive_ata, AccountInfoSummary, ChainClient, RpcChainClient};
 use crate::channel::{
@@ -89,6 +89,10 @@ use crate::stream_dispute::{
     PackedModelCommitments, SignedStreamReceipt, StreamModelCommitments, StreamWorkerDefense,
 };
 use crate::worker_ed448::{WorkerEd448Signer, WorkerSignerError, WorkerStreamReceipt};
+use crate::paychannel::{
+    channel_settlement_due, submit_channel_settlement, ChannelVoucherResponse, PayChannelRegistry,
+    DEFAULT_CHANNEL_SETTLE_THRESHOLD,
+};
 use crate::NodeError;
 
 const MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
@@ -105,6 +109,9 @@ const MAX_PRESTAGE_THREADS: usize = 8;
 /// Maximum cached sessions / escrows per worker before refusing new entries (memory cap).
 const MAX_SESSIONS: usize = 4096;
 const MAX_TABS: usize = 4096;
+/// How often the automatic PayChannel close watcher scans registered channels. At `400 ms` slots
+/// this is far inside the `4,320`-slot close grace.
+const CHANNEL_WATCH_POLL: Duration = Duration::from_secs(10);
 /// Staged sessions one escrow may hold; staging past it drops that escrow's least recently used.
 const MAX_SESSIONS_PER_TAB: usize = 256;
 /// Staged sessions are bounded by their resident upload plus worst-case prestaged-mask bytes,
@@ -120,6 +127,10 @@ const MAX_CLAIM_RPC_CALLS: usize = 2;
 const CHAIN_SLOT_CACHE_TTL: Duration = Duration::from_secs(4);
 const INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// A persistent connection gets five seconds to begin its next request after the previous answer.
+const KEEPALIVE_NEXT_REQ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Even a continuously active client must eventually release its pool thread and re-admit.
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
 /// Sessions an escrow may stage since its last verified tick: prestage compute is extended on
 /// this much credit and no more.
 const STAGE_CREDIT_SESSIONS: u32 = 16;
@@ -590,6 +601,22 @@ pub struct TabRegisterRequest {
     pub tab_hex: String,
 }
 
+/// Request payload for `POST /v1/channel/register`: read the `UserVault` at `vault_hex` and its
+/// `PayChannel` `channel_id_hex` from the chain, validate both program-owned PDAs, and serve that
+/// channel's cold Merkle PayWord vouchers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelRegisterRequest {
+    pub vault_hex: String,
+    pub channel_id_hex: String,
+}
+
+/// Request payload for `POST /v1/channel/voucher`: one wire-encoded cold Merkle PayWord voucher
+/// (`DVCH0002`; the Merkle `PayChannel` voucher format).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelVoucherRequest {
+    pub voucher_hex: String,
+}
+
 /// Request payload for `POST /v1/tab/qauth-key`: the escrow's payer binds the Ed448 key whose
 /// `WorkerQueryAuth` alone may spend the escrow.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -736,6 +763,9 @@ pub struct PoolDepositResponse {
     pub leaf_index: u32,
     pub pool_root_hex: String,
     pub next_leaf_index: u32,
+    /// `false` is a two-phase preparation response: submit the instruction, then repeat the request
+    /// after confirmation. An unconfirmed response never changes the worker's tree or liability.
+    pub confirmed: bool,
     pub deposit_ix_data_b64: String,
 }
 
@@ -1118,18 +1148,87 @@ struct PackedMatrixServer {
     case_a_len: u32,
 }
 
+type PackedGeometryKey = (usize, usize);
+
+struct PackedGeometry<V> {
+    value: V,
+    used: u64,
+}
+
+/// Four recently used shapes plus an operator-pinned subset. Client traffic can evict only an
+/// unpinned shape; in-flight users keep their `Arc` alive if their shape leaves the cache.
+struct PackedGeometryCache<V> {
+    entries: BTreeMap<PackedGeometryKey, PackedGeometry<V>>,
+    order: BTreeMap<u64, PackedGeometryKey>,
+    pinned: BTreeSet<PackedGeometryKey>,
+    clock: u64,
+}
+
+impl<V: Clone> PackedGeometryCache<V> {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+            pinned: BTreeSet::new(),
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: PackedGeometryKey) -> Option<V> {
+        let entry = self.entries.get_mut(&key)?;
+        self.order.remove(&entry.used);
+        self.clock += 1;
+        entry.used = self.clock;
+        self.order.insert(self.clock, key);
+        Some(entry.value.clone())
+    }
+
+    fn can_build(&self, key: PackedGeometryKey) -> bool {
+        self.entries.contains_key(&key)
+            || self.entries.len() < MAX_PACKED_GEOMETRIES
+            || self.order.values().any(|key| !self.pinned.contains(key))
+    }
+
+    fn keys(&self) -> Vec<PackedGeometryKey> {
+        self.entries.keys().copied().collect()
+    }
+
+    fn pin(&mut self, key: PackedGeometryKey) {
+        if self.entries.contains_key(&key) {
+            self.pinned.insert(key);
+        }
+    }
+
+    fn insert(&mut self, key: PackedGeometryKey, value: V) -> Result<(), String> {
+        if self.entries.contains_key(&key) {
+            self.get(key);
+            return Ok(());
+        }
+        if self.entries.len() >= MAX_PACKED_GEOMETRIES {
+            let victim = self
+                .order
+                .iter()
+                .find(|(_, candidate)| !self.pinned.contains(candidate))
+                .map(|(used, key)| (*used, *key))
+                .ok_or_else(|| "all packed geometries are pinned by the operator".to_string())?;
+            self.entries.remove(&victim.1);
+            self.order.remove(&victim.0);
+        }
+        self.clock += 1;
+        self.entries.insert(key, PackedGeometry { value, used: self.clock });
+        self.order.insert(self.clock, key);
+        Ok(())
+    }
+}
+
 struct MatrixSlot {
     weights: Ptq1MatrixWorker,
     stream: Option<Arc<StreamReinsPireServer>>,
     int_weight: Option<Arc<IntWeight>>,
     w_mat_root: Option<[u8; 32]>,
-    packed: Mutex<BTreeMap<(usize, usize), Arc<PackedMatrixServer>>>,
+    packed: Mutex<PackedGeometryCache<Arc<PackedMatrixServer>>>,
     /// Serializes expensive geometry construction and rechecks the cache after waiting.
     packed_build: Mutex<()>,
-}
-
-fn packed_geometry_allowed<V>(map: &BTreeMap<(usize, usize), V>, key: (usize, usize)) -> bool {
-    map.contains_key(&key) || map.len() < MAX_PACKED_GEOMETRIES
 }
 
 struct StagedSession {
@@ -1231,6 +1330,17 @@ impl<S> SessionTable<S> {
             return Err(format!("staged session reserves {bytes} bytes, above its byte budget"));
         }
         let key = (tab, session_id);
+        if tab == UNBILLED_TAB
+            && self
+                .slots
+                .get(&key)
+                .is_some_and(|occupied| occupied.ksk_root != ksk_root)
+        {
+            return Err(
+                "unbilled session_id is already occupied by different key material; choose a fresh name"
+                    .into(),
+            );
+        }
         self.remove(&key);
         while (tab != UNBILLED_TAB && self.of_tab(&tab).count() >= MAX_SESSIONS_PER_TAB)
             || self.bytes_of_tab(&tab).saturating_add(bytes) > MAX_SESSION_BYTES_PER_TAB
@@ -1563,6 +1673,8 @@ struct WorkerState {
     /// Registrations, verified ticks and bills of the escrows served, replayed at start so a
     /// crash loses no claimable tick and resets no `last_seq` (installed after replay).
     tab_journal: Mutex<Option<TabJournal>>,
+    /// Registered `UserVault`/`PayChannel` rails and their highest persisted cold Merkle vouchers.
+    pay_channels: Mutex<PayChannelRegistry>,
     tab_verifiers: Mutex<BTreeMap<(TabId, AllowanceId), TabAccount>>,
     anon_pools: Mutex<BTreeMap<[u8; 32], Arc<Mutex<AnonPoolLedger>>>>,
     /// Escrows with a pool thread asleep on a prestage ([`MAX_PRESTAGE_WAITERS`]).
@@ -1665,10 +1777,9 @@ impl WorkerState {
         }
     }
 
-    /// Admit new key material for `session_id` under the escrow `bind` proves. The proof is the
-    /// payer's signature over `(tab, session_id, ksk_root)` or the escrow's next unpaid tick; the
-    /// escrow must still be able to pay for a query and must not have used up its staging
-    /// credit. Runs before any prestage work.
+    /// Admit new key material for `session_id` under the escrow `bind` proves. Every proof form is
+    /// a payer signature over `(tab, session_id, ksk_root, min_slot)`; a tick additionally pays for
+    /// staging. Runs before any prestage work.
     fn admit_session(
         &self,
         session_id: &str,
@@ -1677,6 +1788,9 @@ impl WorkerState {
     ) -> Result<(), String> {
         let mut paid_ticks = 0u32;
         let now = self.serve_clock().map_err(|(_, msg)| msg)?;
+        if let Some(now) = now {
+            receipt_slot_at(now, bind.min_slot).map_err(|e| format!("stale session bind: {e}"))?;
+        }
         {
             let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
             let Some((_, acct)) = map
@@ -1686,25 +1800,21 @@ impl WorkerState {
                 return Err("no tick verifier is registered for this escrow".into());
             };
             acct.check_serving(now).map_err(|(_, msg)| msg)?;
+            let payer = acct
+                .payer
+                .and_then(|pk| VerifyingKey::from_bytes(&pk).ok())
+                .ok_or_else(|| "escrow has no Ed25519 payer key for session authentication".to_string())?;
+            let bind_msg = session_bind_message(&bind.tab, session_id, ksk_root, bind.min_slot);
             match &bind.proof {
                 SessionProof::Payer(sig) => {
-                    let payer = acct
-                        .payer
-                        .and_then(|pk| VerifyingKey::from_bytes(&pk).ok())
-                        .ok_or_else(|| {
-                            "escrow has no Ed25519 payer key on this worker: bind the session with a tick"
-                                .to_string()
-                        })?;
                     payer
-                        .verify_strict(
-                            &session_bind_message(&bind.tab, session_id, ksk_root),
-                            &Signature::from_bytes(sig),
-                        )
-                        .map_err(|_| {
-                            "session bind is not signed by the escrow's payer".to_string()
-                        })?;
+                        .verify_strict(&bind_msg, &Signature::from_bytes(sig))
+                        .map_err(|_| "session bind is not signed by the escrow's payer".to_string())?;
                 }
-                SessionProof::Tick(tick) => {
+                SessionProof::Tick { tick, payer_sig } => {
+                    payer
+                        .verify_strict(&bind_msg, &Signature::from_bytes(payer_sig))
+                        .map_err(|_| "tick session bind is not signed by the escrow's payer".to_string())?;
                     let local = local_tick(tick, acct.settled_tick)
                         .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
                     paid_ticks = acct
@@ -1723,7 +1833,7 @@ impl WorkerState {
             }
             acct.staged_unpaid += 1;
         }
-        if let (SessionProof::Tick(tick), true) = (&bind.proof, paid_ticks > 0) {
+        if let (SessionProof::Tick { tick, .. }, true) = (&bind.proof, paid_ticks > 0) {
             self.journal_tab(&TabRecord::Tick { frame: tick.to_wire_bytes() })
                 .map_err(|e| format!("tick verified but not persisted: {e}"))?;
         }
@@ -2361,8 +2471,9 @@ impl WorkerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
+            .into_iter()
             .filter(|(pr, _)| *pr == packed_rows)
-            .map(|(_, bc)| *bc)
+            .map(|(_, bc)| bc)
             .collect();
         if let Ok(bc) = self.resolve_packed_block_cols(idx, packed_rows, 0) {
             if !widths.contains(&bc) {
@@ -2652,16 +2763,16 @@ impl WorkerState {
             .w_mat_root
             .ok_or_else(|| format!("matrix {matrix_idx} has no Dispute58 W root"))?;
         let key = (packed_rows, block_cols);
-        if let Some(existing) = slot.packed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        if let Some(existing) = slot.packed.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
             return Ok((existing, iw));
         }
         let _build = slot.packed_build.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = slot.packed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        if let Some(existing) = slot.packed.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
             return Ok((existing, iw));
         }
-        if !packed_geometry_allowed(&slot.packed.lock().unwrap_or_else(|e| e.into_inner()), key) {
+        if !slot.packed.lock().unwrap_or_else(|e| e.into_inner()).can_build(key) {
             return Err(format!(
-                "matrix {matrix_idx} already caches {MAX_PACKED_GEOMETRIES} packed geometries"
+                "matrix {matrix_idx} caches only operator-pinned packed geometries"
             ));
         }
         let (layer, _mask_pub) = PackedStreamServerLayer::setup(
@@ -2690,8 +2801,8 @@ impl WorkerState {
             case_a_len,
         });
         let mut map = slot.packed.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(key).or_insert_with(|| Arc::clone(&built));
-        Ok((Arc::clone(entry), iw))
+        map.insert(key, Arc::clone(&built))?;
+        Ok((built, iw))
     }
 
     /// See [`Self::trigger_wavefront_prestage`] for `inline_fallback` and the result.
@@ -3077,12 +3188,84 @@ impl WorkerState {
             .fetch_add(u64::from(delta), Ordering::Relaxed);
         Ok(reply)
     }
+
+    /// Admit one cold Merkle PayWord voucher of a registered channel, after the registry has
+    /// persisted it. The acknowledgement has the same shape as a tab tick acknowledgement.
+    fn verify_channel_voucher_wire(&self, wire: &[u8]) -> Result<PayTabTickBinResp, String> {
+        let reply = self
+            .pay_channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit_voucher_wire(wire)?;
+        Ok(PayTabTickBinResp {
+            delta_ticks: reply.delta_ticks,
+            highest_tick: reply.highest_tick,
+            accrued_payout: reply.accrued_payout,
+        })
+    }
+
+    /// One watcher pass over every registered channel. A channel is settled when its owner has
+    /// started the close clock or when its unsettled payout reaches `threshold`.
+    fn scan_registered_pay_channels<C: ChainClient>(&self, chain: &mut C, threshold: u64) -> usize {
+        let items = self.pay_channels.lock().unwrap_or_else(|e| e.into_inner()).watch_items();
+        let mut settled = 0usize;
+        for item in items {
+            let channel_address = Address::new_from_array(item.channel_address);
+            let data = match chain.get_account_data(&channel_address) {
+                Ok(Some(data)) => data,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("[worker] PayChannel watcher read {channel_address}: {e}");
+                    continue;
+                }
+            };
+            let Some(chain_state) = dreggference_wire::pay_channel::PayChannel::unpack(&data) else {
+                continue;
+            };
+            let vault = item.vault;
+            let channel_id = item.channel_id;
+            let _ = self
+                .pay_channels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_chain_state(&vault, &channel_id, &chain_state);
+            let Some(voucher) = item.highest_voucher else { continue; };
+            if !channel_settlement_due(&chain_state, voucher.tick, threshold) {
+                continue;
+            }
+            match submit_channel_settlement(
+                chain,
+                &self.program_id,
+                &self.worker_kp,
+                &Address::new_from_array(vault),
+                &channel_id,
+                &voucher,
+            ) {
+                Ok(rep) => {
+                    if rep.claimed_ticks != 0 {
+                        if let Err(e) = self
+                            .pay_channels
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .mark_settled(&vault, &channel_id, rep.settled_tick)
+                        {
+                            eprintln!("[worker] PayChannel settlement persistence failed: {e}");
+                        }
+                        settled += 1;
+                    }
+                }
+                Err(e) => eprintln!("[worker] PayChannel settlement of {channel_address} failed: {e}"),
+            }
+        }
+        settled
+    }
 }
 
 pub struct WorkerHttpServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    channel_watcher: Option<JoinHandle<()>>,
     state: Arc<WorkerState>,
 }
 
@@ -3107,6 +3290,10 @@ impl WorkerHttpServer {
             .ed448_signer
             .as_ref()
             .map(|edcfg| edcfg.journal_path.with_extension("tabs"));
+        let channel_journal_path = cfg
+            .ed448_signer
+            .as_ref()
+            .map(|edcfg| edcfg.journal_path.with_extension("channels"));
         // The signer's exclusive journal lock also protects its companion defense journal: open
         // the companion only after that lock succeeds.
         let ed448_signer = match cfg.ed448_signer {
@@ -3187,7 +3374,7 @@ impl WorkerHttpServer {
                 stream,
                 int_weight,
                 w_mat_root,
-                packed: Mutex::new(BTreeMap::new()),
+                packed: Mutex::new(PackedGeometryCache::new()),
                 packed_build: Mutex::new(()),
             });
         }
@@ -3200,6 +3387,10 @@ impl WorkerHttpServer {
             .map(RpcChainClient::new)
             .transpose()
             .map_err(|e| NodeError::Http(e.to_string()))?;
+        let pay_channels = match channel_journal_path {
+            Some(path) => PayChannelRegistry::open(path).map_err(NodeError::Http)?,
+            None => PayChannelRegistry::new(),
+        };
         let state = Arc::new(WorkerState {
             program_id: cfg.program_id,
             model_id: cfg.model_id,
@@ -3228,6 +3419,7 @@ impl WorkerHttpServer {
             packed_defense_cache: Mutex::new(packed_defense_cache),
             defense_journal,
             tab_journal: Mutex::new(None),
+            pay_channels: Mutex::new(pay_channels),
             tab_verifiers: Mutex::new(BTreeMap::new()),
             anon_pools: Mutex::new(BTreeMap::new()),
             prestage_waiters: Mutex::new(BTreeSet::new()),
@@ -3281,10 +3473,37 @@ impl WorkerHttpServer {
             pool.shutdown();
         });
 
+        let channel_watcher = state.rpc_url.as_ref().map(|rpc_url| {
+            let rpc_url = rpc_url.clone();
+            let watcher_state = Arc::clone(&state);
+            let watcher_stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut last_scan = Instant::now()
+                    .checked_sub(CHANNEL_WATCH_POLL)
+                    .unwrap_or_else(Instant::now);
+                while !watcher_stop.load(Ordering::Relaxed) {
+                    if last_scan.elapsed() >= CHANNEL_WATCH_POLL {
+                        match RpcChainClient::new(&rpc_url) {
+                            Ok(mut rpc) => {
+                                watcher_state.scan_registered_pay_channels(
+                                    &mut rpc,
+                                    DEFAULT_CHANNEL_SETTLE_THRESHOLD,
+                                );
+                            }
+                            Err(e) => eprintln!("[worker] PayChannel watcher RPC setup failed: {e}"),
+                        }
+                        last_scan = Instant::now();
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            })
+        });
+
         Ok(Self {
             addr,
             stop,
             handle: Some(handle),
+            channel_watcher,
             state,
         })
     }
@@ -3327,6 +3546,11 @@ impl WorkerHttpServer {
             .map(|m_idx| {
                 let bc = st.resolve_packed_block_cols(m_idx, packed_rows, 0)?;
                 let _ = st.get_or_build_packed_server(m_idx, packed_rows, bc)?;
+                st.matrices[m_idx]
+                    .packed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pin((packed_rows, bc));
                 Ok(())
             })
             .collect();
@@ -3576,6 +3800,9 @@ impl WorkerHttpServer {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.channel_watcher.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -3646,7 +3873,21 @@ impl CaseDefenseSource for WorkerState {
     }
 }
 
+fn connection_read_budget(started: Instant, now: Instant, keepalive: bool) -> Option<Duration> {
+    let lifetime = MAX_CONNECTION_LIFETIME.checked_sub(now.saturating_duration_since(started))?;
+    if lifetime.is_zero() {
+        return None;
+    }
+    let request = if keepalive {
+        KEEPALIVE_NEXT_REQ_TIMEOUT
+    } else {
+        FRAME_READ_TIMEOUT
+    };
+    Some(request.min(lifetime))
+}
+
 fn serve_worker_connection(state: &Arc<WorkerState>, stream: TcpStream, permit: &Permit) {
+    let started = Instant::now();
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(FRAME_READ_TIMEOUT));
@@ -3663,14 +3904,22 @@ fn serve_worker_connection(state: &Arc<WorkerState>, stream: TcpStream, permit: 
         let Ok(mut writer) = reader.get_ref().stream.try_clone() else {
             return;
         };
+        let mut served = 0usize;
         loop {
-            reader.get_mut().reset(FRAME_READ_TIMEOUT);
+            let Some(budget) = connection_read_budget(started, Instant::now(), served > 0) else {
+                break;
+            };
+            reader.get_mut().reset(budget);
             let Ok(Some(frame)) = DrgBinFrame::read_from(&mut reader) else {
                 break;
             };
             permit.touch();
             let resp = handle_worker_bin_frame(state, frame);
             if resp.write_to(&mut writer).is_err() {
+                break;
+            }
+            served += 1;
+            if started.elapsed() >= MAX_CONNECTION_LIFETIME {
                 break;
             }
         }
@@ -3683,18 +3932,44 @@ fn serve_worker_connection(state: &Arc<WorkerState>, stream: TcpStream, permit: 
     let Ok(mut writer) = reader.get_ref().stream.try_clone() else {
         return;
     };
+    let mut served = 0usize;
     loop {
-        reader.get_mut().reset(FRAME_READ_TIMEOUT);
-        let Ok(Some(req)) = read_http_request_keepalive(&mut reader) else {
+        let Some(budget) = connection_read_budget(started, Instant::now(), served > 0) else {
+            let _ = write_http_response(
+                &mut writer,
+                "408 Request Timeout",
+                "application/json",
+                &err_json("connection lifetime expired"),
+                false,
+            );
             break;
+        };
+        reader.get_mut().reset(budget);
+        let req = match read_http_request_keepalive(&mut reader) {
+            Ok(Some(req)) => req,
+            Ok(None) => break,
+            Err(e) => {
+                if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                    let _ = write_http_response(
+                        &mut writer,
+                        "408 Request Timeout",
+                        "application/json",
+                        &err_json("keep-alive next-request deadline expired"),
+                        false,
+                    );
+                }
+                break;
+            }
         };
         permit.touch();
         let (status, ctype, resp_bytes) =
             handle_worker_http_req(state, &req.method, &req.path, &req.content_type, &req.body);
-        if write_http_response(&mut writer, status, ctype, &resp_bytes, req.keep_alive).is_err() {
+        let keep_alive = req.keep_alive && started.elapsed() < MAX_CONNECTION_LIFETIME;
+        if write_http_response(&mut writer, status, ctype, &resp_bytes, keep_alive).is_err() {
             break;
         }
-        if !req.keep_alive {
+        served += 1;
+        if !keep_alive {
             break;
         }
     }
@@ -3844,6 +4119,16 @@ fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgB
             ),
             Err(msg) => DrgBinFrame::error(sid, msg),
         },
+        OP_PAY_CHANNEL_VOUCHER => match state.verify_channel_voucher_wire(&frame.payload) {
+            Ok(ack) => DrgBinFrame::response(
+                sid,
+                OP_PAY_CHANNEL_VOUCHER,
+                0,
+                frame.matrix_idx,
+                ack.encode().to_vec(),
+            ),
+            Err(msg) => DrgBinFrame::error(sid, msg),
+        },
         other => DrgBinFrame::error(sid, format!("unknown DRGBIN01 opcode {other}")),
     }
 }
@@ -3986,6 +4271,89 @@ fn handle_tab_register(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
     }
 }
 
+fn decode_hex_vec(hex: &str) -> Result<Vec<u8>, String> {
+    let clean = hex.strip_prefix("0x").unwrap_or(hex);
+    if clean.len() % 2 != 0 || clean.len() > 2 * dreggference_wire::tab_voucher::merkle::MERKLE_VOUCHER_MAX_WIRE_BYTES {
+        return Err("invalid voucher hex length".into());
+    }
+    (0..clean.len() / 2)
+        .map(|i| u8::from_str_radix(&clean[2 * i..2 * i + 2], 16).map_err(|e| e.to_string()))
+        .collect()
+}
+
+/// Register the vault/channel pair named by `POST /v1/channel/register`, reading both accounts
+/// from the chain and checking their program ownership and canonical PDAs before serving them.
+fn handle_channel_register(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: ChannelRegisterRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let vault_arr = match hex_decode_fixed::<32>(&req.vault_hex) {
+        Ok(v) => v,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let channel_id = match hex_decode_fixed::<32>(&req.channel_id_hex) {
+        Ok(c) => c,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let Some(rpc) = state.rpc_client.clone() else {
+        return ("503 Service Unavailable", err_json("worker has no chain RPC configured"));
+    };
+    let Some(_rpc_permit) = ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS) else {
+        return ("429 Too Many Requests", err_json("worker chain-RPC concurrency budget exhausted"));
+    };
+    let vault = Address::new_from_array(vault_arr);
+    let channel = dreggference_sdk::pay_channel::pay_channel_pda(&state.program_id, &vault, &channel_id).0;
+    let vault_info = match rpc.get_account_info(&vault) {
+        Ok(Some(info)) => info,
+        Ok(None) => return ("404 Not Found", err_json(format!("UserVault {vault} missing on chain"))),
+        Err(e) => return ("502 Bad Gateway", err_json(e)),
+    };
+    let channel_info = match rpc.get_account_info(&channel) {
+        Ok(Some(info)) => info,
+        Ok(None) => return ("404 Not Found", err_json(format!("PayChannel {channel} missing on chain"))),
+        Err(e) => return ("502 Bad Gateway", err_json(e)),
+    };
+    let worker = state.worker_kp.pubkey();
+    let floor = state.min_unit_price.load(Ordering::Relaxed);
+    let reply = state
+        .pay_channels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .register(&state.program_id, &worker, &vault, &vault_info, &channel, &channel_info, floor);
+    match reply {
+        Ok(resp) => ("200 OK", serde_json::to_vec(&resp).unwrap()),
+        Err(msg) if msg.contains("already registered") => ("409 Conflict", err_json(msg)),
+        Err(msg) if msg.contains("close") || msg.contains("exhausted") => ("410 Gone", err_json(msg)),
+        Err(msg) => ("400 Bad Request", err_json(msg)),
+    }
+}
+
+/// Admit and durably persist one cold Merkle PayWord voucher.
+fn handle_channel_voucher(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let req: ChannelVoucherRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    let wire = match decode_hex_vec(&req.voucher_hex) {
+        Ok(w) => w,
+        Err(e) => return ("400 Bad Request", err_json(e)),
+    };
+    match state.verify_channel_voucher_wire(&wire) {
+        Ok(ack) => (
+            "200 OK",
+            serde_json::to_vec(&ChannelVoucherResponse {
+                delta_ticks: ack.delta_ticks,
+                highest_tick: ack.highest_tick,
+                accrued_payout: ack.accrued_payout,
+            })
+            .unwrap(),
+        ),
+        Err(msg) if msg.contains("unknown") => ("404 Not Found", err_json(msg)),
+        Err(msg) => ("400 Bad Request", err_json(msg)),
+    }
+}
+
 fn ureq_err_msg(e: ureq::Error) -> String {
     match e {
         ureq::Error::Status(code, resp) => {
@@ -4073,6 +4441,12 @@ fn handle_worker_json_req(
             }
         }
         ("POST", "/v1/tab/register") => handle_tab_register(state, body),
+        ("POST", "/v1/channel/register") => handle_channel_register(state, body),
+        ("POST", "/v1/channel/voucher") => handle_channel_voucher(state, body),
+        ("GET", "/v1/channel/backlog") => (
+            "200 OK",
+            serde_json::to_vec(&state.pay_channels.lock().unwrap_or_else(|e| e.into_inner()).backlog()).unwrap(),
+        ),
         ("POST", "/v1/tab/qauth-key") => handle_tab_qauth_key(state, body),
         ("POST", "/v1/tab/tick") => {
             let req: TabTickRequest = match serde_json::from_slice(body) {
@@ -4175,21 +4549,75 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         Ok(l) => l,
         Err(e) => return e,
     };
-    let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
     let qsag_ref = qsag_bytes
         .as_ref()
         .map(|(profile, raw)| (*profile, raw.as_slice()));
-    let (leaf_index, pool_root, deposit_ix) =
-        match guard.deposit_leaf(id_leaf, req.amount, qsag_ref) {
-            Ok(v) => v,
-            Err(e) => return (e.http_status(), err_json(e)),
-        };
-    let depth = guard.state().depth();
-    let denomination = guard.state().denomination();
-    let next_leaf_index = guard.state().next_leaf_index();
-    drop(guard);
+    let (
+        base_state,
+        mut candidate,
+        leaf_index,
+        candidate_root,
+        candidate_next,
+        deposit_ix,
+        depth,
+        denomination,
+        current_root,
+        current_next,
+    ) = {
+        let guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let base_state = guard.state().as_bytes().to_vec();
+        let mut candidate = guard.clone();
+        let (leaf_index, candidate_root, deposit_ix) =
+            match candidate.deposit_leaf(id_leaf, req.amount, qsag_ref) {
+                Ok(v) => v,
+                Err(e) => return (e.http_status(), err_json(e)),
+            };
+        (
+            base_state,
+            candidate.clone(),
+            leaf_index,
+            candidate_root,
+            candidate.state().next_leaf_index(),
+            deposit_ix,
+            guard.state().depth(),
+            guard.state().denomination(),
+            guard.state().current_root(),
+            guard.state().next_leaf_index(),
+        )
+    };
 
     let (pool_pda, _) = anon_pool_pda(&state.program_id, &pool_id);
+    let mut confirmed = false;
+    if let Some(rpc) = state.rpc_client.as_ref() {
+        match rpc.get_account_info(&pool_pda) {
+            Ok(Some(info)) if info.owner == state.program_id => {
+                confirmed = AnonPoolState::load_strict(info.data.as_slice())
+                    .is_some_and(|chain| chain.as_bytes() == candidate.state().as_bytes());
+            }
+            Ok(_) => {}
+            Err(e) => return ("502 Bad Gateway", err_json(format!("pool confirmation RPC: {e}"))),
+        }
+    }
+    #[cfg(any(test, feature = "fault-injection"))]
+    if state.offline_pool_open() {
+        // Explicit offline integration mode emulates the already-confirmed chain account.
+        confirmed = true;
+    }
+    if confirmed {
+        let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.state().as_bytes() != base_state.as_slice() {
+            return (
+                "409 Conflict",
+                err_json("pool changed while confirming deposit; repeat the confirmation request"),
+            );
+        }
+        std::mem::swap(&mut *guard, &mut candidate);
+    }
+    let (pool_root, next_leaf_index) = if confirmed {
+        (candidate_root, candidate_next)
+    } else {
+        (current_root, current_next)
+    };
     let (pool_vault_pda, _) = anon_pool_vault_pda(&state.program_id, &pool_id);
     let resp = PoolDepositResponse {
         pool_id_hex: hex_encode(&pool_id),
@@ -4200,9 +4628,10 @@ fn handle_pool_deposit(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         leaf_index,
         pool_root_hex: hex_encode(&pool_root),
         next_leaf_index,
+        confirmed,
         deposit_ix_data_b64: BASE64.encode(&deposit_ix.data),
     };
-    ("200 OK", serde_json::to_vec(&resp).unwrap())
+    (if confirmed { "200 OK" } else { "202 Accepted" }, serde_json::to_vec(&resp).unwrap())
 }
 
 fn respond_pool_merkle_proof(
@@ -5192,6 +5621,15 @@ mod tests {
         assert!(table.get(&other, "s").is_none());
         assert_eq!(table.get(&paid, "s").as_deref(), Some(&1));
         assert_eq!(table.slots.len(), table.order.len());
+
+        table.insert(UNBILLED_TAB, "shared-name".into(), [9; 32], Arc::new(9), 1).unwrap();
+        assert!(
+            table
+                .insert(UNBILLED_TAB, "shared-name".into(), [10; 32], Arc::new(10), 1)
+                .is_err(),
+            "one unbilled client cannot replace another client's staged key"
+        );
+        assert!(table.holds(&UNBILLED_TAB, "shared-name", &[9; 32]));
     }
 
     #[test]
@@ -5232,14 +5670,44 @@ mod tests {
     }
 
     #[test]
-    fn packed_geometry_cache_admits_only_four_distinct_builds() {
-        let mut geometries = BTreeMap::new();
+    fn packed_geometry_cache_evicts_lru_but_never_operator_pins() {
+        let mut geometries = PackedGeometryCache::new();
         for key in (0..MAX_PACKED_GEOMETRIES).map(|i| (i + 1, 1)) {
-            assert!(packed_geometry_allowed(&geometries, key));
-            geometries.insert(key, ());
+            geometries.insert(key, key.0).unwrap();
         }
-        assert!(packed_geometry_allowed(&geometries, (1, 1)));
-        assert!(!packed_geometry_allowed(&geometries, (99, 1)));
+        assert_eq!(geometries.get((1, 1)), Some(1));
+        geometries.insert((99, 1), 99).unwrap();
+        assert_eq!(geometries.get((2, 1)), None, "the least recently used shape is evicted");
+        assert_eq!(geometries.get((1, 1)), Some(1));
+        assert_eq!(geometries.get((99, 1)), Some(99));
+        assert_eq!(geometries.entries.len(), MAX_PACKED_GEOMETRIES);
+
+        let mut pinned = PackedGeometryCache::new();
+        for key in (0..MAX_PACKED_GEOMETRIES).map(|i| (i + 1, 1)) {
+            pinned.insert(key, key.0).unwrap();
+            pinned.pin(key);
+        }
+        assert!(!pinned.can_build((99, 1)));
+        assert!(pinned.insert((99, 1), 99).is_err());
+        assert_eq!(pinned.entries.len(), MAX_PACKED_GEOMETRIES);
+    }
+
+    #[test]
+    fn keepalive_budget_is_short_and_absolute_lifetime_cannot_be_touched_forward() {
+        let started = Instant::now();
+        assert_eq!(
+            connection_read_budget(started, started + Duration::from_secs(1), true),
+            Some(KEEPALIVE_NEXT_REQ_TIMEOUT)
+        );
+        assert_eq!(
+            connection_read_budget(
+                started,
+                started + MAX_CONNECTION_LIFETIME - Duration::from_secs(1),
+                false,
+            ),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(connection_read_budget(started, started + MAX_CONNECTION_LIFETIME, true), None);
     }
 
     #[test]
@@ -5686,6 +6154,20 @@ mod tests {
         let passkey_1 = TestPasskey::new(0x17);
         let passkey_2 = TestPasskey::new(0x29);
 
+        let unconfirmed = client
+            .pool_deposit(&PoolDepositRequest {
+                pool_id_hex: hex_encode(&pool_id),
+                id_leaf_hex: hex_encode(&[0xEE; 32]),
+                amount: denomination,
+                funding_mode: "direct".into(),
+                qsag_spend_ix_b64: None,
+                qsag_profile: None,
+            })
+            .unwrap();
+        assert!(!unconfirmed.confirmed);
+        assert_eq!(srv.anon_pool_state(&pool_id).unwrap().next_leaf_index(), 0);
+        srv.set_offline_pool_open(true);
+
         // 1. Honest direct deposit of user 1's identity leaf over HTTP.
         let leaf_1 = passkey_1.id_leaf(&pool_id);
         let dep_1 = client
@@ -5699,6 +6181,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(dep_1.leaf_index, 0);
+        assert!(dep_1.confirmed);
         assert_eq!(dep_1.depth, depth);
         assert_eq!(dep_1.denomination, denomination);
 
@@ -5726,6 +6209,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(dep_2.leaf_index, 1);
+        assert!(dep_2.confirmed);
+        srv.set_offline_pool_open(false);
 
         // 3. Fetch Merkle inclusion proof for leaf 0 over HTTP (`GET /v1/pool/merkle-proof`).
         let proof_resp = client.pool_merkle_proof(&pool_id, 0).unwrap();
@@ -5769,8 +6254,8 @@ mod tests {
             expiry_epoch: 10,
         };
         let (bundle, pq_sig_1) = passkey_1.prove_pool_bundle(
-            program,
-pk_chan,
+            program_id,
+            pk_chan,
             1,
             scope,
             pool_id,
@@ -5785,7 +6270,7 @@ pk_chan,
                 .verify_in(
                     ANON_POOL_FAST_DEPTH,
                     &pool_id,
-                    &DelegationDeployment::new(program.to_bytes(), [0xF0; 32]),
+                    &DelegationDeployment::new(program_id.to_bytes(), [0xF0; 32]),
                 )
                 .is_err(),
             "a proof for this cluster must not verify under another genesis"
@@ -6004,8 +6489,8 @@ pk_chan,
             expiry_epoch: 10,
         };
         let (double_spend_bundle, double_spend_pq_sig) = passkey_1.prove_pool_bundle(
-            program,
-pk_chan_1b,
+            program_id,
+            pk_chan_1b,
             1,
             scope_1b,
             pool_id,
@@ -6057,8 +6542,8 @@ pk_chan_1b,
             expiry_epoch: 10,
         };
         let (bad_depth_bundle, bad_depth_pq_sig) = passkey_2.prove_pool_bundle(
-            program,
-pk_chan_2,
+            program_id,
+            pk_chan_2,
             1,
             scope_2,
             pool_id,
@@ -6093,8 +6578,8 @@ pk_chan_2,
         let unknown_root =
             pool_merkle_root(&passkey_2.id_leaf(&pool_id), &fake_sibs, &proof_resp.merkle_dirs);
         let (bad_root_bundle, bad_root_pq_sig) = passkey_2.prove_pool_bundle(
-            program,
-pk_chan_2,
+            program_id,
+            pk_chan_2,
             1,
             scope_2,
             pool_id,
@@ -6131,8 +6616,8 @@ pk_chan_2,
             .collect();
         let redel_nonce = redelegation_ticket_nonce(&pool_id, &scope_2.channel_id, 1);
         let (redel_bundle, redel_pq_sig) = passkey_2.prove_pool_bundle(
-            program,
-pk_chan_2,
+            program_id,
+            pk_chan_2,
             1,
             scope_2,
             pool_id,
@@ -6248,8 +6733,8 @@ pk_chan_2,
             expiry_epoch: 5,
         };
         let (bundle, pq_sig) = passkey.prove_pool_bundle(
-            program,
-pk_chan,
+            program_id,
+            pk_chan,
             1,
             scope,
             pool_id,
@@ -6440,8 +6925,8 @@ pk_chan,
         };
         let spend_nonce = hex_decode_fixed::<32>(&proof_5.spend_ticket_nonce_hex).unwrap();
         let (bundle, pq_sig) = passkey_ckpt.prove_pool_bundle(
-            program,
-pk_chan,
+            program_id,
+            pk_chan,
             1,
             scope,
             pool_id,

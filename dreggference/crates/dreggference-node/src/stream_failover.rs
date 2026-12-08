@@ -43,11 +43,12 @@
 //! goes to the [`PendingSlashOutbox`]; [`SlashEvidence::package`] builds the `Dispute58`
 //! `OPEN_BOND_DISPUTE` arguments. If every cell matches, the sketch was at fault and the worker is
 //! live again. Timeouts, transport errors, and staging failures make the worker suspect: after a
-//! cooldown that doubles with each consecutive strike, a successful reconnect and fresh stage
-//! re-admit it. Strikes reset only on a verified answer; [`MAX_SUSPECT_STRIKES`] consecutive strikes
-//! quarantine a flapping worker permanently. A receipt that does not bind the client's query, a
-//! malformed response, or a located sketch fault quarantines the worker permanently, and no later
-//! judgement or recovery brings a quarantined worker back.
+//! cooldown that doubles with each strike, a successful reconnect and fresh stage re-admit it.
+//! Strikes reset on a verified answer and decay after a quiet period longer than every recovery
+//! cooldown, so unrelated standby blips do not accumulate forever. [`MAX_SUSPECT_STRIKES`] failures
+//! in one active episode quarantine a flapping worker permanently. A receipt that does not bind the
+//! client's query, a malformed response, or a located sketch fault quarantines the worker
+//! permanently, and no later judgement, recovery, or strike decay brings a quarantined worker back.
 //!
 //! # Slots
 //!
@@ -88,8 +89,8 @@ use crate::worker_ed448::{WorkerQueryAuth, WorkerReceiptError, WorkerStreamRecei
 
 pub mod colshard;
 
-/// Consecutive transient failures (timeouts, transport, staging, slot skew) after which a worker
-/// that never answers verifiably is quarantined as [`QuarantineReason::Flapping`].
+/// Transient failures (timeouts, transport, staging, slot skew) in one failure episode after which a
+/// worker that never answers verifiably is quarantined as [`QuarantineReason::Flapping`].
 pub const MAX_SUSPECT_STRIKES: u32 = 5;
 
 /// Greatest cooldown multiplier (`2^4`) for a repeatedly suspect worker.
@@ -99,9 +100,16 @@ const MAX_COOLDOWN_SHIFT: u32 = 4;
 /// including `issued_slot >= QAUTH.min_slot`, still applies.
 pub(crate) const SLOT_WINDOW_PROBE_SKEW: u64 = u64::MAX / 4;
 
-/// Cooldown for a suspect with `strikes` consecutive strikes: `base * 2^(strikes - 1)`, capped.
+/// Cooldown for a suspect with `strikes` strikes in this episode: `base * 2^(strikes - 1)`, capped.
 pub(crate) fn suspect_cooldown(base: Duration, strikes: u32) -> Duration {
     base.saturating_mul(1u32 << strikes.saturating_sub(1).min(MAX_COOLDOWN_SHIFT))
+}
+
+/// A strike older than twice the greatest recovery cooldown belongs to an earlier failure episode.
+/// Every cooldown between timely repeated failures is shorter than this window, so those failures
+/// still accumulate through permanent flapping quarantine.
+fn strike_decay_window(base: Duration) -> Duration {
+    suspect_cooldown(base, MAX_SUSPECT_STRIKES).saturating_mul(2)
 }
 
 /// Authentication and signed-receipt scheme used between [`GrieflessStreamWorkerPool`] and its
@@ -664,11 +672,34 @@ struct WorkerSlot<S: StreamAuthScheme> {
     lane: Option<mpsc::Sender<LaneCmd<S>>>,
     /// In-flight abandoned work (e.g. a lost hedge) still executing on this worker's lane.
     abandoned: Option<AbandonedOp>,
-    /// Consecutive transient failures; survives re-admission and resets only on a verified answer.
+    /// Transient failures in the current episode; reset by a verified answer or quiet-period decay.
     strikes: u32,
+    /// Last transient failure, retained across re-admission so idle standby strikes can age out.
+    last_strike: Option<Instant>,
 }
 
 impl<S: StreamAuthScheme> WorkerSlot<S> {
+    fn decay_strikes(&mut self, cooldown: Duration, now: Instant) {
+        if matches!(self.state, WorkerState::Quarantined(_)) {
+            return;
+        }
+        if self
+            .last_strike
+            .is_some_and(|at| now.saturating_duration_since(at) >= strike_decay_window(cooldown))
+        {
+            self.strikes = 0;
+            self.last_strike = None;
+        }
+    }
+
+    fn stage_succeeded(&mut self, cooldown: Duration) {
+        self.decay_strikes(cooldown, Instant::now());
+    }
+
+    fn verified_answer(&mut self) {
+        self.strikes = 0;
+        self.last_strike = None;
+    }
     fn ensure_lane(&mut self) -> &mpsc::Sender<LaneCmd<S>> {
         if self.lane.is_none() {
             let (tx, rx) = mpsc::channel::<LaneCmd<S>>();
@@ -772,6 +803,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                 lane: None,
                 abandoned: None,
                 strikes: 0,
+                last_strike: None,
             })
             .collect();
         Self {
@@ -1114,6 +1146,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
             match srx.recv_timeout(self.cfg.deadline) {
                 Ok(Ok(())) => {
                     self.stats.upload_bytes += session.upload_bytes() as u64;
+                    self.workers[i].stage_succeeded(self.cfg.suspect_cooldown);
                     self.workers[i].staged = Some(StagedSession { id, session, used_layers: BTreeSet::new() });
                 }
                 Ok(Err(e)) => self.quarantine(i, QuarantineReason::StageFailed(e)),
@@ -1158,6 +1191,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                 Ok((i, Ok(()))) => {
                     if let Some((id, session)) = pending.remove(&i) {
                         self.stats.upload_bytes += session.upload_bytes() as u64;
+                        self.workers[i].stage_succeeded(self.cfg.suspect_cooldown);
                         self.workers[i].staged = Some(StagedSession { id, session, used_layers: BTreeSet::new() });
                     }
                 }
@@ -1382,6 +1416,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
         match rx.recv_timeout(self.cfg.deadline) {
             Ok(Ok(())) => {
                 self.stats.upload_bytes += session.upload_bytes() as u64;
+                self.workers[i].stage_succeeded(self.cfg.suspect_cooldown);
                 Ok(Ok(StagedSession { id, session, used_layers: BTreeSet::new() }))
             }
             Ok(Err(e)) => Ok(Err(QuarantineReason::StageFailed(e))),
@@ -1536,7 +1571,8 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                 return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected(e)), None));
             }
             self.stats.slot_refreshes += 1;
-            let refreshed = self.slot_clock.as_ref().map_or(slot, |c| c.refresh().max(slot));
+            // An RPC answer may clamp a future-dated clock outlier; do not restore the old local slot.
+            let refreshed = self.slot_clock.as_ref().map_or(slot, |c| c.refresh());
             if S::verify_receipt_against_auth(&reply.receipt, &a.auth, &reply.resp, refreshed, self.cfg.max_skew)
                 .is_err()
             {
@@ -1555,7 +1591,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
         match verdict {
             Ok(output) => {
                 self.stats.sk_reads += reads_delta;
-                self.workers[wslot].strikes = 0;
+                self.workers[wslot].verified_answer();
                 staged.used_layers.insert(lp.layer);
                 let record = AttemptRecord {
                     worker: key,
@@ -1658,7 +1694,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
 
     /// Re-admit only suspects whose cooldown (doubling per strike) elapsed and whose transport
     /// reconnect and fresh stage both succeed. A failed probe starts a new cooldown and adds a strike;
-    /// re-admission keeps the strikes until a verified answer.
+    /// re-admission keeps recent strikes until a verified answer, while old ones age out on staging.
     fn recover_suspects(&mut self) -> Result<(), FailoverError<S>> {
         let now = Instant::now();
         let cooldown = self.cfg.suspect_cooldown;
@@ -1697,18 +1733,21 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
         }
         self.workers[i].abandoned = None;
         self.workers[i].lane = None;
+        let now = Instant::now();
+        self.workers[i].decay_strikes(self.cfg.suspect_cooldown, now);
         let w = &mut self.workers[i];
         // Quarantine is permanent: a later transient failure (a lost hedge timing out) never
-        // downgrades it to suspect.
+        // downgrades it to suspect, and decay_strikes returns early for this state.
         if !matches!(w.state, WorkerState::Quarantined(_)) {
             w.state = if Self::is_permanent(&reason) {
                 WorkerState::Quarantined(reason)
             } else {
                 w.strikes = w.strikes.saturating_add(1);
+                w.last_strike = Some(now);
                 if w.strikes >= MAX_SUSPECT_STRIKES {
                     WorkerState::Quarantined(QuarantineReason::Flapping { strikes: w.strikes })
                 } else {
-                    WorkerState::Suspect { reason, since: Instant::now() }
+                    WorkerState::Suspect { reason, since: now }
                 }
             };
         }

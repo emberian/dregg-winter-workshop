@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::proof_freivalds::weight_digest_i8;
@@ -258,8 +258,74 @@ fn read_dpw_frame_bounded<R: Read>(
     r: &mut R,
     max_len: usize,
 ) -> Result<(u32, Vec<u8>), InferenceError> {
+    read_dpw_frame_bounded_at(r, max_len, Instant::now() + DPW_DEFAULT_IO_TIMEOUT)
+}
+
+fn read_dpw_frame_bounded_at<R: Read>(
+    r: &mut R,
+    max_len: usize,
+    deadline: Instant,
+) -> Result<(u32, Vec<u8>), InferenceError> {
+    read_dpw_frame_bounded_inner(r, max_len, deadline, Instant::now, |_, _| Ok(()))
+}
+
+fn read_dpw_stream_frame_bounded(
+    stream: &mut DpwPackedStream,
+    max_len: usize,
+) -> Result<(u32, Vec<u8>), InferenceError> {
+    read_dpw_frame_bounded_inner(
+        stream,
+        max_len,
+        Instant::now() + DPW_DEFAULT_IO_TIMEOUT,
+        Instant::now,
+        |stream, remaining| stream.set_read_timeout(Some(remaining)),
+    )
+}
+
+fn read_dpw_exact_deadline<R: Read>(
+    r: &mut R,
+    mut buf: &mut [u8],
+    deadline: Instant,
+    now: &mut impl FnMut() -> Instant,
+    prepare_read: &mut impl FnMut(&mut R, Duration) -> std::io::Result<()>,
+) -> Result<(), InferenceError> {
+    while !buf.is_empty() {
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return Err(client_err("DPW1 frame read deadline exceeded"));
+        }
+        prepare_read(r, remaining)?;
+        match r.read(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "DPW1 frame ended before its declared length",
+                )
+                .into());
+            }
+            Ok(n) => {
+                let (_, rest) = buf.split_at_mut(n);
+                buf = rest;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+        if now() >= deadline {
+            return Err(client_err("DPW1 frame read deadline exceeded"));
+        }
+    }
+    Ok(())
+}
+
+fn read_dpw_frame_bounded_inner<R: Read>(
+    r: &mut R,
+    max_len: usize,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut prepare_read: impl FnMut(&mut R, Duration) -> std::io::Result<()>,
+) -> Result<(u32, Vec<u8>), InferenceError> {
     let mut hdr = [0u8; 16];
-    r.read_exact(&mut hdr)?;
+    read_dpw_exact_deadline(r, &mut hdr, deadline, &mut now, &mut prepare_read)?;
     let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
     if magic != DPW_WIRE_MAGIC {
         return Err(client_err(format!("DPW1 bad frame magic 0x{magic:08x}")));
@@ -281,7 +347,13 @@ fn read_dpw_frame_bounded<R: Read>(
         let step = remaining.min(DPW_READ_CHUNK_BYTES);
         let old_len = payload.len();
         payload.resize(old_len + step, 0);
-        r.read_exact(&mut payload[old_len..old_len + step])?;
+        read_dpw_exact_deadline(
+            r,
+            &mut payload[old_len..old_len + step],
+            deadline,
+            &mut now,
+            &mut prepare_read,
+        )?;
         remaining -= step;
     }
     Ok((msg_type, payload))
@@ -1079,7 +1151,7 @@ impl DpwPackedGpuClient {
             hello.extend_from_slice(&DPW_HELLO_FLAG_COMPACT_RECEIPTS.to_le_bytes());
         }
         write_dpw_frame(&mut stream, DPW_MSG_HELLO, &hello)?;
-        let (rtype, reply) = read_dpw_frame_bounded(&mut stream, DPW_MAX_CTRL_FRAME_BYTES)?;
+        let (rtype, reply) = read_dpw_stream_frame_bounded(&mut stream, DPW_MAX_CTRL_FRAME_BYTES)?;
         if rtype == DPW_MSG_ERROR {
             return Err(client_err(format!(
                 "DPW1 HELLO refused: {}",
@@ -1228,7 +1300,7 @@ impl DpwPackedGpuClient {
 
     fn read_frame_checked(&mut self, max_len: usize) -> Result<(u32, Vec<u8>), InferenceError> {
         self.ensure_connected()?;
-        match read_dpw_frame_bounded(&mut self.stream, max_len) {
+        match read_dpw_stream_frame_bounded(&mut self.stream, max_len) {
             Ok(v) => Ok(v),
             Err(err) => {
                 self.mark_broken();
@@ -1289,6 +1361,14 @@ impl DpwPackedGpuClient {
         mut payer: DpwPackedTabPayer,
         max_step_ticks: u32,
     ) -> Result<DpwTabAttachAck, InferenceError> {
+        if let Some(qauth) = &self.cfg.qauth {
+            if qauth.fee_per_query != payer.fee_per_query {
+                return Err(client_err(format!(
+                    "tab fee_per_query mismatch: QAUTH declares {}, payer charges {}",
+                    qauth.fee_per_query, payer.fee_per_query
+                )));
+            }
+        }
         if !self.cfg.allow_unbacked_dev_payment {
             if self.cfg.qauth.is_none() {
                 return Err(client_err(
@@ -1892,15 +1972,16 @@ impl DpwPackedGpuClient {
         }
 
         // 1. Strict pre-decrypt Ed448 WorkerReceipt verification (sk_reads == 0!).
-        let expected_manifest = self
-            .cfg
-            .expected_manifest_root
-            .unwrap_or(req.expected_group_manifest_root);
+        // A global pin is additive: it never replaces this group's own manifest commitment.
         let expected_b_star_sha256: [u8; 32] =
             Sha256::digest(&resp_bytes[8..resp_bytes.len() - 32]).into();
         if !worker_receipt.verify_strict()
             || worker_receipt.worker_pubkey != self.worker_info.worker_pubkey
-            || worker_receipt.manifest_root != expected_manifest
+            || self
+                .cfg
+                .expected_manifest_root
+                .is_some_and(|pin| worker_receipt.manifest_root != pin)
+            || worker_receipt.manifest_root != req.expected_group_manifest_root
             || worker_receipt.layer_idx != req.plp.base.layer
             || worker_receipt.query_sha256 != prep.query_sha256
             || worker_receipt.b_star_sha256 != expected_b_star_sha256
@@ -2675,6 +2756,79 @@ mod tests {
     };
     use dreggference_wire::col_dispute::dispute58::host::build_y58_tree;
 
+    #[test]
+    fn dpw_frame_deadline_bounds_each_dripped_read_across_header_and_payload() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct DripReader {
+            wire: Vec<u8>,
+            pos: usize,
+            clock: Rc<Cell<Instant>>,
+        }
+
+        impl Read for DripReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if out.is_empty() || self.pos == self.wire.len() {
+                    return Ok(0);
+                }
+                out[0] = self.wire[self.pos];
+                self.pos += 1;
+                self.clock.set(self.clock.get() + Duration::from_millis(1));
+                Ok(1)
+            }
+        }
+
+        let mut wire = Vec::new();
+        write_dpw_frame(&mut wire, DPW_MSG_OK, b"four").unwrap();
+        assert_eq!(wire.len(), 20);
+        let start = Instant::now();
+        let clock = Rc::new(Cell::new(start));
+        let mut drip = DripReader {
+            wire: wire.clone(),
+            pos: 0,
+            clock: clock.clone(),
+        };
+        let timeouts = Rc::new(RefCell::new(Vec::new()));
+        let observed_timeouts = timeouts.clone();
+        let err = read_dpw_frame_bounded_inner(
+            &mut drip,
+            64,
+            start + Duration::from_millis(18),
+            || clock.get(),
+            move |_, remaining| {
+                observed_timeouts.borrow_mut().push(remaining);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("frame read deadline exceeded"), "{err}");
+        assert_eq!(drip.pos, 18, "the shared deadline expires in the payload, not a fresh header phase");
+        let timeouts = timeouts.borrow();
+        assert_eq!(timeouts.len(), 18);
+        assert_eq!(timeouts[0], Duration::from_millis(18));
+        assert_eq!(timeouts[17], Duration::from_millis(1));
+
+        // Control: exactly the same valid one-byte-dripped frame fits a 21 ms whole-frame budget.
+        let control_start = Instant::now();
+        let control_clock = Rc::new(Cell::new(control_start));
+        let mut control = DripReader {
+            wire,
+            pos: 0,
+            clock: control_clock.clone(),
+        };
+        let (msg_type, payload) = read_dpw_frame_bounded_inner(
+            &mut control,
+            64,
+            control_start + Duration::from_millis(21),
+            || control_clock.get(),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(msg_type, DPW_MSG_OK);
+        assert_eq!(payload, b"four");
+    }
+
     /// Same seeds and terms as `tab_open_attestation_checks` in
     /// `dark-pouw/test-stream-reinspire.cpp`: Ed448 is deterministic, so the signature is a
     /// byte-exact known answer shared by the client and the C++ worker.
@@ -3313,8 +3467,10 @@ mod tests {
                 assert_eq!(out.tab_tick_ack.unwrap().highest_tick, 3);
                 assert_eq!(client.stats().tab_ticks_released, 1);
                 assert_eq!(client.tab_payer().unwrap().confirmed_ticks(), 3);
-                // The session file holds the release, and its voucher is the worker's.
-                let on_disk = PqTabPayer::resume(&session_path).unwrap();
+                // Inspect a crash-image copy while the live client owns the original session.
+                let on_disk_path = dir.path().join("tab-inspect.session");
+                std::fs::copy(&session_path, &on_disk_path).unwrap();
+                let on_disk = PqTabPayer::resume(&on_disk_path).unwrap();
                 assert_eq!(on_disk.released_ticks(), 3);
                 let voucher = on_disk.released_voucher().unwrap().unwrap();
                 assert_eq!(voucher.tick, 3);
@@ -3338,6 +3494,96 @@ mod tests {
                 assert_eq!(srv_accrued, 300);
             }
         }
+    }
+
+    #[test]
+    fn dpw_global_manifest_pin_does_not_disable_per_group_check() {
+        let params = StreamParams::insecure_test(64);
+        let crs = [0x17u8; 32];
+        let (k, n, packed_rows) = (32usize, 32usize, 4usize);
+        let block_cols = default_packed_block_cols(params.n, k, packed_rows).unwrap();
+        let w: Vec<i8> = (0..k * n)
+            .map(|i| (((i * 7 + 3) % 11) as i8) - 5)
+            .collect();
+        let iw = IntWeight {
+            name: "dual-root.proj".into(),
+            k,
+            n,
+            w,
+            col_scale: vec![1.0f32; n],
+            lq: 7,
+            col_l2sq_max: (k as u64) * 25,
+            wmax: 5,
+            col_l1_max: (k as u64) * 5,
+            scale_rel_err_rms: 0.0,
+        };
+        let layer_id = 9u64;
+        let (srv, mask_public) =
+            PackedStreamServerLayer::setup(&params, &crs, layer_id, &iw, packed_rows, block_cols)
+                .unwrap();
+        let sketch = PackedDirectStreamSketch::build(&srv.public, &iw, &SeedSource::OsEntropy).unwrap();
+        let worker_seed = [0x5Au8; 57];
+        let worker_pk = Ed448SigningKey::from_seed(worker_seed).verifying_key().0;
+
+        // HELLO and the receipt carry the pinned global root zero. The request independently
+        // expects a different per-group root; unwrap_or(global, group) would wrongly accept it.
+        let mut initial_groups = BTreeMap::new();
+        initial_groups.insert(
+            1,
+            MockGroup {
+                layer_id,
+                iw: iw.clone(),
+                manifest_root: [0u8; 32],
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = mock_dpw_packed_worker_multi(
+            listener,
+            worker_seed,
+            initial_groups,
+            HashMap::new(),
+            params,
+            crs,
+            false,
+        );
+        let mut client = DpwPackedGpuClient::connect_pinned(
+            &addr.to_string(),
+            worker_pk,
+            DpwPackedGpuConfig {
+                params,
+                crs_seed: crs,
+                packed_rows,
+                expected_manifest_root: Some([0u8; 32]),
+                ..DpwPackedGpuConfig::default()
+            },
+        )
+        .unwrap();
+        let session = StreamSession::new_single(&params, &crs, &SeedSource::OsEntropy).unwrap();
+        let ack = client.stage_packed_ksk(packed_rows, block_cols, &session).unwrap();
+        let x: Vec<i16> = (0..3 * k).map(|i| ((i % 7) as i16) - 3).collect();
+        let (query, pending) = session.query_packed_rows_i16(&srv.public, &x, 3).unwrap();
+        let err = client
+            .query_packed_batch(DpwPackedBatchRequest {
+                sid: ack.sid,
+                gid: 1,
+                scale_mode: ScaleQuantMode::ColMaxNorm7,
+                limb_flags: DPW_LIMB_FLAG_I16_FUSED,
+                session: &session,
+                plp: &srv.public,
+                mask_public: &mask_public,
+                sketch: &sketch,
+                query: &query,
+                pending,
+                expected_group_manifest_root: [0x42; 32],
+            })
+            .unwrap_err();
+        assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)), "{err}");
+        assert_eq!(session.sk_reads(), 0, "the dual-root mismatch is rejected before decryption");
+        assert_eq!(client.stats().rejected_queries, 1);
+        assert!(client.last_receipt.is_none());
+        drop(client);
+        assert_eq!(handle.join().unwrap().verified_ticks, 0);
     }
 
     fn make_synth_q4_weight(name: &str, k: usize, n: usize) -> BonsaiPtq1Weight {
@@ -3570,6 +3816,79 @@ mod tests {
         DpwPackedTabPayer::new(session, unit_price).unwrap()
     }
 
+    #[test]
+    fn dpw_attach_rejects_qauth_fee_mismatch_before_registration_or_claim_tick() {
+        let worker_seed = [0x6Du8; 57];
+        let worker_pk = Ed448SigningKey::from_seed(worker_seed).verifying_key().0;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let worker_sk = Ed448SigningKey::from_seed(worker_seed);
+            let mut registrations = 0u32;
+            let mut claim_ticks = 0u32;
+            while let Ok((mtype, payload)) = read_dpw_frame_bounded(&mut sock, 64 * 1024) {
+                match mtype {
+                    DPW_MSG_HELLO => {
+                        let pq = crate::receipt_pq::ReceiptPqKey::from_ed448(&worker_sk);
+                        let mut out = Vec::new();
+                        put_wire_str(&mut out, "fee-mismatch-worker");
+                        out.extend_from_slice(&worker_pk);
+                        out.extend_from_slice(&[0u8; 32]);
+                        out.extend_from_slice(&pq.pk_hash());
+                        out.extend_from_slice(pq.pk());
+                        write_dpw_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    DPW_MSG_REGISTER_TAB_VERIFIER => {
+                        registrations += 1;
+                        let mut off = 140usize;
+                        let max_step = read_u32_le(&payload, &mut off).unwrap();
+                        let mut out = max_step.to_le_bytes().to_vec();
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.push(DPW_TAB_REG_FLAG_CLAIM_REQUIRED);
+                        write_dpw_frame(&mut sock, DPW_MSG_OK, &out).unwrap();
+                    }
+                    DPW_MSG_PAY_TAB_TICK => {
+                        claim_ticks += 1;
+                        let frame = TabTickFrame::from_wire_bytes(&payload).unwrap();
+                        let ack = PayTabTickBinResp {
+                            delta_ticks: frame.tick,
+                            highest_tick: frame.tick,
+                            accrued_payout: 100 * u64::from(frame.tick),
+                        };
+                        write_dpw_frame(&mut sock, DPW_MSG_OK, &ack.encode()).unwrap();
+                    }
+                    other => panic!("unexpected opcode {other}"),
+                }
+            }
+            (registrations, claim_ticks)
+        });
+
+        let mut cfg = DpwPackedGpuConfig {
+            allow_unbacked_dev_payment: true,
+            ..DpwPackedGpuConfig::default()
+        };
+        cfg.qauth = Some(DpwPackedQAuthConfig {
+            channel: [0xC5; 32],
+            model_id: 11,
+            fee_per_query: 99,
+            client_ed448_sk: Ed448SigningKey::from_seed([0x72; 57]),
+            current_slot: 5_000,
+            max_slot_skew: 64,
+        });
+        let mut client = DpwPackedGpuClient::connect_pinned(&addr.to_string(), worker_pk, cfg).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("tab.session");
+        let err = client
+            .attach_tab_payer(tab_payer_at(&session_path, 100), DEFAULT_MAX_STEP_TICKS)
+            .unwrap_err();
+        assert!(err.to_string().contains("fee_per_query mismatch"), "{err}");
+        assert!(client.tab_payer().is_none());
+        assert_eq!(PqTabPayer::resume(&session_path).unwrap().released_ticks(), 0);
+        drop(client);
+        assert_eq!(server.join().unwrap(), (0, 0), "no registration or claim tick may escape");
+    }
+
     /// One projection with more rows than `R` is ONE `QUERY_PACKED_MULTI` barrier of two queries;
     /// its fee is released only after both pass their pre-decrypt checks, and its ticks ride on the
     /// next barrier. A client that withholds them is refused by the worker's lag-one gate, and a
@@ -3677,7 +3996,9 @@ mod tests {
                 assert_eq!(payer.pending_ticks(), 1, "its tick waits for the next barrier");
                 assert_eq!(payer.confirmed_ticks(), 0);
             }
-            assert_eq!(PqTabPayer::resume(&session_path).unwrap().released_ticks(), 2, "recorded first");
+            let recorded: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&session_path).unwrap()).unwrap();
+            assert_eq!(recorded["released_ticks"], 2, "recorded first");
 
             // Barrier 2 carries barrier 1's tick.
             client.begin_step(1).unwrap();
@@ -4323,16 +4644,16 @@ mod tests {
         assert_eq!(ack.highest_tick, 3);
         drop(back);
 
-        // 4. A QAUTH declaring 99 against a charged fee of 100 is refused before any work.
+        // 4. A QAUTH declaring 99 against a charged fee of 100 is refused at attach, before the
+        // worker can request (and this client release) another claim tick.
         let mut odd =
             DpwPackedGpuClient::connect_pinned(&addr, worker_pk, cfg(Some(99))).expect("odd-fee connection");
         let resumed = DpwPackedTabPayer::new(PqTabPayer::resume(&session_path).unwrap(), 100).unwrap();
-        let claimed = odd.attach_tab_payer(resumed, DEFAULT_MAX_STEP_TICKS).unwrap();
-        assert_eq!((claimed.worker_tick, claimed.claim_ticks), (3, 1));
-        odd.prepare_weight(&w).unwrap();
-        odd.begin_step(1).unwrap();
-        let err = odd.project_rotated(&w, &x_of(5), 1).unwrap_err();
-        assert!(err.to_string().contains("is not the fee this worker charges"), "{err}");
-        eprintln!("LIVE_CPP_TAB_REPLAY_PASS: replay_refused=true claim_ticks=1 qauth_fee_mismatch_refused=true");
+        let err = odd.attach_tab_payer(resumed, DEFAULT_MAX_STEP_TICKS).unwrap_err();
+        assert!(err.to_string().contains("fee_per_query mismatch"), "{err}");
+        assert!(odd.tab_payer().is_none());
+        assert_eq!(PqTabPayer::resume(&session_path).unwrap().released_ticks(), 3);
+        drop(odd);
+        eprintln!("LIVE_CPP_TAB_REPLAY_PASS: replay_refused=true claim_ticks=1 qauth_fee_mismatch_refused_before_attach=true");
     }
 }

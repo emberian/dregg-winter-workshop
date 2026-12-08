@@ -11,13 +11,14 @@
   ("StreamReinsPIRe Everyday80 · default", 84.2, 96.3, c-hf, "hybrid; floor 83", false),
   ("Ring71 lattice PCS, E80", 86.1, 97.8, c-dsig, "", false),
   ("BinPcs ZK Ligero, E80 · default", 91, 179, c-dsig, "QROM at 2⁴⁰", false),
-  ("C127 FHE n = 1,024 (deleted)", 118.5, 130.5, muted, "doc only", false),
   ("WHIR, Standard128", 128, 200, c-dsig, "QROM at 2⁶⁴", false),
   ("BinPcs ZK Ligero, S128", 128.1, none, c-dsig, "", false),
   ("Ring71 lattice PCS, S128", 128.2, 145.7, c-dsig, "", false),
   ("onion stamps (Standard128)", 128, none, c-net, "", false),
   ("PayWord (Keccak-256 preimage)", 128, 256, c-id, "derived", true),
+  ("C127 FHE Standard128Compact, n = 1,024", 130.8, none, c-hf, "≤ 11 primes", false),
   ("LPN-PoUW (dual attack)", none, 130, c-hf, "Prange 155.6", false),
+  ("C127 FHE Standard128Deep, n = 2,048", 139.8, none, c-hf, "≤ 21 primes", false),
   ("Compact-MLWE Q5, D = 2,560 (doc)", 164.8, 186.0, c-hf, "", false),
   ("StreamReinsPIRe Standard128", 212.7, 242.3, c-hf, "", false),
   ("witness-enc (archived)", none, 100, muted, "λ = 100", false),
@@ -38,7 +39,7 @@
 }
 
 #let errs = (
-  ("ErasureReceipt (B61Ext5)", 304), ("qsag SoftSpokenOT", 241), ("VOLE-itH E80, per round", 169), ("WHIR E80, ε_RBR", 168),
+  ("ErasureReceipt (B61Ext5)", 304), ("qsag SoftSpokenOT", 241), ("C127 GEMM Freivalds, 4 probes", 112), ("VOLE-itH E80, per round", 169), ("WHIR E80, ε_RBR", 168),
   ("Ring71 S128, per round", 131.69), ("VOLE-itH Classical, per round", 127), ("LPN-PoUW false accept", 123),
   ("3PC Ext2 MAC / Beaver", 121.97), ("vDPF splines", 120.9), ("StreamReinsPIRe sketch, τ = 2", 116),
   ("dragons-breath engine", 116), ("rns_trunc privacy (stat.)", 70), ("Shamir truncation open", 67),
@@ -77,5 +78,5 @@
   )
   #place(bottom + left, dy: -26pt, box(width: 1040pt, stroke: 1.5pt + c-warn, radius: 4pt, inset: 8pt, fill: white, text(size: 12.5pt)[
     #text(weight: "bold", fill: c-warn)[Defaults.] The serving path's StreamReinsPIRe profile defaults to *Everyday80* in code (`stream_reinspire.rs:583`, node `main.rs:436`); `hfhss/docs/SECURITY_MODEL.md:65` says the default is Standard128 via `DPW_SECURITY`, a variable no Rust file reads. ML-DSA-44 (NIST category 2) and ML-KEM-768 (category 3) carry no bit constant in the code.]))
-  #footer("stream_reinspire.rs:102-131; dsig-whir params.rs:7-46; dsig-lattice-pcs ring71.rs:1104-1111; dsig-binfield zk_ligero.rs:11-15; dsig-solana-wire pcs.rs:5-22; panzk-voleith lib.rs:121-133; dregg-onion stamps.rs:105; lpn_mask.rs:86-90; hfhss SECURITY_MODEL.md, SINGLE_SERVER_FHE.md; qsag-core preprocessing; aikwua README.")
+  #footer("stream_reinspire.rs:102-131; dsig-whir params.rs:7-46; dsig-lattice-pcs ring71.rs:1104-1111; dsig-binfield zk_ligero.rs:11-15; dsig-solana-wire pcs.rs:5-22; panzk-voleith lib.rs:121-133; dregg-onion stamps.rs:105; lpn_mask.rs:86-90; hfhss SECURITY_MODEL.md, SINGLE_SERVER_FHE.md, single_server_fhe.rs PqSecurityClass; qsag-core preprocessing; aikwua README.")
 ]

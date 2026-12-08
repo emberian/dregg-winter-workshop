@@ -27,7 +27,7 @@
 //! signed receipt it commits to. Whether the committed column is actually wrong is decided by the
 //! column-dispute evidence that follows the receipt in `aux_evidence`, not by the envelope.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -606,10 +606,10 @@ pub fn verify_stream_column_envelope(
 }
 
 /// Deployment-bound form of [`verify_stream_column_envelope`].
-pub fn verify_stream_column_envelope_in(
+pub fn verify_stream_column_envelope_in<'a>(
     deployment: &DeploymentDomain,
-    env: &FraudProofEnvelope,
-) -> Result<(WorkerStreamReceipt, &[u8]), WorkerReceiptError> {
+    env: &'a FraudProofEnvelope,
+) -> Result<(WorkerStreamReceipt, &'a [u8]), WorkerReceiptError> {
     env.verify_in(&statement_deployment(deployment))
         .map_err(WorkerReceiptError::Envelope)?;
     if env.stmt_a.kind != FraudKind::CorruptStreamColumn || env.equivocation_b.is_some() {
@@ -976,8 +976,11 @@ struct JournalFrontier {
 /// - Any retry whose `y_root`, `issued_slot`, or `payload_digest` differs from the previously
 ///   signed commitment is refused (`Err(WorkerSignerError::EquivocationRefused)`), preventing
 ///   retry-induced self-equivocation across Solana slot ticks or non-deterministic rebuilds.
-/// - When bounded memory capacity is reached, the lowest `seq` entry is evicted and its channel's
-///   `retired_through` watermark advances monotonically so evicted slots can never be re-signed.
+/// - When bounded cache capacity is reached, the least-recently-used `(channel, seq)` entry is
+///   evicted (a cached retry refreshes its recency), independent of its numeric sequence. Its
+///   channel's `retired_through` watermark advances monotonically so evicted slots can never be
+///   re-signed. Retirement watermarks are intentionally retained across compaction: discarding one
+///   would reopen slots whose signatures are no longer in the bounded cache.
 pub struct WorkerEd448Signer {
     sk: Ed448SigningKey,
     pq_key: ReceiptPqKey,
@@ -987,7 +990,7 @@ pub struct WorkerEd448Signer {
     deployment: Option<DeploymentDomain>,
     max_entries: usize,
     records: BTreeMap<([u8; 32], u64), SignedCommitmentRecord>,
-    evict_order: BTreeSet<(u64, [u8; 32])>,
+    evict_order: VecDeque<([u8; 32], u64)>,
     retired_through: BTreeMap<[u8; 32], u64>,
     journal: Option<File>,
     /// Sticky failure after a torn append: no further signature may escape until reopening the
@@ -1053,7 +1056,7 @@ impl WorkerEd448Signer {
             deployment,
             max_entries,
             records: BTreeMap::new(),
-            evict_order: BTreeSet::new(),
+            evict_order: VecDeque::new(),
             retired_through: BTreeMap::new(),
             journal: None,
             journal_broken: false,
@@ -1175,7 +1178,7 @@ impl WorkerEd448Signer {
             deployment,
             max_entries,
             records: BTreeMap::new(),
-            evict_order: BTreeSet::new(),
+            evict_order: VecDeque::new(),
             retired_through: BTreeMap::new(),
             journal: None,
             journal_broken: false,
@@ -1273,7 +1276,7 @@ impl WorkerEd448Signer {
                             .collect();
                         for (c, s) in retired_keys {
                             signer.records.remove(&(c, s));
-                            signer.evict_order.remove(&(s, c));
+                            signer.remove_lru_key(&(c, s));
                             needs_compact = true;
                         }
                     }
@@ -1291,7 +1294,11 @@ impl WorkerEd448Signer {
                 for (&ch, &retired_seq) in &signer.retired_through {
                     compacted.extend_from_slice(&encode_retired_frame(&ch, retired_seq));
                 }
-                for (&(ch, seq), rec) in &signer.records {
+                for &(ch, seq) in &signer.evict_order {
+                    let rec = signer
+                        .records
+                        .get(&(ch, seq))
+                        .expect("every LRU key has an active commitment record");
                     compacted.extend_from_slice(&encode_commitment_frame(&ch, seq, rec));
                 }
                 {
@@ -1478,12 +1485,23 @@ impl WorkerEd448Signer {
         self.records.is_empty()
     }
 
+    fn remove_lru_key(&mut self, key: &([u8; 32], u64)) {
+        if let Some(pos) = self.evict_order.iter().position(|candidate| candidate == key) {
+            self.evict_order.remove(pos);
+        }
+    }
+
+    fn touch_record(&mut self, key: ([u8; 32], u64)) {
+        self.remove_lru_key(&key);
+        self.evict_order.push_back(key);
+    }
+
     fn insert_record(&mut self, channel: [u8; 32], seq: u64, rec: SignedCommitmentRecord) -> bool {
         self.records.insert((channel, seq), rec);
-        self.evict_order.insert((seq, channel));
+        self.evict_order.push_back((channel, seq));
         let mut evicted = false;
         while self.records.len() > self.max_entries {
-            if let Some((ev_seq, ev_channel)) = self.evict_order.pop_first() {
+            if let Some((ev_channel, ev_seq)) = self.evict_order.pop_front() {
                 self.records.remove(&(ev_channel, ev_seq));
                 let entry = self.retired_through.entry(ev_channel).or_insert(0);
                 if ev_seq > *entry {
@@ -1551,6 +1569,10 @@ impl WorkerEd448Signer {
         &self.pq_key
     }
 
+    pub fn deployment(&self) -> Option<DeploymentDomain> {
+        self.deployment
+    }
+
     /// Sign (or return the idempotently cached) `CorruptStreamColumn` commitment for `receipt`.
     ///
     /// - If `(receipt.channel, receipt.seq)` was already signed with identical `(issued_slot,
@@ -1583,7 +1605,9 @@ impl WorkerEd448Signer {
                 && prev.y_root == receipt.y_root
                 && prev.payload_digest == payload_digest
             {
-                return Ok(Ed448Signature(prev.signature));
+                let signature = prev.signature;
+                self.touch_record(key);
+                return Ok(Ed448Signature(signature));
             }
             return Err(WorkerSignerError::EquivocationRefused {
                 channel: receipt.channel,
@@ -1685,6 +1709,53 @@ mod tests {
         let auth = WorkerQueryAuth::sign([0xC1; 32], 9, [0xA1; 32], [0xA2; 32], 990, 5_000, &client);
         let rc = receipt(&worker, &auth);
         (client, worker, auth, rc)
+    }
+
+    #[test]
+    fn deployment_qauth_and_receipt_refuse_cross_cluster_replay() {
+        let domain_a = DeploymentDomain::new([0xA1; 32], [0xA2; 32]);
+        let domain_b = DeploymentDomain::new([0xB1; 32], [0xB2; 32]);
+        let client = Ed448SigningKey::from_seed([0x31; 57]);
+        let worker = Ed448SigningKey::from_seed([0x42; 57]);
+        let auth = WorkerQueryAuth::sign_in(
+            &domain_a,
+            [0xC1; 32],
+            9,
+            [0xA1; 32],
+            [0xA2; 32],
+            990,
+            5_000,
+            &client,
+        );
+        let unsigned = WorkerStreamReceipt {
+            channel: auth.channel,
+            worker: worker.verifying_key(),
+            model_id: 77,
+            matrix_idx: 3,
+            m_rows: 4,
+            seq: auth.seq,
+            issued_slot: 1_000,
+            query_root: auth.query_root,
+            ksk_root: auth.ksk_root,
+            y_root: [0x11; 32],
+            b_star_root: [0x22; 32],
+            fee: auth.fee,
+            signature: Ed448Signature([0; SIGNATURE_LEN]),
+            pq: PqAttestation::UNSIGNED,
+        };
+        let receipt = unsigned.sign_in(&domain_a, &worker);
+        assert_eq!(
+            receipt.verify_against_client_auth_in(&domain_a, &auth, &[0x22; 32], 1_001, 32),
+            Ok(())
+        );
+        assert_eq!(
+            receipt.verify_against_client_auth_in(&domain_b, &auth, &[0x22; 32], 1_001, 32),
+            Err(WorkerReceiptError::BadSignature)
+        );
+        assert_eq!(
+            receipt.verify_against_client_auth(&auth, &[0x22; 32], 1_001, 32),
+            Err(WorkerReceiptError::BadSignature)
+        );
     }
 
     #[test]
@@ -1861,6 +1932,87 @@ mod tests {
         let mut mismatched = equivocation;
         mismatched.pq_b.as_mut().unwrap().signature[23] ^= 1;
         assert_eq!(mismatched.verify(), Err(WorkerReceiptError::BadFraudStatementPq));
+    }
+
+    #[test]
+    fn signer_lru_does_not_retire_a_fresh_low_seq_channel_and_survives_compaction() {
+        let (_, worker, _, base_rc) = fixture();
+        let (epoch, pq_root) = (4u64, [0x77; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("worker_lru_low_seq.log");
+        let receipt_for = |channel: [u8; 32], seq: u64| {
+            let mut r = base_rc;
+            r.channel = channel;
+            r.seq = seq;
+            r.sign(&worker)
+        };
+        let (ch_a, ch_b, ch_fresh) = ([0xA0; 32], [0xB0; 32], [0xC0; 32]);
+        let old_a = receipt_for(ch_a, 100);
+        let old_b = receipt_for(ch_b, 200);
+        let fresh = receipt_for(ch_fresh, 1);
+
+        let fresh_sig = {
+            let mut signer =
+                WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 2)
+                    .unwrap();
+            signer.sign_commitment(&old_a).unwrap();
+            signer.sign_commitment(&old_b).unwrap();
+            let sig = signer.sign_commitment(&fresh).unwrap();
+            assert!(signer.cached_record(&fresh.commitment_slot(), 1).is_some());
+            assert_eq!(signer.sign_commitment(&fresh).unwrap(), sig);
+            assert_eq!(signer.retired_through(&old_a.commitment_slot()), Some(100));
+            assert_eq!(
+                signer.sign_commitment(&old_a),
+                Err(WorkerSignerError::SlotRetired {
+                    channel: ch_a,
+                    seq: 100,
+                    retired_through: 100,
+                })
+            );
+            sig
+        };
+
+        // Replay and then reload the compacted image: the fresh low sequence remains cached,
+        // while the retired channel stays closed even though its commitment frame is gone.
+        for _ in 0..2 {
+            let mut signer =
+                WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 2)
+                    .unwrap();
+            assert_eq!(signer.sign_commitment(&fresh).unwrap(), fresh_sig);
+            assert_eq!(signer.retired_through(&old_a.commitment_slot()), Some(100));
+            assert!(matches!(
+                signer.sign_commitment(&old_a),
+                Err(WorkerSignerError::SlotRetired { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn signer_lru_cache_hit_refreshes_recency_across_channels() {
+        let (_, worker, _, base_rc) = fixture();
+        let receipt_for = |channel: [u8; 32], seq: u64| {
+            let mut r = base_rc;
+            r.channel = channel;
+            r.seq = seq;
+            r.sign(&worker)
+        };
+        let (ch_a, ch_b, ch_c) = ([0xA1; 32], [0xB1; 32], [0xC1; 32]);
+        let a = receipt_for(ch_a, 10);
+        let b = receipt_for(ch_b, 20);
+        let c = receipt_for(ch_c, 1);
+        let mut signer = WorkerEd448Signer::with_capacity(worker, 4, [0x77; 32], 2).unwrap();
+        let a_sig = signer.sign_commitment(&a).unwrap();
+        signer.sign_commitment(&b).unwrap();
+        assert_eq!(signer.sign_commitment(&a).unwrap(), a_sig);
+        signer.sign_commitment(&c).unwrap();
+
+        assert!(signer.cached_record(&a.commitment_slot(), 10).is_some());
+        assert!(signer.cached_record(&c.commitment_slot(), 1).is_some());
+        assert_eq!(signer.retired_through(&b.commitment_slot()), Some(20));
+        assert!(matches!(
+            signer.sign_commitment(&b),
+            Err(WorkerSignerError::SlotRetired { .. })
+        ));
     }
 
     #[test]

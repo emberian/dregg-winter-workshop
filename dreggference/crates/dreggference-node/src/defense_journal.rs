@@ -12,9 +12,10 @@
 //! There is deliberately no on-disk compaction: disk use grows by one frame per append, including
 //! replacement values for an existing key. Reload collapses duplicates and evicts older entries
 //! before returning, so the caller's defense cache does not inherit an unbounded replay allocation.
-//! Every record stays reachable through [`DefenseJournal::find_by_y_root`]: the journal indexes the
-//! `Y` root of each defense to the offset of its latest frame, so a defense the in-memory cache has
-//! evicted is read back (one seek, one frame) when a case names it.
+//! Every in-budget record stays reachable through [`DefenseJournal::find_by_y_root`]: the journal
+//! indexes the `Y` root of each defense to the offset of its latest frame, so a defense the
+//! in-memory cache has evicted is read back (one seek, one frame) when a case names it. Records
+//! above the replay byte budget are ignored rather than retained or indexed.
 //! `y_tree` is derived data and is not serialized. It is rebuilt from canonical Y residues while
 //! decoding, so a reload cannot persist a tree that disagrees with `y_row_major`.
 
@@ -38,7 +39,7 @@ const MIN_PAYLOAD_BYTES: usize = KEY_BYTES + 4;
 const MIN_FRAME_BYTES: usize = LENGTH_BYTES + MIN_PAYLOAD_BYTES + TAG_BYTES;
 const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - LENGTH_BYTES - TAG_BYTES;
-const MAX_DEFENSES_PER_RECORD: usize = MAX_STREAM_ROWS;
+const MAX_DEFENSES_PER_RECORD: usize = 2 * MAX_STREAM_ROWS;
 const MAX_REPLAY_ENTRIES: usize = 4096;
 const MAX_REPLAY_BYTES: usize = 512 << 20;
 
@@ -191,6 +192,64 @@ fn try_vec_with_capacity<T>(capacity: usize, what: &str) -> Result<Vec<T>, Strin
     Ok(out)
 }
 
+fn valid_frame_at(file: &mut File, offset: u64, file_len: u64) -> Result<bool, String> {
+    if offset > file_len || file_len - offset < MIN_FRAME_BYTES as u64 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek possible defense journal successor at {offset}: {e}"))?;
+    let mut length = [0u8; LENGTH_BYTES];
+    file.read_exact(&mut length)
+        .map_err(|e| format!("read possible defense journal successor at {offset}: {e}"))?;
+    let payload_len = u32::from_le_bytes(length) as usize;
+    if !(MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&payload_len) {
+        return Ok(false);
+    }
+    let frame_len = LENGTH_BYTES as u64 + payload_len as u64 + TAG_BYTES as u64;
+    if file_len - offset < frame_len {
+        return Ok(false);
+    }
+    let mut payload = try_vec_with_capacity(payload_len, "possible successor bytes")?;
+    payload.resize(payload_len, 0);
+    file.read_exact(&mut payload)
+        .map_err(|e| format!("read possible defense journal successor payload at {offset}: {e}"))?;
+    let mut tag = [0u8; TAG_BYTES];
+    file.read_exact(&mut tag)
+        .map_err(|e| format!("read possible defense journal successor tag at {offset}: {e}"))?;
+    Ok(tag == record_tag(&length, &payload) && decode_record(&payload).is_ok())
+}
+
+/// A bad length is a torn tail only when no later byte offset starts a complete valid frame.
+/// Checking both the tag and canonical decode prevents garbage in a torn payload from looking
+/// like a successor and keeps a bad length ahead of a real frame a startup error.
+fn has_valid_successor(file: &mut File, offset: u64, file_len: u64) -> Result<bool, String> {
+    let Some(last_start) = file_len.checked_sub(MIN_FRAME_BYTES as u64) else {
+        return Ok(false);
+    };
+    let mut candidate = offset
+        .checked_add(1)
+        .ok_or_else(|| "defense journal successor offset overflow".to_string())?;
+    while candidate <= last_start {
+        if valid_frame_at(file, candidate, file_len)? {
+            return Ok(true);
+        }
+        candidate = candidate
+            .checked_add(1)
+            .ok_or_else(|| "defense journal successor offset overflow".to_string())?;
+    }
+    Ok(false)
+}
+
+fn sync_parent_directory(path: &Path) -> Result<(), String> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("sync defense journal parent directory {}: {e}", dir.display()))
+}
+
 fn truncate_tail(file: &mut File, len: u64) -> Result<(), String> {
     file.set_len(len)
         .map_err(|e| format!("truncate torn/corrupt defense journal tail to {len}: {e}"))?;
@@ -237,6 +296,7 @@ impl DefenseJournal {
                 .map_err(|e| format!("write defense journal header: {e}"))?;
             file.sync_data()
                 .map_err(|e| format!("sync new defense journal header: {e}"))?;
+            sync_parent_directory(path.as_ref())?;
             file_len = HEADER_BYTES as u64;
         } else {
             file.seek(SeekFrom::Start(0))
@@ -265,17 +325,14 @@ impl DefenseJournal {
             file.read_exact(&mut length)
                 .map_err(|e| format!("read defense journal record length at {offset}: {e}"))?;
             let payload_len = u32::from_le_bytes(length) as usize;
-            let declared_frame_len = LENGTH_BYTES as u64 + payload_len as u64 + TAG_BYTES as u64;
             if !(MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&payload_len) {
-                // An exactly final bad length is tail corruption. Otherwise this is not safely
-                // skippable: in particular, never use it as an allocation size.
-                if remaining == declared_frame_len {
-                    truncate_tail(&mut file, offset)?;
-                    break;
+                if has_valid_successor(&mut file, offset, file_len)? {
+                    return Err(format!(
+                        "invalid defense journal record length {payload_len} at byte {offset} before a valid successor"
+                    ));
                 }
-                return Err(format!(
-                    "invalid defense journal record length {payload_len} at byte {offset}"
-                ));
+                truncate_tail(&mut file, offset)?;
+                break;
             }
 
             let frame_len = LENGTH_BYTES + payload_len + TAG_BYTES;
@@ -314,6 +371,13 @@ impl DefenseJournal {
                     ));
                 }
             };
+            if defenses_bytes(&defenses)? > max_bytes {
+                // Older versions could journal a bundle their own replay cache could not hold.
+                // Ignore that record, including its read-back index, and keep replaying later
+                // frames instead of making the worker unable to start.
+                offset += frame_len as u64;
+                continue;
+            }
             for defense in &defenses {
                 by_y_root.insert(defense.y_tree.root(), offset);
             }
@@ -377,6 +441,21 @@ impl DefenseJournal {
         key: ([u8; 32], u64),
         defenses: &[StreamWorkerDefense],
     ) -> Result<(), String> {
+        self.append_with_resident_budget(key, defenses, MAX_REPLAY_BYTES)
+    }
+
+    fn append_with_resident_budget(
+        &mut self,
+        key: ([u8; 32], u64),
+        defenses: &[StreamWorkerDefense],
+        max_resident_bytes: usize,
+    ) -> Result<(), String> {
+        let resident_bytes = defenses_bytes(defenses)?;
+        if resident_bytes > max_resident_bytes {
+            return Err(format!(
+                "defense bundle reserves {resident_bytes} bytes, above its append byte budget {max_resident_bytes}"
+            ));
+        }
         let payload = encode_record(key, defenses)?;
         let payload_len = u32::try_from(payload.len())
             .map_err(|_| "defense journal payload exceeds u32 length encoding".to_string())?;
@@ -775,6 +854,24 @@ mod tests {
         assert_same_defense(&defenses_b[1], &recovered[1].1[1]);
     }
 
+    #[test]
+    fn packed_rows_plus_their_batch_defense_fit_one_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let defenses: Vec<_> = (0..=MAX_STREAM_ROWS)
+            .map(|i| test_defense(3 + i as u64, 1))
+            .collect();
+        assert_eq!(defenses.len(), 257);
+        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
+        journal.append(test_key(1, 10), &defenses).unwrap();
+        drop(journal);
+
+        let (_journal, recovered) = DefenseJournal::open(&path).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].1.len(), MAX_STREAM_ROWS + 1);
+        assert_same_defense(&defenses[MAX_STREAM_ROWS], &recovered[0].1[MAX_STREAM_ROWS]);
+    }
+
     /// A defense that replay evicted (here: a 2-entry budget, 5 records) is still found by its
     /// `Y` root, both on the journal that appended it and on one reopened from disk.
     #[test]
@@ -870,6 +967,45 @@ mod tests {
     }
 
     #[test]
+    fn append_rejects_an_over_budget_resident_bundle_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
+        let defense = test_defense(3, 1);
+        let budget = defenses_bytes(&[test_defense(99, 1)]).unwrap() - 1;
+        let len_before = std::fs::metadata(&path).unwrap().len();
+
+        let error = journal
+            .append_with_resident_budget(test_key(1, 10), &[defense], budget)
+            .unwrap_err();
+        assert!(error.contains("append byte budget"), "unexpected error: {error}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len_before);
+    }
+
+    #[test]
+    fn replay_skips_an_over_budget_record_and_retains_its_valid_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let big = test_defense(3, 2);
+        let small = test_defense(5, 1);
+        let big_root = big.y_tree.root();
+        let small_root = small.y_tree.root();
+        let small_bytes = defenses_bytes(&[test_defense(99, 1)]).unwrap();
+        assert!(defenses_bytes(&[test_defense(3, 2)]).unwrap() > small_bytes);
+        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
+        journal.append(test_key(1, 10), &[big]).unwrap();
+        journal.append(test_key(2, 20), &[small]).unwrap();
+        drop(journal);
+
+        let (mut journal, recovered) =
+            DefenseJournal::open_with_budget(&path, 64, small_bytes).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, test_key(2, 20));
+        assert!(journal.find_by_y_root(&big_root).unwrap().is_none());
+        assert!(journal.find_by_y_root(&small_root).unwrap().is_some());
+    }
+
+    #[test]
     fn torn_tail_is_truncated_and_journal_remains_appendable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("defenses.journal");
@@ -940,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn hostile_length_is_rejected_before_allocation() {
+    fn invalid_trailing_length_without_a_successor_is_a_torn_tail() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("defenses.journal");
         let (_journal, _) = DefenseJournal::open(&path).unwrap();
@@ -951,11 +1087,54 @@ mod tests {
         file.sync_data().unwrap();
         drop(file);
 
+        let (mut journal, recovered) = DefenseJournal::open(&path).unwrap();
+        assert!(recovered.is_empty());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), HEADER_BYTES as u64);
+        journal.append(test_key(1, 10), &[test_defense(3, 1)]).unwrap();
+    }
+
+    #[test]
+    fn zeroed_length_with_persisted_tail_pages_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
+        journal.append(test_key(1, 10), &[test_defense(3, 1)]).unwrap();
+        let valid_len = std::fs::metadata(&path).unwrap().len();
+        journal.append(test_key(2, 20), &[test_defense(5, 1)]).unwrap();
+        drop(journal);
+
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(valid_len)).unwrap();
+        file.write_all(&[0u8; LENGTH_BYTES]).unwrap();
+        file.sync_data().unwrap();
+        drop(file);
+        let (_journal, recovered) = DefenseJournal::open(&path).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, test_key(1, 10));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), valid_len);
+    }
+
+    #[test]
+    fn invalid_length_before_a_valid_successor_is_not_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
+        journal.append(test_key(1, 10), &[test_defense(3, 1)]).unwrap();
+        journal.append(test_key(2, 20), &[test_defense(5, 1)]).unwrap();
+        let full_len = std::fs::metadata(&path).unwrap().len();
+        drop(journal);
+
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(HEADER_BYTES as u64)).unwrap();
+        file.write_all(&[0u8; LENGTH_BYTES]).unwrap();
+        file.sync_data().unwrap();
+        drop(file);
         let error = match DefenseJournal::open(&path) {
-            Ok(_) => panic!("oversized record length was accepted"),
+            Ok(_) => panic!("invalid middle length was recovered as a tail"),
             Err(error) => error,
         };
-        assert!(error.contains("record length"), "unexpected error: {error}");
+        assert!(error.contains("valid successor"), "unexpected error: {error}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), full_len);
     }
 
     #[test]

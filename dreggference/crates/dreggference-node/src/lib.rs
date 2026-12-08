@@ -24,6 +24,7 @@ pub mod inference;
 pub mod mtp_conveyor;
 pub mod onion_transport;
 pub mod operator_keys;
+pub mod paychannel;
 pub mod passkey;
 pub mod preflight;
 pub mod receipt_pq;
