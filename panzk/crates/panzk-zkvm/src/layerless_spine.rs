@@ -74,6 +74,8 @@ use crate::sorted_gap_nft::{
     prove_batch_nullifier_insert, verify_batch_nullifier_insert,
 };
 
+mod snapshot;
+
 /// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Layerless.WprgEmit.conservationKernelWprg`.
 pub const CONSERVATION_K4_WPROG_BYTES: &[u8] =
     include_bytes!("../artifacts/conservation_k4.wprog");

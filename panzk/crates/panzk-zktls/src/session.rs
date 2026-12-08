@@ -923,6 +923,74 @@ mod tests {
         )
     }
 
+    /// The complete serialized proofs, not merely their commitments or verification verdicts, are
+    /// independent of automatic Vulkan dispatch. A real device must report GPU work; without one,
+    /// Auto still exercises its explicit no-device path against the same Off reference bytes.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_auto_word_and_session_proofs_are_byte_identical_to_cpu() {
+        use dsig_slab::gpu::{GpuPolicy, auto_gpu_available, auto_gpu_stats, gpu_policy, set_gpu_policy};
+
+        struct RestorePolicy(GpuPolicy);
+        impl Drop for RestorePolicy {
+            fn drop(&mut self) {
+                set_gpu_policy(self.0);
+            }
+        }
+        let _restore = RestorePolicy(gpu_policy());
+
+        let key = [0x6Bu8; 32];
+        let nonce = *b"vk_parity001";
+        let pt: Vec<u8> = (0..176).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+        let aad = tls13_record_aad(pt.len()).unwrap();
+        let (ct, tag) = chacha20_poly1305_encrypt(&key, &nonce, &aad, &pt);
+        let word_proof = || {
+            crate::prove_word_spine(
+                &key,
+                &nonce,
+                &aad,
+                &ct,
+                &tag,
+                &pt,
+                &[],
+                &[],
+                None,
+                BinZkProfile::Everyday80,
+                &mut XofRng::from_seed([0xA7; 32]),
+            )
+            .unwrap()
+            .to_bytes()
+        };
+        let notary = Notary::new(0xA6);
+        let s = session([0x42; 32], &response(false), 0, 2);
+        let attestation = notary.attest(&s);
+        let session_proof = || prove(&s, &attestation, 9).unwrap().receipt.to_bytes();
+
+        set_gpu_policy(GpuPolicy::Off);
+        let word_cpu = word_proof();
+        let session_cpu = session_proof();
+
+        set_gpu_policy(GpuPolicy::Auto);
+        let before = auto_gpu_stats();
+        let word_auto = word_proof();
+        let session_auto = session_proof();
+        assert_eq!(word_auto, word_cpu, "Auto word-spine proof bytes differ from GpuPolicy::Off");
+        assert_eq!(session_auto, session_cpu, "Auto session-response proof bytes differ from GpuPolicy::Off");
+        if auto_gpu_available() {
+            let after = auto_gpu_stats();
+            assert!(
+                after.dense_sessions_started > before.dense_sessions_started,
+                "a Vulkan device is present, but neither proof dispatched a GPU sumcheck: {after:?}"
+            );
+            assert_eq!(
+                after.cpu_fallbacks, before.cpu_fallbacks,
+                "automatic CPU fallback hid the GPU path this parity test must exercise: {after:?}"
+            );
+        } else {
+            eprintln!("no suitable Vulkan device: compared Auto's no-device path with Off");
+        }
+    }
+
     #[test]
     fn a_bound_response_verifies_and_shows_neither_cookie_nor_email() {
         let notary = Notary::new(1);

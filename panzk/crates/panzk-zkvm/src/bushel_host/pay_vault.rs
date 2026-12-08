@@ -593,6 +593,136 @@ impl VaultLedger {
     }
 }
 
+impl VaultLedger {
+    /// Canonical public ledger state for the daemon's `DRGSPNS1` snapshot.
+    pub(crate) fn snapshot_bytes(&self) -> Vec<u8> {
+        fn count(out: &mut Vec<u8>, n: usize) {
+            out.extend_from_slice(&(n as u64).to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.settle_dom);
+        out.extend_from_slice(&self.head);
+        count(&mut out, self.balances.len());
+        for (account, balance) in &self.balances {
+            out.extend_from_slice(account);
+            out.extend_from_slice(&balance.to_le_bytes());
+        }
+        count(&mut out, self.vaults.len());
+        for (id, vault) in &self.vaults {
+            out.extend_from_slice(id);
+            let mut packed = [0u8; UserVault::LEN];
+            vault.pack(&mut packed).expect("UserVault::LEN bytes");
+            out.extend_from_slice(&packed);
+        }
+        count(&mut out, self.channels.len());
+        for ((vault_id, channel_id), channel) in &self.channels {
+            out.extend_from_slice(vault_id);
+            out.extend_from_slice(channel_id);
+            let mut packed = [0u8; PayChannel::LEN];
+            channel.pack(&mut packed).expect("PayChannel::LEN bytes");
+            out.extend_from_slice(&packed);
+        }
+        count(&mut out, self.retired.len());
+        for (vault_id, channel_id) in &self.retired {
+            out.extend_from_slice(vault_id);
+            out.extend_from_slice(channel_id);
+        }
+        count(&mut out, self.nonces.len());
+        for (principal, nonce) in &self.nonces {
+            out.extend_from_slice(&principal.to_le_bytes());
+            out.extend_from_slice(&nonce.to_le_bytes());
+        }
+        out
+    }
+
+    /// Strict, allocation-bounded inverse of [`Self::snapshot_bytes`].
+    pub(crate) fn from_snapshot_bytes(bytes: &[u8]) -> Option<Self> {
+        fn count(r: &mut Reader<'_>, width: usize) -> Option<usize> {
+            let n = usize::try_from(r.u64()?).ok()?;
+            (n <= r.0.len() / width).then_some(n)
+        }
+        let mut r = Reader(bytes);
+        let settle_dom = r.arr32()?;
+        let head: Digest50 = r.take(50)?.try_into().ok()?;
+        let mut balances = BTreeMap::new();
+        for _ in 0..count(&mut r, 40)? {
+            let account = r.arr32()?;
+            let balance = r.u64()?;
+            if balances.insert(account, balance).is_some() {
+                return None;
+            }
+        }
+        let mut vaults = BTreeMap::new();
+        for _ in 0..count(&mut r, 32 + UserVault::LEN)? {
+            let id = r.arr32()?;
+            let vault = UserVault::unpack(r.take(UserVault::LEN)?)?;
+            if vault.settle_dom != settle_dom
+                || ledger_vault_id(&settle_dom, &vault.owner, &vault.nonce, keccak256_block104)
+                    != id
+                || vault.total().is_err()
+                || vaults.insert(id, vault).is_some()
+            {
+                return None;
+            }
+        }
+        let mut channels = BTreeMap::new();
+        for _ in 0..count(&mut r, 64 + PayChannel::LEN)? {
+            let vault_id = r.arr32()?;
+            let channel_id = r.arr32()?;
+            let channel = PayChannel::unpack(r.take(PayChannel::LEN)?)?;
+            if channel.channel_id != channel_id
+                || !vaults.contains_key(&vault_id)
+                || channel.unsettled().is_err()
+                || channels.insert((vault_id, channel_id), channel).is_some()
+            {
+                return None;
+            }
+        }
+        let mut retired = BTreeSet::new();
+        for _ in 0..count(&mut r, 64)? {
+            let key = (r.arr32()?, r.arr32()?);
+            if channels.contains_key(&key) || !retired.insert(key) {
+                return None;
+            }
+        }
+        let mut nonces = BTreeMap::new();
+        for _ in 0..count(&mut r, 16)? {
+            let principal = r.u64()?;
+            let nonce = r.u64()?;
+            if nonces.insert(principal, nonce).is_some() {
+                return None;
+            }
+        }
+        r.end()?;
+        // Cross-check the cached open-channel counts and reservations against the channels.
+        for (id, vault) in &vaults {
+            let mut open = 0u32;
+            let mut reserved = 0u64;
+            for ((channel_vault, _), channel) in
+                channels.range((*id, [0u8; 32])..=(*id, [0xff; 32]))
+            {
+                if channel_vault != id {
+                    continue;
+                }
+                open = open.checked_add(1)?;
+                reserved = reserved.checked_add(channel.unsettled().ok()?)?;
+            }
+            if vault.open_channels != open || vault.reserved_balance != reserved {
+                return None;
+            }
+        }
+        Some(Self {
+            settle_dom,
+            balances,
+            vaults,
+            channels,
+            retired,
+            nonces,
+            head,
+        })
+    }
+}
+
 impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     /// The host's vault ledger.
     pub fn pay_vaults(&self) -> &VaultLedger {
@@ -690,7 +820,8 @@ mod tests {
 
     fn by(h: &BushelHost<MacKeyring, NoFloors>, keys: &MacKeyring, principal: PrincipalId, op: VaultOp) -> SignedVaultOp {
         let seq = h.pay_vaults().nonce(principal);
-        let tag = keys.tag(principal, &SignedVaultOp::message_of(principal, seq, &op)).unwrap();
+        let message = h.signing_message( &SignedVaultOp::message_of(principal, seq, &op));
+        let tag = keys.tag(principal, &message).unwrap();
         SignedVaultOp { principal, seq, op, tag }
     }
 
