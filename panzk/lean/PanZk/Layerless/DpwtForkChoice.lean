@@ -40,7 +40,17 @@ attacks over `runDpwtSpine` executions.
    burn buys. When one burned fee unit buys no more work than one unit of electricity spent on idle
    mining, a miner paying itself through a sockpuppet job pays at least the idle cost per unit of
    cumulative work; under the former uncapped rule it paid strictly less.
-6. **Executable Negative-Control Tooth (`tooth_height_fooled_but_cumWork_rejects_timestamp_fork`)**:
+6. **Governed Burn Rate (`governedWorkPerBurn`, `governed_useful_strictly_dominates_idle`,
+   `governed_bonus_le_safety_share`, `governed_self_deal_no_cheaper_than_idle`,
+   `governed_self_deal_strictly_costlier_than_idle`,
+   `governed_floor_below_cost_lets_self_dealing_undercut_idle`)**:
+   `workPerBurn` is derived from chain state as `η · idleBlockWork / max(burnEma, minBurnRef)` with
+   `η ≤ 1/2`. A useful ticket that burned anything then earns strictly more than an idle one, a
+   ticket burning at most the reference gains at most `η · idleBlockWork`, and a miner whose cost
+   per block `c` satisfies `η · c ≤ max(burnEma, minBurnRef)` gets no cheaper cumulative work by
+   burning its own fees. The last hypothesis is necessary: the tooth exhibits a strict undercut when
+   the reference sits below `η · c`.
+7. **Executable Negative-Control Tooth (`tooth_height_fooled_but_cumWork_rejects_timestamp_fork`)**:
    Concrete `runDpwtSpine` execution from a genesis `NecessityState` where 7 timestamp-accelerated
    blocks (`+3` halflives) defeat 1 honest block under raw block-count fork choice
    (`prefersByHeight`), yet lose strictly under `prefersChain` on `NecessityState.cumWork`.
@@ -301,6 +311,226 @@ electricity `c·R = 1000` and a burn of `f = 1`, a sockpuppet job then cost `100
 while idle mining cost `1000` for `500` work: strictly cheaper per unit of cumulative work. -/
 theorem uncapped_bonus_lets_self_dealing_undercut_idle :
     (1000 + 1) * idleBlockWork 1000 1 1 2 < 1000 * blockWork 1000 1 := by
+  decide
+
+/-! ## 2b. Governed burn rate (`dark-pouw::chain::BurnGovernor`) -/
+
+/-- Endogenous burn-rate governor. `emaScale` is the fixed-point scale of the trailing burn average
+(`2^16` in Rust), `safetyNum / safetyDen = η ≤ 1/2`, and `minBurnRef > 0` floors the reference. -/
+structure BurnGovernor where
+  emaWindow : Nat
+  minBurnRef : Nat
+  safetyNum : Nat
+  safetyDen : Nat
+  emaScale : Nat
+  hWindow : 0 < emaWindow
+  hRef : 0 < minBurnRef
+  hScale : 0 < emaScale
+  hSafetyPos : 0 < safetyNum
+  hSafety : 2 * safetyNum ≤ safetyDen
+
+/-- One trailing-average step `floor(((n - 1)·ema + fee·scale) / n)`
+(`BurnGovernor::next_burn_ema_fp`). -/
+def burnEmaStep (g : BurnGovernor) (ema fee : Nat) : Nat :=
+  ((g.emaWindow - 1) * ema + fee * g.emaScale) / g.emaWindow
+
+/-- Reference burn `max(ema, minBurnRef·scale)` (`BurnGovernor::burn_ref_fp`). -/
+def burnRef (g : BurnGovernor) (ema : Nat) : Nat := max ema (g.minBurnRef * g.emaScale)
+
+/-- Governed rate `floor(idleWork · η · scale / burnRef)` (`governed_work_per_burned_unit`). -/
+def governedWorkPerBurn (g : BurnGovernor) (idleWork ema : Nat) : Nat :=
+  idleWork * g.safetyNum * g.emaScale / (g.safetyDen * burnRef g ema)
+
+/-- `wp` with `workPerBurn` replaced by the governed rate at `target` and trailing average `ema`
+(`ChainState::work_per_burned_unit`). -/
+def governedParams (wp : DpwtWorkParams) (g : BurnGovernor) (target ema : Nat) : DpwtWorkParams :=
+  { wp with
+    workPerBurn :=
+      governedWorkPerBurn g (idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen) ema }
+
+theorem burnRef_pos (g : BurnGovernor) (ema : Nat) : 0 < burnRef g ema :=
+  Nat.lt_of_lt_of_le (Nat.mul_pos g.hRef g.hScale) (Nat.le_max_right _ _)
+
+theorem burnRef_ge_floor (g : BurnGovernor) (ema : Nat) :
+    g.minBurnRef * g.emaScale ≤ burnRef g ema := Nat.le_max_right _ _
+
+/-- A block burning exactly the running average leaves the average where it was. -/
+theorem burnEmaStep_fixed (g : BurnGovernor) (ema fee : Nat) (h : fee * g.emaScale = ema) :
+    burnEmaStep g ema fee = ema := by
+  obtain ⟨n, hn⟩ : ∃ n, g.emaWindow = n + 1 := ⟨g.emaWindow - 1, by have := g.hWindow; omega⟩
+  unfold burnEmaStep
+  rw [h, hn, Nat.add_sub_cancel,
+    show n * ema + ema = (n + 1) * ema from by rw [Nat.add_mul, Nat.one_mul]]
+  exact Nat.mul_div_cancel_left _ (Nat.succ_pos n)
+
+/-- The trailing average never overshoots both its previous value and the new block's burn. -/
+theorem burnEmaStep_le_max (g : BurnGovernor) (ema fee : Nat) :
+    burnEmaStep g ema fee ≤ max ema (fee * g.emaScale) := by
+  obtain ⟨n, hn⟩ : ∃ n, g.emaWindow = n + 1 := ⟨g.emaWindow - 1, by have := g.hWindow; omega⟩
+  unfold burnEmaStep
+  rw [hn, Nat.add_sub_cancel]
+  apply Nat.div_le_of_le_mul
+  rw [Nat.add_mul, Nat.one_mul]
+  exact Nat.add_le_add (Nat.mul_le_mul_left n (Nat.le_max_left _ _)) (Nat.le_max_right _ _)
+
+theorem governedWorkPerBurn_mul_le (g : BurnGovernor) (idleWork ema : Nat) :
+    governedWorkPerBurn g idleWork ema * (g.safetyDen * burnRef g ema) ≤
+      idleWork * (g.safetyNum * g.emaScale) := by
+  unfold governedWorkPerBurn
+  rw [← Nat.mul_assoc idleWork]
+  exact Nat.div_mul_le_self _ _
+
+theorem governedWorkPerBurn_pos (g : BurnGovernor) (idleWork ema : Nat)
+    (hLarge : g.safetyDen * burnRef g ema ≤ idleWork * g.safetyNum * g.emaScale) :
+    0 < governedWorkPerBurn g idleWork ema := by
+  have hDen : 0 < g.safetyDen := by have := g.hSafetyPos; have := g.hSafety; omega
+  exact Nat.div_pos hLarge (Nat.mul_pos hDen (burnRef_pos g ema))
+
+/-- If `w·D ≤ I·k` and `k·c ≤ D` with `D > 0`, then `c·w ≤ I`. -/
+private theorem rate_calibrated (c w D I k : Nat) (hD : 0 < D) (h1 : w * D ≤ I * k)
+    (h2 : k * c ≤ D) : c * w ≤ I := by
+  have h : c * w * D ≤ I * D :=
+    calc c * w * D = c * (w * D) := Nat.mul_assoc _ _ _
+      _ ≤ c * (I * k) := Nat.mul_le_mul_left _ h1
+      _ = I * (k * c) := by ac_rfl
+      _ ≤ I * D := Nat.mul_le_mul_left _ h2
+  exact Nat.le_of_mul_le_mul_right h hD
+
+private theorem rate_calibrated_strict (c w D I k : Nat) (hI : 0 < I) (h1 : w * D ≤ I * k)
+    (h2 : k * c < D) : c * w < I := by
+  have h : c * w * D < I * D :=
+    calc c * w * D = c * (w * D) := Nat.mul_assoc _ _ _
+      _ ≤ c * (I * k) := Nat.mul_le_mul_left _ h1
+      _ = I * (k * c) := by ac_rfl
+      _ < I * D := Nat.mul_lt_mul_of_pos_left h2 hI
+  exact Nat.lt_of_mul_lt_mul_right h
+
+/-- **A burn buys a strictly better ticket whenever the rate is positive
+(`useful_strictly_dominates_idle_of_rate_pos`)**. -/
+theorem useful_strictly_dominates_idle_of_rate_pos (wp : DpwtWorkParams) (target f : Nat)
+    (hFee : 0 < f) (hRate : 0 < wp.workPerBurn)
+    (hWork : wp.idleGammaDen ≤ blockWork wp.workNum target) :
+    checkpointWork wp target true 0 < checkpointWork wp target false f := by
+  have hlt := idleBlockWork_lt_blockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen
+    wp.hGammaLt hWork
+  have hb : 0 < usefulBonus wp target f := by
+    unfold usefulBonus
+    exact Nat.lt_min.mpr ⟨Nat.sub_pos_of_lt hlt, Nat.mul_pos hFee hRate⟩
+  simp only [checkpointWork, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
+  omega
+
+/-- **Governed useful work strictly dominates idle work
+(`governed_useful_strictly_dominates_idle`)**: under the governed rate, with `γ < 1`, a useful block
+for which any fee was burned earns strictly more `checkpointWork` than an idle block at the same
+target. No price input appears: the rate is a function of the target and the trailing burn. -/
+theorem governed_useful_strictly_dominates_idle (wp : DpwtWorkParams) (g : BurnGovernor)
+    (target ema f : Nat) (hFee : 0 < f)
+    (hRate : 0 < governedWorkPerBurn g
+      (idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen) ema)
+    (hWork : wp.idleGammaDen ≤ blockWork wp.workNum target) :
+    checkpointWork (governedParams wp g target ema) target true 0 <
+      checkpointWork (governedParams wp g target ema) target false f :=
+  useful_strictly_dominates_idle_of_rate_pos (governedParams wp g target ema) target f hFee hRate
+    hWork
+
+/-- **A reference-sized burn buys at most the safety share (`governed_bonus_le_safety_share`)**:
+burning `f ≤ burnRef` buys at most `η · idleWork`, stated without division. Burning the running
+average every block therefore gains `η` of an idle block however large that average is. -/
+theorem governed_bonus_le_safety_share (g : BurnGovernor) (idleWork ema f : Nat)
+    (hf : f * g.emaScale ≤ burnRef g ema) :
+    f * governedWorkPerBurn g idleWork ema * g.safetyDen ≤ idleWork * g.safetyNum := by
+  have hw := governedWorkPerBurn_mul_le g idleWork ema
+  generalize governedWorkPerBurn g idleWork ema = w at hw ⊢
+  have h : f * w * g.safetyDen * g.emaScale ≤ idleWork * g.safetyNum * g.emaScale :=
+    calc f * w * g.safetyDen * g.emaScale = w * g.safetyDen * (f * g.emaScale) := by ac_rfl
+      _ ≤ w * g.safetyDen * burnRef g ema := Nat.mul_le_mul_left _ hf
+      _ = w * (g.safetyDen * burnRef g ema) := Nat.mul_assoc _ _ _
+      _ ≤ idleWork * (g.safetyNum * g.emaScale) := hw
+      _ = idleWork * g.safetyNum * g.emaScale := (Nat.mul_assoc _ _ _).symm
+  exact Nat.le_of_mul_le_mul_right h g.hScale
+
+/-- **Governed self-dealing is no cheaper than idle PoW
+(`governed_self_deal_no_cheaper_than_idle`)**: let `cBlock` be a miner's cost of mining one block at
+`target`, in fee units. If `η · cBlock ≤ max(burnEma, minBurnRef)`, burning `f` of its own fees
+costs at least the idle cost per unit of cumulative work:
+`cBlock · usefulWork ≤ (cBlock + f) · idleWork`. -/
+theorem governed_self_deal_no_cheaper_than_idle (wp : DpwtWorkParams) (g : BurnGovernor)
+    (target ema cBlock f : Nat)
+    (hMargin : g.safetyNum * g.emaScale * cBlock ≤ g.safetyDen * burnRef g ema) :
+    cBlock * checkpointWork (governedParams wp g target ema) target false f ≤
+      (cBlock + f) * checkpointWork (governedParams wp g target ema) target true 0 := by
+  have hCal : cBlock * 1 * (governedParams wp g target ema).workPerBurn ≤
+      idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen := by
+    rw [Nat.mul_one]
+    exact rate_calibrated _ _ _ _ _
+      (Nat.mul_pos (by have := g.hSafetyPos; have := g.hSafety; omega) (burnRef_pos g ema))
+      (governedWorkPerBurn_mul_le g _ ema) hMargin
+  have h := self_dealing_inference_no_cheaper_than_idle_pow (governedParams wp g target ema) target
+    cBlock 1 f hCal
+  rwa [Nat.mul_one] at h
+
+/-- **Governed self-dealing is strictly costlier than idle PoW
+(`governed_self_deal_strictly_costlier_than_idle`)**: with a strict margin
+`η · cBlock < max(burnEma, minBurnRef)`, positive idle work and a positive burn, the self-dealer
+pays strictly more per unit of cumulative work than an idle miner. -/
+theorem governed_self_deal_strictly_costlier_than_idle (wp : DpwtWorkParams) (g : BurnGovernor)
+    (target ema cBlock f : Nat) (hFee : 0 < f)
+    (hIdle : 0 < idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen)
+    (hMargin : g.safetyNum * g.emaScale * cBlock < g.safetyDen * burnRef g ema) :
+    cBlock * checkpointWork (governedParams wp g target ema) target false f <
+      (cBlock + f) * checkpointWork (governedParams wp g target ema) target true 0 := by
+  have hU := checkpointWork_useful_le_idle_add_burn (governedParams wp g target ema) target f
+  have hI : checkpointWork (governedParams wp g target ema) target true 0 =
+      idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen := by
+    simp [checkpointWork, governedParams]
+  have hCal : cBlock * (governedParams wp g target ema).workPerBurn <
+      idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen :=
+    rate_calibrated_strict _ _ _ _ _ hIdle (governedWorkPerBurn_mul_le g _ ema) hMargin
+  rw [hI]
+  change cBlock * checkpointWork (governedParams wp g target ema) target false f <
+    (cBlock + f) * idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen
+  have hU' : checkpointWork (governedParams wp g target ema) target false f ≤
+      idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen +
+        f * (governedParams wp g target ema).workPerBurn := hU
+  generalize idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen = I at hU' hCal ⊢
+  generalize (governedParams wp g target ema).workPerBurn = w at hU' hCal ⊢
+  calc cBlock * checkpointWork (governedParams wp g target ema) target false f
+      ≤ cBlock * (I + f * w) := Nat.mul_le_mul_left _ hU'
+    _ = cBlock * I + f * (cBlock * w) := by rw [Nat.mul_add, Nat.mul_left_comm cBlock f w]
+    _ < cBlock * I + f * I := Nat.add_lt_add_left (Nat.mul_lt_mul_of_pos_left hCal hFee) _
+    _ = (cBlock + f) * I := (Nat.add_mul _ _ _).symm
+
+/-- With `η ≤ 1/2`, a block cost at or below the reference burn already gives the strict margin. -/
+theorem governed_self_deal_strictly_costlier_of_cost_le_ref (wp : DpwtWorkParams)
+    (g : BurnGovernor) (target ema cBlock f : Nat) (hFee : 0 < f)
+    (hIdle : 0 < idleBlockWork wp.workNum target wp.idleGammaNum wp.idleGammaDen)
+    (hCost : cBlock * g.emaScale ≤ burnRef g ema) :
+    cBlock * checkpointWork (governedParams wp g target ema) target false f <
+      (cBlock + f) * checkpointWork (governedParams wp g target ema) target true 0 := by
+  have h1 : g.safetyNum * g.emaScale * cBlock ≤ g.safetyNum * burnRef g ema := by
+    rw [Nat.mul_assoc, Nat.mul_comm g.emaScale]
+    exact Nat.mul_le_mul_left _ hCost
+  have h2 : g.safetyNum * burnRef g ema < g.safetyDen * burnRef g ema :=
+    Nat.mul_lt_mul_of_pos_right (by have := g.hSafetyPos; have := g.hSafety; omega)
+      (burnRef_pos g ema)
+  exact governed_self_deal_strictly_costlier_than_idle wp g target ema cBlock f hFee hIdle
+    (Nat.lt_of_le_of_lt h1 h2)
+
+/-- **The margin is necessary (`governed_floor_below_cost_lets_self_dealing_undercut_idle`)**: with
+`W / target = 1000`, `γ = 1/2`, `η = 1/2`, no trailing burn and `minBurnRef = 1`, the reference is
+`1` while a block costs `1000`. A burn of `1` then buys `250` work: `1001` spent for `750` against
+`1000` for `500` idle, strictly cheaper per unit. The floor `minBurnRef` must be set at or above
+`η` times the cost of mining a block for chains whose trailing burn can fall to zero. -/
+theorem governed_floor_below_cost_lets_self_dealing_undercut_idle :
+    let wp : DpwtWorkParams :=
+      { workNum := 1000, idleGammaNum := 1, idleGammaDen := 2, minBond := 0, workPerBurn := 0,
+        hGammaPos := by decide, hGammaLt := by decide }
+    let g : BurnGovernor :=
+      { emaWindow := 16, minBurnRef := 1, safetyNum := 1, safetyDen := 2, emaScale := 1,
+        hWindow := by decide, hRef := by decide, hScale := by decide, hSafetyPos := by decide,
+        hSafety := by decide }
+    (1000 + 1) * checkpointWork (governedParams wp g 1 0) 1 true 0 <
+      1000 * checkpointWork (governedParams wp g 1 0) 1 false 1 := by
   decide
 
 /-- **ASERT Halflife Work Scaling (`asert_halflife_work_bound`)**:
