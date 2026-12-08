@@ -1,3 +1,6 @@
+import PanZk.ZkTls.HkdfSha256Emit
+import PanZk.ZkTls.HttpHeaderValueEmit
+
 /-! # `PanZk.Bushel.ZkTlsProvenance` — what an accepted zkTLS oracle discharge proves
 
 A zero-knowledge proof about a `ChaCha20-Poly1305` record says "some key opens this ciphertext
@@ -40,6 +43,17 @@ server sent*, unless one of the five events happened. That is execution, not sat
 
 `tooth_without_the_notary_a_fabricated_record_is_accepted` is the reason for clause 1: the same
 check without it accepts a record no server sent, in a world where none of the events occur.
+
+Both models above keep `AeadForgery`: the key is the prover's to choose. `Threshold` at the end of
+this file is the model of `panzk_zktls::session::verify_session_exchange`: each record proof
+derives its key and nonce from a hidden handshake secret bound to the signed `SHTS`
+(`ScheduleOpens`), and `t` distinct members of a pinned `(t, n)` deferred-decryption committee
+sign the transcript (`threshold_discharge_provenance`). With fewer than `t` members corrupt, an
+honest member signed, and the server alone held the key while the response was in flight; the
+AEAD event left is ciphertext integrity, not key commitment. `Concrete` instantiates the schedule
+with `HMAC-SHA256` over the emitted `sha256_compress.wprog` (`ScheduleRun.sound`, from
+`sha256Compress_sound`), ties hidden header bytes to `http11HeaderValueByte_sound`, and reduces
+`ProofForgery` to the knowledge soundness of the record argument (`CircuitExtraction`).
 
 Bytes are modelled as natural numbers; `23` is the content type `0x17`. -/
 
@@ -567,3 +581,646 @@ theorem tooth_host_framing_refused {P : Prims} (c : Caveat P) (t : Transcript P)
     exact Bool.false_ne_true h'
 
 end PanZk.Bushel.ZkTlsProvenance.Exchange
+
+/-! ## Key-committed records and a `(t, n)` deferred-decryption quorum -/
+
+namespace PanZk.Bushel.ZkTlsProvenance.Threshold
+
+open PanZk.Bushel.ZkTlsProvenance (Bytes Record)
+open PanZk.Bushel.ZkTlsProvenance.Exchange (HeaderCarries)
+
+set_option autoImplicit false
+
+/-- Whose application records: the request (`client_application_traffic_secret_0`) or the
+response (`server_application_traffic_secret_0`). -/
+inductive Dir
+  | client
+  | server
+deriving DecidableEq
+
+/-- RFC 8446's key schedule as functions of the hidden handshake secret: the opened `SHTS` of a
+hello transcript hash, and the write key and per-record nonce of a direction, a handshake
+transcript hash and a sequence number. `Key` stands for the key-and-nonce pair. -/
+structure Schedule where
+  Secret : Type
+  Hash : Type
+  Key : Type
+  shts : Secret → Hash → Secret
+  recordKey : Secret → Dir → Hash → Nat → Key
+
+/-- What `t` of the `n` committee members sign about one exchange. -/
+structure SignedMsg (Secret Hash Digest : Type) where
+  threshold : Nat
+  size : Nat
+  committee : Digest
+  sni : Bytes
+  ts : Nat
+  helloHash : Hash
+  handshakeHash : Hash
+  shts : Secret
+  requestSeq : Nat
+  requestRecord : Digest
+  responseSeq : Nat
+  responseRecord : Digest
+
+/-- A record proof's public statement: the facts that fix its key and nonce, the record, and the
+template its plaintext must carry (public bytes, printable hidden header bytes, an attested
+slice, the `ApplicationData` content type). -/
+structure RecordStatement (Secret Hash : Type) where
+  dir : Dir
+  helloHash : Hash
+  handshakeHash : Hash
+  shts : Secret
+  seq : Nat
+  record : Record
+  header : Bytes
+  redactions : List (Nat × Nat)
+  sliceAt : Nat
+  slice : Bytes
+
+/-- The plaintext is what the statement says. -/
+abbrev Carries {Secret Hash : Type} (st : RecordStatement Secret Hash) (pt : Bytes) : Prop :=
+  HeaderCarries st.header st.redactions pt ∧ (pt.drop st.sliceAt).take st.slice.length = st.slice ∧
+    pt.getLast? = some 23
+
+structure Prims where
+  S : Schedule
+  PK : Type
+  Sig : Type
+  Proof : Type
+  Digest : Type
+  decDigest : DecidableEq Digest
+  hashKey : PK → Digest
+  hashRecord : Record → Digest
+  sigVerify : PK → SignedMsg S.Secret S.Hash Digest → Sig → Bool
+  /-- AEAD decryption: a function of the key and the record. Nothing else is asked of it. -/
+  aeadOpen : S.Key → Record → Option Bytes
+  proofVerify : RecordStatement S.Secret S.Hash → Proof → Bool
+
+attribute [instance] Prims.decDigest
+
+/-- What a key-committed record proof establishes: a handshake secret deriving the statement's
+`SHTS` derives the key under which the record opens to a plaintext the statement describes. The
+opening key is derived, never chosen. -/
+abbrev ScheduleOpens (P : Prims) (st : RecordStatement P.S.Secret P.S.Hash) : Prop :=
+  ∃ hs pt, P.S.shts hs st.helloHash = st.shts ∧
+    P.aeadOpen (P.S.recordKey hs st.dir st.handshakeHash st.seq) st.record = some pt ∧ Carries st pt
+
+/-- The terms a relying party pins: the committee's keys (by hash, in share order) and threshold,
+the server name and the freshness window. -/
+structure Caveat (P : Prims) (n : Nat) where
+  threshold : Nat
+  keyHash : Fin n → P.Digest
+  committee : P.Digest
+  sni : Bytes
+  minTs : Nat
+  maxTs : Nat
+  sliceAt : Nat
+  slice : Bytes
+
+/-- One member's signature. -/
+structure Signature (P : Prims) (n : Nat) where
+  member : Fin n
+  pk : P.PK
+  sig : P.Sig
+
+/-- A discharge: the signed message, the signatures, both records and their templates and proofs. -/
+structure Transcript (P : Prims) (n : Nat) where
+  msg : SignedMsg P.S.Secret P.S.Hash P.Digest
+  signatures : List (Signature P n)
+  request : Record
+  response : Record
+  requestHeader : Bytes
+  requestRedactions : List (Nat × Nat)
+  responseHeader : Bytes
+  responseRedactions : List (Nat × Nat)
+  requestProof : P.Proof
+  responseProof : P.Proof
+
+def requestStatement {P : Prims} {n : Nat} (t : Transcript P n) : RecordStatement P.S.Secret P.S.Hash :=
+  { dir := .client, helloHash := t.msg.helloHash, handshakeHash := t.msg.handshakeHash, shts := t.msg.shts,
+    seq := t.msg.requestSeq, record := t.request, header := t.requestHeader,
+    redactions := t.requestRedactions, sliceAt := 0, slice := [] }
+
+def responseStatement {P : Prims} {n : Nat} (c : Caveat P n) (t : Transcript P n) :
+    RecordStatement P.S.Secret P.S.Hash :=
+  { dir := .server, helloHash := t.msg.helloHash, handshakeHash := t.msg.handshakeHash, shts := t.msg.shts,
+    seq := t.msg.responseSeq, record := t.response, header := t.responseHeader,
+    redactions := t.responseRedactions, sliceAt := t.responseHeader.length + c.sliceAt, slice := c.slice }
+
+/-- The signers, in the order given. -/
+def Transcript.signers {P : Prims} {n : Nat} (t : Transcript P n) : List (Fin n) :=
+  t.signatures.map Signature.member
+
+/-- Every signature is by the pinned key of its member and verifies on the message. -/
+def signaturesOk {P : Prims} {n : Nat} (c : Caveat P n) (t : Transcript P n) : Bool :=
+  t.signatures.all fun s => decide (P.hashKey s.pk = c.keyHash s.member) && P.sigVerify s.pk t.msg s.sig
+
+/-- The host's check: the message is about the pinned committee, server and window and exactly
+these two records; at least `t` distinct members signed it; both proofs verify. -/
+def accepts {P : Prims} {n : Nat} (c : Caveat P n) (t : Transcript P n) : Bool :=
+  decide (t.msg.threshold = c.threshold) && decide (t.msg.size = n) && decide (t.msg.committee = c.committee)
+    && decide (t.msg.sni = c.sni) && decide (c.minTs ≤ t.msg.ts) && decide (t.msg.ts ≤ c.maxTs)
+    && decide (t.msg.requestRecord = P.hashRecord t.request)
+    && decide (t.msg.responseRecord = P.hashRecord t.response)
+    && decide t.signers.Nodup && decide (c.threshold ≤ t.signers.length) && signaturesOk c t
+    && P.proofVerify (requestStatement t) t.requestProof
+    && P.proofVerify (responseStatement c t) t.responseProof
+
+/-- The session and the honest parties.
+
+* `keys` are the committee's keys; the members in `corrupt` are the adversary's, and fewer than
+  `threshold` of them are.
+* `signed i m`: honest member `i` signed `m`.
+* `relayed seq r`: record `r` arrived on the relayed connection as the server's record `seq`.
+* `serverSent seq r pt`: the server sealed `pt` as its record `seq`, under the session's key.
+* `earlyShares seq r`: the members whose shares the adversary (the client and the corrupt members)
+  held when `r` was relayed. -/
+structure World (P : Prims) (n : Nat) where
+  threshold : Nat
+  keys : Fin n → P.PK
+  corrupt : List (Fin n)
+  hs : P.S.Secret
+  helloHash : P.S.Hash
+  handshakeHash : P.S.Hash
+  signed : Fin n → SignedMsg P.S.Secret P.S.Hash P.Digest → Prop
+  relayed : Nat → Record → Prop
+  serverSent : Nat → Record → Bytes → Prop
+  earlyShares : Nat → Record → List (Fin n)
+
+/-- The protocol, as the honest parties run it.
+
+* `server_seals`: what the server sends opens under the session's key to what it sealed
+  (correctness of the cipher, not a security property).
+* `honest_relays`: an honest member signs only the session's handshake facts and a response
+  record it relayed.
+* `deferred`: an honest member releases its share only after signing, so at relay time the
+  adversary holds only corrupt members' shares.
+* `needs_key`: a relayed server record the server did not send was made by someone holding the
+  key, which takes `threshold` distinct shares (Shamir), or it is a ciphertext forgery. -/
+structure Protocol {P : Prims} {n : Nat} (W : World P n) : Prop where
+  corrupt_lt : W.corrupt.length < W.threshold
+  server_seals : ∀ seq r pt, W.serverSent seq r pt →
+    P.aeadOpen (P.S.recordKey W.hs .server W.handshakeHash seq) r = some pt
+  honest_relays : ∀ i m, i ∉ W.corrupt → W.signed i m →
+    m.helloHash = W.helloHash ∧ m.handshakeHash = W.handshakeHash ∧ m.shts = P.S.shts W.hs W.helloHash ∧
+      ∃ r, P.hashRecord r = m.responseRecord ∧ W.relayed m.responseSeq r
+  deferred : ∀ seq r, ∀ i ∈ W.earlyShares seq r, i ∈ W.corrupt
+  early_nodup : ∀ seq r, (W.earlyShares seq r).Nodup
+
+/-- A relayed record that opens under the session's key although the server never sent it,
+made without `threshold` shares: an `INT-CTXT` forgery against the AEAD. -/
+abbrev CtxtForgery {P : Prims} {n : Nat} (W : World P n) : Prop :=
+  ∃ seq r pt, W.relayed seq r ∧ (W.earlyShares seq r).length < W.threshold ∧
+    P.aeadOpen (P.S.recordKey W.hs .server W.handshakeHash seq) r = some pt ∧ ¬W.serverSent seq r pt
+
+abbrev SigForgery {P : Prims} {n : Nat} (W : World P n) : Prop :=
+  ∃ i m σ, i ∉ W.corrupt ∧ P.sigVerify (W.keys i) m σ = true ∧ ¬W.signed i m
+
+abbrev KeyHashCollision {P : Prims} {n : Nat} (W : World P n) : Prop :=
+  ∃ i pk, pk ≠ W.keys i ∧ P.hashKey pk = P.hashKey (W.keys i)
+
+abbrev RecordCollision (P : Prims) : Prop :=
+  ∃ r r' : Record, r ≠ r' ∧ P.hashRecord r = P.hashRecord r'
+
+abbrev ProofForgery (P : Prims) : Prop :=
+  ∃ st π, P.proofVerify st π = true ∧ ¬ScheduleOpens P st
+
+/-- A second handshake secret behind the session's `SHTS`: a second preimage of `HMAC-SHA256`. -/
+abbrev ShtsSecondPreimage {P : Prims} {n : Nat} (W : World P n) : Prop :=
+  ∃ hs', hs' ≠ W.hs ∧ P.S.shts hs' W.helloHash = P.S.shts W.hs W.helloHash
+
+/-! ### Pigeonhole: `t` distinct members are not all among fewer than `t` -/
+
+theorem length_le_of_nodup_subset {α : Type} [DecidableEq α] :
+    ∀ {l c : List α}, l.Nodup → (∀ x ∈ l, x ∈ c) → l.length ≤ c.length
+  | [], _, _, _ => Nat.zero_le _
+  | a :: l, c, hnd, hsub => by
+    have ha : a ∈ c := hsub a (List.mem_cons_self ..)
+    have hnd' : l.Nodup := (List.nodup_cons.mp hnd).2
+    have hnot : a ∉ l := (List.nodup_cons.mp hnd).1
+    have hsub' : ∀ x ∈ l, x ∈ c.erase a := fun x hx =>
+      (List.mem_erase_of_ne (fun h => hnot (by rw [← h]; exact hx))).mpr (hsub x (List.mem_cons_of_mem _ hx))
+    have ih := length_le_of_nodup_subset hnd' hsub'
+    rw [List.length_erase_of_mem ha] at ih
+    have hpos : 0 < c.length := List.length_pos_of_mem ha
+    simp only [List.length_cons]
+    omega
+
+theorem exists_honest {n : Nat} (signers corrupt : List (Fin n)) (t : Nat) (hnd : signers.Nodup)
+    (hlen : t ≤ signers.length) (hcorrupt : corrupt.length < t) : ∃ i ∈ signers, i ∉ corrupt :=
+  Classical.byContradiction fun h => by
+    have hsub : ∀ x ∈ signers, x ∈ corrupt := fun x hx =>
+      Classical.byContradiction fun hn => h ⟨x, hx, hn⟩
+    have := length_le_of_nodup_subset hnd hsub
+    omega
+
+theorem accepts_iff {P : Prims} {n : Nat} (c : Caveat P n) (t : Transcript P n) :
+    accepts c t = true ↔
+      (t.msg.threshold = c.threshold ∧ t.msg.size = n ∧ t.msg.committee = c.committee ∧
+        t.msg.sni = c.sni ∧ c.minTs ≤ t.msg.ts ∧ t.msg.ts ≤ c.maxTs ∧
+        t.msg.requestRecord = P.hashRecord t.request ∧ t.msg.responseRecord = P.hashRecord t.response ∧
+        t.signers.Nodup ∧ c.threshold ≤ t.signers.length ∧ signaturesOk c t = true ∧
+        P.proofVerify (requestStatement t) t.requestProof = true ∧
+        P.proofVerify (responseStatement c t) t.responseProof = true) := by
+  simp only [accepts, Bool.and_eq_true, decide_eq_true_eq, and_assoc]
+
+/-- **Provenance under a `(t, n)` deferred-decryption quorum.** If the caveat pins the world's
+committee and threshold and fewer than `t` members are corrupt, an accepted discharge means the
+server sent this response record, sealing a plaintext that carries the statement (attested slice
+at the attested body offset, every hidden header byte printable), and the request opens under the
+session's client key to its statement; or a signature was forged, key hashes or record digests
+collide, a proof was forged, `HMAC-SHA256` has a second preimage behind `SHTS`, or the AEAD's
+ciphertext integrity was broken without the key. There is no event about the AEAD failing to
+commit to its key: the opening key is derived. -/
+theorem threshold_discharge_provenance {P : Prims} {n : Nat} (W : World P n) (c : Caveat P n)
+    (t : Transcript P n) (hproto : Protocol W) (hthr : c.threshold = W.threshold)
+    (hpin : ∀ i, c.keyHash i = P.hashKey (W.keys i)) (hacc : accepts c t = true) :
+    SigForgery W ∨ KeyHashCollision W ∨ RecordCollision P ∨ ProofForgery P ∨ ShtsSecondPreimage W ∨
+      CtxtForgery W ∨
+      ((∃ pt, W.serverSent t.msg.responseSeq t.response pt ∧ Carries (responseStatement c t) pt) ∧
+        (∃ pt, P.aeadOpen (P.S.recordKey W.hs .client W.handshakeHash t.msg.requestSeq) t.request = some pt ∧
+          Carries (requestStatement t) pt) ∧
+        t.msg.sni = c.sni ∧ c.minTs ≤ t.msg.ts ∧ t.msg.ts ≤ c.maxTs) := by
+  obtain ⟨_, _, _, hsni, hmin, hmax, _, hresp, hnd, hlen, hsigs, hreqπ, hrespπ⟩ :=
+    (accepts_iff c t).mp hacc
+  -- An honest member signed.
+  obtain ⟨i, hi, hhonest⟩ := exists_honest t.signers W.corrupt W.threshold hnd (hthr ▸ hlen) hproto.corrupt_lt
+  obtain ⟨s, hs, rfl⟩ := List.mem_map.mp hi
+  have hsig : decide (P.hashKey s.pk = c.keyHash s.member) && P.sigVerify s.pk t.msg s.sig = true :=
+    List.all_eq_true.mp hsigs s hs
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hsig
+  obtain ⟨hkey, hver⟩ := hsig
+  rcases Classical.em (s.pk = W.keys s.member) with hpk | hpk
+  case inr => exact Or.inr (Or.inl ⟨s.member, s.pk, hpk, hkey.trans (hpin _)⟩)
+  rw [hpk] at hver
+  rcases Classical.em (W.signed s.member t.msg) with hsigned | hsigned
+  case inr => exact Or.inl ⟨s.member, t.msg, s.sig, hhonest, hver, hsigned⟩
+  obtain ⟨hhello, hhs, hshts, r, hr, hrelay⟩ := hproto.honest_relays _ _ hhonest hsigned
+  -- Both proofs open under some handshake secret deriving the signed `SHTS`.
+  rcases Classical.em (ScheduleOpens P (responseStatement c t)) with hopen | hopen
+  case inr => exact Or.inr (Or.inr (Or.inr (Or.inl ⟨_, _, hrespπ, hopen⟩)))
+  rcases Classical.em (ScheduleOpens P (requestStatement t)) with hopenq | hopenq
+  case inr => exact Or.inr (Or.inr (Or.inr (Or.inl ⟨_, _, hreqπ, hopenq⟩)))
+  obtain ⟨hs', pt, hshts', hdec, hcarries⟩ := hopen
+  obtain ⟨hsq, ptq, hshtsq, hdecq, hcarriesq⟩ := hopenq
+  simp only [responseStatement, requestStatement] at hshts' hdec hshtsq hdecq
+  rw [hhello, hshts] at hshts' hshtsq
+  -- The prover's secrets are the session's, or `SHTS` has a second preimage.
+  rcases Classical.em (hs' = W.hs) with hsame | hsame
+  case inr => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨hs', hsame, hshts'⟩))))
+  rcases Classical.em (hsq = W.hs) with hsameq | hsameq
+  case inr => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨hsq, hsameq, hshtsq⟩))))
+  subst hsame hsameq
+  rw [hhs] at hdec hdecq
+  -- The relayed record is this response, or digests collide.
+  rcases Classical.em (r = t.response) with hrr | hrr
+  case inr => exact Or.inr (Or.inr (Or.inl ⟨r, t.response, hrr, hr.trans hresp⟩))
+  subst hrr
+  -- It was sent by the server, or forged without the key.
+  rcases Classical.em (W.serverSent t.msg.responseSeq t.response pt) with hsent | hsent
+  · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr
+      ⟨⟨pt, hsent, hcarries⟩, ⟨ptq, hdecq, hcarriesq⟩, hsni, hmin, hmax⟩)))))
+  · have hearly : (W.earlyShares t.msg.responseSeq t.response).length < W.threshold := by
+      have := length_le_of_nodup_subset (hproto.early_nodup t.msg.responseSeq t.response)
+        (hproto.deferred t.msg.responseSeq t.response)
+      have := hproto.corrupt_lt
+      omega
+    exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl
+      ⟨t.msg.responseSeq, t.response, pt, hrelay, hearly, hdec, hsent⟩)))))
+
+theorem tooth_below_threshold_refused {P : Prims} {n : Nat} (c : Caveat P n) (t : Transcript P n)
+    (h : t.signers.length < c.threshold) : accepts c t = false :=
+  Bool.eq_false_iff.mpr fun hacc => by
+    have := ((accepts_iff c t).mp hacc).2.2.2.2.2.2.2.2.2.1
+    omega
+
+theorem tooth_repeated_signer_refused {P : Prims} {n : Nat} (c : Caveat P n) (t : Transcript P n)
+    (h : ¬t.signers.Nodup) : accepts c t = false :=
+  Bool.eq_false_iff.mpr fun hacc => h ((accepts_iff c t).mp hacc).2.2.2.2.2.2.2.2.1
+
+theorem tooth_other_response_record_refused {P : Prims} {n : Nat} (c : Caveat P n) (t : Transcript P n)
+    (h : t.msg.responseRecord ≠ P.hashRecord t.response) : accepts c t = false :=
+  Bool.eq_false_iff.mpr fun hacc => h ((accepts_iff c t).mp hacc).2.2.2.2.2.2.2.1
+
+/-! ### Without deferred release, a fabricated response is accepted
+
+The same check, in a world where the adversary held the key while the response was in flight
+(here: the one member is corrupt, so the threshold hypothesis `corrupt.length < t` fails; a
+single notary with client-held application keys is this world). The cipher authenticates a
+record under key `k` exactly when its nonce is `[k]`; `SHTS` is the secret itself, so there is no
+second preimage; signatures, hashes and proofs are perfect. The server sent nothing; an injected
+record is relayed, signed, proved and accepted, and none of the six events occurs. -/
+
+def fabRecord (ct : Bytes) : Record := { nonce := [7], aad := [], ct := ct, tag := [] }
+
+abbrev fabSchedule : Schedule where
+  Secret := Nat
+  Hash := Unit
+  Key := Nat
+  shts hs _ := hs
+  recordKey hs _ _ _ := hs
+
+abbrev fabPrims : Prims where
+  S := fabSchedule
+  PK := Unit
+  Sig := Unit
+  Proof := Nat × Bytes
+  Digest := Record
+  decDigest := inferInstance
+  hashKey _ := fabRecord []
+  hashRecord r := r
+  sigVerify _ _ _ := true
+  aeadOpen k r := if r.nonce = [k] then some r.ct else none
+  proofVerify st π :=
+    decide (st.header = []) && decide (π.1 = st.shts) && decide (st.record.nonce = [π.1])
+      && decide (st.record.ct = π.2) && decide ((π.2.drop st.sliceAt).take st.slice.length = st.slice)
+      && decide (π.2.getLast? = some 23)
+
+def fabWorld : World fabPrims 1 where
+  threshold := 1
+  keys _ := ()
+  corrupt := [0]
+  hs := (7 : Nat)
+  helloHash := ()
+  handshakeHash := ()
+  signed _ _ := False
+  relayed _ _ := True
+  serverSent _ _ _ := False
+  earlyShares _ _ := [0]
+
+def fabCaveat : Caveat fabPrims 1 where
+  threshold := 1
+  keyHash _ := fabRecord []
+  committee := fabRecord []
+  sni := []
+  minTs := 0
+  maxTs := 0
+  sliceAt := 0
+  slice := [57]
+
+def fabTranscript : Transcript fabPrims 1 where
+  msg := { threshold := 1, size := 1, committee := fabRecord [], sni := [], ts := 0, helloHash := (),
+           handshakeHash := (), shts := (7 : Nat), requestSeq := 0, requestRecord := fabRecord [23],
+           responseSeq := 0, responseRecord := fabRecord [57, 23] }
+  signatures := [{ member := 0, pk := (), sig := () }]
+  request := fabRecord [23]
+  response := fabRecord [57, 23]
+  requestHeader := []
+  requestRedactions := []
+  responseHeader := []
+  responseRedactions := []
+  requestProof := ((7 : Nat), [23])
+  responseProof := ((7 : Nat), [57, 23])
+
+theorem tooth_without_deferred_release_a_fabricated_response_is_accepted :
+    accepts fabCaveat fabTranscript = true ∧ ¬(fabWorld.corrupt.length < fabWorld.threshold) ∧
+      ¬SigForgery fabWorld ∧ ¬KeyHashCollision fabWorld ∧ ¬RecordCollision fabPrims ∧
+      ¬ProofForgery fabPrims ∧ ¬ShtsSecondPreimage fabWorld ∧ ¬CtxtForgery fabWorld ∧
+      ¬∃ pt, fabWorld.serverSent fabTranscript.msg.responseSeq fabTranscript.response pt := by
+  refine ⟨rfl, by decide, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rintro ⟨i, _, _, hi, _, _⟩
+    exact hi (List.mem_singleton.mpr (Fin.ext (Nat.lt_one_iff.mp i.isLt)))
+  · rintro ⟨_, pk, hne, _⟩
+    exact hne rfl
+  · rintro ⟨r, r', hne, h⟩
+    exact hne h
+  · rintro ⟨st, π, hv, hno⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hv
+    obtain ⟨⟨⟨⟨⟨hhead, hshts⟩, hnonce⟩, hct⟩, hslice⟩, hlast⟩ := hv
+    refine hno ⟨π.1, π.2, hshts, ?_, ?_, hslice, hlast⟩
+    · show (if st.record.nonce = [π.1] then some st.record.ct else none) = some π.2
+      simp [hnonce, hct]
+    · intro i hi
+      rw [hhead] at hi
+      exact absurd hi (Nat.not_lt_zero _)
+  · rintro ⟨hs', hne, h⟩
+    exact hne h
+  · rintro ⟨_, _, _, _, hlt, _, _⟩
+    exact Nat.lt_irrefl _ hlt
+  · rintro ⟨_, h⟩
+    exact h
+
+end PanZk.Bushel.ZkTlsProvenance.Threshold
+
+/-! ## The schedule, concretely: `HMAC-SHA256` over the emitted compression gadget
+
+`panzk-zktls`'s `schedule_circuit` embeds `sha256_compress.wprog` twenty times. Here each
+embedding is a satisfying assignment (`CompressRun`), its value is `sha256Compress` of its input
+by `sha256Compress_sound`, four of them chained as the Rust wiring chains them compute
+`HMAC-SHA256` (`HmacRun.sound`), and six such `HMAC`s compute RFC 8446's schedule
+(`ScheduleRun.sound`). The schedule `Threshold` reasons about is then `tls13Schedule`, and its
+`ShtsSecondPreimage` is a second preimage of this concrete `hmac`.
+
+Not stated here, and named instead (`CircuitExtraction`): that a verifying record proof yields
+such a run and a ChaCha20-Poly1305 opening under its key. That is the knowledge soundness of the
+`ZkSlab` argument over the composed word system, which the Rust wiring assembles from the gadgets
+whose row-level soundness is proved in `PanZk.ZkTls`. -/
+
+namespace PanZk.Bushel.ZkTlsProvenance.Concrete
+
+open PanZk.ZkTls.HkdfSha256Emit (sha256CompressProg sha256Compress_sound)
+open PanZk.ZkTls.HttpHeaderValueEmit (http11HeaderValueByteProg http11HeaderValueByte http11HeaderValueByte_sound)
+open PanZk.Passkey.Sha256Slab (u sIdx wIdx oIdx)
+open Dsig.Emit.RealCrypto (sha256Compress shaH0)
+open PanZk.Bushel.ZkTlsProvenance (Bytes Record)
+open PanZk.Bushel.ZkTlsProvenance.Threshold (Dir Schedule)
+
+set_option autoImplicit false
+
+abbrev Word8 := Vector UInt32 8
+abbrev Block := Vector UInt32 16
+
+/-- One embedding of `sha256_compress.wprog`. -/
+structure CompressRun where
+  w : Nat → BitVec 64
+  sat : sha256CompressProg.Sat w
+
+/-- The chaining value, block and output of an embedding, at the words the gadget names. -/
+def CompressRun.cv (r : CompressRun) : Word8 := Vector.ofFn fun i => u (r.w (sIdx 0 0 i.val))
+def CompressRun.block (r : CompressRun) : Block := Vector.ofFn fun j => u (r.w (wIdx 0 j.val))
+def CompressRun.out (r : CompressRun) : Word8 := Vector.ofFn fun i => u (r.w (oIdx 0 i.val))
+
+theorem CompressRun.out_eq (r : CompressRun) : r.out = sha256Compress r.cv r.block := by
+  apply Vector.ext
+  intro i hi
+  simp only [CompressRun.out, Vector.getElem_ofFn]
+  exact sha256Compress_sound r.w r.cv r.block r.sat
+    (fun k hk => by simp only [CompressRun.cv, Vector.getElem_ofFn])
+    (fun k hk => by simp only [CompressRun.block, Vector.getElem_ofFn]) i hi
+
+/-- A 32-byte `HMAC` key's `ipad` or `opad` block. -/
+def keyBlock (key : Word8) (pad : UInt32) : Block :=
+  Vector.ofFn fun j => if h : j.val < 8 then key[j.val] ^^^ pad else pad
+
+/-- A digest and its padding after the `opad` block: `0x80`, zeros, `(64 + 32) * 8` bits. -/
+def digestBlock (d : Word8) : Block :=
+  Vector.ofFn fun j =>
+    if h : j.val < 8 then d[j.val] else if j.val = 8 then 0x80000000 else if j.val = 15 then 768 else 0
+
+/-- `HMAC-SHA256(key, m)` for a 32-byte key and a message whose padded block is `msg`. -/
+def hmac (key : Word8) (msg : Block) : Word8 :=
+  sha256Compress (sha256Compress shaH0 (keyBlock key 0x5c5c5c5c))
+    (digestBlock (sha256Compress (sha256Compress shaH0 (keyBlock key 0x36363636)) msg))
+
+/-- The four embeddings of one `HMAC` as `schedule_circuit` wires them (`xor3.wprog` forms the
+key blocks; its soundness is `xor3_sound`). -/
+structure HmacRun (key : Word8) (msg : Block) where
+  ipad : CompressRun
+  opad : CompressRun
+  inner : CompressRun
+  outer : CompressRun
+  ipad_cv : ipad.cv = shaH0
+  ipad_block : ipad.block = keyBlock key 0x36363636
+  opad_cv : opad.cv = shaH0
+  opad_block : opad.block = keyBlock key 0x5c5c5c5c
+  inner_cv : inner.cv = ipad.out
+  inner_block : inner.block = msg
+  outer_cv : outer.cv = opad.out
+  outer_block : outer.block = digestBlock inner.out
+
+theorem HmacRun.sound {key : Word8} {msg : Block} (h : HmacRun key msg) : h.outer.out = hmac key msg := by
+  rw [h.outer.out_eq, h.outer_cv, h.outer_block, h.opad.out_eq, h.opad_cv, h.opad_block, h.inner.out_eq,
+    h.inner_cv, h.inner_block, h.ipad.out_eq, h.ipad_cv, h.ipad_block]
+  rfl
+
+/-! ### RFC 8446's labels as public blocks -/
+
+/-- Big-endian words of up to 64 bytes, zero-filled. -/
+def wordsOf (bytes : List UInt8) : Block :=
+  Vector.ofFn fun j =>
+    let b (k : Nat) : UInt32 := (bytes.getD (4 * j.val + k) 0).toUInt32
+    (b 0 <<< 24) ||| (b 1 <<< 16) ||| (b 2 <<< 8) ||| b 3
+
+/-- The big-endian bytes of a digest. -/
+def bytesOf (h : Word8) : List UInt8 :=
+  h.toList.flatMap fun (x : UInt32) => [(x >>> 24).toUInt8, (x >>> 16).toUInt8, (x >>> 8).toUInt8, x.toUInt8]
+
+/-- The block after a 64-byte key block: the message (at most 55 bytes), `0x80`, zeros, and the
+bit length of key block and message. -/
+def paddedBlock (m : List UInt8) : Block :=
+  let bits := (64 + m.length) * 8
+  wordsOf (m ++ [(0x80 : UInt8)] ++ List.replicate (55 - m.length) (0 : UInt8) ++
+    (List.range 8).reverse.map fun (k : Nat) => UInt8.ofNat (bits >>> (8 * k)))
+
+/-- RFC 8446 §7.1 `HkdfLabel` followed by the `0x01` counter of a one-block `HKDF-Expand`. -/
+def hkdfLabel (len : Nat) (label : String) (ctx : List UInt8) : List UInt8 :=
+  [UInt8.ofNat (len / 256), UInt8.ofNat len, UInt8.ofNat (6 + label.utf8ByteSize)] ++ "tls13 ".toUTF8.toList ++
+    label.toUTF8.toList ++ [UInt8.ofNat ctx.length] ++ ctx ++ [1]
+
+def labelBlock (len : Nat) (label : String) (ctx : List UInt8) : Block := paddedBlock (hkdfLabel len label ctx)
+
+/-- `SHA-256("")`. -/
+def emptyHash : Word8 :=
+  #v[0xe3b0c442, 0x98fc1c14, 0x9afbf4c8, 0x996fb924, 0x27ae41e4, 0x649b934c, 0xa495991b, 0x7852b855]
+
+-- The constant is the compression of the empty message's padded block.
+#guard sha256Compress shaH0 (wordsOf [(0x80 : UInt8)]) == emptyHash
+
+def apLabel : Dir → String
+  | .client => "c ap traffic"
+  | .server => "s ap traffic"
+
+def shtsOf (hs helloHash : Word8) : Word8 := hmac hs (labelBlock 32 "s hs traffic" (bytesOf helloHash))
+
+def trafficSecret (hs : Word8) (dir : Dir) (handshakeHash : Word8) : Word8 :=
+  let derived := hmac hs (labelBlock 32 "derived" (bytesOf emptyHash))
+  let master := hmac derived (paddedBlock (List.replicate 32 (0 : UInt8)))
+  hmac master (labelBlock 32 (apLabel dir) (bytesOf handshakeHash))
+
+/-! RFC 8448 §3 (simple 1-RTT handshake): the concrete schedule reproduces the RFC's secrets. -/
+
+def rfc8448HandshakeSecret : Word8 := #v[0x1dc826e9, 0x3606aa6f, 0xdc0aadc1, 0x2f741b01, 0x046aa6b9, 0x9f691ed2, 0x21a9f0ca, 0x043fbeac]
+def rfc8448HelloHash : Word8 := #v[0x860c06ed, 0xc07858ee, 0x8e78f0e7, 0x428c58ed, 0xd6b43f2c, 0xa3e6e95f, 0x02ed063c, 0xf0e1cad8]
+def rfc8448HandshakeHash : Word8 := #v[0x9608102a, 0x0f1ccc6d, 0xb6250b7b, 0x7e417b1a, 0x000eaada, 0x3daae477, 0x7a7686c9, 0xff83df13]
+
+#guard shtsOf rfc8448HandshakeSecret rfc8448HelloHash == #v[0xb67b7d69, 0x0cc16c4e, 0x75e54213, 0xcb2d37b4, 0xe9c912bc, 0xded9105d, 0x42befd59, 0xd391ad38]
+#guard trafficSecret rfc8448HandshakeSecret .client rfc8448HandshakeHash == #v[0x9e40646c, 0xe79a7f9d, 0xc05af888, 0x9bce6552, 0x875afa0b, 0x06df0087, 0xf792ebb7, 0xc17504a5]
+#guard trafficSecret rfc8448HandshakeSecret .server rfc8448HandshakeHash == #v[0xa11af9f0, 0x5531f856, 0xad47116b, 0x45a95032, 0x8204b4f4, 0x4bfb6b3a, 0x4b4f1f3f, 0xcb631643]
+
+def writeKey (traffic : Word8) : Word8 := hmac traffic (labelBlock 32 "key" [])
+
+/-- The write IV's block; the IV is its first twelve bytes. -/
+def writeIv (traffic : Word8) : Word8 := hmac traffic (labelBlock 12 "iv" [])
+
+/-- RFC 8446's schedule for `TLS_CHACHA20_POLY1305_SHA256`: the record key is the write key, the
+IV block and the sequence number, which fix the nonce. -/
+abbrev tls13Schedule : Schedule where
+  Secret := Word8
+  Hash := Word8
+  Key := Word8 × Word8 × Nat
+  shts := shtsOf
+  recordKey hs dir hh seq := (writeKey (trafficSecret hs dir hh), writeIv (trafficSecret hs dir hh), seq)
+
+/-- The twenty embeddings of one record's schedule (six `HMAC`s; the Rust wiring shares the key
+blocks of `HMAC`s under one key, a special case of the runs here). -/
+structure ScheduleRun (hs helloHash handshakeHash : Word8) (dir : Dir) where
+  shtsRun : HmacRun hs (labelBlock 32 "s hs traffic" (bytesOf helloHash))
+  derivedRun : HmacRun hs (labelBlock 32 "derived" (bytesOf emptyHash))
+  masterRun : HmacRun derivedRun.outer.out (paddedBlock (List.replicate 32 (0 : UInt8)))
+  trafficRun : HmacRun masterRun.outer.out (labelBlock 32 (apLabel dir) (bytesOf handshakeHash))
+  keyRun : HmacRun trafficRun.outer.out (labelBlock 32 "key" [])
+  ivRun : HmacRun trafficRun.outer.out (labelBlock 12 "iv" [])
+
+/-- **A satisfying schedule computes RFC 8446's schedule.** Its `SHTS` output is `shtsOf` of the
+hidden secret and the hello hash, and its key and IV outputs are the write key and IV of the
+direction's application traffic secret. -/
+theorem ScheduleRun.sound {hs helloHash handshakeHash : Word8} {dir : Dir}
+    (r : ScheduleRun hs helloHash handshakeHash dir) :
+    r.shtsRun.outer.out = shtsOf hs helloHash ∧
+      r.keyRun.outer.out = writeKey (trafficSecret hs dir handshakeHash) ∧
+      r.ivRun.outer.out = writeIv (trafficSecret hs dir handshakeHash) := by
+  have hd := r.derivedRun.sound
+  have hm := r.masterRun.sound
+  have ht := r.trafficRun.sound
+  refine ⟨r.shtsRun.sound, ?_, ?_⟩
+  · rw [r.keyRun.sound, ht, hm, hd]
+    rfl
+  · rw [r.ivRun.sound, ht, hm, hd]
+    rfl
+
+/-- A hidden header byte the gadget accepts is in the class `HeaderCarries` asks of it. -/
+theorem hidden_header_byte_in_class (w : Nat → BitVec 64) (hsat : http11HeaderValueByteProg.Sat w) :
+    32 ≤ (http11HeaderValueByte w).toNat ∧ (http11HeaderValueByte w).toNat ≤ 126 := by
+  have h := http11HeaderValueByte_sound w hsat
+  exact ⟨BitVec.le_def.mp h.1, BitVec.le_def.mp h.2⟩
+
+/-- `Threshold.Prims` over the concrete schedule. -/
+abbrev tls13Prims {PK Sig Proof Digest : Type} [DecidableEq Digest] (hashKey : PK → Digest)
+    (hashRecord : Record → Digest) (sigVerify : PK → Threshold.SignedMsg Word8 Word8 Digest → Sig → Bool)
+    (aeadOpen : Word8 × Word8 × Nat → Record → Option Bytes)
+    (proofVerify : Threshold.RecordStatement Word8 Word8 → Proof → Bool) : Threshold.Prims :=
+  { S := tls13Schedule, PK, Sig, Proof, Digest, decDigest := inferInstance, hashKey, hashRecord, sigVerify,
+    aeadOpen, proofVerify }
+
+/-- What a verifying record proof must yield, by the knowledge soundness of the argument over the
+composed word system: a hidden handshake secret, a satisfying schedule for it whose `SHTS` output
+is the statement's, and a plaintext the record opens to under the schedule's key and nonce that
+carries the statement. -/
+def CircuitExtraction {Proof : Type} (aeadOpen : Word8 × Word8 × Nat → Record → Option Bytes)
+    (proofVerify : Threshold.RecordStatement Word8 Word8 → Proof → Bool) : Prop :=
+  ∀ st π, proofVerify st π = true →
+    ∃ (hs : Word8) (run : ScheduleRun hs st.helloHash st.handshakeHash st.dir) (pt : Bytes),
+      run.shtsRun.outer.out = st.shts ∧
+      aeadOpen (run.keyRun.outer.out, run.ivRun.outer.out, st.seq) st.record = some pt ∧ Threshold.Carries st pt
+
+/-- **`Threshold.ProofForgery` reduces to extraction.** With the concrete schedule, an extracted run
+computes RFC 8446's schedule (`ScheduleRun.sound`), so the record opens under the key the hidden
+secret derives: `ScheduleOpens`. -/
+theorem no_proof_forgery_of_extraction {PK Sig Proof Digest : Type} [DecidableEq Digest]
+    (hashKey : PK → Digest) (hashRecord : Record → Digest)
+    (sigVerify : PK → Threshold.SignedMsg Word8 Word8 Digest → Sig → Bool)
+    (aeadOpen : Word8 × Word8 × Nat → Record → Option Bytes)
+    (proofVerify : Threshold.RecordStatement Word8 Word8 → Proof → Bool)
+    (hext : CircuitExtraction aeadOpen proofVerify) :
+    ¬Threshold.ProofForgery (tls13Prims hashKey hashRecord sigVerify aeadOpen proofVerify) := by
+  rintro ⟨st, π, hv, hno⟩
+  obtain ⟨hs, run, pt, hshts, hopen, hcarries⟩ := hext st π hv
+  obtain ⟨hsh, hkey, hiv⟩ := run.sound
+  refine hno ⟨hs, pt, hsh.symm.trans hshts, ?_, hcarries⟩
+  show aeadOpen (writeKey (trafficSecret hs st.dir st.handshakeHash),
+    writeIv (trafficSecret hs st.dir st.handshakeHash), st.seq) st.record = some pt
+  rw [← hkey, ← hiv]
+  exact hopen
+
+end PanZk.Bushel.ZkTlsProvenance.Concrete

@@ -50,6 +50,7 @@ pub mod key_schedule;
 pub mod provenance;
 mod schedule_circuit;
 pub mod session;
+pub mod threshold_notary;
 
 use aead::{aead_poly1305_data, chacha20_poly1305_encrypt, is_poly1305_r_bit_kept};
 use key_schedule::{application_traffic_secret, derive_record_key_and_nonce, traffic_key_and_iv};
@@ -68,12 +69,18 @@ pub use provenance::{
 };
 pub use json::{JsonKind, JsonPathSegment, JsonValue, extract_json_path};
 pub use key_schedule::{
-    ServerCertificateEvidence, ServerHandshakeOpening, Tls13Direction, Tls13KeyBinding, WireRecord,
-    open_server_handshake_flight,
+    ServerCertificateEvidence, ServerHandshakeOpening, ServerTrust, Tls13Direction, Tls13KeyBinding, WireRecord,
+    open_server_handshake_flight, verify_server_certificate,
 };
 pub use session::{
-    SESSION_ATTESTATION_DOMAIN, SessionAttestation, SessionPolicy, SessionResponseClaim, SessionResponseReceipt,
-    prove_session_response, verify_session_response,
+    SESSION_ATTESTATION_DOMAIN, SessionAttestation, SessionExchangeClaim, SessionHttpExchangeReceipt, SessionPolicy,
+    SessionRequestOpening, SessionResponseClaim, SessionResponseOpening, SessionResponseReceipt, ThresholdSessionPolicy,
+    prove_session_exchange, prove_session_response, verify_session_exchange, verify_session_response,
+};
+pub use threshold_notary::{
+    ExchangeWire, NotaryCommittee, NotaryObservation, NotarySignature, NotaryShare, Reconstruction, ShareRelease,
+    SessionExchangeTranscript, THRESHOLD_SESSION_DOMAIN, THRESHOLD_SHARE_DOMAIN, ThresholdNotary,
+    ThresholdSessionAttestation, deal_handshake_secret, reconstruct_handshake_secret, share_commitment,
 };
 
 /// Fixed-point 6-decimal USD price scale (`1_000_000 = $1.000000`) aligned with `dreggference` vaults.

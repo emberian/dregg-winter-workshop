@@ -38,9 +38,19 @@
 //! * JSON string contents may be hidden as string bytes; the verifier parses the document and
 //!   returns the value at a path ([`crate::json::extract_json_path`]).
 //!
-//! Limits. One record carries the whole response. The client holds the application keys, so a
-//! notary colluding with the client can attest a record the client made: the notary is trusted
-//! for what was on the wire. The request is not covered here.
+//! Limits of [`prove_session_response`]. One record carries the whole response. The client holds
+//! the application keys, so a notary colluding with the client can attest a record the client
+//! made: the notary is trusted for what was on the wire.
+//!
+//! The exchange. [`prove_session_exchange`] proves the request record and the response record of
+//! one HTTP/1.1 exchange, each under the key and nonce the same handshake secret derives for its
+//! direction and sequence number, bound to one transcript that `t` of a `(t, n)` committee signed
+//! ([`crate::threshold_notary`]). Under the deferred-decryption protocol there the client cannot
+//! hold the server's application key while the response is in flight, which removes the collusion
+//! above for any coalition of fewer than `t` members. The request is a strict `GET` or `POST` with
+//! `Host` equal to the attested server name and an exact `Content-Length`; its credential header
+//! values may be hidden as printable ASCII (no CR or LF can hide in them) and one body range may
+//! be shown. The response is read exactly as above, with the JSON path optional.
 
 use core::ops::Range;
 
@@ -49,13 +59,15 @@ use dsig_field::keccak::digest50_framed as digest50;
 use dsig_field::rng::XofRng;
 
 use crate::http::{
-    HttpResponseHead, REDACTED_VALUE_BYTE, check_http11_response_head, response_body_pieces, split_tls13_padding,
+    HttpRequestFraming, HttpResponseHead, REDACTED_VALUE_BYTE, check_http11_request_framing, check_http11_response_head,
+    redact_tls13_http_request, response_body_pieces, split_tls13_padding,
 };
 use crate::json::{JsonKind, JsonPathSegment, extract_json_path};
 use crate::key_schedule::{
     ServerCertificateEvidence, Tls13Direction, Tls13KeyBinding, WireRecord, open_server_handshake_flight,
 };
-use crate::provenance::{Digest50, proxy_key_hash, sni_is_canonical};
+use crate::provenance::{Digest50, check_body_opening, proxy_key_hash, request_commitment, request_reveals, sni_is_canonical};
+use crate::threshold_notary::{ExchangeWire, NotaryCommittee, SessionExchangeTranscript, ThresholdSessionAttestation};
 use crate::{
     BinZkProfile, RecordKeying, RecordKeyingStatement, SpineOptions, WordChaChaPolyReceipt, ZkTlsError,
     check_printable_ranges, prove_word_spine_with, tls13_record_aad, verify_word_spine_with,
@@ -258,15 +270,31 @@ pub struct SessionResponseClaim {
 struct TemplateReading {
     /// The public byte runs of the record.
     public: Vec<Range<usize>>,
-    claim: SessionResponseClaim,
+    head: HttpResponseHead,
+    /// The JSON value at the path, when a path is asked for.
+    value: Option<(Vec<u8>, JsonKind)>,
 }
 
+impl TemplateReading {
+    fn claim(self) -> Result<SessionResponseClaim, ZkTlsError> {
+        let Some((value, kind)) = self.value else {
+            return Err(ZkTlsError::InvalidStatement("the claim names no JSON path".into()));
+        };
+        Ok(SessionResponseClaim { value, kind, head: self.head })
+    }
+}
+
+/// Read a response template. Without a `path` the body is only checked for its framing, and no
+/// JSON string may be hidden: nothing would say where the strings are.
 fn read_template(
     template: &[u8],
     hidden_header_values: &[Range<usize>],
     hidden_json_strings: &[Range<usize>],
-    path: &[JsonPathSegment<'_>],
+    path: Option<&[JsonPathSegment<'_>]>,
 ) -> Result<TemplateReading, ZkTlsError> {
+    if path.is_none() && !hidden_json_strings.is_empty() {
+        return Err(ZkTlsError::InvalidStatement("hidden JSON strings need a JSON path to place them".into()));
+    }
     check_printable_ranges(hidden_header_values, template.len())?;
     check_printable_ranges(hidden_json_strings, template.len())?;
     let mut hidden = vec![false; template.len()];
@@ -292,7 +320,13 @@ fn read_template(
         body.extend_from_slice(&content[piece.clone()]);
         body_hidden.extend_from_slice(&content_hidden[piece]);
     }
-    let value = extract_json_path(&body, &body_hidden, path)?;
+    let value = match path {
+        Some(path) => {
+            let value = extract_json_path(&body, &body_hidden, path)?;
+            Some((body[value.span].to_vec(), value.kind))
+        }
+        None => None,
+    };
 
     let mut public = Vec::new();
     let mut at = 0;
@@ -303,10 +337,7 @@ fn read_template(
         }
         at += run;
     }
-    Ok(TemplateReading {
-        public,
-        claim: SessionResponseClaim { value: body[value.span].to_vec(), kind: value.kind, head },
-    })
+    Ok(TemplateReading { public, head, value })
 }
 
 /// The value ranges of every response header that may be hidden: all but `Content-Length`,
@@ -370,7 +401,7 @@ pub fn prove_session_response(
     for range in hidden_header_values.iter().chain(hidden_json_strings) {
         template[range.clone()].fill(REDACTED_VALUE_BYTE);
     }
-    let reading = read_template(&template, hidden_header_values, hidden_json_strings, path)?;
+    let reading = read_template(&template, hidden_header_values, hidden_json_strings, Some(path))?;
     let aad = tls13_record_aad(inner_plaintext.len())?;
     let transcript_digest = attestation.verify(&aad, ciphertext, tag)?;
     let reveals: Vec<(usize, &[u8])> = reading.public.iter().map(|r| (r.start, &inner_plaintext[r.clone()])).collect();
@@ -422,7 +453,8 @@ pub fn verify_session_response(
     if receipt.template.len() != ciphertext.len() {
         return Err(ZkTlsError::InvalidStatement("the template is not as long as the record".into()));
     }
-    let reading = read_template(&receipt.template, &receipt.hidden_header_values, &receipt.hidden_json_strings, path)?;
+    let reading =
+        read_template(&receipt.template, &receipt.hidden_header_values, &receipt.hidden_json_strings, Some(path))?;
     let reveals: Vec<(usize, &[u8])> = reading.public.iter().map(|r| (r.start, &receipt.template[r.clone()])).collect();
     let statement = receipt.attestation.statement_bytes(&transcript_digest);
     let options = SpineOptions {
@@ -441,7 +473,286 @@ pub fn verify_session_response(
         profile,
         &receipt.receipt,
     )?;
-    Ok(reading.claim)
+    reading.claim()
+}
+
+/// Which committee, server, request and records a relying party accepts an exchange from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThresholdSessionPolicy {
+    /// The pinned `(t, n)` committee; `t` of its members must have signed.
+    pub committee: NotaryCommittee,
+    /// The server name the certificate must have been verified for.
+    pub sni_hostname: Vec<u8>,
+    /// The attested timestamp must lie in `min_timestamp..=max_timestamp`.
+    pub min_timestamp: u64,
+    pub max_timestamp: u64,
+    /// [`request_commitment`] of the exact request method and target opened from the request
+    /// record, if pinned.
+    pub expected_request_commitment: Option<[u8; 32]>,
+    /// The exact client- and server-record sequence numbers, if pinned.
+    pub expected_request_seq: Option<u64>,
+    pub expected_response_seq: Option<u64>,
+}
+
+impl ThresholdSessionPolicy {
+    /// Check a transcript's claims. Its signatures are [`ThresholdSessionAttestation::verify`]'s.
+    pub fn admits(&self, transcript: &SessionExchangeTranscript) -> Result<(), ZkTlsError> {
+        if transcript.sni_hostname != self.sni_hostname {
+            return provenance("the transcript is for another server name");
+        }
+        if !(self.min_timestamp..=self.max_timestamp).contains(&transcript.timestamp_unix_s) {
+            return provenance("the attested timestamp is outside the freshness window");
+        }
+        if self.expected_request_seq.is_some_and(|seq| transcript.request_seq != seq)
+            || self.expected_response_seq.is_some_and(|seq| transcript.response_seq != seq)
+        {
+            return provenance("a record sequence number is not the pinned one");
+        }
+        Ok(())
+    }
+}
+
+/// The request record's opening: its inner plaintext, the header-value ranges to hide, and the
+/// body range (from the body's start) to show, if any.
+#[derive(Clone, Debug)]
+pub struct SessionRequestOpening<'a> {
+    pub inner_plaintext: &'a [u8],
+    /// Hidden header values, proved printable ASCII: an `Authorization` credential, say.
+    pub hidden_header_values: &'a [Range<usize>],
+    pub body_reveal: Option<Range<usize>>,
+}
+
+/// The response record's opening: its inner plaintext and the ranges to hide.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionResponseOpening<'a> {
+    pub inner_plaintext: &'a [u8],
+    /// Hidden header values, proved printable ASCII ([`hideable_response_header_values`]).
+    pub hidden_header_values: &'a [Range<usize>],
+    /// Hidden JSON string bytes, proved to be no control byte, `"` or `\`.
+    pub hidden_json_strings: &'a [Range<usize>],
+}
+
+/// Proofs that the request and response records a `(t, n)` quorum attested open, each under the
+/// key and nonce the session's key schedule fixes, to one strict HTTP/1.1 exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionHttpExchangeReceipt {
+    pub attestation: ThresholdSessionAttestation,
+    /// The request's header window, hidden bytes replaced by [`REDACTED_VALUE_BYTE`].
+    pub request_header_template: Vec<u8>,
+    pub request_hidden_values: Vec<Range<usize>>,
+    /// The shown body range: its offset from the body's start and its bytes.
+    pub request_body_reveal: Option<(usize, Vec<u8>)>,
+    /// The response's inner plaintext, hidden bytes replaced by [`REDACTED_VALUE_BYTE`].
+    pub response_template: Vec<u8>,
+    pub response_hidden_header_values: Vec<Range<usize>>,
+    pub response_hidden_json_strings: Vec<Range<usize>>,
+    pub request_receipt: WordChaChaPolyReceipt,
+    pub response_receipt: WordChaChaPolyReceipt,
+}
+
+/// What a verified [`SessionHttpExchangeReceipt`] establishes about the exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionExchangeClaim {
+    /// The request line, its exact `Content-Length` and its header window's length.
+    pub request: HttpRequestFraming,
+    pub request_body_reveal: Option<(usize, Vec<u8>)>,
+    pub response_head: HttpResponseHead,
+    /// The JSON value at the path, if one was asked for.
+    pub value: Option<(Vec<u8>, JsonKind)>,
+}
+
+const EXCHANGE_REQUEST_ROLE: u8 = 0;
+const EXCHANGE_RESPONSE_ROLE: u8 = 1;
+
+/// The provenance part of an exchange record proof's statement.
+fn exchange_statement(role: u8, transcript_digest: &Digest50) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 50);
+    out.push(role);
+    out.extend_from_slice(transcript_digest);
+    out
+}
+
+/// Prove an attested exchange. `handshake_secret` is the session's RFC 8446 handshake secret, the
+/// one hidden input of both proofs: under [`crate::threshold_notary`] the client reconstructs it
+/// from `t` released shares only after the quorum signed. `path`, if given, names the JSON value
+/// the verifier is shown, which must be public.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_session_exchange(
+    handshake_secret: &[u8; 32],
+    committee: &NotaryCommittee,
+    wire: &ExchangeWire,
+    attestation: &ThresholdSessionAttestation,
+    request: &SessionRequestOpening<'_>,
+    response: &SessionResponseOpening<'_>,
+    path: Option<&[JsonPathSegment<'_>]>,
+    profile: BinZkProfile,
+    rng: &mut XofRng,
+) -> Result<SessionHttpExchangeReceipt, ZkTlsError> {
+    let transcript_digest = attestation.verify(committee, wire)?;
+    let transcript = &attestation.transcript;
+    if request.inner_plaintext.len() != wire.request.ciphertext.len()
+        || response.inner_plaintext.len() != wire.response.ciphertext.len()
+    {
+        return Err(ZkTlsError::Witness("a plaintext is not as long as its record".into()));
+    }
+
+    let request_pt = request.inner_plaintext;
+    let (request_header_template, framing) =
+        redact_tls13_http_request(request_pt, request.hidden_header_values, &transcript.sni_hostname)?;
+    let request_body_reveal = match &request.body_reveal {
+        Some(range) => {
+            check_body_opening(range.start, range.len(), framing.content_length, "request")?;
+            let at = framing.body_offset + range.start;
+            Some((range.start, request_pt[at..at + range.len()].to_vec()))
+        }
+        None => None,
+    };
+    let opening = request_body_reveal
+        .as_ref()
+        .map(|(offset, bytes)| (framing.body_offset + offset, &request_pt[framing.body_offset + offset..][..bytes.len()]));
+    let reveals = request_reveals(&request_header_template, request.hidden_header_values, opening, request_pt.len());
+    let request_binding = transcript.binding(Tls13Direction::Client);
+    let statement = exchange_statement(EXCHANGE_REQUEST_ROLE, &transcript_digest);
+    let request_receipt = prove_word_spine_with(
+        RecordKeying::Tls13 { handshake_secret, binding: &request_binding },
+        &tls13_record_aad(request_pt.len())?,
+        &wire.request.ciphertext,
+        &wire.request.tag,
+        request_pt,
+        &SpineOptions {
+            reveals: &reveals,
+            printable: request.hidden_header_values,
+            json_hidden: &[],
+            provenance: Some(&statement),
+        },
+        profile,
+        rng,
+    )?;
+
+    let response_pt = response.inner_plaintext;
+    if response.hidden_header_values.iter().flat_map(|r| &response_pt[r.clone()]).any(|b| !(0x20..=0x7E).contains(b)) {
+        return Err(ZkTlsError::Witness("a hidden header value contains a non-printable byte".into()));
+    }
+    let mut response_template = response_pt.to_vec();
+    for range in response.hidden_header_values.iter().chain(response.hidden_json_strings) {
+        response_template[range.clone()].fill(REDACTED_VALUE_BYTE);
+    }
+    let reading = read_template(&response_template, response.hidden_header_values, response.hidden_json_strings, path)?;
+    let reveals: Vec<(usize, &[u8])> = reading.public.iter().map(|r| (r.start, &response_pt[r.clone()])).collect();
+    let response_binding = transcript.binding(Tls13Direction::Server);
+    let statement = exchange_statement(EXCHANGE_RESPONSE_ROLE, &transcript_digest);
+    let response_receipt = prove_word_spine_with(
+        RecordKeying::Tls13 { handshake_secret, binding: &response_binding },
+        &tls13_record_aad(response_pt.len())?,
+        &wire.response.ciphertext,
+        &wire.response.tag,
+        response_pt,
+        &SpineOptions {
+            reveals: &reveals,
+            printable: response.hidden_header_values,
+            json_hidden: response.hidden_json_strings,
+            provenance: Some(&statement),
+        },
+        profile,
+        rng,
+    )?;
+    Ok(SessionHttpExchangeReceipt {
+        attestation: attestation.clone(),
+        request_header_template,
+        request_hidden_values: request.hidden_header_values.to_vec(),
+        request_body_reveal,
+        response_template,
+        response_hidden_header_values: response.hidden_header_values.to_vec(),
+        response_hidden_json_strings: response.hidden_json_strings.to_vec(),
+        request_receipt,
+        response_receipt,
+    })
+}
+
+/// Verify a [`SessionHttpExchangeReceipt`] for the records of `wire`.
+///
+/// Checked, cheapest first: `t` distinct members of the pinned committee signed one transcript
+/// about exactly these two records, and `policy` admits its server name, time and sequence
+/// numbers; the request template is a strict `GET` or `POST` with `Host` equal to the server name,
+/// an exact `Content-Length` and hidden bytes only in credential header values, whose method and
+/// target match the pinned commitment; the response template reads as in
+/// [`verify_session_response`]; and both proofs, each binding the transcript, under the key and
+/// nonce the signed handshake fixes for its direction and sequence number.
+pub fn verify_session_exchange(
+    policy: &ThresholdSessionPolicy,
+    wire: &ExchangeWire,
+    path: Option<&[JsonPathSegment<'_>]>,
+    profile: BinZkProfile,
+    receipt: &SessionHttpExchangeReceipt,
+) -> Result<SessionExchangeClaim, ZkTlsError> {
+    let transcript_digest = receipt.attestation.verify(&policy.committee, wire)?;
+    let transcript = &receipt.attestation.transcript;
+    policy.admits(transcript)?;
+
+    let request_len = wire.request.ciphertext.len();
+    let framing = check_http11_request_framing(
+        &receipt.request_header_template,
+        &receipt.request_hidden_values,
+        request_len,
+        &transcript.sni_hostname,
+    )?;
+    if policy.expected_request_commitment.is_some_and(|pinned| request_commitment(&framing.method_and_target) != pinned) {
+        return provenance("the request's method and target are not the pinned ones");
+    }
+    if let Some((offset, bytes)) = &receipt.request_body_reveal {
+        check_body_opening(*offset, bytes.len(), framing.content_length, "request")?;
+    }
+    let opening = receipt.request_body_reveal.as_ref().map(|(offset, bytes)| (framing.body_offset + offset, bytes.as_slice()));
+    let reveals = request_reveals(&receipt.request_header_template, &receipt.request_hidden_values, opening, request_len);
+    verify_word_spine_with(
+        RecordKeyingStatement::Tls13 { binding: &transcript.binding(Tls13Direction::Client) },
+        &tls13_record_aad(request_len)?,
+        &wire.request.ciphertext,
+        &wire.request.tag,
+        request_len,
+        &SpineOptions {
+            reveals: &reveals,
+            printable: &receipt.request_hidden_values,
+            json_hidden: &[],
+            provenance: Some(&exchange_statement(EXCHANGE_REQUEST_ROLE, &transcript_digest)),
+        },
+        profile,
+        &receipt.request_receipt,
+    )?;
+
+    let response_len = wire.response.ciphertext.len();
+    if receipt.response_template.len() != response_len {
+        return Err(ZkTlsError::InvalidStatement("the response template is not as long as the record".into()));
+    }
+    let reading = read_template(
+        &receipt.response_template,
+        &receipt.response_hidden_header_values,
+        &receipt.response_hidden_json_strings,
+        path,
+    )?;
+    let reveals: Vec<(usize, &[u8])> =
+        reading.public.iter().map(|r| (r.start, &receipt.response_template[r.clone()])).collect();
+    verify_word_spine_with(
+        RecordKeyingStatement::Tls13 { binding: &transcript.binding(Tls13Direction::Server) },
+        &tls13_record_aad(response_len)?,
+        &wire.response.ciphertext,
+        &wire.response.tag,
+        response_len,
+        &SpineOptions {
+            reveals: &reveals,
+            printable: &receipt.response_hidden_header_values,
+            json_hidden: &receipt.response_hidden_json_strings,
+            provenance: Some(&exchange_statement(EXCHANGE_RESPONSE_ROLE, &transcript_digest)),
+        },
+        profile,
+        &receipt.response_receipt,
+    )?;
+    Ok(SessionExchangeClaim {
+        request: framing,
+        request_body_reveal: receipt.request_body_reveal.clone(),
+        response_head: reading.head,
+        value: reading.value,
+    })
 }
 
 #[cfg(test)]
@@ -716,5 +1027,186 @@ mod tests {
         // A header value named as a JSON string, and the reverse.
         assert!(try_hide(&[], &[find(&s.plaintext, COOKIE)]).is_err());
         assert!(try_hide(&[find(&s.plaintext, EMAIL)], &[]).is_err());
+    }
+
+    mod exchange {
+        use super::*;
+        use crate::key_schedule::application_traffic_secret;
+        use crate::threshold_notary::reconstruct_handshake_secret;
+        use crate::threshold_notary::tests::{Committee, Session as ExchangeSession, committee, seal};
+
+        const BEARER: &[u8] = b"Bearer sk_live_9c1d";
+        const POST_BODY: &[u8] = b"{\"mint\":\"SOL\",\"side\":\"bid\"}";
+
+        fn get_request() -> Vec<u8> {
+            format!(
+                "GET /v1/price HTTP/1.1\r\nHost: api.oracle.example\r\nAuthorization: {}\r\nContent-Length: 0\r\n\r\n",
+                String::from_utf8_lossy(BEARER)
+            )
+            .into_bytes()
+        }
+
+        fn post_request() -> Vec<u8> {
+            let mut r = format!(
+                "POST /v1/quote HTTP/1.1\r\nHost: api.oracle.example\r\nContent-Length: {}\r\n\r\n",
+                POST_BODY.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(POST_BODY);
+            r
+        }
+
+        fn policy(c: &Committee) -> ThresholdSessionPolicy {
+            ThresholdSessionPolicy {
+                committee: c.committee.clone(),
+                sni_hostname: SNI.to_vec(),
+                min_timestamp: NOW - 60,
+                max_timestamp: NOW + 60,
+                expected_request_commitment: Some(request_commitment(b"GET /v1/price")),
+                expected_request_seq: Some(0),
+                expected_response_seq: Some(0),
+            }
+        }
+
+        /// The deferred-release flow: `signers` attest the wire, release their shares, and the
+        /// client reconstructs the handshake secret it never held.
+        fn quorum_and_secret(c: &mut Committee, s: &ExchangeSession, signers: &[usize]) -> (ThresholdSessionAttestation, [u8; 32]) {
+            let attestation = c.attest(s, signers);
+            let releases: Vec<_> = signers.iter().map(|&i| c.release(i, &attestation).unwrap()).collect();
+            let reconstruction = reconstruct_handshake_secret(&c.committee, &attestation.transcript, &releases).unwrap();
+            (attestation, reconstruction.handshake_secret)
+        }
+
+        fn prove_get(
+            c: &Committee,
+            s: &ExchangeSession,
+            attestation: &ThresholdSessionAttestation,
+            handshake_secret: &[u8; 32],
+        ) -> Result<SessionHttpExchangeReceipt, ZkTlsError> {
+            let request_hidden = [find(&s.request_plaintext, BEARER)];
+            let response_headers = hideable_response_header_values(&s.response_plaintext).unwrap();
+            let response_strings = [find(&s.response_plaintext, EMAIL)];
+            prove_session_exchange(
+                handshake_secret,
+                &c.committee,
+                &s.wire,
+                attestation,
+                &SessionRequestOpening { inner_plaintext: &s.request_plaintext, hidden_header_values: &request_hidden, body_reveal: None },
+                &SessionResponseOpening {
+                    inner_plaintext: &s.response_plaintext,
+                    hidden_header_values: &response_headers,
+                    hidden_json_strings: &response_strings,
+                },
+                Some(&[Key(b"price_e6")][..]),
+                PROFILE,
+                &mut XofRng::from_seed([0x2E; 32]),
+            )
+        }
+
+        #[test]
+        fn a_threshold_notarized_get_exchange_verifies_under_one_handshake_secret() {
+            let s = ExchangeSession::new([0x42; 32], &get_request(), &response(false));
+            let mut c = committee(3, 5, &s.handshake_secret);
+            let (attestation, handshake_secret) = quorum_and_secret(&mut c, &s, &[0, 2, 3]);
+            let receipt = prove_get(&c, &s, &attestation, &handshake_secret).unwrap();
+            let policy = policy(&c);
+            let path: &[JsonPathSegment<'_>] = &[Key(b"price_e6")];
+            let claim = verify_session_exchange(&policy, &s.wire, Some(path), PROFILE, &receipt).unwrap();
+            assert_eq!(claim.request.method_and_target, b"GET /v1/price");
+            assert_eq!(claim.value, Some((b"187420000".to_vec(), JsonKind::Number)));
+            for secret in [BEARER, COOKIE, EMAIL] {
+                assert!(!receipt.request_header_template.windows(secret.len()).any(|w| w == secret));
+                assert!(!receipt.response_template.windows(secret.len()).any(|w| w == secret));
+            }
+
+            // Another pinned request, another sequence number, another server name.
+            let other_request = ThresholdSessionPolicy { expected_request_commitment: Some(request_commitment(b"GET /echo")), ..policy.clone() };
+            assert!(verify_session_exchange(&other_request, &s.wire, Some(path), PROFILE, &receipt).is_err());
+            let other_seq = ThresholdSessionPolicy { expected_response_seq: Some(1), ..policy.clone() };
+            assert!(verify_session_exchange(&other_seq, &s.wire, Some(path), PROFILE, &receipt).is_err());
+            let other_host = ThresholdSessionPolicy { sni_hostname: b"evil.oracle.example".to_vec(), ..policy.clone() };
+            assert!(verify_session_exchange(&other_host, &s.wire, Some(path), PROFILE, &receipt).is_err());
+            // Fewer than t signatures.
+            let mut short = receipt.clone();
+            short.attestation.signatures.pop();
+            assert!(verify_session_exchange(&policy, &s.wire, Some(path), PROFILE, &short).is_err());
+            // A tampered request or response record.
+            for flip in [0, 1] {
+                let mut wire = s.wire.clone();
+                let record = if flip == 0 { &mut wire.request } else { &mut wire.response };
+                record.ciphertext[7] ^= 1;
+                assert!(verify_session_exchange(&policy, &wire, Some(path), PROFILE, &receipt).is_err());
+            }
+            // The two proofs swapped: each is bound to its direction's key and its role.
+            let mut swapped = receipt.clone();
+            core::mem::swap(&mut swapped.request_receipt, &mut swapped.response_receipt);
+            assert!(verify_session_exchange(&policy, &s.wire, Some(path), PROFILE, &swapped).is_err());
+            // A request template that shows another target.
+            let mut retargeted = receipt.clone();
+            let at = find(&retargeted.request_header_template, b"/v1/price").start;
+            retargeted.request_header_template[at + 4] = b'x';
+            assert!(verify_session_exchange(&policy, &s.wire, Some(path), PROFILE, &retargeted).is_err());
+            // A response template showing another price.
+            let mut forged = receipt.clone();
+            let price = find(&forged.response_template, b"187420000");
+            forged.response_template[price.start] = b'9';
+            assert!(verify_session_exchange(&policy, &s.wire, Some(path), PROFILE, &forged).is_err());
+        }
+
+        #[test]
+        fn a_post_exchange_with_a_shown_body_and_no_json_path_verifies_for_one_of_one() {
+            let s = ExchangeSession::new([0x24; 32], &post_request(), &response(true));
+            let mut c = committee(1, 1, &s.handshake_secret);
+            let (attestation, handshake_secret) = quorum_and_secret(&mut c, &s, &[0]);
+            let receipt = prove_session_exchange(
+                &handshake_secret,
+                &c.committee,
+                &s.wire,
+                &attestation,
+                &SessionRequestOpening {
+                    inner_plaintext: &s.request_plaintext,
+                    hidden_header_values: &[],
+                    body_reveal: Some(0..POST_BODY.len()),
+                },
+                &SessionResponseOpening { inner_plaintext: &s.response_plaintext, hidden_header_values: &[], hidden_json_strings: &[] },
+                None,
+                PROFILE,
+                &mut XofRng::from_seed([0x2F; 32]),
+            )
+            .unwrap();
+            let policy = ThresholdSessionPolicy {
+                expected_request_commitment: Some(request_commitment(b"POST /v1/quote")),
+                ..policy(&c)
+            };
+            let claim = verify_session_exchange(&policy, &s.wire, None, PROFILE, &receipt).unwrap();
+            assert_eq!(claim.request_body_reveal, Some((0, POST_BODY.to_vec())));
+            assert_eq!(claim.value, None);
+            // Another body shown than the record carries.
+            let mut bent = receipt.clone();
+            bent.request_body_reveal.as_mut().unwrap().1[2] ^= 1;
+            assert!(verify_session_exchange(&policy, &s.wire, None, PROFILE, &bent).is_err());
+        }
+
+        /// Before release the client holds no server key: a response it seals under a key of its
+        /// own and has injected on the path is signed by the quorum as relayed, and then cannot be
+        /// proved, under the reconstructed secret or any other.
+        #[test]
+        fn a_client_forged_response_before_release_cannot_be_proved() {
+            let mut s = ExchangeSession::new([0x42; 32], &get_request(), &response(false));
+            let mut forged_plaintext = s.response_plaintext.clone();
+            let price = find(&forged_plaintext, b"187420000");
+            forged_plaintext[price.start] = b'9';
+            let client_guess = application_traffic_secret(&[0x43; 32], Tls13Direction::Server, &s.handshake_hash);
+            s.wire.response = seal(&client_guess, 0, &forged_plaintext);
+            s.response_plaintext = forged_plaintext;
+            let mut c = committee(2, 3, &s.handshake_secret);
+            let (attestation, handshake_secret) = quorum_and_secret(&mut c, &s, &[0, 1]);
+            // Under the session's secret the record does not open; the client's own secret does
+            // not derive the signed `SHTS`. Both fail at the witness, past every framing check.
+            for secret in [handshake_secret, [0x43; 32]] {
+                let err = prove_get(&c, &s, &attestation, &secret).unwrap_err();
+                assert!(matches!(err, ZkTlsError::Witness(_)), "{err:?}");
+            }
+        }
     }
 }
