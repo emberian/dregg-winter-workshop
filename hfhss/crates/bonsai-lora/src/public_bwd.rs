@@ -1316,29 +1316,20 @@ impl SprayedDropletTrainBackend {
 
         // Gauss-Jordan Cauchy inversion over F_prime
         let d = total_unknowns;
-        let mut aug = vec![vec![0u32; 2 * d]; d];
-        for i in 0..d {
-            for j in 0..d {
-                aug[i][j] = good_rows[i].0[j];
-            }
-            aug[i][d + i] = 1;
+        let mut mat = Vec::with_capacity(d * d);
+        for row in good_rows.iter().take(d) {
+            mat.extend_from_slice(&row.0[..d]);
         }
-        for col in 0..d {
-            let piv = (col..d).find(|&r| aug[r][col] != 0).ok_or("singular Cauchy matrix")?;
-            aug.swap(col, piv);
-            let inv_p = inv_p31(aug[col][col], prime);
-            for j in col..2 * d {
-                aug[col][j] = mul_p31(aug[col][j], inv_p, prime);
-            }
-            for r in 0..d {
-                if r != col && aug[r][col] != 0 {
-                    let f = aug[r][col];
-                    for j in col..2 * d {
-                        aug[r][j] = sub_p31(aug[r][j], mul_p31(f, aug[col][j], prime), prime);
-                    }
-                }
-            }
-        }
+        let inv = dsig_field::field::invert_square_matrix(
+            d,
+            &mut mat,
+            0u32,
+            1u32,
+            |x, y| mul_p31(x, y, prime),
+            |x, f, y| sub_p31(x, mul_p31(f, y, prime), prime),
+            |x| inv_p31(x, prime),
+        )
+        .ok_or("singular Cauchy matrix")?;
 
         let mut out = vec![0u32; b * n];
         for blk in 0..k_blocks {
@@ -1346,7 +1337,7 @@ impl SprayedDropletTrainBackend {
             for idx in 0..rb * n {
                 let mut acc = 0u128;
                 for i in 0..d {
-                    acc = acc.wrapping_add((aug[blk][d + i] as u128).wrapping_mul(good_rows[i].1[idx] as u128));
+                    acc = acc.wrapping_add((inv[blk * d + i] as u128).wrapping_mul(good_rows[i].1[idx] as u128));
                 }
                 out[base + idx] = fold_p31_u128(acc, prime);
             }

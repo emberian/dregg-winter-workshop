@@ -1,5 +1,6 @@
-//! `Keccak-p[1600, n_r]`, the Keccak-256 hash (24 rounds, Ethereum padding `0x01`) and
-//! RFC 9861 TurboSHAKE256 (the last 12 rounds, capacity 512 bits, rate 136 bytes).
+//! `Keccak-p[1600, n_r]`, legacy Keccak-256 (24 rounds, `0x01` pad), FIPS 202 `SHA3-256` /
+//! `SHA3-512` / `SHAKE128` / `SHAKE256` (24 rounds), RFC 9861 `TurboSHAKE128` / `TurboSHAKE256`
+//! (last 12 rounds), and canonical 50-byte (`Digest`) framed hashing and word conversions.
 //!
 //! The commitment digest is TurboSHAKE256 truncated to [`DIGEST_BYTES`] = 50 bytes (400 bits):
 //! two children are 100 bytes, under the 136-byte rate, so an internal Merkle node costs one
@@ -9,12 +10,17 @@ pub mod bitsliced;
 pub mod pow;
 pub mod simd;
 
+use core::cmp::Ordering;
+
 use crate::ext5::Ext5;
 use crate::fp::{Fp, P};
 
 pub use simd::{
     KeccakBackend, hash_nodes32_batch, hash_nodes_batch, hash_salted_nodes_batch, keccak_p12_batch,
+    keccak_p12_x4_portable, keccak_p12_x4_transposed,
 };
+#[cfg(target_arch = "x86_64")]
+pub use simd::keccak_p12_x4_avx2_transposed;
 
 /// Lanes of the state, `A[x + 5y]`.
 pub type State = [u64; 25];
@@ -173,11 +179,85 @@ pub fn keccak_f(a: &mut State) {
     keccak_p(a, 24);
 }
 
-/// Rate of Keccak-256 and TurboSHAKE256, in bytes.
+/// Rate of Keccak-256, SHA3-256, SHAKE256, and TurboSHAKE256, in bytes.
 pub const RATE: usize = 136;
 
-/// Rate of TurboSHAKE128, in bytes (`1600 - 256 = 1344` bits).
+/// Rate of SHAKE128 and TurboSHAKE128, in bytes (`1600 - 256 = 1344` bits).
 pub const RATE_128: usize = 168;
+
+/// Rate of SHA3-512, in bytes (`1600 - 1024 = 576` bits).
+pub const RATE_SHA3_512: usize = 72;
+
+#[inline(always)]
+fn xor_state_byte(state: &mut State, i: usize, b: u8) {
+    state[i / 8] ^= (b as u64) << (8 * (i % 8));
+}
+
+#[inline]
+fn absorb_bytes<const RATE_BYTES: usize>(
+    state: &mut State,
+    pos: &mut usize,
+    mut data: &[u8],
+    mut permute: impl FnMut(&mut State),
+) {
+    while !data.is_empty() {
+        if *pos == 0 && data.len() >= RATE_BYTES {
+            for (lane, chunk) in state[..RATE_BYTES / 8].iter_mut().zip(data[..RATE_BYTES].chunks_exact(8)) {
+                *lane ^= u64::from_le_bytes(chunk.try_into().unwrap());
+            }
+            permute(state);
+            data = &data[RATE_BYTES..];
+            continue;
+        }
+        let take = (RATE_BYTES - *pos).min(data.len());
+        let mut k = 0;
+        while k < take {
+            let at = *pos + k;
+            if (at & 7) == 0 && take - k >= 8 {
+                state[at / 8] ^= u64::from_le_bytes(data[k..k + 8].try_into().unwrap());
+                k += 8;
+            } else {
+                xor_state_byte(state, at, data[k]);
+                k += 1;
+            }
+        }
+        *pos += take;
+        data = &data[take..];
+        if *pos == RATE_BYTES {
+            permute(state);
+            *pos = 0;
+        }
+    }
+}
+
+#[inline]
+fn squeeze_bytes<const RATE_BYTES: usize>(
+    state: &mut State,
+    pos: &mut usize,
+    mut out: &mut [u8],
+    mut permute: impl FnMut(&mut State),
+) {
+    while !out.is_empty() {
+        if *pos == RATE_BYTES {
+            permute(state);
+            *pos = 0;
+        }
+        let take = (RATE_BYTES - *pos).min(out.len());
+        let mut k = 0;
+        while k < take {
+            let at = *pos + k;
+            if (at & 7) == 0 && take - k >= 8 {
+                out[k..k + 8].copy_from_slice(&state[at / 8].to_le_bytes());
+                k += 8;
+            } else {
+                out[k] = (state[at / 8] >> (8 * (at % 8))) as u8;
+                k += 1;
+            }
+        }
+        *pos += take;
+        out = &mut out[take..];
+    }
+}
 
 /// A byte-oriented sponge over `Keccak-p[1600, rounds]` with rate [`RATE`].
 #[derive(Clone)]
@@ -193,48 +273,17 @@ impl Sponge {
     }
 
     #[inline(always)]
-    fn xor_byte(&mut self, i: usize, b: u8) {
-        self.state[i / 8] ^= (b as u64) << (8 * (i % 8));
-    }
-
-    #[inline(always)]
-    fn permute(&mut self) {
-        if self.rounds == 12 {
-            keccak_p12(&mut self.state);
+    fn permute_state(state: &mut State, rounds: usize) {
+        if rounds == 12 {
+            keccak_p12(state);
         } else {
-            keccak_p(&mut self.state, self.rounds);
+            keccak_p(state, rounds);
         }
     }
 
-    pub fn absorb(&mut self, mut data: &[u8]) -> &mut Self {
-        while !data.is_empty() {
-            if self.pos == 0 && data.len() >= RATE {
-                for (lane, chunk) in self.state.iter_mut().zip(data[..RATE].chunks_exact(8)) {
-                    *lane ^= u64::from_le_bytes(chunk.try_into().unwrap());
-                }
-                self.permute();
-                data = &data[RATE..];
-                continue;
-            }
-            let take = (RATE - self.pos).min(data.len());
-            let mut k = 0;
-            while k < take {
-                let at = self.pos + k;
-                if (at & 7) == 0 && take - k >= 8 {
-                    self.state[at / 8] ^= u64::from_le_bytes(data[k..k + 8].try_into().unwrap());
-                    k += 8;
-                } else {
-                    self.xor_byte(at, data[k]);
-                    k += 1;
-                }
-            }
-            self.pos += take;
-            data = &data[take..];
-            if self.pos == RATE {
-                self.permute();
-                self.pos = 0;
-            }
-        }
+    pub fn absorb(&mut self, data: &[u8]) -> &mut Self {
+        let rounds = self.rounds;
+        absorb_bytes::<RATE>(&mut self.state, &mut self.pos, data, |s| Self::permute_state(s, rounds));
         self
     }
 
@@ -252,8 +301,8 @@ impl Sponge {
     /// for [`keccak_p12_batch`].
     #[inline]
     pub fn into_padded_state(mut self, domain: u8) -> State {
-        self.xor_byte(self.pos, domain);
-        self.xor_byte(RATE - 1, 0x80);
+        xor_state_byte(&mut self.state, self.pos, domain);
+        xor_state_byte(&mut self.state, RATE - 1, 0x80);
         self.state
     }
 
@@ -266,20 +315,12 @@ impl Sponge {
     /// Pad with `domain` (`0x01` for Keccak, the TurboSHAKE domain byte otherwise) and the final
     /// `0x80`, permute, and squeeze `out.len()` bytes.
     pub fn finalize_into(mut self, domain: u8, out: &mut [u8]) {
-        self.xor_byte(self.pos, domain);
-        self.xor_byte(RATE - 1, 0x80);
-        self.permute();
-        let mut written = 0;
-        while written < out.len() {
-            let take = RATE.min(out.len() - written);
-            for k in 0..take {
-                out[written + k] = (self.state[k / 8] >> (8 * (k % 8))) as u8;
-            }
-            written += take;
-            if written < out.len() {
-                self.permute();
-            }
-        }
+        let rounds = self.rounds;
+        xor_state_byte(&mut self.state, self.pos, domain);
+        xor_state_byte(&mut self.state, RATE - 1, 0x80);
+        Self::permute_state(&mut self.state, rounds);
+        self.pos = 0;
+        squeeze_bytes::<RATE>(&mut self.state, &mut self.pos, out, |s| Self::permute_state(s, rounds));
     }
 }
 
@@ -318,38 +359,19 @@ impl TurboShake256 {
 
     #[inline]
     fn finalize_state(&mut self) {
-        self.sponge.xor_byte(self.sponge.pos, self.domain);
-        self.sponge.xor_byte(RATE - 1, 0x80);
+        xor_state_byte(&mut self.sponge.state, self.sponge.pos, self.domain);
+        xor_state_byte(&mut self.sponge.state, RATE - 1, 0x80);
         keccak_p12(&mut self.sponge.state);
         self.sponge.pos = 0;
         self.squeezing = true;
     }
 
     #[inline]
-    pub fn squeeze(&mut self, mut out: &mut [u8]) {
+    pub fn squeeze(&mut self, out: &mut [u8]) {
         if !self.squeezing {
             self.finalize_state();
         }
-        while !out.is_empty() {
-            if self.sponge.pos == RATE {
-                keccak_p12(&mut self.sponge.state);
-                self.sponge.pos = 0;
-            }
-            let take = (RATE - self.sponge.pos).min(out.len());
-            let mut k = 0;
-            while k < take {
-                let at = self.sponge.pos + k;
-                if (at & 7) == 0 && take - k >= 8 {
-                    out[k..k + 8].copy_from_slice(&self.sponge.state[at / 8].to_le_bytes());
-                    k += 8;
-                } else {
-                    out[k] = (self.sponge.state[at / 8] >> (8 * (at % 8))) as u8;
-                    k += 1;
-                }
-            }
-            self.sponge.pos += take;
-            out = &mut out[take..];
-        }
+        squeeze_bytes::<RATE>(&mut self.sponge.state, &mut self.sponge.pos, out, keccak_p12);
     }
 
     #[inline]
@@ -526,42 +548,220 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     Keccak256::new().update(data).finalize()
 }
 
+/// Zero-allocator `#![no_std]` Keccak sponge parameterized by byte rate `RATE` (`168` for
+/// SHAKE128 / TurboSHAKE128, `136` for SHAKE256 / SHA3-256, `72` for SHA3-512), supporting
+/// custom permutation hooks (such as witness-logging in `dsig-realcrypto`) and volatile state
+/// zeroization on drop.
+#[derive(Clone)]
+pub struct Fips202Sponge<const RATE_BYTES: usize> {
+    state: State,
+    pos: usize,
+    squeezing: bool,
+}
+
+impl<const RATE_BYTES: usize> Drop for Fips202Sponge<RATE_BYTES> {
+    fn drop(&mut self) {
+        self.zeroize_state();
+    }
+}
+
+impl<const RATE_BYTES: usize> Default for Fips202Sponge<RATE_BYTES> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const RATE_BYTES: usize> Fips202Sponge<RATE_BYTES> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { state: [0; 25], pos: 0, squeezing: false }
+    }
+
+    #[inline]
+    fn zeroize_state(&mut self) {
+        for lane in &mut self.state {
+            // SAFETY: `lane` is a valid, aligned, exclusively borrowed `&mut u64`.
+            unsafe { core::ptr::write_volatile(lane, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Zeroize the internal state and rewind the sponge for reuse.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.zeroize_state();
+        self.pos = 0;
+        self.squeezing = false;
+    }
+
+    /// Absorb `data` using a custom permutation function (e.g. `keccak_f`, `keccak_p12`, or a
+    /// witness-logging wrapper around `keccak_f`).
+    pub fn absorb_with(&mut self, data: &[u8], permute: impl FnMut(&mut State)) -> &mut Self {
+        debug_assert!(!self.squeezing);
+        absorb_bytes::<RATE_BYTES>(&mut self.state, &mut self.pos, data, permute);
+        self
+    }
+
+    /// Absorb `data` using 24-round `Keccak-f[1600]`.
+    #[inline]
+    pub fn absorb(&mut self, data: &[u8]) -> &mut Self {
+        self.absorb_with(data, keccak_f)
+    }
+
+    /// Pad with `domain` (on the first squeeze call) and squeeze into `out` using `permute`.
+    pub fn squeeze_with(&mut self, domain: u8, out: &mut [u8], mut permute: impl FnMut(&mut State)) {
+        if !self.squeezing {
+            xor_state_byte(&mut self.state, self.pos, domain);
+            xor_state_byte(&mut self.state, RATE_BYTES - 1, 0x80);
+            permute(&mut self.state);
+            self.pos = 0;
+            self.squeezing = true;
+        }
+        squeeze_bytes::<RATE_BYTES>(&mut self.state, &mut self.pos, out, permute);
+    }
+
+    /// Pad with `domain` (on the first squeeze call) and squeeze into `out` using `Keccak-f[1600]`.
+    #[inline]
+    pub fn squeeze(&mut self, domain: u8, out: &mut [u8]) {
+        self.squeeze_with(domain, out, keccak_f);
+    }
+
+    /// Finalize into `out` and consume (zeroizing the sponge state on drop).
+    #[inline]
+    pub fn finalize_into(mut self, domain: u8, out: &mut [u8]) {
+        self.squeeze(domain, out);
+    }
+}
+
+/// Streaming zero-allocator FIPS 202 `SHAKE128` (`Keccak-f[1600]`, rate 168, domain `0x1F`).
+#[derive(Clone, Default)]
+pub struct Shake128(Fips202Sponge<RATE_128>);
+
+impl Shake128 {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(Fips202Sponge::new())
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) -> &mut Self {
+        self.0.absorb(data);
+        self
+    }
+
+    #[inline]
+    pub fn squeeze(&mut self, out: &mut [u8]) {
+        self.0.squeeze(0x1F, out);
+    }
+
+    #[inline]
+    pub fn finalize_into(mut self, out: &mut [u8]) {
+        self.squeeze(out);
+    }
+}
+
+/// Streaming zero-allocator FIPS 202 `SHAKE256` (`Keccak-f[1600]`, rate 136, domain `0x1F`).
+#[derive(Clone, Default)]
+pub struct Shake256(Fips202Sponge<RATE>);
+
+impl Shake256 {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(Fips202Sponge::new())
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) -> &mut Self {
+        self.0.absorb(data);
+        self
+    }
+
+    #[inline]
+    pub fn squeeze(&mut self, out: &mut [u8]) {
+        self.0.squeeze(0x1F, out);
+    }
+
+    #[inline]
+    pub fn finalize_into(mut self, out: &mut [u8]) {
+        self.squeeze(out);
+    }
+
+    /// Finalize in place into `out` and reset/zeroize the sponge without allocating a second state.
+    #[inline]
+    pub fn finalize_reset_into(&mut self, out: &mut [u8]) {
+        self.squeeze(out);
+        self.0.reset();
+    }
+}
+
+/// One-shot FIPS 202 `SHAKE128(data)`, filling `out`.
+#[inline]
+pub fn shake128(data: &[u8], out: &mut [u8]) {
+    let mut s = Shake128::new();
+    s.update(data);
+    s.finalize_into(out);
+}
+
+/// One-shot FIPS 202 `SHAKE256(data)`, filling `out`.
+#[inline]
+pub fn shake256(data: &[u8], out: &mut [u8]) {
+    let mut s = Shake256::new();
+    s.update(data);
+    s.finalize_into(out);
+}
+
+/// One-shot FIPS 202 `SHAKE256(parts[0] || parts[1] || ...)`, filling `out`.
+#[inline]
+pub fn shake256_parts(parts: &[&[u8]], out: &mut [u8]) {
+    let mut s = Shake256::new();
+    for p in parts {
+        s.update(p);
+    }
+    s.finalize_into(out);
+}
+
+/// One-shot FIPS 202 `SHA3-256(parts[0] || parts[1] || ...)` (`Keccak-f[1600]`, rate 136, pad `0x06`).
+#[inline]
+pub fn sha3_256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut s = Fips202Sponge::<RATE>::new();
+    for p in parts {
+        s.absorb(p);
+    }
+    let mut out = [0u8; 32];
+    s.finalize_into(0x06, &mut out);
+    out
+}
+
+/// One-shot FIPS 202 `SHA3-256(data)`.
+#[inline]
+pub fn sha3_256(data: &[u8]) -> [u8; 32] {
+    sha3_256_parts(&[data])
+}
+
+/// One-shot FIPS 202 `SHA3-512(parts[0] || parts[1] || ...)` (`Keccak-f[1600]`, rate 72, pad `0x06`).
+#[inline]
+pub fn sha3_512_parts(parts: &[&[u8]]) -> [u8; 64] {
+    let mut s = Fips202Sponge::<RATE_SHA3_512>::new();
+    for p in parts {
+        s.absorb(p);
+    }
+    let mut out = [0u8; 64];
+    s.finalize_into(0x06, &mut out);
+    out
+}
+
+/// One-shot FIPS 202 `SHA3-512(data)`.
+#[inline]
+pub fn sha3_512(data: &[u8]) -> [u8; 64] {
+    sha3_512_parts(&[data])
+}
+
 /// `TurboSHAKE128(data, domain, out.len())` (RFC 9861, rate 168), `domain` in `0x01..=0x7F`.
 pub fn turboshake128(data: &[u8], domain: u8, out: &mut [u8]) {
     debug_assert!((0x01..=0x7F).contains(&domain));
-    let mut state = [0u64; 25];
-    let mut off = 0usize;
-    while off + RATE_128 <= data.len() {
-        for (lane, chunk) in state[..RATE_128 / 8].iter_mut().zip(data[off..off + RATE_128].chunks_exact(8)) {
-            *lane ^= u64::from_le_bytes(chunk.try_into().unwrap());
-        }
-        keccak_p12(&mut state);
-        off += RATE_128;
-    }
-    let rem = &data[off..];
-    let mut k = 0;
-    while k + 8 <= rem.len() {
-        state[k / 8] ^= u64::from_le_bytes(rem[k..k + 8].try_into().unwrap());
-        k += 8;
-    }
-    while k < rem.len() {
-        state[k / 8] ^= (rem[k] as u64) << (8 * (k % 8));
-        k += 1;
-    }
-    state[rem.len() / 8] ^= (domain as u64) << (8 * (rem.len() % 8));
-    state[(RATE_128 - 1) / 8] ^= 0x80u64 << (8 * ((RATE_128 - 1) % 8));
-    keccak_p12(&mut state);
-    let mut written = 0usize;
-    while written < out.len() {
-        let take = RATE_128.min(out.len() - written);
-        for i in 0..take {
-            out[written + i] = (state[i / 8] >> (8 * (i % 8))) as u8;
-        }
-        written += take;
-        if written < out.len() {
-            keccak_p12(&mut state);
-        }
-    }
+    let mut s = Fips202Sponge::<RATE_128>::new();
+    s.absorb_with(data, keccak_p12);
+    s.squeeze_with(domain, out, keccak_p12);
 }
 
 /// `TurboSHAKE256(data, domain, out.len())` (RFC 9861, rate 136), `domain` in `0x01..=0x7F`.
@@ -570,6 +770,75 @@ pub fn turboshake256(data: &[u8], domain: u8, out: &mut [u8]) {
     let mut s = Sponge::new(12);
     s.absorb(data);
     s.finalize_into(domain, out);
+}
+
+/// Length-framed 50-byte `TurboSHAKE256` digest over a domain `label` and `parts`:
+/// `TurboSHAKE256(len_le64(label) || label || (len_le64(p) || p)*, domain, 50)`.
+///
+/// Streams directly into a zero-allocator [`Sponge`] (no heap allocation).
+#[inline]
+pub fn digest50_framed_with_domain(domain: u8, label: &[u8], parts: &[&[u8]]) -> Digest {
+    debug_assert!((0x01..=0x7F).contains(&domain));
+    let mut s = Sponge::new(12);
+    s.absorb_u64(label.len() as u64);
+    s.absorb(label);
+    for p in parts {
+        s.absorb_u64(p.len() as u64);
+        s.absorb(p);
+    }
+    let mut out = [0u8; DIGEST_BYTES];
+    s.finalize_into(domain, &mut out);
+    out
+}
+
+/// Canonical length-framed 50-byte `TurboSHAKE256` digest under domain byte `0x1F`
+/// ([`DOMAIN_IDEAL_ORACLE`]):
+/// `TurboSHAKE256(len_le64(label) || label || (len_le64(p) || p)*, 0x1F, 50)`.
+#[inline]
+pub fn digest50_framed(label: &[u8], parts: &[&[u8]]) -> Digest {
+    digest50_framed_with_domain(DOMAIN_IDEAL_ORACLE, label, parts)
+}
+
+/// Unpack a 400-bit [`Digest`] into 7 little-endian `u64` words (upper 48 bits of word 6 are 0).
+#[inline]
+pub fn digest50_to_words(digest: &Digest) -> [u64; 7] {
+    let mut w = [0u64; 7];
+    for (k, slot) in w.iter_mut().take(6).enumerate() {
+        *slot = u64::from_le_bytes(digest[8 * k..8 * k + 8].try_into().unwrap());
+    }
+    w[6] = u16::from_le_bytes([digest[48], digest[49]]) as u64;
+    w
+}
+
+/// Pack 7 little-endian `u64` words (taking the low 16 bits of word 6) into a 400-bit [`Digest`].
+#[inline]
+pub fn words_to_digest50(words: &[u64; 7]) -> Digest {
+    let mut out = [0u8; DIGEST_BYTES];
+    for j in 0..6 {
+        out[8 * j..8 * j + 8].copy_from_slice(&words[j].to_le_bytes());
+    }
+    out[48..50].copy_from_slice(&(words[6] as u16).to_le_bytes());
+    out
+}
+
+/// Compare two 400-bit [`Digest`]s as unsigned little-endian integers.
+#[inline]
+pub fn cmp_digest50(a: &Digest, b: &Digest) -> Ordering {
+    for i in (0..DIGEST_BYTES).rev() {
+        match a[i].cmp(&b[i]) {
+            Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    Ordering::Equal
+}
+
+/// Embed a `u64` into the low 8 little-endian bytes of a 50-byte [`Digest`].
+#[inline]
+pub fn digest50_from_u64(v: u64) -> Digest {
+    let mut out = [0u8; DIGEST_BYTES];
+    out[..8].copy_from_slice(&v.to_le_bytes());
+    out
 }
 
 /// Permutations a padded absorb of `len` bytes costs (rate 136, at least one padding byte).
@@ -783,5 +1052,75 @@ mod tests {
         let mut expect = [0u8; 50];
         turboshake256(&cat, DOMAIN_NODE, &mut expect);
         assert_eq!(hash_node(&l, &r), expect);
+    }
+
+    #[test]
+    fn fips202_sha3_and_shake_known_answers() {
+        assert_eq!(
+            sha3_256(b"").to_vec(),
+            hex("a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")
+        );
+        assert_eq!(
+            sha3_256(b"abc").to_vec(),
+            hex("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
+        );
+        assert_eq!(
+            sha3_512(b"").to_vec(),
+            hex("a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26")
+        );
+        assert_eq!(
+            sha3_512(b"abc").to_vec(),
+            hex("b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0")
+        );
+        let mut o = [0u8; 32];
+        shake128(b"", &mut o);
+        assert_eq!(o.to_vec(), hex("7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26"));
+        shake256(b"", &mut o);
+        assert_eq!(o.to_vec(), hex("46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"));
+
+        let input: Vec<u8> = (0..512).map(|i| i as u8).collect();
+        let mut o400 = [0u8; 400];
+        shake128(&input, &mut o400);
+        assert_eq!(
+            o400[368..].to_vec(),
+            hex("82cf694b47aa92dba1d24cde24937bad87de4eb7d263145c18d0ce38f2a0212e")
+        );
+        shake256(&input, &mut o400);
+        assert_eq!(
+            o400[368..].to_vec(),
+            hex("7c2c81aeb75ef26dbceca2e57798cb51e083e7e83b2fd42354031cbfb4f49bfc")
+        );
+        // Exact rate-boundary and multi-chunk streaming parity.
+        let mut s = Shake256::new();
+        for c in input.chunks(29) {
+            s.update(c);
+        }
+        let mut streamed = [0u8; 400];
+        for c in streamed.chunks_mut(31) {
+            s.squeeze(c);
+        }
+        assert_eq!(streamed, o400);
+        // SHA3-512 multi-block parts parity across 72-byte rate boundaries.
+        assert_eq!(sha3_512(&input), sha3_512_parts(&[&input[..71], &input[71..144], &input[144..]]));
+    }
+
+    #[test]
+    fn digest50_framed_and_word_helpers_parity() {
+        let label = b"bushel.test.framed";
+        let parts: &[&[u8]] = &[b"alpha", &ptn(200), b""];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(label.len() as u64).to_le_bytes());
+        buf.extend_from_slice(label);
+        for p in parts {
+            buf.extend_from_slice(&(p.len() as u64).to_le_bytes());
+            buf.extend_from_slice(p);
+        }
+        let mut expect = [0u8; DIGEST_BYTES];
+        turboshake256(&buf, DOMAIN_IDEAL_ORACLE, &mut expect);
+        let got = digest50_framed(label, parts);
+        assert_eq!(got, expect);
+        assert_eq!(words_to_digest50(&digest50_to_words(&got)), got);
+        assert_eq!(cmp_digest50(&digest50_from_u64(7), &digest50_from_u64(9)), Ordering::Less);
+        assert_eq!(cmp_digest50(&digest50_from_u64(9), &digest50_from_u64(9)), Ordering::Equal);
     }
 }

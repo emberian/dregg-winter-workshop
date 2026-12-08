@@ -93,28 +93,10 @@ impl StepStmt {
 }
 
 /// Pack a 50-byte digest into 7 little-endian `u64` words (word `6` uses only its low 16 bits).
-#[inline]
-pub fn digest_to_words(d: &Digest) -> [u64; 7] {
-    let mut w = [0u64; 7];
-    for i in 0..6 {
-        w[i] = u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap());
-    }
-    w[6] = u16::from_le_bytes([d[48], d[49]]) as u64;
-    w
-}
+pub use dsig_field::keccak::digest50_to_words as digest_to_words;
 
 /// Unpack 7 little-endian `u64` words into a 50-byte digest.
-#[inline]
-pub fn words_to_digest(w: &[u64; 7]) -> Digest {
-    let mut d = [0u8; 50];
-    for i in 0..6 {
-        d[8 * i..8 * i + 8].copy_from_slice(&w[i].to_le_bytes());
-    }
-    let tail = (w[6] as u16).to_le_bytes();
-    d[48] = tail[0];
-    d[49] = tail[1];
-    d
-}
+pub use dsig_field::keccak::words_to_digest50 as words_to_digest;
 
 /// Pack a 32-byte state into 4 little-endian `u64` words.
 #[inline]

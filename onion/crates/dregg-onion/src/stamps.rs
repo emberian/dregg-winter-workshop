@@ -39,7 +39,7 @@ use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
 use dsig_binfield::BinZkProfile;
-use dsig_field::keccak::{DIGEST_BYTES, turboshake256};
+use dsig_field::keccak::{DIGEST_BYTES, turboshake256, words_to_digest50 as pub_words_to_digest50};
 use dsig_field::rng::XofRng;
 use dsig_slab::blinded_port::{digest50_pub_words, turboshake12_commit_trace};
 use dsig_slab::slab_circuit::{
@@ -238,16 +238,6 @@ fn relay_tier_word(relay_id: u32, tier: u8) -> u64 {
 #[inline]
 fn secret_words(secret: &[u8; 32]) -> [u64; 4] {
     core::array::from_fn(|j| u64::from_le_bytes(secret[8 * j..8 * j + 8].try_into().unwrap()))
-}
-
-#[inline]
-fn pub_words_to_digest50(w: &StampDigestWords) -> [u8; DIGEST50_BYTES] {
-    let mut out = [0u8; DIGEST50_BYTES];
-    for j in 0..6 {
-        out[8 * j..8 * j + 8].copy_from_slice(&w[j].to_le_bytes());
-    }
-    out[48..50].copy_from_slice(&(w[6] as u16).to_le_bytes());
-    out
 }
 
 fn tagged_preimage(tag: &[u8], words: &[u64]) -> Vec<u8> {

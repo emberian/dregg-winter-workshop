@@ -2,8 +2,7 @@
 //! Pure-Rust, constant-time, `#![forbid(unsafe_code)]` FIPS 203 ML-KEM-768
 //! with canonical residues throughout the NTT and automatic secret zeroization.
 
-use sha3::digest::{Digest, ExtendableOutput, Update, XofReader};
-use sha3::{Sha3_256, Sha3_512, Shake128, Shake256};
+use dsig_field::keccak::{sha3_256, sha3_512_parts, shake256_parts, Shake128, Shake256};
 use subtle::{ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroize;
 
@@ -164,16 +163,15 @@ fn accumulate(out: &mut Poly, a: &Poly, b: &Poly) {
 }
 
 fn sample_matrix(rho: &[u8], row: usize, col: usize) -> Poly {
-    let mut xof = Shake128::default();
+    let mut xof = Shake128::new();
     xof.update(rho);
     xof.update(&[col as u8, row as u8]);
-    let mut reader = xof.finalize_xof();
 
     let mut out = Poly::zero();
     let mut pos = 0usize;
     while pos < 256 {
         let mut triple = [0u8; 3];
-        XofReader::read(&mut reader, &mut triple);
+        xof.squeeze(&mut triple);
         let a = triple[0] as u16;
         let b = triple[1] as u16;
         let c = triple[2] as u16;
@@ -192,11 +190,11 @@ fn sample_matrix(rho: &[u8], row: usize, col: usize) -> Poly {
 }
 
 fn sample_cbd2(seed: &[u8], nonce: u8) -> Poly {
-    let mut xof = Shake256::default();
+    let mut xof = Shake256::new();
     xof.update(seed);
     xof.update(&[nonce]);
     let mut bytes = [0u8; 128];
-    XofReader::read(&mut xof.finalize_xof(), &mut bytes);
+    xof.finalize_into(&mut bytes);
 
     let mut out = Poly::zero();
     let mut i = 0usize;
@@ -246,39 +244,6 @@ fn unpack<const D: usize>(input: &[u8], decode: fn(u16) -> u16) -> Poly {
         out.0[i] = decode(x);
         i += 1;
     }
-    out
-}
-
-#[inline]
-fn sha3_256(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha3_256::new();
-    Digest::update(&mut h, data);
-    let out = h.finalize();
-    let mut res = [0u8; 32];
-    res.copy_from_slice(&out);
-    res
-}
-
-#[inline]
-fn sha3_512_parts(parts: &[&[u8]]) -> [u8; 64] {
-    let mut h = Sha3_512::new();
-    for p in parts {
-        Digest::update(&mut h, p);
-    }
-    let out = h.finalize();
-    let mut res = [0u8; 64];
-    res.copy_from_slice(&out);
-    res
-}
-
-#[inline]
-fn shake256_32_parts(parts: &[&[u8]]) -> [u8; 32] {
-    let mut xof = Shake256::default();
-    for p in parts {
-        xof.update(p);
-    }
-    let mut out = [0u8; 32];
-    XofReader::read(&mut xof.finalize_xof(), &mut out);
     out
 }
 
@@ -436,7 +401,8 @@ impl MlKem768DecapsKey {
 
         let mut kr = sha3_512_parts(&[&m, &self.ek_hash_sha3]);
         let check_ct = kpke_encrypt(&self.ek, &m, &kr[32..])?;
-        let mut reject = shake256_32_parts(&[&self.z, ct]);
+        let mut reject = [0u8; 32];
+        shake256_parts(&[&self.z, ct], &mut reject);
 
         let ct_ok = check_ct.ct_eq(ct);
         let mut out = [0u8; SHARED_SECRET_BYTES];

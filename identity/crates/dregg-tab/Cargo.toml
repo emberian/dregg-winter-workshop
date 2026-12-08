@@ -11,5 +11,8 @@ default = []
 alloc = []
 std = ["alloc"]
 
+[dependencies]
+dsig-field = { path = "../../../dsig-v2/crates/dsig-field", default-features = false }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

@@ -8,8 +8,7 @@
 //! - Verifies `[4]S * B == [4]R + [4*k]A` via the degree-4 isogeny `psi: E_{1,-39081} -> E_{-1,-39082}`,
 //!   whose kernel is exact 4-torsion (`E[4]`), yielding `S * psi(B) == psi(R) + k * psi(A)`.
 
-use sha3::digest::{ExtendableOutput, ExtendableOutputReset, Update, XofReader};
-use sha3::Shake256;
+use dsig_field::keccak::Shake256;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::curve::{
@@ -114,10 +113,10 @@ fn ed448_mul_base(s: &Scalar) -> UntwistedPoint {
 
 /// Expand the 57-byte Ed448 seed into `(clamped_scalar, prefix_57)`.
 fn expand_seed(seed: &[u8; SECRET_KEY_LEN]) -> (Scalar, [u8; 57]) {
-    let mut hasher = Shake256::default();
+    let mut hasher = Shake256::new();
     hasher.update(seed);
     let mut digest = [0u8; 114];
-    XofReader::read(&mut hasher.finalize_xof(), &mut digest);
+    hasher.finalize_into(&mut digest);
 
     let mut scalar_bytes = [0u8; 57];
     scalar_bytes.copy_from_slice(&digest[..57]);
@@ -134,19 +133,17 @@ fn expand_seed(seed: &[u8; SECRET_KEY_LEN]) -> (Scalar, [u8; 57]) {
     (s, prefix)
 }
 
-/// Read 114 bytes from a `Shake256` sponge in a dedicated stack frame on SBPFv3 so the
-/// sponge state and reader state do not co-exist on the same stack frame.
+/// Read 114 bytes from a `Shake256` sponge in a dedicated stack frame on SBPFv3,
+/// squeezing in place and zeroizing the state on reset.
 #[cfg_attr(target_os = "solana", inline(never))]
 fn squeeze_114_from_shake(hasher: &mut Shake256, out: &mut [u8; 114]) {
-    let mut reader = hasher.finalize_xof_reset();
-    XofReader::read(&mut reader, out);
+    hasher.finalize_reset_into(out);
 }
 
 /// Read `ED448_CURSOR_TAG_LEN` bytes from a `Shake256` sponge in a dedicated stack frame on SBPFv3.
 #[cfg_attr(target_os = "solana", inline(never))]
 fn squeeze_tag_from_shake(hasher: &mut Shake256, out: &mut [u8; ED448_CURSOR_TAG_LEN]) {
-    let mut reader = hasher.finalize_xof_reset();
-    XofReader::read(&mut reader, out);
+    hasher.finalize_reset_into(out);
 }
 
 /// Compute `SHAKE256(dom4(0, context) || msg)[..ED448_CURSOR_TAG_LEN]` binding an
@@ -250,14 +247,14 @@ impl Ed448SigningKey {
             return Err(IdError::ContextTooLong);
         }
 
-        let mut r_hasher = Shake256::default();
+        let mut r_hasher = Shake256::new();
         r_hasher.update(DOM4_PREFIX);
         r_hasher.update(&[0u8, context.len() as u8]);
         r_hasher.update(context);
         r_hasher.update(&self.prefix);
         r_hasher.update(msg);
         let mut r_digest = [0u8; 114];
-        XofReader::read(&mut r_hasher.finalize_xof(), &mut r_digest);
+        r_hasher.finalize_into(&mut r_digest);
         let mut r = Scalar::from_bytes_mod_order_114(&r_digest);
         r_digest.zeroize();
 
@@ -865,13 +862,12 @@ pub fn verify_batch_ctx_strict(
         decoded.push((s, k, a_tw, r_tw));
     }
 
-    let mut xof = seed_hasher.finalize_xof();
     let mut total_s = Scalar::ZERO;
     let mut rhs = TwistedPoint::IDENTITY;
 
     for (s, k, a_tw, r_tw) in decoded {
         let mut z_buf = [0u8; 56];
-        XofReader::read(&mut xof, &mut z_buf[..16]);
+        seed_hasher.squeeze(&mut z_buf[..16]);
         z_buf[0] |= 1;
         let z = Scalar::from_canonical_bytes(&z_buf).ok_or(IdError::InvalidSignature)?;
 
