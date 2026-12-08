@@ -2617,41 +2617,89 @@ static stream_pipe * stream_pipeline(stream_dev * d, stream_kernel k, int ring_n
     return &kept;
 }
 
-bool stream_dispatch(stream_dev * d, stream_kernel k, int ring_n, const std::vector<stream_buf *> & bufs, const uint32_t push[4],
-                     uint32_t gx, uint32_t gy, double * ms, std::string & err) {
+bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & steps, const std::vector<stream_read> & reads,
+                double * ms, std::string & err) {
     gpu_ctx * c = d->c;
-    const uint32_t nb = (uint32_t) bufs.size();
-    stream_pipe * p = stream_pipeline(d, k, ring_n, nb, err);
-    if (!p || !p->pipe) return false;
-    VkDescriptorBufferInfo dbi[8];
-    VkWriteDescriptorSet wr[8];
-    for (uint32_t i = 0; i < nb; ++i) {
-        dbi[i] = VkDescriptorBufferInfo{bufs[i]->b.b, 0, VK_WHOLE_SIZE};
-        wr[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        wr[i].dstSet = p->dset;
-        wr[i].dstBinding = i;
-        wr[i].descriptorCount = 1;
-        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        wr[i].pBufferInfo = &dbi[i];
+    size_t down_len = 0;
+    for (const stream_read & rd : reads) {
+        if (rd.offset > rd.src->b.size || rd.len > rd.src->b.size - rd.offset) {
+            err = "stream read past the end of its buffer";
+            return false;
+        }
+        down_len += rd.len;
     }
-    vkUpdateDescriptorSets(c->dev, nb, wr, 0, nullptr);
+    if (down_len && !buf_ensure(c, d->down, down_len, true, err)) return false;
+    // One descriptor set per pipeline: written once here, so every step of a kernel binds the same buffers.
+    std::vector<stream_pipe *> pipes(steps.size());
+    std::map<stream_pipe *, const std::vector<stream_buf *> *> bound;
+    for (size_t i = 0; i < steps.size(); ++i) {
+        const stream_step & st = steps[i];
+        const uint32_t nb = (uint32_t) st.bufs.size();
+        if (nb == 0 || nb > 8) {
+            err = "stream step binds 1 to 8 buffers";
+            return false;
+        }
+        stream_pipe * p = pipes[i] = stream_pipeline(d, st.k, st.k == SK_SCAN ? 0 : ring_n, nb, err);
+        if (!p || !p->pipe) return false;
+        const auto it = bound.find(p);
+        if (it != bound.end()) {
+            if (*it->second != st.bufs) {
+                err = "stream steps of one kernel bind different buffers";
+                return false;
+            }
+            continue;
+        }
+        bound[p] = &st.bufs;
+        VkDescriptorBufferInfo dbi[8];
+        VkWriteDescriptorSet wr[8];
+        for (uint32_t j = 0; j < nb; ++j) {
+            dbi[j] = VkDescriptorBufferInfo{st.bufs[j]->b.b, 0, VK_WHOLE_SIZE};
+            wr[j] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wr[j].dstSet = p->dset;
+            wr[j].dstBinding = j;
+            wr[j].descriptorCount = 1;
+            wr[j].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            wr[j].pBufferInfo = &dbi[j];
+        }
+        vkUpdateDescriptorSets(c->dev, nb, wr, 0, nullptr);
+    }
     begin_cb(c->cb);
     vkCmdResetQueryPool(c->cb, d->qpool, 0, 2);
-    barrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
-    vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pl, 0, 1, &p->dset, 0, nullptr);
-    vkCmdPushConstants(c->cb, p->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, push);
     vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d->qpool, 0);
-    vkCmdDispatch(c->cb, gx, gy, 1);
+    for (size_t i = 0; i < steps.size(); ++i) {
+        const stream_step & st = steps[i];
+        stream_pipe * p = pipes[i];
+        barrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+        vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pl, 0, 1, &p->dset, 0, nullptr);
+        vkCmdPushConstants(c->cb, p->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, st.push);
+        vkCmdDispatch(c->cb, st.gx, st.gy, 1);
+    }
     vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, d->qpool, 1);
+    if (down_len) {
+        barrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        size_t at = 0;
+        for (const stream_read & rd : reads) {
+            if (!rd.len) continue;
+            VkBufferCopy cp{(VkDeviceSize) rd.offset, (VkDeviceSize) at, (VkDeviceSize) rd.len};
+            vkCmdCopyBuffer(c->cb, rd.src->b.b, d->down.b, 1, &cp);
+            at += rd.len;
+        }
+        barrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    }
     vkEndCommandBuffer(c->cb);
     if (!submit_wait(c, err)) return false;
-    if (ms) {
+    if (ms && !steps.empty()) {
         uint64_t tsv[2] = {0, 0};
         if (vkGetQueryPoolResults(c->dev, d->qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
             *ms += (double) (tsv[1] - tsv[0]) * c->ts_period_ns * 1e-6;
         }
+    }
+    size_t at = 0;
+    for (const stream_read & rd : reads) {
+        memcpy(rd.dst, (const uint8_t *) d->down.map + at, rd.len);
+        at += rd.len;
     }
     return true;
 }

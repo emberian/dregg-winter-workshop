@@ -24,6 +24,13 @@ bool ensure(stream_dev * d, buf_ptr & b, size_t & have, size_t bytes, std::strin
     return b != nullptr;
 }
 
+// SK_COL operations (push mode bits 30..31, stream_aux_col.comp).
+constexpr uint32_t OP_DIRECT = 0, OP_COLSPEC = 1, OP_FROM_F = 2;
+// Workgroups per OP_COLSPEC dispatch (the minimum maxComputeWorkGroupCount[0] of Vulkan).
+constexpr uint32_t MAX_GROUPS = 65535;
+// Device bytes the column polynomials of one packed matrix may take; a larger matrix computes each block directly.
+constexpr size_t COLSPEC_MAX_BYTES = (size_t) 256 << 20;
+
 uint64_t mulm(uint64_t a, uint64_t b, uint64_t m) { return (uint64_t) ((u128) a * b % m); }
 uint64_t powm(uint64_t b, uint64_t e, uint64_t m) {
     uint64_t r = 1;
@@ -38,6 +45,19 @@ struct stream_gpu::tables {
     buf_ptr tab, aspec, s, o;
     size_t aspec_bytes = 0;
     std::vector<uint64_t> aspec_src; // cached host copy of last uploaded a_specs
+    uint64_t aspec_gen = 0;          // bumped on every a_specs upload
+    // Row slot 0 mask polynomials of every column of one packed matrix (OP_COLSPEC), for the blocks of that matrix
+    // under the same a_specs: f[col n + i] mod q.
+    buf_ptr f;
+    size_t f_bytes = 0;
+    struct f_key {
+        std::weak_ptr<packed> w;
+        uint64_t gen = 0;
+        uint32_t mode = 0;
+        bool operator==(const f_key & o) const { return !w.owner_before(o.w) && !o.w.owner_before(w) && gen == o.gen && mode == o.mode; }
+    };
+    f_key f_for;
+    bool f_valid = false;
     // Reusable scratch for scan() stored in rings[0].
     buf_ptr scan_bin, scan_y;
     size_t scan_bin_bytes = 0, scan_y_bytes = 0;
@@ -154,6 +174,7 @@ bool stream_gpu::chain_inputs_packed(int n, const std::vector<uint64_t> & a_spec
             for (int b = 0; b < t->bits; ++b) r |= ((i >> b) & 1) << (t->bits - 1 - b);
             for (size_t base = 0; base < a_specs.size(); base += (size_t) n) nat[base + i] = a_specs[base + r];
         }
+        ++t->aspec_gen;
         if (!ensure(dev, t->aspec, t->aspec_bytes, 8 * nat.size(), err) ||
             !stream_buf_write(t->aspec.get(), nat.data(), 8 * nat.size(), err)) {
             t->aspec_src.clear();
@@ -161,46 +182,90 @@ bool stream_gpu::chain_inputs_packed(int n, const std::vector<uint64_t> & a_spec
         }
         t->aspec_src = a_specs;
     }
-    if (!t->s) t->s.reset(stream_buf_new(dev, 8 * words, err));
+    // S holds the aux spectra of both limbs, [limb][slot][column].
+    if (!t->s) t->s.reset(stream_buf_new(dev, 2 * 8 * words, err));
     if (!t->o) t->o.reset(stream_buf_new(dev, 8 * words, err));
     if (!t->s || !t->o) return false;
     const auto pw = device_weight(w, err);
     if (!pw) return false;
-    const uint32_t packed_bits = (packed_rows == 1 && block_cols == n)
+    const uint32_t geometry = (packed_rows == 1 && block_cols == n)
         ? 0u
         : (((uint32_t) block_cols << 2) | ((uint32_t) packed_rows << 16));
+    const uint32_t mode = geometry | (pw->wide ? 2u : 0u);
+    // Every row slot of a column is a rotation of its row slot 0 polynomial, so with packed rows the column polynomials
+    // are made once per matrix (and a_specs) and each block rotates them out. A device that needs two agreeing runs per
+    // block computes everything a block depends on inside each run (OP_DIRECT), so that the agreement covers it.
+    const size_t f_bytes = 8 * (size_t) w.n * (size_t) n;
+    const bool use_f = packed_rows > 1 && runs == 1 && f_bytes <= COLSPEC_MAX_BYTES && (uint64_t) w.n * (uint64_t) n <= 0xFFFFFFFFull;
+    std::vector<stream_step> steps;
+    if (use_f) {
+        const tables::f_key key{pw, t->aspec_gen, mode};
+        if (!t->f_valid || !(t->f_for == key)) {
+            t->f_valid = false;
+            if (!ensure(dev, t->f, t->f_bytes, f_bytes, err)) return false;
+            for (uint32_t c0 = 0; c0 < (uint32_t) w.n; c0 += MAX_GROUPS) {
+                stream_step st;
+                st.k = SK_COL;
+                st.bufs = {t->tab.get(), t->s.get(), pw->w.get(), t->aspec.get(), t->f.get()};
+                const uint32_t push[4] = {c0, (uint32_t) w.n, (uint32_t) w.k, mode | (OP_COLSPEC << 30)};
+                std::copy(push, push + 4, st.push);
+                st.gx = std::min<uint32_t>(MAX_GROUPS, (uint32_t) w.n - c0);
+                steps.push_back(std::move(st));
+            }
+            t->f_for = key;
+            t->f_valid = true; // made by the submission below, before any block reads it
+        }
+    } else if (!t->f && !ensure(dev, t->f, t->f_bytes, 8, err)) {
+        return false; // bound but unread by OP_DIRECT
+    }
+    {
+        stream_step col, dft, outk;
+        col.k = SK_COL;
+        col.bufs = {t->tab.get(), t->s.get(), pw->w.get(), t->aspec.get(), t->f.get()};
+        const uint32_t push[4] = {(uint32_t) jb, (uint32_t) w.n, (uint32_t) w.k, mode | ((use_f ? OP_FROM_F : OP_DIRECT) << 30)};
+        std::copy(push, push + 4, col.push);
+        col.gx = (uint32_t) n;
+        dft.k = SK_DFT;
+        dft.bufs = {t->tab.get(), t->s.get()};
+        dft.gx = 2 * (uint32_t) n;
+        outk.k = SK_OUT;
+        outk.bufs = {t->tab.get(), t->s.get(), t->o.get()};
+        outk.gx = (uint32_t) n;
+        steps.push_back(std::move(col));
+        steps.push_back(std::move(dft));
+        steps.push_back(std::move(outk));
+    }
     // the device repeats the block until two runs agree (runs); a run that differs from the one before is never returned
-    std::vector<uint64_t> flat, previous;
+    // W+ is the first half of O, W- the second.
+    const size_t half = words / 2;
+    std::vector<uint64_t> previous[2];
     int attempt;
     for (attempt = 1;; ++attempt) {
-        for (uint32_t limb = 0; limb < 2; ++limb) {
-            const uint32_t col[4] = {(uint32_t) jb, (uint32_t) w.n, (uint32_t) w.k, limb | (pw->wide ? 2u : 0u) | packed_bits};
-            const uint32_t none[4] = {0, 0, 0, 0}, rec[4] = {limb, 0, 0, 0};
-            if (!stream_dispatch(dev, SK_COL, n, {t->tab.get(), t->s.get(), pw->w.get(), t->aspec.get()}, col, (uint32_t) n, 1, &kernel_ms, err) ||
-                !stream_dispatch(dev, SK_DFT, n, {t->tab.get(), t->s.get()}, none, (uint32_t) n, 1, &kernel_ms, err) ||
-                !stream_dispatch(dev, SK_OUT, n, {t->tab.get(), t->s.get(), t->o.get()}, rec, (uint32_t) n, 1, &kernel_ms, err)) {
-                return false;
-            }
+        out[0].resize(half);
+        out[1].resize(half);
+        if (!stream_run(dev, n, steps, {{t->o.get(), 0, out[0].data(), 8 * half}, {t->o.get(), 8 * half, out[1].data(), 8 * half}}, &kernel_ms, err)) {
+            t->f_valid = false;
+            return false;
         }
-        flat.resize(words);
-        if (!stream_buf_read(t->o.get(), flat.data(), 8 * words, err)) return false;
-        if (attempt <= fault_runs) flat[(size_t) attempt * 4099 % words] ^= 1; // each wrong run in another word
-        if (attempt >= runs && (runs == 1 || flat == previous)) break;
+        if (attempt <= fault_runs) { // each wrong run in another word
+            const size_t at = (size_t) attempt * 4099 % words;
+            out[at / half][at % half] ^= 1;
+        }
+        if (attempt >= runs && (runs == 1 || (out[0] == previous[0] && out[1] == previous[1]))) break;
         if (attempt == 8) {
             err = "the device returned different results for 8 runs of one block";
             return false;
         }
-        previous.swap(flat);
+        previous[0].swap(out[0]);
+        previous[1].swap(out[1]);
     }
     if (attempt > runs) ++recomputed;
-    out[0].assign(flat.begin(), flat.begin() + words / 2);
-    out[1].assign(flat.begin() + words / 2, flat.end());
     return true;
 }
 
 bool stream_gpu::scan(const stream_weight & w, const int64_t * b, size_t rows, std::vector<uint64_t> & out, std::string & err) {
     constexpr int MAX_PLANES = 8;
-    constexpr size_t ROWS_PER_SUBMIT = 32;
+    constexpr size_t ROWS_PER_DISPATCH = 32;
     const bool wide = w.w16 != nullptr;
     if ((!w.w8 && !w.w16) || w.k <= 0 || w.n <= 0 || rows == 0 ||
         (!wide && (uint64_t) w.k * 128 * 127 >= (1ull << 31)) ||
@@ -274,16 +339,20 @@ bool stream_gpu::scan(const stream_weight & w, const int64_t * b, size_t rows, s
         return false;
     }
     const uint32_t wide_flag = pw->wide ? 0x80u : 0u;
-    for (size_t r0 = 0; r0 < rows; r0 += ROWS_PER_SUBMIT) {
-        const size_t cnt = std::min(ROWS_PER_SUBMIT, rows - r0);
+    std::vector<stream_step> steps;
+    for (size_t r0 = 0; r0 < rows; r0 += ROWS_PER_DISPATCH) {
+        const size_t cnt = std::min(ROWS_PER_DISPATCH, rows - r0);
+        stream_step st;
+        st.k = SK_SCAN;
+        st.bufs = {pw->w.get(), cache->scan_bin.get(), cache->scan_y.get()};
         const uint32_t push[4] = {(uint32_t) rows, (uint32_t) k4, (uint32_t) w.n, (uint32_t) planes | wide_flag | (uint32_t) (r0 << 8)};
-        if (!stream_dispatch(dev, SK_SCAN, 0, {pw->w.get(), cache->scan_bin.get(), cache->scan_y.get()}, push,
-                             (uint32_t) ((w.n + 63) / 64), (uint32_t) ((cnt + 3) / 4), &kernel_ms, err)) {
-            return false;
-        }
+        std::copy(push, push + 4, st.push);
+        st.gx = (uint32_t) ((w.n + 63) / 64);
+        st.gy = (uint32_t) ((cnt + 3) / 4);
+        steps.push_back(std::move(st));
     }
     out.resize(rows * (size_t) w.n);
-    return stream_buf_read(cache->scan_y.get(), out.data(), y_bytes, err);
+    return stream_run(dev, 0, steps, {{cache->scan_y.get(), 0, out.data(), y_bytes}}, &kernel_ms, err);
 }
 
 } // namespace dpw

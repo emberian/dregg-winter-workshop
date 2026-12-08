@@ -1227,25 +1227,40 @@ static id<MTLComputePipelineState> stream_pso(stream_dev * d, stream_kernel k, i
     return pso;
 }
 
-bool stream_dispatch(stream_dev * d, stream_kernel k, int ring_n, const std::vector<stream_buf *> & bufs, const uint32_t push[4],
-                     uint32_t gx, uint32_t gy, double * ms, std::string & err) {
+bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & steps, const std::vector<stream_read> & reads,
+                double * ms, std::string & err) {
     @autoreleasepool {
-        id<MTLComputePipelineState> pso = stream_pso(d, k, ring_n, err);
-        if (!pso) return false;
-        id<MTLCommandBuffer> cb = [d->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBytes:push length:16 atIndex:0];
-        for (size_t i = 0; i < bufs.size(); ++i) [enc setBuffer:bufs[i]->buf offset:0 atIndex:i + 1];
-        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(k == SK_SCAN ? 64 : 256, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            err = std::string("Metal stream kernel failed: ") + (cb.error ? [[cb.error description] UTF8String] : "?");
-            return false;
+        for (const stream_read & rd : reads) {
+            if (rd.offset > rd.src->buf.length || rd.len > rd.src->buf.length - rd.offset) {
+                err = "Metal stream buffer overflow";
+                return false;
+            }
         }
-        if (ms) *ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        if (!steps.empty()) {
+            // A serial compute encoder: every dispatch sees the writes of the ones before it.
+            id<MTLCommandBuffer> cb = [d->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            for (const stream_step & st : steps) {
+                id<MTLComputePipelineState> pso = stream_pso(d, st.k, st.k == SK_SCAN ? 0 : ring_n, err);
+                if (!pso) {
+                    [enc endEncoding];
+                    return false;
+                }
+                [enc setComputePipelineState:pso];
+                [enc setBytes:st.push length:16 atIndex:0];
+                for (size_t i = 0; i < st.bufs.size(); ++i) [enc setBuffer:st.bufs[i]->buf offset:0 atIndex:i + 1];
+                [enc dispatchThreadgroups:MTLSizeMake(st.gx, st.gy, 1) threadsPerThreadgroup:MTLSizeMake(st.k == SK_SCAN ? 64 : 256, 1, 1)];
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                err = std::string("Metal stream kernel failed: ") + (cb.error ? [[cb.error description] UTF8String] : "?");
+                return false;
+            }
+            if (ms) *ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        }
+        for (const stream_read & rd : reads) memcpy(rd.dst, (const uint8_t *) rd.src->buf.contents + rd.offset, rd.len);
         return true;
     }
 }

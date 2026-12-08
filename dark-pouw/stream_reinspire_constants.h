@@ -23,6 +23,7 @@ constexpr int      STREAM_LIMB_BITS_CONST = 29;
 constexpr int      STREAM_PROTH_MAX_DELTA_BITS_CONST = 28;         // Q_STREAM % 2^d == 1 for all 1 <= d <= 28
 constexpr int      STREAM_CBD_ETA_CONST = 512;
 constexpr int      STREAM_CBD_ETA_STD128_CONST = 256;
+constexpr int      STREAM_SECRET_CBD_ETA_CONST = 8;               // RLWE secret CBD(8), variance 4, |s| <= 8
 constexpr double   STREAM_FAIL_LOG2_MAX_CONST = -64.0;
 constexpr int      STREAM_SKETCH_TAU_CONST = 2;
 constexpr size_t   STREAM_Y_CHUNK_CONST = 64;
@@ -85,14 +86,22 @@ constexpr uint8_t PTQ1_SCALE_COL_SHARED_EXP = 2;  // M in [11..=14] (m in [0..=2
 constexpr uint8_t PTQ1_SHARED_EXP_MIN_BITS  = 11;
 constexpr uint8_t PTQ1_SHARED_EXP_MAX_BITS  = 14;
 
-// Post-quantum Tab / PayWord micropayment constants (matching dreggference-wire::tab_voucher).
+// Post-quantum Tab / PayWord micropayment constants (matching the Rust `dregg-tab` crate).
 inline constexpr char TAB_PAYWORD_TAG_CONST[8]       = {'D', 'T', 'A', 'B', 'P', 'W', '0', '1'};
 inline constexpr char TAB_TICK_WIRE_MAGIC_CONST[8]   = {'D', 'T', 'I', 'K', '0', '0', '0', '1'};
 inline constexpr char TAB_VOUCHER_WIRE_MAGIC_CONST[8]= {'D', 'V', 'C', 'H', '0', '0', '0', '1'};
 constexpr size_t   TAB_TICK_WIRE_BYTES_CONST         = 8 + 32 + 32 + 4 + 32; // 108 B
 constexpr uint32_t TAB_DEFAULT_MAX_STEP_TICKS_CONST  = 4096;
 constexpr uint32_t TAB_MAX_ALLOWANCE_TICKS_CONST     = 1u << 20;
-constexpr uint8_t  TAB_TURBOSHAKE_DOMAIN_CONST       = 0x1F;
+// Legacy Keccak-256 pad byte (0x01 .. 0x80 over rate 136, 24 rounds): the Solana `sol_keccak256` hash.
+constexpr uint8_t  TAB_KECCAK256_PAD_CONST           = 0x01;
+
+// TabOpenAttestation optionally appended to the 144 B DPW_MSG_REGISTER_TAB_VERIFIER payload: an attestor the worker
+// pins (--tab-attestor-pubkey) signs with Ed448 that a funded escrow backs these PayWord terms for this worker.
+inline constexpr char TAB_OPEN_ATTEST_DOMAIN_CONST[] = "DPW/TABOPEN/v1";
+constexpr size_t   TAB_VERIFIER_REG_BYTES_CONST      = 32 * 4 + 4 + 8 + 4;             // 144 B
+constexpr size_t   TAB_OPEN_ATTEST_BYTES_CONST       = 32 + 8 + 8 + 8 + 57 + 114;      // 227 B
+constexpr size_t   TAB_OPEN_ATTEST_SIGNING_BYTES_CONST = 14 + 57 + 32 * 5 + 4 + 8 * 4; // 267 B
 
 // Canonical DPW1 binary framing opcodes for S4 packed StreamReinsPIRe & PQ TabTickFrame.
 constexpr uint32_t DPW_MSG_STREAM_QUERY_AUTH_CONST     = 13;
@@ -101,5 +110,13 @@ constexpr uint32_t DPW_MSG_STREAM_PACKED_QUERY_CONST   = 15;
 constexpr uint32_t DPW_MSG_PAY_TAB_TICK_CONST          = 16;
 constexpr uint32_t DPW_MSG_REGISTER_TAB_VERIFIER_CONST = 17;
 constexpr uint32_t DPW_MSG_REGISTER_PACKED_GROUP_CONST = 18;
+
+// Header flag bits for DPW_MSG_STREAM_PACKED_QUERY (byte offset 19).
+constexpr uint8_t DPW_PACKED_QFLAG_INLINE_QAUTH_CONST  = 0x01;
+constexpr uint8_t DPW_PACKED_QFLAG_ROW_SLICE_CONST     = 0x02;
+
+// Standard GGUF Q4_0 block geometry (32 4-bit weights + 1 f16 scale = 18 B).
+constexpr int64_t Q4_0_BLOCK_ELEMS_CONST               = 32;
+constexpr size_t  Q4_0_BLOCK_BYTES_CONST               = 18;
 
 } // namespace dpw

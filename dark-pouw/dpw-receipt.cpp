@@ -52,44 +52,6 @@ inline void secure_zero(void * ptr, size_t len) {
 
 // ---------------------------------------------------------------- SHAKE256 (FIPS 202)
 
-constexpr uint64_t KECCAK_RC[24] = {
-    0x0000000000000001ull, 0x0000000000008082ull, 0x800000000000808aull, 0x8000000080008000ull,
-    0x000000000000808bull, 0x0000000080000001ull, 0x8000000080008081ull, 0x8000000000008009ull,
-    0x000000000000008aull, 0x0000000000000088ull, 0x0000000080008009ull, 0x000000008000000aull,
-    0x000000008000808bull, 0x800000000000008bull, 0x8000000000008089ull, 0x8000000000008003ull,
-    0x8000000000008002ull, 0x8000000000000080ull, 0x000000000000800aull, 0x800000008000000aull,
-    0x8000000080008081ull, 0x8000000000008080ull, 0x0000000080000001ull, 0x8000000080008008ull,
-};
-constexpr int KECCAK_ROTC[24] = {1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44};
-constexpr int KECCAK_PILN[24] = {10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1};
-
-inline uint64_t rotl64(uint64_t x, int n) {
-    return (x << n) | (x >> (64 - n));
-}
-
-void keccak_f1600(uint64_t st[25]) {
-    uint64_t bc[5];
-    for (int round = 0; round < 24; ++round) {
-        for (int i = 0; i < 5; ++i) bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
-        for (int i = 0; i < 5; ++i) {
-            const uint64_t t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1);
-            for (int j = 0; j < 25; j += 5) st[j + i] ^= t;
-        }
-        uint64_t t = st[1];
-        for (int i = 0; i < 24; ++i) {
-            const int j = KECCAK_PILN[i];
-            const uint64_t next = st[j];
-            st[j] = rotl64(t, KECCAK_ROTC[i]);
-            t = next;
-        }
-        for (int j = 0; j < 25; j += 5) {
-            for (int i = 0; i < 5; ++i) bc[i] = st[j + i];
-            for (int i = 0; i < 5; ++i) st[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
-        }
-        st[0] ^= KECCAK_RC[round];
-    }
-}
-
 // SHAKE256 sponge: rate 136 bytes, domain padding 0x1f || ... || 0x80. The state is zeroized on destruction.
 class shake256_xof {
   public:
@@ -957,35 +919,187 @@ bool y_col_tree::verify_opening(const digest & root, const y_col_opening & op) {
 
 // ---------------------------------------------------------------- y_ring_buffer
 
-void y_ring_buffer::set_capacity(size_t capacity) {
-    std::lock_guard<std::mutex> lk(mu);
-    cap = capacity;
-    while (entries.size() > cap) entries.pop_front();
+size_t y_col_tree::footprint_bytes() const {
+    return sizeof(y_col_tree) + y_rm.capacity() * sizeof(uint64_t) + nodes.capacity() * sizeof(digest);
 }
 
-size_t y_ring_buffer::capacity() const {
+uint64_t y_ring_buffer::open_session() {
     std::lock_guard<std::mutex> lk(mu);
-    return cap;
+    const uint64_t id = next_session++;
+    sessions[id];
+    return id;
 }
 
-size_t y_ring_buffer::size() const {
+void y_ring_buffer::close_session(uint64_t session) {
     std::lock_guard<std::mutex> lk(mu);
-    return entries.size();
+    const auto it = sessions.find(session);
+    if (it == sessions.end() || it->second.closed) return;
+    if (it->second.entries.empty()) {
+        sessions.erase(it);
+        return;
+    }
+    it->second.closed = true;
+    closed_order.emplace(next_close++, session);
 }
 
-void y_ring_buffer::push(uint64_t seq, y_col_tree tree) {
+void y_ring_buffer::evict_front(session_entries & s) {
+    entry & e = s.entries.front();
+    used -= e.bytes;
+    seq_session.erase(e.seq);
+    s.entries.pop_front();
+}
+
+bool y_ring_buffer::push(uint64_t session, uint64_t seq, y_col_tree tree) {
+    const size_t nb = tree.footprint_bytes();
     std::lock_guard<std::mutex> lk(mu);
-    if (cap == 0) return;
-    while (entries.size() >= cap) entries.pop_front();
-    entries.push_back({seq, std::move(tree)});
+    if (quota == 0 || nb > budget) return false;
+    const auto it = sessions.find(session);
+    if (it == sessions.end() || it->second.closed || seq_session.count(seq)) return false;
+    session_entries & s = it->second;
+    while (s.entries.size() >= quota) evict_front(s);
+    while (used + nb > budget && !closed_order.empty()) {
+        const auto oldest = closed_order.begin();
+        const auto cit = sessions.find(oldest->second);
+        evict_front(cit->second);
+        if (cit->second.entries.empty()) {
+            sessions.erase(cit);
+            closed_order.erase(oldest);
+        }
+    }
+    while (used + nb > budget && !s.entries.empty()) evict_front(s);
+    if (used + nb > budget) return false;
+    used += nb;
+    seq_session.emplace(seq, session);
+    s.entries.push_back({seq, nb, std::move(tree)});
+    return true;
 }
 
 bool y_ring_buffer::open(uint64_t seq, uint32_t col, y_col_opening & out) const {
     std::lock_guard<std::mutex> lk(mu);
+    const auto sit = seq_session.find(seq);
+    if (sit == seq_session.end()) return false;
+    const auto & entries = sessions.at(sit->second).entries;
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
         if (it->seq == seq) return it->tree.open_col(seq, col, out);
     }
     return false;
+}
+
+void y_ring_buffer::set_session_quota(size_t session_quota) {
+    std::lock_guard<std::mutex> lk(mu);
+    quota = session_quota;
+    for (auto & kv : sessions) {
+        while (kv.second.entries.size() > quota) evict_front(kv.second);
+    }
+    for (auto it = closed_order.begin(); it != closed_order.end();) {
+        if (sessions.at(it->second).entries.empty()) {
+            sessions.erase(it->second);
+            it = closed_order.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+size_t y_ring_buffer::session_quota() const {
+    std::lock_guard<std::mutex> lk(mu);
+    return quota;
+}
+
+size_t y_ring_buffer::budget_bytes() const {
+    std::lock_guard<std::mutex> lk(mu);
+    return budget;
+}
+
+size_t y_ring_buffer::size() const {
+    std::lock_guard<std::mutex> lk(mu);
+    return seq_session.size();
+}
+
+size_t y_ring_buffer::session_size(uint64_t session) const {
+    std::lock_guard<std::mutex> lk(mu);
+    const auto it = sessions.find(session);
+    return it == sessions.end() ? 0 : it->second.entries.size();
+}
+
+size_t y_ring_buffer::retained_bytes() const {
+    std::lock_guard<std::mutex> lk(mu);
+    return used;
+}
+
+// ---------------------------------------------------------------- tab_open_attestation
+
+std::array<uint8_t, TAB_OPEN_ATTEST_SIGNING_BYTES_CONST> tab_open_attestation::signing_bytes(
+    const ed448_pub & worker_pubkey, const tab_terms & t) const {
+    std::array<uint8_t, TAB_OPEN_ATTEST_SIGNING_BYTES_CONST> out{};
+    size_t o = 0;
+    auto put = [&](const void * p, size_t n) {
+        std::memcpy(out.data() + o, p, n);
+        o += n;
+    };
+    auto put_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) out[o++] = (uint8_t) (v >> (8 * i));
+    };
+    put(TAB_OPEN_ATTEST_DOMAIN_CONST, sizeof(TAB_OPEN_ATTEST_DOMAIN_CONST) - 1);
+    put(worker_pubkey.data(), worker_pubkey.size());
+    put(escrow_id.data(), 32);
+    put(t.tab_id.data(), 32);
+    put(t.allowance_id.data(), 32);
+    put(t.chain_id.data(), 32);
+    put(t.pay_root.data(), 32);
+    for (int i = 0; i < 4; ++i) out[o++] = (uint8_t) (t.max_ticks >> (8 * i));
+    put_u64(t.unit_price);
+    put_u64(funded_cap);
+    put_u64(expiry_slot);
+    put_u64(not_after_unix_s);
+    return out;
+}
+
+std::array<uint8_t, TAB_OPEN_ATTEST_BYTES_CONST> tab_open_attestation::to_bytes() const {
+    std::array<uint8_t, TAB_OPEN_ATTEST_BYTES_CONST> out{};
+    std::memcpy(out.data(), escrow_id.data(), 32);
+    for (int i = 0; i < 8; ++i) {
+        out[32 + i] = (uint8_t) (funded_cap >> (8 * i));
+        out[40 + i] = (uint8_t) (expiry_slot >> (8 * i));
+        out[48 + i] = (uint8_t) (not_after_unix_s >> (8 * i));
+    }
+    std::memcpy(out.data() + 56, attestor.data(), attestor.size());
+    std::memcpy(out.data() + 113, signature.data(), signature.size());
+    return out;
+}
+
+bool tab_open_attestation::from_bytes(const uint8_t * data, size_t len, tab_open_attestation & out) {
+    if (len != TAB_OPEN_ATTEST_BYTES_CONST) return false;
+    auto u64_at = [&](size_t off) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= (uint64_t) data[off + i] << (8 * i);
+        return v;
+    };
+    std::memcpy(out.escrow_id.data(), data, 32);
+    out.funded_cap = u64_at(32);
+    out.expiry_slot = u64_at(40);
+    out.not_after_unix_s = u64_at(48);
+    std::memcpy(out.attestor.data(), data + 56, out.attestor.size());
+    std::memcpy(out.signature.data(), data + 113, out.signature.size());
+    return true;
+}
+
+std::string tab_open_attestation::check(const ed448_pub & worker_pubkey, const tab_terms & t,
+                                        const std::vector<ed448_pub> & pinned, uint64_t now_unix_s) const {
+    if (std::find(pinned.begin(), pinned.end(), attestor) == pinned.end()) {
+        return "TabOpenAttestation attestor is not pinned by this worker";
+    }
+    if (escrow_id == digest{}) return "TabOpenAttestation names no escrow";
+    const unsigned __int128 owed = (unsigned __int128) t.max_ticks * t.unit_price;
+    if (funded_cap == 0 || (unsigned __int128) funded_cap < owed) {
+        return "TabOpenAttestation funded_cap does not cover max_ticks * unit_price";
+    }
+    if (now_unix_s >= not_after_unix_s) return "TabOpenAttestation expired";
+    const auto msg = signing_bytes(worker_pubkey, t);
+    if (!ed448_verify_strict(attestor, msg.data(), msg.size(), signature)) {
+        return "TabOpenAttestation Ed448 signature invalid";
+    }
+    return {};
 }
 
 // ---------------------------------------------------------------- hex helpers

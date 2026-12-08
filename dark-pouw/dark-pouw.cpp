@@ -12,6 +12,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -25,18 +26,24 @@ namespace dpw {
 
 // ---------------------------------------------------------------- Keccak / TurboSHAKE256
 
-static const uint64_t RC12[12] = {
+// FIPS 202 iota round constants. Keccak-p[1600, 12] (TurboSHAKE) runs the last twelve rounds.
+static const uint64_t RC24[24] = {
+    0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808AULL, 0x8000000080008000ULL,
+    0x000000000000808BULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+    0x000000000000008AULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000AULL,
     0x000000008000808BULL, 0x800000000000008BULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
     0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800AULL, 0x800000008000000AULL,
     0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
 };
+static const uint64_t * const RC12 = RC24 + 12;
 static const int RHO[24] = {1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44};
 static const int PI[24]  = {10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1};
 
 static inline uint64_t rotl(uint64_t x, int s) { return (x << s) | (x >> ((64 - s) & 63)); }
 
-void keccak_p12(uint64_t st[25]) {
-    for (int rnd = 0; rnd < 12; ++rnd) {
+// The last `rounds` rounds of Keccak-f[1600] (`rounds` is 12 or 24).
+static inline void keccak_rounds(uint64_t st[25], int rounds) {
+    for (int rnd = 24 - rounds; rnd < 24; ++rnd) {
         uint64_t c[5];
         for (int x = 0; x < 5; ++x) {
             c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
@@ -62,9 +69,13 @@ void keccak_p12(uint64_t st[25]) {
             st[y + 3] = r3 ^ (~r4 & r0);
             st[y + 4] = r4 ^ (~r0 & r1);
         }
-        st[0] ^= RC12[rnd];
+        st[0] ^= RC24[rnd];
     }
 }
+
+void keccak_p12(uint64_t st[25]) { keccak_rounds(st, 12); }
+
+void keccak_f1600(uint64_t st[25]) { keccak_rounds(st, 24); }
 
 #if defined(__AVX2__)
 static inline __m256i rotl4(__m256i x, int s) { return _mm256_or_si256(_mm256_slli_epi64(x, s), _mm256_srli_epi64(x, 64 - s)); }
@@ -4658,15 +4669,24 @@ bool cmlwe_decrypt_3pc_settled(const cmlwe_key & key, const cmlwe_ct & ct, const
 // ---------------------------------------------------------------- threads, misc
 
 namespace {
+// One parallel_for call: its indices are claimed from `next`; `helpers` counts pool threads inside it (under pool::mu).
+struct pool_job {
+    const std::function<void(int64_t)> * fn = nullptr;
+    int64_t total = 0;
+    std::atomic<int64_t> next{0};
+    int helpers = 0;
+};
+
+// Work-sharing pool for concurrent callers. Each call publishes its own job and works on it on the calling thread, so
+// no call waits behind another caller's loop (a cold weight registration ran ~373 s behind the packer's loops when
+// one call held the pool for its whole duration). Idle pool threads join the open job with the fewest helpers; a new
+// job bumps `epoch`, which sends every helper back to choose again after its current index.
 struct pool {
     std::vector<std::thread> workers;
     std::mutex mu;
     std::condition_variable cv, done_cv;
-    const std::function<void(int64_t)> * fn = nullptr;
-    std::atomic<int64_t> next{0};
-    int64_t total = 0;
-    int active = 0;
-    uint64_t gen = 0;
+    std::vector<pool_job *> jobs;
+    std::atomic<uint64_t> epoch{0};
     bool stop = false;
 
     explicit pool(int n) {
@@ -4684,46 +4704,62 @@ struct pool {
             w.join();
         }
     }
+    pool_job * pick_locked() const {
+        pool_job * best = nullptr;
+        for (pool_job * j : jobs) {
+            if (j->next.load(std::memory_order_relaxed) >= j->total) {
+                continue;
+            }
+            if (!best || j->helpers < best->helpers) {
+                best = j;
+            }
+        }
+        return best;
+    }
     void loop() {
-        uint64_t seen = 0;
+        std::unique_lock<std::mutex> lk(mu);
         for (;;) {
-            std::unique_lock<std::mutex> lk(mu);
-            cv.wait(lk, [&] { return stop || gen != seen; });
+            pool_job * j = nullptr;
+            cv.wait(lk, [&] { return stop || (j = pick_locked()) != nullptr; });
             if (stop) {
                 return;
             }
-            seen = gen;
-            const auto * f = fn;
-            const int64_t tot = total;
+            ++j->helpers;
+            const uint64_t seen = epoch.load(std::memory_order_acquire);
             lk.unlock();
-            for (int64_t i; (i = next.fetch_add(1)) < tot;) {
-                (*f)(i);
+            for (int64_t i; (i = j->next.fetch_add(1)) < j->total;) {
+                (*j->fn)(i);
+                if (epoch.load(std::memory_order_acquire) != seen) {
+                    break;
+                }
             }
             lk.lock();
-            if (--active == 0) {
+            if (--j->helpers == 0) {
                 done_cv.notify_all();
             }
         }
     }
     void run(int64_t n, const std::function<void(int64_t)> & f) {
-        std::unique_lock<std::mutex> lk(mu);
-        fn = &f;
-        total = n;
-        next = 0;
-        active = (int) workers.size();
-        gen++;
-        lk.unlock();
+        pool_job job;
+        job.fn = &f;
+        job.total = n;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            jobs.push_back(&job);
+            epoch.fetch_add(1, std::memory_order_release);
+        }
         cv.notify_all();
-        for (int64_t i; (i = next.fetch_add(1)) < n;) {
+        for (int64_t i; (i = job.next.fetch_add(1)) < n;) {
             f(i);
         }
-        lk.lock();
-        done_cv.wait(lk, [&] { return active == 0; });
+        std::unique_lock<std::mutex> lk(mu);
+        jobs.erase(std::find(jobs.begin(), jobs.end(), &job));
+        done_cv.wait(lk, [&] { return job.helpers == 0; });
     }
 };
 
 int g_threads = 0;
-pool * g_pool = nullptr;
+std::shared_ptr<pool> g_pool;
 std::mutex g_pool_mu;
 thread_local bool tl_in_pool = false;
 }
@@ -4737,8 +4773,7 @@ int n_threads() {
 
 void set_threads(int n) {
     std::lock_guard<std::mutex> lk(g_pool_mu);
-    delete g_pool;
-    g_pool = nullptr;
+    g_pool.reset(); // a call still running keeps its pool alive until it returns
     g_threads = n;
 }
 
@@ -4752,9 +4787,13 @@ void parallel_for(int64_t n, const std::function<void(int64_t)> & fn) {
         }
         return;
     }
-    std::lock_guard<std::mutex> lk(g_pool_mu);
-    if (!g_pool) {
-        g_pool = new pool(n_threads());
+    std::shared_ptr<pool> p;
+    {
+        std::lock_guard<std::mutex> lk(g_pool_mu);
+        if (!g_pool) {
+            g_pool = std::make_shared<pool>(n_threads());
+        }
+        p = g_pool;
     }
     const std::function<void(int64_t)> wrapped = [&](int64_t i) {
         const bool prev = tl_in_pool;
@@ -4762,7 +4801,7 @@ void parallel_for(int64_t n, const std::function<void(int64_t)> & fn) {
         fn(i);
         tl_in_pool = prev;
     };
-    g_pool->run(n, wrapped);
+    p->run(n, wrapped);
 }
 
 double now_ms() {

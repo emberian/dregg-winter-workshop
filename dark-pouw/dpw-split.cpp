@@ -362,9 +362,12 @@ struct miner_service::impl {
     int64_t cached_bytes = 0;
     std::shared_ptr<worker_identity> identity;
     std::shared_ptr<y_ring_buffer> y_ring;
+    uint64_t y_session = 0;
+    bool owns_y_session = false;
     std::shared_ptr<std::atomic<uint64_t>> seq_counter;
 
     ~impl() {
+        if (owns_y_session) y_ring->close_session(y_session);
         {
             std::lock_guard<std::mutex> lk(mu);
             stop = true;
@@ -666,8 +669,11 @@ struct miner_service::impl {
         rc.b_star_sha256 = b_star_sha256;
         rc.y_col_merkle_root = ytree.root();
         rc.seq = seq;
+        // with retention on, a receipt is only signed over a Y this worker can still open when challenged
+        if (y_ring->session_quota() != 0 && !y_ring->push(y_session, seq, std::move(ytree))) {
+            return "Y retention budget exhausted; query refused unsigned";
+        }
         rc.sign_with(*identity);
-        y_ring->push(seq, std::move(ytree));
         const auto rbytes = rc.to_bytes();
         out.raw(rbytes.data(), rbytes.size());
         // the answer for these rows is spent: a (row, layer) pair is queried once
@@ -802,7 +808,15 @@ miner_service::miner_service(gpu_ctx * g, const std::string & backend, weight_pr
         GGML_ASSERT(worker_identity::generate(*id, err));
         m->identity = std::move(id);
     }
-    m->y_ring = m->opt.y_ring ? m->opt.y_ring : std::make_shared<y_ring_buffer>(m->opt.y_ring_size);
+    if (m->opt.y_ring && m->opt.y_session != 0) {
+        m->y_ring = m->opt.y_ring;
+        m->y_session = m->opt.y_session;
+    } else {
+        m->y_ring = m->opt.y_ring ? m->opt.y_ring
+                                  : std::make_shared<y_ring_buffer>(m->opt.y_ring_size, m->opt.y_ring_budget_mb << 20);
+        m->y_session = m->y_ring->open_session();
+        m->owns_y_session = true;
+    }
     m->seq_counter = m->opt.seq_counter ? m->opt.seq_counter : std::make_shared<std::atomic<uint64_t>>(0);
 }
 
@@ -839,8 +853,8 @@ bool miner_service::handle(uint32_t type, const bytes & payload, uint32_t & repl
             out.u8(m->opt.has_manifest_root ? 1 : 0);
             out.dig(m->opt.manifest_root);
             out.u64(m->seq_counter->load(std::memory_order_relaxed));
-            out.u32((uint32_t) m->y_ring->capacity());
-            out.u32((uint32_t) m->y_ring->size());
+            out.u32((uint32_t) m->y_ring->session_quota());
+            out.u32((uint32_t) m->y_ring->session_size(m->y_session));
             break;
         case MSG_ZC_QUERY: err = m->do_zc_query(in, out); break;
         case MSG_LPN_QUERY: err = m->do_lpn_query(in, out); break;

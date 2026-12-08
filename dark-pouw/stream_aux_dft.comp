@@ -1,5 +1,5 @@
-// One workgroup per NTT slot r: the odd outputs of the length-2N DFT over the column index of the zero padded row
-// S[r][0..N), in place. On return S[r][j] = sum_i s_i psi^((2 j + 1) i).
+// One workgroup per row r of S (2N rows: the N slots of limb 0, then of limb 1): the odd outputs of the length-2N DFT
+// over the column index of the zero padded row S[r][0..N), in place. On return S[r][j] = sum_i s_i psi^((2 j + 1) i).
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "stream_common.glsl"
