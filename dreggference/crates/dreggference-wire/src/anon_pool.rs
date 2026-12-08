@@ -502,37 +502,54 @@ impl PoolOpenClaim {
 
     /// The statement's [`POOL_SPEND_PUB_WORDS`] public words.
     pub fn spend_public_words(&self, program_id: &[u8; 32]) -> [u64; POOL_SPEND_PUB_WORDS] {
-        let binding = self.spend_binding(program_id);
-        let mut out = [0u64; POOL_SPEND_PUB_WORDS];
-        for (k, src) in [&self.pool_root, &self.nullifier, &binding].into_iter().enumerate() {
-            for i in 0..4 {
-                out[4 * k + i] = u64::from_le_bytes(src[8 * i..8 * i + 8].try_into().expect("8"));
-            }
-        }
-        out
+        zk_public_words(&self.pool_root, &self.nullifier, &self.spend_binding(program_id))
     }
 
     /// The verifier's canonical public-I/O block for [`Self::spend_public_words`].
     pub fn spend_public_io(&self, program_id: &[u8; 32]) -> [u8; POOL_SPEND_PUB_IO_BYTES] {
-        let words = self.spend_public_words(program_id);
-        let mut out = [0u8; POOL_SPEND_PUB_IO_BYTES];
-        out[..2].copy_from_slice(&(POOL_SPEND_PUB_WORDS as u16).to_le_bytes());
-        for (i, w) in words.iter().enumerate() {
-            let at = 2 + 10 * i;
-            out[at..at + 2].copy_from_slice(&(i as u16).to_le_bytes());
-            out[at + 2..at + 10].copy_from_slice(&w.to_le_bytes());
-        }
-        out
+        zk_public_io(&self.spend_public_words(program_id))
     }
 
     /// The verifier's statements root of the single-statement batch holding this claim:
     /// `keccak256(1_le16 || keccak256(self.spend_public_io()))`.
     pub fn spend_statements_root(&self, program_id: &[u8; 32]) -> [u8; 32] {
-        let mut buf = [0u8; 2 + 32];
-        buf[..2].copy_from_slice(&1u16.to_le_bytes());
-        buf[2..].copy_from_slice(&keccak256_hash(&self.spend_public_io(program_id)));
-        keccak256_hash(&buf)
+        zk_statements_root(&self.pool_root, &self.nullifier, &self.spend_binding(program_id))
     }
+}
+
+/// The [`POOL_SPEND_PUB_WORDS`] public words of a statement over three 32-byte values (a tree
+/// root, a nullifier, a binding), each as four little-endian `u64`s. Every circuit with this
+/// public layout (pool spends, spine outbox payouts) shares the encoding below.
+pub fn zk_public_words(root: &[u8; 32], nullifier: &[u8; 32], binding: &[u8; 32]) -> [u64; POOL_SPEND_PUB_WORDS] {
+    let mut out = [0u64; POOL_SPEND_PUB_WORDS];
+    for (k, src) in [root, nullifier, binding].into_iter().enumerate() {
+        for i in 0..4 {
+            out[4 * k + i] = u64::from_le_bytes(src[8 * i..8 * i + 8].try_into().expect("8"));
+        }
+    }
+    out
+}
+
+/// The verifier's canonical public-I/O block for `words`:
+/// `count_le16 || (word_index_le16 || value_le64) * 12`.
+pub fn zk_public_io(words: &[u64; POOL_SPEND_PUB_WORDS]) -> [u8; POOL_SPEND_PUB_IO_BYTES] {
+    let mut out = [0u8; POOL_SPEND_PUB_IO_BYTES];
+    out[..2].copy_from_slice(&(POOL_SPEND_PUB_WORDS as u16).to_le_bytes());
+    for (i, w) in words.iter().enumerate() {
+        let at = 2 + 10 * i;
+        out[at..at + 2].copy_from_slice(&(i as u16).to_le_bytes());
+        out[at + 2..at + 10].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// The verifier's statements root of the single-statement batch over [`zk_public_words`]:
+/// `keccak256(1_le16 || keccak256(public_io))`.
+pub fn zk_statements_root(root: &[u8; 32], nullifier: &[u8; 32], binding: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 2 + 32];
+    buf[..2].copy_from_slice(&1u16.to_le_bytes());
+    buf[2..].copy_from_slice(&keccak256_hash(&zk_public_io(&zk_public_words(root, nullifier, binding))));
+    keccak256_hash(&buf)
 }
 
 /// The zero-knowledge spend gate a pool vault pins at `INIT_ANON_POOL`, immutable afterwards.
@@ -567,19 +584,38 @@ pub fn check_spend_receipt(
     returning_program: &[u8; 32],
     receipt: &[u8],
 ) -> Result<(), AnonPoolError> {
-    if !ct_eq_32(returning_program, &gate.verifier_program)
+    check_zk_receipt(
+        &gate.verifier_program,
+        &gate.spend_vk_digest,
+        &claim.spend_statements_root(program_id),
+        returning_program,
+        receipt,
+    )
+}
+
+/// Accept `receipt`, the return data `returning_program` set after a verifier finalize, as a
+/// well-formed receipt from `verifier_program` for a proof under `vk_digest` of one statement
+/// at the verifier's tier with statements root `statements_root`.
+pub fn check_zk_receipt(
+    verifier_program: &[u8; 32],
+    vk_digest: &[u8; 32],
+    statements_root: &[u8; 32],
+    returning_program: &[u8; 32],
+    receipt: &[u8],
+) -> Result<(), AnonPoolError> {
+    if !ct_eq_32(returning_program, verifier_program)
         || receipt.len() != ZK_RECEIPT_BYTES
         || receipt[..8] != ZK_RECEIPT_MAGIC
         || receipt[75] != 0
     {
         return Err(AnonPoolError::SpendReceiptMissing);
     }
-    if !ct_eq_32(arr32(receipt, 8), &gate.spend_vk_digest) {
+    if !ct_eq_32(arr32(receipt, 8), vk_digest) {
         return Err(AnonPoolError::SpendReceiptVkMismatch);
     }
     if receipt[72..74] != 1u16.to_le_bytes()
         || receipt[74] != ZK_RECEIPT_TIER
-        || !ct_eq_32(arr32(receipt, 40), &claim.spend_statements_root(program_id))
+        || !ct_eq_32(arr32(receipt, 40), statements_root)
     {
         return Err(AnonPoolError::SpendReceiptStatementMismatch);
     }
@@ -1663,7 +1699,7 @@ const fn sol_syscall_hash(buf: &[u8]) -> usize {
 /// `target_os = "solana"` (both SBPFv3 static syscalls and legacy `extern "C"`), and uses
 /// `dsig_field::keccak::keccak256` on host/WASM.
 #[inline]
-fn keccak256_hash(data: &[u8]) -> [u8; 32] {
+pub(crate) fn keccak256_hash(data: &[u8]) -> [u8; 32] {
     #[cfg(target_os = "solana")]
     {
         #[repr(C)]
