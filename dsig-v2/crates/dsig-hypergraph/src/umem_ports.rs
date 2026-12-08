@@ -26,6 +26,8 @@
 //! compute receipt and returns the post-page images. The page images are public: this is the
 //! public-page mode a frame opens its active pages in (the caller binds each image to the
 //! commitment in its state tree); kernel inputs are public in an `Optic + Shout` receipt anyway.
+//! [`crate::veiled_region`] proves the same step with pages held as hiding commitments and no
+//! ported word shown.
 
 use dsig_field::rng::XofRng;
 
@@ -189,6 +191,8 @@ pub enum PortError {
     Statement(&'static str),
     /// The compute receipt was refused or could not be made.
     Receipt(ReceiptError),
+    /// The veiled step was refused or could not be made ([`crate::veiled_region`]).
+    Veil(crate::veiled_region::VeilError),
 }
 
 impl core::fmt::Display for PortError {
@@ -205,6 +209,7 @@ impl core::fmt::Display for PortError {
             Self::PageShape { page } => write!(f, "page image {page} has the wrong shape"),
             Self::Statement(m) => write!(f, "statement: {m}"),
             Self::Receipt(e) => write!(f, "receipt: {e}"),
+            Self::Veil(e) => write!(f, "veiled step: {e}"),
         }
     }
 }

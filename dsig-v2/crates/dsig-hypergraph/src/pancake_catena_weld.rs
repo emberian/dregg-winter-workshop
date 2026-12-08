@@ -1778,6 +1778,26 @@ pub fn lower_region_to_circuit(
     Ok(pinned_entry(region, spec)?.circuit.clone())
 }
 
+/// Public input `i` as a field element, if `v` has the input's type and width.
+pub(crate) fn public_input_fp(circ: &RegionCircuit, i: usize, v: &Val) -> Option<Fp> {
+    match (v, circ.input_tys.get(i)?, circ.input_bits.get(i)?) {
+        (Val::W(w), Ty::Word, b) if bitlen(*w) <= *b => Some(Fp::new(*w)),
+        (Val::W(w), Ty::Index, _) if *w < FP_MODULUS => Some(Fp::new(*w)),
+        (Val::F(f), Ty::Field, _) => Some(*f),
+        _ => None,
+    }
+}
+
+/// Region output `k` as a field element, if `v` has the output's type and static width.
+pub(crate) fn output_fp(circ: &RegionCircuit, k: usize, v: &Val) -> Option<Fp> {
+    match (v, circ.output_tys.get(k)?, circ.output_bits.get(k)?) {
+        (Val::W(w), Ty::Word, Some(b)) if bitlen(*w) <= *b => Some(Fp::new(*w)),
+        (Val::W(w), Ty::Index, None) if *w < FP_MODULUS => Some(Fp::new(*w)),
+        (Val::F(f), Ty::Field, None) => Some(*f),
+        _ => None,
+    }
+}
+
 fn check_public(circ: &RegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, WeldError> {
     if circ.input_tys.len() != circ.n_public || circ.input_bits.len() != circ.n_public {
         return Err(WeldError::Port("the circuit has the wrong number of input types or widths".into()));
@@ -1791,17 +1811,8 @@ fn check_public(circ: &RegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, WeldErr
     }
     inputs
         .iter()
-        .zip(&circ.input_tys)
-        .zip(&circ.input_bits)
         .enumerate()
-        .map(|(i, ((v, t), b))| match (v, t) {
-            (Val::W(w), Ty::Word) if bitlen(*w) <= *b => Ok(Fp::new(*w)),
-            (Val::W(w), Ty::Index) if *w < FP_MODULUS => Ok(Fp::new(*w)),
-            (Val::F(f), Ty::Field) => Ok(*f),
-            _ => Err(WeldError::Port(format!(
-                "public input {i} has the wrong type or width"
-            ))),
-        })
+        .map(|(i, v)| public_input_fp(circ, i, v).ok_or_else(|| WeldError::Port(format!("public input {i} has the wrong type or width"))))
         .collect()
 }
 
@@ -1814,15 +1825,8 @@ fn outputs_to_fp(circ: &RegionCircuit, outputs: &[Val]) -> Result<Vec<Fp>, WeldE
     }
     let mut full: Vec<Fp> = outputs
         .iter()
-        .zip(circ.output_tys.iter().zip(&circ.output_bits))
-        .map(|(v, tb)| match (v, tb) {
-            (Val::W(w), (Ty::Word, Some(b))) if bitlen(*w) <= *b => Ok(Fp::new(*w)),
-            (Val::W(w), (Ty::Index, None)) if *w < FP_MODULUS => Ok(Fp::new(*w)),
-            (Val::F(f), (Ty::Field, None)) => Ok(*f),
-            _ => Err(WeldError::Port(
-                "output has the wrong type or exceeds its static width".into(),
-            )),
-        })
+        .enumerate()
+        .map(|(k, v)| output_fp(circ, k, v).ok_or_else(|| WeldError::Port("output has the wrong type or exceeds its static width".into())))
         .collect::<Result<_, _>>()?;
     full.resize(circ.hg.outputs().len(), Fp::ZERO);
     Ok(full)
