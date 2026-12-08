@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// 30-bit native uint32 Galois automorphism `(X -> X^h, W -> sigma^rot(W))` of `k` `R` elements in the evaluation
+// domain (`C127Ring::automorphism_eval`): point `g = blk 18 n + l n + x` reads
+// `src[blk 18 n + ((l + rot) mod 18) n + perm[x]]`, `perm[x] = galois_index(j, h, x)` for the prime at hand.
+// Mode 0 writes, mode 1 adds modulo the prime at `pb`.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common32.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Dst { uint dst[]; };
+layout(set = 0, binding = 1) readonly buffer Src { uint src[]; };
+layout(set = 0, binding = 2) readonly buffer Perm { uint perm[]; };
+layout(set = 0, binding = 3) readonly buffer Tab { uint tab[]; };
+layout(push_constant) uniform Push {
+    uint count;
+    uint gx;
+    uint n;
+    uint rot;
+    uint pb;
+    uint mode;
+} pc;
+
+void main() {
+    uint g = LINEAR_ID32(pc.gx, 64u);
+    if (g >= pc.count) {
+        return;
+    }
+    uint rl = 18u * pc.n;
+    uint blk = g / rl, r = g - blk * rl;
+    uint l = r / pc.n, x = r - l * pc.n;
+    uint ls = l + pc.rot;
+    ls = ls >= 18u ? ls - 18u : ls;
+    uint val = src[blk * rl + ls * pc.n + perm[x]];
+    if (pc.mode == 0u) {
+        dst[g] = val;
+    } else {
+        dst[g] = addmod32(dst[g], val, tab[pc.pb + TAB32_P]);
+    }
+}

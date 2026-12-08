@@ -8,7 +8,7 @@
 use dark_pouw::par::num_threads;
 use dark_pouw::partial_uplift::{
     bench_0rtt_1scalar_rmsnorm, deterministic_wrap_bound, run_uplift_gdn_rmsnorm_block, wrap_clip_log2_bound,
-    RosettaSegmentedLut, UpliftCadenceReport, WrapStripSpec,
+    RosettaSegmentedLut, UpliftCadenceReport, WrapStripSpec, INGRESS_MIN_H,
 };
 use dark_pouw::single_server_fhe::{GatedFfnWeights, ProfilePolicy, SingleServerProfile};
 use dark_pouw::xof::SeedSource;
@@ -154,9 +154,11 @@ fn main() {
     let x_vals = make_int6_values(d_model, 0x2048_1001);
     // `P_6` (`K = 5`) keeps the 3-GDN cadence on the 18-limb chain and clips the `|I| > 5` tail.
     let spec_h32 = WrapStripSpec::for_sparse_h32_p6_clipping();
+    // `h = 32` is below the ingress floor (`INGRESS_MIN_H = 264`; 29.1 quantum bits by the dual hybrid on the
+    // `n = 2048`-dimensional `s_0`): a measurement of the cadence only, not a production session.
     let rep_prod = run_uplift_gdn_rmsnorm_block(
         prof_prod,
-        ProfilePolicy::ProductionOnly,
+        ProfilePolicy::AllowNonProductionForTestsAndBenchmarks,
         32,
         &spec_h32,
         &gdn_layers,
@@ -186,7 +188,7 @@ fn main() {
     let spec_p12 = WrapStripSpec::for_sparse_h32();
     let rep_p12 = run_uplift_gdn_rmsnorm_block(
         prof_prod,
-        ProfilePolicy::ProductionOnly,
+        ProfilePolicy::AllowNonProductionForTestsAndBenchmarks,
         32,
         &spec_p12,
         &gdn_layers[..2],
@@ -206,6 +208,32 @@ fn main() {
         rep_p12.block_output_accuracy.cosine_similarity
     );
     uplift_cadence_suites.push(row_from_report("prod_n2048_18p3_h32_p12_2gdn_1rmsnorm", prof_prod, rep_p12));
+
+    // Suite 1c: the production ingress floor (`h = INGRESS_MIN_H = 264`, 128.2 quantum bits), `K = 40` strip
+    // (`P_12 + 6`, `11` limbs) and `[GDN, RMSNorm, GDN]` (`18 -> 17 -> 6 -> 1`).
+    let spec_floor = WrapStripSpec::for_ingress_floor_h264();
+    let rep_floor = run_uplift_gdn_rmsnorm_block(
+        prof_prod,
+        ProfilePolicy::ProductionOnly,
+        INGRESS_MIN_H,
+        &spec_floor,
+        &gdn_layers[..2],
+        &gammas[..1],
+        &x_vals,
+        1e-4,
+        &seeds,
+    )
+    .expect("production n=2048 h=264 floor uplift + 2 GDN + 1 RMSNorm block");
+    println!(
+        "[Prod n=2048 18+3 Fast30 h=264 floor K=40] max|I|={} (clip bound 2^{:.1}) | uplift {:.1} ms (cos {:.6}) | 2-GDN+1-RMSNorm {:.1} ms (cos {:.6})",
+        rep_floor.max_empirical_wrap_i,
+        wrap_clip_log2_bound(INGRESS_MIN_H, spec_floor.max_wrap(), d_model * 18 * 2048),
+        rep_floor.uplift_ms,
+        rep_floor.uplift_accuracy.cosine_similarity,
+        rep_floor.gdn_and_rmsnorm_ms,
+        rep_floor.block_output_accuracy.cosine_similarity
+    );
+    uplift_cadence_suites.push(row_from_report("prod_n2048_18p3_h264_floor_2gdn_1rmsnorm", prof_prod, rep_floor));
 
     // Suite 2: Compact `n = 256` (`~17.3 KiB` per-channel 1-limb ingress!) with `h = 32` sparse secret.
     let prof_256 = SingleServerProfile::SmokeTestOnly { ring_n: 256, l_data: 18, l_special: 3, limbs_per_rescale: 1 };

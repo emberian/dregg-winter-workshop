@@ -36,7 +36,7 @@
 
 use crate::c127_bootstrap::BigSigned8;
 use crate::c127_coeff_gemm::{
-    switch_slot_error, CkksChannelCt, CkksEngine, CkksServerKeys,
+    switch_slot_error, CkksChannelCt, CkksEngine, CkksServerKeys, CtMeta,
 };
 use crate::c127_ctct_lora::{
     zeroize_slice, C127Ring, KeyShape, KsKey, QpPair, RVecCt, SecretKey, Shape, DEG_W,
@@ -121,6 +121,25 @@ pub fn keygen_sparse_subring_stride(ring: &C127Ring, h_hamming: usize, n_sub: us
         seeds.is_fixed_for_benchmark(),
     );
     SecretKey::from_coeffs_with_ledger(ring, s, ledger)
+}
+
+/// Smallest ingress dimension `n_sub` that clears [`INGRESS_FLOOR_QUANTUM_BITS`] (`spikes/c127_subring_ingress_estimate.py`).
+///
+/// The sparse key `s = s_0(Y) * 1_{O_W}` makes `a s = sum_w eta_w (a_w s_0)` in the `eta` basis, so an ingress
+/// ciphertext is `18` RLWE samples over `Z[Y]/(Y^{n_sub} + 1)` sharing `s_0`: the LWE dimension is `n_sub`, not
+/// `18 n_sub`. At `q_0 < 2^30` every `n_sub <= 1024` is below `53` quantum bits for every `h`.
+pub const INGRESS_MIN_N_SUB: usize = 2048;
+/// Smallest Hamming weight of `s_0` that clears the floor at `n_sub = 2048`. The binding attack is the
+/// probability-ordered dual hybrid with Grover-amplified guessing (`0.257 beta`, `- log2(18 n_sub)`):
+/// `h = 32` gives `29.1` bits, `h = 128` gives `99.1`, `h = 256` gives `127.3`, `h = 264` gives `128.2`.
+pub const INGRESS_MIN_H: usize = 264;
+/// The estimate at `(INGRESS_MIN_N_SUB, INGRESS_MIN_H)` in quantum bits.
+pub const INGRESS_FLOOR_QUANTUM_BITS: f64 = 128.2;
+
+/// Whether a `(n_sub, h)` ingress clears the `128`-bit quantum floor: `n_sub >= INGRESS_MIN_N_SUB` and
+/// `h >= INGRESS_MIN_H` (the estimate is increasing in both on the computed grid, up to the dense `h = 2 n_sub / 3`).
+pub const fn ingress_meets_pq_floor(n_sub: usize, h_hamming: usize) -> bool {
+    n_sub >= INGRESS_MIN_N_SUB && h_hamming >= INGRESS_MIN_H && h_hamming <= n_sub
 }
 
 /// Exact deterministic upper bound on `|I|` for a Hamming-weight-`h` subring sparse secret
@@ -291,6 +310,14 @@ impl WrapStripSpec {
     /// High-precision `d0 = 8, r = 4` preset (`8` limbs) for `|I| <= 6` (`< 3.5e-4` error).
     pub fn for_sparse_h32_hi_prec() -> Self {
         Self::fit_cos_double_angle(6, 8, 4, 1.0 / GAP_FULL_DENOM)
+    }
+
+    /// Preset for the production ingress floor `h = INGRESS_MIN_H = 264`: `K = 40`, `P_12 + 6` squarings (`11` limbs,
+    /// max error `1.2e-4` against `sin(2 pi x) / (2 pi)`). [`wrap_clip_log2_bound`]`(264, 40, .)` is `2^-53.0` per
+    /// coefficient and `2^-33.8` per `16`-channel `n = 2,048` ciphertext. On the `18+3` chain it admits
+    /// `[GDN, RMSNorm, GDN]` (`1 + 11 + 5 = 17` limbs before egress).
+    pub fn for_ingress_floor_h264() -> Self {
+        Self::fit_cos_double_angle(40, 12, 6, 1.0 / GAP_FULL_DENOM)
     }
 
     /// Standard preset for `h = 64` sparse secret (`|I| <= 12` empirical, `d0 = 12, r = 4`, depth `5 + 4 = 9`).
@@ -678,7 +705,7 @@ impl SubringIngress1Limb {
 }
 
 /// Uniform `a_sub` of every channel modulo `q_0` from `seed_a` (`[c][w n_sub + i]`).
-fn expand_subring_a(seed_a: &Digest, channels: usize, n_sub: usize, q0: u64) -> Vec<u64> {
+pub(crate) fn expand_subring_a(seed_a: &Digest, channels: usize, n_sub: usize, q0: u64) -> Vec<u64> {
     let len = DEG_W * n_sub;
     let mut out = vec![0u64; channels * len];
     par_chunks_mut(&mut out, len, |c, dst| {
@@ -693,7 +720,7 @@ fn expand_subring_a(seed_a: &Digest, channels: usize, n_sub: usize, q0: u64) -> 
 }
 
 /// The monomial embedding `Y -> X^{n / n_sub}` of one `R_sub` coefficient vector into `R` (a scatter).
-fn embed_subring<T: Copy + Default>(src: &[T], n: usize, n_sub: usize) -> Vec<T> {
+pub(crate) fn embed_subring<T: Copy + Default>(src: &[T], n: usize, n_sub: usize) -> Vec<T> {
     debug_assert_eq!(src.len(), DEG_W * n_sub);
     let stride = n / n_sub;
     let mut out = vec![T::default(); DEG_W * n];
@@ -784,6 +811,12 @@ impl<'r> OneShotUpliftClient<'r> {
         }
         if h_hamming == 0 || h_hamming > n_sub {
             return Err(format!("h_hamming {h_hamming} outside 1..={n_sub}"));
+        }
+        if policy == ProfilePolicy::ProductionOnly && !ingress_meets_pq_floor(n_sub, h_hamming) {
+            return Err(format!(
+                "ingress (n_sub = {n_sub}, h = {h_hamming}) is below the {INGRESS_FLOOR_QUANTUM_BITS}-bit quantum floor: \
+                 production needs n_sub >= {INGRESS_MIN_N_SUB} and h >= {INGRESS_MIN_H}"
+            ));
         }
         let tag = 0x091F_7001_u64 ^ (eng.ring.n as u64) ^ ((h_hamming as u64) << 16);
         let sk_dense = SecretKey::keygen_with_tag(eng.ring, tag, seeds);
@@ -1090,7 +1123,7 @@ impl<'r> OneShotUpliftClient<'r> {
 /// Precomputes the exact `18` `O_W`-only (`X^0` constant!) plaintext diagonal polynomials for
 /// `CoeffToSlot_W` (`M_0[l, l'] = Phi^{-1}[l mod 9, l']`), verifying conjugate symmetry
 /// `D_r[l + 9] = conj(D_r[l])` so every diagonal encodes to an exact real polynomial in `R`!
-fn coeff_to_slot_w_diagonals(scale_factor: f64) -> [[f64; DEG_W]; DEG_W] {
+pub(crate) fn coeff_to_slot_w_diagonals(scale_factor: f64) -> [[f64; DEG_W]; DEG_W] {
     let h7: [u64; 7] = std::array::from_fn(|i| (1u64 << i) % 127);
     let omega: [(f64, f64); DEG_W] = std::array::from_fn(|k| {
         let mut g = 1u64;
@@ -1129,7 +1162,7 @@ fn coeff_to_slot_w_diagonals(scale_factor: f64) -> [[f64; DEG_W]; DEG_W] {
 
 /// Evaluates a constant-in-`X` polynomial (`c[w * n + 0] = round(scale * coef_w[w])`, `0` for `i > 0`)
 /// into the RNS evaluation domain over primes `primes`.
-fn eval_w_const_poly(ring: &C127Ring, coef_w: &[f64; DEG_W], scale: f64, primes: &[usize]) -> Vec<Vec<u64>> {
+pub(crate) fn eval_w_const_poly(ring: &C127Ring, coef_w: &[f64; DEG_W], scale: f64, primes: &[usize]) -> Vec<Vec<u64>> {
     let (n, rl) = (ring.n, ring.rlen());
     let mut coeffs = vec![0i128; rl];
     for w in 0..DEG_W {
@@ -1185,17 +1218,15 @@ impl<'r> PartialUpliftServer<'r> {
                 }
             });
         }
+        CkksChannelCt::with_meta(RVecCt { k, b, a, seed_a: None }, self.automorphism_meta(&x.meta(), gkey))
+    }
+
+    /// Bookkeeping of one key-switched automorphism (`apply_automorphism`).
+    pub(crate) fn automorphism_meta(&self, x: &CtMeta, gkey: &KsKey) -> CtMeta {
+        let (ring, lvl) = (self.eng.ring, x.level);
         let ks_ce = 2f64.powf(ring.ks_bound(gkey, lvl, 1, 1));
         let ks_se = switch_slot_error(ring, gkey, self.eng.enc.phi_inf_norm(), x.s_can_bound, lvl);
-        CkksChannelCt {
-            ct: RVecCt { k, b, a, seed_a: None },
-            seq_len: x.seq_len,
-            scale: x.scale,
-            slot_msg_bound: x.slot_msg_bound,
-            slot_err_bound: x.slot_err_bound + ks_se,
-            err_bound: x.err_bound + ks_ce,
-            s_can_bound: x.s_can_bound,
-        }
+        CtMeta { slot_err_bound: x.slot_err_bound + ks_se, err_bound: x.err_bound + ks_ce, ..*x }
     }
 
     /// Multiplies every channel of `x` by `alpha` while grafting the output scale cleanly to
@@ -1204,10 +1235,7 @@ impl<'r> PartialUpliftServer<'r> {
     fn mul_const_rescale_to_scale(&self, x: &CkksChannelCt, alpha: f64, beta: f64, target_scale: f64) -> CkksChannelCt {
         let ring = self.eng.ring;
         let (k, lvl) = (x.ct.k, x.level());
-        assert!(lvl >= 2, "mul_const_rescale_to_scale requires lvl >= 2");
-        let q_top = ring.pr[lvl - 1].p as f64;
-        let scale_ratio = (target_scale * q_top) / x.scale;
-        let alpha_int = (alpha * scale_ratio).round() as i128;
+        let (alpha_int, raw_meta) = self.const_graft_meta(&x.meta(), alpha, target_scale);
         let b: Vec<Vec<u64>> = (0..lvl)
             .map(|j| {
                 let pr = &ring.pr[j];
@@ -1222,23 +1250,64 @@ impl<'r> PartialUpliftServer<'r> {
                 x.ct.a[j].iter().map(|&v| pr.ctx().mul(v, am)).collect()
             })
             .collect();
-        let af = alpha_int.unsigned_abs().max(1) as f64;
-        let raw_se = x.slot_err_bound * af + 0.5 * (ring.n as f64) * self.eng.enc.phi_inf_norm() * x.scale * x.slot_msg_bound;
-        let raw = CkksChannelCt {
-            ct: RVecCt { k, b, a, seed_a: None },
-            seq_len: x.seq_len,
-            scale: target_scale * q_top,
-            slot_msg_bound: x.slot_msg_bound * alpha.abs(),
-            slot_err_bound: raw_se,
-            err_bound: (x.err_bound * af).min(self.eng.enc.phi_inv_inf_norm() * raw_se),
-            s_can_bound: x.s_can_bound,
-        };
+        let raw = CkksChannelCt::with_meta(RVecCt { k, b, a, seed_a: None }, raw_meta);
         let mut res = self.eng.rescale(&raw);
         if beta != 0.0 {
             let bias = vec![beta; k];
             res = self.eng.add_bias_plain(&res, &bias);
         }
         res
+    }
+
+    /// The integer `alpha_int` that [`Self::mul_const_rescale_to_scale`] multiplies by, and the bookkeeping of the
+    /// product before its rescale.
+    pub(crate) fn const_graft_meta(&self, x: &CtMeta, alpha: f64, target_scale: f64) -> (i128, CtMeta) {
+        let ring = self.eng.ring;
+        let lvl = x.level;
+        assert!(lvl >= 2, "mul_const_rescale_to_scale requires lvl >= 2");
+        let q_top = ring.pr[lvl - 1].p as f64;
+        let scale_ratio = (target_scale * q_top) / x.scale;
+        let alpha_int = (alpha * scale_ratio).round() as i128;
+        let af = alpha_int.unsigned_abs().max(1) as f64;
+        let raw_se = x.slot_err_bound * af + 0.5 * (ring.n as f64) * self.eng.enc.phi_inf_norm() * x.scale * x.slot_msg_bound;
+        let raw = CtMeta {
+            scale: target_scale * q_top,
+            slot_msg_bound: x.slot_msg_bound * alpha.abs(),
+            slot_err_bound: raw_se,
+            err_bound: (x.err_bound * af).min(self.eng.enc.phi_inv_inf_norm() * raw_se),
+            ..*x
+        };
+        (alpha_int, raw)
+    }
+
+    /// Bookkeeping of a weighted sum `sum_t s_t x_t` of level-`level` terms before its rescale: errors scale by
+    /// `sf_t = max(|s_t|, 1)`, summed in term order.
+    pub(crate) fn lin_comb_raw_meta(
+        &self,
+        terms: &[(CtMeta, f64)],
+        k: usize,
+        level: usize,
+        seq_len: usize,
+        scale: f64,
+        slot_msg_bound: f64,
+        s_can_bound: f64,
+    ) -> CtMeta {
+        let mut slot_err_sum = 0.0f64;
+        let mut coeff_err_sum = 0.0f64;
+        for (m, sf) in terms {
+            slot_err_sum += m.slot_err_bound * sf;
+            coeff_err_sum += m.err_bound * sf;
+        }
+        CtMeta {
+            k,
+            level,
+            seq_len,
+            scale,
+            slot_msg_bound,
+            slot_err_bound: slot_err_sum,
+            err_bound: coeff_err_sum.min(self.eng.enc.phi_inv_inf_norm() * slot_err_sum),
+            s_can_bound,
+        }
     }
 
     /// Multiplies every channel of `x` by a constant scalar `alpha` (keeping `x.scale`) and adds bias `beta`.
@@ -1282,8 +1351,7 @@ impl<'r> PartialUpliftServer<'r> {
         let mut b_acc = vec![vec![0u64; k * rl]; min_lvl];
         let mut a_acc = vec![vec![0u64; k * rl]; min_lvl];
         let mut msg_sum = 0.0f64;
-        let mut slot_err_sum = 0.0f64;
-        let mut coeff_err_sum = 0.0f64;
+        let mut terms: Vec<(CtMeta, f64)> = Vec::new();
 
         for d in 1..=deg {
             let cd = coeffs[d];
@@ -1307,18 +1375,12 @@ impl<'r> PartialUpliftServer<'r> {
                 }
             }
             msg_sum += cd.abs() * pd.slot_msg_bound;
-            slot_err_sum += pd.slot_err_bound * sf;
-            coeff_err_sum += pd.err_bound * sf;
+            terms.push((pd.meta(), sf));
         }
-        let raw = CkksChannelCt {
-            ct: RVecCt { k, b: b_acc, a: a_acc, seed_a: None },
-            seq_len: x.seq_len,
-            scale: ref_scale * q_top,
-            slot_msg_bound: msg_sum,
-            slot_err_bound: slot_err_sum,
-            err_bound: coeff_err_sum.min(self.eng.enc.phi_inv_inf_norm() * slot_err_sum),
-            s_can_bound: x.s_can_bound,
-        };
+        let raw = CkksChannelCt::with_meta(
+            RVecCt { k, b: b_acc, a: a_acc, seed_a: None },
+            self.lin_comb_raw_meta(&terms, k, min_lvl, x.seq_len, ref_scale * q_top, msg_sum, x.s_can_bound),
+        );
         let mut out = self.eng.rescale(&raw);
         if coeffs[0].abs() > 1e-15 {
             let bias = vec![coeffs[0]; k];
@@ -1379,6 +1441,42 @@ impl<'r> PartialUpliftServer<'r> {
         self.raise_encap_trace_centered(&lift(&ct.b0_coeffs), &lift(&a_sub), ct.h_hamming, n_sub)
     }
 
+    /// Bookkeeping of `ModRaise` + `KS(sk_sparse -> sk_dense)` of a `k`-channel ingress (before `Trace_X`).
+    pub(crate) fn raise_meta(&self, k: usize, h_hamming: usize, trace_n: usize) -> CtMeta {
+        let ring = self.eng.ring;
+        let (n, lvl0) = (ring.n, ring.l);
+        let q0 = ring.pr[0].p as f64;
+        let max_wrap = deterministic_wrap_bound(h_hamming) as f64;
+        let ks_ce = 2f64.powf(ring.ks_bound(&self.keys.encap_ks, lvl0, 1, 1));
+        CtMeta {
+            k,
+            level: lvl0,
+            seq_len: self.eng.enc.seq_cap(),
+            scale: 1.0,
+            slot_msg_bound: (max_wrap + 1.0) * q0 * (trace_n as f64) * self.eng.enc.phi_inf_norm(),
+            slot_err_bound: (n as f64) * self.eng.enc.phi_inf_norm() * (1.5 + ks_ce),
+            err_bound: 1.5 + ks_ce,
+            s_can_bound: public_subgaussian_round_factor(),
+        }
+    }
+
+    /// Bookkeeping of `CoeffToSlot_W` before its rescale (`first_key`: the plan's smallest-rotation key).
+    pub(crate) fn cts_raw_meta(&self, cur: &CtMeta, plan: CoeffToSlotWPlan, first_key: &KsKey) -> CtMeta {
+        let ring = self.eng.ring;
+        let lvl = cur.level;
+        let pt_scale = self.eng.default_scale() * ring.pr[lvl - 1].p as f64;
+        let ks_slot = switch_slot_error(ring, first_key, self.eng.enc.phi_inf_norm(), cur.s_can_bound, lvl);
+        // One term per key switch, per giant `ModDown` of `a`, and the final `ModDown` (`18` for the direct plan).
+        let cts_slot_err = (plan.key_switches() + plan.giant) as f64 * ks_slot;
+        CtMeta {
+            scale: pt_scale,
+            slot_msg_bound: 1.05,
+            slot_err_bound: cts_slot_err,
+            err_bound: self.eng.enc.phi_inv_inf_norm() * cts_slot_err,
+            ..*cur
+        }
+    }
+
     /// `ModRaise` of centered coefficient vectors, `KS(sk_sparse -> sk_dense)`, and `Trace` over the `log2(trace_n)`
     /// `X`-automorphisms `X -> X^{-1}`, `X -> X^{5^{2^j}}` (`2^j < trace_n / 2`).
     fn raise_encap_trace_centered(
@@ -1390,7 +1488,6 @@ impl<'r> PartialUpliftServer<'r> {
     ) -> Result<CkksChannelCt, String> {
         let ring = self.eng.ring;
         let (k, n, rl, lvl0) = (b_centered.len(), ring.n, ring.rlen(), ring.l);
-        let q0 = ring.pr[0].p as f64;
         let lay = &self.keys.ckks.layout;
         let raise_part = |centered: &[Vec<i64>]| -> Vec<Vec<u64>> {
             par_map(lvl0, |j| {
@@ -1422,18 +1519,7 @@ impl<'r> PartialUpliftServer<'r> {
                 b_dense[j][i] = if s >= pr.p { s - pr.p } else { s };
             }
         }
-        let max_wrap = deterministic_wrap_bound(h_hamming) as f64;
-        let ks_ce = 2f64.powf(ring.ks_bound(&self.keys.encap_ks, lvl0, 1, 1));
-        let s_can = public_subgaussian_round_factor();
-        let mut cur = CkksChannelCt {
-            ct: RVecCt { k, b: b_dense, a: a_dense, seed_a: None },
-            seq_len: self.eng.enc.seq_cap(),
-            scale: 1.0,
-            slot_msg_bound: (max_wrap + 1.0) * q0 * (trace_n as f64) * self.eng.enc.phi_inf_norm(),
-            slot_err_bound: (n as f64) * self.eng.enc.phi_inf_norm() * (1.5 + ks_ce),
-            err_bound: 1.5 + ks_ce,
-            s_can_bound: s_can,
-        };
+        let mut cur = CkksChannelCt::with_meta(RVecCt { k, b: b_dense, a: a_dense, seed_a: None }, self.raise_meta(k, h_hamming, trace_n));
 
         // 3. `Trace_X`: sums over `g in Z_{2 trace_n}^*` (lifted to `Z_{2n}^*`) in `log2(trace_n)` Galois shifts
         //    (`0` depth), isolating `trace_n * sum_w Phi[l, w] * c[w, 0]` into every `X`-slot. For `trace_n < n`
@@ -1603,19 +1689,8 @@ impl<'r> PartialUpliftServer<'r> {
         let [u0, u1] = acc;
         let b_cts = ring.mod_down(u0, sh, 1, &lay.specials);
         let a_cts = ring.mod_down(u1, sh, 1, &lay.specials);
-        let any_key = keys.values().next().copied().expect("a CoeffToSlot_W plan has at least one rotation");
-        let ks_slot = switch_slot_error(ring, any_key, self.eng.enc.phi_inf_norm(), cur.s_can_bound, lvl);
-        // One term per key switch, per giant `ModDown` of `a`, and the final `ModDown` (`18` for the direct plan).
-        let cts_slot_err = (plan.key_switches() + plan.giant) as f64 * ks_slot;
-        let cts_raw = CkksChannelCt {
-            ct: RVecCt { k, b: b_cts, a: a_cts, seed_a: None },
-            seq_len: cur.seq_len,
-            scale: pt_scale,
-            slot_msg_bound: 1.05,
-            slot_err_bound: cts_slot_err,
-            err_bound: self.eng.enc.phi_inv_inf_norm() * cts_slot_err,
-            s_can_bound: cur.s_can_bound,
-        };
+        let first_key = keys.values().next().copied().expect("a CoeffToSlot_W plan has at least one rotation");
+        let cts_raw = CkksChannelCt::with_meta(RVecCt { k, b: b_cts, a: a_cts, seed_a: None }, self.cts_raw_meta(&cur.meta(), plan, first_key));
         Ok(self.eng.rescale(&cts_raw))
     }
 
@@ -1756,8 +1831,7 @@ impl<'r> PartialUpliftServer<'r> {
                     let ref_scale = basis[1].as_ref().unwrap().scale;
                     let mut b_acc = vec![vec![0u64; k * rl]; min_lvl];
                     let mut a_acc = vec![vec![0u64; k * rl]; min_lvl];
-                    let mut slot_err_sum = 0.0f64;
-                    let mut coeff_err_sum = 0.0f64;
+                    let mut terms: Vec<(CtMeta, f64)> = Vec::new();
                     for idx in 1..n_terms {
                         let dj = cheb_even_coeffs[idx];
                         if dj.abs() <= 1e-12 {
@@ -1778,18 +1852,12 @@ impl<'r> PartialUpliftServer<'r> {
                                 a_acc[j][i] = if sa >= pr.p { sa - pr.p } else { sa };
                             }
                         }
-                        slot_err_sum += pj.slot_err_bound * sf;
-                        coeff_err_sum += pj.err_bound * sf;
+                        terms.push((pj.meta(), sf));
                     }
-                    let comb_raw = CkksChannelCt {
-                        ct: RVecCt { k, b: b_acc, a: a_acc, seed_a: None },
-                        seq_len: t_ct.seq_len,
-                        scale: ref_scale * q_comb,
-                        slot_msg_bound: 1.05,
-                        slot_err_bound: slot_err_sum,
-                        err_bound: coeff_err_sum.min(self.eng.enc.phi_inv_inf_norm() * slot_err_sum),
-                        s_can_bound: s_can,
-                    };
+                    let comb_raw = CkksChannelCt::with_meta(
+                        RVecCt { k, b: b_acc, a: a_acc, seed_a: None },
+                        self.lin_comb_raw_meta(&terms, k, min_lvl, t_ct.seq_len, ref_scale * q_comb, 1.05, s_can),
+                    );
                     let mut out = self.eng.rescale(&comb_raw);
                     out = self.eng.add_bias_plain(&out, &vec![cheb_even_coeffs[0]; k]);
                     out.slot_msg_bound = 1.02;
@@ -1882,6 +1950,29 @@ impl<'r> PartialUpliftServer<'r> {
         }
     }
 
+    /// The `1`-limb egress encoding scale: `>= 8` bits of headroom below `q_0 / 2 ~ 2^29` for `slot_msg_bound`.
+    pub(crate) fn egress_target_scale(&self, x: &CtMeta) -> f64 {
+        let q0_half = (self.eng.ring.pr[0].p as f64) * 0.5;
+        let msg_cap = x.slot_msg_bound.max(1.0) * self.eng.enc.phi_inv_inf_norm();
+        (q0_half / (msg_cap * 16.0)).clamp(256.0, (1u64 << 21) as f64)
+    }
+
+    /// The level-`2` graft integer of the egress `ModSwitch` and the bookkeeping of the grafted ciphertext.
+    pub(crate) fn egress_graft_meta(&self, cur: &CtMeta, target_scale: f64) -> (i128, CtMeta) {
+        let q_top = self.eng.ring.pr[cur.level - 1].p as f64;
+        let ratio = (target_scale * q_top) / cur.scale;
+        let s_int = ratio.round().max(1.0) as i128;
+        let sf = s_int as f64;
+        let raw_se = cur.slot_err_bound * sf;
+        let raw = CtMeta {
+            scale: cur.scale * sf,
+            slot_err_bound: raw_se,
+            err_bound: (cur.err_bound * sf).min(self.eng.enc.phi_inv_inf_norm() * raw_se),
+            ..*cur
+        };
+        (s_int, raw)
+    }
+
     /// **Egress `ModSwitch` to 1 Limb (`q_0`)**: scales the ciphertext cleanly down to a 1-limb
     /// encoding scale `target_1limb_scale` (below `q_0 / 2` with ample headroom) and drops all upper
     /// RNS primes via `ModDown`, landing at level `1` (`q_0` only — `10x-18x` smaller download!).
@@ -1890,10 +1981,7 @@ impl<'r> PartialUpliftServer<'r> {
         if cur.level() == 1 {
             return Ok(cur);
         }
-        // Choose a 1-limb target scale leaving >= 8 bits of headroom below `q_0 / 2 ~ 2^29` for `slot_msg_bound`.
-        let q0_half = (self.eng.ring.pr[0].p as f64) * 0.5;
-        let msg_cap = cur.slot_msg_bound.max(1.0) * self.eng.enc.phi_inv_inf_norm();
-        let target_scale = (q0_half / (msg_cap * 16.0)).clamp(256.0, (1u64 << 21) as f64);
+        let target_scale = self.egress_target_scale(&cur.meta());
 
         // First drop unneeded upper limbs while keeping `cur` safely inside `Q_lvl / 2` (at least level 2).
         while cur.level() > 2 {
@@ -1915,10 +2003,7 @@ impl<'r> PartialUpliftServer<'r> {
         }
         // Now at `cur.level() == 2` (`Q_2 / 2 ~ 2^59`): graft scale to `target_scale * q_1` and `ModDown(q_1)` -> level `1`!
         let lvl = cur.level();
-        let q_top = self.eng.ring.pr[lvl - 1].p as f64;
-        let ratio = (target_scale * q_top) / cur.scale;
-        let s_int = ratio.round().max(1.0) as i128;
-        let sf = s_int as f64;
+        let (s_int, raw_meta) = self.egress_graft_meta(&cur.meta(), target_scale);
         let ring = self.eng.ring;
         let b: Vec<Vec<u64>> = (0..lvl)
             .map(|j| {
@@ -1934,16 +2019,7 @@ impl<'r> PartialUpliftServer<'r> {
                 cur.ct.a[j].iter().map(|&v| pr.ctx().mul(v, sm)).collect()
             })
             .collect();
-        let raw_se = cur.slot_err_bound * sf;
-        let raw = CkksChannelCt {
-            ct: RVecCt { k: cur.ct.k, b, a, seed_a: None },
-            seq_len: cur.seq_len,
-            scale: cur.scale * sf,
-            slot_msg_bound: cur.slot_msg_bound,
-            slot_err_bound: raw_se,
-            err_bound: (cur.err_bound * sf).min(self.eng.enc.phi_inv_inf_norm() * raw_se),
-            s_can_bound: cur.s_can_bound,
-        };
+        let raw = CkksChannelCt::with_meta(RVecCt { k: cur.ct.k, b, a, seed_a: None }, raw_meta);
         if self.eng.check_modulus_budget(&raw).is_err() {
             // If worst-case tracked `err_bound` at level 2 is very large while empirical error is small,
             // return `cur` at level 2 cleanly? No — scale `raw` down via `rescale` at `s_int = 1` first!
@@ -1994,26 +2070,10 @@ impl<'r> PartialUpliftServer<'r> {
         }
         let ring = self.eng.ring;
         let rl = ring.rlen();
-        let lvl = u.level().min(ct_inv_rms.level());
-        if lvl < 2 {
-            return Err(format!("apply_1scalar_inv_rms needs level >= 2, got {lvl}"));
-        }
-        // Broadcast `ct_inv_rms` across `d_model` channels scaled by exact integer-grafted `gamma[c] * unblind_alpha`!
-        let target_scale = u.scale;
-        let q_top = ring.pr[lvl - 1].p as f64;
-        // Scale `g_scale_raw = (target_scale * q_top) / (u.scale * ct_inv_rms.scale)` — when `ct_inv_rms.scale`
-        // is set to `q_top / 4096` (or `default_scale / 4096`), `g_scale_raw ~ 4096` gives 12-bit `gamma`
-        // precision with `1` single `ModDown`! If `g_scale_raw < 256`, encode `gamma` as plaintext polynomial instead.
-        let g_scale_raw = (target_scale * q_top) / (u.scale * ct_inv_rms.scale);
+        let (lvl, gis, inv_meta) = self.inv_rms_broadcast_meta(&u.meta(), &ct_inv_rms.meta(), gamma, unblind_alpha)?;
         let mut b_broad = vec![vec![0u64; d_model * rl]; lvl];
         let mut a_broad = vec![vec![0u64; d_model * rl]; lvl];
-        let mut max_g_int = 1.0f64;
-        let mut max_g_abs = 0.0f64;
-        for c in 0..d_model {
-            let gc = gamma[c] * unblind_alpha;
-            max_g_abs = max_g_abs.max(gc.abs());
-            let gi = (gc * g_scale_raw).round() as i128;
-            max_g_int = max_g_int.max(gi.unsigned_abs() as f64);
+        for (c, &gi) in gis.iter().enumerate() {
             for j in 0..lvl {
                 let pr = &ring.pr[j];
                 let gm = pr.from_i128(gi);
@@ -2024,15 +2084,7 @@ impl<'r> PartialUpliftServer<'r> {
                 }
             }
         }
-        let inv_broad = CkksChannelCt {
-            ct: RVecCt { k: d_model, b: b_broad, a: a_broad, seed_a: None },
-            seq_len: u.seq_len,
-            scale: ct_inv_rms.scale * g_scale_raw,
-            slot_msg_bound: ct_inv_rms.slot_msg_bound * max_g_abs.max(1e-6),
-            slot_err_bound: ct_inv_rms.slot_err_bound * max_g_int,
-            err_bound: ct_inv_rms.err_bound * max_g_int,
-            s_can_bound: ct_inv_rms.s_can_bound,
-        };
+        let inv_broad = CkksChannelCt::with_meta(RVecCt { k: d_model, b: b_broad, a: a_broad, seed_a: None }, inv_meta);
         let u_aligned = self.eng.drop_level_to(u, lvl);
         let mut out = self.eng.bilinear_gate(&u_aligned, &inv_broad, &self.keys.ckks);
         // Exact Cauchy-Schwarz invariant of `RMSNorm`: `|u_c / sqrt(mean(u^2) + eps)| <= sqrt(d_model)`!
@@ -2040,6 +2092,46 @@ impl<'r> PartialUpliftServer<'r> {
         let cs_bound = (d_model as f64).sqrt() * max_gamma.max(1e-6);
         out.slot_msg_bound = out.slot_msg_bound.min(cs_bound);
         Ok(out)
+    }
+
+    /// The common level, the per-channel graft integers `round(gamma[c] * alpha * g_scale_raw)`, and the bookkeeping of
+    /// the `d_model`-channel broadcast of a `1`-channel `inv_rms` ciphertext in [`Self::apply_1scalar_inv_rms`].
+    pub(crate) fn inv_rms_broadcast_meta(
+        &self,
+        u: &CtMeta,
+        inv: &CtMeta,
+        gamma: &[f64],
+        unblind_alpha: f64,
+    ) -> Result<(usize, Vec<i128>, CtMeta), String> {
+        let lvl = u.level.min(inv.level);
+        if lvl < 2 {
+            return Err(format!("apply_1scalar_inv_rms needs level >= 2, got {lvl}"));
+        }
+        // Scale `g_scale_raw = (target_scale * q_top) / (u.scale * inv.scale)`: with `inv.scale ~ q_top / 4096`,
+        // `g_scale_raw ~ 4096` gives `gamma` 12 bits of precision under one `ModDown`.
+        let q_top = self.eng.ring.pr[lvl - 1].p as f64;
+        let g_scale_raw = (u.scale * q_top) / (u.scale * inv.scale);
+        let mut max_g_int = 1.0f64;
+        let mut max_g_abs = 0.0f64;
+        let mut gis = Vec::with_capacity(gamma.len());
+        for &g in gamma {
+            let gc = g * unblind_alpha;
+            max_g_abs = max_g_abs.max(gc.abs());
+            let gi = (gc * g_scale_raw).round() as i128;
+            max_g_int = max_g_int.max(gi.unsigned_abs() as f64);
+            gis.push(gi);
+        }
+        let m = CtMeta {
+            k: gamma.len(),
+            level: lvl,
+            seq_len: u.seq_len,
+            scale: inv.scale * g_scale_raw,
+            slot_msg_bound: inv.slot_msg_bound * max_g_abs.max(1e-6),
+            slot_err_bound: inv.slot_err_bound * max_g_int,
+            err_bound: inv.err_bound * max_g_int,
+            s_can_bound: inv.s_can_bound,
+        };
+        Ok((lvl, gis, m))
     }
 
     /// **0-RTT Server-Side 1-Scalar `inv_sqrt` Refresh** (`Newton-Raphson` on the 1 single scalar
@@ -2755,6 +2847,46 @@ mod tests {
         let acc = AccuracyMetrics::compute(&got, &want);
         assert!(acc.max_abs_err < 8e-2, "subring uplift max_err = {:.3e}", acc.max_abs_err);
         assert!(acc.cosine_similarity > 0.997, "subring uplift cos = {:.6}", acc.cosine_similarity);
+    }
+
+    /// The ingress floor: `(2048, 264)` passes, a smaller `n_sub` or `h` fails, and a production client refuses
+    /// the old `h = 32` ingress and any `n_sub < 2048` subring before generating keys. The `h = 264` preset strips
+    /// every wrap up to `K = 40` to `< 2e-4` with a `< 2^-33` clip bound per 16-channel ciphertext.
+    #[test]
+    fn ingress_pq_floor_refuses_sparse_and_subring_production_keys() {
+        assert!(ingress_meets_pq_floor(2048, 264));
+        assert!(ingress_meets_pq_floor(2048, 1365));
+        assert!(!ingress_meets_pq_floor(2048, 256));
+        assert!(!ingress_meets_pq_floor(2048, 32));
+        assert!(!ingress_meets_pq_floor(1024, 682));
+        assert!(!ingress_meets_pq_floor(256, 256));
+
+        let profile = SingleServerProfile::standard128_deep(18, 3, false).unwrap();
+        let ring = profile.build_ring();
+        let eng = CkksEngine::new(&ring);
+        let seeds = SeedSource::FixedForBenchmark(b"ingress-floor");
+        let plans = [CoeffToSlotWPlan::default()];
+        for (n_sub, h) in [(2048, 32), (2048, 263), (256, 32), (1024, 264)] {
+            let err = OneShotUpliftClient::new_subring(&eng, profile, ProfilePolicy::ProductionOnly, h, n_sub, 1, &plans, &seeds)
+                .err()
+                .expect("below-floor ingress must be refused");
+            assert!(err.contains("below the"), "{err}");
+        }
+        let err = OneShotUpliftClient::new(&eng, profile, ProfilePolicy::ProductionOnly, 32, 1, &seeds).err().unwrap();
+        assert!(err.contains("below the"), "{err}");
+
+        let spec = WrapStripSpec::for_ingress_floor_h264();
+        assert_eq!((spec.max_wrap(), spec.mul_depth()), (40, 11));
+        assert!(uplift_block_limbs(&spec, 2) <= 17);
+        let eps = 1.0 / GAP_FULL_DENOM;
+        for i in -40i64..=40 {
+            for j in 0..=40 {
+                let x = i as f64 - eps + 2.0 * eps * j as f64 / 40.0;
+                let want = (2.0 * PI * x).sin() / (2.0 * PI);
+                assert!((spec.eval_clear(x) - want).abs() < 2e-4, "x = {x}");
+            }
+        }
+        assert!(wrap_clip_log2_bound(INGRESS_MIN_H, 40, 16 * 18 * 2048) < -33.0);
     }
 
     #[test]

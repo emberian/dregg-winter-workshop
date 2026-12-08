@@ -55,6 +55,9 @@ const SPV_GEMM_I8_32: &[u8] = include_bytes!("../shaders/fhe/gemm_i8_32.spv");
 const SPV_BCONV32: &[u8] = include_bytes!("../shaders/fhe/bconv32.spv");
 const SPV_KS32: &[u8] = include_bytes!("../shaders/fhe/ks32.spv");
 const SPV_XOF_A32: &[u8] = include_bytes!("../shaders/fhe/xof_a32.spv");
+const SPV_PW32: &[u8] = include_bytes!("../shaders/fhe/pw32.spv");
+const SPV_AUTO32: &[u8] = include_bytes!("../shaders/fhe/auto32.spv");
+const SPV_KS_R32: &[u8] = include_bytes!("../shaders/fhe/ks_r32.spv");
 
 /// Offsets inside one prime's table block (`shaders/fhe/common.glsl` & `common32.glsl`).
 const TAB_NINV: usize = 3;
@@ -364,6 +367,12 @@ pub struct GpuFhe<'r> {
     p_bconv32: PipeId,
     p_ks32: PipeId,
     p_xof32: PipeId,
+    /// Generic-`L` 30-bit key switching: pointwise ops, Galois gather, and the `R`-key inner product.
+    p_pw32: PipeId,
+    p_auto32: PipeId,
+    p_ksr32: PipeId,
+    /// `galois_index(j, h, .)` tables on the device, by `(j, h)`.
+    perm32: BTreeMap<(usize, usize), DVec32>,
     /// Super-strip height (in row tiles) for 2D Infinity-Cache swizzling in `gemm_pt` / `gemm_pt32`.
     pub gemm_pt_swizzle: u32,
     /// Freed 64-bit device vectors by length, reused by [`Self::alloc`].
@@ -426,6 +435,9 @@ impl<'r> GpuFhe<'r> {
         let p_bconv32 = vk.add_pipeline(&spv_words(SPV_BCONV32), 3, 16)?;
         let p_ks32 = vk.add_pipeline(&spv_words(SPV_KS32), 6, 16)?;
         let p_xof32 = vk.add_pipeline(&spv_words(SPV_XOF_A32), 1, 112)?;
+        let p_pw32 = vk.add_pipeline(&spv_words(SPV_PW32), 4, 36)?;
+        let p_auto32 = vk.add_pipeline(&spv_words(SPV_AUTO32), 4, 24)?;
+        let p_ksr32 = vk.add_pipeline(&spv_words(SPV_KS_R32), 7, 20)?;
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
@@ -442,7 +454,7 @@ impl<'r> GpuFhe<'r> {
             p_bconv, p_bconv_i8, fuse_ip: false, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(),
             gemm_i8_tile: (32, 16), p_gemm_pt, gemm_pt_tile: (64, 32), int8_unavailable, p_extract, p_ip_r, p_out,
             p_bsgs, tab32, p_ntt32, p_slot32, p_gemm_pt32, p_gemm_i8_32, p_bconv32, p_ks32, p_xof32,
-            gemm_pt_swizzle: 8, pool: BTreeMap::new(), pool32: BTreeMap::new(), tile_rows: DEG_W * ring.n,
+            p_pw32, p_auto32, p_ksr32, perm32: BTreeMap::new(), gemm_pt_swizzle: 8, pool: BTreeMap::new(), pool32: BTreeMap::new(), tile_rows: DEG_W * ring.n,
             col_strip: 8, row_strip: 1, batch_labels: None, last_batch_barriers: 0, last_batch_gpu_ms: 0.0,
             a_tile: None, prof: Profile::default(), skip: Vec::new(), uploaded_bytes: 0,
         })
@@ -3740,6 +3752,325 @@ impl GpuFhe<'_> {
     }
 }
 
+// ============================================================================
+// Generic-`L` 30-bit RNS Key Switching on the Device (`pw32`, `auto32`, `ks_r32`)
+// ============================================================================
+
+/// `pw32.comp` modes (see the shader header).
+pub mod pw32 {
+    pub const ADD: u32 = 0;
+    pub const SUB: u32 = 1;
+    pub const MULADD_C: u32 = 2;
+    pub const SCALE_C: u32 = 3;
+    pub const MULADD_V: u32 = 4;
+    pub const MUL_V: u32 = 5;
+    pub const CONVERT: u32 = 6;
+    pub const MD_FIN: u32 = 7;
+    pub const NEG: u32 = 8;
+    pub const COPY: u32 = 9;
+    pub const ZERO: u32 = 10;
+    pub const MULADD_VC: u32 = 11;
+    pub const DOT_CH: u32 = 12;
+    pub const BCAST: u32 = 13;
+}
+
+/// CPU 64-bit Montgomery residues (`C127Ring` storage) to the device's 32-bit Montgomery form of the same
+/// residue: `x 2^64 -> x 2^32` is one 32-bit Montgomery reduction (`v < p < 2^30`).
+pub fn mont64_to_dev32(v: &[u64], p: u64) -> Vec<u32> {
+    let (mu, _) = mont32_params(p as u32);
+    v.iter().map(|&x| from_mont32(x as u32, p as u32, mu)).collect()
+}
+
+/// Inverse of [`mont64_to_dev32`].
+pub fn dev32_to_mont64(v: &[u32], p: u64) -> Vec<u64> {
+    v.iter().map(|&x| to_mont32(x, p as u32) as u64).collect()
+}
+
+/// The 32-bit Montgomery form of a plain residue `x < p`.
+pub fn mont32_of(x: u64, p: u64) -> u32 {
+    to_mont32((x % p) as u32, p as u32)
+}
+
+/// An `R`-sized key-switching key ([`KsKey`], [`KeyShape::R`]) on the device: `b[i][kj]`, `a[i][kj]` over the key's
+/// own `Q P` basis (`kj` as in `KsLayout::key_pos`), in 32-bit Montgomery form.
+pub struct DevRKey32 {
+    pub layout: crate::c127_ctct_lora::KsLayout,
+    pub b: Vec<Vec<DVec32>>,
+    pub a: Vec<Vec<DVec32>>,
+}
+
+impl DevRKey32 {
+    /// Position of `Q P` position `pos` of a level-`lvl` ciphertext inside the key's basis.
+    fn key_pos(&self, lvl: usize, pos: usize) -> usize {
+        if pos < lvl { pos } else { self.layout.top() + pos - lvl }
+    }
+}
+
+const NO_TAB32: &str = "30-bit uint32 GPU pipelines require Chain::rns30 (all primes < 2^30)";
+
+impl GpuFhe<'_> {
+    /// One `pw32.comp` pass over `d` (modulo ring prime `jd`); `s` is modulo ring prime `js` (`CONVERT` only differs),
+    /// `v` is read at `g mod v.len`. Unused operands may be `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pw32(
+        &mut self,
+        label: &'static str,
+        mode: u32,
+        d: &DVec32,
+        s: Option<&DVec32>,
+        v: Option<&DVec32>,
+        jd: usize,
+        js: usize,
+        c_s: u32,
+        c_d: u32,
+        flags: u32,
+    ) -> Result<(), String> {
+        if s.is_some_and(|s| s.len != d.len) {
+            return Err(format!("pw32 {label}: operand lengths differ"));
+        }
+        let vlen = v.map_or(1, |v| v.len);
+        if v.is_some_and(|v| v.len == 0 || d.len % v.len != 0) {
+            return Err(format!("pw32 {label}: broadcast length {vlen} does not divide {}", d.len));
+        }
+        self.pw32_raw(label, mode, d, s, v, jd, js, c_s, c_d, flags, vlen)
+    }
+
+    /// `d += sum_{c < k} s_c v_c` over `k` channels of `rl` points each (`pw32` `DOT_CH`; `d` holds one channel).
+    pub fn dot_ch32(&mut self, j: usize, d: &DVec32, s: &DVec32, v: &DVec32, k: usize, accumulate: bool) -> Result<(), String> {
+        if s.len != v.len || s.len != k * d.len {
+            return Err(format!("dot_ch32: {} / {} words for {k} channels of {}", s.len, v.len, d.len));
+        }
+        self.pw32_raw("dot_ch32", pw32::DOT_CH, d, Some(s), Some(v), j, j, accumulate as u32, 0, k as u32, 1)
+    }
+
+    /// `d[c rl + i] = s[i] v[c]`: one `R` element times a per-channel constant (`pw32` `BCAST`).
+    pub fn bcast32(&mut self, j: usize, d: &DVec32, s: &DVec32, v: &DVec32) -> Result<(), String> {
+        if s.len == 0 || d.len != s.len * v.len {
+            return Err(format!("bcast32: {} words from {} x {}", d.len, s.len, v.len));
+        }
+        self.pw32_raw("bcast32", pw32::BCAST, d, Some(s), Some(v), j, j, 0, 0, 0, s.len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pw32_raw(
+        &mut self,
+        label: &'static str,
+        mode: u32,
+        d: &DVec32,
+        s: Option<&DVec32>,
+        v: Option<&DVec32>,
+        jd: usize,
+        js: usize,
+        c_s: u32,
+        c_d: u32,
+        flags: u32,
+        vlen: usize,
+    ) -> Result<(), String> {
+        let (gx, groups) = Self::grid(d.len, 64);
+        let push = Push::default().u32s(&[d.len as u32, gx, mode, self.pb(jd), self.pb(js), c_s, c_d, flags, vlen as u32]);
+        let Some(tab32) = &self.tab32 else { return Err(NO_TAB32.into()) };
+        let sb = s.map_or(&d.buf, |x| &x.buf);
+        let vb = v.map_or(&d.buf, |x| &x.buf);
+        let bufs = [&d.buf, sb, vb, tab32];
+        dispatch_rw!(self, label, self.p_pw32, &bufs, 1u32 << 0, &push.0, groups)
+    }
+
+    /// A zeroed device vector.
+    pub fn zeros32(&mut self, len: usize) -> Result<DVec32, String> {
+        let v = self.alloc32(len)?;
+        self.pw32("zero32", pw32::ZERO, &v, None, None, 0, 0, 0, 0, 0)?;
+        Ok(v)
+    }
+
+    /// A device copy of `v`.
+    pub fn copy32(&mut self, v: &DVec32) -> Result<DVec32, String> {
+        let out = self.alloc32(v.len)?;
+        self.pw32("copy32", pw32::COPY, &out, Some(v), None, 0, 0, 0, 0, 0)?;
+        Ok(out)
+    }
+
+    /// Coefficients to the evaluation domain of `k` `R` elements modulo ring prime `j` (`C127Ring::fwd_r`).
+    pub fn fwd32(&mut self, j: usize, v: &DVec32) -> Result<(), String> {
+        let n = self.ring.n;
+        self.slot32("slot32", j, v, n, false)?;
+        self.ntt32("ntt32_rows", j, v, false, false)
+    }
+
+    /// Evaluation domain to coefficients (`C127Ring::inv_r`).
+    pub fn inv32(&mut self, j: usize, v: &DVec32) -> Result<(), String> {
+        let n = self.ring.n;
+        self.ntt32("ntt32_rows", j, v, false, true)?;
+        self.slot32("slot32", j, v, n, true)
+    }
+
+    /// The device table `perm[x] = galois_index(j, h, x)`, uploaded once per `(j, h)`.
+    fn perm32(&mut self, j: usize, h: usize) -> Result<(), String> {
+        if !self.perm32.contains_key(&(j, h)) {
+            let n = self.ring.n;
+            let perm: Vec<u32> = (0..n).map(|x| if h == 1 { x as u32 } else { self.ring.galois_index(j, h, x) as u32 }).collect();
+            let d = self.upload32(&perm)?;
+            self.perm32.insert((j, h), d);
+        }
+        Ok(())
+    }
+
+    /// `dst (+)= tau(src)` modulo ring prime `j` for `tau = (X -> X^h, W -> sigma^rot(W))` (`automorphism_eval`).
+    pub fn auto32(&mut self, j: usize, dst: &DVec32, src: &DVec32, (h, rot): (usize, usize), accumulate: bool) -> Result<(), String> {
+        if dst.len != src.len || dst.len % self.ring.rlen() != 0 {
+            return Err(format!("auto32: lengths {} / {}", dst.len, src.len));
+        }
+        self.perm32(j, h)?;
+        let (gx, groups) = Self::grid(dst.len, 64);
+        let push = Push::default().u32s(&[dst.len as u32, gx, self.ring.n as u32, (rot % DEG_W) as u32, self.pb(j), accumulate as u32]);
+        let Some(tab32) = &self.tab32 else { return Err(NO_TAB32.into()) };
+        let perm = &self.perm32[&(j, h)].buf;
+        dispatch_rw!(self, "auto32", self.p_auto32, &[&dst.buf, &src.buf, perm, tab32], 1u32 << 0, &push.0, groups)
+    }
+
+    /// Uploads an `R`-sized key ([`KeyShape::R`]) in 32-bit Montgomery form.
+    pub fn upload_rkey32(&mut self, key: &KsKey) -> Result<DevRKey32, String> {
+        if key.shape != KeyShape::R {
+            return Err("upload_rkey32 needs an R-sized key".into());
+        }
+        let primes = key.primes();
+        let mut b = Vec::with_capacity(key.b.len());
+        let mut a = Vec::with_capacity(key.b.len());
+        for i in 0..key.b.len() {
+            let mut bi = Vec::with_capacity(primes.len());
+            let mut ai = Vec::with_capacity(primes.len());
+            for (kj, &j) in primes.iter().enumerate() {
+                let p = self.ring.pr[j].p;
+                bi.push(self.upload32(&mont64_to_dev32(&key.b[i][kj], p))?);
+                ai.push(self.upload32(&mont64_to_dev32(&key.a_r[i][kj], p))?);
+            }
+            b.push(bi);
+            a.push(ai);
+        }
+        Ok(DevRKey32 { layout: key.layout.clone(), b, a })
+    }
+
+    pub fn free_rkey32(&mut self, key: DevRKey32) {
+        for v in key.b.into_iter().chain(key.a).flatten() {
+            self.free32(v);
+        }
+    }
+
+    /// Digits of `c` (level `c.len()`, evaluation domain) over the `Q P` basis of `layout`
+    /// (`C127Ring::mod_up` for one-prime digits): `[digit][position in layout.qp(lvl)]`.
+    pub fn mod_up32(&mut self, c: &[DVec32], layout: &crate::c127_ctct_lora::KsLayout) -> Result<Vec<Vec<DVec32>>, String> {
+        let lvl = c.len();
+        let groups = layout.at(lvl);
+        if groups.iter().any(|&(s, e)| e != s + 1) {
+            return Err("mod_up32 supports one-prime digits (KsLayout::per_prime)".into());
+        }
+        let qp = layout.qp(lvl);
+        let mut out = Vec::with_capacity(groups.len());
+        for (i, _) in groups {
+            let coef = self.copy32(&c[i])?;
+            self.inv32(i, &coef)?;
+            let one_i = mont32_of(1, self.ring.pr[i].p);
+            let mut row = Vec::with_capacity(qp.len());
+            for &j in &qp {
+                if j == i {
+                    row.push(self.copy32(&c[i])?);
+                    continue;
+                }
+                let d = self.alloc32(coef.len)?;
+                let one_j = mont32_of(1, self.ring.pr[j].p);
+                self.pw32("modup_convert32", pw32::CONVERT, &d, Some(&coef), None, j, i, one_i, one_j, 0)?;
+                self.fwd32(j, &d)?;
+                row.push(d);
+            }
+            self.free32(coef);
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    pub fn free_digits32(&mut self, digits: Vec<Vec<DVec32>>) {
+        for v in digits.into_iter().flatten() {
+            self.free32(v);
+        }
+    }
+
+    /// `(u - delta) / P` over the data primes (`C127Ring::mod_down`): `u` is over `0..lvl` followed by `specials`
+    /// (ring prime indices); consumes `u`.
+    pub fn mod_down32(&mut self, mut u: Vec<DVec32>, specials: &[usize], tmul: u64) -> Result<Vec<DVec32>, String> {
+        let k = specials.len();
+        if k == 0 || u.len() <= k {
+            return Err(format!("mod_down32: {} components for {k} special primes", u.len()));
+        }
+        let lvl = u.len() - k;
+        let sp: Vec<u64> = specials.iter().map(|&j| self.ring.pr[j].p).collect();
+        let phat_mod = |i: usize, m: u64| (0..k).filter(|&o| o != i).fold(1u64, |acc, o| mulmod(acc, sp[o] % m, m));
+        let rs: Vec<DVec32> = u.drain(lvl..).collect();
+        for (i, r) in rs.iter().enumerate() {
+            self.inv32(specials[i], r)?;
+        }
+        let ws_c: Vec<u32> = (0..k)
+            .map(|i| mont32_of(mulmod(invmod(tmul % sp[i], sp[i]), invmod(phat_mod(i, sp[i]), sp[i]), sp[i]), sp[i]))
+            .collect();
+        for (j, uj) in u.iter().enumerate() {
+            let p = self.ring.pr[j].p;
+            let delta = self.alloc32(uj.len)?;
+            for i in 0..k {
+                let coef = mont32_of(mulmod(tmul % p, phat_mod(i, p), p), p);
+                self.pw32("moddown_delta32", pw32::CONVERT, &delta, Some(&rs[i]), None, j, specials[i], ws_c[i], coef, (i > 0) as u32)?;
+            }
+            self.fwd32(j, &delta)?;
+            let pmod = sp.iter().fold(1u64, |acc, &q| mulmod(acc, q % p, p));
+            let pinv = mont32_of(invmod(pmod, p), p);
+            self.pw32("moddown_fin32", pw32::MD_FIN, uj, Some(&delta), None, j, j, 0, pinv, 0)?;
+            self.free32(delta);
+        }
+        for r in rs {
+            self.free32(r);
+        }
+        Ok(u)
+    }
+
+    /// `u_0 += <tau(digits), b>`, `u_1 += <tau(digits), a>` over the `Q P` basis of a level-`lvl` ciphertext, any
+    /// digit count (`C127Ring::ks_acc_rkey` with one key for every element).
+    pub fn ks_acc_rkey32(
+        &mut self,
+        digits: &[Vec<DVec32>],
+        lvl: usize,
+        (h, rot): (usize, usize),
+        key: &DevRKey32,
+        u: &[Vec<DVec32>; 2],
+    ) -> Result<(), String> {
+        let qp = key.layout.qp(lvl);
+        if digits.len() != key.layout.at(lvl).len() || u[0].len() != qp.len() || u[1].len() != qp.len() {
+            return Err(format!("ks_acc_rkey32: {} digits, {} accumulator primes for level {lvl}", digits.len(), u[0].len()));
+        }
+        for &j in &qp {
+            self.perm32(j, h)?;
+        }
+        let n = self.ring.n;
+        for (i, di) in digits.iter().enumerate() {
+            for (pos, &j) in qp.iter().enumerate() {
+                let kj = key.key_pos(lvl, pos);
+                let d = &di[pos];
+                let (gx, groups) = Self::grid(d.len, 64);
+                let push = Push::default().u32s(&[d.len as u32, gx, n as u32, (rot % DEG_W) as u32, self.pb(j)]);
+                let Some(tab32) = &self.tab32 else { return Err(NO_TAB32.into()) };
+                let perm = &self.perm32[&(j, h)].buf;
+                let bufs = [&d.buf, &key.b[i][kj].buf, &key.a[i][kj].buf, &u[0][pos].buf, &u[1][pos].buf, perm, tab32];
+                dispatch_rw!(self, "ks_r32", self.p_ksr32, &bufs, (1u32 << 3) | (1u32 << 4), &push.0, groups)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Zeroed `Q P` accumulators of `len` words per prime for a level-`lvl` ciphertext with `n_sp` special primes.
+    pub fn zero_qp32(&mut self, len: usize, lvl: usize, n_sp: usize) -> Result<[Vec<DVec32>; 2], String> {
+        let mk = |g: &mut Self| -> Result<Vec<DVec32>, String> { (0..lvl + n_sp).map(|_| g.zeros32(len)).collect() };
+        let u0 = mk(self)?;
+        let u1 = mk(self)?;
+        Ok([u0, u1])
+    }
+}
+
 /// Bit-exact gate and benchmark suite for the 30-bit `uint32` GPU FHE datapath (`ntt32`, `slot32`,
 /// `gemm_pt32`, `gemm_i8_32`, `bconv32`, `ks32`, `xof_a32`) and upgraded 54-bit `gemm_pt` + hazard barriers.
 pub mod rns30_gpu {
@@ -4062,7 +4393,7 @@ mod rns30_gpu_tests {
     #[test]
     fn embedded_spirv_modules_are_at_most_version_1_5() {
         use super::*;
-        let embedded: [(&str, &[u8]); 26] = [
+        let embedded: [(&str, &[u8]); 29] = [
             ("ntt", SPV_NTT),
             ("ntt_from", SPV_NTT_FROM),
             ("ntt_md", SPV_NTT_MD),
@@ -4089,6 +4420,9 @@ mod rns30_gpu_tests {
             ("bconv32", SPV_BCONV32),
             ("ks32", SPV_KS32),
             ("xof_a32", SPV_XOF_A32),
+            ("pw32", SPV_PW32),
+            ("auto32", SPV_AUTO32),
+            ("ks_r32", SPV_KS_R32),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/fhe");
         let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
