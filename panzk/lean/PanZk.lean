@@ -140,6 +140,7 @@ import PanZk.Bushel.TabRefinement
 import PanZk.Bushel.TabFloorInstance
 import PanZk.Bushel.CompiledFloor
 import PanZk.Bushel.ZkTlsProvenance
+import PanZk.Bushel.AgentContinuation
 import PanZk.HolMeta.BaseDischarge
 import PanZk.ZkHol.Arena
 import PanZk.ZkHol.SubstMemo
@@ -161,3 +162,6 @@ import PanZk.Authmesh.OnionStampSlabEmit
 import PanZk.Authmesh.PoolSpendSlabEmit
 import PanZk.Bushel.HolDerivExport
 import PanZk.ZkTls.ChaChaPolyEmit
+import PanZk.ZkTls.HkdfSha256Emit
+import PanZk.ZkTls.JsonStringByteEmit
+import PanZk.ZkTls.HttpHeaderValueEmit

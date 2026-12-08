@@ -34,6 +34,7 @@ use crate::bushel_host::{Digest50, FloorChecker, MethodEntry, digest50, table_di
 use crate::zkhol::Dag;
 use crate::zkhol_circuit::{ZkHolCircuit, ZkHolError};
 use crate::zklean::{ZkLeanCircuit, ZkLeanError, ZkLeanTables};
+use dsig_binfield::BinZkProfile;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::slab_circuit::SlabCircuitProof;
 
@@ -335,35 +336,68 @@ impl ZkLeanFloor {
     }
 
     /// Prove the statement the tables `tab` are a witness of and certify a table of `methods`
-    /// naming its code. Refuses tables of a statement the floor does not admit.
+    /// naming its code, at [`FLOOR_PROFILE`]. Refuses tables of a statement the floor does not admit.
     pub fn certify(&self, tab: &ZkLeanTables, methods: &[MethodShape], seed: [u8; 32]) -> Result<FloorCert, ZkLeanError> {
+        self.certify_with_profile(FLOOR_PROFILE, tab, methods, seed)
+    }
+
+    /// [`Self::certify`] at `profile`. Only a checker built at the same profile
+    /// ([`ZkLeanFloorChecker::with_profile`]) takes the certificate.
+    pub fn certify_with_profile(
+        &self,
+        profile: BinZkProfile,
+        tab: &ZkLeanTables,
+        methods: &[MethodShape],
+        seed: [u8; 32],
+    ) -> Result<FloorCert, ZkLeanError> {
         let s = self
             .statements
             .iter()
             .find(|s| s.pub_io == tab.pub_io)
             .ok_or(ZkLeanError::Artifact("the tables prove a statement the floor does not admit"))?;
-        let proof = s.circuit.prove_in(ZKLEAN_FLOOR_CONTEXT, tab, seed)?;
+        let proof = s.circuit.prove_with(ZKLEAN_FLOOR_CONTEXT, profile, tab, seed)?;
         Ok(FloorCert { table: table_naming(self.circuit_for(&s.commitment), methods), proof })
     }
 
-    fn accepts(&self, vk: &Digest50, cert: &FloorCert) -> bool {
+    fn accepts(&self, vk: &Digest50, cert: &FloorCert, profile: BinZkProfile) -> bool {
         let Some(c) = cert.named_circuit(vk) else { return false };
         let Some(s) = self.statements.iter().find(|s| self.circuit_for(&s.commitment) == c) else {
             return false;
         };
-        s.circuit.verify_in(ZKLEAN_FLOOR_CONTEXT, &s.pub_io, &cert.proof).is_ok()
+        s.circuit.verify_with(ZKLEAN_FLOOR_CONTEXT, profile, &s.pub_io, &cert.proof).is_ok()
     }
 }
 
-/// A [`FloorChecker`] over ZkLean floors.
-#[derive(Default)]
+/// The security profile floor certificates are proved and checked at unless a checker is built
+/// with another one.
+pub const FLOOR_PROFILE: BinZkProfile = BinZkProfile::Standard128;
+
+/// A [`FloorChecker`] over ZkLean floors. It verifies every certificate at its own profile,
+/// [`FLOOR_PROFILE`] unless built by [`Self::with_profile`]; a certificate proved at another
+/// profile is refused.
 pub struct ZkLeanFloorChecker {
     floors: Vec<ZkLeanFloor>,
+    profile: BinZkProfile,
+}
+
+impl Default for ZkLeanFloorChecker {
+    fn default() -> Self {
+        Self::with_profile(FLOOR_PROFILE)
+    }
 }
 
 impl ZkLeanFloorChecker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A checker at `profile`. `Everyday80` is for tests that need small, fast proofs.
+    pub fn with_profile(profile: BinZkProfile) -> Self {
+        ZkLeanFloorChecker { floors: Vec::new(), profile }
+    }
+
+    pub fn profile(&self) -> BinZkProfile {
+        self.profile
     }
 
     /// Add a floor; returns its digest.
@@ -383,7 +417,7 @@ impl FloorChecker for ZkLeanFloorChecker {
         let (Some(f), Some(cert)) = (self.floor(floor), FloorCert::from_bytes(cert)) else {
             return false;
         };
-        f.accepts(vk, &cert)
+        f.accepts(vk, &cert, self.profile)
     }
 }
 
@@ -421,26 +455,56 @@ impl ZkHolFloor {
     }
 
     /// Prove that step `target` of `d` derives the floor's sequent and certify a table of
-    /// `methods` naming the floor's code.
+    /// `methods` naming the floor's code, at [`FLOOR_PROFILE`].
     pub fn certify(&self, d: &Dag, target: u32, methods: &[MethodShape], seed: [u8; 32]) -> Result<FloorCert, ZkHolError> {
-        let proof = self.circuit.prove_in(ZKHOL_FLOOR_CONTEXT, d, target, seed)?;
+        self.certify_with_profile(FLOOR_PROFILE, d, target, methods, seed)
+    }
+
+    /// [`Self::certify`] at `profile`. Only a checker built at the same profile
+    /// ([`ZkHolFloorChecker::with_profile`]) takes the certificate.
+    pub fn certify_with_profile(
+        &self,
+        profile: BinZkProfile,
+        d: &Dag,
+        target: u32,
+        methods: &[MethodShape],
+        seed: [u8; 32],
+    ) -> Result<FloorCert, ZkHolError> {
+        let proof = self.circuit.prove_with(ZKHOL_FLOOR_CONTEXT, profile, d, target, seed)?;
         Ok(FloorCert { table: table_naming(self.circuit_name(), methods), proof })
     }
 
-    fn accepts(&self, vk: &Digest50, cert: &FloorCert) -> bool {
-        cert.named_circuit(vk) == Some(self.circuit_name()) && self.circuit.verify_in(ZKHOL_FLOOR_CONTEXT, &cert.proof).is_ok()
+    fn accepts(&self, vk: &Digest50, cert: &FloorCert, profile: BinZkProfile) -> bool {
+        cert.named_circuit(vk) == Some(self.circuit_name())
+            && self.circuit.verify_with(ZKHOL_FLOOR_CONTEXT, profile, &cert.proof).is_ok()
     }
 }
 
-/// A [`FloorChecker`] over zkHOL floors.
-#[derive(Default)]
+/// A [`FloorChecker`] over zkHOL floors, verifying every certificate at its own profile like
+/// [`ZkLeanFloorChecker`].
 pub struct ZkHolFloorChecker {
     floors: Vec<ZkHolFloor>,
+    profile: BinZkProfile,
+}
+
+impl Default for ZkHolFloorChecker {
+    fn default() -> Self {
+        Self::with_profile(FLOOR_PROFILE)
+    }
 }
 
 impl ZkHolFloorChecker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A checker at `profile`. `Everyday80` is for tests that need small, fast proofs.
+    pub fn with_profile(profile: BinZkProfile) -> Self {
+        ZkHolFloorChecker { floors: Vec::new(), profile }
+    }
+
+    pub fn profile(&self) -> BinZkProfile {
+        self.profile
     }
 
     /// Add a floor; returns its digest.
@@ -460,6 +524,6 @@ impl FloorChecker for ZkHolFloorChecker {
         let (Some(f), Some(cert)) = (self.floor(floor), FloorCert::from_bytes(cert)) else {
             return false;
         };
-        f.accepts(vk, &cert)
+        f.accepts(vk, &cert, self.profile)
     }
 }

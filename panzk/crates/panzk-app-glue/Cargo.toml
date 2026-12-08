@@ -1,0 +1,12 @@
+[package]
+name = "panzk-app-glue"
+description = "Pancake app-glue (pub/sec declarations, angelic witnesses, typed coprocessor FFI) and zero-copy slice decoders over one binary VOLE-in-the-head witness table"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsig-realcrypto = { workspace = true }
+panzk-xorand = { path = "../panzk-xorand" }
+panzk-voleith = { path = "../panzk-voleith" }

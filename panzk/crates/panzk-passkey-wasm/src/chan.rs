@@ -55,6 +55,9 @@ pub const SNAPSHOT_LATCH_INFO: &[u8] = b"DRGCHN/SNAP-LATCH-KEY/v1";
 pub const SNAPSHOT_LATCH_DOMAIN: &[u8] = b"DRGCHN/SNAP-LATCH/v1";
 pub const TAB_PAYSEED_INFO: &[u8] = b"DRGTAB/PAYSEED/v1";
 
+/// Magic of a sealed session snapshot. It and the `DRGSNAP2/*` domains below are two schemes, not
+/// two revisions of one: `DRGSNAP1` is the `prf`-sealed, rollback-latched snapshot this vault
+/// restores; `DRGSNAP2` is the belt-latched TEE-quorum floor and commit.
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DRGSNAP1";
 pub const SNAPSHOT_VERSION: u8 = 1;
 pub const SNAPSHOT_AAD_DOMAIN: &[u8] = b"DRGCHN/SNAPSHOT-AAD/v1";

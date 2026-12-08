@@ -2,6 +2,7 @@
 //! of `PanZk.ZkLean.UpgradeFloor.FloorStatement code` (the code refines the floor and keeps every
 //! tab live), and zkHOL proofs of the same gate's case table.
 
+use dsig_binfield::BinZkProfile;
 use dsig_realcrypto::sha256::sha256;
 use panzk_zkvm::bushel_host::*;
 use panzk_zkvm::floor_checker::*;
@@ -311,6 +312,31 @@ fn zklean_floor_checker_verifies_and_binds() {
     assert!(!checker.check(&vk, &digest, &trailing), "trailing bytes");
 }
 
+/// A checker verifies at its own profile, `Standard128` unless built otherwise: a certificate
+/// proved at `Everyday80` is refused by the default checker and taken only by one built at
+/// `Everyday80`, which in turn refuses a `Standard128` certificate.
+#[test]
+fn zklean_floor_checker_refuses_a_certificate_of_another_profile() {
+    let tab = ZkLeanTables::parse(zklean::DEFAULT_WIT).unwrap();
+    let floor = || ZkLeanFloor::single(zklean::DEFAULT_SLBC, ZkLeanCircuit::default_pinned().unwrap(), tab.pub_io.clone());
+    let digest = floor().digest;
+    let weak = floor().certify_with_profile(BinZkProfile::Everyday80, &tab, METHODS, [6; 32]).unwrap();
+    let strong = floor().certify(&tab, METHODS, [7; 32]).unwrap();
+    assert_eq!(weak.table, strong.table);
+    let vk = table_digest(&weak.table);
+
+    let mut standard = ZkLeanFloorChecker::new();
+    assert_eq!(standard.profile(), BinZkProfile::Standard128);
+    standard.add(floor());
+    assert!(standard.check(&vk, &digest, &strong.to_bytes()));
+    assert!(!standard.check(&vk, &digest, &weak.to_bytes()), "an Everyday80 certificate at a Standard128 checker");
+
+    let mut everyday = ZkLeanFloorChecker::with_profile(BinZkProfile::Everyday80);
+    everyday.add(floor());
+    assert!(everyday.check(&vk, &digest, &weak.to_bytes()));
+    assert!(!everyday.check(&vk, &digest, &strong.to_bytes()), "a Standard128 certificate at an Everyday80 checker");
+}
+
 /// The full upgrade flow with zkHOL proofs of the gate's case table.
 #[test]
 fn zkhol_floor_gates_bushel_upgrades() {
@@ -339,7 +365,7 @@ fn zkhol_floor_gates_bushel_upgrades() {
     // A genuine proof of another sequent (the sample derivation), bound to this floor's name.
     let other = ZkHolCircuit::default_pinned().unwrap();
     let (sd, last) = sample_dag();
-    let proof = other.prove_in(ZKHOL_FLOOR_CONTEXT, &sd, last, [3; 32]).unwrap();
+    let proof = other.prove_with(ZKHOL_FLOOR_CONTEXT, FLOOR_PROFILE, &sd, last, [3; 32]).unwrap();
     let rebound = FloorCert { table: table_naming(floor.circuit_name(), METHODS), proof };
     upgrade_flow(checker, floor_spec, &genesis, &upgrade, &[("a proof of another sequent", rebound)]);
 }
