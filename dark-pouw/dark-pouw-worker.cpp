@@ -77,12 +77,14 @@ constexpr size_t   MAX_TAB_VERIFIERS         = 4096;
 constexpr size_t QAUTH_BODY_BYTES = 120;
 constexpr size_t QAUTH_WIRE_BYTES = QAUTH_BODY_BYTES + 57 + 114;
 constexpr size_t QAUTH_MSG_BYTES = 15 + QAUTH_BODY_BYTES;
-// StreamReceipt "DRGCHN/SRCPT/v1": channel 32 | worker Ed448 pubkey 57 | model_id u64 | layer u32 | rows u32 | seq u64 |
-// min_slot u64 | query_root 32 | ksk_root 32 | y_root 32 | b_star_root 32 | fee u64.
-constexpr size_t STREAM_RECEIPT_BYTES = 32 + 57 + 8 + 4 + 4 + 8 + 8 + 4 * 32 + 8;
-constexpr size_t SIGNED_STREAM_RECEIPT_BYTES = STREAM_RECEIPT_BYTES + 114;
+// StreamReceipt "DRGCHN/SRCPT/v2": channel 32 | worker Ed448 pubkey 57 | model_id u64 | layer u32 | rows u32 | seq u64 |
+// min_slot u64 | query_root 32 | ksk_root 32 | y_root 32 | b_star_root 32 | fee u64 | SHA-256(ML-DSA-44 pubkey) 32.
+// Signed wire: body | Ed448 signature 114 | ML-DSA-44 pubkey 1312 | ML-DSA-44 signature 2420, both signatures over
+// "DRGCHN/SATTS/v1" || SHA-256("DRGCHN/SRCPT/v2" || body), the ML-DSA-44 one under STREAM_RECEIPT_MLDSA44_CTX.
+constexpr size_t STREAM_RECEIPT_BYTES = 32 + 57 + 8 + 4 + 4 + 8 + 8 + 4 * 32 + 8 + 32;
+constexpr size_t SIGNED_STREAM_RECEIPT_BYTES = STREAM_RECEIPT_BYTES + 114 + MLDSA44_PK_BYTES + MLDSA44_SIG_BYTES;
 static_assert(QAUTH_WIRE_BYTES == 291 && QAUTH_MSG_BYTES == 135, "QAUTH wire layout");
-static_assert(STREAM_RECEIPT_BYTES == 257 && SIGNED_STREAM_RECEIPT_BYTES == 371, "StreamReceipt wire layout");
+static_assert(STREAM_RECEIPT_BYTES == 289 && SIGNED_STREAM_RECEIPT_BYTES == 4135, "StreamReceipt wire layout");
 constexpr size_t SUB_CHUNK = 16;
 constexpr size_t PACKED58_SUB16_BYTES = 116;
 constexpr size_t MAX_FUSED_PARTS = 16;
@@ -310,6 +312,40 @@ struct parsed_qauth {
         return ed448_verify_strict(out.client_pubkey, msg, QAUTH_MSG_BYTES, out.signature);
     }
 };
+
+// Signed StreamReceipt (SIGNED_STREAM_RECEIPT_BYTES) for a QAUTH-bound query, written to `out`.
+void sign_stream_receipt(const worker_identity & id, const parsed_qauth & qauth, uint64_t model_id, uint32_t layer,
+                         uint32_t rows, const digest & y_root, const digest & b_star_root, uint8_t * out) {
+    uint8_t * sr = out;
+    std::memcpy(sr + 0, qauth.channel.data(), 32);
+    std::memcpy(sr + 32, id.pubkey.data(), 57);
+    write_u64_le(sr + 89, model_id);
+    write_u32_le(sr + 97, layer);
+    write_u32_le(sr + 101, rows);
+    write_u64_le(sr + 105, qauth.seq);
+    write_u64_le(sr + 113, qauth.min_slot);
+    std::memcpy(sr + 121, qauth.query_root.data(), 32);
+    std::memcpy(sr + 153, qauth.ksk_root.data(), 32);
+    std::memcpy(sr + 185, y_root.data(), 32);
+    std::memcpy(sr + 217, b_star_root.data(), 32);
+    write_u64_le(sr + 249, qauth.fee);
+    std::memcpy(sr + 257, id.mldsa44_pk_hash.data(), 32);
+
+    sha256_hasher dh;
+    dh.update_str("DRGCHN/SRCPT/v2");
+    dh.update(sr, STREAM_RECEIPT_BYTES);
+    const digest rdigest = dh.finalize();
+
+    uint8_t attest[47];
+    std::memcpy(attest, "DRGCHN/SATTS/v1", 15);
+    std::memcpy(attest + 15, rdigest.data(), 32);
+    const ed448_sig   sig    = id.sign(attest, sizeof(attest));
+    const mldsa44_sig pq_sig = id.sign_mldsa44(attest, sizeof(attest), STREAM_RECEIPT_MLDSA44_CTX);
+    uint8_t * p = out + STREAM_RECEIPT_BYTES;
+    std::memcpy(p, sig.data(), sig.size());
+    std::memcpy(p + sig.size(), id.mldsa44->pk.data(), MLDSA44_PK_BYTES);
+    std::memcpy(p + sig.size() + MLDSA44_PK_BYTES, pq_sig.data(), pq_sig.size());
+}
 
 struct tracked_group {
     uint64_t layer_id = 0;
@@ -709,8 +745,11 @@ struct packed_weight {
     std::shared_ptr<void> pack_dev; // used under packed_shared_state::pack_mu
     std::shared_ptr<void> scan_dev; // used under packed_shared_state::scan_mu
     size_t bytes() const {
-        const size_t host = qweight.w8.size() + 2 * qweight.w16.size();
-        return host * (1 + (pack_dev ? 1 : 0) + (scan_dev ? 1 : 0)) + 4 * qweight.col_scale.size();
+        const size_t host = qweight.w8.size() + 2 * qweight.w16.size() + 4 * qweight.trits2.size() + qweight.trit_scales.size();
+        const size_t dev_one = !qweight.trits2.empty()
+            ? (4 * qweight.trits2.size() + qweight.trit_scales.size())
+            : (qweight.w8.size() + 2 * qweight.w16.size());
+        return host + dev_one * ((pack_dev ? 1 : 0) + (scan_dev ? 1 : 0)) + 4 * qweight.col_scale.size();
     }
 };
 
@@ -1415,33 +1454,11 @@ struct packed_worker_state {
         out.raw(rc_bytes.data(), rc_bytes.size());
 
         if (use_qauth) {
-            uint8_t sr[STREAM_RECEIPT_BYTES];
-            std::memcpy(sr + 0, qauth.channel.data(), 32);
-            std::memcpy(sr + 32, id.pubkey.data(), 57);
-            write_u64_le(sr + 89, model_id);
-            write_u32_le(sr + 97, (uint32_t) gr->layer_id);
-            write_u32_le(sr + 101, (uint32_t) active_rows);
-            write_u64_le(sr + 105, qauth.seq);
-            write_u64_le(sr + 113, qauth.min_slot);
-            std::memcpy(sr + 121, qauth.query_root.data(), 32);
-            std::memcpy(sr + 153, qauth.ksk_root.data(), 32);
-            std::memcpy(sr + 185, y_batch_root.data(), 32);
-            std::memcpy(sr + 217, b_star_batch_root.data(), 32);
-            write_u64_le(sr + 249, qauth.fee);
-
-            sha256_hasher dh;
-            dh.update_str("DRGCHN/SRCPT/v1");
-            dh.update(sr, STREAM_RECEIPT_BYTES);
-            const digest rdigest = dh.finalize();
-
-            uint8_t attest[47];
-            std::memcpy(attest, "DRGCHN/SATTS/v1", 15);
-            std::memcpy(attest + 15, rdigest.data(), 32);
-            const ed448_sig sig = id.sign(attest, sizeof(attest));
-
+            uint8_t sr[SIGNED_STREAM_RECEIPT_BYTES];
+            sign_stream_receipt(id, qauth, model_id, (uint32_t) gr->layer_id, (uint32_t) active_rows, y_batch_root,
+                                b_star_batch_root, sr);
             out.u8(1u);
-            out.raw(sr, STREAM_RECEIPT_BYTES);
-            out.raw(sig.data(), sig.size());
+            out.raw(sr, sizeof(sr));
         } else {
             out.u8(0u);
         }
@@ -1902,34 +1919,10 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
             return true;
         }
 
-        uint8_t sr[STREAM_RECEIPT_BYTES];
-        std::memcpy(sr + 0, qauth.channel.data(), 32);
-        std::memcpy(sr + 32, id.pubkey.data(), 57);
-        write_u64_le(sr + 89, model_id);
-        write_u32_le(sr + 97, (uint32_t) tg.layer_id);
-        write_u32_le(sr + 101, (uint32_t) q_rows);
-        write_u64_le(sr + 105, qauth.seq);
-        write_u64_le(sr + 113, qauth.min_slot);
-        std::memcpy(sr + 121, qauth.query_root.data(), 32);
-        std::memcpy(sr + 153, qauth.ksk_root.data(), 32);
-        std::memcpy(sr + 185, y_root.data(), 32);
-        std::memcpy(sr + 217, b_star_root.data(), 32);
-        write_u64_le(sr + 249, qauth.fee);
-
-        sha256_hasher dh;
-        dh.update_str("DRGCHN/SRCPT/v1");
-        dh.update(sr, STREAM_RECEIPT_BYTES);
-        const digest rdigest = dh.finalize();
-
-        uint8_t attest[47];
-        std::memcpy(attest, "DRGCHN/SATTS/v1", 15);
-        std::memcpy(attest + 15, rdigest.data(), 32);
-        const ed448_sig sig = id.sign(attest, sizeof(attest));
-
         const size_t old_sz = reply.size();
         reply.resize(old_sz + SIGNED_STREAM_RECEIPT_BYTES);
-        std::memcpy(reply.data() + old_sz, sr, STREAM_RECEIPT_BYTES);
-        std::memcpy(reply.data() + old_sz + STREAM_RECEIPT_BYTES, sig.data(), sig.size());
+        sign_stream_receipt(id, qauth, model_id, (uint32_t) tg.layer_id, (uint32_t) q_rows, y_root, b_star_root,
+                            reply.data() + old_sz);
     }
 
     return has_reply;

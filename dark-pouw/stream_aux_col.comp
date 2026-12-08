@@ -26,7 +26,7 @@ layout(push_constant) uniform Push {
     uint jb;    // output block (OP_DIRECT, OP_FROM_F) or first column (OP_COLSPEC)
     uint ncols;
     uint kdim;
-    uint mode;  // bit 1: int16 weights, bits 2..15: block_cols (0 => N), bits 16..29: packed_rows (0 => 1), bits 30..31: op
+    uint mode;  // bit 0: 2-bit packed ternary PTQ1_0, bit 1: int16 weights, bits 2..15: block_cols (0 => N), bits 16..29: packed_rows (0 => 1), bits 30..31: op
 } pc;
 
 const uint OP_DIRECT = 0u;
@@ -36,6 +36,16 @@ const uint OP_FROM_F = 2u;
 int wval(uint col, uint k) {
     if (k >= pc.kdim) {
         return 0;
+    }
+    if ((pc.mode & 1u) != 0u) {
+        // 2-bit signed trits (00=0, 01=+1, 11=-1), 16 per uint32 + 1 uint8 group scale per 128 K-rows.
+        uint trit_w = wp[(k >> 4) * pc.ncols + col];
+        int trit = bitfieldExtract(int(trit_w), int((k & 15u) * 2u), 2);
+        uint bl = k >> 7;
+        uint scales_base = (pc.kdim >> 4) * pc.ncols;
+        uint sw = wp[scales_base + (bl >> 2) * pc.ncols + col];
+        int sc = int((sw >> ((bl & 3u) * 8u)) & 0xFFu);
+        return trit * sc;
     }
     if ((pc.mode & 2u) != 0u) {
         return bitfieldExtract(int(wp[(k >> 1) * pc.ncols + col]), int((k & 1u) * 16u), 16);
@@ -141,7 +151,7 @@ void main() {
         }
     }
 
-    // c = centered f = lo + 2^29 hi with lo centered; the aux spectrum of limb L goes to S[L N^2 + slot N + i].
+    // c = centered f = lo + 2^29 hi with lo centered; write coalesced S[L N^2 + i N + slot] (SK_TRANSPOSE transposes to [slot][i]).
     for (uint limb = 0u; limb < 2u; ++limb) {
         memoryBarrierShared();
         barrier();
@@ -155,7 +165,7 @@ void main() {
         cyc(false, t);
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
             uint j = t + WG * q;
-            S[limb * N * N + j * N + i] = sh[j];
+            S[limb * N * N + i * N + j] = sh[j];
         }
     }
 }

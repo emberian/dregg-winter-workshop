@@ -1,6 +1,6 @@
 # Dark-PoUW miner (CPU reference + NEON/AVX2, optional Metal or Vulkan kernel) and tools. Opt-in: -DLLAMA_DARK_POUW=ON
 
-set(DPW_SOURCES dark-pouw.cpp dark-nonlin-client.cpp dark-custodian-channel.cpp zero-custodian.cpp stream-reinspire.cpp dpw-receipt.cpp dpw-split.cpp dead-drop.cpp)
+set(DPW_SOURCES dark-pouw.cpp dark-nonlin-client.cpp dark-custodian-channel.cpp zero-custodian.cpp stream-reinspire.cpp dpw-receipt.cpp dpw-mldsa44.cpp dpw-split.cpp dead-drop.cpp)
 set(DPW_GPU "")
 if (APPLE AND GGML_METAL)
     set(DPW_GPU metal)
@@ -20,6 +20,16 @@ if (DPW_GPU STREQUAL "vulkan")
         if (NOT DPW_DOT4_PROBE_RC EQUAL 0)
             message(WARNING "dark-pouw: ${Vulkan_GLSLC_EXECUTABLE} lacks GL_EXT_integer_dot_product; building the scalar int8 kernels only")
             set(DPW_DOT4_GLSLC OFF)
+        endif()
+    endif()
+    option(DPW_COOPMAT_GLSLC "Build VK_KHR_cooperative_matrix scan SPIR-V variants when glslc supports GL_KHR_cooperative_matrix" ON)
+    if (DPW_COOPMAT_GLSLC)
+        execute_process(COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.3 -o ${CMAKE_CURRENT_BINARY_DIR}/dpw_coopmat_probe.spv
+                                ${PROJECT_SOURCE_DIR}/ggml/src/ggml-vulkan/vulkan-shaders/feature-tests/coopmat.comp
+                        RESULT_VARIABLE DPW_COOPMAT_PROBE_RC OUTPUT_QUIET ERROR_QUIET)
+        if (NOT DPW_COOPMAT_PROBE_RC EQUAL 0)
+            message(WARNING "dark-pouw: ${Vulkan_GLSLC_EXECUTABLE} lacks GL_KHR_cooperative_matrix; skipping WMMA scan kernels")
+            set(DPW_COOPMAT_GLSLC OFF)
         endif()
     endif()
     set(DPW_SPV_INCS "")
@@ -89,7 +99,7 @@ if (DPW_GPU STREQUAL "vulkan")
         string(REPLACE ":" ";" ring ${ring})
         list(GET ring 0 rn)
         list(GET ring 1 logn)
-        foreach (kernel stream_aux_col stream_aux_dft stream_aux_out)
+        foreach (kernel stream_aux_col stream_aux_dft stream_aux_out stream_chain_pack stream_slot_col stream_slot_dft)
             set(out ${CMAKE_CURRENT_BINARY_DIR}/${kernel}_n${rn}.spv.inc)
             add_custom_command(OUTPUT ${out}
                 COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.2 -O -DN=${rn} -DLOGN=${logn} -mfmt=num
@@ -99,6 +109,24 @@ if (DPW_GPU STREQUAL "vulkan")
             list(APPEND DPW_SPV_INCS ${out})
         endforeach()
     endforeach()
+    set(out_tr ${CMAKE_CURRENT_BINARY_DIR}/stream_transpose.spv.inc)
+    add_custom_command(OUTPUT ${out_tr}
+        COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.2 -O -mfmt=num
+                -o ${out_tr} ${CMAKE_CURRENT_SOURCE_DIR}/stream_transpose.comp
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/stream_transpose.comp
+        COMMENT "glslc stream_transpose.comp")
+    list(APPEND DPW_SPV_INCS ${out_tr})
+    if (DPW_COOPMAT_GLSLC)
+        foreach (bm 16 64)
+            set(out ${CMAKE_CURRENT_BINARY_DIR}/stream_scan_wmma_bm${bm}.spv.inc)
+            add_custom_command(OUTPUT ${out}
+                COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.3 -O -DBM=${bm} -mfmt=num
+                        -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/stream_scan_wmma.comp
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/stream_scan_wmma.comp ${DPW_STREAM_COMMON}
+                COMMENT "glslc stream_scan_wmma.comp (BM=${bm})")
+            list(APPEND DPW_SPV_INCS ${out})
+        endforeach()
+    endif()
     foreach (variant dot4 scalar)
         set(defs "")
         set(env vulkan1.2)
@@ -148,6 +176,9 @@ if (DPW_GPU STREQUAL "vulkan")
     if (NOT DPW_DOT4_GLSLC)
         target_compile_definitions(dark-pouw PRIVATE DPW_NO_DOT4_SPV)
     endif()
+    if (DPW_COOPMAT_GLSLC)
+        target_compile_definitions(dark-pouw PRIVATE DPW_HAVE_COOPMAT_SPV)
+    endif()
     target_link_libraries(dark-pouw PUBLIC Vulkan::Vulkan)
 endif()
 if (DPW_GPU STREQUAL "metal")
@@ -181,6 +212,10 @@ target_link_libraries(llama-dark-pouw-test-cmlwe PRIVATE dark-pouw)
 
 add_executable(llama-dark-pouw-worker dark-pouw-worker.cpp)
 target_link_libraries(llama-dark-pouw-worker PRIVATE dark-pouw ggml)
+
+add_executable(llama-dark-pouw-test-mldsa44 test-mldsa44.cpp)
+target_link_libraries(llama-dark-pouw-test-mldsa44 PRIVATE dark-pouw)
+target_compile_definitions(llama-dark-pouw-test-mldsa44 PRIVATE DPW_MLDSA44_KAT="${CMAKE_CURRENT_SOURCE_DIR}/qa/mldsa44-kat.txt")
 
 add_executable(llama-dark-pouw-test-stream test-stream-reinspire.cpp)
 target_link_libraries(llama-dark-pouw-test-stream PRIVATE dark-pouw)

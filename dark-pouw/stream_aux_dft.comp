@@ -1,5 +1,6 @@
-// One workgroup per row r of S (2N rows: the N slots of limb 0, then of limb 1): the odd outputs of the length-2N DFT
-// over the column index of the zero padded row S[r][0..N), in place. On return S[r][j] = sum_i s_i psi^((2 j + 1) i).
+// One workgroup per row wg_r of S (2N rows: the N slots of limb 0, then of limb 1): computes the odd outputs of the
+// length-2N DFT over the column index of S[wg_r][0..N), then permutes in shared memory into SK_OUT plane order p so a
+// subsequent in-place tiled transpose yields 100% coalesced reads in stream_aux_out.comp.
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "stream_common.glsl"
@@ -15,14 +16,22 @@ layout(push_constant) uniform Push {
 
 void main() {
     uint t = gl_LocalInvocationID.x;
-    uint r = gl_WorkGroupID.x;
+    uint wg_r = gl_WorkGroupID.x;
+    uint r = wg_r & (N - 1u);
     [[unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint i = t + WG * q;
-        sh[rev(i)] = mul_tw(S[r * N + i], 2u * i);
+        sh[rev(i)] = mul_tw(S[wg_r * N + i], 2u * i);
     }
     cyc(false, t);
     [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-        uint j = t + WG * q;
-        S[r * N + j] = sh[j];
+        uint p = t + WG * q;
+        bool minus = p >= (N >> 1);
+        uint k = minus ? (p - (N >> 1)) : p;
+        uint hk = uint(tab[TW_HK + k]);
+        uint e = ((2u * r + 1u) * hk) & (2u * N - 1u);
+        if (minus) {
+            e = (2u * N - e) & (2u * N - 1u);
+        }
+        S[wg_r * N + p] = sh[(e - 1u) >> 1];
     }
 }

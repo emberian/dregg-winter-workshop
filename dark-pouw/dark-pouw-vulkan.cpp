@@ -127,12 +127,50 @@ const uint32_t SPV_STREAM_OUT_2048[] = {
 const uint32_t SPV_STREAM_OUT_4096[] = {
 #include "stream_aux_out_n4096.spv.inc"
 };
+const uint32_t SPV_STREAM_CHAIN_256[] = {
+#include "stream_chain_pack_n256.spv.inc"
+};
+const uint32_t SPV_STREAM_CHAIN_2048[] = {
+#include "stream_chain_pack_n2048.spv.inc"
+};
+const uint32_t SPV_STREAM_CHAIN_4096[] = {
+#include "stream_chain_pack_n4096.spv.inc"
+};
+const uint32_t SPV_STREAM_TRANSPOSE[] = {
+#include "stream_transpose.spv.inc"
+};
+const uint32_t SPV_STREAM_SLOT_COL_256[] = {
+#include "stream_slot_col_n256.spv.inc"
+};
+const uint32_t SPV_STREAM_SLOT_COL_2048[] = {
+#include "stream_slot_col_n2048.spv.inc"
+};
+const uint32_t SPV_STREAM_SLOT_COL_4096[] = {
+#include "stream_slot_col_n4096.spv.inc"
+};
+const uint32_t SPV_STREAM_SLOT_DFT_256[] = {
+#include "stream_slot_dft_n256.spv.inc"
+};
+const uint32_t SPV_STREAM_SLOT_DFT_2048[] = {
+#include "stream_slot_dft_n2048.spv.inc"
+};
+const uint32_t SPV_STREAM_SLOT_DFT_4096[] = {
+#include "stream_slot_dft_n4096.spv.inc"
+};
 const uint32_t SPV_STREAM_SCAN_SCALAR[] = {
 #include "stream_scan_scalar.spv.inc"
 };
 const uint32_t SPV_STREAM_SCAN_DOT4[] = {
 #include "stream_scan_dot4.spv.inc"
 };
+#ifdef DPW_HAVE_COOPMAT_SPV
+const uint32_t SPV_STREAM_SCAN_WMMA16[] = {
+#include "stream_scan_wmma_bm16.spv.inc"
+};
+const uint32_t SPV_STREAM_SCAN_WMMA64[] = {
+#include "stream_scan_wmma_bm64.spv.inc"
+};
+#endif
 struct spv_ref {
     const uint32_t * code;
     size_t bytes;
@@ -227,6 +265,9 @@ struct gpu_ctx {
         VkCommandBuffer cb = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         VkQueryPool qpool = VK_NULL_HANDLE;
+    VkQueryPool prof_qpool = VK_NULL_HANDLE;
+    uint32_t prof_cap = 0;
+    bool profile = false;
         bool pending = false;
         int64_t mt = 0, nt = 0;
         size_t c_bytes = 0, c_off_best = 0;
@@ -2380,9 +2421,14 @@ struct stream_dev {
     gpu_ctx * c = nullptr;
     std::map<std::pair<int, int>, stream_pipe> pipes; // (kernel, ring degree)
     VkQueryPool qpool = VK_NULL_HANDLE;
+    VkQueryPool prof_qpool = VK_NULL_HANDLE;
+    uint32_t prof_cap = 0;
+    bool profile = false;
     buf down;
-    bool wave32 = false;        // Vulkan 1.3 subgroupSizeControl enabled with requiredSubgroupSize=32 for stream kernels
+    bool wave32 = false;        // Vulkan 1.3 subgroupSizeControl enabled with requiredSubgroupSize=32 for stream ring kernels
     bool is_radv_strix = false; // AMD RADV STRIX1 (vendor 0x1002, device 0x150e, GFX1150)
+    bool coopmat_i8 = false;    // VK_KHR_cooperative_matrix 16x16x16 SINT8*SINT8+SINT32->SINT32 (SUBGROUP, subgroupSize=32)
+    size_t max_shared_bytes = 0;
 };
 
 struct stream_buf {
@@ -2403,6 +2449,7 @@ void stream_dev_close(stream_dev * d) {
             if (p.dsl) vkDestroyDescriptorSetLayout(c->dev, p.dsl, nullptr);
         }
         if (d->qpool) vkDestroyQueryPool(c->dev, d->qpool, nullptr);
+        if (d->prof_qpool) vkDestroyQueryPool(c->dev, d->prof_qpool, nullptr);
         buf_free(c, d->down);
     }
     gpu_free(c);
@@ -2417,6 +2464,14 @@ int stream_dev_block_runs(const stream_dev * d) {
     if (d && d->is_radv_strix && !d->wave32) return 2;
     return 1;
 }
+
+bool stream_dev_has_wmma_i8(const stream_dev * d) { return d && d->coopmat_i8; }
+bool stream_dev_has_ternary2(const stream_dev * d) { return d != nullptr; }
+bool stream_dev_has_chain_pack(const stream_dev * d, int ring_n) {
+    if (!d || (ring_n != 256 && ring_n != 2048 && ring_n != 4096)) return false;
+    return (size_t) ring_n * 16 <= d->max_shared_bytes;
+}
+bool stream_dev_has_transpose(const stream_dev * d) { return d != nullptr; }
 
 stream_dev * stream_dev_open(gpu_ctx * parent, std::string & err) {
     if (!parent) {
@@ -2442,36 +2497,91 @@ stream_dev * stream_dev_open(gpu_ctx * parent, std::string & err) {
     p2.pNext = &dp;
     dp.pNext = &sgcp;
     vkGetPhysicalDeviceProperties2(c->phys, &p2);
+    d->max_shared_bytes = p2.properties.limits.maxComputeSharedMemorySize;
     const bool has_vk13 = p2.properties.apiVersion >= VK_API_VERSION_1_3;
+
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    if (has_vk13) f2.pNext = &f13;
+    void ** ftail = &f2.pNext;
+    *ftail = &f12; ftail = &f12.pNext;
+    if (has_vk13) { *ftail = &f13; ftail = &f13.pNext; }
+#if defined(DPW_HAVE_COOPMAT_SPV) && defined(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)
+    const bool has_cm_ext = has_vk13 && vk_has_dev_ext(c->phys, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    if (has_cm_ext) { *ftail = &cmf; ftail = &cmf.pNext; }
+#endif
     vkGetPhysicalDeviceFeatures2(c->phys, &f2);
     d->is_radv_strix = (p2.properties.vendorID == 0x1002u && p2.properties.deviceID == 0x150eu &&
                         dp.driverID == VK_DRIVER_ID_MESA_RADV);
-    // Request Wave32 via Vulkan 1.3 subgroupSizeControl on AMD RDNA GPUs (256 threads/WG = 8 subgroups of 32),
-    // eliminating RDNA3/3.5 Wave64 two-half VALU->VCC carry hazards (and enabling VOPD dual-issue).
-    d->wave32 = has_vk13 && p2.properties.vendorID == 0x1002u && f13.subgroupSizeControl == VK_TRUE &&
-                sgcp.minSubgroupSize <= 32u && sgcp.maxSubgroupSize >= 32u &&
-                sgcp.maxComputeWorkgroupSubgroups >= 8u &&
-                (sgcp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+    const bool subgrp32_ok = has_vk13 && f13.subgroupSizeControl == VK_TRUE &&
+                             sgcp.minSubgroupSize <= 32u && sgcp.maxSubgroupSize >= 32u &&
+                             sgcp.maxComputeWorkgroupSubgroups >= 8u &&
+                             (sgcp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+    // Request 32-thread subgroups via Vulkan 1.3 subgroupSizeControl on AMD RDNA GPUs (256 threads/WG = 8 subgroups of 32),
+    // eliminating RDNA3/3.5 64-thread VALU->VCC carry hazards (and enabling VOPD dual-issue).
+    d->wave32 = subgrp32_ok && p2.properties.vendorID == 0x1002u;
     if (const char * force_w64 = getenv("DPW_STREAM_FORCE_WAVE64"); force_w64 && atoi(force_w64) > 0) {
         d->wave32 = false;
     }
+#if defined(DPW_HAVE_COOPMAT_SPV) && defined(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)
+    if (has_cm_ext && cmf.cooperativeMatrix == VK_TRUE && f12.vulkanMemoryModel == VK_TRUE &&
+        f12.shaderInt8 == VK_TRUE && subgrp32_ok && d->max_shared_bytes >= 28672u &&
+        getenv("DPW_VK_NO_WMMA") == nullptr) {
+        auto pfn_cm = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR) vkGetInstanceProcAddr(
+            parent->inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+        if (pfn_cm) {
+            uint32_t cnt = 0;
+            if (pfn_cm(c->phys, &cnt, nullptr) == VK_SUCCESS && cnt > 0) {
+                std::vector<VkCooperativeMatrixPropertiesKHR> cmps(cnt, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+                if (pfn_cm(c->phys, &cnt, cmps.data()) == VK_SUCCESS) {
+                    for (const auto & m : cmps) {
+                        if (m.MSize == 16u && m.NSize == 16u && m.KSize == 16u &&
+                            m.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                            m.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                            m.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                            m.ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                            m.saturatingAccumulation == VK_FALSE &&
+                            m.scope == VK_SCOPE_SUBGROUP_KHR) {
+                            d->coopmat_i8 = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = c->qfam;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
-    VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    if (c->dot4) e13.shaderIntegerDotProduct = VK_TRUE;
-    if (d->wave32) e13.subgroupSizeControl = VK_TRUE;
     VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    if (c->dot4 || d->wave32) e2.pNext = &e13;
     e2.features.shaderInt64 = VK_TRUE;
+    void ** etail = &e2.pNext;
+    VkPhysicalDeviceVulkan12Features e12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     std::vector<const char *> exts;
     if (vk_has_dev_ext(c->phys, "VK_KHR_portability_subset")) exts.push_back("VK_KHR_portability_subset");
+#if defined(DPW_HAVE_COOPMAT_SPV) && defined(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR ecm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    if (d->coopmat_i8) {
+        e12.vulkanMemoryModel = VK_TRUE;
+        e12.vulkanMemoryModelDeviceScope = f12.vulkanMemoryModelDeviceScope;
+        e12.shaderInt8 = VK_TRUE;
+        *etail = &e12; etail = &e12.pNext;
+        ecm.cooperativeMatrix = VK_TRUE;
+        *etail = &ecm; etail = &ecm.pNext;
+        exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    }
+#endif
+    if (c->dot4 || d->wave32 || d->coopmat_i8) {
+        if (c->dot4) e13.shaderIntegerDotProduct = VK_TRUE;
+        if (d->wave32 || d->coopmat_i8) e13.subgroupSizeControl = VK_TRUE;
+        *etail = &e13; etail = &e13.pNext;
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &e2;
     dci.queueCreateInfoCount = 1;
@@ -2496,9 +2606,15 @@ stream_dev * stream_dev_open(gpu_ctx * parent, std::string & err) {
     qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
     qpi.queryCount = 2;
     vkCreateQueryPool(c->dev, &qpi, nullptr, &d->qpool);
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128};
+    if (const char * prof = getenv("DPW_STREAM_PROFILE"); prof && atoi(prof) > 0) {
+        d->profile = true;
+        d->prof_cap = 256u;
+        qpi.queryCount = d->prof_cap;
+        vkCreateQueryPool(c->dev, &qpi, nullptr, &d->prof_qpool);
+    }
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 32;
+    dpi.maxSets = 64;
     dpi.poolSizeCount = 1;
     dpi.pPoolSizes = &ps;
     r = vkCreateDescriptorPool(c->dev, &dpi, nullptr, &c->dpool);
@@ -2548,8 +2664,18 @@ static stream_pipe * stream_pipeline(stream_dev * d, stream_kernel k, int ring_n
     gpu_ctx * c = d->c;
     spv_ref spv{nullptr, 0};
 #define DPW_STREAM_SPV(name) spv = spv_ref{name, sizeof(name)}
+    const bool is_ring_indep = (k == SK_SCAN || k == SK_SCAN_WMMA16 || k == SK_SCAN_WMMA64 || k == SK_TRANSPOSE);
     if (k == SK_SCAN) {
         if (c->dot4) DPW_STREAM_SPV(SPV_STREAM_SCAN_DOT4); else DPW_STREAM_SPV(SPV_STREAM_SCAN_SCALAR);
+    } else if (k == SK_TRANSPOSE) {
+        DPW_STREAM_SPV(SPV_STREAM_TRANSPOSE);
+    } else if (k == SK_SCAN_WMMA16 || k == SK_SCAN_WMMA64) {
+#ifdef DPW_HAVE_COOPMAT_SPV
+        if (d->coopmat_i8) {
+            if (k == SK_SCAN_WMMA16) DPW_STREAM_SPV(SPV_STREAM_SCAN_WMMA16);
+            else DPW_STREAM_SPV(SPV_STREAM_SCAN_WMMA64);
+        }
+#endif
     } else if (k == SK_COL) {
         if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_COL_256);
         if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_COL_2048);
@@ -2558,6 +2684,18 @@ static stream_pipe * stream_pipeline(stream_dev * d, stream_kernel k, int ring_n
         if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_DFT_256);
         if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_DFT_2048);
         if (ring_n == 4096) DPW_STREAM_SPV(SPV_STREAM_DFT_4096);
+    } else if (k == SK_CHAIN_PACK) {
+        if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_CHAIN_256);
+        if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_CHAIN_2048);
+        if (ring_n == 4096) DPW_STREAM_SPV(SPV_STREAM_CHAIN_4096);
+    } else if (k == SK_SLOT_COL) {
+        if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_SLOT_COL_256);
+        if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_SLOT_COL_2048);
+        if (ring_n == 4096) DPW_STREAM_SPV(SPV_STREAM_SLOT_COL_4096);
+    } else if (k == SK_SLOT_DFT) {
+        if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_SLOT_DFT_256);
+        if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_SLOT_DFT_2048);
+        if (ring_n == 4096) DPW_STREAM_SPV(SPV_STREAM_SLOT_DFT_4096);
     } else {
         if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_OUT_256);
         if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_OUT_2048);
@@ -2565,13 +2703,14 @@ static stream_pipe * stream_pipeline(stream_dev * d, stream_kernel k, int ring_n
     }
 #undef DPW_STREAM_SPV
     if (!spv.code) {
-        err = "no stream kernel for this ring degree";
+        err = "no stream kernel for this ring degree or capability";
         return nullptr;
     }
-    VkPhysicalDeviceProperties pr{};
-    vkGetPhysicalDeviceProperties(c->phys, &pr);
-    if (k != SK_SCAN && (size_t) ring_n * 8 > pr.limits.maxComputeSharedMemorySize) {
-        err = "this device has too little shared memory for ring degree " + std::to_string(ring_n);
+    const size_t need_shared = is_ring_indep
+        ? (k == SK_SCAN_WMMA64 ? 28672u : (k == SK_SCAN_WMMA16 ? 12288u : (k == SK_TRANSPOSE ? 17408u : 0u)))
+        : (k == SK_CHAIN_PACK ? (size_t) ring_n * 16 : (size_t) ring_n * 8);
+    if (need_shared > d->max_shared_bytes) {
+        err = "this device has too little shared memory for stream kernel (ring degree " + std::to_string(ring_n) + ")";
         return nullptr;
     }
     stream_pipe p;
@@ -2598,7 +2737,8 @@ static stream_pipe * stream_pipeline(stream_dev * d, stream_kernel k, int ring_n
     rsg.requiredSubgroupSize = 32u;
     VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cpi.stage = VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    if (d->wave32 && k != SK_SCAN) cpi.stage.pNext = &rsg;
+    const bool want_subgrp32 = (k == SK_SCAN_WMMA16 || k == SK_SCAN_WMMA64) || (d->wave32 && !is_ring_indep);
+    if (want_subgrp32) cpi.stage.pNext = &rsg;
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpi.stage.module = p.sm;
     cpi.stage.pName = "main";
@@ -2639,7 +2779,8 @@ bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & ste
             err = "stream step binds 1 to 8 buffers";
             return false;
         }
-        stream_pipe * p = pipes[i] = stream_pipeline(d, st.k, st.k == SK_SCAN ? 0 : ring_n, nb, err);
+        const bool is_ring_indep = (st.k == SK_SCAN || st.k == SK_SCAN_WMMA16 || st.k == SK_SCAN_WMMA64 || st.k == SK_TRANSPOSE);
+        stream_pipe * p = pipes[i] = stream_pipeline(d, st.k, is_ring_indep ? 0 : ring_n, nb, err);
         if (!p || !p->pipe) return false;
         const auto it = bound.find(p);
         if (it != bound.end()) {
@@ -2663,9 +2804,12 @@ bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & ste
         }
         vkUpdateDescriptorSets(c->dev, nb, wr, 0, nullptr);
     }
+    const bool do_prof = d->profile && d->prof_qpool != VK_NULL_HANDLE && (steps.size() + 1) <= d->prof_cap;
     begin_cb(c->cb);
     vkCmdResetQueryPool(c->cb, d->qpool, 0, 2);
+    if (do_prof) vkCmdResetQueryPool(c->cb, d->prof_qpool, 0, (uint32_t) (steps.size() + 1));
     vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d->qpool, 0);
+    if (do_prof) vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d->prof_qpool, 0);
     for (size_t i = 0; i < steps.size(); ++i) {
         const stream_step & st = steps[i];
         stream_pipe * p = pipes[i];
@@ -2675,6 +2819,7 @@ bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & ste
         vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pl, 0, 1, &p->dset, 0, nullptr);
         vkCmdPushConstants(c->cb, p->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES_16, st.push);
         vkCmdDispatch(c->cb, st.gx, st.gy, 1);
+        if (do_prof) vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, d->prof_qpool, (uint32_t) (i + 1));
     }
     vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, d->qpool, 1);
     if (down_len) {
@@ -2690,6 +2835,33 @@ bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & ste
     }
     vkEndCommandBuffer(c->cb);
     if (!submit_wait(c, err)) return false;
+    if (do_prof && !steps.empty()) {
+        std::vector<uint64_t> pts(steps.size() + 1, 0);
+        if (vkGetQueryPoolResults(c->dev, d->prof_qpool, 0, (uint32_t) pts.size(), pts.size() * sizeof(uint64_t), pts.data(), sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            double by_k[SK_COUNT + 2] = {};
+            int cnt_k[SK_COUNT + 2] = {};
+            for (size_t i = 0; i < steps.size(); ++i) {
+                const double dt = (double) (pts[i + 1] - pts[i]) * c->ts_period_ns * 1e-6;
+                int bucket = (int) steps[i].k;
+                if ((steps[i].k == SK_COL || steps[i].k == SK_SLOT_COL) && (steps[i].push[3] >> 30) == 1u) bucket = SK_COUNT; // OP_COLSPEC
+                if (steps[i].k == SK_CHAIN_PACK && (steps[i].push[0] & 1u) != 0u) bucket = SK_COUNT + 1; // CHAIN_FIN
+                by_k[bucket] += dt;
+                cnt_k[bucket] += 1;
+            }
+            fprintf(stderr, "[stream-prof n=%d steps=%zu] COLSPEC=%.2f(%d) COL=%.2f(%d) TR=%.2f(%d) DFT=%.2f(%d) OUT=%.2f(%d) CHAIN=%.2f(%d) FIN=%.2f(%d) SCAN=%.2f(%d)\n",
+                    ring_n, steps.size(),
+                    by_k[SK_COUNT], cnt_k[SK_COUNT],
+                    by_k[SK_COL] + by_k[SK_SLOT_COL], cnt_k[SK_COL] + cnt_k[SK_SLOT_COL],
+                    by_k[SK_TRANSPOSE], cnt_k[SK_TRANSPOSE],
+                    by_k[SK_DFT] + by_k[SK_SLOT_DFT], cnt_k[SK_DFT] + cnt_k[SK_SLOT_DFT],
+                    by_k[SK_OUT], cnt_k[SK_OUT],
+                    by_k[SK_CHAIN_PACK], cnt_k[SK_CHAIN_PACK],
+                    by_k[SK_COUNT + 1], cnt_k[SK_COUNT + 1],
+                    by_k[SK_SCAN] + by_k[SK_SCAN_WMMA16] + by_k[SK_SCAN_WMMA64],
+                    cnt_k[SK_SCAN] + cnt_k[SK_SCAN_WMMA16] + cnt_k[SK_SCAN_WMMA64]);
+        }
+    }
     if (ms && !steps.empty()) {
         uint64_t tsv[2] = {0, 0};
         if (vkGetQueryPoolResults(c->dev, d->qpool, 0, 2, sizeof(tsv), tsv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {

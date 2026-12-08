@@ -1,0 +1,86 @@
+// Out-of-place 32x32 shared-memory tiled transpose with diagonal block swizzling (eliminates power-of-2 DRAM partition
+// camping and shared-memory bank conflicts).
+//   pc.dir == 0: transpose s0 -> s1 (gy = limbs * (N / 32))
+//   pc.dir == 1: transpose s1 -> s0 (gy = limbs * (N / 32))
+//   pc.dir == 2: transpose 1-limb s1 -> o_out[pc.dst_blk * N * N ..] with column reversal r -> N - 1 - r on the
+//                second half of output rows (p >= N / 2) to form slot-domain [W+_hat, W-_hat] directly for SK_CHAIN_PACK.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) buffer SB0 { uint64_t s0[]; };
+layout(set = 0, binding = 1) buffer SB1 { uint64_t s1[]; };
+layout(set = 0, binding = 2) writeonly buffer OB { uint64_t o_out[]; };
+layout(push_constant) uniform Push {
+    uint n;       // N (256, 2048, or 4096; power of two >= 32)
+    uint tiles;   // N / 32 (power of two)
+    uint dir;     // 0: s0 -> s1, 1: s1 -> s0, 2: s1 -> o_out[dst_blk] with minus-chain reversal
+    uint dst_blk; // block offset in o_out when dir == 2
+} pc;
+
+shared uint64_t tile[32][33];
+
+void main() {
+    uint T = pc.tiles;
+    uint limb = gl_WorkGroupID.y / T;
+    uint by = gl_WorkGroupID.y - limb * T;
+    uint bx = (gl_WorkGroupID.x + by) & (T - 1u);
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint N = pc.n;
+    uint base = limb * N * N;
+    uint x0 = bx * 32u;
+    uint y0 = by * 32u;
+
+    if (pc.dir == 0u) {
+        [[unroll]] for (uint dy = 0u; dy < 32u; dy += 16u) {
+            [[unroll]] for (uint dx = 0u; dx < 32u; dx += 16u) {
+                tile[ly + dy][lx + dx] = s0[base + (y0 + ly + dy) * N + (x0 + lx + dx)];
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+        [[unroll]] for (uint dy = 0u; dy < 32u; dy += 16u) {
+            [[unroll]] for (uint dx = 0u; dx < 32u; dx += 16u) {
+                s1[base + (x0 + ly + dy) * N + (y0 + lx + dx)] = tile[lx + dx][ly + dy];
+            }
+        }
+    } else if (pc.dir == 1u) {
+        [[unroll]] for (uint dy = 0u; dy < 32u; dy += 16u) {
+            [[unroll]] for (uint dx = 0u; dx < 32u; dx += 16u) {
+                tile[ly + dy][lx + dx] = s1[base + (y0 + ly + dy) * N + (x0 + lx + dx)];
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+        [[unroll]] for (uint dy = 0u; dy < 32u; dy += 16u) {
+            [[unroll]] for (uint dx = 0u; dx < 32u; dx += 16u) {
+                s0[base + (x0 + ly + dy) * N + (y0 + lx + dx)] = tile[lx + dx][ly + dy];
+            }
+        }
+    } else {
+        [[unroll]] for (uint dy = 0u; dy < 32u; dy += 16u) {
+            [[unroll]] for (uint dx = 0u; dx < 32u; dx += 16u) {
+                tile[ly + dy][lx + dx] = s1[(y0 + ly + dy) * N + (x0 + lx + dx)];
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+        uint dst_base = pc.dst_blk * N * N;
+        if (bx < (T >> 1)) {
+            [[unroll]] for (uint dy = 0u; dy < 32u; dy += 16u) {
+                [[unroll]] for (uint dx = 0u; dx < 32u; dx += 16u) {
+                    o_out[dst_base + (x0 + ly + dy) * N + (y0 + lx + dx)] = tile[lx + dx][ly + dy];
+                }
+            }
+        } else {
+            uint y0_rev = N - 32u - y0;
+            [[unroll]] for (uint dy = 0u; dy < 32u; dy += 16u) {
+                [[unroll]] for (uint dx = 0u; dx < 32u; dx += 16u) {
+                    o_out[dst_base + (x0 + ly + dy) * N + (y0_rev + lx + dx)] = tile[31u - (lx + dx)][ly + dy];
+                }
+            }
+        }
+    }
+}

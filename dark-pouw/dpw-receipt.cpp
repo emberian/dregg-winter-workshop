@@ -8,6 +8,8 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <stdexcept>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -678,6 +680,13 @@ worker_identity worker_identity::from_seed(const ed448_seed & s) {
     worker_identity id;
     id.seed = s;
     id.pubkey = ed448_pubkey_from_seed(s);
+    std::array<uint8_t, 32> xi =
+        mldsa44_derive_seed(WORKER_MLDSA44_SEED_DOMAIN, sizeof(WORKER_MLDSA44_SEED_DOMAIN) - 1, s.data(), s.size());
+    auto key = std::make_shared<mldsa44_key>();
+    mldsa44_keygen(xi.data(), *key);
+    secure_zero(xi.data(), xi.size());
+    id.mldsa44_pk_hash = sha256_bytes(key->pk.data(), key->pk.size());
+    id.mldsa44 = std::move(key);
     return id;
 }
 
@@ -761,6 +770,14 @@ bool worker_identity::load_or_create(const std::string & path, worker_identity &
 
 ed448_sig worker_identity::sign(const void * msg, size_t len) const {
     return ed448_sign(seed, msg, len);
+}
+
+mldsa44_sig worker_identity::sign_mldsa44(const void * msg, size_t len, const char * ctx) const {
+    mldsa44_sig sig{};
+    if (!mldsa44 || !mldsa44_sign(*mldsa44, msg, len, ctx, std::strlen(ctx), sig)) {
+        throw std::runtime_error("worker ML-DSA-44 signing failed");
+    }
+    return sig;
 }
 
 // ---------------------------------------------------------------- worker_receipt

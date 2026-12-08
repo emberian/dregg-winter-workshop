@@ -18,30 +18,46 @@ class stream_gpu : public stream_block_engine {
     ~stream_gpu() override;
 
     bool supports(int ring_n) const override { return ring_n == 256 || ring_n == 2048 || ring_n == 4096; }
+    bool supports_pack_blocks_gpu(int ring_n) const override;
     bool chain_inputs(int ring_n, const std::vector<uint64_t> & a_specs, const stream_weight & w, int jb, std::vector<uint64_t> out[2],
                       std::string & err) override;
     bool chain_inputs_packed(int ring_n, const std::vector<uint64_t> & a_specs, const stream_weight & w,
                              int packed_rows, int block_cols, int jb, std::vector<uint64_t> out[2],
                              std::string & err) override;
-    // out = B W mod q (rows x N) for int8 (ColMaxNorm7) or int16 (ColMaxNorm8 / ColSharedExp) weights; |b| <= q / 2
+    bool pack_blocks_gpu(int ring_n, int z_bits, int ell,
+                         const std::vector<uint64_t> & a_specs, const stream_weight & w,
+                         int packed_rows, int block_cols,
+                         const uint64_t * ksk_a_hat, const uint64_t * key_slots,
+                         const std::vector<int> & jbs, bool want_masks,
+                         std::vector<uint64_t> & out_blocks,
+                         std::vector<uint64_t> * a1_blocks, std::vector<uint64_t> * a2_blocks,
+                         std::string & err) override;
+    // out = B W mod q (rows x N) for int8 (ColMaxNorm7), 2-bit packed ternary PTQ1_0, or int16 (ColMaxNorm8 / ColSharedExp) weights; |b| <= q / 2
     bool scan(const stream_weight & w, const int64_t * b, size_t rows, std::vector<uint64_t> & out, std::string & err);
 
     int block_runs() const { return runs; }
+    bool has_wmma_i8() const;
     double kernel_ms = 0;
-    size_t recomputed = 0; // blocks whose first runs differed and were computed again
+    size_t recomputed = 0;   // blocks whose first runs differed and were computed again
+    size_t f_cache_hits = 0; // persistent CRS F_hat cache hits (OP_COLSPEC skipped)
+    size_t f_cache_misses = 0;
 
   private:
     struct tables;
     struct packed;
+    struct f_cache_state;
     stream_gpu() = default;
     int runs = 1;
     int fault_runs = 0; // DPW_STREAM_FAULT_RUNS (testing): the first so many runs of every block come back wrong
     tables * ring_tables(int ring_n, std::string & err);
     // The device copy of w, taken from or left in the slot of w when it has one.
     std::shared_ptr<packed> device_weight(const stream_weight & w, std::string & err);
+    bool upload_aspecs(tables * t, const std::vector<uint64_t> & a_specs, std::string & err);
 
     stream_dev * dev = nullptr;
     std::map<int, std::unique_ptr<tables>> rings;
+    std::unique_ptr<f_cache_state> fcache;
+    uint64_t next_weight_id = 0;
 };
 
 } // namespace dpw

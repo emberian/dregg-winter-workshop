@@ -55,12 +55,24 @@ struct stream_weight {
     int64_t k = 0, n = 0;
     const int8_t * w8 = nullptr;
     const int16_t * w16 = nullptr;
+    // Optional 2-bit packed ternary PTQ1_0 ColMaxNorm7 view (when k % 128 == 0):
+    //   trits2:      (k / 16) * n words, 16 signed 2-bit trits/word (00=0, 01=+1, 11=-1)
+    //   trit_scales: (k / 128) * n uint8 group scales in [0..127]
+    const uint32_t * trits2 = nullptr;
+    const uint8_t * trit_scales = nullptr;
     std::shared_ptr<void> * dev = nullptr;
     stream_weight() = default;
     stream_weight(const zc_weight * w) : k(w->k), n(w->n), w8(w->w.data()) {}
     stream_weight(const zc_weight & w) : stream_weight(&w) {}
     stream_weight(int64_t k_, int64_t n_, const int16_t * w) : k(k_), n(n_), w16(w) {}
-    int at(int64_t r, int64_t c) const { return w16 ? w16[r * n + c] : w8[r * n + c]; }
+    int at(int64_t r, int64_t c) const {
+        if (w16) return w16[r * n + c];
+        if (w8) return w8[r * n + c];
+        const uint32_t tw = trits2[(size_t) (r >> 4) * (size_t) n + (size_t) c];
+        const uint32_t code = (tw >> (unsigned) ((r & 15) * 2)) & 3u;
+        const int trit = code == 1u ? 1 : (code == 3u ? -1 : 0);
+        return trit * (int) trit_scales[(size_t) (r >> 7) * (size_t) n + (size_t) c];
+    }
     digest w_digest() const;
 };
 
@@ -81,6 +93,27 @@ struct stream_block_engine {
             return chain_inputs(ring_n, a_specs, w, jb, out, err);
         }
         err = "packed chain_inputs not supported by this block engine";
+        return false;
+    }
+    // Optional full-GPU packed Horner chain + Galois key contraction across a batch of blocks `jbs`.
+    // `ksk_a_hat` and `key_slots` each hold `ell * ring_n` canonical slot values in [l * ring_n + s] layout.
+    // Returns false when unsupported (caller falls back to chain_inputs_packed + CPU Horner chains).
+    virtual bool supports_pack_blocks_gpu(int ring_n) const {
+        (void) ring_n;
+        return false;
+    }
+    virtual bool pack_blocks_gpu(int ring_n, int z_bits, int ell,
+                                 const std::vector<uint64_t> & a_specs, const stream_weight & w,
+                                 int packed_rows, int block_cols,
+                                 const uint64_t * ksk_a_hat, const uint64_t * key_slots,
+                                 const std::vector<int> & jbs, bool want_masks,
+                                 std::vector<uint64_t> & out_blocks,
+                                 std::vector<uint64_t> * a1_blocks, std::vector<uint64_t> * a2_blocks,
+                                 std::string & err) {
+        (void) ring_n; (void) z_bits; (void) ell; (void) a_specs; (void) w;
+        (void) packed_rows; (void) block_cols; (void) ksk_a_hat; (void) key_slots;
+        (void) jbs; (void) want_masks; (void) out_blocks; (void) a1_blocks; (void) a2_blocks;
+        err = "pack_blocks_gpu not supported by this block engine";
         return false;
     }
 };
@@ -213,9 +246,11 @@ struct ptq1_quantized_weight {
     int64_t k = 0, n = 0;
     uint8_t scale_mode = PTQ1_SCALE_COL_MAX_NORM7;
     uint8_t scale_bits = 7;
-    std::vector<int8_t> w8;       // K x N row-major when scale_mode == PTQ1_SCALE_COL_MAX_NORM7
-    std::vector<int16_t> w16;     // K x N row-major when ColMaxNorm8 or ColSharedExp
-    std::vector<float> col_scale; // N per-column scales
+    std::vector<int8_t> w8;           // K x N row-major when scale_mode == PTQ1_SCALE_COL_MAX_NORM7
+    std::vector<int16_t> w16;         // K x N row-major when ColMaxNorm8 or ColSharedExp
+    std::vector<uint32_t> trits2;     // (K / 16) x N packed 2-bit trits when PTQ1_0 ColMaxNorm7
+    std::vector<uint8_t> trit_scales; // (K / 128) x N group scales in [0..127] when PTQ1_0 ColMaxNorm7
+    std::vector<float> col_scale;     // N per-column scales
 
     stream_weight view(std::shared_ptr<void> * dev_slot = nullptr) const {
         stream_weight sw;
@@ -223,6 +258,8 @@ struct ptq1_quantized_weight {
         sw.n = n;
         sw.w8 = w8.empty() ? nullptr : w8.data();
         sw.w16 = w16.empty() ? nullptr : w16.data();
+        sw.trits2 = trits2.empty() ? nullptr : trits2.data();
+        sw.trit_scales = trit_scales.empty() ? nullptr : trit_scales.data();
         sw.dev = dev_slot;
         return sw;
     }

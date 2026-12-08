@@ -167,13 +167,19 @@ bool gpu_m31_gemm(gpu_ctx * ctx, int64_t m, int64_t k, int64_t n,
 // One thread at a time.
 struct stream_dev;
 struct stream_buf;
-enum stream_kernel { SK_COL = 0, SK_DFT, SK_OUT, SK_SCAN, SK_COUNT };
+enum stream_kernel { SK_COL = 0, SK_DFT, SK_OUT, SK_SCAN, SK_CHAIN_PACK, SK_SCAN_WMMA16, SK_SCAN_WMMA64, SK_TRANSPOSE, SK_SLOT_COL, SK_SLOT_DFT, SK_COUNT };
 
 stream_dev * stream_dev_open(gpu_ctx * ctx, std::string & err);
 void stream_dev_close(stream_dev * d);
 // Runs that a block needs before it counts: 2 on a device that has shown rare wrong results (the block is computed again
 // until two runs agree), else 1.
 int stream_dev_block_runs(const stream_dev * d);
+// Backend capabilities: 16x16x16 INT8->INT32 cooperative matrix scan, 2-bit packed ternary weights, full-GPU Horner pack,
+// and coalesced tiled transpose layout for S.
+bool stream_dev_has_wmma_i8(const stream_dev * d);
+bool stream_dev_has_ternary2(const stream_dev * d);
+bool stream_dev_has_chain_pack(const stream_dev * d, int ring_n);
+bool stream_dev_has_transpose(const stream_dev * d);
 // Device storage. stream_buf_write and stream_buf_read copy through host memory.
 stream_buf * stream_buf_new(stream_dev * d, size_t bytes, std::string & err);
 void stream_buf_free(stream_buf * b);

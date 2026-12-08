@@ -832,6 +832,7 @@ bool miner_service::handle(uint32_t type, const bytes & payload, uint32_t & repl
             out.str(m->backend);
             out.pk(m->identity->pubkey);
             out.dig(m->opt.has_manifest_root ? m->opt.manifest_root : digest{});
+            out.dig(m->identity->mldsa44_pk_hash);
             break;
         case MSG_REGISTER: {
             const double t0 = now_ms();
