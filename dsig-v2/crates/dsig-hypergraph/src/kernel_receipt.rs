@@ -26,7 +26,10 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_whir::Commitment;
 
-use crate::chained_training::{ChainError, ChainProof, ChainStep, Example, Reveal, chain_step, prove_chain, verify_chain};
+use crate::chained_training::{
+    CarriedCommitment, CarriedReveal, CarriedWeights, ChainError, ChainProof, ChainStep, Example, Reveal, SegmentProof, chain_step,
+    prove_carried_reveal, prove_chain, prove_chain_segment, verify_carried_reveal, verify_chain, verify_chain_segment,
+};
 use crate::coeffects::{Coeffect, CoeffectError, check_region_coeffects};
 use crate::open_hypergraph::OpenHypergraph;
 use crate::optic_adjoint::AdjointError;
@@ -349,8 +352,8 @@ pub fn examples_digest(examples: &[Example]) -> [u8; 32] {
 ///
 /// Each receipt commits its own `W_0`: the commitment scheme is opened once per commitment, so
 /// a later receipt cannot start from this one's [`Self::weights_after`] by naming it. A
-/// consumer that needs one episode to continue another has the first reveal its last weights
-/// ([`Reveal`]) or proves both in one chain.
+/// consumer that needs one episode to continue another without revealing the weights between
+/// them uses a [`CarriedLearningReceipt`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainedLearningReceipt {
     pub kernel: KernelDigest,
@@ -419,6 +422,66 @@ pub fn verify_chained_learning(kernel: &ChainKernel, receipt: &ChainedLearningRe
     let mut t = receipt_transcript(b"dsig.kernel.chain.v1", &digest, context);
     verify_chain(&kernel.step, &receipt.examples, &receipt.proof, &mut t)?;
     Ok(())
+}
+
+/// `K = examples.len()` SGD steps of `kernel` from carried weights to carried weights
+/// ([`crate::chained_training::SegmentProof`]): neither end is revealed, and the next receipt
+/// starts from this one's end by opening the commitment this one hands on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedLearningReceipt {
+    pub kernel: KernelDigest,
+    pub examples: Vec<Example>,
+    pub proof: SegmentProof,
+}
+
+impl CarriedLearningReceipt {
+    pub fn losses(&self) -> &[Fp] {
+        &self.proof.chain.losses
+    }
+}
+
+/// Run `examples.len()` SGD steps of `kernel` from the carried weights `start` and prove them
+/// for `context`. Returns the receipt and the carried end weights.
+pub fn prove_carried_learning(
+    kernel: &ChainKernel,
+    start: CarriedWeights,
+    examples: &[Example],
+    context: &[u8],
+    rng: &mut XofRng,
+) -> Result<(CarriedLearningReceipt, CarriedWeights), ReceiptError> {
+    let digest = kernel.digest();
+    let mut t = receipt_transcript(b"dsig.kernel.chain.carried.v1", &digest, context);
+    let (_, proof, end) = prove_chain_segment(&kernel.step, start, examples, &mut t, rng)?;
+    Ok((CarriedLearningReceipt { kernel: digest, examples: examples.to_vec(), proof }, end))
+}
+
+/// Accept iff `receipt` is for `kernel` and `context`, starts from the weights `start` commits
+/// (whose pending claims it discharges) and is a chain of SGD steps on its examples with its
+/// losses. Returns the carried end weights.
+pub fn verify_carried_learning(
+    kernel: &ChainKernel,
+    start: &CarriedCommitment,
+    receipt: &CarriedLearningReceipt,
+    context: &[u8],
+) -> Result<CarriedCommitment, ReceiptError> {
+    let digest = kernel.digest();
+    if receipt.kernel != digest {
+        return Err(ReceiptError::Kernel);
+    }
+    let mut t = receipt_transcript(b"dsig.kernel.chain.carried.v1", &digest, context);
+    Ok(verify_chain_segment(&kernel.step, &receipt.examples, start, &receipt.proof, &mut t)?)
+}
+
+/// Publish the carried weights `carried` for `context`.
+pub fn prove_weights_reveal(kernel: &ChainKernel, carried: CarriedWeights, context: &[u8]) -> Result<CarriedReveal, ReceiptError> {
+    let mut t = receipt_transcript(b"dsig.kernel.chain.reveal.v1", &kernel.digest(), context);
+    Ok(prove_carried_reveal(&kernel.step, carried, &mut t)?)
+}
+
+/// Accept iff `carried` commits `reveal.weights` and its pending claims hold, for `context`.
+pub fn verify_weights_reveal(kernel: &ChainKernel, carried: &CarriedCommitment, reveal: &CarriedReveal, context: &[u8]) -> Result<(), ReceiptError> {
+    let mut t = receipt_transcript(b"dsig.kernel.chain.reveal.v1", &kernel.digest(), context);
+    Ok(verify_carried_reveal(&kernel.step, carried, reveal, &mut t)?)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -141,6 +141,15 @@ pub fn credit_leaves_rent_paying(to: &AccountView, lamports: u64) -> Result<bool
     Ok(after < Rent::get()?.try_minimum_balance(to.data_len())?)
 }
 
+/// `true` if the runtime lets this program credit lamports to `to`. An executable account's
+/// balance cannot change, and an account that holds nothing and is not owned by the system program
+/// is no wallet a payout can land in; crediting either fails the whole transaction.
+/// Writability is not judged here: the caller's account metas decide it, so a payout to a
+/// read-only recipient still reverts rather than letting the caller redirect the share.
+pub fn is_creditable(to: &AccountView) -> bool {
+    !to.executable() && (to.owned_by(&pinocchio_system::ID) || to.lamports() > 0)
+}
+
 /// The `amount` field (bytes `64..72`) of an initialized SPL Token / Token-2022 account owned by
 /// `token_program`.
 pub fn token_account_amount(account: &AccountView, token_program: &Address) -> Result<u64, ProgramError> {

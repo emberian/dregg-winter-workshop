@@ -10,6 +10,9 @@
 //! Lifecycle:
 //! 1. `REGISTER_OPERATOR_NODE_ID` (bonded operator signs): creates `OperatorNodeIdentity`
 //!    (`verified = 0`) and a proof-of-possession job over [`pop_message`].
+//!    `ROTATE_OPERATOR_NODE_ID` (the identity's operator signs) opens a proof-of-possession job
+//!    for a new key set over [`rotate_message`]; its `FINALIZE` makes the new keys current and
+//!    keeps the replaced ones slashable until [`OperatorNodeIdentity::prev_valid_until_slot`].
 //! 2. `STEP_ED448_FRAUD_SLASH` (anyone): advances any job's cursor.
 //! 3. `FINALIZE_ED448_FRAUD_SLASH`: for a PoP job sets `verified = 1`; for a fraud job, if all
 //!    required statement signatures verified, records the `opslash` replay marker and slashes the
@@ -51,6 +54,14 @@ pub const POP_CONTEXT: &[u8] = b"DRGNDID1";
 pub const POP_DOMAIN: &[u8; 12] = b"DRGNDID1/POP";
 /// Length of [`pop_message`].
 pub const POP_MESSAGE_LEN: usize = 12 + 32 + 32 + X448_LEN + 32;
+/// Domain prefix of the rotation proof-of-possession message (signed under [`POP_CONTEXT`]).
+pub const ROTATE_DOMAIN: &[u8; 12] = b"DRGNDID1/ROT";
+/// Length of [`rotate_message`].
+pub const ROTATE_MESSAGE_LEN: usize = 12 + 32 + 32 + 8 + PUBLIC_KEY_LEN + PUBLIC_KEY_LEN + 32 + X448_LEN + 32;
+/// Minimum slots from one completed rotation to the next (about one day at 400 ms slots). A
+/// rotation also waits for the previous key set's slashing window to close, so at most one
+/// replaced key set is ever live beside the current one.
+pub const MIN_NODE_ROTATION_INTERVAL_SLOTS: u64 = 216_000;
 
 /// Mainnet per-transaction compute ceiling.
 pub const MAX_TX_CU: u32 = 1_400_000;
@@ -64,8 +75,9 @@ pub const MAX_STEP_UNITS: u16 = 64;
 /// strictly unprofitable and never enrich the accused operator.
 pub const MIN_CHALLENGER_SLASH_BOND: u64 = 50_000_000;
 
-/// Instruction opcodes (`22..=25`).
+/// Instruction opcodes (`21..=25`).
 pub mod ix {
+    pub const ROTATE_OPERATOR_NODE_ID: u8 = 21;
     pub const REGISTER_OPERATOR_NODE_ID: u8 = 22;
     pub const OPEN_ED448_FRAUD_SLASH: u8 = 23;
     pub const STEP_ED448_FRAUD_SLASH: u8 = 24;
@@ -80,6 +92,9 @@ pub mod purpose {
     pub const COMPUTATIONAL_FAULT: u8 = 2;
     /// Two conflicting accused-signed `FraudStatement`s (equivocation).
     pub const EQUIVOCATION: u8 = 3;
+    /// Rotation proof of possession of the new `ed448_pk` held in the job's [`super::rotation`]
+    /// region.
+    pub const ROTATE_POP: u8 = 4;
 }
 
 /// Job-level verdict (the cursor holds the per-signature state).
@@ -107,6 +122,51 @@ pub fn pop_message(
     m[76..76 + X448_LEN].copy_from_slice(x448_pk);
     m[76 + X448_LEN..].copy_from_slice(mldsa44_pk_hash);
     m
+}
+
+/// Rotation proof-of-possession message:
+/// `"DRGNDID1/ROT" || program || operator || generation_le8 || prev_ed448_pk || new_ed448_pk ||`
+/// `new_pq_root || new_x448_pk || new_mldsa44_pk_hash`, signed by `new_ed448_pk` under
+/// [`POP_CONTEXT`]. The program id ties it to one deployment; `generation` (the identity's
+/// rotation count before this one) and the key it replaces make it single-use, so a captured
+/// rotation cannot be replayed to roll an identity back to an earlier key set.
+#[allow(clippy::too_many_arguments)]
+pub fn rotate_message(
+    program: &[u8; 32],
+    operator: &[u8; 32],
+    generation: u64,
+    prev_ed448_pk: &[u8; PUBLIC_KEY_LEN],
+    new_ed448_pk: &[u8; PUBLIC_KEY_LEN],
+    new_pq_root: &[u8; 32],
+    new_x448_pk: &[u8; X448_LEN],
+    new_mldsa44_pk_hash: &[u8; 32],
+) -> [u8; ROTATE_MESSAGE_LEN] {
+    let mut m = [0u8; ROTATE_MESSAGE_LEN];
+    let mut o = 0;
+    for part in [
+        &ROTATE_DOMAIN[..],
+        program,
+        operator,
+        &generation.to_le_bytes(),
+        prev_ed448_pk,
+        new_ed448_pk,
+        new_pq_root,
+        new_x448_pk,
+        new_mldsa44_pk_hash,
+    ] {
+        m[o..o + part.len()].copy_from_slice(part);
+        o += part.len();
+    }
+    m
+}
+
+/// Job digest of a rotation PoP job: `H("DRGNDID1/ROTJOB" || operator || generation_le8)`.
+pub fn rotate_job_digest(
+    sha256: impl Fn(&[&[u8]]) -> [u8; 32],
+    operator: &[u8; 32],
+    generation: u64,
+) -> [u8; 32] {
+    sha256(&[b"DRGNDID1/ROTJOB", operator, &generation.to_le_bytes()])
 }
 
 /// Host-side `SHA-256(parts[0] || parts[1] || ...)`, matching the program's `sol_sha256`.
@@ -166,14 +226,111 @@ pub struct OperatorNodeIdentity {
     /// `1` once the proof of possession verified.
     pub verified: u8,
     pub bump: u8,
-    /// `SHA-256` of the operator's `ML-DSA-44` receipt key, fixed at registration: bond-direct
-    /// receipt slashing requires an `ML-DSA-44` signature under it
-    /// ([`crate::pq_receipt`]).
+    /// `SHA-256` of the operator's `ML-DSA-44` receipt key: bond-direct receipt slashing
+    /// requires an `ML-DSA-44` signature under it ([`crate::pq_receipt`]).
+    pub mldsa44_pk_hash: [u8; 32],
+    /// The key set the last rotation replaced (all zero before the first rotation).
+    pub prev_operator_id: [u8; 32],
+    pub prev_ed448_pk: [u8; PUBLIC_KEY_LEN],
+    pub prev_pq_root: [u8; 32],
+    pub prev_mldsa44_pk_hash: [u8; 32],
+    /// Slot the last rotation took effect (`0` before the first).
+    pub rotated_at_slot: u64,
+    /// Evidence signed by the `prev_*` keys convicts while `slot < prev_valid_until_slot`.
+    pub prev_valid_until_slot: u64,
+    /// Completed rotations; the nonce [`rotate_message`] binds.
+    pub generation: u64,
+}
+
+/// One key set of an operator: what a fraud statement, a stream receipt or an `ML-DSA-44` job
+/// is checked against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeKeys {
+    pub operator_id: [u8; 32],
+    pub ed448_pk: [u8; PUBLIC_KEY_LEN],
+    pub pq_root: [u8; 32],
     pub mldsa44_pk_hash: [u8; 32],
 }
 
 impl OperatorNodeIdentity {
-    pub const LEN: usize = 8 + 32 + 32 + PUBLIC_KEY_LEN + X448_LEN + 32 + 1 + 1 + 32;
+    pub const LEN: usize =
+        8 + 32 + 32 + PUBLIC_KEY_LEN + X448_LEN + 32 + 1 + 1 + 32 + 32 + PUBLIC_KEY_LEN + 32 + 32 + 8 + 8 + 8;
+
+    /// The key set evidence is judged against today.
+    pub fn current_keys(&self) -> NodeKeys {
+        NodeKeys {
+            operator_id: self.operator_id,
+            ed448_pk: self.ed448_pk,
+            pq_root: self.pq_root,
+            mldsa44_pk_hash: self.mldsa44_pk_hash,
+        }
+    }
+
+    /// The replaced key set, while its slashing window is open at `slot`.
+    pub fn previous_keys_at(&self, slot: u64) -> Option<NodeKeys> {
+        (self.generation > 0 && slot < self.prev_valid_until_slot).then_some(NodeKeys {
+            operator_id: self.prev_operator_id,
+            ed448_pk: self.prev_ed448_pk,
+            pq_root: self.prev_pq_root,
+            mldsa44_pk_hash: self.prev_mldsa44_pk_hash,
+        })
+    }
+
+    /// The key set at `slot` that `matches`: the current one, else the replaced one while its
+    /// window is open.
+    pub fn slashable_keys_at(&self, slot: u64, matches: impl Fn(&NodeKeys) -> bool) -> Option<NodeKeys> {
+        let current = self.current_keys();
+        if matches(&current) {
+            return Some(current);
+        }
+        self.previous_keys_at(slot).filter(|k| matches(k))
+    }
+
+    /// Whether an `ML-DSA-44` key hashing to `pk_hash` speaks for this operator at `slot`.
+    pub fn accepts_mldsa_pin_at(&self, slot: u64, pk_hash: &[u8; 32]) -> bool {
+        pk_hash != &[0u8; 32]
+            && self
+                .slashable_keys_at(slot, |k| &k.mldsa44_pk_hash == pk_hash)
+                .is_some()
+    }
+
+    /// First slot a rotation may start or complete: [`MIN_NODE_ROTATION_INTERVAL_SLOTS`] after
+    /// the last one, and not while the key set it replaced can still be convicted. A second
+    /// rotation inside that window would drop a key set evidence still points at.
+    pub fn next_rotation_slot(&self) -> Option<u64> {
+        if self.generation == 0 {
+            return Some(0);
+        }
+        let cooldown = self.rotated_at_slot.checked_add(MIN_NODE_ROTATION_INTERVAL_SLOTS)?;
+        Some(cooldown.max(self.prev_valid_until_slot))
+    }
+
+    /// This identity with `new` (and `new_x448_pk`) current from `slot`, the current key set
+    /// kept slashable for `window_slots` more slots. `None` if the window overflows or the
+    /// generation count would.
+    pub fn rotated(
+        &self,
+        new: &NodeKeys,
+        new_x448_pk: &[u8; X448_LEN],
+        slot: u64,
+        window_slots: u64,
+    ) -> Option<Self> {
+        Some(Self {
+            operator_id: new.operator_id,
+            ed448_pk: new.ed448_pk,
+            x448_pk: *new_x448_pk,
+            pq_root: new.pq_root,
+            mldsa44_pk_hash: new.mldsa44_pk_hash,
+            prev_operator_id: self.operator_id,
+            prev_ed448_pk: self.ed448_pk,
+            prev_pq_root: self.pq_root,
+            prev_mldsa44_pk_hash: self.mldsa44_pk_hash,
+            rotated_at_slot: slot,
+            prev_valid_until_slot: slot.checked_add(window_slots)?,
+            generation: self.generation.checked_add(1)?,
+            ..*self
+        })
+    }
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -188,6 +345,13 @@ impl OperatorNodeIdentity {
         dst[217] = self.verified;
         dst[218] = self.bump;
         dst[219..251].copy_from_slice(&self.mldsa44_pk_hash);
+        dst[251..283].copy_from_slice(&self.prev_operator_id);
+        dst[283..340].copy_from_slice(&self.prev_ed448_pk);
+        dst[340..372].copy_from_slice(&self.prev_pq_root);
+        dst[372..404].copy_from_slice(&self.prev_mldsa44_pk_hash);
+        dst[404..412].copy_from_slice(&self.rotated_at_slot.to_le_bytes());
+        dst[412..420].copy_from_slice(&self.prev_valid_until_slot.to_le_bytes());
+        dst[420..428].copy_from_slice(&self.generation.to_le_bytes());
         Some(())
     }
 
@@ -204,6 +368,13 @@ impl OperatorNodeIdentity {
             verified: src[217],
             bump: src[218],
             mldsa44_pk_hash: [0; 32],
+            prev_operator_id: [0; 32],
+            prev_ed448_pk: [0; PUBLIC_KEY_LEN],
+            prev_pq_root: [0; 32],
+            prev_mldsa44_pk_hash: [0; 32],
+            rotated_at_slot: u64::from_le_bytes(src[404..412].try_into().ok()?),
+            prev_valid_until_slot: u64::from_le_bytes(src[412..420].try_into().ok()?),
+            generation: u64::from_le_bytes(src[420..428].try_into().ok()?),
         };
         s.operator.copy_from_slice(&src[8..40]);
         s.operator_id.copy_from_slice(&src[40..72]);
@@ -211,6 +382,10 @@ impl OperatorNodeIdentity {
         s.x448_pk.copy_from_slice(&src[129..185]);
         s.pq_root.copy_from_slice(&src[185..217]);
         s.mldsa44_pk_hash.copy_from_slice(&src[219..251]);
+        s.prev_operator_id.copy_from_slice(&src[251..283]);
+        s.prev_ed448_pk.copy_from_slice(&src[283..340]);
+        s.prev_pq_root.copy_from_slice(&src[340..372]);
+        s.prev_mldsa44_pk_hash.copy_from_slice(&src[372..404]);
         Some(s)
     }
 }
@@ -236,6 +411,19 @@ pub mod job {
     pub const SIG_B: usize = STMT_B + FraudStatement::WIRE_LEN;
     pub const CURSOR: usize = SIG_B + SIGNATURE_LEN;
     pub const LEN: usize = CURSOR + ED448_VERIFY_CURSOR_LEN;
+}
+
+/// Where a [`purpose::ROTATE_POP`] job keeps the key set it would install (inside the
+/// `stmt_b | sig_b` region, which only an equivocation job uses).
+pub mod rotation {
+    use super::*;
+
+    pub const NEW_ED448_PK: usize = job::STMT_B;
+    pub const NEW_X448_PK: usize = NEW_ED448_PK + PUBLIC_KEY_LEN;
+    pub const NEW_PQ_ROOT: usize = NEW_X448_PK + X448_LEN;
+    pub const NEW_MLDSA44_PK_HASH: usize = NEW_PQ_ROOT + 32;
+    pub const END: usize = NEW_MLDSA44_PK_HASH + 32;
+    const _: () = assert!(END <= job::CURSOR);
 }
 
 /// Account size of an [`Ed448Job`] PDA.
@@ -283,7 +471,7 @@ impl Ed448Job {
         };
         if !matches!(
             h.purpose,
-            purpose::POP | purpose::COMPUTATIONAL_FAULT | purpose::EQUIVOCATION
+            purpose::POP | purpose::COMPUTATIONAL_FAULT | purpose::EQUIVOCATION | purpose::ROTATE_POP
         ) {
             return None;
         }
@@ -329,8 +517,18 @@ impl RegisterNodeIdArgs {
     pub const BODY_LEN: usize = PUBLIC_KEY_LEN + X448_LEN + 32 + 32 + SIGNATURE_LEN;
 
     pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
+        self.encode_with(ix::REGISTER_OPERATOR_NODE_ID)
+    }
+
+    /// The `ROTATE_OPERATOR_NODE_ID` instruction data: the same body, `pop_sig` being over
+    /// [`rotate_message`].
+    pub fn encode_rotate_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
+        self.encode_with(ix::ROTATE_OPERATOR_NODE_ID)
+    }
+
+    fn encode_with(&self, opcode: u8) -> [u8; 1 + Self::BODY_LEN] {
         let mut out = [0u8; 1 + Self::BODY_LEN];
-        out[0] = ix::REGISTER_OPERATOR_NODE_ID;
+        out[0] = opcode;
         out[1..58].copy_from_slice(&self.ed448_pk);
         out[58..114].copy_from_slice(&self.x448_pk);
         out[114..146].copy_from_slice(&self.pq_root);
@@ -1663,6 +1861,74 @@ mod tests {
         }
     }
 
+    /// A rotation keeps the replaced key set slashable exactly until `prev_valid_until_slot`, and
+    /// no second rotation can start while it is, so evidence never points at a dropped key set.
+    #[test]
+    fn rotation_keeps_the_replaced_keys_slashable_for_the_window_only() {
+        let registered = OperatorNodeIdentity {
+            operator: [1; 32],
+            operator_id: [2; 32],
+            ed448_pk: [3; 57],
+            x448_pk: [4; 56],
+            pq_root: [5; 32],
+            verified: 1,
+            bump: 254,
+            mldsa44_pk_hash: [6; 32],
+            prev_operator_id: [0; 32],
+            prev_ed448_pk: [0; 57],
+            prev_pq_root: [0; 32],
+            prev_mldsa44_pk_hash: [0; 32],
+            rotated_at_slot: 0,
+            prev_valid_until_slot: 0,
+            generation: 0,
+        };
+        assert_eq!(registered.next_rotation_slot(), Some(0));
+        assert_eq!(registered.previous_keys_at(0), None, "nothing was replaced yet");
+        assert!(!registered.accepts_mldsa_pin_at(0, &[0; 32]));
+
+        let new = NodeKeys { operator_id: [7; 32], ed448_pk: [8; 57], pq_root: [9; 32], mldsa44_pk_hash: [10; 32] };
+        let (at, window) = (1_000, 500);
+        let rotated = registered.rotated(&new, &[11; 56], at, window).unwrap();
+        assert_eq!(rotated.current_keys(), new);
+        assert_eq!((rotated.x448_pk, rotated.generation, rotated.verified), ([11; 56], 1, 1));
+        let old = registered.current_keys();
+        assert_eq!(rotated.previous_keys_at(at + window - 1), Some(old));
+        assert_eq!(rotated.previous_keys_at(at + window), None, "the window is half-open");
+        assert!(rotated.accepts_mldsa_pin_at(at + window - 1, &old.mldsa44_pk_hash));
+        assert!(!rotated.accepts_mldsa_pin_at(at + window, &old.mldsa44_pk_hash));
+        assert!(rotated.accepts_mldsa_pin_at(u64::MAX, &new.mldsa44_pk_hash));
+        let by_id = |id: [u8; 32]| move |k: &NodeKeys| k.operator_id == id;
+        assert_eq!(rotated.slashable_keys_at(at, by_id(old.operator_id)), Some(old));
+        assert_eq!(rotated.slashable_keys_at(at + window, by_id(old.operator_id)), None);
+        assert_eq!(rotated.slashable_keys_at(at + window, by_id(new.operator_id)), Some(new));
+
+        assert_eq!(rotated.next_rotation_slot(), Some(at + MIN_NODE_ROTATION_INTERVAL_SLOTS));
+        let long = registered.rotated(&new, &[11; 56], at, MIN_NODE_ROTATION_INTERVAL_SLOTS * 2).unwrap();
+        assert_eq!(long.next_rotation_slot(), Some(at + MIN_NODE_ROTATION_INTERVAL_SLOTS * 2));
+        assert_eq!(registered.rotated(&new, &[11; 56], u64::MAX, 1), None);
+
+        let mut buf = [0u8; OperatorNodeIdentity::LEN];
+        rotated.pack(&mut buf).unwrap();
+        assert_eq!(OperatorNodeIdentity::unpack(&buf), Some(rotated));
+
+        let m0 = rotate_message(&[1; 32], &[2; 32], 0, &[3; 57], &[4; 57], &[5; 32], &[6; 56], &[7; 32]);
+        let m1 = rotate_message(&[1; 32], &[2; 32], 1, &[3; 57], &[4; 57], &[5; 32], &[6; 56], &[7; 32]);
+        assert_ne!(m0, m1, "the generation makes each rotation message single-use");
+        assert_eq!(&m0[..12], ROTATE_DOMAIN);
+        assert_eq!(&m0[ROTATE_MESSAGE_LEN - 32..], &[7; 32]);
+
+        let reg = RegisterNodeIdArgs {
+            ed448_pk: [1; 57],
+            x448_pk: [2; 56],
+            pq_root: [3; 32],
+            mldsa44_pk_hash: [11; 32],
+            pop_sig: [4; 114],
+        };
+        let enc = reg.encode_rotate_bytes();
+        assert_eq!(enc[0], ix::ROTATE_OPERATOR_NODE_ID);
+        assert_eq!(RegisterNodeIdArgs::decode(&enc[1..]), Some(reg));
+    }
+
     #[test]
     fn layouts_round_trip() {
         let id = OperatorNodeIdentity {
@@ -1674,6 +1940,13 @@ mod tests {
             verified: 1,
             bump: 254,
             mldsa44_pk_hash: [6; 32],
+            prev_operator_id: [12; 32],
+            prev_ed448_pk: [13; 57],
+            prev_pq_root: [14; 32],
+            prev_mldsa44_pk_hash: [15; 32],
+            rotated_at_slot: 0x1111,
+            prev_valid_until_slot: 0x2222,
+            generation: 3,
         };
         let mut buf = [0u8; OperatorNodeIdentity::LEN];
         id.pack(&mut buf).unwrap();

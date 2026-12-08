@@ -13,8 +13,14 @@ use dreggference_wire::mldsa44::{Mldsa44Cursor, MLDSA44_PK_LEN, MLDSA44_ROWS};
 use dreggference_wire::pq_receipt::{
     decode_write, job, job_state, MldsaJobHeader, MldsaJobKind, MAX_STEP_ROWS, SEED_MLDSA_JOB,
 };
+use dreggference_wire::ed448_slash::OperatorNodeIdentity;
 use dreggference_wire::protocol::DreggError;
-use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
+use pinocchio::{
+    cpi::Seed,
+    error::ProgramError,
+    sysvars::{clock::Clock, Sysvar},
+    AccountView, Address, ProgramResult,
+};
 use solana_sha256_hasher::hashv;
 
 use crate::cpi::{close_pda_account, create_pda_account, err, verify_pda, writable_data};
@@ -107,8 +113,9 @@ pub(crate) fn write(program: &Address, accounts: &mut [AccountView], body: &[u8]
 /// signature is required for the first step, which ends the job's `WRITING` state; once the job
 /// is `RUNNING` anyone may crank it, with or without account `2`.
 ///
-/// The first step checks `SHA-256(pk)` against the operator's pin (a mismatch fails the
-/// transaction and leaves the job writable) and decodes the signature; a malformed signature
+/// The first step checks `SHA-256(pk)` against the operator's pin, or against the pin its last
+/// rotation replaced while that key set's slashing window is open (a mismatch fails the
+/// transaction and leaves the job writable), and decodes the signature; a malformed signature
 /// rejects the job. Every step then runs up to `rows` rows of the verification, and the step that
 /// finishes the last row sets `ACCEPTED` or `REJECTED`.
 ///
@@ -139,7 +146,8 @@ pub(crate) fn step(program: &Address, accounts: &mut [AccountView], body: &[u8])
             }
             begin_and_run_rows(
                 &mut accounts[0],
-                &id.mldsa44_pk_hash,
+                &id,
+                Clock::get()?.slot,
                 h.kind,
                 &h.receipt_digest,
                 rows,
@@ -154,7 +162,8 @@ pub(crate) fn step(program: &Address, accounts: &mut [AccountView], body: &[u8])
 #[inline(never)]
 fn begin_and_run_rows(
     acc: &mut AccountView,
-    pinned: &[u8; 32],
+    identity: &OperatorNodeIdentity,
+    slot: u64,
     kind: MldsaJobKind,
     digest: &[u8; 32],
     rows: usize,
@@ -162,7 +171,7 @@ fn begin_and_run_rows(
     let mut data = writable_data(acc)?;
     let (head, payload) = data.split_at_mut(job::PAYLOAD);
     let (pk, sig) = payload.split_at(MLDSA44_PK_LEN);
-    if hashv(&[pk]).to_bytes() != *pinned {
+    if !identity.accepts_mldsa_pin_at(slot, &hashv(&[pk]).to_bytes()) {
         return Err(err(DreggError::MldsaKeyNotPinned));
     }
     let Some(mut cursor) = Mldsa44Cursor::begin(pk, &kind.attest_message(digest), kind.ctx(), sig) else {
@@ -218,7 +227,9 @@ pub(crate) fn close(program: &Address, accounts: &mut [AccountView], _body: &[u8
 }
 
 /// For `OPEN_BOND_DISPUTE` and `OPEN_ED448_FRAUD_SLASH`: require an `ACCEPTED` job of `kind`
-/// owned by `challenger` for `(operator, digest)` and close it to `challenger`.
+/// owned by `challenger` for `(operator, digest)` and close it to `challenger`. Returns
+/// `SHA-256` of the key it verified under, so a caller that judges evidence against one of the
+/// operator's key sets can require the job used that set's pin.
 pub(crate) fn consume_accepted(
     program: &Address,
     job_acc: &mut AccountView,
@@ -226,7 +237,7 @@ pub(crate) fn consume_accepted(
     operator: &[u8; 32],
     kind: MldsaJobKind,
     receipt_digest: &[u8; 32],
-) -> ProgramResult {
+) -> Result<[u8; 32], ProgramError> {
     let h = load_job(job_acc, program)?;
     if h.kind != kind
         || h.state != job_state::ACCEPTED
@@ -236,5 +247,13 @@ pub(crate) fn consume_accepted(
     {
         return Err(err(DreggError::MldsaJobInvalid));
     }
-    close_pda_account(job_acc, challenger)
+    let pk_hash = {
+        let data = job_acc.try_borrow()?;
+        let pk = data
+            .get(job::PAYLOAD..job::PAYLOAD + MLDSA44_PK_LEN)
+            .ok_or(err(DreggError::MldsaJobInvalid))?;
+        hashv(&[pk]).to_bytes()
+    };
+    close_pda_account(job_acc, challenger)?;
+    Ok(pk_hash)
 }

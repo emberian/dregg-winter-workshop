@@ -71,7 +71,7 @@ use dreggference_wire::receipt::{
 };
 use dreggference_wire::tab_escrow::{
     ClaimPqTabArgs, OpenPqTabArgs, PoolTabTerms, TabEscrow, TabEscrowStatus, MAX_CLAIM_STEP_TICKS,
-    MIN_CLAIM_GRACE_SLOTS, MIN_TAB_TERM_SLOTS,
+    MAX_TAB_HORIZON_SLOTS, MIN_CLAIM_GRACE_SLOTS, MIN_TAB_TERM_SLOTS,
 };
 use dreggference_wire::mldsa44::{derive_mldsa44_seed, WORKER_MLDSA44_SEED_DOMAIN};
 use dreggference_wire::pq_receipt::{
@@ -1062,6 +1062,78 @@ fn pq_tab_open_enforces_minimum_term_onchain() {
     );
     open_tab(&mut env, &owner, &worker, &boundary, None);
     assert_eq!(tab_escrow(&env.svm, &boundary.tab).expiry_slot, boundary.args.expiry_slot);
+}
+
+/// An escrow pins its worker's stake until a receipt served on its last claim slot is past its
+/// dispute horizon: no unbond started after the open, nor one already pending, lets the stake
+/// leave before a scan slash, an `Ed448` slash or a bond dispute could still reach it.
+#[test]
+fn pq_tab_open_locks_the_worker_unbond_through_the_tab_dispute_horizon() {
+    let mut env = setup_env();
+    warp_slot(&mut env.svm, 100);
+    register_model(&mut env, 1, 5120, 128, [0x11; 32]);
+    let (worker_kp, worker_ata) = (env.operators[0].0.insecure_clone(), env.operators[0].1);
+    let worker = worker_kp.pubkey();
+    let worker_ed448_id = verified_node_id(&mut env, &worker_kp, 0x4E);
+    let owner = Keypair::new();
+    env.svm.airdrop(&owner.pubkey(), 10_000_000_000).unwrap();
+    let bond_pda = operator_bond_pda(&env.program_id, &worker).0;
+    let bond_of = |svm: &LiteSVM| OperatorBond::unpack(&svm.get_account(&bond_pda).unwrap().data).unwrap();
+    let session = |env: &TestEnv, tag: u8, expiry_in: u64| {
+        TabSession::new(env, &owner.pubkey(), &worker, worker_ed448_id, tag, 1, 100, 10_000, 9, expiry_in)
+    };
+
+    // A claimable horizon beyond the cap is refused: it would let a stranger hold the stake.
+    let too_long = session(&env, 0xE0, MAX_TAB_HORIZON_SLOTS);
+    let e = send_tx_err(
+        &mut env.svm,
+        &[ix_open_pq_tab(&env.program_id, &owner.pubkey(), &worker, &too_long.args, None)],
+        &owner,
+        &[&owner],
+    );
+    expect_custom(&e, DreggError::PqTabInvalid);
+
+    // A tab that outlives the unbond delay several times over.
+    let unbond_delay = ProtocolConfig::min_required_unbond_slots(16).unwrap();
+    let tab = session(&env, 0xE1, 4 * unbond_delay);
+    assert_eq!(bond_of(&env.svm).withdraw_locked_until_slot, 0);
+    open_tab(&mut env, &owner, &worker, &tab, None);
+    let last_claim = tab.args.last_claim_slot().unwrap();
+    let lock = bond_of(&env.svm).withdraw_locked_until_slot;
+    assert_eq!(lock, ProtocolConfig::tab_withdraw_lock_slot(16, last_claim).unwrap());
+    assert!(lock >= last_claim + 16 + COURT_WINDOW_SLOTS, "a receipt on the last claim slot is still judged");
+
+    // The worker unbonds right after the open.
+    send_tx(
+        &mut env.svm,
+        &[ix_request_unbond(&env.program_id, &worker, 10_000_000_000)],
+        &worker_kp,
+        &[&worker_kp],
+    );
+    let ready = bond_of(&env.svm).unbond_ready_slot;
+    assert!(ready < lock);
+
+    // No new escrow is opened to a worker whose stake is on its way out.
+    let second = session(&env, 0xE2, 1_000);
+    let e = send_tx_err(
+        &mut env.svm,
+        &[ix_open_pq_tab(&env.program_id, &owner.pubkey(), &worker, &second.args, None)],
+        &owner,
+        &[&owner],
+    );
+    expect_custom(&e, DreggError::OperatorUnbonding);
+
+    let withdraw = ix_withdraw_unbond(&env.program_id, &worker, &worker_ata, &dregg_mint_address());
+    // The unbond delay alone has passed: still locked by the escrow.
+    for slot in [ready, lock - 1] {
+        warp_slot(&mut env.svm, slot);
+        let e = send_tx_err(&mut env.svm, &[withdraw.clone()], &worker_kp, &[&worker_kp]);
+        expect_custom(&e, DreggError::UnbondCooldownActive);
+    }
+    warp_slot(&mut env.svm, lock);
+    let before = token_balance(&env.svm, &worker_ata);
+    send_tx(&mut env.svm, &[withdraw], &worker_kp, &[&worker_kp]);
+    assert_eq!(token_balance(&env.svm, &worker_ata), before + 10_000_000_000);
 }
 
 /// One `CLAIM_PQ_TAB_TICKS` checkpoint, submitted by the config authority (claims are
@@ -5069,6 +5141,155 @@ mod ed448_slash_e2e {
         log_sf.report();
         assert!(bond(&env, &liar_op.pubkey()).bonded_amount < liar_before_3.bonded_amount);
     }
+
+    /// `ROTATE_OPERATOR_NODE_ID` answers only to the identity's operator, needs a proof of
+    /// possession by the new key and a nonzero `ML-DSA-44` pin, and waits out a cooldown. The
+    /// replaced key set convicts until `prev_valid_until_slot` and not after, and never mixed with
+    /// the new set's `ML-DSA-44` key; the new set convicts throughout.
+    #[test]
+    fn rotate_operator_node_id_is_gated_and_keeps_the_replaced_keys_slashable_for_the_window() {
+        use dreggference_sdk::ed448_slash::{
+            ix_finalize_node_rotation, ix_rotate_operator_node_id, rotate_job_pda, rotate_node_id_args,
+        };
+        use dreggference_wire::ed448_slash::MIN_NODE_ROTATION_INTERVAL_SLOTS;
+        use dreggference_wire::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS;
+        use solana_instruction::AccountMeta;
+
+        let mut env = setup_env();
+        let pid = env.program_id;
+        let op = env.operators[0].0.insecure_clone();
+        let stranger = env.operators[1].0.insecure_clone();
+        let old_sk = Ed448SigningKey::from_seed([0x31; 57]);
+        let new_sk = Ed448SigningKey::from_seed([0x32; 57]);
+        let (old_root, new_root) = ([0x41; 32], [0x42; 32]);
+        let mut log = CuLog::new("rotate_register");
+        assert_eq!(register(&mut env, &op, &old_sk, &old_sk, old_root, &mut log), job_state::ACCEPTED);
+        let old_id = OperatorId::derive(&old_sk.verifying_key(), &old_root);
+        let new_id = OperatorId::derive(&new_sk.verifying_key(), &new_root);
+        let x448 = X448Secret::from_bytes([0x45; 56]).public_key().0;
+        let new_pin = super::mldsa44_pk_hash(new_sk.as_seed());
+        let registered = node_identity(&env, &op.pubkey()).unwrap();
+        assert_eq!(registered.generation, 0);
+        let good = rotate_node_id_args(&pid, &registered, &new_sk, x448, new_root, new_pin);
+        let rotate = |args| ix_rotate_operator_node_id(&pid, &op.pubkey(), 0, args);
+
+        // Another signer cannot rotate the operator's identity.
+        let mut foreign = rotate(&good);
+        foreign.accounts[0] = AccountMeta::new(stranger.pubkey(), true);
+        expect_custom(&send_err(&mut env, foreign, &stranger), DreggError::Unauthorized);
+        // An all-zero `ML-DSA-44` pin is refused before any job opens.
+        let unpinned = rotate_node_id_args(&pid, &registered, &new_sk, x448, new_root, [0; 32]);
+        expect_custom(&send_err(&mut env, rotate(&unpinned), &op), DreggError::InvalidInstruction);
+        // A proof of possession by a key other than the one installed rejects, and the identity
+        // stays as registered.
+        let mut forged = rotate_node_id_args(&pid, &registered, &old_sk, x448, new_root, new_pin);
+        forged.ed448_pk = new_sk.verifying_key().0;
+        send(&mut env, rotate(&forged), &op);
+        let job_addr = rotate_job_pda(&pid, &op.pubkey(), 0);
+        let mut log = CuLog::new("rotate_forged_pop");
+        assert_eq!(crank(&mut env, &job_addr, &op, &mut log), job_state::REJECTED);
+        send(&mut env, ix_finalize_node_rotation(&pid, &op.pubkey(), &op.pubkey(), 0), &op);
+        assert_eq!(node_identity(&env, &op.pubkey()), Some(registered));
+        // A proof signed for another deployment's program id rejects too.
+        let elsewhere = rotate_node_id_args(&Address::new_unique(), &registered, &new_sk, x448, new_root, new_pin);
+        send(&mut env, rotate(&elsewhere), &op);
+        assert_eq!(crank(&mut env, &job_addr, &op, &mut log), job_state::REJECTED);
+        send(&mut env, ix_finalize_node_rotation(&pid, &op.pubkey(), &op.pubkey(), 0), &op);
+        assert_eq!(node_identity(&env, &op.pubkey()), Some(registered));
+
+        // The honest rotation.
+        let rotated_at = 100;
+        warp_slot(&mut env.svm, rotated_at);
+        let mut log = CuLog::new("rotate_node_id");
+        log.push(send(&mut env, rotate(&good), &op));
+        assert_eq!(crank(&mut env, &job_addr, &op, &mut log), job_state::ACCEPTED);
+        log.push(send(&mut env, ix_finalize_node_rotation(&pid, &op.pubkey(), &op.pubkey(), 0), &op));
+        log.report();
+        assert!(env.svm.get_account(&job_addr).map_or(true, |a| a.data.is_empty()));
+        let id = node_identity(&env, &op.pubkey()).unwrap();
+        assert_eq!(
+            (id.operator_id, id.ed448_pk, id.pq_root, id.mldsa44_pk_hash, id.x448_pk, id.generation),
+            (new_id.0, new_sk.verifying_key().0, new_root, new_pin, x448, 1)
+        );
+        assert_eq!(
+            (id.prev_operator_id, id.prev_ed448_pk, id.prev_mldsa44_pk_hash, id.rotated_at_slot),
+            (old_id.0, old_sk.verifying_key().0, registered.mldsa44_pk_hash, rotated_at)
+        );
+        let until = id.prev_valid_until_slot;
+        assert_eq!(until, rotated_at + 16 + MAX_RECEIPT_FUTURE_SKEW_SLOTS);
+
+        // The cooldown refuses a second rotation, even once the old keys' window has closed.
+        let again = rotate_node_id_args(&pid, &id, &old_sk, x448, old_root, registered.mldsa44_pk_hash);
+        let rotate_again = |env: &mut TestEnv| send_err(env, ix_rotate_operator_node_id(&pid, &op.pubkey(), 1, &again), &op);
+        expect_custom(&rotate_again(&mut env), DreggError::NodeRotationCooldown);
+        warp_slot(&mut env.svm, rotated_at + MIN_NODE_ROTATION_INTERVAL_SLOTS - 1);
+        expect_custom(&rotate_again(&mut env), DreggError::NodeRotationCooldown);
+        warp_slot(&mut env.svm, until - 1);
+
+        let equivocation = |accused: OperatorId, round: u64, sk: &Ed448SigningKey| {
+            let (stmt_a, sig_a) = signed_statement(&stmt(FraudKind::CorruptStreamColumn, accused, round, 0xA1), sk);
+            let (stmt_b, sig_b) = signed_statement(&stmt(FraudKind::CorruptStreamColumn, accused, round, 0xB2), sk);
+            OpenEd448FraudArgs { stmt_a, sig_a, stmt_b, sig_b }
+        };
+        let open = |env: &mut TestEnv, ch: &Challenger, args: &OpenEd448FraudArgs| {
+            send_err(env, ix_open_ed448_fraud_slash(&pid, &ch.kp.pubkey(), &op.pubkey(), args), &ch.kp)
+        };
+
+        // Inside the window the old keys convict, but only as a set: old `Ed448` statements with
+        // attestations under the new `ML-DSA-44` key open nothing.
+        let mixed_ch = new_challenger(&mut env);
+        let mixed = equivocation(old_id, 40, &old_sk);
+        env.pq_seeds.insert(op.pubkey(), *new_sk.as_seed());
+        accept_stmt_pq(&mut env, &mixed_ch.kp, &op.pubkey(), &[mixed.stmt_a, mixed.stmt_b]);
+        expect_custom(&open(&mut env, &mixed_ch, &mixed), DreggError::MldsaKeyNotPinned);
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 0);
+
+        env.pq_seeds.insert(op.pubkey(), *old_sk.as_seed());
+        let ch = new_challenger(&mut env);
+        let old_fraud = equivocation(old_id, 41, &old_sk);
+        let before = bond(&env, &op.pubkey());
+        let mut log = CuLog::new("rotated_out_key_slash");
+        assert_eq!(prove(&mut env, &ch, &op.pubkey(), &old_fraud, &mut log), job_state::ACCEPTED);
+        let after = bond(&env, &op.pubkey());
+        assert_eq!(after.slashed_count, before.slashed_count + 1, "the replaced key is still slashable");
+        assert!(token_balance(&env.svm, &ch.dregg) > 0);
+
+        // Attestations staged inside the window, a proof opened once it closed: refused, and the
+        // replaced `ML-DSA-44` key no longer passes a job's first step.
+        let late_ch = new_challenger(&mut env);
+        let late = equivocation(old_id, 42, &old_sk);
+        accept_stmt_pq(&mut env, &late_ch.kp, &op.pubkey(), &[late.stmt_a, late.stmt_b]);
+        warp_slot(&mut env.svm, until);
+        expect_custom(&open(&mut env, &late_ch, &late), DreggError::Ed448FraudInvalid);
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 0);
+        let late_digest = [0xD7; 32];
+        stage_pq(
+            &mut env.svm,
+            &pid,
+            &late_ch.kp,
+            &op.pubkey(),
+            MldsaJobKind::FraudStatement,
+            &late_digest,
+            &pq_attestation_kind(old_sk.as_seed(), MldsaJobKind::FraudStatement, &late_digest),
+        );
+        let step = ix_step_mldsa_receipt_job(&pid, &late_ch.kp.pubkey(), &op.pubkey(), &late_digest, PQ_ROWS_PER_STEP);
+        let failed = send_tx_err(&mut env.svm, &[ix_compute_unit_limit(1_400_000), step], &late_ch.kp, &[&late_ch.kp]);
+        expect_custom(&failed, DreggError::MldsaKeyNotPinned);
+
+        // The new key set convicts after the window too.
+        env.pq_seeds.insert(op.pubkey(), *new_sk.as_seed());
+        let ch_new = new_challenger(&mut env);
+        let new_fraud = equivocation(new_id, 43, &new_sk);
+        let before = bond(&env, &op.pubkey());
+        assert_eq!(prove(&mut env, &ch_new, &op.pubkey(), &new_fraud, &mut log), job_state::ACCEPTED);
+        assert_eq!(bond(&env, &op.pubkey()).slashed_count, before.slashed_count + 1);
+        log.report();
+
+        // Past both the cooldown and the window, the next rotation (generation 1) opens.
+        warp_slot(&mut env.svm, rotated_at + MIN_NODE_ROTATION_INTERVAL_SLOTS);
+        send(&mut env, ix_rotate_operator_node_id(&pid, &op.pubkey(), 1, &again), &op);
+        assert!(job_header(&env, &rotate_job_pda(&pid, &op.pubkey(), 1)).is_some());
+    }
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -5295,6 +5516,69 @@ fn pay_channel_split_to_vault_is_refused_and_sub_rent_split_folds_into_the_payee
     assert_eq!(lamports(&env.svm, &payee.pubkey()), payee_before + split.payee + split.split);
     assert_eq!(lamports(&env.svm, &env.treasury_pk), treasury_before + split.fee);
     assert_eq!(user_vault(&env.svm, &vault).reserved_balance, u64::from(cap_ticks) * 3 - 3_000);
+}
+
+/// A split or royalty recipient the runtime cannot credit (here an executable program account)
+/// never reverts the payout: its share goes to the payee of a channel settlement and to the
+/// worker of a tab claim.
+#[test]
+fn executable_split_and_royalty_recipients_fold_into_the_payee() {
+    let mut env = setup_env();
+    let program = env.program_id;
+    let executable = env.court_id;
+    let exe = env.svm.get_account(&executable).unwrap();
+    assert!(exe.executable && exe.lamports > 0);
+
+    // Pay channel: 10% split to the executable account.
+    let (owner, payee) = (Keypair::new(), Keypair::new());
+    env.svm.airdrop(&owner.pubkey(), 5_000_000_000).unwrap();
+    env.svm.airdrop(&payee.pubkey(), 1_000_000_000).unwrap();
+    let (vault, channel_id, _, mut payer) =
+        open_sol_channel(&mut env, &owner, &payee.pubkey(), executable.to_bytes(), 1_000, 0x37);
+    let payees = ChannelPayees {
+        owner: owner.pubkey(),
+        payee: payee.pubkey(),
+        treasury: env.treasury_pk,
+        split: Some(executable),
+        payee_authority: payee.pubkey(),
+    };
+    let (payee_before, treasury_before) = (lamports(&env.svm, &payee.pubkey()), lamports(&env.svm, &env.treasury_pk));
+    let settle_args = channel_settle_args(&env, &vault, &channel_id, &mut payer, 1_000, None);
+    let cranker = env.authority.insecure_clone();
+    send_tx(&mut env.svm, &[ix_settle_pay_channel(&program, &vault, &channel_id, &payees, &settle_args, None)], &cranker, &[&cranker]);
+    // The executable account is already rent-exempt, so only its creditability decides the fold.
+    let split = split_payout(3_000, 1_000, DEFAULT_TREASURY_BPS).unwrap();
+    assert!(split.split > 0);
+    assert_eq!(lamports(&env.svm, &executable), exe.lamports, "the executable account is untouched");
+    assert_eq!(lamports(&env.svm, &payee.pubkey()), payee_before + split.payee + split.split);
+    assert_eq!(lamports(&env.svm, &env.treasury_pk), treasury_before + split.fee);
+
+    // Tab claim: a model whose royalty key is the executable account.
+    register_model(&mut env, 0x5151, 5120, 128, bonsai_column::ROOT);
+    let authority = env.authority.insecure_clone();
+    let terms = UpdateModelRecordArgs { creator_royalty_pubkey: executable.to_bytes(), royalty_bps: 500 };
+    send_tx(&mut env.svm, &[ix_update_model_record(&program, &authority.pubkey(), 0x5151, &terms)], &authority, &[&authority]);
+    let tab_owner = Keypair::new();
+    env.svm.airdrop(&tab_owner.pubkey(), 5_000_000_000).unwrap();
+    let worker_kp = env.operators[0].0.insecure_clone();
+    let worker = worker_kp.pubkey();
+    let worker_ed448_id = verified_node_id(&mut env, &worker_kp, 0x47);
+    let mut tab = TabSession::new(&env, &tab_owner.pubkey(), &worker, worker_ed448_id, 7, 0x5151, 10_000, 100, 9, 2_000);
+    open_tab(&mut env, &tab_owner, &worker, &tab, None);
+    tab.stream(4_000);
+    let tab_payees = TabPayees { worker, treasury: env.treasury_pk, royalty: executable };
+    let (w_before, t_before, tab_before) =
+        (lamports(&env.svm, &worker), lamports(&env.svm, &env.treasury_pk), lamports(&env.svm, &tab.tab));
+    claim_voucher(&mut env, &tab, &worker, &tab_payees, None);
+    let paid = 4_000 * 100;
+    let model = ModelRecord::unpack(&env.svm.get_account(&model_pda(&program, 0x5151).0).unwrap().data).unwrap();
+    let cfg = ProtocolConfig::unpack(&env.svm.get_account(&dreggference_sdk::config_pda(&program).0).unwrap().data).unwrap();
+    let parts = dreggference_wire::protocol::compute_payment_split(paid, false, cfg.treasury_bps, model.royalty_bps).unwrap();
+    assert!(parts.creator_royalty > 0);
+    assert_eq!(lamports(&env.svm, &executable), exe.lamports);
+    assert_eq!(lamports(&env.svm, &worker), w_before + parts.worker_payout + parts.creator_royalty);
+    assert_eq!(lamports(&env.svm, &env.treasury_pk), t_before + parts.treasury_payout);
+    assert_eq!(lamports(&env.svm, &tab.tab), tab_before - paid, "exact lamport conservation");
 }
 
 /// Tokens sent straight to a vault's token account cannot keep the owner from closing it.

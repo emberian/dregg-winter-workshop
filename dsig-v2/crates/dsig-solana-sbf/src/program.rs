@@ -9,8 +9,10 @@
 //!   `OP_INIT_STAGE`.
 //! * Zero-rent ephemeral CPI finalization (`OP_FINALIZE_EPHEMERAL_CLOSE`: `0` permanent accounts,
 //!   `0` permanent lamports, emits `80 B` `PQVERF02` receipt via `sol_set_return_data`).
-//! * Fixed-size `1,648 B` 32-peak Keccak-256 MMR accumulator (`OP_INIT_MMR` /
+//! * Fixed-size `1,680 B` 32-peak Keccak-256 MMR accumulator (`OP_INIT_MMR` /
 //!   `OP_FINALIZE_APPEND_MMR` / `OP_VERIFY_MMR_INCLUSION`: `O(1)` rent forever, `0` lamports/proof).
+//! * Rent reclaim: the VK's writer closes it (`OP_CLOSE_VK`), the MMR's authority closes it
+//!   (`OP_CLOSE_MMR`).
 
 use pinocchio::{
     AccountView, Address, ProgramResult, Resize,
@@ -58,18 +60,22 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
-fn create_pda_funded_3(
+/// Create the PDA at `seeds` (`3` or `4` of them), topping up whatever lamports it already holds.
+fn create_pda_funded(
     id: &Address,
     payer: &AccountView,
     target: &AccountView,
-    seeds: [&[u8]; 3],
+    seeds: &[&[u8]],
     initial_size: usize,
     final_rent_size: usize,
 ) -> ProgramResult {
     if !payer.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    let (address, bump) = Address::find_program_address(&seeds, id);
+    if seeds.len() != 3 && seeds.len() != 4 {
+        return Err(BAD);
+    }
+    let (address, bump) = Address::find_program_address(seeds, id);
     if target.address() != &address
         || !target.owned_by(&pinocchio_system::ID)
         || target.data_len() != 0
@@ -79,12 +85,17 @@ fn create_pda_funded_3(
     let rent = Rent::get()?.try_minimum_balance(final_rent_size)?;
     let lamports = rent.saturating_sub(target.lamports());
     let bump_arr = [bump];
-    let signer_seeds = [
+    let mut signer_seeds = [
         Seed::from(seeds[0]),
         Seed::from(seeds[1]),
         Seed::from(seeds[2]),
         Seed::from(&bump_arr),
+        Seed::from(&bump_arr),
     ];
+    if let Some(fourth) = seeds.get(3) {
+        signer_seeds[3] = Seed::from(*fourth);
+    }
+    let signer_seeds = &signer_seeds[..seeds.len() + 1];
     CreateAccountAllowPrefund {
         to: target,
         space: initial_size as u64,
@@ -95,7 +106,7 @@ fn create_pda_funded_3(
             Some(Funding { from: payer, lamports })
         },
     }
-    .invoke_signed(&[Signer::from(&signer_seeds)])
+    .invoke_signed(&[Signer::from(signer_seeds)])
 }
 
 fn credit(to: &mut AccountView, amount: u64) -> ProgramResult {
@@ -110,6 +121,16 @@ fn credit(to: &mut AccountView, amount: u64) -> ProgramResult {
 fn close_and_refund(target: &mut AccountView, refund: &mut AccountView) -> ProgramResult {
     credit(refund, target.lamports())?;
     target.close()
+}
+
+/// Zero `target`'s data, then close it to `refund`: the account leaves this program with no
+/// lamports and no bytes, so nothing reads a stale header if its address is ever funded again.
+fn wipe_close_and_refund(target: &mut AccountView, refund: &mut AccountView) -> ProgramResult {
+    if target.address() == refund.address() {
+        return Err(BAD);
+    }
+    target.try_borrow_mut()?.fill(0);
+    close_and_refund(target, refund)
 }
 
 /// Emit canonical `80 B` `VerifiedProofReceipt` via Solana return data (`sol_set_return_data`).
@@ -174,11 +195,11 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             }
             let final_size = VK_HEADER_BYTES + total_len;
             let init_size = final_size.min(MAX_RESIZE_STEP);
-            create_pda_funded_3(
+            create_pda_funded(
                 id,
                 writer,
                 vk,
-                [VK_SEED, writer.address().as_ref(), salt],
+                &[VK_SEED, writer.address().as_ref(), salt],
                 init_size,
                 final_size,
             )?;
@@ -337,11 +358,11 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             }
             let final_size = STAGE_PAYLOAD_OFF + proof_len + tail_len;
             let init_size = final_size.min(MAX_RESIZE_STEP);
-            create_pda_funded_3(
+            create_pda_funded(
                 id,
                 writer,
                 stage,
-                [STAGE_SEED, writer.address().as_ref(), salt],
+                &[STAGE_SEED, writer.address().as_ref(), salt],
                 init_size,
                 final_size,
             )?;
@@ -552,8 +573,9 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         }
 
         // OP_INIT_MMR: data = [namespace: 32 B][nonzero pinned_vk_digest: 32 B]
-        // The PDA commits to both, so another payer cannot squat a consumer's (namespace, VK).
-        // accounts = [payer (signer, mut), mmr_pda (mut), system_program]
+        // The PDA commits to the authority (the signing payer), the namespace and the VK, so no
+        // other key can create, and later close, an accumulator at an address a consumer pins.
+        // accounts = [authority (signer, mut, payer), mmr_pda (mut), system_program]
         (OP_INIT_MMR, [payer, mmr, system])
             if data.len() == 64 && system.address() == &pinocchio_system::ID =>
         {
@@ -562,23 +584,68 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if pinned_vk_digest == &[0u8; 32] {
                 return Err(ProgramError::Custom(ERR_INVALID_MMR));
             }
-            create_pda_funded_3(
+            let authority: &[u8; 32] = payer.address().as_array();
+            create_pda_funded(
                 id,
                 payer,
                 mmr,
-                [MMR_SEED, namespace, pinned_vk_digest],
+                &mmr_seeds(authority, namespace, pinned_vk_digest),
                 MMR_BYTES,
                 MMR_BYTES,
             )?;
             let mut m = mmr.try_borrow_mut()?;
-            mmr_init(&SolKeccak256, &mut m, namespace, pinned_vk_digest)
+            mmr_init(&SolKeccak256, &mut m, authority, namespace, pinned_vk_digest)
                 .map_err(ProgramError::Custom)?;
             Ok(())
         }
 
+        // OP_CLOSE_VK: data = []
+        // accounts = [writer (signer, mut, rent recipient), vk_pda (mut)]
+        // In any phase: aborts an upload or retires a frozen VK. No account links to a VK
+        // address; stages and pins re-check its digest (see `OP_CLOSE_VK`).
+        (OP_CLOSE_VK, [writer, vk]) if data.is_empty() => {
+            if !writer.is_signer() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            if !vk.owned_by(id) || vk.data_len() < VK_HEADER_BYTES {
+                return Err(STATE);
+            }
+            {
+                let v = vk.try_borrow()?;
+                if &v[0..8] != VK_MAGIC {
+                    return Err(STATE);
+                }
+                if &v[VK_WRITER..VK_DIGEST] != writer.address().as_ref() {
+                    return Err(ProgramError::IncorrectAuthority);
+                }
+            }
+            wipe_close_and_refund(vk, writer)
+        }
+
+        // OP_CLOSE_MMR: data = []
+        // accounts = [authority (signer), mmr_pda (mut), recipient (mut)]
+        (OP_CLOSE_MMR, [authority, mmr, recipient]) if data.is_empty() => {
+            if !authority.is_signer() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            if !mmr.owned_by(id) || mmr.data_len() != MMR_BYTES {
+                return Err(ProgramError::Custom(ERR_INVALID_MMR));
+            }
+            {
+                let m = mmr.try_borrow()?;
+                if &m[0..8] != MMR_MAGIC {
+                    return Err(ProgramError::Custom(ERR_INVALID_MMR));
+                }
+                if &m[MMR_AUTHORITY..MMR_NAMESPACE] != authority.address().as_ref() {
+                    return Err(ProgramError::IncorrectAuthority);
+                }
+            }
+            wipe_close_and_refund(mmr, recipient)
+        }
+
         // OP_FINALIZE_APPEND_MMR: data = []
         // accounts = [writer (signer, mut, refund target), stage_pda (mut), mmr_pda (mut)]
-        // Appends statement leaf into fixed-size 1,648 B MMR (0 new lamports!), emits 80 B receipt,
+        // Appends statement leaf into fixed-size 1,680 B MMR (0 new lamports!), emits 80 B receipt,
         // and closes `stage_pda` refunding 100% of temporary rent to `writer`.
         (OP_FINALIZE_APPEND_MMR, [writer, stage, mmr]) if data.is_empty() => {
             if !mmr.owned_by(id) || mmr.data_len() != MMR_BYTES {

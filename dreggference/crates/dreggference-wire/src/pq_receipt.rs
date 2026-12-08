@@ -277,6 +277,22 @@ impl crate::dregg_id::slash::FraudStatementPqAttestation for PqAttestation {
     }
 }
 
+#[cfg(feature = "alloc")]
+impl crate::dregg_id::slash::DeploymentFraudStatementPqAttestation for PqAttestation {
+    fn verify_fraud_statement_in(
+        &self,
+        deployment: &crate::dregg_id::slash::StatementDeployment,
+        stmt: &FraudStatement,
+    ) -> bool {
+        let domain = DeploymentDomain::new(deployment.program_id, deployment.cluster_genesis);
+        PqAttestation::verify_fraud_statement_in(
+            self,
+            &domain,
+            &fraud_stmt_digest_in(crate::receipt::sha256, &domain, &stmt.to_bytes()),
+        )
+    }
+}
+
 /// An operator's cached `ML-DSA-44` fraud-statement co-signing key. Derived from the Ed448
 /// identity seed exactly like the worker receipt key pinned by `REGISTER_OPERATOR_NODE_ID`.
 #[cfg(feature = "pq-sign")]

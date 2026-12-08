@@ -14,6 +14,10 @@ use dreggference_wire::pool_spend::{
     pool_spend_witness, QuadStep, SparseQuadPoolTree, POOL_QUAD_DEPTH,
 };
 use dreggference_wire::scan_slash::ScanEvidenceHeader;
+use dreggference_wire::spine_outbox::{
+    encode_spine_claim_body, outbox_root32, payout_leaf, spine_outbox_witness, SpineOutboxClaim, SpineOutboxTree,
+    SPINE_OUTBOX_PUB_WORD_INDEX,
+};
 use dreggference_wire::spine_vault::{
     encode_assert_tip, encode_challenge, encode_claim_outbox, encode_respond_object, ix,
     FaultKind, InitSpineVaultArgs, LaneOpening, OutboxPayoutClaim, SpineTipFields,
@@ -385,10 +389,141 @@ impl SpineOutbox {
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// The outbox on the prefix-spine `SLBC` rail
+// -------------------------------------------------------------------------------------------------
+
+/// The Lean-emitted `SLBC` bytes of `PanZk.Bushel.PrefixSpine.prefixSpineSlabCircuit 4`: the
+/// outbox-inclusion circuit of the prefix-spine rail (`dreggference_wire::spine_outbox`). A
+/// vault takes the rail by pinning as `SpineVaultRules::outbox_vk_digest` the digest the proof
+/// verifier freezes for these bytes (`dsig_solana_wire::prover::encode_slbc_vk_payload`), and a
+/// payout is proved with `dsig_solana_wire::prover::prove_slbc_for_sbf` on
+/// [`SpineOutboxProofInput::witness`].
+pub const OUTBOX_SPINE_SLBC: &[u8] = include_bytes!("../../../../panzk/crates/panzk-zkvm/descriptors/prefix_spine_d4.slbc");
+
+/// Host mirror of one outbox tree of the prefix-spine rail (at most 16 payouts per root).
+#[derive(Clone, Debug)]
+pub struct SpineOutboxSlbc {
+    vault: [u8; 32],
+    tree: SpineOutboxTree,
+    payouts: Vec<OutboxPayout>,
+}
+
+/// Everything a claimant needs to prove and claim one payout on the prefix-spine rail.
+#[derive(Clone, Debug)]
+pub struct SpineOutboxProofInput {
+    pub claim: SpineOutboxClaim,
+    /// The circuit's word trace.
+    pub witness: Vec<u64>,
+    /// Its public words, `(index, value)`, in the circuit's order.
+    pub public_words: Vec<(u16, u64)>,
+}
+
+impl SpineOutboxSlbc {
+    pub fn new(vault: &Address) -> Self {
+        Self { vault: vault.to_bytes(), tree: SpineOutboxTree::new(), payouts: Vec::new() }
+    }
+
+    /// Append `payout`, returning its slot; `None` when the tree is full.
+    pub fn push(&mut self, payout: OutboxPayout) -> Option<usize> {
+        let leaf = payout_leaf(&self.vault, &payout.recipient, payout.amount_lamports, &payout.payout_nonce);
+        let slot = self.tree.push(leaf)?;
+        self.payouts.push(payout);
+        Some(slot)
+    }
+
+    /// The `32 B` outbox root a `SpineTip` asserts for this tree.
+    pub fn root(&self) -> [u8; 32] {
+        outbox_root32(&self.tree.root())
+    }
+
+    /// The proof input for the payout in slot `index` against the tree as it is, bound to
+    /// `program`.
+    pub fn payout_witness(&self, program: &Address, index: usize) -> Option<SpineOutboxProofInput> {
+        let payout = *self.payouts.get(index)?;
+        let claim = SpineOutboxClaim {
+            vault: self.vault,
+            outbox_root: self.tree.root(),
+            recipient: payout.recipient,
+            amount_lamports: payout.amount_lamports,
+            payout_nonce: payout.payout_nonce,
+        };
+        let program = program.to_bytes();
+        let witness = spine_outbox_witness(&claim.leaf(), index, &self.tree.siblings(index)?, &claim.salt(&program));
+        let public_words = SPINE_OUTBOX_PUB_WORD_INDEX.into_iter().zip(claim.public_words(&program)).collect();
+        Some(SpineOutboxProofInput { claim, witness, public_words })
+    }
+}
+
+/// `CLAIM_ZK_SPINE_OUTBOX` on the prefix-spine rail: pay `claim` from its vault, consuming the
+/// verified stage `zk_stage` that `fee_payer` wrote in `verifier`.
+pub fn ix_claim_zk_spine_outbox_slbc(
+    program: &Address,
+    fee_payer: &Address,
+    zk_stage: &Address,
+    verifier: &Address,
+    claim: &SpineOutboxClaim,
+) -> Instruction {
+    let vault = Address::new_from_array(claim.vault);
+    let mut data = vec![ix::CLAIM_ZK_SPINE_OUTBOX];
+    data.extend_from_slice(&encode_spine_claim_body(claim));
+    instruction(
+        program,
+        data,
+        vec![
+            AccountMeta::new(*fee_payer, true),
+            AccountMeta::new(*zk_stage, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(spine_payout_nf_pda(program, &vault, &claim.payout_nonce).0, false),
+            AccountMeta::new(Address::new_from_array(claim.recipient), false),
+            AccountMeta::new_readonly(*verifier, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dreggference_wire::spine_vault::{decode_claim_outbox, InitSpineVaultArgs, MIN_SPINE_WINDOW_SLOTS};
+
+    /// A real `SolanaKeccakSlab` proof of an outbox payout under the Lean prefix-spine circuit:
+    /// its public words are the claim's statement, and the frozen key digest is the one a vault
+    /// on this rail pins.
+    #[test]
+    fn the_prefix_spine_rail_proves_a_payout_for_the_sbf_verifier() {
+        use dreggference_wire::spine_outbox::decode_spine_claim_body;
+        use dsig_solana_sbf::prover::{encode_slbc_vk_payload, prove_slbc_for_sbf};
+        let program = Address::new_from_array([7; 32]);
+        let vault = Address::new_from_array([9; 32]);
+        let mut outbox = SpineOutboxSlbc::new(&vault);
+        for i in 0..5u8 {
+            outbox.push(OutboxPayout { recipient: [i; 32], amount_lamports: 10 + i as u64, payout_nonce: [0x40 + i; 32] }).unwrap();
+        }
+        let (vk_payload, vk_digest) = encode_slbc_vk_payload(OUTBOX_SPINE_SLBC).expect("the circuit fits the SBF verifier");
+        let input = outbox.payout_witness(&program, 3).unwrap();
+        let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], 0x0B0C5).expect("an honest payout proves");
+        assert_eq!(out.vk_payload, vk_payload);
+        assert_eq!(out.pub_words, vec![input.public_words.clone()]);
+        assert_ne!(vk_digest, [0u8; 32]);
+
+        // The instruction carries the `50 B` root next to the `32 B` one the tip asserted.
+        let c = ix_claim_zk_spine_outbox_slbc(&program, &vault, &vault, &vault, &input.claim);
+        assert_eq!(c.data[0], ix::CLAIM_ZK_SPINE_OUTBOX);
+        assert_eq!(decode_spine_claim_body(&c.data[1..]), Some((outbox.root(), 13, [0x43; 32], input.claim.outbox_root)));
+        assert_eq!(decode_claim_outbox(&c.data[1..]), None);
+
+        // A trace of a payout the tree does not hold proves, but for another root than the
+        // tree's: no statement the vault would accept.
+        let stranger = payout_leaf(&vault.to_bytes(), &[0x77; 32], 1_000_000, &[0x55; 32]);
+        let forged_claim = SpineOutboxClaim { recipient: [0x77; 32], amount_lamports: 1_000_000, payout_nonce: [0x55; 32], ..input.claim };
+        let forged = spine_outbox_witness(&stranger, 3, &outbox.tree.siblings(3).unwrap(), &forged_claim.salt(&program.to_bytes()));
+        let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&forged], 1).expect("a consistent trace proves its own statement");
+        let wanted: Vec<(u16, u64)> = SPINE_OUTBOX_PUB_WORD_INDEX.into_iter().zip(forged_claim.public_words(&program.to_bytes())).collect();
+        assert_ne!(out.pub_words[0][..14], wanted[..14]);
+        assert_eq!(out.pub_words[0][14..], wanted[14..]);
+        assert!(outbox.payout_witness(&program, 5).is_none());
+    }
 
     #[test]
     fn builders_name_the_derived_accounts_and_encode_their_bodies() {

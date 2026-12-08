@@ -73,6 +73,11 @@ pub const MAX_CLAIM_STEP_TICKS: u32 = DEFAULT_MAX_STEP_TICKS;
 pub const MIN_CLAIM_GRACE_SLOTS: u64 = 150;
 /// Minimum open-term lifetime at the current chain slot, for direct and pool-funded escrows.
 pub const MIN_TAB_TERM_SLOTS: u64 = 8;
+/// Longest span from the open to the escrow's last claim slot ([`OpenPqTabArgs::last_claim_slot`],
+/// `1,512,000` slots = `~7 d`). Opening an escrow locks the worker's unbonding stake until that
+/// slot plus the receipt dispute horizon, and anyone may open one to any worker, so the span is
+/// bounded to bound how long a stranger can hold a worker's stake.
+pub const MAX_TAB_HORIZON_SLOTS: u64 = 1_512_000;
 
 /// Instruction opcodes (first byte of instruction data).
 pub mod ix {
@@ -86,7 +91,9 @@ pub mod ix {
 /// apart by the account count.
 pub mod accounts {
     /// `OPEN_PQ_TAB` (SOL):
-    /// `[payer (signer, w), tab (w), config, model, worker_bond, worker_node_id, system]`.
+    /// `[payer (signer, w), tab (w), config, model, worker_bond (w), worker_node_id, system]`.
+    /// The open raises the worker bond's `withdraw_locked_until_slot` through the escrow's
+    /// dispute horizon ([`crate::protocol::ProtocolConfig::tab_withdraw_lock_slot`]).
     pub const OPEN_SOL_LEN: usize = 7;
     /// `OPEN_PQ_TAB` (SPL) appends `[mint, payer_token (w), vault (w), token_program]`.
     pub const OPEN_SPL_LEN: usize = 11;
@@ -135,7 +142,7 @@ pub mod accounts {
 
     /// `OPEN_ANON_POOL_TAB` (SOL only):
     /// `[fee_payer (signer, w), zk_stage (w), anon_pool, pool_vault (w), pool_nullifier (w),
-    ///   tab (w), config, model, worker_bond, worker_node_id, zk_verifier_program, system]`.
+    ///   tab (w), config, model, worker_bond (w), worker_node_id, zk_verifier_program, system]`.
     /// `fee_payer` is the writer of the verified proof stage `zk_stage`, which the open closes
     /// back to it.
     pub const POOL_OPEN_LEN: usize = 12;
@@ -154,7 +161,8 @@ pub enum TabEscrowStatus {
 pub enum TabEscrowError {
     /// malformed open terms (zero ids/roots, `max_ticks` out of range, zero price, deposit overflow,
     /// `claim_grace_slots < MIN_CLAIM_GRACE_SLOTS`, an expiry less than `MIN_TAB_TERM_SLOTS` in the
-    /// future, or decimals that do not fit the mint kind).
+    /// future, a last claim slot more than `MAX_TAB_HORIZON_SLOTS` away, or decimals that do not
+    /// fit the mint kind).
     InvalidTerms,
     /// Claimed tick `<= settled_tick` or `> max_ticks`.
     StaleOrOutOfRange,
@@ -326,6 +334,14 @@ impl OpenPqTabArgs {
         })
     }
 
+    /// The earliest slot `FINALIZE_TAB_EXPIRY` can close the escrow, `expiry_slot +
+    /// claim_grace_slots + MIN_CLAIM_GRACE_SLOTS`: a worker may serve and claim until then.
+    pub fn last_claim_slot(&self) -> Option<u64> {
+        self.expiry_slot
+            .checked_add(self.claim_grace_slots)?
+            .checked_add(MIN_CLAIM_GRACE_SLOTS)
+    }
+
     /// Validate the terms at `now_slot` for an escrow funded in `payment_mint`; returns the
     /// deposit `max_ticks * unit_price` in atomic units of that mint.
     pub fn validate(&self, now_slot: u64, payment_mint: &[u8; 32]) -> Result<u64, TabEscrowError> {
@@ -344,10 +360,10 @@ impl OpenPqTabArgs {
         {
             return Err(TabEscrowError::InvalidTerms);
         }
-        self.expiry_slot
-            .checked_add(self.claim_grace_slots)
-            .and_then(|s| s.checked_add(MIN_CLAIM_GRACE_SLOTS))
-            .ok_or(TabEscrowError::InvalidTerms)?;
+        let last_claim = self.last_claim_slot().ok_or(TabEscrowError::InvalidTerms)?;
+        if last_claim > now_slot.saturating_add(MAX_TAB_HORIZON_SLOTS) {
+            return Err(TabEscrowError::InvalidTerms);
+        }
         u64::from(self.max_ticks)
             .checked_mul(self.unit_price)
             .ok_or(TabEscrowError::InvalidTerms)
@@ -817,6 +833,20 @@ mod tests {
             OpenPqTabArgs { expiry_slot: now + MIN_TAB_TERM_SLOTS, ..ok }
                 .validate(now, &NATIVE_SOL_MINT)
                 .is_ok()
+        );
+        // The escrow's whole claimable horizon is bounded from the open slot.
+        let horizon = MAX_TAB_HORIZON_SLOTS - ok.claim_grace_slots - MIN_CLAIM_GRACE_SLOTS;
+        let at_cap = OpenPqTabArgs { expiry_slot: now + horizon, ..ok };
+        assert_eq!(at_cap.last_claim_slot(), Some(now + MAX_TAB_HORIZON_SLOTS));
+        assert!(at_cap.validate(now, &NATIVE_SOL_MINT).is_ok());
+        assert_eq!(
+            OpenPqTabArgs { expiry_slot: now + horizon + 1, ..ok }.validate(now, &NATIVE_SOL_MINT),
+            Err(TabEscrowError::InvalidTerms)
+        );
+        assert_eq!(
+            OpenPqTabArgs { claim_grace_slots: MAX_TAB_HORIZON_SLOTS, ..ok }
+                .validate(now, &NATIVE_SOL_MINT),
+            Err(TabEscrowError::InvalidTerms)
         );
         // Lamports always have nine decimals; a token mint carries its own.
         let six = OpenPqTabArgs { payment_decimals: 6, ..ok };

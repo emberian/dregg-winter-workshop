@@ -10,7 +10,9 @@
 //!    lane), each answer taking the challenger's bond;
 //! 3. a tip that inflates its payouts, unable to answer the header-fold fault, slashed after the
 //!    deadline (`10%` to the challenger, `90%` into the vault), its other challenge refunded, and
-//!    an honest tip finalized at the same height afterwards.
+//!    an honest tip finalized at the same height afterwards;
+//! 4. answers on the last slot of a window reopening a full challenge window, with concurrent
+//!    challenges of other faults staying open and holding finalization until each is answered.
 
 use std::path::PathBuf;
 
@@ -556,9 +558,90 @@ fn a_tip_inflating_its_payouts_cannot_answer_and_is_slashed_ten_ninety() {
     let honest_asserter = funded(&mut env.svm, 3);
     send(&mut env.svm, &[ix_assert_spine_tip(&program, &honest_asserter.pubkey(), &vault, 2, &honest.fields)], &honest_asserter, &[&honest_asserter]);
     let tip2 = spine_tip_pda(&program, &vault, 2).0;
-    warp(&mut env.svm, slot(&env.svm) + WINDOW + 1);
+    let asserted2 = slot(&env.svm);
+    warp(&mut env.svm, asserted2 + WINDOW + 1);
     send(&mut env.svm, &[ix_finalize_spine_tip(&program, &vault, &tip2, &honest_asserter.pubkey())], &keeper, &[&keeper]);
     let v2 = env.vault(&vault);
     assert_eq!((v2.finalized_height, v2.finalized_tip_root, v2.outbox_liability), (1, honest.fields.tip_root, SOL / 2));
     assert_eq!(lamports(&env.svm, &vault), vault_before + to_vault, "the vault is intact plus the slash");
+}
+
+#[test]
+fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open() {
+    let mut env = setup();
+    let program = env.program;
+    let (vault, _) = env.open_vault(0x54, 4);
+    let v0 = env.vault(&vault);
+    let mut outbox = SpineOutbox::new(&vault);
+    outbox.push(OutboxPayout { recipient: [5; 32], amount_lamports: SOL, payout_nonce: [5; 32] }).unwrap();
+    let object = SpineObject { vk_digest: [0x0D; 32], statements_root: [0x5D; 32], nullifier: [0x61; 32], payout_lamports: SOL };
+    let block = honest_block(&v0, &mut SpineNftTree::new(), &[object, filler_with_nullifier(0x60)], &outbox.root());
+    let asserter = funded(&mut env.svm, 5);
+    let a_key = asserter.pubkey();
+    send(&mut env.svm, &[ix_assert_spine_tip(&program, &a_key, &vault, 1, &block.fields)], &asserter, &[&asserter]);
+    let tip = spine_tip_pda(&program, &vault, 1).0;
+    let t0 = slot(&env.svm);
+    assert_eq!(env.tip(&tip).challenge_deadline_slot, t0 + WINDOW);
+
+    let fold = FaultKind::ReceiptHeaderFold;
+    let gap = FaultKind::NullifierGapInsertion { step_idx: 1 };
+    let filler = FaultKind::ObjectLaneProof { lane_idx: 1 };
+    let (c_fold, c_gap, c_filler) = (funded(&mut env.svm, 2), funded(&mut env.svm, 2), funded(&mut env.svm, 2));
+    let dispute = |fault: FaultKind, c: &Keypair| SpineDispute { vault, tip, fault, asserter: a_key, challenger: c.pubkey() };
+    let fold_ev = env.stage_evidence(&asserter, &block.header_fold_evidence());
+    let gap_ev = env.stage_evidence(&asserter, &block.nft_gap_evidence(1));
+    let keeper = funded(&mut env.svm, 2);
+    let finalize = ix_finalize_spine_tip(&program, &vault, &tip, &a_key);
+
+    // The fold is challenged at once; the gap step on the last slot of the window.
+    send(&mut env.svm, &[ix_challenge_spine_tip(&program, &c_fold.pubkey(), &vault, &tip, fold)], &c_fold, &[&c_fold]);
+    warp(&mut env.svm, t0 + WINDOW);
+    send(&mut env.svm, &[ix_challenge_spine_tip(&program, &c_gap.pubkey(), &vault, &tip, gap)], &c_gap, &[&c_gap]);
+    assert_eq!(env.tip(&tip).open_challenges, 2);
+
+    // The fold is answered on its deadline, the window's last slot. The tip's challenge deadline
+    // moves a full window past the answer; the gap challenge is still open.
+    send(
+        &mut env.svm,
+        &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(fold, &c_fold), &fold_ev)],
+        &asserter,
+        &[&asserter],
+    );
+    let t = env.tip(&tip);
+    assert_eq!((t.open_challenges, t.challenge_deadline_slot), (1, t0 + 2 * WINDOW));
+    assert!(!closed(&env.svm, &spine_challenge_pda(&program, &tip, gap).0), "answering one fault leaves the other open");
+
+    // Past the original window: a new fault can still be opened against the answered tip, and
+    // nothing finalizes while a challenge is open.
+    warp(&mut env.svm, t0 + WINDOW + 1);
+    expect(&send_err(&mut env.svm, &[finalize.clone()], &keeper, &[&keeper]), DreggError::SpineWindow);
+    send(&mut env.svm, &[ix_challenge_spine_tip(&program, &c_filler.pubkey(), &vault, &tip, filler)], &c_filler, &[&c_filler]);
+    assert_eq!(env.tip(&tip).open_challenges, 2);
+    let no_stage = Address::new_unique();
+    let verifier = env.verifier;
+    send(
+        &mut env.svm,
+        &[ix_respond_spine_object_zk(&program, &a_key, &dispute(filler, &c_filler), &no_stage, &verifier, &block.opening(1))],
+        &asserter,
+        &[&asserter],
+    );
+    let t = env.tip(&tip);
+    assert_eq!((t.open_challenges, t.challenge_deadline_slot), (1, t0 + 2 * WINDOW + 1));
+
+    // The gap challenge alone still holds the tip, after every deadline but its own answer's.
+    warp(&mut env.svm, t0 + 2 * WINDOW);
+    expect(&send_err(&mut env.svm, &[finalize.clone()], &keeper, &[&keeper]), DreggError::SpineWindow);
+    send(
+        &mut env.svm,
+        &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(gap, &c_gap), &gap_ev)],
+        &asserter,
+        &[&asserter],
+    );
+    let t = env.tip(&tip);
+    assert_eq!((t.open_challenges, t.challenge_deadline_slot), (0, t0 + 3 * WINDOW));
+    warp(&mut env.svm, t0 + 3 * WINDOW);
+    expect(&send_err(&mut env.svm, &[finalize.clone()], &keeper, &[&keeper]), DreggError::SpineWindow);
+    warp(&mut env.svm, t0 + 3 * WINDOW + 1);
+    send(&mut env.svm, &[finalize], &keeper, &[&keeper]);
+    assert_eq!(env.vault(&vault).finalized_tip_root, block.fields.tip_root);
 }

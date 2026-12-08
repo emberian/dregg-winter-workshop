@@ -351,6 +351,38 @@ impl UmemProgram {
     }
 }
 
+impl UmemProgram {
+    /// Every cell a port reads or writes, sorted, once each.
+    pub fn touched(&self) -> Vec<Cell> {
+        let mut cells: Vec<Cell> = self.ports.inputs.iter().map(InPort::cell).collect();
+        cells.extend(self.ports.outputs.iter().filter_map(|p| match p {
+            OutPort::Ram(c) => Some(*c),
+            OutPort::Emit => None,
+        }));
+        cells.sort();
+        cells.dedup();
+        cells
+    }
+
+    /// The value of cell `c`, holding `pre` before the step, after the step that produced
+    /// `outputs`: the output written to it, else `0` if a one-shot port read it, else `pre`.
+    /// Agrees with [`Self::apply`] on every cell.
+    pub fn post_cell(&self, c: Cell, pre: u64, outputs: &[Val]) -> Result<u64, PortError> {
+        if outputs.len() != self.ports.outputs.len() {
+            return Err(PortError::Statement("output count"));
+        }
+        for (p, v) in self.ports.outputs.iter().zip(outputs) {
+            if *p == OutPort::Ram(c) {
+                let Val::W(w) = v else {
+                    return Err(PortError::Statement("a RAM output is not a word"));
+                };
+                return Ok(*w);
+            }
+        }
+        Ok(if self.ports.inputs.contains(&InPort::RamOnce(c)) { 0 } else { pre })
+    }
+}
+
 fn port_grades(kernel: &RegionKernel, ports: &PortMap) -> Vec<Coeffect> {
     ports
         .inputs
@@ -405,6 +437,28 @@ pub fn verify_umem_step(
     }
     verify_compute(&program.kernel, &receipt.compute, &step_context(&digest, context))?;
     program.apply(pages, &receipt.compute.outputs)
+}
+
+/// Accept iff `receipt` proves `program` for `context` on the input words `read` gives for the
+/// cells its input ports name. The caller holds no page image: it answers for the cells of
+/// [`UmemProgram::touched`] alone, and places the returned outputs with
+/// [`UmemProgram::post_cell`]. `read` returning `None` refuses the step.
+pub fn verify_umem_step_at_ports(
+    program: &UmemProgram,
+    read: impl Fn(Cell) -> Option<u64>,
+    receipt: &UmemStepReceipt,
+    context: &[u8],
+) -> Result<Vec<Val>, PortError> {
+    let digest = program.digest();
+    if receipt.program != digest {
+        return Err(PortError::Statement("the receipt names another program"));
+    }
+    let inputs: Option<Vec<Val>> = program.ports.inputs.iter().map(|p| read(p.cell()).map(Val::W)).collect();
+    if inputs.as_ref() != Some(&receipt.compute.inputs) {
+        return Err(PortError::Statement("the receipt's inputs are not the cells of these pages"));
+    }
+    verify_compute(&program.kernel, &receipt.compute, &step_context(&digest, context))?;
+    Ok(receipt.compute.outputs.clone())
 }
 
 /// Port maps for the pinned Catena kernel `stdlib.qwen35.quantized.group-project-delta`

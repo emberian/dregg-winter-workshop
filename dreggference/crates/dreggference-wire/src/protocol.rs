@@ -234,6 +234,9 @@ pub enum DreggError {
     ChannelCloseWindow = 56,
     /// `OPEN_PAY_CHANNEL` with a channel id not above every id the vault has already opened.
     ChannelIdNotFresh = 57,
+    /// `ROTATE_OPERATOR_NODE_ID` before the previous rotation's cooldown and slashing window
+    /// both elapsed.
+    NodeRotationCooldown = 58,
     /// `ZkSpineVault`, spine tip, challenge or payout record missing, malformed, at the wrong
     /// address, or created with degenerate rules.
     SpineVaultInvalid = 80,
@@ -509,6 +512,26 @@ impl ProtocolConfig {
         } else {
             Some(MIN_UNBOND_SLOTS)
         }
+    }
+
+    /// First slot `WITHDRAW_UNBOND` may move stake that backed an escrow claimable until
+    /// `last_claim_slot`. A receipt the worker issues as late as that slot (dated up to
+    /// [`MAX_RECEIPT_FUTURE_SKEW_SLOTS`] ahead) stays open to a scan slash, an `Ed448` slash or
+    /// `OPEN_BOND_DISPUTE` for the whole challenge window, and a dispute opened on its last slot
+    /// still reaches a verdict: the same span [`Self::min_required_unbond_slots`] puts after an
+    /// unbond request, here counted from the end of the escrow.
+    #[inline]
+    pub const fn tab_withdraw_lock_slot(
+        challenge_window_slots: u64,
+        last_claim_slot: u64,
+    ) -> Option<u64> {
+        let Some(span) = Self::min_required_unbond_slots(challenge_window_slots) else {
+            return None;
+        };
+        let Some(latest_issued) = last_claim_slot.checked_add(MAX_RECEIPT_FUTURE_SKEW_SLOTS) else {
+            return None;
+        };
+        latest_issued.checked_add(span)
     }
 
     /// Minimum active staked `$DREGG` a worker needs for a `DRGTAB01` escrow to be opened to it.

@@ -24,7 +24,7 @@ use dreggference_wire::receipt::{
     dispute58_width, ed25519_ix_covers_with, manifest_root_from_path_bytes,
     stream_attest_message, stream_attest_message_in, BondDisputeRecord, DeploymentDomain,
     OpenBondDisputeArgsRef, StreamReceipt,
-    TabPayerProof, MAX_MANIFEST_MATRICES, OPSLASH_DISC, SEED_BONDCASE, SEED_OPSLASH,
+    TabPayerProof, WorkerReceiptBinding, MAX_MANIFEST_MATRICES, OPSLASH_DISC, SEED_BONDCASE, SEED_OPSLASH,
 };
 use pinocchio::{
     cpi::{Seed, Signer},
@@ -307,11 +307,16 @@ pub(crate) fn admit_receipt(
     if let Some(binding) = args.worker_binding {
         let identity_account = node_identity.ok_or(err(DreggError::NodeIdentityInvalid))?;
         let identity = load_node_id(identity_account, program)?;
+        // The binding names one of the operator's key sets: the current one, or the one its last
+        // rotation replaced while that set's slashing window is open.
         if identity.verified != 1
             || identity.operator != bond.operator
-            || identity.ed448_pk != binding.ed448_pk
-            || identity.mldsa44_pk_hash == [0u8; 32]
-            || identity.mldsa44_pk_hash != binding.mldsa44_pk_hash
+            || binding.mldsa44_pk_hash == [0u8; 32]
+            || identity
+                .slashable_keys_at(now, |k| {
+                    k.ed448_pk == binding.ed448_pk && k.mldsa44_pk_hash == binding.mldsa44_pk_hash
+                })
+                .is_none()
         {
             return Err(err(DreggError::NodeIdentityInvalid));
         }
@@ -635,14 +640,28 @@ pub(crate) fn open_bond_dispute(
     store_bond(&mut accounts[2], &bond)?;
 
     let (challenger, rest) = accounts.split_at_mut(1);
-    crate::pq_receipt::consume_accepted(
+    let pk_hash = crate::pq_receipt::consume_accepted(
         program,
         &mut rest[8],
         &mut challenger[0],
         &bond.operator,
         dreggference_wire::pq_receipt::MldsaJobKind::StreamReceipt,
         &receipt_digest,
-    )
+    )?;
+    require_binding_pin(args.worker_binding.as_ref(), &pk_hash)
+}
+
+/// A v2 receipt's `ML-DSA-44` job must have verified under the key its binding names. Both of the
+/// operator's live pins pass a job's first step, so without this a receipt bound to one key set
+/// could be convicted by an attestation under the other.
+pub(crate) fn require_binding_pin(
+    binding: Option<&WorkerReceiptBinding>,
+    job_pk_hash: &[u8; 32],
+) -> ProgramResult {
+    match binding {
+        Some(b) if &b.mldsa44_pk_hash != job_pk_hash => Err(err(DreggError::MldsaKeyNotPinned)),
+        _ => Ok(()),
+    }
 }
 
 /// Accounts (`13`):

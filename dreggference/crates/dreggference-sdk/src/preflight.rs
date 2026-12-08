@@ -13,16 +13,16 @@ pub enum BondRefusal {
     Inactive,
     /// The active `bonded_amount` alone is below what the query needs.
     InsufficientActive { bonded: u64, required: u64 },
-    /// An unbond is pending and the active `bonded_amount` alone is below what the query needs;
-    /// `withdrawable_in` is how many slots remain until the unbonding stake may leave (`0` once
-    /// it may).
+    /// An unbond is pending, so the operator cannot back a new query even while its remaining
+    /// active balance is sufficient; `withdrawable_in` is how many slots remain until the
+    /// unbonding stake may leave (`0` once it may).
     Unbonding { bonded: u64, unbonding: u64, required: u64, withdrawable_in: u64 },
 }
 
 /// Admit `bond` for a query needing `min_required` staked `$DREGG` at slot `now_slot`.
 ///
-/// Only the active `bonded_amount` counts. `unbonding_amount` never does: it is already on its
-/// way out and cannot be relied on to answer for a query served now.
+/// Any nonzero `unbonding_amount` refuses admission, regardless of the active balance: a new
+/// query must not consume stake the operator is already withdrawing from the dispute window.
 pub fn verify_operator_active_bond(
     bond: &OperatorBond,
     min_required: u64,
@@ -31,9 +31,6 @@ pub fn verify_operator_active_bond(
     if bond.active == 0 {
         return Err(BondRefusal::Inactive);
     }
-    if bond.bonded_amount >= min_required {
-        return Ok(());
-    }
     if bond.unbonding_amount > 0 {
         return Err(BondRefusal::Unbonding {
             bonded: bond.bonded_amount,
@@ -41,6 +38,9 @@ pub fn verify_operator_active_bond(
             required: min_required,
             withdrawable_in: bond.unbond_ready_slot.saturating_sub(now_slot),
         });
+    }
+    if bond.bonded_amount >= min_required {
+        return Ok(());
     }
     Err(BondRefusal::InsufficientActive { bonded: bond.bonded_amount, required: min_required })
 }
@@ -73,23 +73,26 @@ mod tests {
     }
 
     #[test]
-    fn unbonding_stake_never_counts_toward_a_query() {
-        // 100 bonded + 900 unbonding is a 100-stake operator, not a 1,000-stake one.
+    fn any_pending_unbond_refuses_a_new_query() {
         let b = bond(1, 100, 900, 5_000);
         assert_eq!(
             verify_operator_active_bond(&b, 1_000, 4_000),
             Err(BondRefusal::Unbonding { bonded: 100, unbonding: 900, required: 1_000, withdrawable_in: 1_000 })
         );
         assert_eq!(
-            verify_operator_active_bond(&b, 1_000, 6_000),
-            Err(BondRefusal::Unbonding { bonded: 100, unbonding: 900, required: 1_000, withdrawable_in: 0 })
+            verify_operator_active_bond(&b, 100, 6_000),
+            Err(BondRefusal::Unbonding { bonded: 100, unbonding: 900, required: 100, withdrawable_in: 0 })
         );
-        // Its remaining active stake still backs a query that needs no more than it.
-        assert_eq!(verify_operator_active_bond(&b, 100, 4_000), Ok(()));
+        // A large active balance does not let an operator keep admitting work after unbonding.
+        assert_eq!(
+            verify_operator_active_bond(&bond(1, 10_000, 1, 5_000), 1_000, 4_000),
+            Err(BondRefusal::Unbonding { bonded: 10_000, unbonding: 1, required: 1_000, withdrawable_in: 1_000 })
+        );
         assert_eq!(
             verify_operator_active_bond(&bond(1, 99, 0, 0), 100, 0),
             Err(BondRefusal::InsufficientActive { bonded: 99, required: 100 })
         );
+        assert_eq!(verify_operator_active_bond(&bond(1, 100, 0, 0), 100, 0), Ok(()));
         assert_eq!(verify_operator_active_bond(&bond(0, 1_000, 0, 0), 1, 0), Err(BondRefusal::Inactive));
     }
 }
