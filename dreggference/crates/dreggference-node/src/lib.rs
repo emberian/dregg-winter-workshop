@@ -12,6 +12,7 @@ pub mod chain;
 pub mod channel;
 pub mod cli_total;
 mod connections;
+pub mod dsketch;
 pub mod dpw_packed_gpu;
 pub mod gguf_import;
 pub mod http_node;
