@@ -657,14 +657,28 @@ impl Broker {
 
     // ----- inference channels -----------------------------------------------
 
-    /// The public key of the broker-held channel signing key for `key_id`.
-    /// This is the channel user to open on chain and the `broker_pubkey` an
-    /// owner signs into the channel policy.
+    /// The public authority key of the broker-held tab slot for `key_id`.
+    /// This is the `broker_pubkey` committed into the `DRGDEL02` delegation
+    /// challenge and `ChannelPolicy`.
     pub fn channel_public_key(
         &self,
         key_id: &[u8; 32],
     ) -> Result<[u8; 32], crate::channel_vault::ChannelVaultError> {
         self.inner.channels.public_key(key_id)
+    }
+
+    /// Derive the deterministic `DRGTAB01` PayWord `pay_root = H^{max_ticks}(pay_seed)` for
+    /// `(key_id, tab_id, chain_id, max_ticks)` without ever exporting `pay_seed`.
+    pub fn tab_pay_root(
+        &self,
+        key_id: &[u8; 32],
+        tab_id: &[u8; 32],
+        chain_id: &[u8; 32],
+        max_ticks: u32,
+    ) -> Result<[u8; 32], crate::channel_vault::ChannelVaultError> {
+        self.inner
+            .channels
+            .tab_pay_root(key_id, tab_id, chain_id, max_ticks)
     }
 
     /// Install an owner-signed channel policy, or replace one with a higher
@@ -772,37 +786,37 @@ impl Broker {
         self.inner.channels.belt_state(channel_id)
     }
 
-    /// Phase 1 of crash-safe channel signing: arms `125 B` latched `QSAGBLT1` in `FsBeltWal`
-    /// (with optional external monotone sequence floor) and returns the voucher plus persisted
-    /// `retry_salt` / `aead_nonce`. Retrying the identical update after a mid-crash restart
-    /// returns the exact same `retry_salt`, `aead_nonce`, and signature.
-    pub fn begin_channel_sign_latched(
+    /// Phase 1 of crash-safe `DRGTAB01` tick release: arms `125 B` latched `QSAGBLT1` in
+    /// `FsBeltWal` (with optional external monotone tick floor) and returns the `108 B` `DTIK0001`
+    /// PayWord frame plus persisted `retry_salt` / `aead_nonce`. Retrying the identical release
+    /// after a mid-crash restart returns the exact same `retry_salt`, `aead_nonce`, and frame.
+    pub fn begin_tab_release_latched(
         &self,
         caller: Caller,
         raw_dcbor: &[u8],
-        external_seq_floor: Option<u64>,
-    ) -> Result<crate::channel_vault::LatchedChannelSignAttempt, crate::channel_vault::ChannelVaultError>
+        external_tick_floor: Option<u64>,
+    ) -> Result<crate::channel_vault::LatchedTabReleaseAttempt, crate::channel_vault::ChannelVaultError>
     {
         use crate::channel_vault::ChannelVaultError;
-        let (update, uid) = self.admit_channel_caller(caller, raw_dcbor)?;
+        let (release, uid) = self.admit_channel_caller(caller, raw_dcbor)?;
         let now = unix_time().map_err(|e| ChannelVaultError::Clock(e.to_string()))?;
-        self.inner.channels.begin_sign_latched(
-            update,
+        self.inner.channels.begin_release_latched(
+            release,
             now,
             &self.inner.audit,
             uid,
-            external_seq_floor,
+            external_tick_floor,
         )
     }
 
-    /// Phase 2 of crash-safe channel signing: clears the in-flight `125 B` `QSAGBLT1` latch back
-    /// to `49 B` idle in `FsBeltWal`. Requires authenticated peer `Caller` matching the channel's
-    /// `agent_uid`, refuses during broker shutdown, and requires `ledger().last_seq >= seq`.
-    pub fn commit_channel_sign_latched(
+    /// Phase 2 of crash-safe `DRGTAB01` tick release: clears the in-flight `125 B` `QSAGBLT1`
+    /// latch back to `49 B` idle in `FsBeltWal`. Requires authenticated peer `Caller` matching the
+    /// tab's `agent_uid`, refuses during broker shutdown, and requires `ledger().last_tick >= tick`.
+    pub fn commit_tab_release_latched(
         &self,
         caller: Caller,
         channel_id: &[u8; 32],
-        seq: u64,
+        tick: u64,
         msg_digest: &[u8; 32],
     ) -> Result<(Vec<u8>, qsag_core::LedgerCheckpoint), crate::channel_vault::ChannelVaultError> {
         use crate::channel_vault::ChannelVaultError;
@@ -819,18 +833,18 @@ impl Broker {
         }
         self.inner
             .channels
-            .commit_sign_latched(channel_id, seq, msg_digest, uid)
+            .commit_release_latched(channel_id, tick, msg_digest, uid)
     }
 
     /// Safely abandon a stuck in-flight `125 B` `QSAGBLT1` belt latch (e.g., if the agent lost
-    /// its copy of the signed update) once `ledger().last_seq >= seq`. Permanently burns `seq`
-    /// (`next_epoch = seq + 1`, zero equivocation) and clears the latch back to `49 B` idle so
-    /// `seq + 1` can proceed.
+    /// its copy of the released tick) once `ledger().last_tick >= tick`. Permanently burns `tick`
+    /// (`next_epoch = tick + 1`, zero equivocation) and clears the latch back to `49 B` idle so
+    /// `tick + 1` can proceed.
     pub fn abandon_channel_belt_latch(
         &self,
         caller: Caller,
         channel_id: &[u8; 32],
-        seq: u64,
+        tick: u64,
     ) -> Result<(Vec<u8>, qsag_core::LedgerCheckpoint), crate::channel_vault::ChannelVaultError> {
         use crate::channel_vault::ChannelVaultError;
         if *self.inner.shutdown.borrow() {
@@ -846,34 +860,34 @@ impl Broker {
         }
         self.inner
             .channels
-            .abandon_in_flight_latch(channel_id, seq, &self.inner.audit, uid)
+            .abandon_in_flight_latch(channel_id, tick, &self.inner.audit, uid)
     }
 
-    /// Decode a canonical `TAG_SIGN_CHANNEL_STATE` action, check it against
-    /// the channel's stateful policy on the broker's clock, make the audit
-    /// record and the new ledger durable, and sign. Only the policy's
-    /// `agent_uid` may ask.
-    pub fn sign_channel_state(
+    /// Decode a canonical `TAG_RELEASE_TAB_TICK` (`4`) action, check it against
+    /// the tab's stateful policy on the broker's clock, make the audit record
+    /// and the new ledger durable, and release the `108 B` `DTIK0001` PayWord
+    /// tick frame. Only the policy's `agent_uid` may ask.
+    pub fn release_tab_tick(
         &self,
         caller: Caller,
         raw_dcbor: &[u8],
-    ) -> Result<crate::channel_vault::SignedChannelState, crate::channel_vault::ChannelVaultError>
+    ) -> Result<crate::channel_vault::ReleasedTabTick, crate::channel_vault::ChannelVaultError>
     {
         use crate::channel_vault::ChannelVaultError;
-        let (update, uid) = self.admit_channel_caller(caller, raw_dcbor)?;
+        let (release, uid) = self.admit_channel_caller(caller, raw_dcbor)?;
         let now = unix_time().map_err(|e| ChannelVaultError::Clock(e.to_string()))?;
         self.inner
             .channels
-            .sign(update, now, &self.inner.audit, uid)
+            .release_tick(release, now, &self.inner.audit, uid)
     }
 
-    /// The part of [`Self::sign_channel_state`] that touches no disk.
+    /// The part of [`Self::release_tab_tick`] that touches no disk.
     pub(crate) fn admit_channel_caller(
         &self,
         caller: Caller,
         raw_dcbor: &[u8],
     ) -> Result<
-        (keygate_solana_policy::ChannelStateUpdate, u32),
+        (keygate_solana_policy::TabTickRelease, u32),
         crate::channel_vault::ChannelVaultError,
     > {
         use crate::channel_vault::ChannelVaultError;
@@ -891,11 +905,11 @@ impl Broker {
                     .into(),
             ));
         }
-        let update = keygate_solana_policy::ChannelStateUpdate::from_dcbor_bytes(raw_dcbor)?;
-        if !self.inner.channels.is_agent(&update.channel_id, uid) {
+        let release = keygate_solana_policy::TabTickRelease::from_dcbor_bytes(raw_dcbor)?;
+        if !self.inner.channels.is_agent(&release.tab_id, uid) {
             return Err(ChannelVaultError::NotYourChannel);
         }
-        Ok((update, uid))
+        Ok((release, uid))
     }
 
     /// Whether `uid` is the agent of `channel_id`. Touches no disk.

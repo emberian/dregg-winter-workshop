@@ -92,20 +92,32 @@ pub enum Request {
     PresentOperator,
     Ls,
     Status,
-    /// Operator: the public key of the broker-held channel signing key for
+    /// Operator: the public authority key of the broker-held tab root for
     /// `key_id`.
     ChannelKey {
         #[serde(with = "crate::hexser")]
         key_id: [u8; 32],
     },
-    /// Operator: install or replace an owner-signed channel policy.
+    /// Operator: derive the deterministic `DRGTAB01` PayWord `pay_root = H^{max_ticks}(pay_seed)`
+    /// for `(key_id, tab_id, chain_id, max_ticks)` without exporting `pay_seed`.
+    TabPayRoot {
+        #[serde(with = "crate::hexser")]
+        key_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        tab_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        chain_id: [u8; 32],
+        max_ticks: u32,
+    },
+    /// Operator: install or replace an owner-signed `DRGTAB01` tab policy.
     ChannelSetPolicy {
         /// The canonical signed policy bytes, base64.
         #[serde(with = "crate::b64")]
         signed_policy: Vec<u8>,
     },
-    /// Operator: pin an owner passkey (WebAuthn P-256 credential) and the ceilings channels
-    /// enrolled under it stay inside. Answers with its id.
+    /// Operator: pin an owner custody root — a WebAuthn P-256 passkey credential and the
+    /// post-quantum `Baggy` key every root action must also be signed with — and the ceilings
+    /// tabs enrolled under it stay inside. Answers with its id, which commits to both keys.
     ChannelPasskeyPin {
         /// Uncompressed SEC1 P-256 point, base64.
         #[serde(with = "crate::b64")]
@@ -118,20 +130,34 @@ pub enum Request {
         max_fee_per_prompt: u64,
         max_window_secs: u64,
         window_fee_cap: u64,
+        /// `Baggy` `pk_seed` of the root's post-quantum key.
+        #[serde(with = "crate::hexser")]
+        pq_pk_seed: [u8; 32],
+        /// `Baggy` `pk_root` of the root's post-quantum key.
+        #[serde(with = "crate::hexser")]
+        pq_pk_root: [u8; 32],
     },
-    /// Operator: enroll a channel under a pinned passkey, or move it to a later epoch, on
-    /// either a zero-knowledge `panzk-passkey` `DRGDEL02` bundle (+ 32-byte `commitment_blind`)
-    /// or a direct WebAuthn assertion over `(broker channel key, epoch, channel_id, deposit_cap, expiry_epoch)`.
+    /// Operator: enroll a `DRGTAB01` PayWord tab under a pinned custody root, or move it to a
+    /// later epoch, on either a zero-knowledge `panzk-passkey` `DRGDEL02` bundle (+ 32-byte
+    /// `commitment_blind`) or a direct WebAuthn assertion over
+    /// `(broker key, epoch, tab_id, deposit_cap, expiry_epoch)`, together with the root's
+    /// post-quantum signature over the same challenge.
     ChannelPasskeyEnroll {
         #[serde(with = "crate::hexser")]
         passkey_id: [u8; 32],
         #[serde(with = "crate::hexser")]
         channel_id: [u8; 32],
         #[serde(with = "crate::hexser")]
+        allowance_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        chain_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
         key_id: [u8; 32],
         agent_uid: u32,
         epoch: u64,
         expiry_epoch: u64,
+        max_ticks: u32,
+        unit_price: u64,
         deposit_cap: u64,
         max_fee_per_prompt: u64,
         window_secs: u64,
@@ -146,19 +172,23 @@ pub enum Request {
         /// Serialized `DRGDEL02` zero-knowledge delegation bundle, base64 (ZK mode).
         #[serde(default, with = "crate::b64_opt", skip_serializing_if = "Option::is_none")]
         zk_bundle: Option<Vec<u8>>,
-        /// 32-byte per-channel commitment blind opening `bundle.key_commitment` against the
+        /// 32-byte per-tab commitment blind opening `bundle.key_commitment` against the
         /// broker's pinned credential public key (ZK mode).
         #[serde(default, with = "crate::hexser_opt", skip_serializing_if = "Option::is_none")]
         commitment_blind: Option<[u8; 32]>,
+        /// Wire-encoded `Baggy` signature over the root post-quantum leg message, base64.
+        /// Required: an enrollment without it is refused.
+        #[serde(default, with = "crate::b64_opt", skip_serializing_if = "Option::is_none")]
+        pq_signature: Option<Vec<u8>>,
     },
-    /// The channel's agent: sign the next channel state. The peer uid is the
-    /// credential; no token is involved.
-    ChannelSign {
-        /// Canonical dCBOR of a `TAG_SIGN_CHANNEL_STATE` action, base64.
+    /// The tab's agent: release the next `DRGTAB01` (`DTIK0001`) PayWord tick preimage. The peer
+    /// uid is the credential; no token is involved.
+    TabTickRelease {
+        /// Canonical dCBOR of a `TAG_RELEASE_TAB_TICK` (`4`) action, base64.
         #[serde(with = "crate::b64")]
         action: Vec<u8>,
     },
-    /// The channel's agent or an operator: read a channel's position.
+    /// The tab's agent or an operator: read a `DRGTAB01` tab's position.
     ChannelStatus {
         #[serde(with = "crate::hexser")]
         channel_id: [u8; 32],
@@ -316,24 +346,43 @@ pub enum Response {
         #[serde(with = "crate::hexser")]
         pubkey: [u8; 32],
     },
+    TabPayRoot {
+        #[serde(with = "crate::hexser")]
+        pay_root: [u8; 32],
+    },
     ChannelPasskey {
         #[serde(with = "crate::hexser")]
         passkey_id: [u8; 32],
     },
-    ChannelSigned {
+    TabTickReleased {
         #[serde(with = "crate::hexser")]
-        signer_pubkey: [u8; 32],
-        /// The signed 127-byte channel state message.
+        tab_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        allowance_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        chain_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        pay_root: [u8; 32],
+        tick: u32,
+        max_ticks: u32,
+        unit_price: u64,
+        /// Canonical `108 B` `DTIK0001` `dregg-tab` `TabTickFrame` wire bytes, base64.
         #[serde(with = "crate::b64")]
-        message: Vec<u8>,
-        #[serde(with = "crate::hexser")]
-        signature: [u8; 64],
+        frame_wire: Vec<u8>,
     },
     Channel {
         #[serde(with = "crate::hexser")]
         signer_pubkey: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        allowance_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        chain_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        pay_root: [u8; 32],
         policy_version: u64,
-        last_seq: u64,
+        last_tick: u32,
+        max_ticks: u32,
+        unit_price: u64,
         last_cum_fee: u64,
         deposit_cap: u64,
         max_fee_per_prompt: u64,

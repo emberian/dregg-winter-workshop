@@ -13,9 +13,12 @@
 //!    signed linear position/concentration limits (`A x' <= b`) in exact `i128`
 //!    arithmetic.
 //!
-//! [`channel`] is a second closed grammar and stateful policy, for signing
-//! `DRGCHN01` inference-channel states. [`passkey`] verifies the WebAuthn P-256 assertion
-//! an owner's passkey makes to delegate such a channel key.
+//! [`channel`] is a second closed grammar and stateful policy, for releasing
+//! `DRGTAB01` (`dregg-tab` `DTIK0001`) post-quantum PayWord inference-tab ticks
+//! and authorizing `OPEN_PQ_TAB` / `OPEN_ANON_POOL_TAB` escrow terms. [`passkey`]
+//! authorizes delegating such a tab authority from a pinned custody root: the
+//! owner's WebAuthn P-256 passkey assertion AND a post-quantum `Baggy` signature
+//! by the key enrolled with that root, over the same action digest.
 
 pub mod channel;
 pub mod limits;
@@ -24,24 +27,29 @@ pub mod policy;
 pub mod schema;
 
 pub use channel::{
-    channel_state_message, ChannelError, ChannelLedger, ChannelPolicy, ChannelPolicyEngine,
-    ChannelStateUpdate, PreparedChannelUpdate, SignedChannelPolicy, CHANNEL_POLICY_LEN,
-    CHANNEL_POLICY_SIGN_DOMAIN, CHANNEL_STATE_DOMAIN, CHANNEL_STATE_LEN, CHANNEL_STATE_MESSAGE_LEN,
-    MAX_CHANNEL_ACTION_DCBOR_BYTES, MAX_SEQ_STEP, MAX_WINDOW_ENTRIES, MAX_WINDOW_SECS,
-    SIGNED_CHANNEL_POLICY_LEN, TAG_SIGN_CHANNEL_STATE,
+    pool_tab_nonce, tab_chain_id, ChannelError, ChannelLedger, ChannelPolicy, ChannelPolicyEngine,
+    OpenPqTabArgs, PoolTabTerms, PreparedTabRelease, SignedChannelPolicy, TabEscrow,
+    TabEscrowError, TabTickFrame, TabTickRelease, TabTickVerifier, TabTickVoucher, TabVoucherError,
+    CHAIN_ID_DOMAIN, CHANNEL_POLICY_LEN, CHANNEL_POLICY_SIGN_DOMAIN, MAX_ALLOWANCE_TICKS,
+    MAX_CLAIM_STEP_TICKS, MAX_TAB_ACTION_DCBOR_BYTES, MAX_TICK_STEP, MAX_WINDOW_ENTRIES,
+    MAX_WINDOW_SECS, MIN_CLAIM_GRACE_SLOTS, POOL_NONCE_DOMAIN, PQ_TAB_DISC,
+    SIGNED_CHANNEL_POLICY_LEN, TAB_TICK_WIRE_BYTES, TAB_TICK_WIRE_MAGIC, TAB_VOUCHER_WIRE_BYTES,
+    TAB_VOUCHER_WIRE_MAGIC, TAG_RELEASE_TAB_TICK,
 };
 
 pub use passkey::{
-    blake3_pair, blinded_key_commitment, channel_key_commitment, delegation_challenge,
-    derive_commitment_blind, derive_nullifier_key, derive_pool_nullifier_key, es256_cose_key,
-    pool_chan_nym, pool_id_leaf, pool_merkle_root, pool_nullifier, pool_pk_hash,
-    redelegation_ticket_nonce, spend_ticket_nonce, verify_anon_pool_spend_zk_bundle,
-    verify_anon_pool_zk_bundle, verify_passkey_delegation, verify_passkey_proof,
-    verify_passkey_zk_bundle, AnonPoolPolicy, ChannelDelegationScope, DelegationBundle,
-    PasskeyAssertion, PasskeyCeilings, PasskeyError, PasskeyOwnerPin, PasskeyProof,
-    PoolDelegationBundle, PoolStatement, PoolWitness, UnifiedDelegationBundle,
-    VerifiedPoolDelegation, DEFAULT_POOL_DEPTH, DEFAULT_STATEMENT_BASE, DELEGATE_DOMAIN,
-    FAST_POOL_DEPTH, KEY_COMMIT_DOMAIN, MAX_POOL_DEPTH, MAX_ZK_BUNDLE_BYTES,
+    anon_pool_pq_leg_message, blake3_pair, blinded_key_commitment, channel_key_commitment,
+    custody_root_id, delegation_challenge, derive_commitment_blind, derive_nullifier_key,
+    derive_pool_nullifier_key, drgtab_chain_id, es256_cose_key, pool_chan_nym, pool_id_leaf,
+    pool_merkle_root, pool_nullifier, pool_pk_hash, pool_pq_bind, redelegation_ticket_nonce,
+    root_pq_leg_message, spend_ticket_nonce, verify_anon_pool_spend_zk_bundle,
+    verify_anon_pool_zk_bundle, verify_root_authorization, AnonPoolPolicy, ChannelDelegationScope,
+    DelegationBundle, PasskeyAssertion, PasskeyCeilings, PasskeyError, PasskeyOwnerPin,
+    PasskeyProof, PoolDelegationBundle, PoolStatement, PoolWitness, RequireConjunctivePqSignature,
+    TabVoucherBinding, UnifiedDelegationBundle, VerifiedPoolDelegation, ANON_POOL_PQ_LEG_DOMAIN,
+    CUSTODY_ROOT_DOMAIN, DEFAULT_POOL_DEPTH, DEFAULT_STATEMENT_BASE, DELEGATE_DOMAIN,
+    FAST_POOL_DEPTH, KEY_COMMIT_DOMAIN, MAX_POOL_DEPTH, MAX_ZK_BUNDLE_BYTES, ROOT_PQ_LEG_DOMAIN,
+    ROOT_PQ_PARAMS, TAB_VOUCHER_BINDING_LEN,
 };
 
 pub use limits::{

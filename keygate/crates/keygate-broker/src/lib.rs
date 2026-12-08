@@ -18,8 +18,8 @@ pub mod vault;
 pub mod wire;
 
 pub use channel_vault::{
-    AnonPoolEnrollment, ChannelStatus, ChannelVaultError, LatchedChannelSignAttempt,
-    NullifierLogFloor, PasskeyEnrollment, SignedChannelState, BELT_LATCH_IDLE_BYTES,
+    AnonPoolEnrollment, ChannelStatus, ChannelVaultError, LatchedTabReleaseAttempt,
+    NullifierLogFloor, PasskeyEnrollment, ReleasedTabTick, BELT_LATCH_IDLE_BYTES,
     BELT_LATCH_LATCHED_BYTES, MAX_ANON_POOLS, MAX_POOL_NULLIFIERS_FILE_BYTES,
 };
 pub use engine::{
