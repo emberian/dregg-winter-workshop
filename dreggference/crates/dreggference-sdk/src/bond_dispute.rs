@@ -10,6 +10,7 @@ use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_system_interface::program as system_program;
 
+use crate::pq_receipt::mldsa_job_pda;
 use crate::{
     config_pda, dispute58_program_pda, ed25519_program_address, instructions_sysvar_address,
     model_pda, operator_bond_pda, operator_vault_pda, registry_pda, token_2022_program_address,
@@ -57,6 +58,8 @@ pub fn ix_stream_receipt_sig(
     ])
 }
 
+/// `OPEN_BOND_DISPUTE`; `challenger`'s `ML-DSA-44` job for this receipt
+/// ([`crate::pq_receipt`]) must be `ACCEPTED`.
 pub fn ix_open_bond_dispute(
     program: &Address,
     court: &Address,
@@ -79,6 +82,7 @@ pub fn ix_open_bond_dispute(
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(*court, false),
             AccountMeta::new_readonly(instructions_sysvar_address(), false),
+            AccountMeta::new(mldsa_job_pda(program, &receipt_digest, challenger), false),
         ],
         data: args.encode(),
     }

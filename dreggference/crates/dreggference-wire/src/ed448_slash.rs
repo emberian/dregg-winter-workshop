@@ -50,7 +50,7 @@ pub const POP_CONTEXT: &[u8] = b"DRGNDID1";
 /// Domain prefix of the proof-of-possession message.
 pub const POP_DOMAIN: &[u8; 12] = b"DRGNDID1/POP";
 /// Length of [`pop_message`].
-pub const POP_MESSAGE_LEN: usize = 12 + 32 + 32 + X448_LEN;
+pub const POP_MESSAGE_LEN: usize = 12 + 32 + 32 + X448_LEN + 32;
 
 /// Mainnet per-transaction compute ceiling.
 pub const MAX_TX_CU: u32 = 1_400_000;
@@ -89,20 +89,23 @@ pub mod job_state {
     pub const REJECTED: u8 = 2;
 }
 
-/// Proof-of-possession message: `"DRGNDID1/POP" || operator || pq_root || x448_pk`, signed by
-/// `ed448_pk` under [`POP_CONTEXT`]. Binding the Solana operator key prevents a third party
-/// from registering someone else's `Ed448` key; binding `pq_root` and `x448_pk` pins the full
-/// identity that `OperatorId` and the transport handshake commit to.
+/// Proof-of-possession message:
+/// `"DRGNDID1/POP" || operator || pq_root || x448_pk || mldsa44_pk_hash`, signed by `ed448_pk`
+/// under [`POP_CONTEXT`]. Binding the Solana operator key prevents a third party from registering
+/// someone else's `Ed448` key; binding `pq_root`, `x448_pk` and `mldsa44_pk_hash` pins the full
+/// identity that `OperatorId`, the transport handshake and receipt slashing commit to.
 pub fn pop_message(
     operator: &[u8; 32],
     pq_root: &[u8; 32],
     x448_pk: &[u8; X448_LEN],
+    mldsa44_pk_hash: &[u8; 32],
 ) -> [u8; POP_MESSAGE_LEN] {
     let mut m = [0u8; POP_MESSAGE_LEN];
     m[..12].copy_from_slice(POP_DOMAIN);
     m[12..44].copy_from_slice(operator);
     m[44..76].copy_from_slice(pq_root);
-    m[76..].copy_from_slice(x448_pk);
+    m[76..76 + X448_LEN].copy_from_slice(x448_pk);
+    m[76 + X448_LEN..].copy_from_slice(mldsa44_pk_hash);
     m
 }
 
@@ -163,10 +166,14 @@ pub struct OperatorNodeIdentity {
     /// `1` once the proof of possession verified.
     pub verified: u8,
     pub bump: u8,
+    /// `SHA-256` of the operator's `ML-DSA-44` receipt key, fixed at registration: bond-direct
+    /// receipt slashing requires an `ML-DSA-44` signature under it
+    /// ([`crate::pq_receipt`]).
+    pub mldsa44_pk_hash: [u8; 32],
 }
 
 impl OperatorNodeIdentity {
-    pub const LEN: usize = 8 + 32 + 32 + PUBLIC_KEY_LEN + X448_LEN + 32 + 1 + 1;
+    pub const LEN: usize = 8 + 32 + 32 + PUBLIC_KEY_LEN + X448_LEN + 32 + 1 + 1 + 32;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -180,6 +187,7 @@ impl OperatorNodeIdentity {
         dst[185..217].copy_from_slice(&self.pq_root);
         dst[217] = self.verified;
         dst[218] = self.bump;
+        dst[219..251].copy_from_slice(&self.mldsa44_pk_hash);
         Some(())
     }
 
@@ -195,12 +203,14 @@ impl OperatorNodeIdentity {
             pq_root: [0; 32],
             verified: src[217],
             bump: src[218],
+            mldsa44_pk_hash: [0; 32],
         };
         s.operator.copy_from_slice(&src[8..40]);
         s.operator_id.copy_from_slice(&src[40..72]);
         s.ed448_pk.copy_from_slice(&src[72..129]);
         s.x448_pk.copy_from_slice(&src[129..185]);
         s.pq_root.copy_from_slice(&src[185..217]);
+        s.mldsa44_pk_hash.copy_from_slice(&src[219..251]);
         Some(s)
     }
 }
@@ -296,17 +306,19 @@ impl Ed448Job {
     }
 }
 
-/// `REGISTER_OPERATOR_NODE_ID` body (`259 B`).
+/// `REGISTER_OPERATOR_NODE_ID` body (`291 B`):
+/// `ed448_pk | x448_pk | pq_root | mldsa44_pk_hash | pop_sig`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegisterNodeIdArgs {
     pub ed448_pk: [u8; PUBLIC_KEY_LEN],
     pub x448_pk: [u8; X448_LEN],
     pub pq_root: [u8; 32],
+    pub mldsa44_pk_hash: [u8; 32],
     pub pop_sig: [u8; SIGNATURE_LEN],
 }
 
 impl RegisterNodeIdArgs {
-    pub const BODY_LEN: usize = PUBLIC_KEY_LEN + X448_LEN + 32 + SIGNATURE_LEN;
+    pub const BODY_LEN: usize = PUBLIC_KEY_LEN + X448_LEN + 32 + 32 + SIGNATURE_LEN;
 
     pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
         let mut out = [0u8; 1 + Self::BODY_LEN];
@@ -314,7 +326,8 @@ impl RegisterNodeIdArgs {
         out[1..58].copy_from_slice(&self.ed448_pk);
         out[58..114].copy_from_slice(&self.x448_pk);
         out[114..146].copy_from_slice(&self.pq_root);
-        out[146..].copy_from_slice(&self.pop_sig);
+        out[146..178].copy_from_slice(&self.mldsa44_pk_hash);
+        out[178..].copy_from_slice(&self.pop_sig);
         out
     }
 
@@ -326,12 +339,14 @@ impl RegisterNodeIdArgs {
             ed448_pk: [0; PUBLIC_KEY_LEN],
             x448_pk: [0; X448_LEN],
             pq_root: [0; 32],
+            mldsa44_pk_hash: [0; 32],
             pop_sig: [0; SIGNATURE_LEN],
         };
         a.ed448_pk.copy_from_slice(&body[..57]);
         a.x448_pk.copy_from_slice(&body[57..113]);
         a.pq_root.copy_from_slice(&body[113..145]);
-        a.pop_sig.copy_from_slice(&body[145..]);
+        a.mldsa44_pk_hash.copy_from_slice(&body[145..177]);
+        a.pop_sig.copy_from_slice(&body[177..]);
         Some(a)
     }
 }
@@ -1459,6 +1474,7 @@ mod tests {
             pq_root: [5; 32],
             verified: 1,
             bump: 254,
+            mldsa44_pk_hash: [6; 32],
         };
         let mut buf = [0u8; OperatorNodeIdentity::LEN];
         id.pack(&mut buf).unwrap();
@@ -1486,6 +1502,7 @@ mod tests {
             ed448_pk: [1; 57],
             x448_pk: [2; 56],
             pq_root: [3; 32],
+            mldsa44_pk_hash: [11; 32],
             pop_sig: [4; 114],
         };
         let enc = reg.encode_bytes();
@@ -1503,7 +1520,7 @@ mod tests {
         assert_eq!(enc[0], ix::OPEN_ED448_FRAUD_SLASH);
         assert_eq!(OpenEd448FraudArgs::decode(&enc[1..]), Some(a));
         assert_eq!(OpenEd448FraudArgs::decode(&enc[2..]), None);
-        assert_eq!(pop_message(&[1; 32], &[2; 32], &[3; 56]).len(), POP_MESSAGE_LEN);
+        assert_eq!(pop_message(&[1; 32], &[2; 32], &[3; 56], &[4; 32]).len(), POP_MESSAGE_LEN);
     }
 
     #[test]

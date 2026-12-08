@@ -51,13 +51,15 @@ pub fn comp_fault_digest(args: &OpenEd448CompFaultArgs) -> Option<[u8; 32]> {
 }
 
 /// Build the registration body, signing the proof of possession with `ed448_sk`.
+/// `mldsa44_pk_hash` is `SHA-256` of the operator's `ML-DSA-44` receipt key.
 pub fn register_node_id_args(
     operator: &Address,
     ed448_sk: &Ed448SigningKey,
     x448_pk: [u8; 56],
     pq_root: [u8; 32],
+    mldsa44_pk_hash: [u8; 32],
 ) -> RegisterNodeIdArgs {
-    let msg = pop_message(operator.as_array(), &pq_root, &x448_pk);
+    let msg = pop_message(operator.as_array(), &pq_root, &x448_pk, &mldsa44_pk_hash);
     let sig = ed448_sk
         .sign_ctx(POP_CONTEXT, &msg)
         .expect("POP_CONTEXT is short");
@@ -65,6 +67,7 @@ pub fn register_node_id_args(
         ed448_pk: ed448_sk.verifying_key().0,
         x448_pk,
         pq_root,
+        mldsa44_pk_hash,
         pop_sig: sig.0,
     }
 }

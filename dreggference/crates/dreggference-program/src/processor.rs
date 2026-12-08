@@ -38,6 +38,7 @@ use crate::bond_dispute;
 use crate::ed448_slash;
 use crate::pq_tab;
 use dreggference_wire::ed448_slash::ix as ed448_ix;
+use dreggference_wire::pq_receipt::ix as mldsa_ix;
 use dreggference_wire::tab_escrow::{accounts as tab_accounts, ix as tab_ix};
 use crate::cpi::{
     create_pda_account, err, is_token_2022_program, token_initialize_account3,
@@ -64,6 +65,7 @@ pub fn process_instruction(
         ed448_ix::REGISTER_OPERATOR_NODE_ID => Some(4),
         ed448_ix::OPEN_ED448_FRAUD_SLASH => Some(5),
         tab_ix::OPEN_PQ_TAB => Some(tab_accounts::OPEN_SYSTEM),
+        mldsa_ix::OPEN_MLDSA_RECEIPT_JOB => Some(3),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -107,6 +109,10 @@ pub fn process_instruction(
         tab_ix::CLAIM_PQ_TAB_TICKS => pq_tab::claim(program_id, accounts, body),
         tab_ix::INITIATE_TAB_EXPIRY => pq_tab::initiate_expiry(program_id, accounts, body),
         tab_ix::FINALIZE_TAB_EXPIRY => pq_tab::finalize_expiry(program_id, accounts, body),
+        mldsa_ix::OPEN_MLDSA_RECEIPT_JOB => crate::pq_receipt::open(program_id, accounts, body),
+        mldsa_ix::WRITE_MLDSA_RECEIPT_JOB => crate::pq_receipt::write(program_id, accounts, body),
+        mldsa_ix::STEP_MLDSA_RECEIPT_JOB => crate::pq_receipt::step(program_id, accounts, body),
+        mldsa_ix::CLOSE_MLDSA_RECEIPT_JOB => crate::pq_receipt::close(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }

@@ -1357,6 +1357,7 @@ mod tests {
             pq_root: [0x63; 32],
             verified: 1,
             bump: node_id_bump,
+            mldsa44_pk_hash: [0x64; 32],
         }
         .pack(&mut node_id_bytes)
         .unwrap();

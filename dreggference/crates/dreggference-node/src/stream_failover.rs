@@ -1569,6 +1569,7 @@ mod tests {
                 &resp,
                 &y,
                 &self.sk,
+                &crate::receipt_pq::ReceiptPqKey::from_ed25519(&self.sk),
             )?;
             if let Fault::ForgedReceipt = self.fault {
                 resp.b_star[0] = addq58(resp.b_star[0], 1);

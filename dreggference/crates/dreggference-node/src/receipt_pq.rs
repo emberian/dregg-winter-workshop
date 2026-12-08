@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! The operator's `ML-DSA-44` receipt key: the post-quantum half of every stream-receipt signature
+//! ([`dreggference_wire::pq_receipt`]).
+//!
+//! An operator has one receipt key, derived from the secret *seed* of its `Ed448` node identity (the
+//! worker's `--key-file`) with `SHAKE256("dreggference/mldsa44-seed/v1" || seed)`, as
+//! `dark-pouw-worker` derives it; `REGISTER_OPERATOR_NODE_ID` pins its `SHA-256`. A node without an
+//! `Ed448` identity derives it the same way from its `Ed25519` seed. A quantum adversary recovers an
+//! `Ed448` / `Ed25519` secret *scalar* from the public key, not the seed it was hashed from, so it
+//! cannot derive the `ML-DSA-44` key.
+
+use dregg_id::ed448::Ed448SigningKey;
+use dreggference_wire::mldsa44::{derive_mldsa44_seed, MLDSA44_PK_LEN, WORKER_MLDSA44_SEED_DOMAIN};
+use dreggference_wire::pq_receipt::{PqAttestation, STREAM_RECEIPT_MLDSA44_CTX};
+use dreggference_wire::receipt::{sha256, stream_attest_message};
+use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+
+pub struct ReceiptPqKey {
+    pk: [u8; MLDSA44_PK_LEN],
+    sk: MlDsaSigningKey,
+}
+
+impl ReceiptPqKey {
+    /// `ML-DSA.KeyGen_internal(xi)`.
+    pub fn from_xi(xi: &[u8; 32]) -> Self {
+        let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, xi);
+        Self {
+            pk: pk.try_into().expect("ML-DSA-44 public key is 1312 B"),
+            sk,
+        }
+    }
+
+    /// The key derived from a classical secret seed (`57 B` `Ed448` or `32 B` `Ed25519`).
+    pub fn from_classical_seed(seed: &[u8]) -> Self {
+        Self::from_xi(&derive_mldsa44_seed(WORKER_MLDSA44_SEED_DOMAIN, seed))
+    }
+
+    /// The key a `dark-pouw-worker` with this `Ed448` identity signs receipts under.
+    pub fn from_ed448(sk: &Ed448SigningKey) -> Self {
+        Self::from_classical_seed(sk.as_seed())
+    }
+
+    /// The key of an operator whose L1 receipts carry this `Ed25519` key.
+    pub fn from_ed25519(sk: &ed25519_dalek::SigningKey) -> Self {
+        Self::from_classical_seed(&sk.to_bytes())
+    }
+
+    pub fn pk(&self) -> &[u8; MLDSA44_PK_LEN] {
+        &self.pk
+    }
+
+    /// `SHA-256(pk)`, pinned in the operator's `OperatorNodeIdentity`.
+    pub fn pk_hash(&self) -> [u8; 32] {
+        sha256(&[&self.pk])
+    }
+
+    /// Sign the attestation `"DRGCHN/SATTS/v1" || receipt_digest`.
+    pub fn attest(&self, receipt_digest: &[u8; 32]) -> PqAttestation {
+        let sig = ml_dsa_sign_deterministic(
+            &self.sk,
+            &stream_attest_message(receipt_digest),
+            STREAM_RECEIPT_MLDSA44_CTX,
+        )
+        .expect("short ML-DSA-44 context");
+        PqAttestation {
+            pk: self.pk,
+            signature: sig.try_into().expect("ML-DSA-44 signature is 2420 B"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_key_matches_the_shared_derivation_vector_and_verifies() {
+        // `derive` line of `dark-pouw/qa/mldsa44-kat.txt`: Ed448 seed 00..38.
+        let seed: [u8; 57] = core::array::from_fn(|i| i as u8);
+        let key = ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(seed));
+        let mut x = qsag_accel::keccak::Shake256::new();
+        x.absorb(key.pk());
+        x.finalize(0x1f);
+        let mut h = [0u8; 32];
+        x.squeeze(&mut h);
+        let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "02190984d83012d700e4711e9d59bcccb504c886639b77d4abbe66774275e2c7");
+        let att = key.attest(&[7; 32]);
+        assert!(att.verify(&[7; 32]));
+        assert!(!att.verify(&[8; 32]));
+        assert_eq!(att.pk_hash(sha256), key.pk_hash());
+    }
+}

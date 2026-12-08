@@ -128,6 +128,7 @@ pub(crate) fn register_node_id(
         pq_root: args.pq_root,
         verified: 0,
         bump: id_bump,
+        mldsa44_pk_hash: args.mldsa44_pk_hash,
     };
     let id_bump_s = [id_bump];
     create_pda_account(
@@ -170,7 +171,12 @@ fn begin_pop_cursor(
     identity: &OperatorNodeIdentity,
     pop_sig: &[u8; SIGNATURE_LEN],
 ) -> ProgramResult {
-    let msg = pop_message(&identity.operator, &identity.pq_root, &identity.x448_pk);
+    let msg = pop_message(
+        &identity.operator,
+        &identity.pq_root,
+        &identity.x448_pk,
+        &identity.mldsa44_pk_hash,
+    );
     let mut data = writable_data(job_acc)?;
     Ed448VerifyCursor::begin(
         cursor_buf(&mut data)?,
