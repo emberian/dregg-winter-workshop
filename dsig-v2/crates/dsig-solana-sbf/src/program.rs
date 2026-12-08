@@ -3,7 +3,9 @@
 //! * Reusable frozen `WprgVk` PDAs (`OP_INIT_VK` / `OP_WRITE_VK` / `OP_FREEZE_VK`).
 //! * Ephemeral multi-tx `StageBuffer` PDAs (`OP_INIT_STAGE` / `OP_WRITE_STAGE` / `OP_FREEZE_STAGE`)
 //!   with `100%` temporary SOL rent refunded on finalize or abort (`OP_CLOSE_STAGE`).
-//! * Multi-phase packed cursor verification (`OP_VERIFY_CRANK`, `<= 1.4M CU / tx`).
+//! * Multi-phase packed cursor verification (`OP_VERIFY_CRANK`, `<= 1.4M CU / tx`). A circuit above
+//!   `2^9` words or rows keeps its `eq` tables in a scratch tail of its `StageBuffer`, sized at
+//!   `OP_INIT_STAGE`.
 //! * Zero-rent ephemeral CPI finalization (`OP_FINALIZE_EPHEMERAL_CLOSE`: `0` permanent accounts,
 //!   `0` permanent lamports, emits `80 B` `PQVERF02` receipt via `sol_set_return_data`).
 //! * Fixed-size `1,616 B` 32-peak Keccak-256 MMR accumulator (`OP_INIT_MMR` /
@@ -20,9 +22,9 @@ use pinocchio_system::instructions::CreateAccount;
 use crate::keccak::{Digest, Keccak256Oracle, SolKeccak256};
 use crate::mmr::{hash_stmt_leaf, mmr_append, mmr_init, mmr_verify_inclusion};
 use crate::pcs::TIER_EVERYDAY80;
-use crate::slab::{DEFAULT_ROW_CHUNK, validate_proof_prefix, verify_crank_step};
+use crate::slab::{validate_proof_prefix, verify_crank_step};
 use crate::wire::*;
-use crate::wprg::VkView;
+use crate::wprg::{ShoutSpec, VkView, WprgView};
 
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 const STATE: ProgramError = ProgramError::InvalidAccountData;
@@ -251,6 +253,9 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
 
         // OP_FREEZE_VK: data = []
         // accounts = [writer (signer), vk_pda (mut)]
+        // Validates up to `FREEZE_VK_TERM_CHUNK` terms per call. A VK with no more terms than
+        // that freezes in one call; a larger one is called until its phase is `PHASE_FROZEN`
+        // (the last call hashes the payload).
         (OP_FREEZE_VK, [writer, vk]) if data.is_empty() => {
             if !writer.is_signer() || !vk.owned_by(id) || vk.data_len() < VK_HEADER_BYTES {
                 return Err(STATE);
@@ -267,13 +272,42 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if written != total_len || v.len() < VK_HEADER_BYTES + total_len {
                 return Err(ProgramError::Custom(ERR_INCOMPLETE_UPLOAD));
             }
-            let payload = &v[VK_HEADER_BYTES..VK_HEADER_BYTES + total_len];
-            if VkView::parse(payload).is_none() {
-                return Err(ProgramError::Custom(ERR_INVALID_VK));
+            let (head, payload) = v.split_at_mut(VK_HEADER_BYTES);
+            let payload = &payload[..total_len];
+            let checked = (rd_u32(head, VK_CHECKED_TERMS) & 0x00FF_FFFF) as usize;
+            let bad = || ProgramError::Custom(ERR_INVALID_VK);
+
+            let wprg_len = rd_u32(payload, 0) as usize;
+            let wprg_end =
+                4usize.checked_add(wprg_len).filter(|&e| e <= total_len).ok_or_else(bad)?;
+            let wprg = WprgView::parse_header(&payload[4..wprg_end]).ok_or_else(bad)?;
+            if checked == 0
+                && (!wprg.offsets_valid()
+                    || ShoutSpec::parse(&payload[wprg_end..], wprg.num_words).is_none())
+            {
+                return Err(bad());
+            }
+            let single_call = wprg.total_terms <= FREEZE_VK_TERM_CHUNK;
+            if checked < wprg.total_terms || single_call {
+                // The first call of a multi-call freeze also walks the CSR offsets.
+                let budget = if checked == 0 && !single_call {
+                    FREEZE_VK_TERM_CHUNK / 4
+                } else {
+                    FREEZE_VK_TERM_CHUNK
+                };
+                let hi = (checked + budget).min(wprg.total_terms);
+                if !wprg.terms_valid(checked, hi) {
+                    return Err(bad());
+                }
+                head[VK_CHECKED_TERMS..VK_CHECKED_TERMS + 3]
+                    .copy_from_slice(&(hi as u32).to_le_bytes()[..3]);
+                if !single_call {
+                    return Ok(());
+                }
             }
             let digest = SolKeccak256.keccak256(payload);
-            v[VK_DIGEST..VK_PHASE].copy_from_slice(&digest);
-            v[VK_PHASE] = PHASE_FROZEN;
+            head[VK_DIGEST..VK_PHASE].copy_from_slice(&digest);
+            head[VK_PHASE] = PHASE_FROZEN;
             Ok(())
         }
 
@@ -285,12 +319,15 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if !vk.owned_by(id) || vk.data_len() < VK_HEADER_BYTES {
                 return Err(STATE);
             }
-            let vk_digest: Digest = {
+            let (vk_digest, tail_len): (Digest, usize) = {
                 let v = vk.try_borrow()?;
                 if &v[0..8] != VK_MAGIC || v[VK_PHASE] != PHASE_FROZEN {
                     return Err(ProgramError::Custom(ERR_INVALID_VK));
                 }
-                v[VK_DIGEST..VK_PHASE].try_into().unwrap()
+                let vk_len = rd_u32(&v, VK_TOTAL_LEN) as usize;
+                let vk_view = VkView::from_frozen(&v[VK_HEADER_BYTES..VK_HEADER_BYTES + vk_len])
+                    .ok_or(ProgramError::Custom(ERR_INVALID_VK))?;
+                (v[VK_DIGEST..VK_PHASE].try_into().unwrap(), vk_view.wprg.scratch_tail_bytes())
             };
             let salt = &data[0..32];
             let statements_root = &data[32..64];
@@ -306,7 +343,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             {
                 return Err(BAD);
             }
-            let final_size = STAGE_PAYLOAD_OFF + proof_len;
+            let final_size = STAGE_PAYLOAD_OFF + proof_len + tail_len;
             let init_size = final_size.min(MAX_RESIZE_STEP);
             create_pda_funded_3(
                 id,
@@ -332,6 +369,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             wr_u32(&mut s, STAGE_PROOF_CURSOR, 0);
             wr_u16(&mut s, STAGE_ACTIVE_COUNT, 0);
             wr_u16(&mut s, STAGE_BATCH_COUNT, batch_count);
+            wr_u32(&mut s, STAGE_TAIL_LEN, tail_len as u32);
             Ok(())
         }
 
@@ -341,7 +379,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if !writer.is_signer() || !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
                 return Err(STATE);
             }
-            let (proof_len, cur_written) = {
+            let (body_len, proof_len, cur_written) = {
                 let s = stage.try_borrow()?;
                 if &s[0..8] != STAGE_MAGIC
                     || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
@@ -351,7 +389,11 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 if s[STAGE_PHASE] != PHASE_WRITING {
                     return Err(ProgramError::Custom(ERR_FROZEN));
                 }
-                (rd_u32(&s, STAGE_PROOF_LEN) as usize, rd_u32(&s, STAGE_WRITTEN) as usize)
+                (
+                    rd_u32(&s, STAGE_PROOF_LEN) as usize + rd_u32(&s, STAGE_TAIL_LEN) as usize,
+                    rd_u32(&s, STAGE_PROOF_LEN) as usize,
+                    rd_u32(&s, STAGE_WRITTEN) as usize,
+                )
             };
             let offset = rd_u32(data, 0) as usize;
             let chunk = &data[4..];
@@ -359,7 +401,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if offset != cur_written || end > proof_len {
                 return Err(BAD);
             }
-            let final_size = STAGE_PAYLOAD_OFF + proof_len;
+            let final_size = STAGE_PAYLOAD_OFF + body_len;
             let cur_len = stage.data_len();
             if cur_len < final_size {
                 let grow = (cur_len + MAX_RESIZE_STEP).min(final_size);
@@ -374,12 +416,13 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             Ok(())
         }
 
-        // Pure-grow variant of OP_WRITE_STAGE (`data.len() == 4`) to reach `STAGE_PAYLOAD_OFF`.
+        // Pure-grow variant of OP_WRITE_STAGE (`data.len() == 4`): one resize step towards the
+        // stage's full size (`STAGE_PAYLOAD_OFF + proof_len + tail_len`).
         (OP_WRITE_STAGE, [writer, stage]) if data.len() == 4 => {
             if !writer.is_signer() || !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
                 return Err(STATE);
             }
-            let proof_len = {
+            let body_len = {
                 let s = stage.try_borrow()?;
                 if &s[0..8] != STAGE_MAGIC
                     || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
@@ -389,9 +432,9 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 if s[STAGE_PHASE] != PHASE_WRITING {
                     return Err(ProgramError::Custom(ERR_FROZEN));
                 }
-                rd_u32(&s, STAGE_PROOF_LEN) as usize
+                rd_u32(&s, STAGE_PROOF_LEN) as usize + rd_u32(&s, STAGE_TAIL_LEN) as usize
             };
-            let final_size = STAGE_PAYLOAD_OFF + proof_len;
+            let final_size = STAGE_PAYLOAD_OFF + body_len;
             let cur_len = stage.data_len();
             if cur_len < final_size {
                 let grow = (cur_len + MAX_RESIZE_STEP).min(final_size);
@@ -432,7 +475,11 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             }
             let proof_len = rd_u32(&s, STAGE_PROOF_LEN) as usize;
             let written = rd_u32(&s, STAGE_WRITTEN) as usize;
-            if written != proof_len || s.len() < STAGE_PAYLOAD_OFF + proof_len {
+            let tail_len = rd_u32(&s, STAGE_TAIL_LEN) as usize;
+            if written != proof_len
+                || tail_len != vk_view.wprg.scratch_tail_bytes()
+                || s.len() < STAGE_PAYLOAD_OFF + proof_len + tail_len
+            {
                 return Err(ProgramError::Custom(ERR_INCOMPLETE_UPLOAD));
             }
             let tier = s[STAGE_TIER];
@@ -446,6 +493,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         }
 
         // OP_VERIFY_CRANK: data = [max_substeps: u8, row_chunk_opt: optional u16]
+        // An omitted (or zero) row chunk selects the verifier's default for the circuit.
         // accounts = [vk_pda (ro), stage_pda (mut)]
         (OP_VERIFY_CRANK, [vk, stage]) if data.len() == 1 || data.len() == 3 => {
             if !vk.owned_by(id)
@@ -456,11 +504,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 return Err(STATE);
             }
             let max_steps = data[0].max(1) as usize;
-            let row_chunk = if data.len() == 3 {
-                rd_u16(data, 1) as usize
-            } else {
-                DEFAULT_ROW_CHUNK
-            };
+            let row_chunk = if data.len() == 3 { rd_u16(data, 1) as usize } else { 0 };
 
             let v = vk.try_borrow()?;
             if &v[0..8] != VK_MAGIC || v[VK_PHASE] != PHASE_FROZEN {

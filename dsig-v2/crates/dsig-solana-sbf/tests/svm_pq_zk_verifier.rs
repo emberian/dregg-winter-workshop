@@ -13,9 +13,10 @@ use dsig_solana_sbf::prover::{
 };
 use dsig_solana_sbf::slab::{
     DEFAULT_ROW_CHUNK, PROOF_HEADER_BYTES, STEP_BF_SUMCHECK, STEP_BF_WFINAL, STEP_DONE,
-    STEP_FINAL_CHECK, STEP_INNER_FINAL, STEP_INNER_TREES, STEP_OUTER, STEP_PUB_AND_INNER,
-    STEP_RING_SWITCH, STEP_SHOUT_GKR, STEP_SHOUT_T, STEP_TREE0_LEAVES, STEP_TREE0_MERKLE,
-    STEP_WPRG_WEIGHTS, compute_statements_root, parse_batched_pub_io, verify_crank_step,
+    STEP_FINAL_CHECK, STEP_INNER_EQ, STEP_INNER_FINAL, STEP_INNER_TREES, STEP_OUTER,
+    STEP_OUTER_CONST, STEP_OUTER_EQ, STEP_PUB_AND_INNER, STEP_RING_SWITCH, STEP_SHOUT_GKR,
+    STEP_SHOUT_T, STEP_TREE0_LEAVES, STEP_TREE0_MERKLE, STEP_WEIGHT_FOLD, STEP_WPRG_WEIGHTS,
+    compute_statements_root, parse_batched_pub_io, verify_crank_step,
 };
 use dsig_solana_sbf::wire::*;
 use dsig_solana_sbf::wprg::{LeanShiftOp, VkView, WprgView};
@@ -250,7 +251,9 @@ fn host_verify(
     proof_bytes: &[u8],
 ) -> Result<usize, u32> {
     let vk_view = VkView::parse(vk_payload).unwrap();
-    let mut stage = vec![0u8; STAGE_PAYLOAD_OFF + proof_bytes.len()];
+    let tail = vk_view.wprg.scratch_tail_bytes();
+    let step_cap = if tail == 0 { 24 } else { 2_000 };
+    let mut stage = vec![0u8; STAGE_PAYLOAD_OFF + proof_bytes.len() + tail];
     stage[0..8].copy_from_slice(STAGE_MAGIC);
     stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&vk_digest);
     stage[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&statements_root);
@@ -258,7 +261,9 @@ fn host_verify(
     stage[STAGE_PHASE] = PHASE_FROZEN;
     stage[STAGE_PROOF_LEN..STAGE_WRITTEN].copy_from_slice(&(proof_bytes.len() as u32).to_le_bytes());
     stage[STAGE_BATCH_COUNT..STAGE_RESERVED].copy_from_slice(&batch_count.to_le_bytes());
-    stage[STAGE_PAYLOAD_OFF..].copy_from_slice(proof_bytes);
+    stage[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + proof_bytes.len()].copy_from_slice(proof_bytes);
+    // The scratch tail is not trusted to arrive zeroed.
+    stage[STAGE_PAYLOAD_OFF + proof_bytes.len()..].fill(0xA5);
 
     let mut steps = 0usize;
     loop {
@@ -266,7 +271,7 @@ fn host_verify(
         if verify_crank_step(&HostKeccak256, &vk_view, &mut stage, DEFAULT_ROW_CHUNK)? {
             break;
         }
-        assert!(steps <= 24);
+        assert!(steps <= step_cap);
     }
     assert_eq!(stage[STAGE_PHASE], PHASE_VERIFIED);
     Ok(steps)
@@ -507,6 +512,10 @@ fn step_name(step: u8, tree: u8) -> String {
         STEP_INNER_TREES => format!("InnerTree{tree}"),
         STEP_FINAL_CHECK => "FinalPoly".into(),
         STEP_DONE => "Done".into(),
+        STEP_OUTER_EQ => "OuterEq".into(),
+        STEP_OUTER_CONST => "OuterConst".into(),
+        STEP_INNER_EQ => "InnerEq".into(),
+        STEP_WEIGHT_FOLD => "WeightFold".into(),
         _ => format!("Step{step}"),
     }
 }
@@ -1234,4 +1243,270 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
         assert!(h.svm.get_account(&st).is_none());
         println!("  [tamper PASS] {name} deterministically rejected with Custom({expect_err})");
     }
+}
+
+
+/// A causal circuit with the term density of a Keccak chi row: row `r` defines word `20 + r` as
+/// `(~A & B) ^ C`, each of `A`, `B`, `C` an XOR of 11 earlier words under two rotation amounts.
+/// Words `0..12` are public.
+fn build_dense_chain_instance(rows: usize, seed: u64) -> (Vec<u8>, Digest, Vec<u64>, Vec<(u16, u64)>) {
+    let mut st = seed;
+    let mut next = move || {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        st >> 11
+    };
+    let mut b = LeanWprgBuilder::new(20);
+    let mut words: Vec<u64> = (0..20).map(|_| next().wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+    for r in 0..rows {
+        let out = b.alloc_word();
+        assert_eq!(out, 20 + r);
+        let mut side = |words: &[u64]| {
+            let rot = (next() % 63 + 1) as u8;
+            let rot1 = (rot % 63) + 1;
+            let mut terms = Vec::with_capacity(11);
+            let mut val = 0u64;
+            for k in 0..11 {
+                let w = out - 1 - (next() as usize % out.min(50));
+                let op = LeanShiftOp::Rotr64(if k < 6 { rot } else { rot1 });
+                val ^= op.apply(words[w]);
+                terms.push((w, op));
+            }
+            (terms, val)
+        };
+        let (ta, va) = side(&words);
+        let (tb, vb) = side(&words);
+        let (mut tc, vc) = side(&words);
+        let cc = if r % 25 == 0 { next() } else { 0 };
+        tc.push((out, LeanShiftOp::Id));
+        words.push((!va & vb) ^ vc ^ cc);
+        b.push_row(u64::MAX, ta, 0, tb, cc, tc);
+    }
+    b.output_words = 12;
+    let wprg = b.encode();
+    let (vk_payload, vk_digest) = encode_vk_payload(&wprg, &[], &[]);
+    let pub_words: Vec<(u16, u64)> = (0..12).map(|i| (i as u16, words[i])).collect();
+    (vk_payload, vk_digest, words, pub_words)
+}
+
+#[test]
+fn host_scratch_tail_circuit_roundtrip_and_tamper() {
+    // 1,000 rows / 1,020 words: `word_vars = row_vars = 10`, above the fixed-scratch `2^9`.
+    let (vk_payload, vk_digest, witness, pub_words) = build_dense_chain_instance(1_000, 0xD15E_A5E);
+    let vk_view = VkView::parse(&vk_payload).unwrap();
+    assert_eq!((vk_view.wprg.word_vars(), vk_view.wprg.row_vars()), (10, 10));
+    assert!(vk_view.wprg.needs_scratch_tail());
+    assert_eq!(vk_view.wprg.scratch_tail_bytes(), (1024 + 1024 + 1536) * 24);
+
+    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x7A11_0001);
+    let steps = host_verify(
+        &vk_payload,
+        vk_digest,
+        proved.statements_root,
+        proved.batch_count,
+        proved.security_tier,
+        &proved.proof_bytes,
+    )
+    .expect("honest scratch-tail proof must verify");
+    println!("scratch-tail (10, 10) proof: {} B, {steps} crank steps", proved.proof_bytes.len());
+
+    // A stage without its scratch tail is refused before any step runs.
+    let mut short = vec![0u8; STAGE_PAYLOAD_OFF + proved.proof_bytes.len()];
+    short[0..8].copy_from_slice(STAGE_MAGIC);
+    short[STAGE_PHASE] = PHASE_FROZEN;
+    short[STAGE_PROOF_LEN..STAGE_WRITTEN]
+        .copy_from_slice(&(proved.proof_bytes.len() as u32).to_le_bytes());
+    assert_eq!(verify_crank_step(&HostKeccak256, &vk_view, &mut short, 0), Err(ERR_PROOF_FORMAT));
+
+    // One flipped bit anywhere past the public header is rejected.
+    let hdr = PROOF_HEADER_BYTES + 2 + 10 * pub_words.len();
+    for &at in &[hdr + 5, hdr + 2_000, proved.proof_bytes.len() / 2, proved.proof_bytes.len() - 7] {
+        let mut bad = proved.proof_bytes.clone();
+        bad[at] ^= 0x10;
+        assert!(
+            host_verify(&vk_payload, vk_digest, proved.statements_root, 1, proved.security_tier, &bad)
+                .is_err(),
+            "tampered byte {at} must be rejected"
+        );
+    }
+
+    // The proof is bound to its public words: it does not verify under another statement.
+    let mut other_pub = pub_words.clone();
+    other_pub[3].1 ^= 1;
+    let (_, other_root) = encode_batched_statements(&[&other_pub]);
+    assert!(
+        host_verify(&vk_payload, vk_digest, other_root, 1, proved.security_tier, &proved.proof_bytes)
+            .is_err()
+    );
+}
+
+/// Per-crank compute ceiling asserted for circuits with a scratch tail.
+const TAIL_CRANK_CU_CEILING: u64 = 1_250_000;
+
+#[test]
+fn litesvm_sbfv3_benchmark5_dense_3793_rows_scratch_tail() {
+    // The shape of an 11-permutation `TurboSHAKE256` membership circuit: 3,793 rows, 3,813 words,
+    // 34 terms per row (`word_vars = row_vars = 12`, `m = 14`).
+    let (vk_payload, vk_digest, witness, pub_words) = build_dense_chain_instance(3_793, 0x5EED_0012);
+    let vk_view = VkView::parse(&vk_payload).unwrap();
+    assert_eq!((vk_view.wprg.word_vars(), vk_view.wprg.row_vars()), (12, 12));
+    let tail = vk_view.wprg.scratch_tail_bytes();
+    assert_eq!(tail, (4096 + 4096 + 1536) * 24);
+    let t0 = std::time::Instant::now();
+    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x7A11_0002);
+    println!(
+        "\n=== Benchmark 5: dense 3,793-row circuit (B=1, m=14, scratch tail {tail} B) ===\n\
+         VK payload: {} B (words={}, rows={}, terms={}) | Proof: {} B ({:.2} KiB) | host prove {:.1} s",
+        vk_payload.len(),
+        vk_view.wprg.num_words,
+        vk_view.wprg.num_and_rows,
+        vk_view.wprg.total_terms,
+        proved.proof_bytes.len(),
+        proved.proof_bytes.len() as f64 / 1024.0,
+        t0.elapsed().as_secs_f64()
+    );
+    assert!(proved.proof_bytes.len() <= MAX_PROOF_BYTES);
+
+    let mut h = SvmHarness::new();
+    h.svm.airdrop(&h.writer.pubkey(), 200_000_000_000).unwrap();
+    let writer_key = h.writer.pubkey();
+
+    // VK upload, then `OP_FREEZE_VK` until frozen.
+    let vk_pda = Address::find_program_address(&[VK_SEED, writer_key.as_ref(), &[51u8; 32]], &PROGRAM).0;
+    let mut init = vec![OP_INIT_VK];
+    init.extend_from_slice(&[51u8; 32]);
+    init.extend_from_slice(&(vk_payload.len() as u32).to_le_bytes());
+    h.send_with_cu(vec![h.signer(), rw(vk_pda), ro(SYSTEM)], init, None).0.unwrap();
+    let mut vk_txs = 1usize;
+    for (i, chunk) in vk_payload.chunks(MAX_CHUNK).enumerate() {
+        let mut ix = vec![OP_WRITE_VK];
+        ix.extend_from_slice(&((i * MAX_CHUNK) as u32).to_le_bytes());
+        ix.extend_from_slice(chunk);
+        h.send_with_cu(vec![h.signer(), rw(vk_pda)], ix, None).0.unwrap();
+        vk_txs += 1;
+    }
+    let mut freeze_cus = Vec::new();
+    while h.svm.get_account(&vk_pda).unwrap().data[VK_PHASE] != PHASE_FROZEN {
+        let (r, _) = h.send_with_cu(vec![h.signer(), rw(vk_pda)], vec![OP_FREEZE_VK], Some(1_400_000));
+        freeze_cus.push(r.unwrap().compute_units_consumed);
+        assert!(freeze_cus.len() <= 64);
+    }
+    let vk_acc = h.svm.get_account(&vk_pda).unwrap();
+    assert_eq!(&vk_acc.data[VK_DIGEST..VK_PHASE], &vk_digest);
+    println!(
+        "WprgVk upload: {vk_txs} txs + {} freeze calls {freeze_cus:?} CU (max {}), rent {} lamports",
+        freeze_cus.len(),
+        freeze_cus.iter().max().unwrap(),
+        vk_acc.lamports
+    );
+    assert!(*freeze_cus.iter().max().unwrap() <= TAIL_CRANK_CU_CEILING);
+    // A frozen VK refuses another freeze.
+    custom(
+        h.send_with_cu(vec![h.signer(), rw(vk_pda)], vec![OP_FREEZE_VK], Some(1_400_000)).0.unwrap_err(),
+        ERR_FROZEN,
+    );
+
+    // Stage upload: the account ends at header + state + scratch + proof + tail.
+    let bal_before = h.svm.get_balance(&writer_key).unwrap();
+    let (stage_pda, _init_cu, write_cus) = h.upload_stage_raw(
+        vk_pda,
+        [52u8; 32],
+        proved.statements_root,
+        proved.batch_count,
+        proved.security_tier,
+        &proved.proof_bytes,
+    );
+    let full = STAGE_PAYLOAD_OFF + proved.proof_bytes.len() + tail;
+    let mut grows = 0usize;
+    while h.svm.get_account(&stage_pda).unwrap().data.len() < full {
+        // Freezing short of the full size is refused.
+        if grows == 0 {
+            custom(h.freeze_stage(vk_pda, stage_pda).unwrap_err(), ERR_INCOMPLETE_UPLOAD);
+        }
+        let mut grow = vec![OP_WRITE_STAGE];
+        grow.extend_from_slice(&u32::MAX.to_le_bytes());
+        h.send_with_cu(vec![h.signer(), rw(stage_pda)], grow, None).0.unwrap();
+        grows += 1;
+    }
+    let stage_acc = h.svm.get_account(&stage_pda).unwrap();
+    assert_eq!(stage_acc.data.len(), full);
+    let stage_rent = stage_acc.lamports;
+    h.freeze_stage(vk_pda, stage_pda).unwrap();
+    println!(
+        "Stage upload: {} txs (+{grows} grow-only), {full} B, temp rent {stage_rent} lamports",
+        write_cus.len() + 2
+    );
+
+    // One sub-step per transaction, default row chunk.
+    let mut total = 0u64;
+    let mut max_cu = 0u64;
+    let mut cranks = 0usize;
+    let mut by_step: Vec<(String, usize, u64, u64)> = Vec::new();
+    loop {
+        let acc = h.svm.get_account(&stage_pda).unwrap();
+        if acc.data[STAGE_PHASE] == PHASE_VERIFIED {
+            break;
+        }
+        let lbl = step_name(acc.data[STAGE_CRANK_STEP], acc.data[STAGE_TREE_CURSOR]);
+        let meta = h
+            .send_with_cu(vec![ro(vk_pda), rw(stage_pda)], vec![OP_VERIFY_CRANK, 1], Some(1_400_000))
+            .0
+            .unwrap_or_else(|e| panic!("crank [{lbl}] failed: {e:?}"));
+        let cu = meta.compute_units_consumed;
+        total += cu;
+        max_cu = max_cu.max(cu);
+        cranks += 1;
+        match by_step.last_mut() {
+            Some((l, n, sum, mx)) if *l == lbl => {
+                *n += 1;
+                *sum += cu;
+                *mx = (*mx).max(cu);
+            }
+            _ => by_step.push((lbl, 1, cu, cu)),
+        }
+        assert!(cranks <= 400);
+    }
+    for (lbl, n, sum, mx) in &by_step {
+        println!("    - {lbl}: {n} crank(s), {sum} CU total, max {mx} CU");
+    }
+    println!("Verify: {cranks} cranks, {total} CU total, max {max_cu} CU per crank");
+    assert!(max_cu <= TAIL_CRANK_CU_CEILING, "a crank used {max_cu} CU");
+
+    let meta = h.finalize_ephemeral_close(stage_pda).unwrap();
+    assert_receipt(&meta, vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, proved.proof_bytes.len());
+    println!("OP_FINALIZE_EPHEMERAL_CLOSE: {} CU", meta.compute_units_consumed);
+    assert!(h.svm.get_account(&stage_pda).map_or(true, |a| a.lamports == 0));
+    // Every lamport of stage rent is back with the writer; only signature fees are spent.
+    let bal_after = h.svm.get_balance(&writer_key).unwrap();
+    let fees = bal_before - bal_after;
+    assert!(fees < 5_000 * 2 * (write_cus.len() + grows + cranks + 8) as u64, "fees {fees}");
+    assert!(fees < stage_rent / 100, "stage rent {stage_rent} must be refunded (spent {fees})");
+
+    // A tampered proof on the same VK fails closed on-chain.
+    let mut bad = proved.proof_bytes.clone();
+    let at = bad.len() - 40;
+    bad[at] ^= 1;
+    let (bad_stage, _, _) =
+        h.upload_stage_raw(vk_pda, [53u8; 32], proved.statements_root, 1, proved.security_tier, &bad);
+    while h.svm.get_account(&bad_stage).unwrap().data.len() < full {
+        let mut grow = vec![OP_WRITE_STAGE];
+        grow.extend_from_slice(&u32::MAX.to_le_bytes());
+        h.send_with_cu(vec![h.signer(), rw(bad_stage)], grow, None).0.unwrap();
+    }
+    h.freeze_stage(vk_pda, bad_stage).unwrap();
+    let mut rejected = false;
+    for _ in 0..400 {
+        match h.send_with_cu(vec![ro(vk_pda), rw(bad_stage)], vec![OP_VERIFY_CRANK, 1], Some(1_400_000)).0 {
+            Ok(_) => {
+                assert_ne!(h.svm.get_account(&bad_stage).unwrap().data[STAGE_PHASE], PHASE_VERIFIED);
+            }
+            Err(e) => {
+                custom(e, ERR_MERKLE_FAILED);
+                rejected = true;
+                break;
+            }
+        }
+    }
+    assert!(rejected, "tampered Merkle sibling must be rejected");
+    custom(h.finalize_ephemeral_close(bad_stage).unwrap_err(), ERR_NOT_VERIFIED);
+    h.close_stage(bad_stage).unwrap();
 }

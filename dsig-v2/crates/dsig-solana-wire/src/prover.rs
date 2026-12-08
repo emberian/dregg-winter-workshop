@@ -403,7 +403,7 @@ pub fn prove_solana_slab_batch(
     let rv_s = vk.wprg.row_vars();
     let wv_total = wv_s + log_b;
     let rv_total = rv_s + log_b;
-    let params = BaseFoldParams::everyday80(wv_total).expect("supported word_vars_total in 8..=11");
+    let params = BaseFoldParams::everyday80(wv_total).expect("supported word_vars_total in 8..=13");
     let m = params.code_word_vars;
     let d0 = params.d0();
     let h = HostKeccak256;
@@ -934,7 +934,7 @@ pub fn prove_solana_slab_batch(
         proof.extend_from_slice(&pow_nonce.to_le_bytes());
         assert!(t.verify_pow(&h, params.pow_bits, pow_nonce));
 
-        let mut q_buf = [0u16; MAX_QUERIES];
+        let mut q_buf = [0u32; MAX_QUERIES];
         let unique_q = t.sample_sorted_unique_queries(&h, params.stage0_leaves(), params.queries, &mut q_buf);
         let mut active: Vec<usize> = q_buf[..unique_q].iter().map(|&q| q as usize).collect();
 
