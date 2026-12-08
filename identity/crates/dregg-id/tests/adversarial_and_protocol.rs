@@ -469,6 +469,12 @@ fn fraud_statement_and_envelope_adversarial_tests() {
     let vk = sk.verifying_key();
     let pq_root = [0x88u8; 32];
     let accused = OperatorId::derive(&vk, &pq_root);
+    struct TestPq(bool);
+    impl dregg_id::slash::FraudStatementPqAttestation for TestPq {
+        fn verify_fraud_statement(&self, _stmt: &FraudStatement) -> bool {
+            self.0
+        }
+    }
 
     // All 7 FraudKind variants roundtrip & verify
     for kind in [
@@ -493,7 +499,12 @@ fn fraud_statement_and_envelope_adversarial_tests() {
         assert_eq!(FraudStatement::from_bytes(&raw).expect("decode"), stmt);
         let sig = stmt.sign(&sk);
         verify_signed_statement(&vk, &stmt, &sig).expect("verify_signed_statement");
-        verify_accused_signed_statement(&vk, &pq_root, &stmt, &sig).expect("accused verify");
+        verify_accused_signed_statement(&vk, &pq_root, &stmt, &sig, &TestPq(true))
+            .expect("accused verify");
+        assert_eq!(
+            verify_accused_signed_statement(&vk, &pq_root, &stmt, &sig, &TestPq(false)),
+            Err(IdError::InvalidSignature)
+        );
     }
 
     // Valid equivocation pair

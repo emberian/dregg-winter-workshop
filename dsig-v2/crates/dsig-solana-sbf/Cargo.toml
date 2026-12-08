@@ -36,6 +36,9 @@ wincode = "0.6.3"
 [profile.release]
 codegen-units = 1
 lto = "fat"
+# Untrusted wire offsets use explicit `.checked_add`/`.checked_mul`; keeping release
+# loop-index overflow traps off avoids ~25% SBF CU inflation inside GF(2^192) sumcheck cranks.
+overflow-checks = false
 opt-level = 3
 
 [lints.rust]

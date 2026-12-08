@@ -8,7 +8,7 @@
 //!   `OP_INIT_STAGE`.
 //! * Zero-rent ephemeral CPI finalization (`OP_FINALIZE_EPHEMERAL_CLOSE`: `0` permanent accounts,
 //!   `0` permanent lamports, emits `80 B` `PQVERF02` receipt via `sol_set_return_data`).
-//! * Fixed-size `1,616 B` 32-peak Keccak-256 MMR accumulator (`OP_INIT_MMR` /
+//! * Fixed-size `1,648 B` 32-peak Keccak-256 MMR accumulator (`OP_INIT_MMR` /
 //!   `OP_FINALIZE_APPEND_MMR` / `OP_VERIFY_MMR_INCLUSION`: `O(1)` rent forever, `0` lamports/proof).
 
 use pinocchio::{
@@ -559,21 +559,28 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             close_and_refund(stage, writer)
         }
 
-        // OP_INIT_MMR: data = [namespace: 32 B]
+        // OP_INIT_MMR: data = [namespace: 32 B][pinned_vk_digest: optional 32 B]
+        // Omitted/all-zero pinned VK = open namespace; nonzero = matching-VK appends only.
         // accounts = [payer (signer, mut), mmr_pda (mut), system_program]
         (OP_INIT_MMR, [payer, mmr, system])
-            if data.len() == 32 && system.address() == &pinocchio_system::ID =>
+            if (data.len() == 32 || data.len() == 64) && system.address() == &pinocchio_system::ID =>
         {
-            let namespace: &[u8; 32] = data.try_into().unwrap();
+            let namespace: &[u8; 32] = data[..32].try_into().unwrap();
+            let pinned_vk_digest: &Digest = if data.len() == 64 {
+                data[32..].try_into().unwrap()
+            } else {
+                &[0u8; 32]
+            };
             create_pda_funded_2(id, payer, mmr, [MMR_SEED, namespace], MMR_BYTES)?;
             let mut m = mmr.try_borrow_mut()?;
-            mmr_init(&SolKeccak256, &mut m, namespace).map_err(ProgramError::Custom)?;
+            mmr_init(&SolKeccak256, &mut m, namespace, pinned_vk_digest)
+                .map_err(ProgramError::Custom)?;
             Ok(())
         }
 
         // OP_FINALIZE_APPEND_MMR: data = []
         // accounts = [writer (signer, mut, refund target), stage_pda (mut), mmr_pda (mut)]
-        // Appends statement leaf into fixed-size 1,616 B MMR (0 new lamports!), emits 80 B receipt,
+        // Appends statement leaf into fixed-size 1,648 B MMR (0 new lamports!), emits 80 B receipt,
         // and closes `stage_pda` refunding 100% of temporary rent to `writer`.
         (OP_FINALIZE_APPEND_MMR, [writer, stage, mmr]) if data.is_empty() => {
             if !mmr.owned_by(id) || mmr.data_len() != MMR_BYTES {
@@ -581,10 +588,17 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             }
             let (vk_digest, statements_root, batch_count, tier, proof_len) =
                 read_verified_stage(id, writer, stage)?;
-            let leaf = hash_stmt_leaf(&SolKeccak256, &vk_digest, &statements_root, batch_count, tier);
             {
                 let mut m = mmr.try_borrow_mut()?;
-                mmr_append(&SolKeccak256, &mut m, &leaf).map_err(ProgramError::Custom)?;
+                mmr_append(
+                    &SolKeccak256,
+                    &mut m,
+                    &vk_digest,
+                    &statements_root,
+                    batch_count,
+                    tier,
+                )
+                .map_err(ProgramError::Custom)?;
             }
             emit_verified_receipt(&vk_digest, &statements_root, batch_count, tier, proof_len);
             close_and_refund(stage, writer)

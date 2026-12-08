@@ -20,6 +20,13 @@ pub const OPEN_PQ_STAGE: u8 = 2;
 pub const STAGE_PQ_PAYLOAD_CHUNK: u8 = 3;
 pub const VERIFY_AND_SETTLE_STD128: u8 = 4;
 pub const CLOSE_PQ_STAGE: u8 = 5;
+/// `SPEND_ATOMIC_1TX` whose data starts with a `(pool_id, id_leaf)` pair the signature covers
+/// ([`pool_spend_digest_1tx_with`]): `pool_id[32] || id_leaf[32] || amount_le8 || sig`. A program
+/// that takes this spend as the funding of a deposit reads the pair from the instruction, and
+/// nobody can replay the signature next to another pair.
+pub const SPEND_ATOMIC_1TX_POOL: u8 = 6;
+/// Bytes of the `(pool_id, id_leaf)` pair leading a [`SPEND_ATOMIC_1TX_POOL`] instruction.
+pub const POOL_BINDING_BYTES: usize = 64;
 
 pub const MAX_CHUNK: usize = 960;
 
@@ -94,6 +101,7 @@ pub const fn atomic_sig_bytes(profile: u8) -> Option<usize> {
 const DOMAIN_TAG: &[u8; 18] = b"QSAG.SOL.DOMAIN.v2";
 const SPEND1_TAG: &[u8; 18] = b"QSAG.SOL.SPEND1.v2";
 const SPEND2_TAG: &[u8; 18] = b"QSAG.SOL.SPEND2.v2";
+const POOL_SPEND1_TAG: &[u8; 23] = b"QSAG.SOL.POOL.SPEND1.v2";
 
 /// Domain binding `(genesis, program_id, vault)` via `Keccak-256` (`0x01` pad).
 pub fn migration_domain_with<H: Keccak256Oracle>(
@@ -145,6 +153,49 @@ pub fn spend_digest_1tx_with<H: Keccak256Oracle>(
     p += n;
     frame[p..p + n].copy_from_slice(pk_root);
     p += n;
+    frame[p..p + 32].copy_from_slice(recipient);
+    p += 32;
+    frame[p..p + 8].copy_from_slice(&amount.to_le_bytes());
+    p += 8;
+    frame[p..p + 4].copy_from_slice(&leaf.to_le_bytes());
+    p += 4;
+    oracle.keccak256(&frame[..p])
+}
+
+/// Spend digest of [`SPEND_ATOMIC_1TX_POOL`]: [`spend_digest_1tx_with`] under its own tag with
+/// `binding = pool_id || id_leaf` between the committee key and the recipient.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_spend_digest_1tx_with<H: Keccak256Oracle>(
+    oracle: &H,
+    domain: &[u8; 32],
+    vault: &[u8; 32],
+    profile: u8,
+    pk_seed: &[u8],
+    pk_root: &[u8],
+    binding: &[u8; POOL_BINDING_BYTES],
+    recipient: &[u8; 32],
+    amount: u64,
+    leaf: u32,
+) -> [u8; 32] {
+    let n = pk_seed.len();
+    debug_assert_eq!(n, pk_root.len());
+    debug_assert!(n == EV80_N || n == CAT1_N);
+    let mut frame = [0u8; 23 + 1 + 32 + 32 + 2 * EV80_N + POOL_BINDING_BYTES + 32 + 8 + 4];
+    let mut p = 0;
+    frame[p..p + 23].copy_from_slice(POOL_SPEND1_TAG);
+    p += 23;
+    frame[p] = profile;
+    p += 1;
+    frame[p..p + 32].copy_from_slice(domain);
+    p += 32;
+    frame[p..p + 32].copy_from_slice(vault);
+    p += 32;
+    frame[p..p + n].copy_from_slice(pk_seed);
+    p += n;
+    frame[p..p + n].copy_from_slice(pk_root);
+    p += n;
+    frame[p..p + POOL_BINDING_BYTES].copy_from_slice(binding);
+    p += POOL_BINDING_BYTES;
     frame[p..p + 32].copy_from_slice(recipient);
     p += 32;
     frame[p..p + 8].copy_from_slice(&amount.to_le_bytes());

@@ -253,19 +253,32 @@ pub fn verify_equivocation(
     Ok(())
 }
 
-/// Zero-alloc helper verifying both `OperatorId::derive(pk, pq_root) == stmt.accused_operator`
-/// and the strict Ed448 signature on `stmt`.
+/// Post-quantum attestation of a canonical [`FraudStatement`]. Implemented by the wire crate's
+/// `ML-DSA-44` attestation without coupling this identity crate to a particular PQ implementation.
+pub trait FraudStatementPqAttestation {
+    fn verify_fraud_statement(&self, stmt: &FraudStatement) -> bool;
+}
+
+/// Zero-alloc conjunctive verification of `OperatorId::derive(pk, pq_root)`, the strict Ed448
+/// signature, and the statement's post-quantum attestation. A classical signature alone is not
+/// sufficient evidence for an accused-signed statement.
 #[cfg_attr(target_os = "solana", inline(never))]
 pub fn verify_accused_signed_statement(
     pk: &Ed448VerifyingKey,
     pq_root: &[u8; 32],
     stmt: &FraudStatement,
     sig: &Ed448Signature,
+    pq: &impl FraudStatementPqAttestation,
 ) -> Result<(), IdError> {
     if OperatorId::derive(pk, pq_root) != stmt.accused_operator {
         return Err(IdError::OperatorIdMismatch);
     }
-    verify_signed_statement(pk, stmt, sig)
+    verify_signed_statement(pk, stmt, sig)?;
+    if pq.verify_fraud_statement(stmt) {
+        Ok(())
+    } else {
+        Err(IdError::InvalidSignature)
+    }
 }
 
 /// Self-contained variable-length fraud proof envelope for off-chain relaying and on-chain submission.

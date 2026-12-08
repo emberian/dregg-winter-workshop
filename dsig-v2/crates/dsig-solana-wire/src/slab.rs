@@ -967,7 +967,7 @@ fn crank_outer<H: Keccak256Oracle>(
     let vb = read_proof_ext3(proof, &mut cur)?;
     let vc = read_proof_ext3(proof, &mut cur)?;
     t.absorb_ext3(h, TAG_OUTER_FIN, &[va, vb, vc]);
-    let gamma_word = t.challenge_ext3(h);
+    let gamma_word = t.challenge_nonzero_ext3(h);
 
     let r_j: [Ext3; 6] = r_outer[0..6].try_into().unwrap();
     let r_i = &r_outer[6..6 + rv_s];
@@ -1238,8 +1238,8 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
     // Batched Public I/O target across `B = 2^{log_b}` instances using scratch slot `SCR_EQ_RHO_J`.
     let mut tau_j_pub = [Ext3::ZERO; 6];
     t.fill_challenges(h, &mut tau_j_pub);
-    let eta_pub = t.challenge_ext3(h);
-    let eta_batch = t.challenge_ext3(h);
+    let eta_pub = t.challenge_nonzero_ext3(h);
+    let eta_batch = t.challenge_nonzero_ext3(h);
     fill_eq_in_scratch(small, SCR_EQ_RHO_J, &tau_j_pub);
 
     let pre_eta_pub = PreMulExt3::new(eta_pub);
@@ -1265,10 +1265,10 @@ fn crank_pub_and_inner<H: Keccak256Oracle>(
     }
 
     // Unified Inner Sumcheck (`6 + wv_total + 1` degree-2 rounds on `M`).
-    let beta_sv = t.challenge_ext3(h);
-    let beta_sa = t.challenge_ext3(h);
-    let beta_shi = t.challenge_ext3(h);
-    let beta_pub = t.challenge_ext3(h);
+    let beta_sv = t.challenge_nonzero_ext3(h);
+    let beta_sa = t.challenge_nonzero_ext3(h);
+    let beta_shi = t.challenge_nonzero_ext3(h);
+    let beta_pub = t.challenge_nonzero_ext3(h);
 
     let mut inner_claim = word_target ^ (beta_pub * pub_target);
     if vk.shout.enabled() {
@@ -2409,6 +2409,10 @@ fn crank_final_check(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Res
     }
     let final_off = if in_code { SCR_FINAL_CODE } else { SCR_FINAL_TMP };
 
+    // Verification is vacuous without at least one opened codeword comparison.
+    if count == 0 {
+        return Err(ERR_FINAL_POLY_FAILED);
+    }
     for i in 0..count {
         let pos = rd_u32(scratch, SCR_ACTIVE_IDX + 4 * i) as usize;
         if pos >= code_len {

@@ -32,6 +32,7 @@ wincode = "0.6.3"
 [profile.release]
 codegen-units = 1
 lto = "fat"
+overflow-checks = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

@@ -575,7 +575,7 @@ pub fn prove_solana_slab_batch(
             proof.extend_from_slice(&f.to_bytes());
         }
         t.absorb_ext3(&h, TAG_OUTER_FIN, &finals);
-        let gamma_word = t.challenge_ext3(&h);
+        let gamma_word = t.challenge_nonzero_ext3(&h);
 
         let r_j = &r_outer[0..6];
         let r_i = &r_outer[6..6 + rv_s];
@@ -710,14 +710,14 @@ pub fn prove_solana_slab_batch(
         // 3. Batched Public I/O challenges.
         let mut tau_j_pub = [Ext3::ZERO; 6];
         t.fill_challenges(&h, &mut tau_j_pub);
-        let eta_pub = t.challenge_ext3(&h);
-        let eta_batch = t.challenge_ext3(&h);
+        let eta_pub = t.challenge_nonzero_ext3(&h);
+        let eta_batch = t.challenge_nonzero_ext3(&h);
 
         // 4. Unified Inner Sumcheck (`6 + wv_total + 1` degree-2 rounds on `M`).
-        let beta_sv = t.challenge_ext3(&h);
-        let beta_sa = t.challenge_ext3(&h);
-        let beta_shi = t.challenge_ext3(&h);
-        let beta_pub = t.challenge_ext3(&h);
+        let beta_sv = t.challenge_nonzero_ext3(&h);
+        let beta_sa = t.challenge_nonzero_ext3(&h);
+        let beta_shi = t.challenge_nonzero_ext3(&h);
+        let beta_pub = t.challenge_nonzero_ext3(&h);
 
         let inner_vars = 6 + wv_total + 1;
         let inner_size = 1usize << inner_vars;
